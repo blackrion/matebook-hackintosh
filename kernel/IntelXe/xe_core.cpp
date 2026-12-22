@@ -26,6 +26,7 @@
 //   reach, each under its own client lock; a syncobj never exported keeps the client lock alone) and xe_fd.cpp's gFdLock
 //   (leaf: the object fd records; taken under client locks and gClientsLock, nothing but reference increments inside).
 #include "IntelXe.h"
+#include "xe_bcs_gen125.h"
 #include "lrc.h"
 #include "xe_vram.h"
 #include <IOKit/IOUserClient.h>
@@ -68,15 +69,15 @@ static thread_call_t gWorkCall, gReapCall, gWatchCall;
 static bool gWatchArmed;   // gSchedLock
 // GT reset (xeGtReset): while set, nothing is put in a ring or sent to the GuC; requested from G2H (GuC exception, CT
 // broken) and run by the watchdog thread call.
-static volatile bool gResetting, gResetReq;
+static volatile bool gResetting;
 static volatile bool gSuspended;   // system sleep: user submission held (xeSuspend / xeResume)
 static volatile bool gWedged;      // xe_device_declare_wedged: the GPU could not be brought back; execs fail
 static const char *gResetWhy;
-static void requestReset(const char *why) {
-	if (gResetReq) return;
-	gResetWhy = why;
-	gResetReq = true;
+static bool requestReset(const char *why) {
+	const char *empty = nullptr;
+	if (!__atomic_compare_exchange_n(&gResetWhy, &empty, why, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return false;
 	if (gWatchCall) thread_call_enter(gWatchCall);
+	return true;
 }
 static volatile uint32_t gWakeGen;
 IntelXeStats gStats;
@@ -144,6 +145,8 @@ static constexpr uint32_t kMaxGucIds = 4096, kGucIdFirst = 16, kAsidFirst = 2, k
 static uint64_t gGucIdBits[2][kMaxGucIds / 64], gSlotBits[kSlots / 64], gAsidBits[kAsidEnd / 64];
 static uint32_t gAsidNext = kAsidFirst;
 static volatile uint32_t gSlotGen[kSlots];
+// Last real user batch, packed (slot generation, seqno). Empty execs and
+// kernel copies cannot establish the start of a demoted writer transaction.
 // The ban floor (queueBan): a banned queue's slot seqno is set to the last seqno it handed out, but the ring may still
 // write an older one afterwards (a job that was on the hardware when the ban came). Linux's fences are software
 // objects and cannot go back to unsignaled; here every fence of that queue generation at or below the floor reads as
@@ -181,6 +184,28 @@ static int recordGolden();
 static bool gGoldenOk[5];
 static uint32_t gGoldenCtxCtl;   // the render golden image's CONTEXT_CONTROL as the hardware saved it (bring-up log)
 static void vramClearInit();
+static void umaCopyInit();
+static void umaPoll();
+static void bmgPoll();
+static void svResetMarks();
+static volatile bool gBmgLate;
+static volatile bool gUmaLate;
+static bool gUmaSleepReset;
+static void umaStop(int64_t deadline, bool permanent);
+static bool umaNeedsReset();
+static void umaResetRecover(bool restart, uint64_t deadline = 0);
+static struct XeQueue *gMigQ;
+static volatile uint32_t gUmaTarget, gUmaAck[2];
+static volatile bool gUmaCopyOk;
+static int64_t gUmaStopBy;
+static void *gUmaInitThread, *gUmaStopThread;
+int64_t xeUmaDeadline(int64_t deadline) {
+	const auto limit = __atomic_load_n(&gUmaStopBy, __ATOMIC_ACQUIRE);
+	if (limit && (!deadline || limit < deadline) &&
+		(current_thread() == __atomic_load_n(&gUmaInitThread, __ATOMIC_ACQUIRE) ||
+		 current_thread() == __atomic_load_n(&gUmaStopThread, __ATOMIC_ACQUIRE))) return limit;
+	return deadline;
+}
 
 // VRAM for BOs: two buddies (xe_vram.cpp), the CPU-visible window [vramUserStart, vramVisible) and the rest
 // [vramVisible, vramEnd); gResLock. Below vramUserStart: firmware framebuffer, IntelXeFB's cursor image (DPA 0x1F00000 -
@@ -368,7 +393,9 @@ struct XeCpuMap {
 	XeClientState *owner;
 };
 
+static uint64_t gSVBytes;
 struct XeBo {
+	bool surfShared, copying, surfCharged; // shared UMA is never mappable, both platforms retain budget
 	uint64_t size;
 	bool vram;
 	bool contig;                // its VRAM is one physical run starting at dpa (scan-out, single-range CPU maps)
@@ -492,6 +519,8 @@ static uint32_t bindTlId() {   // never 0
 struct PtNode;
 struct XeQueue;
 struct XeVm {
+	XeVm *retireNext; // allocation-free fallback when the deferred array cannot grow
+	uint32_t retireSeq;
 	uint64_t root;              // GPU address of the root table (CTX_PDP0)
 	PtNode *top;                // its shadow
 	uint32_t asid;              // global (gAsidBits), so two processes' VMs never share TLB tags
@@ -588,6 +617,11 @@ struct XeQueue {
 	bool onSched, closed;
 	bool lrcUc;   // Wa_22016122933, including the ring and PPHWSP
 	volatile bool banned;
+	uint32_t firstDropped;
+	bool droppedJobs, ggttPending;
+	bool dependencyFailed; // frozen until GuC SCHED_OFF, even on a media queue
+	bool confirmedOff;
+	uint32_t lastHwDone;
 	bool mediaDetached;         // skipped registration on resume; never send this id to a later GuC
 	bool schedOffSent;          // SCHED_CONTEXT_MODE_SET(disable) sent (watchdog or teardown), gSchedLock
 	bool kernel;                // a kernel queue (migrate, golden context recording): never banned by the watchdog
@@ -661,6 +695,7 @@ static inline void *bindQTag(XeBindQueue *b) { return reinterpret_cast<void *>(r
 static struct { uint32_t made, gone, binds, execs; } gBindQSt;
 
 struct XeSyncobj {
+	uint32_t anchors; // unclaimed timeline points, protected from syncValue compaction
 	XeFence *f;
 	uint32_t n, cap;
 	// rb7t: references: every client's handles and the object fds (drm_syncobj refcount); it goes with the last. shared
@@ -673,6 +708,7 @@ struct XeSyncobj {
 };
 
 struct XeClientState {
+	bool layoutReader;
 	Table bos, vms, queues, syncs;
 	void *task;              // the task that opened the connection: intelxeScanoutPin looks a task's VMs up by it
 	XeClientState *next;     // gClients (gClientsLock)
@@ -695,7 +731,7 @@ struct XeClientState {
 static XeClientState *gClients;
 // INTELXE_CAP_SURFACE_VRAM_LAYOUT: the WindowServer client that imported with SURFACE_VRAM2 (its plugin reads tiled
 // backings); cleared when that client goes (gClientsLock)
-static XeClientState *gSVLayoutReader;
+static volatile uint32_t gSVLayoutReaders;
 
 static uint32_t slotWord(uint32_t slot, uint32_t i) {
 	auto *p = static_cast<volatile uint32_t *>(gSeqnoMem->getBytesNoCopy()) + slot * (kSlotBytes / 4);
@@ -742,13 +778,47 @@ static void seqnoSet(uint32_t slot, uint32_t v) {
 static bool tlbSeqDone(uint32_t seq);
 // rb8f: the out-fence records of queued VM_BIND calls (xe_bindq.h; bindJobQueue, bindRun)
 static XeBjRec gBjTab[kXeBjMax];
+// Private BCS submits one copy at a time. Preserve the canceled suffix of
+// each queue generation across slot reuse. Writers serialize on gSchedLock.
+static XeBcs::RecoveryBudget gUmaRecoveryBudget{3, ~0u, false};
+static void umaRequestResetLocked(uint32_t faultGen) {
+	gUmaRecoveryBudget.admit(faultGen, [=] {
+		return faultGen == gResetOkGen && !gResetting && !gSuspended && !gWedged && gWatchCall &&
+			requestReset("UMA BCS recovery");
+	});
+}
+static XeBcs::BcsGeneration gCanceledBcs[16];
+static unsigned gCanceledCount;
+// Publish the consumer's canceled suffix only after hardware quiescence.
+static XeBcs::FailureHistory gConsumerFailure[kSlots];
+// A saturated slot stays allocated. Publish its last generation separately
+// until a reset can move it into history without evicting a live reference.
+static uint64_t gPinnedFailure[kSlots];
+static bool consumerFailed(const XeFence &f) {
+	if (f.slot >= kSlots || !f.gen) return false;
+	const uint64_t pinned = __atomic_load_n(&gPinnedFailure[f.slot], __ATOMIC_ACQUIRE);
+	return (uint32_t(pinned >> 32) == f.gen && int32_t(f.seqno - uint32_t(pinned)) > 0) ||
+		gConsumerFailure[f.slot].failed(f.gen, f.seqno);
+}
+static bool failureLive(uint32_t slot, uint32_t gen);
+static void retireQueueSurfaces(XeQueue *q);
+static bool bcsFailed(const XeFence &f) {
+	if (consumerFailed(f)) return true;
+	const unsigned n = __atomic_load_n(&gCanceledCount, __ATOMIC_ACQUIRE);
+	for (unsigned i = 0; i < n; ++i) {
+		const auto &b = gCanceledBcs[i];
+		if (b.failed({f.slot, f.gen, f.seqno})) return true;
+	}
+	return false;
+}
 static bool fenceSignaled(const XeFence &f) {
+	if (bcsFailed(f)) return false; // keep failures in syncobj history for consumers
 	if (f.slot == ~0u) return true;
 	if (f.slot == kXeTlbSlot) return !gDev || tlbSeqDone(f.seqno);   // rb8d: an unbind's invalidation (VM_BIND out-fence)
 	if (f.slot == kXeBindSlot) return xeBjSignaled(gBjTab, f, fenceSignaled);   // rb8f: a queued VM_BIND
-	if (gSlotGen[f.slot] != f.gen) return true;   // queue torn down: everything it had was completed or dropped
-	if (gSlotBanGen[f.slot] == f.gen && (int32_t)(gSlotBanSeq[f.slot] - f.seqno) >= 0) return true;   // banned
-	return (int32_t)(seqnoOf(f.slot) - f.seqno) >= 0;
+	if (gSlotGen[f.slot] != f.gen) return !bcsFailed(f);   // queue torn down: everything it had was completed or dropped
+	if (gSlotBanGen[f.slot] == f.gen && (int32_t)(gSlotBanSeq[f.slot] - f.seqno) >= 0) return !bcsFailed(f);   // banned
+	return (int32_t)(seqnoOf(f.slot) - f.seqno) >= 0 && !bcsFailed(f);
 }
 static bool bindFenceSignaled(const XeBindFence &f) { return fenceSignaled(f.clear) && fenceSignaled(f.tlb); }   // rb8d
 
@@ -859,6 +929,7 @@ static volatile SInt32 gDontneedBos;
 static volatile SInt32 gExportedBoLive;   // rb7t: BOs that were PRIME-exported, alive
 static void boPut(XeBo *bo) {
 	if (!bo || OSDecrementAtomic(&bo->refs) != 1) return;
+	if (bo->surfCharged) __atomic_sub_fetch(&gSVBytes, bo->size, __ATOMIC_RELAXED);
 	if (bo->purgeTrack && bo->purgeState == 1) OSDecrementAtomic(&gDontneedBos);   // rb7r: freed while DONTNEED
 	if (bo->exported) OSDecrementAtomic(&gExportedBoLive);   // rb7t (debug.intelxe.fd_stats)
 	if (bo->vram) vramFree(bo);
@@ -1023,7 +1094,9 @@ static void syncAdd(XeSyncobj *s, XeFence f) {
 	s->f[s->n++] = f;
 }
 
+static void surfRelease(XeClientState *, XeSyncobj *, uint32_t);
 static void syncReplace(XeSyncobj *s, XeFence f) {   // binary: drm_syncobj_replace_fence
+	if (__atomic_load_n(&s->anchors, __ATOMIC_ACQUIRE)) surfRelease(nullptr, s, 0);
 	s->n = 0;
 	f.point = 0;
 	syncAdd(s, f);
@@ -1034,7 +1107,7 @@ static void syncReplace(XeSyncobj *s, XeFence f) {   // binary: drm_syncobj_repl
 static uint64_t syncValue(XeSyncobj *s) {
 	uint32_t counted = 0;
 	const uint64_t v = xeTimelineValue(s->f, s->n, fenceSignaled, &counted);
-	if (counted > 1) {
+	if (counted > 1 && !__atomic_load_n(&s->anchors, __ATOMIC_ACQUIRE)) {
 		const uint32_t drop = counted - 1;
 		memmove(s->f, s->f + drop, (s->n - drop) * sizeof(XeFence));
 		s->n -= drop;
@@ -1127,6 +1200,7 @@ static bool fenceMerge(XeFence *set, uint32_t *n, uint32_t cap, const XeFence &f
 // binary: the fences of a sync file replace the syncobj's (drm_syncobj_replace_fence with the file's fence); none = a
 // signaled one (a sync file whose fences had all signaled when it was made)
 static void syncReplaceN(XeSyncobj *s, const XeFence *f, uint32_t n) {
+	if (n && __atomic_load_n(&s->anchors, __ATOMIC_ACQUIRE)) surfRelease(nullptr, s, 0);
 	if (!n) {
 		syncReplace(s, XeFence{0, ~0u, 0, 0});
 		return;
@@ -1211,7 +1285,7 @@ enum WaitKind : uint8_t {
 // seqno landing and the wakeup), so the hardware and the handler are looked at first; only a completion that neither an
 // interrupt on its way nor G2H read here explains is counted as missed (debug.intelxe.stats). Without interrupts: poll
 // every 5 us for ~0.5 ms, then every 1 ms.
-static void tlbStallCheck();
+static void tlbStallCheck(uint64_t deadline = 0);
 template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs, WaitKind kind, F done) {
 	for (uint32_t i = 0;; i++) {
 		const uint32_t gen = gWakeGen;
@@ -1248,7 +1322,7 @@ template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs,
 			const bool inflight = gDev->irqOn && (gWakeGen != gen || gDev->irqActive || gDev->irqPending());
 			const uint32_t g2h = gStats.g2h[0] + gStats.g2h[1];
 			gDev->gucPoll();
-			tlbStallCheck();   // rb8d: an invalidation the GuC never answered
+			tlbStallCheck(gXePlat->isDgfx ? 0 : uint64_t(timeoutAbs));   // rb8d: an invalidation the GuC never answered
 			if (gSchedHead) schedKick();
 			if (gDev->irqOn) {
 				gStats.fallbackWakes++;
@@ -2092,6 +2166,7 @@ int IntelXe::bringUp() {
 		say("media GT at bring-up: %s (%d)\n", merr ? "FAILED" : "up", merr);
 	}
 	up = true;
+	if (gXePlat && XeBcs::mtl(gXePlat->graphicsVerx100, discrete)) umaCopyInit();
 	return 0;
 }
 
@@ -2188,6 +2263,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 		} else if (type == 1) {   // GUC_HXG_TYPE_EVENT
 			switch (action) {
 				case 0x7001:   // TLB_INVALIDATION_DONE {seqno}: completions arrive in order (xe_tlb_inval_done_handler)
+					if (d0 && d0 == gUmaTarget) gUmaAck[g] = d0;
 					if ((int32_t)(d0 - (gt ? mTlbDone : tlbDone)) > 0) {
 						if (!gt) costTlbDone(d0);   // rb8cost: issue to TLB_INVALIDATION_DONE
 						if (!gt) xeDiagTlbDoneMark(gDgTlbDone, kDgTlbDoneN, tlbDone, d0, nowNs());   // catdiag
@@ -2366,20 +2442,40 @@ static uint32_t tlbOpBits(bool lite) {
 }
 static bool tlbLiteOk(const XeVm *vm) { return gDeferJobs && gDeferAsync && vm && !vm->lr; }
 // lite: the caller's frees wait for the VM's jobs (tlbLiteOk)
-static uint32_t tlbInvalidateIssue(bool lite = false) {
+static bool lockBefore(IOLock *lock, int64_t deadline) {
+	if (!deadline) { IOLockLock(lock); return true; }
+	while ((int64_t)nowNs() < deadline) {
+		if (IOLockTryLock(lock)) return true;
+		IODelay(10);
+	}
+	return false;
+}
+struct UmaIssue { uint64_t at; int primary, secondary; bool media; };
+static uint32_t tlbInvalidateIssue(bool lite = false, UmaIssue *uma = nullptr, int64_t deadline = 0) {
+	if (!lockBefore(gTlbLock, deadline)) {
+		if (uma) { uma->at = nowNs(); uma->primary = ETIMEDOUT; }
+		return 0;
+	}
 	gTlbIssueNs = nowNs();
-	IOLockLock(gTlbLock);
 	const uint32_t seq = ++gTlbSeq;
 	gDev->tlbSeqno = seq;
 	gTlbIssueAt[seq & 63] = gTlbIssueNs;
+	if (uma) {
+		gUmaAck[0] = gUmaAck[1] = 0;
+		gUmaTarget = seq; // arm before either GuC can reply, even on a fast completion
+	}
 	uint32_t a[3] = {0x7000, seq, tlbOpBits(lite)};   // XE_GUC_TLB_INVAL_FULL | mode << 8 | FLUSH_CACHE
 	// A primary GT reset empties its TLBs and counts each invalidation issued meanwhile as done; the media GT is not
 	// reset with it, so its TLBs are still invalidated.
-	if (!gResetting) gDev->guc(a, 3);
-	if (gDev->mediaOn()) gDev->guc(a, 3, MEDIA_GT_GSI_OFFSET);
-	dgTlb(seq, a[2], 0, 0, 0, !gResetting, gDev->mediaOn());   // catdiag
+	const bool media = gDev->mediaOn(), primary = !gResetting;
+	if (uma) uma->at = nowNs();
+	const int a0 = primary ? gDev->guc(a, 3, 0, deadline) : EBUSY;
+	const int a1 = media ? gDev->guc(a, 3, MEDIA_GT_GSI_OFFSET, deadline) : 0;
+	if (uma) { uma->media = media; uma->primary = a0; uma->secondary = a1; }
+	dgTlb(seq, a[2], 0, 0, 0, primary, media);   // catdiag
 	IOLockUnlock(gTlbLock);
 	gStats.tlbInvals++;
+	if (deadline && !uma && (a0 || a1)) return 0;
 	return seq;
 }
 // send_tlb_inval_ppgtt with XE_GUC_TLB_INVAL_PAGE_SELECTIVE (graphics_xe2 has_range_tlb_inval, no context
@@ -2450,18 +2546,22 @@ static constexpr uint64_t kTlbTimeoutNs = xeTlbTimeoutNs(kH2gBytes);
 // margin, so the watchdog above ends a lost one first (Linux waits for the fence, xe_tlb_inval_fence_wait, which its
 // timeout work signals); WAS 1 s, shorter than the timeout
 static constexpr uint64_t kTlbWaitNs = kTlbTimeoutNs + 100000000ull;
-static void tlbStallCheck() {
+static void tlbStallCheck(uint64_t deadline) {
 	if (!gDev || !gDev->up || gResetting || gSuspended || tlbSeqDone(gTlbSeq)) return;
 	const bool media = gDev->mediaOn();
 	const uint32_t t = gDev->tlbDone, m = gDev->mTlbDone, done = !media || xeSeqDone(m, t) ? t : m;   // the one behind
 	uint64_t at[64];
-	IOLockLock(gTlbLock);
+	auto acquire = [&] {
+		if (deadline) return nowNs() < deadline && IOLockTryLock(gTlbLock);
+		IOLockLock(gTlbLock);
+		return true;
+	};
+	if (!acquire()) return;
 	memcpy(at, gTlbIssueAt, sizeof(at));
 	const uint32_t issued = gTlbSeq;
 	IOLockUnlock(gTlbLock);
 	const uint32_t to = xeTlbTimedOut(done, issued, at, nowNs(), kTlbTimeoutNs);
-	if (to == done) return;
-	IOLockLock(gTlbLock);
+	if (to == done || !acquire()) return;
 	if (!xeSeqDone(gDev->tlbDone, to)) gDev->tlbDone = to;
 	if (media && !xeSeqDone(gDev->mTlbDone, to)) gDev->mTlbDone = to;
 	IOLockUnlock(gTlbLock);
@@ -2483,7 +2583,7 @@ static void tlbStallCheck() {
 // the range was mapped for, never waited for: a new queue's first job could run through the GGTT translation of the
 // LRC that had used its slot's window before. Returns the seqno to wait for, 0 for none.
 static struct { uint32_t guc, mmio, waits, timeouts, maxWaitUs; } gGgttSt;   // debug.intelxe.stats
-uint32_t xeGgttInvalidate(uint32_t gt) {
+uint32_t xeGgttInvalidate(uint32_t gt, uint64_t deadline) {
 	if (!gDev) return 0;   // set in IntelXe::start before any GGTT mapping
 	const bool viaGuc = gDev->up && gTlbLock && !gResetting && !gSuspended && !gDev->suspended && !gWedged &&
 		!gDev->h2gDead[0];
@@ -2497,17 +2597,18 @@ uint32_t xeGgttInvalidate(uint32_t gt) {
 		gDev->ggttInvalidateMmio(gt);   // a media GT whose GuC is being loaded: its MMIO path
 		dgPut(gDgMisc, kDgGgttMmio, 0, 0, 0, 0, gt, 0, 0);   // catdiag
 	}
+	if (!lockBefore(gTlbLock, int64_t(deadline))) return 0;
 	gTlbIssueNs = nowNs();
-	IOLockLock(gTlbLock);
 	const uint32_t seq = ++gTlbSeq;
 	gDev->tlbSeqno = seq;
 	gTlbIssueAt[seq & 63] = gTlbIssueNs;
 	uint32_t a[3] = {0x7000, seq, xeTlbInvalOp(kXeTlbInvalGuc)};   // XE_GUC_ACTION_TLB_INVALIDATION, the GGTT
-	const int err = gDev->guc(a, 3);
+	const int err = gDev->guc(a, 3, 0, int64_t(deadline));
 	const bool media = gDev->mediaOn();
-	if (media) gDev->guc(a, 3, MEDIA_GT_GSI_OFFSET);
+	const int mediaErr = media ? gDev->guc(a, 3, MEDIA_GT_GSI_OFFSET, int64_t(deadline)) : 0;
 	dgTlb(seq, a[2], 0, 0, 0, !err, media);   // catdiag
 	IOLockUnlock(gTlbLock);
+	if (deadline && (err || mediaErr)) return 0;
 	if (err) {   // the H2G did not go out: the MMIO path for this one; a later completion covers the seqno
 		gDev->ggttInvalidateMmio(0);
 		gGgttSt.mmio++;
@@ -2521,15 +2622,15 @@ uint32_t xeGgttInvalidate(uint32_t gt) {
 // rb8d: xe_tlb_inval_ggtt's xe_tlb_inval_fence_wait, bounded (rb8e: kTlbWaitNs, just past the fence's own timeout,
 // tlbStallCheck, which ends it first; WAS 1 s). Not with gResLock held: the callers wait before the window's slot or
 // memory is handed out again.
-bool xeGgttInvalWait(uint32_t seq) {
-	if (!seq) return true;
-	if (!gGgttInvalWait) {   // rb8cost: debug.intelxe.ggtt_inval_wait 0: issued, not waited for (as before rb8d)
+bool xeGgttInvalWait(uint32_t seq, uint64_t deadline) {
+	if (!seq) return !deadline;
+	if (!deadline && !gGgttInvalWait) {   // rb8cost: debug.intelxe.ggtt_inval_wait 0: issued, not waited for (as before rb8d)
 		costAdd(gCostSt.ggttSkipped, 1u);
 		return true;
 	}
 	gGgttSt.waits++;
 	const uint64_t t0 = nowNs();
-	const int err = waitUntil(nullptr, (int64_t)(t0 + kTlbWaitNs), kWaitTlb, [&] { return tlbSeqDone(seq); });
+	const int err = waitUntil(nullptr, xeUmaDeadline((int64_t)(deadline && deadline < t0 + kTlbWaitNs ? deadline : t0 + kTlbWaitNs)), kWaitTlb, [&] { return tlbSeqDone(seq); });
 	const uint64_t us = (nowNs() - t0) / 1000;
 	costAdd(gCostSt.ggttUs, us);
 	if (us > gGgttSt.maxWaitUs) gGgttSt.maxWaitUs = (uint32_t)(us > 0xffffffffull ? 0xffffffffull : us);
@@ -2579,7 +2680,7 @@ static XeDeferred *gDef;
 static uint32_t gNDef, gCapDef;
 static void vmFreeNow(XeVm *vm);
 static void vmGet(XeVm *vm);
-static void vmPut(XeVm *vm);
+static void vmPut(XeVm *vm, int64_t deadline = 0);
 static void ptTreeFree(PtNode *n);
 static bool lrVmBusy(const XeVm *vm);
 static uint32_t lrRequest(XeVm *vm);
@@ -2683,11 +2784,17 @@ static bool deferJobsSnap(const XeVm *vm, DeferJobs **out) {
 	}
 }
 
+static bool fenceRetiredForResource(const XeFence &f) {
+	// Consumer failure carries a stop proof. A private cancellation only
+	// retires after teardown or successful reset advances its generation.
+	return XeBcs::resourceRetired(fenceSignaled(f), consumerFailed(f),
+		f.slot < kSlots && gSlotGen[f.slot] != f.gen && bcsFailed(f));
+}
 static bool deferJobsDone(DeferJobs *dj) {   // gResLock
 	if (!dj || dj->done) return true;
 	if (dj->lrVm && !xeLrCycleCovers(dj->lrVm->lrDone, dj->lrTo)) return false;   // lrmode: the VM's cycle not yet
 	for (uint32_t i = 0; i < dj->n; i++)
-		if (!fenceSignaled(dj->f[i])) return false;
+		if (!fenceRetiredForResource(dj->f[i])) return false;
 	dj->done = true;
 	return true;
 }
@@ -2826,8 +2933,24 @@ static void lingerReap() {
 }
 
 // Frees what has become safe. Called at every ioctl and by the submit worker after a TLB completion.
+static XeVm *gRetireVms;
+static void isolateVm(XeVm *v) {
+	do { v->retireNext = __atomic_load_n(&gRetireVms, __ATOMIC_ACQUIRE); }
+	while (!__atomic_compare_exchange_n(&gRetireVms, &v->retireNext, v, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
 static void deferReap() {
 	if (gLinger) lingerReap();
+	if (__atomic_load_n(&gRetireVms, __ATOMIC_ACQUIRE)) {
+		XeVm *pending = __atomic_exchange_n(&gRetireVms, nullptr, __ATOMIC_ACQ_REL);
+		while (pending) {
+			auto *v = pending;
+			pending = v->retireNext;
+			if (XeBcs::pendingIssue(v->retireSeq) && !gResetting && !gSuspended && !gWedged)
+				v->retireSeq = tlbInvalidateIssue(true, nullptr, (int64_t)(nowNs() + 25000000ull));
+			if (XeBcs::pendingIssue(v->retireSeq) || !tlbSeqDone(v->retireSeq)) isolateVm(v);
+			else vmFreeNow(v);
+		}
+	}
 	if (!gNDef) return;
 	for (;;) {
 		XeDeferred ready[32];
@@ -3497,12 +3620,18 @@ static void vmGet(XeVm *vm) { OSIncrementAtomic(&vm->refs); }
 
 // Last reference (the client's handle and its queues are gone): no batch can use the VM any more, but TLBs may still
 // hold its translations, so its page tables and pages go once an invalidation issued now has completed.
-static void vmPut(XeVm *vm) {
+static void vmPut(XeVm *vm, int64_t deadline) {
 	if (OSDecrementAtomic(&vm->refs) != 1) return;
-	if (!deferAdd(vm, kDefVm, tlbInvalidateIssue(true), nullptr)) {   // tlblite: no queue of it left, nothing in flight
-		tlbWait(nullptr, gTlbSeq);
+	const uint32_t seq = XeBcs::issueBefore(nowNs(), static_cast<uint64_t>(deadline), [=] { return tlbInvalidateIssue(true, nullptr, deadline); });
+	if (deadline && XeBcs::pendingIssue(seq)) { vm->retireSeq = 0; isolateVm(vm); return; }
+	if (deferAdd(vm, kDefVm, seq, nullptr)) return;
+	if (!deadline) { tlbWait(nullptr, seq); vmFreeNow(vm); return; }
+	if (!XeBcs::expired(nowNs(), (uint64_t)deadline) && !waitUntil(nullptr, deadline, kWaitTlb, [&] { return tlbSeqDone(seq); })) {
 		vmFreeNow(vm);
+		return;
 	}
+	vm->retireSeq = seq;
+	isolateVm(vm);
 }
 
 // ─── LRC memory (rb7) ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -3603,11 +3732,11 @@ static const XeEngine *engineFor(uint16_t cls, uint16_t inst) {
 // rb7o: engine_submit_mask = the queue's logical mask (xe_guc_submit.c register_exec_queue:
 // xe_hwe_guc_logical_to_submit_mask(q->hwe, q->logical_mask), which is the mask itself when there is no GuC PAGING
 // class, NVL-S and later); the GuC maps logical ids to engines with the ADS mapping table (guc_mapping_table_init).
-static void queueRegister(XeQueue *q, bool enable) {
+static void queueRegister(XeQueue *q, bool enable, int64_t deadline = 0) {
 	const XeEngine *eng = q->eng;
 	const uint32_t desc = (q->lrcGgtt + ringSize) | 1u | 3u << 3 | 1u << 8;
 	uint32_t reg[12] = {0x4502, 1, q->gucId, eng->gucClass, q->logicalMask, 0, 0, 0, 0, 0, desc, 0};
-	gDev->guc(reg, 12, eng->gt);
+	gDev->guc(reg, 12, eng->gt, deadline);
 	if (gCtxPolicies) {
 		// init_policies: XE_GUC_ACTION_HOST2GUC_UPDATE_CONTEXT_POLICIES with the xe_hw_engine defaults, priority
 		// KMD_NORMAL (KMD_HIGH for kernel queues), execution quantum (timeslice) 1 ms, preemption timeout 640 ms
@@ -3620,11 +3749,11 @@ static void queueRegister(XeQueue *q, bool enable) {
 		const uint32_t prio = q->kernel ? 0u : kGucPrio[q->prio < 3 ? q->prio : 1];
 		uint32_t pol[10] = {0x100b, q->gucId, 0x2003u << 16 | 1, prio, 0x2001u << 16 | 1, q->timesliceUs ? q->timesliceUs : 1000,
 			0x2002u << 16 | 1, 640000, 0x2005u << 16 | 1, q->lowLatency ? 1u << 28 : 0u};
-		gDev->guc(pol, 10, eng->gt);
+		gDev->guc(pol, 10, eng->gt, deadline);
 	}
 	if (enable) {
 		uint32_t en[3] = {0x1001, q->gucId, 1};
-		gDev->guc(en, 3, eng->gt);
+		gDev->guc(en, 3, eng->gt, deadline);
 	}
 }
 
@@ -3769,6 +3898,8 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		IOFree(q, sizeof(*q));
 		return err;
 	}
+	const bool privateUma = !gXePlat->isDgfx && vm->asid == 0xffff1;
+	q->kernel = vm->asid >= 0xffff0;
 	vmGet(vm);
 	q->flushedGen = vm->ptGen - 1;   // the first batch invalidates: the ASID may have been another VM's before
 	gGucState[g][q->gucId] = 0;
@@ -3777,8 +3908,16 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	gQueueByGuc[g][q->gucId] = q;
 	q->vmNext = vm->queues;   // rb8c: deferSeal waits for its jobs
 	vm->queues = q;
+	if (privateUma) {
+		// Serialize with the reset walk; never wait ten seconds for a reset
+		// whose recovery may itself be draining this initializer.
+		const bool canceled = gSuspended || gResetting || gWedged;
+		if (!canceled) queueRegister(q, true, (int64_t)(nowNs() + 250000000ull));
+		IOLockUnlock(gSchedLock);
+		*out = q;
+		return canceled ? ECANCELED : 0;
+	}
 	IOLockUnlock(gSchedLock);
-	q->kernel = vm->asid >= 0xffff0;
 	if (gResetting && !eng->gt)   // registered once the GuC is back
 		waitUntil(nullptr, (int64_t)(nowNs() + 10000000000ull), kWaitKernel, [] { return !gResetting; });
 	queueRegister(q, true);
@@ -4078,7 +4217,7 @@ static void ringCopy(XeQueue *q, const uint32_t *dw, uint32_t n) {
 	q->tail = (q->tail + n * 4) % ringSize;
 }
 
-static void ringWrite(XeQueue *q, const uint32_t *dw, uint32_t n, uint32_t seq) {
+static void ringWrite(XeQueue *q, const uint32_t *dw, uint32_t n, uint32_t seq, int64_t deadline = 0, int *send = nullptr) {
 	auto *regs = lrcRegs(q);
 	ringCopy(q, dw, n);
 	q->submitted = seq;
@@ -4089,7 +4228,8 @@ static void ringWrite(XeQueue *q, const uint32_t *dw, uint32_t n, uint32_t seq) 
 	if (gResetting && !q->eng->gt) return;   // the context is scheduled when it is registered again
 	uint32_t act[2] = {0x1000, q->gucId};
 	jtSubmit(q, seq);
-	gDev->guc(act, 2, q->eng->gt);
+	const int rc = gDev->guc(act, 2, q->eng->gt, deadline);
+	if (send) *send = rc;
 }
 
 // Whether the job that goes to the ring now invalidates the TLB first (the VM's page tables changed since this queue's
@@ -4481,7 +4621,7 @@ int xeDirectSet(int on) {
 // here: queueExec took the queue out of direct mode first.
 // tlbinring: tlbWait, nonzero: the job waits in the ring until the TLB word reaches it (queueExec, xe_tlbinring.h).
 static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_t nInl, uint32_t seq, uint32_t *dw,
-	const XeUfence *uf = nullptr, uint32_t tlbWait = 0) {
+	const XeUfence *uf = nullptr, uint32_t tlbWait = 0, int64_t deadline = 0, int *send = nullptr) {
 	if (gDsQ) {   // debug.intelxe.direct: a queue is armed
 		if (gDsQ == q) return dsSubmit(q, batch, seq, uf, tlbWait);
 		dsContend(q);
@@ -4490,7 +4630,7 @@ static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_
 	const bool flush = tlbFlushDue(q, gen);
 	const uint32_t n = jobDwords(q, batch, inl, nInl, seq, flush, dw, uf, tlbWait);
 	if (!ringRoom(q, n)) return false;
-	if (!gDirect || !dsEnter(q, dw, n, seq, nInl)) ringWrite(q, dw, n, seq);
+	if (!gDirect || !dsEnter(q, dw, n, seq, nInl)) ringWrite(q, dw, n, seq, deadline, send);
 	if (flush) {
 		q->flushedGen = gen;
 		gStats.tlbRingFlushes++;
@@ -4536,8 +4676,37 @@ static IOMemoryDescriptor *statusPage() {
 	gStatusPage->retain();
 	return gStatusPage;
 }
+static void cancelPrivateBcs(XeQueue *q) {
+	if (!q->banned && !gXePlat->isDgfx && q->vm->asid == 0xffff1) {
+		const unsigned n = __atomic_load_n(&gCanceledCount, __ATOMIC_RELAXED);
+		const uint32_t done = seqnoOf(q->slot);
+		if ((int32_t)(done - q->seqno) < 0 && n < 16) {
+			gCanceledBcs[n] = {q->slot, q->gen, done};
+			__atomic_store_n(&gCanceledCount, n + 1, __ATOMIC_RELEASE);
+		}
+	}
+}
+// Snapshot before queueBan writes its synthetic seqno. Closed queues keep the
+// dependency failure even after queueDropJobs has emptied the FIFO.
+static bool publishQueueStop(XeQueue *q, bool stopped) {
+	if (!q->banned) q->lastHwDone = seqnoOf(q->slot);
+	q->lastHwDone = XeBcs::stoppedWatermark(q->lastHwDone, q->droppedJobs, q->firstDropped);
+	// Once a newer generation replaces gSurfaceStop, every unfinished suffix
+	// must still be distinguishable from the retired prefix by failure history.
+	if (stopped && !gXePlat->isDgfx && !q->kernel && int32_t(q->seqno - q->lastHwDone) > 0)
+		q->dependencyFailed = true;
+	if (!q->dependencyFailed) return true;
+	if (!stopped) return false;
+	const bool saved = gConsumerFailure[q->slot].publishStopped(stopped, q->gen, q->lastHwDone,
+		[q](uint32_t gen) { return failureLive(q->slot, gen); });
+	__atomic_store_n(&gPinnedFailure[q->slot], saved ? 0ull : (uint64_t(q->gen) << 32) | q->lastHwDone, __ATOMIC_RELEASE);
+	return saved;
+}
 static void queueBan(XeQueue *q) {
 	if (q->banned) return;
+	const bool stopped = q->confirmedOff || (gGucState[gtIdx(q->eng->gt)][q->gucId] & kSchedOff);
+	if (!publishQueueStop(q, stopped)) return;
+	cancelPrivateBcs(q);
 	q->banned = true;
 	if (q->dsArmed) {   // direct submission: the armed slot stays in the ring of a context that stays off
 		dsDisarm(q);
@@ -4555,23 +4724,29 @@ static void queueBan(XeQueue *q) {
 
 // A kernel job without in-fences (golden contexts, VRAM clears, whose commands go in the ring: inl): waits for ring
 // space if needed.
-static int queueSubmitKernel(XeQueue *q, uint64_t batch, XeFence *out, const uint32_t *inl = nullptr, uint32_t nInl = 0) {
+static int queueSubmitKernel(XeQueue *q, uint64_t batch, XeFence *out, const uint32_t *inl = nullptr, uint32_t nInl = 0, int64_t deadline = 0) {
 	int err = 0;
+	int send = 0;
+	const int64_t notifyBy = gXePlat->isDgfx ? 0 : deadline;
 	const uint32_t cap = 64 + nInl;
 	auto *dw = static_cast<uint32_t *>(IOMalloc(cap * 4));
 	if (!dw) return ENOMEM;
 	IOLockLock(gSchedLock);
 	const uint32_t seq = q->seqno + 1;
-	if (!queueEmitEx(q, batch, inl, nInl, seq, dw)) {
+	if (deadline && (gResetting || gSuspended || q->banned || nowNs() >= (uint64_t)deadline)) err = EBUSY;
+	else if (!queueEmitEx(q, batch, inl, nInl, seq, dw, nullptr, 0, notifyBy, &send)) {
 		IOLockUnlock(gSchedLock);
-		err = waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitRing, [&] { return ringRoom(q, cap); }) ? EBUSY : 0;
+		err = waitUntil(nullptr, deadline ? deadline : (int64_t)(nowNs() + 2000000000ull), kWaitRing, [&] { return ringRoom(q, cap); }) ? EBUSY : 0;
 		IOLockLock(gSchedLock);
-		if (!err && !queueEmitEx(q, batch, inl, nInl, seq, dw)) err = EBUSY;
+		if (deadline && (gResetting || gSuspended || q->banned || nowNs() >= (uint64_t)deadline)) err = EBUSY;
+		if (!err && !queueEmitEx(q, batch, inl, nInl, seq, dw, nullptr, 0, notifyBy, &send)) err = EBUSY;
 	}
 	IOFree(dw, cap * 4);
-	if (!err) {
+	const auto stage = XeBcs::submitted(!err, send);
+	if (stage != XeBcs::Submit::Empty) {
 		q->seqno = seq;
 		*out = {0, q->slot, q->gen, seq};
+		if (stage == XeBcs::Submit::Ring && deadline && !gXePlat->isDgfx) err = send;
 	}
 	IOLockUnlock(gSchedLock);
 	return err;
@@ -4579,22 +4754,22 @@ static int queueSubmitKernel(XeQueue *q, uint64_t batch, XeFence *out, const uin
 
 // Schedule disable (XE_GUC_ACTION_SCHED_CONTEXT_MODE_SET, runnable 0): the GuC preempts the context off its engine and
 // confirms with SCHED_CONTEXT_MODE_DONE (gGucState kSchedOff). Sent once per queue. gSchedLock.
-static void queueSchedOff(XeQueue *q) {
+static void queueSchedOff(XeQueue *q, int64_t deadline = 0) {
 	if (q->eng->gt && (q->mediaDetached || !gDev->mediaOn())) return;
 	if (q->schedOffSent) return;
 	q->schedOffSent = true;
 	gGucState[gtIdx(q->eng->gt)][q->gucId] = 0;
 	uint32_t dis[3] = {0x1001, q->gucId, 0};
-	gDev->guc(dis, 3, q->eng->gt);
+	gDev->guc(dis, 3, q->eng->gt, deadline);
 }
 
 // set_min_preemption_timeout (disable_scheduling with immediate): UPDATE_CONTEXT_POLICIES with only the preemption
 // timeout, 1 us, so the schedule disable that follows takes a context that does not yield off the engine at once (an
 // engine reset) instead of after the 640 ms of init_policies. gSchedLock.
-static void queueMinPreempt(XeQueue *q) {
+static void queueMinPreempt(XeQueue *q, int64_t deadline = 0) {
 	if (q->eng->gt && (q->mediaDetached || !gDev->mediaOn())) return;
 	uint32_t pol[4] = {0x100b, q->gucId, 0x2002u << 16 | 1, 1};
-	gDev->guc(pol, 4, q->eng->gt);
+	gDev->guc(pol, 4, q->eng->gt, deadline);
 }
 
 // guc_exec_queue_timedout_job for a queue that is to be banned without a timeout check (skip_timeout_check: the GuC
@@ -5409,7 +5584,8 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 						gDomResetNs[d] = nowNs();
 						gRecSt.domResets++;
 					}
-					if (q->kernel && !g) requestReset("kernel queue reset by the GuC");
+					if (q->kernel && !g && !gXePlat->isDgfx && q->vm->asid == 0xffff1) umaRequestResetLocked(gResetOkGen);
+					else if (q->kernel && !g) requestReset("kernel queue reset by the GuC");
 					else queueKickOff(q);
 				}
 		}
@@ -5420,8 +5596,14 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 		while (q->jobHead && !q->tdr && !q->lrOff && !(gResetting && !q->eng->gt) && !(gSuspended && !q->kernel)) {
 			XeJob *j = q->jobHead;
 			uint32_t keep = 0;   // drop the deps that have signaled, so later checks are shorter
-			for (uint32_t i = 0; i < j->nDeps; i++)
-				if (!fenceSignaled(j->deps()[i])) j->deps()[keep++] = j->deps()[i];
+			bool failed = false;
+			for (uint32_t i = 0; i < j->nDeps; i++) {
+				const auto dep = j->deps()[i];
+				const auto state = XeBcs::outcome(fenceSignaled(dep), bcsFailed(dep));
+				if (state == XeBcs::Status::Failed) { failed = true; break; }
+				if (state == XeBcs::Status::Pending) j->deps()[keep++] = dep;
+			}
+			if (failed) { q->dependencyFailed = true; queueKickOff(q); break; }
 			j->nDeps = keep;
 			if (keep || !queueEmit(q, j->batch, j->seqno, &j->uf)) break;
 			q->jobHead = j->next;
@@ -5443,6 +5625,8 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 	if (lrCycled) wakeAll();   // lrmode: a deferred free's fallback wait (deferSealLr)
 	tlbStallCheck();   // rb8d: jobs waiting on a bind fence whose invalidation the GuC never answered
 	xeTlbWordPublish();   // tlbinring: backstop (every site that moves the done seqnos publishes already)
+	umaPoll();
+	bmgPoll();
 	deferReap();
 	ufAsyncRun();      // rb8e: bind user fences whose fence has signaled
 	bindPoke();        // rb8f: queued binds whose in-fences may have signaled
@@ -5451,7 +5635,7 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 	// re-runs on dma-fence callbacks. A 100 ms timer remains only as a net for a lost interrupt (1 ms polling without
 	// interrupts).
 	// lrmode: a pending LR cycle every 2 ms (min_run_period_lr_ms, a GuC that does not confirm)
-	if (pending || gUfaN || gBjN || gLrHead) {   // rb8e: pending bind user fences keep the net as well; rb8f: queued binds too
+	if (pending || gUfaN || gBjN || gLrHead || ((gUmaLate || gBmgLate) && !gSuspended && !gResetting)) {   // rb8e: pending bind user fences keep the net as well; rb8f: queued binds too
 		uint64_t deadline;
 		clock_interval_to_deadline(gLrHead ? 2 : gDev->irqOn ? 100 : 1, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(gWorkCall, deadline);
@@ -5496,7 +5680,7 @@ static void zombieFree();
 static void watchRun(thread_call_param_t, thread_call_param_t) {
 	const uint64_t now = nowNs(), limitMs = gJobTimeoutMs > 0 ? (uint64_t)gJobTimeoutMs : 0, limit = limitMs * 1000000ull;
 	bool outstanding = false, banned = false, kick = false;
-	const char *reset = gResetReq ? gResetWhy : nullptr;
+	const char *reset = __atomic_load_n(&gResetWhy, __ATOMIC_ACQUIRE);
 	xeTlbWordPublish();   // tlbinring: backstop for a job waiting in the ring for an invalidation
 	IOLockLock(gSchedLock);
 	gWatchArmed = false;
@@ -5508,7 +5692,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 			char wh[48];   // rb7o: a media queue's mask and the engine its last job started on, for the lines below
 			if (q->tdr) {
 				outstanding = true;
-				if (gGucState[g][q->gucId] & kSchedOff) {
+				if (XeBcs::mayPublish(q->dependencyFailed, (gGucState[g][q->gucId] & kSchedOff) != 0, false)) {
 					gTdrWait[g][q->gucId] = 0;
 					if (q->tdr == 1) {
 						gStats.tdrChecks++;
@@ -5549,6 +5733,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 					}
 					q->tdr = 0;
 				} else if (now - q->tdrSince > 5000000000ull) {
+					if (g && !XeBcs::mayPublish(q->dependencyFailed, false, true)) continue;
 					if (g) {
 						g2hLog("queue guc_id %u media: schedule disable not confirmed in 5 s: banned (no media GT reset)%s\n",
 							q->gucId, queueWhere(q, wh, sizeof(wh)));
@@ -5557,6 +5742,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 						banned = true;
 						q->tdr = 0;
 					} else {
+						if (q->kernel && !gXePlat->isDgfx && q->vm->asid == 0xffff1) { umaRequestResetLocked(gResetOkGen); continue; }
 						reset = "schedule disable not confirmed";
 						// catdiag: which queue, and the GuC scheduling messages around its error
 						g2hLog("queue guc_id %u (%s, class %u): schedule disable not confirmed in %llu ms (guc 0x%x%s): GT reset\n",
@@ -5599,6 +5785,10 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 			const int dom = g ? -1 : xeResetDomain(q->cls);
 			const bool stuck = dom >= 0 && xeStuckAfterReset(now, gDomResetNs[dom], q->wdSince, started);
 			if (!stuck && now - q->wdSince < (started ? limit : xeNotStartedLimitMs(limitMs) * 1000000ull)) continue;
+			if (!g && q->kernel && !gXePlat->isDgfx && q->vm->asid == 0xffff1) {
+				umaRequestResetLocked(gResetOkGen);
+				continue;
+			}
 			if (q->kernel && started) {
 				reset = "kernel job timed out";
 				continue;
@@ -5650,7 +5840,7 @@ static void xeGtReset(const char *why) {
 	if (!gDev || !gDev->up) return;
 	if (gSuspended || gDev->suspended || gWedged) {
 		g2hLog("GT reset (%s) not done: device %s\n", why, gWedged ? "wedged" : "suspended");
-		gResetReq = false;
+		__atomic_store_n(&gResetWhy, nullptr, __ATOMIC_RELEASE);
 		return;
 	}
 	g2hLog("GT reset: %s\n", why);
@@ -5668,6 +5858,13 @@ static void xeGtReset(const char *why) {
 	for (uint32_t i = 0; i < kMaxGucIds; i++) {
 		XeQueue *q = gQueueByGuc[0][i];
 		if (!q) continue;
+		if (q->dependencyFailed) {
+			if (err) continue;
+			q->confirmedOff = true;
+			queueBan(q);
+		}
+		// A reset cancels this private DMA window. Never replay it after releasing its wire.
+		if (!gXePlat->isDgfx && q->vm->asid == 0xffff1) { gUmaCopyOk = false; queueBan(q); }
 		const uint32_t done = seqnoOf(q->slot);
 		const bool pending = (int32_t)(done - q->submitted) < 0;
 		if (!q->kernel && !q->banned && (q->tdr == 2 || (pending && (slotWord(q->slot, 1) == done + 1 ||
@@ -5684,7 +5881,7 @@ static void xeGtReset(const char *why) {
 		q->lrStuck = false;   // lrmode: the engines were stopped (or the GPU stays stopped: wedged)
 		if (err) continue;
 		auto *regs = lrcRegs(q);
-		const bool off = q->banned || q->closed, replay = !off && pending;
+		const bool off = q->banned || q->closed || q->dependencyFailed, replay = !off && pending;
 		// lrmode: a queue its LR VM's preemption holds comes back registered but disabled, as confirmed off; the resume
 		// enables it (lrVmOn), and the GuC then runs what its ring holds (xe: submit_exec_queue returns early for a
 		// suspended queue, the resume's enable_scheduling runs it)
@@ -5703,7 +5900,7 @@ static void xeGtReset(const char *why) {
 		}
 	}
 	if (!err) gResetting = false;   // else wedged: nothing more goes to the hardware
-	gResetReq = false;
+	__atomic_store_n(&gResetWhy, nullptr, __ATOMIC_RELEASE);
 	if (err) {
 		gWedged = true;
 		for (uint32_t g = 0; g < 2; g++)
@@ -5718,7 +5915,8 @@ static void xeGtReset(const char *why) {
 	gStats.gtResets++;
 	gStats.resetBans += nBan;
 	gStats.resetReplays += nReplay;
-	if (!err) zombieFree();
+	if (!err) { zombieFree(); svResetMarks(); }
+	umaResetRecover(!err);
 	g2hLog("GT reset: %s (%u queues banned, %u replayed)\n", err ? "FAILED, the GPU stays stopped" : "done", nBan, nReplay);
 	xePowerEvent(4);
 	wakeAll();
@@ -5733,6 +5931,8 @@ void xeRequestGtResetFor(const char *why) { requestReset(why); }
 
 void xeShutdown() {
 	if (!gDev || !gDev->up || !gSchedLock) return;
+	// Retire the UMA queue while the GuC and interrupt handler can still reply.
+	xeUmaCopyStop();
 	IOLockLock(gSchedLock);
 	gResetting = true;
 	IOLockUnlock(gSchedLock);
@@ -5749,6 +5949,7 @@ void xeShutdown() {
 	IOLockLock(gDevLock);
 	gDev->gtStop();
 	IOLockUnlock(gDevLock);
+	umaResetRecover(false);
 }
 
 // Called by the interrupt handler after GT interrupts: runs the worker if jobs wait, frees wait for a TLB completion or
@@ -5790,20 +5991,29 @@ int xeWaitLatString(char *b, size_t len) {
 // which lets submitted jobs finish (2 s), disables scheduling and waits for SCHED_DONE, deregisters and waits for
 // DEREGISTER_DONE, and only then frees the LRC, the guc_id and the slot. A context the GuC does not confirm is off the
 // hardware keeps its LRC and ids (leaked rather than reused under a running engine).
-static void queueTeardown(XeQueue *q) {
+// Private queue retains its VM reference and hardware registration until retry.
+static XeQueue *gUmaRetireQueues; // gMoveLock
+static bool teardownLock(XeQueue *q, int64_t deadline) {
+	if (lockBefore(gSchedLock, deadline)) return true;
+	return XeBcs::retainQueue(gUmaRetireQueues, q);
+}
+static bool finishQueueTeardown(XeQueue *q, int64_t deadline, bool off, bool dereg);
+static bool queueTeardown(XeQueue *q, int64_t deadline = 0) {
+	// Already detached and deregistered. Never advance this slot twice.
+	if (q->ggttPending) return finishQueueTeardown(q, deadline, true, true);
 	const uint32_t g = gtIdx(q->eng->gt), id = q->gucId;
-	if (gResetting && !g) waitUntil(nullptr, (int64_t)(nowNs() + 10000000000ull), kWaitTeardown, [] { return !gResetting; });
+	if (gResetting && !g) waitUntil(nullptr, deadline ? deadline : (int64_t)(nowNs() + 10000000000ull), kWaitTeardown, [] { return !gResetting; });
 	// lrmode: an LR queue is not given the 2 s (its job may never end, and its VM's preemptions count it until it is
 	// off): disabled at once, as xe's kill does (guc_exec_queue_kill -> disable_scheduling(immediate))
-	waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitTeardown, [&] {
+	waitUntil(nullptr, deadline ? deadline : (int64_t)(nowNs() + 2000000000ull), kWaitTeardown, [&] {
 		return q->banned || q->vm->lr || (int32_t)(seqnoOf(q->slot) - q->submitted) >= 0;
 	});
-	IOLockLock(gSchedLock);
+	if (!teardownLock(q, deadline)) return false;
 	const bool detached = g == 1 && (q->mediaDetached || !gDev->mediaOn());
 	if (!detached) {
 		// Disable unfinished work immediately instead of waiting for the 640 ms preemption timeout.
-		if (!q->schedOffSent && !q->banned && (int32_t)(seqnoOf(q->slot) - q->submitted) < 0) queueMinPreempt(q);
-		queueSchedOff(q);   // unless the watchdog already did
+		if (!q->schedOffSent && !q->banned && (int32_t)(seqnoOf(q->slot) - q->submitted) < 0) queueMinPreempt(q, deadline);
+		queueSchedOff(q, deadline);   // unless the watchdog already did
 	}
 	gTdrWait[g][id] = 0;
 	IOLockUnlock(gSchedLock);
@@ -5813,15 +6023,18 @@ static void queueTeardown(XeQueue *q) {
 		off = dereg = !gDev->mediaQuiesceFailed();
 	} else {
 		// Allow 5 s for each confirmation before treating the context as a zombie.
-		off = !waitUntil(nullptr, (int64_t)(nowNs() + 5000000000ull), kWaitTeardown, [&] { return gGucState[g][id] & kSchedOff; });
-		dereg = false;
-		if (off) {
+		off = !waitUntil(nullptr, deadline ? deadline : (int64_t)(nowNs() + 5000000000ull), kWaitTeardown, [&] { return gGucState[g][id] & kSchedOff; });
+		dereg = deadline && off && (gGucState[g][id] & kDeregDone); // retry after missing the second lock
+		if (off && !dereg) {
 			uint32_t d[2] = {0x4503, id};
-			gDev->guc(d, 2, q->eng->gt);
-			dereg = !waitUntil(nullptr, (int64_t)(nowNs() + 5000000000ull), kWaitTeardown, [&] { return gGucState[g][id] & kDeregDone; });
+			gDev->guc(d, 2, q->eng->gt, deadline);
+			dereg = !waitUntil(nullptr, deadline ? deadline : (int64_t)(nowNs() + 5000000000ull), kWaitTeardown, [&] { return gGucState[g][id] & kDeregDone; });
 		}
 	}
-	IOLockLock(gSchedLock);
+	if (!teardownLock(q, deadline)) return false;
+	const bool advance = (off || gXePlat->isDgfx) && publishQueueStop(q, off);
+	if (!advance) dereg = false;
+	cancelPrivateBcs(q); // before slot generation advances, even for a zombie
 	gQueueByGuc[g][id] = nullptr;
 	for (XeQueue **pp = &q->vm->queues; *pp; pp = &(*pp)->vmNext)   // rb8c: off; gSlotGen moves next (fences signaled)
 		if (*pp == q) {
@@ -5829,12 +6042,22 @@ static void queueTeardown(XeQueue *q) {
 			break;
 		}
 	IOLockUnlock(gSchedLock);
-	IOLockLock(gResLock);
-	gSlotGen[q->slot]++;   // every fence the queue handed out now reads as signaled
-	IOLockUnlock(gResLock);
+	if (advance) {
+		retireQueueSurfaces(q);
+		IOLockLock(gResLock);
+		gSlotGen[q->slot]++;
+		IOLockUnlock(gResLock);
+	}
+	return finishQueueTeardown(q, deadline, off, dereg);
+}
+static bool finishQueueTeardown(XeQueue *q, int64_t deadline, bool off, bool dereg) {
+	const uint32_t g = gtIdx(q->eng->gt), id = q->gucId;
 	// rb8d: the window's PTEs cleared and the GGTT TLBs invalidated, waited for (ggttClear), while the slot (whose GGTT
 	// window this is) is still this queue's: not under gResLock. WAS under it, with the unawaited MMIO invalidation.
-	if (dereg) gDev->ggttClear(q->lrcGgtt, q->lrcLen, q->eng->gt);
+	if (dereg && !gDev->ggttClear(q->lrcGgtt, q->lrcLen, q->eng->gt, uint64_t(deadline)) && deadline) {
+		q->ggttPending = true;
+		return XeBcs::retainQueue(gUmaRetireQueues, q);
+	}
 	IOLockLock(gResLock);
 	if (dereg) {
 		idFree(gSlotBits, q->slot);
@@ -5853,19 +6076,22 @@ static void queueTeardown(XeQueue *q) {
 		gStats.queuesLeaked++;
 		g2hLog("queue guc_id %u%s: GuC did not confirm %s; LRC, ids and VM kept%s\n", id, g ? " media" : "",
 			off ? "deregistration" : "schedule disable", g ? "" : " until a GT reset");
+		const bool privateBcs = !gXePlat->isDgfx && q->vm->asid == 0xffff1;
 		IOLockLock(gResLock);
 		q->reapNext = gZombies;
 		gZombies = q;
 		IOLockUnlock(gResLock);
-		if (!g) requestReset("a context the GuC did not confirm off");
+		if (!g && privateBcs) umaRequestResetLocked(gResetOkGen);
+		else if (!g) requestReset("a context the GuC did not confirm off");
 		wakeAll();
 		schedKick();
-		return;
+		return false;
 	}
 	wakeAll();
 	schedKick();
-	vmPut(q->vm);
+	vmPut(q->vm, deadline);
 	IOFree(q, sizeof(*q));
+	return true;
 }
 
 // After a GT reset: the primary GT's zombies (queueTeardown) are off the hardware for good; their LRC, ids and VM go.
@@ -5878,16 +6104,21 @@ static void zombieFree() {
 			pp = &q->reapNext;
 			continue;
 		}
+		if (gSlotGen[q->slot] == q->gen && !publishQueueStop(q, true)) { pp = &q->reapNext; continue; }
 		*pp = q->reapNext;
 		q->reapNext = list;
 		list = q;
 	}
 	IOLockUnlock(gResLock);
 	// rb8d: each window cleared and invalidated (waited for, ggttClear) outside gResLock, then the ids go
-	for (XeQueue *q = list; q; q = q->reapNext) gDev->ggttClear(q->lrcGgtt, q->lrcLen, 0);
+	for (XeQueue *q = list; q; q = q->reapNext) {
+		if (gSlotGen[q->slot] == q->gen) retireQueueSurfaces(q);
+		gDev->ggttClear(q->lrcGgtt, q->lrcLen, 0);
+	}
 	IOLockLock(gResLock);
 	for (XeQueue *q = list; q; q = q->reapNext) {
 		idFree(gSlotBits, q->slot);
+		if (gSlotGen[q->slot] == q->gen) gSlotGen[q->slot]++;
 		idFree(gGucIdBits[0], q->gucId);
 		dsEntryPut(q);
 	}
@@ -5919,6 +6150,10 @@ static void queueClose(XeQueue *q) {
 	IOLockLock(gSchedLock);
 	q->closed = true;
 	if (q->dsArmed) dsExit(q, &gStats.dsOtherExits);   // direct submission: out first; the teardown waits for the no-op
+	if (!gXePlat->isDgfx && q->jobHead) {
+		q->firstDropped = q->jobHead->seqno;
+		q->droppedJobs = q->dependencyFailed = true;
+	}
 	queueDropJobs(q);
 	for (XeQueue **pp = &gSchedHead; *pp; pp = &(*pp)->schedNext)
 		if (*pp == q) {
@@ -5986,7 +6221,6 @@ static void dumpBatch(XeVm *vm, uint64_t va, uint16_t cls) {
 // over each block; asynchronous, the BO keeps the job's fence (its kernel fence in Linux), which binds of the BO hand
 // on as their out-fence and CPU maps wait for.
 static XeVm *gMigVm;
-static XeQueue *gMigQ;
 static bool gClearOk;
 static constexpr uint64_t kIdentVa = 1ull << 40;   // 1 TB, a level-2 table of its own
 // The same identity once more with PAT 12, XE_CACHE_NONE_COMPRESSION (xe_migrate_prepare_vm: "Identity map the entire
@@ -6034,11 +6268,11 @@ static uint32_t migWindowSeal(BindCtx *ctx, XeVm *jobsOf = nullptr) {
 // per window (debug.intelxe.stats "migrate windows (rb8e)"). seq 0: nothing was unmapped.
 enum : uint32_t { kMigWinMove, kMigWinSurf, kMigWinRead, kMigWinN };
 static struct { uint32_t sealed[kMigWinN], awaited, kept[kMigWinN], maxUs; uint64_t us; } gMigWinSt;
-static bool migWindowAwait(uint32_t seq, uint32_t kind) {
+static bool migWindowAwait(uint32_t seq, uint32_t kind, int64_t deadline = 0) {
 	gMigWinSt.sealed[kind]++;
 	if (!seq) return true;
 	const uint64_t t0 = nowNs();
-	const bool done = tlbSeqDone(seq) || tlbWait(nullptr, seq);
+	const bool done = tlbSeqDone(seq) || (deadline ? !waitUntil(nullptr, deadline, kWaitKernel, [&] { return tlbSeqDone(seq); }) : tlbWait(nullptr, seq));
 	const uint64_t us = (nowNs() - t0) / 1000;
 	gMigWinSt.awaited++;
 	gMigWinSt.us += us;
@@ -6050,7 +6284,6 @@ static bool migWindowAwait(uint32_t seq, uint32_t kind) {
 	return done;
 }
 static int migrateInit() {
-	if (!gMoveLock) gMoveLock = IOLockAlloc();
 	if (gMigVm) return 0;
 	XeVm *vm = vmCreate(0xffff1);
 	if (!vm) return ENOMEM;
@@ -6084,7 +6317,7 @@ static int migrateInit() {
 
 // Clear the BO's VRAM; bo->clear is the fence of the (last) job. Commands are split into jobs of at most 1536 dwords.
 static int vramClear(XeBo *bo) {
-	if (!gMigQ) return ENXIO;
+	if (!gXePlat->isDgfx || !gMigQ) return ENXIO;
 	static constexpr uint32_t kMax = 1536;
 	auto *cmd = static_cast<uint32_t *>(IOMalloc(kMax * 4));
 	if (!cmd) return ENOMEM;
@@ -6189,7 +6422,7 @@ static void vramListFree(VramList *l) {
 // MEM_COPY of `size` bytes (64 KB granular, as the blocks are) from the blocks of src to those of dst. *out: the fence
 // of the last job.
 static int vramCopy(VBlock *src, VBlock *dst, uint64_t size, XeFence *out, bool comp = false) {
-	if (!gMigQ) return ENXIO;
+	if (!gXePlat->isDgfx || !gMigQ) return ENXIO;
 	static constexpr uint32_t kMax = 1500, kChunk = 8u << 20;
 	auto *cmd = static_cast<uint32_t *>(IOMalloc(kMax * 4));
 	if (!cmd) return ENOMEM;
@@ -6612,7 +6845,7 @@ static int vramCopyToSys(XeBo *bo, IOBufferMemoryDescriptor *sys, const DmaMap &
 static int boMoveSys(XeClientState *c, XeBo *bo) {
 	if (!bo->vram) return 0;
 	if (bo->pins || bo->scanout || bo->migrating || bo->noMove || bo->mapped || bo->cpuMaps) return EBUSY;
-	if (!gMigQ || !gMigVm || !gMoveLock) return ENXIO;
+	if (!gXePlat->isDgfx || !gMigQ || !gMigVm || !gMoveLock) return ENXIO;
 	IOBufferMemoryDescriptor *sys = gDev->allocSys(bo->size, false);
 	if (!sys) return ENOMEM;
 	DmaMap dma;
@@ -7055,7 +7288,7 @@ static int revokeVerify(IOMemoryDescriptor *named, uint64_t size, uint64_t phys)
 // Revoke bo (c->lock held, held: what else the caller holds, as boMove): its one live map cm moves with it to new system
 // pages. 0: the BO lives in system memory now; otherwise it is where it was (EBUSY / EAGAIN / ENOMEM / EIO).
 static int boRevoke(XeClientState *c, XeBo *bo, XeCpuMap *cm, const MoveHeld &held) {
-	if (gRevokeLatched || !gMigQ || !gMigVm || !gMoveLock || gSuspended) return EPERM;
+	if (!gXePlat->isDgfx || gRevokeLatched || !gMigQ || !gMigVm || !gMoveLock || gSuspended) return EPERM;
 	if (bo->revokeKeep[0] || bo->revokeKeep[1]) return EBUSY;   // a redirect reached its map before (Broken, back in VRAM)
 	gRvSt.tried++;
 	const uint64_t size = bo->size;
@@ -7805,18 +8038,21 @@ struct DepList {
 };
 
 static int collectDeps(XeClientState *c, const SyncList &sl, DepList &deps) {
-	for (uint32_t i = 0; i < sl.n; i++) {
-		const drm_xe_sync &s = sl.s[i];
-		if (s.flags & DRM_XE_SYNC_FLAG_SIGNAL) continue;
-		int err = waitMaterialized(c, s);
-		if (err) return err;
+	const bool uma = !gXePlat->isDgfx;
+	return XeBcs::snapshotInputs(sl.n, uma, [&](unsigned i) {
+		const auto &s = sl.s[i];
+		return (s.flags & DRM_XE_SYNC_FLAG_SIGNAL) ? 0 : waitMaterialized(c, s);
+	}, [&](unsigned i) -> int {
+		const auto &s = sl.s[i];
+		if (s.flags & DRM_XE_SYNC_FLAG_SIGNAL) return 0;
+		int err;
 		XeSyncobj *so;
 		uint64_t point;
 		if ((err = syncWaitTarget(c, s, &so, &point))) return err;
 		SyncGuard g(so);
-		syncValue(so);   // prune signaled history
+		const auto value = syncValue(so);   // prune signaled history
 		XeFence found;
-		if (!syncFind(so, point, &found)) continue;   // every point up to it signaled and pruned
+		if (!syncFind(so, point, &found)) return uma && !(point && value >= point) ? EAGAIN : 0;
 		const uint32_t span = point ? 0 : syncBinSpan(so);   // rb7t: binary: its entry (or a sync file's entries)
 		for (uint32_t k = 0; k < so->n; k++) {
 			const XeFence &f = so->f[k];
@@ -7824,8 +8060,8 @@ static int collectDeps(XeClientState *c, const SyncList &sl, DepList &deps) {
 			if (!point && k >= span) break;
 			if (!fenceSignaled(f) && !deps.add(f)) return ENOMEM;
 		}
-	}
-	return 0;
+		return 0;
+	});
 }
 
 // User fences (DRM_XE_SYNC_TYPE_USER_FENCE, DRM_IOCTL_XE_WAIT_USER_FENCE), for debug.intelxe.stats: execs with one; bind
@@ -8219,7 +8455,7 @@ static int queueExec(XeQueue *q, uint64_t batch, const DepList &deps, XeFence *o
 		if (deps.n) gCostSt.execDepDsExits++;   // rb8cost: an in-fence took the queue out of direct mode (gSchedLock)
 		dsExit(q, &gStats.dsOtherExits);
 	}
-	if (q->banned || q->closed || gWedged) {
+	if (q->dependencyFailed || q->banned || q->closed || gWedged) {
 		err = ECANCELED;
 	} else if (j && q->jobCount >= kMaxJobsPerQueue) {
 		err = EAGAIN;   // xe_exec_ioctl: job_cnt >= XE_MAX_JOB_COUNT_PER_EXEC_QUEUE (WAS unbounded: kernel memory per job)
@@ -9028,6 +9264,7 @@ void xeClientLeave(XeClientState *c) {
 	IOLockUnlock(c->lock);
 }
 
+static void surfClose(XeClientState *c);
 void xeClientDestroy(XeClientState *c) {
 	IOLockLock(gClientsLock);
 	for (XeClientState **pp = &gClients; *pp; pp = &(*pp)->next)
@@ -9035,7 +9272,7 @@ void xeClientDestroy(XeClientState *c) {
 			*pp = c->next;
 			break;
 		}
-	if (gSVLayoutReader == c) gSVLayoutReader = nullptr;
+	if (c->layoutReader) { c->layoutReader = false; --gSVLayoutReaders; }
 	IOLockUnlock(gClientsLock);
 	IOLockLock(c->lock);
 	c->dying = true;
@@ -9055,6 +9292,7 @@ void xeClientDestroy(XeClientState *c) {
 		clock_interval_to_deadline(10, kMillisecondScale, &deadline);
 		IOLockSleepDeadline(c->lock, &c->busy, deadline, THREAD_UNINT);
 	}
+	surfClose(c);
 	// rb8e: its bind user fences: the ready ones written. rb8f: the rest kept until they are ready while the process
 	// lives (user_fence_worker writes while the mm has users), bounded (xeUfOrphanAction); WAS dropped here
 	ufAsyncRun(c);
@@ -9239,6 +9477,7 @@ static uint32_t boMapNew(XeClientState *c, XeBo *bo) {
 // the same type again to find the mapping it removes, so a request while a mapping of it is still there (live) is
 // answered as before: refusing it would leave that mapping in place for good. A purged BO has none (purgeBlocked).
 static bool mapRefused(const XeBo *bo, bool live, IOReturn *why) {
+	if (bo && bo->surfShared) { if (why) *why = kIOReturnNotPermitted; return true; }
 	if (!bo || !bo->purgeTrack || bo->purgeState == kMadvWillneed || live) return false;
 	*why = bo->purgeState == kMadvDontneed ? kIOReturnBusy : kIOReturnBadArgument;
 	gPurgeSt.mmapRefused++;
@@ -9326,7 +9565,7 @@ IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, 
 		boPut(bo);
 		return m;
 	}
-	if (bo && !bo->vram && bo->sys) {
+	if (bo && !bo->surfShared && !bo->vram && bo->sys) {
 		*wc = xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC);
 		bo->sys->retain();
 		m = bo->sys;
@@ -9510,7 +9749,7 @@ struct SurfVram {
 };
 static SurfVram *gSV;
 static IOLock *gSVLock, *gSVCopyLock;
-static uint64_t gSVBytes, gSVCookie;
+static uint64_t gSVCookie;
 static uint32_t gSVGen;
 static void pmAdd(XeBo *bo) {
 	if (!gXePlat->isDgfx) return;
@@ -9726,7 +9965,10 @@ int xeSuspend() {
 	gSuspended = true;
 	if (gDsQ) dsExit(gDsQ, &gStats.dsOtherExits);   // direct submission: out, so the queue drains below
 	IOLockUnlock(gSchedLock);
-	if (waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel, [] { return queuesIdle(true); })) {
+	// Drain any UMA copy that entered before the suspend gate closed.
+	const int64_t pmDeadline = (int64_t)(nowNs() + 2000000000ull);
+	umaStop(pmDeadline, false);
+	if (waitUntil(nullptr, pmDeadline, kWaitKernel, [] { return queuesIdle(true); })) {
 		IOLockLock(gSchedLock);   // what still runs after 2 s will not finish: banned (xe_guc_submit_stop)
 		for (uint32_t g = 0; g < 2; g++)
 			for (uint32_t i = 0; i < kMaxGucIds; i++)
@@ -9794,10 +10036,18 @@ int xeSuspend() {
 	IOLockLock(gSchedLock);
 	gResetting = true;   // nothing more goes to the GuC until resume registers the queues again
 	IOLockUnlock(gSchedLock);
+	const bool needReset = umaNeedsReset();
 	IOLockLock(gDevLock);
 	boostSleep();   // slpcboost: a lease ends with the sleep
+	const uint32_t beforeStop = gResetOkGen;
+	if (needReset) {
+		gDev->gtStop();
+		if (beforeStop == gResetOkGen) g2hLog("UMA suspend: GDRST unconfirmed, DMA remains isolated\n");
+	} // soft GuC reset alone cannot release DMA
 	gDev->gpuSuspend();
 	IOLockUnlock(gDevLock);
+	umaResetRecover(false, (uint64_t)pmDeadline);
+	gUmaSleepReset = beforeStop != gResetOkGen; // GGTT cleanup waits for a live device
 	lrcSuspendSave();   // after the GuC soft reset: no context save can follow
 	return err;
 }
@@ -9916,6 +10166,8 @@ int xeResume() {
 	IOLockLock(gSchedLock);
 	gSuspended = false;
 	IOLockUnlock(gSchedLock);
+	if (gUmaSleepReset) { zombieFree(); svResetMarks(); gUmaSleepReset = false; }
+	umaResetRecover(true);
 	g2hLog("resume: %u VRAM BOs restored, copy %d\n", n, err);
 	gPmSt.restored = n;
 	gPmSt.restoreErr = err;
@@ -10010,7 +10262,7 @@ int xeDispGgttFree(uint32_t ggtt) {
 // consumer takes the fences up to a usage (dma_resv_iter: READER = writes, WRITER = writes and reads) into one of its own
 // timeline syncobjs, so its exec waits for them in the job FIFO. Signaled fences are pruned whenever a surface is
 // touched and a surface left without fences is dropped, so the 1024 entries only ever hold live fences: a full table
-// is ENOSPC, never an eviction of something live. gSurfLock is a leaf (fenceSignaled reads memory only).
+// is ENOSPC, never an eviction of something live. gSurfLock nests gSVLock for writer evidence.
 static constexpr uint32_t kSurfEntries = 1024, kSurfBuckets = 256;
 static constexpr uint32_t kSurfFences = INTELXE_SURFACE_FENCE_MAX_WRITE + INTELXE_SURFACE_FENCE_MAX_READ;
 enum : uint8_t { kUsageWrite = 1, kUsageRead = 2 };
@@ -10020,6 +10272,9 @@ struct SurfEntry {
 	uint16_t next;              // hash chain or free list: index + 1, 0 = end
 	uint8_t n;
 	SurfFence f[kSurfFences];
+	bool reserved, published, isolated;
+	XeBcs::Imports imports;
+	SurfFence dma;
 };
 static SurfEntry *gSurf;
 static uint16_t gSurfHash[kSurfBuckets], gSurfFree;
@@ -10027,13 +10282,50 @@ static uint32_t gSurfCount;
 static bool gSurfInit;
 static IOLock *gSurfLock;
 
+// Overflow is rare. Treat even one live syncobj (including an exported fd)
+// as a potential reference. Never block a scheduler writer on a surface lock.
+static bool failureLive(uint32_t slot, uint32_t gen) {
+	if (XeBcs::exportedFailureLive(gSyncLive, gSyncFileLive) || gSchedHead || !gSurfLock || !IOLockTryLock(gSurfLock)) return true;
+	bool live = false;
+	for (unsigned i = 0; gSurf && !live && i < kSurfEntries; ++i) {
+		const auto &e = gSurf[i];
+		for (unsigned j = 0; j < e.n; ++j)
+			if (e.f[j].slot == slot && e.f[j].gen == gen) { live = true; break; }
+	}
+	IOLockUnlock(gSurfLock);
+	return live;
+}
+static XeBcs::BcsGeneration gSurfaceStop[kSlots]; // gSurfLock, including the gap before gSlotGen advances
+static void retireQueueSurfaces(XeQueue *q) {
+	if (gXePlat->isDgfx || q->kernel || !gSurfLock) return;
+	const XeBcs::BcsGeneration last{q->slot, q->gen, q->lastHwDone};
+	IOLockLock(gSurfLock);
+	gSurfaceStop[q->slot] = last;
+	for (unsigned i = 0; gSurf && i < kSurfEntries; ++i) {
+		auto &e = gSurf[i];
+		uint8_t keep = 0;
+		for (unsigned j = 0; j < e.n; ++j) {
+			const auto &f = e.f[j];
+			if (!XeBcs::retireSurface({f.slot, f.gen, f.seqno}, last)) e.f[keep++] = f;
+		}
+		e.n = keep;
+	}
+	IOLockUnlock(gSurfLock);
+}
+static bool hwDone(const XeFence &f) {
+	if (f.slot >= kSlots) return false;
+	const uint32_t done = seqnoOf(f.slot);
+	__sync_synchronize(); // queueBan publishes the ban generation before a synthetic seqno
+	return XeBcs::completed(gSlotBanGen[f.slot] == f.gen, gSlotGen[f.slot], f.gen, done, f.seqno);
+}
 static bool surfSignaled(const SurfFence &f) { return fenceSignaled(XeFence{0, f.slot, f.gen, f.seqno}); }
 static uint32_t surfBucket(uint32_t id) { return (id * 2654435761u) >> 24; }   // 8 bits
 
 static void surfPrune(SurfEntry *e) {
 	uint8_t keep = 0;
 	for (uint8_t i = 0; i < e->n; i++)
-		if (!surfSignaled(e->f[i])) e->f[keep++] = e->f[i];
+		if (gXePlat->isDgfx ? !surfSignaled(e->f[i]) : !hwDone({0, e->f[i].slot, e->f[i].gen, e->f[i].seqno}))
+			e->f[keep++] = e->f[i];
 	e->n = keep;
 }
 
@@ -10063,7 +10355,7 @@ static SurfEntry *surfGet(uint32_t id, bool create) {
 		SurfEntry *e = &gSurf[k - 1];
 		if (e->id != id) continue;
 		surfPrune(e);
-		if (!e->n && !create) {
+		if (!e->n && !create && !e->reserved && !e->imports.inFlightImports) {
 			surfDrop(k - 1);
 			return nullptr;
 		}
@@ -10074,7 +10366,7 @@ static SurfEntry *surfGet(uint32_t id, bool create) {
 		for (uint32_t i = 0; i < kSurfEntries; i++)
 			if (gSurf[i].id) {
 				surfPrune(&gSurf[i]);
-				if (!gSurf[i].n) surfDrop(i);
+				if (!gSurf[i].n && !gSurf[i].reserved && !gSurf[i].imports.inFlightImports) surfDrop(i);
 			}
 	if (!gSurfFree) return nullptr;
 	const uint32_t i = gSurfFree - 1u;
@@ -10116,23 +10408,48 @@ static int surfAdd(SurfEntry *e, const XeFence &x, uint8_t usage) {
 }
 
 // The fences of `id` up to `usage` (unsignaled), copied out. gSurfLock taken here.
-static uint32_t surfCollect(uint32_t id, uint8_t usage, SurfFence *out) {
+static int surfCollect(uint32_t id, uint8_t usage, SurfFence *out, XeBo *reserve = nullptr, bool importing = false) {
 	IOLockLock(gSurfLock);
-	uint32_t n = 0;
-	if (SurfEntry *e = surfGet(id, false))
-		for (uint8_t i = 0; i < e->n; i++)
-			if (e->f[i].usage <= usage) out[n++] = e->f[i];
+	int n = 0;
+	SurfEntry *e = surfGet(id, reserve != nullptr);
+	if (!e && reserve) n = -1;
+	if (e) {
+		if (e->reserved && !XeBcs::allowImport(reserve != nullptr, importing, e->published, e->isolated)) n = -1;
+		else {
+			if (reserve) {
+				e->reserved = true;
+				__atomic_store_n(&reserve->copying, true, __ATOMIC_RELEASE);
+			}
+			for (uint8_t i = 0; i < e->n; i++)
+				if (e->f[i].usage <= usage) out[n++] = e->f[i];
+			if (e->reserved && e->published && e->dma.usage <= usage) out[n++] = e->dma;
+		}
+	}
 	IOLockUnlock(gSurfLock);
 	return n;
 }
 
+// The reservation owns a dedicated registry slot, independent of user fence capacity.
+static void surfDma(uint32_t sid, const XeFence *f = nullptr, bool toSys = false, bool isolate = false) {
+	if (!sid) return;
+	IOLockLock(gSurfLock);
+	if (auto *e = surfGet(sid, false)) {
+		e->isolated = isolate;
+		e->reserved = isolate || f;
+		e->published = f != nullptr;
+		if (f) e->dma = {f->slot, f->gen, f->seqno, (uint8_t)(toSys ? kUsageRead : kUsageWrite)};
+		if (!e->reserved && !e->n && !e->imports.inFlightImports) surfDrop((uint32_t)(e - gSurf));
+	}
+	IOLockUnlock(gSurfLock);
+}
+
 // The unsignaled fences a wait on (so, point) stands for (collectDeps without waiting for materialization): EAGAIN if
 // the point has no fence yet.
-static int syncPointFences(XeSyncobj *so, uint64_t point, DepList &deps) {
+static int syncPointFences(XeSyncobj *so, uint64_t point, DepList &deps, XeFence &proof) {
 	SyncGuard g(so);
-	syncValue(so);   // prune signaled history
 	XeFence found;
 	if (!syncFind(so, point, &found)) return point && syncValue(so) >= point ? 0 : EAGAIN;
+	proof = found;
 	const uint32_t span = point ? 0 : syncBinSpan(so);   // rb7t: see collectDeps
 	for (uint32_t k = 0; k < so->n; k++) {
 		const XeFence &f = so->f[k];
@@ -10143,22 +10460,98 @@ static int syncPointFences(XeSyncobj *so, uint64_t point, DepList &deps) {
 	return 0;
 }
 
+// Ticket identity is the stable SurfEntry slot plus (syncobj, point). Timeline
+// compaction can coalesce ready values without touching this side table.
+static void surfRelease(XeClientState *c, XeSyncobj *so, uint32_t handle) {
+	if (!gSurfLock || !gSurf || gXePlat->isDgfx) return;
+	IOLockLock(gSurfLock);
+	for (unsigned i = 0; i < kSurfEntries; ++i)
+		if (gSurf[i].imports.inFlightImports) gSurf[i].imports.release(c, so, handle);
+	IOLockUnlock(gSurfLock);
+	wakeAll();
+}
+static void surfClose(XeClientState *c) { surfRelease(c, nullptr, 0); }
+
+struct SurfExec {
+	bool claimed = false;
+	void claim(XeClientState *c, const SyncList &sl) {
+		for (unsigned j = 0; j < sl.n; ++j) {
+			const auto &s = sl.s[j];
+			if ((s.flags & DRM_XE_SYNC_FLAG_SIGNAL) || s.type != DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ) continue;
+			auto *so = static_cast<XeSyncobj *>(c->syncs.get(s.handle));
+			if (!so || !__atomic_load_n(&so->anchors, __ATOMIC_ACQUIRE)) continue;
+			IOLockLock(gSurfLock);
+			for (unsigned i = 0; i < kSurfEntries; ++i) {
+				auto &imports = gSurf[i].imports;
+				if (!imports.inFlightImports) continue;
+				for (auto &t : imports.tickets) claimed |= t.claim(c, so, s.timeline_value, this);
+			}
+			IOLockUnlock(gSurfLock);
+		}
+	}
+	void finish(const XeFence *f) {
+		if (!claimed) return;
+		IOLockLock(gSurfLock);
+		for (unsigned i = 0; i < kSurfEntries; ++i) {
+			auto &e = gSurf[i];
+			if (!e.imports.inFlightImports) continue;
+			for (auto &t : e.imports.tickets) if (t.owner == this) {
+				if (!f && t.unclaim()) continue;
+				surfPrune(&e);
+				if (f && surfAdd(&e, *f, t.write ? kUsageWrite : kUsageRead)) e.reserved = e.isolated = true;
+				e.imports.drop(t);
+			}
+		}
+		claimed = false;
+		IOLockUnlock(gSurfLock);
+		wakeAll();
+	}
+	~SurfExec() { finish(nullptr); }
+};
+
 static int surfaceAttach(XeClientState *c, const drm_intelxe_surface_fence_attach &a) {
 	if (!a.surface_id || a.pad || (a.flags != INTELXE_SURFACE_FENCE_WRITE && a.flags != INTELXE_SURFACE_FENCE_READ)) return EINVAL;
 	auto *so = static_cast<XeSyncobj *>(c->syncs.get(a.syncobj));
 	if (!so) return ENOENT;
 	DepList fl;
-	int err = syncPointFences(so, a.point, fl);
+	XeFence proof = {0, ~0u, 0, 0};
+	int err = syncPointFences(so, a.point, fl, proof);
 	if (err || !fl.n) return err;
 	const uint8_t usage = a.flags == INTELXE_SURFACE_FENCE_WRITE ? kUsageWrite : kUsageRead;
 	IOLockLock(gSurfLock);
+	if (!gXePlat->isDgfx) {
+		uint32_t keep = 0;
+		for (uint32_t i = 0; i < fl.n; ++i) {
+			const auto &f = fl.f[i];
+			if (f.slot < kSlots) {
+				const auto &last = gSurfaceStop[f.slot];
+				const XeBcs::Proof p{f.slot, f.gen, f.seqno};
+				const auto state = XeBcs::attachStatus(p, last, gSlotGen[f.slot], bcsFailed(f));
+				if (state == XeBcs::Status::Failed) { err = EIO; break; }
+				if (state == XeBcs::Status::Completed) continue;
+			}
+			fl.f[keep++] = f;
+		}
+		fl.n = keep;
+		if (err || !keep) { IOLockUnlock(gSurfLock); return err; }
+	}
 	SurfEntry *e = surfGet(a.surface_id, true);
 	if (!e) err = ENOSPC;
+	if (e && e->reserved) {
+		bool matched = hwDone(proof);
+		for (unsigned i = 0; i < e->n; ++i) {
+			const auto &p = e->f[i];
+			if (p.slot == proof.slot && p.gen == proof.gen && p.usage <= usage && (int32_t)(p.seqno - proof.seqno) >= 0) matched = true;
+		}
+		if (!XeBcs::canAttach(XeBcs::phase(true, e->published, e->isolated), matched)) err = EBUSY;
+		else fl.n = 0; // EXEC already registered this batch
+	}
 	for (uint32_t i = 0; e && i < fl.n && !err; i++) err = surfAdd(e, fl.f[i], usage);
-	if (e && !e->n) surfDrop((uint32_t)(e - gSurf));
+	if (e && !e->n && !e->reserved && !e->imports.inFlightImports) surfDrop((uint32_t)(e - gSurf));
 	IOLockUnlock(gSurfLock);
+	if (!err && !gXePlat->isDgfx) wakeAll();
 	if (err == ENOSPC) gStats.surfFull++;
-	else gStats.surfAttach++;
+	else if (!err) gStats.surfAttach++;
 	return err;
 }
 
@@ -10166,17 +10559,66 @@ static int surfaceImport(XeClientState *c, drm_intelxe_surface_fence_import &m) 
 	if (m.flags != INTELXE_SURFACE_FENCE_READER && m.flags != INTELXE_SURFACE_FENCE_WRITER) return EINVAL;
 	auto *so = static_cast<XeSyncobj *>(c->syncs.get(m.syncobj));
 	if (!so) return ENOENT;
-	SurfFence f[kSurfFences];
-	const uint32_t n = surfCollect(m.surface_id, m.flags == INTELXE_SURFACE_FENCE_READER ? kUsageWrite : kUsageRead, f);
-	SyncGuard g(so);
+	SurfFence f[kSurfFences + 2];
+	const auto usage = m.flags == INTELXE_SURFACE_FENCE_READER ? kUsageWrite : kUsageRead;
+	uint32_t n = 0;
+	SurfEntry *ticket = nullptr;
+	XeBcs::Imports::Ticket *claim = nullptr;
+	bool shared = false;
+	if (!gXePlat->isDgfx && gSVLock) {
+		IOLockLock(gSVLock);
+		for (auto *v = gSV; v; v = v->next) if (v->sid == m.surface_id) { shared = true; break; }
+		IOLockUnlock(gSVLock);
+	}
+	SyncGuard g(so); // serialize ticket allocation and publication against shared-object reset
+	if (!shared) {
+		const int count = surfCollect(m.surface_id, usage, f, nullptr, true);
+		if (count < 0) return EBUSY;
+		n = (uint32_t)count;
+	} else {
+		if (!m.surface_id) return EINVAL;
+		IOLockLock(gSurfLock);
+		ticket = surfGet(m.surface_id, true);
+		if (!ticket || (ticket->reserved && !XeBcs::allowImport(false, true, ticket->published, ticket->isolated)) || !(claim = ticket->imports.add(c, so, m.syncobj, m.flags == INTELXE_SURFACE_FENCE_WRITER, so->anchors))) {
+			IOLockUnlock(gSurfLock);
+			return ticket ? EBUSY : ENOSPC;
+		}
+		for (unsigned i = 0; i < ticket->n; ++i) if (ticket->f[i].usage <= usage) f[n++] = ticket->f[i];
+		if (ticket->published) f[n++] = ticket->dma;
+		IOLockUnlock(gSurfLock);
+	}
 	const uint64_t base = syncLastSubmitted(so);
+	if (claim) {
+		if (base >= ~0ull - n) {
+			IOLockLock(gSurfLock);
+			ticket->imports.drop(*claim);
+			IOLockUnlock(gSurfLock);
+			wakeAll();
+			return EOVERFLOW;
+		}
+		f[n++] = {~0u, 0, 0, 0}; // ready sentinel, ordered after the actual dependencies
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		const uint32_t before = so->n;
 		syncAdd(so, XeFence{base + 1 + i, f[i].slot, f[i].gen, f[i].seqno});
-		if (so->n == before) return ENOMEM;
+		if (so->n == before) {
+			if (ticket) {
+				so->n -= i;
+				IOLockLock(gSurfLock);
+				ticket->imports.drop(*claim);
+				IOLockUnlock(gSurfLock);
+				wakeAll();
+			}
+			return ENOMEM;
+		}
 	}
 	m.count_out = n;
 	m.point_out = n ? base + n : 0;
+	if (claim) {
+		IOLockLock(gSurfLock);
+		claim->point = m.point_out;
+		IOLockUnlock(gSurfLock);
+	}
 	if (n) {
 		gStats.surfImport++;
 		wakeAll();   // waiters for the materialization of these points
@@ -10187,7 +10629,9 @@ static int surfaceImport(XeClientState *c, drm_intelxe_surface_fence_import &m) 
 static int surfaceWait(XeClientState *c, const drm_intelxe_surface_fence_wait &w) {
 	if (w.flags != INTELXE_SURFACE_FENCE_READER && w.flags != INTELXE_SURFACE_FENCE_WRITER) return EINVAL;
 	SurfFence f[kSurfFences];
-	const uint32_t n = surfCollect(w.surface_id, w.flags == INTELXE_SURFACE_FENCE_READER ? kUsageWrite : kUsageRead, f);
+	const int count = surfCollect(w.surface_id, w.flags == INTELXE_SURFACE_FENCE_READER ? kUsageWrite : kUsageRead, f);
+	if (count < 0) return EBUSY;
+	const uint32_t n = (uint32_t)count;
 	return waitUntil(c, w.timeout_ns, kWaitSurface, [&] {
 		for (uint32_t i = 0; i < n; i++)
 			if (!surfSignaled(f[i])) return false;
@@ -10222,7 +10666,7 @@ static SVStats gSVSt;
 //     (a full-screen app's own drawable) is still shared, none is made. 0: as rb7p (WindowServer makes them).
 //   debug.intelxe.surfvram_list: every live backing with its creator, age, size class and counters, and the event ring.
 int gSurfVramWsFull = 1;
-struct SvCreator { thread_t th; int pid; char name[24]; };
+struct SvCreator { thread_t th; int pid; char name[24]; uint32_t sid; XeBcs::Layout layout; XeBo *prepared; };
 static SvCreator gSVCreating[8];                 // gSVLock: the SURFACE_VRAM creates in flight (xeSurfAdopt names them)
 static struct { uint32_t wsCreates, wsBig, wsBigImportOnly, wsBigImported, wsBigPrivate, wsBigMade, frameUnknown;
 	uint32_t dirtyBy[11];                          // SURFACE_DIRTY failures by NMX_SV_* status; [10]: the call itself failed
@@ -10256,7 +10700,7 @@ static constexpr uint64_t kSurfVa = 4ull << 40;   // the migrate VM's window ont
 static uint64_t svMs() { return nowNs() / 1000000ull; }
 static bool svInit() {
 	if (!gSVEvLock) { IOSimpleLock *l = IOSimpleLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSVEvLock)) IOSimpleLockFree(l); }
-	if (!gSVLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSVLock)) IOLockFree(l); }
+	if (!gSVLock) return false;
 	if (!gSVCopyLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSVCopyLock)) IOLockFree(l); }
 	return gSVLock && gSVCopyLock;
 }
@@ -10264,60 +10708,98 @@ static void svPutLocked(SurfVram *e, XeBo **drop) {   // gSVLock: the last refer
 	if (--e->refs) return;
 	for (SurfVram **pp = &gSV; *pp; pp = &(*pp)->next)
 		if (*pp == e) { *pp = e->next; break; }
-	gSVBytes -= e->bo->size;
 	*drop = e->bo;
 	svEv('R', e->sid, (uint32_t)(e->bo->size >> 10), (uint32_t)(svMs() - e->bornMs), e->dFail, e->cpid, e->cname);
 	IOFree(e, sizeof(*e));
 }
-// NMXAccel -> IntelXe: the entry of (sid, plane), made if absent (pinned VRAM, cleared); one reference for the caller.
+// The caller owns one reference and rolls back through boPut, including DMA failures.
+static bool allocSystemBo(XeBo *bo, XeClientState *client) {
+	bo->sys = gDev->allocSys(bo->size, false);
+	if (!bo->sys && client && purgeAll(client, bo->size, kPurgeSys)) bo->sys = gDev->allocSys(bo->size, false);
+	if (!bo->sys) return false;
+	const bool wc = xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC);
+	if (wc) flushNewSystemBo(bo->sys->getBytesNoCopy(), bo->size);
+	OSAddAtomic64((SInt64)bo->size, const_cast<SInt64 *>(&gSysUsed));
+	if (!bo->dma.map(bo->sys)) return false;
+	if (!wc) flushNewSystemBo(bo->sys->getBytesNoCopy(), bo->size);
+	bo->sysRefs = (uint32_t)bo->sys->getRetainCount();
+	return true;
+}
+static bool svSystemBo(XeBo *bo) {
+	bo->placement = 1;
+	bo->clear = {0, ~0u, 0, 0};
+	bo->caching = DRM_XE_GEM_CPU_CACHING_WB;
+	return allocSystemBo(bo, nullptr);
+}
+static bool svAvailable() {
+	return gXePlat && XeBcs::available(gXePlat->graphicsVerx100, gXePlat->isDgfx, gUmaCopyOk);
+}
+static int svMode() {
+	return XeBcs::mode(gXePlat->isDgfx, gSurfVram);
+}
+// NMXAccel owns one reference to the cleared backing until xeSurfRef drops it.
 int xeSurfAdopt(IntelXeSurfAdopt *a) {
-	if (!gXePlat || !gXePlat->isDgfx) return ENODEV;
+	if (!svAvailable() || (!gXePlat->isDgfx && svMode() <= 0)) return ENODEV;
 	if (!a || a->version != INTELXE_SV_KABI_VERSION || !a->sid || !a->size || !svInit()) return EINVAL;
-	if (!gDev || !gDev->up || !gClearOk) { gSVQ.adoptNoDev++; svEv('X', a->sid, (uint32_t)(a->size >> 10), ENXIO, 0, 0, "no device"); return ENXIO; }
+	if (!gDev || !gDev->up || (gXePlat->isDgfx ? !gClearOk : gSuspended || gWedged)) { gSVQ.adoptNoDev++; svEv('X', a->sid, (uint32_t)(a->size >> 10), ENXIO, 0, 0, "no device"); return ENXIO; }
 	IOLockLock(gSVLock);
 	for (SurfVram *e = gSV; e; e = e->next)
 		if (e->sid == a->sid && e->plane == a->plane) {
-			if (e->bo->size < a->size) break;   // grown: refused (the family makes a new resource for a new size)
+			if (__atomic_load_n(&e->bo->copying, __ATOMIC_ACQUIRE)) { IOLockUnlock(gSVLock); return EBUSY; }
+			if (e->bo->size < a->size) { IOLockUnlock(gSVLock); return EINVAL; }   // grown: refused (the family makes a new resource for a new size)
 			e->refs++;
 			a->entry = e; a->bytes = e->bo->size; a->cookie = e->cookie;
 			IOLockUnlock(gSVLock);
 			return 0;
 		}
-	const uint64_t size = (a->size + 0xffff) & ~0xffffull;
-	if (gSVBytes + size > (uint64_t)(gSurfVramMb > 0 ? gSurfVramMb : 0) << 20) {
+	const bool uma = !gXePlat->isDgfx;
+	SvCreator *creator = nullptr;
+	for (auto &k : gSVCreating)
+		if (k.th == current_thread() && k.sid == a->sid) { creator = &k; break; }
+	if (!creator || (uma && (a->pad != XeBcs::geometryChecked || !creator->prepared ||
+	    a->size > creator->prepared->size))) { IOLockUnlock(gSVLock); return EINVAL; }
+	const uint64_t size = uma ? creator->prepared->size : (a->size + 65535) & ~65535ull;
+	if (!uma && __atomic_load_n(&gSVBytes, __ATOMIC_RELAXED) + size > (uint64_t)(gSurfVramMb > 0 ? gSurfVramMb : 0) << 20) {
 		gSVSt.budget++;
 		IOLockUnlock(gSVLock);
 		return ENOSPC;
 	}
-	gSVBytes += size;   // reserved while the VRAM is made (the lock is dropped)
+	if (!uma) __atomic_add_fetch(&gSVBytes, size, __ATOMIC_RELAXED);
 	IOLockUnlock(gSVLock);
-	auto *bo = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
+	auto *bo = uma ? creator->prepared : static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
 	auto *e = static_cast<SurfVram *>(IOMallocZero(sizeof(SurfVram)));
 	int err = (bo && e) ? 0 : ENOMEM;
-	if (!err) {
-		bo->size = size; bo->refs = 1; bo->noComp = true; bo->noMove = true; bo->pins = 1; bo->placement = 2;
+	if (uma) boGet(bo); // the creator keeps its own reference through the callback
+	else if (bo) {
+		bo->size = size; bo->refs = 1; bo->noComp = true; bo->noMove = true; bo->pins = 1;
+	}
+	if (!err && !uma) {
+		bo->placement = 2;
 		bo->caching = DRM_XE_GEM_CPU_CACHING_WC;
 		if (!vramAllocBo(bo, size, false, true) && !vramAllocBo(bo, size, false, false)) err = ENOSPC;
 		else if (bo->vram && !bo->hi) { vramFree(bo); bo->vram = false; err = ENOSPC; }   // never in the CPU window
 	}
-	if (!err && (err = vramClear(bo)) == 0)   // a backing never shows another process's old VRAM
+	if (!err && !uma && (err = vramClear(bo)) == 0)   // a backing never shows another process's old VRAM
 		err = waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel, [&] { return fenceSignaled(bo->clear); });
 	IOLockLock(gSVLock);
 	if (err) {
-		gSVBytes -= size;
+		if (!uma) __atomic_sub_fetch(&gSVBytes, size, __ATOMIC_RELAXED);
 		gSVSt.refused++;
 		if (err != ENOMEM && err != ENOSPC) gSVQ.adoptClearFail++;
 		IOLockUnlock(gSVLock);
-		if (bo) { if (bo->vram) vramFree(bo); IOFree(bo, sizeof(*bo)); }
+		if (bo && bo->refs) boPut(bo);
+		else if (bo) IOFree(bo, sizeof(*bo));
 		if (e) IOFree(e, sizeof(*e));
 		return err;
 	}
+	bo->surfCharged = true;
 	e->sid = a->sid; e->plane = a->plane; e->refs = 1; e->bo = bo; e->gen = ++gSVGen; e->cookie = ++gSVCookie | 1ull << 63;
 	e->bornMs = svMs(); e->cpid = -1; strlcpy(e->cname, "?", sizeof(e->cname));
-	{   // rb7q: the SURFACE_VRAM create this adoption runs under (NMXAccel calls back on the ioctl's thread)
-		const thread_t th = current_thread();
-		for (SvCreator &k : gSVCreating) if (k.th == th) { e->cpid = k.pid; strlcpy(e->cname, k.name, sizeof(e->cname)); break; }
-	}
+	e->cpid = creator->pid;
+	strlcpy(e->cname, creator->name, sizeof(e->cname));
+	const auto &l = creator->layout;
+	e->modifier = l.modifier; e->pitch = l.pitch; e->cpp = l.cpp; e->width = l.width;
+	e->height = l.height; e->linPitch = l.linPitch; e->layoutSet = true;
 	e->big = gSVFrameBytes && size >= gSVFrameBytes;
 	if (!gSVQ.firstAdoptMs) gSVQ.firstAdoptMs = e->bornMs;
 	e->next = gSV; gSV = e;
@@ -10326,8 +10808,9 @@ int xeSurfAdopt(IntelXeSurfAdopt *a) {
 	IOLockUnlock(gSVLock);
 	svEv('A', e->sid, (uint32_t)(size >> 10), e->big, gSVGen, e->cpid, e->cname);
 	a->entry = e; a->bytes = size; a->cookie = e->cookie;
-	say("surfvram: surface %u plane %u -> %llu KB of VRAM at DPA 0x%llx%s (%llu MB in %s)\n", a->sid, a->plane, size >> 10,
-		bo->dpa, bo->contig ? " (one run)" : "", gSVBytes >> 20, "backings");
+	if (uma) say("surfvram: surface %u -> %llu KB system WB\n", a->sid, size >> 10);
+	else say("surfvram: surface %u plane %u -> %llu KB of VRAM at DPA 0x%llx%s (%llu MB in %s)\n", a->sid, a->plane, size >> 10,
+		bo->dpa, bo->contig ? " (one run)" : "", __atomic_load_n(&gSVBytes, __ATOMIC_RELAXED) >> 20, "backings");
 	return 0;
 }
 static bool svKnown(const void *entry) {   // gSVLock
@@ -10340,6 +10823,7 @@ int xeSurfRef(IntelXeSurfAdopt *a, bool get) {
 	IOLockLock(gSVLock);
 	if (!svKnown(a->entry)) { IOLockUnlock(gSVLock); return ENOENT; }
 	auto *e = static_cast<SurfVram *>(a->entry);
+	if (get && __atomic_load_n(&e->bo->copying, __ATOMIC_ACQUIRE)) { IOLockUnlock(gSVLock); return EBUSY; }
 	if (get) { e->refs++; a->bytes = e->bo->size; a->cookie = e->cookie; }
 	else svPutLocked(e, &drop);
 	IOLockUnlock(gSVLock);
@@ -10351,48 +10835,410 @@ int xeSurfRef(IntelXeSurfAdopt *a, bool get) {
 // The copy between bo's VRAM and md's pages (both from offset 0, len bytes): after the surface's GPU users when sid is
 // nonzero (towards the pages its writers, towards VRAM writers and readers), on the migrate queue, waited for.
 // A Tile4 backing (SurfVram layout): the copy detiles (towards the pages) or tiles (towards VRAM) on the copy engine.
-struct SvLayout { uint64_t modifier; uint32_t pitch, cpp, width, height, linPitch; };
-static constexpr uint64_t kSurfTiledVa = 5ull << 40;   // the migrate VM's window onto a tiled backing during a copy
-// XY_BLOCK_COPY_BLT (Xe2, 22 dwords; Mesa's genxml xe2.xml, blorp_xy_block_copy_blt): the whole width x height image
-// between a Tile4 surface (pitch in dwords) and a linear one (pitch in bytes). Both 2D, one level, HALIGN_32 (128 bytes
-// at 32 bpp, isl_gfx125_choose_image_alignment_el for CCS-capable and linear color) / HALIGN_16 at 64 bpp, VALIGN_4,
-// MOCS index 3 (the migrate queue's, as MEM_COPY uses), uncompressed. src/dst: GPU addresses in the migrate VM.
-static uint32_t svBlockCopy(uint32_t *cmd, const SvLayout &l, bool toSys, uint64_t tiled, uint64_t linear) {
-	const uint32_t bpp = l.cpp == 8 ? 3u : 2u;                // XY_BPP_64_BIT / XY_BPP_32_BIT
-	const uint32_t halign = l.cpp == 8 ? 0u : 1u;             // 16 or 32 elements: 128 bytes
-	const uint32_t tPitch = l.pitch / 4 - 1, lPitch = l.linPitch - 1;
-	const uint32_t dstPitch = toSys ? lPitch : tPitch, srcPitch = toSys ? tPitch : lPitch;
-	const uint32_t dstTile = toSys ? 0u : 2u, srcTile = toSys ? 2u : 0u;   // XY_TILE_LINEAR / XY_TILE_4
-	const uint64_t dst = toSys ? linear : tiled, src = toSys ? tiled : linear;
-	const uint32_t dstMem = toSys ? 1u : 0u, srcMem = toSys ? 0u : 1u;      // XY_MEM_SYSTEM / XY_MEM_LOCAL
-	const uint32_t dims = 1u << 29 | (l.width - 1) << 14 | (l.height - 1);  // 2D, width - 1, height - 1
-	const uint32_t align = halign | 1u << 3;                                // VALIGN_4
-	uint32_t n = 0;
-	cmd[n++] = 2u << 29 | 0x41u << 22 | bpp << 19 | (22 - 2);
-	cmd[n++] = dstTile << 30 | (uint32_t)gXePlat->mocsUcIndex << 24 | dstPitch;   // MOCS index: uc_index
-	cmd[n++] = 0;                                     // dst X1, Y1
-	cmd[n++] = l.height << 16 | l.width;              // dst X2, Y2 (exclusive)
-	cmd[n++] = (uint32_t)dst; cmd[n++] = (uint32_t)(dst >> 32);
-	cmd[n++] = dstMem << 31;                          // dst X/Y offset 0, target memory
-	cmd[n++] = 0;                                     // src X1, Y1
-	cmd[n++] = srcTile << 30 | (uint32_t)gXePlat->mocsUcIndex << 24 | srcPitch;
-	cmd[n++] = (uint32_t)src; cmd[n++] = (uint32_t)(src >> 32);
-	cmd[n++] = srcMem << 31;
-	cmd[n++] = 0; cmd[n++] = 0;                       // src compression format / clear address: none
-	cmd[n++] = 0; cmd[n++] = 0;                       // dst compression format / clear address: none
-	cmd[n++] = dims;                                  // dst surface: type, width, height
-	cmd[n++] = 0;                                     // dst LOD 0, qpitch, depth 1
-	cmd[n++] = align;                                 // dst alignment, array index 0
-	cmd[n++] = dims;                                  // src surface
-	cmd[n++] = 0;
-	cmd[n++] = align;
-	return n;
+using SvLayout = XeBcs::Layout;
+static_assert(XeBcs::tile4 == I915_FORMAT_MOD_4_TILED, "Tile4 modifier mismatch");
+static constexpr uint64_t kSurfTiledVa = 5ull << 40;
+
+// A timed-out command may still own both windows. Keep their references (including
+// the descriptor wire) until the command and the subsequent invalidation retire.
+static struct {
+	XeBo *backing, *linear;
+	SurfVram *entry;
+	XeFence fence;
+	uint32_t tlb, reset;
+	uint64_t started;
+	bool mapped, unconfirmed;
+	uint32_t sid;
+	XeVm *vm;
+	XeQueue *q;
+	UmaIssue issue;
+	BindCtx ctx; // stable defer owner even when retirement spans calls
+} gUmaPending;
+
+using UmaLife = XeBcs::Life;
+static UmaLife gUmaLife;
+static uint64_t gUmaLifeGen;
+static uint32_t gUmaInitInFlight;
+static bool gUmaShutdown;
+static XeVm *gUmaHeldVm; // unpublished self-test VM awaiting confirmed reset
+static bool umaLive() {
+	return !__atomic_load_n(&gUmaShutdown, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gUmaStopBy, __ATOMIC_ACQUIRE) && gDev && gDev->up && !gDev->suspended && !gSuspended && !gResetting && !gWedged;
 }
+
+static bool umaRetire(int64_t deadline = 0) { // gMoveLock. Keep deferred PTs owner-locked until proof.
+	auto &p = gUmaPending;
+	if (!p.backing) return true;
+	const bool reset = p.reset != gResetOkGen;
+	const auto &f = p.fence;
+	auto complete = [&] {
+		return f.slot == ~0u || (p.q && !p.q->banned && hwDone(f));
+	};
+	if (!reset && (p.unconfirmed || !complete() || gResetting)) return false;
+	if (p.mapped) {
+		BindCtx &ctx = p.ctx;
+		const int a = vmUnmap(p.vm, kSurfVa, p.linear->size, &ctx);
+		const int b = vmUnmap(p.vm, kSurfTiledVa, p.backing->size, &ctx);
+		p.mapped = false;
+		if (!reset) {
+			if (a || b) { p.unconfirmed = true; return false; }
+			gDev->deviceWmb();
+			OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&p.vm->ptGen));
+			p.tlb = tlbInvalidateIssue(false, &p.issue, deadline ? deadline : (int64_t)(nowNs() + 25000000ull));
+		}
+	}
+	auto ack = [&] { return XeBcs::acknowledged(p.tlb, gUmaAck[0], p.issue.media, gUmaAck[1]); };
+	if (!reset && deadline && !p.issue.primary && !p.issue.secondary) {
+		const int64_t limit = (int64_t)(p.issue.at + 250000000ull);
+		waitUntil(nullptr, deadline < limit ? deadline : limit, kWaitKernel, [&] { return ack() || gResetting || gSuspended; });
+	}
+	if (!XeBcs::retire(p.reset, gResetOkGen, complete(), ack(), p.unconfirmed)) return false;
+	gUmaTarget = 0;
+	gUmaLate = false;
+	deferSeal(&p.ctx, reset ? gDev->tlbDone : p.tlb);
+	boPut(p.linear);
+	__atomic_store_n(&p.backing->copying, false, __ATOMIC_RELEASE);
+	surfDma(p.sid);
+	if (p.entry) {
+		XeBo *drop = nullptr;
+		IOLockLock(gSVLock);
+		svPutLocked(p.entry, &drop);
+		IOLockUnlock(gSVLock);
+		boPut(drop);
+	}
+	boPut(p.backing);
+	p = {};
+	return true;
+}
+
+static void umaPoll() {
+	if (!gUmaLate || !gMoveLock || !IOLockTryLock(gMoveLock)) return;
+	if (!gResetting && !gSuspended && !umaRetire()) {
+		auto &p = gUmaPending;
+		const bool stalled = !p.issue.at && nowNs() - p.started >= 2000000000ull;
+		if (p.unconfirmed || stalled || XeBcs::recover(p.issue.at != 0, false, p.issue.primary || p.issue.secondary, nowNs() - p.issue.at)) {
+			gUmaLate = gUmaCopyOk = false;
+			p.unconfirmed = true;
+			umaRequestResetLocked(gUmaPending.reset);
+		}
+	}
+	IOLockUnlock(gMoveLock);
+}
+
+static int umaBlit(XeVm *vm, XeQueue *q, uint32_t *reservation, XeBo *bo, XeBo *linear, const SvLayout &layout, bool toSys, int64_t deadline) {
+	if (layout.cpp && !XeBcs::valid(layout, bo->size, linear->size, linear->size)) return EINVAL;
+	if (!umaRetire()) { gSVQ.copyLate++; return EBUSY; }
+	const uint32_t reset = gResetOkGen;
+	gUmaPending.reset = reset;
+	gUmaPending.started = nowNs();
+	if (bo->surfShared) {
+		IOLockLock(gSVLock);
+		for (auto *e = gSV; e; e = e->next) if (e->bo == bo) {
+			++e->refs;
+			gUmaPending.entry = e;
+			__atomic_store_n(&bo->copying, true, __ATOMIC_RELEASE);
+			break;
+		}
+		IOLockUnlock(gSVLock);
+		if (!gUmaPending.entry) return ENOENT;
+	}
+	gUmaPending.vm = vm;
+	gUmaPending.q = q;
+	if (reservation) {
+		gUmaPending.sid = *reservation;
+		*reservation = 0; // retirement owns the reservation now
+	}
+	BindCtx &ctx = gUmaPending.ctx;
+	ctx.clear = {0, ~0u, 0, 0};
+	// MTL PAT 3 is coherent WB on both sides, including the IOSurface pages.
+	int err = vmMap(vm, linear, 0, linear->size, kSurfVa, 3, 0, &ctx, true);
+	if (!err) err = vmMap(vm, bo, 0, bo->size, kSurfTiledVa, 3, 0, &ctx, true);
+	gDev->deviceWmb();
+	OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&vm->ptGen));
+	XeFence last = {0, ~0u, 0, 0};
+	// Linear KABI v1 carries only a byte count. Copy full pages as 4 KiB rows,
+	// splitting at the 14-bit surface height. Tile4 uses the actual pixel extent.
+	for (uint64_t off = 0; !err && off < linear->size;) {
+		SvLayout l = layout;
+		if (!l.cpp) {
+			const uint32_t rows = XeBcs::chunkRows(linear->size - off);
+			l = {0, 4096, 4, 1024, rows, 4096};
+		}
+		uint32_t cmd[22];
+		const uint32_t n = XeBcs::encode(cmd, gXePlat->graphicsVerx100, gXePlat->mocsUcIndex,
+			l, toSys, false, kSurfTiledVa + off, kSurfVa + off);
+		err = queueSubmitKernel(q, 0, &last, cmd, n, deadline);
+		if (layout.cpp) break;
+		off += (uint64_t)l.height << 12;
+	}
+	if (last.slot != ~0u) surfDma(gUmaPending.sid, &last, toSys, err != 0);
+	if (last.slot != ~0u && waitUntil(nullptr, deadline, kWaitKernel,
+		[&] { return fenceSignaled(last) || bcsFailed(last) || gResetting || gSuspended; })) {
+		gSVSt.copyTimeouts++;
+		err = ETIMEDOUT;
+	}
+	boGet(bo);
+	boGet(linear);
+	gUmaPending.backing = bo;
+	gUmaPending.linear = linear;
+	gUmaPending.fence = last;
+	gUmaPending.mapped = true;
+	if (!umaRetire(deadline)) {
+		surfDma(gUmaPending.sid, last.slot == ~0u ? nullptr : &last, toSys, true);
+		gUmaLate = true;
+		schedKick();
+		g2hLog("UMA BCS: windows held until fence and TLB retirement\n");
+		return ETIMEDOUT;
+	}
+	return !err && (reset != gResetOkGen || gWedged || q->banned) ? EIO : err;
+}
+
+static int umaSurfaceCopy(uint32_t *reservation, XeBo *bo, IOMemoryDescriptor *md, uint64_t len, const SvLayout &l, bool toSys, int64_t deadline) {
+	if (!len || len > md->getLength() || !bo->sys || (l.modifier && l.modifier != I915_FORMAT_MOD_4_TILED)) return EINVAL;
+	if (l.cpp || l.modifier) {
+		if (!XeBcs::valid(l, bo->size, md->getLength(), len)) return EINVAL;
+		len = ((uint64_t)l.linPitch * l.height + 4095) & ~4095ull;
+	} else if (len > bo->size) return EINVAL;
+	if (len % 4096 || len > md->getLength()) return EINVAL;
+	auto *pages = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
+	if (!pages) return ENOMEM;
+	pages->refs = 1;
+	pages->size = len;
+	int err = ENOMEM;
+	if (md->prepare(kIODirectionNone) == kIOReturnSuccess) {
+		md->retain();
+		pages->user = md;
+		if (pages->dma.map(md)) {
+			if (!IOLockTryLock(gMoveLock)) { boPut(pages); return EBUSY; }
+			err = !gUmaCopyOk || gSuspended || gResetting || gWedged ? ENXIO : umaBlit(gMigVm, gMigQ, reservation, bo, pages, l, toSys, deadline);
+			IOLockUnlock(gMoveLock);
+		}
+	}
+	boPut(pages);
+	return err;
+}
+
+// Called under gMoveLock, including failed private initialization. Never recurse
+// through the public stop gate, which waits for the initializer itself.
+static void umaDestroyLocked(XeVm *vm, XeQueue *q, int64_t deadline) {
+	if (!vm) return;
+	if (q) {
+		if (gUmaPending.q == q && gUmaPending.backing) {
+			waitUntil(nullptr, deadline, kWaitKernel, [&] {
+				return gUmaPending.reset != gResetOkGen || bcsFailed(gUmaPending.fence) || fenceSignaled(gUmaPending.fence);
+			});
+			umaRetire(deadline);
+		}
+		if (!queueTeardown(q, deadline)) {
+			gUmaCopyOk = false;
+			gUmaLife = UmaLife::Isolated;
+		}
+	}
+	if (gUmaPending.vm == vm) {
+		gUmaPending.q = nullptr;
+		if (!umaRetire(deadline)) {
+			g2hLog("UMA BCS retaining private VM until confirmed GDRST\n");
+			gUmaPending.unconfirmed = true;
+			gUmaLate = false;
+			gUmaHeldVm = vm;
+			return;
+		}
+	}
+	vmPut(vm, deadline);
+}
+
+static void umaStop(int64_t deadline, bool permanent) {
+	if (!gXePlat || gXePlat->isDgfx || !gMoveLock) return;
+	__atomic_store_n(&gUmaStopBy, deadline, __ATOMIC_RELEASE);
+	if (permanent) __atomic_store_n(&gUmaShutdown, true, __ATOMIC_RELEASE);
+	gUmaCopyOk = false;
+	while (!IOLockTryLock(gMoveLock)) {
+		if ((int64_t)nowNs() >= deadline) return; // gate stays closed, retry after reset
+		IOSleep(1);
+	}
+	++gUmaLifeGen;
+	gUmaLife = UmaLife::Stopping;
+	gUmaCopyOk = false;
+	uint64_t abs;
+	nanoseconds_to_absolutetime((uint64_t)deadline, &abs);
+	while (gUmaInitInFlight && (int64_t)nowNs() < deadline)
+		IOLockSleepDeadline(gMoveLock, &gUmaInitInFlight, abs, THREAD_UNINT);
+	if (gUmaInitInFlight || (int64_t)nowNs() >= deadline) {
+		gUmaLife = UmaLife::Isolated;
+		IOLockUnlock(gMoveLock);
+		return;
+	}
+	__atomic_store_n(&gUmaStopThread, current_thread(), __ATOMIC_RELEASE);
+	while (gUmaRetireQueues && (int64_t)nowNs() < deadline) {
+		auto *q = gUmaRetireQueues;
+		gUmaRetireQueues = q->reapNext;
+		if (!queueTeardown(q, deadline)) break;
+	}
+	if (gUmaRetireQueues) gUmaLife = UmaLife::Isolated;
+	umaDestroyLocked(gMigVm, gMigQ, deadline);
+	gMigQ = nullptr;
+	gMigVm = nullptr;
+	if (gUmaHeldVm && umaRetire(deadline)) { vmPut(gUmaHeldVm, deadline); gUmaHeldVm = nullptr; }
+	if (gUmaLife != UmaLife::Isolated) gUmaLife = (gUmaRetireQueues || gUmaHeldVm) ? UmaLife::Isolated : UmaLife::Idle;
+	__atomic_store_n(&gUmaStopThread, nullptr, __ATOMIC_RELEASE);
+	__atomic_store_n(&gUmaStopBy, 0, __ATOMIC_RELEASE);
+	IOLockUnlock(gMoveLock);
+}
+
+void xeUmaCopyStop() { umaStop((int64_t)(nowNs() + 2000000000ull), true); }
+static bool umaNeedsReset() {
+	if (gXePlat->isDgfx || !gMoveLock) return false;
+	const bool stopBusy = __atomic_load_n(&gUmaStopBy, __ATOMIC_ACQUIRE) != 0;
+	if (stopBusy || !IOLockTryLock(gMoveLock)) return XeBcs::needsReset(stopBusy, !stopBusy, false, false);
+	bool unconfirmedQ = false;
+	for (XeQueue *q = gUmaRetireQueues; q; q = q->reapNext)
+		if (!q->ggttPending) { unconfirmedQ = true; break; }
+	const bool isolated = XeBcs::needsReset(false, false, gUmaLife == UmaLife::Isolated && gUmaPending.backing, unconfirmedQ);
+	IOLockUnlock(gMoveLock);
+	return isolated;
+}
+
+static void umaResetRecover(bool restart, uint64_t deadline) {
+	if (!gXePlat || !XeBcs::mtl(gXePlat->graphicsVerx100, gXePlat->isDgfx) || !gMoveLock) return;
+	if (!deadline) deadline = nowNs() + 2000000000ull;
+	while (!IOLockTryLock(gMoveLock)) {
+		if (XeBcs::expired(nowNs(), deadline)) return;
+		IOSleep(1);
+	}
+	if (XeBcs::expired(nowNs(), deadline)) { IOLockUnlock(gMoveLock); return; }
+	++gUmaLifeGen;
+	gUmaCopyOk = false;
+	if (gUmaPending.backing && gUmaPending.reset != gResetOkGen) umaRetire((int64_t)deadline);
+	if (gUmaHeldVm && !gUmaPending.backing && !restart && gUmaShutdown) {
+		vmPut(gUmaHeldVm, (int64_t)deadline);
+		gUmaHeldVm = nullptr;
+	}
+	IOLockUnlock(gMoveLock);
+	if (!restart) return;
+	umaStop((int64_t)deadline, false);
+	if (umaNeedsReset()) umaRequestResetLocked(gResetOkGen);
+	else umaCopyInit();
+}
+
+static void umaCopyInit() {
+	if (!gMoveLock) return;
+	IOLockLock(gMoveLock);
+	if (!__atomic_load_n(&gUmaRecoveryBudget.left, __ATOMIC_RELAXED) || __atomic_load_n(&gCanceledCount, __ATOMIC_ACQUIRE) >= 16 ||
+		gUmaLife != UmaLife::Idle || !umaLive() || gMigVm || gMigQ || gUmaInitInFlight) {
+		IOLockUnlock(gMoveLock);
+		return;
+	}
+	gUmaLife = UmaLife::Testing;
+	__atomic_store_n(&gUmaInitThread, current_thread(), __ATOMIC_RELEASE);
+	++gUmaInitInFlight;
+	const uint64_t gen = gUmaLifeGen;
+	const uint32_t reset = gResetOkGen;
+	IOLockUnlock(gMoveLock);
+	auto valid = [&] { return XeBcs::publish(gUmaLife, gen, gUmaLifeGen, umaLive() && reset == gResetOkGen); };
+	XeVm *vm = vmCreate(0xffff1);
+	XeQueue *q = nullptr;
+	int err = vm ? queueCreate(vm, DRM_XE_ENGINE_CLASS_COPY, 0, &q) : ENOMEM;
+	XeBo *bo[2] = {};
+
+	for (auto &b : bo) {
+		if (err) break;
+		b = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
+		if (!b) { err = ENOMEM; break; }
+		b->refs = 1;
+		b->size = 512 * 64;
+		if (!svSystemBo(b)) err = ENOMEM;
+	}
+	for (uint32_t cpp = 4; !err && cpp <= 8; cpp *= 2) {
+		const SvLayout l = {I915_FORMAT_MOD_4_TILED, 512, cpp, 480 / cpp, 47, 512};
+		auto *p = static_cast<uint8_t *>(bo[1]->sys->getBytesNoCopy());
+		auto *t = static_cast<uint8_t *>(bo[0]->sys->getBytesNoCopy());
+		auto pattern = [](uint32_t i) { return (uint8_t)(i * 37 + (i >> 8) * 17 + 1); };
+		memset(t, 0xa5, 32768);
+		for (uint32_t i = 0; i < 32768; i++) p[i] = pattern(i);
+		IOLockLock(gMoveLock);
+		err = valid() ? umaBlit(vm, q, nullptr, bo[0], bo[1], l, false, (int64_t)(nowNs() + 500000000ull)) : ECANCELED;
+		// Tile4: 128 B x 32 rows, 64 B x 8 row subtiles, 16 B spans.
+		for (uint32_t i = 0; !err && i < 32768; ++i) {
+			const uint32_t x = i % 512, y = i / 512;
+			const uint32_t at = (y / 32 * 4 + x / 128) * 4096 + (y & 24) * 128 +
+				(x & 64) * 8 + (y & 4) * 64 + (x & 48) * 4 + (y & 3) * 16 + (x & 15);
+			if (t[at] != (y < l.height && x < 480 ? pattern(i) : 0xa5)) err = EIO;
+		}
+		if (!err) {
+			memset(p, 0x5a, 32768);
+			err = valid() ? umaBlit(vm, q, nullptr, bo[0], bo[1], l, true, (int64_t)(nowNs() + 500000000ull)) : ECANCELED;
+		}
+		IOLockUnlock(gMoveLock);
+		for (uint32_t i = 0; !err && i < 32768; ++i)
+			if (p[i] != (i / 512 < l.height && i % 512 < 480 ? pattern(i) : 0x5a)) err = EIO;
+	}
+	for (auto b : bo) boPut(b);
+	IOLockLock(gMoveLock);
+	IOLockLock(gSchedLock); // serialize publication with suspend/reset admission
+	if (!err && (!valid() || !q || q->banned)) err = ECANCELED;
+	if (!err) {
+		gMigVm = vm;
+		gMigQ = q;
+		gUmaLife = UmaLife::Ready;
+		gUmaCopyOk = true;
+	}
+	IOLockUnlock(gSchedLock);
+	if (err) {
+		umaDestroyLocked(vm, q, xeUmaDeadline((int64_t)(nowNs() + 250000000ull)));
+		if (gUmaLife == UmaLife::Testing) gUmaLife = gUmaHeldVm ? UmaLife::Isolated : UmaLife::Idle;
+		if (gUmaHeldVm && umaLive()) umaRequestResetLocked(reset);
+	}
+	__atomic_store_n(&gUmaInitThread, nullptr, __ATOMIC_RELEASE);
+	--gUmaInitInFlight;
+	IOLockWakeup(gMoveLock, &gUmaInitInFlight, false);
+	IOLockUnlock(gMoveLock);
+	say("MTL UMA BCS PAT3 Linear -> Tile4 -> Linear: %s (%d)\n", err ? "FAILED, shared surfaces disabled" : "PASS", err);
+}
+
+// Only the surface window is serialized by gSVCopyLock. Keep its defer owner
+// stable across late completion, including across a second caller's failed try.
+static struct {
+	BindCtx ctx;
+	XeFence fence;
+	XeBo *bo;
+	DmaMap dma;
+	IOMemoryDescriptor *md;
+	uint64_t len;
+	uint32_t seal;
+	bool tiled, mapped;
+} gBmgCopy;
+
+static bool bmgRetire() {
+	auto &p = gBmgCopy;
+	if (!p.md) return true;
+	if (p.mapped) {
+		if (!hwDone(p.fence)) return false;
+		if (p.tiled) vmUnmap(gMigVm, kSurfTiledVa, p.bo->size, &p.ctx);
+		vmUnmap(gMigVm, kSurfVa, p.len, &p.ctx);
+		p.seal = migWindowSeal(&p.ctx, gMigVm);
+		p.mapped = false;
+	}
+	if (p.seal && !tlbSeqDone(p.seal)) return false;
+	p.dma.unmap();
+	p.md->complete(kIODirectionNone);
+	p.md->release();
+	boPut(p.bo);
+	p = {};
+	gBmgLate = false;
+	return true;
+}
+
+static void bmgPoll() {
+	if (!gBmgLate || gResetting || gSuspended || !IOLockTryLock(gSVCopyLock)) return;
+	bmgRetire();
+	IOLockUnlock(gSVCopyLock);
+}
+
 static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t reqLen, bool toSys, uint32_t timeoutMs, uint64_t *usec,
 	const SvLayout *layout = nullptr, bool compSrc = false) {
-	if (!gMigQ || !gMigVm) { gSVQ.copyNoMig++; return ENXIO; }
+	if (gXePlat->isDgfx && (!gMigQ || !gMigVm)) { gSVQ.copyNoMig++; return ENXIO; }
 	const bool tiled = layout && layout->modifier == I915_FORMAT_MOD_4_TILED;
-	if (tiled) {   // the pages hold the linear image: linear_pitch x height bytes of them
+	const bool uma = !gXePlat->isDgfx;
+	if (!uma && tiled) {   // the pages hold the linear image: linear_pitch x height bytes of them
 		const uint64_t need = (uint64_t)layout->linPitch * layout->height;
 		if (need > md->getLength()) return EINVAL;
 		reqLen = need;
@@ -10403,16 +11249,47 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 	if (!tiled && len > bo->size) len = bo->size;
 	const int64_t deadline = (int64_t)(t0 + (uint64_t)(timeoutMs ? timeoutMs : 2000) * 1000000ull);
 	SurfFence f[kSurfFences];
-	const uint32_t nf = sid ? surfCollect(sid, toSys ? kUsageWrite : kUsageRead, f) : 0;
+	uint32_t reservation = uma ? sid : 0;
+	const int count = sid ? surfCollect(sid, toSys ? kUsageWrite : kUsageRead, f, uma ? bo : nullptr) : 0;
+	if (count < 0) return EBUSY;
+	const uint32_t nf = (uint32_t)count;
 	int err = waitUntil(nullptr, deadline, kWaitSurface, [&] {
+		if (uma && sid) {
+			IOLockLock(gSurfLock);
+			auto *entry = surfGet(sid, false);
+			const bool drained = entry && !entry->imports.inFlightImports && !entry->n && !entry->isolated;
+			IOLockUnlock(gSurfLock);
+			return drained;
+		}
 		for (uint32_t i = 0; i < nf; i++) if (!surfSignaled(f[i])) return false;
 		return true;
 	});
 	if (err == ETIME) { gSVSt.copyTimeouts++; err = ETIMEDOUT; }
+	if (uma) {
+		if (!err) err = layout && !compSrc ? umaSurfaceCopy(&reservation, bo, md, reqLen, *layout, toSys, deadline) : EINVAL;
+		if (reservation) __atomic_store_n(&bo->copying, false, __ATOMIC_RELEASE);
+		surfDma(reservation);
+		*usec = (nowNs() - t0) / 1000;
+		return err;
+	}
 	IOLockLock(gSVCopyLock);
-	if (!err && !migLateDone()) { err = EBUSY; gSVQ.copyLate++; }
+	if (err) { IOLockUnlock(gSVCopyLock); *usec = (nowNs() - t0) / 1000; return err; }
+	if (!bmgRetire() || !migLateDone()) {
+		gSVQ.copyLate++;
+		IOLockUnlock(gSVCopyLock);
+		return EBUSY;
+	}
 	XeBo sys = {};
-	BindCtx ctx = {};
+	auto &p = gBmgCopy;
+	BindCtx &ctx = p.ctx;
+	ctx = {};
+	bool wired = false;
+	if (len) {
+		// Acquire before DMA can escape. A failed second prepare must prevent submission.
+		if (md->prepare(kIODirectionNone) != kIOReturnSuccess) { IOLockUnlock(gSVCopyLock); return ENOMEM; }
+		md->retain();
+		wired = true;
+	}
 	ctx.clear = {0, ~0u, 0, 0};
 	bool mapped = false, late = false, tmapped = false;
 	if (!err && len) {
@@ -10432,8 +11309,8 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 		uint64_t off = 0;
 		uint32_t tcmd[24];
 		if (tiled) {   // one XY_BLOCK_COPY_BLT of the whole image, detiling towards the pages, tiling towards VRAM
-			n = svBlockCopy(tcmd, *layout, toSys, kSurfTiledVa, kSurfVa);
-			err = queueSubmitKernel(gMigQ, 0, &last, tcmd, n);
+			n = XeBcs::encode(tcmd, gXePlat->graphicsVerx100, gXePlat->mocsUcIndex, *layout, toSys, true, kSurfTiledVa, kSurfVa);
+			err = queueSubmitKernel(gMigQ, 0, &last, tcmd, n, deadline);
 			n = 0;
 			off = len;
 		}
@@ -10460,25 +11337,23 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 				o += chunk;
 				off += chunk;
 				if (n + 10 > kMax || off >= len) {
-					err = queueSubmitKernel(gMigQ, 0, &last, cmd, n);
+					err = queueSubmitKernel(gMigQ, 0, &last, cmd, n, deadline);
 					n = 0;
 				}
 			}
 		if (cmd) IOFree(cmd, kMax * 4);
 		// waited for even after a failed submit: nothing may still use the pages or the VRAM when they are let go
 		if (last.slot != ~0u &&
-			waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitKernel, [&] { return fenceSignaled(last); })) {
+			waitUntil(nullptr, deadline, kWaitKernel, [&] { return fenceSignaled(last); })) {
 			gSVSt.copyTimeouts++;
 			err = ETIMEDOUT;
 			late = true;
-			md->retain();   // never released (with the leaked IOVA mapping below): the job may still use the pages
-			// and a wire of its own, never completed, to go with that mapping: the IODMACommand (sys.dma) does not wire
-			// the pages, the caller's prepare() does, and when the caller then completes, a wire count of 0 with a DMA
-			// reference left is xnu's "complete() while dma active" panic (issue #8: a page-off at shutdown timed out)
-			(void)md->prepare(kIODirectionNone);
-			boGet(bo);      // and the VRAM
+			p.fence = last;
+			p.mapped = true;
+			p.tiled = tmapped;
+			p.len = len;
 			gMigLate = last;
-			g2hLog("surfvram copy of %llu KB did not complete within 2 s: its memory is kept\n", len >> 10);
+			g2hLog("surfvram copy of %llu KB did not complete before deadline: its memory is kept\n", len >> 10);
 		}
 	}
 	if (tmapped && !late) vmUnmap(gMigVm, kSurfTiledVa, bo->size, &ctx);   // a late copy keeps it, as the pages
@@ -10486,14 +11361,21 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 	// rb8e: one seal for both windows (the tables wait for the migrate queue's jobs too, as pmCopyAll's), and the pages
 	// and the backing's VRAM are let go only once its invalidation has completed (migWindowAwait). WAS sealed without
 	// waiting and the DMA unmapped at once, the caller then free to release the pages (NMXAccel's page-offs and page-ons)
-	if ((mapped || tmapped) && !late && !migWindowAwait(migWindowSeal(&ctx, gMigVm), kMigWinSurf)) {
-		late = true;    // kept as for a copy that timed out: the pages, their IOVA mapping and the VRAM
-		md->retain();
-		(void)md->prepare(kIODirectionNone);   // a wire to go with the kept mapping (see above)
-		boGet(bo);
+	if ((mapped || tmapped) && !late) {
+		p.seal = migWindowSeal(&ctx, gMigVm);
+		if (!migWindowAwait(p.seal, kMigWinSurf, deadline)) { err = ETIMEDOUT; late = true; }
 	}
-	// a copy that timed out may still run: its pages stay mapped for the device (the IOVA mapping is leaked, not freed)
-	if (!late) sys.dma.unmap();
+	if (XeBcs::holdWire(wired, !late)) {
+		p.bo = bo;
+		boGet(bo);
+		p.md = md;
+		p.dma = sys.dma;
+		gBmgLate = true;
+		schedKick();
+	} else {
+		sys.dma.unmap();
+		if (wired) { md->complete(kIODirectionNone); md->release(); }
+	}
 	IOLockUnlock(gSVCopyLock);
 	*usec = (nowNs() - t0) / 1000;
 	return err;
@@ -10515,7 +11397,7 @@ static uint32_t fnvWords(const uint32_t *w, size_t n) {
 int xeDispCheck(char *out, size_t len) {
 	size_t n = 0;
 #define dput(...) do { if (n < len) { const int k_ = snprintf(out + n, len - n, __VA_ARGS__); if (k_ > 0) n = n + (size_t)k_ < len ? n + (size_t)k_ : len - 1; } } while (0)
-	if (!gDev || !gDev->up || gDev->suspended || !gMigQ || !svInit()) { dput("device not up\n"); return (int)n; }
+	if (!gDev || !gDev->up || gDev->suspended || !gXePlat->isDgfx || !gMigQ || !svInit()) { dput("device not up\n"); return (int)n; }
 	XeBo *list[64];
 	uint32_t nb = 0;
 	IOLockLock(gResLock);
@@ -10584,7 +11466,7 @@ int xeVramRead(uint64_t dpa, uint64_t len, void *dst) {
 	IOBufferMemoryDescriptor *md = gDev->allocSys(len, false);
 	if (!md) return ENOMEM;
 	IOLockLock(gSVCopyLock);
-	int err = migLateDone() ? 0 : EBUSY;
+	int err = bmgRetire() && migLateDone() ? 0 : EBUSY;
 	XeBo sys = {};
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
@@ -10656,7 +11538,9 @@ static uint32_t gSvCpuWaits, gSvCpuWaitTimeouts; static uint64_t gSvCpuWaitUs, g
 int xeSurfWaitWriters(IntelXeSurfWait *w) {
 	if (!w || w->version != INTELXE_SV_KABI_VERSION || !w->sid) { if (w) w->err = EINVAL; return EINVAL; }
 	SurfFence f[kSurfFences];
-	const uint32_t n = surfCollect(w->sid, kUsageWrite, f);
+	const int count = surfCollect(w->sid, kUsageWrite, f);
+	if (count < 0) return w->err = EBUSY;
+	const uint32_t n = (uint32_t)count;
 	w->fences = n; w->usec = 0; w->err = 0;
 	if (!n) return 0;
 	const uint64_t t0 = nowNs();
@@ -10675,7 +11559,7 @@ int xeSurfWaitWriters(IntelXeSurfWait *w) {
 	}
 	if (err == ETIME) {
 		err = ETIMEDOUT;
-		if (gSvCpuWaitTimeouts++ < 16) g2hLog("CPU lock of surface %u: its GPU writers did not finish in %u ms - read as it is\n", w->sid,
+		if (gSvCpuWaitTimeouts++ < 16) g2hLog("CPU lock of surface %u: its GPU writers did not finish in %u ms - CPU lock failed\n", w->sid,
 		                                      w->timeoutMs ? w->timeoutMs : 1000);
 	}
 	w->err = err;
@@ -10812,6 +11696,10 @@ static IOReturn svAccelCall(const char *fn, NMXSurfVramReq *r) {
 	if (sym) sym->release();
 	return ret;
 }
+static void svResetMarks() {
+	NMXSurfVramReq r = {};
+	svAccelCall("nmxSurfReset", &r);
+}
 static int svStatusErr(uint32_t st) {
 	switch (st) {
 		case NMX_SV_OK: return 0;
@@ -10822,9 +11710,16 @@ static int svStatusErr(uint32_t st) {
 		default: return EOPNOTSUPP;
 	}
 }
+static void svRegisterReader(XeClientState *c) {
+	IOLockLock(gClientsLock);
+	for (auto *it = gClients; it; it = it->next)
+		if (it == c && !it->layoutReader) { it->layoutReader = true; ++gSVLayoutReaders; break; }
+	IOLockUnlock(gClientsLock);
+}
 static bool svAllowed(XeClientState *c) {
-	if (gSurfVram <= 0) return false;
-	return gSurfVram >= 2 || strncmp(c->name, "WindowServer", sizeof(c->name));
+	const int mode = svMode();
+	if (mode <= 0) return false;
+	return mode >= 2 || strncmp(c->name, "WindowServer", sizeof(c->name));
 }
 // SURFACE_VRAM / SURFACE_DIRTY: the accelerator is called without the client lock (it takes the family lock and calls
 // back into the registry); the handle is made under it afterwards.
@@ -10889,9 +11784,11 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 		if (!gSVQ.wsFirstMs) gSVQ.wsFirstMs = svMs();
 		gSVQ.wsCreates++;
 		if (!frame) gSVQ.frameUnknown++;
-		if (big) {
-			gSVQ.wsBig++;
-			if (gSurfVramWsFull > 0) { flags &= ~INTELXE_SURFACE_VRAM_CREATE; stripped = true; gSVQ.wsBigImportOnly++; }
+		if (big) gSVQ.wsBig++;
+		if (XeBcs::importOnly(gXePlat->isDgfx, gSurfVramWsFull > 0, frame, v->size)) {
+			flags &= ~INTELXE_SURFACE_VRAM_CREATE;
+			stripped = true;
+			gSVQ.wsBigImportOnly++;
 		}
 	}
 	const bool create = flags & INTELXE_SURFACE_VRAM_CREATE;
@@ -10899,7 +11796,9 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 	if (v2l && create) {   // the layout the creator renders with (Linux: drm_mode_fb_cmd2 modifier + pitch, checked)
 		want = {v2l->modifier, v2l->pitch, v2l->cpp, v2l->width, v2l->height, v2l->linear_pitch};
 		if (want.modifier != DRM_FORMAT_MOD_LINEAR && want.modifier != I915_FORMAT_MOD_4_TILED) return EINVAL;
-		if (want.modifier == I915_FORMAT_MOD_4_TILED) {
+		if (!gXePlat->isDgfx && (want.modifier || want.cpp || want.width || want.height || want.pitch || want.linPitch)) {
+			if (!XeBcs::valid(want, XeBcs::pages(v->size), XeBcs::pages((uint64_t)want.linPitch * want.height), (uint64_t)want.linPitch * want.height)) return EINVAL;
+		} else if (want.modifier == I915_FORMAT_MOD_4_TILED) {
 			if ((want.cpp != 4 && want.cpp != 8) || !want.width || !want.height || want.width > 16384 || want.height > 16384 ||
 				!want.pitch || want.pitch % 128 || want.pitch / 4 > (1u << 18) || (uint64_t)want.width * want.cpp > want.pitch ||
 				want.linPitch < want.width * want.cpp || want.linPitch > (1u << 18) ||
@@ -10907,22 +11806,47 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 				return EINVAL;
 		}
 	}
-	NMXSurfVramReq r = {};
+	XeBcs::Create<NMXSurfVramReq> createReq = {{}, want};
+	auto &r = createReq.req;
 	r.version = INTELXE_SV_KABI_VERSION; r.sid = v->surface_id; r.plane = v->plane; r.task = c->task; r.size = v->size;
 	r.flags = create ? NMX_SV_CREATE : 0;
 	r.status = NMX_SV_OFF;
+	XeBo *prepared = nullptr;
+	if (create && !gXePlat->isDgfx) {
+		if (!v->size || v->size > (1ull << 40)) return EINVAL;
+		r.flags |= XeBcs::geometryFlag;
+		prepared = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
+		if (!prepared) return ENOMEM;
+		prepared->refs = 1; prepared->pins = 1; prepared->noComp = prepared->noMove = true;
+		prepared->size = XeBcs::pages(v->size);
+		IOLockLock(gSVLock);
+		const uint64_t cap = (uint64_t)(gSurfVramMb > 0 ? gSurfVramMb : 0) << 20;
+		if (__atomic_load_n(&gSVBytes, __ATOMIC_RELAXED) + prepared->size <= cap) {
+			__atomic_add_fetch(&gSVBytes, prepared->size, __ATOMIC_RELAXED);
+			prepared->surfCharged = prepared->surfShared = true;
+		} else gSVSt.budget++;
+		IOLockUnlock(gSVLock);
+		if (!prepared->surfShared || !svSystemBo(prepared)) {
+			// A CREATE may still import an existing backing at the budget ceiling.
+			boPut(prepared);
+			prepared = nullptr;
+		}
+	}
 	int slot = -1;   // rb7q: xeSurfAdopt names the creator by this thread
 	if (create) {
 		IOLockLock(gSVLock);
 		for (int i = 0; i < 8; i++) if (!gSVCreating[i].th) {
+			gSVCreating[i].sid = v->surface_id; gSVCreating[i].layout = want; gSVCreating[i].prepared = prepared;
 			slot = i; gSVCreating[i].th = current_thread(); gSVCreating[i].pid = c->pid;
 			strlcpy(gSVCreating[i].name, c->name, sizeof(gSVCreating[i].name));
 			break;
 		}
 		IOLockUnlock(gSVLock);
 	}
+	if (create && slot < 0) { boPut(prepared); return EBUSY; }
 	const IOReturn ret = svAccelCall("nmxSurfVram", &r);
-	if (slot >= 0) { IOLockLock(gSVLock); gSVCreating[slot].th = nullptr; IOLockUnlock(gSVLock); }
+	if (slot >= 0) { IOLockLock(gSVLock); gSVCreating[slot] = {}; IOLockUnlock(gSVLock); }
+	boPut(prepared);
 	int err = ret ? EOPNOTSUPP : svStatusErr(r.status);
 	if (!err && !r.entry) err = ENOENT;
 	if (ws && (v->flags & INTELXE_SURFACE_VRAM_CREATE) && (big || svMs() - gSVQ.wsFirstMs < 120000)) {
@@ -10931,6 +11855,8 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 			c->pid, c->name);
 		if (stripped) { if (err) gSVQ.wsBigPrivate++; else gSVQ.wsBigImported++; }
 	}
+	// A valid import-first miss proves layout support before the first tiled writer exists.
+	if (!gXePlat->isDgfx && ws && v2 && !create && ret == kIOReturnSuccess && r.status == NMX_SV_NOT_FOUND) svRegisterReader(c);
 	if (err) { gSVSt.importMiss++; return err; }
 	IntelXeSurfAdopt a = {};
 	a.version = INTELXE_SV_KABI_VERSION; a.entry = r.entry;
@@ -10941,15 +11867,13 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 		auto *e = static_cast<SurfVram *>(r.entry);
 		bo = e->bo; boGet(bo); v->gen = e->gen;
 		e->imports++;
-		if (create && !e->layoutSet) {   // the first creator's layout (SURFACE_VRAM: linear)
-			e->modifier = want.modifier; e->pitch = want.pitch; e->cpp = want.cpp; e->width = want.width;
-			e->height = want.height; e->linPitch = want.linPitch; e->layoutSet = true;
-		} else if (create && v2l && (e->modifier != want.modifier ||
-			(want.modifier != DRM_FORMAT_MOD_LINEAR && (e->pitch != want.pitch || e->cpp != want.cpp || e->width != want.width ||
+		if (__atomic_load_n(&bo->copying, __ATOMIC_ACQUIRE) || (create && v->size > bo->size)) layoutErr = EBUSY;
+		if (create && v2l && (e->modifier != want.modifier ||
+			((!gXePlat->isDgfx || want.modifier != DRM_FORMAT_MOD_LINEAR) && (e->pitch != want.pitch || e->cpp != want.cpp || e->width != want.width ||
 			                                             e->height != want.height || e->linPitch != want.linPitch)))) {
 			layoutErr = EBUSY;   // another creator renders it with another layout
 		}
-		if (!v2l && e->modifier != DRM_FORMAT_MOD_LINEAR) layoutErr = EBUSY;   // a caller that only reads linear
+		if (!v2l && (e->modifier != DRM_FORMAT_MOD_LINEAR || (!gXePlat->isDgfx && e->cpp && e->pitch != e->linPitch))) layoutErr = EBUSY;   // a caller that only reads linear
 		if (v2l) {
 			v2l->modifier = e->modifier; v2l->pitch = e->pitch; v2l->cpp = e->cpp; v2l->width = e->width;
 			v2l->height = e->height; v2l->linear_pitch = e->linPitch;
@@ -10960,9 +11884,7 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 	if (!bo) return ENOENT;
 	if (layoutErr) { boPut(bo); gSVSt.importMiss++; gSVSt.layoutBusy++; return layoutErr; }
 	if (v2l && !strncmp(c->name, "WindowServer", sizeof(c->name))) {   // its plugin reads layouts: creators may tile
-		IOLockLock(gClientsLock);
-		gSVLayoutReader = c;
-		IOLockUnlock(gClientsLock);
+		svRegisterReader(c);
 	}
 	IOLockLock(c->lock);
 	err = c->dying ? ENXIO : 0;
@@ -10998,7 +11920,7 @@ int xeSurfVramStats(char *out, size_t len) {
 	int readerPid = 0;   // the WindowServer client that imported with SURFACE_VRAM2 (INTELXE_CAP_SURFACE_VRAM_LAYOUT)
 	if (gClientsLock) {
 		IOLockLock(gClientsLock);
-		if (gSVLayoutReader) readerPid = gSVLayoutReader->pid;
+		for (auto *it = gClients; it; it = it->next) if (it->layoutReader) { readerPid = it->pid; break; }
 		IOLockUnlock(gClientsLock);
 	}
 	const SVStats &s = gSVSt;
@@ -11008,7 +11930,7 @@ int xeSurfVramStats(char *out, size_t len) {
 		"page-offs Tile4 %u / linear %u, page-ons Tile4 %u / linear %u\n"
 		"demotion: %u marks answered \"demoted\" (CPU-read surfaces the writer now copies out; NMXAccel debug.nmxaccel_sv_demoted); "
 		"CPU locks that waited for GPU writers %u (%llu us, max %llu us, timeouts %u); imports given an existing handle %u\n",
-		gSurfVram, gSurfVramMb, n, gSVBytes >> 20, s.adopts, s.refused, s.budget, s.imports, s.importMiss, s.dirty, s.dirtyFail,
+		gSurfVram, gSurfVramMb, n, __atomic_load_n(&gSVBytes, __ATOMIC_RELAXED) >> 20, s.adopts, s.refused, s.budget, s.imports, s.importMiss, s.dirty, s.dirtyFail,
 		s.pageoffs, s.pageons, s.pinPageoffs, s.copyFail, s.copyTimeouts, s.copyUs,
 		gSurfVram >= 2 && readerPid ? 1 : 0, readerPid, s.v2Imports, s.layoutBusy, nT4, bytesT4 >> 20,
 		s.pageoffsT4, s.pageoffs - s.pageoffsT4, s.pageonsT4, s.pageons - s.pageonsT4, s.demotedMarks,
@@ -11205,7 +12127,7 @@ int xeIoctl(XeClientState *c, uint32_t request, uint64_t arg) {
 	if ((request & IOC_IN) && getUser(arg, buf, len)) return EFAULT;
 	if (request == DRM_IOCTL_INTELXE_SURFACE_VRAM || request == DRM_IOCTL_INTELXE_SURFACE_VRAM2 ||
 		request == DRM_IOCTL_INTELXE_SURFACE_DIRTY) {   // no client lock: see surfVramIoctl
-		if (!gXePlat->isDgfx) return ENODEV;
+		if (!svAvailable()) return ENODEV;
 		int err = gDev->up ? surfVramIoctl(c, request, buf) : ENXIO;
 		if (!err && (request & IOC_OUT) && putUser(arg, buf, len)) err = EFAULT;
 		return err;
@@ -11632,12 +12554,15 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			auto *g = reinterpret_cast<drm_get_cap *>(buf);
 			g->value = g->capability == DRM_CAP_SYNCOBJ || g->capability == DRM_CAP_SYNCOBJ_TIMELINE ||
 				g->capability == INTELXE_CAP_SURFACE_FENCES;
-			if (g->capability == INTELXE_CAP_SURFACE_VRAM) g->value = gXePlat->isDgfx && gSurfVram > 0 ? (uint64_t)gSurfVram : 0;
+			if (g->capability == INTELXE_CAP_SURFACE_VRAM) {
+				const int mode = svMode();
+				g->value = svAvailable() && mode > 0 ? (uint64_t)mode : 0;
+			}
 			// WindowServer reads tiled backings (SURFACE_VRAM2). A plain read: this runs under the client lock, which
 			// gClientsLock comes before (lock order), and the answer is a hint taken again at each swapchain.
 			if (g->capability == INTELXE_CAP_STATUS_PAGE) g->value = kStatusPageType;
 			if (g->capability == INTELXE_CAP_SURFACE_VRAM_LAYOUT)
-				g->value = gXePlat->isDgfx && gSurfVram >= 2 && *static_cast<XeClientState *volatile *>(&gSVLayoutReader) != nullptr;
+				g->value = svAvailable() && svMode() >= 2 && gSVLayoutReaders != 0;
 			// rb7t: object fds, only while debug.intelxe.fds is 1 (0: as before, the caps read 0 and the ioctls ENOTTY)
 			if (g->capability == INTELXE_CAP_FD_OBJECTS) g->value = gFds ? 1 : 0;
 			if (g->capability == DRM_CAP_PRIME) g->value = gFds ? DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT : 0;
@@ -11714,23 +12639,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 						g->size >> 10, spills);
 			}
 			if (!bo->vram) {
-				bo->sys = gDev->allocSys(g->size, false);
-				// rb7r: out of system memory: DONTNEED system BOs go first (xe_shrinker purges before it backs up)
-				if (!bo->sys && purgeAll(c, g->size, kPurgeSys)) bo->sys = gDev->allocSys(g->size, false);
-				if (!bo->sys) {
-					IOFree(bo, sizeof(*bo));
-					return ENOMEM;
-				}
-				// Drain allocSys's WB zeroes before exposing the pages to noncoherent access.
-				const bool wc = xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC);
-				if (wc) flushNewSystemBo(bo->sys->getBytesNoCopy(), bo->size);
-				OSAddAtomic64((SInt64)g->size, const_cast<SInt64 *>(&gSysUsed));
-				if (!bo->dma.map(bo->sys)) {   // xe_tt_map_sg
-					boPut(bo);
-					return ENOMEM;
-				}
-				if (!wc) flushNewSystemBo(bo->sys->getBytesNoCopy(), g->size);
-				bo->sysRefs = (uint32_t)bo->sys->getRetainCount();   // rb7r: no CPU mapping yet (purgeBlocked)
+				if (!allocSystemBo(bo, c)) { boPut(bo); return ENOMEM; }
 			} else if (!gClearOk || vramClear(bo)) {   // fresh VRAM reads as zeros, like a new TTM BO
 				if (!boVisible(bo)) {   // the CPU cannot reach it, and the copy engine failed
 					boPut(bo);
@@ -11856,6 +12765,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				if (err) return err;
 				if (!(bo = static_cast<XeBo *>(c->bos.get(m->handle)))) return ENOENT;
 			}
+			if (bo->surfShared) return EPERM;
 			if (!bo->vram) {   // system memory: its own pages, one descriptor (bo->sys) for every map, found by handle
 				m->offset = xeMmapOffset(m->handle, xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC));
 				break;
@@ -12127,9 +13037,13 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				break;
 			}
 			DepList deps;
-			if ((err = collectDeps(c, sl, deps))) return err;
-			if (c->migrating && (err = waitUntil(c, (int64_t)(nowNs() + 10000000000ull), kWaitMigrate, [&] { return !c->migrating; })))
-				return err;   // a BO of this client is moving: its VMs are reserved
+			for (;;) {
+				if ((err = collectDeps(c, sl, deps))) return err;
+				if (!c->migrating) break;
+				if ((err = waitUntil(c, (int64_t)(nowNs() + 10000000000ull), kWaitMigrate, [&] { return !c->migrating; }))) return err;
+				if (gXePlat->isDgfx) break;
+				deps.n = 0; // migration also dropped the client lock, discard stale snapshots
+			}
 			auto *q = static_cast<XeQueue *>(c->queues.get(x->exec_queue_id));   // after the waits: the lock was dropped
 			if (!q || isBindQ(q)) return EINVAL;
 			if (q->banned) return ECANCELED;
@@ -12168,7 +13082,10 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				uf = {sl.s[sl.ufence].addr, sl.s[sl.ufence].timeline_value, true};
 				if (x->num_batch_buffer) gUfSt.execs++;
 			}
+			SurfExec anchors;
+			if (!gXePlat->isDgfx && x->num_batch_buffer) anchors.claim(c, sl);
 			if ((err = queueExec(q, x->num_batch_buffer ? x->address : 0, deps, &f, uf))) return err;
+			anchors.finish(&f);
 			if (q->vm->lr) gLrSt.execs++;
 			err = signalSyncsOut(c, sl, f);
 			break;
@@ -12191,6 +13108,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			if (s->pad) return EINVAL;   // drm_syncobj_destroy_ioctl
 			auto *so = static_cast<XeSyncobj *>(c->syncs.take(s->handle));
 			if (!so) return ENOENT;
+			surfRelease(c, so, s->handle);
 			syncPut(so);   // rb7t: the handle's reference; an fd or another client's handle may keep it
 			break;
 		}
@@ -12217,6 +13135,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					continue;
 				}
 				SyncGuard g(so);
+				surfRelease(nullptr, so, 0);
 				if (request == DRM_IOCTL_SYNCOBJ_RESET) so->n = 0;
 				else syncReplace(so, XeFence{0, ~0u, 0, 0});
 			}
@@ -12352,11 +13271,13 @@ bool xeCoreInit() {
 	gSlpcSnapLock = IOLockAlloc();   // sysman2: the SLPC snapshot readers take
 	slpcPublish();                   // the knobs' boot values before SLPC's first start
 	gSurfLock = IOLockAlloc();
+	gSVLock = IOLockAlloc();
+	gMoveLock = IOLockAlloc();
 	gFaultLock = IOLockAlloc();
 	gNameLock = IOLockAlloc();
 	gBoLock = IOSimpleLockAlloc();
 	gSurf = static_cast<SurfEntry *>(IOMallocZero(kSurfEntries * sizeof(SurfEntry)));
-	return gResLock && gSchedLock && gClientsLock && gTlbLock && gWaitLock && gUfaLock && gBjLock && gBindCall && gWorkCall && gReapCall && gWatchCall && gBoostCall && gDispCall && gSlpcSnapLock && gSurfLock &&
+	return gResLock && gSchedLock && gClientsLock && gTlbLock && gWaitLock && gUfaLock && gBjLock && gBindCall && gWorkCall && gReapCall && gWatchCall && gBoostCall && gDispCall && gSlpcSnapLock && gSurfLock && gSVLock && gMoveLock &&
 		gFaultLock && gNameLock && gBoLock && gSurf && gSyncLock && xeFdInit();
 }
 
@@ -12377,7 +13298,7 @@ void xeCoreFini() {
 	}
 	gUfaTail = &gUfaHead;
 	gUfaN = 0;
-	IOLock **locks[] = {&gResLock, &gSchedLock, &gClientsLock, &gTlbLock, &gWaitLock, &gSurfLock, &gMoveLock, &gFaultLock, &gNameLock,
+	IOLock **locks[] = {&gResLock, &gSchedLock, &gClientsLock, &gTlbLock, &gWaitLock, &gSurfLock, &gSVLock, &gSVCopyLock, &gMoveLock, &gFaultLock, &gNameLock,
 		&gSyncLock, &gUfaLock, &gBjLock, &gSlpcSnapLock};
 	for (IOLock **l : locks)
 		if (*l) {

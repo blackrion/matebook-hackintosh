@@ -56,6 +56,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #include "nvaccel_stubs.h"
 #ifdef NMX_ACCEL
 #include "intelxe_surfvram_kabi.h"
+#include "../xe_bcs_gen125.h"
 #include "nmx_telemetry.h"
 #include "intelxe_bootargs.h"   // -intelxe_noaccel and its name before the rename, for one release
 #endif
@@ -114,6 +115,7 @@ static int gNvAccelArmed = 0;
 class NVAccel;
 static bool gNmxHeadless;
 static void nmxScanRetryEnable(bool enable);
+static bool gNmxXeSurface;
 static bool gNmxUMA; // Same singleton as NVAccel::gAccel and the scan-out slots.
 static int gNmxAuto = 0;        // this boot arms on its own
 static int gNmxAutoState = 0;   // 1 waiting for IntelXeFB, 2 arming, 3 armed, -1 held by IntelXeFB, -2 no device control, -3 arm failed, -4 no framebuffer
@@ -1358,7 +1360,6 @@ public:
                      pci->configRead16(0x00), pci->configRead16(0x02));
                 return false;
             }
-            gNmxUMA = pci->configRead16(0) == 0x8086 && pci->configRead16(2) == 0x7d55;
             ALOG("NMXGPU drives %04x:%04x - starting", pci->configRead16(0x00), pci->configRead16(0x02));
         }
 #else
@@ -1379,6 +1380,18 @@ public:
         bool r = IOGraphicsAccelerator2::start(provider);
         ALOG("IOGraphicsAccelerator2::start -> %d", r);
         if (r) {
+#ifdef NMX_ACCEL
+            // Only the successful singleton owns the shared scan-out and surface state.
+            if (!OSCompareAndSwapPtr(nullptr, this, (void *volatile *)&gAccel)) {
+                IOGraphicsAccelerator2::stop(provider);
+                return false;
+            }
+            auto *owner = OSDynamicCast(IOPCIDevice, provider);
+            const uint16_t id = owner && owner->configRead16(0) == 0x8086 ? owner->configRead16(2) : 0;
+            gNmxUMA = id == 0x7d55;
+            gNmxXeSurface = gNmxUMA || id == 0xe202 || id == 0xe209 || id == 0xe20b || id == 0xe20c ||
+                id == 0xe20d || id == 0xe210 || id == 0xe211 || id == 0xe212 || id == 0xe216 || (id & 0xfffc) == 0xe220;
+#endif
             // Tells the Metal plugin that NVResource::pageoff waits for a surface WindowServer's GPU is still writing
             // (nvSurfWaitReady). Only then does the plugin mark WindowServer's surfaces newest in VRAM at commit; with an
             // accelerator that does not wait, that mark would let a CPU lock or a copied present read a surface before
@@ -1605,6 +1618,9 @@ public:
 #endif
         stopTemperature();
         IOGraphicsAccelerator2::stop(provider);
+#ifdef NMX_ACCEL
+        if (gAccel == this) { gNmxXeSurface = gNmxUMA = false; gAccel = nullptr; }
+#endif
     }
     virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
 };
@@ -1859,6 +1875,9 @@ void NVVidMemory::free()
 class IOSurface {
 public:
     IOMemoryDescriptor *getMemoryDescriptor() const;
+    unsigned long long  getBaseOffset() const;
+    unsigned long long  getBytesPerElement() const;
+    unsigned int        getPlaneCount() const;
     unsigned long long  getWidth() const;
     unsigned long long  getHeight() const;
     unsigned long long  getBytesPerRow() const;
@@ -2093,6 +2112,8 @@ static bool nmxIopAsyncBusy(const void *pipe);
 static void nmxNotePresented(unsigned sid);
 static void nmxCopyLock(bool lock);
 static void nmxHomeAfterCopy(IOService *fb, unsigned head);
+static int nmxScanPageoff(unsigned sid, IOMemoryDescriptor *md, bool tryLock);
+static bool nmxScanNewer(unsigned sid);
 #endif
 static SInt32 gIopK6Logs;
 // The CPU copy of one frame into the framebuffer's scan-out (IntelXeFB: its write-combined BAR2 mapping of the firmware's
@@ -2157,8 +2178,17 @@ static IOReturn nvIopCopySurface(NVDisplayPipe *dp, NVAccel *a, IOService *fb, u
     // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
     // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
     // Such a frame now keeps the previous picture on the panel instead.
-    nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
-    if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
+    if (!nvSurfWaitReady(s->getSurfaceID())) return kIOReturnBusy;   // a copied frame is read here, so its GPU work must be done first
+#ifdef NMX_ACCEL
+    if (nmxScanNewer(s->getSurfaceID())) {
+        IOMemoryDescriptor *pages = s->getMemoryDescriptor();
+        if (!pages || pages->prepare(kIODirectionNone) != kIOReturnSuccess) return kIOReturnBusy;
+        const int result = nmxScanPageoff(s->getSurfaceID(), pages, false);
+        pages->complete(kIODirectionNone);
+        if (result < 0) return kIOReturnBusy;
+    }
+#endif
+    if (!nvAccelSurfCopyReady(s, head)) return kIOReturnBusy;
     const unsigned fmt = s->getPixelFormat();
     if (fmt != 0x42475241u) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA", s->getSurfaceID(), fmt);
     const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
@@ -2233,7 +2263,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         nmxCopyLock(true);
         IOReturn r = nvIopCopyOut(a, fb, head, (const volatile unsigned int *)vm->fKva, w, h, pitch, true);
         nmxCopyLock(false);
-        nmxHomeAfterCopy(fb, head);
+        if (XeBcs::home(r)) nmxHomeAfterCopy(fb, head);
         return r;
 #else
         return nvIopCopyOut(a, fb, head, (const volatile unsigned int *)vm->fKva, w, h, pitch, true);
@@ -2252,7 +2282,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     nmxCopyLock(true);
     IOReturn r = nvIopCopySurface(this, a, fb, head, s);
     nmxCopyLock(false);
-    nmxHomeAfterCopy(fb, head);
+    if (XeBcs::home(r)) nmxHomeAfterCopy(fb, head);
     return r;
 #else
     return nvIopCopySurface(this, a, fb, head, s);
@@ -2411,36 +2441,110 @@ static int gSurfGpuOn = 1;
 #endif
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
-static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
-struct NVSurfPending { unsigned int id; unsigned int seq; };
+static const unsigned kSurfGpuWaitMs = 100;   // timeout holds the previous frame until a ready mark arrives
+struct NVSurfPending { unsigned id; uint64_t seq; void *owner; bool tagged; NVResource *resource; };
+// A disconnected producer frees its active slot without declaring stale pages valid.
+// Reserve room for every outstanding cancellation at mark admission.
+static NVSurfPending gCanceledFrames[256];
+static XeBcs::OrphanInvalid gOrphanInvalid;
+static bool nvInvalidLocked(unsigned id, bool clear = false)
+{
+    for (auto &p : gCanceledFrames) if (p.id == id) {
+        if (clear) p = {};
+        return true;
+    }
+    return gOrphanInvalid.contains(id, clear);
+}
 static NVSurfPending gSurfPend[32];
-static unsigned int gSurfPendSeq;
+static uint64_t gSurfPendSeq;
 static IOLock *gSurfPendLock;
 static IOLock *nvSurfLock()
 {
     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
     return gSurfPendLock;
 }
-static void nvSurfMark(unsigned int id, bool pending)
+// Keep the SID outside NVResource's ABI. All links are weak and removed by
+// NVResource::free under the same lock as cancellation and mark admission.
+struct NVSurfOwner { NVResource *resource; unsigned sid; NVSurfOwner *next; };
+static NVSurfOwner *gSurfOwners;
+static bool nvSurfLiveLocked(unsigned sid)
+{
+    for (auto *p = gSurfOwners; p; p = p->next) if (p->sid == sid) return true;
+    return false;
+}
+static bool nvSurfRemember(NVResource *resource, unsigned sid)
+{
+    auto *l = nvSurfLock();
+    if (!l) return false;
+    IOLockLock(l);
+    auto *p = gSurfOwners;
+    while (p && (p->resource != resource || p->sid != sid)) p = p->next;
+    if (!p) {
+        p = static_cast<NVSurfOwner *>(IOMalloc(sizeof(NVSurfOwner)));
+        if (p) { *p = {resource, sid, gSurfOwners}; gSurfOwners = p; }
+    }
+    IOLockUnlock(l);
+    return p != nullptr;
+}
+static void nvSurfCancel(void *owner, unsigned id = 0, NVResource *resource = nullptr)
+{
+    IOLock *l = gSurfPendLock;
+    if (!l) return;
+    IOLockLock(l);
+    // Only sweep previous generations. Marks canceled below stay invalid.
+    if (!owner && !id && !resource) gOrphanInvalid.reset(nvSurfLiveLocked);
+    if (resource) for (auto **link = &gSurfOwners; *link;) {
+        auto *p = *link;
+        if (p->resource != resource) { link = &p->next; continue; }
+        *link = p->next;
+        if (!nvSurfLiveLocked(p->sid)) gOrphanInvalid.forget(p->sid);
+        IOFree(p, sizeof(*p));
+    }
+    for (auto &p : gSurfPend) if (p.id && (!owner || p.owner == owner) && (!id || id == p.id) && (!resource || p.resource == resource)) {
+        if (!resource && p.resource) {
+            nvInvalidLocked(p.id, true);
+            for (auto &bad : gCanceledFrames) if (!bad.id) { bad = p; break; }
+        } else if (!resource && !nvInvalidLocked(p.id)) gOrphanInvalid.cancel(p.id);
+        else if (resource && !nvSurfLiveLocked(p.id)) gOrphanInvalid.forget(p.id);
+        p = {};
+    }
+    if (resource) for (auto &bad : gCanceledFrames) if (bad.resource == resource) bad = {};
+    IOLockWakeup(l, gSurfPend, false);
+    IOLockUnlock(l);
+}
+static bool nvSurfMark(unsigned int id, bool pending, void *owner, uint64_t expected = 0, uint64_t *token = nullptr)
 {
     IOLock *l = nvSurfLock();
-    if (!l || !id) return;
+    if (!l || !id) return false;
     IOLockLock(l);
-    unsigned slot = 32, oldest = 0;
+    unsigned slot = 32;
     for (unsigned i = 0; i < 32; i++) {
         if (gSurfPend[i].id == id) { slot = i; break; }
         if (slot == 32 && !gSurfPend[i].id) slot = i;
-        if (gSurfPend[i].seq < gSurfPend[oldest].seq) oldest = i;
     }
     if (pending) {
-        if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
-        gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
+        // Legacy producers cannot carry a token. Serialize them per SID.
+        if (slot == 32 || (gSurfPend[slot].id && (!token || !gSurfPend[slot].tagged || gSurfPend[slot].owner != owner))) {
+            IOLockUnlock(l); return false;
+        }
+        unsigned available = 0, needed = 0;
+        for (const auto &bad : gCanceledFrames) available += !bad.id;
+        for (const auto &p : gSurfPend) needed += p.id && !nvInvalidLocked(p.id);
+        if (!gSurfPend[slot].id && !nvInvalidLocked(id) && (available <= needed || gOrphanInvalid.available() <= needed)) {
+            IOLockUnlock(l); return false;
+        }
+        gSurfPend[slot] = {id, ++gSurfPendSeq, owner, token != nullptr, gSurfPend[slot].resource};
+        if (token) *token = gSurfPendSeq;
     } else if (slot < 32 && gSurfPend[slot].id == id) {
-        gSurfPend[slot].id = 0;
+        const auto &p = gSurfPend[slot];
+        if (p.owner != owner || ((p.tagged || expected) && expected != p.seq)) { IOLockUnlock(l); return false; }
+        nvInvalidLocked(id, true);
+        gSurfPend[slot] = {};
         IOLockWakeup(l, gSurfPend, false);
     }
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
+    return true;
 }
 // Whether the surface's GPU work is still marked pending now.
 static bool nvSurfPendingNow(unsigned int id)
@@ -2458,7 +2562,7 @@ static bool nvSurfPendingNow(unsigned int id)
 static bool nvSurfWaitReadyDue(unsigned int id, uint64_t due, void (*onDue)(void *), void *ctx)
 {
     IOLock *l = gSurfPendLock;
-    if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
+    if (!l || !id) return true;
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true;
@@ -2466,9 +2570,9 @@ static bool nvSurfWaitReadyDue(unsigned int id, uint64_t due, void (*onDue)(void
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
-        if (i == 32) break;
+        if (i == 32) { ready = !nvInvalidLocked(id); break; }
         const uint64_t now = mach_absolute_time();
-        if (now >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        if (now >= deadline) { ready = false; break; }
         if (due && now >= due) {
             due = 0;
             if (onDue) { IOLockUnlock(l); onDue(ctx); IOLockLock(l); }
@@ -2705,7 +2809,9 @@ static bool nvSVPend(unsigned id, int op, NVResource *resource = nullptr)
 // dereference a device cache during destruction, or clear a newer owner's mark.
 static void nvSVForgetResource(NVResource *resource)
 {
-    if (!resource || !gNVSVPendLock) return;
+    if (!resource) return;
+    nvSurfCancel(nullptr, 0, resource);
+    if (!gNVSVPendLock) return;
     IOSimpleLockLock(gNVSVPendLock);
     for (unsigned i = 0; i < kNVSVPend; i++) if (gNVSVPendResource[i] == resource) {
         gNVSVPendId[i] = 0;
@@ -2730,7 +2836,13 @@ static unsigned nvAccelSurfDirty(void *cache, NVResource *res, unsigned plane)
     volatile unsigned short *valid = *(unsigned short *volatile *)(r + 0x30);
     if (type != 0xc0 || (fl & 0x8000) || !valid || plane > 15) return NVRM_SS_NO_CACHE;
     if (!gNVSVPendLock) gNVSVPendLock = IOSimpleLockAlloc();
-    if (!nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(*(void *volatile *)((unsigned char *)cache + 0x10)), 1, res)) return NVRM_SS_NO_CACHE;
+    const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(*(void *volatile *)((unsigned char *)cache + 0x10));
+    if (!nvSVPend(sid, 1, res)) return NVRM_SS_NO_CACHE;
+    if (IOLock *l = gSurfPendLock) {
+        IOLockLock(l);
+        for (auto &p : gSurfPend) if (p.id == sid) p.resource = res;
+        IOLockUnlock(l);
+    }
     _ZN20IOSurfaceDeviceCache10setCurrentEv(cache);
     valid[6] |= (unsigned short)(1u << plane);
     valid[0] &= (unsigned short)~(1u << plane);
@@ -2768,7 +2880,7 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
-    if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
+    if (p->surfaceID && !nvSurfMark(p->surfaceID, (p->plane & 1u) != 0, current_task())) return NVRM_SS_OFF;
     return 0;
 }
 static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
@@ -2933,6 +3045,7 @@ static bool nmxSvHotNote(void *entry, unsigned sid)
 // a dirty mark for `entry`: true = refuse it as demoted (the caller copies out); a mark that cannot be refused undoes it
 static bool nmxSvHotRefuse(void *entry, unsigned sid, bool demoteOk)
 {
+    if (gNmxUMA) return false;
     IOSimpleLock *l = gNmxSvHotLock;
     if (!l || !entry) return false;
     bool refuse = false, undone = false;
@@ -2965,8 +3078,7 @@ static bool nmxSvHotIsDemoted(void *entry)
 }
 static IOReturn nmxIntelXeCall(const char *fn, void *p1);
 // rb7g: a CPU lock of a demoted surface waits for its GPU writers (the copy-out jobs that fill its pages; their fences are in
-// IntelXe.kext's surface-fence registry), as IOSurfaceLock waits for the GPU on Apple's drivers. false: IntelXe.kext cannot wait
-// (an older kernel) - the caller pages off instead, which waits for the writers too.
+// IntelXe.kext's surface-fence registry). Only discrete GPUs use this path.
 static SInt64 gCntSvCpuWaits, gCntSvCpuWaitTimeouts;
 static bool nmxSvWaitWriters(unsigned sid)
 {
@@ -2991,17 +3103,18 @@ static void nmxSvHotForget(void *entry)
 static IOReturn nmxIntelXeCall(const char *fn, void *p1);
 static int nmxSVAdoptPending(NVVidMemory *vm)
 {
-    if (gNmxUMA || !gNmxSVPend.sid) return 0;
+    if (!gNmxXeSurface || !gNmxSVPend.sid) return 0;
     const unsigned long long want = *(const volatile unsigned long long *)((const unsigned char *)vm + 0x40);
     IntelXeSurfAdopt a; bzero(&a, sizeof a);
     a.version = INTELXE_SV_KABI_VERSION; a.sid = gNmxSVPend.sid; a.plane = gNmxSVPend.plane;
+    if (gNmxUMA) a.pad = XeBcs::geometryChecked;
     a.size = want > gNmxSVPend.size ? want : gNmxSVPend.size;
     if (nmxIntelXeCall("intelxeSurfAdopt", &a) != kIOReturnSuccess || !a.entry) { gNmxSVPend.failed = true; gNmxSVAdoptFail++; return -1; }
     vm->fIntelXe = a.entry; vm->fRmHandle = a.entry; vm->fBytes = a.bytes; vm->fPhys = 0; vm->fKva = nullptr;
     vm->fAllocationCookie = a.cookie;
     *(volatile unsigned long long *)((unsigned char *)vm + 0xc8) = 0;
     gNmxSVAdopt++;
-    if (gNmxSVAdopt <= 16 || (gNmxSVAdopt & 255) == 0) ALOG("nmx: surfvram: surface %u plane %u vidmem %p adopted B580 VRAM (%llu KB)", a.sid, a.plane, vm, a.bytes >> 10);
+    if (gNmxSVAdopt <= 16 || (gNmxSVAdopt & 255) == 0) ALOG("nmx: surfvram: surface %u plane %u vidmem %p adopted %s (%llu KB)", a.sid, a.plane, vm, gNmxUMA ? "MTL system WB" : "BMG VRAM", a.bytes >> 10);
     return 1;
 }
 static void nmxSVRelease(NVVidMemory *vm)
@@ -3022,23 +3135,36 @@ static bool nmxSVCopy(NVResource *res, NVVidMemory *vm, bool toSys)
     void *surf = (r[0x14] == 0xc0 && cache) ? *(void *volatile *)((unsigned char *)cache + 0x10) : nullptr;
     IOMemoryDescriptor *md = surf ? (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf) : nullptr;
     if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) { gNmxSVCopyFail++; return false; }
+    XeBcs::CallerWire<IOMemoryDescriptor, IODirection> wire(md, kIODirectionNone);
     IntelXeSurfCopy q; bzero(&q, sizeof q);
     q.version = INTELXE_SV_KABI_VERSION; q.toSys = toSys ? 1 : 0; q.entry = vm->fIntelXe; q.md = md;
     q.len = md->getLength() < vm->fBytes ? md->getLength() : vm->fBytes; q.timeoutMs = 2000; q.err = -1;
     const IOReturn ret = nmxIntelXeCall("intelxeSurfCopy", &q);
     const bool ok = ret == kIOReturnSuccess && q.err == 0;
-    if (q.err != 60 /* ETIMEDOUT: the copy may still run, so the pages stay wired */) md->complete(kIODirectionNone);
-    if (ok) { if (toSys) gNmxSVPageoff++; else gNmxSVPageon++; } else gNmxSVCopyFail++;
+    if (ok) { if (toSys) gNmxSVPageoff++; else gNmxSVPageon++; }
+    else {
+        volatile unsigned short *valid = *(unsigned short *volatile *)(r + 0x30);
+        if (valid) valid[toSys ? 0 : 6] &= (unsigned short)~1u;
+        gNmxSVCopyFail++;
+    }
     const unsigned n = gNmxSVPageoff + gNmxSVPageon + gNmxSVCopyFail;
     if (n <= 8 || (n & 1023) == 0 || !ok)
         ALOG("nmx: surfvram: %s surface %u %llu KB -> err %d in %llu us (page-offs %u, page-ons %u, failed %u)", toSys ? "page-off" : "page-on",
                surf ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0u, q.len >> 10, (int)q.err, q.usec, gNmxSVPageoff, gNmxSVPageon, gNmxSVCopyFail);
     return ok;
 }
+static void nmxPageon(NVResource *res, NVVidMemory *vm)
+{
+    if (nmxSVCopy(res, vm, false)) return;
+    auto *valid = *(volatile unsigned short **)((unsigned char *)res + 0x30);
+    if (valid) valid[6] &= (unsigned short)~1u;
+    res->fPluginWroteCookie = 0;
+    ALOG("nmx: surface page-on failed, device copy invalid (resource %p)", res);
+}
 void NVResource::pageon(IOAccelEvent *ev, bool a1)
 {
     NVVidMemory *vm = nvres_vidmem(this);
-    if (vm && vm->fIntelXe) { (void)nmxSVCopy(this, vm, false); return; }
+    if (vm && vm->fIntelXe) { nmxPageon(this, vm); return; }
 #ifdef NM_TAHOE   // macOS 26 no longer exports IOAccelResource2::pageon by name: call it through the base vtable slot
     nmx_super_IOAccelResource2_pageon_2(void, this, ev, a1);
 #else
@@ -3048,7 +3174,7 @@ void NVResource::pageon(IOAccelEvent *ev, bool a1)
 void NVResource::pageon(IOAccelEvent *ev, bool a1, unsigned long long a2)
 {
     NVVidMemory *vm = nvres_vidmem(this);
-    if (vm && vm->fIntelXe) { (void)nmxSVCopy(this, vm, false); return; }
+    if (vm && vm->fIntelXe) { nmxPageon(this, vm); return; }
 #ifdef NM_TAHOE
     nmx_super_IOAccelResource2_pageon_3(void, this, ev, a1, a2);
 #else
@@ -3066,7 +3192,7 @@ static void *nmxSVRoot()
 // "nmxSurfVram" / "nmxSurfDirty" (IntelXe.kext's SURFACE_VRAM / SURFACE_DIRTY ioctls, called without any IntelXe lock)
 static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
 {
-    if (gNmxUMA) return kIOReturnUnsupported;
+    if (!gNmxXeSurface) return kIOReturnUnsupported;
     if (!p || p->version != INTELXE_SV_KABI_VERSION) return kIOReturnBadArgument;
     p->entry = nullptr; p->status = NMX_SV_OFF;
     NVAccel *a = NVAccel::gAccel;
@@ -3077,19 +3203,35 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
     if (!surf) { p->status = NMX_SV_NO_SURFACE; return kIOReturnSuccess; }
     IOMemoryDescriptor *smd = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
     const unsigned long long sbytes = smd ? smd->getLength() : 0;
+    if (gNmxUMA && !dirty && (p->flags & NMX_SV_CREATE)) {
+        auto *surface = (IOSurface *)surf;
+        bool ok = (p->flags & XeBcs::geometryFlag) && !p->plane && smd && sbytes && !(sbytes & 4095) &&
+            !surface->getBaseOffset() && !surface->getPlaneCount();
+        if (ok) {
+            const auto &l = reinterpret_cast<XeBcs::Create<NMXSurfVramReq> *>(p)->layout;
+            const auto w = surface->getWidth(), h = surface->getHeight(), pitch = surface->getBytesPerRow();
+            const auto cpp = surface->getBytesPerElement();
+            ok = w && h && (cpp == 4 || cpp == 8) && pitch && w <= pitch / cpp && h <= sbytes / pitch;
+            if (l.cpp) ok = ok && l.width == w && l.height == h && l.cpp == cpp && l.linPitch == pitch &&
+                XeBcs::valid(l, XeBcs::pages(p->size), sbytes, pitch * h);
+            else ok = ok && !l.modifier && XeBcs::pages(p->size) >= sbytes;
+        }
+        if (!ok) { ((OSObject *)surf)->release(); p->status = NMX_SV_BAD; return kIOReturnSuccess; }
+    }
     if (!nvFamLock(a, dirty && (p->flags & NMX_SV_TRYLOCK))) { ((OSObject *)surf)->release(); p->status = NMX_SV_BUSY; return kIOReturnSuccess; }
     void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, surf, p->plane);
     OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
     NVResource *res = OSDynamicCast(NVResource, ctx);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
-    if (!cache || !res) p->status = NMX_SV_NO_CACHE;
+    if (!cache || !res || (gNmxUMA && !nvSurfRemember(res, p->sid))) p->status = NMX_SV_NO_CACHE;
     else if (!vm) p->status = NMX_SV_NO_VRAM;
     else if (dirty) {
         if (!vm->fIntelXe) { p->status = NMX_SV_NOT_FOUND; gNmxSVDirtyMiss++; }
         else if (nmxSvHotRefuse(vm->fIntelXe, p->sid, (p->flags & NMX_SV_DEMOTE_OK) != 0)) {   // rb7f: the writer copies out
             // rb7g: marked all the same, so a CPU lock reaches NVResource::pageoff, which waits for the copy-out (no copy)
             if (!vm->fRmHandle) _ZN16IOAccelVidMemory4wireEv(vm);
-            (void)nvAccelSurfDirty(cache, res, p->plane);
+            if (nvAccelSurfDirty(cache, res, p->plane))
+                IOLog("NMXAccel: demoted surface %u dirty mark failed\n", p->sid);
             p->status = NMX_SV_DEMOTED;
         }
         else { if (!vm->fRmHandle) _ZN16IOAccelVidMemory4wireEv(vm);   // a page-off needs it wired ("in vram")
@@ -3122,10 +3264,6 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
 }
 static bool nmxSVCopy(NVResource *res, NVVidMemory *vm, bool toSys);
 #endif
-#ifdef NMX_ACCEL
-static int nmxScanPageoff(unsigned sid, IOMemoryDescriptor *md, bool tryLock);
-static bool nmxScanNewer(unsigned sid);
-#endif
 void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long long a3)
 {
     volatile unsigned char *r = (volatile unsigned char *)this;
@@ -3134,7 +3272,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
 #ifdef NMX_ACCEL
     if (vm && vm->fIntelXe) {   // B580 VRAM-shared surface: the copy engine fills the pages; never the family's CPU path
         // rb7g: a demoted surface's pages are filled by its writers' own copy-out jobs: wait for them, copy nothing
-        if (nmxSvHotIsDemoted(vm->fIntelXe)) {
+        if (!gNmxUMA && nmxSvHotIsDemoted(vm->fIntelXe)) {
             void *surf = (r[0x14] == 0xc0 && cache) ? *(void *volatile *)((unsigned char *)cache + 0x10) : nullptr;
             const unsigned sid = surf ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0u;
             if (sid && nmxSvWaitWriters(sid)) {
@@ -3145,13 +3283,38 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
                 return;
             }
         }
+        if (gNmxUMA) {
+            void *surf = (r[0x14] == 0xc0 && cache) ? *(void *volatile *)((unsigned char *)cache + 0x10) : nullptr;
+            const unsigned sid = surf ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0u;
+            IOLock *l = nvSurfLock();
+            auto readyLocked = [&] {
+                bool pending = false;
+                for (const auto &p : gSurfPend) if (p.id == sid) { pending = true; break; }
+                return XeBcs::pageoffReady(sid, pending, nvInvalidLocked(sid));
+            };
+            bool ok = false;
+            if (l && sid) {
+                IOLockLock(l);
+                const bool ready = readyLocked();
+                IOLockUnlock(l);
+                ok = ready && nmxSVCopy(this, vm, true);
+                IOLockLock(l);
+                ok = ok && readyLocked();
+            }
+            volatile unsigned short *valid = *(unsigned short *volatile *)(r + 0x30);
+            if (valid) valid[0] = ok ? valid[0] | 1 : valid[0] & ~1u;
+            if (l && sid) IOLockUnlock(l);
+            if (ok) nvSVPend(sid, 0);
+            if (out) *out = ok;
+            return;
+        }
         const bool ok = nmxSVCopy(this, vm, true);
         if (ok) {
             volatile unsigned short *valid = *(unsigned short *volatile *)(r + 0x30);
             if (valid) valid[0] |= 1;
             void *surf = (r[0x14] == 0xc0 && cache) ? *(void *volatile *)((unsigned char *)cache + 0x10) : nullptr;
             if (surf) nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(surf), 0);
-            (void)nmxSvHotNote(vm->fIntelXe, surf ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0u);   // rb7f demotion
+            if (!gNmxUMA) (void)nmxSvHotNote(vm->fIntelXe, surf ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0u);   // rb7f demotion
         }
         if (out) *out = ok;
         return;
@@ -3171,10 +3334,9 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         // (WAS every CPU lock of every surface without VRAM prepared and completed its pages here, for nothing)
         if (surf && nmxScanNewer(_ZNK9IOSurface12getSurfaceIDEv(surf))) {
             IOMemoryDescriptor *smd = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
-            const int pr = (smd && smd->prepare(kIODirectionNone) == kIOReturnSuccess)
-                ? nmxScanPageoff(_ZNK9IOSurface12getSurfaceIDEv(surf), smd, true) : 0;
-            if (smd && pr != 0) smd->complete(kIODirectionNone);
-            else if (smd) smd->complete(kIODirectionNone);
+            if (!smd || smd->prepare(kIODirectionNone) != kIOReturnSuccess) { if (out) *out = false; return; }
+            const int pr = nmxScanPageoff(_ZNK9IOSurface12getSurfaceIDEv(surf), smd, true);
+            smd->complete(kIODirectionNone);
             if (pr > 0) {
                 volatile unsigned short *vd = *(unsigned short *volatile *)(r + 0x30);
                 if (vd) vd[0] |= 1;
@@ -3187,11 +3349,13 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         // (the copy into them rides the GPU job that wrote the surface). A CPU lock - a screenshot, a window or Dock
         // capture - waits for that mark as a normal IOSurfaceLock waits for the GPU on Apple's drivers, instead of the
         // plugin guessing at commit which surfaces are captures (NMXSurfaceWaitAll). Bounded: nvSurfWaitReady gives up
-        // after kSurfGpuWaitMs and drops the mark, so a hung GPU never holds WindowServer's lock path.
+        // after kSurfGpuWaitMs. Only a ready notification clears the mark.
         if (surf && !nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf))) {
             static unsigned said;
-            if (said++ < 16) ALOG("pageoff: surface %u: the GPU write it waited for did not finish in %u ms - read as it is",
+            if (said++ < 16) ALOG("pageoff: surface %u: the GPU write it waited for did not finish in %u ms - pages remain invalid",
                                   _ZNK9IOSurface12getSurfaceIDEv(surf), kSurfGpuWaitMs);
+            if (out) *out = false;
+            return;
         }
 #endif
         IOAccelResource2::pageoff(ev, a1, out, a3);
@@ -3199,7 +3363,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     }
     // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
-    nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));
+    if (!nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf))) { if (out) *out = false; return; }
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
     if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
         gNVSVPageoffFail++;
@@ -3370,9 +3534,9 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     const unsigned head = (unsigned)(e - gIopAs);
     IOSurface *s = e->s; e->s = nullptr;
   again:
-    nvSurfWaitReady(s->getSurfaceID());   // WindowServer did not wait for this composite; the flip does, off its thread
+    const bool ready = nvSurfWaitReady(s->getSurfaceID());
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
-    IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+    IOReturn rr = !ready ? kIOReturnBusy : sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
     const int outcome = nvAccelFlipOutcome(rr);
     if (outcome == kNvFlipShown) {
@@ -3496,7 +3660,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
-    nvSurfWaitReady(s->getSurfaceID());
+    if (!nvSurfWaitReady(s->getSurfaceID())) return true; // keep current frame
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
@@ -3566,19 +3730,15 @@ static void nvAccelSurfScanoutSync(IOSurface *s)
     NVResource *res = OSDynamicCast(NVResource, ctx);
     bool out = false;
     if (res) res->pageoff(nullptr, true, &out, 0);
-    if (!out) nvSVPend(_ZNK9IOSurface12getSurfaceIDEv((void *)s), 0);
+    if (out) nvSVPend(_ZNK9IOSurface12getSurfaceIDEv((void *)s), 0);
     if (cache) ((OSObject *)cache)->release();
     nvFamUnlock(a);
 }
 // True when the surface's system memory holds its newest pixels, after moving them there if the GPU drew them into VRAM.
-// Unlike nvAccelSurfScanoutSync it waits a few ms for the accelerator lock and does not clear the pending mark when the
-// page-off fails. At most 4 frames in a row are held back per head: a surface that never syncs is copied as before
-// rather than freezing the panel.
-static unsigned gIopCopyHeld[kNvMaxFB];
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head)
 {
     NVAccel *a = NVAccel::gAccel;
-    if (!s || !a) return true;
+    if (!s || !a) return false;
     const unsigned id = _ZNK9IOSurface12getSurfaceIDEv((void *)s);
     bool ready = !nvSVPend(id, 2);
     if (!ready) {
@@ -3589,17 +3749,22 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head)
             OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
             NVResource *res = OSDynamicCast(NVResource, ctx);
             volatile unsigned short *valid = res ? *(unsigned short *volatile *)((volatile unsigned char *)res + 0x30) : nullptr;
-            if (!res || !valid || (valid[0] & 1u)) ready = true;
-            else if (!nvAccelIopCopyNeedsPageoff(false, nvAccelResPluginWrote(res))) { ready = true; OSAddAtomic64(1, &gCntIopCopyUnwritten); }
-            else { bool out = false; res->pageoff(nullptr, true, &out, 0); ready = out || (valid[0] & 1u); }
+            if (res && valid) {
+                if (valid[0] & 1u) ready = true;
+                else if (!nvAccelIopCopyNeedsPageoff(false, nvAccelResPluginWrote(res)) &&
+                         (!nvres_vidmem(res) || !nvres_vidmem(res)->fIntelXe)) {
+                    ready = true;
+                    OSAddAtomic64(1, &gCntIopCopyUnwritten);
+                }
+                else { bool out = false; res->pageoff(nullptr, true, &out, 0); ready = out; }
+            }
             if (ready) nvSVPend(id, 0);
             if (cache) ((OSObject *)cache)->release();
             nvFamUnlock(a);
         }
     }
-    if (head >= kNvMaxFB) return true;
-    if (ready) { gIopCopyHeld[head] = 0; return true; }
-    if (++gIopCopyHeld[head] > 4) { gIopCopyHeld[head] = 0; return true; }
+    (void)head;
+    if (ready) return true;
     OSAddAtomic64(1, &gCntIopCopySkip);
     return false;
 }
@@ -3994,6 +4159,7 @@ IOReturn NVAccel::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
         return nvAccelSurfVram((struct NVRMSurfShareEsc *)p1, (task_t)p2, (unsigned)(uintptr_t)p3);
 #ifdef NMX_ACCEL
     if (fn && p1 && fn->isEqualTo("nmxSurfVram")) return nmxSurfVram((NMXSurfVramReq *)p1, false);
+    if (fn && fn->isEqualTo("nmxSurfReset")) { nvSurfCancel(nullptr); return kIOReturnSuccess; }
     if (fn && p1 && fn->isEqualTo("nmxSurfDirty")) return nmxSurfVram((NMXSurfVramReq *)p1, true);
 #endif
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
@@ -4119,8 +4285,9 @@ static IOReturn nmxIntelXeCall(const char *fn, void *p1)
 // ─── scan-out bindings: surface ID -> GGTT slot (stage 3) ──────────────────────────────────────────────────────────
 enum { kNmxScOk = 0, kNmxScOff = 1, kNmxScNotPresented = 2, kNmxScGeometry = 3, kNmxScBusy = 4, kNmxScPin = 5,
        kNmxScNoSlot = 6, kNmxScNotFound = 7, kNmxScBad = 8, kNmxScNotWS = 9 };
-struct NMXScanBind { unsigned sid; uint32_t ggtt, gen, w, h, pitch; void *pin; void *owner; bool newer, readback, orphaned; };   // newer: phase 4 (no readback); readback: op 3, never on the display
+struct NMXScanBind { unsigned sid; uint32_t ggtt, gen, w, h, pitch; void *pin; void *owner; uint64_t frame; bool newer, readback, orphaned, isTile4; XeBcs::Readback copy; IOLock *readLock; };   // newer: phase 4 (no readback); readback: op 3, never on the display
 static NMXScanBind gNmxScan[8];
+static uint64_t gScanFrame; // protected by the scan lock, independent of framebuffer mapping gen
 static volatile SInt32 gNmxPinV1;   // IntelXe.kext answered that it has no pin version 2
 static SInt64 gCntNmxPinRuns;      // binds whose VRAM came in more than one DPA run
 static IOLock *gNmxScanLock;
@@ -4147,7 +4314,12 @@ static bool nmxScanLookup(unsigned sid, NMXScanBind *out)
     if (!l) return false;
     bool hit = false;
     IOLockLock(l);
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && !gNmxScan[i].orphaned) { *out = gNmxScan[i]; hit = true; break; }
+    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && !gNmxScan[i].orphaned) {
+        IOLockLock(gNmxScan[i].readLock);
+        *out = gNmxScan[i];
+        IOLockUnlock(gNmxScan[i].readLock);
+        hit = true; break;
+    }
     IOLockUnlock(l);
     return hit;
 }
@@ -4169,7 +4341,12 @@ static bool nmxScanNewer(unsigned sid)
     if (!l || !sid) return false;
     bool newer = false;
     if (!IOLockTryLock(l)) return true;
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].newer && gNmxScan[i].pin) { newer = true; break; }
+    for (auto &b : gNmxScan) if (b.sid == sid && b.pin) {
+        IOLockLock(b.readLock);
+        newer = b.newer;
+        IOLockUnlock(b.readLock);
+        break;
+    }
     IOLockUnlock(l);
     return newer;
 }
@@ -4181,29 +4358,57 @@ static int nmxScanPageoff(unsigned sid, IOMemoryDescriptor *md, bool tryLock)
         unsigned tries = 0;
         while (!IOLockTryLock(l)) { if (++tries > 20) { OSAddAtomic64(1, &gCntNmxP4Busy); return -1; } IOSleep(1); }
     } else IOLockLock(l);
-    void *pin = nullptr; uint64_t len = 0;
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].newer && gNmxScan[i].pin) {
+    NMXScanBind *binding = nullptr;
+    void *pin = nullptr; uint64_t len = 0, frame = 0;
+retryRead:
+    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].pin) {
+        binding = &gNmxScan[i];
+        IOLock *leaf = binding->readLock;
+        IOLockLock(leaf);
+        if (!binding->newer) { IOLockUnlock(leaf); break; }
+        if (binding->isTile4) { IOLockUnlock(leaf); IOLockUnlock(l); return (int)kIOReturnUnsupported; }
+        if (!binding->copy.begin()) {
+            IOLockUnlock(l);
+            if (!tryLock) IOLockSleep(leaf, binding, THREAD_UNINT);
+            IOLockUnlock(leaf);
+            if (tryLock) return -1;
+            IOLockLock(l);
+            goto retryRead;
+        }
+        frame = binding->frame;
+        IOLockUnlock(leaf);
         pin = gNmxScan[i].pin; len = (uint64_t)gNmxScan[i].pitch * gNmxScan[i].h; break; }
-    if (pin) nmxIntelXeCall("intelxePinGet", pin);
+    const bool held = pin && nmxIntelXeCall("intelxePinGet", pin) == kIOReturnSuccess;
     IOLockUnlock(l);
     if (!pin) return 0;
-    if (!nvSurfWaitReady(sid) && gNmxUMA) {
+    auto finish = [&](bool success) {
+        IOLock *leaf = binding->readLock;
+        IOLockLock(leaf);
+        const bool ok = binding->copy.finish(frame, binding->frame) && success && binding->pin == pin && !binding->orphaned;
+        if (ok) binding->newer = false;
+        IOLockWakeup(leaf, binding, false);
+        IOLockUnlock(leaf);
+        return ok;
+    };
+    if (!held) { finish(false); return -1; }
+    if (!nvSurfWaitReady(sid)) {
+        finish(false);
         nmxIntelXeCall("intelxePinPut", pin);
         OSAddAtomic64(1, &gCntNmxP4Fail);
         return -1;
     }
     len = (len + 0xfff) & ~0xfffull;
-    if (len > md->getLength()) len = md->getLength() & ~0xfffull;
+    if (!len || len > md->getLength()) {
+        finish(false);
+        nmxIntelXeCall("intelxePinPut", pin);
+        OSAddAtomic64(1, &gCntNmxP4Fail);
+        return -1;
+    }
     IntelXePinCopy q; bzero(&q, sizeof q);
     q.version = INTELXE_SV_KABI_VERSION; q.timeoutMs = 2000; q.pin = pin; q.md = md; q.len = len; q.err = -1;
     const IOReturn r = nmxIntelXeCall("intelxeCopyPinToPages", &q);
     nmxIntelXeCall("intelxePinPut", pin);
-    const bool ok = r == kIOReturnSuccess && q.err == 0;
-    if (ok) {
-        IOLockLock(l);
-        for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].pin == pin) gNmxScan[i].newer = false;
-        IOLockUnlock(l);
-    }
+    const bool ok = finish(r == kIOReturnSuccess && q.err == 0);
     const SInt64 n = OSAddAtomic64(1, ok ? &gCntNmxP4Pageoff : &gCntNmxP4Fail);
     if (n < 8 || !ok) ALOG("nmx: phase 4: composite 0x%x paged off from its scan-out buffer: %s (%llu KB, %llu us, err %d)", sid, ok ? "ok" : "FAILED",
                            len >> 10, q.usec, (int)q.err);
@@ -4225,6 +4430,11 @@ static bool nmxSetDeviceNewer(void *cache, NVResource *res)
 static unsigned nmxScanDropLocked(unsigned i, bool force)
 {
     NMXScanBind &b = gNmxScan[i];
+    IOLock *leaf = b.readLock;
+    IOLockLock(leaf);
+    const bool reading = b.copy.reading;
+    IOLockUnlock(leaf);
+    if (reading) return kNmxScBusy;
     NVAccel *a = NVAccel::gAccel;
     NMXScanout r; bzero(&r, sizeof r);
     r.op = 1; r.ggtt = b.ggtt; r.gen = b.gen; r.force = force;
@@ -4234,9 +4444,11 @@ static unsigned nmxScanDropLocked(unsigned i, bool force)
         return kNmxScBusy;
     // unmapped (or the framebuffer is gone, or never knew the slot): the VRAM can go
     if (rr != kIOReturnSuccess && rr != kIOReturnNotFound) NMXLOG("scan-out slot 0x%x of surface 0x%x: unmap answered 0x%x -- released anyway", b.ggtt, b.sid, (unsigned)rr);
+    if (b.owner) nvSurfCancel(b.owner, b.sid);
     if (b.pin) nmxIntelXeCall("intelxeScanoutUnpin", b.pin);
     OSAddAtomic64(1, &gCntNmxUnbinds);
     bzero(&b, sizeof b);
+    b.readLock = leaf;
     return kNmxScOk;
 }
 static thread_call_t gNmxScanRetry;
@@ -4293,8 +4505,10 @@ static void nmxScanUnbindOwner(void *owner)
     for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid && gNmxScan[i].owner == owner) {
         if (nmxScanDropLocked(i, true) == kNmxScBusy) {
             gNmxScan[i].owner = nullptr;
+            IOLockLock(gNmxScan[i].readLock);
             gNmxScan[i].orphaned = true;
             gNmxScan[i].newer = false;
+            IOLockUnlock(gNmxScan[i].readLock);
             nmxScanScheduleLocked();
         }
     }
@@ -4355,6 +4569,8 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
         if (!gNmxScan[i].sid && slot == 8) slot = i;
     }
     if (slot == 8) { IOLockUnlock(l); OSAddAtomic64(1, &gCntNmxBindRefused); return kNmxScNoSlot; }
+    // Stable across rebinds and sleeping readers. No external call under this leaf lock.
+    if (!gNmxScan[slot].readLock && !(gNmxScan[slot].readLock = IOLockAlloc())) { IOLockUnlock(l); return kNmxScBusy; }
     // Pin: version 2 with DPA runs when both IntelXe.kext and the framebuffer (scan-out version 3) take them, so the BO
     // need not be one contiguous run; otherwise version 1 (one run).
     IntelXeScanoutPin pin; bzero(&pin, sizeof pin);
@@ -4408,7 +4624,7 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
     }
     NMXScanBind &b = gNmxScan[slot];
     b.sid = sid; b.ggtt = readback ? 0 : r.ggtt; b.gen = readback ? 0 : r.gen; b.w = w; b.h = h; b.pitch = pitch; b.pin = pin.pin; b.owner = owner;
-    b.readback = readback;
+    b.readback = readback; b.isTile4 = tile4; b.frame = ++gScanFrame;
     IOLockUnlock(l);
     const SInt64 n = OSAddAtomic64(1, &gCntNmxBinds);
     if (n < 16) ALOG("nmx: surface 0x%x %ux%u pitch %u: %s at VRAM 0x%llx, GGTT 0x%x", sid, w, h, pitch, readback ? "readback buffer (not displayed)" : "scan-out buffer", pin.dpa, b.ggtt);
@@ -4426,6 +4642,7 @@ public:
         return IOUserClient::initWithTask(owningTask, securityID, type);
     }
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {   // IOUserClient::clientDied comes here too
+        nvSurfCancel(this);
         nmxScanUnbindOwner(this);
         terminate();
         return kIOReturnSuccess;
@@ -4449,14 +4666,20 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
         unsigned st = NVRM_SS_OFF;
         const unsigned sid = (unsigned)args->scalarInput[0];
         const bool pending = args->scalarInput[1] != 0;
+        uint64_t token = 0;
+        const bool tagged = pending && args->scalarOutputCount >= 2;
         if (nmxCallerIsWS()) {
             // a ready mark is always taken: one dropped while stage 2 was off would hold that surface's next present
             // for the full 100 ms once it is back on
-            if (gSurfGpuOn || (sid && !pending)) { if (sid) nvSurfMark(sid, pending); }
-            if (gSurfGpuOn) st = 0;
+            if (gSurfGpuOn || (sid && !pending)) {
+                const bool accepted = !sid || nvSurfMark(sid, pending, this,
+                    args->scalarInputCount >= 3 ? args->scalarInput[2] : 0, tagged ? &token : nullptr);
+                if (gSurfGpuOn && accepted) st = 0;
+            }
         }
         args->scalarOutput[0] = st;
-        args->scalarOutputCount = 1;
+        if (tagged) args->scalarOutput[1] = token;
+        args->scalarOutputCount = tagged ? 2 : 1;
         return kIOReturnSuccess;
     }
     if (selector == 1) {
@@ -4486,11 +4709,18 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
             void *surf = root ? _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, sid, fTask) : nullptr;
             if (!surf) st = kNmxScNotFound;
             else if (newer) {
-                bool bound = false;
+                bool bound = false, tiled = false;
+                uint64_t frame = 0;
                 IOLock *l = nmxScanLock();
                 if (l) { IOLockLock(l);
-                    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].owner == this) { gNmxScan[i].newer = true; bound = true; }
+                    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].owner == this) {
+                        // E2 must detile this pin before the family can advertise device-newer.
+                        if (gNmxScan[i].isTile4) { tiled = true; break; }
+                        frame = gNmxScan[i].frame;
+                        bound = true;
+                    }
                     IOLockUnlock(l); }
+                if (tiled) { ((OSObject *)surf)->release(); return kIOReturnUnsupported; }
                 if (!bound) st = kNmxScNotFound;
                 else {
                     bool marked = false;
@@ -4498,12 +4728,23 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
                         void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, surf, 0);
                         OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
                         NVResource *res = OSDynamicCast(NVResource, ctx);
-                        if (cache && res) marked = nmxSetDeviceNewer(cache, res);
+                        // Family -> scan is try-only. Publish both validity domains together.
+                        if (cache && res && IOLockTryLock(l)) {
+                            for (auto &b : gNmxScan) if (b.sid == sid && b.owner == this && b.frame == frame && !b.isTile4) {
+                                if (nmxSetDeviceNewer(cache, res)) {
+                                    IOLockLock(b.readLock);
+                                    b.frame = ++gScanFrame;
+                                    b.newer = marked = true;
+                                    IOLockUnlock(b.readLock);
+                                }
+                                break;
+                            }
+                            IOLockUnlock(l);
+                        }
                         if (cache) ((OSObject *)cache)->release();
                         nvFamUnlock(a);
                     }
                     if (!marked) {   // the CPU would not reach the page-off: no newer pages without a readback
-                        if (l) { IOLockLock(l); for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid) gNmxScan[i].newer = false; IOLockUnlock(l); }
                         OSAddAtomic64(1, &gCntNmxP4MarkNoRes);
                         st = kNmxScBad;
                     } else { OSAddAtomic64(1, &gCntNmxP4Mark); st = kNmxScOk; }
@@ -4779,9 +5020,10 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     const uint64_t markAt = mach_absolute_time();
     const bool markReady = nvSurfWaitReadyDue(sid, due, nmxVblMissed, e);
     nmxStage(kNmxStMark, markAt, mach_absolute_time());
-    if (!markReady) {   // the composite did not finish in 100 ms: shown as it is (the plugin's GPU is hung)
+    if (!markReady) {
         const SInt64 n = OSAddAtomic64(1, &gCntNmxMarkLate);
-        if (n < 8) ALOG("nmx: surface 0x%x not finished on the GPU after 100 ms -- presented anyway (%lld so far)", sid, (long long)n + 1);
+        if (n < 8) ALOG("nmx: surface 0x%x not finished on the GPU after 100 ms -- keeping previous frame (%lld so far)", sid, (long long)n + 1);
+        return false;
     }
     NVAccel *a = NVAccel::gAccel;
     if (!a) return false;
@@ -4813,13 +5055,10 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
             }
         } else OSAddAtomic64(1, &gCntNmxFlipUnbound);
     }
-    {   // gpuperf phase 4: a composite whose readback was skipped is paged off from its scan-out buffer before the copy
-        IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv((void *)s);
-        if (md && nmxScanNewer(sid) && md->prepare(kIODirectionNone) == kIOReturnSuccess) { (void)nmxScanPageoff(sid, md, false); md->complete(kIODirectionNone); }
-    }
     nmxCopyLock(true);
-    (void)nvIopCopySurface(e->pipe, a, e->fb, e->head, s);
+    const IOReturn copied = nvIopCopySurface(e->pipe, a, e->fb, e->head, s);
     nmxCopyLock(false);
+    if (!XeBcs::home(copied)) return false;
     if (!gNmxEverFlipped || noFlip) return false;
     // the copy went into the firmware's surface, which is not on the panel while a slot is: home at the next vblank,
     // and the frame completes once it is live (it was written before the plane reads it, so it does not tear)

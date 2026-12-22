@@ -155,7 +155,7 @@ private:
 	int loadGuc(bool full, uint32_t gt = 0);
 	int mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32_t gt = 0);
 	int ctSetup(uint32_t gt = 0);
-	int ctSend(const uint32_t *action, uint32_t len, uint32_t gt = 0, bool request = false);
+	int ctSend(const uint32_t *action, uint32_t len, uint32_t gt = 0, bool request = false, int64_t deadline = 0);
 	void adsRegsets(void *adsBlob, uint8_t *area, uint32_t areaG, uint32_t areaLen, uint32_t gt);   // GuC engine-reset save/restore lists
 	// rb7p: what Linux xe's hw_engine_init sets per engine and rb7o lacked (IntelXe.cpp, before firstBatchSetupOnly)
 	uint32_t engineNonpriv(uint16_t drmClass, uint32_t *slots);   // xe_reg_whitelist.c: FORCE_TO_NONPRIV values in slot order
@@ -220,7 +220,7 @@ public:
 	uint32_t mmio(uint32_t off) { return rd(off); }
 	void mmioWrite(uint32_t off, uint32_t v) { wr(off, v); }
 	uint32_t mmioRead(uint32_t off) { return rd(off); }
-	int guc(const uint32_t *action, uint32_t len, uint32_t gt = 0) { return ctSend(action, len, gt); }
+	int guc(const uint32_t *action, uint32_t len, uint32_t gt = 0, int64_t deadline = 0) { return ctSend(action, len, gt, false, deadline); }
 	void gucPoll();
 	// GT power management (xe_core.cpp): SLPC parameters, GuC RC mode, host RC6 control, a GT forcewake hold
 	void slpcSet(uint32_t id, uint32_t value);
@@ -249,7 +249,7 @@ public:
 	// xe_device_l2_flush (Wa_16023588340): XE2_GLOBAL_INVAL under GT forcewake, waited up to 1 ms; false on timeout.
 	// debug.intelxe.l2flush_fw picks the domains (0 GT + render, 1 GT alone as Linux), debug.intelxe.l2flush_us times it.
 	bool l2Flush();
-	bool ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt = 0);
+	bool ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt = 0, uint64_t deadline = 0);
 	void ggttInvalidateMmio(uint32_t gt) { ggttInvalidate(gt); }   // rb8d: for xeGgttInvalidate
 	IOBufferMemoryDescriptor *allocSys(size_t len, bool contiguous, bool uc = false) { return alloc(len, contiguous, uc); }
 	bool fwOn(bool on) { return forcewake(on); }
@@ -410,6 +410,8 @@ extern H2gHistory gH2gHist[2];
 void xeDiagH2g(uint32_t gt, const uint32_t *action, uint32_t len);   // catdiag (xe_core.cpp): ctSend's scheduling H2Gs
 bool xeCoreInit();
 void xeCoreFini();
+void xeUmaCopyStop();
+int64_t xeUmaDeadline(int64_t deadline);
 int xeStatsString(char *out, size_t len);
 int xeSlpcBoostWrite(int mhz);   // slpcboost: debug.intelxe.slpc_boost (xe_core.cpp, xe_slpcboost.h)
 void xeSlpcBoostRead(int *mhz, int *leftMs);
@@ -455,8 +457,8 @@ void intelxeCrumb(const char *stage);   // NVRAM "intelxe-shutdown" = stage, syn
 void xeRequestGtReset();
 // rb8d (xe_core.cpp): the GGTT TLB invalidation of both GTs, through the GuC when its CT is up (seqno to wait for) else
 // over MMIO (0); and its bounded wait (xe_tlb_inval_ggtt)
-uint32_t xeGgttInvalidate(uint32_t gt);
-bool xeGgttInvalWait(uint32_t seq);
+uint32_t xeGgttInvalidate(uint32_t gt, uint64_t deadline = 0);
+bool xeGgttInvalWait(uint32_t seq, uint64_t deadline = 0);
 // tlbinring (xe_core.cpp): the GPU's copy of the TLB invalidation done seqno, set forward to tlbDone / mTlbDone (the one
 // behind); call after either moves. Any context; nothing without the direct-submission page.
 void xeTlbWordPublish();
@@ -470,6 +472,7 @@ void xeAspmWake();                           // after a system wake: the last 0 
 int xeAspmReport(char *out, size_t len);
 void xeAspmRegister(bool on);                // the two sysctls
 int xeSuspend();
+extern volatile uint32_t gResetOkGen; // full primary GDRST completion only
 int xeResume();   // xe_core.cpp: stop submissions, let the GPU go idle, then GDRST (power-off / restart)
 extern uint8_t gHwconfig[4096];
 extern uint32_t gHwconfigLen;
