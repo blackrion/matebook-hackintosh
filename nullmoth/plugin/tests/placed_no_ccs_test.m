@@ -2,9 +2,6 @@
 //   tests/placed_no_ccs_test.m -framework Foundation -framework Metal -framework IOSurface -framework IOKit
 //   -framework CoreFoundation -o /tmp/placed_no_ccs_test
 // Compile the driver as a system include to keep its existing diagnostics separate from this test.
-#ifdef NDEBUG
-#error "placed_no_ccs_test must not be compiled with NDEBUG"
-#endif
 #import <NVMTLDevice.m>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +15,7 @@
     } \
 } while (0)
 
-static unsigned creates, binds, views;
+static _Thread_local unsigned creates, binds, views;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned destroys, mem_frees;
 static VkBuffer destroyed_bufs[16];
@@ -27,10 +24,10 @@ static VkDeviceMemory g_stall_mem;
 static _Atomic int g_stall_entered;
 static _Atomic int g_stall_release;
 static _Atomic int g_stall_finished;
-static VkImageCreateFlags last_img_flags;
-static VkImageUsageFlags last_img_usage;
-static VkImageUsageFlags last_view_uci_usage;
-static int last_view_had_uci;
+static _Thread_local VkImageCreateFlags last_img_flags;
+static _Thread_local VkImageUsageFlags last_img_usage;
+static _Thread_local VkImageUsageFlags last_view_uci_usage;
+static _Thread_local int last_view_had_uci;
 static int stub_expect_alias_for_placed;
 static _Atomic int g_gipa_calls;
 static _Atomic int g_3d_fail_mode;
@@ -108,6 +105,10 @@ static VkResult create_image_view(VkDevice dev, const VkImageViewCreateInfo *ci,
     const VkImageViewUsageCreateInfo *uci = (const VkImageViewUsageCreateInfo *)ci->pNext;
     last_view_had_uci = (uci && uci->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) ? 1 : 0;
     last_view_uci_usage = last_view_had_uci ? uci->usage : 0;
+    if (ci->format == VK_FORMAT_R8G8B8A8_SRGB) {
+        CHECK(last_view_had_uci && !(uci->usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)));
+        CHECK(!!(uci->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) == nvmtl_fbfetch_on());
+    }
     *out = (VkImageView)(uintptr_t)0x5678;
     return VK_SUCCESS;
 }
@@ -150,9 +151,15 @@ static VkResult stub_img_fmt_props2(VkPhysicalDevice pd, const VkPhysicalDeviceI
     (void)pd; (void)in; (void)out;
     return atomic_load(&g_3d_fail_mode) ? VK_ERROR_FORMAT_NOT_SUPPORTED : VK_SUCCESS;
 }
+static void storage_props(VkPhysicalDevice dev, VkFormat fmt, VkFormatProperties *out)
+{
+    (void)dev;
+    if (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8_UNORM) out->optimalTilingFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+}
 static PFN_vkVoidFunction stub_gipa(VkInstance inst, const char *name)
 {
     (void)inst;
+    if (!strcmp(name, "vkGetPhysicalDeviceFormatProperties")) return (PFN_vkVoidFunction)storage_props;
     if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2")) {
         atomic_fetch_add(&g_gipa_calls, 1);
         usleep(10000);
@@ -167,6 +174,110 @@ static void *thread_3d_slice(void *arg)
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT,
         VK_IMAGE_CREATE_ALIAS_BIT);
     return NULL;
+}
+
+static VkResult alloc_image(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *m) {
+    (void)d; (void)i; (void)a; *m = (VkDeviceMemory)1; return VK_SUCCESS;
+}
+static VkResult command_pool(VkDevice d, const VkCommandPoolCreateInfo *i, const VkAllocationCallbacks *a, VkCommandPool *m) {
+    (void)d; (void)i; (void)a; *m = (VkCommandPool)1; return VK_SUCCESS;
+}
+static void surface_views(void) {
+    g_integrated = true; g_vendor = 0x8086;
+    g_memp.memoryTypeCount = 1;
+    g_memp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    pvkAllocateMemory = alloc_image;
+    pvkCreateCommandPool = command_pool;
+    setenv("NVMTL_NO_SURFACE_SHARE", "1", 1);
+    for (int fetch = 0; fetch < 2; ++fetch) @autoreleasepool {
+        g_fbfetch_on = fetch;
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth:@32, (id)kIOSurfaceHeight:@32, (id)kIOSurfaceBytesPerElement:@4 });
+        CHECK(surface);
+        // The helper only needs the device monitor. Avoid an uninitialized Metal superclass.
+        SEL selector = @selector(nvmtlNewSurfaceTexture:surface:plane:cache:pool:retired:);
+        typedef id (*Wrap)(id, SEL, MTLTextureDescriptor *, IOSurfaceRef, NSUInteger, NSMapTable *, NVSurfPool *, NSMutableArray *);
+        Wrap wrap = (Wrap)class_getMethodImplementation([NVMTLDevice class], selector);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:32 height:32 mipmapped:NO];
+        NSMapTable *cache = [NSMapTable strongToWeakObjectsMapTable];
+        NVSurfPool *pool = [[NVSurfPool alloc] initWithProcess:"test"];
+        NSMutableArray *dead = [NSMutableArray new];
+        __weak NVMTLTexture *root;
+        __weak NVMTLTexture *first;
+        @autoreleasepool {
+            d.usage = MTLTextureUsageShaderRead;
+            NVMTLTexture *r = wrap(cache, selector, d, surface, 0, cache, pool, dead);
+            CHECK(r && r->_parent && !r->_stex);
+            first = r; root = r->_parent;
+            CHECK(r->_parent->_i.storage == 2 && pool->liveBytes > r->_parent->_i.alloc);
+        }
+        CHECK(!first && root);
+        d.usage = MTLTextureUsageShaderWrite;
+        NVMTLTexture *w = wrap(cache, selector, d, surface, 0, cache, pool, dead);
+        CHECK(w && w->_parent == root && !w->_stex && pool->hits == 1);
+        NVMTLTexture *u = (id)[w newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+        CHECK(u && u->_stex && [u nvi]->storage == 2);
+        CHECK((last_view_had_uci ? last_view_uci_usage : [u nvi]->usage) & VK_IMAGE_USAGE_STORAGE_BIT);
+        // R8_SRGB root also reserves R8_UNORM view storage when R8_UNORM supports storage.
+        {
+            IOSurfaceRef r8s = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                (id)kIOSurfaceWidth:@32, (id)kIOSurfaceHeight:@32, (id)kIOSurfaceBytesPerElement:@1 });
+            CHECK(r8s);
+            MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm_sRGB width:32 height:32 mipmapped:NO];
+            rd.usage = MTLTextureUsageShaderRead;
+            NVMTLTexture *r8r = wrap(cache, selector, rd, r8s, 0, cache, pool, dead);
+            CHECK(r8r && r8r->_parent && !r8r->_stex && r8r->_parent->_i.storage == 2);
+            NVMTLTexture *r8u = (id)[r8r newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm];
+            CHECK(r8u && r8u->_stex && [r8u nvi]->storage == 2);
+            CHECK((last_view_had_uci ? last_view_uci_usage : [r8u nvi]->usage) & VK_IMAGE_USAGE_STORAGE_BIT);
+            CFRelease(r8s);
+        }
+        // Recreate the same kind of view on both discrete migration paths.
+        g_integrated = false;
+        g_memp.memoryTypeCount = 2;
+        g_memp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        for (int migrate = 0; migrate < 2; ++migrate) {
+            nvk_image im = *[u nvi], old = {0};
+            im.img = (void *)1; im.mem = im.view = NULL; im.sysmem = 0;
+            im.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+            im.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            unsigned before = views;
+            if (migrate) {
+                CHECK(!nvmtl_vk_image_migrate(&im, 1, 0, &old));
+                nvmtl_vk_image_free_backing(&old);
+            } else CHECK(!nvmtl_vk_image_reback(&im, 1, 0));
+            CHECK(views == before + 1 && last_view_had_uci);
+            CHECK(last_view_uci_usage == (last_img_usage & ~(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)));
+            nvmtl_vk_image_free_backing(&im);
+        }
+        g_integrated = true;
+        CFRelease(surface);
+    }
+}
+static void concurrent_accounting(void) {
+    const uint64_t made = g_img_made, gone = g_img_gone, v = g_vram_bytes, sys = g_sys_bytes;
+    const size_t bytes = g_alloc_bytes;
+    const uint64_t va = g_img_align, sa = g_sys_align;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_apply(512, DISPATCH_APPLY_AUTO, ^(size_t n) {
+        nvk_image image = { .img = (void *)1, .mem = (void *)1, .alloc = 4096, .sysmem = n & 1 };
+        if (n & 1) {
+            CHECK(!nvmtl_vk_image_create_typed(32, 32, VK_FORMAT_R8G8B8A8_SRGB, 4, 0, 1, 1, 2, 1, 0, &image));
+        } else nvmtl_commit_image(&image); // also exercise the discrete accounting branch
+        dispatch_group_async(group, queue, ^{
+            nvk_image retired = image;
+            nvmtl_vk_image_destroy_now(&retired);
+        });
+        uint64_t a, b;
+        nvmtl_vk_mem_split(&a, &b);
+        nvmtl_vk_vram_budget(&a, &b, NULL);
+        nvmtl_vk_counts(NULL, NULL, &a, &b, NULL);
+    });
+    CHECK(!dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+    CHECK(g_img_made == made + 512 && g_img_gone == gone + 512);
+    CHECK(g_img_align == va && g_sys_align == sa);
+    CHECK(g_vram_bytes == v && g_sys_bytes == sys && bytes == g_alloc_bytes);
 }
 
 int main(void)
@@ -199,7 +310,12 @@ int main(void)
     CHECK(!nvmtl_vk_placed_requested());
     setenv("NVMTL_PLACED_NO_CCS", "1", 1);
     CHECK(nvmtl_vk_placed_requested());
+    CHECK(nvmtl_host_stage_policy(NULL, false));
+    CHECK(!nvmtl_host_stage_policy("0", false));
+    CHECK(nvmtl_host_stage_policy("1", true));
     g_integrated = true;
+    unsetenv("NVMTL_HOST_STAGE");
+    CHECK(!nvmtl_host_stage_on());
     setenv("NVMTL_PLACED_NO_CCS", "0", 1);
     CHECK(!nvmtl_vk_placed_requested());
     unsetenv("NVMTL_PLACED_NO_CCS");
@@ -227,13 +343,37 @@ int main(void)
     CHECK(nvmtl_vk_view_guard(&img, VK_FORMAT_R8_UINT, 1, VK_IMAGE_VIEW_TYPE_2D, 1, &uci, "a8") == 1);
     CHECK(uci.usage == VK_IMAGE_USAGE_SAMPLED_BIT);
 
+    img.fmt = VK_FORMAT_R8G8B8A8_SRGB;
+    img.storage = 2;
+    img.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    CHECK(nvmtl_vk_view_guard(&img, img.fmt, 0, VK_IMAGE_VIEW_TYPE_2D, 1, &uci, "sRGB") == 1);
+    CHECK(uci.usage == (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        (nvmtl_fbfetch_on() ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0)));
+    CHECK(nvmtl_vk_view_guard(&img, VK_FORMAT_R8G8B8A8_UNORM, 0, VK_IMAGE_VIEW_TYPE_2D, 1, &uci, "UNORM") == 1);
+    CHECK(uci.usage & VK_IMAGE_USAGE_STORAGE_BIT);
+
+    pvkCreateImageView = create_image_view;
+    pvkDestroyImageView = destroy_view;
+    void *view = NULL;
+    const uint8_t swz[] = {4, 3, 2, 5};
+    const int originalFetch = g_fbfetch_on;
+    for (g_fbfetch_on = 0; g_fbfetch_on <= 1; ++g_fbfetch_on) {
+        CHECK(!nvmtl_vk_image_view_create_ex(&img, img.fmt, 0, 0, 1, &view));
+        CHECK(last_view_had_uci && !(last_view_uci_usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT | VK_IMAGE_USAGE_STORAGE_BIT)));
+        CHECK(!nvmtl_vk_image_view_create_range_swz(&img, img.fmt, 0, 0, 1, 0, 1, 2, swz, &view));
+        CHECK(last_view_had_uci && !(last_view_uci_usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT | VK_IMAGE_USAGE_STORAGE_BIT)));
+        CHECK(!nvmtl_vk_image_view_create_ex(&img, VK_FORMAT_R8G8B8A8_UNORM, 0, 0, 1, &view));
+        CHECK(last_view_uci_usage & VK_IMAGE_USAGE_STORAGE_BIT);
+        CHECK(!!(last_view_uci_usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) == g_fbfetch_on);
+    }
+    g_fbfetch_on = originalFetch;
+    views = 0;
+
     // 4. MTL (g_placed_no_ccs=true): sizequery isolates placed vs non-placed & matches placed creation
     pvkCreateImage = create_image;
     pvkDestroyImage = destroy_image;
     pvkGetImageMemoryRequirements = requirements;
     pvkBindImageMemory = bind_image_mem;
-    pvkCreateImageView = create_image_view;
-    pvkDestroyImageView = destroy_view;
     stub_expect_alias_for_placed = 1;
     for (int i = 0; i < 2; ++i) {
         size_t size = 0, align = 0;
@@ -406,6 +546,41 @@ int main(void)
     g_stall_mem = VK_NULL_HANDLE;
     CHECK(calls == 3);
 
+    surface_views();
+    concurrent_accounting();
+    // Discrete VRAM budget snapshot + delta coherency across concurrent refresh.
+    {
+        g_integrated = false;
+        g_memp.memoryHeapCount = 1;
+        g_memp.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+        g_memp.memoryHeaps[0].size = 1024ull << 20;
+        g_budget_ext = 0;
+        atomic_store(&g_vram_bytes, 600ull << 20);
+        atomic_store(&g_budget_stale, 1);
+        atomic_store(&g_budget_delta, 0);
+        uint64_t bud = 0, used = 0, delta = 0;
+        CHECK(nvmtl_vk_vram_budget(&bud, &used, &delta) == 0);
+        CHECK(used == (600ull << 20) && delta == 0);
+        atomic_store(&g_budget_delta, 100ull << 20);
+        CHECK(nvmtl_vk_vram_budget(&bud, &used, &delta) == 0);
+        CHECK(used == (600ull << 20) && delta == (100ull << 20));
+        // Next refresh observes 700 MiB (including the 100 MiB delta); concurrent callers must see either
+        // (600 MiB, 100 MiB) or (700 MiB, 0), never (600 MiB, 0) across a refresh boundary.
+        atomic_store(&g_vram_bytes, 700ull << 20);
+        dispatch_group_t bg = dispatch_group_create();
+        for (int t = 0; t < 4; ++t) {
+            dispatch_group_async(bg, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                for (int k = 0; k < 200; ++k) {
+                    if (k & 1) atomic_store(&g_budget_stale, 1);
+                    uint64_t b = 0, u = 0, d = 0;
+                    (void)nvmtl_vk_vram_budget(&b, &u, &d);
+                    CHECK((u == (600ull << 20) && d == (100ull << 20)) || (u == (700ull << 20) && d == 0));
+                }
+            });
+        }
+        CHECK(!dispatch_group_wait(bg, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+        g_integrated = true;
+    }
     puts("placed_no_ccs_test: PASS");
     return 0;
 }

@@ -1626,8 +1626,8 @@ void nvmtl_texture_demote(NVMTLTexture *t) {
 //   surface was mapped elsewhere, or resized) drops the entry before a new import is made.
 // - The entry RETAINS the surface. That keeps the surface, and so its mapping in this task, alive while its pages are wired
 //   and bound: the address range cannot be freed and handed to other memory under the GPU's binding. An entry goes
-//   once it has been idle NVMTL_SURFIMP_IDLE_NS, or idle a quarter of a second while our reference is the last one in this
-//   task (the surface was let go), or for room (NVMTL_SURFIMP_SLOTS entries, NVMTL_SURFIMP_BYTES wired). Never while
+//   once it has been idle two seconds, or idle a quarter of a second while our reference is the last one in this
+//   task (the surface was let go), or for room within the process limits. Never while
 //   busy (a copy holds it between nvmtl_surfimp_get and nvmtl_surfimp_put), so no buffer is freed under a running copy.
 // - writable: every page of the range is writable in this task (protection and max protection). The kernel binds pages it
 //   cannot wire for writing READ-ONLY and says nothing to user space (WindowServer's view of client CoreAnimation surfaces
@@ -1636,14 +1636,43 @@ void nvmtl_texture_demote(NVMTLTexture *t) {
 // - failed: the import was refused (or the surface is not writable for a write). Kept like any entry so that the next
 //   frames take the old path at once instead of asking the kernel again every frame.
 #include <mach/mach_vm.h>
-#define NVMTL_SURFIMP_SLOTS 16
-#define NVMTL_SURFIMP_IDLE_NS (2ull * NSEC_PER_SEC)
-#define NVMTL_SURFIMP_LAST_NS (NSEC_PER_SEC / 4)
-#define NVMTL_SURFIMP_BYTES ((size_t)768 << 20)
-typedef struct { IOSurfaceRef surf; uint32_t id; void *base; size_t bytes; nvk_buffer hb; int busy; uint64_t used; bool writable, failed; } nvmtl_surfimp;
-static nvmtl_surfimp g_surfimp[NVMTL_SURFIMP_SLOTS];
+enum { NVMTL_SURFIMP_MAX_SLOTS = 32 };
+typedef struct {
+    unsigned effectiveSlots;
+    size_t wiredBudget;
+    uint64_t idleNs, lastNs;
+    bool strict;
+} nvmtl_surfimp_policy;
+static nvmtl_surfimp_policy nvmtl_surfimp_config(bool uma, const char *name) {
+    bool ws = uma && name && !strcmp(name, "WindowServer");
+    return (nvmtl_surfimp_policy){ ws ? 32 : 16, (size_t)(ws ? 384 : uma ? 128 : 768) << 20,
+                                  2 * NSEC_PER_SEC, NSEC_PER_SEC / 4, uma };
+}
+typedef struct {
+    IOSurfaceRef surf;
+    uint32_t id;
+    void *base;
+    size_t bytes;
+    nvk_buffer hb;
+    int busy;
+    uint64_t used;
+    bool writable, failed, dropOnPut;
+} nvmtl_surfimp;
+typedef nvmtl_surfimp nvmtl_surfimp_batch[NVMTL_SURFIMP_MAX_SLOTS + 1];
+_Static_assert(sizeof(nvmtl_surfimp) <= 192 && sizeof(nvmtl_surfimp_batch) <= 6400, "surface retirement stack budget");
+static nvmtl_surfimp g_surfimp[NVMTL_SURFIMP_MAX_SLOTS];
 static os_unfair_lock g_surfimp_lock = OS_UNFAIR_LOCK_INIT;
-static unsigned long long g_surfimp_made, g_surfimp_hits, g_surfimp_dropped, g_surfout_direct, g_surfout_staged;
+static unsigned long long g_surfout_direct, g_surfout_staged;
+typedef struct {
+    unsigned long long hits, made, drop_ttl, drop_last, drop_cap, drop_bytes, drop_mismatch,
+                       drop_pressure, refuse_busy, refuse_budget, import_fail;
+} nvmtl_surfimp_stats;
+static nvmtl_surfimp_stats g_si_stats;
+static nvmtl_surfimp_policy g_si;
+static size_t g_surfimp_inflight_bytes, g_si_retiring;
+static uint64_t g_si_pressure_epoch;
+static dispatch_source_t g_si_timer, g_si_warning;
+static bool g_si_armed;
 static bool nvmtl_range_writable(const void *p, size_t n) {
     mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)p; const mach_vm_address_t end = a + n;
     while (a < end) {
@@ -1658,9 +1687,130 @@ static bool nvmtl_range_writable(const void *p, size_t n) {
     return true;
 }
 // Takes the entry out (the caller frees it after dropping the lock: unbinding and CFRelease do not belong under a spin lock).
-static void nvmtl_surfimp_take(nvmtl_surfimp *e, nvmtl_surfimp *dead, int *nd) { dead[(*nd)++] = *e; memset(e, 0, sizeof *e); g_surfimp_dropped++; }
-static void nvmtl_surfimp_free(nvmtl_surfimp *dead, int nd) {
-    for (int i = 0; i < nd; i++) { if (dead[i].hb.buf) nvmtl_vk_buffer_destroy(&dead[i].hb); if (dead[i].surf) CFRelease(dead[i].surf); }
+static void nvmtl_surfimp_take(nvmtl_surfimp *e, nvmtl_surfimp *dead, int *nd) {
+    if (g_si.strict && e->hb.buf) g_si_retiring += e->bytes;
+    dead[(*nd)++] = *e;
+    memset(e, 0, sizeof *e);
+}
+static bool nvmtl_surfimp_free(nvmtl_surfimp *dead, int nd) {
+    bool ok = true;
+    size_t retired = 0;
+    for (int i = 0; i < nd; i++) {
+        if (dead[i].hb.buf) {
+            // Do not transfer UMA imports to the optional host pointer cache.
+            if (g_si.strict) {
+                if (nvmtl_vk_buffer_destroy_uncached(&dead[i].hb)) {
+                    // Keep pages retained and charged if the backend cannot unbind.
+                    ok = false;
+                    continue;
+                }
+                retired += dead[i].bytes;
+            } else nvmtl_vk_buffer_destroy(&dead[i].hb);
+        }
+        CFRelease(dead[i].surf);
+    }
+    if (g_si.strict && retired) {
+        os_unfair_lock_lock(&g_surfimp_lock);
+        g_si_retiring -= retired;
+        os_unfair_lock_unlock(&g_surfimp_lock);
+    }
+    return ok;
+}
+// All policy transitions, including timer arming, run with g_surfimp_lock held.
+static void nvmtl_surfimp_arm(void) {
+    if (!g_si_timer || g_si_armed || nvmtl_vk_backend_lost()) return;
+    g_si_armed = true;
+    dispatch_source_set_timer(g_si_timer, dispatch_time(DISPATCH_TIME_NOW, g_si.lastNs),
+                              DISPATCH_TIME_FOREVER, g_si.lastNs / 10);
+}
+static bool nvmtl_surfimp_expired(nvmtl_surfimp *e, uint64_t now) {
+    uint64_t idle = now > e->used ? now - e->used : 0;
+    if (idle > g_si.idleNs || (g_si.strict && idle == g_si.idleNs)) g_si_stats.drop_ttl++;
+    else if ((idle > g_si.lastNs || (g_si.strict && idle == g_si.lastNs)) && CFGetRetainCount(e->surf) <= 1)
+        g_si_stats.drop_last++;
+    else return false;
+    return true;
+}
+static void nvmtl_surfimp_trim(bool pressure) {
+    // Completion calls put(), which takes g_surfimp_lock itself.
+    nvmtl_vk_asyncup_reap();
+    nvmtl_surfimp_batch dead;
+    int nd = 0;
+    os_unfair_lock_lock(&g_surfimp_lock);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (pressure) g_si_pressure_epoch++;
+    else g_si_armed = false;
+    for (unsigned i = 0; i < g_si.effectiveSlots; i++) {
+        nvmtl_surfimp *e = &g_surfimp[i];
+        if (!e->surf) continue;
+        if (e->busy) {
+            if (pressure) e->dropOnPut = true;
+            nvmtl_surfimp_arm();
+            continue;
+        }
+        if (pressure) g_si_stats.drop_pressure++;
+        else if (!nvmtl_surfimp_expired(e, now)) { nvmtl_surfimp_arm(); continue; }
+        nvmtl_surfimp_take(e, dead, &nd);
+    }
+    os_unfair_lock_unlock(&g_surfimp_lock);
+    nvmtl_surfimp_free(dead, nd);
+}
+static void nvmtl_surfimp_observe(void) {
+    if (!g_si.strict) return;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    g_si_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    g_si_warning = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, q);
+    if (g_si_timer) {
+        dispatch_source_set_event_handler(g_si_timer, ^{ nvmtl_surfimp_trim(false); });
+        dispatch_resume(g_si_timer);
+    }
+    if (g_si_warning) {
+        dispatch_source_set_event_handler(g_si_warning, ^{ nvmtl_surfimp_trim(true); });
+        dispatch_resume(g_si_warning);
+    }
+}
+static nvmtl_surfimp *nvmtl_surfimp_victim(void) {
+    nvmtl_surfimp *v = NULL;
+    for (unsigned i = 0; i < g_si.effectiveSlots; i++) {
+        nvmtl_surfimp *e = &g_surfimp[i];
+        if (e->surf && e->hb.buf && !e->busy && (!v || e->used < v->used)) v = e;
+    }
+    return v;
+}
+// This caller destroys its own batch before importing. Other threads' retirements
+// remain charged until their Vulkan destruction completes.
+static bool nvmtl_surfimp_reserve(size_t bytes, nvmtl_surfimp *dead, int *nd) {
+    size_t fixed = g_surfimp_inflight_bytes + g_si_retiring, idle = 0;
+    bool room = false;
+    for (int i = 0; i < *nd; i++) if (dead[i].hb.buf) fixed -= dead[i].bytes;
+    for (unsigned i = 0; i < g_si.effectiveSlots; i++) {
+        nvmtl_surfimp *e = &g_surfimp[i];
+        if (!e->busy) room = true;
+        if (!e->hb.buf) continue;
+        if (e->busy) fixed += e->bytes;
+        else idle += e->bytes;
+    }
+    if (!room) { g_si_stats.refuse_busy++; return false; }
+    if (fixed > g_si.wiredBudget || bytes > g_si.wiredBudget - fixed) { g_si_stats.refuse_budget++; return false; }
+    while (idle > g_si.wiredBudget - fixed - bytes) {
+        nvmtl_surfimp *v = nvmtl_surfimp_victim();
+        idle -= v->bytes;
+        nvmtl_surfimp_take(v, dead, nd);
+        g_si_stats.drop_bytes++;
+    }
+    g_surfimp_inflight_bytes += bytes;
+    return true;
+}
+static void nvmtl_surfimp_unlock(void) {
+    static unsigned long long calls;
+    bool log = ++calls <= 6 || calls % 500 == 0;
+    nvmtl_surfimp_stats st = g_si_stats;
+    os_unfair_lock_unlock(&g_surfimp_lock);
+    if (log) nvlog("surface import cache: hits=%llu made=%llu drop_ttl=%llu drop_last=%llu drop_cap=%llu drop_bytes=%llu "
+                   "drop_mismatch=%llu drop_pressure=%llu refuse_busy=%llu refuse_budget=%llu import_fail=%llu",
+                   st.hits, st.made, st.drop_ttl, st.drop_last, st.drop_cap, st.drop_bytes, st.drop_mismatch,
+                   st.drop_pressure, st.refuse_busy, st.refuse_budget, st.import_fail);
 }
 // The import of s's whole allocation, busy until nvmtl_surfimp_put; NULL: none (the caller copies the old way). Made on
 // first use. want_write: the copy writes the pages (surface-out), so only a writable entry serves it.
@@ -1670,77 +1820,109 @@ static nvmtl_surfimp *nvmtl_surfimp_get(IOSurfaceRef s, bool want_write) {
     void *const base = IOSurfaceGetBaseAddress(s);
     size_t bytes = IOSurfaceGetAllocSize(s);
     if (!align || !base || !bytes || ((uintptr_t)base & (align - 1))) return NULL;
-    const BOOL bounded = nvmtl_surface_pool_on();
-    if (bounded && (bytes > NVMTL_SURFIMP_BYTES || align > NVMTL_SURFIMP_BYTES)) return NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_si = nvmtl_surfimp_config(nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086, getprogname());
+        nvmtl_surfimp_observe();
+    });
+    if (bytes > SIZE_MAX - (align - 1)) return NULL;
     bytes = (bytes + align - 1) & ~(align - 1);
     const uint32_t id = (uint32_t)IOSurfaceGetID(s);
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    nvmtl_surfimp dead[NVMTL_SURFIMP_SLOTS + 1]; int nd = 0;
+    nvmtl_surfimp_batch dead;
+    int nd = 0;
     nvmtl_surfimp *hit = NULL;
     os_unfair_lock_lock(&g_surfimp_lock);
-    for (unsigned i = 0; i < NVMTL_SURFIMP_SLOTS; i++) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t epoch = g_si_pressure_epoch;
+    for (unsigned i = 0; i < g_si.effectiveSlots; i++) {
         nvmtl_surfimp *e = &g_surfimp[i];
-        if (!e->surf || e->busy) { if (e->surf && e->surf == s && e->id == id && e->base == base && e->bytes == bytes) hit = e; continue; }
-        const bool same = e->surf == s && e->id == id;
-        const uint64_t idle = now - e->used;
-        if ((same && (e->base != base || e->bytes != bytes))
-            || (!same && (idle > NVMTL_SURFIMP_IDLE_NS || (idle > NVMTL_SURFIMP_LAST_NS && CFGetRetainCount(e->surf) <= 1)))) {
-            nvmtl_surfimp_take(e, dead, &nd); continue; }
-        if (same) hit = e;
+        if (!e->surf) continue;
+        bool same = e->surf == s && e->id == id;
+        if (same && e->base == base && e->bytes == bytes) { hit = e; continue; }
+        if (e->busy) continue;
+        if (same) g_si_stats.drop_mismatch++;
+        else if (!nvmtl_surfimp_expired(e, now)) continue;
+        nvmtl_surfimp_take(e, dead, &nd);
     }
     if (hit) {
-        const bool usable = !hit->failed && (!want_write || hit->writable);
-        if (usable) { hit->busy++; g_surfimp_hits++; } hit->used = now;
-        os_unfair_lock_unlock(&g_surfimp_lock);
+        bool usable = !hit->dropOnPut && !hit->failed && (!want_write || hit->writable);
+        if (usable) { hit->busy++; g_si_stats.hits++; }
+        hit->used = now;
+        nvmtl_surfimp_unlock();
         nvmtl_surfimp_free(dead, nd);
         return usable ? hit : NULL;
     }
+    if (g_si.strict && !nvmtl_surfimp_reserve(bytes, dead, &nd)) {
+        nvmtl_surfimp_unlock();
+        nvmtl_surfimp_free(dead, nd);
+        return NULL;
+    }
     os_unfair_lock_unlock(&g_surfimp_lock);
-    nvmtl_surfimp_free(dead, nd); nd = 0;
-    // a miss: import outside the lock (VM_BIND + wiring takes a while), then publish
-    nvmtl_surfimp n = { .surf = s, .id = id, .base = base, .bytes = bytes, .used = now };
+    if (!nvmtl_surfimp_free(dead, nd)) {
+        os_unfair_lock_lock(&g_surfimp_lock);
+        g_surfimp_inflight_bytes -= bytes;
+        g_si_stats.import_fail++;
+        nvmtl_surfimp_unlock();
+        return NULL;
+    }
+    nd = 0;
+    nvmtl_surfimp n = { .surf = s, .id = id, .base = base, .bytes = bytes };
     n.writable = nvmtl_range_writable(base, bytes);
     n.failed = (want_write && !n.writable) || nvmtl_vk_buffer_import_host(base, bytes, &n.hb) != 0;
     if (n.failed) memset(&n.hb, 0, sizeof n.hb);
-    { static int said; if (said++ < 8) nvlog("surface import: IOSurface %u, %zu bytes at %p, %s%s", id, bytes, base,
+    { static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 8) nvlog("surface import: IOSurface %u, %zu bytes at %p, %s%s", id, bytes, base,
         n.failed ? "NOT imported" : "imported", n.failed ? (want_write && !n.writable ? " (its pages are not writable here) - it is copied by the CPU" : " - it is copied by the CPU")
                                                        : n.writable ? " (writable)" : " (read-only: uploads only)"); }
     CFRetain(s);
     os_unfair_lock_lock(&g_surfimp_lock);
-    nvmtl_surfimp *slot = NULL, *lru = NULL;
-    size_t wired = n.bytes;
-    for (unsigned i = 0; i < NVMTL_SURFIMP_SLOTS; i++) {
+    n.used = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (g_si.strict) g_surfimp_inflight_bytes -= bytes;
+    if (n.failed) g_si_stats.import_fail++;
+    nvmtl_surfimp *slot = NULL, *lru = NULL, *ret = NULL;
+    size_t wired = bytes;
+    for (unsigned i = 0; i < g_si.effectiveSlots; i++) {
         nvmtl_surfimp *e = &g_surfimp[i];
-        if (e->surf && e->surf == s && e->id == id && e->base == base && e->bytes == bytes) hit = e;   // another thread was first
         if (!e->surf) { if (!slot) slot = e; continue; }
+        if (e->surf == s && e->id == id && e->base == base && e->bytes == bytes) hit = e;
         if (e->hb.buf) wired += e->bytes;
         if (!e->busy && (!lru || e->used < lru->used)) lru = e;
     }
-    if (hit) {   // keep the published one, free ours
-        const bool usable = !hit->failed && (!want_write || hit->writable);
-        if (usable) hit->busy++; hit->used = now;
-        os_unfair_lock_unlock(&g_surfimp_lock);
-        dead[0] = n; nvmtl_surfimp_free(dead, 1);
-        return usable ? hit : NULL;
+    if (epoch != g_si_pressure_epoch) {
+        g_si_stats.drop_pressure++;
+        nvmtl_surfimp_take(&n, dead, &nd);
+    } else if (hit) {
+        if (!hit->dropOnPut && !hit->failed && (!want_write || hit->writable)) {
+            hit->busy++;
+            g_si_stats.hits++;
+            ret = hit;
+        }
+        hit->used = n.used;
+        nvmtl_surfimp_take(&n, dead, &nd);
+    } else if (!slot && !lru) {
+        g_si_stats.refuse_busy++;
+        nvmtl_surfimp_take(&n, dead, &nd);
+    } else {
+        if (!slot) {
+            if (lru->hb.buf) wired -= lru->bytes;
+            nvmtl_surfimp_take(lru, dead, &nd);
+            g_si_stats.drop_cap++;
+            slot = lru;
+        }
+        // Discrete devices keep their historical best-effort byte limit.
+        while (!g_si.strict && n.hb.buf && wired > g_si.wiredBudget) {
+            nvmtl_surfimp *v = nvmtl_surfimp_victim();
+            if (!v) break;
+            wired -= v->bytes;
+            nvmtl_surfimp_take(v, dead, &nd);
+            g_si_stats.drop_bytes++;
+        }
+        *slot = n;
+        g_si_stats.made++;
+        if (!n.failed) { slot->busy = 1; ret = slot; }
+        nvmtl_surfimp_arm();
     }
-    if (!slot && lru) { if (lru->hb.buf) wired -= lru->bytes; nvmtl_surfimp_take(lru, dead, &nd); slot = lru; }
-    // room in wired bytes: drop the least recently used idle entries
-    while (slot && n.hb.buf && wired > NVMTL_SURFIMP_BYTES) {
-        nvmtl_surfimp *v = NULL;
-        for (unsigned i = 0; i < NVMTL_SURFIMP_SLOTS; i++) { nvmtl_surfimp *e = &g_surfimp[i];
-            if (e->surf && e->hb.buf && !e->busy && (!v || e->used < v->used)) v = e; }
-        if (!v) break;
-        wired -= v->bytes; nvmtl_surfimp_take(v, dead, &nd);
-    }
-    nvmtl_surfimp *ret = NULL;
-    if (bounded && n.hb.buf && wired > NVMTL_SURFIMP_BYTES) slot = NULL;
-    if (slot) {
-        *slot = n; g_surfimp_made++;
-        if (!n.failed && (!want_write || n.writable)) { slot->busy = 1; ret = slot; }
-    } else dead[nd++] = n;   // no idle slot or wired budget: release outside the lock
-    os_unfair_lock_unlock(&g_surfimp_lock);
+    nvmtl_surfimp_unlock();
     nvmtl_surfimp_free(dead, nd);
-    static unsigned long long nm; if (++nm <= 6 || nm % 500 == 0) nvlog("surface import cache: %llu made, %llu hits, %llu dropped", g_surfimp_made, g_surfimp_hits, g_surfimp_dropped);
     return ret;
 }
 static void nvmtl_surfimp_put(nvmtl_surfimp *e);
@@ -1748,7 +1930,23 @@ static void nvmtl_surfin_release(void *imp) { nvmtl_surfimp_put((nvmtl_surfimp *
 static void nvmtl_surfimp_put(nvmtl_surfimp *e) {
     if (!e) return;
     os_unfair_lock_lock(&g_surfimp_lock);
-    e->busy--; e->used = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    e->used = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!--e->busy) {
+        if (e->dropOnPut) {
+            nvmtl_surfimp retired;
+            int nd = 0;
+            nvmtl_surfimp_take(e, &retired, &nd);
+            g_si_stats.drop_pressure++;
+            os_unfair_lock_unlock(&g_surfimp_lock);
+            // Upload completion can run under a device monitor. Never wait here.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                nvmtl_surfimp copy = retired;
+                nvmtl_surfimp_free(&copy, 1);
+            });
+            return;
+        }
+        nvmtl_surfimp_arm();
+    }
     os_unfair_lock_unlock(&g_surfimp_lock);
 }
 // NVMTL_SURFIN_UPLOAD: how surface-in reaches the IOSurface's pages.

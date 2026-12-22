@@ -4,11 +4,10 @@
 #import <objc/runtime.h>
 #include <time.h>
 
-enum { NVSurfLimit = 32, NVSurfBudget = 192 << 20 };
-static inline BOOL nvmtl_pool_enabled(const char *env, BOOL integrated, unsigned vendor, const char *name) {
+static inline BOOL nvmtl_pool_enabled(const char *env, BOOL integrated, unsigned vendor) {
     if (env && !strcmp(env, "0")) return NO;
     if (env && !strcmp(env, "1")) return YES;
-    return integrated && vendor == 0x8086 && name && !strcmp(name, "WindowServer");
+    return integrated && vendor == 0x8086;
 }
 
 typedef struct { void *base; size_t row, height, alloc; } NVSurfIdentity;
@@ -30,14 +29,24 @@ static inline NVSurfRecord *nvmtl_record(id root) {
 // through monitor exit: the last release may wait for a Vulkan upload.
 @interface NVSurfPool : NSObject {
 @public NSMutableArray *lru;
-    size_t liveBytes;
+    size_t liveBytes, budget;
+    NSUInteger limit;
+    uint64_t ttlNs;
     unsigned long long hits, misses, ttl, cap, bytes, mismatch, pressure;
     dispatch_source_t warning, timer;
 }
+- (instancetype)initWithProcess:(const char *)name;
+- (instancetype)init NS_UNAVAILABLE;
 @end
 @implementation NVSurfPool
-- (instancetype)init {
-    if ((self = [super init])) lru = [NSMutableArray new];
+- (instancetype)initWithProcess:(const char *)name {
+    if ((self = [super init])) {
+        BOOL ws = name && !strcmp(name, "WindowServer");
+        lru = [NSMutableArray new];
+        limit = ws ? 64 : 32;
+        budget = (ws ? 256 : 128) << 20;
+        ttlNs = 2 * NSEC_PER_SEC;
+    }
     return self;
 }
 - (void)dealloc {
@@ -56,7 +65,7 @@ static inline NVSurfRecord *nvmtl_record(id root) {
     while (lru.count) {
         if (warn) pressure++;
         else if (!lost) {
-            if (now - nvmtl_record(lru[0])->used < NSEC_PER_SEC) break;
+            if (now - nvmtl_record(lru[0])->used < ttlNs) break;
             ttl++;
         }
         [self drop:0 retired:retired];
@@ -82,11 +91,11 @@ static inline NVSurfRecord *nvmtl_record(id root) {
     return YES;
 }
 - (void)keep:(id)root identity:(NVSurfIdentity)s bytes:(size_t)n now:(uint64_t)now retired:(NSMutableArray *)retired {
-    if (!n || n > NVSurfBudget) return;
+    if (!n || n > budget) return;
     NVSurfRecord *r = nvmtl_record(root);
     if (r && r->resident) return;
-    while (lru.count >= NVSurfLimit || liveBytes + n > NVSurfBudget) {
-        if (lru.count >= NVSurfLimit) cap++; else bytes++;
+    while (lru.count >= limit || liveBytes + n > budget) {
+        if (lru.count >= limit) cap++; else bytes++;
         [self drop:0 retired:retired];
     }
     if (!r) {
@@ -100,7 +109,7 @@ static inline NVSurfRecord *nvmtl_record(id root) {
     liveBytes += n;
     [lru addObject:root];
     if (timer && lru.count == 1)
-        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 0);
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, ttlNs), DISPATCH_TIME_FOREVER, ttlNs / 20);
 }
 - (void)service:(id)device pressure:(BOOL)warn lost:(BOOL)lost {
     if (!device) return;
@@ -110,8 +119,8 @@ static inline NVSurfRecord *nvmtl_record(id root) {
             uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             [self trim:now lost:lost pressure:warn retired:retired];
             if (timer && lru.count) {
-                uint64_t remaining = NSEC_PER_SEC - (now - nvmtl_record(lru[0])->used);
-                dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, remaining), DISPATCH_TIME_FOREVER, 0);
+                uint64_t remaining = ttlNs - (now - nvmtl_record(lru[0])->used);
+                dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, remaining), DISPATCH_TIME_FOREVER, ttlNs / 20);
             }
         }
     } @finally {

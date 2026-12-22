@@ -1577,7 +1577,10 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // A private image stands for the whole surface: wrappers that read it and wrappers that write it must share ONE image
     // (nvmtlNewSurfaceTexture caches it), or what one writes the other never sees. So it is made writable whenever the
     // format can be, whatever the first wrapper asked for.
-    if (!stex && nvmtl_vk_format_is_storage(vkf)) stex = 1;
+    // Typed creation checks the UNORM twin's storage support. storage == 2
+    // still leaves the sRGB root non-writable, so its lazy twin stays budgeted.
+    if (!stex && (nvmtl_vk_format_is_storage(vkf) ||
+                  (!a8 && nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086 && nvmtl_vk_srgb_format(vkf)))) stex = 1;
     if (surf) {
         const size_t prow = IOSurfaceGetBytesPerRow(surf), pplanes = IOSurfaceGetPlaneCount(surf);
         nvlog("item 7: surface %u %ux%u plane %lu -> a private image, copied in and out (%s; row %zu bytes, %zu plane(s))",
@@ -1614,7 +1617,7 @@ static BOOL nvmtl_surface_pool_on(void) {
     static dispatch_once_t once;
     static BOOL enabled;
     dispatch_once(&once, ^{
-        enabled = nvmtl_pool_enabled(getenv("NVMTL_SURF_POOL"), nvmtl_vk_is_integrated(), nvmtl_vk_vendor(), getprogname());
+        enabled = nvmtl_pool_enabled(getenv("NVMTL_SURF_POOL"), nvmtl_vk_is_integrated(), nvmtl_vk_vendor());
     });
     return enabled;
 }
@@ -1642,7 +1645,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                 return nil;
             }
             if (!pool && nvmtl_surface_pool_on()) {
-                pool = [NVSurfPool new];
+                pool = [[NVSurfPool alloc] initWithProcess:getprogname()];
                 [pool observe:self lost:^BOOL{ return nvmtl_vk_backend_lost(); }];
                 objc_setAssociatedObject(self, &nvmtl_surface_pool_key, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
@@ -1727,7 +1730,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
-    if (eligible && !t->_vramOn && t->_i.alloc && t->_i.alloc <= NVSurfBudget && identity.base) {
+    if (eligible && !t->_vramOn && t->_i.alloc && t->_i.alloc <= pool->budget && identity.base) {
         // Reserve the lazy storage twin up front using actual Vulkan memory requirements (budget covers
         // private GPU image allocations; IOSurface backing pages remain outside this pool budget).
         size_t twin = 0;
@@ -1740,7 +1743,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                 twin = t->_i.alloc;
             }
         }
-        if (twinOk && twin <= NVSurfBudget - t->_i.alloc && !nvmtl_vk_backend_lost()) {
+        if (twinOk && twin <= pool->budget - t->_i.alloc && !nvmtl_vk_backend_lost()) {
             NVMTLTexture *alias = nvmtl_surface_alias(t, d);
             if (alias) {
                 t->_usage = MTLTextureUsageUnknown; // no descriptor state inherited by later Unknown views
