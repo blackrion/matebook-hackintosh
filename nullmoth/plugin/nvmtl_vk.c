@@ -3171,24 +3171,34 @@ static int nvmtl_tile4_cap(int integrated, uint32_t vendor, const char *setting,
 {
     return integrated && vendor == 0x8086 && !(setting && *setting == '0') && n >= 3 && !out[0] && (out[2] & 1);
 }
-static int g_fb_tile4_ready;
-static pthread_once_t g_fb_tile4_once = PTHREAD_ONCE_INIT;
-static void nvmtl_vk_scanout_tile4_fb_probe(void)
+#include "nvmtl_tile4_poll.h"
+static nvmtl_tile4_poll g_fb_tile4 = NVMTL_TILE4_POLL_INIT;
+static int nvmtl_detail_tile4_cfprop(int has_service, CFTypeRef prop)
+{
+    if (!has_service || !prop || CFGetTypeID(prop) != CFBooleanGetTypeID())
+        return -1;
+    return prop == kCFBooleanTrue ? 1 : 0;
+}
+static int nvmtl_vk_scanout_tile4_fb_probe(void)
 {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXeFramebuffer"));
-    if (s) {
-        CFTypeRef p = IORegistryEntryCreateCFProperty(s, CFSTR("IntelXeFBTile4Scanout"), kCFAllocatorDefault, 0);
-        if (p) { g_fb_tile4_ready = (p == kCFBooleanTrue); CFRelease(p); }
-        IOObjectRelease(s);
-    }
-    if (g_fb_tile4_ready) nvlog("scan-out: IntelXeFramebuffer advertises Display 14 Tile4 scan-out");
+    if (!s) return -1;
+    CFTypeRef p = IORegistryEntryCreateCFProperty(s, CFSTR("IntelXeFBTile4Scanout"), kCFAllocatorDefault, 0);
+    IOObjectRelease(s);
+    int ready = nvmtl_detail_tile4_cfprop(1, p);
+    if (p) CFRelease(p);
+    if (ready < 0) return -1;
+    int prev = __atomic_load_n(&g_fb_tile4.ready, __ATOMIC_RELAXED);
+    int init = __atomic_load_n(&g_fb_tile4.initialized, __ATOMIC_RELAXED);
+    if ((!init && ready) || (init && ready != prev))
+        nvlog("scan-out: Display 14 Tile4 %s", ready ? "available" : "unavailable");
+    return ready;
 }
 int nvmtl_vk_scanout_tile4_fb_ready(void)
 {
     const char *setting = getenv("NVMTL_SCANOUT_TILE4");
     if (!g_integrated || g_vendor != 0x8086 || (setting && *setting == '0')) return 0;
-    pthread_once(&g_fb_tile4_once, nvmtl_vk_scanout_tile4_fb_probe);
-    return g_fb_tile4_ready;
+    return nvmtl_tile4_refresh(&g_fb_tile4, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_vk_scanout_tile4_fb_probe);
 }
 int nvmtl_vk_scanout_tile4_cap(uint32_t sid, uint32_t w, uint32_t h, uint32_t pitch)
 {

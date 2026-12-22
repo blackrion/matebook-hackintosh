@@ -728,7 +728,13 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, fd_stats, CTLTYPE_STRING | CTLFLAG_RD | CT
 	"rb7t: object fds: minors open by kind, opens / closes, binds / imports, objects alive");
 SYSCTL_UINT(_debug_intelxe, OID_AUTO, display_irqs, CTLFLAG_RD | CTLFLAG_ANYBODY, &gStats.displayIrqs, 0, "display interrupts passed to IntelXeFB");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, freq, CTLFLAG_RW, &gFreqMhz, 0, "MHz for step 11");
-SYSCTL_INT(_debug_intelxe, OID_AUTO, freq_manual, CTLFLAG_RW, &gFreqKeepManual, 0, "step 11 keeps manual RP control");
+static int dispPolicyHandler SYSCTL_HANDLER_ARGS {
+	int *k = static_cast<int *>(arg1);
+	int v = *k, err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	return xeDispPolicyWrite(k, v);
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, freq_manual, CTLTYPE_INT | CTLFLAG_RW, &gFreqKeepManual, 0, dispPolicyHandler, "I", "step 11 keeps manual RP control");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, hwconfig, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, hwconfigHandler, "S", "GuC hwconfig table");
 // GT power management (xe_core.cpp). Values are used at bring-up and by steps 17 (SLPC) and 19 (GuC RC / RC6);
 // Defaults are Linux's: min 1200, max RP0, strategy compute, profile base, GuC RC firmware control; RC_CONTROL untouched.
@@ -749,7 +755,7 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, slpc_max, CTLTYPE_INT | CTLFLAG_RW, &gSlpc
 	"SLPC max GT MHz (root; live as slpc_min; 0 = RP0)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, slpc_ignore_eff, CTLFLAG_RW, &gSlpcIgnoreEff, 0, "SLPC ignore efficient freq: -1 Linux rule, 0, 1");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, slpc_strategy, CTLFLAG_RW, &gSlpcStrategy, 0, "SLPC strategies bits (1 = compute)");
-SYSCTL_INT(_debug_intelxe, OID_AUTO, slpc_profile, CTLFLAG_RW, &gSlpcProfile, 0, "SLPC power profile: 0 base, 1 power saving, -1 not sent");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, slpc_profile, CTLTYPE_INT | CTLFLAG_RW, &gSlpcProfile, 0, dispPolicyHandler, "I", "SLPC power profile: 0 base, 1 power saving, -1 not sent");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, slpc_param_id, CTLFLAG_RW, &gSlpcParamId, 0, "raw SLPC parameter id for step 17 (-1 none)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, slpc_param_val, CTLFLAG_RW, &gSlpcParamVal, 0, "its value (-1 = unset)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, gucrc, CTLFLAG_RW, &gGucRc, 0, "GuC RC: -1 not sent, 0 host, 1 firmware (default, Linux)");
@@ -829,6 +835,7 @@ static int dispBoostRangeHandler SYSCTL_HANDLER_ARGS {   // arg1 the knob, arg2 
 	if (err || !req->newptr) return err;
 	const int lo = k == &gDispBoostMs || k == &gDispBoostIdleMs ? 10 : 0;   // disp_boost_misses 0: the miss trigger off
 	if (v < lo || v > arg2) return EINVAL;
+	if (k == &gSwapHold) return xeDispPolicyWrite(k, v);
 	*k = v;
 	if (k == &gDispBoostMisses) xeDispBoostKnob();   // 0: the adaptive lease ends now
 	return 0;
@@ -873,12 +880,16 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, disp_boost_step0_mhz, CTLTYPE_INT | CTLFLA
 	"adaptive: the lowest step, MHz (0 = the midpoint of max(RPe, slpc_min) and the top, default)");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, disp_boost_step1_mhz, CTLTYPE_INT | CTLFLAG_RW, &gDispBoostStep1Mhz, 0, dispAdaptKnobHandler, "I",
 	"adaptive: the middle step, MHz (0 = the midpoint of step0 and the top, default)");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, disp_swap_hold_ms, CTLTYPE_INT | CTLFLAG_RW, &gSwapHold, 1000, dispBoostRangeHandler, "I", "MTL swap hold ms (0 off)");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, disp_swap_wake_ms, CTLTYPE_INT | CTLFLAG_RW, &gSwapWake, 500, dispBoostRangeHandler, "I", "MTL initial wake ms");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, disp_swap_floor_mhz, CTLTYPE_INT | CTLFLAG_RW, &gSwapFloor, 4000, dispBoostRangeHandler, "I", "MTL swap floor MHz (0 auto)");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, disp_swap_wake_mhz, CTLTYPE_INT | CTLFLAG_RW, &gSwapPeak, 4000, dispBoostRangeHandler, "I", "MTL wake MHz (0 auto)");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, disp_boost_idle_ms, CTLTYPE_INT | CTLFLAG_RW, &gDispBoostIdleMs, 1000, dispBoostRangeHandler, "I",
 	"display boost lease for the first frame after a quiet display (NMXAccel debug.nmxaccel_idle_boost_ms), ms (10-1000; default 400)");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, disp_boost_mhz, CTLTYPE_INT | CTLFLAG_RW, &gDispBoostMhz, 4000, dispBoostRangeHandler, "I",
 	"display boost floor, MHz (0 = RP0, or slpc_max when lower; clamped to [RPn, slpc_max])");
 static int dispBoostStatsHandler SYSCTL_HANDLER_ARGS {
-	char buf[1536];
+	char buf[2304];
 	const int n = xeDispBoostStats(buf, sizeof buf);
 	return SYSCTL_OUT(req, buf, (size_t)(n > 0 ? (n < (int)sizeof buf ? n : (int)sizeof buf - 1) : 0) + 1);
 }
@@ -1039,6 +1050,7 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, dump, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, dumpHandler, "A",
 	"all read-only state in one call (tools/report)");
+#define INTELXE_SWAP_OIDS(X) X(disp_swap_hold_ms) X(disp_swap_wake_ms) X(disp_swap_floor_mhz) X(disp_swap_wake_mhz)
 #define INTELXE_PM_OIDS(X) X(slpc_min) X(slpc_max) X(slpc_ignore_eff) X(slpc_strategy) X(slpc_profile) X(slpc_param_id) \
 	X(slpc_param_val) X(gucrc) X(rc6) X(mmio_addr) X(fw_hold) X(slpc_boost) X(slpc_boost_ms) X(disp_boost) X(disp_boost_ms) \
 	X(disp_boost_misses) X(disp_boost_mhz) X(disp_boost_idle_ms) X(disp_boost_stats) X(disp_boost_adapt) \
@@ -1290,6 +1302,8 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_dump);
 	xeAspmRegister(true);   // debug.intelxe.aspm, aspm_l1 (xe_aspm.cpp)
 	INTELXE_PM_OIDS(INTELXE_REG_OID)
+	swapOidsRegistered = plat && !plat->isDgfx && plat->graphicsVerx100 / 10 == 127;
+	if (swapOidsRegistered) { INTELXE_SWAP_OIDS(INTELXE_REG_OID) }
 	publishVram();   // VRAM size for System Information (again after the bring-up)
 	// The GPU's name in About This Mac / System Information comes from the PCI device's "model" (data, NUL included,
 	// as OpenCore DeviceProperties set it); without one the display section was titled "#display".
@@ -1387,6 +1401,7 @@ void IntelXe::stop(IOService *provider) {
 		thread_call_free(guardCall);
 		guardCall = nullptr;
 	}
+	if (swapOidsRegistered) { INTELXE_SWAP_OIDS(INTELXE_UNREG_OID) }
 	INTELXE_PM_OIDS(INTELXE_UNREG_OID)
 	if (gFwHold && bar0) { fwHold(false); gFwHold = 0; }
 	xeUmaCopyStop();

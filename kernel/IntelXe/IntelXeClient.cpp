@@ -443,6 +443,9 @@ IOReturn IntelXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
 		if (gXePlat->graphicsVerx100 != 2001) return kIOReturnUnsupported;
 		return l2Flush() ? kIOReturnSuccess : kIOReturnTimeout;
 	}
+	if (fn && fn->isEqualTo("intelxeDispSwapActivity")) {
+		return xeDispSwapActivity() ? kIOReturnSuccess : kIOReturnUnsupported;
+	}
 	if (fn && fn->isEqualTo("intelxeDispBoost")) {   // dispboost: counted and handed to a thread call, never blocks
 		xeDispBoostMiss();
 		return kIOReturnSuccess;

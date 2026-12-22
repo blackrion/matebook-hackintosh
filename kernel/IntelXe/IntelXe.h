@@ -223,9 +223,10 @@ public:
 	int guc(const uint32_t *action, uint32_t len, uint32_t gt = 0, int64_t deadline = 0) { return ctSend(action, len, gt, false, deadline); }
 	void gucPoll();
 	// GT power management (xe_core.cpp): SLPC parameters, GuC RC mode, host RC6 control, a GT forcewake hold
-	void slpcSet(uint32_t id, uint32_t value);
+	bool swapOidsRegistered;
+	bool slpcSet(uint32_t id, uint32_t value);
 	void slpcParams();
-	uint32_t slpcMinSet(uint32_t min, uint32_t rpe);   // pc_set_min_freq (slpcParams, slpc_boost)
+	bool slpcMinSet(uint32_t min, uint32_t rpe);   // pc_set_min_freq (slpcParams, slpc_boost)
 	// engact (xe_engact.h): the GuC's engine activity statistics (xe_guc_engine_activity_enable_stats) after every load
 	// of that GuC, and the counters for debug.intelxe.sensors_raw v2 (gDevLock)
 	void engActEnable(uint32_t gt);
@@ -428,6 +429,9 @@ extern int gDispBoostAdapt, gDispBoostEffPct, gDispBoostEvalMs, gDispBoostSustai
 // disp_boost_misses / disp_boost_adapt written: ends the adaptive lease when switched off.
 void xeDispBoostKnob();
 extern int gFreqKeepManual;   // debug.intelxe.freq_manual (IntelXe.cpp): no display boost while it is set
+extern int gSwapHold, gSwapWake, gSwapFloor, gSwapPeak;
+bool xeDispSwapActivity();
+int xeDispPolicyWrite(int *knob, int value);
 void xeDispBoostMiss();
 // NMXAccel: the first frame after a quiet display ("intelxeDispBoostIdle"): a lease of disp_boost_idle_ms at once.
 void xeDispBoostIdle();

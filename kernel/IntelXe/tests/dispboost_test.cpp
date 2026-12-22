@@ -523,6 +523,20 @@ static void adaptTests() {
 }
 
 static void mtlPolicy() {
+	for (int mode = 0; mode < 2; ++mode) {
+		XeSlpcBoost active = {};
+		auto &lease = active.disp;
+		auto cfg = acfg(1);
+		cfg.mtl = true;
+		const uint64_t at = 300 * ms;
+		xeDispAdaptMiss(lease, at, cfg, kXeDispGateOk);
+		xeDispMiss(lease, at, 400 * ms, 1, 0, kXeDispGateOk);
+		lease.swap.activity(true, kXeDispGateOk, at, 120, 45, 900, 1600);
+		CHECK(lease.a.mhz && lease.mhz && lease.swap.untilNs, "three active display leases");
+		CHECK(xeDispPolicyBoundary(false, mode == 0, 0, 1) && xeDispSwitchOff(lease, at + ms), "manual or power saving");
+		CHECK(!lease.mhz && !lease.a.mhz && !lease.swap.untilNs, "stop all display leases immediately");
+		CHECK(lease.knobEnds == 1 && lease.a.knobEnds == 1 && lease.swap.knobEnds == 1, "account each policy stop once");
+	}
 	auto c = acfg(1);
 	c.mtl = true; c.misses = 2; c.holdNs = 500 * ms; c.holdMaxNs = 2000 * ms;
 	XeSlpcBoost s = {};
@@ -559,7 +573,24 @@ static void mtlPolicy() {
 		CHECK(!a.holdFails && !a.holdUntilNs && !a.failedEpochs, "idle/sleep/reset/off");
 	}
 }
+#include <assert.h>
 int main() {
+	{
+		XeSlpcBoost s = {};
+		XeSlpcBounds b = {100,2200,100,0};
+		auto &w = s.disp.swap;
+		for (uint64_t i=0; i<1200; ++i) {
+			const uint64_t t = 1 + i*1000000000ull/120;
+			xeBoostExpire(s,t);
+			w.activity(true,kXeDispGateOk,t,120,45,800,1400);
+			assert(xeBoostEffectiveMin(s,b,t) == (i < 6 ? 1400u : 800u));
+		}
+		assert(w.starts == 1 && w.renewals == 1199 && !s.disp.misses);
+		w.activity(true,kXeDispGateManual,10000000001ull,120,45,800,1400);
+		assert(!w.untilNs);
+		w.activity(true,kXeDispGateOk,10000000002ull,0,45,800,1400);
+		assert(!w.untilNs);
+	}
 	mtlPolicy();
 	const XeSlpcBounds def = {400, 2850, 0, 0};   // the B580: RPn 400, RP0 2850; slpc_min/max at their defaults
 	const uint64_t t = 7 * s;

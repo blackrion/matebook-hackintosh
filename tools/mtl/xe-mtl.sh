@@ -6,7 +6,7 @@ effective= root=/ efi= backup= out= apply=0 skip=0 stage=
 die() { echo "$*" >&2; exit 1; }
 usage() {
     cat <<EOF
-xe-mtl.sh check | verify stage1|stage2|stage3 | report [--out DIR]
+xe-mtl.sh status | check | verify stage1|stage2|stage3 | report [--out DIR]
 xe-mtl.sh stage1|stage2|stage3 --efi-dir DIR [--apply]
 xe-mtl.sh rollback [--efi-dir DIR] [--backup DIR] [--apply]
 Options: --bundle-dir DIR, --root DIR (offline), --skip-auxkc (offline or preview)
@@ -17,7 +17,7 @@ EOF
 cmd=${1:-help}
 case $cmd in
     help|-h|--help) usage; exit ;;
-    check|report|stage[123]|rollback|verify) shift ;;
+    status|check|report|stage[123]|rollback|verify) shift ;;
     *) usage >&2; exit 2 ;;
 esac
 if [[ $cmd == verify ]]; then
@@ -46,6 +46,53 @@ done
 root=$(cd -- "$root" && pwd -P)
 [[ $bundle == /* ]] || bundle=$PWD/$bundle
 loaded() { grep -Eiq "(^|[.[:space:]])$1([ (]|$)" <<<"$modules"; }
+
+telemetry() {
+    local key
+    for key in "$@"; do sysctl "$key" 2>/dev/null || echo "$key unavailable"; done
+}
+tile4_status() {
+    echo 'Wave E2 / Display 14 DPT'
+    ioreg -r -c IntelXeFramebuffer -d 1 2>/dev/null | grep '"IntelXeFBTile4Scanout" =' || echo 'IntelXeFBTile4Scanout unavailable'
+    telemetry debug.intelxefb_tile4_stats
+}
+disk_uuid() {
+    dwarfdump --uuid "$1" 2>/dev/null | awk '$1 == "UUID:" && $3 == "(x86_64)" { print toupper($2) }' || true
+}
+show_status() {
+    local modules name live disk state lib=${root%/}/Library
+    modules=$(kmutil showloaded 2>/dev/null || true)
+    for name in IntelXe IntelXeFB NMXAccel NMXAGDC; do
+        live=$(awk -v name="$name" '{for(i=1;i<=NF;i++) if ($i ~ ("[.]" name "$") && length($(i+2)) == 36) print toupper($(i+2))}' <<<"$modules")
+        disk=$(disk_uuid "$lib/Extensions/$name.kext/Contents/MacOS/$name")
+        state=UNKNOWN
+        if [[ -n $live && -n $disk ]]; then
+            if [[ $live == "$disk" ]]; then state=MATCH; else state='WARNING DRIFT'; fi
+        fi
+        echo "$name loaded=${live:-unavailable} disk=${disk:-unavailable} $state"
+    done
+    disk=$(disk_uuid "$lib/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver")
+    echo "NVMTLDriver disk=${disk:-unavailable} (user space, no kmutil UUID)"
+    telemetry kern.bootargs
+    echo 'Wave E1 / UMA'
+    telemetry debug.intelxe.surfvram debug.intelxe.surfvram_stats
+    tile4_status
+    echo '120 Hz / present'
+    local trace
+    if trace=$(sysctl -n debug.intelxefb_frame_trace_summary 2>/dev/null); then
+        echo "FrameTrace R_scan / R_flip (permille) $trace"
+    else
+        echo 'FrameTrace unavailable (pending IntelXeFB deployment or retry)'
+    fi
+    telemetry debug.intelxefb_pacing debug.nmxaccel_present_us debug.nmxaccel_present_window debug.nmxaccel_vbl_miss debug.nmxaccel_vbl_nophase
+    echo SLPC
+    telemetry debug.intelxe.sensors debug.intelxe.disp_boost_stats
+}
+if [[ $cmd == status ]]; then
+    [[ $apply == 0 ]] || die 'status is read-only'
+    show_status
+    exit 0
+fi
 
 check_bundle() {
     local name path binary names=IntelXe
@@ -156,6 +203,7 @@ verify() {
                 if [[ -f $path ]]; then echo "${path##*/}"; fi
             done
             [[ -f $root/Library/LaunchDaemons/io.github.yusufklncc.intelxe.guard.plist ]] || die "Missing intelxe-guard plist"
+            tile4_status
             sysctl debug.intelxefb_pacing
             if heads=$(LC_ALL=C sysctl debug.nmxaccel_heads 2>&1); then
                 echo "$heads"

@@ -42,11 +42,11 @@ MTL_TESTER_MATCH='0x7d558086'
 G31_TESTER_MATCH='0xe2208086 0xe2218086 0xe2228086 0xe2238086'
 def run(cmd): subprocess.run([str(x) for x in cmd],check=True,cwd=HERE)
 def main():
- p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+ p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter,allow_abbrev=False)
  p.add_argument('--release',action='store_true',help='no effect: both kexts are -O2 unless --debug')
  p.add_argument('--no-probe-guc',action='store_true',help='with --release: build without the XeProbe GuC images of other families (firmware/fetch.sh --probe)')
  p.add_argument('--debug',action='store_true',help='IntelXe at -O0 with INTELXE_DEBUG=1, IntelXeFB at -O0')
- p.add_argument('--output',type=Path,default=REPO/'build')
+ p.add_argument('-o','--output',type=Path,default=REPO/'build')
  p.add_argument('--sdk',type=Path,default=Path(os.environ.get('MACKERNELSDK',REPO/'external/MacKernelSDK')),
   help='MacKernelSDK checkout (default: $MACKERNELSDK or <repo>/external/MacKernelSDK)')
  p.add_argument('--firmware',type=Path,default=REPO/'firmware',help='directory with mtl_guc_70.bin, bmg_guc_70.bin and bmg_huc.bin')

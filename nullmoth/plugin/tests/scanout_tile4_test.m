@@ -296,7 +296,53 @@ static void generations(void) {
     nvmtl_scanbuf_release(backing); nvmtl_scanbuf_release(backing); backing=NULL;
     a->_surf = b->_surf = NULL; CFRelease(s);
 }
+#include "../nvmtl_tile4_poll.h"
+static int pollCount;
+static int alternatingProbe(void) { return pollCount++ & 1; }
+static int slowFirstCalls;
+static int slowFirstProbe(void) {
+    __atomic_fetch_add(&slowFirstCalls, 1, __ATOMIC_RELAXED);
+    usleep(5000);
+    return 1;
+}
+static nvmtl_tile4_poll g_race_poll = NVMTL_TILE4_POLL_INIT;
+static int g_race_go;
+static void *raceWorker(void *arg) {
+    while (!__atomic_load_n(&g_race_go, __ATOMIC_ACQUIRE)) {}
+    *(int *)arg = nvmtl_tile4_refresh(&g_race_poll, 100, slowFirstProbe);
+    return NULL;
+}
+static int transientStep;
+static int transientProbe(void) {
+    int s = transientStep++;
+    return s == 0 ? -1 : (s == 1 ? 1 : -1);
+}
 int main(void) {
+    nvmtl_tile4_poll poll = NVMTL_TILE4_POLL_INIT;
+    CHECK(!nvmtl_tile4_refresh(&poll, 0, alternatingProbe));
+    CHECK(!nvmtl_tile4_refresh(&poll, 999999999, alternatingProbe) && pollCount == 1);
+    CHECK(nvmtl_tile4_refresh(&poll, 1000000000, alternatingProbe));
+    CHECK(!nvmtl_tile4_refresh(&poll, 2000000000, alternatingProbe));
+    CHECK(nvmtl_tile4_refresh(&poll, 3000000000ull, alternatingProbe));
+    // Transient -1 retries after 50 ms and preserves last known ready state on transient lookup miss.
+    nvmtl_tile4_poll trans = NVMTL_TILE4_POLL_INIT;
+    CHECK(!nvmtl_tile4_refresh(&trans, 1000, transientProbe) && transientStep == 1);
+    CHECK(!nvmtl_tile4_refresh(&trans, 49999999ull, transientProbe) && transientStep == 1);
+    CHECK(nvmtl_tile4_refresh(&trans, 50001000ull, transientProbe) && transientStep == 2);
+    CHECK(nvmtl_tile4_refresh(&trans, 1050001000ull, transientProbe) && transientStep == 3);
+    // Concurrent first-probe callers all observe the authoritative initial capability without false negatives.
+    pthread_t th[8]; int outs[8] = {0};
+    for (int i = 0; i < 8; ++i) CHECK(!pthread_create(&th[i], NULL, raceWorker, &outs[i]));
+    __atomic_store_n(&g_race_go, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 8; ++i) { pthread_join(th[i], NULL); CHECK(outs[i] == 1); }
+    CHECK(slowFirstCalls == 1);
+    // Missing or non-boolean IORegistry property returns -1 (transient retry), distinct from explicit kCFBooleanFalse (0).
+    CFNumberRef badProp = (__bridge CFNumberRef)@(1);
+    CHECK(nvmtl_detail_tile4_cfprop(0, kCFBooleanTrue) == -1);
+    CHECK(nvmtl_detail_tile4_cfprop(1, NULL) == -1);
+    CHECK(nvmtl_detail_tile4_cfprop(1, badProp) == -1);
+    CHECK(nvmtl_detail_tile4_cfprop(1, kCFBooleanFalse) == 0);
+    CHECK(nvmtl_detail_tile4_cfprop(1, kCFBooleanTrue) == 1);
     pthread_once(&g_nmxp_once,mockOpen);
     capabilities(); allocationChain(); holds();
     @autoreleasepool { generations(); }

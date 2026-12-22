@@ -37,7 +37,10 @@ static int gTile4 = 1;
 #include "IntelXeEdid.h"
 #include "IntelXeEdidHpd.h"
 #include "IntelXeDisplayPlan.h"
-#include "IntelXeFBPacing.h"   // debug.intelxefb_pacing: what paces the display, counted since the last wake
+#include "IntelXeFBPacing.h"
+#include "IntelXeFrameTrace.h"
+static xft::IntelXeFrameTrace gFrameTrace[4];
+static unsigned gTracePipe;   // debug.intelxefb_pacing: what paces the display, counted since the last wake
 #include "IntelXeFBScale.h"     // issue #10: plane scaler or GPU scaling for the driver's smaller modes
 #include "../IntelXe/uapi/intelxe_bootargs.h"   // the boot-arg names before the rename, for one release
 #include "../IntelXe/uapi/intelxe_bootguard.h"  // the boot guard's rules (shared with IntelXe.kext and the host test)
@@ -811,7 +814,22 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	IOPhysicalAddress fBarBase = 0;
 	IOPhysicalLength fBarLen = 0;
 	IOSimpleLock *fFlipLock = nullptr;
-	struct Pend { bool on, aborted; uint32_t ggtt; void (*done)(void *, unsigned long long, int); void *ctx; unsigned long long cookie; uint64_t t0; };
+	IOSimpleLock *fTraceLock = nullptr;
+	void traceFrame(uint32_t flags, uint32_t frame = 0, uint32_t stamp = 0, uint32_t elapsed = 0) {
+		if (!fTraceLock || (unsigned)fPipe >= 4) return;
+		const unsigned pipe = (unsigned)fPipe;
+		xft::Record r = {};
+		r.pipe = pipe; r.hwFrame = frame; r.hwStampUs = stamp; r.periodNs = fFrameNs;
+		r.flags = flags | (fIrqOn && !fIrqMiss ? xft::IRQ : xft::Polling) | (fVrrOn ? xft::VRR : 0u);
+		r.flipUs = elapsed;
+		r.phaseUs = flags && !(flags & (xft::Immediate | xft::Aborted)) && fVblLocked ? usSinceVblank() : ~0u;
+		IOSimpleLockLock(fTraceLock);
+		if (flags) gFrameTrace[pipe].add(r);
+		else gFrameTrace[pipe].newEpoch(pipe);
+		__atomic_store_n(&gTracePipe, pipe, __ATOMIC_RELEASE);
+		IOSimpleLockUnlock(fTraceLock);
+	}
+	struct Pend { bool on, aborted; uint32_t ggtt, traceFlags; void (*done)(void *, unsigned long long, int); void *ctx; unsigned long long cookie; uint64_t t0; };
 	Pend fPend = {};
 	uint64_t fPend100ms = 0;
 	uint32_t fFlips = 0, fFlipLate = 0;
@@ -1215,6 +1233,7 @@ private:
 		}
 		push(6);
 		abortPend();
+		if (fUma) traceFrame(0);
 		fModeW = w; fModeH = h; fModeRB = rb;
 		// the cursor follows the new scale factor
 		if (fCurReady) { IOLockLock(fCurImgLock); cursorRender(); IOLockUnlock(fCurImgLock); cursorRefresh(); }
@@ -1251,8 +1270,8 @@ private:
 	bool adoptFirmwareMode(IOPhysicalAddress barBase, IOPhysicalLength barLen);
 	// Microseconds since the pipe's last start of vblank, or ~0u when the timestamps do not look live.
 	uint32_t usSinceVblank() const {
-		uint32_t since = rd(TIMESTAMP_CTR) - rd(FRMTMSTMP(fPipe));
-		return since <= 2 * (fFrameNs / 1000) ? since : ~0u;
+		return intelxepace::phaseUs([this] { return rd(FRMTMSTMP(fPipe)); },
+		                            [this] { return rd(TIMESTAMP_CTR); }, fFrameNs);
 	}
 	// The callback runs once per scanned-out frame (frame counter changed), just after the start of vblank: the next
 	// deadline is the pipe's own next vblank (+50 us so its timestamp has latched), not a free-running period.
@@ -1263,6 +1282,8 @@ private:
 		uint32_t frame = me->rd(FRMCOUNT(me->fPipe));
 		me->fVblRuns++;
 		me->irqWatch(frame != me->fLastFrame);
+		if (me->fUma && frame != me->fLastFrame && !me->fBlanked && !me->fSysSuspended)
+			me->traceFrame(xft::Scan, frame, me->rd(FRMTMSTMP(me->fPipe)));
 		if (gFlipFirst) me->flipCheck();   // presentcost: the flip's completion first (the call below then finds nothing)
 		if (!me->fVblLocked || frame != me->fLastFrame) {
 			if (gVrrLogOn && me->fVblLocked) me->evLog(kEvFrame, (uint16_t)(frame - me->fLastFrame), frame, 0, me->rd(FRMTMSTMP(me->fPipe)));
@@ -1325,6 +1346,7 @@ private:
 			const uint32_t status = __atomic_load_n(&fFaultTrippedMask, __ATOMIC_ACQUIRE);
 			if (status && !fTile4Faulted) {
 				fTile4Faulted = true;
+				traceFrame(xft::Fault | xft::Tile4, rd(FRMCOUNT(p)), rd(FRMTMSTMP(p)));
 				FBLOG("Tile4 fallback IIR=%x IER=%x IMR=%x CTL=%x STRIDE=%x SURF=%x LIVE=%x CHICKEN=%x DDB=%x WM=%x/%x/%x/%x/%x/%x SAGV=%x/%x TRANS=%x",
 				    status, rd(DE_PIPE_IER(p)), rd(DE_PIPE_IMR(p)), rd(PLANE_CTL(p)), rd(PLANE_STRIDE(p)), surfArmed(), surfLive(),
 				    rd(0x7026c + (uint32_t)p * 4096), rd(PLANE_BUF_CFG1(p)), rd(umaWmAddress(0)), rd(umaWmAddress(1)), rd(umaWmAddress(2)),
@@ -1366,6 +1388,14 @@ private:
 		}
 		IOSimpleLockUnlock(fFlipLock);
 		if (st > 0 || !p.done) return;
+		if (fUma) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time() - p.t0, &ns);
+			uint32_t flags = p.traceFlags | (st == 0 ? xft::Present : st == -1 ? xft::Timeout : xft::Aborted);
+			if ((flags & xft::Tile4) && fTile4Faulted) flags |= xft::Fault;
+			if (fSysSuspended || fBlanked || st == -2) traceFrame(flags | xft::Aborted);
+			else traceFrame(flags, rd(FRMCOUNT(fPipe)), rd(FRMTMSTMP(fPipe)), (uint32_t)(ns / 1000));
+		}
 		evLog(kEvFlipDone, (uint16_t)(st + 8), p.ggtt, 0);
 		if (st == 0) {
 			fFlips++;
@@ -2298,6 +2328,29 @@ SYSCTL_INT(_debug, OID_AUTO, intelxefb_dpms, CTLFLAG_RW | CTLFLAG_LOCKED, &gDpms
             "1 = display sleep turns the output off (sink D3, transcoder/DDI/PLL off) and wakes with a full modeset");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_vbl_precise, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblPrecise, 0,
             "1 = the VBL timer wakes in two legs so timer coalescing cannot delay vblank/flip-done handling by ~0.7 ms");
+static int frameTraceRead SYSCTL_HANDLER_ARGS {
+	static xft::Snapshot snapshot;
+	static unsigned busy;
+	if (!arg2 && !req->oldptr) return SYSCTL_OUT(req, nullptr, sizeof snapshot);
+	if (__atomic_exchange_n(&busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
+	const unsigned pipe = __atomic_load_n(&gTracePipe, __ATOMIC_ACQUIRE);
+	int err = pipe < 4 ? EAGAIN : ENXIO;
+	if (pipe < 4 && gFrameTrace[pipe].snapshot(snapshot)) {
+		if (!arg2) err = SYSCTL_OUT(req, &snapshot, sizeof snapshot);
+		else {
+			const auto &h = snapshot.h;
+			char b[640];
+			int n = snprintf(b, sizeof b, "pipe=%u epoch=%llu scan_n=%llu scan_dhw1=%llu r_scan_permille=%llu flip_n=%llu flip_dhw1=%llu flip_dhw2=%llu flip_dhw_gt2=%llu r_flip_permille=%llu tile4_n=%llu dpt_n=%llu last_hw_frame=%u flip_p99_us=%u",
+			    h.pipe, h.epoch, h.scanSamples, h.scan1, xft::rate(h.scan1,h.scanSamples), h.presentSamples, h.flip1, h.flip2, h.flipMore,
+			    xft::rate(h.flip1,h.presentSamples), h.tile4, h.dpt, h.lastHwFrame, xft::p99(snapshot));
+			err = n < 0 || (size_t)n >= sizeof b ? EOVERFLOW : SYSCTL_OUT(req, b, (size_t)n+1);
+		}
+	}
+	__atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
+	return err;
+}
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_frame_trace, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, frameTraceRead, "S,xft_snapshot", "XFT1 hardware frames");
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_frame_trace_summary, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 1, frameTraceRead, "A", "hardware scan and flip cadence");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_flip_first, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipFirst, 0,
             "presentcost: 1 = the VBL thread completes the flip in flight before calling the VBL clients; 0 = after them (default)");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_vrrlog_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrLogOn, 0,
@@ -2466,13 +2519,16 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 	case 3: {   // home
 		dispLock();
 		if (fStopping) { dispUnlock(); return kIOReturnNotReady; }
-		if (fSysSuspended) { dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
+		uint32_t traceFlags = r->op == 3 ? xft::Home : 0u;
+		if (fSysSuspended) { traceFrame(traceFlags | xft::Immediate); dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
 		uint32_t target = homeGgtt();
 		bool tile4 = false;
 		if (r->op == 2) {
 			int i = slotOf(r->ggtt, r->gen);
 			if (i < 0 || fSlot[i].w != fModeW || fSlot[i].h != fModeH || fSlot[i].pitch != fModeRB) { dispUnlock(); return kIOReturnNotFound; }
 			target = r->ggtt; tile4 = fSlot[i].tile4;
+			if (tile4) traceFlags |= xft::Tile4;
+			if (fSlot[i].dpt) traceFlags |= xft::DPT;
 			if (tile4) {
 				if (!tileReady() || fBlanked || intelxeuma::usesDpt(true, true, rd(0x7026c + (uint32_t)fPipe * 4096)) != (fSlot[i].dpt != nullptr)) {
 					dispUnlock(); return kIOReturnUnsupported;
@@ -2481,7 +2537,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 			}
 		}
 		if (pendOn(0)) { dispUnlock(); return kIOReturnBusy; }   // NMXAccel keeps one flip in flight
-		if (r->op == 3 && (!fUma || (fLayoutKnown && !fLayoutTile4)) && surfArmed() == homeGgtt() && surfLive() == homeGgtt()) { dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
+		if (r->op == 3 && (!fUma || (fLayoutKnown && !fLayoutTile4)) && surfArmed() == homeGgtt() && surfLive() == homeGgtt()) { if (fUma) traceFrame(xft::Home | xft::Immediate); dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
 		// Adaptive-Sync window (debug.intelxefb_vrr_window, IntelXeFBVrrWindow.h). In a Variable mode it stays the mode's
 		// [vmin, vmax] by default, as Linux never rewrites FLIPLINE/VMAX on a running VRR timing generator and ends every
 		// frame at the first decision line past vmin after the push; CoreDisplay's per-transaction window (vmin + minExt
@@ -2510,11 +2566,13 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		push((uint16_t)r->op);
 		evLog(kEvFlip, (uint16_t)r->op, target, rd(PIPEDSL(fPipe)) & 0xFFFFF);
 		if (fBlanked || !r->done) {
+			if (fUma) traceFrame(traceFlags | xft::Immediate);
 			r->immediate = 1;   // asleep: the plane is off and no picture is waited for
 		} else {
 			IOSimpleLockLock(fFlipLock);
 			fPend.on = true; fPend.aborted = false; fPend.ggtt = target; fPend.done = r->done; fPend.ctx = r->ctx; fPend.cookie = r->cookie;
 			fPend.t0 = mach_absolute_time();
+			fPend.traceFlags = traceFlags;
 			IOSimpleLockUnlock(fFlipLock);
 		}
 		if (fVrrOn) {
@@ -2738,6 +2796,7 @@ void IntelXeFramebuffer::vblFireVrr()
 	if (hw) {
 		const uint32_t stamp = rd(FRMTMSTMP(p));
 		evLog(kEvFrame, (uint16_t)(frame - fLastFrame), frame, rd(TRANS_VRR_VTOTAL_PREV(p)), stamp);
+		if (fUma && !fBlanked && !fSysSuspended) traceFrame(xft::Scan, frame, stamp);
 		fLastFrame = frame; fLastVblUs = stamp; fVrrFrames++;
 		fVblStats.frames.add(now);
 		vrrPace(stamp);
@@ -4342,6 +4401,7 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 		if (fPmGuardCall) thread_call_cancel(fPmGuardCall);   // a guard from the last resume must not act during this sleep
 		dispLock();
 		fSysSuspended = true;
+		traceFrame(0);
 		// checkGop on wake must find a linear firmware plane, never a DMA
 		// slot or the home descriptor that gpuResume is about to remap.
 		if (fUma) {
@@ -4434,6 +4494,7 @@ void IntelXeFramebuffer::resumeDisplay()
 	}
 	applyVrrLocked("resume");
 	if (fPanel.maximum && fPanel.active && !fBlanked) panelTransfer(false, fPanel.raw);
+	traceFrame(0);
 	fSysSuspended = false;
 	dispUnlock();
 	cursorPark(false);
@@ -4855,6 +4916,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fDispLock = IOLockAlloc();
 	fHpdImrLock = IOSimpleLockAlloc();
 	fFlipLock = IOSimpleLockAlloc();
+	if (fUma) { fTraceLock = IOSimpleLockAlloc(); traceFrame(0); }
 	nanoseconds_to_absolutetime(100000000ull, &fPend100ms);
 	if (fUma) panelInit();
 	if ((fUma && (!fDispLock || !fFlipLock)) || !IOFramebuffer::start(provider)) {
@@ -4873,6 +4935,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
 		OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
 		if (fDispLock) { IOLockFree(fDispLock); fDispLock = nullptr; }
+		if (fTraceLock) { IOSimpleLockFree(fTraceLock); fTraceLock = nullptr; }
 		if (fFlipLock) { IOSimpleLockFree(fFlipLock); fFlipLock = nullptr; }
 		if (fHpdImrLock) { IOSimpleLockFree(fHpdImrLock); fHpdImrLock = nullptr; }
 		return false;
@@ -4946,7 +5009,9 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stamp_late); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stamp); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stats_reset);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
-	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_pacing); sysctl_register_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_register_oid(&sysctl__debug_intelxefb_flip_first); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_register_oid(&sysctl__debug_intelxefb_dpms); sysctl_register_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_register_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_register_oid(&sysctl__debug_intelxefb_irq); sysctl_register_oid(&sysctl__debug_intelxefb_gpuscale); sysctl_register_oid(&sysctl__debug_intelxefb_scaler_late_detach);
+	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_pacing);
+	if (fTraceLock) { sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace); sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace_summary); }
+	sysctl_register_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_register_oid(&sysctl__debug_intelxefb_flip_first); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_register_oid(&sysctl__debug_intelxefb_dpms); sysctl_register_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_register_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_register_oid(&sysctl__debug_intelxefb_irq); sysctl_register_oid(&sysctl__debug_intelxefb_gpuscale); sysctl_register_oid(&sysctl__debug_intelxefb_scaler_late_detach);
 	sysctl_register_oid(&sysctl__debug_intelxefb_pm); sysctl_register_oid(&sysctl__debug_intelxefb_pminfo); sysctl_register_oid(&sysctl__debug_intelxefb_pm_guard);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_window);
 	sysctl_register_oid(&sysctl__debug_intelxefb_hpd); sysctl_register_oid(&sysctl__debug_intelxefb_hpdinfo);
@@ -5054,7 +5119,9 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stamp_late); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stamp); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stats_reset);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
-		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pacing); sysctl_unregister_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_unregister_oid(&sysctl__debug_intelxefb_flip_first); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpms); sysctl_unregister_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_unregister_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_irq); sysctl_unregister_oid(&sysctl__debug_intelxefb_gpuscale); sysctl_unregister_oid(&sysctl__debug_intelxefb_scaler_late_detach);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pacing);
+		if (fTraceLock) { sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace_summary); sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace); }
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_unregister_oid(&sysctl__debug_intelxefb_flip_first); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpms); sysctl_unregister_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_unregister_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_irq); sysctl_unregister_oid(&sysctl__debug_intelxefb_gpuscale); sysctl_unregister_oid(&sysctl__debug_intelxefb_scaler_late_detach);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_pm); sysctl_unregister_oid(&sysctl__debug_intelxefb_pminfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pm_guard);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_window);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_hpd); sysctl_unregister_oid(&sysctl__debug_intelxefb_hpdinfo);
@@ -5072,6 +5139,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	dispLock();
 	OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
 	dispUnlock();
+	if (fTraceLock) { IOSimpleLockFree(fTraceLock); fTraceLock = nullptr; }
 	if (fFlipLock) { IOSimpleLockFree(fFlipLock); fFlipLock = nullptr; }
 	if (fHpdImrLock) { IOSimpleLockFree(fHpdImrLock); fHpdImrLock = nullptr; }
 	if (fCurLock) { IOSimpleLockFree(fCurLock); fCurLock = nullptr; }

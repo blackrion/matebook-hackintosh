@@ -17,6 +17,19 @@
 
 namespace intelxepace {
 
+// A vblank may latch a new timestamp between MMIO reads. Retry once, never spin.
+template<class Stamp, class Now>
+static inline uint32_t phaseUs(Stamp stamp, Now now, uint64_t frameNs)
+{
+	if (!frameNs) return ~0u;
+	const uint32_t first = stamp();
+	uint32_t counter = now();
+	const uint32_t last = stamp();
+	if (first != last) counter = now();
+	const uint32_t elapsed = counter - last; // modulo 2^32 microseconds
+	return elapsed <= 2 * (frameNs / 1000) ? elapsed : ~0u;
+}
+
 // microsecond samples: count, sum, max
 struct Lat {
 	uint32_t n, max;

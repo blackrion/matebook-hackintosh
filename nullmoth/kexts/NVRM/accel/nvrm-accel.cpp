@@ -2573,20 +2573,21 @@ static bool nvSurfPendingNow(unsigned int id)
 }
 // As nvSurfWaitReady; when the surface is still pending at due (mach absolute time; 0 = never), onDue(ctx) runs once,
 // outside the lock, and the wait goes on (dispboost: a frame still on the GPU at the vblank it was due at).
+static void nmxWaitSource(bool present, uint64_t us, bool timeout);
 static bool nvSurfWaitReadyDue(unsigned int id, uint64_t due, void (*onDue)(void *), void *ctx)
 {
     IOLock *l = gSurfPendLock;
     if (!l || !id) return true;
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
-    bool waited = false, ready = true;
+    bool waited = false, ready = true, timeout = false;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) { ready = !nvInvalidLocked(id); break; }
         const uint64_t now = mach_absolute_time();
-        if (now >= deadline) { ready = false; break; }
+        if (now >= deadline) { timeout = true; ready = false; break; }
         if (due && now >= due) {
             due = 0;
             if (onDue) { IOLockUnlock(l); onDue(ctx); IOLockLock(l); }
@@ -2596,8 +2597,10 @@ static bool nvSurfWaitReadyDue(unsigned int id, uint64_t due, void (*onDue)(void
         IOLockSleepDeadline(l, gSurfPend, due && due < deadline ? due : deadline, THREAD_UNINT);
     }
     IOLockUnlock(l);
-    if (waited) {
+    if (waited || timeout) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+        if (gNmxUMA) nmxWaitSource(onDue != nullptr, ns / 1000, timeout);
+        if (!waited) return ready;
         if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
     }
@@ -2609,6 +2612,8 @@ static bool nvSurfReadbackBegin(unsigned int id)
 {
     IOLock *l = nvSurfLock();
     if (!l || !id) return false;
+    uint64_t start = 0;
+    bool timeout = false;
     uint64_t deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
     bool ok = false;
@@ -2620,10 +2625,17 @@ static bool nvSurfReadbackBegin(unsigned int id)
             ok = !nvInvalidLocked(id) && gSurfReadback.acquire(id);
             break;
         }
-        if (mach_absolute_time() >= deadline) break;
+        const uint64_t now = mach_absolute_time();
+        if (!start) start = now;
+        if (now >= deadline) { timeout = true; break; }
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
     IOLockUnlock(l);
+    if (gNmxUMA && start) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+        nmxWaitSource(false, ns / 1000, timeout);
+    }
     return ok;
 }
 static bool nvSurfReadbackEnd(unsigned int id)
@@ -4770,6 +4782,11 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
                 const bool accepted = !sid || nvSurfMark(sid, pending, this,
                     args->scalarInputCount >= 3 ? args->scalarInput[2] : 0, tagged ? &token : nullptr);
                 if (gSurfGpuOn && accepted) st = 0;
+                if (gNmxUMA && accepted && pending && sid) {
+                    NMXScanBind binding;
+                    if (nmxScanLookup(sid, &binding) && !binding.readback)
+                        (void)nmxIntelXeCall("intelxeDispSwapActivity", nullptr);
+                }
             }
         }
         args->scalarOutput[0] = st;
@@ -4926,19 +4943,64 @@ struct NMXIopAsync {
     bool awaitFlip; int flipKind;   // waiting for IntelXeFB's completion; 2 = flip to a slot, 3 = home after a copy
     bool finishPending;             // that completion came: the worker finishes the frame (never on IntelXeFB's VBL thread)
     uint64_t t0;
+    NmxFrame sample;
     uint64_t armAt, seenAt;         // debug.nmxaccel_present_us: the flip armed, and seen on the panel (0: not this frame)
 };
 static NMXIopAsync gNmxAs[kNvMaxFB];
 static IOLock *gNmxAsLock, *gNmxCopyMtx;
 // debug.nmxaccel_present_us (nmx_present_stats.h): each stage of a presented frame, in microseconds, since the last
-// write to it. Diagnostics only: the worker, the VBL thread and WindowServer's present update it without a lock.
+// Diagnostics protected by the leaf spinlock gWindowLock so multi-head updates,
+// cumulative snapshots, rolling-window snapshots and sysctl resets stay consistent.
+static IOSimpleLock *gWindowLock;
 static NmxStat gNmxSt[kNmxStCount];
 static uint64_t gNmxLastStartAbs;
+static NmxWindow gWindow;
+static void nmxWaitSource(bool present, uint64_t us, bool timeout)
+{
+    if (!gWindowLock) return;
+    IOSimpleLockLock(gWindowLock);
+    gWindow.wait(present, us, timeout);
+    IOSimpleLockUnlock(gWindowLock);
+}
 static void nmxStage(int st, uint64_t fromAbs, uint64_t toAbs)
 {
-    if (!fromAbs || toAbs < fromAbs || st < 0 || st >= kNmxStCount) return;
+    if (!gWindowLock || !fromAbs || toAbs < fromAbs || st < 0 || st >= kNmxStCount) return;
     uint64_t ns = 0; absolutetime_to_nanoseconds(toAbs - fromAbs, &ns);
+    IOSimpleLockLock(gWindowLock);
     nmxStatAdd(gNmxSt[st], ns / 1000);
+    IOSimpleLockUnlock(gWindowLock);
+}
+static void nmxStageGap(uint64_t now)
+{
+    if (!gWindowLock) return;
+    uint64_t prev = 0;
+    IOSimpleLockLock(gWindowLock);
+    prev = gNmxLastStartAbs;
+    gNmxLastStartAbs = now;
+    if (prev && now >= prev) {
+        uint64_t ns = 0; absolutetime_to_nanoseconds(now - prev, &ns);
+        nmxStatAdd(gNmxSt[kNmxStGap], ns / 1000);
+    }
+    IOSimpleLockUnlock(gWindowLock);
+}
+static void nmxFrameStage(NMXIopAsync *e, int st, uint64_t from, uint64_t to)
+{
+    nmxStage(st, from, to);
+    if (!gWindowLock) return;
+    if (from && to >= from) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(to - from, &ns);
+        uint32_t us = ns / 1000 > ~0u ? ~0u : (uint32_t)(ns / 1000);
+        if (st == kNmxStMark) { e->sample.mark = us; e->sample.marked = true; }
+        if (st == kNmxStFlip) { e->sample.flip = us; e->sample.flipped = true; }
+        if (st == kNmxStTotal) {
+            e->sample.total = us;
+            IOSimpleLockLock(gWindowLock);
+            gWindow.add(e->sample);
+            IOSimpleLockUnlock(gWindowLock);
+        }
+    }
+    if (st == kNmxStTotal) e->sample = {};
 }
 static uint64_t gNmx500ms;
 static bool nmxIopAsyncOn() { return gSurfGpuOn != 0; }
@@ -4985,7 +5047,7 @@ static IOSurface *nmxFinishTakeLocked(NMXIopAsync *e)
 static bool nmxFinish(NMXIopAsync *e, bool inWorker)
 {
     const uint64_t now = mach_absolute_time();
-    nmxStage(kNmxStTotal, e->t0, now);
+    nmxFrameStage(e, kNmxStTotal, e->t0, now);
     if (e->seenAt) { nmxStage(kNmxStFinish, e->seenAt, now); e->seenAt = 0; }
     IOLockLock(gNmxAsLock);
     IOSurface *q = nmxFinishTakeLocked(e);
@@ -5018,10 +5080,10 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
         // finished here, in the same hold of the lock that saw nothing queued (nmx_finish_route.h): the stages first,
         // since a present may take the worker (and e->t0) as soon as it is free
         e->awaitFlip = false;
-        nmxStage(kNmxStFlip, e->armAt, at);
+        nmxFrameStage(e, kNmxStFlip, e->armAt, at);
         const uint64_t now = mach_absolute_time();
         nmxStage(kNmxStFinish, at, now);
-        nmxStage(kNmxStTotal, e->t0, now);
+        nmxFrameStage(e, kNmxStTotal, e->t0, now);
         e->seenAt = 0;
         pipe = e->pipe;
         (void)nmxFinishTakeLocked(e);   // nothing queued: the worker is free
@@ -5030,7 +5092,7 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
     if (route == kNmxFinIgnore) return;   // completed by the lost-completion guard already
     if (route == kNmxFinWorker && status == 0) {   // on the panel: how long it took after the arm, and the worker's hop after it
         e->seenAt = at;
-        nmxStage(kNmxStFlip, e->armAt, e->seenAt);
+        nmxFrameStage(e, kNmxStFlip, e->armAt, e->seenAt);
     }
     if (status == 0 && kind == 2) {
         const SInt64 n = OSAddAtomic64(1, &gCntNmxFlips);
@@ -5116,6 +5178,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     // dispboost: a frame still on the GPU gets a due time (the first start of vblank after the worker took it); if it is
     // still running then, the wait reports the miss to IntelXe, which may raise the GT's minimum clock for a while
     uint64_t due = 0;
+    bool swapReported = false;
     {
         const uint64_t now = mach_absolute_time(), last = gNmxLastPresentAbs;
         gNmxLastPresentAbs = now;
@@ -5123,13 +5186,14 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
         if (last && now > last) absolutetime_to_nanoseconds(now - last, &gapNs);
         if (gNmxIdleBoostMs > 0 && last && gapNs >= (uint64_t)gNmxIdleBoostMs * 1000000ull) {
             OSAddAtomic64(1, &gCntNmxIdleBoost);
-            if (nmxIntelXeCall("intelxeDispBoostIdle", nullptr) != kIOReturnSuccess) OSAddAtomic64(1, &gCntNmxBoostFail);
+            swapReported = gNmxUMA && nmxIntelXeCall("intelxeDispSwapActivity", nullptr) == kIOReturnSuccess;
+            if (!swapReported && nmxIntelXeCall("intelxeDispBoostIdle", nullptr) != kIOReturnSuccess) OSAddAtomic64(1, &gCntNmxBoostFail);
         }
     }
     if (nvSurfPendingNow(sid)) due = nmxVblDueAbs(e);
     const uint64_t markAt = mach_absolute_time();
     const bool markReady = nvSurfWaitReadyDue(sid, due, nmxVblMissed, e);
-    nmxStage(kNmxStMark, markAt, mach_absolute_time());
+    nmxFrameStage(e, kNmxStMark, markAt, mach_absolute_time());
     if (!markReady) {
         const SInt64 n = OSAddAtomic64(1, &gCntNmxMarkLate);
         if (n < 8) ALOG("nmx: surface 0x%x not finished on the GPU after 100 ms -- keeping previous frame (%lld so far)", sid, (long long)n + 1);
@@ -5142,6 +5206,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     if (gNmxFlip && !noFlip) {
         NMXScanBind b;
         if (nmxScanLookup(sid, &b) && !b.readback && b.w == s->getWidth() && b.h == s->getHeight()) {
+            if (gNmxUMA && !swapReported) (void)nmxIntelXeCall("intelxeDispSwapActivity", nullptr);
             const uint64_t l2At = mach_absolute_time();
             const IOReturn l2 = gNmxUMA ? kIOReturnSuccess : nmxIntelXeCall("intelxeL2Flush", nullptr);
             nmxStage(kNmxStL2, l2At, mach_absolute_time());
@@ -5251,8 +5316,7 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     if (!e->call) e->call = thread_call_allocate(nmxIopAsyncRun, e);
     if (!e->call) return false;
     uint64_t now = mach_absolute_time();
-    nmxStage(kNmxStGap, gNmxLastStartAbs, now);
-    gNmxLastStartAbs = now;
+    nmxStageGap(now);
     bool lost = false;
     IOSurface *drop = nullptr;
     IOLockLock(gNmxAsLock);
@@ -5326,15 +5390,52 @@ SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_flip, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, nmxaccel_flip_sysctl, "I",
             "stage 3: 1 = frames with a scan-out buffer are flipped to (PLANE_SURF) instead of copied; needs nmxaccel_async=1 (default 0)");
 NVACCEL_CNT(nmxaccel_async_frames,   gCntNmxFrames,      "frames the present worker completed");
-static int nmxaccel_present_us_sysctl SYSCTL_HANDLER_ARGS
+static int nmxaccel_present_window_sysctl SYSCTL_HANDLER_ARGS
 {
-    if (req->newptr) {   // any write starts the samples over
-        bzero(gNmxSt, sizeof gNmxSt);
-        gNmxLastStartAbs = 0;
+    if (!gWindowLock) return ENXIO;
+    if (req->newptr) {
+        char value[2] = {};
+        if (!req->newlen || req->newlen > sizeof value) return EINVAL;
+        int err = SYSCTL_IN(req, value, req->newlen);
+        if (err) return err;
+        if (value[0] != '0' || value[1]) return EINVAL;
+        IOSimpleLockLock(gWindowLock);
+        gWindow.reset();
+        IOSimpleLockUnlock(gWindowLock);
         return 0;
     }
+    // Keep the 4 KiB scratch buffer off the kernel stack. Never sort under the producer lock.
+    static NmxWindow snapshot;
+    static unsigned reading;
+    if (__atomic_exchange_n(&reading, 1, __ATOMIC_ACQUIRE)) return EBUSY;
+    IOSimpleLockLock(gWindowLock);
+    snapshot = gWindow;
+    IOSimpleLockUnlock(gWindowLock);
+    char b[512];
+    snapshot.legacyFormat = !gNmxUMA;
+    int n = nmxWindowFormat(b, sizeof b, snapshot);
+    __atomic_store_n(&reading, 0, __ATOMIC_RELEASE);
+    return SYSCTL_OUT(req, b, (size_t)n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_present_window, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            nmxaccel_present_window_sysctl, "A", "Last 256 completed presents in us, write 0 to reset");
+
+static int nmxaccel_present_us_sysctl SYSCTL_HANDLER_ARGS
+{
+    if (!gWindowLock) return ENXIO;
+    if (req->newptr) {   // any write starts the samples over
+        IOSimpleLockLock(gWindowLock);
+        bzero(gNmxSt, sizeof gNmxSt);
+        gNmxLastStartAbs = 0;
+        IOSimpleLockUnlock(gWindowLock);
+        return 0;
+    }
+    NmxStat snap[kNmxStCount];
+    IOSimpleLockLock(gWindowLock);
+    bcopy(gNmxSt, snap, sizeof snap);
+    IOSimpleLockUnlock(gWindowLock);
     char b[640];
-    int n = nmxStatsFormat(b, sizeof b, gNmxSt);
+    int n = nmxStatsFormat(b, sizeof b, snap);
     if (n < 0) n = 0;
     return SYSCTL_OUT(req, b, (size_t)n + 1);
 }
@@ -5513,7 +5614,12 @@ static void nmxInstallSysctl()
     sysctl_register_oid(&sysctl__debug_nmxaccel_sv_hot_n);
     sysctl_register_oid(&sysctl__debug_nmxaccel_sv_cpu_waits); sysctl_register_oid(&sysctl__debug_nmxaccel_sv_cpu_wait_timeouts);
     sysctl_register_oid(&sysctl__debug_nmxaccel_async);          sysctl_register_oid(&sysctl__debug_nmxaccel_flip);
-    sysctl_register_oid(&sysctl__debug_nmxaccel_async_frames);   sysctl_register_oid(&sysctl__debug_nmxaccel_present_us);   sysctl_register_oid(&sysctl__debug_nmxaccel_async_queued); sysctl_register_oid(&sysctl__debug_nmxaccel_depth);
+    gWindowLock = IOSimpleLockAlloc();
+    if (gWindowLock) {
+        sysctl_register_oid(&sysctl__debug_nmxaccel_present_window);
+        sysctl_register_oid(&sysctl__debug_nmxaccel_present_us);
+    }
+    sysctl_register_oid(&sysctl__debug_nmxaccel_async_frames);   sysctl_register_oid(&sysctl__debug_nmxaccel_async_queued); sysctl_register_oid(&sysctl__debug_nmxaccel_depth);
     sysctl_register_oid(&sysctl__debug_nmxaccel_finish_direct);   sysctl_register_oid(&sysctl__debug_nmxaccel_finish_direct_frames);
     sysctl_register_oid(&sysctl__debug_nmxaccel_async_drop);     sysctl_register_oid(&sysctl__debug_nmxaccel_async_wait_us);
     sysctl_register_oid(&sysctl__debug_nmxaccel_async_lost);     sysctl_register_oid(&sysctl__debug_nmxaccel_marks);

@@ -1,8 +1,22 @@
 # Meteor Lake Xe-LPG on Tahoe
 
 Target 8086:7D55, Core Ultra 5 125H, Tahoe 26.7.3 (25G342), internal 2880×1920 OLED at 120 Hz.
-M0 covers source inspection, host tests and compilation. No live register values or panel behavior are
-assumed verified. M1–M4 are proposed work. Bare kernel paths below are relative to `kernel/IntelXe/`.
+## Implementation status
+
+The table supersedes the original planning language below. Bare kernel paths are relative to `kernel/IntelXe/`.
+See the [platform guide](../platforms/mtl/README.md) for the current validation procedure.
+
+| Stage | Code in tree | Still to verify on hardware |
+|---|---|---|
+| M0 | `xe_platform.cpp`, `xe_probe_ids.inc` | Stepping and firmware matrix |
+| M1a/b | `IntelXe.cpp`, `xe_core.cpp` queue and system memory paths | Reset under pressure, CPU/GPU coherency |
+| M2 | `mesa/intelxe.diff`, `nullmoth/plugin/nvmtl_vk.c` | ANV and Metal workload coverage |
+| M3 | `../IntelXeFB/IntelXeFB.cpp`, `IntelXeFBPacing.h` | Sustained IRQ pacing and panel resume |
+| M4 / Media GT1 | `IntelXe.cpp`, `xe_core.cpp` media engine paths | Codec coverage, power transitions and S0ix |
+| Wave E1 | `uapi/intelxe_surfvram_kabi.h`, `xe_core.cpp`, `nvmtl_vk.c` | Cross-process Tile4 reuse and CPU readback |
+| Wave E2-K2 | `../IntelXeFB/IntelXeFB.cpp`, `../IntelXeFB/IntelXeUma.h`, `nvrm-accel.cpp` | First-frame DPT latch, watermark and fault recovery under load |
+
+The following sections preserve the original design rationale and proposed acceptance criteria.
 
 ## Platform boundary
 

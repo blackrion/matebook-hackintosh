@@ -1,5 +1,9 @@
 # intel-gpu-macos-driver
 
+This tree supports two development tracks. The upstream discrete GPU baseline is **Arc B580/B570 (BMG-G21)**. The current bring-up target is **Meteor Lake Xe-LPG (8086:7D55)** on the Core Ultra 5 125H, with UMA and a 120 Hz internal eDP OLED.
+
+Start with the [Meteor Lake platform guide](docs/platforms/mtl/README.md) for implementation status and validation limits. The upstream B580 instructions below remain specific to the discrete platform.
+
 **English** · [Türkçe](README.tr.md)
 
 > [!NOTE]

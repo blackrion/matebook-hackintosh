@@ -1378,11 +1378,12 @@ int gMmioAddr;              // step 20 reads this BAR0 offset (read only)
 
 static uint32_t mhzOf(uint32_t raw) { return (raw * 50 + 1) / 3; }
 
-void IntelXe::slpcSet(uint32_t id, uint32_t value) {
+bool IntelXe::slpcSet(uint32_t id, uint32_t value) {
 	uint32_t set[4] = {0x3003, 6u << 8 | 2, id, value};   // SLPC_EVENT(PARAMETER_SET, 2)
-	ctSend(set, 4);
+	if (ctSend(set, 4) != 0) return false;
 	if (id == 6 || id == 7)   // catdiag: GLOBAL_MIN / GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ, and what asked for it
 		dgPut(gDgMisc, kDgSlpc, 0, gDgSlpcWhy.a, gDgSlpcWhy.b, gDgSlpcWhy.x, id, value, gDgSlpcWhy.cause);
+	return true;
 }
 
 // slpcboost (xe_slpcboost.h): the lease, the GT's limits as slpcParams last read them (MHz) and the timer. gDevLock.
@@ -1420,14 +1421,14 @@ static XeSlpcSnap slpcSnapshot() {
 	return x;
 }
 
-// pc_set_min_freq: IGNORE_EFFICIENT_FREQUENCY (min < RPe, or debug.intelxe.slpc_ignore_eff) before MIN. Returns the
-// ignore-efficient value sent.
-uint32_t IntelXe::slpcMinSet(uint32_t min, uint32_t rpe) {
-	const uint32_t ignoreEff = gSlpcIgnoreEff >= 0 ? (uint32_t)(gSlpcIgnoreEff != 0) : (uint32_t)(min < rpe);
-	slpcSet(28, ignoreEff);
-	slpcSet(6, min);
-	return ignoreEff;
+// pc_set_min_freq: IGNORE_EFFICIENT_FREQUENCY (min < RPe, or debug.intelxe.slpc_ignore_eff) before MIN.
+static uint32_t slpcIgnore(uint32_t min, uint32_t rpe) {
+	return gSlpcIgnoreEff >= 0 ? (uint32_t)(gSlpcIgnoreEff != 0) : (uint32_t)(min < rpe);
 }
+bool IntelXe::slpcMinSet(uint32_t min, uint32_t rpe) {
+	return slpcSet(28, slpcIgnore(min, rpe)) && slpcSet(6, min);
+}
+static void boostArm(uint64_t now);
 
 // The floor is the administrator's (slpc_min), raised to an active slpc_boost lease's (xeBoostEffectiveMin), so that a
 // GT reset during a lease keeps it.
@@ -1440,11 +1441,12 @@ void IntelXe::slpcParams() {
 	const XeSlpcBounds b = slpcBounds();
 	const uint32_t max = xeSlpcCeiling(b), min = xeBoostEffectiveMin(gBoost, b, nowNs());
 	gDgSlpcWhy = {kDgSlpcParams, 0, 0, 0};   // catdiag
-	slpcSet(7, max);
-	const uint32_t ignoreEff = slpcMinSet(min, rpe);
+	const bool maxOk = slpcSet(7, max);
+	const bool minOk = maxOk && slpcMinSet(min, rpe);
 	gDgSlpcWhy = {};
-	gBoost.sentMhz = min;
-	gBoost.sentMaxMhz = max;
+	gBoost.sentMhz = gBoost.sentMaxMhz = 0;
+	if (!xeSlpcCommitRange(gBoost, min, max, maxOk, minOk)) boostArm(nowNs());
+	const uint32_t ignoreEff = slpcIgnore(min, rpe);
 	slpcSet(26, (uint32_t)gSlpcStrategy);
 	if (gSlpcProfile >= 0) slpcSet(27, (uint32_t)gSlpcProfile);
 	slpcPublish();
@@ -1454,27 +1456,39 @@ void IntelXe::slpcParams() {
 
 // slpcboost: the GuC can take a new minimum (xe_guc_pc_set_min_freq_locked: -EAGAIN unless pc->freq_ready).
 static bool boostReady() {
-	return gDev && gDev->up && !gDev->suspended && !gSuspended && !gResetting && !gWedged && gSlpcUp && gBoost.sentMhz;
+	return gDev && gDev->up && !gDev->suspended && !gSuspended && !gResetting && !gWedged && gSlpcUp && (gBoost.sentMhz || gBoost.rangePending);
 }
 
 // Sends the minimum the lease asks for when it differs from what the GuC has, and arms the timer for the lease's end (or a
 // retry, when the GT could not take it now). gDevLock.
+static XeDispGate dispGate();
+static void consumeSwap();
 static void boostSync(uint64_t now) {
+	if (gBoost.disp.swap.untilNs && (!gSwapHold || dispGate() != kXeDispGateOk)) gBoost.disp.swap.clear();
 	const XeSlpcBounds b = slpcBounds();
-	if (const uint32_t m = xeBoostToSend(gBoost, b, now)) {
-		if (boostReady()) {
+	const uint32_t m = xeBoostToSend(gBoost, b, now), max = xeSlpcMaxToSend(gBoost, b);
+	if (m || max) {
+		if (boostReady() && !gFreqKeepManual) {
+			gDgSlpcWhy = {kDgSlpcKnob, 0, 0, 0};
+			const bool maxOk = !max || gDev->slpcSet(7, max);
 			// catdiag: the leases behind it (slpc_boost's, the display's plain one, dispadapt's step)
 			gDgSlpcWhy = {kDgSlpcBoost, (uint64_t)gBoost.askedMhz << 32 | gBoost.disp.mhz,
 				(uint64_t)gBoost.disp.a.mhz << 32 | gBoost.disp.a.step, gBoost.disp.a.cfg.nSteps};
-			gDev->slpcMinSet(m, gSlpcRpe);
+			const bool minOk = !m || (maxOk && gDev->slpcMinSet(m, gSlpcRpe));
 			gDgSlpcWhy = {};
-			gBoost.sentMhz = m;
-			gBoost.sends++;
+			if (xeSlpcCommitRange(gBoost, m, max, maxOk, minOk)) {
+				if (m) ++gBoost.sends;
+				if (max) ++gBoost.maxSends;
+			}
 		} else if (!gDev || !gDev->up || gWedged || !gSlpcUp) {
-			gBoost.sentMhz = 0;   // no GuC to restore: the next bring-up's slpcParams sends the floor (no retries)
+			gBoost.rangePending = false;
+			gBoost.sentMhz = gBoost.sentMaxMhz = 0;   // no GuC to restore: the next bring-up's slpcParams sends the floor (no retries)
 		}   // else a reset or a sleep in progress: again in kXeBoostRetryNs (pcStart or the sleep settles it)
 	}
-	const uint64_t next = xeBoostNextNs(gBoost, b, now);
+	boostArm(now);
+}
+static void boostArm(uint64_t now) {
+	const uint64_t next = gFreqKeepManual ? (gBoost.askedMhz ? gBoost.untilNs : 0) : xeBoostNextNs(gBoost, slpcBounds(), now);
 	if (next && gBoostCall) {
 		uint64_t interval, deadline;
 		nanoseconds_to_absolutetime(next > now ? next - now : 1000000ull, &interval);
@@ -1485,6 +1499,7 @@ static void boostSync(uint64_t now) {
 
 static void boostRun(thread_call_param_t, thread_call_param_t) {
 	IOLockLock(gDevLock);
+	consumeSwap();
 	const uint64_t now = nowNs();
 	xeBoostExpire(gBoost, now);
 	boostSync(now);
@@ -1527,15 +1542,6 @@ int xeSlpcKnobWrite(bool isMax, int mhz) {
 		gBoost.rangeWrites++;
 		const uint64_t now = nowNs();
 		xeBoostExpire(gBoost, now);
-		if (boostReady()) {
-			if (const uint32_t max = xeSlpcMaxToSend(gBoost, slpcBounds())) {
-				gDgSlpcWhy = {kDgSlpcKnob, 0, 0, 0};   // catdiag
-				gDev->slpcSet(7, max);   // SLPC_PARAM_GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ (pc_set_max_freq)
-				gDgSlpcWhy = {};
-				gBoost.sentMaxMhz = max;
-				gBoost.maxSends++;
-			}
-		}
 		boostSync(now);
 		say("SLPC %s = %d MHz (asked %d); GuC min %u max %u MHz\n", isMax ? "max" : "min", v, mhz, gBoost.sentMhz,
 			gBoost.sentMaxMhz);
@@ -1655,6 +1661,38 @@ static XeDispAdaptCfg dispAdaptCfg(const XeSlpcBounds &b, uint32_t rpe) {
 	return c;
 }
 
+int gSwapHold = 120, gSwapWake = 45, gSwapFloor, gSwapPeak;
+static uint64_t gSwapPending, gSwapDiscardThrough;
+bool xeDispSwapActivity() {
+	const uint64_t at = nowNs();
+	if (!xeSwapEnabled(dispMtl(), __atomic_load_n(&gSwapHold, __ATOMIC_ACQUIRE)) || !gDispCall) return false;
+	if (!__atomic_load_n(&gDispBoost, __ATOMIC_ACQUIRE)) return true;   // disabled: suppress legacy fallback too
+	uint64_t prev = __atomic_load_n(&gSwapPending, __ATOMIC_RELAXED);
+	while (prev < at) {
+		if (__atomic_compare_exchange_n(&gSwapPending, &prev, at, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+			thread_call_enter(gDispCall);
+			break;
+		}
+	}
+	return true;
+}
+
+// Under gDevLock, also before an old timer can expire a queued renewal.
+static void consumeSwap() {
+	if (!dispMtl()) return;
+	const uint64_t at = __atomic_exchange_n(&gSwapPending, 0ull, __ATOMIC_ACQ_REL);
+	static uint64_t last;
+	if (at <= gDispDiscardThrough || !xeSwapFresh(at, gSwapDiscardThrough, last)) return;
+	last = at;
+	const XeDispAdaptCfg c = dispAdaptCfg(slpcBounds(), gSlpcRpe);
+	const uint32_t top = c.steps[c.nSteps - 1];
+	uint32_t floor = gSlpcRpe ? (gSlpcRpe + top) / 150 * 50 : c.steps[0];
+	if (floor < gSlpcRpe) floor = gSlpcRpe;
+	if (gSwapFloor) floor = (uint32_t)gSwapFloor;
+	const uint32_t wake = gSwapPeak ? (uint32_t)gSwapPeak : c.nSteps > 2 ? c.steps[1] : (floor + top) / 2;
+	gBoost.disp.swap.activity(true, dispGate(), at, gSwapHold, gSwapWake, floor, wake);
+}
+
 static void dispRun(thread_call_param_t, thread_call_param_t) {
 	if (!gDevLock) return;
 	IOLockLock(gDevLock);
@@ -1662,7 +1700,8 @@ static void dispRun(thread_call_param_t, thread_call_param_t) {
 	uint64_t timestamps[32];
 	const uint32_t n = mtl ? gDispEvents.drain(timestamps) : __atomic_exchange_n(&gDispPending, 0u, __ATOMIC_ACQ_REL);
 	const uint32_t idle = __atomic_exchange_n(&gDispIdlePending, 0u, __ATOMIC_ACQ_REL);
-	if (!n && !idle) { IOLockUnlock(gDevLock); return; }
+	if (!n && !idle && (!mtl || !__atomic_load_n(&gSwapPending, __ATOMIC_ACQUIRE))) { IOLockUnlock(gDevLock); return; }
+	if (mtl) consumeSwap();
 	const uint64_t now = nowNs();
 	if (!mtl) xeBoostExpire(gBoost, now);
 	const XeDispGate g = dispGate();
@@ -1686,7 +1725,7 @@ static void dispRun(thread_call_param_t, thread_call_param_t) {
 		for (uint32_t i = 0; i < n; i++) xeDispMiss(gBoost.disp, now, (uint64_t)ms * 1000000ull, (uint32_t)misses, mhz, g);
 	}
 	if (misses <= 0 || !gDispBoostAdapt) xeDispAdaptOff(gBoost.disp, now);   // switched off since: its lease ends
-	if (idle) {   // idle exit: a lease at once, as one miss with a streak of one
+	if (idle && !xeSwapEnabled(mtl, gSwapHold)) {   // legacy idle exit only
 		if (mtl) xeDispForgetMtl(gBoost.disp.a);
 		const int ims = gDispBoostIdleMs < 10 ? 10 : gDispBoostIdleMs > 1000 ? 1000 : gDispBoostIdleMs;
 		xeDispMiss(gBoost.disp, now, (uint64_t)ims * 1000000ull, 1, mhz, g);
@@ -1706,11 +1745,44 @@ void xeDispBoostMiss() {
 // "intelxeDispBoostIdle" (any thread, never blocks): the first frame after a quiet display.
 void xeDispBoostIdle() {
 	__atomic_add_fetch(&gDispIdleCalls, 1ull, __ATOMIC_RELAXED);
+	// Timestamp old accelerators' idle notifications at receipt, just like a swap.
+	if (dispMtl() && xeDispSwapActivity()) return;
 	__atomic_store_n(&gDispIdlePending, 1u, __ATOMIC_RELEASE);
 	if (gDispCall) thread_call_enter(gDispCall);
 }
 
-// debug.intelxe.disp_boost written (root): 0 ends a running lease at once (the GuC gets the floor back), 1 switches it on.
+// gDevLock serializes policy transitions with both timer and display consumers.
+static void discardDisplay(uint64_t now, bool swapOnly) {
+	// Lock-free producers may publish after the exchange. Reject their old timestamps too.
+	if (dispMtl()) {
+		gSwapDiscardThrough = now;
+		__atomic_exchange_n(&gSwapPending, 0ull, __ATOMIC_ACQ_REL);
+		if (!swapOnly) gDispDiscardThrough = now;
+	}
+	__atomic_exchange_n(&gDispIdlePending, 0u, __ATOMIC_ACQ_REL);
+	if (swapOnly) gBoost.disp.swap.stop();
+	else {
+		__atomic_exchange_n(&gDispPending, 0u, __ATOMIC_ACQ_REL);
+		xeDispSwitchOff(gBoost.disp, now);
+	}
+}
+
+int xeDispPolicyWrite(int *knob, int value) {
+	if (!gDevLock) return ENODEV;
+	IOLockLock(gDevLock);
+	const bool swapOnly = knob == &gSwapHold;
+	const int old = *knob;
+	__atomic_store_n(knob, value, __ATOMIC_RELEASE);
+	const uint64_t now = nowNs();
+	xeBoostExpire(gBoost, now);
+	if (xeDispPolicyBoundary(swapOnly, knob == &gFreqKeepManual, old, value))
+		discardDisplay(now, swapOnly);
+	boostSync(now);
+	slpcPublish();
+	IOLockUnlock(gDevLock);
+	return 0;
+}
+
 int xeDispBoostSet(int on) {
 	if (on != 0 && on != 1) return EINVAL;
 	if (!gDevLock) {
@@ -1718,12 +1790,12 @@ int xeDispBoostSet(int on) {
 		return 0;
 	}
 	IOLockLock(gDevLock);
-	gDispBoost = on;
-	if (!on) {
+	const bool changed = gDispBoost != on;
+	__atomic_store_n(&gDispBoost, on, __ATOMIC_RELEASE);
+	if (!on || changed) {
 		const uint64_t now = nowNs();
 		xeBoostExpire(gBoost, now);
-		if (dispMtl()) gDispDiscardThrough = now;
-		xeDispSwitchOff(gBoost.disp, now);
+		discardDisplay(now, false);
 		boostSync(now);
 	}
 	slpcPublish();
@@ -1766,7 +1838,12 @@ int xeDispBoostStats(char *out, size_t len) {
 		(unsigned long long)__atomic_load_n(&gDispEvents.dropped, __ATOMIC_RELAXED));
 	if (n < 0 || (size_t)n >= len) return n;
 	const int m = dispAdaptStats(out + n, len - (size_t)n, x, now);   // the same line: the adaptive trigger's pairs
-	return m < 0 ? n : n + m;
+	if (m < 0 || (size_t)m >= len - (size_t)n || !dispMtl()) return m < 0 ? n : n + m;
+	int pos = n + m;
+	if (pos && out[pos - 1] == '\n') --pos;
+	const XeMtlSwapLease &w = d.swap;
+	return pos + snprintf(out + pos, len - (size_t)pos, " swap_hold_ms %d swap_wake_ms %d swap_active %d swap_mhz %u swap_starts %llu swap_renewals %llu swap_expiries %llu swap_knob_ends %llu\n",
+		gSwapHold, gSwapWake, now < w.untilNs, w.mhz(x.bounds, now), w.starts, w.renewals, w.expiries, w.knobEnds);
 }
 
 // The adaptive trigger's part (dispadapt): knobs, the floors, the running lease, the decisions, time at each step.

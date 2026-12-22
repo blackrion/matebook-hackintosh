@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-temp=$(mktemp -d)
+temp=$(mktemp -d "${TMPDIR:-/tmp}/xe-mtl.XXXXXX")
 trap 'rm -rf "$temp"' EXIT
 source_cli=$(cd "$(dirname "$0")" && pwd)/xe-mtl.sh
 sed -n "/<<'GUARD'$/,/^GUARD$/p" "$(dirname "$source_cli")/../../release/install.sh" | sed '1d;$d' > "$temp/expected-guard"
@@ -9,6 +9,28 @@ mkdir -p tools/{mtl,report} bin root efi/EFI/OC/Kexts artifacts/{tests,kexts,GPU
 cp "$source_cli" tools/mtl/
 cli=$PWD/tools/mtl/xe-mtl.sh
 export XE_MTL_BUNDLE_DIR=$PWD/artifacts PATH="$PWD/bin:$PATH"
+(
+    mkdir status-bin
+    export PATH="$PWD/status-bin:$PATH" XE_MTL_BUNDLE_DIR="$PWD/missing"
+    printf '%s\n' '#!/bin/bash' 'echo com.example.IntelXeFB "(1)" 11111111-1111-1111-1111-111111111111' > status-bin/kmutil
+    printf '%s\n' '#!/bin/bash' 'echo UUID: 22222222-2222-2222-2222-222222222222 "(x86_64)"' > status-bin/dwarfdump
+    printf '%s\n' '#!/bin/bash' 'echo "\"IntelXeFBTile4Scanout\" = No"' > status-bin/ioreg
+    printf '%s\n' '#!/bin/bash' '[[ $1 != *=* && $1 != debug.nmxaccel_present_window ]] || exit 1' 'echo "$1: fixture"' > status-bin/sysctl
+    chmod +x status-bin/*
+    bash "$cli" status --root root > status.txt
+    grep -q '^IntelXeFB .*WARNING DRIFT' status.txt
+    grep -q '^IntelXe loaded=unavailable .*UNKNOWN' status.txt
+    grep -q 'IntelXeFBTile4Scanout.*No' status.txt
+    grep -q 'debug.nmxaccel_present_window unavailable' status.txt
+    grep -q 'debug.intelxe.surfvram_stats: fixture' status.txt
+    grep -q 'debug.nmxaccel_vbl_nophase: fixture' status.txt
+    printf '%s\n' '#!/bin/bash' '[[ $1 != -n ]] || exit 1' > status-bin/sysctl
+    bash "$cli" status --root root > old.txt
+    grep -q 'FrameTrace unavailable' old.txt
+    printf '%s\n' '#!/bin/bash' '[[ $1 == -n && $2 == debug.intelxefb_frame_trace_summary ]] || exit 1' 'echo "r_scan_permille=1000 r_flip_permille=0"' > status-bin/sysctl
+    bash "$cli" status --root root > trace.txt
+    grep -q 'R_scan / R_flip .*r_scan_permille=1000 r_flip_permille=0' trace.txt
+)
 oc=efi/EFI/OC
 mkdir "$oc/Kexts/UEFIGraphicsFB.kext"
 config=$oc/config.plist

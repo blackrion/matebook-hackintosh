@@ -238,7 +238,50 @@ struct XeDispAdapt {
 	uint64_t stepTimeNs[kXeDispMaxSteps];   // time at each step, the running one's part not included
 };
 
+static inline bool xeSwapEnabled(bool mtl, int hold) { return mtl && hold > 0; }
+static inline bool xeDispPolicyBoundary(bool swapOnly, bool manual, int old, int value) {
+	if (swapOnly) return !old || !value;
+	return manual ? (old || value) : (old == 1 || value == 1);
+}
+static inline bool xeSwapFresh(uint64_t at, uint64_t discarded, uint64_t last) {
+	return at > discarded && at > last;
+}
+
+struct XeMtlSwapLease {
+	uint64_t knobEnds;
+	void stop() { if (clear()) ++knobEnds; }
+	uint64_t untilNs, wakeUntilNs, starts, renewals, expiries;
+	uint32_t floorMhz, wakeMhz;
+	bool clear() {
+		const bool active = untilNs != 0;
+		untilNs = wakeUntilNs = 0;
+		floorMhz = wakeMhz = 0;
+		return active;
+	}
+	bool expire(uint64_t now) {
+		if (untilNs && now >= untilNs) { ++expiries; return clear(); }
+		if (wakeUntilNs && now >= wakeUntilNs) { wakeUntilNs = 0; return true; }
+		return false;
+	}
+	void activity(bool mtl, XeDispGate gate, uint64_t at, int hold, int wake, uint32_t floor, uint32_t peak) {
+		if (!mtl) return;
+		if (gate != kXeDispGateOk || hold <= 0) { clear(); return; }
+		expire(at);
+		if (!untilNs) {
+			++starts;
+			wakeUntilNs = wake > 0 ? at + (uint64_t)(wake > 500 ? 500 : wake) * 1000000ull : 0;
+		} else ++renewals;
+		untilNs = at + (uint64_t)(hold > 1000 ? 1000 : hold) * 1000000ull;
+		floorMhz = floor;
+		wakeMhz = peak > floor ? peak : floor;
+	}
+	uint32_t mhz(const XeSlpcBounds &b, uint64_t now) const {
+		return now < untilNs ? xeBoostClamp(now < wakeUntilNs ? wakeMhz : floorMhz, b) : 0;
+	}
+};
+
 struct XeDispLease {
+	XeMtlSwapLease swap;
 	uint32_t mhz;          // the floor asked while the lease runs (0 = no lease; kXeDispCeiling = the ceiling)
 	uint64_t untilNs;      // when it ends unless a miss renews it
 	uint64_t startNs;      // when it began (the time boosted is counted when it ends)
@@ -258,6 +301,7 @@ struct XeSlpcBoost {
 	uint32_t askedMhz;     // the active lease's request as written (0 = no lease); clamped where it is used
 	uint64_t untilNs;      // when it ends
 	uint32_t sentMhz;      // the minimum the GuC was last given (slpcParams or the lease); 0 = unknown, nothing to restore
+	bool rangePending;   // a partial H2G sequence requires replay even if the requested range changes back
 	uint32_t sentMaxMhz;   // the maximum the GuC was last given (slpcParams or a slpc_max write); 0 = unknown
 	uint64_t windowNs;     // the rate limit's current window
 	uint32_t windowWrites;
@@ -298,6 +342,8 @@ static inline uint32_t xeBoostEffectiveMin(const XeSlpcBoost &s, const XeSlpcBou
 		adapt = xeDispAdaptFloor(s.disp.a, b, now);
 	uint32_t m = lease > user ? lease : user;
 	if (disp > m) m = disp;
+	const uint32_t swap = s.disp.swap.mhz(b, now);
+	if (swap > m) m = swap;
 	return adapt > m ? adapt : m;
 }
 
@@ -617,6 +663,7 @@ static inline bool xeDispAdaptTick(XeDispAdapt &a, uint64_t now) {
 // lease stepped down.
 static inline bool xeBoostExpire(XeSlpcBoost &s, uint64_t now) {
 	bool ended = xeDispAdaptTick(s.disp.a, now);
+	if (s.disp.swap.expire(now)) ended = true;
 	if (s.disp.mhz && now >= s.disp.untilNs) {
 		xeDispEnd(s.disp, now);
 		s.disp.expiries++;
@@ -641,6 +688,7 @@ static inline void xeDispForgetMtl(XeDispAdapt &a) {
 // System sleep: the leases end, and the GuC forgets what it was given (the resume's slpcParams sends the administrator's
 // floor and sets sentMhz again). now: for the display lease's time boosted (0: counted to its end).
 static inline void xeBoostSleep(XeSlpcBoost &s, uint64_t now = 0) {
+	s.disp.swap.clear();
 	if (s.askedMhz) s.sleepEnds++;
 	s.askedMhz = 0;
 	s.untilNs = 0;
@@ -652,6 +700,7 @@ static inline void xeBoostSleep(XeSlpcBoost &s, uint64_t now = 0) {
 	a.endNs = 0;   // after the wake a new lease is a fresh one
 	s.sentMhz = 0;
 	s.sentMaxMhz = 0;
+	s.rangePending = false;
 }
 
 // A missed vblank at now (dispboost). leaseNs: the lease length (debug.intelxe.disp_boost_ms); misses: the streak that
@@ -701,7 +750,8 @@ static inline XeDispVerdict xeDispMiss(XeDispLease &d, uint64_t now, uint64_t le
 // debug.intelxe.disp_boost written 0: the leases end now. True when one ran.
 static inline bool xeDispSwitchOff(XeDispLease &d, uint64_t now) {
 	d.streak = 0;
-	bool any = false;
+	bool any = d.swap.untilNs != 0;
+	d.swap.stop();
 	if (d.a.mhz && xeDispAdaptStop(d.a, now)) {
 		d.a.knobEnds++;
 		d.a.endNs = 0;
@@ -876,16 +926,30 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 // What to send now: the effective minimum when it differs from what the GuC has (0: nothing). Nothing while sentMhz is
 // unknown (before SLPC started, during sleep): slpcParams sends the whole set then.
 static inline uint32_t xeBoostToSend(const XeSlpcBoost &s, const XeSlpcBounds &b, uint64_t now) {
-	if (!s.sentMhz) return 0;
+	if (!s.sentMhz && !s.rangePending) return 0;
 	const uint32_t want = xeBoostEffectiveMin(s, b, now);
-	return want != s.sentMhz ? want : 0;
+	return s.rangePending || want != s.sentMhz ? want : 0;
+}
+
+static inline bool xeSlpcCommitRange(XeSlpcBoost &s, uint32_t min, uint32_t max, bool maxOk, bool minOk) {
+	s.rangePending = !maxOk || !minOk;
+	if (s.rangePending) return false;
+	if (min) s.sentMhz = min;
+	if (max) s.sentMaxMhz = max;
+	return true;
 }
 
 // When the timer should run next (0 = not needed): the end of the lease that ends first, or soon when a send is still
 // owed.
 static inline uint64_t xeBoostNextNs(const XeSlpcBoost &s, const XeSlpcBounds &b, uint64_t now) {
-	if (xeBoostToSend(s, b, now)) return now + kXeBoostRetryNs;
+	const XeMtlSwapLease &w = s.disp.swap;
 	uint64_t next = s.askedMhz ? s.untilNs : 0;
+	if (xeBoostToSend(s, b, now) || (s.sentMaxMhz && s.sentMaxMhz != xeSlpcCeiling(b))) {
+		if (!w.untilNs) return now + kXeBoostRetryNs;
+		if (!next || next > now + kXeBoostRetryNs) next = now + kXeBoostRetryNs;
+	}
+	if (w.untilNs && (!next || w.untilNs < next)) next = w.untilNs;
+	if (w.wakeUntilNs > now && w.wakeUntilNs < next) next = w.wakeUntilNs;
 	if (s.disp.mhz && (!next || s.disp.untilNs < next)) next = s.disp.untilNs;
 	const XeDispAdapt &a = s.disp.a;
 	if (a.mhz) {   // the step-down above the lowest step or the end at it, and the epoch's verdict
@@ -912,6 +976,7 @@ static inline bool xeSlpcKnobValue(int mhz, uint32_t rpn, uint32_t rp0, int *out
 
 // The ceiling to send after a knob write (0: the GuC has it already, or what it has is not known).
 static inline uint32_t xeSlpcMaxToSend(const XeSlpcBoost &s, const XeSlpcBounds &b) {
+	if (s.rangePending) return xeSlpcCeiling(b);
 	if (!s.sentMaxMhz) return 0;
 	const uint32_t want = xeSlpcCeiling(b);
 	return want != s.sentMaxMhz ? want : 0;

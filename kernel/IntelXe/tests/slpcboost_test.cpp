@@ -33,7 +33,66 @@ static uint32_t sync(XeSlpcBoost &b, const XeSlpcBounds &bd, uint64_t now, bool 
 	return 0;
 }
 
+#include <assert.h>
 int main() {
+	{
+		XeSlpcBoost s = {};
+		const XeSlpcBounds b = {100, 2200, 900, 1400};
+		s.sentMhz = 100;
+		s.sentMaxMhz = 2200;
+		assert(!xeSlpcCommitRange(s, 900, 1400, false, false));
+		assert(!xeSlpcCommitRange(s, 900, 1400, true, false));
+		assert(s.sentMhz == 100 && s.sentMaxMhz == 2200);
+		assert(xeBoostNextNs(s, b, 1) == 100000001);
+		assert(xeBoostToSend(s, b, 100000001) == 900 && xeSlpcMaxToSend(s, b) == 1400);
+		assert(xeSlpcCommitRange(s, 900, 1400, true, true));
+		assert(!xeBoostNextNs(s, b, 100000001));
+		assert(!xeSlpcCommitRange(s, 0, 1600, false, true));
+		assert(s.sentMaxMhz == 1400 && xeBoostNextNs(s, b, 2) == 100000002);
+		assert(xeSlpcMaxToSend(s, b) == 1400);   // changed back after partial send
+	}
+	{
+		const XeSlpcBounds b = {100, 2200, 100, 2200};
+		XeSlpcBoost s = {};
+		const uint64_t t = 300000000ull;
+		for (int idle = 0; idle <= 1; ++idle) {
+			if (!idle || xeSwapEnabled(true, 120)) s.disp.swap.activity(true, kXeDispGateOk, t, 120, 45, 900, 1600);
+			else xeDispMiss(s.disp, t, 400000000ull, 1, 0, kXeDispGateOk);
+		}
+		assert(!xeSwapEnabled(false, 120) && !xeSwapEnabled(true, 0));
+		assert(xeBoostEffectiveMin(s, b, t) == 1600);
+		assert(xeBoostEffectiveMin(s, b, t + 45000000) == 900);
+		assert(xeBoostEffectiveMin(s, b, t + 120000000) == 100);
+		for (int mode = 0; mode < 3; ++mode) {
+			const bool hold = mode == 2, manual = mode == 0;
+			const int on = hold ? 120 : 0, off = hold ? 0 : manual ? 2 : 1;
+			assert(xeDispPolicyBoundary(hold, manual, on, off));
+			s.disp.swap.activity(true, kXeDispGateOk, t, 120, 45, 900, 1600);
+			if (hold) s.disp.swap.stop();
+			else assert(xeDispSwitchOff(s.disp, t + 1));
+			assert(!s.disp.swap.untilNs && s.disp.swap.knobEnds == (uint64_t)mode + 1);
+			assert(xeDispPolicyBoundary(hold, manual, off, on));
+			assert(!xeSwapFresh(t, t + 2, 0) && !xeSwapFresh(t + 2, t + 2, 0));
+			assert(xeSwapFresh(t + 3, t + 2, t));
+		}
+	}
+	{
+		XeSlpcBoost s = {};
+		const XeSlpcBounds b = {100, 2200, 100, 1400};
+		auto &w = s.disp.swap;
+		w.activity(false, kXeDispGateOk, 1, 120, 45, 900, 1800);
+		assert(!w.starts && !w.untilNs && !xeBoostNextNs(s,b,1));
+		w.activity(true, kXeDispGateOk, 1, 120, 45, 900, 1800);
+		s.sentMhz = xeBoostEffectiveMin(s,b,1);
+		assert(s.sentMhz == 1400 && xeBoostNextNs(s,b,1) == 45000001);
+		assert(xeBoostExpire(s,45000001) && xeBoostToSend(s,b,45000001) == 900);
+		s.sentMhz = 900;
+		assert(xeBoostNextNs(s,b,45000001) == 120000001);
+		w.activity(true, kXeDispGateOk, 110000001, 120, 45, 900, 1800);
+		assert(!xeBoostExpire(s,120000001) && !xeBoostToSend(s,b,120000001));
+		assert(xeBoostExpire(s,230000001) && xeBoostToSend(s,b,230000001) == b.rpn);
+		assert(w.expiries == 1 && w.starts == 1 && w.renewals == 1);
+	}
 	// the B580: RPn 400, RP0 2850; slpcParams' defaults
 	const XeSlpcBounds def = {400, 2850, 1200, 0};
 

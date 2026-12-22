@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# clangd compile_commands.json capture wrapper: see ../capture.py
+exec /usr/bin/python3 "$(dirname "$0")/../capture.py" xcrun "$@"
