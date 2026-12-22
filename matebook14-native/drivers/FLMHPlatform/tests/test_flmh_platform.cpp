@@ -1,0 +1,193 @@
+#include "cpu_guard.h"
+#include "sched_policy.h"
+#include <stdio.h>
+#include "hwp_math.h"
+#include "smc_math.h"
+static int fails;
+static void eq(const char *what, uint64_t got, uint64_t want) {
+    if (got != want) { printf("FAIL %s: got 0x%llx want 0x%llx\n", what, (unsigned long long)got, (unsigned long long)want); fails++; }
+}
+static uint64_t req(uint32_t min, uint32_t max, uint32_t des, uint32_t epp) {
+    return (uint64_t)min | ((uint64_t)max << 8) | ((uint64_t)des << 16) | ((uint64_t)epp << 24);
+}
+int main(void) {
+    eq("idle stock", flmh_idle_valid(0x60,0x40,0x10,0,0,1),1);
+    eq("idle unknown", flmh_idle_valid(0x60,0x40,0x11,0,0,1),0);
+    eq("idle mixed", flmh_idle_valid(0x60,0x40,0x10,1,0,1),0);
+    eq("Meteor Lake", flmh_model(0xA06A4),1);
+    eq("other model", flmh_model(0x90672),0);
+    eq("age", flmh_age_ms(8000001, 1), 8);
+    eq("clock regression", flmh_age_ms(1, 2), UINT64_MAX);
+    eq("empty", evaluate(0,0,1,0).valid, false);
+    eq("overflow", evaluate(1,2,1,0).valid, false);
+    eq("UI", evaluate(100,90,100,0).remove_hctput, true);
+    eq("background", evaluate(100,100,100,50).remove_hctput, true);
+    eq("balanced", evaluate(100,100,100,1).remove_hctput, false);
+    // P-core (highest 56): XCPM asks max 45, desired 45 -> 56/56; desired 30 -> 37 (30*56/45 = 37.3)
+    eq("pcore full", flmh_hwp_rescale(req(4, 45, 45, 0x80), 56, -1), req(4, 56, 56, 0x80));
+    eq("pcore mid", flmh_hwp_rescale(req(4, 45, 30, 0x80), 56, -1), req(4, 56, 37, 0x80));
+    eq("pcore desired 0 (autonomous)", flmh_hwp_rescale(req(4, 45, 0, 0x80), 56, -1), req(4, 56, 0, 0x80));
+    // E-core (highest 36 < 45): untouched; EPP still applied when asked
+    eq("ecore untouched", flmh_hwp_rescale(req(4, 45, 45, 0x80), 36, -1), req(4, 45, 45, 0x80));
+    eq("ecore epp", flmh_hwp_rescale(req(4, 45, 45, 0x80), 36, 64), req(4, 45, 45, 64));
+    eq("pcore + epp 0", flmh_hwp_rescale(req(4, 45, 45, 0x80), 56, 0), req(4, 56, 56, 0));
+    // package control and bogus capability values are left alone
+    eq("pkg control", flmh_hwp_rescale(req(4, 45, 45, 0x80) | FLMH_HWP_PKG_CONTROL, 56, 0), req(4, 45, 45, 0x80) | FLMH_HWP_PKG_CONTROL);
+    eq("highest 0xff", flmh_hwp_rescale(req(4, 45, 45, 0x80), 0xff, -1), req(4, 45, 45, 0x80));
+    eq("max 0", flmh_hwp_rescale(req(4, 0, 10, 0x80), 56, -1), req(4, 0, 10, 0x80));
+    eq("epp out of range", flmh_hwp_rescale(req(4, 45, 45, 0x80), 36, 300), req(4, 45, 45, 0x80));
+    // upper bits (activity window, bits 32..41/43) survive
+    const uint64_t hi = 0x3FFULL << 32;
+    eq("upper bits kept", flmh_hwp_rescale(req(4, 45, 45, 0x80) | hi, 56, -1), req(4, 56, 56, 0x80) | hi);
+    // package control, the FLMH case: per-core req 0x3000040080062d04 (EPP/desired valid), pkg 0x80192d04 (max 45 des 25)
+    const uint64_t creq = 0x3000040080062d04ULL, cpkg = 0x80192d04ULL;
+    // P-core highest 57: max 57 + valid, desired 6 (valid, per-core) -> 8 (6*57/45 = 7.6)
+    eq("pkg pcore", flmh_hwp_rescale_any(creq, cpkg, 57, -1),
+       (creq & ~0xFFFF00ULL) | (57ULL << 8) | (8ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // desired not valid per-core: taken from the package (25 -> 32) and marked valid
+    const uint64_t creq2 = 0x40080192d04ULL;   // bit 42, no valid bits
+    eq("pkg pcore des from pkg", flmh_hwp_rescale_any(creq2, cpkg, 57, -1),
+       (creq2 & ~0xFFFF00ULL) | (57ULL << 8) | (32ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // E-core highest 36 under package control: untouched
+    eq("pkg ecore", flmh_hwp_rescale_any(creq, cpkg, 36, -1), creq);
+    // EPP override under package control sets the EPP valid bit
+    eq("pkg ecore epp", flmh_hwp_rescale_any(creq2, cpkg, 36, 64), (creq2 & ~0xFF000000ULL) | (64ULL << 24) | FLMH_HWP_VALID_EPP);
+    // not package-controlled: same as flmh_hwp_rescale
+    eq("any = plain", flmh_hwp_rescale_any(req(4, 45, 45, 0x80), cpkg, 56, -1), req(4, 56, 56, 0x80));
+
+    // package thermal readout: TjMax=110C (0x6E << 16), delta=38C -> 72C
+    const uint64_t tj110 = 110ULL << 16;
+    eq("tjmax 110", (uint64_t)flmh_pkg_tjmax_c(tj110), 110);
+    eq("pkg temp 72C", (uint64_t)flmh_pkg_temp_c(tj110, 38ULL << 16), 72);
+    eq("tjmax invalid", (uint64_t)(flmh_pkg_tjmax_c(0) < 0), 1);
+    eq("pkg temp invalid", (uint64_t)(flmh_pkg_temp_c(0, 10ULL << 16) < 0), 1);
+
+    // RAPL MSR 0x610 decode/encode: unit=1/8W (shift=3), PL1=45W (360=0x168), PL2=64W (512=0x200), tau+clamp preserved
+    const uint64_t unit8 = 0x000A0E03ULL;
+    const uint64_t rapl45 = (512ULL << 32) | (1ULL << 47) | (0x54ULL << 17) | (1ULL << 16) | FLMH_RAPL_PL1_ENABLE | (45ULL << 3);
+    eq("rapl pl1 45W", flmh_rapl_pl1_watts(unit8, rapl45), 45);
+    eq("rapl pl2 64W", flmh_rapl_pl2_watts(unit8, rapl45), 64);
+    const uint64_t rapl55 = flmh_rapl_set_pl1(unit8, rapl45, 55, 15, 65);
+    eq("rapl set 55W pl1", flmh_rapl_pl1_watts(unit8, rapl55), 55);
+    eq("rapl set 55W pl2 kept", flmh_rapl_pl2_watts(unit8, rapl55), 64);
+    eq("rapl set 55W upper+window kept", rapl55 & ~FLMH_RAPL_PL1_MASK, rapl45 & ~FLMH_RAPL_PL1_MASK);
+    eq("rapl clamp high 90->65W", flmh_rapl_pl1_watts(unit8, flmh_rapl_set_pl1(unit8, rapl45, 90, 15, 65)), 65);
+    eq("rapl clamp low 5->15W", flmh_rapl_pl1_watts(unit8, flmh_rapl_set_pl1(unit8, rapl45, 5, 15, 65)), 15);
+    const uint64_t rapl_locked = rapl45 | FLMH_RAPL_LOCK_BIT;
+    eq("rapl lock refused", flmh_rapl_set_pl1(unit8, rapl_locked, 55, 15, 65), rapl_locked);
+    // restore PL1 RMW: keeps runtime PL2 (80W), PL1 clamp, and time windows while restoring BIOS PL1 (45W) + enable bit
+    const uint64_t rapl_rt = (640ULL << 32) | (1ULL << 47) | (0x62ULL << 17) | (0ULL << 16) | FLMH_RAPL_PL1_ENABLE | (55ULL << 3);
+    const uint64_t rapl_restored = flmh_rapl_restore_pl1(rapl_rt, rapl45);
+    eq("rapl restore pl1 45W", flmh_rapl_pl1_watts(unit8, rapl_restored), 45);
+    eq("rapl restore keeps rt pl2 80W", flmh_rapl_pl2_watts(unit8, rapl_restored), 80);
+    eq("rapl restore keeps upper+clamp+tau", rapl_restored & ~FLMH_RAPL_PL1_FIELD_MASK, rapl_rt & ~FLMH_RAPL_PL1_FIELD_MASK);
+    eq("rapl restore bios disabled", flmh_rapl_restore_pl1(rapl_rt, rapl45 & ~FLMH_RAPL_PL1_ENABLE) & FLMH_RAPL_PL1_ENABLE, 0);
+    eq("rapl restore lock refused", flmh_rapl_restore_pl1(rapl_rt | FLMH_RAPL_LOCK_BIT, rapl45), rapl_rt | FLMH_RAPL_LOCK_BIT);
+    eq("rapl restore zero bios noop", flmh_rapl_restore_pl1(rapl_rt, 0), rapl_rt);
+
+    // Proportional P-core HWP scaling (turbo_max=45, P-core highest=57, E-core highest=36) + adaptive AC/battery/LPM EPP
+    const uint64_t pkg_turbo = req(4, 45, 45, 0x80);
+    const uint64_t pkg_lpm   = req(4, 25, 20, 0xC0); // Low Power Mode: max=25 (2.5GHz), EPP=192
+    const uint64_t pkg_therm = req(4, 20, 20, 0x80); // Thermal cap: max=20 (2.0GHz), EPP=128
+    const uint64_t req_pkg   = FLMH_HWP_PKG_CONTROL | req(4, 45, 45, 0x80);
+    // 1. AC normal turbo: P-core scales 45->57 and applies AC EPP 48
+    eq("scaled ac turbo pcore",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 57, 45, 1, 48, -1),
+       (req_pkg & ~0xFFFFFF00ULL) | (57ULL << 8) | (57ULL << 16) | (48ULL << 24) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES | FLMH_HWP_VALID_EPP);
+    // 2. Battery normal turbo (epp_bat=-1): P-core still scales 45->57, keeps XCPM battery EPP (no VALID_EPP override)
+    eq("scaled bat turbo pcore keeps xcpm epp",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 57, 45, 0, 48, -1),
+       (req_pkg & ~0xFFFF00ULL) | (57ULL << 8) | (57ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 3. Battery with explicit epp_bat=160: applies 160 on normal EPP=128
+    eq("scaled bat explicit epp 160",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 57, 45, 0, 48, 160),
+       (req_pkg & ~0xFFFFFF00ULL) | (57ULL << 8) | (57ULL << 16) | (160ULL << 24) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES | FLMH_HWP_VALID_EPP);
+    // 4. Low Power Mode on AC: max=25 scales proportionally to 32 (NOT slammed to 57!), des=20->25, and EPP=192 is NOT lowered to 48!
+    eq("scaled lpm preserves cap and high epp",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_lpm, 57, 45, 1, 48, -1),
+       (req_pkg & ~0xFFFF00ULL) | (32ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 5. Thermal cap on AC (max=20 < turbo_max=45, EPP=128): max scales to 25, EPP=128 is NOT lowered to 48!
+    eq("scaled thermal cap preserves cap and epp",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_therm, 57, 45, 1, 48, -1),
+       (req_pkg & ~0xFFFF00ULL) | (25ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 6. E-core (highest=36 <= turbo_max=45): frequency untouched, AC EPP 48 applies in normal mode, untouched on battery
+    eq("scaled ecore ac normal",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 1, 48, -1),
+       (req_pkg & ~0xFF000000ULL) | (48ULL << 24) | FLMH_HWP_VALID_EPP);
+    eq("scaled ecore bat keeps xcpm",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 0, 48, -1),
+       req_pkg);
+    eq("unknown source preserves package EPP and valid bits",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, -1, 48, 160), req_pkg);
+    eq("unknown source preserves direct EPP",
+       flmh_hwp_rescale_scaled(pkg_turbo, 0, 36, 45, -1, 48, 160), pkg_turbo);
+    eq("no turbo ratio preserves capped request",
+       flmh_hwp_rescale_scaled(pkg_lpm, 0, 57, 0, 1, 48, -1), pkg_lpm);
+    eq("no turbo ratio preserves thermal cap and inherited EPP",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_therm, 57, 0, 1, 48, -1), req_pkg);
+    eq("no turbo ratio disables EPP alone", flmh_hwp_effective_epp(128, 1, 48, -1, 20, 0) == -1, 1);
+    // 8. Package control with VALID_MIN=0: stale req.min (45 or 255) must NOT override pkg.min=4 or breach cap!
+    const uint64_t req_pkg_stale_min45  = FLMH_HWP_PKG_CONTROL | req(45, 45, 45, 0x80);
+    const uint64_t req_pkg_stale_min255 = FLMH_HWP_PKG_CONTROL | req(255, 45, 45, 0x80);
+    eq("scaled pkg ignores invalid req.min=45",
+       flmh_hwp_rescale_scaled(req_pkg_stale_min45, pkg_therm, 57, 45, 1, 48, -1),
+       (req_pkg_stale_min45 & ~0xFFFF00ULL) | (25ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    eq("scaled pkg ignores invalid req.min=255",
+       flmh_hwp_rescale_scaled(req_pkg_stale_min255, pkg_therm, 57, 45, 1, 48, -1),
+       (req_pkg_stale_min255 & ~0xFFFF00ULL) | (25ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 9. Valid min > highest: leave frequency fields untouched (no contradictory min > max or exceeding highest)
+    const uint64_t req_pkg_high_min = FLMH_HWP_PKG_CONTROL | FLMH_HWP_VALID_MIN | req(60, 45, 45, 0x80);
+    eq("scaled valid min > highest skips freq",
+       flmh_hwp_rescale_scaled(req_pkg_high_min, pkg_therm, 57, 45, 1, 48, -1),
+       req_pkg_high_min);
+    // 10. Valid min <= highest clamps scaled max/des up to valid min without exceeding highest
+    const uint64_t req_pkg_valid_min30 = FLMH_HWP_PKG_CONTROL | FLMH_HWP_VALID_MIN | req(30, 45, 45, 0x80);
+    eq("scaled valid min=30 clamps smax and sdes",
+       flmh_hwp_rescale_scaled(req_pkg_valid_min30, pkg_therm, 57, 45, 1, 48, -1),
+       (req_pkg_valid_min30 & ~0xFFFF00ULL) | (30ULL << 8) | (30ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+
+    // SMC sensor arithmetic boundaries, kept in the same host-only executable.
+    int valid = 0;
+    flmh_smc_cpu_temp(0x80000000u, 0, &valid, NULL);
+    eq("cpu missing target", valid, 0);
+    flmh_smc_gt_temp(0x80000000u, 0, &valid);
+    eq("gt missing target", valid, 0);
+    eq("cpu package valid", flmh_smc_cpu_temp(0x80200000u, 100u << 16, &valid, NULL), 68);
+    eq("cpu package flag", valid, 1);
+    eq("cpu package unsampled", flmh_smc_sample_fresh(1, 0), 0);
+    eq("cpu package at expiry", flmh_smc_sample_fresh(10000000001ULL, 1), 1);
+    eq("cpu package expired", flmh_smc_sample_fresh(10000000002ULL, 1), 0);
+    uint32_t rpm0 = 0, rpm1 = 0;
+    uint64_t fanStamp = 0;
+    flmh_smc_publish_fans(0, 1, 100, 200, &rpm0, &rpm1, &fanStamp);
+    eq("WMI not ready", flmh_smc_sample_fresh(1, fanStamp), 0);
+    flmh_smc_publish_fans(1, 2, 0, 1800, &rpm0, &rpm1, &fanStamp);
+    eq("WMI recovered", flmh_smc_sample_fresh(2, fanStamp), 1);
+    flmh_smc_publish_fans(0, 9999999999ULL, 123, 456, &rpm0, &rpm1, &fanStamp);
+    eq("stopped fan", rpm0, 0);
+    eq("preserved second fan", rpm1, 1800);
+    eq("WMI at expiry", flmh_smc_sample_fresh(10000000002ULL, fanStamp), 1);
+    eq("failed WMI cannot refresh", flmh_smc_sample_fresh(10000000003ULL, fanStamp), 0);
+    eq("rapl baseline only", flmh_smc_sample_fresh(100, 0), 0);
+    eq("rapl invalid interval", flmh_smc_rapl_interval_valid(10, 15000000001ULL), 0);
+    eq("rapl valid zero delta interval", flmh_smc_rapl_interval_valid(10, 50000000ULL), 1);
+    eq("rapl fresh", flmh_smc_sample_fresh(101, 100), 1);
+    eq("rapl expired", flmh_smc_sample_fresh(10000000101ULL, 100), 0);
+    eq("gt never sampled", flmh_smc_gt_fresh(1, 0), 0);
+    eq("gt at expiry", flmh_smc_gt_fresh(10000000001ULL, 1), 1);
+    eq("gt expired", flmh_smc_gt_fresh(10000000002ULL, 1), 0);
+    eq("gt invalid", flmh_smc_gt_temp(0, 100, &valid), 0); eq("gt invalid flag", valid, 0);
+    eq("gt decode", flmh_smc_gt_temp(0x80A00000u, 100, &valid), 68); eq("gt valid flag", valid, 1);
+    eq("gt clamp", flmh_smc_gt_temp(0x80FF0000u, 100, &valid), 0);
+    eq("rapl wrap", flmh_smc_rapl_delta(0, 0xffffffffu), 1);
+    eq("rapl power", flmh_smc_rapl_mw(1000, 10, 1000000000ULL), 977);
+    eq("rapl bad shift", flmh_smc_rapl_mw(1, 0, 1000000000ULL), 0);
+    eq("rapl short", flmh_smc_rapl_mw(1, 10, 49999999ULL), 0);
+    eq("rapl long", flmh_smc_rapl_mw(1, 10, 15000000001ULL), 0);
+    eq("rapl cap", flmh_smc_rapl_mw(0xffffffffu, 1, 50000000ULL), 250000);
+    eq("sp78 clamp", flmh_smc_sp78(200), 32512); eq("sp96", flmh_smc_sp96(1000), 64);
+    eq("fpe2", flmh_smc_fpe2(5500), 22000); eq("flt 1W", flmh_smc_flt_mw(1000), 0x3f800000u);
+    if (fails) return 1;
+    printf("PASS: hwp_math and smc_math boundaries\n");
+    return 0;
+}

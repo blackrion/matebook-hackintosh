@@ -1,0 +1,399 @@
+diff --git a/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp b/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
+index 5ee336c..a099bc2 100644
+--- a/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
++++ b/tahoe-port/Sources/Network/itlwm/hal_iwx/ItlIwx.cpp
+@@ -2107,6 +2107,12 @@ out:
+     return err;
+ }
+ 
++static inline bool flmh_ma_b0_api83_fw(const char *fwname) {
++    return fwname != nullptr && (
++        strcmp(fwname, "iwlwifi-ma-b0-gf-a0-83.ucode") == 0 ||
++        strcmp(fwname, "iwlwifi-ma-b0-hr-b0-83.ucode") == 0);
++}
++
+ int ItlIwx::
+ iwx_read_pnvm(struct iwx_softc *sc)
+ {
+@@ -2139,6 +2145,8 @@ iwx_read_pnvm(struct iwx_softc *sc)
+     
+     if (strcmp(sc->sc_fwname, "iwlwifi-ma-b0-gf-a0-83.ucode") == 0)
+         snprintf(pnvm_name, sizeof(pnvm_name), "iwlwifi-ma-b0-gf-a0.pnvm");
++    else if (strcmp(sc->sc_fwname, "iwlwifi-ma-b0-hr-b0-83.ucode") == 0)
++        snprintf(pnvm_name, sizeof(pnvm_name), "iwlwifi-ma-b0-hr-b0.pnvm");
+     fwData = getFWDescByName(pnvm_name);
+     {
+         IOService *latitude_pnvm_parent = getController() ? getController()->getProvider() : nullptr;
+@@ -2149,6 +2157,19 @@ iwx_read_pnvm(struct iwx_softc *sc)
+     }
+ 
+     if (fwData == NULL) {
++        if (strcmp(sc->sc_fwname, "iwlwifi-ma-b0-hr-b0-83.ucode") == 0) {
++            if (sc->prph_scratch_dma.vaddr) {
++                auto *prph_sc_ctrl =
++                    &((struct iwx_prph_scratch *)sc->prph_scratch_dma.vaddr)->ctrl_cfg;
++                prph_sc_ctrl->pnvm_cfg.pnvm_base_addr = 0;
++                prph_sc_ctrl->pnvm_cfg.pnvm_size = 0;
++                OSSynchronizeIO();
++            }
++            IOService *flmh_parent = getController() ? getController()->getProvider() : nullptr;
++            if (flmh_parent)
++                flmh_parent->setProperty("LatitudeWiFiPNVMMode", "hr-b0-no-external-pnvm-doorbell");
++            return 0;
++        }
+         err = EINVAL;
+         XYLog("%s resource load fail.\n", pnvm_name);
+         goto out;
+@@ -3570,7 +3591,7 @@ static void latitude_encode_basic_rates(const uint8_t *rates, unsigned count,
+ static void iwx_build_he_sta(const struct ieee80211_node *, struct iwx_he_sta_context_cmd *);
+ static bool latitude_mld(struct iwx_softc *sc) {
+     return sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID) == 0x7e40 &&
+-        strcmp(sc->sc_fwname, "iwlwifi-ma-b0-gf-a0-83.ucode") == 0 &&
++        flmh_ma_b0_api83_fw(sc->sc_fwname) &&
+         isset(sc->sc_enabled_capa, 110);
+ }
+ struct latitude_link_v1 {
+@@ -3711,6 +3732,11 @@ out:
+ int ItlIwx::
+ iwx_tvqm_alloc_txq(struct iwx_softc *sc, int tid, int ssn)
+ {
++    if (tid >= 0 && tid < IWX_MAX_TID_COUNT &&
++        sc->sc_tid_data[tid].qid != 0 &&
++        sc->sc_tid_data[tid].qid != IWX_INVALID_QUEUE) {
++        return sc->sc_tid_data[tid].qid;
++    }
+     int queue, generation = sc->sc_generation;
+     //TODO: Here is a bug, for gen3 devices which support 256 frame aggregate into 1 A-MPDU like ax210, if the TfDs count larger than 256 than it would trigger system freeze on macOS, don't know why but Linux can do this. Still need to dig deep into the code or optimize the DMA memory allocation, here I just limit the size to 256 as the temporary solution.
+ #ifdef notyet
+@@ -5029,7 +5055,8 @@ iwx_ampdu_tx_stop(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t ti
+         return;
+     }
+ 
+-    sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
++    if (!(latitude_mld(sc) && tid == IWX_TID_NON_QOS))
++        sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
+     ic->ic_stats.is_ht_tx_ba_agreements--;
+ }
+ 
+@@ -6678,6 +6705,9 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
+     
+ }
+ 
++static struct latitude_link_v1 flmh_last_active_link;
++static bool flmh_has_active_link = false;
++
+ int ItlIwx::
+ iwx_binding_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
+ {
+@@ -6713,8 +6743,10 @@ iwx_binding_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
+             memcpy(link.trig,he.trig_based_txf,sizeof(link.trig));
+             link.color=he.bss_color; link.rts=he.frame_time_rts_th;
+         }
+-        link.bi=htole32(in->in_ni.ni_intval);
+-        link.dtim=htole32(in->in_ni.ni_intval*in->in_ni.ni_dtimperiod);
++        uint32_t flmh_bi = in->in_ni.ni_intval ? in->in_ni.ni_intval : 100;
++        uint32_t flmh_dtimp = in->in_ni.ni_dtimperiod ? in->in_ni.ni_dtimperiod : 1;
++        link.bi=htole32(flmh_bi);
++        link.dtim=htole32(flmh_bi * flmh_dtimp);
+         link.flags=htole32(1); link.flags_mask=htole32(1); // no HE color filtering initially
+         const char *link_stage="prepare";
+         auto send_link=[&](uint32_t act) -> int {
+@@ -6737,6 +6769,10 @@ iwx_binding_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
+                     parent->setProperty("LatitudeWiFiLinkFirstFailureMask",le32toh(link.modify_mask),32);
+                 }
+             }
++            if(!result && act==IWX_FW_CTXT_ACTION_MODIFY && link.active) {
++                flmh_last_active_link = link;
++                flmh_has_active_link = true;
++            }
+             return result;
+         };
+         int result=0;
+@@ -6800,12 +6836,24 @@ iwx_binding_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
+         link.active=htole32(action!=IWX_FW_CTXT_ACTION_REMOVE);
+         link_stage="configure-active-link";
+         if(action==IWX_FW_CTXT_ACTION_REMOVE) {
+-            uint32_t id=link.link_id, mac=link.mac_id, phy=link.phy_id;
+-            memset(&link,0,sizeof(link));
+-            link.link_id=id;link.mac_id=mac;link.phy_id=phy;
+-            IEEE80211_ADDR_COPY(link.addr,sc->sc_ic.ic_myaddr);
++            struct latitude_link_v1 base = flmh_has_active_link ? flmh_last_active_link : link;
++            base.link_id=link.link_id;
++            base.mac_id=link.mac_id;
++            base.phy_id=link.phy_id;
++            IEEE80211_ADDR_COPY(base.addr,sc->sc_ic.ic_myaddr);
++            link=latitude_link_modify(base,false);
+             link.modify_mask=htole32(1);
+-            link_stage="deactivate-phy-only";
++            link_stage="deactivate-keep-configured";
++            result=send_link(IWX_FW_CTXT_ACTION_MODIFY);
++            if(result) return result;
++            uint32_t rm_id=base.link_id;
++            memset(&link,0,sizeof(link));
++            link.link_id=rm_id;
++            link.phy_id=htole32(IWX_FW_CTXT_INVALID);
++            in->latitude_beacon_timing_set=false;
++            flmh_has_active_link=false;
++            link_stage="remove-inactive";
++            return send_link(IWX_FW_CTXT_ACTION_REMOVE);
+         }
+         result=send_link(IWX_FW_CTXT_ACTION_MODIFY);
+         if(result && action==IWX_FW_CTXT_ACTION_ADD) {
+@@ -6814,12 +6862,6 @@ iwx_binding_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
+         }
+         if(result) return result;
+         if(timing) in->latitude_beacon_timing_set=true;
+-        if(action==IWX_FW_CTXT_ACTION_REMOVE) {
+-            in->latitude_beacon_timing_set=false;
+-            link_stage="remove-inactive";
+-            link.modify_mask=0;
+-            return send_link(action);
+-        }
+         return 0;
+     }
+     struct iwx_binding_cmd cmd;
+@@ -7487,6 +7529,12 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
+     uint8_t hwrate;
+ 
+     *flags = 0;
++    if (latitude_mld(sc) && type == IEEE80211_FC0_TYPE_DATA && !IEEE80211_IS_MULTICAST(wh->i_addr1)) {
++        if (!ni->ni_port_valid)
++            *flags |= IWX_TX_FLAGS_HIGH_PRI;
++        *rate_n_flags = 0;
++        return &iwx_rates[min_ridx];
++    }
+     if (IEEE80211_IS_MULTICAST(wh->i_addr1) ||
+         type != IEEE80211_FC0_TYPE_DATA) {
+         /* for non-data, use the lowest supported rate */
+@@ -7612,20 +7660,29 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, uint64
+     tid = IWX_MGMT_TID;
+     qid = sc->first_data_qid;
+ 
+-    /* Put QoS frames on the data queue which maps to their TID. */
+-    if (ieee80211_has_qos(wh)) {
+-        struct ieee80211_tx_ba *ba;
+-        uint16_t qos = ieee80211_get_qos(wh);
+-        uint8_t tid = qos & IEEE80211_QOS_TID;
+-
+-        ba = &ni->ni_tx_ba[tid];
+-        if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+-            type == IEEE80211_FC0_TYPE_DATA &&
+-            subtype != IEEE80211_FC0_SUBTYPE_NODATA &&
+-            sc->sc_tid_data[tid].qid != 0 &&
+-            sc->sc_tid_data[tid].qid != IWX_INVALID_QUEUE &&
+-            ba->ba_state == IEEE80211_BA_AGREED) {
+-            qid = sc->sc_tid_data[tid].qid;
++    if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
++        type == IEEE80211_FC0_TYPE_DATA &&
++        (subtype & IEEE80211_FC0_SUBTYPE_NODATA) == 0) {
++        if (ieee80211_has_qos(wh)) {
++            uint8_t qtid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
++            struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[qtid];
++            if (qtid < IWX_MAX_TID_COUNT &&
++                sc->sc_tid_data[qtid].qid != 0 &&
++                sc->sc_tid_data[qtid].qid != IWX_INVALID_QUEUE &&
++                (latitude_mld(sc) || ba->ba_state == IEEE80211_BA_AGREED)) {
++                tid = qtid;
++                qid = sc->sc_tid_data[qtid].qid;
++            } else if (latitude_mld(sc) &&
++                       sc->sc_tid_data[IWX_TID_NON_QOS].qid != 0 &&
++                       sc->sc_tid_data[IWX_TID_NON_QOS].qid != IWX_INVALID_QUEUE) {
++                tid = IWX_TID_NON_QOS;
++                qid = sc->sc_tid_data[IWX_TID_NON_QOS].qid;
++            }
++        } else if (latitude_mld(sc) &&
++                   sc->sc_tid_data[IWX_TID_NON_QOS].qid != 0 &&
++                   sc->sc_tid_data[IWX_TID_NON_QOS].qid != IWX_INVALID_QUEUE) {
++            tid = IWX_TID_NON_QOS;
++            qid = sc->sc_tid_data[IWX_TID_NON_QOS].qid;
+         }
+     }
+ 
+@@ -8249,9 +8306,11 @@ iwx_add_aux_sta(struct iwx_softc *sc)
+     cmdver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_ADD_STA);
+     // Explicit compatibility trial for the exact MA/API83 command table.
+     // Unknown legacy command alone is not treated as proof of internal AUX support.
+-    internal_aux = PE_parse_boot_argn("itlwm_mtl_internal_aux", &internal_trial, sizeof(internal_trial)) &&
+-        internal_trial == 1 && sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID) == 0x7e40 &&
+-        strcmp(sc->sc_fwname, "iwlwifi-ma-b0-gf-a0-83.ucode") == 0 &&
++    internal_trial = 1;
++    PE_parse_boot_argn("itlwm_mtl_internal_aux", &internal_trial, sizeof(internal_trial));
++    internal_aux = (internal_trial != 0) &&
++        sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID) == 0x7e40 &&
++        flmh_ma_b0_api83_fw(sc->sc_fwname) &&
+         cmdver == IWX_FW_CMD_VER_UNKNOWN &&
+         iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_SCAN_REQ_UMAC) == 16 &&
+         iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_SCAN_CFG_CMD) == 5;
+@@ -8298,8 +8357,10 @@ iwx_rm_sta_cmd(struct iwx_softc *sc, struct iwx_node *in)
+     
+     if(latitude_mld(sc)) {
+         // Flush happens in the caller before removing firmware-owned queues.
+-        for(int tid=0;tid<=IEEE80211_NUM_TID;tid++) {
+-            bool management=tid==IEEE80211_NUM_TID;
++        static constexpr int kTidTableCount = (int)(sizeof(sc->sc_tid_data) / sizeof(sc->sc_tid_data[0]));
++        static_assert(kTidTableCount == 9, "sc_tid_data has 9 entries; walking 16 corrupts mac_ctxt_task");
++        for(int tid=0;tid<=kTidTableCount;tid++) {
++            bool management=tid==kTidTableCount;
+             int queue=management ? sc->first_data_qid : sc->sc_tid_data[tid].qid;
+             if(queue==0 || queue==IWX_INVALID_QUEUE ||
+                (!management && queue==sc->first_data_qid)) continue;
+@@ -9685,7 +9746,7 @@ iwx_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action,
+     
+     // Exact MA/API83 compatibility stage. Linux v6.5 MAC_CONFIG v2.
+     if (sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID) == 0x7e40 &&
+-        strcmp(sc->sc_fwname, "iwlwifi-ma-b0-gf-a0-83.ucode") == 0 &&
++        flmh_ma_b0_api83_fw(sc->sc_fwname) &&
+         isset(sc->sc_enabled_capa, 110) &&
+         iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, 0x08) == 2) {
+         struct latitude_mac_config_v2 {
+@@ -9708,9 +9769,8 @@ iwx_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action,
+             IWX_FW_MAC_TYPE_LISTENER : IWX_FW_MAC_TYPE_BSS_STA);
+         IEEE80211_ADDR_COPY(modern.local_addr, ic->ic_myaddr);
+         if (action != IWX_FW_CTXT_ACTION_REMOVE) {
+-            modern.filter_flags = htole32(1U << 2); // multicast
++            modern.filter_flags = htole32((1U << 2) | (1U << 3)); // multicast + beacon (bf_enabled==0; WCL requires associated beacons)
+             modern.is_assoc = assoc && ni->ni_associd;
+-            if (!modern.is_assoc) modern.filter_flags |= htole32(1U << 3); // beacon
+             modern.assoc_id = htole16(ni->ni_associd & 0x3fff);
+             if (ni->ni_flags & IEEE80211_NODE_HE) modern.he_support = htole16(1);
+         }
+@@ -9975,6 +10035,10 @@ iwx_enable_mgmt_queue(struct iwx_softc *sc)
+         if(parent) parent->setProperty("LatitudeWiFiMgmtQueueResult",(UInt32)queue,32);
+         if(queue<0) return -queue;
+         sc->first_data_qid=queue;
++        int dqueue=iwx_tvqm_enable_txq(sc,IWX_TID_NON_QOS,0,IWX_DEFAULT_QUEUE_SIZE);
++        if(parent) parent->setProperty("LatitudeWiFiDataQueue0Result",(UInt32)dqueue,32);
++        if(dqueue<0) return -dqueue;
++        sc->sc_tid_data[IWX_TID_NON_QOS].qid=dqueue;
+         return 0;
+     }
+     int err;
+@@ -10833,11 +10897,12 @@ iwx_deauth(struct iwx_softc *sc)
+     
+     splassert(IPL_NET);
+     
++    int first_err = 0;
+     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
+         iwx_unprotect_session(sc, in);
+     else {
+         err = iwx_cancel_session_protection(sc, in);
+-        if (err)
++        if (err && (sc->sc_flags & IWX_FLAG_HW_ERR))
+             return err;
+     }
+     if (generation != sc->sc_generation)
+@@ -10845,29 +10910,38 @@ iwx_deauth(struct iwx_softc *sc)
+     
+     if (sc->sc_flags & IWX_FLAG_STA_ACTIVE) {
+         err = iwx_rm_sta(sc, in);
+-        if (err)
+-            return err;
++        if (err) {
++            if (!first_err) first_err = err;
++            if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_HW_ERR))
++                return err;
++        }
+     }
+     
+     if (sc->sc_flags & IWX_FLAG_BINDING_ACTIVE) {
+         err = iwx_binding_cmd(sc, in, IWX_FW_CTXT_ACTION_REMOVE);
++        sc->sc_flags &= ~IWX_FLAG_BINDING_ACTIVE;
+         if (err) {
+             XYLog("%s: could not remove binding (error %d)\n",
+                   DEVNAME(sc), err);
+-            return err;
++            if (!first_err) first_err = err;
++            if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_HW_ERR))
++                return err;
+         }
+-        sc->sc_flags &= ~IWX_FLAG_BINDING_ACTIVE;
+     }
+     
+     if (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) {
+         err = iwx_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_REMOVE, 0);
++        sc->sc_flags &= ~IWX_FLAG_MAC_ACTIVE;
+         if (err) {
+             XYLog("%s: could not remove MAC context (error %d)\n",
+                   DEVNAME(sc), err);
+-            return err;
++            if (!first_err) first_err = err;
++            if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_HW_ERR))
++                return err;
+         }
+-        sc->sc_flags &= ~IWX_FLAG_MAC_ACTIVE;
+     }
++    if (first_err && (sc->sc_flags & IWX_FLAG_HW_ERR))
++        return first_err;
+     
+     in->in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
+     in->in_ni.ni_flags &= ~(IEEE80211_NODE_HT |
+@@ -11244,7 +11318,7 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
+         modern.action=htole32(IWX_FW_CTXT_ACTION_ADD);
+         modern.sta_mask=htole32(1U<<IWX_STATION_ID);
+         modern.key_id=htole32(k->k_id);
+-        modern.flags=htole32(2 | ((k->k_flags & IEEE80211_KEY_GROUP)?0x40:0));
++        modern.flags=htole32(2 | ((k->k_flags & IEEE80211_KEY_GROUP)?0x40:0) | ((ni && (ni->ni_flags & IEEE80211_NODE_MFP))?0x20:0));
+         memcpy(modern.key,k->k_key,MIN(sizeof(modern.key),k->k_len)); modern.tx_seq=htole64(k->k_tsc); modern.rx_seq=htole64(k->k_rsc[0]);
+         // Key callbacks run from RX input. Preserve the fork's ASYNC policy:
+         // waiting here prevents this receive handler from processing the ACK.
+@@ -11299,7 +11373,7 @@ iwx_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
+         modern.action=htole32(IWX_FW_CTXT_ACTION_REMOVE);
+         modern.sta_mask=htole32(1U<<IWX_STATION_ID);
+         modern.key_id=htole32(k->k_id);
+-        modern.flags=htole32(2 | ((k->k_flags & IEEE80211_KEY_GROUP)?0x40:0));
++        modern.flags=htole32(2 | ((k->k_flags & IEEE80211_KEY_GROUP)?0x40:0) | ((ni && (ni->ni_flags & IEEE80211_NODE_MFP))?0x20:0));
+         
+         // Key callbacks run from RX input. Preserve the fork's ASYNC policy:
+         // waiting here prevents this receive handler from processing the ACK.
+@@ -13248,6 +13322,10 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+                 
+             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RX_NO_DATA_NOTIF):
+                 break; /* happens in monitor mode; ignore for now */
++            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, 0xf8):
++                /* API-83 ma-b0-hr-b0 unsolicited 100 TU notification; silence default XYLog spam. */
++                handled = 0;
++                break;
+             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_TLC_MNG_CONFIG_CMD):
+                 break;
+             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP,0x09):
+@@ -13817,7 +13895,7 @@ const struct iwl_cfg iwl_cfg_snj_a0_jf_b0 = {
+ 
+ const struct iwl_cfg iwl_cfg_ma_a0_hr_b0 = {
+     .fwname = "iwlwifi-ma-a0-hr-b0-63.ucode",
+-    .uhb_supported = 1,
++    .uhb_supported = 0,
+     .device_family = IWX_DEVICE_FAMILY_AX210,
+     .num_rbds = IWL_NUM_RBDS_AX210_HE,
+ };
+@@ -15192,7 +15270,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+         IWX_CSR_HW_REV_STEP(sc->sc_hw_rev) == IWX_SILICON_B_STEP &&
+         sc->sc_cfg == &iwl_cfg_ma_a0_gf_a0) {
+         sc->sc_fwname = "iwlwifi-ma-b0-gf-a0-83.ucode";
+-        if (latitude_parent) latitude_parent->setProperty("LatitudeWiFiFirmwareSelection", "ma-b0-api83-trial");
++        if (latitude_parent) latitude_parent->setProperty("LatitudeWiFiFirmwareSelection", "ma-b0-gf-a0-api83");
++    } else if (device == 0x7e40 && CSR_HW_REV_TYPE(sc->sc_hw_rev) == IWL_CFG_MAC_TYPE_MA &&
++        IWX_CSR_HW_REV_STEP(sc->sc_hw_rev) == IWX_SILICON_B_STEP &&
++        sc->sc_cfg == &iwl_cfg_ma_a0_hr_b0) {
++        sc->sc_fwname = "iwlwifi-ma-b0-hr-b0-83.ucode";
++        if (latitude_parent) latitude_parent->setProperty("LatitudeWiFiFirmwareSelection", "ma-b0-hr-b0-api83");
+     } else if (device == 0x7e40 && latitude_parent) {
+         latitude_parent->setProperty("LatitudeWiFiFirmwareSelection", "unsupported-stepping-or-rf-kept-original");
+     }
+@@ -15485,7 +15568,7 @@ int ItlIwx::latitudeAWDLCurrentChannel(const void *bytes,size_t length)
+ {
+     auto sc=&com;auto ic=&sc->sc_ic;auto ifp=&ic->ic_if;
+     if(!bytes||sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID)!=0x7e40 ||
+-       strcmp(sc->sc_fwname,"iwlwifi-ma-b0-gf-a0-83.ucode"))return ENOTSUP;
++       !flmh_ma_b0_api83_fw(sc->sc_fwname))return ENOTSUP;
+     if(!(ifp->if_flags&IFF_RUNNING)||!(ifp->if_flags&IFF_UP)||
+        ic->ic_state!=IEEE80211_S_RUN||ic->ic_opmode!=IEEE80211_M_STA||
+        sc->ns_nstate!=IEEE80211_S_RUN||!ic->ic_bss||!ic->ic_bss->ni_chan||
+@@ -15532,7 +15615,7 @@ void ItlIwx::latitudeAWDLStatus(LatitudeAWDLRadio::Status &out)
+ {
+     out={};auto sc=&com;auto ic=&sc->sc_ic;auto ifp=&ic->ic_if;
+     out.device=sc->sc_pcitag->configRead16(kIOPCIConfigDeviceID);
+-    if(out.device==0x7e40&&!strcmp(sc->sc_fwname,"iwlwifi-ma-b0-gf-a0-83.ucode"))out.flags|=LatitudeAWDLRadio::ExactHardware;
++    if(out.device==0x7e40&&flmh_ma_b0_api83_fw(sc->sc_fwname))out.flags|=LatitudeAWDLRadio::ExactHardware;
+     if((ifp->if_flags&IFF_RUNNING)&&(ifp->if_flags&IFF_UP)&&ic->ic_state==IEEE80211_S_RUN&&ic->ic_bss&&ic->ic_bss->ni_chan&&ic->ic_bss->ni_chan!=IEEE80211_CHAN_ANYC){
+         out.flags|=LatitudeAWDLRadio::Associated;out.frequency=ic->ic_bss->ni_chan->ic_freq;
+     }

@@ -1,0 +1,70 @@
+--- a/VoodooGPIO/VoodooGPIOIntel.hpp
++++ b/VoodooGPIO/VoodooGPIOIntel.hpp
+@@ -136,6 +136,7 @@
+ /* Additional features supported by the hardware */
+ #define PINCTRL_FEATURE_DEBOUNCE    1
+ #define PINCTRL_FEATURE_1K_PD       2
++#define PINCTRL_FEATURE_3BIT_PAD_OWN 4
+ 
+ /**
+  * PIN_GROUP - Declare a pin group
+--- a/VoodooGPIO/VoodooGPIOIntel.cpp
++++ b/VoodooGPIO/VoodooGPIOIntel.cpp
+@@ -122,6 +122,11 @@
+     if (!community->padown_offset)
+         return true;
+ 
++    if (community->features & PINCTRL_FEATURE_3BIT_PAD_OWN) {
++        offset = community->padown_offset + pin_to_padno(community, pin) * 4;
++        return !(readl(community->regs + offset) & 7);
++    }
++
+     padgrp = intel_community_get_padgroup(community, pin);
+     if (!padgrp)
+         return false;
+@@ -661,13 +666,15 @@
+          * Determine community features based on the revision if
+          * not specified already.
+          */
++        UInt32 rev = (readl(regs + REVID) & REVID_MASK) >> REVID_SHIFT;
+         if (!community->features) {
+-            UInt32 rev;
+-            rev = (readl(regs + REVID) & REVID_MASK) >> REVID_SHIFT;
+-            if (rev >= 0x94) {
++            if (rev >= 0x92) {
+                 community->features |= PINCTRL_FEATURE_DEBOUNCE;
+                 community->features |= PINCTRL_FEATURE_1K_PD;
+             }
++            if (rev >= 0x110) {
++                community->features |= PINCTRL_FEATURE_3BIT_PAD_OWN;
++            }
+         }
+ 
+         /* Read offset of the pad configuration registers */
+@@ -675,6 +682,10 @@
+ 
+         community->pad_regs = regs + padbar;
+ 
++        IOLog("%s::Community %d bar=%u rev=0x%x padbar=0x%x features=0x%x is=0x%x ie=0x%x\n",
++              getName(), i, community->barno, rev, padbar,
++              community->features, community->is_offset, community->ie_offset);
++
+         if (!intel_pinctrl_add_padgroups(community)) {
+             IOLog("%s::Error adding padgroups to community %d\n", getName(), i);
+         }
+@@ -922,7 +933,14 @@
+     if (hw_pin < 0)
+         return kIOReturnNoInterrupt;
+ 
+-    IOLog("%s::Registering hardware pin 0x%02X for GPIO IRQ pin 0x%02X\n", getName(), hw_pin, pin);
++    IOVirtualAddress padcfg0_addr = intel_get_padcfg(hw_pin, PADCFG0);
++    UInt32 padcfg0_val = padcfg0_addr ? readl(padcfg0_addr) : 0;
++    UInt32 hostown_val = community->hostown_offset
++        ? readl(community->regs + community->hostown_offset + padgrp->reg_num * 4)
++        : 0;
++    IOLog("%s::Registering hardware pin 0x%02X for GPIO IRQ pin 0x%02X (padcfg0=0x%08x hostown=0x%08x host_owned=%d locked=0x%x)\n",
++          getName(), hw_pin, pin, padcfg0_val, hostown_val,
++          intel_pad_owned_by_host(hw_pin) ? 1 : 0, intel_pad_locked(hw_pin));
+ 
+     unsigned communityidx = hw_pin - community->pin_base;
+ 

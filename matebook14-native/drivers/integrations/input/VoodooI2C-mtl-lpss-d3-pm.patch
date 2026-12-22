@@ -1,0 +1,78 @@
+Subject: [PATCH] VoodooI2CPCIController: Meteor Lake I2C0 (0x7e788086) LPSS D3 PM context save/restore and null-mmap guard
+
+Ports Fromnowon voodoo-i2c/lpss-pm/0001-controller-lpss-d3-pm.patch onto upstream VoodooI2C 1b660b6
+specifically for HUAWEI MateBook 14 2024 Meteor Lake LPSS I2C0 (8086:7E78):
+1. Returns kIOPMAckImplied immediately if mapMemory() fails on wake (prevents null-mmap crash);
+2. On sleep (whichState == 0) for 0x7e788086, saves LPSS_PRIV_RESETS, ActiveLTR, IdleLTR, RemapLow,
+   and RemapHigh, then asserts LPSS reset so I2C0 does not block S0ix package power gating;
+3. On wake (whichState != 0), restores the saved LPSS registers after D0/BAR0 remap and publishes
+   MeteorLakeLPSSContextRestored=true. Zero boot/awake behavior change.
+---
+
+--- a/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CPCIController.hpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CPCIController.hpp
+@@ -57,8 +57,15 @@
+     bool start(IOService* provider);
+ 
+     /* @inherit */
+ 
+     void stop(IOService* provider);
++
++    bool mtlLpssContextValid = false;
++    UInt32 mtlSavedReset = 0;
++    UInt32 mtlSavedActiveLTR = 0;
++    UInt32 mtlSavedIdleLTR = 0;
++    UInt32 mtlSavedRemapLow = 0;
++    UInt32 mtlSavedRemapHigh = 0;
+ };
+ 
+ #endif /* VoodooI2CPCIController_hpp */
+--- a/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CPCIController.cpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CPCIController.cpp
+@@ -54,20 +54,45 @@
+ 
+     if (whichState == 0) {  // index of kIOPMPowerOff state in VoodooI2CIOPMPowerStates
+         if (physical_device.awake) {
++            if (physical_device.pci_device && physical_device.mmap &&
++                physical_device.pci_device->configRead32(kIOPCIConfigVendorID) == 0x7e788086) {
++                mtlSavedReset = readRegister(LPSS_PRIV + LPSS_PRIV_RESETS);
++                if (mtlSavedReset != 0xffffffff) {
++                    mtlSavedActiveLTR = readRegister(LPSS_PRIV + 0x10);
++                    mtlSavedIdleLTR = readRegister(LPSS_PRIV + 0x14);
++                    mtlSavedRemapLow = readRegister(LPSS_PRIV + 0x40);
++                    mtlSavedRemapHigh = readRegister(LPSS_PRIV + 0x44);
++                    mtlLpssContextValid = true;
++                    writeRegister(0, LPSS_PRIV + LPSS_PRIV_RESETS);
++                    (void)readRegister(LPSS_PRIV + LPSS_PRIV_RESETS);
++                }
++            }
+             physical_device.awake = false;
+             unmapMemory();
+             IOLog("%s::%s Going to sleep\n", getName(), physical_device.name);
+         }
+     } else {
+         if (!physical_device.awake) {
+             configurePCI();
+-            if (mapMemory() != kIOReturnSuccess)
++            if (mapMemory() != kIOReturnSuccess) {
+                 IOLog("%s::%s Could not map memory\n", getName(), physical_device.name);
++                return kIOPMAckImplied;
++            }
+             skylakeLPSSResetHack();
++            if (mtlLpssContextValid && physical_device.mmap) {
++                writeRegister(mtlSavedRemapLow, LPSS_PRIV + 0x40);
++                writeRegister(mtlSavedRemapHigh, LPSS_PRIV + 0x44);
++                writeRegister(mtlSavedActiveLTR, LPSS_PRIV + 0x10);
++                writeRegister(mtlSavedIdleLTR, LPSS_PRIV + 0x14);
++                writeRegister(mtlSavedReset, LPSS_PRIV + LPSS_PRIV_RESETS);
++                (void)readRegister(LPSS_PRIV + LPSS_PRIV_RESETS);
++                mtlLpssContextValid = false;
++                setProperty("MeteorLakeLPSSContextRestored", kOSBooleanTrue);
++            }
+ 
+             physical_device.awake = true;
+             IOLog("%s::%s Woke up\n", getName(), physical_device.name);
+         }
+     }
+     return kIOPMAckImplied;
+ }

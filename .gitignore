@@ -1,0 +1,22 @@
+# Local toolchains, CAS build caches, and git backups (never committed)
+/.devtools/
+/build/
+build-*/
+
+# Local read-only reference clones and frozen legacy workspaces (never committed)
+/Snapdragon-Hackintosh/
+/hackintosh-matebook14-tahoe/
+/mtl-scheduler-lab/
+/qos-study/
+/intelxe-mtl.staging/
+
+# Read-only private EFI / SMBIOS backups (NEVER commit!)
+/efi-backup-*/
+efi-backup-*/
+
+# macOS / Python / Editor scratch
+.DS_Store
+*.swp
+*~
+__pycache__/
+*.py[cod]

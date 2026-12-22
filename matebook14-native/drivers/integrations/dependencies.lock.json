@@ -1,0 +1,48 @@
+{
+  "firmware": {
+    "iwlwifi-ma-b0-hr-b0-83.ucode": "03b67d28b4916634c544e057abdc46b15b636a85064df993ca431fd92fe4a835"
+  },
+  "IntelXe": {
+    "url": "https://github.com/yusufklncc/intel-gpu-macos-driver",
+    "revision": "1044ac690a3906a850f4fd12451a606e1a7cc941"
+  },
+  "VirtualSMC": {
+    "url": "https://github.com/acidanthera/VirtualSMC",
+    "revision": "1.3.7",
+    "archive_sha256": "cfb2c12757304a3f1d408e877fd5210a61bd9d8a8f6b9b8b802dc1284b0f1126",
+    "commit": "dbd1ae1ee5adc7f2debd9311bf28ca2902d1bfcc"
+  },
+  "Lilu": {
+    "url": "https://github.com/acidanthera/Lilu",
+    "revision": "1.7.1",
+    "archive_sha256": "c365dd15492e667246f5728b598e2194316675b773fe1fedc064687cc4d946f4",
+    "commit": "dc01cb583295ceded4f42a6310a15e3abac1c025"
+  },
+  "IntelHybridCores": {
+    "url": "https://github.com/rodgod-rr/IntelHybridCores",
+    "revision": "28251a0b47f3edf652e50c9da31495fa07ed7ee8",
+    "version": "0.5.1"
+  },
+  "VoodooI2C": {
+    "url": "https://github.com/VoodooI2C/VoodooI2C",
+    "revision": "1b660b65a9d82965c07df7be49c9ab468fb666b9"
+  },
+  "S0ix": {
+    "url": "https://github.com/labrouss/S0ixStandby",
+    "revision": "a6ce3edb41720cbc324f0c08cc4a2602e8d834e1"
+  },
+  "AirportItlwm": {
+    "url": "https://github.com/VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics",
+    "revision": "62de794b8a810c51369901a5b98579a4dfb17db9",
+    "version": "2.4.0"
+  },
+  "SimpleHDA": {
+    "url": "https://github.com/laobamac/SimpleHDA",
+    "revision": "1.0.3"
+  },
+  "MacKernelSDK": {
+    "url": "https://github.com/acidanthera/MacKernelSDK",
+    "archive_sha256": "7ec8b20b137e030d0036ff2f76d21cceaff26f06b47592c1cbe66530b81035f8",
+    "commit": "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
+  }
+}

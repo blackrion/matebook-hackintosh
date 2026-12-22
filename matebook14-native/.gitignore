@@ -1,0 +1,8 @@
+__pycache__/
+.DS_Store
+*.aml
+*.ucode
+*.kext/
+*.o
+*.dSYM/
+config.plist

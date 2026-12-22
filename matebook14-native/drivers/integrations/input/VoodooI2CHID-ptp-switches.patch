@@ -1,0 +1,16 @@
+--- a/VoodooI2CMultitouchHIDEventDriver.cpp
++++ b/VoodooI2CMultitouchHIDEventDriver.cpp
+@@ -522,6 +522,13 @@ IOReturn VoodooI2CMultitouchHIDEventDriver::parseDigitizerElement(IOHIDElement*
+     if (digitiser_element->conformsTo(kHIDPage_Digitizer, kHIDUsage_Dig_DeviceConfiguration)) {
+         for (int i = 0; i < children->getCount(); i++) {
+             IOHIDElement* element = OSDynamicCast(IOHIDElement, children->getObject(i));
++
++            // Upstream VoodooI2CHID PR #82 parses 0x57/0x58 inside the Finger collection; some Goodix
++            // descriptors place the selective-reporting switches directly in Device Configuration.
++            if (element->getUsagePage() == kHIDPage_Digitizer && element->getUsage() == 0x57)
++                digitiser.surface_switch = element;
++            else if (element->getUsagePage() == kHIDPage_Digitizer && element->getUsage() == 0x58)
++                digitiser.button_switch = element;
+             
+             if (element->conformsTo(kHIDPage_Digitizer, kHIDUsage_Dig_Finger)) {
+                 OSArray* sub_array = element->getChildElements();

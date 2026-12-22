@@ -1,0 +1,50 @@
+MateBook Hackintosh (Meteor Lake Whole-System Native macOS Monorepo)
+Multi-Component License Notice
+====================================================================
+
+This repository is a unified multi-component monorepo. Different directories
+are governed by their respective upstream and component licenses:
+
+1. Root Orchestration (`hacktion`, `fastbuild`, `README.md`, `AGENTS.md`) and
+   `matebook14-native/` (Board ACPI, `FLMHPlatform`, OpenCore templates, and
+   the 120 Hz Native Mac Parity Benchmark Suite):
+   - Original orchestration, benchmark tools, and clean-tree board/platform
+     code are licensed under the BSD 2-Clause License (Copyright (c) 2026
+     blackrion; see `matebook14-native/LICENSE`).
+   - Third-party hardware integration patches under
+     `matebook14-native/drivers/integrations/` retain their upstream licenses
+     (GPL-2.0 for VoodooGPIO / itlwm patches, GPL-3.0 for VoodooI2C/HID
+     patches, BSD-3-Clause for S0ixStandby patches).
+
+2. `intelxe-mtl/` (Intel Xe GPU, Display 14, Metal/Vulkan & VideoToolbox Stack):
+   - Original IntelXe kernel/tooling work is licensed under the MIT License
+     (Copyright (c) 2026 Yusuf İhsan Kılınç and contributors; see
+     `intelxe-mtl/LICENSE` and `intelxe-mtl/docs/LICENSING.md`).
+   - `intelxe-mtl/nullmoth/` and `intelxe-mtl/kernel/IntelXeFB/IntelXeFB.cpp`
+     are governed by the PolyForm Noncommercial License 1.0.0.
+
+--------------------------------------------------------------------
+BSD 2-Clause License (Root Orchestration & Original Platform Work)
+
+Copyright (c) 2026, blackrion
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

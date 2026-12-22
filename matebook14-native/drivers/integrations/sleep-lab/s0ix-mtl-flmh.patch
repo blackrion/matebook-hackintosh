@@ -1,0 +1,771 @@
+diff --git a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
+index a35ad06..64919a9 100644
+--- a/S0ixStandby/S0ixPci.cpp
++++ b/S0ixStandby/S0ixPci.cpp
+@@ -14,11 +14,8 @@
+ //                     restore it at wake. Bit = index in Linux's ltr_show
+ //                     list (e.g. bit 8 = SOUTHPORT_C = root ports 00:1d.x).
+ //                     Only for devices that are idle during sleep.
+-//    -s0ixl12         opt-in: PCI-PM L1.2 on root-port links whose endpoint is
+-//                     in D3hot at the Deep Idle sleep action, with the timing
+-//                     values Linux computes (aspm_calc_l12_info); restored at
+-//                     the wake action. Design and values: vikenzo196
+-//                     (S0ixSleep l12Prepare/l12Apply/l12Restore, BSD-3).
++//    -s0ixl12         FLMH PCI-PM L1.2 at SN740 D0 pre-notify only.
++//                     Timing from S0ixSleep (vikenzo196, BSD-3).
+ //    -s0ixlans0ix     opt-in (implies -s0ixlanpm): Linux e1000e's S0ix entry
+ //                     flow for the PCH-integrated Intel I219 (00:1f.6) at the
+ //                     sleep action and its exit flow at the wake action
+@@ -30,6 +27,7 @@
+ #include "S0ixStandby.hpp"
+ 
+ #include <IOKit/IOLib.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
+ 
+ #define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
+ 
+@@ -68,12 +66,17 @@ void S0ixStandby::pciCapture(PciRec &r)
+ 
+ void S0ixStandby::setupPciDump()
+ {
+-	if ((!pciDump && !l12Enabled) || pciScanned) return;
+-	pciScanned = true;
++	if (!pciDump && !l12Enabled) return;
++	if (pciScanned) {
++		// Retry only a missing root domain, without rescanning retained PCI devices.
++		if (ep12 && !l12Root) l12Setup();
++		return;
++	}
+ 	OSDictionary *match = serviceMatching("IOPCIDevice");
+ 	OSIterator *it = match ? getMatchingServices(match) : nullptr;
+ 	OSSafeReleaseNULL(match);
+ 	if (!it) return;
++	pciScanned = true;
+ 	while (OSObject *o = it->getNextObject()) {
+ 		if (pciCount >= kMaxPci) break;
+ 		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
+@@ -206,6 +209,14 @@ static const LtrName kLtrAdl[] = {
+ 	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
+ 	{"SOUTHPORT_G", 0x1B74},
+ };
++static const LtrName kLtrMtl[] = {
++	{"SOUTHPORT_A", 0x1B60}, {"SOUTHPORT_B", 0x1B64}, {"SATA", 0x1B68}, {"GIGABIT_ETHERNET", 0x1B6C},
++	{"XHCI", 0x1B70}, {"SOUTHPORT_F", 0x1C00}, {"ME", 0x1B78}, {"SATA1", 0x1B7C}, {"SOUTHPORT_C", 0x1B80},
++	{"HD_AUDIO", 0x1B84}, {"CNV", 0x1BF0}, {"LPSS", 0x1B8C}, {"SOUTHPORT_D", 0x1B94},
++	{"SOUTHPORT_E", 0x1B98}, {"SATA2", 0x1B90}, {"ESPI", 0x1B9C}, {"SCC", 0x1BA0}, {"ISH", 0x1BA4},
++	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
++	{"SOUTHPORT_G", 0x1B74}, {"ESE", 0x1BAC}, {"IOE_PMC", 0x1C0C},
++};
+ static const uint32_t kLtrIgnoreOff = 0x1B0C, kLtrCurPlt = 0x1B50, kLtrAggr = 0x1B54;
+ static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
+ 
+@@ -213,6 +224,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
+ {
+ 	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
+ 	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
++	if (model == 0xAA) { count = sizeof(kLtrMtl) / sizeof(kLtrMtl[0]); return kLtrMtl; }
+ 	count = 0;
+ 	return nullptr;
+ }
+@@ -698,180 +710,263 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// -s0ixl12: PCI-PM L1.2 for the Deep Idle halt
+-// ---------------------------------------------------------------------------
+-// A link whose endpoint sits in D3hot stays in L1 with its reference clock
+-// request asserted unless L1 PM Substates are enabled; on a CPU or PCH root
+-// port that can hold the package in PC3 (vikenzo196, RPL-H NVMe: PC3 -> PC10).
+-// macOS doesn't program L1 PM Substates. For each root port with device 0 on
+-// its secondary bus, both ends supporting PCI-PM L1.2 and L1 PM Substates,
+-// and the endpoint's CLKREQ# enabled in LnkCtl (a sign the board routes it):
+-//   CMRT  = the larger Common_Mode_Restore_Time of the two ends (port only)
+-//   T_POWER_ON from the end with the longer time (both ends, Control 2)
+-//   LTR_L1.2_THRESHOLD = 2 us + 4 us + CMRT + T_POWER_ON, smallest scale that
+-//   fits 10 bits (Linux aspm_calc_l12_info(); before 0.6.4 T_POWER_ON was
+-//   left out)
+-// Applied (Control 2 then Control 1, port first) only when the endpoint is in
+-// D3hot; restored at wake. 0.6.5: every link follows Linux aspm.c order (ASPM
+-// L1 and the L1.2 enables off while fields change, read-modify-write of the
+-// fields only, enables and ASPM back upstream first).
+-//
+-// -s0ixclkpm (with -s0ixl12): macOS never sets LnkCtl "Enable Clock Power
+-// Management" (CLKREQ#), so the check above skips most links. With this
+-// option a link whose endpoint advertises Clock PM in LnkCap (bit 18) is
+-// admitted anyway, as Linux does (#9: the SM2268XT behind a CPU root port
+-// runs ClockPM+ under Linux and reaches S0ix). For those links only, at the
+-// sleep action: save LnkCtl of both ends, clear ASPM L1 on both (L1 PM
+-// Substates may only be enabled while ASPM L1 is disabled, PCIe r6.0 5.5.4),
+-// set Enable Clock PM on the endpoint, program Control 2 / Control 1, then
+-// put the ASPM bits back (port first). At wake: ASPM L1 off, Control 1 /
+-// Control 2 back, LnkCtl restored (endpoint first). Function 0 only.
+-
++// FLMH RP10/SN740 only. Keep Linux aspm_calc_l12_info timing.
++// PCIe 5.5.4 requires ASPM L1 off when *setting ASPM substate enables*.
++// Never touch LnkCtl here. Refuse other substates and enable only bit 0.
++// Both ends must be D0, both L1.2 enables clear during timing changes.
+ static uint32_t l12TPowerOnUs(uint32_t cap)
+ {
+ 	static const uint32_t kScaleUs[4] = { 2, 10, 100, 0 };
+ 	return kScaleUs[(cap >> 16) & 3] * ((cap >> 19) & 0x1F);
+ }
+ 
++static constexpr uint32_t kRpL1ss = 0x00293c3f, kSn740L1ss = 0x00092017;
++static constexpr uint32_t kCmrt = 0x0000ff00, kTh = 0xe3ff0000, kTpo = 0xfb;
++
+ void S0ixStandby::l12Setup()
+ {
+-	l12Count = 0;
+-	char buf[512]; size_t n = 0; buf[0] = 0;
+-	for (uint32_t i = 0; i < pciCount && l12Count < kMaxL12; i++) {
+-		PciRec &p = pci[i];
+-		if (!p.dev || p.portType != 4 || !p.pcieCap) continue;            // root ports only
+-		uint8_t sec = p.dev->configRead8(0x19);
+-		if (!sec) continue;
+-		int d = -1;
+-		for (uint32_t j = 0; j < pciCount; j++)
+-			if (pci[j].bus == sec && pci[j].slot == 0 && pci[j].fn == 0) { d = (int)j; break; }
+-		if (d < 0) continue;
+-		PciRec &e = pci[d];
+-		const char *why = nullptr;
+-		uint32_t pc = 0, dc = 0;
+-		bool clkpm = false;
+-		if (!p.l1ssCap || !e.l1ssCap || !e.pmCap || !e.pcieCap) why = "no L1 PM Substates";
+-		else {
+-			pc = p.dev->configRead32(p.l1ssCap + 4);
+-			dc = e.dev->configRead32(e.l1ssCap + 4);
+-			if (!(pc & dc & 0x01) || !(pc & dc & 0x10)) why = "PCI-PM L1.2 not supported on both ends";
+-			else if (!(e.dev->configRead16(e.pcieCap + 0x10) & (1u << 8))) {
+-				const bool capClk = (e.dev->configRead32(e.pcieCap + 0x0C) & (1u << 18)) != 0;
+-				// Clock PM must match on all functions of a device (Linux sets it
+-				// on every function): only single-function endpoints here.
+-				const bool multi = (e.dev->configRead8(0x0E) & 0x80) != 0;
+-				if (l12ClkPM && capClk && !multi) clkpm = true;
+-				else why = !capClk ? "CLKREQ# not enabled on the endpoint"
+-				         : multi ? "CLKREQ# not enabled on the endpoint (multi-function: -s0ixclkpm doesn't apply)"
+-				         : "CLKREQ# not enabled on the endpoint (it advertises Clock PM: -s0ixclkpm)";
+-			}
+-		}
+-		if (why) {
+-			snCat(buf, sizeof(buf), n, snprintf(buf + n, sizeof(buf) - n, "%s%02x:%02x.%x -> %02x:00.0: %s",
+-			      n ? "; " : "", p.bus, p.slot, p.fn, sec, why));
+-			continue;
+-		}
+-		L12Link &l = l12[l12Count++];
+-		l = L12Link {};
+-		l.port = (uint8_t)i; l.ep = (uint8_t)d; l.clkpm = clkpm;
+-		uint32_t cmrt = ((pc >> 8) & 0xFF) > ((dc >> 8) & 0xFF) ? ((pc >> 8) & 0xFF) : ((dc >> 8) & 0xFF);
+-		uint32_t tpo = l12TPowerOnUs(pc) >= l12TPowerOnUs(dc) ? pc : dc;
+-		l.ctl2 = (((tpo >> 19) & 0x1F) << 3) | ((tpo >> 16) & 3);
+-		uint64_t ns = (2ULL + 4ULL + cmrt + l12TPowerOnUs(tpo)) * 1000ULL;
+-		uint32_t scale = 0, value = (uint32_t)ns;
+-		static const uint64_t kUnit[6] = { 1, 32, 1024, 32768, 1048576, 33554432 };
+-		while (scale < 5 && ns > kUnit[scale] * 0x3FF) { scale++; value = (uint32_t)((ns + kUnit[scale] - 1) / kUnit[scale]); }
+-		uint32_t th = (scale << 29) | ((value & 0x3FF) << 16);
+-		l.ctl1Port = th | (cmrt << 8) | 0x01;
+-		l.ctl1Dev = th | 0x01;
+-		snCat(buf, sizeof(buf), n, snprintf(buf + n, sizeof(buf) - n,
+-		      "%s%02x:%02x.%x -> %02x:00.0 %04x:%04x: armed%s (ctl1 port 0x%08x, device 0x%08x, ctl2 0x%02x, threshold %llu ns)",
+-		      n ? "; " : "", p.bus, p.slot, p.fn, sec, e.vid, e.did, clkpm ? " with CLKREQ# (-s0ixclkpm)" : "",
+-		      l.ctl1Port, l.ctl1Dev, l.ctl2, ns));
++	const char *key = "PCI-PM L1.2 (sleep)";
++	if (cpuModel != 0xaa || !l12NoClkPM || !publishTimer || !l12Timer) {
++		setProperty(key, "D0 skipped: need MTL, -s0ixl12noclkpm and publish timers");
++		return;
++	}
++	PciRec *rp = nullptr, *ep = nullptr;
++	for (uint32_t i = 0; i < pciCount; ++i) {
++		PciRec &r = pci[i];
++		if (!r.dev || !r.valid || r.fn || r.pmCap < 0x40 || r.pmCap > 0xf8 ||
++		    r.pcieCap < 0x40 || r.pcieCap > 0xd4 || ((r.pmCap | r.pcieCap) & 3) ||
++		    r.l1ssCap < 0x100 || r.l1ssCap > 0xff0 || (r.l1ssCap & 3)) continue;
++		if (!r.bus && r.slot == 6 && r.portType == 4 && r.vid == 0x8086 && r.did == 0x7eca) rp = &r;
++		if (r.bus == 1 && !r.slot && !r.portType && r.vid == 0x15b7 && r.did == 0x5017) ep = &r;
++	}
++	if (!rp || !ep || rp->dev->configRead8(0x19) != 1 || (ep->dev->configRead8(0x0e) & 0x80) ||
++	    rp->l1ssCapReg != kRpL1ss || ep->l1ssCapReg != kSn740L1ss ||
++	    !(ep->devCtl2 & 0x400) || (ep->lnkCtl & 0x100) ||
++	    (l12ClkPM && (ep->lnkCap & (1u << 18)))) {
++		setProperty(key, "D0 skipped: RP10/SN740 link mismatch");
++		return;
+ 	}
+-	setProperty("PCI-PM L1.2 (sleep)", n ? buf : "no eligible root-port link");
+-	LOG("L1.2 %s", n ? buf : "no eligible link");
++	const uint32_t pc = rp->l1ssCapReg, dc = ep->l1ssCapReg;
++	uint32_t cmrt = ((pc >> 8) & 0xFF) > ((dc >> 8) & 0xFF) ? ((pc >> 8) & 0xFF) : ((dc >> 8) & 0xFF);
++	uint32_t tpo = l12TPowerOnUs(pc) >= l12TPowerOnUs(dc) ? pc : dc;
++	l12Tpo = (((tpo >> 19) & 0x1F) << 3) | ((tpo >> 16) & 3);
++	uint64_t ns = (2ULL + 4ULL + cmrt + l12TPowerOnUs(tpo)) * 1000ULL;
++	uint32_t scale = 0, value = (uint32_t)ns;
++	static const uint64_t kUnit[6] = { 1, 32, 1024, 32768, 1048576, 33554432 };
++	while (scale < 5 && ns > kUnit[scale] * 0x3FF) { scale++; value = (uint32_t)((ns + kUnit[scale] - 1) / kUnit[scale]); }
++	uint32_t th = (scale << 29) | ((value & 0x3FF) << 16);
++	l12PortCtl = th | (cmrt << 8) | 1;
++	l12DevCtl = th | 1;
++
++	// IOService.h: registerInterestedDriver returns capability flags.
++	// Zero is valid when the current state is still undefined.
++	if (!ep12) {
++		port12 = rp;
++		ep12 = ep;
++		ep12->dev->registerInterestedDriver(this);
++	}
++	l12Root = getPMRootDomain();
++	if (!l12Root) {
++		setProperty(key, "D0 waiting for PM root domain");
++		return;
++	}
++	l12Root->registerInterestedDriver(this);
++	char buf[192];
++	snprintf(buf, sizeof(buf), "00:06.0 -> 01:00.0 15b7:5017 SN740 D0 pre-notify, CTL1 %08x/%08x CTL2 %02x threshold %llu ns",
++	         l12PortCtl, l12DevCtl, l12Tpo, ns);
++	setProperty(key, buf);
+ }
+ 
+-// L1 PM Substates Control 1 fields (PCIe r6.0 7.8.3.3)
+-static const uint32_t kL1ssL12Mask  = 0x00000005;   // PCI-PM L1.2 | ASPM L1.2 enables
+-static const uint32_t kL1ssCmrt     = 0x0000FF00;   // Common_Mode_Restore_Time
+-static const uint32_t kL1ssTh       = 0xE3FF0000;   // LTR_L1.2_THRESHOLD scale | value
+-static const uint32_t kL1ssCtl2Mask = 0x000000FB;   // T_POWER_ON value | scale
++void S0ixStandby::l12Stop()
++{
++	if (!l12Lock) return;
++	IOLockLock(l12Lock);
++	l12Stopping = true;
++	l12Window = l12WakeReady = false;
++	IOLockUnlock(l12Lock);
++	// Never wait for a callback while holding its lock.
++	if (l12Root) l12Root->deRegisterInterestedDriver(this);
++	if (ep12 && ep12->dev) ep12->dev->deRegisterInterestedDriver(this);
++	if (l12Timer) {
++		l12Timer->cancelTimeout();
++		if (workLoop) workLoop->removeEventSource(l12Timer);
++	}
++	IOLockLock(l12Lock);
++	l12Root = nullptr;
++	port12 = ep12 = nullptr;
++	IOLockUnlock(l12Lock);
++}
++
++void S0ixStandby::l12Capture(L12Pair &pair)
++{
++	if (!l12EpOn) { pair = {}; return; }
++	auto read = [](PciRec &r, L12Regs &v) {
++		v = {};
++		if (r.dev->configRead32(0) != ((uint32_t)r.did << 16 | r.vid)) return;
++		v.pm = r.dev->configRead16(r.pmCap + 4);
++		v.ctl = r.dev->configRead16(r.pcieCap + 0x10);
++		v.sta = r.dev->configRead16(r.pcieCap + 0x12);
++		v.c1 = r.dev->configRead32(r.l1ssCap + 8);
++		v.c2 = r.dev->configRead32(r.l1ssCap + 12);
++		v.valid = v.pm != 0xffff && v.ctl != 0xffff && v.sta != 0xffff && v.c1 != ~0u && v.c2 != ~0u;
++	};
++	read(*port12, pair.rp);
++	read(*ep12, pair.ep);
++}
++
++bool S0ixStandby::l12D0()
++{
++	return l12EpOn && !isInactive() && !l12Stopping && !port12->dev->isInactive() && !ep12->dev->isInactive() &&
++	       port12->dev->configRead32(0) == 0x7eca8086 &&
++	       ep12->dev->configRead32(0) == 0x501715b7 &&
++	       !(port12->dev->configRead16(port12->pmCap + 4) & 3) &&
++	       !(ep12->dev->configRead16(ep12->pmCap + 4) & 3);
++}
++
++// Single write site. Compare both ends with our last verified image before
++// each step. Never write a PM capability, LnkCtl, or another device's state.
++bool S0ixStandby::l12Write(PciRec &r, L12Regs &known, bool ctl2, uint32_t val)
++{
++	auto matches = [](PciRec &d, const L12Regs &v) {
++		return d.dev->configRead32(d.l1ssCap + 8) == v.c1 &&
++		       d.dev->configRead32(d.l1ssCap + 12) == v.c2;
++	};
++	uint32_t &prev = ctl2 ? known.c2 : known.c1;
++	if (prev == val) return true;
++	if (ctl2 || ((prev ^ val) & ~1u)) {
++		if ((expected.rp.c1 | expected.ep.c1) & 15u) return false;
++	} else if ((val & 1) ? (&r == ep12 && !(expected.rp.c1 & 1))
++	                     : (&r == port12 && (expected.ep.c1 & 1))) return false;
++	if (!l12D0() || !matches(*port12, expected.rp) || !matches(*ep12, expected.ep)) return false;
++	const uint16_t off = r.l1ssCap + (ctl2 ? 12 : 8);
++	r.dev->configWrite32(off, val);
++	// An unreadable write may also have been dropped. Keep both possibilities
++	// until a valid snapshot tells us which one reached the device.
++	const uint32_t seen = r.dev->configRead32(off);
++	L12Regs &att = (&r == port12) ? attempted.rp : attempted.ep;
++	uint32_t &target = ctl2 ? att.c2 : att.c1;
++	if (seen == ~0u) {
++		target = val;
++		return false;
++	}
++	if (seen != val) return false;
++	prev = target = val;
++	return true;
++}
+ 
+-// Linux order (aspm.c): ASPM L1 off, downstream first; L1.2 enables off,
+-// downstream first; T_POWER_ON both ends; CMRT in the upstream port;
+-// thresholds both ends; L1.2 enables on, upstream first; ASPM back, upstream
+-// first. Fields are changed with read-modify-write; other bits stay as they were.
+ void S0ixStandby::l12Apply()
+ {
+-	l12Applied = l12AlreadyOn = l12NotD3 = l12ClkSet = 0;
+-	for (uint32_t i = 0; i < l12Count; i++) {
+-		L12Link &l = l12[i];
+-		l.active = false;
+-		PciRec &p = pci[l.port], &e = pci[l.ep];
+-		if (!p.dev || !e.dev) continue;
+-		if ((e.dev->configRead16(e.pmCap + 4) & 3) != 3) { l12NotD3++; continue; }
+-		uint32_t p1 = p.dev->configRead32(p.l1ssCap + 8), d1 = e.dev->configRead32(e.l1ssCap + 8);
+-		// Already on is left alone only if T_POWER_ON is also what we would
+-		// program on both ends; firmware sometimes enables L1.2 with ctl2 0.
+-		if ((p1 & 1) && (d1 & 1) &&
+-		    (p.dev->configRead32(p.l1ssCap + 0x0C) & kL1ssCtl2Mask) == l.ctl2 &&
+-		    (e.dev->configRead32(e.l1ssCap + 0x0C) & kL1ssCtl2Mask) == l.ctl2) { l12AlreadyOn++; continue; }
+-		l.saved[0] = p1; l.saved[1] = p.dev->configRead32(p.l1ssCap + 0x0C);
+-		l.saved[2] = d1; l.saved[3] = e.dev->configRead32(e.l1ssCap + 0x0C);
+-		l.lnkSaved[0] = p.dev->configRead16(p.pcieCap + 0x10);
+-		l.lnkSaved[1] = e.dev->configRead16(e.pcieCap + 0x10);
+-		const uint16_t epClk = l.clkpm ? (uint16_t)(1u << 8) : 0;
+-
+-		// ASPM L1 off (endpoint first); CLKREQ# on with -s0ixclkpm.
+-		e.dev->configWrite16(e.pcieCap + 0x10, (uint16_t)((l.lnkSaved[1] & ~0x0003u) | epClk));
+-		p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)(l.lnkSaved[0] & ~0x0003u));
+-		// L1.2 enables off while the timing fields change (endpoint first).
+-		e.dev->configWrite32(e.l1ssCap + 8, d1 & ~kL1ssL12Mask);
+-		p.dev->configWrite32(p.l1ssCap + 8, p1 & ~kL1ssL12Mask);
+-		// T_POWER_ON on both ends.
+-		p.dev->configWrite32(p.l1ssCap + 0x0C, (l.saved[1] & ~kL1ssCtl2Mask) | l.ctl2);
+-		e.dev->configWrite32(e.l1ssCap + 0x0C, (l.saved[3] & ~kL1ssCtl2Mask) | l.ctl2);
+-		// CMRT (port) and thresholds (both), enables still off.
+-		uint32_t np = (p1 & ~(kL1ssL12Mask | kL1ssCmrt | kL1ssTh)) | (l.ctl1Port & (kL1ssCmrt | kL1ssTh));
+-		uint32_t nd = (d1 & ~(kL1ssL12Mask | kL1ssTh)) | (l.ctl1Dev & kL1ssTh);
+-		p.dev->configWrite32(p.l1ssCap + 8, np);
+-		e.dev->configWrite32(e.l1ssCap + 8, nd);
+-		// L1.2 enables on: what was set before plus PCI-PM L1.2 (port first).
+-		p.dev->configWrite32(p.l1ssCap + 8, np | (p1 & kL1ssL12Mask) | 1u);
+-		e.dev->configWrite32(e.l1ssCap + 8, nd | (d1 & kL1ssL12Mask) | 1u);
+-		// ASPM back as macOS had it (port first); CLKREQ# stays on for the halt.
+-		p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
+-		e.dev->configWrite16(e.pcieCap + 0x10, (uint16_t)(l.lnkSaved[1] | epClk));
+-		if (l.clkpm) l12ClkSet++;
+-		l.active = true;
+-		l12Applied++;
++	auto &t = l12Trace;
++	l12Capture(t.before);
++	const L12Regs &p = t.before.rp, &e = t.before.ep;
++	if (l12Owned) { t.result = "prior restore pending"; return; }
++	t.recovery = "none";
++	if (!p.valid || !e.valid || ((p.pm | e.pm) & 3) || !l12D0()) {
++		t.result = "invalid or not D0"; return;
++	}
++	const uint16_t devCtl2 = ep12->dev->configRead16(ep12->pcieCap + 0x28);
++	if (((p.c1 | e.c1) & 15) || ((p.ctl | e.ctl) & 0x100) || !(p.ctl & e.ctl & 2) ||
++	    ((p.sta | e.sta) & 0x800) || port12->dev->configRead8(0x19) != 1 ||
++	    port12->dev->configRead32(port12->l1ssCap + 4) != kRpL1ss ||
++	    ep12->dev->configRead32(ep12->l1ssCap + 4) != kSn740L1ss ||
++	    devCtl2 == 0xffff || !(devCtl2 & 0x400)) {
++		t.result = "substate busy or link changed"; return;
++	}
++	original = attempted = expected = t.before;
++	l12Owned = true;
++	l12OwnerGen = t.sleepGen;
++	t.recovery = "pending D0";
++	L12Regs &a = expected.rp, &b = expected.ep;
++	// T_POWER_ON on both ends, CMRT on RP, same LTR threshold on both.
++	// No other L1SS enables allowed above. Enable RP first, SN740 last.
++	bool ok = l12Write(*port12, a, true, (p.c2 & ~kTpo) | l12Tpo) &&
++	          l12Write(*ep12, b, true, (e.c2 & ~kTpo) | l12Tpo) &&
++	          l12Write(*port12, a, false, (p.c1 & ~(kCmrt | kTh)) | (l12PortCtl & ~1u)) &&
++	          l12Write(*ep12, b, false, (e.c1 & ~kTh) | (l12DevCtl & ~1u)) &&
++	          l12Write(*port12, a, false, a.c1 | 1u) &&
++	          l12Write(*ep12, b, false, b.c1 | 1u);
++	l12Capture(t.after);
++	auto same = [](const L12Regs &v, const L12Regs &goal) {
++		return v.valid && !(v.pm & 3) && v.c1 == goal.c1 && v.c2 == goal.c2;
++	};
++	if (ok && same(t.after.rp, a) && same(t.after.ep, b)) t.result = "D0 verified";
++	else {
++		t.result = "D0 transaction interrupted";
++		t.recovery = l12Restore(); // bounded rollback, same D0 and ownership guards
++	}
++}
++
++const char *S0ixStandby::l12Restore()
++{
++	if (!l12Owned || !l12D0()) return "pending D0";
++	L12Pair now;
++	l12Capture(now);
++	if (!now.rp.valid || !now.ep.valid || ((now.rp.pm | now.ep.pm) & 3) || !l12D0())
++		return "pending D0";
++	auto ours = [](const L12Regs &v, const L12Regs &old, const L12Regs &last, const L12Regs &att) {
++		// Allow Apple's saved-image restore to drop bit 0 or revert a
++		// whole register. Don't fight a new policy or unrelated changes.
++		auto match = [](uint32_t value, uint32_t saved, uint32_t verified, uint32_t tried) {
++			return value == saved || value == verified || value == (verified & ~1u) ||
++			       value == tried || value == (tried & ~1u);
++		};
++		return match(v.c1, old.c1, last.c1, att.c1) && match(v.c2, old.c2, last.c2, att.c2);
++	};
++	if (!ours(now.rp, original.rp, expected.rp, attempted.rp) ||
++	    !ours(now.ep, original.ep, expected.ep, attempted.ep)) {
++		l12Owned = false;
++		LOG("L1.2 #%u: foreign config, released", l12OwnerGen);
++		return "foreign config, released";
++	}
++	attempted = expected = now;
++	L12Regs &a = expected.rp, &b = expected.ep;
++	// Disable EP first, then RP. Only restore timing after both are off.
++	if (l12Write(*ep12, b, false, b.c1 & ~1u) &&
++	    l12Write(*port12, a, false, a.c1 & ~1u) &&
++	    l12Write(*port12, a, true, original.rp.c2) &&
++	    l12Write(*ep12, b, true, original.ep.c2) &&
++	    l12Write(*port12, a, false, original.rp.c1) &&
++	    l12Write(*ep12, b, false, original.ep.c1)) {
++		l12Owned = false;
++		return "D0 restored";
+ 	}
+-	l12Ran = l12Count != 0;
+-}
+-
+-void S0ixStandby::l12Restore()
+-{
+-	for (uint32_t i = l12Count; i-- > 0;) {
+-		L12Link &l = l12[i];
+-		if (!l.active) continue;
+-		PciRec &p = pci[l.port], &e = pci[l.ep];
+-		const uint16_t epClk = l.clkpm ? (uint16_t)(1u << 8) : 0;
+-		// ASPM L1 off (endpoint first).
+-		e.dev->configWrite16(e.pcieCap + 0x10, (uint16_t)((l.lnkSaved[1] & ~0x0003u) | epClk));
+-		p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)(l.lnkSaved[0] & ~0x0003u));
+-		// L1.2 enables off (endpoint first), then the saved timing.
+-		e.dev->configWrite32(e.l1ssCap + 8, l.saved[2] & ~kL1ssL12Mask);
+-		p.dev->configWrite32(p.l1ssCap + 8, l.saved[0] & ~kL1ssL12Mask);
+-		p.dev->configWrite32(p.l1ssCap + 0x0C, l.saved[1]);
+-		e.dev->configWrite32(e.l1ssCap + 0x0C, l.saved[3]);
+-		// Saved Control 1 (any enables macOS had back, port first).
+-		p.dev->configWrite32(p.l1ssCap + 8, l.saved[0]);
+-		e.dev->configWrite32(e.l1ssCap + 8, l.saved[2]);
+-		// LnkCtl as macOS had it (ASPM, CLKREQ#), port first.
+-		p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
+-		e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
+-		l.active = false;
++	LOG("L1.2 #%u: restore interrupted", l12OwnerGen);
++	return "restore interrupted";
++}
++
++// Called with l12Lock held. An earlier transaction can still own the link
++// after a skipped sleep. Never attach its outcome to the skipped snapshot.
++void S0ixStandby::l12Recover()
++{
++	const char *status = l12Restore();
++	if (l12Owned && l12Retries >= kL12MaxRetries) {
++		status = "D0 retry exhausted";
++		LOG("L1.2 #%u: %s", l12OwnerGen, status);
++	} else if (!isInactive() && (l12Owned || !l12Retries)) {
++		// A successful retry already runs on the publishing workloop.
++		if (l12Timer->setTimeoutMS(l12Owned ? 100 : 10) == kIOReturnSuccess)
++			l12TimerGen = l12Last.sleepGen;
++		else if (l12Owned) {
++			status = "D0 retry timer unavailable";
++			LOG("L1.2 #%u: %s", l12OwnerGen, status);
++		}
+ 	}
++	if (l12OwnerGen == l12Last.sleepGen) l12Last.recovery = status;
++}
++
++void S0ixStandby::l12Publish()
++{
++	IOLockLock(l12Lock);
++	const auto t = l12Last;
++	IOLockUnlock(l12Lock);
++	char buf[320];
++	auto held = [&](const L12Pair &v) {
++		if (!t.after.rp.valid || !t.after.ep.valid || !v.rp.valid || !v.ep.valid) return "unknown";
++		return v.rp.c1 == t.after.rp.c1 && v.rp.c2 == t.after.rp.c2 &&
++		       v.ep.c1 == t.after.ep.c1 && v.ep.c2 == t.after.ep.c2 ? "same" : "changed";
++	};
++	snprintf(buf, sizeof(buf), "#%u %s, CTL1/2 vs post-write: SleepAction %s, WakeAction %s, restore: %s",
++	         t.sleepGen, t.result ? t.result : "no endpoint sleep pre-notify", held(t.halt), held(t.wake),
++	         t.recovery ? t.recovery : "n/a");
++	setProperty("PCI-PM L1.2 last sleep", buf);
+ }
+diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
+index 12c1d75..f801277 100644
+--- a/S0ixStandby/S0ixStandby.cpp
++++ b/S0ixStandby/S0ixStandby.cpp
+@@ -53,10 +53,8 @@
+ //                          the PCH I219 (S0ixPci.cpp, #14)
+ //              -s0ixpcidump  read-only PCIe link PM and PMC LTR report (S0ixPci.cpp)
+ //              s0ixltrignore=N  PMC LTR_IGNORE |= N for the Deep Idle halt only
+-//              -s0ixl12    PCI-PM L1.2 on eligible root-port links for the halt
+-//                          (vikenzo196's S0ixSleep design, S0ixPci.cpp)
+-//              -s0ixclkpm  with -s0ixl12: also enable CLKREQ# (LnkCtl Clock PM) on
+-//                          endpoints that advertise it, for the halt only (#9)
++//              -s0ixl12 -s0ixl12noclkpm  FLMH RP10/SN740 D0 timing.
++//                          -s0ixclkpm never changes Clock PM in this build.
+ //              s0ixishdelay=S   -s0ixishpm bring-up not before S s awake (30)
+ //              -s0ixtpmidle  once at start: firmware TPM (Intel PTT) CRB go idle and
+ //                          locality relinquished, as Linux tpm_crb (S0ixTpm.cpp, #22)
+@@ -382,6 +380,7 @@ bool S0ixStandby::start(IOService *provider)
+ 	pciDump = bootArg("-s0ixpcidump");
+ 	l12Enabled = bootArg("-s0ixl12");
+ 	l12ClkPM = l12Enabled && bootArg("-s0ixclkpm");
++	l12NoClkPM = l12Enabled && bootArg("-s0ixl12noclkpm");
+ 	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixltrignore", &m, sizeof(m))) ltrIgnoreMask = m; }
+ 	{ uint32_t d = 0; if (PE_parse_boot_argn("s0ixishdelay", &d, sizeof(d)) && d <= 3600) ishDelayS = d; }
+ 	if (!solPM) setProperty("SOL PCI PM", "off (-s0ixnosold3)");
+@@ -463,6 +462,11 @@ bool S0ixStandby::start(IOService *provider)
+ 		publishTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::publishTimerFired);
+ 		if (publishTimer && workLoop->addEventSource(publishTimer) != kIOReturnSuccess)
+ 			OSSafeReleaseNULL(publishTimer);
++		if (l12NoClkPM && publishTimer && (l12Lock = IOLockAlloc())) {
++			l12Timer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::l12TimerFired);
++			if (l12Timer && workLoop->addEventSource(l12Timer) != kIOReturnSuccess)
++				OSSafeReleaseNULL(l12Timer);
++		}
+ 		if (d3Unbound) {
+ 			d3Lock = IOLockAlloc();
+ 			scanTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::scanTimerFired);
+@@ -581,6 +585,8 @@ void S0ixStandby::stop(IOService *provider)
+ 		battTimer->cancelTimeout();
+ 		if (workLoop) workLoop->removeEventSource(battTimer);
+ 	}
++	// battTimer can register PM interest. Drain it before l12Stop().
++	l12Stop();
+ 	IOService::stop(provider);
+ }
+ 
+@@ -591,6 +597,8 @@ void S0ixStandby::free()
+ 		IOSimpleLockFree(l);
+ 	}
+ 	OSSafeReleaseNULL(publishTimer);
++	OSSafeReleaseNULL(l12Timer);
++	if (l12Lock) { IOLockFree(l12Lock); l12Lock = nullptr; }
+ 	OSSafeReleaseNULL(scanTimer);
+ 	OSSafeReleaseNULL(liveTimer);
+ 	OSSafeReleaseNULL(gpuTimer);
+@@ -1073,11 +1081,14 @@ void S0ixStandby::scanUnbound()
+ 		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
+ 		if (!dev)
+ 			continue;
++		// Never admit RP10 to the generic D3 list, even on a bad class read.
++		if (!dev->getBusNumber() && dev->getDeviceNumber() == 6 && !dev->getFunctionNumber())
++			continue;
+ 		uint32_t cls = dev->configRead32(kIOPCIConfigClassCode) >> 8;   // class/subclass/prog-if
+ 		uint8_t base = (cls >> 16) & 0xFF;
+ 		if (dev->getClient())                         // has a driver (or a nub)
+ 			continue;
+-		if (base == 0x06 || base == 0x03 || base == 0x05)   // bridges, display, memory: never
++		if (base == 0x06 || base == 0x03 || base == 0x05 || base == 0x04)   // bridges, display, memory, multimedia/audio (SimpleHDA): never
+ 			continue;
+ 		if (ishPM && dev->getBusNumber() == 0 && dev->getDeviceNumber() == 0x12 && dev->getFunctionNumber() == 0 &&
+ 		    (dev->configRead32(kIOPCIConfigVendorID) & 0xFFFFu) == 0x8086u)
+@@ -2525,6 +2536,61 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ }
+ 
++// Root PM pre-notify precedes child power-down, including dark sleep.
++// Wait for the *endpoint* pre-notify so its PM transition cannot advance
++// through IOPCIDevice::setPowerState while this synchronous callback runs.
++IOReturn S0ixStandby::powerStateWillChangeTo(IOPMPowerFlags flags, unsigned long state, IOService *device)
++{
++	if (!l12Lock || isInactive()) return kIOPMAckImplied;
++	bool drain = false;
++	IOLockLock(l12Lock);
++	if (!l12Stopping && device && device == l12Root) {
++		l12Window = (flags & kIOPMSleepCapability) != 0;
++		if (l12Window) {
++			l12WakeReady = false;
++			drain = l12TimerGen != 0;
++			l12TimerGen = 0;
++			l12Trace = {};
++			l12Trace.sleepGen = sleepCount + 1;
++		}
++	} else if (!l12Stopping && ep12 && device == ep12->dev &&
++	           (state == kIOPCIDeviceOffState || state == kIOPCIDeviceDozeState)) {
++		drain = l12TimerGen != 0;
++		l12TimerGen = 0;
++		if (l12Window) {
++			l12Window = false;
++			OSObject *obj = l12Root->copyProperty("IOPMSystemSleepType");
++			OSNumber *type = OSDynamicCast(OSNumber, obj);
++			if (type && type->unsigned32BitValue() == kSleepTypeDeepIdle) l12Apply();
++			else l12Trace.result = "no early Deep Idle type";
++			OSSafeReleaseNULL(obj);
++		}
++		// Finish the D0 pre-notify transaction before handing off to the bridge.
++		l12EpOn = false;
++	}
++	IOLockUnlock(l12Lock);
++	// Drain the previous one-shot before the next cycle can rearm it.
++	if (drain) l12Timer->cancelTimeout();
++	return kIOPMAckImplied;
++}
++
++IOReturn S0ixStandby::powerStateDidChangeTo(IOPMPowerFlags, unsigned long state, IOService *device)
++{
++	if (!l12Lock || isInactive()) return kIOPMAckImplied;
++	IOLockLock(l12Lock);
++	if (device && device == l12Root)
++		l12Window = false;
++	else if (!l12Stopping && ep12 && device == ep12->dev && state == kIOPCIDeviceOnState) {
++		// Only a real power transition starts a fresh retry budget.
++		if (!l12EpOn && l12Owned) l12Retries = 0;
++		l12EpOn = true;
++		if (l12WakeReady && l12Owned && !l12TimerGen && l12Retries < kL12MaxRetries)
++			l12Recover(); // PCI config restore precedes this PM acknowledgement
++	}
++	IOLockUnlock(l12Lock);
++	return kIOPMAckImplied;
++}
++
+ void S0ixStandby::onSleep()
+ {
+ 	lastSleepType = 0;
+@@ -2554,7 +2620,15 @@ void S0ixStandby::onSleep()
+ 	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
+-	if (lastSleepType == kSleepTypeDeepIdle && l12Enabled) l12Apply(); else l12Ran = false;
++	if (l12Lock) {
++		IOLockLock(l12Lock);
++		l12Window = l12WakeReady = false;
++		l12TimerGen = 0;
++		l12Trace.sleepGen = sleepCount + 1;
++		if (ep12 && !l12Stopping)
++			l12Capture(l12Trace.halt); // SleepAction only, never interrupt-off Quiesce
++		IOLockUnlock(l12Lock);
++	}
+ 	if (pciDump) pciSleep();
+ 	lpmSleepValid = false;
+ 	// The LPM registers sit in the same PMC page as the SLP_S0 counter only
+@@ -2608,7 +2682,17 @@ void S0ixStandby::onWake()
+ 		rtcBlockCount++;
+ 	}
+ 	ltrIgnoreWake();
+-	if (l12Enabled) l12Restore();
++	if (l12Lock) {
++		IOLockLock(l12Lock);
++		if (ep12 && !l12Stopping) {
++			l12Capture(l12Trace.wake); // WakeAction, before driver resume, possibly still D3
++			l12Last = l12Trace;
++			l12Trace = {};
++			l12Retries = 0;
++			l12WakeReady = true;
++		}
++		IOLockUnlock(l12Lock);
++	}
+ 	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
+ 	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
+ 	// switch it off for the whole session when ACPI had already re-enabled it,
+@@ -2690,6 +2774,27 @@ void S0ixStandby::onWake()
+ 		publishTimer->setTimeoutMS(500);
+ }
+ 
++// The normal 500 ms publication also schedules a 15 s display check.
++// Refresh only L1.2 on the same workloop, leaving both deadlines intact.
++void S0ixStandby::l12TimerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	S0ixStandby *self = OSDynamicCast(S0ixStandby, owner);
++	if (!self || self->isInactive() || !self->l12Lock) return;
++	IOLockLock(self->l12Lock);
++	bool refresh = false;
++	if (!self->l12Stopping && self->l12EpOn && self->l12WakeReady && sender == self->l12Timer &&
++	    self->l12TimerGen && self->l12TimerGen == self->l12Last.sleepGen) {
++		self->l12TimerGen = 0;
++		if (self->l12Owned) {
++			++self->l12Retries;
++			self->l12Recover();
++		}
++		refresh = !self->l12TimerGen && self->l12OwnerGen == self->l12Last.sleepGen;
++	}
++	IOLockUnlock(self->l12Lock);
++	if (refresh && !self->pendingPublish) self->l12Publish();
++}
++
+ void S0ixStandby::publishTimerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	S0ixStandby *self = OSDynamicCast(S0ixStandby, owner);
+@@ -2810,12 +2915,7 @@ void S0ixStandby::publish()
+ 		publishPci("PCIe link PM (awake)", false);
+ 	}
+ 	publishLtr();
+-	if (l12Enabled && l12Ran) {
+-		char lb[192];
+-		snprintf(lb, sizeof(lb), "%u link(s) set to PCI-PM L1.2 for the halt (CLKREQ# enabled on %u by -s0ixclkpm), %u already on, %u skipped (endpoint not in D3hot)",
+-		         l12Applied, l12ClkSet, l12AlreadyOn, l12NotD3);
+-		setProperty("PCI-PM L1.2 last sleep", lb);
+-	}
++	if (ep12) l12Publish();
+ 	if (ltrIgnoreMask && ltrIgnoreDone) {
+ 		char lb[96];
+ 		snprintf(lb, sizeof(lb), "LTR_IGNORE 0x%08x -> 0x%08x for the halt, restored at wake", ltrIgnoreSaved, ltrIgnoreHalt);
+diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
+index dead6d2..5cc9a68 100644
+--- a/S0ixStandby/S0ixStandby.hpp
++++ b/S0ixStandby/S0ixStandby.hpp
+@@ -29,6 +29,8 @@ class S0ixStandby : public IOService {
+ 
+ public:
+ 	bool start(IOService *provider) override;
++	IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) override;
++	IOReturn powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *) override;
+ 	void stop(IOService *provider) override;
+ 	void free() override;
+ 
+@@ -380,20 +382,42 @@ private:
+ 	PciRec pci[kMaxPci] {};
+ 	uint32_t pciCount {0};
+ 	bool pciDump {false}, pciScanned {false};
+-	// -s0ixl12: PCI-PM L1.2 on root-port links for the halt (S0ixPci.cpp)
+-	static constexpr uint32_t kMaxL12 = 6;
+-	struct L12Link {
+-		uint8_t port, ep;              // indexes into pci[]
+-		uint32_t ctl1Port, ctl1Dev, ctl2, saved[4];
+-		uint16_t lnkSaved[2];          // LnkCtl of port, endpoint at the sleep action
+-		bool active, clkpm;            // clkpm: CLKREQ# enabled by -s0ixclkpm
++	// FLMH RP10/SN740 only. Endpoint PM and bounded D0 recovery only.
++	struct L12Regs {
++		uint16_t pm, ctl, sta;
++		uint32_t c1, c2;
++		bool valid;
++	};
++	struct L12Pair { L12Regs rp, ep; };
++	struct L12Trace {
++		L12Pair before, after, halt, wake;
++		uint32_t sleepGen;
++		const char *result, *recovery;
+ 	};
+-	L12Link l12[kMaxL12] {};
+-	uint32_t l12Count {0}, l12Applied {0}, l12AlreadyOn {0}, l12NotD3 {0}, l12ClkSet {0};
+-	bool l12Enabled {false}, l12Ran {false}, l12ClkPM {false};
++	L12Trace l12Trace {}, l12Last {};
++	L12Pair original {}, expected {}, attempted {};
++	IOService *l12Root {nullptr};
++	IOTimerEventSource *l12Timer {nullptr};
++	// Serializes PM notifications, wake snapshots and workloop retries.
++	IOLock *l12Lock {nullptr};
++	bool l12EpOn {true};
++	bool l12WakeReady {false}, l12Stopping {false};
++	static constexpr uint32_t kL12MaxRetries = 15;
++	uint32_t l12OwnerGen {}, l12TimerGen {}, l12Retries {};
++	PciRec *port12 {nullptr}, *ep12 {nullptr};
++	bool l12Enabled {false}, l12ClkPM {false}, l12NoClkPM {false};
++	bool l12Window {false}, l12Owned {false};
++	uint32_t l12PortCtl {}, l12DevCtl {}, l12Tpo {};
+ 	void l12Setup();
++	void l12Stop();
++	void l12Capture(L12Pair &pair);
++	bool l12D0();
++	bool l12Write(PciRec &r, L12Regs &known, bool ctl2, uint32_t val);
+ 	void l12Apply();
+-	void l12Restore();
++	const char *l12Restore();
++	void l12Recover();
++	void l12Publish();
++	static void l12TimerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	void setupPciDump();
+ 	void pciCapture(PciRec &r);
+ 	void pciSleep();

@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+"""Unified Whole-System Monorepo CLI for matebook-hackintosh.
+
+Orchestrates read-only live telemetry (`status`), the 120 Hz 6-layer native Mac
+parity gate (`gate`), cross-module offline invariant & unit-test checks (`check`),
+isolated live benchmarks (`bench`), and lock-guarded builds (`build`) across
+`intelxe-mtl/` and `matebook14-native/`.
+
+Safety: Never mounts or writes EFI, never writes NVRAM, never modifies /Library,
+/System, or pmset power policy, and strictly rejects output writes into frozen
+reference repositories, protected system paths, or efi-backup-* directories.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent
+INTELXE_REPO = ROOT / "intelxe-mtl"
+NATIVE_REPO = ROOT / "matebook14-native"
+FASTBUILD = ROOT / "fastbuild"
+UUID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+SAFE_BOOTARG_FLAGS = frozenset({
+    "-intelxe_allow_mtl", "-intelxefb_allow_mtl", "-intelxe_nofb",
+    "-flmhpm", "-hctput",
+})
+SAFE_BOOTARG_KV_RES: dict[str, re.Pattern[str]] = {
+    "intelxe_surfvram": re.compile(r"^[0-3]$"),
+    "flmhpmepp": re.compile(r"^(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$"),
+    "flmhpmeppbat": re.compile(r"^(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$"),
+    "hcpower": re.compile(r"^\d{1,2},\d{1,2}$"),
+    "hcboost": re.compile(r"^\d{1,2}$"),
+    "itlwm_mtl_internal_aux": re.compile(r"^[01]$"),
+    "itlwm_he": re.compile(r"^[01]$"),
+    "ibtidle": re.compile(r"^[01]$"),
+    "revcpu": re.compile(r"^[01]$"),
+}
+
+
+def _resolve_caller_path(val: str, caller_cwd: Path) -> Path:
+    p = Path(val).expanduser()
+    return (p if p.is_absolute() else (caller_cwd / p)).resolve()
+
+
+def _guard_output_path(
+    target: Path,
+    label: str,
+    *,
+    forbid_active_repos: bool = False,
+    input_path: Path | None = None,
+) -> Path:
+    resolved = target.expanduser().resolve()
+    lower_parts = [p.lower() for p in resolved.parts]
+    if any(p.startswith("efi-backup") for p in lower_parts):
+        raise ValueError(f"refusing {label} inside read-only backup path: {resolved}")
+
+    forbidden_roots = [
+        ROOT / "Snapdragon-Hackintosh",
+        ROOT / "hackintosh-matebook14-tahoe",
+        ROOT / "mtl-scheduler-lab",
+        ROOT / "qos-study",
+        Path("/System"),
+        Path("/Library"),
+        Path("/Volumes"),
+        Path("/usr"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/etc"),
+        Path("/dev"),
+    ]
+    if forbid_active_repos:
+        forbidden_roots += [INTELXE_REPO, NATIVE_REPO]
+    existing_forbidden = [p.resolve() for p in forbidden_roots if p.exists()]
+
+    cur = resolved
+    while True:
+        if cur.exists():
+            for fb in existing_forbidden:
+                try:
+                    if os.path.samefile(cur, fb):
+                        raise ValueError(
+                            f"refusing {label} inside protected/frozen directory {fb}: {resolved}"
+                        )
+                except OSError:
+                    pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    if input_path is not None:
+        in_res = input_path.expanduser().resolve()
+        same = (
+            resolved == in_res
+            or resolved.as_posix().lower() == in_res.as_posix().lower()
+        )
+        if not same and resolved.exists() and in_res.exists():
+            try:
+                same = os.path.samefile(resolved, in_res)
+            except OSError:
+                same = False
+        if same:
+            raise ValueError(f"refusing {label} that overwrites input file: {resolved}")
+
+    return resolved
+
+
+def _capture(cmd: list[str], cwd: Path | None = None, timeout: int = 12) -> tuple[int, str]:
+    try:
+        cp = subprocess.run(
+            cmd,
+            cwd=str(cwd or ROOT),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        out = (cp.stdout or "") + (("\n" + cp.stderr) if cp.stderr else "")
+        return cp.returncode, out.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+
+
+def _sysctl(name: str) -> str:
+    rc, out = _capture(["sysctl", "-n", name], timeout=4)
+    return out.strip() if rc == 0 else ""
+
+
+def _sanitize_bootargs(raw: str) -> dict[str, Any]:
+    tokens = raw.split()
+    allowed: list[str] = []
+    for tok in tokens:
+        if tok in SAFE_BOOTARG_FLAGS:
+            allowed.append(tok)
+        elif "=" in tok:
+            k, v = tok.split("=", 1)
+            rx = SAFE_BOOTARG_KV_RES.get(k)
+            if rx and rx.fullmatch(v):
+                allowed.append(tok)
+    amfi_relaxed = any(
+        t in ("amfi_get_out_of_my_way=1", "amfi_get_out_of_my_way=0x1")
+        or t.startswith("amfi=")
+        for t in tokens
+    )
+    return {"architectural_flags": allowed, "amfi_relaxed": amfi_relaxed}
+
+
+def _git_summary(repo: Path) -> dict[str, Any]:
+    if not (repo / ".git").exists():
+        return {"present": False}
+    rc_b, branch = _capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo)
+    rc_h, head = _capture(["git", "rev-parse", "--short=12", "HEAD"], cwd=repo)
+    if rc_h != 0:
+        branch = "main (unborn)"
+        head = "clean-room"
+        subj = "initial clean-room working tree"
+    else:
+        _, subj = _capture(["git", "log", "-1", "--format=%s"], cwd=repo)
+    _, st = _capture(["git", "status", "--porcelain"], cwd=repo)
+    dirty_lines = [ln for ln in st.splitlines() if ln.strip()]
+    return {
+        "present": True,
+        "branch": branch if rc_b == 0 else "main (unborn)",
+        "head": head,
+        "subject": subj,
+        "dirty": bool(dirty_lines),
+        "dirty_count": len(dirty_lines),
+    }
+
+
+def _disk_uuid(binary: Path) -> str:
+    if not binary.is_file():
+        return "missing"
+    rc, out = _capture(["dwarfdump", "--uuid", str(binary)], timeout=6)
+    if rc != 0:
+        return "unreadable"
+    m = UUID_RE.search(out)
+    return m.group(0).upper() if m else "unknown"
+
+
+def _verify_windowserver_nvmtl(nvmtl_bin: Path) -> tuple[str, bool]:
+    """Check whether WindowServer currently maps the exact on-disk NVMTLDriver vnode."""
+    if not nvmtl_bin.is_file():
+        return "disk-missing", False
+    try:
+        st = nvmtl_bin.stat()
+        disk_node = f"{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return "disk-unreadable", False
+
+    rc, pid_out = _capture(["pgrep", "-x", "WindowServer"], timeout=4)
+    pid = pid_out.strip()
+    if rc != 0 or not pid.isdigit():
+        return "unknown (WindowServer pid unavailable)", False
+
+    rc, lsof_out = _capture(["lsof", "-nP", "-a", "-p", pid, "-d", "txt", "-FfDin"], timeout=6)
+    if rc != 0 or "\nftxt\n" not in lsof_out:
+        return "unverified (lsof restricted without root)", False
+
+    mapped_nodes: set[str] = set()
+    for rec in lsof_out.split("\nftxt\n")[1:]:
+        fields = {ln[0]: ln[1:] for ln in rec.splitlines() if ln}
+        if fields.get("n") != str(nvmtl_bin):
+            continue
+        dev_hex, ino = fields.get("D", ""), fields.get("i", "")
+        if re.fullmatch(r"0x[0-9a-fA-F]+", dev_hex) and ino.isdigit():
+            mapped_nodes.add(f"{int(dev_hex, 16)}:{ino}")
+
+    if not mapped_nodes:
+        return "unverified (not visible in non-root lsof)", False
+    if len(mapped_nodes) == 1 and disk_node in mapped_nodes:
+        return f"verified-vnode ({disk_node})", False
+    return f"vnode-mismatch ({sorted(mapped_nodes)} != {disk_node})", True
+
+
+def _collect_driver_uuids() -> list[dict[str, Any]]:
+    _, km = _capture(["kmutil", "showloaded"], timeout=10)
+    loaded_map: dict[str, tuple[str, str]] = {}
+    for line in km.splitlines():
+        m = re.search(r"([A-Za-z0-9_.-]+)\s+\(([^)]+)\)\s+(" + UUID_RE.pattern + r")", line)
+        if m:
+            bundle_id, ver, uid = m.group(1), m.group(2), m.group(3).upper()
+            short = bundle_id.split(".")[-1]
+            loaded_map[short] = (ver, uid)
+
+    platform_name = "FLMHPlatform" if "FLMHPlatform" in loaded_map else "FLMHHybridPM"
+    targets = [
+        ("IntelXe", None, "OC_ESP (boot KC)"),
+        ("IntelXeFB", Path("/Library/Extensions/IntelXeFB.kext/Contents/MacOS/IntelXeFB"), "/Library/Extensions"),
+        ("NMXAccel", Path("/Library/Extensions/NMXAccel.kext/Contents/MacOS/NMXAccel"), "/Library/Extensions"),
+        ("NMXAGDC", Path("/Library/Extensions/NMXAGDC.kext/Contents/MacOS/NMXAGDC"), "/Library/Extensions"),
+        (platform_name, None, "OC_ESP (boot KC)"),
+        ("IntelHybridCores", None, "OC_ESP (boot KC)"),
+    ]
+    rows: list[dict[str, Any]] = []
+    for name, disk_path, location in targets:
+        ver, l_uid = loaded_map.get(name, ("not-loaded", "not-loaded"))
+        d_uid = _disk_uuid(disk_path) if disk_path else "efi-managed"
+        drift = (
+            disk_path is not None
+            and l_uid not in ("not-loaded", "unknown")
+            and d_uid not in ("missing", "unreadable", "unknown")
+            and l_uid != d_uid
+        )
+        rows.append({
+            "component": name,
+            "location": location,
+            "loaded_version": ver,
+            "loaded_uuid": l_uid,
+            "disk_uuid": d_uid,
+            "drift": drift,
+        })
+
+    nvmtl_bin = Path("/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver")
+    ws_state, ws_drift = _verify_windowserver_nvmtl(nvmtl_bin)
+    rows.append({
+        "component": "NVMTLDriver.bundle",
+        "location": "/Library/GPUBundles",
+        "loaded_version": "userspace",
+        "loaded_uuid": ws_state,
+        "disk_uuid": _disk_uuid(nvmtl_bin),
+        "drift": ws_drift,
+    })
+    return rows
+
+
+def _fb_ioreg_props() -> dict[str, Any]:
+    rc, out = _capture(["ioreg", "-a", "-r", "-c", "IntelXeFramebuffer", "-d", "1"], timeout=8)
+    if rc != 0 or not out.startswith("<?xml"):
+        return {}
+    try:
+        items = plistlib.loads(out.encode("utf-8"))
+    except Exception:
+        return {}
+    if not items or not isinstance(items, list):
+        return {}
+    node = items[0]
+    keys = (
+        "IntelXeFBTile4Scanout",
+        "IntelXeFBScanoutVersion",
+        "IntelXeFBModes",
+        "IntelXeFBGuard",
+        "NVRMFlipWaitUs",
+        "IOFBCurrentPixelClock",
+        "IOFBCurrentPixelCount",
+    )
+    return {k: node.get(k) for k in keys if k in node}
+
+
+def _daemon_cpu() -> dict[str, float]:
+    rc, out = _capture(["ps", "-Ao", "pcpu,comm"], timeout=6)
+    tracked = ("WindowServer", "PerfPowerServices", "coreaudiod", "airportd", "bluetoothd")
+    res = {k: 0.0 for k in tracked}
+    if rc != 0:
+        return res
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            cpu = float(parts[0])
+        except ValueError:
+            continue
+        base = Path(parts[1]).name
+        if base in res:
+            res[base] = round(res[base] + cpu, 2)
+    return res
+
+
+def collect_status() -> dict[str, Any]:
+    _, sw = _capture(["sw_vers"])
+    fb_props = _fb_ioreg_props()
+    pclk = fb_props.get("IOFBCurrentPixelClock")
+    pcnt = fb_props.get("IOFBCurrentPixelCount")
+    refresh_hz = round(float(pclk) / float(pcnt), 3) if pclk and pcnt else None
+
+    return {
+        "os": {
+            "sw_vers": " | ".join(ln.strip() for ln in sw.splitlines() if ln.strip()),
+            "cpu": _sysctl("machdep.cpu.brand_string"),
+            "mem_gb": round(int(_sysctl("hw.memsize") or "0") / (1024 ** 3), 1),
+            "sched": _sysctl("kern.sched"),
+            "nperflevels": int(_sysctl("hw.nperflevels") or "0"),
+            "perf0_logical": int(_sysctl("hw.perflevel0.logicalcpu") or "0"),
+            "perf1_logical": int(_sysctl("hw.perflevel1.logicalcpu") or "0"),
+            "bootargs_policy": _sanitize_bootargs(_sysctl("kern.bootargs")),
+        },
+        "repos": {
+            "monorepo": _git_summary(ROOT),
+            "intelxe_mtl": _git_summary(INTELXE_REPO),
+            "matebook14_native": _git_summary(NATIVE_REPO),
+            "snapdragon_ref": _git_summary(ROOT / "Snapdragon-Hackintosh"),
+        },
+        "drivers": _collect_driver_uuids(),
+        "graphics_120hz": {
+            "refresh_hz": refresh_hz,
+            "fb_props": fb_props,
+            "fb_pacing": _sysctl("debug.intelxefb_pacing"),
+            "fb_frame_trace": _sysctl("debug.intelxefb_frame_trace_summary") or "unavailable (loaded kext predates IntelXeFrameTrace)",
+            "fb_tile4_stats": _sysctl("debug.intelxefb_tile4_stats") or "unavailable (loaded kext predates E2-K2)",
+            "surfvram": _sysctl("debug.intelxe.surfvram"),
+            "surfvram_stats": _sysctl("debug.intelxe.surfvram_stats"),
+            "sensors": _sysctl("debug.intelxe.sensors"),
+            "disp_boost_stats": _sysctl("debug.intelxe.disp_boost_stats"),
+            "present_us": _sysctl("debug.nmxaccel_present_us"),
+            "present_window": _sysctl("debug.nmxaccel_present_window") or "unavailable (loaded kext predates window ring)",
+            "vbl_due": _sysctl("debug.nmxaccel_vbl_due"),
+            "vbl_nophase": _sysctl("debug.nmxaccel_vbl_nophase"),
+            "vbl_miss": _sysctl("debug.nmxaccel_vbl_miss"),
+        },
+        "cpu_power": {
+            "hc_stat": _sysctl("debug.hc_stat"),
+            "flmhpm_smc": _sysctl("debug.flmhpm.smc"),
+            "flmhpm_pl": _sysctl("debug.flmhpm.msr_pl_info"),
+        },
+        "daemons_cpu_pct": _daemon_cpu(),
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    data = collect_status()
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+
+    os_info = data["os"]
+    print("=== Hacktion Whole-System Native Mac Parity Status (Read-Only) ===")
+    print(f"OS / CPU   : {os_info['sw_vers']} | {os_info['cpu']} ({os_info['mem_gb']} GB)")
+    print(
+        f"Scheduler  : kern.sched={os_info['sched']} | hw.nperflevels={os_info['nperflevels']} "
+        f"(P-logical={os_info['perf0_logical']}, E-logical={os_info['perf1_logical']})"
+    )
+    ba = os_info["bootargs_policy"]
+    print(f"Boot Flags : {' '.join(ba['architectural_flags'])} | amfi_relaxed={ba['amfi_relaxed']}")
+
+    print("\n--- Active & Reference Repositories ---")
+    for key, label in (
+        ("monorepo", "matebook-hackintosh (root)"),
+        ("intelxe_mtl", "intelxe-mtl (standalone)"),
+        ("matebook14_native", "matebook14-native"),
+        ("snapdragon_ref", "Snapdragon-Hackintosh (ref)"),
+    ):
+        r = data["repos"][key]
+        if not r.get("present"):
+            continue
+        dirty = f"dirty ({r['dirty_count']} paths)" if r.get("dirty") else "clean"
+        print(f"  {label:<28} {r.get('branch')}@{r.get('head')} [{dirty}] - {r.get('subject')}")
+
+    print("\n--- Loaded vs Disk Driver Identity ---")
+    for d in data["drivers"]:
+        flag = " [DRIFT: reboot/deploy needed]" if d["drift"] else ""
+        print(
+            f"  {d['component']:<20} ver={d['loaded_version']:<10} "
+            f"loaded={d['loaded_uuid']}  disk={d['disk_uuid']}{flag}"
+        )
+
+    g = data["graphics_120hz"]
+    print("\n--- 120 Hz Display, FrameTrace, Zero-Copy (E1/E2) & GPU Pacing ---")
+    print(f"  Refresh / Tile4 FB : {g['refresh_hz']} Hz | IntelXeFBTile4Scanout={g['fb_props'].get('IntelXeFBTile4Scanout')}")
+    print(f"  FrameTrace (R_flip): {g['fb_frame_trace']}")
+    print(f"  Wave E1 surfvram   : mode={g['surfvram']} | {g['surfvram_stats']}")
+    print(f"  Wave E2 DPT stats  : {g['fb_tile4_stats']}")
+    print(f"  NMX present (us)   : {g['present_us']}")
+    if "unavailable" not in g["present_window"]:
+        print(f"  NMX rolling window : {g['present_window']}")
+    print(f"  VBlank due/miss    : due={g['vbl_due']} | nophase={g['vbl_nophase']} | miss={g['vbl_miss']}")
+    print(f"  GPU SLPC sensors   : {g['sensors']}")
+
+    cp = data["cpu_power"]
+    print("\n--- Hybrid CPU, Thermal/SMC & Daemon Hygiene ---")
+    print(f"  IntelHybridCores   : {cp['hc_stat'] or 'n/a'}")
+    print(f"  FLMHPlatform PL    : {cp['flmhpm_pl'] or 'n/a'}")
+    print(f"  FLMHPlatform SMC   : {cp['flmhpm_smc'] or 'n/a'}")
+    daemons = ", ".join(f"{k}={v}%" for k, v in data["daemons_cpu_pct"].items())
+    print(f"  Daemon CPU         : {daemons}")
+    return 0
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    gate_script = NATIVE_REPO / "tools/perf-suite/ui_smoothness_6layer.py"
+    if not gate_script.is_file():
+        print(f"ERROR: missing {gate_script}", file=sys.stderr)
+        return 1
+    caller_cwd = Path.cwd()
+    ev_path = _resolve_caller_path(args.evidence, caller_cwd) if args.evidence else None
+    out_path: Path | None = None
+    if args.json_out:
+        try:
+            out_path = _guard_output_path(
+                _resolve_caller_path(args.json_out, caller_cwd),
+                "--json output",
+                forbid_active_repos=True,
+                input_path=ev_path,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    cmd = [sys.executable, "-B", str(gate_script), "--mode", args.mode]
+    if args.quick:
+        cmd.append("--quick")
+    if out_path is not None:
+        cmd.append("--json")
+    if ev_path is not None:
+        cmd += ["--evidence", str(ev_path)]
+
+    cp = subprocess.run(cmd, cwd=str(NATIVE_REPO), capture_output=(out_path is not None), text=True)
+    if out_path is not None:
+        raw = (cp.stdout or "").strip()
+        try:
+            parsed = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            if cp.stderr:
+                sys.stderr.write(cp.stderr)
+            print("ERROR: gate subprocess did not emit valid JSON; output file left untouched.", file=sys.stderr)
+            return cp.returncode or 1
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=str(out_path.parent), prefix=".hacktion-gate-", delete=False
+        ) as tf:
+            tf.write(raw + "\n")
+            tmp_name = tf.name
+        os.replace(tmp_name, out_path)
+        print(raw)
+    return cp.returncode
+
+
+def cmd_check(_args: argparse.Namespace) -> int:
+    failures = 0
+    steps: list[tuple[str, list[str], Path]] = [
+        ("matebook14-native: offline verify.py", [sys.executable, "-B", "tools/verify.py"], NATIVE_REPO),
+        ("intelxe-mtl: git diff --check", ["git", "diff", "--check"], INTELXE_REPO),
+        ("intelxe-mtl: test_xe_mtl.sh", ["bash", "tools/mtl/test_xe_mtl.sh"], INTELXE_REPO),
+    ]
+    for label, cmd, cwd in steps:
+        print(f"\n==> [{label}] ({cwd.name})")
+        rc = subprocess.run(cmd, cwd=str(cwd)).returncode
+        if rc != 0:
+            print(f"FAIL: {label} (rc={rc})", file=sys.stderr)
+            failures += 1
+
+    # Mandatory host regression tests compiled into an isolated temp dir (never touching .devtools).
+    with tempfile.TemporaryDirectory(prefix="hacktion-xe-tests.") as tmp:
+        tmp_dir = Path(tmp)
+        required_host_tests: list[tuple[str, Path, list[str]]] = [
+            (
+                "mtl_tile4_dpt_test",
+                INTELXE_REPO / "kernel/IntelXe/tests/mtl_tile4_dpt_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Ikernel/IntelXeFB", "kernel/IntelXe/tests/mtl_tile4_dpt_test.cpp",
+                 "-o", str(tmp_dir / "mtl_tile4_dpt_test")],
+            ),
+            (
+                "bcs_gen125_test",
+                INTELXE_REPO / "kernel/IntelXe/tests/bcs_gen125_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Ikernel/IntelXe", "kernel/IntelXe/tests/bcs_gen125_test.cpp",
+                 "-o", str(tmp_dir / "bcs_gen125_test")],
+            ),
+            (
+                "slpcboost_test",
+                INTELXE_REPO / "kernel/IntelXe/tests/slpcboost_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Ikernel/IntelXe", "kernel/IntelXe/tests/slpcboost_test.cpp",
+                 "-o", str(tmp_dir / "slpcboost_test")],
+            ),
+            (
+                "dispboost_test",
+                INTELXE_REPO / "kernel/IntelXe/tests/dispboost_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Ikernel/IntelXe", "kernel/IntelXe/tests/dispboost_test.cpp",
+                 "-o", str(tmp_dir / "dispboost_test")],
+            ),
+            (
+                "nmx_present_stats_test",
+                INTELXE_REPO / "nullmoth/kexts/NVRM/accel/tests/nmx_present_stats_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Inullmoth/kexts/NVRM/accel",
+                 "nullmoth/kexts/NVRM/accel/tests/nmx_present_stats_test.cpp",
+                 "-o", str(tmp_dir / "nmx_present_stats_test")],
+            ),
+            (
+                "phase_test",
+                INTELXE_REPO / "kernel/IntelXeFB/tests/phase_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Ikernel/IntelXeFB", "kernel/IntelXeFB/tests/phase_test.cpp",
+                 "-o", str(tmp_dir / "phase_test")],
+            ),
+            (
+                "frame_trace_test",
+                INTELXE_REPO / "kernel/IntelXeFB/tests/frame_trace_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Ikernel/IntelXeFB", "kernel/IntelXeFB/tests/frame_trace_test.cpp",
+                 "-o", str(tmp_dir / "frame_trace_test")],
+            ),
+            (
+                "scanout_tile4_test",
+                INTELXE_REPO / "nullmoth/plugin/tests/scanout_tile4_test.m",
+                ["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                 "-isystem", "nullmoth/plugin", "-isystem", "external/Vulkan-Headers/include",
+                 "nullmoth/plugin/tests/scanout_tile4_test.m",
+                 "-framework", "Foundation", "-framework", "Metal", "-framework", "IOSurface",
+                 "-framework", "IOKit", "-framework", "CoreFoundation",
+                 "-o", str(tmp_dir / "scanout_tile4_test")],
+            ),
+        ]
+        for name, src_path, build_cmd in required_host_tests:
+            print(f"\n==> [intelxe-mtl required host test: {name}]")
+            if not src_path.is_file():
+                print(f"FAIL: missing required host test source: {src_path}", file=sys.stderr)
+                failures += 1
+                continue
+            rc = subprocess.run(build_cmd, cwd=str(INTELXE_REPO)).returncode
+            if rc == 0:
+                rc = subprocess.run([str(tmp_dir / name)], cwd=str(INTELXE_REPO)).returncode
+            if rc != 0:
+                print(f"FAIL: {name} (rc={rc})", file=sys.stderr)
+                failures += 1
+
+    if failures:
+        print(f"\nFAILED: {failures} check step(s) failed.", file=sys.stderr)
+        return 1
+    print("\nPASS: all cross-repository offline checks and unit tests succeeded.")
+    return 0
+
+
+def _compile_native_probe(src: Path, out: Path) -> int:
+    flags = ["-O3", "-Wall", "-Werror", "-fblocks", "-Wno-unused-function"]
+    if src.suffix == ".m":
+        flags += ["-fobjc-arc"]
+        for fw in ("Cocoa", "Metal", "CoreImage", "QuartzCore", "CoreVideo", "CoreAudio", "IOSurface"):
+            flags += ["-framework", fw]
+    return subprocess.run(["clang", *flags, str(src), "-o", str(out)], cwd=str(NATIVE_REPO)).returncode
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    rc = 0
+    with tempfile.TemporaryDirectory(prefix="hacktion-bench-", dir="/tmp") as tmp:
+        tmp_dir = Path(tmp)
+        if args.target in ("scheduler", "qos", "all"):
+            rc |= subprocess.run(
+                [sys.executable, "-B", "tools/perf-suite/scheduler_qos_bench.py", "--quick", "--json"],
+                cwd=str(NATIVE_REPO),
+            ).returncode
+        if args.target in ("memory", "all"):
+            for name, ext in (("cpu_mem_bw", ".c"), ("gpu_uma_bw", ".m")):
+                exe = tmp_dir / name
+                c_rc = _compile_native_probe(NATIVE_REPO / f"tools/perf-suite/{name}{ext}", exe)
+                rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
+        if args.target in ("pixel", "all"):
+            exe = tmp_dir / "metal_pixel_regression"
+            c_rc = _compile_native_probe(NATIVE_REPO / "tools/perf-suite/metal_pixel_regression.m", exe)
+            rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
+        if args.target in ("audio", "all"):
+            exe = tmp_dir / "coreaudio_rt_probe"
+            c_rc = _compile_native_probe(NATIVE_REPO / "tools/perf-suite/coreaudio_rt_probe.m", exe)
+            rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
+        if args.target in ("display", "all"):
+            exe = tmp_dir / "native_window_drag"
+            c_rc = _compile_native_probe(NATIVE_REPO / "tools/frame-pacing/native_window_drag.m", exe)
+            flag = "--quick" if args.gui else "--headless-check"
+            rc |= c_rc or subprocess.run([str(exe), flag], cwd=str(NATIVE_REPO)).returncode
+    return 1 if rc else 0
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    caller_cwd = Path.cwd()
+    raw_out = _resolve_caller_path(args.output, caller_cwd) if args.output else (ROOT / ".devtools/build").resolve()
+    try:
+        out_dir = _guard_output_path(raw_out, "--output directory", forbid_active_repos=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    env = {**os.environ, "FASTBUILD_OUT": str(out_dir), "OUT": str(out_dir)}
+    rc = 0
+    if args.only in ("IntelXeFB", "IntelXe", "all"):
+        cmd = [str(FASTBUILD), sys.executable, str(INTELXE_REPO / "kernel/IntelXe/build.py"), "--output", str(out_dir)]
+        if args.only != "all":
+            cmd += ["--only", args.only]
+        rc = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
+        if rc != 0:
+            return rc
+    if args.only in ("NMX", "all"):
+        cmd = [str(FASTBUILD), "bash", str(INTELXE_REPO / "nullmoth/build/build-intelxe.sh"), "kexts"]
+        rc = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
+    return rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Hacktion Whole-System Native Mac Parity Orchestrator")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s_st = sub.add_parser("status", help="Read-only whole-system live status & UUID drift dashboard")
+    s_st.add_argument("--json", action="store_true", help="Emit JSON snapshot")
+    s_st.set_defaults(func=cmd_status)
+
+    s_gt = sub.add_parser("gate", help="Run 120 Hz 6-Layer Smoothness & 6-Pillar Native Mac Parity Gate")
+    s_gt.add_argument("--mode", choices=("diagnose", "signoff"), default="diagnose")
+    s_gt.add_argument("--quick", action="store_true", help="Compact live telemetry output")
+    s_gt.add_argument("--json", dest="json_out", help="Write JSON evaluation output to path")
+    s_gt.add_argument("--evidence", help="Evaluate external collected evidence JSON bundle")
+    s_gt.set_defaults(func=cmd_gate)
+
+    s_ck = sub.add_parser("check", help="Run all offline repo verifiers, doc checks, and host unit tests")
+    s_ck.set_defaults(func=cmd_check)
+
+    s_bn = sub.add_parser("bench", help="Run isolated native Mac parity benchmarks (scheduler/memory/pixel/audio/display)")
+    s_bn.add_argument(
+        "target",
+        nargs="?",
+        choices=("scheduler", "qos", "memory", "pixel", "audio", "display", "all"),
+        default="all",
+    )
+    s_bn.add_argument("--gui", action="store_true", help="Open real 120 Hz Liquid Glass NSVisualEffectView drag window")
+    s_bn.set_defaults(func=cmd_bench)
+
+    s_bd = sub.add_parser("build", help="Compile IntelXe / IntelXeFB / NMX kexts offline via cached fastbuild")
+    s_bd.add_argument("--only", choices=("IntelXeFB", "IntelXe", "NMX", "all"), default="IntelXeFB")
+    s_bd.add_argument("--output", help="Custom build output directory (defaults to .devtools/build with lock)")
+    s_bd.set_defaults(func=cmd_build)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

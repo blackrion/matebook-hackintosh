@@ -1,0 +1,339 @@
+import hashlib, json, plistlib, struct, subprocess, sys, tempfile, unittest
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+board = root / "board/flmh-2024"
+sys.path[:0] = map(str, [board / "acpi", board / "opencore", root / "tools/perf-suite"])
+from build_acpi import madt, IDS
+from gen_efi_config import compose, GUID
+from ui_smoothness_6layer import evaluate, report
+
+
+def oem(ids, tail=b""):
+    data = bytearray(b"APIC" + bytes(40))
+    for i in ids:
+        data += struct.pack("<BBHIII", 9, 16, 0, i, 1, i)
+    data += bytes([10, 12]) + bytes(10) + tail
+    struct.pack_into("<I", data, 4, len(data))
+    data[9] = -sum(data) % 256
+    return data
+
+
+def drag(good=3600, flips=3600, start=1, epoch=7, flip_start=None):
+    if flip_start is None:
+        flip_start = start
+
+    def snap(n, f, g):
+        return {
+            "intelxefb_frame_trace_summary": (
+                f"pipe=0 epoch={epoch} scan_n={n} scan_dhw1={max(n-1, 0)} "
+                f"flip_n={f} flip_dhw1={g} flip_dhw2={max(f-1, 0)-g} "
+                f"flip_dhw_gt2=0 tile4_n={f} dpt_n={f}"
+            ),
+            "intelxefb_tile4_stats": (
+                "dpt_enabled=1 fault_fallback=0 underruns=0 plane_faults=0 ats_faults=0"
+            ),
+            "intelxe.surfvram_stats": "surfvram 2 (budget 1024 MB)",
+            "nmxaccel_vbl_miss": 5,
+        }
+
+    return dict(
+        run_id="test",
+        schema=1,
+        target_hz=120,
+        interval_ms=[1000 / 120] * 3600,
+        before=snap(start, flip_start, max(0, flip_start - 1)),
+        after=snap(start + 3600, flip_start + flips, max(0, flip_start + good - 1)),
+    )
+
+
+def sample():
+    d = dict(
+        drag=[dict(drag(start=3600 * i), run_id=str(i)) for i in range(3)],
+        e1=2,
+        dpt_enabled=1,
+        t4_flips=3600,
+        imports=5,
+        present_n=3600,
+        floor_mhz=2200,
+        mark_p99_us=20,
+        fence_p99_us=20,
+        route=1,
+        samples_each=100,
+        ui_p=99,
+        bg_p=5,
+        ui_residency=0.99,
+        spill_penalty=0.01,
+        pipe_rtt_p99_us=100,
+        ws_frames=3600,
+        metal_cache_hits=12,
+        age_ms=2,
+        cycles=300,
+        passed=21,
+        failed=[],
+    )
+    d.update(
+        dict.fromkeys(
+            "poll_fallback vbl_miss copy_failures plane_faults underruns ats_faults fault_fallback fence_timeout ws_late hot_compiles overloads late io_errors".split(),
+            0,
+        )
+    )
+    d.update(
+        dict.fromkeys(
+            "smc_valid mps vision vt_encode vt_decode cold_start gestures keyboard camera wifi bluetooth nvme usb_c thunderbolt idle thermal wake".split(),
+            True,
+        )
+    )
+    d["apple"] = dict(model="fixture", build="test", protocol="test")
+    for k in evaluate(d)["standards"]:
+        d["apple"][k] = dict(
+            metric="latency", unit="ms", local=1, native=1, direction="lower"
+        )
+    return d
+
+
+class Test(unittest.TestCase):
+    def test_madt(self):
+        ids = IDS + [64, 66]
+        result = madt(oem(ids))
+        self.assertEqual(result, madt(oem(ids[::-1])))
+        self.assertEqual(sum(result) % 256, 0)
+        self.assertEqual(list(result[47 : 47 + 8 * 16 : 8]), IDS)
+        self.assertEqual(
+            result[44 + 128 : 44 + 384],
+            bytes([0, 8, 16, 255, 0, 0, 0, 0])
+            + b"".join(struct.pack("<BBBBI", 0, 8, i, 255, 0) for i in range(17, 48)),
+        )
+
+    def test_reject(self):
+        ids = IDS + [64, 66]
+        invalid = oem(ids)
+        invalid[9] ^= 1
+        for d in [
+            invalid,
+            b"",
+            oem(ids[:-1]),
+            oem(ids + [32]),
+            oem(ids, b"\x09\x00"),
+            oem(ids, b"\xff"),
+            oem(ids, b"\0\2"),
+            oem(ids)[:-1],
+        ]:
+            with self.assertRaises(ValueError):
+                madt(d)
+
+    def test_madt_lengths(self):
+        ids = IDS + [64, 66]
+        for kind, length in {0: 8, 1: 12, 2: 10, 3: 8, 4: 6, 5: 12, 9: 16, 10: 12, 255: 8}.items():
+            for size in (2, length - 1, length + 1):
+                with self.subTest(kind=kind, size=size), self.assertRaises(ValueError):
+                    madt(oem(ids, bytes([kind, size]) + bytes(size - 2)))
+            if kind in (1, 2, 3, 5):
+                record = bytes([kind, length]) + bytes(length - 2)
+                self.assertIn(record, madt(oem(ids, record)))
+
+    def test_display(self):
+        self.assertEqual(
+            hashlib.sha256(
+                (board / "display/DisplayProductID-142.plist").read_bytes()
+            ).hexdigest(),
+            "c53361482c7314e4f8faccd202a04e88632bd273dc2e0484d6bb4ab3e0c86fb4",
+        )
+
+    def test_profiles(self):
+        for name in (
+            "daily-native",
+            "lab-ui-pcore",
+            "lab-e1-zerocopy",
+            "lab-s0ix",
+            "lab-nmtrust",
+        ):
+            c = compose(name)
+            g = c["PlatformInfo"]["Generic"]
+            for key in ("MLB", "SystemUUID", "SystemSerialNumber"):
+                self.assertEqual(set(g[key].replace("-", "")), {"0"})
+            self.assertEqual(g["ROM"], bytes(6))
+            for tag in [b"XeGfx", b"PNLF", b"FLMHHybridPM", b"FTSC-OFF"]:
+                self.assertNotIn(tag, plistlib.dumps(c))
+            args = c["NVRAM"]["Add"][GUID]["boot-args"].split()
+            self.assertEqual("-hctput" in args, name != "lab-ui-pcore")
+            self.assertEqual("intelxe_surfvram=2" in args, name == "lab-e1-zerocopy")
+            self.assertEqual(len(c["ACPI"]["Add"]), 12 if name == "lab-s0ix" else 8)
+            self.assertEqual(
+                any(i["BundlePath"] == "NMTrust.kext" for i in c["Kernel"]["Add"]),
+                name == "lab-nmtrust",
+            )
+
+    def test_dual(self):
+        self.assertTrue(report(drag(3597))["engineering"])
+        self.assertFalse(report(drag(3597))["ultimate"])
+        self.assertFalse(report(drag(3596))["engineering"])
+        self.assertFalse(report(drag(1800, 1800))["engineering"])
+        self.assertFalse(report(drag(0, 0))["ultimate"])
+        doc = drag()
+        doc["before"] = {}
+        self.assertFalse(report(doc)["ultimate"])
+
+    def test_contradiction(self):
+        for key, value in [
+            ("intelxe.surfvram_stats", "surfvram 0"),
+            ("nmxaccel_vbl_miss", 6),
+            ("intelxefb_frame_trace_summary", "pipe=0 epoch=7"),
+        ]:
+            d = sample()
+            d["drag"][1]["after"][key] = value
+            self.assertFalse(evaluate(d)["signoff"])
+
+    def test_first_epoch(self):
+        for start in (0, 1, 3600):
+            r = report(drag(start=start))
+            self.assertEqual((r["R_scan"], r["R_flip"]), (1, 1))
+            self.assertTrue(r["ultimate"])
+            self.assertEqual((r["a_scan_n"], r["b_scan_n"]), (start, start + 3600))
+        self.assertFalse(report(drag(1, 1))["ultimate"])
+
+    def test_histogram(self):
+        key = "intelxefb_frame_trace_summary"
+        for side in ("before", "after"):
+            for field in ("flip_dhw2", "flip_dhw_gt2"):
+                for replacement in ("", f"{field}=70"):
+                    d = sample()
+                    snap = d["drag"][1][side]
+                    snap[key] = snap[key].replace(f"{field}=0", replacement)
+                    self.assertFalse(report(d["drag"][1])["engineering"])
+                    self.assertFalse(evaluate(d)["signoff"])
+
+    def test_windows(self):
+        d = sample()
+        for second in (drag(start=0), drag(start=3599), drag(start=3600, flip_start=3599)):
+            d["drag"][1] = dict(second, run_id="1")
+            self.assertFalse(evaluate(d)["signoff"])
+        for epochs, ok in [((7, 7, 7), False), ((7, 8, 9), True), ((7, 9, 8), False)]:
+            d["drag"] = [dict(drag(start=0, epoch=x), run_id=str(i)) for i, x in enumerate(epochs)]
+            self.assertEqual(evaluate(d)["signoff"], ok)
+
+    def test_raw(self):
+        key = "intelxefb_tile4_stats"
+        for field in ("dpt_enabled", "fault_fallback", "plane_faults", "underruns", "ats_faults"):
+            for side in ("before", "after", "raw"):
+                d = sample()
+                d["raw"] = dict(d["drag"][-1]["after"])
+                snap = d["raw"] if side == "raw" else d["drag"][0][side]
+                old = int(field == "dpt_enabled")
+                snap[key] = snap[key].replace(f"{field}={old}", f"{field}={1-old}")
+                self.assertFalse(evaluate(d)["signoff"])
+        d = sample()
+        self.assertTrue(evaluate(dict(d, raw=d["drag"][-1]["after"]))["signoff"])
+        for raw in ({"intelxe.surfvram_stats": "surfvram 0"}, {"nmxaccel_vbl_miss": "6"},
+                    {"vbl_miss": 1}, {"plane_faults": 1}, {"e1": 0}):
+            self.assertFalse(evaluate(dict(d, raw=raw))["signoff"])
+        for field in ("plane_faults", "vbl_miss", "e1", "dpt_enabled"):
+            d["drag"][0]["before"][field] = 99
+            self.assertFalse(evaluate(d)["signoff"])
+            del d["drag"][0]["before"][field]
+        del d["drag"][0]["before"][key]
+        self.assertFalse(evaluate(d)["signoff"])
+
+    def test_scheduler(self):
+        d = sample()
+        for bad in (dict(ui_p=0, bg_p=100), dict(ui_p=True), dict(bg_p=-1),
+                    dict(samples_each=100.0), dict(ui_p=101), dict(bg_p=0)):
+            self.assertFalse(evaluate(dict(d, **bad))["signoff"])
+
+    def test_metadata(self):
+        for key in ("model", "build", "protocol", "metric", "unit"):
+            d = sample()
+            row = d["apple"]["graphics"] if key in ("metric", "unit") else d["apple"]
+            for value in (True, float("nan"), 123, "", "   "):
+                row[key] = value
+                self.assertFalse(evaluate(d)["signoff"])
+
+    def test_extremes(self):
+        d = sample()
+        self.assertFalse(evaluate(dict(d, cycles=10**400))["signoff"])
+        d["apple"]["graphics"]["native"] = 10**400
+        self.assertFalse(evaluate(d)["signoff"])
+        doc = dict(drag(), interval_ms=[5e-324])
+        with self.assertRaisesRegex(ValueError, "duration too small"):
+            report(doc)
+        for script, args, data in [
+            ("frame-pacing/report.py", [], doc),
+            ("perf-suite/ui_smoothness_6layer.py", ["--mode", "signoff", "--evidence"],
+             dict(sample(), drag=[doc], cycles=10**400)),
+        ]:
+            result = subprocess.run([sys.executable, "-B", root / "tools" / script, *args, "/dev/stdin"],
+                                    input=json.dumps(data), text=True, capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(json.loads(result.stdout, parse_constant=self.fail)["signoff"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires CoreAudio headers")
+    def test_audio_cleanup_and_rank(self):
+        # Interpose every device operation. Never start the host audio device.
+        source = r"""
+#import "common.h"
+#import <CoreAudio/CoreAudio.h>
+#include <unistd.h>
+#include <assert.h>
+static char failure, calls[16];
+static int step(char c) {
+    calls[strlen(calls)] = c;
+    return c == failure;
+}
+#define AudioObjectGetPropertyData(d,a,q,z,s,v) (memset(v, 1, *(s)), 0)
+#define AudioObjectAddPropertyListener(...) step('A')
+#define AudioDeviceCreateIOProcID(...) step('C')
+#define AudioDeviceStart(...) step('S')
+#define sleep(...) step('W')
+#define AudioDeviceStop(...) step('T')
+#define AudioDeviceDestroyIOProcID(...) step('D')
+#define AudioObjectRemovePropertyListener(...) step('R')
+#define main probe
+#include "coreaudio_rt_probe.m"
+#undef main
+int main(void) {
+    assert(p99Index(2) == 1 && p99Index(100) == 98 && p99Index(101) == 99);
+    for (const char *p = "ACSWTDR"; *p; ++p) {
+        memset(calls, 0, sizeof(calls));
+        failure = *p;
+        assert(probe() == 2);
+        const char *expected = *p == 'A' ? "A" : *p == 'C' ? "ACR" :
+                               *p == 'S' ? "ACSDR" : "ACSWTDR";
+        assert(strcmp(calls, expected) == 0);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-fix-", dir="/tmp") as tmp:
+            binary = Path(tmp) / "audio"
+            subprocess.run(
+                ["clang", "-fobjc-arc", "-fblocks", "-I", root / "tools/perf-suite",
+                 "-x", "objective-c", "-", "-framework", "Foundation", "-o", binary],
+                input=source, text=True, check=True,
+            )
+            subprocess.run([binary], check=True)
+
+    def test_gate(self):
+        d = sample()
+        self.assertTrue(evaluate(d)["signoff"])
+        for key, value in dict(
+            route=2,
+            e1=0,
+            apple={},
+            drag=[drag(1800, 1800)] * 3,
+            age_ms=None,
+            cycles=0,
+            present_n=0,
+            samples_each=0,
+            passed=20,
+            mark_p99_us=float("nan"),
+            ui_residency=True,
+            plane_faults=1,
+            dpt_enabled=0,
+        ).items():
+            with self.subTest(key=key):
+                self.assertFalse(evaluate(dict(d, **{key: value}))["signoff"])
+        self.assertFalse(evaluate(dict(d, drag=[drag()] * 3))["signoff"])
+        for k in d:
+            with self.subTest(missing=k):
+                self.assertFalse(
+                    evaluate({i: x for i, x in d.items() if i != k})["signoff"]
+                )

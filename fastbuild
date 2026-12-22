@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Cached fastbuild wrapper with inode-keyed OS flock, path guards & builder-aligned output."""
+from __future__ import annotations
+
+import fcntl
+import os
+from pathlib import Path
+import sys
+
+
+def _guard_writable_dir(target: Path, root: Path, label: str) -> Path:
+    resolved = target.expanduser().resolve()
+    lower_parts = [p.lower() for p in resolved.parts]
+    if any(p.startswith("efi-backup") for p in lower_parts):
+        sys.stderr.write(f"fastbuild: refusing {label} inside read-only backup path: {resolved}\n")
+        raise SystemExit(2)
+
+    forbidden_roots = [
+        root / "Snapdragon-Hackintosh",
+        root / "hackintosh-matebook14-tahoe",
+        root / "mtl-scheduler-lab",
+        root / "qos-study",
+        Path("/System"),
+        Path("/Library"),
+        Path("/Volumes"),
+        Path("/usr"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/etc"),
+    ]
+    existing_forbidden = [p.resolve() for p in forbidden_roots if p.exists()]
+    cur = resolved
+    while True:
+        if cur.exists():
+            for fb in existing_forbidden:
+                try:
+                    if os.path.samefile(cur, fb):
+                        sys.stderr.write(
+                            f"fastbuild: refusing {label} inside protected/frozen directory {fb}: {resolved}\n"
+                        )
+                        raise SystemExit(2)
+                except OSError:
+                    pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return resolved
+
+
+def _is_same_script(token: str, expected: Path) -> bool:
+    if not token or token.startswith("-") or not expected.exists():
+        return False
+    try:
+        cand = Path(token).expanduser()
+        return cand.is_file() and os.path.samefile(cand, expected)
+    except OSError:
+        return False
+
+
+def _resolve_command_and_output(argv: list[str], root: Path) -> tuple[list[str], Path, bool]:
+    """Return (normalized_cmd, authoritative_output_dir, uses_out_env)."""
+    build_py = (root / "intelxe-mtl/kernel/IntelXe/build.py").resolve()
+    build_sh = (root / "intelxe-mtl/nullmoth/build/build-intelxe.sh").resolve()
+
+    env_fast_out = os.environ.get("FASTBUILD_OUT")
+    default_fast_out = (
+        Path(env_fast_out).expanduser().resolve()
+        if env_fast_out
+        else (root / ".devtools/build").resolve()
+    )
+
+    if not argv:
+        _guard_writable_dir(default_fast_out, root, "output")
+        cmd = [
+            sys.executable,
+            str(build_py),
+            "--only",
+            "IntelXeFB",
+            "--output",
+            str(default_fast_out),
+        ]
+        return cmd, default_fast_out, False
+
+    raw_cmd = list(argv)
+    invokes_build_py = any(_is_same_script(t, build_py) for t in raw_cmd)
+    invokes_build_sh = any(_is_same_script(t, build_sh) for t in raw_cmd)
+
+    cmd: list[str] = []
+    found: list[Path] = []
+    idx = 0
+    while idx < len(raw_cmd):
+        tok = raw_cmd[idx]
+        if tok in ("--output", "-o"):
+            if idx + 1 >= len(raw_cmd):
+                sys.stderr.write(f"fastbuild: missing path after {tok}\n")
+                raise SystemExit(2)
+            resolved_out = _guard_writable_dir(Path(raw_cmd[idx + 1]), root, "output")
+            found.append(resolved_out)
+            if invokes_build_py:
+                cmd += ["--output", str(resolved_out)]
+            elif not invokes_build_sh:
+                cmd += [tok, str(resolved_out)]
+            idx += 2
+            continue
+        if tok.startswith("--output="):
+            val = tok.split("=", 1)[1]
+            if not val:
+                sys.stderr.write("fastbuild: empty --output= value\n")
+                raise SystemExit(2)
+            resolved_out = _guard_writable_dir(Path(val), root, "output")
+            found.append(resolved_out)
+            if not invokes_build_sh:
+                cmd.append(f"--output={resolved_out}")
+            idx += 1
+            continue
+        if tok == "--out" or tok.startswith("--out="):
+            sys.stderr.write(f"fastbuild: ambiguous abbreviated flag '{tok}' refused; use --output\n")
+            raise SystemExit(2)
+        cmd.append(tok)
+        idx += 1
+
+    if len(found) > 1:
+        sys.stderr.write("fastbuild: ambiguous multiple --output/-o arguments refused\n")
+        raise SystemExit(2)
+
+    if found:
+        return cmd, found[0], invokes_build_sh
+
+    if invokes_build_py:
+        if env_fast_out:
+            _guard_writable_dir(default_fast_out, root, "FASTBUILD_OUT")
+            cmd = [*cmd, "--output", str(default_fast_out)]
+            return cmd, default_fast_out, False
+        target_out = _guard_writable_dir(build_py.parents[2] / "build", root, "output")
+        cmd = [*cmd, "--output", str(target_out)]
+        return cmd, target_out, False
+
+    if invokes_build_sh:
+        out_env = os.environ.get("OUT")
+        if out_env:
+            return cmd, _guard_writable_dir(Path(out_env), root, "OUT"), True
+        if env_fast_out:
+            return cmd, _guard_writable_dir(default_fast_out, root, "FASTBUILD_OUT"), True
+        return cmd, _guard_writable_dir(build_sh.parents[2] / "build/nullmoth", root, "output"), True
+
+    return cmd, _guard_writable_dir(default_fast_out, root, "output"), False
+
+
+def _fs_lock_token(target: Path) -> str:
+    """Resolve filesystem identity (dev:ino) so case-insensitive aliases share one lock."""
+    target = target.expanduser()
+    target.mkdir(parents=True, exist_ok=True)
+    st = target.stat()
+    return f"{st.st_dev}-{st.st_ino}"
+
+
+def _acquire_inheritable_flock(lock_path: Path, label: str) -> int:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        sys.stderr.write(
+            f"fastbuild: {label} is locked by another running build ({lock_path.name}); "
+            "pass an isolated --output / FASTBUILD_OUT or wait.\n"
+        )
+        raise SystemExit(75)
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    os.set_inheritable(fd, True)
+    return fd
+
+
+def main(argv: list[str]) -> int:
+    root = Path(__file__).resolve().parent
+    cas = _guard_writable_dir(
+        Path(os.environ.get("LLVM_CACHE_CAS_PATH", str(root / ".devtools/cas"))),
+        root,
+        "LLVM_CACHE_CAS_PATH",
+    )
+
+    cmd, out_path, uses_out_env = _resolve_command_and_output(argv, root)
+    locks_dir = root / ".devtools/.locks"
+    out_tok = _fs_lock_token(out_path)
+    _acquire_inheritable_flock(locks_dir / f"out-{out_tok}.flock", f"output {out_path.resolve()}")
+
+    if os.environ.get("FASTBUILD_SERIAL_CAS", "0") == "1":
+        cas_tok = _fs_lock_token(cas)
+        _acquire_inheritable_flock(locks_dir / f"cas-{cas_tok}.flock", f"CAS {cas.resolve()}")
+    else:
+        cas.mkdir(parents=True, exist_ok=True)
+
+    env = dict(os.environ)
+    if uses_out_env:
+        env["OUT"] = str(out_path.resolve())
+    env["LLVM_CACHE_CAS_PATH"] = str(cas.resolve())
+    devtools_bin = str(root / ".devtools/bin")
+    path_entries = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
+    if devtools_bin not in path_entries:
+        env["PATH"] = os.pathsep.join([devtools_bin, *path_entries]) if path_entries else devtools_bin
+
+    os.execvpe(cmd[0], cmd, env)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
