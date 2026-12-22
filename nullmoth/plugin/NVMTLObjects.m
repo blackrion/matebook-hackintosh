@@ -2167,12 +2167,14 @@ static nvmtl_p4_decision nvmtl_scanout_p4_decide_locked(nvmtl_scanout *so, NVMTL
 }
 // The kernel refused phase 4's mark for sid (st): that binding reads back for a while (1 s, doubling to 64 s while it keeps
 // refusing), instead of skipping the folded readback and then copying the frame out separately every frame.
-static void nvmtl_scanout_p4_refused(uint32_t sid, int st) {
+static void nvmtl_scanout_p4_result(uint32_t sid, int st) {
+    if (st == 4) return; // busy affects only the current frame
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&g_scanout_mx);
     for (int i = 0; i < NVMTL_SCANOUT_SLOTS; i++) {
         nvmtl_scanout *e = &g_scanout[i];
         if (e->sid != sid || e->state != 1) continue;
+        if (!st) { e->p4holdlen = 0; continue; }
         if (now < e->p4hold) continue;   // a mark from before the hold-off began (its frame was folded earlier)
         uint64_t hold = e->p4holdlen ? e->p4holdlen * 2 : NSEC_PER_SEC; if (hold > 64 * NSEC_PER_SEC) hold = 64 * NSEC_PER_SEC;
         e->p4holdlen = hold; e->p4hold = now + hold;
@@ -2284,6 +2286,7 @@ static unsigned long long g_surfout_folded;
         if (p4) {
             const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
             const int st = nvmtl_vk_scan_newer(sid, 1);
+            nvmtl_scanout_p4_result(sid, st);
             const unsigned long long k = atomic_fetch_add(st == 0 ? &g_p4_marked : &g_p4_refused, 1) + 1;
             if (st == 0) {
                 r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES; r->_surfGen = nvmtl_vram_gen(r->_surf, r->_plane);
@@ -2292,7 +2295,6 @@ static unsigned long long g_surfout_folded;
             }
             if (k <= 8 || (k & 1023) == 0) nvlog("phase 4: surface %u newer mark refused (%d: %s) - read back now (%llu refused, %llu marked)",
                                                  sid, st, nvmtl_p4_mark_status_name(st), k, atomic_load(&g_p4_marked));
-            nvmtl_scanout_p4_refused(sid, st);
             (void)[r nvmtlSurfaceOutDirtiedNow:NO];
             return;
         }

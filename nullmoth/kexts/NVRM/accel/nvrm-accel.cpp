@@ -4285,9 +4285,9 @@ static IOReturn nmxIntelXeCall(const char *fn, void *p1)
 // ─── scan-out bindings: surface ID -> GGTT slot (stage 3) ──────────────────────────────────────────────────────────
 enum { kNmxScOk = 0, kNmxScOff = 1, kNmxScNotPresented = 2, kNmxScGeometry = 3, kNmxScBusy = 4, kNmxScPin = 5,
        kNmxScNoSlot = 6, kNmxScNotFound = 7, kNmxScBad = 8, kNmxScNotWS = 9 };
-struct NMXScanBind { unsigned sid; uint32_t ggtt, gen, w, h, pitch; void *pin; void *owner; uint64_t frame; bool newer, readback, orphaned, isTile4; XeBcs::Readback copy; IOLock *readLock; };   // newer: phase 4 (no readback); readback: op 3, never on the display
+struct NMXScanBind { unsigned sid; uint32_t ggtt, gen, w, h, pitch; void *pin; void *owner; uint64_t frame, bindGen; bool newer, readback, orphaned, isTile4; XeBcs::Readback copy; IOLock *readLock; };   // newer: phase 4 (no readback); readback: op 3, never on the display
 static NMXScanBind gNmxScan[8];
-static uint64_t gScanFrame; // protected by the scan lock, independent of framebuffer mapping gen
+static uint64_t gScanFrame, gScanBindGen; // protected by the scan lock, independent of framebuffer mapping gen
 static volatile SInt32 gNmxPinV1;   // IntelXe.kext answered that it has no pin version 2
 static SInt64 gCntNmxPinRuns;      // binds whose VRAM came in more than one DPA run
 static IOLock *gNmxScanLock;
@@ -4624,7 +4624,7 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
     }
     NMXScanBind &b = gNmxScan[slot];
     b.sid = sid; b.ggtt = readback ? 0 : r.ggtt; b.gen = readback ? 0 : r.gen; b.w = w; b.h = h; b.pitch = pitch; b.pin = pin.pin; b.owner = owner;
-    b.readback = readback; b.isTile4 = tile4; b.frame = ++gScanFrame;
+    b.readback = readback; b.isTile4 = tile4; b.frame = ++gScanFrame; b.bindGen = ++gScanBindGen;
     IOLockUnlock(l);
     const SInt64 n = OSAddAtomic64(1, &gCntNmxBinds);
     if (n < 16) ALOG("nmx: surface 0x%x %ux%u pitch %u: %s at VRAM 0x%llx, GGTT 0x%x", sid, w, h, pitch, readback ? "readback buffer (not displayed)" : "scan-out buffer", pin.dpa, b.ggtt);
@@ -4710,27 +4710,38 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
             if (!surf) st = kNmxScNotFound;
             else if (newer) {
                 bool bound = false, tiled = false;
-                uint64_t frame = 0;
+                void *pin = nullptr;
+                uint64_t bindGen = 0;
                 IOLock *l = nmxScanLock();
                 if (l) { IOLockLock(l);
                     for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].owner == this) {
                         // E2 must detile this pin before the family can advertise device-newer.
                         if (gNmxScan[i].isTile4) { tiled = true; break; }
-                        frame = gNmxScan[i].frame;
+                        pin = gNmxScan[i].pin;
+                        bindGen = gNmxScan[i].bindGen;
                         bound = true;
+                        break;
                     }
                     IOLockUnlock(l); }
                 if (tiled) { ((OSObject *)surf)->release(); return kIOReturnUnsupported; }
                 if (!bound) st = kNmxScNotFound;
                 else {
                     bool marked = false;
+                    st = kNmxScBusy;
                     if (nvFamLock(a, false)) {
                         void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, surf, 0);
                         OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
                         NVResource *res = OSDynamicCast(NVResource, ctx);
                         // Family -> scan is try-only. Publish both validity domains together.
-                        if (cache && res && IOLockTryLock(l)) {
-                            for (auto &b : gNmxScan) if (b.sid == sid && b.owner == this && b.frame == frame && !b.isTile4) {
+                        if (!cache || !res) {
+                            OSAddAtomic64(1, &gCntNmxP4MarkNoRes);
+                            st = kNmxScBad;
+                        } else for (unsigned tries = 0; tries < 9; ++tries) {
+                            if (tries) IODelay(25);
+                            if (!IOLockTryLock(l)) continue;
+                            st = kNmxScNotFound;
+                            for (auto &b : gNmxScan) if (b.sid == sid && b.owner == this && b.pin == pin && b.bindGen == bindGen && !b.isTile4 && !b.orphaned) {
+                                st = kNmxScBad;
                                 if (nmxSetDeviceNewer(cache, res)) {
                                     IOLockLock(b.readLock);
                                     b.frame = ++gScanFrame;
@@ -4740,14 +4751,13 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
                                 break;
                             }
                             IOLockUnlock(l);
+                            break;
                         }
                         if (cache) ((OSObject *)cache)->release();
                         nvFamUnlock(a);
                     }
-                    if (!marked) {   // the CPU would not reach the page-off: no newer pages without a readback
-                        OSAddAtomic64(1, &gCntNmxP4MarkNoRes);
-                        st = kNmxScBad;
-                    } else { OSAddAtomic64(1, &gCntNmxP4Mark); st = kNmxScOk; }
+                    if (marked) { OSAddAtomic64(1, &gCntNmxP4Mark); st = kNmxScOk; }
+                    else if (st == kNmxScBusy) OSAddAtomic64(1, &gCntNmxP4Busy);
                 }
             } else {
                 IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);

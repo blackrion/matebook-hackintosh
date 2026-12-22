@@ -16,13 +16,19 @@ typedef struct { void *base; size_t row, height, alloc; } NVSurfIdentity;
 @public NVSurfIdentity identity;
     size_t bytes;
     uint64_t used;
-    BOOL resident;
+    BOOL resident, probed, missCreate;
+    uint32_t missSeed;
 }
 @end
 @implementation NVSurfRecord @end
 static char nvmtl_record_key;
 static inline NVSurfRecord *nvmtl_record(id root) {
     return root ? objc_getAssociatedObject(root, &nvmtl_record_key) : nil;
+}
+
+static inline BOOL nvmtl_probe_private(NVSurfRecord *r, BOOL wsWriter, BOOL writer, uint32_t seed) {
+    if (wsWriter && r && r->probed && r->missCreate) return NO;
+    return !r || !r->probed || (writer && !r->missCreate) || r->missSeed != seed;
 }
 
 // All mutations are serialized by the device monitor. The caller owns retired
@@ -60,6 +66,11 @@ static inline NVSurfRecord *nvmtl_record(id root) {
     r->resident = NO;
     liveBytes -= r->bytes;
     [lru removeObjectAtIndex:i];
+}
+- (void)retire:(id)root into:(NSMutableArray *)retired {
+    NSUInteger i = [lru indexOfObjectIdenticalTo:root];
+    if (i != NSNotFound) [self drop:i retired:retired];
+    else [retired addObject:root];
 }
 - (void)trim:(uint64_t)now lost:(BOOL)lost pressure:(BOOL)warn retired:(NSMutableArray *)retired {
     while (lru.count) {

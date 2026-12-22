@@ -7,7 +7,8 @@ static void *testGrow(void *p, size_t n) { return failGrow ? NULL : realloc(p,n)
 #undef realloc
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 
-static VkResult cap(VkDevice d, uint32_t *v) { (void)d; *v = 1; return VK_SUCCESS; }
+static unsigned capCalls;
+static VkResult cap(VkDevice d, uint32_t *v) { ++capCalls; (void)d; *v = 1; return VK_SUCCESS; }
 static VkResult semCreate(VkDevice d, const VkSemaphoreCreateInfo *i, const VkAllocationCallbacks *a, VkSemaphore *s)
 { (void)d; (void)i; (void)a; *s = (VkSemaphore)1; return VK_SUCCESS; }
 static PFN_vkVoidFunction proc(VkDevice d, const char *name)
@@ -52,15 +53,52 @@ static VkResult dirty(VkDevice d, uint32_t id, uint32_t plane, uint32_t flags)
 static VkResult queryFormat(VkPhysicalDevice d, const VkPhysicalDeviceImageFormatInfo2 *in, VkImageFormatProperties2 *out)
 {
     (void)d; CHECK(in->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && in->pNext);
+    if (in->format == VK_FORMAT_B8G8R8A8_SRGB && (in->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+        !(in->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    for (const VkBaseInStructure *p = in->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            const VkImageFormatListCreateInfo *fl = (const VkImageFormatListCreateInfo *)p;
+            for (uint32_t i = 0; i < fl->viewFormatCount; ++i)
+                if (fl->pViewFormats[i] == VK_FORMAT_B8G8R8A8_SRGB && (in->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                    !(in->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
     out->imageFormatProperties.maxExtent = (VkExtent3D){16384,16384,1};
     out->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
     return VK_SUCCESS;
 }
+static VkResult makePool(VkDevice d, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkCommandPool *p) {
+    (void)d; (void)ci; (void)a; *p = (VkCommandPool)1; return VK_SUCCESS;
+}
+static void formats(VkPhysicalDevice d, VkFormat f, VkFormatProperties *p) {
+    (void)d; p->optimalTilingFeatures = p->linearTilingFeatures = ~0u;
+    if (f == VK_FORMAT_B8G8R8A8_SRGB) {
+        p->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+        p->linearTilingFeatures &= ~VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    }
+}
+static VkResult makeView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *v) {
+    (void)d; (void)a; CHECK(ci->image);
+    if (ci->format == VK_FORMAT_B8G8R8A8_SRGB) {
+        const VkImageViewUsageCreateInfo *u = ci->pNext;
+        CHECK(u && !(u->usage & VK_IMAGE_USAGE_STORAGE_BIT));
+    }
+    *v = (VkImageView)1; return VK_SUCCESS;
+}
+static void dropView(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { (void)d; (void)v; (void)a; }
+static VkResult bindImg(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize off) {
+    (void)d; CHECK(i && m && !off); return VK_SUCCESS;
+}
 static PFN_vkVoidFunction instanceProc(VkInstance i, const char *name)
-{ (void)i; CHECK(!strcmp(name,"vkGetPhysicalDeviceImageFormatProperties2")); return (PFN_vkVoidFunction)queryFormat; }
+{ (void)i; if (!strcmp(name,"vkGetPhysicalDeviceFormatProperties")) return (PFN_vkVoidFunction)formats;
+    CHECK(!strcmp(name,"vkGetPhysicalDeviceImageFormatProperties2")); return (PFN_vkVoidFunction)queryFormat; }
 static VkResult makeImg(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *img)
 { (void)d; (void)a; probes++;
-    imageMask = ((const VkImageDrmFormatModifierExplicitCreateInfoEXT *)ci->pNext)->drmFormatModifier ? 2 : 1;
+    const VkBaseInStructure *p = ci->pNext;
+    if (p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) p = p->pNext;
+    imageMask = ((const VkImageDrmFormatModifierExplicitCreateInfoEXT *)p)->drmFormatModifier ? 2 : 1;
     *img = (VkImage)1; return VK_SUCCESS; }
 static void imgReq(VkDevice d, VkImage i, VkMemoryRequirements *mr)
 { (void)d; (void)i; *mr = (VkMemoryRequirements){4096,4096,imageMask}; }
@@ -75,6 +113,12 @@ static VkResult bindBuf(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o
 static void freeMem(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; releases++; }
 static VkResult allocMem(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *m)
 {
+    if (request && stages >= 2 && !request->flags) {
+        ++stages;
+        request->modifier = NVMTL_MOD_4_TILED; request->width = request->height = 64;
+        request->cpp = 4; request->pitch = request->linear_pitch = 256; request->size_out = 65536;
+        close(((const VkImportMemoryFdInfoKHR *)ai->pNext)->fd); *m = (VkDeviceMemory)1; return VK_SUCCESS;
+    }
     (void)d; (void)a; CHECK(request && request->version == 2 && ai->memoryTypeIndex == (stages ? 1u : 0u));
     if (!stages++) { CHECK(!request->flags); request->err = ENOENT; return VK_ERROR_INVALID_EXTERNAL_HANDLE; }
     CHECK(request->flags == 257 && request->modifier == NVMTL_MOD_4_TILED && request->pitch == 11520);
@@ -90,7 +134,11 @@ static void negotiation(void) {
     pvkGetBufferMemoryRequirements = bufReq; pvkBindBufferMemory = bindBuf; pvkAllocateMemory = allocMem; pvkFreeMemory = freeMem;
     g_memp.memoryTypeCount = 3;
     for (int i = 0; i < 3; i++) g_memp.memoryTypes[i].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    CHECK(nvmtl_vk_surface_share_on());
+    unsigned start = capCalls;
+    CHECK(nvmtl_vk_surface_share_on() && nvmtl_vk_surface_share_on() && capCalls == start + 1);
+    setenv("NVMTL_NO_SURFACE_SHARE", "1", 1);
+    CHECK(!nvmtl_vk_surface_share_on());
+    unsetenv("NVMTL_NO_SURFACE_SHARE");
     nvmtl_vram_layout layout; nvk_buffer b;
     CHECK(nvmtl_vk_uma_surface(7,2880,1860,VK_FORMAT_B8G8R8A8_SRGB,4,11520,0,0,&b,&layout));
     CHECK(stages == 1 && !buffers && !request); stages = 0;
@@ -111,6 +159,75 @@ static void negotiation(void) {
         CHECK(before == probes && !nvmtl_direct_publish(t) && t->_i.shared_surface);
     }
     CHECK(!buffers && releases == 1);
+    pvkCreateCommandPool = makePool;
+    pvkCreateImageView = makeView; pvkDestroyImageView = dropView; pvkBindImageMemory = bindImg;
+    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth:@64, (id)kIOSurfaceHeight:@64,
+        (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@256});
+    CHECK(s);
+    // Exercise the factory without constructing an IOAccel device in an offline test.
+    SEL factory = @selector(nvmtlNewSurfaceTexture:surface:plane:cache:pool:retired:);
+    typedef NVMTLTexture *(*Factory)(id, SEL, id, IOSurfaceRef, NSUInteger, id, id, id);
+    Factory make = (Factory)[NVMTLDevice instanceMethodForSelector:factory];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    NVSurfPool *pool = [[NVSurfPool alloc] initWithProcess:NULL];
+    NSMapTable *cache = [NSMapTable strongToWeakObjectsMapTable];
+    NSMutableArray *retired = [NSMutableArray new];
+    NVMTLTexture *(^wrap)(void) = ^{ return make(nil, factory, d, s, 0, cache, pool, retired); };
+    NVMTLTexture *read = wrap();
+    CHECK(read && read->_parent && read->_parent->_vramOn && read->_parent->_i.shared_sid == IOSurfaceGetID(s));
+    CHECK(pool->liveBytes == 65536 && read->_parent->_vramBuf.size == pool->liveBytes);
+    unsigned imports = stages;
+    d.usage = MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    NVMTLTexture *write = wrap();
+    CHECK(write && write->_parent == read->_parent && write->_stex && stages == imports);
+    CHECK([write nvi]->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    NVSurfRecord *r = nvmtl_record(write->_parent);
+    [pool trim:r->used + pool->ttlNs lost:NO pressure:NO retired:retired];
+    CHECK(!pool->liveBytes && pool->ttl && wrap() && pool->liveBytes == 65536);
+    [pool trim:0 lost:NO pressure:YES retired:retired];
+    CHECK(!pool->liveBytes && pool->pressure && stages == imports);
+    // A private fallback with a recorded miss must survive an unchanged seed.
+    NVMTLTexture *priv = [NVMTLTexture new];
+    priv->_surf = s; priv->_fmt = d.pixelFormat; priv->_stex = YES;
+    priv->_i = (nvk_image){.img=(void *)1,.fmt=VK_FORMAT_B8G8R8A8_UNORM,.w=64,.h=64,.bpp=4,.layers=1,.mtl_type=2,.mips=1,.storage=1};
+    [cache setObject:priv forKey:cache.keyEnumerator.nextObject];
+    [pool keep:priv identity:r->identity bytes:16384 now:clock_gettime_nsec_np(CLOCK_UPTIME_RAW) retired:retired];
+    NVSurfRecord *miss = nvmtl_record(priv);
+    miss->probed = YES; miss->missSeed = IOSurfaceGetSeed(s);
+    d.usage = MTLTextureUsageShaderRead;
+    CHECK(wrap()->_parent == priv && stages == imports);
+    CHECK(!IOSurfaceLock(s, 0, NULL) && !IOSurfaceUnlock(s, 0, NULL));
+    CHECK(nvmtl_probe_private(miss, YES, YES, IOSurfaceGetSeed(s)));
+    miss->missCreate = YES;
+    CHECK(!nvmtl_probe_private(miss, YES, YES, IOSurfaceGetSeed(s)));
+    miss->missCreate = NO;
+    CHECK(nvmtl_probe_private(miss, NO, YES, miss->missSeed));
+    NVMTLTexture *upgrade = wrap();
+    CHECK(upgrade && upgrade->_parent->_vramOn && !miss->resident && [retired containsObject:priv]);
+    CHECK(stages > imports && pool->liveBytes == 65536);
+    priv->_i.img = NULL;
+    // P1 regression: UNORM shared roots with proactive STORAGE must keep sRGB views on both Tile4 and Linear.
+    CHECK(nvmtl_vk_view_listed(&upgrade->_parent->_i, VK_FORMAT_B8G8R8A8_SRGB));
+    CHECK(upgrade->_parent->_i.vkflags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+    NVMTLTexture *tiledSrgbView = (NVMTLTexture *)[upgrade newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    CHECK(tiledSrgbView && !tiledSrgbView->_stex);
+    NVMTLTexture *linUnorm = [NVMTLTexture new];
+    nvk_buffer linBuf = upgrade->_parent->_vramBuf; linBuf.mtype1 = 1;
+    CHECK(!nvmtl_vk_image_create_buffer_alias(64,64,VK_FORMAT_B8G8R8A8_UNORM,4,0,1,1,&linBuf,0,256,&linUnorm->_i));
+    CHECK(nvmtl_vk_view_listed(&linUnorm->_i, VK_FORMAT_B8G8R8A8_SRGB));
+    CHECK(linUnorm->_i.vkflags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+    linUnorm->_fmt = MTLPixelFormatBGRA8Unorm;
+    NVMTLTexture *linSrgbView = (NVMTLTexture *)[linUnorm newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    CHECK(linSrgbView && !linSrgbView->_stex);
+    NVMTLTexture *srgb = [NVMTLTexture new];
+    CHECK(nvmtl_storage_view_needed(VK_FORMAT_B8G8R8A8_SRGB, 1, 0, 0, 0));
+    CHECK(!nvmtl_vk_image_create_buffer_alias_tiled(64,64,VK_FORMAT_B8G8R8A8_SRGB,4,0,2,1,
+        &upgrade->_parent->_vramBuf,NVMTL_MOD_4_TILED,256,&srgb->_i));
+    CHECK(srgb->_i.storage == 2 && nvmtl_vk_view_listed(&srgb->_i, VK_FORMAT_B8G8R8A8_UNORM));
+    [pool trim:0 lost:YES pressure:NO retired:retired];
+    CHECK(!pool->liveBytes && !pool->lru.count);
+    CFRelease(s);
 }
 static unsigned fences, submitted, published, waits, markCalls;
 static VkResult endCmd(VkCommandBuffer c) { CHECK(c); return VK_SUCCESS; }
@@ -217,5 +334,14 @@ int main(void) { @autoreleasepool {
     CHECK(!nvmtl_pending_seq(1,out) && nvmtl_pending_seq(2,out) == out[1]);
     setenv("NVMTL_NO_POOL_REUSE","1",1);
     setenv("NVMTL_FENCE_KEEP","0",1);
+    g_scanout[0].sid = 42; g_scanout[0].state = 1;
+    nvmtl_scanout_p4_result(42, 8);
+    CHECK(g_scanout[0].p4holdlen == NSEC_PER_SEC);
+    g_scanout[0].p4hold = 0;
+    nvmtl_scanout_p4_result(42, 4);
+    CHECK(!g_scanout[0].p4hold && g_scanout[0].p4holdlen == NSEC_PER_SEC);
+    nvmtl_scanout_p4_result(42, 0);
+    CHECK(!g_scanout[0].p4holdlen);
+    g_scanout[0].state = 0;
     writers(); negotiation(); faults(); puts("surf_share_uma PASS");
 } return 0; }

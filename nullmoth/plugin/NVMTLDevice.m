@@ -1532,7 +1532,7 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
-#include "nvmtl_uma.h"
+static int nvmtl_storage_view_needed(uint32_t, int, int, int, int);
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex, int writer)
 {
@@ -1562,7 +1562,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                         nvlog("item 7: surface %u is Tile4 %ux%u cpp %u; a %ux%u cpp %u %s wrapper keeps a private image", (unsigned)IOSurfaceGetID(surf),
                               lay.width, lay.height, lay.cpp, w, h, bpp ? bpp : 4, writer ? "writing" : "reading");
                 }
-                if (fits && !(tiled ? nvmtl_vk_image_create_buffer_alias_tiled(w, h, vkf, bpp, a8, uma && stex, uma && writer, &vb, lay.modifier, lay.pitch, &t->_i)
+                if (fits && !(tiled ? nvmtl_vk_image_create_buffer_alias_tiled(w, h, vkf, bpp, a8, uma ? stex : 0, uma, &vb, lay.modifier, lay.pitch, &t->_i)
                                     : nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i))) {
                     t->_vramBuf = vb; t->_vramOn = YES; t->_i.shared_surface = nvmtl_vk_vendor() == 0x8086; t->_i.shared_sid = IOSurfaceGetID(surf); g_surf_vram++;
                     uint32_t seed = IOSurfaceGetSeed(surf);
@@ -1696,16 +1696,13 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     const MTLTextureUsage readOnly = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     const int writer = nvmtl_surface_writer(d.usage == MTLTextureUsageUnknown, share && getprogname() && !strcmp(getprogname(), "WindowServer"),
         share ? (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 : (d.usage & ~readOnly) != 0);
-    // Only consult private aliases after negotiation has failed. A private fallback must still
-    // be unique within this process, including when the kernel budget is exhausted.
-    const BOOL shared = share && !nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, writer);
-    if (!nvmtl_private_cache(share, shared)) key = nil;
+    // Validate the live root before any import or VM bind.
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
     NVSurfIdentity identity = {0};
-    BOOL eligible = pool && !shared && surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 &&
+    BOOL eligible = pool && surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 &&
         d.textureType == MTLTextureType2D && d.sampleCount == 1 && d.mipmapLevelCount == 1 &&
         d.arrayLength == 1 && d.depth == 1;
-    if (eligible || (pool && nvmtl_record(backing))) {
+    if (eligible || (pool && (share || nvmtl_record(backing)))) {
         identity = (NVSurfIdentity){ IOSurfaceGetBaseAddressOfPlane(surf, 0), IOSurfaceGetBytesPerRowOfPlane(surf, 0),
                                     IOSurfaceGetHeightOfPlane(surf, 0), IOSurfaceGetAllocSize(surf) };
         if (![pool lookup:backing identity:identity now:clock_gettime_nsec_np(CLOCK_UPTIME_RAW) retired:retired]) {
@@ -1717,8 +1714,23 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                   pool->hits, pool->misses, pool->ttl, pool->cap, pool->bytes, pool->mismatch, pool->pressure,
                   (unsigned long)pool->lru.count, pool->liveBytes);
     }
+    const BOOL wsWriter = writer && getprogname() && !strcmp(getprogname(), "WindowServer");
+    const uint32_t seed = share ? IOSurfaceGetSeed(surf) : 0;
+    BOOL shared = NO;
+    if (share && (!backing || (!backing->_vramOn && nvmtl_probe_private(nvmtl_record(backing), wsWriter, writer != 0, seed)))) {
+        int storage = nvmtl_vk_format_is_storage(vkf);
+        if (nvmtl_storage_view_needed(vkf, 1, storage, a8, 0)) storage = 2;
+        shared = !nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, storage ?: wantStex, writer);
+        NVSurfRecord *miss = nvmtl_record(backing);
+        if (!shared && miss) { miss->probed = YES; if (writer) miss->missCreate = YES; miss->missSeed = seed; }
+    }
+    if (backing && (shared || (backing->_vramOn && !share))) {
+        [pool retire:backing into:retired];
+        [cache removeObjectForKey:key];
+        backing = nil;
+    }
     // Weak sharing remains authoritative even after pressure or capacity eviction.
-    if (backing && !backing->_vramOn) {
+    if (backing) {
         NVMTLTexture *alias = nvmtl_surface_alias(backing, d);
         NVSurfRecord *record = pool ? nvmtl_record(backing) : nil;
         if (record) {
@@ -1746,9 +1758,16 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
-    if (eligible && !t->_vramOn && t->_i.alloc && t->_i.alloc <= pool->budget && identity.base) {
+    // Keep the miss on the weak root too, even if its allocation exceeds the pool budget.
+    if (share && !shared) {
+        NVSurfRecord *r = [NVSurfRecord new];
+        r->identity = identity; r->probed = YES; r->missCreate = writer != 0; r->missSeed = seed;
+        objc_setAssociatedObject(t, &nvmtl_record_key, r, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    const size_t cost = shared ? t->_vramBuf.size : t->_i.alloc;
+    if (eligible && (shared || !t->_vramOn) && cost && cost <= pool->budget && identity.base) {
         // Reserve the lazy storage twin up front using actual Vulkan memory requirements (budget covers
-        // private GPU image allocations; IOSurface backing pages remain outside this pool budget).
+        // the root allocation or imported buffer plus any lazy storage twin).
         size_t twin = 0;
         BOOL twinOk = YES;
         if (!(t->_stex && !a8)) {
@@ -1756,14 +1775,14 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                 size_t twinAlign = 0;
                 twinOk = nvmtl_vk_image_size_align_ex((uint32_t)w, (uint32_t)h, 97u, 1u, 2u, 1u, 0, 1, &twin, &twinAlign, 0) == 0 && twin > 0;
             } else {
-                twin = t->_i.alloc;
+                twin = cost;
             }
         }
-        if (twinOk && twin <= pool->budget - t->_i.alloc && !nvmtl_vk_backend_lost()) {
+        if (twinOk && twin <= pool->budget - cost && !nvmtl_vk_backend_lost()) {
             NVMTLTexture *alias = nvmtl_surface_alias(t, d);
             if (alias) {
                 t->_usage = MTLTextureUsageUnknown; // no descriptor state inherited by later Unknown views
-                [pool keep:t identity:identity bytes:t->_i.alloc + twin now:clock_gettime_nsec_np(CLOCK_UPTIME_RAW) retired:retired];
+                [pool keep:t identity:identity bytes:cost + twin now:clock_gettime_nsec_np(CLOCK_UPTIME_RAW) retired:retired];
                 [cache setObject:t forKey:key];
                 return alias;
             }
