@@ -10,6 +10,10 @@
 #define NVMTL_AIRCACHE_DIR "/Library/GPUBundles/nvmtl/aircache"
 #endif
 
+#ifndef NVMTL_VKPCACHE_DIR
+#define NVMTL_VKPCACHE_DIR "/Library/GPUBundles/nvmtl/vkpcache"
+#endif
+
 // Configuration is fixed on first use. Sandbox restrictions can arrive later.
 static _Atomic int gSeedDenied;
 static void nvmtl_seed_error(int err) {
@@ -18,7 +22,7 @@ static void nvmtl_seed_error(int err) {
 }
 
 typedef struct { int fd; BOOL require_root; dev_t dev; ino_t ino; _Atomic int ready; } nvmtl_seed_root;
-static nvmtl_seed_root gSeedRoots[2] = { { -1, NO, 0, 0, 0 }, { -1, NO, 0, 0, 0 } };
+static nvmtl_seed_root gSeedRoots[3] = { { -1, NO, 0, 0, 0 }, { -1, NO, 0, 0, 0 }, { -1, NO, 0, 0, 0 } };
 
 // Walk from / with no symlink traversal. Each lookup uses the parent just verified.
 static int nvmtl_seed_open_dir(const char *path, BOOL require_root, dev_t *devOut, ino_t *inoOut) {
@@ -78,7 +82,7 @@ static const nvmtl_seed_root *nvmtl_seed_dir(BOOL spv) {
 
 static BOOL nvmtl_seed_matches_bound(const struct stat *st) {
     if (!st) return NO;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         if (atomic_load_explicit(&gSeedRoots[i].ready, memory_order_acquire) &&
             st->st_dev == gSeedRoots[i].dev && st->st_ino == gSeedRoots[i].ino) return YES;
     }
@@ -102,7 +106,7 @@ static BOOL nvmtl_seed_reserved(NSString *dir) {
     static NSArray *roots;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSMutableArray *paths = [NSMutableArray arrayWithObjects:@NVMTL_AIRCACHE_DIR, @NVMTL_SPVCACHE_DIR, nil];
+        NSMutableArray *paths = [NSMutableArray arrayWithObjects:@NVMTL_AIRCACHE_DIR, @NVMTL_SPVCACHE_DIR, @NVMTL_VKPCACHE_DIR, nil];
         for (NSString *key in @[@"NVMTL_SEED_AIRCACHE", @"NVMTL_SEED_SPVCACHE"]) {
             const char *e = getenv(key.UTF8String);
             if (e && *e) [paths addObject:@(e)];
@@ -132,19 +136,29 @@ static BOOL nvmtl_seed_reserved(NSString *dir) {
     return NO;
 }
 
-static BOOL nvmtl_seed_reserved_fd(int dfd) {
+static unsigned nvmtl_seed_reserved_stats(struct stat out[5]) {
+    const char *cands[5] = { NVMTL_VKPCACHE_DIR, NVMTL_AIRCACHE_DIR, NVMTL_SPVCACHE_DIR,
+                             getenv("NVMTL_SEED_AIRCACHE"), getenv("NVMTL_SEED_SPVCACHE") };
+    unsigned n = 0;
+    for (int i = 0; i < 5; i++)
+        if (cands[i] && *cands[i] && !stat(cands[i], &out[n])) n++;
+    return n;
+}
+
+static BOOL nvmtl_seed_fd_matches(int dfd, const struct stat *rstats, unsigned nr) {
     if (dfd < 0) return YES;
     struct stat ds;
     if (fstat(dfd, &ds)) return YES;
     if (nvmtl_seed_matches_bound(&ds)) return YES;
-    const char *cands[4] = { NVMTL_AIRCACHE_DIR, NVMTL_SPVCACHE_DIR,
-                             getenv("NVMTL_SEED_AIRCACHE"), getenv("NVMTL_SEED_SPVCACHE") };
-    for (int i = 0; i < 4; i++) {
-        if (!cands[i] || !*cands[i]) continue;
-        struct stat rs;
-        if (!stat(cands[i], &rs) && ds.st_dev == rs.st_dev && ds.st_ino == rs.st_ino) return YES;
-    }
+    for (unsigned i = 0; i < nr; i++)
+        if (ds.st_dev == rstats[i].st_dev && ds.st_ino == rstats[i].st_ino) return YES;
     return NO;
+}
+
+static BOOL nvmtl_seed_reserved_fd(int dfd) {
+    struct stat rstats[5];
+    unsigned nr = nvmtl_seed_reserved_stats(rstats);
+    return nvmtl_seed_fd_matches(dfd, rstats, nr);
 }
 
 typedef struct { char magic[8]; uint64_t dev, ino, size; int64_t mts, mtn, cts, ctn; uint8_t edge[32], key[32]; } nvmtl_lk1_rec;
@@ -178,25 +192,57 @@ static NSData *nvmtl_seed_read(NSString *name, BOOL spv) {
     return [NSData dataWithBytesNoCopy:bytes length:n freeWhenDone:YES];
 }
 
-// Open the parent directory of a local cache file and verify via fstat(dfd) that it is not a
-// bound or configured seed root (eliminating rename/chdir bypasses after directory selection).
+// Check each opened ancestor before looking up or creating its child.
+// Intermediate ancestors use O_SEARCH so execute-only (0111) sandbox parents remain traversable.
+static int nvmtl_local_walk(NSString *dir, BOOL create) {
+    NSString *abs = nvmtl_seed_abs_path(dir);
+    nvmtl_fspath_buf buf;
+    if (!abs || nvmtl_seed_reserved(abs) || !nvmtl_fspath(abs, &buf) || buf.p[0] != '/') {
+        errno = EROFS;
+        return -1;
+    }
+    const int walk_flags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    const int final_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    // Foundation can abbreviate /private/tmp and /private/var back to
+    // their symlink aliases, especially with a still-missing final component.
+    if ([abs hasPrefix:@"/tmp/"] || [abs hasPrefix:@"/var/"] ||
+        [abs isEqualToString:@"/tmp"] || [abs isEqualToString:@"/var"]) {
+        if (!nvmtl_fspath([@"/private" stringByAppendingString:abs], &buf)) return -1;
+    }
+    struct stat rstats[5];
+    unsigned nr = nvmtl_seed_reserved_stats(rstats);
+    char *rest = buf.p;
+    const char *peek = rest;
+    while (peek && *peek == '/') peek++;
+    int fd = open("/", (!peek || !*peek) ? final_flags : walk_flags);
+    while (fd >= 0) {
+        if (nvmtl_seed_fd_matches(fd, rstats, nr)) { close(fd); errno = EROFS; return -1; }
+        char *part;
+        do { part = strsep(&rest, "/"); } while (part && !*part);
+        if (!part) return fd;
+        if (!strcmp(part, "..")) { close(fd); errno = EINVAL; return -1; }
+        peek = rest;
+        while (peek && *peek == '/') peek++;
+        int oflags = (!peek || !*peek) ? final_flags : walk_flags;
+        int next = openat(fd, part, oflags);
+        if (next < 0 && errno == ENOENT && create &&
+            (!mkdirat(fd, part, 0700) || errno == EEXIST))
+            next = openat(fd, part, oflags);
+        int err = errno;
+        close(fd);
+        errno = err;
+        fd = next;
+    }
+    return -1;
+}
+
 static int nvmtl_local_open_dir(NSString *path, char leaf[NAME_MAX + 1]) {
-    if (!path.length) return -1;
     nvmtl_fspath_buf pb;
     const char *pc = nvmtl_fspath(path, &pb);
-    if (!pc) return -1;
-    const char *slash = strrchr(pc, '/');
+    const char *slash = pc ? strrchr(pc, '/') : NULL;
     if (!slash || !slash[1] || strlen(slash + 1) >= NAME_MAX) return -1;
-    char parent[PATH_MAX];
-    size_t plen = (size_t)(slash - pc);
-    if (plen == 0) { parent[0] = '/'; parent[1] = 0; }
-    else if (plen >= sizeof parent) return -1;
-    else { memcpy(parent, pc, plen); parent[plen] = 0; }
     strlcpy(leaf, slash + 1, NAME_MAX + 1);
-    int dfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd < 0) return -1;
-    if (nvmtl_seed_reserved_fd(dfd)) { close(dfd); errno = EROFS; return -1; }
-    return dfd;
+    return nvmtl_local_walk(path.stringByDeletingLastPathComponent, NO);
 }
 
 static NSData *nvmtl_local_read_raw(NSString *path, size_t maxBytes) {
@@ -409,6 +455,14 @@ static int nvmtl_spvent_older(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+static DIR *nvmtl_local_scan(const char *dir) {
+    int fd = nvmtl_local_walk(@(dir), NO);
+    if (fd < 0) return NULL;
+    DIR *d = fdopendir(fd);
+    if (!d) close(fd);
+    return d;
+}
+
 static void nvmtl_spvcache_trim_now(const char *dirc) {
     unsigned long long cap = 2048ull * 1024 * 1024;
     const char *e = getenv("NVMTL_SPVCACHE_MAX_MB");
@@ -418,7 +472,7 @@ static void nvmtl_spvcache_trim_now(const char *dirc) {
       if (t) { unsigned long long v = strtoull(t, NULL, 10); if (v >= 10 && v <= 99) pct = v; } }
     unsigned long long target = cap / 100 * pct;
 
-    DIR *dh = opendir(dirc);
+    DIR *dh = nvmtl_local_scan(dirc);
     if (!dh) { nvlog("spvcache: trim CANNOT READ %s: %s - cache NOT bounded this process", dirc, strerror(errno)); return; }
     int dfd = dirfd(dh);
     if (nvmtl_seed_reserved_fd(dfd)) { closedir(dh); return; }

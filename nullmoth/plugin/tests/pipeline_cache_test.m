@@ -1,0 +1,315 @@
+// Build like mipmap_range_test.m, also with -fsanitize=thread.
+#ifdef NDEBUG
+#error "pipeline_cache_test requires assertions"
+#endif
+#include <stdlib.h>
+static unsigned largeAllocations;
+static void *checked_malloc(size_t n)
+{
+    if (n > (32u << 20)) largeAllocations++;
+    return malloc(n);
+}
+#define malloc checked_malloc
+#include "../nvmtl_cache_file.h"
+#undef malloc
+#import <NVMTLDevice.m>
+#include <assert.h>
+
+static struct { nvpc_header header; uint32_t words[9]; } fileImage;
+static unsigned creates, merges, destroys, retries, calls, initial;
+static int oversize, inject;
+static unsigned history[64];
+static dispatch_semaphore_t entered, resumeMerge;
+static VkPipelineCache expectedData;
+
+static VkResult mock_compute(VkDevice dev, VkPipelineCache cache, uint32_t count,
+                             const VkComputePipelineCreateInfo *info,
+                             const VkAllocationCallbacks *allocator, VkPipeline *out)
+{
+    assert(dev == g_dev && cache == pc.handle && count == 1 && info && !allocator && out);
+    *out = (VkPipeline)(uintptr_t)1;
+    return VK_SUCCESS;
+}
+static VkResult mock_create(VkDevice dev, const VkPipelineCacheCreateInfo *info,
+                            const VkAllocationCallbacks *a, VkPipelineCache *out)
+{
+    assert(dev == g_dev && !a && !info->flags);
+    initial = info->initialDataSize ? ((const uint32_t *)info->pInitialData)[8] : 0;
+    assert(creates < 64);
+    history[creates] = initial;
+    *out = (VkPipelineCache)(uintptr_t)++creates;
+    return VK_SUCCESS;
+}
+static VkResult mock_merge(VkDevice dev, VkPipelineCache dst, uint32_t count, const VkPipelineCache *src)
+{
+    assert(dev == g_dev && count == 1 && dst && *src && dst != *src);
+    if (g_state == 1) {
+        assert(dst != pc.handle && *src == pc.handle);
+        expectedData = dst;
+        if (entered) {
+            dispatch_semaphore_signal(entered);
+            assert(!dispatch_semaphore_wait(resumeMerge, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+        }
+    }
+    merges++;
+    return VK_SUCCESS;
+}
+static void mock_destroy(VkDevice dev, VkPipelineCache h, const VkAllocationCallbacks *a)
+{
+    assert(dev == g_dev && h && !a);
+    if (expectedData == h) expectedData = VK_NULL_HANDLE;
+    destroys++;
+}
+static VkResult mock_data(VkDevice dev, VkPipelineCache h, size_t *n, void *p)
+{
+    assert(dev == g_dev && h == (expectedData ?: pc.handle));
+    if (!p) { *n = oversize ? NVPC_LIMIT : sizeof fileImage.words; return VK_SUCCESS; }
+    calls++;
+    if (retries) { retries--; return VK_INCOMPLETE; }
+    if (inject) { inject = 0; nvmtl_pc_note_created(); }
+    memcpy(p, fileImage.words, *n);
+    return VK_SUCCESS;
+}
+static PFN_vkVoidFunction mock_proc(VkDevice dev, const char *name)
+{
+    assert(dev == g_dev);
+    if (!strcmp(name, "vkCreatePipelineCache")) return (PFN_vkVoidFunction)mock_create;
+    if (!strcmp(name, "vkGetPipelineCacheData")) return (PFN_vkVoidFunction)mock_data;
+    if (!strcmp(name, "vkMergePipelineCaches")) return (PFN_vkVoidFunction)mock_merge;
+    if (!strcmp(name, "vkDestroyPipelineCache")) return (PFN_vkVoidFunction)mock_destroy;
+    return NULL;
+}
+
+static void put(int fd, const char *name, unsigned marker)
+{
+    fileImage.words[8] = marker;
+    assert(nvpc_pack(&fileImage.header, &pc.key, sizeof fileImage.words));
+    assert(!nvmtl_cf_write_at(fd, name, &fileImage, sizeof(nvpc_header) + sizeof fileImage.words));
+}
+
+static void format_tests(int fd)
+{
+    const char *name = "test";
+    put(fd, name, 1);
+    nvpc_header *h = nvpc_read(fd, name, &pc.key, 0, 0);
+    assert(h && h->bytes == 36);
+    free(h);
+    for (size_t i = 0; i < sizeof(nvpc_header); i++) {
+        uint8_t *b = (void *)&fileImage;
+        b[i] ^= 1;
+        assert(!nvmtl_cf_write_at(fd, name, b, sizeof(nvpc_header)+36));
+        assert(!nvpc_read(fd, name, &pc.key, 0, 0));
+        b[i] ^= 1;
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        fileImage.words[i] ^= 0x80;
+        assert(!nvpc_inner(&pc.key, fileImage.words, 36));
+        fileImage.words[i] ^= 0x80;
+    }
+    assert(!nvpc_inner(&pc.key, fileImage.words, 31));
+    uint32_t bad[] = {31, 33, 36, UINT32_MAX};
+    for (unsigned i = 0; i < 4; ++i) {
+        fileImage.words[0] = bad[i];
+        assert(!nvpc_inner(&pc.key, fileImage.words, 36));
+    }
+    fileImage.words[0] = 32;
+    put(fd, name, 1);
+    int f = openat(fd, name, O_RDWR);
+    assert(f >= 0 && pwrite(f, "X", 1, 0) == 1);
+    assert(!nvpc_read(fd, name, &pc.key, 0, 0));
+    assert(!ftruncate(f, 5) && !nvpc_read(fd, name, &pc.key, 0, 0));
+    assert(!ftruncate(f, NVPC_LIMIT+1) && !nvpc_read(fd, name, &pc.key, 0, 0));
+    assert(!largeAllocations);
+    close(f);
+    put(fd, name, 1);
+    assert(!symlinkat(name, fd, "link") && !nvpc_read(fd, "link", &pc.key, 0, 1));
+}
+
+int main(void)
+{
+    @autoreleasepool {
+        char tmp[] = "/tmp/nvpc.XXXXXX";
+        assert(mkdtemp(tmp));
+        NSString *base = @(tmp), *seed = [base stringByAppendingPathComponent:@"seed"];
+        NSString *local = [base stringByAppendingPathComponent:@"local"];
+        assert(!mkdir(seed.fileSystemRepresentation, 0700));
+        setenv("NVMTL_VKPCACHE", local.fileSystemRepresentation, 1);
+        int fd = nvmtl_pc_local_fd(), sd = open(seed.fileSystemRepresentation, O_RDONLY|O_DIRECTORY);
+        assert(fd >= 0 && sd >= 0);
+        NSString *collision = [local stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".probe-%d-1.spv", getpid()]];
+        NSData *keep = [@"existing probe" dataUsingEncoding:NSUTF8StringEncoding];
+        assert([keep writeToFile:collision atomically:NO] && !nvmtl_dir_writable(local));
+        assert([keep isEqualToData:[NSData dataWithContentsOfFile:collision]]);
+        uint8_t a[32], b[32];
+        uint32_t modes[4] = {0};
+        setenv("anv_xe2_force_simd32_cs", "0", 1);
+        nvpc_digest(a, modes);
+        setenv("anv_xe2_force_simd32_cs", "1", 1);
+        nvpc_digest(b, modes);
+        assert(memcmp(a, b, sizeof a));
+        setenv("NVMTL_NO_VKPCACHE", "1", 1);
+        nvmtl_pc_init(g_dev, NULL);
+        assert(!pc.handle && !pc.create);
+        unsetenv("NVMTL_NO_VKPCACHE");
+        pvkGetDeviceProcAddr = mock_proc;
+        setenv("MESA_SPIRV_READ_PATH", tmp, 1);
+        nvmtl_pc_init(g_dev, NULL);
+        assert(pc.handle && !pc.queue && !pc.local[0] && !initial);
+        unsetenv("MESA_SPIRV_READ_PATH");
+        mock_destroy(g_dev, pc.handle, NULL);
+        pc.handle = VK_NULL_HANDLE;
+        destroys = 0;
+        pc.key = (nvpc_key){ {'N','V','P','C'}, 1, sizeof(nvpc_header), 0x8086, 123, 456, {1}, {2} };
+        snprintf(pc.local, sizeof pc.local, "test-%064x.nvpc", 123);
+        assert(nvmtl_pc_entry(pc.local));
+        fileImage.words[0] = 32;
+        fileImage.words[1] = 1;
+        fileImage.words[2] = pc.key.vendor;
+        fileImage.words[3] = pc.key.device;
+        memcpy(fileImage.words+4, pc.key.uuid, 16);
+        format_tests(fd);
+        nvmtl_pc_load(sd, fd, "seed", 0);
+        assert(!initial && pc.handle);
+        put(sd, "seed", 1);
+        nvmtl_pc_load(sd, fd, "seed", 0);
+        assert(initial == 1 && !merges);
+        put(fd, pc.local, 2);
+        nvmtl_pc_load(-1, fd, "seed", 0);
+        assert(initial == 2 && !merges);
+        unsigned start = creates;
+        nvmtl_pc_load(sd, fd, "seed", 0);
+        assert(creates == start + 2 && history[start] == 2 && history[start+1] == 1);
+        assert(initial == 1 && merges == 1 && destroys == 1);
+        assert(!nvmtl_cf_write_at(fd, pc.local, "bad", 3));
+        nvmtl_pc_load(sd, fd, "seed", 0);
+        assert(initial == 1 && faccessat(fd, pc.local, F_OK, 0));
+        assert(!nvmtl_cf_write_at(sd, "seed", "bad", 3));
+        nvmtl_pc_load(sd, fd, "seed", 0);
+        assert(!initial && !faccessat(sd, "seed", F_OK, 0));
+        assert(nvmtl_pc_due(0, 14ull*NSEC_PER_SEC) == 15ull*NSEC_PER_SEC);
+        assert(nvmtl_pc_due(0, 4ull*NSEC_PER_SEC) == 6ull*NSEC_PER_SEC);
+        g_state = 1;
+        retries = 3;
+        assert(!nvmtl_pc_snapshot(pc.handle) && calls == 3);
+        retries = 2;
+        nvpc_header *h = nvmtl_pc_snapshot(pc.handle);
+        assert(h && calls == 6);
+        free(h);
+        put(fd, pc.local, 3);
+        assert(!flock(fd, LOCK_EX|LOCK_NB));
+        nvmtl_pc_save();
+        assert(merges == 1 && calls == 6);
+        assert(!flock(fd, LOCK_UN));
+        NSString *disk = [local stringByAppendingPathComponent:@(pc.local)];
+        NSData *before = [NSData dataWithContentsOfFile:disk];
+        oversize = 1;
+        nvmtl_pc_save();
+        assert(merges == 2 && initial == 3 && calls == 6);
+        assert(before.length && [before isEqualToData:[NSData dataWithContentsOfFile:disk]]);
+        oversize = 0;
+        entered = dispatch_semaphore_create(0);
+        resumeMerge = dispatch_semaphore_create(0);
+        dispatch_queue_t writer = dispatch_queue_create("test.merge", DISPATCH_QUEUE_SERIAL);
+        dispatch_async(writer, ^{ nvmtl_pc_save(); });
+        assert(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+        pvkCreateComputePipelines = mock_compute;
+        VkPipeline pipeline;
+        VkComputePipelineCreateInfo info = {0};
+        assert(nvmtl_pc_compute(&info, &pipeline) == VK_SUCCESS && pipeline);
+        dispatch_semaphore_signal(resumeMerge);
+        dispatch_sync(writer, ^{});
+        entered = nil;
+        assert(merges == 3 && calls == 7);
+        assert(!flock(fd, LOCK_EX|LOCK_NB));
+        pc.queue = dispatch_queue_create("test.pc", DISPATCH_QUEUE_SERIAL);
+        inject = 1;
+        dispatch_apply(128, DISPATCH_APPLY_AUTO, ^(size_t i) { (void)i; nvmtl_pc_note_created(); });
+        usleep(500000);
+        dispatch_sync(pc.queue, ^{ assert(!pc.saved); });
+        for (int i = 0; i < 60; ++i) {
+            __block unsigned attempts;
+            dispatch_sync(pc.queue, ^{ attempts = pc.retries; });
+            if (attempts) break;
+            usleep(100000);
+        }
+        dispatch_sync(pc.queue, ^{ assert(pc.retries && !pc.saved); });
+        assert(!flock(fd, LOCK_UN));
+        for (int i = 0; i < 100 && atomic_load(&pc.scheduled); ++i) usleep(100000);
+        dispatch_sync(pc.queue, ^{ assert(pc.saved == 129 && calls == 9 && merges == 5); });
+        h = nvpc_read(fd, pc.local, &pc.key, 0, 0);
+        assert(h);
+        free(h);
+        put(fd, pc.local, 7);
+        nvmtl_pc_save();
+        assert(merges == 6 && initial == 7);
+        char other[112];
+        snprintf(other, sizeof other, "other-%064x.nvpc", 2);
+        put(fd, other, 4);
+        put(fd, "notes.nvpc", 5);
+        NSString *text = [local stringByAppendingPathComponent:[NSString stringWithFormat:@"text-%064x.nvpc", 1]];
+        NSData *notes = [@"unrelated" dataUsingEncoding:NSUTF8StringEncoding];
+        assert([notes writeToFile:text atomically:NO]);
+        nvmtl_pc_trim(fd, 1);
+        assert([notes isEqualToData:[NSData dataWithContentsOfFile:text]]);
+        assert(faccessat(fd, other, F_OK, 0) && !faccessat(fd, "notes.nvpc", F_OK, 0));
+        struct stat st;
+        assert(!fstat(sd, &st));
+        gSeedRoots[2].dev = st.st_dev;
+        gSeedRoots[2].ino = st.st_ino;
+        atomic_store(&gSeedRoots[2].ready, 1);
+        put(sd, other, 6);
+        assert(!rename(local.fileSystemRepresentation, [base stringByAppendingPathComponent:@"old"].fileSystemRepresentation));
+        assert(!rename(seed.fileSystemRepresentation, local.fileSystemRepresentation));
+        assert(nvmtl_pc_local_fd() < 0);
+        nvmtl_pc_save();
+        nvmtl_pc_trim(sd, 1);
+        assert(!faccessat(sd, other, F_OK, 0) && faccessat(sd, pc.local, F_OK, 0));
+        NSString *child = [local stringByAppendingPathComponent:@"child"];
+        setenv("NVMTL_VKPCACHE", child.fileSystemRepresentation, 1);
+        gPCDirs = nil;
+        gPCProbed = NO;
+        gPCIndex = 0;
+        assert(nvmtl_pc_local_fd() < 0 && faccessat(sd, "child", F_OK, 0) && errno == ENOENT);
+        unsetenv("NVMTL_VKPCACHE");
+        NSString *first = [base stringByAppendingPathComponent:@"first"];
+        NSString *second = [base stringByAppendingPathComponent:@"second"];
+        gPCDirs = @[first, second];
+        gPCIndex = 0;
+        int firstFD = nvmtl_pc_local_fd();
+        assert(firstFD >= 0 && !fchmod(firstFD, 0500));
+        nvmtl_pc_save();
+        assert(!fchmod(firstFD, 0700));
+        close(firstFD);
+        assert(gPCIndex == 1 && [[NSFileManager defaultManager] fileExistsAtPath:
+            [second stringByAppendingPathComponent:@(pc.local)]]);
+        // M5: execute-only (0111) parent directory with 0700 cache child must remain readable and writable
+        NSString *xparent = [base stringByAppendingPathComponent:@"exec_only_parent"];
+        NSString *xchild = [xparent stringByAppendingPathComponent:@"cache"];
+        NSString *xfile = [xchild stringByAppendingPathComponent:@"probe.bin"];
+        assert([[NSFileManager defaultManager] createDirectoryAtPath:xchild withIntermediateDirectories:YES attributes:nil error:nil]);
+        NSData *xbytes = [@"ok" dataUsingEncoding:NSUTF8StringEncoding];
+        assert([xbytes writeToFile:xfile atomically:NO]);
+        assert(!chmod(xparent.fileSystemRepresentation, 0111));
+        NSData *xread = nvmtl_local_read_raw(xfile, 64);
+        assert([xread isEqualToData:xbytes]);
+        int xdfd = nvmtl_local_walk(xchild, NO);
+        assert(xdfd >= 0);
+        close(xdfd);
+        gPCDirs = @[xchild];
+        gPCIndex = 0;
+        nvmtl_pc_save();
+        assert([[NSFileManager defaultManager] fileExistsAtPath:
+            [xchild stringByAppendingPathComponent:@(pc.local)]]);
+        assert(!chmod(xparent.fileSystemRepresentation, 0700));
+        g_state = -1;
+        unsigned prior = calls;
+        nvmtl_pc_note_created();
+        nvmtl_pc_save();
+        assert(!nvmtl_pc_get() && !atomic_load(&pc.scheduled) && calls == prior);
+        close(sd);
+        close(fd);
+        assert([[NSFileManager defaultManager] removeItemAtPath:base error:nil]);
+        puts("pipeline cache passed");
+    }
+}

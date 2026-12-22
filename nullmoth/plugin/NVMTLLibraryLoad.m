@@ -287,16 +287,13 @@ static BOOL nvmtl_dir_writable(NSString *d);
 // counted as refused and it never kept a cache: CoreAnimation's specialized shaders took 2 s each again on every launch.
 // A store is written here with the calls the profile allows: a uniquely named temporary file beside the target,
 // written in full, closed, then renamed into place (a reader sees the old file or the whole new one, never a part).
-static BOOL nvmtl_store_file(NSString *path, NSData *data) {
-    if (!path.length || !data) return NO;
-    char leaf[NAME_MAX + 1], tmp[NAME_MAX + 1];
-    int dfd = nvmtl_local_open_dir(path, leaf);
-    if (dfd < 0) return NO;
+static BOOL nvmtl_store_at(int dfd, const char *leaf, NSData *data) {
+    char tmp[NAME_MAX + 1];
     static _Atomic unsigned seq;
     int k = snprintf(tmp, sizeof tmp, "%s.%d.%u.tmp", leaf, getpid(), atomic_fetch_add(&seq, 1));
-    if (k <= 0 || (size_t)k >= sizeof tmp) { close(dfd); return NO; }
+    if (k <= 0 || (size_t)k >= sizeof tmp) return NO;
     const int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (fd < 0) { close(dfd); return NO; }
+    if (fd < 0) return NO;
     const uint8_t *b = data.bytes; size_t left = data.length; BOOL ok = YES;
     while (left && ok) {
         const ssize_t n = write(fd, b, left);
@@ -305,6 +302,14 @@ static BOOL nvmtl_store_file(NSString *path, NSData *data) {
     if (close(fd) != 0) ok = NO;
     if (ok && renameat(dfd, tmp, dfd, leaf) != 0) ok = NO;
     if (!ok) unlinkat(dfd, tmp, 0);
+    return ok;
+}
+static BOOL nvmtl_store_file(NSString *path, NSData *data) {
+    if (!path.length || !data) return NO;
+    char leaf[NAME_MAX + 1];
+    int dfd = nvmtl_local_open_dir(path, leaf);
+    if (dfd < 0) return NO;
+    BOOL ok = nvmtl_store_at(dfd, leaf, data);
     close(dfd);
     return ok;
 }
@@ -451,10 +456,8 @@ static void nvmtl_spvcache_trim_async(NSString *dir) {
 // not create the folder beside their AIR cache; every store failed with "folder doesn't exist" and every launch
 // translated its shaders again. The process's own temporary folder is always writable inside its sandbox.
 static BOOL nvmtl_dir_writable(NSString *d) {
-    if (nvmtl_seed_reserved(d)) return NO;
-    nvmtl_fspath_buf db;
-    if (!nvmtl_fspath(d, &db)) return NO;   // a folder the file calls cannot name is never chosen
-    if (![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    int dfd = nvmtl_local_walk(d, YES);
+    if (dfd < 0) return NO;
     // prod9e: the probe is written as the stores are (data, atomically): an empty file needs only file-write-create,
     // and Safari's GPU process sandbox (macOS 26) let that through where every real store was refused
     // prod9f: and as the record stores are (a uniquely named temporary file, written, then renamed beside it): the
@@ -464,12 +467,73 @@ static BOOL nvmtl_dir_writable(NSString *d) {
     NSString *probe = [d stringByAppendingPathComponent:[NSString stringWithFormat:@".probe-%d-%u.spv", getpid(), seq]];
     static const char kProbe[] = "nvmtl cache probe";
     NSData *bytes = [NSData dataWithBytes:kProbe length:sizeof kProbe];
-    // written twice, as a new entry and as a replacement, the way the stores write (nvmtl_store_file)
-    BOOL ok = nvmtl_store_file(probe, bytes) && nvmtl_store_file(probe, bytes);
-    nvmtl_fspath_buf pb; const char *pc = nvmtl_fspath(probe, &pb);
-    if (pc) unlink(pc);
+    nvmtl_fspath_buf buf;
+    const char *leaf = nvmtl_fspath(probe.lastPathComponent, &buf);
+    int fd = leaf ? openat(dfd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+    BOOL ok = NO;
+    if (fd >= 0) {
+        ok = write(fd, kProbe, sizeof kProbe) == sizeof kProbe;
+        if (close(fd)) ok = NO;
+        if (ok) ok = nvmtl_store_at(dfd, leaf, bytes);
+        unlinkat(dfd, leaf, 0);
+    }
+    close(dfd);
     return ok;
 }
+
+// Borrowed for process lifetime. Bind even when reads are disabled so a
+// renamed seed cannot subsequently be selected as a local cache directory.
+static int nvmtl_pc_seed_fd(void) {
+    static dispatch_once_t once;
+    nvmtl_seed_root *root = &gSeedRoots[2];
+    dispatch_once(&once, ^{
+        root->fd = nvmtl_seed_open_dir(NVMTL_VKPCACHE_DIR, YES, &root->dev, &root->ino);
+        if (root->fd >= 0) atomic_store(&root->ready, 1);
+    });
+    const char *off = getenv("NVMTL_NO_SEED_CACHE");
+    return (off && !strcmp(off, "1")) || atomic_load(&gSeedDenied) ? -1 : root->fd;
+}
+
+// Owned by initialization, then exclusively by the serial writer. Explicit
+// configuration supplies exactly one candidate and can never fall back.
+static NSArray<NSString *> *gPCDirs;
+static NSUInteger gPCIndex;
+static BOOL gPCProbed;
+
+static BOOL nvmtl_pc_refused(int err) {
+    if ((err != EACCES && err != EPERM) || gPCIndex + 1 >= gPCDirs.count) return NO;
+    ++gPCIndex;
+    gPCProbed = NO;
+    return YES;
+}
+
+static int nvmtl_pc_local_fd(void) {
+    @autoreleasepool {
+        if (!gPCDirs) {
+            const char *e = getenv("NVMTL_VKPCACHE");
+            if (e) {
+                NSString *d = *e == '/' ? nvmtl_seed_abs_path(@(e)) : nil;
+                gPCDirs = d ? @[d] : @[];
+            } else {
+                NSMutableOrderedSet *dirs = [NSMutableOrderedSet new];
+                for (NSString *base in @[nvmtl_user_cache_dir(NO) ?: @"", nvmtl_user_cache_dir(YES) ?: @"",
+                                         NSTemporaryDirectory() ?: @""]) {
+                    if (base.length) [dirs addObject:[base stringByAppendingPathComponent:@"nvmtl/vkpcache"]];
+                }
+                gPCDirs = dirs.array;
+            }
+        }
+        while (gPCIndex < gPCDirs.count) {
+            NSString *d = gPCDirs[gPCIndex];
+            if (!gPCProbed && !nvmtl_dir_writable(d)) { ++gPCIndex; continue; }
+            gPCProbed = YES;
+            int fd = nvmtl_local_walk(d, NO);
+            if (fd >= 0 || !nvmtl_pc_refused(errno)) return fd;
+        }
+        return -1;
+    }
+}
+
 // A cache entry's name carries the build of the translator that made it, so after a driver update none of the older
 // entries can ever be found again: they are dead weight, and the first login after an update pays to translate
 // everything from scratch while they sit there. The folder is swept once per process, on a background queue, so no
@@ -489,7 +553,7 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
     // entries from another translator BUILD are stale; an entry of the same build in another mode belongs to a process
     // that runs in that mode, and deleting it made each process wipe the others' caches on every start.
 
-    DIR *eh = opendir(dirc);
+    DIR *eh = nvmtl_local_scan(dirc);
     if (!eh) {
         nvlog("spvcache: stale-tag sweep CANNOT READ %s: %s - entries from older drivers are left in place",
               dirc, strerror(errno));
@@ -893,9 +957,8 @@ static NSString *nvmtl_air_to_text(NSData *air) {
     NSString *ll = [NSString stringWithContentsOfFile:outp encoding:NSUTF8StringEncoding error:nil];
     unlink(inp.UTF8String); unlink(outp.UTF8String);
     if (cache && ll.length && nvmtl_air_stores_on()) {
-        NSError *mkerr = nil;
-        [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir()
-                                  withIntermediateDirectories:YES attributes:nil error:&mkerr];
+        int dfd = nvmtl_local_walk(nvmtl_aircache_dir(), YES);
+        if (dfd >= 0) close(dfd);
         if (nvmtl_store_text(cache, ll)) gAirStored++; else nvmtl_cache_store_refused("aircache", cache);
     }
     return nvmtl_air_text_made(ll);
@@ -1417,7 +1480,8 @@ NSData *nvmtl_libkey_for_file(NSString *path, NSData *lib, const struct stat *be
     r.mts = now.st_mtimespec.tv_sec; r.mtn = now.st_mtimespec.tv_nsec; r.cts = now.st_ctimespec.tv_sec; r.ctn = now.st_ctimespec.tv_nsec;
     memcpy(r.edge, edge, sizeof edge); memcpy(r.key, key.bytes, sizeof r.key);
     if (!rp || !nvmtl_air_stores_on()) return key;
-    [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir() withIntermediateDirectories:YES attributes:nil error:nil];
+    int dfd = nvmtl_local_walk(nvmtl_aircache_dir(), YES);
+    if (dfd >= 0) close(dfd);
     if (nvmtl_store_file(rp, [NSData dataWithBytes:&r length:sizeof r])) {
         const unsigned long st = atomic_fetch_add(&gLkStored, 1) + 1;
         if (!(st & (st - 1))) nvlog("library key memo: stored %lu (%lu B %s)", st, (unsigned long)lib.length, path.lastPathComponent.UTF8String);
