@@ -623,6 +623,12 @@ int nvmtl_vk_uma_surface(uint32_t sid, uint32_t w, uint32_t h, uint32_t fmt, uin
                          int writer, int storage, nvk_buffer *out, nvmtl_vram_layout *layout);
 uint32_t nvmtl_vk_mark_seq(uint32_t sid, int pending, uint64_t *seq);
 int nvmtl_vk_surface_vram_layout(uint32_t surfaceID, uint32_t plane, size_t need, int create, nvk_buffer *out, nvmtl_vram_layout *lay);
+int nvmtl_vk_scanout_tile4_cap(uint32_t sid, uint32_t w, uint32_t h, uint32_t pitch);
+#define NVMTL_MOD_4_TILED ((0x01ull << 56) | 9ull)   /* I915_FORMAT_MOD_4_TILED */
+int nvmtl_vk_scanout_tile4_create(uint32_t w, uint32_t h, uint32_t fmt, int storage, uint32_t pitch,
+                                  nvk_buffer *buf, uint64_t *va, nvk_image *img);
+int nvmtl_vk_cmd_image_flush_scanout(nvk_cmdbuf *c, nvk_image *img);
+int nvmtl_vk_image_flush_scanout(nvk_queue *q, nvk_image *img);
 int nvmtl_vk_image_create_buffer_alias_tiled(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
                                              const nvk_buffer *b, uint64_t modifier, size_t pitch, nvk_image *out);
 /* 1: B580 VRAM-shared IOSurfaces are on in this process (debug.intelxe.surfvram, Mesa 0014) */

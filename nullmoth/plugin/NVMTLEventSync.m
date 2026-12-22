@@ -34,10 +34,13 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
     // (nvmtl_surfout_fold): their imports stay busy until the part is done
     __unsafe_unretained NVMTLTexture *seqTex[NVMTL_PART_SEQ_MAX]; uint32_t seq[NVMTL_PART_SEQ_MAX]; unsigned nSeq;
     __unsafe_unretained NVMTLTexture *fold[NVMTL_PART_FOLD_MAX]; void *foldImp[NVMTL_PART_FOLD_MAX], *foldScan[NVMTL_PART_FOLD_MAX]; unsigned nFold;
+    uint32_t foldScanSid[NVMTL_PART_FOLD_MAX];
+    uint64_t foldScanGen[NVMTL_PART_FOLD_MAX];
     BOOL foldP4[NVMTL_PART_FOLD_MAX];   // gpuperf phase 4: that folded copy skipped the IOSurface's pages (published with a newer mark)
     // implicit IOSurface sync (nvmtl_vk_isync), outside WindowServer: the folded surfaces are published when the part is
     // submitted (their fences are attached, the seed moves), and the command buffer is scheduled only after that
-    __unsafe_unretained NVMTLCommandBuffer *owner; BOOL isyncPublish, foldPublished;
+    __unsafe_unretained NVMTLCommandBuffer *owner; BOOL isyncPublish; uint64_t foldPublished; // one bit per slot, including deferred transfers
+    nvmtl_tile_copy *foldTileDst[NVMTL_PART_FOLD_MAX];
     // B580 VRAM-shared surfaces this part writes (nvmtl_vk_anv_vram): no copy; their fences are attached and they are
     // marked newest (a CPU lock pages them off, readers see the new VRAM tag) when the part is submitted
     __unsafe_unretained NVMTLTexture *vpub[NVMTL_PART_VPUB_MAX]; unsigned nVpub; BOOL vpubDone;
@@ -259,8 +262,16 @@ static BOOL nvmtl_ws_surface_wait(void) {
 @implementation NVMTLSurfaceHolds @end
 // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
 // dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
-@interface NVMTLDeferredPublication : NSObject { @public NVMTLTexture *texture; BOOL dirtied, folded, p4; __weak NVMTLCommandBuffer *owner; } @end
-@implementation NVMTLDeferredPublication @end
+@interface NVMTLDeferredPublication : NSObject { @public NVMTLTexture *texture; BOOL dirtied, folded, p4; __weak NVMTLCommandBuffer *owner; uint32_t scanSid; uint64_t scanGen; } @end
+@implementation NVMTLDeferredPublication
+- (void)dealloc { nvmtl_scanout_finish(scanSid,&scanGen); }
+@end
+static void nvmtl_fold_publish_slot(NVMTLSubmissionPart *part, unsigned i, NVMTLTexture *r, NSArray *siblings) {
+    if (part->foldPublished & (1ull << i)) return;
+    part->foldPublished |= 1ull << i;
+    [r nvmtlSurfaceOutFoldedWithSiblings:siblings p4:part->foldP4[i] scanGen:part->foldScanGen[i]];
+    nvmtl_scanout_finish(part->foldScanSid[i],&part->foldScanGen[i]);
+}
 // The kernel keeps one pending bit per surface, with no owner. WindowServer commits overlapping command buffers that
 // write the same surface, so the holders are counted here and the kernel mark is released only when the last of them has
 // finished with it; an older command buffer finishing first would otherwise release a surface the newer one still writes.
@@ -288,8 +299,13 @@ static void nvmtl_ws_drain_retries_locked(NSMutableArray *settled) {
         if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
     }
 }
-static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirtied, BOOL folded, BOOL p4, uint32_t sid) {
+static void nvmtl_ws_defer_part(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirtied, BOOL folded, BOOL p4, uint32_t sid, NVMTLSubmissionPart *part) {
     @synchronized (nvmtl_ws_lock()) {
+        unsigned slot = 0;
+        if (folded && part) {
+            while (slot < part->nFold && part->fold[slot] != t) ++slot;
+            if (slot == part->nFold || (part->foldPublished & (1ull << slot))) return;
+        }
         if (!nvmtl_ws_deferred) nvmtl_ws_deferred = [NSMutableDictionary new];
         NSMutableArray *waiting = nvmtl_ws_deferred[@(sid)];
         if (!waiting) nvmtl_ws_deferred[@(sid)] = waiting = [NSMutableArray new];
@@ -298,8 +314,16 @@ static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirt
         for (NSUInteger i = 0; i < waiting.count; i++) if (((NVMTLDeferredPublication *)waiting[i])->texture == t) { [waiting removeObjectAtIndex:i]; break; }
         NVMTLDeferredPublication *d = [NVMTLDeferredPublication new];
         d->texture = t; d->dirtied = dirtied; d->folded = folded; d->p4 = p4; d->owner = owner;
+        // Transfer the reservation. Replacement/cancellation releases it in dealloc.
+        if (folded && part) {
+            d->scanSid = part->foldScanSid[slot]; d->scanGen = part->foldScanGen[slot];
+            part->foldScanGen[slot] = 0; part->foldPublished |= 1ull << slot;
+        }
         [waiting addObject:d];
     }
+}
+static inline void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirtied, BOOL folded, BOOL p4, uint32_t sid) {
+    nvmtl_ws_defer_part(owner,t,dirtied,folded,p4,sid,NULL);
 }
 // One holder lets go of a surface. The last one releases the kernel mark and moves the textures waiting for it to settled.
 // Returns NO if the final ready mark failed (token, deferred publications, and retry responsibility are preserved).
@@ -326,7 +350,10 @@ static BOOL nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
 static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
     BOOL ok = YES;
     for (NVMTLDeferredPublication *d in settled) {
-        if (d->folded) { [d->texture nvmtlSurfaceOutFoldedP4:d->p4]; continue; }   // its pixels came with the writing part
+        if (d->folded) {
+            [d->texture nvmtlSurfaceOutFoldedWithSiblings:nil p4:d->p4 scanGen:d->scanGen];
+            nvmtl_scanout_finish(d->scanSid,&d->scanGen); continue;
+        }   // its pixels came with the writing part
         if (d->dirtied ? [d->texture nvmtlSurfaceOutDirtied:YES] : [d->texture nvmtlSurfaceOut]) continue;
         if (cb && d->owner == cb) ok = NO;
         else nvlog("WindowServer surface %u: publication after its last write refused", (unsigned)IOSurfaceGetID(d->texture->_surf));
@@ -517,7 +544,7 @@ static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, N
         const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
         if (![holds->ids containsObject:@(sid)]) { [publish addObject:t]; continue; }
         // deferred before the release below, so the release that turns out to be the last one publishes it
-        nvmtl_ws_defer(cb, t, [holds->dirtied containsObject:t], nvmtl_part_folded(part, t), nvmtl_part_folded_p4(part, t), sid);
+        nvmtl_ws_defer_part(cb, t, [holds->dirtied containsObject:t], nvmtl_part_folded(part, t), nvmtl_part_folded_p4(part, t), sid, part);
         BOOL later = NO;
         for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
             NVMTLSubmissionPart *next = cb->_parts[i];
@@ -584,8 +611,11 @@ static BOOL nvmtl_is_ws(void) {
 }
 // A multi-plane IOSurface has one seed. Private planes copied by one part are
 // published together; shared VRAM and scan-out retain their existing publication.
-static void nvmtl_publish_folded_part(NVMTLSubmissionPart *part) {
-    uint64_t used = 0;
+static void nvmtl_publish_folded_slots(NVMTLSubmissionPart *part, BOOL atSubmit) {
+    uint64_t used = part->foldPublished;
+    // Exclude reserved planes from both the primary and sibling loops until the fence lands.
+    if (atSubmit) for (unsigned i = 0; i < part->nFold; ++i)
+        if (part->foldScanGen[i]) used |= 1ull << i;
     for (unsigned i = 0; i < part->nFold; i++) {
         if (used & (1ull << i)) continue;
         used |= 1ull << i;
@@ -596,20 +626,22 @@ static void nvmtl_publish_folded_part(NVMTLSubmissionPart *part) {
                 NVMTLTexture *s = part->fold[j];
                 if (!(used & (1ull << j)) && s->_surf == r->_surf && !s->_vramOn && !part->foldP4[j]) {
                     if (!siblings) siblings = [NSMutableArray new];
-                    [siblings addObject:s]; used |= 1ull << j;
+                    [siblings addObject:s]; used |= 1ull << j; part->foldPublished |= 1ull << j;
                 }
             }
         }
-        [r nvmtlSurfaceOutFoldedWithSiblings:siblings p4:part->foldP4[i]];
+        nvmtl_fold_publish_slot(part,i,r,siblings);
     }
+}
+static void nvmtl_publish_folded_part(NVMTLSubmissionPart *part) {
+    nvmtl_publish_folded_slots(part, NO);
 }
 // Implicit sync, right after the part's submit attached its fence (nvmtl_vk_submit_begin_at, submitting thread): its
 // folded surfaces are published now (the seed moves; a reader's upload waits for the fence on the GPU), then the command
 // buffer is scheduled, so whoever hands the surface on after waitUntilScheduled hands on a surface that says it changed.
 static void nvmtl_part_published_at_submit(void *ctx) {
     NVMTLSubmissionPart *part = (__bridge NVMTLSubmissionPart *)ctx;
-    nvmtl_publish_folded_part(part);
-    part->foldPublished = YES;
+    nvmtl_publish_folded_slots(part, YES);
     // rb7g: a demoted surface's folded copy is marked too (the kernel answers "demoted" and sets the device-newer bit), so
     // a CPU lock reaches NMXAccel, which waits for this part's fence (attached already) instead of reading early
     for (unsigned i = 0; i < part->nFold; i++) {
@@ -638,6 +670,22 @@ static void nvmtl_register_fold(NVMTLSubmissionPart *part, uint32_t sid, BOOL de
         if (nvmtl_vk_isync() || part->commands.shared_sync) part->commands.sync_failed = 1;
     } else if (!nvmtl_is_ws() || demoted) part->isyncPublish = YES;
 }
+typedef struct { bool flush; nvk_buffer *host, *scan; } nvmtl_fold_targets;
+static nvmtl_fold_targets nvmtl_fold_destinations(nvmtl_scanout *so, nvk_buffer *host, nvmtl_p4_decision dec) {
+    return (nvmtl_fold_targets){ so && so->tiled, dec.readback ? host : NULL,
+                                 so && !so->tiled ? &so->sb->buf : NULL };
+}
+static void nvmtl_fold_reserve_locked(NVMTLSubmissionPart *part, nvmtl_scanout *so) {
+    if (!so || !nvmtl_vk_is_integrated()) return;
+    ++so->pendingPub;
+    part->foldScanSid[part->nFold] = so->sid;
+    part->foldScanGen[part->nFold] = so->bindGen;
+}
+#ifdef NVMTL_TILE4_TEST
+#define nvmtl_surfout_fold() true
+#define nvmtl_surfimp_get(s,w) tileImport(s)
+#define nvmtl_vk_cmd_image_to_host_scan(...) 0
+#endif
 static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     // B580 VRAM-shared: the part's job writes the one copy every process uses; it waits for the surface's readers and
@@ -672,6 +720,14 @@ static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     if (!imp) { nvmtl_fold_missed(r, "no writable page import"); return; }
     // a surface WindowServer presents through a scan-out buffer (stage 3) gets that copy in the same place
     nvmtl_scanout *so = nvmtl_scanout_get(r);
+    nvmtl_tile_copy *copy = NULL;
+    if (so && so->tiled && so->sb != r->_scanBuf) {
+        copy = nvmtl_tile_copy_create(so);
+        if (!copy) {
+            part->commands.sync_failed = 1;
+            nvmtl_scanout_put(so); nvmtl_surfimp_put(imp); return;
+        }
+    }
     // gpuperf phase 4 (WindowServer, nvmtl_scanout_p4.h): a bound composite whose pages have the scan-out layout is not
     // read back; at publication the kernel marks it newer, and a CPU lock or a copied frame pages it off from the
     // scan-out buffer (NMXAccel nmxScanPageoff). Its seed moves with the mark (no CPU lock, no page-off per frame).
@@ -684,12 +740,26 @@ static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     const int p4 = dec.p4;
     r->_p4 = p4 ? YES : NO;
     const int rb = dec.readback;
-    const int rc = nvmtl_vk_cmd_image_to_host_scan(&part->commands, &r->_i, rb ? &imp->hb : NULL, (size_t)((uint8_t *)base - (uint8_t *)imp->base), row,
-                                                    so ? &so->sb->buf : NULL, so ? so->pitch : 0);
-    nvmtl_scanbuf *held = rc ? NULL : nvmtl_scanbuf_hold_locked(so);   // the copy runs later: its buffer lives until the part has finished
-    if (!rc && so) { g_scanout_copies++; if (g_scanout_copies <= 3 || g_scanout_copies % 5000 == 0) nvlog("scan-out: %llu frames copied into scan-out buffers (folded)", g_scanout_copies); }
+    const nvmtl_fold_targets dst = nvmtl_fold_destinations(so,&imp->hb,dec);
+    const bool tile = dst.flush;
+    int rc = copy ? nvmtl_tile_copy_encode(&part->commands,r,copy) :
+             tile ? nvmtl_vk_cmd_image_flush_scanout(&part->commands,&r->_i) : 0;
+    if (!rc && (dst.host || dst.scan))
+        rc = nvmtl_vk_cmd_image_to_host_scan(&part->commands, &r->_i, dst.host,
+            (size_t)((uint8_t *)base - (uint8_t *)imp->base), row, dst.scan, dst.scan ? so->pitch : 0);
+    // Even a partially recorded copy owns the alias until the failed part is discarded.
+    if (copy && rc) part->commands.sync_failed = 1;
+    part->foldTileDst[part->nFold] = copy;
+    nvmtl_scanbuf *held = copy ? copy->held : rc ? NULL : nvmtl_scanbuf_hold_locked(so);   // the copy runs later: its buffer lives until the part has finished
+    if (!rc) nvmtl_fold_reserve_locked(part,so);
+    if (!rc && tile && !copy && !rb) {
+        static unsigned long long g_scanout_direct_frames;
+        if (++g_scanout_direct_frames <= 3 || g_scanout_direct_frames % 5000 == 0)
+            nvlog("scan-out: %llu frames direct Tile4 scan-out (zero-copy folded)",g_scanout_direct_frames);
+    }
+    if (!rc && so && (!tile || copy)) { g_scanout_copies++; if (g_scanout_copies <= 3 || g_scanout_copies % 5000 == 0) nvlog("scan-out: %llu frames copied into scan-out buffers (folded)", g_scanout_copies); }
     nvmtl_scanout_put(so);
-    if (rc) { nvmtl_surfimp_put(imp); return; }
+    if (rc && !copy) { nvmtl_surfimp_put(imp); return; }
     part->fold[part->nFold] = t; part->foldScan[part->nFold] = held; part->foldP4[part->nFold] = p4 ? YES : NO; part->foldImp[part->nFold++] = imp;
     nvmtl_surfcensus(r, 1);
     // implicit sync: the part's job waits for the surface's readers and writers on the GPU and becomes its newest writer
@@ -701,9 +771,38 @@ static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     if (k < 6 || (k & 8191) == 0) nvlog("surface-out: surface %u %ux%u folded into its part%s (%u so far)", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h,
                                         part->isyncPublish ? ", its fence attached and published at submission" : nvmtl_vk_isync() ? ", its fence attached" : "", k + 1);
 }
+#ifdef NVMTL_TILE4_TEST
+#undef nvmtl_surfout_fold
+#undef nvmtl_surfimp_get
+#undef nvmtl_vk_cmd_image_to_host_scan
+#endif
+static void nvmtl_fold_cancel_pending(NVMTLSubmissionPart *part) {
+    for (unsigned i = 0; i < part->nFold; ++i)
+        nvmtl_scanout_finish(part->foldScanSid[i],&part->foldScanGen[i]);
+}
+static void nvmtl_quarantine_part(NVMTLSubmissionPart *part, int result) {
+    // Recovery pins storage for process lifetime. Those pins must not veto a later
+    // kernel-approved unbind. An unresolved timeout still counts as an active user.
+    if (result == -3 || result == -4) {
+        pthread_mutex_lock(&g_scanout_mx);
+        for (unsigned i=0; i<part->nFold; ++i) {
+            nvmtl_scanbuf *held = part->foldScan[i];
+            if (held && part->foldScanGen[i]) ++held->recoveredHolds;
+        }
+        pthread_mutex_unlock(&g_scanout_mx);
+    }
+    nvmtl_fold_cancel_pending(part);
+    if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
+    [nvmtl_quarantined_parts addObject:part];
+}
 static void nvmtl_fold_release(NVMTLSubmissionPart *part) {
+    nvmtl_fold_cancel_pending(part);
+    part->foldPublished = 0;
     for (unsigned i = 0; i < part->nFold; i++) {
         nvmtl_surfimp_put((nvmtl_surfimp *)part->foldImp[i]); part->foldImp[i] = NULL;
+        if (part->foldTileDst[i]) {
+            nvmtl_tile_copy_destroy(part->foldTileDst[i]); part->foldTileDst[i] = NULL;
+        }
         nvmtl_scanbuf_release((nvmtl_scanbuf *)part->foldScan[i]); part->foldScan[i] = NULL;
     }
     part->nFold = 0;
@@ -938,10 +1037,9 @@ static int nvmtl_skip_empty_on(void) {
         int result = nvmtl_gsub_finish(p);
         if (!result) [self nvmtlCollectDeviceTiming:&p->commands];
         else _gpuTimingInvalid = YES;
-        if (result == -1) nvmtl_fold_release(p);
+        if (result == 0 || result == -1) nvmtl_fold_release(p);
         if (result <= -2) {   // lost (-2 backend down, -3/-4/-5 GPU recovery): the GPU may have held them
-            if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
-            [nvmtl_quarantined_parts addObject:p];
+            nvmtl_quarantine_part(p,result);
         }
     }
     if (!error && _presentations.count) {
@@ -1408,8 +1506,7 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
         }
         if (result == -1) nvmtl_fold_release(part);
         if (result <= -2) {   // lost (-2 backend down, -3/-4/-5 GPU recovery): the GPU may have held them
-            if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
-            [nvmtl_quarantined_parts addObject:part];
+            nvmtl_quarantine_part(part,result);
         }
         const uint64_t scf1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (sc_on_worker && nvmtl_sc_on()) { atomic_fetch_add(&sc_w_fence_ns, scf1 - scf0); atomic_fetch_add(&sc_w_parts, 1); }
@@ -1424,14 +1521,11 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
             if (!readyOk) published = NO;
             // Without implicit-sync publication, non-WindowServer parts publish at
             // completion. All of their folded planes have landed by this point.
-            if (!part->foldPublished && !nvmtl_is_ws()) {
-                nvmtl_publish_folded_part(part);
-                part->foldPublished = YES;
-            }
+            if (!nvmtl_is_ws()) nvmtl_publish_folded_part(part);
             for (NVMTLTexture *texture in landed) {
                 nvmtl_surface_out_order(part, texture);
                 if (nvmtl_part_vpub(part, texture)) { if (!part->vpubDone) (void)[texture nvmtlSurfaceOutDirtied:YES]; }   // B580 VRAM-shared
-                else if (nvmtl_part_folded(part, texture)) { if (!part->foldPublished) [texture nvmtlSurfaceOutFoldedP4:nvmtl_part_folded_p4(part, texture)]; }   // the part's own commands copied it
+                else if (nvmtl_part_folded(part, texture)) { for (unsigned i=0; i<part->nFold; ++i) if (part->fold[i] == texture) { nvmtl_fold_publish_slot(part,i,texture,nil); break; } }   // the part's own commands copied it
                 else if (![texture nvmtlSurfaceOut]) published = NO;
             }
             nvmtl_fold_release(part);

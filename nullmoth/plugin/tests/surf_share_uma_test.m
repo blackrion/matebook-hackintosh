@@ -11,8 +11,11 @@ static unsigned capCalls;
 static VkResult cap(VkDevice d, uint32_t *v) { ++capCalls; (void)d; *v = 1; return VK_SUCCESS; }
 static VkResult semCreate(VkDevice d, const VkSemaphoreCreateInfo *i, const VkAllocationCallbacks *a, VkSemaphore *s)
 { (void)d; (void)i; (void)a; *s = (VkSemaphore)1; return VK_SUCCESS; }
+static void imgReq2(VkDevice d, const VkImageMemoryRequirementsInfo2 *i, VkMemoryRequirements2 *r)
+{ (void)d; (void)i; if (r && r->pNext) ((VkMemoryDedicatedRequirements *)r->pNext)->requiresDedicatedAllocation = VK_FALSE; }
 static PFN_vkVoidFunction proc(VkDevice d, const char *name)
-{ (void)d; return !strcmp(name, "vkCreateSemaphore") ? (PFN_vkVoidFunction)semCreate : NULL; }
+{ (void)d; if (!strcmp(name, "vkCreateSemaphore")) return (PFN_vkVoidFunction)semCreate;
+  if (!strcmp(name, "vkGetImageMemoryRequirements2")) return (PFN_vkVoidFunction)imgReq2; return NULL; }
 static VkResult importFence(VkDevice d, VkSemaphore s, uint32_t sid, uint32_t flags, uint64_t *w, uint32_t *n)
 { (void)d; (void)s; (void)flags; *w = *n = 0; return sid == UINT32_MAX ? VK_SUCCESS : VK_ERROR_DEVICE_LOST; }
 static int attachFails;

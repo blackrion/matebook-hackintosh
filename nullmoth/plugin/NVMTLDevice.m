@@ -261,6 +261,16 @@ static void nvmtl_alloc_failed(const char *what) {
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
 @end
 #import "NVMTLObjects.h"
+typedef struct { nvk_buffer buf; unsigned refs, recoveredHolds; } nvmtl_scanbuf;
+static void nvmtl_scanbuf_release(nvmtl_scanbuf *b);
+static nvmtl_scanbuf *nvmtl_scanout_reuse(uint32_t, IOSurfaceRef, uint32_t, uint32_t, uint32_t, uint64_t *);
+static bool nvmtl_scanout_on(void);
+@interface NVMTLTexture () {
+@public
+    nvmtl_scanbuf *_scanBuf; // root only, non-null for a dedicated Tile4 image
+    uint64_t _scanVa;
+}
+@end
 #import "nvmtl_surf_pool.h"
 int nvmtl_vk_backend_lost(void);
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
@@ -1715,16 +1725,56 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                   (unsigned long)pool->lru.count, pool->liveBytes);
     }
     const BOOL wsWriter = writer && getprogname() && !strcmp(getprogname(), "WindowServer");
+    // Probe E1 import-only for potential compositors. Creating an E1 backing here
+    // would permanently preclude the first post-present Tile4 upgrade.
+    const char *tileSetting = wsWriter ? getenv("NVMTL_SCANOUT_TILE4") : NULL;
+    const BOOL candidate = wsWriter && !(tileSetting && *tileSetting == '0') &&
+        nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086 && nvmtl_scanout_on() &&
+        surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 && d.textureType == MTLTextureType2D &&
+        d.depth == 1 && d.arrayLength == 1 && d.sampleCount == 1 && d.mipmapLevelCount == 1 &&
+        (d.pixelFormat == MTLPixelFormatBGRA8Unorm || d.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) &&
+        bpp == 4 && w >= 640 && h >= 480 && w <= 16384 && h <= 16384 && !(((w * 4 + 63) & ~63u) & 127) &&
+        IOSurfaceGetPixelFormat(surf) == 0x42475241u && IOSurfaceGetBytesPerElement(surf) == 4 &&
+        IOSurfaceGetWidth(surf) == w && IOSurfaceGetHeight(surf) == h;
     const uint32_t seed = share ? IOSurfaceGetSeed(surf) : 0;
     BOOL shared = NO;
-    if (share && (!backing || (!backing->_vramOn && nvmtl_probe_private(nvmtl_record(backing), wsWriter, writer != 0, seed)))) {
+    if (share && (!backing || (!backing->_scanBuf && !backing->_vramOn && nvmtl_probe_private(nvmtl_record(backing), wsWriter, writer != 0, seed)))) {
         int storage = nvmtl_vk_format_is_storage(vkf);
         if (nvmtl_storage_view_needed(vkf, 1, storage, a8, 0)) storage = 2;
-        shared = !nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, storage ?: wantStex, writer);
+        shared = !nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, storage ?: wantStex, candidate ? 0 : writer);
         NVSurfRecord *miss = nvmtl_record(backing);
         if (!shared && miss) { miss->probed = YES; if (writer) miss->missCreate = YES; miss->missSeed = seed; }
     }
-    if (backing && (shared || (backing->_vramOn && !share))) {
+    // Only private compositor writes qualify. An imported E1 image always wins.
+    if (candidate && !shared && (!backing || (!backing->_scanBuf && !backing->_vramOn))) {
+        const uint32_t sid = IOSurfaceGetID(surf), pitch = (w * 4 + 63) & ~63u;
+        // Serialized by the device's surface cache lock. Collisions defer a probe, never grant capability.
+        static _Atomic uint64_t nextProbe[4096];
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        nvmtl_scanbuf *bound = nvmtl_scanout_reuse(sid,surf,w,h,pitch,&t->_scanVa);
+        if (bound) {
+            int storage = nvmtl_vk_format_is_storage(vkf);
+            if (nvmtl_storage_view_needed(vkf,1,storage,a8,0)) storage = 2;
+            if (!nvmtl_vk_image_create_buffer_alias_tiled(w,h,vkf,4,0,storage ?: wantStex,1,&bound->buf,NVMTL_MOD_4_TILED,pitch,&t->_i))
+                t->_scanBuf = bound;
+            else {
+                nvmtl_scanbuf_release(bound); t->_scanVa = 0;
+                nvlog("scan-out: surface %u Tile4 alias refused, using copy path",sid);
+            }
+        } else if (!(pitch & 127) && now >= atomic_load(&nextProbe[sid % 4096])) {
+            atomic_store(&nextProbe[sid % 4096], now + NSEC_PER_SEC / 2);
+            if (nvmtl_vk_scanout_tile4_cap(sid,w,h,pitch)) {
+                int storage = nvmtl_vk_format_is_storage(vkf);
+                if (nvmtl_storage_view_needed(vkf,1,storage,a8,0)) storage = 2;
+                nvmtl_scanbuf *sb = calloc(1,sizeof *sb);
+                if (sb && !nvmtl_vk_scanout_tile4_create(w,h,vkf,storage ?: wantStex,pitch,&sb->buf,&t->_scanVa,&t->_i)) {
+                    sb->refs = 1; t->_scanBuf = sb;
+                } else free(sb);
+            }
+        }
+    }
+    if (backing && (shared || t->_scanBuf || (backing->_vramOn && !share))) {
+        if (t->_scanBuf) [retired addObject:backing];
         [pool retire:backing into:retired];
         [cache removeObjectForKey:key];
         backing = nil;
@@ -1749,7 +1799,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     { static _Atomic unsigned said; if (surf && atomic_fetch_add(&said, 1) < 12)
         nvlog("surface texture: surface %u %zux%zu usage 0x%lx framebufferOnly %d -> %s", (unsigned)IOSurfaceGetID(surf), w, h,
               (unsigned long)d.usage, (int)t->_fbo, writer ? "writer (makes the shared VRAM backing if none)" : "reader (imports one)"); }
-    if (!shared && (nvmtl_vk_is_integrated() || nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, writer)) &&
+    if (!shared && !t->_scanBuf && (nvmtl_vk_is_integrated() || nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, writer)) &&
         nvmtl_private_surface_image(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
@@ -1764,7 +1814,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
         r->identity = identity; r->probed = YES; r->missCreate = writer != 0; r->missSeed = seed;
         objc_setAssociatedObject(t, &nvmtl_record_key, r, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    const size_t cost = shared ? t->_vramBuf.size : t->_i.alloc;
+    const size_t cost = t->_scanBuf ? t->_scanBuf->buf.alloc : shared ? t->_vramBuf.size : t->_i.alloc;
     if (eligible && (shared || !t->_vramOn) && cost && cost <= pool->budget && identity.base) {
         // Reserve the lazy storage twin up front using actual Vulkan memory requirements (budget covers
         // the root allocation or imported buffer plus any lazy storage twin).

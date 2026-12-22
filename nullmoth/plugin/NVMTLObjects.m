@@ -1571,6 +1571,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     const BOOL ownsAlias = nvmtl_owns_alias(_parent != nil, _vramBuf.buf != NULL);
     const BOOL deferred = ownsAlias && _i.img && nvmtl_vk_defer_image_free(&_i, &_vramBuf);
     if (!_parent) nvmtl_vk_image_destroy(&_i);
+    nvmtl_scanbuf_release(_scanBuf);
     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
     if (ownsAlias && !deferred) nvmtl_vk_buffer_destroy(&_vramBuf);
     if (_surfOwned && _surf) CFRelease(_surf);
@@ -1997,10 +1998,9 @@ static bool nvmtl_surfout_direct(void) {
 #define NVMTL_SCANOUT_SLOTS 6
 // The buffer is counted: a copy folded into a part (nvmtl_fold_surface_out) holds it until the part has finished on the GPU,
 // so an entry dropped meanwhile (another size, no longer shown, idle) frees it only after that copy. refs: g_scanout_mx.
-typedef struct { nvk_buffer buf; unsigned refs; } nvmtl_scanbuf;
 // p4why: the phase 4 decision last logged for this binding (nvmtl_scanout_p4.h, 0 = none yet); p4hold: phase 4 is not tried
 // on this binding before this time (the kernel refused a mark)
-typedef struct { IOSurfaceRef surf; uint32_t sid, w, h, pitch; nvmtl_scanbuf *sb; uint64_t va, tried, used, checked, p4hold, p4holdlen; int state, readback, p4why; } nvmtl_scanout;   // state 1 bound, -1 refused; readback: op 3, not displayed
+typedef struct { IOSurfaceRef surf; uint32_t sid, w, h, pitch; nvmtl_scanbuf *sb; uint64_t va, tried, used, checked, p4hold, p4holdlen; uint64_t bindGen; uint32_t pendingPub; int state, readback, p4why, tiled, tileFallback; } nvmtl_scanout;   // state 1 bound, -1 refused; readback: op 3, not displayed
 static nvmtl_scanout g_scanout[NVMTL_SCANOUT_SLOTS];
 static pthread_mutex_t g_scanout_mx = PTHREAD_MUTEX_INITIALIZER;
 static void nvmtl_scanbuf_unref_locked(nvmtl_scanbuf *b) {
@@ -2013,6 +2013,43 @@ static void nvmtl_scanbuf_release(nvmtl_scanbuf *b) {
     pthread_mutex_lock(&g_scanout_mx); nvmtl_scanbuf_unref_locked(b); pthread_mutex_unlock(&g_scanout_mx);
 }
 static unsigned long long g_scanout_copies, g_scanout_binds;
+static uint64_t g_scanout_gen;
+static nvmtl_scanbuf *nvmtl_scanout_reuse(uint32_t sid, IOSurfaceRef surf, uint32_t w, uint32_t h, uint32_t pitch, uint64_t *va) {
+    nvmtl_scanbuf *sb = NULL;
+    pthread_mutex_lock(&g_scanout_mx);
+    for (int i=0; i<NVMTL_SCANOUT_SLOTS; ++i) {
+        nvmtl_scanout *e = &g_scanout[i];
+        if (e->state == 1 && e->tiled && e->sid == sid && e->surf == surf && e->w == w && e->h == h && e->pitch == pitch && e->sb) {
+            sb = nvmtl_scanbuf_hold_locked(e); *va = e->va; break;
+        }
+    }
+    pthread_mutex_unlock(&g_scanout_mx);
+    return sb;
+}
+static nvmtl_scanout *nvmtl_scanout_pending_locked(uint32_t sid, uint64_t gen) {
+    for (int i=0; gen && i<NVMTL_SCANOUT_SLOTS; ++i) {
+        nvmtl_scanout *e = &g_scanout[i];
+        if (e->state == 1 && e->sid == sid && e->bindGen == gen && e->pendingPub) return e;
+    }
+    return NULL;
+}
+static void nvmtl_scanout_finish(uint32_t sid, uint64_t *gen) {
+    if (!*gen) return;
+    pthread_mutex_lock(&g_scanout_mx);
+    nvmtl_scanout *e = nvmtl_scanout_pending_locked(sid,*gen);
+    if (e) --e->pendingPub;
+    *gen = 0;
+    pthread_mutex_unlock(&g_scanout_mx);
+}
+static int nvmtl_scanout_p4_publish(uint32_t sid, uint64_t gen) {
+    if (nvmtl_vk_is_integrated()) {
+        pthread_mutex_lock(&g_scanout_mx);
+        bool valid = nvmtl_scanout_pending_locked(sid,gen) != NULL;
+        pthread_mutex_unlock(&g_scanout_mx);
+        if (!valid) return 7;
+    }
+    return nvmtl_vk_scan_newer(sid,1);
+}
 static bool nvmtl_scanout_on(void) {
     // The present client gates integrated scan-out on the M3 boot argument.
     static int on = -1;
@@ -2025,14 +2062,23 @@ static bool nvmtl_scanout_on(void) {
 static bool nvmtl_scanout_drop(nvmtl_scanout *e) {
     // phase 4: pages that may be older than the scan-out buffer get its frame before the binding goes (the kernel answers
     // at once when the binding is not marked newer). WAS: only at debug.intelxe.surfvram >= 2, like the marks themselves.
-    if (e->state == 1 && e->sid) (void)nvmtl_vk_scan_newer(e->sid, 0);
+    // A pending folded publication must still refer to this generation of the SID.
+    if (e->pendingPub || (e->tiled && e->sb && e->sb->refs - e->sb->recoveredHolds > 2)) return false;
+    if (e->state == 1 && e->sid) {
+        int drain = nvmtl_vk_scan_newer(e->sid, 0);
+        if (nvmtl_vk_is_integrated() && drain && drain != 7) return false;
+    }
     if (e->state == 1) {
-        if (nvmtl_vk_scanout_op(2, e->sid, 0, 0, 0, 0, 0, NULL) == 4) return false;
+        int st = nvmtl_vk_scanout_op(2, e->sid, 0, 0, 0, 0, 0, NULL);
+        if (st == 4 || (nvmtl_vk_is_integrated() && st && st != 7)) return false;
         nvmtl_scanbuf_unref_locked(e->sb);
     }
     if (e->surf) CFRelease(e->surf);
     memset(e, 0, sizeof *e);
     return true;
+}
+static bool nvmtl_scan_matches(const nvmtl_scanout *e, const nvmtl_scanbuf *buf, uint64_t va) {
+    return e->tiled ? buf && e->sb == buf && va && e->va == va : !buf || e->tileFallback;
 }
 // The bound entry of r's surface with g_scanout_mx held (release it with nvmtl_scanout_put), or NULL.
 static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
@@ -2044,6 +2090,8 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
     size_t bytes = (size_t)pitch * h;
     // a readback binding (NMXAccel op 3) keeps the surface's own row, so the kernel's page-off copies it 1:1 into the pages
     const uint32_t srow = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(r->_surf, 0);
+    unsigned retries = 0;
+retry_scanout: ;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&g_scanout_mx);
     nvmtl_scanout *e = NULL;
@@ -2052,7 +2100,9 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
         if (x->sid == sid) e = x;
         else if (x->state == 1 && now - x->used > 10 * NSEC_PER_SEC) (void)nvmtl_scanout_drop(x);
     }
-    if (e && e->state == 1 && e->surf == r->_surf && e->w == w && e->h == h) {
+    const bool tile = r->_scanBuf && r->_scanVa && !r->_vramOn;
+    if (e && e->state == 1 && e->surf == r->_surf && e->w == w && e->h == h &&
+        nvmtl_scan_matches(e,tile ? r->_scanBuf : NULL,r->_scanVa)) {
         // a readback binding stays while the surface is not presented (op 0 answers 2) and still streams; presented now
         // (a mode change), it goes and the surface is bound for the display below
         const int recheck = now - e->checked >= NSEC_PER_SEC;
@@ -2064,9 +2114,18 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
             return e;
         }
     }
-    if (e && e->state == 1 && !nvmtl_scanout_drop(e)) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }   // still shown
-    if (e && e->state == 1) e = NULL;
-    if (e && e->state < 0 && now - e->tried < NSEC_PER_SEC / 2) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }
+    if (e && e->state == 1 && !nvmtl_scanout_drop(e)) {
+        if (nvmtl_vk_is_integrated() && !e->readback && e->surf == r->_surf && e->w == w && e->h == h) {
+            if (e->tiled && e->sb != r->_scanBuf) {
+                if (retries++ < 20) { pthread_mutex_unlock(&g_scanout_mx); usleep(1000); goto retry_scanout; }
+                nvlog("scan-out: surface %u Tile4 still busy after 20 retries, copying into bound image",sid);
+            }
+            e->used = now;
+            return e;
+        }
+        pthread_mutex_unlock(&g_scanout_mx); return NULL;
+    }
+    if (e && e->state < 0 && (!tile || e->tileFallback) && now - e->tried < NSEC_PER_SEC / 2) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }
     const int ask = nvmtl_vk_scanout_op(0, sid, 0, bytes, w, h, pitch, NULL);
     if (!e) {
         for (int i = 0; i < NVMTL_SCANOUT_SLOTS && !e; i++) if (!g_scanout[i].sid) e = &g_scanout[i];
@@ -2079,8 +2138,21 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
     const int readback = !nvmtl_vk_is_integrated() && ask == 2 && srow >= w * 4 && !(srow & 3) && nvmtl_ws_is_streaming_with_resource(sid, 20);
     if (readback) { pitch = srow; bytes = (size_t)pitch * h; }
     e->sid = sid; e->w = w; e->h = h; e->pitch = pitch; e->state = -1; e->tried = now; e->readback = readback;
+    e->tileFallback = tile;
     if (ask && !readback) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }   // not presented yet, another size, flips off: asked again later
     nvk_buffer b; uint64_t va = 0; uint32_t ggtt = 0;
+    if (tile) {
+        if (!nvmtl_vk_scanout_op(4,sid,r->_scanVa,r->_scanBuf->buf.size,w,h,pitch,&ggtt)) {
+            e->surf = (IOSurfaceRef)CFRetain(r->_surf);
+            e->sb = r->_scanBuf; ++e->sb->refs;
+            e->va = r->_scanVa; e->state = e->tiled = 1; e->used = e->checked = now;
+            e->bindGen = ++g_scanout_gen;
+            ++g_scanout_binds;
+            nvlog("scan-out: surface %u %ux%u pitch %u: Tile4 direct scan-out buffer at GPU 0x%llx is GGTT 0x%x (%llu bound)",
+                  sid,w,h,pitch,(unsigned long long)e->va,ggtt,g_scanout_binds);
+            return e;
+        }
+    }
     // outside the BAR window first (nvmtl_vk_scanout_buffer); a kernel that cannot pin such a buffer (5, kNmxScPin: not
     // one physical run) gets window memory from then on. NVMTL_SCANOUT_VISIBLE=1: window memory always.
     static int nonvis = -1;
@@ -2106,6 +2178,7 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
     if (!sb) { (void)nvmtl_vk_scanout_op(2, sid, 0, 0, 0, 0, 0, NULL); nvmtl_vk_buffer_destroy(&b); pthread_mutex_unlock(&g_scanout_mx); return NULL; }
     sb->buf = b; sb->refs = 1;
     e->surf = (IOSurfaceRef)CFRetain(r->_surf); e->sb = sb; e->va = va; e->state = 1; e->used = e->checked = now;
+    e->bindGen = ++g_scanout_gen;
     g_scanout_binds++;
     if (readback) nvlog("scan-out: surface %u %ux%u pitch %u: readback buffer at GPU 0x%llx (not displayed; a CPU lock pages it off) (%llu bound)", sid, w, h, pitch, (unsigned long long)va, g_scanout_binds);
     else nvlog("scan-out: surface %u %ux%u pitch %u: VRAM buffer at GPU 0x%llx is GGTT 0x%x (%llu bound)", sid, w, h, pitch, (unsigned long long)va, ggtt, g_scanout_binds);
@@ -2266,6 +2339,71 @@ static void nvmtl_scanout_p4_result(uint32_t sid, int st) {
 - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
 // The copy ran at the end of the writing part (nvmtl_fold_surface_out): what is left is the bookkeeping of a surface-out,
 // a lock and unlock that moves the surface's seed (CPU readers see new contents) and that seed recorded as ours.
+// A competing root survived the bounded drain. Copy to the still-bound layout,
+// keeping the temporary alias alive through completion under the scan-out lock.
+typedef struct nvmtl_tile_copy {
+    nvk_image dst;
+    nvmtl_scanbuf *held;
+    const void *src; // CFBridgingRetain of root texture while quarantined (result <= -2)
+    struct nvmtl_tile_copy *next;
+} nvmtl_tile_copy;
+static nvmtl_tile_copy *g_quarantined_tile_copies; // g_scanout_mx, process lifetime
+#ifdef NVMTL_TILE4_TEST
+#define NVMTL_TILE4_STUBS 1
+#include "tests/scanout_tile4_test.m"
+#undef NVMTL_TILE4_STUBS
+#endif
+static nvmtl_tile_copy *nvmtl_tile_copy_create(nvmtl_scanout *so) {
+    nvmtl_tile_copy *copy = calloc(1,sizeof *copy);
+    if (!copy) return NULL;
+    if (nvmtl_vk_image_create_buffer_alias_tiled(so->w,so->h,VK_FORMAT_B8G8R8A8_UNORM,4,0,0,1,&so->sb->buf,NVMTL_MOD_4_TILED,so->pitch,&copy->dst)) {
+        free(copy); return NULL;
+    }
+    copy->held = nvmtl_scanbuf_hold_locked(so);
+    return copy;
+}
+static int nvmtl_tile_copy_encode(nvk_cmdbuf *c, NVMTLTexture *r, nvmtl_tile_copy *copy) {
+    int rc = nvmtl_vk_cmd_copy_image_sub(c,&r->_i,0,0,0,0,&copy->dst,0,0,0,0,copy->dst.w,copy->dst.h);
+    return rc ? rc : nvmtl_vk_cmd_image_flush_scanout(c,&copy->dst);
+}
+static void nvmtl_tile_copy_destroy(nvmtl_tile_copy *copy) {
+    nvmtl_vk_image_destroy(&copy->dst);
+    free(copy);
+}
+static void nvmtl_tile_copy_finish_locked(nvmtl_tile_copy *copy, NVMTLTexture *src, int result) {
+    if (result <= -2) {
+        if (result == -3 || result == -4) ++copy->held->recoveredHolds;
+        NVMTLTexture *root = src && src->_parent ? src->_parent : src;
+        if (root) copy->src = CFBridgingRetain(root);
+        copy->next = g_quarantined_tile_copies;
+        g_quarantined_tile_copies = copy;
+        return;
+    }
+    nvmtl_scanbuf *held = copy->held;
+    nvmtl_tile_copy_destroy(copy);
+    nvmtl_scanbuf_unref_locked(held);
+}
+static int nvmtl_scanout_flush(NVMTLTexture *r, nvmtl_scanout *so) {
+    if (so->sb == r->_scanBuf) return nvmtl_vk_image_flush_scanout(r->_q,&r->_i);
+    nvmtl_tile_copy *copy = nvmtl_tile_copy_create(so);
+    if (!copy) return -1;
+    nvk_cmdbuf c;
+    int rc = nvmtl_vk_cmd_begin(r->_q,&c);
+    int result = -1;
+    if (!rc) {
+        rc = nvmtl_tile_copy_encode(&c,r,copy);
+        result = nvmtl_vk_submit_wait_at(&c,"busy Tile4 copy");
+    }
+    nvmtl_tile_copy_finish_locked(copy,r,result);
+    return result ? result : rc;
+}
+#ifdef NVMTL_TILE4_TEST
+#undef nvmtl_vk_image_create_buffer_alias_tiled
+#undef nvmtl_vk_cmd_copy_image_sub
+#undef nvmtl_vk_cmd_image_flush_scanout
+#undef nvmtl_vk_cmd_begin
+#undef nvmtl_vk_submit_wait_at
+#endif
 static unsigned long long g_surfout_folded;
 - (void)nvmtlSurfaceOutFolded { [self nvmtlSurfaceOutFoldedWithSiblings:nil p4:NO]; }
 - (void)nvmtlSurfaceOutFoldedP4:(BOOL)p4 { [self nvmtlSurfaceOutFoldedWithSiblings:nil p4:p4]; }
@@ -2273,6 +2411,9 @@ static unsigned long long g_surfout_folded;
 // p4: the folded copy skipped the pages (phase 4), as decided for that part (nvmtl_fold_surface_out records it per part:
 // r->_p4 is only the latest decision, and a part folded after this one may already have changed it)
 - (void)nvmtlSurfaceOutFoldedWithSiblings:(NSArray<NVMTLTexture *> *)siblings p4:(BOOL)p4 {
+    [self nvmtlSurfaceOutFoldedWithSiblings:siblings p4:p4 scanGen:0];
+}
+- (void)nvmtlSurfaceOutFoldedWithSiblings:(NSArray<NVMTLTexture *> *)siblings p4:(BOOL)p4 scanGen:(uint64_t)gen {
     NVMTLTexture *r = _parent ? _parent : self;
     const uint64_t t = nvmtl_hitch_t0();
     @synchronized (nvmtl_surface_sync(r)) {
@@ -2285,7 +2426,7 @@ static unsigned long long g_surfout_folded;
         // more): the pages get this frame the old way.
         if (p4) {
             const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
-            const int st = nvmtl_vk_scan_newer(sid, 1);
+            const int st = nvmtl_scanout_p4_publish(sid,gen);
             nvmtl_scanout_p4_result(sid, st);
             const unsigned long long k = atomic_fetch_add(st == 0 ? &g_p4_marked : &g_p4_refused, 1) + 1;
             if (st == 0) {
@@ -2402,15 +2543,16 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
     if (so) { const int off = nvmtl_scanout_rb_mode() == NVMTL_SORB_OFF;
         atomic_fetch_add(off ? &g_p4_frames[NVMTL_P4_MODE_OFF] : &g_p4_unfolded, 1); nvmtl_p4_summary(0); }
     if (so && nvmtl_scanout_rb_mode() == NVMTL_SORB_OFF) {
-        rc = nvmtl_vk_image_read_host_scan(r->_q, &r->_i, NULL, 0, 0, &so->sb->buf, so->pitch);
+        rc = so->tiled ? nvmtl_scanout_flush(r,so) :
+             nvmtl_vk_image_read_host_scan(r->_q, &r->_i, NULL, 0, 0, &so->sb->buf, so->pitch);
         scanned = direct = !rc;
     }
     if (!direct && base && row && !nvmtl_direct_publish(r) && nvmtl_surfout_direct()) {
         nvmtl_surfimp *imp = nvmtl_surfimp_get(r->_surf, true);
         if (imp) {
             rc = nvmtl_vk_image_read_host_scan(r->_q, &r->_i, &imp->hb, (size_t)((uint8_t *)base - (uint8_t *)imp->base), row,
-                                               so ? &so->sb->buf : NULL, so ? so->pitch : 0);
-            scanned = so && !rc;
+                                               so && !so->tiled ? &so->sb->buf : NULL, so ? so->pitch : 0);
+            scanned = so && !so->tiled && !rc;
             nvmtl_surfimp_put(imp);
             if (rc == -2) { static int sf; if (sf++ < 4) nvlog("surface-out: the copy into the imported pages FAILED (%ux%u surface %u) - staged copy instead", r->_i.w, r->_i.h, (unsigned)IOSurfaceGetID(r->_surf)); }
             direct = !rc;
@@ -2419,10 +2561,13 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
                                                           r->_i.w, r->_i.h, (unsigned)IOSurfaceGetID(r->_surf), row, r->_i.bpp, r->_i.bw, r->_i.bh); }
     }
     if (!direct) rc = (base && row) ? nvmtl_vk_image_read(r->_q, &r->_i, base, row) : -1;
-    if (so && !scanned && !rc) scanned = !nvmtl_vk_image_read_host_scan(r->_q, &r->_i, NULL, 0, 0, &so->sb->buf, so->pitch);
-    if (so && !scanned && !nvmtl_scanout_drop(so))   // its buffer is stale now: unbound, so this surface is copied
+    if (so && so->tiled && !scanned && !rc) scanned = !nvmtl_scanout_flush(r,so);
+    if (so && !so->tiled && !scanned && !rc) scanned = !nvmtl_vk_image_read_host_scan(r->_q, &r->_i, NULL, 0, 0, &so->sb->buf, so->pitch);
+    if (so && !scanned && !nvmtl_scanout_drop(so)) {
+        if (nvmtl_vk_is_integrated()) rc = -1;
         nvlog("scan-out: surface %u: copy into its scan-out buffer FAILED while the plane shows it", (unsigned)IOSurfaceGetID(r->_surf));
-    if (scanned) { g_scanout_copies++;
+    }
+    if (scanned && !so->tiled) { g_scanout_copies++;
         if (g_scanout_copies <= 3 || g_scanout_copies % 5000 == 0) nvlog("scan-out: %llu frames copied into scan-out buffers", g_scanout_copies); }
     nvmtl_scanout_put(so);
     g_surfout_direct += direct; g_surfout_staged += !direct;

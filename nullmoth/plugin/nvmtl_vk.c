@@ -640,7 +640,7 @@ static VkResult (*panv_surf_wait)(VkDevice, uint32_t, uint32_t, int64_t);
    swapchain image of the Vulkan WSI is read through an image of that layout, never as linear bytes */
 struct nvmtl_anv_surface_vram_req { uint32_t version, surface_id, plane, flags; uint64_t size, size_out; uint32_t gen; int32_t err;
                                     uint64_t modifier; uint32_t pitch, cpp, width, height, linear_pitch, pad; };
-#define NVMTL_MOD_4_TILED ((0x01ull << 56) | 9ull)   /* I915_FORMAT_MOD_4_TILED */
+/* NVMTL_MOD_4_TILED is shared with the compositor alias path. */
 static VkResult (*panv_vram_cap)(VkDevice, uint32_t *);
 static VkResult (*panv_vram_stage)(VkDevice, struct nvmtl_anv_surface_vram_req *);
 static VkResult (*panv_surf_dirty)(VkDevice, uint32_t, uint32_t, uint32_t);
@@ -3093,7 +3093,34 @@ int nvmtl_vk_scanout_op(uint32_t op, uint32_t sid, uint64_t va, uint64_t size, u
    DEVICE_LOCAL | HOST_VISIBLE, which IntelXe.kext keeps in one run inside the window (DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM),
    where debug.intelxefb_thumb can also sample it. *va: its GPU address. */
 struct nvmtl_wsi_memory_allocate_info { VkStructureType sType; const void *pNext; bool implicit_sync; bool dma_buf_sync_file; };   /* vk_internal_exts.h */
-int nvmtl_vk_scanout_buffer(size_t size, nvk_buffer *out, uint64_t *va, int visible)
+static int nvmtl_scanout_type(const VkPhysicalDeviceMemoryProperties *mem, uint32_t images, uint32_t buffers)
+{
+    const unsigned required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (unsigned i = 0; i < mem->memoryTypeCount; ++i)
+        if ((images & buffers & (1u << i)) && (mem->memoryTypes[i].propertyFlags & (required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) == required) return (int)i;
+    return -1;
+}
+static bool nvmtl_tile_requires_dedicated(VkBuffer buf, VkImage img)
+{
+    VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+    VkMemoryRequirements2 req = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &ded, {0} };
+    if (!pvkGetDeviceProcAddr) return true;
+    if (buf) {
+        VkBufferMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, NULL, buf };
+        PFN_vkGetBufferMemoryRequirements2 get = (PFN_vkGetBufferMemoryRequirements2)pvkGetDeviceProcAddr(g_dev,"vkGetBufferMemoryRequirements2");
+        if (!get) get = (PFN_vkGetBufferMemoryRequirements2)pvkGetDeviceProcAddr(g_dev,"vkGetBufferMemoryRequirements2KHR");
+        if (!get) return true;
+        get(g_dev,&info,&req);
+    } else {
+        VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, img };
+        PFN_vkGetImageMemoryRequirements2 get = (PFN_vkGetImageMemoryRequirements2)pvkGetDeviceProcAddr(g_dev,"vkGetImageMemoryRequirements2");
+        if (!get) get = (PFN_vkGetImageMemoryRequirements2)pvkGetDeviceProcAddr(g_dev,"vkGetImageMemoryRequirements2KHR");
+        if (!get) return true;
+        get(g_dev,&info,&req);
+    }
+    return ded.requiresDedicatedAllocation == VK_TRUE;
+}
+static int nvmtl_scanout_alloc(size_t size, nvk_buffer *out, uint64_t *va, int visible, uint32_t tileTypes)
 {
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out); *va = 0;
@@ -3113,10 +3140,16 @@ int nvmtl_vk_scanout_buffer(size_t size, nvk_buffer *out, uint64_t *va, int visi
     for (uint32_t i = 0; i < g_memp.memoryTypeCount && mt < 0; i++)
         if ((allowed & (1u << i)) && (g_memp.memoryTypes[i].propertyFlags & want) == want
             && (visible || !(g_memp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) mt = (int)i;
+    if (tileTypes) {
+        mt = nvmtl_scanout_type(&g_memp, tileTypes, mr.memoryTypeBits);
+        if (nvmtl_tile_requires_dedicated(out->buf,NULL)) mt = -1;
+        if (mr.size < size || mr.size > UINT64_MAX - 4095) mt = -1;
+        mr.size = (mr.size + 4095) & ~4095ULL;
+    }
     if (mt < 0) { nvlog("scan-out: no %s memory type for the buffer", visible ? "DEVICE_LOCAL|HOST_VISIBLE" : "plain DEVICE_LOCAL"); pvkDestroyBuffer(g_dev, (VkBuffer)out->buf, NULL); out->buf = NULL; return -1; }
     struct nvmtl_wsi_memory_allocate_info wsi = { (VkStructureType)1000001003 /* VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA */, NULL, false, false };
     VkMemoryDedicatedAllocateInfo ded = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, visible ? NULL : &wsi, VK_NULL_HANDLE, (VkBuffer)out->buf };
-    VkMemoryAllocateFlagsInfo fl = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &ded, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
+    VkMemoryAllocateFlagsInfo fl = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, tileTypes ? NULL : &ded, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl, mr.size, (uint32_t)mt };
     if (nvmtl_opaque_AllocateMemory(g_dev, &mai, NULL, &out->mem) != VK_SUCCESS) {
         nvlog("scan-out: vkAllocateMemory(%llu bytes, type %d) refused", (unsigned long long)mr.size, mt);
@@ -3130,6 +3163,23 @@ int nvmtl_vk_scanout_buffer(size_t size, nvk_buffer *out, uint64_t *va, int visi
     *va = nvmtl_vk_buffer_address(out);
     if (!*va) { nvmtl_vk_buffer_destroy(out); return -1; }
     return 0;
+}
+int nvmtl_vk_scanout_buffer(size_t size, nvk_buffer *out, uint64_t *va, int visible)
+{ return nvmtl_scanout_alloc(size, out, va, visible, 0); }
+
+static int nvmtl_tile4_cap(int integrated, uint32_t vendor, const char *setting, uint32_t n, const uint64_t *out)
+{
+    return integrated && vendor == 0x8086 && !(setting && *setting == '0') && n >= 3 && !out[0] && (out[2] & 1);
+}
+int nvmtl_vk_scanout_tile4_cap(uint32_t sid, uint32_t w, uint32_t h, uint32_t pitch)
+{
+    uint32_t actual = 0, n = 3;
+    uint64_t bytes = nvmtl_tile4_bytes(w,h,4,&actual), out[3] = {0};
+    uint64_t in[6] = {0,sid,0,bytes,(uint64_t)w | (uint64_t)h << 32,pitch};
+    const char *setting = getenv("NVMTL_SCANOUT_TILE4");
+    if (!bytes || actual != pitch || (pitch & 127) || !g_integrated || g_vendor != 0x8086 || (setting && *setting == '0')) return 0;
+    io_connect_t c = nvmtl_nmxp();
+    return c && IOConnectCallScalarMethod(c,1,in,6,out,&n) == KERN_SUCCESS && nvmtl_tile4_cap(g_integrated,g_vendor,setting,n,out);
 }
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
 // NMXAccel (B580) publishes NMXSurfaceWaitAll when NVResource::pageoff waits for the plugin's mark on every surface, not
@@ -3232,6 +3282,7 @@ static uint32_t nvmtl_surface_types(uint32_t w, uint32_t h, VkFormat fmt, uint32
     if (nvmtl_modifier_ok(&ci, mod, NULL, 0)) {
         if (pvkCreateImage(g_dev, &ci, NULL, &img) != VK_SUCCESS) { pthread_mutex_unlock(&lock); return 0; }
         pvkGetImageMemoryRequirements(g_dev, img, &mr);
+        if (g_integrated && mod == NVMTL_MOD_4_TILED && nvmtl_tile_requires_dedicated(NULL,img)) mr.memoryTypeBits = 0;
         pvkDestroyImage(g_dev, img, NULL);
     }
     cache[next++ % 64] = (Entry){key,mr};
@@ -10492,6 +10543,26 @@ int nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
 // in the same submission: the display reads that buffer once NMXAccel flips the plane to it, after this has completed
 // (the kernel's present waits for the surface's mark, released after this fence) and the L2 is flushed. hb NULL: only
 // the scan-out copy (the surface took the staged readback).
+int nvmtl_vk_cmd_image_flush_scanout(nvk_cmdbuf *c, nvk_image *img)
+{
+    if (!c || !c->cb || c->in_rp || !img || !img->img) return -1;
+    nvmtl_vk_image_upload_barrier(img);
+    VkImageMemoryBarrier flush = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT,
+        (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        (VkImage)img->img, {nvmtl_barrier_aspect(img),0,1,0,1} };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,NULL,0,NULL,1,&flush);
+    img->layout = VK_IMAGE_LAYOUT_GENERAL;
+    return 0;
+}
+int nvmtl_vk_image_flush_scanout(nvk_queue *q, nvk_image *img)
+{
+    nvk_cmdbuf c;
+    if (!img || !img->img || nvmtl_vk_cmd_begin(q,&c)) return -1;
+    nvmtl_vk_cmd_image_flush_scanout(&c,img);
+    return nvmtl_vk_submit_wait_at(&c,"Tile4 scan-out flush") ? -2 : 0;
+}
 int nvmtl_vk_image_read_host_scan(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, nvk_buffer *scan, size_t scan_row)
 {
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
@@ -12493,6 +12564,20 @@ int nvmtl_vk_image_create_buffer_alias(uint32_t w, uint32_t h, uint32_t vkfmt, u
 /* An image over a VRAM backing its creator renders in `modifier` (Tile4, from SURFACE_VRAM2) at `pitch`: the same bytes
    read through the same layout (a DRM format modifier image with that explicit pitch), as a Linux compositor imports a
    tiled dma-buf. UMA writers may also render to it and use validated mutable views. */
+int nvmtl_vk_scanout_tile4_create(uint32_t w, uint32_t h, uint32_t fmt, int storage, uint32_t pitch,
+                                   nvk_buffer *buf, uint64_t *va, nvk_image *img)
+{
+    uint32_t actual = 0;
+    uint64_t bytes = nvmtl_tile4_bytes(w,h,4,&actual);
+    if (!g_integrated || g_vendor != 0x8086 || !bytes || pitch != actual || (pitch & 127)) return -1;
+    uint32_t types = nvmtl_surface_types(w,h,(VkFormat)fmt,pitch,NVMTL_MOD_4_TILED,1,storage,&bytes);
+    if (!types || bytes > SIZE_MAX - 4095 || nvmtl_scanout_alloc((bytes + 4095) & ~4095ULL,buf,va,1,types)) return -1;
+    if (!nvmtl_vk_image_create_buffer_alias_tiled(w,h,fmt,4,0,storage,1,buf,NVMTL_MOD_4_TILED,pitch,img)) return 0;
+    nvmtl_vk_buffer_destroy(buf);
+    *va = 0;
+    return -1;
+}
+
 int nvmtl_vk_image_create_buffer_alias_tiled(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
                                              const nvk_buffer *b, uint64_t modifier, size_t pitch, nvk_image *out)
 {
@@ -12630,6 +12715,9 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
        accept all) refused every buffer texture on ANV/Xe2, whose images leave out the compressed and protected types;
        newTiledTextureWithDescriptor: then handed CoreAnimation a one-time COPY of the app's pages, and WindowServer kept
        drawing that copy after the app redrew its backing store in place (stale text fields, 2026-10-28). */
+    if (g_integrated && modifier == NVMTL_MOD_4_TILED && nvmtl_tile_requires_dedicated(NULL,out->img)) {
+        pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out,0,sizeof *out); return -1;
+    }
     const int typeok = b->mtype1 ? (int)((mr.memoryTypeBits >> (b->mtype1 - 1)) & 1u) : (mr.memoryTypeBits & all) == all;
     const char *why = !typeok ? "memory types" : (mr.alignment && at % mr.alignment) ? "alignment" : NULL;
     if (why) {
