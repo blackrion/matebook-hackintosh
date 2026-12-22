@@ -7304,12 +7304,31 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
     if (nvmtl_y422_blit_refused(tex, "blit generateMipmaps")) return;
     NVMTLTexture *t = (NVMTLTexture *)tex;
     if (!t) { nvlog("generateMipmapsForTexture: nil"); return; }
+    nvk_image *im = [t nvi];
+    uint32_t baseLevel = t->_baseLevel, levelCount = (uint32_t)[t mipmapLevelCount];
+    uint32_t baseLayer = im->mtl_type == 7 ? 0u : t->_baseSlice;
+    uint32_t layerCount = im->mtl_type == 7 ? 1u :
+        ((t->_parent && t->_viewSlices) ? t->_viewSlices : (im->layers ? im->layers : 1u));
+    if (levelCount < 2 || !layerCount) return;
+    if (t->_parent && t->_fmt) {
+        extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+        uint32_t vkf = 0, bpp = 0; int a8 = 0;
+        if (nvmtl_pixfmt_public(t->_fmt, &vkf, &bpp, &a8) || vkf != im->fmt) {
+            nvlog("generateMipmapsForTexture: reinterpreted view pixel format %lu (root VkFormat %u) refused",
+                  (unsigned long)t->_fmt, im->fmt);
+            return;
+        }
+    }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
-    { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
+    { int was = nvtrace_scope(im->w, im->h); nvtrace("MIPS tex %ux%u surf %u", im->w, im->h, nvmtl_surf_id(t)); g_trace_mute = was; }
+    nvmtl_surface_in_for_cb(_cb, t);
+    if (nvmtl_vk_cmd_image_gen_mipmaps_range(&_cb->_c, im, baseLevel, levelCount, baseLayer, layerCount)) {
+        nvlog("generateMipmapsForTexture: FAILED");
+        return;
+    }
     (t->_parent ?: t)->_mipsWritten = YES;
-    nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
-    if (nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("generateMipmapsForTexture: FAILED");
+    nvmtl_surf_dirty(_cb, t);
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)nslices levelCount:(NSUInteger)nlevels {
@@ -7441,7 +7460,7 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
       { NVMTLTexture *r = t->_parent ?: t;
         if (dl + t->_baseLevel > 0) r->_mipsWritten = YES;
         else if (!rc && !vol && !t->_parent && !r->_mipsWritten && t.mipmapLevelCount > 1 && !dof.x && !dof.y && size.width == [t nvi]->w && size.height == [t nvi]->h && [t nvi]->bw <= 1
-                 && nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("blit copyFromBuffer:toTexture: mip generation FAILED"); } }
+                 && nvmtl_vk_cmd_image_gen_mipmaps_range(&_cb->_c, [t nvi], 0, (uint32_t)t.mipmapLevelCount, (uint32_t)ds, 1)) nvlog("blit copyFromBuffer:toTexture: mip generation FAILED"); } }
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst

@@ -10264,11 +10264,17 @@ static int nvmtl_copy_has_image(const char *what, const nvk_image *img)
     return 0;
 }
 
+/* A 3D image stores depth in layers, but has only one Vulkan array layer. */
+static inline uint32_t nvmtl_array_layers(const nvk_image *img)
+{
+    return img->mtl_type == 7 ? 1u : (img->layers ? img->layers : 1u);
+}
+
 static void img_to(nvk_cmdbuf *c, nvk_image *img, VkImageLayout to,
                    VkAccessFlags srcA, VkAccessFlags dstA, VkPipelineStageFlags srcS, VkPipelineStageFlags dstS)
 {
     if ((VkImageLayout)img->layout == to) return;
-    VkImageSubresourceRange r = { nvmtl_barrier_aspect(img), 0, img->mips ? img->mips : 1, 0, img->layers ? img->layers : 1 };
+    VkImageSubresourceRange r = { nvmtl_barrier_aspect(img), 0, img->mips ? img->mips : 1, 0, nvmtl_array_layers(img) };
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, srcA, dstA,
         (VkImageLayout)img->layout, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, r };
     nvmtl_sample_pattern pattern = c->sample_pattern;
@@ -11918,38 +11924,66 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
 
 int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img)
 {
-    if (!img->mips || img->mips < 2) { nvlog("generateMipmaps: texture has %u level(s); nothing to generate", img->mips); return 0; }
+    if (!img) return -1;
+    return nvmtl_vk_cmd_image_gen_mipmaps_range(c, img, 0, img->mips ? img->mips : 1u, 0, nvmtl_array_layers(img));
+}
+
+int nvmtl_vk_cmd_image_gen_mipmaps_range(nvk_cmdbuf *c, nvk_image *img, uint32_t baseLevel, uint32_t levelCount,
+                                         uint32_t baseLayer, uint32_t layerCount)
+{
+    if (!c || !c->cb || c->in_rp || !img || !img->img) return -1;
+    const uint32_t totalMips = img->mips ? img->mips : 1u, totalLayers = nvmtl_array_layers(img);
+    if (baseLevel >= totalMips || baseLayer >= totalLayers ||
+        levelCount > totalMips - baseLevel || layerCount > totalLayers - baseLayer) return -1;
+    if (levelCount < 2 || !layerCount) return 0;
+    if (nvmtl_barrier_aspect(img) != VK_IMAGE_ASPECT_COLOR_BIT) {
+        nvlog("generateMipmaps: non-color VkFormat %u refused", img->fmt);
+        return -1;
+    }
     const int how = nvmtl_vk_format_mip_blit(img->fmt);
     if (!how) { nvlog("generateMipmaps: VkFormat %u cannot be blitted on this device - levels left as they are", img->fmt); return -1; }
     nvmtl_vk_cmd_barrier(c);
     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    int32_t mw = (int32_t)img->w, mh = (int32_t)img->h;
-    for (uint32_t i = 1; i < img->mips; i++) {
-        VkImageSubresourceRange src = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1 };
+    int32_t mw = (int32_t)nvmtl_lvl(img->w, baseLevel), mh = (int32_t)nvmtl_lvl(img->h, baseLevel);
+    int32_t md = img->mtl_type == 7 ? (int32_t)nvmtl_lvl(img->layers ? img->layers : 1u, baseLevel) : 1;
+    for (uint32_t k = 1; k < levelCount; k++) {
+        const uint32_t dstLvl = baseLevel + k, srcLvl = dstLvl - 1;
+        VkImageSubresourceRange src = { VK_IMAGE_ASPECT_COLOR_BIT, srcLvl, 1, baseLayer, layerCount };
         VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, src };
         pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toSrc);
         int32_t nw = mw > 1 ? mw / 2 : 1, nh = mh > 1 ? mh / 2 : 1;
-        VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1 }, { { 0, 0, 0 }, { mw, mh, 1 } },
-                          { VK_IMAGE_ASPECT_COLOR_BIT, i,     0, 1 }, { { 0, 0, 0 }, { nw, nh, 1 } } };
+        int32_t nd = md > 1 ? md / 2 : 1;
+        VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, srcLvl, baseLayer, layerCount }, { { 0, 0, 0 }, { mw, mh, md } },
+                          { VK_IMAGE_ASPECT_COLOR_BIT, dstLvl, baseLayer, layerCount }, { { 0, 0, 0 }, { nw, nh, nd } } };
         pvkCmdBlitImage(c->cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, how == 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
-        mw = nw; mh = nh;
+        mw = nw; mh = nh; md = nd;
     }
-    VkImageMemoryBarrier fin[2] = {
-        { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img,
-          { VK_IMAGE_ASPECT_COLOR_BIT, 0, img->mips - 1, 0, 1 } },
-        { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img,
-          { VK_IMAGE_ASPECT_COLOR_BIT, img->mips - 1, 1, 0, 1 } },
+    /* Only the source rectangle changed layout. Partition its complement so
+       the image-wide layout tracked by img_to is valid again after one batch. */
+    const uint32_t last = baseLevel + levelCount - 1, endLayer = baseLayer + layerCount;
+    const VkImageSubresourceRange ranges[] = {
+        { VK_IMAGE_ASPECT_COLOR_BIT, baseLevel, levelCount - 1, baseLayer, layerCount },
+        { VK_IMAGE_ASPECT_COLOR_BIT, 0, totalMips, 0, baseLayer },
+        { VK_IMAGE_ASPECT_COLOR_BIT, 0, totalMips, endLayer, totalLayers - endLayer },
+        { VK_IMAGE_ASPECT_COLOR_BIT, 0, baseLevel, baseLayer, layerCount },
+        { VK_IMAGE_ASPECT_COLOR_BIT, last, totalMips - last, baseLayer, layerCount },
     };
-    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, fin);
+    VkImageMemoryBarrier fin[5];
+    uint32_t count = 0;
+    for (unsigned i = 0; i < sizeof ranges / sizeof ranges[0]; ++i) {
+        if (!ranges[i].levelCount || !ranges[i].layerCount) continue;
+        fin[count++] = (VkImageMemoryBarrier){ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            i == 0 ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            i == 0 ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            (VkImage)img->img, ranges[i] };
+    }
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, count, fin);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     nvmtl_vk_cmd_barrier(c);
     return 0;
