@@ -158,6 +158,16 @@ int main(void)
         assert(pc.handle && !pc.queue && !pc.local[0] && !initial);
         unsetenv("MESA_SPIRV_READ_PATH");
         mock_destroy(g_dev, pc.handle, NULL);
+        // Sandboxed apps get EACCES/EPERM on /tmp; that must NOT disable vkpcache persistence.
+        NSString *deniedTmp = [base stringByAppendingPathComponent:@"denied_tmp"];
+        assert(!mkdir(deniedTmp.fileSystemRepresentation, 0000));
+        assert(!nvmtl_pc_options_in(deniedTmp.fileSystemRepresentation));
+        assert(!chmod(deniedTmp.fileSystemRepresentation, 0700));
+        NSString *anvOpt = [deniedTmp stringByAppendingPathComponent:@"anv_opts_test"];
+        assert([@"1" writeToFile:anvOpt atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        assert(nvmtl_pc_options_in(deniedTmp.fileSystemRepresentation));
+        assert(!unlink(anvOpt.fileSystemRepresentation));
+        assert(!nvmtl_pc_options_in(deniedTmp.fileSystemRepresentation));
         pc.handle = VK_NULL_HANDLE;
         destroys = 0;
         pc.key = (nvpc_key){ {'N','V','P','C'}, 1, sizeof(nvpc_header), 0x8086, 123, 456, {1}, {2} };

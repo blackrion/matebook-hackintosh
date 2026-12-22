@@ -218,23 +218,26 @@ static void nvmtl_pc_note_created(void)
     if (!atomic_exchange(&pc.scheduled, 1)) nvmtl_pc_schedule(now, 2ull*NSEC_PER_SEC);
 }
 
-static int nvmtl_pc_options(void)
+static int nvmtl_pc_options_in(const char *tmp)
 {
     if (getenv("MESA_SPIRV_READ_PATH") || getenv("INTEL_SHADER_ASM_READ_PATH") ||
         getenv("ANV_OPTIONS_FILE") || getenv("MESA_OPTIONS_FILE") || getenv("ANV_OPTS")) return 1;
     char path[256];
     struct stat sb;
-    snprintf(path, sizeof path, "/tmp/mesa-options-%s", getprogname());
-    if (!lstat(path, &sb) || errno != ENOENT) return 1;
-    DIR *d = opendir("/tmp");
-    if (!d) return 1;
+    snprintf(path, sizeof path, "%s/mesa-options-%s", tmp, getprogname());
+    if (!lstat(path, &sb)) return 1;
+    // App sandboxes deny /tmp with EPERM/EACCES; Mesa cannot read /tmp option overrides there either.
+    if (errno != ENOENT && errno != EPERM && errno != EACCES) return 1;
+    DIR *d = opendir(tmp);
+    if (!d) return (errno == EPERM || errno == EACCES || errno == ENOENT) ? 0 : 1;
     errno = 0;
     struct dirent *e;
     while ((e = readdir(d)) && strncmp(e->d_name, "anv_opts", 8)) {}
-    int found = e != NULL || errno != 0;
+    int found = e != NULL || (errno != 0 && errno != EPERM && errno != EACCES);
     closedir(d);
     return found;
 }
+static int nvmtl_pc_options(void) { return nvmtl_pc_options_in("/tmp"); }
 
 static int nvmtl_pc_early_options;
 

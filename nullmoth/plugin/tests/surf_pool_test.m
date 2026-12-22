@@ -74,9 +74,9 @@ int main(void) {
         device = [NSObject new];
         cache = [NSMapTable strongToWeakObjectsMapTable];
         pool = [[NVSurfPool alloc] initWithProcess:"WindowServer"];
-        CHECK(pool->limit == 64 && pool->budget == 256 << 20 && pool->ttlNs == 2 * NSEC_PER_SEC);
+        CHECK(pool->limit == 256 && pool->budget == 256 << 20 && pool->ttlNs == 2 * NSEC_PER_SEC);
         pool = [[NVSurfPool alloc] initWithProcess:"Chrome GPU"];
-        CHECK(pool->limit == 32 && pool->budget == 128 << 20 && pool->ttlNs == 2 * NSEC_PER_SEC);
+        CHECK(pool->limit == 128 && pool->budget == 128 << 20 && pool->ttlNs == 2 * NSEC_PER_SEC);
         @autoreleasepool {
             View *a = wrap(1, original, 64, 0, 4, 2);
             a->label = @"A";
@@ -99,13 +99,13 @@ int main(void) {
         CHECK(pool->lru.count == 1);
         trim(2 * NSEC_PER_SEC + 5);
         CHECK(pool->ttl == 1 && !pool->liveBytes && destroyed == 5);
-        for (unsigned i = 0; i < 32; i++) populate(i, 1, i);
-        populate(0, 1, 32);
-        populate(32, 1, 33);
-        CHECK(pool->cap == 1 && pool->liveBytes == 32 && pool->lru.count == 32);
+        for (unsigned i = 0; i < 128; i++) populate(i, 1, i);
+        populate(0, 1, 128);
+        populate(128, 1, 129);
+        CHECK(pool->cap == 1 && pool->liveBytes == 128 && pool->lru.count == 128);
         @autoreleasepool { CHECK([cache objectForKey:@0] && ![cache objectForKey:@1]); }
         [pool service:device pressure:YES lost:NO];
-        CHECK(pool->pressure == 32 && !pool->liveBytes && destroyed == 38);
+        CHECK(pool->pressure == 128 && !pool->liveBytes && destroyed == 134);
         populate(1, 64 << 20, 1);
         populate(2, 64 << 20, 2);
         CHECK(pool->liveBytes == pool->budget);
@@ -114,17 +114,17 @@ int main(void) {
         populate(4, pool->budget + 1, 4);
         CHECK(pool->lru.count == 1 && pool->bytes == 2);
         [pool service:device pressure:NO lost:YES];
-        CHECK(!pool->lru.count && !pool->liveBytes && destroyed == 42);
+        CHECK(!pool->lru.count && !pool->liveBytes && destroyed == 138);
         // Weak-cache hit while alias is held after pressure eviction must re-pool without double accounting.
         @autoreleasepool {
             View *held = wrap(9, original, 128, 100, 1, 1);
             [pool service:device pressure:YES lost:NO];
-            CHECK(!pool->lru.count && !pool->liveBytes && destroyed == 42);
+            CHECK(!pool->lru.count && !pool->liveBytes && destroyed == 138);
             View *again = wrap(9, original, 128, 101, 2, 2);
             CHECK(again->parent == held->parent && pool->lru.count == 1 && pool->liveBytes == 128);
         }
         [pool service:device pressure:YES lost:NO];
-        CHECK(!pool->lru.count && !pool->liveBytes && destroyed == 43);
+        CHECK(!pool->lru.count && !pool->liveBytes && destroyed == 139);
         // Exception path without -fobjc-arc-exceptions must still retire evicted roots outside the lock.
         populate(10, 64 << 20, 200);
         populate(11, 64 << 20, 201);

@@ -49,7 +49,7 @@ static inline BOOL nvmtl_probe_private(NVSurfRecord *r, BOOL wsWriter, BOOL writ
     if ((self = [super init])) {
         BOOL ws = name && !strcmp(name, "WindowServer");
         lru = [NSMutableArray new];
-        limit = ws ? 64 : 32;
+        limit = ws ? 256 : 128;
         budget = (ws ? 256 : 128) << 20;
         ttlNs = 2 * NSEC_PER_SEC;
     }
