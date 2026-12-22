@@ -3171,6 +3171,25 @@ static int nvmtl_tile4_cap(int integrated, uint32_t vendor, const char *setting,
 {
     return integrated && vendor == 0x8086 && !(setting && *setting == '0') && n >= 3 && !out[0] && (out[2] & 1);
 }
+static int g_fb_tile4_ready;
+static pthread_once_t g_fb_tile4_once = PTHREAD_ONCE_INIT;
+static void nvmtl_vk_scanout_tile4_fb_probe(void)
+{
+    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXeFramebuffer"));
+    if (s) {
+        CFTypeRef p = IORegistryEntryCreateCFProperty(s, CFSTR("IntelXeFBTile4Scanout"), kCFAllocatorDefault, 0);
+        if (p) { g_fb_tile4_ready = (p == kCFBooleanTrue); CFRelease(p); }
+        IOObjectRelease(s);
+    }
+    if (g_fb_tile4_ready) nvlog("scan-out: IntelXeFramebuffer advertises Display 14 Tile4 scan-out");
+}
+int nvmtl_vk_scanout_tile4_fb_ready(void)
+{
+    const char *setting = getenv("NVMTL_SCANOUT_TILE4");
+    if (!g_integrated || g_vendor != 0x8086 || (setting && *setting == '0')) return 0;
+    pthread_once(&g_fb_tile4_once, nvmtl_vk_scanout_tile4_fb_probe);
+    return g_fb_tile4_ready;
+}
 int nvmtl_vk_scanout_tile4_cap(uint32_t sid, uint32_t w, uint32_t h, uint32_t pitch)
 {
     uint32_t actual = 0, n = 3;

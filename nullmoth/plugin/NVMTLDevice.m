@@ -1761,9 +1761,14 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                 nvmtl_scanbuf_release(bound); t->_scanVa = 0;
                 nvlog("scan-out: surface %u Tile4 alias refused, using copy path",sid);
             }
-        } else if (!(pitch & 127) && now >= atomic_load(&nextProbe[sid % 4096])) {
-            atomic_store(&nextProbe[sid % 4096], now + NSEC_PER_SEC / 2);
-            if (nvmtl_vk_scanout_tile4_cap(sid,w,h,pitch)) {
+        } else if (!(pitch & 127)) {
+            const bool fbReady = nvmtl_vk_scanout_tile4_fb_ready() != 0;
+            bool probeOk = !backing && fbReady;
+            if (!probeOk && now >= atomic_load(&nextProbe[sid % 4096])) {
+                atomic_store(&nextProbe[sid % 4096], now + NSEC_PER_SEC / 2);
+                probeOk = fbReady || nvmtl_vk_scanout_tile4_cap(sid,w,h,pitch);
+            }
+            if (probeOk) {
                 int storage = nvmtl_vk_format_is_storage(vkf);
                 if (nvmtl_storage_view_needed(vkf,1,storage,a8,0)) storage = 2;
                 nvmtl_scanbuf *sb = calloc(1,sizeof *sb);

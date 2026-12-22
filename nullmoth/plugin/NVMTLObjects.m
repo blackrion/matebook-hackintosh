@@ -2108,7 +2108,9 @@ retry_scanout: ;
         const int recheck = now - e->checked >= NSEC_PER_SEC;
         const int st0 = recheck ? nvmtl_vk_scanout_op(0, sid, 0, e->readback ? (size_t)((w * 4 + 63) & ~63u) * h : bytes, w, h,
                                                       e->readback ? ((w * 4 + 63) & ~63u) : pitch, NULL) : 0;
-        if (!recheck || (e->readback ? st0 == 2 && nvmtl_ws_is_streaming_with_resource(sid, 20) : !st0)) {
+        const bool upgrade = recheck && !e->tiled && !e->readback && tile && e->tileFallback && !st0 &&
+            nvmtl_vk_scanout_tile4_cap(sid, w, h, pitch);
+        if (!upgrade && (!recheck || (e->readback ? st0 == 2 && nvmtl_ws_is_streaming_with_resource(sid, 20) : !st0))) {
             if (recheck) e->checked = now;
             e->used = now;
             return e;

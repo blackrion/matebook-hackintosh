@@ -623,6 +623,7 @@ int nvmtl_vk_uma_surface(uint32_t sid, uint32_t w, uint32_t h, uint32_t fmt, uin
                          int writer, int storage, nvk_buffer *out, nvmtl_vram_layout *layout);
 uint32_t nvmtl_vk_mark_seq(uint32_t sid, int pending, uint64_t *seq);
 int nvmtl_vk_surface_vram_layout(uint32_t surfaceID, uint32_t plane, size_t need, int create, nvk_buffer *out, nvmtl_vram_layout *lay);
+int nvmtl_vk_scanout_tile4_fb_ready(void);
 int nvmtl_vk_scanout_tile4_cap(uint32_t sid, uint32_t w, uint32_t h, uint32_t pitch);
 #define NVMTL_MOD_4_TILED ((0x01ull << 56) | 9ull)   /* I915_FORMAT_MOD_4_TILED */
 int nvmtl_vk_scanout_tile4_create(uint32_t w, uint32_t h, uint32_t fmt, int storage, uint32_t pitch,

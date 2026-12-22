@@ -234,7 +234,12 @@ static void generations(void) {
         nvmtl_fold_release(part); CHECK(!e->pendingPub && !part->foldScanGen[0]);
     }
     unbindStatus=4; CHECK(nvmtl_scanout_get(a)==e && !e->tiled); nvmtl_scanout_put(e);
-    unbindStatus=0; e = nvmtl_scanout_get(a);
+    // Linear fallback with tileFallback=1 stays linear until recheck sees Tile4 capability ready, then upgrades.
+    e->tileFallback = 1; e->checked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    unbindStatus = 0;
+    CHECK(nvmtl_scanout_get(a) == e && !e->tiled && binds == 0); nvmtl_scanout_put(e);
+    e->checked = 0;
+    e = nvmtl_scanout_get(a);
     CHECK(e && e->tiled && e->sb == a->_scanBuf && binds == 1); nvmtl_scanout_put(e);
     e = nvmtl_scanout_get(a); CHECK(e && binds == 1); nvmtl_scanout_put(e);
     pthread_mutex_lock(&g_scanout_mx);
