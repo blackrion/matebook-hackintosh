@@ -1060,6 +1060,8 @@ static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOO
     if (!t) return NULL;
     if (t->_stex) return [t nvview];
     const MTLTextureUsage usage = (MTLTextureUsage)t->_usage;   // not -usage, which answers ShaderRead for Unknown
+    // A pool wrapper covers the entire root. Check usage on the wrapper, own the twin on the root.
+    if (t->_parent && !t->_viewParent && t->_surf && nvmtl_record(t->_parent)) t = t->_parent;
     if (!writes || !cb || cb->_c.in_rp || t->_parent || (usage && !(usage & MTLTextureUsageShaderWrite))) return NULL;
     nvk_image *im = [t nvi];
     if (!im || !im->img || !im->w || !im->h || (im->mips ? im->mips : 1) > 1 || (im->layers ? im->layers : 1) > 1
@@ -1165,6 +1167,7 @@ static void nvmtl_nonzero(const void *base, size_t row, size_t rowValid, uint32_
 // Keep all partial updates, views, arrays, volumes, compressed and multisample images
 // on SurfaceIn: their untouched bytes still have to be preserved.
 static BOOL nvmtl_surface_full_overwrite(NVMTLTexture *t, MTLRegion r, NSUInteger level, NSUInteger slice) {
+    if (t && t->_parent && !t->_viewParent && t->_surf && nvmtl_record(t->_parent)) t = t->_parent;
     if (!t || !t->_surf || t->_parent || t->_viewParent || t->_tbView || t->_baseLevel || t->_baseSlice || level || slice)
         return NO;
     const nvk_image *i = &t->_i;
@@ -1649,6 +1652,8 @@ static nvmtl_surfimp *nvmtl_surfimp_get(IOSurfaceRef s, bool want_write) {
     void *const base = IOSurfaceGetBaseAddress(s);
     size_t bytes = IOSurfaceGetAllocSize(s);
     if (!align || !base || !bytes || ((uintptr_t)base & (align - 1))) return NULL;
+    const BOOL bounded = nvmtl_surface_pool_on();
+    if (bounded && (bytes > NVMTL_SURFIMP_BYTES || align > NVMTL_SURFIMP_BYTES)) return NULL;
     bytes = (bytes + align - 1) & ~(align - 1);
     const uint32_t id = (uint32_t)IOSurfaceGetID(s);
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1710,10 +1715,11 @@ static nvmtl_surfimp *nvmtl_surfimp_get(IOSurfaceRef s, bool want_write) {
         wired -= v->bytes; nvmtl_surfimp_take(v, dead, &nd);
     }
     nvmtl_surfimp *ret = NULL;
+    if (bounded && n.hb.buf && wired > NVMTL_SURFIMP_BYTES) slot = NULL;
     if (slot) {
         *slot = n; g_surfimp_made++;
         if (!n.failed && (!want_write || n.writable)) { slot->busy = 1; ret = slot; }
-    } else dead[nd++] = n;   // every slot busy: this one import is used once and freed
+    } else dead[nd++] = n;   // no idle slot or wired budget: release outside the lock
     os_unfair_lock_unlock(&g_surfimp_lock);
     nvmtl_surfimp_free(dead, nd);
     static unsigned long long nm; if (++nm <= 6 || nm % 500 == 0) nvlog("surface import cache: %llu made, %llu hits, %llu dropped", g_surfimp_made, g_surfimp_hits, g_surfimp_dropped);
@@ -2205,7 +2211,10 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
 - (MTLPixelFormat)pixelFormat { return _fmt ? _fmt : MTLPixelFormatRGBA8Unorm; }
 - (IOSurfaceRef)iosurface { return _shareable ? NULL : (_surf ?: _y422Surf); }   // yuv422: a video frame's texture names its surface, as on Apple's drivers
 - (NSUInteger)iosurfacePlane { return _y422Surf && !_surf ? _y422Plane : _plane; }
-- (MTLStorageMode)storageMode { NVMTLTexture *r = _parent ? _parent : self; if (r->_shareable) return MTLStorageModePrivate;
+static inline BOOL nvmtl_is_pool_wrapper(NVMTLTexture *t) {
+    return t && t->_parent && !t->_viewParent && t->_surf && nvmtl_record(t->_parent) != nil;
+}
+- (MTLStorageMode)storageMode { NVMTLTexture *r = _parent ? _parent : self; if (_shareable || r->_shareable) return MTLStorageModePrivate;
     NVMTLHeap *hp = r->_heap ? r->_heap : r->_subHeap; return hp ? hp->_storage : (MTLStorageMode)((r->_ropt >> MTLResourceStorageModeShift) & 0xF); }
 - (BOOL)isFramebufferOnly { NVMTLTexture *r = _parent ? _parent : self; return r->_fbo; }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
@@ -2227,7 +2236,7 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
 - (id<MTLBuffer>)buffer { return _backBuf ? _backBuf : _parent ? [_parent buffer] : nil; }
 - (NSUInteger)bufferOffset { return _backBuf ? _backOff : _parent ? [_parent bufferOffset] : 0; }
 - (NSUInteger)bufferBytesPerRow { return _backBuf ? _backBPR : _parent ? [_parent bufferBytesPerRow] : 0; }
-- (BOOL)isShareable { return _parent ? NO : _shareable; }
+- (BOOL)isShareable { return (!_parent || nvmtl_is_pool_wrapper(self)) ? _shareable : NO; }
 - (MTLTextureSwizzleChannels)swizzle { return _hasSwz ? _swz : MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha); }
 - (BOOL)isSparse { NVMTLTexture *r = _parent ? _parent : self; return r->_sparse || (r->_heap && r->_heap->_type == MTLHeapTypeSparse) || (r->_subHeap && r->_subHeap->_type == MTLHeapTypeSparse); }
 // Tier 1 for a texture made sparse (NVMTL_SPARSE_TEXTURES=1, NVMTLSparse.m: tiles mapped by the resource state encoder,
@@ -2257,7 +2266,7 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
 - (void)addDebugMarker:(NSString *)m range:(NSRange)r {}
 - (void)removeAllDebugMarkers {}
 - (id)newSharedTextureHandle {
-    if (_parent || !_shareable || !_surf) return nil;
+    if ((_parent && !nvmtl_is_pool_wrapper(self)) || !_shareable || !_surf) return nil;
     if (![MTLSharedTextureHandle instancesRespondToSelector:@selector(initWithIOSurface:label:)]) {
         static int said; if (!said++) nvlog("newSharedTextureHandle: MTLSharedTextureHandle has no -initWithIOSurface:label: on this OS - nil (apps1)");
         return nil; }
@@ -2412,7 +2421,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
             [self nvi]->w, [self nvi]->h, nvmtl_surf_id(self), nz, nn); }
       g_trace_mute = was; }
     nvmtl_sync_texture_backing(self, 0);
-    if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, 0)) [self nvmtlSurfaceIn];
+    if (!bytes || !nvmtl_surface_full_overwrite(self, region, level, 0) || row < (size_t)[self nvi]->w * 4) [self nvmtlSurfaceIn];
     if (nvmtl_vk_image_write_region_level_layer(_q, [self nvi], (const uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                 (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
         nvlog("replaceRegion: upload FAILED");
@@ -2430,7 +2439,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     nvmtl_sync_texture_backing(self, 0);
-    if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
+    if (!bytes || !nvmtl_surface_full_overwrite(self, region, level, slice) || row < (size_t)[self nvi]->w * 4) [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
     if (!vol && (region.size.depth > 1 || region.origin.z)) { nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z); return; }
     NSUInteger per = img ? img : row * region.size.height; int rc = 0;

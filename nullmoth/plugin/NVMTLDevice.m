@@ -261,6 +261,8 @@ static void nvmtl_alloc_failed(const char *what) {
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
 @end
 #import "NVMTLObjects.h"
+#import "nvmtl_surf_pool.h"
+int nvmtl_vk_backend_lost(void);
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
                                NSDictionary<NSString *, NSString *> *stages);
 void nvmtl_vendor_attach_sass(id device, id pipelineState, id function);
@@ -1607,17 +1609,57 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
     return usage;
 }
 
-static char nvmtl_surface_cache_key;
+static char nvmtl_surface_cache_key, nvmtl_surface_pool_key;
+static BOOL nvmtl_surface_pool_on(void) {
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        enabled = nvmtl_pool_enabled(getenv("NVMTL_SURF_POOL"), nvmtl_vk_is_integrated(), nvmtl_vk_vendor(), getprogname());
+    });
+    return enabled;
+}
+static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescriptor *d) {
+    NVMTLTexture *alias = (NVMTLTexture *)[root newTextureViewWithPixelFormat:d.pixelFormat];
+    if (alias) {
+        alias->_viewParent = nil;
+        alias->_usage = nvmtl_surface_usage(d.usage, root->_fbo, alias->_stex);
+        alias->_ropt = root->_ropt;
+        alias->_fbo = root->_fbo;
+        nvmtl_texture_desc_swizzle(alias, d);
+    }
+    return alias;
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
-    @synchronized(self) {
-        NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
-        if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
-            objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-        return [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
+    __attribute__((objc_precise_lifetime)) NSMutableArray *retired = nil;
+    @try {
+        @synchronized(self) {
+            NVSurfPool *pool = objc_getAssociatedObject(self, &nvmtl_surface_pool_key);
+            if (nvmtl_vk_init()) {
+                if (pool && nvmtl_vk_backend_lost()) {
+                    retired = [NSMutableArray new];
+                    [pool trim:0 lost:YES pressure:NO retired:retired];
+                }
+                return nil;
+            }
+            if (!pool && nvmtl_surface_pool_on()) {
+                pool = [NVSurfPool new];
+                [pool observe:self lost:^BOOL{ return nvmtl_vk_backend_lost(); }];
+                objc_setAssociatedObject(self, &nvmtl_surface_pool_key, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (pool) retired = [NSMutableArray new];
+            NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
+            if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
+                objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+            id<MTLTexture> result = [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache pool:pool retired:retired];
+            if (pool && nvmtl_vk_backend_lost()) [pool trim:0 lost:YES pressure:NO retired:retired];
+            return result;
+        }
+    } @finally {
+        [retired removeAllObjects];
     }
 }
-- (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache {
-    if (nvmtl_vk_init()) return nil;
+- (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane
+                                  cache:(NSMapTable *)cache pool:(NVSurfPool *)pool retired:(NSMutableArray *)retired {
     size_t w = d.width, h = d.height;
     if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return nil;
     if (surf && plane >= MAX((size_t)1, IOSurfaceGetPlaneCount(surf))) return nil;
@@ -1639,17 +1681,33 @@ static char nvmtl_surface_cache_key;
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
     NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
-    // Failed BAR imports use a private image. Repeated wrappers of the same
-    // surface must share that image, just as successful family imports do,
-    // whether a wrapper reads it or writes it (the image is made writable).
-    // Weak entries do not pin the image after the application's last wrapper.
+    NVSurfIdentity identity = {0};
+    BOOL eligible = pool && surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 &&
+        d.textureType == MTLTextureType2D && d.sampleCount == 1 && d.mipmapLevelCount == 1 &&
+        d.arrayLength == 1 && d.depth == 1;
+    if (eligible || (pool && nvmtl_record(backing))) {
+        identity = (NVSurfIdentity){ IOSurfaceGetBaseAddressOfPlane(surf, 0), IOSurfaceGetBytesPerRowOfPlane(surf, 0),
+                                    IOSurfaceGetHeightOfPlane(surf, 0), IOSurfaceGetAllocSize(surf) };
+        if (![pool lookup:backing identity:identity now:clock_gettime_nsec_np(CLOCK_UPTIME_RAW) retired:retired]) {
+            [cache removeObjectForKey:key];
+            backing = nil;
+        }
+        if ((pool->hits + pool->misses) % 4000 == 0)
+            nvlog("surface pool: hits=%llu misses=%llu evict_ttl=%llu evict_cap=%llu evict_bytes=%llu evict_mismatch=%llu evict_pressure=%llu live_count=%lu live_bytes=%zu",
+                  pool->hits, pool->misses, pool->ttl, pool->cap, pool->bytes, pool->mismatch, pool->pressure,
+                  (unsigned long)pool->lru.count, pool->liveBytes);
+    }
+    // Weak sharing remains authoritative even after pressure or capacity eviction.
     if (backing && !backing->_vramOn) {
-        NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
-        if (alias) {
-            alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
-            nvmtl_texture_desc_swizzle(alias, d);
+        NVMTLTexture *alias = nvmtl_surface_alias(backing, d);
+        NVSurfRecord *record = pool ? nvmtl_record(backing) : nil;
+        if (record) {
+            if (eligible && alias && !record->resident && !nvmtl_vk_backend_lost())
+                [pool keep:backing identity:identity bytes:record->bytes now:clock_gettime_nsec_np(CLOCK_UPTIME_RAW) retired:retired];
+            if (!alias) [retired addObject:backing];
             return alias;
         }
+        if (alias) return alias;
     }
     // B580: a wrapper that renders into or writes the surface makes its shared VRAM backing; a reader only imports one
     // Only a read-only wrapper (ShaderRead, optionally with PixelFormatView) imports without making the backing. WAS
@@ -1669,6 +1727,29 @@ static char nvmtl_surface_cache_key;
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
+    if (eligible && !t->_vramOn && t->_i.alloc && t->_i.alloc <= NVSurfBudget && identity.base) {
+        // Reserve the lazy storage twin up front using actual Vulkan memory requirements (budget covers
+        // private GPU image allocations; IOSurface backing pages remain outside this pool budget).
+        size_t twin = 0;
+        BOOL twinOk = YES;
+        if (!(t->_stex && !a8)) {
+            if (nvmtl_vk_srgb_format(vkf)) {
+                size_t twinAlign = 0;
+                twinOk = nvmtl_vk_image_size_align((uint32_t)w, (uint32_t)h, 97u, 1u, 2u, 1u, 0, 1, &twin, &twinAlign) == 0 && twin > 0;
+            } else {
+                twin = t->_i.alloc;
+            }
+        }
+        if (twinOk && twin <= NVSurfBudget - t->_i.alloc && !nvmtl_vk_backend_lost()) {
+            NVMTLTexture *alias = nvmtl_surface_alias(t, d);
+            if (alias) {
+                t->_usage = MTLTextureUsageUnknown; // no descriptor state inherited by later Unknown views
+                [pool keep:t identity:identity bytes:t->_i.alloc + twin now:clock_gettime_nsec_np(CLOCK_UPTIME_RAW) retired:retired];
+                [cache setObject:t forKey:key];
+                return alias;
+            }
+        }
+    }
     nvmtl_texture_desc_swizzle(t, d);
     if (key && !t->_vramOn) [cache setObject:t forKey:key];
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
