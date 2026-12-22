@@ -19,6 +19,8 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
+static int gTile4 = 1;
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -757,9 +759,47 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	// Stage 3 scan-out slots (NMXScanout) and the one flip in flight, completed by vblFire. fFlipLock guards fPend only:
 	// vblFire must not wait for fDispLock, which a link retrain holds for seconds.
 	// runs/nRuns: the buffer's VRAM as DPA runs (a copy, for the PTE rewrite after sleep); nRuns 0: contiguous at dpa
-	struct Slot { bool used, tile4, quarantined; uint32_t gen, w, h, pitch; uint64_t dpa, size; IOMemoryMap *cpu; NMXDpaRun *runs; uint32_t nRuns; };
+	struct Slot { bool used, tile4, quarantined; uint32_t gen, w, h, pitch; uint64_t dpa, size; IOMemoryMap *cpu; NMXDpaRun *runs; uint32_t nRuns;
+		IOBufferMemoryDescriptor *dpt;
+		IODMACommand *dma;
+		uint64_t tablePa[32]; // 64 MiB slot / 2 MiB per table page
+		uint32_t mappedBytes() const { return dpt ? (uint32_t)dpt->getLength() : (uint32_t)size; }
+		void releaseTable() {
+			if (dma && dma->getMemoryDescriptor()) dma->clearMemoryDescriptor();
+			OSSafeReleaseNULL(dma);
+			OSSafeReleaseNULL(dpt);
+		}
+		bool allocateTable() {
+			const uint32_t pages = intelxeuma::dptPages((uint32_t)(size >> 12));
+			if (!pages || pages > sizeof(tablePa) / sizeof(tablePa[0])) return false;
+			dpt = IOBufferMemoryDescriptor::withOptions(kIODirectionOut, pages << 12, 4096);
+			if (!dpt || !intelxeuma::fillDpt((uint64_t *)dpt->getBytesNoCopy(), (uint32_t)(size >> 12), runs, nRuns, dpa)) return false;
+			dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 46, 4096, IODMACommand::kMapped, 0, 4096);
+			if (!dma || dma->setMemoryDescriptor(dpt) != kIOReturnSuccess) return false;
+			UInt64 off = 0;
+			for (uint32_t j = 0; j < pages; ++j) {
+				IODMACommand::Segment64 seg;
+				UInt32 count = 1;
+				if (dma->gen64IOVMSegments(&off, &seg, &count) || count != 1 || seg.fLength != 4096 ||
+				    !intelxeuma::dmaRange(seg.fIOVMAddr, 4096)) return false;
+				tablePa[j] = seg.fIOVMAddr;
+			}
+			return true;
+		}
+	};
 	// one PTE per 4 KB page of a slot: contiguous from dpa, or through each run in order
 	void slotPtes(const Slot &sl, uint32_t g) {
+		if (fUma && sl.dpt) {
+			// Immutable while pinned. Flush again on resume before replaying GGTT.
+			const char *ptr = (const char *)sl.dpt->getBytesNoCopy();
+			const uint32_t bytes = sl.mappedBytes();
+			for (uint32_t off = 0; off < bytes; off += 64)
+				asm volatile("clflush (%0)" :: "r"(ptr + off) : "memory");
+			asm volatile("mfence" ::: "memory");
+			for (uint32_t off = 0; off < bytes; off += 4096)
+				pteW(g + off, intelxeuma::displayPte(true, sl.tablePa[off >> 12], 0));
+			return;
+		}
 		if (!sl.nRuns) { for (uint64_t off = 0; off < sl.size; off += 0x1000) pteW(g + (uint32_t)off, intelxeuma::displayPte(fUma, sl.dpa + off, fPteFlags)); return; }
 		uint64_t at = 0;
 		for (uint32_t k = 0; k < sl.nRuns && at < sl.size; k++)
@@ -965,15 +1005,40 @@ private:
 	void publishScalerInfo();
 	// Change tiling and stride together before the surface write arms the update.
 	bool fLayoutKnown = false, fLayoutTile4 = false; // protected by dispLock
+	volatile uint32_t fLayoutTile4Atomic = 0;        // readable from IRQ context
+	intelxeuma::Watermarks fLinearWm{}, fTileWm{};
+	uint32_t fChicken = 0, fBootDdb = 0, fTileFlips = 0;
+	bool fTile4Faulted = false;
+	uint32_t umaWmAddress(unsigned i) const { return 0x70240 + (uint32_t)fPipe * 4096 + (i == 8 ? 0x28 : i * 4); }
+	bool tileReady() {
+		return __atomic_load_n(&gTile4, __ATOMIC_RELAXED) && !fTile4Faulted &&
+		    !__atomic_load_n(&fFaultTrippedMask, __ATOMIC_ACQUIRE) && fChicken != ~0u &&
+		    intelxeuma::computeTile4Wm(fLinearWm, fModeW, fModeRB, fHT, (uint32_t)(fPclkCur / 1000),
+		        intelxeuma::planeBlocks(fUmaPlaneDdb ? fUmaPlaneDdb : fBootDdb), fTileWm);
+	}
+	void layoutRegisters(bool tiled) {
+		const auto &wm = tiled ? fTileWm : fLinearWm;
+		for (unsigned i = 0; i < 9; ++i) wr(umaWmAddress(i), wm.reg[i]);
+		wr(0x701c0 + (uint32_t)fPipe * 4096, 0); // PLANE_AUX_DIST
+		wr(PLANE_OFFSET(fPipe), 0);
+		if (tiled != fLayoutTile4) {
+			// Reset FIFO underrun aggregation across layout transitions; never discard a tripped latch.
+			if (fFlipLock) IOSimpleLockLock(fFlipLock);
+			fFaultTracker.resetFifo();
+			if (fFlipLock) IOSimpleLockUnlock(fFlipLock);
+		}
+		fLayoutKnown = true;
+		fLayoutTile4 = tiled;
+		__atomic_store_n(&fLayoutTile4Atomic, tiled ? 1u : 0u, __ATOMIC_RELEASE);
+	}
 	void planeLayout(bool tile4) {
 		if (!fUma) return;
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
+		layoutRegisters(tile4);
 		uint32_t next = intelxeuma::control(ctl, tile4);
 		const uint32_t stride = intelxeuma::stride(fModeRB, tile4);
 		if (rd(PLANE_STRIDE(fPipe)) != stride) wr(PLANE_STRIDE(fPipe), stride);
 		if (next != ctl) wr(PLANE_CTL(fPipe), next);
-		fLayoutKnown = true;
-		fLayoutTile4 = tile4;
 	}
 	void homeLocked() {
 		if (fPipe < 0 || (surfArmed() == homeGgtt() && (!fUma || (fLayoutKnown && !fLayoutTile4)))) return;
@@ -990,12 +1055,13 @@ private:
 	bool slotClearLocked(int i) {
 		Slot &sl = fSlot[i];
 		const uint32_t g = kSlotGgtt + (uint32_t)i * kSlotSpan;
-		for (uint64_t off = 0; off < sl.size; off += 0x1000) pteW(g + (uint32_t)off, 0);
+		for (uint64_t off = 0; off < sl.mappedBytes(); off += 0x1000) pteW(g + (uint32_t)off, 0);
 		if (fUma && !systemMap()) {
 			sl.quarantined = true;
 			sl.gen = 0;
 			return false;
 		}
+		if (sl.dpt) sl.releaseTable();
 		OSSafeReleaseNULL(sl.cpu);
 		if (sl.runs) IOFree(sl.runs, sl.nRuns * sizeof(NMXDpaRun));
 		sl = {};
@@ -1036,7 +1102,7 @@ private:
 		if (!off && fDpmsDown) { dpmsWake(); return; }
 		dispLock();
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
-		if (fUma) fLayoutKnown = false;
+		if (fUma) layoutRegisters(fLayoutTile4);
 		wr(PLANE_CTL(fPipe), (off ? ctl & ~kEnable : ctl | kEnable) & (fUma ? ~(1u << 9) : ~0u));
 		wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
 		push(5);
@@ -1119,7 +1185,7 @@ private:
 		bzero((void *)hm->getVirtualAddress(), (size_t)rb * h);
 		__asm__ __volatile__("sfence" ::: "memory");
 		l2Flush();
-		if (fUma) fLayoutKnown = false;
+		if (fUma) layoutRegisters(false);
 		wr(PLANE_STRIDE(p), rb / 64);
 		wr(PLANE_POS(p), 0);
 		wr(PLANE_SIZE(p), (h - 1) << 16 | (w - 1));
@@ -1216,7 +1282,78 @@ private:
 	}
 	// The flip in flight is done when PLANE_SURFLIVE shows it. This runs just after the start of vblank, where armed plane
 	// registers latch (the flip-done event Linux sends from its vblank work, drm_crtc_send_vblank_event).
+	uint32_t fLastFault = 0, fUnder = 0, fPlaneFaults = 0, fAts = 0;
+	uint32_t fFaultTrippedMask = 0;
+	intelxeuma::FaultTracker fFaultTracker{}; // protected by fFlipLock (leaf lock)
+	// IRQ callback holds the provider lock. Never take dispLock or log here.
+	// Aggregates per-frame FIFO underruns and latches hard faults using the exact hardware
+	// FRMTMSTMP at interrupt time so delayed VBL consumption can never merge distinct frames.
+	bool captureFault(uint32_t raw, uint32_t frame) {
+		if (raw == ~0u) return false;
+		const uint32_t faultBits = raw & intelxeuma::faults;
+		if (faultBits) {
+			__atomic_store_n(&fLastFault, faultBits, __ATOMIC_RELAXED);
+			if (faultBits & intelxeuma::fifo) __atomic_fetch_add(&fUnder, 1, __ATOMIC_RELAXED);
+			if (faultBits & intelxeuma::planeFault) __atomic_fetch_add(&fPlaneFaults, 1, __ATOMIC_RELAXED);
+			if (faultBits & intelxeuma::atsFault) __atomic_fetch_add(&fAts, 1, __ATOMIC_RELAXED);
+		}
+		const bool hwTiled = fRegs && fPipe >= 0 && ((rd(PLANE_CTL(fPipe)) & (7u << 10)) == (5u << 10));
+		const bool tiled = hwTiled || (__atomic_load_n(&fLayoutTile4Atomic, __ATOMIC_ACQUIRE) != 0);
+		if (fFlipLock) IOSimpleLockLock(fFlipLock);
+		const bool tripped = fFaultTracker.observe(tiled, faultBits, frame);
+		if (fFlipLock) IOSimpleLockUnlock(fFlipLock);
+		if (tripped) {
+			const uint32_t mask = faultBits ? faultBits : intelxeuma::fifo;
+			__atomic_fetch_or(&fFaultTrippedMask, mask, __ATOMIC_RELEASE);
+		}
+		return tripped;
+	}
+	void serviceFault() {
+		if (!fDispLock || !IOLockTryLock(fDispLock)) return;
+		if (!fStopping && !fSysSuspended && fPipe >= 0 && fRegs) {
+			const int p = fPipe;
+			if (!fIrqOn) {
+				const uint32_t raw = rd(DE_PIPE_IIR(p));
+				const uint32_t frame = rd(FRMTMSTMP(p));
+				if (raw != ~0u && (raw & intelxeuma::faults)) {
+					captureFault(raw, frame);
+					wr(DE_PIPE_IIR(p), raw & intelxeuma::faults);
+				} else if (fLayoutTile4) {
+					captureFault(0, frame);
+				}
+			}
+			const uint32_t status = __atomic_load_n(&fFaultTrippedMask, __ATOMIC_ACQUIRE);
+			if (status && !fTile4Faulted) {
+				fTile4Faulted = true;
+				FBLOG("Tile4 fallback IIR=%x IER=%x IMR=%x CTL=%x STRIDE=%x SURF=%x LIVE=%x CHICKEN=%x DDB=%x WM=%x/%x/%x/%x/%x/%x SAGV=%x/%x TRANS=%x",
+				    status, rd(DE_PIPE_IER(p)), rd(DE_PIPE_IMR(p)), rd(PLANE_CTL(p)), rd(PLANE_STRIDE(p)), surfArmed(), surfLive(),
+				    rd(0x7026c + (uint32_t)p * 4096), rd(PLANE_BUF_CFG1(p)), rd(umaWmAddress(0)), rd(umaWmAddress(1)), rd(umaWmAddress(2)),
+				    rd(umaWmAddress(3)), rd(umaWmAddress(4)), rd(umaWmAddress(5)), rd(umaWmAddress(6)), rd(umaWmAddress(7)), rd(umaWmAddress(8)));
+				homeLocked();
+				setProperty("IntelXeFBTile4Scanout", kOSBooleanFalse);
+			}
+		}
+		dispUnlock();
+	}
+public:
+	void tileSwitch(int value) {
+		dispLock();
+		__atomic_store_n(&gTile4, value, __ATOMIC_RELAXED);
+		if (!value && fLayoutTile4 && !fStopping && !fSysSuspended) homeLocked();
+		setProperty("IntelXeFBTile4Scanout", tileReady() ? kOSBooleanTrue : kOSBooleanFalse);
+		dispUnlock();
+	}
+	void tileStats(char *buf, size_t len) {
+		dispLock();
+		snprintf(buf, len, "dpt_enabled=%u plane_chicken=0x%x wm0_lin=0x%x wm0_t4=0x%x t4_flips=%u underruns=%u plane_faults=%u ats_faults=%u fault_fallback=%u iir=0x%x",
+		    (unsigned)intelxeuma::usesDpt(true, true, fChicken), fChicken, fLinearWm.reg[0], fTileWm.reg[0], fTileFlips,
+		    __atomic_load_n(&fUnder, __ATOMIC_RELAXED), __atomic_load_n(&fPlaneFaults, __ATOMIC_RELAXED), __atomic_load_n(&fAts, __ATOMIC_RELAXED),
+		    (unsigned)fTile4Faulted, __atomic_load_n(&fLastFault, __ATOMIC_RELAXED));
+		dispUnlock();
+	}
+private:
 	void flipCheck() {
+		if (fUma) serviceFault();
 		if (!fFlipLock || !fPend.on) return;
 		Pend p = {};
 		int st = 1;
@@ -2035,6 +2172,25 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_thumb, CTLTYPE_OPAQUE | CTLFLAG_RD | CTL
             "320x180 XRGB8888 downsample of the scan-out surface");
 
 // debug.intelxefb_peek: write an MMIO offset, read back the register there (display state for remote debugging).
+static int intelxefb_tile4 SYSCTL_HANDLER_ARGS {
+	if (!gThumbFB) return ENXIO;
+	int value = __atomic_load_n(&gTile4, __ATOMIC_RELAXED);
+	int err = SYSCTL_OUT(req, &value, sizeof(value));
+	if (err || !req->newptr) return err;
+	err = SYSCTL_IN(req, &value, sizeof(value));
+	if (err) return err;
+	if (value != 0 && value != 1) return EINVAL;
+	gThumbFB->tileSwitch(value);
+	return 0;
+}
+static int intelxefb_tile4_stats SYSCTL_HANDLER_ARGS {
+	if (!gThumbFB) return ENXIO;
+	char buf[384];
+	gThumbFB->tileStats(buf, sizeof(buf));
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_tile4, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_tile4, "I", "Allow Tile4 scanout");
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_tile4_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_tile4_stats, "A", "Tile4 scanout state");
 static uint32_t gPeekOff = 0x70180;   // PLANE_CTL(A)
 static int intelxefb_peek SYSCTL_HANDLER_ARGS;
 // debug.intelxefb_poke: write a value to the display register debug.intelxefb_peek last selected (display engine range only)
@@ -2238,13 +2394,23 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		const uint32_t g = kSlotGgtt + (uint32_t)i * kSlotSpan;
 		const uint64_t size = (r->size + 0xFFF) & ~0xFFFull;
 		Slot &sl = fSlot[i];
-		if (fUma) fLayoutKnown = false;
+		if (tile4 && !tileReady()) {
+			dispUnlock();
+			IOFree(copy, r->nRuns * sizeof(NMXDpaRun));
+			return kIOReturnUnsupported;
+		}
 		sl.used = true; sl.tile4 = tile4; sl.gen = ++fSlotGen; sl.dpa = runs ? copy[0].dpa : r->dpa; sl.size = size; sl.w = r->width; sl.h = r->height; sl.pitch = r->pitch;
 		sl.runs = copy; sl.nRuns = runs ? r->nRuns : 0;
 		if (sl.nRuns == 1) { IOFree(sl.runs, sizeof(NMXDpaRun)); sl.runs = nullptr; sl.nRuns = 0; }   // one run: contiguous
-		// the firmware surface's PTE bits: present, XE_GGTT_PTE_DM (local memory) and its PAT index
+		if (intelxeuma::usesDpt(fUma, tile4, fChicken) && !sl.allocateTable()) {
+			sl.releaseTable();
+			if (sl.runs) IOFree(sl.runs, sl.nRuns * sizeof(NMXDpaRun));
+			sl = {};
+			dispUnlock();
+			return kIOReturnNoResources;
+		}
 		slotPtes(sl, g);
-		(void)pte(g + (uint32_t)(size - 0x1000));   // posting read: the PTEs are in before the plane can be armed with them
+		(void)pte(g + sl.mappedBytes() - 4096);   // posting read: the PTEs are in before the plane can be armed with them
 		if (fUma && !systemMap()) {
 			if (!slotClearLocked(i)) r->ggtt = g; // caller must retain the pin
 			dispUnlock();
@@ -2254,6 +2420,14 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		if (!fUma && !sl.nRuns && sl.dpa + size <= fBarLen)
 			if (IODeviceMemory *m = IODeviceMemory::withRange(fBarBase + sl.dpa, (IOPhysicalLength)size)) { sl.cpu = m->map(kIOMapWriteCombineCache); m->release(); }
 		r->ggtt = g; r->gen = sl.gen;
+		if (fUma) {
+			static unsigned reports;
+			if (reports++ < 12) FBLOG("slot %d g=0x%x %s GGTT flags=0x%llx DPT pages=%u pixel pages=%u pixel flags=0x%llx", i, g,
+			    sl.dpt ? "Tile4 DPT" : tile4 ? "Tile4 direct" : "Linear direct", intelxeuma::displayPte(true, 0, 0),
+			    sl.dpt ? sl.mappedBytes() >> 12 : 0, (unsigned)(size >> 12), sl.dpt ? (2ull << 52) | 1 : intelxeuma::displayPte(true, 0, 0));
+			dispUnlock();
+			return kIOReturnSuccess;
+		}
 		const uint32_t nr = sl.nRuns ? sl.nRuns : 1;
 		dispUnlock();
 		static uint32_t logs;
@@ -2299,6 +2473,12 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 			int i = slotOf(r->ggtt, r->gen);
 			if (i < 0 || fSlot[i].w != fModeW || fSlot[i].h != fModeH || fSlot[i].pitch != fModeRB) { dispUnlock(); return kIOReturnNotFound; }
 			target = r->ggtt; tile4 = fSlot[i].tile4;
+			if (tile4) {
+				if (!tileReady() || fBlanked || intelxeuma::usesDpt(true, true, rd(0x7026c + (uint32_t)fPipe * 4096)) != (fSlot[i].dpt != nullptr)) {
+					dispUnlock(); return kIOReturnUnsupported;
+				}
+				if (fSlot[i].dpt) target = intelxeuma::dptSurf(target, 0);
+			}
 		}
 		if (pendOn(0)) { dispUnlock(); return kIOReturnBusy; }   // NMXAccel keeps one flip in flight
 		if (r->op == 3 && (!fUma || (fLayoutKnown && !fLayoutTile4)) && surfArmed() == homeGgtt() && surfLive() == homeGgtt()) { dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
@@ -2323,7 +2503,8 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		// where the frame stands before the arm: the push below may end it at once, after which FRMTMSTMP is the new one
 		const uint32_t now0 = usNow(), since0 = now0 - rd(FRMTMSTMP(fPipe));
 		if (fUma && (r->op == 3 || !fLayoutKnown || fLayoutTile4 != tile4)) planeLayout(tile4);
-		wr(PLANE_SURF(fPipe), target | (rd(PLANE_SURF(fPipe)) & 0xFFFu));
+		wr(PLANE_SURF(fPipe), tile4 ? target : target | (rd(PLANE_SURF(fPipe)) & 0xFFFu));
+		if (tile4) ++fTileFlips;
 		// VRR: push right behind the arm, so the frame ends at the next decision line (at once when the panel is already
 		// waiting past its minimum frame length) and the flip latches there, then wake the timer just after it
 		push((uint16_t)r->op);
@@ -2627,6 +2808,9 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 		if (!(ctl & (1u << (16 + p)))) continue;
 		const uint32_t iir = rd(DE_PIPE_IIR(p));
 		if (!iir) continue;
+		if (fUma && p == fPipe && (iir & (intelxeuma::faults | PIPE_VBLANK))) {
+			if (captureFault(iir, rd(FRMTMSTMP(p))) || (iir & intelxeuma::faults)) kick = true;
+		}
 		wr(DE_PIPE_IIR(p), iir);
 		if (iir & PIPE_VBLANK) fIrqVblPipe[p]++;
 		if (p != fPipe) continue;
@@ -3145,9 +3329,10 @@ bool IntelXeFramebuffer::irqRegister(bool on)
 		const IOReturn rr = (fIntelXe && sym) ? fIntelXe->callPlatformFunction(sym, false, &r, nullptr, nullptr, nullptr) : kIOReturnNotFound;
 		if (sym) sym->release();
 		if (rr != kIOReturnSuccess) { FBLOG("display irq: IntelXe.kext did not take the handler (0x%x): polling", (unsigned)rr); return false; }
-		wr(DE_PIPE_IIR(p), PIPE_VBLANK | PIPE_FIFO_UNDERRUN);
-		wr(DE_PIPE_IER(p), rd(DE_PIPE_IER(p)) | PIPE_VBLANK | PIPE_FIFO_UNDERRUN);
-		wr(DE_PIPE_IMR(p), rd(DE_PIPE_IMR(p)) & ~(PIPE_VBLANK | PIPE_FIFO_UNDERRUN));
+		if (fUma) captureFault(rd(DE_PIPE_IIR(p)), rd(FRMTMSTMP(p)));
+		wr(DE_PIPE_IIR(p), PIPE_VBLANK | (fUma ? intelxeuma::faults : PIPE_FIFO_UNDERRUN));
+		wr(DE_PIPE_IER(p), rd(DE_PIPE_IER(p)) | PIPE_VBLANK | (fUma ? intelxeuma::faults : PIPE_FIFO_UNDERRUN));
+		wr(DE_PIPE_IMR(p), rd(DE_PIPE_IMR(p)) & ~(PIPE_VBLANK | (fUma ? intelxeuma::faults : PIPE_FIFO_UNDERRUN)));
 		uint32_t tc = 0;
 		if (fUma) {
 			if (!fSdeSaved) {
@@ -3197,8 +3382,8 @@ bool IntelXeFramebuffer::irqRegister(bool on)
 	}
 	fIrqOn = false;
 	wr(GEN11_DISPLAY_INT_CTL, 0);
-	wr(DE_PIPE_IMR(p), rd(DE_PIPE_IMR(p)) | PIPE_FIFO_UNDERRUN);   // as the firmware left it: vblank unmasked, nothing enabled
-	wr(DE_PIPE_IER(p), rd(DE_PIPE_IER(p)) & ~(PIPE_VBLANK | PIPE_FIFO_UNDERRUN));
+	wr(DE_PIPE_IMR(p), rd(DE_PIPE_IMR(p)) | (fUma ? intelxeuma::faults : PIPE_FIFO_UNDERRUN));   // as the firmware left it: vblank unmasked, nothing enabled
+	wr(DE_PIPE_IER(p), rd(DE_PIPE_IER(p)) & ~(PIPE_VBLANK | (fUma ? intelxeuma::faults : PIPE_FIFO_UNDERRUN)));
 	if (fUma && fSdeSaved) {
 		wr(SDEIER, fSdeIerBoot);
 		wr(SDEIMR, fSdeImrBoot);
@@ -4138,7 +4323,13 @@ void IntelXeFramebuffer::rewritePtes()
 	if (!fUma && fCurReady) for (uint32_t off = 0; off < kCurBytes; off += 0x1000) pteW(kCurGgtt + off, (fCurDpa + off) | fPteFlags);
 	if (!fUma && fHomeBo) for (uint32_t off = 0; off < kHomeMax; off += 0x1000) pteW(kHomeGgtt + off, (fHomeDpa + off) | fPteFlags);
 	(void)pte(fSurf);
-	if (fUma && !systemMap()) FBLOG("eDP: resume GGTT invalidate failed");
+	if (fUma) {
+		if (!systemMap()) {
+			fTile4Faulted = true;
+			setProperty("IntelXeFBTile4Scanout", kOSBooleanFalse);
+			FBLOG("eDP: resume GGTT invalidate failed");
+		}
+	}
 }
 
 // IntelXe.kext's power events: 1 will suspend (called before its own suspend, display still powered), 2 resumed (its
@@ -4216,6 +4407,11 @@ void IntelXeFramebuffer::resumeDisplay()
 	// already goes through the right colour path. The pipe's colour state follows the modeset (pipeColorCommit below):
 	// Linux loads LUTs only with the pipe's clocks running (intel_color_modeset in hsw_crtc_enable).
 	dispLock();
+	if (fUma) {
+		fChicken = rd(0x7026c + (uint32_t)fPipe * 4096);
+		fLayoutKnown = false;
+		homeLocked();
+	}
 	planeNoarm(fPipe);
 	dispUnlock();
 	int r = fUma ? 0 : linkAction(IntelXeLink::kRestore);
@@ -4503,6 +4699,11 @@ bool IntelXeFramebuffer::adoptFirmwareMode(IOPhysicalAddress barBase, IOPhysical
 		fLinkMBoot = lm; fLinkNBoot = ln; fLinetimeBoot = rd(WM_LINETIME(p));
 		fPclkCur = fPclk;
 		fPipe = p;
+		if (fUma) {
+			fChicken = rd(0x7026c + (uint32_t)p * 4096);
+			fBootDdb = rd(PLANE_BUF_CFG1(p));
+			for (unsigned i = 0; i < 9; ++i) fLinearWm.reg[i] = rd(umaWmAddress(i));
+		}
 		char how[48];
 		if (ns) snprintf(how, sizeof how, "%u vblanks in %llu ms", frames, (unsigned long long)(ns / 1000000));
 		else strlcpy(how, "the link's pixel clock", sizeof how);
@@ -4696,7 +4897,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	// NMXAGDC offers the pipe gamma to IOPresentment only when this is published (debug.nmxagdc_gamma=1 as well)
 	if (fGammaAllowed) setProperty("IntelXeFBPipeGammaSize", (unsigned long long)kGammaSize, 32);
 	setProperty("IntelXeFBVram", fDpa, 64);
-	if (fUma) setProperty("IntelXeFBTile4Scanout", kOSBooleanTrue);
+	if (fUma) setProperty("IntelXeFBTile4Scanout", tileReady() ? kOSBooleanTrue : kOSBooleanFalse);
 	setProperty("IntelXeFBScanoutVersion", 4ull, 32);   // NMXScanout 2 (adaptive-sync window), 3 (DPA runs), 4 (vblank phase)
 	publishFlipWait();
 	if (IODeviceMemory *sm = IODeviceMemory::withRange(fSurfPhys, (IOPhysicalLength)fRowBytes * fHeight)) {
@@ -4733,6 +4934,10 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	registerPowerDriver(this, kPowerStates, 3);
 	changePowerStateTo(1);   // IONDRV: not below doze until the power domain goes (system sleep)
 	gThumbFB = this; sysctl_register_oid(&sysctl__debug_intelxefb_thumb); sysctl_register_oid(&sysctl__debug_intelxefb_peek);
+	if (fUma) {
+		sysctl_register_oid(&sysctl__debug_intelxefb_tile4);
+		sysctl_register_oid(&sysctl__debug_intelxefb_tile4_stats);
+	}
 	sysctl_register_oid(&sysctl__debug_intelxefb_mode);
 	sysctl_register_oid(&sysctl__debug_intelxefb_cropxy); sysctl_register_oid(&sysctl__debug_intelxefb_crop);
 	sysctl_register_oid(&sysctl__debug_intelxefb_link); sysctl_register_oid(&sysctl__debug_intelxefb_linklog);
@@ -4837,6 +5042,10 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	}
 	if (gThumbFB == this) {
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_thumb); sysctl_unregister_oid(&sysctl__debug_intelxefb_peek);
+		if (fUma) {
+			sysctl_unregister_oid(&sysctl__debug_intelxefb_tile4_stats);
+			sysctl_unregister_oid(&sysctl__debug_intelxefb_tile4);
+		}
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_mode);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_cropxy); sysctl_unregister_oid(&sysctl__debug_intelxefb_crop);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_link); sysctl_unregister_oid(&sysctl__debug_intelxefb_linklog);

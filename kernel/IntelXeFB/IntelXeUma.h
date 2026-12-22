@@ -36,6 +36,119 @@ inline uint64_t displayPte(bool system, uint64_t pa, uint64_t firmwareFlags) {
 	return system ? (pa | 1 | (3ull << 52)) : pa | firmwareFlags;
 }
 
+inline bool usesDpt(bool uma, bool tiled, uint32_t chicken) {
+	return uma && tiled && !(chicken & (1u << 19));
+}
+inline uint32_t dptPages(uint32_t pages) { return (pages + 511) / 512; }
+inline uint32_t dptSurf(uint32_t base, uint32_t offset) { return base + (offset >> 9); }
+
+// Linux v6.16 xe_fb_pin.c, xe_pat.c: MTL CACHE_NONE (pixels) is PAT2,
+// CACHE_WB (GGTT mapping of the page table) is PAT3.
+template<class Run>
+inline bool fillDpt(uint64_t *table, uint32_t pages, const Run *runs, uint32_t count, uint64_t base) {
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < (count ? count : 1) && n < pages; ++i) {
+		const uint64_t pa = count ? runs[i].dpa : base;
+		const uint64_t len = count ? runs[i].len : pages * 4096ull;
+		if (!dmaRange(pa, len)) return false;
+		for (uint64_t j = 0; j < len && n < pages; j += 4096)
+			table[n++] = (pa + j) | 1 | (2ull << 52);
+	}
+	if (!pages || n != pages) return false;
+	while (n < dptPages(pages) * 512) table[n++] = 0;
+	return true;
+}
+
+struct Watermarks { uint32_t reg[9]; }; // WM0..5, SAGV, SAGV_TRANS, TRANS
+inline uint32_t planeBlocks(uint32_t cfg) {
+	const uint32_t last = (cfg >> 16) & 4095, first = cfg & 4095;
+	return last >= first ? last - first + 1 : 0;
+}
+// Fixed GOP timing: retain firmware latency coverage. skl_watermark.c
+// Gen11+ requires another complete tile group in the DDB allocation.
+inline bool computeTile4Wm(const Watermarks &linear, uint32_t width, uint32_t pitch,
+                           uint32_t ht, uint32_t clockKhz, uint32_t available, Watermarks &out) {
+	if (!width || !ht || !clockKhz || width * 4ull > pitch || (pitch & 127) || !(linear.reg[0] >> 31)) return false;
+	const uint64_t tile = (width * 4ull * 4 + 511) / 512 + 1;
+	Watermarks next = linear;
+	for (unsigned i = 0; i < 9; ++i) {
+		const uint32_t v = linear.reg[i];
+		if (!(v >> 31)) continue;
+		uint32_t lines = (v >> 14) & 8191;
+		if (lines < 4) lines = 4;
+		uint64_t blocks = (lines * tile + 3) / 4 + 1;
+		if (blocks < (v & 4095)) blocks = v & 4095;
+		if (i >= 7) {
+			const uint32_t base = next.reg[i == 7 ? 6 : 0] & 4095;
+			if (!base) return false;
+			const uint64_t trans = (base - 1 > 2 * tile ? base - 1 : 2 * tile) + 4 + 10 + 1;
+			if (blocks < trans) blocks = trans;
+		}
+		const uint64_t minDdb = ((lines + 3) / 4 + 1) * tile;
+		const uint64_t reqDdb = (minDdb > blocks ? minDdb : blocks) + 1;
+		if (blocks >= available || blocks > 4095 || reqDdb > available) return false;
+		next.reg[i] = (v & ~((8191u << 14) | 4095u)) | (lines << 14) | (uint32_t)blocks;
+	}
+	out = next;
+	return true;
+}
+constexpr uint32_t planeFault = 1u << 7, atsFault = 1u << 18, fifo = 1u << 31;
+constexpr uint32_t hardFaults = planeFault | atsFault;
+constexpr uint32_t faults = hardFaults | fifo;
+
+// Per-frame Tile4 fault state machine:
+// - Hard faults (Plane 1 / MTL ATS) latch immediately and cannot be cleared by a layout switch.
+// - FIFO underruns aggregate at most once per hardware frame; advancing to a new frame only
+//   clears the consecutive streak if the previous frame completed without any FIFO underrun.
+struct FaultTracker {
+	uint32_t streak = 0;
+	uint32_t frame = 0;
+	bool frameValid = false;
+	bool frameFifo = false;
+	uint32_t hardLatched = 0;
+	bool tripped = false;
+
+	void resetFifo() {
+		streak = 0;
+		frameValid = false;
+		frameFifo = false;
+	}
+	bool latchHard(bool tiled, uint32_t status) {
+		const uint32_t hard = status & hardFaults;
+		if (tiled && hard) {
+			hardLatched |= hard;
+			tripped = true;
+			return true;
+		}
+		return false;
+	}
+	bool observe(bool tiled, uint32_t status, uint32_t curFrame, uint32_t latchedHard = 0) {
+		if (latchedHard & hardFaults) {
+			hardLatched |= (latchedHard & hardFaults);
+			tripped = true;
+		}
+		if (latchHard(tiled, status)) return true;
+		if (!tiled) {
+			resetFifo();
+			return tripped;
+		}
+		if (!frameValid) {
+			frame = curFrame;
+			frameValid = true;
+			frameFifo = false;
+		} else if (curFrame != frame) {
+			if (!frameFifo) streak = 0;
+			frame = curFrame;
+			frameFifo = false;
+		}
+		if ((status & fifo) && !frameFifo) {
+			frameFifo = true;
+			if (++streak >= 3) tripped = true;
+		}
+		return tripped;
+	}
+};
+
 // Uncompressed XRGB8888. Tile4 uses 128-byte by 32-row tiles.
 // Layout must be supplied by the producer, never inferred from pitch.
 inline bool fits(bool tile4, uint32_t w, uint32_t h, uint32_t pitch, uint64_t size) {
