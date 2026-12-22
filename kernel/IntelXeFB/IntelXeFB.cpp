@@ -964,16 +964,19 @@ private:
 	void homeBigFree();
 	void publishScalerInfo();
 	// Change tiling and stride together before the surface write arms the update.
+	bool fLayoutKnown = false, fLayoutTile4 = false; // protected by dispLock
 	void planeLayout(bool tile4) {
 		if (!fUma) return;
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
 		uint32_t next = intelxeuma::control(ctl, tile4);
-		if (next == ctl) return;
-		wr(PLANE_STRIDE(fPipe), intelxeuma::stride(fModeRB, tile4));
-		wr(PLANE_CTL(fPipe), next);
+		const uint32_t stride = intelxeuma::stride(fModeRB, tile4);
+		if (rd(PLANE_STRIDE(fPipe)) != stride) wr(PLANE_STRIDE(fPipe), stride);
+		if (next != ctl) wr(PLANE_CTL(fPipe), next);
+		fLayoutKnown = true;
+		fLayoutTile4 = tile4;
 	}
 	void homeLocked() {
-		if (fPipe < 0 || surfArmed() == homeGgtt()) return;
+		if (fPipe < 0 || (surfArmed() == homeGgtt() && (!fUma || (fLayoutKnown && !fLayoutTile4)))) return;
 		planeLayout(false);
 		wr(PLANE_SURF(fPipe), homeGgtt() | (rd(PLANE_SURF(fPipe)) & 0xFFFu));
 		push(3);
@@ -1033,7 +1036,8 @@ private:
 		if (!off && fDpmsDown) { dpmsWake(); return; }
 		dispLock();
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
-		wr(PLANE_CTL(fPipe), off ? ctl & ~kEnable : ctl | kEnable);
+		if (fUma) fLayoutKnown = false;
+		wr(PLANE_CTL(fPipe), (off ? ctl & ~kEnable : ctl | kEnable) & (fUma ? ~(1u << 9) : ~0u));
 		wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
 		push(5);
 		fBlanked = off;
@@ -1115,6 +1119,7 @@ private:
 		bzero((void *)hm->getVirtualAddress(), (size_t)rb * h);
 		__asm__ __volatile__("sfence" ::: "memory");
 		l2Flush();
+		if (fUma) fLayoutKnown = false;
 		wr(PLANE_STRIDE(p), rb / 64);
 		wr(PLANE_POS(p), 0);
 		wr(PLANE_SIZE(p), (h - 1) << 16 | (w - 1));
@@ -2233,6 +2238,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		const uint32_t g = kSlotGgtt + (uint32_t)i * kSlotSpan;
 		const uint64_t size = (r->size + 0xFFF) & ~0xFFFull;
 		Slot &sl = fSlot[i];
+		if (fUma) fLayoutKnown = false;
 		sl.used = true; sl.tile4 = tile4; sl.gen = ++fSlotGen; sl.dpa = runs ? copy[0].dpa : r->dpa; sl.size = size; sl.w = r->width; sl.h = r->height; sl.pitch = r->pitch;
 		sl.runs = copy; sl.nRuns = runs ? r->nRuns : 0;
 		if (sl.nRuns == 1) { IOFree(sl.runs, sizeof(NMXDpaRun)); sl.runs = nullptr; sl.nRuns = 0; }   // one run: contiguous
@@ -2295,7 +2301,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 			target = r->ggtt; tile4 = fSlot[i].tile4;
 		}
 		if (pendOn(0)) { dispUnlock(); return kIOReturnBusy; }   // NMXAccel keeps one flip in flight
-		if (r->op == 3 && surfArmed() == homeGgtt() && surfLive() == homeGgtt()) { dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
+		if (r->op == 3 && (!fUma || (fLayoutKnown && !fLayoutTile4)) && surfArmed() == homeGgtt() && surfLive() == homeGgtt()) { dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
 		// Adaptive-Sync window (debug.intelxefb_vrr_window, IntelXeFBVrrWindow.h). In a Variable mode it stays the mode's
 		// [vmin, vmax] by default, as Linux never rewrites FLIPLINE/VMAX on a running VRR timing generator and ends every
 		// frame at the first decision line past vmin after the push; CoreDisplay's per-transaction window (vmin + minExt
@@ -2316,7 +2322,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		}
 		// where the frame stands before the arm: the push below may end it at once, after which FRMTMSTMP is the new one
 		const uint32_t now0 = usNow(), since0 = now0 - rd(FRMTMSTMP(fPipe));
-		planeLayout(tile4);
+		if (fUma && (r->op == 3 || !fLayoutKnown || fLayoutTile4 != tile4)) planeLayout(tile4);
 		wr(PLANE_SURF(fPipe), target | (rd(PLANE_SURF(fPipe)) & 0xFFFu));
 		// VRR: push right behind the arm, so the frame ends at the next decision line (at once when the panel is already
 		// waiting past its minimum frame length) and the flip latches there, then wake the timer just after it
@@ -4690,6 +4696,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	// NMXAGDC offers the pipe gamma to IOPresentment only when this is published (debug.nmxagdc_gamma=1 as well)
 	if (fGammaAllowed) setProperty("IntelXeFBPipeGammaSize", (unsigned long long)kGammaSize, 32);
 	setProperty("IntelXeFBVram", fDpa, 64);
+	if (fUma) setProperty("IntelXeFBTile4Scanout", kOSBooleanTrue);
 	setProperty("IntelXeFBScanoutVersion", 4ull, 32);   // NMXScanout 2 (adaptive-sync window), 3 (DPA runs), 4 (vblank phase)
 	publishFlipWait();
 	if (IODeviceMemory *sm = IODeviceMemory::withRange(fSurfPhys, (IOPhysicalLength)fRowBytes * fHeight)) {

@@ -522,7 +522,45 @@ static void adaptTests() {
 	}
 }
 
+static void mtlPolicy() {
+	auto c = acfg(1);
+	c.mtl = true; c.misses = 2; c.holdNs = 500 * ms; c.holdMaxNs = 2000 * ms;
+	XeSlpcBoost s = {};
+	auto &d = s.disp;
+	auto &a = d.a;
+	auto miss = [&](uint64_t t) { return xeDispAdaptMiss(d, t * ms, c, kXeDispGateOk); };
+	CHECK(miss(1) == kXeDispStreak && !a.mhz, "MTL single");
+	XeDispEvents events = {};
+	uint64_t out[32];
+	for (unsigned i = 1; i <= 33; ++i) events.push([&] { return i * 300 * ms; });
+	CHECK(events.drain(out) == 32 && events.dropped == 1, "bounded queue");
+	for (unsigned i = 0; i < 32; ++i) {
+		CHECK(out[i] == (i + 1) * 300 * ms, "arrival time");
+		CHECK(miss(out[i] / ms) == kXeDispStreak, "delayed dispatch must not compress");
+	}
+	a.holdUntilNs = 10100 * ms;
+	CHECK(miss(9650) == kXeDispHeldOff && miss(9650) == kXeDispHeldOff && miss(9680) == kXeDispHeldOff, "distinct misses");
+	CHECK(miss(9700) == kXeDispGranted && a.burstEscapes == 1, "burst escape");
+	for (unsigned i = 0; i < 6; ++i) {
+		a.mhz = 2000; a.base = i ? 20 : 1; a.epochMisses = 30; a.epochAcc = c.evalNs;
+		a.measured = true;
+		const auto t = (11000 + i * 3000) * ms;
+		CHECK(xeDispAdaptJudge(a, t) == kXeDispJudgeEnded, "full failed epoch");
+		CHECK(a.holdUntilNs - t <= c.holdMaxNs, "bounded hold");
+		CHECK(i < 2 ? !a.holdFails : a.holdFails > 0, "strong consecutive evidence");
+	}
+	CHECK(a.holdUntilNs == 28000 * ms, "steady video still backs off");
+	for (int mode = 0; mode < 4; ++mode) {
+		a.holdFails = 5; a.holdUntilNs = 40000 * ms;
+		if (!mode) xeDispForgetMtl(a);
+		else if (mode == 1) xeBoostSleep(s, 30000 * ms);
+		else if (mode == 2) xeDispAdaptOff(d, 30000 * ms);
+		else xeDispSwitchOff(d, 30000 * ms);
+		CHECK(!a.holdFails && !a.holdUntilNs && !a.failedEpochs, "idle/sleep/reset/off");
+	}
+}
 int main() {
+	mtlPolicy();
 	const XeSlpcBounds def = {400, 2850, 0, 0};   // the B580: RPn 400, RP0 2850; slpc_min/max at their defaults
 	const uint64_t t = 7 * s;
 

@@ -1567,7 +1567,11 @@ void xeSlpcRangeRead(uint32_t *rpeMhz, uint32_t *minMhz, uint32_t *maxMhz) {
 }
 
 // System sleep (xeSuspend, gDevLock): the leases end (slpc_boost's and the display's).
+static XeDispEvents gDispEvents;
+static uint64_t gDispDiscardThrough;
+static bool dispMtl() { return gXePlat && !gXePlat->isDgfx && gXePlat->graphicsVerx100 / 10 == 127; }
 static void boostSleep() {
+	if (dispMtl()) gDispDiscardThrough = nowNs();
 	xeBoostSleep(gBoost, nowNs());
 	slpcPublish();
 }
@@ -1624,6 +1628,7 @@ static int dispClamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi :
 // (no RP0): the top as kXeDispCeiling, clamped when used.
 static XeDispAdaptCfg dispAdaptCfg(const XeSlpcBounds &b, uint32_t rpe) {
 	XeDispAdaptCfg c = {};
+	c.mtl = dispMtl();
 	const uint32_t want = gDispBoostMhz > 0 ? (uint32_t)gDispBoostMhz : kXeDispCeiling;
 	if (!b.rp0) {
 		c.steps[0] = want;
@@ -1651,17 +1656,30 @@ static XeDispAdaptCfg dispAdaptCfg(const XeSlpcBounds &b, uint32_t rpe) {
 }
 
 static void dispRun(thread_call_param_t, thread_call_param_t) {
-	const uint32_t n = __atomic_exchange_n(&gDispPending, 0u, __ATOMIC_ACQ_REL);
-	const uint32_t idle = __atomic_exchange_n(&gDispIdlePending, 0u, __ATOMIC_ACQ_REL);
-	if ((!n && !idle) || !gDevLock) return;
+	if (!gDevLock) return;
 	IOLockLock(gDevLock);
+	const bool mtl = dispMtl();
+	uint64_t timestamps[32];
+	const uint32_t n = mtl ? gDispEvents.drain(timestamps) : __atomic_exchange_n(&gDispPending, 0u, __ATOMIC_ACQ_REL);
+	const uint32_t idle = __atomic_exchange_n(&gDispIdlePending, 0u, __ATOMIC_ACQ_REL);
+	if (!n && !idle) { IOLockUnlock(gDevLock); return; }
 	const uint64_t now = nowNs();
-	xeBoostExpire(gBoost, now);
+	if (!mtl) xeBoostExpire(gBoost, now);
 	const XeDispGate g = dispGate();
 	const int ms = gDispBoostMs < 10 ? 10 : gDispBoostMs > 200 ? 200 : gDispBoostMs;
 	const int misses = gDispBoostMisses > 8 ? 8 : gDispBoostMisses;   // 0: the miss trigger is off
 	const uint32_t mhz = gDispBoostMhz > 0 ? (uint32_t)gDispBoostMhz : 0;
-	if (misses > 0 && gDispBoostAdapt) {   // dispadapt
+	if (mtl) {
+		const XeDispAdaptCfg c = dispAdaptCfg(slpcBounds(), gSlpcRpe);
+		for (uint32_t i = 0; i < n && misses > 0; ++i) {
+			const uint64_t at = timestamps[i];
+			if (at <= gDispDiscardThrough) continue;
+			xeBoostExpire(gBoost, at);
+			if (gDispBoostAdapt) xeDispAdaptMiss(gBoost.disp, at, c, g);
+			else xeDispMiss(gBoost.disp, at, (uint64_t)ms * 1000000ull, (uint32_t)misses, mhz, g);
+		}
+		xeBoostExpire(gBoost, now);
+	} else if (misses > 0 && gDispBoostAdapt) {   // dispadapt
 		const XeDispAdaptCfg c = dispAdaptCfg(slpcBounds(), gSlpcRpe);
 		for (uint32_t i = 0; i < n; i++) xeDispAdaptMiss(gBoost.disp, now, c, g);
 	} else if (misses > 0) {
@@ -1669,6 +1687,7 @@ static void dispRun(thread_call_param_t, thread_call_param_t) {
 	}
 	if (misses <= 0 || !gDispBoostAdapt) xeDispAdaptOff(gBoost.disp, now);   // switched off since: its lease ends
 	if (idle) {   // idle exit: a lease at once, as one miss with a streak of one
+		if (mtl) xeDispForgetMtl(gBoost.disp.a);
 		const int ims = gDispBoostIdleMs < 10 ? 10 : gDispBoostIdleMs > 1000 ? 1000 : gDispBoostIdleMs;
 		xeDispMiss(gBoost.disp, now, (uint64_t)ims * 1000000ull, 1, mhz, g);
 	}
@@ -1679,7 +1698,8 @@ static void dispRun(thread_call_param_t, thread_call_param_t) {
 
 // "intelxeDispBoost" (any thread, never blocks): one frame missed its vblank on the GPU.
 void xeDispBoostMiss() {
-	__atomic_add_fetch(&gDispPending, 1u, __ATOMIC_ACQ_REL);
+	if (dispMtl()) gDispEvents.push(nowNs);
+	else __atomic_add_fetch(&gDispPending, 1u, __ATOMIC_ACQ_REL);
 	if (gDispCall) thread_call_enter(gDispCall);
 }
 
@@ -1702,6 +1722,7 @@ int xeDispBoostSet(int on) {
 	if (!on) {
 		const uint64_t now = nowNs();
 		xeBoostExpire(gBoost, now);
+		if (dispMtl()) gDispDiscardThrough = now;
 		xeDispSwitchOff(gBoost.disp, now);
 		boostSync(now);
 	}
@@ -1735,13 +1756,14 @@ int xeDispBoostStats(char *out, size_t len) {
 	const uint64_t left = xeDispActive(d, now) ? (d.untilNs - now + 999999) / 1000000 : 0;
 	const int n = snprintf(out, len, "disp_boost %d lease_ms %d misses_needed %d floor_mhz %u active %d left_ms %llu misses %llu "
 		"grants %llu renewals %llu streak %llu ratelimited %llu off %llu manual %llu powersave %llu notready %llu "
-		"expiries %llu sleepends %llu switchoffs %llu boosted_ms %llu idle_ms %d idle_calls %llu ", gDispBoost, gDispBoostMs, gDispBoostMisses, floor,
+		"expiries %llu sleepends %llu switchoffs %llu boosted_ms %llu idle_ms %d idle_calls %llu burst_escapes %llu miss_drops %llu ", gDispBoost, gDispBoostMs, gDispBoostMisses, floor,
 		xeDispActive(d, now) ? 1 : 0, (unsigned long long)left, (unsigned long long)d.misses, (unsigned long long)d.grants,
 		(unsigned long long)d.renewals, (unsigned long long)d.streakMisses, (unsigned long long)d.rateLimited,
 		(unsigned long long)d.off, (unsigned long long)d.manual, (unsigned long long)d.powerSaving, (unsigned long long)d.notReady,
 		(unsigned long long)d.expiries, (unsigned long long)d.sleepEnds, (unsigned long long)d.knobEnds,
 		(unsigned long long)(xeDispBoostedNs(d, now) / 1000000), gDispBoostIdleMs,
-		(unsigned long long)__atomic_load_n(&gDispIdleCalls, __ATOMIC_RELAXED));
+		(unsigned long long)__atomic_load_n(&gDispIdleCalls, __ATOMIC_RELAXED), (unsigned long long)d.a.burstEscapes,
+		(unsigned long long)__atomic_load_n(&gDispEvents.dropped, __ATOMIC_RELAXED));
 	if (n < 0 || (size_t)n >= len) return n;
 	const int m = dispAdaptStats(out + n, len - (size_t)n, x, now);   // the same line: the adaptive trigger's pairs
 	return m < 0 ? n : n + m;
@@ -5851,6 +5873,10 @@ static void xeGtReset(const char *why) {
 	if (gDsQ) dsExit(gDsQ, &gStats.dsOtherExits);
 	IOLockUnlock(gSchedLock);
 	IOLockLock(gDevLock);
+	if (dispMtl()) {
+		gDispDiscardThrough = nowNs();
+		xeDispAdaptOff(gBoost.disp, gDispDiscardThrough);
+	}
 	const int err = gDev->gtReset();
 	IOLockUnlock(gDevLock);
 	IOLockLock(gSchedLock);
@@ -11608,7 +11634,26 @@ int xeSurfCopy(IntelXeSurfCopy *q) {
 // was dropped: NMXAccel pages them off when the CPU locks them or a frame is copied instead of flipped. The caller has
 // waited for the composite's GPU work (its mark).
 int xeCopyPinToPages(IntelXePinCopy *q) {
-	if (!q || q->version != INTELXE_SV_KABI_VERSION) return EINVAL;
+	if (!q) return EINVAL;
+	if (q->version == INTELXE_PIN_COPY_QUERY || q->version == INTELXE_PIN_COPY_V2) {
+		q->usec = 0;
+		if (!gXePlat || gXePlat->isDgfx || !svAvailable() || gResetting || gSuspended || gWedged)
+			return q->err = ENXIO;
+		if (q->version == INTELXE_PIN_COPY_QUERY) return q->err = 0;
+		const auto &v = *reinterpret_cast<const IntelXePinCopyV2 *>(q);
+		auto *bo = static_cast<XeBo *>(q->pin);
+		auto *md = static_cast<IOMemoryDescriptor *>(q->md);
+		const SvLayout layout = {v.modifier, v.pitch, v.cpp, v.width, v.height, v.linearPitch};
+		if (!bo || !bo->sys || bo->user || !md || v.cpp != 4 ||
+		    !XeBcs::valid(layout, bo->size, md->getLength(), q->len)) return q->err = EINVAL;
+		// Reserve the SID before draining writers. umaBlit owns independent refs until TLB retirement.
+		boGet(bo);
+		q->err = svCopyBo(bo, v.sid, md, q->len, true, q->timeoutMs, &q->usec, &layout);
+		boPut(bo);
+		if (q->err) gSVSt.copyFail++; else { gSVSt.pinPageoffs++; gSVSt.copyUs += q->usec; }
+		return q->err;
+	}
+	if (q->version != INTELXE_SV_KABI_VERSION) return EINVAL;
 	auto *bo = static_cast<XeBo *>(q->pin);
 	auto *md = static_cast<IOMemoryDescriptor *>(q->md);
 	uint64_t us = 0;

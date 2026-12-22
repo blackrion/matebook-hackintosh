@@ -92,3 +92,12 @@ struct IntelXePinCopy {
 	uint32_t pad;
 	uint64_t usec;      /* out */
 };
+
+/* Probe with version QUERY, err initially nonzero. Old providers ignore it. */
+#define INTELXE_PIN_COPY_QUERY 0x58504351u
+#define INTELXE_PIN_COPY_V2 2u
+struct IntelXePinCopyV2 {
+	IntelXePinCopy base;
+	uint64_t modifier;
+	uint32_t pitch, cpp, width, height, linearPitch, sid;
+};

@@ -1182,6 +1182,11 @@ bool IntelXe::start(IOService *provider) {
 		return false;
 	}
 	gXePlat = plat;
+	if (!plat->isDgfx && plat->graphicsVerx100 / 10 == 127) {
+		gDispBoostMisses = 2;
+		gDispBoostHoldMs = 500;
+		gDispBoostHoldMaxMs = 2000;
+	}
 	gHasClflushopt = cpuHasClflushopt();
 	if (plat->graphicsVerx100 < 2000) gGpgpuPreempt = 0;   // no Xe2 FFSC_PERCTX_PREEMPT_CTRL
 	gXePlatId = id;

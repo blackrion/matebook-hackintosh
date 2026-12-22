@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "xe_bcs_gen125.h"
+#include "uapi/intelxe_surfvram_kabi.h"
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #x); std::abort(); } } while (0)
@@ -264,6 +266,16 @@ static void transitions() {
 	Readback read{};
 	CHECK(read.begin() && !read.begin() && !read.finish(4,5));
 	CHECK(read.begin() && read.finish(5,5));
+	ScanReadbackGuard guard{};
+	CHECK(guard.admitWrite(7));
+	CHECK(guard.acquire(7) && guard.busy(7));
+	CHECK(guard.admitWrite(8));  // unrelated SID still proceeds without tainting SID 7
+	CHECK(guard.release(7) && !guard.busy(7));
+	CHECK(guard.acquire(7) && !guard.admitWrite(7)); // overlapping write blocked and taints readback
+	CHECK(!guard.release(7) && !guard.busy(7));
+	CHECK(guard.acquire(7));
+	guard.taint(0); // reset/cancel taints active readbacks
+	CHECK(!guard.release(7) && guard.admitWrite(7));
 	CHECK(!mayPublish(true, false, false) && !mayPublish(true, false, true));
 	CHECK(mayPublish(true, true, false) && mayPublish(false, false, true));
 	OrphanInvalid invalid{};
@@ -306,7 +318,28 @@ static void transitions() {
 	CHECK(home(0) && !home(-1) && !home(60));
 }
 
+static void pinCopyV2() {
+	static_assert(INTELXE_SV_KABI_VERSION == 1 && sizeof(IntelXePinCopy) == 48, "pin v1 ABI");
+	static_assert(offsetof(IntelXePinCopyV2, base) == 0 && sizeof(IntelXePinCopyV2) == 80, "pin v2 ABI");
+	IntelXePinCopyV2 v = {};
+	v.base.version = INTELXE_PIN_COPY_V2;
+	v.modifier = tile4; v.cpp = 4; v.width = 65; v.height = 33;
+	v.pitch = 384; v.linearPitch = 320; v.base.len = 320 * 33;
+	Layout l = {v.modifier, v.pitch, v.cpp, v.width, v.height, v.linearPitch};
+	const auto bytes = pages(v.base.len);
+	CHECK(valid(l, 384 * 64, bytes, v.base.len));
+	CHECK(!valid(l, 384 * 64 - 1, bytes, v.base.len));
+	CHECK(!valid(l, 384 * 64, bytes - 1, v.base.len));
+	CHECK(!valid(l, 384 * 64, bytes, v.base.len - 1));
+	uint32_t dw[22];
+	CHECK(encode(dw, 1270, 9, l, true, false, 4096, 8192) == 22);
+	CHECK((dw[1] & 0x3ffff) == 319 && (dw[8] & 0x3ffff) == 95);
+	CHECK((dw[6] & dw[11] & 0x80000000u) != 0);
+	l.modifier = ~0ull;
+	CHECK(!valid(l, 384 * 64, bytes, v.base.len));
+}
 int main() {
+	pinCopyV2();
 	transitions();
 	faults();
 	Layout limit = {tile4, 1u << 20, 8, 16384, 16384, 1u << 18};

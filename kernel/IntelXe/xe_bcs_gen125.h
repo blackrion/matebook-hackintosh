@@ -16,6 +16,46 @@ struct Readback {
 	bool begin() { if (reading) return false; reading = true; return true; }
 	bool finish(uint64_t start, uint64_t current) { reading = false; return start == current; }
 };
+// Serializes independent scanout BCS page-off against new writer pending marks per SID.
+struct ScanReadbackGuard {
+	struct Slot { unsigned sid; uint32_t active; bool tainted; };
+	Slot slots[8];
+	bool busy(unsigned sid) const {
+		if (!sid) return false;
+		for (const auto &s : slots) if (s.sid == sid && s.active) return true;
+		return false;
+	}
+	bool acquire(unsigned sid) {
+		if (!sid) return false;
+		unsigned freeIdx = 8;
+		for (unsigned i = 0; i < 8; i++) {
+			if (slots[i].sid == sid && slots[i].active) {
+				slots[i].active++;
+				return true;
+			}
+			if (!slots[i].active && freeIdx == 8) freeIdx = i;
+		}
+		if (freeIdx == 8) return false;
+		slots[freeIdx] = { sid, 1, false };
+		return true;
+	}
+	bool release(unsigned sid) {
+		for (auto &s : slots) if (s.sid == sid && s.active) {
+			const bool clean = !s.tainted;
+			if (--s.active == 0) s = {};
+			return clean;
+		}
+		return false;
+	}
+	bool admitWrite(unsigned sid) {
+		if (!sid) return false;
+		for (auto &s : slots) if (s.sid == sid && s.active) { s.tainted = true; return false; }
+		return true;
+	}
+	void taint(unsigned sid) {
+		for (auto &s : slots) if (s.active && (!sid || s.sid == sid)) s.tainted = true;
+	}
+};
 inline bool expired(uint64_t now, uint64_t deadline) { return deadline && now >= deadline; }
 struct RecoveryBudget {
 	unsigned left, last;

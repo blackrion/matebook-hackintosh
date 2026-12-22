@@ -45,7 +45,7 @@ inline bool fits(bool tile4, uint32_t w, uint32_t h, uint32_t pitch, uint64_t si
 	return rows <= size / pitch;
 }
 inline uint32_t control(uint32_t ctl, bool tile4) {
-	return (ctl & ~(7u << 10)) | (tile4 ? 5u << 10 : 0);
+	return (ctl & ~((7u << 10) | (1u << 9))) /* synchronous flips only */ | (tile4 ? 5u << 10 : 0);
 }
 inline uint32_t stride(uint32_t pitch, bool tile4) { return pitch / (tile4 ? 128 : 64); }
 
