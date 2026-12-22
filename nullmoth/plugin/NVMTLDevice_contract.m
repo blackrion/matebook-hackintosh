@@ -36,7 +36,6 @@ static void nvbt(const char *tag, int *count, int max);
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = sm;
     b->_ropt = a2 & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
-    b->_hostDealloc = a3 ? [a3 copy] : nil;
     // Managed on a discrete GPU means the GPU works on its own copy, synchronized by didModifyRange (CPU -> GPU) and
     // synchronizeResource (GPU -> CPU). Apple's OpenCL wraps every cl_mem this way; importing the pages zero-copy put
     // every kernel access across PCIe instead (a 5600x4200 byte-image rotate: 6.6 s per dispatch, Geekbench 6 OpenCL
@@ -50,15 +49,18 @@ static void nvbt(const char *tag, int *count, int max);
     if (mirror_min < 0) { const char *e = getenv("NVMTL_MANAGED_MIRROR_MIN"); mirror_min = (e && *e) ? atoll(e) : 0; }
     if (!nvmtl_vk_is_integrated() && sm == MTLStorageModeManaged && (long long)a1 >= mirror_min && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
+            b->_hostDealloc = a3 ? [a3 copy] : nil;
             [b didModifyRange:NSMakeRange(0, a1)];
             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }
             return b;
         }
         nvlog("newBufferWithBytesNoCopy: managed %lu bytes: VRAM refused - the GPU reads the caller's pages directly", (unsigned long)a1);
         b->_b = b->_shadow; memset(&b->_shadow, 0, sizeof b->_shadow);
+        b->_hostDealloc = a3 ? [a3 copy] : nil;
         return b;
     }
     if (nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+        b->_hostDealloc = a3 ? [a3 copy] : nil;
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
         return b;
     }
@@ -69,6 +71,7 @@ static void nvbt(const char *tag, int *count, int max);
     }
     memcpy(b->_b.map, a0, a1);
     b->_hostPtr = a0; b->_hostLen = (size_t)a1;
+    b->_hostDealloc = a3 ? [a3 copy] : nil;
     { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
                                           (unsigned long)a1, a0, nvmtl_vk_host_import_align()); }
     return b;

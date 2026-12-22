@@ -546,6 +546,8 @@ void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c);
    w*h RGBA8 words in dst by a compute pass outside a render pass; -1 when refused (nvmtl_y422_convert_check) */
 int nvmtl_vk_cmd_y422_convert(nvk_cmdbuf *c, nvk_buffer *src, size_t src_off, size_t pitch, nvk_buffer *dst, uint32_t w, uint32_t h, uint32_t mtl_format);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);
+int  nvmtl_vk_buffer_destroy_uncached(nvk_buffer *b);
+int  nvmtl_vk_impc_evict_range(const void *ptr, size_t size);
 void nvmtl_vk_image_destroy(nvk_image *i);
 int nvmtl_vk_defer_image_free(nvk_image *img, nvk_buffer *buf);   /* svfix2: free after the submissions made so far; 0 = not deferred */
 // Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory
@@ -581,6 +583,8 @@ int  nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len);
 int  nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out);
 int  nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out);
 int  nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align);
+/* Heap queries default to placed. Pass placed=0 for standalone allocations. */
+int nvmtl_vk_image_size_align_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align, int placed);
 int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
 int nvmtl_vk_copy_buffer_to_image_layer(nvk_queue *q, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer);

@@ -1009,12 +1009,30 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     // NVMTL_FETCH_OVERLAP: its address may be reused by a new buffer. Not when made aliasable (a live buffer may share the
     // memory and so the address) or in a placement heap / sparse (never marked)
     if (_b.buf && !_heap && !_aliased && !_sparse && nvmtl_fo_enabled()) nvmtl_fo_untaint_addr(nvmtl_vk_buffer_address(&_b));
-    nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    void *hptr = _hostPtr ?: (_shadow.imported ? _shadow.map : _b.map);
+    NSUInteger hlen = (NSUInteger)(_hostLen ?: (_shadow.imported ? _shadow.size : _b.size));
+    BOOL canDealloc = YES;
+    if (_hostDealloc && _b.imported) {
+        if (nvmtl_vk_buffer_destroy_uncached(&_b) != 0) canDealloc = NO;
+    } else {
+        nvmtl_vk_buffer_retire(&_b);
+    }
+    if (_shadow.buf) {
+        if (_hostDealloc && _shadow.imported) {
+            if (nvmtl_vk_buffer_destroy_uncached(&_shadow) != 0) canDealloc = NO;
+        } else {
+            nvmtl_vk_buffer_retire(&_shadow);
+        }
+    }
+    if (_hostDealloc && hptr && hlen && nvmtl_vk_impc_evict_range(hptr, hlen) != 0) canDealloc = NO;
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+                        if (canDealloc) d(hptr, hlen);
+                        else { static _Atomic unsigned said;
+                               if (!atomic_fetch_add_explicit(&said, 1, memory_order_relaxed))
+                                   nvlog("buffer dealloc: Vulkan backend unavailable while imported NoCopy pages remain bound - skipping host deallocator"); } } }
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self);
     { static int dbg = -1; if (dbg < 0) dbg = getenv("NVMTL_CONTENTS_TRACE") != NULL;

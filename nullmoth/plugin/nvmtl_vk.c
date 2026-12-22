@@ -131,6 +131,17 @@ static int g_atomic64_buffer, g_atomic64_shared;
 static int g_coop_matrix, g_float16, g_vulkan_memory_model, g_vulkan_memory_device_scope, g_storage16, g_uniform_storage16;
 static int g_bindless;
 static bool g_integrated, g_noncoherent_host;
+static bool g_placed_no_ccs;
+static PFN_vkGetPhysicalDeviceFormatProperties2 g_placed_format_props;
+
+static bool nvmtl_vk_placed_requested(void)
+{
+    const char *override = getenv("NVMTL_PLACED_NO_CCS");
+    if (override && !strcmp(override, "0")) return false;
+    if (override && !strcmp(override, "1")) return true;
+    return g_vendor == 0x8086 && g_integrated;
+}
+
 int nvmtl_vk_is_integrated(void) { return g_integrated; }
 static VkPhysicalDeviceMemoryProperties g_memp;
 static uint32_t g_qfam = UINT32_MAX;
@@ -967,7 +978,7 @@ static int nvmtl_vk_initialize(void)
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfam, 1, &prio };
 
-    static const char *kWant[20] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
+    static const char *kWant[] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
                                     "VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations",
                                     "VK_EXT_external_memory_host",
                                     "VK_EXT_image_drm_format_modifier",
@@ -975,16 +986,22 @@ static int nvmtl_vk_initialize(void)
                                     "VK_EXT_mutable_descriptor_type", "VK_KHR_cooperative_matrix", "VK_EXT_calibrated_timestamps", "VK_EXT_sample_locations", "VK_KHR_pipeline_executable_properties",
                                     "VK_EXT_provoking_vertex", "VK_KHR_vertex_attribute_divisor", "VK_AMD_buffer_marker",
                                     "VK_EXT_robustness2", "VK_KHR_robustness2",
-                                    "VK_KHR_device_address_commands" /* glcpu4 NVMTL_VB_ADDR: enabled only with that piece on */ };
-    const char *exts[24]; uint32_t next = 0; int have[20] = {0};
+                                    "VK_KHR_device_address_commands" /* glcpu4 NVMTL_VB_ADDR: enabled only with that piece on */,
+                                    VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME };
+    enum { want_count = sizeof kWant / sizeof kWant[0], host_copy = 20 };
+    const char *exts[want_count + 4]; uint32_t next = 0; int have[want_count] = {0};
     uint32_t na = 0;
     if (pvkEnumerateDeviceExtensionProperties &&
         pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, NULL) == VK_SUCCESS && na) {
         VkExtensionProperties *props = calloc(na, sizeof *props);
         if (props && pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, props) == VK_SUCCESS)
             for (uint32_t i = 0; i < na; i++)
-                for (int w = 0; w < 20; w++)
-                    if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) { have[w] = 1; exts[next++] = kWant[w]; }
+                for (int w = 0; w < want_count; w++)
+                    if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) {
+                        have[w] = 1;
+                        /* Append host copy only after gating, preserving extension order on discrete GPUs. */
+                        if (w != host_copy) exts[next++] = kWant[w];
+                    }
         free(props);
     }
     /* Single-sample rendering uses its fixed center; only MSAA needs this extension. */
@@ -1052,6 +1069,19 @@ static int nvmtl_vk_initialize(void)
     if (!want_dac) for (uint32_t k = 0; k < next; k++) if (exts[k] == kWant[19]) { exts[k] = exts[--next]; break; }
     nvlog("vk: glcpu4 VK_KHR_device_address_commands %s", want_dac ? "enabled (vertex buffers bound by address)" : have[19] ? "present, not enabled" : "ABSENT");
     nvlog("vk: null descriptors %s", g_null_desc ? "ON (robustness2 nullDescriptor: unbound slots read zero, no dummy resources)" : "off (dummy image/buffer in unbound slots)");
+    VkPhysicalDeviceHostImageCopyFeaturesEXT host = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT };
+    const bool requested = nvmtl_vk_placed_requested();
+    if (requested && have[host_copy] && pp.apiVersion >= VK_API_VERSION_1_3) {
+        PFN_vkGetPhysicalDeviceFeatures2 get = (PFN_vkGetPhysicalDeviceFeatures2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
+        VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &host };
+        if (get) get(g_pdev, &features);
+        g_placed_format_props = (PFN_vkGetPhysicalDeviceFormatProperties2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties2");
+    }
+    g_placed_no_ccs = host.hostImageCopy == VK_TRUE && g_placed_format_props;
+    if (g_placed_no_ccs) exts[next++] = kWant[host_copy];
+    nvlog("vk: placed color VK_EXT_host_image_copy %s", g_placed_no_ccs ? "enabled (ANV CCS off for supported formats)" :
+          !requested ? "disabled by policy" : "unavailable (requires Vulkan 1.3, extension, hostImageCopy and format query)");
+
     g_linmod = have[7];
     g_extfd = have[8];
     { const char *e = getenv("NVMTL_PSTAT"); g_pstat = have[13] && e && *e == '1'; }
@@ -1066,6 +1096,7 @@ static int nvmtl_vk_initialize(void)
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rqf,
                                                             VK_TRUE, VK_FALSE, VK_FALSE, VK_FALSE, VK_TRUE };
     VkPhysicalDeviceVulkan12Features v12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, g_rt ? (void *)&asf : NULL };
+    if (g_placed_no_ccs) { host.pNext = v12.pNext; v12.pNext = &host; }
     v12.bufferDeviceAddress = VK_TRUE;
     VkPhysicalDeviceVulkan11Features v11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12 };
     if (g_null_desc) { r2f = (VkPhysicalDeviceRobustness2FeaturesEXT){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, v12.pNext, VK_FALSE, VK_FALSE, VK_TRUE }; v12.pNext = &r2f; }
@@ -1947,6 +1978,60 @@ static void nvmtl_impc_free(nvk_buffer *b)
     if (b->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc; }
     memset(b, 0, sizeof *b);
 }
+static pthread_cond_t g_impc_cv = PTHREAD_COND_INITIALIZER;
+static unsigned g_impc_freeing;
+static void nvmtl_impc_free_batch(nvk_buffer *dead, unsigned nd)
+{
+    if (!nd) return;
+    for (unsigned i = 0; i < nd; i++) nvmtl_impc_free(&dead[i]);
+    pthread_mutex_lock(&g_impc_lock);
+    g_impc_freeing--;
+    pthread_cond_broadcast(&g_impc_cv);
+    pthread_mutex_unlock(&g_impc_lock);
+}
+static int nvmtl_impc_evict_range(const void *ptr, size_t size)
+{
+    if (!ptr || !size) return 0;
+    const size_t pg = (g_host_align && (g_host_align & (g_host_align - 1)) == 0) ? g_host_align : 4096u;
+    const uintptr_t mask = (uintptr_t)(pg - 1u);
+    const uintptr_t a0 = (uintptr_t)ptr & ~mask;
+    const uintptr_t a1_raw = (size > UINTPTR_MAX - (uintptr_t)ptr) ? UINTPTR_MAX : (uintptr_t)ptr + size;
+    const uintptr_t a1 = (a1_raw > UINTPTR_MAX - mask) ? UINTPTR_MAX : (a1_raw + mask) & ~mask;
+    for (;;) {
+        nvk_buffer dead[NVMTL_IMPC_N];
+        unsigned nd = 0;
+        int stuck = 0;
+        pthread_mutex_lock(&g_impc_lock);
+        for (unsigned i = 0; i < g_nimpc && nd < NVMTL_IMPC_N; ) {
+            const uintptr_t e0 = (uintptr_t)g_impc[i].ptr & ~mask;
+            const uintptr_t e1_raw = (g_impc[i].size > UINTPTR_MAX - (uintptr_t)g_impc[i].ptr)
+                ? UINTPTR_MAX : (uintptr_t)g_impc[i].ptr + g_impc[i].size;
+            const uintptr_t e1 = (e1_raw > UINTPTR_MAX - mask) ? UINTPTR_MAX : (e1_raw + mask) & ~mask;
+            if (e0 < a1 && a0 < e1) {
+                if (g_state != 1) { stuck = 1; i++; continue; }
+                dead[nd++] = g_impc[i].b;
+                g_impc_bytes -= g_impc[i].size;
+                g_impc[i] = g_impc[--g_nimpc];
+            } else {
+                i++;
+            }
+        }
+        if (nd) {
+            g_impc_freeing++;
+            pthread_mutex_unlock(&g_impc_lock);
+            nvmtl_impc_free_batch(dead, nd);
+            continue;
+        }
+        if (g_impc_freeing) {
+            pthread_cond_wait(&g_impc_cv, &g_impc_lock);
+            pthread_mutex_unlock(&g_impc_lock);
+            continue;
+        }
+        pthread_mutex_unlock(&g_impc_lock);
+        return stuck ? -1 : 0;
+    }
+}
+int nvmtl_vk_impc_evict_range(const void *ptr, size_t size) { return nvmtl_impc_evict_range(ptr, size); }
 // takes out the entries that are too old or over the caps (the caller frees them outside the lock)
 static unsigned nvmtl_impc_expire_locked(uint64_t now, nvk_buffer *dead, unsigned cap)
 {
@@ -1970,8 +2055,9 @@ static int nvmtl_impc_take(void *ptr, size_t size, nvk_buffer *out)
         g_impc_bytes -= g_impc[i].size; g_impc[i] = g_impc[--g_nimpc];
         break;
     }
+    if (nd) g_impc_freeing++;
     pthread_mutex_unlock(&g_impc_lock);
-    for (unsigned i = 0; i < nd; i++) nvmtl_impc_free(&dead[i]);
+    nvmtl_impc_free_batch(dead, nd);
     if (hit < 0) { atomic_fetch_add(&g_impc_miss, 1); return -1; }
     g_buf_made++;
     const unsigned long long k = atomic_fetch_add(&g_impc_hit, 1) + 1;
@@ -1993,8 +2079,9 @@ static int nvmtl_impc_put(nvk_buffer *b)
         dead[nd++] = g_impc[o].b; g_impc_bytes -= g_impc[o].size; g_impc[o] = g_impc[--g_nimpc];
     }
     g_impc[g_nimpc++] = (nvmtl_impc){ b->map, b->size, obj, off, *b, now }; g_impc_bytes += b->size;
+    if (nd) g_impc_freeing++;
     pthread_mutex_unlock(&g_impc_lock);
-    for (unsigned i = 0; i < nd; i++) nvmtl_impc_free(&dead[i]);
+    nvmtl_impc_free_batch(dead, nd);
     atomic_fetch_add(&g_impc_kept, 1); g_buf_gone++;
     memset(b, 0, sizeof *b);
     return 1;
@@ -2078,14 +2165,22 @@ static int nvmtl_vk_stage(nvk_queue *q, size_t size, nvk_buffer *out)
     return 0;
 }
 
+static PFN_vkGetPhysicalDeviceFormatProperties g_storage_gfp;
+static pthread_once_t g_storage_gfp_once = PTHREAD_ONCE_INIT;
+static void nvmtl_vk_storage_gfp_init(void)
+{
+    g_storage_gfp = pvkGetInstanceProcAddr
+        ? (PFN_vkGetPhysicalDeviceFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties")
+        : NULL;
+    if (!g_storage_gfp) nvlog("vk: vkGetPhysicalDeviceFormatProperties is missing — NO texture can be a storage image");
+}
+
 int nvmtl_vk_format_is_storage(uint32_t vkfmt)
 {
-    static void (*fp)(VkPhysicalDevice, VkFormat, VkFormatProperties *); static int tried;
     if (nvmtl_vk_init()) return 0;
-    if (!tried) { tried = 1; fp = (void (*)(VkPhysicalDevice, VkFormat, VkFormatProperties *))pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
-                  if (!fp) nvlog("vk: vkGetPhysicalDeviceFormatProperties is missing — NO texture can be a storage image"); }
-    if (!fp) return 0;
-    VkFormatProperties fpz; memset(&fpz, 0, sizeof fpz); fp(g_pdev, (VkFormat)vkfmt, &fpz);
+    pthread_once(&g_storage_gfp_once, nvmtl_vk_storage_gfp_init);
+    if (!g_storage_gfp) return 0;
+    VkFormatProperties fpz; memset(&fpz, 0, sizeof fpz); g_storage_gfp(g_pdev, (VkFormat)vkfmt, &fpz);
     return (fpz.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
 }
 /* How a mip chain of this format can be made by blits: 2 = linear-filtered (a box at 2:1, in linear light for sRGB),
@@ -2226,24 +2321,50 @@ static int nvmtl_vk_view_listed(const nvk_image *img, uint32_t vkfmt)
         if ((uint32_t)tbl[i] == vkfmt) return (int)((img->vfl >> i) & 1u);
     return 0;
 }
-static int nvmtl_vk_3d_slice_ok(VkFormat fmt, VkImageUsageFlags usage)
+static PFN_vkGetPhysicalDeviceImageFormatProperties2 g_3d_slice_gif;
+static pthread_once_t g_3d_slice_gif_once = PTHREAD_ONCE_INIT;
+static void nvmtl_vk_3d_slice_gif_init(void)
 {
-    static PFN_vkGetPhysicalDeviceImageFormatProperties2 gif; static int tried;
-    if (!tried) { tried = 1;
-        gif = (PFN_vkGetPhysicalDeviceImageFormatProperties2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceImageFormatProperties2");
-        if (!gif) nvlog("vk: vkGetPhysicalDeviceImageFormatProperties2 is MISSING — no 3D texture can take a per-slice attachment view"); }
-    if (!gif) return 0;
+    g_3d_slice_gif = pvkGetInstanceProcAddr
+        ? (PFN_vkGetPhysicalDeviceImageFormatProperties2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceImageFormatProperties2")
+        : NULL;
+    if (!g_3d_slice_gif) nvlog("vk: vkGetPhysicalDeviceImageFormatProperties2 is MISSING — no 3D texture can take a per-slice attachment view");
+}
+
+static int nvmtl_vk_3d_slice_ok(VkFormat fmt, VkImageUsageFlags usage, VkImageCreateFlags flags)
+{
+    pthread_once(&g_3d_slice_gif_once, nvmtl_vk_3d_slice_gif_init);
+    if (!g_3d_slice_gif) return 0;
+    if ((flags & VK_IMAGE_CREATE_ALIAS_BIT) && nvmtl_fbfetch_on()) usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     VkPhysicalDeviceImageFormatInfo2 in = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, NULL, fmt,
         VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, usage,
-        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT };
+        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | (flags & VK_IMAGE_CREATE_ALIAS_BIT) };
     VkImageFormatProperties2 props = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
-    VkResult r = gif(g_pdev, &in, &props);
-    static int said;
-    if (r != VK_SUCCESS && said++ < 4)
+    VkResult r = g_3d_slice_gif(g_pdev, &in, &props);
+    static _Atomic unsigned said;
+    if (r != VK_SUCCESS && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 4)
         nvlog("vk: a 3D VkFormat %u usage 0x%x cannot take 2D_ARRAY_COMPATIBLE (VkResult %d) — its depthPlane attachments stay REFUSED",
               (unsigned)fmt, (unsigned)usage, (int)r);
     return r == VK_SUCCESS;
 }
+/* ANV disables CCS for host-transfer images. Aliased heap ranges can otherwise
+ * retain stale AUX-TT state across UNDEFINED -> GENERAL. Keep optimal tiling. */
+static bool nvmtl_vk_placed_host_xfer(VkFormat fmt)
+{
+    if (!g_placed_no_ccs) return false;
+    VkFormatProperties3 props = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+    VkFormatProperties2 query = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &props };
+    g_placed_format_props(g_pdev, fmt, &query);
+    return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT) != 0;
+}
+
+static void nvmtl_vk_placed_color(VkImageCreateInfo *ici)
+{
+    if (!g_placed_no_ccs) return;
+    ici->flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+    if (nvmtl_vk_placed_host_xfer(ici->format)) ici->usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+}
+
 static void nvmtl_vk_image_mutable(VkImageCreateInfo *ici, nvk_image *out)
 {
     ici->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -2251,7 +2372,7 @@ static void nvmtl_vk_image_mutable(VkImageCreateInfo *ici, nvk_image *out)
         && nvmtl_vk_cube_compat(out->mtl_type, ici->extent.width, ici->extent.height, ici->arrayLayers))
         ici->flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (ici->imageType == VK_IMAGE_TYPE_3D && (ici->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
-        && nvmtl_vk_3d_slice_ok(ici->format, ici->usage))
+        && nvmtl_vk_3d_slice_ok(ici->format, ici->usage, ici->flags))
         ici->flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     out->vkflags = (uint32_t)ici->flags; out->usage = (uint32_t)ici->usage;
 }
@@ -2280,10 +2401,14 @@ static int nvmtl_vk_view_guard(const nvk_image *img, uint32_t vkfmt, int a8, VkI
     uint32_t bw = 1, bh = 1, bb = 0;
     if (img->bw > 1 && !nvmtl_vk_format_block(vkfmt, &bw, &bh, &bb) && levelCount != 1) {
         nvlog("%s: uncompressed view of a block-compressed image over %u levels refused (NVK allows 1)", who, levelCount); return -1; }
-    if (!(img->usage & VK_IMAGE_USAGE_STORAGE_BIT) || (!a8 && nvmtl_vk_format_is_storage(vkfmt))) return 0;
-    *uci = (VkImageViewUsageCreateInfo){ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, NULL,
-                                         (VkImageUsageFlags)((img->usage & ~(uint32_t)VK_IMAGE_USAGE_STORAGE_BIT)
-                                             | ((img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && nvmtl_fbfetch_on() ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0)) };
+    VkImageUsageFlags usage = img->usage;
+    /* Host transfers target the image, never a reinterpreted view. */
+    usage &= ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && (a8 || !nvmtl_vk_format_is_storage(vkfmt)))
+        usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    if (usage == img->usage) return 0;
+    if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && nvmtl_fbfetch_on()) usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    *uci = (VkImageViewUsageCreateInfo){ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, NULL, usage };
     return 1;
 }
 static uint32_t nvmtl_spirv_stex_hi(const void *p, size_t n)
@@ -5252,21 +5377,24 @@ static VkSampleLocationsInfoEXT nvmtl_sample_info(const nvmtl_sample_pattern *p,
 #define NVMTL_FETCH_BINDING 192
 static VkDescriptorSetLayout g_fetchLayout, g_emptyLayout;
 static VkDescriptorPool g_fetchPools[64]; static unsigned g_nfetchPools;
+static int g_fbfetch_on;
+static pthread_once_t g_fbfetch_once = PTHREAD_ONCE_INIT;
+static void nvmtl_fbfetch_init(void)
+{
+    const char *off = getenv("NVMTL_NO_FBFETCH"), *ws = getenv("NVMTL_FBFETCH_WS");
+    const int is_ws = getprogname() && !strcmp(getprogname(), "WindowServer");
+    /* AMD/Intel (NMXAccel): on in WindowServer too - Core Animation's vibrancy materials read [[color(n)]], and
+     * without fetch the lock-screen clock box composited solid black on the B580 (2026-10-28). NVMTL_FBFETCH_WS=0
+     * turns it back off there. */
+    const int ws_on = ws ? ws[0] == '1' : nvmtl_vk_vendor() != 0x10de;
+    g_fbfetch_on = !(off && off[0] == '1') && (!is_ws || ws_on);
+    nvlog("vk: framebuffer fetch %s", g_fbfetch_on ? "ON - render passes declare their colour attachments as input attachments"
+                                       : is_ws ? "off in WindowServer (NVMTL_FBFETCH_WS=1 opts in)" : "OFF (NVMTL_NO_FBFETCH=1)");
+}
 static int nvmtl_fbfetch_on(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char *off = getenv("NVMTL_NO_FBFETCH"), *ws = getenv("NVMTL_FBFETCH_WS");
-        const int is_ws = getprogname() && !strcmp(getprogname(), "WindowServer");
-        /* AMD/Intel (NMXAccel): on in WindowServer too - Core Animation's vibrancy materials read [[color(n)]], and
-         * without fetch the lock-screen clock box composited solid black on the B580 (2026-10-28). NVMTL_FBFETCH_WS=0
-         * turns it back off there. */
-        const int ws_on = ws ? ws[0] == '1' : nvmtl_vk_vendor() != 0x10de;
-        on = !(off && off[0] == '1') && (!is_ws || ws_on);
-        nvlog("vk: framebuffer fetch %s", on ? "ON - render passes declare their colour attachments as input attachments"
-                                           : is_ws ? "off in WindowServer (NVMTL_FBFETCH_WS=1 opts in)" : "OFF (NVMTL_NO_FBFETCH=1)");
-    }
-    return on;
+    pthread_once(&g_fbfetch_once, nvmtl_fbfetch_init);
+    return g_fbfetch_on;
 }
 #define NVMTL_STENCIL_EMU_OFFSET 160u   /* the translator's native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
 /* the translator's stencil-export lowering: a push-constant block member at offset 160 (stencil emulation, see NVMTL_SEMU_DRAW) */
@@ -9439,7 +9567,8 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     return 0;
 }
 
-static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
+static int nvmtl_vk_buffer_destroy_body_ex(nvk_buffer *b, int allow_impc);
+static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b) { (void)nvmtl_vk_buffer_destroy_body_ex(b, 1); }
 void nvmtl_vk_buffer_destroy(nvk_buffer *b)
 {
     const uint64_t t0 = nvmtl_perf_now();
@@ -9447,14 +9576,31 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b)
     // imported buffers (host memory, IOSurfaces: the fork's import cache) keep their own release order: the memory
     // behind them belongs to someone who frees it right after this returns
     if (b && b->buf && !b->imported && nvmtl_buffer_grace_on() && nvmtl_grace_defer(b, NULL)) { nvmtl_perf_note(NVP_BUFDEL, t0, n); return; }
-    nvmtl_vk_buffer_destroy_body(b);
+    (void)nvmtl_vk_buffer_destroy_body_ex(b, 1);
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
 }
-static int nvmtl_impc_put(nvk_buffer *b);
-static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
+/* Bypass both deferred grace and the host-import cache so the Vulkan memory object (and any
+ * overlapping cached imports of the same pages) are freed synchronously before a NoCopy buffer's
+ * user deallocator can unmap or free host pages. Returns 0 when safe to run the deallocator, -1 if
+ * the Vulkan backend is unavailable while an imported mapping is still live. */
+int nvmtl_vk_buffer_destroy_uncached(nvk_buffer *b)
 {
-    if (g_state != 1 || !b || !b->buf) return;
-    if (b->imported && nvmtl_impc_put(b)) return;
+    if (!b || !b->buf) return 0;
+    const uint64_t t0 = nvmtl_perf_now();
+    void *ptr = b->map;
+    const size_t n = b->size;
+    const int drc = nvmtl_vk_buffer_destroy_body_ex(b, 0);
+    if (drc != 0 || b->buf || b->mem) { nvmtl_perf_note(NVP_BUFDEL, t0, n); return -1; }
+    const int rc = (ptr && n) ? nvmtl_impc_evict_range(ptr, n) : 0;
+    nvmtl_perf_note(NVP_BUFDEL, t0, n);
+    return rc;
+}
+static int nvmtl_impc_put(nvk_buffer *b);
+static int nvmtl_vk_buffer_destroy_body_ex(nvk_buffer *b, int allow_impc)
+{
+    if (!b || !b->buf) return 0;
+    if (g_state != 1) return -1;
+    if (allow_impc && b->imported && nvmtl_impc_put(b)) return 0;
     g_buf_gone++;
     pvkDestroyBuffer(g_dev, (VkBuffer)b->buf, NULL);
     if (b->pool) pool_buffer_release(b);
@@ -9462,6 +9608,7 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
     if (b->bar1) g_bar1_bytes -= b->alloc;
     if (!b->placed && b->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc; }
     memset(b, 0, sizeof *b);
+    return 0;
 }
 
 void nvmtl_vk_buffer_retire(nvk_buffer *b)
@@ -12332,6 +12479,7 @@ static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t
         (out->bw > 1 ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+    nvmtl_vk_placed_color(&ici);
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(placed)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
@@ -12384,7 +12532,7 @@ int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
     *out_size = (size_t)mr.size; *out_align = (size_t)(mr.alignment ? mr.alignment : 256);
     return 0;
 }
-static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
+static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align, int placed)
 {
     if (nvmtl_vk_init()) return -1;
     if (!mips) mips = 1;
@@ -12398,12 +12546,11 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
                             VK_IMAGE_USAGE_SAMPLED_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0)),
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     VkImage im = VK_NULL_HANDLE;
-    if (!depth_attachment) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    if (!depth_attachment && nvmtl_vk_cube_compat(mtl_type, w, h, layers))
-        ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-    if (!depth_attachment && ici.imageType == VK_IMAGE_TYPE_3D && (ici.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
-        && nvmtl_vk_3d_slice_ok(ici.format, ici.usage))
-        ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+    if (!depth_attachment) {
+        nvk_image query = { .mtl_type = mtl_type };
+        if (placed) nvmtl_vk_placed_color(&ici);
+        nvmtl_vk_image_mutable(&ici, &query);
+    }
     VKCK(nvmtl_typed_CreateImage(g_dev, &ici, NULL, &im), "vkCreateImage(size query)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, im, &mr); pvkDestroyImage(g_dev, im, NULL);
     *out_size = (size_t)mr.size; *out_align = (size_t)(mr.alignment ? mr.alignment : 256);
@@ -12412,7 +12559,7 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
 
 typedef struct {
     VkDevice dev;
-    uint32_t key[8];
+    uint32_t key[9];
     size_t size, align;
     int valid;
 } nvmtl_sizequery_entry;
@@ -12422,9 +12569,15 @@ static pthread_mutex_t nvmtl_sizequery_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic unsigned long g_sq_hit, g_sq_miss;
 int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
 {
+    return nvmtl_vk_image_size_align_ex(w, h, vkfmt, mips, mtl_type, layers, depth_attachment, storage, out_size, out_align, 1);
+}
+
+int nvmtl_vk_image_size_align_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align, int placed)
+{
     if (nvmtl_vk_init()) return -1;
-    const uint32_t key[8] = {w, h, vkfmt, mips, mtl_type, layers,
-                            (uint32_t)depth_attachment, (uint32_t)storage};
+    const uint32_t placed_key = (placed && g_placed_no_ccs && !depth_attachment) ? 1u : 0u;
+    const uint32_t key[9] = {w, h, vkfmt, mips, mtl_type, layers,
+                            (uint32_t)depth_attachment, (uint32_t)storage, placed_key};
     const char *disable = getenv("NVMTL_NO_SIZEQUERY_CACHE");
     const int enabled = !(disable && disable[0] && disable[0] != '0');
     if (enabled) {
@@ -12442,7 +12595,7 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
         pthread_mutex_unlock(&nvmtl_sizequery_lock);
     }
     const int rc = nvmtl_vk_image_size_align_uncached(w, h, vkfmt, mips, mtl_type,
-                      layers, depth_attachment, storage, out_size, out_align);
+                      layers, depth_attachment, storage, out_size, out_align, placed);
     unsigned long mn = ++g_sq_miss;
     if (!(mn & (mn - 1))) nvlog("sizequery: %s %ux%u fmt %u rc %d [%lu hit, %lu miss]", enabled ? "miss" : "OFF", w, h, vkfmt, rc, (unsigned long)g_sq_hit, mn);
     if (!rc && enabled) {

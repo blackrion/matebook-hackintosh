@@ -1735,7 +1735,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
         if (!(t->_stex && !a8)) {
             if (nvmtl_vk_srgb_format(vkf)) {
                 size_t twinAlign = 0;
-                twinOk = nvmtl_vk_image_size_align((uint32_t)w, (uint32_t)h, 97u, 1u, 2u, 1u, 0, 1, &twin, &twinAlign) == 0 && twin > 0;
+                twinOk = nvmtl_vk_image_size_align_ex((uint32_t)w, (uint32_t)h, 97u, 1u, 2u, 1u, 0, 1, &twin, &twinAlign, 0) == 0 && twin > 0;
             } else {
                 twin = t->_i.alloc;
             }
