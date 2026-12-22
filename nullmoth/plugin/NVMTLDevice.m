@@ -1532,10 +1532,11 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+#include "nvmtl_uma.h"
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex, int writer)
 {
-    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
+    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && (nvmtl_vk_is_integrated() || nvmtl_vk_surface_share_on())) {
         size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
         // the row: NVK needs 32-byte units; on Intel a multiple of the texel size will do. WindowServer's composite of a
         // scaled mode whose width is not a multiple of 8 (1706x960 looks like: 3412 pixels, 13648 bytes a row) took the
@@ -1544,23 +1545,26 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
         if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % rowUnit == 0) {
             nvk_buffer vb;
             nvmtl_vram_layout lay;
-            if (!nvmtl_vk_surface_vram_layout(IOSurfaceGetID(surf), 0, row * h, writer, &vb, &lay)) {
+            const int uma = nvmtl_vk_is_integrated();
+            if (!(uma ? (row > UINT32_MAX || a8 || !bpp || IOSurfaceGetBytesPerElement(surf) != bpp ||
+                         nvmtl_vk_uma_surface(IOSurfaceGetID(surf), w, h, vkf, bpp, (uint32_t)row, writer, stex, &vb, &lay))
+                      : nvmtl_vk_surface_vram_layout(IOSurfaceGetID(surf), 0, row * h, writer, &vb, &lay))) {
                 // A Tile4 backing (a Vulkan swapchain image, SURFACE_VRAM2) is read through a Tile4 image of exactly its
-                // size and texel size; any other wrapper of it (another size, a view of another texel size, a writer)
-                // keeps the private image and copies, whose CPU-lock page-off the kernel detiles.
+                // size and texel size. Incompatible wrappers and discrete GPU writers
+                // keep a private image with CPU-lock page-off.
                 const int tiled = lay.modifier != 0;
                 // (WindowServer's wrappers of client contents come with MTLTextureUsageUnknown, counted as writers above
                 // for the backing's creation; it only composites them)
                 const int reader = !writer || (getprogname() && !strcmp(getprogname(), "WindowServer"));
-                const int fits = !tiled || (lay.width == w && lay.height == h && lay.cpp == (bpp ? bpp : 4) && reader && !a8);
+                const int fits = !tiled || (lay.width == w && lay.height == h && lay.cpp == (bpp ? bpp : 4) && (uma || reader) && !a8);
                 if (tiled && !fits) {
                     static unsigned nt; if (nt++ < 8 || nt % 1000 == 0)
                         nvlog("item 7: surface %u is Tile4 %ux%u cpp %u; a %ux%u cpp %u %s wrapper keeps a private image", (unsigned)IOSurfaceGetID(surf),
                               lay.width, lay.height, lay.cpp, w, h, bpp ? bpp : 4, writer ? "writing" : "reading");
                 }
-                if (fits && !(tiled ? nvmtl_vk_image_create_buffer_alias_tiled(w, h, vkf, bpp, a8, 0, 0, &vb, lay.modifier, lay.pitch, &t->_i)
+                if (fits && !(tiled ? nvmtl_vk_image_create_buffer_alias_tiled(w, h, vkf, bpp, a8, uma && stex, uma && writer, &vb, lay.modifier, lay.pitch, &t->_i)
                                     : nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i))) {
-                    t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
+                    t->_vramBuf = vb; t->_vramOn = YES; t->_i.shared_surface = nvmtl_vk_vendor() == 0x8086; t->_i.shared_sid = IOSurfaceGetID(surf); g_surf_vram++;
                     uint32_t seed = IOSurfaceGetSeed(surf);
                     int current = nvmtl_vram_tag_current(surf, 0, seed);
                     if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
@@ -1573,6 +1577,11 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             }
         }
     }
+    return -1;
+}
+static int nvmtl_private_surface_image(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
+                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
+{
     g_surf_private++;
     // A private image stands for the whole surface: wrappers that read it and wrappers that write it must share ONE image
     // (nvmtlNewSurfaceTexture caches it), or what one writes the other never sees. So it is made writable whenever the
@@ -1683,9 +1692,17 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
     NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
+    const BOOL share = surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_is_integrated() && nvmtl_vk_surface_share_on();
+    const MTLTextureUsage readOnly = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    const int writer = nvmtl_surface_writer(d.usage == MTLTextureUsageUnknown, share && getprogname() && !strcmp(getprogname(), "WindowServer"),
+        share ? (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 : (d.usage & ~readOnly) != 0);
+    // Only consult private aliases after negotiation has failed. A private fallback must still
+    // be unique within this process, including when the kernel budget is exhausted.
+    const BOOL shared = share && !nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, writer);
+    if (!nvmtl_private_cache(share, shared)) key = nil;
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
     NVSurfIdentity identity = {0};
-    BOOL eligible = pool && surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 &&
+    BOOL eligible = pool && !shared && surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 &&
         d.textureType == MTLTextureType2D && d.sampleCount == 1 && d.mipmapLevelCount == 1 &&
         d.arrayLength == 1 && d.depth == 1;
     if (eligible || (pool && nvmtl_record(backing))) {
@@ -1717,12 +1734,11 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     // "RenderTarget or ShaderWrite": CAMetalLayer's drawables (every Metal app's frames, MoltenVK's swapchain: Minecraft's
     // Vulkan backend) come with MTLTextureUsageUnknown (0, any use), were treated as readers, found no backing (nobody else
     // had made one) and fell back to private images and copies on both sides (2026-10-29 Vulkan capture).
-    const MTLTextureUsage readOnly = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-    const int writer = d.usage == MTLTextureUsageUnknown || (d.usage & ~readOnly) != 0;
     { static _Atomic unsigned said; if (surf && atomic_fetch_add(&said, 1) < 12)
         nvlog("surface texture: surface %u %zux%zu usage 0x%lx framebufferOnly %d -> %s", (unsigned)IOSurfaceGetID(surf), w, h,
               (unsigned long)d.usage, (int)t->_fbo, writer ? "writer (makes the shared VRAM backing if none)" : "reader (imports one)"); }
-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, writer)) {
+    if (!shared && (nvmtl_vk_is_integrated() || nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, writer)) &&
+        nvmtl_private_surface_image(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; }

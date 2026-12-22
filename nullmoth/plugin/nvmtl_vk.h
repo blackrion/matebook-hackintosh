@@ -46,9 +46,9 @@ static inline const char *nvmtl_companion(const char *name)
 #include "nvmtl_rt_layout.h"
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem, noncoherent; uint32_t mtype1; /* memory type index + 1 of mem; 0 = not recorded */ size_t vksize; /* the VkBuffer's size when larger than size (a parked buffer reused smaller); 0 = size */
-                 void *addr_of; uint64_t addr; /* perf1: device address of VkBuffer addr_of (nvmtl_vk_buffer_address; every creation path zeroes the struct) */ } nvk_buffer;
+                 size_t backing_size; void *addr_of; uint64_t addr; /* perf1: device address of VkBuffer addr_of (nvmtl_vk_buffer_address; every creation path zeroes the struct) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
-typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token; } nvk_image;
+typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token; int shared_surface; uint32_t shared_sid; } nvk_image;
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -185,6 +185,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                     waits for on the GPU (imported) and to which its own fence is attached after the submit; and a call
                     made right after that attach, on the submitting thread (publication at submission) */
                  nvmtl_isync_list isync;
+                 int shared_sync, sync_failed;
                  void (*on_submit)(void *ctx); void *on_submit_ctx;
                  void *db;   /* descriptor-buffer model: this command buffer's descriptor ring and shadow (nvmtl_dbstate) */
                  /* vertex and index buffers last bound in VkCommandBuffer vbc_cb / ibc_cb (stage 1d): a draw whose binding did
@@ -618,6 +619,9 @@ int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_b
 int nvmtl_vk_surface_vram_ex(uint32_t surfaceID, uint32_t plane, size_t need, int create, nvk_buffer *out);
 /* the layout of a backing its creator renders tiled (modifier 0: linear, the IOSurface's own row pitch) */
 typedef struct { uint64_t modifier; uint32_t pitch, cpp, width, height; } nvmtl_vram_layout;
+int nvmtl_vk_uma_surface(uint32_t sid, uint32_t w, uint32_t h, uint32_t fmt, uint32_t cpp, uint32_t row,
+                         int writer, int storage, nvk_buffer *out, nvmtl_vram_layout *layout);
+uint32_t nvmtl_vk_mark_seq(uint32_t sid, int pending, uint64_t *seq);
 int nvmtl_vk_surface_vram_layout(uint32_t surfaceID, uint32_t plane, size_t need, int create, nvk_buffer *out, nvmtl_vram_layout *lay);
 int nvmtl_vk_image_create_buffer_alias_tiled(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
                                              const nvk_buffer *b, uint64_t modifier, size_t pitch, nvk_image *out);

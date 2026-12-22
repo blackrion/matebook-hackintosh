@@ -41,6 +41,7 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
     // B580 VRAM-shared surfaces this part writes (nvmtl_vk_anv_vram): no copy; their fences are attached and they are
     // marked newest (a CPU lock pages them off, readers see the new VRAM tag) when the part is submitted
     __unsafe_unretained NVMTLTexture *vpub[NVMTL_PART_VPUB_MAX]; unsigned nVpub; BOOL vpubDone;
+    NSMutableArray<NVMTLTexture *> *vpubExtra;
     int v2state;   // NVMTL_LOCK_V2: the pass / worker hand-off (NVMTL_PART_*, nvmtl_plock.h) that `claimed` was under the class lock
 }
 @end
@@ -222,7 +223,22 @@ static BOOL nvmtl_ws_kernel_waits(void) {
     return atomic_load(&nvmtl_ws_marks_on) == 1;
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
-static void nvmtl_ws_mark(uint32_t sid, BOOL pending) { (void)nvmtl_vk_surface_gpu_mark(sid, pending); }
+// Protected by nvmtl_ws_lock. Overlapping holders release the latest accepted token together.
+static NSMutableDictionary<NSNumber *, NSNumber *> *nvmtl_ws_tokens;
+static BOOL nvmtl_ws_mark(uint32_t sid, BOOL pending) {
+    NSNumber *key = @(sid);
+    uint64_t seq = nvmtl_ws_tokens[key].unsignedLongLongValue;
+    uint32_t status = nvmtl_vk_mark_seq(sid, pending, &seq);
+    for (unsigned retry = 0; !pending && status && retry < 3; ++retry)
+        status = nvmtl_vk_mark_seq(sid, NO, &seq);
+    if (!pending && !status) [nvmtl_ws_tokens removeObjectForKey:key];
+    else if (!status && seq) {
+        if (!nvmtl_ws_tokens) nvmtl_ws_tokens = [NSMutableDictionary dictionary];
+        nvmtl_ws_tokens[key] = @(seq);
+    }
+    if (status) nvlog("WS mark sid %u pending %d seq %llu failed %u", sid, pending, (unsigned long long)seq, status);
+    return !status;
+}
 // Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
 // surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
 // is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
@@ -255,11 +271,22 @@ static BOOL nvmtl_ws_surface_wait(void) {
 // The lock is its own, never the command-buffer class lock, and nothing that can wait for the accelerator runs under it:
 // a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
 static NSCountedSet *nvmtl_ws_pending_holds;
+static NSMutableSet<NSNumber *> *nvmtl_ws_retry_ready;
 static NSMutableDictionary<NSNumber *, NSMutableArray<NVMTLDeferredPublication *> *> *nvmtl_ws_deferred;
 static NSObject *nvmtl_ws_lock(void) {
     static NSObject *lock; static dispatch_once_t once;
     dispatch_once(&once, ^{ lock = [NSObject new]; });
     return lock;
+}
+static void nvmtl_ws_drain_retries_locked(NSMutableArray *settled) {
+    if (!nvmtl_ws_retry_ready.count) return;
+    for (NSNumber *n in nvmtl_ws_retry_ready.allObjects) {
+        if ([nvmtl_ws_pending_holds countForObject:n]) continue;
+        if (!nvmtl_ws_mark(n.unsignedIntValue, NO)) continue;
+        [nvmtl_ws_retry_ready removeObject:n];
+        NSArray *waiting = nvmtl_ws_deferred[n];
+        if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
+    }
 }
 static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirtied, BOOL folded, BOOL p4, uint32_t sid) {
     @synchronized (nvmtl_ws_lock()) {
@@ -275,16 +302,23 @@ static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirt
     }
 }
 // One holder lets go of a surface. The last one releases the kernel mark and moves the textures waiting for it to settled.
-static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled) {
+// Returns NO if the final ready mark failed (token, deferred publications, and retry responsibility are preserved).
+static BOOL nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled) {
     NSNumber *n = @(sid);
     @synchronized (nvmtl_ws_lock()) {
-        if (![holds->ids containsObject:n]) return;
+        if (![holds->ids containsObject:n]) return YES;
         [holds->ids removeObject:n];
         [nvmtl_ws_pending_holds removeObject:n];
-        if ([nvmtl_ws_pending_holds countForObject:n]) return;
-        nvmtl_ws_mark(sid, NO);
+        if ([nvmtl_ws_pending_holds countForObject:n]) return YES;
+        if (!nvmtl_ws_mark(sid, NO)) {
+            if (!nvmtl_ws_retry_ready) nvmtl_ws_retry_ready = [NSMutableSet new];
+            [nvmtl_ws_retry_ready addObject:n];
+            return NO;
+        }
+        [nvmtl_ws_retry_ready removeObject:n];
         NSArray *waiting = nvmtl_ws_deferred[n];
         if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
+        return YES;
     }
 }
 // Publishes what was waiting, after the marks are released. Returns NO when one of cb's own textures could not be
@@ -316,6 +350,42 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
 // (nvmtl_surface_register_writes): a record stamped before the move matched nothing, every frame's read of the surface
 // still in flight took the CPU path (page-off, wait, 8 MB upload) on the compositor's thread, and a 144 Hz desktop ran
 // at 90 frames a second.
+static BOOL nvmtl_ws_register_ids(NVMTLCommandBuffer *cb, NSMutableSet *ids) {
+    BOOL hasWaitEvent = NO;
+    for (NVMTLSubmissionPart *part in cb->_parts)
+        if ([part isKindOfClass:[NVMTLSubmissionPart class]] && part->waitEvent) { hasWaitEvent = YES; break; }
+    @synchronized (nvmtl_ws_lock()) {
+        if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
+        NSMutableArray<NSNumber *> *added = [NSMutableArray new];
+        for (NSNumber *n in ids.allObjects) {
+            if (nvmtl_ws_mark(n.unsignedIntValue, YES)) {
+                [nvmtl_ws_pending_holds addObject:n];
+                [added addObject:n];
+            } else if (!hasWaitEvent) {
+                [ids removeObject:n];
+                cb->_wsCaptureWait = YES;
+            } else {
+                // Waiting synchronously for completion on a waitEvent command buffer would deadlock the signal producer.
+                // Roll back any already-registered pending marks and fail the command buffer cleanly instead.
+                for (NSNumber *a in added) {
+                    [ids removeObject:a];
+                    [nvmtl_ws_pending_holds removeObject:a];
+                    if (![nvmtl_ws_pending_holds countForObject:a]) {
+                        if (!nvmtl_ws_mark(a.unsignedIntValue, NO)) {
+                            if (!nvmtl_ws_retry_ready) nvmtl_ws_retry_ready = [NSMutableSet new];
+                            [nvmtl_ws_retry_ready addObject:a];
+                        }
+                    }
+                }
+                [ids removeAllObjects];
+                [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                    userInfo:@{NSLocalizedDescriptionKey:@"WindowServer pending mark refused on wait-event command buffer"}]];
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
 static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!nvmtl_ws_kernel_waits()) return;
     NSMutableSet *ids = nil;
@@ -340,7 +410,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         for (NVMTLSubmissionPart *part in cb->_parts) {
             if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
             for (NVMTLTexture *t in part->surfaces)
-                if (t->_surf && (t->_vramOn || t->_svDemoted)) {
+                if (t->_surf && t->_vramOn) {
                     const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)t->_plane;
                     NSNumber *key = @(((uint64_t)sid << 8) | (plane & 0xffu)), *done = marked[key];
                     if (!done) { done = @(nvmtl_vk_surface_dirty(sid, plane)); marked[key] = done; }
@@ -351,10 +421,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         }
         holds->dirtied = dirtied;
     }
-    @synchronized (nvmtl_ws_lock()) {
-        if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
-    }
+    if (!nvmtl_ws_register_ids(cb, ids)) return;
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 // WindowServer on NMXAccel: SkyLight copies a capture (screenshots, window and Dock snapshots, the minimize animation's
@@ -409,13 +476,13 @@ static BOOL nvmtl_ws_gpu_intermediate(NVMTLTexture *t) {
     return r->_surf && nvmtl_ws_written_streaming((uint32_t)IOSurfaceGetID(r->_surf), 20) && nvmtl_ws_kernel_resource(r);
 }
 static void nvmtl_ws_note_captures(NVMTLCommandBuffer *cb) {
-    cb->_wsCaptureWait = NO;
+    if (cb->_wsCaptureWait || cb.error) return;
     const int mode = nvmtl_capture_wait_mode();
     if (!mode || (mode == 1 && !nvmtl_ws_kernel_waits())) return;   // without the kernel's wait every flush waits already
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
         if (part->waitEvent) return;   // waiting here for an event a later commit signals would deadlock
-        for (NVMTLTexture *t in part->surfaces) if (t->_surf && !t->_vramOn && !nvmtl_ws_presented(t)) {
+        for (NVMTLTexture *t in part->surfaces) if (t->_surf && !nvmtl_direct_publish(t) && !nvmtl_ws_presented(t)) {
             if (nvmtl_ws_gpu_intermediate(t)) {
                 static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 4)
                     nvlog("captures: surface %u %zux%zu is written and sampled by the GPU at display rate - an intermediate, its flush does not wait",
@@ -438,15 +505,17 @@ static void nvmtl_ws_note_captures(NVMTLCommandBuffer *cb) {
 // part's write still in flight.
 static BOOL nvmtl_part_folded(NVMTLSubmissionPart *part, NVMTLTexture *t);
 static BOOL nvmtl_part_folded_p4(NVMTLSubmissionPart *part, NVMTLTexture *t);
-static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled) {
+static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled, BOOL *readyOkOut) {
     NVMTLSubmissionPart *part = cb->_parts[index];
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
     NSMutableArray *publish = [NSMutableArray new];
+    @synchronized (nvmtl_ws_lock()) { nvmtl_ws_drain_retries_locked(settled); }
     if (!holds || !holds->early) { for (NVMTLTexture *t in part->surfaces) [publish addObject:t]; return publish; }
     NSMutableArray *last = [NSMutableArray new];
     for (NVMTLTexture *t in part->surfaces) {
         if (!t->_surf) { [publish addObject:t]; continue; }
         const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
+        if (![holds->ids containsObject:@(sid)]) { [publish addObject:t]; continue; }
         // deferred before the release below, so the release that turns out to be the last one publishes it
         nvmtl_ws_defer(cb, t, [holds->dirtied containsObject:t], nvmtl_part_folded(part, t), nvmtl_part_folded_p4(part, t), sid);
         BOOL later = NO;
@@ -457,17 +526,19 @@ static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, N
         }
         if (!later) [last addObject:@(sid)];
     }
-    for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+    for (NSNumber *n in last) if (!nvmtl_ws_release(holds, n.unsignedIntValue, settled) && readyOkOut) *readyOkOut = NO;
     return publish;
 }
 // The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
 static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
-    if (!holds) return;
-    NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
     NSMutableArray *settled = [NSMutableArray new];
-    for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
-    objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (holds) {
+        NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
+        for (NSNumber *n in ids) (void)nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+        objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    @synchronized (nvmtl_ws_lock()) { nvmtl_ws_drain_retries_locked(settled); }
     (void)nvmtl_ws_publish_settled(settled, nil);
 }
 static void nvmtl_surface_finish_writes_locked(NVMTLCommandBuffer *cb) {
@@ -543,7 +614,7 @@ static void nvmtl_part_published_at_submit(void *ctx) {
     // a CPU lock reaches NMXAccel, which waits for this part's fence (attached already) instead of reading early
     for (unsigned i = 0; i < part->nFold; i++) {
         NVMTLTexture *t = part->fold[i]; NVMTLTexture *r = t->_parent ? t->_parent : t;
-        if (r->_surf && r->_svDemoted)
+        if (r->_surf && __atomic_load_n(&r->_svDemoted, __ATOMIC_ACQUIRE))
             (void)(nvmtl_is_ws() ? nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane)
                                  : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane));
     }
@@ -552,6 +623,7 @@ static void nvmtl_part_published_at_submit(void *ctx) {
     // rb7g: other processes wait for the lock: a page-off holding it waits only for GPU fences, and a mark dropped here
     // let a CPU lock right after waitUntilScheduled read the pages before the page-off (cpureader: ~1 frame in 240).
     for (unsigned i = 0; i < part->nVpub; i++) (void)[part->vpub[i] nvmtlSurfaceOutDirtied:nvmtl_is_ws() ? YES : NO];
+    for (NVMTLTexture *t in part->vpubExtra) (void)[t nvmtlSurfaceOutDirtied:nvmtl_is_ws() ? YES : NO];
     part->vpubDone = YES;
     [part->owner nvmtlMarkScheduled];
 }
@@ -561,20 +633,35 @@ static void nvmtl_fold_missed(NVMTLTexture *r, const char *why) {
     if (k < 8 || (k & 4095) == 0) nvlog("surface-out: surface %u %ux%u NOT folded (%s) - copied out after its part (%u so far)",
                                         r->_surf ? (unsigned)IOSurfaceGetID(r->_surf) : 0u, r->_i.w, r->_i.h, why, k + 1);
 }
+static void nvmtl_register_fold(NVMTLSubmissionPart *part, uint32_t sid, BOOL demoted) {
+    if (nvmtl_vk_cmd_surface_use(&part->commands, sid, 1)) {
+        if (nvmtl_vk_isync() || part->commands.shared_sync) part->commands.sync_failed = 1;
+    } else if (!nvmtl_is_ws() || demoted) part->isyncPublish = YES;
+}
 static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     // B580 VRAM-shared: the part's job writes the one copy every process uses; it waits for the surface's readers and
     // writers on the GPU and becomes its newest writer, and it is published at submission (nvmtl_part_published_at_submit)
-    if (r->_surf && r->_vramOn && nvmtl_vk_anv_vram()) {
+    const BOOL demoted = __atomic_load_n(&r->_svDemoted, __ATOMIC_ACQUIRE);
+    if (r->_surf && r->_i.shared_surface && demoted) {
+        part->commands.shared_sync = 1;
+        if (nvmtl_vk_cmd_surface_use(&part->commands, IOSurfaceGetID(r->_surf), 1)) part->commands.sync_failed = 1;
+    }
+    if (r->_surf && !demoted && nvmtl_shared_sync(r->_vramOn, r->_i.shared_surface)) {
         for (unsigned i = 0; i < part->nVpub; i++) if (part->vpub[i] == r) return;
-        if (part->nVpub < NVMTL_PART_VPUB_MAX && part->commands.cb && !nvmtl_vk_cmd_surface_use(&part->commands, (uint32_t)IOSurfaceGetID(r->_surf), 1)) {
-            part->vpub[part->nVpub++] = r; part->isyncPublish = YES;
-        } else if (part->nVpub >= NVMTL_PART_VPUB_MAX) {
-            nvmtl_fold_missed(r, "vpub table full"); nvmtl_vk_isync_count_dropped();
-        }
+        if (part->vpubExtra && [part->vpubExtra indexOfObjectIdenticalTo:r] != NSNotFound) return;
+        part->commands.shared_sync = 1;
+        if (part->commands.cb && !nvmtl_vk_cmd_surface_use(&part->commands, (uint32_t)IOSurfaceGetID(r->_surf), 1)) {
+            if (part->nVpub < NVMTL_PART_VPUB_MAX) part->vpub[part->nVpub++] = r;
+            else {
+                if (!part->vpubExtra) part->vpubExtra = [NSMutableArray array];
+                [part->vpubExtra addObject:r];
+            }
+            part->isyncPublish = YES;
+        } else part->commands.sync_failed = 1;
         return;   // not published here: the completion path publishes it as before
     }
-    if (!r->_surf || r->_vramOn || !nvmtl_surfout_fold()) return;
+    if (!r->_surf || (r->_vramOn && !demoted) || !nvmtl_surfout_fold()) return;
     if (part->nFold >= NVMTL_PART_FOLD_MAX) { nvmtl_fold_missed(r, "fold table full"); nvmtl_vk_isync_count_dropped(); return; }
     if (!part->commands.cb || part->commands.in_rp) { nvmtl_fold_missed(r, part->commands.cb ? "inside a render pass" : "no commands"); return; }
     if (![r nvmtlSurfaceCopyable]) { nvmtl_fold_missed(r, "format not copyable"); return; }
@@ -609,8 +696,7 @@ static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     // A WindowServer-created backing may be demoted after repeated CPU reads.
     // Keep its device cache marked before commit (above) and publish/schedule only
     // after this folded copy's fence is attached, just as for other demoted writers.
-    if (!nvmtl_vk_cmd_surface_use(&part->commands, (uint32_t)IOSurfaceGetID(r->_surf), 1)
-        && (!nvmtl_is_ws() || r->_svDemoted)) part->isyncPublish = YES;
+    nvmtl_register_fold(part, IOSurfaceGetID(r->_surf), demoted);
     static _Atomic unsigned nf; const unsigned k = atomic_fetch_add(&nf, 1);
     if (k < 6 || (k & 8191) == 0) nvlog("surface-out: surface %u %ux%u folded into its part%s (%u so far)", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h,
                                         part->isyncPublish ? ", its fence attached and published at submission" : nvmtl_vk_isync() ? ", its fence attached" : "", k + 1);
@@ -625,6 +711,7 @@ static void nvmtl_fold_release(NVMTLSubmissionPart *part) {
 static BOOL nvmtl_part_vpub(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     for (unsigned i = 0; i < part->nVpub; i++) if (part->vpub[i] == r) return YES;
+    if (part->vpubExtra && [part->vpubExtra indexOfObjectIdenticalTo:r] != NSNotFound) return YES;
     return NO;
 }
 static BOOL nvmtl_part_folded(NVMTLSubmissionPart *part, NVMTLTexture *t) {
@@ -851,6 +938,7 @@ static int nvmtl_skip_empty_on(void) {
         int result = nvmtl_gsub_finish(p);
         if (!result) [self nvmtlCollectDeviceTiming:&p->commands];
         else _gpuTimingInvalid = YES;
+        if (result == -1) nvmtl_fold_release(p);
         if (result <= -2) {   // lost (-2 backend down, -3/-4/-5 GPU recovery): the GPU may have held them
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
             [nvmtl_quarantined_parts addObject:p];
@@ -1318,6 +1406,7 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
             result = nvmtl_vk_submit_wait(&part->commands);
             if (part->isyncPublish) [self nvmtlMarkScheduled];   // normally done at submission (on_submit)
         }
+        if (result == -1) nvmtl_fold_release(part);
         if (result <= -2) {   // lost (-2 backend down, -3/-4/-5 GPU recovery): the GPU may have held them
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
             [nvmtl_quarantined_parts addObject:part];
@@ -1330,7 +1419,9 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
-            NSArray *landed = nvmtl_ws_part_landed(self, _nextPart, settled);
+            BOOL readyOk = YES;
+            NSArray *landed = nvmtl_ws_part_landed(self, _nextPart, settled, &readyOk);
+            if (!readyOk) published = NO;
             // Without implicit-sync publication, non-WindowServer parts publish at
             // completion. All of their folded planes have landed by this point.
             if (!part->foldPublished && !nvmtl_is_ws()) {
