@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Releases · intel-gpu-macos-driver</title>
+<meta name="description" content="Every release of the Intel Arc driver for macOS, from the first public build to the latest, and what each one brought.">
+<meta name="theme-color" content="#05070b">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%232fe2ff'/%3E%3Cstop offset='1' stop-color='%237a6bff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='6' y='6' width='20' height='20' rx='5' fill='url(%23g)'/%3E%3C/svg%3E">
+<link rel="preload" href="fonts/PlusJakartaSans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+<nav class="nav" aria-label="Main">
+  <a class="brand" href="index.html">
+    <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="bm" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2fe2ff"/><stop offset="1" stop-color="#7a6bff"/></linearGradient></defs><rect x="6" y="6" width="20" height="20" rx="5" fill="url(#bm)"/><rect x="11" y="11" width="10" height="10" rx="2" fill="#05070b" opacity=".55"/><path d="M11 2v4M16 2v4M21 2v4M11 26v4M16 26v4M21 26v4M2 11h4M2 16h4M2 21h4M26 11h4M26 16h4M26 21h4" stroke="#2fe2ff" stroke-width="2" stroke-linecap="round"/></svg>
+    <span>IntelXe <small>for macOS</small></span>
+  </a>
+  <div class="nav-links">
+    <a href="guide/index.html"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+    <a href="apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+    <a href="drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+    <a href="help.html"><span lang="en">Help</span><span lang="tr">Yardım</span></a>
+    <a href="releases.html" aria-current="page"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+    <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+  </div>
+  <div class="nav-right">
+    <div class="lang" role="group" aria-label="Language">
+      <button type="button" data-lang="en" aria-pressed="true">EN</button>
+      <button type="button" data-lang="tr" aria-pressed="false">TR</button>
+    </div>
+    <a class="btn btn-primary btn-small" href="index.html#download"><span lang="en">Download</span><span lang="tr">İndir</span></a>
+    <details class="menu">
+      <summary aria-label="Menu"><svg viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
+      <nav aria-label="Menu">
+        <a href="index.html"><span lang="en">Home</span><span lang="tr">Ana sayfa</span></a>
+        <a href="guide/index.html"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+        <a href="apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+        <a href="drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+        <a href="help.html"><span lang="en">Help</span><span lang="tr">Yardım</span></a>
+        <a href="releases.html"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+        <a href="index.html#download"><span lang="en">Download</span><span lang="tr">İndir</span></a>
+        <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+      </nav>
+    </details>
+  </div>
+</nav>
+<main class="doc wrap">
+  <aside class="doc-side" aria-label="Releases">
+    <p class="eyebrow"><span lang="en">Releases</span><span lang="tr">Sürümler</span></p>
+    <a href="#v0.1.8">0.1.8 · 7 Dec 2026</a>
+    <a href="#v0.1.7">0.1.7 · 16 Nov 2026</a>
+    <a href="#v0.1.6">0.1.6 · 14 Nov 2026</a>
+    <a href="#v0.1.5">0.1.5 · 14 Nov 2026</a>
+    <a href="#v0.1.4">0.1.4 · 11 Nov 2026</a>
+    <a href="#v0.1.3">0.1.3 · 6 Nov 2026</a>
+    <a href="#v0.1.2">0.1.2 · 6 Nov 2026</a>
+    <a href="#v0.1.1">0.1.1 · 5 Nov 2026</a>
+    <a href="#v0.1.0">0.1.0 · 5 Nov 2026</a>
+  </aside>
+  <article class="doc-body">
+    <h1><span lang="en">Release history</span><span lang="tr">Sürüm geçmişi</span></h1>
+    <p><span lang="en">Each release's full notes, packages and checksums are on its GitHub page. Releases from 0.1.4 on are signed with the project's key; IntelXe Manager installs only signed ones.</span><span lang="tr">Her sürümün notlarının tamamı, paketleri ve sağlama değerleri o sürümün GitHub sayfasında. 0.1.4'ten itibaren sürümler projenin anahtarıyla imzalanıyor; IntelXe Manager yalnızca imzalı sürümleri kuruyor.</span></p>
+    <ol class="timeline">
+      <li id="v0.1.8" class="latest">
+        <h2>0.1.8</h2>
+        <p class="when"><span lang="en">7 December 2026 · latest</span><span lang="tr">7 Aralık 2026 · son sürüm</span></p>
+        <p><b><span lang="en">The GPU fault of 0.1.7 fixed, Variable refresh at the panel's full rate, smooth heavy blur, Chrome 157 on the GPU.</span><span lang="tr">0.1.7'nin GPU hatası düzeltildi, Değişken yenileme panelin tam hızında, akıcı yoğun bulanıklık, GPU'da Chrome 157.</span></b></p>
+        <ul>
+          <li><span lang="en">The GPU fault (<code>MEMORY_CAT_ERROR</code>) in OpenCL and Metal compute work is fixed. A compute job was switched out in the middle of its work for an app that draws all the time (WindowServer, a browser); compute is now switched out only between commands. Geekbench 7 OpenCL faulted on its first run after boot in about 9 of 10 boots; now 0 faults in 12 boots, with Safari open too, and the desktop stays at 180 fps during Geekbench (OpenCL 90 448, Metal 96 956).</span><span lang="tr">OpenCL ve Metal hesaplama işlerindeki GPU hatası (<code>MEMORY_CAT_ERROR</code>) düzeltildi. Bir hesaplama işi, sürekli çizim yapan bir uygulama (WindowServer, bir tarayıcı) için işinin ortasında kenara alınıyordu; hesaplama işleri artık yalnızca komutların arasında kenara alınıyor. Geekbench 7 OpenCL, açılıştan sonraki ilk koşusunda yaklaşık 10 açılışın 9'unda hataya düşüyordu; artık 12 açılışta 0 hata, Safari açıkken de, Geekbench sırasında masaüstü de 180 fps'te kalıyor (OpenCL 90 448, Metal 96 956).</span></li>
+          <li><span lang="en">Variable refresh runs at the panel's full rate: apps saw 20-54 fps in IntelXe Manager's smoothness test while the panel ran at 180 Hz. The frame-timing stamps now travel with each frame's completion, as in Apple's drivers: 180 fps, 0 of 913 frames late.</span><span lang="tr">Değişken yenileme panelin tam hızında çalışıyor: panel 180 Hz'te çalışırken uygulamalar IntelXe Manager'ın akıcılık testinde 20-54 fps görüyordu. Kare zamanlama damgaları artık Apple'ın sürücülerindeki gibi her karenin tamamlanmasıyla birlikte gidiyor: 180 fps, 913 karenin 0'ı gecikmeli.</span></li>
+          <li><span lang="en">Heavy blur keeps up with the refresh rate: while frames keep missing their refresh, the display boost raises the GPU clock in steps (a web page full of backdrop blur: about 90 to 173-177 fps at 180 Hz). A monitor that was off at boot gets all its modes when it wakes.</span><span lang="tr">Yoğun bulanıklık yenileme hızına yetişiyor: kareler yenileme anını kaçırdıkça GPU saat takviyesi saati kademe kademe yükseltiyor (backdrop blur'la dolu bir web sayfası: 180 Hz'de yaklaşık 90'dan 173-177 fps'e). Açılışta kapalı olan bir monitör, uyandığında bütün modlarını alıyor.</span></li>
+          <li><span lang="en">The Memoji picker, the lock screen and Spotlight no longer crash (nullmoth 3.0 and 3.1, and a shader-cache name fix; issue #1). Chrome, Edge and other Chromium 157+ browsers get GPU acceleration under their new GPU sandbox (issue #11). Camera previews drawn through Metal work (the 4:2:2 camera formats), and animated Electron and Chromium windows no longer flicker with many windows open (PR #16).</span><span lang="tr">Memoji seçici, kilit ekranı ve Spotlight artık çökmüyor (nullmoth 3.0 ve 3.1 ile bir shader önbelleği adı düzeltmesi; issue #1). Chrome, Edge ve diğer Chromium 157+ tarayıcılar yeni GPU sandbox'larında GPU hızlandırmasını alıyor (issue #11). Metal ile çizilen kamera önizlemeleri çalışıyor (4:2:2 kamera biçimleri), çok pencere açıkken hareketli Electron ve Chromium pencereleri de artık titremiyor (PR #16).</span></li>
+          <li><span lang="en">The EFI tools make a three-level SSDT-ARCOFF on B550 and other boards whose card port has no ACPI name (issue #1), handle AMD CPUs and virtual machines (issue #15), and add HybridPM on Core Ultra 200S and 200V, which it now supports (PR #13). Workarounds that Linux applies to this GPU and the driver lacked are applied.</span><span lang="tr">EFI araçları, kart portunun ACPI adı olmayan B550 ve diğer anakartlarda üç seviyeli bir SSDT-ARCOFF hazırlıyor (issue #1), AMD işlemcileri ve sanal makineleri tanıyor (issue #15) ve artık desteklediği Core Ultra 200S ve 200V'ye HybridPM'i ekliyor (PR #13). Linux'un bu GPU'ya uyguladığı ama sürücüde eksik olan geçici çözümler uygulanıyor.</span></li>
+          <li><span lang="en">New, opt-in: Safari hardware video decoding through the system-volume copy (4K VP9 on YouTube: Safari's GPU process from 62 % to 4 % CPU), and GPU scaling for modes smaller than the panel (issue #10).</span><span lang="tr">Yeni, isteğe bağlı: sistem diski kopyası üzerinden Safari'de donanımla video çözme (YouTube'da 4K VP9: Safari'nin GPU süreci %62'den %4 CPU'ya) ve panelden küçük modlar için GPU'da ölçekleme (issue #10).</span></li>
+          <li><span lang="en">The diagnostics report takes about 12 s and no longer marks nearly every step "timed out" (0.1.4 to 0.1.7).</span><span lang="tr">Tanılama raporu yaklaşık 12 saniye sürüyor ve artık neredeyse her adımı "zaman aşımı" olarak işaretlemiyor (0.1.4-0.1.7).</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.8" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+      <li id="v0.1.7">
+        <h2>0.1.7</h2>
+        <p class="when"><span lang="en">16 November 2026</span><span lang="tr">16 Kasım 2026</span></p>
+        <p><b><span lang="en">Fixes for 0.1.6, and much lighter blur.</span><span lang="tr">0.1.6'nın düzeltmeleri, üstüne çok daha hafif bulanıklık.</span></b></p>
+        <ul>
+          <li><span lang="en">No kernel panic at shutdown (issue #8): a screen copy that ran late while the GPU was stopping no longer leaves memory in a state macOS treats as fatal.</span><span lang="tr">Kapanışta çekirdek paniği yok (issue #8): GPU dururken geç kalan bir ekran kopyası artık belleği macOS'un ölümcül saydığı bir durumda bırakmıyor.</span></li>
+          <li><span lang="en">App icons keep all their layers (issue #9): Safari's red compass needle and other layered icons were sometimes drawn with a layer missing; fixed in the Metal driver and in Mesa (patch <code>0109</code>). Clear the icon caches once after updating.</span><span lang="tr">Uygulama simgeleri katmanlarının hiçbirini kaybetmiyor (issue #9): Safari pusulasının kırmızı ibresi gibi katmanlı simgeler bazen bir katmanı eksik çiziliyordu; Metal sürücüsünde ve Mesa'da (<code>0109</code> yaması) düzeltildi. Güncellemeden sonra simge önbelleklerini bir kez temizleyin.</span></li>
+          <li><span lang="en">Blur and translucent windows cost the GPU much less, most of all web pages with many <code>backdrop-filter</code> panels: with twelve blurred panels on screen the GPU's waits fell from about 300,000 to under 10,000 a second.</span><span lang="tr">Bulanıklık ve saydam pencereler GPU'yu çok daha az yoruyor; en çok da çok sayıda <code>backdrop-filter</code> paneli olan web sayfaları kazanıyor: ekranda bulanık on iki panel varken GPU'nun beklemeleri saniyede yaklaşık 300.000'den 10.000'in altına indi.</span></li>
+          <li><span lang="en">IntelXe Manager no longer reports a kernel panic after a normal restart; it warns only about a panic in the boot just before.</span><span lang="tr">IntelXe Manager normal bir yeniden başlatmadan sonra artık çekirdek paniği bildirmiyor; yalnızca hemen önceki açılışta yaşanan bir paniği haber veriyor.</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.7" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+      <li id="v0.1.6">
+        <h2>0.1.6</h2>
+        <p class="when"><span lang="en">14 November 2026</span><span lang="tr">14 Kasım 2026</span></p>
+        <p><b><span lang="en">The smooth-desktop release.</span><span lang="tr">Akıcı masaüstü sürümü.</span></b></p>
+        <ul>
+          <li><span lang="en">Scan-out phase 4: WindowServer's composite is no longer read back into system memory every frame. Window smoothness at HiDPI 180 Hz 97.6 → 175.9 fps (late frames 481 of 581 → 13 of 1041); screenshots and recordings still show the current frame.</span><span lang="tr">Scan-out'un 4. aşaması: WindowServer'ın birleştirdiği görüntü artık her karede sistem belleğine geri okunmuyor. HiDPI 180 Hz'de pencere akıcılığı 97,6 → 175,9 fps (geç kalan kareler 581'de 481 → 1041'de 13); ekran görüntüleri ve ekran kayıtları yine güncel kareyi gösteriyor.</span></li>
+          <li><span lang="en">Display boost: a window started after the GPU was idle no longer stutters while the GPU clock ramps up (12 starts from idle: late frames 303 → 13); an idle desktop and 4K60 video draw the same power.</span><span lang="tr">GPU saat takviyesi: GPU boştayken açılan bir pencere, GPU saati yükselirken artık takılmıyor (GPU boştayken 12 açılışta geç kalan kareler 303 → 13); boştaki masaüstü ve 4K60 video oynatma eskisiyle aynı gücü çekiyor.</span></li>
+          <li><span lang="en">Contributed by Theo R. (<code>@td512</code>): a 165 Hz panel starts at 165 Hz (PR #5), and the readback measurement that started phase 4 (PR #4).</span><span lang="tr">Theo R.'nin (<code>@td512</code>) katkıları: 165 Hz'lik bir panel artık 165 Hz'de başlıyor (PR #5); 4. aşamayı başlatan geri okuma ölçümü de onun (PR #4).</span></li>
+          <li><span lang="en">The installers make and remove the system-volume copy's <code>NVMTLDriver.use-library</code> marker themselves (no manual <code>sudo rm</code> after an upgrade), and <code>install.sh</code> compares the system-volume copy's plugin too, not only its Mesa. Metal mesh pipelines work again, with and without an object stage.</span><span lang="tr">Kurulum betikleri sistem diski kopyasının <code>NVMTLDriver.use-library</code> işaretini kendileri oluşturup siliyor (güncellemeden sonra elle <code>sudo rm</code> gerekmiyor); <code>install.sh</code> de sistem diski kopyasının yalnızca Mesa'sını değil, eklentisini de karşılaştırıyor. Metal mesh pipeline'ları, object aşaması olsun olmasın, yeniden çalışıyor.</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.6" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+      <li id="v0.1.5">
+        <h2>0.1.5</h2>
+        <p class="when"><span lang="en">14 November 2026</span><span lang="tr">14 Kasım 2026</span></p>
+        <p><b><span lang="en">The Windows release.</span><span lang="tr">Windows sürümü.</span></b></p>
+        <ul>
+          <li><span lang="en">IntelXe Manager for Windows: stages 2 and 4 from Windows with plans, backups and undo; it builds a first EFI for the PC and writes the macOS USB installer. One set of EFI rules drives every EFI tool.</span><span lang="tr">Windows için IntelXe Manager: 2. ve 4. aşamalar artık Windows'tan da yapılabiliyor; her değişiklik önce planıyla gösteriliyor, yedekleniyor ve geri alınabiliyor. Uygulama bilgisayar için ilk EFI'yi oluşturuyor ve macOS USB kurulum belleğini yazıyor. Bütün EFI araçları tek bir EFI kuralları dosyasına göre çalışıyor.</span></li>
+          <li><span lang="en">New defaults: direct submission, the Metal driver's descriptor-buffer model, video decoding straight through Vulkan Video for H.264, HEVC, AV1 and VP9, the encoders' copy-engine upload. Geekbench 7 Metal 94.8k, OpenCL 90.3k.</span><span lang="tr">Yeni varsayılanlar: doğrudan gönderim, Metal sürücüsünde descriptor buffer modeli, H.264, HEVC, AV1 ve VP9 için doğrudan Vulkan Video üzerinden video kod çözme, kodlayıcılarda kopyalama motoruyla yükleme. Geekbench 7 Metal 94,8k, OpenCL 90,3k.</span></li>
+          <li><span lang="en">Opt-in boot logging, a held boot that shows the firmware's display instead of the Apple logo, a macOS update guard and an opt-in game mode in IntelXe Manager.</span><span lang="tr">İsteğe bağlı açılış günlüğü; hızlandırması durdurulmuş açılışta Apple logosu yerine firmware'in görüntüsü; IntelXe Manager'da bir macOS güncelleme koruması ve isteğe bağlı bir oyun modu.</span></li>
+          <li><span lang="en">The Arc Pro B60 and B50 (untested), and the Xe probe stick for Intel GPUs the driver does not support yet.</span><span lang="tr">Arc Pro B60 ve B50 (denenmedi) ve sürücünün henüz desteklemediği Intel GPU'lar için Xe tarama belleği.</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.5" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+      <li id="v0.1.4">
+        <h2>0.1.4</h2>
+        <p class="when"><span lang="en">11 November 2026</span><span lang="tr">11 Kasım 2026</span></p>
+        <p><b><span lang="en">Faster compute, a setup assistant, signed releases.</span><span lang="tr">Daha hızlı hesaplama, kurulum yardımcısı, imzalı sürümler.</span></b></p>
+        <ul>
+          <li><span lang="en">Metal and OpenCL with less locking per command buffer: Geekbench 7 Metal 89.0k → 95.4k, OpenCL 81.7k → 85.5k; a translator fix doubles a matrix kernel.</span><span lang="tr">Komut arabelleği başına daha az kilitlenmeyle Metal ve OpenCL: Geekbench 7 Metal 89,0k → 95,4k, OpenCL 81,7k → 85,5k; çeviricideki bir düzeltme bir matris kernel'ini iki kat hızlandırıyor.</span></li>
+          <li><span lang="en">IntelXe Manager redesigned, with a setup assistant from a fresh macOS install to a verified driver.</span><span lang="tr">IntelXe Manager yeniden tasarlandı; temiz bir macOS kurulumundan doğrulanmış bir sürücüye kadar yol gösteren bir kurulum yardımcısı eklendi.</span></li>
+          <li><span lang="en">Safari's WebGPU: compute with workgroup memory, GPU-validated render bundles at the speed of direct draws.</span><span lang="tr">Safari'nin WebGPU'su: workgroup belleğiyle hesaplama; GPU'da doğrulanan render bundle'lar doğrudan çizim komutları kadar hızlı.</span></li>
+          <li><span lang="en">Arc B570 (contributed device ID), HybridPM for 12th–14th gen hybrid Intel CPUs, AV1 encoding on by default.</span><span lang="tr">Arc B570 (aygıt kimliği katkıyla geldi), 12.–14. nesil hibrit Intel işlemciler için HybridPM, varsayılan olarak açık AV1 kodlama.</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.4" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+      <li id="v0.1.3">
+        <h2>0.1.3</h2>
+        <p class="when"><span lang="en">6 November 2026</span><span lang="tr">6 Kasım 2026</span></p>
+        <p><b><span lang="en">The display release.</span><span lang="tr">Ekran sürümü.</span></b></p>
+        <ul>
+          <li><span lang="en">Every refresh rate of the monitor from the first boot (180 Hz and Variable on the test monitor).</span><span lang="tr">İlk açılıştan itibaren monitörün bütün yenileme hızları (test monitöründe 180 Hz ve Değişken).</span></li>
+          <li><span lang="en">Optional HiDPI modes at the monitor's full refresh rate.</span><span lang="tr">Monitörün tam yenileme hızında isteğe bağlı HiDPI modları.</span></li>
+          <li><span lang="en">A smoother first half-minute after login: WindowServer keeps its compiled shaders.</span><span lang="tr">Oturum açtıktan sonraki ilk yarım dakika daha akıcı: WindowServer derlediği shader'ları saklıyor.</span></li>
+          <li><span lang="en">Full-range video decoded as full range; 4K hardware decode about 12 times faster in a test harness.</span><span lang="tr">Tam aralıklı (full range) video artık tam aralıkla çözülüyor; 4K donanım kod çözme bir test düzeneğinde yaklaşık 12 kat daha hızlı.</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.3" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+      <li id="v0.1.2">
+        <h2>0.1.2</h2>
+        <p class="when"><span lang="en">6 November 2026</span><span lang="tr">6 Kasım 2026</span></p>
+        <p><b><span lang="en">A security fix, the app, and Zink.</span><span lang="tr">Bir güvenlik düzeltmesi, uygulama ve Zink.</span></b></p>
+        <ul>
+          <li><span lang="en">Security: <code>VM_BIND</code> now refuses unaligned addresses and sizes as Linux xe does (update <code>IntelXe.kext</code> in the EFI).</span><span lang="tr">Güvenlik: <code>VM_BIND</code> artık hizalanmamış adres ve boyutları Linux xe gibi reddediyor (EFI'deki <code>IntelXe.kext</code>'i güncelleyin).</span></li>
+          <li><span lang="en">The IntelXe Manager app; EFI changes from macOS or Windows in your own EFI.</span><span lang="tr">IntelXe Manager uygulaması; EFI değişiklikleri artık kendi EFI'nizde, macOS'tan ya da Windows'tan yapılabiliyor.</span></li>
+          <li><span lang="en">OpenGL through Zink as a package (Minecraft Java); Safari and the desktop widgets back on the GPU.</span><span lang="tr">Ayrı bir paket olarak Zink üzerinden OpenGL (Minecraft Java); Safari ve masaüstü widget'ları yeniden GPU'da çalışıyor.</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.2" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+      <li id="v0.1.1">
+        <h2>0.1.1</h2>
+        <p class="when"><span lang="en">5 November 2026</span><span lang="tr">5 Kasım 2026</span></p>
+        <p><b><span lang="en">No Mac needed to start.</span><span lang="tr">Başlamak için Mac gerekmiyor.</span></b></p>
+        <ul>
+          <li><span lang="en">The install guide rewritten in four stages, each doable from Windows, Linux or macOS; the binaries are 0.1.0's.</span><span lang="tr">Kurulum rehberi dört aşama olarak yeniden yazıldı; her aşama Windows, Linux ya da macOS'tan yapılabiliyor. İkili dosyalar 0.1.0'dakilerle aynı.</span></li>
+          <li><span lang="en">zip packages, and the OpenCore pieces in a separate small <code>-efi.zip</code>.</span><span lang="tr">Paketler zip olarak; OpenCore parçaları ayrı ve küçük bir <code>-efi.zip</code> içinde.</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.1" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+      <li id="v0.1.0">
+        <h2>0.1.0</h2>
+        <p class="when"><span lang="en">5 November 2026</span><span lang="tr">5 Kasım 2026</span></p>
+        <p><b><span lang="en">The first public release.</span><span lang="tr">İlk açık sürüm.</span></b></p>
+        <ul>
+          <li><span lang="en">The desktop composited on the B580, one DisplayPort monitor, VRR, sleep and wake.</span><span lang="tr">Masaüstü B580'de birleştiriliyor; tek DisplayPort monitör, VRR, uyku ve uyanma.</span></li>
+          <li><span lang="en">Metal 3 with ray tracing; Geekbench 7 Metal 92.9k, OpenCL 86.9k.</span><span lang="tr">Ray tracing'li Metal 3; Geekbench 7 Metal 92,9k, OpenCL 86,9k.</span></li>
+          <li><span lang="en">VideoToolbox: H.264, HEVC, AV1 and VP9 decode; H.264, HEVC and AV1 encode.</span><span lang="tr">VideoToolbox: H.264, HEVC, AV1 ve VP9 çözme; H.264, HEVC ve AV1 kodlama.</span></li>
+        </ul>
+        <p><a href="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/tag/v0.1.0" rel="noopener"><span lang="en">Notes and packages</span><span lang="tr">Notlar ve paketler</span></a></p>
+      </li>
+    </ol>
+  </article>
+</main>
+<footer class="footer">
+  <div class="wrap">
+    <div>
+      <a class="brand" href="index.html" style="text-decoration:none;color:var(--ink)"><span>IntelXe <small>for macOS</small></span></a>
+      <p><span lang="en">Experimental and unsupported. Not affiliated with Intel, Apple or NullMoth Systems. Intel and Arc are trademarks of Intel Corporation; macOS and Metal of Apple Inc.</span><span lang="tr">Deneyseldir ve destek verilmez. Intel, Apple ya da NullMoth Systems ile bağlantısı yoktur. Intel ve Arc, Intel Corporation'ın; macOS ve Metal, Apple Inc.'in ticari markalarıdır.</span></p>
+      <p id="privacy"><span lang="en"><b>Privacy:</b> this site sets no cookies and has no analytics or trackers; its fonts are served with it. The download section asks api.github.com once for the latest release.</span><span lang="tr"><b>Gizlilik:</b> bu site çerez kullanmıyor, analiz aracı ya da izleyici içermiyor; yazı tipleri sitenin kendi sunucusundan geliyor. İndirme bölümü son sürümü öğrenmek için api.github.com'a bir kez başvuruyor.</span></p>
+      <p><span lang="en">Our code: MIT. nullmoth-derived parts: PolyForm Noncommercial 1.0.0. Translator: LGPL-3.0-or-later. Fonts: Plus Jakarta Sans and JetBrains Mono (SIL Open Font License, in <code>fonts/</code>).</span><span lang="tr">Kendi kodumuz: MIT. nullmoth'tan türetilen parçalar: PolyForm Noncommercial 1.0.0. Çevirici: LGPL-3.0-or-later. Yazı tipleri: Plus Jakarta Sans ve JetBrains Mono (SIL Open Font License, <code>fonts/</code> içinde).</span></p>
+    </div>
+    <div class="links">
+      <a href="guide/index.html"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+      <a href="apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+      <a href="drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+      <a href="help.html"><span lang="en">Help and FAQ</span><span lang="tr">Yardım ve SSS</span></a>
+      <a href="releases.html"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+      <a href="guide/credits.html"><span lang="en">Credits and licences</span><span lang="tr">Emeği geçenler ve lisanslar</span></a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver/blob/main/docs/ROADMAP.md"><span lang="en">Roadmap</span><span lang="tr">Yol haritası</span></a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver/issues"><span lang="en">Report a problem</span><span lang="tr">Sorun bildir</span></a>
+    </div>
+  </div>
+</footer>
+<script src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Other problems · Guide · intel-gpu-macos-driver</title>
+<meta name="description" content="Other problems with the Intel Arc driver for macOS: the install refuses, the EFI page finds no EFI, the Windows tool will not start; install.sh commands, and how to undo or remove everything.">
+<meta name="theme-color" content="#05070b">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%232fe2ff'/%3E%3Cstop offset='1' stop-color='%237a6bff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='6' y='6' width='20' height='20' rx='5' fill='url(%23g)'/%3E%3Cpath d='M11 2v4M16 2v4M21 2v4M11 26v4M16 26v4M21 26v4M2 11h4M2 16h4M2 21h4M26 11h4M26 16h4M26 21h4' stroke='%232fe2ff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preload" href="../fonts/PlusJakartaSans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../fonts.css">
+<link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+<nav class="nav" aria-label="Main">
+  <a class="brand" href="../index.html">
+    <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="bm" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2fe2ff"/><stop offset="1" stop-color="#7a6bff"/></linearGradient></defs><rect x="6" y="6" width="20" height="20" rx="5" fill="url(#bm)"/><rect x="11" y="11" width="10" height="10" rx="2" fill="#05070b" opacity=".55"/><path d="M11 2v4M16 2v4M21 2v4M11 26v4M16 26v4M21 26v4M2 11h4M2 16h4M2 21h4M26 11h4M26 16h4M26 21h4" stroke="#2fe2ff" stroke-width="2" stroke-linecap="round"/></svg>
+    <span>IntelXe <small>for macOS</small></span>
+  </a>
+  <div class="nav-links">
+    <a href="../guide/index.html" aria-current="page"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+    <a href="../apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+    <a href="../drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+    <a href="../help.html"><span lang="en">Help</span><span lang="tr">Yardım</span></a>
+    <a href="../releases.html"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+    <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+  </div>
+  <div class="nav-right">
+    <div class="lang" role="group" aria-label="Language">
+      <button type="button" data-lang="en" aria-pressed="true">EN</button>
+      <button type="button" data-lang="tr" aria-pressed="false">TR</button>
+    </div>
+    <a class="btn btn-primary btn-small" href="../index.html#download"><span lang="en">Download</span><span lang="tr">İndir</span></a>
+    <details class="menu">
+      <summary aria-label="Menu"><svg viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
+      <nav aria-label="Menu">
+        <a href="../index.html"><span lang="en">Home</span><span lang="tr">Ana sayfa</span></a>
+        <a href="../guide/index.html"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+        <a href="../apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+        <a href="../drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+        <a href="../help.html"><span lang="en">Help</span><span lang="tr">Yardım</span></a>
+        <a href="../releases.html"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+        <a href="../index.html#download"><span lang="en">Download</span><span lang="tr">İndir</span></a>
+        <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+      </nav>
+    </details>
+  </div>
+</nav>
+<main class="doc wrap">
+  <aside class="doc-aside">
+    <div class="doc-search" role="search">
+      <input type="search" id="guide-q" autocomplete="off" spellcheck="false" data-ph-en="Search the guide" data-ph-tr="Rehberde ara" placeholder="Search the guide" aria-label="Search the guide">
+      <div class="doc-results" id="guide-results" hidden></div>
+    </div>
+    <details class="doc-nav" open>
+      <summary><span lang="en">Guide pages</span><span lang="tr">Rehber sayfaları</span></summary>
+      <nav class="doc-side" aria-label="Guide pages">
+        <details class="doc-sec">
+          <summary><span lang="en">Getting started</span><span lang="tr">Başlarken</span></summary>
+          <a href="index.html"><span lang="en">Before you start</span><span lang="tr">Başlamadan önce</span></a>
+          <a href="hardware.html"><span lang="en">Hardware and limits</span><span lang="tr">Donanım ve sınırlar</span></a>
+          <a href="concepts.html"><span lang="en">Concepts</span><span lang="tr">Kavramlar</span></a>
+        </details>
+        <details class="doc-sec">
+          <summary><span lang="en">Installation</span><span lang="tr">Kurulum</span></summary>
+          <ol class="doc-path">
+            <li><a href="macos.html"><span lang="en">Install macOS</span><span lang="tr">macOS&#x27;u kurmak</span></a></li>
+            <li><span class="doc-step"><span lang="en">The driver: choose one way</span><span lang="tr">Sürücü: bir yol seçin</span></span>
+              <ul class="doc-ways">
+                <li><a href="windows-app.html"><span lang="en">The Windows app</span><span lang="tr">Windows uygulaması</span><span class="doc-badge"><span lang="en">recommended</span><span lang="tr">önerilen</span></span></a></li>
+                <li><a href="windows.html"><span lang="en">The Windows script</span><span lang="tr">Windows betiği</span></a></li>
+                <li><a href="driver.html"><span lang="en">From macOS</span><span lang="tr">macOS&#x27;tan</span></a></li>
+              </ul></li>
+            <li><a href="optional.html"><span lang="en">Optional extras</span><span lang="tr">İsteğe bağlı ekler</span></a></li>
+          </ol>
+          <p class="doc-after"><a href="upgrading.html"><span lang="en">Updating</span><span lang="tr">Güncelleme</span></a></p>
+        </details>
+        <details class="doc-sec" open>
+          <summary><span lang="en">Troubleshooting</span><span lang="tr">Sorun giderme</span></summary>
+          <a href="troubleshooting.html"><span lang="en">Find your problem</span><span lang="tr">Sorununuzu bulun</span></a>
+          <a href="boot.html"><span lang="en">Boot and kernel</span><span lang="tr">Açılış ve çekirdek</span></a>
+          <a href="desktop.html"><span lang="en">Desktop and apps</span><span lang="tr">Masaüstü ve uygulamalar</span></a>
+          <a href="other.html" aria-current="page"><span lang="en">Other problems</span><span lang="tr">Diğer sorunlar</span></a>
+          <a href="report.html"><span lang="en">Send a report</span><span lang="tr">Rapor gönderin</span></a>
+        </details>
+        <details class="doc-sec">
+          <summary><span lang="en">Reference</span><span lang="tr">Başvuru</span></summary>
+          <a href="efi.html"><span lang="en">The EFI by hand</span><span lang="tr">EFI&#x27;yi elle düzenlemek</span></a>
+          <a href="tahoe.html"><span lang="en">macOS 26 Tahoe</span><span lang="tr">macOS 26 Tahoe</span></a>
+          <a href="sequoia.html"><span lang="en">macOS 15 Sequoia</span><span lang="tr">macOS 15 Sequoia</span></a>
+          <a href="credits.html"><span lang="en">Credits and licences</span><span lang="tr">Emeği geçenler ve lisanslar</span></a>
+          <a href="support.html"><span lang="en">Supporting the project</span><span lang="tr">Projeye destek olmak</span></a>
+        </details>
+      </nav>
+    </details>
+  </aside>
+  <article class="doc-body">
+    <p class="eyebrow"><span lang="en">Troubleshooting</span><span lang="tr">Sorun giderme</span></p>
+    <h1><span lang="en">Other problems</span><span lang="tr">Diğer sorunlar</span></h1>
+    <p class="lede"><span lang="en">The rest: when a tool refuses to start or finds nothing. The last two sections show how to repair, undo or remove the driver.</span><span lang="tr">Geri kalan durumlar: bir araç çalışmayı reddettiğinde ya da hiçbir şey bulamadığında ne yapılacağı. Son iki bölüm sürücüyü onarmayı, geri almayı ya da kaldırmayı anlatır.</span></p>
+    <div class="todo"><p class="todo-h"><span lang="en">What you do</span><span lang="tr">Yapacaklarınız</span></p>
+      <ol lang="en">
+        <li>Find what you see below and do the steps under <i>The fix</i> in order.</li>
+        <li>To repair, undo or remove the driver, use the app's Driver page or <a href="#install-sh">install.sh</a>; to go back to where you started, follow <a href="#undo">Undo everything</a>.</li>
+        <li>Nothing helps? <a href="report.html">Send a report</a>.</li>
+      </ol>
+      <ol lang="tr">
+        <li>Gördüğünüzü aşağıda bulun ve <i>Çözüm</i> altındaki adımları sırayla uygulayın.</li>
+        <li>Sürücüyü onarmak, geri almak ya da kaldırmak için uygulamanın Sürücü sayfasını ya da <a href="#install-sh">install.sh</a>'i kullanın; başladığınız noktaya dönmek için <a href="#undo">Her şeyi geri almak</a> bölümünü izleyin.</li>
+        <li>Hiçbiri işe yaramadıysa <a href="report.html">rapor gönderin</a>.</li>
+      </ol>
+    </div>
+    <p class="finder-back noindex"><span lang="en">Not sure which entry? <a href="troubleshooting.html">Find your problem</a> by what you see.</span><span lang="tr">Hangi madde olduğundan emin değil misiniz? Gördüğünüz belirtiye göre <a href="troubleshooting.html">sorununuzu bulun</a>.</span></p>
+
+    <section id="sip-amfi">
+      <h2><span lang="en">The install refuses: SIP or AMFI not relaxed</span><span lang="tr">Kurulum çalışmıyor: SIP ya da AMFI gevşetilmemiş</span></h2>
+      <p class="symptom"><span class="k"><span lang="en">You see</span><span lang="tr">Gördüğünüz</span></span><span lang="en">The install refuses to run: <a class="term" href="concepts.html#sip">SIP</a> or <a class="term" href="concepts.html#amfi">AMFI</a> is not relaxed.</span><span lang="tr">Kurulum çalışmayı reddediyor: <a class="term" href="concepts.html#sip">SIP</a> ya da <a class="term" href="concepts.html#amfi">AMFI</a> gevşetilmemiş.</span></p>
+      <div class="checks"><p class="checks-h"><span lang="en">Check first</span><span lang="tr">Önce bakın</span></p>
+        <ul lang="en"><li><code>./install.sh</code> alone checks this and changes nothing. The app's Overview shows the same.</li></ul>
+        <ul lang="tr"><li><code>./install.sh</code> seçeneksiz çalıştırıldığında yalnızca bunu denetler, hiçbir şeyi değiştirmez. Uygulamanın Genel bakış sayfası da aynı bilgiyi gösterir.</li></ul>
+      </div>
+      <p class="fix-h"><span lang="en">The fix</span><span lang="tr">Çözüm</span></p>
+      <div lang="en">
+        <ol><li>Set <code>csr-active-config</code> and <code>amfi_get_out_of_my_way=0x1</code> (<a href="efi.html#settings">stage 2</a>).</li><li>Put both <code>csr-active-config</code> and <code>boot-args</code> in <code>NVRAM &gt; Delete</code>. Then the new values replace the old ones.</li><li>Restart after changing them.</li></ol>
+        <details class="fold why"><summary>Why?</summary><div><p><a class="term" href="concepts.html#stages">Stage 2</a> is not in effect.</p></div></details>
+      </div>
+      <div lang="tr">
+        <ol><li><code>csr-active-config</code> ve <code>amfi_get_out_of_my_way=0x1</code> ayarlarını yapın (<a href="efi.html#settings">2. aşama</a>).</li><li>Hem <code>csr-active-config</code>'i hem de <code>boot-args</code>'ı <code>NVRAM &gt; Delete</code> listesine ekleyin. Böylece yeni değerler eskilerin yerine geçer.</li><li>Değiştirdikten sonra yeniden başlatın.</li></ol>
+        <details class="fold why"><summary>Neden?</summary><div><p><a class="term" href="concepts.html#stages">2. aşama</a> devrede değil.</p></div></details>
+      </div>
+    </section>
+
+    <section id="no-efi">
+      <h2><span lang="en">The app's EFI page finds no EFI</span><span lang="tr">Uygulamanın EFI sayfası EFI bulamıyor</span></h2>
+      <p class="symptom"><span class="k"><span lang="en">You see</span><span lang="tr">Gördüğünüz</span></span><span lang="en">The app's <a class="term" href="concepts.html#efi">EFI</a> page does not know which EFI <a class="term" href="concepts.html#opencore">OpenCore</a> booted from.</span><span lang="tr">Uygulamanın <a class="term" href="concepts.html#efi">EFI</a> sayfası <a class="term" href="concepts.html#opencore">OpenCore</a>'un hangi EFI'den açıldığını bilmiyor.</span></p>
+      <p class="fix-h"><span lang="en">The fix</span><span lang="tr">Çözüm</span></p>
+      <div lang="en">
+        <ul><li>Choose the EFI partition from the app's list. It shows each with its disk's name and size.</li><li>Or pick a folder with <i>Use an EFI folder…</i>, for example a USB stick's.</li></ul>
+        <details class="fold why"><summary>Why does OpenCore not record it?</summary><div><p>OpenCore did not record which EFI it booted from. It records it only when <code>Misc &gt; Security &gt; ExposeSensitiveData</code> includes 1. The stage-4 change also adds 1 to <code>ExposeSensitiveData</code>, so that the next boots record it.</p><p>Disk numbers are never used: they change between boots.</p></div></details>
+      </div>
+      <div lang="tr">
+        <ul><li>EFI bölümünü uygulamanın listesinden seçin. Liste her bölümü disk adı ve boyutuyla gösterir.</li><li>Ya da <i>Bir EFI klasörü kullan…</i> ile bir klasör seçin, örneğin bir USB belleğin EFI klasörünü.</li></ul>
+        <details class="fold why"><summary>OpenCore bunu neden kaydetmemiş?</summary><div><p>OpenCore hangi EFI'den açıldığını kaydetmemiş. Bunu yalnızca <code>Misc &gt; Security &gt; ExposeSensitiveData</code> değeri 1'i içeriyorsa kaydeder. 4. aşamanın değişikliği <code>ExposeSensitiveData</code>'ya 1'i de ekler; böylece sonraki açılışlarda bu bilgi kaydedilir.</p><p>Disk numaraları hiçbir zaman kullanılmıyor, çünkü açılıştan açılışa değişiyorlar.</p></div></details>
+      </div>
+    </section>
+
+    <section id="windows-scripts">
+      <h2><span lang="en">Windows: "running scripts is disabled"</span><span lang="tr">Windows: "running scripts is disabled"</span></h2>
+      <p class="symptom"><span class="k"><span lang="en">You see</span><span lang="tr">Gördüğünüz</span></span><span lang="en">Windows refuses to run <code>IntelXe-EFI.ps1</code>: "running scripts is disabled".</span><span lang="tr">Windows <code>IntelXe-EFI.ps1</code>'i çalıştırmıyor: "running scripts is disabled".</span></p>
+      <p class="fix-h"><span lang="en">The fix</span><span lang="tr">Çözüm</span></p>
+      <div lang="en">
+        <ol><li>Start <code>IntelXe-EFI.ps1</code> from a PowerShell window with this. It allows that one run only:
+<pre><code>powershell -ExecutionPolicy Bypass -File .\IntelXe-EFI.ps1</code></pre></li><li>Downloaded the file with a browser? Run <code>Unblock-File .\IntelXe-EFI.ps1</code> once.</li><li>Mounting an EFI partition needs administrator rights (<i>Restart as administrator</i>).</li></ol><p>Details: <a href="windows.html#start">The Windows script</a>.</p>
+      </div>
+      <div lang="tr">
+        <ol><li><code>IntelXe-EFI.ps1</code>'i bir PowerShell penceresinden şu komutla başlatın. İzin yalnızca bu çalıştırma için geçerlidir:
+<pre><code>powershell -ExecutionPolicy Bypass -File .\IntelXe-EFI.ps1</code></pre></li><li>Dosyayı tarayıcıyla mı indirdiniz? Bir kez <code>Unblock-File .\IntelXe-EFI.ps1</code> çalıştırın.</li><li>Bir EFI bölümünü bağlamak için yönetici hakları gerekir (<i>Restart as administrator</i>).</li></ol><p>Ayrıntılar: <a href="windows.html#start">Windows betiği</a>.</p>
+      </div>
+    </section>
+
+    <section id="install-sh">
+      <h2><span lang="en">Other install.sh commands</span><span lang="tr">install.sh'in diğer komutları</span></h2>
+      <div lang="en">
+        <p>In the package folder (the app's Driver page has the same as buttons):</p>
+      </div>
+      <div lang="tr">
+        <p>Paket klasöründe çalıştırın (uygulamanın Sürücü sayfasında aynı işler düğme olarak var):</p>
+      </div>
+      <div class="table cmds"><table>
+        <thead><tr><th><span lang="en">Command</span><span lang="tr">Komut</span></th><th><span lang="en">What it does</span><span lang="tr">Ne yapar</span></th></tr></thead>
+        <tbody>
+          <tr><td><code>./install.sh --status</code></td><td><span lang="en">Compares what is installed with this package and changes nothing.</span><span lang="tr">Kurulu olanları bu paketle karşılaştırır, hiçbir şeyi değiştirmez.</span></td></tr>
+          <tr><td><code>sudo ./install.sh --repair</code></td><td><span lang="en">Puts back installed files that differ from the package and leaves the last backup alone.</span><span lang="tr">Kurulu dosyalardan paketle uyuşmayanları paketten yeniden kopyalar, son yedeğe dokunmaz.</span></td></tr>
+          <tr><td><code>sudo ./install.sh --uninstall</code></td><td><span lang="en">Removes the <a class="term" href="concepts.html#kext">kexts</a> and the <a class="term" href="concepts.html#metal-plugin">Metal driver</a> from <code>/Library</code> and keeps the backups.</span><span lang="tr"><a class="term" href="concepts.html#kext">Kext</a>'leri ve <a class="term" href="concepts.html#metal-plugin">Metal sürücüsünü</a> <code>/Library</code>'den siler, yedekleri saklar.</span></td></tr>
+          <tr><td><code>sudo ./install.sh --undo</code></td><td><span lang="en">Goes back to what the last install replaced.</span><span lang="tr">Son kurulumun değiştirdiği dosyaları eski hâline getirir.</span></td></tr>
+        </tbody>
+      </table></div>
+      <div class="callout warning" role="note"><p lang="en"><b>After <code>--uninstall</code>, remove <code>IntelXe.kext</code> from the EFI before you reboot.</b></p><p lang="tr"><b><code>--uninstall</code>'dan sonra, yeniden başlatmadan önce <code>IntelXe.kext</code>'i EFI'den çıkarın.</b></p></div>
+      <figure class="gal shot small"><div class="shot-theme" role="group" aria-label="Screenshot: dark or light" data-al-en="Screenshot: dark or light" data-al-tr="Ekran görüntüsü: koyu ya da açık" hidden><button type="button" data-shot-theme="dark" aria-pressed="true"><span lang="en">Dark</span><span lang="tr">Koyu</span></button><button type="button" data-shot-theme="light" aria-pressed="false"><span lang="en">Light</span><span lang="tr">Açık</span></button></div><a class="gal-item" href="../images/mac/dark/driver.png" data-light="../images/mac/light/driver.png"><img class="shot" src="../images/mac/dark/driver.png" width="1400" height="1004" loading="lazy" alt="IntelXe Manager&#x27;s Driver page: the 0.1.6 package, the same as installed; Install this package, Repair, Check, Undo the last install, Uninstall" data-alt-en="IntelXe Manager&#x27;s Driver page: the 0.1.6 package, the same as installed; Install this package, Repair, Check, Undo the last install, Uninstall" data-alt-tr="IntelXe Manager&#x27;ın Sürücü sayfası: 0.1.6 paketi, kurulu sürümle aynı; paketi kurma, onarma, denetleme, son kurulumu geri alma ve kaldırma düğmeleri"></a><figcaption><span lang="en">The Driver page has the same as buttons: <i>Repair</i>, <i>Check</i>, <i>Undo the last install</i> and <i>Uninstall</i>.</span><span lang="tr">Sürücü sayfasında aynı işler düğme olarak var (İngilizce arayüz): <i>Repair</i>, <i>Check</i>, <i>Undo the last install</i> ve <i>Uninstall</i>.</span></figcaption></figure>
+    </section>
+
+    <section id="undo">
+      <h2><span lang="en">Undo everything</span><span lang="tr">Her şeyi geri almak</span></h2>
+      <ol class="strip noindex">
+        <li><b><span lang="en">The driver</span><span lang="tr">Sürücü</span></b><span lang="en"><code>sudo ./install.sh --undo</code></span><span lang="tr"><code>sudo ./install.sh --undo</code></span></li>
+        <li><b><span lang="en">The EFI</span><span lang="tr">EFI</span></b><span lang="en"><code>IntelXe.kext</code> and <code>SSDT-ARCOFF.aml</code> out.</span><span lang="tr"><code>IntelXe.kext</code> ve <code>SSDT-ARCOFF.aml</code>'i çıkarın.</span></li>
+        <li><b><span lang="en">Reboot</span><span lang="tr">Yeniden başlatın</span></b></li>
+        <li><b><span lang="en">The extras</span><span lang="tr">Ekler</span></b><span lang="en">If you added them.</span><span lang="tr">Eklediyseniz.</span></li>
+      </ol>
+      <div lang="en">
+        <ol><li>Undo the driver: <code>sudo ./install.sh --undo</code>.</li><li>Remove <code>IntelXe.kext</code> and <code>SSDT-ARCOFF.aml</code> from the EFI: the app's EFI page (<i>Undo</i>), <code>sudo ./efi.sh --undo</code>, <code>IntelXe-EFI.ps1</code>'s <i>Undo last change...</i>, or by hand. Each undo goes one change further back.</li><li>Reboot.</li><li>If you added them, also remove:<ul><li>the <a class="term" href="concepts.html#system-volume">system-volume</a> copy: the Driver page's <i>Safari and WebKit</i>;</li><li>the Zink package: <code>sudo ./install.sh --undo</code> in its folder (it turns <code>--global-gl</code> off first);</li><li>the HiDPI modes: <code>sudo ./hidpi.sh --off</code>.</li></ul></li></ol>
+      </div>
+      <div lang="tr">
+        <ol><li>Sürücüyü geri alın: <code>sudo ./install.sh --undo</code>.</li><li><code>IntelXe.kext</code> ve <code>SSDT-ARCOFF.aml</code>'i EFI'den çıkarın: uygulamanın EFI sayfası (<i>Geri al</i>), <code>sudo ./efi.sh --undo</code>, <code>IntelXe-EFI.ps1</code>'in <i>Undo last change...</i> düğmesi ya da elle. Her geri alma bir önceki değişikliğe döner.</li><li>Yeniden başlatın.</li><li>Eklediyseniz bunları da kaldırın:<ul><li><a class="term" href="concepts.html#system-volume">sistem diski</a> kopyası: Sürücü sayfasında <i>Safari ve WebKit</i>;</li><li>Zink paketi: kendi klasöründe <code>sudo ./install.sh --undo</code> (önce <code>--global-gl</code>'u kendisi kapatır);</li><li>HiDPI modları: <code>sudo ./hidpi.sh --off</code>.</li></ul></li></ol>
+      </div>
+      <div class="callout note" role="note"><p lang="en">The stage 2 settings stay in <code>config.plist</code> until you change them back.</p><p lang="tr">2. aşamanın ayarları, siz eski hâline getirene kadar <code>config.plist</code>'te kalır.</p></div>
+    </section>
+    <nav class="doc-pn" aria-label="Previous and next page"><a class="prev" href="desktop.html"><small><span lang="en">Previous</span><span lang="tr">Önceki</span></small><span lang="en">Desktop and apps</span><span lang="tr">Masaüstü ve uygulamalar</span></a><a class="next" href="report.html"><small><span lang="en">Next</span><span lang="tr">Sonraki</span></small><span lang="en">Send a report</span><span lang="tr">Rapor gönderin</span></a></nav>
+  </article>
+</main>
+<footer class="footer">
+  <div class="wrap">
+    <div>
+      <a class="brand" href="../index.html" style="text-decoration:none;color:var(--ink)"><span>IntelXe <small>for macOS</small></span></a>
+      <p><span lang="en">Experimental and unsupported. Not affiliated with Intel, Apple or NullMoth Systems. Intel and Arc are trademarks of Intel Corporation; macOS and Metal of Apple Inc.</span><span lang="tr">Deneyseldir ve destek verilmez. Intel, Apple ya da NullMoth Systems ile bağlantısı yoktur. Intel ve Arc, Intel Corporation'ın; macOS ve Metal, Apple Inc.'in ticari markalarıdır.</span></p>
+      <p id="privacy"><span lang="en"><b>Privacy:</b> this site sets no cookies and has no analytics or trackers; its fonts are served with it. The download section asks api.github.com once for the latest release.</span><span lang="tr"><b>Gizlilik:</b> bu site çerez kullanmıyor, analiz aracı ya da izleyici içermiyor; yazı tipleri sitenin kendi sunucusundan geliyor. İndirme bölümü son sürümü öğrenmek için api.github.com'a bir kez başvuruyor.</span></p>
+      <p><span lang="en">Our code: MIT. nullmoth-derived parts: PolyForm Noncommercial 1.0.0. Translator: LGPL-3.0-or-later. Fonts: Plus Jakarta Sans and JetBrains Mono (SIL Open Font License, in <code>fonts/</code>).</span><span lang="tr">Kendi kodumuz: MIT. nullmoth'tan türetilen parçalar: PolyForm Noncommercial 1.0.0. Çevirici: LGPL-3.0-or-later. Yazı tipleri: Plus Jakarta Sans ve JetBrains Mono (SIL Open Font License, <code>fonts/</code> içinde).</span></p>
+    </div>
+    <div class="links">
+      <a href="../guide/index.html"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+      <a href="../apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+      <a href="../drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+      <a href="../help.html"><span lang="en">Help and FAQ</span><span lang="tr">Yardım ve SSS</span></a>
+      <a href="../releases.html"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+      <a href="../guide/credits.html"><span lang="en">Credits and licences</span><span lang="tr">Emeği geçenler ve lisanslar</span></a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver/blob/main/docs/ROADMAP.md"><span lang="en">Roadmap</span><span lang="tr">Yol haritası</span></a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver/issues"><span lang="en">Report a problem</span><span lang="tr">Sorun bildir</span></a>
+    </div>
+  </div>
+</footer>
+<script src="../main.js"></script>
+</body>
+</html>

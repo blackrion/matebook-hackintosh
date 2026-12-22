@@ -1,0 +1,7 @@
+# B580: which processes get the B580 Metal device (-Name denies, !Name = only when armed; NVMTL_ENABLE=1 bypasses)
+# WebKit's GPU process has Metal only from the optional system-volume copy (its sandbox refuses /Library). The 4-5 Nov
+# denials here (Safari's GPU process, the Dock's icon renderer, NotificationCenter) ended with the translator's material
+# fix and the plugin's fc spec key fix.
+mtl_smoke
+!WindowServer
+!*

@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install macOS · Guide · intel-gpu-macos-driver</title>
+<meta name="description" content="Stage 1: install macOS on a PC with an Intel Arc B580 or B570 using a plain OpenCore EFI, before the driver.">
+<meta name="theme-color" content="#05070b">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%232fe2ff'/%3E%3Cstop offset='1' stop-color='%237a6bff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='6' y='6' width='20' height='20' rx='5' fill='url(%23g)'/%3E%3Cpath d='M11 2v4M16 2v4M21 2v4M11 26v4M16 26v4M21 26v4M2 11h4M2 16h4M2 21h4M26 11h4M26 16h4M26 21h4' stroke='%232fe2ff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preload" href="../fonts/PlusJakartaSans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../fonts.css">
+<link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+<nav class="nav" aria-label="Main">
+  <a class="brand" href="../index.html">
+    <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="bm" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2fe2ff"/><stop offset="1" stop-color="#7a6bff"/></linearGradient></defs><rect x="6" y="6" width="20" height="20" rx="5" fill="url(#bm)"/><rect x="11" y="11" width="10" height="10" rx="2" fill="#05070b" opacity=".55"/><path d="M11 2v4M16 2v4M21 2v4M11 26v4M16 26v4M21 26v4M2 11h4M2 16h4M2 21h4M26 11h4M26 16h4M26 21h4" stroke="#2fe2ff" stroke-width="2" stroke-linecap="round"/></svg>
+    <span>IntelXe <small>for macOS</small></span>
+  </a>
+  <div class="nav-links">
+    <a href="../guide/index.html" aria-current="page"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+    <a href="../apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+    <a href="../drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+    <a href="../help.html"><span lang="en">Help</span><span lang="tr">Yardım</span></a>
+    <a href="../releases.html"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+    <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+  </div>
+  <div class="nav-right">
+    <div class="lang" role="group" aria-label="Language">
+      <button type="button" data-lang="en" aria-pressed="true">EN</button>
+      <button type="button" data-lang="tr" aria-pressed="false">TR</button>
+    </div>
+    <a class="btn btn-primary btn-small" href="../index.html#download"><span lang="en">Download</span><span lang="tr">İndir</span></a>
+    <details class="menu">
+      <summary aria-label="Menu"><svg viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
+      <nav aria-label="Menu">
+        <a href="../index.html"><span lang="en">Home</span><span lang="tr">Ana sayfa</span></a>
+        <a href="../guide/index.html"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+        <a href="../apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+        <a href="../drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+        <a href="../help.html"><span lang="en">Help</span><span lang="tr">Yardım</span></a>
+        <a href="../releases.html"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+        <a href="../index.html#download"><span lang="en">Download</span><span lang="tr">İndir</span></a>
+        <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+      </nav>
+    </details>
+  </div>
+</nav>
+<main class="doc wrap">
+  <aside class="doc-aside">
+    <div class="doc-search" role="search">
+      <input type="search" id="guide-q" autocomplete="off" spellcheck="false" data-ph-en="Search the guide" data-ph-tr="Rehberde ara" placeholder="Search the guide" aria-label="Search the guide">
+      <div class="doc-results" id="guide-results" hidden></div>
+    </div>
+    <details class="doc-nav" open>
+      <summary><span lang="en">Guide pages</span><span lang="tr">Rehber sayfaları</span></summary>
+      <nav class="doc-side" aria-label="Guide pages">
+        <details class="doc-sec">
+          <summary><span lang="en">Getting started</span><span lang="tr">Başlarken</span></summary>
+          <a href="index.html"><span lang="en">Before you start</span><span lang="tr">Başlamadan önce</span></a>
+          <a href="hardware.html"><span lang="en">Hardware and limits</span><span lang="tr">Donanım ve sınırlar</span></a>
+          <a href="concepts.html"><span lang="en">Concepts</span><span lang="tr">Kavramlar</span></a>
+        </details>
+        <details class="doc-sec" open>
+          <summary><span lang="en">Installation</span><span lang="tr">Kurulum</span></summary>
+          <ol class="doc-path">
+            <li><a href="macos.html" aria-current="page"><span lang="en">Install macOS</span><span lang="tr">macOS&#x27;u kurmak</span></a></li>
+            <li><span class="doc-step"><span lang="en">The driver: choose one way</span><span lang="tr">Sürücü: bir yol seçin</span></span>
+              <ul class="doc-ways">
+                <li><a href="windows-app.html"><span lang="en">The Windows app</span><span lang="tr">Windows uygulaması</span><span class="doc-badge"><span lang="en">recommended</span><span lang="tr">önerilen</span></span></a></li>
+                <li><a href="windows.html"><span lang="en">The Windows script</span><span lang="tr">Windows betiği</span></a></li>
+                <li><a href="driver.html"><span lang="en">From macOS</span><span lang="tr">macOS&#x27;tan</span></a></li>
+              </ul></li>
+            <li><a href="optional.html"><span lang="en">Optional extras</span><span lang="tr">İsteğe bağlı ekler</span></a></li>
+          </ol>
+          <p class="doc-after"><a href="upgrading.html"><span lang="en">Updating</span><span lang="tr">Güncelleme</span></a></p>
+        </details>
+        <details class="doc-sec">
+          <summary><span lang="en">Troubleshooting</span><span lang="tr">Sorun giderme</span></summary>
+          <a href="troubleshooting.html"><span lang="en">Find your problem</span><span lang="tr">Sorununuzu bulun</span></a>
+          <a href="boot.html"><span lang="en">Boot and kernel</span><span lang="tr">Açılış ve çekirdek</span></a>
+          <a href="desktop.html"><span lang="en">Desktop and apps</span><span lang="tr">Masaüstü ve uygulamalar</span></a>
+          <a href="other.html"><span lang="en">Other problems</span><span lang="tr">Diğer sorunlar</span></a>
+          <a href="report.html"><span lang="en">Send a report</span><span lang="tr">Rapor gönderin</span></a>
+        </details>
+        <details class="doc-sec">
+          <summary><span lang="en">Reference</span><span lang="tr">Başvuru</span></summary>
+          <a href="efi.html"><span lang="en">The EFI by hand</span><span lang="tr">EFI&#x27;yi elle düzenlemek</span></a>
+          <a href="tahoe.html"><span lang="en">macOS 26 Tahoe</span><span lang="tr">macOS 26 Tahoe</span></a>
+          <a href="sequoia.html"><span lang="en">macOS 15 Sequoia</span><span lang="tr">macOS 15 Sequoia</span></a>
+          <a href="credits.html"><span lang="en">Credits and licences</span><span lang="tr">Emeği geçenler ve lisanslar</span></a>
+          <a href="support.html"><span lang="en">Supporting the project</span><span lang="tr">Projeye destek olmak</span></a>
+        </details>
+      </nav>
+    </details>
+  </aside>
+  <article class="doc-body">
+    <nav class="stagebar noindex" aria-label="Install stages" data-al-en="Install stages" data-al-tr="Kurulum aşamaları"><p class="stagebar-now"><span lang="en">Stage 1 of 4</span><span lang="tr">1. aşama (toplam 4)</span></p><ol><li class="on" aria-current="step"><a href="#firmware"><b>1</b><span lang="en">Install macOS</span><span lang="tr">macOS&#x27;u kurmak</span></a></li><li><a href="efi.html#settings"><b>2</b><span lang="en">Settings</span><span lang="tr">Ayarlar</span></a></li><li><a href="driver.html"><b>3</b><span lang="en">The driver</span><span lang="tr">Sürücü</span></a></li><li><a href="driver.html#stage4"><b>4</b><span lang="en">IntelXe.kext</span><span lang="tr">IntelXe.kext</span></a></li></ol></nav>
+    <p class="eyebrow"><span lang="en">Installation</span><span lang="tr">Kurulum</span></p>
+    <h1><span lang="en">Install macOS</span><span lang="tr">macOS&#x27;u kurmak</span></h1>
+    <p class="lede"><span lang="en"><a class="term" href="concepts.html#stages">Stage 1</a>: macOS on the PC with a plain <a class="term" href="concepts.html#opencore">OpenCore</a> EFI, nothing of the driver yet. The installer runs on the Arc card's firmware output; no integrated GPU is needed. On a Windows PC, the Windows app can do this step for you: <a href="windows-app.html">The Windows app, step by step</a>.</span><span lang="tr"><a class="term" href="concepts.html#stages">1. aşama</a>: macOS'u bilgisayara sade bir <a class="term" href="concepts.html#opencore">OpenCore</a> EFI'siyle kurmak; sürücünün hiçbir parçası henüz yok. Kurulum programı Arc kartının UEFI çıktısında çalışır; dahili GPU gerekmez. Bilgisayarda Windows varsa bu adımı Windows uygulaması sizin yerinize yapabilir: <a href="windows-app.html">Windows uygulamasıyla adım adım</a>.</span></p>
+    <div class="todo"><p class="todo-h"><span lang="en">What you do</span><span lang="tr">Yapacaklarınız</span></p>
+      <ol lang="en">
+        <li>In the firmware: Above 4G decoding and Resizable BAR on, CSM off (<a href="#firmware">1</a>).</li>
+        <li>Make the USB installer with Dortania's guide (<a href="#installer">2</a>).</li>
+        <li>Build a plain EFI with two settings for the card (<a href="#efi">3</a>).</li>
+        <li>Install macOS, then turn on Remote Login (<a href="#install">4</a>).</li>
+        <li>Go on to stages 2 to 4 (<a href="#next">Next</a>).</li>
+      </ol>
+      <ol lang="tr">
+        <li>BIOS'ta Above 4G Decoding ile Resizable BAR'ı açın, CSM'i kapatın (<a href="#firmware">1</a>).</li>
+        <li>USB kurulum belleğini Dortania'nın rehberiyle hazırlayın (<a href="#installer">2</a>).</li>
+        <li>Kart için iki ayarı olan sade bir EFI hazırlayın (<a href="#efi">3</a>).</li>
+        <li>macOS'u kurun, ardından Uzaktan Giriş'i açın (<a href="#install">4</a>).</li>
+        <li>2.-4. aşamalara geçin (<a href="#next">Sırada</a>).</li>
+      </ol>
+    </div>
+    <dl class="summary"><div class="need"><dt><span lang="en">You need</span><span lang="tr">Gerekenler</span></dt><dd><span lang="en">A PC OpenCore can boot macOS on, with the Arc card and one monitor on its DisplayPort; a USB stick for the installer; <a href="https://dortania.github.io/OpenCore-Install-Guide/" rel="noopener">Dortania's OpenCore Install Guide</a>; from Windows or Linux, a network connection that works in recovery</span><span lang="tr">OpenCore'un macOS açabildiği, Arc kartı takılı ve DisplayPort çıkışında tek monitör olan bir bilgisayar; kurulum için bir USB bellek; <a href="https://dortania.github.io/OpenCore-Install-Guide/" rel="noopener">Dortania'nın OpenCore rehberi</a>; Windows ya da Linux'tan hazırlıyorsanız recovery'de çalışan bir ağ bağlantısı</span></dd></div><div class="takes"><dt><span lang="en">Takes</span><span lang="tr">Süre</span></dt><dd><span lang="en">The macOS install and its setup assistant; from Windows or Linux, recovery downloads macOS during the install.</span><span lang="tr">macOS kurulumu ve Kurulum Yardımcısı; bellek Windows ya da Linux'ta hazırlandıysa macOS, kurulum sırasında recovery üzerinden indirilir.</span></dd></div><div class="result"><dt><span lang="en">Result</span><span lang="tr">Sonuç</span></dt><dd><span lang="en">macOS on the card's firmware output: one resolution, no acceleration, everything slow, no sleep yet. That is expected.</span><span lang="tr">Kartın UEFI çıktısında çalışan bir macOS: tek çözünürlük, hızlandırma yok, her şey yavaş, uyku henüz çalışmıyor. Bu aşamada beklenen durum bu.</span></dd></div></dl>
+
+    <section id="firmware">
+      <h2><span lang="en">1. Firmware settings</span><span lang="tr">1. Firmware ayarları</span></h2>
+      <div lang="en">
+        <p>In your firmware (BIOS) settings:</p>
+        <ol>
+          <li><a class="term" href="concepts.html#rebar">Above 4G decoding</a> <b>on</b>.</li>
+          <li>Resizable BAR <b>on</b>.</li>
+          <li>CSM <b>off</b>.</li>
+          <li>The rest as Dortania describes for your platform.</li>
+        </ol>
+      </div>
+      <div lang="tr">
+        <p>BIOS ayarlarınızda:</p>
+        <ol>
+          <li><a class="term" href="concepts.html#rebar">Above 4G Decoding</a> <b>açık</b>.</li>
+          <li>Resizable BAR <b>açık</b>.</li>
+          <li>CSM <b>kapalı</b>.</li>
+          <li>Gerisini Dortania'nın platformunuz için anlattığı gibi ayarlayın.</li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="installer">
+      <h2><span lang="en">2. The USB installer</span><span lang="tr">2. USB kurulum belleği</span></h2>
+      <div lang="en">
+        <p>Follow Dortania for the system you have:</p>
+        <ul>
+          <li><a href="https://dortania.github.io/OpenCore-Install-Guide/installer-guide/windows-install.html" rel="noopener">on Windows</a> or <a href="https://dortania.github.io/OpenCore-Install-Guide/installer-guide/linux-install.html" rel="noopener">on Linux</a>: the PC needs a network connection that works in recovery (Ethernet with the right <a class="term" href="concepts.html#kext">kext</a>, or a Wi-Fi kext);</li>
+          <li><a href="https://dortania.github.io/OpenCore-Install-Guide/installer-guide/mac-install.html" rel="noopener">on macOS</a>: the full installer.</li>
+        </ul>
+        <details class="fold why"><summary>Why a network connection from Windows or Linux?</summary><div><p>Both fetch macOS recovery with <code>macrecovery.py</code>. Recovery downloads macOS during the install.</p></div></details>
+      </div>
+      <div lang="tr">
+        <p>Elinizdeki sisteme göre Dortania'yı izleyin:</p>
+        <ul>
+          <li><a href="https://dortania.github.io/OpenCore-Install-Guide/installer-guide/windows-install.html" rel="noopener">Windows'ta</a> ya da <a href="https://dortania.github.io/OpenCore-Install-Guide/installer-guide/linux-install.html" rel="noopener">Linux'ta</a>: bilgisayarın recovery'de çalışan bir ağ bağlantısı olmalı (doğru <a class="term" href="concepts.html#kext">kext</a>'le Ethernet ya da bir Wi-Fi kext'i);</li>
+          <li><a href="https://dortania.github.io/OpenCore-Install-Guide/installer-guide/mac-install.html" rel="noopener">macOS'ta</a>: tam kurulum programıyla.</li>
+        </ul>
+        <details class="fold why"><summary>Windows ya da Linux'ta neden ağ bağlantısı gerekiyor?</summary><div><p>İkisi de macOS recovery'yi <code>macrecovery.py</code> ile indiriyor. macOS'un kendisi de kurulum sırasında recovery üzerinden internetten iniyor.</p></div></details>
+      </div>
+    </section>
+
+    <section id="efi">
+      <h2><span lang="en">3. The EFI</span><span lang="tr">3. EFI</span></h2>
+      <div lang="en">
+        <ol>
+          <li>Build it as Dortania describes for your CPU and board.</li>
+          <li>Add nothing for the card yet: no <code>DeviceProperties</code> and no WhateverGreen settings for it.</li>
+          <li>Keep <code>UEFI &gt; Output &gt; ReconnectGraphicsOnConnect = false</code>.</li>
+          <li>Set <code>Booter &gt; Quirks &gt; ResizeAppleGpuBars = 10</code>.</li>
+        </ol>
+        <details class="fold"><summary>A 12th to 14th generation CPU (Alder Lake, Raptor Lake)?</summary><div><p>Dortania has no page for them. Its newest desktop page is <a href="https://dortania.github.io/OpenCore-Install-Guide/config.plist/comet-lake.html" rel="noopener">Comet Lake</a>. Use that page plus the <a href="https://github.com/yusufklncc/intel-gpu-macos-driver/tree/main/efi/sample-z790" rel="noopener">sample of the test machine</a> (Z790, i7-14700K).</p></div></details>
+        <details class="fold"><summary>What is in the sample of the test machine?</summary><div><p>Its config without serial numbers, the <a class="term" href="concepts.html#ssdt">SSDT</a> sources, the kext list with versions, and what it changes for the installer.</p></div></details>
+        <details class="fold"><summary>Making the EFI on Windows or Linux?</summary><div><p>The tools run on Windows too: <a href="https://github.com/corpnewt/SSDTTime" rel="noopener">SSDTTime</a> (the SSDTs from your board's DSDT; Windows and Linux can dump the DSDT), <a href="https://github.com/USBToolBox/tool" rel="noopener">USBToolBox</a> (USB map, on Windows) and <a href="https://github.com/corpnewt/GenSMBIOS" rel="noopener">GenSMBIOS</a> (serial numbers).</p></div></details>
+        <details class="fold why"><summary>Why these two settings?</summary><div><p>They are the two settings for the card already now. Dortania's sample has <code>ReconnectGraphicsOnConnect</code> so. Dortania's default for <code>ResizeAppleGpuBars</code> is <code>-1</code>. <a href="efi.html#settings">Stage 2</a> explains both.</p><p><b>How far this was tested:</b> The test machine installed macOS with both settings. With <code>-1</code> and Resizable BAR on, the install on the B580 was not tried.</p></div></details>
+      </div>
+      <div lang="tr">
+        <ol>
+          <li>İşlemcinize ve anakartınıza göre Dortania'nın anlattığı gibi hazırlayın.</li>
+          <li>Şimdilik karta özel bir şey eklemeyin: kart için ne <code>DeviceProperties</code> ne de WhateverGreen ayarı gerekiyor.</li>
+          <li><code>UEFI &gt; Output &gt; ReconnectGraphicsOnConnect</code> ayarını <code>false</code> bırakın.</li>
+          <li><code>Booter &gt; Quirks &gt; ResizeAppleGpuBars = 10</code> yapın.</li>
+        </ol>
+        <details class="fold"><summary>İşlemciniz 12.-14. nesil mi (Alder Lake, Raptor Lake)?</summary><div><p>Dortania'nın bunlar için ayrı sayfası yok. En yeni masaüstü sayfası <a href="https://dortania.github.io/OpenCore-Install-Guide/config.plist/comet-lake.html" rel="noopener">Comet Lake</a>. O sayfayla birlikte <a href="https://github.com/yusufklncc/intel-gpu-macos-driver/tree/main/efi/sample-z790" rel="noopener">test makinesinin örnek yapılandırmasını</a> (Z790, i7-14700K) kullanın.</p></div></details>
+        <details class="fold"><summary>Test makinesinin örnek yapılandırmasında neler var?</summary><div><p>Seri numaraları çıkarılmış <code>config.plist</code>, <a class="term" href="concepts.html#ssdt">SSDT</a> kaynakları, sürümleriyle birlikte kext listesi ve kurulum programı için nelerin değiştirildiği.</p></div></details>
+        <details class="fold"><summary>EFI'yi Windows ya da Linux'ta mı hazırlıyorsunuz?</summary><div><p>Gereken araçlar Windows'ta da çalışıyor: <a href="https://github.com/corpnewt/SSDTTime" rel="noopener">SSDTTime</a> (anakartınızın DSDT'sinden SSDT'leri üretir; DSDT'nin dökümünü Windows'ta da Linux'ta da alabilirsiniz), <a href="https://github.com/USBToolBox/tool" rel="noopener">USBToolBox</a> (USB haritası, Windows'ta) ve <a href="https://github.com/corpnewt/GenSMBIOS" rel="noopener">GenSMBIOS</a> (seri numaraları).</p></div></details>
+        <details class="fold why"><summary>Neden bu iki ayar?</summary><div><p>Kart için şimdiden yapılması gereken ayarlar yalnızca bu ikisi. Dortania'nın örneğinde <code>ReconnectGraphicsOnConnect</code> zaten öyle. Dortania'da <code>ResizeAppleGpuBars</code> için varsayılan <code>-1</code>. İki ayarın nedeni <a href="efi.html#settings">2. aşamada</a> anlatılıyor.</p><p><b>Ne kadar denendi:</b> Test makinesi macOS'u bu iki ayarla kurdu. <code>-1</code> ile ve Resizable BAR açıkken B580'de kurulum denenmedi.</p></div></details>
+      </div>
+      <div class="callout danger" role="note">
+        <p lang="en"><b>Not yet:</b> <code>IntelXe.kext</code> and <code>SSDT-ARCOFF.aml</code> stay out of this <a class="term" href="concepts.html#efi">EFI</a> until stage 4. With the table in place the installer has no picture (<a href="boot.html#installer-no-picture">The macOS installer shows no picture</a>).</p>
+        <p lang="tr"><b>Henüz değil:</b> <code>IntelXe.kext</code> ve <code>SSDT-ARCOFF.aml</code> 4. aşamaya kadar bu <a class="term" href="concepts.html#efi">EFI</a>'nin dışında kalır. Bu tablo EFI'deyken kurulum programı görüntü vermez (<a href="boot.html#installer-no-picture">macOS kurulumu görüntü vermiyor</a>).</p>
+      </div>
+    </section>
+
+    <section id="install">
+      <h2><span lang="en">4. Install macOS</span><span lang="tr">4. macOS'u kurun</span></h2>
+      <div lang="en">
+        <p>Install macOS and finish the setup assistant.</p>
+        <p>The screen then has one resolution, no acceleration, everything is slow, and sleep does not work yet. That is expected.</p>
+        <details class="fold why"><summary>Why is it slow?</summary><div><p>The screen runs on the card's firmware output (UEFI GOP) through macOS's generic display driver. Acceleration comes with stage 4.</p></div></details>
+        <div class="callout tip" role="note"><p>Then turn on Remote Login (System Settings &gt; General &gt; Sharing) if you can reach the PC from another computer. It is a way back in later (<a href="index.html#safety">the safety rules</a>).</p></div>
+      </div>
+      <div lang="tr">
+        <p>macOS'u kurun ve Kurulum Yardımcısı'nı bitirin.</p>
+        <p>Ekran bundan sonra tek çözünürlükte çalışır: hızlandırma yok, her şey yavaş, uyku da henüz çalışmaz. Bu aşamada beklenen durum bu.</p>
+        <details class="fold why"><summary>Neden bu kadar yavaş?</summary><div><p>Ekran, macOS'un genel ekran sürücüsüyle kartın UEFI çıktısında (GOP) çalışır. Hızlandırma 4. aşamayla gelir.</p></div></details>
+        <div class="callout tip" role="note"><p>Ardından, bu bilgisayara başka bir bilgisayardan erişebiliyorsanız Uzaktan Giriş'i açın (Sistem Ayarları &gt; Genel &gt; Paylaşma). İleride bir sorun çıkarsa sisteme ulaşmanın bir yolu olur (<a href="index.html#safety">güvenlik kuralları</a>).</p></div>
+      </div>
+    </section>
+
+    <section id="next">
+      <h2><span lang="en">Next: stages 2 to 4</span><span lang="tr">Sırada: 2.-4. aşamalar</span></h2>
+      <div class="paths">
+        <a href="windows.html#app-stages"><b><span lang="en">The Windows app (recommended)</span><span lang="tr">Windows uygulaması (önerilen)</span></b><span lang="en">IntelXe Manager for Windows: stage 2 now in the EFI you made, the driver on macOS, then stage 4.</span><span lang="tr">Windows için IntelXe Manager: 2. aşama şimdi hazırladığınız EFI'de, sürücü macOS'ta, ardından 4. aşama.</span><span class="go">→</span></a>
+        <a href="windows.html"><b><span lang="en">The Windows script</span><span lang="tr">Windows betiği</span></b><span lang="en">Stage 2 now with IntelXe Manager for Windows or IntelXe-EFI.ps1, then the driver on macOS.</span><span lang="tr">2. aşamayı şimdi Windows için IntelXe Manager ya da IntelXe-EFI.ps1 ile yapın, sürücüyü sonra macOS'ta kurun.</span><span class="go">→</span></a>
+        <a href="driver.html"><b><span lang="en">From macOS</span><span lang="tr">macOS'tan</span></b><span lang="en">Everything from the macOS you just installed, with the app or Terminal.</span><span lang="tr">Her şeyi yeni kurduğunuz macOS'ta, uygulamayla ya da Terminal'de yapın.</span><span class="go">→</span></a>
+        <a href="efi.html"><b><span lang="en">The EFI by hand</span><span lang="tr">EFI'yi elle</span></b><span lang="en">The config.plist entries yourself, with any editor.</span><span lang="tr">config.plist kayıtlarını herhangi bir düzenleyiciyle kendiniz girin.</span><span class="go">→</span></a>
+      </div>
+    </section>
+    <nav class="doc-pn" aria-label="Previous and next page"><a class="prev" href="concepts.html"><small><span lang="en">Previous</span><span lang="tr">Önceki</span></small><span lang="en">Concepts</span><span lang="tr">Kavramlar</span></a><a class="next" href="windows-app.html"><small><span lang="en">Next</span><span lang="tr">Sonraki</span></small><span lang="en">The Windows app</span><span lang="tr">Windows uygulaması</span></a></nav>
+  </article>
+</main>
+<footer class="footer">
+  <div class="wrap">
+    <div>
+      <a class="brand" href="../index.html" style="text-decoration:none;color:var(--ink)"><span>IntelXe <small>for macOS</small></span></a>
+      <p><span lang="en">Experimental and unsupported. Not affiliated with Intel, Apple or NullMoth Systems. Intel and Arc are trademarks of Intel Corporation; macOS and Metal of Apple Inc.</span><span lang="tr">Deneyseldir ve destek verilmez. Intel, Apple ya da NullMoth Systems ile bağlantısı yoktur. Intel ve Arc, Intel Corporation'ın; macOS ve Metal, Apple Inc.'in ticari markalarıdır.</span></p>
+      <p id="privacy"><span lang="en"><b>Privacy:</b> this site sets no cookies and has no analytics or trackers; its fonts are served with it. The download section asks api.github.com once for the latest release.</span><span lang="tr"><b>Gizlilik:</b> bu site çerez kullanmıyor, analiz aracı ya da izleyici içermiyor; yazı tipleri sitenin kendi sunucusundan geliyor. İndirme bölümü son sürümü öğrenmek için api.github.com'a bir kez başvuruyor.</span></p>
+      <p><span lang="en">Our code: MIT. nullmoth-derived parts: PolyForm Noncommercial 1.0.0. Translator: LGPL-3.0-or-later. Fonts: Plus Jakarta Sans and JetBrains Mono (SIL Open Font License, in <code>fonts/</code>).</span><span lang="tr">Kendi kodumuz: MIT. nullmoth'tan türetilen parçalar: PolyForm Noncommercial 1.0.0. Çevirici: LGPL-3.0-or-later. Yazı tipleri: Plus Jakarta Sans ve JetBrains Mono (SIL Open Font License, <code>fonts/</code> içinde).</span></p>
+    </div>
+    <div class="links">
+      <a href="../guide/index.html"><span lang="en">Guide</span><span lang="tr">Rehber</span></a>
+      <a href="../apps.html"><span lang="en">Apps</span><span lang="tr">Uygulamalar</span></a>
+      <a href="../drivers.html"><span lang="en">Drivers</span><span lang="tr">Sürücüler</span></a>
+      <a href="../help.html"><span lang="en">Help and FAQ</span><span lang="tr">Yardım ve SSS</span></a>
+      <a href="../releases.html"><span lang="en">Releases</span><span lang="tr">Sürümler</span></a>
+      <a href="../guide/credits.html"><span lang="en">Credits and licences</span><span lang="tr">Emeği geçenler ve lisanslar</span></a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver">GitHub</a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver/blob/main/docs/ROADMAP.md"><span lang="en">Roadmap</span><span lang="tr">Yol haritası</span></a>
+      <a href="https://github.com/yusufklncc/intel-gpu-macos-driver/issues"><span lang="en">Report a problem</span><span lang="tr">Sorun bildir</span></a>
+    </div>
+  </div>
+</footer>
+<script src="../main.js"></script>
+</body>
+</html>

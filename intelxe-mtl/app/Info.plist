@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>CFBundleExecutable</key><string>IntelXeManager</string>
+	<key>CFBundleIdentifier</key><string>io.github.yusufklncc.IntelXeManager</string>
+	<key>CFBundleName</key><string>IntelXe Manager</string>
+	<key>CFBundleDisplayName</key><string>IntelXe Manager</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>@VER@</string>
+	<key>CFBundleVersion</key><string>@VER@</string>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleLocalizations</key><array><string>en</string><string>tr</string></array>
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSAppleEventsUsageDescription</key><string>Used to ask macOS for an administrator password when you install, repair or remove the driver.</string>
+</dict></plist>
