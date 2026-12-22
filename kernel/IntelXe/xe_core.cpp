@@ -11723,13 +11723,13 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				}
 				// Drain allocSys's WB zeroes before exposing the pages to noncoherent access.
 				const bool wc = xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC);
-				if (wc) flushRange(bo->sys->getBytesNoCopy(), bo->size);
+				if (wc) flushNewSystemBo(bo->sys->getBytesNoCopy(), bo->size);
 				OSAddAtomic64((SInt64)g->size, const_cast<SInt64 *>(&gSysUsed));
 				if (!bo->dma.map(bo->sys)) {   // xe_tt_map_sg
 					boPut(bo);
 					return ENOMEM;
 				}
-				if (!wc) flushRange(bo->sys->getBytesNoCopy(), g->size);
+				if (!wc) flushNewSystemBo(bo->sys->getBytesNoCopy(), g->size);
 				bo->sysRefs = (uint32_t)bo->sys->getRetainCount();   // rb7r: no CPU mapping yet (purgeBlocked)
 			} else if (!gClearOk || vramClear(bo)) {   // fresh VRAM reads as zeros, like a new TTM BO
 				if (!boVisible(bo)) {   // the CPU cannot reach it, and the copy engine failed
