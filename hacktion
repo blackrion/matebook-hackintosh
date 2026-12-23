@@ -697,6 +697,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Hacktion Whole-System Native Mac Parity Orchestrator")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    drift = sub.add_parser("drift", help="Read-only legacy services, display and kext version drift")
+    drift.set_defaults(func=lambda args: subprocess.call(
+        [sys.executable, "-B", NATIVE_REPO / "tools/drift.py"]))
+
     s_st = sub.add_parser("status", help="Read-only whole-system live status & UUID drift dashboard")
     s_st.add_argument("--json", action="store_true", help="Emit JSON snapshot")
     s_st.set_defaults(func=cmd_status)

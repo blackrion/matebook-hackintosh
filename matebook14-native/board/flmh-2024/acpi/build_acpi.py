@@ -12,16 +12,20 @@ MADT_LENGTH = {0: 8, 1: 12, 2: 10, 3: 8, 4: 6, 5: 12, 9: 16, 10: 12}
 
 def madt(data):
     if (
-        len(data) < 44
+        len(data) != 856
+        or data[16:24] != b"MTL".ljust(8, b"\0")
         or data[:4] != b"APIC"
         or int.from_bytes(data[4:8], "little") != len(data)
+        or int.from_bytes(data[40:44], "little") & ~1
         or sum(data) % 256
     ):
         raise ValueError("invalid MADT header/checksum")
     ids = []
+    uids = set()
     other = bytearray()
     pos = 44
     nmi = False
+    lapic_override = False
     while pos < len(data):
         kind, size = (
             struct.unpack_from("BB", data, pos) if pos + 2 <= len(data) else (-1, 0)
@@ -35,12 +39,26 @@ def madt(data):
         record = data[pos : pos + size]
         pos += size
         if kind == 9:
-            cpu, flags = struct.unpack_from("<II", record, 4)
+            cpu, flags, uid = struct.unpack_from("<III", record, 4)
+            if flags & ~3 or flags == 3 or record[2:4] != bytes(2):
+                raise ValueError("invalid x2APIC flags or reserved bytes")
             if flags & 1:
+                if uid in uids:
+                    raise ValueError("duplicate enabled x2APIC UID")
+                uids.add(uid)
                 ids.append(cpu)
         elif kind == 10:
+            flags, uid, lint = struct.unpack_from("<HIB", record, 2)
+            if nmi:
+                raise ValueError("multiple x2APIC NMI records cannot be collapsed safely")
+            if flags != 0x000D or uid != 0xFFFFFFFF or lint != 1 or record[9:12] != bytes(3):
+                raise ValueError("unexpected x2APIC NMI routing or reserved bytes")
             nmi = True
         else:
+            if kind == 5:
+                if lapic_override or record[2:4] != bytes(2):
+                    raise ValueError("duplicate or invalid LAPIC address override")
+                lapic_override = True
             other.extend(record)
     if not nmi or sorted(ids) != sorted(IDS + [64, 66]):
         raise ValueError("unexpected FLMH topology")

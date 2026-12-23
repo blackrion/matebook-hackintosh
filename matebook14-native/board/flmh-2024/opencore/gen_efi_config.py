@@ -15,6 +15,14 @@ def compose(profile):
     if "add" in spec:
         args.append(spec["add"])
     nv["boot-args"] = " ".join(args)
+    if spec.get("disable_ec_patch"):
+        patches = [p for p in config["Kernel"]["Patch"]
+                   if p["Identifier"] == "com.apple.driver.AppleACPIEC"]
+        if len(patches) != 1 or not patches[0]["Enabled"] or any(
+            patches[0][key] != "25.6.0" for key in ("MinKernel", "MaxKernel")
+        ):
+            raise ValueError("expected one enabled Darwin 25.6.0 AppleACPIEC patch")
+        patches[0]["Enabled"] = False
     if spec.get("sleep"):
         for table in sorted((HERE.parent / "acpi/sleep-lab").glob("*.dsl")):
             config["ACPI"]["Add"].append(

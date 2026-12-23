@@ -3,7 +3,9 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 board = root / "board/flmh-2024"
-sys.path[:0] = map(str, [board / "acpi", board / "opencore", root / "tools/perf-suite"])
+sys.path[:0] = map(str, [root / "tools", board / "acpi", board / "opencore", root / "tools/perf-suite"])
+import check_dsdt as dsdt
+import drift
 from build_acpi import madt, IDS
 from gen_efi_config import compose, GUID
 from ui_smoothness_6layer import evaluate, report, SMC_DOMAINS
@@ -12,9 +14,19 @@ from scheduler_qos_bench import placement_delta
 
 def oem(ids, tail=b""):
     data = bytearray(b"APIC" + bytes(40))
+    data[16:19] = b"MTL"
     for i in ids:
         data += struct.pack("<BBHIII", 9, 16, 0, i, 1, i)
-    data += bytes([10, 12]) + bytes(10) + tail
+    data += struct.pack("<BBHIB3s", 10, 12, 0x000D, 0xFFFFFFFF, 1, bytes(3))
+    # Keep malformed subtable tests inside the exact OpenCore delete envelope.
+    remaining = 856 - len(data) - len(tail)
+    if remaining % 2:
+        tail += b"\0"
+        remaining -= 1
+    while remaining % 8:
+        data += bytes([2, 10]) + bytes(8)
+        remaining -= 10
+    data += (bytes([3, 8]) + bytes(6)) * (remaining // 8) + tail
     struct.pack_into("<I", data, 4, len(data))
     data[9] = -sum(data) % 256
     return data
@@ -145,6 +157,96 @@ class Test(unittest.TestCase):
                 record = bytes([kind, length]) + bytes(length - 2)
                 self.assertIn(record, madt(oem(ids, record)))
 
+    def test_madt_envelope(self):
+        for offset, value in [
+            (16, b"BAD"),
+            (40, b"\x02"),
+            (56, bytes(4)),
+            (50, b"\1"),
+            (52, b"\3"),
+            (332, b"\x01"),
+            (334, b"\x05\x00"),
+            (336, bytes(4)),
+            (340, b"\x00"),
+            (341, b"\x01"),
+            (848, b"\x01\x0c"),
+        ]:
+            data = oem(IDS + [64, 66])
+            data[offset:offset + len(value)] = value
+            data[9] = (data[9] - sum(data)) % 256
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                madt(data)
+        for tail in [
+            struct.pack("<BBHIB3s", 10, 12, 0x000D, 0xFFFFFFFF, 1, bytes(3)),
+            bytes([4, 6]) + bytes(4),
+            bytes([0, 8]) + bytes(6),
+            (bytes([5, 12]) + bytes(10)) * 2,
+            bytes([5, 12, 1, 0]) + bytes(8),
+        ]:
+            with self.assertRaises(ValueError):
+                madt(oem(IDS + [64, 66], tail))
+        for size in (848, 864):
+            data = oem(IDS + [64, 66])[:848] + (bytes([3, 8]) + bytes(6)) * ((size-848)//8)
+            struct.pack_into("<I", data, 4, size)
+            data[9] = (data[9] - sum(data)) % 256
+            with self.assertRaises(ValueError):
+                madt(data)
+
+    def test_dsdt(self):
+        ec, bat = dsdt.EC, dsdt.BAT
+        nodes = {p: ("Device", 1, "") for p in
+                 (ec, bat, "_SB_.AC0_", "_SB_.PC00.LPCB.PS2K")}
+        for name in (ec + ".ECAV", bat + ".DVOT"):
+            nodes[name] = ("Integer", 1, "")
+        nodes[ec + ".ECW1"] = ("Region", 1, "[EmbeddedControl] Addr 0000 Len 0100")
+        for name, (off, size) in dsdt.FIELDS.items():
+            nodes[ec + "." + name] = ("RegionField", 1, f"Rgn [ECW1] Off {off:X} Len {size:X} Acc 01")
+        self.assertEqual(len(dsdt.RENAMES), 6)
+        for path in dsdt.RENAMES:
+            nodes[path] = ("Method", 1, "Args 0 Len 0010")
+        dsdt.verify(nodes)
+        for path, target in dsdt.RENAMES.items():
+            dest = path.rsplit(".", 1)[0] + "." + target
+            for bad in ({dest: nodes[path]}, {path: ("Method", 1, "Args 1 Len 0010")},
+                        {path: ("Method", 2, "Args 0 Len 0010")}):
+                with self.assertRaises(ValueError):
+                    dsdt.verify({**nodes, **bad})
+            with self.assertRaises(ValueError):
+                dsdt.verify({k: v for k, v in nodes.items() if k != path})
+        with self.assertRaises(ValueError):
+            dsdt.verify({**nodes, ec + ".B0VL": nodes[ec + ".B0RC"]})
+        with self.assertRaises(ValueError):
+            dsdt.verify({**nodes, ec + ".ECRB": nodes[ec + ".ECW1"]})
+        with self.assertRaises(ValueError):
+            dsdt.verify({**nodes, "_SB_.PC00.LPCB.ECW1": ("Region", 1, "[SystemMemory] Addr 0000 Len 0100")})
+        row = " 0  _SB_ Device 0x1000 000 \n 1  AC0_ Device 0x2000 001 \n"
+        end = "Namespace node count: 2"
+        self.assertIn("_SB_.AC0_", dsdt.namespace(row + end))
+        with self.assertRaises(ValueError):
+            dsdt.namespace(row * 2 + end)
+        with self.assertRaises(ValueError):
+            dsdt.namespace(row + "Namespace node count: 3")
+
+    def test_ec_profile(self):
+        daily = compose("daily-native")
+        patch, = [p for p in daily["Kernel"]["Patch"]
+                  if p["Identifier"] == "com.apple.driver.AppleACPIEC"]
+        self.assertTrue(patch["Enabled"])
+        patch["Enabled"] = False
+        self.assertEqual(daily, compose("lab-no-ec-patch"))
+
+    def test_drift(self):
+        self.assertIsNone(drift.loaded("unavailable"))
+        self.assertEqual(drift.loaded(" 56 as.vit9696.Lilu (1.7.2) UUID"),
+                         {"as.vit9696.Lilu": "1.7.2"})
+        self.assertEqual(drift.relaxed("secret=123 amfi=0x80 amfi_get_out_of_my_way=1"),
+                         "amfi=0x80 amfi_get_out_of_my_way=1")
+        self.assertEqual(drift.relaxed("amfi=0"), "none detected")
+        self.assertEqual(drift.relaxed(None), "unknown")
+        self.assertEqual(drift.compare("missing", "abc"), "unverified")
+        self.assertEqual(drift.compare("abc", "abc"), "match")
+        self.assertEqual(drift.compare("def", "abc"), "drift")
+
     def test_display(self):
         self.assertEqual(
             hashlib.sha256(
@@ -156,6 +258,7 @@ class Test(unittest.TestCase):
     def test_profiles(self):
         for name in (
             "daily-native",
+            "lab-no-ec-patch",
             "lab-ui-pcore",
             "lab-e1-zerocopy",
             "lab-s0ix",
