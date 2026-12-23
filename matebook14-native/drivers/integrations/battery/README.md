@@ -21,7 +21,7 @@ python3 -B -m unittest matebook14-native/tests/test_battery_patch.py
 ## 行为与验收边界
 
 - 在容量差回推电流前记录 _BST 速率有效性。无有效实测速率时，剩余时间和充电中的充满时间用 0xFFFF 表示未知。保留零容量启动保护、低容量判定及有效硬件时间。4840 mAh / 0 mA 不再截断为 28256 分钟。
-- ACID 八字节清零，ACIN、ACEN 继续报告实际连接状态。CHBV 每次采样从零开始，只有 CBIS 声明支持且 CBSS 给出有效电压才更新。无电芯读数时不注册 BCxV。四个 SMBus 电芯命令仍以成功状态返回两字节零，零表示无数据。
+- ACID 八字节清零，ACIN、ACEN 继续报告实际连接状态。CHBV 每次采样从零开始，只有 CBIS 声明支持且 CBSS 给出有效电压才更新。Big Sur 及以上按 batCount 注册从 BC1V 开始的键，值为零。Tahoe 未找到 BNCB 时按 BC4V 到 BC1V 的键是否存在判断电芯数，缺键会导致 BatteryInstalled=No。四个 SMBus 电芯命令仍以成功状态返回两字节零，零表示无数据。
 - Tahoe 25G342 的 AppleSmartBatteryManager 静态依据包括 smcKeysToDictionary（0x5848）、零功率跳过 AdapterWattage（0x8F81–0x8F99）、CHBV（0x12433）和 BC1V（0x133B9）。静态检查无法证明真机不会重试或展示零电压。
 
 单轮高风险只读终审核对模块入口及匹配、锁与空指针、单位换算与哨兵、四个读字命令的状态及长度、AC 接入独立性、补丁和导入锁。经授权部署后再核对 AppleSmartBattery 匹配、插拔电源、电量及充放电状态、零电流、低电量、睡醒恢复和 SMBus 重试日志。尚无白果实机对照。

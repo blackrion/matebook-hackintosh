@@ -166,9 +166,21 @@ int main() {
         self.assertIn("chargingVoltage {0}", (self.src / "BatteryManagerState.hpp").read_text())
         self.assertLess(self.acpi.index("st.chargingVoltage = 0"), self.acpi.index("st.chargingVoltage = res"))
         self.assertIn("state.chargingVoltage", keys)
-        self.assertNotIn("addKey(KeyBC1V", plugin)
+        # Preprocess the registration block so a disabled #if 0 cannot pass.
+        block = plugin[plugin.index("VirtualSMCAPI::addKey(KeyCHBI"):plugin.index("qsort(")]
+        active = subprocess.run(["clang++", "-E", "-P", "-x", "c++", "-"],
+                                input=block, text=True, check=True, capture_output=True).stdout
+        self.assertEqual(active.count("addKey(KeyBC1V"), 1)
+        self.assertIn(
+            "if (getKernelVersion() >= KernelVersion::BigSur) { "
+            "for (size_t i = 0; i < batCount; i++) { "
+            "VirtualSMCAPI::addKey(KeyBC1V(i + 1), vsmcPlugin.data, VirtualSMCAPI::valueWithUint16(0));",
+            " ".join(active.split()),
+        )
+        self.assertNotRegex(acid, r"\b(?:60|0x3[cC])\b")
         bus = (self.src / "SMCSMBusController.cpp").read_text()
         self.assertNotIn("defaultBatteryCellVoltage", bus + plugin)
+        self.assertNotRegex(plugin + bus + acid, r"\b(?:16000|8000)\b")
         cells = bus[bus.index("case kBReadCellVoltage1Cmd"):bus.index("case kBCurrentCmd")]
         self.assertEqual(cells.count("case kBReadCellVoltage"), 4)
         self.assertIn("setReceiveData(transaction, 0);", cells)

@@ -4,7 +4,7 @@
   "url": "https://codeload.github.com/acidanthera/VirtualSMC/tar.gz/refs/tags/1.3.8",
   "archive_sha256": "4965dfc1d4edb9a1a5f8d047a8b4fa0f9fb604533e996f74b0a959f1b260294d",
   "tree_sha256": "2b38e2a3720f4fd6b4c80be05a16588a9202ce8989e387e0e42079028a22a051",
-  "patch_sha256": "a0514c84b5ccacf9bf21577da554c3a6f354478ea453a218cf0faf4c3e602d12",
+  "patch_sha256": "04630c0937ff9722a985efcec6a988798f68e9d559d16974ff9326f104fa4ced",
   "providers": {
     "Lilu": {
       "version": "1.7.2",
@@ -29,7 +29,7 @@
     "ACPIBattery.cpp": "00a0136286aea7cc4985deb81b57202a222ebb4fc394d9d212107de3fefbc711",
     "BatteryManagerState.hpp": "6e7df2b16ac51db8fddfb72f49b6b6de14a369eec013fd7dce6b733f9a0b475d",
     "KeyImplementations.cpp": "58f05132c8397ca4be842c57e19d714ac6181a64c83700f8d2f7a37083ab1154",
-    "SMCBatteryManager.cpp": "ad176570b872b6eb40a70e5fc526cf7cf866390ae5c5bef4a49f735c1eeb6401",
+    "SMCBatteryManager.cpp": "a29630dbd75fdb817055da8fe6451a42ea56527f8d9ef0f0c710487d0050f3db",
     "SMCSMBusController.cpp": "36b49f75bffb54f5d29b7b76e460f2f75b3bf56082621a6181ba9d2f5f4d0be0"
   }
 }

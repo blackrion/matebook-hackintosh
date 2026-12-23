@@ -121,26 +121,16 @@ index 938b5e0..beea285 100644
 +	// ACIN/ACEN carry connection state. ACPI supplies no PD identity or rating.
 +	memset(data, 0, size);
 diff --git a/Sensors/SMCBatteryManager/SMCBatteryManager.cpp b/Sensors/SMCBatteryManager/SMCBatteryManager.cpp
-index f756e48..760b8f6 100644
+index f756e48..f7e84c9 100644
 --- a/Sensors/SMCBatteryManager/SMCBatteryManager.cpp
 +++ b/Sensors/SMCBatteryManager/SMCBatteryManager.cpp
 @@ -119 +119 @@ bool SMCBatteryManager::start(IOService *provider) {
 -	VirtualSMCAPI::addKey(KeyCHBV, vsmcPlugin.data, VirtualSMCAPI::valueWithUint16(8000, new CHBV));
 +	VirtualSMCAPI::addKey(KeyCHBV, vsmcPlugin.data, VirtualSMCAPI::valueWithUint16(0, new CHBV));
-@@ -121,0 +122,2 @@ bool SMCBatteryManager::start(IOService *provider) {
-+	// No cell telemetry: leave BCxV unpublished.
-+#if 0
-@@ -124,2 +125,0 @@ bool SMCBatteryManager::start(IOService *provider) {
+@@ -124 +124,2 @@ bool SMCBatteryManager::start(IOService *provider) {
 -			VirtualSMCAPI::addKey(KeyBC1V(i+1), vsmcPlugin.data, VirtualSMCAPI::valueWithUint16(defaultBatteryCellVoltage));
--#if 0
-@@ -130 +129,0 @@ bool SMCBatteryManager::start(IOService *provider) {
--#endif
-@@ -133 +131,0 @@ bool SMCBatteryManager::start(IOService *provider) {
--#if 0
-@@ -153 +150,0 @@ bool SMCBatteryManager::start(IOService *provider) {
--#endif
-@@ -154,0 +152 @@ bool SMCBatteryManager::start(IOService *provider) {
-+#endif
++			// AppleSmartBatteryManager probes BCxV key presence. Zero means no voltage reading.
++			VirtualSMCAPI::addKey(KeyBC1V(i + 1), vsmcPlugin.data, VirtualSMCAPI::valueWithUint16(0));
 diff --git a/Sensors/SMCBatteryManager/SMCSMBusController.cpp b/Sensors/SMCBatteryManager/SMCSMBusController.cpp
 index 301a629..ebca84e 100644
 --- a/Sensors/SMCBatteryManager/SMCSMBusController.cpp
