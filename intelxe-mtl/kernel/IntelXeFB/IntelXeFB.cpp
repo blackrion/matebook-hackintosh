@@ -765,7 +765,8 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	struct Slot { bool used, tile4, quarantined; uint32_t gen, w, h, pitch; uint64_t dpa, size; IOMemoryMap *cpu; NMXDpaRun *runs; uint32_t nRuns;
 		IOBufferMemoryDescriptor *dpt;
 		IODMACommand *dma;
-		uint64_t tablePa[32]; // 64 MiB slot / 2 MiB per table page
+		uint64_t tablePa[64]; // Allow for power-of-two DPT row padding.
+		uint32_t dptEntries = 0, dptDstStride = 0;
 		uint32_t mappedBytes() const { return dpt ? (uint32_t)dpt->getLength() : (uint32_t)size; }
 		void releaseTable() {
 			if (dma && dma->getMemoryDescriptor()) dma->clearMemoryDescriptor();
@@ -773,10 +774,14 @@ class IntelXeFramebuffer : public IOFramebuffer {
 			OSSafeReleaseNULL(dpt);
 		}
 		bool allocateTable() {
-			const uint32_t pages = intelxeuma::dptPages((uint32_t)(size >> 12));
-			if (!pages || pages > sizeof(tablePa) / sizeof(tablePa[0])) return false;
+			const uint32_t entries = intelxeuma::dptTile4Entries(w, h);
+			const uint32_t pages = intelxeuma::dptPages(entries);
+			if (!entries || !pages || pages > sizeof(tablePa) / sizeof(tablePa[0])) return false;
 			dpt = IOBufferMemoryDescriptor::withOptions(kIODirectionOut, pages << 12, 4096);
-			if (!dpt || !intelxeuma::fillDpt((uint64_t *)dpt->getBytesNoCopy(), (uint32_t)(size >> 12), runs, nRuns, dpa)) return false;
+			if (!dpt || !intelxeuma::fillDptTiled((uint64_t *)dpt->getBytesNoCopy(), w, h, pitch,
+			    (uint32_t)(size >> 12), runs, nRuns, dpa)) return false;
+			dptEntries = entries;
+			dptDstStride = intelxeuma::dptDstStrideTiles(w);
 			dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 46, 4096, IODMACommand::kMapped, 0, 4096);
 			if (!dma || dma->setMemoryDescriptor(dpt) != kIOReturnSuccess) return false;
 			UInt64 off = 0;
@@ -1054,8 +1059,9 @@ private:
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
 		layoutRegisters(tile4);
 		uint32_t next = intelxeuma::control(ctl, tile4);
-		const uint32_t stride = intelxeuma::stride(fModeRB, tile4);
-		if (rd(PLANE_STRIDE(fPipe)) != stride) wr(PLANE_STRIDE(fPipe), stride);
+		const uint32_t stride = tile4 ? intelxeuma::tile4ScanoutStride(fModeW, fModeRB,
+		    intelxeuma::usesDpt(true, true, fChicken)) : intelxeuma::stride(fModeRB, false);
+		if ((rd(PLANE_STRIDE(fPipe)) & 0xFFFu) != stride) wr(PLANE_STRIDE(fPipe), stride);
 		if (next != ctl) wr(PLANE_CTL(fPipe), next);
 	}
 	void homeLocked() {
@@ -1329,6 +1335,8 @@ private:
 		}
 		return tripped;
 	}
+	uint32_t fFaultCtl = 0, fFaultStride = 0, fFaultSurf = 0, fFaultLive = 0;
+	uint32_t fFaultChicken = 0, fFaultDdb = 0, fFaultDptPages = 0, fFaultDstStride = 0;
 	void serviceFault() {
 		if (!fDispLock || !IOLockTryLock(fDispLock)) return;
 		if (!fStopping && !fSysSuspended && fPipe >= 0 && fRegs) {
@@ -1346,10 +1354,24 @@ private:
 			const uint32_t status = __atomic_load_n(&fFaultTrippedMask, __ATOMIC_ACQUIRE);
 			if (status && !fTile4Faulted) {
 				fTile4Faulted = true;
+				fFaultCtl = rd(PLANE_CTL(p));
+				fFaultStride = rd(PLANE_STRIDE(p));
+				fFaultSurf = surfArmed();
+				fFaultLive = surfLive();
+				fFaultChicken = rd(0x7026c + (uint32_t)p * 4096);
+				fFaultDdb = rd(PLANE_BUF_CFG1(p));
+				for (uint32_t i = 0; i < (uint32_t)kSlots; ++i) {
+					const Slot &sl = fSlot[i];
+					if (sl.used && sl.dpt && fFaultLive == kSlotGgtt + i * kSlotSpan) {
+						fFaultDptPages = sl.mappedBytes() >> 12;
+						fFaultDstStride = sl.dptDstStride;
+						break;
+					}
+				}
 				traceFrame(xft::Fault | xft::Tile4, rd(FRMCOUNT(p)), rd(FRMTMSTMP(p)));
 				FBLOG("Tile4 fallback IIR=%x IER=%x IMR=%x CTL=%x STRIDE=%x SURF=%x LIVE=%x CHICKEN=%x DDB=%x WM=%x/%x/%x/%x/%x/%x SAGV=%x/%x TRANS=%x",
-				    status, rd(DE_PIPE_IER(p)), rd(DE_PIPE_IMR(p)), rd(PLANE_CTL(p)), rd(PLANE_STRIDE(p)), surfArmed(), surfLive(),
-				    rd(0x7026c + (uint32_t)p * 4096), rd(PLANE_BUF_CFG1(p)), rd(umaWmAddress(0)), rd(umaWmAddress(1)), rd(umaWmAddress(2)),
+				    status, rd(DE_PIPE_IER(p)), rd(DE_PIPE_IMR(p)), fFaultCtl, fFaultStride, fFaultSurf, fFaultLive,
+				    fFaultChicken, fFaultDdb, rd(umaWmAddress(0)), rd(umaWmAddress(1)), rd(umaWmAddress(2)),
 				    rd(umaWmAddress(3)), rd(umaWmAddress(4)), rd(umaWmAddress(5)), rd(umaWmAddress(6)), rd(umaWmAddress(7)), rd(umaWmAddress(8)));
 				homeLocked();
 				setProperty("IntelXeFBTile4Scanout", kOSBooleanFalse);
@@ -1367,10 +1389,14 @@ public:
 	}
 	void tileStats(char *buf, size_t len) {
 		dispLock();
-		snprintf(buf, len, "dpt_enabled=%u plane_chicken=0x%x wm0_lin=0x%x wm0_t4=0x%x t4_flips=%u underruns=%u plane_faults=%u ats_faults=%u fault_fallback=%u iir=0x%x",
+		const int n = snprintf(buf, len, "dpt_enabled=%u plane_chicken=0x%x wm0_lin=0x%x wm0_t4=0x%x t4_flips=%u underruns=%u plane_faults=%u ats_faults=%u fault_fallback=%u iir=0x%x",
 		    (unsigned)intelxeuma::usesDpt(true, true, fChicken), fChicken, fLinearWm.reg[0], fTileWm.reg[0], fTileFlips,
 		    __atomic_load_n(&fUnder, __ATOMIC_RELAXED), __atomic_load_n(&fPlaneFaults, __ATOMIC_RELAXED), __atomic_load_n(&fAts, __ATOMIC_RELAXED),
 		    (unsigned)fTile4Faulted, __atomic_load_n(&fLastFault, __ATOMIC_RELAXED));
+		if (fTile4Faulted && n > 0 && (size_t)n < len)
+			snprintf(buf + n, len - (size_t)n, " fault_ctl=0x%x fault_stride=0x%x fault_surf=0x%x fault_live=0x%x fault_ddb=0x%x"
+			    " fault_chicken=0x%x fault_dpt_pages=%u fault_dst_stride=%u",
+			    fFaultCtl, fFaultStride, fFaultSurf, fFaultLive, fFaultDdb, fFaultChicken, fFaultDptPages, fFaultDstStride);
 		dispUnlock();
 	}
 private:
@@ -2215,7 +2241,7 @@ static int intelxefb_tile4 SYSCTL_HANDLER_ARGS {
 }
 static int intelxefb_tile4_stats SYSCTL_HANDLER_ARGS {
 	if (!gThumbFB) return ENXIO;
-	char buf[384];
+	char buf[512];
 	gThumbFB->tileStats(buf, sizeof(buf));
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
@@ -2475,9 +2501,9 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		r->ggtt = g; r->gen = sl.gen;
 		if (fUma) {
 			static unsigned reports;
-			if (reports++ < 12) FBLOG("slot %d g=0x%x %s GGTT flags=0x%llx DPT pages=%u pixel pages=%u pixel flags=0x%llx", i, g,
+			if (reports++ < 12) FBLOG("slot %d g=0x%x %s GGTT flags=0x%llx DPT pages=%u dst_stride=%u dpt_entries=%u pixel pages=%u pixel flags=0x%llx", i, g,
 			    sl.dpt ? "Tile4 DPT" : tile4 ? "Tile4 direct" : "Linear direct", intelxeuma::displayPte(true, 0, 0),
-			    sl.dpt ? sl.mappedBytes() >> 12 : 0, (unsigned)(size >> 12), sl.dpt ? (2ull << 52) | 1 : intelxeuma::displayPte(true, 0, 0));
+			    sl.dpt ? sl.mappedBytes() >> 12 : 0, sl.dptDstStride, sl.dptEntries, (unsigned)(size >> 12), sl.dpt ? (2ull << 52) | 1 : intelxeuma::displayPte(true, 0, 0));
 			dispUnlock();
 			return kIOReturnSuccess;
 		}

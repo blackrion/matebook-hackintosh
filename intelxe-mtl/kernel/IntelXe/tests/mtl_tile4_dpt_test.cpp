@@ -7,8 +7,59 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); abort(); } } while (0)
 using namespace intelxeuma;
 
+struct Run { uint64_t dpa, len; };
+static void tiledVectors() {
+	struct Vector { unsigned w, h, pitch, cols, rows, dst, entries, pages, stride, srcPages; };
+	const Vector cases[] = {
+		{2880, 1920, 11520, 90, 60, 128, 7680, 15, 90, 5408},
+		{3072, 2048, 12288, 96, 64, 128, 8192, 16, 96, 6144},
+		{1920, 1080, 7680, 60, 34, 64, 2176, 5, 60, 2040},
+		{2048, 1024, 8192, 64, 32, 64, 2048, 4, 64, 2048},
+		{128, 64, 512, 4, 2, 8, 16, 1, 4, 8},
+		{128, 96, 2048, 4, 3, 8, 24, 1, 8, 48},
+	};
+	uint64_t table[16 * 512 + 1];
+	Run runs[1536];
+	const uint64_t base = 0x123400000ull;
+	for (unsigned i = 0; i < 1536; ++i) runs[i] = {base + i * 65536ull, 4 * 4096};
+	for (auto v : cases) {
+		CHECK(dptDstStrideTiles(v.w) == v.dst && dptTile4Entries(v.w, v.h) == v.entries);
+		CHECK(dptPages(v.entries) == v.pages);
+		CHECK(tile4ScanoutStride(v.w, v.pitch, true) == v.stride);
+		CHECK(tile4ScanoutStride(v.w, v.pitch, false) == v.pitch / 128);
+		for (unsigned sg = 0; sg <= 1; ++sg) {
+			memset(table, 0xff, sizeof(table));
+			CHECK(fillDptTiled(table, v.w, v.h, v.pitch, v.srcPages, sg ? runs : nullptr, sg ? v.srcPages / 4 : 0, base));
+			for (unsigned r = 0; r < v.rows; ++r) {
+				for (unsigned c = 0; c < v.cols; ++c) {
+					const unsigned page = r * (v.pitch / 128) + c;
+					const uint64_t pa = sg ? runs[page / 4].dpa + (page % 4) * 4096 : base + page * 4096;
+					CHECK(table[r * v.dst + c] == (pa | 1 | (2ull << 52)));
+				}
+				for (unsigned c = v.cols; c < v.dst; ++c) CHECK(table[r * v.dst + c] == 0);
+			}
+			for (unsigned i = v.entries; i < v.pages * 512; ++i) CHECK(table[i] == 0);
+			CHECK(table[v.pages * 512] == ~0ull);
+		}
+	}
+	CHECK(dptTile4Entries(16384, 16384) == 262144);
+	CHECK(!dptTile4Entries(0, 1) && !dptTile4Entries(1, 0));
+	CHECK(!dptTile4Entries(16385, 1) && !dptTile4Entries(1, ~0u));
+	CHECK(!tile4ScanoutStride(~0u, 128, true) && !tile4ScanoutStride(128, 513, true));
+	CHECK(!fillDptTiled(table, 2880, 1920, 11520, 5408, runs, 1351, 0));
+	CHECK(!fillDptTiled(table, 128, 64, 512, 7, runs, 2, 0));
+	CHECK(!fillDptTiled(table, 128, 64, 513, 16, runs, 4, 0));
+	CHECK(!fillDptTiled(table, 128, 64, 512, 8, runs, 0, base + 1));
+	CHECK(!fillDptTiled(table, 128, 64, 512, 8, runs, 0, (1ull << 46) - 4096));
+	CHECK(!fillDptTiled<Run>(table, 128, 64, 512, 8, nullptr, 2, 0));
+	CHECK(!fillDptTiled(nullptr, 128, 64, 512, 8, runs, 2, 0));
+	runs[2].len = 4097;
+	CHECK(!fillDptTiled(table, 128, 64, 512, 8, runs, 3, 0));
+}
+
 int main() {
-	struct Run { uint64_t dpa, len; } runs[1353];
+	tiledVectors();
+	Run runs[1353];
 	uint64_t table[11 * 512 + 1];
 	memset(table, 0xff, sizeof(table));
 	for (unsigned i = 0; i < 1353; ++i)

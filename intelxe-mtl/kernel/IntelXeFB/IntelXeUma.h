@@ -157,6 +157,65 @@ inline bool fits(bool tile4, uint32_t w, uint32_t h, uint32_t pitch, uint64_t si
 	const uint64_t rows = tile4 ? ((uint64_t)h + 31) & ~31ull : h;
 	return rows <= size / pitch;
 }
+
+// Display 14 walks DPT rows at a power-of-two stride, independently of
+// the producer's tile pitch and the smaller stride allowed in PLANE_STRIDE.
+inline uint32_t dptDstStrideTiles(uint32_t width) {
+	if (!width || width > 16384) return 0;
+	const uint32_t tiles = (width * 4u + 127u) / 128u;
+	uint32_t dst = 8;
+	while (dst < tiles) dst <<= 1;
+	return dst;
+}
+inline uint32_t dptTile4Entries(uint32_t width, uint32_t height) {
+	if (!height || height > 16384) return 0;
+	return dptDstStrideTiles(width) * ((height + 31u) / 32u);
+}
+inline uint32_t tile4ScanoutStride(uint32_t width, uint32_t pitch, bool dpt) {
+	if (!width || (pitch & 127) || pitch < 4ull * width) return 0;
+	const uint32_t src = pitch / 128u, dst = dptDstStrideTiles(width);
+	return dpt && dst < src ? dst : src;
+}
+
+// Caller supplies dptPages(dptTile4Entries(width, height)) whole pages.
+template<class Run>
+inline bool fillDptTiled(uint64_t *table, uint32_t width, uint32_t height, uint32_t pitch,
+                         uint32_t srcPages, const Run *runs, uint32_t count, uint64_t base) {
+	const uint64_t bytes = (uint64_t)srcPages << 12;
+	const uint32_t entries = dptTile4Entries(width, height);
+	if (!table || !entries || (count && !runs) || !fits(true, width, height, pitch, bytes)) return false;
+	const uint32_t dst = dptDstStrideTiles(width), src = pitch / 128u;
+	const uint32_t cols = (width * 4u + 127u) / 128u, rows = (height + 31u) / 32u;
+	if (cols > src) return false;
+	uint64_t covered = 0;
+	for (uint32_t i = 0; i < (count ? count : 1); ++i) {
+		const uint64_t pa = count ? runs[i].dpa : base;
+		const uint64_t len = count ? runs[i].len : bytes;
+		if (!dmaRange(pa, len) || len > ~0ull - covered) return false;
+		covered += len;
+	}
+	if (covered < bytes) return false;
+
+	uint32_t run = 0, out = 0;
+	uint64_t off = 0;
+	for (uint32_t row = 0; row < rows; ++row) {
+		for (uint32_t col = 0; col < cols; ++col) {
+			// Resolve any skipped source padding at the next visible tile.
+			while (count && off >= runs[run].len) {
+				off -= runs[run].len;
+				if (++run == count) return false;
+			}
+			const uint64_t pa = (count ? runs[run].dpa : base) + off;
+			table[out++] = pa | 1 | (2ull << 52);
+			off += 4096;
+		}
+		for (uint32_t col = cols; col < dst; ++col) table[out++] = 0;
+		off += (uint64_t)(src - cols) << 12;
+	}
+	while (out < dptPages(entries) * 512) table[out++] = 0;
+	return true;
+}
+
 inline uint32_t control(uint32_t ctl, bool tile4) {
 	return (ctl & ~((7u << 10) | (1u << 9))) /* synchronous flips only */ | (tile4 ? 5u << 10 : 0);
 }

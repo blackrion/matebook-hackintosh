@@ -3315,8 +3315,10 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
         } else if (vm->fRmHandle || vm->fScanout || vm->fParkHandle) p->status = NMX_SV_OTHER_BACKING;
         else p->status = (p->flags & NMX_SV_CREATE) ? NMX_SV_NO_VRAM : NMX_SV_NOT_FOUND;
     }
-    const unsigned n = gNmxSVImport + gNmxSVDirty + gNmxSVDirtyMiss;
-    if ((p->status && p->status != NMX_SV_DEMOTED) || n <= 8 || (n & 4095) == 0)
+    static unsigned gNmxSVNotFound;
+    const bool miss = p->status == NMX_SV_NOT_FOUND;
+    const unsigned n = miss ? ++gNmxSVNotFound : gNmxSVImport + gNmxSVDirty + gNmxSVDirtyMiss;
+    if ((!miss && p->status && p->status != NMX_SV_DEMOTED) || n <= 8 || (n & 4095) == 0)
         ALOG("nmx: surfvram: %s surface %u plane %u -> status %u (imports %u, adopted %u, adopt failures %u, dirty %u, dirty misses %u)",
                dirty ? "dirty" : (p->flags & NMX_SV_CREATE) ? "create" : "import", p->sid, p->plane, p->status, gNmxSVImport, gNmxSVAdopt,
                gNmxSVAdoptFail, gNmxSVDirty, gNmxSVDirtyMiss);
