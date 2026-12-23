@@ -1816,9 +1816,12 @@ static bool nvmtl_surfimp_reserve(size_t bytes, nvmtl_surfimp *dead, int *nd) {
     g_surfimp_inflight_bytes += bytes;
     return true;
 }
-static void nvmtl_surfimp_unlock(void) {
+static void nvmtl_surfimp_unlock(bool reuse) {
     static unsigned long long calls;
-    bool log = ++calls <= 6 || calls % 500 == 0;
+    // On UMA a warm hit can cost less than the synchronous log under the
+    // surface monitor. Sample the first reuse, misses and periodic totals.
+    bool repeat = g_si.strict && reuse && g_si_stats.hits > 1;
+    bool log = (++calls <= 6 && !repeat) || calls % 500 == 0;
     nvmtl_surfimp_stats st = g_si_stats;
     os_unfair_lock_unlock(&g_surfimp_lock);
     if (log) nvlog("surface import cache: hits=%llu made=%llu drop_ttl=%llu drop_last=%llu drop_cap=%llu drop_bytes=%llu "
@@ -1862,12 +1865,12 @@ static nvmtl_surfimp *nvmtl_surfimp_get(IOSurfaceRef s, bool want_write) {
         bool usable = !hit->dropOnPut && !hit->failed && (!want_write || hit->writable);
         if (usable) { hit->busy++; g_si_stats.hits++; }
         hit->used = now;
-        nvmtl_surfimp_unlock();
+        nvmtl_surfimp_unlock(usable && !nd);
         nvmtl_surfimp_free(dead, nd);
         return usable ? hit : NULL;
     }
     if (g_si.strict && !nvmtl_surfimp_reserve(bytes, dead, &nd)) {
-        nvmtl_surfimp_unlock();
+        nvmtl_surfimp_unlock(false);
         nvmtl_surfimp_free(dead, nd);
         return NULL;
     }
@@ -1876,7 +1879,7 @@ static nvmtl_surfimp *nvmtl_surfimp_get(IOSurfaceRef s, bool want_write) {
         os_unfair_lock_lock(&g_surfimp_lock);
         g_surfimp_inflight_bytes -= bytes;
         g_si_stats.import_fail++;
-        nvmtl_surfimp_unlock();
+        nvmtl_surfimp_unlock(false);
         return NULL;
     }
     nd = 0;
@@ -1935,7 +1938,7 @@ static nvmtl_surfimp *nvmtl_surfimp_get(IOSurfaceRef s, bool want_write) {
         if (!n.failed) { slot->busy = 1; ret = slot; }
         nvmtl_surfimp_arm();
     }
-    nvmtl_surfimp_unlock();
+    nvmtl_surfimp_unlock(false);
     nvmtl_surfimp_free(dead, nd);
     return ret;
 }
@@ -2337,9 +2340,13 @@ static void nvmtl_scanout_p4_result(uint32_t sid, int st) {
         const BOOL reupload = r->_surfSynced && r->_surfSeed != seed && __atomic_load_n(&r->_surfWSeq, __ATOMIC_ACQUIRE);
         __atomic_store_n(&r->_umaReuploaded, reupload, __ATOMIC_RELAXED);
     }
+    const BOOL repeat = r->_surfSynced && nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086;
     r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
     g_surfin_copy++; if (nvmtl_direct_publish(r)) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
-    static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
+    static _Atomic unsigned uploads;
+    const unsigned n = atomic_fetch_add_explicit(&uploads, 1, memory_order_relaxed) + 1;
+    if (n == 1 || (n <= 6 && !repeat) || n % 2000 == 0)
+        nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
     return YES;
     }
 }
