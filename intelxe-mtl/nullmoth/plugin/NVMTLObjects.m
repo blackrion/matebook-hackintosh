@@ -1611,6 +1611,14 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 static id nvmtl_surface_sync(NVMTLTexture *t) {
     static char key;
     static NSMapTable *monitors;
+    // The association is installed once and retained for the wrapper's lifetime.
+    // Only creation and the shared SID table need the class lock. Callers still
+    // synchronize on the returned monitor for every seed check and transfer.
+    const BOOL uma = nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086;
+    if (uma) {
+        id existing = objc_getAssociatedObject(t, &key);
+        if (existing) return existing;
+    }
     @synchronized ([NVMTLTexture class]) {
         id monitor = objc_getAssociatedObject(t, &key);
         if (!monitor) {
@@ -1618,7 +1626,7 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
             NSNumber *surface = @(IOSurfaceGetID(t->_surf));
             monitor = [monitors objectForKey:surface];
             if (!monitor) { monitor = [NSObject new]; [monitors setObject:monitor forKey:surface]; }
-            objc_setAssociatedObject(t, &key, monitor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(t, &key, monitor, uma ? OBJC_ASSOCIATION_RETAIN : OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         return monitor;
     }
