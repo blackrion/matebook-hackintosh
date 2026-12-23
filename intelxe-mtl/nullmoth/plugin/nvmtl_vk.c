@@ -4698,13 +4698,13 @@ static uint64_t nvmtl_grace_bound(void)
     const int64_t live = atomic_load_explicit(&g_cb_live, memory_order_relaxed);
     return seq + (live > 0 ? (uint64_t)live : 0);
 }
-static void nvmtl_grace_reap(void)
+static int nvmtl_grace_reap_batch(void)
 {
-    if (!__atomic_load_n(&g_gr_n, __ATOMIC_RELAXED)) return;
-    const uint64_t wm = atomic_load(&g_sub_wm), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const int idle = wm >= __atomic_load_n(&g_sub_seq, __ATOMIC_ACQUIRE);
     nvmtl_grace_ent done[32]; uint32_t nd = 0;
     pthread_mutex_lock(&g_gr_lock);
+    // Sample time after locking so a concurrent enqueue cannot underflow now - t.
+    const uint64_t wm = atomic_load(&g_sub_wm), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const int idle = wm >= __atomic_load_n(&g_sub_seq, __ATOMIC_ACQUIRE);
     uint32_t k = 0;
     for (uint32_t i = 0; i < g_gr_n; i++) {
         const int old = now - g_gr[i].t > 2000000000ull;
@@ -4712,18 +4712,36 @@ static void nvmtl_grace_reap(void)
         else g_gr[k++] = g_gr[i];
     }
     g_gr_n = k; g_gr_reaped += nd;
-    const uint64_t reaped = g_gr_reaped, held = g_gr_n;
+    const uint64_t reaped = g_gr_reaped, held = g_gr_n, total = g_gr_total;
+    static uint64_t next;
+    const int report = now >= next;
+    if (report) next = now + 10000000000ull;
     pthread_mutex_unlock(&g_gr_lock);
-    { static uint64_t next; if (now >= next) { next = now + 10000000000ull;
+    if (report) {
         nvlog("vk: grace: %llu held, %llu reaped of %llu; bound %llu = submission %llu + %lld command buffers live; watermark %llu",
-              (unsigned long long)held, (unsigned long long)reaped, (unsigned long long)g_gr_total, (unsigned long long)nvmtl_grace_bound(),
-              (unsigned long long)__atomic_load_n(&g_sub_seq, __ATOMIC_ACQUIRE), (long long)atomic_load(&g_cb_live), (unsigned long long)wm); } }
+              (unsigned long long)held, (unsigned long long)reaped, (unsigned long long)total, (unsigned long long)nvmtl_grace_bound(),
+              (unsigned long long)__atomic_load_n(&g_sub_seq, __ATOMIC_ACQUIRE), (long long)atomic_load(&g_cb_live), (unsigned long long)wm);
+    }
+    const int previous = t_grace_reaping;
     t_grace_reaping = 1;
     for (uint32_t i = 0; i < nd; i++) { if (done[i].image) nvmtl_vk_image_destroy_now(&done[i].i); else nvmtl_vk_buffer_destroy_body(&done[i].b); }
-    t_grace_reaping = 0;
+    t_grace_reaping = previous;
     if (nd && (reaped & 0xFFF) < nd) nvlog("vk: grace: %llu freed resources destroyed after their readers finished so far, %llu held now",
                                           (unsigned long long)reaped, (unsigned long long)held);
-    if (nd == 32) nvmtl_grace_reap();   // more may be due
+    return nd == 32;
+}
+static void nvmtl_grace_reap(void)
+{
+    // A destroy callback can advance the watermark even during a partial batch.
+    // Coalesce nested requests without suppressing other completion threads.
+    static __thread int active, requested;
+    if (active) { requested = 1; return; }
+    if (!__atomic_load_n(&g_gr_n, __ATOMIC_RELAXED)) return;
+    active = 1;
+    do {
+        requested = 0;
+    } while (nvmtl_grace_reap_batch() || requested);
+    active = 0;
 }
 /* 1 when the resource was taken (and *b / *i cleared); 0: destroy it now */
 static int nvmtl_grace_defer(nvk_buffer *b, nvk_image *i)
@@ -4758,9 +4776,10 @@ static void nvmtl_bindless_drain(void)
         }
         g_idef_n = k;
         pthread_mutex_unlock(&g_hdef_lock);
+        const int previous = t_grace_reaping;
         t_grace_reaping = 1;   // already waited for their readers: not held a second time by the grace above
         for (uint32_t i = 0; i < nd; i++) { nvmtl_vk_image_destroy(&done[i].img); if (done[i].buf.buf) nvmtl_vk_buffer_destroy(&done[i].buf); }
-        t_grace_reaping = 0;
+        t_grace_reaping = previous;
     }
     if (!g_hdef_n) return;
     uint32_t ready[256]; uint32_t nr = 0;
