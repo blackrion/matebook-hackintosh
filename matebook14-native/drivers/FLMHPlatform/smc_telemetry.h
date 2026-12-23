@@ -68,6 +68,11 @@ struct EnergyBaseline {
 
 struct Followup {
     bool queued;
+    uint64_t deadlineNs;
+    bool due(uint64_t now) const { return !deadlineNs || now >= deadlineNs; }
+    void finish(uint64_t sampledNs, bool pending, bool active) {
+        deadlineNs = (schedule(pending) || active) ? sampledNs + 1000000000ULL : 0;
+    }
     bool schedule(bool pending) {
         queued = pending && !queued;
         return queued;

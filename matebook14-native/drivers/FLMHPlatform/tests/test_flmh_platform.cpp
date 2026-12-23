@@ -1,6 +1,8 @@
 #include "cpu_guard.h"
+#include "kbd.h"
 #include "sched_policy.h"
 #include <stdio.h>
+#include <initializer_list>
 #include <string.h>
 #include "hwp_math.h"
 #include "smc_telemetry.h"
@@ -11,7 +13,129 @@ static void eq(const char *what, uint64_t got, uint64_t want) {
 static uint64_t req(uint32_t min, uint32_t max, uint32_t des, uint32_t epp) {
     return (uint64_t)min | ((uint64_t)max << 8) | ((uint64_t)des << 16) | ((uint64_t)epp << 24);
 }
+static void testKeyboard() {
+    using namespace kbd;
+    const uint16_t vectors[] = {0x0000, 0x0010, 0x1230, 0x8000, 0xfff0};
+    uint16_t v = 0;
+    uint8_t buf[32] = {};
+    for (auto wire : vectors) {
+        eq("encode LKSB", encode(wire >> 4, buf), true);
+        eq("wire LKSB", buf[0] * 256 + buf[1], wire);
+        eq("decode LKSB", decode(buf, 2, v), true);
+        eq("decoded LKSB", v, wire >> 4);
+    }
+    eq("over range", encode(4096, buf), false);
+    eq("short", decode(buf, 1, v), false);
+    eq("long", decode(buf, 3, v), false);
+    eq("null", decode(nullptr, 2, v), false);
+    buf[1] |= 1;
+    eq("padding", decode(buf, 2, v), false);
+    for (unsigned value = 0; value <= 4095; ++value) {
+        eq("rising", target(value, 2), !value ? 0 : value < 3072 ? 2 : 4);
+        eq("falling", target(value, 4), !value ? 0 : value < 2944 ? 2 : 4);
+    }
+    for (int n = -1; n <= 5; ++n) {
+        const bool valid = n == 0 || n == 2 || n == 4;
+        eq("SLIV whitelist", command(true, n, buf), valid);
+        if (!valid) continue;
+        eq("SLIV bytes", buf[0] == 2 && buf[1] == 7 && buf[2] == n, true);
+        for (int i = 3; i < 32; ++i) eq("zero tail", buf[i], 0);
+        uint8_t reply[] = {0, 0, uint8_t(n * 25)};
+        eq("GLIV percent", parse(false, 2, reply, 3).level, n);
+    }
+    eq("GLIV", command(false, 0, buf) && buf[0] == 2 && buf[1] == 6 && !buf[2], true);
+    eq("GLIV argument", command(false, 2, buf), false);
+    uint8_t bad[] = {0, 0, 4};
+    eq("unknown percent", parse(false, 2, bad, 3).error, UnknownLevel);
+    eq("wrong package", parse(false, 1, bad, 3).error, Package);
+    eq("missing buffer", parse(false, 2, nullptr, 3).error, Package);
+    eq("short GLIV", parse(false, 2, bad, 2).error, Package);
+    eq("short SLIV", parse(true, 2, bad, 0).error, Package);
+    bad[1] = 1;
+    eq("GLIV high status", parse(false, 2, bad, 3).error, Status);
+    eq("SLIV single status", parse(true, 2, bad, 1).error, OK);
+    bad[0] = 1;
+    eq("SLIV failure", parse(true, 2, bad, 3).error, Status);
+    eq("GLIV failure", parse(false, 2, bad, 3).error, Status);
+
+    Controller c {};
+    bool merged = false, missing = true, ignore = false, interrupt = false;
+    int level = 0;
+    auto request = [&](uint16_t value) { return c.inbox.request(value, merged, c.inbox.load()); };
+    auto exchange = [&](bool write, int n) -> Reply {
+        if (missing) return {NoDevice};
+        if (write && !ignore) level = n;
+        if (write && interrupt) { interrupt = false; request(1); }
+        return {OK, 0, level};
+    };
+    auto poll = [&](bool refresh) { c.poll(refresh, exchange, [] { return 123ULL; }); };
+    poll(true);
+    poll(false);
+    eq("no immediate retry", c.reads, 1);
+    eq("no phantom key", request(1), false);
+    missing = false;
+    poll(true);
+    eq("GLIV recovery on next refresh", c.available, true);
+    eq("recovered write accepted", request(1), true);
+    c = {};
+    missing = true;
+    for (int i = 0; i < 10; ++i) poll(true);
+    eq("bounded probe retries", c.reads, 3);
+    eq("unavailable blocks writes", request(1), false);
+    c.suspend();
+    missing = false;
+    poll(false);
+    for (int n = 1; n <= 4095; ++n) {
+        eq("accepted", request(n), true);
+        eq("merged", merged, n != 1);
+    }
+    poll(false);
+    eq("one write", c.writes, 1);
+    eq("latest only", c.applied, 4095);
+    eq("high", level, 4);
+    level = 0; // Fn changed the EC before the next refresh.
+    request(4095);
+    poll(false);
+    eq("same cached target restores Fn change", level, 4);
+    eq("corrective SLIV", c.writes, 2);
+    const auto priorReads = c.reads;
+    request(3000);
+    poll(false);
+    eq("same level", c.writes, 2);
+    eq("GLIV before dedup", c.reads, priorReads + 1);
+    eq("preserve exact value", Mailbox::value(c.inbox.load()), 3000);
+    request(0);
+    const auto stale = c.inbox.load();
+    c.suspend();
+    eq("sleep blocks write", request(2), false);
+    level = 2;
+    poll(false);
+    eq("wake reads only", c.writes, 2);
+    eq("firmware wins", Mailbox::value(c.inbox.load()), 2048);
+    eq("stale writer", c.inbox.request(0, merged, stale), false);
+    level = 0;
+    poll(true);
+    eq("Fn change", Mailbox::value(c.inbox.load()), 0);
+    poll(false);
+    eq("no replay", c.writes, 2);
+    interrupt = true;
+    request(4095);
+    poll(false);
+    eq("write during EC survives", Mailbox::value(c.inbox.load()), 1);
+    poll(false);
+    eq("newest applied", level, 2);
+    ignore = true;
+    request(0);
+    poll(false);
+    eq("readback mismatch", c.mismatches, 1);
+    eq("mismatch not applied", c.applied + 1, Mailbox::seq(c.inbox.load()));
+    eq("actual restored", Mailbox::value(c.inbox.load()), 2048);
+    poll(false);
+    eq("no write loop", c.writes, 5);
+}
+
 int main(void) {
+    testKeyboard();
     eq("idle stock", flmh_idle_valid(0x60,0x40,0x10,0,0,1),1);
     eq("idle unknown", flmh_idle_valid(0x60,0x40,0x11,0,0,1),0);
     eq("idle mixed", flmh_idle_valid(0x60,0x40,0x10,1,0,1),0);
@@ -231,6 +355,19 @@ int main(void) {
         eq("kick", r.request(t, true, true), true);
         eq("rate limit", r.request(t + 999 * ms, true, true), false);
         eq("retry", r.request(t + 1000 * ms, true, true), true);
+        const auto baseline = t + 200 * ms;
+        f.finish(baseline, true, false);
+        for (unsigned delay : {10U, 49U, 999U}) {
+            eq("early keyboard kick skips sensors", f.due(baseline + delay * ms), false);
+            eq("unchanged RAPL deadline", f.deadlineNs, baseline + 1000 * ms);
+            eq("retry retained", f.queued, true);
+        }
+        const auto deadline = f.deadlineNs;
+        eq("RAPL deadline reached", f.due(deadline), true);
+        b.update(cache, PkgPower, deadline, true, 1034, 10);
+        eq("RAPL followup completes", cache.read(PkgPower, deadline).value, 1000);
+        f.finish(deadline, cache.read(PkgPower, deadline).state == Pending, false);
+        eq("idle after followup", f.deadlineNs, 0);
         eq("one baseline retry", f.schedule(true), true);
         eq("bounded", f.schedule(true), false);
         cache.reset(); b = {}; r.reset(); f = {};
@@ -290,6 +427,6 @@ int main(void) {
     }
     eq("fpe2", flmh_smc_fpe2(5500), 22000); eq("flt 1W", flmh_smc_flt_mw(1000), 0x3f800000u);
     if (fails) return 1;
-    printf("PASS: hwp_math and smc_math boundaries, SMC telemetry\n");
+    printf("PASS: hwp_math and smc_math boundaries, SMC telemetry, LKSB/WMAA\n");
     return 0;
 }

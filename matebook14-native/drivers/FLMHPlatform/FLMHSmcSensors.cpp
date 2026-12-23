@@ -1,6 +1,8 @@
 #include "cpu_guard.h"
 #include "FLMHSmcSensors.hpp"
 #include "smc_telemetry.h"
+#include "kbd.h"
+#include <IOKit/IOLocks.h>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
@@ -114,6 +116,34 @@ static void armPoll() {
     }
 }
 
+extern kbd::Reply flmhKeyboard(bool, int);
+static kbd::Controller gKbd {};
+static bool gKbdSubmitted;
+static uint64_t gMerged;
+static void setupKeyboardPlugin();
+static IOLock *gSnapshotLock;
+struct KeyboardSnapshot {
+    int hw = -1, status = -1;
+    kbd::Error error = kbd::Unprobed;
+    uint32_t applied = 0, reads = 0, writes = 0, mismatches = 0;
+    uint64_t stamp = 0;
+};
+static KeyboardSnapshot gSnapshot;
+// Never hold this lock over ACPI or in a VirtualSMC callback.
+static void publishKeyboard() {
+    IOLockLock(gSnapshotLock);
+    gSnapshot = {gKbd.hw, gKbd.status, gKbd.error, gKbd.applied, gKbd.reads,
+                 gKbd.writes, gKbd.mismatches, gKbd.stamp};
+    IOLockUnlock(gSnapshotLock);
+}
+static void kickKeyboard() {
+    // An armed call may already be delayed for the next RAPL sample.
+    uint32_t expected = kPollIdle;
+    if (__atomic_compare_exchange_n(&gPollState, &expected, kPollArmed, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+        expected == kPollArmed)
+        thread_call_enter(__atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE));
+}
+
 static bool pollPower(uint32_t msr, EnergyBaseline &base, Domain d, uint64_t now, uint32_t shift) {
     bool ok = false;
     const uint32_t counter = readMsr(msr, &ok);
@@ -121,10 +151,8 @@ static bool pollPower(uint32_t msr, EnergyBaseline &base, Domain d, uint64_t now
     return gCache.read(d, now).state == Pending;
 }
 
-static void pollSensors(thread_call_param_t, thread_call_param_t) {
-    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) return;
-    const uint64_t now = smcNowNs();
-    static uint64_t gLastActiveSeq = 0, gLastActiveNs = 0;
+static uint64_t gLastActiveSeq, gLastActiveNs;
+static uint64_t sampleSensors(bool refresh) {
     bool okTarget = false, okTherm = false;
     const uint64_t target = ((uint64_t)readMsr(kTempTarget, &okTarget));
     const uint64_t therm = ((uint64_t)readMsr(kPkgTherm, &okTherm));
@@ -139,6 +167,7 @@ static void pollSensors(thread_call_param_t, thread_call_param_t) {
     const int gtTemp = flmh_smc_gt_temp(raw, tj, &gtValid);
 
     const uint32_t shift = (readMsr(kRaplUnit) >> 8) & 0x1fu;
+    const uint64_t now = smcNowNs();
     bool pending = pollPower(kPkgEnergy, gPkg, PkgPower, now, shift);
     pending |= pollPower(kIaEnergy, gIa, IaPower, now, shift);
     pending |= pollPower(kGtEnergy, gGt, GtPower, now, shift);
@@ -147,7 +176,7 @@ static void pollSensors(thread_call_param_t, thread_call_param_t) {
     __atomic_store_n(&gGtRaw, raw, __ATOMIC_RELEASE);
     __atomic_store_n(&gTjmax, tj, __ATOMIC_RELEASE);
     if (!gPluginBuilt) setupPlugin();
-    if (!gLastFanNs || now - gLastFanNs >= 2000000000ULL) {
+    if (refresh) {
         uint32_t f0 = 0, f1 = 0;
         const uint32_t mask = flmhReadWmiFans(&f0, &f1);
         gCache.publish(Fan0, now, f0, mask & 1 ? Valid : Failed);
@@ -164,14 +193,28 @@ static void pollSensors(thread_call_param_t, thread_call_param_t) {
         gLastActiveSeq = seen;
         gLastActiveNs = now;
     }
+    gFollowup.finish(now, pending, now - gLastActiveNs < 5000000000ULL);
+    return seen;
+}
+
+static void pollSensors(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) return;
+    const uint64_t now = smcNowNs();
+    const bool due = gFollowup.due(now);
+    const bool refresh = due && (!gLastFanNs || now - gLastFanNs >= 2000000000ULL);
+    gKbd.poll(refresh, flmhKeyboard, smcNowNs);
+    publishKeyboard();
+    if (gKbd.available) setupKeyboardPlugin();
+    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) return;
+    // Early LKSB kicks must not consume the pending RAPL baseline retry.
+    const uint64_t seen = due ? sampleSensors(refresh) : 0;
     if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) return;
     thread_call_t call = __atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE);
     if (!call) return;
-    // One follow-up for a new RAPL baseline, never extend the consumer lease.
-    if (gFollowup.schedule(pending) || (gLastActiveNs && now - gLastActiveNs < 5000000000ULL)) {
-        uint64_t deadline = 0; clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
-        if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) == kPollArmed)
-            thread_call_enter_delayed(call, deadline);
+    if (gFollowup.deadlineNs) {
+        uint64_t deadline = 0;
+        nanoseconds_to_absolutetime(gFollowup.deadlineNs, &deadline);
+        thread_call_enter_delayed(call, deadline);
     } else {
         uint32_t expected = kPollArmed;
         if (__atomic_compare_exchange_n(&gPollState, &expected, kPollIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
@@ -181,6 +224,9 @@ static void pollSensors(thread_call_param_t, thread_call_param_t) {
                 thread_call_enter(call);
         }
     }
+    // A concurrent immediate kick could have been superseded by the
+    // delayed rearm above, or arrived during the transition to idle.
+    if (gKbd.inbox.load() & kbd::Mailbox::Dirty) kickKeyboard();
 }
 
 enum class Format { Temp, Battery, Sp87, Sp96, Watts, Rpm, FanCount, Left, Right };
@@ -234,13 +280,81 @@ static bool addKey(const char *name, Domain domain, Format format, VirtualSMCAPI
     if (!v || !v->init(zero, len, type, SMC_KEY_ATTRIBUTE_READ | SMC_KEY_ATTRIBUTE_ATOMIC)) { delete v; return false; }
     return VirtualSMCAPI::addKey(key4(name), plugin.data, v);
 }
+static VirtualSMCAPI::Plugin gKbdPlugin {"FLMHKeyboard", parseModuleVersion("1.0.0"), VirtualSMCAPI::Version, {}, {}};
 static bool vsmcNotify(void *target, void *, IOService *vsmc, IONotifier *) {
     auto *plugin = static_cast<VirtualSMCAPI::Plugin *>(target);
     if (!plugin || !gSelf || !vsmc) return false;
     const bool submitted = vsmc->callPlatformFunction(VirtualSMCAPI::SubmitPlugin, true, gSelf, plugin, nullptr, nullptr) == kIOReturnSuccess;
-    if (submitted) __atomic_store_n(plugin == &gPlugin ? &gVsmcSubmitted : &gBatterySubmitted, true, __ATOMIC_RELEASE);
+    if (submitted) __atomic_store_n(plugin == &gPlugin ? &gVsmcSubmitted : plugin == &gKbdPlugin ? &gKbdSubmitted : &gBatterySubmitted, true, __ATOMIC_RELEASE);
     return submitted;
 }
+
+class KeyboardValue : public VirtualSMCValue {
+public:
+    SMC_RESULT readAccess() override {
+        const auto word = gKbd.inbox.load();
+        if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping)
+            return SmcDeviceAccessError;
+        __atomic_fetch_add(&gReadSeq, 1, __ATOMIC_RELEASE);
+        armPoll();
+        if (!(word & kbd::Mailbox::Ready)) return SmcDeviceAccessError;
+        kbd::encode(kbd::Mailbox::value(word), data);
+        return SmcSuccess;
+    }
+    SMC_RESULT update(const SMC_DATA *src) override {
+        uint16_t value;
+        if (!kbd::decode(src, size, value)) return SmcBadParameter;
+        const auto ticket = gKbd.inbox.load();
+        bool merged = false;
+        if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping ||
+            !gKbd.inbox.request(value, merged, ticket)) return SmcDeviceAccessError;
+        if (merged) __atomic_fetch_add(&gMerged, 1, __ATOMIC_RELAXED);
+        kickKeyboard();
+        return SmcSuccess;
+    }
+};
+static void setupKeyboardPlugin() {
+    static IONotifier *notifier = nullptr;
+    if (notifier) return;
+    if (!gKbdPlugin.data.size()) {
+        auto *v = new KeyboardValue;
+        uint8_t initial[2];
+        kbd::encode(kbd::logical(gKbd.hw), initial);
+        if (!v || !v->init(initial, 2, SmcKeyTypeLkb,
+            SMC_KEY_ATTRIBUTE_READ | SMC_KEY_ATTRIBUTE_WRITE | SMC_KEY_ATTRIBUTE_ATOMIC)) {
+            delete v;
+            return;
+        }
+        if (!VirtualSMCAPI::addKey(key4("LKSB"), gKbdPlugin.data, v)) return;
+    }
+    notifier = VirtualSMCAPI::registerHandler(vsmcNotify, &gKbdPlugin);
+}
+
+static int sysctlKeyboard SYSCTL_HANDLER_ARGS {
+    KeyboardSnapshot snap;
+    if (auto *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        snap = gSnapshot;
+        IOLockUnlock(lock);
+    }
+    const auto word = gKbd.inbox.load();
+    const auto now = smcNowNs();
+    const long long age = snap.stamp && now >= snap.stamp ? static_cast<long long>((now - snap.stamp) / 1000000ULL) : -1LL;
+    char buf[512];
+    const int n = snprintf(buf, sizeof(buf),
+        "submitted=%d requested12=%d pending_seq=%u applied_seq=%u hw_level=%d hw_percent=%d "
+        "last_status=%d last_error=%d read_count=%u write_count=%u coalesced_count=%llu "
+        "readback_mismatch=%u age_ms=%lld sleeping=%d",
+        __atomic_load_n(&gKbdSubmitted, __ATOMIC_ACQUIRE),
+        word & kbd::Mailbox::Ready ? int(kbd::Mailbox::value(word)) : -1,
+        kbd::Mailbox::seq(word), snap.applied, snap.hw, kbd::percent(snap.hw),
+        snap.status, int(snap.error), snap.reads, snap.writes,
+        (unsigned long long)__atomic_load_n(&gMerged, __ATOMIC_RELAXED), snap.mismatches, age,
+        __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) == kPollSleeping);
+    if (n < 0 || size_t(n) >= sizeof(buf)) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, size_t(n) + 1);
+}
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, kbd, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlKeyboard, "A", "Cached LKSB state");
 
 // BAT0 may appear after the main plugin is published. Never mutate a
 // submitted key array or delay CPU/GPU telemetry waiting for ACPI.
@@ -333,6 +447,9 @@ bool FLMHSmcSensors::start(IOService *provider) {
     gSelf = this;
     thread_call_t call = thread_call_allocate_with_options(pollSensors, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!call) { gSelf = nullptr; this->release(); return false; }
+    auto *lock = IOLockAlloc();
+    if (!lock) { thread_call_free(call); gSelf = nullptr; this->release(); return false; }
+    __atomic_store_n(&gSnapshotLock, lock, __ATOMIC_RELEASE);
     __atomic_store_n(&gPollCall, call, __ATOMIC_RELEASE);
     PMinit(); provider->joinPMtree(this);
     static IOPMPowerState states[2] = {{1,0,0,0,0,0,0,0,0,0}, {1,IOPMDeviceUsable,0,0,0,0,0,0,0,0}};
@@ -345,6 +462,8 @@ void FLMHSmcSensors::stop(IOService *provider) {
     __atomic_store_n(&gPollState, kPollStopped, __ATOMIC_RELEASE);
     thread_call_t call = __atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE);
     drainPollCall(call);
+    gKbd.suspend();
+    publishKeyboard();
     gCache.reset();
     // Keep submitted VirtualSMC objects, gPollCall, and gMchMap resident so
     // asynchronous VirtualSMC readAccess() calls can never touch freed memory.
@@ -359,16 +478,20 @@ IOReturn FLMHSmcSensors::setPowerState(unsigned long state, IOService *) {
                 break;
         }
         drainPollCall(__atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE));
+        gKbd.suspend();
+        publishKeyboard();
         gCache.reset();
         __atomic_store_n(&gGtRaw, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&gTjmax, 0, __ATOMIC_RELEASE);
         gRefresh.reset();
         gFollowup = {};
         gLastFanNs = 0;
+        gLastActiveNs = 0;
         gPkg = gIa = gGt = {};
     } else if (state == 1) {
         uint32_t expected = kPollSleeping;
-        __atomic_compare_exchange_n(&gPollState, &expected, kPollIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (__atomic_compare_exchange_n(&gPollState, &expected, kPollIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            armPoll();
     }
     return IOPMAckImplied;
 }

@@ -28,8 +28,9 @@
 #include <sys/sysctl.h>
 #include "hwp_math.h"
 #include "smc_telemetry.h"
+#include "kbd.h"
 
-extern struct sysctl_oid sysctl__debug_flmhpm_smc;
+extern struct sysctl_oid sysctl__debug_flmhpm_smc, sysctl__debug_flmhpm_kbd;
 
 static inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
 static inline void wrmsr64(uint32_t m, uint64_t v) { asm volatile("wrmsr" : : "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))); }
@@ -450,6 +451,35 @@ static size_t extractAcpiBytes(OSObject *obj, uint8_t *out, size_t cap)
     return 0;
 }
 
+// Called only from the sensor thread call. Unlike fan queries, LKSB has
+// no integer fallback and accepts only Package(2)[1] as response data.
+kbd::Reply flmhKeyboard(bool write, int level)
+{
+    uint8_t bytes[32];
+    if (!kbd::command(write, level, bytes)) return {kbd::Invalid};
+    auto *wmi = findAcpiDev("WMI1", "PNP0C14");
+    if (!wmi || wmi->validateObject("WMAA") != kIOReturnSuccess) {
+        OSSafeReleaseNULL(wmi);
+        return {kbd::NoDevice};
+    }
+    OSObject *args[] = {OSNumber::withNumber(0ULL, 32), OSNumber::withNumber(1ULL, 32),
+                        OSData::withBytes(bytes, sizeof(bytes))};
+    OSObject *result = nullptr;
+    kbd::Reply reply {kbd::Transport};
+    if (args[0] && args[1] && args[2] &&
+        wmi->evaluateObject("WMAA", &result, args, 3) == kIOReturnSuccess) {
+        auto *package = OSDynamicCast(OSArray, result);
+        unsigned count = package ? package->getCount() : 0;
+        auto *payload = count == 2 ? OSDynamicCast(OSData, package->getObject(1)) : nullptr;
+        reply = kbd::parse(write, count, payload ? static_cast<const uint8_t *>(payload->getBytesNoCopy()) : nullptr,
+                           payload ? payload->getLength() : 0);
+    }
+    OSSafeReleaseNULL(result);
+    for (auto &arg : args) OSSafeReleaseNULL(arg);
+    wmi->release();
+    return reply;
+}
+
 static int queryFan(IOACPIPlatformDevice *wmi, unsigned index,
                             uint8_t *outBytes, size_t *outLen)
 {
@@ -695,6 +725,7 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_msr_pl1);
     sysctl_register_oid(&sysctl__debug_flmhpm_msr_pl_info);
     sysctl_register_oid(&sysctl__debug_flmhpm_smc);
+    sysctl_register_oid(&sysctl__debug_flmhpm_kbd);
 
     uint64_t dl = 0;
     if (thread_call_t t = thread_call_allocate(applyProfile, nullptr)) {
