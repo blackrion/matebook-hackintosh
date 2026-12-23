@@ -9,6 +9,19 @@
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
 @end
 
+// Optional -DNVMTL_PIXEL_TEST -I<perf-suite> runs the unchanged pixel cases
+// against the explicitly loaded candidate, before, during and after capture.
+#ifdef NVMTL_PIXEL_TEST
+#import <CoreImage/CoreImage.h>
+#include <unistd.h>
+static id<MTLDevice> candidate;
+#define MTLCreateSystemDefaultDevice() candidate
+#define main trace_pixels
+#include "metal_pixel_regression.m"
+#undef main
+#undef MTLCreateSystemDefaultDevice
+#endif
+
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc != 2 && (argc != 3 || strcmp(argv[2], "--split"))) return 2;
     NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
@@ -21,6 +34,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     const char *image = device ? class_getImageName([device class]) : NULL;
     if (!image || ![[@(image) stringByResolvingSymlinksInPath] isEqual:bundle.executablePath.stringByResolvingSymlinksInPath]) return 5;
     fprintf(stderr, "Metal device image %s\n", image);
+#ifdef NVMTL_PIXEL_TEST
+    candidate = device;
+    if (trace_pixels()) return 10;
+    fprintf(stderr, "READY %d\n", getpid());
+    if (getchar() == EOF) return 11;
+    if (trace_pixels()) return 12;
+#endif
     id<MTLCommandQueue> q = [device newCommandQueue];
     id<MTLEvent> event = [device newEvent];
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:YES];
@@ -57,5 +77,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     const uint8_t *pixels = out.contents;
     for (int i=0; i<64*64; ++i) if (memcmp(pixels+4*i, "\xff\0\0\xff", 4)) return 8;
     puts("event CB, mip blits and 4096 pixels passed");
+#ifdef NVMTL_PIXEL_TEST
+    if (getchar() == EOF || trace_pixels()) return 13;
+#endif
     return 0;
 } }

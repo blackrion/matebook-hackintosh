@@ -9885,7 +9885,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
         resubmitted = 1;
         nvlog("vk: %s: submitted again after the GPU recovery -> %d", who ? who : "submit", result);
     }
-    if (st_ring) {
+    NVSubmitRing *trace = st_ring;
+    if (trace && st_begin && st_end) {
         const uint64_t seq = c->subseq;
         NVSubmitRecord *r = st_claim(seq, 1);
         if (r) {
@@ -9902,7 +9903,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
             strlcpy(r->who, who ?: "", sizeof r->who);
             __atomic_store_n(&r->stamp, (seq << 3) | 1, __ATOMIC_RELEASE);
         }
-        __atomic_store_n(&st_ring->latest, seq, __ATOMIC_RELEASE);
+        __atomic_store_n(&trace->latest, seq, __ATOMIC_RELEASE);
     }
     if (result == VK_SUCCESS) {
         f->phase = NVMTL_IN_FLIGHT;

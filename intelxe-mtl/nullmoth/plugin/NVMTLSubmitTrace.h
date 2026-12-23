@@ -35,32 +35,37 @@ typedef struct {
     uint64_t version, capacity, pid, stride, latest, dropped, overwritten, reserved;
     NVSubmitRecord records[ST_CAP];
 } NVSubmitRing;
-static NVSubmitRing *st_ring;
+static NVSubmitRing *st_active;
+#define st_ring __atomic_load_n(&st_active, __ATOMIC_ACQUIRE)
+#include "NVMTLSubmitTrigger.h"
 __attribute__((constructor)) static void st_init(void) {
     const char *path = getenv("NVMTL_SUBMIT_TRACE_PATH");
-    if (!path || !*path) return;
+    if (!path || !*path) { st_register_trigger(); return; }
     int fd = open(path, O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
     if (fd < 0) return;
     if (!ftruncate(fd, sizeof(NVSubmitRing))) {
         void *map = mmap(NULL, sizeof(NVSubmitRing), PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
         if (map != MAP_FAILED) {
-            st_ring = map;
-            st_ring->version = 1; st_ring->capacity = ST_CAP;
-            st_ring->pid = getpid(); st_ring->stride = sizeof(NVSubmitRecord);
+            NVSubmitRing *ring = map;
+            ring->version = 1; ring->capacity = ST_CAP;
+            ring->pid = getpid(); ring->stride = sizeof(NVSubmitRecord);
+            __atomic_store_n(&st_active, ring, __ATOMIC_RELEASE);
         }
     }
     close(fd);
 }
 static inline uint64_t st_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static NVSubmitRecord *st_claim(uint64_t seq, unsigned phase) {
-    NVSubmitRecord *r = &st_ring->records[(seq-1)%ST_CAP];
+    NVSubmitRing *ring = st_ring;
+    if (!ring) return NULL;
+    NVSubmitRecord *r = &ring->records[(seq-1)%ST_CAP];
     uint64_t old = __atomic_load_n(&r->stamp, __ATOMIC_ACQUIRE);
     if ((phase == 1 ? (old >> 3) >= seq : old != ((seq << 3) | (phase-1))) ||
         !__atomic_compare_exchange_n(&r->stamp, &old, UINT64_MAX, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        __atomic_fetch_add(&st_ring->dropped, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&ring->dropped, 1, __ATOMIC_RELAXED);
         return NULL;
     }
-    if (phase == 1 && old) __atomic_fetch_add(&st_ring->overwritten, 1, __ATOMIC_RELAXED);
+    if (phase == 1 && old) __atomic_fetch_add(&ring->overwritten, 1, __ATOMIC_RELAXED);
     return r;
 }
 static void st_settle(uint64_t seq, int status) {
