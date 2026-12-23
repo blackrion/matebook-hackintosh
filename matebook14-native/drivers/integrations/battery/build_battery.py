@@ -148,13 +148,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src-dir", type=Path, help="pristine source directory or .tar.gz")
     parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--kexts-dir", default=os.environ.get("BATTERY_KEXTS"),
+                        help="directory containing provider kexts (or set BATTERY_KEXTS)")
     args = parser.parse_args()
+    if not args.kexts_dir or not Path(args.kexts_dir).expanduser().is_dir():
+        parser.error("provide an existing directory via --kexts-dir or BATTERY_KEXTS")
+    kexts = Path(args.kexts_dir).expanduser().resolve()
     out = args.out.absolute()
     prepare(out)
     src = args.src_dir or source()
     mk = Path(os.environ.get("MKSDK", ROOT / "intelxe-mtl/external/MacKernelSDK"))
     lilu = Path(os.environ.get("LILU", inputs() / "lilu/Lilu.kext"))
-    kexts = Path(os.environ.get("BATTERY_KEXTS", next(ROOT.glob("efi-backup-*/OC/Kexts"), OUT)))
     providers = {name: kexts / (name + ".kext") for name in LOCK["providers"]}
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         work = Path(tmp)

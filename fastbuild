@@ -7,44 +7,17 @@ import os
 from pathlib import Path
 import sys
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "matebook14-native/tools"))
+from output_guard import guard_output
+
 
 def _guard_writable_dir(target: Path, root: Path, label: str) -> Path:
-    resolved = target.expanduser().resolve()
-    lower_parts = [p.lower() for p in resolved.parts]
-    if any(p.startswith("efi-backup") for p in lower_parts):
-        sys.stderr.write(f"fastbuild: refusing {label} inside read-only backup path: {resolved}\n")
-        raise SystemExit(2)
-
-    forbidden_roots = [
-        root / "Snapdragon-Hackintosh",
-        root / "hackintosh-matebook14-tahoe",
-        root / "mtl-scheduler-lab",
-        root / "qos-study",
-        Path("/System"),
-        Path("/Library"),
-        Path("/Volumes"),
-        Path("/usr"),
-        Path("/bin"),
-        Path("/sbin"),
-        Path("/etc"),
-    ]
-    existing_forbidden = [p.resolve() for p in forbidden_roots if p.exists()]
-    cur = resolved
-    while True:
-        if cur.exists():
-            for fb in existing_forbidden:
-                try:
-                    if os.path.samefile(cur, fb):
-                        sys.stderr.write(
-                            f"fastbuild: refusing {label} inside protected/frozen directory {fb}: {resolved}\n"
-                        )
-                        raise SystemExit(2)
-                except OSError:
-                    pass
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return resolved
+    try:
+        return guard_output(target, root, label)
+    except ValueError as exc:
+        print(f"fastbuild: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
 
 
 def _is_same_script(token: str, expected: Path) -> bool:
@@ -174,6 +147,11 @@ def _acquire_inheritable_flock(lock_path: Path, label: str) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv in (["--help"], ["-h"]):
+        print("usage: fastbuild [command [args ...]]\n"
+              "Default: build IntelXeFB. Override output with FASTBUILD_OUT or --output PATH, "
+              "cache with LLVM_CACHE_CAS_PATH.")
+        return 0
     root = Path(__file__).resolve().parent
     cas = _guard_writable_dir(
         Path(os.environ.get("LLVM_CACHE_CAS_PATH", str(root / ".devtools/cas"))),
@@ -182,7 +160,7 @@ def main(argv: list[str]) -> int:
     )
 
     cmd, out_path, uses_out_env = _resolve_command_and_output(argv, root)
-    locks_dir = root / ".devtools/.locks"
+    locks_dir = _guard_writable_dir(root / ".devtools/.locks", root, "locks")
     out_tok = _fs_lock_token(out_path)
     _acquire_inheritable_flock(locks_dir / f"out-{out_tok}.flock", f"output {out_path.resolve()}")
 

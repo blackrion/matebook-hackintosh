@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+import probe_manifest as probes
 from smc_snapshot import fresh_snapshot, smc_domains
 
 HERE = Path(__file__).resolve().parent
@@ -21,8 +22,7 @@ NAMES = ("急滚与 Animation Hitches", "内核增量", "Metal 与 UMA 本机基
 KEYS = ("nmxaccel_present_deadline", "intelxe.wait_segments", "intelxe.uma_copy_lat",
         "intelxefb_phase_stats", "intelxefb_frame_trace_summary", "intelxefb_tile4_stats",
         "nmxaccel_present_us", "nmxaccel_mark_timeouts", "nmxaccel_flip_late")
-PROBES = ("scroll_burst_120hz", "metal_pixel_regression", "gpu_uma_bw",
-          "coreaudio_rt_probe", "hid_trackpad_probe")
+PROBES = tuple(probes.product(probes.source_path(key)) for key in probes.GATE)
 
 
 def verdict(ok):
@@ -321,12 +321,44 @@ def display():
     return verdict(panel and not forbidden), dict(forbidden=forbidden, AppleBacklightDisplay=panel)
 
 
+def parse_pacing(raw):
+    """Prefer explicit machine fields, filling gaps from the original sysctl text."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if text.startswith("{"):
+        try:
+            fields = json.loads(text)
+        except ValueError:
+            return "UNVERIFIED", {"error": "invalid pacing JSON"}
+    else:
+        fields = {k: v.strip('"') for k, v in re.findall(
+            r'\b(\w+)\s*=\s*("[^"]*"|vblank interrupt|[^\s,;]+)', text)}
+    legacy = re.search(r"source:\s*([^,]+),\s*pipe\s+(\w+)\b.*?mode\s+([\d.]+)\s*Hz", text, re.S)
+    poll = re.search(r"fallbacks to polling\s+(\d+)\b", text)
+
+    def field(*keys, fallback=None):
+        return next((fields[k] for k in keys if k in fields), fallback)
+
+    source = field("source", fallback=legacy[1] if legacy else None)
+    pipe = field("pipe", fallback=legacy[2] if legacy else None)
+    hz = field("mode_hz", "hz", "mode", fallback=legacy[3] if legacy else None)
+    polling = field("polling", "poll_fallbacks", "polling_fallbacks", "fallbacks_to_polling",
+                    fallback=poll[1] if poll else None)
+    missing = [key for key, value in (("source", source), ("pipe", pipe), ("mode_hz", hz),
+                                      ("polling", polling)) if value is None]
+    if missing:
+        return "UNVERIFIED", dict(error="missing pacing fields", missing=missing)
+    if not (isinstance(source, str) and source.strip() and isinstance(pipe, str) and pipe.strip()
+            and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", str(hz))
+            and re.fullmatch(r"[0-9]{1,20}", str(polling)) and math.isfinite(float(hz))):
+        return "UNVERIFIED", dict(error="invalid pacing fields")
+    source = source.strip().replace("_", " ")
+    mode = f"source: {source}, pipe {pipe}, mode {hz} Hz"
+    return verdict(source == "vblank interrupt" and pipe == "A" and abs(float(hz)-120) < .1
+                   and int(polling) == 0), dict(mode=mode, polling=int(polling))
+
+
 def pacing():
-    raw = sysctl("intelxefb_pacing")
-    mode = re.search(r"source: (.*?), pipe (\w).*?mode ([\d.]+) Hz", raw)
-    poll = int(re.search(r"fallbacks to polling (\d+)", raw)[1])
-    return verdict(mode[1]=="vblank interrupt" and mode[2]=="A" and abs(float(mode[3])-120)<.1
-                   and poll==0), dict(mode=mode[0], polling=poll)
+    return parse_pacing(sysctl("intelxefb_pacing"))
 
 
 def properties(key, expected):
@@ -406,11 +438,9 @@ def live():
             brief["reason"] = data.get("intel_hybrid_cores", {}).get("reason")
         print(f"{i+1} {state:10} {name} {brief}", flush=True)
 
-    for name in PROBES:
+    for key, name in zip(probes.GATE, PROBES):
         try:
-            run("clang", "-O3", "-fobjc-arc", "-fblocks", HERE/(name+".m"), "-o", root/name,
-                *[arg for lib in "Cocoa Metal IOKit QuartzCore CoreImage CoreVideo CoreAudio IOSurface".split()
-                  for arg in ("-framework", lib)])
+            run(*probes.compile_command(TOOLS / probes.source_path(key), root / name))
         except Exception as e:
             add(0 if name==PROBES[0] else 2 if name in PROBES[1:3] else 6, name+" build",
                 lambda: ("UNVERIFIED", str(e)))

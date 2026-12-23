@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "frame-pacing"))
 from parity_gate import combine, parity_checks, verdict
 from scheduler_qos_bench import placement_delta
+from mixed_criticality_bench import judge
 from smc_snapshot import SMC_DOMAINS, fresh_snapshot, smc_domains
 from report import TILE, e1_ok, finite, report, tile_ok
 
@@ -87,7 +88,45 @@ def raw_matches(evidence, runs):
     return True
 
 
+def cts_checks(cts):
+    checks = {}
+    for key in ("compute", "storage", "network", "peripherals", "power_thermal"):
+        row = cts.get(key) if isinstance(cts, dict) else None
+        if not isinstance(row, dict):
+            if isinstance(cts, dict) and key in cts:
+                checks[key] = dict(**verdict("UNVERIFIED", "invalid probe"), evidence_mode="unverified")
+            continue
+        mode = row.get("evidence_mode")
+        gaps = row.get("cts_v_required")
+        state, reason = "UNVERIFIED", "missing measurements or physical verification"
+        if mode == "failed" or row.get("status") == "failed" or any(isinstance(v, dict) and (
+                v.get("evidence_mode") == "failed" or v.get("status") == "failed")
+                for v in row.values()):
+            state, reason = "FAIL", row.get("reason") or "probe failed"
+        elif mode == "observed_auto" and not gaps:
+            if key == "compute" and row.get("device") and row.get("status") == "observed" and all(
+                    isinstance(row.get(k), dict) and row[k].get("status") == "observed"
+                    and finite(row[k].get("ms")) and row[k]["ms"] > 0 for k in ("matrix", "blur", "vision")):
+                m, b, v = row["matrix"], row["blur"], row["vision"]
+                if (all(finite(r.get(k)) for r, k in ((m, "max_abs_error"), (b, "peak"), (b, "neighbor"),
+                        (b, "sum"), (v, "dimensions"), (v, "distance"), (v, "rectangles")))
+                        and 0 <= m["max_abs_error"] <= 1e-4 and 20 <= b["peak"] <= 65
+                        and 0 < b["neighbor"] < b["peak"] and 200 <= b["sum"] <= 300
+                        and v["dimensions"] >= 128 and v["rectangles"] >= 1 and 0 <= v["distance"] <= 1e-4):
+                    state, reason = "PASS", "MPS and Vision observed"
+                else:
+                    state, reason = "FAIL", "invalid compute measurements"
+            elif key == "storage" and all(finite(row.get(k)) and row[k] > 0 for k in
+                    ("write_mib_s", "read_mib_s", "random_4k_p99_us", "samples")):
+                state, reason = "PASS", "temporary filesystem I/O observed"
+        checks[key] = dict(**verdict(state, reason), evidence_mode=mode, cts_v_required=gaps or [])
+    return checks
+
+
 def evaluate(e):
+    observed = cts_checks(e.get("system_cts"))
+    modes = {}
+
     def check(ok, reason):
         return verdict("PASS", "verified") if ok else verdict("FAIL", reason)
 
@@ -107,7 +146,16 @@ def evaluate(e):
         return ranges(**dict.fromkeys(keys, (1, 10**12)))
 
     def yes(*keys):
-        return {k: field(k, lambda x: x is True) for k in keys}
+        result = {}
+        for k in keys:
+            if k in ("mps", "vision") and "compute" in observed:
+                result[k] = observed["compute"]
+                modes[k] = result[k]["evidence_mode"]
+            else:
+                result[k] = field(k, lambda x: x is True)
+                if type(e.get(k)) is bool:
+                    modes[k] = "declared_boolean"
+        return result
 
     runs = e.get("drag", [])
     try:
@@ -189,12 +237,40 @@ def evaluate(e):
         "network_storage": combine(yes("wifi", "bluetooth", "nvme", "usb_c", "thunderbolt")),
         "power": combine(yes("idle", "thermal", "wake")),
     }
+    if "system_cts" in e and not observed:
+        observed["system_cts"] = verdict("UNVERIFIED", "invalid CTS evidence")
+    if "mixed_criticality" in e:
+        mixed = e["mixed_criticality"]
+        mixed = mixed if isinstance(mixed, dict) else {}
+        replay = judge(mixed.get("baseline"), mixed.get("loaded"))
+        mode = mixed.get("evidence_mode")
+        if "failed" in (mode, replay["evidence_mode"]):
+            result = verdict("FAIL", mixed.get("reason") or "coexistence thresholds failed")
+        elif mode == replay["evidence_mode"] == "observed_auto":
+            result = verdict("PASS", "loaded measurements verified")
+        else:
+            result = verdict("UNVERIFIED", "missing coexistence measurements")
+        observed["mixed_criticality"] = dict(**result, evidence_mode=mode)
+    for key, groups in {
+        "compute": ("compute_media",), "storage": ("network_storage",),
+        "network": ("network_storage",), "peripherals": ("input_audio", "network_storage"),
+        "power_thermal": ("power",), "mixed_criticality": ("cpu", "input_audio"),
+        "system_cts": tuple(standards),
+    }.items():
+        if key in observed:
+            for group in groups:
+                standards[group] = combine({group: standards[group], key: observed[key]})
     apple = parity_checks(e.get("apple"))
     checks = dict(layers=layers, standards=standards, apple=apple)
+    if observed:
+        checks["probes"] = observed
     overall = combine({"local": combine(standards), "apple": combine(apple)})
     flags = {group: {k: v["status"] == "PASS" for k, v in rows.items()}
              for group, rows in checks.items()}
     return dict(**flags, checks=checks, **overall, signoff=overall["status"] == "PASS",
+                evidence_mode="mixed" if observed and "declared_boolean" in modes.values() else
+                              "structured" if observed else "declared_boolean" if modes else "unverified",
+                evidence_modes=modes,
                 smc_domains=domains, placement=placement, smc_valid=smc_valid, drag=stats)
 
 

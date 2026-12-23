@@ -14,11 +14,13 @@ import tempfile
 import time
 import uuid
 
+from probe_manifest import BASELINE, compile_command, product, source_path
+
 PROTOCOL = "mac-probes/v1"
 KINDS = ("grok-vm", "vm", "matebook", "apple-physical", "unknown")
-FILES = {"ipc": "placement.c", "memory": "cpu_mem_bw.c", "pixel": "metal_pixel_regression.m",
-         "gpu": "gpu_uma_bw.m", "audio": "coreaudio_rt_probe.m", "video": "vt_roundtrip.m",
-         "video_metal": "vt_roundtrip.m", "drag": "native_window_drag.m"}
+FILES = {key: source_path(key).name for key in BASELINE}
+SOURCE_PATHS = {path.name: path for path in map(source_path, (*BASELINE, "context"))}
+SOURCE_PATHS["common.h"] = source_path("context").with_name("common.h")
 # The public schema is fixed. Do not infer direction or units from the imported file.
 METRICS = {
     "ipc": {"pipe_rtt_p99_us": "us"},
@@ -29,7 +31,6 @@ METRICS = {
     "video": {"encode_fps": "fps", "decode_fps": "fps", "first_frame_ms": "ms"},
     "drag": {"p99_ms": "ms", "drag_stutters": "count"},
 }
-FRAMEWORKS = "Cocoa Metal CoreImage QuartzCore CoreVideo CoreAudio IOSurface IOKit VideoToolbox CoreMedia"
 METRICS["video_metal"] = dict(METRICS["video"], metal_init_ms="ms", startup_to_first_frame_ms="ms")
 EMBEDDED = None
 
@@ -37,9 +38,8 @@ EMBEDDED = None
 def sources():
     if EMBEDDED is not None:
         return EMBEDDED
-    here = Path(__file__).resolve().parent
-    return {name: ((here.parent / "frame-pacing" if name == FILES["drag"] else here) / name).read_text()
-            for name in (*FILES.values(), "common.h", "mac_context.m")}
+    tools = Path(__file__).resolve().parents[1]
+    return {name: (tools / path).read_text() for name, path in SOURCE_PATHS.items()}
 
 
 def pack():
@@ -47,6 +47,8 @@ def pack():
     if EMBEDDED is not None:
         raise ValueError("already packaged")
     script = Path(__file__).read_text()
+    manifest = Path(__file__).with_name("probe_manifest.py").read_text()
+    script = re.sub(r"^from probe_manifest import .*", lambda _: manifest, script, count=1, flags=re.M)
     print(script.replace("EMBEDDED = None", "EMBEDDED = " + repr(sources()), 1), end="")
 
 
@@ -58,11 +60,9 @@ def query(*args):
 
 
 def compile_probe(root, filename):
-    binary = root / Path(filename).stem
-    flags = ["clang", "-O3", "-Wall", "-Werror", "-fblocks", "-Wno-unused-function"]
-    if Path(filename).suffix == ".m":
-        flags += ["-fobjc-arc"] + [part for fw in FRAMEWORKS.split() for part in ("-framework", fw)]
-    cp = subprocess.run([*flags, root / filename, "-o", binary], cwd=root, capture_output=True,
+    src = root / filename
+    binary = root / product(src)
+    cp = subprocess.run(compile_command(src, binary), cwd=root, capture_output=True,
                         timeout=60, text=True)
     if cp.returncode:
         print(cp.stderr[-1200:], file=sys.stderr)
@@ -81,7 +81,7 @@ def identity(root, kind):
                 arch=platform.machine(), sdk=query("xcrun", "--show-sdk-version"),
                 cores=query("sysctl", "-n", "hw.logicalcpu"))
     try:
-        host.update(json.loads(query(compile_probe(root, "mac_context.m")) or "{}"))
+        host.update(json.loads(query(compile_probe(root, source_path("context").name)) or "{}"))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         host["context_error"] = str(exc)
     return host
@@ -155,12 +155,11 @@ def collect(args):
     version = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
     with tempfile.TemporaryDirectory(prefix="mac-probes-") as tmp:
         root = Path(tmp)
-        (root / "perf-suite").mkdir()
-        (root / "frame-pacing").mkdir()
         for name, source in files.items():
-            directory = root / ("frame-pacing" if name == FILES["drag"] else "perf-suite")
-            (directory / name).write_text(source)
-        host = identity(root / "perf-suite", args.kind)
+            path = root / SOURCE_PATHS[name]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+        host = identity(root / source_path("context").parent, args.kind)
         builds, errors, compiled = {}, {}, {}
         for key in names:
             if key in ("gpu", "pixel") and "metal" in host and not host["metal"]:
@@ -169,7 +168,7 @@ def collect(args):
             try:
                 filename = FILES[key]
                 if filename not in compiled:
-                    compiled[filename] = compile_probe(root / ("frame-pacing" if key == "drag" else "perf-suite"), filename)
+                    compiled[filename] = compile_probe(root / source_path(key).parent, filename)
                 builds[key] = compiled[filename]
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 errors[key] = str(exc)

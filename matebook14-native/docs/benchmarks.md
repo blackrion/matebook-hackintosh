@@ -2,7 +2,7 @@
 
 ## 离线
 
-`python3 -B tools/verify.py --bin-dir /tmp/matebook14-native-bin` 将六个探针输出到新目录。未指定时自动清理。headless-check 使用已知时间序列测试统计函数，不作硬件测量。
+`python3 -B tools/verify.py --bin-dir /tmp/matebook14-native-bin` 将清单内全部探针输出到新目录。未指定时自动清理。headless-check 使用已知时间序列测试统计函数，不作硬件测量。
 
 ## 本机
 
@@ -77,3 +77,19 @@ python3 -B tools/perf-suite/scheduler_qos_bench.py --quick --json
   }
 }
 ```
+
+## 整机 CTS 与混合负载
+
+在工作区根目录执行 `./hacktion cts --quick --json` 和 `./hacktion coexist --quick --json`。
+两份 JSON 可单独传给六层门禁的 `--evidence`，也可将顶层 `system_cts`、`mixed_criticality` 合入已有证据。
+旧布尔字段保留原判据并标为 `declared_boolean`。新证据优先，`enumeration_only` 和未完成的 CTS-V 项均阻止签收。
+`observed_auto` 只覆盖实际测量项。缺条件记为 `unverified`，校验失败记为 `failed`。
+
+CTS 测量 MPS 矩阵与模糊、Vision 矩形和重复特征推理。临时文件启用 F_NOCACHE，写入含 fsync，
+快测 16 MiB 和 128 次随机读。文件系统吞吐不代表 NVMe 裸盘性能，链路速率不代表无线吞吐。
+外设热插拔、手势、音视频共存、长时热稳态和整夜 S0ix 仍需实机专项验证。
+
+并发测试每轮同时运行 CoreAudio 和 placement，快测每轮音频约 2 秒。
+第二轮增加低优先级 CPU 进程和 4 KiB 随机读。delta 为干扰值减基线值。
+干扰下要求 late、overloads 均为 0，IPC P99 ≤ 1000 µs，UI P 核比例减后台 P 核比例的 0.2 倍 ≥ 0.95。
+未通过或无法测量时 coexist 返回非零。短窗口不能替代长期稳定性或物理白果对照。

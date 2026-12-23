@@ -35,7 +35,11 @@ matebook-hackintosh/
 
 ## 2. 常用统一命令（`./hacktion`）
 
-所有命令默认**纯只读 / `/tmp` 临时目录隔离**，绝不隐式修改 `/Library`、EFI、NVRAM 或电源策略：
+状态查询只读，离线验证和探针运行可创建临时目录。部分命令会保留本地文件，均不隐式修改 `/Library`、EFI、NVRAM 或电源策略。
+
+- `hacktion bench` 在 `.devtools/bench-bin` 缓存编译后的探针。
+- `hacktion build` 默认输出到 `.devtools/build`，可用 `--output` 指定独立目录。`fastbuild` 使用 `.devtools/cas` 缓存编译结果（可通过 `LLVM_CACHE_CAS_PATH` 覆盖），在 `.devtools/.locks` 写入并发锁文件。
+- 显式指定的报告、导出文件和构建产物保存在对应目标路径。
 
 ```bash
 # 1. 一屏查看整机运行态身份、已加载 vs 磁盘 UUID 漂移、120 Hz FrameTrace/零拷贝/SLPC 与传感器快照
@@ -45,7 +49,7 @@ matebook-hackintosh/
 ./hacktion gate --quick
 ./hacktion gate --mode signoff
 
-# 3. 跨新双仓执行全量离线验证（ACPI iasl/acpiexec、OpenCore ocvalidate、FLMHPlatform 编译、8 项 IntelXe C++/ObjC 单测、零二进制卫生检查）
+# 3. 在统一单仓内跨两个主线模块执行全量离线验证（ACPI iasl/acpiexec、OpenCore ocvalidate、FLMHPlatform 编译、8 项 IntelXe C++/ObjC 单测、零二进制卫生检查）
 ./hacktion check
 
 # 4. 运行原生白果基准测试套件（scheduler / memory / pixel / audio / display / all）

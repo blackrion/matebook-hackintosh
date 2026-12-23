@@ -7,13 +7,13 @@
 在工作区根目录执行以下命令。需要 macOS、Apple Clang、Git、Python 3.9+ 和本地依赖。脚本不联网。
 
 ```sh
-python3 -B matebook14-native/drivers/integrations/battery/build_battery.py
+python3 -B matebook14-native/drivers/integrations/battery/build_battery.py --kexts-dir /path/to/Kexts
 python3 -B -m unittest matebook14-native/tests/test_battery_patch.py
 ```
 
 - 默认探测本机 scratch 下的 lilu-vsmc-sdk。其他机器可设置 BATTERY_SDK 指向同结构目录，包含 vsmc/VirtualSMC-1.3.8 或 vsmc.tar.gz，以及 lilu/Lilu.kext（带 Headers 的 DEBUG SDK）。可用 LILU 覆盖 SDK 路径。
 - --src-dir 接受未修改的归档解包目录或 lock.json 指定的 tar.gz。目录校验包含隐藏文件，不接受额外的 .git 或构建产物。单测通过 BATTERY_SDK 选择输入。
-- MKSDK 默认为工作区 intelxe-mtl/external/MacKernelSDK。BATTERY_KEXTS 指向同时包含 Lilu.kext 1.7.2 与 VirtualSMC.kext 1.3.8 的只读导出参考目录，默认从本地 efi-backup-*/OC/Kexts 探测。不会写回参考目录。
+- MKSDK 默认为工作区 intelxe-mtl/external/MacKernelSDK。必须用 `--kexts-dir` 或环境变量 `BATTERY_KEXTS` 指向同时包含 Lilu.kext 1.7.2 与 VirtualSMC.kext 1.3.8 的只读导出参考目录，命令行参数优先。不会写回参考目录。
 - --out 默认为 /tmp/vsmc-battery-out，须为 /tmp 的私有直接子目录。两次独立构建和验证成功后替换其中同名的 SMCBatteryManager.kext。签名为 ad hoc。复现范围限同一工具链与 SDK。
 
 源码树按相对路径排序，逐项拼入 UTF-8 路径、NUL 与文件 SHA-256 原始字节后计算整体 SHA-256。零上下文补丁需用 git apply --check --unidiff-zero，必须先验证源码树和补丁。脚本还会验证五个修改后文件的 SHA-256，防止错位应用。验证覆盖 x86_64、KEXTBUNDLE、_kmod_info、动态库、plist、签名、锁定的两组导入与签名后 Mach-O 双构建哈希。未验证全部内核 KPI 或加载兼容性。

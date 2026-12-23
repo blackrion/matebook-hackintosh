@@ -1,0 +1,173 @@
+"""Offline characterization of the extensionless workspace entry point."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+NATIVE = ROOT / "matebook14-native"
+with patch.object(sys, "path", sys.path.copy()):
+    cli = runpy.run_path(str(ROOT / "hacktion"))
+
+EXTENSIONS = {
+    "cts": "perf-suite/system_cts_probe.py",
+    "coexist": "perf-suite/mixed_criticality_bench.py",
+    "baseline": "perf-suite/baseline.py",
+    "experiment": "perf-suite/experiment.py",
+    "trace": "perf-suite/frame_timeline.py",
+    "refs": "references.py",
+}
+
+
+class HacktionCLI(unittest.TestCase):
+    def invoke(self, *args):
+        self.stdout, self.stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", ["hacktion", *args]), \
+             contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(self.stderr):
+            try:
+                return cli["main"]()
+            except SystemExit as exc:
+                return exc.code
+
+    def test_help_and_dispatch(self):
+        self.assertEqual(self.invoke("--help"), 0)
+        self.assertIn("Hacktion Whole-System Native Mac Parity Orchestrator", self.stdout.getvalue())
+        for cmd in ("drift", "status", "gate", "check", "bench", "build", *EXTENSIONS):
+            self.assertIn(cmd, self.stdout.getvalue())
+        parser = cli["build_parser"]()
+        for cmd, field, default in (("status", "json", False), ("check", "scope", "all"),
+                                    ("gate", "mode", "diagnose"), ("bench", "target", "all"),
+                                    ("build", "only", "IntelXeFB")):
+            args = parser.parse_args([cmd])
+            self.assertIs(args.func, cli["cmd_" + cmd])
+            self.assertEqual(getattr(args, field), default)
+        for args in ((), ("unknown",), ("gate", "--offline", "--live"),
+                     ("check", "--scope", "bad"), ("bench", "startup")):
+            self.assertEqual(self.invoke(*args), 2)
+            self.assertTrue(self.stderr.getvalue())
+
+    def test_passthrough(self):
+        tail = ["--help", "--unknown", "a b", "--", "-x"]
+        self.assertEqual(set(cli["EXTENSIONS"]), set(EXTENSIONS))
+        with patch.object(subprocess, "call", return_value=17) as call:
+            for name, script in EXTENSIONS.items():
+                self.assertEqual(self.invoke(name, *tail), 17)
+                call.assert_called_with([sys.executable, "-B", str(NATIVE / "tools" / script), *tail])
+            self.assertEqual(self.invoke("drift"), 17)
+            call.assert_called_with([sys.executable, "-B", NATIVE / "tools/drift.py"])
+            self.assertEqual(self.invoke("gate", "--offline"), 17)
+            call.assert_called_with([sys.executable, "-B", str(NATIVE / "tools/perf-suite/native_mac_gate.py"),
+                                     "--offline"])
+
+    def test_output_and_gate_json(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as run:
+            out = Path(tmp) / "out"
+            out.write_text("original")
+            alias = out.with_name("alias")
+            os.link(out, alias)
+            for target in (out, alias, out.with_name("OUT"), ROOT / "intelxe-mtl/out"):
+                self.assertEqual(self.invoke("gate", "--evidence", str(out), "--json", str(target)), 2)
+            self.assertEqual(self.invoke("build", "--output", str(NATIVE / "out")), 2)
+            self.assertEqual(self.invoke("gate", "--live", "--quick"), 2)
+            run.assert_not_called()
+            run.return_value = subprocess.CompletedProcess([], 0, "[]", "bad data")
+            self.assertEqual(self.invoke("gate", "--json", str(out)), 1)
+            self.assertEqual(out.read_text(), "original")
+            run.return_value = subprocess.CompletedProcess([], 7, '{"pass":false}', "")
+            self.assertEqual(self.invoke("gate", "--json", str(out), "--quick"), 7)
+            self.assertEqual(out.read_text(), '{"pass":false}\n')
+            self.assertEqual(out.read_text(), self.stdout.getvalue())
+            self.assertEqual(run.call_args.args[0][-4:], ["--mode", "diagnose", "--quick", "--json"])
+
+    def test_build_and_bench(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as run:
+            run.return_value.returncode = 9
+            self.assertEqual(self.invoke("build", "--only", "fb", "--output", tmp), 9)
+            self.assertEqual(run.call_args.args[0][-2:], ["--only", "IntelXeFB"])
+            for key in ("OUT", "FASTBUILD_OUT"):
+                self.assertEqual(run.call_args.kwargs["env"][key], str(Path(tmp).resolve()))
+            self.assertEqual(self.invoke("bench", "qos"), 1)
+            self.assertEqual(run.call_args.args[0][-3:], ["tools/perf-suite/scheduler_qos_bench.py",
+                                                         "--quick", "--json"])
+
+    def test_probe_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, header = root / "tiny.c", root / "optional.h"
+            src.write_text('#if 0\n#include "optional.h"\n#endif\nint main(void) {return 0;}\n')
+            header.write_text("// first")
+            cached = cli["_cached_native_probe"]
+            rc, exe = cached(src, root / "cache")
+            self.assertEqual(rc, 0)
+            self.assertEqual(exe.name, "tiny-" + cli["_probe_digest"](src))
+            stamp = exe.stat().st_ino
+            self.assertEqual(cached(src, root / "cache"), (0, exe))
+            self.assertEqual(exe.stat().st_ino, stamp)
+            header.write_text("// changed")
+            rc, other = cached(src, root / "cache")
+            self.assertEqual(rc, 0)
+            self.assertNotEqual(exe, other)
+            self.assertTrue(os.access(other, os.X_OK))
+
+    def test_git_scoping(self):
+        summary = cli["_git_summary"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "module"
+            repo.mkdir()
+            with patch.dict(summary.__globals__, ROOT=root, NATIVE_REPO=repo):
+                self.assertEqual(summary(repo), {"present": False})
+                (root / ".git").mkdir()
+                for base, scope in ((root, ["--", "module"]), (repo, [])):
+                    if base == repo:
+                        (repo / ".git").touch()
+                    with patch.dict(summary.__globals__) as env:
+                        capture = env["_capture"] = Mock(side_effect=[
+                            (0, "main"), (0, "abcdef\0subject"), (0, " M file\n?? new")])
+                        self.assertEqual(summary(repo), dict(present=True, branch="main", head="abcdef",
+                                                             subject="subject", dirty=True, dirty_count=2))
+                        for call in capture.call_args_list:
+                            self.assertEqual(call.kwargs["cwd"], base)
+                            self.assertEqual(call.args[0][:2], ["git", "--no-optional-locks"])
+                        self.assertEqual(capture.call_args.args[0][2:], ["status", "--short", *scope])
+
+    def test_native_check(self):
+        with patch.object(subprocess, "run") as run:
+            for rc in (0, 5):
+                run.return_value = subprocess.CompletedProcess([], rc, "line one\nsummary", "")
+                self.assertEqual(self.invoke("check", "--scope", "native"), int(bool(rc)))
+                run.assert_called_once_with([sys.executable, "-B", "tools/verify.py"], cwd=str(NATIVE),
+                                            capture_output=True, text=True, errors="replace")
+                self.assertIn("FAIL:" if rc else "PASS:", (self.stderr if rc else self.stdout).getvalue())
+                run.reset_mock()
+
+    def test_xe_check_only_runs_offline_steps(self):
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            self.assertEqual(self.invoke("check", "--scope", "xe"), 0)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertIn(["git", "diff", "--check", "--", "."], commands)
+            self.assertIn(["bash", "tools/mtl/test_xe_mtl.sh"], commands)
+            self.assertTrue(all(call.kwargs["cwd"] == str(ROOT / "intelxe-mtl")
+                                for call in run.call_args_list))
+            products = {cmd[-1] for cmd in commands if "-o" in cmd}
+            self.assertTrue(products)
+            self.assertEqual(products, {cmd[0] for cmd in commands if len(cmd) == 1})
+
+    def test_status_json(self):
+        with patch.dict(cli["cmd_status"].__globals__, collect_status=lambda: {"ok": True}):
+            self.assertEqual(self.invoke("status", "--json"), 0)
+            self.assertEqual(self.stdout.getvalue(), '{\n  "ok": true\n}\n')
+
+    def test_status_redaction(self):
+        self.assertEqual(cli["_sanitize_bootargs"]("-hctput private=value amfi=0x80 flmhpmepp=256 hcboost=8"),
+                         dict(architectural_flags=["-hctput", "hcboost=8"], amfi_relaxed=True))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,11 +26,7 @@ def main():
     mode.add_argument("--snapshot", action="store_true")
     mode.add_argument("--delta", action="store_true")
     args = parser.parse_args()
-    root = Path("/tmp/s0ix-worktree-out")
-    root.mkdir(exist_ok=True, mode=0o700)
-    if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o022:
-        parser.error("unsafe temporary directory")
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
+    with tempfile.TemporaryDirectory(prefix="night-shift-") as tmp:
         exe = Path(tmp) / "night_shift_probe"
         subprocess.run(["xcrun", "clang", "-Wall", "-Werror", "-fobjc-arc", "-framework",
                         "Foundation", "-framework", "IOKit", Path(__file__).with_suffix(".m"),

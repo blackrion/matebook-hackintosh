@@ -5,6 +5,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
+sys.path.insert(0, str(ROOT / "tools/perf-suite"))
+import probe_manifest as probes
 board = Path("board/flmh-2024")
 oc = board / "opencore"
 sys.path.insert(0, str(oc.resolve()))
@@ -16,13 +18,8 @@ def run(*args, **kwargs):
 
 
 def compile_tool(src):
-    out = tmp / src.stem
-    flags = ["-O3", "-Wall", "-Werror", "-fblocks", "-Wno-unused-function"]
-    if src.suffix == ".m":
-        flags += ["-fobjc-arc", "-framework", "IOKit"]
-        for lib in "Cocoa Metal CoreImage QuartzCore CoreVideo CoreAudio IOSurface VideoToolbox CoreMedia".split():
-            flags += ["-framework", lib]
-    run("clang", *flags, src, "-o", out)
+    out = tmp / probes.product(src)
+    run(*probes.compile_command(src, out))
     print("compiled", out.name)
     return out
 
@@ -99,14 +96,14 @@ with tempfile.TemporaryDirectory(
         run(tmp / "test")
     else:
         run("bash", "drivers/FLMHPlatform/build.sh")
-    tools = [compile_tool(src) for src in sorted(Path("tools").glob("*/*.[cm]"))]
-    for name, flag in [
-        ("native_window_drag", "--headless-check"),
-        ("hid_trackpad_probe", "--self-check"),
-        ("coreaudio_rt_probe", "--self-check"),
-    ]:
+    sources = {Path("tools") / path for path in probes.SOURCES.values()}
+    if sources != set(Path("tools").glob("*/*.[cm]")):
+        raise ValueError("probe manifest and tool sources differ")
+    tools = [compile_tool(src) for src in sorted(sources)]
+    for key, flag in [("drag", "--headless-check"), ("hid", "--self-check"), ("audio", "--self-check")]:
+        name = probes.product(probes.source_path(key))
         result = json.loads(subprocess.check_output([tmp / name, flag]))
-        if name == "coreaudio_rt_probe":
+        if key == "audio":
             if not (result["synthetic"] and result["late"] == 1 and result["cycles"] == 1000
                     and result["overloads"] == 0 and result["period_p99_us"] <= result["period_p999_us"]
                     and abs(result["max_deviation_us"] - result["period_us"]) < 1):
@@ -116,8 +113,8 @@ with tempfile.TemporaryDirectory(
     run(sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v")
     check_docs()
     if args.live:
-        for name in ("cpu_mem_bw", "metal_pixel_regression", "gpu_uma_bw", "coreaudio_rt_probe"):
-            run(tmp / name, "--quick", "--json")
+        for key in ("memory", "pixel", "gpu", "audio"):
+            run(tmp / probes.product(probes.source_path(key)), "--quick", "--json")
         for name in ("scheduler_qos_bench", "ui_smoothness_6layer"):
             run(
                 sys.executable,
