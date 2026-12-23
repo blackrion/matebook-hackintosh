@@ -24,7 +24,38 @@ index a35ad06..56ce1d4 100644
 
  #define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
 
-@@ -66,20 +64,380 @@ void S0ixStandby::pciCapture(PciRec &r)
+@@ -44,42 +42,411 @@
+ // -s0ixpcidump
+ // ---------------------------------------------------------------------------
+
++// Serialize SN740 dump reads with PM notifications, including early returns.
++struct FlmhDumpGuard {
++	IOLock *lock;
++	explicit FlmhDumpGuard(IOLock *p) : lock(p) { if (lock) IOLockLock(lock); }
++	~FlmhDumpGuard() { if (lock) IOLockUnlock(lock); }
++};
++
+ void S0ixStandby::pciCapture(PciRec &r)
+ {
+ 	r.valid = false;
+ 	if (!r.dev) return;
++	FlmhDumpGuard guard(r.bus == 1 && !r.slot && !r.fn ? l12Lock : nullptr);
++	if (guard.lock && (!l12EpOn || l12Stopping)) return;
+ 	IOPCIDevice *d = r.dev;
+ 	r.pmcsr = r.pmCap ? d->configRead16(r.pmCap + 4) : 0xFFFF;
+ 	if (r.pmcsr == 0xFFFF && d->configRead32(kIOPCIConfigVendorID) == 0xFFFFFFFF) return;
+ 	if (r.pcieCap) {
+ 		r.lnkCap = d->configRead32(r.pcieCap + 0x0C);
+ 		r.lnkCtl = d->configRead16(r.pcieCap + 0x10);
+ 		r.devCap2 = d->configRead32(r.pcieCap + 0x24);
+ 		r.devCtl2 = d->configRead16(r.pcieCap + 0x28);
+ 	}
+ 	if (r.l1ssCap) {
+ 		r.l1ssCapReg = d->configRead32(r.l1ssCap + 4);
+ 		r.l1ssCtl1 = d->configRead32(r.l1ssCap + 8);
+ 		r.l1ssCtl2 = d->configRead32(r.l1ssCap + 0x0C);
+ 	}
+ 	if (r.ltrCap) r.ltrMax = d->configRead32(r.ltrCap + 4);
  	r.valid = true;
  }
 
@@ -226,7 +257,7 @@ index a35ad06..56ce1d4 100644
 +static const MtlDevice suspects[] = {
 +	{"GPU 00:02.0", 2, 0, 0x7d55}, {"VPU 00:0b.0", 11, 0, 0x7d1d},
 +	{"Wi-Fi 00:14.3", 20, 3, 0x7e40}, {"HECI 00:16.0", 22, 0, 0x7e70},
-+	{"HDA 00:1f.3", 31, 3, 0x7f50}, {"TXHC 00:0d.0", 13, 0, 0x7ec0},
++	{"HDA 00:1f.3", 31, 3, 0x7e28}, {"TXHC 00:0d.0", 13, 0, 0x7ec0},
 +	{"XHCI 00:14.0", 20, 0, 0x7e7d}
 +};
 +
@@ -407,7 +438,7 @@ index a35ad06..56ce1d4 100644
  		UInt8 pcie = 0, pmc = 0;
  		if (!dev->findPCICapability(kIOPCIPCIExpressCapability, &pcie)) pcie = 0;
  		if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pmc)) pmc = 0;
-@@ -106,6 +464,16 @@ void S0ixStandby::setupPciDump()
+@@ -106,6 +473,16 @@ void S0ixStandby::setupPciDump()
  	it->release();
  	for (uint32_t k = 0; k < pciCount; k++) pciCapture(pci[k]);
  	if (pciDump) publishPci("PCIe link PM (awake)", false);
@@ -424,7 +455,24 @@ index a35ad06..56ce1d4 100644
  	if (l12Enabled) l12Setup();
  }
 
-@@ -206,6 +574,14 @@ static const LtrName kLtrAdl[] = {
+@@ -170,14 +547,16 @@
+ // Sleep action: after d3Enter / LAN / SOL, i.e. the state the halt will see.
+ void S0ixStandby::pciSleep()
+ {
+ 	for (uint32_t k = 0; k < pciCount; k++) {
+ 		PciRec &r = pci[k];
+ 		r.sleepValid = false;
+ 		if (!r.dev) continue;
++		FlmhDumpGuard guard(r.bus == 1 && !r.slot && !r.fn ? l12Lock : nullptr);
++		if (guard.lock && (!l12EpOn || l12Stopping)) continue;
+ 		r.pmSleep = r.pmCap ? r.dev->configRead16(r.pmCap + 4) : 0xFFFF;
+ 		r.lnkCtlSleep = r.pcieCap ? r.dev->configRead16(r.pcieCap + 0x10) : 0;
+ 		r.l1ssCtl1Sleep = r.l1ssCap ? r.dev->configRead32(r.l1ssCap + 8) : 0;
+ 		r.l1ssCtl2Sleep = r.l1ssCap ? r.dev->configRead32(r.l1ssCap + 0x0C) : 0;   // #9: was the awake value
+ 		r.sleepValid = true;
+ 	}
+ }
+@@ -206,6 +585,14 @@ static const LtrName kLtrAdl[] = {
  	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
  	{"SOUTHPORT_G", 0x1B74},
  };
@@ -439,7 +487,7 @@ index a35ad06..56ce1d4 100644
  static const uint32_t kLtrIgnoreOff = 0x1B0C, kLtrCurPlt = 0x1B50, kLtrAggr = 0x1B54;
  static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
 
-@@ -213,6 +589,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
+@@ -213,6 +600,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
  {
  	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
  	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
@@ -447,7 +495,7 @@ index a35ad06..56ce1d4 100644
  	count = 0;
  	return nullptr;
  }
-@@ -280,6 +657,27 @@ void S0ixStandby::setupLtrIgnore()
+@@ -280,6 +668,27 @@ void S0ixStandby::setupLtrIgnore()
  {
  	if (!ltrIgnoreMask) return;
  	char buf[200];
@@ -475,7 +523,7 @@ index a35ad06..56ce1d4 100644
  	if (!ltrPageOk()) {
  		setProperty("LTR ignore", "s0ixltrignore set, but no PMC LTR map for this CPU (TGL/ADL/RPL only)");
  		ltrIgnoreMask = 0;
-@@ -305,22 +703,20 @@ void S0ixStandby::setupLtrIgnore()
+@@ -305,22 +714,20 @@ void S0ixStandby::setupLtrIgnore()
 
  void S0ixStandby::ltrIgnoreSleep()
  {
@@ -504,7 +552,7 @@ index a35ad06..56ce1d4 100644
  }
 
  // ---------------------------------------------------------------------------
-@@ -698,180 +1094,261 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
+@@ -698,180 +1105,276 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
  }
 
  // ---------------------------------------------------------------------------
@@ -634,7 +682,12 @@ index a35ad06..56ce1d4 100644
 +		if (!r.bus && r.slot == 6 && r.portType == 4 && r.vid == 0x8086 && r.did == 0x7eca) rp = &r;
 +		if (r.bus == 1 && !r.slot && !r.portType && r.vid == 0x15b7 && r.did == 0x5017) ep = &r;
 +	}
-+	if (!rp || !ep || rp->dev->configRead8(0x19) != 1 || (ep->dev->configRead8(0x0e) & 0x80) ||
++	// A root-domain retry may run after endpoint PM interest was registered.
++	auto singleFunction = [&]() {
++		FlmhDumpGuard guard(l12Lock);
++		return l12EpOn && !l12Stopping && !(ep->dev->configRead8(0x0e) & 0x80);
++	};
++	if (!rp || !ep || rp->dev->configRead8(0x19) != 1 || !singleFunction() ||
 +	    rp->l1ssCapReg != kRpL1ss || ep->l1ssCapReg != kSn740L1ss ||
 +	    !(ep->devCtl2 & 0x400) || (ep->lnkCtl & 0x100) ||
 +	    (l12ClkPM && (ep->lnkCap & (1u << 18)))) {
@@ -696,7 +749,8 @@ index a35ad06..56ce1d4 100644
 +
 +void S0ixStandby::l12Capture(L12Pair &pair)
 +{
-+	if (!l12EpOn) { pair = {}; return; }
++	pair.skippedEpOff = !l12EpOn;
++	if (!l12EpOn) { pair.rp = pair.ep = {}; return; }
 +	auto read = [](PciRec &r, L12Regs &v) {
 +		v = {};
 +		if (r.dev->configRead32(0) != ((uint32_t)r.did << 16 | r.vid)) return;
@@ -869,6 +923,10 @@ index a35ad06..56ce1d4 100644
 +	l12Capture(now);
 +	if (!now.rp.valid || !now.ep.valid || ((now.rp.pm | now.ep.pm) & 3) || !l12D0())
 +		return "pending D0";
++	// Reuse the first valid D0 read under l12Lock. Never sample rollback
++	// or let a partial restore retry overwrite the wake image.
++	if (l12WakeReady && l12OwnerGen == l12Last.sleepGen && !l12Last.preRestore.ep.valid)
++		l12Last.preRestore = now;
 +	auto ours = [](const L12Regs &v, const L12Regs &old, const L12Regs &last, const L12Regs &att) {
 +		return flmhOwnedReg(true, v.c1, old.c1, last.c1, att.c1) &&
 +		       flmhOwnedReg(false, v.c2, old.c2, last.c2, att.c2);
@@ -920,15 +978,20 @@ index a35ad06..56ce1d4 100644
 +	IOLockLock(l12Lock);
 +	const auto t = l12Last;
 +	IOLockUnlock(l12Lock);
-+	char buf[320];
 +	auto held = [&](const L12Pair &v) {
-+		if (!t.after.rp.valid || !t.after.ep.valid || !v.rp.valid || !v.ep.valid) return "unknown";
++		if (v.skippedEpOff) return "skipped_ep_off";
++		if (!t.verified || !v.rp.valid || !v.ep.valid || ((v.rp.pm | v.ep.pm) & 3))
++			return "invalid_config";
 +		return v.rp.c1 == t.after.rp.c1 && v.rp.c2 == t.after.rp.c2 &&
-+		       v.ep.c1 == t.after.ep.c1 && v.ep.c2 == t.after.ep.c2 ? "same" : "changed";
++		       v.ep.c1 == t.after.ep.c1 && v.ep.c2 == t.after.ep.c2 ? "unchanged" : "changed";
 +	};
-+	snprintf(buf, sizeof(buf), "#%u %s, CTL1/2 vs post-write: SleepAction %s, WakeAction %s, restore: %s",
++	char buf[384], snapshot[64] {};
++	if (t.verified && t.preRestore.ep.valid)
++		snprintf(snapshot, sizeof(snapshot), " EP %08x/%08x->%08x/%08x",
++		         t.after.ep.c1, t.after.ep.c2, t.preRestore.ep.c1, t.preRestore.ep.c2);
++	snprintf(buf, sizeof(buf), "#%u %s, CTL1/2 vs post-write: SleepAction %s, WakeAction %s, preRestore %s%s, restore: %s",
 +	         t.sleepGen, t.result ? t.result : "no endpoint sleep pre-notify", held(t.halt), held(t.wake),
-+	         t.recovery ? t.recovery : "n/a");
++	         held(t.preRestore), snapshot, t.recovery ? t.recovery : "n/a");
 +	setProperty("PCI-PM L1.2 last sleep", buf);
  }
 diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
@@ -1032,7 +1095,7 @@ index 12c1d75..1f52ca0 100644
  			continue;
  		if (ishPM && dev->getBusNumber() == 0 && dev->getDeviceNumber() == 0x12 && dev->getFunctionNumber() == 0 &&
  		    (dev->configRead32(kIOPCIConfigVendorID) & 0xFFFFu) == 0x8086u)
-@@ -2525,6 +2550,61 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -2525,6 +2550,62 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  }
 
@@ -1084,6 +1147,7 @@ index 12c1d75..1f52ca0 100644
 +		// Only a real power transition starts a fresh retry budget.
 +		if (!l12EpOn && l12Owned) l12Retries = 0;
 +		l12EpOn = true;
++		if (l12WakeReady) l12Last.preRestore.skippedEpOff = false;
 +		if (l12WakeReady && l12Owned && !l12TimerGen && l12Retries < kL12MaxRetries)
 +			l12Recover(); // PCI config restore precedes this PM acknowledgement
 +	}
@@ -1094,7 +1158,7 @@ index 12c1d75..1f52ca0 100644
  void S0ixStandby::onSleep()
  {
  	lastSleepType = 0;
-@@ -2553,8 +2633,19 @@ void S0ixStandby::onSleep()
+@@ -2553,8 +2634,19 @@ void S0ixStandby::onSleep()
  	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
  	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
@@ -1116,7 +1180,7 @@ index 12c1d75..1f52ca0 100644
  	if (pciDump) pciSleep();
  	lpmSleepValid = false;
  	// The LPM registers sit in the same PMC page as the SLP_S0 counter only
-@@ -2598,6 +2689,23 @@ void S0ixStandby::onSleep()
+@@ -2598,6 +2690,23 @@ void S0ixStandby::onSleep()
  void S0ixStandby::onWake()
  {
  	trace(kTraceWakeStart);
@@ -1140,7 +1204,7 @@ index 12c1d75..1f52ca0 100644
  	ecFilterWake();
  	// First: give RTC wakes back before anything else runs.
  	if (rtcBlocked) {
-@@ -2608,7 +2716,17 @@ void S0ixStandby::onWake()
+@@ -2608,7 +2717,18 @@ void S0ixStandby::onWake()
  		rtcBlockCount++;
  	}
  	ltrIgnoreWake();
@@ -1149,6 +1213,7 @@ index 12c1d75..1f52ca0 100644
 +		IOLockLock(l12Lock);
 +		if (ep12 && !l12Stopping) {
 +			l12Capture(l12Trace.wake); // WakeAction, before driver resume, possibly still D3
++			l12Trace.preRestore.skippedEpOff = !l12EpOn;
 +			l12Last = l12Trace;
 +			l12Trace = {};
 +			l12Retries = 0;
@@ -1159,7 +1224,7 @@ index 12c1d75..1f52ca0 100644
  	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
  	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
  	// switch it off for the whole session when ACPI had already re-enabled it,
-@@ -2690,6 +2808,27 @@ void S0ixStandby::onWake()
+@@ -2690,6 +2810,27 @@ void S0ixStandby::onWake()
  		publishTimer->setTimeoutMS(500);
  }
 
@@ -1187,7 +1252,7 @@ index 12c1d75..1f52ca0 100644
  void S0ixStandby::publishTimerFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	S0ixStandby *self = OSDynamicCast(S0ixStandby, owner);
-@@ -2798,6 +2937,7 @@ void S0ixStandby::publish()
+@@ -2798,6 +2939,7 @@ void S0ixStandby::publish()
  	}
  	lastResUs = residencyUs;
  	publishBlockers();
@@ -1195,7 +1260,7 @@ index 12c1d75..1f52ca0 100644
  	publishGPU();
  	publishDisplay();
  	publishLog();
-@@ -2810,13 +2950,10 @@ void S0ixStandby::publish()
+@@ -2810,13 +2952,10 @@ void S0ixStandby::publish()
  		publishPci("PCIe link PM (awake)", false);
  	}
  	publishLtr();
@@ -1277,9 +1342,9 @@ index dead6d2..7927a95 100644
 +		uint32_t c1, c2;
 +		bool valid;
 +	};
-+	struct L12Pair { L12Regs rp, ep; };
++	struct L12Pair { L12Regs rp, ep; bool skippedEpOff; };
 +	struct L12Trace {
-+		L12Pair before, after, halt, wake;
++		L12Pair before, after, halt, wake, preRestore;
 +		bool verified;
 +		uint32_t sleepGen;
 +		const char *result, *recovery;

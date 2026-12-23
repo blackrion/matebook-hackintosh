@@ -5,6 +5,8 @@ import plistlib
 import re
 import subprocess
 
+from evidence import parse_sn740
+
 
 def read(*args):
     try:
@@ -98,6 +100,16 @@ def normalize(driver, window, disabled, disk):
         if (not isinstance(data, dict) or data.get("valid") is not True
                 or type(data.get("generation")) is not int or data["generation"] != cycle):
             pct = None
+        if isinstance(data, dict):
+            data = dict(data)
+            for phase in ("sleep", "wake"):
+                side = data.get(phase)
+                if isinstance(side, dict):
+                    latch = side.get("latch_enable")
+                    readable = type(latch) is int and 0 <= latch < 0xffffffff
+                    # No latch writes. A readable value cannot date the latched bits.
+                    data[phase] = dict(side, latch_enable_readable=readable,
+                                       latch_freshness="unverified")
         return data, pct
 
     soc, soc_pct = tile("SOC-M")
@@ -115,6 +127,7 @@ def normalize(driver, window, disabled, disk):
                   halt_blockers=driver.get("Last SLP_S0 blockers at halt"),
                   sleep_disabled=disabled, sn740=disk, residency_us=us,
                   last_lpm=driver.get("Last LPM substates"), interval=window or None)
+    result["sn740_ctl"] = parse_sn740(result["last_sleep"])
     for key in ("darkwakes", "clamshell_sleep", "lid_open_wake"):
         result[key] = window.get(key)
     return json_ready(result)

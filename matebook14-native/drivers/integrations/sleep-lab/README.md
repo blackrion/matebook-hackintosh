@@ -34,13 +34,13 @@ python3 -B "$lab/evidence.py" /path/to/cycle.json
 
 1. 按同一启动、同一睡眠区间记录起止时间、固件及构建哈希。用区间驻留时间除以区间时长再乘 100，填写 PC10、SLP_S0、SOC-M 和 IOE-P 的 S0i2.1 百分比。计数器重置或无采样时留空或填 null。双 Tile 任一数据缺失时保持未验证，禁止套用历史值。
 2. 在完整的睡眠到开盖区间统计实际 DarkWake 事件数，去除同一事件的重复日志。要求零次，单次也需排查。记录 SS02 外接盘和 XHCI 唤醒原因，长测去掉无关外设。缺日志不能填零。
-3. cycle 使用该轮睡眠序号。last_sleep 原样摘录 IORegistry 的 PCI-PM L1.2 last sleep 值。按序号逐轮核对 D0 verified、两个 Action same 和 D0 restored。跳过、重试未完成、上轮残值均不可签收。
+3. cycle 使用该轮睡眠序号。last_sleep 原样摘录 IORegistry 的 PCI-PM L1.2 last sleep 值。按序号逐轮核对 D0 verified、旧格式两个 Action same 或新格式两个 Action 与 preRestore 均 unchanged、EP 两组 CTL1/2 一致，并要求 D0 restored。跳过、重试未完成、上轮残值均不可签收。
 4. 合盖实际进入睡眠、开盖无需电源键唤醒才分别填 true。另记显示首帧、音频、输入、PCI 链路、存储超时和数据校验。任一异常停止实验。
 
 退出码 0 只说明这组字段齐全、驻留为正且上述自动检查通过。1 表示缺失或失败，2 表示输入错误。短测不能证明整夜零循环或续航达标，另需整夜事件记录、耗电 mAh/h 和原生对照。
 
 
-采集器只统计本次启动后的完整 Sleep → Wake，按秒估算墙钟时长。只接受带唤醒正文的 Wake，忽略 Wake Requests。原始事件、合盖与开盖事实、DarkWake 计数独立保留。`interval_valid` 要求正时长、睡眠序号一致、DSM 成功且找到 SN740。当前禁睡或状态未知仍拒绝签收，重新禁睡不会清除历史区间。截断的 DarkWake 会令计数为 null。自动采集记录必须同时提供两份 valid 为 true 且 generation 与 cycle 相同的 Tile 诊断，单独的百分比不能签收。旧手填 example.json 仍可使用。显示快照无法证明首帧恢复。
+采集器只统计本次启动后的完整 Sleep → Wake，按秒估算墙钟时长。只接受带唤醒正文的 Wake，忽略 Wake Requests。原始事件、合盖与开盖事实、DarkWake 计数独立保留。`interval_valid` 要求正时长、睡眠序号一致、DSM 成功且找到 SN740。当前禁睡或状态未知仍拒绝签收，重新禁睡不会清除历史区间。截断的 DarkWake 会令计数为 null。自动采集记录必须同时提供两份 valid 为 true 且 generation 与 cycle 相同的 Tile 诊断，单独的百分比不能签收。自动记录还要核对 SN740 身份、睡醒时间、周期序号、DarkWake、合盖开盖、PC10 和驻留微秒数。两个 Tile 均从 enable、S0i2.1 原始 ticks 和 span_us 重算差值、半微秒数和整数百分比，缺失或矛盾时拒绝签收。旧手填 example.json 仍可使用。显示快照无法证明首帧恢复。
 
 ### Meteor Lake 只读诊断
 
@@ -50,7 +50,10 @@ python3 -B "$lab/evidence.py" /path/to/cycle.json
 - `soc_m`、`ioe_p` 分别来自 `Last SOC-M diagnostics` 和 `Last IOE-P diagnostics`。检查 generation 与 cycle 一致。sleep / wake 下的 ppfear 按地址递增输出 8 / 10 字节十六进制，ungated 列出为零的已命名位。live / latched 各含 14 个小端 32 位字。未写 latch，锁存值可能来自更早一轮。两个时点的未门控 IP 仅是候选，不能证明整个 halt 期间的阻塞原因。
 - 两个子态均保留 32 位原始 ticks、无符号差和半微秒单位时长（每 tick 为 30.5 µs）。S0i2.1 的 valid 和整数百分比使用 CPUID.15H 校准的 TSC 区间。未启用、缺少时钟、跨越完整回绕周期或驻留超过区间时不发布百分比。不要用 Last action span ns 替代墙钟。
 - SSRAM 要求 00:14.2 为 8086:7e7f，BAR0 已分配并开启内存解码，主头 ID 和 PWRM 对齐 LPIT，副头仅接受 7ecf。映射限定于本板保守地址区间 [0xfc000000, 4 GiB) 或 [256 GiB, 1 TiB)。地址不在范围、IOE-M 7ebf 或映射失败时保留 SOC-M 并报告 IOE unavailable。未实测 IOE 指针及睡眠驻留。
-- `pci_d_states` 给出七个 BDF 的配置空间设备 ID 与睡前 → 醒初 PMCSR。0000 代表未发现。身份、能力或读取异常记 unknown，不推断 D3cold。只读核对时 HDA 的 IOName 与 device-id 不一致，必须以配置空间 7f50 匹配为准。
+- `pci_d_states` 给出七个 BDF 的配置空间设备 ID 与睡前 → 醒初 PMCSR。0000 代表未发现。身份、能力或读取异常记 unknown，不推断 D3cold。HDA 仅匹配 00:1f.3 8086:7e28，仍核对实时配置空间。
+
+- `sn740_ctl` 解析原始 last_sleep。skipped_ep_off 代表端点电源通知禁止访问，invalid_config 代表没有有效的 D0 对照。changed / unchanged 比较链路两端，EP 单列写后与恢复前的 CTL1/2 十六进制值。只保留同一轮唤醒后首次有效 D0 恢复前读数。通用 PCI dump 对 01:00.0 也在同一把锁下检查供电状态，断电时省略该行。两端点时刻相同无法证明睡眠全程未变，差异也不能单独归因于固件。
+- 上游 kNewer 对 Meteor Lake 排除了 PC3，本实验不增加 MSR 读取。每个 Tile 的 sleep / wake 保留原始 latch_enable，latch_enable_readable 仅检查是否为非全一的 32 位数，零值也可读。latch_freshness 固定为 unverified，不能据此认定本轮已锁存。
 
 ## 夜览只读探针
 

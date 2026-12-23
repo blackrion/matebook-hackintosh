@@ -106,7 +106,208 @@ class StageTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(build.PATCH.read_bytes()).hexdigest(), build.PATCH_SHA)
 
 
+def tile_sample(pct):
+    delta = pct * 1000
+    return dict(valid=True, generation=1, span_us=3050000,
+                sleep=dict(enable=2, s0i2_1_ticks=0xffffffff),
+                wake=dict(enable=2, s0i2_1_ticks=delta - 1),
+                s0i2_1_delta=delta, s0i2_1_half_us=delta * 61)
+
+
+def automatic_sample():
+    record = json.loads((LAB / "example.json").read_text())
+    return dict(record, automatic=True, sleep_disabled=False, interval_valid=True,
+                interval=dict(sleep_epoch=100, wake_epoch=200, seconds=100, sleep_count=1,
+                              darkwakes=0, clamshell_sleep=True, lid_open_wake=True),
+                sn740=dict(pci="15b7:5017"), residency_us=97500000, c_state_percent=dict(PC10=98),
+                soc_m=tile_sample(97), ioe_p=tile_sample(96))
+
+
 class ProbeTests(unittest.TestCase):
+    def test_raw_consistency(self):
+        good = automatic_sample()
+        self.assertEqual(check(good), [])
+        for bad in (dict(residency_us=0), dict(residency_us=None), dict(residency_us=1),
+                    dict(sn740=None), dict(sn740={}), dict(c_state_percent={"PC10": 0}),
+                    dict(interval=dict(good["interval"], darkwakes=1)),
+                    dict(interval=dict(good["interval"], sleep_count=2)),
+                    dict(interval=dict(good["interval"], seconds=99))):
+            self.assertIn("interval_valid", check(dict(good, **bad)))
+        for tile in ("soc_m", "ioe_p"):
+            for field in ("s0i2_1_delta", "s0i2_1_half_us", "span_us", "sleep", "wake"):
+                bad = deepcopy(good)
+                del bad[tile][field]
+                self.assertEqual(check(bad), [tile])
+            for key in ("enable", "s0i2_1_ticks"):
+                bad = deepcopy(good)
+                bad[tile]["wake"][key] = 0
+                self.assertEqual(check(bad), [tile])
+            self.assertEqual(check(dict(good, **{tile + "_s0i2_1_pct": 99})), [tile])
+
+    def test_sn740_cycle_formats(self):
+        old = json.loads((LAB / "example.json").read_text())
+        self.assertEqual(check(old), [])
+        line = ("#1 D0 verified, CTL1/2 vs post-write: SleepAction unchanged, "
+                "WakeAction unchanged, preRestore unchanged EP 00000001/00000002->00000001/00000002, "
+                "restore: D0 restored")
+        good = dict(old, last_sleep=line)
+        self.assertEqual(check(good), [])
+        for bad in (old["last_sleep"].replace("same", "unknown"),
+                    line.replace("#1", "#2"), line.replace("D0 restored", "pending D0"),
+                    line.replace("->00000001", "->00000003"),
+                    line.replace("00000002", "ffffffff"), line.replace(" unchanged", " same"),
+                    line.replace(" EP 00000001/00000002->00000001/00000002", "")):
+            self.assertEqual(check(dict(old, last_sleep=bad)), ["SN740 D0 / cycle"])
+        for phase in ("SleepAction", "WakeAction", "preRestore"):
+            for state in ("skipped_ep_off", "invalid_config", "changed"):
+                bad = line.replace(phase + " unchanged", phase + " " + state)
+                self.assertEqual(check(dict(old, last_sleep=bad)), ["SN740 D0 / cycle"])
+        for key in ("pc10_pct", "slp_s0_pct", "soc_m_s0i2_1_pct", "ioe_p_s0i2_1_pct"):
+            for value in (None, False, 0, -1, 101):
+                self.assertEqual(check(dict(good, **{key: value})), [key])
+        self.assertIn("darkwakes", check(dict(good, darkwakes=1)))
+        self.assertIn("sleep_disabled", check(dict(good, sleep_disabled=True)))
+
+    def test_sn740_collect_and_latch(self):
+        line = ("#1 D0 verified, CTL1/2 vs post-write: SleepAction skipped_ep_off, "
+                "WakeAction skipped_ep_off, preRestore changed EP 00000001/00000002->00000000/00000002, "
+                "restore: D0 restored")
+        tile = dict(generation=1, valid=True, sleep=dict(latch_enable=0), wake=dict(latch_enable=0xffffffff))
+        driver = {"PCI-PM L1.2 last sleep": line, "Sleep count": 1, "Last SOC-M diagnostics": tile}
+        record = collect.normalize(driver, {}, False, {})
+        ctl = record["sn740_ctl"]
+        self.assertEqual((ctl["sleep"], ctl["wake"]), ("skipped_ep_off", "skipped_ep_off"))
+        self.assertEqual((ctl["pre_restore"], ctl["ep_pre"]), ("changed", "00000000/00000002"))
+        self.assertTrue(record["soc_m"]["sleep"]["latch_enable_readable"])
+        self.assertFalse(record["soc_m"]["wake"]["latch_enable_readable"])
+        self.assertEqual(record["soc_m"]["sleep"]["latch_freshness"], "unverified")
+        self.assertIn("SN740 D0 / cycle", check(record))
+        old = json.loads((LAB / "example.json").read_text())
+        self.assertIn("SN740 D0 / cycle", check(dict(old, sn740_ctl=ctl)))
+
+    def test_generic_pci_dump_power_guard(self):
+        code = "\n".join(line[1:] for line in build.PATCH.read_text().splitlines()
+                         if line.startswith(("+", " ")))
+        capture = code[code.index("struct FlmhDumpGuard"):code.index("// FLMH policy begin")]
+        sleep = code.split("void S0ixStandby::pciSleep()", 1)[1].split("\n}", 1)[0]
+        source = """
+            #include <stdint.h>
+            #include <assert.h>
+            using IOLock = bool;
+            bool locked = false, l12EpOn = false, l12Stopping = false;
+            IOLock *l12Lock = &locked;
+            void IOLockLock(IOLock *p) { assert(!*p); *p = true; }
+            void IOLockUnlock(IOLock *p) { assert(*p); *p = false; }
+            constexpr unsigned kIOPCIConfigVendorID = 0, pciCount = 1;
+            struct IOPCIDevice {
+                unsigned reads = 0;
+                uint32_t configRead32(unsigned) { assert(locked && l12EpOn); ++reads; return 0; }
+                uint16_t configRead16(unsigned off) { return configRead32(off); }
+            } dev;
+            struct PciRec {
+                IOPCIDevice *dev;
+                unsigned bus = 1, slot = 0, fn = 0, pmCap = 4, pcieCap = 8, l1ssCap = 12, ltrCap = 16;
+                unsigned pmcsr, lnkCap, lnkCtl, devCap2, devCtl2, l1ssCapReg, l1ssCtl1, l1ssCtl2, ltrMax;
+                unsigned pmSleep, lnkCtlSleep, l1ssCtl1Sleep, l1ssCtl2Sleep;
+                bool valid, sleepValid;
+            } pci[] = {{&dev}};
+        """ + capture.replace("S0ixStandby::", "") + "void pciSleep()" + sleep + """
+            }
+            int main() {
+                auto &r = pci[0];
+                l12EpOn = true;
+                pciCapture(r);
+                assert(!locked && r.valid && dev.reads);
+                unsigned before = dev.reads;
+                pciSleep();
+                assert(!locked && r.sleepValid && dev.reads > before);
+                l12EpOn = false;
+                dev.reads = 0;
+                pciSleep();
+                assert(!locked && !r.sleepValid && !dev.reads);
+                pciCapture(r);
+                assert(!locked && !r.valid && !dev.reads);
+            }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "dump"
+            subprocess.run(["clang++", "-std=c++17", "-x", "c++", "-", "-o", exe],
+                           input=source, text=True, check=True)
+            subprocess.run([exe], check=True)
+
+    def test_hda_and_restore_guards(self):
+        code = "\n".join(line[1:] for line in build.PATCH.read_text().splitlines()
+                         if line.startswith(("+", " ")))
+        self.assertIn('{"HDA 00:1f.3", 31, 3, 0x7e28}', code)
+        self.assertIn("r.bus || r.slot != s.slot || r.fn != s.fn || r.vid != 0x8086", code)
+        self.assertIn("r.did != s.did ||", code)
+        self.assertIn("r.dev->configRead32(0) != (uint32_t(s.did) << 16 | 0x8086)", code)
+        # Execute the patch's capture and formatter with a counting PCI stub.
+        types = code[code.index("struct L12Regs {"):code.index("L12Trace l12Trace {}")]
+        capture = code[code.index("void S0ixStandby::l12Capture("):code.index("bool S0ixStandby::l12D0()")]
+        publish = code.split("void S0ixStandby::l12Publish()", 1)[1].split("\n}", 1)[0]
+        source = """
+            #include <stdint.h>
+            #include <stdio.h>
+            #include <assert.h>
+            struct Device {
+                unsigned reads = 0, ctl1 = 1;
+                unsigned configRead32(unsigned off) {
+                    ++reads;
+                    return off == 0 ? 0x501715b7 : off == 8 ? ctl1 : 2;
+                }
+                unsigned configRead16(unsigned) { ++reads; return 0; }
+            } dev;
+            struct PciRec {
+                Device *dev;
+                unsigned did = 0x5017, vid = 0x15b7, pmCap = 0, pcieCap = 0, l1ssCap = 0;
+            } pci{&dev}, *port12 = &pci, *ep12 = &pci;
+            bool l12EpOn = false;
+            #define IOLockLock(x)
+            #define IOLockUnlock(x)
+            void setProperty(const char *, const char *line) { puts(line); }
+        """ + types + capture.replace("S0ixStandby::", "") + """
+            L12Trace l12Last {};
+            void publish() """ + publish + """
+            }
+            int main() {
+                auto &t = l12Last;
+                t.sleepGen = 1;
+                t.result = "D0 verified";
+                t.verified = true;
+                t.recovery = "D0 restored";
+                l12Capture(t.halt);
+                l12Capture(t.wake);
+                assert(dev.reads == 0);
+                l12EpOn = true;
+                l12Capture(t.after);
+                dev.ctl1 = 0;
+                l12Capture(t.preRestore);
+                publish();
+                dev.ctl1 = ~0u;
+                l12Capture(t.wake);
+                publish();
+                t.halt = t.wake = t.preRestore = t.after;
+                publish();
+            }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "capture"
+            subprocess.run(["clang++", "-std=c++17", "-x", "c++", "-", "-o", exe],
+                           input=source, text=True, check=True)
+            skipped, invalid, held = subprocess.check_output([exe], text=True).splitlines()
+        sample = collect.parse_sn740(skipped)
+        self.assertEqual((sample["sleep"], sample["wake"]), ("skipped_ep_off", "skipped_ep_off"))
+        self.assertEqual((sample["pre_restore"], sample["ep_pre"]), ("changed", "00000000/00000002"))
+        self.assertEqual(collect.parse_sn740(invalid)["wake"], "invalid_config")
+        old = json.loads((LAB / "example.json").read_text())
+        self.assertEqual(check(dict(old, last_sleep=held)), [])
+        restore = code.split("const char *S0ixStandby::l12Restore()", 1)[1].split("auto ours", 1)[0]
+        self.assertNotIn("l12Write(", restore)
+        self.assertLess(restore.index("!l12D0()"), restore.index("l12Capture(now)"))
+        self.assertIn("l12WakeReady && l12OwnerGen == l12Last.sleepGen && !l12Last.preRestore.ep.valid", restore)
+        self.assertLess(restore.index("!now.ep.valid"), restore.index("l12Last.preRestore = now;"))
+
     def test_interval(self):
         start = "2026-12-22 20:00:00 +0800 Sleep Entering Sleep state due to 'Clamshell Sleep'"
         wake = "2026-12-22 20:01:40 +0800 Wake Wake from Deep Idle due to LID0/Lid Open"
@@ -120,8 +321,8 @@ class ProbeTests(unittest.TestCase):
         driver = {"Sleep count": 1, "Last DSM entry/exit": True, "Last residency us": 97500000,
                   "Last C-state percent": {"PC10": 98}, "Last SOC-M S0i2.1 percent": 97,
                   "Last IOE-P S0i2.1 percent": 96,
-                  "Last SOC-M diagnostics": {"valid": True, "generation": 1},
-                  "Last IOE-P diagnostics": {"valid": True, "generation": 1},
+                  "Last SOC-M diagnostics": tile_sample(97),
+                  "Last IOE-P diagnostics": tile_sample(96),
                   "PCI-PM L1.2 last sleep": json.loads((LAB / "example.json").read_text())["last_sleep"]}
         self.assertEqual(check(collect.normalize(driver, window, False, {"pci": "15b7:5017"})), [])
         for state, disk in ((True, {}), (False, None), (None, {})):
@@ -203,9 +404,7 @@ class ReviewRegression(unittest.TestCase):
             self.assertIn("SleepDisabled", check(dict(good, sleep_disabled=False,
                                                       root_domain={"SleepDisabled": value})))
         self.assertFalse(check(good))
-        diag = dict(valid=True, generation=1)
-        self.assertFalse(check(dict(good, sleep_disabled=0, root_domain={"SleepDisabled": False},
-                                    interval_valid=True, soc_m=diag, ioe_p=diag)))
+        self.assertFalse(check(dict(automatic_sample(), sleep_disabled=0, root_domain={"SleepDisabled": False})))
         self.assertIs(collect.sleep_disabled(0, " SleepDisabled 0"), False)
         self.assertIsNone(collect.sleep_disabled(None, ""))
 
@@ -228,12 +427,10 @@ class ReviewRegression(unittest.TestCase):
 
     def test_automatic_requires_both_tiles(self):
         good = json.loads((LAB / "example.json").read_text())
-        diag = dict(valid=True, generation=1)
         for marker in ("automatic", "interval", "residency_us", "pci_d_states"):
             self.assertIn("soc_m", check(dict(good, **{marker: True})))
         for tile, name in (("soc_m", "SOC-M"), ("ioe_p", "IOE-P")):
-            record = dict(good, automatic=True, interval_valid=True, sleep_disabled=False,
-                          soc_m=diag, ioe_p=diag)
+            record = automatic_sample()
             del record[tile]
             self.assertEqual(check(record), [tile])
             driver = {"Sleep count": 1, f"Last {name} S0i2.1 percent": 98}
