@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 
@@ -41,10 +42,10 @@ def load_record(text):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("record", type=Path)
+    parser.add_argument("record", type=Path, nargs="?", help="defaults to stdin")
     args = parser.parse_args()
     try:
-        issues = check(load_record(args.record.read_text()))
+        issues = check(load_record(args.record.read_text() if args.record else sys.stdin.read()))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps({"missing_or_failed": issues}))

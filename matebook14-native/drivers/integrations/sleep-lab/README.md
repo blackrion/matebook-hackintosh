@@ -1,10 +1,19 @@
 # S0ix 独立 USB 实验
 
-仅供机主授权后的独立介质实验。当前只生成配置和检查离线记录，不安装驱动、不改电源策略。以下命令从 matebook14-native 运行。
+仅供机主授权后的独立介质实验。以下命令从 matebook14-native 运行。工具不安装驱动、不改电源策略。旧 lab-s0ix 模板继承 daily-native 的 EC 补丁状态，不能用来重建 Step 3B。使用已验证的基线和独立的离线 OC 副本。
+
+## 构建与差异检查
+
+临时目录为 `/tmp/s0ix-worktree-out`，限当前用户写入。首次运行从锁文件下载两个 Git 仓库，也可传入已有的 `--src` 和 `--sdk`。只导出精确 HEAD 的已提交内容，忽略工作目录改动。上游 Makefile 使用 Xcode clang、MacKernelSDK 和 libkmod。编译时 setupBlockerReport 的 cpuModel 形参遮蔽同名成员，调用点给两者传入同一个 model。
 
 ```sh
-python3 -B board/flmh-2024/opencore/gen_efi_config.py lab-s0ix
+lab=drivers/integrations/sleep-lab
+python3 -B "$lab/build_s0ix.py"
+# OC/ACPI 和 OC/Kexts 须预先备好，使用新构建的 S0ixStandby.kext 替换副本里的旧包。
+python3 -B "$lab/stage_s0ix_config.py" /path/to/verified-config.plist --oc /tmp/s0ix-worktree-out/OC
 ```
+
+叠加器只读基线和 OC 副本。它复用已有表项，重新编译并比对四张 AML，用 acpiexec 联合加载副本内的 DSDT-FLMH-SCOPE 和四表，检查命名空间。它逐项检查已启用的 AML、kext plist 和可执行路径，比较 S0ix 签名包的可执行文件及 Info.plist 哈希，核对 FLMHPlatform 版本。通过差异检查、plutil 和 ocvalidate 1.0.8 后才替换临时目录内的 s0ix-config.plist。失败时旧输出仍可能存在，请以本次退出码为准。此检查不覆盖其余固件 SSDT、启动时重命名和实际唤醒。
 
 [配置清单](../../../board/flmh-2024/opencore/profiles/lab-s0ix.json)复用历史 USB 槽的六个参数。LPSS D3、EC 过滤、TPM idle、LTR_IGNORE 位 25、SN740 L1.2 与禁止 Clock PM 变更仅用于这一组实验。不得将 LTR 掩码推广至其他硬件。四张表分别提供 Deep Idle 钩子、LID PRW0、LID _PRW 和 PWRB PRW0。最后一张是电源键唤醒备用方案，使用前核对固件是否已有同名对象及是否确有需要。
 
@@ -16,10 +25,11 @@ python3 -B board/flmh-2024/opencore/gen_efi_config.py lab-s0ix
 
 ## 单周期证据
 
-[示例](example.json)是合成数据。每个周期单独保存 JSON 和原始记录。命令只读文件，不自动采集。不要把示例值当作缺省值。
+[示例](example.json)是合成数据。每个周期单独保存 JSON 和原始记录。可读取已保存记录或从标准输入检查本机只读快照。不要把示例值当作缺省值。
 
 ```sh
-python3 -B drivers/integrations/sleep-lab/evidence.py /path/to/cycle.json
+python3 -B "$lab/collect_evidence.py" | python3 -B "$lab/evidence.py"
+python3 -B "$lab/evidence.py" /path/to/cycle.json
 ```
 
 1. 按同一启动、同一睡眠区间记录起止时间、固件及构建哈希。用区间驻留时间除以区间时长再乘 100，填写 PC10、SLP_S0、SOC-M 和 IOE-P 的 S0i2.1 百分比。计数器重置或无采样时留空或填 null。生产补丁不含双 PMC 诊断采集，缺失双 tile 数据时保持未验证，禁止套用历史值。
@@ -28,3 +38,15 @@ python3 -B drivers/integrations/sleep-lab/evidence.py /path/to/cycle.json
 4. 合盖实际进入睡眠、开盖无需电源键唤醒才分别填 true。另记显示首帧、音频、输入、PCI 链路、存储超时和数据校验。任一异常停止实验。
 
 退出码 0 只说明这组字段齐全、驻留为正且上述自动检查通过。1 表示缺失或失败，2 表示输入错误。短测不能证明整夜零循环或续航达标，另需整夜事件记录、耗电 mAh/h 和原生对照。
+
+
+采集器只统计本次启动后的完整 Sleep → Wake 日志，按秒估算墙钟时长。日志睡眠次数与驱动序号不符、禁睡、缺少 SN740 或 DSM 证据时不签收。双 PMC 的可选输入键为 `Last SOC-M S0i2.1 percent` 和 `Last IOE-P S0i2.1 percent`，仅在诊断驱动明确发布这些百分比时可用。生产版不发布这两个值。显示快照包含 Pipe A 电源状态和背光读回，无法证明首帧恢复。
+
+## 夜览只读探针
+
+```sh
+python3 -B tools/perf-suite/night_shift_probe.py --snapshot
+python3 -B tools/perf-suite/night_shift_probe.py --delta
+```
+
+第二条命令等待机主手动切换夜览并按回车。只有 enabled 变化、硬件 Gamma 能力开启、加载计数增加且失败计数不变时才返回 0。CoreBrightness 私有接口签名不匹配时对应字段为 null。色温为客户端设定值，计数为驱动记录，无法替代屏幕色度实测。

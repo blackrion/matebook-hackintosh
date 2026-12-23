@@ -1,0 +1,118 @@
+"""Read the latest current-boot sleep interval. Unknown measurements stay null."""
+from datetime import datetime
+import json
+import plistlib
+import re
+import subprocess
+
+
+def read(*args):
+    try:
+        return subprocess.check_output(args, timeout=45, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return b""
+
+
+def registry(cls, depth=1):
+    raw = read("ioreg", "-a", "-r", "-c", cls, "-d", str(depth))
+    return plistlib.loads(raw) if raw else []
+
+
+def single(rows):
+    return rows[0] if len(rows) == 1 else {}
+
+
+def interval(log, boot):
+    """Only count timestamped transitions between sleep and a full wake."""
+    if boot is None:
+        return {}
+    start = None
+    events = set()
+    result = {}
+    count = 0
+    for line in log.splitlines():
+        match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4})\s+"
+                         r"(Sleep|DarkWake|Wake)\s+(.+)", line)
+        if not match:
+            continue
+        stamp, kind, reason = match.groups()
+        when = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S %z").timestamp()
+        if when < boot:
+            continue
+        if kind == "Sleep" and "Entering Sleep" in reason:
+            # A dark wake can return to sleep before the user opens the lid.
+            # Keep that entire sequence, never turn it into a zero-darkwake pass.
+            if not start or not events:
+                start, events, result = (when, reason), set(), {}
+            count += 1
+        elif not start and kind in ("DarkWake", "Wake"):
+            result = {}
+        elif start and kind == "DarkWake":
+            events.add((stamp, reason.strip()))
+        elif start and kind == "Wake" and when > start[0]:
+            result = dict(seconds=when - start[0], sleep_count=count, darkwakes=len(events),
+                          clamshell_sleep="Clamshell Sleep" in start[1],
+                          lid_open_wake=bool(re.search(r"lid[ ._-]*open", reason, re.I)),
+                          wake_reason=reason.strip())
+            start = None
+    return result
+
+
+def normalize(driver, window, disabled, disk):
+    seconds = window.get("seconds")
+    cycle = driver.get("Sleep count")
+    us = driver.get("Last residency us")
+    # mach_absolute_time is rebased in Deep Idle. Use wall time, never action span.
+    valid = (disabled is False and type(cycle) is int and cycle > 0 and seconds
+             and cycle == window.get("sleep_count")
+             and driver.get("Last DSM entry/exit") is True and disk is not None)
+    result = dict(cycle=cycle, last_sleep=driver.get("PCI-PM L1.2 last sleep"),
+                  pc10_pct=driver.get("Last C-state percent", {}).get("PC10"),
+                  slp_s0_pct=us / (seconds * 10000) if valid and type(us) is int else None,
+                  soc_m_s0i2_1_pct=driver.get("Last SOC-M S0i2.1 percent"),
+                  ioe_p_s0i2_1_pct=driver.get("Last IOE-P S0i2.1 percent"),
+                  sleep_disabled=disabled, sn740=disk, residency_us=us,
+                  last_lpm=driver.get("Last LPM substates"), interval=window or None)
+    for key in ("darkwakes", "clamshell_sleep", "lid_open_wake"):
+        result[key] = window.get(key) if valid else None
+    return result
+
+
+def storage(devices, controllers):
+    by_id = {row["IORegistryEntryID"]: row for row in controllers if "IORegistryEntryID" in row}
+    for pci in devices:
+        if (pci.get("vendor-id"), pci.get("device-id")) != (bytes.fromhex("b7150000"),
+                                                           bytes.fromhex("17500000")):
+            continue
+        for child in pci.get("IORegistryEntryChildren", []):
+            child = by_id.get(child.get("IORegistryEntryID"), {})
+            if ("NVMe" in child.get("IOObjectClass", "") and
+                    "SN740" in child.get("Model Number", "")):
+                return dict(pci="15b7:5017", address=pci.get("pcidebug"),
+                            controller=child["IOObjectClass"], model=child["Model Number"],
+                            power=child.get("IOPowerManagement", {}).get("CurrentPowerState"))
+
+
+def main():
+    root = single(registry("IOPMrootDomain"))
+    pm = read("pmset", "-g").decode(errors="replace")
+    disabled = re.search(r"(?m)^\s*SleepDisabled\s+([01])\s*$", pm)
+    state = root.get("SleepDisabled")
+    if disabled:
+        state = True if disabled[1] == "1" or state is True else False
+    boot = re.search(rb"sec = (\d+)", read("sysctl", "-n", "kern.boottime"))
+    window = interval(read("pmset", "-g", "log").decode(errors="replace"),
+                      int(boot[1]) if boot else None)
+    fb = single([x for x in registry("IntelXeFramebuffer") if x.get("IntelXeFBPipe") == 0])
+    stats = read("sysctl", "-n", "debug.intelxefb_backlight_stats").decode()
+    disk = storage(registry("IOPCIDevice", 2), registry("IONVMeController"))
+    result = normalize(single(registry("S0ixStandby")), window, state, disk)
+    result.update(root_domain={key: root.get(key) for key in
+                  ("AppleClamshellState", "AppleClamshellCausesSleep", "SleepDisabled")},
+                  pipe_a_power=fb.get("IOPowerManagement", {}).get("CurrentPowerState"),
+                  backlight={k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", stats)} or None)
+    print(json.dumps(result, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

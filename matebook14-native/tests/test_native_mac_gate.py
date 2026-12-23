@@ -49,7 +49,7 @@ class Gate(unittest.TestCase):
         self.assertEqual([gate.grade(x) for x in (None,5,5.01)],["UNVERIFIED","PASS","FAIL"])
 
     def test_trace(self):
-        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root/"frames.xml").write_text(
                 '<node><schema name="hitches-frame-lifetimes"><col><mnemonic>start</mnemonic></col></schema>'
