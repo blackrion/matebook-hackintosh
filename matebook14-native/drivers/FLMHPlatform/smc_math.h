@@ -7,21 +7,12 @@ static inline int flmh_smc_sample_fresh(uint64_t now, uint64_t sample_ns) {
     return sample_ns && now >= sample_ns && now - sample_ns <= 10000000000ULL;
 }
 
-// Publish both RPM values before making their shared timestamp visible.
-static inline void flmh_smc_publish_fans(int ok, uint64_t now, uint32_t rpm0, uint32_t rpm1,
-                                         uint32_t *fan0, uint32_t *fan1, uint64_t *stamp) {
-    if (!ok) return;
-    __atomic_store_n(fan0, rpm0, __ATOMIC_RELAXED);
-    __atomic_store_n(fan1, rpm1, __ATOMIC_RELAXED);
-    __atomic_store_n(stamp, now, __ATOMIC_RELEASE);
-}
-
 static inline int flmh_smc_gt_fresh(uint64_t now, uint64_t sample_ns) {
     return flmh_smc_sample_fresh(now, sample_ns);
 }
 
 static inline int flmh_smc_gt_temp(uint32_t raw, int tjmax, int *valid) {
-    const int ok = tjmax > 0 && (raw & 0x80000000u) != 0;
+    const int ok = tjmax > 0 && raw != 0xffffffffu && (raw & 0x80000000u) != 0;
     if (valid) *valid = ok;
     if (!ok) return 0;
     int t = tjmax - (int)((raw >> 16) & 0x7fu);

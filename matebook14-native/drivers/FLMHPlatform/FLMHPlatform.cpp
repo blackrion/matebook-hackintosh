@@ -463,22 +463,24 @@ static int queryFan(IOACPIPlatformDevice *wmi, unsigned index,
     return (rc == kIOReturnSuccess && got > 0) ? 0 : -1;
 }
 
-extern "C" bool flmhReadWmiFans(uint32_t *fan0, uint32_t *fan1)
+// Return a per-fan success mask. A stationary fan is a successful zero.
+extern "C" uint32_t flmhReadWmiFans(uint32_t *fan0, uint32_t *fan1)
 {
-    if (!fan0 || !fan1) return false;
+    if (!fan0 || !fan1) return 0;
     IOACPIPlatformDevice *wmi = findAcpiDev("WMI1", "PNP0C14");
-    if (!wmi || wmi->validateObject("WMAA") != kIOReturnSuccess) { if (wmi) wmi->release(); return false; }
+    if (!wmi || wmi->validateObject("WMAA") != kIOReturnSuccess) { if (wmi) wmi->release(); return 0; }
     uint32_t r0 = 0, r1 = 0;
-    bool good = true;
+    uint32_t mask = 0;
     for (unsigned i = 0; i < 2; i++) {
         uint8_t out[32] = {0}; size_t len = sizeof(out);
-        if (queryFan(wmi, i, out, &len) != 0 || len < 3 || out[0] != 0) { good = false; break; }
+        if (queryFan(wmi, i, out, &len) != 0 || len < 3 || out[0] != 0) continue;
         uint32_t rpm = (uint32_t)out[1] | ((uint32_t)out[2] << 8);
         if (i) r1 = rpm; else r0 = rpm;
+        mask |= 1u << i;
     }
     wmi->release();
-    if (good) { *fan0 = r0; *fan1 = r1; }
-    return good;
+    *fan0 = r0; *fan1 = r1;
+    return mask;
 }
 
 static int sysctlCst SYSCTL_HANDLER_ARGS

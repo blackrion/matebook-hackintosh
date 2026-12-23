@@ -4,6 +4,7 @@ import argparse, json, subprocess, sys, re
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "frame-pacing"))
+from scheduler_qos_bench import placement_delta
 from report import TILE, e1_ok, finite, report, tile_ok
 
 
@@ -37,8 +38,48 @@ def live():
         raw=raw,
         route=number("flmhpm.route", r"^(\d+)$"),
         e1=number("intelxe.surfvram_stats", r"surfvram (\d+)"),
-        age_ms=number("flmhpm.smc", r"age_ms=(\d+)"),
+        age_ms=number("flmhpm.smc", r"\bage_ms=(\d+)"),
     )
+
+
+SMC_DOMAINS = ("pkg_temp", "gt_temp", "p_pkg", "p_ia", "p_gt", "fan0", "fan1")
+
+
+def smc_domains(raw):
+    """Keep legacy readings visible without treating ambiguous zeros as valid."""
+    text = raw.get("flmhpm.smc") if isinstance(raw, dict) else None
+    fields = {}
+    for token in text.split() if isinstance(text, str) else ():
+        key, sep, value = token.partition("=")
+        if sep:
+            fields[key] = value if key not in fields else ""
+    fans = fields.get("fans", "").split("/")
+    result = {}
+    for name in SMC_DOMAINS:
+        state = fields.get(name + "_state")
+        age = fields.get(name + "_age_ms", "")
+        age = int(age) if re.fullmatch(r"[0-9]{1,20}", age) else None
+        value = fields.get(name)
+        if value is None and name.startswith("fan") and len(fans) == 2:
+            value = fans[int(name[-1])]
+        suffix = "mW" if name.startswith("p_") else ""
+        match = re.fullmatch(r"(-?[0-9]{1,6})" + suffix, value or "")
+        value = int(match[1]) if match else None
+        limit = 250000 if suffix else 65535 if name.startswith("fan") else 255
+        status = "unverified"
+        if state in ("hw_read_failed", "stale") or (value is not None and value < 0):
+            status = "failed"
+        elif state == "valid" and age is not None and value is not None:
+            status = "valid" if age <= 2000 and value <= limit else "failed"
+        vsmc = fields.get("vsmc")
+        if (vsmc is not None and vsmc != "1") or (status == "valid" and vsmc != "1"):
+            status = "failed"
+        if (name == "gt_temp" and fields.get("gt_valid") == "0") or (
+            name.startswith("fan") and fields.get("fan_valid") == "0"
+        ):
+            status = "failed"
+        result[name] = dict(state=state, age_ms=age, value=value, status=status)
+    return result
 
 
 def nonempty(x):
@@ -110,6 +151,12 @@ def evaluate(e):
         stats = []
         windows_ok = raw_ok = False
     n, ui, bg = (e.get(k) for k in ("samples_each", "ui_p", "bg_p"))
+    domains = smc_domains(e.get("raw"))
+    smc_valid = all(d["status"] == "valid" for d in domains.values())
+    hc = e.get("intel_hybrid_cores")
+    if not isinstance(hc, dict):
+        hc = {}
+    placement = placement_delta(hc.get("before"), hc.get("after"))
     layers = {
         "display": windows_ok
         and all(x["no_vbl_miss"] and x["seconds"] >= 30 for x in stats)
@@ -128,7 +175,8 @@ def evaluate(e):
         and between("mark_p99_us", 0, 8333)
         and between("fence_p99_us", 0, 8333)
         and zero("fence_timeout"),
-        "scheduler": between("route", 1, 1)
+        "scheduler": placement["status"] == "observed"
+        and between("route", 1, 1)
         and all(type(v) is int for v in (n, ui, bg))
         and positive("samples_each")
         and 0 <= ui <= n
@@ -144,9 +192,10 @@ def evaluate(e):
         and positive("metal_cache_hits")
         and zero("ws_late", "hot_compiles"),
         "io": between("age_ms", 0, 2000)
+        and e.get("synthetic", False) is False
         and positive("cycles")
         and zero("overloads", "late", "io_errors")
-        and yes("smc_valid"),
+        and smc_valid and e.get("smc_valid", True) is True,
     }
     standards = {
         "graphics": layers["display"]
@@ -181,6 +230,9 @@ def evaluate(e):
     parity = {k: comparable(k) for k in standards}
     return dict(
         layers=layers,
+        smc_domains=domains,
+        placement=placement,
+        smc_valid=smc_valid,
         standards=standards,
         apple=parity,
         drag=stats,

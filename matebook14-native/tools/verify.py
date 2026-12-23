@@ -2,7 +2,6 @@
 
 import argparse, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
@@ -20,7 +19,7 @@ def compile_tool(src):
     out = tmp / src.stem
     flags = ["-O3", "-Wall", "-Werror", "-fblocks", "-Wno-unused-function"]
     if src.suffix == ".m":
-        flags += ["-fobjc-arc"]
+        flags += ["-fobjc-arc", "-framework", "IOKit"]
         for (
             lib
         ) in "Cocoa Metal CoreImage QuartzCore CoreVideo CoreAudio IOSurface".split():
@@ -63,14 +62,22 @@ parser.add_argument(
     help="create a new /tmp/matebook14-native-* directory with compiled probes",
 )
 args = parser.parse_args()
+build_root = os.environ.get("OUT_DIR")
+if build_root:
+    build_root = Path(build_root).resolve()
+    if build_root.parent != Path("/tmp").resolve() or not (
+        build_root.name.startswith("matebook14-native-") or build_root.name == "matebook14-ab-build"
+    ):
+        parser.error("isolated temporary OUT_DIR required")
+    build_root.mkdir(mode=0o700, exist_ok=True)
 with tempfile.TemporaryDirectory(
-    prefix="matebook14-native-verify-", dir="/tmp"
+    prefix="matebook14-native-verify-", dir=build_root or "/tmp"
 ) as temp:
     tmp = Path(temp)
     os.environ.update(
         PATH=str(Path.home() / ".local/bin") + ":" + os.environ["PATH"],
         TMPDIR=temp,
-        OUT_DIR=str(tmp / "driver"),
+        OUT_DIR=str(build_root or tmp / "driver"),
         PYTHONDONTWRITEBYTECODE="1",
         CLANG_MODULE_CACHE_PATH=str(tmp / "modules"),
     )
@@ -82,18 +89,24 @@ with tempfile.TemporaryDirectory(
         path.write_bytes(plistlib.dumps(compose(profile.stem)))
         run("ocvalidate", path)
     run("bash", "drivers/FLMHPlatform/build.sh")
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        tools = list(pool.map(compile_tool, sorted(Path("tools").glob("*/*.[cm]"))))
+    tools = [compile_tool(src) for src in sorted(Path("tools").glob("*/*.[cm]"))]
     for name, flag in [
         ("native_window_drag", "--headless-check"),
-        ("cpu_mem_bw", "--quick"),
+        ("hid_trackpad_probe", "--self-check"),
+        ("coreaudio_rt_probe", "--self-check"),
     ]:
-        print(json.loads(subprocess.check_output([tmp / name, flag])))
+        result = json.loads(subprocess.check_output([tmp / name, flag]))
+        if name == "coreaudio_rt_probe":
+            if not (result["synthetic"] and result["late"] == 1 and result["cycles"] == 1000
+                    and result["overloads"] == 0 and result["period_p99_us"] <= result["period_p999_us"]
+                    and abs(result["max_deviation_us"] - result["period_us"]) < 1):
+                raise ValueError(result)
+        print(result)
     run(sys.executable, "-B", "drivers/integrations/trust/audit.py")
     run(sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v")
     check_docs()
     if args.live:
-        for name in ("metal_pixel_regression", "gpu_uma_bw", "coreaudio_rt_probe"):
+        for name in ("cpu_mem_bw", "metal_pixel_regression", "gpu_uma_bw", "coreaudio_rt_probe"):
             run(tmp / name, "--quick", "--json")
         for name in ("scheduler_qos_bench", "ui_smoothness_6layer"):
             run(

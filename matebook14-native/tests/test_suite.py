@@ -6,7 +6,8 @@ board = root / "board/flmh-2024"
 sys.path[:0] = map(str, [board / "acpi", board / "opencore", root / "tools/perf-suite"])
 from build_acpi import madt, IDS
 from gen_efi_config import compose, GUID
-from ui_smoothness_6layer import evaluate, report
+from ui_smoothness_6layer import evaluate, report, SMC_DOMAINS
+from scheduler_qos_bench import placement_delta
 
 
 def oem(ids, tail=b""):
@@ -47,6 +48,13 @@ def drag(good=3600, flips=3600, start=1, epoch=7, flip_start=None):
     )
 
 
+def hc(n):
+    return "state 1 | " + " | ".join(
+        f"{qos} smt prim {n} sec-free 2 sec-cont 3 E 4"
+        for qos in ("ui", "background", "utility", "rt")
+    )
+
+
 def sample():
     d = dict(
         drag=[dict(drag(start=3600 * i), run_id=str(i)) for i in range(3)],
@@ -68,6 +76,11 @@ def sample():
         ws_frames=3600,
         metal_cache_hits=12,
         age_ms=2,
+        intel_hybrid_cores=dict(before=hc(1), after=hc(2)),
+        raw={"flmhpm.smc": "vsmc=1 " + " ".join(
+            f"{key}=0{'mW' if key.startswith('p_') else ''} {key}_state=valid {key}_age_ms=2"
+            for key in SMC_DOMAINS
+        )},
         cycles=300,
         passed=21,
         failed=[],
@@ -80,7 +93,7 @@ def sample():
     )
     d.update(
         dict.fromkeys(
-            "smc_valid mps vision vt_encode vt_decode cold_start gestures keyboard camera wifi bluetooth nvme usb_c thunderbolt idle thermal wake".split(),
+            "mps vision vt_encode vt_decode cold_start gestures keyboard camera wifi bluetooth nvme usb_c thunderbolt idle thermal wake".split(),
             True,
         )
     )
@@ -217,22 +230,70 @@ class Test(unittest.TestCase):
         for field in ("dpt_enabled", "fault_fallback", "plane_faults", "underruns", "ats_faults"):
             for side in ("before", "after", "raw"):
                 d = sample()
-                d["raw"] = dict(d["drag"][-1]["after"])
+                d["raw"].update(d["drag"][-1]["after"])
                 snap = d["raw"] if side == "raw" else d["drag"][0][side]
                 old = int(field == "dpt_enabled")
                 snap[key] = snap[key].replace(f"{field}={old}", f"{field}={1-old}")
                 self.assertFalse(evaluate(d)["signoff"])
         d = sample()
-        self.assertTrue(evaluate(dict(d, raw=d["drag"][-1]["after"]))["signoff"])
+        self.assertTrue(evaluate(dict(d, raw={**d["raw"], **d["drag"][-1]["after"]}))["signoff"])
         for raw in ({"intelxe.surfvram_stats": "surfvram 0"}, {"nmxaccel_vbl_miss": "6"},
                     {"vbl_miss": 1}, {"plane_faults": 1}, {"e1": 0}):
-            self.assertFalse(evaluate(dict(d, raw=raw))["signoff"])
+            self.assertFalse(evaluate(dict(d, raw={**d["raw"], **raw}))["signoff"])
         for field in ("plane_faults", "vbl_miss", "e1", "dpt_enabled"):
             d["drag"][0]["before"][field] = 99
             self.assertFalse(evaluate(d)["signoff"])
             del d["drag"][0]["before"][field]
         del d["drag"][0]["before"][key]
         self.assertFalse(evaluate(d)["signoff"])
+
+    def test_smc_domains(self):
+        d = sample()
+        d["smc_valid"] = True
+        text = d["raw"]["flmhpm.smc"]
+        for key in SMC_DOMAINS:
+            for bad in ("stale", "hw_read_failed", "rapl_baseline_pending", "unpolled", "?"):
+                d["raw"]["flmhpm.smc"] = text.replace(key + "_state=valid", key + "_state=" + bad)
+                self.assertFalse(evaluate(d)["layers"]["io"])
+            for age in ("", "-1", "2001", "18446744073709551615"):
+                d["raw"]["flmhpm.smc"] = text.replace(key + "_age_ms=2", key + "_age_ms=" + age)
+                self.assertFalse(evaluate(d)["smc_valid"])
+        for bad_vsmc in ("vsmc=0", "vsmc=0 vsmc=0", "vsmc=?", "vsmc=1 vsmc=1", ""):
+            d["raw"]["flmhpm.smc"] = text.replace("vsmc=1", bad_vsmc)
+            res = evaluate(d)
+            self.assertFalse(res["smc_valid"])
+            self.assertFalse(res["signoff"])
+        d["raw"]["flmhpm.smc"] = ("vsmc=1 gt_valid=0 gt_temp=-1 pkg_temp=-1 "
+                                  "p_pkg=0mW p_ia=0mW p_gt=0mW fans=3600/3240 rpm")
+        result = evaluate(d)
+        self.assertFalse(result["layers"]["io"])
+        self.assertEqual(result["smc_domains"]["fan1"]["value"], 3240)
+        self.assertEqual(result["smc_domains"]["p_pkg"]["status"], "unverified")
+        d["raw"] = {}
+        self.assertFalse(evaluate(d)["smc_valid"])
+
+    def test_hybrid_delta(self):
+        old = ("state 1 strict-ok | bg E/P 2/8 | fg P/E 30/4 | utility E/P 2/1 "
+               "| smt prim 20 sec-free 8 sec-cont 2")
+        new = old.replace("2/8", "5/9").replace("prim 20", "prim 25")
+        r = placement_delta(old, new)
+        self.assertEqual(r["status"], "unverified")
+        self.assertEqual(r["delta"]["background"]["e"], 3)
+        self.assertEqual(r["delta"]["aggregate"]["p_primary"], 5)
+        self.assertIsNone(r["delta"]["rt"]["idle_smt"])
+        for after in (
+            None,
+            42,
+            hc(1),
+            hc(0),
+            hc(2).replace("rt smt", "missing"),
+            hc(0) + " | rt smt prim 2 sec-free 2 sec-cont 2 E 2",
+        ):
+            d = sample()
+            d["intel_hybrid_cores"].update(after=after, status="observed")
+            self.assertFalse(evaluate(d)["layers"]["scheduler"])
+            self.assertFalse(evaluate(d)["signoff"])
+        self.assertEqual(placement_delta(hc(1), hc(3))["delta"]["rt"]["p_primary"], 2)
 
     def test_scheduler(self):
         d = sample()
@@ -279,7 +340,14 @@ static int step(char c) {
     calls[strlen(calls)] = c;
     return c == failure;
 }
-#define AudioObjectGetPropertyData(d,a,q,z,s,v) (memset(v, 1, *(s)), 0)
+static Float64 rate = 48000;
+static UInt32 frames = 128;
+static void *prop(UInt32 sel) {
+    return sel == kAudioDevicePropertyNominalSampleRate ? (void *)&rate : (void *)&frames;
+}
+#define AudioObjectSetPropertyData(d,a,q,z,s,v) (step('X') ? 1 : (memcpy(prop((a)->mSelector),v,s),0))
+#define AudioObjectGetPropertyData(d,a,q,z,s,v) (memcpy(v,prop((a)->mSelector),*(s)),0)
+#define usleep(...) (void)0
 #define AudioObjectAddPropertyListener(...) step('A')
 #define AudioDeviceCreateIOProcID(...) step('C')
 #define AudioDeviceStart(...) step('S')
@@ -295,14 +363,19 @@ int main(void) {
     for (const char *p = "ACSWTDR"; *p; ++p) {
         memset(calls, 0, sizeof(calls));
         failure = *p;
-        assert(probe() == 2);
+        assert(capture(1) == 2);
         const char *expected = *p == 'A' ? "A" : *p == 'C' ? "ACR" :
                                *p == 'S' ? "ACSDR" : "ACSWTDR";
         assert(strcmp(calls, expected) == 0);
     }
+    memset(calls, 0, sizeof(calls));
+    failure = 'S';
+    assert(measure(1, rate, frames, 44100, 64) == 2);
+    assert(rate == 48000 && frames == 128);
+    assert(strcmp(calls, "XXACSDRXX") == 0);
 }
 """
-        with tempfile.TemporaryDirectory(prefix="matebook14-native-fix-", dir="/tmp") as tmp:
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-fix-") as tmp:
             binary = Path(tmp) / "audio"
             subprocess.run(
                 ["clang", "-fobjc-arc", "-fblocks", "-I", root / "tools/perf-suite",

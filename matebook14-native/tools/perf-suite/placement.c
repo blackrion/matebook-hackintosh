@@ -68,6 +68,7 @@ int main(int argc, char **argv) {
     return 2;
   int ui = measure_isolated(QOS_CLASS_USER_INTERACTIVE, n);
   int bg = measure_isolated(QOS_CLASS_BACKGROUND, n);
+  int utility = measure_isolated(QOS_CLASS_UTILITY, n);
 
   pthread_attr_t attr;
   pthread_t thread;
@@ -80,7 +81,9 @@ int main(int argc, char **argv) {
     return 2;
   pthread_attr_destroy(&attr);
 
-  printf("{\"ui_p\":%d,\"bg_p\":%d,\"samples_each\":%d,\"rtt_ns\":[", ui, bg,
+  printf("{\"utility_p\":%d,\"utility_e\":%d,\"ui_e\":%d,\"bg_e\":%d,",
+         utility, n - utility, n - ui, n - bg);
+  printf("\"ui_p\":%d,\"bg_p\":%d,\"samples_each\":%d,\"rtt_ns\":[", ui, bg,
          n);
   for (int i = 0; i < n; i++) {
     char c = 1;

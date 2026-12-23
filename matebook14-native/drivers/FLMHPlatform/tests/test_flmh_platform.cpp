@@ -2,7 +2,7 @@
 #include "sched_policy.h"
 #include <stdio.h>
 #include "hwp_math.h"
-#include "smc_math.h"
+#include "smc_telemetry.h"
 static int fails;
 static void eq(const char *what, uint64_t got, uint64_t want) {
     if (got != want) { printf("FAIL %s: got 0x%llx want 0x%llx\n", what, (unsigned long long)got, (unsigned long long)want); fails++; }
@@ -157,17 +157,67 @@ int main(void) {
     eq("cpu package unsampled", flmh_smc_sample_fresh(1, 0), 0);
     eq("cpu package at expiry", flmh_smc_sample_fresh(10000000001ULL, 1), 1);
     eq("cpu package expired", flmh_smc_sample_fresh(10000000002ULL, 1), 0);
-    uint32_t rpm0 = 0, rpm1 = 0;
-    uint64_t fanStamp = 0;
-    flmh_smc_publish_fans(0, 1, 100, 200, &rpm0, &rpm1, &fanStamp);
-    eq("WMI not ready", flmh_smc_sample_fresh(1, fanStamp), 0);
-    flmh_smc_publish_fans(1, 2, 0, 1800, &rpm0, &rpm1, &fanStamp);
-    eq("WMI recovered", flmh_smc_sample_fresh(2, fanStamp), 1);
-    flmh_smc_publish_fans(0, 9999999999ULL, 123, 456, &rpm0, &rpm1, &fanStamp);
-    eq("stopped fan", rpm0, 0);
-    eq("preserved second fan", rpm1, 1800);
-    eq("WMI at expiry", flmh_smc_sample_fresh(10000000002ULL, fanStamp), 1);
-    eq("failed WMI cannot refresh", flmh_smc_sample_fresh(10000000003ULL, fanStamp), 0);
+    {
+        using namespace telemetry;
+        Cache cache {};
+        constexpr uint64_t ms = 1000000, t = 500 * ms;
+        for (unsigned i = 0; i < Count; ++i) {
+            Domain d = Domain(i);
+            eq("never polled", cache.read(d, t).state, Unpolled);
+            cache.publish(d, t, 250000, Valid);
+            eq("packed payload", cache.read(d, t).value, 250000);
+            eq("expiry", cache.read(d, t + 10000 * ms).state, Valid);
+            eq("expired", cache.read(d, t + 10001 * ms).state, Stale);
+            cache.publish(d, t + ms, 0, Failed);
+            eq("failed immediately", cache.read(d, t + ms).state, Failed);
+            eq("last good age", cache.read(d, t + ms).ageMs, 1);
+        }
+        cache.reset();
+        cache.publish(Fan0, t, 0, Failed);
+        cache.publish(Fan1, t, 1800, Valid);
+        eq("delayed init", cache.read(Fan0, t).ageMs, UINT64_MAX);
+        eq("independent fan", cache.read(Fan1, t).value, 1800);
+        cache.publish(Fan0, t + ms, 0, Valid);
+        cache.publish(Fan1, t + ms, 0, Failed);
+        eq("stopped is valid", cache.read(Fan0, t + ms).valid(), true);
+        eq("WMI failed", cache.read(Fan1, t + ms).valid(), false);
+        cache.publish(Fan1, t + 2 * ms, 1234, Valid);
+        eq("WMI recovery", cache.read(Fan1, t + 2 * ms).value, 1234);
+        EnergyBaseline b {};
+        b.update(cache, PkgPower, t, true, 100, 10);
+        eq("first", cache.read(PkgPower, t).state, Pending);
+        b.update(cache, PkgPower, t + 49 * ms, true, 101, 10);
+        eq("still pending", cache.read(PkgPower, t + 49 * ms).state, Pending);
+        b.update(cache, PkgPower, t + 50 * ms, true, 1124, 10);
+        eq("second", cache.read(PkgPower, t + 50 * ms).value, 20000);
+        b.update(cache, PkgPower, t + 99 * ms, true, 1130, 10);
+        eq("reuse age", cache.read(PkgPower, t + 99 * ms).ageMs, 49);
+        eq("reuse baseline", b.counter, 1124);
+        b.update(cache, PkgPower, t + 100 * ms, true, 1124, 10);
+        eq("true zero", cache.read(PkgPower, t + 100 * ms).value, 0);
+        eq("zero valid", cache.read(PkgPower, t + 100 * ms).valid(), true);
+        b.update(cache, PkgPower, t + 101 * ms, false, 0, 10);
+        eq("MSR failure", cache.read(PkgPower, t + 101 * ms).state, Failed);
+        b.update(cache, PkgPower, t + 200 * ms, true, 10, 10);
+        eq("rebaseline", cache.read(PkgPower, t + 200 * ms).state, Pending);
+        Refresh r {};
+        Followup f {};
+        eq("sleeping/armed", r.request(t, false, true), false);
+        eq("fresh", r.request(t, true, false), false);
+        eq("kick", r.request(t, true, true), true);
+        eq("rate limit", r.request(t + 999 * ms, true, true), false);
+        eq("retry", r.request(t + 1000 * ms, true, true), true);
+        eq("one baseline retry", f.schedule(true), true);
+        eq("bounded", f.schedule(true), false);
+        cache.reset(); b = {}; r.reset(); f = {};
+        for (unsigned i = 0; i < Count; ++i)
+            eq("sleep invalidates all", cache.read(Domain(i), t).state, Unpolled);
+        eq("wake kick", r.request(t, true, true), true);
+        b.update(cache, PkgPower, t + 300 * ms, true, 100, 10);
+        eq("wake pending", cache.read(PkgPower, t + 300 * ms).state, Pending);
+        b.update(cache, PkgPower, t + 400 * ms, true, 101, 10);
+        eq("wake recovered", cache.read(PkgPower, t + 400 * ms).valid(), true);
+    }
     eq("rapl baseline only", flmh_smc_sample_fresh(100, 0), 0);
     eq("rapl invalid interval", flmh_smc_rapl_interval_valid(10, 15000000001ULL), 0);
     eq("rapl valid zero delta interval", flmh_smc_rapl_interval_valid(10, 50000000ULL), 1);
@@ -177,6 +227,7 @@ int main(void) {
     eq("gt at expiry", flmh_smc_gt_fresh(10000000001ULL, 1), 1);
     eq("gt expired", flmh_smc_gt_fresh(10000000002ULL, 1), 0);
     eq("gt invalid", flmh_smc_gt_temp(0, 100, &valid), 0); eq("gt invalid flag", valid, 0);
+    flmh_smc_gt_temp(0xffffffffu, 100, &valid); eq("GT inaccessible MMIO", valid, 0);
     eq("gt decode", flmh_smc_gt_temp(0x80A00000u, 100, &valid), 68); eq("gt valid flag", valid, 1);
     eq("gt clamp", flmh_smc_gt_temp(0x80FF0000u, 100, &valid), 0);
     eq("rapl wrap", flmh_smc_rapl_delta(0, 0xffffffffu), 1);
@@ -188,6 +239,6 @@ int main(void) {
     eq("sp78 clamp", flmh_smc_sp78(200), 32512); eq("sp96", flmh_smc_sp96(1000), 64);
     eq("fpe2", flmh_smc_fpe2(5500), 22000); eq("flt 1W", flmh_smc_flt_mw(1000), 0x3f800000u);
     if (fails) return 1;
-    printf("PASS: hwp_math and smc_math boundaries\n");
+    printf("PASS: hwp_math and smc_math boundaries, SMC telemetry\n");
     return 0;
 }

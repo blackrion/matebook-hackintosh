@@ -1,0 +1,78 @@
+#pragma once
+#include "smc_math.h"
+
+namespace telemetry {
+enum Domain { PkgTemp, GtTemp, PkgPower, IaPower, GtPower, Fan0, Fan1, Count };
+enum State { Unpolled, Failed, Pending, Valid, Stale };
+struct Sample {
+    uint64_t ageMs;
+    uint32_t value;
+    State state;
+    bool valid() const { return state == Valid; }
+};
+
+// Single writer (ONCE thread call, or PM after drain). One aligned load per
+// domain even under VirtualSMC's simple lock. 44 bits of uptime in ms, 18 bits
+// of payload (max 250000 mW), 2 bits of state. Stale is derived on read.
+struct Cache {
+    uint64_t words[Count];
+    void reset() {
+        for (auto &word : words) __atomic_store_n(&word, 0, __ATOMIC_RELEASE);
+    }
+    void publish(Domain d, uint64_t ns, uint32_t value, State state) {
+        const uint64_t word = state == Valid ?
+            ((ns / 1000000ULL + 1) << 20) | (uint64_t(value) << 2) | Valid :
+            (__atomic_load_n(&words[d], __ATOMIC_RELAXED) & ~3ULL) | state;
+        __atomic_store_n(&words[d], word, __ATOMIC_RELEASE);
+    }
+    Sample read(Domain d, uint64_t now) const {
+        const uint64_t word = __atomic_load_n(&words[d], __ATOMIC_ACQUIRE);
+        const uint64_t stamp = word >> 20;
+        const uint64_t ms = now / 1000000ULL;
+        const uint64_t age = stamp && stamp - 1 <= ms ? ms - (stamp - 1) : ~0ULL;
+        State state = State(word & 3);
+        if (state == Valid && age > 10000) state = Stale;
+        return {age, uint32_t(word >> 2) & 0x3ffffu, state};
+    }
+};
+
+struct EnergyBaseline {
+    uint32_t counter;
+    uint64_t ns;
+    void update(Cache &cache, Domain d, uint64_t now, bool ok, uint32_t raw, uint32_t shift) {
+        if (!ok || !shift || shift > 31) {
+            ns = 0;
+            cache.publish(d, now, 0, Failed);
+            return;
+        }
+        const uint64_t dt = now - ns;
+        if (ns && now >= ns && dt < 50000000ULL) return;
+        if (ns && now >= ns && flmh_smc_rapl_interval_valid(shift, dt)) {
+            cache.publish(d, now, flmh_smc_rapl_mw(flmh_smc_rapl_delta(raw, counter), shift, dt), Valid);
+        } else {
+            cache.publish(d, now, 0, Pending);
+        }
+        counter = raw;
+        ns = now;
+    }
+};
+
+struct Followup {
+    bool queued;
+    bool schedule(bool pending) {
+        queued = pending && !queued;
+        return queued;
+    }
+};
+
+struct Refresh {
+    uint64_t lastNs;
+    bool request(uint64_t now, bool idle, bool needed) {
+        if (!idle || !needed) return false;
+        uint64_t last = __atomic_load_n(&lastNs, __ATOMIC_RELAXED);
+        if (last && (now < last || now - last < 1000000000ULL)) return false;
+        return __atomic_compare_exchange_n(&lastNs, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    void reset() { __atomic_store_n(&lastNs, 0, __ATOMIC_RELAXED); }
+};
+}
