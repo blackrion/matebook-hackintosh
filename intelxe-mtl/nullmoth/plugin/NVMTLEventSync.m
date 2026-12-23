@@ -143,6 +143,21 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 }
 @end
 @implementation NVMTLPendingSurfaceWrite @end
+// An Intel UMA entry holds one count from before insertion until its last
+// reference disappears, including replacement and weak queue eviction. Only
+// zero answers a lookup. Collisions and delayed releases take the normal path.
+static _Atomic uint64_t *nvmtl_uma_writer_count(NVMTLTexture *t) {
+    static _Atomic uint64_t writers[256];
+    if (!nvmtl_vk_is_integrated() || nvmtl_vk_vendor() != 0x8086) return NULL;
+    return &writers[IOSurfaceGetID(t->_surf) & 255u];
+}
+@interface NVMTLUMAPendingSurfaceWrite : NVMTLPendingSurfaceWrite {
+@public _Atomic uint64_t *count;
+}
+@end
+@implementation NVMTLUMAPendingSurfaceWrite
+- (void)dealloc { if (count) atomic_fetch_sub(count, 1); }
+@end
 // Queue keys and command-buffer references are weak. An abandoned recording is
 // never registered; completion removes committed entries without retaining VRAM.
 static NSMapTable *nvmtl_surface_writers;
@@ -157,12 +172,18 @@ static BOOL nvmtl_surface_pending_write_locked(NVMTLCommandBuffer *cb, NVMTLText
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t || !t->_surf) return NO;
     if (nvmtl_lock_v2()) {
+        _Atomic uint64_t *count = nvmtl_uma_writer_count(t);
+        if (count && !atomic_load(count)) return NO;
         pthread_mutex_lock(&nvmtl_surface_writers_lock);
         const BOOL r = nvmtl_surface_pending_write_locked(cb, t);
         pthread_mutex_unlock(&nvmtl_surface_writers_lock);
         return r;
     }
-    @synchronized ([NVMTLCommandBuffer class]) { return nvmtl_surface_pending_write_locked(cb, t); }
+    // The class lock also orders submission in WindowServer. Keep that lock.
+    @synchronized ([NVMTLCommandBuffer class]) {
+        _Atomic uint64_t *count = nvmtl_uma_writer_count(t);
+        return (!count || atomic_load(count)) && nvmtl_surface_pending_write_locked(cb, t);
+    }
 }
 static BOOL nvmtl_surface_pending_write_locked(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     {
@@ -201,7 +222,14 @@ static void nvmtl_surface_register_writes_locked(NVMTLCommandBuffer *cb) {
         for (NVMTLSubmissionPart *part in cb->_parts) for (NVMTLTexture *t in part->surfaces) {
             if (!t->_surf) continue;
             if (!writes) { writes = [NSMutableDictionary new]; [nvmtl_surface_writers setObject:writes forKey:cb->_queue]; }
-            NVMTLPendingSurfaceWrite *write = [NVMTLPendingSurfaceWrite new];
+            NVMTLPendingSurfaceWrite *write;
+            _Atomic uint64_t *count = nvmtl_uma_writer_count(t);
+            if (count) {
+                NVMTLUMAPendingSurfaceWrite *uma = [NVMTLUMAPendingSurfaceWrite new];
+                uma->count = count;
+                atomic_fetch_add(count, 1);
+                write = uma;
+            } else write = [NVMTLPendingSurfaceWrite new];
             write->buffer = cb; write->texture = t; write->seed = IOSurfaceGetSeed(t->_surf);
             writes[nvmtl_surface_writer_key(t)] = write;
         }
