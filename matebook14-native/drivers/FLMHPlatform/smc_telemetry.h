@@ -2,7 +2,7 @@
 #include "smc_math.h"
 
 namespace telemetry {
-enum Domain { PkgTemp, GtTemp, PkgPower, IaPower, GtPower, Fan0, Fan1, Count };
+enum Domain { PkgTemp, GtTemp, PkgPower, IaPower, GtPower, Fan0, Fan1, BatteryTemp, Count };
 enum State { Unpolled, Failed, Pending, Valid, Stale };
 struct Sample {
     uint64_t ageMs;
@@ -35,6 +35,15 @@ struct Cache {
         return {age, uint32_t(word >> 2) & 0x3ffffu, state};
     }
 };
+
+// SSDT-BTMP CBIS selects exactly the temperature and SMBus-only bits.
+// A different contract may give SMCBatteryManager ownership of TB0T.
+static inline bool batterySmBusOnly(uint64_t config) { return config == 0x00810000; }
+
+static inline void publishBattery(Cache &cache, uint64_t now, uint64_t dk) {
+    const bool ok = dk >= 2331 && dk <= 3731;
+    cache.publish(BatteryTemp, now, ok ? uint32_t(dk) : 0, ok ? Valid : Failed);
+}
 
 struct EnergyBaseline {
     uint32_t counter;

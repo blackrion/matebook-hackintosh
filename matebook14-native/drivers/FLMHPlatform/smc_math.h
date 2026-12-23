@@ -58,6 +58,22 @@ static inline int16_t flmh_smc_sp78(int celsius) {
     return (int16_t)(celsius * 256);
 }
 
+/* VirtualSMC encodeSp uses sign-magnitude, then big-endian byte order.
+ * Round to nearest, ties away from zero. Saturate before setting the sign. */
+static inline uint16_t flmh_smc_signed_q(int64_t scaled, uint32_t divisor) {
+    uint64_t q = ((scaled < 0 ? 0ULL - (uint64_t)scaled : (uint64_t)scaled) + divisor / 2u) / divisor;
+    if (q > 0x7fff) q = 0x7fff;
+    return (uint16_t)(q | (scaled < 0 && q ? 0x8000 : 0));
+}
+
+static inline uint16_t flmh_smc_sp87(int32_t mw) {
+    return flmh_smc_signed_q((int64_t)mw * 128, 1000);
+}
+
+static inline uint16_t flmh_smc_battery_sp78(uint32_t decikelvin) {
+    return flmh_smc_signed_q(((int64_t)decikelvin * 10 - 27315) * 256, 100);
+}
+
 static inline int16_t flmh_smc_sp96(uint32_t mw) {
     if (mw > 250000u) mw = 250000u;
     uint64_t q = ((uint64_t)mw * 64ULL + 500ULL) / 1000ULL;
@@ -81,7 +97,9 @@ static inline uint32_t flmh_smc_flt_u32(uint32_t v) {
     return ((uint32_t)(e + 127) << 23) | mant;
 }
 
-/* IEEE-754 binary32 for mw/1000.0, assembled without using the FPU. */
+/* Like fan RPM, memcpy the binary32 bits directly on x86 (little endian).
+ * For integer mW the reduced denominator is odd or divides 8, so there
+ * are no halfway cases at binary32 precision within the RAPL range. */
 static inline uint32_t flmh_smc_flt_mw(uint32_t mw) {
     if (!mw) return 0;
     if (mw > 250000u) mw = 250000u;
@@ -100,7 +118,7 @@ static inline uint32_t flmh_smc_flt_mw(uint32_t mw) {
     return ((uint32_t)(e + 127) << 23) | (uint32_t)(mant - (1ULL << 23));
 }
 
-static inline uint16_t flmh_smc_be16(int16_t v) {
+static inline uint16_t flmh_smc_be16(uint16_t v) {
     const uint16_t u = (uint16_t)v;
     return (uint16_t)((u >> 8) | (u << 8));
 }

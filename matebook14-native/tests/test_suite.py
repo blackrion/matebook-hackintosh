@@ -370,6 +370,11 @@ class Test(unittest.TestCase):
         d = sample()
         d["smc_valid"] = True
         text = d["raw"]["flmhpm.smc"]
+        for state in ("valid", "stale", "hw_read_failed", "unpolled"):
+            d["raw"]["flmhpm.smc"] = text + f" battery_dk=3089 battery_dk_state={state} battery_dk_age_ms=10001"
+            result = evaluate(d)
+            self.assertTrue(result["smc_valid"])
+            self.assertEqual(tuple(result["smc_domains"]), SMC_DOMAINS)
         for key in SMC_DOMAINS:
             for bad in ("stale", "hw_read_failed", "rapl_baseline_pending", "unpolled", "?"):
                 d["raw"]["flmhpm.smc"] = text.replace(key + "_state=valid", key + "_state=" + bad)

@@ -52,7 +52,10 @@ static uint64_t gMchbar = 0;
 static FLMHSmcSensors *gSelf = nullptr;
 static bool gPluginBuilt = false;
 static bool gVsmcSubmitted = false;
+static bool gBatterySubmitted = false;
 static void setupPlugin();
+static void setupBatteryPlugin();
+extern bool flmhReadBattery(uint64_t &dk);
 extern struct sysctl_oid_list sysctl__debug_flmhpm_children;
 
 static uint64_t smcNowNs() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
@@ -139,18 +142,22 @@ static void pollSensors(thread_call_param_t, thread_call_param_t) {
     bool pending = pollPower(kPkgEnergy, gPkg, PkgPower, now, shift);
     pending |= pollPower(kIaEnergy, gIa, IaPower, now, shift);
     pending |= pollPower(kGtEnergy, gGt, GtPower, now, shift);
-    gCache.publish(PkgTemp, now, pkgTemp, pkgTemp >= 0 ? Valid : Failed);
-    gCache.publish(GtTemp, now, gtTemp, gtValid ? Valid : Failed);
+    gCache.publish(PkgTemp, now, uint32_t(pkgTemp), pkgTemp >= 0 ? Valid : Failed);
+    gCache.publish(GtTemp, now, uint32_t(gtTemp), gtValid ? Valid : Failed);
     __atomic_store_n(&gGtRaw, raw, __ATOMIC_RELEASE);
     __atomic_store_n(&gTjmax, tj, __ATOMIC_RELEASE);
+    if (!gPluginBuilt) setupPlugin();
     if (!gLastFanNs || now - gLastFanNs >= 2000000000ULL) {
         uint32_t f0 = 0, f1 = 0;
         const uint32_t mask = flmhReadWmiFans(&f0, &f1);
         gCache.publish(Fan0, now, f0, mask & 1 ? Valid : Failed);
         gCache.publish(Fan1, now, f1, mask & 2 ? Valid : Failed);
         gLastFanNs = now;
+        uint64_t dk = 0;
+        const bool owned = flmhReadBattery(dk);
+        publishBattery(gCache, now, owned ? dk : 0);
+        if (owned) setupBatteryPlugin();
     }
-    if (!gPluginBuilt) setupPlugin();
 
     const uint64_t seen = __atomic_load_n(&gReadSeq, __ATOMIC_ACQUIRE);
     if (!gLastActiveNs || seen != gLastActiveSeq) {
@@ -176,36 +183,29 @@ static void pollSensors(thread_call_param_t, thread_call_param_t) {
     }
 }
 
+enum class Format { Temp, Battery, Sp87, Sp96, Watts, Rpm, FanCount, Left, Right };
+
 class FLMHSensorValue : public VirtualSMCValue {
-    uint8_t _kind;
+    Domain domain;
+    Format format;
 public:
-    explicit FLMHSensorValue(uint8_t kind) : _kind(kind) {}
+    FLMHSensorValue(Domain d, Format f) : domain(d), format(f) {}
     SMC_RESULT readAccess() override {
         uint8_t out[16] = {};
         if (size > sizeof(out)) return SmcBadParameter;
-        static constexpr Domain keys[] = {GtTemp, PkgTemp, GtPower, PkgPower, IaPower,
-            Fan0, Fan1, Count, Count, Count, Count, Count, GtPower, IaPower, PkgPower};
-        if (_kind >= sizeof(keys) / sizeof(keys[0])) return SmcBadParameter;
-        const Domain d = keys[_kind];
-        const Sample sample = d == Count ? Sample{} : gCache.read(d, smcNowNs());
-        const bool invalid = d != Count && !sample.valid();
-        switch (_kind) {
-            case 0: { uint16_t v = flmh_smc_be16(flmh_smc_sp78(sample.value)); memcpy(out, &v, 2); break; }
-            case 1: { uint16_t v = flmh_smc_be16(flmh_smc_sp78(sample.value)); memcpy(out, &v, 2); break; }
-            case 2: { uint16_t v = flmh_smc_be16(flmh_smc_sp96(sample.value)); memcpy(out, &v, 2); break; }
-            case 3: { uint16_t v = flmh_smc_be16(flmh_smc_sp96(sample.value)); memcpy(out, &v, 2); break; }
-            case 4: { uint16_t v = flmh_smc_be16(flmh_smc_sp96(sample.value)); memcpy(out, &v, 2); break; }
-            case 12: { uint32_t v = flmh_smc_flt_mw(sample.value); memcpy(out, &v, 4); break; }
-            case 13: { uint32_t v = flmh_smc_flt_mw(sample.value); memcpy(out, &v, 4); break; }
-            case 14: { uint32_t v = flmh_smc_flt_mw(sample.value); memcpy(out, &v, 4); break; }
-            case 5: { uint32_t v = flmh_smc_flt_u32(sample.value); memcpy(out, &v, 4); break; }
-            case 6: { uint32_t v = flmh_smc_flt_u32(sample.value); memcpy(out, &v, 4); break; }
-            case 7: out[0] = 2; break;
-            case 8: { uint32_t v = flmh_smc_flt_u32(0); memcpy(out, &v, 4); break; }
-            case 9: { uint32_t v = flmh_smc_flt_u32(5500); memcpy(out, &v, 4); break; }
-            case 10: { const uint8_t v[16] = {1,0,0,0,'L','e','f','t',' ','F','a','n',0,0,0,0}; memcpy(out,v,16); break; }
-            case 11: { const uint8_t v[16] = {1,0,0,0,'R','i','g','h','t',' ','F','a','n',0,0,0}; memcpy(out,v,16); break; }
-            default: break;
+        const Sample sample = domain == Count ? Sample{} : gCache.read(domain, smcNowNs());
+        const bool invalid = domain != Count && !sample.valid();
+        const uint32_t value = sample.value;
+        switch (format) {
+            case Format::Temp: { uint16_t v = flmh_smc_be16(uint16_t(flmh_smc_sp78(int(value)))); memcpy(out, &v, 2); break; }
+            case Format::Battery: { uint16_t v = flmh_smc_be16(flmh_smc_battery_sp78(value)); memcpy(out, &v, 2); break; }
+            case Format::Sp87: { uint16_t v = flmh_smc_be16(flmh_smc_sp87(int32_t(value))); memcpy(out, &v, 2); break; }
+            case Format::Sp96: { uint16_t v = flmh_smc_be16(uint16_t(flmh_smc_sp96(value))); memcpy(out, &v, 2); break; }
+            case Format::Watts: { uint32_t v = flmh_smc_flt_mw(value); memcpy(out, &v, 4); break; }
+            case Format::Rpm: { uint32_t v = flmh_smc_flt_u32(value); memcpy(out, &v, 4); break; }
+            case Format::FanCount: out[0] = 2; break;
+            case Format::Left: out[0] = 1; memcpy(out + 4, "Left Fan", 8); break;
+            case Format::Right: out[0] = 1; memcpy(out + 4, "Right Fan", 9); break;
         }
         // Invalid reads still wake the poller so the key can recover.
         if (!invalid) memcpy(data, out, size);
@@ -218,49 +218,88 @@ public:
 static VirtualSMCAPI::Plugin gPlugin {"FLMHSmcSensors", parseModuleVersion("1.0.0"), VirtualSMCAPI::Version, {}, {}};
 static IONotifier *gVsmcNotifier = nullptr;
 static SMC_KEY key4(const char *p) { return SMC_MAKE_KEY(p[0], p[1], p[2], p[3]); }
-static void addKey(const char *name, uint32_t type, uint8_t kind, size_t len, bool hidden = false) {
-    auto *v = new FLMHSensorValue(kind);
+static bool addKey(const char *name, Domain domain, Format format, VirtualSMCAPI::Plugin &plugin = gPlugin) {
+    uint32_t type;
+    SMC_DATA_SIZE len;
+    switch (format) {
+        case Format::Temp: case Format::Battery: type = SmcKeyTypeSp78; len = 2; break;
+        case Format::Sp87: type = SmcKeyTypeSp87; len = 2; break;
+        case Format::Sp96: type = SmcKeyTypeSp96; len = 2; break;
+        case Format::Watts: case Format::Rpm: type = SmcKeyTypeFloat; len = 4; break;
+        case Format::FanCount: type = SmcKeyTypeUint8; len = 1; break;
+        case Format::Left: case Format::Right: type = SmcKeyTypeFds; len = 16; break;
+    }
+    auto *v = new FLMHSensorValue(domain, format);
     uint8_t zero[16] = {};
-    if (!v || !v->init(zero, (SMC_DATA_SIZE)len, type, SMC_KEY_ATTRIBUTE_READ | SMC_KEY_ATTRIBUTE_ATOMIC)) { delete v; return; }
-    VirtualSMCAPI::addKey(key4(name), hidden ? gPlugin.dataHidden : gPlugin.data, v);
+    if (!v || !v->init(zero, len, type, SMC_KEY_ATTRIBUTE_READ | SMC_KEY_ATTRIBUTE_ATOMIC)) { delete v; return false; }
+    return VirtualSMCAPI::addKey(key4(name), plugin.data, v);
 }
 static bool vsmcNotify(void *target, void *, IOService *vsmc, IONotifier *) {
-    auto *self = static_cast<FLMHSmcSensors *>(target);
-    if (!self || !vsmc) return false;
-    const bool submitted = vsmc->callPlatformFunction(VirtualSMCAPI::SubmitPlugin, true, self, &gPlugin, nullptr, nullptr) == kIOReturnSuccess;
-    if (submitted) __atomic_store_n(&gVsmcSubmitted, true, __ATOMIC_RELEASE);
+    auto *plugin = static_cast<VirtualSMCAPI::Plugin *>(target);
+    if (!plugin || !gSelf || !vsmc) return false;
+    const bool submitted = vsmc->callPlatformFunction(VirtualSMCAPI::SubmitPlugin, true, gSelf, plugin, nullptr, nullptr) == kIOReturnSuccess;
+    if (submitted) __atomic_store_n(plugin == &gPlugin ? &gVsmcSubmitted : &gBatterySubmitted, true, __ATOMIC_RELEASE);
     return submitted;
 }
+
+// BAT0 may appear after the main plugin is published. Never mutate a
+// submitted key array or delay CPU/GPU telemetry waiting for ACPI.
+static VirtualSMCAPI::Plugin gBatteryPlugin {"FLMHBattery", parseModuleVersion("1.0.0"), VirtualSMCAPI::Version, {}, {}};
+static void setupBatteryPlugin() {
+    static IONotifier *notifier = nullptr;
+    if (notifier) return;
+    if (!gBatteryPlugin.data.size() && !addKey("TB0T", BatteryTemp, Format::Battery, gBatteryPlugin)) return;
+    notifier = VirtualSMCAPI::registerHandler(vsmcNotify, &gBatteryPlugin);
+}
+
 static void setupPlugin() {
     if (gPluginBuilt) return;
     gPluginBuilt = true;
-    addKey("TCGC", SmcKeyTypeSp78, 0, 2); addKey("TG0D", SmcKeyTypeSp78, 0, 2); addKey("TG0P", SmcKeyTypeSp78, 0, 2); addKey("TGDD", SmcKeyTypeSp78, 0, 2);
-    addKey("TC0D", SmcKeyTypeSp78, 1, 2); addKey("TC0E", SmcKeyTypeSp78, 1, 2); addKey("TC0F", SmcKeyTypeSp78, 1, 2); addKey("TC0P", SmcKeyTypeSp78, 1, 2);
-    addKey("PCPG", SmcKeyTypeSp96, 2, 2); addKey("PCGC", SmcKeyTypeFloat, 12, 4); addKey("PCGM", SmcKeyTypeFloat, 12, 4); addKey("PC0G", SmcKeyTypeSp96, 2, 2); addKey("PG0R", SmcKeyTypeSp96, 2, 2);
-    addKey("PCPC", SmcKeyTypeSp96, 4, 2); addKey("PC0C", SmcKeyTypeSp96, 4, 2); addKey("PC0R", SmcKeyTypeSp96, 4, 2); addKey("PCAM", SmcKeyTypeFloat, 13, 4);
-    addKey("PCPT", SmcKeyTypeSp96, 3, 2); addKey("PCPR", SmcKeyTypeSp96, 3, 2); addKey("PCTR", SmcKeyTypeSp96, 3, 2);
-    // Both fans are fixed board hardware, even when WMI is still starting.
-    addKey("FNum", SmcKeyTypeUint8, 7, 1); addKey("F0Ac", SmcKeyTypeFloat, 5, 4); addKey("F1Ac", SmcKeyTypeFloat, 6, 4);
-    addKey("F0Mn", SmcKeyTypeFloat, 8, 4); addKey("F0Mx", SmcKeyTypeFloat, 9, 4); addKey("F1Mn", SmcKeyTypeFloat, 8, 4); addKey("F1Mx", SmcKeyTypeFloat, 9, 4);
-    addKey("F0ID", SmcKeyTypeFds, 10, 16); addKey("F1ID", SmcKeyTypeFds, 11, 16);
+    const char *gtKeys[] = {"TCGC", "TG0D", "TG0P", "TGDD"};
+    const char *pkgKeys[] = {"TC0D", "TC0E", "TC0F", "TC0P"};
+    for (auto key : gtKeys) addKey(key, GtTemp, Format::Temp);
+    for (auto key : pkgKeys) addKey(key, PkgTemp, Format::Temp);
+    addKey("PCPG", GtPower, Format::Sp87);
+    addKey("PCGC", GtPower, Format::Watts);
+    addKey("PCGM", GtPower, Format::Watts);
+    addKey("PC0G", GtPower, Format::Sp96);
+    addKey("PG0R", GtPower, Format::Watts);
+    addKey("PCPC", IaPower, Format::Sp87);
+    addKey("PC0C", IaPower, Format::Sp96);
+    addKey("PC0R", IaPower, Format::Watts);
+    addKey("PCAM", IaPower, Format::Watts);
+    addKey("PCPT", PkgPower, Format::Sp87);
+    addKey("PCPR", PkgPower, Format::Sp96);
+    addKey("PCTR", PkgPower, Format::Sp96);
+    // WMAA 0x000802/0x010802 report actual RPM only. Do not advertise
+    // unverified minimum, maximum or target speeds.
+    addKey("FNum", Count, Format::FanCount);
+    addKey("F0Ac", Fan0, Format::Rpm);
+    addKey("F1Ac", Fan1, Format::Rpm);
+    addKey("F0ID", Count, Format::Left);
+    addKey("F1ID", Count, Format::Right);
     qsort(const_cast<VirtualSMCKeyValue *>(gPlugin.data.data()), gPlugin.data.size(), sizeof(VirtualSMCKeyValue), VirtualSMCKeyValue::compare);
-    gVsmcNotifier = VirtualSMCAPI::registerHandler(vsmcNotify, gSelf);
+    gVsmcNotifier = VirtualSMCAPI::registerHandler(vsmcNotify, &gPlugin);
 }
 
 static int sysctlSmc SYSCTL_HANDLER_ARGS {
-    static const char *const names[] = {"pkg_temp", "gt_temp", "p_pkg", "p_ia", "p_gt", "fan0", "fan1"};
+    static const char *const names[] = {"pkg_temp", "gt_temp", "p_pkg", "p_ia", "p_gt", "fan0", "fan1", "battery_dk"};
+    static_assert(sizeof(names) / sizeof(*names) == Count, "missing telemetry name");
     static const char *const states[] = {"unpolled", "hw_read_failed", "rapl_baseline_pending", "valid", "stale"};
     char b[1024];
     const uint64_t now = smcNowNs();
     uint64_t oldest = 0;
     bool needed = false;
-    size_t length = snprintf(b, sizeof(b), "vsmc=%d mchbar=0x%llx gt_raw=0x%x tjmax=%dC",
+    const int header = snprintf(b, sizeof(b), "vsmc=%d mchbar=0x%llx gt_raw=0x%x tjmax=%dC",
         __atomic_load_n(&gVsmcSubmitted, __ATOMIC_ACQUIRE),
         (unsigned long long)__atomic_load_n(&gMchbar, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gGtRaw, __ATOMIC_ACQUIRE), __atomic_load_n(&gTjmax, __ATOMIC_ACQUIRE));
+    if (header < 0) return EOVERFLOW;
+    size_t length = size_t(header);
     for (unsigned i = 0; i < Count; ++i) {
         const Sample s = gCache.read(Domain(i), now);
-        if (s.ageMs > oldest) oldest = s.ageMs;
+        // Preserve the legacy seven-domain age summary.
+        if (i != BatteryTemp && s.ageMs > oldest) oldest = s.ageMs;
         needed |= !s.valid() || s.ageMs > 2000;
         if (length >= sizeof(b)) return EOVERFLOW;
         const int written = snprintf(b + length, sizeof(b) - length,
@@ -268,15 +307,16 @@ static int sysctlSmc SYSCTL_HANDLER_ARGS {
             i >= PkgPower && i <= GtPower ? "mW" : "", names[i], states[s.state],
             names[i], (unsigned long long)s.ageMs);
         if (written < 0) return EOVERFLOW;
-        length += written;
+        length += size_t(written);
     }
     // Return the current snapshot immediately. Only the worker touches hardware.
     if (gRefresh.request(now, __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) == kPollIdle, needed))
         armPoll();
     if (length >= sizeof(b)) return EOVERFLOW;
-    const int written = snprintf(b + length, sizeof(b) - length, " age_ms=%llu", (unsigned long long)oldest);
+    const int written = snprintf(b + length, sizeof(b) - length, " tb0t_submitted=%d age_ms=%llu",
+        __atomic_load_n(&gBatterySubmitted, __ATOMIC_ACQUIRE), (unsigned long long)oldest);
     if (written < 0) return EOVERFLOW;
-    length += written;
+    length += size_t(written);
     if (length >= sizeof(b)) return EOVERFLOW;
     return SYSCTL_OUT(req, b, length + 1);
 }

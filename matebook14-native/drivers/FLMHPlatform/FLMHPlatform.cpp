@@ -27,6 +27,7 @@
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
 #include "hwp_math.h"
+#include "smc_telemetry.h"
 
 extern struct sysctl_oid sysctl__debug_flmhpm_smc;
 
@@ -359,8 +360,6 @@ static int sysctlMsrPlInfo SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, buf, len + 1);
 }
 
-// Native ACPI fan RPM (TFN1/TFN2._FST via INTC1048) & Huawei WMI1 (PNP0C14) probe/turbo control.
-// All calls go through Apple's IOACPIPlatformDevice::evaluateObject() and Huawei's own DSDT MEC2 lock.
 static IOACPIPlatformDevice *findAcpiDev(const char *devName, const char *hidMatch)
 {
     const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
@@ -393,6 +392,34 @@ static IOACPIPlatformDevice *findAcpiDev(const char *devName, const char *hidMat
     sym->release();
     it->release();
     return found;
+}
+
+static uint64_t batteryPackageValue(IOACPIPlatformDevice *bat, const char *method)
+{
+    OSObject *result = nullptr;
+    uint64_t value = 0;
+    if (bat->evaluateObject(method, &result) == kIOReturnSuccess) {
+        auto *array = OSDynamicCast(OSArray, result);
+        if (array && array->getCount() == 1) {
+            auto *number = OSDynamicCast(OSNumber, array->getObject(0));
+            if (number) value = number->unsigned64BitValue();
+        }
+    }
+    OSSafeReleaseNULL(result);
+    return value;
+}
+
+// Worker only. Reuse the serialized, read-only SSDT-BTMP method (including
+// presence and torn-read checks). Never take an EC lock or use the SMBus
+// default cached after SMCBatteryManager disables a failed supplement.
+bool flmhReadBattery(uint64_t &dk)
+{
+    auto *bat = findAcpiDev("BAT0", "PNP0C0A");
+    if (!bat) return false;
+    const bool owned = telemetry::batterySmBusOnly(batteryPackageValue(bat, "CBIS"));
+    if (owned) dk = batteryPackageValue(bat, "CBSS");
+    bat->release();
+    return owned;
 }
 
 // Extract first payload byte buffer from direct OSData or Huawei 2-element OSArray({buf/int, buf}).

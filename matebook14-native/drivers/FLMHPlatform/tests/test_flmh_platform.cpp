@@ -1,6 +1,7 @@
 #include "cpu_guard.h"
 #include "sched_policy.h"
 #include <stdio.h>
+#include <string.h>
 #include "hwp_math.h"
 #include "smc_telemetry.h"
 static int fails;
@@ -173,6 +174,29 @@ int main(void) {
             eq("last good age", cache.read(d, t + ms).ageMs, 1);
         }
         cache.reset();
+        eq("SMBus only", batterySmBusOnly(0x810000), true);
+        eq("upstream owns key", batterySmBusOnly(0x10000), false);
+        eq("CBIS failed", batterySmBusOnly(0), false);
+        eq("unknown contract", batterySmBusOnly(0x100810000ULL), false);
+        publishBattery(cache, t, 2330);
+        eq("below battery range", cache.read(BatteryTemp, t).state, Failed);
+        publishBattery(cache, t, 2331);
+        eq("battery min", cache.read(BatteryTemp, t).value, 2331);
+        publishBattery(cache, t + ms, 0);
+        eq("CBSS unavailable", cache.read(BatteryTemp, t + ms).state, Failed);
+        eq("battery last good age", cache.read(BatteryTemp, t + ms).ageMs, 1);
+        publishBattery(cache, t + 2 * ms, 3089);
+        eq("battery recovery", cache.read(BatteryTemp, t + 2 * ms).valid(), true);
+        eq("battery 35.75 C", flmh_smc_battery_sp78(cache.read(BatteryTemp, t + 2 * ms).value), 0x23c0);
+        eq("battery stale", cache.read(BatteryTemp, t + 10003 * ms).state, Stale);
+        publishBattery(cache, t + 10004 * ms, 3731);
+        eq("battery max", cache.read(BatteryTemp, t + 10004 * ms).value, 3731);
+        publishBattery(cache, t + 10005 * ms, 3732);
+        eq("above battery range", cache.read(BatteryTemp, t + 10005 * ms).state, Failed);
+        publishBattery(cache, t + 10006 * ms, 0x100000c11ULL);
+        eq("reject wide AML", cache.read(BatteryTemp, t + 10006 * ms).state, Failed);
+        eq("battery below freezing", flmh_smc_battery_sp78(2731), 0x800d);
+        eq("battery above freezing", flmh_smc_battery_sp78(2732), 13);
         cache.publish(Fan0, t, 0, Failed);
         cache.publish(Fan1, t, 1800, Valid);
         eq("delayed init", cache.read(Fan0, t).ageMs, UINT64_MAX);
@@ -237,6 +261,33 @@ int main(void) {
     eq("rapl long", flmh_smc_rapl_mw(1, 10, 15000000001ULL), 0);
     eq("rapl cap", flmh_smc_rapl_mw(0xffffffffu, 1, 50000000ULL), 250000);
     eq("sp78 clamp", flmh_smc_sp78(200), 32512); eq("sp96", flmh_smc_sp96(1000), 64);
+    eq("sp87 zero", flmh_smc_sp87(0), 0);
+    eq("sp87 no negative zero", flmh_smc_sp87(-3), 0);
+    eq("sp87 first step", flmh_smc_sp87(4), 1);
+    eq("sp87 negative", flmh_smc_sp87(-1250), 0x80a0);
+    eq("sp87 wire", flmh_smc_be16(flmh_smc_sp87(1250)), 0xa000);
+    eq("sp87 RAPL max", flmh_smc_sp87(250000), 32000);
+    eq("sp87 last step", flmh_smc_sp87(255992), 0x7fff);
+    eq("sp87 overflow", flmh_smc_sp87(256000), 0x7fff);
+    eq("sp87 INT32_MAX", flmh_smc_sp87(INT32_MAX), 0x7fff);
+    eq("sp87 INT32_MIN", flmh_smc_sp87(INT32_MIN), 0xffff);
+    eq("flt zero", flmh_smc_flt_mw(0), 0);
+    eq("flt 1mW", flmh_smc_flt_mw(1), 0x3a83126f);
+    eq("flt max", flmh_smc_flt_mw(250000), 0x437a0000);
+    eq("flt saturated", flmh_smc_flt_mw(UINT32_MAX), 0x437a0000);
+    const uint8_t fan[] = {0x00, 0xc0, 0x99, 0x45}, watts[] = {0xd1, 0x22, 0x90, 0x41};
+    uint32_t rpm = flmh_smc_flt_u32(4920), ia = flmh_smc_flt_mw(18017);
+    eq("F0Ac wire", memcmp(&rpm, fan, 4), 0);
+    eq("PCAM wire", memcmp(&ia, watts, 4), 0);
+    for (uint32_t mw = 0; mw <= 250000; ++mw) {
+        const float reference = float(mw) / 1000.0f;
+        uint32_t bits;
+        memcpy(&bits, &reference, sizeof(bits));
+        if (bits != flmh_smc_flt_mw(mw)) {
+            eq("binary32 RAPL sweep", flmh_smc_flt_mw(mw), bits);
+            break;
+        }
+    }
     eq("fpe2", flmh_smc_fpe2(5500), 22000); eq("flt 1W", flmh_smc_flt_mw(1000), 0x3f800000u);
     if (fails) return 1;
     printf("PASS: hwp_math and smc_math boundaries, SMC telemetry\n");

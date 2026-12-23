@@ -3,9 +3,9 @@
 # Same toolchain as NMTrust: Command Line Tools clang + acidanthera MacKernelSDK + the Lilu SDK; no Xcode needed.
 set -euo pipefail
 cd "$(dirname "$0")"
-OUT=${OUT_DIR:?set OUT_DIR under /tmp/matebook14-native-*}
+OUT=${OUT_DIR:?set OUT_DIR under /tmp/matebook14-native-* or /tmp/flmh-native-out}
 OUT=$(python3 -B -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$OUT")
-case "$OUT" in /tmp/matebook14-native-*|/private/tmp/matebook14-native-*|/private/tmp/matebook14-ab-build|/tmp/matebook14-ab-build) ;; *) exit 2;; esac
+case "$OUT" in /private/tmp/flmh-native-out|/tmp/flmh-native-out|/tmp/matebook14-native-*|/private/tmp/matebook14-native-*|/private/tmp/matebook14-ab-build|/tmp/matebook14-ab-build) ;; *) exit 2;; esac
 mkdir -p "$OUT"
 if [[ -n "$(find "$OUT" -type l -print -quit)" ]]; then exit 2; fi
 clang++ -I. -Wall -Werror -std=c++17 tests/test_flmh_platform.cpp -o "$OUT/test"
