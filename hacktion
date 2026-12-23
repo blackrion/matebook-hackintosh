@@ -156,17 +156,23 @@ def _sanitize_bootargs(raw: str) -> dict[str, Any]:
 
 
 def _git_summary(repo: Path) -> dict[str, Any]:
-    if not (repo / ".git").exists():
+    module = repo in (INTELXE_REPO, NATIVE_REPO) and not (repo / ".git").exists()
+    base = ROOT if module else repo
+    if not repo.is_dir() or not (base / ".git").exists():
         return {"present": False}
-    rc_b, branch = _capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo)
-    rc_h, head = _capture(["git", "rev-parse", "--short=12", "HEAD"], cwd=repo)
-    if rc_h != 0:
-        branch = "main (unborn)"
-        head = "clean-room"
-        subj = "initial clean-room working tree"
+    scope = ["--", repo.name] if module else []
+    git = ["git", "--no-optional-locks"]
+    rc_b, branch = _capture([*git, "rev-parse", "--abbrev-ref", "HEAD"], cwd=base)
+    rc_h, log = _capture(
+        [*git, "log", "-1", "--abbrev=12", "--format=%h%x00%s", *scope], cwd=base
+    )
+    if rc_h == 0 and log:
+        head, _, subj = log.partition("\0")
+    elif rc_b == 0:
+        head, subj = "untracked", "no commits for this path"
     else:
-        _, subj = _capture(["git", "log", "-1", "--format=%s"], cwd=repo)
-    _, st = _capture(["git", "status", "--porcelain"], cwd=repo)
+        head, subj = "clean-room", "initial clean-room working tree"
+    _, st = _capture([*git, "status", "--short", *scope], cwd=base)
     dirty_lines = [ln for ln in st.splitlines() if ln.strip()]
     return {
         "present": True,
@@ -386,7 +392,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print("\n--- Active & Reference Repositories ---")
     for key, label in (
         ("monorepo", "matebook-hackintosh (root)"),
-        ("intelxe_mtl", "intelxe-mtl (standalone)"),
+        ("intelxe_mtl", "intelxe-mtl"),
         ("matebook14_native", "matebook14-native"),
         ("snapdragon_ref", "Snapdragon-Hackintosh (ref)"),
     ):
@@ -499,7 +505,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     if scope in ("all", "xe"):
         tasks.append((
             "intelxe-mtl: git diff --check",
-            lambda: _run_step("intelxe-mtl: git diff --check", ["git", "diff", "--check"], INTELXE_REPO),
+            lambda: _run_step("intelxe-mtl: git diff --check", ["git", "diff", "--check", "--", "."], INTELXE_REPO),
         ))
         tasks.append((
             "intelxe-mtl: test_xe_mtl.sh",
