@@ -1,5 +1,7 @@
 #include "cpu_guard.h"
-#include "kbd.h"
+#include "kbd_hid.h"
+#include <atomic>
+#include <thread>
 #include "sched_policy.h"
 #include <stdio.h>
 #include <initializer_list>
@@ -134,7 +136,136 @@ static void testKeyboard() {
     eq("no write loop", c.writes, 5);
 }
 
+// Parse HID short items independently of the driver's report codec.
+static void testHidDescriptor() {
+    const auto &bytes = kbd::hid::descriptor;
+    unsigned page = 0, usage = 0, bits = 0, count = 0, offset = 0;
+    unsigned low = ~0U, high = 0, depth = 0, outputs = 0, apps = 0;
+    for (size_t pos = 0; pos < sizeof(bytes); ) {
+        const unsigned prefix = bytes[pos++];
+        unsigned n = prefix & 3;
+        if (n == 3) n = 4;
+        if (n > sizeof(bytes) - pos) { eq("truncated HID item", 1, 0); return; }
+        unsigned v = 0;
+        for (unsigned i = 0; i < n; ++i) v |= unsigned(bytes[pos++]) << (8 * i);
+        switch (prefix & 0xfc) {
+            case 0x04: page = v; break;
+            case 0x08: usage = v; break;
+            case 0x14: low = v; break;
+            case 0x24: high = v; break;
+            case 0x74: bits = v; break;
+            case 0x94: count = v; break;
+            case 0xa0:
+                eq("top level", depth++, 0);
+                eq("application", v, 1);
+                eq("application page", page, 0xff00);
+                eq("keyboard backlight", usage, 15);
+                ++apps;
+                usage = 0;
+                break;
+            case 0x90:
+                eq("inside application", depth, 1);
+                eq("output page", page, 0xff70);
+                eq("Level then LevelFadeSpeed", usage, outputs + 1);
+                eq("data variable absolute", v, 2);
+                eq("one field", count, 1);
+                eq("16-bit field", bits, 16);
+                eq("aligned bit offset", offset, 16 * outputs);
+                eq("unsigned", low, 0);
+                eq("range", high, outputs ? 65535 : 4095);
+                offset += bits * count;
+                ++outputs;
+                usage = 0;
+                break;
+            case 0xc0:
+                eq("collection closed", depth--, 1);
+                eq("descriptor end", pos, sizeof(bytes));
+                break;
+            default: eq("unexpected item (including report ID or feature)", prefix, 0xff); break;
+        }
+    }
+    eq("one collection", apps, 1);
+    eq("balanced descriptor", depth, 0);
+    eq("two outputs", outputs, 2);
+    eq("exact report length", offset, kbd::hid::size * 8);
+}
+
+static void testHidReports() {
+    using namespace kbd;
+    Controller c {};
+    uint8_t bytes[4] = {0xff, 0x0f, 0x34, 0x12};
+    uint16_t level = 0, fade = 0;
+    eq("wrong type", hid::valid(false, 0, 4), false);
+    for (unsigned id = 1; id <= 255; ++id) eq("numbered report", hid::valid(true, id, 4), false);
+    eq("upper option flags", hid::valid(true, 0xff00, 4), true);
+    eq("null set", hid::decode(nullptr, 4, level, fade), false);
+    eq("null get", hid::encode(Mailbox::Ready, 0, nullptr, 4), false);
+    eq("unprobed get", hid::encode(c.inbox.load(), 0, bytes, 4), false);
+    for (size_t n = 0; n <= 8; ++n) {
+        if (n == 4) continue;
+        eq("report length", hid::valid(true, 0, n), false);
+        eq("set length", hid::decode(bytes, n, level, fade), false);
+        eq("get length", hid::encode(Mailbox::Ready, 0, bytes, n), false);
+    }
+    eq("max report", hid::decode(bytes, 4, level, fade), true);
+    eq("LE level", level, 4095);
+    eq("LE fade", fade, 0x1234);
+    bytes[1] = 16;
+    eq("overrange", hid::decode(bytes, 4, level, fade), false);
+    for (unsigned i = 0; i <= 4095; ++i) {
+        eq("get", hid::encode(Mailbox::Ready | i, 65535, bytes, 4), true);
+        eq("set", hid::decode(bytes, 4, level, fade), true);
+        eq("round trip", level, i);
+        eq("max fade", fade, 65535);
+    }
+    int hw = 0;
+    auto poll = [&] {
+        c.poll(false, [&](bool write, int value) -> Reply {
+            if (write) hw = value;
+            return {OK, 0, hw};
+        }, [] { return 1ULL; });
+    };
+    poll();
+    const uint8_t lksb[] = {0x80, 0};
+    std::atomic<unsigned> accepted{0}, merges{0};
+    auto writer = [&](bool hidInput) {
+        for (int i = 0; i < 2000; ++i) {
+            uint16_t v, speed;
+            bool merged = false;
+            const bool ok = hidInput ? hid::decode(bytes, 4, v, speed) : decode(lksb, 2, v);
+            if (ok && c.inbox.request(v, merged, c.inbox.load())) {
+                ++accepted;
+                if (merged) ++merges;
+            }
+        }
+    };
+    std::thread a(writer, true), b(writer, false);
+    a.join();
+    b.join();
+    eq("all requests accepted", accepted.load(), 4000);
+    eq("single pending request", merges.load(), 3999);
+    eq("no inline EC write", c.writes, 0);
+    bool merged = false;
+    eq("final HID target", c.inbox.request(level, merged, c.inbox.load()), true);
+    poll();
+    eq("one SLIV", c.writes, 1);
+    eq("latest HID wins", hw, 4);
+    eq("queue off", c.inbox.request(0, merged, c.inbox.load()), true);
+    const auto stale = c.inbox.load();
+    c.suspend();
+    eq("sleep get", hid::encode(c.inbox.load(), 0, bytes, 4), false);
+    eq("sleep set", c.inbox.request(level, merged, c.inbox.load()), false);
+    hw = 2;
+    poll();
+    eq("old epoch", c.inbox.request(level, merged, stale), false);
+    eq("wake without replay", c.writes, 1);
+    eq("wake get", hid::encode(c.inbox.load(), 0, bytes, 4), true);
+    eq("wake GLIV level", bytes[0] | (bytes[1] << 8), 2048);
+}
+
 int main(void) {
+    testHidDescriptor();
+    testHidReports();
     testKeyboard();
     eq("idle stock", flmh_idle_valid(0x60,0x40,0x10,0,0,1),1);
     eq("idle unknown", flmh_idle_valid(0x60,0x40,0x11,0,0,1),0);
@@ -427,6 +558,6 @@ int main(void) {
     }
     eq("fpe2", flmh_smc_fpe2(5500), 22000); eq("flt 1W", flmh_smc_flt_mw(1000), 0x3f800000u);
     if (fails) return 1;
-    printf("PASS: hwp_math and smc_math boundaries, SMC telemetry, LKSB/WMAA\n");
+    printf("PASS: hwp_math and smc_math boundaries, SMC telemetry, LKSB/WMAA, HID descriptor/reports/concurrency/PM\n");
     return 0;
 }

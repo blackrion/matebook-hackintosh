@@ -1,7 +1,9 @@
 #include "cpu_guard.h"
 #include "FLMHSmcSensors.hpp"
 #include "smc_telemetry.h"
-#include "kbd.h"
+#include "kbd_hid.h"
+#include <IOHIDDevice.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
@@ -37,17 +39,6 @@ static volatile uint64_t gReadSeq = 0;
 
 static thread_call_t gPollCall = nullptr;
 
-static void drainPollCall(thread_call_t call) {
-    if (!call) return;
-    // Always run at least two cancel_wait passes: the first joins any running
-    // pollSensors(), and subsequent passes clear any delayed reschedule that
-    // pollSensors() queued right before observing the state transition.
-    (void)thread_call_cancel_wait(call);
-    for (int i = 0; i < 8; ++i) {
-        if (!thread_call_cancel_wait(call))
-            break;
-    }
-}
 static IOMemoryMap *gMchMap = nullptr;
 static EnergyBaseline gPkg, gIa, gGt;
 static uint64_t gMchbar = 0;
@@ -144,6 +135,87 @@ static void kickKeyboard() {
         thread_call_enter(__atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE));
 }
 
+static bool requestKeyboard(uint16_t value, uint64_t ticket) {
+    bool merged = false;
+    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping ||
+        !gKbd.inbox.request(value, merged, ticket)) return false;
+    if (merged) __atomic_fetch_add(&gMerged, 1, __ATOMIC_RELAXED);
+    kickKeyboard();
+    return true;
+}
+
+static uint32_t gHidAttached, gHidSets, gHidGets, gHidBad, gHidLast;
+
+class FLMHKeyboardHID final : public IOHIDDevice {
+    OSDeclareDefaultStructors(FLMHKeyboardHID)
+    static IOReturn badReport() {
+        __atomic_fetch_add(&gHidBad, 1, __ATOMIC_RELAXED);
+        return kIOReturnBadArgument;
+    }
+public:
+    OSString *newProductString() const override { return OSString::withCString("FLMH Keyboard Backlight"); }
+    OSString *newTransportString() const override { return OSString::withCString("ACPI"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x05ac, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0xff00, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(15, 32); }
+    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
+        if (!out) return kIOReturnBadArgument;
+        *out = IOBufferMemoryDescriptor::withBytes(kbd::hid::descriptor, sizeof(kbd::hid::descriptor), kIODirectionNone);
+        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    using IOHIDDevice::setReport;
+    using IOHIDDevice::getReport;
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        const auto ticket = gKbd.inbox.load();
+        uint8_t bytes[kbd::hid::size];
+        uint16_t level, fade;
+        if (!report || !kbd::hid::valid(type == kIOHIDReportTypeOutput, options, report->getLength()) ||
+            report->readBytes(0, bytes, sizeof(bytes)) != sizeof(bytes) ||
+            !kbd::hid::decode(bytes, sizeof(bytes), level, fade)) return badReport();
+        if (isInactive() || !requestKeyboard(level, ticket)) return kIOReturnNotReady;
+        // The EC has discrete steps. Keep fade as metadata, never schedule a ramp.
+        __atomic_store_n(&gHidLast, (uint32_t(fade) << 16) | level, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gHidSets, 1, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (!report || !kbd::hid::valid(type == kIOHIDReportTypeOutput, options, report->getLength()))
+            return badReport();
+        uint8_t bytes[kbd::hid::size];
+        const auto ticket = gKbd.inbox.load();
+        const uint16_t fade = __atomic_load_n(&gHidLast, __ATOMIC_ACQUIRE) >> 16;
+        if (isInactive() || __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping ||
+            !kbd::hid::encode(ticket, fade, bytes, sizeof(bytes))) return kIOReturnNotReady;
+        if (report->writeBytes(0, bytes, sizeof(bytes)) != sizeof(bytes)) return badReport();
+        __atomic_fetch_add(&gHidGets, 1, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+    void stop(IOService *provider) override {
+        __atomic_store_n(&gHidAttached, 0, __ATOMIC_RELEASE);
+        IOHIDDevice::stop(provider);
+    }
+};
+OSDefineMetaClassAndStructors(FLMHKeyboardHID, IOHIDDevice)
+
+// Owned by the serial worker until stop joins it. IOHIDDevice::start
+// registers the service. IOKit owns stop/detach after successful start.
+static FLMHKeyboardHID *gKeyboardHID;
+static void setupKeyboardHID() {
+    if (gKeyboardHID || __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping) return;
+    auto *device = new FLMHKeyboardHID;
+    if (!device) return;
+    if (device->init() && device->setProperty("Built-In", kOSBooleanTrue) &&
+        device->setProperty("KeyboardUniqueID", 1ULL, 64) && device->attach(gSelf)) {
+        if (device->start(gSelf)) {
+            gKeyboardHID = device;
+            __atomic_store_n(&gHidAttached, 1, __ATOMIC_RELEASE);
+            return;
+        }
+        device->detach(gSelf);
+    }
+    device->release();
+}
+
 static bool pollPower(uint32_t msr, EnergyBaseline &base, Domain d, uint64_t now, uint32_t shift) {
     bool ok = false;
     const uint32_t counter = readMsr(msr, &ok);
@@ -197,14 +269,16 @@ static uint64_t sampleSensors(bool refresh) {
     return seen;
 }
 
-static void pollSensors(thread_call_param_t, thread_call_param_t) {
-    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) return;
+static void pollSensorsOnce() {
     const uint64_t now = smcNowNs();
     const bool due = gFollowup.due(now);
     const bool refresh = due && (!gLastFanNs || now - gLastFanNs >= 2000000000ULL);
     gKbd.poll(refresh, flmhKeyboard, smcNowNs);
     publishKeyboard();
-    if (gKbd.available) setupKeyboardPlugin();
+    if (gKbd.available) {
+        setupKeyboardPlugin();
+        setupKeyboardHID();
+    }
     if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) return;
     // Early LKSB kicks must not consume the pending RAPL baseline retry.
     const uint64_t seen = due ? sampleSensors(refresh) : 0;
@@ -227,6 +301,38 @@ static void pollSensors(thread_call_param_t, thread_call_param_t) {
     // A concurrent immediate kick could have been superseded by the
     // delayed rearm above, or arrived during the transition to idle.
     if (gKbd.inbox.load() & kbd::Mailbox::Dirty) kickKeyboard();
+}
+
+// ONCE serializes callbacks. Pair admission and completion under the existing
+// snapshot lock, never holding it over HID registration, ACPI or SMC calls.
+// Tahoe exports thread_call_cancel_wait only via the private KPI.
+static bool gPollRunning;
+static void pollSensors(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(gSnapshotLock);
+    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) {
+        IOLockUnlock(gSnapshotLock);
+        return;
+    }
+    gPollRunning = true;
+    IOLockUnlock(gSnapshotLock);
+    pollSensorsOnce();
+    IOLockLock(gSnapshotLock);
+    gPollRunning = false;
+    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping)
+        IOLockWakeup(gSnapshotLock, &gPollRunning, false);
+    IOLockUnlock(gSnapshotLock);
+}
+
+// PM closes admission before draining. A dequeued callback that has not yet
+// entered the gate cannot touch the controller until a new wake arms it.
+static void drainPollCall(thread_call_t call) {
+    if (!call) return;
+    thread_call_cancel(call);
+    IOLockLock(gSnapshotLock);
+    while (gPollRunning)
+        IOLockSleep(gSnapshotLock, &gPollRunning, THREAD_UNINT);
+    IOLockUnlock(gSnapshotLock);
+    thread_call_cancel(call); // discard any delayed rearm from the joined worker
 }
 
 enum class Format { Temp, Battery, Sp87, Sp96, Watts, Rpm, FanCount, Left, Right };
@@ -304,13 +410,7 @@ public:
     SMC_RESULT update(const SMC_DATA *src) override {
         uint16_t value;
         if (!kbd::decode(src, size, value)) return SmcBadParameter;
-        const auto ticket = gKbd.inbox.load();
-        bool merged = false;
-        if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping ||
-            !gKbd.inbox.request(value, merged, ticket)) return SmcDeviceAccessError;
-        if (merged) __atomic_fetch_add(&gMerged, 1, __ATOMIC_RELAXED);
-        kickKeyboard();
-        return SmcSuccess;
+        return requestKeyboard(value, gKbd.inbox.load()) ? SmcSuccess : SmcDeviceAccessError;
     }
 };
 static void setupKeyboardPlugin() {
@@ -340,17 +440,23 @@ static int sysctlKeyboard SYSCTL_HANDLER_ARGS {
     const auto word = gKbd.inbox.load();
     const auto now = smcNowNs();
     const long long age = snap.stamp && now >= snap.stamp ? static_cast<long long>((now - snap.stamp) / 1000000ULL) : -1LL;
-    char buf[512];
+    char buf[768];
     const int n = snprintf(buf, sizeof(buf),
         "submitted=%d requested12=%d pending_seq=%u applied_seq=%u hw_level=%d hw_percent=%d "
         "last_status=%d last_error=%d read_count=%u write_count=%u coalesced_count=%llu "
-        "readback_mismatch=%u age_ms=%lld sleeping=%d",
+        "readback_mismatch=%u age_ms=%lld sleeping=%d "
+        "hid_attached=%u hid_set_count=%u hid_get_count=%u hid_last_level=%u hid_bad_report=%u",
         __atomic_load_n(&gKbdSubmitted, __ATOMIC_ACQUIRE),
         word & kbd::Mailbox::Ready ? int(kbd::Mailbox::value(word)) : -1,
         kbd::Mailbox::seq(word), snap.applied, snap.hw, kbd::percent(snap.hw),
         snap.status, int(snap.error), snap.reads, snap.writes,
         (unsigned long long)__atomic_load_n(&gMerged, __ATOMIC_RELAXED), snap.mismatches, age,
-        __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) == kPollSleeping);
+        __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) == kPollSleeping,
+        __atomic_load_n(&gHidAttached, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gHidSets, __ATOMIC_RELAXED),
+        __atomic_load_n(&gHidGets, __ATOMIC_RELAXED),
+        __atomic_load_n(&gHidLast, __ATOMIC_ACQUIRE) & 4095U,
+        __atomic_load_n(&gHidBad, __ATOMIC_RELAXED));
     if (n < 0 || size_t(n) >= sizeof(buf)) return EOVERFLOW;
     return SYSCTL_OUT(req, buf, size_t(n) + 1);
 }
@@ -462,6 +568,11 @@ void FLMHSmcSensors::stop(IOService *provider) {
     __atomic_store_n(&gPollState, kPollStopped, __ATOMIC_RELEASE);
     thread_call_t call = __atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE);
     drainPollCall(call);
+    if (gKeyboardHID) {
+        if (!gKeyboardHID->isInactive()) gKeyboardHID->terminate();
+        gKeyboardHID->release();
+        gKeyboardHID = nullptr;
+    }
     gKbd.suspend();
     publishKeyboard();
     gCache.reset();

@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 OUT=${OUT_DIR:?set OUT_DIR under /tmp/matebook14-native-* or /tmp/flmh-native-out}
 OUT=$(python3 -B -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$OUT")
-case "$OUT" in /private/tmp/flmh-native-out|/tmp/flmh-native-out|/tmp/matebook14-native-*|/private/tmp/matebook14-native-*|/private/tmp/matebook14-ab-build|/tmp/matebook14-ab-build) ;; *) exit 2;; esac
+case "$OUT" in /private/tmp/flmh-hid-kbd-out|/tmp/flmh-hid-kbd-out|/private/tmp/flmh-native-out|/tmp/flmh-native-out|/tmp/matebook14-native-*|/private/tmp/matebook14-native-*|/private/tmp/matebook14-ab-build|/tmp/matebook14-ab-build) ;; *) exit 2;; esac
 mkdir -p "$OUT"
 if [[ -n "$(find "$OUT" -type l -print -quit)" ]]; then exit 2; fi
 clang++ -I. -Wall -Werror -std=c++17 tests/test_flmh_platform.cpp -o "$OUT/test"
@@ -21,7 +21,10 @@ FLAGS=(-arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -mkernel -mno-sse -mn
        -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DPRODUCT_NAME=FLMHPlatform -DMODULE_VERSION=1.0.0
        -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -O2 -Wall -Wno-unused-parameter -g0)
 xcrun clang++ "${FLAGS[@]}" -c FLMHPlatform.cpp -o "$OUT/hybridpm.o" 2>> "$OUT/build.err" || { cat "$OUT/build.err"; exit 1; }
-xcrun clang++ "${FLAGS[@]}" -c FLMHSmcSensors.cpp -o "$OUT/smc.o" 2>> "$OUT/build.err" || { cat "$OUT/build.err"; exit 1; }
+# MacKernelSDK still declares Tahoe IOHIDDevice vtable slots 16/17 as reserved.
+HID="$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Headers/IOKit/hid"
+grep -q 'ReservedUsed(IOHIDDevice, 17)' "$HID/IOHIDDevice.h" || { echo 'STOP: need Tahoe Kernel.framework HID headers' >&2; exit 1; }
+xcrun clang++ "${FLAGS[@]}" -isystem "$HID" -c FLMHSmcSensors.cpp -o "$OUT/smc.o" 2>> "$OUT/build.err" || { cat "$OUT/build.err"; exit 1; }
 xcrun clang++ "${FLAGS[@]}" -Wno-sign-conversion -Wno-shadow -c "$SDK/Library/plugin_start.cpp" -o "$OUT/plugin_start.o" 2>> "$OUT/build.err" || { cat "$OUT/build.err"; exit 1; }
 xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xlinker -kext -L"$MKSDK/Library/x86_64" -lkmodc++ -lkmod -lcc_kext \
   "$OUT/hybridpm.o" "$OUT/smc.o" "$OUT/plugin_start.o" -o "$OUT/FLMHPlatform.kext/Contents/MacOS/FLMHPlatform" 2> "$OUT/link.err" || { cat "$OUT/link.err"; exit 1; }
