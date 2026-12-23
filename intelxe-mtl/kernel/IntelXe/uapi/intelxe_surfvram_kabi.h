@@ -26,6 +26,7 @@
 #define INTELXE_SV_KABI_VERSION 1u
 
 #define NMX_SV_CREATE   (1u << 0)   /* nmxSurfVram: make the VRAM backing if the surface has none */
+#define NMX_SV_FAMILY_BUSY (1u << 31) /* output only on DIRTY BUSY: family trylock failed */
 #define NMX_SV_TRYLOCK  (1u << 1)   /* nmxSurfDirty: give up instead of waiting for the family lock */
 #define NMX_SV_DEMOTE_OK (1u << 2)  /* nmxSurfDirty: the caller copies out itself when told NMX_SV_DEMOTED (rb7f) */
 

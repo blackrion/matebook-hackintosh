@@ -1263,6 +1263,47 @@ static bool syncFileSignaled(const XeSyncFile *sf) {
 static void schedKick();
 
 // What a wait is for, for the fallback's statistics (IntelXeStats::missedBy).
+#include <sys/sysctl.h>
+#define XE_SEGMENT_SYSCTL
+#include "xe_segments.hpp"
+
+namespace XeSegments {
+enum Stage { Drain, Alloc, Prepare, Dma, Map, Submit, Bcs, Unmap, Issue, Ack, Cleanup, Release, Total, Error, Stages };
+struct Copy { Histogram stage[Stages]; };
+static Copy copies[4];
+static uint64_t familyBusy, otherBusy;
+static Copy &copy(bool tile, XeBo *bo) { return copies[group(tile, bo->scanout || bo->pins)]; }
+struct Wait { Histogram result[4], sleep, reacquire, timeout, interrupted; };
+static Wait waits[3];
+static Histogram jobEndToWake, syncCall;
+}
+int xeCopySegments SYSCTL_HANDLER_ARGS {
+	using namespace XeSegments;
+	Output out{req, 0}; out.header();
+	const char *groups[] = {"linear.normal", "linear.scanout", "tile4.normal", "tile4.scanout"};
+	const char *names[] = {"drain","alloc","prepare","dma_map","vmMap","submit","bcs_wait","unmap","tlb_issue","tlb_ack","cleanup","release","total","error"};
+	for (unsigned i = 0; i < 4; ++i) for (unsigned j = 0; j < Stages; ++j)
+		out.row(groups[i], names[j], copies[i].stage[j]);
+	char buf[128];
+	snprintf(buf, sizeof buf, "dirty_family_trylock_busy=%llu dirty_other_busy=%llu\n", read(familyBusy), read(otherBusy));
+	out.write(buf); return out.finish();
+}
+int xeWaitSegments SYSCTL_HANDLER_ARGS {
+	using namespace XeSegments;
+	Output out{req, 0}; out.header();
+	const char *names[] = {"sync", "kernel", "surface"};
+	const char *results[] = {"immediate", "wake", "timeout_race", "fallback"};
+	for (unsigned i = 0; i < 3; ++i) {
+		auto &w = waits[i];
+		for (unsigned j = 0; j < 4; ++j) out.row(names[i], results[j], w.result[j]);
+		out.row(names[i], "sleep", w.sleep); out.row(names[i], "client_reacquire", w.reacquire);
+		out.row(names[i], "timeout", w.timeout); out.row(names[i], "interrupted", w.interrupted);
+	}
+	out.row("sync", "call", syncCall);
+	out.row("jobtime", "end_to_wake_estimate", jobEndToWake);
+	return out.finish();
+}
+
 enum WaitKind : uint8_t {
 	kWaitSync,       // SYNCOBJ_WAIT / TIMELINE_WAIT
 	kWaitClear,      // a CPU map waiting for the BO's VRAM clear
@@ -1287,13 +1328,25 @@ enum WaitKind : uint8_t {
 // every 5 us for ~0.5 ms, then every 1 ms.
 static void tlbStallCheck(uint64_t deadline = 0);
 template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs, WaitKind kind, F done) {
+	auto *stats = !gXePlat->isDgfx && (kind == kWaitSync || kind == kWaitKernel || kind == kWaitSurface)
+		? &XeSegments::waits[kind == kWaitSync ? 0 : kind == kWaitKernel ? 1 : 2] : nullptr;
+	const uint64_t start = stats ? nowNs() : 0;
+	bool polled = false;
 	for (uint32_t i = 0;; i++) {
 		const uint32_t gen = gWakeGen;
 		__asm__ volatile("" : : : "memory");
-		if (done()) return 0;
-		if (c && c->dying) return EINTR;
+		if (done()) {
+			if (stats) stats->result[XeSegments::completion(i != 0, polled, false)].elapsed(start, nowNs());
+			return 0;
+		}
+		if (c && c->dying) { if (stats) stats->interrupted.elapsed(start, nowNs()); return EINTR; }
 		const uint64_t now = nowNs();
-		if (timeoutAbs <= 0 || (uint64_t)timeoutAbs <= now) return ETIME;
+		if (timeoutAbs <= 0 || (uint64_t)timeoutAbs <= now) {
+			if (stats) stats->timeout.elapsed(start, now);
+			return ETIME;
+		}
+		uint64_t sleepAt = 0;
+		polled = false;
 		if (c) IOLockUnlock(c->lock);
 		int r = THREAD_AWAKENED;
 		if (gDev->irqOn) {
@@ -1301,7 +1354,10 @@ template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs,
 			if ((uint64_t)timeoutAbs < until) until = (uint64_t)timeoutAbs;
 			nanoseconds_to_absolutetime(until, &abs);
 			IOLockLock(gWaitLock);
-			if (gWakeGen == gen) r = IOLockSleepDeadline(gWaitLock, const_cast<uint32_t *>(&gWakeGen), abs, THREAD_ABORTSAFE);
+			if (gWakeGen == gen) {
+				if (stats) sleepAt = nowNs();
+				r = IOLockSleepDeadline(gWaitLock, const_cast<uint32_t *>(&gWakeGen), abs, THREAD_ABORTSAFE);
+			}
 			IOLockUnlock(gWaitLock);
 		} else if (i < 100) {
 			IODelay(5);
@@ -1310,13 +1366,24 @@ template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs,
 			uint64_t abs;
 			nanoseconds_to_absolutetime(now + 1000000ull, &abs);
 			IOLockLock(gWaitLock);
-			if (gWakeGen == gen) r = IOLockSleepDeadline(gWaitLock, const_cast<uint32_t *>(&gWakeGen), abs, THREAD_ABORTSAFE);
+			if (gWakeGen == gen) {
+				if (stats) sleepAt = nowNs();
+				r = IOLockSleepDeadline(gWaitLock, const_cast<uint32_t *>(&gWakeGen), abs, THREAD_ABORTSAFE);
+			}
 			IOLockUnlock(gWaitLock);
 		}
+		const uint64_t awake = stats ? nowNs() : 0;
 		if (c) IOLockLock(c->lock);
-		if (r == THREAD_INTERRUPTED) return EINTR;
-		if (c && c->dying) return EINTR;
+		if (stats) {
+			if (c) stats->reacquire.elapsed(awake, nowNs());
+			if (sleepAt) stats->sleep.elapsed(sleepAt, awake);
+		}
+		if (r == THREAD_INTERRUPTED || (c && c->dying)) {
+			if (stats) stats->interrupted.elapsed(start, nowNs());
+			return EINTR;
+		}
 		if (r == THREAD_TIMED_OUT || !gDev->irqOn) {
+			polled = true;
 			// on its way: a wakeup that came as the deadline fired (the sleep then reports a timeout), or an interrupt
 			// pending in the hardware or being handled
 			const bool inflight = gDev->irqOn && (gWakeGen != gen || gDev->irqActive || gDev->irqPending());
@@ -1327,6 +1394,7 @@ template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs,
 			if (gDev->irqOn) {
 				gStats.fallbackWakes++;
 				if (done()) {
+					if (stats) stats->result[XeSegments::completion(true, true, inflight)].elapsed(start, nowNs());
 					if (inflight) gStats.raced++;
 					else if (gStats.g2h[0] + gStats.g2h[1] != g2h) gStats.g2hFound++;
 					else {
@@ -4093,6 +4161,8 @@ static void jtCollect(XeQueue *q) {
 	// exec ioctl -> GuC told, -> ring start, invalidation, batch, end flush, -> interrupt handled, -> waiter awake
 	const uint32_t v[7] = { s.subTs - s.execTs, a - s.subTs, b - a, c - b, d - c, irq - d, wake - irq };
 	for (uint32_t i = 0; i < 7; i++) if (v[i] > 0x7fffffff) { gJtSkipped++; return; }   // out of order: not this job's
+	// Aggregate only the ordered jobtime window. No per-wait attribution of the shared IRQ sample.
+	if (!gXePlat->isDgfx) XeSegments::jobEndToWake.add(jtTicksToNs(wake - d) / 1000);
 	gJtN++;
 	for (uint32_t i = 0; i < 7; i++) { gJtSum[i] += v[i]; if (v[i] > gJtMax[i]) gJtMax[i] = v[i]; }
 }
@@ -10956,6 +11026,8 @@ static struct {
 	XeQueue *q;
 	UmaIssue issue;
 	BindCtx ctx; // stable defer owner even when retirement spans calls
+	XeSegments::Copy *lat; // static storage, follows late retirement under gMoveLock
+	uint64_t ackStart;
 } gUmaPending;
 
 using UmaLife = XeBcs::Life;
@@ -10977,16 +11049,22 @@ static bool umaRetire(int64_t deadline = 0) { // gMoveLock. Keep deferred PTs ow
 		return f.slot == ~0u || (p.q && !p.q->banned && hwDone(f));
 	};
 	if (!reset && (p.unconfirmed || !complete() || gResetting)) return false;
+	auto *lat = p.lat;
 	if (p.mapped) {
+		const auto unmapAt = nowNs();
 		BindCtx &ctx = p.ctx;
 		const int a = vmUnmap(p.vm, kSurfVa, p.linear->size, &ctx);
 		const int b = vmUnmap(p.vm, kSurfTiledVa, p.backing->size, &ctx);
+		if (lat) lat->stage[XeSegments::Unmap].elapsed(unmapAt, nowNs());
 		p.mapped = false;
 		if (!reset) {
 			if (a || b) { p.unconfirmed = true; return false; }
 			gDev->deviceWmb();
 			OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&p.vm->ptGen));
+			const auto issueAt = nowNs();
 			p.tlb = tlbInvalidateIssue(false, &p.issue, deadline ? deadline : (int64_t)(nowNs() + 25000000ull));
+			p.ackStart = nowNs();
+			if (lat) lat->stage[XeSegments::Issue].elapsed(issueAt, p.ackStart);
 		}
 	}
 	auto ack = [&] { return XeBcs::acknowledged(p.tlb, gUmaAck[0], p.issue.media, gUmaAck[1]); };
@@ -10995,6 +11073,8 @@ static bool umaRetire(int64_t deadline = 0) { // gMoveLock. Keep deferred PTs ow
 		waitUntil(nullptr, deadline < limit ? deadline : limit, kWaitKernel, [&] { return ack() || gResetting || gSuspended; });
 	}
 	if (!XeBcs::retire(p.reset, gResetOkGen, complete(), ack(), p.unconfirmed)) return false;
+	const auto cleanupAt = nowNs();
+	if (lat && !reset && p.ackStart) lat->stage[XeSegments::Ack].elapsed(p.ackStart, cleanupAt);
 	gUmaTarget = 0;
 	gUmaLate = false;
 	deferSeal(&p.ctx, reset ? gDev->tlbDone : p.tlb);
@@ -11010,6 +11090,7 @@ static bool umaRetire(int64_t deadline = 0) { // gMoveLock. Keep deferred PTs ow
 	}
 	boPut(p.backing);
 	p = {};
+	if (lat) lat->stage[XeSegments::Cleanup].elapsed(cleanupAt, nowNs());
 	return true;
 }
 
@@ -11044,6 +11125,8 @@ static int umaBlit(XeVm *vm, XeQueue *q, uint32_t *reservation, XeBo *bo, XeBo *
 		IOLockUnlock(gSVLock);
 		if (!gUmaPending.entry) return ENOENT;
 	}
+	auto *lat = reservation ? &XeSegments::copy(layout.modifier != 0, bo) : nullptr;
+	gUmaPending.lat = lat;
 	gUmaPending.vm = vm;
 	gUmaPending.q = q;
 	if (reservation) {
@@ -11053,11 +11136,15 @@ static int umaBlit(XeVm *vm, XeQueue *q, uint32_t *reservation, XeBo *bo, XeBo *
 	BindCtx &ctx = gUmaPending.ctx;
 	ctx.clear = {0, ~0u, 0, 0};
 	// MTL PAT 3 is coherent WB on both sides, including the IOSurface pages.
+	const auto mapAt = nowNs();
 	int err = vmMap(vm, linear, 0, linear->size, kSurfVa, 3, 0, &ctx, true);
 	if (!err) err = vmMap(vm, bo, 0, bo->size, kSurfTiledVa, 3, 0, &ctx, true);
 	gDev->deviceWmb();
 	OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&vm->ptGen));
 	XeFence last = {0, ~0u, 0, 0};
+	const auto submitAt = nowNs();
+	const bool submitting = !err;
+	if (lat) lat->stage[XeSegments::Map].elapsed(mapAt, submitAt);
 	// Linear KABI v1 carries only a byte count. Copy full pages as 4 KiB rows,
 	// splitting at the 14-bit surface height. Tile4 uses the actual pixel extent.
 	for (uint64_t off = 0; !err && off < linear->size;) {
@@ -11073,12 +11160,15 @@ static int umaBlit(XeVm *vm, XeQueue *q, uint32_t *reservation, XeBo *bo, XeBo *
 		if (layout.cpp) break;
 		off += (uint64_t)l.height << 12;
 	}
+	if (lat && submitting) lat->stage[XeSegments::Submit].elapsed(submitAt, nowNs());
 	if (last.slot != ~0u) surfDma(gUmaPending.sid, &last, toSys, err != 0);
+	const auto waitAt = nowNs();
 	if (last.slot != ~0u && waitUntil(nullptr, deadline, kWaitKernel,
 		[&] { return fenceSignaled(last) || bcsFailed(last) || gResetting || gSuspended; })) {
 		gSVSt.copyTimeouts++;
 		err = ETIMEDOUT;
 	}
+	if (lat && last.slot != ~0u) lat->stage[XeSegments::Bcs].elapsed(waitAt, nowNs());
 	boGet(bo);
 	boGet(linear);
 	gUmaPending.backing = bo;
@@ -11102,21 +11192,34 @@ static int umaSurfaceCopy(uint32_t *reservation, XeBo *bo, IOMemoryDescriptor *m
 		len = ((uint64_t)l.linPitch * l.height + 4095) & ~4095ull;
 	} else if (len > bo->size) return EINVAL;
 	if (len % 4096 || len > md->getLength()) return EINVAL;
+	auto &lat = XeSegments::copy(l.modifier != 0, bo);
+	const auto allocAt = nowNs();
 	auto *pages = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
+	lat.stage[XeSegments::Alloc].elapsed(allocAt, nowNs());
 	if (!pages) return ENOMEM;
 	pages->refs = 1;
 	pages->size = len;
 	int err = ENOMEM;
-	if (md->prepare(kIODirectionNone) == kIOReturnSuccess) {
+	const auto prepareAt = nowNs();
+	const bool prepared = md->prepare(kIODirectionNone) == kIOReturnSuccess;
+	lat.stage[XeSegments::Prepare].elapsed(prepareAt, nowNs());
+	if (prepared) {
 		md->retain();
 		pages->user = md;
-		if (pages->dma.map(md)) {
-			if (!IOLockTryLock(gMoveLock)) { boPut(pages); return EBUSY; }
-			err = !gUmaCopyOk || gSuspended || gResetting || gWedged ? ENXIO : umaBlit(gMigVm, gMigQ, reservation, bo, pages, l, toSys, deadline);
-			IOLockUnlock(gMoveLock);
+		const auto dmaAt = nowNs();
+		const bool mapped = pages->dma.map(md);
+		lat.stage[XeSegments::Dma].elapsed(dmaAt, nowNs());
+		if (mapped) {
+			if (!IOLockTryLock(gMoveLock)) err = EBUSY;
+			else {
+				err = !gUmaCopyOk || gSuspended || gResetting || gWedged ? ENXIO : umaBlit(gMigVm, gMigQ, reservation, bo, pages, l, toSys, deadline);
+				IOLockUnlock(gMoveLock);
+			}
 		}
 	}
+	const auto releaseAt = nowNs();
 	boPut(pages);
+	lat.stage[XeSegments::Release].elapsed(releaseAt, nowNs());
 	return err;
 }
 
@@ -11354,7 +11457,16 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 	SurfFence f[kSurfFences];
 	uint32_t reservation = uma ? sid : 0;
 	const int count = sid ? surfCollect(sid, toSys ? kUsageWrite : kUsageRead, f, uma ? bo : nullptr) : 0;
-	if (count < 0) return EBUSY;
+	if (count < 0) {
+		if (uma) {
+			auto &lat = XeSegments::copy(tiled, bo);
+			const auto end = nowNs();
+			lat.stage[XeSegments::Drain].elapsed(t0, end);
+			lat.stage[XeSegments::Total].elapsed(t0, end);
+			lat.stage[XeSegments::Error].elapsed(t0, end);
+		}
+		return EBUSY;
+	}
 	const uint32_t nf = (uint32_t)count;
 	int err = waitUntil(nullptr, deadline, kWaitSurface, [&] {
 		if (uma && sid) {
@@ -11369,10 +11481,14 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 	});
 	if (err == ETIME) { gSVSt.copyTimeouts++; err = ETIMEDOUT; }
 	if (uma) {
+		auto &lat = XeSegments::copy(tiled, bo);
+		lat.stage[XeSegments::Drain].elapsed(t0, nowNs());
 		if (!err) err = layout && !compSrc ? umaSurfaceCopy(&reservation, bo, md, reqLen, *layout, toSys, deadline) : EINVAL;
 		if (reservation) __atomic_store_n(&bo->copying, false, __ATOMIC_RELEASE);
 		surfDma(reservation);
 		*usec = (nowNs() - t0) / 1000;
+		lat.stage[XeSegments::Total].add(*usec);
+		if (err) lat.stage[XeSegments::Error].add(*usec);
 		return err;
 	}
 	IOLockLock(gSVCopyLock);
@@ -11862,6 +11978,8 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 			((d->flags & INTELXE_SURFACE_DIRTY_DEMOTE_OK) ? NMX_SV_DEMOTE_OK : 0);
 		r.status = NMX_SV_OFF;
 		const IOReturn ret = svAccelCall("nmxSurfDirty", &r);
+		if (!gXePlat->isDgfx && !ret && r.status == NMX_SV_BUSY)
+			XeSegments::count((r.flags & NMX_SV_FAMILY_BUSY) ? XeSegments::familyBusy : XeSegments::otherBusy);
 		const bool demoted = !ret && r.status == NMX_SV_DEMOTED;
 		const int err = demoted ? ETIME : ret ? EOPNOTSUPP : svStatusErr(r.status);
 		{   // rb7q: per backing, failures by status
@@ -12220,6 +12338,7 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 	};
 	// dispatchlat: poll only a wait that would sleep (a timeline already past its point by a CPU signal may have its
 	// next fence unsignaled)
+	const uint64_t syncStart = !gXePlat->isDgfx ? nowNs() : 0;
 	if (gSyncSpinUs > 0 && !avail && timeout > 0 && !met() && !gone) syncSpin(c, h, pt, count, all, timeout);
 	gone = false;
 	// in 30 s pieces: a wait still going after one says, in the kernel log, what the client's queues are doing (a fence
@@ -12233,6 +12352,7 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 	if (err != ETIME || gone || timeout == end) break;
 	clientQueueReport(c, round);
 	}
+	if (syncStart) XeSegments::syncCall.elapsed(syncStart, nowNs());
 	return gone ? ENOENT : err;
 }
 

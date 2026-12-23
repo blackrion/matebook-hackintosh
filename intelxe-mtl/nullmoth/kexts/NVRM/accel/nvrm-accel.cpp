@@ -70,6 +70,7 @@ static const UInt32 kNmxIntelXeType = 0x42353830u;
 static const char kNmxIntelXeClientKey[] = "NMXIntelXeClientType";
 static IOReturn nmxNewIntelXeClient(IOService *accel, IOService *pci, task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler);
 static void nmxInstallSysctl();
+static void nmxDeadlineOid(bool start);
 #endif
 #ifndef NMX_ACCEL
 #include "nvkms-kapi.h"   // NVIDIA open-gpu-kernel-modules; only the display CRC sysctl uses it
@@ -1488,6 +1489,7 @@ public:
             // AMD/Intel: the Metal device is for apps; WindowServer draws into NMXGPU's framebuffer, and the plugin copies
             // finished frames into the IOSurfaces it reads (the headless path NVIDIA laptops use)
             nvaccelInstallSysctl();
+            nmxDeadlineOid(true);
             gNvHeadless = 1;
             setProperty("NMXAccelHeadless", kOSBooleanTrue);
             ALOG("AMD/Intel accelerator up: Metal device for apps, frames copied to the framebuffer WindowServer draws");
@@ -1619,7 +1621,7 @@ public:
         stopTemperature();
         IOGraphicsAccelerator2::stop(provider);
 #ifdef NMX_ACCEL
-        if (gAccel == this) { gNmxXeSurface = gNmxUMA = false; gAccel = nullptr; }
+        if (gAccel == this) { nmxDeadlineOid(false); gNmxXeSurface = gNmxUMA = false; gAccel = nullptr; }
 #endif
     }
     virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
@@ -3278,7 +3280,10 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
         }
         if (!ok) { ((OSObject *)surf)->release(); p->status = NMX_SV_BAD; return kIOReturnSuccess; }
     }
-    if (!nvFamLock(a, dirty && (p->flags & NMX_SV_TRYLOCK))) { ((OSObject *)surf)->release(); p->status = NMX_SV_BUSY; return kIOReturnSuccess; }
+    if (!nvFamLock(a, dirty && (p->flags & NMX_SV_TRYLOCK))) {
+        if (gNmxUMA && dirty && (p->flags & NMX_SV_TRYLOCK)) p->flags |= NMX_SV_FAMILY_BUSY;
+        ((OSObject *)surf)->release(); p->status = NMX_SV_BUSY; return kIOReturnSuccess;
+    }
     void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, surf, p->plane);
     OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
     NVResource *res = OSDynamicCast(NVResource, ctx);
@@ -4314,18 +4319,77 @@ struct IntelXeScanoutPin {
     uint32_t maxRuns, nRuns;   // version 2
     IntelXeDpaRun *runs;
 };
-// The scan-out request version the framebuffer understands: 2 from IntelXeFB v4 on (property IntelXeFBScanoutVersion), else 1.
+static void deadlineCount(uint64_t &c) { __atomic_fetch_add(&c, 1, __ATOMIC_RELAXED); }
+struct NmxDuration {
+    uint64_t n, sum, max;
+    void record(uint64_t start, uint64_t end) {
+        uint64_t ns = 0;
+        if (end > start) absolutetime_to_nanoseconds(end - start, &ns);
+        const uint64_t us = ns / 1000;
+        deadlineCount(n);
+        __atomic_fetch_add(&sum, us, __ATOMIC_RELAXED);
+        if (us > __atomic_load_n(&max, __ATOMIC_RELAXED)) __atomic_fetch_max(&max, us, __ATOMIC_RELAXED);
+    }
+};
+struct NmxDeadline {
+    uint64_t pending, ready, phaseMiss, noPhaseMiss, expired, op4Error, early, hit, failed, aborted;
+    NmxDuration budget, readyArm, armLive;
+};
+static NmxDeadline gDeadline[2];
+static uint64_t gVersionFallback, gVersionRetry;
+static NmxVersionCache gFbVersion;
 static unsigned nmxFbScanoutVersion(IOService *fb)
 {
-    static IOService *cachedFb; static unsigned cachedV;
-    if (fb == cachedFb && cachedV) return cachedV;
-    unsigned v = 1;
-    if (OSObject *o = fb ? fb->copyProperty("IntelXeFBScanoutVersion") : nullptr) {
-        if (OSNumber *n = OSDynamicCast(OSNumber, o)) { v = n->unsigned32BitValue(); if (v < 1) v = 1; if (v > 4) v = 4; }
-        o->release();
+    static_assert(alignof(IOService) >= 8, "version tag requires three low bits");
+    bool retry, fallback;
+    unsigned version = gFbVersion.get(reinterpret_cast<uintptr_t>(fb), [fb] {
+        unsigned v = 0;
+        if (OSObject *o = fb->copyProperty("IntelXeFBScanoutVersion")) {
+            if (OSNumber *n = OSDynamicCast(OSNumber, o)) v = n->unsigned32BitValue();
+            o->release();
+        }
+        return v;
+    }, retry, fallback);
+    if (gNmxUMA && retry) deadlineCount(gVersionRetry);
+    if (gNmxUMA && fallback) deadlineCount(gVersionFallback);
+    return version;
+}
+static int nmxDeadlineRead SYSCTL_HANDLER_ARGS {
+    char buf[768];
+    auto get = [](const uint64_t &n) { return __atomic_load_n(&n, __ATOMIC_RELAXED); };
+    snprintf(buf, sizeof buf, "version_fallback=%llu reprobe=%llu duration=n/sum_us/max_us\n", get(gVersionFallback), get(gVersionRetry));
+    int err = SYSCTL_OUT(req, buf, strlen(buf));
+    for (unsigned i = 0; !err && i < 2; ++i) {
+        auto &d = gDeadline[i];
+        snprintf(buf, sizeof buf, "%s pending=%llu ready=%llu phase_miss=%llu nophase_miss=%llu expired=%llu op4_errors=%llu early=%llu hit=%llu request_fail=%llu aborted=%llu budget=%llu/%llu/%llu ready_arm=%llu/%llu/%llu arm_live=%llu/%llu/%llu\n",
+            i ? "steady" : "first", get(d.pending), get(d.ready), get(d.phaseMiss), get(d.noPhaseMiss), get(d.expired), get(d.op4Error),
+            get(d.early), get(d.hit), get(d.failed), get(d.aborted), get(d.budget.n), get(d.budget.sum), get(d.budget.max),
+            get(d.readyArm.n), get(d.readyArm.sum), get(d.readyArm.max), get(d.armLive.n), get(d.armLive.sum), get(d.armLive.max));
+        err = SYSCTL_OUT(req, buf, strlen(buf) + i);
     }
-    cachedFb = fb; cachedV = v;
-    return v;
+    return err;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_present_deadline, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, nmxDeadlineRead, "A", "MTL primary present timing");
+static IOLock *nmxScanLock();
+static const OSSymbol *gSwapActivity; // protected by the scan table lock
+static void nmxDeadlineOid(bool start) {
+    static bool installed;
+    if (__atomic_exchange_n(&installed, start, __ATOMIC_ACQ_REL) == start) return;
+    if (gNmxUMA) {
+        if (IOLock *lock = nmxScanLock()) {
+            const OSSymbol *sym = start ? OSSymbol::withCString("intelxeDispSwapActivity") : nullptr;
+            IOLockLock(lock);
+            const OSSymbol *old = gSwapActivity;
+            gSwapActivity = sym;
+            IOLockUnlock(lock);
+            if (old) old->release();
+        }
+    }
+    if (start) sysctl_register_oid(&sysctl__debug_nmxaccel_present_deadline);
+    else {
+        sysctl_unregister_oid(&sysctl__debug_nmxaccel_present_deadline);
+        __atomic_store_n(&gFbVersion.word, 0, __ATOMIC_RELEASE);
+    }
 }
 static IOReturn nmxFbScanout(IOService *fb, NMXScanout *r)
 {
@@ -4334,9 +4398,11 @@ static IOReturn nmxFbScanout(IOService *fb, NMXScanout *r)
     r->version = nmxFbScanoutVersion(fb);
     return (fb && sym) ? fb->callPlatformFunction(sym, false, r, nullptr, nullptr, nullptr) : kIOReturnNotAttached;
 }
+// The winning copyMatchingService reference is held for the lifetime of the accelerator.
+static IOService *gNmxXeService;
 static IOService *nmxIntelXe()
 {
-    static IOService *b;
+    IOService *&b = gNmxXeService;
     if (b && !b->isInactive()) return b;
     if (OSDictionary *m = IOService::serviceMatching("IntelXe")) {
         IOService *n = IOService::copyMatchingService(m);
@@ -4387,6 +4453,26 @@ static IOLock *nmxScanLock()
 {
     if (!gNmxScanLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gNmxScanLock)) IOLockFree(l); }
     return gNmxScanLock;
+}
+// Speculative only. Never wait behind pageoff or carry a binding over mark.
+static const OSSymbol *nmxEarlySwap(unsigned sid, unsigned head, unsigned w, unsigned h)
+{
+    IOLock *lock = __atomic_load_n(&gNmxScanLock, __ATOMIC_ACQUIRE);
+    if (!sid || !lock || !IOLockTryLock(lock)) return nullptr;
+    const OSSymbol *sym = nullptr;
+    for (auto &b : gNmxScan) {
+        if (b.sid != sid || b.orphaned) continue;
+        if (!b.readLock || !IOLockTryLock(b.readLock)) break;
+        if (b.pin && gSwapActivity && nmxLeaseCandidate(gNmxUMA, head, gNmxFlip, nmxHeadSkips(head, kNmxCapFlip),
+                                                        sid, b.readback, b.w, b.h, w, h)) {
+            sym = gSwapActivity;
+            sym->retain();
+        }
+        IOLockUnlock(b.readLock);
+        break;
+    }
+    IOLockUnlock(lock);
+    return sym;
 }
 static bool nmxScanLookup(unsigned sid, NMXScanBind *out)
 {
@@ -4942,6 +5028,9 @@ struct NMXIopAsync {
     struct thread_call *call;
     IOSurface *s, *next;            // the frame the worker takes, and the one queued behind the frame in flight
     unsigned long long cookie;      // the flip/home in flight; a completion with another cookie is stale
+    NmxDeadline *deadline; // worker until arm, then owned by the matching cookie under gNmxAsLock
+    uint64_t readyAt, lastPrimary;
+    bool phaseKnown, earlyLease;
     bool awaitFlip; int flipKind;   // waiting for IntelXeFB's completion; 2 = flip to a slot, 3 = home after a copy
     bool finishPending;             // that completion came: the worker finishes the frame (never on IntelXeFB's VBL thread)
     uint64_t t0;
@@ -5077,6 +5166,10 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
     const bool mine = e->awaitFlip && cookie == e->cookie;
     const int kind = e->flipKind;
     const NmxFinishRoute route = nmxFinishRoute(mine, status, kind, e->next != nullptr, gNmxFinishDirect);
+    if (mine && e->deadline && kind == 2) {
+        if (!status) e->deadline->armLive.record(e->armAt, at);
+        else if (e->earlyLease) deadlineCount(e->deadline->aborted);
+    }
     if (route == kNmxFinWorker) { e->awaitFlip = false; e->finishPending = true; }
     else if (route == kNmxFinDirect) {
         // finished here, in the same hold of the lock that saw nothing queued (nmx_finish_route.h): the stages first,
@@ -5116,6 +5209,7 @@ static int nmxArm(NMXIopAsync *e, NMXScanout *r)
 {
     r->done = nmxFlipDone; r->ctx = e;
     e->armAt = mach_absolute_time(); e->seenAt = 0;
+    if (e->deadline && r->op == 2) e->deadline->readyArm.record(e->readyAt, e->armAt);
     IOLockLock(gNmxAsLock);
     r->cookie = ++e->cookie; e->awaitFlip = true; e->flipKind = (int)r->op;
     IOLockUnlock(gNmxAsLock);
@@ -5150,11 +5244,13 @@ static uint64_t nmxVblDueAbs(NMXIopAsync *e)
         NMXScanout r; bzero(&r, sizeof r);
         r.op = 4;
         if (nmxFbScanout(e->fb, &r) == kIOReturnSuccess) { frameNs = r.frameNs; agoNs = r.vblAgoNs; }
+        else if (e->deadline) deadlineCount(e->deadline->op4Error);
     }
     absolutetime_to_nanoseconds(mach_absolute_time(), &qNs);
     absolutetime_to_nanoseconds(e->t0, &t0Ns);
     if (!frameNs) frameNs = nmxFrameNsFromFlipWait(nvAccelFlipWaitUs(e->fb));
     const uint64_t last = nmxLastVblNs(qNs, agoNs, frameNs);
+    if (e->deadline) e->phaseKnown = last != 0;
     const uint64_t dueNs = nmxVblDueNs(t0Ns, last, frameNs);
     if (!dueNs) { OSAddAtomic64(1, &gCntNmxVblUnknown); return 0; }
     OSAddAtomic64(1, last ? &gCntNmxVblDue : &gCntNmxVblNoPhase);
@@ -5165,6 +5261,7 @@ static uint64_t nmxVblDueAbs(NMXIopAsync *e)
 static void nmxVblMissed(void *ctx)
 {
     NMXIopAsync *e = (NMXIopAsync *)ctx;
+    if (e && e->deadline) deadlineCount(e->phaseKnown ? e->deadline->phaseMiss : e->deadline->noPhaseMiss);
     const SInt64 n = OSAddAtomic64(1, &gCntNmxVblMiss);
     if (nmxIntelXeCall("intelxeDispBoost", nullptr) != kIOReturnSuccess) {
         const SInt64 f = OSAddAtomic64(1, &gCntNmxBoostFail);
@@ -5186,23 +5283,53 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
         gNmxLastPresentAbs = now;
         uint64_t gapNs = 0;
         if (last && now > last) absolutetime_to_nanoseconds(now - last, &gapNs);
+        e->deadline = nullptr;
+        e->earlyLease = false;
+        if (gNmxUMA && !e->head) {
+            uint64_t primaryGap = 0;
+            if (e->lastPrimary && now > e->lastPrimary) absolutetime_to_nanoseconds(now - e->lastPrimary, &primaryGap);
+            e->deadline = &gDeadline[nmxFirstAfterGap(!e->lastPrimary, primaryGap) ? 0 : 1];
+            e->lastPrimary = now;
+            const OSSymbol *swap = sid && e->fb && NVAccel::gAccel && gNmxFlip
+                ? nmxEarlySwap(sid, e->head, s->getWidth(), s->getHeight()) : nullptr;
+            if (swap) {
+                e->earlyLease = true;
+                deadlineCount(e->deadline->early);
+                // Pinning already resolved the service. Never initiate matching on this fast path.
+                IOService *xe = __atomic_load_n(&gNmxXeService, __ATOMIC_ACQUIRE);
+                swapReported = xe && !xe->isInactive() && xe->callPlatformFunction(swap, false, nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+                swap->release();
+                deadlineCount(swapReported ? e->deadline->hit : e->deadline->failed);
+            }
+        }
         if (gNmxIdleBoostMs > 0 && last && gapNs >= (uint64_t)gNmxIdleBoostMs * 1000000ull) {
             OSAddAtomic64(1, &gCntNmxIdleBoost);
-            swapReported = gNmxUMA && nmxIntelXeCall("intelxeDispSwapActivity", nullptr) == kIOReturnSuccess;
             if (!swapReported && nmxIntelXeCall("intelxeDispBoostIdle", nullptr) != kIOReturnSuccess) OSAddAtomic64(1, &gCntNmxBoostFail);
         }
     }
-    if (nvSurfPendingNow(sid)) due = nmxVblDueAbs(e);
+    auto *diag = e->deadline;
+    const bool early = e->earlyLease;
+    const bool pending = nvSurfPendingNow(sid);
+    if (diag) deadlineCount(pending ? diag->pending : diag->ready);
+    if (pending) due = nmxVblDueAbs(e);
     const uint64_t markAt = mach_absolute_time();
+    if (diag && due) {
+        diag->budget.record(markAt, due);
+        if (markAt >= due) deadlineCount(diag->expired);
+    }
     const bool markReady = nvSurfWaitReadyDue(sid, due, nmxVblMissed, e);
-    nmxFrameStage(e, kNmxStMark, markAt, mach_absolute_time());
+    const auto readyAt = mach_absolute_time();
+    nmxFrameStage(e, kNmxStMark, markAt, readyAt);
+    if (diag) e->readyAt = readyAt;
     if (!markReady) {
+        if (early) deadlineCount(diag->aborted);
         const SInt64 n = OSAddAtomic64(1, &gCntNmxMarkLate);
         if (n < 8) ALOG("nmx: surface 0x%x not finished on the GPU after 100 ms -- keeping previous frame (%lld so far)", sid, (long long)n + 1);
         return false;
     }
     NVAccel *a = NVAccel::gAccel;
-    if (!a) return false;
+    if (!a) { if (early) deadlineCount(diag->aborted); return false; }
+    // Always acquire a fresh binding after mark. The early lookup conveys no ownership.
     // scan-out bindings are mapped by head 0's framebuffer at head 0's size: a head without flips (knob on) copies
     const bool noFlip = nmxHeadSkips(e->head, kNmxCapFlip);
     if (gNmxFlip && !noFlip) {
@@ -5232,6 +5359,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
             }
         } else OSAddAtomic64(1, &gCntNmxFlipUnbound);
     }
+    if (early) deadlineCount(diag->aborted); // refused or invalidated flip, even if the copy succeeds
     nmxCopyLock(true);
     const IOReturn copied = nvIopCopySurface(e->pipe, a, e->fb, e->head, s);
     nmxCopyLock(false);
@@ -5324,6 +5452,7 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     IOLockLock(gNmxAsLock);
     if (e->busy && e->awaitFlip && now - e->t0 > gNmx500ms) {
         // IntelXeFB never answered (unloaded, or its timer stopped): WindowServer must not freeze behind it
+        if (e->flipKind == 2 && e->earlyLease) deadlineCount(e->deadline->aborted);
         e->awaitFlip = false; e->finishPending = false; e->cookie++;
         drop = e->next; e->next = nullptr;
         __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);

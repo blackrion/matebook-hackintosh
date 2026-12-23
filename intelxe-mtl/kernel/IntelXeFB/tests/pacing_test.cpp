@@ -133,6 +133,15 @@ static void testTruncation()
 
 int main()
 {
+	{
+		unsigned stamps = 0, clocks = 0;
+		auto crossed = samplePhase([&] { return ++stamps; }, [&] { return ++clocks == 1 ? 1u : 16668u; }, 8333333);
+		EQ(crossed.reread, true); EQ(crossed.us, 16666); EQ(stamps, 2); EQ(clocks, 2);
+		auto late = samplePhase([] { return 2u; }, [] { return 16669u; }, 8333333);
+		EQ(late.reread, false); EQ(late.us, ~0u);
+		auto none = samplePhase([&] { return ++stamps; }, [&] { return ++clocks; }, 0);
+		EQ(none.us, ~0u); EQ(stamps, 2); EQ(clocks, 2);
+	}
 	testRates();
 	testSource();
 	testLat();

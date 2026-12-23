@@ -10,6 +10,21 @@ static int fails, checks;
 
 int main()
 {
+    {
+        NmxVersionCache cache{};
+        bool retry, fallback;
+        unsigned probes = 0;
+        auto probe = [&] { return ++probes == 1 ? 0u : 4u; };
+        EQ(cache.get(8, probe, retry, fallback), 1); EQ(fallback, true);
+        for (int i = 0; i < 31; ++i) EQ(cache.get(8, probe, retry, fallback), 1);
+        EQ(probes, 1); EQ(cache.get(8, probe, retry, fallback), 4); EQ(retry, true);
+        EQ(cache.get(16, [] { return 2u; }, retry, fallback), 2);
+        EQ(cache.get(8, probe, retry, fallback), 4);
+        EQ(nmxFirstAfterGap(false, 119999999), false); EQ(nmxFirstAfterGap(false, 120000000), true);
+        for (unsigned mask = 0; mask < 128; ++mask)
+            EQ(nmxLeaseCandidate(!(mask & 1), mask & 2, !(mask & 4), mask & 8, !(mask & 16), mask & 32,
+                                 2880, 1920, (mask & 64) ? 1440 : 2880, 1920), mask == 0);
+    }
 	const uint64_t f180 = 5555555;   // 180 Hz
 	// NVRMFlipWaitUs is 5/4 of a frame: 180 Hz publishes 6944 us; no property (50000) and 0 are unknown
 	EQ(nmxFrameNsFromFlipWait(6944), 5555200ull);

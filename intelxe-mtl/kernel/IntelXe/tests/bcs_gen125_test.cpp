@@ -338,7 +338,15 @@ static void pinCopyV2() {
 	l.modifier = ~0ull;
 	CHECK(!valid(l, 384 * 64, bytes, v.base.len));
 }
+#include "../xe_segments.hpp"
 int main() {
+	CHECK(XeSegments::group(false, false) == 0 && XeSegments::group(false, true) == 1);
+	CHECK(XeSegments::group(true, false) == 2 && XeSegments::group(true, true) == 3);
+	XeSegments::Histogram hist{};
+	const unsigned edges[] = {32,64,128,256,512,1000,2000,4000,8333,16667};
+	for (auto edge : edges) { hist.add(edge); hist.add(edge + 1); }
+	CHECK(hist.bins[0] == 1 && hist.bins[10] == 1 && hist.maxUs == 16668);
+	for (unsigned i = 1; i < 10; ++i) CHECK(hist.bins[i] == 2);
 	pinCopyV2();
 	transitions();
 	faults();

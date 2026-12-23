@@ -576,6 +576,15 @@ static void mtlPolicy() {
 #include <assert.h>
 int main() {
 	{
+		XeMtlSwapLease lease{};
+		lease.activity(false, kXeDispGateOk, 1, 120, 45, 1000, 1600);
+		CHECK(!lease.starts, "discrete excluded");
+		lease.activity(true, kXeDispGateOk, 1, 120, 45, 1000, 1600);
+		lease.activity(true, kXeDispGateOk, 121000001, 120, 45, 1000, 1600);
+		CHECK(lease.starts == 2 && !lease.renewals && lease.expiries == 1, "restart before idle boost threshold");
+		CHECK(lease.floorMhz == 1000 && lease.untilNs == 241000001 && lease.wakeUntilNs == 166000001, "hold and wake measured from request");
+	}
+	{
 		XeSlpcBoost s = {};
 		XeSlpcBounds b = {100,2200,100,0};
 		auto &w = s.disp.swap;

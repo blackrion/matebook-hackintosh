@@ -328,6 +328,17 @@ struct NVRMVramRequest {
 //   op 3 home   the same with the firmware's surface (NMXAccel copies a frame there first); immediate = 1 when it is live
 //   op 4 query  armed/live: PLANE_SURF and PLANE_SURFLIVE (addresses); version 4 also vblAgoNs/frameNs (usSinceVblank)
 // Never called back under a lock: done may present the next frame, which takes the display lock (nmxPipeGamma).
+#define XE_SEGMENT_SYSCTL
+#include "../IntelXe/xe_segments.hpp"
+static struct {
+	uint64_t calls, unlocked, valid, reread, rejected, noPeriod, legacy;
+	XeSegments::Histogram query, irq;
+} gPhase;
+static void phaseLatency(XeSegments::Histogram &h, uint64_t start) {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+	h.add(ns / 1000);
+}
 struct NMXScanout {
 	unsigned int version;   // 1
 	unsigned int op;
@@ -755,6 +766,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	intelxepace::Lat fLatCb = {}, fLatFlip = {};
 	uint32_t fIrqFallbacks = 0;
 	uint64_t fIrqFallbackAt = 0;
+	uint64_t fPendingVblAt = 0;
 	uint32_t fVblmWrites = 0, fVblm = 0;
 	intelxepace::Counters fPaceBase = {};
 	const char *fPaceBaseWhy = "start";
@@ -1463,6 +1475,10 @@ private:
 	static void vblFire(thread_call_param_t p0, thread_call_param_t) {
 		IntelXeFramebuffer *me = (IntelXeFramebuffer *)p0;
 		if (me->fStopping) return;
+		if (me->fUma) {
+			const auto at = __atomic_exchange_n(&me->fPendingVblAt, 0, __ATOMIC_ACQUIRE);
+			if (at) phaseLatency(gPhase.irq, at);
+		}
 		if (me->fVrrOn) { me->vblFireVrr(); return; }
 		uint32_t frame = me->rd(FRMCOUNT(me->fPipe));
 		me->fVblRuns++;
@@ -2502,6 +2518,16 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_vrr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
 SYSCTL_UINT(_debug, OID_AUTO, intelxefb_vrr_vbl, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrVbl, 0,
             "VRR: VBL callbacks 0 = per panel frame, 1 = fixed tick (default), 2 = per frame + tick when idle, "
             "3 = tick re-anchored at each frame start (vrrpace)");
+static int phaseStats SYSCTL_HANDLER_ARGS {
+	using XeSegments::read;
+	XeSegments::Output out{req, 0}; out.header();
+	char buf[320];
+	snprintf(buf, sizeof buf, "op4=%llu unlocked=%llu valid=%llu reread=%llu over_2_periods=%llu no_period=%llu legacy=%llu\n",
+		read(gPhase.calls), read(gPhase.unlocked), read(gPhase.valid), read(gPhase.reread), read(gPhase.rejected), read(gPhase.noPeriod), read(gPhase.legacy));
+	out.write(buf); out.row("op4", "query", gPhase.query); out.row("vbl", "irq_to_thread", gPhase.irq);
+	return out.finish();
+}
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_phase_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, phaseStats, "A", "UMA VBlank phase and latency");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_vrr_stamp, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrStamp, 0,
             "VRR time stamps: 0 = none, 1 = every frame start to the display pipe (CoreDisplay; 0.1.7), 2 = one per flip, after its completion, "
             "3 = every frame start to NMXAccel only, carried on the transaction completions (debug.nmxaccel_vrr_txn; default)");
@@ -2822,14 +2848,29 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		dispUnlock();
 		return kIOReturnSuccess;
 	}
-	case 4:
+	case 4: {
+		const auto start = fUma ? mach_absolute_time() : 0;
 		r->armed = surfArmed(); r->live = surfLive();
 		if (r->version >= 4) {   // two register reads, no lock: TIMESTAMP_CTR - PIPE_FRMTMSTMP in us (~0u: not live)
-			const uint32_t since = fVblLocked ? usSinceVblank() : ~0u;
+			uint32_t since = ~0u;
+			if (!fUma) { if (fVblLocked) since = usSinceVblank(); r->frameNs = fFrameNs; }
+			else {
+				r->frameNs = fFrameNs;
+				if (!fVblLocked) XeSegments::count(gPhase.unlocked);
+				else if (!r->frameNs) XeSegments::count(gPhase.noPeriod);
+				else {
+					const auto sample = intelxepace::samplePhase([this] { return rd(FRMTMSTMP(fPipe)); },
+						[this] { return rd(TIMESTAMP_CTR); }, r->frameNs);
+					since = sample.us;
+					if (sample.reread) XeSegments::count(gPhase.reread);
+					XeSegments::count(since == ~0u ? gPhase.rejected : gPhase.valid);
+				}
+			}
 			r->vblAgoNs = since == ~0u ? ~0ull : (unsigned long long)since * 1000;
-			r->frameNs = fFrameNs;
-		}
+		} else if (fUma) XeSegments::count(gPhase.legacy);
+		if (fUma) { XeSegments::count(gPhase.calls); phaseLatency(gPhase.query, start); }
 		return kIOReturnSuccess;
+	}
 	}
 	return kIOReturnBadArgument;
 }
@@ -3101,6 +3142,7 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 	if (!(ctl & ~DISPLAY_IRQ_ENABLE)) return;
 	wr(GEN11_DISPLAY_INT_CTL, 0);
 	bool kick = false;
+	uint64_t vblAt = 0;
 	for (int p = 0; p < 4; p++) {
 		if (!(ctl & (1u << (16 + p)))) continue;
 		const uint32_t iir = rd(DE_PIPE_IIR(p));
@@ -3111,7 +3153,7 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 		wr(DE_PIPE_IIR(p), iir);
 		if (iir & PIPE_VBLANK) fIrqVblPipe[p]++;
 		if (p != fPipe) continue;
-		if (iir & PIPE_VBLANK) { fIrqVbl++; kick = true; }
+		if (iir & PIPE_VBLANK) { if (fUma) vblAt = mach_absolute_time(); fIrqVbl++; kick = true; }
 		if (iir & PIPE_FIFO_UNDERRUN) fIrqUnderruns++;
 	}
 	if (ctl & DE_PCH_IRQ) {
@@ -3139,7 +3181,12 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 	if (ctl & DE_PORT_IRQ) { const uint32_t v = rd(DE_PORT_IIR); if (v) wr(DE_PORT_IIR, v); }
 	if (ctl & DE_HPD_IRQ)  { const uint32_t v = rd(DE_HPD_IIR);  if (v) wr(DE_HPD_IIR, v); }
 	wr(GEN11_DISPLAY_INT_CTL, DISPLAY_IRQ_ENABLE);
-	if (kick && fIrqOn && fVblTimer && !fStopping) { fIrqKicks++; thread_call_enter(fVblTimer); }
+	if (kick && fIrqOn && fVblTimer && !fStopping) {
+		// Preserve the oldest coalesced VBlank. Fault-only kicks have no sample.
+		uint64_t empty = 0;
+		if (vblAt) __atomic_compare_exchange_n(&fPendingVblAt, &empty, vblAt, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+		fIrqKicks++; thread_call_enter(fVblTimer);
+	}
 }
 
 // ---- hotplug, interrupt driven (v10f) ---------------------------------------------------------------------------------
@@ -5245,6 +5292,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_link); sysctl_register_oid(&sysctl__debug_intelxefb_linklog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_poke); sysctl_register_oid(&sysctl__debug_intelxefb_dpcd);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_vbl);
+	sysctl_register_oid(&sysctl__debug_intelxefb_phase_stats);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stamp_late); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stamp); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stats_reset);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
@@ -5356,6 +5404,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_link); sysctl_unregister_oid(&sysctl__debug_intelxefb_linklog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_poke); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpcd);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_vbl);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_phase_stats);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stamp_late); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stamp); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stats_reset);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);

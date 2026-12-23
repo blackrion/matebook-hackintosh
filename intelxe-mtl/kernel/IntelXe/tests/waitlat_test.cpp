@@ -16,7 +16,16 @@ static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
 	printf("\n"); } } while (0)
 
+#include "../xe_segments.hpp"
 int main() {
+	using namespace XeSegments;
+	CHECK(completion(false, false, false) == Immediate, "ready on entry");
+	CHECK(completion(true, false, false) == Wake, "normal wake");
+	CHECK(completion(true, true, true) == Race, "timeout raced wake");
+	CHECK(completion(true, true, false) == Fallback, "completion observed by polling");
+	Histogram lat{};
+	lat.elapsed(200, 199); lat.elapsed(200, 33200);
+	CHECK(!lat.bins[0] && lat.bins[1] == 1 && lat.maxUs == 33, "reject reversed interval, convert ns to us");
 	const uint64_t now = 5000000000ull;
 	CHECK(xeSpinUntil(now, 0, (int64_t)now + 1000000) == 0, "knob 0 polls");
 	CHECK(xeSpinUntil(now, -5, (int64_t)now + 1000000) == 0, "negative knob polls");

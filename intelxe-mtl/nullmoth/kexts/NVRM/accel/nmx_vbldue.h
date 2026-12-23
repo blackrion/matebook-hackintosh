@@ -13,6 +13,34 @@
 #pragma once
 #include <stdint.h>
 
+// Aligned IOService identity + negotiated version in one word. Tag zero is a
+// transient property miss, distinct from an explicitly advertised version 1.
+struct NmxVersionCache {
+    uintptr_t word;
+    unsigned misses;
+    template<class Probe> unsigned get(uintptr_t key, Probe probe, bool &retry, bool &fallback) {
+        retry = fallback = false;
+        if (!key) return 1;
+        uintptr_t old = __atomic_load_n(&word, __ATOMIC_ACQUIRE);
+        if ((old & ~uintptr_t(7)) == key) {
+            if (old & 7) return unsigned(old & 7);
+            if ((__atomic_add_fetch(&misses, 1, __ATOMIC_RELAXED) & 31) != 0) { fallback = true; return 1; }
+            retry = true;
+        }
+        unsigned v = probe();
+        if (v > 4) v = 4;
+        fallback = !v;
+        // A delayed probe cannot replace a concurrent successful negotiation.
+        __atomic_compare_exchange_n(&word, &old, key | v, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        return v ? v : 1;
+    }
+};
+static inline bool nmxLeaseCandidate(bool uma, unsigned head, bool flip, bool skip, unsigned sid,
+                                     bool readback, unsigned w, unsigned h, unsigned sw, unsigned sh) {
+    return uma && !head && flip && !skip && sid && !readback && w && h && w == sw && h == sh;
+}
+static inline bool nmxFirstAfterGap(bool initial, uint64_t gapNs) { return initial || gapNs >= 120000000ull; }
+
 // The frame length from the framebuffer's NVRMFlipWaitUs (5/4 of a frame, in us; IntelXeFB publishFlipWait). 0 =
 // unknown: no property (nvAccelFlipWaitUs answers 50000 then) or a value that is no refresh rate (24 Hz and up).
 static inline uint64_t nmxFrameNsFromFlipWait(uint64_t us)

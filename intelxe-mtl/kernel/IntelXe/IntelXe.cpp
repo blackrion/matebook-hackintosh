@@ -959,6 +959,10 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, wa_skip, CTLFLAG_RW, &gWaSkip, 0,
 	"waaudit: workarounds to leave out, bit 0 = Wa_14019789679 SVG state in the golden render context (next bring-up), bit 1 = CS_CHICKEN1 WMTP-fuse LRI (next queue), bit 2 = Wa_16023588340 CG_DIS_CNTLBUS clear at suspend; 0 = all on (Linux, default)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, default_lrc, CTLFLAG_RW, &gDefaultLrc, 0,
 	"waaudit: 1 = new render contexts are copies of the golden render context (Linux's default LRC: restored at the first switch-in); 0 = empty image, engine state not restored at the first switch-in (default)");
+extern int xeCopySegments SYSCTL_HANDLER_ARGS;
+extern int xeWaitSegments SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, uma_copy_lat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeCopySegments, "A", "UMA surface copy segments (us)");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, wait_segments, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeWaitSegments, "A", "UMA wait segments (us)");
 static int waitLatStatsHandler SYSCTL_HANDLER_ARGS {
 	char buf[320];
 	const int n = xeWaitLatString(buf, sizeof buf);
@@ -1283,6 +1287,8 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_wa_skip);
 	sysctl_register_oid(&sysctl__debug_intelxe_default_lrc);
 	sysctl_register_oid(&sysctl__debug_intelxe_waitlat_stats);
+	sysctl_register_oid(&sysctl__debug_intelxe_uma_copy_lat);
+	sysctl_register_oid(&sysctl__debug_intelxe_wait_segments);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_mb);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_stats);
@@ -1428,6 +1434,8 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sensors);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sensors_raw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_jobtime_stats);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_wait_segments);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_uma_copy_lat);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_waitlat_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ggtt_wa);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sync_spin_us);
