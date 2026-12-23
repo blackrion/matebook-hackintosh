@@ -90,6 +90,15 @@ CTS 测量 MPS 矩阵与模糊、Vision 矩形和重复特征推理。临时文�
 外设热插拔、手势、音视频共存、长时热稳态和整夜 S0ix 仍需实机专项验证。
 
 并发测试每轮同时运行 CoreAudio 和 placement，快测每轮音频约 2 秒。
-第二轮增加低优先级 CPU 进程和 4 KiB 随机读。delta 为干扰值减基线值。
+第二轮增加逻辑 CPU 数一半（至少 2 个）的计算进程和 1 个 4 KiB 随机读进程。
+默认 `--pressure-policy darwin-bg` 使用 PRIO_DARWIN_BG。用
+`./hacktion coexist --quick --pressure-policy nice` 复测旧的 nice(+10) 干扰。
+`pressure_workers` 按磁盘、CPU 顺序记录每个进程的 Darwin 后台标志、nice 和线程
+`qos_class_self`。进程后台标志与线程 QoS 分开解读。delta 为干扰值减基线值。
+
+placement 依次采 UI、BACKGROUND、UTILITY，主线程每 1 ms 检查完成标志，采完再 join。
+`ui_qos`、`bg_qos`、`utility_qos` 包含请求值 requested、pthread 回读 reported、
+Mach 优先级 pth_priority 和 pth_curpri，均为采样中点快照。P 核比例按 CPUID 命中点计算，
+`util_p_ratio` 只作诊断。音频与 placement 同时启动，结束时间可能不同。
 干扰下要求 late、overloads 均为 0，IPC P99 ≤ 1000 µs，UI P 核比例减后台 P 核比例的 0.2 倍 ≥ 0.95。
 未通过或无法测量时 coexist 返回非零。短窗口不能替代长期稳定性或物理白果对照。

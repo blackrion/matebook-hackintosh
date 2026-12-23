@@ -1,5 +1,6 @@
 """Offline CTS, mixed-load and six-layer replay contracts."""
 from pathlib import Path
+import json
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,48 @@ class SystemCTS(unittest.TestCase):
         for row in ({}, None, dict(metrics(), late=False), dict(metrics(), ipc_p99_us=float("nan")),
                     dict(metrics(), ui_p_ratio=1.1), dict(metrics(), overloads=-1)):
             self.assertEqual(mixed.judge(metrics(), row)["evidence_mode"], "unverified")
+
+    def test_placement_diagnostics_and_legacy(self):
+        audio = dict(synthetic=False, cycles=2, jitter_p99_us=25, late=0, overloads=0)
+        old = dict(samples_each=2, ui_p=2, bg_p=1, utility_p=1, rtt_ns=[1500, 500])
+        before = mixed.summarize(old, audio)
+        self.assertEqual(before["ipc_p99_us"], 1.5)
+        self.assertEqual(before["util_p_ratio"], .5)
+        self.assertNotIn("bg_qos", before)
+        extra = {name: dict(requested=q, reported=q, pth_priority=p, pth_curpri=p)
+                 for name, q, p in (("ui_qos", 33, 31), ("bg_qos", 9, 4), ("utility_qos", 17, 20))}
+        self.assertEqual(mixed.summarize(dict(old, **extra), audio), dict(before, **extra))
+        self.assertEqual(mixed.judge(before, before)["score"], .9)
+
+    def test_placement_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = cts.build("ipc", tmp)
+            ipc = json.loads(subprocess.check_output([exe, "--ipc"], timeout=10))
+            self.assertEqual(set(ipc), {"samples_each", "rtt_ns"})
+            self.assertEqual(len(ipc["rtt_ns"]), 3000)
+            proc = subprocess.run([exe, "64"], capture_output=True, timeout=10)
+            if proc.returncode == 3:
+                self.skipTest("Intel hybrid CPUID unavailable")
+            proc.check_returncode()
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["samples_each"], 64)
+            self.assertEqual(len(data["rtt_ns"]), 64)
+            for name, qos in (("ui", 33), ("bg", 9), ("utility", 17)):
+                self.assertEqual(data[name+"_p"] + data[name+"_e"], 64)
+                diag = data[name+"_qos"]
+                self.assertEqual((diag["requested"], diag["reported"]), (qos, qos))
+                for key in ("pth_priority", "pth_curpri"):
+                    self.assertIsInstance(diag[key], int)
+
+    def test_worker_policy_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for policy, bg in (("darwin-bg", 1), ("nice", 0)):
+                with mixed.pressure(tmp, 2, policy) as rows:
+                    self.assertEqual([r["kind"] for r in rows], ["disk", "cpu", "cpu"])
+                    for row in rows:
+                        self.assertEqual(row["darwin_bg"], bg)
+                        self.assertIsInstance(row["qos_class_self"], int)
+                        self.assertIsInstance(row["nice"], int)
 
     def test_pressure_cleanup(self):
         children = []

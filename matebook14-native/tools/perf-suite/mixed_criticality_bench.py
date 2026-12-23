@@ -1,5 +1,6 @@
 """Measure CoreAudio and Intel placement with and without background pressure."""
 import argparse
+import ctypes
 from contextlib import contextmanager
 import hashlib
 import json
@@ -34,8 +35,30 @@ def judge(baseline, loaded):
                 delta={k: loaded[k]-baseline[k] for k in METRICS})
 
 
-def worker(path, ready):
-    os.nice(10)
+# Darwin sys/resource.h. Python exposes setpriority but omits these selectors.
+PRIO_DARWIN_PROCESS = 4
+PRIO_DARWIN_BG = 0x1000
+
+
+def worker(path, ready, policy):
+    if policy == "darwin-bg":
+        os.setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)
+    elif policy == "nice":
+        os.nice(10)
+    else:
+        raise ValueError("unknown pressure policy")
+    background = os.getpriority(PRIO_DARWIN_PROCESS, 0)
+    if background != int(policy == "darwin-bg"):
+        raise OSError("unexpected Darwin background state")
+    report = dict(kind="disk" if path else "cpu", darwin_bg=background,
+                  nice=os.getpriority(os.PRIO_PROCESS, 0),
+                  qos_class_self=ctypes.CDLL(None).qos_class_self())
+
+    def publish():
+        pending = Path(ready).with_suffix(".tmp")
+        pending.write_text(json.dumps(report))
+        pending.replace(ready)
+
     deadline = time.monotonic() + 60
     if path:
         with open(path, "rb", buffering=0) as f:
@@ -45,14 +68,14 @@ def worker(path, ready):
                 if len(os.pread(f.fileno(), 4096, 4096*random.randrange(pages))) != 4096:
                     raise OSError("short pressure read")
                 if ready:
-                    Path(ready).touch()
+                    publish()
                     ready = None
     else:
         data = os.urandom(65536)
         while time.monotonic() < deadline:
             hashlib.sha256(data).digest()
             if ready:
-                Path(ready).touch()
+                publish()
                 ready = None
 
 
@@ -69,7 +92,7 @@ def stop(children):
 
 
 @contextmanager
-def pressure(tmp, cpus):
+def pressure(tmp, cpus, policy="darwin-bg"):
     path = Path(tmp)/"pressure"
     children = []
     try:
@@ -80,16 +103,17 @@ def pressure(tmp, cpus):
             os.fsync(f.fileno())
         markers = [Path(tmp)/f"ready{i}" for i in range(cpus+1)]
         for i, marker in enumerate(markers):
+            marker.unlink(missing_ok=True)
             children.append(subprocess.Popen(
                 [sys.executable, "-B", "-c", "from mixed_criticality_bench import worker; "
-                 "import sys; worker(*sys.argv[1:])", path if i == 0 else "", marker],
+                 "import sys; worker(*sys.argv[1:])", path if i == 0 else "", marker, policy],
                 cwd=Path(__file__).resolve().parent))
         deadline = time.monotonic()+10
         while not all(p.exists() for p in markers):
             if any(p.poll() is not None for p in children) or time.monotonic() > deadline:
                 raise OSError("pressure worker startup failed")
             time.sleep(.01)
-        yield
+        yield [json.loads(p.read_text()) for p in markers]
         if any(p.poll() is not None for p in children):
             raise OSError("pressure ended before sampling finished")
     finally:
@@ -116,23 +140,31 @@ def sample(audio, placement, quick):
         stop(children)
         for child in children:
             child.stdout.close()
+    return summarize(p, a)
+
+
+def summarize(p, a):
     n = p["samples_each"]
     if (a["synthetic"] is not False or a["cycles"] <= 0 or n <= 0 or len(p["rtt_ns"]) != n
             or any(type(t) is not int or t < 0 for t in p["rtt_ns"])):
         raise ValueError("invalid audio or placement samples")
-    return dict(jitter_p99_us=a["jitter_p99_us"], late=a["late"], overloads=a["overloads"],
+    diagnostics = {k: p[k] for k in ("ui_qos", "bg_qos", "utility_qos") if k in p}
+    if "utility_p" in p:
+        diagnostics["util_p_ratio"] = p["utility_p"]/n
+    return dict(**diagnostics, jitter_p99_us=a["jitter_p99_us"], late=a["late"], overloads=a["overloads"],
                 cycles=a["cycles"], samples_each=n, ui_p_ratio=p["ui_p"]/n, bg_p_ratio=p["bg_p"]/n,
                 ipc_p99_us=sorted(p["rtt_ns"])[math.ceil(.99*n)-1]/1000)
 
 
-def bench(quick):
+def bench(quick, policy="darwin-bg"):
     with tempfile.TemporaryDirectory() as tmp:
         audio, placement = build("audio", tmp), build("ipc", tmp)
         cpus = max(2, (os.cpu_count() or 4)//2)
         base = sample(audio, placement, quick)
-        with pressure(tmp, cpus):
+        with pressure(tmp, cpus, policy) as workers:
             loaded = sample(audio, placement, quick)
-        return dict(cpu_workers=cpus, disk_workers=1, **judge(base, loaded))
+        return dict(cpu_workers=cpus, disk_workers=1, pressure_policy=policy,
+                    pressure_workers=workers, **judge(base, loaded))
 
 
 def interrupt(signum, frame):
@@ -143,9 +175,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--pressure-policy", choices=("darwin-bg", "nice"), default="darwin-bg",
+                        help="Darwin process backgrounding (default) or nice(+10) control")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
-    result = collect(lambda: bench(args.quick))
+    result = collect(lambda: bench(args.quick, args.pressure_policy))
     print(json.dumps(dict(mixed_criticality=result), indent=None if args.json else 2))
     sys.exit(int(result["evidence_mode"] != "observed_auto"))

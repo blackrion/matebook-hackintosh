@@ -1,5 +1,7 @@
 #if defined(__x86_64__)
 #include <cpuid.h>
+#include <mach/mach.h>
+#include <stdatomic.h>
 #endif
 #include <string.h>
 #include <pthread.h>
@@ -12,10 +14,15 @@
 
 static int req[2], ack[2];
 
+#if defined(__x86_64__)
 typedef struct {
   int samples;
   int p_hits;
+  atomic_bool done;
+  qos_class_t reported;
+  thread_extended_info_data_t info;
 } probe_arg_t;
+#endif
 
 static void *worker(void *ctx) {
   (void)ctx;
@@ -37,6 +44,13 @@ static void *probe_thread(void *ctx) {
     unsigned a = 0, b = 0, c = 0, d = 0;
     __cpuid_count(0x1a, 0, a, b, c, d);
     unsigned kind = a >> 24;
+    if (i == arg->samples / 2) {
+      mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+      if (pthread_get_qos_class_np(pthread_self(), &arg->reported, NULL) ||
+          thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO,
+                      (thread_info_t)&arg->info, &count) != KERN_SUCCESS)
+        exit(2);
+    }
     if (kind == 0x40)
       p++;
     else if (kind != 0x20)
@@ -47,13 +61,14 @@ static void *probe_thread(void *ctx) {
   if (acc == 0xdeadbeefULL)
     fprintf(stderr, ".");
   arg->p_hits = p;
+  atomic_store(&arg->done, 1);
   return NULL;
 }
 
-static int measure_isolated(qos_class_t qos, int samples) {
+static int measure_isolated(const char *name, qos_class_t qos, int samples) {
   pthread_attr_t attr;
   pthread_t th;
-  probe_arg_t arg = {samples, 0};
+  probe_arg_t arg = {.samples = samples, .done = 0};
   if (pthread_attr_init(&attr))
     exit(2);
   if (pthread_attr_set_qos_class_np(&attr, qos, 0))
@@ -61,8 +76,14 @@ static int measure_isolated(qos_class_t qos, int samples) {
   if (pthread_create(&th, &attr, probe_thread, &arg))
     exit(2);
   pthread_attr_destroy(&attr);
+  // Joining a running worker donates the waiter's priority on Darwin.
+  while (!atomic_load(&arg.done))
+    usleep(1000);
   if (pthread_join(th, NULL))
     exit(2);
+  printf("\"%s_qos\":{\"requested\":%u,\"reported\":%u,"
+         "\"pth_priority\":%d,\"pth_curpri\":%d},",
+         name, qos, arg.reported, arg.info.pth_priority, arg.info.pth_curpri);
   return arg.p_hits;
 }
 #endif
@@ -74,10 +95,11 @@ int main(int argc, char **argv) {
     return 2;
   if (!ipc_only) {
 #if defined(__x86_64__)
-    int ui = measure_isolated(QOS_CLASS_USER_INTERACTIVE, n);
-    int bg = measure_isolated(QOS_CLASS_BACKGROUND, n);
-    int utility = measure_isolated(QOS_CLASS_UTILITY, n);
-    printf("{\"utility_p\":%d,\"utility_e\":%d,\"ui_e\":%d,\"bg_e\":%d,",
+    printf("{");
+    int ui = measure_isolated("ui", QOS_CLASS_USER_INTERACTIVE, n);
+    int bg = measure_isolated("bg", QOS_CLASS_BACKGROUND, n);
+    int utility = measure_isolated("utility", QOS_CLASS_UTILITY, n);
+    printf("\"utility_p\":%d,\"utility_e\":%d,\"ui_e\":%d,\"bg_e\":%d,",
            utility, n - utility, n - ui, n - bg);
     printf("\"ui_p\":%d,\"bg_p\":%d,", ui, bg);
 #else
