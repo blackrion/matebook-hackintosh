@@ -953,9 +953,13 @@ __attribute__((noinline)) static void nvmtl_db_cmd_bind_set(nvk_cmdbuf *c, nvk_p
     if (fetch) { pthread_mutex_lock(&g_desc_lock); nvmtl_db_fetch_offsets_locked(); pthread_mutex_unlock(&g_desc_lock); }
     const uint32_t al = g_db_align ? g_db_align : 64;
     uint32_t foff = 0, toff[2] = { 0, 0 };
+    // A zero-byte, empty stage always uses NVMTL_DB_EMPTY_OFF. Leave its dirty bits pending for the
+    // next layout that reads them. A separate table set still needs the stage's invalidation pass,
+    // even with no direct descriptors. Pushed addresses are read from the live slots below.
     if (!s || !pl0 || !pl1 || (fetch && (!g_db_fetch_ready || !g_dummyImg.view)) ||
         nvmtl_db_reserve(s, nvmtl_db_worst(pl0, pl1, (fetch ? g_db_fetch_size : 0) + (tv ? tv->size + al : 0) + (tf ? tf->size + al : 0))) ||
-        nvmtl_db_stage(c, s, 0, pl0, lp->tabneed[0]) || nvmtl_db_stage(c, s, 1, pl1, lp->tabneed[1]) ||
+        ((pl0->n || pl0->size || tv) && nvmtl_db_stage(c, s, 0, pl0, lp->tabneed[0])) ||
+        ((pl1->n || pl1->size || tf) && nvmtl_db_stage(c, s, 1, pl1, lp->tabneed[1])) ||
         (tv && nvmtl_db_table_set(c, s, 0, tv, lp->tabneed[0], &toff[0])) ||
         (tf && nvmtl_db_table_set(c, s, 1, tf, lp->tabneed[1], &toff[1]))) goto fail;
     if (fetch_draw || (p->fetch_zero && s->fz_gen != s->gen)) {
