@@ -133,6 +133,7 @@ static NSError *nvmtl_part_error(int result, NSString *other) {
 static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
     nvmtl_inflight *const f = part->inflight;
     part->inflight = NULL;
+    if (st_ring) part->commands.profile.flags |= ST_AHEAD;
     const int r = nvmtl_vk_submit_finish(f);
     atomic_fetch_sub(&gsub_inflight, 1);
     if (r == 0) nvmtl_vk_inflight_free(f);
@@ -420,7 +421,15 @@ static BOOL nvmtl_ws_register_ids(NVMTLCommandBuffer *cb, NSMutableSet *ids) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
         NSMutableArray<NSNumber *> *added = [NSMutableArray new];
         for (NSNumber *n in ids.allObjects) {
+            const uint64_t mark = st_ring ? st_now() : 0;
             if (nvmtl_ws_mark(n.unsignedIntValue, YES)) {
+                // Snapshot the token under the pending-holds lock. Another commit can
+                // replace it before the ahead pass or the worker takes this part.
+                if (st_ring) for (NVMTLSubmissionPart *part in cb->_parts) {
+                    NVSubmitProfile *p = &part->commands.profile;
+                    if (p->iosurface_id != n.unsignedIntValue) continue;
+                    p->mark_ns = mark; p->producer_seq = nvmtl_ws_tokens[n].unsignedLongLongValue;
+                }
                 [nvmtl_ws_pending_holds addObject:n];
                 [added addObject:n];
             } else if (!hasWaitEvent) {
@@ -449,6 +458,25 @@ static BOOL nvmtl_ws_register_ids(NVMTLCommandBuffer *cb, NSMutableSet *ids) {
     return YES;
 }
 static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
+    if (st_ring) {
+        const uint64_t cid = ft_id(cb);
+        unsigned index = 0, wait = 0;
+        for (NVMTLSubmissionPart *part in cb->_parts) {
+            ++index;
+            if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+            if (part->waitEvent) wait = ST_WAIT;
+            if (!part->commands.cb) continue;
+            NVSubmitProfile *p = &part->commands.profile;
+            p->cb = cid; p->queue = (uintptr_t)(__bridge void *)cb->_queue;
+            p->part = index; p->parts = (uint32_t)cb->_parts.count;
+            p->encoders = part->encoders;
+            p->flags |= wait | (part->signalEvent ? ST_SIGNAL : 0);
+            wait = 0;
+            for (NVMTLTexture *t in part->surfaces) if (t->_surf) {
+                if (!p->surface_count++) p->iosurface_id = IOSurfaceGetID(t->_surf);
+            }
+        }
+    }
     if (!nvmtl_ws_kernel_waits()) return;
     NSMutableSet *ids = nil;
     for (NVMTLSubmissionPart *part in cb->_parts) {
@@ -1105,6 +1133,7 @@ static int nvmtl_skip_empty_on(void) {
         BOOL held = !self_ && [event respondsToSelector:@selector(signaledValue)]
             && ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)) >= value;
         if (self_ || held) {
+            if (st_ring) _c.profile.flags |= ST_WAIT | ST_FOLDED;
             if (_g79C2C && nvmtl_g79_on(NVMTL_G79_WFOLD)) { _g79Owed = YES; nvmtl_g79_count(G79C_WAITFOLD); }
             else if (_c.cb) { nvmtl_vk_cmd_barrier(&_c); _g79Owed = NO; _g79C2C = NO; }
             nvmtl_g79_count(self_ ? G79C_WAITSELF : G79C_WAITHELD);
@@ -1119,6 +1148,7 @@ static int nvmtl_skip_empty_on(void) {
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
+        if (st_ring) _c.profile.flags |= ST_SIGNAL;
         if (!_g79Sig) _g79Sig = [NSMutableArray new];
         if (!_g79Promised) _g79Promised = [NSMutableArray new];
         [_g79Sig addObject:@[event, @(value)]]; [_g79Promised addObject:@[event, @(value)]];
@@ -1692,6 +1722,7 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
             }
             nvmtl_fold_release(part);
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+            if (st_ring) st_settle(part->commands.subseq, published ? 0 : -1);
             if (sc_on_worker && nvmtl_sc_on()) atomic_fetch_add(&sc_w_pub_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - scf1);
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }

@@ -5,6 +5,7 @@
  */
 
 #pragma once
+#include "NVMTLSubmitTrace.h"
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
@@ -179,6 +180,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[2];
                  void *pc_table_layout; uint32_t pc_table_valid;
                  uint64_t pc_table_values[2][NVMTL_PC_TABLE_MAX];
+                 NVSubmitProfile profile;
                  uint64_t subseq;   /* its submission's number on the queue (nvmtl_sub_done); 0 = not submitted */
                  void *kt_pool; unsigned kt_n, kt_open;   /* NVMTL_KTIME: a timestamp pair around each dispatch */
                  const void *kt_p[64]; uint32_t kt_tg[64]; uint64_t kt_thr[64];

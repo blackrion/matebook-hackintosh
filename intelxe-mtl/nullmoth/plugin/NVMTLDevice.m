@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
+#define NVMTL_SUBMIT_IMPLEMENTATION 1
 #include "nvmtl_uma.h"
 #include <pthread.h>
 #include <stdatomic.h>
