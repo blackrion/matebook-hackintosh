@@ -225,6 +225,7 @@ static void nvmtl_surface_register_writes_locked(NVMTLCommandBuffer *cb) {
             NVMTLPendingSurfaceWrite *write;
             _Atomic uint64_t *count = nvmtl_uma_writer_count(t);
             if (count) {
+                cb->_umaRegisteredWrites = YES;
                 NVMTLUMAPendingSurfaceWrite *uma = [NVMTLUMAPendingSurfaceWrite new];
                 uma->count = count;
                 atomic_fetch_add(count, 1);
@@ -599,6 +600,9 @@ static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     (void)nvmtl_ws_publish_settled(settled, nil);
 }
 static void nvmtl_surface_finish_writes_locked(NVMTLCommandBuffer *cb) {
+    // Completed parts have already been released. Only a buffer that registered
+    // writes can own a key in this queue, even after another writer replaces it.
+    if (!cb->_umaRegisteredWrites && nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086) return;
     NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
     for (id key in [writes.allKeys copy]) {
         NVMTLPendingSurfaceWrite *write = writes[key];
