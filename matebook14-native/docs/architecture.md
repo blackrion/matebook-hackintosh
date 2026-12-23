@@ -17,6 +17,17 @@ MADT 校验签名、长度、校验和、x2APIC 记录、NMI 及精确拓扑。�
 
 六个配置均在临时目录生成。daily-native 为静态基线，lab-e1-zerocopy 添加 intelxe_surfvram=2，lab-ui-pcore 去掉 -hctput，[lab-s0ix](../drivers/integrations/sleep-lab/README.md) 仅供独立 USB，增加四个实验表、S0ixStandby 和六个启动参数，lab-nmtrust 仅增加禁用的审校条目，lab-no-ec-patch 只关闭 AppleACPIEC 补丁。[审计工具](../drivers/integrations/trust/audit.py)默认 dry-run，只检查临时目录中已有构建的 plist、签名、kmod 与哈希。ocvalidate 只验证配置结构，不确认 EFI 资源齐全或可启动。
 
+### USB 与内置 OC_ESP 实测记录（2026-12-23）
+
+**本机实测（25G342）**。经独立 USB 验证后，内置 OC_ESP 已采用 Step 3B 基线。下列结果限于该机已部署的配置，仓库中的 `daily-native` 仍是离线模板。
+
+- **平台驱动**。`FLMHPlatform 1.0.0`（`A434A59A-DCE3-3054-A19A-7CBA1FABC32A`）已替换 `FLMHHybridPM 0.5.1`。实测 `route=1`、`epp=48/128`，七域 SMC 遥测以原子快照发布，能标识过期读数并按需刷新。
+- **原生背光**。`IntelXeFB`（`9123522`，UUID `61017F14-AA88-3444-BA8E-410AC851F8FD`）在无 `PNLF`、无 `AppleIntelPanelA` 的情况下原生匹配 `AppleBacklightDisplay`。`AppleBacklightExpert` 的 `dsyp`、`brightness`、`linear-brightness` 和 `*-probe` 属性齐全。实际拖动亮度滑块调暗时，DPCD AUX 写入成功 286/286，`aux_fail=0`。
+- **嵌入式控制器**。禁用 `AppleACPIEC` 二进制补丁后，冷启动并进入桌面，电池和 SMC 读数正常。该次 `log show` 和 `dmesg` 中 `AppleACPIEC`、`HWEC`、`ACPI Error`、`EC timeout` 均为零命中。交流电插拔、开合盖和多轮睡眠唤醒尚未签收，`config.template.plist` 保持不变。
+- **AMFI**。移除 `amfi_get_out_of_my_way=0x1` 后，WindowServer、Metal、Vulkan 正常，像素测试 21/21 通过。再移除 `amfi=0x80` 后 USB 启动失败。当前系统进程仍需加载临时签名的 `NVMTLDriver.bundle` 和 `libvulkan_intel.dylib`，救援与日用基线均保留 `amfi=0x80` 和 `AMFIPass`。该次试验未单独移除 `AMFIPass`，无法据此确定失败的具体加载环节。
+
+**离线验证**仅覆盖配置、表结构和宿主测试。**白果对照缺口**为同场 Apple Silicon ProMotion 120 Hz 实机 JSON，以上记录不能证明原生性能对等。
+
 ### 原厂表验收
 
 从本模块运行 `python3 -B board/flmh-2024/acpi/check_dsdt.py /path/to/DSDT.aml`。只使用目标 BIOS 的可信原始表。检查器校验签名、表长、校验和，通过 ACPICA load-only 命名空间核对以下六个零参数方法各有一个定义、目标名空闲。只输出输入摘要与作用域结果，不生成 AML 或补丁。

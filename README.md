@@ -63,25 +63,32 @@ matebook-hackintosh/
 
 ## 3. 本机实测基线与六大原生标尺状态（2026-12-23）
 
-> 严格遵循证据分层：**离线结果**（编译/单测/静态验证）、**本机实测**（当前 `25G342` 实时运行内核采集）与 **白果原生对照**（缺实机对照项诚实标明缺口）。
+**本机实测（25G342）**。已启用 `intelxe_surfvram=2` 和 Tile4 DPT，加载 `FLMHPlatform 1.0.0`。已部署的 `NVMTLDriver.bundle` UUID 为 `7A8CAABB-0E2C-3F5E-AFF3-A2F50C77CBD2`，`IntelXeFB.kext` UUID 为 `61017F14-AA88-3444-BA8E-410AC851F8FD`。USB 与内置 OC_ESP 的引导、背光和 EC 验证范围见[板级实测记录](matebook14-native/docs/architecture.md)。
 
-### 本机核心微基准实测（`matebook14-native/tools/perf-suite/`）
+| 测试 | 本机结果 |
+|---|---|
+| `metal_pixel_regression` | **21 / 21 PASS** |
+| `gpu_uma_bw` | `surface_roundtrip_us = 796.3 µs`，较优化前的 1,622.5 µs 降低 **50.9%**。另做 75 对交错测试，往返中位数为 817.4 µs，`full` 中位数为 565.9 µs |
+| `gpu_uma_bw` 吞吐 | `glass9 = 1.005 Gpixel/s`，`vec4 = 32.52 GB/s` |
+| `./hacktion bench display --gui`（120 Hz Liquid Glass 拖窗） | 平均 119.01 FPS，帧间隔 p50 为 8.332 ms，p95 为 8.402 ms，`over_16.67ms = 0.28%` |
+| 同轮显示计数 | `mark over_8333us = 0`，`underruns = 0`，`plane_faults = 0` |
 
-| 评测项 | 本机实测结果（`25G342` 当前运行内核） | 原生诊断结论 |
+往返耗时不能单独证明跨进程直扫。`mark` 与拖窗帧间隔的统计范围不同，拖窗仍有长帧。
+
+### 既有本机记录（未随本轮图形测试复测）
+
+| 评测项 | 本机结果 | 采样说明 |
 |---|---|---|
-| **Metal / CoreImage / CARenderer 像素契约** | **`21 / 21 PASS`** | 渐变、多纹理、R8 mip、三角形、Threadgroup 共享内存、FP16、高斯模糊与 `IOSurface` 读写零像素偏差 |
-| **CPU LPDDR5X UMA 内存带宽（`cpu_mem_bw`）** | Read **`49.06 GB/s`** · Triad **`38.01 GB/s`** · Copy **`36.29 GB/s`** · Write **`31.93 GB/s`** | 跨缓存大工作集实测基线已建立，供后续 SoC/内存频点与核间并发调优对照 |
-| **GPU Metal UMA 带宽与毛玻璃吞吐（`gpu_uma_bw`）** | `vec4` **`17.53 GB/s`** · 9-tap 模糊 **`0.531 Gpixel/s`** · `IOSurface` 往返 **`2,162.7 µs`** | **直接暴露出当前运行旧内核未开 E1 (`surfvram=0`) 的 `2.16 ms` 跨表面往返开销**，部署新栈 + 开启 `intelxe_surfvram=2` 后重点验收该项跃升 |
-| **异构 CPU UI 唤醒延迟（`scheduler_qos_bench`）** | UI IPC 往返 **P99 `20.20 µs`** | 唤醒响应达微秒级；`lab-ui-pcore` 实验槽已就绪，用于消除 `-hctput` 后台溢出对持续计算型 UI 线程的 P 核抢占 |
-| **CoreAudio 实时音频稳定性（`coreaudio_rt_probe`）** | 周期抖动 **P99 `58.41 µs`** · 迟到 **`0`** · Overload **`0`** | 实时音频链路干净稳定 |
-| **后台系统守护进程卫生** | `PerfPowerServices=0.0%` · `coreaudiod=0.0%` · `airportd=0.0%` · `bluetoothd=0.0%` | 零后台异常重试偷算力 |
+| **CPU LPDDR5X UMA 内存带宽（`cpu_mem_bw`）** | Read **`49.06 GB/s`** · Triad **`38.01 GB/s`** · Copy **`36.29 GB/s`** · Write **`31.93 GB/s`** | 跨缓存大工作集 |
+| **异构 CPU UI 唤醒延迟（`scheduler_qos_bench`）** | UI IPC 往返 **P99 `20.20 µs`** | UI IPC 往返 |
+| **CoreAudio 实时音频稳定性（`coreaudio_rt_probe`）** | 周期抖动 **P99 `58.41 µs`** · 迟到 **`0`** · Overload **`0`** | 本次采样窗口 |
+| **后台系统守护进程卫生** | `PerfPowerServices=0.0%` · `coreaudiod=0.0%` · `airportd=0.0%` · `bluetoothd=0.0%` | 进程 CPU 占用快照 |
 
----
+**离线验证**覆盖源码、链接、配置结构和宿主测试，无法验证启动与唤醒。**白果对照缺口**仍为同场 Apple Silicon ProMotion 120 Hz 实机数据，当前结果不足以签收整机原生对等。
 
-## 4. 通往 120 Hz 果冻级丝滑的下一步授权部署闭环
+## 4. 下一步验证
 
-当前所有源码级修复与新架构（`IntelXeFrameTrace`、`XeMtlSwapLease`、VBlank 相位 seqlock、Tile4 动态重查、`NMXAccel` 滚动窗口与等待来源归因、`FLMHPlatform 1.0.0`、`matebook14-native` 评测套件）均已完成离线编译与单元测试验证。当前运行内核仍为部署前旧二进制（`IntelXeFB` UUID 漂移且 `surfvram=0`）：
-
-1. **备份与授权部署新驱动栈**：在核验 APFS 快照与独立 U 盘/EFI 备份后，经机主授权部署最新编译的 `IntelXe.kext`、`IntelXeFB.kext`、`NMXAccel.kext`、`NMXAGDC.kext`、`NVMTLDriver.bundle` 与 `FLMHPlatform.kext`。
-2. **单变量开启 Wave E1 + E2 全链路零拷贝与 `lab-ui-pcore`**：在独立实验引导项启用 `intelxe_surfvram=2` 并对比移除 `-hctput`，重启后运行 `./hacktion status` 与 `./hacktion bench display --gui`（3 轮 × 30s），验收 `R_flip (dhw==1) >= 99.9%`、`direct_scanout=true`、`IOSurface` 往返降至亚毫秒以及 `mark` 77 ms 长尾归零。
-3. **补齐同场白果 120 Hz ProMotion 对照样本**：按 [matebook14-native/docs/benchmarks.md](matebook14-native/docs/benchmarks.md) 协议导入真白果对照 JSON，完成最终 `--mode signoff` 全绿签收。
+1. **AppleACPIEC** 关闭补丁后已通过冷启动和桌面检查。补测交流电插拔、电池放电、开合盖与多轮睡眠唤醒，完成对照前保留模板原状。
+2. **深睡眠** 仅在独立实验 U 盘验证 `lab-s0ix`，记录低功耗驻留和唤醒后显示、输入、网络与传感器恢复情况。
+3. **内核时延** 在 `xe_core.cpp` 分别追踪 `umaSurfaceCopy` 约 1 ms 的耗时、约 143 µs 的唤醒延迟及 `nophase` 样本，核对其与拖窗长帧的关联。
+4. **原生对照** 按[评测协议](matebook14-native/docs/benchmarks.md)采集同场 Apple Silicon ProMotion 120 Hz JSON，再运行 `--mode signoff` 核对差距。
