@@ -14,6 +14,12 @@ void nvlog(const char *fmt, ...);
 #import "NVMTLObjects.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#if NVMTL_RELEASE
+// Release never enables per-draw tracing or dump requests. Fold both checks at the call sites so
+// binding a resource need not read the poll clock or touch the thread-local pipeline dump flag.
+static inline int nvmtl_trace_on(void) { return 0; }
+static inline int nvmtl_dump_request_on(void) { return 0; }
+#else
 /* perf2: the trace check every bind and draw makes (64 call sites) is an inline load and compare while tracing is off and
    the 250 ms poll is not due (WAS: a call that read the clock and an env cache each time: nvtrace_floats alone was 19% of
    setVertexBuffer in the gl_bind profile, 2026-10-30). The slow path keeps the old answer and refreshes these two. */
@@ -24,6 +30,7 @@ static inline int nvmtl_trace_on(void) {
     if (__builtin_expect(!g_trace_hot && nvmtl_poll_ns() < g_trace_recheck, 1)) return 0;
     return nvmtl_trace_on_slow();
 }
+#endif
 static void nvtrace_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // Guard the call site: converting NSString arguments on every draw is expensive
 // even when the trace writer immediately returns without emitting anything.
@@ -1137,11 +1144,8 @@ static void nvmtl_storage_twins_out(NVMTLCommandBuffer *cb) {
 }
 static int g_trace_lines;
 static int g_trace_bigonly, g_trace_mute;
+#if !NVMTL_RELEASE
 static int nvmtl_trace_on_slow(void) {
-#if NVMTL_RELEASE
-    g_trace_hot = 0; g_trace_recheck = UINT64_MAX;
-    return 0;   // the request files are refused in release builds (nvmtl_rel_access), so tracing never turns on
-#endif
     static uint64_t next; static int on;
     uint64_t now = nvmtl_poll_ns();
     static int cap = 2500;
@@ -1156,6 +1160,7 @@ static int nvmtl_trace_on_slow(void) {
     g_trace_recheck = next; g_trace_hot = on;
     return on && !g_trace_mute && g_trace_lines < cap;
 }
+#endif
 static int nvtrace_scope(uint32_t w, uint32_t h) { int was = g_trace_mute; g_trace_mute = 0; (void)nvmtl_trace_on();
     g_trace_mute = g_trace_bigonly && (w < 1000 || h < 100); return was; }
 static void nvtrace_emit(const char *fmt, ...) {
@@ -1383,6 +1388,7 @@ static void nvmtl_census(const char *what, uint32_t w, uint32_t h, int surf) {
     nvlog("G14 census: %s %ux%u iosurface=%d (first time in this process)", what, w, h, surf);
 }
 static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint32_t w, uint32_t h);
+#if !NVMTL_RELEASE
 /* perf2: the dump-request flag, polled every 250 ms, shared by the per-bind dump hooks (each kept a poll of its own: three
    clock reads and compares per texture bind) */
 static int nvmtl_dump_request_on(void) {
@@ -1391,6 +1397,7 @@ static int nvmtl_dump_request_on(void) {
     if (__builtin_expect(now >= next, 0)) { next = now + 250000000ull; on = nvmtl_diag_flag("dump-request"); }
     return on;
 }
+#endif
 static void nvmtl_surface_cpu_dump(__unsafe_unretained NVMTLTexture *rt) {
     if (!nvmtl_dump_request_on() || !rt || !rt->_surf || IOSurfaceGetBytesPerElement(rt->_surf) != 4 || IOSurfaceGetPlaneCount(rt->_surf) > 1) return;
     if (IOSurfaceLock(rt->_surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { static int said; if (!said++) nvlog("G16 cpu dump: IOSurfaceLock failed"); return; }
@@ -4820,8 +4827,10 @@ __attribute__((noinline)) static void nvmtl_ps_bindfns_slow(__unsafe_unretained 
         if (!selected) return NO;
     }
     nvmtl_retain_resource(_cb, selected);
+#if !NVMTL_RELEASE
     if (t_pso_dump) { t_pso_dump = 0; nvmtl_pso_dump(selected, (NVMTLFunction *)_ps->_descriptor.fragmentFunction,
                                                      (NVMTLFunction *)selected->_descriptor.fragmentFunction); }
+#endif
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
     if (!__atomic_load_n(&_ps->_bindFnReady, __ATOMIC_ACQUIRE)) nvmtl_ps_bindfns_slow(_ps);
     // _ps (held by this encoder and its command buffer) keeps both functions alive: no retain per draw. Read as plain
