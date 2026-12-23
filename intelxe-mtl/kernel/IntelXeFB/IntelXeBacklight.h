@@ -3,6 +3,26 @@
 #include <stdint.h>
 
 namespace intelxebl {
+// The MateBook's internal eDP link is DDI A. A successful AUX probe alone
+// cannot identify an internal display (external DP sinks can answer too).
+inline bool internalPanel(bool uma, int auxPort, bool probed) {
+	return uma && auxPort == 0 && probed;
+}
+inline bool publishBacklight(bool internal, bool existing, bool handlerReady) {
+	return internal && !existing && handlerReady;
+}
+constexpr uint32_t panelTFT = 2;
+inline bool appleSense(bool internal, int index, uint32_t *type, uint32_t *primary,
+                       uint32_t *extended, uint32_t *display) {
+	if (!internal || index != 0) return false;
+	// No legacy three-pin sense codes on eDP. Tahoe requests only display.
+	if (type) *type = 0;
+	if (primary) *primary = 0;
+	if (extended) *extended = 0;
+	if (display) *display = panelTFT;
+	return true;
+}
+
 // x^2.2 = x*x*fifth_root(x), Q20. No floating point in the kernel.
 inline uint32_t level(uint32_t slider, uint32_t maximum) {
 	if (!slider) return 0;
@@ -81,6 +101,12 @@ struct Panel {
 		active = (mode & 3) == 2 && raw != 0;
 		if (!active) raw = maximum;
 		else if (raw > maximum) { maximum = 0; active = false; return false; }
+		return true;
+	}
+	template<class Aux> bool readLevel(Aux aux, uint32_t &value) const {
+		uint8_t b[2] = {};
+		if (!maximum || !aux(intel ? 0x354 : 0x722, b, intel || wide ? 2 : 1, false)) return false;
+		value = intel ? b[0] + 256u * b[1] : wide ? b[0] * 256u + b[1] : b[0];
 		return true;
 	}
 	template<class Aux> bool write(Aux aux, uint32_t value) {

@@ -65,6 +65,23 @@ static void edidSize() {
 
 static void panel() {
 	using namespace intelxebl;
+	const bool internal = internalPanel(true, 0, true);
+	assert(internal && publishBacklight(internal, false, true));
+	assert(!publishBacklight(internal, true, true) && !publishBacklight(internal, false, false));
+	uint32_t type = 99, primary = 99, extended = 99, display = 99;
+	bool excluded[] = {internalPanel(false, 0, true), internalPanel(true, 1, true),
+	                   internalPanel(true, -1, true), internalPanel(true, 0, false)};
+	for (bool other : excluded) {
+		assert(!publishBacklight(other, false, true));
+		assert(!appleSense(other, 0, &type, &primary, &extended, &display));
+	}
+	assert(!appleSense(internal, 1, &type, &primary, &extended, &display));
+	assert(!appleSense(internal, -1, &type, &primary, &extended, &display));
+	assert(type == 99 && primary == 99 && extended == 99 && display == 99);
+	assert(appleSense(internal, 0, nullptr, nullptr, nullptr, &display) && display == 2);
+	assert(appleSense(internal, 0, nullptr, nullptr, nullptr, nullptr));
+	assert(appleSense(internal, 0, &type, &primary, &extended, &display));
+	assert(!type && !primary && !extended && display == 2);
 	uint8_t regs[0x730] = {};
 	unsigned writes = 0, fail = 0;
 	auto aux = [&](uint32_t addr, uint8_t *b, uint32_t n, bool write) {
@@ -93,6 +110,11 @@ static void panel() {
 	assert(p.probe(aux, 600) && p.intel && p.active && p.raw == 261 && p.maximum == 600 && !writes);
 	assert(p.write(aux, 513) && regs[0x354] == 1 && regs[0x355] == 2 && !regs[0x357]);
 	assert(regs[0x344] == 0x91 && writes == 1 && !p.write(aux, 601));
+	uint32_t actual = 0;
+	assert(p.readLevel(aux, actual) && actual == 513 && writes == 1);
+	fail = 0x354;
+	assert(!p.readLevel(aux, actual) && actual == 513 && writes == 1);
+	fail = 0;
 	regs[0x700] = 3; regs[0x701] = 1; regs[0x702] = 6;
 	regs[0x720] = 0xa1; regs[0x721] = 0x44;
 	regs[0x724] = 12;

@@ -33,6 +33,8 @@ static int gTile4 = 1;
 #include <IOKit/graphics/IODisplay.h>
 #include "IntelXeUma.h"
 #include "IntelXeBacklight.h"
+#include <IOKit/ndrvsupport/IOMacOSVideo.h>
+static_assert(intelxebl::panelTFT == kPanelTFTConnect, "Apple panel sense ABI");
 #include "IntelXeLink.h"
 #include "IntelXeEdid.h"
 #include "IntelXeEdidHpd.h"
@@ -375,6 +377,17 @@ IOPMPowerState kPowerStates[3] = {
 
 class IntelXeFramebufferPipe;   // the second display pipe's framebuffer (below)
 
+// Single MTL internal panel. Sysctl reads never follow an FB pointer or issue AUX.
+struct BacklightCounter {
+	uint32_t value;
+	void add() { __atomic_fetch_add(&value, 1u, __ATOMIC_RELAXED); }
+	void set(uint32_t v) { __atomic_store_n(&value, v, __ATOMIC_RELAXED); }
+	uint32_t get() const { return __atomic_load_n(&value, __ATOMIC_RELAXED); }
+};
+static struct {
+	BacklightCounter published, sense, integer, bklt, writes, failed, requested, readback, valid;
+} gBacklight;
+
 // IODisplay discovers handlers attached to the framebuffer. The native
 // brightness key is longer than the four-character connection selector.
 class IntelXePanelParameters : public IODisplayParameterHandler {
@@ -410,15 +423,20 @@ public:
 		const OSSymbol *key = OSSymbol::withCString(kIODisplayBrightnessKey);
 		bool ok = params && key && IODisplay::addParameter(params, key, 0, 1024) &&
 		          IODisplay::setParameter(params, key, (SInt32)value);
-		if (ok) display->setProperty(kIODisplayParametersKey, params);
+		if (ok) ok = display->setProperty(kIODisplayParametersKey, params);
+		if (ok) display->setProperty(kIODisplayHasBacklightKey, true);
 		OSSafeReleaseNULL(key);
 		OSSafeReleaseNULL(params);
 		return ok;
 	}
 	bool doIntegerSet(OSDictionary *, const OSSymbol *name, UInt32 value) override {
 		IOLockLock(lock);
-		bool ok = fb && name && name->isEqualTo(kIODisplayBrightnessKey) &&
-		       fb->setAttributeForConnection(0, 'bklt', value) == kIOReturnSuccess;
+		// Only brightness is advertised. Commit must not replay an immediate write.
+		bool ok = fb && name && name->isEqualTo(kIODisplayParametersCommitKey);
+		if (fb && name && name->isEqualTo(kIODisplayBrightnessKey)) {
+			gBacklight.integer.add();
+			ok = fb->setAttributeForConnection(0, 'bklt', value) == kIOReturnSuccess;
+		}
 		IOLockUnlock(lock);
 		return ok;
 	}
@@ -433,6 +451,8 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	bool fUma = false;
 	IOBufferMemoryDescriptor *fUmaCur = nullptr, *fUmaHome = nullptr;
 	IntelXePanelParameters *fParameters = nullptr;
+	IOService *fBacklight = nullptr;
+	bool fInternalPanel = false;
 	intelxebl::Panel fPanel;
 	uint32_t fBrightness = 0;
 	bool panelTransfer(bool probe, uint32_t raw) {
@@ -440,21 +460,60 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		const uint32_t ctl = rd(fAux);
 		if (ctl == ~0u) return false;
 		if (!(ctl & AUX_POWER_REQUEST)) { wr(fAux, ctl | AUX_POWER_REQUEST); IODelay(1200); }
-		auto aux = [this](uint32_t a, uint8_t *b, uint32_t n, bool w) { return !dpcdAt(fAux, a, b, n, w); };
+		auto aux = [this](uint32_t a, uint8_t *b, uint32_t n, bool w) {
+			bool done = !dpcdAt(fAux, a, b, n, w);
+			if (w) (done ? gBacklight.writes : gBacklight.failed).add();
+			return done;
+		};
 		bool ok = probe ? fPanel.probe(aux, intelxebl::peakNits(fEdid, fEdidLen)) : fPanel.write(aux, raw);
+		// Sample before giving AUX power back. A read fault does not undo a write.
+		uint32_t actual = 0;
+		bool valid = ok && fPanel.readLevel(aux, actual);
+		if (valid) gBacklight.readback.set(actual);
+		gBacklight.valid.set(valid);
 		if (!(ctl & AUX_POWER_REQUEST)) wr(fAux, rd(fAux) & ~AUX_POWER_REQUEST);
 		return ok;
 	}
 	void panelInit() {
-		if (!fDispLock || !panelTransfer(true, 0)) return;
+		if (!fDispLock || fAuxPort != 0) return;
+		fInternalPanel = intelxebl::internalPanel(fUma, fAuxPort, panelTransfer(true, 0));
+		if (!fInternalPanel) return;
 		fBrightness = intelxebl::slider(fPanel.raw, fPanel.maximum);
+		// Keep IntelXePanelParameters on every MTL internal panel so PNLF
+		// rollback boots preserve the 0..1024 handler instead of falling back
+		// to AppleIntelPanelA's raw table values. Only publish our native
+		// "backlight" service (and enable getAppleSense) when PNLF is absent.
 		fParameters = new IntelXePanelParameters;
 		if (fParameters) {
 			fParameters->fb = this;
 			if (!fParameters->init() || !fParameters->attach(this)) OSSafeReleaseNULL(fParameters);
 		}
+		auto *match = IOService::nameMatching("backlight");
+		if (!match) return;
+		OSIterator *services = IOService::getMatchingServices(match);
+		match->release();
+		// Mirror IOFramebuffer::open: no iterator or no first object means absent.
+		bool present = services && services->getNextObject();
+		OSSafeReleaseNULL(services);
+		if (!intelxebl::publishBacklight(fInternalPanel, present, fParameters != nullptr)) return;
+		// open() caches nameMatching("backlight") globally. Register before
+		// IOFramebuffer::start publishes us. A plain service cannot match
+		// AppleIntelPanelA's IOACPIPlatformDevice personality.
+		IOService *marker = new IOService;
+		if (!marker) return;
+		if (!marker->init() || !marker->attach(this)) { marker->release(); return; }
+		marker->setName("backlight");
+		fBacklight = marker;
+		marker->registerService(kIOServiceSynchronous);
+		gBacklight.published.set(1);
 	}
 	void panelStop() {
+		if (fBacklight) {
+			// IOKit finalization detaches the registered child from its provider.
+			if (!fBacklight->isInactive()) fBacklight->terminate(kIOServiceRequired);
+			OSSafeReleaseNULL(fBacklight);
+			gBacklight.published.set(0);
+		}
 		if (!fParameters) return;
 		fParameters->detachFb();
 		fParameters->detach(this);
@@ -747,6 +806,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	IOLock *fDispLock = nullptr;
 	// A forced unmap may still be sleeping during stop.
 	void free() override {
+		panelStop();
 		if (fDispLock) IOLockFree(fDispLock);
 		IOFramebuffer::free();
 	}
@@ -1989,8 +2049,17 @@ public:
 		}
 		return IOFramebuffer::getAttribute(attribute, value);
 	}
+	IOReturn getAppleSense(IOIndex idx, UInt32 *senseType, UInt32 *primary,
+	                       UInt32 *extended, UInt32 *displayType) override {
+		if (!intelxebl::appleSense(fBacklight != nullptr, idx, senseType, primary, extended, displayType))
+			return IOFramebuffer::getAppleSense(idx, senseType, primary, extended, displayType);
+		gBacklight.sense.add();
+		return kIOReturnSuccess;
+	}
 	IOReturn setAttributeForConnection(IOIndex idx, IOSelect attribute, uintptr_t value) override {
 		if (attribute == 'bklt' && fPanel.maximum && !idx) {
+			gBacklight.bklt.add();
+			gBacklight.requested.set((uint32_t)value);
 			if (value > 1024) return kIOReturnBadArgument;
 			dispLock();
 			uint32_t raw = intelxebl::level((uint32_t)value, fPanel.maximum);
@@ -2239,6 +2308,16 @@ static int intelxefb_tile4 SYSCTL_HANDLER_ARGS {
 	gThumbFB->tileSwitch(value);
 	return 0;
 }
+static int intelxefb_backlight_stats SYSCTL_HANDLER_ARGS {
+	char buf[256];
+	const auto &s = gBacklight;
+	snprintf(buf, sizeof(buf), "published=%u sense=%u integer=%u bklt=%u aux_ok=%u aux_fail=%u requested=%u readback_raw=%u valid=%u",
+	         s.published.get(), s.sense.get(), s.integer.get(), s.bklt.get(), s.writes.get(),
+	         s.failed.get(), s.requested.get(), s.readback.get(), s.valid.get());
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_backlight_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, intelxefb_backlight_stats, "A", "MTL internal panel brightness and AUX writes");
 static int intelxefb_tile4_stats SYSCTL_HANDLER_ARGS {
 	if (!gThumbFB) return ENXIO;
 	char buf[512];
@@ -5026,6 +5105,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (fUma) {
 		sysctl_register_oid(&sysctl__debug_intelxefb_tile4);
 		sysctl_register_oid(&sysctl__debug_intelxefb_tile4_stats);
+		sysctl_register_oid(&sysctl__debug_intelxefb_backlight_stats);
 	}
 	sysctl_register_oid(&sysctl__debug_intelxefb_mode);
 	sysctl_register_oid(&sysctl__debug_intelxefb_cropxy); sysctl_register_oid(&sysctl__debug_intelxefb_crop);
@@ -5134,6 +5214,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (gThumbFB == this) {
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_thumb); sysctl_unregister_oid(&sysctl__debug_intelxefb_peek);
 		if (fUma) {
+			sysctl_unregister_oid(&sysctl__debug_intelxefb_backlight_stats);
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_tile4_stats);
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_tile4);
 		}
