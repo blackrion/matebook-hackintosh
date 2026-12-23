@@ -45,6 +45,7 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
     // marked newest (a CPU lock pages them off, readers see the new VRAM tag) when the part is submitted
     __unsafe_unretained NVMTLTexture *vpub[NVMTL_PART_VPUB_MAX]; unsigned nVpub; BOOL vpubDone;
     NSMutableArray<NVMTLTexture *> *vpubExtra;
+    NVMTLBuffer *umaSnapshot; uint32_t umaSeed;
     int v2state;   // NVMTL_LOCK_V2: the pass / worker hand-off (NVMTL_PART_*, nvmtl_plock.h) that `claimed` was under the class lock
 }
 @end
@@ -821,6 +822,63 @@ static BOOL nvmtl_part_folded_p4(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     for (unsigned i = 0; i < part->nFold; i++) if (part->fold[i] == t) return part->foldP4[i];
     return NO;
 }
+// A shared image normally stays tiled until a CPU lock pages it off. If its last GPU write
+// came back through the CPU pages, take a private snapshot in the new writer's submission.
+// Keep the shared image and its writer fence. Never expose an in-flight copy to a CPU reader.
+static void nvmtl_uma_snapshot(NVMTLSubmissionPart *part) {
+    NVMTLTexture *r = part->vpub[0];
+    if (!r->_i.shared_surface || !nvmtl_direct_publish(r) || r->_plane || r->_scanBuf ||
+        r->_i.bpp != 4 || !r->_i.w || !r->_i.h || r->_i.samples > 1 ||
+        part->commands.in_rp || part->commands.sync_failed) return;
+    if (r->_fmt != MTLPixelFormatBGRA8Unorm && r->_fmt != MTLPixelFormatBGRA8Unorm_sRGB &&
+        r->_fmt != MTLPixelFormatRGBA8Unorm && r->_fmt != MTLPixelFormatRGBA8Unorm_sRGB) return;
+    const size_t tight = (size_t)r->_i.w * 4;
+    // Bound the extra traffic and keep snapshots within the host buffer pool's size class.
+    if (tight > (4u << 20) / r->_i.h) return;
+    @synchronized (nvmtl_surface_sync(r)) {
+        if (!r->_umaReuploaded || IOSurfaceGetSeed(r->_surf) != r->_surfSeed) return;
+        r->_umaReuploaded = NO;
+        if (!nvmtl_surfout_fold() || IOSurfaceGetPlaneCount(r->_surf) > 1 ||
+            IOSurfaceGetWidth(r->_surf) != r->_i.w || IOSurfaceGetHeight(r->_surf) != r->_i.h ||
+            IOSurfaceGetBytesPerElement(r->_surf) != 4 || ![r nvmtlSurfaceCopyable]) return;
+        NVMTLBuffer *snapshot = [NVMTLBuffer new];
+        if (!snapshot || nvmtl_vk_buffer_create(tight * r->_i.h, 1, &snapshot->_b) ||
+            !snapshot->_b.map || snapshot->_b.noncoherent ||
+            nvmtl_vk_cmd_image_to_host(&part->commands, &r->_i, &snapshot->_b, 0, tight)) return;
+        part->umaSnapshot = snapshot;
+        part->umaSeed = r->_surfSeed;
+        part->isyncPublish = NO; // scheduled only after the fence and CPU publication
+    }
+}
+static BOOL nvmtl_uma_publish_snapshot(NVMTLSubmissionPart *part) {
+    NVMTLTexture *r = part->vpub[0];
+    @synchronized (nvmtl_surface_sync(r)) {
+        IOSurfaceRef s = r->_surf;
+        const size_t tight = (size_t)r->_i.w * 4, row = IOSurfaceGetBytesPerRow(s);
+        void *base = IOSurfaceGetBaseAddress(s);
+        uint32_t seed = 0;
+        // A newer writer or device cache can have taken over while the part was in flight.
+        // Leave the pages alone and publish the shared backing normally in that case.
+        if (IOSurfaceGetSeed(s) != part->umaSeed || !base || base != IOSurfaceGetBaseAddressOfPlane(s, 0) ||
+            row != IOSurfaceGetBytesPerRowOfPlane(s, 0) || !nvmtl_range_writable(base, IOSurfaceGetAllocSize(s)) ||
+            IOSurfaceLock(s, kIOSurfaceLockAvoidSync, &seed) != kIOReturnSuccess)
+            return [r nvmtlSurfaceOutDirtied:NO];
+        // A writable lock on Tahoe advances the seed at acquisition. Require exactly
+        // that transition, and no further write through unlock, before tagging the mirror.
+        const uint32_t expected = part->umaSeed + 1u;
+        const BOOL current = seed == expected;
+        if (current) {
+            const uint8_t *src = part->umaSnapshot->_b.map;
+            if (row == tight) memcpy(base, src, tight * r->_i.h);
+            else for (size_t y = 0; y < r->_i.h; ++y) memcpy((uint8_t *)base + y * row, src + y * tight, tight);
+        }
+        if (IOSurfaceUnlock(s, kIOSurfaceLockAvoidSync, &seed) != kIOReturnSuccess) return NO;
+        if (!current || seed != expected) return [r nvmtlSurfaceOutDirtied:NO];
+        r->_surfSeed = seed; r->_surfSynced = YES;
+        r->_surfGen = nvmtl_vram_tag_bump(s, 0, seed);
+        return YES;
+    }
+}
 // NVMTL_HITCH_MS: a surface published while a newer write of it is already sealed ("staleout": the separate copy can pick
 // up that newer write), or after a newer write of it was published ("outoforder": the older pixels overwrite newer ones)
 static void nvmtl_surface_out_order(NVMTLSubmissionPart *part, NVMTLTexture *t) {
@@ -908,7 +966,6 @@ static int nvmtl_skip_empty_on(void) {
         if (part->nSeq < NVMTL_PART_SEQ_MAX) { part->seqTex[part->nSeq] = s; part->seq[part->nSeq++] = __atomic_add_fetch(&s->_surfWSeq, 1, __ATOMIC_ACQ_REL); }
         nvmtl_fold_surface_out(part, s);
     }
-    if (part->isyncPublish) { part->commands.on_submit = nvmtl_part_published_at_submit; part->commands.on_submit_ctx = (__bridge void *)part; }
     // Another process may read an IOSurface once its writer is scheduled: CoreAnimation and Apple's GL (AMOGL, Minecraft)
     // hand a surface to WindowServer after waitUntilScheduled, and Apple's drivers order the compositor's GPU read after
     // the writer's GPU write in the kernel. Nothing here can: WindowServer's surface-in reads the surface's pages, which
@@ -923,6 +980,12 @@ static int nvmtl_skip_empty_on(void) {
         after = e ? e[0] == '1' : !ws;
         nvlog("surface writes: scheduled %s (NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=%s)", after ? "after the surfaces are published (another process may read them then)" : "at submission", e ? e : "unset"); }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
+    // A split, an event or a drawable can require scheduled-at-submit. Preserve that contract.
+    if (part->nVpub == 1 && part->surfaces.count == 1 && after && nvmtl_vk_is_integrated() &&
+        nvmtl_vk_vendor() == 0x8086 && !nvmtl_is_ws() && nvmtl_lock_v2() && !restart && !event &&
+        !_parts.count && !_g79Sig.count && !drawable && !_presentations.count)
+        nvmtl_uma_snapshot(part);
+    if (part->isyncPublish) { part->commands.on_submit = nvmtl_part_published_at_submit; part->commands.on_submit_ctx = (__bridge void *)part; }
     // with implicit sync a folded surface is published at submission instead (nvmtl_part_published_at_submit), and so is a
     // B580 VRAM-shared one (vpub): its readers in other processes wait for this part's fence on the GPU (surface fences)
     // and a CPU lock pages it off only after the kernel has waited for the same fence, so it may be handed over as soon as
@@ -1524,7 +1587,8 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
             if (!nvmtl_is_ws()) nvmtl_publish_folded_part(part);
             for (NVMTLTexture *texture in landed) {
                 nvmtl_surface_out_order(part, texture);
-                if (nvmtl_part_vpub(part, texture)) { if (!part->vpubDone) (void)[texture nvmtlSurfaceOutDirtied:YES]; }   // B580 VRAM-shared
+                if (part->umaSnapshot) { if (!nvmtl_uma_publish_snapshot(part)) published = NO; }
+                else if (nvmtl_part_vpub(part, texture)) { if (!part->vpubDone) (void)[texture nvmtlSurfaceOutDirtied:YES]; }   // B580 VRAM-shared
                 else if (nvmtl_part_folded(part, texture)) { for (unsigned i=0; i<part->nFold; ++i) if (part->fold[i] == texture) { nvmtl_fold_publish_slot(part,i,texture,nil); break; } }   // the part's own commands copied it
                 else if (![texture nvmtlSurfaceOut]) published = NO;
             }
