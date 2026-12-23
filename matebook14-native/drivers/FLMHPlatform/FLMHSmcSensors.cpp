@@ -169,7 +169,7 @@ public:
         const auto ticket = gKbd.inbox.load();
         uint8_t bytes[kbd::hid::size];
         uint16_t level, fade;
-        if (!report || !kbd::hid::valid(type == kIOHIDReportTypeOutput, options, report->getLength()) ||
+        if (!report || !kbd::hid::validSet(type, options, report->getLength()) ||
             report->readBytes(0, bytes, sizeof(bytes)) != sizeof(bytes) ||
             !kbd::hid::decode(bytes, sizeof(bytes), level, fade)) return badReport();
         if (isInactive() || !requestKeyboard(level, ticket)) return kIOReturnNotReady;
@@ -179,14 +179,20 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
-        if (!report || !kbd::hid::valid(type == kIOHIDReportTypeOutput, options, report->getLength()))
-            return badReport();
+        if (!report) return badReport();
+        const auto capacity = report->getLength();
+        if (!kbd::hid::validGet(type, options, capacity)) return badReport();
         uint8_t bytes[kbd::hid::size];
         const auto ticket = gKbd.inbox.load();
         const uint16_t fade = __atomic_load_n(&gHidLast, __ATOMIC_ACQUIRE) >> 16;
         if (isInactive() || __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping ||
             !kbd::hid::encode(ticket, fade, bytes, sizeof(bytes))) return kIOReturnNotReady;
         if (report->writeBytes(0, bytes, sizeof(bytes)) != sizeof(bytes)) return badReport();
+        // IOHIDLibUserClient returns the descriptor length to the caller.
+        if (capacity > sizeof(bytes)) {
+            if (auto *buffer = OSDynamicCast(IOBufferMemoryDescriptor, report))
+                buffer->setLength(sizeof(bytes));
+        }
         __atomic_fetch_add(&gHidGets, 1, __ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }

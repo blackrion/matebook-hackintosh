@@ -140,7 +140,7 @@ static void testKeyboard() {
 static void testHidDescriptor() {
     const auto &bytes = kbd::hid::descriptor;
     unsigned page = 0, usage = 0, bits = 0, count = 0, offset = 0;
-    unsigned low = ~0U, high = 0, depth = 0, outputs = 0, apps = 0;
+    unsigned low = ~0U, high = 0, depth = 0, features = 0, apps = 0;
     for (size_t pos = 0; pos < sizeof(bytes); ) {
         const unsigned prefix = bytes[pos++];
         unsigned n = prefix & 3;
@@ -164,29 +164,33 @@ static void testHidDescriptor() {
                 usage = 0;
                 break;
             case 0x90:
+            case 0xb0:
+                eq("CoreBrightness Feature type", (prefix & 0xfc) == 0xb0 ?
+                   kIOHIDElementTypeFeature : kIOHIDElementTypeOutput, 0x101);
+                eq("Feature item", prefix, 0xb1);
                 eq("inside application", depth, 1);
-                eq("output page", page, 0xff70);
-                eq("Level then LevelFadeSpeed", usage, outputs + 1);
+                eq("feature page", page, 0xff70);
+                eq("Level then LevelFadeSpeed", usage, features + 1);
                 eq("data variable absolute", v, 2);
                 eq("one field", count, 1);
                 eq("16-bit field", bits, 16);
-                eq("aligned bit offset", offset, 16 * outputs);
+                eq("aligned bit offset", offset, 16 * features);
                 eq("unsigned", low, 0);
-                eq("range", high, outputs ? 65535 : 4095);
+                eq("range", high, features ? 65535 : 4095);
                 offset += bits * count;
-                ++outputs;
+                ++features;
                 usage = 0;
                 break;
             case 0xc0:
                 eq("collection closed", depth--, 1);
                 eq("descriptor end", pos, sizeof(bytes));
                 break;
-            default: eq("unexpected item (including report ID or feature)", prefix, 0xff); break;
+            default: eq("unexpected item (including report ID or input)", prefix, 0xff); break;
         }
     }
     eq("one collection", apps, 1);
     eq("balanced descriptor", depth, 0);
-    eq("two outputs", outputs, 2);
+    eq("two features", features, 2);
     eq("exact report length", offset, kbd::hid::size * 8);
 }
 
@@ -195,17 +199,27 @@ static void testHidReports() {
     Controller c {};
     uint8_t bytes[4] = {0xff, 0x0f, 0x34, 0x12};
     uint16_t level = 0, fade = 0;
-    eq("wrong type", hid::valid(false, 0, 4), false);
-    for (unsigned id = 1; id <= 255; ++id) eq("numbered report", hid::valid(true, id, 4), false);
-    eq("upper option flags", hid::valid(true, 0xff00, 4), true);
+    eq("reject input", hid::validSet(kIOHIDReportTypeInput, 0, 4), false);
+    eq("reject output", hid::validSet(kIOHIDReportTypeOutput, 0, 4), false);
+    eq("accept feature", hid::validSet(kIOHIDReportTypeFeature, 0, 4), true);
+    for (unsigned id = 1; id <= 255; ++id) eq("numbered report", hid::validSet(kIOHIDReportTypeFeature, id, 4), false);
+    eq("upper option flags", hid::validSet(kIOHIDReportTypeFeature, 0xff00, 4), true);
+    eq("get rejects output", hid::validGet(kIOHIDReportTypeOutput, 0, 8), false);
+    eq("get rejects numbered report", hid::validGet(kIOHIDReportTypeFeature, 1, 8), false);
+    uint8_t large[8] = {};
+    memset(large, 0xa5, sizeof(large));
+    eq("large get", hid::encode(Mailbox::Ready | 0xabc, 0x1234, large, sizeof(large)), true);
+    const uint8_t expected[] = {0xbc, 0x0a, 0x34, 0x12, 0xa5, 0xa5, 0xa5, 0xa5};
+    eq("only four bytes written", memcmp(large, expected, sizeof(large)), 0);
     eq("null set", hid::decode(nullptr, 4, level, fade), false);
     eq("null get", hid::encode(Mailbox::Ready, 0, nullptr, 4), false);
     eq("unprobed get", hid::encode(c.inbox.load(), 0, bytes, 4), false);
     for (size_t n = 0; n <= 8; ++n) {
+        eq("get buffer length", hid::validGet(kIOHIDReportTypeFeature, 0, n), n >= 4);
+        eq("set payload length", hid::validSet(kIOHIDReportTypeFeature, 0, n), n == 4);
         if (n == 4) continue;
-        eq("report length", hid::valid(true, 0, n), false);
         eq("set length", hid::decode(bytes, n, level, fade), false);
-        eq("get length", hid::encode(Mailbox::Ready, 0, bytes, n), false);
+        eq("get capacity", hid::encode(Mailbox::Ready, 0, large, n), n >= 4);
     }
     eq("max report", hid::decode(bytes, 4, level, fade), true);
     eq("LE level", level, 4095);
