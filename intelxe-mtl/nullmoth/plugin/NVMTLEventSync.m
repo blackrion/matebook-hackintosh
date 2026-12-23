@@ -874,6 +874,27 @@ static void nvmtl_uma_snapshot(NVMTLSubmissionPart *part) {
         }
     }
 }
+#if defined(__x86_64__) && __has_builtin(__builtin_memcpy_inline)
+__attribute__((target("avx2")))
+static void nvmtl_uma_copy_cached(uint8_t *dst, const uint8_t *src, size_t n) {
+    // Two cache lines per iteration, without non-temporal stores. The CPU
+    // consumer can start reading these pages immediately after publication.
+    while (n >= 128) {
+        __builtin_memcpy_inline(dst, src, 128);
+        dst += 128; src += 128; n -= 128;
+    }
+    if (n) memcpy(dst, src, n);
+}
+#endif
+static void nvmtl_uma_copy_snapshot(uint8_t *dst, const uint8_t *src, size_t n) {
+#if defined(__x86_64__) && __has_builtin(__builtin_memcpy_inline)
+    if (__builtin_cpu_supports("avx2")) {
+        nvmtl_uma_copy_cached(dst, src, n);
+        return;
+    }
+#endif
+    memcpy(dst, src, n);
+}
 static BOOL nvmtl_uma_publish_snapshot(NVMTLSubmissionPart *part) {
     NVMTLTexture *r = part->vpub[0];
     @synchronized (nvmtl_surface_sync(r)) {
@@ -893,7 +914,7 @@ static BOOL nvmtl_uma_publish_snapshot(NVMTLSubmissionPart *part) {
         const BOOL current = seed == expected;
         if (current) {
             const uint8_t *src = part->umaSnapshot->_b.map;
-            if (row == tight) memcpy(base, src, tight * r->_i.h);
+            if (row == tight) nvmtl_uma_copy_snapshot(base, src, tight * r->_i.h);
             else for (size_t y = 0; y < r->_i.h; ++y) memcpy((uint8_t *)base + y * row, src + y * tight, tight);
         }
         if (IOSurfaceUnlock(s, kIOSurfaceLockAvoidSync, &seed) != kIOReturnSuccess) return NO;
