@@ -4,7 +4,9 @@ import argparse, json, subprocess, sys, re
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "frame-pacing"))
+from parity_gate import combine, parity_checks, verdict
 from scheduler_qos_bench import placement_delta
+from smc_snapshot import SMC_DOMAINS, fresh_snapshot, smc_domains
 from report import TILE, e1_ok, finite, report, tile_ok
 
 
@@ -23,67 +25,24 @@ def live():
             "intelxe.surfvram_stats",
             "intelxe.disp_boost_stats",
             "flmhpm.route",
-            "flmhpm.smc",
             "nmxaccel_present_window",
             "nmxaccel_present_us",
             "nmxaccel_vbl_miss",
         )
     }
 
+    raw["flmhpm.smc"], refresh = fresh_snapshot()
+
     def number(key, pattern):
         m = re.search(pattern, raw[key] or "")
         return int(m[1]) if m else None
 
     return dict(
-        raw=raw,
+        raw=raw, smc_refresh=refresh,
         route=number("flmhpm.route", r"^(\d+)$"),
         e1=number("intelxe.surfvram_stats", r"surfvram (\d+)"),
         age_ms=number("flmhpm.smc", r"\bage_ms=(\d+)"),
     )
-
-
-SMC_DOMAINS = ("pkg_temp", "gt_temp", "p_pkg", "p_ia", "p_gt", "fan0", "fan1")
-
-
-def smc_domains(raw):
-    """Keep legacy readings visible without treating ambiguous zeros as valid."""
-    text = raw.get("flmhpm.smc") if isinstance(raw, dict) else None
-    fields = {}
-    for token in text.split() if isinstance(text, str) else ():
-        key, sep, value = token.partition("=")
-        if sep:
-            fields[key] = value if key not in fields else ""
-    fans = fields.get("fans", "").split("/")
-    result = {}
-    for name in SMC_DOMAINS:
-        state = fields.get(name + "_state")
-        age = fields.get(name + "_age_ms", "")
-        age = int(age) if re.fullmatch(r"[0-9]{1,20}", age) else None
-        value = fields.get(name)
-        if value is None and name.startswith("fan") and len(fans) == 2:
-            value = fans[int(name[-1])]
-        suffix = "mW" if name.startswith("p_") else ""
-        match = re.fullmatch(r"(-?[0-9]{1,6})" + suffix, value or "")
-        value = int(match[1]) if match else None
-        limit = 250000 if suffix else 65535 if name.startswith("fan") else 255
-        status = "unverified"
-        if state in ("hw_read_failed", "stale") or (value is not None and value < 0):
-            status = "failed"
-        elif state == "valid" and age is not None and value is not None:
-            status = "valid" if age <= 2000 and value <= limit else "failed"
-        vsmc = fields.get("vsmc")
-        if (vsmc is not None and vsmc != "1") or (status == "valid" and vsmc != "1"):
-            status = "failed"
-        if (name == "gt_temp" and fields.get("gt_valid") == "0") or (
-            name.startswith("fan") and fields.get("fan_valid") == "0"
-        ):
-            status = "failed"
-        result[name] = dict(state=state, age_ms=age, value=value, status=status)
-    return result
-
-
-def nonempty(x):
-    return isinstance(x, str) and bool(x.strip())
 
 
 def independent(stats):
@@ -129,18 +88,26 @@ def raw_matches(evidence, runs):
 
 
 def evaluate(e):
-    def between(key, lo, hi):
-        x = e.get(key)
-        return finite(x) and lo <= x <= hi
+    def check(ok, reason):
+        return verdict("PASS", "verified") if ok else verdict("FAIL", reason)
 
-    def yes(*keys):
-        return all(e.get(k) is True for k in keys)
+    def field(key, predicate):
+        if e.get(key) is None:
+            return verdict("UNVERIFIED", "missing")
+        return check(predicate(e[key]), "invalid or outside threshold")
+
+    def ranges(**limits):
+        return {k: field(k, lambda x: finite(x) and lo <= x <= hi)
+                for k, (lo, hi) in limits.items()}
 
     def zero(*keys):
-        return all(between(k, 0, 0) for k in keys)
+        return ranges(**dict.fromkeys(keys, (0, 0)))
 
-    def positive(k):
-        return between(k, 1, 10**12)
+    def positive(*keys):
+        return ranges(**dict.fromkeys(keys, (1, 10**12)))
+
+    def yes(*keys):
+        return {k: field(k, lambda x: x is True) for k in keys}
 
     runs = e.get("drag", [])
     try:
@@ -157,90 +124,78 @@ def evaluate(e):
     if not isinstance(hc, dict):
         hc = {}
     placement = placement_delta(hc.get("before"), hc.get("after"))
+    missing_drag = runs is None or (
+        isinstance(runs, list) and len(stats) == len(runs) < 3
+        and all(x["ultimate"] and x["no_vbl_miss"] and x["seconds"] >= 30 for x in stats)
+    )
+    display = verdict("UNVERIFIED", "missing drag windows") if missing_drag else check(
+        windows_ok and all(x["no_vbl_miss"] and x["seconds"] >= 30 for x in stats),
+        "invalid windows, pacing, duration or VBlank misses",
+    )
+    tile = verdict("UNVERIFIED", "missing drag windows") if missing_drag else check(
+        raw_ok and all(x.get("direct_scanout") and x.get("e1_active") for x in stats),
+        "invalid windows, raw counters, scanout or E1",
+    )
+    scheduler = ranges(route=(1, 1), samples_each=(1, 10**12), ui_p=(0, 10**12),
+                       bg_p=(0, 10**12), ui_residency=(0.95, 1), spill_penalty=(0, 0.2),
+                       pipe_rtt_p99_us=(0, 1000))
+    if placement["status"] != "observed":
+        scheduler["placement"] = verdict("UNVERIFIED", placement["reason"])
+    if all(e.get(k) is not None for k in ("samples_each", "ui_p", "bg_p", "ui_residency", "spill_penalty")):
+        scheduler["distribution"] = check(
+            all(type(v) is int for v in (n, ui, bg))
+            and 1 <= n <= 10**12 and 0 <= ui <= n and 0 <= bg <= n
+            and finite(e["ui_residency"]) and finite(e["spill_penalty"])
+            and abs(ui / n - e["ui_residency"]) <= 1e-6
+            and abs(0.2 * bg / n - e["spill_penalty"]) <= 1e-6
+            and 100 * ui - 20 * bg >= 95 * n
+            and e["ui_residency"] - e["spill_penalty"] >= 0.95,
+            "inconsistent counts or score below 0.95",
+        )
+    io = {**ranges(age_ms=(0, 2000)), **positive("cycles"),
+          **zero("overloads", "late", "io_errors"),
+          "synthetic": check(e.get("synthetic", False) is False, "synthetic input"),
+          "smc_valid": check(e.get("smc_valid", True) is True, "invalid SMC flag")}
+    for key, domain in domains.items():
+        if domain["status"] != "valid":
+            state = "FAIL" if domain["status"] == "failed" else "UNVERIFIED"
+            reason = domain["state"] or domain["status"]
+            if reason == "valid":
+                reason = f"age {domain['age_ms']} ms exceeds 2000 ms" if (
+                    domain["age_ms"] is not None and domain["age_ms"] > 2000
+                ) else "invalid value or SMC provider"
+            io[key] = verdict(state, reason)
     layers = {
-        "display": windows_ok
-        and all(x["no_vbl_miss"] and x["seconds"] >= 30 for x in stats)
-        and zero("poll_fallback", "vbl_miss"),
-        "tile4": raw_ok
-        and all(x.get("direct_scanout") and x.get("e1_active") for x in stats)
-        and between("e1", 2, 2)
-        and between("dpt_enabled", 1, 1)
-        and positive("t4_flips")
-        and positive("imports")
-        and zero(
-            "copy_failures", "plane_faults", "underruns", "ats_faults", "fault_fallback"
-        ),
-        "gpu": positive("present_n")
-        and positive("floor_mhz")
-        and between("mark_p99_us", 0, 8333)
-        and between("fence_p99_us", 0, 8333)
-        and zero("fence_timeout"),
-        "scheduler": placement["status"] == "observed"
-        and between("route", 1, 1)
-        and all(type(v) is int for v in (n, ui, bg))
-        and positive("samples_each")
-        and 0 <= ui <= n
-        and 0 <= bg <= n
-        and between("ui_residency", 0.95, 1)
-        and between("spill_penalty", 0, 0.2)
-        and abs(ui / n - e["ui_residency"]) <= 1e-6
-        and abs(0.2 * bg / n - e["spill_penalty"]) <= 1e-6
-        and 100 * ui - 20 * bg >= 95 * n
-        and e["ui_residency"] - e["spill_penalty"] >= 0.95
-        and between("pipe_rtt_p99_us", 0, 1000),
-        "compositor": positive("ws_frames")
-        and positive("metal_cache_hits")
-        and zero("ws_late", "hot_compiles"),
-        "io": between("age_ms", 0, 2000)
-        and e.get("synthetic", False) is False
-        and positive("cycles")
-        and zero("overloads", "late", "io_errors")
-        and smc_valid and e.get("smc_valid", True) is True,
+        "display": combine(dict(drag=display, **zero("poll_fallback", "vbl_miss"))),
+        "tile4": combine(dict(drag=tile, **ranges(e1=(2, 2), dpt_enabled=(1, 1)),
+                              **positive("t4_flips", "imports"),
+                              **zero("copy_failures", "plane_faults", "underruns",
+                                     "ats_faults", "fault_fallback"))),
+        "gpu": combine(dict(**positive("present_n", "floor_mhz"),
+                            **ranges(mark_p99_us=(0, 8333), fence_p99_us=(0, 8333)),
+                            **zero("fence_timeout"))),
+        "scheduler": combine(scheduler),
+        "compositor": combine(dict(**positive("ws_frames", "metal_cache_hits"),
+                                   **zero("ws_late", "hot_compiles"))),
+        "io": combine(io),
     }
     standards = {
-        "graphics": layers["display"]
-        and layers["tile4"]
-        and layers["gpu"]
-        and layers["compositor"],
-        "compute_media": between("passed", 21, 21)
-        and e.get("failed") == []
-        and yes("mps", "vision", "vt_encode", "vt_decode", "cold_start"),
+        "graphics": combine({k: layers[k] for k in ("display", "tile4", "gpu", "compositor")}),
+        "compute_media": combine(dict(**ranges(passed=(21, 21)),
+                                      failed=field("failed", lambda x: x == []),
+                                      **yes("mps", "vision", "vt_encode", "vt_decode", "cold_start"))),
         "cpu": layers["scheduler"],
-        "input_audio": layers["io"] and yes("gestures", "keyboard", "camera"),
-        "network_storage": yes("wifi", "bluetooth", "nvme", "usb_c", "thunderbolt"),
-        "power": yes("idle", "thermal", "wake"),
+        "input_audio": combine(dict(io=layers["io"], **yes("gestures", "keyboard", "camera"))),
+        "network_storage": combine(yes("wifi", "bluetooth", "nvme", "usb_c", "thunderbolt")),
+        "power": combine(yes("idle", "thermal", "wake")),
     }
-    ref = e.get("apple", {})
-    if not isinstance(ref, dict):
-        ref = {}
-
-    def comparable(k):
-        row = ref.get(k) if isinstance(ref, dict) else None
-        if not isinstance(row, dict) or not all(nonempty(row.get(j)) for j in ("metric", "unit")):
-            return False
-        pair = [row.get(j) for j in ("native", "local")]
-        if not all(
-            finite(x) and x > 0 for x in pair
-        ):
-            return False
-        return (row.get("direction") == "higher" and pair[1] >= pair[0]) or (
-            row.get("direction") == "lower" and pair[1] <= pair[0]
-        )
-
-    parity = {k: comparable(k) for k in standards}
-    return dict(
-        layers=layers,
-        smc_domains=domains,
-        placement=placement,
-        smc_valid=smc_valid,
-        standards=standards,
-        apple=parity,
-        drag=stats,
-        signoff=all(layers.values())
-        and all(standards.values())
-        and all(parity.values())
-        and all(nonempty(ref.get(j)) for j in ("model", "build", "protocol")),
-    )
+    apple = parity_checks(e.get("apple"))
+    checks = dict(layers=layers, standards=standards, apple=apple)
+    overall = combine({"local": combine(standards), "apple": combine(apple)})
+    flags = {group: {k: v["status"] == "PASS" for k, v in rows.items()}
+             for group, rows in checks.items()}
+    return dict(**flags, checks=checks, **overall, signoff=overall["status"] == "PASS",
+                smc_domains=domains, placement=placement, smc_valid=smc_valid, drag=stats)
 
 
 if __name__ == "__main__":
@@ -255,7 +210,7 @@ if __name__ == "__main__":
         if not isinstance(data, dict):
             raise ValueError("expected evidence object")
     except (ValueError, OSError) as exc:
-        print(json.dumps(dict(signoff=False, error=str(exc))))
+        print(json.dumps(dict(signoff=False, error=str(exc), **verdict("INCOMPARABLE", str(exc)))))
         sys.exit(1)
     result = evaluate(data)
     if not args.evidence:

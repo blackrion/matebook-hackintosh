@@ -59,6 +59,19 @@ matebook-hackintosh/
 ./hacktion build --only all --output /tmp/xe-build
 ```
 
+### Agent 开发与独立对照
+
+| 目的 | 入口 | 证据范围 |
+|---|---|---|
+| 从虚拟机取回原始样本 | [baseline collect / pack / report / compare](matebook14-native/docs/baseline.md) | 同一组探针可在本机和 Grok Build 独立运行。虚拟机不参与整机签收 |
+| 定位一次长帧 | [gate --live 与 trace --summary](matebook14-native/docs/frame-timeline.md) | 逐帧记录唤醒、取 drawable、提交、GPU 执行和呈现回调，内核计数按测试窗口关联 |
+| 验证改动收益 | [experiment run / compare / bisect](matebook14-native/docs/experiment.md) | 本机交替 A/B、配对统计与历史回归区间 |
+| 检索平台和开发资料 | [refs inventory / find / compdb](matebook14-native/docs/references.md) | 整机源码、系统头文件、KDK 与 clangd 编译数据库 |
+| 核验整机结论 | [gate --mode signoff --evidence](matebook14-native/docs/benchmarks.md) | 区分通过、失败、缺采样和不可比，必须核验物理白果来源 |
+
+`gate --quick` 的退出码 0 表示完成诊断。自动化应读取 `status`、`checks` 和 `signoff`。
+`gate --live` 会打开窗口和记录 Instruments 轨迹。它与六层门禁独立，不能代替整机签收。
+
 ---
 
 ## 3. 本机实测基线与六大原生标尺状态（2026-12-23）

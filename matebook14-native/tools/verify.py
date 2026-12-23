@@ -20,9 +20,7 @@ def compile_tool(src):
     flags = ["-O3", "-Wall", "-Werror", "-fblocks", "-Wno-unused-function"]
     if src.suffix == ".m":
         flags += ["-fobjc-arc", "-framework", "IOKit"]
-        for (
-            lib
-        ) in "Cocoa Metal CoreImage QuartzCore CoreVideo CoreAudio IOSurface".split():
+        for lib in "Cocoa Metal CoreImage QuartzCore CoreVideo CoreAudio IOSurface VideoToolbox CoreMedia".split():
             flags += ["-framework", lib]
     run("clang", *flags, src, "-o", out)
     print("compiled", out.name)

@@ -109,11 +109,27 @@ def sample():
             True,
         )
     )
-    d["apple"] = dict(model="fixture", build="test", protocol="test")
-    for k in evaluate(d)["standards"]:
-        d["apple"][k] = dict(
-            metric="latency", unit="ms", local=1, native=1, direction="lower"
-        )
+    # Synthetic only. Keep the expected contracts independent of production code.
+    apple = dict(model="fixture", build="test", protocol="fixture-v1",
+                 source="apple-physical", source_verified=True)
+    for side in ("local", "native"):
+        apple[side] = dict(protocol="fixture-v1", workload_version="test-v1",
+                           resolution=[2880, 1920], hz=120, power="ac",
+                           runs=[dict(run_id=f"{side}-{i}") for i in range(3)])
+    for key, metric, unit, direction, value in [
+        ("graphics", "drag_stutters", "count", "lower", 0),
+        ("compute_media", "encode_throughput", "fps", "higher", 60),
+        ("cpu", "pipe_rtt_p99", "us", "lower", 100),
+        ("input_audio", "audio_overloads", "count", "lower", 0),
+        ("network_storage", "sequential_read", "GB/s", "higher", 3),
+        ("power", "idle_power", "W", "lower", 5),
+    ]:
+        apple[key] = dict(metric=metric, unit=unit, direction=direction,
+                          local=value, native=value)
+        for side in ("local", "native"):
+            for run, delta in zip(apple[side]["runs"], (1, -1, 0)):
+                run[key] = max(0, value + delta) if value else 0
+    d["apple"] = apple
     return d
 
 

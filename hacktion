@@ -29,6 +29,13 @@ ROOT = Path(__file__).resolve().parent
 INTELXE_REPO = ROOT / "intelxe-mtl"
 NATIVE_REPO = ROOT / "matebook14-native"
 FASTBUILD = ROOT / "fastbuild"
+TOOLS = NATIVE_REPO / "tools"
+EXTENSIONS = {
+    "baseline": (TOOLS / "perf-suite/baseline.py", "Collect, report or compare portable Mac and VM probes"),
+    "experiment": (TOOLS / "perf-suite/experiment.py", "Run paired A/B probes or replay regression history"),
+    "trace": (TOOLS / "perf-suite/frame_timeline.py", "Record or replay a 120 Hz frame timeline"),
+    "refs": (TOOLS / "references.py", "Find platform sources, tests, SDK headers and matching KDK"),
+}
 UUID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 SAFE_BOOTARG_FLAGS = frozenset({
     "-intelxe_allow_mtl", "-intelxefb_allow_mtl", "-intelxe_nofb",
@@ -364,12 +371,23 @@ def collect_status() -> dict[str, Any]:
             "vbl_nophase": _sysctl("debug.nmxaccel_vbl_nophase"),
             "vbl_miss": _sysctl("debug.nmxaccel_vbl_miss"),
         },
-        "cpu_power": {
-            "hc_stat": _sysctl("debug.hc_stat"),
-            "flmhpm_smc": _sysctl("debug.flmhpm.smc"),
-            "flmhpm_pl": _sysctl("debug.flmhpm.msr_pl_info"),
-        },
+        "cpu_power": _cpu_power(),
         "daemons_cpu_pct": _daemon_cpu(),
+    }
+
+
+def _cpu_power() -> dict[str, Any]:
+    sys.path.insert(0, str(TOOLS / "perf-suite"))
+    try:
+        from smc_snapshot import fresh_snapshot
+    finally:
+        sys.path.pop(0)
+    raw, refresh = fresh_snapshot()
+    return {
+        "hc_stat": _sysctl("debug.hc_stat"),
+        "flmhpm_smc": raw or "",
+        "smc_refresh": refresh,
+        "flmhpm_pl": _sysctl("debug.flmhpm.msr_pl_info"),
     }
 
 
@@ -667,6 +685,12 @@ def cmd_bench(args: argparse.Namespace) -> int:
     if args.target in ("audio", "all"):
         c_rc, exe = _cached_native_probe(NATIVE_REPO / "tools/perf-suite/coreaudio_rt_probe.m", cache_dir)
         rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
+    if args.target == "startup":
+        if not args.gui:
+            print("startup requires --gui to present a Metal window", file=sys.stderr)
+            return 2
+        c_rc, exe = _cached_native_probe(NATIVE_REPO / "tools/perf-suite/scroll_burst_120hz.m", cache_dir)
+        rc |= c_rc or subprocess.run([str(exe), "--startup"], cwd=str(NATIVE_REPO)).returncode
     if args.target in ("display", "all"):
         c_rc, exe = _cached_native_probe(NATIVE_REPO / "tools/frame-pacing/native_window_drag.m", cache_dir)
         flag = "--quick" if args.gui else "--headless-check"
@@ -729,10 +753,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_bn.add_argument(
         "target",
         nargs="?",
-        choices=("scheduler", "qos", "memory", "pixel", "audio", "display", "all"),
+        choices=("scheduler", "qos", "memory", "pixel", "audio", "display", "startup", "all"),
         default="all",
     )
-    s_bn.add_argument("--gui", action="store_true", help="Open real 120 Hz Liquid Glass NSVisualEffectView drag window")
+    s_bn.add_argument("--gui", action="store_true", help="Show the selected drag or Metal startup probe")
     s_bn.set_defaults(func=cmd_bench)
 
     s_bd = sub.add_parser("build", help="Compile IntelXe / IntelXeFB / NMX kexts offline via cached fastbuild")
@@ -740,10 +764,15 @@ def build_parser() -> argparse.ArgumentParser:
     s_bd.add_argument("--output", help="Custom build output directory (defaults to .devtools/build with lock)")
     s_bd.set_defaults(func=cmd_build)
 
+    for name, (_, help_text) in EXTENSIONS.items():
+        sub.add_parser(name, help=help_text)
     return p
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in EXTENSIONS:
+        script, _ = EXTENSIONS[sys.argv[1]]
+        return subprocess.call([sys.executable, "-B", str(script), *sys.argv[2:]])
     parser = build_parser()
     args = parser.parse_args()
     return args.func(args)

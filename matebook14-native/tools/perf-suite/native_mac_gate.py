@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from smc_snapshot import fresh_snapshot, smc_domains
 
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
@@ -260,6 +261,15 @@ def burst(root, add):
                 stats = trace_result(root, proc.pid, sum(f[-1]>0 for f in data["frames"]))
                 return grade(stats["hitch_ms_s"]), stats
             add(0, "xctrace", apple)
+            # Diagnostic artifact only. Preserve the existing gate verdicts.
+            try:
+                from frame_timeline import analyze
+                timeline = analyze(root)
+                output = root/"frame_timeline.json"
+                output.write_text(json.dumps(timeline, allow_nan=False))
+                print(output, "long intervals", len(timeline["long_frames"]), flush=True)
+            except Exception as e:
+                print("frame timeline unavailable:", e, file=sys.stderr, flush=True)
         finally:
             stop(proc)
             stop(recorder)
@@ -332,6 +342,14 @@ def schedule():
         return "UNVERIFIED", data
     return verdict(data["ui_residency"]-data["spill_penalty"] >= .95
                    and data["pipe_rtt_p99_us"] <= 1000), data
+
+
+def smc():
+    raw, refresh = fresh_snapshot()
+    values = smc_domains({"flmhpm.smc": raw})
+    states = {"valid": "PASS", "failed": "FAIL", "unverified": "UNVERIFIED"}
+    return worst(states[v["status"]] for v in values.values()), dict(
+        raw=raw, refresh=refresh, domains=values)
 
 
 def hid():
@@ -415,8 +433,7 @@ def live():
         return verdict(bool(re.search(r"com\.flmh\.FLMHPlatform \(1\.0\.0\)", raw))
                        and "FLMHHybridPM" not in raw), lines
     add(5, "FLMHPlatform", platform)
-    domains = "pkg_temp gt_temp p_pkg p_ia p_gt fan0 fan1".split()
-    add(5, "SMC", lambda: properties("flmhpm.smc", dict(vsmc=1, **{k+"_state":"valid" for k in domains})))
+    add(5, "SMC", smc)
     def epp():
         values = [sysctl("flmhpm."+key) for key in ("epp", "epp_bat", "route")]
         return verdict(values==["48","128","1"]), values

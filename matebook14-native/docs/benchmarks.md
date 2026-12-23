@@ -26,4 +26,54 @@ python3 -B tools/perf-suite/scheduler_qos_bench.py --quick --json
 
 [门禁](../tools/perf-suite/ui_smoothness_6layer.py)的 --evidence 接收一个 JSON 对象。drag 数组为三个独立 30 秒原始包。将像素、调度、音频结果字段合并到顶层，补充同窗口 E1、DPT、SLPC、fence、合成缓存、IO 和电源实测。累计计数必须先取窗口差值，缺失项不可补零。具体键和反例见[测试](../tests/test_suite.py)，测试数据严禁作为实测。默认 diagnose 只报告可观测值，signoff 失败返回 1。
 
-apple 对象包含 model、build、protocol 及 graphics、compute_media、cpu、input_audio、network_storage、power 六个对象。每个对象要写明 metric、unit、direction（higher 或 lower）、native 和 local 同协议三轮中位数。外部记录由评审人核验来源和单位，程序仅判定字段和阈值，无法认证记录真实性。没有白果硬件采样时不得声明对齐。
+顶层 `status` 和 `reason` 给出总判定，`checks.layers`、`checks.standards`、`checks.apple` 逐项给出相同结构。原布尔字段仅在对应项为 `PASS` 时为真。汇总优先报告已知失败（`FAIL`），其次是对照条件或格式无效（`INCOMPARABLE`），再其次是缺采样（`UNVERIFIED`）。例如 `gate --quick` 没采集音频周期时不能推断音频失败，已观测到 overload 则仍判失败。单项 baseline 不参与整机签收。
+
+### apple 证据格式
+
+`apple.source` 仅接受 `apple-physical`。评审人核验原始记录、物理机来源、机型、系统构建、单位及采样条件后才能填写 `source_verified: true`。程序无法认证声明，虚拟机和来源不明的数据不得填作白果。旧记录缺信息必须补采或核验后再提交。
+
+`apple.model`、`apple.build` 记录白果机型和系统构建。`apple.protocol` 与两侧协议须一致，协议应固定具体负载、时长、预热、画质、编码参数、存储测试文件和功率测量边界。两侧 `workload_version`、像素分辨率、120 Hz 刷新率和供电状态（`ac` 或 `battery`）必须相同。每侧三个 run，每个 run 都要有六个原始值，六个 run_id 去首尾空白后不得重复。各维度 local 和 native 分别填本机和白果的三轮中位数，程序重算并精确比对。允许持平。
+
+| run 键 | metric | unit | direction |
+|---|---|---|---|
+| graphics | drag_stutters | count | lower |
+| compute_media | encode_throughput | fps | higher |
+| cpu | pipe_rtt_p99 | us | lower |
+| input_audio | audio_overloads | count | lower |
+| network_storage | sequential_read | GB/s | higher |
+| power | idle_power | W | lower |
+
+拖窗卡顿按回调间隔超过 10.42 ms 计次。两种 count 允许零，范围为 0 至 2⁶³−1 的整数。其余值均为 (0, 10¹²] 的有限数，拒绝布尔值。六个对照指标之外仍须通过全部本机门禁。
+
+以下为 **合成格式示例**，仅展示顶层 `apple`，核验标记刻意置为 false，不可用于签收。完整离线正例见 [sample()](../tests/test_suite.py)，拒签反例见 [test_parity_gate.py](../tests/test_parity_gate.py)。
+
+```json
+{
+  "apple": {
+    "model": "fixture", "build": "test", "source": "apple-physical", "source_verified": false,
+    "protocol": "fixture-v1",
+    "local": {
+      "protocol": "fixture-v1", "workload_version": "test-v1", "resolution": [2880, 1920], "hz": 120, "power": "ac",
+      "runs": [
+        {"run_id":"L1","graphics":0,"compute_media":61,"cpu":101,"input_audio":0,"network_storage":4,"power":6},
+        {"run_id":"L2","graphics":0,"compute_media":59,"cpu":99,"input_audio":0,"network_storage":2,"power":4},
+        {"run_id":"L3","graphics":0,"compute_media":60,"cpu":100,"input_audio":0,"network_storage":3,"power":5}
+      ]
+    },
+    "native": {
+      "protocol": "fixture-v1", "workload_version": "test-v1", "resolution": [2880, 1920], "hz": 120, "power": "ac",
+      "runs": [
+        {"run_id":"N1","graphics":0,"compute_media":61,"cpu":101,"input_audio":0,"network_storage":4,"power":6},
+        {"run_id":"N2","graphics":0,"compute_media":59,"cpu":99,"input_audio":0,"network_storage":2,"power":4},
+        {"run_id":"N3","graphics":0,"compute_media":60,"cpu":100,"input_audio":0,"network_storage":3,"power":5}
+      ]
+    },
+    "graphics": {"metric":"drag_stutters","unit":"count","direction":"lower","local":0,"native":0},
+    "compute_media": {"metric":"encode_throughput","unit":"fps","direction":"higher","local":60,"native":60},
+    "cpu": {"metric":"pipe_rtt_p99","unit":"us","direction":"lower","local":100,"native":100},
+    "input_audio": {"metric":"audio_overloads","unit":"count","direction":"lower","local":0,"native":0},
+    "network_storage": {"metric":"sequential_read","unit":"GB/s","direction":"higher","local":3,"native":3},
+    "power": {"metric":"idle_power","unit":"W","direction":"lower","local":5,"native":5}
+  }
+}
+```

@@ -1,4 +1,7 @@
+#if defined(__x86_64__)
 #include <cpuid.h>
+#endif
+#include <string.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdint.h>
@@ -23,6 +26,7 @@ static void *worker(void *ctx) {
   return NULL;
 }
 
+#if defined(__x86_64__)
 static void *probe_thread(void *ctx) {
   probe_arg_t *arg = (probe_arg_t *)ctx;
   volatile uint64_t acc = 0;
@@ -61,14 +65,27 @@ static int measure_isolated(qos_class_t qos, int samples) {
     exit(2);
   return arg.p_hits;
 }
+#endif
 
 int main(int argc, char **argv) {
-  int n = argc == 2 ? atoi(argv[1]) : 1000;
+  int ipc_only = argc == 2 && !strcmp(argv[1], "--ipc");
+  int n = ipc_only ? 3000 : (argc == 2 ? atoi(argv[1]) : 1000);
   if (n <= 0 || n > 50000)
     return 2;
-  int ui = measure_isolated(QOS_CLASS_USER_INTERACTIVE, n);
-  int bg = measure_isolated(QOS_CLASS_BACKGROUND, n);
-  int utility = measure_isolated(QOS_CLASS_UTILITY, n);
+  if (!ipc_only) {
+#if defined(__x86_64__)
+    int ui = measure_isolated(QOS_CLASS_USER_INTERACTIVE, n);
+    int bg = measure_isolated(QOS_CLASS_BACKGROUND, n);
+    int utility = measure_isolated(QOS_CLASS_UTILITY, n);
+    printf("{\"utility_p\":%d,\"utility_e\":%d,\"ui_e\":%d,\"bg_e\":%d,",
+           utility, n - utility, n - ui, n - bg);
+    printf("\"ui_p\":%d,\"bg_p\":%d,", ui, bg);
+#else
+    return 3; // Intel core placement is unavailable on this architecture.
+#endif
+  } else {
+    printf("{");
+  }
 
   pthread_attr_t attr;
   pthread_t thread;
@@ -81,10 +98,7 @@ int main(int argc, char **argv) {
     return 2;
   pthread_attr_destroy(&attr);
 
-  printf("{\"utility_p\":%d,\"utility_e\":%d,\"ui_e\":%d,\"bg_e\":%d,",
-         utility, n - utility, n - ui, n - bg);
-  printf("\"ui_p\":%d,\"bg_p\":%d,\"samples_each\":%d,\"rtt_ns\":[", ui, bg,
-         n);
+  printf("\"samples_each\":%d,\"rtt_ns\":[", n);
   for (int i = 0; i < n; i++) {
     char c = 1;
     uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
