@@ -63,8 +63,66 @@ static void edidSize() {
 	assert(!edidImageMm(edid, 128, wMm, hMm));
 }
 
+static void nativeBrightness(uint32_t maximum) {
+	using namespace intelxebl;
+	Target target, result;
+	unsigned writes = 0, raw = 0;
+	auto set = [&](Key key, unsigned value) {
+		return target.apply(key, value, maximum, result, [&](uint32_t v) {
+			++writes; raw = v; return true;
+		});
+	};
+	assert(target.power == 2 && set(Key::Brightness, 831));
+	assert(raw == level(831, maximum) && target.index == 831);
+	unsigned previous = 0;
+	for (unsigned i = 0; i <= 1024; ++i) {
+		assert(set(Key::Probe, i) && result.index == i && result.linear >= previous);
+		previous = result.linear;
+		assert(previous == level(i, maximum));
+		assert(set(Key::LinearProbe, previous) && level(result.index, maximum) == previous);
+	}
+	assert(previous == maximum && result.index == 1024);
+	const unsigned floor = level(1, maximum);
+	assert(set(Key::LinearProbe, 0) && result.index == 0);
+	assert(set(Key::LinearProbe, 1) && result.index == 1);
+	assert(set(Key::LinearProbe, floor / 2) && result.index == 1);
+	assert(set(Key::LinearProbe, floor) && level(result.index + 1, maximum) > floor);
+	assert(writes == 1 && target.index == 831 && target.linear == raw && target.power == 2);
+	assert(!set(Key::Power, 3) && !set(Key::Brightness, 1025) && !set(Key::Linear, maximum + 1));
+	assert(!set(Key::Probe, 1025) && !set(Key::LinearProbe, maximum + 1) && writes == 1);
+	previous = 0;
+	for (unsigned i = 0; i <= maximum; ++i) {
+		assert(set(Key::Linear, i) && raw == i && target.linear == i && target.index >= previous);
+		previous = target.index;
+		if (!i) assert(!previous);
+		else assert(previous >= 1);
+	}
+	assert(previous == 1024);
+	// Mode-change dictionary replay (both key orders) must preserve exact low linear brightness.
+	assert(set(Key::Linear, 1) && target.index == 1 && target.linear == 1 && raw == 1);
+	assert(set(Key::Brightness, target.index) && target.linear == 1 && raw == 1);
+	assert(set(Key::Linear, target.linear) && target.linear == 1 && raw == 1);
+	assert(set(Key::Linear, target.linear) && set(Key::Brightness, target.index) && target.linear == 1 && raw == 1);
+	assert(set(Key::Brightness, 0) && target.index == 0 && target.linear == 0 && raw == 0);
+	for (unsigned state : {1u, 0u}) {
+		const unsigned dim = state ? level(1, maximum) : 0;
+		assert(set(Key::Brightness, 831));
+		assert(set(Key::Power, state) && raw == dim && target.index == 831);
+		assert(set(Key::Power, 2) && raw == level(831, maximum));
+		assert(set(Key::Power, state) && set(Key::Brightness, 700) && raw == dim);
+		assert(set(Key::Power, 2) && raw == level(700, maximum) && target.index == 700);
+		assert(set(Key::Power, state) && set(Key::Linear, maximum / 2) && raw == dim);
+		assert(set(Key::Power, 2) && raw == maximum / 2);
+	}
+	assert(!target.apply(Key::Power, 0, maximum, result, [](uint32_t) { return false; }));
+	assert(target.power == 2 && target.linear == maximum / 2);
+	assert(set(Key::Linear, 1) && set(Key::Power, 1) && raw == 1);
+}
 static void panel() {
 	using namespace intelxebl;
+	nativeBrightness(400);
+	nativeBrightness(600);
+	assert(level(255, 400) == 38);
 	const bool internal = internalPanel(true, 0, true);
 	assert(internal && publishBacklight(internal, false, true));
 	assert(!publishBacklight(internal, true, true) && !publishBacklight(internal, false, false));

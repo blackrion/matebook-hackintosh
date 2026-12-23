@@ -386,6 +386,7 @@ struct BacklightCounter {
 };
 static struct {
 	BacklightCounter published, sense, integer, bklt, writes, failed, requested, readback, valid;
+	BacklightCounter dsyp, linear, probe, state, maximum, user, last;
 } gBacklight;
 
 // IODisplay discovers handlers attached to the framebuffer. The native
@@ -395,12 +396,27 @@ class IntelXePanelParameters : public IODisplayParameterHandler {
 public:
 	IOFramebuffer *fb = nullptr;
 	IOLock *lock = nullptr;
+	using Key = intelxebl::Key;
+	using Target = intelxebl::Target;
+	uint32_t maximum = 0; // Nonzero only when we publish the native marker.
+	bool (*apply)(IOFramebuffer *, Key, uint32_t, Target &) = nullptr;
+	// Own only the parameter entries shared with the display. doIntegerSet
+	// receives a single entry, and the display's root may contain its owner.
+	OSDictionary *entries = nullptr;
+	static bool put(OSDictionary *dict, const char *name, uint32_t value, uint32_t limit = 0) {
+		const OSSymbol *key = OSSymbol::withCString(name);
+		bool ok = key && (!limit || IODisplay::addParameter(dict, key, 0, (SInt32)limit)) &&
+		          IODisplay::setParameter(dict, key, (SInt32)value);
+		OSSafeReleaseNULL(key);
+		return ok;
+	}
 	bool init(OSDictionary *dict = nullptr) override {
 		if (!IODisplayParameterHandler::init(dict)) return false;
 		lock = IOLockAlloc();
 		return lock != nullptr;
 	}
 	void free() override {
+		OSSafeReleaseNULL(entries);
 		if (lock) IOLockFree(lock);
 		IODisplayParameterHandler::free();
 	}
@@ -410,7 +426,41 @@ public:
 		IOLockUnlock(lock);
 	}
 	bool setDisplay(IODisplay *display) override {
-		if (!display) return true;
+		if (!display) {
+			IOLockLock(lock);
+			OSSafeReleaseNULL(entries);
+			IOLockUnlock(lock);
+			return true;
+		}
+		if (maximum) {
+			Target target;
+			IOLockLock(lock);
+			bool ok = fb && apply(fb, Key::Snapshot, 0, target);
+			IOLockUnlock(lock);
+			if (!ok) return false;
+			OSObject *old = display->copyProperty(kIODisplayParametersKey);
+			auto *dict = OSDynamicCast(OSDictionary, old);
+			auto *params = dict ? OSDictionary::withDictionary(dict) : OSDictionary::withCapacity(5);
+			OSSafeReleaseNULL(old);
+			auto *next = OSDictionary::withCapacity(5);
+			ok = params && next && put(next, "dsyp", target.power, 2) &&
+			     put(next, kIODisplayBrightnessKey, target.index, 1024) &&
+			     put(next, "linear-brightness", target.linear, maximum) &&
+			     put(next, "brightness-probe", target.index, 1024) &&
+			     put(next, "linear-brightness-probe", target.linear, maximum) &&
+			     params->merge(next) && display->setProperty(kIODisplayParametersKey, params);
+			if (ok) {
+				IOLockLock(lock);
+				OSSafeReleaseNULL(entries);
+				entries = next;
+				next = nullptr;
+				IOLockUnlock(lock);
+				display->setProperty(kIODisplayHasBacklightKey, true);
+			}
+			OSSafeReleaseNULL(next);
+			OSSafeReleaseNULL(params);
+			return ok;
+		}
 		uintptr_t value = 0;
 		IOLockLock(lock);
 		bool got = fb && fb->getAttributeForConnection(0, 'bklt', &value) == kIOReturnSuccess;
@@ -431,11 +481,47 @@ public:
 	}
 	bool doIntegerSet(OSDictionary *, const OSSymbol *name, UInt32 value) override {
 		IOLockLock(lock);
-		// Only brightness is advertised. Commit must not replay an immediate write.
 		bool ok = fb && name && name->isEqualTo(kIODisplayParametersCommitKey);
-		if (fb && name && name->isEqualTo(kIODisplayBrightnessKey)) {
+		if (!ok && fb && name && maximum && entries) {
+			Key key = Key::Snapshot;
+			if (name->isEqualTo(kIODisplayBrightnessKey)) { key = Key::Brightness; gBacklight.integer.add(); }
+			else if (name->isEqualTo("dsyp")) { key = Key::Power; gBacklight.dsyp.add(); }
+			else if (name->isEqualTo("linear-brightness")) { key = Key::Linear; gBacklight.linear.add(); }
+			else if (name->isEqualTo("brightness-probe")) key = Key::Probe;
+			else if (name->isEqualTo("linear-brightness-probe")) key = Key::LinearProbe;
+			const bool probe = key == Key::Probe || key == Key::LinearProbe;
+			if (probe) gBacklight.probe.add();
+			Target result;
+			if (key != Key::Snapshot) {
+				ok = apply(fb, key, value, result);
+				// IODisplay may pre-fill the incoming value. Restore the committed
+				// target on AUX failure, without repeating the hardware operation.
+				if (!ok && !probe) apply(fb, Key::Snapshot, 0, result);
+				if (ok || !probe) {
+					ok = put(entries, probe ? "brightness-probe" : kIODisplayBrightnessKey, result.index) && ok;
+					ok = put(entries, probe ? "linear-brightness-probe" : "linear-brightness", result.linear) && ok;
+					if (key == Key::Power) ok = put(entries, "dsyp", result.power) && ok;
+				}
+			}
+		} else if (!maximum && fb && name && name->isEqualTo(kIODisplayBrightnessKey)) {
 			gBacklight.integer.add();
 			ok = fb->setAttributeForConnection(0, 'bklt', value) == kIOReturnSuccess;
+		}
+		IOLockUnlock(lock);
+		return ok;
+	}
+	bool applyAndSync(Key key, uint32_t value) {
+		IOLockLock(lock);
+		bool ok = false;
+		if (fb && maximum) {
+			Target result;
+			ok = apply(fb, key, value, result);
+			if (!ok) apply(fb, Key::Snapshot, 0, result);
+			if (entries) {
+				ok = put(entries, kIODisplayBrightnessKey, result.index) && ok;
+				ok = put(entries, "linear-brightness", result.linear) && ok;
+				if (key == Key::Power) ok = put(entries, "dsyp", result.power) && ok;
+			}
 		}
 		IOLockUnlock(lock);
 		return ok;
@@ -455,6 +541,25 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	bool fInternalPanel = false;
 	intelxebl::Panel fPanel;
 	uint32_t fBrightness = 0;
+	intelxebl::Target fTarget;
+	// Handler lock (if called from IODisplay) -> display IOLock. No handler
+	// callbacks or dictionary operations while the display lock is held.
+	bool panelApply(intelxebl::Key key, uint32_t value, intelxebl::Target &result) {
+		dispLock();
+		bool ok = fTarget.apply(key, value, fPanel.maximum, result, [this](uint32_t raw) {
+			if (!fBlanked && !fSysSuspended && !panelTransfer(false, raw)) return false;
+			fPanel.active = true;
+			fPanel.raw = raw; // Effective output for blank/resume replay.
+			return true;
+		});
+		if (ok && key != intelxebl::Key::Snapshot && key != intelxebl::Key::Probe && key != intelxebl::Key::LinearProbe) {
+			fBrightness = fTarget.index;
+			gBacklight.user.set(fBrightness);
+			gBacklight.state.set(fTarget.power);
+		}
+		dispUnlock();
+		return ok;
+	}
 	bool panelTransfer(bool probe, uint32_t raw) {
 		if (!fAux || !fUma || !fRegs) return false;
 		const uint32_t ctl = rd(fAux);
@@ -466,6 +571,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 			return done;
 		};
 		bool ok = probe ? fPanel.probe(aux, intelxebl::peakNits(fEdid, fEdidLen)) : fPanel.write(aux, raw);
+		if (ok && !probe) gBacklight.last.set(raw);
 		// Sample before giving AUX power back. A read fault does not undo a write.
 		uint32_t actual = 0;
 		bool valid = ok && fPanel.readLevel(aux, actual);
@@ -479,6 +585,12 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		fInternalPanel = intelxebl::internalPanel(fUma, fAuxPort, panelTransfer(true, 0));
 		if (!fInternalPanel) return;
 		fBrightness = intelxebl::slider(fPanel.raw, fPanel.maximum);
+		fTarget.index = fBrightness;
+		fTarget.linear = fPanel.raw;
+		fTarget.power = 2;
+		gBacklight.maximum.set(fPanel.maximum);
+		gBacklight.state.set(fTarget.power);
+		gBacklight.user.set(fBrightness);
 		// Keep IntelXePanelParameters on every MTL internal panel so PNLF
 		// rollback boots preserve the 0..1024 handler instead of falling back
 		// to AppleIntelPanelA's raw table values. Only publish our native
@@ -504,6 +616,13 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		if (!marker->init() || !marker->attach(this)) { marker->release(); return; }
 		marker->setName("backlight");
 		fBacklight = marker;
+		fTarget.index = fBrightness = intelxebl::nativeIndex(fPanel.raw, fPanel.maximum);
+		gBacklight.user.set(fBrightness);
+		fParameters->apply = [](IOFramebuffer *fb, intelxebl::Key key, uint32_t value, intelxebl::Target &result) {
+			if (key == intelxebl::Key::Brightness) gBacklight.requested.set(value);
+			return static_cast<IntelXeFramebuffer *>(fb)->panelApply(key, value, result);
+		};
+		fParameters->maximum = fPanel.maximum;
 		marker->registerService(kIOServiceSynchronous);
 		gBacklight.published.set(1);
 	}
@@ -2061,10 +2180,21 @@ public:
 			gBacklight.bklt.add();
 			gBacklight.requested.set((uint32_t)value);
 			if (value > 1024) return kIOReturnBadArgument;
+			if (fBacklight) {
+				if (fParameters && fParameters->maximum)
+					return fParameters->applyAndSync(intelxebl::Key::Brightness, (uint32_t)value) ? kIOReturnSuccess : kIOReturnIOError;
+				intelxebl::Target result;
+				return panelApply(intelxebl::Key::Brightness, (uint32_t)value, result) ? kIOReturnSuccess : kIOReturnIOError;
+			}
 			dispLock();
 			uint32_t raw = intelxebl::level((uint32_t)value, fPanel.maximum);
 			bool ok = fBlanked || fSysSuspended || panelTransfer(false, raw);
-			if (ok) { fPanel.active = true; fPanel.raw = raw; fBrightness = (uint32_t)value; }
+			if (ok) {
+				fPanel.active = true;
+				fPanel.raw = raw;
+				fBrightness = (uint32_t)value;
+				gBacklight.user.set(fBrightness);
+			}
 			dispUnlock();
 			return ok ? kIOReturnSuccess : kIOReturnIOError;
 		}
@@ -2309,11 +2439,14 @@ static int intelxefb_tile4 SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 static int intelxefb_backlight_stats SYSCTL_HANDLER_ARGS {
-	char buf[256];
+	char buf[512];
 	const auto &s = gBacklight;
-	snprintf(buf, sizeof(buf), "published=%u sense=%u integer=%u bklt=%u aux_ok=%u aux_fail=%u requested=%u readback_raw=%u valid=%u",
-	         s.published.get(), s.sense.get(), s.integer.get(), s.bklt.get(), s.writes.get(),
-	         s.failed.get(), s.requested.get(), s.readback.get(), s.valid.get());
+	snprintf(buf, sizeof(buf), "published=%u sense=%u dsyp=%u brightness=%u linear=%u probe=%u "
+	         "bklt=%u aux_ok=%u aux_fail=%u dsyp_state=%u maximum=%u user_slider=%u last_raw=%u "
+	         "readback_raw=%u valid=%u integer=%u requested=%u",
+	         s.published.get(), s.sense.get(), s.dsyp.get(), s.integer.get(), s.linear.get(), s.probe.get(),
+	         s.bklt.get(), s.writes.get(), s.failed.get(), s.state.get(), s.maximum.get(), s.user.get(),
+	         s.last.get(), s.readback.get(), s.valid.get(), s.integer.get(), s.requested.get());
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_backlight_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

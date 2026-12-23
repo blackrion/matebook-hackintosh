@@ -48,6 +48,68 @@ inline uint32_t slider(uint32_t raw, uint32_t maximum) {
 	return l;
 }
 
+// AppleBacklightExpert getIndexForRawBacklightValue: last entry <= raw,
+// then move up only if the next entry is strictly nearer. Never map a lit
+// linear value (raw > 0) to index 0 (off). Leave PNLF's slider() unchanged.
+inline uint32_t nativeIndex(uint32_t raw, uint32_t maximum) {
+	if (!raw) return 0;
+	if (raw >= maximum) return 1024;
+	if (raw < level(1, maximum)) return 1;
+	uint32_t lo = 1, hi = 1024;
+	while (lo + 1 < hi) {
+		const uint32_t mid = (lo + hi) / 2;
+		if (level(mid, maximum) <= raw) lo = mid;
+		else hi = mid;
+	}
+	return level(hi, maximum) - raw < raw - level(lo, maximum) ? hi : lo;
+}
+
+// AppleBacklightExpert publishes table indices and raw table endpoints.
+// Preserve the requested coordinate when many indices share one raw value.
+enum class Key { Brightness, Linear, Power, Probe, LinearProbe, Snapshot };
+struct Target {
+	uint32_t index = 0, linear = 0, power = 2;
+	uint32_t output(uint32_t maximum) const {
+		// Dim to the lowest lit entry, never raise a low linear request.
+		const uint32_t dim = level(1, maximum);
+		return !power ? 0 : power == 1 && linear > dim ? dim : linear;
+	}
+	template<class Write> bool apply(Key key, uint32_t value, uint32_t maximum, Target &result, Write write) {
+		if (!maximum) return false;
+		result = *this;
+		switch (key) {
+		case Key::Snapshot: return true;
+		case Key::Power:
+			if (value > 2) return false;
+			result.power = value;
+			break;
+		case Key::Brightness:
+			if (value > 1024) return false;
+			// Replaying the already-committed brightness index (e.g., IODisplay
+			// doUpdate) must keep an exact linear target instead of rounding it.
+			if (value != result.index) {
+				result.index = value;
+				result.linear = level(value, maximum);
+			}
+			break;
+		case Key::Probe:
+			if (value > 1024) return false;
+			result.index = value;
+			result.linear = level(value, maximum);
+			break;
+		case Key::Linear: case Key::LinearProbe:
+			if (value > maximum) return false;
+			result.linear = value;
+			result.index = nativeIndex(value, maximum);
+			break;
+		}
+		if (key == Key::Probe || key == Key::LinearProbe) return true;
+		if (!write(result.output(maximum))) return false;
+		*this = result;
+		return true;
+	}
+};
+
 // CTA-861 HDR Static Metadata block. Desired content peak = 50 * 2^(code/32).
 inline uint32_t peakNits(const uint8_t *edid, uint32_t size) {
 	for (uint32_t off = 128; off + 128 <= size; off += 128) {
