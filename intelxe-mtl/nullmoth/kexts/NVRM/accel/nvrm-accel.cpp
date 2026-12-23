@@ -1629,8 +1629,17 @@ public:
 OSDefineMetaClassAndStructors(NVAccel, IOGraphicsAccelerator2)
 NVAccel *NVAccel::gAccel = nullptr;
 
+#ifdef NMX_ACCEL
+static SInt64 gUmaResourceOK, gUmaResourceFailed;
+#endif
 IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAccelResource2 *res)
 {
+#ifdef NMX_ACCEL
+    struct ResourceAttempt {
+        bool uma, success;
+        ~ResourceAttempt() { if (uma) OSAddAtomic64(1, success ? &gUmaResourceOK : &gUmaResourceFailed); }
+    } attempt{gNmxUMA, false};
+#endif
     if (!gNvScanout) {
         ALOG("NVDisplayPipe::initFramebufferResource(index %u): scanout gate CLOSED -- returning NULL, "
              "which is the family's own default (sysctl debug.nvaccelfb=3 opens it)", index);
@@ -1651,6 +1660,14 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
     IOReturn ret = a->askFramebufferForScanout(&r, fb);
+#ifdef NMX_ACCEL
+    if (attempt.uma && head == 0 && (ret != kIOReturnSuccess || !r.kva || !r.phys || !r.width || !r.height ||
+        r.pitch < 4ull * r.width || (unsigned long long)r.pitch * r.height > r.actualSize)) {
+        ALOG("UMA scanout rejected ret 0x%x %ux%u pitch %u phys 0x%llx kva %d actualSize %llu, keeping live plane",
+             (unsigned)ret, r.width, r.height, r.pitch, (unsigned long long)r.phys, !!r.kva, (unsigned long long)r.actualSize);
+        return nullptr;
+    }
+#endif
     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
         // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand
@@ -1673,6 +1690,9 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         if (o) o->release();
         return nullptr;
     }
+#ifdef NMX_ACCEL
+    attempt.success = true;
+#endif
     m->fScanout = true;
     m->fPhys    = r.phys;
     m->fBytes   = r.actualSize;
@@ -5594,6 +5614,8 @@ NVACCEL_CNT(nmxaccel_marks,          gCntSurfMarks,      "WindowServer GPU marks
 NVACCEL_CNT(nmxaccel_mark_waits,     gCntSurfWaits,      "presents (and copies) that waited for their surface's GPU work");
 NVACCEL_CNT(nmxaccel_mark_timeouts,  gCntSurfTimeouts,   "presents whose surface was not finished on the GPU within 100 ms (presented anyway)");
 SYSCTL_INT(_debug, OID_AUTO, nmxaccel_mark_wait_max_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest wait for a surface's GPU work, us (write 0 to reset)");
+NVACCEL_CNT(nmxaccel_uma_resource_ok, gUmaResourceOK, "UMA framebuffer resources created");
+NVACCEL_CNT(nmxaccel_uma_resource_failed, gUmaResourceFailed, "UMA framebuffer resource failures");
 NVACCEL_CNT(nmxaccel_flips,          gCntNmxFlips,       "frames flipped to (PLANE_SURFLIVE showed their scan-out buffer)");
 NVACCEL_CNT(nmxaccel_flip_unbound,   gCntNmxFlipUnbound, "frames copied because their surface has no scan-out buffer (or another size)");
 NVACCEL_CNT(nmxaccel_flip_refused,   gCntNmxFlipRefused, "frames copied because the framebuffer refused the flip");
@@ -5756,6 +5778,8 @@ static void nmxInstallSysctl()
     sysctl_register_oid(&sysctl__debug_nmxaccel_async_lost);     sysctl_register_oid(&sysctl__debug_nmxaccel_marks);
     sysctl_register_oid(&sysctl__debug_nmxaccel_mark_waits);     sysctl_register_oid(&sysctl__debug_nmxaccel_mark_timeouts);
     sysctl_register_oid(&sysctl__debug_nmxaccel_mark_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nmxaccel_uma_resource_ok);
+    sysctl_register_oid(&sysctl__debug_nmxaccel_uma_resource_failed);
     sysctl_register_oid(&sysctl__debug_nmxaccel_flips);          sysctl_register_oid(&sysctl__debug_nmxaccel_flip_unbound);
     sysctl_register_oid(&sysctl__debug_nmxaccel_flip_refused);   sysctl_register_oid(&sysctl__debug_nmxaccel_flip_late);
     sysctl_register_oid(&sysctl__debug_nmxaccel_flip_abort);     sysctl_register_oid(&sysctl__debug_nmxaccel_flip_l2fail);

@@ -32,6 +32,25 @@ static inline bool gpuScaled(int knob, uint32_t w, uint32_t h, uint32_t panelW, 
 // The size the plane scans out for a mode: the panel's for a CoreDisplay (programmable, HiDPI) timing and for a GPU-scaled
 // driver mode, the mode's own size otherwise (the plane scaler stretches it to the panel).
 struct PlaneSize { uint32_t w, h; };
+static constexpr PlaneSize umaCanvases[] = {{3072, 2048}, {3360, 2240}, {3456, 2304}};
+
+// debug.intelxefb_mode programs the plane directly, bypassing compositor scaling.
+static inline bool allowDebugMode(bool uma) { return !uma; }
+
+// The compositor downsamples these driver modes just like a programmable HiDPI timing.
+static inline bool umaGpuScaled(uint32_t w, uint32_t h, uint32_t panelW, uint32_t panelH, bool stretched)
+{
+	if (stretched || panelW != 2880 || panelH != 1920) return false;
+	for (const auto &size : umaCanvases)
+		if (w == size.w && h == size.h) return true;
+	return false;
+}
+
+// The physical resource covers only the native plane. The larger IOFB aperture has its own descriptor.
+static inline bool nativeResource(uint32_t w, uint32_t h, uint32_t pitch, uint64_t phys, bool mapped, uint64_t bytes)
+{
+	return w && h && mapped && phys && !(pitch & 63) && pitch >= 4ull * w && (uint64_t)pitch * h <= bytes;
+}
 static inline PlaneSize planeSize(bool prog, bool gpu, uint32_t w, uint32_t h, uint32_t panelW, uint32_t panelH)
 {
 	if (prog || gpu) return { panelW, panelH };

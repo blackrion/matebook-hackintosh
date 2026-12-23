@@ -370,6 +370,7 @@ constexpr uint32_t kSlotGgtt = 0xE0000000u, kSlotSpan = 0x4000000u;
 // which the plane scaler shrinks to the panel) has its home surface in a display buffer from IntelXe.kext, mapped at
 // kHomeGgtt between the scan-out slots and the cursor; the firmware's surface holds the panel's size only. The largest
 // is 4096 wide: the scaler's source width limit on display 14 (skl_scaler_max_src_size), 4096x2304 at 16:9.
+static int gUmaModeChanges, gUmaFirstFlips;
 constexpr uint32_t kHomeGgtt = 0xF8000000u, kScalerMaxW = 4096, kScalerMaxH = 2304, kHomeMax = kScalerMaxW * kScalerMaxH * 4;
 constexpr int kSlots = 6;
 constexpr uint32_t kGsm = 0x800000;    // GGTT PTEs: BAR0 + 8 MB, 8 bytes per 4 KB page (xe_ggtt_init_early)
@@ -1029,6 +1030,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	Pend fPend = {};
 	uint64_t fPend100ms = 0;
 	uint32_t fFlips = 0, fFlipLate = 0;
+	uint64_t fAwaitFlipSince = 0; // absolute time, consumed only by a newly armed SURFLIVE match
 	// DP Adaptive-Sync (VRR). Capable: the EDID's range limits span more than 10 Hz (intel_vrr_is_capable), the sink
 	// ignores MSA timing (DPCD 0x007 bit 6) and is not a branch device. fVrrOn, the TRANS_PUSH writes and the timer's
 	// view of them change under fFlipLock (the VBL thread never takes fDispLock); enable/disable also hold fDispLock.
@@ -1620,6 +1622,12 @@ private:
 		evLog(kEvFlipDone, (uint16_t)(st + 8), p.ggtt, 0);
 		if (st == 0) {
 			fFlips++;
+			if (fUma) {
+				uint64_t since = __atomic_load_n(&fAwaitFlipSince, __ATOMIC_ACQUIRE);
+				if (since && p.t0 >= since && __atomic_compare_exchange_n(&fAwaitFlipSince, &since, 0, false,
+				        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+					__atomic_fetch_add(&gUmaFirstFlips, 1, __ATOMIC_RELAXED);
+			}
 			if (fVrrOn) fVblStats.flips.add(usNow());
 			const uint32_t since = fVblLocked ? usSinceVblank() : ~0u;
 			if (since != ~0u) fLatFlip.add(since);
@@ -1637,6 +1645,7 @@ public:
 	// debug.intelxefb_mode: program a mode's plane and scaler without WindowServer (hardware test from a remote shell;
 	// WindowServer keeps drawing its own mode until it is told). setDisplayMode is the real path.
 	bool testMode(IODisplayModeID mode) {
+		if (!intelxescale::allowDebugMode(fUma)) return false;
 		uint32_t w, h, vt;
 		if (!fRegs || fPipe < 0 || !modeSize(mode, &w, &h, &vt)) return false;
 		dispLock();
@@ -1832,9 +1841,9 @@ public:
 	}
 	// a driver mode WindowServer scales on the GPU (intelxefb_gpuscale=1, IntelXeFBScale.h): the plane runs the panel's size
 	bool gpuScaledMode(IODisplayModeID mode) const {
-		if (fUma) return false;
 		if (mode < 1 || mode > fNumModes) return false;
 		const intelxeedid::DriverMode &d = fModes[mode - 1];
+		if (fUma) return intelxescale::umaGpuScaled(d.w, d.h, fWidth, fHeight, d.stretched);
 		return intelxescale::gpuScaled(gGpuScale, d.w, d.h, fWidth, fHeight, d.stretched);
 	}
 	IOReturn validateDetailedTiming(void *description, IOByteCount size) override;
@@ -1903,6 +1912,23 @@ public:
 			return kIOReturnNoMemory;
 		}
 		dispLock();
+		if (fUma) {
+			// Fail before touching the plane, cursor or mode. Keep the last latched surface
+			// through resource creation, including when WindowServer cannot allocate vidmem.
+			if (fStopping || fSysSuspended || fPipe < 0 || !fRegs || w != fWidth || h != fHeight ||
+			    !fSurfMap || !intelxescale::nativeResource(w, h, fRowBytes, fSurfPhys,
+			        fSurfMap->getVirtualAddress() != 0, fSurfMap->getLength()) ||
+			    (spaceNeed > (uint64_t)fRowBytes * fHeight && (!fUmaHome || !fHomeMap ||
+			        fUmaHome->getLength() < spaceNeed || fHomeMap->getLength() < spaceNeed))) {
+				dispUnlock();
+				FBLOG("UMA mode 0x%x rejected: invalid native scanout or aperture", (unsigned)mode);
+				return kIOReturnNotReady;
+			}
+			IOMemoryMap *old = homeMap();
+			FBLOG("UMA before mode 0x%x canvas %ux%u scanout %ux%u pitch %u phys 0x%llx kva %d actualSize %llu",
+			      (unsigned)fMode, fCurSpaceW, fCurSpaceH, fModeW, fModeH, fModeRB, (unsigned long long)homePhys(),
+			      old && old->getVirtualAddress(), old ? (unsigned long long)old->getLength() : 0ull);
+		}
 		// timings change with VRR off (Linux: intel_vrr_disable before an M/N or LRR update); applyVrrLocked decides after
 		if (fVrrOn && (pclk != fPclkCur || vt != fModeVT || ext != fVrrModeExt)) vrrDisableLocked("mode change");
 		if (pclk != fPclkCur) programPixelClock(pclk);
@@ -1913,6 +1939,13 @@ public:
 			if (fCurReady) { IOLockLock(fCurImgLock); cursorRender(); IOLockUnlock(fCurImgLock); cursorRefresh(); }
 		}
 		fMode = mode;
+		if (fUma) {
+			__atomic_store_n(&fAwaitFlipSince, mach_absolute_time(), __ATOMIC_RELEASE);
+			__atomic_fetch_add(&gUmaModeChanges, 1, __ATOMIC_RELAXED);
+			FBLOG("UMA after mode 0x%x canvas %ux%u scanout %ux%u pitch %u phys 0x%llx kva %d actualSize %llu",
+			      (unsigned)fMode, fCurSpaceW, fCurSpaceH, fModeW, fModeH, fModeRB, (unsigned long long)homePhys(),
+			      !!fSurfMap->getVirtualAddress(), (unsigned long long)fSurfMap->getLength());
+		}
 		fVrrModeExt = ext; fVrrModeWants = ext != 0;
 		applyVrrLocked("display mode");
 		publishTiming();
@@ -2503,6 +2536,8 @@ static int intelxefb_link SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_link, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_link, "I",
             "write 0 dump, 1 retrain, 2 full modeset (table), 3 full modeset (PHY readback), 4 power down (wake: 2), 5 save state, 6 modeset from the saved state; read: last result");
 static int intelxefb_linklog SYSCTL_HANDLER_ARGS;
+SYSCTL_INT(_debug, OID_AUTO, intelxefb_uma_modes, CTLFLAG_RD | CTLFLAG_LOCKED, &gUmaModeChanges, 0, "UMA mode changes");
+SYSCTL_INT(_debug, OID_AUTO, intelxefb_uma_first_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gUmaFirstFlips, 0, "UMA mode changes followed by a new live flip");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_gpuscale, CTLFLAG_RD | CTLFLAG_LOCKED, &gGpuScale, 0,
            "issue #10: 1 = driver modes smaller than the panel are GPU scaled by WindowServer (plane native), 0 = plane scaler; "
            "set at start by boot-arg intelxefb_gpuscale or NVRAM intelxefb-gpuscale");
@@ -5298,7 +5333,9 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_pacing);
 	if (fTraceLock) { sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace); sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace_summary); }
-	sysctl_register_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_register_oid(&sysctl__debug_intelxefb_flip_first); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_register_oid(&sysctl__debug_intelxefb_dpms); sysctl_register_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_register_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_register_oid(&sysctl__debug_intelxefb_irq); sysctl_register_oid(&sysctl__debug_intelxefb_gpuscale); sysctl_register_oid(&sysctl__debug_intelxefb_scaler_late_detach);
+	sysctl_register_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_register_oid(&sysctl__debug_intelxefb_flip_first); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_register_oid(&sysctl__debug_intelxefb_dpms); sysctl_register_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_register_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_register_oid(&sysctl__debug_intelxefb_irq); sysctl_register_oid(&sysctl__debug_intelxefb_gpuscale);
+	if (fUma) { sysctl_register_oid(&sysctl__debug_intelxefb_uma_modes); sysctl_register_oid(&sysctl__debug_intelxefb_uma_first_flips); }
+	sysctl_register_oid(&sysctl__debug_intelxefb_scaler_late_detach);
 	sysctl_register_oid(&sysctl__debug_intelxefb_pm); sysctl_register_oid(&sysctl__debug_intelxefb_pminfo); sysctl_register_oid(&sysctl__debug_intelxefb_pm_guard);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_window);
 	sysctl_register_oid(&sysctl__debug_intelxefb_hpd); sysctl_register_oid(&sysctl__debug_intelxefb_hpdinfo);
@@ -5410,7 +5447,9 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pacing);
 		if (fTraceLock) { sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace_summary); sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace); }
-		sysctl_unregister_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_unregister_oid(&sysctl__debug_intelxefb_flip_first); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpms); sysctl_unregister_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_unregister_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_irq); sysctl_unregister_oid(&sysctl__debug_intelxefb_gpuscale); sysctl_unregister_oid(&sysctl__debug_intelxefb_scaler_late_detach);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_unregister_oid(&sysctl__debug_intelxefb_flip_first); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpms); sysctl_unregister_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_unregister_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_irq); sysctl_unregister_oid(&sysctl__debug_intelxefb_gpuscale);
+		if (fUma) { sysctl_unregister_oid(&sysctl__debug_intelxefb_uma_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_uma_first_flips); }
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_scaler_late_detach);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_pm); sysctl_unregister_oid(&sysctl__debug_intelxefb_pminfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pm_guard);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_window);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_hpd); sysctl_unregister_oid(&sysctl__debug_intelxefb_hpdinfo);
@@ -5677,9 +5716,11 @@ void IntelXeFramebuffer::buildModes()
 		fNumModes = 1;
 		fModes[0] = {(uint16_t)fWidth, (uint16_t)fHeight, fVT, fRefreshMilliHz, fRefreshMilliHz, intelxeedid::kWhyFirmware, false, 0};
 		if (fScaling && fHomeOwned == 1 && fWidth == 2880 && fHeight == 1920) {
-			fModes[1] = fModes[0];
-			fModes[1].w = 3072; fModes[1].h = 2048;
-			fNumModes++;
+			for (const auto &size : intelxescale::umaCanvases) {
+				if (fNumModes >= intelxeedid::kMaxDriverModes) break;
+				auto &m = fModes[fNumModes++];
+				m = fModes[0]; m.w = (uint16_t)size.w; m.h = (uint16_t)size.h;
+			}
 		}
 	}
 	// The pipe still runs the firmware's timing, so the current (and startup) mode is the firmware's entry, which is not
