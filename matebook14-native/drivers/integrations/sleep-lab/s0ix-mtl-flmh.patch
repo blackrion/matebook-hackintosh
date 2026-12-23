@@ -1,5 +1,5 @@
 diff --git a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
-index a35ad06..f4cf042 100644
+index a35ad06..56ce1d4 100644
 --- a/S0ixStandby/S0ixPci.cpp
 +++ b/S0ixStandby/S0ixPci.cpp
 @@ -14,11 +14,8 @@
@@ -18,16 +18,16 @@ index a35ad06..f4cf042 100644
  //                     sleep action and its exit flow at the wake action
 @@ -30,6 +27,7 @@
  #include "S0ixStandby.hpp"
- 
+
  #include <IOKit/IOLib.h>
 +#include <IOKit/pwr_mgt/RootDomain.h>
- 
+
  #define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
- 
-@@ -66,20 +64,98 @@ void S0ixStandby::pciCapture(PciRec &r)
+
+@@ -66,20 +64,380 @@ void S0ixStandby::pciCapture(PciRec &r)
  	r.valid = true;
  }
- 
+
 +// FLMH policy begin (also compiled by the offline host tests).
 +static bool flmhBoardMatch(uint32_t id, uint32_t subsystem)
 +{
@@ -92,7 +92,283 @@ index a35ad06..f4cf042 100644
 +	return value == saved || value == verified || value == tried ||
 +	       (ctl1 && (value == (verified & ~1u) || value == (tried & ~1u)));
 +}
++static bool flmhRange(uint64_t base, uint64_t size)
++{
++	// FLMH host MMIO windows. Never truncate a high address or round down a page.
++	return (base >= 0xfc000000ULL && (base < 0x100000000ULL || base >= 0x4000000000ULL)) && !(base & 0xfff) && size && size <= 0x10000000000ULL &&
++	       base <= 0x10000000000ULL - size && (base >= 0x100000000ULL || size <= 0x100000000ULL - base);
++}
++
++static bool flmhSoc(uint16_t id, uint64_t base, uint64_t lpit)
++{
++	return id == 0x7e7f && base == 0xfe000000ULL && base + 0x193c == lpit;
++}
++
++static bool flmhIoe(uint16_t id, uint64_t base)
++{
++	return id == 0x7ecf && flmhRange(base, 0x3000) &&
++	       (base + 0x3000 <= 0xfe000000 || base >= 0xfe003000);
++}
++
++static uint64_t flmhHalfUs(uint32_t start, uint32_t end)
++{
++	return uint32_t(end - start) * 61ULL;
++}
++
++static bool flmhValid(uint32_t startEnable, uint32_t endEnable, uint64_t us, uint64_t half)
++{
++	return startEnable != ~0u && endEnable != ~0u && (startEnable & endEnable & 2) &&
++	       us && us < (61ULL << 31) && half <= us * 2;
++}
++
++// Linux v6.14 intel/pmc/mtl.c, PPFEAR bit positions. Unnamed bits remain raw only.
++static const char *const socmNames[64] = {
++	"PMC", "OPI", "SPI", "XHCI", "SPA", "SPB", "SPC", "GBE",
++	"SATA", "DSP0", "DSP1", "DSP2", "DSP3", "SPD", "LPSS", "LPC",
++	"SMB", "ISH", "P2SB", "NPK_VNN", "SDX", "SPE", "FUSE", "SBR8",
++	nullptr, "OTG", "EXI", "CSE", "CSME_KVM", "CSME_PMT", "CSME_CLINK", "CSME_PTIO",
++	"CSME_USBR", "CSME_SUSRAM", "CSME_SMT1", nullptr, "CSME_SMS2", "CSME_SMS", "CSME_RTC", "CSME_PSF",
++	"SBR0", "SBR1", "SBR2", "SBR3", "SBR4", "SBR5", nullptr, "PSF1",
++	"PSF2", "PSF3", "PSF4", "CNVI", "UFSX2", "EMMC", "SPF", "SBR6",
++	"SBR7", "NPK_AON", "HDA4", "HDA5", "HDA6", "PSF6", nullptr, nullptr,
++};
++static const char *const ioepNames[80] = {
++	"PMC_0", "OPI", "TCSS", nullptr, "SPA", "SPB", "SPC", "IOE_D2D_3",
++	nullptr, nullptr, "SPE", nullptr, nullptr, "SPD", "ACE_7", nullptr,
++	"ACE_0", "FIACPCB_P", "P2S", nullptr, "ACE_8", "IOE_D2D_0", "FUSE", nullptr,
++	"FIACPCB_P5", "ACE_3", "RSF5", "ACE_2", "ACE_4", nullptr, "RSF10", "MPFPW5",
++	"PSF9", "MPFPW4", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
++	"SBR0", "SBR1", "SBR2", "SBR3", "SBR4", "SBR5", nullptr, nullptr,
++	nullptr, "FIA_P5", nullptr, nullptr, nullptr, nullptr, nullptr, "ACE_1",
++	nullptr, "ACE_5", nullptr, "G5FPW1", nullptr, "ACE_6", nullptr, "GBETSN1",
++	nullptr, "FIA", nullptr, "FIA_P", "TAM", "GBETSN", "IOE_D2D_2", "IOE_D2D_1",
++	"SPF", "PMC_1",
++};
++
++static const char *flmhUngated(bool ioe, const uint8_t *raw, unsigned bit)
++{
++	if (bit >= (ioe ? 80u : 64u) || (raw[bit / 8] & (1u << (bit % 8)))) return nullptr;
++	return ioe ? ioepNames[bit] : socmNames[bit];
++}
 +// FLMH policy end
++
++// The deferred boot PCI scan owns discovery. Never enable PCI memory decoding,
++// program BARs or touch a latch to get diagnostic data.
++static IOMemoryMap *flmhReadPage(uint64_t base)
++{
++	if (!flmhRange(base, 4096)) return nullptr;
++	auto md = IOMemoryDescriptor::withPhysicalAddress(base, 4096, kIODirectionIn);
++	if (!md) return nullptr;
++	auto map = md->map(kIOMapInhibitCache | kIOMapReadOnly | kIOMapUnique);
++	md->release();
++	if (map && (!map->getVirtualAddress() || map->getLength() != 4096))
++		OSSafeReleaseNULL(map);
++	return map;
++}
++
++static uint64_t ssramBase(const volatile uint32_t *p, unsigned off)
++{
++	const uint32_t lo = p[off / 4];
++	const uint32_t hi = p[off / 4 + 1];
++	return ((uint64_t(hi) << 32) | lo) & ~7ULL;
++}
++
++static IOMemoryMap *ioePage(IOPCIDevice *dev, uint64_t lpit)
++{
++	if (!dev || dev->isInactive() || dev->configRead32(0) != 0x7e7f8086) return nullptr;
++	const uint16_t cmd = dev->configRead16(4);
++	if (cmd == 0xffff || !(cmd & 2)) return nullptr;
++	auto mem = dev->getDeviceMemoryWithRegister(0x10);
++	if (!mem || mem->getLength() < 4096) return nullptr;
++	const uint32_t bar = dev->configRead32(0x10);
++	if ((bar & 7) != 0 && (bar & 7) != 4) return nullptr;
++	const uint64_t base = (bar & ~15u) | ((bar & 4) ? uint64_t(dev->configRead32(0x14)) << 32 : 0);
++	IOByteCount span = 0;
++	if (!flmhRange(base, mem->getLength()) || (base < 0xfe003000 && base + mem->getLength() > 0xfe000000) ||
++	     mem->getPhysicalSegment(0, &span, kIOMemoryMapperNone) != base ||
++	    span < 4096) return nullptr;
++	auto map = flmhReadPage(base);
++	if (!map) return nullptr;
++	auto p = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
++	const bool soc = flmhSoc(uint16_t(p[0x70 / 4]), ssramBase(p, 0x14), lpit);
++	const uint64_t ioe = soc ? ssramBase(p, 0x68) : 0;
++	map->release();
++	if (!flmhRange(ioe, 4096) || ioe == base || (ioe >= 0xfe000000 && ioe < 0xfe003000)) return nullptr;
++	map = flmhReadPage(ioe);
++	if (!map) return nullptr;
++	p = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
++	const uint16_t id = uint16_t(p[0x70 / 4]);
++	const uint64_t pm = ssramBase(p, 0x14);
++	map->release();
++	if (!flmhIoe(id, pm) || (base < pm + 0x3000 && pm < base + mem->getLength()) ||
++	    (ioe >= pm && ioe < pm + 0x3000)) return nullptr;
++	return flmhReadPage(pm + 0x1000);
++}
++
++void S0ixStandby::setupMtl(IOPCIDevice *ssram)
++{
++	if (!counterPage || !lps0 || !flmhPmcMatch(flmhBoard, cpuModel, ltrIgnoreMask,
++	                                           counterAddr, counterBits, counterFreq)) return;
++	auto name = lps0->copyProperty("name");
++	auto compat = lps0->copyProperty("compatible");
++	auto hid = OSDynamicCast(OSData, name);
++	auto cid = OSDynamicCast(OSData, compat);
++	mtlReady = hid && cid && flmhPepdMatch(hid->getBytesNoCopy(), hid->getLength(),
++	                                      cid->getBytesNoCopy(), cid->getLength());
++	OSSafeReleaseNULL(name);
++	OSSafeReleaseNULL(compat);
++	if (!mtlReady) return;
++	ioeMap = ioePage(ssram, counterAddr);
++	setProperty("SLP_S0 blocker report", ioeMap ? "SOC-M + IOE-P PPFEAR" : "SOC-M PPFEAR; IOE unavailable");
++}
++
++struct MtlDevice { const char *name; uint8_t slot, fn; uint16_t did; };
++static const MtlDevice suspects[] = {
++	{"GPU 00:02.0", 2, 0, 0x7d55}, {"VPU 00:0b.0", 11, 0, 0x7d1d},
++	{"Wi-Fi 00:14.3", 20, 3, 0x7e40}, {"HECI 00:16.0", 22, 0, 0x7e70},
++	{"HDA 00:1f.3", 31, 3, 0x7f50}, {"TXHC 00:0d.0", 13, 0, 0x7ec0},
++	{"XHCI 00:14.0", 20, 0, 0x7e7d}
++};
++
++void S0ixStandby::sampleMtl(MtlSample &out, uint64_t tsc)
++{
++	out = {};
++	if (!mtlReady || l12Stopping) return;
++	out.generation = sleepCount + 1;
++	out.tsc = tsc;
++	for (unsigned i = 0; i < 2; ++i) {
++		if (i && !ioeMap) break;
++		auto p = i ? reinterpret_cast<const volatile uint32_t *>(ioeMap->getVirtualAddress()) : counterPage;
++		Tile &t = i ? out.ioe : out.soc;
++		t.enable = p[(0x1798 - 0x1000) / 4];
++		if (t.enable == ~0u) continue;
++		t.present = true;
++		t.ticks[0] = p[(0x17a0 - 0x1000) / 4];
++		t.ticks[1] = p[(0x17a4 - 0x1000) / 4];
++		t.latch = p[(0x16f8 - 0x1000) / 4];
++		for (unsigned j = 0; j < 14; ++j) {
++			t.latched[j] = p[(0x1700 - 0x1000) / 4 + j];
++			t.live[j] = p[(0x175c - 0x1000) / 4 + j];
++		}
++		auto bytes = reinterpret_cast<const volatile uint8_t *>(p);
++		for (unsigned j = 0; j < (i ? 10u : 8u); ++j) t.pfear[j] = bytes[0x1d90 - 0x1000 + j];
++	}
++	static_assert(sizeof(suspects) / sizeof(*suspects) == sizeof(out.states), "PMCSR slots");
++	for (unsigned i = 0; i < sizeof(out.states); ++i) {
++		const auto &s = suspects[i];
++		out.states[i] = 0xff;
++		for (unsigned k = 0; k < pciCount; ++k) {
++			const auto &r = pci[k];
++			if (r.bus || r.slot != s.slot || r.fn != s.fn || r.vid != 0x8086) continue;
++			out.ids[i] = r.did;
++			if (r.did != s.did ||
++			    r.pmCap < 0x40 || r.pmCap > 0xf8 || (r.pmCap & 3) || r.dev->isInactive() ||
++			    r.dev->configRead32(0) != (uint32_t(s.did) << 16 | 0x8086)) continue;
++			const uint16_t v = r.dev->configRead16(r.pmCap + 4);
++			if (v != 0xffff) out.states[i] = v & 3;
++			break;
++		}
++	}
++}
++
++static void mtlNumber(OSDictionary *dict, const char *key, uint64_t value)
++{
++	if (auto n = OSNumber::withNumber(value, 64)) {
++		dict->setObject(key, n);
++		n->release();
++	}
++}
++
++static void mtlBytes(OSDictionary *dict, const char *key, const void *p, unsigned n)
++{
++	if (auto data = OSData::withBytes(p, n)) {
++		dict->setObject(key, data);
++		data->release();
++	}
++}
++
++void S0ixStandby::publishTile(bool ioe, const Tile &a, const Tile &b, uint64_t us, uint32_t generation)
++{
++	const char *key = ioe ? "Last IOE-P diagnostics" : "Last SOC-M diagnostics";
++	const char *pct = ioe ? "Last IOE-P S0i2.1 percent" : "Last SOC-M S0i2.1 percent";
++	removeProperty(pct);
++	removeProperty(key);
++	auto d = OSDictionary::withCapacity(8);
++	if (!d) return;
++	mtlNumber(d, "generation", generation);
++	for (unsigned i = 0; i < 2; ++i) {
++		const Tile &t = i ? b : a;
++		if (!t.present) continue;
++		auto side = OSDictionary::withCapacity(8);
++		if (!side) continue;
++		mtlNumber(side, "enable", t.enable);
++		mtlNumber(side, "latch_enable", t.latch);
++		mtlNumber(side, "s0i2_0_ticks", t.ticks[0]);
++		mtlNumber(side, "s0i2_1_ticks", t.ticks[1]);
++		mtlBytes(side, "latched", t.latched, sizeof(t.latched));
++		mtlBytes(side, "live", t.live, sizeof(t.live));
++		mtlBytes(side, "ppfear", t.pfear, ioe ? 10 : 8);
++		if (auto names = OSArray::withCapacity(16)) {
++			for (unsigned bit = 0; bit < (ioe ? 80u : 64u); ++bit) {
++				auto name = flmhUngated(ioe, t.pfear, bit);
++				if (!name) continue;
++				if (auto str = OSString::withCString(name)) {
++					names->setObject(str);
++					str->release();
++				}
++			}
++			side->setObject("ungated", names);
++			names->release();
++		}
++		d->setObject(i ? "wake" : "sleep", side);
++		side->release();
++	}
++	// A full 32-bit wrap is ambiguous. Keep raw observations even if invalid.
++	const uint64_t half = flmhHalfUs(a.ticks[1], b.ticks[1]);
++	const bool valid = a.present && b.present && flmhValid(a.enable, b.enable, us, half);
++	d->setObject("valid", valid ? kOSBooleanTrue : kOSBooleanFalse);
++	if (a.present && b.present) {
++		mtlNumber(d, "span_us", us);
++		mtlNumber(d, "s0i2_0_delta", uint32_t(b.ticks[0] - a.ticks[0]));
++		mtlNumber(d, "s0i2_1_delta", uint32_t(b.ticks[1] - a.ticks[1]));
++		mtlNumber(d, "s0i2_0_half_us", flmhHalfUs(a.ticks[0], b.ticks[0]));
++		mtlNumber(d, "s0i2_1_half_us", half);
++	}
++	if (setProperty(key, d) && valid) setProperty(pct, (unsigned long long)(half * 50 / us), 32);
++	d->release();
++}
++
++void S0ixStandby::publishMtl()
++{
++	if (cpuModel != 0xaa || !l12Lock) return;
++	IOLockLock(l12Lock);
++	const MtlCycle cycle = mtlLast;
++	IOLockUnlock(l12Lock);
++
++	const auto &a = cycle.before;
++	const auto &b = cycle.after;
++	publishTile(false, a.soc, b.soc, cycle.spanUs, cycle.generation);
++	publishTile(true, a.ioe, b.ioe, cycle.spanUs, cycle.generation);
++	removeProperty("Last PCI D-states");
++	if (!a.generation || a.generation != b.generation || b.generation != cycle.generation) return;
++	if (auto d = OSDictionary::withCapacity(8)) {
++		mtlNumber(d, "generation", b.generation);
++		for (unsigned i = 0; i < sizeof(a.states); ++i) {
++			const char *states[] = {"D0", "D1", "D2", "D3hot"};
++			char buf[64];
++			snprintf(buf, sizeof(buf), "%04x %s -> %s", unsigned(a.ids[i]), a.states[i] < 4 ? states[a.states[i]] : "unknown",
++			         b.states[i] < 4 ? states[b.states[i]] : "unknown");
++			if (auto str = OSString::withCString(buf)) {
++				d->setObject(suspects[i].name, str);
++				str->release();
++			}
++		}
++		setProperty("Last PCI D-states", d);
++		d->release();
++	}
++}
++
++
 +
  void S0ixStandby::setupPciDump()
  {
@@ -109,12 +385,18 @@ index a35ad06..f4cf042 100644
  	OSSafeReleaseNULL(match);
  	if (!it) return;
 +	pciScanned = true;
++	IOPCIDevice *ssram = nullptr;
  	while (OSObject *o = it->getNextObject()) {
  		if (pciCount >= kMaxPci) break;
  		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
  		if (!dev) continue;
  		uint32_t id = dev->configRead32(kIOPCIConfigVendorID);
  		if (id == 0xFFFFFFFF) continue;
++		if (cpuModel == 0xaa && id == 0x7e7f8086 && !dev->getBusNumber() &&
++		    dev->getDeviceNumber() == 20 && dev->getFunctionNumber() == 2 && !ssram) {
++			dev->retain();
++			ssram = dev;
++		}
 +		// LPCB may have neither PM nor PCI Express capabilities.
 +		if (l12Lock && !dev->getBusNumber() && dev->getDeviceNumber() == 31 && !dev->getFunctionNumber()) {
 +			const bool matched = flmhBoardMatch(id, dev->configRead32(0x2c));
@@ -125,20 +407,24 @@ index a35ad06..f4cf042 100644
  		UInt8 pcie = 0, pmc = 0;
  		if (!dev->findPCICapability(kIOPCIPCIExpressCapability, &pcie)) pcie = 0;
  		if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pmc)) pmc = 0;
-@@ -106,6 +182,12 @@ void S0ixStandby::setupPciDump()
+@@ -106,6 +464,16 @@ void S0ixStandby::setupPciDump()
  	it->release();
  	for (uint32_t k = 0; k < pciCount; k++) pciCapture(pci[k]);
  	if (pciDump) publishPci("PCIe link PM (awake)", false);
 +	// One-shot scan. Serialize map publication with the MTL sleep action.
 +	if (cpuModel == 0xaa && l12Lock) {
 +		IOLockLock(l12Lock);
-+		if (!l12Stopping) setupLtrIgnore();
++		if (!l12Stopping) {
++			setupMtl(ssram);
++			setupLtrIgnore();
++		}
 +		IOLockUnlock(l12Lock);
 +	}
++	OSSafeReleaseNULL(ssram);
  	if (l12Enabled) l12Setup();
  }
 
-@@ -206,6 +288,14 @@ static const LtrName kLtrAdl[] = {
+@@ -206,6 +574,14 @@ static const LtrName kLtrAdl[] = {
  	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
  	{"SOUTHPORT_G", 0x1B74},
  };
@@ -152,8 +438,8 @@ index a35ad06..f4cf042 100644
 +};
  static const uint32_t kLtrIgnoreOff = 0x1B0C, kLtrCurPlt = 0x1B50, kLtrAggr = 0x1B54;
  static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
- 
-@@ -213,6 +303,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
+
+@@ -213,6 +589,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
  {
  	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
  	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
@@ -161,7 +447,7 @@ index a35ad06..f4cf042 100644
  	count = 0;
  	return nullptr;
  }
-@@ -280,6 +371,27 @@ void S0ixStandby::setupLtrIgnore()
+@@ -280,6 +657,27 @@ void S0ixStandby::setupLtrIgnore()
  {
  	if (!ltrIgnoreMask) return;
  	char buf[200];
@@ -189,7 +475,7 @@ index a35ad06..f4cf042 100644
  	if (!ltrPageOk()) {
  		setProperty("LTR ignore", "s0ixltrignore set, but no PMC LTR map for this CPU (TGL/ADL/RPL only)");
  		ltrIgnoreMask = 0;
-@@ -305,22 +417,20 @@ void S0ixStandby::setupLtrIgnore()
+@@ -305,22 +703,20 @@ void S0ixStandby::setupLtrIgnore()
 
  void S0ixStandby::ltrIgnoreSleep()
  {
@@ -218,9 +504,9 @@ index a35ad06..f4cf042 100644
  }
 
  // ---------------------------------------------------------------------------
-@@ -698,180 +808,259 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
+@@ -698,180 +1094,261 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
  }
- 
+
  // ---------------------------------------------------------------------------
 -// -s0ixl12: PCI-PM L1.2 for the Deep Idle halt
 -// ---------------------------------------------------------------------------
@@ -260,7 +546,7 @@ index a35ad06..f4cf042 100644
  	static const uint32_t kScaleUs[4] = { 2, 10, 100, 0 };
  	return kScaleUs[(cap >> 16) & 3] * ((cap >> 19) & 0x1F);
  }
- 
+
 +static constexpr uint32_t kRpL1ss = 0x00293c3f, kSn740L1ss = 0x00092017;
 +static constexpr uint32_t kCmrt = 0x0000ff00, kTh = 0xe3ff0000, kTpo = 0xfb;
 +
@@ -319,6 +605,21 @@ index a35ad06..f4cf042 100644
 -		      "%s%02x:%02x.%x -> %02x:00.0 %04x:%04x: armed%s (ctl1 port 0x%08x, device 0x%08x, ctl2 0x%02x, threshold %llu ns)",
 -		      n ? "; " : "", p.bus, p.slot, p.fn, sec, e.vid, e.did, clkpm ? " with CLKREQ# (-s0ixclkpm)" : "",
 -		      l.ctl1Port, l.ctl1Dev, l.ctl2, ns));
+-	}
+-	setProperty("PCI-PM L1.2 (sleep)", n ? buf : "no eligible root-port link");
+-	LOG("L1.2 %s", n ? buf : "no eligible link");
+-}
+-
+-// L1 PM Substates Control 1 fields (PCIe r6.0 7.8.3.3)
+-static const uint32_t kL1ssL12Mask  = 0x00000005;   // PCI-PM L1.2 | ASPM L1.2 enables
+-static const uint32_t kL1ssCmrt     = 0x0000FF00;   // Common_Mode_Restore_Time
+-static const uint32_t kL1ssTh       = 0xE3FF0000;   // LTR_L1.2_THRESHOLD scale | value
+-static const uint32_t kL1ssCtl2Mask = 0x000000FB;   // T_POWER_ON value | scale
+-
+-// Linux order (aspm.c): ASPM L1 off, downstream first; L1.2 enables off,
+-// downstream first; T_POWER_ON both ends; CMRT in the upstream port;
+-// thresholds both ends; L1.2 enables on, upstream first; ASPM back, upstream
+-// first. Fields are changed with read-modify-write; other bits stay as they were.
 +	const char *key = "PCI-PM L1.2 (sleep)";
 +	if (cpuModel != 0xaa || !l12NoClkPM || !publishTimer || !l12Timer) {
 +		setProperty(key, "D0 skipped: need MTL, -s0ixl12noclkpm and publish timers");
@@ -358,9 +659,7 @@ index a35ad06..f4cf042 100644
 +		port12 = rp;
 +		ep12 = ep;
 +		ep12->dev->registerInterestedDriver(this);
- 	}
--	setProperty("PCI-PM L1.2 (sleep)", n ? buf : "no eligible root-port link");
--	LOG("L1.2 %s", n ? buf : "no eligible link");
++	}
 +	l12Root = getPMRootDomain();
 +	if (!l12Root) {
 +		setProperty(key, "D0 waiting for PM root domain");
@@ -378,6 +677,8 @@ index a35ad06..f4cf042 100644
 +	if (!l12Lock) return;
 +	IOLockLock(l12Lock);
 +	l12Stopping = true;
++	mtlReady = false;
++	OSSafeReleaseNULL(ioeMap);
 +	l12Window = l12WakeReady = false;
 +	IOLockUnlock(l12Lock);
 +	// Never wait for a callback while holding its lock.
@@ -408,13 +709,8 @@ index a35ad06..f4cf042 100644
 +	};
 +	read(*port12, pair.rp);
 +	read(*ep12, pair.ep);
- }
-
--// L1 PM Substates Control 1 fields (PCIe r6.0 7.8.3.3)
--static const uint32_t kL1ssL12Mask  = 0x00000005;   // PCI-PM L1.2 | ASPM L1.2 enables
--static const uint32_t kL1ssCmrt     = 0x0000FF00;   // Common_Mode_Restore_Time
--static const uint32_t kL1ssTh       = 0xE3FF0000;   // LTR_L1.2_THRESHOLD scale | value
--static const uint32_t kL1ssCtl2Mask = 0x000000FB;   // T_POWER_ON value | scale
++}
++
 +bool S0ixStandby::l12D0()
 +{
 +	return l12EpOn && !isInactive() && !l12Stopping && !port12->dev->isInactive() && !ep12->dev->isInactive() &&
@@ -454,11 +750,7 @@ index a35ad06..f4cf042 100644
 +	prev = target = val;
 +	return true;
 +}
- 
--// Linux order (aspm.c): ASPM L1 off, downstream first; L1.2 enables off,
--// downstream first; T_POWER_ON both ends; CMRT in the upstream port;
--// thresholds both ends; L1.2 enables on, upstream first; ASPM back, upstream
--// first. Fields are changed with read-modify-write; other bits stay as they were.
++
  void S0ixStandby::l12Apply()
  {
 -	l12Applied = l12AlreadyOn = l12NotD3 = l12ClkSet = 0;
@@ -503,6 +795,32 @@ index a35ad06..f4cf042 100644
 -		if (l.clkpm) l12ClkSet++;
 -		l.active = true;
 -		l12Applied++;
+-	}
+-	l12Ran = l12Count != 0;
+-}
+-
+-void S0ixStandby::l12Restore()
+-{
+-	for (uint32_t i = l12Count; i-- > 0;) {
+-		L12Link &l = l12[i];
+-		if (!l.active) continue;
+-		PciRec &p = pci[l.port], &e = pci[l.ep];
+-		const uint16_t epClk = l.clkpm ? (uint16_t)(1u << 8) : 0;
+-		// ASPM L1 off (endpoint first).
+-		e.dev->configWrite16(e.pcieCap + 0x10, (uint16_t)((l.lnkSaved[1] & ~0x0003u) | epClk));
+-		p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)(l.lnkSaved[0] & ~0x0003u));
+-		// L1.2 enables off (endpoint first), then the saved timing.
+-		e.dev->configWrite32(e.l1ssCap + 8, l.saved[2] & ~kL1ssL12Mask);
+-		p.dev->configWrite32(p.l1ssCap + 8, l.saved[0] & ~kL1ssL12Mask);
+-		p.dev->configWrite32(p.l1ssCap + 0x0C, l.saved[1]);
+-		e.dev->configWrite32(e.l1ssCap + 0x0C, l.saved[3]);
+-		// Saved Control 1 (any enables macOS had back, port first).
+-		p.dev->configWrite32(p.l1ssCap + 8, l.saved[0]);
+-		e.dev->configWrite32(e.l1ssCap + 8, l.saved[2]);
+-		// LnkCtl as macOS had it (ASPM, CLKREQ#), port first.
+-		p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
+-		e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
+-		l.active = false;
 +	auto &t = l12Trace;
 +	l12Capture(t.before);
 +	const L12Regs &p = t.before.rp, &e = t.before.ep;
@@ -560,32 +878,7 @@ index a35ad06..f4cf042 100644
 +		l12Owned = false;
 +		LOG("L1.2 #%u: foreign config, released", l12OwnerGen);
 +		return "foreign config, released";
- 	}
--	l12Ran = l12Count != 0;
--}
--
--void S0ixStandby::l12Restore()
--{
--	for (uint32_t i = l12Count; i-- > 0;) {
--		L12Link &l = l12[i];
--		if (!l.active) continue;
--		PciRec &p = pci[l.port], &e = pci[l.ep];
--		const uint16_t epClk = l.clkpm ? (uint16_t)(1u << 8) : 0;
--		// ASPM L1 off (endpoint first).
--		e.dev->configWrite16(e.pcieCap + 0x10, (uint16_t)((l.lnkSaved[1] & ~0x0003u) | epClk));
--		p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)(l.lnkSaved[0] & ~0x0003u));
--		// L1.2 enables off (endpoint first), then the saved timing.
--		e.dev->configWrite32(e.l1ssCap + 8, l.saved[2] & ~kL1ssL12Mask);
--		p.dev->configWrite32(p.l1ssCap + 8, l.saved[0] & ~kL1ssL12Mask);
--		p.dev->configWrite32(p.l1ssCap + 0x0C, l.saved[1]);
--		e.dev->configWrite32(e.l1ssCap + 0x0C, l.saved[3]);
--		// Saved Control 1 (any enables macOS had back, port first).
--		p.dev->configWrite32(p.l1ssCap + 8, l.saved[0]);
--		e.dev->configWrite32(e.l1ssCap + 8, l.saved[2]);
--		// LnkCtl as macOS had it (ASPM, CLKREQ#), port first.
--		p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
--		e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
--		l.active = false;
++	}
 +	attempted = expected = now;
 +	L12Regs &a = expected.rp, &b = expected.ep;
 +	// Disable EP first, then RP. Only restore timing after both are off.
@@ -597,7 +890,7 @@ index a35ad06..f4cf042 100644
 +	    l12Write(*ep12, b, false, original.ep.c1)) {
 +		l12Owned = false;
 +		return "D0 restored";
- 	}
++	}
 +	LOG("L1.2 #%u: restore interrupted", l12OwnerGen);
 +	return "restore interrupted";
 +}
@@ -618,7 +911,7 @@ index a35ad06..f4cf042 100644
 +			status = "D0 retry timer unavailable";
 +			LOG("L1.2 #%u: %s", l12OwnerGen, status);
 +		}
-+	}
+ 	}
 +	if (l12OwnerGen == l12Last.sleepGen) l12Last.recovery = status;
 +}
 +
@@ -639,7 +932,7 @@ index a35ad06..f4cf042 100644
 +	setProperty("PCI-PM L1.2 last sleep", buf);
  }
 diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
-index 12c1d75..f580c89 100644
+index 12c1d75..1f52ca0 100644
 --- a/S0ixStandby/S0ixStandby.cpp
 +++ b/S0ixStandby/S0ixStandby.cpp
 @@ -53,10 +53,8 @@
@@ -663,7 +956,23 @@ index 12c1d75..f580c89 100644
  	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixltrignore", &m, sizeof(m))) ltrIgnoreMask = m; }
  	{ uint32_t d = 0; if (PE_parse_boot_argn("s0ixishdelay", &d, sizeof(d)) && d <= 3600) ishDelayS = d; }
  	if (!solPM) setProperty("SOL PCI PM", "off (-s0ixnosold3)");
-@@ -463,6 +462,11 @@ bool S0ixStandby::start(IOService *provider)
+@@ -440,6 +439,15 @@ bool S0ixStandby::start(IOService *provider)
+ 	cstateMask = cstateSupport(model);
+ 	if (bootArg("-s0ixnocst")) cstateMask = 0;
+ 	cpuModel = model;
++	if (cpuModel == 0xaa) {
++		uint32_t a, b, c, d;
++		cpuid(0, a, b, c, d);
++		if (a >= 0x15) {
++			cpuid(0x15, a, b, c, d);
++			const uint64_t hz = a ? uint64_t(c) * b / a : 0;
++			if (hz >= 100000000 && hz <= 10000000000ULL) mtlHz = hz;
++		}
++	}
+ 	lpmSupported = (model == 0x8Cu || model == 0x8Du || model == 0x97u || model == 0x9Au ||
+ 	                model == 0xBEu || model == 0xB7u || model == 0xBAu || model == 0xBFu);
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+@@ -463,6 +471,11 @@ bool S0ixStandby::start(IOService *provider)
  		publishTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::publishTimerFired);
  		if (publishTimer && workLoop->addEventSource(publishTimer) != kIOReturnSuccess)
  			OSSafeReleaseNULL(publishTimer);
@@ -675,7 +984,7 @@ index 12c1d75..f580c89 100644
  		if (d3Unbound) {
  			d3Lock = IOLockAlloc();
  			scanTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::scanTimerFired);
-@@ -527,7 +531,11 @@ bool S0ixStandby::start(IOService *provider)
+@@ -527,7 +540,11 @@ bool S0ixStandby::start(IOService *provider)
  	// after start() succeeds (IOService.cpp, IOInstallServiceSleepPlatformActions).
  	setProperty("IOPlatformSleepAction", (unsigned long long)kActionPriority, 32);
  	setProperty("IOPlatformWakeAction", (unsigned long long)kActionPriority, 32);
@@ -688,7 +997,7 @@ index 12c1d75..f580c89 100644
  	setupTpm();
  	if (cstateMask || (pmcDump && counterPage) || gatingPtr || pm1EnPort || gpe0StsPort || traceByte ||
  	    (pciDump && ltrPageOk())) {
-@@ -581,6 +589,8 @@ void S0ixStandby::stop(IOService *provider)
+@@ -581,6 +598,8 @@ void S0ixStandby::stop(IOService *provider)
  		battTimer->cancelTimeout();
  		if (workLoop) workLoop->removeEventSource(battTimer);
  	}
@@ -696,17 +1005,18 @@ index 12c1d75..f580c89 100644
 +	l12Stop();
  	IOService::stop(provider);
  }
- 
-@@ -591,6 +601,8 @@ void S0ixStandby::free()
+
+@@ -591,6 +610,9 @@ void S0ixStandby::free()
  		IOSimpleLockFree(l);
  	}
  	OSSafeReleaseNULL(publishTimer);
 +	OSSafeReleaseNULL(l12Timer);
++	OSSafeReleaseNULL(ioeMap);
 +	if (l12Lock) { IOLockFree(l12Lock); l12Lock = nullptr; }
  	OSSafeReleaseNULL(scanTimer);
  	OSSafeReleaseNULL(liveTimer);
  	OSSafeReleaseNULL(gpuTimer);
-@@ -1073,11 +1085,14 @@ void S0ixStandby::scanUnbound()
+@@ -1073,11 +1095,14 @@ void S0ixStandby::scanUnbound()
  		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
  		if (!dev)
  			continue;
@@ -722,10 +1032,10 @@ index 12c1d75..f580c89 100644
  			continue;
  		if (ishPM && dev->getBusNumber() == 0 && dev->getDeviceNumber() == 0x12 && dev->getFunctionNumber() == 0 &&
  		    (dev->configRead32(kIOPCIConfigVendorID) & 0xFFFFu) == 0x8086u)
-@@ -2525,6 +2540,61 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -2525,6 +2550,61 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  }
- 
+
 +// Root PM pre-notify precedes child power-down, including dark sleep.
 +// Wait for the *endpoint* pre-notify so its PM transition cannot advance
 +// through IOPCIDevice::setPowerState while this synchronous callback runs.
@@ -784,7 +1094,7 @@ index 12c1d75..f580c89 100644
  void S0ixStandby::onSleep()
  {
  	lastSleepType = 0;
-@@ -2553,8 +2623,17 @@ void S0ixStandby::onSleep()
+@@ -2553,8 +2633,19 @@ void S0ixStandby::onSleep()
  	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
  	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
@@ -793,6 +1103,8 @@ index 12c1d75..f580c89 100644
 +	if (cpuModel != 0xaa && lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
 +	if (l12Lock) {
 +		IOLockLock(l12Lock);
++		mtlBefore = {};
++		if (lastSleepType == kSleepTypeDeepIdle) sampleMtl(mtlBefore, rdtsc());
 +		l12Window = l12WakeReady = false;
 +		l12TimerGen = 0;
 +		if (cpuModel == 0xaa && lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
@@ -804,7 +1116,31 @@ index 12c1d75..f580c89 100644
  	if (pciDump) pciSleep();
  	lpmSleepValid = false;
  	// The LPM registers sit in the same PMC page as the SLP_S0 counter only
-@@ -2608,7 +2687,17 @@ void S0ixStandby::onWake()
+@@ -2598,6 +2689,23 @@ void S0ixStandby::onSleep()
+ void S0ixStandby::onWake()
+ {
+ 	trace(kTraceWakeStart);
++	if (l12Lock) {
++		IOLockLock(l12Lock);
++		mtlLast = {};
++		mtlLast.generation = sleepCount + 1;
++		mtlLast.before = mtlBefore;
++		if (mtlBefore.generation && mtlBefore.generation == mtlLast.generation) {
++			sampleMtl(mtlLast.after, rdtsc());
++			const auto &end = mtlLast.after;
++			if (end.generation == mtlLast.generation && mtlHz && end.tsc > mtlBefore.tsc) {
++				const uint64_t dt = end.tsc - mtlBefore.tsc;
++				if (dt / mtlHz < 131000)
++					mtlLast.spanUs = dt / mtlHz * 1000000 + dt % mtlHz * 1000000 / mtlHz;
++			}
++		}
++		mtlBefore = {};
++		IOLockUnlock(l12Lock);
++	}
+ 	ecFilterWake();
+ 	// First: give RTC wakes back before anything else runs.
+ 	if (rtcBlocked) {
+@@ -2608,7 +2716,17 @@ void S0ixStandby::onWake()
  		rtcBlockCount++;
  	}
  	ltrIgnoreWake();
@@ -823,10 +1159,10 @@ index 12c1d75..f580c89 100644
  	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
  	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
  	// switch it off for the whole session when ACPI had already re-enabled it,
-@@ -2690,6 +2779,27 @@ void S0ixStandby::onWake()
+@@ -2690,6 +2808,27 @@ void S0ixStandby::onWake()
  		publishTimer->setTimeoutMS(500);
  }
- 
+
 +// The normal 500 ms publication also schedules a 15 s display check.
 +// Refresh only L1.2 on the same workloop, leaving both deadlines intact.
 +void S0ixStandby::l12TimerFired(OSObject *owner, IOTimerEventSource *sender)
@@ -851,7 +1187,15 @@ index 12c1d75..f580c89 100644
  void S0ixStandby::publishTimerFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	S0ixStandby *self = OSDynamicCast(S0ixStandby, owner);
-@@ -2810,13 +2920,10 @@ void S0ixStandby::publish()
+@@ -2798,6 +2937,7 @@ void S0ixStandby::publish()
+ 	}
+ 	lastResUs = residencyUs;
+ 	publishBlockers();
++	publishMtl();
+ 	publishGPU();
+ 	publishDisplay();
+ 	publishLog();
+@@ -2810,13 +2950,10 @@ void S0ixStandby::publish()
  		publishPci("PCIe link PM (awake)", false);
  	}
  	publishLtr();
@@ -870,19 +1214,53 @@ index 12c1d75..f580c89 100644
  		snprintf(lb, sizeof(lb), "LTR_IGNORE 0x%08x -> 0x%08x for the halt, restored at wake", ltrIgnoreSaved, ltrIgnoreHalt);
  		setProperty("LTR ignore last sleep", lb);
 diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
-index dead6d2..e6a079e 100644
+index dead6d2..7927a95 100644
 --- a/S0ixStandby/S0ixStandby.hpp
 +++ b/S0ixStandby/S0ixStandby.hpp
 @@ -29,6 +29,8 @@ class S0ixStandby : public IOService {
- 
+
  public:
  	bool start(IOService *provider) override;
 +	IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) override;
 +	IOReturn powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *) override;
  	void stop(IOService *provider) override;
  	void free() override;
- 
-@@ -380,20 +382,43 @@ private:
+
+@@ -167,6 +169,33 @@ private:
+ 	void publishHpet(uint32_t mask);
+ 	bool readCounter(uint64_t &value);
+
++	struct Tile {
++		uint32_t enable, latch, latched[14], live[14], ticks[2];
++		uint8_t pfear[10];
++		bool present;
++	};
++	struct MtlSample {
++		Tile soc, ioe;
++		uint64_t tsc;
++		uint32_t generation;
++		uint8_t states[7];
++		uint16_t ids[7];
++	};
++	struct MtlCycle {
++		MtlSample before, after;
++		uint64_t spanUs;
++		uint32_t generation;
++	};
++	MtlCycle mtlLast {}; // Read and replaced only under l12Lock.
++	MtlSample mtlBefore {};
++	bool mtlReady {};
++	IOMemoryMap *ioeMap {};
++	uint64_t mtlHz {};
++	void setupMtl(IOPCIDevice *ssram);
++	void sampleMtl(MtlSample &out, uint64_t tsc);
++	void publishMtl();
++	void publishTile(bool ioe, const Tile &a, const Tile &b, uint64_t us, uint32_t generation);
++
+ 	// Everything publish() needs, copied at wake. A dark wake may go back to
+ 	// sleep within the same second, before the delayed publish runs; the next
+ 	// sleep then overwrites the live fields, but not this snapshot.
+@@ -380,20 +409,43 @@ private:
  	PciRec pci[kMaxPci] {};
  	uint32_t pciCount {0};
  	bool pciDump {false}, pciScanned {false};
@@ -937,7 +1315,7 @@ index dead6d2..e6a079e 100644
  	void setupPciDump();
  	void pciCapture(PciRec &r);
  	void pciSleep();
-@@ -403,6 +428,7 @@ private:
+@@ -403,6 +455,7 @@ private:
  	uint32_t ltrAtHalt[(0x1C10 - 0x1B00) / 4] {};
  	bool ltrHaltValid {false};
  	uint32_t ltrIgnoreMask {0}, ltrIgnoreSaved {0}, ltrIgnoreHalt {0};

@@ -17,6 +17,23 @@ def check(record):
     for obj, key in ((record, "sleep_disabled"), (root, "SleepDisabled")):
         if key in obj and (type(obj[key]) not in (bool, int) or obj[key] != 0):
             issues.append(key)
+    # Legacy hand-written records have only the fields in example.json.
+    automatic = any(key in record for key in (
+        "automatic", "interval_valid", "interval", "soc_m", "ioe_p", "sn740", "residency_us",
+        "last_lpm", "c_state_percent", "halt_c_state_percent", "halt_pc10_pct", "halt_pc2_pct",
+        "pci_d_states", "blocker_report", "halt_blockers", "pipe_a_power", "backlight",
+        "sleep_disabled", "root_domain"))
+    if automatic:
+        if record.get("interval_valid") is not True:
+            issues.append("interval_valid")
+        if "sleep_disabled" not in record:
+            issues.append("sleep_disabled")
+        for tile in ("soc_m", "ioe_p"):
+            data = record.get(tile)
+            if (not isinstance(data, dict) or data.get("valid") is not True
+                    or type(data.get("generation")) is not int
+                    or data["generation"] != record.get("cycle")):
+                issues.append(tile)
     for key in ("pc10_pct", "slp_s0_pct", "soc_m_s0i2_1_pct", "ioe_p_s0i2_1_pct"):
         value = record.get(key)
         if type(value) not in (int, float) or not 0 < value <= 100:

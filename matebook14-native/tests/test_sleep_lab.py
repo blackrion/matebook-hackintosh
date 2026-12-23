@@ -120,6 +120,8 @@ class ProbeTests(unittest.TestCase):
         driver = {"Sleep count": 1, "Last DSM entry/exit": True, "Last residency us": 97500000,
                   "Last C-state percent": {"PC10": 98}, "Last SOC-M S0i2.1 percent": 97,
                   "Last IOE-P S0i2.1 percent": 96,
+                  "Last SOC-M diagnostics": {"valid": True, "generation": 1},
+                  "Last IOE-P diagnostics": {"valid": True, "generation": 1},
                   "PCI-PM L1.2 last sleep": json.loads((LAB / "example.json").read_text())["last_sleep"]}
         self.assertEqual(check(collect.normalize(driver, window, False, {"pci": "15b7:5017"})), [])
         for state, disk in ((True, {}), (False, None), (None, {})):
@@ -130,9 +132,48 @@ class ProbeTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", LAB / "evidence.py"], input=json.dumps(blank),
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(json.loads(result.stdout)["missing_or_failed"], ["sleep_disabled", "pc10_pct",
+        self.assertEqual(json.loads(result.stdout)["missing_or_failed"], ["sleep_disabled", "interval_valid", "soc_m", "ioe_p", "pc10_pct",
                          "slp_s0_pct", "soc_m_s0i2_1_pct", "ioe_p_s0i2_1_pct", "darkwakes",
                          "SN740 D0 / cycle", "clamshell_sleep", "lid_open_wake"])
+
+    def test_lid_wake_requests(self):
+        start = "2026-12-23 19:04:40 +0800\tSleep           \tEntering Sleep state due to 'Clamshell Sleep'"
+        request = "2026-12-23 19:04:41 +0800\tWake Requests   \t[process=powerd request=Maintenance]"
+        wake = "2026-12-23 19:05:15 +0800\tWake            \tWake from Deep Idle [CDNVA] : due to LID/Lid Open"
+        for sep in ("\t", " "):
+            log = "\n".join((start, request, wake, request)).replace("\t", sep)
+            window = collect.interval(log, 0)
+            self.assertEqual(window["seconds"], 35)
+            self.assertEqual(window["darkwakes"], 0)
+            self.assertTrue(window["lid_open_wake"])
+            self.assertTrue(window["clamshell_sleep"])
+        self.assertFalse(collect.interval(start + "\n" + request, 0))
+        self.assertFalse(collect.interval(start + "\n" + request.replace("Wake Requests", "Wake"), 0))
+        driver = {"Sleep count": 1, "Last DSM entry/exit": True, "Last residency us": 0,
+                  "Last C-state percent": {"PC10": 0}, "Last halt C-state percent": {"PC10": 0, "PC2": 99},
+                  "Last SOC-M diagnostics": {"generation": 1, "valid": True,
+                                             "sleep": {"ppfear": b"\x08" * 8, "ungated": ["LPSS"]}},
+                  "Last IOE-P diagnostics": {"generation": 1, "valid": True,
+                                             "wake": {"ppfear": b"\x10" * 10}},
+                  "Last SOC-M S0i2.1 percent": 0, "Last IOE-P S0i2.1 percent": 96,
+                  "Last PCI D-states": {"generation": 1, "GPU 00:02.0": "7d55 D0 -> D0"}}
+        data = collect.normalize(driver, window, True, {"pci": "15b7:5017"})
+        self.assertTrue(data["interval_valid"])
+        self.assertTrue(data["lid_open_wake"])
+        self.assertEqual(data["darkwakes"], 0)
+        self.assertEqual(data["halt_pc2_pct"], 99)
+        self.assertEqual((data["pc10_pct"], data["halt_pc10_pct"], data["slp_s0_pct"]), (0, 0, 0))
+        self.assertEqual(data["soc_m"]["sleep"]["ppfear"], "08" * 8)
+        self.assertEqual(data["ioe_p"]["wake"]["ppfear"], "10" * 10)
+        self.assertEqual(data["pci_d_states"], driver["Last PCI D-states"])
+        self.assertEqual(data["ioe_p_s0i2_1_pct"], 96)
+        self.assertIn("sleep_disabled", check(data))
+        for invalid in (dict(generation=2, valid=True), dict(generation=1, valid=False), None):
+            driver["Last IOE-P diagnostics"] = invalid
+            data = collect.normalize(driver, window, False, {})
+            self.assertIsNone(data["ioe_p_s0i2_1_pct"])
+            self.assertEqual(data["soc_m_s0i2_1_pct"], 0)
+        self.assertIn("interval_valid", check(dict(data, interval_valid=False)))
 
     def test_storage_join(self):
         pci = {"vendor-id": bytes.fromhex("b7150000"), "device-id": bytes.fromhex("17500000"),
@@ -161,7 +202,10 @@ class ReviewRegression(unittest.TestCase):
             self.assertIn("sleep_disabled", check(dict(good, sleep_disabled=value)))
             self.assertIn("SleepDisabled", check(dict(good, sleep_disabled=False,
                                                       root_domain={"SleepDisabled": value})))
-        self.assertFalse(check(dict(good, sleep_disabled=0, root_domain={"SleepDisabled": False})))
+        self.assertFalse(check(good))
+        diag = dict(valid=True, generation=1)
+        self.assertFalse(check(dict(good, sleep_disabled=0, root_domain={"SleepDisabled": False},
+                                    interval_valid=True, soc_m=diag, ioe_p=diag)))
         self.assertIs(collect.sleep_disabled(0, " SleepDisabled 0"), False)
         self.assertIsNone(collect.sleep_disabled(None, ""))
 
@@ -172,6 +216,51 @@ class ReviewRegression(unittest.TestCase):
         resleep = start.replace("20:00:00", "20:00:20")
         self.assertIsNone(collect.interval("\n".join((start, resleep, wake.replace(
             "DarkWake to FullWake", "Wake"))), 0)["darkwakes"])
+
+    def test_truncated_darkwake(self):
+        start = "2026-12-23 19:04:40 +0800 Sleep Entering Sleep due to Clamshell Sleep"
+        wake = "2026-12-23 19:05:15 +0800 Wake Wake from Deep Idle due to LID/Lid Open"
+        for suffix in (" DarkWake", "\tDarkWake  \t", " DarkWake   "):
+            dark = "2026-12-23 19:04:55 +0800" + suffix
+            window = collect.interval("\n".join((start, dark, wake)), 0)
+            self.assertIsNone(window["darkwakes"])
+            self.assertEqual(window["seconds"], 35)
+
+    def test_automatic_requires_both_tiles(self):
+        good = json.loads((LAB / "example.json").read_text())
+        diag = dict(valid=True, generation=1)
+        for marker in ("automatic", "interval", "residency_us", "pci_d_states"):
+            self.assertIn("soc_m", check(dict(good, **{marker: True})))
+        for tile, name in (("soc_m", "SOC-M"), ("ioe_p", "IOE-P")):
+            record = dict(good, automatic=True, interval_valid=True, sleep_disabled=False,
+                          soc_m=diag, ioe_p=diag)
+            del record[tile]
+            self.assertEqual(check(record), [tile])
+            driver = {"Sleep count": 1, f"Last {name} S0i2.1 percent": 98}
+            self.assertIsNone(collect.normalize(driver, {}, False, {})[tile + "_s0i2_1_pct"])
+            for bad in (None, {}, dict(valid=False, generation=1), dict(valid=True, generation=2),
+                        dict(valid=1, generation=1), dict(valid=True, generation=True)):
+                record[tile] = bad
+                self.assertEqual(check(record), [tile])
+
+    def test_mtl_snapshot_lock_scope(self):
+        # Check the actual patched critical sections, including the unlock
+        # boundary before any registry allocation or property publication.
+        code = "\n".join(line[1:] for line in build.PATCH.read_text().splitlines()
+                         if line.startswith("+"))
+        wake = code.split("mtlLast = {};", 1)
+        self.assertTrue(wake[0].rstrip().endswith("IOLockLock(l12Lock);"))
+        locked = wake[1].split("IOLockUnlock(l12Lock);", 1)[0]
+        for field in ("generation", "before", "after", "spanUs"):
+            self.assertIn("mtlLast." + field, locked)
+        pub = code.split("void S0ixStandby::publishTile(", 1)[1].split(
+            "void S0ixStandby::publishMtl()", 1)
+        body = pub[1].split("\n}", 1)[0]
+        self.assertNotIn("snap.", pub[0] + body)
+        before, after = body.split("IOLockUnlock(l12Lock);")
+        self.assertIn("IOLockLock(l12Lock);\n\tconst MtlCycle cycle = mtlLast;", before)
+        self.assertNotIn("mtlLast", after)
+        self.assertEqual(after.count("cycle.spanUs, cycle.generation)"), 2)
 
     def test_dependency_coverage(self):
         for name, identifier in stage.DEPENDENCIES.items():
@@ -292,4 +381,32 @@ class ReviewRegression(unittest.TestCase):
             assert(!flmhLinkReady(true, false, true, 2, 2));
             assert(!flmhLinkReady(true, true, false, 2, 2));
             assert(!flmhLinkReady(true, true, true, 1, 2));
+        """)
+
+    def test_mtl_read_only_policy(self):
+        self.policy("""
+            assert(flmhSoc(0x7e7f, 0xfe000000, 0xfe00193c));
+            assert(!flmhSoc(0x7e7f, 0xfe001000, 0xfe00193c));
+            assert(!flmhSoc(0x7ecf, 0xfe000000, 0xfe00193c));
+            assert(flmhRange(0x4019288000ULL, 0x4000));
+            assert(flmhIoe(0x7ecf, 0xfe100000));
+            for (unsigned id : {0u, 0xffffu, 0x7ebfu, 0x7e7fu})
+                assert(!flmhIoe(id, 0xfe100000));
+            for (uint64_t base : {0ULL, ~0ULL, 0x1000ULL, 0xfe100008ULL, 0xfe000000ULL,
+                                  0xfe001000ULL, 0xfffff000ULL, 0xffffffffffffff00ULL,
+                                  0x10000000000ULL, 0xfffffff000ULL})
+                assert(!flmhIoe(0x7ecf, base));
+            assert(!flmhRange(0xfe100000, 0) && !flmhRange(0xfe100000, ~0ULL));
+            assert(flmhHalfUs(0xfffffffe, 1) == 183);
+            assert(flmhValid(2, 2, 100, 183));
+            assert(!flmhValid(2, 0, 100, 183) && !flmhValid(~0u, 2, 100, 183));
+            assert(!flmhValid(2, 2, 90, 183) && !flmhValid(2, 2, 61ULL << 31, 0));
+            uint8_t bytes[10] = {};
+            assert(!strcmp(flmhUngated(false, bytes, 3), "XHCI"));
+            assert(!strcmp(flmhUngated(false, bytes, 51), "CNVI"));
+            assert(!strcmp(flmhUngated(true, bytes, 73), "PMC_1"));
+            assert(!flmhUngated(true, bytes, 74) && !flmhUngated(true, bytes, 80));
+            assert(!flmhUngated(false, bytes, 24) && !flmhUngated(false, bytes, 64));
+            bytes[0] = 8;
+            assert(!flmhUngated(false, bytes, 3));
         """)

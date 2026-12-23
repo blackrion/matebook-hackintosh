@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 OUT = Path("/tmp/s0ix-worktree-out")
 LOCK = json.loads((HERE.parent / "dependencies.lock.json").read_text())
 PATCH = HERE / "s0ix-mtl-flmh.patch"
-PATCH_SHA = "120e50cbfd6a68787b4bcd8a803f39caf24dbd3c495d39b23411414c149cd666"
+PATCH_SHA = "cbe4087d3c9c25aea928821b61eeab7eb03e9f3f033b1e13d84a265dd104c4f8"
 NAME = "S0ixStandby.kext"
 MARKERS = ("15b7:5017 SN740 D0 pre-notify", "s0ixl12noclkpm", "s0ixtpmidle",
            "D0 skipped: need MTL", "FLMH LPCB not verified",

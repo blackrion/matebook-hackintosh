@@ -32,7 +32,7 @@ python3 -B "$lab/collect_evidence.py" | python3 -B "$lab/evidence.py"
 python3 -B "$lab/evidence.py" /path/to/cycle.json
 ```
 
-1. 按同一启动、同一睡眠区间记录起止时间、固件及构建哈希。用区间驻留时间除以区间时长再乘 100，填写 PC10、SLP_S0、SOC-M 和 IOE-P 的 S0i2.1 百分比。计数器重置或无采样时留空或填 null。生产补丁不含双 PMC 诊断采集，缺失双 tile 数据时保持未验证，禁止套用历史值。
+1. 按同一启动、同一睡眠区间记录起止时间、固件及构建哈希。用区间驻留时间除以区间时长再乘 100，填写 PC10、SLP_S0、SOC-M 和 IOE-P 的 S0i2.1 百分比。计数器重置或无采样时留空或填 null。双 Tile 任一数据缺失时保持未验证，禁止套用历史值。
 2. 在完整的睡眠到开盖区间统计实际 DarkWake 事件数，去除同一事件的重复日志。要求零次，单次也需排查。记录 SS02 外接盘和 XHCI 唤醒原因，长测去掉无关外设。缺日志不能填零。
 3. cycle 使用该轮睡眠序号。last_sleep 原样摘录 IORegistry 的 PCI-PM L1.2 last sleep 值。按序号逐轮核对 D0 verified、两个 Action same 和 D0 restored。跳过、重试未完成、上轮残值均不可签收。
 4. 合盖实际进入睡眠、开盖无需电源键唤醒才分别填 true。另记显示首帧、音频、输入、PCI 链路、存储超时和数据校验。任一异常停止实验。
@@ -40,7 +40,17 @@ python3 -B "$lab/evidence.py" /path/to/cycle.json
 退出码 0 只说明这组字段齐全、驻留为正且上述自动检查通过。1 表示缺失或失败，2 表示输入错误。短测不能证明整夜零循环或续航达标，另需整夜事件记录、耗电 mAh/h 和原生对照。
 
 
-采集器只统计本次启动后的完整 Sleep → Wake 日志，按秒估算墙钟时长。日志睡眠次数与驱动序号不符、禁睡、缺少 SN740 或 DSM 证据时不签收。双 PMC 的可选输入键为 `Last SOC-M S0i2.1 percent` 和 `Last IOE-P S0i2.1 percent`，仅在诊断驱动明确发布这些百分比时可用。生产版不发布这两个值。显示快照包含 Pipe A 电源状态和背光读回，无法证明首帧恢复。
+采集器只统计本次启动后的完整 Sleep → Wake，按秒估算墙钟时长。只接受带唤醒正文的 Wake，忽略 Wake Requests。原始事件、合盖与开盖事实、DarkWake 计数独立保留。`interval_valid` 要求正时长、睡眠序号一致、DSM 成功且找到 SN740。当前禁睡或状态未知仍拒绝签收，重新禁睡不会清除历史区间。截断的 DarkWake 会令计数为 null。自动采集记录必须同时提供两份 valid 为 true 且 generation 与 cycle 相同的 Tile 诊断，单独的百分比不能签收。旧手填 example.json 仍可使用。显示快照无法证明首帧恢复。
+
+### Meteor Lake 只读诊断
+
+沿用本实验的延迟启动 PCI 扫描、L1.2 锁、板型、PEPD、LPIT 与位 25 掩码校验。只读诊断不新增设备电源、LTR、LPM enable 或 latch 写入。扫描完成前和身份不符时不采样。对照 Linux v6.14 [位表](https://github.com/torvalds/linux/blob/v6.14/drivers/platform/x86/intel/pmc/mtl.c)和 [SSRAM 发现](https://github.com/torvalds/linux/blob/v6.14/drivers/platform/x86/intel/pmc/core_ssram.c)。
+
+- `c_state_percent` 和 `halt_c_state_percent` 分别覆盖平台 Action 与关中断窗口。对照 `pc10_pct`、`halt_pc10_pct` 和 `halt_pc2_pct`。新增数据仅在 SleepAction 和 WakeAction 采样，工作循环延迟发布。
+- `soc_m`、`ioe_p` 分别来自 `Last SOC-M diagnostics` 和 `Last IOE-P diagnostics`。检查 generation 与 cycle 一致。sleep / wake 下的 ppfear 按地址递增输出 8 / 10 字节十六进制，ungated 列出为零的已命名位。live / latched 各含 14 个小端 32 位字。未写 latch，锁存值可能来自更早一轮。两个时点的未门控 IP 仅是候选，不能证明整个 halt 期间的阻塞原因。
+- 两个子态均保留 32 位原始 ticks、无符号差和半微秒单位时长（每 tick 为 30.5 µs）。S0i2.1 的 valid 和整数百分比使用 CPUID.15H 校准的 TSC 区间。未启用、缺少时钟、跨越完整回绕周期或驻留超过区间时不发布百分比。不要用 Last action span ns 替代墙钟。
+- SSRAM 要求 00:14.2 为 8086:7e7f，BAR0 已分配并开启内存解码，主头 ID 和 PWRM 对齐 LPIT，副头仅接受 7ecf。映射限定于本板保守地址区间 [0xfc000000, 4 GiB) 或 [256 GiB, 1 TiB)。地址不在范围、IOE-M 7ebf 或映射失败时保留 SOC-M 并报告 IOE unavailable。未实测 IOE 指针及睡眠驻留。
+- `pci_d_states` 给出七个 BDF 的配置空间设备 ID 与睡前 → 醒初 PMCSR。0000 代表未发现。身份、能力或读取异常记 unknown，不推断 D3cold。只读核对时 HDA 的 IOName 与 device-id 不一致，必须以配置空间 7f50 匹配为准。
 
 ## 夜览只读探针
 

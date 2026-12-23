@@ -42,14 +42,20 @@ def interval(log, boot):
     incomplete = False
     for line in log.splitlines():
         match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4})\s+"
-                         r"(Sleep|DarkWake|Wake)\s+(.+)", line)
+                         r"(Sleep|DarkWake|Wake)(?:[ \t]+(.*))?$", line)
         if not match:
             continue
         stamp, kind, reason = match.groups()
+        reason = (reason or "").strip()
+        # The event column can contain spaces ("Wake Requests"). Require
+        # the transition verb even when a text export collapses all tabs.
+        if kind == "Wake" and not re.match(
+                r"(?:Wake from |DarkWake to FullWake\b|Wake due to )", reason):
+            continue
         when = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S %z").timestamp()
         if when < boot:
             continue
-        if kind == "Sleep" and "Entering Sleep" in reason:
+        if kind == "Sleep" and reason.startswith("Entering Sleep"):
             # A dark wake can return to sleep before the user opens the lid.
             # Keep that entire sequence, never turn it into a zero-darkwake pass.
             if start and not events:
@@ -60,11 +66,15 @@ def interval(log, boot):
         elif not start and kind in ("DarkWake", "Wake"):
             result = {}
         elif start and kind == "DarkWake":
-            events.add((stamp, reason.strip()))
+            if not reason:
+                incomplete = True
+            else:
+                events.add((stamp, reason))
         elif start and kind == "Wake" and when > start[0]:
             transition = re.search(r"dark[ _-]*wake", reason, re.I)
             observed = None if incomplete or (transition and not events) else len(events)
-            result = dict(seconds=when - start[0], sleep_count=count, darkwakes=observed,
+            result = dict(sleep_reason=start[1].strip(), sleep_epoch=start[0], wake_epoch=when,
+                          seconds=when - start[0], sleep_count=count, darkwakes=observed,
                           clamshell_sleep="Clamshell Sleep" in start[1],
                           lid_open_wake=bool(re.search(r"lid[ ._-]*open", reason, re.I)),
                           wake_reason=reason.strip())
@@ -78,19 +88,46 @@ def normalize(driver, window, disabled, disk):
     cycle = driver.get("Sleep count")
     us = driver.get("Last residency us")
     # mach_absolute_time is rebased in Deep Idle. Use wall time, never action span.
-    valid = (disabled is False and type(cycle) is int and cycle > 0 and seconds
+    valid = (type(cycle) is int and cycle > 0 and type(seconds) in (int, float) and seconds > 0
              and cycle == window.get("sleep_count")
              and driver.get("Last DSM entry/exit") is True and disk is not None)
-    result = dict(cycle=cycle, last_sleep=driver.get("PCI-PM L1.2 last sleep"),
-                  pc10_pct=driver.get("Last C-state percent", {}).get("PC10"),
+    def tile(name):
+        key = f"Last {name} diagnostics"
+        data = driver.get(key)
+        pct = driver.get(f"Last {name} S0i2.1 percent")
+        if (not isinstance(data, dict) or data.get("valid") is not True
+                or type(data.get("generation")) is not int or data["generation"] != cycle):
+            pct = None
+        return data, pct
+
+    soc, soc_pct = tile("SOC-M")
+    ioe, ioe_pct = tile("IOE-P")
+    states = driver.get("Last C-state percent") or {}
+    halt = driver.get("Last halt C-state percent") or {}
+    result = dict(automatic=True, interval_valid=valid, cycle=cycle, last_sleep=driver.get("PCI-PM L1.2 last sleep"),
+                  c_state_percent=states, halt_c_state_percent=halt,
+                  pc10_pct=states.get("PC10"), halt_pc10_pct=halt.get("PC10"),
+                  halt_pc2_pct=halt.get("PC2"),
                   slp_s0_pct=us / (seconds * 10000) if valid and type(us) is int else None,
-                  soc_m_s0i2_1_pct=driver.get("Last SOC-M S0i2.1 percent"),
-                  ioe_p_s0i2_1_pct=driver.get("Last IOE-P S0i2.1 percent"),
+                  soc_m_s0i2_1_pct=soc_pct, ioe_p_s0i2_1_pct=ioe_pct,
+                  soc_m=soc, ioe_p=ioe, pci_d_states=driver.get("Last PCI D-states"),
+                  blocker_report=driver.get("SLP_S0 blocker report"),
+                  halt_blockers=driver.get("Last SLP_S0 blockers at halt"),
                   sleep_disabled=disabled, sn740=disk, residency_us=us,
                   last_lpm=driver.get("Last LPM substates"), interval=window or None)
     for key in ("darkwakes", "clamshell_sleep", "lid_open_wake"):
-        result[key] = window.get(key) if valid else None
-    return result
+        result[key] = window.get(key)
+    return json_ready(result)
+
+
+def json_ready(value):
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, dict):
+        return {k: json_ready(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [json_ready(v) for v in value]
+    return value
 
 
 def storage(devices, controllers):
