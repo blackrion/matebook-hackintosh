@@ -6,6 +6,7 @@
 
 void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
 #include "nvmtl_plock.h"
+#include <sys/mman.h>
 
 #define NVMTL_PART_SEQ_MAX   64u
 #define NVMTL_PART_FOLD_MAX  32u
@@ -822,6 +823,21 @@ static BOOL nvmtl_part_folded_p4(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     for (unsigned i = 0; i < part->nFold; i++) if (part->fold[i] == t) return part->foldP4[i];
     return NO;
 }
+// A coherent, resident allocation need not have CPU translations yet. Hint only whole
+// pages owned by this range, never a neighbour in the mapped buffer pool.
+static void nvmtl_uma_advise(void *base, size_t bytes) {
+    const size_t mask = (size_t)getpagesize() - 1;
+    const size_t skip = (-(uintptr_t)base) & mask;
+    if (base && bytes > skip && bytes - skip > mask)
+        (void)madvise((uint8_t *)base + skip, (bytes - skip) & ~mask, MADV_WILLNEED);
+}
+static void nvmtl_uma_prepare_snapshot(void *ctx) {
+    NVMTLSubmissionPart *part = (__bridge NVMTLSubmissionPart *)ctx;
+    IOSurfaceRef s = part->vpub[0]->_surf;
+    const size_t bytes = part->umaSnapshot->_b.size;
+    nvmtl_uma_advise(part->umaSnapshot->_b.map, bytes);
+    nvmtl_uma_advise(IOSurfaceGetBaseAddress(s), MIN(bytes, IOSurfaceGetAllocSize(s)));
+}
 // A shared image normally stays tiled until a CPU lock pages it off. If its last GPU write
 // came back through the CPU pages, take a private snapshot in the new writer's submission.
 // Keep the shared image and its writer fence. Never expose an in-flight copy to a CPU reader.
@@ -849,6 +865,13 @@ static void nvmtl_uma_snapshot(NVMTLSubmissionPart *part) {
         part->umaSnapshot = snapshot;
         part->umaSeed = r->_surfSeed;
         part->isyncPublish = NO; // scheduled only after the fence and CPU publication
+        if (!r->_umaAdvised) {
+            // After fence attachment, outside the submit mutex. No CPU access until
+            // the normal completion path, whether or not the VM accepts the hint.
+            r->_umaAdvised = YES;
+            part->commands.on_submit = nvmtl_uma_prepare_snapshot;
+            part->commands.on_submit_ctx = (__bridge void *)part;
+        }
     }
 }
 static BOOL nvmtl_uma_publish_snapshot(NVMTLSubmissionPart *part) {

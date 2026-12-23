@@ -53,6 +53,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   uint32_t _baseSlice, _baseLevel;
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
   BOOL _umaReuploaded;   // under nvmtl_surface_sync: CPU pages supplied the contents after a previous GPU write
+  BOOL _umaAdvised;      // first CPU snapshot, under the same monitor
   nvk_buffer _vramBuf; BOOL _vramOn; BOOL _svDemoted;   /* rb7f/g: the kernel demoted its VRAM-shared surface (copy-out + marks for CPU-lock waits) */
   BOOL _p4;   /* gpuperf phase 4: the latest folded frame of this composite skipped its readback (logging only: publication uses the part's own record) */
   BOOL _stex;
