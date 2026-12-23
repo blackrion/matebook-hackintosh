@@ -861,7 +861,7 @@ static void nvmtl_uma_snapshot(NVMTLSubmissionPart *part) {
         NVMTLBuffer *snapshot = [NVMTLBuffer new];
         if (!snapshot || nvmtl_vk_buffer_create(tight * r->_i.h, 1, &snapshot->_b) ||
             !snapshot->_b.map || snapshot->_b.noncoherent ||
-            nvmtl_vk_cmd_image_to_host(&part->commands, &r->_i, &snapshot->_b, 0, tight)) return;
+            nvmtl_vk_cmd_uma_snapshot(&part->commands, &r->_i, &snapshot->_b, tight)) return;
         part->umaSnapshot = snapshot;
         part->umaSeed = r->_surfSeed;
         part->isyncPublish = NO; // scheduled only after the fence and CPU publication

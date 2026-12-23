@@ -10755,11 +10755,11 @@ int nvmtl_vk_image_read_host_scan(nvk_queue *q, nvk_image *img, nvk_buffer *hb, 
 // the command buffer that wrote img, instead of a submission of its own that waits behind whatever the queue has ahead
 int nvmtl_vk_cmd_image_to_host(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes)
 { return nvmtl_vk_cmd_image_to_host_scan(c, img, hb, off, row_bytes, NULL, 0); }
-// the same, and/or into a scan-out buffer (stage 3: WindowServer's presented surface, VRAM to VRAM at the scan-out pitch)
-int nvmtl_vk_cmd_image_to_host_scan(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, nvk_buffer *scan, size_t scan_row)
+static int nvmtl_record_copyout(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes,
+                                nvk_buffer *scan, size_t scan_row, bool ordered_snapshot)
 {
     if (!c || !c->cb || c->in_rp || !img || !img->img || (hb && !hb->buf)) return -1;
-    nvmtl_vk_image_upload_barrier(img);
+    if (!ordered_snapshot) nvmtl_vk_image_upload_barrier(img);
     const size_t bpp = img->bpp ? img->bpp : 4;
     if (hb && !nvmtl_host_rows_fit(img, hb, off, row_bytes)) return -1;
     if (scan && (bpp != 4 || !scan->buf || (scan_row & 3) || scan_row < (size_t)img->w * 4 || scan->size < scan_row * img->h)) scan = NULL;
@@ -10785,6 +10785,25 @@ int nvmtl_vk_cmd_image_to_host_scan(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *h
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                           0, 1, &after, 0, NULL, 0, NULL);
     return 0;
+}
+
+// A normal folded copy may target a CPU-visible IOSurface or the display.
+int nvmtl_vk_cmd_image_to_host_scan(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, nvk_buffer *scan, size_t scan_row)
+{ return nvmtl_record_copyout(c, img, hb, off, row_bytes, scan, scan_row, false); }
+
+int nvmtl_vk_cmd_uma_snapshot(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t row_bytes)
+{
+    if (!g_integrated || g_vendor != 0x8086 || !c || !c->shared_sync || c->sync_failed ||
+        !img || !img->shared_surface || !img->shared_sid || !hb || !hb->map || hb->noncoherent) return -1;
+    // This private destination is read only after the writer fence. The upload was
+    // submitted to g_queue with its transfer barrier. The writer imports its fence
+    // and submit_finish reaps the upload, keeping its pages pinned until it lands.
+    const uint32_t *sids = nvmtl_isync_sids(&c->isync);
+    const uint8_t *writes = nvmtl_isync_writes(&c->isync);
+    for (unsigned i = 0; i < c->isync.n; ++i)
+        if (sids[i] == img->shared_sid && writes[i])
+            return nvmtl_record_copyout(c, img, hb, 0, row_bytes, NULL, 0, true);
+    return -1;
 }
 
 static int nvmtl_copy_has_image(const char *what, const nvk_image *img)

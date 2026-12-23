@@ -434,6 +434,7 @@ void nvmtl_hitch_add(int what, uint64_t t0, uint64_t bytes);
 void nvmtl_hitch_add_ns(int what, uint64_t dt);
 void nvmtl_hitch_frame(const char *source);
 int  nvmtl_vk_cmd_image_to_host(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes);
+int  nvmtl_vk_cmd_uma_snapshot(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t row_bytes);
 int  nvmtl_vk_cmd_image_to_host_scan(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, nvk_buffer *scan, size_t scan_row);
 int  nvmtl_vk_accel_surface_wait_all(void);
 int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
