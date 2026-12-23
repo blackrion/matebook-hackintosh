@@ -48,7 +48,9 @@ const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem, noncoherent; uint32_t mtype1; /* memory type index + 1 of mem; 0 = not recorded */ size_t vksize; /* the VkBuffer's size when larger than size (a parked buffer reused smaller); 0 = size */
                  size_t backing_size; void *addr_of; uint64_t addr; /* perf1: device address of VkBuffer addr_of (nvmtl_vk_buffer_address; every creation path zeroes the struct) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
-typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token; int shared_surface; uint32_t shared_sid; } nvk_image;
+typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token; int shared_surface; uint32_t shared_sid;
+    void *img_pool; size_t img_poff, img_plen;
+} nvk_image;
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -104,10 +106,10 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t desc_bufs[2]; /* per stage: buffer indices the module still reads through a descriptor in set 0/1 (address
                               lowering kept them, or refused the module) - no address set per DGC sequence reaches them */
     /* NVMTL_FETCH_OVERLAP (nvmtl_fetch_order.h): fo_ok = the vertex stage's position is M * attribute + b with draw-uniform
-       M, b; the attribute is MTLVertexFormat fo_fmt at byte fo_off of vertex buffer fo_buf, read by the shader as fo_vcomps
+       M, b. fo_linear certifies b = 0 for all four outputs. The attribute is MTLVertexFormat fo_fmt at byte fo_off of vertex buffer fo_buf, read by the shader as fo_vcomps
        floats. fo_memw: a stage of this pipeline may write memory (render: CPU copies are not trusted after it is made;
        compute: the buffers bound at its dispatches are marked written). fo_why: why not certified (a static string) */
-    uint8_t fo_ok, fo_buf, fo_vcomps, fo_memw; uint32_t fo_fmt, fo_off; const char *fo_why;
+    uint8_t fo_ok, fo_linear, fo_buf, fo_vcomps, fo_memw; uint32_t fo_fmt, fo_off; const char *fo_why;
 } nvk_pipeline;
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;

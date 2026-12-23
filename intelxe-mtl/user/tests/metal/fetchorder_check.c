@@ -108,11 +108,47 @@ static const uint32_t k_outptr[] = {
     0x00000013, 0x00000013, 0x00000013, 0x00000013, 0x0003003e, 0x00000011, 0x00000014, 0x000100fd,
     0x00010038,
 };
-static const struct { const char *name, *what; const uint32_t *w; size_t n; int certify; } k_cert[] = {
-    { "good", "position = M * a, M a push constant: certified", k_good, sizeof k_good, 1 },
-    { "ptrload", "pos = flag ? a : *table[vertex_index] (a pointer loaded with a per-vertex index)", k_ptrload, sizeof k_ptrload, 0 },
-    { "arrayoob", "float4 t[4]; t[9] = per-vertex; pos = a + t[0] (constant index past the array)", k_arrayoob, sizeof k_arrayoob, 0 },
-    { "outptr", "pos = a, then a per-vertex store through a pointer kept in a Function variable", k_outptr, sizeof k_outptr, 0 },
+/* SPIR-V 1.0 vertex fixtures. %4 = vec4, %5 = mat4, %6 = push block { mat4 M; vec4 b; },
+   %12 = input, %13 = Position, %14 = push variable, %20 = a, %22 = M. */
+#define FO_VS_BEGIN \
+    0x07230203, 0x00010000, 0, 40, 0, 0x20011, 1, 0x3000e, 0, 1, \
+    0x7000f, 0, 18, 0x6e69616d, 0, 12, 13, \
+    0x40047, 12, 30, 0, 0x40047, 13, 11, 0, 0x30047, 6, 2, \
+    0x40048, 6, 0, 5, 0x50048, 6, 0, 7, 16, 0x50048, 6, 0, 35, 0, 0x50048, 6, 1, 35, 64, \
+    0x20013, 1, 0x30021, 2, 1, 0x30016, 3, 32, 0x40017, 4, 3, 4, 0x40018, 5, 4, 4, 0x4001e, 6, 5, 4, \
+    0x40020, 7, 1, 4, 0x40020, 8, 3, 4, 0x40020, 9, 9, 6, 0x40020, 10, 9, 5, 0x40020, 11, 9, 4, \
+    0x4003b, 7, 12, 1, 0x4003b, 8, 13, 3, 0x4003b, 9, 14, 9, \
+    0x40015, 15, 32, 0, 0x4002b, 15, 16, 0, 0x4002b, 15, 17, 1, 0x4002b, 3, 39, 0x3f800000, \
+    0x50036, 1, 18, 0, 2, 0x200f8, 19, 0x4003d, 4, 20, 12, 0x50041, 10, 21, 14, 16, 0x4003d, 5, 22, 21
+#define FO_VS_END(id) 0x3003e, 13, id, 0x100fd, 0x10038
+static const uint32_t k_affine_add[] = {
+    FO_VS_BEGIN, 0x50091, 4, 23, 22, 20,  /* MatrixTimesVector */
+    0x50041, 11, 24, 14, 17, 0x4003d, 4, 25, 24, 0x50081, 4, 26, 23, 25, FO_VS_END(26)
+};
+static const uint32_t k_affine_constw[] = {
+    FO_VS_BEGIN, 0x50091, 4, 23, 22, 20,
+    0x60052, 4, 24, 39, 23, 3, /* CompositeInsert 1.0 into w */
+    FO_VS_END(24)
+};
+/* Extract column k, splat a[k] with VectorShuffle, multiply component-wise. */
+#define FO_COLUMN(k, col, splat, prod) 0x50051, 4, col, 22, k, \
+    0x9004f, 4, splat, 20, 20, k, k, k, k, 0x50085, 4, prod, col, splat
+static const uint32_t k_linear_ca[] = {
+    FO_VS_BEGIN, FO_COLUMN(0, 23, 24, 25), FO_COLUMN(1, 26, 27, 28), 0x50081, 4, 29, 25, 28,
+    FO_COLUMN(2, 30, 31, 32), 0x50081, 4, 33, 29, 32,
+    FO_COLUMN(3, 34, 35, 36), 0x50081, 4, 37, 33, 36, FO_VS_END(37)
+};
+#undef FO_COLUMN
+#undef FO_VS_BEGIN
+#undef FO_VS_END
+static const struct { const char *name, *what; const uint32_t *w; size_t n; int certify, linear; } k_cert[] = {
+    { "good", "position = M * a, M a push constant: certified", k_good, sizeof k_good, 1, 1 },
+    { "affine_add", "M * a + b", k_affine_add, sizeof k_affine_add, 1, 0 },
+    { "affine_constw", "vec4((M * a).xyz, 1)", k_affine_constw, sizeof k_affine_constw, 1, 0 },
+    { "linear_ca", "sum of columns times splats", k_linear_ca, sizeof k_linear_ca, 1, 1 },
+    { "ptrload", "pos = flag ? a : *table[vertex_index] (a pointer loaded with a per-vertex index)", k_ptrload, sizeof k_ptrload, 0, 0 },
+    { "arrayoob", "float4 t[4]; t[9] = per-vertex; pos = a + t[0] (constant index past the array)", k_arrayoob, sizeof k_arrayoob, 0, 0 },
+    { "outptr", "pos = a, then a per-vertex store through a pointer kept in a Function variable", k_outptr, sizeof k_outptr, 0, 0 },
 };
 
 static uint32_t *slurp(const char *path, size_t *nbytes)
@@ -207,7 +243,9 @@ int main(int argc, char **argv)
        bounds - build with -fsanitize=address to check that too) */
     for (size_t k = 0; k < sizeof k_cert / sizeof k_cert[0]; k++) {
         uint32_t loc = 0, comps = 0; const char *why = NULL;
-        const int ok = nvmtl_fo_certify(k_cert[k].w, k_cert[k].n, &loc, &comps, &why);
+        int linear = -1;
+        const int ok = nvmtl_fo_certify_ex(k_cert[k].w, k_cert[k].n, &loc, &comps, &linear, &why);
+        if (ok && linear != k_cert[k].linear) { printf("  MISMATCH: linear=%d expected %d\n", linear, k_cert[k].linear); bad++; }
         printf("certify %-9s %s: %s%s%s\n", k_cert[k].name, k_cert[k].what, ok ? "certified" : "not certified (", ok ? "" : why ? why : "?", ok ? "" : ")");
         if (ok != k_cert[k].certify) { printf("  MISMATCH: expected %s\n", k_cert[k].certify ? "certified" : "not certified"); bad++; }
     }

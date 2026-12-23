@@ -78,7 +78,47 @@ static void emit_rect(float *dst, float x0, float y0, float x1, float y1) {
     dst[6]=x0; dst[7]=y0; dst[8]=x1; dst[9]=y1; dst[10]=x0; dst[11]=y1;
 }
 
+static int genie(unsigned cols, unsigned rows, unsigned axis) {
+    float xy[256 * 6];
+    const unsigned nt = 2 * cols * rows;
+    const unsigned corners[] = {0,1,2,2,1,3};
+    for (unsigned r = 0; r < rows; ++r) for (unsigned c = 0; c < cols; ++c) {
+        float *p = xy + 12 * (r * cols + c);
+        for (unsigned k = 0; k < 6; ++k) {
+            float t = (float)(r + (corners[k] >> 1)) / rows;
+            float u = (float)(c + (corners[k] & 1)) / cols;
+            p[2*k + axis] = 800 + (u - .5f) * (240 + 1200 * (1-t)*(1-t)) + 320*t*t;
+            p[2*k + !axis] = 960*t;
+        }
+    }
+    uint16_t starts[256]; uint32_t pairs;
+    unsigned runs = nvmtl_fo_partition(xy, nt, starts, &pairs);
+    if (!axis) printf("Genie %ux%u runs=%u barriers=%u pairs=%u\n", cols, rows, runs, runs-1, pairs);
+    if (runs != 1 || pairs || !verify_all_disjoint_ref(xy, nt) || check_case(xy, nt, "Genie")) return 1;
+    /* Perspective-correct CA mesh, with identical weights at repeated corners. */
+    float projected[256 * 6];
+    for (unsigned i = 0; i < nt * 3; ++i) {
+        const float x = xy[2*i], y = xy[2*i+1];
+        const float w = .95f + .10f * (xy[2*i + !axis] / 960.f);
+        const float a[4] = { x*w, y*w, 0.f, w };
+        projected[2*i] = a[0] / a[3]; projected[2*i+1] = a[1] / a[3];
+    }
+    runs = nvmtl_fo_partition(projected, nt, starts, &pairs);
+    if (!axis) printf("Homogeneous Genie %ux%u runs=%u pairs=%u\n", cols, rows, runs, pairs);
+    if (!runs || runs > 4 || !verify_all_disjoint_ref(projected, nt) || check_case(projected, nt, "homogeneous Genie")) return 1;
+    /* A folded row and a duplicated triangle must both force a split. */
+    float saved[12];
+    memcpy(saved, xy + 12*(cols+2), sizeof saved);
+    memcpy(xy + 12*(cols+2), xy, sizeof saved);
+    if (verify_all_disjoint_ref(xy, nt) || nvmtl_fo_partition(xy, nt, starts, &pairs) <= 1 || check_case(xy, nt, "fold")) return 1;
+    memcpy(xy + 12*(cols+2), saved, sizeof saved);
+    memcpy(xy+6, xy, 6*sizeof(float));
+    return nvmtl_fo_partition(xy, nt, starts, &pairs) <= 1 || check_case(xy, nt, "duplicate");
+}
+
 int main(int argc, char **argv) {
+    for (unsigned a = 0; a < 2; ++a)
+        if (genie(8,8,a) || genie(10,10,a) || genie(11,11,a) || genie(16,8,a)) return 1;
     const int bench = argc > 1 && !strcmp(argv[1], "bench");   /* the timing loops below: fetchorder_test bench */
     (void)nvmtl_fo_certify;
     (void)nvmtl_fo_spirv_writes;

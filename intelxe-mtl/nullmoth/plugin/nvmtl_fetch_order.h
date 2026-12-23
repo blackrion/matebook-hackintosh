@@ -8,23 +8,23 @@
    of consecutive triangles in which no triangle overlaps an earlier one of the same run; each run can then be drawn as
    one vkCmdDraw(Indexed) and the barriers go between runs only. All triangles disjoint = the whole draw in one run.
 
-   1. nvmtl_fo_certify(): pipeline creation, on the vertex module given to Vulkan. It certifies that the value written to
+   1. nvmtl_fo_certify_ex() (nvmtl_fo_certify omits the linear flag): pipeline creation, on the vertex module given to Vulkan. It certifies that the value written to
       the Position built-in is an affine function of ONE per-vertex attribute with draw-uniform coefficients:
           position = M * a + b,   M and b the same for every vertex of the draw, a = the attribute (float/half 2-4).
       A value-state analysis over flattened scalar slots: every slot of every SSA value (and of every Private/Function
-      variable) is BOT (not known yet), U (draw-uniform), A(k) (affine in the attribute at Location k with uniform
+      variable) is BOT (not known yet), U (draw-uniform), L(k) (strictly linear, b = 0), A(k) (affine in the attribute at Location k with uniform
       coefficients) or X (anything else). U: constants, spec constants, OpUndef excluded; loads through a uniform pointer
       from Uniform, UniformConstant, PushConstant, StorageBuffer or PhysicalStorageBuffer memory (the module and the
       pipeline's other stage write no memory: nvmtl_fo_spirv_writes, so that memory is constant during the draw); loads
-      of Private/Function variables whose every store is uniform. A(k): loads of the attribute variable. Linear ops keep
-      A (FAdd/FSub/FNegate, FMul/VectorTimesScalar/MatrixTimesVector/VectorTimesMatrix/Dot with one side U, FDiv by U,
+      of Private/Function variables whose every store is uniform. L(k): attribute loads. Adding U promotes L to A.
+      Affine operations preserve certification (FAdd/FSub/FNegate, FMul/VectorTimesScalar/MatrixTimesVector/VectorTimesMatrix/Dot with one side U, FDiv by U,
       GLSL Fma/FMix with uniform weights, composite construct/extract/insert, shuffle, copy, Select and Phi); any other op
       on an A operand is X (a conversion to half rounds: X). Iterated to a fixpoint (states only rise).
       Refused: any function call (more than one function), a branch or switch on a non-U value (then Private stores and
       Phis could differ per vertex), the position written in more than one place or partly, subgroup ops, derivatives,
       any opcode not on the list below, memory writes, ViewportIndex / ViewportMask outputs, MultiView.
    2. nvmtl_fo_partition(): draw time, on the attribute's x, y as the CPU sees them (nvmtl_vk.c reads them and requires
-      every other component the same, bit for bit, across the draw's vertices; see the planarity note there).
+      constant trailing components, or projects (x/w, y/w) for strictly linear float4/half4 with z = 0 and positive w).
 
    ROUNDING. The GPU does not draw the exact image of the attribute triangles: the vertex transform rounds and the
    rasterizer snaps vertices to its sub-pixel grid (1/256 px on Intel). Exact contacts are safe only where both triangles
@@ -105,12 +105,17 @@ out:
 
 /* ======================================================================================================================
    SPIR-V: the certifier */
-enum { FO_BOT = 0, FO_U = 1, FO_A0 = 2, FO_X = 255 };   /* FO_A0 + k: affine in the attribute at Location k (k < 32) */
+enum { FO_BOT = 0, FO_U = 1, FO_L0 = 2, FO_A0 = 34, FO_X = 255 };   /* FO_A0 + k: affine in the attribute at Location k (k < 32) */
 #define FO_MAXSLOT 64
 static inline uint8_t fo_join(uint8_t a, uint8_t b)
 {
     if (a == FO_BOT) return b; if (b == FO_BOT) return a; if (a == b) return a;
-    if (a == FO_U) return b; if (b == FO_U) return a; return FO_X;
+    if (a == FO_X || b == FO_X) return FO_X;
+    if (a == FO_U) return b < FO_A0 ? FO_A0 + (b - FO_L0) : b;
+    if (b == FO_U) return a < FO_A0 ? FO_A0 + (a - FO_L0) : a;
+    if (a < FO_A0) a += FO_A0 - FO_L0;
+    if (b < FO_A0) b += FO_A0 - FO_L0;
+    return a == b ? a : FO_X;
 }
 static inline uint8_t fo_add(uint8_t a, uint8_t b) { return (a == FO_BOT || b == FO_BOT) ? FO_BOT : fo_join(a, b); }
 static inline uint8_t fo_mul(uint8_t a, uint8_t b)
@@ -317,7 +322,7 @@ static const char *fo_step(fo_ctx *x, size_t fbeg, size_t fend, int final, uint3
             }
             if (sc == 1) {                                                /* Input */
                 if (root && x->isattr[root] && !x->isbuiltin[root]) {
-                    const uint8_t a = (uint8_t)(FO_A0 + x->isattr[root] - 1);
+                    const uint8_t a = (uint8_t)(FO_L0 + x->isattr[root] - 1);
                     const uint8_t v = x->pdyn[p] ? (x->paddr[p] == FO_U ? a : x->paddr[p] == FO_BOT ? FO_BOT : FO_X) : a;
                     fo_def_all(x, id, v);
                 } else fo_def_all(x, id, FO_X);
@@ -531,7 +536,7 @@ static const char *fo_step(fo_ctx *x, size_t fbeg, size_t fend, int final, uint3
 }
 
 /* 1 = certified: *loc the attribute's Location, *comps its component count (2-4, 32-bit float) */
-static int nvmtl_fo_certify(const void *bytes, size_t nbytes, uint32_t *loc_out, uint32_t *comps_out, const char **why)
+static int nvmtl_fo_certify_ex(const void *bytes, size_t nbytes, uint32_t *loc_out, uint32_t *comps_out, int *linear_out, const char **why)
 {
     const uint32_t *w = (const uint32_t *)bytes; const size_t nw = nbytes / 4;
     *why = "not a SPIR-V module";
@@ -662,28 +667,37 @@ static int nvmtl_fo_certify(const void *bytes, size_t nbytes, uint32_t *loc_out,
     if (nps != 1) { *why = nps ? "the position is written in more than one place" : "the position is not written"; goto out; }
     const uint8_t *ps = fo_slots(x, posval);
     if (!ps || posoff + 4 > x->vn[posval]) { *why = "the position value is not followed"; goto out; }
-    uint8_t a = FO_BOT;
-    for (int k = 0; k < 4; k++) {
-        const uint8_t s = ps[posoff + k];
+    int loc = -1, all_linear = 1;
+    for (int j = 0; j < 4; j++) {
+        const uint8_t s = ps[posoff + j];
         if (s == FO_BOT || s == FO_X) { *why = s == FO_X ? "the position is not an affine function of one attribute" : "the position is not known"; goto out; }
-        if (s != FO_U) { if (a != FO_BOT && a != s) { *why = "the position reads two attributes"; goto out; } a = s; }
+        if (s == FO_U) { all_linear = 0; continue; }
+        const int k = s < FO_A0 ? s - FO_L0 : s - FO_A0;
+        if (s >= FO_A0) all_linear = 0;
+        if (loc >= 0 && loc != k) { *why = "the position reads two attributes"; goto out; }
+        loc = k;
     }
-    if (a == FO_BOT) { *why = "the position reads no attribute"; goto out; }
+    if (loc < 0) { *why = "the position reads no attribute"; goto out; }
     {
-        const uint32_t L = (uint32_t)(a - FO_A0);
+        const uint32_t L = (uint32_t)loc;
         uint32_t comps = 0;
         for (uint32_t id = 1; id < bound; id++) if (x->isattr[id] && x->isattr[id] - 1u == L) {
             const uint32_t *t = fo_defn(x, fo_pointee(x, x->ty[id]), 3);
             comps = !t ? 0 : (t[0] & 0xffffu) == 23 && (t[0] >> 16) >= 4 ? t[3] : 1;
         }
         if (comps < 2) { *why = "the attribute has fewer than 2 components"; goto out; }
-        *loc_out = L; *comps_out = comps; *why = NULL; ok = 1;
+        *loc_out = L; *comps_out = comps;
+        if (linear_out) *linear_out = all_linear;
+        *why = NULL; ok = 1;
     }
 out:
     free(x->def); free(x->ty); free(x->tsl); free(x->voff); free(x->vn); free(x->pool);
     free(x->proot); free(x->pdepth); free(x->pdyn); free(x->paddr); free(x->ppath); free(x->isattr); free(x->isbuiltin); free(x->loc);
     return ok;
 }
+
+static int nvmtl_fo_certify(const void *bytes, size_t nbytes, uint32_t *loc_out, uint32_t *comps_out, const char **why)
+{ return nvmtl_fo_certify_ex(bytes, nbytes, loc_out, comps_out, NULL, why); }
 
 /* ======================================================================================================================
    Geometry: runs of a draw's triangles */
@@ -965,7 +979,80 @@ static __attribute__((noinline)) int nvmtl_fo_try_aa_quads(const float *xy, uint
    result is sound but not bit-exact with the pre-PR #16 partition (the one-shared-vertex margins, above): a differential
    fuzz found 99.9975% of 200k partitions identical, the rest with more runs. tests/fetchorder_test.c and
    tests/fetchorder_diff.c (build-intelxe.sh tests, arm64 and x86_64) check both. */
-#define FO_PAIR_BUDGET 2048
+#define FO_PAIR_BUDGET 8192
+#ifndef NVMTL_FO_UMA
+#define NVMTL_FO_UMA() 1 /* standalone geometry tests */
+#endif
+
+/* Sweep ordered trapezoids in the current and preceding band. Older bands
+   have a full intervening height on a triangle base normal. Within these
+   two bands only skip large x gaps. In the Minkowski difference the support
+   in +x is a positive combination of the two bracketing edge supports.
+   Each nonvertical normal has L1 <= 17*abs(nx) by the slope bound below.
+   Thus a gap > 32m implies an edge SAT gap > m even allowing projection
+   rounding (m >= maxabs/262144). Bound magnitudes to avoid product overflow
+   and underflow. Cap candidates globally: extreme shear falls back in O(n). */
+static int nvmtl_fo_band_axis(const float *xy, unsigned nq, float m, unsigned axis)
+{
+#pragma clang fp contract(off)
+    float lo[128], hi[128], top = 0, bottom = 0, end[2] = {0,0};
+    unsigned row = 0, prev = 0, first = 0, budget = 12*nq;
+    int direction = 0;
+    for (unsigned q = 0; q < nq; ++q) {
+        const float *p = xy + 12*q;
+        float y[2] = {p[!axis],p[!axis]};
+        for (unsigned k = 1; k < 6; ++k) {
+            float v = p[2*k + !axis];
+            y[0] = fo_minf(y[0],v); y[1] = fo_maxf(y[1],v);
+        }
+        float h = y[1]-y[0];
+        if (!(h > 4*m)) return 0;
+        float l[2] = {INFINITY,INFINITY}, r[2] = {-INFINITY,-INFINITY};
+        for (unsigned k = 0; k < 6; ++k) {
+            const float *v = p + 2*k;
+            unsigned b = v[!axis] == y[1];
+            if (memcmp(v+!axis, y+b, sizeof(float))) return 0;
+            l[b] = fo_minf(l[b],v[axis]); r[b] = fo_maxf(r[b],v[axis]);
+        }
+        if (!(r[0]-l[0] > 4*m && r[1]-l[1] > 4*m)) return 0;
+        lo[q] = fo_minf(l[0],l[1]); hi[q] = fo_maxf(r[0],r[1]);
+        if (hi[q]-lo[q] > 16*h) return 0;
+        unsigned mask[2] = {0,0};
+        for (unsigned k = 0; k < 6; ++k) {
+            const float *v = p + 2*k;
+            unsigned b = v[!axis] == y[1], right = v[axis] == r[b];
+            if (memcmp(v+axis, (right ? r : l)+b, sizeof(float))) return 0;
+            mask[k/3] |= 1u << (2*b + right);
+        }
+        unsigned diag = mask[0] & mask[1];
+        if ((mask[0]|mask[1]) != 15 || (diag != 6 && diag != 9) || !nvmtl_fo_disjoint(p,p+6,m)) return 0;
+        if (!q || memcmp(y,&top,sizeof(float)) || memcmp(y+1,&bottom,sizeof(float))) {
+            if (q) {
+                int d = y[0] >= bottom ? 1 : y[1] <= top ? -1 : 0;
+                if (!d || (direction && direction != d)) return 0;
+                direction = d;
+            }
+            top = y[0]; bottom = y[1]; prev = row; row = first = q;
+        } else if (memcmp(l,end,sizeof l)) return 0;
+        memcpy(end,r,sizeof end);
+        for (unsigned band = 0; band < 2; ++band) {
+            unsigned *start = band ? &first : &prev, stop = band ? q : row;
+            while (*start < stop && lo[q]-hi[*start] > 32*m) ++*start;
+            for (unsigned j = *start; j < stop && lo[j]-hi[q] <= 32*m; ++j) {
+                if (!budget--) return 0;
+                for (unsigned a = 0; a < 12; a += 6) for (unsigned b = 0; b < 12; b += 6)
+                    if (!nvmtl_fo_disjoint(xy+12*j+a,p+b,m)) return 0;
+            }
+        }
+    }
+    return 1;
+}
+static __attribute__((noinline)) int nvmtl_fo_try_banded_quads(const float *xy, uint32_t nt, float m)
+{
+#pragma clang fp contract(off)
+    if (nt < 4 || nt > 256 || (nt & 1) || !(m >= 1e-12f && m <= 1e6f)) return 0;
+    return nvmtl_fo_band_axis(xy,nt/2,m,0) || nvmtl_fo_band_axis(xy,nt/2,m,1);
+}
 static unsigned nvmtl_fo_partition_pairs(const float *xy, uint32_t nt, float m, uint16_t *run_start, uint32_t *pairs);
 static unsigned nvmtl_fo_partition(const float *xy, uint32_t nt, uint16_t *run_start, uint32_t *pairs)
 {
@@ -982,7 +1069,7 @@ static unsigned nvmtl_fo_partition(const float *xy, uint32_t nt, uint16_t *run_s
     const float ext = fo_maxf(hix - lox, hiy - loy);
     const float m = fo_maxf(ext * (1.0f / 16384.0f), amax * (1.0f / 262144.0f));
 
-    if (nvmtl_fo_try_aa_quads(xy, nt, m)) {
+    if (nvmtl_fo_try_aa_quads(xy, nt, m) || (NVMTL_FO_UMA() && nvmtl_fo_try_banded_quads(xy, nt, m))) {
         run_start[0] = 0;
         if (pairs) *pairs = 0;
         return 1;
@@ -993,6 +1080,7 @@ static unsigned nvmtl_fo_partition(const float *xy, uint32_t nt, uint16_t *run_s
 static __attribute__((noinline)) unsigned nvmtl_fo_partition_pairs(const float *xy, uint32_t nt, float m, uint16_t *run_start, uint32_t *pairs)
 {
 #pragma clang fp contract(off)
+    const unsigned pair_limit = NVMTL_FO_UMA() ? FO_PAIR_BUDGET : 2048;
     /* 16-byte aligned SoA bounding boxes (+m pre-added to max edges) and 16-triangle super-boxes for the current run, plus
        an aggregate run bounding box for O(1) rejection of disjoint strips. The run's vertex bit patterns are re-read from
        xy (fo_ptbits) rather than cached: 6 KB less stack for three loads of a line already in cache. About 5 KB in all,
@@ -1019,7 +1107,7 @@ static __attribute__((noinline)) unsigned nvmtl_fo_partition_pairs(const float *
         const float jx1m = fo_maxf(fo_maxf(T[0], T[2]), T[4]) + m;
         const float jy1m = fo_maxf(fo_maxf(T[1], T[3]), T[5]) + m;
         if (j > 0 && rn > 0) {
-            if (np >= FO_PAIR_BUDGET) {
+            if (np >= pair_limit) {
                 run_start[runs++] = (uint16_t)j;
                 rn = 0; run_x0 = INFINITY; run_y0 = INFINITY; run_x1m = -INFINITY; run_y1m = -INFINITY;
             } else if (!(run_x1m < jx0 || jx1m < run_x0 || run_y1m < jy0 || jy1m < run_y0)) {
@@ -1047,7 +1135,7 @@ static __attribute__((noinline)) unsigned nvmtl_fo_partition_pairs(const float *
                             while (mask) {
                                 const uint32_t idx = k + (uint32_t)__builtin_ctz(mask);
                                 mask &= mask - 1;
-                                if (++np > FO_PAIR_BUDGET) { split = 1; goto fo_done_k; }
+                                if (++np > pair_limit) { split = 1; goto fo_done_k; }
                                 const float *R = xy + 6 * r_tri[idx];
                                 if (!nvmtl_fo_disjoint_core(R, fo_ptbits(R), fo_ptbits(R + 2), fo_ptbits(R + 4),
                                                             T, b0, b1, b2, m, 1)) { split = 1; goto fo_done_k; }
@@ -1062,7 +1150,7 @@ static __attribute__((noinline)) unsigned nvmtl_fo_partition_pairs(const float *
                     const uint32_t k0 = g << 4, k1 = (k0 + 16 < rn) ? k0 + 16 : rn;
                     for (uint32_t k = k0; k < k1; k++) {
                         if (r_x1m[k] < jx0 || jx1m < r_x0[k] || r_y1m[k] < jy0 || jy1m < r_y0[k]) continue;
-                        if (++np > FO_PAIR_BUDGET) { split = 1; break; }
+                        if (++np > pair_limit) { split = 1; break; }
                         const float *R = xy + 6 * r_tri[k];
                         if (!nvmtl_fo_disjoint_core(R, fo_ptbits(R), fo_ptbits(R + 2), fo_ptbits(R + 4),
                                                     T, b0, b1, b2, m, 1)) { split = 1; break; }
