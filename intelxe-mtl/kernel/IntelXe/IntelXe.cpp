@@ -961,6 +961,14 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, default_lrc, CTLFLAG_RW, &gDefaultLrc, 0,
 	"waaudit: 1 = new render contexts are copies of the golden render context (Linux's default LRC: restored at the first switch-in); 0 = empty image, engine state not restored at the first switch-in (default)");
 extern int xeCopySegments SYSCTL_HANDLER_ARGS;
 extern int xeWaitSegments SYSCTL_HANDLER_ARGS;
+#include "xe_sleep_diag.hpp"
+static XeSleepDiag gtSleep;
+static int gtSleepRead SYSCTL_HANDLER_ARGS {
+	return gtSleep.read(req, "fw_gt,fw_media,fw_gt_only,media_eng,core,rc6,mc6,fw_valid");
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, sleep_diag, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, gtSleepRead, "A", "MTL power transition samples");
+extern int xeClientLockStats SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, client_lock_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeClientLockStats, "A", "MTL ioctl lock times by request number and phase");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, uma_copy_lat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeCopySegments, "A", "UMA surface copy segments (us)");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, wait_segments, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeWaitSegments, "A", "UMA wait segments (us)");
 static int waitLatStatsHandler SYSCTL_HANDLER_ARGS {
@@ -1289,6 +1297,8 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_waitlat_stats);
 	sysctl_register_oid(&sysctl__debug_intelxe_uma_copy_lat);
 	sysctl_register_oid(&sysctl__debug_intelxe_wait_segments);
+	sysctl_register_oid(&sysctl__debug_intelxe_client_lock_stats);
+	sysctl_register_oid(&sysctl__debug_intelxe_sleep_diag);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_mb);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_stats);
@@ -1434,6 +1444,8 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sensors);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sensors_raw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_jobtime_stats);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_sleep_diag);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_client_lock_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_wait_segments);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_uma_copy_lat);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_waitlat_stats);
@@ -1986,7 +1998,8 @@ void flushRange(void *p, size_t len) {
 	asm volatile("mfence" : : : "memory");
 }
 
-// Only for fresh system BOs: independent zeroed lines, one fence before publication.
+// Fresh system BOs and completed private MTL migration leaf runs only.
+// Independent cache lines, one fence before publication.
 void flushNewSystemBo(void *p, size_t len) {
 	if (!xeUseBoClflushopt(gXePlat, gHasClflushopt)) {
 		flushRange(p, len);
@@ -2629,6 +2642,20 @@ void xePowerEvent(uint32_t event) {
 }
 
 IOReturn IntelXe::setPowerState(unsigned long ordinal, IOService *) {
+	if (gXePlat && !gXePlat->isDgfx && xeIsMtlGfx(gXePlat->graphicsVerx100) &&
+		((ordinal == 0 && !pwrSuspendSent) || (ordinal == 1 && pwrSuspendSent))) {
+		XeSleepDiag::Sample s{};
+		if (gFwLock && IOLockTryLock(gFwLock)) {
+			s.reg[0] = fwCount[0]; s.reg[1] = fwCount[1]; s.reg[2] = fwGtOnly;
+			s.reg[3] = mediaEngCount; s.reg[7] = 1;
+			IOLockUnlock(gFwLock);
+		}
+		if (XeSleepDiag::accessible(pci, s) && bar0 && up) {
+			s.reg[4] = rd(0x138060); s.reg[5] = rd(0x138108); s.reg[6] = rd(0x138048);
+			s.valid = 1;
+		}
+		gtSleep.copy((unsigned)ordinal, s, true);
+	}
 	if (ordinal == 0 && !pwrSuspendSent) {
 		powerEvent(1);
 		pwrSuspendSent = true;

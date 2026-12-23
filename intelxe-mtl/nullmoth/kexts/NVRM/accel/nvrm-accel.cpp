@@ -4374,6 +4374,45 @@ static unsigned nmxFbScanoutVersion(IOService *fb)
     if (gNmxUMA && fallback) deadlineCount(gVersionFallback);
     return version;
 }
+#include "nmx_present_trace.hpp"
+namespace NmxTrace {
+constexpr unsigned Capacity = 1024;
+static Ring<Capacity> ring;
+static uint64_t totals[2][2][Reasons];
+static uint64_t ns(uint64_t ticks) {
+    uint64_t value = 0;
+    if (ticks) absolutetime_to_nanoseconds(ticks, &value);
+    return value;
+}
+static int traceRead SYSCTL_HANDLER_ARGS {
+    char buf[384];
+    const uint64_t end = __atomic_load_n(&ring.end, __ATOMIC_ACQUIRE);
+    const char header[] = "surface token enter_ns deadline_ns pending_hit ready_ns arm_ns live_ns hw_frame phase_known phase_miss steady cause\n";
+    int err = SYSCTL_OUT(req, header, sizeof header - 1);
+    for (uint64_t n = end > Capacity ? end - Capacity + 1 : 1; !err && n <= end; ++n) {
+        Row row;
+        if (!ring.read(n, row)) continue;
+        auto *v = row.v;
+        snprintf(buf, sizeof buf, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+            v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],v[12]);
+        err = SYSCTL_OUT(req, buf, strlen(buf));
+    }
+    return err ? err : SYSCTL_OUT(req, "", 1);
+}
+static int breakdownRead SYSCTL_HANDLER_ARGS {
+    for (unsigned i = 0; i < 4; ++i) {
+        char buf[320];
+        auto get = [i](unsigned k) { return __atomic_load_n(&totals[i / 2][i % 2][k], __ATOMIC_RELAXED); };
+        snprintf(buf, sizeof buf, "%s %s on_time=%llu enter=%llu producer=%llu arm=%llu scan_observed=%llu unknown=%llu\n",
+            i / 2 ? "steady" : "first", i % 2 ? "phase_miss" : "all", get(None), get(Entry), get(Producer), get(Submission), get(Scan), get(Unknown));
+        int err = SYSCTL_OUT(req, buf, strlen(buf) + (i == 3));
+        if (err) return err;
+    }
+    return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_present_trace, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, NmxTrace::traceRead, "A", "MTL primary worker transactions, op4 frame and live observation");
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_miss_breakdown, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, NmxTrace::breakdownRead, "A", "MTL primary deadline stages");
 static int nmxDeadlineRead SYSCTL_HANDLER_ARGS {
     char buf[768];
     auto get = [](const uint64_t &n) { return __atomic_load_n(&n, __ATOMIC_RELAXED); };
@@ -4405,8 +4444,14 @@ static void nmxDeadlineOid(bool start) {
             if (old) old->release();
         }
     }
-    if (start) sysctl_register_oid(&sysctl__debug_nmxaccel_present_deadline);
+    if (start) {
+        sysctl_register_oid(&sysctl__debug_nmxaccel_present_deadline);
+        sysctl_register_oid(&sysctl__debug_nmxaccel_present_trace);
+        sysctl_register_oid(&sysctl__debug_nmxaccel_miss_breakdown);
+    }
     else {
+        sysctl_unregister_oid(&sysctl__debug_nmxaccel_miss_breakdown);
+        sysctl_unregister_oid(&sysctl__debug_nmxaccel_present_trace);
         sysctl_unregister_oid(&sysctl__debug_nmxaccel_present_deadline);
         __atomic_store_n(&gFbVersion.word, 0, __ATOMIC_RELEASE);
     }
@@ -5051,6 +5096,7 @@ struct NMXIopAsync {
     NmxDeadline *deadline; // worker until arm, then owned by the matching cookie under gNmxAsLock
     uint64_t readyAt, lastPrimary;
     bool phaseKnown, earlyLease;
+    NmxTrace::Row trace;
     bool awaitFlip; int flipKind;   // waiting for IntelXeFB's completion; 2 = flip to a slot, 3 = home after a copy
     bool finishPending;             // that completion came: the worker finishes the frame (never on IntelXeFB's VBL thread)
     uint64_t t0;
@@ -5145,8 +5191,20 @@ static void nmxHomeAfterCopy(IOService *fb, unsigned head)
     (void)nmxFbScanout(fb, &r);
 }
 // gNmxAsLock held: the queued frame (if any) becomes the worker's, else the worker is free and a waiting present wakes.
+static void traceFinishLocked(NMXIopAsync *e) {
+    using namespace NmxTrace;
+    if (!e->deadline) return;
+    auto &row = e->trace;
+    const auto reason = classify(row);
+    row.v[Cause] = reason;
+    auto &counts = totals[row.v[Steady] != 0];
+    deadlineCount(counts[0][reason]);
+    if (row.v[Miss]) deadlineCount(counts[1][reason]);
+    ring.push(row);
+}
 static IOSurface *nmxFinishTakeLocked(NMXIopAsync *e)
 {
+    traceFinishLocked(e);
     IOSurface *q = e->next;
     e->next = nullptr;
     if (q) { e->s = q; e->t0 = mach_absolute_time(); }
@@ -5187,7 +5245,10 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
     const int kind = e->flipKind;
     const NmxFinishRoute route = nmxFinishRoute(mine, status, kind, e->next != nullptr, gNmxFinishDirect);
     if (mine && e->deadline && kind == 2) {
-        if (!status) e->deadline->armLive.record(e->armAt, at);
+        if (!status) {
+            e->trace.v[NmxTrace::Live] = NmxTrace::ns(at);
+            e->deadline->armLive.record(e->armAt, at);
+        }
         else if (e->earlyLease) deadlineCount(e->deadline->aborted);
     }
     if (route == kNmxFinWorker) { e->awaitFlip = false; e->finishPending = true; }
@@ -5229,7 +5290,10 @@ static int nmxArm(NMXIopAsync *e, NMXScanout *r)
 {
     r->done = nmxFlipDone; r->ctx = e;
     e->armAt = mach_absolute_time(); e->seenAt = 0;
-    if (e->deadline && r->op == 2) e->deadline->readyArm.record(e->readyAt, e->armAt);
+    if (e->deadline && r->op == 2) {
+        e->trace.v[NmxTrace::Arm] = NmxTrace::ns(e->armAt);
+        e->deadline->readyArm.record(e->readyAt, e->armAt);
+    }
     IOLockLock(gNmxAsLock);
     r->cookie = ++e->cookie; e->awaitFlip = true; e->flipKind = (int)r->op;
     IOLockUnlock(gNmxAsLock);
@@ -5263,7 +5327,11 @@ static uint64_t nmxVblDueAbs(NMXIopAsync *e)
     if (e->fb && nmxFbScanoutVersion(e->fb) >= 4) {
         NMXScanout r; bzero(&r, sizeof r);
         r.op = 4;
-        if (nmxFbScanout(e->fb, &r) == kIOReturnSuccess) { frameNs = r.frameNs; agoNs = r.vblAgoNs; }
+        r.pad = ~0u;
+        if (nmxFbScanout(e->fb, &r) == kIOReturnSuccess) {
+            frameNs = r.frameNs; agoNs = r.vblAgoNs;
+            if (e->deadline) e->trace.v[NmxTrace::Frame] = r.pad;
+        }
         else if (e->deadline) deadlineCount(e->deadline->op4Error);
     }
     absolutetime_to_nanoseconds(mach_absolute_time(), &qNs);
@@ -5272,8 +5340,9 @@ static uint64_t nmxVblDueAbs(NMXIopAsync *e)
     const uint64_t last = nmxLastVblNs(qNs, agoNs, frameNs);
     if (e->deadline) e->phaseKnown = last != 0;
     const uint64_t dueNs = nmxVblDueNs(t0Ns, last, frameNs);
-    if (!dueNs) { OSAddAtomic64(1, &gCntNmxVblUnknown); return 0; }
-    OSAddAtomic64(1, last ? &gCntNmxVblDue : &gCntNmxVblNoPhase);
+    const bool counted = !e->deadline || e->trace.v[NmxTrace::Pending];
+    if (!dueNs) { if (counted) OSAddAtomic64(1, &gCntNmxVblUnknown); return 0; }
+    if (counted) OSAddAtomic64(1, last ? &gCntNmxVblDue : &gCntNmxVblNoPhase);
     uint64_t due = 0;
     nanoseconds_to_absolutetime(dueNs, &due);
     return due;
@@ -5281,7 +5350,10 @@ static uint64_t nmxVblDueAbs(NMXIopAsync *e)
 static void nmxVblMissed(void *ctx)
 {
     NMXIopAsync *e = (NMXIopAsync *)ctx;
-    if (e && e->deadline) deadlineCount(e->phaseKnown ? e->deadline->phaseMiss : e->deadline->noPhaseMiss);
+    if (e && e->deadline) {
+        e->trace.v[NmxTrace::Miss] = e->phaseKnown;
+        deadlineCount(e->phaseKnown ? e->deadline->phaseMiss : e->deadline->noPhaseMiss);
+    }
     const SInt64 n = OSAddAtomic64(1, &gCntNmxVblMiss);
     if (nmxIntelXeCall("intelxeDispBoost", nullptr) != kIOReturnSuccess) {
         const SInt64 f = OSAddAtomic64(1, &gCntNmxBoostFail);
@@ -5310,6 +5382,11 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
             if (e->lastPrimary && now > e->lastPrimary) absolutetime_to_nanoseconds(now - e->lastPrimary, &primaryGap);
             e->deadline = &gDeadline[nmxFirstAfterGap(!e->lastPrimary, primaryGap) ? 0 : 1];
             e->lastPrimary = now;
+            e->trace = {};
+            e->trace.v[NmxTrace::Enter] = NmxTrace::ns(now);
+            e->trace.v[NmxTrace::Surface] = sid;
+            e->trace.v[NmxTrace::Steady] = e->deadline == &gDeadline[1];
+            e->trace.v[NmxTrace::Frame] = ~0u;
             const OSSymbol *swap = sid && e->fb && NVAccel::gAccel && gNmxFlip
                 ? nmxEarlySwap(sid, e->head, s->getWidth(), s->getHeight()) : nullptr;
             if (swap) {
@@ -5331,7 +5408,16 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     const bool early = e->earlyLease;
     const bool pending = nvSurfPendingNow(sid);
     if (diag) deadlineCount(pending ? diag->pending : diag->ready);
-    if (pending) due = nmxVblDueAbs(e);
+    if (pending || diag) {
+        if (diag) e->trace.v[NmxTrace::Pending] = pending;
+        const auto observedDue = nmxVblDueAbs(e);
+        if (pending) due = observedDue; // diagnostic queries never arm a new wait
+        if (diag) {
+            // A fallback budget still bounds the producer wait, but is not a measured phase.
+            e->trace.v[NmxTrace::Deadline] = e->phaseKnown ? NmxTrace::ns(observedDue) : 0;
+            e->trace.v[NmxTrace::Phase] = e->phaseKnown;
+        }
+    }
     const uint64_t markAt = mach_absolute_time();
     if (diag && due) {
         diag->budget.record(markAt, due);
@@ -5340,7 +5426,10 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     const bool markReady = nvSurfWaitReadyDue(sid, due, nmxVblMissed, e);
     const auto readyAt = mach_absolute_time();
     nmxFrameStage(e, kNmxStMark, markAt, readyAt);
-    if (diag) e->readyAt = readyAt;
+    if (diag) {
+        e->readyAt = readyAt;
+        if (markReady) e->trace.v[NmxTrace::Ready] = NmxTrace::ns(readyAt);
+    }
     if (!markReady) {
         if (early) deadlineCount(diag->aborted);
         const SInt64 n = OSAddAtomic64(1, &gCntNmxMarkLate);
@@ -5473,6 +5562,7 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     if (e->busy && e->awaitFlip && now - e->t0 > gNmx500ms) {
         // IntelXeFB never answered (unloaded, or its timer stopped): WindowServer must not freeze behind it
         if (e->flipKind == 2 && e->earlyLease) deadlineCount(e->deadline->aborted);
+        traceFinishLocked(e);
         e->awaitFlip = false; e->finishPending = false; e->cookie++;
         drop = e->next; e->next = nullptr;
         __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);

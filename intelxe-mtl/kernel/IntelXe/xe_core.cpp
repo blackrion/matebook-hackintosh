@@ -519,6 +519,7 @@ static uint32_t bindTlId() {   // never 0
 struct PtNode;
 struct XeQueue;
 struct XeVm {
+	uint64_t incarnation; // immutable, protects unlocked preparation against handle + address reuse
 	XeVm *retireNext; // allocation-free fallback when the deferred array cannot grow
 	uint32_t retireSeq;
 	uint64_t root;              // GPU address of the root table (CTX_PDP0)
@@ -707,7 +708,9 @@ struct XeSyncobj {
 	volatile bool shared;
 };
 
+#include "xe_batch2.hpp"
 struct XeClientState {
+	XeBatch::Owner lockOwner;
 	bool layoutReader;
 	Table bos, vms, queues, syncs;
 	void *task;              // the task that opened the connection: intelxeScanoutPin looks a task's VMs up by it
@@ -1304,6 +1307,42 @@ int xeWaitSegments SYSCTL_HANDLER_ARGS {
 	return out.finish();
 }
 
+// Only the current owner accesses this slot under c->lock. Save it on the
+// caller's stack across drops, never charge the intervening owner or sleep.
+struct ClientTimes { XeSegments::Histogram wait, hold; };
+static ClientTimes clientTimes[256][3];
+static XeBatch::Owner clientDrop(XeClientState *c) {
+	auto o = c->lockOwner;
+	if (o.since) {
+		clientTimes[o.op][o.phase].hold.add(XeBatch::elapsed(o, nowNs()) / 1000);
+		c->lockOwner = {};
+	}
+	IOLockUnlock(c->lock);
+	return o;
+}
+static void clientAcquire(XeClientState *c, XeBatch::Owner o, unsigned phase) {
+	const auto start = o.since ? nowNs() : 0;
+	IOLockLock(c->lock);
+	if (o.since) {
+		const auto at = nowNs();
+		c->lockOwner = {o.op, phase, at};
+		clientTimes[o.op][phase].wait.elapsed(start, at);
+	}
+}
+int xeClientLockStats SYSCTL_HANDLER_ARGS {
+	XeSegments::Output out{req, 0}; out.header();
+	const char *phase[] = {"entry", "resume", "publish"};
+	for (unsigned op = 0; op < 256; ++op) for (unsigned p = 0; p < 3; ++p) {
+		auto &t = clientTimes[op][p];
+		bool active = false;
+		for (auto &v : t.wait.bins) active |= XeSegments::read(v) != 0;
+		if (!active) continue;
+		char label[32]; snprintf(label, sizeof label, "nr_%02x.%s", op, phase[p]);
+		out.row(label, "wait", t.wait); out.row(label, "hold", t.hold);
+	}
+	return out.finish();
+}
+
 enum WaitKind : uint8_t {
 	kWaitSync,       // SYNCOBJ_WAIT / TIMELINE_WAIT
 	kWaitClear,      // a CPU map waiting for the BO's VRAM clear
@@ -1347,7 +1386,7 @@ template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs,
 		}
 		uint64_t sleepAt = 0;
 		polled = false;
-		if (c) IOLockUnlock(c->lock);
+		const auto owner = c ? clientDrop(c) : XeBatch::Owner{};
 		int r = THREAD_AWAKENED;
 		if (gDev->irqOn) {
 			uint64_t until = now + 2000000ull, abs;
@@ -1373,7 +1412,7 @@ template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs,
 			IOLockUnlock(gWaitLock);
 		}
 		const uint64_t awake = stats ? nowNs() : 0;
-		if (c) IOLockLock(c->lock);
+		if (c) clientAcquire(c, owner, 1);
 		if (stats) {
 			if (c) stats->reacquire.elapsed(awake, nowNs());
 			if (sleepAt) stats->sleep.elapsed(sleepAt, awake);
@@ -3304,12 +3343,15 @@ static int scratchInit() {
 
 static bool isLeaf(uint64_t v, int level) { return (v & 1) && (!level || (v & 1ull << 7)); }
 
-static void ptSet(PtNode *n, uint32_t idx, uint64_t v) {
+static void ptStore(PtNode *n, uint32_t idx, uint64_t v) {
 	const uint64_t empty = emptyEntry(n->level, n->scratch), old = n->e[idx];
 	if (old == empty && v != empty) n->used++;
 	else if (old != empty && v == empty) n->used--;
 	n->e[idx] = v;
 	ptCpu(n)[idx] = v;
+}
+static void ptSet(PtNode *n, uint32_t idx, uint64_t v) {
+	ptStore(n, idx, v);
 	if (n->sys) flushRange(n->sys->cpu + idx, 8);
 }
 
@@ -3426,6 +3468,7 @@ struct MapReq {
 	uint64_t cOff, cPa, cRun;    // physical-run cursor
 	bool huge;                   // 2 MB / 1 GB leaves and the PS64 hint allowed (gHugePages; always for the migrate VM)
 	bool null;                   // DRM_XE_VM_BIND_FLAG_NULL: NULL leaves (written as such in a VM without scratch)
+	bool batchLeaves;
 	// Physical address of BO offset o and the bytes physically contiguous from it.
 	bool phys(uint64_t o, uint64_t *pa, uint64_t *run) {
 		if (o >= cOff && o < cOff + cRun) {
@@ -3456,6 +3499,8 @@ static int ptRange(MapReq &r, PtNode *n, uint64_t va, uint64_t end) {
 	const uint64_t span = 1ull << (12 + 9 * lvl), empty = emptyEntry(lvl, n->scratch);
 	// a NULL bind is an unmap where the empty entry is a NULL leaf (scratch); without scratch it writes NULL leaves
 	const bool nullMap = !r.bo && r.null && !n->scratch;
+	auto flush = [](uintptr_t p, uintptr_t len) { flushNewSystemBo(reinterpret_cast<void *>(p), len); };
+	XeBatch::Leaves<decltype(flush)> leaves(flush);
 	while (va < end) {
 		const uint32_t i = xePtIndex(va, (unsigned)lvl);
 		const uint64_t base = va & ~(span - 1), eEnd = end < base + span ? end : base + span;
@@ -3488,7 +3533,10 @@ static int ptRange(MapReq &r, PtNode *n, uint64_t va, uint64_t end) {
 				run64 >= 0x10000)
 				v |= 1ull << 8;
 			if (n->e[i] != empty && n->e[i] != v) r.ctx->touch(base, base + span);
-			ptSet(n, i, v);
+			if (r.batchLeaves && n->sys) {
+				ptStore(n, i, v);
+				leaves.add(reinterpret_cast<uintptr_t>(n->sys->cpu + i));
+			} else ptSet(n, i, v);
 		} else {
 			const uint64_t o = r.off0 + (base - r.va0);
 			uint64_t pa = 0, run = 0;
@@ -3586,6 +3634,8 @@ static XeVm *vmCreate(uint32_t asid, bool scratch = true) {
 			return nullptr;
 		}
 	}
+	static uint64_t nextIncarnation;
+	if (dispMtl()) vm->incarnation = __atomic_add_fetch(&nextIncarnation, 1, __ATOMIC_RELAXED);
 	vm->asid = asid;
 	vm->refs = 1;
 	vm->kern = {0, ~0u, 0, 0};
@@ -3625,7 +3675,7 @@ int gJobTimeoutMs = 10000;
 static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr, uint16_t pat, uint32_t flags,
 	BindCtx *ctx, bool kernelHuge = false) {
 	MapReq r = {(flags & DRM_XE_VM_BIND_FLAG_NULL) ? nullptr : bo, off, addr, range, pat, flags, ctx, 0, 0, 0,
-		kernelHuge || gHugePages != 0, (flags & DRM_XE_VM_BIND_FLAG_NULL) != 0};
+		kernelHuge || gHugePages != 0, (flags & DRM_XE_VM_BIND_FLAG_NULL) != 0, false};
 	return ptRange(r, vm->top, addr, addr + range);
 }
 
@@ -3663,7 +3713,7 @@ static void ptPs64Edges(XeVm *vm, uint64_t addr, uint64_t end, BindCtx *ctx) {
 // Returns ENOMEM if a huge leaf the range cuts could not be split: the PTEs before that point are cleared, the rest
 // are as they were.
 static int vmUnmap(XeVm *vm, uint64_t addr, uint64_t range, BindCtx *ctx) {
-	MapReq r = {nullptr, 0, addr, range, 0, 0, ctx, 0, 0, 0, false, false};
+	MapReq r = {nullptr, 0, addr, range, 0, 0, ctx, 0, 0, 0, false, false, false};
 	const int err = ptRange(r, vm->top, addr, addr + range);
 	ctx->touch(addr, addr + range);
 	ptPs64Edges(vm, addr, addr + range, ctx);
@@ -6783,9 +6833,9 @@ static void moveSetEnd(XeBo *bo, MoveSet *ms) {
 // (a CPU fault on a BO whose dma-resv another process holds waits for it in xe). false: give up.
 static bool moveRetry(XeClientState *c, int err, uint64_t until) {
 	if (err != EAGAIN || nowNs() >= until) return false;
-	IOLockUnlock(c->lock);
+	const auto owner = clientDrop(c);
 	IOSleep(1);
-	IOLockLock(c->lock);
+	clientAcquire(c, owner, 1);
 	return !c->dying;
 }
 
@@ -11137,8 +11187,13 @@ static int umaBlit(XeVm *vm, XeQueue *q, uint32_t *reservation, XeBo *bo, XeBo *
 	ctx.clear = {0, ~0u, 0, 0};
 	// MTL PAT 3 is coherent WB on both sides, including the IOSurface pages.
 	const auto mapAt = nowNs();
-	int err = vmMap(vm, linear, 0, linear->size, kSurfVa, 3, 0, &ctx, true);
-	if (!err) err = vmMap(vm, bo, 0, bo->size, kSurfTiledVa, 3, 0, &ctx, true);
+	auto mapMigration = [&](XeBo *src, uint64_t va) {
+		MapReq r = {src, 0, va, src->size, 3, 0, &ctx, 0, 0, 0, true, false,
+			XeBatch::migration(dispMtl(), src->vram)};
+		return ptRange(r, vm->top, va, va + src->size);
+	};
+	int err = mapMigration(linear, kSurfVa);
+	if (!err) err = mapMigration(bo, kSurfTiledVa);
 	gDev->deviceWmb();
 	OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&vm->ptGen));
 	XeFence last = {0, ~0u, 0, 0};
@@ -12276,7 +12331,7 @@ static void syncSpin(XeClientState *c, const uint32_t *h, const uint64_t *pt, ui
 	if (!ok) { wlAdd(&gWl.spinSkipped, 1); return; }
 	const uint64_t t0 = nowNs(), until = xeSpinUntil(t0, gSyncSpinUs, timeoutAbs);
 	if (!until) return;
-	IOLockUnlock(c->lock);
+	const auto owner = clientDrop(c);
 	bool met = false;
 	for (;;) {
 		uint32_t n = 0;
@@ -12284,7 +12339,7 @@ static void syncSpin(XeClientState *c, const uint32_t *h, const uint64_t *pt, ui
 		if ((met = xeSpinMet(n, count, all)) || c->dying || nowNs() >= until) break;
 		for (int k = 0; k < 8; k++) __builtin_ia32_pause();
 	}
-	IOLockLock(c->lock);
+	clientAcquire(c, owner, 1);
 	wlAdd(&gWl.spins, 1);
 	if (met) wlAdd(&gWl.spinHits, 1);
 	wlAdd(&gWl.spinNs, nowNs() - t0);
@@ -12374,7 +12429,7 @@ int xeIoctl(XeClientState *c, uint32_t request, uint64_t arg) {
 		if (!err && (request & IOC_OUT) && putUser(arg, buf, len)) err = EFAULT;
 		return err;
 	}
-	IOLockLock(c->lock);
+	clientAcquire(c, {request & 255u, 0, dispMtl() ? 1ull : 0ull}, 0);
 	int err = c->dying ? ENXIO : 0;
 	if (!err && !gDev->up) {
 		IOLockLock(gDevLock);
@@ -12387,7 +12442,7 @@ int xeIoctl(XeClientState *c, uint32_t request, uint64_t arg) {
 		lateUfFlush(c);
 		err = xeIoctlLocked(c, request, buf);
 	}
-	IOLockUnlock(c->lock);
+	clientDrop(c);
 	// WAIT_USER_FENCE: the time left goes out on a timeout or an interrupted wait too (drm_ioctl copies the struct out
 	// whatever the handler answered; the other ioctls keep this driver's rule: only on success)
 	if ((!err || request == DRM_IOCTL_XE_WAIT_USER_FENCE) && (request & IOC_OUT) && putUser(arg, buf, len)) err = EFAULT;
@@ -12881,7 +12936,30 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 						g->size >> 10, spills);
 			}
 			if (!bo->vram) {
-				if (!allocSystemBo(bo, c)) { boPut(bo); return ENOMEM; }
+				if (dispMtl() && xeMemUserRegion(gXePlat, g->placement) != XE_MEM_VRAM0) {
+					// busy pins c. No VM pointer is dereferenced while unlocked. A new
+					// instance at the same address must also pass the incarnation check.
+					const auto id = g->vm_id;
+					auto *vm = id ? static_cast<XeVm *>(c->vms.get(id)) : nullptr;
+					if (id && !vm) { boPut(bo); return ENOENT; }
+					const auto identity = reinterpret_cast<uintptr_t>(vm);
+					const auto generation = vm ? vm->incarnation : 0;
+					auto prepare = [&] {
+						XeBatch::Owner owner{};
+						return XeBatch::prepare([&] { owner = clientDrop(c); },
+							[&] { return allocSystemBo(bo, nullptr); },
+							[&] { clientAcquire(c, owner, 2); }, [&] {
+								if (c->dying || gSuspended || !gDev->up) return ENXIO;
+								auto *current = id ? static_cast<XeVm *>(c->vms.get(id)) : nullptr;
+								return XeBatch::sameVm(identity, generation, reinterpret_cast<uintptr_t>(current),
+									current ? current->incarnation : 0) ? 0 : ENOENT;
+							}, ENOMEM);
+					};
+					err = prepare();
+					// Only retry a backing allocation failure, never a partial DMA map.
+					if (err == ENOMEM && !bo->sys && purgeAll(c, bo->size, kPurgeSys)) err = prepare();
+					if (err) { boPut(bo); return err; }
+				} else if (!allocSystemBo(bo, c)) { boPut(bo); return ENOMEM; }
 			} else if (!gClearOk || vramClear(bo)) {   // fresh VRAM reads as zeros, like a new TTM BO
 				if (!boVisible(bo)) {   // the CPU cannot reach it, and the copy engine failed
 					boPut(bo);
@@ -12917,8 +12995,16 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			const bool last = boHandleRelease(bo);
 			if (bo->cpuMaps && (last || !c->bos.find(bo)))
 				c->orphanMaps += boMapsPrune(c, bo, true);   // still mapped: stay (without the BO) for their unmap
-			boPut(bo);
-			clientMapsPrune(c);
+			if (dispMtl() && !bo->vram) {
+				// Transfer the taken reference across unlock. Bindings, deferred
+				// invalidations, other clients and imports keep their own refs.
+				clientMapsPrune(c);
+				XeBatch::outside([&] { return clientDrop(c); }, [bo] { boPut(bo); },
+					[c](XeBatch::Owner owner) { clientAcquire(c, owner, 2); });
+			} else {
+				boPut(bo);
+				clientMapsPrune(c);
+			}
 			break;
 		}
 		case DRM_IOCTL_GEM_FLINK: {   // rb7s: drm_gem_flink_ioctl (DRM_AUTH: debug.intelxe.flink 0 answers as a render node)

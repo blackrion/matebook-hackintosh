@@ -39,7 +39,7 @@ static_assert(intelxebl::panelTFT == kPanelTFTConnect, "Apple panel sense ABI");
 #include "IntelXeEdid.h"
 #include "IntelXeEdidHpd.h"
 #include "IntelXeDisplayPlan.h"
-#include "IntelXeFBPacing.h"
+#include "IntelXePhaseQuery.hpp"
 #include "IntelXeFrameTrace.h"
 static xft::IntelXeFrameTrace gFrameTrace[4];
 static unsigned gTracePipe;   // debug.intelxefb_pacing: what paces the display, counted since the last wake
@@ -2648,6 +2648,12 @@ static int frameTraceRead SYSCTL_HANDLER_ARGS {
 	__atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
 	return err;
 }
+#include "../IntelXe/xe_sleep_diag.hpp"
+static XeSleepDiag fbSleep;
+static int fbSleepRead SYSCTL_HANDLER_ARGS {
+	return fbSleep.read(req, "pipe,cdclk,transconf,ddi_func,well1,well2,reserved,reserved");
+}
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_sleep_diag, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, fbSleepRead, "A", "MTL display transition samples");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_frame_trace, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, frameTraceRead, "S,xft_snapshot", "XFT1 hardware frames");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_frame_trace_summary, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 1, frameTraceRead, "A", "hardware scan and flip cadence");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_flip_first, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipFirst, 0,
@@ -2885,17 +2891,23 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 	}
 	case 4: {
 		const auto start = fUma ? mach_absolute_time() : 0;
+		auto *lock = fUma ? fDispLock : nullptr;
+		if (fUma && !intelxepace::beginQuery([lock] { return lock && IOLockTryLock(lock); },
+			[this] { return intelxepace::queryAccessible(fStopping, fSysSuspended, fRegs != nullptr, fPipe); },
+			[lock] { IOLockUnlock(lock); })) return kIOReturnNotReady;
 		r->armed = surfArmed(); r->live = surfLive();
-		if (r->version >= 4) {   // two register reads, no lock: TIMESTAMP_CTR - PIPE_FRMTMSTMP in us (~0u: not live)
+		if (r->version >= 4) {
 			uint32_t since = ~0u;
 			if (!fUma) { if (fVblLocked) since = usSinceVblank(); r->frameNs = fFrameNs; }
 			else {
 				r->frameNs = fFrameNs;
+				r->pad = ~0u;
 				if (!fVblLocked) XeSegments::count(gPhase.unlocked);
 				else if (!r->frameNs) XeSegments::count(gPhase.noPeriod);
 				else {
-					const auto sample = intelxepace::samplePhase([this] { return rd(FRMTMSTMP(fPipe)); },
-						[this] { return rd(TIMESTAMP_CTR); }, r->frameNs);
+					const auto sample = intelxepace::queryPhase([this] { return rd(FRMCOUNT(fPipe)); },
+						[this] { return rd(FRMTMSTMP(fPipe)); }, [this] { return rd(TIMESTAMP_CTR); },
+						r->frameNs, r->pad);
 					since = sample.us;
 					if (sample.reread) XeSegments::count(gPhase.reread);
 					XeSegments::count(since == ~0u ? gPhase.rejected : gPhase.valid);
@@ -2903,6 +2915,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 			}
 			r->vblAgoNs = since == ~0u ? ~0ull : (unsigned long long)since * 1000;
 		} else if (fUma) XeSegments::count(gPhase.legacy);
+		if (lock) IOLockUnlock(lock);
 		if (fUma) { XeSegments::count(gPhase.calls); phaseLatency(gPhase.query, start); }
 		return kIOReturnSuccess;
 	}
@@ -4716,6 +4729,16 @@ void IntelXeFramebuffer::rewritePtes()
 void IntelXeFramebuffer::powerEvent(uint32_t event)
 {
 	if (fStopping || fPipe < 0) return;
+	if (fUma && (event == 1 || event == 2)) {
+		XeSleepDiag::Sample s{};
+		const int pipe = fPipe;
+		if (XeSleepDiag::accessible(fPCI, s) && fRegs && (unsigned)pipe < 4) {
+			s.reg[0] = (unsigned)pipe; s.reg[1] = rd(0x46000);
+			s.reg[2] = rd(TRANSCONF(pipe)); s.reg[3] = rd(TRANS_DDI_FUNC_CTL(pipe));
+			s.reg[4] = rd(0x45400); s.reg[5] = rd(0x45404); s.valid = 1;
+		}
+		fbSleep.copy(event - 1, s, true);
+	}
 	if (event == 1) {
 		fSuspends++;
 		if (fPmGuardCall) thread_call_cancel(fPmGuardCall);   // a guard from the last resume must not act during this sleep
@@ -5332,6 +5355,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_pacing);
+	if (fUma) sysctl_register_oid(&sysctl__debug_intelxefb_sleep_diag);
 	if (fTraceLock) { sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace); sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace_summary); }
 	sysctl_register_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_register_oid(&sysctl__debug_intelxefb_flip_first); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_register_oid(&sysctl__debug_intelxefb_dpms); sysctl_register_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_register_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_register_oid(&sysctl__debug_intelxefb_irq); sysctl_register_oid(&sysctl__debug_intelxefb_gpuscale);
 	if (fUma) { sysctl_register_oid(&sysctl__debug_intelxefb_uma_modes); sysctl_register_oid(&sysctl__debug_intelxefb_uma_first_flips); }
@@ -5446,6 +5470,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pacing);
+		if (fUma) sysctl_unregister_oid(&sysctl__debug_intelxefb_sleep_diag);
 		if (fTraceLock) { sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace_summary); sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace); }
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_unregister_oid(&sysctl__debug_intelxefb_flip_first); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpms); sysctl_unregister_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_unregister_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_irq); sysctl_unregister_oid(&sysctl__debug_intelxefb_gpuscale);
 		if (fUma) { sysctl_unregister_oid(&sysctl__debug_intelxefb_uma_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_uma_first_flips); }
