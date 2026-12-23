@@ -1,5 +1,5 @@
 diff --git a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
-index a35ad06..4ff1380 100644
+index a35ad06..f4cf042 100644
 --- a/S0ixStandby/S0ixPci.cpp
 +++ b/S0ixStandby/S0ixPci.cpp
 @@ -14,11 +14,8 @@
@@ -24,7 +24,7 @@ index a35ad06..4ff1380 100644
  
  #define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
  
-@@ -66,20 +64,58 @@ void S0ixStandby::pciCapture(PciRec &r)
+@@ -66,20 +64,98 @@ void S0ixStandby::pciCapture(PciRec &r)
  	r.valid = true;
  }
  
@@ -34,11 +34,51 @@ index a35ad06..4ff1380 100644
 +	return id == 0x7e028086 && subsystem == 0x3e7119e5;
 +}
 +
-+static bool flmhPmcMatch(uint32_t model, uint32_t mask, uint32_t base,
++// FLMH LPIT SystemMemory descriptor, as reported by this firmware.
++// Do not infer a writable page from a counter offset alone.
++static bool flmhPmcMatch(bool board, uint32_t model, uint32_t mask,
 +                         uint64_t addr, uint32_t bits, uint64_t freq)
 +{
-+	return model == 0xaa && mask == (1u << 25) && base && !(base & 0xfff) &&
-+	       addr == uint64_t(base) + 0x193c && bits == 32 && freq == 8192;
++	return board && model == 0xaa && mask == (1u << 25) &&
++	       addr == 0xfe00193cULL && bits == 32 && freq == 8197;
++}
++
++static bool flmhPepdMatch(const void *name, unsigned n, const void *compat, unsigned c)
++{
++	return name && compat && n == sizeof("INT33A1") && c == sizeof("PNP0D80") &&
++	       !memcmp(name, "INT33A1", n) && !memcmp(compat, "PNP0D80", c);
++}
++
++// A failed wake owns the original snapshot until a later wake confirms it.
++template <typename Reg>
++static void ltrArm(Reg &reg, uint32_t mask, bool &pending, uint32_t &saved, uint32_t &halt)
++{
++	if (pending) return;
++	const uint32_t current = reg;
++	if (current == ~0u || (current & mask) == mask) return;
++	saved = current;
++	reg = current | mask;
++	halt = reg;
++	pending = true;
++}
++
++template <typename Reg>
++static bool ltrRestore(Reg &reg, uint32_t mask, bool &pending, uint32_t saved)
++{
++	for (unsigned attempt = 0; pending && attempt < 3; ++attempt) {
++		const uint32_t current = reg;
++		if (current == ~0u) continue;
++		uint32_t check = current;
++		if ((current ^ saved) & mask) {
++			reg = (current & ~mask) | (saved & mask);
++			check = reg;
++		}
++		if (check != ~0u && !((check ^ saved) & mask)) {
++			pending = false;
++			return true;
++		}
++	}
++	return false;
 +}
 +
 +static bool flmhLinkReady(bool board, bool verified, bool owned, uint32_t owner, uint32_t next)
@@ -85,7 +125,20 @@ index a35ad06..4ff1380 100644
  		UInt8 pcie = 0, pmc = 0;
  		if (!dev->findPCICapability(kIOPCIPCIExpressCapability, &pcie)) pcie = 0;
  		if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pmc)) pmc = 0;
-@@ -206,6 +242,14 @@ static const LtrName kLtrAdl[] = {
+@@ -106,6 +182,12 @@ void S0ixStandby::setupPciDump()
+ 	it->release();
+ 	for (uint32_t k = 0; k < pciCount; k++) pciCapture(pci[k]);
+ 	if (pciDump) publishPci("PCIe link PM (awake)", false);
++	// One-shot scan. Serialize map publication with the MTL sleep action.
++	if (cpuModel == 0xaa && l12Lock) {
++		IOLockLock(l12Lock);
++		if (!l12Stopping) setupLtrIgnore();
++		IOLockUnlock(l12Lock);
++	}
+ 	if (l12Enabled) l12Setup();
+ }
+
+@@ -206,6 +288,14 @@ static const LtrName kLtrAdl[] = {
  	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
  	{"SOUTHPORT_G", 0x1B74},
  };
@@ -100,7 +153,7 @@ index a35ad06..4ff1380 100644
  static const uint32_t kLtrIgnoreOff = 0x1B0C, kLtrCurPlt = 0x1B50, kLtrAggr = 0x1B54;
  static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
  
-@@ -213,6 +257,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
+@@ -213,6 +303,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
  {
  	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
  	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
@@ -108,17 +161,27 @@ index a35ad06..4ff1380 100644
  	count = 0;
  	return nullptr;
  }
-@@ -280,6 +325,17 @@ void S0ixStandby::setupLtrIgnore()
+@@ -280,6 +371,27 @@ void S0ixStandby::setupLtrIgnore()
  {
  	if (!ltrIgnoreMask) return;
  	char buf[200];
 +	if (cpuModel == 0xaa || (ltrIgnoreMask & (1u << 25))) {
-+		// Cross-check the LPIT counter against the board's independent
-+		// ACPI PWRM field before creating any writable mapping.
-+		UInt32 base = 0;
-+		if (!l12Lock || !lps0 || lps0->evaluateInteger("\\PWRM", &base) != kIOReturnSuccess ||
-+		    !flmhPmcMatch(cpuModel, ltrIgnoreMask, base, counterAddr, counterBits, counterFreq)) {
-+			setProperty("LTR ignore", "FLMH PMC identity unavailable or mismatched");
++		OSObject *name = lps0 ? lps0->copyProperty("name") : nullptr;
++		OSObject *compat = lps0 ? lps0->copyProperty("compatible") : nullptr;
++		OSData *hid = OSDynamicCast(OSData, name);
++		OSData *cid = OSDynamicCast(OSData, compat);
++		const bool pepd = hid && cid && flmhPepdMatch(hid->getBytesNoCopy(), hid->getLength(),
++		                                             cid->getBytesNoCopy(), cid->getLength());
++		OSSafeReleaseNULL(compat);
++		OSSafeReleaseNULL(name);
++		if (!pepd) {
++			setProperty("LTR ignore", "FLMH PEPD identity mismatch");
++			ltrIgnoreMask = 0;
++			return;
++		}
++		if (!l12Lock ||
++		    !flmhPmcMatch(flmhBoard, cpuModel, ltrIgnoreMask, counterAddr, counterBits, counterFreq)) {
++			setProperty("LTR ignore", flmhBoard ? "FLMH LPIT or mask mismatch" : "FLMH LPCB not verified");
 +			ltrIgnoreMask = 0;
 +			return;
 +		}
@@ -126,33 +189,36 @@ index a35ad06..4ff1380 100644
  	if (!ltrPageOk()) {
  		setProperty("LTR ignore", "s0ixltrignore set, but no PMC LTR map for this CPU (TGL/ADL/RPL only)");
  		ltrIgnoreMask = 0;
-@@ -306,9 +362,14 @@ void S0ixStandby::setupLtrIgnore()
+@@ -305,22 +417,20 @@ void S0ixStandby::setupLtrIgnore()
+
  void S0ixStandby::ltrIgnoreSleep()
  {
- 	ltrIgnoreSet = false;
+-	ltrIgnoreSet = false;
 +	ltrIgnoreDone = false;
  	if (!ltrIgnoreMask || !ltrWMap) return;
 +	// Called under l12Lock for MTL. Only the current D0 pre-notify can authorize this halt.
 +	if (cpuModel == 0xaa && (l12Stopping ||
 +	    !flmhLinkReady(flmhBoard, l12Trace.verified, l12Owned, l12OwnerGen, sleepCount + 1))) return;
  	volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(ltrWMap->getVirtualAddress() + (kLtrIgnoreOff & 0xFFF));
- 	ltrIgnoreSaved = *r;
-+	if (ltrIgnoreSaved == ~0u || (ltrIgnoreSaved & ltrIgnoreMask) == ltrIgnoreMask) return;
- 	*r = ltrIgnoreSaved | ltrIgnoreMask;
- 	ltrIgnoreHalt = *r;
- 	ltrIgnoreSet = true;
-@@ -318,7 +379,9 @@ void S0ixStandby::ltrIgnoreWake()
+-	ltrIgnoreSaved = *r;
+-	*r = ltrIgnoreSaved | ltrIgnoreMask;
+-	ltrIgnoreHalt = *r;
+-	ltrIgnoreSet = true;
++	ltrArm(*r, ltrIgnoreMask, ltrIgnoreSet, ltrIgnoreSaved, ltrIgnoreHalt);
+ }
+
+ void S0ixStandby::ltrIgnoreWake()
  {
  	if (!ltrIgnoreSet || !ltrWMap) return;
  	volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(ltrWMap->getVirtualAddress() + (kLtrIgnoreOff & 0xFFF));
 -	*r = ltrIgnoreSaved;
-+	const uint32_t current = *r;
-+	if (current == ~0u) { ltrIgnoreSet = false; return; }
-+	*r = (current & ~ltrIgnoreMask) | (ltrIgnoreSaved & ltrIgnoreMask);
- 	ltrIgnoreSet = false;
- 	ltrIgnoreDone = true;
+-	ltrIgnoreSet = false;
+-	ltrIgnoreDone = true;
++	ltrIgnoreDone = ltrRestore(*r, ltrIgnoreMask, ltrIgnoreSet, ltrIgnoreSaved);
  }
-@@ -698,180 +761,259 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
+
+ // ---------------------------------------------------------------------------
+@@ -698,180 +808,259 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
  }
  
  // ---------------------------------------------------------------------------
@@ -573,7 +639,7 @@ index a35ad06..4ff1380 100644
 +	setProperty("PCI-PM L1.2 last sleep", buf);
  }
 diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
-index 12c1d75..ee90e25 100644
+index 12c1d75..f580c89 100644
 --- a/S0ixStandby/S0ixStandby.cpp
 +++ b/S0ixStandby/S0ixStandby.cpp
 @@ -53,10 +53,8 @@
@@ -609,7 +675,20 @@ index 12c1d75..ee90e25 100644
  		if (d3Unbound) {
  			d3Lock = IOLockAlloc();
  			scanTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::scanTimerFired);
-@@ -581,6 +585,8 @@ void S0ixStandby::stop(IOService *provider)
+@@ -527,7 +531,11 @@ bool S0ixStandby::start(IOService *provider)
+ 	// after start() succeeds (IOService.cpp, IOInstallServiceSleepPlatformActions).
+ 	setProperty("IOPlatformSleepAction", (unsigned long long)kActionPriority, 32);
+ 	setProperty("IOPlatformWakeAction", (unsigned long long)kActionPriority, 32);
+-	setupLtrIgnore();
++	if (cpuModel == 0xaa && l12Lock) {
++		if (ltrIgnoreMask) setProperty("LTR ignore", "pending FLMH LPCB scan");
++	} else {
++		setupLtrIgnore();
++	}
+ 	setupTpm();
+ 	if (cstateMask || (pmcDump && counterPage) || gatingPtr || pm1EnPort || gpe0StsPort || traceByte ||
+ 	    (pciDump && ltrPageOk())) {
+@@ -581,6 +589,8 @@ void S0ixStandby::stop(IOService *provider)
  		battTimer->cancelTimeout();
  		if (workLoop) workLoop->removeEventSource(battTimer);
  	}
@@ -618,7 +697,7 @@ index 12c1d75..ee90e25 100644
  	IOService::stop(provider);
  }
  
-@@ -591,6 +597,8 @@ void S0ixStandby::free()
+@@ -591,6 +601,8 @@ void S0ixStandby::free()
  		IOSimpleLockFree(l);
  	}
  	OSSafeReleaseNULL(publishTimer);
@@ -627,7 +706,7 @@ index 12c1d75..ee90e25 100644
  	OSSafeReleaseNULL(scanTimer);
  	OSSafeReleaseNULL(liveTimer);
  	OSSafeReleaseNULL(gpuTimer);
-@@ -1073,11 +1081,14 @@ void S0ixStandby::scanUnbound()
+@@ -1073,11 +1085,14 @@ void S0ixStandby::scanUnbound()
  		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
  		if (!dev)
  			continue;
@@ -643,7 +722,7 @@ index 12c1d75..ee90e25 100644
  			continue;
  		if (ishPM && dev->getBusNumber() == 0 && dev->getDeviceNumber() == 0x12 && dev->getFunctionNumber() == 0 &&
  		    (dev->configRead32(kIOPCIConfigVendorID) & 0xFFFFu) == 0x8086u)
-@@ -2525,6 +2536,61 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -2525,6 +2540,61 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  }
  
@@ -705,7 +784,7 @@ index 12c1d75..ee90e25 100644
  void S0ixStandby::onSleep()
  {
  	lastSleepType = 0;
-@@ -2553,8 +2619,17 @@ void S0ixStandby::onSleep()
+@@ -2553,8 +2623,17 @@ void S0ixStandby::onSleep()
  	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
  	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
@@ -725,7 +804,7 @@ index 12c1d75..ee90e25 100644
  	if (pciDump) pciSleep();
  	lpmSleepValid = false;
  	// The LPM registers sit in the same PMC page as the SLP_S0 counter only
-@@ -2608,7 +2683,17 @@ void S0ixStandby::onWake()
+@@ -2608,7 +2687,17 @@ void S0ixStandby::onWake()
  		rtcBlockCount++;
  	}
  	ltrIgnoreWake();
@@ -744,7 +823,7 @@ index 12c1d75..ee90e25 100644
  	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
  	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
  	// switch it off for the whole session when ACPI had already re-enabled it,
-@@ -2690,6 +2775,27 @@ void S0ixStandby::onWake()
+@@ -2690,6 +2779,27 @@ void S0ixStandby::onWake()
  		publishTimer->setTimeoutMS(500);
  }
  
@@ -772,7 +851,7 @@ index 12c1d75..ee90e25 100644
  void S0ixStandby::publishTimerFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	S0ixStandby *self = OSDynamicCast(S0ixStandby, owner);
-@@ -2810,12 +2916,7 @@ void S0ixStandby::publish()
+@@ -2810,13 +2920,10 @@ void S0ixStandby::publish()
  		publishPci("PCIe link PM (awake)", false);
  	}
  	publishLtr();
@@ -782,10 +861,14 @@ index 12c1d75..ee90e25 100644
 -		         l12Applied, l12ClkSet, l12AlreadyOn, l12NotD3);
 -		setProperty("PCI-PM L1.2 last sleep", lb);
 -	}
+-	if (ltrIgnoreMask && ltrIgnoreDone) {
 +	if (ep12) l12Publish();
- 	if (ltrIgnoreMask && ltrIgnoreDone) {
++	if (ltrIgnoreSet) {
++		setProperty("LTR ignore last sleep", "restore unconfirmed; new override blocked");
++	} else if (ltrIgnoreMask && ltrIgnoreDone) {
  		char lb[96];
  		snprintf(lb, sizeof(lb), "LTR_IGNORE 0x%08x -> 0x%08x for the halt, restored at wake", ltrIgnoreSaved, ltrIgnoreHalt);
+ 		setProperty("LTR ignore last sleep", lb);
 diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
 index dead6d2..e6a079e 100644
 --- a/S0ixStandby/S0ixStandby.hpp

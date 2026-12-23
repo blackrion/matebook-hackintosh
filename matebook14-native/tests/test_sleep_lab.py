@@ -202,7 +202,7 @@ class ReviewRegression(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "policy"
             subprocess.run(["clang++", "-std=c++17", "-x", "c++", "-", "-o", exe],
-                           input="#include <initializer_list>\n#include <stdint.h>\n#include <assert.h>\n" + code +
+                           input="#include <string.h>\n#include <initializer_list>\n#include <stdint.h>\n#include <assert.h>\n" + code +
                            "\nint main(){\n" + assertions + "\n}", text=True, check=True)
             subprocess.run([exe], check=True)
 
@@ -217,16 +217,76 @@ class ReviewRegression(unittest.TestCase):
             assert(!flmhOwnedReg(true, 0x32, 0x10, 0x21, 0x31));
         """)
 
+    def test_pepd_identity(self):
+        self.policy("""
+            assert(flmhPepdMatch("INT33A1", 8, "PNP0D80", 8));
+            assert(!flmhPepdMatch(nullptr, 8, "PNP0D80", 8));
+            assert(!flmhPepdMatch("INT33A1", 8, nullptr, 8));
+            assert(!flmhPepdMatch("INT33A2", 8, "PNP0D80", 8));
+            assert(!flmhPepdMatch("INT33A1", 8, "PNP0D81", 8));
+            assert(!flmhPepdMatch("INT33A1X", 8, "PNP0D80", 8));
+            assert(!flmhPepdMatch("INT33A1", 7, "PNP0D80", 8));
+            assert(!flmhPepdMatch("INT33A1", 8, "PNP0D80X", 9));
+        """)
+
+    def test_ltr_restore_ownership(self):
+        self.policy("""
+            struct Reg {
+                unsigned value = 1, reads = 0, writes = 0, drop = 0;
+                bool invalid = false, badReadback = false;
+                operator unsigned() {
+                    ++reads;
+                    return invalid || (badReadback && !(reads & 1)) ? ~0u : value;
+                }
+                void operator=(unsigned v) { if (++writes > drop) value = v; }
+            } r;
+            constexpr unsigned m = 1u << 25;
+            bool pending = false;
+            unsigned saved = 0, halt = 0;
+            ltrArm(r, m, pending, saved, halt);
+            assert(pending && saved == 1 && halt == (1 | m));
+            r.invalid = true;
+            r.reads = 0;
+            assert(!ltrRestore(r, m, pending, saved));
+            assert(pending && r.reads == 3 && r.writes == 1);
+            r.invalid = false;
+            r.value = 4 | m;
+            r.drop = 20;
+            r.badReadback = true;
+            r.reads = 0;
+            assert(!ltrRestore(r, m, pending, saved));
+            assert(pending && r.writes == 4 && r.reads == 6);
+            r.badReadback = false;
+            assert(!ltrRestore(r, m, pending, saved));
+            assert(pending && r.writes == 7);
+            r.value = 8;
+            ltrArm(r, m, pending, saved, halt);
+            assert(pending && saved == 1 && halt == (1 | m) && r.writes == 7);
+            r.value = 8 | m;
+            r.drop = 9;
+            assert(ltrRestore(r, m, pending, saved));
+            assert(!pending && r.value == 8 && r.writes == 10);
+            pending = true;
+            assert(ltrRestore(r, m, pending, saved));
+            assert(!pending && r.writes == 10);
+        """)
+
     def test_ltr_identity(self):
         self.policy("""
             assert(flmhBoardMatch(0x7e028086, 0x3e7119e5));
             assert(!flmhBoardMatch(0x7e028086, 0x3e7219e5));
             assert(!flmhBoardMatch(0x7e038086, 0x3e7119e5));
-            assert(flmhPmcMatch(0xaa, 1u<<25, 0x10000, 0x1193c, 32, 8192));
-            assert(!flmhPmcMatch(0xaa, 1u<<25, 0x10000, 0x1293c, 32, 8192));
-            assert(!flmhPmcMatch(0xaa, 1u<<25, 0x10000, 0x1193c, 32, 32768));
-            assert(!flmhPmcMatch(0xba, 1u<<25, 0x10000, 0x1193c, 32, 8192));
-            assert(!flmhPmcMatch(0xaa, 3u<<24, 0x10000, 0x1193c, 32, 8192));
+            constexpr unsigned mask = 1u << 25;
+            assert(flmhPmcMatch(true, 0xaa, mask, 0xfe00193c, 32, 8197));
+            assert(!flmhPmcMatch(false, 0xaa, mask, 0xfe00193c, 32, 8197));
+            assert(!flmhPmcMatch(true, 0xba, mask, 0xfe00193c, 32, 8197));
+            for (unsigned m : {0u, 1u << 24, mask | 1u})
+                assert(!flmhPmcMatch(true, 0xaa, m, 0xfe00193c, 32, 8197));
+            for (uint64_t addr : {0ULL, 0xfe00293cULL, 0xfe001940ULL, 0x1fe00193cULL})
+                assert(!flmhPmcMatch(true, 0xaa, mask, addr, 32, 8197));
+            assert(!flmhPmcMatch(true, 0xaa, mask, 0xfe00193c, 64, 8197));
+            for (uint64_t hz : {0ULL, 8192ULL, 8196ULL, 8198ULL, 32768ULL, 0x100002005ULL})
+                assert(!flmhPmcMatch(true, 0xaa, mask, 0xfe00193c, 32, hz));
             assert(flmhLinkReady(true, true, true, 2, 2));
             assert(!flmhLinkReady(false, true, true, 2, 2));
             assert(!flmhLinkReady(true, false, true, 2, 2));

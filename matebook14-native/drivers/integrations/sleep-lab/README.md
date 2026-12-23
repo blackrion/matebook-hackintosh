@@ -4,7 +4,7 @@
 
 ## 构建与差异检查
 
-临时目录为 `/tmp/s0ix-worktree-out`，限当前用户写入。首次运行从锁文件下载两个 Git 仓库，也可传入已有的 `--src` 和 `--sdk`。只导出精确 HEAD 的已提交内容，忽略工作目录改动。上游 Makefile 使用 Xcode clang、MacKernelSDK 和 libkmod。编译时 setupBlockerReport 的 cpuModel 形参遮蔽同名成员，调用点给两者传入同一个 model。
+默认临时目录为 `/tmp/s0ix-worktree-out`，限当前用户写入。独立构建可传 `--out /tmp/s0ix-fix-out`，叠加器仍使用默认目录。首次运行从锁文件下载两个 Git 仓库，也可传入已有的 `--src` 和 `--sdk`。只导出精确 HEAD 的已提交内容，忽略工作目录改动。上游 Makefile 使用 Xcode clang、MacKernelSDK 和 libkmod。编译时 setupBlockerReport 的 cpuModel 形参遮蔽同名成员，调用点给两者传入同一个 model。
 
 ```sh
 lab=drivers/integrations/sleep-lab
@@ -53,6 +53,6 @@ python3 -B tools/perf-suite/night_shift_probe.py --delta
 
 ## 写入与签收约束
 
-- MTL 仅允许完整掩码 0x02000000。驱动在启动阶段读取 ACPI 根字段 PWRM，要求 LPIT 计数器地址为 PWRM + 0x193C、32 位、8192 Hz。无法解析或不匹配时不建立 LTR 写映射。每轮写入还要求 LPCB 00:1f.0 为 8086:7e02、子系统为 19e5:3e71，且同一轮 RP10/SN740 D0 事务已验证并保持所有权。离线宿主测试覆盖判断条件，实际固件字段可读性仍待实机验证。
+- MTL 仅允许完整掩码 0x02000000。2026-12-23 本机 S0ixStandby 0.10.0 从 LPIT 读到 SystemMemory 0xfe00193c、32 位、8197 Hz，旧校验要求 8192 Hz，单此一项就会拒绝。IOACPIPlane 的 PEPD 为 INT33A1，兼容 PNP0D80。未见 00:1f.2，无法据此判断根字段 PWRM 是否可读。新校验在首次 PCI 扫描后要求 LPCB 00:1f.0 为 8086:7e02、子系统为 19e5:3e71，CPU 型号 0xaa、PEPD 的 name 和 compatible 分别精确匹配 INT33A1 和 PNP0D80（含末尾零字节），且 LPIT 地址、位宽、频率与实测完全一致才建立写映射，不再依赖 PWRM。每轮写入仍要求同一轮 RP10/SN740 D0 事务已验证并保持所有权。唤醒最多尝试三次恢复并核对掩码位。未确认恢复时保留原始快照，阻止新覆盖，下一次唤醒继续恢复。IOE_PMC 是 LTR 表第 25 位，未实测新包的写入、恢复及驻留。
 - 恢复时只允许 CTL1 的 PCI-PM L1.2 使能位被清零。CTL2 必须与原始、已验证或实际尝试写入的值完全相等。
 - 任一来源报告禁睡即拒绝签收。若只见 DarkWake 转全唤醒、缺少对应事件，次数记为 null。实验新增表按清单顺序追加，已有表保留基线顺序，均须位于 DSDT 之后。关键依赖必须覆盖 Darwin 25.0.0 至 25.99.99。

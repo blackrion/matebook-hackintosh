@@ -12,10 +12,11 @@ HERE = Path(__file__).resolve().parent
 OUT = Path("/tmp/s0ix-worktree-out")
 LOCK = json.loads((HERE.parent / "dependencies.lock.json").read_text())
 PATCH = HERE / "s0ix-mtl-flmh.patch"
-PATCH_SHA = "7edb97de61070220577df6da53d77a7ce018558ddb7075159e6fe5d07a01dd54"
+PATCH_SHA = "120e50cbfd6a68787b4bcd8a803f39caf24dbd3c495d39b23411414c149cd666"
 NAME = "S0ixStandby.kext"
 MARKERS = ("15b7:5017 SN740 D0 pre-notify", "s0ixl12noclkpm", "s0ixtpmidle",
-           "D0 skipped: need MTL")
+           "D0 skipped: need MTL", "FLMH LPCB not verified",
+           "FLMH PEPD identity mismatch", "restore unconfirmed; new override blocked")
 
 
 def output(*cmd, cwd=None):
@@ -94,7 +95,11 @@ def build(src, sdk):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--src", type=Path, default=OUT / "src")
-    parser.add_argument("--sdk", type=Path, default=OUT / "sdk")
+    parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--src", type=Path)
+    parser.add_argument("--sdk", type=Path)
     args = parser.parse_args()
-    build(args.src, args.sdk)
+    OUT = args.out.absolute()
+    if OUT.parent.resolve() != Path("/tmp").resolve() or OUT.name == "..":
+        parser.error("--out must be a dedicated directory directly under /tmp")
+    build(args.src or OUT / "src", args.sdk or OUT / "sdk")
