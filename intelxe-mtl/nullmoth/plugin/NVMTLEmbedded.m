@@ -311,6 +311,7 @@ static NVMTLSamplerState *nvmtl_static_linear_twin(NVMTLSamplerState *s)
 /* A function's constexpr samplers, the sampler slots they take, and its embedded argument-buffer plan: built once (they
    depend only on the function), then read by every draw without the associated-object lookups and the NSArray walk that
    were half of a draw's CPU time with no bindings changing (mtl_bind none, 2026-10-29). */
+enum { NVMTL_FN_BIND_READY = 1, NVMTL_FN_BIND_EMPTY = 2 };   // both are published, zero is uninitialized
 static void nvmtl_fn_bindinfo(__unsafe_unretained NVMTLFunction *fn)
 {
     if (__atomic_load_n(&fn->_bindReady, __ATOMIC_ACQUIRE)) return;
@@ -321,13 +322,14 @@ static void nvmtl_fn_bindinfo(__unsafe_unretained NVMTLFunction *fn)
     @synchronized (fn) {
         if (!__atomic_load_n(&fn->_bindReady, __ATOMIC_RELAXED)) {
             fn->_bindSS = ss; fn->_bindEmb = emb; fn->_bindTook = took;
-            __atomic_store_n(&fn->_bindReady, 1, __ATOMIC_RELEASE);
+            const int ready = ss.count || emb.count ? NVMTL_FN_BIND_READY : NVMTL_FN_BIND_EMPTY;
+            __atomic_store_n(&fn->_bindReady, ready, __ATOMIC_RELEASE);
         }
     }
 }
-void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn, NVMTLBuffer *__unsafe_unretained const *bufAt, const NSUInteger *offAt)
+static __attribute__((noinline)) void nvmtl_bind_embedded_slow(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set,
+    __unsafe_unretained NVMTLFunction *fn, NVMTLBuffer *__unsafe_unretained const *bufAt, const NSUInteger *offAt)
 {
-    if (!cb) return;
     // fn keeps both arrays for its lifetime and outlives this call (the bound pipeline holds it)
     __unsafe_unretained NSArray *staticSS = nil, *embeddedPlan = nil;
     if (fn) { nvmtl_fn_bindinfo(fn); staticSS = fn->_bindSS; embeddedPlan = fn->_bindEmb; }
@@ -452,6 +454,16 @@ void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t se
         }
     }
     nvmtl_vk_emb_note(&cb->_c, set, (embKeyed && !embSurf) ? (__bridge void *)fn : NULL, embKey, embN);
+}
+void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn,
+    NVMTLBuffer *__unsafe_unretained const *bufAt, const NSUInteger *offAt)
+{
+    if (!cb) return;
+    // Avoid the large argument-key frame and both array count messages for a known empty plan. Even
+    // an empty (or absent) function must give back sampler slots taken by the previous pipeline.
+    if ((set > 1 || !cb->_staticSamp[set]) &&
+        (!fn || __atomic_load_n(&fn->_bindReady, __ATOMIC_ACQUIRE) == NVMTL_FN_BIND_EMPTY)) return;
+    nvmtl_bind_embedded_slow(cb, set, fn, bufAt, offAt);
 }
 // the compute encoder keeps its bindings as index -> (buffer, offset, ...) arrays; the tables are built only for a
 // kernel that has embedded arguments
