@@ -2536,6 +2536,9 @@ static void nvSurfCancel(void *owner, unsigned id = 0, NVResource *resource = nu
     IOLockWakeup(l, gSurfPend, false);
     IOLockUnlock(l);
 }
+#include "nmx_present_trace.hpp"
+static NmxTrace::Mark gUmaMarks[256];
+static void nmxCaptureMark(void *ctx, unsigned id);
 static bool nvSurfMark(unsigned int id, bool pending, void *owner, uint64_t expected = 0, uint64_t *token = nullptr)
 {
     IOLock *l = nvSurfLock();
@@ -2571,11 +2574,20 @@ static bool nvSurfMark(unsigned int id, bool pending, void *owner, uint64_t expe
         if (!gSurfReadback.admitWrite(id)) { IOLockUnlock(l); return false; }
         gSurfPend[slot] = {id, ++gSurfPendSeq, owner, token != nullptr, gSurfPend[slot].resource};
         if (token) *token = gSurfPendSeq;
+        if (gNmxUMA) gUmaMarks[id % 256] = {id, gSurfPendSeq, mach_absolute_time(), 0, 0};
     } else if (slot < 32 && gSurfPend[slot].id == id) {
         const auto &p = gSurfPend[slot];
         if (p.owner != owner || ((p.tagged || expected) && expected != p.seq)) { IOLockUnlock(l); return false; }
         nvInvalidLocked(id, true);
+        const uint64_t cleared = p.seq;
         gSurfPend[slot] = {};
+        if (gNmxUMA) {
+            auto &m = gUmaMarks[id % 256];
+            if (m.sid == id && m.seq == cleared) {
+                m.end = mach_absolute_time();
+                m.tid = thread_tid(current_thread());
+            }
+        }
         IOLockWakeup(l, gSurfPend, false);
     }
     IOLockUnlock(l);
@@ -2607,7 +2619,11 @@ static bool nvSurfWaitReadyDue(unsigned int id, uint64_t due, void (*onDue)(void
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
-        if (i == 32) { ready = !nvInvalidLocked(id); break; }
+        if (i == 32) {
+            ready = !nvInvalidLocked(id);
+            if (ready && gNmxUMA && ctx && onDue) nmxCaptureMark(ctx, id);
+            break;
+        }
         const uint64_t now = mach_absolute_time();
         if (now >= deadline) { timeout = true; ready = false; break; }
         if (due && now >= due) {
@@ -4399,6 +4415,40 @@ static int traceRead SYSCTL_HANDLER_ARGS {
     }
     return err ? err : SYSCTL_OUT(req, "", 1);
 }
+static int producerRead SYSCTL_HANDLER_ARGS {
+    const auto end = __atomic_load_n(&ring.end, __ATOMIC_ACQUIRE);
+    const auto count = end < Capacity ? end : Capacity;
+    const char header[] = "token surface producer_seq ready_tid marked_ns enter_ns deadline_ns settled_ns worker_ready_ns arm_ns live_ns cause\n";
+    int err = arg2 ? 0 : SYSCTL_OUT(req, header, sizeof header - 1);
+    uint64_t pending = 0, paired = 0, late = 0, maxDelay = 0;
+    char buf[288];
+    for (uint64_t i = 0; !err && i < count; ++i) {
+        Row row;
+        if (!ring.read(end - count + 1 + i, row)) continue;
+        const auto *v = row.v;
+        if (!v[Pending]) continue;
+        ++pending;
+        if (v[Settled] && v[Ready] >= v[Settled]) {
+            ++paired;
+            if (v[Deadline] && v[Settled] > v[Deadline]) ++late;
+            const auto delay = v[Ready] - v[Settled];
+            if (delay > maxDelay) maxDelay = delay;
+        }
+        if (arg2) continue;
+        int len = snprintf(buf, sizeof buf, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+            v[Token], v[Surface], v[ProducerSeq], v[ProducerTid], v[Marked], v[Enter], v[Deadline], v[Settled],
+            v[Ready], v[Arm], v[Live], v[Cause]);
+        if (len < 0 || size_t(len) >= sizeof buf) return EOVERFLOW;
+        err = SYSCTL_OUT(req, buf, size_t(len));
+    }
+    if (arg2) {
+        int len = snprintf(buf, sizeof buf, "pending=%llu paired=%llu settled_after_deadline=%llu max_settled_ready_ns=%llu",
+            pending, paired, late, maxDelay);
+        if (len < 0 || size_t(len) >= sizeof buf) return EOVERFLOW;
+        return SYSCTL_OUT(req, buf, size_t(len) + 1);
+    }
+    return err ? err : SYSCTL_OUT(req, "", 1);
+}
 static int breakdownRead SYSCTL_HANDLER_ARGS {
     for (unsigned i = 0; i < 4; ++i) {
         char buf[320];
@@ -4411,6 +4461,8 @@ static int breakdownRead SYSCTL_HANDLER_ARGS {
     return 0;
 }
 }
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_producer_trace, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, NmxTrace::producerRead, "A", "MTL pending producer observations");
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_producer_summary, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 1, NmxTrace::producerRead, "A", "MTL pending producer window");
 SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_present_trace, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, NmxTrace::traceRead, "A", "MTL primary worker transactions, op4 frame and live observation");
 SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_miss_breakdown, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, NmxTrace::breakdownRead, "A", "MTL primary deadline stages");
 static int nmxDeadlineRead SYSCTL_HANDLER_ARGS {
@@ -4447,10 +4499,18 @@ static void nmxDeadlineOid(bool start) {
     if (start) {
         sysctl_register_oid(&sysctl__debug_nmxaccel_present_deadline);
         sysctl_register_oid(&sysctl__debug_nmxaccel_present_trace);
+        if (gNmxUMA) {
+            sysctl_register_oid(&sysctl__debug_nmxaccel_producer_trace);
+            sysctl_register_oid(&sysctl__debug_nmxaccel_producer_summary);
+        }
         sysctl_register_oid(&sysctl__debug_nmxaccel_miss_breakdown);
     }
     else {
         sysctl_unregister_oid(&sysctl__debug_nmxaccel_miss_breakdown);
+        if (gNmxUMA) {
+            sysctl_unregister_oid(&sysctl__debug_nmxaccel_producer_summary);
+            sysctl_unregister_oid(&sysctl__debug_nmxaccel_producer_trace);
+        }
         sysctl_unregister_oid(&sysctl__debug_nmxaccel_present_trace);
         sysctl_unregister_oid(&sysctl__debug_nmxaccel_present_deadline);
         __atomic_store_n(&gFbVersion.word, 0, __ATOMIC_RELEASE);
@@ -5189,6 +5249,21 @@ static void nmxHomeAfterCopy(IOService *fb, unsigned head)
     NMXScanout r; bzero(&r, sizeof r);
     r.op = 3;
     (void)nmxFbScanout(fb, &r);
+}
+// gSurfPendLock held. Only the present waiter supplies a non-null context.
+static void nmxCaptureMark(void *ctx, unsigned id) {
+    using namespace NmxTrace;
+    auto *e = static_cast<NMXIopAsync *>(ctx);
+    if (!e->deadline) return;
+    auto *v = e->trace.v;
+    const auto &m = gUmaMarks[id % 256];
+    uint64_t enter = 0;
+    nanoseconds_to_absolutetime(v[Enter], &enter);
+    if (!v[Pending] || !m.matches(id, enter)) return;
+    v[ProducerSeq] = m.seq;
+    v[Marked] = ns(m.begin);
+    v[Settled] = ns(m.end);
+    v[ProducerTid] = m.tid;
 }
 // gNmxAsLock held: the queued frame (if any) becomes the worker's, else the worker is free and a waiting present wakes.
 static void traceFinishLocked(NMXIopAsync *e) {

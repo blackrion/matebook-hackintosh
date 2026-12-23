@@ -1269,6 +1269,8 @@ static void schedKick();
 #include <sys/sysctl.h>
 #define XE_SEGMENT_SYSCTL
 #include "xe_segments.hpp"
+#include "xe_completion.hpp"
+XeCompletion::Trace XeCompletion::trace;
 
 namespace XeSegments {
 enum Stage { Drain, Alloc, Prepare, Dma, Map, Submit, Bcs, Unmap, Issue, Ack, Cleanup, Release, Total, Error, Stages };
@@ -4849,7 +4851,11 @@ static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_
 	const bool flush = tlbFlushDue(q, gen);
 	const uint32_t n = jobDwords(q, batch, inl, nInl, seq, flush, dw, uf, tlbWait);
 	if (!ringRoom(q, n)) return false;
-	if (!gDirect || !dsEnter(q, dw, n, seq, nInl)) ringWrite(q, dw, n, seq, deadline, send);
+	if (!gDirect || !dsEnter(q, dw, n, seq, nInl)) {
+		// CPU entry to ringWrite, not hardware execution start. Direct mode is unobserved.
+		if (!gXePlat->isDgfx) XeCompletion::trace.submit(q->slot, q->gen, seq, mach_absolute_time());
+		ringWrite(q, dw, n, seq, deadline, send);
+	}
 	if (flush) {
 		q->flushedGen = gen;
 		gStats.tlbRingFlushes++;
@@ -12367,6 +12373,9 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 			if (!syncFind(so, pt[i], &f) && (pt[i] ? syncValue(so) < pt[i] : true)) return EINVAL;   // point 0: no fence
 		}
 	bool gone = false;
+	const bool sampleFence = !gXePlat->isDgfx && !avail && count == 1;
+	XeCompletion::Row sample = {};
+	if (sampleFence) sample.v[XeCompletion::Wait] = mach_absolute_time();
 	auto met = [&] {
 		uint32_t ok = 0;
 		for (uint32_t i = 0; i < count; i++) {
@@ -12375,10 +12384,27 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 			bool sig;
 			{
 				SyncGuard g(so);
+				// Take the fence under the same guard as the successful predicate.
+				// A signaled timeline may already have pruned the requested entry.
+				XeFence observed = {};
+				const bool identified = sampleFence && so->n == 1 && syncFind(so, pt[i], &observed)
+					&& observed.slot < kSlots && observed.gen && observed.gen == gSlotGen[observed.slot]
+					&& gSlotBanGen[observed.slot] != observed.gen;
 				// rb8g: point 0 (a binary wait, or Mesa's WAIT_PENDING, always a TIMELINE_WAIT): the current fence, rb7t:
 				// every entry of a binary (one, or a sync file's several); above 0: the timeline (xeSyncWaitEntryDone)
 				sig = pt[i] ? xeSyncWaitEntryDone(pt[i], so->n != 0, false, avail ? syncLastSubmitted(so) : 0, syncValue(so), avail)
 				            : xeSyncWaitEntryDone(0, so->n != 0, so->n && !avail && syncBinSignaled(so), 0, 0, avail);
+				if (sampleFence) {
+					using namespace XeCompletion;
+					sample.v[Observed] = 0;
+					if (sig && identified && fenceSignaled(observed)) {
+						sample.v[Observed] = mach_absolute_time();
+						sample.v[IrqCandidate] = __atomic_load_n(&XeCompletion::trace.irq, __ATOMIC_ACQUIRE);
+						sample.v[Slot] = observed.slot;
+						sample.v[Generation] = observed.gen;
+						sample.v[Seq] = observed.seqno;
+					}
+				}
 			}
 			if (sig) {
 				if (!all) {
@@ -12406,6 +12432,11 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 	if (!err && gJobTime && gJtEngBase) gJtWakeTs = jtNow(gJtEngBase);
 	if (err != ETIME || gone || timeout == end) break;
 	clientQueueReport(c, round);
+	}
+	if (sampleFence && !err && !gone && sample.v[XeCompletion::Observed]) {
+		sample.v[XeCompletion::Returned] = mach_absolute_time();
+		sample.v[XeCompletion::Tid] = thread_tid(current_thread());
+		XeCompletion::trace.complete(sample);
 	}
 	if (syncStart) XeSegments::syncCall.elapsed(syncStart, nowNs());
 	return gone ? ENOENT : err;

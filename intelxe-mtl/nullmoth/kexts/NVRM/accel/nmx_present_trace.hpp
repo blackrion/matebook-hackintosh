@@ -1,7 +1,14 @@
 #pragma once
 #include <stdint.h>
 namespace NmxTrace {
-enum Field { Surface, Token, Enter, Deadline, Pending, Ready, Arm, Live, Frame, Phase, Miss, Steady, Cause, Fields };
+enum Field { Surface, Token, Enter, Deadline, Pending, Ready, Arm, Live, Frame, Phase, Miss, Steady, Cause, ProducerSeq, Marked, Settled, ProducerTid, Fields };
+// Serialized by the existing surface lock. A collision drops attribution.
+struct Mark {
+    uint64_t sid, seq, begin, end, tid;
+    bool matches(uint64_t surface, uint64_t enter) const {
+        return sid == surface && seq && begin && end >= begin && enter && end >= enter;
+    }
+};
 struct Row { uint64_t v[Fields]; };
 enum Reason { None, Entry, Producer, Submission, Scan, Unknown, Reasons };
 inline Reason classify(const Row &row) {

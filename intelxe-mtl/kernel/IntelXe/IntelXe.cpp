@@ -970,6 +970,41 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, sleep_diag, CTLTYPE_STRING | CTLFLAG_RD, n
 extern int xeClientLockStats SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, client_lock_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeClientLockStats, "A", "MTL ioctl lock times by request number and phase");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, uma_copy_lat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeCopySegments, "A", "UMA surface copy segments (us)");
+#include "xe_completion.hpp"
+static int xeCompletionRead SYSCTL_HANDLER_ARGS {
+	using namespace XeCompletion;
+	auto &t = XeCompletion::trace;
+	const auto end = __atomic_load_n(&t.end, __ATOMIC_ACQUIRE);
+	const auto count = end < Capacity ? end : Capacity;
+	const char header[] = "id slot gen seq ring_write_ns wait_ns user_irq_candidate_ns fence_seen_ns wait_return_ns tid\n";
+	int err = arg2 ? 0 : SYSCTL_OUT(req, header, sizeof header - 1);
+	uint64_t seen = 0, paired = 0, candidates = 0, maxFence = 0, maxWake = 0;
+	char buf[256];
+	for (uint64_t i = 0; !err && i < count; ++i) {
+		const auto n = end - count + 1 + i;
+		Row r;
+		if (!t.waits[n % Capacity].get(n, r)) continue;
+		auto *v = r.v;
+		for (unsigned k = Submit; k <= Returned; ++k) absolutetime_to_nanoseconds(v[k], &v[k]);
+		++seen;
+		if (v[Submit]) { ++paired; if (v[Observed] - v[Submit] > maxFence) maxFence = v[Observed] - v[Submit]; }
+		if (v[IrqCandidate]) { ++candidates; if (v[Returned] - v[IrqCandidate] > maxWake) maxWake = v[Returned] - v[IrqCandidate]; }
+		if (arg2) continue;
+		int len = snprintf(buf, sizeof buf, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+			n,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8]);
+		if (len < 0 || (size_t)len >= sizeof buf) return EOVERFLOW;
+		err = SYSCTL_OUT(req, buf, size_t(len));
+	}
+	if (arg2) {
+		int len = snprintf(buf, sizeof buf, "seen=%llu paired=%llu irq_candidates=%llu max_write_seen_ns=%llu max_candidate_return_ns=%llu dropped_total=%llu",
+			seen, paired, candidates, maxFence, maxWake, __atomic_load_n(&t.dropped, __ATOMIC_RELAXED));
+		if (len < 0 || (size_t)len >= sizeof buf) return EOVERFLOW;
+		return SYSCTL_OUT(req, buf, size_t(len) + 1);
+	}
+	return err ? err : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, completion_trace, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, xeCompletionRead, "A", "UMA single fence CPU observations");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, completion_summary, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 1, xeCompletionRead, "A", "UMA completion window");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, wait_segments, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeWaitSegments, "A", "UMA wait segments (us)");
 static int waitLatStatsHandler SYSCTL_HANDLER_ARGS {
 	char buf[320];
@@ -1297,6 +1332,10 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_waitlat_stats);
 	sysctl_register_oid(&sysctl__debug_intelxe_uma_copy_lat);
 	sysctl_register_oid(&sysctl__debug_intelxe_wait_segments);
+	if (!gXePlat->isDgfx) {
+		sysctl_register_oid(&sysctl__debug_intelxe_completion_trace);
+		sysctl_register_oid(&sysctl__debug_intelxe_completion_summary);
+	}
 	sysctl_register_oid(&sysctl__debug_intelxe_client_lock_stats);
 	sysctl_register_oid(&sysctl__debug_intelxe_sleep_diag);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram);
@@ -1446,6 +1485,10 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_jobtime_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sleep_diag);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_client_lock_stats);
+	if (!gXePlat->isDgfx) {
+		sysctl_unregister_oid(&sysctl__debug_intelxe_completion_summary);
+		sysctl_unregister_oid(&sysctl__debug_intelxe_completion_trace);
+	}
 	sysctl_unregister_oid(&sysctl__debug_intelxe_wait_segments);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_uma_copy_lat);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_waitlat_stats);
@@ -4512,6 +4555,8 @@ bool IntelXe::irqPending() { return bar0 && irqOn && (rd(DG1_MSTR_TILE_INTR) & 0
 
 void IntelXe::irqHandle() {
 	if (!bar0 || !irqOn) return;
+	// Workloop entry, not primary MSI filter entry. Publish only for user IRQs.
+	const uint64_t entered = !gXePlat->isDgfx ? mach_absolute_time() : 0;
 	irqActive = 1;
 	wr(DG1_MSTR_TILE_INTR, 0);
 	const uint32_t tile = rd(DG1_MSTR_TILE_INTR);
@@ -4549,6 +4594,7 @@ void IntelXe::irqHandle() {
 				} else {
 					// rb7o: which video engine ran the job that ended (gt_engine_identity: VIDEO_DECODE_CLASS 1,
 					// VIDEO_ENHANCE_CLASS 2, physical instance; GT_RENDER_USER_INTERRUPT is vector bit 0)
+					if (entered && (vec & 1)) __atomic_store_n(&XeCompletion::trace.irq, entered, __ATOMIC_RELEASE);
 					if ((cls == 1 || cls == 2) && inst < 8 && (vec & 1)) gStats.mediaUserIrqs[cls - 1][inst]++;
 					gtEvent = true;
 				}
