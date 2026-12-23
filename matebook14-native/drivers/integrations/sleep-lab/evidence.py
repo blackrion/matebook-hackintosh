@@ -10,6 +10,13 @@ def check(record):
     if not isinstance(record, dict):
         raise ValueError("expected a single cycle object")
     issues = []
+    root = record.get("root_domain", {})
+    if not isinstance(root, dict):
+        issues.append("root_domain")
+        root = {}
+    for obj, key in ((record, "sleep_disabled"), (root, "SleepDisabled")):
+        if key in obj and (type(obj[key]) not in (bool, int) or obj[key] != 0):
+            issues.append(key)
     for key in ("pc10_pct", "slp_s0_pct", "soc_m_s0i2_1_pct", "ioe_p_s0i2_1_pct"):
         value = record.get(key)
         if type(value) not in (int, float) or not 0 < value <= 100:

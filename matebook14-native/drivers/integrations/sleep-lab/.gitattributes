@@ -1,0 +1,2 @@
+# Unified diff context adds a space before the original C++ indentation.
+s0ix-mtl-flmh.patch whitespace=-space-before-tab

@@ -26,10 +26,12 @@ def baseline():
         "NVRAM": {"Add": {stage.GUID: {"boot-args": "amfi=0x80  ipc_control_port_options=0 -keep"}}},
         "Kernel": {
             "Patch": [dict(Identifier="com.apple.driver.AppleACPIEC", Enabled=False)],
-            "Add": [dict(BundlePath=n + ".kext", Enabled=n != "FLMHHybridPM")
+            "Add": [dict(BundlePath=n + ".kext", Enabled=n != "FLMHHybridPM",
+                          Arch="Any", MinKernel="", MaxKernel="")
                     for n in ("Lilu", "VirtualSMC", "FLMHPlatform", "AMFIPass", "FLMHHybridPM")],
         },
-        "ACPI": {"Add": [dict(Path="SSDT-PNLF.aml", Enabled=False)]},
+        "ACPI": {"Add": [dict(Path="SSDT-PNLF.aml", Enabled=False),
+                         dict(Path="DSDT-FLMH-SCOPE.aml", Enabled=True)]},
     }
 
 
@@ -58,7 +60,7 @@ class StageTests(unittest.TestCase):
             self.assertEqual(stage.overlay(result), result)
             stage.check_diff(base, result)
             stage.check_diff(result, result)
-            self.assertEqual(len(result["ACPI"]["Add"]), 5)
+            self.assertEqual(len(result["ACPI"]["Add"]), 6)
             self.assertEqual(result["Kernel"]["Add"][-1], stage.KEXT)
             self.assertEqual(stage.nv(result)["boot-args"], stage.nv(base)["boot-args"] + " " + stage.ARGS)
 
@@ -128,7 +130,9 @@ class ProbeTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", LAB / "evidence.py"], input=json.dumps(blank),
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(len(json.loads(result.stdout)["missing_or_failed"]), 8)
+        self.assertEqual(json.loads(result.stdout)["missing_or_failed"], ["sleep_disabled", "pc10_pct",
+                         "slp_s0_pct", "soc_m_s0i2_1_pct", "ioe_p_s0i2_1_pct", "darkwakes",
+                         "SN740 D0 / cycle", "clamshell_sleep", "lid_open_wake"])
 
     def test_storage_join(self):
         pci = {"vendor-id": bytes.fromhex("b7150000"), "device-id": bytes.fromhex("17500000"),
@@ -146,3 +150,86 @@ class ProbeTests(unittest.TestCase):
         for change in (dict(accel_fail=1), dict(enabled=False), dict(accel_loads=1),
                        dict(accel_loads=None), dict(supported=None), dict(pipe_a_gamma_size=None)):
             self.assertFalse(delta(before, dict(after, **change))["toggle_and_load_observed"])
+
+
+class ReviewRegression(unittest.TestCase):
+    def test_disabled_conflicts(self):
+        good = json.loads((LAB / "example.json").read_text())
+        for root, pm in ((1, 0), (True, 0), (0, 1), (False, 1), (2, 0)):
+            self.assertIs(collect.sleep_disabled(root, f" SleepDisabled {pm}"), True)
+        for value in (True, 1, 2, -1):
+            self.assertIn("sleep_disabled", check(dict(good, sleep_disabled=value)))
+            self.assertIn("SleepDisabled", check(dict(good, sleep_disabled=False,
+                                                      root_domain={"SleepDisabled": value})))
+        self.assertFalse(check(dict(good, sleep_disabled=0, root_domain={"SleepDisabled": False})))
+        self.assertIs(collect.sleep_disabled(0, " SleepDisabled 0"), False)
+        self.assertIsNone(collect.sleep_disabled(None, ""))
+
+    def test_incomplete_wake(self):
+        start = "2026-12-22 20:00:00 +0800 Sleep Entering Sleep due to Clamshell Sleep"
+        wake = "2026-12-22 20:01:00 +0800 Wake DarkWake to FullWake due to LidOpen"
+        self.assertIsNone(collect.interval(start + "\n" + wake, 0)["darkwakes"])
+        resleep = start.replace("20:00:00", "20:00:20")
+        self.assertIsNone(collect.interval("\n".join((start, resleep, wake.replace(
+            "DarkWake to FullWake", "Wake"))), 0)["darkwakes"])
+
+    def test_dependency_coverage(self):
+        for name, identifier in stage.DEPENDENCIES.items():
+            item = dict(BundlePath=name, Arch="x86_64", MinKernel="25.0.0", MaxKernel="25.99.99",
+                        ExecutablePath="Contents/MacOS/driver", PlistPath="Contents/Info.plist")
+            meta = dict(CFBundleExecutable="driver", CFBundleIdentifier=identifier, CFBundleVersion="1.0.0")
+            stage.dependency(item, meta)
+            for bad in (dict(Arch="i386"), dict(MinKernel="25.1.0"), dict(MaxKernel="25.8.0"),
+                        dict(MinKernel="26.0.0"), dict(MaxKernel="24.99.99"), dict(ExecutablePath=""),
+                        dict(ExecutablePath="Contents/MacOS/other"), dict(MaxKernel="invalid")):
+                with self.assertRaises(ValueError):
+                    stage.dependency(dict(item, **bad), meta)
+
+    def test_aml_order(self):
+        base = baseline()
+        for position in (0, 2):
+            candidate = stage.overlay(base)
+            rows = candidate["ACPI"]["Add"]
+            rows.insert(position, rows.pop())
+            with self.assertRaises(ValueError):
+                stage.check_diff(base, candidate)
+
+    def policy(self, assertions):
+        lines = build.PATCH.read_text().splitlines()
+        begin = next(i for i, line in enumerate(lines) if line.startswith("+// FLMH policy begin"))
+        end = lines.index("+// FLMH policy end")
+        code = "\n".join(line[1:] for line in lines[begin+1:end])
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "policy"
+            subprocess.run(["clang++", "-std=c++17", "-x", "c++", "-", "-o", exe],
+                           input="#include <initializer_list>\n#include <stdint.h>\n#include <assert.h>\n" + code +
+                           "\nint main(){\n" + assertions + "\n}", text=True, check=True)
+            subprocess.run([exe], check=True)
+
+    def test_ctl2_ownership(self):
+        self.policy("""
+            for (unsigned v : {0x10u, 0x21u, 0x31u})
+                assert(flmhOwnedReg(false, v, 0x10, 0x21, 0x31));
+            assert(!flmhOwnedReg(false, 0x20, 0x10, 0x21, 0x31));
+            assert(!flmhOwnedReg(false, 0x30, 0x10, 0x21, 0x31));
+            assert(flmhOwnedReg(true, 0x20, 0x10, 0x21, 0x31));
+            assert(flmhOwnedReg(true, 0x30, 0x10, 0x21, 0x31));
+            assert(!flmhOwnedReg(true, 0x32, 0x10, 0x21, 0x31));
+        """)
+
+    def test_ltr_identity(self):
+        self.policy("""
+            assert(flmhBoardMatch(0x7e028086, 0x3e7119e5));
+            assert(!flmhBoardMatch(0x7e028086, 0x3e7219e5));
+            assert(!flmhBoardMatch(0x7e038086, 0x3e7119e5));
+            assert(flmhPmcMatch(0xaa, 1u<<25, 0x10000, 0x1193c, 32, 8192));
+            assert(!flmhPmcMatch(0xaa, 1u<<25, 0x10000, 0x1293c, 32, 8192));
+            assert(!flmhPmcMatch(0xaa, 1u<<25, 0x10000, 0x1193c, 32, 32768));
+            assert(!flmhPmcMatch(0xba, 1u<<25, 0x10000, 0x1193c, 32, 8192));
+            assert(!flmhPmcMatch(0xaa, 3u<<24, 0x10000, 0x1193c, 32, 8192));
+            assert(flmhLinkReady(true, true, true, 2, 2));
+            assert(!flmhLinkReady(false, true, true, 2, 2));
+            assert(!flmhLinkReady(true, false, true, 2, 2));
+            assert(!flmhLinkReady(true, true, false, 2, 2));
+            assert(!flmhLinkReady(true, true, true, 1, 2));
+        """)

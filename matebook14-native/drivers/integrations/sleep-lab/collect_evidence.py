@@ -22,6 +22,15 @@ def single(rows):
     return rows[0] if len(rows) == 1 else {}
 
 
+def sleep_disabled(root, pm):
+    values = [int(x) for x in re.findall(r"(?m)^\s*SleepDisabled\s+(-?\d+)\s*$", pm)]
+    if root is not None:
+        if type(root) not in (int, bool):
+            return True
+        values.append(root)
+    return any(values) if values else None
+
+
 def interval(log, boot):
     """Only count timestamped transitions between sleep and a full wake."""
     if boot is None:
@@ -30,6 +39,7 @@ def interval(log, boot):
     events = set()
     result = {}
     count = 0
+    incomplete = False
     for line in log.splitlines():
         match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4})\s+"
                          r"(Sleep|DarkWake|Wake)\s+(.+)", line)
@@ -42,6 +52,8 @@ def interval(log, boot):
         if kind == "Sleep" and "Entering Sleep" in reason:
             # A dark wake can return to sleep before the user opens the lid.
             # Keep that entire sequence, never turn it into a zero-darkwake pass.
+            if start and not events:
+                incomplete = True
             if not start or not events:
                 start, events, result = (when, reason), set(), {}
             count += 1
@@ -50,11 +62,14 @@ def interval(log, boot):
         elif start and kind == "DarkWake":
             events.add((stamp, reason.strip()))
         elif start and kind == "Wake" and when > start[0]:
-            result = dict(seconds=when - start[0], sleep_count=count, darkwakes=len(events),
+            transition = re.search(r"dark[ _-]*wake", reason, re.I)
+            observed = None if incomplete or (transition and not events) else len(events)
+            result = dict(seconds=when - start[0], sleep_count=count, darkwakes=observed,
                           clamshell_sleep="Clamshell Sleep" in start[1],
                           lid_open_wake=bool(re.search(r"lid[ ._-]*open", reason, re.I)),
                           wake_reason=reason.strip())
             start = None
+            incomplete = False
     return result
 
 
@@ -96,10 +111,7 @@ def storage(devices, controllers):
 def main():
     root = single(registry("IOPMrootDomain"))
     pm = read("pmset", "-g").decode(errors="replace")
-    disabled = re.search(r"(?m)^\s*SleepDisabled\s+([01])\s*$", pm)
-    state = root.get("SleepDisabled")
-    if disabled:
-        state = True if disabled[1] == "1" or state is True else False
+    state = sleep_disabled(root.get("SleepDisabled"), pm)
     boot = re.search(rb"sec = (\d+)", read("sysctl", "-n", "kern.boottime"))
     window = interval(read("pmset", "-g", "log").decode(errors="replace"),
                       int(boot[1]) if boot else None)

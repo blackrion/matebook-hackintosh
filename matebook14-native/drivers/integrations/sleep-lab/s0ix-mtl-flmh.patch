@@ -1,5 +1,5 @@
 diff --git a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
-index a35ad06..64919a9 100644
+index a35ad06..4ff1380 100644
 --- a/S0ixStandby/S0ixPci.cpp
 +++ b/S0ixStandby/S0ixPci.cpp
 @@ -14,11 +14,8 @@
@@ -24,8 +24,36 @@ index a35ad06..64919a9 100644
  
  #define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
  
-@@ -68,12 +66,17 @@ void S0ixStandby::pciCapture(PciRec &r)
+@@ -66,20 +64,58 @@ void S0ixStandby::pciCapture(PciRec &r)
+ 	r.valid = true;
+ }
  
++// FLMH policy begin (also compiled by the offline host tests).
++static bool flmhBoardMatch(uint32_t id, uint32_t subsystem)
++{
++	return id == 0x7e028086 && subsystem == 0x3e7119e5;
++}
++
++static bool flmhPmcMatch(uint32_t model, uint32_t mask, uint32_t base,
++                         uint64_t addr, uint32_t bits, uint64_t freq)
++{
++	return model == 0xaa && mask == (1u << 25) && base && !(base & 0xfff) &&
++	       addr == uint64_t(base) + 0x193c && bits == 32 && freq == 8192;
++}
++
++static bool flmhLinkReady(bool board, bool verified, bool owned, uint32_t owner, uint32_t next)
++{
++	return board && verified && owned && next && owner == next;
++}
++
++static bool flmhOwnedReg(bool ctl1, uint32_t value, uint32_t saved, uint32_t verified, uint32_t tried)
++{
++	// Only CTL1 bit 0 is an enable. CTL2 bits 1:0 encode T_POWER_ON scale.
++	return value == saved || value == verified || value == tried ||
++	       (ctl1 && (value == (verified & ~1u) || value == (tried & ~1u)));
++}
++// FLMH policy end
++
  void S0ixStandby::setupPciDump()
  {
 -	if ((!pciDump && !l12Enabled) || pciScanned) return;
@@ -44,7 +72,20 @@ index a35ad06..64919a9 100644
  	while (OSObject *o = it->getNextObject()) {
  		if (pciCount >= kMaxPci) break;
  		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
-@@ -206,6 +209,14 @@ static const LtrName kLtrAdl[] = {
+ 		if (!dev) continue;
+ 		uint32_t id = dev->configRead32(kIOPCIConfigVendorID);
+ 		if (id == 0xFFFFFFFF) continue;
++		// LPCB may have neither PM nor PCI Express capabilities.
++		if (l12Lock && !dev->getBusNumber() && dev->getDeviceNumber() == 31 && !dev->getFunctionNumber()) {
++			const bool matched = flmhBoardMatch(id, dev->configRead32(0x2c));
++			IOLockLock(l12Lock);
++			flmhBoard = matched;
++			IOLockUnlock(l12Lock);
++		}
+ 		UInt8 pcie = 0, pmc = 0;
+ 		if (!dev->findPCICapability(kIOPCIPCIExpressCapability, &pcie)) pcie = 0;
+ 		if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pmc)) pmc = 0;
+@@ -206,6 +242,14 @@ static const LtrName kLtrAdl[] = {
  	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
  	{"SOUTHPORT_G", 0x1B74},
  };
@@ -59,7 +100,7 @@ index a35ad06..64919a9 100644
  static const uint32_t kLtrIgnoreOff = 0x1B0C, kLtrCurPlt = 0x1B50, kLtrAggr = 0x1B54;
  static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
  
-@@ -213,6 +224,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
+@@ -213,6 +257,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
  {
  	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
  	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
@@ -67,7 +108,51 @@ index a35ad06..64919a9 100644
  	count = 0;
  	return nullptr;
  }
-@@ -698,180 +710,263 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
+@@ -280,6 +325,17 @@ void S0ixStandby::setupLtrIgnore()
+ {
+ 	if (!ltrIgnoreMask) return;
+ 	char buf[200];
++	if (cpuModel == 0xaa || (ltrIgnoreMask & (1u << 25))) {
++		// Cross-check the LPIT counter against the board's independent
++		// ACPI PWRM field before creating any writable mapping.
++		UInt32 base = 0;
++		if (!l12Lock || !lps0 || lps0->evaluateInteger("\\PWRM", &base) != kIOReturnSuccess ||
++		    !flmhPmcMatch(cpuModel, ltrIgnoreMask, base, counterAddr, counterBits, counterFreq)) {
++			setProperty("LTR ignore", "FLMH PMC identity unavailable or mismatched");
++			ltrIgnoreMask = 0;
++			return;
++		}
++	}
+ 	if (!ltrPageOk()) {
+ 		setProperty("LTR ignore", "s0ixltrignore set, but no PMC LTR map for this CPU (TGL/ADL/RPL only)");
+ 		ltrIgnoreMask = 0;
+@@ -306,9 +362,14 @@ void S0ixStandby::setupLtrIgnore()
+ void S0ixStandby::ltrIgnoreSleep()
+ {
+ 	ltrIgnoreSet = false;
++	ltrIgnoreDone = false;
+ 	if (!ltrIgnoreMask || !ltrWMap) return;
++	// Called under l12Lock for MTL. Only the current D0 pre-notify can authorize this halt.
++	if (cpuModel == 0xaa && (l12Stopping ||
++	    !flmhLinkReady(flmhBoard, l12Trace.verified, l12Owned, l12OwnerGen, sleepCount + 1))) return;
+ 	volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(ltrWMap->getVirtualAddress() + (kLtrIgnoreOff & 0xFFF));
+ 	ltrIgnoreSaved = *r;
++	if (ltrIgnoreSaved == ~0u || (ltrIgnoreSaved & ltrIgnoreMask) == ltrIgnoreMask) return;
+ 	*r = ltrIgnoreSaved | ltrIgnoreMask;
+ 	ltrIgnoreHalt = *r;
+ 	ltrIgnoreSet = true;
+@@ -318,7 +379,9 @@ void S0ixStandby::ltrIgnoreWake()
+ {
+ 	if (!ltrIgnoreSet || !ltrWMap) return;
+ 	volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(ltrWMap->getVirtualAddress() + (kLtrIgnoreOff & 0xFFF));
+-	*r = ltrIgnoreSaved;
++	const uint32_t current = *r;
++	if (current == ~0u) { ltrIgnoreSet = false; return; }
++	*r = (current & ~ltrIgnoreMask) | (ltrIgnoreSaved & ltrIgnoreMask);
+ 	ltrIgnoreSet = false;
+ 	ltrIgnoreDone = true;
+ }
+@@ -698,180 +761,259 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
  }
  
  // ---------------------------------------------------------------------------
@@ -188,9 +273,7 @@ index a35ad06..64919a9 100644
 +	    (l12ClkPM && (ep->lnkCap & (1u << 18)))) {
 +		setProperty(key, "D0 skipped: RP10/SN740 link mismatch");
 +		return;
- 	}
--	setProperty("PCI-PM L1.2 (sleep)", n ? buf : "no eligible root-port link");
--	LOG("L1.2 %s", n ? buf : "no eligible link");
++	}
 +	const uint32_t pc = rp->l1ssCapReg, dc = ep->l1ssCapReg;
 +	uint32_t cmrt = ((pc >> 8) & 0xFF) > ((dc >> 8) & 0xFF) ? ((pc >> 8) & 0xFF) : ((dc >> 8) & 0xFF);
 +	uint32_t tpo = l12TPowerOnUs(pc) >= l12TPowerOnUs(dc) ? pc : dc;
@@ -209,7 +292,9 @@ index a35ad06..64919a9 100644
 +		port12 = rp;
 +		ep12 = ep;
 +		ep12->dev->registerInterestedDriver(this);
-+	}
+ 	}
+-	setProperty("PCI-PM L1.2 (sleep)", n ? buf : "no eligible root-port link");
+-	LOG("L1.2 %s", n ? buf : "no eligible link");
 +	l12Root = getPMRootDomain();
 +	if (!l12Root) {
 +		setProperty(key, "D0 waiting for PM root domain");
@@ -220,13 +305,8 @@ index a35ad06..64919a9 100644
 +	snprintf(buf, sizeof(buf), "00:06.0 -> 01:00.0 15b7:5017 SN740 D0 pre-notify, CTL1 %08x/%08x CTL2 %02x threshold %llu ns",
 +	         l12PortCtl, l12DevCtl, l12Tpo, ns);
 +	setProperty(key, buf);
- }
- 
--// L1 PM Substates Control 1 fields (PCIe r6.0 7.8.3.3)
--static const uint32_t kL1ssL12Mask  = 0x00000005;   // PCI-PM L1.2 | ASPM L1.2 enables
--static const uint32_t kL1ssCmrt     = 0x0000FF00;   // Common_Mode_Restore_Time
--static const uint32_t kL1ssTh       = 0xE3FF0000;   // LTR_L1.2_THRESHOLD scale | value
--static const uint32_t kL1ssCtl2Mask = 0x000000FB;   // T_POWER_ON value | scale
++}
++
 +void S0ixStandby::l12Stop()
 +{
 +	if (!l12Lock) return;
@@ -262,8 +342,13 @@ index a35ad06..64919a9 100644
 +	};
 +	read(*port12, pair.rp);
 +	read(*ep12, pair.ep);
-+}
-+
+ }
+
+-// L1 PM Substates Control 1 fields (PCIe r6.0 7.8.3.3)
+-static const uint32_t kL1ssL12Mask  = 0x00000005;   // PCI-PM L1.2 | ASPM L1.2 enables
+-static const uint32_t kL1ssCmrt     = 0x0000FF00;   // Common_Mode_Restore_Time
+-static const uint32_t kL1ssTh       = 0xE3FF0000;   // LTR_L1.2_THRESHOLD scale | value
+-static const uint32_t kL1ssCtl2Mask = 0x000000FB;   // T_POWER_ON value | scale
 +bool S0ixStandby::l12D0()
 +{
 +	return l12EpOn && !isInactive() && !l12Stopping && !port12->dev->isInactive() && !ep12->dev->isInactive() &&
@@ -385,7 +470,8 @@ index a35ad06..64919a9 100644
 +	auto same = [](const L12Regs &v, const L12Regs &goal) {
 +		return v.valid && !(v.pm & 3) && v.c1 == goal.c1 && v.c2 == goal.c2;
 +	};
-+	if (ok && same(t.after.rp, a) && same(t.after.ep, b)) t.result = "D0 verified";
++	t.verified = ok && same(t.after.rp, a) && same(t.after.ep, b);
++	if (t.verified) t.result = "D0 verified";
 +	else {
 +		t.result = "D0 transaction interrupted";
 +		t.recovery = l12Restore(); // bounded rollback, same D0 and ownership guards
@@ -400,31 +486,14 @@ index a35ad06..64919a9 100644
 +	if (!now.rp.valid || !now.ep.valid || ((now.rp.pm | now.ep.pm) & 3) || !l12D0())
 +		return "pending D0";
 +	auto ours = [](const L12Regs &v, const L12Regs &old, const L12Regs &last, const L12Regs &att) {
-+		// Allow Apple's saved-image restore to drop bit 0 or revert a
-+		// whole register. Don't fight a new policy or unrelated changes.
-+		auto match = [](uint32_t value, uint32_t saved, uint32_t verified, uint32_t tried) {
-+			return value == saved || value == verified || value == (verified & ~1u) ||
-+			       value == tried || value == (tried & ~1u);
-+		};
-+		return match(v.c1, old.c1, last.c1, att.c1) && match(v.c2, old.c2, last.c2, att.c2);
++		return flmhOwnedReg(true, v.c1, old.c1, last.c1, att.c1) &&
++		       flmhOwnedReg(false, v.c2, old.c2, last.c2, att.c2);
 +	};
 +	if (!ours(now.rp, original.rp, expected.rp, attempted.rp) ||
 +	    !ours(now.ep, original.ep, expected.ep, attempted.ep)) {
 +		l12Owned = false;
 +		LOG("L1.2 #%u: foreign config, released", l12OwnerGen);
 +		return "foreign config, released";
-+	}
-+	attempted = expected = now;
-+	L12Regs &a = expected.rp, &b = expected.ep;
-+	// Disable EP first, then RP. Only restore timing after both are off.
-+	if (l12Write(*ep12, b, false, b.c1 & ~1u) &&
-+	    l12Write(*port12, a, false, a.c1 & ~1u) &&
-+	    l12Write(*port12, a, true, original.rp.c2) &&
-+	    l12Write(*ep12, b, true, original.ep.c2) &&
-+	    l12Write(*port12, a, false, original.rp.c1) &&
-+	    l12Write(*ep12, b, false, original.ep.c1)) {
-+		l12Owned = false;
-+		return "D0 restored";
  	}
 -	l12Ran = l12Count != 0;
 -}
@@ -451,6 +520,18 @@ index a35ad06..64919a9 100644
 -		p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
 -		e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
 -		l.active = false;
++	attempted = expected = now;
++	L12Regs &a = expected.rp, &b = expected.ep;
++	// Disable EP first, then RP. Only restore timing after both are off.
++	if (l12Write(*ep12, b, false, b.c1 & ~1u) &&
++	    l12Write(*port12, a, false, a.c1 & ~1u) &&
++	    l12Write(*port12, a, true, original.rp.c2) &&
++	    l12Write(*ep12, b, true, original.ep.c2) &&
++	    l12Write(*port12, a, false, original.rp.c1) &&
++	    l12Write(*ep12, b, false, original.ep.c1)) {
++		l12Owned = false;
++		return "D0 restored";
+ 	}
 +	LOG("L1.2 #%u: restore interrupted", l12OwnerGen);
 +	return "restore interrupted";
 +}
@@ -471,7 +552,7 @@ index a35ad06..64919a9 100644
 +			status = "D0 retry timer unavailable";
 +			LOG("L1.2 #%u: %s", l12OwnerGen, status);
 +		}
- 	}
++	}
 +	if (l12OwnerGen == l12Last.sleepGen) l12Last.recovery = status;
 +}
 +
@@ -492,7 +573,7 @@ index a35ad06..64919a9 100644
 +	setProperty("PCI-PM L1.2 last sleep", buf);
  }
 diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
-index 12c1d75..f801277 100644
+index 12c1d75..ee90e25 100644
 --- a/S0ixStandby/S0ixStandby.cpp
 +++ b/S0ixStandby/S0ixStandby.cpp
 @@ -53,10 +53,8 @@
@@ -624,15 +705,18 @@ index 12c1d75..f801277 100644
  void S0ixStandby::onSleep()
  {
  	lastSleepType = 0;
-@@ -2554,7 +2620,15 @@ void S0ixStandby::onSleep()
+@@ -2553,8 +2619,17 @@ void S0ixStandby::onSleep()
+ 	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
  	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
- 	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
+-	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
 -	if (lastSleepType == kSleepTypeDeepIdle && l12Enabled) l12Apply(); else l12Ran = false;
++	if (cpuModel != 0xaa && lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
 +	if (l12Lock) {
 +		IOLockLock(l12Lock);
 +		l12Window = l12WakeReady = false;
 +		l12TimerGen = 0;
++		if (cpuModel == 0xaa && lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
 +		l12Trace.sleepGen = sleepCount + 1;
 +		if (ep12 && !l12Stopping)
 +			l12Capture(l12Trace.halt); // SleepAction only, never interrupt-off Quiesce
@@ -641,7 +725,7 @@ index 12c1d75..f801277 100644
  	if (pciDump) pciSleep();
  	lpmSleepValid = false;
  	// The LPM registers sit in the same PMC page as the SLP_S0 counter only
-@@ -2608,7 +2682,17 @@ void S0ixStandby::onWake()
+@@ -2608,7 +2683,17 @@ void S0ixStandby::onWake()
  		rtcBlockCount++;
  	}
  	ltrIgnoreWake();
@@ -660,7 +744,7 @@ index 12c1d75..f801277 100644
  	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
  	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
  	// switch it off for the whole session when ACPI had already re-enabled it,
-@@ -2690,6 +2774,27 @@ void S0ixStandby::onWake()
+@@ -2690,6 +2775,27 @@ void S0ixStandby::onWake()
  		publishTimer->setTimeoutMS(500);
  }
  
@@ -688,7 +772,7 @@ index 12c1d75..f801277 100644
  void S0ixStandby::publishTimerFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	S0ixStandby *self = OSDynamicCast(S0ixStandby, owner);
-@@ -2810,12 +2915,7 @@ void S0ixStandby::publish()
+@@ -2810,12 +2916,7 @@ void S0ixStandby::publish()
  		publishPci("PCIe link PM (awake)", false);
  	}
  	publishLtr();
@@ -703,7 +787,7 @@ index 12c1d75..f801277 100644
  		char lb[96];
  		snprintf(lb, sizeof(lb), "LTR_IGNORE 0x%08x -> 0x%08x for the halt, restored at wake", ltrIgnoreSaved, ltrIgnoreHalt);
 diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
-index dead6d2..5cc9a68 100644
+index dead6d2..e6a079e 100644
 --- a/S0ixStandby/S0ixStandby.hpp
 +++ b/S0ixStandby/S0ixStandby.hpp
 @@ -29,6 +29,8 @@ class S0ixStandby : public IOService {
@@ -715,7 +799,7 @@ index dead6d2..5cc9a68 100644
  	void stop(IOService *provider) override;
  	void free() override;
  
-@@ -380,20 +382,42 @@ private:
+@@ -380,20 +382,43 @@ private:
  	PciRec pci[kMaxPci] {};
  	uint32_t pciCount {0};
  	bool pciDump {false}, pciScanned {false};
@@ -735,6 +819,7 @@ index dead6d2..5cc9a68 100644
 +	struct L12Pair { L12Regs rp, ep; };
 +	struct L12Trace {
 +		L12Pair before, after, halt, wake;
++		bool verified;
 +		uint32_t sleepGen;
 +		const char *result, *recovery;
  	};
@@ -769,3 +854,11 @@ index dead6d2..5cc9a68 100644
  	void setupPciDump();
  	void pciCapture(PciRec &r);
  	void pciSleep();
+@@ -403,6 +428,7 @@ private:
+ 	uint32_t ltrAtHalt[(0x1C10 - 0x1B00) / 4] {};
+ 	bool ltrHaltValid {false};
+ 	uint32_t ltrIgnoreMask {0}, ltrIgnoreSaved {0}, ltrIgnoreHalt {0};
++	bool flmhBoard {false};
+ 	bool ltrIgnoreSet {false}, ltrIgnoreDone {false};
+ 	IOMemoryMap *ltrWMap {nullptr};
+ 	bool ltrPageOk() const;

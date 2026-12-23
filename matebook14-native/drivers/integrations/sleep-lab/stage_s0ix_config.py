@@ -4,6 +4,7 @@ from copy import deepcopy
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,39 @@ def index(entries, key):
     return result
 
 
+DEPENDENCIES = {
+    "lilu.kext": "as.vit9696.Lilu", "virtualsmc.kext": "as.vit9696.VirtualSMC",
+    "flmhplatform.kext": "com.flmh.FLMHPlatform", "amfipass.kext": "com.dhinakg.AMFIPass",
+    NAME.casefold(): "com.labrouss.S0ixStandby",
+}
+
+
+def coverage(item):
+    if item["Arch"] not in ("Any", "x86_64"):
+        raise ValueError("incompatible architecture")
+    for key, limit in (("MinKernel", (25, 0, 0)), ("MaxKernel", (25, 99, 99))):
+        value = item[key]
+        if value == "":
+            continue
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", value):
+            raise ValueError(key)
+        version = tuple(map(int, value.split(".")))
+        if (version > limit if key == "MinKernel" else version < limit):
+            raise ValueError("incomplete Darwin 25 coverage")
+
+
+def dependency(item, meta):
+    coverage(item)
+    name = item["BundlePath"].casefold()
+    exe = meta.get("CFBundleExecutable")
+    if (not exe or "/" in exe or item["ExecutablePath"] != "Contents/MacOS/" + exe
+            or item["PlistPath"] != "Contents/Info.plist"
+            or meta["CFBundleIdentifier"] != DEPENDENCIES[name]):
+        raise ValueError("dependency metadata mismatch " + name)
+    if name == "flmhplatform.kext" and meta["CFBundleVersion"] != "1.0.0":
+        raise ValueError("wrong platform version")
+
+
 def baseline(config):
     kernel = config["Kernel"]
     k = index(kernel["Add"], "BundlePath")
@@ -45,6 +79,9 @@ def baseline(config):
                           ("AMFIPass", True), ("FLMHHybridPM", False)):
         if k[(name + ".kext").casefold()]["Enabled"] != enabled:
             raise ValueError(name)
+    for name in DEPENDENCIES:
+        if name in k and k[name]["Enabled"]:
+            coverage(k[name])
     ec = [p["Enabled"] for p in kernel["Patch"] if p["Identifier"] == "com.apple.driver.AppleACPIEC"]
     if not ec or any(x is not False for x in ec) or tables["ssdt-pnlf.aml"]["Enabled"]:
         raise ValueError("unsafe EC/PNLF state")
@@ -93,6 +130,13 @@ def check_diff(base, candidate):
         adds.insert(base["Kernel"]["Add"].index(old), old)
     entries = restored["ACPI"]["Add"]
     current = index(entries, "Path")
+    expected = [x["Path"] for x in base["ACPI"]["Add"]]
+    expected.extend(name for name in TABLES if name.casefold() not in original)
+    if [x["Path"] for x in entries] != expected:
+        raise ValueError("unexpected AML placement or order")
+    dsdt = "DSDT-FLMH-SCOPE.aml"
+    if dsdt not in expected or any(expected.index(n) < expected.index(dsdt) for n in TABLES):
+        raise ValueError("experimental AML before DSDT")
     for name in TABLES:
         item = current[name.casefold()]
         if item["Enabled"] is not True:
@@ -163,10 +207,8 @@ def resources(config, oc):
         meta = plistlib.loads(info.read_bytes())
         if item["ExecutablePath"]:
             resource(oc / "Kexts", name + "/" + item["ExecutablePath"])
-        if name.casefold() == "flmhplatform.kext" and (
-                meta["CFBundleIdentifier"] != "com.flmh.FLMHPlatform"
-                or meta["CFBundleVersion"] != "1.0.0" or not item["ExecutablePath"]):
-            raise ValueError("wrong platform version")
+        if name.casefold() in DEPENDENCIES:
+            dependency(item, meta)
     if verify(oc / "Kexts" / NAME) != verify(OUT / NAME):
         raise ValueError("stale S0ix binary")
 

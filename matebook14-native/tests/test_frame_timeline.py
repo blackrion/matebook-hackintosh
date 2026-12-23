@@ -70,7 +70,7 @@ class Timeline(unittest.TestCase):
         self.assertNotIn("previous_surface_index", trace.replay(data)["frames"][2])
 
     def test_kernel_cadence(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = Path(tmp)
             (root/"frames.json").write_text(json.dumps(recording()))
             def snapshot(name, **changes):
@@ -167,7 +167,7 @@ class Timeline(unittest.TestCase):
         self.assertFalse(trace.replay(data)["long_frames"])
 
     def test_cli_and_context(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = Path(tmp)
             path = root/"frames.json"
             def run(name):
