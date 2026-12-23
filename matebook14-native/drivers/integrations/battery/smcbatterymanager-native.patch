@@ -1,0 +1,150 @@
+diff --git a/Sensors/SMCBatteryManager/ACPIBattery.cpp b/Sensors/SMCBatteryManager/ACPIBattery.cpp
+index b6f555c..f6fa367 100644
+--- a/Sensors/SMCBatteryManager/ACPIBattery.cpp
++++ b/Sensors/SMCBatteryManager/ACPIBattery.cpp
+@@ -176,0 +177,7 @@ bool ACPIBattery::getBatteryInfo(BatteryInfo &bi, bool extended) {
++static uint32_t batteryMinutes(uint32_t capacity, uint32_t rate) {
++	if (!rate || rate >= BatteryInfo::ValueMax)
++		return UINT16_MAX;
++	const auto minutes = 60ULL * capacity / rate;
++	return minutes >= UINT16_MAX ? UINT16_MAX : static_cast<uint32_t>(minutes);
++}
++
+@@ -183 +190 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-		batteryInfo->state.lastRemainingCapacity = batteryInfo->state.remainingCapacity;
++		batteryInfo->state.previousCapacityValid = false;
+@@ -194 +201 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-		batteryInfo->state.lastRemainingCapacity = batteryInfo->state.remainingCapacity;
++		batteryInfo->state.previousCapacityValid = false;
+@@ -204,0 +212 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
++	st.chargingVoltage = 0;
+@@ -276 +284 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-					if (res <= UINT16_MAX) {
++					if (res < UINT16_MAX) {
+@@ -285 +293 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-		supplement->release();
++		OSSafeReleaseNULL(supplement);
+@@ -289,0 +298,2 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
++	if (st.presentRate >= BatteryInfo::ValueMax)
++		st.presentRate = 0;
+@@ -293,2 +303,5 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-		st.presentRate = st.presentRate * 1000 / st.designVoltage;
+-		st.remainingCapacity = st.remainingCapacity * 1000 / st.designVoltage;
++		const auto rate = 1000ULL * st.presentRate / st.designVoltage;
++		st.presentRate = rate < BatteryInfo::ValueMax ? static_cast<uint32_t>(rate) : 0;
++		const auto capacity = 1000ULL * st.remainingCapacity / st.designVoltage;
++		st.remainingCapacity = st.remainingCapacity == BatteryInfo::ValueUnknown || capacity >= UINT32_MAX
++			? BatteryInfo::ValueUnknown : static_cast<uint32_t>(capacity);
+@@ -300 +313 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-	if (st.remainingCapacity > st.lastFullChargeCapacity)
++	if (st.remainingCapacity != BatteryInfo::ValueUnknown && st.remainingCapacity > st.lastFullChargeCapacity)
+@@ -302,0 +316,3 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
++	// A capacity delta can estimate current but cannot validate a missing _BST rate.
++	const bool validCapacity = st.remainingCapacity && st.remainingCapacity != BatteryInfo::ValueUnknown;
++	const bool measuredRate = validCapacity && st.presentRate != 0;
+@@ -307 +323 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-		if (!st.presentRate || (st.presentRate == BatteryInfo::ValueUnknown)) {
++		if (!st.presentRate && validCapacity && st.previousCapacityValid) {
+@@ -312 +328,2 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-			st.presentRate = delta * interval;
++			const auto estimate = static_cast<uint64_t>(delta) * interval;
++			st.presentRate = estimate <= INT16_MAX ? static_cast<uint32_t>(estimate) : 0;
+@@ -322,2 +339,2 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-		uint32_t highAverageBound = st.presentRate * (100 + AverageBoundPercent) / 100;
+-		uint32_t lowAverageBound  = st.presentRate * (100 - AverageBoundPercent) / 100;
++		uint32_t highAverageBound = static_cast<uint32_t>(st.presentRate * (100ULL + AverageBoundPercent) / 100);
++		uint32_t lowAverageBound  = static_cast<uint32_t>(st.presentRate * (100ULL - AverageBoundPercent) / 100);
+@@ -329,0 +347,7 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
++	// Keep the last reading for display across gaps, never for a cross-gap delta.
++	st.previousCapacityValid = validCapacity;
++	if (st.remainingCapacity == BatteryInfo::ValueUnknown)
++		st.remainingCapacity = st.lastRemainingCapacity;
++	else
++		st.lastRemainingCapacity = st.remainingCapacity;
++
+@@ -336 +360,3 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-		if (supplementConfig & (1U << BSSTimeToEmpty))
++		if (!measuredRate || !st.averageRate || st.averageRate >= BatteryInfo::ValueMax)
++			st.averageTimeToEmpty = UINT16_MAX;
++		else if (supplementConfig & (1U << BSSTimeToEmpty))
+@@ -339,2 +365,2 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-			st.averageTimeToEmpty = st.averageRate ? 60 * st.remainingCapacity / st.averageRate : 60 * st.remainingCapacity;
+-		st.runTimeToEmpty = st.presentRate ? 60 * st.remainingCapacity / st.presentRate : 60 * st.remainingCapacity;
++			st.averageTimeToEmpty = batteryMinutes(st.remainingCapacity, st.averageRate);
++		st.runTimeToEmpty = measuredRate ? batteryMinutes(st.remainingCapacity, st.presentRate) : UINT16_MAX;
+@@ -384 +410,3 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-			if (supplementConfig & (1U << BSSTimeToFull)) {
++			if (!measuredRate || !st.averageRate || st.averageRate >= BatteryInfo::ValueMax) {
++				st.timeToFull = UINT16_MAX;
++			} else if (supplementConfig & (1U << BSSTimeToFull)) {
+@@ -387,4 +415,2 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-				int diff = st.remainingCapacity < st.lastFullChargeCapacity ? st.lastFullChargeCapacity - st.remainingCapacity : 0;
+-				st.timeToFull = 60 * diff;
+-				if (st.averageRate != 0)
+-					st.timeToFull /= st.averageRate;
++				uint32_t diff = st.remainingCapacity < st.lastFullChargeCapacity ? st.lastFullChargeCapacity - st.remainingCapacity : 0;
++				st.timeToFull = batteryMinutes(diff, st.averageRate);
+@@ -404,2 +429,0 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
+-	st.lastRemainingCapacity = st.remainingCapacity;
+-
+diff --git a/Sensors/SMCBatteryManager/BatteryManagerState.hpp b/Sensors/SMCBatteryManager/BatteryManagerState.hpp
+index d7b8028..aed403d 100644
+--- a/Sensors/SMCBatteryManager/BatteryManagerState.hpp
++++ b/Sensors/SMCBatteryManager/BatteryManagerState.hpp
+@@ -45,0 +46 @@ struct BatteryInfo {
++		bool previousCapacityValid {false};
+@@ -60 +61 @@ struct BatteryInfo {
+-		uint16_t chargingVoltage {8000};
++		uint16_t chargingVoltage {0};
+diff --git a/Sensors/SMCBatteryManager/KeyImplementations.cpp b/Sensors/SMCBatteryManager/KeyImplementations.cpp
+index 938b5e0..beea285 100644
+--- a/Sensors/SMCBatteryManager/KeyImplementations.cpp
++++ b/Sensors/SMCBatteryManager/KeyImplementations.cpp
+@@ -12,17 +12,2 @@ SMC_RESULT ACID::readAccess() {
+-	IOSimpleLockLock(BatteryManager::getShared()->stateLock);
+-	auto extConnected = BatteryManager::getShared()->externalPowerConnected();
+-	IOSimpleLockUnlock(BatteryManager::getShared()->stateLock);
+-	if (extConnected) {
+-		// Have some dummy value here for now, because ACPI has no means of getting adapter info
+-		// like power, voltage, serial number through only 2 pins - Vcc and GND.
+-		data[0] = 0xba;
+-		data[1] = 0xbe;
+-		data[2] = 0x3c;
+-		data[3] = 0x45;
+-		data[4] = 0xc0;
+-		data[5] = 0x03;
+-		data[6] = 0x10;
+-		data[7] = 0x43;
+-	} else {
+-		memset(data, 0, size);
+-	}
++	// ACIN/ACEN carry connection state. ACPI supplies no PD identity or rating.
++	memset(data, 0, size);
+diff --git a/Sensors/SMCBatteryManager/SMCBatteryManager.cpp b/Sensors/SMCBatteryManager/SMCBatteryManager.cpp
+index f756e48..760b8f6 100644
+--- a/Sensors/SMCBatteryManager/SMCBatteryManager.cpp
++++ b/Sensors/SMCBatteryManager/SMCBatteryManager.cpp
+@@ -119 +119 @@ bool SMCBatteryManager::start(IOService *provider) {
+-	VirtualSMCAPI::addKey(KeyCHBV, vsmcPlugin.data, VirtualSMCAPI::valueWithUint16(8000, new CHBV));
++	VirtualSMCAPI::addKey(KeyCHBV, vsmcPlugin.data, VirtualSMCAPI::valueWithUint16(0, new CHBV));
+@@ -121,0 +122,2 @@ bool SMCBatteryManager::start(IOService *provider) {
++	// No cell telemetry: leave BCxV unpublished.
++#if 0
+@@ -124,2 +125,0 @@ bool SMCBatteryManager::start(IOService *provider) {
+-			VirtualSMCAPI::addKey(KeyBC1V(i+1), vsmcPlugin.data, VirtualSMCAPI::valueWithUint16(defaultBatteryCellVoltage));
+-#if 0
+@@ -130 +129,0 @@ bool SMCBatteryManager::start(IOService *provider) {
+-#endif
+@@ -133 +131,0 @@ bool SMCBatteryManager::start(IOService *provider) {
+-#if 0
+@@ -153 +150,0 @@ bool SMCBatteryManager::start(IOService *provider) {
+-#endif
+@@ -154,0 +152 @@ bool SMCBatteryManager::start(IOService *provider) {
++#endif
+diff --git a/Sensors/SMCBatteryManager/SMCSMBusController.cpp b/Sensors/SMCBatteryManager/SMCSMBusController.cpp
+index 301a629..ebca84e 100644
+--- a/Sensors/SMCBatteryManager/SMCSMBusController.cpp
++++ b/Sensors/SMCBatteryManager/SMCSMBusController.cpp
+@@ -193 +193 @@ IOSMBusStatus SMCSMBusController::startRequest(IOSMBusRequest *request) {
+-					setReceiveData(transaction, defaultBatteryCellVoltage);
++					setReceiveData(transaction, 0); // Complete the word read without inventing cell voltage.
