@@ -1,1 +1,18 @@
-{"sleep": true}
+{
+  "sleep": {
+    "boot_args": [
+      "-s0ixlpssd3",
+      "-s0ixecfilter",
+      "-s0ixtpmidle",
+      "s0ixltrignore=0x02000000",
+      "-s0ixl12",
+      "-s0ixl12noclkpm"
+    ],
+    "tables": [
+      "SSDT-DEEPIDLE",
+      "SSDT-LID-PRW0",
+      "SSDT-LIDWAKE",
+      "SSDT-PWRB-PRW0"
+    ]
+  }
+}

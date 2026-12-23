@@ -15,7 +15,7 @@ MADT 校验签名、长度、校验和、x2APIC 记录、NMI 及精确拓扑。�
 
 **引导阻断项**。BAT0、AC0、HWEC、PS2K 依赖 OEM DSDT 限定作用域的 XSTA/XBIX/XBST/XPSR/XLID 重命名。仓库未附变换后的固件，使用前须按 BIOS 版本另行验证方法、重复设备与 APIC 删除长度。FTSC1000 可能导致 VoodooI2C 探测挂起，隔离表仅放 compat，未经验证禁止直接加载模板。亮度由 IntelXePanelParameters 经 eDP DPCD 0x340/0x354 发布。
 
-六个配置均在临时目录生成。daily-native 为静态基线，lab-e1-zerocopy 添加 intelxe_surfvram=2，lab-ui-pcore 去掉 -hctput，lab-s0ix 增加四个实验表，lab-nmtrust 仅增加禁用的审校条目，lab-no-ec-patch 只关闭 AppleACPIEC 补丁。[审计工具](../drivers/integrations/trust/audit.py)默认 dry-run，只检查临时目录中已有构建的 plist、签名、kmod 与哈希。ocvalidate 只验证配置结构，不确认 EFI 资源齐全或可启动。
+六个配置均在临时目录生成。daily-native 为静态基线，lab-e1-zerocopy 添加 intelxe_surfvram=2，lab-ui-pcore 去掉 -hctput，[lab-s0ix](../drivers/integrations/sleep-lab/README.md) 仅供独立 USB，增加四个实验表、S0ixStandby 和六个启动参数，lab-nmtrust 仅增加禁用的审校条目，lab-no-ec-patch 只关闭 AppleACPIEC 补丁。[审计工具](../drivers/integrations/trust/audit.py)默认 dry-run，只检查临时目录中已有构建的 plist、签名、kmod 与哈希。ocvalidate 只验证配置结构，不确认 EFI 资源齐全或可启动。
 
 ### 原厂表验收
 

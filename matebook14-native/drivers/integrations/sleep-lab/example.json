@@ -1,0 +1,11 @@
+{
+  "cycle": 1,
+  "pc10_pct": 98,
+  "slp_s0_pct": 97.5,
+  "soc_m_s0i2_1_pct": 97,
+  "ioe_p_s0i2_1_pct": 96,
+  "darkwakes": 0,
+  "last_sleep": "#1 D0 verified, CTL1/2 vs post-write: SleepAction same, WakeAction same, restore: D0 restored",
+  "clamshell_sleep": true,
+  "lid_open_wake": true
+}

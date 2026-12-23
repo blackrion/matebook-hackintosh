@@ -14,7 +14,6 @@ def compose(profile):
         args.remove(spec["remove"])
     if "add" in spec:
         args.append(spec["add"])
-    nv["boot-args"] = " ".join(args)
     if spec.get("disable_ec_patch"):
         patches = [p for p in config["Kernel"]["Patch"]
                    if p["Identifier"] == "com.apple.driver.AppleACPIEC"]
@@ -23,11 +22,31 @@ def compose(profile):
         ):
             raise ValueError("expected one enabled Darwin 25.6.0 AppleACPIEC patch")
         patches[0]["Enabled"] = False
-    if spec.get("sleep"):
-        for table in sorted((HERE.parent / "acpi/sleep-lab").glob("*.dsl")):
+    if "sleep" in spec:
+        if profile != "lab-s0ix" or any("s0ix" in arg.lower() for arg in args):
+            raise ValueError("S0ix requires an isolated profile and clean boot arguments")
+        sleep = spec["sleep"]
+        args.extend(sleep["boot_args"])
+        for name in sleep["tables"]:
+            table = HERE.parent / "acpi/sleep-lab" / (name + ".dsl")
+            if not table.is_file() or table.stem != name:
+                raise ValueError(f"invalid sleep table {name}")
             config["ACPI"]["Add"].append(
-                dict(Enabled=True, Path=table.stem + ".aml", Comment="S0ix lab")
+                dict(Enabled=True, Path=name + ".aml", Comment="S0ix lab")
             )
+        config["Kernel"]["Add"].append(
+            dict(
+                Arch="x86_64",
+                BundlePath="S0ixStandby.kext",
+                Comment="Isolated USB only - FLMH SN740 D0",
+                Enabled=True,
+                ExecutablePath="Contents/MacOS/S0ixStandby",
+                MaxKernel="",
+                MinKernel="25.0.0",
+                PlistPath="Contents/Info.plist",
+            )
+        )
+    nv["boot-args"] = " ".join(args)
     if spec.get("audit"):
         config["Kernel"]["Add"].insert(
             1,

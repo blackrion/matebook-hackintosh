@@ -1,0 +1,51 @@
+"""Check one normalized sleep interval. Never query or change the live machine."""
+
+import argparse
+import json
+from pathlib import Path
+
+
+def check(record):
+    if not isinstance(record, dict):
+        raise ValueError("expected a single cycle object")
+    issues = []
+    for key in ("pc10_pct", "slp_s0_pct", "soc_m_s0i2_1_pct", "ioe_p_s0i2_1_pct"):
+        value = record.get(key)
+        if type(value) not in (int, float) or not 0 < value <= 100:
+            issues.append(key)
+    if type(record.get("darkwakes")) is not int or record["darkwakes"] != 0:
+        issues.append("darkwakes")
+    cycle = record.get("cycle")
+    expected = (f"#{cycle} D0 verified, CTL1/2 vs post-write: SleepAction same, "
+                "WakeAction same, restore: D0 restored")
+    if type(cycle) is not int or cycle < 1 or record.get("last_sleep") != expected:
+        issues.append("SN740 D0 / cycle")
+    for key in ("clamshell_sleep", "lid_open_wake"):
+        if record.get(key) is not True:
+            issues.append(key)
+    return issues
+
+
+def _no_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key: {key}")
+        obj[key] = value
+    return obj
+
+
+def load_record(text):
+    return json.loads(text, object_pairs_hook=_no_duplicates)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("record", type=Path)
+    args = parser.parse_args()
+    try:
+        issues = check(load_record(args.record.read_text()))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print(json.dumps({"missing_or_failed": issues}))
+    raise SystemExit(bool(issues))
