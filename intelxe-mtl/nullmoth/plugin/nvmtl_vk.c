@@ -3998,7 +3998,7 @@ static int nvmtl_bt_pool_on(void)
     if (on < 0) { const char *e = getenv("NVMTL_BTPOOL"); on = nvmtl_lock_v2() && !(e && e[0] == '0'); }
     return on;
 }
-static void *nvmtl_bt_get(void)
+static __attribute__((noinline)) void *nvmtl_bt_get(void)
 {
     if (nvmtl_bt_pool_on()) {
         void *t = NULL;
@@ -4890,19 +4890,26 @@ static inline void nvmtl_tab_note(nvmtl_bindtable *t, uint32_t set, uint32_t i)
     if (!t->tinit[set] || i >= NVMTL_NBUF + NVMTL_NTEX) return;
     t->tab[set][i < NVMTL_NBUF ? i : NVMTL_NBUF + i] = nvmtl_tab_entry(&t->s[set][i], i);
 }
-static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_t kind, void *h, size_t off)
+static __attribute__((noinline)) void nvmtl_bad_binding(uint32_t set, uint32_t binding, uint8_t kind, void *h)
+{
+    static int said;
+    if (said < 8) {
+        said++;
+        nvlog("vk: binding %u of set %u (kind %u) was given handle 0x%llx, which cannot be a live object - the slot is "
+              "left empty (said up to 8 times)", binding, set, kind, (unsigned long long)(uintptr_t)h);
+    }
+}
+// Specialize the dirty masks and address-table update for each setter's binding range. Keep the
+// first allocation and invalid-handle report out of the per-slot path, including in -O1 builds.
+static __attribute__((always_inline)) inline int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding,
+                                                               uint8_t kind, void *h, size_t off)
 {
     if (set > 1 || binding >= NVMTL_NBIND) return -1;
-    if (kind != NVMTL_SLOT_NONE && h && !nvmtl_handle_plausible(h)) {
-        static int said;
-        if (said < 8) {
-            said++;
-            nvlog("vk: binding %u of set %u (kind %u) was given handle 0x%llx, which cannot be a live object - the slot is "
-                  "left empty (said up to 8 times)", binding, set, kind, (unsigned long long)(uintptr_t)h);
-        }
+    if (__builtin_expect(kind != NVMTL_SLOT_NONE && h && !nvmtl_handle_plausible(h), 0)) {
+        nvmtl_bad_binding(set, binding, kind, h);
         kind = NVMTL_SLOT_NONE; h = NULL; off = 0;
     }
-    if (!c->table) {
+    if (__builtin_expect(!c->table, 0)) {
         c->table = nvmtl_bt_get();
         if (!c->table) { nvlog("vk: out of memory for the binding table"); return -1; }
     }
@@ -4913,8 +4920,8 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
         t->chg[set][binding >> 6] |= 1ull << (binding & 63);
         if (kind != NVMTL_SLOT_BUF || sl->kind != NVMTL_SLOT_BUF) t->texgen[set]++;
         if (binding < NVMTL_NBUF && (sl->kind != kind || sl->h != h || ((sl->off ^ off) & (NVMTL_BUFOFF_GRAN - 1)))) t->wchg[set] |= 1ull << binding;
+        sl->kind = kind; sl->h = h; sl->off = off;
     }
-    sl->kind = kind; sl->h = h; sl->off = off;
     nvmtl_tab_note(t, set, binding);
     return 0;
 }
