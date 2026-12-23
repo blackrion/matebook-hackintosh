@@ -2292,7 +2292,7 @@ static void nvmtl_scanout_p4_result(uint32_t sid, int st) {
     if (![r nvmtlSurfaceCopyable]) return NO;
     { uint32_t now = IOSurfaceGetSeed(r->_surf);
       if (nvmtl_direct_publish(r) && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
-          if (nvmtl_vk_is_integrated()) r->_umaReuploaded = NO;
+          if (nvmtl_vk_is_integrated()) __atomic_store_n(&r->_umaReuploaded, NO, __ATOMIC_RELAXED);
           r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return YES; } }
@@ -2333,8 +2333,10 @@ static void nvmtl_scanout_p4_result(uint32_t sid, int st) {
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return NO; }
-    if (r->_i.shared_surface && nvmtl_vk_is_integrated())
-        r->_umaReuploaded = r->_surfSynced && r->_surfSeed != seed && __atomic_load_n(&r->_surfWSeq, __ATOMIC_ACQUIRE);
+    if (r->_i.shared_surface && nvmtl_vk_is_integrated()) {
+        const BOOL reupload = r->_surfSynced && r->_surfSeed != seed && __atomic_load_n(&r->_surfWSeq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&r->_umaReuploaded, reupload, __ATOMIC_RELAXED);
+    }
     r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
     g_surfin_copy++; if (nvmtl_direct_publish(r)) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
@@ -2524,7 +2526,7 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
                                                    : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
     if (marked == -2) nvmtl_texture_demote(r);
     if (nvmtl_direct_publish(r) && (dirtied || !marked)) {
-        if (nvmtl_vk_is_integrated()) r->_umaReuploaded = NO;
+        if (nvmtl_vk_is_integrated()) __atomic_store_n(&r->_umaReuploaded, NO, __ATOMIC_RELAXED);
         uint32_t seed = IOSurfaceGetSeed(r->_surf);
         r->_surfSeed = seed; r->_surfSynced = YES;
         if (nvmtl_vram_tag_async_on()) nvmtl_vram_tag_bump_later(r, seed);   // glcpu4

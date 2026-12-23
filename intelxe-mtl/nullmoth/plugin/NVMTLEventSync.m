@@ -827,17 +827,18 @@ static BOOL nvmtl_part_folded_p4(NVMTLSubmissionPart *part, NVMTLTexture *t) {
 // Keep the shared image and its writer fence. Never expose an in-flight copy to a CPU reader.
 static void nvmtl_uma_snapshot(NVMTLSubmissionPart *part) {
     NVMTLTexture *r = part->vpub[0];
-    if (!r->_i.shared_surface || !nvmtl_direct_publish(r) || r->_plane || r->_scanBuf ||
-        r->_i.bpp != 4 || !r->_i.w || !r->_i.h || r->_i.samples > 1 ||
+    // Only a hint outside the monitor. GPU-only frames never take the lock for this check.
+    if (!__atomic_load_n(&r->_umaReuploaded, __ATOMIC_RELAXED) || !r->_i.shared_surface ||
+        !nvmtl_direct_publish(r) || r->_plane || r->_scanBuf || !r->_i.w || !r->_i.h ||
         part->commands.in_rp || part->commands.sync_failed) return;
-    if (r->_fmt != MTLPixelFormatBGRA8Unorm && r->_fmt != MTLPixelFormatBGRA8Unorm_sRGB &&
-        r->_fmt != MTLPixelFormatRGBA8Unorm && r->_fmt != MTLPixelFormatRGBA8Unorm_sRGB) return;
+    // The snapshot covers the whole color subresource even if the draw was partial.
+    if (!nvmtl_surface_full_overwrite(r, MTLRegionMake2D(0, 0, r->_i.w, r->_i.h), 0, 0)) return;
     const size_t tight = (size_t)r->_i.w * 4;
     // Bound the extra traffic and keep snapshots within the host buffer pool's size class.
     if (tight > (4u << 20) / r->_i.h) return;
     @synchronized (nvmtl_surface_sync(r)) {
-        if (!r->_umaReuploaded || IOSurfaceGetSeed(r->_surf) != r->_surfSeed) return;
-        r->_umaReuploaded = NO;
+        if (!__atomic_exchange_n(&r->_umaReuploaded, NO, __ATOMIC_RELAXED) ||
+            IOSurfaceGetSeed(r->_surf) != r->_surfSeed) return;
         if (!nvmtl_surfout_fold() || IOSurfaceGetPlaneCount(r->_surf) > 1 ||
             IOSurfaceGetWidth(r->_surf) != r->_i.w || IOSurfaceGetHeight(r->_surf) != r->_i.h ||
             IOSurfaceGetBytesPerElement(r->_surf) != 4 || ![r nvmtlSurfaceCopyable]) return;
@@ -899,6 +900,7 @@ static void nvmtl_fold_release(NVMTLSubmissionPart *part);
         nvlog("commit: G-SUB BUG - a part submitted ahead reached dealloc unfinished; finishing it now");
         if (nvmtl_gsub_finish(self) != 0) {
             (void)CFBridgingRetain(resources); (void)CFBridgingRetain(surfaces); (void)CFBridgingRetain(scratch);
+            if (umaSnapshot) (void)CFBridgingRetain(umaSnapshot);
             memset(&commands, 0, sizeof commands);
             return;   // the folded copies' imports stay busy too: the GPU may still write them
         }
@@ -981,8 +983,8 @@ static int nvmtl_skip_empty_on(void) {
         nvlog("surface writes: scheduled %s (NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=%s)", after ? "after the surfaces are published (another process may read them then)" : "at submission", e ? e : "unset"); }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     // A split, an event or a drawable can require scheduled-at-submit. Preserve that contract.
-    if (part->nVpub == 1 && part->surfaces.count == 1 && after && nvmtl_vk_is_integrated() &&
-        nvmtl_vk_vendor() == 0x8086 && !nvmtl_is_ws() && nvmtl_lock_v2() && !restart && !event &&
+    if (part->nVpub == 1 && after && nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086 &&
+        !nvmtl_is_ws() && part->surfaces.count == 1 && nvmtl_lock_v2() && !restart && !event &&
         !_parts.count && !_g79Sig.count && !drawable && !_presentations.count)
         nvmtl_uma_snapshot(part);
     if (part->isyncPublish) { part->commands.on_submit = nvmtl_part_published_at_submit; part->commands.on_submit_ctx = (__bridge void *)part; }
