@@ -43,6 +43,8 @@ def check_docs():
             or b"\0" in raw
         ):
             raise ValueError(path)
+        if path.suffix == ".py":
+            compile(raw, str(path), "exec")
         if path.suffix == ".json":
             json.loads(raw)
         if path.suffix == ".plist":

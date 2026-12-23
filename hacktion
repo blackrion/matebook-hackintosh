@@ -433,6 +433,12 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
+    if args.offline or args.live:
+        if args.json_out or args.evidence or args.quick or args.mode == "signoff":
+            print("Use --offline or --live alone for the eight-dimension gate.", file=sys.stderr)
+            return 2
+        return subprocess.call([sys.executable, "-B", str(NATIVE_REPO / "tools/perf-suite/native_mac_gate.py"),
+                                "--offline" if args.offline else "--live"])
     gate_script = NATIVE_REPO / "tools/perf-suite/ui_smoothness_6layer.py"
     if not gate_script.is_file():
         print(f"ERROR: missing {gate_script}", file=sys.stderr)
@@ -706,6 +712,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_st.set_defaults(func=cmd_status)
 
     s_gt = sub.add_parser("gate", help="Run 120 Hz 6-Layer Smoothness & 6-Pillar Native Mac Parity Gate")
+    gate_mode = s_gt.add_mutually_exclusive_group()
+    gate_mode.add_argument("--offline", action="store_true", help="Verify sources, parsers and probe builds")
+    gate_mode.add_argument("--live", action="store_true", help="Run eight dimensions including a visible scroll window")
     s_gt.add_argument("--mode", choices=("diagnose", "signoff"), default="diagnose")
     s_gt.add_argument("--quick", action="store_true", help="Compact live telemetry output")
     s_gt.add_argument("--json", dest="json_out", help="Write JSON evaluation output to path")
