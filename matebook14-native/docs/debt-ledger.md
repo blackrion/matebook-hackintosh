@@ -69,7 +69,12 @@
 
 ## 核心生产文件拆分蓝图与表征前置条件
 
-以下是拆分前需固定的行为，未在本轮改动驱动。先记录现有实现的返回值、事件顺序和失败路径，再逐轴提取。MTL 与 BMG 分别保留黄金向量，离线通过后仍须实机复核。
+先记录现有实现的返回值、事件顺序和失败路径，再逐轴提取。MTL 与 BMG 分别保留黄金向量，离线通过后仍须实机复核。
+
+首批拆分沿用原 kext 编译单元。以下两组宿主测试先对原实现运行，提取后由 `./hacktion check --scope xe` 编译并运行同一组向量。
+
+- IntelXeFB.cpp 从 7,158 行减至 7,116 行（减少 42 行）。[详细时序校验](../../intelxe-mtl/kernel/IntelXeFB/IntelXeTimingCheck.h) 保留 MTL 固定 eDP 和独显可变时序的判定顺序。[时序表征测试](../../intelxe-mtl/kernel/IntelXeFB/tests/timing_check_test.cpp) 核对拒绝字符串、缩放、像素时钟与 VRR 边界。端口训练和寄存器写入仍在原路径。
+- xe_core.cpp 从 14,090 行减至 14,057 行（减少 33 行）。[内存区域查询及应答](../../intelxe-mtl/kernel/IntelXe/xe_mem_query.h) 保留原快照加锁范围。[查询表征测试](../../intelxe-mtl/kernel/IntelXe/tests/mem_query_test.cpp) 比对 MTL 系统内存 96 字节与 BMG 双区域 184 字节应答，覆盖预留量、长度探测、EINVAL 和模拟复制失败 EFAULT。宿主锁替身只核对调用顺序与次数，不验证真实并发。
 
 | 文件 | 独立变化轴 | 提取前门禁 |
 | --- | --- | --- |

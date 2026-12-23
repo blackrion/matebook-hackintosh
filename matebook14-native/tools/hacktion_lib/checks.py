@@ -46,6 +46,20 @@ def cmd_check(args: argparse.Namespace) -> int:
         tmp_dir = Path(tmp)
         required_host_tests: list[tuple[str, Path, list[str]]] = [
             (
+                "mem_query_test",
+                INTELXE_REPO / "kernel/IntelXe/tests/mem_query_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Ikernel/IntelXe", "kernel/IntelXe/tests/mem_query_test.cpp",
+                 "kernel/IntelXe/xe_platform.cpp", "-o", str(tmp_dir / "mem_query_test")],
+            ),
+            (
+                "timing_check_test",
+                INTELXE_REPO / "kernel/IntelXeFB/tests/timing_check_test.cpp",
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-Ikernel/IntelXeFB", "kernel/IntelXeFB/tests/timing_check_test.cpp",
+                 "-o", str(tmp_dir / "timing_check_test")],
+            ),
+            (
                 "mtl_tile4_dpt_test",
                 INTELXE_REPO / "kernel/IntelXe/tests/mtl_tile4_dpt_test.cpp",
                 ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
