@@ -5,65 +5,75 @@
 	<key>DisplayProductID</key>
 	<integer>322</integer>
 	<key>DisplayProductName</key>
-	<string>Color LCD</string>
+	<string>Built-In Retina OLED Display</string>
 	<key>DisplayVendorID</key>
 	<integer>5263</integer>
+	<key>IntelXeHiDPI</key>
+	<true/>
 	<key>scale-resolutions</key>
 	<array>
 		<data>
-		AAAGwAAABIAAAAABACAAAA==
+		AAAKAAAABqo=
 		</data>
 		<data>
-		AAANgAAACQAAAAAB
+		AAALQAAAB4A=
 		</data>
 		<data>
-		AAANgAAACQAAAAAJAKAAAA==
+		AAAMAAAACAA=
 		</data>
 		<data>
-		AAAGgAAABFYAAAABACAAAA==
+		AAANIAAACMA=
 		</data>
 		<data>
-		AAANAAAACKwAAAAB
+		AAANgAAACQA=
 		</data>
 		<data>
-		AAANAAAACKwAAAAJAKAAAA==
+		AAAKAAAABqoAAAABACAAAA==
 		</data>
 		<data>
-		AAAGAAAABAAAAAABACAAAA==
+		AAALQAAAB4AAAAABACAAAA==
 		</data>
 		<data>
-		AAAMAAAACAAAAAAB
+		AAAMAAAACAAAAAABACAAAA==
 		</data>
 		<data>
-		AAAMAAAACAAAAAAJAKAAAA==
+		AAANIAAACMAAAAABACAAAA==
 		</data>
 		<data>
-		AAAFoAAAA8AAAAABACAAAA==
+		AAANgAAACQAAAAABACAAAA==
+		</data>
+		<data>
+		AAAKAAAABqoAAAAB
 		</data>
 		<data>
 		AAALQAAAB4AAAAAB
 		</data>
 		<data>
+		AAAMAAAACAAAAAAB
+		</data>
+		<data>
+		AAANIAAACMAAAAAB
+		</data>
+		<data>
+		AAANgAAACQAAAAAB
+		</data>
+		<data>
+		AAAKAAAABqoAAAAJAKAAAA==
+		</data>
+		<data>
 		AAALQAAAB4AAAAAJAKAAAA==
 		</data>
 		<data>
-		AAAFAAAAA1YAAAABACAAAA==
+		AAAMAAAACAAAAAAJAKAAAA==
 		</data>
 		<data>
-		AAAKAAAABqwAAAAB
+		AAANIAAACMAAAAAJAKAAAA==
 		</data>
 		<data>
-		AAAKAAAABqwAAAAJAKAAAA==
-		</data>
-		<data>
-		AAAEgAAAAwAAAAABACAAAA==
-		</data>
-		<data>
-		AAAJAAAABgAAAAAB
-		</data>
-		<data>
-		AAAJAAAABgAAAAAJAKAAAA==
+		AAANgAAACQAAAAAJAKAAAA==
 		</data>
 	</array>
+	<key>target-default-ppmm</key>
+	<real>10.0699301</real>
 </dict>
 </plist>

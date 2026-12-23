@@ -264,12 +264,25 @@ class Test(unittest.TestCase):
         self.assertEqual(drift.compare("def", "abc"), "drift")
 
     def test_display(self):
-        self.assertEqual(
-            hashlib.sha256(
-                (board / "display/DisplayProductID-142.plist").read_bytes()
-            ).hexdigest(),
-            "c53361482c7314e4f8faccd202a04e88632bd273dc2e0484d6bb4ab3e0c86fb4",
-        )
+        display = board / "display"
+        raw = (display / "DisplayProductID-142.plist").read_bytes()
+        self.assertEqual(raw, subprocess.check_output(
+            [sys.executable, "-B", display / "generate.py"]))
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "69929ed19a09c83e70571a55cffe258008f55a44d6c99a788bd2143cb6a04970")
+        profile = plistlib.loads(raw)
+        self.assertEqual((profile["DisplayVendorID"], profile["DisplayProductID"]),
+                         (0x148F, 0x142))
+        modes = profile["scale-resolutions"]
+        self.assertEqual(len(set(modes)), 20)
+        for variant, tail in enumerate(((), (1, 0x200000), (1,), (9, 0xA00000))):
+            group = modes[5 * variant:5 * (variant + 1)]
+            self.assertEqual([struct.unpack_from(">II", m) for m in group],
+                             [(2560, 1706), (2880, 1920), (3072, 2048),
+                              (3360, 2240), (3456, 2304)])
+            for mode in group:
+                self.assertEqual(mode[8:], struct.pack(">" + "I" * len(tail), *tail))
+        self.assertEqual(len(modes), 20)
 
     def test_profiles(self):
         for name in (

@@ -1,10 +1,19 @@
 # 显示覆盖与 CPU 工具核查
 
-## EDO142
+## EDO142 板级来源与验收（2026-12-24）
+
+采用 25G342 现场配置作为本机可复现基线。运行 `python3 -B matebook14-native/board/flmh-2024/display/generate.py` 输出 XML 至标准输出。生成器不读现场。生成结果、入库目标和下述现场文件逐字节相同。verify.py 通过 unittest discover 执行 test_suite.py 的 test_display，检查生成一致性、固定散列、身份、分组和大端记录。drift.py 另比对现场散列。本轮无需同步系统。
+
+- 本机 ioreg 的 IODisplayEDID 共 256 字节，两块的字节和模 256 均为 0。偏移 8 的 14 8f 42 01 指向 EDO 0x142，名称 EDO142，型号 DP401-SV3。基础块 30×20 cm，DisplayID 0x21 块载荷开头 b8 0b d0 07 40 0b 80 07 对应 300×200 mm、2880×1920，约 14.2 英寸。0x22 块首时序 798720000 / (2880+370) / (1920+128) = 120 Hz。
+- CGDisplayScreenSize 返回 300.11×200.07 mm，物理密度约 9.60 px/mm。两版均无物理尺寸覆盖。10.0699301 是沿用的缩放目标，不能用来反算屏幕尺寸或证明默认档位。名称沿用现场 OLED 标识，Retina 仅为显示文案。
+- CGDisplayCopyDisplayMode 当前 1536×1024 → 3072×2048，120 Hz。CGDisplayCopyAllDisplayModes 加 kCGDisplayShowDuplicateLowResolutionModes 后去重，2× 档有 1440×960、1536×1024、1680×1120、1728×1152，均为 120 Hz。前者正好对应面板原生像素。另有 1× 2880×1920、3072×2048。现场 2560×1706 对应 1280×853，未枚举到，保留原始请求，不计入可用档位。
+- 选现场版的依据是已观测的四个 3:2 双倍档位，尤其旧表缺少 1680×1120。旧版另有 1664×1110、1152×768 和高度不同的 1280×854。未部署旧版做 A/B，无法把模式可用性单独归因于某个私有标志或 ppmm。未切换模式、验证像素或休眠唤醒，也无白果对照。后续若有漂移，先备份现场文件及权限并核对面板身份，单独审批后才可替换，注销重新登录后复测，异常则恢复原文件和权限再登录。
+
+## EDO142 历史差异（更新前）
 
 2026-12-23 只读检查 /Library/Displays/Contents/Resources/Overrides/DisplayVendorID-148f/DisplayProductID-142。两份文件的厂商和产品编号均为 5263、322。现场 SHA-256 为 `69929ed19a09c83e70571a55cffe258008f55a44d6c99a788bd2143cb6a04970`。
 
-| 字段 | 现场 | [板级基线](../board/flmh-2024/display/DisplayProductID-142.plist) |
+| 字段 | 现场 | 旧板级基线 |
 | --- | --- | --- |
 | IntelXeHiDPI | true | 无 |
 | target-default-ppmm | 10.0699301 | 无 |
@@ -15,7 +24,7 @@
 
 IntelXe 的 release/templates/hidpi.sh 第 69–112 行按同样的四组格式写入，ppmm 常量也吻合。但 on() 新建 plist 时没有写产品名。对 2880×1920 面板按 4/5、3/4、2/3、5/8、1/2 向下取偶再翻倍，限幅前依次为 4608×3072、4320×2880、3840×2560、3600×2400、2880×1920。限幅只能删项，无法生成现场列表。因此现场符合 IntelXe 风格的定制文件，排除当前通用脚本直接原样输出。标记不能证明最后写入者，也无法区分定制生成和事后修改。未找到对应写入日志或完全匹配的生成源码。
 
-冻结仓 1f898e5 的 subsystems/display-kms/patches/DisplayProductID-142.plist Git 对象与当前板级文件 SHA-256 均为 `c53361482c7314e4f8faccd202a04e88632bd273dc2e0484d6bb4ab3e0c86fb4`。该历史文件也无法直接解释现场值。保留现有板级基线和哈希门禁。调整前须单独复核 120 Hz 模式、缩放、像素和唤醒，不因现场漂移自动覆盖任一侧。
+冻结仓 1f898e5 的 subsystems/display-kms/patches/DisplayProductID-142.plist Git 对象与更新前板级文件 SHA-256 均为 `c53361482c7314e4f8faccd202a04e88632bd273dc2e0484d6bb4ab3e0c86fb4`。该历史文件也无法直接解释现场值。当时保留旧基线和哈希门禁。调整前须单独复核 120 Hz 模式、缩放、像素和唤醒，不因现场漂移自动覆盖任一侧。
 
 ## 从仓库根目录替换 mtl-cpu
 

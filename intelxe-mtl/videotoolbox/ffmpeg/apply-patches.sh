@@ -17,7 +17,6 @@
 # (an execution that is never submitted no longer leaves its fence reset: a failed vkEndCommandBuffer hung the decoder).
 #
 # Not applied: ffmpeg-9.0.2-vulkan-encode-consecutive-b-frames.patch (the AV1/HEVC half of -all, which supersedes it)
-# and ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.OPTIONAL.patch (the same file as the non-OPTIONAL one, applied).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 cd "${1:?usage: apply-patches.sh <ffmpeg-9.0.2 source>}"
