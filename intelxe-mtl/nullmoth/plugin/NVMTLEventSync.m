@@ -847,6 +847,9 @@ static void nvmtl_fold_cancel_pending(NVMTLSubmissionPart *part) {
         nvmtl_scanout_finish(part->foldScanSid[i],&part->foldScanGen[i]);
 }
 static void nvmtl_quarantine_part(NVMTLSubmissionPart *part, int result) {
+    // A post-loss token fails before submission. Let dealloc release its folds
+    // and resources normally. A real GPU hang can return the same -3.
+    if (part->commands.dead && !part->inflight && !part->commands.subseq) return;
     // Recovery pins storage for process lifetime. Those pins must not veto a later
     // kernel-approved unbind. An unresolved timeout still counts as an active user.
     if (result == -3 || result == -4) {

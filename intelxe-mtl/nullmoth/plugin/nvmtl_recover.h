@@ -146,6 +146,9 @@ static int nvmtl_vk_recover(unsigned gen, int injected, const char *where, VkRes
         if (g_mtl_wait && gen < 16 && !injected && !info.error && !info.failed_step &&
             info.queues_banned == 1 && info.queues_replaced == 1)
             atomic_fetch_or(&g_mtl_stopped, 1u << gen);
+        if (g_mtl_wait && (info.error || info.failed_step))
+            nvlog("vk: GPU recovery: queue status query FAILED (step %u, errno %d), ban count unconfirmed",
+                  info.failed_step, info.error);
         g_recoveries++; g_recover_window_n++;
         atomic_fetch_add(&g_loss_gen, 1);
         ok = 2;

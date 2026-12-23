@@ -374,6 +374,7 @@ int nvmtl_vk_cmd_icb_dgc_draw(nvk_cmdbuf *c, const nvmtl_dgc_plan *pl, nvk_buffe
 int nvmtl_vk_cmd_icb_dgc_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, const nvmtl_dgc_plan *pl, nvk_buffer *rec, size_t off,
                                   const uint32_t tgIn[3], nvmtl_dgc_arena **arena)
 {
+    if (nvmtl_recording_stopped(c)) return 0;
     if (!pl || !g_dgc || p->ag_mask) return -1;
     uint32_t tg[3];
     for (int d = 0; d < 3; d++) { if (!tgIn[d]) return -1; tg[d] = tgIn[d]; }

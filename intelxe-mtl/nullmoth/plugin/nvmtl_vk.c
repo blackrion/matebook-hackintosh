@@ -1469,6 +1469,14 @@ int nvmtl_vk_backend_lost(void) { return atomic_load(&g_state) == -1; }   /* (up
    process, but the caller still gets command buffers: they record nothing and complete with a "device removed" error,
    as Metal reports a removed GPU, instead of nil (WindowServer asserts on nil and the session goes). */
 static char g_dead_cb_token;
+static pthread_once_t g_stub_once = PTHREAD_ONCE_INIT;
+/* The token is not a VkCommandBuffer. Stubbing core vkCmd calls cannot stop
+   extension dispatch or host allocations that a dead submit never retires.
+   Also stop buffers begun before terminal loss. Submit reports the error. */
+static inline int nvmtl_recording_stopped(const nvk_cmdbuf *c)
+{
+    return __builtin_expect(c->dead || atomic_load(&g_state) != 1, 0);
+}
 static void nvmtl_noop_cmd(void) {}
 /* Recording calls made on a dead command buffer, and on one that was being recorded when the loss was noticed, do
    nothing: a void function taking any arguments is the same machine code as this stub on x86-64. */
@@ -1500,7 +1508,21 @@ static void nvmtl_vk_note_loss(const char *where, int vkresult, long waited_ms)
     nvmtl_loss_cause(cause, sizeof cause, where, vkresult, waited_ms, g_last_submit_who, up ? (long)((now - up) / 1000000000ull) : -1, getprogname());
     nvlog("vk: %s", cause);
     nvlog("vk: every command buffer made in %s from now on records nothing and completes with a device-removed error; objects made before the loss stay inert", getprogname());
-    nvmtl_vk_stub_recording();
+    pthread_once(&g_stub_once, nvmtl_vk_stub_recording);
+    // Once per terminal UMA loss, preserve system-wide counters across reboot.
+    // Only these numeric rows from the public stats node, never the G2H log.
+    if (g_mtl_wait) {
+        size_t len = 12288; // IntelXe statsHandler capacity
+        char *stats = malloc(len);
+        if (stats && !sysctlbyname("debug.intelxe.stats", stats, &len, NULL, 0) && len) {
+            stats[len - 1] = 0;
+            char *cursor = stats, *row;
+            while ((row = strsep(&cursor, "\n")))
+                if (!strncmp(row, "TDR:", 4) || !strncmp(row, "jobs:", 5) || !strncmp(row, "recovery (rb8d):", 16))
+                    nvlog("vk: device fault counters: %s", row);
+        }
+        free(stats);
+    }
 }
 int nvmtl_vk_init(void) {
     pthread_once(&g_vk_once, nvmtl_vk_initialize_once);
@@ -6394,6 +6416,7 @@ static void nvmtl_bind_graphics_sets(nvk_cmdbuf *c, VkPipelineLayout layout, uin
 static void nvmtl_cmd_bind_set_classic(nvk_cmdbuf *c, nvk_pipeline *p);
 void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
 {
+    if (nvmtl_recording_stopped(c)) { c->nobind = 1; return; }
     const uint64_t t0 = nvmtl_dstat_t0();   /* NVMTL_DESC_STATS: the descriptor work of one draw, either model */
     if (g_dbuf) nvmtl_db_cmd_bind_set(c, p); else nvmtl_cmd_bind_set_classic(c, p);
     nvmtl_dstat_bind(t0, NVMTL_DS_DRAW, !c->nobind);
@@ -8161,6 +8184,7 @@ static void nvmtl_order_barrier(nvk_cmdbuf *c)
 }
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
 {
+    if (nvmtl_recording_stopped(c)) return;
     nvmtl_fo_note_dispatch(c, p);   /* NVMTL_FETCH_OVERLAP: what it may write */
     uint32_t tg[3], groups[3];
     for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
@@ -8226,6 +8250,7 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
 }
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tgIn[3])
 {
+    if (nvmtl_recording_stopped(c)) return;
     nvmtl_fo_note_dispatch(c, p);   /* NVMTL_FETCH_OVERLAP: what it may write */
     uint32_t tg[3], g[3] = { 0, 0, 0 };
     for (int d = 0; d < 3; d++) { if (!tgIn[d]) return; tg[d] = tgIn[d]; }
@@ -8258,6 +8283,7 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
 }
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
 {
+    if (nvmtl_recording_stopped(c)) return;
     nvmtl_fo_note_dispatch(c, p);   /* NVMTL_FETCH_OVERLAP: what it may write */
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
     const uint64_t dt0 = nvmtl_dstat_t0();
@@ -8409,7 +8435,9 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
     (void)q;
     if (nvmtl_vk_init()) {
         if (!atomic_load(&g_lost_after_up)) return nvmtl_cmd_refused(NVMTL_REFUSE_BACKEND_DOWN, 0);
-        memset(out, 0, sizeof *out); out->dead = 1; out->cb = &g_dead_cb_token;   // a token, never dereferenced
+        // The losing thread may still be logging. Never expose the token before stubs are installed.
+        pthread_once(&g_stub_once, nvmtl_vk_stub_recording);
+        memset(out, 0, sizeof *out); out->dead = 1; out->nobind = 1; out->cb = &g_dead_cb_token;
         static _Atomic unsigned long dead_made;
         const unsigned long n = atomic_fetch_add(&dead_made, 1) + 1;
         if (n < 4 || n % 1000 == 0) nvlog("vk: command buffer #%lu made after the device was lost in %s: it records nothing and completes with a device-removed error", n, getprogname());
@@ -8520,6 +8548,7 @@ static void nvmtl_clear_colour(VkClearColorValue *cv, uint32_t fmt, const float 
 static void nvmtl_private_depth_layout(nvk_cmdbuf *, nvk_image *, VkImageLayout);
 int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
 {
+    if (nvmtl_recording_stopped(c)) return 0;
     if (!p->rp || !ps->w || !ps->h) { nvlog("begin_render: apps2 no render pass or a %ux%u pass — pass REFUSED", ps->w, ps->h); return -1; }
     nvmtl_sample_pattern pattern = ps->sample_pattern;
     if (!pattern.count && nvmtl_sample_default(p->samples > 1 ? p->samples : 1, &pattern)) return -1;
@@ -8987,6 +9016,7 @@ int nvmtl_vk_pass_kind(const nvk_pass *ps)
 static struct { nvk_rtsig k; uint32_t rmask; nvk_pipeline p; } g_shapes[NVMTL_NSHAPE]; static uint32_t g_nshapes;
 int nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps)
 {
+    if (nvmtl_recording_stopped(c)) return 0;
     nvk_rtsig k; memset(&k, 0, sizeof k); uint32_t rmask = 0, samples = 0;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         if (!ps->col[i]) continue;
@@ -11357,6 +11387,7 @@ void nvmtl_vk_cmd_draw_indexed_indirect_n(nvk_cmdbuf *c, nvk_buffer *idx, size_t
 }
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
 {
+    if (nvmtl_recording_stopped(c)) return;
     nvmtl_fo_note_dispatch(c, p);   /* NVMTL_FETCH_OVERLAP: what it may write */
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
     if (c->nobind) return;
