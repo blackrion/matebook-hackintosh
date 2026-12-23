@@ -13,6 +13,8 @@ reference repositories, protected system paths, or efi-backup-* directories.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -475,21 +477,36 @@ def cmd_gate(args: argparse.Namespace) -> int:
     return cp.returncode
 
 
-def cmd_check(_args: argparse.Namespace) -> int:
+def cmd_check(args: argparse.Namespace) -> int:
+    scope = getattr(args, "scope", "all")
     failures = 0
-    steps: list[tuple[str, list[str], Path]] = [
-        ("matebook14-native: offline verify.py", [sys.executable, "-B", "tools/verify.py"], NATIVE_REPO),
-        ("intelxe-mtl: git diff --check", ["git", "diff", "--check"], INTELXE_REPO),
-        ("intelxe-mtl: test_xe_mtl.sh", ["bash", "tools/mtl/test_xe_mtl.sh"], INTELXE_REPO),
-    ]
-    for label, cmd, cwd in steps:
-        print(f"\n==> [{label}] ({cwd.name})")
-        rc = subprocess.run(cmd, cwd=str(cwd)).returncode
-        if rc != 0:
-            print(f"FAIL: {label} (rc={rc})", file=sys.stderr)
-            failures += 1
+    tasks: list[tuple[str, Any]] = []
 
-    # Mandatory host regression tests compiled into an isolated temp dir (never touching .devtools).
+    def _run_step(label: str, cmd: list[str], cwd: Path) -> tuple[str, int, str]:
+        cp = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, errors="replace")
+        out = (cp.stdout or "") + (("\n" + cp.stderr) if cp.stderr else "")
+        return label, cp.returncode, out.strip()
+
+    if scope in ("all", "native"):
+        tasks.append((
+            "matebook14-native: offline verify.py",
+            lambda: _run_step(
+                "matebook14-native: offline verify.py",
+                [sys.executable, "-B", "tools/verify.py"],
+                NATIVE_REPO,
+            ),
+        ))
+    if scope in ("all", "xe"):
+        tasks.append((
+            "intelxe-mtl: git diff --check",
+            lambda: _run_step("intelxe-mtl: git diff --check", ["git", "diff", "--check"], INTELXE_REPO),
+        ))
+        tasks.append((
+            "intelxe-mtl: test_xe_mtl.sh",
+            lambda: _run_step("intelxe-mtl: test_xe_mtl.sh", ["bash", "tools/mtl/test_xe_mtl.sh"], INTELXE_REPO),
+        ))
+
+    # Mandatory host regression tests compiled & executed in parallel in an isolated temp dir.
     with tempfile.TemporaryDirectory(prefix="hacktion-xe-tests.") as tmp:
         tmp_dir = Path(tmp)
         required_host_tests: list[tuple[str, Path, list[str]]] = [
@@ -554,23 +571,44 @@ def cmd_check(_args: argparse.Namespace) -> int:
                  "-o", str(tmp_dir / "scanout_tile4_test")],
             ),
         ]
-        for name, src_path, build_cmd in required_host_tests:
-            print(f"\n==> [intelxe-mtl required host test: {name}]")
+
+        def _run_host_test(name: str, src_path: Path, build_cmd: list[str]) -> tuple[str, int, str]:
+            label = f"intelxe-mtl required host test: {name}"
             if not src_path.is_file():
-                print(f"FAIL: missing required host test source: {src_path}", file=sys.stderr)
-                failures += 1
-                continue
-            rc = subprocess.run(build_cmd, cwd=str(INTELXE_REPO)).returncode
-            if rc == 0:
-                rc = subprocess.run([str(tmp_dir / name)], cwd=str(INTELXE_REPO)).returncode
-            if rc != 0:
-                print(f"FAIL: {name} (rc={rc})", file=sys.stderr)
-                failures += 1
+                return label, 1, f"missing required host test source: {src_path}"
+            cp = subprocess.run(build_cmd, cwd=str(INTELXE_REPO), capture_output=True, text=True, errors="replace")
+            out = (cp.stdout or "") + (("\n" + cp.stderr) if cp.stderr else "")
+            if cp.returncode != 0:
+                return label, cp.returncode, out.strip()
+            cp2 = subprocess.run([str(tmp_dir / name)], cwd=str(INTELXE_REPO), capture_output=True, text=True, errors="replace")
+            out2 = (cp2.stdout or "") + (("\n" + cp2.stderr) if cp2.stderr else "")
+            return label, cp2.returncode, (out + "\n" + out2).strip()
+
+        if scope in ("all", "xe"):
+            for name, src_path, build_cmd in required_host_tests:
+                tasks.append((
+                    f"intelxe-mtl required host test: {name}",
+                    lambda n=name, s=src_path, c=build_cmd: _run_host_test(n, s, c),
+                ))
+
+        workers = max(1, min(len(tasks), os.cpu_count() or 6))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(fn) for _, fn in tasks]
+            for fut in futs:
+                label, rc, out = fut.result()
+                if rc != 0:
+                    print(f"\nFAIL: [{label}] (rc={rc})", file=sys.stderr)
+                    if out:
+                        print(out, file=sys.stderr)
+                    failures += 1
+                else:
+                    summary = out.splitlines()[-1] if out else "OK"
+                    print(f"PASS: [{label}] — {summary}")
 
     if failures:
         print(f"\nFAILED: {failures} check step(s) failed.", file=sys.stderr)
         return 1
-    print("\nPASS: all cross-repository offline checks and unit tests succeeded.")
+    print(f"\nPASS: all offline checks and unit tests succeeded (scope={scope}).")
     return 0
 
 
@@ -583,33 +621,44 @@ def _compile_native_probe(src: Path, out: Path) -> int:
     return subprocess.run(["clang", *flags, str(src), "-o", str(out)], cwd=str(NATIVE_REPO)).returncode
 
 
+def _cached_native_probe(src: Path, cache_dir: Path) -> tuple[int, Path]:
+    """Compile a native probe only when its source content changes; cache binary in .devtools/bench-bin."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    exe = cache_dir / f"{src.stem}-{digest}"
+    if exe.is_file() and os.access(exe, os.X_OK):
+        return 0, exe
+    tmp_out = cache_dir / f".{src.stem}-{digest}-{os.getpid()}"
+    rc = _compile_native_probe(src, tmp_out)
+    if rc != 0:
+        tmp_out.unlink(missing_ok=True)
+        return rc, exe
+    os.replace(tmp_out, exe)
+    return 0, exe
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
     rc = 0
-    with tempfile.TemporaryDirectory(prefix="hacktion-bench-", dir="/tmp") as tmp:
-        tmp_dir = Path(tmp)
-        if args.target in ("scheduler", "qos", "all"):
-            rc |= subprocess.run(
-                [sys.executable, "-B", "tools/perf-suite/scheduler_qos_bench.py", "--quick", "--json"],
-                cwd=str(NATIVE_REPO),
-            ).returncode
-        if args.target in ("memory", "all"):
-            for name, ext in (("cpu_mem_bw", ".c"), ("gpu_uma_bw", ".m")):
-                exe = tmp_dir / name
-                c_rc = _compile_native_probe(NATIVE_REPO / f"tools/perf-suite/{name}{ext}", exe)
-                rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
-        if args.target in ("pixel", "all"):
-            exe = tmp_dir / "metal_pixel_regression"
-            c_rc = _compile_native_probe(NATIVE_REPO / "tools/perf-suite/metal_pixel_regression.m", exe)
+    cache_dir = ROOT / ".devtools/bench-bin"
+    if args.target in ("scheduler", "qos", "all"):
+        rc |= subprocess.run(
+            [sys.executable, "-B", "tools/perf-suite/scheduler_qos_bench.py", "--quick", "--json"],
+            cwd=str(NATIVE_REPO),
+        ).returncode
+    if args.target in ("memory", "all"):
+        for name, ext in (("cpu_mem_bw", ".c"), ("gpu_uma_bw", ".m")):
+            c_rc, exe = _cached_native_probe(NATIVE_REPO / f"tools/perf-suite/{name}{ext}", cache_dir)
             rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
-        if args.target in ("audio", "all"):
-            exe = tmp_dir / "coreaudio_rt_probe"
-            c_rc = _compile_native_probe(NATIVE_REPO / "tools/perf-suite/coreaudio_rt_probe.m", exe)
-            rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
-        if args.target in ("display", "all"):
-            exe = tmp_dir / "native_window_drag"
-            c_rc = _compile_native_probe(NATIVE_REPO / "tools/frame-pacing/native_window_drag.m", exe)
-            flag = "--quick" if args.gui else "--headless-check"
-            rc |= c_rc or subprocess.run([str(exe), flag], cwd=str(NATIVE_REPO)).returncode
+    if args.target in ("pixel", "all"):
+        c_rc, exe = _cached_native_probe(NATIVE_REPO / "tools/perf-suite/metal_pixel_regression.m", cache_dir)
+        rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
+    if args.target in ("audio", "all"):
+        c_rc, exe = _cached_native_probe(NATIVE_REPO / "tools/perf-suite/coreaudio_rt_probe.m", cache_dir)
+        rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
+    if args.target in ("display", "all"):
+        c_rc, exe = _cached_native_probe(NATIVE_REPO / "tools/frame-pacing/native_window_drag.m", cache_dir)
+        flag = "--quick" if args.gui else "--headless-check"
+        rc |= c_rc or subprocess.run([str(exe), flag], cwd=str(NATIVE_REPO)).returncode
     return 1 if rc else 0
 
 
@@ -621,16 +670,18 @@ def cmd_build(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    alias = {"fb": "IntelXeFB", "xe": "IntelXe", "nmx": "NMX"}
+    only = alias.get(args.only, args.only)
     env = {**os.environ, "FASTBUILD_OUT": str(out_dir), "OUT": str(out_dir)}
     rc = 0
-    if args.only in ("IntelXeFB", "IntelXe", "all"):
+    if only in ("IntelXeFB", "IntelXe", "all"):
         cmd = [str(FASTBUILD), sys.executable, str(INTELXE_REPO / "kernel/IntelXe/build.py"), "--output", str(out_dir)]
-        if args.only != "all":
-            cmd += ["--only", args.only]
+        if only != "all":
+            cmd += ["--only", only]
         rc = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
         if rc != 0:
             return rc
-    if args.only in ("NMX", "all"):
+    if only in ("NMX", "all"):
         cmd = [str(FASTBUILD), "bash", str(INTELXE_REPO / "nullmoth/build/build-intelxe.sh"), "kexts"]
         rc = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
     return rc
@@ -651,7 +702,8 @@ def build_parser() -> argparse.ArgumentParser:
     s_gt.add_argument("--evidence", help="Evaluate external collected evidence JSON bundle")
     s_gt.set_defaults(func=cmd_gate)
 
-    s_ck = sub.add_parser("check", help="Run all offline repo verifiers, doc checks, and host unit tests")
+    s_ck = sub.add_parser("check", help="Run offline repo verifiers, doc checks, and host unit tests in parallel")
+    s_ck.add_argument("--scope", choices=("all", "xe", "native"), default="all", help="Limit check scope for fast iteration")
     s_ck.set_defaults(func=cmd_check)
 
     s_bn = sub.add_parser("bench", help="Run isolated native Mac parity benchmarks (scheduler/memory/pixel/audio/display)")
@@ -665,7 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_bn.set_defaults(func=cmd_bench)
 
     s_bd = sub.add_parser("build", help="Compile IntelXe / IntelXeFB / NMX kexts offline via cached fastbuild")
-    s_bd.add_argument("--only", choices=("IntelXeFB", "IntelXe", "NMX", "all"), default="IntelXeFB")
+    s_bd.add_argument("--only", choices=("IntelXeFB", "IntelXe", "NMX", "fb", "xe", "nmx", "all"), default="IntelXeFB")
     s_bd.add_argument("--output", help="Custom build output directory (defaults to .devtools/build with lock)")
     s_bd.set_defaults(func=cmd_build)
 

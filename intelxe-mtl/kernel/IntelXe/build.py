@@ -22,7 +22,7 @@ The Battlemage GuC firmware is built in from bmg_guc_70.bin (linux-firmware xe/b
 bmg_huc.bin (xe/bmg_huc.bin, HuC 8.2.10, GSC CPD layout), both checked by sha256. They are Intel's redistributable
 binaries under LICENSE.xe and are not in git: run firmware/fetch.sh first (or pass --firmware DIR).
 """
-import argparse,hashlib,os,plistlib,subprocess,sys
+import argparse,concurrent.futures,hashlib,os,plistlib,subprocess,sys
 from pathlib import Path
 HERE=Path(__file__).resolve().parent          # kernel/IntelXe
 REPO=HERE.parent.parent
@@ -41,6 +41,9 @@ HUC_SHA='747452aa8c4ed7760c68a80f3d913eafde9304d6f4db481e3f2aebb0a818bf15'  # Hu
 MTL_TESTER_MATCH='0x7d558086'
 G31_TESTER_MATCH='0xe2208086 0xe2218086 0xe2228086 0xe2238086'
 def run(cmd): subprocess.run([str(x) for x in cmd],check=True,cwd=HERE)
+def write_if_changed(path:Path,text:str):
+ if path.is_file() and path.read_text()==text: return
+ path.write_text(text)
 def main():
  p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter,allow_abbrev=False)
  p.add_argument('--release',action='store_true',help='no effect: both kexts are -O2 unless --debug')
@@ -76,18 +79,24 @@ def main():
    if not src.is_file(): sys.exit(f'{src} is missing: run firmware/fetch.sh first')
    fw=src.read_bytes()
    if hashlib.sha256(fw).hexdigest()!=sha: sys.exit(f'{src}: unexpected sha256')
-   linkage='extern' if fwname==mtl else 'static'
-   (objdir/inc).write_text(f'{linkage} const uint8_t {name}[] __attribute__((aligned(16))) = {{\n'+
-    '\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+f'\n}};\nstatic const uint32_t {name}Size = {len(fw)};\n'+
-    f'static const char {name}Name[] = "{fwname}";\n')   # IntelXe::start: the platform descriptor must name this file
+   inc_path=objdir/inc
+   stamp_path=objdir/(inc+'.sha256')
+   stamp=f'{sha}:{fwname}:{name}\n'
+   if not (inc_path.is_file() and stamp_path.is_file() and stamp_path.read_text()==stamp):
+    linkage='extern' if fwname==mtl else 'static'
+    inc_path.write_text(f'{linkage} const uint8_t {name}[] __attribute__((aligned(16))) = {{\n'+
+     '\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+f'\n}};\nstatic const uint32_t {name}Size = {len(fw)};\n'+
+     f'static const char {name}Name[] = "{fwname}";\n')   # IntelXe::start: the platform descriptor must name this file
+    stamp_path.write_text(stamp)
   # XeProbe: whatever other GuC images are in the firmware directory. firmware/probe-guc.sha256 pins one per family
   # (firmware/fetch.sh --probe fetches them); another linux-firmware release's image is built in too, and said so:
   # stage 3 prints the version it loads, and debug.xeprobe.info lists every image built in.
   probe=[]
+  probe_sig=[]
   for stem in ('tgl','adlp','dg1','dg2','mtl','lnl','ptl'):
    f=a.firmware.resolve()/f'{stem}_guc_70.bin'
    if f.exists():
-    fw=f.read_bytes();probe.append((stem,fw));h=hashlib.sha256(fw).hexdigest();pin=pins.get(f.name)
+    fw=f.read_bytes();h=hashlib.sha256(fw).hexdigest();probe.append((stem,fw));probe_sig.append(f'{stem}:{h}');pin=pins.get(f.name)
     how=f'the pinned GuC {pin[1]}' if pin and pin[0]==h else f'NOT the pinned image (sha256 {h})' if pin else f'sha256 {h}'
     print(f'XeProbe GuC image {f.name}: {len(fw)} bytes, {how}')
   missing=[s for s in ('tgl','adlp','dg1','dg2','mtl','lnl','ptl') if s not in dict(probe)]
@@ -95,30 +104,39 @@ def main():
   if missing and a.release and not a.no_probe_guc:
    sys.exit(f'--release: XeProbe GuC image(s) missing for {", ".join(missing)}: run firmware/fetch.sh --probe (into the --firmware directory), or pass --no-probe-guc')
   probe_stems=' '.join(s for s,_ in probe)
-  inc='struct XpFw { const char *name; const uint8_t *data; uint32_t size; };\n'
-  for stem,fw in probe:
-   if stem=='mtl':
-    inc+='extern const uint8_t kMtlGucFw[];\n#define kXpFw_mtl kMtlGucFw\n'
-    continue
-   inc+=f'static const uint8_t kXpFw_{stem}[] __attribute__((aligned(16))) = {{\n'+'\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+'\n};\n'
-  inc+='static const XpFw kXpFw[] = {'+''.join(f'{{"{s}", kXpFw_{s}, {len(fw)}}},' for s,fw in probe)+'{nullptr, nullptr, 0}};\n'
-  inc+=f'static const uint32_t kXpFwCount = {len(probe)};\n'
-  (objdir/'xe_probe_fw.inc').write_text(inc)
+  probe_inc=objdir/'xe_probe_fw.inc'
+  probe_stamp=objdir/'xe_probe_fw.inc.sha256'
+  probe_stamp_val='\n'.join(probe_sig)+'\n'
+  if not (probe_inc.is_file() and probe_stamp.is_file() and probe_stamp.read_text()==probe_stamp_val):
+   inc='struct XpFw { const char *name; const uint8_t *data; uint32_t size; };\n'
+   for stem,fw in probe:
+    if stem=='mtl':
+     inc+='extern const uint8_t kMtlGucFw[];\n#define kXpFw_mtl kMtlGucFw\n'
+     continue
+    inc+=f'static const uint8_t kXpFw_{stem}[] __attribute__((aligned(16))) = {{\n'+'\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+'\n};\n'
+   inc+='static const XpFw kXpFw[] = {'+''.join(f'{{"{s}", kXpFw_{s}, {len(fw)}}},' for s,fw in probe)+'{nullptr, nullptr, 0}};\n'
+   inc+=f'static const uint32_t kXpFwCount = {len(probe)};\n'
+   probe_inc.write_text(inc)
+   probe_stamp.write_text(probe_stamp_val)
  base.append('-I'+str(objdir))
  def kext(name,ident,srcs,libs,personality,extra={},ioclass=None,opt=[],more={}):
   # kmod_info: what Xcode generates for a kext (KMOD_EXPLICIT_DECL plus the C++ runtime hooks libkmod.a calls).
   bundle=out/f'{name}.kext/Contents';(bundle/'MacOS').mkdir(parents=True,exist_ok=True)
   info_c=objdir/f'{name}_kmod_info.c'
-  info_c.write_text('#include <mach/kmod.h>\n'
+  write_if_changed(info_c,'#include <mach/kmod.h>\n'
    'extern kern_return_t _start(kmod_info_t *, void *);\nextern kern_return_t _stop(kmod_info_t *, void *);\n'
    f'extern kern_return_t {name}_start(kmod_info_t *, void *);\nextern kern_return_t {name}_stop(kmod_info_t *, void *);\n'
    f'__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL({ident}, "{VER}", _start, _stop)\n'
    f'__private_extern__ kmod_start_func_t *_realmain = {name}_start;\n__private_extern__ kmod_stop_func_t *_antimain = {name}_stop;\n'
    '__private_extern__ int _kext_apple_cc = __APPLE_CC__;\n')
+  jobs=[]
   objects=[]
   for src in srcs:
-   objects.append(objdir/(Path(src).stem+'.o'));run(base+opt+['-c',HERE/src,'-o',objects[-1]])
-  objects.append(objdir/f'{name}_kmod_info.o');run(cflags+opt+['-c',info_c,'-o',objects[-1]])
+   obj=objdir/(Path(src).stem+'.o');objects.append(obj);jobs.append(base+opt+['-c',HERE/src,'-o',obj])
+  info_obj=objdir/f'{name}_kmod_info.o';objects.append(info_obj);jobs.append(cflags+opt+['-c',info_c,'-o',info_obj])
+  max_workers=max(1,min(len(jobs),int(os.environ.get('BUILD_JOBS') or (os.cpu_count() or 4))))
+  with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+   for fut in [pool.submit(run,j) for j in jobs]: fut.result()
   exe=bundle/f'MacOS/{name}'
   run(['xcrun','ld','-arch','x86_64','-kext','-undefined','dynamic_lookup','-no_fixup_chains','-macos_version_min','10.6','-o',exe,*objects,sdk/'Library/x86_64/libkmod.a'])
   run(['xcrun','strip','-S',exe])
