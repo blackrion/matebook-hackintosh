@@ -19,14 +19,23 @@ static void nvmtl_sub_done(uint64_t s);
    waiter that asked about the old queue just after it was destroyed would mark the device lost again. */
 static _Atomic unsigned g_loss_gen;
 static _Atomic int g_recovering, g_fence_waiters;
+static int g_mtl_wait;
+// One graphics queue (no copy/compute companion), at most 16 replacements.
+// Keep exact epochs: replacing a lost device alone does not prove DMA stop.
+static _Atomic unsigned g_mtl_stopped;
+/* Recovery may start between the first check and registration. Never wait for
+   the swap while counted. A NULL generation preserves untracked sparse waits. */
+static int nvmtl_wait_try_enter(const unsigned *gen)
+{
+    if ((gen && *gen != atomic_load(&g_loss_gen)) || atomic_load(&g_recovering)) return 0;
+    atomic_fetch_add(&g_fence_waiters, 1);
+    if (!atomic_load(&g_recovering) && (!gen || *gen == atomic_load(&g_loss_gen))) return 1;
+    atomic_fetch_sub(&g_fence_waiters, 1);
+    return 0;
+}
 static void nvmtl_wait_enter(void)
 {
-    for (;;) {
-        while (atomic_load(&g_recovering)) usleep(200);
-        atomic_fetch_add(&g_fence_waiters, 1);
-        if (!atomic_load(&g_recovering)) return;
-        atomic_fetch_sub(&g_fence_waiters, 1);
-    }
+    while (!nvmtl_wait_try_enter(NULL)) usleep(200);
 }
 static void nvmtl_wait_leave(void) { atomic_fetch_sub(&g_fence_waiters, 1); }
 
@@ -134,6 +143,9 @@ static int nvmtl_vk_recover(unsigned gen, int injected, const char *where, VkRes
     }
     const uint64_t d1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (r == VK_SUCCESS && (info.queues_replaced || info.was_lost)) {
+        if (g_mtl_wait && gen < 16 && !injected && !info.error && !info.failed_step &&
+            info.queues_banned == 1 && info.queues_replaced == 1)
+            atomic_fetch_or(&g_mtl_stopped, 1u << gen);
         g_recoveries++; g_recover_window_n++;
         atomic_fetch_add(&g_loss_gen, 1);
         ok = 2;
@@ -155,18 +167,39 @@ out:
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     return ok;
 }
+// A non-ETIME syncobj ioctl error can surface as VK_ERROR_UNKNOWN. Query
+// under the waiter guard so a concurrent swap cannot invalidate the queue IDs.
+static int nvmtl_mtl_loss_confirmed(unsigned gen)
+{
+    if (!panv_recover || !nvmtl_wait_try_enter(&gen)) return 0;
+    int confirmed = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        struct nvmtl_anv_recover_info info = { .size = sizeof info };
+        VkResult r = panv_recover(g_dev, NVMTL_ANV_RECOVER_QUERY, &info);
+        // ANV counts a failed property lookup as banned and also sets error.
+        if (r == VK_SUCCESS && !info.error && !info.failed_step) {
+            confirmed = info.was_lost || info.queues_banned;
+            break;
+        }
+    }
+    nvmtl_wait_leave();
+    return confirmed;
+}
 /* What a lost submission reports: -3 its wait saw the loss and recovered the device (Metal: GPU hang error), -4 it was
    in flight when another submission's loss was recovered (innocent victim), -5 its fence gave up while the device
-   reports neither a loss nor a ban (Metal: GPU timeout error; the job may still run), -2 the backend is down. A lost
-   submission is over for the GPU (banned: dropped by the kernel; faked: waited for), so its number is marked done and
-   the descriptor and buffer reuse watermark moves on; a timed-out one is not. Resources stay quarantined by the caller. */
+   reports neither a loss nor a ban (Metal: GPU timeout error; the job may still run), -2 the backend is down. MTL keeps
+   unconfirmed submissions out of the descriptor and buffer reuse watermark. Resources stay quarantined by the caller. */
 static int nvmtl_vk_lost(uint64_t subseq, unsigned gen, int injected, const char *where, VkResult why)
 {
-    const int timed_out = why == VK_TIMEOUT;
+    const int timed_out = why == VK_TIMEOUT || (g_mtl_wait && why == VK_ERROR_UNKNOWN);
+    if (g_mtl_wait && timed_out && gen == atomic_load(&g_loss_gen) &&
+        (!nvmtl_recover_on() || !nvmtl_mtl_loss_confirmed(gen)) && gen == atomic_load(&g_loss_gen)) return -5;
     const int rec = atomic_load(&g_loss_gen) != gen ? (g_state == 1 ? 1 : 0) : nvmtl_vk_recover(gen, injected, where, why);
     if (!rec) return -2;
     if (timed_out && rec == 1 && atomic_load(&g_loss_gen) == gen) return -5;
-    nvmtl_sub_done(subseq);
+    // On MTL a different queue may still be replaying. Only a successful
+    // hardware wait (including the test injection after success) proves completion.
+    if (!g_mtl_wait || injected) nvmtl_sub_done(subseq);
     if (rec == 2) { atomic_fetch_add(&g_lost_hang, 1); return -3; }
     const unsigned long long n = atomic_fetch_add(&g_lost_victim, 1) + 1;
     if (n <= 8 || !(n & (n - 1))) nvlog("vk: a command buffer in flight across a GPU recovery ends with an error (%s -> %d; %llu so far)", where, why, n);

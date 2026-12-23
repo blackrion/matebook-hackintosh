@@ -4925,11 +4925,15 @@ static bool publishQueueStop(XeQueue *q, bool stopped) {
 	const bool saved = gConsumerFailure[q->slot].publishStopped(stopped, q->gen, q->lastHwDone,
 		[q](uint32_t gen) { return failureLive(q->slot, gen); });
 	__atomic_store_n(&gPinnedFailure[q->slot], saved ? 0ull : (uint64_t(q->gen) << 32) | q->lastHwDone, __ATOMIC_RELEASE);
+	if (!gXePlat->isDgfx) wakeAll(); // includes pinned failures, teardown and delayed stop confirmation
 	return saved;
 }
 static void queueBan(XeQueue *q) {
 	if (q->banned) return;
 	const bool stopped = q->confirmedOff || (gGucState[gtIdx(q->eng->gt)][q->gucId] & kSchedOff);
+	// A wedge is not proof of DMA stop. Keep the hardware prefix intact
+	// until teardown confirms it, instead of installing a synthetic success.
+	if (!gXePlat->isDgfx && !q->kernel && gWedged && !stopped) q->dependencyFailed = true;
 	if (!publishQueueStop(q, stopped)) return;
 	cancelPrivateBcs(q);
 	q->banned = true;
@@ -4945,6 +4949,7 @@ static void queueBan(XeQueue *q) {
 	gSlotBanGen[q->slot] = q->gen;
 	seqnoSet(q->slot, q->seqno);
 	gStats.bans++;
+	if (!gXePlat->isDgfx && q->kernel) wakeAll(); // private BCS cancellation
 }
 
 // A kernel job without in-fences (golden contexts, VRAM clears, whose commands go in the ring: inl): waits for ring
@@ -6101,7 +6106,9 @@ static void xeGtReset(const char *why) {
 			g2hLog("GT reset: queue guc_id %u of %s (pid %d, class %u) %s seqno %u: banned\n", q->gucId, q->name, q->pid, q->cls,
 				q->tdr == 2 ? "being taken off at" : slotWord(q->slot, 1) == done + 1 ? "was running" : "reset 3 times at",
 				done + 1);
-			queueBan(q);
+			// Only discarded contexts have stopped here. Replay keeps its real fence.
+			if (!gXePlat->isDgfx && !err) q->confirmedOff = true;
+			if (gXePlat->isDgfx || !err) queueBan(q); // otherwise the wedge pass handles it
 			nBan++;
 		}
 		gTdrWait[0][q->gucId] = 0;
@@ -12351,6 +12358,7 @@ static void syncSpin(XeClientState *c, const uint32_t *h, const uint64_t *pt, ui
 	wlAdd(&gWl.spinNs, nowNs() - t0);
 }
 
+#include "xe_wait_outcome.hpp"
 static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint32_t count, uint32_t flags,
 	int64_t timeout, uint32_t *first) {
 	if (count == 0 || count > 64) return EINVAL;
@@ -12376,12 +12384,15 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 	const bool sampleFence = !gXePlat->isDgfx && !avail && count == 1;
 	XeCompletion::Row sample = {};
 	if (sampleFence) sample.v[XeCompletion::Wait] = mach_absolute_time();
+	bool failed = false;
 	auto met = [&] {
-		uint32_t ok = 0;
+		failed = false;
+		XeWait::Set set;
 		for (uint32_t i = 0; i < count; i++) {
 			auto *so = static_cast<XeSyncobj *>(c->syncs.get(h[i]));   // looked up again: the lock was dropped
 			if (!so) return gone = true;
 			bool sig;
+			XeWait::WaitOutcome outcome;
 			{
 				SyncGuard g(so);
 				// Take the fence under the same guard as the successful predicate.
@@ -12394,6 +12405,8 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 				// every entry of a binary (one, or a sync file's several); above 0: the timeline (xeSyncWaitEntryDone)
 				sig = pt[i] ? xeSyncWaitEntryDone(pt[i], so->n != 0, false, avail ? syncLastSubmitted(so) : 0, syncValue(so), avail)
 				            : xeSyncWaitEntryDone(0, so->n != 0, so->n && !avail && syncBinSignaled(so), 0, 0, avail);
+				outcome = XeWait::classify(sig, gXePlat->isDgfx, avail, gWedged, so->f,
+					pt[i] || sig || avail || gXePlat->isDgfx ? so->n : syncBinSpan(so), pt[i], bcsFailed);
 				if (sampleFence) {
 					using namespace XeCompletion;
 					sample.v[Observed] = 0;
@@ -12406,16 +12419,15 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 					}
 				}
 			}
-			if (sig) {
-				if (!all) {
-					*first = i;
-					return true;
-				}
-				ok++;
+			if (set.add(outcome, all)) {
+				if (!all) *first = i; // ANY prefers a genuine success, even after a failure
+				else failed = true;
+				return true;
 			}
 		}
 		*first = 0;
-		return all && ok == count;
+		failed = set.failed;
+		return failed || (all && set.completed == count);
 	};
 	// dispatchlat: poll only a wait that would sleep (a timeline already past its point by a CPU signal may have its
 	// next fence unsignaled)
@@ -12439,7 +12451,7 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 		XeCompletion::trace.complete(sample);
 	}
 	if (syncStart) XeSegments::syncCall.elapsed(syncStart, nowNs());
-	return gone ? ENOENT : err;
+	return gone ? ENOENT : failed ? EIO : err;
 }
 
 static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf);

@@ -49,7 +49,7 @@ const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem, noncoherent; uint32_t mtype1; /* memory type index + 1 of mem; 0 = not recorded */ size_t vksize; /* the VkBuffer's size when larger than size (a parked buffer reused smaller); 0 = size */
                  size_t backing_size; void *addr_of; uint64_t addr; /* perf1: device address of VkBuffer addr_of (nvmtl_vk_buffer_address; every creation path zeroes the struct) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
-typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token; int shared_surface; uint32_t shared_sid;
+typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token, upload_hold; int shared_surface; uint32_t shared_sid;
     void *img_pool; size_t img_poff, img_plen;
 } nvk_image;
 #define NVMTL_NVAR 16
@@ -558,7 +558,7 @@ void nvmtl_vk_image_destroy(nvk_image *i);
 int nvmtl_vk_defer_image_free(nvk_image *img, nvk_buffer *buf);   /* svfix2: free after the submissions made so far; 0 = not deferred */
 // Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory
 // is read back, migrated or freed. A no-op when none is pending, which is always the case with the flag off.
-void nvmtl_vk_image_upload_barrier(nvk_image *img);
+int nvmtl_vk_image_upload_barrier(nvk_image *img); // nonzero: upload still owns the allocation
 void nvmtl_vk_queue_destroy(nvk_queue *q);
 size_t nvmtl_vk_allocated_bytes(void);
 uint64_t nvmtl_vk_buffer_address(nvk_buffer *b);

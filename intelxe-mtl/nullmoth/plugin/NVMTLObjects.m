@@ -2744,7 +2744,7 @@ int nvmtl_y422_blit_refused(id tex, const char *what) {
 static void nvmtl_sync_texture_backing(NVMTLTexture *t, int invalidate) {
     NVMTLBuffer *buf = t->_backBuf ?: (t->_parent ? t->_parent->_backBuf : nil);
     if (!buf || !buf->_b.noncoherent) return;
-    if (invalidate) nvmtl_vk_image_upload_barrier([t nvi]);
+    if (invalidate && nvmtl_vk_image_upload_barrier([t nvi])) return;
     nvmtl_vk_sync_mapping(&buf->_b, invalidate);
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {

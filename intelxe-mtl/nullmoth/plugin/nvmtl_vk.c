@@ -981,6 +981,7 @@ static int nvmtl_vk_initialize(void)
     nvlog("vk: pdev %u physical device(s) through this ICD (VkResult %d)", n, (int)er);
     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
     VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(g_pdev, &pp);
+    g_mtl_wait = pp.vendorID == 0x8086 && pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
     g_integrated = nvmtl_unified(pp.deviceType);
     g_lim = pp.limits;
@@ -1620,14 +1621,12 @@ static _Atomic uint64_t g_sub_wm;                  // done up to here
 static uint64_t g_sub_done[NVMTL_SUBRING];         // a done number, at its slot, until the watermark passes it
 static pthread_mutex_t g_sub_lock = PTHREAD_MUTEX_INITIALIZER;
 static void nvmtl_bindless_drain(void);
+#include "nvmtl_quarantine.h"
 static void nvmtl_sub_done(uint64_t s)
 {
     if (!s) return;
     pthread_mutex_lock(&g_sub_lock);
-    g_sub_done[s % NVMTL_SUBRING] = s;
-    uint64_t wm = atomic_load(&g_sub_wm);
-    while (g_sub_done[(wm + 1) % NVMTL_SUBRING] == wm + 1) wm++;
-    atomic_store(&g_sub_wm, wm);
+    nvmtl_mark_locked(s);
     pthread_mutex_unlock(&g_sub_lock);
     nvmtl_bindless_drain();   // svfix2: heap slots whose readers have all finished
 }
@@ -4601,12 +4600,16 @@ static void nvmtl_vk_bindless_drop_now(uint32_t slot);
    state, which stays valid while the image's memory is bound. */
 typedef struct { nvk_image img; nvk_buffer buf; uint64_t seq, t; } nvmtl_img_defer;
 static nvmtl_img_defer *g_idef; static uint32_t g_idef_n, g_idef_cap; static uint64_t g_idef_total;
+static void nvmtl_quarantine_image(nvk_image *img, nvk_buffer *buf);
 int nvmtl_vk_defer_image_free(nvk_image *img, nvk_buffer *buf)
 {
     if (!img || !img->img) return 0;
     const uint64_t seq = __atomic_load_n(&g_sub_seq, __ATOMIC_ACQUIRE);
     if (seq <= atomic_load(&g_sub_wm)) return 0;
-    nvmtl_vk_image_upload_barrier(img);   // keyed by the image's address: settled before the struct moves
+    if (nvmtl_vk_image_upload_barrier(img)) {
+        nvmtl_quarantine_image(img, buf);
+        return 1;
+    }
     // Keep the view alive with its image until the submission watermark passes.
     int queued = 0;
     pthread_mutex_lock(&g_hdef_lock);
@@ -4652,6 +4655,7 @@ static __thread int t_grace_reaping;   /* the reap's own destroys go straight th
 static _Atomic int64_t g_cb_live;      /* command buffers between nvmtl_vk_cmd_begin and nvmtl_cmd_retire */
 static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
 static void nvmtl_vk_image_destroy_now(nvk_image *i);
+#include "nvmtl_upload_hold.h"
 static int nvmtl_buffer_grace_on(void)
 {
     static int on = -1;
@@ -9911,6 +9915,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
         if (isync) nvmtl_isync_attach(c, fence);
         if (c->sync_failed) {
             pthread_mutex_unlock(&nvmtl_submit_mutex);
+            nvmtl_hold_until(c->subseq, f->gen, fence, NULL, NULL);
             return -2; // quarantine without advancing the watermark
         }
     }
@@ -9939,6 +9944,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     return 0;
 }
 void nvmtl_vk_asyncup_reap(void);
+#include "nvmtl_mtl_wait.h"
 int nvmtl_vk_submit_finish(nvmtl_inflight *f)
 {
     nvk_cmdbuf *const c = f->c; const VkFence fence = f->fence; uint64_t *const pt = f->pt;
@@ -9947,6 +9953,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     const uint64_t st_wait = st_ring ? st_now() : 0;
     VkResult wr; long waited_ms = 0, said_ms = 0;
+    // Legacy discrete GPU path only. MTL uses a cumulative deadline below.
     // A fence that is late is a GPU that is busy, not a GPU that is gone. Giving up at the budget used to disable the
     // backend for the rest of the process; in WindowServer every later command buffer was then refused and CoreDisplay
     // aborted the session, which is what three Macs on macOS 26 reported as a crash. The wait now runs on past the
@@ -9962,12 +9969,17 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     { static long spin_us = -1;
       if (spin_us < 0) { const char *e = getenv("NVMTL_FENCE_SPIN_US"); spin_us = e && *e ? atol(e) : 0; if (spin_us < 0) spin_us = 0;
                          if (spin_us) nvlog("vk: fence wait polls for %ld us before sleeping (NVMTL_FENCE_SPIN_US)", spin_us); }
-      if (spin_us) {
+      if (g_mtl_wait) {
+          const char *name = getprogname();
+          wr = nvmtl_mtl_wait(fence, f->gen, w0, budget_ms, spin_us, name && !strcmp(name, "WindowServer"));
+          if (st_ring) st_return = st_now();
+          waited_ms = (long)((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0) / 1000000ull);
+      } else if (spin_us) {
           const uint64_t end = w0 + (uint64_t)spin_us * 1000ull;
           do { if (pvkWaitForFences(g_dev, 1, &fence, VK_TRUE, 0) != VK_TIMEOUT) break; __builtin_ia32_pause(); }
           while (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) < end);
       } }
-    for (;;) {
+    while (!g_mtl_wait) {
         const long slice_ms = budget_ms < 250 ? 500 : budget_ms * 2;
         nvmtl_wait_enter();
         FT_POINT(FT_WAIT_IN);
@@ -10006,11 +10018,17 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     }
     int injected = 0;
     if (wr == VK_SUCCESS && g_state == 1 && nvmtl_fake_fire(&g_fake_wait)) { wr = VK_ERROR_DEVICE_LOST; injected = 1; }
-    // a wait that succeeded after the queue it went to was replaced: its fence may have been signalled by the ban
-    if (wr == VK_SUCCESS && g_state == 1 && f->gen != atomic_load(&g_loss_gen))
+    // Preserve the exact fence on every uncertain return. Revisit it only
+    // after recovery, outside the submit mutex and waiter registration.
+    if ((g_mtl_wait || wr == VK_SUCCESS) && g_state == 1 && f->gen != atomic_load(&g_loss_gen)) {
+        if (g_mtl_wait) nvmtl_hold_until(c->subseq, f->gen, fence, NULL, NULL);
         return nvmtl_vk_lost(c->subseq, f->gen, 0, "a fence wait across a GPU recovery", VK_ERROR_DEVICE_LOST);
+    }
     if (wr != VK_SUCCESS || g_state != 1) {
-        if (g_state == 1 && (wr == VK_ERROR_DEVICE_LOST || wr == VK_TIMEOUT)) {
+        if (g_mtl_wait && !injected) nvmtl_hold_until(c->subseq, f->gen, fence, NULL, NULL);
+        // Mesa vk_drm_syncobj_wait_many maps non-ETIME ioctl failures (including
+        // EIO) to UNKNOWN. Check the actual queue before disabling the backend.
+        if (g_state == 1 && (wr == VK_ERROR_DEVICE_LOST || wr == VK_TIMEOUT || (g_mtl_wait && wr == VK_ERROR_UNKNOWN))) {
             const int r = nvmtl_vk_lost(c->subseq, f->gen, injected, "fence wait", wr);
             if (r != -2) return r;
         }
@@ -10020,6 +10038,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         return -2;
     }
     nvmtl_sub_done(c->subseq);
+    nvmtl_hold_reap();
     // Uploads left in flight (surface uploads through imported pages) were finished only by the next such upload or a
     // later use of their image; one that nothing touched again held the submission watermark back for good, and with it
     // every freed buffer waiting on it (Minecraft on Apple GL: 5 uploads at start, then 130 MB/s held, 5 Nov). Each
@@ -10177,7 +10196,8 @@ void nvmtl_vk_image_destroy(nvk_image *i)
     if (!i) return;
     if (g_state != 1) {
         nvmtl_asyncup_detach(i);
-        if (i->img_pool) img_pool_release(i->img_pool,i->img_poff,i->img_plen);
+        // A disabled backend cannot prove idle for a pending upload.
+        if (i->img_pool && !i->upload_hold) img_pool_release(i->img_pool,i->img_poff,i->img_plen);
         memset(i, 0, sizeof *i);
         return;
     }
@@ -10186,7 +10206,7 @@ void nvmtl_vk_image_destroy(nvk_image *i)
        sparse heap's memory may be freed right after, which must not stay mapped behind a deferred destroy */
     if (i->vkflags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) { nvmtl_vk_image_destroy_now(i); return; }
     if (nvmtl_image_grace_on() && !t_grace_reaping) {
-        nvmtl_vk_image_upload_barrier(i);   // keyed by the image's address: settled before the struct moves
+        if (nvmtl_vk_image_upload_barrier(i)) { nvmtl_quarantine_image(i, NULL); return; }
         void *view = i->view; i->view = NULL;
         if (nvmtl_grace_defer(NULL, i)) { if (view) pvkDestroyImageView(g_dev, (VkImageView)view, NULL); return; }
         i->view = view;
@@ -10196,7 +10216,7 @@ void nvmtl_vk_image_destroy(nvk_image *i)
 static void nvmtl_vk_image_destroy_now(nvk_image *i)
 {
     if (!i->img) return;
-    nvmtl_vk_image_upload_barrier(i);   // an async upload must finish before we free this image's memory (#96)
+    if (nvmtl_vk_image_upload_barrier(i)) { nvmtl_quarantine_image(i, NULL); return; }
     atomic_fetch_add(&g_img_gone, 1);
     if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
@@ -10213,7 +10233,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
     if (g_integrated) return 1;
     if (g_state != 1 || !i || !i->img || i->placed || i->img_pool || !i->usage || i->vfl || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
         || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
-    nvmtl_vk_image_upload_barrier(i);   // migrating the image recreates its memory: drain a pending upload first
+    if (nvmtl_vk_image_upload_barrier(i)) return -1;
     if (!to_sysmem == !i->sysmem) return 1;
     const uint32_t t = i->mtl_type;
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (VkImageCreateFlags)i->vkflags,
@@ -10614,6 +10634,7 @@ static int nvmtl_copy_into_multisample(const char *who, const nvk_image *img)
 int nvmtl_vk_image_write_host_buf(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes)
 {
     if (nvmtl_copy_into_multisample("image_write_host_buf", img)) return -1;
+    if (nvmtl_vk_image_upload_barrier(img)) return -2;
     const size_t bpp = img->bpp ? img->bpp : 4;
     // bufferRowLength counts texels, so the row pitch has to be a whole number of them
     if (!nvmtl_host_rows_fit(img, hb, off, row_bytes)) return -1;
@@ -10635,7 +10656,11 @@ int nvmtl_vk_image_write_host_buf(nvk_queue *q, nvk_image *img, nvk_buffer *hb, 
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
     pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    return nvmtl_vk_submit_wait_at(&c, "surface upload (imported pages)");
+    nvmtl_inflight f = {0};
+    int rc = nvmtl_vk_submit_begin_at(&c, &f, "surface upload (imported pages)");
+    if (!rc) rc = nvmtl_vk_submit_finish(&f);
+    if (rc && f.phase == NVMTL_IN_FLIGHT) img->upload_hold = c.subseq;
+    return rc;
 }
 int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes)
 {
@@ -10647,7 +10672,8 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
     nvk_buffer hb;
     if (nvmtl_vk_buffer_import_host(base, bytes, &hb)) return -1;
     const int rc = nvmtl_vk_image_write_host_buf(q, img, &hb, 0, row_bytes);
-    nvmtl_vk_buffer_destroy(&hb);
+    if (rc && img->upload_hold > atomic_load(&g_sub_wm)) nvmtl_upload_move(img->upload_hold, NULL, &hb);
+    else nvmtl_vk_buffer_destroy(&hb);
     return rc;
 }
 static void nvmtl_stage_writer(nvk_cmdbuf *c, const nvk_image *img)
@@ -10659,6 +10685,7 @@ static void nvmtl_stage_writer(nvk_cmdbuf *c, const nvk_image *img)
 int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes)
 {
     if (nvmtl_copy_into_multisample("image_write", img)) return -1;
+    if (nvmtl_vk_image_upload_barrier(img)) return -2;
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_write: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
@@ -10691,6 +10718,7 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
     if (rc && f.phase == NVMTL_IN_FLIGHT) {
         // GPU work is in flight with unknown completion: detach the TLS upstage so the
         // next upload allocates fresh storage and never overwrites or destroys live GPU data.
+        img->upload_hold = c->subseq;
         pthread_setspecific(g_upstage_key, NULL);
         return rc;
     }
@@ -10712,7 +10740,7 @@ int nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffe
 
 int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes)
 {
-    nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
+    if (nvmtl_vk_image_upload_barrier(img)) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_read: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
@@ -10761,7 +10789,7 @@ int nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_
 int nvmtl_vk_cmd_image_flush_scanout(nvk_cmdbuf *c, nvk_image *img)
 {
     if (!c || !c->cb || c->in_rp || !img || !img->img) return -1;
-    nvmtl_vk_image_upload_barrier(img);
+    if (nvmtl_vk_image_upload_barrier(img)) return -1;
     VkImageMemoryBarrier flush = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
         VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT,
         (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
@@ -10784,7 +10812,7 @@ int nvmtl_vk_image_flush_scanout(nvk_queue *q, nvk_image *img)
 }
 int nvmtl_vk_image_read_host_scan(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, nvk_buffer *scan, size_t scan_row)
 {
-    nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
+    if (nvmtl_vk_image_upload_barrier(img)) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
     if (hb && !nvmtl_host_rows_fit(img, hb, off, row_bytes)) return -1;
     if (scan && (bpp != 4 || !scan->buf || (scan_row & 3) || scan_row < (size_t)img->w * 4 || scan->size < scan_row * img->h)) scan = NULL;
@@ -10826,7 +10854,7 @@ static int nvmtl_record_copyout(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, s
                                 nvk_buffer *scan, size_t scan_row, bool ordered_snapshot)
 {
     if (!c || !c->cb || c->in_rp || !img || !img->img || (hb && !hb->buf)) return -1;
-    if (!ordered_snapshot) nvmtl_vk_image_upload_barrier(img);
+    if (!ordered_snapshot && nvmtl_vk_image_upload_barrier(img)) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
     if (hb && !nvmtl_host_rows_fit(img, hb, off, row_bytes)) return -1;
     if (scan && (bpp != 4 || !scan->buf || (scan_row & 3) || scan_row < (size_t)img->w * 4 || scan->size < scan_row * img->h)) scan = NULL;
@@ -11014,6 +11042,7 @@ static uint64_t nvmtl_asyncup_take(nvk_image *img)
     pthread_mutex_lock(&g_asyncup_mutex);
     nvmtl_up_state s = { img->up_token };
     const uint64_t token = nvmtl_up_before_consume(&s);
+    if (token) img->upload_hold = ((nvmtl_asyncup *)(uintptr_t)token)->cb.subseq;
     img->up_token = 0;
     pthread_mutex_unlock(&g_asyncup_mutex);
     return token;
@@ -11037,9 +11066,16 @@ static void nvmtl_asyncup_publish(nvmtl_asyncup *au)
 }
 // Finish (fence-wait) and free a handle taken from an image. Called OUTSIDE the lock so one image's wait
 // never blocks uploads to another; a no-op on 0 (which is every call on the synchronous path).
-static void nvmtl_asyncup_finish(uint64_t token)
+static void nvmtl_asyncup_release(void *ctx)
 {
-    if (!token) return;
+    nvmtl_asyncup *au = ctx;
+    nvmtl_vk_buffer_destroy(&au->stage);
+    if (au->rel) au->rel(au->relctx);
+    free(au);
+}
+static int nvmtl_asyncup_finish(uint64_t token)
+{
+    if (!token) return 0;
     nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
     if (au->listed) {
         pthread_mutex_lock(&g_aulist_mutex);
@@ -11048,10 +11084,10 @@ static void nvmtl_asyncup_finish(uint64_t token)
         atomic_store(&g_au_pending, g_aulist != NULL);
         pthread_mutex_unlock(&g_aulist_mutex);
     }
-    if (nvmtl_vk_submit_finish(&au->infl) != 0) return;   /* not landed (device lost): the pages' import stays busy */
-    nvmtl_vk_buffer_destroy(&au->stage);
-    if (au->rel) au->rel(au->relctx);
-    free(au);
+    const int rc = nvmtl_vk_submit_finish(&au->infl);
+    if (rc) nvmtl_hold_until(au->cb.subseq, 0, VK_NULL_HANDLE, nvmtl_asyncup_release, au);
+    else nvmtl_asyncup_release(au);
+    return rc;
 }
 // Unlink an image's pending async upload on device loss so background reaping never dereferences a freed nvk_image.
 // Lock order matches publish/reap: g_aulist_mutex -> g_asyncup_mutex. Vulkan resources stay retained on a lost backend.
@@ -11063,7 +11099,7 @@ static void nvmtl_asyncup_detach(nvk_image *img)
     const uint64_t token = img->up_token;
     img->up_token = 0;
     nvmtl_asyncup *au = token ? (nvmtl_asyncup *)(uintptr_t)token : NULL;
-    if (au) au->img = NULL;
+    if (au) { img->upload_hold = au->cb.subseq; au->img = NULL; }
     pthread_mutex_unlock(&g_asyncup_mutex);
     if (au && au->listed) {
         for (nvmtl_asyncup **pp = &g_aulist; *pp; pp = &(*pp)->next) if (*pp == au) { *pp = au->next; break; }
@@ -11073,7 +11109,12 @@ static void nvmtl_asyncup_detach(nvk_image *img)
     pthread_mutex_unlock(&g_aulist_mutex);
 }
 // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
-void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
+int nvmtl_vk_image_upload_barrier(nvk_image *img)
+{
+    const uint64_t token = nvmtl_asyncup_take(img);
+    if (token) return nvmtl_asyncup_finish(token);
+    return img && !nvmtl_sub_is_done(img->upload_hold) ? -2 : 0;
+}
 static _Atomic unsigned long long g_au_reaped;
 void nvmtl_vk_asyncup_reap(void)
 {
@@ -11105,15 +11146,15 @@ int nvmtl_vk_image_write_host_buf_isync(nvk_queue *q, nvk_image *img, nvk_buffer
     if (!nvmtl_vk_isync() || !sid) {
         if (img->shared_surface) { if (rel) rel(ctx); return -1; }
         const int r = nvmtl_vk_image_write_host_buf(q, img, hb, off, row_bytes);
-        if (rel) rel(ctx);
+        nvmtl_upload_rel(img, rel, ctx);
         return r;
     }
     const size_t bpp = img->bpp ? img->bpp : 4;
     if (!nvmtl_host_rows_fit(img, hb, off, row_bytes)) { if (rel) rel(ctx); return -1; }
     nvmtl_vk_asyncup_reap();
-    nvmtl_vk_image_upload_barrier(img);   /* the previous upload into img has landed (its pages' import is released) */
+    if (nvmtl_vk_image_upload_barrier(img)) { if (rel) rel(ctx); return -2; }
     nvmtl_asyncup *au = (nvmtl_asyncup *)calloc(1, sizeof *au);
-    if (!au) { const int r = img->shared_surface ? -1 : nvmtl_vk_image_write_host_buf(q, img, hb, off, row_bytes); if (rel) rel(ctx); return r; }
+    if (!au) { const int r = img->shared_surface ? -1 : nvmtl_vk_image_write_host_buf(q, img, hb, off, row_bytes); nvmtl_upload_rel(img, rel, ctx); return r; }
     nvk_cmdbuf *c = &au->cb;
     if (nvmtl_vk_cmd_begin(q, c)) { free(au); if (rel) rel(ctx); return -1; }
     VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
@@ -11134,7 +11175,11 @@ int nvmtl_vk_image_write_host_buf_isync(nvk_queue *q, nvk_image *img, nvk_buffer
     au->rel = rel; au->relctx = ctx; au->img = img;
     /* left in flight: queue order and the barrier above put it before every later draw that samples img */
     if (nvmtl_vk_submit_begin_at(c, &au->infl, "surface upload (imported pages, implicit sync)")) {
-        if (au->infl.phase == NVMTL_IN_FLIGHT) return -2; // retain au and the busy import on uncertain completion
+        if (au->infl.phase == NVMTL_IN_FLIGHT) {
+            img->upload_hold = c->subseq;
+            nvmtl_hold_until(c->subseq, 0, VK_NULL_HANDLE, nvmtl_asyncup_release, au);
+            return -2;
+        }
         free(au); if (rel) rel(ctx); return -1; }
     nvmtl_asyncup_publish(au);
     return 0;
@@ -11160,7 +11205,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     nvmtl_up_state upst = { prior };
     uint64_t finish_first = 0;
     const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload(), &finish_first);
-    if (finish_first) nvmtl_asyncup_finish(finish_first);
+    if (finish_first && nvmtl_asyncup_finish(finish_first)) return -2;
+    if (!prior && !nvmtl_sub_is_done(img->upload_hold)) return -2;
     nvmtl_asyncup *au = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;
@@ -11185,7 +11231,13 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) {
+            if (au->infl.phase == NVMTL_IN_FLIGHT) {
+                img->upload_hold = c->subseq;
+                nvmtl_hold_until(c->subseq, 0, VK_NULL_HANDLE, nvmtl_asyncup_release, au);
+            } else nvmtl_asyncup_release(au);
+            return -1;
+        }
         nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
         return 0;
     }
@@ -11198,7 +11250,7 @@ int nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, si
 int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes,
                                      uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
 {
-    nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
+    if (nvmtl_vk_image_upload_barrier(img)) return -1;
     if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_read_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
     { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
       if (!w || !h || x > lw || w > lw - x || y > lh || h > lh - y) { nvlog("image_read_region: %ux%u at (%u,%u) is outside %ux%u (level %u)", w, h, x, y, lw, lh, level); return -1; } }
