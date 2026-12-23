@@ -1,5 +1,8 @@
 """Replay 120 Hz recordings, or explicitly capture a visible burst without Instruments."""
 import argparse
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+import struct
 import json
 import math
 import os
@@ -264,12 +267,93 @@ def summary(report):
     return result
 
 
+EVENT = struct.Struct("<8Q")
+EVENT_NAMES = ("", "commit_enter", "pending_mark_sent", "vk_submit_enter", "vk_submit_exit",
+               "fence_wait_enter", "fence_wait_exit", "finish_exec_enter", "present_enqueue",
+               "present_exec_start", "present_exec_end", "surface_ready_sent",
+               "drawable_presented_cb", "pending_mark_enter", "submit_begin")
+
+
+def join_driver(report, path, pid):
+    """Read a quiescent NVMTLFrameTrace ring after probe exit. Never join by proximity."""
+    raw = path.read_bytes()
+    if len(raw) < EVENT.size or len(raw) % EVENT.size:
+        raise ValueError("truncated driver trace")
+    version, capacity, owner, *_ = EVENT.unpack_from(raw)
+    if version != 1 or not capacity or owner != pid or len(raw) != (capacity+1)*EVENT.size:
+        raise ValueError("driver trace version, size or pid mismatch")
+    groups = defaultdict(list)
+    commits = []
+    count = newest = 0
+    for slot, event in enumerate(EVENT.iter_unpack(memoryview(raw)[EVENT.size:])):
+        serial, ns, cb, kind, sid, token, retries, status = event
+        if serial in (0, 2**64-1):
+            continue
+        if (serial-1) % capacity != slot or not 0 < kind < len(EVENT_NAMES):
+            raise ValueError("invalid driver event")
+        count += 1
+        newest = max(newest, serial)
+        if cb:
+            groups[cb].append(event)
+            if kind == 1:
+                commits.append((ns/1e9, cb))
+    commits.sort()
+    times = [t for t, cb in commits]
+    used = set()
+    for frame in report["frames"]:
+        cpu = frame["times_s"]
+        if not all(valid(cpu.get(k)) for k in ("commit", "committed")):
+            continue
+        lo, hi = bisect_left(times, cpu["commit"]), bisect_right(times, cpu["committed"])
+        if hi != lo+1:
+            continue
+        cb = commits[lo][1]
+        events = sorted(groups[cb])
+        surfaces = [e[4] for e in events if e[3] == 12 and e[4]]
+        if cb in used or surfaces != [frame.get("iosurface_id")]:
+            continue
+        used.add(cb)
+        stamps = {}
+        marks = []
+        for _, ns, _, kind, sid, token, retries, status in events:
+            name = EVENT_NAMES[kind]
+            if kind in (2, 11):
+                marks.append(dict(event=name, ns=ns, iosurface_id=sid, mark_token=token,
+                                  ready_retry_count=retries, status=status))
+                if status or sid != surfaces[0]:
+                    continue
+            if name.endswith("_exit") or name not in stamps:
+                stamps[name] = ns/1e9
+        frame.update(cb_id=cb, driver_s=stamps, marks=marks)
+        points = {**cpu, **stamps, "presented": frame["presented"] or None}
+        if "gpu" not in frame["stages_ms"]:
+            points["gpu_start"] = points["gpu_end"] = None
+        # Metal GPU timestamps are calibrated estimates. Preserve signed offsets
+        # for diagnosis, but never count an impossible ordering as elapsed time.
+        if (points.get("gpu_end") and stamps.get("fence_wait_exit") and
+                points["gpu_end"] > stamps["fence_wait_exit"]):
+            frame["gpu_after_fence_us"] = (points["gpu_end"]-stamps["fence_wait_exit"])*1e6
+        chain = ("acquire", "acquired", "commit", "commit_enter", "submit_begin",
+                 "vk_submit_enter", "vk_submit_exit", "gpu_start", "gpu_end", "fence_wait_exit",
+                 "finish_exec_enter", "present_enqueue", "present_exec_start", "present_exec_end",
+                 "presented", "drawable_presented_cb")
+        pairs = [*zip(chain, chain[1:]), ("fence_wait_enter", "fence_wait_exit"),
+                 ("present_exec_end", "drawable_presented_cb"), ("surface_ready_sent", "presented")]
+        frame["driver_us"] = {a+"_to_"+b: (points[b]-points[a])*1e6 for a, b in pairs
+                              if valid(points.get(a)) and valid(points.get(b))}
+    report["driver"] = dict(events=count, joined=len(used), lost=newest-count, pid=pid,
+                            gpu_after_fence=sum("gpu_after_fence_us" in f for f in report["frames"]))
+
+
 def analyze(path):
     path = Path(path)
     if path.is_dir():
         path /= "frames.json"
     data = json.loads(path.read_text())
     report = replay(data)
+    driver = path.with_name("driver.bin")
+    if driver.exists():
+        join_driver(report, driver, data.get("pid"))
     presented = sum(bool(f["presented"]) for f in report["frames"])
     context = {"scope": "run_only", "frame_join": False}
     for name, read in (("kernel", lambda: kernel_context(path.parent)),
@@ -283,14 +367,21 @@ def analyze(path):
     return report
 
 
-def capture():
+def capture(candidate=None):
     from baseline import compile_probe
 
-    root = Path(tempfile.mkdtemp(prefix="hacktion-trace-", dir="/tmp"))
+    root = Path(tempfile.mkdtemp(prefix="hacktion-trace-", dir=os.getenv("TMPDIR") if candidate else "/tmp"))
     print(root, file=sys.stderr, flush=True)
     probe = compile_probe(root, gate.HERE/"scroll_burst_120hz.m")
+    env = os.environ.copy()
+    if candidate:
+        bundle = candidate.resolve(strict=True)
+        env.update(NVMTL_PROBE_BUNDLE=str(bundle), NVMTL_FRAME_TRACE_PATH=str(root/"driver.bin"),
+                   DYLD_LIBRARY_PATH=os.pathsep.join(filter(None, [str(bundle/"Contents/MacOS"),
+                                                               env.get("DYLD_LIBRARY_PATH")])),
+                   DYLD_PRINT_LIBRARIES="1", TMPDIR=str(root)+"/")
     with (root/"scroll.log").open("w") as log:
-        proc = subprocess.Popen([probe, f"hacktion.trace.{os.getpid()}"], cwd=root, stderr=log)
+        proc = subprocess.Popen([probe, f"hacktion.trace.{os.getpid()}"], cwd=root, stderr=log, env=env)
         try:
             if not gate.wait_for(root/"ready", proc, 12):
                 raise ValueError(f"startup failed, see {root}/scroll.log")
@@ -299,6 +390,8 @@ def capture():
             if proc.wait(timeout=24):
                 raise ValueError(f"probe exit {proc.returncode}, see {root}/scroll.log")
             gate.snapshot(root, "T1.json")
+            if candidate and not (root/"driver.bin").exists():
+                raise ValueError("candidate did not create a driver trace")
         finally:
             gate.stop(proc)
     return root
@@ -309,11 +402,16 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("path", nargs="?", type=Path)
     mode.add_argument("--capture", action="store_true", help="open the scroll window for six bursts")
+    parser.add_argument("--candidate", type=Path, help="probe an isolated NVMTLDriver.bundle with --capture")
     parser.add_argument("--summary", action="store_true", help="stage distributions and evidence gaps")
     try:
         args = parser.parse_args()
-        root = capture() if args.capture else args.path
+        if args.candidate and not args.capture:
+            parser.error("--candidate requires --capture")
+        root = capture(args.candidate) if args.capture else args.path
         result = analyze(root)
+        if args.candidate and not result.get("driver", {}).get("joined"):
+            raise ValueError("no verified candidate frames")
         if args.capture:
             (root/"frame_timeline.json").write_text(json.dumps(result, allow_nan=False))
         report = summary(result) if args.summary else result

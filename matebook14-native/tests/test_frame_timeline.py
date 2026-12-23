@@ -23,6 +23,40 @@ def recording():
 
 
 class Timeline(unittest.TestCase):
+    def test_driver_ring(self):
+        data = recording()
+        data["pid"] = 12
+        data["timeline"][0]["iosurface_id"] = 8
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"driver.bin"
+            def replay(events, pid=12):
+                ring = [trace.EVENT.pack(1, len(events), pid, 0, 0, 0, 0, 0)]
+                for serial, kind, sid, ns in events:
+                    ring.append(trace.EVENT.pack(serial, ns, 77, kind, sid, 19, 2, 0))
+                path.write_bytes(b"".join(ring))
+                report = trace.replay(data)
+                trace.join_driver(report, path, data["pid"])
+                return report
+
+            # The last callback wraps onto slot zero. Two older events are lost.
+            events = [(4, 12, 8, 10020100000), (5, 11, 8, 10009400000),
+                      (3, 1, 0, 10006100000)]
+            result = replay(events)
+            self.assertEqual(result["driver"]["lost"], 2)
+            frame = result["frames"][0]
+            self.assertEqual(frame["cb_id"], 77)
+            self.assertEqual(frame["marks"][0]["ready_retry_count"], 2)
+            self.assertEqual(frame["marks"][0]["mark_token"], 19)
+            self.assertAlmostEqual(frame["driver_us"]["commit_to_commit_enter"], 100)
+            self.assertAlmostEqual(frame["driver_us"]["presented_to_drawable_presented_cb"], 100)
+            with self.assertRaises(ValueError):
+                replay(events, 13)
+            for change in [(4, 12, 9, 10020100000), (4, 1, 0, 10006200000)]:
+                self.assertEqual(replay([change, *events[1:]])["driver"]["joined"], 0)
+            path.write_bytes(b"bad")
+            with self.assertRaises(ValueError):
+                trace.join_driver(trace.replay(data), path, 12)
+
     def test_signed_callback_and_surface_offsets(self):
         data = recording()
         data["timeline"][0].update(iosurface_id=8, presented_callback=10.021)

@@ -259,12 +259,16 @@ static BOOL nvmtl_ws_kernel_waits(void) {
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
 // Protected by nvmtl_ws_lock. Overlapping holders release the latest accepted token together.
 static NSMutableDictionary<NSNumber *, NSNumber *> *nvmtl_ws_tokens;
+#include "NVMTLFrameTrace.h"
 static BOOL nvmtl_ws_mark(uint32_t sid, BOOL pending) {
     NSNumber *key = @(sid);
     uint64_t seq = nvmtl_ws_tokens[key].unsignedLongLongValue;
+    if (ft_ring && pending) ft_emit(ft_current, FT_MARK_IN, sid, seq, 0, 0);
     uint32_t status = nvmtl_vk_mark_seq(sid, pending, &seq);
-    for (unsigned retry = 0; !pending && status && retry < 3; ++retry)
+    unsigned retry = 0;
+    for (; !pending && status && retry < 3; ++retry)
         status = nvmtl_vk_mark_seq(sid, NO, &seq);
+    if (ft_ring) ft_emit(ft_current, pending ? FT_PENDING : FT_READY, sid, seq, retry, status);
     if (!pending && !status) [nvmtl_ws_tokens removeObjectForKey:key];
     else if (!status && seq) {
         if (!nvmtl_ws_tokens) nvmtl_ws_tokens = [NSMutableDictionary dictionary];
@@ -1169,6 +1173,7 @@ static int nvmtl_skip_empty_on(void) {
     }
 }
 - (void)nvmtlFinishExecution:(NSError *)error {
+    FT_SCOPE(); FT_POINT(FT_FINISH);
     // V2: no submit-ahead pass is inside this command buffer from here on (its parts are released below)
     if (nvmtl_lock_v2()) nvmtl_cb_finish_gate(&_v2busy, &_v2fin);
     if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
@@ -1194,8 +1199,20 @@ static int nvmtl_skip_empty_on(void) {
             const char *e = getenv("NVMTL_PRESENT_INLINE"); inl = e && *e && *e != '0';
             presentQ = dispatch_queue_create("nvmtl.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         });
-        if (inl) { for (dispatch_block_t action in _presentations) action(); }
-        else { NSArray *actions = [_presentations copy]; dispatch_async(presentQ, ^{ for (dispatch_block_t action in actions) action(); }); }
+        uint64_t cid = ft_ring ? ft_current : 0;
+        if (inl) {
+            FT_EVENT(cid, FT_START);
+            for (dispatch_block_t action in _presentations) action();
+            FT_EVENT(cid, FT_END);
+        } else {
+            NSArray *actions = [_presentations copy];
+            FT_EVENT(cid, FT_ENQUEUE);
+            dispatch_async(presentQ, ^{
+                FT_EVENT(cid, FT_START);
+                for (dispatch_block_t action in actions) action();
+                FT_EVENT(cid, FT_END);
+            });
+        }
     }
     [_presentations removeAllObjects]; _present = nil;
     nvmtl_surface_finish_writes(self);
@@ -1442,6 +1459,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
         if (!part->isyncPublish) [self nvmtlMarkScheduled];   // else once its surfaces are published (on_submit)
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        FT_SCOPE(); FT_POINT(FT_SUBMIT_BEGIN);
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
         if (part->isyncPublish) [self nvmtlMarkScheduled];   // a failed submit is scheduled (and fails) all the same
         _nextSubmit++;
@@ -1508,6 +1526,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
         if (!part->isyncPublish) [self nvmtlMarkScheduled];   // else once its surfaces are published (on_submit)
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        FT_SCOPE(); FT_POINT(FT_SUBMIT_BEGIN);
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
         if (part->isyncPublish) [self nvmtlMarkScheduled];   // a failed submit is scheduled (and fails) all the same
         _nextSubmit++;
@@ -1601,6 +1620,7 @@ static void nvmtl_v2_ahead_pass(void *ctx) {
 // run the pass here, or have the thread running it run it again; never waits
 static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass, NULL, 8); }
 - (BOOL)nvmtlAdvancePart {
+    FT_SCOPE();
     if (_executionDone) return NO;
     if (_cbError) { [self nvmtlFinishExecution:_cbError]; return YES; }
     if (_nextPart >= _parts.count) { [self nvmtlFinishExecution:nil]; return YES; }

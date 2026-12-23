@@ -20,6 +20,7 @@
 #include <sys/sysctl.h>
 #include "nvmtl_uma.h"
 #include "nvmtl_vk.h"
+#include "NVMTLFrameTrace.h"
 static inline int nvmtl_fo_uma(void);
 #define NVMTL_FO_UMA() nvmtl_fo_uma()
 #include "nvmtl_fetch_order.h"
@@ -9857,12 +9858,18 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     f->gen = atomic_load(&g_loss_gen);
     int fake_submit = 0, resubmitted = 0;
     if (g_state == 1 && nvmtl_fake_fire(&g_fake_submit)) { result = VK_ERROR_DEVICE_LOST; fake_submit = 1; }
-    else result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
+    else if (g_state == 1) {
+        FT_POINT(FT_SUBMIT_IN);
+        result = pvkQueueSubmit(g_queue, 1, &si, fence);
+        FT_POINT(FT_SUBMIT_OUT);
+    } else result = VK_ERROR_DEVICE_LOST;
     if (result == VK_ERROR_DEVICE_LOST && g_state == 1 && nvmtl_vk_recover(f->gen, fake_submit, who ? who : "vkQueueSubmit", result)) {
         // The submission itself met the loss (a banned queue refuses execs): none of it reached the GPU, and a failed
         // vkQueueSubmit consumes neither its wait nor its fence. Once the queue is replaced it goes to the new one.
         f->gen = atomic_load(&g_loss_gen);
+        FT_POINT(FT_SUBMIT_IN);
         result = pvkQueueSubmit(g_queue, 1, &si, fence);
+        FT_POINT(FT_SUBMIT_OUT);
         resubmitted = 1;
         nvlog("vk: %s: submitted again after the GPU recovery -> %d", who ? who : "submit", result);
     }
@@ -9929,7 +9936,9 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     for (;;) {
         const long slice_ms = budget_ms < 250 ? 500 : budget_ms * 2;
         nvmtl_wait_enter();
+        FT_POINT(FT_WAIT_IN);
         wr = pvkWaitForFences(g_dev, 1, &fence, VK_TRUE, (uint64_t)slice_ms * 1000 * 1000);
+        FT_POINT(FT_WAIT_OUT);
         nvmtl_wait_leave();
         waited_ms = (long)((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0) / 1000000ull);
         if (wr != VK_TIMEOUT) break;

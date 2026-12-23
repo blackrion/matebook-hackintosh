@@ -7,6 +7,35 @@
 #import <IOSurface/IOSurface.h>
 #import <notify.h>
 #include <stdatomic.h>
+#import <objc/runtime.h>
+#import <IOKit/IOKitLib.h>
+
+@protocol ProbeDeviceInit
+- (instancetype)initWithAcceleratorPort:(mach_port_t)port;
+@end
+
+// Optional probe-only preload. Refuse a fallback device from the installed bundle.
+static id<MTLDevice> probeDevice(void) {
+  const char *path = getenv("NVMTL_PROBE_BUNDLE");
+  if (!path) return MTLCreateSystemDefaultDevice();
+  NSBundle *bundle = [NSBundle bundleWithPath:@(path)];
+  if (![bundle load]) exit(9);
+  io_service_t port = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+  if (!port) exit(11);
+  id<ProbeDeviceInit> instance = [[bundle classNamed:@"NVMTLDevice"] alloc];
+  id<MTLDevice> device = (id)[instance initWithAcceleratorPort:port];
+  IOObjectRelease(port);
+  const char *image = device ? class_getImageName([device class]) : NULL;
+  fprintf(stderr, "Metal device image %s\n", image ?: "none");
+  if (!image || ![[@(image) stringByResolvingSymlinksInPath]
+      isEqual:bundle.executablePath.stringByResolvingSymlinksInPath]) exit(10);
+  return device;
+}
+
+#ifdef NVMTL_PIXEL_PROBE
+#define MTLCreateSystemDefaultDevice probeDevice
+#include "metal_pixel_regression.m"
+#else
 
 // One producer per field. Static storage outlives callbacks arriving after drain.
 typedef struct {
@@ -88,6 +117,7 @@ int main(int argc, char **argv) {
   double enteredMain = CACurrentMediaTime();
   @autoreleasepool {
     if (argc != 2) return 2;
+    id<MTLDevice> candidate = getenv("NVMTL_PROBE_BUNDLE") ? probeDevice() : nil;
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [NSApp finishLaunching];
@@ -98,7 +128,7 @@ int main(int argc, char **argv) {
     CGFloat scale = window.backingScaleFactor;
     int w = 900*scale, h = 600*scale;
     CAMetalLayer *layer = [CAMetalLayer layer];
-    layer.device = MTLCreateSystemDefaultDevice();
+    layer.device = candidate ?: MTLCreateSystemDefaultDevice();
     layer.framebufferOnly = NO;
     layer.contentsScale = scale;
     layer.drawableSize = CGSizeMake(w,h);
@@ -251,3 +281,4 @@ int main(int argc, char **argv) {
     return [data writeToFile:@"frames.json" atomically:YES] ? 0 : 7;
   }
 }
+#endif

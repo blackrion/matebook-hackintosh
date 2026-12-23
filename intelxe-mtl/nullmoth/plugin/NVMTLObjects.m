@@ -8059,8 +8059,16 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     if (![e nvmtlBuildPass:d]) e->_refused = YES;
     return e;
 }
+#include "NVMTLFrameTrace.h"
 - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
     if (!drawable || _committed) return;
+    if (ft_ring && [drawable respondsToSelector:@selector(addPresentedHandler:)]) {
+        uint64_t cid = ft_id(self);
+        id<MTLTexture> texture = [drawable respondsToSelector:@selector(texture)] ? [(id)drawable texture] : nil;
+        IOSurfaceRef surface = [texture respondsToSelector:@selector(iosurface)] ? texture.iosurface : NULL;
+        uint32_t sid = surface ? IOSurfaceGetID(surface) : 0;
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) { ft_emit(cid, FT_CALLBACK, sid, 0, 0, 0); }];
+    }
     {
         extern void nvmtl_vk_submit_wait_stats(uint64_t *total_ns, uint64_t *waits);
         static int off = -1;
@@ -8136,6 +8144,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     return self.status != MTLCommandBufferStatusError;
 }
 - (void)commit {
+    FT_SCOPE(); FT_POINT(FT_COMMIT);
     [self nvmtlSubmitWithEvents];
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
     // the command buffer (and the debug groups traced before it) that never finished. A diagnostic: it serialises the app.
