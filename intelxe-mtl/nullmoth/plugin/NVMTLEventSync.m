@@ -227,7 +227,7 @@ static void nvmtl_surface_register_writes_locked(NVMTLCommandBuffer *cb) {
             NVMTLPendingSurfaceWrite *write;
             _Atomic uint64_t *count = nvmtl_uma_writer_count(t);
             if (count) {
-                cb->_umaRegisteredWrites = YES;
+                __atomic_store_n(&cb->_umaRegisteredWrites, YES, __ATOMIC_RELEASE);
                 NVMTLUMAPendingSurfaceWrite *uma = [NVMTLUMAPendingSurfaceWrite new];
                 uma->count = count;
                 atomic_fetch_add(count, 1);
@@ -644,7 +644,8 @@ static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
 static void nvmtl_surface_finish_writes_locked(NVMTLCommandBuffer *cb) {
     // Completed parts have already been released. Only a buffer that registered
     // writes can own a key in this queue, even after another writer replaces it.
-    if (!cb->_umaRegisteredWrites && nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086) return;
+    if (!__atomic_load_n(&cb->_umaRegisteredWrites, __ATOMIC_ACQUIRE) &&
+        nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086) return;
     NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
     for (id key in [writes.allKeys copy]) {
         NVMTLPendingSurfaceWrite *write = writes[key];
@@ -655,6 +656,10 @@ static void nvmtl_surface_finish_writes_locked(NVMTLCommandBuffer *cb) {
 static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
     nvmtl_ws_mark_ready(cb);
     if (nvmtl_lock_v2()) {
+        // Non-writer command buffers on Intel UMA never entered nvmtl_surface_writers;
+        // skip the mutex completely once commit's release ordering has completed.
+        if (!__atomic_load_n(&cb->_umaRegisteredWrites, __ATOMIC_ACQUIRE) &&
+            nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086) return;
         pthread_mutex_lock(&nvmtl_surface_writers_lock);
         if (nvmtl_surface_writers.count) nvmtl_surface_finish_writes_locked(cb);
         pthread_mutex_unlock(&nvmtl_surface_writers_lock);
@@ -928,7 +933,7 @@ static void nvmtl_uma_snapshot(NVMTLSubmissionPart *part) {
     // Only a hint outside the monitor. GPU-only frames never take the lock for this check.
     if (r->_vramBuf.host_view || !__atomic_load_n(&r->_umaReuploaded, __ATOMIC_RELAXED) || !r->_i.shared_surface ||
         !nvmtl_direct_publish(r) || r->_plane || r->_scanBuf || !r->_i.w || !r->_i.h ||
-        part->commands.in_rp || part->commands.sync_failed) return;
+        part->commands.dead || part->commands.in_rp || part->commands.sync_failed) return;
     // The snapshot covers the whole color subresource even if the draw was partial.
     if (!nvmtl_surface_full_overwrite(r, MTLRegionMake2D(0, 0, r->_i.w, r->_i.h), 0, 0)) return;
     const size_t tight = (size_t)r->_i.w * 4;
@@ -984,10 +989,13 @@ static BOOL nvmtl_uma_publish_snapshot(NVMTLSubmissionPart *part) {
         const size_t tight = (size_t)r->_i.w * 4, row = IOSurfaceGetBytesPerRow(s);
         void *base = IOSurfaceGetBaseAddress(s);
         uint32_t seed = 0;
+        const size_t allocSize = IOSurfaceGetAllocSize(s);
         // A newer writer or device cache can have taken over while the part was in flight.
         // Leave the pages alone and publish the shared backing normally in that case.
         if (IOSurfaceGetSeed(s) != part->umaSeed || !base || base != IOSurfaceGetBaseAddressOfPlane(s, 0) ||
-            row != IOSurfaceGetBytesPerRowOfPlane(s, 0) || !nvmtl_range_writable(base, IOSurfaceGetAllocSize(s)) ||
+            row != IOSurfaceGetBytesPerRowOfPlane(s, 0) || row < tight ||
+            allocSize < (size_t)(r->_i.h - 1) * row + tight ||
+            !nvmtl_range_writable(base, allocSize) ||
             IOSurfaceLock(s, kIOSurfaceLockAvoidSync, &seed) != kIOReturnSuccess)
             return [r nvmtlSurfaceOutDirtied:NO];
         // A writable lock on Tahoe advances the seed at acquisition. Require exactly
