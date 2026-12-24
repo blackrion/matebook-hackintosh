@@ -12,12 +12,13 @@ import tempfile
 from .paths import FASTBUILD, INTELXE_REPO, NATIVE_REPO, ROOT, _guard_output_path, _resolve_caller_path
 
 def cmd_gate(args: argparse.Namespace) -> int:
-    if args.offline or args.live:
+    fast = bool(getattr(args, "fast", False))
+    if args.offline or args.live or fast:
         if args.json_out or args.evidence or args.quick or args.mode == "signoff":
-            print("Use --offline or --live alone for the eight-dimension gate.", file=sys.stderr)
+            print("Use --offline, --live, or --fast alone for the eight-dimension gate.", file=sys.stderr)
             return 2
-        return subprocess.call([sys.executable, "-B", str(NATIVE_REPO / "tools/perf-suite/native_mac_gate.py"),
-                                "--offline" if args.offline else "--live"])
+        flag = "--offline" if args.offline else ("--fast" if fast else "--live")
+        return subprocess.call([sys.executable, "-B", str(NATIVE_REPO / "tools/perf-suite/native_mac_gate.py"), flag])
     gate_script = NATIVE_REPO / "tools/perf-suite/ui_smoothness_6layer.py"
     if not gate_script.is_file():
         print(f"ERROR: missing {gate_script}", file=sys.stderr)
@@ -70,16 +71,21 @@ def cmd_gate(args: argparse.Namespace) -> int:
 
 def cmd_build(args: argparse.Namespace) -> int:
     caller_cwd = Path.cwd()
-    raw_out = _resolve_caller_path(args.output, caller_cwd) if args.output else (ROOT / ".devtools/build").resolve()
+    alias = {"fb": "IntelXeFB", "xe": "IntelXe", "nmx": "NMX"}
+    only = alias.get(args.only, args.only)
+    default_dir = ROOT / (".devtools/build-plugin" if only == "plugin" else ".devtools/build")
+    raw_out = _resolve_caller_path(args.output, caller_cwd) if args.output else default_dir.resolve()
     try:
         out_dir = _guard_output_path(raw_out, "--output directory", forbid_active_repos=True)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    alias = {"fb": "IntelXeFB", "xe": "IntelXe", "nmx": "NMX"}
-    only = alias.get(args.only, args.only)
     env = {**os.environ, "FASTBUILD_OUT": str(out_dir), "OUT": str(out_dir)}
     rc = 0
+    if only == "plugin":
+        env.setdefault("NVMTL_SYMLINK_RUNTIME", "1")
+        cmd = [str(FASTBUILD), "--output", str(out_dir), "bash", str(INTELXE_REPO / "nullmoth/build/build-intelxe.sh"), "plugin-only"]
+        return subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
     if only in ("IntelXeFB", "IntelXe", "all"):
         cmd = [str(FASTBUILD), sys.executable, str(INTELXE_REPO / "kernel/IntelXe/build.py"), "--output", str(out_dir)]
         if only != "all":

@@ -1,0 +1,587 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MACKERNELSDK_SHA: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+  VULKAN_HEADERS_TAG: v1.4.372
+  OPENCORE_VERSION: "1.0.8"
+  LILU_VERSION: "1.7.2"
+  VIRTUALSMC_VERSION: "1.3.8"
+
+jobs:
+  native-and-acpi:
+    name: Native Platform, ACPI & Probes
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode 26 SDK if available
+        run: |
+          set -euo pipefail
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE26" ]; then
+            sudo xcode-select -s "$XCODE26/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Cache ACPI, OpenCore & native probe artifacts
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/ocvalidate
+            ~/.local/bin/iasl
+            ~/.local/bin/acpiexec
+            .devtools/bench-bin
+            .devtools/cache/clang-modules
+          key: ${{ runner.os }}-${{ runner.arch }}-native-tools-oc${{ env.OPENCORE_VERSION }}-v1
+
+      - name: Install acpica (iasl/acpiexec) & ocvalidate if missing
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+
+          if ! command -v iasl >/dev/null 2>&1 || ! command -v acpiexec >/dev/null 2>&1; then
+            if [ ! -x "$HOME/.local/bin/iasl" ] || [ ! -x "$HOME/.local/bin/acpiexec" ]; then
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install acpica
+              cp -f "$(brew --prefix acpica)/bin/iasl" "$HOME/.local/bin/iasl"
+              cp -f "$(brew --prefix acpica)/bin/acpiexec" "$HOME/.local/bin/acpiexec"
+              chmod +x "$HOME/.local/bin/iasl" "$HOME/.local/bin/acpiexec"
+            fi
+          fi
+
+          if [ ! -x "$HOME/.local/bin/ocvalidate" ]; then
+            TMP_OC=$(mktemp -d /tmp/ci-oc.XXXXXX)
+            trap 'rm -rf "$TMP_OC"' EXIT
+            curl -fsSL -o "$TMP_OC/oc.zip" \
+              "https://github.com/acidanthera/OpenCorePkg/releases/download/${OPENCORE_VERSION}/OpenCore-${OPENCORE_VERSION}-RELEASE.zip"
+            unzip -q "$TMP_OC/oc.zip" -d "$TMP_OC/unpacked"
+            OCV=$(find "$TMP_OC/unpacked" -type f -name ocvalidate | head -n 1)
+            [ -n "$OCV" ] || { echo "STOP: ocvalidate not found in OpenCore-${OPENCORE_VERSION}-RELEASE.zip" >&2; exit 1; }
+            cp -f "$OCV" "$HOME/.local/bin/ocvalidate"
+            chmod +x "$HOME/.local/bin/ocvalidate"
+          fi
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/iasl" -v | head -n 3
+          file "$HOME/.local/bin/ocvalidate"
+
+      - name: Run matebook14-native offline verification suite
+        run: |
+          set -euo pipefail
+          python3 -B matebook14-native/tools/verify.py
+
+  host-tests-asan:
+    name: Host Unit Tests (ASAN + UBSan)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode 26 SDK if available
+        run: |
+          set -euo pipefail
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE26" ]; then
+            sudo xcode-select -s "$XCODE26/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Cache Vulkan-Headers & ASAN test binaries
+        id: vk-headers-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            intelxe-mtl/external/Vulkan-Headers
+            .devtools/cache/clang-modules
+          key: vulkan-headers-${{ env.VULKAN_HEADERS_TAG }}
+
+      - name: Fetch Vulkan-Headers if missing
+        run: |
+          set -euo pipefail
+          if [ ! -f intelxe-mtl/external/Vulkan-Headers/include/vulkan/vulkan_core.h ]; then
+            rm -rf intelxe-mtl/external/Vulkan-Headers
+            mkdir -p intelxe-mtl/external
+            git clone --depth 1 --branch "${VULKAN_HEADERS_TAG}" \
+              https://github.com/KhronosGroup/Vulkan-Headers.git \
+              intelxe-mtl/external/Vulkan-Headers
+          fi
+
+      - name: Check whitespace & conflict markers
+        run: |
+          set -euo pipefail
+          git diff --check
+
+      - name: Run xe-mtl CLI offline regression suite
+        run: |
+          set -euo pipefail
+          bash intelxe-mtl/tools/mtl/test_xe_mtl.sh
+
+      - name: Run C/C++/ObjC host unit tests under ASAN + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          if ./hacktion test --help >/dev/null 2>&1; then
+            echo "== Running ./hacktion test --all --asan =="
+            ./hacktion test --all --asan
+          else
+            echo "== Running inline parallel ASAN+UBSan host test suite =="
+            python3 -B - <<'PY'
+          import concurrent.futures
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          ROOT = Path.cwd()
+          XE = ROOT / "intelxe-mtl"
+          FLMH = ROOT / "matebook14-native/drivers/FLMHPlatform"
+          SAN = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g"]
+
+          tests = [
+              ("mem_query_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXe", "kernel/IntelXe/tests/mem_query_test.cpp", "kernel/IntelXe/xe_platform.cpp"]),
+              ("timing_check_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXeFB", "kernel/IntelXeFB/tests/timing_check_test.cpp"]),
+              ("mtl_tile4_dpt_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXeFB", "kernel/IntelXe/tests/mtl_tile4_dpt_test.cpp"]),
+              ("bcs_gen125_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXe", "kernel/IntelXe/tests/bcs_gen125_test.cpp"]),
+              ("slpcboost_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXe", "kernel/IntelXe/tests/slpcboost_test.cpp"]),
+              ("dispboost_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXe", "kernel/IntelXe/tests/dispboost_test.cpp"]),
+              ("nmx_present_stats_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/kexts/NVRM/accel", "nullmoth/kexts/NVRM/accel/tests/nmx_present_stats_test.cpp"]),
+              ("phase_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXeFB", "kernel/IntelXeFB/tests/phase_test.cpp"]),
+              ("frame_trace_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXeFB", "kernel/IntelXeFB/tests/frame_trace_test.cpp"]),
+              ("telemetry_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Ikernel/IntelXe/uapi", "nullmoth/kexts/NVRM/accel/tests/telemetry_test.cpp"]),
+              ("nmx_heads_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/kexts/NVRM/accel", "nullmoth/kexts/NVRM/accel/tests/nmx_heads_test.cpp"]),
+              ("nmx_vbldue_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/kexts/NVRM/accel", "nullmoth/kexts/NVRM/accel/tests/nmx_vbldue_test.cpp"]),
+              ("nmx_finish_route_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/kexts/NVRM/accel", "nullmoth/kexts/NVRM/accel/tests/nmx_finish_route_test.cpp"]),
+              ("nmx_vrr_txn_test", XE, ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/kexts/NVRM/accel", "nullmoth/kexts/NVRM/accel/tests/nmx_vrr_txn_test.cpp"]),
+              ("scanout_tile4_test", XE, ["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-isystem", "nullmoth/plugin", "-isystem", "external/Vulkan-Headers/include",
+                  "nullmoth/plugin/tests/scanout_tile4_test.m",
+                  "-framework", "Foundation", "-framework", "Metal", "-framework", "IOSurface",
+                  "-framework", "IOKit", "-framework", "CoreFoundation"]),
+              ("uma_test", XE, ["clang", "-O1", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/plugin", "-Iexternal/Vulkan-Headers/include", "user/tests/plugin/uma_test.c"]),
+              ("isync_test", XE, ["clang", "-O1", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/plugin", "nullmoth/plugin/tests/isync_test.c"]),
+              ("yuv422_check", XE, ["clang", "-O1", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/plugin", "user/tests/plugin/yuv422_check.c"]),
+              ("fspath_check", XE, ["clang", "-fobjc-arc", "-O1", "-Wall", "-Wextra", "-Werror", *SAN,
+                  "-Inullmoth/plugin", "user/tests/plugin/fspath_check.m", "-framework", "Foundation"]),
+              ("fetchorder_test", XE, ["clang", "-O1", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", *SAN,
+                  "-Inullmoth/plugin", "nullmoth/plugin/tests/fetchorder_test.c"]),
+              ("test_flmh_platform", FLMH, ["clang++", "-I.", "-Wall", "-Werror", "-std=c++17", *SAN,
+                  "tests/test_flmh_platform.cpp"]),
+          ]
+
+          failures = 0
+          with tempfile.TemporaryDirectory(prefix="ci-asan-") as tmp:
+              tmp_dir = Path(tmp)
+
+              def run_one(item):
+                  name, cwd, cmd = item
+                  exe = tmp_dir / name
+                  cp = subprocess.run([*cmd, "-o", str(exe)], cwd=str(cwd), capture_output=True, text=True)
+                  if cp.returncode != 0:
+                      return name, cp.returncode, (cp.stdout + "\n" + cp.stderr).strip()
+                  cp2 = subprocess.run([str(exe)], cwd=str(cwd), capture_output=True, text=True)
+                  return name, cp2.returncode, (cp2.stdout + "\n" + cp2.stderr).strip()
+
+              workers = max(1, min(len(tests), os.cpu_count() or 4))
+              with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                  for name, rc, out in pool.map(run_one, tests):
+                      if rc != 0:
+                          print(f"FAIL ASAN: {name} (rc={rc})\n{out}", file=sys.stderr)
+                          failures += 1
+                      else:
+                          summary = out.splitlines()[-1] if out else "OK"
+                          print(f"PASS ASAN: {name} — {summary}")
+
+          if failures:
+              sys.exit(1)
+          print(f"PASS: all {len(tests)} ASAN+UBSan host tests succeeded.")
+          PY
+          fi
+
+  kext-full-matrix:
+    name: Kext Full Matrix (5 Kexts)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode 26 SDK if available
+        run: |
+          set -euo pipefail
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE26" ]; then
+            sudo xcode-select -s "$XCODE26/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Cache kernel SDKs (MacKernelSDK, Lilu, VirtualSMC)
+        id: kext-sdks-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            intelxe-mtl/external/MacKernelSDK
+            .devtools/ci-sdks/lilu
+            .devtools/ci-sdks/vsmc
+          key: kext-sdks-mksdk-${{ env.MACKERNELSDK_SHA }}-lilu-${{ env.LILU_VERSION }}-vsmc-${{ env.VIRTUALSMC_VERSION }}
+
+      - name: Fetch kernel SDKs if missing
+        if: steps.kext-sdks-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p intelxe-mtl/external .devtools/ci-sdks
+
+          rm -rf intelxe-mtl/external/MacKernelSDK
+          mkdir -p intelxe-mtl/external/MacKernelSDK
+          git -C intelxe-mtl/external/MacKernelSDK init -q
+          git -C intelxe-mtl/external/MacKernelSDK remote add origin https://github.com/acidanthera/MacKernelSDK.git
+          git -C intelxe-mtl/external/MacKernelSDK fetch --depth 1 origin "${MACKERNELSDK_SHA}"
+          git -C intelxe-mtl/external/MacKernelSDK checkout -q FETCH_HEAD
+
+          rm -rf .devtools/ci-sdks/lilu
+          mkdir -p .devtools/ci-sdks/lilu
+          curl -fsSL -o /tmp/lilu-debug.zip \
+            "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
+          unzip -q /tmp/lilu-debug.zip -d .devtools/ci-sdks/lilu
+          rm -f /tmp/lilu-debug.zip
+          test -f .devtools/ci-sdks/lilu/Lilu.kext/Contents/Resources/Headers/plugin_start.hpp
+
+          rm -rf .devtools/ci-sdks/vsmc
+          git clone --depth 1 --branch "${VIRTUALSMC_VERSION}" \
+            https://github.com/acidanthera/VirtualSMC.git \
+            .devtools/ci-sdks/vsmc
+          test -f .devtools/ci-sdks/vsmc/VirtualSMCSDK/kern_vsmcapi.hpp
+
+      - name: Cache Intel Xe GuC/HuC firmware blobs
+        id: fw-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            intelxe-mtl/firmware/*.bin
+          key: intelxe-fw-${{ hashFiles('intelxe-mtl/firmware/fetch.sh', 'intelxe-mtl/firmware/probe-guc.sha256') }}
+
+      - name: Fetch pinned Intel Xe firmware blobs
+        run: |
+          set -euo pipefail
+          sh intelxe-mtl/firmware/fetch.sh
+
+      - name: Cache LLVM CAS
+        uses: actions/cache@v4
+        with:
+          path: .devtools/cas
+          key: ${{ runner.os }}-${{ runner.arch }}-llvm-cas-kexts-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-llvm-cas-kexts-
+
+      - name: Build all 5 kexts in parallel
+        env:
+          LLVM_CACHE_CAS_PATH: ${{ github.workspace }}/.devtools/cas
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ci-kexts/xe /tmp/ci-kexts/nmx /tmp/matebook14-native-ci-flmh "$LLVM_CACHE_CAS_PATH"
+          KSDK="$PWD/intelxe-mtl/external/MacKernelSDK"
+
+          (
+            echo "== Building IntelXe.kext & IntelXeFB.kext =="
+            python3 -B intelxe-mtl/kernel/IntelXe/build.py --sdk "$KSDK" --output /tmp/ci-kexts/xe
+          ) &
+          PID_XE=$!
+
+          (
+            echo "== Building NMXAccel.kext & NMXAGDC.kext =="
+            OUT=/tmp/ci-kexts/nmx MACKERNELSDK="$KSDK" \
+              bash intelxe-mtl/nullmoth/build/build-intelxe.sh kexts
+          ) &
+          PID_NMX=$!
+
+          (
+            echo "== Building FLMHPlatform.kext =="
+            OUT_DIR=/tmp/matebook14-native-ci-flmh \
+            LILU="$PWD/.devtools/ci-sdks/lilu/Lilu.kext" \
+            MKSDK="$KSDK" \
+            VSMC_SDK="$PWD/.devtools/ci-sdks/vsmc" \
+              bash matebook14-native/drivers/FLMHPlatform/build.sh
+          ) &
+          PID_FLMH=$!
+
+          FAIL=0
+          wait "$PID_XE" || FAIL=1
+          wait "$PID_NMX" || FAIL=1
+          wait "$PID_FLMH" || FAIL=1
+          [ "$FAIL" -eq 0 ]
+
+      - name: Verify Mach-O architecture, symbols, Info.plist & bundle staging
+        run: |
+          set -euo pipefail
+          STAGE=/tmp/ci-kexts-bundle
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+
+          cp -R /tmp/ci-kexts/xe/IntelXe.kext "$STAGE/"
+          cp -R /tmp/ci-kexts/xe/IntelXeFB.kext "$STAGE/"
+          cp -R /tmp/ci-kexts/nmx/NMXAccel.kext "$STAGE/"
+          cp -R /tmp/ci-kexts/nmx/NMXAGDC.kext "$STAGE/"
+          cp -R /tmp/matebook14-native-ci-flmh/FLMHPlatform.kext "$STAGE/"
+
+          for k in IntelXe IntelXeFB NMXAccel NMXAGDC FLMHPlatform; do
+            bundle="$STAGE/$k.kext"
+            bin="$bundle/Contents/MacOS/$k"
+            plist="$bundle/Contents/Info.plist"
+            test -f "$bin"
+            plutil -lint "$plist"
+
+            ftype=$(file "$bin")
+            echo "$ftype"
+            echo "$ftype" | grep -Fq "Mach-O 64-bit kext bundle x86_64"
+
+            nm "$bin" | grep -q " D _kmod_info$"
+            if nm -u "$bin" | grep -Eq 'chkstk_darwin|___memcpy_chk'; then
+              echo "STOP: $k imports userspace ABI" >&2
+              exit 1
+            fi
+
+            if [ "$k" != "IntelXe" ]; then
+              codesign --verify --deep --strict "$bundle"
+            fi
+          done
+
+          (cd "$STAGE" && find . -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS.txt)
+          cat "$STAGE/SHA256SUMS.txt"
+
+      - name: Upload kexts-ci-bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kexts-ci-bundle
+          path: /tmp/ci-kexts-bundle
+          retention-days: 14
+
+  userspace-stack:
+    name: Userspace Metal / Vulkan / VideoToolbox Stack
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode 26 SDK (required for Metal 4 headers)
+        run: |
+          set -euo pipefail
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE26" ]; then
+            sudo xcode-select -s "$XCODE26/Contents/Developer"
+          fi
+          xcodebuild -version
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          echo "Selected SDK: $SDK"
+          test -f "$SDK/System/Library/Frameworks/Metal.framework/Headers/MTL4CommandQueue.h" || {
+            echo "STOP: Xcode 26 / macOS 26 SDK (Metal 4 headers) not found at $SDK" >&2
+            exit 1
+          }
+
+      - name: Cache Vulkan-Headers
+        id: vk-headers-cache
+        uses: actions/cache@v4
+        with:
+          path: intelxe-mtl/external/Vulkan-Headers
+          key: vulkan-headers-${{ env.VULKAN_HEADERS_TAG }}
+
+      - name: Fetch Vulkan-Headers if missing
+        if: steps.vk-headers-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf intelxe-mtl/external/Vulkan-Headers
+          mkdir -p intelxe-mtl/external
+          git clone --depth 1 --branch "${VULKAN_HEADERS_TAG}" \
+            https://github.com/KhronosGroup/Vulkan-Headers.git \
+            intelxe-mtl/external/Vulkan-Headers
+
+      - name: Try fetching prebuilt libnvmtl_translate.dylib from toolchain-cache Release
+        id: xlate-cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ci-userspace/xlate
+          WANT_TREE=$(git rev-parse HEAD:intelxe-mtl/nullmoth/translator)
+          echo "translator_tree_sha=$WANT_TREE" >> "$GITHUB_OUTPUT"
+          if gh release download toolchain-cache \
+              --repo "${{ github.repository }}" \
+              --dir /tmp/ci-userspace/xlate \
+              --pattern "manifest.json" \
+              --pattern "libnvmtl_translate.dylib" \
+              --clobber 2>/dev/null; then
+            GOT_TREE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("translator_tree_sha",""))' /tmp/ci-userspace/xlate/manifest.json)
+            WANT_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("assets",{}).get("libnvmtl_translate.dylib",{}).get("sha256",""))' /tmp/ci-userspace/xlate/manifest.json)
+            GOT_SHA=$(shasum -a 256 /tmp/ci-userspace/xlate/libnvmtl_translate.dylib | awk '{print $1}')
+            if [ "$GOT_TREE" = "$WANT_TREE" ] && [ -n "$WANT_SHA" ] && [ "$GOT_SHA" = "$WANT_SHA" ]; then
+              echo "Prebuilt libnvmtl_translate.dylib cache hit (tree=$WANT_TREE, sha256=${GOT_SHA:0:12})"
+              echo "cache_hit=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "toolchain-cache mismatch (got tree=$GOT_TREE want=$WANT_TREE); falling back to cargo build"
+          else
+            echo "toolchain-cache release not available yet; falling back to cargo build"
+          fi
+          echo "cache_hit=false" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain (on translator cache miss)
+        if: steps.xlate-cache.outputs.cache_hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Cache Rust cargo build (on translator cache miss)
+        if: steps.xlate-cache.outputs.cache_hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: intelxe-mtl/nullmoth/translator/wrapper
+
+      - name: Build libnvmtl_translate.dylib (on translator cache miss)
+        if: steps.xlate-cache.outputs.cache_hit != 'true'
+        run: |
+          set -euo pipefail
+          NM="$PWD/intelxe-mtl/nullmoth"
+          XL=/tmp/ci-userspace/xlate/libnvmtl_translate.dylib
+          mkdir -p "$(dirname "$XL")"
+          (
+            cd "$NM/translator"
+            RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$NM/translator=/src" \
+            MACOSX_DEPLOYMENT_TARGET=15.0 \
+            cargo build --release --target x86_64-apple-darwin --manifest-path wrapper/Cargo.toml
+          )
+          cp "$NM/translator/wrapper/target/x86_64-apple-darwin/release/libnvmtl_translate.dylib" "$XL"
+          strip -S "$XL"
+          install_name_tool -id @rpath/libnvmtl_translate.dylib "$XL"
+          codesign -f -s - "$XL"
+
+      - name: Build NVMTLDriver, nvmtl_interpose, Vulkan provider & vtdec
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          VKH="$PWD/intelxe-mtl/external/Vulkan-Headers/include"
+          NM="$PWD/intelxe-mtl/nullmoth"
+          IXVER=$(cat intelxe-mtl/VERSION)
+          STAGE=/tmp/ci-userspace-bundle
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/NVMTLDriver.bundle/Contents/MacOS" "$STAGE/NVMTLDriver.bundle/Contents/Resources" "$STAGE/bin" "$STAGE/vulkan"
+
+          echo "== Building NVMTLDriver (Metal plugin) =="
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O1 \
+            -Wno-protocol -Wno-incomplete-implementation -Werror=unguarded-availability-new \
+            -I"$VKH" \
+            -o "$STAGE/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" \
+            "$NM/plugin/NVMTLDevice.m" \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation
+
+          echo "== Building nvmtl-air-dis =="
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror \
+            -o "$STAGE/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis" \
+            "$NM/plugin/air_dis.c"
+
+          cp /tmp/ci-userspace/xlate/libnvmtl_translate.dylib "$STAGE/NVMTLDriver.bundle/Contents/MacOS/"
+          cat > "$STAGE/NVMTLDriver.bundle/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleExecutable</key><string>NVMTLDriver</string>
+          	<key>CFBundleIdentifier</key><string>com.nullmoth.NVMTLDriver</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleName</key><string>NVMTLDriver</string>
+          	<key>CFBundlePackageType</key><string>BNDL</string>
+          	<key>CFBundleShortVersionString</key><string>${IXVER}</string>
+          	<key>CFBundleVersion</key><string>${IXVER}</string>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$STAGE/NVMTLDriver.bundle/Contents/Info.plist"
+          codesign -f -s - "$STAGE/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis"
+          codesign -f -s - "$STAGE/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+          codesign -f -s - "$STAGE/NVMTLDriver.bundle"
+
+          echo "== Building nvmtl_interpose.dylib =="
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -dynamiclib -fobjc-arc -O2 -Wall \
+            -o "$STAGE/nvmtl_interpose.dylib" \
+            intelxe-mtl/user/tests/plugin/nvmtl_interpose.m \
+            -framework Foundation -framework Metal -framework IOKit
+          codesign -f -s - "$STAGE/nvmtl_interpose.dylib"
+
+          echo "== Building native Vulkan provider (libintelxe-vk.dylib) =="
+          VK_HEADERS="$VKH" bash intelxe-mtl/vulkan/build.sh "$STAGE/vulkan"
+          if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sh intelxe-mtl/vulkan/test/run.sh "$STAGE/vulkan"
+          else
+            echo "Rosetta not installed on runner; skipping x86_64 provtest execution."
+          fi
+
+          echo "== Building VideoToolbox standalone verifier (vtdec) =="
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wno-deprecated-declarations -fobjc-arc \
+            -o "$STAGE/bin/vtdec" \
+            intelxe-mtl/videotoolbox/tests/vtdec.m \
+            -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal
+          codesign -f -s - "$STAGE/bin/vtdec"
+
+          echo "== Verifying x86_64 Mach-O outputs & signatures =="
+          for bin in \
+            "$STAGE/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" \
+            "$STAGE/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib" \
+            "$STAGE/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis" \
+            "$STAGE/nvmtl_interpose.dylib" \
+            "$STAGE/vulkan/lib/libintelxe-vk.dylib" \
+            "$STAGE/bin/vtdec"; do
+            ftype=$(file "$bin")
+            echo "$ftype"
+            echo "$ftype" | grep -Fq "Mach-O 64-bit"
+            echo "$ftype" | grep -Fq "x86_64"
+          done
+          codesign --verify --deep --strict "$STAGE/NVMTLDriver.bundle"
+          codesign --verify --strict "$STAGE/nvmtl_interpose.dylib"
+          codesign --verify --strict "$STAGE/vulkan/lib/libintelxe-vk.dylib"
+          codesign --verify --strict "$STAGE/bin/vtdec"
+
+          (cd "$STAGE" && find . -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS.txt)
+          cat "$STAGE/SHA256SUMS.txt"
+
+      - name: Upload userspace-ci-bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: userspace-ci-bundle
+          path: /tmp/ci-userspace-bundle
+          retention-days: 14

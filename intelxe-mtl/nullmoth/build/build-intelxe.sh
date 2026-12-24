@@ -4,9 +4,11 @@
 # the Arc B580).
 # (This script is ours, MIT; what it builds is nullmoth's PolyForm Noncommercial code and the LGPL translator.)
 #
-#   nullmoth/build/build-intelxe.sh [all|kexts|plugin|translator|tests]     default: all
+#   nullmoth/build/build-intelxe.sh [all|kexts|plugin|plugin-only|translator|tests]     default: all
 #   RELEASE=1 ...   the plugin without diagnostics (NVMTL_RELEASE: logs only failures to syslog)
 #   DESC_DEFAULT=buffer ...   the descriptor-buffer model as the plugin's default (default: classic)
+#   NVMTL_OPT=-O0 ...         override plugin compile optimization level (default: -O1)
+#   NVMTL_SYMLINK_RUNTIME=1   symlink 140 MB air-runtime into NVMTLDriver.bundle (default on for plugin-only)
 #
 # Products ($OUT, default <repo>/build/nullmoth):
 #   NVMTLDriver.bundle/   -> /Library/GPUBundles/NVMTLDriver.bundle   (Metal driver plugin)
@@ -40,12 +42,25 @@ WHAT=${1:-all}
 SDK=${MACOS_SDK:-/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk}
 [ -d "$SDK" ] || SDK=$(xcrun --show-sdk-path)
 KSDK=${MACKERNELSDK:-$REPO/external/MacKernelSDK}
+PREBUILT=${PREBUILT:-$REPO/../.devtools/prebuilt}
+[ -d "$KSDK" ] || [ ! -d "$PREBUILT/MacKernelSDK" ] || KSDK=$PREBUILT/MacKernelSDK
+SYS_BUNDLE=/Library/GPUBundles/NVMTLDriver.bundle
 PKG=$REPO/external/nullmoth-nvidia-2.1.0.tar.gz
 PKG_SHA=ee52792d8ae3fbeb0fca733627febb9580dc06a6ceeb3b444d8e96e6493e2831
 PKG_URL=https://github.com/nullmoth/nvidia-macos-driver/releases/download/v2.1.0/nullmoth-nvidia-2.1.0.tar.gz
 [ -n "${RUST_TOOLCHAIN:-}" ] && export PATH=$RUST_TOOLCHAIN:$PATH
 mkdir -p "$OUT"
 want() { [ "$WHAT" = all ] || [ "$WHAT" = "$1" ]; }
+cp_file_fast() {
+  local src=$1 dst=$2
+  rm -f "$dst"
+  cp -cL "$src" "$dst" 2>/dev/null || cp -L "$src" "$dst"
+}
+cp_dir_fast() {
+  local src=$1 dst=$2
+  rm -rf "$dst"
+  cp -cR "$src" "$dst" 2>/dev/null || cp -R "$src" "$dst"
+}
 
 # 1. Shader translator (translator/wrapper -> libnvmtl_translate.dylib), as nullmoth's build_xlate_release.sh
 XL=$OUT/libnvmtl_translate.dylib
@@ -58,14 +73,37 @@ if want translator || want plugin; then
     MACOSX_DEPLOYMENT_TARGET=15.0 \
     cargo build --release --target x86_64-apple-darwin --manifest-path wrapper/Cargo.toml --target-dir "$OUT/xlate-target" \
       > "$OUT/cargo.log" 2>&1 ) || { grep -A6 '^error' "$OUT/cargo.log" | head -30; exit 1; }
-  cp "$OUT/xlate-target/x86_64-apple-darwin/release/libnvmtl_translate.dylib" "$XL"
+  cp_file_fast "$OUT/xlate-target/x86_64-apple-darwin/release/libnvmtl_translate.dylib" "$XL"
   strip -S "$XL"; install_name_tool -id @rpath/libnvmtl_translate.dylib "$XL" 2>/dev/null; codesign -f -s - "$XL"
 fi
 
-if want plugin; then
-  # 2. Metal plugin (plugin/NVMTLDevice.m is one translation unit), as nullmoth's build_plugin_release.sh
+if want plugin || want plugin-only; then
+  if [ "$WHAT" = plugin-only ]; then
+    if [ -f "$XL" ]; then
+      echo "== translator (reused from \$OUT)"
+    elif [ -f "$PREBUILT/libnvmtl_translate.dylib" ]; then
+      echo "== translator (reused from prebuilt)"
+      cp_file_fast "$PREBUILT/libnvmtl_translate.dylib" "$XL"
+    elif [ -f "$SYS_BUNDLE/Contents/MacOS/libnvmtl_translate.dylib" ]; then
+      echo "== translator (reused from /Library/GPUBundles)"
+      cp_file_fast "$SYS_BUNDLE/Contents/MacOS/libnvmtl_translate.dylib" "$XL"
+    else
+      echo "STOP: libnvmtl_translate.dylib not found in $OUT, $PREBUILT, or $SYS_BUNDLE (run translator or ./hacktion bootstrap)" >&2
+      exit 1
+    fi
+  fi
+
+  # 2. Metal plugin (plugin/NVMTLDevice.m is one translation unit), split into -c + -bundle so clang-cache CAS hits
   echo "== plugin"
+  if [ -z "${MESA_INCLUDE:-}" ]; then
+    if [ -f "$REPO/external/Vulkan-Headers/include/vulkan/vulkan_core.h" ]; then
+      MESA_INCLUDE="$REPO/external/Vulkan-Headers/include"
+    elif [ -f "$PREBUILT/Vulkan-Headers/include/vulkan/vulkan_core.h" ]; then
+      MESA_INCLUDE="$PREBUILT/Vulkan-Headers/include"
+    fi
+  fi
   : "${MESA_INCLUDE:?set MESA_INCLUDE to the include/ directory of a Mesa source tree}"
+  NVMTL_OPT=${NVMTL_OPT:--O1}
   RDEF=(); [ -n "${RELEASE:-}" ] && RDEF=(-DNVMTL_RELEASE=1)
   # DESC_DEFAULT=buffer: the descriptor-buffer model is the default on Intel (not for WindowServer); NVMTL_DESC_MODEL=classic
   # or /tmp/nvmtl-desc-classic[-<process>] still pick classic per process (docs/design/DESCRIPTOR-MODEL.md section 17)
@@ -74,21 +112,51 @@ if want plugin; then
     classic) ;;
     *) echo "DESC_DEFAULT must be classic or buffer" >&2; exit 1;;
   esac
-  xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O1 ${RDEF[@]+"${RDEF[@]}"} \
+  xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -fobjc-arc $NVMTL_OPT ${RDEF[@]+"${RDEF[@]}"} \
     -Wno-protocol -Wno-incomplete-implementation -Werror=unguarded-availability-new -I"$MESA_INCLUDE" \
-    -o "$OUT/NVMTLDriver" "$NM/plugin/NVMTLDevice.m" \
-    -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation 2>"$OUT/plugin.err" \
+    -c "$NM/plugin/NVMTLDevice.m" -o "$OUT/NVMTLDevice.o" 2>"$OUT/plugin.err" \
+    || { grep -A2 ': error:' "$OUT/plugin.err" | head -30; exit 1; }
+  xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc \
+    -o "$OUT/NVMTLDriver" "$OUT/NVMTLDevice.o" \
+    -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation 2>>"$OUT/plugin.err" \
     || { grep -A2 ': error:' "$OUT/plugin.err" | head -30; exit 1; }
 
   # 2b. nvmtl-air-dis (plugin/air_dis.c, nullmoth 2.9): the out-of-process AIR decoder the plugin runs beside itself when the
   #     in-process reader cannot take a library; it loads the same air-runtime/libLLVM.dylib
-  xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror \
-    -o "$OUT/nvmtl-air-dis" "$NM/plugin/air_dis.c" 2>"$OUT/air-dis.err" || { cat "$OUT/air-dis.err"; exit 1; }
+  AIR_DIS_REUSED=0
+  if [ "$WHAT" = plugin-only ]; then
+    if [ -f "$OUT/nvmtl-air-dis" ] && [ ! "$NM/plugin/air_dis.c" -nt "$OUT/nvmtl-air-dis" ]; then
+      AIR_DIS_REUSED=1
+    elif [ -f "$PREBUILT/nvmtl-air-dis" ] && [ ! "$NM/plugin/air_dis.c" -nt "$PREBUILT/nvmtl-air-dis" ]; then
+      cp_file_fast "$PREBUILT/nvmtl-air-dis" "$OUT/nvmtl-air-dis"
+      AIR_DIS_REUSED=1
+    elif [ -f "$SYS_BUNDLE/Contents/MacOS/nvmtl-air-dis" ] && [ ! "$NM/plugin/air_dis.c" -nt "$SYS_BUNDLE/Contents/MacOS/nvmtl-air-dis" ]; then
+      cp_file_fast "$SYS_BUNDLE/Contents/MacOS/nvmtl-air-dis" "$OUT/nvmtl-air-dis"
+      AIR_DIS_REUSED=1
+    fi
+  fi
+  if [ "$AIR_DIS_REUSED" = 0 ]; then
+    xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror \
+      -c "$NM/plugin/air_dis.c" -o "$OUT/air_dis.o" 2>"$OUT/air-dis.err" || { cat "$OUT/air-dis.err"; exit 1; }
+    xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 \
+      -o "$OUT/nvmtl-air-dis" "$OUT/air_dis.o" 2>>"$OUT/air-dis.err" || { cat "$OUT/air-dis.err"; exit 1; }
+  fi
 
   # 3. air-runtime (the in-process AIR bitcode reader the plugin dlopens from Contents/MacOS/air-runtime)
   echo "== air-runtime"
-  AR=$OUT/air-runtime
-  if [ ! -f "$AR/libLLVM.dylib" ]; then
+  AR_SRC=""
+  AR_LIC_SRC=""
+  if [ -f "$OUT/air-runtime/libLLVM.dylib" ]; then
+    AR_SRC=$OUT/air-runtime
+    [ -d "$OUT/air-runtime-licenses" ] && AR_LIC_SRC=$OUT/air-runtime-licenses
+  elif [ -f "$PREBUILT/air-runtime/libLLVM.dylib" ]; then
+    AR_SRC=$(cd "$PREBUILT/air-runtime" && pwd -P)
+    [ -d "$PREBUILT/air-runtime-licenses" ] && AR_LIC_SRC=$(cd "$PREBUILT/air-runtime-licenses" && pwd -P)
+  elif [ -f "$SYS_BUNDLE/Contents/MacOS/air-runtime/libLLVM.dylib" ]; then
+    AR_SRC=$SYS_BUNDLE/Contents/MacOS/air-runtime
+    [ -d "$SYS_BUNDLE/Contents/Resources/air-runtime" ] && AR_LIC_SRC=$SYS_BUNDLE/Contents/Resources/air-runtime
+  else
+    AR=$OUT/air-runtime
     [ -f "$PKG" ] || { mkdir -p "$(dirname "$PKG")"; curl -fL -o "$PKG" "$PKG_URL"; }
     [ "$(shasum -a 256 "$PKG" | cut -d' ' -f1)" = "$PKG_SHA" ] || { echo "STOP: $PKG checksum"; exit 1; }
     T=$(mktemp -d "$OUT/.pkg.XXXXXX")
@@ -98,11 +166,15 @@ if want plugin; then
     mv "$T/pkgroot/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime" "$AR"
     mv "$T/pkgroot/Library/GPUBundles/NVMTLDriver.bundle/Contents/Resources/air-runtime" "$OUT/air-runtime-licenses"
     rm -rf "$T"
+    AR_SRC=$AR
+    AR_LIC_SRC=$OUT/air-runtime-licenses
   fi
 
   # 4. the bundle (Info.plist as in nullmoth's package: no principal class; NMXAccel's MetalPluginClassName names NVMTLDevice)
   echo "== NVMTLDriver.bundle"
   B=$OUT/NVMTLDriver.bundle/Contents
+  SYMLINK_RT=${NVMTL_SYMLINK_RUNTIME:-0}
+  [ "$WHAT" = plugin-only ] && SYMLINK_RT=1
   rm -rf "$OUT/NVMTLDriver.bundle"; mkdir -p "$B/MacOS" "$B/Resources"
   cat > "$B/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -120,9 +192,17 @@ if want plugin; then
 </plist>
 EOF
   sed -i '' "s/@IXVER@/$IXVER/g" "$B/Info.plist"
-  cp "$OUT/NVMTLDriver" "$B/MacOS/"; cp "$XL" "$B/MacOS/"; cp "$OUT/nvmtl-air-dis" "$B/MacOS/"; cp -R "$AR" "$B/MacOS/air-runtime"
+  cp_file_fast "$OUT/NVMTLDriver" "$B/MacOS/NVMTLDriver"
+  cp_file_fast "$XL" "$B/MacOS/libnvmtl_translate.dylib"
+  cp_file_fast "$OUT/nvmtl-air-dis" "$B/MacOS/nvmtl-air-dis"
+  if [ "$SYMLINK_RT" = 1 ]; then
+    ln -sfn "$AR_SRC" "$B/MacOS/air-runtime"
+    [ -n "$AR_LIC_SRC" ] && [ -d "$AR_LIC_SRC" ] && ln -sfn "$AR_LIC_SRC" "$B/Resources/air-runtime"
+  else
+    cp_dir_fast "$AR_SRC" "$B/MacOS/air-runtime"
+    [ -n "$AR_LIC_SRC" ] && [ -d "$AR_LIC_SRC" ] && cp_dir_fast "$AR_LIC_SRC" "$B/Resources/air-runtime"
+  fi
   codesign -f -s - "$B/MacOS/nvmtl-air-dis"
-  cp -R "$OUT/air-runtime-licenses" "$B/Resources/air-runtime"
   codesign -f -s - "$B/MacOS/libnvmtl_translate.dylib"
   codesign -f -s - "$OUT/NVMTLDriver.bundle"
 fi
@@ -147,15 +227,25 @@ kext() { # name source-dir source define [extra defines...]
   codesign -f -s - "$OUT/$name.kext"
 }
 if want kexts; then
-  # 5. NMXAccel.kext (kexts/NVRM/accel/nvrm-accel.cpp with -DNMX_ACCEL)
-  if [ "$TARGET_MACOS" = 26 ]; then kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL -DNM_TAHOE -DNMX_NOMETAL_FALLBACK
-  else kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL; fi
-  # 5b. NMXAGDC.kext (kexts/NVRMAGDC/nvrm-agdc.cpp with -DNMX_AGDC): the AppleGraphicsDeviceControl WindowServer asks
-  # (command 0x980) for the framebuffers it builds display pipes for; lists IntelXeFB.
-  kext NMXAGDC "$NM/kexts/NVRMAGDC" nvrm-agdc.cpp NMX_AGDC
+  # 5. NMXAccel.kext & 5b. NMXAGDC.kext compiled in parallel (each TU uses -c -> clang-cache CAS)
+  (
+    if [ "$TARGET_MACOS" = 26 ]; then kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL -DNM_TAHOE -DNMX_NOMETAL_FALLBACK
+    else kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL; fi
+  ) &
+  pid_accel=$!
+  (
+    kext NMXAGDC "$NM/kexts/NVRMAGDC" nvrm-agdc.cpp NMX_AGDC
+  ) &
+  pid_agdc=$!
+  rc_accel=0; rc_agdc=0
+  wait "$pid_accel" || rc_accel=$?
+  wait "$pid_agdc" || rc_agdc=$?
+  if [ "$rc_accel" -ne 0 ] || [ "$rc_agdc" -ne 0 ]; then
+    exit 1
+  fi
 fi
 
-if want plugin; then
+if want plugin || want plugin-only; then
   # 6. /Library/GPUBundles/nvmtl: the ICD the plugin dlopens for vendor 0x8086 and the allow-list
   if [ -n "${ANV_DYLIB:-}" ]; then
     echo "== nvmtl/"

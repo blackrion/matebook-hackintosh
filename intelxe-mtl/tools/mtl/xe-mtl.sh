@@ -95,7 +95,7 @@ if [[ $cmd == status ]]; then
 fi
 
 check_bundle() {
-    local name path binary names=IntelXe
+    local name path binary ftype names=IntelXe
     [[ -s $bundle/SHA256SUMS.txt ]] || die "Missing checksums"
     (cd "$bundle" && shasum -a 256 -c SHA256SUMS.txt)
     if [[ $cmd != stage1 ]]; then
@@ -103,21 +103,29 @@ check_bundle() {
         names="$names NMXAccel NVMTLDriver"
         [[ -f $bundle/GPUBundles/nvmtl/libvulkan_intel.dylib ]] || die "Missing libvulkan_intel.dylib"
         for path in "$bundle"/GPUBundles/nvmtl/*.dylib; do
-            [[ -f $path ]] && file -b "$path" | grep -E 'Mach-O.*x86_64' || die "Expected x86_64 Mach-O: $path"
+            [[ -f $path ]] || die "Expected x86_64 Mach-O: $path"
+            ftype=$(file -b "$path")
+            [[ $ftype == *Mach-O*x86_64* ]] || die "Expected x86_64 Mach-O: $path"
+            echo "$ftype"
             codesign --verify --deep --strict "$path"
         done
         [[ $cmd == stage2 ]] || names="$names IntelXeFB NMXAGDC"
     fi
+    local plists=()
     for name in $names; do
         case $name in
             NVMTLDriver) path=$bundle/GPUBundles/$name.bundle ;;
             *) path=$bundle/kexts/$name.kext ;;
         esac
         binary=$path/Contents/MacOS/$name
-        plutil -lint "$path/Contents/Info.plist"
-        [[ -f $binary ]] && file -b "$binary" | grep x86_64 || die "Missing x86_64 binary $binary"
+        plists+=("$path/Contents/Info.plist")
+        [[ -f $binary ]] || die "Missing x86_64 binary $binary"
+        ftype=$(file -b "$binary")
+        [[ $ftype == *x86_64* ]] || die "Missing x86_64 binary $binary"
+        echo "$ftype"
         [[ $name == IntelXe ]] || codesign --verify --deep --strict "$path"
     done
+    plutil -lint "${plists[@]}"
 }
 
 check_host() {
@@ -221,16 +229,26 @@ capture() {
     shift
     "$@" >"$out/$dest.txt" 2>&1 || echo "Warning: $dest incomplete" >&2
 }
-live=$(python3 - "$root" <<'PY'
+compute_live() {
+    if [[ $root == / ]]; then
+        live=1
+    elif [[ -z ${PYTHONPATH:-} ]]; then
+        if [[ -e $root/Library && $root/Library -ef /Library ]]; then live=1; else live=0; fi
+    else
+        live=$(python3 - "$root" <<'PY'
 import os, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 lib = root / 'Library'
 print(int(root == Path('/') or (lib.exists() and os.path.samefile(lib, '/Library'))))
 PY
-)
+        )
+    fi
+}
+live=auto
 case $cmd in
     check)
+        compute_live
         if [[ $live == 1 ]]; then check_host; else echo "Offline: skipping host checks"; fi
         check_bundle; exit ;;
     verify) verify; exit ;;
@@ -252,6 +270,7 @@ case $cmd in
         exit ;;
 esac
 if [[ $apply == 1 ]]; then
+    compute_live
     if [[ $live == 1 ]]; then
         [[ $skip == 0 ]] || die "Cannot skip live AuxKC rebuild"
         [[ $(id -u) == 0 ]] || die "Run with sudo"
@@ -262,13 +281,17 @@ fi
 
 # Keep plist parsing, snapshot metadata and the filesystem transaction together.
 python3 - "$cmd" "$root" "$efi" "$bundle" "$backup" "$apply" "$skip" "$live" "$effective" <<'PY'
-import datetime, fcntl, hashlib, json, os, plistlib, shutil, subprocess, sys, tempfile
+import datetime, fcntl, hashlib, json, os, plistlib, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 cmd, root, volume, bundle, backup, apply, skip, live, effective = sys.argv[1:]
 root, bundle = Path(root).resolve(strict=True), Path(bundle).resolve()
-live, apply = live == '1', apply == '1'
 lib = root / 'Library'
+if live == 'auto':
+    live = root == Path('/') or (lib.exists() and os.path.samefile(lib, '/Library'))
+else:
+    live = live == '1'
+apply = apply == '1'
 store = lib / 'Application Support/intelxe-mtl-backups'
 guid = '7C436110-AB2A-4BBB-A880-FE41995C9F82'
 flags = dict(stage1='-intelxe_off xeprobe=0x7d55',
@@ -519,9 +542,36 @@ for name, src in sources.items():
         print('Install', targets[name])
     else:
         print(targets[name], '<-', src if src is not None else 'remove')
+NVMTL_RUNTIME_CACHES = ('spvcache', 'aircache', 'vkpcache')
+
+def tree_fingerprint(path):
+    if path is None or not path.exists():
+        return None
+    if path.is_file():
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+        return {'.': 'F:' + digest.hexdigest()}
+    entries = {}
+    for item in sorted(path.rglob('*')):
+        rel = str(item.relative_to(path))
+        if item.is_symlink():
+            entries[rel] = 'L:' + os.readlink(item)
+        elif item.is_dir():
+            entries[rel] = 'D'
+        elif item.is_file():
+            digest = hashlib.sha256()
+            with item.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            entries[rel] = 'F:' + digest.hexdigest()
+    return entries
+
 extensions_changed = full and any(
-    path.parent == lib / 'Extensions' and (path.exists() or sources[name] is not None)
-    for name, path in targets.items())
+    tree_fingerprint(path) != tree_fingerprint(sources[name])
+    for name, path in targets.items()
+    if path.parent == lib / 'Extensions')
 if extensions_changed:
     if live and skip == '0':
         print('Rebuild AuxKC atomically with kmutil create -n aux')
@@ -533,23 +583,78 @@ if not apply:
     sys.exit(0)
 
 def copy(src, dst, on_efi):
-    run(['cp', '-R' if on_efi else '-pR', str(src), str(dst)])
+    if on_efi:
+        run(['cp', '-R', str(src), str(dst)])
+        return
+    same_dev = False
+    try:
+        same_dev = os.stat(src).st_dev == os.stat(dst.parent).st_dev
+    except OSError:
+        same_dev = False
+    if same_dev:
+        res = subprocess.run(['cp', '-cpR', str(src), str(dst)], stderr=subprocess.DEVNULL)
+        if res.returncode == 0:
+            return
+        if os.path.lexists(dst):
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                shutil.rmtree(dst, ignore_errors=True)
+            else:
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
+    run(['cp', '-pR', str(src), str(dst)])
+
+def copy_excluding_caches(src, dst, on_efi):
+    dst.mkdir(parents=True, exist_ok=True)
+    for child in sorted(src.iterdir()):
+        if child.name in NVMTL_RUNTIME_CACHES:
+            continue
+        copy(child, dst / child.name, on_efi)
 
 def snapshot():
     snap.mkdir(mode=0o700)
     present = {name: path.exists() for name, path in targets.items()}
     for name, path in targets.items():
         if present[name]:
-            copy(path, snap / name, oc in path.parents)
+            if name == 'nvmtl' and path.is_dir():
+                copy_excluding_caches(path, snap / name, False)
+            else:
+                copy(path, snap / name, oc in path.parents)
     metadata = dict(stage=stage, root=str(root), efi=str(efi), present=present,
                     sha256=manifest(snap))
     if live:
         metadata['kern.bootargs'] = effective
     (snap / 'snapshot.json').write_text(json.dumps(metadata))
 
+def strip_quarantine_and_chmod(target: Path):
+    def _apply_one(p: Path):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            return
+        mode = stat.S_IMODE(st.st_mode)
+        new_mode = (mode | 0o444) & ~0o022
+        if stat.S_ISDIR(st.st_mode) or (mode & 0o111):
+            new_mode |= 0o111
+        if new_mode != mode:
+            os.chmod(p, new_mode)
+        try:
+            if 'com.apple.quarantine' in os.listxattr(p, follow_symlinks=False):
+                os.removexattr(p, 'com.apple.quarantine', follow_symlinks=False)
+        except (AttributeError, OSError):
+            pass
+    _apply_one(target)
+    if target.is_dir() and not target.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(target):
+            dp = Path(dirpath)
+            for d in dirnames:
+                _apply_one(dp / d)
+            for f in filenames:
+                _apply_one(dp / f)
+
 # Keep originals on their own volumes until config.plist commits.
 def deploy():
-    temps, undo = [], []
+    temps, undo, moved_caches = [], [], []
     committed = False
     library_items = [name for name, path in targets.items() if oc not in path.parents]
     try:
@@ -571,23 +676,40 @@ def deploy():
                 if name in ('config.plist', 'intelxe-guard.plist'):
                     lint(new)
             elif src:
-                copy(src, new, on_efi)
+                if name == 'nvmtl' and src.is_dir() and any(os.path.lexists(src / c) for c in NVMTL_RUNTIME_CACHES):
+                    copy_excluding_caches(src, new, on_efi)
+                else:
+                    copy(src, new, on_efi)
             if src is not None and not on_efi and not rollback:
-                subprocess.run(['xattr', '-dr', 'com.apple.quarantine', str(new)],
-                               stderr=subprocess.DEVNULL)
                 if os.geteuid() == 0:
                     run(['chown', '-R', 'root:wheel', str(new)])
-                run(['chmod', '-R', 'a+rX,go-w', str(new)])
+                strip_quarantine_and_chmod(new)
             if dst.exists():
                 if name == 'config.plist':
                     copy(dst, old, True)
                 else:
                     os.rename(dst, old)
             undo.append((dst, old))
+            if name == 'nvmtl' and src is not None and old.is_dir():
+                for cache_name in NVMTL_RUNTIME_CACHES:
+                    old_cache = old / cache_name
+                    new_cache = new / cache_name
+                    if old_cache.is_dir() and not old_cache.is_symlink() and not os.path.lexists(new_cache):
+                        os.rename(old_cache, new_cache)
+                        moved_caches.append((cache_name, old, new, dst))
             if src is not None:
                 os.replace(new, dst)
         committed = True
     except BaseException:
+        for cache_name, old_dir, new_dir, target_dst in reversed(moved_caches):
+            for cur_parent in (target_dst, new_dir):
+                cur_cache = cur_parent / cache_name
+                if cur_cache.is_dir() and not cur_cache.is_symlink() and not os.path.lexists(old_dir / cache_name):
+                    try:
+                        os.rename(cur_cache, old_dir / cache_name)
+                        break
+                    except BaseException as error:
+                        print('Cache restore failed for', cur_cache, error, file=sys.stderr)
         for dst, old in reversed(undo):
             try:
                 if dst.is_dir():

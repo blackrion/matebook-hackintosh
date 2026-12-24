@@ -38,7 +38,7 @@ class HacktionCLI(unittest.TestCase):
     def test_help_and_dispatch(self):
         self.assertEqual(self.invoke("--help"), 0)
         self.assertIn("Hacktion Whole-System Native Mac Parity Orchestrator", self.stdout.getvalue())
-        for cmd in ("drift", "status", "gate", "check", "bench", "build", *EXTENSIONS):
+        for cmd in ("drift", "status", "gate", "check", "bench", "build", "test", "run", "bootstrap", *EXTENSIONS):
             self.assertIn(cmd, self.stdout.getvalue())
         parser = cli["build_parser"]()
         for cmd, field, default in (("status", "json", False), ("check", "scope", "all"),
@@ -64,6 +64,9 @@ class HacktionCLI(unittest.TestCase):
             self.assertEqual(self.invoke("gate", "--offline"), 17)
             call.assert_called_with([sys.executable, "-B", str(NATIVE / "tools/perf-suite/native_mac_gate.py"),
                                      "--offline"])
+            self.assertEqual(self.invoke("gate", "--fast"), 17)
+            call.assert_called_with([sys.executable, "-B", str(NATIVE / "tools/perf-suite/native_mac_gate.py"),
+                                     "--fast"])
 
     def test_output_and_gate_json(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as run:
@@ -92,6 +95,8 @@ class HacktionCLI(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][-2:], ["--only", "IntelXeFB"])
             for key in ("OUT", "FASTBUILD_OUT"):
                 self.assertEqual(run.call_args.kwargs["env"][key], str(Path(tmp).resolve()))
+            self.assertEqual(self.invoke("build", "--only", "plugin", "--output", tmp), 9)
+            self.assertEqual(run.call_args.args[0][-1], "plugin-only")
             self.assertEqual(self.invoke("bench", "qos"), 1)
             self.assertEqual(run.call_args.args[0][-3:], ["tools/perf-suite/scheduler_qos_bench.py",
                                                          "--quick", "--json"])
@@ -167,6 +172,25 @@ class HacktionCLI(unittest.TestCase):
     def test_status_redaction(self):
         self.assertEqual(cli["_sanitize_bootargs"]("-hctput private=value amfi=0x80 flmhpmepp=256 hcboost=8"),
                          dict(architectural_flags=["-hctput", "hcboost=8"], amfi_relaxed=True))
+
+    def test_new_dev_loop_commands(self):
+        self.assertEqual(self.invoke("test", "--list", "--json"), 0)
+        self.assertIn('"total":', self.stdout.getvalue())
+        self.assertEqual(self.invoke("run"), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "NVMTLDriver.bundle"
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            (bundle / "Contents/MacOS/NVMTLDriver").write_bytes(b"stub")
+            interpose_dir = Path(tmp) / "interpose"
+            interpose_dir.mkdir()
+            (interpose_dir / "nvmtl_interpose.dylib").write_bytes(b"stub")
+            with patch("hacktion_lib.dev_runner.ensure_interpose_dylib",
+                       return_value=interpose_dir / "nvmtl_interpose.dylib"):
+                self.assertEqual(
+                    self.invoke("run", "--plugin", str(bundle), "--dry-run", "--", "/usr/bin/true"),
+                    0,
+                )
+                self.assertIn("DYLD_INSERT_LIBRARIES", self.stdout.getvalue())
 
 
 if __name__ == "__main__":
