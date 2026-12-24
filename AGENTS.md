@@ -11,7 +11,7 @@
   - `matebook14-native/`（**全新零包袱整机原生平台与 120 Hz 评测主力模块**）：彻底告别旧项目元脚本包袱，以零二进制入库树构建 MateBook 14 2024（`FLMH-XX-PCB`）可验证源码 ACPI（剔除遗留 `PNLF`；板级 ACPI/HWP/SMC 与集成补丁保留上游及 `blackrion` 原始版权归属做派生净树重构）、下一代板级驱动 `FLMHPlatform`（默认运行宿主核心算术/策略单测，传入 `LILU`/`MKSDK`/`VSMC_SDK` 时完整编译链接 kext）、极简硬件集成清单，以及独立新编写的对标并超越 `Snapdragon-Hackintosh` 的 **120 Hz Liquid Glass 拖窗、UMA 带宽、21 项像素契约与六层流畅度门禁套件**（`tools/frame-pacing/`、`tools/perf-suite/`、`tools/verify.py`）。
 - **本地只读参考与忽略目录（Local Read-Only Reference & Gitignored Directories — 严禁入库或写入）**：
   - `Snapdragon-Hackintosh/`（只读参考仓）：`sqlsec/Snapdragon-Hackintosh` 裸机 ARM64 原生架构参考（`X1EGpuDcvsPolicy`、`X1ESurfaceFence`、`X1EFrameTrace` 与帧节拍门禁标杆）。
-  - `hackintosh-matebook14-tahoe/`（只读冻结旧仓）：历史整机仓库，已退居只读参考，不再作为主线演进目录（保留既有未提交资料不删除）。
+  - `hackintosh-matebook14-tahoe/`（已归档移除）：历史整机仓库，已于 2026-12-24 完整归档至 `/Users/rains/Archives/hackintosh-matebook14-tahoe-20261224.tar.gz`（含 `.git`、未提交改动与 `refs/t3/`）并移出工作区；保留 `.gitignore` 忽略项与 `matebook14-native` 版权来源及冻结路径防误写保护。
   - `mtl-scheduler-lab/`、`qos-study/`（只读兼容镜像）：保留原始路径以兼容本机外部脚本（如 `mtl-cpu`），主线评测统一在 `matebook14-native/tools/perf-suite/` 进行。
   - `efi-backup-*`：只读 EFI 备份目录，**严禁修改或删除**。
 - `hacktion`、`fastbuild`、`.devtools/`：根工作区统一只读诊断/门禁/评测编排 CLI、带 `st_dev-st_ino` `flock` 并发互斥保护的 `clang-cache` 快速构建包装器与本地工具链缓存。
