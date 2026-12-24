@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from build_s0ix import HERE, OUT, NAME, prepare, verify
+from build_s0ix import HERE, OUT, NAME, VERSION, prepare, verify
 
 ACPI = HERE.parents[2] / "board/flmh-2024/acpi"
 sys.path.insert(0, str(ACPI))
@@ -19,7 +19,7 @@ GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 ARGS = ("-s0ixlpssd3 -s0ixecfilter -s0ixtpmidle s0ixltrignore=0x02000000 "
         "-s0ixl12 -s0ixl12noclkpm")
 TABLES = ("SSDT-DEEPIDLE.aml", "SSDT-LID-PRW0.aml", "SSDT-LIDWAKE.aml", "SSDT-PWRB-PRW0.aml")
-KEXT = dict(Enabled=True, Arch="x86_64", BundlePath=NAME, Comment="FLMH S0ixStandby 0.10.0 SN740 D0",
+KEXT = dict(Enabled=True, Arch="x86_64", BundlePath=NAME, Comment=f"FLMH S0ixStandby {VERSION} SN740 D0",
             ExecutablePath="Contents/MacOS/S0ixStandby", PlistPath="Contents/Info.plist",
             MinKernel="25.0.0", MaxKernel="")
 
@@ -69,6 +69,8 @@ def dependency(item, meta):
         raise ValueError("dependency metadata mismatch " + name)
     if name == "flmhplatform.kext" and meta["CFBundleVersion"] != "1.0.0":
         raise ValueError("wrong platform version")
+    if name == NAME.casefold() and meta["CFBundleVersion"] != VERSION:
+        raise ValueError("wrong S0ixStandby version")
 
 
 def baseline(config):

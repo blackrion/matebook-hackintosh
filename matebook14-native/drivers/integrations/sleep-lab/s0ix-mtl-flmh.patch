@@ -1,5 +1,5 @@
 diff --git a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
-index a35ad06..56ce1d4 100644
+index d65cf70..9f578fd 100644
 --- a/S0ixStandby/S0ixPci.cpp
 +++ b/S0ixStandby/S0ixPci.cpp
 @@ -14,11 +14,8 @@
@@ -24,7 +24,7 @@ index a35ad06..56ce1d4 100644
 
  #define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
 
-@@ -44,42 +42,411 @@
+@@ -44,70 +42,449 @@ static inline void snCat(char *buf, size_t cap, size_t &n, int r)
  // -s0ixpcidump
  // ---------------------------------------------------------------------------
 
@@ -438,7 +438,26 @@ index a35ad06..56ce1d4 100644
  		UInt8 pcie = 0, pmc = 0;
  		if (!dev->findPCICapability(kIOPCIPCIExpressCapability, &pcie)) pcie = 0;
  		if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pmc)) pmc = 0;
-@@ -106,6 +473,16 @@ void S0ixStandby::setupPciDump()
+ 		// PCI Express functions, plus PCI functions with power management
+ 		// (e.g. the TCSS xHCI / Thunderbolt DMA at 00:0d.x have no PCIe capability).
+ 		if (!pcie && !pmc) continue;
+ 		PciRec &r = pci[pciCount++];
+ 		dev->retain();
+ 		r.dev = dev;
+ 		r.vid = (uint16_t)id; r.did = (uint16_t)(id >> 16);
+ 		r.bus = dev->getBusNumber(); r.slot = dev->getDeviceNumber(); r.fn = dev->getFunctionNumber();
+ 		r.pcieCap = pcie;
+ 		r.pmCap = pmc;
+ 		r.portType = pcie ? (uint8_t)((dev->configRead16(pcie + 2) >> 4) & 0xF) : 0xFF;
+ 		r.l1ssCap = r.ltrCap = 0;
+ 		if (pcie) {
+ 			IOByteCount off = 0;
+ 			r.l1ssCap = dev->extendedFindPCICapability((UInt32)kIOPCIExpressL1PMSubstatesCapability, &off) ? (uint16_t)off : 0;
+ 			off = 0;
+ 			r.ltrCap = dev->extendedFindPCICapability((UInt32)kIOPCIExpressLatencyTolerenceReportingCapability, &off) ? (uint16_t)off : 0;
+ 		}
+ 		r.client = dev->getClient() != nullptr;
+ 	}
  	it->release();
  	for (uint32_t k = 0; k < pciCount; k++) pciCapture(pci[k]);
  	if (pciDump) publishPci("PCIe link PM (awake)", false);
@@ -452,17 +471,25 @@ index a35ad06..56ce1d4 100644
 +		IOLockUnlock(l12Lock);
 +	}
 +	OSSafeReleaseNULL(ssram);
+ 	setupSata();
  	if (l12Enabled) l12Setup();
  }
 
-@@ -170,14 +547,16 @@
+ // L1 PM Substates Control 2: T_POWER_ON scale bits 1:0 (2/10/100 us), value bits 7:3.
+@@ -177,28 +554,30 @@ void S0ixStandby::publishPci(const char *key, bool atSleep)
  // Sleep action: after d3Enter / LAN / SOL, i.e. the state the halt will see.
  void S0ixStandby::pciSleep()
  {
  	for (uint32_t k = 0; k < pciCount; k++) {
  		PciRec &r = pci[k];
  		r.sleepValid = false;
+ 		r.sleepSkipped = false;
  		if (!r.dev) continue;
+ 		// A config read to a function behind a PCIe link brings the link out of
+ 		// L1 / L1.2 at the sleep action, and on some platforms it doesn't go back:
+ 		// ThinkPad E16 Gen 3, both NVMe root ports with L1.2 -> package PC3 99 %,
+ 		// SLP_S0 0 (#14). Bus 0 has no link to wake. Bit 8 reads them anyway.
+ 		if (r.bus != 0 && !(pciDumpMask & 8)) { r.sleepSkipped = true; continue; }
 +		FlmhDumpGuard guard(r.bus == 1 && !r.slot && !r.fn ? l12Lock : nullptr);
 +		if (guard.lock && (!l12EpOn || l12Stopping)) continue;
  		r.pmSleep = r.pmCap ? r.dev->configRead16(r.pmCap + 4) : 0xFFFF;
@@ -472,7 +499,15 @@ index a35ad06..56ce1d4 100644
  		r.sleepValid = true;
  	}
  }
-@@ -206,6 +585,14 @@ static const LtrName kLtrAdl[] = {
+
+ // ---------------------------------------------------------------------------
+ // PMC per-IP LTR (read at the quiesce action) and s0ixltrignore
+ // ---------------------------------------------------------------------------
+ // The LTR registers live in the same 4 KB PMC page as the SLP_S0 counter
+ // when that counter is PWRM+0x193C (TGL / ADL-P / RPL-P). Names and order
+ // follow Linux intel_pmc_core cnp_ltr_show_map (TGL) / adl_ltr_show_map
+ // (ADL, RPL); the index in that list is also the LTR_IGNORE bit.
+@@ -219,6 +598,14 @@ static const LtrName kLtrAdl[] = {
  	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
  	{"SOUTHPORT_G", 0x1B74},
  };
@@ -487,7 +522,7 @@ index a35ad06..56ce1d4 100644
  static const uint32_t kLtrIgnoreOff = 0x1B0C, kLtrCurPlt = 0x1B50, kLtrAggr = 0x1B54;
  static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
 
-@@ -213,6 +600,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
+@@ -226,6 +613,7 @@ static const LtrName *ltrMap(uint32_t model, uint32_t &count)
  {
  	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
  	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
@@ -495,7 +530,7 @@ index a35ad06..56ce1d4 100644
  	count = 0;
  	return nullptr;
  }
-@@ -280,6 +668,27 @@ void S0ixStandby::setupLtrIgnore()
+@@ -293,6 +681,27 @@ void S0ixStandby::setupLtrIgnore()
  {
  	if (!ltrIgnoreMask) return;
  	char buf[200];
@@ -523,7 +558,7 @@ index a35ad06..56ce1d4 100644
  	if (!ltrPageOk()) {
  		setProperty("LTR ignore", "s0ixltrignore set, but no PMC LTR map for this CPU (TGL/ADL/RPL only)");
  		ltrIgnoreMask = 0;
-@@ -305,22 +714,20 @@ void S0ixStandby::setupLtrIgnore()
+@@ -318,22 +727,20 @@ void S0ixStandby::setupLtrIgnore()
 
  void S0ixStandby::ltrIgnoreSleep()
  {
@@ -552,7 +587,7 @@ index a35ad06..56ce1d4 100644
  }
 
  // ---------------------------------------------------------------------------
-@@ -698,180 +1105,276 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
+@@ -729,180 +1136,276 @@ bool S0ixStandby::i219Eligible(const LanDev &l) const
  }
 
  // ---------------------------------------------------------------------------
@@ -995,7 +1030,7 @@ index a35ad06..56ce1d4 100644
 +	setProperty("PCI-PM L1.2 last sleep", buf);
  }
 diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
-index 12c1d75..1f52ca0 100644
+index 8a262d6..93e3169 100644
 --- a/S0ixStandby/S0ixStandby.cpp
 +++ b/S0ixStandby/S0ixStandby.cpp
 @@ -53,10 +53,8 @@
@@ -1009,17 +1044,17 @@ index 12c1d75..1f52ca0 100644
 +//              -s0ixl12 -s0ixl12noclkpm  FLMH RP10/SN740 D0 timing.
 +//                          -s0ixclkpm never changes Clock PM in this build.
  //              s0ixishdelay=S   -s0ixishpm bring-up not before S s awake (30)
- //              -s0ixtpmidle  once at start: firmware TPM (Intel PTT) CRB go idle and
- //                          locality relinquished, as Linux tpm_crb (S0ixTpm.cpp, #22)
-@@ -382,6 +380,7 @@ bool S0ixStandby::start(IOService *provider)
- 	pciDump = bootArg("-s0ixpcidump");
+ //              -s0ixsataslumber  at the Deep Idle sleep action, SATA ports with ALPE set
+ //                          get ASP (Slumber) and the idle link goes to Slumber, so
+@@ -448,6 +446,7 @@ bool S0ixStandby::start(IOService *provider)
+ 	if (sataDevslp) sataSlumber = true;   // DevSleep is entered from Slumber (CAP2.DESO)
  	l12Enabled = bootArg("-s0ixl12");
  	l12ClkPM = l12Enabled && bootArg("-s0ixclkpm");
 +	l12NoClkPM = l12Enabled && bootArg("-s0ixl12noclkpm");
  	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixltrignore", &m, sizeof(m))) ltrIgnoreMask = m; }
  	{ uint32_t d = 0; if (PE_parse_boot_argn("s0ixishdelay", &d, sizeof(d)) && d <= 3600) ishDelayS = d; }
  	if (!solPM) setProperty("SOL PCI PM", "off (-s0ixnosold3)");
-@@ -440,6 +439,15 @@ bool S0ixStandby::start(IOService *provider)
+@@ -506,6 +505,15 @@ bool S0ixStandby::start(IOService *provider)
  	cstateMask = cstateSupport(model);
  	if (bootArg("-s0ixnocst")) cstateMask = 0;
  	cpuModel = model;
@@ -1035,7 +1070,7 @@ index 12c1d75..1f52ca0 100644
  	lpmSupported = (model == 0x8Cu || model == 0x8Du || model == 0x97u || model == 0x9Au ||
  	                model == 0xBEu || model == 0xB7u || model == 0xBAu || model == 0xBFu);
  	setProperty("CPU model", (unsigned long long)model, 32);
-@@ -463,6 +471,11 @@ bool S0ixStandby::start(IOService *provider)
+@@ -529,6 +537,11 @@ bool S0ixStandby::start(IOService *provider)
  		publishTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::publishTimerFired);
  		if (publishTimer && workLoop->addEventSource(publishTimer) != kIOReturnSuccess)
  			OSSafeReleaseNULL(publishTimer);
@@ -1047,7 +1082,7 @@ index 12c1d75..1f52ca0 100644
  		if (d3Unbound) {
  			d3Lock = IOLockAlloc();
  			scanTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::scanTimerFired);
-@@ -527,7 +540,11 @@ bool S0ixStandby::start(IOService *provider)
+@@ -596,7 +609,11 @@ bool S0ixStandby::start(IOService *provider)
  	// after start() succeeds (IOService.cpp, IOInstallServiceSleepPlatformActions).
  	setProperty("IOPlatformSleepAction", (unsigned long long)kActionPriority, 32);
  	setProperty("IOPlatformWakeAction", (unsigned long long)kActionPriority, 32);
@@ -1058,9 +1093,9 @@ index 12c1d75..1f52ca0 100644
 +		setupLtrIgnore();
 +	}
  	setupTpm();
+ 	setupPme();
  	if (cstateMask || (pmcDump && counterPage) || gatingPtr || pm1EnPort || gpe0StsPort || traceByte ||
- 	    (pciDump && ltrPageOk())) {
-@@ -581,6 +598,8 @@ void S0ixStandby::stop(IOService *provider)
+@@ -651,6 +668,8 @@ void S0ixStandby::stop(IOService *provider)
  		battTimer->cancelTimeout();
  		if (workLoop) workLoop->removeEventSource(battTimer);
  	}
@@ -1069,7 +1104,7 @@ index 12c1d75..1f52ca0 100644
  	IOService::stop(provider);
  }
 
-@@ -591,6 +610,9 @@ void S0ixStandby::free()
+@@ -661,6 +680,9 @@ void S0ixStandby::free()
  		IOSimpleLockFree(l);
  	}
  	OSSafeReleaseNULL(publishTimer);
@@ -1079,7 +1114,7 @@ index 12c1d75..1f52ca0 100644
  	OSSafeReleaseNULL(scanTimer);
  	OSSafeReleaseNULL(liveTimer);
  	OSSafeReleaseNULL(gpuTimer);
-@@ -1073,11 +1095,14 @@ void S0ixStandby::scanUnbound()
+@@ -1157,11 +1179,14 @@ void S0ixStandby::scanUnbound()
  		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
  		if (!dev)
  			continue;
@@ -1093,9 +1128,9 @@ index 12c1d75..1f52ca0 100644
 -		if (base == 0x06 || base == 0x03 || base == 0x05)   // bridges, display, memory: never
 +		if (base == 0x06 || base == 0x03 || base == 0x05 || base == 0x04)   // bridges, display, memory, multimedia/audio (SimpleHDA): never
  			continue;
- 		if (ishPM && dev->getBusNumber() == 0 && dev->getDeviceNumber() == 0x12 && dev->getFunctionNumber() == 0 &&
- 		    (dev->configRead32(kIOPCIConfigVendorID) & 0xFFFFu) == 0x8086u)
-@@ -2525,6 +2550,62 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
+ 		if (ishPM && dev->getBusNumber() == 0 && dev->getFunctionNumber() == 0 &&
+ 		    (dev->getDeviceNumber() == 0x12 || dev->getDeviceNumber() == 0x13) &&
+@@ -2660,6 +2685,62 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  }
 
@@ -1158,7 +1193,7 @@ index 12c1d75..1f52ca0 100644
  void S0ixStandby::onSleep()
  {
  	lastSleepType = 0;
-@@ -2553,8 +2634,19 @@ void S0ixStandby::onSleep()
+@@ -2688,8 +2769,19 @@ void S0ixStandby::onSleep()
  	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
  	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
@@ -1177,10 +1212,10 @@ index 12c1d75..1f52ca0 100644
 +			l12Capture(l12Trace.halt); // SleepAction only, never interrupt-off Quiesce
 +		IOLockUnlock(l12Lock);
 +	}
- 	if (pciDump) pciSleep();
- 	lpmSleepValid = false;
- 	// The LPM registers sit in the same PMC page as the SLP_S0 counter only
-@@ -2598,6 +2690,23 @@ void S0ixStandby::onSleep()
+ 	if (pciDump && (pciDumpMask & 1)) pciSleep();
+ 	if (lastSleepType == kSleepTypeDeepIdle) sataSlumberSleep();
+ 	if (pciDump && (pciDumpMask & 4)) sataSleep();
+@@ -2737,6 +2829,23 @@ void S0ixStandby::onSleep()
  void S0ixStandby::onWake()
  {
  	trace(kTraceWakeStart);
@@ -1202,9 +1237,9 @@ index 12c1d75..1f52ca0 100644
 +		IOLockUnlock(l12Lock);
 +	}
  	ecFilterWake();
- 	// First: give RTC wakes back before anything else runs.
- 	if (rtcBlocked) {
-@@ -2608,7 +2717,18 @@ void S0ixStandby::onWake()
+ 	pmeWake();         // read-only, before any driver clears PME_Status (#9)
+ 	sataEarlyWake();   // read-only, before anything touches the SATA port (#30)
+@@ -2749,7 +2858,18 @@ void S0ixStandby::onWake()
  		rtcBlockCount++;
  	}
  	ltrIgnoreWake();
@@ -1224,7 +1259,7 @@ index 12c1d75..1f52ca0 100644
  	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
  	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
  	// switch it off for the whole session when ACPI had already re-enabled it,
-@@ -2690,6 +2810,27 @@ void S0ixStandby::onWake()
+@@ -2839,6 +2959,27 @@ void S0ixStandby::onWake()
  		publishTimer->setTimeoutMS(500);
  }
 
@@ -1252,7 +1287,7 @@ index 12c1d75..1f52ca0 100644
  void S0ixStandby::publishTimerFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	S0ixStandby *self = OSDynamicCast(S0ixStandby, owner);
-@@ -2798,6 +2939,7 @@ void S0ixStandby::publish()
+@@ -2959,6 +3100,7 @@ void S0ixStandby::publish()
  	}
  	lastResUs = residencyUs;
  	publishBlockers();
@@ -1260,10 +1295,10 @@ index 12c1d75..1f52ca0 100644
  	publishGPU();
  	publishDisplay();
  	publishLog();
-@@ -2810,13 +2952,10 @@ void S0ixStandby::publish()
- 		publishPci("PCIe link PM (awake)", false);
+@@ -2972,13 +3114,10 @@ void S0ixStandby::publish()
  	}
  	publishLtr();
+ 	if (pciDump) publishSata();
 -	if (l12Enabled && l12Ran) {
 -		char lb[192];
 -		snprintf(lb, sizeof(lb), "%u link(s) set to PCI-PM L1.2 for the halt (CLKREQ# enabled on %u by -s0ixclkpm), %u already on, %u skipped (endpoint not in D3hot)",
@@ -1279,7 +1314,7 @@ index 12c1d75..1f52ca0 100644
  		snprintf(lb, sizeof(lb), "LTR_IGNORE 0x%08x -> 0x%08x for the halt, restored at wake", ltrIgnoreSaved, ltrIgnoreHalt);
  		setProperty("LTR ignore last sleep", lb);
 diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
-index dead6d2..7927a95 100644
+index 076207e..05f5683 100644
 --- a/S0ixStandby/S0ixStandby.hpp
 +++ b/S0ixStandby/S0ixStandby.hpp
 @@ -29,6 +29,8 @@ class S0ixStandby : public IOService {
@@ -1291,7 +1326,7 @@ index dead6d2..7927a95 100644
  	void stop(IOService *provider) override;
  	void free() override;
 
-@@ -167,6 +169,33 @@ private:
+@@ -170,6 +172,33 @@ private:
  	void publishHpet(uint32_t mask);
  	bool readCounter(uint64_t &value);
 
@@ -1325,10 +1360,10 @@ index dead6d2..7927a95 100644
  	// Everything publish() needs, copied at wake. A dark wake may go back to
  	// sleep within the same second, before the delayed publish runs; the next
  	// sleep then overwrites the live fields, but not this snapshot.
-@@ -380,20 +409,43 @@ private:
- 	PciRec pci[kMaxPci] {};
- 	uint32_t pciCount {0};
- 	bool pciDump {false}, pciScanned {false};
+@@ -390,20 +419,43 @@ private:
+ 	// 1 config reads at the sleep action (bus 0 only), 2 PMC LTR at the halt,
+ 	// 4 SATA/AHCI reads, 8 with 1: also functions behind a PCIe link (#14)
+ 	uint32_t pciDumpMask {7};
 -	// -s0ixl12: PCI-PM L1.2 on root-port links for the halt (S0ixPci.cpp)
 -	static constexpr uint32_t kMaxL12 = 6;
 -	struct L12Link {
@@ -1380,7 +1415,7 @@ index dead6d2..7927a95 100644
  	void setupPciDump();
  	void pciCapture(PciRec &r);
  	void pciSleep();
-@@ -403,6 +455,7 @@ private:
+@@ -413,6 +465,7 @@ private:
  	uint32_t ltrAtHalt[(0x1C10 - 0x1B00) / 4] {};
  	bool ltrHaltValid {false};
  	uint32_t ltrIgnoreMask {0}, ltrIgnoreSaved {0}, ltrIgnoreHalt {0};
