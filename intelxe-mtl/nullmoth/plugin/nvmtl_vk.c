@@ -11059,8 +11059,9 @@ int nvmtl_vk_cmd_image_to_host_scan(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *h
 
 int nvmtl_vk_cmd_uma_snapshot(nvk_cmdbuf *c, nvk_image *img, nvk_buffer *hb, size_t row_bytes)
 {
-    if (!g_integrated || g_vendor != 0x8086 || !c || !c->shared_sync || c->sync_failed ||
-        !img || !img->shared_surface || !img->shared_sid || !hb || !hb->map || hb->noncoherent) return -1;
+    if (!g_integrated || g_vendor != 0x8086 || !c || c->dead || !c->shared_sync || c->sync_failed ||
+        !img || !img->shared_surface || !img->shared_sid || !nvmtl_sub_is_done(img->upload_hold) ||
+        !hb || !hb->map || hb->noncoherent) return -1;
     // This private destination is read only after the writer fence. The upload was
     // submitted to g_queue with its transfer barrier. The writer imports its fence
     // and submit_finish reaps the upload, keeping its pages pinned until it lands.

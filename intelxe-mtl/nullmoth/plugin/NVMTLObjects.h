@@ -165,7 +165,7 @@ extern id gNVMTLMainDevice;
   // NVMTL_LOCK_V2 (nvmtl_plock.h): the submit-ahead pass is inside this command buffer (busy) / it has finished or is
   // finishing (fin); it is in nvmtl_pending_buffers (pending, under the state lock)
   int _v2busy, _v2fin; BOOL _v2pending;
-  BOOL _umaRegisteredWrites;   // set and checked under the pending surface writer lock
+  BOOL _umaRegisteredWrites;   // release-stored under pending surface writer lock; acquire-loaded on finish
   NSCondition *_completionCondition;
   dispatch_group_t _callbackGroup, _scheduledGroup;
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
