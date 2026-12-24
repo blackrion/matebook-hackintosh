@@ -1,6 +1,6 @@
-# VideoToolbox codecs on the B580
+# VideoToolbox codecs on IntelXe (Arc B580 & Meteor Lake)
 
-VideoToolbox decoder and encoder plug-ins that run on the B580's media engines through Vulkan Video (Mesa ANV from
+VideoToolbox decoder and encoder plug-ins that run on IntelXe media engines (**Arc B580** Xe2_HPM and **Meteor Lake `8086:7D55`** Xe_LPM+ Media GT1) through Vulkan Video (Mesa ANV from
 `/Library/GPUBundles/nvmtl/`), with libavcodec doing the bitstream and reference bookkeeping (H.264, HEVC, AV1 and VP9 decode
 can do without it: [`INTELXEDEC_DIRECT`](#direct-vulkan-video-decode-intelxedec_direct), on by default since 0.1.5). FFmpeg 9.0.2 with the
 patches in `ffmpeg/` (Vulkan decode and encode fixes) is used as shared libraries next to the plug-ins.
@@ -16,6 +16,14 @@ patches in `ffmpeg/` (Vulkan decode and encode fixes) is used as shared librarie
 they are Apple-signed, so the Metal plugin registers both libraries in-process (`VTRegisterVideoDecoderWithInfo` /
 `VTRegisterVideoEncoderWithInfo`, plugin fix28) in every process that loads it, VTDecoderXPCService included. Installed
 files: `/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib`, `libintelxevenc.dylib`, `libavcodec.63.dylib`, `libavutil.61.dylib`.
+
+## Meteor Lake (`8086:7D55`) status
+
+On Meteor Lake Xe_LPM+ (Media GT1, GuC 70.53.0 `mtl_guc_70.bin` + HuC 8.5.4 `mtl_huc_gsc.bin`; see [`docs/platforms/mtl/README.md`](../docs/platforms/mtl/README.md)):
+
+- **Verified on hardware (`metal-first`)**: 1080p H.264 hardware encode + decode roundtrip succeeds once `NVMTLDriver.bundle` is initialized in-process (both encoder and decoder report hardware acceleration active).
+- **Known gap (cold `direct` VT session)**: a standalone process that calls `VTCompressionSessionCreate` before loading `NVMTLDriver.bundle` still fails with `-12908` because macOS does not load third-party unsigned codec plug-ins from `/Library/Video/Plug-Ins` on cold discovery (`videotoolbox/tests/vt_cold_registration.c` isolates this behavior).
+- **Open validation**: full HEVC / AV1 / VP9 bit-exact decode conformance, BD-rate encode quality, and S0ix media resume remain open on MTL; the detailed measurements below are from the upstream **Arc B580** baseline.
 
 ## Files
 
