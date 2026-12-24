@@ -1,15 +1,118 @@
 #include "../nmx_v3_admission.hpp"
+#include "../../../NVRMAGDC/nvrm-agdc-k5.h"
+#include "../../../../../kernel/IntelXeFB/IntelXeCtm.hpp"
 #include <cassert>
 #include <cstdio>
 #include <thread>
+#define NMX_PACKED_HOST
+#include "../nvrm-accel.cpp"
+#undef NMX_PACKED_HOST
 using namespace NmxV3;
+
+static void packedTraceTest() {
+    PackedTrace::Window w{};
+    assert(!w.active(false, 10, true) && !w.until);
+    assert(!w.active(true, 10, false) && w.active(true, 11, true));
+    assert(!w.active(false, 12, false) && w.active(true, 3000010, false));
+    assert(!w.active(true, 3000011, false));
+    PackedTrace::Ring r{};
+    for (unsigned i = 1; i <= r.capacity + 2; ++i) assert(r.push({}) == i);
+    assert(r.overflow == 2 && r.rows[0].seq == r.capacity + 1 && r.rows[2].seq == 3);
+    r.update(1, PackedTrace::Flip, 33);
+    assert(!r.rows[0].cookie && r.dropped == 1);
+    assert(r.take() && !r.push({}) && r.dropped == 2);
+    r.release();
+    r.update(r.last, PackedTrace::Flip, 44);
+    assert(r.rows[1].cookie == 44 && r.rows[1].route == PackedTrace::Flip);
+}
 
 struct Request {
     unsigned sid, plane, format, width, height, pitch, cpp;
     uint64_t bytes;
     bool task, owner, descriptor;
 };
+static void transactionMatrix() {
+    xectm::Matrix m = {{0x3f800000,0xbe800000,0x3e000000,0, 0,0x3f400000,0,0, 0,0,0x3f000000,0}};
+    xectm::Request r;
+    assert(xectm::convert(m, {}, r) && r.active && r.version == 1);
+    assert(r.coeff[0] == 0x78009800 && r.coeff[1] == 0x28000000 && r.coeff[2] == 0xc00 && r.coeff[5] == 0x08000000);
+    assert(!xectm::convert(m, {{1}}, r) && !xectm::convert({}, {}, r));
+    m.value[7] = 1; assert(!xectm::convert(m, {}, r));
+    m.value[7] = 0x80000000; assert(xectm::convert(m, {}, r));
+    m.value[0] = 0x7fc00000; assert(!xectm::convert(m, {}, r));
+    m.value[0] = 0xff800000; assert(!xectm::convert(m, {}, r));
+}
+static uint32_t readU32(const uint8_t *p, unsigned off) {
+    return uint32_t(p[off]) | (uint32_t(p[off + 1]) << 8) | (uint32_t(p[off + 2]) << 16) | (uint32_t(p[off + 3]) << 24);
+}
+static uint64_t agdcPixelFormatToIop(uint32_t agdcFmt) {
+    // Exact bit mapping verified in IOPresentment::AGDCPixelFormatTypeToIOPresentment
+    return (uint64_t(agdcFmt & 0x30003u) << 32) | (uint64_t(agdcFmt & 0x40004u) << 34);
+}
+static void agdcK5PixelFormatTest() {
+    const uint32_t t[NVK5_TIMING_WORDS] = {
+        NVK5_TIMING_TAG, 798720000u, 2880u, 2928u, 2960u, 3250u,
+        1920u, 1944u, 1950u, 2048u, 120000u, 0u, 0u
+    };
+    struct NVAGDCFBExtCap in = {}, out = {};
+    in.fbIndex = 0; in.type = NVK5_CAP_PLANESCALER;
+    int why = 0; int32_t idx = -1;
+    // Default / BMG / 8-bit head: pixelFormats == 0 or NVK5_PIXFMT_BGRA -> BGRA only (0x10001)
+    struct nvk5_head hDef = { t, sizeof t, 0, 0 };
+    assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &in, sizeof in, &out, sizeof out, &hDef, 1, &why, &idx) == NVK5_R_CAPS);
+    assert(readU32(out.entry[0], 0x034) == NVK5_PIXFMT_BGRA && readU32(out.entry[0], 0x1bc) == NVK5_PIXFMT_BGRA);
+    assert(agdcPixelFormatToIop(readU32(out.entry[0], 0x034)) == kIopPixelFormatBgra);
+    assert((agdcPixelFormatToIop(readU32(out.entry[0], 0x034)) & kIopPixelFormatL10r) == 0);
+    // Legacy nvk5_answer wrapper keeps BGRA-only bit-for-bit
+    out = {};
+    assert(nvk5_answer(NVK5_CMD_FBCAPEX, &in, sizeof in, &out, sizeof out, t, sizeof t, &why) == NVK5_R_CAPS);
+    assert(readU32(out.entry[0], 0x034) == NVK5_PIXFMT_BGRA && readU32(out.entry[0], 0x1bc) == NVK5_PIXFMT_BGRA);
+    // MTL UMA packed10 head: BGRA | l10r (0x30003), without RGhA (0x40004)
+    out = {};
+    struct nvk5_head h10 = { t, sizeof t, 1024, NVK5_PIXFMT_BGRA | NVK5_PIXFMT_L10R };
+    assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &in, sizeof in, &out, sizeof out, &h10, 1, &why, &idx) == NVK5_R_CAPS);
+    assert(readU32(out.entry[0], 0x034) == 0x00030003u && readU32(out.entry[0], 0x1bc) == 0x00030003u);
+    assert(agdcPixelFormatToIop(readU32(out.entry[0], 0x034)) == (kIopPixelFormatBgra | kIopPixelFormatL10r));
+    assert(readU32(out.entry[0], 0x024) == 1920u && readU32(out.entry[0], 0x028) == 2880u);
+    assert(readU32(out.entry[0], 0x02c) == 1920u && readU32(out.entry[0], 0x030) == 2880u);
+}
 int main() {
+    agdcK5PixelFormatTest();
+    packedTraceTest();
+    transactionMatrix();
+    constexpr uint64_t kRghaMask = 0x0004000400000000ull;
+    assert(iopPixelFormatMask(false, false) == kIopPixelFormatsLegacy);
+    assert(iopPixelFormatMask(false, true) == kIopPixelFormatsLegacy);
+    assert(iopPixelFormatMask(true, false) == (kIopPixelFormatsLegacy | kIopPixelFormatBgra));
+    assert((iopPixelFormatMask(true, false) & kIopPixelFormatL10r) == 0);
+    assert((iopPixelFormatMask(true, false) & kRghaMask) == 0);
+    assert(iopPixelFormatMask(true, true) == (kIopPixelFormatsLegacy | kIopPixelFormatBgra | kIopPixelFormatL10r));
+    assert((iopPixelFormatMask(true, true) & kRghaMask) == 0);
+    for (unsigned op = 0; op <= 4; ++op) {
+        constexpr unsigned l10r = 0x6c313072;
+        assert(firstTile10(op, true, l10r, 4, true, true) == (op == 0 || op == 4));
+        assert(!firstTile10(op, false, l10r, 4, true, true));
+        assert(!firstTile10(op, true, l10r, 4, false, true));
+        assert(!firstTile10(op, true, l10r, 4, true, false));
+        assert(!firstTile10(op, true, l10r, 8, true, true));
+        assert(!firstTile10(op, true, 0x77333072, 4, true, true));
+        assert(!firstTile10(op, true, 0x42475241, 4, true, true));
+    }
+    const unsigned formats[] = {0x6c313072u, 0x77333072u};
+    for (unsigned fmt : formats) {
+        Request p = {1, 0, fmt, 64, 16, 256, 4, 4096, true, false, false};
+        Surface surface = {0, 64, 16, 256, 1, fmt};
+        assert(request(p, true) == Format && requestFormat(p, true, true) == Ok);
+        assert(primary10(true, 0, true, fmt, 4) == (fmt == 0x6c313072u));
+        assert(!primary10(true, 1, true, fmt, 4) && !primary10(true, 0, true, fmt, 8));
+        assert(!primary10(false, 0, true, fmt, 4) && !primary10(true, 0, false, fmt, 4));
+        assert(validate(p, surface, true, 4096, 0, 0, 4) == Ok);
+        assert(validate(p, surface, true, 4096, 0, 0, 8) == Format);
+        p.cpp = 8; assert(requestFormat(p, true, true) == Format);
+        p.cpp = 4; p.pitch = 252; surface.pitch = 252;
+        assert(validate(p, surface, true, 4096, 0, 0, 4) == Bounds);
+    }
+    assert(!packed10(0x5231306bu) && !packed10(0x42475241u));
     History h = {};
     Stats stats = {};
     uint64_t expected[Count] = {};

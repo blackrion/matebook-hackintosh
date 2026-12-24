@@ -307,6 +307,43 @@ static nvk_queue *nvmtl_device_queue(void) {
 /* NMXAccel's arm state from its I/O registry entry: the property NMXAutoArm the auto-arm keeps (nvrm-accel.cpp autoNote).
    debug.nmxaccelfb reads 1 in exactly these states: armed ("armed: ..."), and while the boot arm is pending ("waiting for
    IntelXeFB ...", "IntelXeFB published: arming"). */
+// CVPixelBuffer.h: l10r is little-endian ARGB2101010 (blue low).
+// RGB10A2 views and w30r (384..895) retain normal UMA import, but need
+// channel/range conversion before an XRGB2101010 plane can display them.
+static void nvmtl_color_sample(IOSurfaceRef, MTLPixelFormat, size_t, size_t, bool, int, int);
+static bool p10_mtl_device(void);
+// Scalar lifetime tags only. Do not retain a texture or allocate associated objects for diagnostics.
+@interface NVMTLTexture () { @public _Atomic uint64_t _p10Gen; } @end
+typedef struct { unsigned sid[8]; uint64_t producer[8]; } P10Part;
+@interface NVMTLCommandBuffer () { @public _Atomic uint64_t _p10CB; P10Part _p10Part; } @end
+typedef struct { uint64_t gen; unsigned sid, cc, mtl; } P10Surface;
+typedef struct { P10Surface surf; unsigned stage, index; bool writable; } P10Binding;
+typedef struct { uint64_t serial, lastDst, lastSrc; } P10Op;
+typedef struct { P10Op op; P10Binding slots[8]; } P10Encoder;
+@interface NVMTLRenderCommandEncoder () { @public P10Encoder _p10; } @end
+@interface NVMTLComputeCommandEncoder () { @public P10Encoder _p10; } @end
+@interface NVMTLBlitCommandEncoder () { @public P10Op _p10; } @end
+static void p10_import(NVMTLTexture *, MTLTextureDescriptor *, IOSurfaceRef, NSUInteger);
+static bool nvmtl_scanout_format(IOSurfaceRef surf, MTLPixelFormat fmt) {
+    const uint32_t fourcc = IOSurfaceGetPixelFormat(surf);
+    if (fourcc == 0x42475241u)
+        return fmt == MTLPixelFormatBGRA8Unorm || fmt == MTLPixelFormatBGRA8Unorm_sRGB;
+    if (fourcc != 0x6c313072u || fmt != MTLPixelFormatBGR10A2Unorm ||
+        IOSurfaceGetPlaneCount(surf) || IOSurfaceGetBytesPerElement(surf) != 4 ||
+        !nvmtl_vk_is_integrated() || nvmtl_vk_vendor() != 0x8086) return false;
+    static dispatch_once_t once;
+    static bool enabled;
+    dispatch_once(&once, ^{
+        io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXeFramebuffer"));
+        if (!fb) return;
+        CFTypeRef value = IORegistryEntryCreateCFProperty(fb, CFSTR("IntelXeFBPacked10"), kCFAllocatorDefault, 0);
+        enabled = value == kCFBooleanTrue;
+        if (value) CFRelease(value);
+        IOObjectRelease(fb);
+    });
+    return enabled;
+}
+
 static bool nvmtl_accel_armed_registry(void)
 {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
@@ -1675,6 +1712,8 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                 objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
             id<MTLTexture> result = [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache pool:pool retired:retired];
             if (pool && nvmtl_vk_backend_lost()) [pool trim:0 lost:YES pressure:NO retired:retired];
+            if (result && surf && !plane && nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086)
+                p10_import((NVMTLTexture *)result, d, surf, plane);
             return result;
         }
     } @finally {
@@ -1693,6 +1732,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     if (nvmtl_y422_is_format((uint32_t)d.pixelFormat)) {   // a video frame (yuv422): decoded on use, never cached or written back
         if (!surf || w != IOSurfaceGetWidthOfPlane(surf, (uint32_t)plane) || h != IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane)) { nvlog("4:2:2 texture over an IOSurface plane: size mismatch or no surface - nil"); return nil; }
         id<MTLTexture> made = nvmtl_make_y422_texture(d, t, surf, plane);
+        nvmtl_color_sample(surf, d.pixelFormat, w, h, false, -2, -2);
         if (made) { static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 4)
                 nvlog("4:2:2 texture over IOSurface %u plane %lu ('%c%c%c%c' %zux%zu, %zu bytes/row): decoded on the CPU when the surface's seed moves",
                       (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, (char)(IOSurfaceGetPixelFormat(surf) >> 24), (char)(IOSurfaceGetPixelFormat(surf) >> 16),
@@ -1700,7 +1740,10 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
         return made;
     }
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
-    if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
+    if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) {
+        nvmtl_color_sample(surf, d.pixelFormat, w, h, false, -2, -2);
+        return nil;
+    }
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
     NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
     const BOOL share = surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_is_integrated() && nvmtl_vk_surface_share_on();
@@ -1733,10 +1776,11 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
         nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086 && nvmtl_scanout_on() &&
         surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1 && d.textureType == MTLTextureType2D &&
         d.depth == 1 && d.arrayLength == 1 && d.sampleCount == 1 && d.mipmapLevelCount == 1 &&
-        (d.pixelFormat == MTLPixelFormatBGRA8Unorm || d.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) &&
+        nvmtl_scanout_format(surf, d.pixelFormat) &&
         bpp == 4 && w >= 640 && h >= 480 && w <= 16384 && h <= 16384 && !(((w * 4 + 63) & ~63u) & 127) &&
-        IOSurfaceGetPixelFormat(surf) == 0x42475241u && IOSurfaceGetBytesPerElement(surf) == 4 &&
+        IOSurfaceGetBytesPerElement(surf) == 4 &&
         IOSurfaceGetWidth(surf) == w && IOSurfaceGetHeight(surf) == h;
+    nvmtl_color_sample(surf, d.pixelFormat, w, h, candidate, -2, -2);
     const uint32_t seed = share ? IOSurfaceGetSeed(surf) : 0;
     BOOL shared = NO;
     // Both the process and the surface creator must opt into the non-display
@@ -3213,4 +3257,11 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 #import "NVMTLMetal4.m"
 #import "NVMTLVendorCompiler.m"
 #include "nvmtl_vk.c"
+// Query the ICD's physical-device metadata only when starting a capture.
+static bool p10_mtl_device(void) {
+    if (!g_mtl_wait || !g_pdev || !pvkGetPhysicalDeviceProperties) return false;
+    VkPhysicalDeviceProperties props;
+    pvkGetPhysicalDeviceProperties(g_pdev, &props);
+    return props.vendorID == 0x8086 && props.deviceID == 0x7d55;
+}
 #import "NVMTLSass.m"

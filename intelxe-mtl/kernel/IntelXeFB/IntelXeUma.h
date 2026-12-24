@@ -149,6 +149,50 @@ struct FaultTracker {
 	}
 };
 
+// EMP_AS_SDP_TL first exists on Display 14.01 (BMG).
+constexpr bool hasEmpSdp(bool uma) { return !uma; }
+
+// Serialized by fFlipLock. masked suppresses CPU delivery only (IER).
+// Keep IMR clear so VBlank can consume FIFO evidence from IIR.
+struct FifoGuard {
+	bool masked = false, pending = false, blocked = false;
+	uint32_t fifoIer(uint32_t ier) const { return masked ? ier & ~fifo : ier | fifo; }
+	static uint32_t fifoImr(uint32_t imr) { return imr & ~fifo; }
+	uint32_t rollbacks = 0, rearms = 0;
+	bool capture(FaultTracker &tracker, bool tiled, uint32_t bits, uint32_t frame, bool vrr) {
+		if (bits & fifo) {
+			masked = true;
+			if (vrr && !blocked && !(bits & hardFaults) && !tracker.tripped) pending = true;
+		}
+		if (bits & hardFaults) {
+			pending = false;
+			return tracker.latchHard(true, bits);
+		}
+		if (pending || (blocked && !rollbacks)) {
+			tracker.resetFifo();
+			return tracker.tripped;
+		}
+		return tracker.observe(tiled, bits, frame);
+	}
+	bool beginRollback() {
+		if (!pending || blocked) return false;
+		pending = false;
+		blocked = true;
+		return true;
+	}
+	bool finishRollback(bool fixed, bool tripped) {
+		if (!blocked || !fixed || rollbacks) return false;
+		++rollbacks;
+		if (tripped || rearms >= 1) return false;
+		++rearms;
+		masked = false;
+		return true;
+	}
+	bool sample(bool tripped) const {
+		return masked && !pending && (!blocked || rollbacks) && !tripped;
+	}
+};
+
 // Uncompressed XRGB8888. Tile4 uses 128-byte by 32-row tiles.
 // Layout must be supplied by the producer, never inferred from pitch.
 inline bool fits(bool tile4, uint32_t w, uint32_t h, uint32_t pitch, uint64_t size) {

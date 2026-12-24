@@ -41,6 +41,7 @@ const char *IntelXeFramebuffer::progCheck(const IODetailedTimingInformationV2 &t
 	if (fVrrMaxHz && hz > fVrrMaxHz + 1) return "refresh above the panel's";
 	if (t.verticalBlankingExtension) {
 		if (!fVrrCapable || !fVrrAllowed) return "variable refresh not available";
+		if (fUma && !fNativeRange.accepts(t.verticalBlankingExtension)) return "blanking extension";
 		const uint64_t longest = t.pixelClock / ((uint64_t)fHT * (fVrrMinHz ? fVrrMinHz : 1));
 		if (vt + t.verticalBlankingExtension > longest + 2 || vt + t.verticalBlankingExtension > 0xFFFFF) return "blanking extension";
 	}

@@ -27,14 +27,17 @@ inline bool appleSense(bool internal, int index, uint32_t *type, uint32_t *prima
 inline uint32_t level(uint32_t slider, uint32_t maximum) {
 	if (!slider) return 0;
 	if (slider >= 1024) return maximum;
-	uint64_t x = slider << 10, lo = 0, hi = 1 << 20;
+	const bool toe = slider < 128 && maximum >= 64;
+	uint64_t x = (toe ? 128u : slider) << 10, lo = 0, hi = 1 << 20;
 	while (lo + 1 < hi) {
 		uint64_t m = (lo + hi) / 2, square = m * m >> 20;
 		if (((square * square >> 20) * m >> 20) <= x) lo = m;
 		else hi = m;
 	}
+	// Join the existing curve at 1/8 travel, retaining all higher table entries.
 	const uint32_t floor = (maximum + 19) / 20;
-	return floor + (uint32_t)((((x * x >> 20) * lo >> 20) * (maximum - floor) + (1 << 19)) >> 20);
+	const uint32_t value = floor + (uint32_t)((((x * x >> 20) * lo >> 20) * (maximum - floor) + (1 << 19)) >> 20);
+	return toe ? 2 + ((slider - 1) * (value - 2) + 63) / 127 : value;
 }
 inline uint32_t slider(uint32_t raw, uint32_t maximum) {
 	if (!raw) return 0;
@@ -111,22 +114,71 @@ struct Target {
 };
 
 // CTA-861 HDR Static Metadata block. Desired content peak = 50 * 2^(code/32).
-inline uint32_t peakNits(const uint8_t *edid, uint32_t size) {
-	for (uint32_t off = 128; off + 128 <= size; off += 128) {
-		const uint8_t *e = edid + off;
-		if (e[0] != 2 || e[2] > 127) continue;
-		for (unsigned i = 4; i < e[2]; ) {
-			unsigned n = e[i] & 31;
-			if (i + n >= e[2]) break;
-			if ((e[i] >> 5) == 7 && n >= 4 && e[i + 1] == 6 && e[i + 4]) {
-				uint64_t q = 50u << 16;
-				for (unsigned k = 0; k < e[i + 4]; ++k) q = (q * 66971 + 32768) >> 16;
-				return (uint32_t)((q + 32768) >> 16);
+inline uint32_t ctaNits(unsigned code) {
+	if (!code) return 0;
+	uint64_t q = 50u << 16;
+	while (code--) q = (q * 66971 + 32768) >> 16;
+	return (uint32_t)((q + 32768) >> 16);
+}
+// DisplayID 2.0 luminance is binary16. Reject negative and non-finite values.
+inline uint32_t milliNits(uint16_t bits) {
+	unsigned exp = bits >> 10;
+	if (exp >= 31) return 0;
+	uint64_t m = ((bits & 1023) + (exp ? 1024 : 0)) * 1000ull;
+	return (uint32_t)(((m << (exp ? exp : 1)) + (1u << 24)) >> 25);
+}
+struct Metadata {
+	uint16_t full = 0, peak = 0, minimum = 0, colors = 0;
+	uint8_t eotf = 0, types = 0, maxCode = 0, avgCode = 0, minCode = 0;
+	uint32_t cap(bool optIn) const {
+		uint32_t n = milliNits(full) / 1000;
+		return optIn && n > 400 && n <= 455 && milliNits(full) <= milliNits(peak) ? n : 400;
+	}
+	uint32_t ctaMinMilli() const {
+		return (uint32_t)((uint64_t)ctaNits(maxCode) * minCode * minCode * 10 / 65025);
+	}
+	void cta(const uint8_t *p, unsigned len) {
+		while (len) {
+			unsigned n = *p & 31, tag = *p++ >> 5;
+			if (n > --len) return;
+			if (tag == 7 && n >= 3) {
+				if (p[0] == 5) colors = uint16_t(p[1] | (p[2] << 8));
+				if (p[0] == 6) {
+					eotf = p[1]; types = p[2]; maxCode = n >= 4 ? p[3] : 0;
+					avgCode = n >= 5 ? p[4] : 0; minCode = n >= 6 ? p[5] : 0;
+				}
 			}
-			i += n + 1;
+			p += n; len -= n;
 		}
 	}
-	return 0;
+};
+inline Metadata metadata(const uint8_t *edid, uint32_t size) {
+	Metadata m;
+	if (!edid) return m;
+	for (unsigned block = 1; block < size / 128 && block <= 255; ++block) {
+		const uint8_t *e = edid + 128 * block;
+		if (e[0] == 2 && e[2] >= 4 && e[2] <= 127) m.cta(e + 4, e[2] - 4);
+		if (e[0] != 0x70 || e[1] != 0x20 || e[2] > 121) continue;
+		unsigned end = 5 + e[2];
+		uint8_t sum = 0;
+		for (unsigned j = 1; j <= end; ++j) sum += e[j];
+		if (sum) continue;
+		for (unsigned i = 5; i + 3 <= end; ) {
+			unsigned n = e[i + 2];
+			if (n > end - i - 3) break;
+			const uint8_t *p = e + i + 3;
+			if (e[i] == 0x21 && n == 29) {
+				m.full = uint16_t(p[21] | (p[22] << 8)); m.peak = uint16_t(p[23] | (p[24] << 8));
+				m.minimum = uint16_t(p[25] | (p[26] << 8));
+			} else if (e[i] == 0x81) m.cta(p, n);
+			i += 3 + n;
+		}
+	}
+	return m;
+}
+inline uint32_t peakNits(const uint8_t *edid, uint32_t size) {
+	Metadata m = metadata(edid, size);
+	return m.peak ? (milliNits(m.peak) + 500) / 1000 : ctaNits(m.maxCode);
 }
 
 // intel_dp_aux_backlight.c and drm_dp.h. Mode is a read-modify-write,

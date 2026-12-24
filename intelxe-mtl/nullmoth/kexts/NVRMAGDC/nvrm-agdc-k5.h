@@ -25,6 +25,12 @@
 //              types 0x8/0x10-0x2000 through IOAccelDisplayPipeTransactionSetPipePostGammaTable.
 #define NVK5_GAMMA_FLAGS      0x4u
 #define NVK5_GAMMA_TYPE       0x80u
+// AGDCPixelFormatType bitmasks at plane-scaler entry +0x034 / +0x1bc (converted by IOPresentment's
+// AGDCPixelFormatTypeToIOPresentment: (val & 0x30003) << 32):
+//   0x00010001 -> 0x00010001_00000000 ('BGRA')
+//   0x00020002 -> 0x00020002_00000000 ('l10r' / BGR10A2)
+#define NVK5_PIXFMT_BGRA      0x00010001u
+#define NVK5_PIXFMT_L10R      0x00020002u
 #define NVK5_TIMING_TAG       0x4b350001u
 #define NVK5_TIMING_WORDS     13
 
@@ -101,25 +107,28 @@ static inline void nvk5_fill_link_port(struct NVAGDCLinkConfig *l, const uint32_
     nvk5_fill_link(l, t); l->port = port;
 }
 
-// The plane-scaler capability: the panel's size, and scale factors 1:1 (0x10001; WAS 0x70007, up to 7x). Nothing in
-// this stack implements a plane scaler for IOPresentment, and with 7x it left the scaling of a scaled (HiDPI) mode to
-// the pipe before login: the login window was drawn at the scaled size's ratio into a corner of the panel (IntelXeFB
-// HiDPI, 0.1.3). With 1:1 WindowServer scales on the GPU there too, as it does after login.
-static inline void nvk5_fill_planescaler(struct NVAGDCFBExtCap *c, const uint32_t *t)
+// Plane-scaler capability: 1:1 panel bounds (min=max=w/h, scale factors at +0x3c..+0x43 left 0 so WindowServer scales
+// HiDPI on the GPU) plus AGDCPixelFormatType at +0x034 / +0x1bc (BGRA by default; BGRA|l10r when packed10 is enabled).
+static inline void nvk5_fill_planescaler_fmt(struct NVAGDCFBExtCap *c, const uint32_t *t, uint32_t pixelFormats)
 {
     uint32_t idx = c->fbIndex, type = c->type; nvk5_zero(c, sizeof *c); c->fbIndex = idx; c->type = type;
+    const uint32_t fmt = pixelFormats ? pixelFormats : NVK5_PIXFMT_BGRA;
     c->count = 1;
     uint8_t *e = c->entry[0]; uint32_t w = t[NVK5_T_HVIS], h = t[NVK5_T_VVIS];
     nvk5_put32(e, 0x000, 0x80004);
     nvk5_put32(e, 0x004, 0);
     nvk5_put32(e, 0x01c, 1);
     nvk5_put32(e, 0x024, h); nvk5_put32(e, 0x028, w); nvk5_put32(e, 0x02c, h); nvk5_put32(e, 0x030, w);
-    nvk5_put32(e, 0x034, 0x10001);   // scale factors 1:1 (see below)
+    nvk5_put32(e, 0x034, fmt);
     nvk5_put32(e, 0x038, 0);
     nvk5_put32(e, 0x1a4, 1);
     nvk5_put32(e, 0x1ac, h); nvk5_put32(e, 0x1b0, w); nvk5_put32(e, 0x1b4, h); nvk5_put32(e, 0x1b8, w);
-    nvk5_put32(e, 0x1bc, 0x10001);
+    nvk5_put32(e, 0x1bc, fmt);
     nvk5_put32(e, 0x1c0, 0);
+}
+static inline void nvk5_fill_planescaler(struct NVAGDCFBExtCap *c, const uint32_t *t)
+{
+    nvk5_fill_planescaler_fmt(c, t, NVK5_PIXFMT_BGRA);
 }
 
 // gammaSize: the pipe gamma table length the framebuffer can program (0 = none: the gamma query stays unanswered)
@@ -145,7 +154,7 @@ static inline void nvk5_fill_gamma(struct NVAGDCFBExtCap *c, uint32_t gammaSize)
 #define NVK5_R_GAMMA        3
 #define NVK5_R_BADARG     (-1)
 #define NVK5_R_NOTFOUND   (-2)
-struct nvk5_head { const uint32_t *t; unsigned long tBytes; uint32_t gammaSize; };
+struct nvk5_head { const uint32_t *t; unsigned long tBytes; uint32_t gammaSize; uint32_t pixelFormats; };
 static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long inSize, void *out, unsigned long outSize,
                                     const struct nvk5_head *h, unsigned nh, int *why, int32_t *idxOut)
 {
@@ -170,12 +179,12 @@ static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long 
     if (bad) { *why = bad; return NVK5_R_NOTFOUND; }
     if (link) { nvk5_fill_link_port((struct NVAGDCLinkConfig *)out, t, 1u + idx); return NVK5_R_LINK; }
     if (ctype == NVK5_CAP_GAMMA) { nvk5_fill_gamma((struct NVAGDCFBExtCap *)out, h[idx].gammaSize); return NVK5_R_GAMMA; }
-    nvk5_fill_planescaler((struct NVAGDCFBExtCap *)out, t); return NVK5_R_CAPS;
+    nvk5_fill_planescaler_fmt((struct NVAGDCFBExtCap *)out, t, h[idx].pixelFormats); return NVK5_R_CAPS;
 }
 static inline int nvk5_answer(unsigned cmd, const void *in, unsigned long inSize, void *out, unsigned long outSize,
                               const uint32_t *t, unsigned long tBytes, int *why)
 {
-    struct nvk5_head h0 = { t, tBytes, 0 }; int32_t idx;
+    struct nvk5_head h0 = { t, tBytes, 0, NVK5_PIXFMT_BGRA }; int32_t idx;
     return nvk5_answer_heads(cmd, in, inSize, out, outSize, &h0, 1, why, &idx);
 }
 #endif

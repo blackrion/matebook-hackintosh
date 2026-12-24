@@ -18,6 +18,7 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
 @interface NVMTLSubmissionPart : NSObject {
 @public
     nvk_cmdbuf commands;
+    P10Part packed;
     NSSet *resources, *surfaces;
     NSArray *scratch;
     id waitEvent, signalEvent;
@@ -429,6 +430,15 @@ static BOOL nvmtl_ws_register_ids(NVMTLCommandBuffer *cb, NSMutableSet *ids) {
                     NVSubmitProfile *p = &part->commands.profile;
                     if (p->iosurface_id != n.unsignedIntValue) continue;
                     p->mark_ns = mark; p->producer_seq = nvmtl_ws_tokens[n].unsignedLongLongValue;
+                }
+                if (p10_active() && atomic_load(&cb->_p10CB)) {
+                    const unsigned sid = n.unsignedIntValue;
+                    const uint64_t token = nvmtl_ws_tokens[n].unsignedLongLongValue;
+                    for (NVMTLSubmissionPart *part in cb->_parts) {
+                        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                        for (unsigned i = 0; i < 8 && part->packed.sid[i]; ++i)
+                            if (part->packed.sid[i] == sid) part->packed.producer[i] = token;
+                    }
                 }
                 [nvmtl_ws_pending_holds addObject:n];
                 [added addObject:n];
@@ -1072,6 +1082,10 @@ static int nvmtl_skip_empty_on(void) {
             userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"%u draws/dispatches could not be recorded (%u for want of GPU memory)",
                                                   _c.skipped, _c.skip_oom]}]];
     part->commands = _c;
+    if (_p10Part.sid[0]) {
+        part->packed = _p10Part;
+        _p10Part = (P10Part){0};
+    }
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
     part->owner = self;
@@ -1703,6 +1717,12 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
             for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
             result = nvmtl_vk_submit_wait(&part->commands);
             if (part->isyncPublish) [self nvmtlMarkScheduled];   // normally done at submission (on_submit)
+        }
+        if (part->packed.sid[0] && p10_active()) {
+            for (unsigned i = 0; i < 8 && part->packed.sid[i] && p10_ticket(); ++i)
+                os_log(OS_LOG_DEFAULT, "NVMTL packed10 submit sid=0x%{public}x cb_seq=%{public}llu part=%{public}lu submit_seq=%{public}llu producer_seq=%{public}llu status=%{public}d dropped=%{public}u",
+                       part->packed.sid[i], atomic_load(&_p10CB), _nextPart + 1, part->commands.subseq,
+                       part->packed.producer[i], result, atomic_load(&p10_dropped));
         }
         if (result == -1) nvmtl_fold_release(part);
         if (result <= -2) {   // lost (-2 backend down, -3/-4/-5 GPU recovery): the GPU may have held them

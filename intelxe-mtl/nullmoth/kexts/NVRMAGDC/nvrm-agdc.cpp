@@ -96,6 +96,19 @@ static uint32_t nvdaAgdcGammaSize(IOService *fb)
     return 0;
 #endif
 }
+static uint32_t nvdaAgdcPixelFormats(IOService *fb)
+{
+#ifdef NMX_AGDC
+    if (!fb) return NVK5_PIXFMT_BGRA;
+    OSObject *o = fb->copyProperty("IntelXeFBPacked10");
+    const bool packed10 = (o == kOSBooleanTrue);
+    OSSafeReleaseNULL(o);
+    return packed10 ? (NVK5_PIXFMT_BGRA | NVK5_PIXFMT_L10R) : NVK5_PIXFMT_BGRA;
+#else
+    (void)fb;
+    return NVK5_PIXFMT_BGRA;
+#endif
+}
 
 class NVDADeviceControl : public AppleGraphicsDeviceControl {
     OSDeclareDefaultStructors(NVDADeviceControl)
@@ -118,6 +131,7 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
         if (d) { have = true; tBytes = d->getLength(); bzero(t[i], sizeof t[i]); if (tBytes == sizeof t[i]) memcpy(t[i], d->getBytesNoCopy(), sizeof t[i]); }
         OSSafeReleaseNULL(o);
         h[i].t = have ? t[i] : NULL; h[i].tBytes = tBytes; h[i].gammaSize = nvdaAgdcGammaSize(slot[i]);
+        h[i].pixelFormats = nvdaAgdcPixelFormats(slot[i]);
     }
     int why = 0; int32_t idx = -1;
     int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, h, nh, &why, &idx);
@@ -433,9 +447,10 @@ static int nmxagdc_heads_sysctl SYSCTL_HANDLER_ARGS
         if (d && tb == sizeof t) memcpy(t, d->getBytesNoCopy(), sizeof t);
         OSSafeReleaseNULL(o);
         const int bad = d ? nvk5_timing_bad(t, tb) : -1;
+        const uint32_t pixfmt = nvdaAgdcPixelFormats(tab[i]);
         if (bad == 0)
-            HP("  K5: link timing %ux%u, %u Hz pixel clock, %u.%03u Hz; plane scaler %ux%u at 1:1 (0x10001)\n", t[NVK5_T_HVIS], t[NVK5_T_VVIS],
-               t[NVK5_T_PCLK], t[NVK5_T_REFRESH_MHZ] / 1000, t[NVK5_T_REFRESH_MHZ] % 1000, t[NVK5_T_HVIS], t[NVK5_T_VVIS]);
+            HP("  K5: link timing %ux%u, %u Hz pixel clock, %u.%03u Hz; plane scaler %ux%u at 1:1 (pixfmt 0x%x)\n", t[NVK5_T_HVIS], t[NVK5_T_VVIS],
+               t[NVK5_T_PCLK], t[NVK5_T_REFRESH_MHZ] / 1000, t[NVK5_T_REFRESH_MHZ] % 1000, t[NVK5_T_HVIS], t[NVK5_T_VVIS], pixfmt);
         else HP("  K5: %s -- 0x921/0x711 for this index are refused (IOPresentment gets no capabilities for it)\n",
                 bad < 0 ? "no NVRMTiming" : "NVRMTiming invalid");
         const uint32_t g = nvdaAgdcGammaSize(tab[i]);

@@ -2098,11 +2098,157 @@ static bool nvmtl_scanout_drop(nvmtl_scanout *e) {
 static bool nvmtl_scan_matches(const nvmtl_scanout *e, const nvmtl_scanbuf *buf, uint64_t va) {
     return e->tiled ? buf && e->sb == buf && va && e->va == va : !buf || e->tileFallback;
 }
+#include <os/log.h>
+// Upper bits are the deadline in milliseconds, low byte is the shared log budget.
+// Repeated wraps cannot extend a capture. Keep a quiet interval between captures.
+static _Atomic uint64_t p10_state, p10_serial;
+static _Atomic unsigned p10_dropped;
+static uint64_t p10_id(_Atomic uint64_t *slot) {
+    uint64_t value = atomic_load_explicit(slot, memory_order_relaxed);
+    if (!value) {
+        uint64_t next = atomic_fetch_add(&p10_serial, 1) + 1;
+        if (atomic_compare_exchange_strong(slot, &value, next)) value = next;
+    }
+    return value;
+}
+static inline bool p10_active(void) {
+    uint64_t v = atomic_load_explicit(&p10_state, memory_order_relaxed);
+    if (!v || (v & 255) >= 192) return false;
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000 < (v >> 8)) return true;
+    atomic_compare_exchange_strong(&p10_state, &v, v | 255);
+    return false;
+}
+static bool p10_ticket(void) {
+    uint64_t v = atomic_load(&p10_state);
+    do {
+        if (!v || (v & 255) >= 192 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000 >= (v >> 8)) return false;
+    } while (!atomic_compare_exchange_weak(&p10_state, &v, v + 1));
+    if ((v & 255) != 191) return true;
+    os_log(OS_LOG_DEFAULT, "NVMTL packed10 overflow=1 dropped=%{public}u capture stopped", atomic_fetch_add(&p10_dropped, 1) + 1);
+    return false;
+}
+
+static bool p10_format(unsigned cc, unsigned fmt) {
+    return cc == 0x6c313072 || cc == 0x77333072 || cc == 0x5231306b || cc == 0x72323130 || cc == 0x78333072 ||
+        (cc != 0x42475241 && (fmt == MTLPixelFormatBGR10A2Unorm || fmt == MTLPixelFormatRGB10A2Unorm ||
+         fmt == MTLPixelFormatBGR10_XR || fmt == MTLPixelFormatBGR10_XR_sRGB));
+}
+static P10Surface p10_surface(__unsafe_unretained NVMTLTexture *t) {
+    if (!t) return (P10Surface){0};
+    __unsafe_unretained NVMTLTexture *root = t;
+    while (root->_parent) root = root->_parent;
+    IOSurfaceRef s = root->_surf;
+    if (!s || root->_plane || root->_i.w < 640 || root->_i.h < 480 ||
+        root->_i.w != IOSurfaceGetWidth(s) || root->_i.h != IOSurfaceGetHeight(s)) return (P10Surface){0};
+    unsigned cc = IOSurfaceGetPixelFormat(s);
+    if (cc != 0x42475241 && !p10_format(cc, (unsigned)t->_fmt)) return (P10Surface){0};
+    return (P10Surface){p10_id(&root->_p10Gen), IOSurfaceGetID(s), cc, (unsigned)t->_fmt};
+}
+static void p10_import(NVMTLTexture *t, MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane) {
+    if (!getprogname() || strcmp(getprogname(), "WindowServer") || d.width < 640 || d.height < 480 ||
+        d.width != IOSurfaceGetWidth(s) || d.height != IOSurfaceGetHeight(s)) return;
+    unsigned cc = IOSurfaceGetPixelFormat(s);
+    if (p10_format(cc, (unsigned)d.pixelFormat)) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000, old = atomic_load(&p10_state);
+        if (!old || now >= (old >> 8) + 10000) {
+            if (!p10_mtl_device()) return;
+            atomic_store(&p10_dropped, 0);
+            atomic_store(&p10_state, (now + 3000) << 8);
+        }
+    }
+    if (!p10_active()) return;
+    P10Surface a = p10_surface(t);
+    if (!a.sid || !p10_ticket()) return;
+    __unsafe_unretained NVMTLTexture *root = t;
+    while (root->_parent) root = root->_parent;
+    os_log(OS_LOG_DEFAULT, "NVMTL packed10 import sid=0x%{public}x fourcc=0x%{public}08x mtl=%{public}u vk=%{public}u size=%{public}ux%{public}u pitch=%{public}zu plane=%{public}lu req_usage=%{public}lu act_usage=%{public}lu storage=%{public}lu fb_only=%{public}d samples=%{public}u root_id=%{public}llu alias=%{public}d gen=%{public}llu dropped=%{public}u overflow=0",
+           a.sid, cc, a.mtl, root->_i.fmt, root->_i.w, root->_i.h, IOSurfaceGetBytesPerRow(s), plane,
+           (unsigned long)d.usage, t->_usage, (unsigned long)t.storageMode, (int)t->_fbo, root->_i.samples,
+           a.gen, (int)(root != t), p10_id(&t->_p10Gen), atomic_load(&p10_dropped));
+}
+// Only scalar metadata survives a bind. Suppress repeated identical draws on the same encoder.
+
+static void p10_bind(P10Encoder *e, unsigned stage, NSUInteger index, __unsafe_unretained NVMTLTexture *t) {
+    if (!p10_active()) return;
+    P10Binding *freeSlot = NULL;
+    for (unsigned i = 0; i < 8; ++i) {
+        P10Binding *b = &e->slots[i];
+        if (!b->surf.sid) freeSlot = b;
+        else if (b->stage == stage && b->index == index) { freeSlot = b; break; }
+    }
+    P10Surface a = p10_surface(t);
+    if (freeSlot) *freeSlot = (P10Binding){a, stage, (unsigned)index, t && (t->_usage & MTLTextureUsageShaderWrite)};
+    else if (a.sid) atomic_fetch_add(&p10_dropped, 1);
+}
+static void p10_op(__unsafe_unretained NVMTLCommandBuffer *cb, P10Op *e, const char *op, P10Surface dst, P10Surface src) {
+    if (!cb || (!dst.sid && !src.sid) || (e && e->lastDst == dst.gen && e->lastSrc == src.gen) || !p10_ticket()) return;
+    for (unsigned k = 0; k < 2; ++k) {
+        unsigned sid = k ? src.sid : dst.sid;
+        if (!sid) continue;
+        unsigned i = 0;
+        while (i < 8 && cb->_p10Part.sid[i] && cb->_p10Part.sid[i] != sid) ++i;
+        if (i < 8) cb->_p10Part.sid[i] = sid;
+        else atomic_fetch_add(&p10_dropped, 1);
+    }
+    if (e) {
+        if (!e->serial) e->serial = atomic_fetch_add(&p10_serial, 1) + 1;
+        e->lastDst = dst.gen; e->lastSrc = src.gen;
+    }
+    os_log(OS_LOG_DEFAULT, "NVMTL packed10 cb_seq=%{public}llu enc_seq=%{public}llu op=%{public}s dst_sid=0x%{public}x dst_fourcc=0x%{public}08x dst_mtl=%{public}u dst_gen=%{public}llu src_sid=0x%{public}x src_fourcc=0x%{public}08x src_mtl=%{public}u src_gen=%{public}llu dropped=%{public}u",
+           p10_id(&cb->_p10CB), e ? e->serial : 0ull, op, dst.sid, dst.cc, dst.mtl, dst.gen, src.sid, src.cc, src.mtl, src.gen, atomic_load(&p10_dropped));
+}
+static void p10_shader(__unsafe_unretained NVMTLCommandBuffer *cb, P10Encoder *e, const nvk_pipeline *p,
+                       __unsafe_unretained NVMTLTexture *target, __unsafe_unretained NVMTLTexture *resolve, bool compute) {
+    if (!p10_active() || !p) return;
+    P10Surface dst = p10_surface(target), res = p10_surface(resolve);
+    if (compute) for (unsigned i = 0; i < 8; ++i) {
+        P10Binding *b = &e->slots[i];
+        if (b->surf.sid && b->writable && b->index < p->stex_hi[0]) { dst = b->surf; break; }
+    }
+    bool found = false;
+    for (unsigned i = 0; i < 8; ++i) {
+        P10Binding *b = &e->slots[i];
+        if (!b->surf.sid || b->index >= 128 || b->stage > 1) continue;
+        const unsigned bit = 32 + b->index; // NVMTL_NBUF + Metal texture index
+        const uint64_t *mask = compute ? p->bmask2 : p->gmask2[b->stage];
+        if (!(compute ? p->bmask2_ok : p->gmask2_ok) || !(mask[bit / 64] & (1ull << (bit % 64)))) continue;
+        p10_op(cb, &e->op, compute ? "dispatch" : "draw", dst.sid ? dst : res, b->surf);
+        found = true;
+    }
+    if (!found) p10_op(cb, &e->op, compute ? "dispatch" : "draw", dst, (P10Surface){0});
+    if (res.sid && (!found || dst.sid)) p10_op(cb, &e->op, "resolve", res, dst);
+}
+#define P10_DRAW() do { if (p10_active() && _ps) p10_shader(_cb, &_p10, &_ps->_p, _target, _resolve, false); } while (0)
+// Once per process, format pair and stage/outcome. -2 = not issued, -1 = transport failure.
+static void nvmtl_color_sample(IOSurfaceRef surf, MTLPixelFormat fmt, size_t w, size_t h,
+                               bool candidate, int op0, int op4) {
+    if (!surf) return;
+    const uint32_t cc = IOSurfaceGetPixelFormat(surf);
+    if (cc == 0x42475241u && (fmt == MTLPixelFormatBGRA8Unorm || fmt == MTLPixelFormatBGRA8Unorm_sRGB)) return;
+    static _Atomic uint64_t seen[128];
+    const unsigned stage = op0 == -2 ? (candidate ? 2 : 1) : op0 ? 3 : op4 == -2 ? 4 : op4 ? 5 : 6;
+    const uint64_t key = ((uint64_t)cc << 32) | ((uint64_t)fmt << 3) | stage;
+    for (unsigned i = 0; i < 128; ++i) {
+        _Atomic uint64_t *slot = &seen[(cc * 31u + (unsigned)fmt * 7u + stage + i) & 127];
+        uint64_t prior = atomic_load_explicit(slot, memory_order_relaxed);
+        if (prior == key) return;
+        if (prior) continue;
+        if (!atomic_compare_exchange_strong_explicit(slot, &prior, key, memory_order_relaxed, memory_order_relaxed)) {
+            if (prior == key) return;
+            continue;
+        }
+        os_log(OS_LOG_DEFAULT, "NVMTL color sid=%{public}u fourcc=0x%{public}08x mtl=%{public}lu size=%{public}zux%{public}zu candidate=%{public}d op0=%{public}d op4=%{public}d",
+               (unsigned)IOSurfaceGetID(surf), cc, (unsigned long)fmt, w, h, (int)candidate, op0, op4);
+        return;
+    }
+}
 // The bound entry of r's surface with g_scanout_mx held (release it with nvmtl_scanout_put), or NULL.
+static bool nvmtl_scanout_format(IOSurfaceRef, MTLPixelFormat);
 static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
     if (!nvmtl_scanout_on() || !r->_surf || r->_plane || r->_i.bpp != 4 || r->_i.samples > 1 || r->_i.layers > 1 || r->_i.mips > 1 ||
-        r->_i.mtl_type != 2 || (r->_fmt != MTLPixelFormatBGRA8Unorm && r->_fmt != MTLPixelFormatBGRA8Unorm_sRGB) ||
-        IOSurfaceGetPixelFormat(r->_surf) != 0x42475241u || r->_i.w < 640 || r->_i.h < 480) return NULL;
+        r->_i.mtl_type != 2 || !nvmtl_scanout_format(r->_surf, r->_fmt) || r->_i.w < 640 || r->_i.h < 480) return NULL;
+    // Packed transactions have no linear BGRA readback fallback.
+    if (r->_fmt == MTLPixelFormatBGR10A2Unorm && (!r->_scanBuf || !r->_scanVa || r->_vramOn)) return NULL;
     const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf), w = r->_i.w, h = r->_i.h;
     uint32_t pitch = (w * 4 + 63) & ~63u;
     size_t bytes = (size_t)pitch * h;
@@ -2126,6 +2272,8 @@ retry_scanout: ;
         const int recheck = now - e->checked >= NSEC_PER_SEC;
         const int st0 = recheck ? nvmtl_vk_scanout_op(0, sid, 0, e->readback ? (size_t)((w * 4 + 63) & ~63u) * h : bytes, w, h,
                                                       e->readback ? ((w * 4 + 63) & ~63u) : pitch, NULL) : 0;
+        if (recheck && r->_fmt == MTLPixelFormatBGR10A2Unorm)
+            nvmtl_color_sample(r->_surf, r->_fmt, w, h, true, st0, -2);
         const bool upgrade = recheck && !e->tiled && !e->readback && tile && e->tileFallback && !st0 &&
             nvmtl_vk_scanout_tile4_cap(sid, w, h, pitch);
         if (!upgrade && (!recheck || (e->readback ? st0 == 2 && nvmtl_ws_is_streaming_with_resource(sid, 20) : !st0))) {
@@ -2138,6 +2286,7 @@ retry_scanout: ;
         if (nvmtl_vk_is_integrated() && !e->readback && e->surf == r->_surf && e->w == w && e->h == h) {
             if (e->tiled && e->sb != r->_scanBuf) {
                 if (retries++ < 20) { pthread_mutex_unlock(&g_scanout_mx); usleep(1000); goto retry_scanout; }
+                if (r->_fmt == MTLPixelFormatBGR10A2Unorm) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }
                 nvlog("scan-out: surface %u Tile4 still busy after 20 retries, copying into bound image",sid);
             }
             e->used = now;
@@ -2145,8 +2294,10 @@ retry_scanout: ;
         }
         pthread_mutex_unlock(&g_scanout_mx); return NULL;
     }
-    if (e && e->state < 0 && (!tile || e->tileFallback) && now - e->tried < NSEC_PER_SEC / 2) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }
-    const int ask = nvmtl_vk_scanout_op(0, sid, 0, bytes, w, h, pitch, NULL);
+    const bool packed = r->_fmt == MTLPixelFormatBGR10A2Unorm;
+    if (!packed && e && e->state < 0 && (!tile || e->tileFallback) && now - e->tried < NSEC_PER_SEC / 2) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }
+    const int ask = nvmtl_vk_scanout_op(0, sid, 0, packed ? r->_scanBuf->buf.size : bytes, w, h, pitch, NULL);
+    if (packed) nvmtl_color_sample(r->_surf, r->_fmt, w, h, true, ask, -2);
     if (!e) {
         for (int i = 0; i < NVMTL_SCANOUT_SLOTS && !e; i++) if (!g_scanout[i].sid) e = &g_scanout[i];
         if (!e)   // else the refusal asked longest ago; bound entries are never displaced
@@ -2162,7 +2313,9 @@ retry_scanout: ;
     if (ask && !readback) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }   // not presented yet, another size, flips off: asked again later
     nvk_buffer b; uint64_t va = 0; uint32_t ggtt = 0;
     if (tile) {
-        if (!nvmtl_vk_scanout_op(4,sid,r->_scanVa,r->_scanBuf->buf.size,w,h,pitch,&ggtt)) {
+        const int bindStatus = nvmtl_vk_scanout_op(4,sid,r->_scanVa,r->_scanBuf->buf.size,w,h,pitch,&ggtt);
+        if (packed) nvmtl_color_sample(r->_surf, r->_fmt, w, h, true, ask, bindStatus);
+        if (!bindStatus) {
             e->surf = (IOSurfaceRef)CFRetain(r->_surf);
             e->sb = r->_scanBuf; ++e->sb->refs;
             e->va = r->_scanVa; e->state = e->tiled = 1; e->used = e->checked = now;
@@ -2172,6 +2325,10 @@ retry_scanout: ;
                   sid,w,h,pitch,(unsigned long long)e->va,ggtt,g_scanout_binds);
             return e;
         }
+    }
+    if (r->_fmt == MTLPixelFormatBGR10A2Unorm) {
+        pthread_mutex_unlock(&g_scanout_mx);
+        return NULL; // failed Tile4 bind cannot become a BGRA copy
     }
     // outside the BAR window first (nvmtl_vk_scanout_buffer); a kernel that cannot pin such a buffer (5, kNmxScPin: not
     // one physical run) gets window memory from then on. NVMTL_SCANOUT_VISIBLE=1: window memory always.
@@ -5208,12 +5365,14 @@ static BOOL nvmtl_bytes_ring_at(__unsafe_unretained NVMTLCommandBuffer *cb, NSUI
 - (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT]; }
 - (void)setVertexTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i {
     __unsafe_unretained NVMTLTexture *nt = (NVMTLTexture *)t;   // the caller holds it; the command buffer's set from here on
+    p10_bind(&_p10, 0, i, nil);
     if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_in_for_cb(_cb, nt); nvmtl_ws_sampled(nt);
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_tex_sampleview(nt))) nvlog("setVertexTexture: bind FAILED");
+    else p10_bind(&_p10, 0, i, nt);
     nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? nvmtl_tex_view(nt) : NULL);
     }
 }
@@ -5255,6 +5414,7 @@ static BOOL nvmtl_bytes_ring_at(__unsafe_unretained NVMTLCommandBuffer *cb, NSUI
 }
 - (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i {
     __unsafe_unretained NVMTLTexture *nt = (NVMTLTexture *)t;   // the caller holds it; the command buffer's set from here on
+    p10_bind(&_p10, 1, i, nil);
     if (!nt) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nt);
     if (__builtin_expect(nvmtl_dump_request_on(), 0)) {   // perf2: the dump hooks only when /tmp/nvmtl-dump-request is up
@@ -5269,6 +5429,7 @@ static BOOL nvmtl_bytes_ring_at(__unsafe_unretained NVMTLCommandBuffer *cb, NSUI
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nvmtl_tex_sampleview(nt))) nvlog("setFragmentTexture: bind FAILED");
+    else p10_bind(&_p10, 1, i, nt);
     nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? nvmtl_tex_view(nt) : NULL);
     if (!nt->_stex && (nvmtl_tex_usage(nt) & MTLTextureUsageShaderWrite)) {
         // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
@@ -5297,6 +5458,7 @@ static BOOL nvmtl_bytes_ring_at(__unsafe_unretained NVMTLCommandBuffer *cb, NSUI
     nvtrace("  direct start %lu count %lu instances %lu", (unsigned long)start, (unsigned long)count, (unsigned long)instances);
     if (_cb->_c.fetch_draw && count > 3 && nvmtl_fo_enabled()) nvmtl_fo_fill(&_cb->_c, _vbufAt, _vbufOff, nil);   // NVMTL_FETCH_OVERLAP
     nvmtl_vk_cmd_draw(&_cb->_c, (uint32_t)start, (uint32_t)count, (uint32_t)instances, (uint32_t)baseInstance);
+    if (count && instances) P10_DRAW();
 }
 - (int)nvmtlVertexInputs {
     if (_ps && _ps->_p.tess) { static int said; if (said++ < 8) nvlog("tess: a primitive draw on a tessellation pipeline (%s) — NOT drawn "
@@ -5856,6 +6018,7 @@ static BOOL nvmtl_icb_same_slot(NVMTLIndirectCommand *a, NVMTLIndirectCommand *b
     if (_cb->_c.fetch_draw && count > 3 && nvmtl_fo_enabled()) nvmtl_fo_fill(&_cb->_c, _vbufAt, _vbufOff, b);   // NVMTL_FETCH_OVERLAP
     nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
                               (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);
+    if (count && instances) P10_DRAW();
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)i {
@@ -5973,6 +6136,7 @@ static BOOL nvmtl_icb_same_slot(NVMTLIndirectCommand *a, NVMTLIndirectCommand *b
     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
     if ([self nvmtlVertexInputs]) return;
     nvmtl_vk_cmd_draw_indirect(&_cb->_c, &nb->_b, off);
+    P10_DRAW();
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)idx
           indexBufferOffset:(NSUInteger)ioff indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
@@ -5987,6 +6151,7 @@ static BOOL nvmtl_icb_same_slot(NVMTLIndirectCommand *a, NVMTLIndirectCommand *b
     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
     if ([self nvmtlVertexInputs]) return;
     nvmtl_vk_cmd_draw_indexed_indirect(&_cb->_c, &ni->_b, ioff, it == MTLIndexTypeUInt32, &nb->_b, off);
+    P10_DRAW();
 }
 - (void)pushDebugGroup:(NSString *)g {
     nvtrace("GROUP %s", g.UTF8String ?: "?");
@@ -7279,6 +7444,7 @@ static void nvmtl_zprobe_drain(void) {
         if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
         if (nt) _sassTextures[@(i)] = nt; else [_sassTextures removeObjectForKey:@(i)];
     }
+    p10_bind(&_p10, 0, i, nil);
     if (!nt) { nvlog("compute setTexture: nil at %lu", (unsigned long)i); return; }
     if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
@@ -7294,6 +7460,7 @@ static void nvmtl_zprobe_drain(void) {
     else {
     if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, nvmtl_tex_nvi(nt), nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
     if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_tex_sampleview(nt))) nvlog("compute setTexture: bind FAILED");
+    else p10_bind(&_p10, 0, i, nt);
     nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_storage_view_for(_cb, nt, nt->_stex || nvmtl_function_writes_texture(_ps ? _ps->_function : nil, i)));
     }
 }
@@ -7390,6 +7557,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) {
         uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
         nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
+        if (p10_active() && t[0] && t[1] && t[2]) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
     }
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
@@ -7412,6 +7580,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) {
         uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
         nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
+        if (p10_active() && t[0] && t[1] && t[2]) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
     }
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
@@ -7564,6 +7733,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     [self nvmtlE78Barrier:YES pipe:&selected->_p];
     if (![self nvmtlPrepareIndirectImages]) return;
     nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
+    if (p10_active()) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 // Before an indirect dispatch, every texture the encoder declared with useResource:usage: is brought in for this command
@@ -7681,7 +7851,10 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
                                 [d nvi], (uint32_t)dl + d->_baseLevel, (uint32_t)ds + d->_baseSlice, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
                                 (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1)))
         nvlog("blit copyFromTexture: FAILED");
-    else if (overwrite) nvmtl_surface_overwrite_recorded(_cb, d);
+    else {
+        if (overwrite) nvmtl_surface_overwrite_recorded(_cb, d);
+        if (p10_active()) p10_op(_cb, &_p10, "blit", p10_surface(d), p10_surface(s));
+    }
 }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
 - (void)resolveCounters:(id)sb inRange:(NSRange)r destinationBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)off {
@@ -7852,6 +8025,7 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
       for (NSUInteger zi = 0; zi < nz && !rc; zi++)
           rc = nvmtl_vk_cmd_copy_buffer_to_image_level_layer(&_cb->_c, &b->_b, so + zi * per, (uint32_t)row, [t nvi],
                                       (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)size.width, (uint32_t)size.height, (uint32_t)dl + t->_baseLevel, (uint32_t)(vol ? dof.z + zi : ds + t->_baseSlice));
+      if (!rc && p10_active()) p10_op(_cb, &_p10, "blit", p10_surface(t), (P10Surface){0});
       if (rc) nvlog("blit copyFromBuffer:toTexture: FAILED (level %lu slice %lu; pf %lu %lux%lu mips %lu; buffer %lu B off %lu row %lu img %lu; region (%lu,%lu) %lux%lux%lu)",
                     (unsigned long)dl, (unsigned long)ds, (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height,
                     (unsigned long)t.mipmapLevelCount, (unsigned long)b->_b.size, (unsigned long)so, (unsigned long)row, (unsigned long)img,
@@ -7898,6 +8072,7 @@ destinationBytesPerImage:(NSUInteger)img {
       for (NSUInteger zi = 0; zi < nz && !rc; zi++)
           rc = nvmtl_vk_cmd_copy_image_to_buffer_level_layer(&_cb->_c, [t nvi], (uint32_t)so.x, (uint32_t)so.y,
                                       (uint32_t)size.width, (uint32_t)size.height, &b->_b, dof + zi * per, (uint32_t)row, (uint32_t)sl + t->_baseLevel, (uint32_t)(vol ? so.z + zi : ss + t->_baseSlice));
+      if (!rc && p10_active()) p10_op(_cb, &_p10, "blit", (P10Surface){0}, p10_surface(t));
       if (rc) nvlog("blit copyFromTexture:toBuffer: FAILED (level %lu slice %lu)", (unsigned long)sl, (unsigned long)ss); }
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
@@ -8119,6 +8294,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     if ([drawable respondsToSelector:@selector(texture)]) {
         _present = (NVMTLTexture *)[(id<CAMetalDrawable>)drawable texture];
         nvmtl_surf_dirty(self, _present);
+        if (p10_active()) p10_op(self, NULL, "present", p10_surface(_present), (P10Surface){0});
     }
     if (!_presentations) _presentations = [NSMutableArray new];
     [_presentations addObject:[action copy]];

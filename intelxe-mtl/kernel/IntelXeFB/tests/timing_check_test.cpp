@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/graphics/IOGraphicsTypes.h>
+#include "IntelXePanel.hpp"
 #include <cassert>
 #include <cstring>
 
 constexpr uint32_t kScalerMaxW = 4096, kScalerMaxH = 2304, kHomeMax = kScalerMaxW * kScalerMaxH * 4;
 struct IntelXeFramebuffer {
 	bool fUma = true, fScalerPublished = true, fVrrAllowed = true, fVrrCapable = true;
+	xepanel::Timing fNativeRange = {1200, 3000, 119};
 	int fHomeOwned = 0;
 	uint32_t fWidth = 1920, fHeight = 1080, fHT = 2000, fVT = 1200, fVrrMinHz = 48, fVrrMaxHz = 120;
 	uint64_t fPclk = 288000000, fPclkMax = 288000000;
@@ -29,6 +31,9 @@ int main() {
 	t.horizontalActive--; t.verticalBlanking++; expect("fixed eDP timing");
 	t.pixelClock--; expect("fixed eDP timing");
 	t.horizontalScaled = 2000; t.verticalScaled = 2305; expect("scaled size above the scaler's");
+	t.verticalBlankingExtension = 1800; expect(nullptr);
+	t.verticalBlankingExtension = 1801; expect("blanking extension");
+	t.verticalBlankingExtension = ~0u; expect("blanking extension");
 	fb.fUma = false;
 	t.horizontalScaled = 2000; t.verticalScaled = 2305; expect(nullptr);
 	t.horizontalActive--; expect("active size");
