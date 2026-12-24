@@ -428,14 +428,14 @@ jobs:
           (cd "$USTAGE" && find . -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS.txt)
 
       - name: Upload kexts-ci-bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kexts-ci-bundle
           path: /tmp/ci-kexts-bundle
           retention-days: 14
 
       - name: Upload userspace-ci-bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: userspace-ci-bundle
           path: /tmp/ci-userspace-bundle

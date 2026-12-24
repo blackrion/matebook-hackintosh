@@ -118,7 +118,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf /tmp/stage-kexts.tar.gz -C /tmp/rel-stage-kexts .
 
       - name: Upload kexts stage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-stage-kexts
           path: /tmp/stage-kexts.tar.gz
@@ -303,7 +303,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf /tmp/stage-userspace.tar.gz -C "$STAGE" .
 
       - name: Upload userspace stage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-stage-userspace
           path: /tmp/stage-userspace.tar.gz
@@ -345,7 +345,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf /tmp/stage-acpi.tar.gz -C /tmp/rel-stage-acpi .
 
       - name: Upload ACPI stage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-stage-acpi
           path: /tmp/stage-acpi.tar.gz
@@ -397,7 +397,7 @@ jobs:
           echo "tarball=${BUNDLE_NAME}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Upload release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: matebook14-drivers-release
           path: /tmp/release-dist
