@@ -132,30 +132,42 @@ static void testDegammaLut() {
 	using namespace xehdr;
 	assert(preCscGamcIndexReg(0) == 0x4A484u && preCscGamcDataReg(0) == 0x4A488u);
 	assert(preCscGamcIndexReg(1) == 0x4AC84u && preCscGamcDataReg(1) == 0x4AC88u);
+	// Display 14.00 PRE_CSC_GAMC_AUTO_INCREMENT is bit 10, 129 core + 2 extended = 131 entries, U3.24 fixed point
+	assert(kPreCscGamcAutoInc == (1u << 10));
+	assert(kDegammaCoreEntries == 129u && kDegammaTotalEntries == 131u);
+	assert(kDegammaOne == 0x01000000u && kDegammaMax == 0x07FFFFFFu);
+
+	uint32_t u324 = 0;
+	assert(f32ToU3_24(f32Bits(0.0f), kDegammaMax, u324) && u324 == 0u);
+	assert(f32ToU3_24(f32Bits(0.5f), kDegammaMax, u324) && u324 == 0x00800000u);
+	assert(f32ToU3_24(f32Bits(1.0f), kDegammaMax, u324) && u324 == 0x01000000u);
+	assert(f32ToU3_24(f32Bits(7.0f), kDegammaMax, u324) && u324 == 0x07000000u);
+	assert(!f32ToU3_24(f32Bits(8.0f), kDegammaMax, u324)); // >= 8.0 overflows U3.24
 
 	DegammaLut lin = {};
 	packLinearDegamma(false, lin);
 	assert(lin.enabled && !lin.extendedRange);
-	assert(lin.entries[0] == 0u && lin.entries[16] == 0x8000u && lin.entries[32] == 0x10000u);
-	assert(lin.entries[33] == 0x10000u && lin.entries[34] == 0x10000u);
+	assert(lin.entries[0] == 0u && lin.entries[64] == 0x00800000u && lin.entries[128] == 0x01000000u);
+	assert(lin.entries[129] == 0x01000000u && lin.entries[130] == 0x01000000u);
 
 	packLinearDegamma(true, lin);
-	assert(lin.entries[33] == 0x30000u && lin.entries[34] == 0x70000u);
+	assert(lin.entries[129] == 0x03000000u && lin.entries[130] == 0x07000000u);
 
-	// Resample 5-point linear ramp into 35-entry Display 14 degamma LUT
+	// Resample 5-point linear ramp into 131-entry Display 14 U3.24 degamma LUT
 	const uint32_t ramp[5] = { f32Bits(0.0f), f32Bits(0.25f), f32Bits(0.5f), f32Bits(0.75f), f32Bits(1.0f) };
 	DegammaLut lut = {};
 	assert(packDegammaFromF32(ramp, 5, false, lut));
-	assert(lut.entries[0] == 0u && lut.entries[16] == 0x8000u && lut.entries[32] == 0x10000u);
-	assert(lut.entries[33] == 0x10000u && lut.entries[34] == 0x10000u);
+	assert(lut.entries[0] == 0u && lut.entries[32] == 0x00400000u && lut.entries[64] == 0x00800000u &&
+	       lut.entries[96] == 0x00C00000u && lut.entries[128] == 0x01000000u);
+	assert(lut.entries[129] == 0x01000000u && lut.entries[130] == 0x01000000u);
 	assert(applyDegammaMode(kGammaMode10Bit, lut) == (kGammaMode10Bit | kGammaModePreCscEnable));
 
-	// Extended range allows values > 1.0 up to U3.16 max
+	// Extended range allows values > 1.0 up to U3.24 max (0x07FFFFFF)
 	const uint32_t extRamp[3] = { f32Bits(0.0f), f32Bits(1.0f), f32Bits(2.0f) };
 	assert(!packDegammaFromF32(extRamp, 3, false, lut)); // > 1.0 rejected in SDR mode
 	assert(packDegammaFromF32(extRamp, 3, true, lut));
-	assert(lut.entries[0] == 0u && lut.entries[16] == 0x10000u && lut.entries[32] == 0x20000u);
-	assert(lut.entries[33] == 0x60000u && lut.entries[34] == kDegammaMax); // 7 * 2.0 clamped to 0x7FFFF
+	assert(lut.entries[0] == 0u && lut.entries[64] == 0x01000000u && lut.entries[128] == 0x02000000u);
+	assert(lut.entries[129] == 0x06000000u && lut.entries[130] == kDegammaMax); // 7 * 2.0 clamped to 0x07FFFFFF
 
 	// Reject NaN, Inf, negative, bad count
 	const uint32_t badNan[2] = { f32Bits(0.0f), 0x7fc00000u };
@@ -246,12 +258,15 @@ static void testAuxHdrStateMachine() {
 	assert(ctrl.state == AuxHdrState::Sdr && ctrl.supportsPq && ctrl.supportsNits && ctrl.supportsSdpColorimetry);
 	assert(ctrl.sdrWhiteNits == 250u);
 
-	// Enable HDR with requested 800 nit -> hard clamped to 455 nit full-screen cap
+	// Enable HDR with requested 800 nit -> hard clamped to 455 nit full-screen cap.
+	// DPCD 0x344 SDP override bit is bit 7 (0x80), while reserved bit 6 (0x40) MUST stay 0.
+	assert(kIntelHdrCtrl_SdpColorim == (1u << 7));
 	assert(ctrl.enableHdr(aux, 800u, true));
 	assert(ctrl.state == AuxHdrState::HdrActive);
 	assert(ctrl.sdrWhiteNits == 455u);
 	assert(readU16Le(dpcd, 0x354) == 455u && dpcd[0x356] == 0u && dpcd[0x357] == 0u);
 	assert(dpcd[0x344] == (kIntelHdrCtrl_NitsBright | kIntelHdrCtrl_2084Decode | kIntelHdrCtrl_SdpColorim));
+	assert(dpcd[0x344] == 0x91u && (dpcd[0x344] & 0x40u) == 0u);
 
 	// Runtime luminance update clamps 0 -> 1 and 999 -> 455
 	assert(ctrl.setLuminanceNits(aux, 0u) && ctrl.sdrWhiteNits == 1u && readU16Le(dpcd, 0x354) == 1u);
@@ -347,6 +362,22 @@ static void testCtmWithOffsetAndSpatial10() {
 	assert(m10 == (gopMisc | 0x20u) && pipeMiscBpc(m10) == 10u && (m10 & 0x1Cu) == 0u);
 	// DSC active -> misc unchanged
 	assert(spatial10(gopMisc, ddi10, msa10, 0x80000000u) == gopMisc);
+	// Display 13/14 PIPE_MISC[7:5]: 0=8bpc, 1=10bpc, 2=6bpc, 4=12bpc (PIPE_MISC_BPC_12_ADLP), 3=reserved(0)
+	assert(pipeMiscBpc(0x00u) == 8u);
+	assert(pipeMiscBpc(0x20u) == 10u);
+	assert(pipeMiscBpc(0x40u) == 6u);
+	assert(pipeMiscBpc(0x60u) == 0u);  // reserved
+	assert(pipeMiscBpc(0x80u) == 12u); // PIPE_MISC_BPC_12_ADLP
+}
+
+static uint64_t agdcPixelFormatToIopTahoe(uint32_t agdcFmt) {
+	// Verified Tahoe 26.7.3 IOPresentment::AGDCPixelFormatTypeToIOPresentment mapping:
+	//   BGRA/l10r bits (0x30003) -> << 32
+	//   RGhA bit (0x01000000)    -> << 10 (bit 34 = 0x00000004_00000000)
+	//   0x40004                  -> << 34 (0x00100010_00000000, disjoint from RGhA)
+	return (uint64_t(agdcFmt & 0x30003u) << 32) |
+	       (uint64_t(agdcFmt & 0x01000000u) << 10) |
+	       (uint64_t(agdcFmt & 0x40004u) << 34);
 }
 
 static void testAgdcDualModeBitExact() {
@@ -381,6 +412,9 @@ static void testAgdcDualModeBitExact() {
 	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hSdr, 1, &why, &idx) == NVK5_R_UNSUPPORTED);
 
 	// 2. Opt-in HDR head (IntelXeFBHdrReady=true): 10-bpc, HDR10/SDR, P3/BT2020, RGhA + Linearization + CSC
+	constexpr uint64_t kIopBgra = 0x0001000100000000ull;
+	constexpr uint64_t kIopL10r = 0x0002000200000000ull;
+	constexpr uint64_t kIopRgha = 0x0004000400000000ull;
 	struct nvk5_head hHdr = {
 		t, sizeof t, 1024u,
 		NVK5_PIXFMT_BGRA | NVK5_PIXFMT_L10R | NVK5_PIXFMT_RGHA,
@@ -388,8 +422,8 @@ static void testAgdcDualModeBitExact() {
 		(uint16_t)(NVK5_COLORIMETRY_NATIVE_RGB | NVK5_COLORIMETRY_DCIP3 | NVK5_COLORIMETRY_BT2020),
 		(uint16_t)(NVK5_DR_SDR | NVK5_DR_HDR10),
 		0u,
-		33u,
-		1u,
+		129u,
+		NVK5_CSC_TYPE_DEFAULT,
 	};
 	struct NVAGDCLinkConfig linkHdr = {};
 	assert(nvk5_answer_heads(NVK5_CMD_LINKCONFIG, &linkIn, sizeof linkIn, &linkHdr, sizeof linkHdr, &hHdr, 1, &why, &idx) == NVK5_R_LINK);
@@ -399,16 +433,27 @@ static void testAgdcDualModeBitExact() {
 
 	capIn.type = NVK5_CAP_PLANESCALER;
 	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hHdr, 1, &why, &idx) == NVK5_R_CAPS);
-	assert(readU32Le(capNew.entry[0], 0x034) == 0x00070007u);
-	assert(readU32Le(capNew.entry[0], 0x1bc) == 0x00070007u);
+	const uint32_t agdcFmt = readU32Le(capNew.entry[0], 0x034);
+	assert(agdcFmt == (NVK5_PIXFMT_BGRA | NVK5_PIXFMT_L10R | NVK5_PIXFMT_RGHA));
+	assert(agdcFmt == 0x01030003u && readU32Le(capNew.entry[0], 0x1bc) == agdcFmt);
+	const uint64_t iopMask = agdcPixelFormatToIopTahoe(agdcFmt);
+	assert((iopMask & kIopRgha) != 0ull);
+	assert((iopMask & kIopBgra) == kIopBgra && (iopMask & kIopL10r) == kIopL10r);
+	assert((iopMask & ~(kIopBgra | kIopL10r | kIopRgha)) == 0ull);
 
 	capIn.type = NVK5_CAP_LINEARIZATION;
 	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hHdr, 1, &why, &idx) == NVK5_R_LINEARIZATION);
-	assert(capNew.count == 1u && readU32Le(capNew.entry[0], 0x00) == NVK5_GAMMA_FLAGS && readU32Le(capNew.entry[0], 0x28) == 33u);
+	assert(capNew.count == 1u && readU32Le(capNew.entry[0], 0x00) == NVK5_GAMMA_FLAGS);
+	assert(readU32Le(capNew.entry[0], 0x10) == NVK5_LIN_TYPE && readU32Le(capNew.entry[0], 0x10) == 0x8u);
+	assert(readU32Le(capNew.entry[0], 0x28) == 129u);
 
 	capIn.type = NVK5_CAP_CSC;
 	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hHdr, 1, &why, &idx) == NVK5_R_CSC);
-	assert(capNew.count == 1u && readU32Le(capNew.entry[0], 0x00) == NVK5_GAMMA_FLAGS && readU32Le(capNew.entry[0], 0x10) == 1u);
+	assert(capNew.count == 1u && readU32Le(capNew.entry[0], 0x00) == NVK5_GAMMA_FLAGS);
+	assert(readU32Le(capNew.entry[0], 0x10) == NVK5_CSC_TYPE_DEFAULT && readU32Le(capNew.entry[0], 0x10) == 0x8u);
+	assert(readU32Le(capNew.entry[0], 0x20) == agdcFmt);
+	assert(readU32Le(capNew.entry[0], 0x24) == 0xbf800000u); // -1.0f
+	assert(readU32Le(capNew.entry[0], 0x28) == 0x3f800000u); // +1.0f
 }
 
 int main() {

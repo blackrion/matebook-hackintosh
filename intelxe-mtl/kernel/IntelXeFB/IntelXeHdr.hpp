@@ -247,18 +247,18 @@ constexpr uint32_t gammaModeReg(int pipe)       { return 0x4A480u + (uint32_t)pi
 constexpr uint32_t palMultiSegIndexReg(int pipe){ return 0x4A408u + (uint32_t)pipe * 0x800u; }
 constexpr uint32_t palMultiSegDataReg(int pipe) { return 0x4A40Cu + (uint32_t)pipe * 0x800u; }
 
-constexpr uint32_t kPreCscGamcAutoInc        = 1u << 15;
+constexpr uint32_t kPreCscGamcAutoInc        = 1u << 10; // PRE_CSC_GAMC_AUTO_INCREMENT (bit 10)
 constexpr uint32_t kGammaModePreCscEnable    = 1u << 31;
 constexpr uint32_t kGammaModePostCscEnable   = 1u << 30;
 constexpr uint32_t kGammaMode10Bit           = 1u;
 constexpr uint32_t kGammaMode12BitMultiSeg   = 3u;
 
-// ICL / Display 14.00 Pre-CSC degamma table: 33 knots on [0.0, 1.0] + 2 extended knots (x=3.0, x=7.0).
-// Values are encoded as U3.16 fixed point (1.0 = 0x10000, max 0x7FFFF = 7.99998).
-constexpr uint32_t kDegammaCoreEntries = 33u;
-constexpr uint32_t kDegammaTotalEntries = 35u;
-constexpr uint32_t kDegammaOne = 0x10000u;
-constexpr uint32_t kDegammaMax = 0x7FFFFu;
+// Display 14.00 (MTL) Pre-CSC degamma table: 129 core knots on [0.0, 1.0] + 2 extended knots (x=3.0, x=7.0) = 131 entries.
+// PRE_CSC_GAMC_DATA entries are encoded as U3.24 fixed point (1.0 = 0x01000000, max 0x07FFFFFF = 7.99999994).
+constexpr uint32_t kDegammaCoreEntries  = 129u;
+constexpr uint32_t kDegammaTotalEntries = 131u;
+constexpr uint32_t kDegammaOne          = 1u << 24;   // 0x01000000 (U3.24)
+constexpr uint32_t kDegammaMax          = 0x07FFFFFFu; // 27-bit unsigned U3.24 max (< 8.0)
 
 struct DegammaLut {
 	uint32_t entries[kDegammaTotalEntries];
@@ -266,8 +266,9 @@ struct DegammaLut {
 	bool     extendedRange;
 };
 
-// Pure-integer IEEE-754 binary32 -> U3.16 fixed point. Rejects NaN, Inf, negative (< -0.0), or > maxVal.
-inline bool f32ToU3_16(uint32_t bits, uint32_t maxU3_16, uint32_t &out) {
+// Pure-integer IEEE-754 binary32 -> U3.24 fixed point (zero FPU instructions).
+// Rejects NaN, Inf, negative (< -0.0), or > maxU3_24.
+inline bool f32ToU3_24(uint32_t bits, uint32_t maxU3_24, uint32_t &out) {
 	const uint32_t sign = bits >> 31;
 	const uint32_t exp  = (bits >> 23) & 0xFFu;
 	const uint32_t mant = bits & 0x7FFFFFu;
@@ -275,66 +276,68 @@ inline bool f32ToU3_16(uint32_t bits, uint32_t maxU3_16, uint32_t &out) {
 	if (exp == 0u && mant == 0u) { out = 0u; return true; } // +0.0 or -0.0
 	if (sign) return false; // negative value invalid for degamma LUT
 	if (exp == 0u) { out = 0u; return true; } // positive subnormal rounds to 0
-	// Value = (0x800000 | mant) * 2^(exp - 150). Scaled by 2^16 = (0x800000 | mant) * 2^(exp - 134).
-	if (exp > 130u) return false; // >= 16.0 cannot fit in U3.16
+	// Value = (0x800000 | mant) * 2^(exp - 150). Scaled by 2^24 = (0x800000 | mant) * 2^(exp - 126).
+	if (exp >= 130u) return false; // >= 8.0 cannot fit in U3.24
 	const uint64_t sig = 0x800000ull | mant;
 	uint64_t val = 0;
-	if (exp >= 134u) {
-		val = sig << (exp - 134u);
+	if (exp >= 126u) {
+		val = sig << (exp - 126u);
 	} else {
-		const unsigned shift = 134u - exp;
-		if (shift >= 40u) val = 0;
+		const unsigned shift = 126u - exp;
+		if (shift >= 25u) val = 0;
 		else val = (sig + (1ull << (shift - 1u))) >> shift;
 	}
-	if (val > maxU3_16) return false;
+	if (val > maxU3_24) return false;
 	out = (uint32_t)val;
 	return true;
 }
 
 inline void packLinearDegamma(bool extendedRange, DegammaLut &out) {
 	for (uint32_t i = 0; i < kDegammaCoreEntries; ++i)
-		out.entries[i] = i * 2048u; // i / 32 * 65536
-	out.entries[33] = extendedRange ? 0x30000u : kDegammaOne;
-	out.entries[34] = extendedRange ? 0x70000u : kDegammaOne;
+		out.entries[i] = i << 17; // (i / 128) * 2^24
+	out.entries[129] = extendedRange ? (3u << 24) : kDegammaOne;
+	out.entries[130] = extendedRange ? (7u << 24) : kDegammaOne;
 	out.enabled = true;
 	out.extendedRange = extendedRange;
 }
 
-// Validate and resample an arbitrary-length CoreDisplay float32 linearization table into Display 14's 35-entry LUT.
+// Validate and resample an arbitrary-length CoreDisplay float32 linearization table into Display 14's 131-entry U3.24 LUT.
 inline bool packDegammaFromF32(const uint32_t *f32Bits, uint32_t count, bool extendedRange, DegammaLut &out) {
 	if (!f32Bits || count < 2u || count > 0x20000u) return false;
 	const uint32_t maxSample = extendedRange ? kDegammaMax : kDegammaOne;
-	// Validate every input sample (reject NaN/Inf/negative/out-of-range) and require monotonicity check?
-	// Note: macOS linearization tables are non-negative finite curves; validate all endpoints and sampled knots,
-	// plus scan all entries so malformed tables are always caught.
 	for (uint32_t i = 0; i < count; ++i) {
 		uint32_t tmp = 0;
-		if (!f32ToU3_16(f32Bits[i], maxSample, tmp)) return false;
+		if (!f32ToU3_24(f32Bits[i], maxSample, tmp)) return false;
 	}
+	constexpr uint32_t kDenom = kDegammaCoreEntries - 1u; // 128
 	for (uint32_t i = 0; i < kDegammaCoreEntries; ++i) {
 		const uint64_t pos = (uint64_t)i * (count - 1u);
-		const uint32_t idx = (uint32_t)(pos / (kDegammaCoreEntries - 1u));
-		const uint32_t frac = (uint32_t)(pos % (kDegammaCoreEntries - 1u));
+		const uint32_t idx = (uint32_t)(pos / kDenom);
+		const uint32_t frac = (uint32_t)(pos % kDenom);
 		uint32_t a = 0, b = 0;
-		if (!f32ToU3_16(f32Bits[idx], maxSample, a)) return false;
+		if (!f32ToU3_24(f32Bits[idx], maxSample, a)) return false;
 		if (idx + 1u < count) {
-			if (!f32ToU3_16(f32Bits[idx + 1u], maxSample, b)) return false;
+			if (!f32ToU3_24(f32Bits[idx + 1u], maxSample, b)) return false;
 		} else {
 			b = a;
 		}
-		const int64_t interp = (int64_t)a + (((int64_t)b - (int64_t)a) * (int64_t)frac + 16) / 32;
+		const int64_t diff = (int64_t)b - (int64_t)a;
+		const int64_t delta = diff >= 0
+			? (diff * (int64_t)frac + (int64_t)(kDenom / 2u)) / (int64_t)kDenom
+			: -(((-diff) * (int64_t)frac + (int64_t)(kDenom / 2u)) / (int64_t)kDenom);
+		const int64_t interp = (int64_t)a + delta;
 		out.entries[i] = interp < 0 ? 0u : (interp > (int64_t)maxSample ? maxSample : (uint32_t)interp);
 	}
 	if (extendedRange) {
-		// Preserve linear slope above 1.0 (Display 14 knots at 3.0 and 7.0) clamped to U3.16 max.
-		const uint64_t endVal = out.entries[32];
+		// Preserve linear slope above 1.0 (Display 14 knots at 3.0 and 7.0) clamped to U3.24 max.
+		const uint64_t endVal = out.entries[128];
 		const uint64_t ext3 = endVal * 3ull;
 		const uint64_t ext7 = endVal * 7ull;
-		out.entries[33] = ext3 > kDegammaMax ? kDegammaMax : (uint32_t)ext3;
-		out.entries[34] = ext7 > kDegammaMax ? kDegammaMax : (uint32_t)ext7;
+		out.entries[129] = ext3 > kDegammaMax ? kDegammaMax : (uint32_t)ext3;
+		out.entries[130] = ext7 > kDegammaMax ? kDegammaMax : (uint32_t)ext7;
 	} else {
-		out.entries[33] = out.entries[32];
-		out.entries[34] = out.entries[32];
+		out.entries[129] = out.entries[128];
+		out.entries[130] = out.entries[128];
 	}
 	out.enabled = true;
 	out.extendedRange = extendedRange;
@@ -533,7 +536,8 @@ constexpr uint8_t kIntelHdrCap2_AuxBright    = 1u << 0;
 constexpr uint8_t kIntelHdrCtrl_2084Decode   = 1u << 0;
 constexpr uint8_t kIntelHdrCtrl_2020Gamut    = 1u << 1;
 constexpr uint8_t kIntelHdrCtrl_NitsBright   = 1u << 4;
-constexpr uint8_t kIntelHdrCtrl_SdpColorim   = 1u << 6;
+// DPCD 0x344 bit 6 is reserved; INTEL_EDP_HDR_TCON_SDP_OVERRIDE_AUX is bit 7 (0x80).
+constexpr uint8_t kIntelHdrCtrl_SdpColorim   = 1u << 7;
 
 enum class AuxHdrState : uint8_t {
 	Unprobed = 0,

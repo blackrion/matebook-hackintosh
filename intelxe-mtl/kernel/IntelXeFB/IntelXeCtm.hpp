@@ -142,7 +142,8 @@ inline uint32_t spatial(uint32_t misc, uint32_t ddi, uint32_t msa, uint32_t dss)
 // PIPE_MISC BPC / dithering helpers for native 10-bpc vs 8-bpc dithered links:
 //   TRANS_DDI_FUNC_CTL bits 22:20: 0 = 8-bpc, 1 = 10-bpc; bit 31 = enable
 //   TRANS_MSA_MISC     bits  7:5 : 1 (0x20) = 8-bpc, 2 (0x40) = 10-bpc; bits 3:1 = 0 (RGB)
-//   PIPE_MISC          bits  7:5 : 0 (0x00) = 8-bpc, 1 (0x20) = 10-bpc, 2 (0x40) = 6-bpc, 3 (0x60) = 12-bpc
+//   PIPE_MISC          bits  7:5 : 0 (0x00) = 8-bpc, 1 (0x20) = 10-bpc, 2 (0x40) = 6-bpc,
+//                                  4 (0x80) = 12-bpc (PIPE_MISC_BPC_12_ADLP on Display 13/14; 3 is reserved)
 //   PIPE_MISC          bit   4   : dithering enable; bits 3:2 = dithering type (0 = spatial)
 inline bool isNative10BpcLink(uint32_t ddi, uint32_t msa, uint32_t dss) {
     return (ddi & 0x80700000u) == 0x80100000u && (msa & 0xeeu) == 0x40u && !(dss & 0x80008000u);
@@ -153,7 +154,7 @@ inline uint32_t pipeMiscBpc(uint32_t misc) {
     case 0u: return 8u;
     case 1u: return 10u;
     case 2u: return 6u;
-    case 3u: return 12u;
+    case 4u: return 12u; // PIPE_MISC_BPC_12_ADLP (Display 13/14; 3 is reserved)
     default: return 0u;
     }
 }

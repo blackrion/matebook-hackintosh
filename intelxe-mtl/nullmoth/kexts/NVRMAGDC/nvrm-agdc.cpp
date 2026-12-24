@@ -155,7 +155,7 @@ static void nvdaAgdcPopulateColor(IOService *fb, struct nvk5_head *h)
             if (lin >= 2 && lin <= 4096) h->linearizationSize = lin;
         }
         const uint32_t csc = nvdaAgdcU32Prop(fb, "IntelXeFBPipeCscCap");
-        h->cscCaps = csc ? csc : (nvdaAgdcBoolProp(fb, "IntelXeFBPipeCtm") ? 1u : 0u);
+        h->cscCaps = csc ? csc : (nvdaAgdcBoolProp(fb, "IntelXeFBPipeCtm") ? NVK5_CSC_TYPE_DEFAULT : 0u);
     } else if (wideColor) {
         h->bitsPerColorComponent = packed10 ? NVK5_BPC_10 : NVK5_BPC_8;
         h->colorimetry = (uint16_t)(NVK5_COLORIMETRY_NATIVE_RGB | NVK5_COLORIMETRY_DCIP3);

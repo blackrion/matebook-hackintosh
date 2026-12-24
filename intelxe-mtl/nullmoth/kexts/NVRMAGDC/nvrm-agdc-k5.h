@@ -27,14 +27,16 @@
 //              types 0x8/0x10-0x2000 through IOAccelDisplayPipeTransactionSetPipePostGammaTable.
 #define NVK5_GAMMA_FLAGS      0x4u
 #define NVK5_GAMMA_TYPE       0x80u
-// AGDCPixelFormatType bitmasks at plane-scaler entry +0x034 / +0x1bc (converted by IOPresentment's
+#define NVK5_LIN_TYPE         0x8u
+#define NVK5_CSC_TYPE_DEFAULT 0x8u
+// AGDCPixelFormatType bitmasks at plane-scaler entry +0x034 / +0x1bc (converted by Tahoe IOPresentment's
 // AGDCPixelFormatTypeToIOPresentment):
-//   0x00010001 -> 0x00010001_00000000 ('BGRA')
-//   0x00020002 -> 0x00020002_00000000 ('l10r' / BGR10A2)
-//   0x00040004 -> FP16 64-bpp ('RGhA' / RGBA16Float)
+//   0x00010001 -> (val & 0x30003) << 32   -> 0x00010001_00000000 ('BGRA')
+//   0x00020002 -> (val & 0x30003) << 32   -> 0x00020002_00000000 ('l10r' / BGR10A2)
+//   0x01000000 -> (val & 0x01000000) << 10 -> 0x00000004_00000000 (hits 'RGhA' bit 34, matching AppleIntelICLLP)
 #define NVK5_PIXFMT_BGRA      0x00010001u
 #define NVK5_PIXFMT_L10R      0x00020002u
-#define NVK5_PIXFMT_RGHA      0x00040004u
+#define NVK5_PIXFMT_RGHA      0x01000000u
 // LinkConfig (0x921) color/depth/HDR bitmasks matching IOGraphicsTypes.h:
 #define NVK5_BPC_8                   0x0002u
 #define NVK5_BPC_10                  0x0004u
@@ -173,15 +175,17 @@ static inline void nvk5_fill_gamma(struct NVAGDCFBExtCap *c, uint32_t gammaSize)
 }
 
 // Pre-CSC linearization (degamma) capability entry (0x711 type NVK5_CAP_LINEARIZATION = 0x04).
-// Uses the same IOPresentmentCreateGammaDictionary 0x32c record layout as pipe gamma.
+// Uses IOPresentmentCreateGammaDictionary layout with single-channel type 0x8 (Display 14 PRE_CSC_GAMC_DATA is 1-ch).
 static inline void nvk5_fill_linearization(struct NVAGDCFBExtCap *c, uint32_t linearizationSize)
 {
     nvk5_fill_gamma(c, linearizationSize);
+    nvk5_put32(c->entry[0], 0x10, NVK5_LIN_TYPE);
 }
 
-// Pipe CSC capability entry (0x711 type NVK5_CAP_CSC = 0x01).
-// +0 flags (0x4 atomic), +4 plane mask (u64 = 1), +0xc NonAtomicApplicationPeriod (0.0f), +0x10 CSC caps bitmask.
-static inline void nvk5_fill_csc(struct NVAGDCFBExtCap *c, uint32_t cscCaps)
+// Pipe CSC capability entry (0x711 type NVK5_CAP_CSC = 0x01, Tahoe IOPresentmentCreateCSCDictionary):
+// +0 flags (0x4 atomic), +4 plane mask (u64 = 1), +0xc NonAtomicApplicationPeriod (0.0f),
+// +0x10 AGDCCSCType_t (default 0x8), +0x20 pixel formats, +0x24 min (-1.0f), +0x28 max (+1.0f).
+static inline void nvk5_fill_csc(struct NVAGDCFBExtCap *c, uint32_t cscCaps, uint32_t pixelFormats)
 {
     uint32_t idx = c->fbIndex, type = c->type; nvk5_zero(c, sizeof *c); c->fbIndex = idx; c->type = type;
     c->count = 1;
@@ -190,7 +194,10 @@ static inline void nvk5_fill_csc(struct NVAGDCFBExtCap *c, uint32_t cscCaps)
     nvk5_put32(e, 0x04, 1);                 // plane mask: plane 0
     nvk5_put32(e, 0x08, 0);
     nvk5_put32(e, 0x0c, 0);                 // NonAtomicApplicationPeriod 0.0f
-    nvk5_put32(e, 0x10, cscCaps);           // CSC capability bits
+    nvk5_put32(e, 0x10, cscCaps ? cscCaps : NVK5_CSC_TYPE_DEFAULT);
+    nvk5_put32(e, 0x20, pixelFormats ? pixelFormats : NVK5_PIXFMT_BGRA);
+    nvk5_put32(e, 0x24, 0xbf800000u);       // minimum -1.0f
+    nvk5_put32(e, 0x28, 0x3f800000u);       // maximum +1.0f
 }
 
 #define NVK5_R_UNSUPPORTED    0
@@ -246,7 +253,7 @@ static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long 
     }
     if (ctype == NVK5_CAP_GAMMA) { nvk5_fill_gamma((struct NVAGDCFBExtCap *)out, h[idx].gammaSize); return NVK5_R_GAMMA; }
     if (ctype == NVK5_CAP_LINEARIZATION) { nvk5_fill_linearization((struct NVAGDCFBExtCap *)out, h[idx].linearizationSize); return NVK5_R_LINEARIZATION; }
-    if (ctype == NVK5_CAP_CSC) { nvk5_fill_csc((struct NVAGDCFBExtCap *)out, h[idx].cscCaps); return NVK5_R_CSC; }
+    if (ctype == NVK5_CAP_CSC) { nvk5_fill_csc((struct NVAGDCFBExtCap *)out, h[idx].cscCaps, h[idx].pixelFormats); return NVK5_R_CSC; }
     nvk5_fill_planescaler_fmt((struct NVAGDCFBExtCap *)out, t, h[idx].pixelFormats); return NVK5_R_CAPS;
 }
 static inline int nvk5_answer(unsigned cmd, const void *in, unsigned long inSize, void *out, unsigned long outSize,
