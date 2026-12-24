@@ -13,6 +13,7 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
   MACKERNELSDK_SHA: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
@@ -22,13 +23,42 @@ env:
   VIRTUALSMC_VERSION: "1.3.8"
 
 jobs:
+  changes:
+    name: Detect Changed Modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      drivers: ${{ steps.filter.outputs.drivers }}
+    steps:
+      - name: Classify changed paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "drivers=true" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event (${{ github.event_name }}): running full driver matrix"
+            exit 0
+          fi
+          FILES=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')
+          echo "Changed files:"
+          echo "$FILES"
+          if echo "$FILES" | grep -Eq '^(intelxe-mtl/|matebook14-native/drivers/FLMHPlatform/|\.github/workflows/ci\.yml$|fastbuild$)'; then
+            echo "drivers=true" >> "$GITHUB_OUTPUT"
+            echo "Driver-impacting changes detected -> running driver-full-matrix"
+          else
+            echo "drivers=false" >> "$GITHUB_OUTPUT"
+            echo "No driver/kext/metal changes -> skipping driver-full-matrix"
+          fi
+
   verify-and-host-asan:
     name: Native, ACPI, Probes & 77 ASAN Host Tests
     runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Select latest Xcode 26 SDK if available
         run: |
@@ -39,8 +69,9 @@ jobs:
           fi
           xcodebuild -version
 
-      - name: Cache ACPI, OpenCore, Vulkan-Headers, firmware, probe & ASAN test caches
-        uses: actions/cache@v4
+      - name: Restore ACPI, OpenCore, Vulkan-Headers, firmware, probe & ASAN test caches
+        id: verify-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.local/bin/ocvalidate
@@ -50,16 +81,16 @@ jobs:
             intelxe-mtl/firmware/*.bin
             .devtools/bench-bin
             .devtools/test-cache
-            .devtools/cache/clang-modules
             .devtools/ci-sdks/battery
-          key: ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-v2-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-v2-
             ${{ runner.os }}-${{ runner.arch }}-verify-asan-
 
       - name: Prepare ACPI tools, Vulkan-Headers, firmware & BATTERY_SDK
         run: |
           set -euo pipefail
+          rm -rf .devtools/cache/clang-modules
           mkdir -p "$HOME/.local/bin"
 
           if ! command -v iasl >/dev/null 2>&1 || ! command -v acpiexec >/dev/null 2>&1; then
@@ -120,15 +151,22 @@ jobs:
           set -euo pipefail
           git diff --check
 
-      - name: Run matebook14-native offline verification & xe-mtl deploy regression
+      - name: Run matebook14-native offline verification
+        timeout-minutes: 10
         env:
           BATTERY_SDK: ${{ github.workspace }}/.devtools/ci-sdks/battery
         run: |
           set -euo pipefail
           python3 -B matebook14-native/tools/verify.py
+
+      - name: Run xe-mtl deploy & rollback regression
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
           bash intelxe-mtl/tools/mtl/test_xe_mtl.sh
 
       - name: Run all C/C++/ObjC host unit tests under ASAN + UBSan
+        timeout-minutes: 20
         env:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
@@ -136,13 +174,30 @@ jobs:
           set -euo pipefail
           ./hacktion test --all --asan
 
+      - name: Save probe & ASAN test caches (even on failure)
+        if: always() && steps.verify-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.local/bin/ocvalidate
+            ~/.local/bin/iasl
+            ~/.local/bin/acpiexec
+            intelxe-mtl/external/Vulkan-Headers
+            intelxe-mtl/firmware/*.bin
+            .devtools/bench-bin
+            .devtools/test-cache
+            .devtools/ci-sdks/battery
+          key: ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-v2-${{ github.sha }}
+
   driver-full-matrix:
     name: Full Driver Matrix (5 Kexts + Metal/Vulkan/VT Stack)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.drivers == 'true'
     runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Select latest Xcode 26 SDK (required for Metal 4 & Tahoe HID headers)
         run: |
@@ -160,7 +215,7 @@ jobs:
           }
 
       - name: Cache kernel & graphics SDKs (MacKernelSDK, Lilu, VirtualSMC, Vulkan-Headers, firmware)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/external/MacKernelSDK
@@ -210,7 +265,7 @@ jobs:
           sh intelxe-mtl/firmware/fetch.sh
 
       - name: Cache LLVM CAS
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .devtools/cas
           key: ${{ runner.os }}-${{ runner.arch }}-llvm-cas-drivers-${{ github.sha }}
@@ -428,14 +483,14 @@ jobs:
           (cd "$USTAGE" && find . -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS.txt)
 
       - name: Upload kexts-ci-bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kexts-ci-bundle
           path: /tmp/ci-kexts-bundle
           retention-days: 14
 
       - name: Upload userspace-ci-bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: userspace-ci-bundle
           path: /tmp/ci-userspace-bundle

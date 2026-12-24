@@ -24,7 +24,14 @@ sys.path[:0] = [str(TOOLS), str(TOOLS / "perf-suite")]
 # Keep the runpy entry points used by offline probe and workspace tests.
 from hacktion_lib.checks import cmd_check
 from hacktion_lib.commands import cmd_build, cmd_gate
-from hacktion_lib.dev_runner import add_bootstrap_subparser, add_run_subparser, cmd_bootstrap, cmd_run
+from hacktion_lib.dev_runner import (
+    add_bootstrap_subparser,
+    add_pull_ci_subparser,
+    add_run_subparser,
+    cmd_bootstrap,
+    cmd_pull_ci,
+    cmd_run,
+)
 from hacktion_lib.host_tests import cmd_test
 from hacktion_lib.paths import FASTBUILD, INTELXE_REPO, NATIVE_REPO, ROOT, _guard_output_path, _resolve_caller_path
 from hacktion_lib.probes import _cached_native_probe, _probe_digest, cmd_bench, probes
@@ -100,6 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_run_subparser(sub)
     add_bootstrap_subparser(sub)
+    add_pull_ci_subparser(sub)
 
     for name, (_, help_text) in EXTENSIONS.items():
         sub.add_parser(name, help=help_text)

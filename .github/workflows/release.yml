@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Select latest Xcode 26 SDK if available
         run: |
@@ -50,7 +50,7 @@ jobs:
 
       - name: Cache kernel SDKs
         id: rel-sdks-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/external/MacKernelSDK
@@ -84,7 +84,7 @@ jobs:
             .devtools/ci-sdks/vsmc
 
       - name: Cache Intel Xe firmware blobs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/firmware/*.bin
@@ -118,7 +118,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf /tmp/stage-kexts.tar.gz -C /tmp/rel-stage-kexts .
 
       - name: Upload kexts stage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-stage-kexts
           path: /tmp/stage-kexts.tar.gz
@@ -130,7 +130,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Select latest Xcode 26 SDK
         run: |
@@ -143,7 +143,7 @@ jobs:
 
       - name: Cache Vulkan-Headers & upstream runtime archives
         id: rel-vk-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/external/Vulkan-Headers
@@ -303,7 +303,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf /tmp/stage-userspace.tar.gz -C "$STAGE" .
 
       - name: Upload userspace stage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-stage-userspace
           path: /tmp/stage-userspace.tar.gz
@@ -315,10 +315,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache acpica binaries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.local/bin/iasl
@@ -345,7 +345,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf /tmp/stage-acpi.tar.gz -C /tmp/rel-stage-acpi .
 
       - name: Upload ACPI stage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-stage-acpi
           path: /tmp/stage-acpi.tar.gz
@@ -361,7 +361,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download build stages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: /tmp/release-stages
 
@@ -397,7 +397,7 @@ jobs:
           echo "tarball=${BUNDLE_NAME}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Upload release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: matebook14-drivers-release
           path: /tmp/release-dist
