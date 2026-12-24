@@ -81,16 +81,16 @@ jobs:
             intelxe-mtl/firmware/*.bin
             .devtools/bench-bin
             .devtools/test-cache
-            .devtools/cache/clang-modules
             .devtools/ci-sdks/battery
-          key: ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-v2-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-v2-
             ${{ runner.os }}-${{ runner.arch }}-verify-asan-
 
       - name: Prepare ACPI tools, Vulkan-Headers, firmware & BATTERY_SDK
         run: |
           set -euo pipefail
+          rm -rf .devtools/cache/clang-modules
           mkdir -p "$HOME/.local/bin"
 
           if ! command -v iasl >/dev/null 2>&1 || ! command -v acpiexec >/dev/null 2>&1; then
@@ -151,15 +151,22 @@ jobs:
           set -euo pipefail
           git diff --check
 
-      - name: Run matebook14-native offline verification & xe-mtl deploy regression
+      - name: Run matebook14-native offline verification
+        timeout-minutes: 10
         env:
           BATTERY_SDK: ${{ github.workspace }}/.devtools/ci-sdks/battery
         run: |
           set -euo pipefail
           python3 -B matebook14-native/tools/verify.py
+
+      - name: Run xe-mtl deploy & rollback regression
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
           bash intelxe-mtl/tools/mtl/test_xe_mtl.sh
 
       - name: Run all C/C++/ObjC host unit tests under ASAN + UBSan
+        timeout-minutes: 20
         env:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
@@ -179,9 +186,8 @@ jobs:
             intelxe-mtl/firmware/*.bin
             .devtools/bench-bin
             .devtools/test-cache
-            .devtools/cache/clang-modules
             .devtools/ci-sdks/battery
-          key: ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-verify-asan-oc${{ env.OPENCORE_VERSION }}-vk${{ env.VULKAN_HEADERS_TAG }}-vsmc${{ env.VIRTUALSMC_VERSION }}-v2-${{ github.sha }}
 
   driver-full-matrix:
     name: Full Driver Matrix (5 Kexts + Metal/Vulkan/VT Stack)

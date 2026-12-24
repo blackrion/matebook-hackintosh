@@ -78,14 +78,20 @@ def run_unittest_parallel():
         raise ValueError("no test_*.py files found under tests/")
 
     def _run_module(path: Path):
-        cp = subprocess.run(
-            [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", path.name, "-v"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            errors="replace",
-        )
-        return path.name, cp.returncode, cp.stdout, cp.stderr
+        try:
+            cp = subprocess.run(
+                [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", path.name, "-v"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=120,
+            )
+            return path.name, cp.returncode, cp.stdout, cp.stderr
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode(errors="replace")
+            err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode(errors="replace")
+            return path.name, 124, out, f"{err}\nTIMEOUT after 120s in {path.name}".strip()
 
     # Run timing-sensitive 0.1s subprocess tests after heavy parallel modules to prevent 4-vCPU CI jitter.
     serial_names = {"test_experiment.py"}
