@@ -2303,7 +2303,7 @@ static void nvmtl_scanout_p4_result(uint32_t sid, int st) {
 }
 - (BOOL)nvmtlSurfaceInNow {
     NVMTLTexture *r = _parent ? _parent : self;
-    if (!r->_surf) return YES;
+    if (!r->_surf || r->_vramBuf.host_view) return YES;
     @synchronized (nvmtl_surface_sync(r)) {
     const uint32_t vgen = nvmtl_direct_publish(r) ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && (nvmtl_direct_publish(r) || vgen == r->_surfGen)) return YES;
@@ -2539,7 +2539,7 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
 }
 - (BOOL)nvmtlSurfaceOutDirtiedNow:(BOOL)dirtied {
     NVMTLTexture *r = _parent ? _parent : self;
-    if (!r->_surf) return YES;
+    if (!r->_surf || r->_vramBuf.host_view) return YES;
     @synchronized (nvmtl_surface_sync(r)) {
     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)nvmtl_direct_publish(r),

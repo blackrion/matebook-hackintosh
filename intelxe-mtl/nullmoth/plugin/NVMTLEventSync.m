@@ -911,7 +911,7 @@ static void nvmtl_uma_prepare_snapshot(void *ctx) {
 static void nvmtl_uma_snapshot(NVMTLSubmissionPart *part) {
     NVMTLTexture *r = part->vpub[0];
     // Only a hint outside the monitor. GPU-only frames never take the lock for this check.
-    if (!__atomic_load_n(&r->_umaReuploaded, __ATOMIC_RELAXED) || !r->_i.shared_surface ||
+    if (r->_vramBuf.host_view || !__atomic_load_n(&r->_umaReuploaded, __ATOMIC_RELAXED) || !r->_i.shared_surface ||
         !nvmtl_direct_publish(r) || r->_plane || r->_scanBuf || !r->_i.w || !r->_i.h ||
         part->commands.in_rp || part->commands.sync_failed) return;
     // The snapshot covers the whole color subresource even if the draw was partial.
@@ -1493,7 +1493,8 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         if (!part->isyncPublish) [self nvmtlMarkScheduled];   // else once its surfaces are published (on_submit)
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         FT_SCOPE(); FT_POINT(FT_SUBMIT_BEGIN);
-        const int r = nvmtl_vk_submit_begin(&part->commands, f);
+        const int r = nvmtl_vk_submit_ahead_at(&part->commands, f, __func__);
+        if (r == NVMTL_HOST_DEFER) { nvmtl_vk_inflight_free(f); return NO; }
         if (part->isyncPublish) [self nvmtlMarkScheduled];   // a failed submit is scheduled (and fails) all the same
         _nextSubmit++;
         if (r) {
@@ -1560,7 +1561,12 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         if (!part->isyncPublish) [self nvmtlMarkScheduled];   // else once its surfaces are published (on_submit)
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         FT_SCOPE(); FT_POINT(FT_SUBMIT_BEGIN);
-        const int r = nvmtl_vk_submit_begin(&part->commands, f);
+        const int r = nvmtl_vk_submit_ahead_at(&part->commands, f, __func__);
+        if (r == NVMTL_HOST_DEFER) {
+            nvmtl_vk_inflight_free(f);
+            nvmtl_part_release(&part->v2state, NVMTL_PART_FREE);
+            return NO;
+        }
         if (part->isyncPublish) [self nvmtlMarkScheduled];   // a failed submit is scheduled (and fails) all the same
         _nextSubmit++;
         if (r) {

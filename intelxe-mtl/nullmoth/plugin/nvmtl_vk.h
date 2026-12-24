@@ -47,7 +47,7 @@ static inline const char *nvmtl_companion(const char *name)
 #include "nvmtl_rt_layout.h"
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem, noncoherent; uint32_t mtype1; /* memory type index + 1 of mem; 0 = not recorded */ size_t vksize; /* the VkBuffer's size when larger than size (a parked buffer reused smaller); 0 = size */
-                 size_t backing_size; void *addr_of; uint64_t addr; /* perf1: device address of VkBuffer addr_of (nvmtl_vk_buffer_address; every creation path zeroes the struct) */ } nvk_buffer;
+                 size_t backing_size; void *host_view; void *addr_of; uint64_t addr; /* perf1: device address of VkBuffer addr_of (nvmtl_vk_buffer_address; every creation path zeroes the struct) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token, upload_hold; int shared_surface; uint32_t shared_sid;
     void *img_pool; size_t img_poff, img_plen;
@@ -260,6 +260,8 @@ enum { NVP_BEGIN, NVP_BUFNEW, NVP_BUFPOOL, NVP_BUFDEL, NVP_HEAP, NVP_SYNCIN, NVP
 uint64_t nvmtl_perf_now(void);
 void nvmtl_perf_note(int what, uint64_t t0, uint64_t bytes);
 int  nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out);
+int nvmtl_host_image(uint32_t sid, void *base, size_t bytes, size_t pitch, uint32_t w, uint32_t h,
+                     uint32_t fmt, nvk_buffer *b, nvk_image *img);
 size_t nvmtl_vk_host_import_align(void);
 /* flags: the VkBuildAccelerationStructureFlagsKHR of the last build, built: a build was recorded, shape: geometry count
    and per-geometry primitive counts of that build (an update must repeat them) */
@@ -413,6 +415,9 @@ void nvmtl_vk_res2_stats(uint64_t out[5]);
 int nvmtl_vk_buffer_migrate(nvk_buffer *b, int to_sysmem);
 void nvmtl_vk_res3_stats(uint64_t out[6]);
 int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who);
+// The recording remains open and owned by the part on this return only.
+enum { NVMTL_HOST_DEFER = 1 };
+int  nvmtl_vk_submit_ahead_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who);
 #define nvmtl_vk_submit_wait(c) nvmtl_vk_submit_wait_at((c), __func__)
 #define nvmtl_vk_submit_begin(c, f) nvmtl_vk_submit_begin_at((c), (f), __func__)
 int  nvmtl_vk_submit_finish(nvmtl_inflight *f);

@@ -36,6 +36,30 @@ static void nvmtl_mark_locked(uint64_t s)
     atomic_store(&g_sub_wm, wm);
 }
 
+// A HOST lease is allocated before ACQUIRE, including its retry storage. A
+// stopped generation can release ordinary storage but cannot certify writes.
+// Retry the kernel's exact lease check even if no later Vulkan submit runs.
+#include <dispatch/dispatch.h>
+typedef struct nvmtl_lease_hold {
+    int publish;
+    unsigned backoff;
+    int (*finish)(struct nvmtl_lease_hold *);
+} nvmtl_lease_hold;
+static void nvmtl_lease_retry(void *ctx);
+static int nvmtl_lease_retire(nvmtl_lease_hold *h)
+{
+    int err = h->finish(h);
+    if (!err) { free(h); return 0; }
+    // Keep the same token through transient failures and permanent isolation.
+    // The callback neither touches the fence pool nor advances the watermark.
+    unsigned shift = h->backoff;
+    if (shift < 14) ++h->backoff;
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_MSEC << shift),
+                     dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), h, nvmtl_lease_retry);
+    return err;
+}
+static void nvmtl_lease_retry(void *ctx) { (void)nvmtl_lease_retire(ctx); }
+
 // Never retain a pointer to a caller's stack inflight. Error exits leave
 // the original VkFence allocated and out of the reusable fence pool.
 typedef struct nvmtl_hold {

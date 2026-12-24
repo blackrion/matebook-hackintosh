@@ -2135,11 +2135,12 @@ static int nvmtl_impc_put(nvk_buffer *b)
     memset(b, 0, sizeof *b);
     return 1;
 }
+static __thread int nvhost_importing;
 int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
 {
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out);
-    if (ptr && size && nvmtl_impc_take(ptr, size, out) == 0) return 0;
+    if (!nvhost_importing && ptr && size && nvmtl_impc_take(ptr, size, out) == 0) return 0;
     memset(out, 0, sizeof *out);
     if (!g_host_import || !pvkGetMemoryHostPointerPropertiesEXT || !g_host_align || !ptr || !size) return -1;
     /* An unaligned pointer or size (Apple's GL-based OpenCL hands its cl_mem data at malloc alignment): the whole pages
@@ -9585,7 +9586,7 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
     p->nhold = 0;
 }
 enum nvmtl_submit_phase { NVMTL_UNSUBMITTED, NVMTL_IN_FLIGHT, NVMTL_COMPLETED };
-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; unsigned gen; enum nvmtl_submit_phase phase; };
+struct nvmtl_inflight { nvk_cmdbuf *c; nvmtl_lease_hold *host; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; unsigned gen; enum nvmtl_submit_phase phase; };
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
@@ -9759,6 +9760,7 @@ int nvmtl_vk_surface_cpu_wait(uint32_t sid, int writer, unsigned timeout_ms)
     return 0;
 }
 /* Before the submit (nvmtl_submit_mutex held): the fences c's surfaces must wait for, as one point of g_isync_sem. */
+#include "nvmtl_host_v3.inc"
 static uint64_t nvmtl_isync_import(nvk_cmdbuf *c)
 {
     uint64_t wait = 0;
@@ -9826,15 +9828,40 @@ int nvmtl_vk_submit_partial_on(void)
         if (on) nvlog("vk: NVMTL_SUBMIT_PARTIAL=1 - recordings with draws that could not be recorded are submitted anyway (before fix30)"); }
     return on;
 }
+static int nvmtl_submit_reserved(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who);
+static int nvmtl_submit_mode(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who, int ahead)
+{
+    memset(f, 0, sizeof *f); f->c = c;
+    if (c && c->dead) return -3;   // made after the loss: nothing was recorded, nothing is in flight
+    if (g_state != 1 || !c || !c->cb) return -2;
+    if (!c->sync_failed && c->isync.n && atomic_load(&nvhost_count)) {
+        int err = nvhost_reserve(c, &f->host, ahead);
+        if (ahead && err == EBUSY) return NVMTL_HOST_DEFER;
+        if (err) { nvmtl_cmd_retire(c); return -1; }
+    }
+    int rc = nvmtl_submit_reserved(c, f, who);
+    if (rc && f->host) {
+        // Before submit this rolls back all SIDs. Attach errors after submit
+        // must keep retrying PUBLISH, even when the caller discards f.
+        nvhost_complete(f->host, f->phase == NVMTL_IN_FLIGHT);
+        f->host = NULL;
+    }
+    return rc;
+}
 int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+{
+    return nvmtl_submit_mode(c, f, who, 0);
+}
+int nvmtl_vk_submit_ahead_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+{
+    return nvmtl_submit_mode(c, f, who, 1);
+}
+static int nvmtl_submit_reserved(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
 {
     const uint64_t st_begin = st_ring ? st_now() : 0;
     nvmtl_subwho_note(who, 0);
     g_last_submit_who = who;
-    memset(f, 0, sizeof *f); f->c = c;
     uint64_t *const pt = f->pt;
-    if (c && c->dead) return -3;   // made after the loss: nothing was recorded, nothing is in flight
-    if (g_state != 1 || !c || !c->cb) return -2;
 #if !NVMTL_RELEASE
     if (c->fo_chk) nvmtl_fo_chk_submit(c);   /* NVMTL_FETCH_OVERLAP: did the app change what a split decision read */
 #endif
@@ -9864,7 +9891,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint32_t wseq = nvmtl_keep_on() ? nvmtl_wit_record(c) : 0;
     if (!c->in_rp) nvmtl_gpt_end(c->cb, who);
     // Direct transfers submit here too. Make writes available before post-fence host invalidation.
-    if (g_noncoherent_host && !c->in_rp) {
+    if ((g_noncoherent_host || (c->isync.n && atomic_load(&nvhost_count))) && !c->in_rp) {
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
         pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     }
@@ -9879,6 +9906,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const int isync = c->isync.n && nvmtl_vk_isync();
     uint64_t isync_wait = isync && !c->sync_failed ? nvmtl_isync_import(c) : 0;
     if (c->sync_failed || (c->shared_sync && !isync)) {
+        if (f->host) { nvhost_complete(f->host, 0); f->host = NULL; }
         pthread_mutex_unlock(&nvmtl_submit_mutex);
         pvkDestroyFence(g_dev, fence, NULL);
         nvmtl_cmd_retire(c);
@@ -9975,6 +10003,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
             return -2; // quarantine without advancing the watermark
         }
     }
+    if (result != VK_SUCCESS && f->host) { nvhost_complete(f->host, 0); f->host = NULL; }
+    if (result == VK_SUCCESS && f->host) nvhost_submitted(f->host);
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     pt[4] = nvmtl_perf_now();
     g_cmd_submitted++;
@@ -10074,6 +10104,10 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     }
     int injected = 0;
     if (wr == VK_SUCCESS && g_state == 1 && nvmtl_fake_fire(&g_fake_wait)) { wr = VK_ERROR_DEVICE_LOST; injected = 1; }
+    // The kernel independently verifies the lease's hardware proof on every
+    // attempt. Transfer it before any recovery or wait-error exit can drop f.
+    const int host_error = nvhost_complete(f->host, 1);
+    f->host = NULL;
     // Preserve the exact fence on every uncertain return. Revisit it only
     // after recovery, outside the submit mutex and waiter registration.
     if ((g_mtl_wait || wr == VK_SUCCESS) && g_state == 1 && f->gen != atomic_load(&g_loss_gen)) {
@@ -10167,8 +10201,8 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     nvmtl_cmd_retire(c);
     pt[7] = nvmtl_perf_now();
     nvmtl_perf_submit(perf_sets, pt);
-    if (st_ring && !c->profile.cb) st_settle(c->subseq, 0);
-    return 0;
+    if (st_ring && !c->profile.cb) st_settle(c->subseq, host_error ? -1 : 0);
+    return host_error ? -1 : 0;
 }
 
 static int nvmtl_vk_buffer_destroy_body_ex(nvk_buffer *b, int allow_impc);
@@ -10180,7 +10214,9 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b)
     // imported buffers (host memory, IOSurfaces: the fork's import cache) keep their own release order: the memory
     // behind them belongs to someone who frees it right after this returns
     if (b && b->buf && !b->imported && nvmtl_buffer_grace_on() && nvmtl_grace_defer(b, NULL)) { nvmtl_perf_note(NVP_BUFDEL, t0, n); return; }
-    (void)nvmtl_vk_buffer_destroy_body_ex(b, 1);
+    NVHostView *host = b ? b->host_view : NULL;
+    (void)nvmtl_vk_buffer_destroy_body_ex(b, !host);
+    if (host) nvhost_release(host);
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
 }
 /* Bypass both deferred grace and the host-import cache so the Vulkan memory object (and any
@@ -13057,14 +13093,18 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
         while (i < nlist && (uint32_t)vlist[i] != nvmtl_storage_view_twin(vkfmt)) ++i;
         if (i == nlist) return -1;
     }
+    VkExternalMemoryImageCreateInfo host_info = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        ici.pNext, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
+    if (b->host_view) ici.pNext = &host_info;
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(buffer texture)");
     out->layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
     out->vkflags = (uint32_t)ici.flags; out->usage = (uint32_t)ici.usage; out->vfl = vmask;
-    if (!drmmod) {
+    if (!drmmod || b->host_view) {
         PFN_vkGetImageSubresourceLayout gsl = (PFN_vkGetImageSubresourceLayout)pvkGetInstanceProcAddr(g_inst, "vkGetImageSubresourceLayout");
         VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 }; VkSubresourceLayout got; memset(&got, 0, sizeof got);
+        if (drmmod) sr.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT;
         if (gsl) gsl(g_dev, (VkImage)out->img, &sr, &got);
-        if (!gsl || got.rowPitch != row_pitch || got.offset) {
+        if (!gsl || got.rowPitch != row_pitch || got.offset || (b->host_view && got.size > b->size)) {
             nvlog("buffer texture: LINEAR tiling picked pitch %llu offset %llu, the app's bytesPerRow is %zu - refused",
                   (unsigned long long)got.rowPitch, (unsigned long long)got.offset, row_pitch);
             pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }

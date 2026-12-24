@@ -41,6 +41,7 @@ static_assert(intelxebl::panelTFT == kPanelTFTConnect, "Apple panel sense ABI");
 #include "IntelXeDisplayPlan.h"
 #include "IntelXePhaseQuery.hpp"
 #include "IntelXeFrameTrace.h"
+static xev2::Ring<xev2::Fb> gFbJoin;
 static xft::IntelXeFrameTrace gFrameTrace[4];
 static unsigned gTracePipe;   // debug.intelxefb_pacing: what paces the display, counted since the last wake
 #include "IntelXeFBScale.h"     // issue #10: plane scaler or GPU scaling for the driver's smaller modes
@@ -1013,6 +1014,9 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	IOSimpleLock *fFlipLock = nullptr;
 	IOSimpleLock *fTraceLock = nullptr;
 	void traceFrame(uint32_t flags, uint32_t frame = 0, uint32_t stamp = 0, uint32_t elapsed = 0) {
+		traceJoined(flags, frame, stamp, elapsed, 0);
+	}
+	void traceJoined(uint32_t flags, uint32_t frame, uint32_t stamp, uint32_t elapsed, uint64_t cookie) {
 		if (!fTraceLock || (unsigned)fPipe >= 4) return;
 		const unsigned pipe = (unsigned)fPipe;
 		xft::Record r = {};
@@ -1021,7 +1025,8 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		r.flipUs = elapsed;
 		r.phaseUs = flags && !(flags & (xft::Immediate | xft::Aborted)) && fVblLocked ? usSinceVblank() : ~0u;
 		IOSimpleLockLock(fTraceLock);
-		if (flags) gFrameTrace[pipe].add(r);
+		if (cookie) gFrameTrace[pipe].addJoined(r, cookie, gFbJoin);
+		else if (flags) gFrameTrace[pipe].add(r);
 		else gFrameTrace[pipe].newEpoch(pipe);
 		__atomic_store_n(&gTracePipe, pipe, __ATOMIC_RELEASE);
 		IOSimpleLockUnlock(fTraceLock);
@@ -1617,7 +1622,7 @@ private:
 			uint32_t flags = p.traceFlags | (st == 0 ? xft::Present : st == -1 ? xft::Timeout : xft::Aborted);
 			if ((flags & xft::Tile4) && fTile4Faulted) flags |= xft::Fault;
 			if (fSysSuspended || fBlanked || st == -2) traceFrame(flags | xft::Aborted);
-			else traceFrame(flags, rd(FRMCOUNT(fPipe)), rd(FRMTMSTMP(fPipe)), (uint32_t)(ns / 1000));
+			else traceJoined(flags, rd(FRMCOUNT(fPipe)), rd(FRMTMSTMP(fPipe)), (uint32_t)(ns / 1000), p.cookie);
 		}
 		evLog(kEvFlipDone, (uint16_t)(st + 8), p.ggtt, 0);
 		if (st == 0) {
@@ -2654,6 +2659,10 @@ static int fbSleepRead SYSCTL_HANDLER_ARGS {
 	return fbSleep.read(req, "pipe,cdclk,transconf,ddi_func,well1,well2,reserved,reserved");
 }
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_sleep_diag, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, fbSleepRead, "A", "MTL display transition samples");
+static int fbJoinRead SYSCTL_HANDLER_ARGS {
+	return gFbJoin.dump([&](void *p, unsigned n) { return SYSCTL_OUT(req, p, n); });
+}
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_present_join_v2, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, fbJoinRead, "S,xev2_fb", "Accepted MTL presents");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_frame_trace, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, frameTraceRead, "S,xft_snapshot", "XFT1 hardware frames");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_frame_trace_summary, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 1, frameTraceRead, "A", "hardware scan and flip cadence");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_flip_first, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipFirst, 0,
@@ -5314,7 +5323,10 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_pacing);
 	if (fUma) sysctl_register_oid(&sysctl__debug_intelxefb_sleep_diag);
-	if (fTraceLock) { sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace); sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace_summary); }
+	if (fTraceLock) {
+		__atomic_store_n(&gFbJoin.epoch, mach_absolute_time(), __ATOMIC_RELEASE);
+		sysctl_register_oid(&sysctl__debug_intelxefb_present_join_v2);
+		sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace); sysctl_register_oid(&sysctl__debug_intelxefb_frame_trace_summary); }
 	sysctl_register_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_register_oid(&sysctl__debug_intelxefb_flip_first); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_register_oid(&sysctl__debug_intelxefb_dpms); sysctl_register_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_register_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_register_oid(&sysctl__debug_intelxefb_irq); sysctl_register_oid(&sysctl__debug_intelxefb_gpuscale);
 	if (fUma) { sysctl_register_oid(&sysctl__debug_intelxefb_uma_modes); sysctl_register_oid(&sysctl__debug_intelxefb_uma_first_flips); }
 	sysctl_register_oid(&sysctl__debug_intelxefb_scaler_late_detach);
@@ -5429,7 +5441,9 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pacing);
 		if (fUma) sysctl_unregister_oid(&sysctl__debug_intelxefb_sleep_diag);
-		if (fTraceLock) { sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace_summary); sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace); }
+		if (fTraceLock) {
+			sysctl_unregister_oid(&sysctl__debug_intelxefb_present_join_v2);
+			sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace_summary); sysctl_unregister_oid(&sysctl__debug_intelxefb_frame_trace); }
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_unregister_oid(&sysctl__debug_intelxefb_flip_first); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpms); sysctl_unregister_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_unregister_oid(&sysctl__debug_intelxefb_wa_skip); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_irq); sysctl_unregister_oid(&sysctl__debug_intelxefb_gpuscale);
 		if (fUma) { sysctl_unregister_oid(&sysctl__debug_intelxefb_uma_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_uma_first_flips); }
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_scaler_late_detach);

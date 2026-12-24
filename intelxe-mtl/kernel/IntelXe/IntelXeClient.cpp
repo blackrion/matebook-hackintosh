@@ -323,6 +323,10 @@ int xeCopyPinToPages(IntelXePinCopy *q);
 void xePinGet(void *pin);
 void xePinPut(void *pin);
 IOReturn IntelXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) {
+	if (fn && p1 && fn->isEqualTo("intelxeHostBusyV2")) {
+		extern bool xeHostBusyV2(uint32_t);
+		return xeHostBusyV2(*static_cast<uint32_t *>(p1)) ? kIOReturnBusy : kIOReturnSuccess;
+	}
 	if (fn && fn->isEqualTo("intelxeGpuTelemetry")) {
 		auto *r = static_cast<IntelXeGpuTelemetry *>(p1);
 		if (!r || r->version != INTELXE_TELEMETRY_KABI_VERSION) return kIOReturnBadArgument;

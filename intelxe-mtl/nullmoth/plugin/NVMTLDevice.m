@@ -1739,7 +1739,26 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
         IOSurfaceGetWidth(surf) == w && IOSurfaceGetHeight(surf) == h;
     const uint32_t seed = share ? IOSurfaceGetSeed(surf) : 0;
     BOOL shared = NO;
-    if (share && (!backing || (!backing->_scanBuf && !backing->_vramOn && nvmtl_probe_private(nvmtl_record(backing), wsWriter, writer != 0, seed)))) {
+    // Both the process and the surface creator must opt into the non-display
+    // protocol. Unknown usage includes CAMetalLayer drawables.
+    const char *hostMode = share && !backing && !candidate && !t->_fbo && d.usage != MTLTextureUsageUnknown &&
+        getprogname() && strcmp(getprogname(), "WindowServer") ? getenv("NVMTL_UMA_HOST_V3") : NULL;
+    if (hostMode && !strcmp(hostMode, "1") && d.textureType == MTLTextureType2D && d.depth == 1 &&
+        d.sampleCount == 1 && d.mipmapLevelCount == 1 && d.arrayLength == 1 && !IOSurfaceGetPlaneCount(surf) &&
+        bpp == 4 && IOSurfaceGetBytesPerElement(surf) == 4 && IOSurfaceGetWidth(surf) == w && IOSurfaceGetHeight(surf) == h &&
+        ((d.pixelFormat == MTLPixelFormatBGRA8Unorm && IOSurfaceGetPixelFormat(surf) == 0x42475241u) ||
+         (d.pixelFormat == MTLPixelFormatRGBA8Unorm && IOSurfaceGetPixelFormat(surf) == 0x52474241u))) {
+        CFTypeRef marker = IOSurfaceCopyValue(surf, CFSTR("IntelXeControlledNonDisplayV3"));
+        const BOOL controlled = marker && CFEqual(marker, kCFBooleanTrue);
+        if (marker) CFRelease(marker);
+        if (controlled) {
+            int host = nvmtl_host_image(IOSurfaceGetID(surf), IOSurfaceGetBaseAddress(surf), IOSurfaceGetAllocSize(surf),
+                                        IOSurfaceGetBytesPerRow(surf), w, h, vkf, &t->_vramBuf, &t->_i);
+            if (host < 0) return nil;
+            if (host) { shared = YES; t->_vramOn = YES; t->_surfSynced = YES; }
+        }
+    }
+    if (!shared && share && (!backing || (!backing->_scanBuf && !backing->_vramOn && nvmtl_probe_private(nvmtl_record(backing), wsWriter, writer != 0, seed)))) {
         int storage = nvmtl_vk_format_is_storage(vkf);
         if (nvmtl_storage_view_needed(vkf, 1, storage, a8, 0)) storage = 2;
         shared = !nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, storage ?: wantStex, candidate ? 0 : writer);

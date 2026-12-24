@@ -25,6 +25,15 @@
 
 #define INTELXE_SV_KABI_VERSION 1u
 
+/* IntelXe -> NMX. Acquire returns a temporary owner and descriptor, balanced by Release. */
+#define INTELXE_SV_KABI_V2 2u
+struct IntelXeSurfV2 {
+    uint32_t version, sid, plane, format;
+    uint32_t width, height, pitch, cpp;
+    uint64_t bytes;
+    void *task, *owner, *descriptor;
+};
+
 #define NMX_SV_CREATE   (1u << 0)   /* nmxSurfVram: make the VRAM backing if the surface has none */
 #define NMX_SV_FAMILY_BUSY (1u << 31) /* output only on DIRTY BUSY: family trylock failed */
 #define NMX_SV_TRYLOCK  (1u << 1)   /* nmxSurfDirty: give up instead of waiting for the family lock */

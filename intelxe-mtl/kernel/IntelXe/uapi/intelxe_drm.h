@@ -27,6 +27,7 @@ extern "C" {
 #endif
 
 #define INTELXE_CAP_SURFACE_FENCES 0xb5800001ull
+#include "intelxe_surface_v3.h"
 
 #define INTELXE_SURFACE_FENCE_MAX_WRITE 4
 #define INTELXE_SURFACE_FENCE_MAX_READ 8

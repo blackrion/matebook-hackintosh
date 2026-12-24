@@ -388,6 +388,8 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, dispcheck, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, dispCheckHandler, "A",
 	"display buffers read back by CPU, copy engine (raw, decompressed) and CPU after an L2 flush (root)");
 extern int gSurfVram, gSurfVramMb, gSurfVramWsFull;
+extern int gUmaHostAuthority;
+SYSCTL_INT(_debug_intelxe, OID_AUTO, uma_host_authority, CTLFLAG_RW, &gUmaHostAuthority, 0, "MTL controlled IOSurface HOST admission (default off)");
 int xeSurfVramStats(char *out, size_t len);
 int xeSurfVramList(char *out, size_t len);
 static int surfVramHandler SYSCTL_HANDLER_ARGS {
@@ -1003,6 +1005,18 @@ static int xeCompletionRead SYSCTL_HANDLER_ARGS {
 	}
 	return err ? err : SYSCTL_OUT(req, "", 1);
 }
+#include "xe_completion_v2.hpp"
+namespace xev2 {
+extern Ring<Completion,1024> completions;
+extern Ring<Dependency,1024> dependencies;
+}
+extern void xeObserveIrqV2(uint64_t, uint32_t, uint32_t, uint32_t);
+static int xeTraceV2Read SYSCTL_HANDLER_ARGS {
+	auto out = [&](void *p, unsigned n) { return SYSCTL_OUT(req, p, n); };
+	return arg2 ? xev2::dependencies.dump(out) : xev2::completions.dump(out);
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, completion_trace_v2, CTLTYPE_OPAQUE | CTLFLAG_RD, nullptr, 0, xeTraceV2Read, "S,xev2_completion", "MTL jobtime observations");
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, dependency_trace_v2, CTLTYPE_OPAQUE | CTLFLAG_RD, nullptr, 1, xeTraceV2Read, "S,xev2_dependency", "MTL dependency observations");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, completion_trace, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, xeCompletionRead, "A", "UMA single fence CPU observations");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, completion_summary, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 1, xeCompletionRead, "A", "UMA completion window");
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, wait_segments, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, xeWaitSegments, "A", "UMA wait segments (us)");
@@ -1042,6 +1056,7 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 		&sysctl__debug_intelxe_job_timeout_ms, &sysctl__debug_intelxe_video, &sysctl__debug_intelxe_media_slpc, &sysctl__debug_intelxe_vcs_single,
 		&sysctl__debug_intelxe_nonpriv, &sysctl__debug_intelxe_direct_idle_us, &sysctl__debug_intelxe_irq_wake, &sysctl__debug_intelxe_sync_spin_us, &sysctl__debug_intelxe_ggtt_wa,
 		&sysctl__debug_intelxe_wa_skip, &sysctl__debug_intelxe_default_lrc, &sysctl__debug_intelxe_ds_wmb, &sysctl__debug_intelxe_gpgpu_preempt,
+		&sysctl__debug_intelxe_uma_host_authority,
 		&sysctl__debug_intelxe_surfvram, &sysctl__debug_intelxe_surfvram_mb, &sysctl__debug_intelxe_surfvram_wsfull, &sysctl__debug_intelxe_display_irqs,
 		&sysctl__debug_intelxe_freq, &sysctl__debug_intelxe_freq_manual, &sysctl__debug_intelxe_slpc_min,
 		&sysctl__debug_intelxe_slpc_max, &sysctl__debug_intelxe_slpc_ignore_eff, &sysctl__debug_intelxe_slpc_strategy,
@@ -1242,6 +1257,8 @@ bool IntelXe::start(IOService *provider) {
 	}
 	gXePlat = plat;
 	if (!plat->isDgfx && plat->graphicsVerx100 / 10 == 127) {
+		extern void xeUmaInitAnchors();
+		xeUmaInitAnchors();
 		gDispBoostMisses = 2;
 		gDispBoostHoldMs = 500;
 		gDispBoostHoldMaxMs = 2000;
@@ -1334,10 +1351,13 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_wait_segments);
 	if (!gXePlat->isDgfx) {
 		sysctl_register_oid(&sysctl__debug_intelxe_completion_trace);
+		sysctl_register_oid(&sysctl__debug_intelxe_completion_trace_v2);
+		sysctl_register_oid(&sysctl__debug_intelxe_dependency_trace_v2);
 		sysctl_register_oid(&sysctl__debug_intelxe_completion_summary);
 	}
 	sysctl_register_oid(&sysctl__debug_intelxe_client_lock_stats);
 	sysctl_register_oid(&sysctl__debug_intelxe_sleep_diag);
+	if (!gXePlat->isDgfx) sysctl_register_oid(&sysctl__debug_intelxe_uma_host_authority);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_mb);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram_stats);
@@ -1478,6 +1498,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_list);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_mb);
+	if (gXePlat && !gXePlat->isDgfx) sysctl_unregister_oid(&sysctl__debug_intelxe_uma_host_authority);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vram);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sensors);
@@ -1487,6 +1508,8 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_client_lock_stats);
 	if (!gXePlat->isDgfx) {
 		sysctl_unregister_oid(&sysctl__debug_intelxe_completion_summary);
+		sysctl_unregister_oid(&sysctl__debug_intelxe_dependency_trace_v2);
+		sysctl_unregister_oid(&sysctl__debug_intelxe_completion_trace_v2);
 		sysctl_unregister_oid(&sysctl__debug_intelxe_completion_trace);
 	}
 	sysctl_unregister_oid(&sysctl__debug_intelxe_wait_segments);
@@ -4594,7 +4617,10 @@ void IntelXe::irqHandle() {
 				} else {
 					// rb7o: which video engine ran the job that ended (gt_engine_identity: VIDEO_DECODE_CLASS 1,
 					// VIDEO_ENHANCE_CLASS 2, physical instance; GT_RENDER_USER_INTERRUPT is vector bit 0)
-					if (entered && (vec & 1)) __atomic_store_n(&XeCompletion::trace.irq, entered, __ATOMIC_RELEASE);
+					if (entered && (vec & 1)) {
+						__atomic_store_n(&XeCompletion::trace.irq, entered, __ATOMIC_RELEASE);
+						if (gJobTime) xeObserveIrqV2(entered, cls, inst, vec);
+					}
 					if ((cls == 1 || cls == 2) && inst < 8 && (vec & 1)) gStats.mediaUserIrqs[cls - 1][inst]++;
 					gtEvent = true;
 				}

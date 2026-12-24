@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <stdint.h>
+#include "../IntelXe/xe_completion_v2.hpp"
 namespace xft {
 enum : uint32_t { IRQ=1, Polling=2, VRR=4, Tile4=8, DPT=16, Home=32, Immediate=64,
                   Aborted=128, Timeout=256, Fault=512, Scan=1024, Present=2048, Capacity=256 };
@@ -99,6 +100,16 @@ struct IntelXeFrameTrace {
 			published.put(h);
 		}
 		__atomic_add_fetch(&generation, 1ull, __ATOMIC_RELEASE);
+	}
+	// Caller serializes add and join with the same pipe lock. presentTotal
+	// survives epoch changes and only advances for an accepted Present.
+	void addJoined(Record r, uint64_t cookie, xev2::Ring<xev2::Fb> &ring) {
+		const uint64_t before = h.presentTotal;
+		add(r);
+		if (!cookie || before == h.presentTotal || !(last.flags & Present) ||
+		    (last.flags & (Home | Immediate | Aborted | Timeout | Fault))) return;
+		xev2::Fb row = {0, cookie, last.epoch, last.seq, last.pipe, last.hwFrame, 1, last.flags};
+		ring.push(row);
 	}
 	bool snapshot(Snapshot &s) const {
 		for (unsigned tries=0; tries<8; ++tries) {
