@@ -28,20 +28,33 @@ constexpr uint32_t kDmcHeaderBytes   = 256u;
 constexpr uint32_t kDmcProjectMtl    = 0x0E00u;
 constexpr uint32_t kMaxMmioCount     = 20u;
 
-// Display 14.00 (Meteor Lake) DMC MMIO whitelist.
-// Main DMC: program SRAM 0x80000..0x8EFFF (within 0x80000..0x8FFFF), handlers 0x8F000..0x8F0FF.
-// Pipe A DMC: program SRAM 0x90000..0x97FFF (32 KB), handlers 0x5F000..0x5F0FF.
+// Display 14.00 (Meteor Lake) DMC MMIO whitelist (28 KB SRAM per DMC instance).
+// Main DMC: program SRAM 0x80000..0x86FFF, handlers 0x8F000..0x8F0FF.
+// Pipe A DMC: program SRAM 0x90000..0x96FFF, handlers 0x5F000..0x5F0FF.
 constexpr uint32_t kMainRamBase      = 0x80000u;
-constexpr uint32_t kMainRamLimit     = 0x8F000u;
+constexpr uint32_t kMainRamLimit     = 0x87000u;
 constexpr uint32_t kMainHandlerBase  = 0x8F000u;
 constexpr uint32_t kMainHandlerLimit = 0x8F100u;
 
 constexpr uint32_t kPipeARamBase      = 0x90000u;
-constexpr uint32_t kPipeARamLimit     = 0x98000u;
+constexpr uint32_t kPipeARamLimit     = 0x97000u;
 constexpr uint32_t kPipeAHandlerBase  = 0x5F000u;
 constexpr uint32_t kPipeAHandlerLimit = 0x5F100u;
 
-constexpr uint32_t kDcStateEnReg     = 0x45504u;
+// Gen12+/Display 14.00 DMC event handler slots (8 slots per DMC).
+constexpr uint32_t kGen12EvtSlots        = 8u;
+constexpr uint32_t kMainEvtCtlBase       = 0x8F034u;
+constexpr uint32_t kMainEvtHtpBase       = 0x8F004u;
+constexpr uint32_t kPipeAEvtCtlBase      = 0x5F034u;
+constexpr uint32_t kPipeAEvtHtpBase      = 0x5F004u;
+constexpr uint32_t kDmcEvtCtlDisable     = 0x00030100u;
+constexpr uint32_t kDmcEvtCtlEnableMask  = 0x80000000u;
+
+// Wa_16015201720 (MTL): disable Pipe DMC clock gating before loading DMC.
+constexpr uint32_t kGen9ClkgateDis0Reg   = 0x46530u;
+constexpr uint32_t kWa16015201720Mask    = (1u << 15) | (1u << 14);
+
+constexpr uint32_t kDcStateEnReg         = 0x45504u;
 
 enum class FailReason : uint32_t {
 	None = 0,
@@ -111,7 +124,7 @@ struct Section {
 	uint8_t dmcId         = 0;
 	uint32_t fwVersion    = 0;
 	uint32_t startMmio    = 0;
-	uint32_t payloadOff   = 0; // byte offset in image
+	size_t payloadOff     = 0; // byte offset in image
 	uint32_t fwSizeDwords = 0;
 	uint32_t mmioCount    = 0;
 	uint32_t mmioAddr[kMaxMmioCount] = {};
@@ -163,6 +176,28 @@ inline bool isMmioAllowed(uint8_t dmcId, uint32_t addr, bool isHandler) {
 	return isRamRangeAllowed(dmcId, addr, 4u);
 }
 
+inline bool isPipeAEvtCtlAddr(uint32_t addr) {
+	return (addr & 3u) == 0 &&
+	       addr >= kPipeAEvtCtlBase &&
+	       addr < kPipeAEvtCtlBase + kGen12EvtSlots * 4u;
+}
+
+// Linux disable_dmc_evt: neutralize Pipe A event handlers (LACE/FlipQ/Delayed VBlank)
+// on a live scanning pipe by rewriting EVT_CTL to EVENT_ID_FALSE | EDGE_0_1.
+inline uint32_t sanitizeHandlerValue(uint8_t dmcId, uint32_t addr, uint32_t val) {
+	if (dmcId == kDmcIdPipeA && isPipeAEvtCtlAddr(addr))
+		return (val & kDmcEvtCtlEnableMask) | kDmcEvtCtlDisable;
+	return val;
+}
+
+template <class ReadMmio, class WriteMmio>
+inline bool applyWa16015201720(ReadMmio &&read, WriteMmio &&write) {
+	const uint32_t cur = read(kGen9ClkgateDis0Reg);
+	if (cur == ~0u) return false;
+	write(kGen9ClkgateDis0Reg, cur | kWa16015201720Mask);
+	return true;
+}
+
 inline uint32_t fnv1aUpdate(uint32_t hash, uint32_t word) {
 	for (unsigned b = 0; b < 4; ++b) {
 		hash ^= (word >> (b * 8u)) & 0xFFu;
@@ -195,7 +230,7 @@ inline bool parseSection(const uint8_t *data, size_t len, uint8_t dmcId,
 		err = FailReason::BadProject;
 		return false;
 	}
-	if (fwSizeDw == 0 || fwSizeDw > 0x4000u) {
+	if (fwSizeDw == 0 || fwSizeDw > 0x1C00u) {
 		err = FailReason::BadPayloadSize;
 		return false;
 	}
@@ -219,7 +254,7 @@ inline bool parseSection(const uint8_t *data, size_t len, uint8_t dmcId,
 	tmp.dmcId = dmcId;
 	tmp.fwVersion = fwVer;
 	tmp.startMmio = startMmio;
-	tmp.payloadOff = static_cast<uint32_t>(payloadOff);
+	tmp.payloadOff = static_cast<size_t>(payloadOff);
 	tmp.fwSizeDwords = fwSizeDw;
 	tmp.mmioCount = mmioCount;
 
@@ -236,7 +271,7 @@ inline bool parseSection(const uint8_t *data, size_t len, uint8_t dmcId,
 
 	uint32_t h = digest;
 	for (uint32_t i = 0; i < fwSizeDw; ++i)
-		h = fnv1aUpdate(h, rd32(data, static_cast<size_t>(payloadOff) + i * 4u));
+		h = fnv1aUpdate(h, rd32(data, tmp.payloadOff + size_t(i) * 4u));
 	digest = h;
 	sec = tmp;
 	return true;
@@ -385,15 +420,28 @@ inline bool emitSection(const Section &sec, const uint8_t *image, size_t imageSi
 		if (!isHandlerMmioAllowed(sec.dmcId, sec.mmioAddr[i])) return false;
 	}
 
-	// Program SRAM payload first, then arm handler MMIO registers.
+	// Step 1: Disable all 8 Gen12+ event handler slots before overwriting SRAM.
+	const uint32_t evtCtlBase = (sec.dmcId == kDmcIdMain) ? kMainEvtCtlBase : kPipeAEvtCtlBase;
+	const uint32_t evtHtpBase = (sec.dmcId == kDmcIdMain) ? kMainEvtHtpBase : kPipeAEvtHtpBase;
+	for (uint32_t slot = 0; slot < kGen12EvtSlots; ++slot) {
+		write(evtCtlBase + slot * 4u, kDmcEvtCtlDisable);
+		++writesIssued;
+		write(evtHtpBase + slot * 4u, 0u);
+		++writesIssued;
+	}
+
+	// Step 2: Program SRAM payload words.
 	for (uint32_t i = 0; i < sec.fwSizeDwords; ++i) {
 		const uint32_t addr = sec.startMmio + i * 4u;
-		const uint32_t val = rd32(image, size_t(sec.payloadOff) + size_t(i) * 4u);
+		const uint32_t val = rd32(image, sec.payloadOff + size_t(i) * 4u);
 		write(addr, val);
 		++writesIssued;
 	}
+
+	// Step 3: Program handler MMIO registers (with Pipe A EVT_CTL neutralization).
 	for (uint32_t i = 0; i < sec.mmioCount; ++i) {
-		write(sec.mmioAddr[i], sec.mmioData[i]);
+		const uint32_t val = sanitizeHandlerValue(sec.dmcId, sec.mmioAddr[i], sec.mmioData[i]);
+		write(sec.mmioAddr[i], val);
 		++writesIssued;
 	}
 	return true;

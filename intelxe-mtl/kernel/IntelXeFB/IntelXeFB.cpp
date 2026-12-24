@@ -737,10 +737,20 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	xedmc::State fDmcState = {};
 	bool fPsrOptIn = false;
 	volatile bool fPsrActive = false;
+	volatile bool fPsrIdleRecorded = false;
 	xepsr::Caps fPsrCaps = {};
 	xepsr::State fPsrState = {};
 	volatile uint32_t fPsrIdleSamples = 0;
 	volatile uint32_t fPsrExits = 0;
+	static void psrWaitUs(uint32_t us) {
+		if (us < 1000u) IODelay(us);
+		else IOSleep((us + 999u) / 1000u);
+	}
+	bool psrVrrBusyLocked() const {
+		if (!fUma || !fRegs || fPipe != 0) return true;
+		return xepsr::isVrrBusy(fVrrOn, fVrrArming, fRollback.pending,
+		                        rd(TRANS_VRR_CTL(0)), rd(TRANS_VRR_STATUS(0)));
+	}
 	uint32_t psrVblankUs() const {
 		const uint64_t pclk = fPclkCur ? fPclkCur : fPclk;
 		const uint32_t vt = fModeVT ? fModeVT : fVT;
@@ -804,8 +814,22 @@ class IntelXeFramebuffer : public IOFramebuffer {
 			FBLOG("dmc (%s): hardware inaccessible", why);
 			return false;
 		}
-		const bool ok = xedmc::parseAndLoad(kMtlDmcFw, kMtlDmcFwSize, xedmc::kWildcard, xedmc::kWildcard,
-		    fDmcState, [this](uint32_t off, uint32_t val) { wr(off, val); });
+		xedmc::Parsed parsed = {};
+		if (!xedmc::parse(kMtlDmcFw, kMtlDmcFwSize, xedmc::kWildcard, xedmc::kWildcard, parsed, fDmcState)) {
+			++fDmcState.failures;
+			FBLOG("dmc (%s): parse failed reason=%s", why, xedmc::failReasonName(fDmcState.failReason));
+			return false;
+		}
+		// Wa_16015201720: disable Pipe DMC clock gating before loading MTL DMC SRAM.
+		if (!xedmc::applyWa16015201720([this](uint32_t off) { return rd(off); },
+		                               [this](uint32_t off, uint32_t val) { wr(off, val); })) {
+			fDmcState.loaded = false;
+			fDmcState.failReason = xedmc::FailReason::HardwareInaccessible;
+			++fDmcState.failures;
+			FBLOG("dmc (%s): Wa_16015201720 hardware inaccessible", why);
+			return false;
+		}
+		const bool ok = xedmc::load(parsed, fDmcState, [this](uint32_t off, uint32_t val) { wr(off, val); });
 		FBLOG("dmc (%s): %s ver=%u.%u main=%uB pipeA=%uB handlers=%u writes=%u reason=%s",
 		    why, ok ? "loaded" : "failed", fDmcState.versionMajor(), fDmcState.versionMinor(),
 		    fDmcState.mainSize, fDmcState.pipeASize, fDmcState.handlers, fDmcState.writesIssued,
@@ -830,8 +854,9 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		    [this](uint32_t r) { return rd(r); },
 		    [this](uint32_t r, uint32_t v) { wr(r, v); },
 		    [this](uint32_t a, uint8_t v) { return psrAuxWriteLocked(a, v); },
-		    [](uint32_t us) { IODelay(us); });
+		    psrWaitUs);
 		__atomic_store_n(&fPsrActive, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&fPsrIdleRecorded, false, __ATOMIC_RELEASE);
 		FBLOG("psr (%s): disabled ok=%u reason=%s status=0x%08x timeouts=%u",
 		    why, ok, xepsr::reasonName(fPsrState.lastReason), fPsrState.lastStatus, fPsrState.exitTimeouts);
 		return ok;
@@ -841,7 +866,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		fPsrState.optInEnabled = fPsrOptIn;
 		if (fStopping || fSysSuspended || fRestorePending || fBlanked) return false;
 		xepsr::Reason reason = xepsr::Reason::Ok;
-		const bool vrrBusy = fVrrOn || fVrrArming;
+		const bool vrrBusy = psrVrrBusyLocked();
 		if (!xepsr::canEnable(fPsrCaps, fUma, fInternalPanel, fPipe, vrrBusy, fPsrOptIn, psrVblankUs(), &reason)) {
 			fPsrState.vrrBlocked = (reason == xepsr::Reason::BlockedByVrr);
 			fPsrState.lastReason = reason;
@@ -852,7 +877,8 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		    [this](uint32_t r) { return rd(r); },
 		    [this](uint32_t r, uint32_t v) { wr(r, v); },
 		    [this](uint32_t a, uint8_t v) { return psrAuxWriteLocked(a, v); },
-		    [](uint32_t us) { IODelay(us); });
+		    psrWaitUs);
+		__atomic_store_n(&fPsrIdleRecorded, false, __ATOMIC_RELEASE);
 		__atomic_store_n(&fPsrActive, ok && fPsrState.active, __ATOMIC_RELEASE);
 		FBLOG("psr (%s): %s ctl=0x%08x dpcd170=0x%02x setup=%uus vblank=%uus reason=%s",
 		    why, ok ? "enabled" : "failed", fPsrState.lastCtl, fPsrState.lastDpcd170,
@@ -861,7 +887,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	}
 	void psrSyncLocked(const char *why) {
 		if (!fUma) return;
-		if (fVrrOn || fVrrArming) {
+		if (psrVrrBusyLocked()) {
 			fPsrState.vrrBlocked = fPsrOptIn;
 			if (fPsrState.active) psrDisableLocked(why);
 			else if (fPsrOptIn) fPsrState.lastReason = xepsr::Reason::BlockedByVrr;
@@ -873,6 +899,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	}
 	void psrNotifyActivity() {
 		if (!fUma || fPipe != 0 || !fRegs || !__atomic_load_n(&fPsrActive, __ATOMIC_ACQUIRE)) return;
+		__atomic_store_n(&fPsrIdleRecorded, false, __ATOMIC_RELEASE);
 		if (xepsr::triggerExit(0, [this](uint32_t r) { return rd(r); }, [this](uint32_t r, uint32_t v) { wr(r, v); }))
 			__atomic_fetch_add(&fPsrExits, 1u, __ATOMIC_RELAXED);
 	}
@@ -1294,9 +1321,13 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		xft::Record r = {};
 		r.pipe = pipe; r.hwFrame = frame; r.hwStampUs = stamp; r.periodNs = fFrameNs;
 		r.flags = flags | (fIrqOn && !fIrqMiss ? xft::IRQ : xft::Polling) | (fVrrOn ? xft::VRR : 0u);
-		if (fUma && psrHwIdle()) {
-			r.flags |= xft::PsrIdle;
-			__atomic_fetch_add(&fPsrIdleSamples, 1u, __ATOMIC_RELAXED);
+		if (fUma && flags != 0) {
+			if (flags & xft::PsrIdle) {
+				__atomic_fetch_add(&fPsrIdleSamples, 1u, __ATOMIC_RELAXED);
+			} else if (psrHwIdle()) {
+				r.flags |= xft::PsrIdle;
+				__atomic_fetch_add(&fPsrIdleSamples, 1u, __ATOMIC_RELAXED);
+			}
 		}
 		r.flipUs = elapsed;
 		r.phaseUs = flags && !(flags & (xft::Immediate | xft::Aborted)) && fVblLocked ? usSinceVblank() : ~0u;
@@ -1356,7 +1387,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	void vrrModesInit();
 	void publishTimingRange(bool on);
 	void publishTiming();
-	bool applyVrrLocked(const char *why);
+	bool applyVrrLocked(const char *why, bool syncPsr = true);
 	uint32_t fVrrMinHz = 0, fVrrMaxHz = 0;
 	uint32_t fVrrVmin = 0, fVrrVmax = 0, fVrrGuard = 0, fVrrCtlBoot = 0;
 	uint32_t fVrrVminUs = 0, fVrrVmaxUs = 0;
@@ -1823,12 +1854,16 @@ private:
 		uint32_t frame = me->rd(FRMCOUNT(me->fPipe));
 		me->fVblRuns++;
 		me->irqWatch(frame != me->fLastFrame);
+		bool psrIdle = false;
 		if (me->fUma && frame != me->fLastFrame && !me->fBlanked && !me->fSysSuspended && !me->fRestorePending) {
+			__atomic_store_n(&me->fPsrIdleRecorded, false, __ATOMIC_RELEASE);
 			const auto stamp = me->rd(FRMTMSTMP(me->fPipe));
 			me->notePeriod(stamp);
 			me->traceFrame(xft::Scan, frame, stamp);
 		} else if (me->fUma && frame == me->fLastFrame && !me->fBlanked && !me->fSysSuspended && !me->fRestorePending && me->psrHwIdle()) {
-			me->traceFrame(xft::PsrIdle, frame, me->rd(FRMTMSTMP(me->fPipe)));
+			psrIdle = true;
+			if (!__atomic_exchange_n(&me->fPsrIdleRecorded, true, __ATOMIC_ACQ_REL))
+				me->traceFrame(xft::PsrIdle, frame, me->rd(FRMTMSTMP(me->fPipe)));
 		}
 		if (gFlipFirst) me->flipCheck();   // presentcost: the flip's completion first (the call below then finds nothing)
 		if (!me->fVblLocked || frame != me->fLastFrame) {
@@ -1841,7 +1876,8 @@ private:
 		me->flipCheck();
 		uint64_t frameUs = me->fFrameNs / 1000, delayNs = me->fFrameNs;
 		uint32_t since = me->fVblLocked ? me->usSinceVblank() : ~0u;
-		if (me->fIrqOn) delayNs = (uint64_t)((since < frameUs ? frameUs - since : 0) + 1500) * 1000;   // fallback only
+		if (psrIdle && !me->pendOn(0)) delayNs = 50000000ull;   // PSR self-refresh idle: back off fallback timer to 50 ms
+		else if (me->fIrqOn) delayNs = (uint64_t)((since < frameUs ? frameUs - since : 0) + 1500) * 1000;   // fallback only
 		else if (since < frameUs) delayNs = (uint64_t)early((uint32_t)(frameUs - since + 50)) * 1000;
 		else if (since != ~0u) delayNs = 50000;   // a vblank is due now
 		uint64_t d; nanoseconds_to_absolutetime(delayNs, &d);
@@ -2013,7 +2049,7 @@ public:
 	void dmcStats(char *buf, size_t len) {
 		if (!fUma || !fDispLock) { strlcpy(buf, "enabled=0 reason=not-uma", len); return; }
 		dispLock();
-		const uint32_t dcEn = (!fStopping && !fSysSuspended && fRegs) ? rd(xedmc::kDcStateEnReg) : 0u;
+		const uint32_t dcEn = (!fStopping && !fSysSuspended && !fRestorePending && fRegs) ? rd(xedmc::kDcStateEnReg) : 0u;
 		const auto &s = fDmcState;
 		snprintf(buf, len,
 		    "enabled=%u embedded=%u parsed=%u loaded=%u ver=%u.%u date=%08x main_bytes=%u pipe_a_bytes=%u "
@@ -5253,13 +5289,13 @@ void IntelXeFramebuffer::publishTiming()
 	publishFlipWait();
 }
 
-bool IntelXeFramebuffer::applyVrrLocked(const char *why)
+bool IntelXeFramebuffer::applyVrrLocked(const char *why, bool syncPsr)
 {
 	const bool want = vrrWanted() && fVrrCapable && fVrrAllowed;
 	bool ok = true;
 	if (want && !fVrrOn) ok = vrrEnableLocked();
 	else if (!want && (fVrrOn || fRollback.pending)) ok = vrrDisableLocked(why);
-	if (fUma) psrSyncLocked(why);
+	if (fUma && syncPsr) psrSyncLocked(why);
 	return ok;
 }
 
@@ -5735,21 +5771,19 @@ void IntelXeFramebuffer::resumeDisplay(unsigned epoch)
 		fCurWm = false; fCurCtl = ~0u;
 	}
 	if (fUma && fTen) checkPackedLocked();
+	if (fUma && fDmcOptIn) (void)dmcLoadLocked("resume");
 	const unsigned failures = fVrrFailures;
-	if (!applyVrrLocked("resume") || (fUma && fVrrModeWants && !fVrrOn)) {
+	if (!applyVrrLocked("resume", /*syncPsr=*/false) || (fUma && fVrrModeWants && !fVrrOn)) {
 		if (failures == fVrrFailures) ++fVrrFailures;
 		FBLOG("resume: VRR restore failed, extension %u, rollback pending %d", fVrrModeExt, fRollback.pending);
 		if (fUma && !fVrrOn) recoverVrrLocked(fVrrModeExt, false);
-	}
-	if (fUma) {
-		if (fDmcOptIn) (void)dmcLoadLocked("resume");
-		psrSyncLocked("resume");
 	}
 	if (fUma) __atomic_store_n(&fAfterUs, ~0u, __ATOMIC_RELAXED);
 	traceFrame(0);
 	if (!fUma) { fSysSuspended = false; dispUnlock(); }
 	cursorPark(false);
 	(void)irqRegister(true);
+	if (fUma) psrSyncLocked("resume");
 	paceBaseline("resume");
 	FBLOG("resume: display %s (core %s, modeset %d)", r ? "NOT restored -- debug.intelxefb_link=6 to retry" : "restored",
 	      coreLost ? (fCoreSavedOk ? "restored" : "LOST, nothing saved") : "kept power", r);

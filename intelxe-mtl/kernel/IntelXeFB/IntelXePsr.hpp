@@ -37,29 +37,32 @@ constexpr uint8_t  DP_PSR_SU_REGION_SCANLINE_CAP    = 0x10u;
 constexpr uint8_t  DP_PSR_IRQ_HPD_WITH_CRC_ERRORS   = 0x20u;
 constexpr uint8_t  DP_PSR_ENABLE_PSR2               = 0x40u;
 
-// ---- Display 14.00 (Meteor Lake) transcoder/pipe PSR registers --------------------------------------
+// ---- Display 12+/14.00 (Meteor Lake) transcoder/pipe PSR registers ----------------------------------
 constexpr uint32_t EDP_PSR_CTL(int t)    { return 0x60800u + uint32_t(t) * 0x1000u; }
+constexpr uint32_t EDP_PSR_IMR(int t)    { return 0x60814u + uint32_t(t) * 0x1000u; }
+constexpr uint32_t EDP_PSR_IIR(int t)    { return 0x60818u + uint32_t(t) * 0x1000u; }
 constexpr uint32_t EDP_PSR_STATUS(int t) { return 0x60840u + uint32_t(t) * 0x1000u; }
 constexpr uint32_t EDP_PSR_DEBUG(int t)  { return 0x60860u + uint32_t(t) * 0x1000u; }
-constexpr uint32_t EDP_PSR_IMR(int t)    { return 0x60864u + uint32_t(t) * 0x1000u; }
-constexpr uint32_t EDP_PSR_IIR(int t)    { return 0x60868u + uint32_t(t) * 0x1000u; }
 constexpr uint32_t EDP_PSR2_CTL(int t)   { return 0x60900u + uint32_t(t) * 0x1000u; }
 constexpr uint32_t EDP_PSR2_STATUS(int t){ return 0x60940u + uint32_t(t) * 0x1000u; }
 constexpr uint32_t CURSURFLIVE(int p)    { return 0x700ACu + uint32_t(p) * 0x1000u; }
 
-// EDP_PSR_CTL bits
-constexpr uint32_t kPsrEnable            = 1u << 31;
-constexpr uint32_t kPsrLinkStandby       = 1u << 27;
-constexpr uint32_t kPsrMaxSleepShift     = 20u;
-constexpr uint32_t kPsrCrcEnable         = 1u << 16;
-constexpr uint32_t kPsrTp2Tp3TimeShift   = 12u;
-constexpr uint32_t kPsrTp1TimeShift      = 4u;
-constexpr uint32_t kPsrTpTime0Us         = 3u;
-constexpr uint32_t kPsrTpTime100Us       = 1u;
-constexpr uint32_t kPsrTpTime500Us       = 0u;
-constexpr uint32_t kPsrIdleFramesMask    = 0xFu;
-constexpr uint32_t kDefaultIdleFrames    = 6u;
-constexpr uint32_t kDefaultMaxSleepFrames = 5u;
+// EDP_PSR_CTL bits (Display 12+/14.00, Linux intel_psr_regs.h)
+constexpr uint32_t kPsrEnable                  = 1u << 31;
+constexpr uint32_t kPsrRestorePsrActiveCtxMask = 1u << 29;
+constexpr uint32_t kPsrLinkStandby             = 1u << 27;
+constexpr uint32_t kPsrMaxSleepShift           = 20u;
+constexpr uint32_t kPsrCrcEnable               = 1u << 10;
+constexpr uint32_t kPsrTp2Tp3TimeShift         = 8u;
+constexpr uint32_t kPsrTp4TimeShift            = 6u;
+constexpr uint32_t kPsrTp1TimeShift            = 4u;
+constexpr uint32_t kPsrTpTime0Us               = 3u;
+constexpr uint32_t kPsrTpTime100Us             = 1u;
+constexpr uint32_t kPsrTpTime500Us             = 0u;
+constexpr uint32_t kPsrTp4Time0Us              = kPsrTpTime0Us << kPsrTp4TimeShift;
+constexpr uint32_t kPsrIdleFramesMask          = 0xFu;
+constexpr uint32_t kDefaultIdleFrames          = 6u;
+constexpr uint32_t kDefaultMaxSleepFrames      = 5u;
 
 // EDP_PSR_STATUS state field (bits 31:29)
 constexpr uint32_t kPsrStatusStateShift  = 29u;
@@ -73,12 +76,12 @@ constexpr uint32_t kPsrStateAuxAck       = 5u;
 constexpr uint32_t kPsrStateSrdOffAck    = 6u;
 constexpr uint32_t kPsrStateSrdEntOn     = 7u;
 
-// EDP_PSR_DEBUG mask bits
-constexpr uint32_t kPsrDebugMaskLpsp         = 1u << 1;
-constexpr uint32_t kPsrDebugMaskMemup        = 1u << 2;
-constexpr uint32_t kPsrDebugMaskHpd          = 1u << 3;
-constexpr uint32_t kPsrDebugMaskDispRegWrite = 1u << 4;
-constexpr uint32_t kPsrDebugMaskMaxSleep     = 1u << 16;
+// EDP_PSR_DEBUG mask bits (Display 12+/14.00, Linux intel_psr_regs.h)
+constexpr uint32_t kPsrDebugMaskDispRegWrite = 1u << 16;
+constexpr uint32_t kPsrDebugMaskHpd          = 1u << 25;
+constexpr uint32_t kPsrDebugMaskMemup        = 1u << 26;
+constexpr uint32_t kPsrDebugMaskLpsp         = 1u << 27;
+constexpr uint32_t kPsrDebugMaskMaxSleep     = 1u << 28;
 
 // EDP_PSR_IMR / IIR (transcoder-scoped on Display 12+/14.00)
 constexpr uint32_t kPsrIrqPreEntry  = 1u << 0;
@@ -86,18 +89,25 @@ constexpr uint32_t kPsrIrqPostExit  = 1u << 1;
 constexpr uint32_t kPsrIrqError     = 1u << 2;
 constexpr uint32_t kPsrIrqAll       = kPsrIrqPreEntry | kPsrIrqPostExit | kPsrIrqError;
 
-// EDP_PSR2_CTL / STATUS bits
+// EDP_PSR2_CTL / STATUS bits (Display 12+/14.00, Linux intel_psr_regs.h)
 constexpr uint32_t kPsr2Enable            = 1u << 31;
-constexpr uint32_t kPsr2YCoordEnable      = 1u << 30;
-constexpr uint32_t kPsr2SuTrackEnable     = 1u << 28;
+constexpr uint32_t kPsr2SuTrackEnable     = 1u << 30;
+constexpr uint32_t kPsr2BlockCountMask    = 1u << 28;
+constexpr uint32_t kPsr2YCoordEnable      = 1u << 25;
 constexpr uint32_t kPsr2StatusStateShift  = 28u;
 constexpr uint32_t kPsr2StatusStateMask   = 0xFu << kPsr2StatusStateShift;
 constexpr uint32_t kPsr2StateIdle         = 0u;
 constexpr uint32_t kPsr2StateDeepSleep    = 8u;
 constexpr uint32_t kPsr2StateSleep        = 9u;
 
+// VRR hardware mutual-exclusion bits (TRANS_VRR_CTL / TRANS_VRR_STATUS)
+constexpr uint32_t kVrrCtlEnableBit       = 1u << 31;
+constexpr uint32_t kVrrStatusLiveBit      = 1u << 27;
+
 constexpr uint32_t kDefaultWaitTimeoutUs  = 25000u;
-constexpr uint32_t kPollStepUs            = 100u;
+constexpr uint32_t kPollFastStepUs        = 100u;
+constexpr uint32_t kPollSlowStepUs        = 1000u;
+constexpr uint32_t kPollFastIterations    = 5u;
 constexpr uint32_t kMtlMaxPsr2Width       = 5120u;
 
 enum class Reason : uint32_t {
@@ -219,15 +229,22 @@ inline Psr2Check validatePsr2Params(const Caps &caps, uint32_t width, uint32_t h
 	return r;
 }
 
+inline bool isVrrBusy(bool vrrOn, bool vrrArming, bool rollbackPending,
+                      uint32_t transVrrCtl, uint32_t transVrrStatus) {
+	if (vrrOn || vrrArming || rollbackPending) return true;
+	if (transVrrCtl == ~0u || transVrrStatus == ~0u) return true;
+	return (transVrrCtl & kVrrCtlEnableBit) != 0 || (transVrrStatus & kVrrStatusLiveBit) != 0;
+}
+
 inline bool canEnable(const Caps &caps, bool uma, bool internalPanel, int pipe,
-                      bool vrrOn, bool optInEnabled, uint32_t vblankUs, Reason *outReason = nullptr) {
+                      bool vrrBusy, bool optInEnabled, uint32_t vblankUs, Reason *outReason = nullptr) {
 	auto fail = [&](Reason r) {
 		if (outReason) *outReason = r;
 		return false;
 	};
 	if (!optInEnabled) return fail(Reason::OptInDisabled);
 	if (!uma || !internalPanel || pipe != 0) return fail(Reason::NotEligiblePlatform);
-	if (vrrOn) return fail(Reason::BlockedByVrr);
+	if (vrrBusy) return fail(Reason::BlockedByVrr);
 	if (!caps.valid || !caps.psr1Supported) return fail(Reason::UnsupportedSink);
 	if (vblankUs == 0 || caps.setupTimeUs > vblankUs) return fail(Reason::SetupTimeExceedsVblank);
 	if (outReason) *outReason = Reason::Ok;
@@ -244,13 +261,15 @@ inline uint8_t dpcdConfigForPsr1(const Caps &caps, bool crcVerify = true) {
 }
 
 inline uint32_t psr1CtlValue(const Caps &caps, uint32_t idleFrames = kDefaultIdleFrames,
-                             bool crcVerify = true) {
+                             bool crcVerify = true, uint32_t existingCtl = 0u) {
 	(void)caps;
 	if (idleFrames < 1u) idleFrames = 1u;
 	if (idleFrames > kPsrIdleFramesMask) idleFrames = kPsrIdleFramesMask;
-	uint32_t ctl = kPsrEnable | kPsrLinkStandby |
+	uint32_t ctl = (existingCtl & kPsrRestorePsrActiveCtxMask) |
+	               kPsrEnable | kPsrLinkStandby |
 	               (kDefaultMaxSleepFrames << kPsrMaxSleepShift) |
 	               (kPsrTpTime0Us << kPsrTp2Tp3TimeShift) |
+	               kPsrTp4Time0Us |
 	               (kPsrTpTime0Us << kPsrTp1TimeShift) |
 	               (idleFrames & kPsrIdleFramesMask);
 	if (crcVerify) ctl |= kPsrCrcEnable;
@@ -300,6 +319,7 @@ template <class ReadMmio, class DelayUs>
 inline bool waitIdle(int pipe, ReadMmio &&read, DelayUs &&delayUs,
                      uint32_t maxWaitUs = kDefaultWaitTimeoutUs, uint32_t *lastStatusOut = nullptr) {
 	uint32_t waited = 0;
+	uint32_t iters = 0;
 	for (;;) {
 		const uint32_t s1 = read(EDP_PSR_STATUS(pipe));
 		const uint32_t s2 = read(EDP_PSR2_STATUS(pipe));
@@ -307,9 +327,12 @@ inline bool waitIdle(int pipe, ReadMmio &&read, DelayUs &&delayUs,
 		if (s1 == ~0u || s2 == ~0u) return false;
 		if (isPsr1Idle(s1) && isPsr2Idle(s2)) return true;
 		if (waited >= maxWaitUs) return false;
-		const uint32_t step = (maxWaitUs - waited < kPollStepUs) ? (maxWaitUs - waited) : kPollStepUs;
+		const uint32_t preferred = (iters < kPollFastIterations) ? kPollFastStepUs : kPollSlowStepUs;
+		const uint32_t rem = maxWaitUs - waited;
+		const uint32_t step = (rem < preferred) ? rem : preferred;
 		delayUs(step);
 		waited += step;
+		++iters;
 	}
 }
 
@@ -344,8 +367,10 @@ inline bool enablePsr1(int pipe, const Caps &caps, State &st,
 	write(EDP_PSR_IMR(pipe), kPsrIrqAll);
 	write(EDP_PSR_IIR(pipe), kPsrIrqAll);
 
+	// Linux _psr_enable_sink: program sink config bits before asserting DP_PSR_ENABLE.
 	const uint8_t dpcdCfg = dpcdConfigForPsr1(caps, crcVerify);
-	if (!auxWrite(DP_PSR_EN_CFG, dpcdCfg)) {
+	const uint8_t dpcdPre = uint8_t(dpcdCfg & ~DP_PSR_ENABLE);
+	if (!auxWrite(DP_PSR_EN_CFG, dpcdPre) || !auxWrite(DP_PSR_EN_CFG, dpcdCfg)) {
 		++st.auxFailures;
 		st.active = false;
 		st.lastReason = Reason::AuxFailed;
@@ -353,9 +378,15 @@ inline bool enablePsr1(int pipe, const Caps &caps, State &st,
 	}
 	st.lastDpcd170 = dpcdCfg;
 
-	// Leave DISP_REG_WRITE unmasked so plane/cursor register updates wake PSR automatically.
+	// Leave DISP_REG_WRITE (bit 16) unmasked so plane/cursor register updates wake PSR automatically.
 	write(EDP_PSR_DEBUG(pipe), psrDebugMask(false));
-	const uint32_t ctl = psr1CtlValue(caps, idleFrames, crcVerify);
+	const uint32_t curCtl = read(EDP_PSR_CTL(pipe));
+	if (curCtl == ~0u) {
+		st.active = false;
+		st.lastReason = Reason::HwInaccessible;
+		return false;
+	}
+	const uint32_t ctl = psr1CtlValue(caps, idleFrames, crcVerify, curCtl);
 	write(EDP_PSR_CTL(pipe), ctl);
 	st.lastCtl = ctl;
 	st.lastStatus = read(EDP_PSR_STATUS(pipe));
