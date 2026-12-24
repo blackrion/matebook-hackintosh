@@ -698,9 +698,21 @@ static inline void *bindQTag(XeBindQueue *b) { return reinterpret_cast<void *>(r
 // extension) that waited for its last fence
 static struct { uint32_t made, gone, binds, execs; } gBindQSt;
 
+#include "xe_sync_scan.hpp"
+static struct {
+	uint64_t entries, peak, compact, skipped, anchored, scans, reads, flushes;
+} gSyncStats;
+int xeSyncStats(char *out, size_t len) {
+	const auto read = [](const uint64_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
+	return snprintf(out, len, "entries=%llu peak_per_object=%llu anchors=%u compact=%llu anchored=%llu skipped=%llu scans=%llu sample_reads=%llu slot_flushes=%llu",
+		read(gSyncStats.entries), read(gSyncStats.peak), __atomic_load_n(&XeBcs::Imports::activeAnchors(), __ATOMIC_RELAXED),
+		read(gSyncStats.compact), read(gSyncStats.anchored), read(gSyncStats.skipped), read(gSyncStats.scans), read(gSyncStats.reads), read(gSyncStats.flushes));
+}
 struct XeSyncobj {
 	uint64_t traceId;
-	uint32_t anchors; // unclaimed timeline points, protected from syncValue compaction
+	uint32_t anchors; // live import tickets, independent of the completed prefix
+	uint64_t lastSubmitted;
+	XeSyncHistory history;
 	XeFence *f;
 	uint32_t n, cap;
 	// rb7t: references: every client's handles and the object fds (drm_syncobj refcount); it goes with the last. shared
@@ -742,6 +754,7 @@ static XeClientState *gClients;
 static volatile uint32_t gSVLayoutReaders;
 
 static uint32_t slotWord(uint32_t slot, uint32_t i) {
+	__atomic_fetch_add(&gSyncStats.flushes, 1ull, __ATOMIC_RELAXED);
 	auto *p = static_cast<volatile uint32_t *>(gSeqnoMem->getBytesNoCopy()) + slot * (kSlotBytes / 4);
 	flushRange(const_cast<uint32_t *>(p), kSlotBytes);
 	return p[i];
@@ -820,15 +833,25 @@ static bool bcsFailed(const XeFence &f) {
 	}
 	return false;
 }
-static bool fenceSignaled(const XeFence &f) {
+static bool fenceSignaled(const XeFence &f);
+static bool fenceSampled(const XeFence &f, XeSyncSample *sample) {
+	if (sample) ++sample->scans;
 	if (bcsFailed(f)) return false; // keep failures in syncobj history for consumers
 	if (f.slot == ~0u) return true;
 	if (f.slot == kXeTlbSlot) return !gDev || tlbSeqDone(f.seqno);   // rb8d: an unbind's invalidation (VM_BIND out-fence)
 	if (f.slot == kXeBindSlot) return xeBjSignaled(gBjTab, f, fenceSignaled);   // rb8f: a queued VM_BIND
 	if (gSlotGen[f.slot] != f.gen) return !bcsFailed(f);   // queue torn down: everything it had was completed or dropped
 	if (gSlotBanGen[f.slot] == f.gen && (int32_t)(gSlotBanSeq[f.slot] - f.seqno) >= 0) return !bcsFailed(f);   // banned
-	return (int32_t)(seqnoOf(f.slot) - f.seqno) >= 0 && !bcsFailed(f);
+	const uint32_t done = sample ? sample->read(f, seqnoOf) : seqnoOf(f.slot);
+	return (int32_t)(done - f.seqno) >= 0 && !bcsFailed(f);
 }
+static bool fenceSignaled(const XeFence &f) { return fenceSampled(f, nullptr); }
+struct SyncScan : XeSyncSample {
+	~SyncScan() {
+		if (scans) __atomic_fetch_add(&gSyncStats.scans, scans, __ATOMIC_RELAXED);
+		if (reads) __atomic_fetch_add(&gSyncStats.reads, reads, __ATOMIC_RELAXED);
+	}
+};
 static bool bindFenceSignaled(const XeBindFence &f) { return fenceSignaled(f.clear) && fenceSignaled(f.tlb); }   // rb8d
 
 // A kernel operation (a BO clear) the VM's later execs must wait behind: kept if it is the latest (client lock).
@@ -1106,46 +1129,51 @@ static void syncAdd(XeSyncobj *s, XeFence f) {
 		s->f = nf;
 		s->cap = nc;
 	}
-	s->f[s->n++] = f;
+	xeSyncInsert(s->f, s->n, f);
+	++s->n;
+	if (f.point > s->lastSubmitted) s->lastSubmitted = f.point;
+	__atomic_fetch_add(&gSyncStats.entries, 1ull, __ATOMIC_RELAXED);
+	uint64_t peak = __atomic_load_n(&gSyncStats.peak, __ATOMIC_RELAXED);
+	while (peak < s->n && !__atomic_compare_exchange_n(&gSyncStats.peak, &peak, s->n, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+static void syncTruncate(XeSyncobj *s, uint32_t n, uint64_t last) {
+	if (s->n != n) __atomic_fetch_sub(&gSyncStats.entries, s->n - n, __ATOMIC_RELAXED);
+	s->n = n;
+	s->lastSubmitted = last;
+	if (!n) s->history = {};
 }
 
 static void surfRelease(XeClientState *, XeSyncobj *, uint32_t);
 static void syncReplace(XeSyncobj *s, XeFence f) {   // binary: drm_syncobj_replace_fence
 	if (__atomic_load_n(&s->anchors, __ATOMIC_ACQUIRE)) surfRelease(nullptr, s, 0);
-	s->n = 0;
+	syncTruncate(s, 0, 0);
 	f.point = 0;
 	syncAdd(s, f);
 }
 
 // Timeline value: highest point such that it and every lower point are signaled (rb8d: every fence at it, xe_tlbinval.h
 // xeTimelineValue). Prunes signaled history: of the entries that count, the last stays, carrying the value.
+static uint64_t syncSampleValue(XeSyncobj *s, SyncScan &scan) {
+	uint32_t drop;
+	const uint64_t v = xeSyncPrefix(s->f, s->n, [&](const XeFence &f) { return fenceSampled(f, &scan); }, &drop);
+	const uint64_t reached = s->history.compact(s->f, s->n, drop, v);
+	if (drop) {
+		syncTruncate(s, s->n - drop, s->lastSubmitted);
+		__atomic_fetch_add(&gSyncStats.compact, 1ull, __ATOMIC_RELAXED);
+		if (__atomic_load_n(&s->anchors, __ATOMIC_ACQUIRE)) __atomic_fetch_add(&gSyncStats.anchored, 1ull, __ATOMIC_RELAXED);
+	} else if (s->n > 1) __atomic_fetch_add(&gSyncStats.skipped, 1ull, __ATOMIC_RELAXED);
+	return reached;
+}
 static uint64_t syncValue(XeSyncobj *s) {
-	uint32_t counted = 0;
-	const uint64_t v = xeTimelineValue(s->f, s->n, fenceSignaled, &counted);
-	if (counted > 1 && !__atomic_load_n(&s->anchors, __ATOMIC_ACQUIRE)) {
-		const uint32_t drop = counted - 1;
-		memmove(s->f, s->f + drop, (s->n - drop) * sizeof(XeFence));
-		s->n -= drop;
-		s->f[0].point = v;   // signaled: only its point matters any more
-	}
-	return v;
+	SyncScan scan;
+	return syncSampleValue(s, scan);
 }
 
-static uint64_t syncLastSubmitted(XeSyncobj *s) {
-	uint64_t v = 0;
-	for (uint32_t i = 0; i < s->n; i++)
-		if (s->f[i].point > v) v = s->f[i].point;
-	return v;
-}
+static uint64_t syncLastSubmitted(XeSyncobj *s) { return s->lastSubmitted; }
 
 // Fence for "point": binary -> the one fence; timeline -> first fence at or above point (drm_syncobj_find_fence).
 static bool syncFind(XeSyncobj *s, uint64_t point, XeFence *out) {
-	for (uint32_t i = 0; i < s->n; i++)
-		if (s->f[i].point >= point || point == 0) {
-			*out = s->f[i];
-			return true;
-		}
-	return false;
+	return s->history.find(s->f, s->n, point, out);
 }
 
 static volatile SInt32 gSyncLive, gSharedSyncLive;   // rb7t: syncobjs alive, of them exported to an fd (fd_stats)
@@ -1159,6 +1187,7 @@ static XeSyncobj *syncNew() {
 }
 
 static void syncFree(XeSyncobj *s) {
+	syncTruncate(s, 0, 0);
 	if (s->shared) OSDecrementAtomic(&gSharedSyncLive);
 	OSDecrementAtomic(&gSyncLive);
 	if (s->f) IOFree(s->f, s->cap * sizeof(XeFence));
@@ -1220,7 +1249,7 @@ static void syncReplaceN(XeSyncobj *s, const XeFence *f, uint32_t n) {
 		syncReplace(s, XeFence{0, ~0u, 0, 0});
 		return;
 	}
-	s->n = 0;
+	syncTruncate(s, 0, 0);
 	for (uint32_t i = 0; i < n; i++) {
 		XeFence x = f[i];
 		x.point = 0;
@@ -8350,6 +8379,7 @@ static int collectDeps(XeClientState *c, const SyncList &sl, DepList &deps) {
 		uint64_t point;
 		if ((err = syncWaitTarget(c, s, &so, &point))) return err;
 		SyncGuard g(so);
+		SyncScan scan; // scoped inside SyncGuard, after the last materialization wait
 		if (deps.transaction && xev2::enabled()) {
 			XeFence target = {};
 			if (syncFind(so, point, &target)) {
@@ -8358,19 +8388,18 @@ static int collectDeps(XeClientState *c, const SyncList &sl, DepList &deps) {
 					const auto &f = so->f[k];
 					if (point && f.point > target.point) continue;
 					xev2::dependency(xev2::Collect, deps.transaction, f, c, so,
-						(fenceSignaled(f) ? xev2::Satisfied : 0u) | (f.slot == kXeTlbSlot ? xev2::Tlb : 0u));
+						(fenceSampled(f, &scan) ? xev2::Satisfied : 0u) | (f.slot == kXeTlbSlot ? xev2::Tlb : 0u));
 				}
 			}
 		}
-		const auto value = syncValue(so);   // prune signaled history
+		const auto value = syncSampleValue(so, scan);
+		if (point && point <= value) return 0;
 		XeFence found;
-		if (!syncFind(so, point, &found)) return uma && !(point && value >= point) ? EAGAIN : 0;
-		const uint32_t span = point ? 0 : syncBinSpan(so);   // rb7t: binary: its entry (or a sync file's entries)
-		for (uint32_t k = 0; k < so->n; k++) {
+		if (!syncFind(so, point, &found)) return uma ? EAGAIN : 0;
+		const uint32_t span = point ? so->history.span(so->f, so->n, point, found) : syncBinSpan(so);
+		for (uint32_t k = 0; k < span; k++) {
 			const XeFence &f = so->f[k];
-			if (point && f.point > found.point) continue;
-			if (!point && k >= span) break;
-			if (!fenceSignaled(f) && !deps.add(f)) return ENOMEM;
+			if (!fenceSampled(f, &scan) && !deps.add(f)) return ENOMEM;
 		}
 		return 0;
 	});
@@ -10791,11 +10820,9 @@ static int syncPointFences(XeSyncobj *so, uint64_t point, DepList &deps, XeFence
 	XeFence found;
 	if (!syncFind(so, point, &found)) return point && syncValue(so) >= point ? 0 : EAGAIN;
 	proof = found;
-	const uint32_t span = point ? 0 : syncBinSpan(so);   // rb7t: see collectDeps
-	for (uint32_t k = 0; k < so->n; k++) {
+	const uint32_t span = point ? so->history.span(so->f, so->n, point, found) : syncBinSpan(so);
+	for (uint32_t k = 0; k < span; k++) {
 		const XeFence &f = so->f[k];
-		if (point && f.point > found.point) continue;
-		if (!point && k >= span) break;
 		if (!fenceSignaled(f) && !deps.add(f)) return ENOMEM;
 	}
 	return 0;
@@ -10960,8 +10987,8 @@ static int surfaceImport(XeClientState *c, drm_intelxe_surface_fence_import &m) 
 		const uint32_t before = so->n;
 		syncAdd(so, XeFence{base + 1 + i, f[i].slot, f[i].gen, f[i].seqno});
 		if (so->n == before) {
+			syncTruncate(so, before - i, base);
 			if (ticket) {
-				so->n -= i;
 				IOLockLock(gSurfLock);
 				ticket->imports.drop(*claim);
 				IOLockUnlock(gSurfLock);
@@ -10984,7 +11011,7 @@ static int surfaceImport(XeClientState *c, drm_intelxe_surface_fence_import &m) 
 			if (!valid) {
 				ticket->imports.drop(*claim);
 				IOLockUnlock(gSurfLock);
-				so->n -= n;
+				syncTruncate(so, so->n - n, base);
 				wakeAll();
 				return ESTALE;
 			}
@@ -13701,7 +13728,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				}
 				SyncGuard g(so);
 				surfRelease(nullptr, so, 0);
-				if (request == DRM_IOCTL_SYNCOBJ_RESET) so->n = 0;
+				if (request == DRM_IOCTL_SYNCOBJ_RESET) syncTruncate(so, 0, 0);
 				else syncReplace(so, XeFence{0, ~0u, 0, 0});
 			}
 			wakeAll();
@@ -13759,9 +13786,9 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					if (t->src_point && syncValue(src) >= t->src_point) f = XeFence{0, ~0u, 0, 0};
 					else return EINVAL;
 				} else if (t->src_point || syncBinSpan(src) > 1) {
-					const uint32_t span = t->src_point ? src->n : syncBinSpan(src);
+					const uint32_t span = t->src_point ? src->history.span(src->f, src->n, t->src_point, f) : syncBinSpan(src);
 					for (uint32_t k = 0; k < span; k++)   // at most kSyncFileMax queues (a sync file's limit as well)
-						if (!t->src_point || src->f[k].point <= f.point) fenceMerge(many, &nMany, kSyncFileMax, src->f[k]);
+						fenceMerge(many, &nMany, kSyncFileMax, src->f[k]);
 					if (nMany == 1) f = many[0];
 					else if (!nMany) f = XeFence{0, ~0u, 0, 0};
 					if (nMany < 2) nMany = 0;

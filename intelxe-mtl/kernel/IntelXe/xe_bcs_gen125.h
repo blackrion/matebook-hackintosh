@@ -76,6 +76,7 @@ inline bool canAttach(Phase p, bool matched) {
 	return p == Phase::Idle || (matched && (p == Phase::Reserving || p == Phase::Submitted));
 }
 struct Imports {
+	static uint32_t &activeAnchors() { static uint32_t count; return count; }
 	struct Ticket {
 		void *client, *sync, *owner;
 		uint64_t point;
@@ -89,7 +90,9 @@ struct Imports {
 			return true;
 		}
 		void detach() {
-			if (anchors) __atomic_fetch_sub(anchors, 1u, __ATOMIC_RELEASE);
+			if (!anchors) return;
+			__atomic_fetch_sub(anchors, 1u, __ATOMIC_RELEASE);
+			__atomic_fetch_sub(&activeAnchors(), 1u, __ATOMIC_RELAXED);
 			anchors = nullptr;
 		}
 		bool claim(void *id, void *so, uint64_t wait, void *exec) {
@@ -104,6 +107,7 @@ struct Imports {
 		for (auto &t : tickets) if (!t.client) {
 			t = {client, sync, nullptr, 0, handle, write, &anchors, false};
 			__atomic_fetch_add(&anchors, 1u, __ATOMIC_RELEASE);
+			__atomic_fetch_add(&activeAnchors(), 1u, __ATOMIC_RELAXED);
 			++inFlightImports;
 			return &t;
 		}

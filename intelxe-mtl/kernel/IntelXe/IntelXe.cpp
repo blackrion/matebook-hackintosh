@@ -721,6 +721,13 @@ static int fdsHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, fds, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, fdsHandler, "I",
 	"rb7t: 1 = object fds (syncobj fds, sync files, PRIME) through /dev/intelxeobj; 0 = off, as before (boot-arg intelxe_fds=1)");
+static int syncStatsHandler SYSCTL_HANDLER_ARGS {
+	char b[512] = {};
+	const int n = xeSyncStats(b, sizeof(b));
+	return SYSCTL_OUT(req, b, (size_t)(n > 0 ? (n < (int)sizeof(b) ? n : (int)sizeof(b) - 1) : 0) + 1);
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, sync_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, syncStatsHandler, "A",
+	"Syncobj live entries, single-object peak, surface anchors, prefix compaction and seqno samples");
 static int fdStatsHandler SYSCTL_HANDLER_ARGS {
 	char b[1536];
 	const int n = xeFdStats(b, sizeof(b));
@@ -1373,6 +1380,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_flink);
 	sysctl_register_oid(&sysctl__debug_intelxe_fds);
 	sysctl_register_oid(&sysctl__debug_intelxe_fd_stats);
+	sysctl_register_oid(&sysctl__debug_intelxe_sync_stats);
 	sysctl_register_oid(&sysctl__debug_intelxe_display_irqs);
 	sysctl_register_oid(&sysctl__debug_intelxe_dump);
 	xeAspmRegister(true);   // debug.intelxe.aspm, aspm_l1 (xe_aspm.cpp)
@@ -1494,6 +1502,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_bar_revoke_hot_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_flink);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_fds);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_sync_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_fd_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_list);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_stats);

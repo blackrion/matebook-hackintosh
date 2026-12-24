@@ -447,6 +447,7 @@ uint64_t xeRevokeNow(int pid);                 // debug.intelxe.bar_revoke_now: 
 void xeBarRevokeSet(int v);                    // debug.intelxe.bar_revoke (clears a latched failure)
 extern int gBarRevoke, gBarRevokeMaxMb, gBarRevokeHotMs;
 int xePurgeStats(char *out, size_t len);      // rb7r debug.intelxe.purge_stats
+int xeSyncStats(char *out, size_t len);
 int xeFdStats(char *out, size_t len);         // rb7t debug.intelxe.fd_stats (object fds, xe_fd.cpp)
 void xeIrqEvent(bool gtEvent);
 void xeIrqFilter();                            // dispatchlat: the MSI filter routine (primary interrupt context)
