@@ -2,7 +2,7 @@
 
 This tree supports two development tracks. The upstream discrete GPU baseline is **Arc B580/B570 (BMG-G21)**. The current bring-up target is **Meteor Lake Xe-LPG (8086:7D55)** on the Core Ultra 5 125H, with UMA and a 120 Hz internal eDP OLED.
 
-Start with the [Meteor Lake platform guide](docs/platforms/mtl/README.md) for implementation status and validation limits. The upstream B580 instructions below remain specific to the discrete platform.
+Start with the [Meteor Lake platform guide](docs/platforms/mtl/README.md) and [120 Hz / zero-copy frame guide](docs/platforms/mtl/120hz-and-zerocopy.md) for active `8086:7D55` implementation status, firmware pins (`mtl_guc_70.bin`, `mtl_huc_gsc.bin`), and validation limits. Root-repository CI (`.github/workflows/ci.yml`) runs offline verification, ASAN/UBSan host tests, and the full 5-kext + userspace build matrix on `macos-26-intel`. The upstream B580 instructions and measurements below remain preserved for the discrete platform.
 
 **English** · [Türkçe](README.tr.md)
 
@@ -40,10 +40,10 @@ Ryzen 5 5600 with a B550 board).
 
 | | Supported | Notes |
 |---|---|---|
-| GPU | Intel Arc **B580** (8086:E20B); Arc **B570** (8086:E20C) from 0.1.4; Arc **Pro B60** (8086:E211) and **Pro B50** (8086:E212) from 0.1.5 | the B570 works by a user's report (issue #1), not tested by us; the Pro B60 and Pro B50 are untested: reports welcome; the Arc **Pro B70** (8086:E223, BMG-G31) starts only with the tester boot-arg `-intelxe_allow_g31`; other Intel GPUs: see [Project status](#project-status); nothing is claimed before it runs |
+| GPU | **Meteor Lake Xe-LPG** (`8086:7D55`, Core Ultra 5 125H UMA, opt-in `-intelxe_allow_mtl` / `-intelxefb_allow_mtl`); Intel Arc **B580** (8086:E20B); Arc **B570** (8086:E20C) from 0.1.4; Arc **Pro B60** (8086:E211) and **Pro B50** (8086:E212) from 0.1.5 | Meteor Lake `8086:7D55` is the active iGPU bring-up target in this tree ([`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md)); on discrete BMG, B580 is the upstream baseline, B570 works by a user's report (issue #1), Pro B60/B50 are untested, and **Pro B70** (8086:E223, BMG-G31) starts only with `-intelxe_allow_g31`; other Intel GPUs: see [Project status](#project-status) |
 | macOS | **26 Tahoe** (tested on 26.7.1; users run 0.1.7 on 26.7.3, issues #1 and #10); 15 Sequoia (built from the same sources, not re-tested since the move to Tahoe) | x86_64 only |
 | Machine | a PC with OpenCore (tested: Z790, i7-14700K; a user runs it on a Ryzen 5 5600 + B550, issue #1) | Above 4G decoding and Resizable BAR on; AMD needs OpenCore's AMD kernel patches, and the Windows EFI builder makes Intel EFIs only so far |
-| Monitor | one DisplayPort monitor on the card | a second monitor is not supported yet |
+| Monitor | Meteor Lake `8086:7D55`: internal 2880×1920 120 Hz eDP OLED (native DPCD backlight + Tile4 DPT scanout); Arc B580: one DisplayPort monitor on the card | multi-monitor output is not supported yet |
 | Apple Silicon | no | Apple Silicon Macs cannot take a PCIe GPU |
 
 **Testers wanted.** We run the driver on the B580 only; a user runs it on a B570 (issue #1). The B570, Pro B60 and Pro B50 are the same BMG-G21 chip and use
@@ -188,7 +188,8 @@ The same card in the same machine, Intel's Windows driver against this driver
         │
  IntelXe.kext ── GPU core: GuC/HuC, GGTT/PPGTT, VRAM, engines, xe uAPI      kernel/IntelXe
         ▼
- Intel GPU (today: Arc B580 / B570, BMG-G21: graphics 20.01, media 13.01, display 14.01)
+ Intel GPU (Arc B580/B570 BMG-G21: gfx 20.01, media 13.01, disp 14.01;
+            Meteor Lake 8086:7D55 UMA: gfx 12.70, media 13.00, disp 14.00)
 ```
 
 From the hardware up:
@@ -205,10 +206,7 @@ The Metal plugin, the shader translator and the two NMX kexts come from
 
 ## Project status
 
-The goal is Intel GPUs on macOS in general; the B580 is today's development card. The table shows, per platform, what
-Intel's own Linux stack offers (read from source only) and our status: 🟩 works, verified on the named card ·
-🟨 same code path, untested on that platform · ⬜ not yet · — not offered by Intel either. Evidence per cell:
-[docs/PLATFORMS.md](docs/PLATFORMS.md).
+The goal is Intel GPUs on macOS in general. This tree maintains two verified tracks: the upstream **Arc B580** (BMG-G21 discrete GPU) baseline and the active **Meteor Lake Xe-LPG (`8086:7D55`)** UMA + 120 Hz eDP bring-up ([`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md)). The table in [docs/PLATFORMS.md](docs/PLATFORMS.md) lists per-platform evidence for both tracks (the SVG below remains the upstream B580 snapshot): 🟩 works, verified on the named device · 🟨 partial or same code path, untested on that platform · ⬜ not yet · — not offered by Intel either.
 
 ![Intel GPU platforms](docs/parity/svg/platforms.svg)
 
@@ -265,13 +263,7 @@ driver carries the number of the release that last rebuilt it; the site's
 **Is this an official Intel or Apple driver?** No. It is an independent project, not affiliated with Intel, Apple or
 NullMoth Systems.
 
-**Will my Arc A-series card, another B-series card or integrated graphics work?** Not yet, except the B580's
-chip in other cards: the Arc B570 (from 0.1.4; not tested by us, works by a user's report) and the Arc Pro B60 and Pro
-B50 (from 0.1.5, untested). Only
-these BMG-G21 cards are supported; the
-[status table](#project-status) shows how much of the code the others share with them. The kext already describes the
-other families the way Linux `xe_pci.c` does and refuses them at start with one log line;
-[DESIGN-platforms.md](docs/design/DESIGN-platforms.md) lists what each one still needs.
+**Will my Arc A-series card, another B-series card or integrated graphics work?** On integrated graphics, **Meteor Lake Xe-LPG (`8086:7D55`)** is actively brought up in this fork with opt-in `-intelxe_allow_mtl` / `-intelxefb_allow_mtl` ([`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md)). On discrete cards, the upstream baseline covers the Arc B580 and other BMG-G21 IDs (Arc B570 from 0.1.4 by user report; Arc Pro B60 and Pro B50 from 0.1.5, untested). Other iGPUs and Arc A-series (DG2) remain unsupported: the kext describes those families the way Linux `xe_pci.c` does and refuses them at start with one log line; [docs/PLATFORMS.md](docs/PLATFORMS.md) and [DESIGN-platforms.md](docs/design/DESIGN-platforms.md) list what each one still needs.
 
 **Is it safe?** It changes how your Mac boots and runs with relaxed security. Keep a bootable USB EFI, and use
 `./install.sh --undo` to go back.

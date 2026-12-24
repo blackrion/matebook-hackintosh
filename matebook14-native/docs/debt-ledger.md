@@ -4,7 +4,7 @@
 
 ## Patch Queue
 
-跟踪基线 145 份，去重后 144 份。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
+跟踪基线 146 份，去重后 145 份。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
 
 | 目录 | 数量 | 消费入口或用途 |
 | --- | ---: | --- |
@@ -24,7 +24,7 @@
 | [电池](../drivers/integrations/battery) | 1 | [电池构建](../drivers/integrations/battery/build_battery.py) |
 | [睡眠实验](../drivers/integrations/sleep-lab) | 1 | [S0ix 构建](../drivers/integrations/sleep-lab/build_s0ix.py) |
 | [输入](../drivers/integrations/input) | 3 | GPIO、I2C、HID，未发现按文件名调用的仓内脚本 |
-| [无线](../drivers/integrations/wireless) | 1 | API 83，未发现按文件名调用的仓内脚本 |
+| [无线](../drivers/integrations/wireless) | 2 | [无线说明](../drivers/integrations/wireless/README.md)，含 `laobamac-upstream.patch` 与 `api83.patch`（均有 `Upstream-Status:`） |
 
 现存补丁均未检出行首 `Upstream-Status:`，统一记 Unknown。新增或复核时记 Pending（待送审）、Submitted（附链接）、Backport（附上游提交）、Inappropriate（注明本地约束）或 Superseded（注明替代项）。升级基线后验证消费者、应用顺序及回归结果再删除，保留上游原文和归属。
 

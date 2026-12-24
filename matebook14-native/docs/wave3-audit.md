@@ -8,6 +8,7 @@
 - CGDisplayScreenSize 返回 300.11×200.07 mm，物理密度约 9.60 px/mm。两版均无物理尺寸覆盖。10.0699301 是沿用的缩放目标，不能用来反算屏幕尺寸或证明默认档位。名称沿用现场 OLED 标识，Retina 仅为显示文案。
 - CGDisplayCopyDisplayMode 当前 1536×1024 → 3072×2048，120 Hz。CGDisplayCopyAllDisplayModes 加 kCGDisplayShowDuplicateLowResolutionModes 后去重，2× 档有 1440×960、1536×1024、1680×1120、1728×1152，均为 120 Hz。前者正好对应面板原生像素。另有 1× 2880×1920、3072×2048。现场 2560×1706 对应 1280×853，未枚举到，保留原始请求，不计入可用档位。
 - 选现场版的依据是已观测的四个 3:2 双倍档位，尤其旧表缺少 1680×1120。旧版另有 1664×1110、1152×768 和高度不同的 1280×854。未部署旧版做 A/B，无法把模式可用性单独归因于某个私有标志或 ppmm。未切换模式、验证像素或休眠唤醒，也无白果对照。后续若有漂移，先备份现场文件及权限并核对面板身份，单独审批后才可替换，注销重新登录后复测，异常则恢复原文件和权限再登录。
+- 根仓门禁与锁对齐复核（2026-12-24，Issue #12）：根目录 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) 已接入离线 `verify.py`、77 项 ASAN 宿主单测与 5 Kext/用户态矩阵；只读复核本机 `/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-148f/DisplayProductID-142` 与仓内 `DisplayProductID-142.plist` 保持逐字节一致（`69929ed1...`，`drift.py` 报告 `[match]`；系统不存在 `DisplayVendorID-1414` 目录，EDO 实际厂商号为 `0x148f`）；同步将 `dependencies.lock.json` 中 `Lilu`（`1.7.2`）与 `VirtualSMC`（`1.3.8`）对齐至本机及 `battery/lock.json`，消除 `drift.py` 版本漂移。
 
 ## EDO142 历史差异（更新前）
 

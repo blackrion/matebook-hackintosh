@@ -8,15 +8,15 @@
   },
   "VirtualSMC": {
     "url": "https://github.com/acidanthera/VirtualSMC",
-    "revision": "1.3.7",
-    "archive_sha256": "cfb2c12757304a3f1d408e877fd5210a61bd9d8a8f6b9b8b802dc1284b0f1126",
-    "commit": "dbd1ae1ee5adc7f2debd9311bf28ca2902d1bfcc"
+    "revision": "1.3.8",
+    "archive_sha256": "4965dfc1d4edb9a1a5f8d047a8b4fa0f9fb604533e996f74b0a959f1b260294d",
+    "commit": "b15991dd87e36a102bf159ea56490e3126245590"
   },
   "Lilu": {
     "url": "https://github.com/acidanthera/Lilu",
-    "revision": "1.7.1",
-    "archive_sha256": "c365dd15492e667246f5728b598e2194316675b773fe1fedc064687cc4d946f4",
-    "commit": "dc01cb583295ceded4f42a6310a15e3abac1c025"
+    "revision": "1.7.2",
+    "archive_sha256": "b4acf1ddea993c8ef40fa645552373a64107555acf7f9df44d38553b3179adea",
+    "commit": "e4748cc081bf060302c7d3c44a643ce1d11b7e1d"
   },
   "IntelHybridCores": {
     "url": "https://github.com/rodgod-rr/IntelHybridCores",
@@ -34,7 +34,14 @@
   "AirportItlwm": {
     "url": "https://github.com/VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics",
     "revision": "62de794b8a810c51369901a5b98579a4dfb17db9",
-    "version": "2.4.0"
+    "version": "2.4.0",
+    "upstream_backport_repo": "https://github.com/laobamac/itlwm",
+    "upstream_backport_commits": [
+      "7204c69d1bfa7f5cc0f7864e08fb03e55d0ec29e",
+      "94f9007dbe3b91e0a39e0d0a66398dfa321d6e2d",
+      "f9a3e48071f519fc0639bde8358dbb8e53b82ef1",
+      "1dd7ce2d661981b6a5c523298e892738cd9524ad"
+    ]
   },
   "SimpleHDA": {
     "url": "https://github.com/laobamac/SimpleHDA",
