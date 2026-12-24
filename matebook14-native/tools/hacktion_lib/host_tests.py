@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -197,9 +198,10 @@ def _spec_for_xe_file(rel: str, full_path: Path) -> HostTestSpec:
             )
         txt = full_path.read_text(errors="replace")
         if "NVMTLDevice.m" in txt:
-            flags = ("-fobjc-arc", "-Wall", "-Wextra", "-Werror") if req else (
+            base_flags = ("-fobjc-arc", "-Wall", "-Wextra", "-Werror") if req else (
                 "-fobjc-arc", "-Wall", "-Wextra"
             )
+            flags = (*base_flags, "-D__builtin_ia32_pause()=(void)0") if platform.machine() != "x86_64" else base_flags
             return HostTestSpec(
                 id=f"NVMTLPlugin/{stem}", name=stem, suite="NVMTLPlugin", repo_root=INTELXE_REPO,
                 source=rel, extra_sources=extra,
@@ -453,18 +455,17 @@ def select_affected_host_tests(
         norm = rel.replace("\\", "/").lstrip("./")
         if norm in rev:
             selected_ids.update(rev[norm])
-    if not selected_ids and fallback_required:
-        # Check if any intelxe-mtl/kernel or nullmoth or FLMHPlatform file changed without direct include match.
-        for rel in changed_paths:
-            if rel.startswith("intelxe-mtl/kernel/IntelXe/"):
+        elif fallback_required:
+            # Apply suite smoke fallback per unmatched path so cross-module edits never drop unmatched suites.
+            if norm.startswith("intelxe-mtl/kernel/IntelXe/"):
                 selected_ids.update(s.id for s in specs if s.suite == "IntelXe" and s.required)
-            elif rel.startswith("intelxe-mtl/kernel/IntelXeFB/"):
+            elif norm.startswith("intelxe-mtl/kernel/IntelXeFB/"):
                 selected_ids.update(s.id for s in specs if s.suite == "IntelXeFB" and s.required)
-            elif rel.startswith("intelxe-mtl/nullmoth/kexts/NVRM/"):
+            elif norm.startswith("intelxe-mtl/nullmoth/kexts/NVRM/"):
                 selected_ids.update(s.id for s in specs if s.suite == "NVRM" and s.required)
-            elif rel.startswith("intelxe-mtl/nullmoth/plugin/"):
+            elif norm.startswith("intelxe-mtl/nullmoth/plugin/"):
                 selected_ids.update(s.id for s in specs if s.suite == "NVMTLPlugin" and s.required)
-            elif rel.startswith("matebook14-native/drivers/FLMHPlatform/"):
+            elif norm.startswith("matebook14-native/drivers/FLMHPlatform/"):
                 selected_ids.update(s.id for s in specs if s.suite == "FLMHPlatform")
     return [spec_by_id[i] for i in sorted(selected_ids) if i in spec_by_id]
 

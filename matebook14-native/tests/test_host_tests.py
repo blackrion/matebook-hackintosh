@@ -59,6 +59,17 @@ class HostTestsSuite(unittest.TestCase):
         self.assertIn("IntelXe/dispboost_test", ids)
         self.assertNotIn("IntelXeFB/frame_trace_test", ids)
 
+        # Cross-module edits where one path matches directly and another relies on suite fallback must keep both.
+        mixed = ht.select_affected_host_tests(
+            specs,
+            ["intelxe-mtl/kernel/IntelXe/xe_slpcboost.h", "intelxe-mtl/kernel/IntelXeFB/IntelXeFB.cpp"],
+            fallback_required=True,
+        )
+        mixed_ids = {s.id for s in mixed}
+        self.assertIn("IntelXe/slpcboost_test", mixed_ids)
+        self.assertIn("IntelXeFB/frame_trace_test", mixed_ids)
+        self.assertIn("IntelXeFB/timing_check_test", mixed_ids)
+
         py_selected = ht.select_affected_python_tests(["matebook14-native/tools/hacktion_lib/probes.py"])
         py_names = {p.name for p in py_selected}
         self.assertIn("test_hacktion_cli.py", py_names)

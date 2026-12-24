@@ -123,6 +123,23 @@ jobs:
               intelxe-mtl/external/Vulkan-Headers
           fi
 
+      - name: Cache Intel Xe GuC/HuC firmware blobs
+        uses: actions/cache@v4
+        with:
+          path: |
+            intelxe-mtl/firmware/*.bin
+          key: intelxe-fw-${{ hashFiles('intelxe-mtl/firmware/fetch.sh', 'intelxe-mtl/firmware/probe-guc.sha256') }}
+
+      - name: Prepare firmware blobs & trusted seed-cache dirs for host tests
+        run: |
+          set -euo pipefail
+          sh intelxe-mtl/firmware/fetch.sh
+          sudo install -d -o root -g wheel -m 0755 \
+            /Library/GPUBundles \
+            /Library/GPUBundles/nvmtl \
+            /Library/GPUBundles/nvmtl/spvcache \
+            /Library/GPUBundles/nvmtl/aircache
+
       - name: Check whitespace & conflict markers
         run: |
           set -euo pipefail
