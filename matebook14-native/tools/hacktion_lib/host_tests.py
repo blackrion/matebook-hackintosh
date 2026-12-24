@@ -477,19 +477,17 @@ def _is_heavy_unity_spec(spec: HostTestSpec) -> bool:
     return spec.suite == "NVMTLPlugin" and "nullmoth/plugin" in spec.system_include_dirs
 
 
-def run_host_test_cached(
+def _compile_host_test_cached(
     spec: HostTestSpec,
     cache_dir: Path,
     *,
     asan: bool = False,
-    include_live: bool = False,
-    build_only: bool = False,
     timeout: int = 30,
-) -> dict[str, Any]:
-    """Compile (with content-addressed cache) and run a single HostTestSpec."""
+) -> tuple[Path | None, bool, float, str, dict[str, Any] | None]:
+    """Phase 1: compile HostTestSpec into content-addressed cache if needed."""
     src_full = spec.source_path()
     if not src_full.is_file():
-        return {
+        return None, False, 0.0, "", {
             "id": spec.id, "suite": spec.suite, "category": spec.category,
             "status": "fail", "rc": 1, "cache_hit": False,
             "build_ms": 0.0, "run_ms": 0.0, "output": f"missing source: {src_full}",
@@ -521,7 +519,7 @@ def run_host_test_cached(
             except subprocess.TimeoutExpired:
                 build_ms = round((time.monotonic() - t0) * 1000, 2)
                 tmp_exe.unlink(missing_ok=True)
-                return {
+                return None, False, build_ms, "", {
                     "id": spec.id, "suite": spec.suite, "category": spec.category,
                     "status": "build_timeout", "rc": 124, "cache_hit": False,
                     "build_ms": build_ms, "run_ms": 0.0,
@@ -531,13 +529,28 @@ def run_host_test_cached(
         build_out = ((cp.stdout or "") + ("\n" + cp.stderr if cp.stderr else "")).strip()
         if cp.returncode != 0:
             tmp_exe.unlink(missing_ok=True)
-            return {
+            return None, False, build_ms, build_out, {
                 "id": spec.id, "suite": spec.suite, "category": spec.category,
                 "status": "build_fail", "rc": cp.returncode, "cache_hit": False,
                 "build_ms": build_ms, "run_ms": 0.0, "output": build_out,
             }
         os.replace(tmp_exe, exe)
+    return exe, cache_hit, build_ms, build_out, None
 
+
+def _finalize_or_exec_host_test(
+    spec: HostTestSpec,
+    exe: Path,
+    cache_hit: bool,
+    build_ms: float,
+    build_out: str,
+    *,
+    asan: bool = False,
+    include_live: bool = False,
+    build_only: bool = False,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Phase 2: execute a compiled HostTestSpec binary (or mark built_only)."""
     if build_only or spec.category == "build_only" or (spec.category == "live" and not include_live):
         return {
             "id": spec.id, "suite": spec.suite, "category": spec.category,
@@ -546,11 +559,12 @@ def run_host_test_cached(
             "output": f"compiled ({spec.category})",
         }
 
+    run_timeout = max(timeout, 90) if asan else timeout
     t1 = time.monotonic()
     try:
         cp2 = subprocess.run(
             [str(exe)], cwd=str(spec.repo_root),
-            capture_output=True, text=True, errors="replace", timeout=timeout,
+            capture_output=True, text=True, errors="replace", timeout=run_timeout,
         )
         run_ms = round((time.monotonic() - t1) * 1000, 2)
         run_out = ((cp2.stdout or "") + ("\n" + cp2.stderr if cp2.stderr else "")).strip()
@@ -566,8 +580,33 @@ def run_host_test_cached(
         return {
             "id": spec.id, "suite": spec.suite, "category": spec.category,
             "status": "timeout", "rc": 124, "cache_hit": cache_hit,
-            "build_ms": build_ms, "run_ms": run_ms, "output": f"timeout after {timeout}s",
+            "build_ms": build_ms, "run_ms": run_ms, "output": f"timeout after {run_timeout}s",
         }
+
+
+def run_host_test_cached(
+    spec: HostTestSpec,
+    cache_dir: Path,
+    *,
+    asan: bool = False,
+    include_live: bool = False,
+    build_only: bool = False,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Compile (with content-addressed cache) and run a single HostTestSpec."""
+    exe, cache_hit, build_ms, build_out, err = _compile_host_test_cached(
+        spec, cache_dir, asan=asan, timeout=timeout
+    )
+    if err is not None or exe is None:
+        return err or {
+            "id": spec.id, "suite": spec.suite, "category": spec.category,
+            "status": "build_fail", "rc": 1, "cache_hit": False,
+            "build_ms": build_ms, "run_ms": 0.0, "output": build_out,
+        }
+    return _finalize_or_exec_host_test(
+        spec, exe, cache_hit, build_ms, build_out,
+        asan=asan, include_live=include_live, build_only=build_only, timeout=timeout,
+    )
 
 
 def run_host_tests_parallel(
@@ -582,28 +621,49 @@ def run_host_tests_parallel(
     if not specs:
         return []
     workers = max_workers or max(1, min(len(specs), os.cpu_count() or 8))
-    # Schedule heavy unity-TU specs first to avoid tail latency while preserving original result ordering.
+    # Phase 1: compile all uncached test binaries first (heavy unity-TUs scheduled first) so test
+    # execution in Phase 2 never competes with clang for CPU cores on 4-vCPU CI runners.
     indexed = sorted(
         enumerate(specs),
         key=lambda pair: (0 if _is_heavy_unity_spec(pair[1]) else 1, pair[0]),
     )
-    ordered_results: list[dict[str, Any] | None] = [None] * len(specs)
+    compiled: list[tuple[Path | None, bool, float, str, dict[str, Any] | None] | None] = [None] * len(specs)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            (
-                orig_idx,
-                pool.submit(
-                    run_host_test_cached,
-                    spec,
-                    cache_dir,
-                    asan=asan,
-                    include_live=include_live,
-                    build_only=build_only,
-                ),
-            )
+        build_futs = [
+            (orig_idx, pool.submit(_compile_host_test_cached, spec, cache_dir, asan=asan))
             for orig_idx, spec in indexed
         ]
-        for orig_idx, fut in futures:
+        for orig_idx, fut in build_futs:
+            compiled[orig_idx] = fut.result()
+
+    # Phase 2: execute compiled test binaries without compiler CPU contention, preserving original order.
+    ordered_results: list[dict[str, Any] | None] = [None] * len(specs)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        run_futs = []
+        for orig_idx, spec in enumerate(specs):
+            entry = compiled[orig_idx]
+            assert entry is not None
+            exe, cache_hit, build_ms, build_out, err = entry
+            if err is not None or exe is None:
+                ordered_results[orig_idx] = err
+            else:
+                run_futs.append(
+                    (
+                        orig_idx,
+                        pool.submit(
+                            _finalize_or_exec_host_test,
+                            spec,
+                            exe,
+                            cache_hit,
+                            build_ms,
+                            build_out,
+                            asan=asan,
+                            include_live=include_live,
+                            build_only=build_only,
+                        ),
+                    )
+                )
+        for orig_idx, fut in run_futs:
             ordered_results[orig_idx] = fut.result()
     return [r for r in ordered_results if r is not None]
 
