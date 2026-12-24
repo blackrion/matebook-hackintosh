@@ -24,6 +24,8 @@ sys.path[:0] = [str(TOOLS), str(TOOLS / "perf-suite")]
 # Keep the runpy entry points used by offline probe and workspace tests.
 from hacktion_lib.checks import cmd_check
 from hacktion_lib.commands import cmd_build, cmd_gate
+from hacktion_lib.dev_runner import add_bootstrap_subparser, add_run_subparser, cmd_bootstrap, cmd_run
+from hacktion_lib.host_tests import cmd_test
 from hacktion_lib.paths import FASTBUILD, INTELXE_REPO, NATIVE_REPO, ROOT, _guard_output_path, _resolve_caller_path
 from hacktion_lib.probes import _cached_native_probe, _probe_digest, cmd_bench, probes
 from hacktion_lib.status import _cpu_power, _git_summary, _sanitize_bootargs, cmd_status, collect_status
@@ -54,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     gate_mode = s_gt.add_mutually_exclusive_group()
     gate_mode.add_argument("--offline", action="store_true", help="Verify sources, parsers and probe builds")
     gate_mode.add_argument("--live", action="store_true", help="Run eight dimensions including a visible scroll window")
+    gate_mode.add_argument("--fast", action="store_true", help="Run fast 2-3s non-GUI live snapshot & cached short probes")
     s_gt.add_argument("--mode", choices=("diagnose", "signoff"), default="diagnose")
     s_gt.add_argument("--quick", action="store_true", help="Compact live telemetry output")
     s_gt.add_argument("--json", dest="json_out", help="Write JSON evaluation output to path")
@@ -74,10 +77,29 @@ def build_parser() -> argparse.ArgumentParser:
     s_bn.add_argument("--gui", action="store_true", help="Show the selected drag or Metal startup probe")
     s_bn.set_defaults(func=cmd_bench)
 
-    s_bd = sub.add_parser("build", help="Compile IntelXe / IntelXeFB / NMX kexts offline via cached fastbuild")
-    s_bd.add_argument("--only", choices=("IntelXeFB", "IntelXe", "NMX", "fb", "xe", "nmx", "all"), default="IntelXeFB")
+    s_bd = sub.add_parser("build", help="Compile IntelXe / IntelXeFB / NMX kexts or NVMTL plugin offline via cached fastbuild")
+    s_bd.add_argument(
+        "--only",
+        choices=("IntelXeFB", "IntelXe", "NMX", "plugin", "fb", "xe", "nmx", "all"),
+        default="IntelXeFB",
+    )
     s_bd.add_argument("--output", help="Custom build output directory (defaults to .devtools/build with lock)")
     s_bd.set_defaults(func=cmd_build)
+
+    s_ts = sub.add_parser("test", help="Run cached host unit tests (--changed <1s default, --all 79-test suite, --asan)")
+    ts_mode = s_ts.add_mutually_exclusive_group()
+    ts_mode.add_argument("--changed", action="store_true", help="Run only tests affected by git changes (default)")
+    ts_mode.add_argument("--all", action="store_true", help="Run all offline host tests")
+    ts_mode.add_argument("--list", action="store_true", help="List all discovered host tests")
+    s_ts.add_argument("--asan", action="store_true", help="Compile & run with AddressSanitizer + UBSan")
+    s_ts.add_argument("--include-live", action="store_true", help="Also execute live hardware tests")
+    s_ts.add_argument("--build-only", action="store_true", help="Compile tests without executing")
+    s_ts.add_argument("--filter", help="Substring filter for test id/source")
+    s_ts.add_argument("--json", action="store_true", help="Emit JSON output")
+    s_ts.set_defaults(func=cmd_test)
+
+    add_run_subparser(sub)
+    add_bootstrap_subparser(sub)
 
     for name, (_, help_text) in EXTENSIONS.items():
         sub.add_parser(name, help=help_text)

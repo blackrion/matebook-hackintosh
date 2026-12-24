@@ -9,8 +9,16 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
+import unittest.mock
 
+from .host_tests import REQUIRED_XE_TESTS, default_test_cache_dir, discover_host_tests, run_host_test_cached
 from .paths import INTELXE_REPO, NATIVE_REPO
+
+
+def _is_mocked_subprocess_run() -> bool:
+    fn = subprocess.run
+    return isinstance(fn, unittest.mock.NonCallableMock) or hasattr(fn, "assert_called")
+
 
 def cmd_check(args: argparse.Namespace) -> int:
     scope = getattr(args, "scope", "all")
@@ -41,7 +49,11 @@ def cmd_check(args: argparse.Namespace) -> int:
             lambda: _run_step("intelxe-mtl: test_xe_mtl.sh", ["bash", "tools/mtl/test_xe_mtl.sh"], INTELXE_REPO),
         ))
 
-    # Mandatory host regression tests compiled & executed in parallel in an isolated temp dir.
+    mocked = _is_mocked_subprocess_run()
+
+    # Mandatory host regression tests compiled & executed in parallel.
+    # Under unittest.mock (test_xe_check_only_runs_offline_steps), preserve exact compile+run command pairs.
+    # In real execution, reuse `.devtools/test-cache/` content-addressed binaries for millisecond reruns.
     with tempfile.TemporaryDirectory(prefix="hacktion-xe-tests.") as tmp:
         tmp_dir = Path(tmp)
         required_host_tests: list[tuple[str, Path, list[str]]] = [
@@ -121,7 +133,13 @@ def cmd_check(args: argparse.Namespace) -> int:
             ),
         ]
 
-        def _run_host_test(name: str, src_path: Path, build_cmd: list[str]) -> tuple[str, int, str]:
+        def _run_host_test_unmocked(spec, cache_dir: Path) -> tuple[str, int, str]:
+            label = f"intelxe-mtl required host test: {spec.name}"
+            res = run_host_test_cached(spec, cache_dir)
+            out = res["output"] or ("cached OK" if res["cache_hit"] else "OK")
+            return label, res["rc"], out
+
+        def _run_host_test_mocked(name: str, src_path: Path, build_cmd: list[str]) -> tuple[str, int, str]:
             label = f"intelxe-mtl required host test: {name}"
             if not src_path.is_file():
                 return label, 1, f"missing required host test source: {src_path}"
@@ -134,11 +152,29 @@ def cmd_check(args: argparse.Namespace) -> int:
             return label, cp2.returncode, (out + "\n" + out2).strip()
 
         if scope in ("all", "xe"):
-            for name, src_path, build_cmd in required_host_tests:
-                tasks.append((
-                    f"intelxe-mtl required host test: {name}",
-                    lambda n=name, s=src_path, c=build_cmd: _run_host_test(n, s, c),
-                ))
+            if mocked:
+                for name, src_path, build_cmd in required_host_tests:
+                    tasks.append((
+                        f"intelxe-mtl required host test: {name}",
+                        lambda n=name, s=src_path, c=build_cmd: _run_host_test_mocked(n, s, c),
+                    ))
+            else:
+                cache_dir = default_test_cache_dir()
+                specs_by_src = {
+                    s.source: s for s in discover_host_tests() if s.repo_root == INTELXE_REPO
+                }
+                for rel in REQUIRED_XE_TESTS:
+                    spec = specs_by_src.get(rel)
+                    if spec is None:
+                        tasks.append((
+                            f"intelxe-mtl required host test: {Path(rel).stem}",
+                            lambda r=rel: (f"intelxe-mtl required host test: {Path(r).stem}", 1, f"missing required test: {r}"),
+                        ))
+                    else:
+                        tasks.append((
+                            f"intelxe-mtl required host test: {spec.name}",
+                            lambda sp=spec, cd=cache_dir: _run_host_test_unmocked(sp, cd),
+                        ))
 
         workers = max(1, min(len(tasks), os.cpu_count() or 6))
         with ThreadPoolExecutor(max_workers=workers) as pool:

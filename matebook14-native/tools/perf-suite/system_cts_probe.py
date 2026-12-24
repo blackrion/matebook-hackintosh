@@ -1,25 +1,71 @@
 """Local observations only. No hardware settings or persistent test files."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import math
 import os
 from pathlib import Path
+import plistlib
 import random
 import re
 import subprocess
+import sys
 import tempfile
 import time
+
+TOOLS = Path(__file__).resolve().parents[1]
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
 
 import probe_manifest as probes
 from smc_snapshot import fresh_snapshot, smc_domains
 
+_PHY_MAP = {
+    1: "802.11a", 2: "802.11b", 3: "802.11g", 4: "802.11n",
+    5: "802.11ac", 6: "802.11ax", 7: "802.11be",
+}
+_BAND_MAP = {1: "2GHz", 2: "5GHz", 3: "6GHz"}
+_WIDTH_MAP = {1: "20MHz", 2: "40MHz", 3: "80MHz", 4: "160MHz"}
+_COREWLAN_JS = (
+    'ObjC.import("CoreWLAN");'
+    'var bt_present = false, bt_power = null;'
+    'try {'
+    '  ObjC.import("IOBluetooth");'
+    '  var c = $.IOBluetoothHostController.defaultController;'
+    '  if (c && !c.isNil()) { bt_present = true; bt_power = Number(c.powerState); }'
+    '} catch (e) {}'
+    'var i = $.CWWiFiClient.sharedWiFiClient.interface;'
+    'if (!i || i.isNil()) { JSON.stringify({present:false, bt_present:bt_present, bt_power:bt_power}); } else {'
+    'var ch = i.wlanChannel;'
+    'JSON.stringify({'
+    'present:true,'
+    'bt_present:bt_present,'
+    'bt_power:bt_power,'
+    'name: ObjC.unwrap(i.interfaceName),'
+    'power: !!i.powerOn,'
+    'rssi: Number(i.rssiValue),'
+    'rate: Number(i.transmitRate),'
+    'phy: Number(i.activePHYMode),'
+    'ch_num: ch && !ch.isNil() ? Number(ch.channelNumber) : null,'
+    'ch_band: ch && !ch.isNil() ? Number(ch.channelBand) : null,'
+    'ch_width: ch && !ch.isNil() ? Number(ch.channelWidth) : null'
+    '}); }'
+)
+
 
 def build(key, directory):
-    src = Path(__file__).resolve().parents[1] / probes.source_path(key)
-    exe = Path(directory) / probes.product(src)
-    subprocess.run(probes.compile_command(src, exe), check=True, timeout=60)
-    return exe
+    src = TOOLS / probes.source_path(key)
+    try:
+        from hacktion_lib.probes import _cached_native_probe, default_probe_cache_dir
+        rc, exe = _cached_native_probe(src, default_probe_cache_dir())
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, probes.compile_command(src, exe))
+        return exe
+    except ImportError:
+        exe = Path(directory) / probes.product(src)
+        subprocess.run(probes.compile_command(src, exe), check=True, timeout=60)
+        return exe
 
 
 def command(*args):
@@ -96,14 +142,95 @@ def enumeration(values):
     return dict(evidence_mode="enumeration_only" if values else "unverified", values=values)
 
 
+def _walk_ioreg_dicts(node):
+    if isinstance(node, dict):
+        yield node
+        for child in node.get("IORegistryEntryChildren", ()):
+            yield from _walk_ioreg_dicts(child)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_ioreg_dicts(item)
+
+
+def _root_disk_smart_status():
+    raw = command("diskutil", "info", "-plist", "/")
+    if not raw or not raw.startswith("<?xml"):
+        return None
+    try:
+        info = plistlib.loads(raw.encode("utf-8"))
+    except Exception:
+        return None
+    status = info.get("SMARTStatus") if isinstance(info, dict) else None
+    return status.strip() if isinstance(status, str) and status.strip() else None
+
+
 def nvme():
+    raw = command("ioreg", "-r", "-c", "IONVMeBlockStorageDevice", "-a")
+    if raw.startswith("<?xml"):
+        try:
+            items = plistlib.loads(raw.encode("utf-8"))
+        except Exception:
+            items = []
+        nodes = [n for n in _walk_ioreg_dicts(items) if n.get("IOObjectClass") == "IONVMeBlockStorageDevice"]
+        smart_health = _root_disk_smart_status() if len(nodes) == 1 else None
+        rows = []
+        for node in nodes:
+            row = {}
+            model = node.get("Model Number")
+            if isinstance(model, str) and model.strip():
+                row["device_model"] = model.strip()
+            rev = node.get("Firmware Revision")
+            if isinstance(rev, str) and rev.strip():
+                row["device_revision"] = rev.strip()
+            if "SMART Capable" in node:
+                capable = bool(node.get("SMART Capable"))
+                row["smart_capable"] = capable
+                if not capable:
+                    row["smart_status"] = "Not Supported"
+                elif smart_health:
+                    row["smart_status"] = smart_health
+            if "TRIM Support" in node:
+                row["spnvme_trim_support"] = "Yes" if node.get("TRIM Support") else "No"
+            if row:
+                rows.append(row)
+        if rows:
+            return enumeration(rows)
     keys = ("device_model", "device_revision", "smart_status", "spnvme_linkspeed",
             "spnvme_linkwidth", "spnvme_trim_support")
     return enumeration([{k: d[k] for k in keys if k in d}
                         for bus in profile("NVMe") for d in bus.get("_items", [])])
 
 
-def wifi():
+def _corewlan_snapshot():
+    raw = command("osascript", "-l", "JavaScript", "-e", _COREWLAN_JS)
+    if not raw:
+        return None
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else None
+
+
+def _wifi_from_corewlan(cw):
+    if not cw or not cw.get("present"):
+        return None
+    connected = isinstance(cw.get("rssi"), (int, float)) and -127 <= cw["rssi"] < 0
+    status = "spairport_status_connected" if connected else (
+        "spairport_status_not_associated" if cw.get("power") else "spairport_status_off"
+    )
+    phy = _PHY_MAP.get(cw.get("phy"))
+    rate = cw.get("rate")
+    ch_num = cw.get("ch_num")
+    channel = None
+    if ch_num:
+        parts = [p for p in (_BAND_MAP.get(cw.get("ch_band")), _WIDTH_MAP.get(cw.get("ch_width"))) if p]
+        channel = f"{ch_num} ({', '.join(parts)})" if parts else str(ch_num)
+    return enumeration([dict(status=status, phy=phy, rate_mbps=rate, channel=channel)])
+
+
+def wifi(cw=None):
+    snap = cw if cw is not None else _corewlan_snapshot()
+    fast = _wifi_from_corewlan(snap)
+    if fast is not None:
+        return fast
     rows = []
     for bus in profile("AirPort"):
         for interface in bus.get("spairport_airport_interfaces", []):
@@ -115,9 +242,15 @@ def wifi():
     return enumeration(rows)
 
 
-def rssi():
-    value = int(command("osascript", "-l", "JavaScript", "-e",
-                        'ObjC.import("CoreWLAN"); $.CWWiFiClient.sharedWiFiClient.interface.rssiValue'))
+def rssi(cw=None):
+    if cw is not None:
+        raw_val = cw.get("rssi") if cw.get("present") else None
+        if raw_val is None:
+            return dict(evidence_mode="unverified", reason="no valid default Wi-Fi RSSI")
+        value = int(raw_val)
+    else:
+        value = int(command("osascript", "-l", "JavaScript", "-e",
+                            'ObjC.import("CoreWLAN"); $.CWWiFiClient.sharedWiFiClient.interface.rssiValue'))
     if not -127 <= value < 0:
         return dict(evidence_mode="unverified", reason="no valid default Wi-Fi RSSI")
     return dict(evidence_mode="observed_auto", dbm=value)
@@ -129,11 +262,36 @@ def usb_c():
                         if re.search(r'"UsbConnector" = (8|9|10)\b', part)])
 
 
-def hid():
-    tree = command("ioreg", "-p", "IOService", "-w0")
+def hid(tree=None):
+    if tree is None:
+        tree = command("ioreg", "-p", "IOService", "-w0")
     classes = set(re.findall(r"<class ([^,]+),", tree))
     return {name: enumeration(sorted(c for c in classes if name in c.lower()))
             for name in ("keyboard", "trackpad")}
+
+
+def _bluetooth(cw=None):
+    if isinstance(cw, dict) and cw.get("bt_present") and cw.get("bt_power") in (0, 1):
+        return enumeration(["attrib_on" if cw["bt_power"] == 1 else "attrib_off"])
+    return enumeration([
+        b["controller_properties"]["controller_state"] for b in profile("Bluetooth")
+        if b.get("controller_properties", {}).get("controller_state")
+    ])
+
+
+def _camera(tree=None):
+    if tree:
+        cams = sorted(set(re.findall(r"\+-o ([^@\n]*Camera[^@\n]*)@", tree, re.I)))
+        if cams:
+            return enumeration(cams)
+    return enumeration([c["_name"] for c in profile("Camera") if c.get("_name")])
+
+
+def _thunderbolt(tree=None):
+    if tree:
+        if "IOThunderboltController" not in tree and "Thunderbolt" not in tree:
+            return enumeration([])
+    return enumeration([b["_name"] for b in profile("Thunderbolt") if b.get("_name")])
 
 
 def power():
@@ -151,36 +309,74 @@ def battery():
             dict(evidence_mode="unverified", reason="battery state unavailable"))
 
 
-def system_cts(quick):
-    disk = collect(lambda: storage(quick))
-    disk["nvme"] = collect(nvme)
-    network = dict(wifi=collect(wifi), default_rssi=collect(rssi),
-                   bluetooth=collect(lambda: enumeration([
-                       b["controller_properties"]["controller_state"] for b in profile("Bluetooth")
-                       if b.get("controller_properties", {}).get("controller_state")])))
-    inputs = collect(hid)
-    if "evidence_mode" in inputs:
-        inputs = dict(keyboard=inputs, trackpad=inputs)
-    devices = dict(usb_c=collect(usb_c), camera=collect(lambda: enumeration(
-        [c["_name"] for c in profile("Camera") if c.get("_name")])),
-        thunderbolt=collect(lambda: enumeration([b["_name"] for b in profile("Thunderbolt")
-                                                 if b.get("_name")])), **inputs)
-    for group in (network, devices):
-        modes = {v["evidence_mode"] for v in group.values() if isinstance(v, dict)}
-        group["evidence_mode"] = ("failed" if "failed" in modes else
-                                  "enumeration_only" if "enumeration_only" in modes else "unverified")
-    network["cts_v_required"] = ["wireless throughput", "roaming", "Bluetooth audio coexistence"]
-    devices["cts_v_required"] = ["USB-C/Thunderbolt hotplug", "camera capture", "multitouch gestures",
-                                 "keyboard input", "microphone array"]
-    thermal = collect(power)
-    thermal.update(battery=collect(battery), cts_v_required=["idle power", "thermal soak", "overnight S0ix/wake"])
-    return dict(compute=collect(lambda: compute(quick)), storage=disk, network=network,
+def system_cts(quick, *, include_compute=True):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fut_tree = pool.submit(lambda: collect(lambda: command("ioreg", "-p", "IOService", "-w0")))
+        fut_cw = pool.submit(lambda: collect(_corewlan_snapshot))
+        fut_storage = pool.submit(lambda: collect(lambda: storage(quick)))
+        fut_nvme = pool.submit(lambda: collect(nvme))
+        fut_usbc = pool.submit(lambda: collect(usb_c))
+        fut_power = pool.submit(lambda: collect(power))
+        fut_battery = pool.submit(lambda: collect(battery))
+        fut_compute = (
+            pool.submit(lambda: collect(lambda: compute(quick)))
+            if include_compute
+            else None
+        )
+
+        tree_res = fut_tree.result()
+        tree = tree_res if isinstance(tree_res, str) else ""
+        cw_res = fut_cw.result()
+        cw = cw_res if isinstance(cw_res, dict) and "evidence_mode" not in cw_res else None
+        cw_err = cw_res if isinstance(cw_res, dict) and "evidence_mode" in cw_res else None
+
+        fut_bt = pool.submit(lambda: collect(lambda: _bluetooth(cw)))
+        fut_cam = pool.submit(lambda: collect(lambda: _camera(tree)))
+        fut_tb = pool.submit(lambda: collect(lambda: _thunderbolt(tree)))
+
+        disk = fut_storage.result()
+        disk["nvme"] = fut_nvme.result()
+
+        wifi_res = cw_err if cw_err is not None else collect(lambda: wifi(cw))
+        rssi_res = cw_err if cw_err is not None else collect(lambda: rssi(cw))
+        network = dict(wifi=wifi_res, default_rssi=rssi_res, bluetooth=fut_bt.result())
+
+        inputs = (
+            dict(keyboard=tree_res, trackpad=tree_res)
+            if isinstance(tree_res, dict) and "evidence_mode" in tree_res
+            else collect(lambda: hid(tree))
+        )
+        if "evidence_mode" in inputs:
+            inputs = dict(keyboard=inputs, trackpad=inputs)
+        devices = dict(
+            usb_c=fut_usbc.result(),
+            camera=fut_cam.result(),
+            thunderbolt=fut_tb.result(),
+            **inputs,
+        )
+        for group in (network, devices):
+            modes = {v["evidence_mode"] for v in group.values() if isinstance(v, dict)}
+            group["evidence_mode"] = ("failed" if "failed" in modes else
+                                      "enumeration_only" if "enumeration_only" in modes else "unverified")
+        network["cts_v_required"] = ["wireless throughput", "roaming", "Bluetooth audio coexistence"]
+        devices["cts_v_required"] = ["USB-C/Thunderbolt hotplug", "camera capture", "multitouch gestures",
+                                     "keyboard input", "microphone array"]
+        thermal = fut_power.result()
+        thermal.update(battery=fut_battery.result(), cts_v_required=["idle power", "thermal soak", "overnight S0ix/wake"])
+        compute_res = (
+            fut_compute.result()
+            if fut_compute is not None
+            else dict(evidence_mode="unverified", reason="skipped in --fast mode")
+        )
+    return dict(compute=compute_res, storage=disk, network=network,
                 peripherals=devices, power_thermal=thermal)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--fast", action="store_true", help="Skip 3s Vision GPU inference for sub-second hardware CTS snapshot")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(dict(system_cts=system_cts(args.quick)), indent=None if args.json else 2))
+    print(json.dumps(dict(system_cts=system_cts(args.quick or args.fast, include_compute=not args.fast)),
+                     indent=None if args.json else 2))

@@ -16,18 +16,66 @@
 #   install.sh --undo    put ./previous/ back (fix31; ~/b580/fix31/install.sh --undo goes on to fix29b)
 set -euo pipefail
 P=/Library/GPUBundles/NVMTLDriver.bundle
+NVMTL_DIR=/Library/GPUBundles/nvmtl
 H=$(cd "$(dirname "$0")" && pwd)
 B=$H/previous
+
+clone_or_ditto() {
+  local src=$1 dst=$2
+  sudo rm -rf "$dst"
+  sudo cp -cpR "$src" "$dst" 2>/dev/null || { sudo rm -rf "$dst"; sudo ditto "$src" "$dst"; }
+}
+
+copy_nvmtl_without_caches() {
+  local src=$1 dst=$2 item base
+  sudo rm -rf "$dst"
+  sudo mkdir -p "$dst"
+  for item in "$src"/*; do
+    [ -e "$item" ] || continue
+    base=${item##*/}
+    case "$base" in
+      spvcache|aircache|vkpcache) continue ;;
+    esac
+    sudo cp -cpR "$item" "$dst/$base" 2>/dev/null || sudo ditto "$item" "$dst/$base"
+  done
+}
+
+install_nvmtl() {
+  local src=$1 c
+  copy_nvmtl_without_caches "$src" "$NVMTL_DIR.new"
+  sudo chown -R root:wheel "$NVMTL_DIR.new"
+  if [ -d "$NVMTL_DIR" ]; then
+    sudo rm -rf "$NVMTL_DIR.old"
+    sudo mv "$NVMTL_DIR" "$NVMTL_DIR.old"
+    for c in spvcache aircache vkpcache; do
+      if [ -d "$NVMTL_DIR.old/$c" ] && [ ! -L "$NVMTL_DIR.old/$c" ] && [ ! -e "$NVMTL_DIR.new/$c" ]; then
+        sudo mv "$NVMTL_DIR.old/$c" "$NVMTL_DIR.new/$c"
+      fi
+    done
+  fi
+  sudo mv "$NVMTL_DIR.new" "$NVMTL_DIR"
+  sudo rm -rf "$NVMTL_DIR.old"
+}
+
 bundle() { local m; for m in "$1/Contents/MacOS/NVMTLDriver" "$1/Contents/MacOS/libnvmtl_translate.dylib" $(find "$1/Contents/MacOS/air-runtime" -name '*.dylib'); do
              "$H/sigcheck" "$m" >/dev/null || { "$H/sigcheck" "$m"; echo "REFUSED: $m is not signed"; exit 1; }; done
-           sudo rm -rf "$P.new" "$P.old"; sudo ditto "$1" "$P.new"; sudo chown -R root:wheel "$P.new"; sudo mv "$P" "$P.old"; sudo mv "$P.new" "$P"; sudo rm -rf "$P.old"; }
+           sudo rm -rf "$P.new" "$P.old"; clone_or_ditto "$1" "$P.new"; sudo chown -R root:wheel "$P.new"; sudo mv "$P" "$P.old"; sudo mv "$P.new" "$P"; sudo rm -rf "$P.old"; }
 case "${1:-}" in
   --undo) [ -d "$B/NVMTLDriver.bundle" ] || { echo "no $B"; exit 1; }
-          bundle "$B/NVMTLDriver.bundle"; echo "restored $B"; shasum -a 256 "$P/Contents/MacOS/NVMTLDriver"; exit 0 ;;
+          bundle "$B/NVMTLDriver.bundle"
+          [ -d "$B/nvmtl" ] && install_nvmtl "$B/nvmtl"
+          echo "restored $B"; shasum -a 256 "$P/Contents/MacOS/NVMTLDriver"; exit 0 ;;
 esac
 (cd "$H" && shasum -a 256 -c SHA256SUMS >/dev/null) || { echo "REFUSED: files differ from SHA256SUMS"; exit 1; }
 if [ ! -d "$B" ]; then
-  mkdir -p "$B"; sudo ditto "$P" "$B/NVMTLDriver.bundle"; sudo chown -R "$(id -un)" "$B/NVMTLDriver.bundle"
+  mkdir -p "$B"
+  clone_or_ditto "$P" "$B/NVMTLDriver.bundle"
+  sudo chown -R "$(id -un)" "$B/NVMTLDriver.bundle"
+  if [ -d "$H/nvmtl" ] && [ -d "$NVMTL_DIR" ]; then
+    copy_nvmtl_without_caches "$NVMTL_DIR" "$B/nvmtl"
+    sudo chown -R "$(id -un)" "$B/nvmtl"
+  fi
 fi
 bundle "$H/NVMTLDriver.bundle"
+[ -d "$H/nvmtl" ] && install_nvmtl "$H/nvmtl"
 shasum -a 256 "$P/Contents/MacOS/NVMTLDriver"

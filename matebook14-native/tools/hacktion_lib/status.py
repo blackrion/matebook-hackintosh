@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import struct
 import subprocess
 import sys
 from typing import Any
+import uuid
 
 from .paths import INTELXE_REPO, NATIVE_REPO, ROOT, TOOLS
 
@@ -29,6 +33,30 @@ SAFE_BOOTARG_KV_RES: dict[str, re.Pattern[str]] = {
     "ibtidle": re.compile(r"^[01]$"),
     "revcpu": re.compile(r"^[01]$"),
 }
+
+_STATUS_SYSCTL_KEYS: tuple[str, ...] = (
+    "machdep.cpu.brand_string",
+    "hw.memsize",
+    "kern.sched",
+    "hw.nperflevels",
+    "hw.perflevel0.logicalcpu",
+    "hw.perflevel1.logicalcpu",
+    "kern.bootargs",
+    "debug.intelxefb_pacing",
+    "debug.intelxefb_frame_trace_summary",
+    "debug.intelxefb_tile4_stats",
+    "debug.intelxe.surfvram",
+    "debug.intelxe.surfvram_stats",
+    "debug.intelxe.sensors",
+    "debug.intelxe.disp_boost_stats",
+    "debug.nmxaccel_present_us",
+    "debug.nmxaccel_present_window",
+    "debug.nmxaccel_vbl_due",
+    "debug.nmxaccel_vbl_nophase",
+    "debug.nmxaccel_vbl_miss",
+    "debug.hc_stat",
+    "debug.flmhpm.msr_pl_info",
+)
 
 
 def _capture(cmd: list[str], cwd: Path | None = None, timeout: int = 12) -> tuple[int, str]:
@@ -51,6 +79,40 @@ def _capture(cmd: list[str], cwd: Path | None = None, timeout: int = 12) -> tupl
 def _sysctl(name: str) -> str:
     rc, out = _capture(["sysctl", "-n", name], timeout=4)
     return out.strip() if rc == 0 else ""
+
+
+def _sysctl_batch(names: tuple[str, ...] | list[str]) -> dict[str, str]:
+    """Query multiple sysctl keys in one process invocation, preserving multiline values."""
+    result = {k: "" for k in names}
+    if not names:
+        return result
+    rc, out = _capture(["sysctl", "-i", *names], timeout=5)
+    if rc != 0 and not out:
+        return result
+    key_set = set(names)
+    current: str | None = None
+    buf: list[str] = []
+    for line in out.splitlines():
+        matched_key: str | None = None
+        val_start = 0
+        for sep in (": ", ":", " = "):
+            idx = line.find(sep)
+            if idx > 0:
+                cand = line[:idx]
+                if cand in key_set:
+                    matched_key = cand
+                    val_start = idx + len(sep)
+                    break
+        if matched_key is not None:
+            if current is not None:
+                result[current] = "\n".join(buf).strip()
+            current = matched_key
+            buf = [line[val_start:]]
+        elif current is not None:
+            buf.append(line)
+    if current is not None:
+        result[current] = "\n".join(buf).strip()
+    return result
 
 
 def _sanitize_bootargs(raw: str) -> dict[str, Any]:
@@ -101,14 +163,116 @@ def _git_summary(repo: Path) -> dict[str, Any]:
     }
 
 
+def _macho_uuid(binary: Path) -> str | None:
+    """Read LC_UUID directly from a 64-bit Mach-O header (<0.1ms) without spawning dwarfdump."""
+    try:
+        with binary.open("rb") as f:
+            hdr = f.read(32)
+            if len(hdr) < 32:
+                return None
+            magic = struct.unpack_from("<I", hdr, 0)[0]
+            if magic != 0xFEEDFACF:  # MH_MAGIC_64
+                return None
+            ncmds, sizeofcmds = struct.unpack_from("<II", hdr, 16)
+            if sizeofcmds > 4 * 1024 * 1024:
+                return None
+            cmds = f.read(sizeofcmds)
+        off = 0
+        for _ in range(ncmds):
+            if off + 8 > len(cmds):
+                break
+            cmd, cmdsize = struct.unpack_from("<II", cmds, off)
+            if cmdsize < 8 or off + cmdsize > len(cmds):
+                break
+            if cmd == 0x1B and cmdsize >= 24:  # LC_UUID
+                return str(uuid.UUID(bytes=cmds[off + 8:off + 24])).upper()
+            off += cmdsize
+    except OSError:
+        return None
+    return None
+
+
 def _disk_uuid(binary: Path) -> str:
     if not binary.is_file():
         return "missing"
+    fast = _macho_uuid(binary)
+    if fast is not None:
+        return fast
     rc, out = _capture(["dwarfdump", "--uuid", str(binary)], timeout=6)
     if rc != 0:
         return "unreadable"
     m = UUID_RE.search(out)
     return m.group(0).upper() if m else "unknown"
+
+
+_TRACKED_KEXT_BUNDLES = (
+    "io.github.yusufklncc.IntelXe",
+    "io.github.yusufklncc.IntelXeFB",
+    "com.nullmoth.NMXAccel",
+    "com.nullmoth.NMXAGDC",
+    "com.flmh.FLMHPlatform",
+    "com.flmh.FLMHHybridPM",
+    "io.github.rodgod-rr.IntelHybridCores",
+)
+
+
+def _loaded_kexts_fast() -> dict[str, tuple[str, str]] | None:
+    """Query loaded kext versions & UUIDs via IOKit KextManagerCopyLoadedKextInfo (~1.5ms)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFArrayCreate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_long, ctypes.c_void_p]
+        cf.CFArrayCreate.restype = ctypes.c_void_p
+        cf.CFPropertyListCreateData.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong, ctypes.c_void_p]
+        cf.CFPropertyListCreateData.restype = ctypes.c_void_p
+        cf.CFDataGetLength.argtypes = [ctypes.c_void_p]
+        cf.CFDataGetLength.restype = ctypes.c_long
+        cf.CFDataGetBytePtr.argtypes = [ctypes.c_void_p]
+        cf.CFDataGetBytePtr.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        iokit.KextManagerCopyLoadedKextInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        iokit.KextManagerCopyLoadedKextInfo.restype = ctypes.c_void_p
+        array_cb = ctypes.c_void_p.in_dll(cf, "kCFTypeArrayCallBacks")
+
+        def _cf_array(strings: tuple[str, ...]) -> ctypes.c_void_p:
+            items = [cf.CFStringCreateWithCString(None, s.encode("utf-8"), 0x08000100) for s in strings]
+            arr_t = ctypes.c_void_p * len(items)
+            arr = cf.CFArrayCreate(None, arr_t(*items), len(items), ctypes.byref(array_cb))
+            for it in items:
+                if it:
+                    cf.CFRelease(it)
+            return arr
+
+        bids = _cf_array(_TRACKED_KEXT_BUNDLES)
+        keys = _cf_array(("CFBundleVersion", "OSBundleUUID"))
+        info = iokit.KextManagerCopyLoadedKextInfo(bids, keys)
+        if not info:
+            cf.CFRelease(bids)
+            cf.CFRelease(keys)
+            return None
+        data = cf.CFPropertyListCreateData(None, info, 200, 0, None)
+        raw = ctypes.string_at(cf.CFDataGetBytePtr(data), cf.CFDataGetLength(data)) if data else b""
+        for obj in (data, info, bids, keys):
+            if obj:
+                cf.CFRelease(obj)
+        if not raw:
+            return None
+        parsed = plistlib.loads(raw)
+        loaded_map: dict[str, tuple[str, str]] = {}
+        for bid, meta in parsed.items():
+            if not isinstance(meta, dict):
+                continue
+            ver = str(meta.get("CFBundleVersion") or "unknown")
+            raw_u = meta.get("OSBundleUUID")
+            uid = str(uuid.UUID(bytes=raw_u)).upper() if isinstance(raw_u, bytes) and len(raw_u) == 16 else "unknown"
+            loaded_map[bid.split(".")[-1]] = (ver, uid)
+        return loaded_map
+    except Exception:
+        return None
 
 
 def _verify_windowserver_nvmtl(nvmtl_bin: Path) -> tuple[str, bool]:
@@ -147,28 +311,46 @@ def _verify_windowserver_nvmtl(nvmtl_bin: Path) -> tuple[str, bool]:
 
 
 def _collect_driver_uuids() -> list[dict[str, Any]]:
-    _, km = _capture(["kmutil", "showloaded"], timeout=10)
-    loaded_map: dict[str, tuple[str, str]] = {}
-    for line in km.splitlines():
-        m = re.search(r"([A-Za-z0-9_.-]+)\s+\(([^)]+)\)\s+(" + UUID_RE.pattern + r")", line)
-        if m:
-            bundle_id, ver, uid = m.group(1), m.group(2), m.group(3).upper()
-            short = bundle_id.split(".")[-1]
-            loaded_map[short] = (ver, uid)
+    disk_targets = {
+        "IntelXeFB": Path("/Library/Extensions/IntelXeFB.kext/Contents/MacOS/IntelXeFB"),
+        "NMXAccel": Path("/Library/Extensions/NMXAccel.kext/Contents/MacOS/NMXAccel"),
+        "NMXAGDC": Path("/Library/Extensions/NMXAGDC.kext/Contents/MacOS/NMXAGDC"),
+    }
+    nvmtl_bin = Path("/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fut_fast = pool.submit(_loaded_kexts_fast)
+        fut_ws = pool.submit(_verify_windowserver_nvmtl, nvmtl_bin)
+        fut_uuids = {name: pool.submit(_disk_uuid, path) for name, path in disk_targets.items()}
+        fut_nvmtl_uid = pool.submit(_disk_uuid, nvmtl_bin)
+
+        loaded_map = fut_fast.result()
+        if loaded_map is None:
+            _, km = _capture(["kmutil", "showloaded"], timeout=10)
+            loaded_map = {}
+            for line in km.splitlines():
+                m = re.search(r"([A-Za-z0-9_.-]+)\s+\(([^)]+)\)\s+(" + UUID_RE.pattern + r")", line)
+                if m:
+                    bundle_id, ver, uid = m.group(1), m.group(2), m.group(3).upper()
+                    loaded_map[bundle_id.split(".")[-1]] = (ver, uid)
+
+        ws_state, ws_drift = fut_ws.result()
+        disk_uuids = {name: fut.result() for name, fut in fut_uuids.items()}
+        nvmtl_uid = fut_nvmtl_uid.result()
 
     platform_name = "FLMHPlatform" if "FLMHPlatform" in loaded_map else "FLMHHybridPM"
     targets = [
         ("IntelXe", None, "OC_ESP (boot KC)"),
-        ("IntelXeFB", Path("/Library/Extensions/IntelXeFB.kext/Contents/MacOS/IntelXeFB"), "/Library/Extensions"),
-        ("NMXAccel", Path("/Library/Extensions/NMXAccel.kext/Contents/MacOS/NMXAccel"), "/Library/Extensions"),
-        ("NMXAGDC", Path("/Library/Extensions/NMXAGDC.kext/Contents/MacOS/NMXAGDC"), "/Library/Extensions"),
+        ("IntelXeFB", disk_targets["IntelXeFB"], "/Library/Extensions"),
+        ("NMXAccel", disk_targets["NMXAccel"], "/Library/Extensions"),
+        ("NMXAGDC", disk_targets["NMXAGDC"], "/Library/Extensions"),
         (platform_name, None, "OC_ESP (boot KC)"),
         ("IntelHybridCores", None, "OC_ESP (boot KC)"),
     ]
     rows: list[dict[str, Any]] = []
     for name, disk_path, location in targets:
         ver, l_uid = loaded_map.get(name, ("not-loaded", "not-loaded"))
-        d_uid = _disk_uuid(disk_path) if disk_path else "efi-managed"
+        d_uid = disk_uuids[name] if disk_path else "efi-managed"
         drift = (
             disk_path is not None
             and l_uid not in ("not-loaded", "unknown")
@@ -184,14 +366,12 @@ def _collect_driver_uuids() -> list[dict[str, Any]]:
             "drift": drift,
         })
 
-    nvmtl_bin = Path("/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver")
-    ws_state, ws_drift = _verify_windowserver_nvmtl(nvmtl_bin)
     rows.append({
         "component": "NVMTLDriver.bundle",
         "location": "/Library/GPUBundles",
         "loaded_version": "userspace",
         "loaded_uuid": ws_state,
-        "disk_uuid": _disk_uuid(nvmtl_bin),
+        "disk_uuid": nvmtl_uid,
         "drift": ws_drift,
     })
     return rows
@@ -240,9 +420,64 @@ def _daemon_cpu() -> dict[str, float]:
     return res
 
 
+def _fresh_smc() -> tuple[str | None, dict[str, Any]]:
+    perf_dir = str(TOOLS / "perf-suite")
+    inserted = perf_dir not in sys.path
+    if inserted:
+        sys.path.insert(0, perf_dir)
+    try:
+        from smc_snapshot import fresh_snapshot
+    finally:
+        if inserted and perf_dir in sys.path:
+            sys.path.remove(perf_dir)
+    return fresh_snapshot()
+
+
+def _cpu_power(
+    sysctls: dict[str, str] | None = None,
+    smc_pair: tuple[str | None, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    raw, refresh = smc_pair if smc_pair is not None else _fresh_smc()
+    hc_stat = sysctls.get("debug.hc_stat", "") if sysctls is not None else _sysctl("debug.hc_stat")
+    flmhpm_pl = (
+        sysctls.get("debug.flmhpm.msr_pl_info", "")
+        if sysctls is not None
+        else _sysctl("debug.flmhpm.msr_pl_info")
+    )
+    return {
+        "hc_stat": hc_stat,
+        "flmhpm_smc": raw or "",
+        "smc_refresh": refresh,
+        "flmhpm_pl": flmhpm_pl,
+    }
+
+
 def collect_status() -> dict[str, Any]:
-    _, sw = _capture(["sw_vers"])
-    fb_props = _fb_ioreg_props()
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        fut_sw = pool.submit(_capture, ["sw_vers"])
+        fut_sys = pool.submit(_sysctl_batch, _STATUS_SYSCTL_KEYS)
+        fut_fb = pool.submit(_fb_ioreg_props)
+        fut_repo_root = pool.submit(_git_summary, ROOT)
+        fut_repo_xe = pool.submit(_git_summary, INTELXE_REPO)
+        fut_repo_native = pool.submit(_git_summary, NATIVE_REPO)
+        fut_repo_ref = pool.submit(_git_summary, ROOT / "Snapdragon-Hackintosh")
+        fut_drivers = pool.submit(_collect_driver_uuids)
+        fut_daemons = pool.submit(_daemon_cpu)
+        fut_smc = pool.submit(_fresh_smc)
+
+        _, sw = fut_sw.result()
+        sc = fut_sys.result()
+        fb_props = fut_fb.result()
+        repos = {
+            "monorepo": fut_repo_root.result(),
+            "intelxe_mtl": fut_repo_xe.result(),
+            "matebook14_native": fut_repo_native.result(),
+            "snapdragon_ref": fut_repo_ref.result(),
+        }
+        drivers = fut_drivers.result()
+        daemons = fut_daemons.result()
+        smc_pair = fut_smc.result()
+
     pclk = fb_props.get("IOFBCurrentPixelClock")
     pcnt = fb_props.get("IOFBCurrentPixelCount")
     refresh_hz = round(float(pclk) / float(pcnt), 3) if pclk and pcnt else None
@@ -250,54 +485,34 @@ def collect_status() -> dict[str, Any]:
     return {
         "os": {
             "sw_vers": " | ".join(ln.strip() for ln in sw.splitlines() if ln.strip()),
-            "cpu": _sysctl("machdep.cpu.brand_string"),
-            "mem_gb": round(int(_sysctl("hw.memsize") or "0") / (1024 ** 3), 1),
-            "sched": _sysctl("kern.sched"),
-            "nperflevels": int(_sysctl("hw.nperflevels") or "0"),
-            "perf0_logical": int(_sysctl("hw.perflevel0.logicalcpu") or "0"),
-            "perf1_logical": int(_sysctl("hw.perflevel1.logicalcpu") or "0"),
-            "bootargs_policy": _sanitize_bootargs(_sysctl("kern.bootargs")),
+            "cpu": sc.get("machdep.cpu.brand_string", ""),
+            "mem_gb": round(int(sc.get("hw.memsize") or "0") / (1024 ** 3), 1),
+            "sched": sc.get("kern.sched", ""),
+            "nperflevels": int(sc.get("hw.nperflevels") or "0"),
+            "perf0_logical": int(sc.get("hw.perflevel0.logicalcpu") or "0"),
+            "perf1_logical": int(sc.get("hw.perflevel1.logicalcpu") or "0"),
+            "bootargs_policy": _sanitize_bootargs(sc.get("kern.bootargs", "")),
         },
-        "repos": {
-            "monorepo": _git_summary(ROOT),
-            "intelxe_mtl": _git_summary(INTELXE_REPO),
-            "matebook14_native": _git_summary(NATIVE_REPO),
-            "snapdragon_ref": _git_summary(ROOT / "Snapdragon-Hackintosh"),
-        },
-        "drivers": _collect_driver_uuids(),
+        "repos": repos,
+        "drivers": drivers,
         "graphics_120hz": {
             "refresh_hz": refresh_hz,
             "fb_props": fb_props,
-            "fb_pacing": _sysctl("debug.intelxefb_pacing"),
-            "fb_frame_trace": _sysctl("debug.intelxefb_frame_trace_summary") or "unavailable (loaded kext predates IntelXeFrameTrace)",
-            "fb_tile4_stats": _sysctl("debug.intelxefb_tile4_stats") or "unavailable (loaded kext predates E2-K2)",
-            "surfvram": _sysctl("debug.intelxe.surfvram"),
-            "surfvram_stats": _sysctl("debug.intelxe.surfvram_stats"),
-            "sensors": _sysctl("debug.intelxe.sensors"),
-            "disp_boost_stats": _sysctl("debug.intelxe.disp_boost_stats"),
-            "present_us": _sysctl("debug.nmxaccel_present_us"),
-            "present_window": _sysctl("debug.nmxaccel_present_window") or "unavailable (loaded kext predates window ring)",
-            "vbl_due": _sysctl("debug.nmxaccel_vbl_due"),
-            "vbl_nophase": _sysctl("debug.nmxaccel_vbl_nophase"),
-            "vbl_miss": _sysctl("debug.nmxaccel_vbl_miss"),
+            "fb_pacing": sc.get("debug.intelxefb_pacing", ""),
+            "fb_frame_trace": sc.get("debug.intelxefb_frame_trace_summary") or "unavailable (loaded kext predates IntelXeFrameTrace)",
+            "fb_tile4_stats": sc.get("debug.intelxefb_tile4_stats") or "unavailable (loaded kext predates E2-K2)",
+            "surfvram": sc.get("debug.intelxe.surfvram", ""),
+            "surfvram_stats": sc.get("debug.intelxe.surfvram_stats", ""),
+            "sensors": sc.get("debug.intelxe.sensors", ""),
+            "disp_boost_stats": sc.get("debug.intelxe.disp_boost_stats", ""),
+            "present_us": sc.get("debug.nmxaccel_present_us", ""),
+            "present_window": sc.get("debug.nmxaccel_present_window") or "unavailable (loaded kext predates window ring)",
+            "vbl_due": sc.get("debug.nmxaccel_vbl_due", ""),
+            "vbl_nophase": sc.get("debug.nmxaccel_vbl_nophase", ""),
+            "vbl_miss": sc.get("debug.nmxaccel_vbl_miss", ""),
         },
-        "cpu_power": _cpu_power(),
-        "daemons_cpu_pct": _daemon_cpu(),
-    }
-
-
-def _cpu_power() -> dict[str, Any]:
-    sys.path.insert(0, str(TOOLS / "perf-suite"))
-    try:
-        from smc_snapshot import fresh_snapshot
-    finally:
-        sys.path.pop(0)
-    raw, refresh = fresh_snapshot()
-    return {
-        "hc_stat": _sysctl("debug.hc_stat"),
-        "flmhpm_smc": raw or "",
-        "smc_refresh": refresh,
-        "flmhpm_pl": _sysctl("debug.flmhpm.msr_pl_info"),
+        "cpu_power": _cpu_power(sc, smc_pair),
+        "daemons_cpu_pct": daemons,
     }
 
 

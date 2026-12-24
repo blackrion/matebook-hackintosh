@@ -1,0 +1,428 @@
+name: Release Drivers Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (default: current ref name)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish a GitHub Release on workflow_dispatch"
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  MACKERNELSDK_SHA: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+  VULKAN_HEADERS_TAG: v1.4.372
+  LILU_VERSION: "1.7.2"
+  VIRTUALSMC_VERSION: "1.3.8"
+
+jobs:
+  build-kexts:
+    name: Build Release Kexts
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode 26 SDK if available
+        run: |
+          set -euo pipefail
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE26" ]; then
+            sudo xcode-select -s "$XCODE26/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Cache kernel SDKs
+        id: rel-sdks-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            intelxe-mtl/external/MacKernelSDK
+            .devtools/ci-sdks/lilu
+            .devtools/ci-sdks/vsmc
+          key: kext-sdks-mksdk-${{ env.MACKERNELSDK_SHA }}-lilu-${{ env.LILU_VERSION }}-vsmc-${{ env.VIRTUALSMC_VERSION }}
+
+      - name: Fetch kernel SDKs if missing
+        if: steps.rel-sdks-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p intelxe-mtl/external .devtools/ci-sdks
+
+          rm -rf intelxe-mtl/external/MacKernelSDK
+          mkdir -p intelxe-mtl/external/MacKernelSDK
+          git -C intelxe-mtl/external/MacKernelSDK init -q
+          git -C intelxe-mtl/external/MacKernelSDK remote add origin https://github.com/acidanthera/MacKernelSDK.git
+          git -C intelxe-mtl/external/MacKernelSDK fetch --depth 1 origin "${MACKERNELSDK_SHA}"
+          git -C intelxe-mtl/external/MacKernelSDK checkout -q FETCH_HEAD
+
+          rm -rf .devtools/ci-sdks/lilu
+          mkdir -p .devtools/ci-sdks/lilu
+          curl -fsSL -o /tmp/lilu-debug.zip \
+            "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
+          unzip -q /tmp/lilu-debug.zip -d .devtools/ci-sdks/lilu
+          rm -f /tmp/lilu-debug.zip
+
+          rm -rf .devtools/ci-sdks/vsmc
+          git clone --depth 1 --branch "${VIRTUALSMC_VERSION}" \
+            https://github.com/acidanthera/VirtualSMC.git \
+            .devtools/ci-sdks/vsmc
+
+      - name: Cache Intel Xe firmware blobs
+        uses: actions/cache@v4
+        with:
+          path: |
+            intelxe-mtl/firmware/*.bin
+          key: intelxe-fw-${{ hashFiles('intelxe-mtl/firmware/fetch.sh', 'intelxe-mtl/firmware/probe-guc.sha256') }}
+
+      - name: Fetch pinned firmware & build all 5 kexts
+        run: |
+          set -euo pipefail
+          sh intelxe-mtl/firmware/fetch.sh
+          KSDK="$PWD/intelxe-mtl/external/MacKernelSDK"
+          mkdir -p /tmp/rel-kexts/xe /tmp/rel-kexts/nmx /tmp/matebook14-native-rel-flmh /tmp/rel-stage-kexts
+
+          python3 -B intelxe-mtl/kernel/IntelXe/build.py --sdk "$KSDK" --output /tmp/rel-kexts/xe
+          OUT=/tmp/rel-kexts/nmx MACKERNELSDK="$KSDK" bash intelxe-mtl/nullmoth/build/build-intelxe.sh kexts
+          OUT_DIR=/tmp/matebook14-native-rel-flmh \
+            LILU="$PWD/.devtools/ci-sdks/lilu/Lilu.kext" \
+            MKSDK="$KSDK" \
+            VSMC_SDK="$PWD/.devtools/ci-sdks/vsmc" \
+            bash matebook14-native/drivers/FLMHPlatform/build.sh
+
+          cp -R /tmp/rel-kexts/xe/IntelXe.kext /tmp/rel-stage-kexts/
+          cp -R /tmp/rel-kexts/xe/IntelXeFB.kext /tmp/rel-stage-kexts/
+          cp -R /tmp/rel-kexts/nmx/NMXAccel.kext /tmp/rel-stage-kexts/
+          cp -R /tmp/rel-kexts/nmx/NMXAGDC.kext /tmp/rel-stage-kexts/
+          cp -R /tmp/matebook14-native-rel-flmh/FLMHPlatform.kext /tmp/rel-stage-kexts/
+
+          for k in IntelXe IntelXeFB NMXAccel NMXAGDC FLMHPlatform; do
+            file "/tmp/rel-stage-kexts/$k.kext/Contents/MacOS/$k" | grep -Fq "Mach-O 64-bit kext bundle x86_64"
+            nm "/tmp/rel-stage-kexts/$k.kext/Contents/MacOS/$k" | grep -q " D _kmod_info$"
+          done
+          COPYFILE_DISABLE=1 tar -czf /tmp/stage-kexts.tar.gz -C /tmp/rel-stage-kexts .
+
+      - name: Upload kexts stage
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-stage-kexts
+          path: /tmp/stage-kexts.tar.gz
+          retention-days: 3
+
+  build-userspace:
+    name: Build Release Userspace Stack
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode 26 SDK
+        run: |
+          set -euo pipefail
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE26" ]; then
+            sudo xcode-select -s "$XCODE26/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Cache Vulkan-Headers & upstream runtime archives
+        id: rel-vk-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            intelxe-mtl/external/Vulkan-Headers
+            intelxe-mtl/external/nullmoth-nvidia-2.1.0.tar.gz
+            intelxe-mtl/external/intel-gpu-macos-driver-0.1.8-tahoe.zip
+          key: release-userspace-deps-vk-${{ env.VULKAN_HEADERS_TAG }}-ixe018-v1
+          restore-keys: |
+            release-userspace-deps-vk-${{ env.VULKAN_HEADERS_TAG }}-
+
+      - name: Fetch Vulkan-Headers if missing
+        run: |
+          set -euo pipefail
+          if [ ! -f intelxe-mtl/external/Vulkan-Headers/include/vulkan/vulkan_core.h ]; then
+            rm -rf intelxe-mtl/external/Vulkan-Headers
+            mkdir -p intelxe-mtl/external
+            git clone --depth 1 --branch "${VULKAN_HEADERS_TAG}" \
+              https://github.com/KhronosGroup/Vulkan-Headers.git \
+              intelxe-mtl/external/Vulkan-Headers
+          fi
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: intelxe-mtl/nullmoth/translator/wrapper
+
+      - name: Build release NVMTLDriver.bundle, nvmtl_interpose, Mesa ANV ICD, Vulkan provider & vtdec
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          VKH="$PWD/intelxe-mtl/external/Vulkan-Headers/include"
+          NM="$PWD/intelxe-mtl/nullmoth"
+          IXVER=$(cat intelxe-mtl/VERSION)
+          STAGE=/tmp/rel-stage-userspace
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS" \
+                   "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/Resources" \
+                   "$STAGE/GPUBundles/nvmtl" \
+                   "$STAGE/vulkan" "$STAGE/bin"
+
+          (
+            cd "$NM/translator"
+            RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$NM/translator=/src" \
+            MACOSX_DEPLOYMENT_TARGET=15.0 \
+            cargo build --release --target x86_64-apple-darwin --manifest-path wrapper/Cargo.toml
+          )
+          XL="$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+          cp "$NM/translator/wrapper/target/x86_64-apple-darwin/release/libnvmtl_translate.dylib" "$XL"
+          strip -S "$XL"
+          install_name_tool -id @rpath/libnvmtl_translate.dylib "$XL"
+          codesign -f -s - "$XL"
+
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O1 -DNVMTL_RELEASE=1 \
+            -Wno-protocol -Wno-incomplete-implementation -Werror=unguarded-availability-new \
+            -I"$VKH" \
+            -o "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" \
+            "$NM/plugin/NVMTLDevice.m" \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation
+
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror \
+            -o "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis" \
+            "$NM/plugin/air_dis.c"
+
+          PKG="intelxe-mtl/external/nullmoth-nvidia-2.1.0.tar.gz"
+          PKG_SHA="ee52792d8ae3fbeb0fca733627febb9580dc06a6ceeb3b444d8e96e6493e2831"
+          PKG_URL="https://github.com/nullmoth/nvidia-macos-driver/releases/download/v2.1.0/nullmoth-nvidia-2.1.0.tar.gz"
+          if [ ! -f "$PKG" ]; then
+            mkdir -p "$(dirname "$PKG")"
+            curl -fsSL -o "$PKG" "$PKG_URL"
+          fi
+          [ "$(shasum -a 256 "$PKG" | awk '{print $1}')" = "$PKG_SHA" ] || { echo "STOP: $PKG checksum mismatch" >&2; exit 1; }
+          TMP_AR=$(mktemp -d /tmp/rel-air.XXXXXX)
+          tar -xzf "$PKG" -C "$TMP_AR" \
+            pkgroot/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime \
+            pkgroot/Library/GPUBundles/NVMTLDriver.bundle/Contents/Resources/air-runtime
+          mv "$TMP_AR/pkgroot/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime" \
+             "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime"
+          mv "$TMP_AR/pkgroot/Library/GPUBundles/NVMTLDriver.bundle/Contents/Resources/air-runtime" \
+             "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/Resources/air-runtime"
+          rm -rf "$TMP_AR"
+
+          cat > "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleExecutable</key><string>NVMTLDriver</string>
+          	<key>CFBundleIdentifier</key><string>com.nullmoth.NVMTLDriver</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleName</key><string>NVMTLDriver</string>
+          	<key>CFBundlePackageType</key><string>BNDL</string>
+          	<key>CFBundleShortVersionString</key><string>${IXVER}</string>
+          	<key>CFBundleVersion</key><string>${IXVER}</string>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/Info.plist"
+          codesign -f -s - "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis"
+          codesign -f -s - "$STAGE/GPUBundles/NVMTLDriver.bundle"
+          cp intelxe-mtl/release/nvmtl-allow.txt "$STAGE/GPUBundles/nvmtl-allow.txt"
+
+          # Stage the pinned Mesa ANV ICD (libvulkan_intel.dylib + intel_icd.json) and companion VideoToolbox/FFmpeg
+          # libraries from upstream 0.1.8 Tahoe package (verified by SHA-256) so fresh installs satisfy xe-mtl.sh & Metal/Vulkan runtime.
+          IXE_ZIP="intelxe-mtl/external/intel-gpu-macos-driver-0.1.8-tahoe.zip"
+          IXE_SHA="0e7d2d85851ad48e8164227ba1e0054f683847ba606bbdfc869c117ccd5ddcf3"
+          IXE_URL="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/download/v0.1.8/intel-gpu-macos-driver-0.1.8-tahoe.zip"
+          if [ ! -f "$IXE_ZIP" ] || [ "$(shasum -a 256 "$IXE_ZIP" | awk '{print $1}')" != "$IXE_SHA" ]; then
+            mkdir -p "$(dirname "$IXE_ZIP")"
+            curl -fsSL -o "$IXE_ZIP" "$IXE_URL"
+          fi
+          [ "$(shasum -a 256 "$IXE_ZIP" | awk '{print $1}')" = "$IXE_SHA" ] || {
+            echo "STOP: $IXE_ZIP checksum mismatch" >&2
+            exit 1
+          }
+          TMP_IXE=$(mktemp -d /tmp/rel-ixe.XXXXXX)
+          ditto -x -k "$IXE_ZIP" "$TMP_IXE"
+          NVMTL_UP="$TMP_IXE/intel-gpu-macos-driver-0.1.8-tahoe/Library/GPUBundles/nvmtl"
+          [ -d "$NVMTL_UP" ] || NVMTL_UP=$(find "$TMP_IXE" -type d -path '*/Library/GPUBundles/nvmtl' | head -n 1)
+          [ -n "$NVMTL_UP" ] && [ -f "$NVMTL_UP/libvulkan_intel.dylib" ] && [ -f "$NVMTL_UP/intel_icd.json" ] || {
+            echo "STOP: Mesa ANV ICD missing in $IXE_ZIP" >&2
+            rm -rf "$TMP_IXE"
+            exit 1
+          }
+          install -m 0644 "$NVMTL_UP/intel_icd.json" "$STAGE/GPUBundles/nvmtl/intel_icd.json"
+          for dylib in \
+            libvulkan_intel.dylib \
+            libavcodec.63.dylib \
+            libavutil.61.dylib \
+            libintelxeav1dec.dylib \
+            libintelxevenc.dylib; do
+            if [ -f "$NVMTL_UP/$dylib" ]; then
+              install -m 0755 "$NVMTL_UP/$dylib" "$STAGE/GPUBundles/nvmtl/$dylib"
+              file "$STAGE/GPUBundles/nvmtl/$dylib" | grep -Fq "Mach-O 64-bit"
+              file "$STAGE/GPUBundles/nvmtl/$dylib" | grep -Fq "x86_64"
+              codesign --verify --deep --strict "$STAGE/GPUBundles/nvmtl/$dylib"
+            fi
+          done
+          rm -rf "$TMP_IXE"
+
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -dynamiclib -fobjc-arc -O2 -Wall \
+            -o "$STAGE/GPUBundles/nvmtl_interpose.dylib" \
+            intelxe-mtl/user/tests/plugin/nvmtl_interpose.m \
+            -framework Foundation -framework Metal -framework IOKit
+          codesign -f -s - "$STAGE/GPUBundles/nvmtl_interpose.dylib"
+
+          VK_HEADERS="$VKH" bash intelxe-mtl/vulkan/build.sh "$STAGE/vulkan"
+
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wno-deprecated-declarations -fobjc-arc \
+            -o "$STAGE/bin/vtdec" \
+            intelxe-mtl/videotoolbox/tests/vtdec.m \
+            -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal
+          codesign -f -s - "$STAGE/bin/vtdec"
+          COPYFILE_DISABLE=1 tar -czf /tmp/stage-userspace.tar.gz -C "$STAGE" .
+
+      - name: Upload userspace stage
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-stage-userspace
+          path: /tmp/stage-userspace.tar.gz
+          retention-days: 3
+
+  build-acpi:
+    name: Build Release ACPI SSDTs
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache acpica binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/iasl
+            ~/.local/bin/acpiexec
+          key: ${{ runner.os }}-${{ runner.arch }}-acpica-v1
+
+      - name: Compile and verify MateBook 14 2024 SSDTs
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          if [ ! -x "$HOME/.local/bin/iasl" ] || [ ! -x "$HOME/.local/bin/acpiexec" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install acpica
+            cp -f "$(brew --prefix acpica)/bin/iasl" "$HOME/.local/bin/iasl"
+            cp -f "$(brew --prefix acpica)/bin/acpiexec" "$HOME/.local/bin/acpiexec"
+            chmod +x "$HOME/.local/bin/iasl" "$HOME/.local/bin/acpiexec"
+          fi
+          export PATH="$HOME/.local/bin:$PATH"
+
+          rm -rf /tmp/rel-stage-acpi
+          python3 -B matebook14-native/board/flmh-2024/acpi/build_acpi.py /tmp/rel-stage-acpi
+          # Remove synthetic test DSDT namespace table before shipping board SSDTs.
+          rm -f /tmp/rel-stage-acpi/namespace.aml
+          ls -la /tmp/rel-stage-acpi/*.aml
+          COPYFILE_DISABLE=1 tar -czf /tmp/stage-acpi.tar.gz -C /tmp/rel-stage-acpi .
+
+      - name: Upload ACPI stage
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-stage-acpi
+          path: /tmp/stage-acpi.tar.gz
+          retention-days: 3
+
+  publish-release:
+    name: Package & Publish Drivers Bundle
+    needs:
+      - build-kexts
+      - build-userspace
+      - build-acpi
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download build stages
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/release-stages
+
+      - name: Assemble layered tarball & SHA256SUMS
+        id: pack
+        run: |
+          set -euo pipefail
+          RAW_REF="${{ inputs.tag_name || github.ref_name }}"
+          SAFE_REF=$(echo "$RAW_REF" | tr '/ ' '--')
+          BUNDLE_NAME="matebook14-drivers-core-${SAFE_REF}"
+          STAGE="/tmp/release-out/${BUNDLE_NAME}"
+          DIST="/tmp/release-dist"
+          rm -rf "/tmp/release-out" "$DIST"
+          mkdir -p "$STAGE/kexts" "$STAGE/acpi" "$DIST"
+
+          tar -xzf /tmp/release-stages/release-stage-kexts/stage-kexts.tar.gz -C "$STAGE/kexts"
+          tar -xzf /tmp/release-stages/release-stage-userspace/stage-userspace.tar.gz -C "$STAGE"
+          tar -xzf /tmp/release-stages/release-stage-acpi/stage-acpi.tar.gz -C "$STAGE/acpi"
+
+          cat > "$STAGE/MANIFEST.txt" <<EOF
+          bundle=${BUNDLE_NAME}
+          ref=${RAW_REF}
+          commit=${GITHUB_SHA}
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          (cd "$STAGE" && find . -type f ! -name SHA256SUMS.txt | sed 's#^\./##' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)
+
+          tar -czf "$DIST/${BUNDLE_NAME}.tar.gz" -C /tmp/release-out "${BUNDLE_NAME}"
+          (cd "$DIST" && sha256sum "${BUNDLE_NAME}.tar.gz" > SHA256SUMS)
+          cat "$DIST/SHA256SUMS"
+
+          echo "ref_name=${RAW_REF}" >> "$GITHUB_OUTPUT"
+          echo "tarball=${BUNDLE_NAME}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: matebook14-drivers-release
+          path: /tmp/release-dist
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.pack.outputs.ref_name }}"
+          TARBALL="/tmp/release-dist/${{ steps.pack.outputs.tarball }}"
+          SUMS="/tmp/release-dist/SHA256SUMS"
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.prerelease }}" = "true" ] || echo "$TAG" | grep -q '-'; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" "$SUMS" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "$TARBALL" "$SUMS" \
+              --repo "${{ github.repository }}" \
+              --title "MateBook 14 Drivers ${TAG}" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi

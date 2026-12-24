@@ -1,6 +1,7 @@
 """Read-only live checks. All generated artifacts stay in a private /tmp directory."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -11,11 +12,15 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-import probe_manifest as probes
-from smc_snapshot import fresh_snapshot, smc_domains
 
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import probe_manifest as probes
+from smc_snapshot import fresh_snapshot, smc_domains
+
 STATUS = ("PASS", "WARN", "UNVERIFIED", "FAIL")
 NAMES = ("急滚与 Animation Hitches", "内核增量", "Metal 与 UMA 本机基线",
          "进程加载与 Sandbox", "显示与背光", "调度与 SMC", "音频、触控与 EC", "漂移与睡眠")
@@ -195,11 +200,36 @@ def sysctl(key):
 
 def snapshot(root, name):
     raw = {"start_ns": time.monotonic_ns(), "errors": {}}
+    full_keys = [f"debug.{k}" for k in KEYS]
+    p = sp.run(["sysctl", "-i", *full_keys], text=True, capture_output=True, timeout=10, errors="replace")
+    parsed = {}
+    key_set = set(full_keys)
+    current = None
+    buf = []
+    for line in (p.stdout or "").splitlines():
+        matched = None
+        val_start = 0
+        for sep in (": ", ":", " = "):
+            idx = line.find(sep)
+            if idx > 0 and line[:idx] in key_set:
+                matched = line[:idx]
+                val_start = idx + len(sep)
+                break
+        if matched is not None:
+            if current is not None:
+                parsed[current] = "\n".join(buf).strip()
+            current = matched
+            buf = [line[val_start:]]
+        elif current is not None:
+            buf.append(line)
+    if current is not None:
+        parsed[current] = "\n".join(buf).strip()
     for key in KEYS:
-        try:
-            raw[key] = sysctl(key)
-        except (OSError, RuntimeError, sp.TimeoutExpired) as e:
-            raw["errors"][key] = str(e)
+        fk = f"debug.{key}"
+        if fk in parsed:
+            raw[key] = parsed[fk]
+        else:
+            raw["errors"][key] = f"missing sysctl {fk}"
     raw["end_ns"] = time.monotonic_ns()
     (root/name).write_text(json.dumps(raw, indent=2))
     return raw
@@ -220,12 +250,13 @@ def stop(proc):
         proc.wait()
 
 
-def burst(root, add):
+def burst(root, add, startup_bin=None):
     name = f"hacktion.gate.{os.getpid()}"
     trace = root/"animation.trace"
     recorder = None
+    exe = startup_bin or (root/PROBES[0])
     with (root/"record.log").open("w") as log, (root/"scroll.log").open("w") as err:
-        proc = sp.Popen([root/PROBES[0], name], cwd=root, stderr=err)
+        proc = sp.Popen([exe, name], cwd=root, stderr=err)
         try:
             if not wait_for(root/"ready", proc, 12):
                 raise RuntimeError("probe startup failed, see scroll.log")
@@ -289,31 +320,69 @@ def audit_log(ec=False):
     return verdict(not hits), hits
 
 
+def audit_logs_combined(window="10m"):
+    """Fetch both Sandbox GPU-bundle denials and AppleACPIEC timeouts in a single `log show` scan."""
+    predicate = (
+        'process == "kernel" AND ('
+        '(eventMessage CONTAINS[c] "AppleACPIEC" AND (eventMessage CONTAINS[c] "timeout" OR eventMessage CONTAINS[c] "timed out")) '
+        'OR (eventMessage CONTAINS[c] "deny" AND (eventMessage CONTAINS[c] "GPUBundles" OR eventMessage CONTAINS[c] "NVMTLDriver"))'
+        ')'
+    )
+    raw = run("/usr/bin/log", "show", "--last", window, "--style", "compact",
+              "--predicate", predicate, timeout=60)
+    if not raw.startswith("Timestamp"):
+        raise ValueError("missing log header")
+    lines = raw.splitlines()[1:]
+    sandbox_hits = [line for line in lines if re.search(r"Sandbox.*deny", line, re.I)]
+    ec_hits = [line for line in lines if re.search(r"AppleACPIEC", line, re.I)]
+    return (verdict(not sandbox_hits), sandbox_hits), (verdict(not ec_hits), ec_hits)
+
+
 def processes():
     output = run("ps", "-U", str(os.getuid()), "-o", "pid=,comm=")
     # Electron also launches generic "Helper" executables. Never persist argv.
     argv = run("ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args=")
     gpu = {line.split()[0] for line in argv.splitlines() if "--type=gpu-process" in line.split()}
-    found = {}
+    targets = []
     for line in output.splitlines():
         pid, path = line.split(None, 1)
         name = Path(path).name
         if pid not in gpu and not re.search(r"^(Finder|ControlCenter|Spotlight|VTDecoder.*|.*WebKit.GPU|"
                          r".*Helper \(GPU\)|Electron|Safari|Google Chrome|firefox|Microsoft Edge|Arc|Brave Browser)$", name):
             continue
-        try:
-            files = run("/usr/sbin/lsof", "-nP", "-p", pid, "-Fn", timeout=5)
-            libs = [lib for lib in ("NVMTLDriver", "libvulkan_intel.dylib")
-                    if "/"+lib+"\n" in files+"\n"]
+        targets.append((pid, name))
+    if not targets:
+        return "UNVERIFIED", {}
+
+    by_pid = {pid: set() for pid, _ in targets}
+    found = {}
+    try:
+        files = run("/usr/sbin/lsof", "-nP", "-p", ",".join(pid for pid, _ in targets), "-Fn", timeout=10)
+        cur_pid = None
+        for ln in files.splitlines():
+            if not ln:
+                continue
+            tag, val = ln[0], ln[1:]
+            if tag == "p":
+                cur_pid = val if val in by_pid else None
+            elif tag == "n" and cur_pid is not None:
+                for lib in ("NVMTLDriver", "libvulkan_intel.dylib"):
+                    if val.endswith("/" + lib):
+                        by_pid[cur_pid].add(lib)
+        for pid, name in targets:
+            libs = [lib for lib in ("NVMTLDriver", "libvulkan_intel.dylib") if lib in by_pid[pid]]
             found[name+" "+pid] = dict(status="PASS" if len(libs)==2 else "WARN", loaded=libs)
-        except (OSError, RuntimeError, sp.TimeoutExpired) as e:
+    except (OSError, RuntimeError, sp.TimeoutExpired) as e:
+        for pid, name in targets:
             found[name+" "+pid] = dict(status="UNVERIFIED", error=str(e))
     return worst(x["status"] for x in found.values()), found
 
 
 def display():
-    tree = run("ioreg", "-p", "IOService", "-w0")
-    acpi = run("ioreg", "-p", "IOACPIPlane", "-l", "-w0")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_tree = pool.submit(run, "ioreg", "-p", "IOService", "-w0")
+        f_acpi = pool.submit(run, "ioreg", "-p", "IOACPIPlane", "-l", "-w0")
+        tree, acpi = f_tree.result(), f_acpi.result()
     if "IORegistryEntry" not in tree or "IOACPI" not in acpi:
         raise ValueError("missing IORegistry planes")
     forbidden = sorted(set(re.findall(r"PNLF|APP0002|AppleIntelPanelA", tree+acpi)))
@@ -397,8 +466,9 @@ def drift():
     return state, raw.splitlines()
 
 
-def benchmark(root, name):
-    p = sp.run([root/name, "--quick", "--json"], capture_output=True, text=True, timeout=40)
+def benchmark(root, name, exe=None):
+    target = exe or (root/name)
+    p = sp.run([target, "--quick", "--json"], capture_output=True, text=True, timeout=40)
     if not p.stdout.strip():
         raise RuntimeError(f"{name} exit {p.returncode} {p.stderr[-500:]}")
     data = json.loads(p.stdout)
@@ -416,7 +486,32 @@ def benchmark(root, name):
     return verdict(ok and p.returncode==0), data
 
 
-def live():
+def _build_gate_probes(keys_and_names):
+    from hacktion_lib.probes import _cached_native_probe, default_probe_cache_dir
+    cache_dir = default_probe_cache_dir()
+
+    def _build_one(item):
+        key, name = item
+        src = TOOLS / probes.source_path(key)
+        rc, exe = _cached_native_probe(src, cache_dir, runner=run)
+        if rc != 0:
+            raise RuntimeError(f"probe build failed for {name} (rc={rc})")
+        return name, exe
+
+    built = {}
+    errors = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(len(keys_and_names), 5))) as pool:
+        futs = [(name, pool.submit(_build_one, (key, name))) for key, name in keys_and_names]
+        for name, fut in futs:
+            try:
+                _, exe = fut.result()
+                built[name] = exe
+            except Exception as e:
+                errors[name] = e
+    return built, errors
+
+
+def live(fast=False):
     root = Path(tempfile.mkdtemp(prefix=time.strftime("hacktion-gate-%Y%m%d-%H%M%S-"), dir="/tmp"))
     print(root, flush=True)
     dims = [dict(name=name, checks={}) for name in NAMES]
@@ -438,42 +533,105 @@ def live():
             brief["reason"] = data.get("intel_hybrid_cores", {}).get("reason")
         print(f"{i+1} {state:10} {name} {brief}", flush=True)
 
-    for key, name in zip(probes.GATE, PROBES):
+    probe_pairs = list(zip(probes.GATE, PROBES))
+    if fast:
+        # Skip building the GUI scroll_burst_120hz probe in --fast mode.
+        probe_pairs = [pair for pair in probe_pairs if pair[1] != PROBES[0]]
+
+    probe_bins, build_errors = _build_gate_probes(probe_pairs)
+    for name, err in build_errors.items():
+        add(0 if name==PROBES[0] else 2 if name in PROBES[1:3] else 6, name+" build",
+            lambda e=err: ("UNVERIFIED", str(e)))
+
+    def _platform_loaded():
         try:
-            run(*probes.compile_command(TOOLS / probes.source_path(key), root / name))
-        except Exception as e:
-            add(0 if name==PROBES[0] else 2 if name in PROBES[1:3] else 6, name+" build",
-                lambda: ("UNVERIFIED", str(e)))
-    try:
-        burst(root, add)
-    except Exception as e:
-        for i in (0,1):
-            add(i, "burst", lambda: ("UNVERIFIED", str(e)))
-    for name in PROBES[1:3]:
-        add(2, name, lambda: benchmark(root, name))
-    add(3, "loaded", processes)
-    add(3, "Sandbox 10m", audit_log)
-    add(4, "IORegistry", display)
-    add(4, "backlight", lambda: properties("intelxefb_backlight_stats", dict(published=1, aux_fail=0, valid=1)))
-    add(4, "Pipe A", pacing)
-    add(4, "Tile4", lambda: properties("intelxefb_tile4_stats", dict(dpt_enabled=1)))
-    def platform():
+            from hacktion_lib.status import _loaded_kexts_fast
+            fast_map = _loaded_kexts_fast()
+        except Exception:
+            fast_map = None
+        if fast_map is not None:
+            lines = []
+            if "FLMHPlatform" in fast_map:
+                ver, uid = fast_map["FLMHPlatform"]
+                lines.append(f"com.flmh.FLMHPlatform ({ver}) {uid}")
+            if "FLMHHybridPM" in fast_map:
+                ver, uid = fast_map["FLMHHybridPM"]
+                lines.append(f"com.flmh.FLMHHybridPM ({ver}) {uid}")
+            return verdict(
+                fast_map.get("FLMHPlatform", ("", ""))[0] == "1.0.0"
+                and "FLMHHybridPM" not in fast_map
+            ), lines
         raw = run("kmutil", "showloaded")
         lines = [s for s in raw.splitlines() if "com.flmh." in s]
         return verdict(bool(re.search(r"com\.flmh\.FLMHPlatform \(1\.0\.0\)", raw))
                        and "FLMHHybridPM" not in raw), lines
-    add(5, "FLMHPlatform", platform)
-    add(5, "SMC", smc)
-    def epp():
-        values = [sysctl("flmhpm."+key) for key in ("epp", "epp_bat", "route")]
-        return verdict(values==["48","128","1"]), values
-    add(5, "EPP AC/BAT + route", epp)
-    add(5, "scheduler", schedule)
-    add(6, "CoreAudio", lambda: benchmark(root, PROBES[3]))
-    add(6, "IOHIDDevice", hid)
-    add(6, "HID 2s", lambda: benchmark(root, PROBES[4]))
-    add(6, "AppleACPIEC 10m", lambda: audit_log(True))
-    add(7, "drift", drift)
+
+    # Overlap non-invasive telemetry with probe execution in a background pool.
+    # In --live mode, run the kernel log audit AFTER exercised workloads complete so errors
+    # emitted during burst/Metal/audio/HID probes are never missed.
+    log_window = "2m" if fast else "10m"
+    with ThreadPoolExecutor(max_workers=10) as bg:
+        fut_logs = bg.submit(audit_logs_combined, log_window) if fast else None
+        fut_plat = bg.submit(_platform_loaded)
+        fut_proc = bg.submit(processes)
+        fut_disp = bg.submit(display)
+        fut_hid_dev = bg.submit(hid)
+        fut_drift = bg.submit(drift)
+        fut_smc = bg.submit(smc)
+
+        if fast:
+            add(0, "burst", lambda: ("UNVERIFIED", "skipped in --fast mode; run --live for GUI scroll + xctrace"))
+            add(1, "T0→T1", lambda: ("UNVERIFIED", "skipped in --fast mode; run --live for T0→T1 burst delta"))
+            # Run short cached probes concurrently in --fast mode to stay within 2–3.5s.
+            fut_pixel = bg.submit(benchmark, root, PROBES[1], probe_bins.get(PROBES[1]))
+            fut_gpu = bg.submit(benchmark, root, PROBES[2], probe_bins.get(PROBES[2]))
+            fut_audio = bg.submit(benchmark, root, PROBES[3], probe_bins.get(PROBES[3]))
+            fut_hid_probe = bg.submit(benchmark, root, PROBES[4], probe_bins.get(PROBES[4]))
+            fut_sched = bg.submit(schedule)
+            add(2, PROBES[1], fut_pixel.result)
+            add(2, PROBES[2], fut_gpu.result)
+        else:
+            try:
+                burst(root, add, startup_bin=probe_bins.get(PROBES[0]))
+            except Exception as e:
+                for i in (0, 1):
+                    add(i, "burst", lambda err=e: ("UNVERIFIED", str(err)))
+            for name in PROBES[1:3]:
+                add(2, name, lambda n=name: benchmark(root, n, probe_bins.get(n)))
+            fut_sched = bg.submit(schedule)
+            fut_audio = bg.submit(benchmark, root, PROBES[3], probe_bins.get(PROBES[3]))
+            fut_hid_probe = bg.submit(benchmark, root, PROBES[4], probe_bins.get(PROBES[4]))
+            # Wait for remaining active probes before collecting the post-workload log audit.
+            for fut in (fut_sched, fut_audio, fut_hid_probe):
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+            fut_logs = bg.submit(audit_logs_combined, log_window)
+
+        add(3, "loaded", fut_proc.result)
+        def _sandbox_log():
+            return fut_logs.result()[0]
+        def _ec_log():
+            return fut_logs.result()[1]
+        add(3, "Sandbox 10m", _sandbox_log)
+        add(4, "IORegistry", fut_disp.result)
+        add(4, "backlight", lambda: properties("intelxefb_backlight_stats", dict(published=1, aux_fail=0, valid=1)))
+        add(4, "Pipe A", pacing)
+        add(4, "Tile4", lambda: properties("intelxefb_tile4_stats", dict(dpt_enabled=1)))
+        add(5, "FLMHPlatform", fut_plat.result)
+        add(5, "SMC", fut_smc.result)
+        def epp():
+            values = [sysctl("flmhpm."+key) for key in ("epp", "epp_bat", "route")]
+            return verdict(values==["48","128","1"]), values
+        add(5, "EPP AC/BAT + route", epp)
+        add(5, "scheduler", fut_sched.result)
+        add(6, "CoreAudio", fut_audio.result)
+        add(6, "IOHIDDevice", fut_hid_dev.result)
+        add(6, "HID 2s", fut_hid_probe.result)
+        add(6, "AppleACPIEC 10m", _ec_log)
+        add(7, "drift", fut_drift.result)
+
     for name in ("S0ix", "Apple Silicon"):
         add(7, name, lambda: ("UNVERIFIED", "未采集独立实机证据"))
     for i, dim in enumerate(dims, 1):
@@ -495,5 +653,9 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--offline", action="store_true")
     group.add_argument("--live", action="store_true")
+    group.add_argument("--fast", action="store_true",
+                       help="Fast non-invasive snapshot + cached short probes (skips GUI burst & xctrace)")
     args = parser.parse_args()
-    sys.exit(sp.call([sys.executable, "-B", TOOLS/"verify.py"]) if args.offline else live())
+    if args.offline:
+        sys.exit(sp.call([sys.executable, "-B", TOOLS/"verify.py"]))
+    sys.exit(live(fast=args.fast))

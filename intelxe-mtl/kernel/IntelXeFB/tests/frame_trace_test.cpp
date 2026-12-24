@@ -36,7 +36,7 @@ int main() {
 		done=true;
 	});
 	do {
-		if (!t.snapshot(s)) continue;
+		if (!t.snapshot(s)) { std::this_thread::yield(); continue; }
 		for (unsigned i=0;i<Capacity;++i) {
 			const auto &r=s.rows[i];
 			assert(r.hwStampUs==r.hwFrame*8333u && (r.seq-1)%Capacity==i);

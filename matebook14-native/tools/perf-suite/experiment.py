@@ -55,17 +55,20 @@ def settings(e):
 
 
 def probe(cmd, e):
-    deadline = time.monotonic() + e["timeout"]
     try:
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+            deadline = time.monotonic() + e["timeout"]
             raw = bytearray()
             try:
                 with selectors.DefaultSelector() as sel:
                     sel.register(proc.stdout, selectors.EVENT_READ)
                     while True:
                         left = deadline - time.monotonic()
-                        if left <= 0 or not sel.select(left):
+                        if left <= 0:
+                            if proc.poll() is None or not sel.select(0):
+                                return {"error": "timeout"}
+                        elif not sel.select(left):
                             return {"error": "timeout"}
                         chunk = os.read(proc.stdout.fileno(), 65536)
                         if not chunk:
@@ -73,14 +76,14 @@ def probe(cmd, e):
                         raw.extend(chunk)
                         if len(raw) > MAX_BYTES:
                             return {"error": "output_limit"}
-                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                code = proc.wait(timeout=max(0.05, deadline - time.monotonic()))
                 if code:
                     return {"error": "exit", "code": code}
             finally:
                 if proc.returncode is None:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
                         pass
     except subprocess.TimeoutExpired:
         return {"error": "timeout"}
