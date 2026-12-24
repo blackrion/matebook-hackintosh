@@ -1,6 +1,7 @@
 #include "../nmx_v3_admission.hpp"
 #include "../../../NVRMAGDC/nvrm-agdc-k5.h"
 #include "../../../../../kernel/IntelXeFB/IntelXeCtm.hpp"
+#include "../../../../../kernel/IntelXeFB/IntelXeHdr.hpp"
 #include <cassert>
 #include <cstdio>
 #include <thread>
@@ -41,6 +42,18 @@ static void transactionMatrix() {
     m.value[7] = 0x80000000; assert(xectm::convert(m, {}, r));
     m.value[0] = 0x7fc00000; assert(!xectm::convert(m, {}, r));
     m.value[0] = 0xff800000; assert(!xectm::convert(m, {}, r));
+    // CTM v2 promotion, offset validation, and DegammaRequest ABI alignment
+    const xectm::ExtendedRequest v2FromV1 = xectm::fromBaseRequest(r);
+    assert(xectm::validExtendedRequest(v2FromV1) && !xectm::hasOffsets(v2FromV1));
+    xectm::Matrix mOff = {{0x3f800000,0,0,0x3e800000, 0,0x3f800000,0,0xbf000000, 0,0,0x3f800000,0}};
+    xectm::ExtendedRequest ext = {};
+    assert(xectm::convertWithOffset(mOff, {}, ext) && xectm::validExtendedRequest(ext) && xectm::hasOffsets(ext));
+    xehdr::DegammaRequest dreq = {};
+    xehdr::DegammaLut dlut = {};
+    dreq.version = 1u; dreq.count = 2u; dreq.entries[0] = 0u; dreq.entries[1] = 0x3f800000u;
+    assert(xehdr::packDegammaTable(dreq, dlut) && dlut.enabled && dlut.entries[128] == xehdr::kDegammaOne);
+    dreq.count = 0u;
+    assert(xehdr::packDegammaTable(dreq, dlut) && !dlut.enabled);
 }
 static uint32_t readU32(const uint8_t *p, unsigned off) {
     return uint32_t(p[off]) | (uint32_t(p[off + 1]) << 8) | (uint32_t(p[off + 2]) << 16) | (uint32_t(p[off + 3]) << 24);

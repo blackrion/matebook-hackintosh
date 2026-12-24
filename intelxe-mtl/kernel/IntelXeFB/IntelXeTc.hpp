@@ -133,9 +133,43 @@ constexpr uint32_t tcPortBufCtl1(int tcPort) {
 }
 
 // PORT_BUF_CTL1 bits (intel_cx0_phy_regs.h)
-constexpr uint32_t kPortBufReversal     = 1u << 16; // XELPDP_PORT_REVERSAL
-constexpr uint32_t kPortBufIoSelectTbt  = 1u << 11; // XELPDP_PORT_BUF_IO_SELECT_TBT
-constexpr uint32_t kPortBufTcOwnership  = 1u << 6;  // XELPDP_TC_PHY_OWNERSHIP
+constexpr uint32_t kPortBufD2dLinkState  = 1u << 28; // XELPDP_PORT_BUF_D2D_LINK_STATE
+constexpr uint32_t kPortBufSocPhyReady   = 1u << 24; // XELPDP_PORT_BUF_SOC_PHY_READY
+constexpr uint32_t kPortBufReversal      = 1u << 16; // XELPDP_PORT_REVERSAL
+constexpr uint32_t kPortBufIoSelectTbt   = 1u << 11; // XELPDP_PORT_BUF_IO_SELECT_TBT
+constexpr uint32_t kPortBufPhyIdle       = 1u << 7;  // XELPDP_PORT_BUF_PHY_IDLE
+constexpr uint32_t kPortBufTcOwnership   = 1u << 6;  // XELPDP_TC_PHY_OWNERSHIP
+constexpr uint32_t kPortBufTcssPowerReq  = 1u << 5;  // XELPDP_TCSS_POWER_REQUEST
+constexpr uint32_t kPortBufTcssPowerState= 1u << 4;  // XELPDP_TCSS_POWER_STATE
+
+// South Display / PICA / DDI / Transcoder read-only diagnostic registers (intel_display_regs.h)
+constexpr uint32_t kSouthChicken1    = 0xC2000u; // SOUTH_CHICKEN1 (HPD inversion)
+constexpr uint32_t kSdeIsr           = 0xC4000u; // SDEISR (live legacy/DDI HPD status)
+constexpr uint32_t kShotplugCtlDdi   = 0xC4030u; // SHOTPLUG_CTL_DDI
+constexpr uint32_t kShotplugCtlTc    = 0xC4034u; // SHOTPLUG_CTL_TC
+constexpr uint32_t kPicaInterruptIsr = 0x16FE50u;// PICAINTERRUPT_ISR (MTL DP-Alt/TBT live HPD)
+
+constexpr uint32_t ddiBufCtlReg(int port) {
+	return isValidMtlPort(port) ? (0x64000u + (uint32_t)port * 0x100u) : 0u;
+}
+constexpr uint32_t transDdiFuncCtlReg(int pipe) {
+	return (pipe >= 0 && pipe <= 3) ? (0x60400u + (uint32_t)pipe * 0x1000u) : 0u;
+}
+constexpr uint32_t sdeDdiLiveBit(int port) {
+	return port == kPortA ? (1u << 16) : (port == kPortB ? (1u << 17) : 0u);
+}
+constexpr uint32_t sdeTcLiveBit(int tcPort) {
+	return (tcPort >= 0 && tcPort <= 3) ? (1u << (24u + (uint32_t)tcPort)) : 0u;
+}
+// XELPDP PICAINTERRUPT_ISR bits (intel_display_regs.h):
+//   XELPDP_DP_ALT_HOTPLUG(tc): bit 16 + tc (bits 19:16 for TC1..TC4)
+//   XELPDP_TBT_HOTPLUG(tc):    bit tc      (bits 3:0 for TC1..TC4)
+constexpr uint32_t picaDpAltLiveBit(int tcPort) {
+	return (tcPort >= 0 && tcPort <= 3) ? (1u << (16u + (uint32_t)tcPort)) : 0u;
+}
+constexpr uint32_t picaTbtLiveBit(int tcPort) {
+	return (tcPort >= 0 && tcPort <= 3) ? (1u << (uint32_t)tcPort) : 0u;
+}
 
 // DFLEXDPPMS / DFLEXDPCSSS bit positions (per modular FIA index 0..1)
 constexpr uint32_t dpPhyModeStatusCompletedBit(int fiaIdx) {
@@ -173,6 +207,28 @@ constexpr uint8_t decodeLiveStatus(uint32_t dflexDpsp, int fiaIdx, bool legacyHp
 	if (dflexDpsp & tcLiveStateTcBit(fiaIdx))  mask |= kLiveDpAlt;
 	if (dflexDpsp & tcLiveStateTbtBit(fiaIdx)) mask |= kLiveTbtAlt;
 	return mask;
+}
+
+// Display 14.00 (xelpdp_tc_phy_hpd_live_status): live HPD comes from PICAINTERRUPT_ISR
+// (DP-Alt bits 19:16, TBT-Alt bits 3:0) and SDEISR (Legacy TC bits 27:24), remaining
+// observable even while FIA is in TCCOLD (0xFFFFFFFF).
+constexpr uint8_t decodePicaLiveStatus(uint32_t picaIsr, uint32_t sdeIsr, int tcPort) {
+	if (tcPort < 0 || tcPort > 3) return kLiveNone;
+	uint8_t mask = kLiveNone;
+	if (picaIsr != kFiaInvalidRead) {
+		if (picaIsr & picaDpAltLiveBit(tcPort)) mask |= kLiveDpAlt;
+		if (picaIsr & picaTbtLiveBit(tcPort))   mask |= kLiveTbtAlt;
+	}
+	if (sdeIsr != kFiaInvalidRead && (sdeIsr & sdeTcLiveBit(tcPort)))
+		mask |= kLiveLegacy;
+	return mask;
+}
+
+// Combine Display 14.00 PICA/SDE live bits with FIA DFLEXDPSP live bits for read-only topology diagnosis.
+constexpr uint8_t decodeMtlLiveStatus(uint32_t picaIsr, uint32_t sdeIsr, uint32_t dflexDpsp, int tcPort, int fiaIdx) {
+	const uint8_t picaMask = decodePicaLiveStatus(picaIsr, sdeIsr, tcPort);
+	const uint8_t fiaMask = decodeLiveStatus(dflexDpsp, fiaIdx, (picaMask & kLiveLegacy) != 0);
+	return (uint8_t)(picaMask | fiaMask);
 }
 
 // VESA DP Alt Mode Pin Assignments in PORT_TX_DFLEXPA1 (4-bit field per fiaIdx)
@@ -236,6 +292,81 @@ constexpr LaneConfig laneConfigForMode(TcMode mode, PinAssignment pin, bool lane
 	default:
 		return { 0u, 0u, false, false };
 	}
+}
+
+constexpr const char *tcModeName(TcMode mode, bool fiaCold) {
+	if (fiaCold && mode == TcMode::kDisconnected) return "tccold";
+	switch (mode) {
+	case TcMode::kLegacy: return "legacy";
+	case TcMode::kDpAlt:  return "dp-alt";
+	case TcMode::kTbtAlt: return "tbt-alt";
+	default:              return "disconnected";
+	}
+}
+
+constexpr const char *pinAssignmentName(PinAssignment pin) {
+	switch (pin) {
+	case PinAssignment::kA: return "A";
+	case PinAssignment::kB: return "B";
+	case PinAssignment::kC: return "C";
+	case PinAssignment::kD: return "D";
+	case PinAssignment::kE: return "E";
+	case PinAssignment::kF: return "F";
+	default:                return "none";
+	}
+}
+
+// Read-only diagnostic summary for a single MTL TC port (TC1..TC4), used by debug.intelxefb_tc_diag.
+struct TcDiagPort {
+	int           tcPort      = -1;
+	int           fia         = -1;
+	int           fiaIdx      = -1;
+	bool          fiaCold     = false;
+	uint8_t       liveMask    = 0;
+	uint8_t       fiaLiveMask = 0;
+	uint8_t       picaLiveMask= 0;
+	TcMode        mode        = TcMode::kDisconnected;
+	PinAssignment pin         = PinAssignment::kNone;
+	LaneConfig    lanes       = {};
+	bool          reversal    = false;
+	bool          phyOwned    = false;
+	bool          tbtIo       = false;
+	bool          tcssPowered = false;
+	bool          phyReady    = false;
+	bool          notSafe     = false;
+	bool          ddiEnabled  = false;
+};
+
+inline TcDiagPort decodeTcDiagPort(int tcPort, uint32_t picaIsr, uint32_t sdeIsr,
+                                   uint32_t dflexDpsp, uint32_t dflexDppms,
+                                   uint32_t dflexDpcsss, uint32_t dflexPa1,
+                                   uint32_t portBufCtl1, uint32_t ddiBufCtl) {
+	TcDiagPort d = {};
+	if (tcPort < 0 || tcPort > 3) return d;
+	d.tcPort       = tcPort;
+	d.fia          = tcPort / 2;
+	d.fiaIdx       = tcPort % 2;
+	d.fiaCold      = (dflexDpsp == kFiaInvalidRead);
+	d.picaLiveMask = decodePicaLiveStatus(picaIsr, sdeIsr, tcPort);
+	d.fiaLiveMask  = decodeLiveStatus(dflexDpsp, d.fiaIdx, (d.picaLiveMask & kLiveLegacy) != 0);
+	d.liveMask     = (uint8_t)(d.picaLiveMask | d.fiaLiveMask);
+	// Mode priority: Legacy > DP-Alt > TBT-Alt (matches selectTargetMode)
+	if (d.liveMask & kLiveLegacy)      d.mode = TcMode::kLegacy;
+	else if (d.liveMask & kLiveDpAlt)  d.mode = TcMode::kDpAlt;
+	else if (d.liveMask & kLiveTbtAlt) d.mode = TcMode::kTbtAlt;
+	else                               d.mode = TcMode::kDisconnected;
+	d.pin          = decodePinAssignment(dflexPa1, d.fiaIdx);
+	const bool bufValid = (portBufCtl1 != kFiaInvalidRead);
+	d.reversal     = bufValid && ((portBufCtl1 & kPortBufReversal) != 0u);
+	d.phyOwned     = bufValid && ((portBufCtl1 & kPortBufTcOwnership) != 0u);
+	d.tbtIo        = bufValid && ((portBufCtl1 & kPortBufIoSelectTbt) != 0u);
+	d.tcssPowered  = bufValid && ((portBufCtl1 & kPortBufTcssPowerState) != 0u);
+	d.phyReady     = (dflexDppms != kFiaInvalidRead && (dflexDppms & dpPhyModeStatusCompletedBit(d.fiaIdx)) != 0u) ||
+	                 (bufValid && (portBufCtl1 & kPortBufSocPhyReady) != 0u);
+	d.notSafe      = (dflexDpcsss != kFiaInvalidRead) && ((dflexDpcsss & dpPhyModeStatusNotSafeBit(d.fiaIdx)) != 0u);
+	d.ddiEnabled   = (ddiBufCtl != kFiaInvalidRead) && ((ddiBufCtl & (1u << 31)) != 0u);
+	d.lanes        = laneConfigForMode(d.mode, d.pin, d.reversal);
+	return d;
 }
 
 // ---- Target mode priority & Safe Mode / Ownership state machine (intel_tc.c) ---------------------------------------

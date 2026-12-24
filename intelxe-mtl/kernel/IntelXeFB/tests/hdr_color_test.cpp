@@ -178,6 +178,51 @@ static void testDegammaLut() {
 	assert(!packDegammaFromF32(badNeg, 2, true, lut));
 	assert(!packDegammaFromF32(ramp, 1, false, lut));
 	assert(!packDegammaFromF32(nullptr, 5, false, lut));
+
+	// DegammaRequest ABI: valid pack, disable (count=0), and invalid header rejection
+	DegammaRequest req = {};
+	req.version = 1u;
+	req.flags = 0u;
+	req.count = 5u;
+	for (unsigned i = 0; i < 5u; ++i) req.entries[i] = ramp[i];
+	assert(packDegammaTable(req, lut) && lut.enabled && !lut.extendedRange && lut.entries[64] == 0x00800000u);
+	req.count = 0u;
+	assert(packDegammaTable(req, lut) && !lut.enabled);
+	req.version = 2u;
+	assert(!packDegammaTable(req, lut));
+	req.version = 1u; req.flags = 2u; req.count = 5u;
+	assert(!packDegammaTable(req, lut));
+	req.flags = 0u; req.reserved = 1u;
+	assert(!packDegammaTable(req, lut));
+
+	// 3-channel single-channel verification: equal RGB (+0.0 == -0.0) passes; divergent RGB fails closed
+	const uint32_t rEq[3] = { f32Bits(0.0f),  f32Bits(0.5f), f32Bits(1.0f) };
+	const uint32_t gEq[3] = { f32Bits(-0.0f), f32Bits(0.5f), f32Bits(1.0f) };
+	const uint32_t bEq[3] = { f32Bits(0.0f),  f32Bits(0.5f), f32Bits(1.0f) };
+	assert(packDegammaFromRgbF32(rEq, gEq, bEq, 3u, false, lut) && lut.enabled && lut.entries[64] == 0x00800000u);
+	const uint32_t bDiv[3] = { f32Bits(0.0f), f32Bits(0.6f), f32Bits(1.0f) };
+	assert(!packDegammaFromRgbF32(rEq, gEq, bDiv, 3u, false, lut));
+
+	// MMIO write sequence: PRE_CSC_GAMC_INDEX 0 -> auto-inc (1<<10) -> 131 data writes -> INDEX 0
+	struct MmioOp { uint32_t reg, val; };
+	std::vector<MmioOp> ops;
+	writeDegammaRegs(0, lut, [&](uint32_t reg, uint32_t val) { ops.push_back({reg, val}); });
+	assert(ops.size() == 2u + kDegammaTotalEntries + 1u);
+	assert(ops[0].reg == 0x4A484u && ops[0].val == 0u);
+	assert(ops[1].reg == 0x4A484u && ops[1].val == kPreCscGamcAutoInc);
+	for (uint32_t i = 0; i < kDegammaTotalEntries; ++i) {
+		assert(ops[2u + i].reg == 0x4A488u && ops[2u + i].val == lut.entries[i]);
+	}
+	assert(ops.back().reg == 0x4A484u && ops.back().val == 0u);
+
+	// GAMMA_MODE coexistence: POST_CSC_GAMMA_ENABLE (bit 30) and PRE_CSC_GAMMA_ENABLE (bit 31) never clobber each other
+	const uint32_t bootMode = 0x00000000u;
+	DegammaLut offLut = {};
+	assert(gammaModeCoexist(bootMode, false, false, lut) == bootMode);
+	assert(gammaModeCoexist(bootMode, true,  false, lut) == (kGammaModePostCscEnable | kGammaMode10Bit));
+	assert(gammaModeCoexist(bootMode, false, true,  lut) == kGammaModePreCscEnable);
+	assert(gammaModeCoexist(bootMode, true,  true,  lut) == (kGammaModePreCscEnable | kGammaModePostCscEnable | kGammaMode10Bit));
+	assert(gammaModeCoexist(bootMode, true,  true,  offLut) == (kGammaModePostCscEnable | kGammaMode10Bit));
 }
 
 static void testHdr10SdpGoldenVectors() {
@@ -227,6 +272,43 @@ static void testHdr10SdpGoldenVectors() {
 	assert(!packHdr10Sdp(badMeta, sdp));
 	badMeta = meta; badMeta.color.whitePoint.x = 50001u;
 	assert(!packHdr10Sdp(badMeta, sdp));
+
+	// Display 14.00 DRM DIP MMIO packing and Linux hsw_write_infoframe ordering
+	assert(videoDipCtlReg(0) == 0x60200u && videoDipDrmDataReg(0, 0) == 0x60440u && videoDipDrmDataReg(0, 7) == 0x6045Cu);
+	assert(kVideoDipEnableDrm == (1u << 28));
+	assert(packHdr10Sdp(meta, sdp));
+	DrmDipWords words = {};
+	packDrmDipWords(sdp, words);
+	assert(words.dw[0] == 0x4C1D8700u); // HB0=0x00, HB1=0x87, HB2=0x1D, HB3=0x4C
+	assert((words.dw[1] & 0xFFFFu) == 0x1A01u); // DB0=0x01, DB1=0x1A
+	assert(((words.dw[1] >> 16) & 0xFFu) == 0x02u); // EOTF=PQ ST 2084
+
+	struct DipOp { bool isWrite; uint32_t reg, val; };
+	std::vector<DipOp> log;
+	uint32_t dipCtl = (1u << 20); // unrelated VSC DIP enable bit must be preserved
+	auto rdDip = [&](uint32_t reg) -> uint32_t {
+		log.push_back({false, reg, dipCtl});
+		return reg == 0x60200u ? dipCtl : 0u;
+	};
+	auto wrDip = [&](uint32_t reg, uint32_t val) {
+		log.push_back({true, reg, val});
+		if (reg == 0x60200u) dipCtl = val;
+	};
+	assert(writeDrmDip(0, words, rdDip, wrDip));
+	// Expected sequence: rd CTL -> wr CTL(clear bit28) -> wr DATA[1..7] -> wr DATA[0] LAST -> wr CTL(set bit28) -> posting rd CTL
+	assert(log.size() == 12u);
+	assert(!log[0].isWrite && log[0].reg == 0x60200u);
+	assert(log[1].isWrite && log[1].reg == 0x60200u && log[1].val == (1u << 20));
+	for (uint32_t i = 1u; i < 8u; ++i) {
+		assert(log[1u + i].isWrite && log[1u + i].reg == 0x60440u + i * 4u && log[1u + i].val == words.dw[i]);
+	}
+	assert(log[9].isWrite && log[9].reg == 0x60440u && log[9].val == words.dw[0]); // header dword 0 LAST
+	assert(log[10].isWrite && log[10].reg == 0x60200u && log[10].val == ((1u << 20) | kVideoDipEnableDrm));
+	assert(!log[11].isWrite && log[11].reg == 0x60200u);
+
+	log.clear();
+	assert(disableDrmDip(0, rdDip, wrDip));
+	assert(dipCtl == (1u << 20)); // VSC bit preserved, DRM bit cleared
 }
 
 static void testAuxHdrStateMachine() {
@@ -295,6 +377,13 @@ static void testAuxHdrStateMachine() {
 	assert(!ctrl.setLuminanceNits(aux, 250u));
 	assert(ctrl.state == AuxHdrState::FallbackSdr);
 	assert((dpcd[0x344] & kIntelHdrCtrl_2084Decode) == 0u);
+	failAddr = 0u;
+
+	// Public sleep/fault rollbackToSdr(aux) unconditionally clears 2084 + SDP bits and preserves nits bit
+	assert(ctrl.enableHdr(aux, 300u, true) && ctrl.state == AuxHdrState::HdrActive && dpcd[0x344] == 0x91u);
+	ctrl.rollbackToSdr(aux);
+	assert(ctrl.state == AuxHdrState::FallbackSdr);
+	assert(dpcd[0x344] == kIntelHdrCtrl_NitsBright);
 }
 
 static void testCtmWithOffsetAndSpatial10() {
@@ -334,6 +423,16 @@ static void testCtmWithOffsetAndSpatial10() {
 	assert(ext.preoff[0] == 0u && ext.preoff[1] == 0u && ext.preoff[2] == 0u);
 	assert(!toBaseRequest(ext, base)); // nonzero offset cannot downgrade to v1
 	assert(mode(0x00000007u, ext) == 0x80000007u);
+	assert(validExtendedRequest(ext) && hasOffsets(ext));
+	ExtendedRequest badExt = ext;
+	badExt.postoff[0] = 0x2000u; // > 13-bit mask
+	assert(!validExtendedRequest(badExt));
+	Request v1Req = {1u, 1u, {0x78000000u, 0u, 0x7800u, 0u, 0u, 0x78000000u}};
+	ExtendedRequest promoted = fromBaseRequest(v1Req);
+	assert(validExtendedRequest(promoted) && !hasOffsets(promoted) && promoted.active == 1u);
+	ExtendedRequest deferred = {};
+	assert(!defer(deferred, ext, false, false));
+	assert(defer(deferred, ext, true, false) && deferred.postoff[0] == 0x0400u && deferred.postoff[1] == 0x1800u);
 
 	// Reject nonzero args, NaN/Inf, out-of-range offset, all-zero 3x3
 	assert(!convertWithOffset(withOff, {{1u}}, ext));

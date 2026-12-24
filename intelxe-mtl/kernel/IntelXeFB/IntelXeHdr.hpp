@@ -14,6 +14,9 @@ constexpr uint32_t kFourccRgba = 0x52474241u; // 'RGBA' XBGR8888 (4 B/px, RGBX)
 constexpr uint32_t kFourccL10r = 0x6c313072u; // 'l10r' XRGB2101010 full-range (4 B/px, BGRX)
 constexpr uint32_t kFourccW30r = 0x77333072u; // 'w30r' XR30 Apple extended-range [384..895] (4 B/px, BGRX)
 constexpr uint32_t kFourccRgha = 0x52476841u; // 'RGhA' RGBA16F FP16 (8 B/px, RGBX)
+constexpr uint32_t kFmtBgra    = kFourccBgra;
+constexpr uint32_t kFmtL10r    = kFourccL10r;
+constexpr uint32_t kFmtRgha    = kFourccRgha;
 
 // Display 14.00 PLANE_CTL format and channel-order bits (skl_universal_plane_regs.h)
 constexpr uint32_t kPlaneCtlFormatMask          = 0x1fu << 23;
@@ -348,6 +351,83 @@ inline uint32_t applyDegammaMode(uint32_t gammaMode, const DegammaLut &lut) {
 	return lut.enabled ? (gammaMode | kGammaModePreCscEnable) : (gammaMode & ~kGammaModePreCscEnable);
 }
 
+// Compute GAMMA_MODE with peaceful coexistence between POST_CSC_GAMMA_ENABLE (bit 30)
+// and PRE_CSC_GAMMA_ENABLE (bit 31). Neither enable bit may clobber the other.
+constexpr uint32_t kGammaModeMask = 3u;
+inline uint32_t gammaModeCoexist(uint32_t bootMode, bool postGammaOn, bool degammaAllowed, const DegammaLut &degamma) {
+	uint32_t gm = bootMode;
+	if (postGammaOn)
+		gm = (gm & ~(kGammaModePostCscEnable | kGammaModeMask)) | kGammaModePostCscEnable | kGammaMode10Bit;
+	if (degammaAllowed)
+		gm = applyDegammaMode(gm, degamma);
+	return gm;
+}
+
+// Platform function ABI for "IntelXeFBPipeDegamma" (zero FPU, pure IEEE-754 u32 bits).
+//   version == 1
+//   flags bit 0 (kDegammaFlagExtended): allow extended range [0.0, <8.0)
+//   count == 0: disable Pre-CSC degamma
+//   count in [2, kDegammaMaxRequestEntries]: single-channel (or verified equal-RGB) float32 entries
+constexpr uint32_t kDegammaMaxRequestEntries = 1024u;
+constexpr uint32_t kDegammaFlagExtended      = 1u << 0;
+
+struct DegammaRequest {
+	uint32_t version;
+	uint32_t flags;
+	uint32_t count;
+	uint32_t reserved;
+	uint32_t entries[kDegammaMaxRequestEntries];
+};
+static_assert(sizeof(DegammaRequest) == 16u + kDegammaMaxRequestEntries * 4u, "DegammaRequest ABI");
+
+inline bool packDegammaTable(const DegammaRequest &req, DegammaLut &out) {
+	if (req.version != 1u || (req.flags & ~kDegammaFlagExtended) != 0u || req.reserved != 0u) return false;
+	if (req.count == 0u) {
+		for (uint32_t i = 0; i < kDegammaTotalEntries; ++i) out.entries[i] = 0u;
+		out.enabled = false;
+		out.extendedRange = false;
+		return true;
+	}
+	if (req.count < 2u || req.count > kDegammaMaxRequestEntries) return false;
+	return packDegammaFromF32(req.entries, req.count, (req.flags & kDegammaFlagExtended) != 0u, out);
+}
+
+// Validate a 3-channel (R, G, B) float32 degamma table against Display 14's single-channel
+// PRE_CSC_GAMC hardware. Fails closed if any channel is invalid or diverges in U3.24 space.
+inline bool verifySingleChannelRgbF32(const uint32_t *rBits, const uint32_t *gBits, const uint32_t *bBits,
+                                      uint32_t count, bool extendedRange) {
+	if (!rBits || !gBits || !bBits || count < 2u || count > kDegammaMaxRequestEntries) return false;
+	const uint32_t maxSample = extendedRange ? kDegammaMax : kDegammaOne;
+	for (uint32_t i = 0; i < count; ++i) {
+		uint32_t ur = 0, ug = 0, ub = 0;
+		if (!f32ToU3_24(rBits[i], maxSample, ur) ||
+		    !f32ToU3_24(gBits[i], maxSample, ug) ||
+		    !f32ToU3_24(bBits[i], maxSample, ub)) return false;
+		if (ur != ug || ug != ub) return false;
+	}
+	return true;
+}
+
+inline bool packDegammaFromRgbF32(const uint32_t *rBits, const uint32_t *gBits, const uint32_t *bBits,
+                                  uint32_t count, bool extendedRange, DegammaLut &out) {
+	if (!verifySingleChannelRgbF32(rBits, gBits, bBits, count, extendedRange)) return false;
+	return packDegammaFromF32(rBits, count, extendedRange, out);
+}
+
+// Write Display 14.00 Pre-CSC degamma LUT (129 core + 2 extended = 131 U3.24 entries) via auto-increment.
+// Hardware quirk: write 0 to PRE_CSC_GAMC_INDEX before setting PRE_CSC_GAMC_AUTO_INCREMENT, and clear to 0 after.
+template<class Wr>
+inline void writeDegammaRegs(int pipe, const DegammaLut &lut, Wr wr) {
+	if (pipe < 0 || pipe > 3 || !lut.enabled) return;
+	const uint32_t idxReg = preCscGamcIndexReg(pipe);
+	const uint32_t datReg = preCscGamcDataReg(pipe);
+	wr(idxReg, 0u);
+	wr(idxReg, kPreCscGamcAutoInc);
+	for (uint32_t i = 0; i < kDegammaTotalEntries; ++i)
+		wr(datReg, lut.entries[i] & kDegammaMax);
+	wr(idxReg, 0u);
+}
+
 // ─── 3. DP 1.4 HDR10 Static Metadata SDP (CTA-861-G Type 0x87) ─────────────
 
 // DP 1.4a §2.2.5.7.5 + Linux intel_dp_setup_hdr_metadata_infoframe_sdp:
@@ -520,6 +600,66 @@ inline HdrMetadata makeSdrMetadata(const ColorPrimaries &primaries = kPrimariesD
 	};
 }
 
+// Display 14.00 (MTL / GLK+) Transcoder Video DIP DRM registers (Linux intel_display_regs.h):
+//   HSW_TVIDEO_DIP_CTL(trans)       = 0x60200 + trans * 0x1000
+//   GLK_TVIDEO_DIP_DRM_DATA(trans,i)= 0x60440 + trans * 0x1000 + i * 4 (8 dwords = 32 bytes = VIDEO_DIP_DATA_SIZE)
+//   VIDEO_DIP_ENABLE_DRM_GLK        = 1u << 28
+// Note: GLK/ICL/TGL/ADL/MTL hardware computes DIP ECC automatically when all 8 dwords (32 bytes) are written;
+// Linux hsw_write_infoframe writes payload dwords 1..7 first and header dword 0 LAST to trigger clock-domain crossing.
+constexpr uint32_t videoDipCtlReg(int trans)                { return 0x60200u + (uint32_t)trans * 0x1000u; }
+constexpr uint32_t videoDipDrmDataReg(int trans, uint32_t i){ return 0x60440u + (uint32_t)trans * 0x1000u + i * 4u; }
+constexpr uint32_t kVideoDipEnableDrm                       = 1u << 28;
+constexpr uint32_t kVideoDipDrmDwords                       = 8u;
+
+struct DrmDipWords {
+	uint32_t dw[kVideoDipDrmDwords];
+};
+
+inline uint32_t getLe32(const uint8_t *src) {
+	return (uint32_t)src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+// Pack 4-byte SDP header (HB0..HB3) + 28-byte CTA DRM InfoFrame (DB0..DB27) into 8 little-endian MMIO dwords.
+inline void packDrmDipWords(const DpSdpPacket &pkt, DrmDipWords &out) {
+	out.dw[0] = getLe32(pkt.header);
+	for (uint32_t i = 0; i < 7u; ++i)
+		out.dw[1u + i] = getLe32(&pkt.payload[i * 4u]);
+}
+
+// Program GLK_TVIDEO_DIP_DRM_DATA and enable VIDEO_DIP_ENABLE_DRM_GLK following Linux hsw_write_infoframe order:
+//   1. Clear VIDEO_DIP_ENABLE_DRM_GLK in VIDEO_DIP_CTL
+//   2. Write payload dwords 1..7 (full 32 bytes so HW computes ECC cleanly)
+//   3. Write header dword 0 LAST (triggers transcoder clock-domain double-buffer crossing)
+//   4. Set VIDEO_DIP_ENABLE_DRM_GLK + posting read
+template<class Rd, class Wr>
+inline bool writeDrmDip(int trans, const DrmDipWords &words, Rd rd, Wr wr) {
+	if (trans < 0 || trans > 3) return false;
+	const uint32_t ctlReg = videoDipCtlReg(trans);
+	const uint32_t cur = rd(ctlReg);
+	if (cur == 0xFFFFFFFFu) return false;
+	const uint32_t disabled = cur & ~kVideoDipEnableDrm;
+	wr(ctlReg, disabled);
+	for (uint32_t i = 1u; i < kVideoDipDrmDwords; ++i)
+		wr(videoDipDrmDataReg(trans, i), words.dw[i]);
+	wr(videoDipDrmDataReg(trans, 0u), words.dw[0]);
+	wr(ctlReg, disabled | kVideoDipEnableDrm);
+	(void)rd(ctlReg);
+	return true;
+}
+
+template<class Rd, class Wr>
+inline bool disableDrmDip(int trans, Rd rd, Wr wr) {
+	if (trans < 0 || trans > 3) return false;
+	const uint32_t ctlReg = videoDipCtlReg(trans);
+	const uint32_t cur = rd(ctlReg);
+	if (cur == 0xFFFFFFFFu) return false;
+	if (cur & kVideoDipEnableDrm) {
+		wr(ctlReg, cur & ~kVideoDipEnableDrm);
+		(void)rd(ctlReg);
+	}
+	return true;
+}
+
 // ─── 4. Intel eDP AUX HDR Control State Machine (DPCD 0x340..0x357) ────────
 
 constexpr uint32_t kDpcdIntelHdrCap0        = 0x340u; // 4 bytes: rev, cap1, cap2, cap3
@@ -661,6 +801,15 @@ struct AuxHdrController {
 		ctrlShadow = sdrCtrl;
 		state = AuxHdrState::Sdr;
 		return true;
+	}
+
+	// Emergency / sleep / fault rollback: unconditionally clear 2084 decode + SDP colorimetry on DPCD 0x344.
+	template<class Aux>
+	void rollbackToSdr(Aux aux) {
+		if (state == AuxHdrState::Unprobed) return;
+		uint8_t curCtrl = ctrlShadow;
+		(void)aux(kDpcdIntelHdrCtrl, &curCtrl, 1u, false);
+		rollbackToSdr(aux, curCtrl);
 	}
 
 private:

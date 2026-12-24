@@ -131,6 +131,30 @@ inline bool toBaseRequest(const ExtendedRequest &ext, Request &out) {
     return true;
 }
 
+inline ExtendedRequest fromBaseRequest(const Request &r) {
+    return {
+        2u,
+        r.active ? 1u : 0u,
+        {r.coeff[0], r.coeff[1], r.coeff[2], r.coeff[3], r.coeff[4], r.coeff[5]},
+        {0u, 0u, 0u},
+        {0u, 0u, 0u},
+    };
+}
+
+inline bool validExtendedRequest(const ExtendedRequest &r) {
+    if (r.version != 2u || r.active > 1u) return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (r.preoff[i] > 0x1fffu || r.postoff[i] > 0x1fffu) return false;
+    }
+    return true;
+}
+
+inline bool hasOffsets(const ExtendedRequest &r) {
+    for (unsigned i = 0; i < 3; ++i)
+        if (r.preoff[i] || r.postoff[i]) return true;
+    return false;
+}
+
 // Only an enabled RGB 8-bpc pipe with a matching MSA and no DSC. Preserve
 // all unrelated GOP bits, including any existing dither policy.
 inline uint32_t spatial(uint32_t misc, uint32_t ddi, uint32_t msa, uint32_t dss) {
