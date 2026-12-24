@@ -53,7 +53,7 @@ jobs:
 
       - name: Cache kernel SDKs
         id: codeql-sdks-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/external/MacKernelSDK
@@ -87,7 +87,7 @@ jobs:
             .devtools/ci-sdks/vsmc
 
       - name: Cache Intel Xe firmware blobs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/firmware/*.bin

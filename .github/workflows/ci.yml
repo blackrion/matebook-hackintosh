@@ -40,7 +40,7 @@ jobs:
           xcodebuild -version
 
       - name: Cache ACPI, OpenCore, Vulkan-Headers, firmware, probe & ASAN test caches
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.local/bin/ocvalidate
@@ -160,7 +160,7 @@ jobs:
           }
 
       - name: Cache kernel & graphics SDKs (MacKernelSDK, Lilu, VirtualSMC, Vulkan-Headers, firmware)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/external/MacKernelSDK
@@ -210,7 +210,7 @@ jobs:
           sh intelxe-mtl/firmware/fetch.sh
 
       - name: Cache LLVM CAS
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .devtools/cas
           key: ${{ runner.os }}-${{ runner.arch }}-llvm-cas-drivers-${{ github.sha }}
