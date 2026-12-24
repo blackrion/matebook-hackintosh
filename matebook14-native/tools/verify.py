@@ -87,11 +87,19 @@ def run_unittest_parallel():
         )
         return path.name, cp.returncode, cp.stdout, cp.stderr
 
-    workers = max(1, min(len(test_files), os.cpu_count() or 6))
+    # Run timing-sensitive 0.1s subprocess tests after heavy parallel modules to prevent 4-vCPU CI jitter.
+    serial_names = {"test_experiment.py"}
+    parallel_files = [p for p in test_files if p.name not in serial_names]
+    serial_files = [p for p in test_files if p.name in serial_names]
+
+    workers = max(1, min(len(parallel_files), os.cpu_count() or 6))
     failures = []
     total_tests = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(_run_module, test_files))
+        results = list(pool.map(_run_module, parallel_files))
+    for p in serial_files:
+        results.append(_run_module(p))
+    results.sort(key=lambda r: r[0])
     for name, rc, out, err in results:
         combined = ((out or "") + "\n" + (err or "")).strip()
         m = re.search(r"Ran (\d+) tests? in", combined)
@@ -193,9 +201,8 @@ def main():
             fut_trust = top_pool.submit(_trust_audit)
             fut_docs = top_pool.submit(check_docs)
 
-            # Wait for probes first so unit tests (e.g. test_system_cts) reuse the warm probe cache.
+            # Wait for probes and background builds first so unit tests run with warm cache and zero CPU contention.
             tool_map = fut_probes.result()
-            fut_tests = top_pool.submit(run_unittest_parallel)
 
             def _self_check(item):
                 key, flag = item
@@ -213,8 +220,10 @@ def main():
             for item in [("drag", "--headless-check"), ("hid", "--self-check"), ("audio", "--self-check")]:
                 _self_check(item)
 
-            for fut in (fut_acpi, fut_oc, fut_driver, fut_trust, fut_docs, fut_tests):
+            for fut in (fut_acpi, fut_oc, fut_driver, fut_trust, fut_docs):
                 fut.result()
+
+            run_unittest_parallel()
 
         if args.live:
             for key in ("memory", "pixel", "gpu", "audio"):
