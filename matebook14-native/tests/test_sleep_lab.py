@@ -15,7 +15,17 @@ OC = ROOT / "board/flmh-2024/opencore"
 sys.path[:0] = map(str, [LAB, OC, ROOT / "tools/perf-suite"])
 import build_s0ix as build
 import collect_evidence as collect
-from evidence import check
+from evidence import (
+    check,
+    check_matrix,
+    compare_matrices,
+    parse_ec_replay,
+    parse_ish_status,
+    parse_pme_status,
+    parse_sata_devslp_exit,
+    parse_sata_link_pm,
+    parse_tpm_crb,
+)
 from gen_efi_config import compose
 from night_shift_probe import delta
 import stage_s0ix_config as stage
@@ -199,6 +209,7 @@ class ProbeTests(unittest.TestCase):
             void IOLockLock(IOLock *p) { assert(!*p); *p = true; }
             void IOLockUnlock(IOLock *p) { assert(*p); *p = false; }
             constexpr unsigned kIOPCIConfigVendorID = 0, pciCount = 1;
+            uint32_t pciDumpMask = 7;
             struct IOPCIDevice {
                 unsigned reads = 0;
                 uint32_t configRead32(unsigned) { assert(locked && l12EpOn); ++reads; return 0; }
@@ -209,7 +220,7 @@ class ProbeTests(unittest.TestCase):
                 unsigned bus = 1, slot = 0, fn = 0, pmCap = 4, pcieCap = 8, l1ssCap = 12, ltrCap = 16;
                 unsigned pmcsr, lnkCap, lnkCtl, devCap2, devCtl2, l1ssCapReg, l1ssCtl1, l1ssCtl2, ltrMax;
                 unsigned pmSleep, lnkCtlSleep, l1ssCtl1Sleep, l1ssCtl2Sleep;
-                bool valid, sleepValid;
+                bool valid, sleepValid, sleepSkipped;
             } pci[] = {{&dev}};
         """ + capture.replace("S0ixStandby::", "") + "void pciSleep()" + sleep + """
             }
@@ -218,13 +229,18 @@ class ProbeTests(unittest.TestCase):
                 l12EpOn = true;
                 pciCapture(r);
                 assert(!locked && r.valid && dev.reads);
+                // Default pciDumpMask=7 (0.10.21+): bus != 0 is skipped without waking the PCIe link.
                 unsigned before = dev.reads;
                 pciSleep();
-                assert(!locked && r.sleepValid && dev.reads > before);
+                assert(!locked && !r.sleepValid && r.sleepSkipped && dev.reads == before);
+                // With bit 8 set (s0ixpcidumpmask=15), FLMH FlmhDumpGuard still protects 01:00.0.
+                pciDumpMask = 15;
+                pciSleep();
+                assert(!locked && r.sleepValid && !r.sleepSkipped && dev.reads > before);
                 l12EpOn = false;
                 dev.reads = 0;
                 pciSleep();
-                assert(!locked && !r.sleepValid && !dev.reads);
+                assert(!locked && !r.sleepValid && !r.sleepSkipped && !dev.reads);
                 pciCapture(r);
                 assert(!locked && !r.valid && !dev.reads);
             }
@@ -463,8 +479,12 @@ class ReviewRegression(unittest.TestCase):
         for name, identifier in stage.DEPENDENCIES.items():
             item = dict(BundlePath=name, Arch="x86_64", MinKernel="25.0.0", MaxKernel="25.99.99",
                         ExecutablePath="Contents/MacOS/driver", PlistPath="Contents/Info.plist")
-            meta = dict(CFBundleExecutable="driver", CFBundleIdentifier=identifier, CFBundleVersion="1.0.0")
+            ver = build.VERSION if name == stage.NAME.casefold() else "1.0.0"
+            meta = dict(CFBundleExecutable="driver", CFBundleIdentifier=identifier, CFBundleVersion=ver)
             stage.dependency(item, meta)
+            if name == stage.NAME.casefold():
+                with self.assertRaises(ValueError):
+                    stage.dependency(item, dict(meta, CFBundleVersion="0.10.0"))
             for bad in (dict(Arch="i386"), dict(MinKernel="25.1.0"), dict(MaxKernel="25.8.0"),
                         dict(MinKernel="26.0.0"), dict(MaxKernel="24.99.99"), dict(ExecutablePath=""),
                         dict(ExecutablePath="Contents/MacOS/other"), dict(MaxKernel="invalid")):
@@ -607,3 +627,190 @@ class ReviewRegression(unittest.TestCase):
             bytes[0] = 8;
             assert(!flmhUngated(false, bytes, 3));
         """)
+
+
+class Upgrade0113AndMatrixTests(unittest.TestCase):
+    def test_0113_lock_and_patch_invariants(self):
+        lock = json.loads((LAB.parent / "dependencies.lock.json").read_text())
+        self.assertEqual(lock["S0ix"]["revision"], "4b3e342585c18b82c15027a96f49255f0272a3fb")
+        self.assertEqual(lock["S0ix"]["version"], "0.11.3")
+        self.assertEqual(build.VERSION, "0.11.3")
+        self.assertIn("0.11.3", stage.KEXT["Comment"])
+        patch_text = build.PATCH.read_text()
+        self.assertEqual(hashlib.sha256(build.PATCH.read_bytes()).hexdigest(), build.PATCH_SHA)
+        for marker in (
+            "flmhBoardMatch", "flmhPmcMatch", "flmhPepdMatch", "FlmhDumpGuard",
+            "15b7:5017 SN740 D0 pre-notify", "s0ixl12noclkpm", "base == 0x04",
+            "pciDumpMask", "setupSata();", "sataSlumberSleep();", "sataSleep();",
+            "pmeWake();", "sataEarlyWake();", "publishSata();",
+        ):
+            self.assertIn(marker, patch_text)
+
+    def test_0113_diagnostic_parsers_and_checks(self):
+        pme_none = "none of 17 bus-0 functions had PME_Status set at wake"
+        self.assertEqual(parse_pme_status(pme_none), dict(scanned=17, count=0, sources=[]))
+        pme_hit = (
+            "00:14.0 8086:7e7d (PMCSR 0x8003 at wake, 0x0003 at sleep: D3, PME_En 1); "
+            "00:1f.3 8086:7e28 (PMCSR 0x8100 at wake, 0x8100 at sleep: D0, PME_En 1, already set at sleep)"
+        )
+        parsed_pme = parse_pme_status(pme_hit)
+        self.assertEqual(parsed_pme["count"], 2)
+        self.assertEqual(parsed_pme["sources"][0]["bdf"], "00:14.0")
+        self.assertFalse(parsed_pme["sources"][0]["already_set_at_sleep"])
+        self.assertTrue(parsed_pme["sources"][1]["already_set_at_sleep"])
+        self.assertIsNone(parse_pme_status("malformed PME line"))
+
+        self.assertEqual(parse_ec_replay("#2: 3 methods, 0 failed"),
+                         dict(sleep=2, methods=3, failed=0, drain_incomplete=False))
+        self.assertTrue(parse_ec_replay("#2: 1 methods, 0 failed, drain incomplete")["drain_incomplete"])
+        self.assertEqual(parse_ec_replay("#1: 3 methods, 1 failed")["failed"], 1)
+        self.assertIsNone(parse_ec_replay("bad ec replay"))
+
+        tpm_ok = ("-s0ixtpmidle at start: CRB 0xfed40040 (CRB); LOC_STATE 0x83 -> 0x81, "
+                  "CTRL_STS 0x0 -> 0x2; go idle done, locality relinquished")
+        self.assertTrue(parse_tpm_crb(tpm_ok)["ok"])
+        tpm_no_crb = ("TPM2 table: control area 0x0, start method 7 (CRB): "
+                      "no CRB to release (PTT off, or a discrete TPM)")
+        self.assertEqual(parse_tpm_crb(tpm_no_crb)["state"], "no_crb")
+        tpm_err = ("-s0ixtpmidle at start: CRB 0xfed40040 (CRB); LOC_STATE 0x83 -> 0x83, "
+                   "CTRL_STS 0x0 -> 0x1 (TPM error bit); go idle timed out, relinquish timed out")
+        self.assertFalse(parse_tpm_crb(tpm_err)["ok"])
+
+        self.assertEqual(parse_ish_status("00:13.0 8086:02fc: ready (-s0ixishpm, rid=0x1, FWSTS 0x00000001, PMCSR 0x0000)")["bdf"], "00:13.0")
+        self.assertEqual(parse_ish_status("00:12.0 8086:51fc: ISHTP suspend ack=1, FWSTS 0x00000001->0x00000002, PMCSR D0(0x0000)")["state"], "suspended")
+        self.assertEqual(parse_ish_status("no unbound Intel ISH function at 00:12.0 / 00:13.0")["state"], "absent")
+
+        sata_line = (
+            "00:17.0 8086:a0d3: CAP 0xc734ff00 (SALP yes), CAP2 0x0000003c (DevSleep yes, aggressive yes), PI 0x01; "
+            "port 0: sleep DevSleep (SSTS 0x833) halt DevSleep (SSTS 0x833) wake (before I/O) DevSleep (SSTS 0x833) awake active (SSTS 0x133), "
+            "PxCMD ALPE 1 ASP 1, PxSCTL IPM-disallowed 0x0, PxDEVSLP 0x13880003 (DSP 1, ADSE 1, DITO 625 ms x (DM 15 + 1) = 10000 ms idle, MDAT 10); "
+            "controller at wake (before I/O): D0 (PMCSR 0x0008), Command 0x0000 (memory decoding off), CAP 0xc734ff00, BAR5 0xfe020000 (decoding off: enabled for this read only, Command restored), GHC 0x80000002, port 0 SSTS 0x833 CMD 0x0c004017 DEVSLP 0x13880003"
+        )
+        parsed_sata = parse_sata_link_pm(sata_line)
+        self.assertEqual(parsed_sata["bdf"], "00:17.0")
+        self.assertEqual(parsed_sata["ports"][0]["halt_ipm"], "DevSleep")
+        self.assertEqual(parsed_sata["ports"][0]["effective_dito_ms"], 10000)
+        self.assertFalse(parsed_sata["wake_controller"]["bar5_reset"])
+
+        devslp_ok = "port 0: left DevSleep (SSTS 0x133) in 98400 us"
+        devslp_fail = "port 0: link not back after 500 ms, left to the driver (SSTS 0x833)"
+        self.assertTrue(parse_sata_devslp_exit(devslp_ok)[0]["ok"])
+        self.assertFalse(parse_sata_devslp_exit(devslp_fail)[0]["ok"])
+
+        good = automatic_sample()
+        good.update(
+            kext_version="0.11.3",
+            hibernation_resume=False,
+            pme_status_at_wake=pme_none,
+            pme_wake_sources=parse_pme_status(pme_none),
+            ec_replay_result="#1: 2 methods, 0 failed",
+            ec_replay=parse_ec_replay("#1: 2 methods, 0 failed"),
+            tpm_crb=tpm_ok,
+            tpm_status=parse_tpm_crb(tpm_ok),
+            sata=dict(link_pm=sata_line, parsed_link_pm=parsed_sata,
+                      devslp_exit=devslp_ok, parsed_devslp_exit=parse_sata_devslp_exit(devslp_ok)),
+        )
+        self.assertEqual(check(good), [])
+        self.assertIn("hibernation_resume", check(dict(good, hibernation_resume=True)))
+        self.assertIn("pme_status_at_wake", check(dict(good, pme_status_at_wake="bad")))
+        self.assertIn("pme_status_at_wake", check(dict(good, pme_wake_sources={"count": 9})))
+        self.assertIn("ec_replay_result", check(dict(good, ec_replay_result="#1: 1 methods, 1 failed",
+                                                     ec_replay=parse_ec_replay("#1: 1 methods, 1 failed"))))
+        self.assertIn("ec_replay_result", check(dict(good, ec_replay_result="#1: 1 methods, 0 failed, drain incomplete",
+                                                     ec_replay=parse_ec_replay("#1: 1 methods, 0 failed, drain incomplete"))))
+        self.assertIn("tpm_crb", check(dict(good, tpm_crb=tpm_err, tpm_status=parse_tpm_crb(tpm_err))))
+        self.assertIn("sata", check(dict(good, sata=dict(link_pm=sata_line, devslp_exit=devslp_fail))))
+
+        # Hibernation resume in collect.normalize must clear interval_valid.
+        window = dict(sleep_epoch=100, wake_epoch=340, seconds=240, sleep_count=1,
+                      darkwakes=0, clamshell_sleep=False, lid_open_wake=False, rtc_wake=True,
+                      wake_reason="Wake from Deep Idle due to RTC (Alarm)")
+        driver = {"Sleep count": 1, "Last DSM entry/exit": True, "Last residency us": 0,
+                  "Last cycle resumed from hibernation": True,
+                  "PME status at wake": pme_none, "EC replay result": "#1: 0 methods, 0 failed"}
+        norm = collect.normalize(driver, window, False, {"pci": "15b7:5017"}, version="0.11.3")
+        self.assertFalse(norm["interval_valid"])
+        self.assertTrue(norm["hibernation_resume"])
+        self.assertEqual(norm["kext_version"], "0.11.3")
+
+    def test_multi_round_rtc_matrix_and_compare(self):
+        log = "\n".join((
+            "2026-12-24 20:00:00 +0800 Sleep Entering Sleep state due to 'Software Sleep'",
+            "2026-12-24 20:04:00 +0800 Wake Wake from Deep Idle due to RTC (Alarm)",
+            "2026-12-24 20:06:00 +0800 Sleep Entering Sleep state due to 'Software Sleep'",
+            "2026-12-24 20:10:00 +0800 Wake Wake from Deep Idle due to RTC (Alarm)",
+        ))
+        windows = collect.intervals(log, 0)
+        self.assertEqual(len(windows), 2)
+        self.assertTrue(all(w["rtc_wake"] and not w["clamshell_sleep"] for w in windows))
+
+        def rtc_cycle(num, start, secs, slp_pct=98.0, pc10=99, pme="none of 17 bus-0 functions had PME_Status set at wake"):
+            tile_s = tile_sample(97)
+            tile_s["generation"] = num
+            tile_i = tile_sample(96)
+            tile_i["generation"] = num
+            w = dict(sleep_epoch=start, wake_epoch=start + secs, seconds=secs, sleep_count=num,
+                     darkwakes=0, clamshell_sleep=False, lid_open_wake=False, rtc_wake=True,
+                     wake_reason="Wake from Deep Idle due to RTC (Alarm)")
+            drv = {
+                "Sleep count": num, "Last DSM entry/exit": True,
+                "Last residency us": int(slp_pct * secs * 10000),
+                "Total residency us": int(slp_pct * secs * 10000 * num),
+                "Last cycle resumed from hibernation": False,
+                "Last wake source": "PM1 RTC_STS",
+                "PME status at wake": pme,
+                "EC replay result": f"#{num}: 1 methods, 0 failed",
+                "Last C-state percent": {"PC10": pc10},
+                "Last SOC-M S0i2.1 percent": 97, "Last IOE-P S0i2.1 percent": 96,
+                "Last SOC-M diagnostics": tile_s, "Last IOE-P diagnostics": tile_i,
+                "PCI-PM L1.2 last sleep": (
+                    f"#{num} D0 verified, CTL1/2 vs post-write: SleepAction unchanged, "
+                    "WakeAction unchanged, preRestore unchanged EP 00000001/00000002->00000001/00000002, "
+                    "restore: D0 restored"
+                ),
+            }
+            return collect.normalize(drv, w, False, {"pci": "15b7:5017"}, version="0.11.3")
+
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-s0ix-") as tmp:
+            path = Path(tmp) / "rtc-matrix.json"
+            collect.append_matrix(path, rtc_cycle(1, 1000, 240, 97.5, 98), label="run-a",
+                                  wake_mode="rtc", expected_cycles=2, min_duration_seconds=60,
+                                  boot_args="-s0ixlpssd3 -s0ixecfilter -s0ixtpmidle", forbid_new_pme=True)
+            matrix_a = collect.append_matrix(path, rtc_cycle(2, 1400, 240, 98.5, 99))
+            report = check_matrix(matrix_a, expected_version="0.11.3")
+            self.assertTrue(report["passed"], report)
+            self.assertEqual(report["summary"]["passed_cycles"], 2)
+            self.assertEqual(report["summary"]["avg_slp_s0_pct"], 98.0)
+            self.assertEqual(report["summary"]["total_darkwakes"], 0)
+
+            # Reject version mismatch, short sleep, duplicate cycle, overlap, unexpected new PME.
+            self.assertIn("kext_version", check_matrix(matrix_a, expected_version="0.10.0")["missing_or_failed"])
+            bad_short = deepcopy(matrix_a)
+            bad_short["cycles"][1] = rtc_cycle(2, 1400, 30)
+            self.assertIn("min_duration", check_matrix(bad_short)["cycle_issues"][0]["issues"])
+
+            bad_dup = deepcopy(matrix_a)
+            bad_dup["cycles"][1] = rtc_cycle(1, 1400, 240)
+            self.assertIn("cycle_order", check_matrix(bad_dup)["cycle_issues"][0]["issues"])
+
+            bad_overlap = deepcopy(matrix_a)
+            bad_overlap["cycles"][1] = rtc_cycle(2, 1100, 240)
+            self.assertIn("interval_overlap", check_matrix(bad_overlap)["cycle_issues"][0]["issues"])
+
+            bad_pme = deepcopy(matrix_a)
+            bad_pme["cycles"][1] = rtc_cycle(
+                2, 1400, 240,
+                pme="00:14.0 8086:7e7d (PMCSR 0x8003 at wake, 0x0003 at sleep: D3, PME_En 1)",
+            )
+            self.assertIn("unexpected_pme_wake", check_matrix(bad_pme)["cycle_issues"][0]["issues"])
+
+            # A/B comparison across boot-args.
+            matrix_b = deepcopy(matrix_a)
+            matrix_b["label"] = "run-b"
+            matrix_b["boot_args"] = "-s0ixlpssd3 -s0ixecfilter -s0ixtpmidle -s0ixl12 -s0ixl12noclkpm"
+            matrix_b["cycles"][0] = rtc_cycle(1, 1000, 240, 99.0, 99)
+            matrix_b["cycles"][1] = rtc_cycle(2, 1400, 240, 99.0, 100)
+            cmp = compare_matrices(matrix_a, matrix_b)
+            self.assertEqual(cmp["deltas"]["avg_slp_s0_pct"], 1.0)
+            self.assertEqual(cmp["boot_args_only_in_b"], ["-s0ixl12", "-s0ixl12noclkpm"])
+            self.assertEqual(cmp["boot_args_only_in_a"], [])

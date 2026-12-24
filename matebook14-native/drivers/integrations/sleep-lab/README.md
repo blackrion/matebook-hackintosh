@@ -21,7 +21,7 @@ python3 -B "$lab/stage_s0ix_config.py" /path/to/verified-config.plist --oc /tmp/
 
 - 按[板级约束](../../../docs/architecture.md)验证 OEM DSDT、APIC、设备路径和身份配置。ocvalidate 只核对结构。内置引导保持原样，事先确认移除实验 USB 可回退。
 - 核对 BIOS、NVMe 固件、RP10 00:06.0 → SN740 01:00.0 15b7:5017、L1SS 和 D0 基线。确认备份可恢复且无待写入。另核验当前 IntelXe 睡眠与唤醒能力，历史 XeGfx 结果不能代用。
-- 用[锁定版本](../dependencies.lock.json)与[板级补丁](s0ix-mtl-flmh.patch)核验外部 S0ixStandby.kext，须为 com.labrouss.S0ixStandby 0.10.0、x86_64 KEXTBUNDLE、含 _kmod_info。记录构建来源和 SHA-256，核对 s0ixl12noclkpm、s0ixtpmidle、SN740 D0 pre-notify 三个标记。仅凭版本不能识别 D0 变体。确认四张 AML 和 kext 实际可用，仓库不附二进制。
+- 用[锁定版本](../dependencies.lock.json)与[板级补丁](s0ix-mtl-flmh.patch)核验外部 S0ixStandby.kext，须为 com.labrouss.S0ixStandby 0.11.3（上游 `4b3e342`）、x86_64 KEXTBUNDLE、含 _kmod_info。记录构建来源和 SHA-256，核对 s0ixl12noclkpm、s0ixtpmidle、SN740 D0 pre-notify 以及 0.11.3 新增的 PME/SATA/EC 回放/休眠恢复标记。仅凭版本不能识别 D0 变体。确认四张 AML 和 kext 实际可用，仓库不附二进制。
 
 ## 单周期证据
 
@@ -30,7 +30,19 @@ python3 -B "$lab/stage_s0ix_config.py" /path/to/verified-config.plist --oc /tmp/
 ```sh
 python3 -B "$lab/collect_evidence.py" | python3 -B "$lab/evidence.py"
 python3 -B "$lab/evidence.py" /path/to/cycle.json
+# 多轮矩阵采集（只读追加，不触发睡眠）与离线校验/A-B 对照：
+python3 -B "$lab/collect_evidence.py" --append-matrix /tmp/s0ix-matrix.json \
+  --label "usb-0.11.3-rtc-3x240s" --wake-mode rtc --expected-cycles 3 --min-duration 60
+python3 -B "$lab/evidence.py" --matrix --expected-version 0.11.3 /tmp/s0ix-matrix.json
+python3 -B "$lab/evidence.py" --compare /tmp/run-a.json /tmp/run-b.json
 ```
+
+### 多轮睡眠验证矩阵（吸收上游 0.11.1+ `s0ix-sleeptest.sh` 思路）
+
+本仓工具保持严格只读，不调用 `pmset sleepnow`、不修改电源策略。独立 USB 实机验收时，机主可在授权后按以下两种模式采集多轮证据并交由 `evidence.py --matrix` 统一判定：
+
+- `clamshell` 模式（默认）：人工合盖进入睡眠、开盖唤醒，每轮结束后运行 `collect_evidence.py --append-matrix ... --wake-mode clamshell`，要求每轮 `clamshell_sleep=true`、`lid_open_wake=true`、`darkwakes=0`、SN740 D0 闭环及双 Tile 数学自洽。
+- `rtc` 模式（对标上游 `macos/s0ix-sleeptest.sh N SECONDS`）：由机主显式执行多轮固定时长 RTC 唤醒（建议每轮 ≥ 240 s、轮间静置 ≥ 90 s，避开 < 60 s 短睡失真），每轮醒后通过 `--append-matrix ... --wake-mode rtc --expected-cycles N --min-duration 60` 记录快照。矩阵门禁强制检查：周期序号严格递增、墙钟区间无重叠、单轮时长不低于阈值、零休眠恢复（`Last cycle resumed from hibernation` 为 false）、零 DarkWake、零 EC 回放失败/未排空、PME/TPM/SATA 字段格式与结果合法；传入 `--forbid-new-pme` 时还会拦截任何睡眠期间新触发的 Bus-0 PME 唤醒源。`--compare` 输出两轮矩阵的 `boot-args` 差异与各核心指标均值差值。
 
 1. 按同一启动、同一睡眠区间记录起止时间、固件及构建哈希。用区间驻留时间除以区间时长再乘 100，填写 PC10、SLP_S0、SOC-M 和 IOE-P 的 S0i2.1 百分比。计数器重置或无采样时留空或填 null。双 Tile 任一数据缺失时保持未验证，禁止套用历史值。
 2. 在完整的睡眠到开盖区间统计实际 DarkWake 事件数，去除同一事件的重复日志。要求零次，单次也需排查。记录 SS02 外接盘和 XHCI 唤醒原因，长测去掉无关外设。缺日志不能填零。
@@ -52,7 +64,8 @@ python3 -B "$lab/evidence.py" /path/to/cycle.json
 - SSRAM 要求 00:14.2 为 8086:7e7f，BAR0 已分配并开启内存解码，主头 ID 和 PWRM 对齐 LPIT，副头仅接受 7ecf。映射限定于本板保守地址区间 [0xfc000000, 4 GiB) 或 [256 GiB, 1 TiB)。地址不在范围、IOE-M 7ebf 或映射失败时保留 SOC-M 并报告 IOE unavailable。未实测 IOE 指针及睡眠驻留。
 - `pci_d_states` 给出七个 BDF 的配置空间设备 ID 与睡前 → 醒初 PMCSR。0000 代表未发现。身份、能力或读取异常记 unknown，不推断 D3cold。HDA 仅匹配 00:1f.3 8086:7e28，仍核对实时配置空间。
 
-- `sn740_ctl` 解析原始 last_sleep。skipped_ep_off 代表端点电源通知禁止访问，invalid_config 代表没有有效的 D0 对照。changed / unchanged 比较链路两端，EP 单列写后与恢复前的 CTL1/2 十六进制值。只保留同一轮唤醒后首次有效 D0 恢复前读数。通用 PCI dump 对 01:00.0 也在同一把锁下检查供电状态，断电时省略该行。两端点时刻相同无法证明睡眠全程未变，差异也不能单独归因于固件。
+- `sn740_ctl` 解析原始 last_sleep。skipped_ep_off 代表端点电源通知禁止访问，invalid_config 代表没有有效的 D0 对照。changed / unchanged 比较链路两端，EP 单列写后与恢复前的 CTL1/2 十六进制值。只保留同一轮唤醒后首次有效 D0 恢复前读数。通用 PCI dump 自 0.10.21 默认（`s0ixpcidumpmask=7`）仅在睡眠动作读取 Bus 0，避免唤醒 PCIe 链路；即使传入 `s0ixpcidumpmask=15`（bit 8），对 01:00.0 仍在同一把 `l12Lock` 锁下检查供电状态，断电时省略该行。两端点时刻相同无法证明睡眠全程未变，差异也不能单独归因于固件。
+- 0.11.3 新增只读唤醒与外设诊断：`pme_status_at_wake` / `pme_wake_sources` 解析 `PME status at wake`（定位共享 GPE 0x6d 的 Bus-0 实际 PME 源）；`ec_replay_result` / `ec_replay` 解析 0.10.11+ 非 EC 唤醒排空与 `_Qxx` 回放结果（存在失败或 `drain incomplete` 即拒绝签收）；`ish_pci_pm` / `ish_power_state` 兼容 0.10.23+ `00:12.0` 与 `00:13.0` 槽位；`tpm_crb` 兼容 0.10.5+ 无 CRB 提示及 CRB 释放状态；`sata` 采集 `SATA link PM`、`SATA Slumber`、`SATA D3`、`SATA DevSleep exit`（MateBook 14 为纯 NVMe，该项为 null）；`hibernation_resume` 映射 `Last cycle resumed from hibernation`，一旦为 true 即令 `interval_valid` 失效并拒绝签收。
 - 上游 kNewer 对 Meteor Lake 排除了 PC3，本实验不增加 MSR 读取。每个 Tile 的 sleep / wake 保留原始 latch_enable，latch_enable_readable 仅检查是否为非全一的 32 位数，零值也可读。latch_freshness 固定为 unverified，不能据此认定本轮已锁存。
 
 ## 夜览只读探针

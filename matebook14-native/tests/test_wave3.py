@@ -12,7 +12,7 @@ LAB = ROOT / "drivers/integrations/sleep-lab"
 sys.path[:0] = map(str, [OC, ROOT / "tools", LAB])
 from cpu_status import apic_map
 from gen_efi_config import compose, GUID
-from evidence import check, load_record
+from evidence import check, check_matrix, load_record
 
 
 class SleepLab(unittest.TestCase):
@@ -73,6 +73,58 @@ class SleepLab(unittest.TestCase):
                 res = subprocess.run([sys.executable, "-B", LAB / "evidence.py", dup],
                                      text=True, capture_output=True)
                 self.assertEqual(res.returncode, 2, prefix)
+
+    def test_matrix_cli_and_0113_fields(self):
+        good = json.loads((LAB / "example.json").read_text())
+        c1 = dict(
+            good,
+            cycle=1,
+            pme_status_at_wake="none of 17 bus-0 functions had PME_Status set at wake",
+            ec_replay_result="#1: 1 methods, 0 failed",
+            hibernation_resume=False,
+        )
+        c2 = dict(
+            c1,
+            cycle=2,
+            last_sleep=good["last_sleep"].replace("#1 ", "#2 "),
+            ec_replay_result="#2: 0 methods, 0 failed",
+        )
+        matrix = dict(
+            schema="flmh-s0ix-matrix-v1",
+            label="clamshell-2x",
+            kext_version="0.11.3",
+            boot_args="-s0ixlpssd3 -s0ixecfilter -s0ixtpmidle",
+            wake_mode="clamshell",
+            expected_cycles=2,
+            cycles=[c1, c2],
+        )
+        self.assertTrue(check_matrix(matrix, expected_version="0.11.3")["passed"])
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-s0ix-") as tmp:
+            mp = Path(tmp) / "matrix.json"
+            mp.write_text(json.dumps(matrix))
+            ok = subprocess.run(
+                [sys.executable, "-B", LAB / "evidence.py", "--matrix",
+                 "--expected-version", "0.11.3", mp],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            out = json.loads(ok.stdout)
+            self.assertTrue(out["passed"])
+            self.assertEqual(out["summary"]["passed_cycles"], 2)
+
+            bad_ver = subprocess.run(
+                [sys.executable, "-B", LAB / "evidence.py", "--matrix",
+                 "--expected-version", "0.10.0", mp],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(bad_ver.returncode, 1)
+
+            cmp = subprocess.run(
+                [sys.executable, "-B", LAB / "evidence.py", "--compare", mp, mp],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(cmp.returncode, 0, cmp.stderr)
+            self.assertEqual(json.loads(cmp.stdout)["deltas"]["avg_slp_s0_pct"], 0.0)
 
     def test_cpu_map(self):
         def tree(*ids):

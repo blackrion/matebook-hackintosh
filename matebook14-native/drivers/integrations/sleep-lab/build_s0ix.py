@@ -12,11 +12,14 @@ HERE = Path(__file__).resolve().parent
 OUT = Path("/tmp/s0ix-worktree-out")
 LOCK = json.loads((HERE.parent / "dependencies.lock.json").read_text())
 PATCH = HERE / "s0ix-mtl-flmh.patch"
-PATCH_SHA = "63c5fcf35272efb1394054adb601ea289241ea3ab85fbb2bebfdff21cb0040a2"
+PATCH_SHA = "44a8f3391aab40f81dc695b0c6db7bdb400d24e1e330040397622d793377252f"
+VERSION = "0.11.3"
 NAME = "S0ixStandby.kext"
 MARKERS = ("15b7:5017 SN740 D0 pre-notify", "s0ixl12noclkpm", "s0ixtpmidle",
            "D0 skipped: need MTL", "FLMH LPCB not verified",
-           "FLMH PEPD identity mismatch", "restore unconfirmed; new override blocked")
+           "FLMH PEPD identity mismatch", "restore unconfirmed; new override blocked",
+           "PME status at wake", "SATA link PM", "EC replay result",
+           "Last cycle resumed from hibernation")
 
 
 def output(*cmd, cwd=None):
@@ -53,7 +56,7 @@ def verify(bundle):
     output("plutil", "-lint", info)
     data = plistlib.loads(info.read_bytes())
     if (data["CFBundleIdentifier"], data["CFBundleVersion"], data["CFBundleExecutable"],
-        data["CFBundlePackageType"]) != ("com.labrouss.S0ixStandby", "0.10.0", "S0ixStandby", "KEXT"):
+        data["CFBundlePackageType"]) != ("com.labrouss.S0ixStandby", VERSION, "S0ixStandby", "KEXT"):
         raise ValueError("wrong bundle metadata")
     output("codesign", "--verify", "--deep", "--strict", bundle)
     raw = exe.read_bytes()
@@ -65,8 +68,8 @@ def verify(bundle):
     uuid = output("dwarfdump", "--uuid", exe).split()
     if not uuid or uuid[0] != "UUID:":
         raise ValueError("missing UUID")
-    return dict(uuid=uuid[1], sha256=hashlib.sha256(raw).hexdigest(), markers=MARKERS,
-                info_sha256=hashlib.sha256(info.read_bytes()).hexdigest())
+    return dict(uuid=uuid[1], version=VERSION, sha256=hashlib.sha256(raw).hexdigest(),
+                markers=MARKERS, info_sha256=hashlib.sha256(info.read_bytes()).hexdigest())
 
 
 def build(src, sdk):
@@ -77,7 +80,7 @@ def build(src, sdk):
         work = Path(tmp) / "work"
         rev = export(src, "S0ix", work)
         sdk_rev = export(sdk, "MacKernelSDK", Path(tmp) / "sdk")
-        if (work / "VERSION").read_text().strip() != "0.10.0":
+        if (work / "VERSION").read_text().strip() != VERSION:
             raise ValueError("unexpected version")
         subprocess.run(["git", "apply", "--whitespace=error", PATCH], cwd=work, check=True)
         subprocess.run(["make", "-j4", "DEBUG=", "SDK=../sdk", "GITREV=" + rev],

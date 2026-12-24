@@ -29,7 +29,8 @@
   },
   "S0ix": {
     "url": "https://github.com/labrouss/S0ixStandby",
-    "revision": "a6ce3edb41720cbc324f0c08cc4a2602e8d834e1"
+    "revision": "4b3e342585c18b82c15027a96f49255f0272a3fb",
+    "version": "0.11.3"
   },
   "AirportItlwm": {
     "url": "https://github.com/VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics",
