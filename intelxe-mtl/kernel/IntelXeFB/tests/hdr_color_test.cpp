@@ -309,6 +309,50 @@ static void testHdr10SdpGoldenVectors() {
 	log.clear();
 	assert(disableDrmDip(0, rdDip, wrDip));
 	assert(dipCtl == (1u << 20)); // VSC bit preserved, DRM bit cleared
+
+	// Display 11..14 DP/eDP SST HDR Metadata SDP uses GMP DIP slot (0x602E0..0x60300, 9 dwords = 36B, bit 4)
+	assert(videoDipGmpDataReg(0, 0) == 0x602E0u && videoDipGmpDataReg(0, 7) == 0x602FCu && videoDipGmpDataReg(0, 8) == 0x60300u);
+	assert(videoDipGmpDataReg(1, 0) == 0x612E0u && videoDipGmpDataReg(1, 8) == 0x61300u);
+	assert(kVideoDipEnableGmp == (1u << 4) && kVideoDipGmpDwords == 9u);
+
+	log.clear();
+	dipCtl = (1u << 20); // unrelated VSC DIP enable bit must be preserved
+	assert(writeDpHdrSdpDip(0, words, rdDip, wrDip));
+	// Expected sequence: rd CTL -> wr CTL(clear bit4) -> wr GMP[1..7] -> wr GMP[8]=0 -> wr GMP[0] LAST -> wr CTL(set bit4) -> posting rd CTL
+	assert(log.size() == 13u);
+	assert(!log[0].isWrite && log[0].reg == 0x60200u);
+	assert(log[1].isWrite && log[1].reg == 0x60200u && log[1].val == (1u << 20));
+	for (uint32_t i = 1u; i < 8u; ++i) {
+		assert(log[1u + i].isWrite && log[1u + i].reg == 0x602E0u + i * 4u && log[1u + i].val == words.dw[i]);
+	}
+	assert(log[9].isWrite && log[9].reg == 0x60300u && log[9].val == 0u);          // 9th dword zero pad (36B GMP slot)
+	assert(log[10].isWrite && log[10].reg == 0x602E0u && log[10].val == words.dw[0]); // header dword 0 LAST
+	assert(log[11].isWrite && log[11].reg == 0x60200u && log[11].val == ((1u << 20) | kVideoDipEnableGmp));
+	assert(!log[12].isWrite && log[12].reg == 0x60200u);
+	assert(dipCtl == ((1u << 20) | kVideoDipEnableGmp));
+
+	log.clear();
+	assert(disableDpHdrSdpDip(0, rdDip, wrDip));
+	assert(log.size() == 3u);
+	assert(!log[0].isWrite && log[0].reg == 0x60200u);
+	assert(log[1].isWrite && log[1].reg == 0x60200u && log[1].val == (1u << 20));
+	assert(!log[2].isWrite && log[2].reg == 0x60200u);
+	assert(dipCtl == (1u << 20)); // VSC bit preserved, GMP bit cleared
+
+	// Calling disableDpHdrSdpDip again when bit 4 is already clear performs only a read (no write)
+	log.clear();
+	assert(disableDpHdrSdpDip(0, rdDip, wrDip));
+	assert(log.size() == 1u && !log[0].isWrite && log[0].reg == 0x60200u);
+
+	// Invalid transcoder or 0xFFFFFFFF MMIO read fails closed with no writes
+	log.clear();
+	assert(!writeDpHdrSdpDip(-1, words, rdDip, wrDip));
+	assert(!writeDpHdrSdpDip(4, words, rdDip, wrDip));
+	assert(!disableDpHdrSdpDip(4, rdDip, wrDip));
+	auto rdDead = [&](uint32_t reg) -> uint32_t { log.push_back({false, reg, 0xFFFFFFFFu}); return 0xFFFFFFFFu; };
+	assert(!writeDpHdrSdpDip(0, words, rdDead, wrDip));
+	assert(!disableDpHdrSdpDip(0, rdDead, wrDip));
+	for (const auto &op : log) assert(!op.isWrite);
 }
 
 static void testAuxHdrStateMachine() {

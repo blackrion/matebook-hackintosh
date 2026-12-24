@@ -600,15 +600,20 @@ inline HdrMetadata makeSdrMetadata(const ColorPrimaries &primaries = kPrimariesD
 	};
 }
 
-// Display 14.00 (MTL / GLK+) Transcoder Video DIP DRM registers (Linux intel_display_regs.h):
+// Display 14.00 (MTL / GLK+) Transcoder Video DIP registers (Linux intel_display_regs.h):
 //   HSW_TVIDEO_DIP_CTL(trans)       = 0x60200 + trans * 0x1000
+//   HSW_TVIDEO_DIP_GMP_DATA(trans,i)= 0x602E0 + trans * 0x1000 + i * 4 (9 dwords = 36 bytes = VIDEO_DIP_GMP_DATA_SIZE)
 //   GLK_TVIDEO_DIP_DRM_DATA(trans,i)= 0x60440 + trans * 0x1000 + i * 4 (8 dwords = 32 bytes = VIDEO_DIP_DATA_SIZE)
-//   VIDEO_DIP_ENABLE_DRM_GLK        = 1u << 28
-// Note: GLK/ICL/TGL/ADL/MTL hardware computes DIP ECC automatically when all 8 dwords (32 bytes) are written;
-// Linux hsw_write_infoframe writes payload dwords 1..7 first and header dword 0 LAST to trigger clock-domain crossing.
+//   VIDEO_DIP_ENABLE_GMP_HSW        = 1u << 4   (Display 11..14 DP/eDP SST HDR Metadata SDP slot)
+//   VIDEO_DIP_ENABLE_DRM_GLK        = 1u << 28  (HDMI DRM InfoFrame DIP slot)
+// Note: GLK/ICL/TGL/ADL/MTL hardware computes DIP ECC automatically when all slot dwords are written;
+// Linux hsw_write_infoframe writes payload dwords first and header dword 0 LAST to trigger clock-domain crossing.
 constexpr uint32_t videoDipCtlReg(int trans)                { return 0x60200u + (uint32_t)trans * 0x1000u; }
+constexpr uint32_t videoDipGmpDataReg(int trans, uint32_t i){ return 0x602E0u + (uint32_t)trans * 0x1000u + i * 4u; }
 constexpr uint32_t videoDipDrmDataReg(int trans, uint32_t i){ return 0x60440u + (uint32_t)trans * 0x1000u + i * 4u; }
+constexpr uint32_t kVideoDipEnableGmp                       = 1u << 4;
 constexpr uint32_t kVideoDipEnableDrm                       = 1u << 28;
+constexpr uint32_t kVideoDipGmpDwords                       = 9u;
 constexpr uint32_t kVideoDipDrmDwords                       = 8u;
 
 struct DrmDipWords {
@@ -626,7 +631,8 @@ inline void packDrmDipWords(const DpSdpPacket &pkt, DrmDipWords &out) {
 		out.dw[1u + i] = getLe32(&pkt.payload[i * 4u]);
 }
 
-// Program GLK_TVIDEO_DIP_DRM_DATA and enable VIDEO_DIP_ENABLE_DRM_GLK following Linux hsw_write_infoframe order:
+// Program GLK_TVIDEO_DIP_DRM_DATA (HDMI DRM InfoFrame slot) and enable VIDEO_DIP_ENABLE_DRM_GLK following
+// Linux hsw_write_infoframe order:
 //   1. Clear VIDEO_DIP_ENABLE_DRM_GLK in VIDEO_DIP_CTL
 //   2. Write payload dwords 1..7 (full 32 bytes so HW computes ECC cleanly)
 //   3. Write header dword 0 LAST (triggers transcoder clock-domain double-buffer crossing)
@@ -655,6 +661,43 @@ inline bool disableDrmDip(int trans, Rd rd, Wr wr) {
 	if (cur == 0xFFFFFFFFu) return false;
 	if (cur & kVideoDipEnableDrm) {
 		wr(ctlReg, cur & ~kVideoDipEnableDrm);
+		(void)rd(ctlReg);
+	}
+	return true;
+}
+
+// Program Display 11..14 DP/eDP SST HDR Metadata SDP into the GMP DIP slot
+// (Linux intel_dp.c DP_SDP_GMP + Tahoe AppleIntelICLLPGraphicsFramebuffer::enableDRMDIPforDP):
+//   1. Clear VIDEO_DIP_ENABLE_GMP_HSW (bit 4) in VIDEO_DIP_CTL
+//   2. Write payload dwords 1..7 and trailing pad dword 8 = 0 (full 36 bytes = 9 dwords)
+//   3. Write header dword 0 (HB0..HB3) LAST (triggers transcoder clock-domain crossing)
+//   4. Set VIDEO_DIP_ENABLE_GMP_HSW (bit 4) + posting read
+template<class Rd, class Wr>
+inline bool writeDpHdrSdpDip(int trans, const DrmDipWords &words, Rd rd, Wr wr) {
+	if (trans < 0 || trans > 3) return false;
+	const uint32_t ctlReg = videoDipCtlReg(trans);
+	const uint32_t cur = rd(ctlReg);
+	if (cur == 0xFFFFFFFFu) return false;
+	const uint32_t disabled = cur & ~kVideoDipEnableGmp;
+	wr(ctlReg, disabled);
+	for (uint32_t i = 1u; i < kVideoDipDrmDwords; ++i)
+		wr(videoDipGmpDataReg(trans, i), words.dw[i]);
+	for (uint32_t i = kVideoDipDrmDwords; i < kVideoDipGmpDwords; ++i)
+		wr(videoDipGmpDataReg(trans, i), 0u);
+	wr(videoDipGmpDataReg(trans, 0u), words.dw[0]);
+	wr(ctlReg, disabled | kVideoDipEnableGmp);
+	(void)rd(ctlReg);
+	return true;
+}
+
+template<class Rd, class Wr>
+inline bool disableDpHdrSdpDip(int trans, Rd rd, Wr wr) {
+	if (trans < 0 || trans > 3) return false;
+	const uint32_t ctlReg = videoDipCtlReg(trans);
+	const uint32_t cur = rd(ctlReg);
+	if (cur == 0xFFFFFFFFu) return false;
+	if (cur & kVideoDipEnableGmp) {
+		wr(ctlReg, cur & ~kVideoDipEnableGmp);
 		(void)rd(ctlReg);
 	}
 	return true;

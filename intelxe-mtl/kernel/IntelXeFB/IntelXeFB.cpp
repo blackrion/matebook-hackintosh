@@ -1613,8 +1613,32 @@ private:
 		return xehdr::computeTile4Wm(lin, fModeW, pitch, 8u, fHT, (uint32_t)(fPclkCur / 1000),
 		    intelxeuma::planeBlocks(fUmaPlaneDdb ? fUmaPlaneDdb : fBootDdb), out);
 	}
-	bool hdrAuxTransfer(uint32_t addr, uint8_t *buf, uint32_t len, bool write) {
-		return fAux != 0 && !fStopping && !fSysSuspended && !fRestorePending && dpcd(addr, buf, len, write) == 0;
+	bool hdrAuxTransfer(uint32_t addr, uint8_t *buf, uint32_t len, bool write, bool allowStopping = false) {
+		if (!fUma || !fInternalPanel || !fAux || !fRegs || !buf || !len ||
+		    fSysSuspended || fRestorePending || (!allowStopping && fStopping)) return false;
+		const uint32_t ctl = rd(fAux);
+		if (ctl == ~0u) return false;
+		if (!(ctl & AUX_POWER_REQUEST)) { wr(fAux, ctl | AUX_POWER_REQUEST); IODelay(1200); }
+		const bool ok = dpcdAt(fAux, addr, buf, len, write) == 0;
+		if (!(ctl & AUX_POWER_REQUEST)) wr(fAux, rd(fAux) & ~AUX_POWER_REQUEST);
+		return ok;
+	}
+	void suspendHdrOutputLocked() {
+		if (!fUma || fPipe != 0) return;
+		if (fRegs && (fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)) {
+			auto rdFn = [this](uint32_t off) { return rd(off); };
+			auto wrFn = [this](uint32_t off, uint32_t val) { wr(off, val); };
+			(void)xehdr::disableDpHdrSdpDip(fPipe, rdFn, wrFn);
+		}
+		fHdrSdpOn = false;
+		if (fAux && !fStopping && !fSysSuspended && !fRestorePending &&
+		    (fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)) {
+			auto auxFn = [this](uint32_t a, uint8_t *b, uint32_t l, bool w) { return hdrAuxTransfer(a, b, l, w); };
+			fAuxHdr.rollbackToSdr(auxFn);
+		}
+		fHdrAuxOn = false;
+		fHdrActive = false;
+		// Preserve fHdrModeActive so blank(false) / resumeDisplay() restores HDR output.
 	}
 	void updateHdrOutputLocked(bool wantHdrMode, bool wantRgha) {
 		if (!fUma || !fInternalPanel || fPipe != 0 || !fRegs) return;
@@ -1632,7 +1656,7 @@ private:
 				if (xehdr::packHdr10Sdp(meta, pkt)) {
 					xehdr::DrmDipWords words = {};
 					xehdr::packDrmDipWords(pkt, words);
-					fHdrSdpOn = xehdr::writeDrmDip(fPipe, words, rdFn, wrFn);
+					fHdrSdpOn = xehdr::writeDpHdrSdpDip(fPipe, words, rdFn, wrFn);
 				}
 			}
 			if (wantHdrMode && !fHdrAuxOn && canMmio && fAux && fAuxHdr.supportsPq && fAuxHdr.supportsNits) {
@@ -1647,7 +1671,7 @@ private:
 			fHdrActive = true;
 		} else {
 			if (canMmio && fHdrSdpOn) {
-				(void)xehdr::disableDrmDip(fPipe, rdFn, wrFn);
+				(void)xehdr::disableDpHdrSdpDip(fPipe, rdFn, wrFn);
 				fHdrSdpOn = false;
 			}
 			if (canMmio && fAux && (fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)) {
@@ -1659,13 +1683,17 @@ private:
 		}
 	}
 	void checkHdrLocked() {
-		if (!fHdrOptIn) { fHdrReady = false; fHdrFailReason = "boot-disabled"; return; }
-		if (!fUma) { fHdrReady = false; fHdrFailReason = "not-uma"; return; }
-		if (!fInternalPanel) { fHdrReady = false; fHdrFailReason = "not-internal"; return; }
-		if (fPipe != 0) { fHdrReady = false; fHdrFailReason = "not-pipe0"; return; }
-		if (!fRegs || !fDispLock || !fFlipLock || !fSurfMap) { fHdrReady = false; fHdrFailReason = "not-ready"; return; }
+		auto fail = [this](const char *reason) {
+			if (fHdrReady) disableHdrLocked(reason);
+			else { fHdrReady = false; fHdrFailReason = reason; }
+		};
+		if (!fHdrOptIn) { fail("boot-disabled"); return; }
+		if (!fUma) { fail("not-uma"); return; }
+		if (!fInternalPanel) { fail("not-internal"); return; }
+		if (fPipe != 0) { fail("not-pipe0"); return; }
+		if (!fRegs || !fDispLock || !fFlipLock || !fSurfMap) { fail("not-ready"); return; }
 		if ((fColorSavedOk && (fCscModeSaved & kEnable)) || (!fColorSavedOk && (rd(PIPE_CSC_MODE(0)) & kEnable))) {
-			fHdrReady = false; fHdrFailReason = "csc-in-use"; return;
+			fail("csc-in-use"); return;
 		}
 		bool slots = false;
 		const uint64_t end = (uint64_t)fSurf + (uint64_t)fRowBytes * fHeight;
@@ -1674,17 +1702,17 @@ private:
 			if (!fSlot[i].quarantined && (!fSlot[i].used || (fSlot[i].tile4 && fSlot[i].dpt)) &&
 			    (base >= end || base + kSlotSpan <= fSurf)) { slots = true; break; }
 		}
-		if (!slots) { fHdrReady = false; fHdrFailReason = "no-slot"; return; }
-		if (!tileReady()) { fHdrReady = false; fHdrFailReason = "no-tile4"; return; }
+		if (!slots) { fail("no-slot"); return; }
+		if (!tileReady()) { fail("no-tile4"); return; }
 		const uint32_t dptPages8 = xehdr::dptPages(xehdr::dptTile4Entries(fWidth, fHeight, 8u));
 		const uint32_t chicken = rd(0x7026c + (uint32_t)fPipe * 4096);
 		if (!intelxeuma::usesDpt(fUma, true, fChicken) || !intelxeuma::usesDpt(fUma, true, chicken) ||
 		    !dptPages8 || dptPages8 > sizeof(fSlot[0].tablePa) / sizeof(fSlot[0].tablePa[0])) {
-			fHdrReady = false; fHdrFailReason = "dpt-limit"; return;
+			fail("dpt-limit"); return;
 		}
 		const uint32_t rghaPitch = (fWidth * 8u + 127u) & ~127u;
 		if (!computeTile4Wm8Locked(rghaPitch, fTileWm8)) {
-			fHdrReady = false; fHdrFailReason = "wm8-ddb"; return;
+			fail("wm8-ddb"); return;
 		}
 		if (fAux && fAuxHdr.state == xehdr::AuxHdrState::Unprobed) {
 			auto auxFn = [this](uint32_t a, uint8_t *b, uint32_t l, bool w) { return hdrAuxTransfer(a, b, l, w); };
@@ -1707,30 +1735,34 @@ private:
 		if (fRegs && fPipe == 0) {
 			auto rdFn = [this](uint32_t off) { return rd(off); };
 			auto wrFn = [this](uint32_t off, uint32_t val) { wr(off, val); };
-			(void)xehdr::disableDrmDip(fPipe, rdFn, wrFn);
+			(void)xehdr::disableDpHdrSdpDip(fPipe, rdFn, wrFn);
 		}
 		fHdrSdpOn = false;
-		if (fAux && !fStopping && !fSysSuspended && !fRestorePending &&
+		if (fAux && !fSysSuspended && !fRestorePending &&
 		    (fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)) {
-			auto auxFn = [this](uint32_t a, uint8_t *b, uint32_t l, bool w) { return hdrAuxTransfer(a, b, l, w); };
+			auto auxFn = [this](uint32_t a, uint8_t *b, uint32_t l, bool w) {
+				return hdrAuxTransfer(a, b, l, w, /*allowStopping=*/true);
+			};
 			fAuxHdr.rollbackToSdr(auxFn);
 		}
 		fHdrAuxOn = false;
 		fHdrActive = false;
 		fHdrModeActive = false;
 		fPlaneRgha = false;
-		if (fDegammaLut.enabled) {
-			fDegammaLut.enabled = false;
-			if (fRegs && fPipe == 0) {
-				wr(GAMMA_MODE(fPipe), xehdr::gammaModeCoexist(fGammaModeBoot, fGammaOn, false, fDegammaLut));
-				push(4);
-			}
+		const bool hadDegamma = fDegammaLut.enabled;
+		bzero(&fDegammaLut, sizeof fDegammaLut);
+		if (fRegs && fPipe == 0 && !fSysSuspended && !fRestorePending &&
+		    (hadDegamma || (rd(GAMMA_MODE(fPipe)) & xehdr::kGammaModePreCscEnable))) {
+			wr(GAMMA_MODE(fPipe), xehdr::gammaModeCoexist(fGammaModeBoot, fGammaOn, false, fDegammaLut));
+			push(4);
 		}
 		const bool wasReady = fHdrReady;
 		fHdrReady = false;
 		fHdrFailReason = reason ? reason : "disabled";
 		if (wasReady) {
 			setProperty("IntelXeFBHdrReady", kOSBooleanFalse);
+			setProperty("IntelXeFBWideColor", kOSBooleanFalse);
+			removeProperty("IntelXeFBPipeDegammaSize");
 			setProperty("IntelXeFBHdrFallback", fHdrFailReason);
 			FBLOG("hdr: disabled (%s)", fHdrFailReason);
 			if (fRangePublished) publishTimingRange(true);
@@ -1859,7 +1891,8 @@ private:
 		}
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
 		if (fUma && off && fPsrState.active) psrDisableLocked("blank");
-		if (fUma && off && (fHdrSdpOn || fHdrAuxOn)) updateHdrOutputLocked(false, false);
+		if (fUma && off && (fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive))
+			suspendHdrOutputLocked();
 		if (fUma) layoutRegisters(fLayoutTile4, fLayoutRgha);
 		wr(PLANE_CTL(fPipe), (off ? ctl & ~kEnable : ctl | kEnable) & (fUma ? ~(1u << 9) : ~0u));
 		wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
@@ -1870,6 +1903,8 @@ private:
 		cursorRefresh();   // hidden while asleep
 		if (!off && fHdrReady && fDegammaLut.enabled) loadDegammaLocked();
 		if (!off && fGammaOn) loadGammaLocked();   // the table must still be there after the display wakes
+		if (fUma && !off && fHdrReady && (fHdrModeActive || fPlaneRgha))
+			updateHdrOutputLocked(fHdrModeActive, fPlaneRgha);
 		if (fUma && !off) psrSyncLocked("unblank");
 		dispUnlock();
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
@@ -3254,7 +3289,7 @@ public:
 			}
 			dispLock();
 			IOReturn rc = kIOReturnSuccess;
-			if (fStopping || fPipe != 0) rc = kIOReturnNotReady;
+			if (fStopping || fPipe != 0 || !fHdrReady) rc = kIOReturnNotReady;
 			else if (fSysSuspended || fRestorePending) {
 				fDegammaLut = nextLut;
 				rc = kIOReturnSuccess;
@@ -6011,16 +6046,8 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 		dispLock();
 		if (fPmGuardCall) thread_call_cancel(fPmGuardCall);
 		if (fUma && fPsrState.active) psrDisableLocked("system-sleep");
-		if (fUma && (fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)) {
-			auto rdFn = [this](uint32_t off) { return rd(off); };
-			auto wrFn = [this](uint32_t off, uint32_t val) { wr(off, val); };
-			auto auxFn = [this](uint32_t a, uint8_t *b, uint32_t l, bool w) { return hdrAuxTransfer(a, b, l, w); };
-			if (fRegs && fPipe == 0) (void)xehdr::disableDrmDip(fPipe, rdFn, wrFn);
-			fHdrSdpOn = false;
-			if (fAux) fAuxHdr.rollbackToSdr(auxFn);
-			fHdrAuxOn = false;
-			fHdrActive = false;
-		}
+		if (fUma && (fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive))
+			suspendHdrOutputLocked();
 		if (fUma) fDmcState.loaded = false;
 		fSysSuspended = true;
 		if (fUma) {
@@ -6162,16 +6189,15 @@ void IntelXeFramebuffer::resumeDisplay(unsigned epoch)
 		fRestorePending = false;
 		fWakeReason = 0;
 	}
+	if (fUma && fHdrOptIn) checkHdrLocked();
 	pipeColorCommit();             // icl_color_commit_arm: bottom colour, CSC, GAMMA_MODE (and the LUT when it is on)
 	if (fCurReady) {
 		IOLockLock(fCurImgLock); cursorRender(); IOLockUnlock(fCurImgLock);   // VRAM outside the kernel's buffers is gone
 		fCurWm = false; fCurCtl = ~0u;
 	}
 	if (fUma && fTen) checkPackedLocked();
-	if (fUma && fHdrOptIn) {
-		checkHdrLocked();
-		if (fHdrReady && fHdrModeActive) updateHdrOutputLocked(true, false);
-	}
+	if (fUma && !fBlanked && fHdrReady && (fHdrModeActive || fPlaneRgha))
+		updateHdrOutputLocked(fHdrModeActive, fPlaneRgha);
 	if (fUma && fDmcOptIn) (void)dmcLoadLocked("resume");
 	const unsigned failures = fVrrFailures;
 	if (!applyVrrLocked("resume", /*syncPsr=*/false) || (fUma && fVrrModeWants && !fVrrOn)) {
@@ -6814,7 +6840,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fEdidRetryCall) { thread_call_cancel(fEdidRetryCall); while (!thread_call_free(fEdidRetryCall)) { thread_call_cancel(fEdidRetryCall); IOSleep(5); } fEdidRetryCall = nullptr; }
 	if (fEdidLock) { IOLockLock(fEdidLock); IOLockUnlock(fEdidLock); }   // a detection in flight (it holds the lock throughout) is done
 	if (fRegs && fShpdFilterBoot != ~0u) wr(SHPD_FILTER_CNT, fShpdFilterBoot);   // the firmware's debounce back
-	if (fRegs && fPipe >= 0) { dispLock(); if (fUma && fPsrState.active) psrDisableLocked("stop"); if (fUma && (fHdrReady || fHdrSdpOn || fHdrAuxOn)) disableHdrLocked("stop"); vrrDisableLocked("stop"); programPixelClock(fPclk); dispUnlock(); }   // fixed refresh at the firmware's clock
+	if (fRegs && fPipe >= 0) { dispLock(); if (fUma && fPsrState.active) psrDisableLocked("stop"); if (fUma && (fHdrReady || fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)) disableHdrLocked("stop"); vrrDisableLocked("stop"); programPixelClock(fPclk); dispUnlock(); }   // fixed refresh at the firmware's clock
 	// Same order as modeset. Park while ready, then revoke access before retiring storage.
 	dispLock();
 	if (fCurImgLock) IOLockLock(fCurImgLock);
