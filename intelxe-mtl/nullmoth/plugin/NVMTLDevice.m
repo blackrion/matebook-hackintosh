@@ -1230,13 +1230,92 @@ static NSString *nvmtl_device_marketing_name(void) {
         nvlog("device name: \"%s\" (%s; NVMTL over %s)", n.UTF8String, gNVMTLModel ? "the PCI device's model" : "from the Vulkan name", vkname ? vkname : "?"); });
     return n;
 }
+static NVMTLBuffer *nvmtl_inert_buffer(NSUInteger len, MTLResourceOptions opt) {
+    NVMTLBuffer *b = [NVMTLBuffer new];
+    b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
+    b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
+    b->_b.size = len;
+    if (b->_storage != MTLStorageModePrivate && len <= (64u << 20)) {
+        b->_hostPtr = calloc(1, len ? len : 1);
+        b->_hostLen = len;
+        b->_inertCpu = YES;
+    }
+    static _Atomic unsigned long long n;
+    const unsigned long long k = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) + 1;
+    if (!(k & (k - 1))) nvlog("vk: inert buffer #%llu (%lu B) returned after device loss in %s", k, (unsigned long)len, getprogname());
+    return b;
+}
+static NVMTLTexture *nvmtl_inert_texture(MTLTextureDescriptor *d, IOSurfaceRef surf, NSUInteger plane) {
+    if (!d || !d.width || !d.height || d.width > UINT32_MAX || d.height > UINT32_MAX) return nil;
+    if (surf && plane >= MAX((size_t)1, IOSurfaceGetPlaneCount(surf))) return nil;
+    NVMTLTexture *t = [NVMTLTexture new];
+    uint32_t vkf = 0, bpp = 4; int a8 = 0;
+    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+    if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) != 0 || !bpp) bpp = 4;
+    t->_i.w = (uint32_t)d.width;
+    t->_i.h = (uint32_t)d.height;
+    t->_i.mips = d.mipmapLevelCount ? (uint32_t)d.mipmapLevelCount : 1u;
+    t->_i.samples = d.sampleCount ? (uint32_t)d.sampleCount : 1u;
+    t->_i.mtl_type = (uint32_t)d.textureType;
+    t->_i.layers = nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)(d.arrayLength ?: 1), (uint32_t)(d.depth ?: 1));
+    t->_i.fmt = vkf;
+    t->_i.bpp = bpp;
+    t->_fmt = d.pixelFormat;
+    t->_usage = d.usage;
+    t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
+             | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
+    t->_fbo = [d respondsToSelector:@selector(framebufferOnly)] ? ((BOOL(*)(id,SEL))objc_msgSend)(d, @selector(framebufferOnly)) : NO;
+    if (surf) { t->_surf = surf; CFRetain(surf); t->_surfOwned = YES; t->_plane = plane; }
+    static _Atomic unsigned long long n;
+    const unsigned long long k = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) + 1;
+    if (!(k & (k - 1))) nvlog("vk: inert texture #%llu (%ux%u surf %u) returned after device loss in %s",
+                              k, t->_i.w, t->_i.h, surf ? (unsigned)IOSurfaceGetID(surf) : 0u, getprogname());
+    return t;
+}
+static NVMTLRenderPipelineState *nvmtl_inert_render_pipeline(MTLRenderPipelineDescriptor *d) {
+    NVMTLRenderPipelineState *ps = [NVMTLRenderPipelineState new];
+    ps->_descriptor = [d copy];
+    if (d.vertexFunction && [(id)d.vertexFunction isKindOfClass:[NVMTLFunction class]])
+        ps->_vname = ((NVMTLFunction *)d.vertexFunction)->_fname;
+    if (d.fragmentFunction && [(id)d.fragmentFunction isKindOfClass:[NVMTLFunction class]])
+        ps->_fname = ((NVMTLFunction *)d.fragmentFunction)->_fname;
+    static _Atomic unsigned long long n;
+    const unsigned long long k = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) + 1;
+    if (!(k & (k - 1))) nvlog("vk: inert render pipeline #%llu (%s / %s) returned after device loss in %s",
+                              k, ps->_vname.UTF8String ?: "?", ps->_fname.UTF8String ?: "?", getprogname());
+    return ps;
+}
+static NVMTLComputePipelineState *nvmtl_inert_compute_pipeline(id<MTLFunction> fn) {
+    NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
+    if (fn && [(id)fn isKindOfClass:[NVMTLFunction class]]) {
+        NVMTLFunction *f = (NVMTLFunction *)fn;
+        ps->_function = f;
+        ps->_attrT = nvmtl_air_max_tg(f);
+        ps->_staticTG = nvmtl_air_static_tg(f);
+    }
+    static _Atomic unsigned long long n;
+    const unsigned long long k = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) + 1;
+    if (!(k & (k - 1))) nvlog("vk: inert compute pipeline #%llu returned after device loss in %s", k, getprogname());
+    return ps;
+}
 - (id<MTLCommandQueue>)newCommandQueue { return [self newCommandQueueWithMaxCommandBufferCount:64]; }
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n {
-    if (nvmtl_vk_init()) { nvlog("newCommandQueue: Vulkan/NVK is down — no queue"); return nil; }
+    if (nvmtl_vk_init()) {
+        if (nvmtl_vk_lost_after_up()) {
+            NVMTLCommandQueue *q = [NVMTLCommandQueue new];
+            q->_capacityCount = n ? n : 64;
+            q->_dev = self;
+            return q;
+        }
+        nvlog("newCommandQueue: Vulkan/NVK is down — no queue"); return nil;
+    }
     NVMTLCommandQueue *q = [NVMTLCommandQueue new];
     q->_capacityCount = n ? n : 64;
     q->_dev = self;
-    if (nvmtl_vk_queue_create(&q->_q)) { nvlog("newCommandQueue: command pool FAILED"); return nil; }
+    if (nvmtl_vk_queue_create(&q->_q)) {
+        if (nvmtl_vk_lost_after_up()) return q;
+        nvlog("newCommandQueue: command pool FAILED"); return nil;
+    }
     nvlog("newCommandQueue -> %p (NVK command pool)", (__bridge void *)q); return q; }
 
 static void nvmtl_zero_new_buffer(NVMTLBuffer *b, NSUInteger len);
@@ -1261,7 +1340,7 @@ static int nvmtl_managed_sysmem(void)
     return on;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
-    if (nvmtl_vk_init()) return nil;
+    if (nvmtl_vk_init()) return nvmtl_vk_lost_after_up() ? nvmtl_inert_buffer(len, opt) : nil;
     if (nvmtl_alloc_blocked()) return nil;
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
@@ -1275,9 +1354,13 @@ static int nvmtl_managed_sysmem(void)
         if (!atomic_exchange(&said, 1)) nvlog("buffers: first Managed buffer (%lu bytes) placed in system memory by NVMTL_MANAGED_SYSMEM=1", (unsigned long)len);
     }
     if (nvmtl_vk_buffer_create(len, placement, &b->_b)) {
+        if (nvmtl_vk_lost_after_up()) return nvmtl_inert_buffer(len, opt);
         if (placement || integrated) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
         nvlog("newBufferWithLength:%lu private: VRAM refused - placing it in system memory", (unsigned long)len);
-        if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
+        if (nvmtl_vk_buffer_create(len, 1, &b->_b)) {
+            if (nvmtl_vk_lost_after_up()) return nvmtl_inert_buffer(len, opt);
+            nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil;
+        }
     }
     nvmtl_alloc_ok();
     if (managed && !integrated && !b->_b.map && nvmtl_vk_buffer_create(len, 1, &b->_shadow)) {
@@ -1489,7 +1572,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     return t;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
-    if (nvmtl_vk_init()) return nil;
+    if (nvmtl_vk_init()) return nvmtl_vk_lost_after_up() ? nvmtl_inert_texture(d, NULL, 0) : nil;
     // a placement sparse texture (Metal 4): tiles mapped later from a placement heap (NVMTLSparse.m); with
     // NVMTL_SPARSE_TEXTURES off it is a whole texture, as before
     if (@available(macOS 26.0, *)) { if (d.placementSparsePageSize && nvmtl_vk_sparse_tex()) return nvmtl_sparse_new_texture(nil, d); }
@@ -1527,7 +1610,10 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, nvmtl_cpu_storage(d.storageMode), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
     } else
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), nvmtl_cpu_storage(d.storageMode), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), nvmtl_cpu_storage(d.storageMode), &t->_i)) {
+        if (nvmtl_vk_lost_after_up()) return nvmtl_inert_texture(d, NULL, 0);
+        nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil;
+    }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage == 1;
@@ -1699,7 +1785,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                     retired = [NSMutableArray new];
                     [pool trim:0 lost:YES pressure:NO retired:retired];
                 }
-                return nil;
+                return nvmtl_vk_lost_after_up() ? nvmtl_inert_texture(d, surf, plane) : nil;
             }
             if (!pool && nvmtl_surface_pool_on()) {
                 pool = [[NVSurfPool alloc] initWithProcess:getprogname()];
@@ -1712,6 +1798,7 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                 objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
             id<MTLTexture> result = [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache pool:pool retired:retired];
             if (pool && nvmtl_vk_backend_lost()) [pool trim:0 lost:YES pressure:NO retired:retired];
+            if (!result && nvmtl_vk_lost_after_up()) return nvmtl_inert_texture(d, surf, plane);
             if (result && surf && !plane && nvmtl_vk_is_integrated() && nvmtl_vk_vendor() == 0x8086)
                 p10_import((NVMTLTexture *)result, d, surf, plane);
             return result;
@@ -2393,7 +2480,10 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     // descriptor it passed here, so every blit missed and built a new pipeline.
     d = [d copy];
     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) return nil;
-    if (nvmtl_vk_init()) return nvmtl_fail(err, @"pipeline: Vulkan is not up in this process");
+    if (nvmtl_vk_init()) {
+        if (nvmtl_vk_lost_after_up()) return nvmtl_inert_render_pipeline(d);
+        return nvmtl_fail(err, @"pipeline: Vulkan is not up in this process");
+    }
     id<MTLFunction> vfn = d.vertexFunction, ffn = d.fragmentFunction;
     if (!vfn) return nvmtl_fail(err, @"pipeline: descriptor is missing a vertex function");
     int noFrag = ffn == nil;
@@ -2522,6 +2612,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     } else
         prc = nvmtl_vk_pipeline_create_rt(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, NULL, &ps->_p);
     if (prc) {
+        if (nvmtl_vk_lost_after_up()) return nvmtl_inert_render_pipeline(d);
         nvlog("pipeline FAILED: %s / %s — see the vk: line above for the VkResult", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
         return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: vkCreateGraphicsPipelines FAILED (%@ / %@)", vf->_fname, ff->_fname]); }
     nvlog("newRenderPipelineStateWithDescriptor: -> %p (VkPipeline from %lu+%lu B of SPIR-V)",
@@ -2753,7 +2844,14 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     return s; }
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)sd {
-    if (nvmtl_vk_init()) return nil;
+    if (nvmtl_vk_init()) {
+        if (nvmtl_vk_lost_after_up()) {
+            NVMTLSamplerState *s = [NVMTLSamplerState new];
+            s->_label = [sd.label copy];
+            return s;
+        }
+        return nil;
+    }
     NVMTLSamplerState *s = [NVMTLSamplerState new];
     s->_label = [sd.label copy];
     if (!sd.normalizedCoordinates) {
@@ -2785,14 +2883,20 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         failed = nvmtl_vk_sampler_create_desc(&request, &s->_s);
     } else
         failed = nvmtl_vk_sampler_create(linear, repeat, &s->_s);
-    if (failed) { nvlog("newSamplerStateWithDescriptor: FAILED"); return nil; }
+    if (failed) {
+        if (nvmtl_vk_lost_after_up()) return s;
+        nvlog("newSamplerStateWithDescriptor: FAILED"); return nil;
+    }
     nvlog("newSamplerStateWithDescriptor: -> %p (%s, %s)", (__bridge void *)s,
           linear ? "linear" : "nearest", repeat ? "repeat" : "clamp");
     return s; }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
     if (err) *err = nil;
-    if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
+    if (nvmtl_vk_init()) {
+        if (nvmtl_vk_lost_after_up()) return nvmtl_inert_compute_pipeline(fn);
+        return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
+    }
     if (fn && ![(id)fn isKindOfClass:[NVMTLFunction class]])
         return nvmtl_fail(err, [NSString stringWithFormat:
             @"newComputePipelineState: REFUSED - this function is not ours: %s", object_getClassName(fn)]);
@@ -2820,6 +2924,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     ps->_function = f;
     ps->_attrT = nvmtl_air_max_tg(f); ps->_staticTG = nvmtl_air_static_tg(f);
     if ((t_nvmtl_icb_pipe ? nvmtl_vk_compute_pipeline_create_icb : nvmtl_vk_compute_pipeline_create)(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
+        if (nvmtl_vk_lost_after_up()) return nvmtl_inert_compute_pipeline(fn);
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
     strlcpy(ps->_p.ktname, f->_fname.UTF8String ?: "?", sizeof ps->_p.ktname);
     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
@@ -3253,6 +3358,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 #import "NVMTLTile.m"
 #import "NVMTLGL.m"
 #import "NVMTLGLVBlank.m"
+#import "NVMTLFreeWakeup.m"
 #import "NVMTLEmbedded.m"
 #import "NVMTLMetal4.m"
 #import "NVMTLVendorCompiler.m"
