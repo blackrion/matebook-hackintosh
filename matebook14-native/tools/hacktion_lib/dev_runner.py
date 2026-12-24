@@ -286,6 +286,7 @@ def _try_github_download(prebuilt_dir: Path, tag: str, repo: str | None) -> tupl
         downloaded = False
         method = "none"
 
+        install_items: list[Path] = []
         gh_bin = shutil.which("gh")
         if gh_bin:
             cmd = [gh_bin, "release", "download", tag, "--dir", str(tmp_dir), "--clobber"]
@@ -295,6 +296,13 @@ def _try_github_download(prebuilt_dir: Path, tag: str, repo: str | None) -> tupl
             if cp.returncode == 0:
                 downloaded = True
                 method = "gh"
+                install_items = sorted(tmp_dir.iterdir())
+            else:
+                for p in tmp_dir.iterdir():
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink(missing_ok=True)
 
         if not downloaded and repo:
             curl_bin = shutil.which("curl")
@@ -307,18 +315,21 @@ def _try_github_download(prebuilt_dir: Path, tag: str, repo: str | None) -> tupl
                     url = f"https://github.com/{repo}/releases/download/{tag}/{asset}"
                     dst = tmp_dir / asset
                     cp = subprocess.run(
-                        [curl_bin, "-fsSL", "--connect-timeout", "8", "--max-time", "45", "-o", str(dst), url],
+                        [curl_bin, "-fsSL", "--remove-on-error", "--connect-timeout", "8", "--max-time", "45", "-o", str(dst), url],
                         capture_output=True,
                         text=True,
                     )
                     if cp.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
                         downloaded = True
                         method = "curl"
+                        install_items.append(dst)
+                    else:
+                        dst.unlink(missing_ok=True)
 
         if not downloaded:
             return "unavailable_fallback_local", f"no remote release '{tag}' downloaded"
 
-        for item in sorted(tmp_dir.iterdir()):
+        for item in install_items:
             if item.name.endswith((".tar.gz", ".tgz", ".tar.xz", ".zip")):
                 _extract_archive_into(item, prebuilt_dir)
             elif item.is_file():

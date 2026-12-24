@@ -69,14 +69,14 @@
    - **在线轻量体检**：日常状态与快速门禁统一使用 `./hacktion status`（`<0.3s`）与 `./hacktion gate --fast`（`~3s`）。
    - **严禁本地空转**：日常编码迭代中严禁反复执行 50s+ 全量回归或无差别重建 AuxKC。
 2. **GitHub 公开仓 20 并发云端卸载（0 本机阻塞）**：
-   - 将所有重型验证卸载到 `.github/workflows/` 免费 20 并发 `macos-15` Runners 并行跑完（总墙钟目标 45~90s，且开启 `concurrency.cancel-in-progress: true` 新 push 秒杀旧跑）：
-     - `ci.yml`：`native-and-acpi`（ACPI `iasl`/`acpiexec`/`ocvalidate` + 12 探针 + Python 单测）、`host-tests-asan`（全量宿主 C/C++/ObjC 单测 + `ASAN+UBSan` + `test_xe_mtl.sh`）、`kext-full-matrix`（5 大 Kext 全量编译、架构/符号校验与 Artifact 归档）、`userspace-stack`（`NVMTLDriver.bundle` + `nvmtl_interpose.dylib` + Vulkan provider + `vtdec`）。
+   - 将所有重型验证卸载到 `.github/workflows/` 免费 `macos-15` Runners 高密度并行跑完（单次 PR 仅占 2 台 macOS VM 避开 GitHub 5 台并发配额排队，总墙钟目标 ~90s，且开启 `concurrency.cancel-in-progress: true` 新 push 秒杀旧跑）：
+     - `ci.yml`：`verify-and-host-asan`（ACPI `iasl`/`acpiexec`/`ocvalidate` + 12 探针 + Python 单测 + 全量 77 项宿主 C/C++/ObjC 单测 `ASAN+UBSan` + `test_xe_mtl.sh`）、`driver-full-matrix`（5 大 Kext 全量并行编译符号校验 + `NVMTLDriver.bundle` + `nvmtl_interpose.dylib` + Vulkan provider + `vtdec` 及双 Artifact 归档）。
      - `toolchain-artifacts.yml`：云端预编译 `x86_64` Release 版 `libnvmtl_translate.dylib` 及 `MacKernelSDK` / `Vulkan-Headers` 快照并推送到滚动 Release `toolchain-cache`；本机通过 `./hacktion bootstrap --from-github` 秒拉，无需本地维护 Rust 工具链。
      - `codeql.yml`：云端免费 C/C++ 内核静态安全审计（越界、空指针、未初始化内存），零本机开销。
      - `release.yml`：推送 `v*` tag 或手动触发，全量构建 Kext + Userspace + ACPI SSDT 并打包发布分层 Release 与 `SHA256SUMS`。
 3. **多 Worktree PR 并行 + 攒批单次物理重启（Batch Reboot Train）**：
    - 独立特性/修复走独立 `worktree` 分支提 PR，统一使用 T3 原生 `pull_request_*` + `watch_pull_request` + `ci_logs` 自动看护 CI（仓库显式指定 `blackrion/matebook-hackintosh`）。
-   - 多个内核 PR 在云端 4 路 CI + CodeQL 全绿后再一次性合并，**本机只执行 1 次 `/Library` 备份部署 + 1 次物理重启打包验收**（将“根因修复 + 故障现场只读 sysctl + 日志降噪 + 宿主黄金向量单测”打包在同一批，杜绝频繁重启）。
+   - 多个内核 PR 在云端双路全矩阵 CI + CodeQL 全绿后再一次性合并，**本机只执行 1 次 `/Library` 备份部署 + 1 次物理重启打包验收**（将“根因修复 + 故障现场只读 sysctl + 日志降噪 + 宿主黄金向量单测”打包在同一批，杜绝频繁重启）。
 
 ### 3.3 分级闸门与持续攻坚护栏（杜绝套娃复审）
 

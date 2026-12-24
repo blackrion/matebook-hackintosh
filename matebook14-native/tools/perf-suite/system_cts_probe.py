@@ -29,11 +29,19 @@ _BAND_MAP = {1: "2GHz", 2: "5GHz", 3: "6GHz"}
 _WIDTH_MAP = {1: "20MHz", 2: "40MHz", 3: "80MHz", 4: "160MHz"}
 _COREWLAN_JS = (
     'ObjC.import("CoreWLAN");'
+    'var bt_present = false, bt_power = null;'
+    'try {'
+    '  ObjC.import("IOBluetooth");'
+    '  var c = $.IOBluetoothHostController.defaultController;'
+    '  if (c && !c.isNil()) { bt_present = true; bt_power = Number(c.powerState); }'
+    '} catch (e) {}'
     'var i = $.CWWiFiClient.sharedWiFiClient.interface;'
-    'if (!i || i.isNil()) { JSON.stringify({present:false}); } else {'
+    'if (!i || i.isNil()) { JSON.stringify({present:false, bt_present:bt_present, bt_power:bt_power}); } else {'
     'var ch = i.wlanChannel;'
     'JSON.stringify({'
     'present:true,'
+    'bt_present:bt_present,'
+    'bt_power:bt_power,'
     'name: ObjC.unwrap(i.interfaceName),'
     'power: !!i.powerOn,'
     'rssi: Number(i.rssiValue),'
@@ -262,10 +270,9 @@ def hid(tree=None):
             for name in ("keyboard", "trackpad")}
 
 
-def _bluetooth(tree=None):
-    if tree:
-        if re.search(r"Bluetooth USB Host Controller|IOBluetoothHostController|IntelBluetoothFirmware", tree):
-            return enumeration(["attrib_on"])
+def _bluetooth(cw=None):
+    if isinstance(cw, dict) and cw.get("bt_present") and cw.get("bt_power") in (0, 1):
+        return enumeration(["attrib_on" if cw["bt_power"] == 1 else "attrib_off"])
     return enumeration([
         b["controller_properties"]["controller_state"] for b in profile("Bluetooth")
         if b.get("controller_properties", {}).get("controller_state")
@@ -323,7 +330,7 @@ def system_cts(quick, *, include_compute=True):
         cw = cw_res if isinstance(cw_res, dict) and "evidence_mode" not in cw_res else None
         cw_err = cw_res if isinstance(cw_res, dict) and "evidence_mode" in cw_res else None
 
-        fut_bt = pool.submit(lambda: collect(lambda: _bluetooth(tree)))
+        fut_bt = pool.submit(lambda: collect(lambda: _bluetooth(cw)))
         fut_cam = pool.submit(lambda: collect(lambda: _camera(tree)))
         fut_tb = pool.submit(lambda: collect(lambda: _thunderbolt(tree)))
 

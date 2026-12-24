@@ -219,6 +219,36 @@ class HacktionCLI(unittest.TestCase):
             self.assertEqual(link.read_bytes(), b"DOWNLOADED_NEW")
             self.assertEqual(target_file.read_bytes(), b"SYSTEM_ORIGINAL")
 
+            # Partial failed curl output must be discarded when a sibling asset succeeds.
+            prebuilt2 = root / "prebuilt2"
+            prebuilt2.mkdir()
+            (prebuilt2 / "libnvmtl_translate.dylib").write_bytes(b"VALID_CACHED")
+
+            def fake_curl_run(cmd, *a, **kw):
+                if "-o" in cmd:
+                    dst = Path(cmd[cmd.index("-o") + 1])
+                    if dst.name == "libnvmtl_translate.dylib":
+                        dst.write_bytes(b"TRUNCATED_PARTIAL")
+                        return subprocess.CompletedProcess(cmd, 22, "", "HTTP 500")
+                    if dst.name == "MacKernelSDK.tar.gz":
+                        # Create a valid minimal tar.gz
+                        import tarfile as tf_mod
+                        with tf_mod.open(dst, "w:gz") as tf:
+                            hdr = root / "dummy_sdk.txt"
+                            hdr.write_bytes(b"ok")
+                            tf.add(hdr, arcname="MacKernelSDK/dummy.txt")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return subprocess.CompletedProcess(cmd, 22, "", "404")
+                return subprocess.run(cmd, *a, **kw)
+
+            real_run = dev_runner.subprocess.run
+            with patch.object(dev_runner.shutil, "which", side_effect=lambda b: None if b == "gh" else "/usr/bin/curl"), \
+                 patch.object(dev_runner.subprocess, "run", side_effect=lambda cmd, *a, **kw: fake_curl_run(cmd, *a, **kw) if cmd[0] == "/usr/bin/curl" else real_run(cmd, *a, **kw)):
+                st2, _ = dev_runner._try_github_download(prebuilt2, "toolchain-cache", "blackrion/matebook-hackintosh")
+            self.assertEqual(st2, "downloaded")
+            self.assertEqual((prebuilt2 / "libnvmtl_translate.dylib").read_bytes(), b"VALID_CACHED")
+            self.assertTrue((prebuilt2 / "MacKernelSDK/dummy.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
