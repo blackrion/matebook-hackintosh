@@ -568,10 +568,55 @@ def tree_fingerprint(path):
             entries[rel] = 'F:' + digest.hexdigest()
     return entries
 
-extensions_changed = full and any(
+def latest_tree_mtime_ns(path):
+    if path is None or not path.exists():
+        return 0
+    best = path.lstat().st_mtime_ns
+    if path.is_dir() and not path.is_symlink():
+        for item in path.rglob('*'):
+            st = item.lstat()
+            if st.st_mtime_ns > best:
+                best = st.st_mtime_ns
+    return best
+
+def auxkc_bundles_valid(output):
+    inspected = {line.split()[0] for line in output.splitlines() if line.strip()}
+    for name, bid in (('NMXAccel.kext', 'com.nullmoth.NMXAccel'),
+                      ('IntelXeFB.kext', 'io.github.yusufklncc.IntelXeFB'),
+                      ('NMXAGDC.kext', 'com.nullmoth.NMXAGDC')):
+        if sources[name] is not None:
+            if bid not in inspected:
+                return False
+        else:
+            if bid in inspected:
+                return False
+    return True
+
+def auxkc_ready():
+    kc = lib / 'KernelCollections/AuxiliaryKernelExtensions.kc'
+    if not kc.is_file() or kc.is_symlink():
+        return False
+    st = kc.stat()
+    if st.st_size <= 0:
+        return False
+    for name, path in targets.items():
+        if path.parent == lib / 'Extensions' and sources[name] is not None:
+            if not path.exists() or latest_tree_mtime_ns(path) > st.st_mtime_ns:
+                return False
+    try:
+        out = subprocess.check_output(
+            ['kmutil', 'inspect', '-a', 'x86_64', '-A', str(kc), '--no-variant-extension', '-z'],
+            text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return auxkc_bundles_valid(out)
+
+kexts_differ = full and any(
     tree_fingerprint(path) != tree_fingerprint(sources[name])
     for name, path in targets.items()
     if path.parent == lib / 'Extensions')
+auxkc_missing_or_stale = full and live and skip == '0' and not auxkc_ready()
+extensions_changed = kexts_differ or auxkc_missing_or_stale
 if extensions_changed:
     if live and skip == '0':
         print('Rebuild AuxKC atomically with kmutil create -n aux')

@@ -50,6 +50,7 @@ PKG_SHA=ee52792d8ae3fbeb0fca733627febb9580dc06a6ceeb3b444d8e96e6493e2831
 PKG_URL=https://github.com/nullmoth/nvidia-macos-driver/releases/download/v2.1.0/nullmoth-nvidia-2.1.0.tar.gz
 [ -n "${RUST_TOOLCHAIN:-}" ] && export PATH=$RUST_TOOLCHAIN:$PATH
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd -P)
 want() { [ "$WHAT" = all ] || [ "$WHAT" = "$1" ]; }
 cp_file_fast() {
   local src=$1 dst=$2

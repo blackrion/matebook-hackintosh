@@ -24,7 +24,7 @@ env:
 jobs:
   verify-and-host-asan:
     name: Native, ACPI, Probes & 77 ASAN Host Tests
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -136,7 +136,7 @@ jobs:
 
   driver-full-matrix:
     name: Full Driver Matrix (5 Kexts + Metal/Vulkan/VT Stack)
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Checkout repository

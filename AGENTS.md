@@ -69,7 +69,7 @@
    - **在线轻量体检**：日常状态与快速门禁统一使用 `./hacktion status`（`<0.3s`）与 `./hacktion gate --fast`（`~3s`）。
    - **严禁本地空转**：日常编码迭代中严禁反复执行 50s+ 全量回归或无差别重建 AuxKC。
 2. **GitHub 公开仓 20 并发云端卸载（0 本机阻塞）**：
-   - 将所有重型验证卸载到 `.github/workflows/` 免费 `macos-15` Runners 高密度并行跑完（单次 PR 仅占 2 台 macOS VM 避开 GitHub 5 台并发配额排队，总墙钟目标 ~90s，且开启 `concurrency.cancel-in-progress: true` 新 push 秒杀旧跑）：
+   - 将所有重型验证卸载到 `.github/workflows/` 免费 `macos-26-intel`（原生 `x86_64` macOS Tahoe 26.7.3 独立池，零 `arm64` 队列拥塞）高密度并行跑完（单次 PR 仅占 2 台 macOS VM，总墙钟目标 ~90s，且开启 `concurrency.cancel-in-progress: true` 新 push 秒杀旧跑）：
      - `ci.yml`：`verify-and-host-asan`（ACPI `iasl`/`acpiexec`/`ocvalidate` + 12 探针 + Python 单测 + 全量 77 项宿主 C/C++/ObjC 单测 `ASAN+UBSan` + `test_xe_mtl.sh`）、`driver-full-matrix`（5 大 Kext 全量并行编译符号校验 + `NVMTLDriver.bundle` + `nvmtl_interpose.dylib` + Vulkan provider + `vtdec` 及双 Artifact 归档）。
      - `toolchain-artifacts.yml`：云端预编译 `x86_64` Release 版 `libnvmtl_translate.dylib` 及 `MacKernelSDK` / `Vulkan-Headers` 快照并推送到滚动 Release `toolchain-cache`；本机通过 `./hacktion bootstrap --from-github` 秒拉，无需本地维护 Rust 工具链。
      - `codeql.yml`：云端免费 C/C++ 内核静态安全审计（越界、空指针、未初始化内存），零本机开销。

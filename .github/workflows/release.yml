@@ -33,7 +33,7 @@ env:
 jobs:
   build-kexts:
     name: Build Release Kexts
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -126,7 +126,7 @@ jobs:
 
   build-userspace:
     name: Build Release Userspace Stack
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 25
     steps:
       - name: Checkout repository
@@ -266,7 +266,7 @@ jobs:
 
   build-acpi:
     name: Build Release ACPI SSDTs
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - name: Checkout repository

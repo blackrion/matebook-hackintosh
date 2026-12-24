@@ -36,7 +36,7 @@ env:
 jobs:
   analyze-kernel:
     name: CodeQL C/C++ Kernel Analysis
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - name: Checkout repository

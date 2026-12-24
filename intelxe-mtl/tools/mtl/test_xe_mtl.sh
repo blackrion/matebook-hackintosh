@@ -22,11 +22,12 @@ case "$cmd" in
             create)
                 while [ "$1" != -A ]; do shift; done
                 echo "$2" > created_path
+                echo created >> creates
                 echo new > "$2" ;;
             inspect)
                 [ $# -eq 7 ] && [ "$2" = -a ] && [ "$3" = x86_64 ] && [ "$4" = -A ] &&
-                   [ "$5" = "$(cat created_path)" ] && [ -s "$5" ] &&
-                   [ "$6" = --no-variant-extension ] && [ "$7" = -z ] || exit 1
+                   { [ "$5" = "$(cat created_path 2>/dev/null || true)" ] || [ "${5##*/}" = AuxiliaryKernelExtensions.kc ]; } &&
+                   [ -s "$5" ] && [ "$6" = --no-variant-extension ] && [ "$7" = -z ] || exit 1
                 if [ -z "${ALLOW_CONFIG_DRIFT:-}" ]; then
                     cmp original "$config" || exit 1
                     [ ! -e efi/EFI/OC/Kexts/IntelXe.kext ] || exit 1
@@ -626,34 +627,47 @@ group_inc_auxkc_repeat() {
     write_live_sitecustomize
     export PYTHONPATH="$PWD" LIVE=1 MOCK_UID=0 ALLOW_CONFIG_DRIFT=1
     ARGS='-intelxe_allow_mtl -intelxefb_allow_mtl'
-    # Repeat identical stage3 deploy: kext tree hashes match -> must NOT run kmutil.
+    # First live deploy after offline --skip-auxkc has no AuxKC yet -> MUST build AuxKC once.
+    "$cli" stage3 --root root --efi-dir efi --apply > log0
+    [[ $(wc -l < creates) -eq 1 ]]
+    grep -q 'Rebuild AuxKC' log0
+    rm -f creates
+    # Repeat identical stage3 deploy with verified AuxKC present -> must NOT run kmutil create.
     "$cli" stage3 --root root --efi-dir efi --apply > log1
-    [[ ! -e inspections ]]
+    [[ ! -e creates ]]
     ! grep -q 'Rebuild AuxKC' log1
+    # If existing AuxKC fails bundle inspection (e.g. missing NMXAccel), MUST rebuild AuxKC.
+    OMIT_ACCEL=1 reject "$cli" stage3 --root root --efi-dir efi --apply
 }
 
 group_inc_auxkc_bundle_only() {
     write_live_sitecustomize
     export PYTHONPATH="$PWD" LIVE=1 MOCK_UID=0 ALLOW_CONFIG_DRIFT=1
     ARGS='-intelxe_allow_mtl -intelxefb_allow_mtl'
-    # Update only NVMTLDriver.bundle: kexts unchanged -> must NOT run kmutil.
+    mkdir -p root/Library/KernelCollections
+    sleep 0.02
+    echo 'current-auxkc' > root/Library/KernelCollections/AuxiliaryKernelExtensions.kc
+    # Update only NVMTLDriver.bundle: kexts unchanged & AuxKC verified -> must NOT run kmutil create.
     echo 'NVMTLDriver-v2' > artifacts/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver
     (cd artifacts && find kexts GPUBundles -type f -exec shasum -a 256 {} + > SHA256SUMS.txt)
     "$cli" stage3 --root root --efi-dir efi --apply > log2
     [[ $(cat "$gpu/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver") == 'NVMTLDriver-v2' ]]
-    [[ ! -e inspections ]]
+    [[ ! -e creates ]]
 }
 
 group_inc_auxkc_kext_change() {
     write_live_sitecustomize
     export PYTHONPATH="$PWD" LIVE=1 MOCK_UID=0 ALLOW_CONFIG_DRIFT=1
     ARGS='-intelxe_allow_mtl -intelxefb_allow_mtl'
-    # Modify IntelXeFB.kext bytes: kext hash changed -> MUST trigger kmutil once.
+    mkdir -p root/Library/KernelCollections
+    sleep 0.02
+    echo 'current-auxkc' > root/Library/KernelCollections/AuxiliaryKernelExtensions.kc
+    # Modify IntelXeFB.kext bytes: kext hash changed -> MUST trigger kmutil create once.
     echo 'IntelXeFB-v2' > artifacts/kexts/IntelXeFB.kext/Contents/MacOS/IntelXeFB
     (cd artifacts && find kexts GPUBundles -type f -exec shasum -a 256 {} + > SHA256SUMS.txt)
     "$cli" stage3 --root root --efi-dir efi --apply > log1
     [[ $(cat "$ext/IntelXeFB.kext/Contents/MacOS/IntelXeFB") == 'IntelXeFB-v2' ]]
-    [[ $(wc -l < inspections) -eq 1 ]]
+    [[ $(wc -l < creates) -eq 1 ]]
 }
 
 group_shader_caches_rb() {
