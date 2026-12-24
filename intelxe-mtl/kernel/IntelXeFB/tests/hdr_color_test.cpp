@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: MIT
+#include "IntelXeHdr.hpp"
+#include "IntelXeCtm.hpp"
+#include "IntelXeUma.h"
+#include "../../nullmoth/kexts/NVRMAGDC/nvrm-agdc-k5.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+static uint32_t readU32Le(const uint8_t *p, unsigned off) {
+	return uint32_t(p[off]) | (uint32_t(p[off + 1]) << 8) |
+	       (uint32_t(p[off + 2]) << 16) | (uint32_t(p[off + 3]) << 24);
+}
+
+static uint16_t readU16Le(const uint8_t *p, unsigned off) {
+	return uint16_t(p[off]) | (uint16_t(p[off + 1]) << 8);
+}
+
+static uint32_t f32Bits(float f) {
+	uint32_t b = 0;
+	memcpy(&b, &f, sizeof b);
+	return b;
+}
+
+static void testFormatsAndTile4Dpt() {
+	using namespace xehdr;
+	const auto bgra = describeFormat(kFourccBgra);
+	assert(bgra.kind == PixelFormat::Bgra && bgra.cpp == 4 && bgra.bpc == 8);
+	assert(bgra.planeCtlFormat == kPlaneCtlFormatXrgb8888 && !bgra.rgbOrder && !bgra.requiresPlaneCsc);
+
+	const auto l10r = describeFormat(kFourccL10r);
+	assert(l10r.kind == PixelFormat::L10r && l10r.cpp == 4 && l10r.bpc == 10);
+	assert(l10r.planeCtlFormat == kPlaneCtlFormatXrgb2101010 && !l10r.rgbOrder && !l10r.requiresPlaneCsc);
+
+	const auto w30r = describeFormat(kFourccW30r);
+	assert(w30r.kind == PixelFormat::W30r && w30r.cpp == 4 && w30r.bpc == 10);
+	assert(w30r.extendedRange && w30r.requiresPlaneCsc);
+	assert(!canScanoutW30r(false) && canScanoutW30r(true));
+	const auto csc = w30rRangeExpansionCsc();
+	assert(csc.preoff[0] == 0x19FEu && csc.preoff[1] == 0x19FEu && csc.preoff[2] == 0x19FEu);
+	assert(csc.coeff[0] == (0x6800u << 16) && csc.coeff[2] == 0x6800u && csc.coeff[5] == (0x6800u << 16));
+	assert(csc.postoff[0] == 0u && csc.postoff[1] == 0u && csc.postoff[2] == 0u);
+
+	const auto rgha = describeFormat(kFourccRgha);
+	assert(rgha.kind == PixelFormat::Rgha && rgha.cpp == 8 && rgha.bpc == 16);
+	assert(rgha.planeCtlFormat == (6u << 24) && rgha.rgbOrder && rgha.floatingPoint && rgha.extendedRange);
+
+	const auto bad = describeFormat(0x5231306bu); // R10k unsupported
+	assert(bad.kind == PixelFormat::Unknown && bad.cpp == 0);
+
+	// PLANE_CTL programming preserves unrelated enable/tiling bits
+	const uint32_t baseCtl = 0x80001400u; // enable + Tile4
+	uint32_t outCtl = 0;
+	assert(applyPlaneCtlFormat(baseCtl, kFourccBgra, false, outCtl));
+	assert(outCtl == (baseCtl | (4u << 24)));
+	assert(applyPlaneCtlFormat(outCtl, kFourccL10r, false, outCtl));
+	assert(outCtl == (baseCtl | (2u << 24)));
+	assert(!applyPlaneCtlFormat(baseCtl, kFourccW30r, false, outCtl)); // blocked without plane CSC
+	assert(applyPlaneCtlFormat(baseCtl, kFourccW30r, true, outCtl));
+	assert(outCtl == (baseCtl | (2u << 24)));
+	assert(applyPlaneCtlFormat(baseCtl, kFourccRgha, false, outCtl));
+	assert(outCtl == (baseCtl | (6u << 24) | kPlaneCtlOrderRgbx));
+	assert(!applyPlaneCtlFormat(baseCtl, 0x12345678u, true, outCtl));
+
+	// EDO142 2880x1920 Tile4 geometry: 4 B/px vs 8 B/px (RGhA FP16)
+	assert(tile4PixelsPerTileX(4) == 32u);
+	assert(tile4PixelsPerTileX(8) == 16u);
+	assert(tile4PixelsPerTileX(2) == 0u);
+
+	// 4 B/px: 2880*4=11520 -> 90 tiles -> pow2 DPT stride 128 -> 128*60=7680 entries -> 15 DPT pages
+	assert(dptDstStrideTiles(2880, 4) == 128u);
+	assert(dptTile4Entries(2880, 1920, 4) == 7680u);
+	assert(dptPages(7680u) == 15u);
+	assert(tile4ScanoutStride(2880, 11520, 4, true) == 90u);
+	assert(dptTile4Entries(2880, 1920, 4) == intelxeuma::dptTile4Entries(2880, 1920));
+	assert(tile4ScanoutStride(2880, 11520, 4, true) == intelxeuma::tile4ScanoutStride(2880, 11520, true));
+
+	// 8 B/px (RGhA): 2880*8=23040 -> 180 tiles -> pow2 DPT stride 256 -> 256*60=15360 entries -> 30 DPT pages
+	assert(dptDstStrideTiles(2880, 8) == 256u);
+	assert(dptTile4Entries(2880, 1920, 8) == 15360u);
+	assert(dptPages(15360u) == 30u);
+	assert(tile4ScanoutStride(2880, 23040, 8, true) == 180u);
+	assert(tile4ScanoutStride(2880, 23040, 8, false) == 180u);
+	assert(linearScanoutStride(2880, 23040, 8) == 360u);
+	assert(fitsSurface(true, 2880, 1920, 23040, 8, 23040ull * 1920ull));
+	assert(!fitsSurface(true, 2880, 1920, 23040, 8, 23040ull * 1920ull - 4096ull));
+	assert(!fitsSurface(true, 2880, 1920, 11520, 8, 23040ull * 1920ull)); // pitch too narrow for 8B/px
+	assert(!fitsSurface(true, 2888, 1920, 23168, 8, 23168ull * 1920ull)); // width not multiple of 16 px
+	assert(fitsSurface(true, 16, 32, 128, 8, 4096ull)); // minimum 1-tile 8-bpp Tile4 surface
+	assert(!fitsSurface(true, 16, 32, 128, 4, 4096ull)); // 4-bpp needs width multiple of 32
+
+	// Multi-run DPT population for 8-bpp RGhA (32x64 = 2 cols x 2 rows, pow2 dst=8 -> 16 entries -> 1 DPT page)
+	struct Run { uint64_t dpa, len; };
+	const Run runs[2] = { {0x100000ull, 8192ull}, {0x200000ull, 8192ull} };
+	std::vector<uint64_t> table(512, 0xdeadbeefull);
+	assert(fillDptTiled(table.data(), 32, 64, 256, 8, 4, runs, 2, 0));
+	// Row 0: cols 0..1 from run 0, cols 2..7 padded 0
+	assert(table[0] == (0x100000ull | 1ull | (2ull << 52)));
+	assert(table[1] == (0x101000ull | 1ull | (2ull << 52)));
+	for (unsigned c = 2; c < 8; ++c) assert(table[c] == 0ull);
+	// Row 1: cols 0..1 from run 1, cols 2..7 padded 0
+	assert(table[8] == (0x200000ull | 1ull | (2ull << 52)));
+	assert(table[9] == (0x201000ull | 1ull | (2ull << 52)));
+	for (unsigned c = 10; c < 512; ++c) assert(table[c] == 0ull);
+	// Reject short runs
+	const Run shortRun[1] = { {0x100000ull, 8192ull} };
+	assert(!fillDptTiled(table.data(), 32, 64, 256, 8, 4, shortRun, 1, 0));
+
+	// Watermarks: cpp=4 matches intelxeuma bit-for-bit; cpp=8 doubles block/DDB requirements and bounds-checks
+	intelxeuma::Watermarks umaLin = {};
+	umaLin.reg[0] = (1u << 31) | (4u << 14) | 25u;
+	umaLin.reg[1] = (1u << 31) | (8u << 14) | 50u;
+	umaLin.reg[6] = (1u << 31) | (12u << 14) | 90u;
+	umaLin.reg[7] = (1u << 31) | (4u << 14) | 120u;
+	umaLin.reg[8] = (1u << 31) | (4u << 14) | 60u;
+	intelxeuma::Watermarks umaOut = {};
+	assert(intelxeuma::computeTile4Wm(umaLin, 2880, 11520, 3250, 798720, 2016, umaOut));
+
+	Watermarks hdrLin = {}, hdrOut4 = {}, hdrOut8 = {};
+	memcpy(hdrLin.reg, umaLin.reg, sizeof hdrLin.reg);
+	assert(computeTile4Wm(hdrLin, 2880, 11520, 4, 3250, 798720, 2016, hdrOut4));
+	assert(memcmp(hdrOut4.reg, umaOut.reg, sizeof hdrOut4.reg) == 0);
+
+	assert(computeTile4Wm(hdrLin, 2880, 23040, 8, 3250, 798720, 2016, hdrOut8));
+	assert((hdrOut8.reg[0] & 4095u) > (hdrOut4.reg[0] & 4095u));
+	// Insufficient DDB blocks for 8-bpp FP16 must fail closed (e.g. 400 blocks < required minDdb)
+	assert(!computeTile4Wm(hdrLin, 2880, 23040, 8, 3250, 798720, 400, hdrOut8));
+}
+
+static void testDegammaLut() {
+	using namespace xehdr;
+	assert(preCscGamcIndexReg(0) == 0x4A484u && preCscGamcDataReg(0) == 0x4A488u);
+	assert(preCscGamcIndexReg(1) == 0x4AC84u && preCscGamcDataReg(1) == 0x4AC88u);
+
+	DegammaLut lin = {};
+	packLinearDegamma(false, lin);
+	assert(lin.enabled && !lin.extendedRange);
+	assert(lin.entries[0] == 0u && lin.entries[16] == 0x8000u && lin.entries[32] == 0x10000u);
+	assert(lin.entries[33] == 0x10000u && lin.entries[34] == 0x10000u);
+
+	packLinearDegamma(true, lin);
+	assert(lin.entries[33] == 0x30000u && lin.entries[34] == 0x70000u);
+
+	// Resample 5-point linear ramp into 35-entry Display 14 degamma LUT
+	const uint32_t ramp[5] = { f32Bits(0.0f), f32Bits(0.25f), f32Bits(0.5f), f32Bits(0.75f), f32Bits(1.0f) };
+	DegammaLut lut = {};
+	assert(packDegammaFromF32(ramp, 5, false, lut));
+	assert(lut.entries[0] == 0u && lut.entries[16] == 0x8000u && lut.entries[32] == 0x10000u);
+	assert(lut.entries[33] == 0x10000u && lut.entries[34] == 0x10000u);
+	assert(applyDegammaMode(kGammaMode10Bit, lut) == (kGammaMode10Bit | kGammaModePreCscEnable));
+
+	// Extended range allows values > 1.0 up to U3.16 max
+	const uint32_t extRamp[3] = { f32Bits(0.0f), f32Bits(1.0f), f32Bits(2.0f) };
+	assert(!packDegammaFromF32(extRamp, 3, false, lut)); // > 1.0 rejected in SDR mode
+	assert(packDegammaFromF32(extRamp, 3, true, lut));
+	assert(lut.entries[0] == 0u && lut.entries[16] == 0x10000u && lut.entries[32] == 0x20000u);
+	assert(lut.entries[33] == 0x60000u && lut.entries[34] == kDegammaMax); // 7 * 2.0 clamped to 0x7FFFF
+
+	// Reject NaN, Inf, negative, bad count
+	const uint32_t badNan[2] = { f32Bits(0.0f), 0x7fc00000u };
+	const uint32_t badInf[2] = { f32Bits(0.0f), 0x7f800000u };
+	const uint32_t badNeg[2] = { f32Bits(-0.1f), f32Bits(1.0f) };
+	assert(!packDegammaFromF32(badNan, 2, true, lut));
+	assert(!packDegammaFromF32(badInf, 2, true, lut));
+	assert(!packDegammaFromF32(badNeg, 2, true, lut));
+	assert(!packDegammaFromF32(ramp, 1, false, lut));
+	assert(!packDegammaFromF32(nullptr, 5, false, lut));
+}
+
+static void testHdr10SdpGoldenVectors() {
+	using namespace xehdr;
+	// EDO142 HDR10 PQ + Display P3 with over-limit content metadata -> clamped to 508 / 455 / 0.004 nit
+	const HdrMetadata meta = makeEdo142Hdr10Metadata(kPrimariesDisplayP3, 4000u, 1000u);
+	assert(meta.maxMasteringNits == 508u);
+	assert(meta.minMastering10k == 40u);
+	assert(meta.maxCllNits == 508u);
+	assert(meta.maxFallNits == 455u);
+
+	DpSdpPacket sdp = {};
+	assert(packHdr10Sdp(meta, sdp));
+	// DP 1.4a §2.2.5.7.5 + Linux intel_dp_setup_hdr_metadata_infoframe_sdp golden bytes
+	assert(sdp.header[0] == 0x00u);
+	assert(sdp.header[1] == 0x87u);
+	assert(sdp.header[2] == 0x1Du);
+	assert(sdp.header[3] == 0x4Cu); // 0x13 << 2
+	assert(sdp.payload[0] == 0x01u); // CTA DRM version 1
+	assert(sdp.payload[1] == 0x1Au); // 26-byte payload
+	const uint8_t *db = &sdp.payload[2];
+	assert(db[0] == 0x02u); // PQ ST 2084
+	assert(db[1] == 0x00u); // Static Metadata Type 1
+	// Display P3 primaries (G, B, R) + D65 white point
+	assert(readU16Le(db, 2)  == 13250u && readU16Le(db, 4)  == 34500u); // G(0.265, 0.690)
+	assert(readU16Le(db, 6)  == 7500u  && readU16Le(db, 8)  == 3000u);  // B(0.150, 0.060)
+	assert(readU16Le(db, 10) == 34000u && readU16Le(db, 12) == 16000u); // R(0.680, 0.320)
+	assert(readU16Le(db, 14) == 15635u && readU16Le(db, 16) == 16450u); // D65(0.3127, 0.3290)
+	assert(readU16Le(db, 18) == 508u);  // maxMasteringNits
+	assert(readU16Le(db, 20) == 40u);   // minMastering (0.0040 nit)
+	assert(readU16Le(db, 22) == 508u);  // maxCLL clamped to 508
+	assert(readU16Le(db, 24) == 455u);  // maxFALL clamped to 455
+	assert(sdp.payload[28] == 0x00u && sdp.payload[29] == 0x00u);
+
+	// Rec.2020 + SDR EOTF=0 packet
+	const HdrMetadata sdrMeta = makeSdrMetadata(kPrimariesRec2020, 400u);
+	assert(packHdr10Sdp(sdrMeta, sdp));
+	assert(sdp.payload[2] == 0x00u); // SDR EOTF=0
+	assert(readU16Le(&sdp.payload[2], 2)  == 8500u  && readU16Le(&sdp.payload[2], 4)  == 39850u); // Rec.2020 G
+	assert(readU16Le(&sdp.payload[2], 10) == 35400u && readU16Le(&sdp.payload[2], 12) == 14600u); // Rec.2020 R
+
+	// Reject bad EOTF, bad metadata type, or out-of-range chromaticity
+	HdrMetadata badMeta = meta;
+	badMeta.eotf = (Eotf)4;
+	assert(!packHdr10Sdp(badMeta, sdp));
+	badMeta = meta; badMeta.metadataType = 1;
+	assert(!packHdr10Sdp(badMeta, sdp));
+	badMeta = meta; badMeta.color.whitePoint.x = 50001u;
+	assert(!packHdr10Sdp(badMeta, sdp));
+}
+
+static void testAuxHdrStateMachine() {
+	using namespace xehdr;
+	uint8_t dpcd[0x400] = {};
+	// Simulate EDO142 live snapshot: d340=01, cap1=2084|Nits|SDP (0x51), cap2=AuxBright (0x01), d344=0x10, nits=250
+	dpcd[0x340] = 0x01u;
+	dpcd[0x341] = kIntelHdrCap1_2084Decode | kIntelHdrCap1_NitsBright | kIntelHdrCap1_SdpColorim;
+	dpcd[0x342] = kIntelHdrCap2_AuxBright;
+	dpcd[0x344] = kIntelHdrCtrl_NitsBright; // 0x10 at boot
+	dpcd[0x354] = 250u; dpcd[0x355] = 0u;
+
+	uint32_t failAddr = 0u;
+	bool failReadback = false;
+	auto aux = [&](uint32_t addr, uint8_t *buf, uint32_t len, bool write) -> bool {
+		if (addr + len > sizeof dpcd) return false;
+		if (write && addr == failAddr) return false;
+		if (write) {
+			memcpy(&dpcd[addr], buf, len);
+			if (failReadback && addr == kDpcdIntelHdrCtrl) dpcd[addr] &= (uint8_t)~kIntelHdrCtrl_2084Decode;
+		} else {
+			memcpy(buf, &dpcd[addr], len);
+		}
+		return true;
+	};
+
+	AuxHdrController ctrl;
+	assert(ctrl.probe(aux, kEdo142Bounds));
+	assert(ctrl.state == AuxHdrState::Sdr && ctrl.supportsPq && ctrl.supportsNits && ctrl.supportsSdpColorimetry);
+	assert(ctrl.sdrWhiteNits == 250u);
+
+	// Enable HDR with requested 800 nit -> hard clamped to 455 nit full-screen cap
+	assert(ctrl.enableHdr(aux, 800u, true));
+	assert(ctrl.state == AuxHdrState::HdrActive);
+	assert(ctrl.sdrWhiteNits == 455u);
+	assert(readU16Le(dpcd, 0x354) == 455u && dpcd[0x356] == 0u && dpcd[0x357] == 0u);
+	assert(dpcd[0x344] == (kIntelHdrCtrl_NitsBright | kIntelHdrCtrl_2084Decode | kIntelHdrCtrl_SdpColorim));
+
+	// Runtime luminance update clamps 0 -> 1 and 999 -> 455
+	assert(ctrl.setLuminanceNits(aux, 0u) && ctrl.sdrWhiteNits == 1u && readU16Le(dpcd, 0x354) == 1u);
+	assert(ctrl.setLuminanceNits(aux, 999u) && ctrl.sdrWhiteNits == 455u && readU16Le(dpcd, 0x354) == 455u);
+
+	// Cleanly exit HDR back to SDR (keeps nits bit 4, clears 2084 + SDP)
+	assert(ctrl.disableHdr(aux));
+	assert(ctrl.state == AuxHdrState::Sdr && dpcd[0x344] == kIntelHdrCtrl_NitsBright);
+
+	// Failure path 1: AUX write failure on 0x344 -> automatic rollback to SDR
+	failAddr = kDpcdIntelHdrCtrl;
+	assert(!ctrl.enableHdr(aux, 300u, false));
+	assert(ctrl.state == AuxHdrState::FallbackSdr && ctrl.auxFailures > 0u);
+	failAddr = 0u;
+
+	// Failure path 2: readback mismatch on 0x344 (TCON refused 2084 bit) -> rollback to SDR
+	failReadback = true;
+	assert(!ctrl.enableHdr(aux, 300u, true));
+	assert(ctrl.state == AuxHdrState::FallbackSdr);
+	assert((dpcd[0x344] & (kIntelHdrCtrl_2084Decode | kIntelHdrCtrl_SdpColorim)) == 0u);
+	failReadback = false;
+
+	// Failure path 3: AUX write failure during luminance update while HDR active -> rollback to SDR
+	assert(ctrl.enableHdr(aux, 200u, false) && ctrl.state == AuxHdrState::HdrActive);
+	failAddr = kDpcdIntelBrightnessNits;
+	assert(!ctrl.setLuminanceNits(aux, 250u));
+	assert(ctrl.state == AuxHdrState::FallbackSdr);
+	assert((dpcd[0x344] & kIntelHdrCtrl_2084Decode) == 0u);
+}
+
+static void testCtmWithOffsetAndSpatial10() {
+	using namespace xectm;
+	uint32_t reg = 0;
+	assert(encodeOffset(f32Bits(0.0f), reg) && reg == 0x0000u);
+	assert(encodeOffset(f32Bits(-0.0f), reg) && reg == 0x0000u);
+	assert(encodeOffset(f32Bits(0.5f), reg) && reg == 0x0800u);
+	assert(encodeOffset(f32Bits(-0.5f), reg) && reg == 0x1800u);
+	assert(encodeOffset(f32Bits(-1.0f), reg) && reg == 0x1000u);
+	assert(encodeOffset(f32Bits(1.0f), reg) && reg == 0x0FFFu);
+	assert(!encodeOffset(f32Bits(1.001f), reg));
+	assert(!encodeOffset(f32Bits(-1.001f), reg));
+	assert(!encodeOffset(0x7fc00000u, reg)); // NaN
+	assert(!encodeOffset(0x7f800000u, reg)); // +Inf
+	assert(!encodeOffset(0xff800000u, reg)); // -Inf
+
+	// Identity + zero offset -> active == 0, converts back to v1 Request
+	Matrix id = {{
+		f32Bits(1.0f), 0u, 0u, 0u,
+		0u, f32Bits(1.0f), 0u, 0u,
+		0u, 0u, f32Bits(1.0f), 0u,
+	}};
+	ExtendedRequest ext = {};
+	Request base = {};
+	assert(convertWithOffset(id, {}, ext) && ext.version == 2u && !ext.active);
+	assert(toBaseRequest(ext, base) && base.version == 1u && !base.active);
+
+	// Identity + non-zero post-offsets -> legacy convert() rejects, convertWithOffset() accepts
+	Matrix withOff = id;
+	withOff.value[3]  = f32Bits(0.25f);
+	withOff.value[7]  = f32Bits(-0.5f);
+	withOff.value[11] = f32Bits(0.0f);
+	assert(!convert(withOff, {}, base));
+	assert(convertWithOffset(withOff, {}, ext) && ext.version == 2u && ext.active == 1u);
+	assert(ext.postoff[0] == 0x0400u && ext.postoff[1] == 0x1800u && ext.postoff[2] == 0x0000u);
+	assert(ext.preoff[0] == 0u && ext.preoff[1] == 0u && ext.preoff[2] == 0u);
+	assert(!toBaseRequest(ext, base)); // nonzero offset cannot downgrade to v1
+	assert(mode(0x00000007u, ext) == 0x80000007u);
+
+	// Reject nonzero args, NaN/Inf, out-of-range offset, all-zero 3x3
+	assert(!convertWithOffset(withOff, {{1u}}, ext));
+	Matrix badOff = id; badOff.value[3] = f32Bits(1.5f);
+	assert(!convertWithOffset(badOff, {}, ext));
+	badOff.value[3] = 0x7fc00000u;
+	assert(!convertWithOffset(badOff, {}, ext));
+	assert(!convertWithOffset({}, {}, ext));
+
+	// spatial10(): native 10-bpc vs 8-bpc dithered vs DSC
+	const uint32_t ddi8  = 0x80000000u; // enabled, 8-bpc
+	const uint32_t ddi10 = 0x80100000u; // enabled, 10-bpc
+	const uint32_t msa8  = 0x00000021u; // RGB 8-bpc
+	const uint32_t msa10 = 0x00000041u; // RGB 10-bpc
+	const uint32_t gopMisc = 0x00000100u; // PIPE_MISC_PIXEL_ROUNDING_TRUNC, 8-bpc, no dither
+
+	assert(!isNative10BpcLink(ddi8, msa8, 0u));
+	assert(isNative10BpcLink(ddi10, msa10, 0u));
+	assert(!isNative10BpcLink(ddi10, msa10, 0x80000000u)); // DSC active
+
+	// 8-bpc link -> spatial dithering enabled, BPC stays 8
+	const uint32_t m8 = spatial10(gopMisc, ddi8, msa8, 0u);
+	assert(m8 == (gopMisc | 0x10u) && pipeMiscBpc(m8) == 8u);
+	// Native 10-bpc link -> BPC_10 set (0x20), dithering cleared even if previously set, GOP bit 8 preserved
+	const uint32_t m10 = spatial10(gopMisc | 0x1Cu, ddi10, msa10, 0u);
+	assert(m10 == (gopMisc | 0x20u) && pipeMiscBpc(m10) == 10u && (m10 & 0x1Cu) == 0u);
+	// DSC active -> misc unchanged
+	assert(spatial10(gopMisc, ddi10, msa10, 0x80000000u) == gopMisc);
+}
+
+static void testAgdcDualModeBitExact() {
+	const uint32_t t[NVK5_TIMING_WORDS] = {
+		NVK5_TIMING_TAG, 798720000u, 2880u, 2928u, 2960u, 3250u,
+		1920u, 1944u, 1950u, 2048u, 120000u, 0u, 0u
+	};
+	int why = 0;
+	int32_t idx = -1;
+
+	// 1. Default SDR head: bit-for-bit identical to legacy nvk5_answer for 0x921 and 0x711
+	struct NVAGDCLinkConfig linkIn = {}, linkLegacy = {}, linkNew = {};
+	linkIn.id = 0;
+	assert(nvk5_answer(NVK5_CMD_LINKCONFIG, &linkIn, sizeof linkIn, &linkLegacy, sizeof linkLegacy, t, sizeof t, &why) == NVK5_R_LINK);
+	struct nvk5_head hSdr = { t, sizeof t, 0, 0, 0, 0, 0, 0, 0, 0 };
+	assert(nvk5_answer_heads(NVK5_CMD_LINKCONFIG, &linkIn, sizeof linkIn, &linkNew, sizeof linkNew, &hSdr, 1, &why, &idx) == NVK5_R_LINK);
+	assert(memcmp(&linkLegacy, &linkNew, sizeof linkLegacy) == 0);
+	assert(linkNew.timing.bitsPerColorComponent == NVK5_BPC_8);
+	assert(linkNew.timing.colorimetry == NVK5_COLORIMETRY_NATIVE_RGB);
+	assert(linkNew.timing.dynamicRange == NVK5_DR_SDR);
+
+	struct NVAGDCFBExtCap capIn = {}, capLegacy = {}, capNew = {};
+	capIn.fbIndex = 0; capIn.type = NVK5_CAP_PLANESCALER;
+	assert(nvk5_answer(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capLegacy, sizeof capLegacy, t, sizeof t, &why) == NVK5_R_CAPS);
+	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hSdr, 1, &why, &idx) == NVK5_R_CAPS);
+	assert(memcmp(&capLegacy, &capNew, sizeof capLegacy) == 0);
+
+	// Linearization (0x04) and CSC (0x01) stay Unsupported on SDR head
+	capIn.type = NVK5_CAP_LINEARIZATION;
+	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hSdr, 1, &why, &idx) == NVK5_R_UNSUPPORTED);
+	capIn.type = NVK5_CAP_CSC;
+	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hSdr, 1, &why, &idx) == NVK5_R_UNSUPPORTED);
+
+	// 2. Opt-in HDR head (IntelXeFBHdrReady=true): 10-bpc, HDR10/SDR, P3/BT2020, RGhA + Linearization + CSC
+	struct nvk5_head hHdr = {
+		t, sizeof t, 1024u,
+		NVK5_PIXFMT_BGRA | NVK5_PIXFMT_L10R | NVK5_PIXFMT_RGHA,
+		NVK5_BPC_10,
+		(uint16_t)(NVK5_COLORIMETRY_NATIVE_RGB | NVK5_COLORIMETRY_DCIP3 | NVK5_COLORIMETRY_BT2020),
+		(uint16_t)(NVK5_DR_SDR | NVK5_DR_HDR10),
+		0u,
+		33u,
+		1u,
+	};
+	struct NVAGDCLinkConfig linkHdr = {};
+	assert(nvk5_answer_heads(NVK5_CMD_LINKCONFIG, &linkIn, sizeof linkIn, &linkHdr, sizeof linkHdr, &hHdr, 1, &why, &idx) == NVK5_R_LINK);
+	assert(linkHdr.timing.bitsPerColorComponent == NVK5_BPC_10);
+	assert(linkHdr.timing.colorimetry == (NVK5_COLORIMETRY_NATIVE_RGB | NVK5_COLORIMETRY_DCIP3 | NVK5_COLORIMETRY_BT2020));
+	assert(linkHdr.timing.dynamicRange == (NVK5_DR_SDR | NVK5_DR_HDR10));
+
+	capIn.type = NVK5_CAP_PLANESCALER;
+	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hHdr, 1, &why, &idx) == NVK5_R_CAPS);
+	assert(readU32Le(capNew.entry[0], 0x034) == 0x00070007u);
+	assert(readU32Le(capNew.entry[0], 0x1bc) == 0x00070007u);
+
+	capIn.type = NVK5_CAP_LINEARIZATION;
+	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hHdr, 1, &why, &idx) == NVK5_R_LINEARIZATION);
+	assert(capNew.count == 1u && readU32Le(capNew.entry[0], 0x00) == NVK5_GAMMA_FLAGS && readU32Le(capNew.entry[0], 0x28) == 33u);
+
+	capIn.type = NVK5_CAP_CSC;
+	assert(nvk5_answer_heads(NVK5_CMD_FBCAPEX, &capIn, sizeof capIn, &capNew, sizeof capNew, &hHdr, 1, &why, &idx) == NVK5_R_CSC);
+	assert(capNew.count == 1u && readU32Le(capNew.entry[0], 0x00) == NVK5_GAMMA_FLAGS && readU32Le(capNew.entry[0], 0x10) == 1u);
+}
+
+int main() {
+	testFormatsAndTile4Dpt();
+	testDegammaLut();
+	testHdr10SdpGoldenVectors();
+	testAuxHdrStateMachine();
+	testCtmWithOffsetAndSpatial10();
+	testAgdcDualModeBitExact();
+	puts("hdr_color_test OK");
+}

@@ -22,6 +22,25 @@ inline uint32_t mode(uint32_t saved, const Request &target) {
     return saved | (target.active << 31);
 }
 
+// Extended CTM request (v2) carrying Display 14.00 13-bit two's-complement
+// pre- and post-offsets alongside the 3x3 CSC coefficients.
+struct ExtendedRequest {
+    uint32_t version, active;
+    uint32_t coeff[6];
+    uint32_t preoff[3];
+    uint32_t postoff[3];
+};
+static_assert(sizeof(ExtendedRequest) == 56, "CTM v2 ABI");
+
+inline bool defer(ExtendedRequest &target, const ExtendedRequest &r, bool suspended, bool restoring) {
+    if (!suspended && !restoring) return false;
+    target = r;
+    return true;
+}
+inline uint32_t mode(uint32_t saved, const ExtendedRequest &target) {
+    return saved | (target.active << 31);
+}
+
 // i915 ilk_csc_convert_ctm / ILK_CSC_COEFF_FP. Round once to the nearest
 // nine-bit mantissa, keep the low three bits clear, saturate before packing.
 inline uint32_t encode(uint32_t bits) {
@@ -34,6 +53,30 @@ inline uint32_t encode(uint32_t bits) {
     const unsigned mant = ((0x800000u | (bits & 0x7fffffu)) + (1u << (shift-1))) >> shift;
     return sign | (exp << 12) | ((mant > 511 ? 511 : mant) << 3);
 }
+
+// Display 14.00 PIPE_CSC_PREOFF / PIPE_CSC_POSTOFF: 13-bit two's-complement
+// S0.12 fixed point (scale 4096, range [-1.0, +4095/4096], mask 0x1FFF).
+// Rejects NaN, Inf, and offsets with |v| > 1.0f.
+inline bool encodeOffset(uint32_t bits, uint32_t &outReg) {
+    const unsigned e = (bits >> 23) & 255u;
+    const unsigned frac = bits & 0x7fffffu;
+    if (e == 255u) return false; // NaN / Inf
+    if (e > 127u || (e == 127u && frac != 0u)) return false; // |offset| > 1.0
+    if (e < 114u) { // < 0.5 / 4096 (including +/-0.0 and subnormals)
+        outReg = 0u;
+        return true;
+    }
+    const unsigned shift = 138u - e; // in [11, 24]
+    const unsigned mag = ((0x800000u | frac) + (1u << (shift - 1u))) >> shift;
+    if (bits >> 31) {
+        const int32_t neg = -(int32_t)(mag > 4096u ? 4096u : mag);
+        outReg = (uint32_t)neg & 0x1fffu;
+    } else {
+        outReg = (mag >= 4096u ? 4095u : mag) & 0x1fffu;
+    }
+    return true;
+}
+
 inline bool convert(const Matrix &m, const Args &args, Request &out) {
     for (auto v : args.value) if (v) return false;
     Request r = {1, 0, {}};
@@ -53,11 +96,74 @@ inline bool convert(const Matrix &m, const Args &args, Request &out) {
     out = r;
     return true;
 }
+
+// Convert a 3x4 macOS CTM (3x3 matrix + post-offsets at m.value[3/7/11]) to
+// Display 14.00 CSC coefficients + PIPE_CSC_POSTOFF 13-bit 2's-complement regs.
+// Rejects unknown extended args, NaN/Inf, all-zero 3x3, or |offset| > 1.0.
+inline bool convertWithOffset(const Matrix &m, const Args &args, ExtendedRequest &out) {
+    for (auto v : args.value) if (v) return false;
+    ExtendedRequest r = {2, 0, {}, {}, {}};
+    bool nonzero = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t off = 0;
+        if (!encodeOffset(m.value[4 * i + 3], off)) return false;
+        r.postoff[i] = off;
+        if (off != 0u) r.active = 1u;
+        for (unsigned j = 0; j < 3; ++j) {
+            const auto bits = m.value[4 * i + j];
+            if ((bits & 0x7f800000u) == 0x7f800000u) return false;
+            const auto c = encode(bits);
+            nonzero |= c != 0u;
+            r.active |= c != (i == j ? 0x7800u : 0u);
+            r.coeff[2 * i + j / 2] |= c << (j & 1 ? 0 : 16);
+        }
+    }
+    if (!nonzero) return false;
+    out = r;
+    return true;
+}
+
+inline bool toBaseRequest(const ExtendedRequest &ext, Request &out) {
+    if (ext.version != 2u || ext.active > 1u) return false;
+    for (unsigned i = 0; i < 3; ++i)
+        if (ext.preoff[i] || ext.postoff[i]) return false;
+    out = {1u, ext.active, {ext.coeff[0], ext.coeff[1], ext.coeff[2], ext.coeff[3], ext.coeff[4], ext.coeff[5]}};
+    return true;
+}
+
 // Only an enabled RGB 8-bpc pipe with a matching MSA and no DSC. Preserve
 // all unrelated GOP bits, including any existing dither policy.
 inline uint32_t spatial(uint32_t misc, uint32_t ddi, uint32_t msa, uint32_t dss) {
     if ((ddi & 0x80700000u) != 0x80000000u || (msa & 0xee) != 0x20 ||
         (dss & 0x80008000u) || (misc & 0xf0)) return misc;
     return (misc & ~0xcu) | 0x10;
+}
+
+// PIPE_MISC BPC / dithering helpers for native 10-bpc vs 8-bpc dithered links:
+//   TRANS_DDI_FUNC_CTL bits 22:20: 0 = 8-bpc, 1 = 10-bpc; bit 31 = enable
+//   TRANS_MSA_MISC     bits  7:5 : 1 (0x20) = 8-bpc, 2 (0x40) = 10-bpc; bits 3:1 = 0 (RGB)
+//   PIPE_MISC          bits  7:5 : 0 (0x00) = 8-bpc, 1 (0x20) = 10-bpc, 2 (0x40) = 6-bpc, 3 (0x60) = 12-bpc
+//   PIPE_MISC          bit   4   : dithering enable; bits 3:2 = dithering type (0 = spatial)
+inline bool isNative10BpcLink(uint32_t ddi, uint32_t msa, uint32_t dss) {
+    return (ddi & 0x80700000u) == 0x80100000u && (msa & 0xeeu) == 0x40u && !(dss & 0x80008000u);
+}
+
+inline uint32_t pipeMiscBpc(uint32_t misc) {
+    switch ((misc >> 5) & 7u) {
+    case 0u: return 8u;
+    case 1u: return 10u;
+    case 2u: return 6u;
+    case 3u: return 12u;
+    default: return 0u;
+    }
+}
+
+// Native 10-bpc direct output (no dithering) when DDI+MSA are 10-bpc RGB without DSC;
+// falls back to spatial() 8-bpc dithering when DDI+MSA are 8-bpc RGB without DSC;
+// otherwise preserves misc unchanged.
+inline uint32_t spatial10(uint32_t misc, uint32_t ddi, uint32_t msa, uint32_t dss) {
+    if (isNative10BpcLink(ddi, msa, dss))
+        return (misc & ~0xfcu) | 0x20u; // BPC_10 (1<<5), dithering disabled (bits 4:2 clear)
+    return spatial(misc, ddi, msa, dss);
 }
 }
