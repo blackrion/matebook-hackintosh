@@ -3,8 +3,9 @@
 #include <stdint.h>
 #include "../IntelXe/xe_completion_v2.hpp"
 namespace xft {
-enum : uint32_t { IRQ=1, Polling=2, VRR=4, Tile4=8, DPT=16, Home=32, Immediate=64,
-                  Aborted=128, Timeout=256, Fault=512, Scan=1024, Present=2048, Capacity=256 };
+enum Flags : uint32_t { IRQ=1, Polling=2, VRR=4, Tile4=8, DPT=16, Home=32, Immediate=64,
+                        Aborted=128, Timeout=256, Fault=512, Scan=1024, Present=2048,
+                        PsrIdle=4096, Capacity=256 };
 struct Record {
 	uint64_t seq, epoch, periodNs;
 	uint32_t hwFrame, hwStampUs, dhwScan, dhwPresent, flipUs, phaseUs, flags, pipe;
@@ -16,7 +17,16 @@ struct Header {
 	uint32_t lastHwFrame, pipe;
 };
 struct Snapshot { Header h; Record rows[Capacity]; };
+static constexpr uint32_t kAbiVersion = 1;
+static_assert(sizeof(Record) == 56 && alignof(Record) == 8, "xft::Record ABI");
+static_assert(sizeof(Header) == 120 && alignof(Header) == 8, "xft::Header ABI");
+static_assert(sizeof(Snapshot) == 120 + 256 * 56 && alignof(Snapshot) == 8, "xft::Snapshot ABI");
 static inline uint64_t rate(uint64_t one, uint64_t n) { return n > 1 ? one * 1000 / (n - 1) : 0; }
+static inline uint32_t psrIdleCount(const Snapshot &s) {
+	uint32_t n = 0;
+	for (const auto &r : s.rows) if (r.epoch == s.h.epoch && (r.flags & PsrIdle)) ++n;
+	return n;
+}
 
 // Atomic payload words avoid data races even on a failed read. Odd generation
 // protects replacement. The outer generation also covers same-frame updates.
@@ -85,7 +95,7 @@ struct IntelXeFrameTrace {
 			if (r.flags & Tile4) ++h.tile4;
 			if (r.flags & DPT) ++h.dpt;
 		}
-		if (r.flags & (Scan | Present | Immediate | Aborted | Timeout | Fault)) {
+		if (r.flags & (Scan | Present | Immediate | Aborted | Timeout | Fault | PsrIdle)) {
 			if (last.seq && last.hwFrame == r.hwFrame && (((r.flags & Scan) && (last.flags & Present)) ||
 			    ((r.flags & Present) && (last.flags & Scan)))) {
 				if (r.flags & Scan) { r.dhwPresent = last.dhwPresent; r.flipUs = last.flipUs; }
