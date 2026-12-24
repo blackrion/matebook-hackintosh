@@ -55,10 +55,10 @@ def settings(e):
 
 
 def probe(cmd, e):
-    deadline = time.monotonic() + e["timeout"]
     try:
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+            deadline = time.monotonic() + e["timeout"]
             raw = bytearray()
             try:
                 with selectors.DefaultSelector() as sel:

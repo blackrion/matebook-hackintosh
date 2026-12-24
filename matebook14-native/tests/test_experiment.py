@@ -70,7 +70,8 @@ class Experiment(unittest.TestCase):
                             (["printf", '{"x":1,"synthetic":true}'], "invalid_probe"),
                             (["printf", '{"x":1,"ok":false}'], "invalid_probe"),
                             (["printf", '{"x":1,"x":2}'], "invalid_probe")]:
-            code, e = cli(*run_args(cmd, 1), "--timeout", "0.1")
+            t_arg = "0.1" if reason == "timeout" else "2.0"
+            code, e = cli(*run_args(cmd, 1), "--timeout", t_arg)
             self.assertEqual(code, 2)
             self.assertEqual(e["samples"][1]["error"], reason)
             self.assertEqual(e["summary"]["valid_pairs"], 0)
