@@ -171,6 +171,7 @@ extern id gNVMTLMainDevice;
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
   uint64_t _doneSplitNs;   // NVMTL_DONE_SPLIT: when the worker published the completion (CLOCK_UPTIME_RAW)
   BOOL _wsCaptureWait;   // WindowServer: it writes a surface the display does not present (nvmtl_ws_note_captures)
+  BOOL _cgUnprotectedSurfaceWrite;   // non-WS folded/unmarked IOSurface write lacking kernel IOSurfaceDeviceCache wait
   // per set (vertex/compute 0, fragment 1): the sampler the app bound at each slot, and the slots a constexpr sampler took
   // since (nvmtl_bind_embedded gives them back to the app's sampler when a pipeline without one there draws)
   // unretained: every sampler stored here is in the command buffer's resource set (the setter adds it) for the command
@@ -305,7 +306,7 @@ uint64_t nvmtl_resid_for_sampler(id s);
   @public void *_pool; NSUInteger _count; MTLStorageMode _storage; NSString *_label; id<MTLDevice> _dev; } @end
 id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
 
-@interface NVMTLBuffer () { @public NSString *_label; MTLResourceOptions _ropt;
+@interface NVMTLBuffer () { @public NSString *_label; MTLResourceOptions _ropt; BOOL _inertCpu;
   int _resRefs, _rstate, _lruReg, _wantOn; uint64_t _lastUse;
   uint64_t _useEp;
   BOOL _texSeen;

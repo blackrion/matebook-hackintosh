@@ -1035,6 +1035,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
+    if (_inertCpu && _hostPtr) { free(_hostPtr); _hostPtr = NULL; _inertCpu = NO; }
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
                         if (canDealloc) d(hptr, hlen);
                         else { static _Atomic unsigned said;
@@ -2461,6 +2462,7 @@ static void nvmtl_scanout_p4_result(uint32_t sid, int st) {
 - (BOOL)nvmtlSurfaceInNow {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf || r->_vramBuf.host_view) return YES;
+    if (!r->_i.img) return NO;
     @synchronized (nvmtl_surface_sync(r)) {
     const uint32_t vgen = nvmtl_direct_publish(r) ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && (nvmtl_direct_publish(r) || vgen == r->_surfGen)) return YES;
@@ -2697,6 +2699,7 @@ static void nvmtl_vram_tag_bump_later(NVMTLTexture *r, uint32_t seed) {
 - (BOOL)nvmtlSurfaceOutDirtiedNow:(BOOL)dirtied {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf || r->_vramBuf.host_view) return YES;
+    if (!r->_i.img) return NO;
     @synchronized (nvmtl_surface_sync(r)) {
     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)nvmtl_direct_publish(r),
@@ -2915,6 +2918,7 @@ static void nvmtl_sync_texture_backing(NVMTLTexture *t, int invalidate) {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("getBytes: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"getBytes"]) [self nvmtlY422Get:region into:bytes bytesPerRow:row]; return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    if (![self nvi]->img) return;
     nvmtl_sync_texture_backing(self, 0);
     [self nvmtlSurfaceIn];
     nvmtl_census("getBytes", (uint32_t)region.size.width, (uint32_t)region.size.height, _surf != NULL);
@@ -2931,6 +2935,7 @@ static void nvmtl_sync_texture_backing(NVMTLTexture *t, int invalidate) {
         if (!src || region.origin.x > _i.w || region.size.width > _i.w - region.origin.x) { nvlog("getBytes: texture buffer is not CPU-visible or the region is outside it"); return; }
         memcpy(bytes, src + _backOff + region.origin.x * _i.bpp, region.size.width * _i.bpp); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    if (![self nvi]->img) return;
     nvmtl_sync_texture_backing(self, 0);
     [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
@@ -2985,6 +2990,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"replaceRegion"]) [self nvmtlY422Replace:region withBytes:bytes bytesPerRow:row]; return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    if (![self nvi]->img) return;
     if (region.size.depth > 1 || region.origin.z) { [self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row * region.size.height]; return; }
     { int was = nvtrace_scope([self nvi]->w, [self nvi]->h);
       if (nvmtl_trace_on()) { unsigned nz, nn; size_t valid = (size_t)region.size.width * [self nvi]->bpp; if (row && valid > row) valid = row;
@@ -3011,6 +3017,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         if (bb.storageMode == MTLStorageModeManaged) [bb didModifyRange:NSMakeRange(at, len)];
         return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    if (![self nvi]->img) return;
     nvmtl_sync_texture_backing(self, 0);
     if (!bytes || !nvmtl_surface_full_overwrite(self, region, level, slice) || row < (size_t)[self nvi]->w * 4) [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
@@ -3045,6 +3052,7 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     v->_viewType = (uint32_t)self.textureType;
     v->_viewSlices = _parent ? _viewSlices : (v->_viewType == 7 ? 1 : ([self nvi]->layers ?: 1));
     v->_baseSlice = _baseSlice; v->_baseLevel = _baseLevel + (uint32_t)levels.location;
+    if (![v nvi]->img) return v;
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     uint32_t dvk = 0, dasp = 0;
@@ -3091,6 +3099,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     v->_viewParent = self; v->_relativeLevel = (uint32_t)levels.location; v->_relativeSlice = (uint32_t)slices.location;
     v->_viewType = (uint32_t)tt; v->_viewSlices = (uint32_t)slices.length;
     v->_baseSlice = _baseSlice + (uint32_t)slices.location; v->_baseLevel = _baseLevel + (uint32_t)levels.location;
+    if (![v nvi]->img) return v;
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     uint32_t depthFormat = 0, depthAspect = 0;
@@ -5010,6 +5019,7 @@ __attribute__((noinline)) static void nvmtl_ps_bindfns_slow(__unsafe_unretained 
     NVMTLCommandBuffer *cb = _cb;
     memset(&_pass, 0, sizeof _pass); cb->_c.depth_view = NULL;
     memset(_colTex, 0, sizeof _colTex); _tileW = (uint32_t)d.tileWidth; _tileH = (uint32_t)d.tileHeight;
+    if (cb->_c.dead) return NO;
     MTLSamplePosition sample[8];
     NSUInteger sampleCount = [d getSamplePositions:NULL count:0];
     if (sampleCount && sampleCount <= 8) [d getSamplePositions:sample count:sampleCount];
@@ -5244,6 +5254,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
       } }
     NVMTLRenderPipelineState *p = (NVMTLRenderPipelineState *)ps;
     if (!p) { nvlog("encoder: nil render pipeline refused"); return; }
+    if (_cb->_c.dead || !p->_p.pipe) { _ps = p; nvmtl_retain_resource(_cb, p); return; }
     if (_begun && !nvmtl_vk_pipeline_compatible(&_passSig, &p->_p)) {
         static int refuse = -1;   // NVMTL_NO_PASS_TRANSITION=1: the old refusal instead of the transition below (a split switch, 84e655e)
         if (refuse < 0) { const char *e = getenv("NVMTL_NO_PASS_TRANSITION"); refuse = e && e[0] == '1';
@@ -8533,13 +8544,29 @@ static long nvmtl_done_spin_us(void) {
     dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
     nvmtl_hitch_add(NVH_WAITCOMPLETED, t, 0);
 }
+#include "nvmtl_cg_surface_wait.h"
+static bool nvmtl_cg_surface_wait_caller(const void *pc) {
+    static const char *opt;
+    static int ws = -1;
+    if (ws < 0) {
+        opt = getenv("NVMTL_CG_SURFACE_WAIT");
+        const char *me = getprogname();
+        ws = me && !strcmp(me, "WindowServer");
+    }
+    if (!nvmtl_cg_surface_wait_enabled(opt, ws != 0)) return false;
+    Dl_info info;
+    return dladdr(pc, &info) && nvmtl_cg_surface_wait_caller_path(info.dli_fname);
+}
 - (void)waitUntilScheduled {
+    const void *cgCaller = __builtin_extract_return_addr(__builtin_return_address(0));
     _nWait++; const uint64_t t = nvmtl_hitch_t0(); [_completionCondition lock];
     extern void nvmtl_sc_wait_done(uint64_t ns);
     const uint64_t sc0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
+    const BOOL cgWait = !_executionDone && __atomic_load_n(&_cgUnprotectedSurfaceWrite, __ATOMIC_ACQUIRE);
     [_completionCondition unlock];
     dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
+    if (cgWait && nvmtl_cg_surface_wait_caller(cgCaller)) [self waitUntilCompleted];
     nvmtl_sc_wait_done(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - sc0);
     nvmtl_hitch_add(NVH_WAITSCHEDULED, t, 0);
 }

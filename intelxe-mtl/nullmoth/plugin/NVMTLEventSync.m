@@ -730,8 +730,13 @@ static void nvmtl_part_published_at_submit(void *ctx) {
     // a CPU page-off may hold while waiting for a mark only this thread releases; a busy lock is retried off this thread).
     // rb7g: other processes wait for the lock: a page-off holding it waits only for GPU fences, and a mark dropped here
     // let a CPU lock right after waitUntilScheduled read the pages before the page-off (cpureader: ~1 frame in 240).
-    for (unsigned i = 0; i < part->nVpub; i++) (void)[part->vpub[i] nvmtlSurfaceOutDirtied:nvmtl_is_ws() ? YES : NO];
-    for (NVMTLTexture *t in part->vpubExtra) (void)[t nvmtlSurfaceOutDirtied:nvmtl_is_ws() ? YES : NO];
+    const BOOL isWs = nvmtl_is_ws();
+    for (unsigned i = 0; i < part->nVpub; i++)
+        if (![part->vpub[i] nvmtlSurfaceOutDirtied:isWs ? YES : NO] && !isWs)
+            __atomic_store_n(&part->owner->_cgUnprotectedSurfaceWrite, YES, __ATOMIC_RELEASE);
+    for (NVMTLTexture *t in part->vpubExtra)
+        if (![t nvmtlSurfaceOutDirtied:isWs ? YES : NO] && !isWs)
+            __atomic_store_n(&part->owner->_cgUnprotectedSurfaceWrite, YES, __ATOMIC_RELEASE);
     part->vpubDone = YES;
     [part->owner nvmtlMarkScheduled];
 }
@@ -1119,8 +1124,15 @@ static int nvmtl_skip_empty_on(void) {
     // it is submitted. WAS: scheduled only after the part completed, which made Apple GL's two surface-writing flushes per
     // frame (Minecraft's blit into its default framebuffer, the swap blit) wait for the GPU in waitUntilScheduled:
     // SCHEDCENSUS 2026-10-29, 2 of the ~10 commits per frame scheduled by the worker after their fence, ~0.95 ms each.
-    for (NVMTLTexture *s in part->surfaces)
-        if (after && s != drawable && !(part->isyncPublish && (nvmtl_part_folded(part, s) || nvmtl_part_vpub(part, s)))) _scheduleAfterPublish = YES;
+    for (NVMTLTexture *s in part->surfaces) {
+        if (after && s != drawable && !(part->isyncPublish && (nvmtl_part_folded(part, s) || nvmtl_part_vpub(part, s))))
+            _scheduleAfterPublish = YES;
+        else if (!nvmtl_is_ws() && s != drawable && part->isyncPublish && nvmtl_part_folded(part, s)) {
+            NVMTLTexture *r = s->_parent ? s->_parent : s;
+            if (r->_surf && !r->_vramOn && !__atomic_load_n(&r->_svDemoted, __ATOMIC_ACQUIRE))
+                __atomic_store_n(&_cgUnprotectedSurfaceWrite, YES, __ATOMIC_RELEASE);
+        }
+    }
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }

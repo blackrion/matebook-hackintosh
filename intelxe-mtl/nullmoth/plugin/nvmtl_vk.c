@@ -161,6 +161,7 @@ static int g_sample_rate_shading;   /* the sampleRateShading feature, enabled wh
 int nvmtl_vk_sample_rate_shading(void) { return g_sample_rate_shading; }
 #include "nvmtl_recover.h"   /* GPU reset recovery: a banned queue replaced on the same device */
 /* device-loss bookkeeping (nvmtl_vk_note_loss) */
+static _Atomic int g_ever_up;
 static _Atomic int g_lost_after_up;
 static _Atomic uint64_t g_up_ns;
 static const char *g_last_submit_who;
@@ -886,8 +887,10 @@ static void nvmtl_guc_hint_env(void)
 }
 static int nvmtl_vk_initialize(void)
 {
-    if (g_state) return g_state == 1 ? 0 : -1;
-    g_state = -1;
+    const int cur = atomic_load_explicit(&g_state, memory_order_acquire);
+    if (cur == 1) return 0;
+    if (cur == -1) return -1;
+    atomic_store_explicit(&g_state, 2, memory_order_release);
     nvmtl_guc_hint_env();
     if (!getenv("NVRM_FLUSH_TIMEOUT_MS")) {
         char budget[32]; snprintf(budget, sizeof budget, "%ld", nvmtl_gpu_wait_budget_ms());
@@ -1453,7 +1456,8 @@ static int nvmtl_vk_initialize(void)
 
     atomic_store(&g_up_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
     nvmtl_pc_init(g_dev, &pp);
-    g_state = 1;
+    atomic_store_explicit(&g_ever_up, 1, memory_order_release);
+    atomic_store_explicit(&g_state, 1, memory_order_release);
     nvlog("vk: GPU reset recovery %s", !nvmtl_recover_on() ? "OFF (NVMTL_GPU_RECOVERY=0) - a lost device disables the backend"
           : panv_recover ? "ON - a banned queue is replaced on the same device (nvmtl_anv_device_recover_v1)"
           : "unavailable - the Vulkan driver has no nvmtl_anv_device_recover_v1; a lost device disables the backend");
@@ -1461,10 +1465,37 @@ static int nvmtl_vk_initialize(void)
           VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), g_qfam);
     return 0;
 }
-static pthread_once_t g_vk_once = PTHREAD_ONCE_INIT;
-static void nvmtl_vk_initialize_once(void) { (void)nvmtl_vk_initialize(); }
-/* 1 once the backend is down in this process: a failed submit or fence wait disabled it, or it never started. */
-int nvmtl_vk_backend_lost(void) { return atomic_load(&g_state) == -1; }   /* (upstream: nvmtl_vk_lost; that name is our recovery path's) */
+static pthread_once_t g_vk_once = PTHREAD_ONCE_INIT;   /* kept for unity-TU host tests that arm fake_init via pthread_once */
+static pthread_mutex_t g_vk_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static void nvmtl_vk_init_cleanup_partial(void)
+{
+    if (g_dev && pvkGetDeviceProcAddr) {
+        PFN_vkDestroyDevice dd = (PFN_vkDestroyDevice)pvkGetDeviceProcAddr(g_dev, "vkDestroyDevice");
+        if (dd) dd(g_dev, NULL);
+    }
+    g_dev = VK_NULL_HANDLE;
+    g_queue = VK_NULL_HANDLE;
+    if (g_inst && pvkGetInstanceProcAddr) {
+        PFN_vkDestroyInstance di = (PFN_vkDestroyInstance)pvkGetInstanceProcAddr(g_inst, "vkDestroyInstance");
+        if (di) di(g_inst, NULL);
+    }
+    g_inst = VK_NULL_HANDLE;
+    g_pdev = VK_NULL_HANDLE;
+    g_qfam = UINT32_MAX;
+    pvkGetInstanceProcAddr = NULL;
+    pvkCreateInstance = NULL;
+    if (g_lib) { dlclose(g_lib); g_lib = NULL; }
+}
+/* 1 once the backend is down in this process: a failed submit or fence wait disabled it, or startup retries ran out.
+ * Never returns 1 while Vulkan is actively initializing (g_state == 2). */
+int nvmtl_vk_backend_lost(void) { return atomic_load_explicit(&g_state, memory_order_acquire) == -1; }   /* (upstream: nvmtl_vk_lost; that name is our recovery path's) */
+/* 1 once Vulkan had initialized successfully in this process and was later lost. Race-free with g_state flipping to -1. */
+int nvmtl_vk_lost_after_up(void)
+{
+    return atomic_load_explicit(&g_lost_after_up, memory_order_acquire) != 0 ||
+           (atomic_load_explicit(&g_state, memory_order_acquire) == -1 &&
+            atomic_load_explicit(&g_ever_up, memory_order_acquire) != 0);
+}
 /* The device was up and then lost, as opposed to never starting. After a loss the Vulkan queue is dead for the rest of the
    process, but the caller still gets command buffers: they record nothing and complete with a "device removed" error,
    as Metal reports a removed GPU, instead of nil (WindowServer asserts on nil and the session goes). */
@@ -1524,9 +1555,47 @@ static void nvmtl_vk_note_loss(const char *where, int vkresult, long waited_ms)
         free(stats);
     }
 }
+#ifdef NVMTL_VK_INIT_TEST_HOOK
+static int (*g_vk_init_test_hook)(void);
+#endif
 int nvmtl_vk_init(void) {
-    pthread_once(&g_vk_once, nvmtl_vk_initialize_once);
-    return g_state == 1 ? 0 : -1;
+    const int fast = atomic_load_explicit(&g_state, memory_order_acquire);
+    if (fast == 1) return 0;
+    if (fast == -1) return -1;
+    pthread_mutex_lock(&g_vk_init_lock);
+    const int st = atomic_load_explicit(&g_state, memory_order_acquire);
+    if (st == 1) { pthread_mutex_unlock(&g_vk_init_lock); return 0; }
+    if (st == -1) { pthread_mutex_unlock(&g_vk_init_lock); return -1; }
+    static const unsigned kBackoffUs[2] = { 25000u, 50000u };
+    int rc = -1;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+#ifdef NVMTL_VK_INIT_TEST_HOOK
+        if (g_vk_init_test_hook) {
+            atomic_store_explicit(&g_state, 2, memory_order_release);
+            rc = g_vk_init_test_hook();
+            if (rc == 0) {
+                atomic_store_explicit(&g_ever_up, 1, memory_order_release);
+                atomic_store_explicit(&g_state, 1, memory_order_release);
+                break;
+            }
+        } else
+#endif
+        {
+            rc = nvmtl_vk_initialize();
+            if (rc == 0) break;
+            nvmtl_vk_init_cleanup_partial();
+        }
+        if (attempt < 2) {
+            nvlog("vk: initialization attempt %u/3 failed in %s - retrying in %u ms",
+                  attempt + 1u, getprogname(), kBackoffUs[attempt] / 1000u);
+#ifndef NVMTL_VK_INIT_TEST_HOOK
+            usleep(kBackoffUs[attempt]);
+#endif
+        }
+    }
+    if (rc != 0) atomic_store_explicit(&g_state, -1, memory_order_release);
+    pthread_mutex_unlock(&g_vk_init_lock);
+    return rc == 0 ? 0 : -1;
 }
 const char *nvmtl_vk_device_name(void) { return g_state == 1 ? g_name : "(vulkan down)"; }
 void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm) {
@@ -8461,7 +8530,7 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
 {
     (void)q;
     if (nvmtl_vk_init()) {
-        if (!atomic_load(&g_lost_after_up)) return nvmtl_cmd_refused(NVMTL_REFUSE_BACKEND_DOWN, 0);
+        if (!nvmtl_vk_lost_after_up()) return nvmtl_cmd_refused(NVMTL_REFUSE_BACKEND_DOWN, 0);
         // The losing thread may still be logging. Never expose the token before stubs are installed.
         pthread_once(&g_stub_once, nvmtl_vk_stub_recording);
         memset(out, 0, sizeof *out); out->dead = 1; out->nobind = 1; out->cb = &g_dead_cb_token;
@@ -8789,8 +8858,9 @@ int nvmtl_vk_cmd_retire_view(nvk_cmdbuf *c, void *view)
 }
 int nvmtl_vk_cmd_attachment_view(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, void **out, uint32_t *w, uint32_t *h)
 {
-    const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
     *out = NULL;
+    if (nvmtl_recording_stopped(c)) return -1;
+    const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
     if (level >= mips || slice >= layers) { nvlog("encoder: apps2 attachment level %u slice %u is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, mips, layers); return -1; }
     *w = img->w >> level ? img->w >> level : 1u; *h = img->h >> level ? img->h >> level : 1u;
     if ((mips <= 1 && layers <= 1) || ((depth || img->mtl_type == 7) && !level && !slice)) {
@@ -9374,15 +9444,17 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(ST_CMD(c, draw), count, n, 0, baseVertex, baseInstance));
 }
 
-void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4]) { pvkCmdSetBlendConstants(c->cb, rgba); }
+void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4]) { if (nvmtl_recording_stopped(c)) return; pvkCmdSetBlendConstants(c->cb, rgba); }
 void nvmtl_vk_cmd_set_stencil_ref(nvk_cmdbuf *c, uint32_t front, uint32_t back)
 {
+    if (nvmtl_recording_stopped(c)) return;
     c->st_ref[0] = front; c->st_ref[1] = back;
     pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, front);
     pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_BACK_BIT, back);
 }
 void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *f, const uint32_t *b)
 {
+    if (nvmtl_recording_stopped(c)) return;
     const uint32_t *o[2] = { f, b }; const VkStencilFaceFlags face[2] = { VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT };
     pvkCmdSetStencilTestEnable(c->cb, enable ? VK_TRUE : VK_FALSE);
     for (int i = 0; i < 2; i++) {
@@ -9397,6 +9469,7 @@ void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *f, cons
 // anyway, so clamping keeps the test's answer.
 int nvmtl_vk_cmd_set_depth_bounds(nvk_cmdbuf *c, int on, float lo, float hi)
 {
+    if (nvmtl_recording_stopped(c)) return 0;
     if (!g_depth_bounds) return on ? -1 : 0;
     lo = !(lo > 0.0f) ? 0.0f : lo > 1.0f ? 1.0f : lo;
     hi = !(hi < 1.0f) ? 1.0f : hi < 0.0f ? 0.0f : hi;
@@ -9407,11 +9480,13 @@ int nvmtl_vk_cmd_set_depth_bounds(nvk_cmdbuf *c, int on, float lo, float hi)
 }
 void nvmtl_vk_cmd_set_depth_bias(nvk_cmdbuf *c, float constant, float slope, float clamp)
 {
+    if (nvmtl_recording_stopped(c)) return;
     pvkCmdSetDepthBiasEnable(c->cb, constant != 0.0f || slope != 0.0f);
     pvkCmdSetDepthBias(c->cb, constant, clamp, slope);
 }
 void nvmtl_vk_cmd_set_line_width(nvk_cmdbuf *c, float w)
 {
+    if (nvmtl_recording_stopped(c)) return;
     if (!g_wide) return;
     float px = !(w >= 1.0f) ? 1.0f : w > 64.0f ? 64.0f : (float)(int)(w + 0.5f);
     pvkCmdSetLineWidth(c->cb, px);
@@ -13684,7 +13759,13 @@ static void nvmtl_destroy_pipe_once(VkPipeline *seen, uint32_t *nseen, uint32_t 
 }
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
 {
-    if (!p || !g_dev) return;
+    if (!p) return;
+    if (!p->pipe && !p->rp && !p->mod && !p->layout && !p->nvar && !p->ag_safe &&
+        !p->ubo_twin && !p->ubo_src && !p->nrpx && !p->shape_identity && !p->ag_src) {
+        memset(p, 0, sizeof *p);
+        return;
+    }
+    if (!g_dev) return;
     VkPipeline seen[64]; uint32_t nseen = 0;
     pthread_mutex_lock(&g_var_lock);
     for (uint32_t i = 0; i < p->nvar; i++) nvmtl_destroy_pipe_once(seen, &nseen, 64, (VkPipeline)p->var[i].pipe);
