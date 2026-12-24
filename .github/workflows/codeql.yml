@@ -40,7 +40,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Select latest Xcode 26 SDK if available
         run: |
@@ -53,7 +53,7 @@ jobs:
 
       - name: Cache kernel SDKs
         id: codeql-sdks-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/external/MacKernelSDK
@@ -87,7 +87,7 @@ jobs:
             .devtools/ci-sdks/vsmc
 
       - name: Cache Intel Xe firmware blobs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             intelxe-mtl/firmware/*.bin
@@ -99,7 +99,7 @@ jobs:
           sh intelxe-mtl/firmware/fetch.sh
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: c-cpp
           build-mode: manual
@@ -123,6 +123,6 @@ jobs:
             bash matebook14-native/drivers/FLMHPlatform/build.sh
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
         with:
           category: "/language:c-cpp"

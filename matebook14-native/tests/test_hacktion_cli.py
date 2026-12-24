@@ -281,6 +281,78 @@ class HacktionCLI(unittest.TestCase):
             self.assertTrue((prebuilt3 / "Vulkan-Headers/include/vulkan/vulkan_core.h").is_file())
             self.assertTrue((prebuilt3 / "MacKernelSDK/Headers/kern.h").is_file())
 
+    def test_pull_ci_verifies_checksums_and_rejects_tamper(self):
+        import hashlib
+        import json
+        from hacktion_lib import dev_runner
+
+        def _make_fake_artifacts(dl_dir: Path, tamper: bool = False) -> None:
+            kb = dl_dir / "kexts-ci-bundle"
+            (kb / "IntelXe.kext/Contents/MacOS").mkdir(parents=True)
+            kbin = kb / "IntelXe.kext/Contents/MacOS/IntelXe"
+            kbin.write_bytes(b"FAKE_KEXT_BIN")
+            ksha = hashlib.sha256(b"FAKE_KEXT_BIN").hexdigest()
+            (kb / "SHA256SUMS.txt").write_text(f"{ksha}  ./IntelXe.kext/Contents/MacOS/IntelXe\n")
+            if tamper:
+                kbin.write_bytes(b"TAMPERED_KEXT")
+
+            ub = dl_dir / "userspace-ci-bundle"
+            (ub / "NVMTLDriver.bundle/Contents/MacOS").mkdir(parents=True)
+            ubin = ub / "NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+            ubin.write_bytes(b"FAKE_NVMTL")
+            ip = ub / "nvmtl_interpose.dylib"
+            ip.write_bytes(b"FAKE_IP")
+            usha = hashlib.sha256(b"FAKE_NVMTL").hexdigest()
+            isha = hashlib.sha256(b"FAKE_IP").hexdigest()
+            (ub / "SHA256SUMS.txt").write_text(
+                f"{usha}  ./NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver\n"
+                f"{isha}  ./nvmtl_interpose.dylib\n"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_ok = Path(tmp) / "bundle-ok"
+            real_run = dev_runner.subprocess.run
+
+            def fake_gh(cmd, *a, **kw):
+                if cmd[0] == "/usr/bin/gh" and cmd[1:3] == ["run", "download"]:
+                    dl_dir = Path(cmd[cmd.index("--dir") + 1])
+                    _make_fake_artifacts(dl_dir, tamper=False)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, *a, **kw)
+
+            with patch.object(dev_runner.shutil, "which", return_value="/usr/bin/gh"), \
+                 patch.object(dev_runner.subprocess, "run", side_effect=fake_gh):
+                rc = self.invoke(
+                    "pull-ci", "--run", "12345", "--repo", "blackrion/matebook-hackintosh",
+                    "--output", str(out_ok), "--json",
+                )
+            self.assertEqual(rc, 0, self.stderr.getvalue())
+            payload = json.loads(self.stdout.getvalue())
+            self.assertEqual(payload["run_id"], "12345")
+            self.assertEqual(payload["kexts"], ["IntelXe.kext"])
+            self.assertTrue((out_ok / "kexts/IntelXe.kext/Contents/MacOS/IntelXe").is_file())
+            self.assertTrue((out_ok / "GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver").is_file())
+            self.assertTrue((out_ok / "SHA256SUMS.txt").is_file())
+
+            # Tampered artifact must be rejected and leave output directory absent.
+            out_bad = Path(tmp) / "bundle-bad"
+
+            def fake_gh_tamper(cmd, *a, **kw):
+                if cmd[0] == "/usr/bin/gh" and cmd[1:3] == ["run", "download"]:
+                    dl_dir = Path(cmd[cmd.index("--dir") + 1])
+                    _make_fake_artifacts(dl_dir, tamper=True)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, *a, **kw)
+
+            with patch.object(dev_runner.shutil, "which", return_value="/usr/bin/gh"), \
+                 patch.object(dev_runner.subprocess, "run", side_effect=fake_gh_tamper):
+                rc_bad = self.invoke(
+                    "pull-ci", "--run", "12346", "--repo", "blackrion/matebook-hackintosh",
+                    "--output", str(out_bad),
+                )
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(out_bad.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
