@@ -192,6 +192,33 @@ class HacktionCLI(unittest.TestCase):
                 )
                 self.assertIn("DYLD_INSERT_LIBRARIES", self.stdout.getvalue())
 
+    def test_bootstrap_replaces_symlink_without_overwriting_target(self):
+        from hacktion_lib import dev_runner
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_file = root / "system_lib.dylib"
+            target_file.write_bytes(b"SYSTEM_ORIGINAL")
+            prebuilt = root / "prebuilt"
+            prebuilt.mkdir()
+            link = prebuilt / "libnvmtl_translate.dylib"
+            link.symlink_to(target_file)
+
+            def fake_run(cmd, *a, **kw):
+                # Simulate gh release download writing a fresh asset into --dir.
+                if "--dir" in cmd:
+                    dl_dir = Path(cmd[cmd.index("--dir") + 1])
+                    (dl_dir / "libnvmtl_translate.dylib").write_bytes(b"DOWNLOADED_NEW")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(dev_runner.shutil, "which", return_value="/usr/bin/gh"), \
+                 patch.object(dev_runner.subprocess, "run", side_effect=fake_run):
+                st, _ = dev_runner._try_github_download(prebuilt, "toolchain-cache", "blackrion/matebook-hackintosh")
+            self.assertEqual(st, "downloaded")
+            self.assertFalse(link.is_symlink())
+            self.assertEqual(link.read_bytes(), b"DOWNLOADED_NEW")
+            self.assertEqual(target_file.read_bytes(), b"SYSTEM_ORIGINAL")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import zipfile
 
 if __package__:
     from .paths import FASTBUILD, INTELXE_REPO, ROOT, _guard_output_path, _resolve_caller_path
@@ -248,11 +250,32 @@ def _ensure_symlink(link_path: Path, target: Path) -> None:
     link_path.symlink_to(target.resolve())
 
 
+def _unlink_top_symlinks(archive_members: list[str], dest_dir: Path) -> None:
+    top_names: set[str] = set()
+    for raw in archive_members:
+        norm = raw.lstrip("./")
+        if not norm:
+            continue
+        parts = Path(norm).parts
+        if not parts or ".." in parts or Path(raw).is_absolute():
+            raise ValueError(f"Unsafe archive member path refused: {raw}")
+        top_names.add(parts[0])
+    for top in top_names:
+        cand = dest_dir / top
+        if cand.is_symlink():
+            cand.unlink()
+
+
 def _extract_archive_into(archive: Path, dest_dir: Path) -> None:
     name = archive.name.lower()
     if name.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar")):
+        if not name.endswith(".tar.zst"):
+            with tarfile.open(archive, "r:*") as tf:
+                _unlink_top_symlinks(tf.getnames(), dest_dir)
         subprocess.run(["tar", "-xf", str(archive), "-C", str(dest_dir)], check=True)
     elif name.endswith(".zip"):
+        with zipfile.ZipFile(archive, "r") as zf:
+            _unlink_top_symlinks(zf.namelist(), dest_dir)
         subprocess.run(["unzip", "-qo", str(archive), "-d", str(dest_dir)], check=True)
 
 
@@ -300,7 +323,19 @@ def _try_github_download(prebuilt_dir: Path, tag: str, repo: str | None) -> tupl
                 _extract_archive_into(item, prebuilt_dir)
             elif item.is_file():
                 dst = prebuilt_dir / item.name
-                shutil.copy2(item, dst)
+                if dst.is_symlink():
+                    dst.unlink()
+                elif dst.is_dir():
+                    shutil.rmtree(dst)
+                fd, staged_name = tempfile.mkstemp(dir=str(prebuilt_dir), prefix=f".{item.name}.")
+                os.close(fd)
+                staged = Path(staged_name)
+                try:
+                    shutil.copy2(item, staged)
+                    os.replace(staged, dst)
+                except BaseException:
+                    staged.unlink(missing_ok=True)
+                    raise
         return "downloaded", f"fetched release '{tag}' via {method}"
 
 

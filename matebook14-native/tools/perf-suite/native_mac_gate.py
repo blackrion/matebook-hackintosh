@@ -566,10 +566,12 @@ def live(fast=False):
         return verdict(bool(re.search(r"com\.flmh\.FLMHPlatform \(1\.0\.0\)", raw))
                        and "FLMHHybridPM" not in raw), lines
 
-    # Overlap slow log show + non-invasive telemetry with probe execution in a background pool.
+    # Overlap non-invasive telemetry with probe execution in a background pool.
+    # In --live mode, run the kernel log audit AFTER exercised workloads complete so errors
+    # emitted during burst/Metal/audio/HID probes are never missed.
     log_window = "2m" if fast else "10m"
     with ThreadPoolExecutor(max_workers=10) as bg:
-        fut_logs = bg.submit(audit_logs_combined, log_window)
+        fut_logs = bg.submit(audit_logs_combined, log_window) if fast else None
         fut_plat = bg.submit(_platform_loaded)
         fut_proc = bg.submit(processes)
         fut_disp = bg.submit(display)
@@ -599,6 +601,13 @@ def live(fast=False):
             fut_sched = bg.submit(schedule)
             fut_audio = bg.submit(benchmark, root, PROBES[3], probe_bins.get(PROBES[3]))
             fut_hid_probe = bg.submit(benchmark, root, PROBES[4], probe_bins.get(PROBES[4]))
+            # Wait for remaining active probes before collecting the post-workload log audit.
+            for fut in (fut_sched, fut_audio, fut_hid_probe):
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+            fut_logs = bg.submit(audit_logs_combined, log_window)
 
         add(3, "loaded", fut_proc.result)
         def _sandbox_log():

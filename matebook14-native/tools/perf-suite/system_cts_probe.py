@@ -144,6 +144,18 @@ def _walk_ioreg_dicts(node):
             yield from _walk_ioreg_dicts(item)
 
 
+def _root_disk_smart_status():
+    raw = command("diskutil", "info", "-plist", "/")
+    if not raw or not raw.startswith("<?xml"):
+        return None
+    try:
+        info = plistlib.loads(raw.encode("utf-8"))
+    except Exception:
+        return None
+    status = info.get("SMARTStatus") if isinstance(info, dict) else None
+    return status.strip() if isinstance(status, str) and status.strip() else None
+
+
 def nvme():
     raw = command("ioreg", "-r", "-c", "IONVMeBlockStorageDevice", "-a")
     if raw.startswith("<?xml"):
@@ -151,10 +163,10 @@ def nvme():
             items = plistlib.loads(raw.encode("utf-8"))
         except Exception:
             items = []
+        nodes = [n for n in _walk_ioreg_dicts(items) if n.get("IOObjectClass") == "IONVMeBlockStorageDevice"]
+        smart_health = _root_disk_smart_status() if len(nodes) == 1 else None
         rows = []
-        for node in _walk_ioreg_dicts(items):
-            if node.get("IOObjectClass") != "IONVMeBlockStorageDevice":
-                continue
+        for node in nodes:
             row = {}
             model = node.get("Model Number")
             if isinstance(model, str) and model.strip():
@@ -163,7 +175,12 @@ def nvme():
             if isinstance(rev, str) and rev.strip():
                 row["device_revision"] = rev.strip()
             if "SMART Capable" in node:
-                row["smart_status"] = "Verified" if node.get("SMART Capable") else "Not Supported"
+                capable = bool(node.get("SMART Capable"))
+                row["smart_capable"] = capable
+                if not capable:
+                    row["smart_status"] = "Not Supported"
+                elif smart_health:
+                    row["smart_status"] = smart_health
             if "TRIM Support" in node:
                 row["spnvme_trim_support"] = "Yes" if node.get("TRIM Support") else "No"
             if row:
