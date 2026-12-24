@@ -62,4 +62,55 @@ int main() {
 	t.verticalBlankingExtension = 1803; expect("blanking extension");
 	fb.fVrrAllowed = false;
 	t.verticalBlankingExtension = 1803; expect("variable refresh not available");
+
+	// Opt-in HDR / EDR timing check (default fHdrAllowed=false stays 100% SDR-only)
+	xetiming::Config hdrCfg = {};
+	hdrCfg.fUma = true;
+	hdrCfg.fScalerPublished = true;
+	hdrCfg.fVrrAllowed = true;
+	hdrCfg.fVrrCapable = true;
+	hdrCfg.fHomeOwned = 0;
+	hdrCfg.fWidth = 2880; hdrCfg.fHeight = 1920;
+	hdrCfg.fHT = 3250; hdrCfg.fVT = 2048;
+	hdrCfg.fVrrMinHz = 48; hdrCfg.fVrrMaxHz = 120;
+	hdrCfg.fPclk = 798720000ull; hdrCfg.fPclkMax = 798720000ull;
+	hdrCfg.fLinkRateKhz = 810000u; // HBR3 4-lane = 25.92 Gbps payload
+	hdrCfg.fLinkLanes = 4u;
+
+	IODetailedTimingInformationV2 edo = {};
+	edo.horizontalActive = 2880; edo.horizontalBlanking = 370;
+	edo.verticalActive = 1920; edo.verticalBlanking = 128;
+	edo.pixelClock = 798720000ull;
+	edo.pixelEncoding = 0x0001; // RGB444
+	edo.bitsPerColorComponent = 0x0004; // 10-bpc
+	edo.colorimetry = 0x0105; // Native | DCIP3 | BT2020
+	edo.dynamicRange = kIORangeDynamicRangeHDR10;
+
+	// Default fHdrAllowed=false refuses HDR10
+	assert(xetiming::progCheck(hdrCfg, edo) && !strcmp(xetiming::progCheck(hdrCfg, edo), "HDR"));
+	// Opt-in fHdrAllowed=true admits valid HDR10 + TraditionalGammaHDR
+	assert(!xetiming::progCheck(hdrCfg, edo, true));
+	edo.dynamicRange = kIORangeDynamicRangeSDR | kIORangeDynamicRangeHDR10;
+	assert(!xetiming::progCheck(hdrCfg, edo, true));
+	edo.dynamicRange = kIORangeDynamicRangeTraditionalGammaHDR;
+	assert(!xetiming::progCheck(hdrCfg, edo, true));
+	// Dolby Vision remains rejected even with fHdrAllowed=true
+	edo.dynamicRange = kIORangeDynamicRangeDolbyNormalMode;
+	assert(xetiming::progCheck(hdrCfg, edo, true) && !strcmp(xetiming::progCheck(hdrCfg, edo, true), "HDR"));
+	edo.dynamicRange = kIORangeDynamicRangeDolbyTunnelMode;
+	assert(xetiming::progCheck(hdrCfg, edo, true) && !strcmp(xetiming::progCheck(hdrCfg, edo, true), "HDR"));
+	// Pixel format / bpc / colorimetry / DP link bandwidth boundaries
+	edo.dynamicRange = kIORangeDynamicRangeHDR10;
+	edo.pixelEncoding = 0x0002; // non-RGB
+	assert(!strcmp(xetiming::progCheck(hdrCfg, edo, true), "HDR pixel encoding"));
+	edo.pixelEncoding = 0x0001;
+	edo.bitsPerColorComponent = 0x0008; // 12-bpc unsupported
+	assert(!strcmp(xetiming::progCheck(hdrCfg, edo, true), "HDR bpc"));
+	edo.bitsPerColorComponent = 0x0004;
+	edo.colorimetry = 0x0010; // xvYCC unsupported
+	assert(!strcmp(xetiming::progCheck(hdrCfg, edo, true), "HDR colorimetry"));
+	edo.colorimetry = 0x0105;
+	// HBR2 4-lane (17.28 Gbps) cannot carry 798.72 MHz * 30 bpp (23.96 Gbps)
+	hdrCfg.fLinkRateKhz = 540000u;
+	assert(!strcmp(xetiming::progCheck(hdrCfg, edo, true), "HDR link bandwidth"));
 }

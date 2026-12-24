@@ -81,13 +81,66 @@ int main() {
     packedTraceTest();
     transactionMatrix();
     constexpr uint64_t kRghaMask = 0x0004000400000000ull;
+    static_assert(kIopPixelFormatRgha == kRghaMask, "RGhA IOP pixel format mask");
     assert(iopPixelFormatMask(false, false) == kIopPixelFormatsLegacy);
     assert(iopPixelFormatMask(false, true) == kIopPixelFormatsLegacy);
+    assert(iopPixelFormatMask(false, true, true) == kIopPixelFormatsLegacy); // BMG zero regression even with hdrReady
     assert(iopPixelFormatMask(true, false) == (kIopPixelFormatsLegacy | kIopPixelFormatBgra));
     assert((iopPixelFormatMask(true, false) & kIopPixelFormatL10r) == 0);
     assert((iopPixelFormatMask(true, false) & kRghaMask) == 0);
     assert(iopPixelFormatMask(true, true) == (kIopPixelFormatsLegacy | kIopPixelFormatBgra | kIopPixelFormatL10r));
     assert((iopPixelFormatMask(true, true) & kRghaMask) == 0);
+    assert(iopPixelFormatMask(true, false, true) == (kIopPixelFormatsLegacy | kIopPixelFormatBgra | kIopPixelFormatRgha));
+    assert(iopPixelFormatMask(true, true, true) == (kIopPixelFormatsLegacy | kIopPixelFormatBgra | kIopPixelFormatL10r | kIopPixelFormatRgha));
+
+    // Presence probe (reason=203 root-cause guard) & scanout geometry for 4-bpp vs 8-bpp RGhA
+    assert(isPresenceProbe(0, 0, 0, 0, 0));
+    assert(!isPresenceProbe(4, 0, 0, 0, 0));
+    assert(!isPresenceProbe(0, 4096, 2880, 1920, 11520));
+    assert(scanoutGeometryOk(2880, 1920, 11520, 11520ull * 1920, 2880, 1920, 11520, false));
+    assert(!scanoutGeometryOk(2880, 1920, 23040, 23040ull * 1920, 2880, 1920, 11520, false)); // rejected without hdrReady
+    assert(scanoutGeometryOk(2880, 1920, 23040, 23040ull * 1920, 2880, 1920, 11520, true));   // 8-bpp RGhA admitted with hdrReady
+    assert(!scanoutGeometryOk(2880, 1920, 23040, 23040ull * 1920 - 1, 2880, 1920, 11520, true)); // short buffer
+    assert(!scanoutGeometryOk(2880, 1920, 23000, 23000ull * 1920, 2880, 1920, 11520, true)); // pitch < w*8 / unaligned
+
+    // Dirty-bit taxonomy (other_dirty=0x101 = plane0 | timestamp -> 0 unknown bits)
+    assert(unknownDirtyBits(0x101ull) == 0ull);
+    assert(unknownDirtyBits(0x10101ull) == 0ull);
+    assert(unknownDirtyBits(0x6e0ull) == 0ull);
+    assert(unknownDirtyBits(0x901ull) == 0x800ull);
+
+    // FP16 RGhA (cpp == 8) opt-in admission & bounds validation; w30r strictly excluded from direct scanout
+    {
+        Request rghaReq = {7, 0, kFmtRgha, 64, 16, 512, 8, 8192, true, false, false};
+        Surface rghaSurf = {1, 64, 16, 512, 7, kFmtRgha};
+        assert(requestFormat(rghaReq, true, true) == Format);
+        assert(requestFormat(rghaReq, true, true, false) == Format);
+        assert(requestFormat(rghaReq, true, false, true) == Ok);
+        assert(validate(rghaReq, rghaSurf, true, 8192, 0, 0, 8) == Ok);
+        assert(validate(rghaReq, rghaSurf, true, 8192, 0, 0, 4) == Format);
+        // Undersized pitch for 8 B/px (would pass pitch/4 but MUST fail pitch/8)
+        rghaReq.pitch = 256; rghaSurf.pitch = 256;
+        assert(validate(rghaReq, rghaSurf, true, 8192, 0, 0, 8) == Bounds);
+        // Unaligned pitch for 8 B/px
+        rghaReq.pitch = 516; rghaSurf.pitch = 516; rghaReq.bytes = 12288;
+        assert(validate(rghaReq, rghaSurf, true, 12288, 0, 0, 8) == Bounds);
+        // Wrong cpp=8 for BGRA/l10r/w30r must be rejected even with hdrReady
+        Request bad8 = {7, 0, kFmtL10r, 64, 16, 512, 8, 8192, true, false, false};
+        assert(requestFormat(bad8, true, true, true) == Format);
+        bad8.format = kFmtW30r;
+        assert(requestFormat(bad8, true, true, true) == Format);
+
+        assert(primaryRgha(true, 0, true, kFmtRgha, 8));
+        assert(!primaryRgha(true, 0, false, kFmtRgha, 8));
+        assert(!primaryRgha(false, 0, true, kFmtRgha, 8)); // BMG
+        assert(!primaryRgha(true, 1, true, kFmtRgha, 8));  // non-primary head
+        assert(!primaryRgha(true, 0, true, kFmtRgha, 4));  // wrong cpp
+        assert(!primaryHdr(true, 0, true, true, kFmtW30r, 4)); // w30r never direct scanout
+        assert(firstTileHdr(0, false, true, kFmtRgha, 8, true, true));
+        assert(firstTileHdr(4, false, true, kFmtRgha, 8, true, true));
+        assert(!firstTileHdr(1, false, true, kFmtRgha, 8, true, true));
+        assert(!firstTileHdr(4, true, true, kFmtW30r, 4, true, true));
+    }
     for (unsigned op = 0; op <= 4; ++op) {
         constexpr unsigned l10r = 0x6c313072;
         assert(firstTile10(op, true, l10r, 4, true, true) == (op == 0 || op == 4));

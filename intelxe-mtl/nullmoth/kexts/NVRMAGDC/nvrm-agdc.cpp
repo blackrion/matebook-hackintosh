@@ -85,12 +85,30 @@ static int    gAgdcK5LastRefusedIdx = -1;
 // its display pipes, so a change takes effect at the next WindowServer start. Default 0; boot-arg nmxgamma=1 sets 1.
 static int    gAgdcGamma = 0;
 static SInt64 gAgdcGammaAnswers = 0;
+#ifdef NMX_AGDC
+static bool nvdaAgdcBoolProp(IOService *fb, const char *key)
+{
+    if (!fb) return false;
+    OSObject *o = fb->copyProperty(key);
+    const bool v = (o == kOSBooleanTrue);
+    OSSafeReleaseNULL(o);
+    return v;
+}
+static uint32_t nvdaAgdcU32Prop(IOService *fb, const char *key)
+{
+    if (!fb) return 0;
+    OSObject *o = fb->copyProperty(key);
+    OSNumber *n = OSDynamicCast(OSNumber, o);
+    const uint32_t v = n ? n->unsigned32BitValue() : 0;
+    OSSafeReleaseNULL(o);
+    return v;
+}
+#endif
 static uint32_t nvdaAgdcGammaSize(IOService *fb)
 {
 #ifdef NMX_AGDC
     if (!gAgdcGamma || !fb) return 0;
-    OSObject *o = fb->copyProperty("IntelXeFBPipeGammaSize"); OSNumber *n = OSDynamicCast(OSNumber, o);
-    uint32_t v = n ? n->unsigned32BitValue() : 0; OSSafeReleaseNULL(o);
+    const uint32_t v = nvdaAgdcU32Prop(fb, "IntelXeFBPipeGammaSize");
     return (v >= 2 && v <= 4096) ? v : 0;
 #else
     return 0;
@@ -100,13 +118,51 @@ static uint32_t nvdaAgdcPixelFormats(IOService *fb)
 {
 #ifdef NMX_AGDC
     if (!fb) return NVK5_PIXFMT_BGRA;
-    OSObject *o = fb->copyProperty("IntelXeFBPacked10");
-    const bool packed10 = (o == kOSBooleanTrue);
-    OSSafeReleaseNULL(o);
-    return packed10 ? (NVK5_PIXFMT_BGRA | NVK5_PIXFMT_L10R) : NVK5_PIXFMT_BGRA;
+    uint32_t fmt = NVK5_PIXFMT_BGRA;
+    if (nvdaAgdcBoolProp(fb, "IntelXeFBPacked10")) fmt |= NVK5_PIXFMT_L10R;
+    // Opt-in HDR/EDR: advertise FP16 RGhA only when the framebuffer explicitly publishes IntelXeFBHdrReady=true.
+    if (nvdaAgdcBoolProp(fb, "IntelXeFBHdrReady")) fmt |= NVK5_PIXFMT_RGHA;
+    return fmt;
 #else
     (void)fb;
     return NVK5_PIXFMT_BGRA;
+#endif
+}
+static void nvdaAgdcPopulateColor(IOService *fb, struct nvk5_head *h)
+{
+    h->bitsPerColorComponent = 0;
+    h->colorimetry = 0;
+    h->dynamicRange = 0;
+    h->reserved = 0;
+    h->linearizationSize = 0;
+    h->cscCaps = 0;
+#ifdef NMX_AGDC
+    if (!fb) return;
+    const bool hdrReady = nvdaAgdcBoolProp(fb, "IntelXeFBHdrReady");
+    const bool wideColor = nvdaAgdcBoolProp(fb, "IntelXeFBWideColor");
+    if (!hdrReady && !wideColor) return; // Default SDR path: 0 -> legacy bit-for-bit identical 0x921/0x711 answers
+    const bool packed10 = nvdaAgdcBoolProp(fb, "IntelXeFBPacked10");
+    if (hdrReady) {
+        const uint32_t bpcProp = nvdaAgdcU32Prop(fb, "IntelXeFBBitsPerComponent");
+        h->bitsPerColorComponent = (bpcProp == 8u) ? NVK5_BPC_8 : NVK5_BPC_10;
+        const uint32_t colProp = nvdaAgdcU32Prop(fb, "IntelXeFBColorimetry") & 0x03A7u;
+        h->colorimetry = colProp ? (uint16_t)colProp
+                                 : (uint16_t)(NVK5_COLORIMETRY_NATIVE_RGB | NVK5_COLORIMETRY_DCIP3 | NVK5_COLORIMETRY_BT2020);
+        const uint32_t drProp = nvdaAgdcU32Prop(fb, "IntelXeFBDynamicRange") & 0x0033u;
+        h->dynamicRange = drProp ? (uint16_t)drProp : (uint16_t)(NVK5_DR_SDR | NVK5_DR_HDR10);
+        if (gAgdcGamma) {
+            const uint32_t lin = nvdaAgdcU32Prop(fb, "IntelXeFBPipeDegammaSize");
+            if (lin >= 2 && lin <= 4096) h->linearizationSize = lin;
+        }
+        const uint32_t csc = nvdaAgdcU32Prop(fb, "IntelXeFBPipeCscCap");
+        h->cscCaps = csc ? csc : (nvdaAgdcBoolProp(fb, "IntelXeFBPipeCtm") ? NVK5_CSC_TYPE_DEFAULT : 0u);
+    } else if (wideColor) {
+        h->bitsPerColorComponent = packed10 ? NVK5_BPC_10 : NVK5_BPC_8;
+        h->colorimetry = (uint16_t)(NVK5_COLORIMETRY_NATIVE_RGB | NVK5_COLORIMETRY_DCIP3);
+        h->dynamicRange = NVK5_DR_SDR;
+    }
+#else
+    (void)fb;
 #endif
 }
 
@@ -132,6 +188,7 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
         OSSafeReleaseNULL(o);
         h[i].t = have ? t[i] : NULL; h[i].tBytes = tBytes; h[i].gammaSize = nvdaAgdcGammaSize(slot[i]);
         h[i].pixelFormats = nvdaAgdcPixelFormats(slot[i]);
+        nvdaAgdcPopulateColor(slot[i], &h[i]);
     }
     int why = 0; int32_t idx = -1;
     int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, h, nh, &why, &idx);
@@ -151,6 +208,14 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
     if (r == NVK5_R_CAPS) { OSAddAtomic64(1, &gAgdcK5Caps); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5CapsMask); return kIOReturnSuccess; }
     if (r == NVK5_R_GAMMA) {
         if (OSAddAtomic64(1, &gAgdcGammaAnswers) < 4) FBLOG("AGDC K5: pipe gamma capability answered for index %d: 3-channel 10-bit table of %u entries", idx, h[idx].gammaSize);
+        return kIOReturnSuccess;
+    }
+    if (r == NVK5_R_LINEARIZATION || r == NVK5_R_CSC) {
+        if (gAgdcLogged < 40) {
+            gAgdcLogged++;
+            FBLOG("AGDC K5: %s capability answered for index %d (val %u)", r == NVK5_R_LINEARIZATION ? "linearization" : "CSC",
+                  idx, r == NVK5_R_LINEARIZATION ? h[idx].linearizationSize : h[idx].cscCaps);
+        }
         return kIOReturnSuccess;
     }
     if (r == NVK5_R_UNSUPPORTED) return kIOReturnUnsupported;
@@ -448,9 +513,14 @@ static int nmxagdc_heads_sysctl SYSCTL_HANDLER_ARGS
         OSSafeReleaseNULL(o);
         const int bad = d ? nvk5_timing_bad(t, tb) : -1;
         const uint32_t pixfmt = nvdaAgdcPixelFormats(tab[i]);
+        struct nvk5_head hc = {};
+        nvdaAgdcPopulateColor(tab[i], &hc);
         if (bad == 0)
-            HP("  K5: link timing %ux%u, %u Hz pixel clock, %u.%03u Hz; plane scaler %ux%u at 1:1 (pixfmt 0x%x)\n", t[NVK5_T_HVIS], t[NVK5_T_VVIS],
-               t[NVK5_T_PCLK], t[NVK5_T_REFRESH_MHZ] / 1000, t[NVK5_T_REFRESH_MHZ] % 1000, t[NVK5_T_HVIS], t[NVK5_T_VVIS], pixfmt);
+            HP("  K5: link timing %ux%u, %u Hz pixel clock, %u.%03u Hz; plane scaler %ux%u at 1:1 (pixfmt 0x%x bpc 0x%x col 0x%x dr 0x%x lin %u csc 0x%x)\n",
+               t[NVK5_T_HVIS], t[NVK5_T_VVIS], t[NVK5_T_PCLK], t[NVK5_T_REFRESH_MHZ] / 1000, t[NVK5_T_REFRESH_MHZ] % 1000,
+               t[NVK5_T_HVIS], t[NVK5_T_VVIS], pixfmt, hc.bitsPerColorComponent ? hc.bitsPerColorComponent : NVK5_BPC_8,
+               hc.colorimetry ? hc.colorimetry : NVK5_COLORIMETRY_NATIVE_RGB, hc.dynamicRange ? hc.dynamicRange : NVK5_DR_SDR,
+               hc.linearizationSize, hc.cscCaps);
         else HP("  K5: %s -- 0x921/0x711 for this index are refused (IOPresentment gets no capabilities for it)\n",
                 bad < 0 ? "no NVRMTiming" : "NVRMTiming invalid");
         const uint32_t g = nvdaAgdcGammaSize(tab[i]);
