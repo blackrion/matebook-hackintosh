@@ -36,6 +36,9 @@ static int gTile4 = 1;
 #include "IntelXeBacklight.h"
 #include "IntelXePanel.hpp"
 #include "IntelXeCtm.hpp"
+#include "IntelXeDmc.hpp"
+#include "IntelXePsr.hpp"
+#include "mtl_dmc_fw.inc"
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
 static_assert(intelxebl::panelTFT == kPanelTFTConnect, "Apple panel sense ABI");
 #include "IntelXeLink.h"
@@ -730,6 +733,155 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		marker->registerService(kIOServiceSynchronous);
 		gBacklight.published.set(1);
 	}
+	bool fDmcOptIn = false;
+	xedmc::State fDmcState = {};
+	bool fPsrOptIn = false;
+	volatile bool fPsrActive = false;
+	xepsr::Caps fPsrCaps = {};
+	xepsr::State fPsrState = {};
+	volatile uint32_t fPsrIdleSamples = 0;
+	volatile uint32_t fPsrExits = 0;
+	uint32_t psrVblankUs() const {
+		const uint64_t pclk = fPclkCur ? fPclkCur : fPclk;
+		const uint32_t vt = fModeVT ? fModeVT : fVT;
+		if (!pclk || !fHT || vt <= fHeight) return 0;
+		return (uint32_t)((uint64_t)(vt - fHeight) * fHT * 1000000ull / pclk);
+	}
+	bool psrAuxWriteLocked(uint32_t addr, uint8_t val) {
+		if (!fUma || !fInternalPanel || !fAux || !fRegs || fSysSuspended || fRestorePending) return false;
+		const uint32_t ctl = rd(fAux);
+		if (ctl == ~0u) return false;
+		if (!(ctl & AUX_POWER_REQUEST)) { wr(fAux, ctl | AUX_POWER_REQUEST); IODelay(1200); }
+		const bool ok = dpcdAt(fAux, addr, &val, 1, true) == 0;
+		if (!(ctl & AUX_POWER_REQUEST)) wr(fAux, rd(fAux) & ~AUX_POWER_REQUEST);
+		return ok;
+	}
+	void dmcInitStateLocked() {
+		if (!fUma) return;
+		fDmcState.enabled = fDmcOptIn;
+		fDmcState.embedded = kMtlDmcFwEmbedded;
+		if (!fDmcOptIn) {
+			fDmcState.failReason = xedmc::FailReason::NotEnabled;
+			if (kMtlDmcFwEmbedded && kMtlDmcFwSize) {
+				xedmc::Parsed parsed = {};
+				xedmc::State probe = fDmcState;
+				if (xedmc::parse(kMtlDmcFw, kMtlDmcFwSize, xedmc::kWildcard, xedmc::kWildcard, parsed, probe)) {
+					fDmcState.version = probe.version;
+					fDmcState.date = probe.date;
+					fDmcState.mainSize = probe.mainSize;
+					fDmcState.pipeASize = probe.pipeASize;
+					fDmcState.mainHandlers = probe.mainHandlers;
+					fDmcState.pipeAHandlers = probe.pipeAHandlers;
+					fDmcState.handlers = probe.handlers;
+					fDmcState.mainStartMmio = probe.mainStartMmio;
+					fDmcState.pipeAStartMmio = probe.pipeAStartMmio;
+					fDmcState.payloadDigest = probe.payloadDigest;
+					fDmcState.parsed = true;
+				}
+			}
+			return;
+		}
+	}
+	bool dmcLoadLocked(const char *why) {
+		if (!fUma || !fRegs || fStopping || fSysSuspended) return false;
+		fDmcState.enabled = fDmcOptIn;
+		fDmcState.embedded = kMtlDmcFwEmbedded;
+		if (!fDmcOptIn) {
+			fDmcState.failReason = xedmc::FailReason::NotEnabled;
+			return false;
+		}
+		if (!kMtlDmcFwEmbedded || !kMtlDmcFwSize) {
+			fDmcState.loaded = false;
+			fDmcState.failReason = xedmc::FailReason::NoFirmware;
+			++fDmcState.failures;
+			FBLOG("dmc (%s): skipped, mtl_dmc.bin not embedded", why);
+			return false;
+		}
+		if (rd(0x46070) == ~0u) {
+			fDmcState.loaded = false;
+			fDmcState.failReason = xedmc::FailReason::HardwareInaccessible;
+			++fDmcState.failures;
+			FBLOG("dmc (%s): hardware inaccessible", why);
+			return false;
+		}
+		const bool ok = xedmc::parseAndLoad(kMtlDmcFw, kMtlDmcFwSize, xedmc::kWildcard, xedmc::kWildcard,
+		    fDmcState, [this](uint32_t off, uint32_t val) { wr(off, val); });
+		FBLOG("dmc (%s): %s ver=%u.%u main=%uB pipeA=%uB handlers=%u writes=%u reason=%s",
+		    why, ok ? "loaded" : "failed", fDmcState.versionMajor(), fDmcState.versionMinor(),
+		    fDmcState.mainSize, fDmcState.pipeASize, fDmcState.handlers, fDmcState.writesIssued,
+		    xedmc::failReasonName(fDmcState.failReason));
+		return ok;
+	}
+	void psrProbeCapsLocked() {
+		if (!fUma) return;
+		fPsrState.optInEnabled = fPsrOptIn;
+		const bool v070 = (fRxValid & (1u << 4)) != 0;
+		const bool v071 = (fRxValid & (1u << 5)) != 0;
+		fPsrCaps = xepsr::parseCaps(fRx[4], fRx[5], v070, v071);
+		if (!fPsrOptIn) fPsrState.lastReason = xepsr::Reason::OptInDisabled;
+	}
+	bool psrDisableLocked(const char *why) {
+		if (!fUma || !fRegs || fPipe != 0) {
+			__atomic_store_n(&fPsrActive, false, __ATOMIC_RELEASE);
+			return true;
+		}
+		if (!fPsrState.active && !__atomic_load_n(&fPsrActive, __ATOMIC_ACQUIRE)) return true;
+		const bool ok = xepsr::disable(fPipe, fPsrState,
+		    [this](uint32_t r) { return rd(r); },
+		    [this](uint32_t r, uint32_t v) { wr(r, v); },
+		    [this](uint32_t a, uint8_t v) { return psrAuxWriteLocked(a, v); },
+		    [](uint32_t us) { IODelay(us); });
+		__atomic_store_n(&fPsrActive, false, __ATOMIC_RELEASE);
+		FBLOG("psr (%s): disabled ok=%u reason=%s status=0x%08x timeouts=%u",
+		    why, ok, xepsr::reasonName(fPsrState.lastReason), fPsrState.lastStatus, fPsrState.exitTimeouts);
+		return ok;
+	}
+	bool psrEnableLocked(const char *why) {
+		if (!fUma || !fRegs) return false;
+		fPsrState.optInEnabled = fPsrOptIn;
+		if (fStopping || fSysSuspended || fRestorePending || fBlanked) return false;
+		xepsr::Reason reason = xepsr::Reason::Ok;
+		const bool vrrBusy = fVrrOn || fVrrArming;
+		if (!xepsr::canEnable(fPsrCaps, fUma, fInternalPanel, fPipe, vrrBusy, fPsrOptIn, psrVblankUs(), &reason)) {
+			fPsrState.vrrBlocked = (reason == xepsr::Reason::BlockedByVrr);
+			fPsrState.lastReason = reason;
+			return false;
+		}
+		if (fPsrState.active) return true;
+		const bool ok = xepsr::enablePsr1(fPipe, fPsrCaps, fPsrState,
+		    [this](uint32_t r) { return rd(r); },
+		    [this](uint32_t r, uint32_t v) { wr(r, v); },
+		    [this](uint32_t a, uint8_t v) { return psrAuxWriteLocked(a, v); },
+		    [](uint32_t us) { IODelay(us); });
+		__atomic_store_n(&fPsrActive, ok && fPsrState.active, __ATOMIC_RELEASE);
+		FBLOG("psr (%s): %s ctl=0x%08x dpcd170=0x%02x setup=%uus vblank=%uus reason=%s",
+		    why, ok ? "enabled" : "failed", fPsrState.lastCtl, fPsrState.lastDpcd170,
+		    fPsrCaps.setupTimeUs, psrVblankUs(), xepsr::reasonName(fPsrState.lastReason));
+		return ok;
+	}
+	void psrSyncLocked(const char *why) {
+		if (!fUma) return;
+		if (fVrrOn || fVrrArming) {
+			fPsrState.vrrBlocked = fPsrOptIn;
+			if (fPsrState.active) psrDisableLocked(why);
+			else if (fPsrOptIn) fPsrState.lastReason = xepsr::Reason::BlockedByVrr;
+			return;
+		}
+		fPsrState.vrrBlocked = false;
+		if (fPsrOptIn && !fStopping && !fSysSuspended && !fRestorePending && !fBlanked)
+			(void)psrEnableLocked(why);
+	}
+	void psrNotifyActivity() {
+		if (!fUma || fPipe != 0 || !fRegs || !__atomic_load_n(&fPsrActive, __ATOMIC_ACQUIRE)) return;
+		if (xepsr::triggerExit(0, [this](uint32_t r) { return rd(r); }, [this](uint32_t r, uint32_t v) { wr(r, v); }))
+			__atomic_fetch_add(&fPsrExits, 1u, __ATOMIC_RELAXED);
+	}
+	bool psrHwIdle() const {
+		if (!fUma || fPipe != 0 || !fRegs || fSysSuspended || !__atomic_load_n(&fPsrActive, __ATOMIC_ACQUIRE))
+			return false;
+		return xepsr::isIdleFromHardware(rd(xepsr::EDP_PSR_CTL(0)), rd(xepsr::EDP_PSR_STATUS(0)),
+		                                 rd(xepsr::EDP_PSR2_CTL(0)), rd(xepsr::EDP_PSR2_STATUS(0)));
+	}
 	void panelStop() {
 		if (fBacklight) {
 			// IOKit finalization detaches the registered child from its provider.
@@ -1142,6 +1294,10 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		xft::Record r = {};
 		r.pipe = pipe; r.hwFrame = frame; r.hwStampUs = stamp; r.periodNs = fFrameNs;
 		r.flags = flags | (fIrqOn && !fIrqMiss ? xft::IRQ : xft::Polling) | (fVrrOn ? xft::VRR : 0u);
+		if (fUma && psrHwIdle()) {
+			r.flags |= xft::PsrIdle;
+			__atomic_fetch_add(&fPsrIdleSamples, 1u, __ATOMIC_RELAXED);
+		}
 		r.flipUs = elapsed;
 		r.phaseUs = flags && !(flags & (xft::Immediate | xft::Aborted)) && fVblLocked ? usSinceVblank() : ~0u;
 		IOSimpleLockLock(fTraceLock);
@@ -1494,6 +1650,7 @@ private:
 			dispUnlock(); return;
 		}
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
+		if (fUma && off && fPsrState.active) psrDisableLocked("blank");
 		if (fUma) layoutRegisters(fLayoutTile4);
 		wr(PLANE_CTL(fPipe), (off ? ctl & ~kEnable : ctl | kEnable) & (fUma ? ~(1u << 9) : ~0u));
 		wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
@@ -1503,6 +1660,7 @@ private:
 			FBLOG("blank: AUX brightness verification failed (off=%d)", off);
 		cursorRefresh();   // hidden while asleep
 		if (!off && fGammaOn) loadGammaLocked();   // the table must still be there after the display wakes
+		if (fUma && !off) psrSyncLocked("unblank");
 		dispUnlock();
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
@@ -1669,6 +1827,8 @@ private:
 			const auto stamp = me->rd(FRMTMSTMP(me->fPipe));
 			me->notePeriod(stamp);
 			me->traceFrame(xft::Scan, frame, stamp);
+		} else if (me->fUma && frame == me->fLastFrame && !me->fBlanked && !me->fSysSuspended && !me->fRestorePending && me->psrHwIdle()) {
+			me->traceFrame(xft::PsrIdle, frame, me->rd(FRMTMSTMP(me->fPipe)));
 		}
 		if (gFlipFirst) me->flipCheck();   // presentcost: the flip's completion first (the call below then finds nothing)
 		if (!me->fVblLocked || frame != me->fLastFrame) {
@@ -1841,7 +2001,58 @@ public:
 		    fCtmAllowed, fCtm.active, fCtmLoads, fCtmFailures, fCtm.coeff[0], fCtm.coeff[1], fCtm.coeff[2], fCtm.coeff[3], fCtm.coeff[4], fCtm.coeff[5],
 		    fSysSuspended, fRestorePending, fWakeReason, fBeforeUs, __atomic_load_n(&fAfterUs, __ATOMIC_RELAXED), fBeforeColor, fBeforeCsc, fBeforeGamma, fBeforeLut,
 		    fWakeColorCtl, fWakeCscMode, fWakeGammaMode, fGammaOn, fPanelGoal, gBacklight.readback.get(), gBacklight.valid.get(), fPanelRetries, fPanelFailures);
+		const size_t used = strlen(buf);
+		if (used < len) {
+			snprintf(buf + used, len - used, " dmc_optin=%u dmc_loaded=%u dmc_ver=%u.%u psr_optin=%u psr_active=%u psr_idle=%u",
+			    (unsigned)fDmcOptIn, (unsigned)fDmcState.loaded, fDmcState.versionMajor(), fDmcState.versionMinor(),
+			    (unsigned)fPsrOptIn, (unsigned)fPsrState.active, (unsigned)(live && psrHwIdle()));
+		}
 		appendFifo(buf, len);
+		dispUnlock();
+	}
+	void dmcStats(char *buf, size_t len) {
+		if (!fUma || !fDispLock) { strlcpy(buf, "enabled=0 reason=not-uma", len); return; }
+		dispLock();
+		const uint32_t dcEn = (!fStopping && !fSysSuspended && fRegs) ? rd(xedmc::kDcStateEnReg) : 0u;
+		const auto &s = fDmcState;
+		snprintf(buf, len,
+		    "enabled=%u embedded=%u parsed=%u loaded=%u ver=%u.%u date=%08x main_bytes=%u pipe_a_bytes=%u "
+		    "main_handlers=%u pipe_a_handlers=%u handlers=%u writes=%u loads=%u failures=%u "
+		    "main_mmio=%08x pipe_a_mmio=%08x digest=%08x dc_state_en=%08x reason=%s",
+		    (unsigned)s.enabled, (unsigned)s.embedded, (unsigned)s.parsed, (unsigned)s.loaded,
+		    s.versionMajor(), s.versionMinor(), s.date, s.mainSize, s.pipeASize,
+		    s.mainHandlers, s.pipeAHandlers, s.handlers, s.writesIssued, s.loads, s.failures,
+		    s.mainStartMmio, s.pipeAStartMmio, s.payloadDigest, dcEn, xedmc::failReasonName(s.failReason));
+		dispUnlock();
+	}
+	void psrStats(char *buf, size_t len) {
+		if (!fUma || !fDispLock) { strlcpy(buf, "enabled=0 reason=not-uma", len); return; }
+		dispLock();
+		const bool live = !fStopping && !fSysSuspended && !fRestorePending && fRegs && fPipe == 0;
+		const uint32_t ctl = live ? rd(xepsr::EDP_PSR_CTL(0)) : 0u;
+		const uint32_t status = live ? rd(xepsr::EDP_PSR_STATUS(0)) : 0u;
+		const uint32_t dbg = live ? rd(xepsr::EDP_PSR_DEBUG(0)) : 0u;
+		const uint32_t ctl2 = live ? rd(xepsr::EDP_PSR2_CTL(0)) : 0u;
+		const uint32_t status2 = live ? rd(xepsr::EDP_PSR2_STATUS(0)) : 0u;
+		const uint32_t vblUs = psrVblankUs();
+		const auto p2 = xepsr::validatePsr2Params(fPsrCaps, fWidth, fHeight, vblUs);
+		const bool idle = live && xepsr::isIdleFromHardware(ctl, status, ctl2, status2);
+		const auto &c = fPsrCaps;
+		const auto &s = fPsrState;
+		snprintf(buf, len,
+		    "enabled=%u eligible=%u supported=%u psr2_supported=%u y_coord=%u et=%u psr2_ready=%u "
+		    "no_train_exit=%u setup_us=%u vblank_us=%u active=%u idle=%u vrr_on=%u vrr_blocked=%u "
+		    "enables=%u disables=%u exits=%u timeouts=%u aux_failures=%u idle_samples=%u "
+		    "ctl=%08x status=%08x debug=%08x psr2_ctl=%08x psr2_status=%08x d070=%02x d071=%02x dpcd170=%02x reason=%s",
+		    (unsigned)fPsrOptIn, (unsigned)(fUma && fInternalPanel && fPipe == 0),
+		    (unsigned)c.psr1Supported, (unsigned)c.psr2Supported, (unsigned)c.yCoordSupported,
+		    (unsigned)c.earlyTransportSupported, (unsigned)p2.ready, (unsigned)c.noTrainOnExit,
+		    (unsigned)c.setupTimeUs, vblUs, (unsigned)s.active, (unsigned)idle, (unsigned)fVrrOn,
+		    (unsigned)s.vrrBlocked, s.enables, s.disables,
+		    __atomic_load_n(&fPsrExits, __ATOMIC_RELAXED), s.exitTimeouts, s.auxFailures,
+		    __atomic_load_n(&fPsrIdleSamples, __ATOMIC_RELAXED),
+		    ctl, status, dbg, ctl2, status2, c.raw070, c.raw071, s.lastDpcd170,
+		    xepsr::reasonName(s.lastReason));
 		dispUnlock();
 	}
 	void tileStats(char *buf, size_t len) {
@@ -2233,6 +2444,7 @@ public:
 			      (unsigned)fMode, fCurSpaceW, fCurSpaceH, fModeW, fModeH, fModeRB, (unsigned long long)homePhys(),
 			      old && old->getVirtualAddress(), old ? (unsigned long long)old->getLength() : 0ull);
 		}
+		if (fUma && fPsrState.active) psrDisableLocked("mode change");
 		// timings change with VRR off (Linux: intel_vrr_disable before an M/N or LRR update); applyVrrLocked decides after
 		if ((fVrrOn && (pclk != fPclkCur || vt != fModeVT || ext != fVrrModeExt)) || (!fVrrOn && fRollback.pending)) {
 			if (!vrrDisableLocked("mode change") && fUma) {
@@ -2886,6 +3098,22 @@ static int intelxefb_panel_snapshot SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_panel_snapshot, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             nullptr, 0, intelxefb_panel_snapshot, "A", "eDP MMIO and cached receiver capabilities");
+static int intelxefb_dmc_stats SYSCTL_HANDLER_ARGS {
+	if (!gThumbFB || req->newptr) return ENXIO;
+	char buf[512];
+	gThumbFB->dmcStats(buf, sizeof buf);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_dmc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, intelxefb_dmc_stats, "A", "MTL Display 14.00 DMC parser and load status");
+static int intelxefb_psr_stats SYSCTL_HANDLER_ARGS {
+	if (!gThumbFB || req->newptr) return ENXIO;
+	char buf[512];
+	gThumbFB->psrStats(buf, sizeof buf);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_psr_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, intelxefb_psr_stats, "A", "MTL eDP PSR1/PSR2 capabilities and state");
 static int intelxefb_backlight_stats SYSCTL_HANDLER_ARGS {
 	char buf[512];
 	const auto &s = gBacklight;
@@ -3038,9 +3266,9 @@ static int frameTraceRead SYSCTL_HANDLER_ARGS {
 		else {
 			const auto &h = snapshot.h;
 			char b[640];
-			int n = snprintf(b, sizeof b, "pipe=%u epoch=%llu scan_n=%llu scan_dhw1=%llu r_scan_permille=%llu flip_n=%llu flip_dhw1=%llu flip_dhw2=%llu flip_dhw_gt2=%llu r_flip_permille=%llu tile4_n=%llu dpt_n=%llu last_hw_frame=%u flip_p99_us=%u",
+			int n = snprintf(b, sizeof b, "pipe=%u epoch=%llu scan_n=%llu scan_dhw1=%llu r_scan_permille=%llu flip_n=%llu flip_dhw1=%llu flip_dhw2=%llu flip_dhw_gt2=%llu r_flip_permille=%llu tile4_n=%llu dpt_n=%llu last_hw_frame=%u flip_p99_us=%u psr_idle_n=%u",
 			    h.pipe, h.epoch, h.scanSamples, h.scan1, xft::rate(h.scan1,h.scanSamples), h.presentSamples, h.flip1, h.flip2, h.flipMore,
-			    xft::rate(h.flip1,h.presentSamples), h.tile4, h.dpt, h.lastHwFrame, xft::p99(snapshot));
+			    xft::rate(h.flip1,h.presentSamples), h.tile4, h.dpt, h.lastHwFrame, xft::p99(snapshot), xft::psrIdleCount(snapshot));
 			err = n < 0 || (size_t)n >= sizeof b ? EOVERFLOW : SYSCTL_OUT(req, b, (size_t)n+1);
 		}
 	}
@@ -3275,6 +3503,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 			fPlaneTen = fmt != 0;
 			planeLayout(tile4);
 		}
+		if (fUma) psrNotifyActivity();
 		wr(PLANE_SURF(fPipe), tile4 ? target : target | (rd(PLANE_SURF(fPipe)) & 0xFFFu));
 		if (tile4) ++fTileFlips;
 		// VRR: push right behind the arm, so the frame ends at the next decision line (at once when the panel is already
@@ -3419,6 +3648,7 @@ bool IntelXeFramebuffer::vrrCompute(uint32_t vt)
 bool IntelXeFramebuffer::vrrEnableLocked()
 {
 	if (fVrrOn) return true;
+	if (fUma && fPsrState.active) psrDisableLocked("vrr-enable");
 	if (fRollback.pending && !vrrDisableLocked("retry before enable")) return false;
 	if (!fVrrCapable || !fVrrAllowed || fPipe < 0 || !fRegs || !fFlipLock) return false;
 	if (fUma && fFifo.blocked) return false; // latched for this framebuffer lifetime
@@ -4817,6 +5047,7 @@ void IntelXeFramebuffer::cursorWriteLocked()
 	pos |= ((uint32_t)y & 0x7FFF) << 16 | ((uint32_t)x & 0x7FFF);
 	if (ctl != fCurCtl) { wr(CUR_FBC_CTL(p), 0); wr(CURCNTR(p), ctl); fCurCtl = ctl; }
 	wr(CURPOS(p), pos);
+	if (fUma) psrNotifyActivity();
 	wr(CURBASE(p), kCurGgtt);
 	if (fVrrOn) push(9);
 }
@@ -5025,9 +5256,11 @@ void IntelXeFramebuffer::publishTiming()
 bool IntelXeFramebuffer::applyVrrLocked(const char *why)
 {
 	const bool want = vrrWanted() && fVrrCapable && fVrrAllowed;
-	if (want && !fVrrOn) return vrrEnableLocked();
-	if (!want && (fVrrOn || fRollback.pending)) return vrrDisableLocked(why);
-	return true;
+	bool ok = true;
+	if (want && !fVrrOn) ok = vrrEnableLocked();
+	else if (!want && (fVrrOn || fRollback.pending)) ok = vrrDisableLocked(why);
+	if (fUma) psrSyncLocked(why);
+	return ok;
 }
 
 void IntelXeFramebuffer::publishTimingRange(bool on)
@@ -5354,6 +5587,8 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 		fSuspends++;
 		dispLock();
 		if (fPmGuardCall) thread_call_cancel(fPmGuardCall);
+		if (fUma && fPsrState.active) psrDisableLocked("system-sleep");
+		if (fUma) fDmcState.loaded = false;
 		fSysSuspended = true;
 		if (fUma) {
 			++fSleepEpoch;
@@ -5505,6 +5740,10 @@ void IntelXeFramebuffer::resumeDisplay(unsigned epoch)
 		if (failures == fVrrFailures) ++fVrrFailures;
 		FBLOG("resume: VRR restore failed, extension %u, rollback pending %d", fVrrModeExt, fRollback.pending);
 		if (fUma && !fVrrOn) recoverVrrLocked(fVrrModeExt, false);
+	}
+	if (fUma) {
+		if (fDmcOptIn) (void)dmcLoadLocked("resume");
+		psrSyncLocked("resume");
 	}
 	if (fUma) __atomic_store_n(&fAfterUs, ~0u, __ATOMIC_RELAXED);
 	traceFrame(0);
@@ -5934,9 +6173,18 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (fUma) { fTraceLock = IOSimpleLockAlloc(); traceFrame(0); }
 	nanoseconds_to_absolutetime(100000000ull, &fPend100ms);
 	if (fUma) {
-		int peak = 0, ten = 0;
+		int peak = 0, ten = 0, dmc = 0, psr = 0;
 		fEdidPeak = intelxeBootArg("IntelXeFB", "intelxefb_edid_peak", &peak, sizeof peak) && peak == 1;
+		fDmcOptIn = intelxeBootArg("IntelXeFB", "intelxefb_dmc", &dmc, sizeof dmc) && dmc == 1;
+		fPsrOptIn = intelxeBootArg("IntelXeFB", "intelxefb_psr", &psr, sizeof psr) && psr == 1;
 		panelInit();
+		if (fDispLock) {
+			dispLock();
+			dmcInitStateLocked();
+			if (fDmcOptIn) (void)dmcLoadLocked("start");
+			psrProbeCapsLocked();
+			dispUnlock();
+		}
 		if (intelxeBootArg("IntelXeFB", "intelxefb_10bit", &ten, sizeof ten) && ten == 1) {
 			// IOFramebuffer may query depth synchronously from start().
 			mapFirmwareSurface();
@@ -6033,6 +6281,8 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		sysctl_register_oid(&sysctl__debug_intelxefb_tile4);
 		sysctl_register_oid(&sysctl__debug_intelxefb_tile4_stats);
 		sysctl_register_oid(&sysctl__debug_intelxefb_panel_snapshot);
+		sysctl_register_oid(&sysctl__debug_intelxefb_dmc_stats);
+		sysctl_register_oid(&sysctl__debug_intelxefb_psr_stats);
 		if (fUma) sysctl_register_oid(&sysctl__debug_intelxefb_vrr_trace);
 		sysctl_register_oid(&sysctl__debug_intelxefb_backlight_stats);
 	}
@@ -6082,6 +6332,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (vrrBoot == 1 && fVrrAllowed && fVrrCapable && vrrSet(1)) FBLOG("vrr: could not be enabled at start");
 	else if (vrrBoot == 0) (void)vrrSet(0);
 	else FBLOG("vrr: follows the display mode (on for CoreDisplay's 'Variable' timings, off for fixed ones)");
+	if (fUma && fDispLock) { dispLock(); psrSyncLocked("start"); dispUnlock(); }
 	return true;
 }
 
@@ -6115,7 +6366,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fEdidRetryCall) { thread_call_cancel(fEdidRetryCall); while (!thread_call_free(fEdidRetryCall)) { thread_call_cancel(fEdidRetryCall); IOSleep(5); } fEdidRetryCall = nullptr; }
 	if (fEdidLock) { IOLockLock(fEdidLock); IOLockUnlock(fEdidLock); }   // a detection in flight (it holds the lock throughout) is done
 	if (fRegs && fShpdFilterBoot != ~0u) wr(SHPD_FILTER_CNT, fShpdFilterBoot);   // the firmware's debounce back
-	if (fRegs && fPipe >= 0) { dispLock(); vrrDisableLocked("stop"); programPixelClock(fPclk); dispUnlock(); }   // fixed refresh at the firmware's clock
+	if (fRegs && fPipe >= 0) { dispLock(); if (fUma && fPsrState.active) psrDisableLocked("stop"); vrrDisableLocked("stop"); programPixelClock(fPclk); dispUnlock(); }   // fixed refresh at the firmware's clock
 	// Same order as modeset. Park while ready, then revoke access before retiring storage.
 	dispLock();
 	if (fCurImgLock) IOLockLock(fCurImgLock);
@@ -6169,6 +6420,8 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_thumb); sysctl_unregister_oid(&sysctl__debug_intelxefb_peek);
 		if (fUma) {
 			if (fUma) sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_trace);
+			sysctl_unregister_oid(&sysctl__debug_intelxefb_psr_stats);
+			sysctl_unregister_oid(&sysctl__debug_intelxefb_dmc_stats);
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_panel_snapshot);
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_backlight_stats);
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_tile4_stats);

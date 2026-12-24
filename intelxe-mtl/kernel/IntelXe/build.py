@@ -33,6 +33,8 @@ GUC='bmg_guc_70.bin'
 GUC_SHA='de81c75f46a127c33cd59f604d800e9ffc7ed3495967ba0d8767cd6985ab398b'  # GuC 70.72.1
 MTL_HUC='mtl_huc_gsc.bin'
 MTL_HUC_SHA='3ea23f39e946122d1446565d1a07c0866bf3e3c8819b43134925371d877ca4cd'
+MTL_DMC='mtl_dmc.bin'
+MTL_DMC_SHA='1b3b826195d50fae6611d29e0eb348e641a3ada3e0436ee0b987124f47a0e0db'  # DMC 2.23 (Display 14.00)
 HUC='bmg_huc.bin'
 HUC_SHA='747452aa8c4ed7760c68a80f3d913eafde9304d6f4db481e3f2aebb0a818bf15'  # HuC 8.2.10
 # BMG-G31 (Arc Pro B70; xe_platform.cpp kIdsBMGG31): not supported, so not in the IOPCIMatch of the supported cards. Both
@@ -320,13 +322,43 @@ def main():
  fblibs={x:'10.0.0' for x in ['com.apple.kpi.bsd','com.apple.kpi.iokit','com.apple.kpi.libkern','com.apple.kpi.mach']}
  fblibs.update({'com.apple.iokit.IOPCIFamily':'1.1','com.apple.iokit.IOGraphicsFamily':'1.0.0'})
  if a.only in (None,'IntelXeFB'):
+  # Embed pinned Meteor Lake Display 14.00 DMC into IntelXeFB.kext when present in --firmware (keeps IntelXe.kext
+  # and Battlemage outputs untouched; sha256 mismatch fails closed).
+  fb_fw_cache_path=objdir/'fw_sha_cache.json'
+  fb_fw_cache=load_fw_cache(fb_fw_cache_path)
+  fb_fw_dir=a.firmware.resolve()
+  dmc_src=fb_fw_dir/MTL_DMC
+  dmc_inc=objdir/'mtl_dmc_fw.inc'
+  dmc_stamp=objdir/'mtl_dmc_fw.inc.sha256'
+  if dmc_src.is_file():
+   h,_,fw,dirty=fw_digest_cached(dmc_src,fb_fw_cache)
+   if dirty: fb_fw_cache_path.write_text(json.dumps(fb_fw_cache,sort_keys=True))
+   if h!=MTL_DMC_SHA: sys.exit(f'{dmc_src}: unexpected sha256')
+   stamp=f'{MTL_DMC_SHA}:{MTL_DMC}:kMtlDmcFw\n'
+   if not (dmc_inc.is_file() and dmc_stamp.is_file() and dmc_stamp.read_text()==stamp):
+    if fw is None:
+     import hashlib
+     fw=dmc_src.read_bytes()
+     if hashlib.sha256(fw).hexdigest()!=MTL_DMC_SHA: sys.exit(f'{dmc_src}: unexpected sha256')
+    dmc_inc.write_text('static const uint8_t kMtlDmcFw[] __attribute__((aligned(16))) = {\n'+
+     '\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+f'\n}};\nstatic const uint32_t kMtlDmcFwSize = {len(fw)};\n'+
+     f'static const char kMtlDmcFwName[] = "{MTL_DMC}";\nstatic const bool kMtlDmcFwEmbedded = true;\n')
+    dmc_stamp.write_text(stamp)
+  else:
+   print(f'IntelXeFB: {MTL_DMC} not found in {fb_fw_dir} (run firmware/fetch.sh); building without embedded MTL DMC')
+   stamp=f'missing:{MTL_DMC}\n'
+   if not (dmc_inc.is_file() and dmc_stamp.is_file() and dmc_stamp.read_text()==stamp):
+    dmc_inc.write_text(f'static const uint8_t kMtlDmcFw[1] = {{0}};\nstatic const uint32_t kMtlDmcFwSize = 0;\n'+
+     f'static const char kMtlDmcFwName[] = "{MTL_DMC}";\nstatic const bool kMtlDmcFwEmbedded = false;\n')
+    dmc_stamp.write_text(stamp)
   # IOPropertyMatch IntelXeReady: on macOS 26 the card can drop off the bus in the first seconds of boot; IntelXe.kext sets
   # IntelXeReady on the PCI device and re-registers it once bring-up succeeded, so the framebuffer matches only then.
   fbpers=dict(IOProbeScore=60000,IOMatchCategory='IOFramebuffer',IOPropertyMatch=dict(IntelXeReady=True))
   fb_changed=kext('IntelXeFB','io.github.yusufklncc.IntelXeFB',[FBDIR/'IntelXeFB.cpp',FBDIR/'IntelXeLink.cpp',FBDIR/'IntelXeEdid.cpp'],fblibs,
    fbpers,ioclass='IntelXeFramebuffer',
    more={'IntelXeFB-MTL':dict(IOClass='IntelXeFramebuffer',IOProviderClass='IOPCIDevice',IOPCIMatch=MTL_TESTER_MATCH,**fbpers)},
-   opt=['-O0'] if a.debug else ['-O2','-Wframe-larger-than=3072'])
+   opt=['-O0'] if a.debug else ['-O2','-Wframe-larger-than=3072'],
+   extra_inc=['-I'+str(objdir)])
   # /Library/Extensions: install.sh refuses an unsigned binary, so the kext is signed ad hoc here (IntelXe.kext stays
   # unsigned: OpenCore injects it)
   fb_kext=out/'IntelXeFB.kext'
