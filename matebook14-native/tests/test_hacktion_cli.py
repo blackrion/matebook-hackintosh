@@ -249,6 +249,38 @@ class HacktionCLI(unittest.TestCase):
             self.assertEqual((prebuilt2 / "libnvmtl_translate.dylib").read_bytes(), b"VALID_CACHED")
             self.assertTrue((prebuilt2 / "MacKernelSDK/dummy.txt").is_file())
 
+            # Curl fallback must request published sdk-bundle.tar.gz (supplying both MacKernelSDK & Vulkan-Headers).
+            prebuilt3 = root / "prebuilt3"
+            prebuilt3.mkdir()
+            requested_assets: list[str] = []
+
+            def fake_curl_sdk_bundle(cmd, *a, **kw):
+                if "-o" in cmd:
+                    dst = Path(cmd[cmd.index("-o") + 1])
+                    requested_assets.append(dst.name)
+                    if dst.name == "libnvmtl_translate.dylib":
+                        dst.write_bytes(b"XLATE_OK")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if dst.name == "sdk-bundle.tar.gz":
+                        import tarfile as tf_mod
+                        with tf_mod.open(dst, "w:gz") as tf:
+                            hdr = root / "dummy_vk.h"
+                            hdr.write_bytes(b"#pragma once\n")
+                            tf.add(hdr, arcname="MacKernelSDK/Headers/kern.h")
+                            tf.add(hdr, arcname="Vulkan-Headers/include/vulkan/vulkan_core.h")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return subprocess.CompletedProcess(cmd, 22, "", "404")
+                return subprocess.run(cmd, *a, **kw)
+
+            with patch.object(dev_runner.shutil, "which", side_effect=lambda b: None if b == "gh" else "/usr/bin/curl"), \
+                 patch.object(dev_runner.subprocess, "run", side_effect=lambda cmd, *a, **kw: fake_curl_sdk_bundle(cmd, *a, **kw) if cmd[0] == "/usr/bin/curl" else real_run(cmd, *a, **kw)):
+                st3, _ = dev_runner._try_github_download(prebuilt3, "toolchain-cache", "blackrion/matebook-hackintosh")
+            self.assertEqual(st3, "downloaded")
+            self.assertIn("sdk-bundle.tar.gz", requested_assets)
+            self.assertNotIn("MacKernelSDK.tar.gz", requested_assets)
+            self.assertTrue((prebuilt3 / "Vulkan-Headers/include/vulkan/vulkan_core.h").is_file())
+            self.assertTrue((prebuilt3 / "MacKernelSDK/Headers/kern.h").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,22 +141,28 @@ jobs:
           fi
           xcodebuild -version
 
-      - name: Cache Vulkan-Headers
+      - name: Cache Vulkan-Headers & upstream runtime archives
         id: rel-vk-cache
         uses: actions/cache@v4
         with:
-          path: intelxe-mtl/external/Vulkan-Headers
-          key: vulkan-headers-${{ env.VULKAN_HEADERS_TAG }}
+          path: |
+            intelxe-mtl/external/Vulkan-Headers
+            intelxe-mtl/external/nullmoth-nvidia-2.1.0.tar.gz
+            intelxe-mtl/external/intel-gpu-macos-driver-0.1.8-tahoe.zip
+          key: release-userspace-deps-vk-${{ env.VULKAN_HEADERS_TAG }}-ixe018-v1
+          restore-keys: |
+            release-userspace-deps-vk-${{ env.VULKAN_HEADERS_TAG }}-
 
       - name: Fetch Vulkan-Headers if missing
-        if: steps.rel-vk-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          rm -rf intelxe-mtl/external/Vulkan-Headers
-          mkdir -p intelxe-mtl/external
-          git clone --depth 1 --branch "${VULKAN_HEADERS_TAG}" \
-            https://github.com/KhronosGroup/Vulkan-Headers.git \
-            intelxe-mtl/external/Vulkan-Headers
+          if [ ! -f intelxe-mtl/external/Vulkan-Headers/include/vulkan/vulkan_core.h ]; then
+            rm -rf intelxe-mtl/external/Vulkan-Headers
+            mkdir -p intelxe-mtl/external
+            git clone --depth 1 --branch "${VULKAN_HEADERS_TAG}" \
+              https://github.com/KhronosGroup/Vulkan-Headers.git \
+              intelxe-mtl/external/Vulkan-Headers
+          fi
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -168,7 +174,7 @@ jobs:
         with:
           workspaces: intelxe-mtl/nullmoth/translator/wrapper
 
-      - name: Build release NVMTLDriver.bundle, nvmtl_interpose, Vulkan provider & vtdec
+      - name: Build release NVMTLDriver.bundle, nvmtl_interpose, Mesa ANV ICD, Vulkan provider & vtdec
         run: |
           set -euo pipefail
           SDK=$(xcrun --sdk macosx --show-sdk-path)
@@ -179,6 +185,7 @@ jobs:
           rm -rf "$STAGE"
           mkdir -p "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS" \
                    "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/Resources" \
+                   "$STAGE/GPUBundles/nvmtl" \
                    "$STAGE/vulkan" "$STAGE/bin"
 
           (
@@ -241,6 +248,44 @@ jobs:
           codesign -f -s - "$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis"
           codesign -f -s - "$STAGE/GPUBundles/NVMTLDriver.bundle"
           cp intelxe-mtl/release/nvmtl-allow.txt "$STAGE/GPUBundles/nvmtl-allow.txt"
+
+          # Stage the pinned Mesa ANV ICD (libvulkan_intel.dylib + intel_icd.json) and companion VideoToolbox/FFmpeg
+          # libraries from upstream 0.1.8 Tahoe package (verified by SHA-256) so fresh installs satisfy xe-mtl.sh & Metal/Vulkan runtime.
+          IXE_ZIP="intelxe-mtl/external/intel-gpu-macos-driver-0.1.8-tahoe.zip"
+          IXE_SHA="0e7d2d85851ad48e8164227ba1e0054f683847ba606bbdfc869c117ccd5ddcf3"
+          IXE_URL="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/download/v0.1.8/intel-gpu-macos-driver-0.1.8-tahoe.zip"
+          if [ ! -f "$IXE_ZIP" ] || [ "$(shasum -a 256 "$IXE_ZIP" | awk '{print $1}')" != "$IXE_SHA" ]; then
+            mkdir -p "$(dirname "$IXE_ZIP")"
+            curl -fsSL -o "$IXE_ZIP" "$IXE_URL"
+          fi
+          [ "$(shasum -a 256 "$IXE_ZIP" | awk '{print $1}')" = "$IXE_SHA" ] || {
+            echo "STOP: $IXE_ZIP checksum mismatch" >&2
+            exit 1
+          }
+          TMP_IXE=$(mktemp -d /tmp/rel-ixe.XXXXXX)
+          ditto -x -k "$IXE_ZIP" "$TMP_IXE"
+          NVMTL_UP="$TMP_IXE/intel-gpu-macos-driver-0.1.8-tahoe/Library/GPUBundles/nvmtl"
+          [ -d "$NVMTL_UP" ] || NVMTL_UP=$(find "$TMP_IXE" -type d -path '*/Library/GPUBundles/nvmtl' | head -n 1)
+          [ -n "$NVMTL_UP" ] && [ -f "$NVMTL_UP/libvulkan_intel.dylib" ] && [ -f "$NVMTL_UP/intel_icd.json" ] || {
+            echo "STOP: Mesa ANV ICD missing in $IXE_ZIP" >&2
+            rm -rf "$TMP_IXE"
+            exit 1
+          }
+          install -m 0644 "$NVMTL_UP/intel_icd.json" "$STAGE/GPUBundles/nvmtl/intel_icd.json"
+          for dylib in \
+            libvulkan_intel.dylib \
+            libavcodec.63.dylib \
+            libavutil.61.dylib \
+            libintelxeav1dec.dylib \
+            libintelxevenc.dylib; do
+            if [ -f "$NVMTL_UP/$dylib" ]; then
+              install -m 0755 "$NVMTL_UP/$dylib" "$STAGE/GPUBundles/nvmtl/$dylib"
+              file "$STAGE/GPUBundles/nvmtl/$dylib" | grep -Fq "Mach-O 64-bit"
+              file "$STAGE/GPUBundles/nvmtl/$dylib" | grep -Fq "x86_64"
+              codesign --verify --deep --strict "$STAGE/GPUBundles/nvmtl/$dylib"
+            fi
+          done
+          rm -rf "$TMP_IXE"
 
           xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -dynamiclib -fobjc-arc -O2 -Wall \
             -o "$STAGE/GPUBundles/nvmtl_interpose.dylib" \
@@ -342,6 +387,7 @@ jobs:
           commit=${GITHUB_SHA}
           built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           EOF
+          (cd "$STAGE" && find . -type f ! -name SHA256SUMS.txt | sed 's#^\./##' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)
 
           tar -czf "$DIST/${BUNDLE_NAME}.tar.gz" -C /tmp/release-out "${BUNDLE_NAME}"
           (cd "$DIST" && sha256sum "${BUNDLE_NAME}.tar.gz" > SHA256SUMS)

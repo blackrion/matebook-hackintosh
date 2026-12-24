@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import json
@@ -32,6 +33,8 @@ _ANY_INCLUDE_RE = re.compile(rb'^\s*#\s*(?:include|import)\s*[<"]([^>"\n]+)[>"]'
 _PY_IMPORT_RE = re.compile(r'^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.,\s]+))', re.M)
 _CACHE_LOCK = threading.Lock()
 _SCAN_CACHE: dict[tuple[str, int, int], tuple[bytes, tuple[str, ...]]] = {}
+# Throttle concurrent 40k-line NVMTLDevice.m unity-TU compilations so 4-vCPU CI runners never thrash or time out.
+_HEAVY_COMPILE_SEM = threading.Semaphore(max(1, min(4, (os.cpu_count() or 4) // 2)))
 
 # Extra translation units required by specific host tests (relative to repo_root).
 EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
@@ -470,6 +473,10 @@ def select_affected_host_tests(
     return [spec_by_id[i] for i in sorted(selected_ids) if i in spec_by_id]
 
 
+def _is_heavy_unity_spec(spec: HostTestSpec) -> bool:
+    return spec.suite == "NVMTLPlugin" and "nullmoth/plugin" in spec.system_include_dirs
+
+
 def run_host_test_cached(
     spec: HostTestSpec,
     cache_dir: Path,
@@ -502,12 +509,25 @@ def run_host_test_cached(
         env = dict(os.environ)
         if not env.get("CLANG_MODULE_CACHE_PATH"):
             env["CLANG_MODULE_CACHE_PATH"] = str(default_module_cache_dir(cache_dir / ".clang-modules"))
-        t0 = time.monotonic()
-        cp = subprocess.run(
-            cmd, cwd=str(spec.repo_root), env=env,
-            capture_output=True, text=True, errors="replace", timeout=max(timeout, 60),
-        )
-        build_ms = round((time.monotonic() - t0) * 1000, 2)
+        build_timeout = max(timeout, 300)
+        gate = _HEAVY_COMPILE_SEM if _is_heavy_unity_spec(spec) else contextlib.nullcontext()
+        with gate:
+            t0 = time.monotonic()
+            try:
+                cp = subprocess.run(
+                    cmd, cwd=str(spec.repo_root), env=env,
+                    capture_output=True, text=True, errors="replace", timeout=build_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                build_ms = round((time.monotonic() - t0) * 1000, 2)
+                tmp_exe.unlink(missing_ok=True)
+                return {
+                    "id": spec.id, "suite": spec.suite, "category": spec.category,
+                    "status": "build_timeout", "rc": 124, "cache_hit": False,
+                    "build_ms": build_ms, "run_ms": 0.0,
+                    "output": f"compile timeout after {build_timeout}s",
+                }
+            build_ms = round((time.monotonic() - t0) * 1000, 2)
         build_out = ((cp.stdout or "") + ("\n" + cp.stderr if cp.stderr else "")).strip()
         if cp.returncode != 0:
             tmp_exe.unlink(missing_ok=True)
@@ -562,15 +582,30 @@ def run_host_tests_parallel(
     if not specs:
         return []
     workers = max_workers or max(1, min(len(specs), os.cpu_count() or 8))
+    # Schedule heavy unity-TU specs first to avoid tail latency while preserving original result ordering.
+    indexed = sorted(
+        enumerate(specs),
+        key=lambda pair: (0 if _is_heavy_unity_spec(pair[1]) else 1, pair[0]),
+    )
+    ordered_results: list[dict[str, Any] | None] = [None] * len(specs)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(
-            pool.map(
-                lambda s: run_host_test_cached(
-                    s, cache_dir, asan=asan, include_live=include_live, build_only=build_only
+        futures = [
+            (
+                orig_idx,
+                pool.submit(
+                    run_host_test_cached,
+                    spec,
+                    cache_dir,
+                    asan=asan,
+                    include_live=include_live,
+                    build_only=build_only,
                 ),
-                specs,
             )
-        )
+            for orig_idx, spec in indexed
+        ]
+        for orig_idx, fut in futures:
+            ordered_results[orig_idx] = fut.result()
+    return [r for r in ordered_results if r is not None]
 
 
 def _run_python_tests_parallel(test_paths: list[Path], native_repo: Path = NATIVE_REPO) -> list[dict[str, Any]]:

@@ -307,11 +307,14 @@ def _try_github_download(prebuilt_dir: Path, tag: str, repo: str | None) -> tupl
         if not downloaded and repo:
             curl_bin = shutil.which("curl")
             if curl_bin:
+                sdk_bundled = False
                 for asset in (
                     "libnvmtl_translate.dylib",
+                    "sdk-bundle.tar.gz",
                     "MacKernelSDK.tar.gz",
-                    "toolchain-cache-macos-x86_64.tar.gz",
                 ):
+                    if asset == "MacKernelSDK.tar.gz" and sdk_bundled:
+                        continue
                     url = f"https://github.com/{repo}/releases/download/{tag}/{asset}"
                     dst = tmp_dir / asset
                     cp = subprocess.run(
@@ -323,6 +326,8 @@ def _try_github_download(prebuilt_dir: Path, tag: str, repo: str | None) -> tupl
                         downloaded = True
                         method = "curl"
                         install_items.append(dst)
+                        if asset == "sdk-bundle.tar.gz":
+                            sdk_bundled = True
                     else:
                         dst.unlink(missing_ok=True)
 
