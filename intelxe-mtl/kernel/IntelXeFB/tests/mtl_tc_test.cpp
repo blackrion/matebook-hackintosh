@@ -298,12 +298,69 @@ static void testHdmiGmbusAndScdcThresholds() {
 	assert(planHdmiTmds(false, kGmdMtl14_00, kPortTc1, TcMode::kDpAlt, 148500, 8, 600000, true).status == HdmiStatus::kUnsupportedTcMode);
 }
 
+static void testReadOnlyDiagDecoding() {
+	// Verify Display 14.00 read-only diagnostic MMIO offsets
+	assert(kSouthChicken1 == 0xC2000u);
+	assert(kSdeIsr == 0xC4000u);
+	assert(kShotplugCtlDdi == 0xC4030u);
+	assert(kShotplugCtlTc == 0xC4034u);
+	assert(kPicaInterruptIsr == 0x16FE50u);
+	assert(ddiBufCtlReg(kPortA) == 0x64000u && ddiBufCtlReg(kPortB) == 0x64100u);
+	assert(ddiBufCtlReg(kPortTc1) == 0x64300u && ddiBufCtlReg(kPortTc4) == 0x64600u);
+	assert(ddiBufCtlReg(2) == 0u);
+	assert(transDdiFuncCtlReg(0) == 0x60400u && transDdiFuncCtlReg(3) == 0x63400u && transDdiFuncCtlReg(4) == 0u);
+	assert(sdeDdiLiveBit(kPortA) == (1u << 16) && sdeDdiLiveBit(kPortB) == (1u << 17));
+	assert(sdeTcLiveBit(0) == (1u << 24) && sdeTcLiveBit(3) == (1u << 27));
+	assert(picaDpAltLiveBit(0) == (1u << 16) && picaDpAltLiveBit(3) == (1u << 19));
+	assert(picaTbtLiveBit(0) == (1u << 0) && picaTbtLiveBit(3) == (1u << 3));
+
+	// 1. TCCOLD with no PICA/SDE HPD -> reports "tccold"
+	auto dCold = decodeTcDiagPort(0, 0u, 0u, kFiaInvalidRead, kFiaInvalidRead, kFiaInvalidRead, kFiaInvalidRead, 0u, 0u);
+	assert(dCold.fiaCold && dCold.mode == TcMode::kDisconnected);
+	assert(!std::strcmp(tcModeName(dCold.mode, dCold.fiaCold), "tccold"));
+	assert(!std::strcmp(pinAssignmentName(dCold.pin), "none"));
+
+	// 2. FIA awake, nothing plugged -> reports "disconnected"
+	auto dDisc = decodeTcDiagPort(1, 0u, 0u, 0x10u, 0u, 0u, 0u, 0u, 0u);
+	assert(!dDisc.fiaCold && dDisc.mode == TcMode::kDisconnected);
+	assert(!std::strcmp(tcModeName(dDisc.mode, dDisc.fiaCold), "disconnected"));
+
+	// 3. PICA reports DP-Alt live on TC2 even while FIA is in TCCOLD
+	const uint32_t picaDpTc2 = picaDpAltLiveBit(1);
+	assert(decodePicaLiveStatus(picaDpTc2, 0u, 1) == kLiveDpAlt);
+	assert(decodeMtlLiveStatus(picaDpTc2, 0u, kFiaInvalidRead, 1, 1) == kLiveDpAlt);
+	auto dPicaDp = decodeTcDiagPort(1, picaDpTc2, 0u, kFiaInvalidRead, kFiaInvalidRead, kFiaInvalidRead, kFiaInvalidRead, 0u, 0u);
+	assert(dPicaDp.fiaCold && dPicaDp.mode == TcMode::kDpAlt);
+	assert(!std::strcmp(tcModeName(dPicaDp.mode, dPicaDp.fiaCold), "dp-alt"));
+
+	// 4. Active DP-Alt on TC2 (FIA0 idx 1), Pin D reversed, owned, TCSS powered, DDI enabled
+	auto dDp = decodeTcDiagPort(1, picaDpTc2, 0u, tcLiveStateTcBit(1), dpPhyModeStatusCompletedBit(1),
+	                            dpPhyModeStatusNotSafeBit(1), 0x40u,
+	                            kPortBufReversal | kPortBufTcOwnership | kPortBufTcssPowerState | kPortBufSocPhyReady,
+	                            1u << 31);
+	assert(!dDp.fiaCold && dDp.mode == TcMode::kDpAlt && dDp.pin == PinAssignment::kD);
+	assert(dDp.lanes.valid && dDp.lanes.maxLanes == 2u && dDp.lanes.laneMask == 0xCu && dDp.reversal);
+	assert(dDp.phyOwned && !dDp.tbtIo && dDp.tcssPowered && dDp.phyReady && dDp.notSafe && dDp.ddiEnabled);
+	assert(!std::strcmp(pinAssignmentName(dDp.pin), "D"));
+
+	// 5. TBT-Alt on TC3 (FIA1 idx 0) via PICA TBT bit
+	auto dTbt = decodeTcDiagPort(2, picaTbtLiveBit(2), 0u, 0u, 0u, 0u, 0u, kPortBufIoSelectTbt, 0u);
+	assert(dTbt.mode == TcMode::kTbtAlt && dTbt.tbtIo && dTbt.lanes.maxLanes == 4u && dTbt.lanes.laneMask == 0u);
+	assert(!std::strcmp(tcModeName(dTbt.mode, dTbt.fiaCold), "tbt-alt"));
+
+	// 6. Legacy HDMI/DP on TC4 (FIA1 idx 1) via SDEISR bit 27
+	auto dLeg = decodeTcDiagPort(3, 0u, sdeTcLiveBit(3), 0u, dpPhyModeStatusCompletedBit(1), 0u, 0u, 0u, 0u);
+	assert(dLeg.mode == TcMode::kLegacy && dLeg.lanes.maxLanes == 4u && dLeg.lanes.laneMask == 0xFu);
+	assert(!std::strcmp(tcModeName(dLeg.mode, dLeg.fiaCold), "legacy"));
+}
+
 int main() {
 	testPlatformIsolation();
 	testPortAndFiaRegisterMap();
 	testLiveStatusAndPinAssignments();
 	testSafeModeAndOwnershipStateMachine();
 	testHdmiGmbusAndScdcThresholds();
+	testReadOnlyDiagDecoding();
 	std::puts("mtl_tc_test PASS");
 	return 0;
 }

@@ -167,6 +167,7 @@ static void nmxScanRetryEnable(bool enable);
 static bool gNmxXeSurface;
 #include "nmx_v3_admission.hpp"
 #include "../../../../kernel/IntelXeFB/IntelXeCtm.hpp"
+#include "../../../../kernel/IntelXeFB/IntelXeHdr.hpp"
 static bool gNmxPacked10;
 static bool gNmxUMA; // Same singleton as NVAccel::gAccel and the scan-out slots.
 static PackedTrace::Ring gPacked;
@@ -2089,6 +2090,8 @@ static int    gNmxGammaRestore = 0;          // set when the sysctl goes 0: the 
 static SInt64 gCntGammaLoads, gCntGammaFail, gCntColorUnhandled;
 static SInt64 gPreGamma, gDegamma, gCtm, gPostCsc, gPlaneGamma;
 static SInt64 gCtmAccepted, gCtmInvalid, gCtmFailed, gCtmWithOffset;
+static SInt64 gDegammaAccepted, gDegammaFailed;
+static const OSSymbol *gSymPipeDegamma = nullptr;
 struct NmxCtmSlot {
     xectm::Request v1;
     xectm::ExtendedRequest v2;
@@ -2102,7 +2105,63 @@ static bool nmxBoolProp(IOService *fb, const char *key)
     OSSafeReleaseNULL(o);
     return v;
 }
+static uint32_t nmxU32Prop(IOService *fb, const char *key)
+{
+    if (!gNmxUMA || !fb) return 0;
+    OSObject *o = fb->copyProperty(key);
+    OSNumber *n = OSDynamicCast(OSNumber, o);
+    const uint32_t v = n ? n->unsigned32BitValue() : 0;
+    OSSafeReleaseNULL(o);
+    return v;
+}
 static bool nmxHdrReady(IOService *fb) { return nmxBoolProp(fb, "IntelXeFBHdrReady"); }
+static bool nmxApplyDegamma(IOAccelDisplayPipeTransaction2 *txn, IOService *fb)
+{
+    if (!fb || nmxU32Prop(fb, "IntelXeFBPipeDegammaSize") < 2u) return false;
+    if (!gSymPipeDegamma) gSymPipeDegamma = OSSymbol::withCStringNoCopy("IntelXeFBPipeDegamma");
+    if (!gSymPipeDegamma) { OSAddAtomic64(1, &gDegammaFailed); return false; }
+    const IOAccelDisplayPipeGammaTable2 *t = txn->getPipePreGammaTable();
+    if (!t) {
+        // Explicit disable: count 0 reads only the 16-byte header (never allocates 4 KB on stack).
+        struct { uint32_t version, flags, count, reserved; } off = { 1u, 0u, 0u, 0u };
+        const bool ok = fb->callPlatformFunction(gSymPipeDegamma, false, &off, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+        OSAddAtomic64(1, ok ? &gDegammaAccepted : &gDegammaFailed);
+        return ok;
+    }
+    const unsigned n = t->getTableCount();
+    if (n < 2u || n > xehdr::kDegammaMaxRequestEntries) {
+        OSAddAtomic64(1, &gDegammaFailed);
+        return false;
+    }
+    xehdr::DegammaRequest *req = (xehdr::DegammaRequest *)IOMalloc(sizeof *req);
+    if (!req) { OSAddAtomic64(1, &gDegammaFailed); return false; }
+    const bool ext = nmxHdrReady(fb);
+    const uint32_t maxSample = ext ? xehdr::kDegammaMax : xehdr::kDegammaOne;
+    req->version = 1u;
+    req->flags = ext ? xehdr::kDegammaFlagExtended : 0u;
+    req->count = n;
+    req->reserved = 0u;
+    bool valid = true;
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t bits[3] = { 0, 0, 0 };
+        t->getTableEntry(i, (float *)&bits[0], (float *)&bits[1], (float *)&bits[2]);
+        uint32_t ur = 0, ug = 0, ub = 0;
+        if (!xehdr::f32ToU3_24(bits[0], maxSample, ur) ||
+            !xehdr::f32ToU3_24(bits[1], maxSample, ug) ||
+            !xehdr::f32ToU3_24(bits[2], maxSample, ub) ||
+            ur != ug || ug != ub) {
+            valid = false;
+            break;
+        }
+        req->entries[i] = bits[0];
+    }
+    bool ok = false;
+    if (valid)
+        ok = fb->callPlatformFunction(gSymPipeDegamma, false, req, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+    IOFree(req, sizeof *req);
+    OSAddAtomic64(1, ok ? &gDegammaAccepted : &gDegammaFailed);
+    return ok;
+}
 static bool nmxPacked10Ready(IOService *fb) { return gNmxPacked10 && nmxBoolProp(fb, "IntelXeFBPacked10"); }
 static bool nmxPrepareCtm(IOAccelDisplayPipeTransaction2 *txn, IOService *fb, NmxCtmSlot &slot)
 {
@@ -2218,8 +2277,11 @@ static void nmxApplyPipeColor(IOAccelDisplayPipeTransaction2 *txn, IOService *fb
         __atomic_fetch_or(&gUnknownDirtyMask, unk, __ATOMIC_RELAXED);
         OSAddAtomic64(1, &gUnknownDirtyCount);
     }
+    const bool missedPreGamma = (dirty & 0x20) && !nmxApplyDegamma(txn, fb);
     const bool missedCtm = (dirty & 0x40) && !nmxPrepareCtm(txn, fb, ctm);
-    if ((dirty & 0x620) || planeGamma || missedCtm) {
+    // dirty 0x200 (PreCSCLinearizationVID) carries vendor-private configurationID blobs (e.g. AppleIntelICLLP's
+    // 0x80868A5000020001 0x4010-byte layout) which NMXAGDC does not advertise; keep 0x200 and 0x400 fail-closed.
+    if ((dirty & 0x600) || missedPreGamma || planeGamma || missedCtm) {
         OSAddAtomic64(1, &gCntColorUnhandled);
         if (gGammaLogs < 20) { gGammaLogs++; ALOG("iop: gamma: transaction carries colour state we do not apply (dirty 0x%llx, plane gamma %p)", dirty, txn->getPlaneGammaTable(0)); }
     }
@@ -2289,7 +2351,7 @@ static int nmxColorStats SYSCTL_HANDLER_ARGS {
     snprintf(buf, sizeof buf, "degamma=%lld ctm=%lld pre_gamma=%lld post_csc_gamma=%lld plane_gamma=%lld other_dirty=0x%llx received=0x%08x rejected=0x%08x ctm_accepted=%lld ctm_invalid=%lld ctm_fail=%lld"
              " tx_bgra=%lld tx_l10r=%lld tx_w30r=%lld tx_r10k=%lld tx_rgha=%lld tx_other=%lld"
              " op0_l10r=%lld op0_w30r=%lld op0_other10=%lld last_non_bgra=0x%08x last_rej_fmt=0x%08x last_rej_reason=%u"
-             " ctm_offset=%lld dirty_p0=%lld dirty_ts=%lld dirty_vrr=%lld unk_dirty_mask=0x%llx unk_dirty_cnt=%lld",
+             " ctm_offset=%lld degamma_ok=%lld degamma_fail=%lld dirty_p0=%lld dirty_ts=%lld dirty_vrr=%lld unk_dirty_mask=0x%llx unk_dirty_cnt=%lld",
              (long long)__atomic_load_n(&gDegamma, __ATOMIC_RELAXED), (long long)__atomic_load_n(&gCtm, __ATOMIC_RELAXED),
              (long long)__atomic_load_n(&gPreGamma, __ATOMIC_RELAXED), (long long)__atomic_load_n(&gPostCsc, __ATOMIC_RELAXED),
              (long long)__atomic_load_n(&gPlaneGamma, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&gOtherDirty, __ATOMIC_RELAXED),
@@ -2303,6 +2365,8 @@ static int nmxColorStats SYSCTL_HANDLER_ARGS {
              (long long)__atomic_load_n(&gOp0Other10, __ATOMIC_RELAXED), __atomic_load_n(&gLastNonBGRA, __ATOMIC_RELAXED),
              (unsigned)rejection, (unsigned)(rejection >> 32),
              (long long)__atomic_load_n(&gCtmWithOffset, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&gDegammaAccepted, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&gDegammaFailed, __ATOMIC_RELAXED),
              (long long)__atomic_load_n(&gOtherDirtyPlane0, __ATOMIC_RELAXED),
              (long long)__atomic_load_n(&gOtherDirtyTimestamp, __ATOMIC_RELAXED),
              (long long)__atomic_load_n(&gOtherDirtyVrr, __ATOMIC_RELAXED),
@@ -5370,6 +5434,7 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
     NMXScanout r; bzero(&r, sizeof r);
     r.op = 0; r.dpa = runs && pin.nRuns ? runs[0].dpa : pin.dpa; r.size = size; r.width = w; r.height = h; r.pitch = pitch;
     if (runs && pin.nRuns) { r.runs = runs; r.nRuns = pin.nRuns; r.memoryFlags = pin.version == 3 ? (tile4 ? 3u : 1u) : 0; }
+    if (gNmxUMA && hdrReady && surfaceCpp == 8) r.pad2 = NmxV3::kFmtRgha;
     IOReturn mr = readback ? kIOReturnSuccess : nmxFbScanout(a->fFB, &r);   // IntelXeFB copies the runs it keeps
     if (runs) { if (pin.nRuns > 1) OSAddAtomic64(1, &gCntNmxPinRuns); IOFree(runs, runsCap * sizeof(IntelXeDpaRun)); runs = nullptr; }
     if (mr != kIOReturnSuccess) {
