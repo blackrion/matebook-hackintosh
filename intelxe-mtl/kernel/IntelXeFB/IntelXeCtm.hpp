@@ -191,4 +191,21 @@ inline uint32_t spatial10(uint32_t misc, uint32_t ddi, uint32_t msa, uint32_t ds
         return (misc & ~0xfcu) | 0x20u; // BPC_10 (1<<5), dithering disabled (bits 4:2 clear)
     return spatial(misc, ddi, msa, dss);
 }
+
+// Plane-aware PIPE_MISC policy:
+//   - Native 10-bpc RGB link without DSC: always BPC_10 with dithering disabled (dither=0).
+//   - Native 8-bpc RGB link without DSC (when pipe is BPC_8):
+//       * planeWide == true  (10-bit l10r or FP16 RGhA): enable spatial dithering (dither=1).
+//       * planeWide == false (8-bit XRGB8888): disable dithering (dither=0) so an 8-bit
+//         plane on an 8-bit link never runs meaningless dithering.
+//   - DSC active or unrecognized link BPC: preserve misc unchanged.
+inline uint32_t pipeMiscForLink(uint32_t misc, uint32_t ddi, uint32_t msa, uint32_t dss, bool planeWide) {
+    if (isNative10BpcLink(ddi, msa, dss))
+        return (misc & ~0xfcu) | 0x20u;
+    if ((ddi & 0x80700000u) == 0x80000000u && (msa & 0xeeu) == 0x20u && !(dss & 0x80008000u) &&
+        (misc & 0xe0u) == 0u) {
+        return planeWide ? ((misc & ~0x1cu) | 0x10u) : (misc & ~0x1cu);
+    }
+    return misc;
+}
 }

@@ -49,6 +49,17 @@ static void modeInfo() {
 	assert(displayModeFlags(true, false, false, true) == (kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag));
 	assert(displayModeFlags(true, false, true, false) == (kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeStretchedFlag));
 	assert(displayModeFlags(true, true, false, true) == (kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kDisplayModeAcceleratorBackedFlag));
+	// Mode accelerator-backed policy: MTL UMA internal panel marks native 1440x960@2x accel-backed
+	// identically to scaled HiDPI modes; BMG dGPU preserves legacy scaled-only behavior.
+	assert(modeAccelBacked(true, false, false));
+	assert(!modeAccelBacked(false, false, false));
+	assert(modeAccelBacked(false, true, false));
+	assert(modeAccelBacked(false, false, true));
+	// kConnectionControllerDitherControl value contract
+	assert(ditherControl(true, false) == kIODisplayDitherDisable);
+	assert(ditherControl(true, true) == kIODisplayDitherDisable);
+	assert(ditherControl(false, false) == kIODisplayDitherDisable);
+	assert(ditherControl(false, true) == kIODisplayDitherSpatial);
 	// Scaler capability: UMA advertises up+downscale for smaller HiDPI presets; BMG stays downscale-only
 	assert(scalerFeatures(false) == kIOScaleCanDownSamplePixels);
 	assert(scalerFeatures(true) == (kIOScaleCanDownSamplePixels | kIOScaleCanUpSamplePixels));

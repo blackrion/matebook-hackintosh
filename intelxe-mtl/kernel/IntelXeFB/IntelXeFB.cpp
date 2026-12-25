@@ -37,6 +37,7 @@ static int gTile4 = 1;
 #include "IntelXePanel.hpp"
 #include "IntelXeCtm.hpp"
 #include "IntelXeHdr.hpp"
+#include "IntelXeBpc10.hpp"
 #include "IntelXeTc.hpp"
 #include "IntelXeDmc.hpp"
 #include "IntelXePsr.hpp"
@@ -1239,6 +1240,118 @@ protected:
 	xehdr::DegammaLut fDegammaLut = {};
 	xehdr::AuxHdrController fAuxHdr = {};
 	xehdr::Watermarks fTileWm8 = {};
+	// Opt-in Display 14.00 native 10-bpc eDP link reconfiguration (intelxefb_bpc10=1, MTL UMA Pipe A only).
+	bool fBpc10OptIn = false;
+	xebpc10::State fBpc10 = {};
+	uint32_t fBpc10UnderBase = 0;
+	bool bpc10WaitBitsLocked(uint32_t off, uint32_t mask, uint32_t want, uint32_t us) {
+		uint32_t v = rd(off), t = 0;
+		while ((v & mask) != want && t < us) {
+			if (t < 100u) { IODelay(1); t += 1u; }
+			else if (t < 2000u) { IODelay(10); t += 10u; }
+			else { IOSleep(1); t += 1000u; }
+			v = rd(off);
+		}
+		return (v & mask) == want;
+	}
+	bool bpc10WaitVblankLocked(uint32_t ms) {
+		const uint32_t f0 = rd(FRMCOUNT(0));
+		if (f0 == ~0u) return false;
+		for (uint32_t t = 0; t < ms; ++t) {
+			IOSleep(1);
+			const uint32_t f1 = rd(FRMCOUNT(0));
+			if (f1 != ~0u && f1 != f0) return true;
+		}
+		return false;
+	}
+	bool bpc10CheckDpcdLocked(uint32_t lanes) {
+		if (!fAux) return true;
+		uint8_t st[3] = {};
+		if (!hdrAuxTransfer(0x202u, st, 3u, false)) return false;
+		return xebpc10::dpcdLinkOk(st, lanes);
+	}
+	xebpc10::AdmissionInput bpc10BuildInputLocked() const {
+		xebpc10::AdmissionInput in = {};
+		in.optIn      = fBpc10OptIn;
+		in.isUma      = fUma;
+		in.isInternal = fInternalPanel;
+		in.pipe       = fPipe;
+		in.rolledBack = fBpc10.rolledBack;
+		in.edidBpc    = xebpc10::edidBpc(fEdid, fEdidLen);
+		in.dpcdMaxLanes = (fRxValid & 2u) ? (uint32_t)(fRx[1] & 31u) : 0u;
+		if (!fRegs || fPipe != 0 || fStopping || fSysSuspended || fRestorePending || fDpmsDown) return in;
+		const uint32_t pll = rd(0x46070);
+		const uint32_t trans = (pll != ~0u && (pll & (1u << 30))) ? rd(TRANSCONF(0)) : 0u;
+		in.live       = (trans != ~0u) && ((trans & kEnable) != 0u);
+		in.transconf  = trans;
+		if (!in.live) return in;
+		in.ddiFuncCtl = rd(TRANS_DDI_FUNC_CTL(0));
+		in.msaMisc    = rd(0x60410u);
+		in.pipeMisc   = rd(0x70030u);
+		in.dataM      = rd(TRANS_DATA_M1(0));
+		in.dataN      = rd(TRANS_DATA_N1(0));
+		in.dscActive  = (rd(0x78004u) & 0x80008000u) != 0u;
+		in.vrrActive  = fVrrOn || ((rd(TRANS_VRR_CTL(0)) & kEnable) != 0u);
+		in.psrActive  = fPsrState.active || ((rd(0x60800u) & kEnable) != 0u) || ((rd(0x60900u) & kEnable) != 0u);
+		in.fbcActive  = (rd(0x43208u) & kEnable) != 0u;
+		in.dcStatesOn = (rd(0x45504u) & 0x3u) != 0u;
+		for (uint32_t n = 2u; n <= 5u; ++n) {
+			const uint32_t c = rd(0x70180u + (n - 1u) * 0x100u);
+			if (c != ~0u && (c & kEnable)) { in.extraPlanesOn = true; break; }
+		}
+		return in;
+	}
+	void publishBpc10PropertiesLocked() {
+		if (!fUma) return;
+		if (fBpc10OptIn || fBpc10.active) {
+			setProperty("IntelXeFBBpc10", fBpc10.active ? kOSBooleanTrue : kOSBooleanFalse);
+		}
+		if (fBpc10.active) {
+			setProperty("IntelXeFBBitsPerComponent", 10ull, 32);
+		} else {
+			removeProperty("IntelXeFBBitsPerComponent");
+		}
+	}
+	void applyBpc10Locked(const char *why) {
+		if (!fUma) return;
+		if (fPsrState.active) psrDisableLocked("bpc10");
+		const xebpc10::AdmissionInput in = bpc10BuildInputLocked();
+		const bool planeWide = fPlaneTen || fPlaneRgha;
+		auto rdFn = [this](uint32_t off) { return rd(off); };
+		auto wrFn = [this](uint32_t off, uint32_t val) { wr(off, val); };
+		auto waitBitsFn = [this](uint32_t off, uint32_t mask, uint32_t want, uint32_t us) {
+			return bpc10WaitBitsLocked(off, mask, want, us);
+		};
+		auto waitVblFn = [this](uint32_t ms) { return bpc10WaitVblankLocked(ms); };
+		auto checkDpcdFn = [this](uint32_t lanes) { return bpc10CheckDpcdLocked(lanes); };
+		const bool ok = xebpc10::applyBpc10(fBpc10, in, planeWide, rdFn, wrFn, waitBitsFn, waitVblFn, checkDpcdFn);
+		if (ok) fBpc10UnderBase = __atomic_load_n(&fUnder, __ATOMIC_RELAXED);
+		publishBpc10PropertiesLocked();
+		FBLOG("bpc10 (%s): %s (reason=%s edid_bpc=%u ddi=%08x msa=%08x misc=%08x data_m=%08x rollbacks=%u)",
+		      why, ok ? "ACTIVE 10-bpc dither=0" : "8-bpc kept",
+		      xebpc10::reasonName(fBpc10.reason), fBpc10.edidBpc,
+		      fRegs && fPipe == 0 ? rd(TRANS_DDI_FUNC_CTL(0)) : 0u,
+		      fRegs && fPipe == 0 ? rd(0x60410u) : 0u,
+		      fRegs && fPipe == 0 ? rd(0x70030u) : 0u,
+		      fRegs && fPipe == 0 ? rd(TRANS_DATA_M1(0)) : 0u,
+		      fBpc10.rollbacks);
+	}
+	void rollbackBpc10Locked(xebpc10::Reason why, const char *ctx) {
+		if (!fUma || !fBpc10.active || !fRegs || fPipe != 0) return;
+		if (fPsrState.active) psrDisableLocked("bpc10-rollback");
+		const bool planeWide = fPlaneTen || fPlaneRgha;
+		auto rdFn = [this](uint32_t off) { return rd(off); };
+		auto wrFn = [this](uint32_t off, uint32_t val) { wr(off, val); };
+		auto waitBitsFn = [this](uint32_t off, uint32_t mask, uint32_t want, uint32_t us) {
+			return bpc10WaitBitsLocked(off, mask, want, us);
+		};
+		auto waitVblFn = [this](uint32_t ms) { return bpc10WaitVblankLocked(ms); };
+		const bool live = xebpc10::rollbackBpc10(fBpc10, why, planeWide, rdFn, wrFn, waitBitsFn, waitVblFn);
+		publishBpc10PropertiesLocked();
+		FBLOG("bpc10 rollback (%s): reason=%s live=%u ddi=%08x msa=%08x misc=%08x data_m=%08x rollbacks=%u",
+		      ctx, xebpc10::reasonName(why), (unsigned)live,
+		      rd(TRANS_DDI_FUNC_CTL(0)), rd(0x60410u), rd(0x70030u), rd(TRANS_DATA_M1(0)), fBpc10.rollbacks);
+	}
 	void stageCtm() {
 		const unsigned base = (unsigned)fPipe * 0x100u;
 		for (unsigned i = 6; i < 9; ++i) wr(kCscRegs[i]+base, fCtm.active ? (fCtm.preoff[i - 6] & 0x1fffu) : fCscSaved[i]);
@@ -1246,12 +1359,13 @@ protected:
 		for (unsigned i = 9; i < 12; ++i) wr(kCscRegs[i]+base, fCtm.active ? (fCtm.postoff[i - 9] & 0x1fffu) : fCscSaved[i]);
 	}
 	void panelDither() {
-		if ((!fTen && !fHdrReady) || !fUma || !fInternalPanel || fPipe != 0 || !fRegs) return;
+		if ((!fTen && !fHdrReady && !fBpc10OptIn && !fBpc10.active) || !fUma || !fInternalPanel || fPipe != 0 || !fRegs) return;
 		const auto misc = rd(0x70030);
 		const auto ddi = rd(TRANS_DDI_FUNC_CTL(0));
 		const auto msa = rd(0x60410);
 		const auto dss = rd(0x78004);
-		const auto next = fHdrReady ? xectm::spatial10(misc, ddi, msa, dss) : xectm::spatial(misc, ddi, msa, dss);
+		const bool planeWide = fPlaneTen || fPlaneRgha;
+		const auto next = xectm::pipeMiscForLink(misc, ddi, msa, dss, planeWide);
 		if (next != misc) wr(0x70030, next);
 	}
 	void pipeColorSave();
@@ -1913,6 +2027,7 @@ private:
 		if ((rd(PLANE_STRIDE(fPipe)) & 0xFFFu) != stride) wr(PLANE_STRIDE(fPipe), stride);
 		if (next != ctl) wr(PLANE_CTL(fPipe), next);
 		fPlanePitch = effPitch;
+		panelDither();
 	}
 	void homeLocked() {
 		if (fPipe < 0 || (surfArmed() == homeGgtt() && (!fUma || (fLayoutKnown && !fLayoutTile4 && !fPlaneTen && !fPlaneRgha)))) return;
@@ -2010,6 +2125,9 @@ private:
 		if (!off && fGammaOn) loadGammaLocked();   // the table must still be there after the display wakes
 		if (fUma && !off && fHdrReady && (fHdrModeActive || fPlaneRgha))
 			updateHdrOutputLocked(fHdrModeActive, fPlaneRgha);
+		if (fUma && !off && fInternalPanel && fPipe == 0 && fRegs && !fSysSuspended && !fRestorePending &&
+		    fBpc10.needsUnblankReapply(rd(TRANS_DDI_FUNC_CTL(0))))
+			applyBpc10Locked("unblank");
 		if (fUma && !off) psrSyncLocked("unblank");
 		dispUnlock();
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
@@ -2281,6 +2399,14 @@ private:
 			if (fFlipLock) IOSimpleLockUnlock(fFlipLock);
 			// fDispLock serializes AUX and timing changes. Never sleep under fFlipLock.
 			if (rollback) vrrDisableLocked("fifo underrun");
+			if (fUma && p == 0 && fBpc10.active && !fBpc10.settled) {
+				const uint32_t curFrame = rd(FRMCOUNT(0));
+				const bool hadFifo = (__atomic_load_n(&fUnder, __ATOMIC_RELAXED) != fBpc10UnderBase) ||
+				                     ((rd(DE_PIPE_IIR(0)) & PIPE_FIFO_UNDERRUN) != 0u);
+				if (fBpc10.observeRuntime(curFrame, hadFifo)) {
+					rollbackBpc10Locked(xebpc10::Reason::RuntimeUnderrun, "serviceFault");
+				}
+			}
 			const uint32_t status = __atomic_load_n(&fFaultTrippedMask, __ATOMIC_ACQUIRE);
 			if (status && !fTile4Faulted) {
 				fTile4Faulted = true;
@@ -2362,11 +2488,14 @@ public:
 		const size_t used = strlen(buf);
 		if (used < len) {
 			snprintf(buf + used, len - used, " dmc_optin=%u dmc_loaded=%u dmc_ver=%u.%u psr_optin=%u psr_active=%u psr_idle=%u"
-			    " hdr_optin=%u hdr_ready=%u hdr_active=%u rgha_flips=%u degamma=%u ctm_v2=%u sdp=%u aux_hdr=%u",
+			    " hdr_optin=%u hdr_ready=%u hdr_active=%u rgha_flips=%u degamma=%u ctm_v2=%u sdp=%u aux_hdr=%u"
+			    " bpc10_optin=%u bpc10_active=%u bpc10_rollbacks=%u bpc10_reason=%s edid_bpc=%u",
 			    (unsigned)fDmcOptIn, (unsigned)fDmcState.loaded, fDmcState.versionMajor(), fDmcState.versionMinor(),
 			    (unsigned)fPsrOptIn, (unsigned)fPsrState.active, (unsigned)(live && psrHwIdle()),
 			    (unsigned)fHdrOptIn, (unsigned)fHdrReady, (unsigned)fHdrActive, fHdrRghaFlips,
-			    (unsigned)fDegammaLut.enabled, (unsigned)fCtmV2On, (unsigned)fHdrSdpOn, (unsigned)fHdrAuxOn);
+			    (unsigned)fDegammaLut.enabled, (unsigned)fCtmV2On, (unsigned)fHdrSdpOn, (unsigned)fHdrAuxOn,
+			    (unsigned)fBpc10OptIn, (unsigned)fBpc10.active, fBpc10.rollbacks,
+			    xebpc10::reasonName(fBpc10.reason), fBpc10.edidBpc);
 		}
 		appendFifo(buf, len);
 		dispUnlock();
@@ -2737,7 +2866,8 @@ public:
 		const bool progScaled = pm &&
 		    ((pm->t.horizontalScaled && pm->t.horizontalScaled != pm->t.horizontalActive) ||
 		     (pm->t.verticalScaled && pm->t.verticalScaled != pm->t.verticalActive));
-		return xefbmode::displayModeFlags(true, fw, stretched, progScaled || gpuScaledMode(mode));
+		return xefbmode::displayModeFlags(true, fw, stretched,
+		    xefbmode::modeAccelBacked(fUma && fInternalPanel, progScaled, gpuScaledMode(mode)));
 	}
 	IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
 		uint32_t w, h, vt, ext; uint64_t pclk;
@@ -2942,7 +3072,7 @@ public:
 #endif
 		if (logMode) {
 			const uint32_t r16 = (uint32_t)((pclk << 16) / ((uint64_t)fHT * vt));
-			FBLOG("mode 0x%x: %ux%u%s, vertical total %u, pixel clock %llu kHz (%u.%02u Hz)%s", (unsigned)mode, w, h,
+			FBLOG("mode 0x%x (depth %d): %ux%u%s, vertical total %u, pixel clock %llu kHz (%u.%02u Hz)%s", (unsigned)mode, (int)depth, w, h,
 			      w == fWidth ? "" : " scaled to the panel", vt, pclk / 1000, r16 >> 16, ((r16 & 0xFFFF) * 100) >> 16,
 			      ext ? ", variable refresh" : "");
 		}
@@ -3258,6 +3388,9 @@ public:
 				fControllerDepth = value;
 			}
 			return kIOReturnSuccess;
+		case kConnectionControllerDitherControl:
+			if (fUma && fInternalPanel && fPipe == 0) return kIOReturnSuccess;
+			return IOFramebuffer::setAttributeForConnection(idx, attribute, value);
 		case kConnectionPower: case kConnectionColorModesSupported: case kConnectionColorDepthsSupported:
 		case kConnectionControllerDepthsSupported: case kConnectionColorMode:
 		case kConnectionDisplayFlags: case kConnectionFlags:
@@ -3287,10 +3420,21 @@ public:
 		case kConnectionFlags: *value = fUma ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;
 		case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
 		case kConnectionColorDepthsSupported: case kConnectionControllerDepthsSupported:
-			*value = xefbmode::depths(tenAvailable()); return kIOReturnSuccess;
+			*value = xefbmode::depths(tenAvailable() || fBpc10.active); return kIOReturnSuccess;
 		case kConnectionControllerColorDepth:
-			*value = tenAvailable() ? fControllerDepth : kIODisplayRGBColorComponentBits8;
+			*value = (tenAvailable() || fBpc10.active) ? fControllerDepth : kIODisplayRGBColorComponentBits8;
 			return kIOReturnSuccess;
+		case kConnectionControllerDitherControl:
+			if (fUma && fInternalPanel && fPipe == 0 && fRegs) {
+				dispLock();
+				const uint32_t misc = (!fStopping && !fSysSuspended && !fRestorePending && !fDpmsDown) ? rd(0x70030u) : 0u;
+				const bool live10 = fBpc10.active || ((misc & 0xE0u) == 0x20u);
+				const bool ditherOn = (misc & 0x10u) != 0u;
+				dispUnlock();
+				*value = xefbmode::ditherControl(live10, ditherOn);
+				return kIOReturnSuccess;
+			}
+			return IOFramebuffer::getAttributeForConnection(idx, attr, value);
 		default: return IOFramebuffer::getAttributeForConnection(idx, attr, value);
 		}
 	}
@@ -3677,9 +3821,13 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_vrr_trace, CTLTYPE_STRING | CTLFLAG_RD |
             nullptr, 0, intelxefb_vrr_trace, "A", "MTL VRR takeover and FIFO snapshots");
 static int intelxefb_panel_snapshot SYSCTL_HANDLER_ARGS {
 	if (!gThumbFB || req->newptr) return ENXIO;
-	char buf[2048];
-	gThumbFB->panelSnapshot(buf, sizeof buf);
-	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+	constexpr size_t kCap = 3072;
+	char *buf = (char *)IOMalloc(kCap);
+	if (!buf) return ENOMEM;
+	gThumbFB->panelSnapshot(buf, kCap);
+	const int err = SYSCTL_OUT(req, buf, strlen(buf) + 1);
+	IOFree(buf, kCap);
+	return err;
 }
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_panel_snapshot, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             nullptr, 0, intelxefb_panel_snapshot, "A", "eDP MMIO and cached receiver capabilities");
@@ -5873,7 +6021,8 @@ IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCou
 		}
 		info.maxDepthIndex = tenAvailable() ? 1 : 0;
 		const bool diffScaled = scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive);
-		info.flags |= xefbmode::displayModeFlags(true, false, false, diffScaled);
+		info.flags |= xefbmode::displayModeFlags(true, false, false,
+		    xefbmode::modeAccelBacked(fUma && fInternalPanel, diffScaled, false));
 		info.refreshRate = (uint32_t)((t->pixelClock << 16) / ((uint64_t)(t->horizontalActive + t->horizontalBlanking) * vt));
 	}
 	static uint32_t okLogged;
@@ -5985,7 +6134,7 @@ void IntelXeFramebuffer::publishTimingRange(bool on)
 	r.maxNumLinks = 2;
 	r.minLink0PixelClock = (uint32_t)(fPclk / 8 / 1000); r.maxLink0PixelClock = (uint32_t)(top / 1000);
 	r.minLink1PixelClock = r.minLink0PixelClock; r.maxLink1PixelClock = r.maxLink0PixelClock;
-	r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | ((tenAvailable() || fHdrReady) ? kIORangeBitsPerColorComponent10 : 0);
+	r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | ((tenAvailable() || fHdrReady || fBpc10.active) ? kIORangeBitsPerColorComponent10 : 0);
 	r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | (fHdrReady ? 0x0004u : 0u);
 	r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR | (fHdrReady ? 0x0002u : 0u);
 	if (OSData *d = OSData::withBytes(&r, sizeof r)) { setProperty(kIOFBTimingRangeKey, d); d->release(); }
@@ -6277,7 +6426,11 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 		if (fUma && fPsrState.active) psrDisableLocked("system-sleep");
 		if (fUma && (fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive))
 			suspendHdrOutputLocked();
-		if (fUma) fDmcState.loaded = false;
+		if (fUma) {
+			fDmcState.loaded = false;
+			fBpc10.onSuspend();
+			publishBpc10PropertiesLocked();
+		}
 		fSysSuspended = true;
 		if (fUma) {
 			++fSleepEpoch;
@@ -6417,6 +6570,7 @@ void IntelXeFramebuffer::resumeDisplay(unsigned epoch)
 		if (fPanel.maximum && fPanel.active && !fBlanked && !panelRestore(fPanel.raw)) { deferLocked(3); return; }
 		fRestorePending = false;
 		fWakeReason = 0;
+		if (fBpc10OptIn && !fBlanked) applyBpc10Locked("resume");
 	}
 	if (fUma && fHdrOptIn) checkHdrLocked();
 	pipeColorCommit();             // icl_color_commit_arm: bottom colour, CSC, GAMMA_MODE (and the LUT when it is on)
@@ -6882,17 +7036,22 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (fUma) { fTraceLock = IOSimpleLockAlloc(); traceFrame(0); }
 	nanoseconds_to_absolutetime(100000000ull, &fPend100ms);
 	if (fUma) {
-		int peak = 0, ten = 0, dmc = 0, psr = 0, hdr = 0;
+		int peak = 0, ten = 0, dmc = 0, psr = 0, hdr = 0, bpc10 = 0;
 		fEdidPeak = intelxeBootArg("IntelXeFB", "intelxefb_edid_peak", &peak, sizeof peak) && peak == 1;
 		fDmcOptIn = intelxeBootArg("IntelXeFB", "intelxefb_dmc", &dmc, sizeof dmc) && dmc == 1;
 		fPsrOptIn = intelxeBootArg("IntelXeFB", "intelxefb_psr", &psr, sizeof psr) && psr == 1;
 		fHdrOptIn = intelxeBootArg("IntelXeFB", "intelxefb_hdr", &hdr, sizeof hdr) && hdr == 1;
+		fBpc10OptIn = intelxeBootArg("IntelXeFB", "intelxefb_bpc10", &bpc10, sizeof bpc10) && bpc10 == 1;
+		fBpc10.optIn = fBpc10OptIn;
+		fBpc10.edidBpc = xebpc10::edidBpc(fEdid, fEdidLen);
 		panelInit();
 		if (fDispLock) {
 			dispLock();
 			dmcInitStateLocked();
 			if (fDmcOptIn) (void)dmcLoadLocked("start");
 			psrProbeCapsLocked();
+			if (fBpc10OptIn) applyBpc10Locked("start");
+			else fBpc10.reason = xebpc10::Reason::BootDisabled;
 			dispUnlock();
 		}
 		if (intelxeBootArg("IntelXeFB", "intelxefb_10bit", &ten, sizeof ten) && ten == 1) {
@@ -6901,6 +7060,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 			checkPackedLocked();
 			if (tenAvailable()) fControllerDepth = kIODisplayRGBColorComponentBits10;
 		}
+		if (fBpc10.active) fControllerDepth = kIODisplayRGBColorComponentBits10;
 		if (fHdrOptIn) {
 			if (!fSurfMap) mapFirmwareSurface();
 			if (fDispLock) { dispLock(); checkHdrLocked(); dispUnlock(); }
