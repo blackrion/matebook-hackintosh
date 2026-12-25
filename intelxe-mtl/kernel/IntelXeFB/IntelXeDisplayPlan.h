@@ -342,7 +342,8 @@ constexpr Fx fxAddU32(Fx a, uint32_t b) { return { (uint32_t)((uint64_t)a.val + 
 constexpr Fx fxMulU32(uint32_t v, Fx m) { return { (uint32_t)((uint64_t)v * m.val) }; }
 constexpr uint32_t fxDivRoundUp(Fx a, Fx d) { return (uint32_t)(((uint64_t)a.val + d.val - 1) / d.val); }
 constexpr uint32_t mulRoundUpU32Fx(uint32_t v, Fx m) { return (uint32_t)(((uint64_t)v * m.val + 0xFFFF) >> 16); }
-constexpr int kWmLevels = 8;   // skl_setup_wm_latency: !HAS_HW_SAGV_WM (BMG is a dGPU) -> 8 levels
+constexpr int kWmLevels = 8;        // skl_setup_wm_latency: !HAS_HW_SAGV_WM (BMG dGPU) -> 8 normal levels
+constexpr int kHwSagvWmLevels = 6;  // HAS_HW_SAGV_WM (DISPLAY_VER >= 13 && !IS_DGFX, MTL): 6 normal levels + HW SAGV(6)/SAGV_TRANS(7)
 // The latencies in us (display->wm.skl_latency) and the SAGV block time
 struct Latency { uint16_t us[kWmLevels]; uint32_t sagvUs; };
 // mtl_read_wm_latency (MTL_LATENCY_LP0_LP1/LP2_LP3/LP4_LP5: even level 12:0, odd 28:16; levels 6-7 stay 0),
@@ -417,11 +418,12 @@ constexpr uint32_t ddbReg(const Ddb &d) { return d.end ? ((d.end - 1) & 0xFFF) <
 inline Ddb ddbFromReg(uint32_t v) { Ddb d = { v & 0xFFF, (v >> 16) & 0xFFF }; if (d.end) d.end++; return d; }
 // skl_cursor_allocation: the 256-pixel ARGB cursor's minimum over the usable levels, at least 32 blocks with one active
 // pipe and 8 with more
-inline uint32_t cursorAlloc(uint32_t pixelRate, uint32_t htotal, const Latency &lat, int numActive)
+inline uint32_t cursorAlloc(uint32_t pixelRate, uint32_t htotal, const Latency &lat, int numActive, bool hwSagvWm = false)
 {
+	const int maxLevels = hwSagvWm ? kHwSagvWmLevels : kWmLevels;
 	const WmParams p = wmParams(256, 4, pixelRate, htotal);
 	uint32_t minDdb = 0;
-	for (int level = 0; level < kWmLevels; level++) {
+	for (int level = 0; level < maxLevels; level++) {
 		const WmLevel w = planeWm(p, lat.us[level]);
 		if (w.minDdb == kRejected) break;
 		minDdb = w.minDdb;
@@ -433,7 +435,8 @@ struct PipeWm {
 	WmLevel wm[kWmLevels], trans, sagv0, sagvTrans;
 	int vblankMaxLevel;   // skl_wm_check_vblank: the highest level the vblank allows (-1: none)
 	int ddbLevel;         // skl_crtc_allocate_plane_ddb: the highest level whose blocks fit (-1: none)
-	bool useSagv;         // use_sagv_wm: level 0 / transition registers carry the SAGV watermarks
+	bool useSagv;         // use_sagv_wm: on !HAS_HW_SAGV_WM (BMG), level 0/TRANS carry SAGV; on MTL, regWm[6]/[7] carry HW SAGV
+	bool hwSagvWm;        // HAS_HW_SAGV_WM (MTL 14.00): regWm[0..5]=WM0..5, regWm[6]=SAGV, regWm[7]=SAGV_TRANS, regTrans=TRANS
 	Ddb plane, cursor;
 	uint32_t cursorBlocks;
 	uint32_t regWm[kWmLevels], regTrans, regBufCfg, regCurBufCfg;
@@ -449,36 +452,41 @@ inline bool vblankTooShort(const Timing &t, uint32_t wm0Lines, uint32_t latency)
 // transition), skl_wm_check_vblank, skl_crtc_allocate_plane_ddb (cursor block at the end, then the highest level that
 // fits, the rest to plane 1 by data rate), the checks against the plane's DDB, the copy WA (skl_need_wm_copy_wa), and
 // use_sagv_wm (tgl_crtc_can_enable_sagv for a new pipe: no plane with WM0 enabled and its SAGV WM0 disabled).
+// hwSagvWm == true (MTL Display 14.00, HAS_HW_SAGV_WM): 6 normal levels (0..5), regWm[6] = PLANE_WM_SAGV (0x70258),
+// regWm[7] = PLANE_WM_SAGV_TRANS (0x7025C), regTrans = normal PLANE_WM_TRANS (0x70268).
 // alloc: the pipe's DDB (skl_crtc_allocate_ddb, MBUS-relative). False: no level fits ("exceeds system DDB
 // limitations") or the vblank allows no level.
-inline bool pipeWm(const Timing &t, uint32_t planeW, const Latency &lat, const Ddb &alloc, int numActive, PipeWm *o)
+inline bool pipeWm(const Timing &t, uint32_t planeW, const Latency &lat, const Ddb &alloc, int numActive, PipeWm *o,
+                   bool hwSagvWm = false)
 {
 	*o = {};
+	o->hwSagvWm = hwSagvWm;
+	const int maxLevels = hwSagvWm ? kHwSagvWmLevels : kWmLevels;
 	const WmParams p = wmParams(planeW, 4, t.clock, t.htotal);   // pixel_rate = crtc_clock (no pfit), plane rate = pixel rate
-	for (int level = 0; level < kWmLevels; level++) o->wm[level] = planeWm(p, lat.us[level]);
+	for (int level = 0; level < maxLevels; level++) o->wm[level] = planeWm(p, lat.us[level]);
 	o->trans = transWm(o->wm[0]);
 	o->sagv0 = planeWm(p, lat.sagvUs ? lat.sagvUs + lat.us[0] : 0);
 	o->sagvTrans = transWm(o->sagv0);
 	// skl_wm_check_vblank (level 0 counts with latency 0)
 	const uint32_t wm0Lines = o->wm[0].lines;
 	o->vblankMaxLevel = -1;
-	for (int level = kWmLevels - 1; level >= 0; level--) {
+	for (int level = maxLevels - 1; level >= 0; level--) {
 		uint32_t l = lat.us[level];
 		if (l == 0) continue;
 		if (level == 0) l = 0;
 		if (!vblankTooShort(t, wm0Lines, l)) { o->vblankMaxLevel = level; break; }
 	}
 	if (o->vblankMaxLevel < 0) return false;
-	for (int level = o->vblankMaxLevel + 1; level < kWmLevels; level++) o->wm[level].enable = false;
+	for (int level = o->vblankMaxLevel + 1; level < maxLevels; level++) o->wm[level].enable = false;
 	if (lat.sagvUs && vblankTooShort(t, wm0Lines, lat.sagvUs)) { o->sagv0.enable = false; o->sagvTrans.enable = false; }
 	// skl_crtc_allocate_plane_ddb
 	uint32_t start = alloc.start, size = alloc.size();
 	if (!size) return false;
-	o->cursorBlocks = cursorAlloc(t.clock, t.htotal, lat, numActive);
+	o->cursorBlocks = cursorAlloc(t.clock, t.htotal, lat, numActive, hwSagvWm);
 	if (o->cursorBlocks >= size) return false;
 	size -= o->cursorBlocks;
 	o->cursor = { alloc.end - o->cursorBlocks, alloc.end };
-	int level = kWmLevels - 1;
+	int level = maxLevels - 1;
 	for (; level >= 0; level--) {   // the cursor is off: its watermarks are 0 and always fit
 		const uint32_t blocks = o->wm[level].minDdb;
 		if (blocks <= size) { size -= blocks; break; }
@@ -486,7 +494,7 @@ inline bool pipeWm(const Timing &t, uint32_t planeW, const Latency &lat, const D
 	o->ddbLevel = level;
 	if (level < 0) return false;
 	o->plane = { start, start + o->wm[level].minDdb + size };   // the extra blocks all go to plane 1 (the only data rate)
-	for (int l = level + 1; l < kWmLevels; l++) {
+	for (int l = level + 1; l < maxLevels; l++) {
 		if (o->wm[l].minDdb > o->plane.size()) o->wm[l] = {};   // skl_check_wm_level
 		if (!o->wm[l].enable) { o->wm[l].blocks = o->wm[l - 1].blocks; o->wm[l].lines = o->wm[l - 1].lines; }   // copy WA
 	}
@@ -494,9 +502,18 @@ inline bool pipeWm(const Timing &t, uint32_t planeW, const Latency &lat, const D
 	if (o->sagv0.minDdb > o->plane.size()) o->sagv0 = {};
 	if (o->sagvTrans.minDdb > o->plane.size()) o->sagvTrans = {};
 	o->useSagv = !(o->wm[0].enable && !o->sagv0.enable);
-	// skl_write_plane_wm: skl_plane_wm_level / skl_plane_trans_wm pick the SAGV ones for level 0 / transition
-	for (int l = 0; l < kWmLevels; l++) o->regWm[l] = wmReg(l == 0 && o->useSagv ? o->sagv0 : o->wm[l]);
-	o->regTrans = wmReg(o->useSagv ? o->sagvTrans : o->trans);
+	// skl_write_plane_wm:
+	//   - HAS_HW_SAGV_WM (MTL 14.00): 0..5 = normal WM0..5, 6 = PLANE_WM_SAGV, 7 = PLANE_WM_SAGV_TRANS, TRANS = normal trans.
+	//   - !HAS_HW_SAGV_WM (BMG 14.01): 0..7 = WM0..7 with SAGV substituted into level 0 / TRANS when useSagv.
+	if (hwSagvWm) {
+		for (int l = 0; l < kHwSagvWmLevels; l++) o->regWm[l] = wmReg(o->wm[l]);
+		o->regWm[6] = wmReg(o->sagv0);
+		o->regWm[7] = wmReg(o->sagvTrans);
+		o->regTrans = wmReg(o->trans);
+	} else {
+		for (int l = 0; l < kWmLevels; l++) o->regWm[l] = wmReg(l == 0 && o->useSagv ? o->sagv0 : o->wm[l]);
+		o->regTrans = wmReg(o->useSagv ? o->sagvTrans : o->trans);
+	}
 	o->regBufCfg = ddbReg(o->plane);
 	o->regCurBufCfg = ddbReg(o->cursor);
 	return true;
@@ -682,7 +699,7 @@ inline void planPipe(const Timing &t, const Link &link, int pipe, uint8_t active
 	pp->linetime = linetimeWm(t.htotal, t.clock);
 	pp->slices = dbufSlices(pipe, activePipes, joined);
 	pp->ddb = pipeDdb(pipe, activePipes, joined, weight, &pp->mbusOffset);
-	pp->wmOk = pipeWm(t, t.hdisplay, lat, pp->ddb, popcount8(activePipes), &pp->wm);
+	pp->wmOk = pipeWm(t, t.hdisplay, lat, pp->ddb, popcount8(activePipes), &pp->wm, isMtl);
 	pp->dbox = mbusDboxCtl(joined, isMtl, xelpdpIsOnlyPipePerDbufBank(pipe, activePipes));
 	pp->minCdclk = umax(minCdclk(t.clock), bwMinCdclk(dataRate(t.clock)));
 }

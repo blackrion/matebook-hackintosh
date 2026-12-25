@@ -516,13 +516,11 @@ void IntelXeLink::msgbusTimer()   // intel_cx0_program_msgbus_timer (only owned 
 }
 
 // intel_c20pll_readout_hw_state (intel_cx0_phy.c:2423-2485):
-// C20 has a single SRAM controller behind INTEL_CX0_LANE0; VDR 0xD00/0xD02 live per owned lane.
+// C20 has a single SRAM controller behind INTEL_CX0_LANE0; DP-Alt Pin D also owns INTEL_CX0_LANE0 (0x1) exclusively.
 bool IntelXeLink::c20Readout(C20Pll *p)
 {
 	msgbusTimer();
-	if (!(o.ownedLanes & 1)) rmw(MSGBUS_TIMER(o.port, 0), TIMER_VAL_MASK, TIMER_VAL);
-	const int vdrLane = (o.ownedLanes & 1) ? 0 : 1;
-	int serdes = msgRead(vdrLane, C20_VDR_SERDES_RATE), width = msgRead(vdrLane, C20_VDR_CUSTOM_WIDTH);
+	int serdes = msgRead(0, C20_VDR_SERDES_RATE), width = msgRead(0, C20_VDR_CUSTOM_WIDTH);
 	if (serdes < 0 || width < 0) return false;
 	bool cntx = serdes & C20_CONTEXT_TOGGLE;
 	const uint16_t txBase    = o.isMtlTc ? (cntx ? MTL_C20_B_TX : MTL_C20_A_TX)       : (cntx ? C20_B_TX : C20_A_TX);
@@ -548,7 +546,7 @@ bool IntelXeLink::c20Readout(C20Pll *p)
 		if (v < 0) return false;
 		p->mpll[i] = (uint16_t)v;
 	}
-	llog("C20 context %c in use (VDR 0xD00 lane %d = 0x%02x)", cntx ? 'B' : 'A', vdrLane, serdes);
+	llog("C20 context %c in use (VDR 0xD00 = 0x%02x)", cntx ? 'B' : 'A', serdes);
 	return true;
 }
 
@@ -626,12 +624,10 @@ void IntelXeLink::laneReset()   // intel_cx0_phy_lane_reset (intel_cx0_phy.c:288
 //   - SRAM (0xC02..0xC09) is a single controller on INTEL_CX0_LANE0 -> sramWrite always uses lane 0 (with _MTL_C20_*
 //     addresses on Display 14.00 and _XE2HPD_C20_* on Display 14.01, intel_cx0_phy_regs.h:309-332).
 //   - VDR registers (PHY_C20_VDR_CUSTOM_WIDTH 0xD02, PHY_C20_VDR_CUSTOM_SERDES_RATE 0xD00, and context toggle bit 0)
-//     are written strictly to o.ownedLanes (Linux owned_lane_mask) so an unowned USB3 lane is never touched.
+//     are written strictly to o.ownedLanes (0x1 for DP-Alt Pin D, 0x3 for 4-lane/BMG) so lane 1 (USB3) is never touched.
 bool IntelXeLink::c20Program(const C20Pll &p)
 {
-	if (!(o.ownedLanes & 1)) rmw(MSGBUS_TIMER(o.port, 0), TIMER_VAL_MASK, TIMER_VAL);
-	const int vdrLane = (o.ownedLanes & 1) ? 0 : 1;
-	int serdes = msgRead(vdrLane, C20_VDR_SERDES_RATE);
+	int serdes = msgRead(0, C20_VDR_SERDES_RATE);
 	if (serdes < 0) return false;
 	bool cntx = serdes & C20_CONTEXT_TOGGLE, ok = true;
 	const uint16_t txBase    = o.isMtlTc ? (cntx ? MTL_C20_A_TX : MTL_C20_B_TX)       : (cntx ? C20_A_TX : C20_B_TX);
@@ -656,10 +652,7 @@ bool IntelXeLink::c20Program(const C20Pll &p)
 void IntelXeLink::programPhyLanes()   // intel_cx0_program_phy_lane (intel_cx0_phy.c:2943-2985)
 {
 	uint8_t disables = o.reversal ? (uint8_t)(0xFu >> o.lanes) : (uint8_t)(0xFu << o.lanes);
-	if (o.isMtlTc && o.lanes == 2 && (o.ownedLanes == 1 || o.ownedLanes == 2)) {
-		// Pin D 2-lane DP: both TX1 and TX2 of the single owned CX0 lane must be enabled.
-		disables = (o.ownedLanes == 1) ? (uint8_t)(disables & ~0x3u) : (uint8_t)(disables & ~0xCu);
-	} else if (o.isMtlTc && o.lanes == 1 && (o.ownedLanes & 1)) {
+	if (o.isMtlTc && o.lanes == 1) {
 		// Linux intel_cx0_program_phy_lane DP-Alt 1-lane adjustment on lane 0
 		disables = (uint8_t)((disables & ~0x3u) | 0x1u);
 	}
@@ -732,8 +725,7 @@ void IntelXeLink::pllDisable()   // intel_cx0pll_disable (respects o.ownedLanes)
 }
 
 // intel_cx0_phy_set_signal_levels (intel_cx0_phy.c:452-521; C20: no C10 vboost/termination, no msgbus access/commit).
-// Pin D reversed (o.ownedLanes == 2): logical DP lanes 0..1 map onto physical CX0 lane 1 (TX1/TX2 via lane ^ tx),
-// never touching unowned CX0 lane 0 (USB3). CX0_VDR_OVRD (0xD71) is written strictly to o.ownedLanes.
+// Strictly filters by o.ownedLanes (Pin D owns INTEL_CX0_LANE0 = 0x1 only; lane 1 belongs to USB3).
 void IntelXeLink::setSignalLevels()
 {
 	msgbusTimer();
@@ -743,7 +735,7 @@ void IntelXeLink::setSignalLevels()
 		while (level < 10 && kSignalLevels[level] != sig) level++;
 		if (level == 10) { llog("unsupported vswing/pre-emphasis 0x%02x on lane %d", sig, ln); level = 0; }   // translate_signal_level
 		const SnpsTrans &e = kC20Dp14[level];
-		const int lane = (o.ownedLanes == 2) ? 1 : (ln / 2);
+		const int lane = ln / 2;
 		const int tx = ln % 2;
 		const int laneMask = 1 << lane;
 		if (!(o.ownedLanes & laneMask)) continue;
@@ -1403,9 +1395,10 @@ bool IntelXeLink::setupNew(const NewOutput &n)
 	const uint32_t aux = o.port == 0 ? 0x64010 : 0x16F210 + (uint32_t)(o.port - PORT_TC1) * 0x200;
 	if (aux != fAuxFb) { llog("new output: port %d uses AUX 0x%x, the caller talks to 0x%x", o.port, aux, fAuxFb); return false; }
 	const uint32_t buf = rd(DDI_BUF_CTL(o.port)), pb1 = rd(PORT_BUF_CTL1(o.port));
-	o.ownedLanes = (n.ownedLaneMask & 0x3u) ? (uint8_t)(n.ownedLaneMask & 0x3u) : 3u;
 	o.isMtlTc = n.isMtlTc;
-	o.reversal = n.reversalValid ? n.reversal : ((buf & BUF_REVERSAL) || (pb1 & PB_REVERSAL));
+	// DP-Alt only ever owns INTEL_CX0_LANE0 (0x1, Pin D) or INTEL_CX0_BOTH_LANES (0x3, Pin C/E), never lane 1 alone.
+	o.ownedLanes = (n.ownedLaneMask == 1u) ? 1u : 3u;
+	o.reversal = n.isMtlTc ? false : (n.reversalValid ? n.reversal : ((buf & BUF_REVERSAL) || (pb1 & PB_REVERSAL)));
 	o.ssc = n.ssc;
 	takeSnapshot();
 	fSnap[S_FUNC_CTL].val = n.funcBpcSync;

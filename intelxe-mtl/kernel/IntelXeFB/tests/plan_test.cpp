@@ -142,9 +142,36 @@ static void testWm()
 	EQ(pw.cursor.start, 2039); EQ(pw.cursor.end, 2048); EQ(pw.plane.start, 0); EQ(pw.plane.end, 2039);
 	EQ(pw.regBufCfg, 0x07F60000u); EQ(pw.regCurBufCfg, 0x07FF07F7u);
 	EQ(pw.useSagv, 1);   // SAGV WM0 (latency 26) fits
+	EQ(pw.hwSagvWm, 0);
 	EQ(pw.regWm[0], wmReg(pw.sagv0)); EQ(pw.regTrans, wmReg(pw.sagvTrans));
 	CHECK(pw.wm[1].enable && pw.wm[3].enable && !pw.wm[4].enable, "levels 1-3 on, 4 off");
 	EQ(pw.regWm[4], wmReg(WmLevel{ false, pw.wm[3].blocks, pw.wm[3].lines, 0 }));   // the copy WA keeps 3's values, disabled
+	// MTL Display 14.00 HAS_HW_SAGV_WM (hwSagvWm=true): regWm[0..5] = normal WM0..5, regWm[6] = SAGV, regWm[7] = SAGV_TRANS, regTrans = normal TRANS
+	PipeWm pwMtl = {};
+	CHECK(pipeWm(k1080, 1920, lat, Ddb{ 0, 2048 }, 2, &pwMtl, true), "1080p MTL HAS_HW_SAGV_WM");
+	EQ(pwMtl.hwSagvWm, 1);
+	EQ(pwMtl.useSagv, 1);
+	EQ(pwMtl.regWm[0], wmReg(pwMtl.wm[0]));
+	CHECK(pwMtl.regWm[0] != wmReg(pwMtl.sagv0), "MTL regWm[0] stays normal WM0, not overwritten by SAGV");
+	EQ(pwMtl.regWm[1], wmReg(pwMtl.wm[1]));
+	EQ(pwMtl.regWm[3], wmReg(pwMtl.wm[3]));
+	EQ(pwMtl.regWm[4], wmReg(WmLevel{ false, pwMtl.wm[3].blocks, pwMtl.wm[3].lines, 0 }));
+	EQ(pwMtl.regWm[5], wmReg(WmLevel{ false, pwMtl.wm[3].blocks, pwMtl.wm[3].lines, 0 }));
+	EQ(pwMtl.regWm[6], wmReg(pwMtl.sagv0));
+	EQ(pwMtl.regWm[7], wmReg(pwMtl.sagvTrans));
+	EQ(pwMtl.regTrans, wmReg(pwMtl.trans));
+	CHECK(pwMtl.regTrans != wmReg(pwMtl.sagvTrans), "MTL regTrans stays normal TRANS");
+	// Even if a latency table provides levels 6-7, hwSagvWm=true caps normal levels at 0..5 and reserves 6-7 for HW SAGV.
+	Latency lat8 = lat;
+	lat8.us[4] = 20; lat8.us[5] = 24; lat8.us[6] = 28; lat8.us[7] = 32;
+	PipeWm pwMtl8 = {};
+	CHECK(pipeWm(k1080, 1920, lat8, Ddb{ 0, 2048 }, 2, &pwMtl8, true), "1080p MTL 8-entry latency caps at WM0..5");
+	EQ(pwMtl8.ddbLevel, 5);
+	CHECK(pwMtl8.wm[5].enable && !pwMtl8.wm[6].enable && !pwMtl8.wm[7].enable, "MTL normal WMs stop at level 5");
+	EQ(pwMtl8.regWm[5], wmReg(pwMtl8.wm[5]));
+	EQ(pwMtl8.regWm[6], wmReg(pwMtl8.sagv0));
+	EQ(pwMtl8.regWm[7], wmReg(pwMtl8.sagvTrans));
+	EQ(pwMtl8.regTrans, wmReg(pwMtl8.trans));
 	// a 20-block DDB: 9 for the cursor, 11 left; level 0 needs 19 -> refused
 	CHECK(!pipeWm(k1080, 1920, lat, Ddb{ 0, 20 }, 2, &pw) && pw.ddbLevel < 0, "20 blocks: no level fits");
 	// a vblank of 2 lines: level 0 with latency 0 needs 1 + 0 + 1 line <= 2; level 1 (10 us: 1 line) does not fit
@@ -218,7 +245,9 @@ static void testPlan()
 	EQ(pl.pmdPost.pipes, 2); EQ(pl.pmdPost.phys, 2); EQ(pl.pmdPost.plls, 3); EQ(pl.pmdPost.dbufs, 3); EQ(pl.pmdPost.ddiclkMhz, 540);
 	EQ(pl.pmdPre.ddiclkMhz, 540); EQ(pl.pmd0Post >> 16, 0xFFFF); EQ((pl.pmd0Post >> 6) & 3, 2); EQ(pl.pmd1Post & 7, 3);
 	EQ(pl.bwMBps, 53000); EQ(pl.needMBps, (706250u * 4 + 148500u * 4 + 999) / 1000);
-	CHECK(pl.b.wmOk && pl.b.wm.useSagv, "pipe B watermarks");
+	CHECK(pl.b.wmOk && pl.b.wm.useSagv && !pl.b.wm.hwSagvWm, "pipe B watermarks (BMG 8-level)");
+	EQ(pl.b.wm.regWm[0], wmReg(pl.b.wm.sagv0));
+	EQ(pl.b.wm.regTrans, wmReg(pl.b.wm.sagvTrans));
 	// refusals
 	q.port = 4; EQ(computePlan(s, q, &pl), kPortInUse);
 	q.port = 1; EQ(computePlan(s, q, &pl), kBadPort);
@@ -328,6 +357,16 @@ static void testMtlDisplay14_00()
 	// Pin D 2-lane link selection for 1080p60: HBR1 x2 (540000 kB/s >= 445500 kB/s)
 	EQ(pl.b.link.rate, 270000);
 	EQ(pl.b.link.lanes, 2);
+	// MTL HAS_HW_SAGV_WM register layout on both Pipe A (a2) and Pipe B
+	CHECK(pl.a.wm.hwSagvWm && pl.a2.wm.hwSagvWm && pl.b.wm.hwSagvWm, "MTL uses HAS_HW_SAGV_WM");
+	EQ(pl.b.wm.regWm[0], wmReg(pl.b.wm.wm[0]));
+	EQ(pl.b.wm.regWm[6], wmReg(pl.b.wm.sagv0));
+	EQ(pl.b.wm.regWm[7], wmReg(pl.b.wm.sagvTrans));
+	EQ(pl.b.wm.regTrans, wmReg(pl.b.wm.trans));
+	EQ(pl.a2.wm.regWm[0], wmReg(pl.a2.wm.wm[0]));
+	EQ(pl.a2.wm.regWm[6], wmReg(pl.a2.wm.sagv0));
+	EQ(pl.a2.wm.regWm[7], wmReg(pl.a2.wm.sagvTrans));
+	EQ(pl.a2.wm.regTrans, wmReg(pl.a2.wm.trans));
 
 	// Live CDCLK limit enforcement on MTL: 4K60 (533250 kHz -> minCdclk 266625 kHz) fails at 172800 kHz CDCLK
 	Timing k4k60 = { 533250, 3840, 3888, 3920, 4000, 2160, 2163, 2168, 2222, true, false };
