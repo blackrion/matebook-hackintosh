@@ -104,7 +104,7 @@ static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint3
     return nv;
 }
 
-// Package thermal & RAPL MSR helpers (pure arithmetic, shared with test_hwp_math.c).
+// Package thermal & RAPL MSR helpers (pure arithmetic, shared with tests/test_flmh_platform.cpp).
 // MSR_TEMPERATURE_TARGET (0x1A2) bits [23:16] = TjMax C; MSR_IA32_PACKAGE_THERM_STATUS (0x1B1) bits [22:16] = readout.
 static inline int flmh_pkg_tjmax_c(uint64_t temp_target_msr)
 {

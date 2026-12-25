@@ -612,11 +612,17 @@ def analyze(path):
 
 
 def capture(candidate=None):
-    from baseline import compile_probe
-
     root = Path(tempfile.mkdtemp(prefix="hacktion-trace-", dir=os.getenv("TMPDIR") if candidate else "/tmp"))
     print(root, file=sys.stderr, flush=True)
-    probe = compile_probe(root, gate.HERE/"scroll_burst_120hz.m")
+    src = gate.TOOLS / gate.probes.source_path("startup")
+    try:
+        from hacktion_lib.probes import _cached_native_probe, default_probe_cache_dir
+        rc, probe = _cached_native_probe(src, default_probe_cache_dir())
+        if rc != 0:
+            raise ValueError(f"compile failed: {src.name}")
+    except ImportError:
+        from baseline import compile_probe
+        probe = compile_probe(root, src)
     env = os.environ.copy()
     if candidate:
         bundle = candidate.resolve(strict=True)

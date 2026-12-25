@@ -18,7 +18,7 @@ from .paths import NATIVE_REPO, ROOT, TOOLS, _guard_output_path
 _INCLUDE_RE = re.compile(rb'^\s*#\s*(?:include|import)\s*"([^"\n]+)"', re.M)
 _LOCK = threading.Lock()
 _COMPILER_ID_CACHE: dict[tuple[str, ...], str] = {}
-_FILE_HASH_CACHE: dict[tuple[str, int, int], tuple[bytes, tuple[str, ...]]] = {}
+_FILE_HASH_CACHE: dict[tuple[str, int, int, bytes], tuple[bytes, tuple[str, ...]]] = {}
 
 
 def _stat_sig(path: str | Path) -> str:
@@ -104,19 +104,47 @@ def _include_dirs_from_args(args: list[str], base_dir: Path) -> list[Path]:
     return dirs
 
 
-def _scan_file(path: Path) -> tuple[bytes, tuple[str, ...]]:
+def _scan_file(path: Path, include_re: re.Pattern[bytes] = _INCLUDE_RE) -> tuple[bytes, tuple[str, ...]]:
     st = path.stat()
-    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    cache_key = (str(path), st.st_mtime_ns, st.st_size, include_re.pattern)
     with _LOCK:
         cached = _FILE_HASH_CACHE.get(cache_key)
         if cached is not None:
             return cached
     data = path.read_bytes()
     h = hashlib.sha256(data).digest()
-    incs = tuple(os.fsdecode(name) for name in _INCLUDE_RE.findall(data))
+    incs = tuple(os.fsdecode(name) for name in include_re.findall(data))
     with _LOCK:
         _FILE_HASH_CACHE[cache_key] = (h, incs)
     return h, incs
+
+
+def collect_local_includes(
+    entry_paths: list[Path],
+    search_dirs: list[Path],
+    *,
+    include_re: re.Pattern[bytes] = _INCLUDE_RE,
+) -> dict[Path, bytes]:
+    """Recursively hash local source and included headers reachable from entry_paths."""
+    pending = list(entry_paths)
+    inputs: dict[Path, bytes] = {}
+    while pending:
+        path = pending.pop().resolve()
+        if path in inputs or not path.is_file():
+            continue
+        file_hash, incs = _scan_file(path, include_re)
+        inputs[path] = file_hash
+        for inc in incs:
+            header = path.parent / inc
+            if header.is_file():
+                pending.append(header)
+                continue
+            for inc_dir in search_dirs:
+                alt = inc_dir / inc
+                if alt.is_file():
+                    pending.append(alt)
+                    break
+    return inputs
 
 
 def _probe_digest(src: Path) -> str:
@@ -131,27 +159,10 @@ def _probe_digest(src: Path) -> str:
         candidate = NATIVE_REPO / src_path
         if candidate.is_file():
             src_path = candidate
+    if not src_path.is_file():
+        raise FileNotFoundError(src_path)
     extra_dirs = _include_dirs_from_args(compiler, NATIVE_REPO)
-
-    pending = [src_path]
-    inputs: dict[Path, bytes] = {}
-    while pending:
-        path = pending.pop().resolve()
-        if path in inputs:
-            continue
-        file_hash, incs = _scan_file(path)
-        inputs[path] = file_hash
-        for inc in incs:
-            header = path.parent / inc
-            if header.is_file():
-                pending.append(header)
-                continue
-            for inc_dir in extra_dirs:
-                alt = inc_dir / inc
-                if alt.is_file():
-                    pending.append(alt)
-                    break
-
+    inputs = collect_local_includes([src_path], extra_dirs, include_re=_INCLUDE_RE)
     for path in sorted(inputs):
         digest.update(os.fsencode(path) + b"\0" + inputs[path])
     return digest.hexdigest()

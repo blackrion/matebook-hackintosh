@@ -17,7 +17,6 @@ OUT = Path("/tmp/vsmc-battery-out")
 NAME = "SMCBatteryManager"
 IDENT = "ru.usrsse2." + NAME
 VERSION = LOCK["version"]
-CACHE = Path.home() / ".gemini/antigravity-cli/brain"
 
 
 def run(*cmd, cwd=None):
@@ -45,7 +44,11 @@ def prepare(out):
 def inputs():
     if "BATTERY_SDK" in os.environ:
         return Path(os.environ["BATTERY_SDK"])
-    return next(CACHE.glob("*/scratch/lilu-vsmc-sdk"), OUT)
+    prebuilt = ROOT / ".devtools/prebuilt"
+    for cand in (prebuilt / "battery", prebuilt / "lilu-vsmc-sdk", prebuilt):
+        if (cand / "vsmc" / ("VirtualSMC-" + VERSION)).is_dir() or (cand / "vsmc.tar.gz").is_file():
+            return cand
+    return OUT
 
 
 def source():

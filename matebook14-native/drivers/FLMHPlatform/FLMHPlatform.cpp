@@ -73,11 +73,11 @@ static mach_vm_address_t gOrgSetReq = 0, gCstTablePtr = 0;
 static bool gHasHwp = false, gHasHwpPkg = false;   // CPUID.06H:EAX bits 7 / 11 (leaf 6 is not spoofed)
 static uint64_t gLastPmEnable = 0;
 
-// CPU 0 investigation (2026-12-10: CPU 0 misses rendezvous and NMIs during stackshots, platform/reports/
-// 2026-12-10-cpu0-rendezvous-panics.md).  Per logical CPU, from inside XCPM's own frequent routine (no IPIs):
-// MSR_SMI_COUNT (0x34, SMIs this CPU has taken) and the longest gap between two calls on that CPU.  A CPU that
-// keeps disappearing into SMM shows a fast-growing SMI count; a long gap on a busy CPU means it was not running
-// kernel code for that long.  debug.flmhpm.percpu shows them, writing debug.flmhpm.percpu_reset clears the gaps.
+// CPU 0 investigation (2026-12-10: CPU 0 misses rendezvous and NMIs during stackshots).  Per logical CPU, from inside
+// XCPM's own frequent routine (no IPIs): MSR_SMI_COUNT (0x34, SMIs this CPU has taken) and the longest gap between two
+// calls on that CPU.  A CPU that keeps disappearing into SMM shows a fast-growing SMI count; a long gap on a busy CPU
+// means it was not running kernel code for that long.  debug.flmhpm.percpu shows them, writing
+// debug.flmhpm.percpu_reset clears the gaps.
 static constexpr int kMaxCpu = 32;
 struct alignas(64) FlmhPerCpu {
     uint64_t smi, lastAbs, maxGapAbs, maxGapAt;

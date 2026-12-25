@@ -34,10 +34,7 @@ def _detect_sdk() -> str:
     env_sdk = os.environ.get("MACOS_SDK")
     if env_sdk and Path(env_sdk).is_dir():
         return env_sdk
-    sdk26 = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk")
-    if sdk26.is_dir():
-        return str(sdk26)
-    cp = subprocess.run(["/usr/bin/xcrun", "--show-sdk-path"], capture_output=True, text=True, check=True)
+    cp = subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], capture_output=True, text=True, check=True)
     return cp.stdout.strip()
 
 

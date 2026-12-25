@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "board/flmh-2024/display"))
 import edid_color_audit as audit
 
 
@@ -53,10 +54,10 @@ class Panel(unittest.TestCase):
                 audit.decode(raw)
 
     def test_offline_roundtrip(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as root:
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-edid-", dir="/tmp") as root:
             source, output = Path(root)/"panel.bin", Path(root)/"panel.icc"
             source.write_bytes(EDO142)
-            cmd = [sys.executable, audit.__file__, "--edid", source]
+            cmd = [sys.executable, "-B", audit.__file__, "--edid", source]
             write = cmd+["--write-icc", output]
             generated = json.loads(subprocess.check_output(write))["generated"]
             self.assertLess(generated["max_matrix_error_vs_edid"], 1/65536)

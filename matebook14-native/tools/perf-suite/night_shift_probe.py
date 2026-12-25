@@ -4,7 +4,31 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+TOOLS = Path(__file__).resolve().parents[1]
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+import probe_manifest as probes
+
+
+def _build_probe(tmp):
+    src = TOOLS / probes.source_path("night_shift")
+    try:
+        from hacktion_lib.probes import _cached_native_probe, default_probe_cache_dir
+        rc, exe = _cached_native_probe(src, default_probe_cache_dir())
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, probes.compile_command(src, exe))
+        return exe
+    except ImportError:
+        exe = Path(tmp) / probes.product(src)
+        subprocess.run(
+            probes.compile_command(src, exe),
+            check=True,
+            env=dict(os.environ, TMPDIR=tmp, CLANG_MODULE_CACHE_PATH=tmp),
+        )
+        return exe
 
 
 def delta(before, after):
@@ -27,16 +51,11 @@ def main():
     mode.add_argument("--delta", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="night-shift-") as tmp:
-        exe = Path(tmp) / "night_shift_probe"
-        subprocess.run(["xcrun", "clang", "-Wall", "-Werror", "-fobjc-arc", "-framework",
-                        "Foundation", "-framework", "IOKit", Path(__file__).with_suffix(".m"),
-                        "-o", exe], check=True, env=dict(os.environ, TMPDIR=tmp,
-                                                       CLANG_MODULE_CACHE_PATH=tmp))
+        exe = _build_probe(tmp)
         before = json.loads(subprocess.check_output([exe]))
         if args.snapshot:
             print(json.dumps(before))
             return
-        import sys
         print("请手动切换夜览，待色温稳定后按回车。", file=sys.stderr)
         input()
         report = delta(before, json.loads(subprocess.check_output([exe])))

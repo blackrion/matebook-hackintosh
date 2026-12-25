@@ -20,6 +20,7 @@ if str(TOOLS) not in sys.path:
 
 import probe_manifest as probes
 from smc_snapshot import fresh_snapshot, smc_domains
+from sysutil import parse_sysctl_batch_output
 
 STATUS = ("PASS", "WARN", "UNVERIFIED", "FAIL")
 NAMES = ("急滚与 Animation Hitches", "内核增量", "Metal 与 UMA 本机基线",
@@ -202,28 +203,7 @@ def snapshot(root, name):
     raw = {"start_ns": time.monotonic_ns(), "errors": {}}
     full_keys = [f"debug.{k}" for k in KEYS]
     p = sp.run(["sysctl", "-i", *full_keys], text=True, capture_output=True, timeout=10, errors="replace")
-    parsed = {}
-    key_set = set(full_keys)
-    current = None
-    buf = []
-    for line in (p.stdout or "").splitlines():
-        matched = None
-        val_start = 0
-        for sep in (": ", ":", " = "):
-            idx = line.find(sep)
-            if idx > 0 and line[:idx] in key_set:
-                matched = line[:idx]
-                val_start = idx + len(sep)
-                break
-        if matched is not None:
-            if current is not None:
-                parsed[current] = "\n".join(buf).strip()
-            current = matched
-            buf = [line[val_start:]]
-        elif current is not None:
-            buf.append(line)
-    if current is not None:
-        parsed[current] = "\n".join(buf).strip()
+    parsed = parse_sysctl_batch_output(p.stdout or "", full_keys)
     for key in KEYS:
         fk = f"debug.{key}"
         if fk in parsed:
@@ -304,20 +284,6 @@ def burst(root, add, startup_bin=None):
         finally:
             stop(proc)
             stop(recorder)
-
-
-def audit_log(ec=False):
-    predicate = ('eventMessage CONTAINS[c] "AppleACPIEC" AND (eventMessage CONTAINS[c] "timeout" '
-                 'OR eventMessage CONTAINS[c] "timed out")' if ec else
-                 'eventMessage CONTAINS[c] "deny" AND (eventMessage CONTAINS[c] "GPUBundles" '
-                 'OR eventMessage CONTAINS[c] "NVMTLDriver")')
-    raw = run("/usr/bin/log", "show", "--last", "10m", "--style", "compact",
-              "--predicate", 'process != "log" AND ('+predicate+')', timeout=60)
-    if not raw.startswith("Timestamp"):
-        raise ValueError("missing log header")
-    hits = [line for line in raw.splitlines()[1:] if re.search(
-        r"AppleACPIEC" if ec else r"Sandbox.*deny", line, re.I)]
-    return verdict(not hits), hits
 
 
 def audit_logs_combined(window="10m"):
@@ -614,7 +580,7 @@ def live(fast=False):
             return fut_logs.result()[0]
         def _ec_log():
             return fut_logs.result()[1]
-        add(3, "Sandbox 10m", _sandbox_log)
+        add(3, f"Sandbox {log_window}", _sandbox_log)
         add(4, "IORegistry", fut_disp.result)
         add(4, "backlight", lambda: properties("intelxefb_backlight_stats", dict(published=1, aux_fail=0, valid=1)))
         add(4, "Pipe A", pacing)
@@ -629,7 +595,7 @@ def live(fast=False):
         add(6, "CoreAudio", fut_audio.result)
         add(6, "IOHIDDevice", fut_hid_dev.result)
         add(6, "HID 2s", fut_hid_probe.result)
-        add(6, "AppleACPIEC 10m", _ec_log)
+        add(6, f"AppleACPIEC {log_window}", _ec_log)
         add(7, "drift", fut_drift.result)
 
     for name in ("S0ix", "Apple Silicon"):

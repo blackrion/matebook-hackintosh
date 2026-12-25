@@ -136,10 +136,7 @@ def main():
     build_root = os.environ.get("OUT_DIR")
     if build_root:
         build_root = Path(build_root).resolve()
-        if build_root.parent != Path("/tmp").resolve() or not (
-            build_root.name.startswith("matebook14-native-")
-            or build_root.name in ("matebook14-ab-build", "s0ix-worktree-out")
-        ):
+        if build_root.parent != Path("/tmp").resolve() or not build_root.name.startswith("matebook14-native-"):
             parser.error("isolated temporary OUT_DIR required")
         build_root.mkdir(mode=0o700, exist_ok=True)
 
@@ -175,19 +172,7 @@ def main():
                 list(oc_pool.map(lambda p: run("ocvalidate", p), plist_paths))
 
         def _build_driver():
-            if build_root and build_root.name == "s0ix-worktree-out":
-                # The standalone driver builder only accepts matebook14-* output paths.
-                # Run its host test in this isolated directory without changing that guard.
-                if any(os.getenv(k) for k in ("LILU", "MKSDK", "VSMC_SDK")):
-                    parser.error("SDK link requires a matebook14-native-* build root")
-                driver = ROOT / "drivers/FLMHPlatform"
-                run(
-                    "clang++", "-I.", "-Wall", "-Werror", "-std=c++17",
-                    "tests/test_flmh_platform.cpp", "-o", tmp / "test", cwd=driver,
-                )
-                run(tmp / "test")
-            else:
-                run("bash", "drivers/FLMHPlatform/build.sh")
+            run("bash", "drivers/FLMHPlatform/build.sh")
 
         def _compile_all_probes():
             workers = max(1, min(len(sources), os.cpu_count() or 6))

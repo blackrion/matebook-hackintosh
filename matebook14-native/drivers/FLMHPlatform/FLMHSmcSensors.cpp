@@ -7,9 +7,6 @@
 #include <IOKit/IOLocks.h>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
-#include <IOKit/IOKitKeys.h>
-#include <IOKit/IODeviceTreeSupport.h>
-#include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <IOKit/IOMemoryDescriptor.h>

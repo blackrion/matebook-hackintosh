@@ -299,6 +299,17 @@ def report(doc):
     return out
 
 
+def check_epoch_non_overlapping(rounds):
+    """Verify monotonic FrameTrace epochs and non-overlapping same-epoch counters."""
+    if any(a["epoch"] > b["epoch"] for a, b in zip(rounds, rounds[1:])):
+        return False, "epoch decreased across rounds"
+    ordered = sorted(rounds, key=lambda r: (r["epoch"], r["a_scan_n"]))
+    for a, b in zip(ordered, ordered[1:]):
+        if a["epoch"] == b["epoch"] and (a["b_scan_n"] > b["a_scan_n"] or a["b_flip_n"] > b["a_flip_n"]):
+            return False, "overlapping same-epoch FrameTrace counters"
+    return True, None
+
+
 def report_series(docs, *, required_rounds=3, min_round_seconds=30.0, require_mark_p99=True):
     """Evaluate a multi-round drag series (default 3x30s) for Issue #1/#4 sign-off.
 
@@ -331,16 +342,9 @@ def report_series(docs, *, required_rounds=3, min_round_seconds=30.0, require_ma
     if not gaps:
         epochs = [(r["pipe"], r["epoch"]) for r in rounds]
         all_same_epoch = len(set(epochs)) == 1
-        if any(a["epoch"] > b["epoch"] for a, b in zip(rounds, rounds[1:])):
-            non_overlapping = False
-            reasons.append("epoch decreased across rounds")
-        else:
-            ordered = sorted(rounds, key=lambda r: (r["epoch"], r["a_scan_n"]))
-            for a, b in zip(ordered, ordered[1:]):
-                if a["epoch"] == b["epoch"] and (a["b_scan_n"] > b["a_scan_n"] or a["b_flip_n"] > b["a_flip_n"]):
-                    non_overlapping = False
-                    reasons.append("overlapping same-epoch FrameTrace counters")
-                    break
+        non_overlapping, overlap_reason = check_epoch_non_overlapping(rounds)
+        if not non_overlapping and overlap_reason:
+            reasons.append(overlap_reason)
     else:
         non_overlapping = False
 

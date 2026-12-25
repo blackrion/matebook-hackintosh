@@ -15,6 +15,7 @@ import sys
 from typing import Any
 import uuid
 
+from sysutil import amfi_relaxed_flags, parse_sysctl_batch_output
 from .paths import INTELXE_REPO, NATIVE_REPO, ROOT, TOOLS
 
 UUID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
@@ -89,29 +90,7 @@ def _sysctl_batch(names: tuple[str, ...] | list[str]) -> dict[str, str]:
     rc, out = _capture(["sysctl", "-i", *names], timeout=5)
     if rc != 0 and not out:
         return result
-    key_set = set(names)
-    current: str | None = None
-    buf: list[str] = []
-    for line in out.splitlines():
-        matched_key: str | None = None
-        val_start = 0
-        for sep in (": ", ":", " = "):
-            idx = line.find(sep)
-            if idx > 0:
-                cand = line[:idx]
-                if cand in key_set:
-                    matched_key = cand
-                    val_start = idx + len(sep)
-                    break
-        if matched_key is not None:
-            if current is not None:
-                result[current] = "\n".join(buf).strip()
-            current = matched_key
-            buf = [line[val_start:]]
-        elif current is not None:
-            buf.append(line)
-    if current is not None:
-        result[current] = "\n".join(buf).strip()
+    result.update(parse_sysctl_batch_output(out, names))
     return result
 
 
@@ -126,11 +105,8 @@ def _sanitize_bootargs(raw: str) -> dict[str, Any]:
             rx = SAFE_BOOTARG_KV_RES.get(k)
             if rx and rx.fullmatch(v):
                 allowed.append(tok)
-    amfi_relaxed = any(
-        t in ("amfi_get_out_of_my_way=1", "amfi_get_out_of_my_way=0x1")
-        or t.startswith("amfi=")
-        for t in tokens
-    )
+    flags = amfi_relaxed_flags(raw)
+    amfi_relaxed = True if flags is None else bool(flags)
     return {"architectural_flags": allowed, "amfi_relaxed": amfi_relaxed}
 
 
