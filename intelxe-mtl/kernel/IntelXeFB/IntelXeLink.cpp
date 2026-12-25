@@ -1228,7 +1228,13 @@ int IntelXeLink::verify()
 	uint8_t s[6];
 	bool st = dpcdRead(0x200, s, 6);
 	logLinkStatus("after");
-	bool trained = st && eqOk(s + 2, o.lanes) && (s[5] & 1);
+	// Branch converters (DPCD 0x005 bit 0, e.g. USB-C DP-to-HDMI docks) often leave
+	// RECEIVE_PORT_0_STATUS (DPCD 0x205 bit 0) clear even while link EQ (0x202-0x204)
+	// and downstream video output are healthy; Linux drm_dp_channel_eq_ok checks 0x202-0x204 only.
+	const bool branch = (o.dpcd[5] & 1) != 0;
+	const bool eq = st && eqOk(s + 2, o.lanes);
+	const bool inSync = st && (s[5] & 1) != 0;
+	bool trained = eq && (inSync || branch);
 	llog("verify: TRANSCONF 0x%08x, frames %u in 100 ms (FRMCOUNT %u -> %u), PIPEDSL %u -> %u, IIR before 0x%08x after 0x%08x (underrun %s)",
 	     conf, f1 - f0, f0, f1, d0, d1, iir, iir2, iir2 & PIPE_FIFO_UNDERRUN ? "YES" : "no");
 	llog("verify: DP_TP_CTL 0x%08x DP_TP_STATUS 0x%08x DDI_BUF_CTL 0x%08x PORT_BUF_CTL1 0x%08x PORT_BUF_CTL2 0x%08x PORT_CLOCK_CTL 0x%08x FUNC_CTL 0x%08x PLANE_CTL 0x%08x",
@@ -1237,7 +1243,9 @@ int IntelXeLink::verify()
 	logPhyLevels();
 	bool ok = (conf & TRANSCONF_STATE) && f1 != f0 && trained && !(iir2 & PIPE_FIFO_UNDERRUN);
 	llog("verify: %s (transcoder %s, frames %s, sink %s, underrun %s)", ok ? "OK" : "FAILED", conf & TRANSCONF_STATE ? "on" : "OFF",
-	     f1 != f0 ? "advancing" : "STOPPED", trained ? "trained and in sync" : "NOT trained/in sync", iir2 & PIPE_FIFO_UNDERRUN ? "YES" : "none");
+	     f1 != f0 ? "advancing" : "STOPPED",
+	     !trained ? "NOT trained/in sync" : (inSync ? "trained and in sync" : "trained (branch; port0 sync=0)"),
+	     iir2 & PIPE_FIFO_UNDERRUN ? "YES" : "none");
 	return ok ? R_OK : R_VERIFY;
 }
 
