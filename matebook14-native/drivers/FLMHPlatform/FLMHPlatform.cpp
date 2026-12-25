@@ -39,11 +39,21 @@ static inline void wrmsr64(uint32_t m, uint64_t v) { asm volatile("wrmsr" : : "c
 extern "C" int rdmsr_carefully(uint32_t msr, uint32_t *lo, uint32_t *hi);
 
 enum : uint32_t {
+    MSR_PKG_CST_CONFIG_CONTROL = 0xE2,
     MSR_TEMPERATURE_TARGET = 0x1A2,
     MSR_TURBO_RATIO_LIMIT = 0x1AD,
     MSR_IA32_PKG_THERM_STATUS = 0x1B1,
+    MSR_PKG_C3_RESIDENCY = 0x3F8,
+    MSR_PKG_C6_RESIDENCY = 0x3F9,
+    MSR_PKG_C7_RESIDENCY = 0x3FA,
+    MSR_CORE_C6_RESIDENCY = 0x3FD,
+    MSR_CORE_C7_RESIDENCY = 0x3FE,
     MSR_RAPL_POWER_UNIT = 0x606,
+    MSR_PKG_C2_RESIDENCY = 0x60D,
     MSR_PKG_POWER_LIMIT = 0x610,
+    MSR_PKG_C8_RESIDENCY = 0x630,
+    MSR_PKG_C9_RESIDENCY = 0x631,
+    MSR_PKG_C10_RESIDENCY = 0x632,
     MSR_IA32_PERF_LIMIT_REASONS = 0x64F,
     MSR_GT_PERF_LIMIT_REASONS = 0x6B0,
     MSR_PM_ENABLE = 0x770,
@@ -83,10 +93,11 @@ static uint64_t gLastPmEnable = 0;
 static constexpr int kMaxCpu = 32;
 struct alignas(64) FlmhPerCpu {
     uint64_t smi, lastAbs, maxGapAbs, maxGapAt;
-    uint64_t calls, skipNoHwp, skipPkg, skipNotHigher, rescaled;
+    uint64_t calls, skipNoHwp, skipPkg, skipNotHigher, rescaled, rescaledXcpm, rescaledPkg;
     uint64_t lastReq, lastCap, lastPkgReq;
     uint64_t lastXcpmReq, lastWrittenReq;
     uint32_t hwpHighestCached, highestApplied;
+    uint8_t hwpEnabledCached;
 };
 static FlmhPerCpu gCpu[kMaxCpu];
 extern "C" int cpu_number(void);
@@ -119,10 +130,14 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
     if (tracked) percpuNote(cpu);
     else fallback = {};   // preserve HWP handling without indexing outside the table
     if (!gHasHwp) { countCall(cpu.skipNoHwp); return r; }
-    // A CPU reset can clear bit 0. Accessing HWP MSRs before enable causes #GP.
-    const uint64_t pm = rdmsr64(MSR_PM_ENABLE);
-    if (!(pm & 1)) { countCall(cpu.skipNoHwp); return r; }
-    if (!sample(gLastPmEnable)) record(gLastPmEnable, pm);
+    // IA32_PM_ENABLE.HWP_Enable (bit 0) is sticky until reset/sleep-wake; cache per CPU
+    // (cleared on wake in flmhPlatformPowerState) to avoid a serializing RDMSR on every call.
+    if (!tracked || !__atomic_load_n(&cpu.hwpEnabledCached, __ATOMIC_RELAXED)) {
+        const uint64_t pm = rdmsr64(MSR_PM_ENABLE);
+        if (!(pm & 1)) { countCall(cpu.skipNoHwp); return r; }
+        if (!sample(gLastPmEnable)) record(gLastPmEnable, pm);
+        if (tracked) __atomic_store_n(&cpu.hwpEnabledCached, 1, __ATOMIC_RELAXED);
+    }
     const uint64_t v0 = rdmsr64(MSR_HWP_REQUEST);
     if (!sample(cpu.lastCap)) {
         const uint64_t cap = rdmsr64(MSR_HWP_CAPABILITIES);
@@ -131,6 +146,7 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
     }
     const uint32_t highest = cpu.hwpHighestCached;
     uint64_t lastWritten = tracked ? sample(cpu.lastWrittenReq) : 0;
+    const bool fromShadow = lastWritten != 0 && v0 == lastWritten;
     const uint64_t baseReq = flmh_hwp_resolve_base(v0, &cpu.lastXcpmReq, &lastWritten);
     const uint64_t pkg0 = gHasHwpPkg && (baseReq & FLMH_HWP_PKG_CONTROL) ? rdmsr64(MSR_HWP_REQUEST_PKG) : 0;
     record(cpu.lastReq, v0);
@@ -148,6 +164,7 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
     if (nv != v0) {
         wrmsr64(MSR_HWP_REQUEST, nv);
         countCall(cpu.rescaled);
+        countCall(fromShadow ? cpu.rescaledPkg : cpu.rescaledXcpm);
         if (on && ((nv >> 8) & 0xff) == highest && highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
             __atomic_store_n(&cpu.highestApplied, highest, __ATOMIC_RELAXED);
     }
@@ -260,8 +277,11 @@ static void refreshPowerSource()
 void flmhPlatformPowerState(bool awake)
 {
     if (!awake) return;
-    // Clear shadow markers so post-wake HWP writes re-sync against hardware MSRs.
-    for (auto &cpu : gCpu) record(cpu.lastWrittenReq, 0);
+    // Clear shadow & HWP-enable markers so post-wake calls re-verify MSR_PM_ENABLE and re-sync 0x774.
+    for (auto &cpu : gCpu) {
+        record(cpu.lastWrittenReq, 0);
+        __atomic_store_n(&cpu.hwpEnabledCached, 0, __ATOMIC_RELAXED);
+    }
     refreshPowerSource();
     const int pl1Want = __atomic_load_n(&gPl1Want, __ATOMIC_ACQUIRE);
     if (gRoute == 1 && pl1Want >= (int)kPl1MinW && pl1Want <= (int)kPl1MaxW)
@@ -375,6 +395,54 @@ static int sysctlMsrPl1 SYSCTL_HANDLER_ARGS
     err = msrPl1Apply(v);
     if (!err) __atomic_store_n(&gPl1Want, v, __ATOMIC_RELEASE);
     return err;
+}
+
+static bool rdmsrSafe64(uint32_t msr, uint64_t &out)
+{
+    uint32_t lo = 0, hi = 0;
+    if (rdmsr_carefully(msr, &lo, &hi) != 0) return false;
+    out = ((uint64_t)hi << 32) | lo;
+    return true;
+}
+
+static size_t appendMsrU64(char *buf, size_t cap, size_t pos, const char *name, uint32_t msr)
+{
+    if (pos >= cap) return pos;
+    uint64_t v = 0;
+    const int w = rdmsrSafe64(msr, v)
+        ? snprintf(buf + pos, cap - pos, " %s=%llu", name, (unsigned long long)v)
+        : snprintf(buf + pos, cap - pos, " %s=na", name);
+    return (w > 0 && pos + (size_t)w < cap) ? pos + (size_t)w : cap - 1;
+}
+
+static int sysctlCstateInfo SYSCTL_HANDLER_ARGS
+{
+    char buf[384];
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(5), "c"(0));
+    uint64_t e2 = 0;
+    const bool hasE2 = rdmsrSafe64(MSR_PKG_CST_CONFIG_CONTROL, e2);
+    size_t pos = 0;
+    const int head = hasE2
+        ? snprintf(buf, sizeof(buf),
+                   "cpu=%d mwait_sub=0x%08x e2=0x%llx(lim=%u lock=%u c3d=%u c1d=%u c3u=%u c1u=%u)",
+                   cpu_number(), d, (unsigned long long)e2,
+                   flmh_cst_cfg_limit(e2), flmh_cst_cfg_locked(e2),
+                   flmh_cst_cfg_c3_demote(e2), flmh_cst_cfg_c1_demote(e2),
+                   flmh_cst_cfg_c3_undemote(e2), flmh_cst_cfg_c1_undemote(e2))
+        : snprintf(buf, sizeof(buf), "cpu=%d mwait_sub=0x%08x e2=na", cpu_number(), d);
+    pos = (head > 0 && (size_t)head < sizeof(buf)) ? (size_t)head : sizeof(buf) - 1;
+    pos = appendMsrU64(buf, sizeof(buf), pos, "cc6", MSR_CORE_C6_RESIDENCY);
+    pos = appendMsrU64(buf, sizeof(buf), pos, "cc7", MSR_CORE_C7_RESIDENCY);
+    pos = appendMsrU64(buf, sizeof(buf), pos, "pc2", MSR_PKG_C2_RESIDENCY);
+    pos = appendMsrU64(buf, sizeof(buf), pos, "pc3", MSR_PKG_C3_RESIDENCY);
+    pos = appendMsrU64(buf, sizeof(buf), pos, "pc6", MSR_PKG_C6_RESIDENCY);
+    pos = appendMsrU64(buf, sizeof(buf), pos, "pc7", MSR_PKG_C7_RESIDENCY);
+    pos = appendMsrU64(buf, sizeof(buf), pos, "pc8", MSR_PKG_C8_RESIDENCY);
+    pos = appendMsrU64(buf, sizeof(buf), pos, "pc9", MSR_PKG_C9_RESIDENCY);
+    pos = appendMsrU64(buf, sizeof(buf), pos, "pc10", MSR_PKG_C10_RESIDENCY);
+    buf[pos] = 0;
+    return SYSCTL_OUT(req, buf, pos + 1);
 }
 
 static int sysctlMsrPlInfo SYSCTL_HANDLER_ARGS
@@ -639,6 +707,10 @@ SYSCTL_INT(_debug_flmhpm, OID_AUTO, route, CTLFLAG_RD, &gRoute, 0, "1 routed, 2 
 SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, route_off, CTLFLAG_RD, &gRouteOff, "routed site offset from _xcpm_enable_pstate_ctrs");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, rescaled, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
             sysctlCpuSum<&FlmhPerCpu::rescaled>, "Q", "HWP requests rewritten");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, rescaled_xcpm, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::rescaledXcpm>, "Q", "HWP rewrites after XCPM wrote MSR 0x774");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, rescaled_pkg, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::rescaledPkg>, "Q", "HWP rewrites tracking MSR 0x772 package updates");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, highest, CTLTYPE_INT | CTLFLAG_RD, nullptr, 0, sysctlHighest, "I", "largest P-core HWP highest applied");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, cst, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlCst, "I", "1 = C8/C10 on (root, live)");
 static int gHwpCaps = 0;
@@ -660,7 +732,7 @@ SYSCTL_PROC(_debug_flmhpm, OID_AUTO, last_pkg_req, CTLTYPE_QUAD | CTLFLAG_RD, nu
             sysctlCpuLast<&FlmhPerCpu::lastPkgReq>, "Q", "MSR 0x772 at the last call, zero without package control");
 static int sysctlPercpu SYSCTL_HANDLER_ARGS
 {
-    char buf[kMaxCpu * 80];
+    char buf[kMaxCpu * 112];
     size_t n = 0;
     const uint64_t now = mach_absolute_time();
     for (int c = 0; c < kMaxCpu && n < sizeof(buf); c++) {
@@ -670,8 +742,11 @@ static int sysctlPercpu SYSCTL_HANDLER_ARGS
         uint64_t gapNs = 0, agoNs = 0;
         absolutetime_to_nanoseconds(sample(cpu.maxGapAbs), &gapNs);
         if (at && now > at) absolutetime_to_nanoseconds(now - at, &agoNs);
-        const int w = snprintf(buf + n, sizeof(buf) - n, "cpu%d smi=%llu calls=%llu maxgap_ms=%llu (%llu s ago)\n", c,
-                               sample(cpu.smi), calls, gapNs / 1000000ULL, agoNs / 1000000000ULL);
+        const int w = snprintf(buf + n, sizeof(buf) - n,
+                               "cpu%d smi=%llu calls=%llu rescaled=%llu(x=%llu,p=%llu) maxgap_ms=%llu (%llu s ago)\n",
+                               c, sample(cpu.smi), calls,
+                               sample(cpu.rescaled), sample(cpu.rescaledXcpm), sample(cpu.rescaledPkg),
+                               gapNs / 1000000ULL, agoNs / 1000000000ULL);
         if (w <= 0) break;
         n += (size_t)w;
     }
@@ -701,6 +776,8 @@ SYSCTL_PROC(_debug_flmhpm, OID_AUTO, msr_pl1, CTLTYPE_INT | CTLFLAG_RW, nullptr,
             "MSR 0x610 package PL1 in watts (root: 0=BIOS, 15..65)");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, msr_pl_info, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlMsrPlInfo, "A",
             "live RAPL MSR 0x610, package temp and active perf limit reasons");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, cstate_info, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlCstateInfo, "A",
+            "read-only MSR 0xE2 and core/package C-state residency counters");
 static void onPatcherLoad(void *, KernelPatcher &patcher)
 {
     uint32_t a, b, c, d;
@@ -750,6 +827,8 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_route);
     sysctl_register_oid(&sysctl__debug_flmhpm_route_off);
     sysctl_register_oid(&sysctl__debug_flmhpm_rescaled);
+    sysctl_register_oid(&sysctl__debug_flmhpm_rescaled_xcpm);
+    sysctl_register_oid(&sysctl__debug_flmhpm_rescaled_pkg);
     sysctl_register_oid(&sysctl__debug_flmhpm_highest);
     sysctl_register_oid(&sysctl__debug_flmhpm_cst);
     sysctl_register_oid(&sysctl__debug_flmhpm_idle_table);
@@ -768,6 +847,7 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_tjmax);
     sysctl_register_oid(&sysctl__debug_flmhpm_msr_pl1);
     sysctl_register_oid(&sysctl__debug_flmhpm_msr_pl_info);
+    sysctl_register_oid(&sysctl__debug_flmhpm_cstate_info);
     sysctl_register_oid(&sysctl__debug_flmhpm_smc);
     sysctl_register_oid(&sysctl__debug_flmhpm_kbd);
 

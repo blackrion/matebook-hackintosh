@@ -40,12 +40,12 @@
 #include <string.h>
 #include <time.h>
 
-#define VRING 8   // decodes in flight per session (command buffer + bitstream buffer each)
+#define VRING 16   // decodes in flight per session (16x128 KiB single shared slab = 2 MiB; absorbs multi-frame AV1/VP9 TUs)
 #define MAX_SLOTS 17   // H264D_SLOTS; HEVCD_SLOTS is 16
 #define MAX_REFS 16
 
 typedef struct { VkImage img; VkImageView view; uintptr_t gen; } View;   // gen: the pool's (make_frames)
-typedef struct { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize size; VkCommandBuffer cmd; uint64_t value; } Ring;
+typedef struct { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize off, size; int owns_buf; VkCommandBuffer cmd; uint64_t value; } Ring;
 
 enum { CODEC_H264, CODEC_HEVC, CODEC_AV1, CODEC_VP9 };
 
@@ -69,11 +69,16 @@ struct Vtd {
 	AVBufferRef *dpb_frames;                       // AV1 film grain: reference pictures apart from the output (made on first use)
 	VkQueue q; uint32_t qidx;
 	VkCommandPool pool; Ring ring[VRING]; unsigned next;
+	VkBuffer slab_buf; VkDeviceMemory slab_mem; uint8_t *slab_map; VkDeviceSize slab_slice; int slab_tried;
+	VkPhysicalDeviceMemoryProperties mem_props; int mem_props_ok;
 	VkSemaphore vsem; uint64_t submitted;          // timeline: one value per submission
+	_Atomic uint64_t done_val;                     // highest vsem value known completed (avoids redundant wait ioctls)
+	uint64_t last_out_seq;                         // exact vsem value of the picture returned by the last vtd_decode()
 	View *views; int nviews, cviews;
 	uintptr_t pool_gen;                            // pools made (VP9 makes a larger one when the frame size grows)
 	AVFrame *slot_frame[MAX_SLOTS];                 // the picture in each DPB slot that holds a reference
 	AVFrame *slot_out[MAX_SLOTS];                   // AV1 film grain: the output picture (grain applied) of that slot
+	uint64_t slot_seq[MAX_SLOTS];                   // vsem submission value that populated each DPB slot
 	uint32_t slot_w[MAX_SLOTS], slot_h[MAX_SLOTS];  // AV1: each DPB slot's coded dimensions (detects reference scaling)
 	uint32_t av1_w, av1_h;                          // AV1: session's locked frame size (<= cw x ch; changes fall back)
 	uint32_t host_type; int host_coherent; VkDeviceSize atom;
@@ -99,10 +104,18 @@ static void why(Vtd *v, const char *what) { snprintf(v->why, sizeof v->why, "%s"
 const char *vtd_why(const Vtd *v) { return v->why; }
 const VtdStats *vtd_stats(const Vtd *v) { return &v->st; }
 
+uint64_t vtd_last_output_seq(const Vtd *v) { return v ? v->last_out_seq : 0; }
+void vtd_note_completed(Vtd *v, uint64_t value) {
+	if (!v || !value) return;
+	uint64_t cur = atomic_load_explicit(&v->done_val, memory_order_relaxed);
+	while (value > cur && !atomic_compare_exchange_weak_explicit(&v->done_val, &cur, value, memory_order_release, memory_order_relaxed)) {}
+}
+
 static void wait_value(Vtd *v, uint64_t value) {
 	if (!value) return;
+	if (atomic_load_explicit(&v->done_val, memory_order_acquire) >= value) return;
 	VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &v->vsem, &value };
-	v->vk.Wait(v->dev.d, &wi, UINT64_MAX);
+	if (v->vk.Wait(v->dev.d, &wi, UINT64_MAX) == VK_SUCCESS) vtd_note_completed(v, value);
 }
 
 static int submit(Vtd *v, const VkSubmitInfo2 *si) {
@@ -145,28 +158,71 @@ static VkImageView view_of_usage(Vtd *v, const AVFrame *f, VkImageUsageFlags usa
 	return view;
 }
 
-// a host-visible, coherent bitstream buffer of at least size bytes in this ring entry (system memory preferred: the
-// CPU-visible VRAM window is scarce on this machine)
+// Select the best host-visible memory type for bitstream buffers: coherent + cached system RAM on
+// discrete GPUs (BMG) and coherent + cached write-back UMA memory on integrated GPUs (MTL, avoiding
+// slow Write-Combining vkMapMemory PAT transitions and uncached writes).
+static int pick_host_memtype(Vtd *v, uint32_t bits) {
+	if (!v->mem_props_ok) {
+		((PFN_vkGetPhysicalDeviceMemoryProperties)v->dev.gipa(v->dev.inst, "vkGetPhysicalDeviceMemoryProperties"))(v->dev.pd, &v->mem_props);
+		v->mem_props_ok = 1;
+	}
+	int best = -1, best_score = -1;
+	for (uint32_t i = 0; i < v->mem_props.memoryTypeCount; i++) {
+		if (!(bits & (1u << i))) continue;
+		const VkMemoryPropertyFlags f = v->mem_props.memoryTypes[i].propertyFlags;
+		if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+		const int score = (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ? 4 : 0) +
+		                  (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? 2 : 0) +
+		                  (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? 0 : 1);
+		if (score > best_score) { best = (int)i; best_score = score; }
+	}
+	if (best >= 0) v->host_coherent = !!(v->mem_props.memoryTypes[best].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	return best;
+}
+
+static void init_bitstream_slab(Vtd *v) {
+	if (v->slab_tried) return;
+	v->slab_tried = 1;
+	VkDeviceSize align = v->caps.minBitstreamBufferOffsetAlignment ? v->caps.minBitstreamBufferOffsetAlignment : 1;
+	if (v->caps.minBitstreamBufferSizeAlignment > align) align = v->caps.minBitstreamBufferSizeAlignment;
+	if (align < 4096) align = 4096;
+	const VkDeviceSize slice = ((128u << 10) + align - 1) / align * align;
+	const VkDeviceSize total = slice * VRING;
+	VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &v->plist, 0, total, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, VK_SHARING_MODE_EXCLUSIVE };
+	if (v->vk.CreateBuffer(v->dev.d, &bci, NULL, &v->slab_buf)) { v->slab_buf = VK_NULL_HANDLE; return; }
+	VkMemoryRequirements mr; v->vk.BufferReqs(v->dev.d, v->slab_buf, &mr);
+	const int best = pick_host_memtype(v, mr.memoryTypeBits);
+	if (best < 0) { v->vk.DestroyBuffer(v->dev.d, v->slab_buf, NULL); v->slab_buf = VK_NULL_HANDLE; return; }
+	VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)best };
+	void *map = NULL;
+	if (v->vk.Alloc(v->dev.d, &mai, NULL, &v->slab_mem) || v->vk.BindBuffer(v->dev.d, v->slab_buf, v->slab_mem, 0) ||
+	    v->vk.Map(v->dev.d, v->slab_mem, 0, VK_WHOLE_SIZE, 0, &map)) {
+		v->vk.DestroyBuffer(v->dev.d, v->slab_buf, NULL); if (v->slab_mem) v->vk.Free(v->dev.d, v->slab_mem, NULL);
+		v->slab_buf = VK_NULL_HANDLE; v->slab_mem = VK_NULL_HANDLE; return;
+	}
+	v->slab_map = map; v->slab_slice = slice;
+}
+
+// a host-visible, coherent bitstream buffer of at least size bytes in this ring entry: slices of a single
+// shared 2 MiB slab cover typical frames with 1 BO alloc/bind/mmap/unbind per session instead of VRING;
+// oversized frames (> slice) fall back transparently to a per-slot dedicated buffer.
 static int ring_reserve(Vtd *v, Ring *r, VkDeviceSize size) {
 	if (r->size >= size) return 0;
-	if (r->buf) { v->vk.DestroyBuffer(v->dev.d, r->buf, NULL); v->vk.Free(v->dev.d, r->mem, NULL); r->buf = VK_NULL_HANDLE; r->mem = VK_NULL_HANDLE; r->map = NULL; r->size = 0; }
+	if (!r->buf && !v->slab_tried) init_bitstream_slab(v);
+	if (!r->owns_buf && v->slab_buf && size <= v->slab_slice) {
+		const VkDeviceSize off = (VkDeviceSize)(r - v->ring) * v->slab_slice;
+		r->buf = v->slab_buf; r->mem = v->slab_mem; r->off = off; r->map = v->slab_map + off; r->size = v->slab_slice;
+		return 0;
+	}
+	if (r->owns_buf && r->buf) { v->vk.DestroyBuffer(v->dev.d, r->buf, NULL); v->vk.Free(v->dev.d, r->mem, NULL); }
+	r->buf = VK_NULL_HANDLE; r->mem = VK_NULL_HANDLE; r->map = NULL; r->off = 0; r->size = 0; r->owns_buf = 0;
 	VkDeviceSize sz = 1 << 20;
 	while (sz < size) sz <<= 1;
 	VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &v->plist, 0, sz, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, VK_SHARING_MODE_EXCLUSIVE };
 	if (v->vk.CreateBuffer(v->dev.d, &bci, NULL, &r->buf)) return -1;
 	VkMemoryRequirements mr; v->vk.BufferReqs(v->dev.d, r->buf, &mr);
-	VkPhysicalDeviceMemoryProperties mp;
-	((PFN_vkGetPhysicalDeviceMemoryProperties)v->dev.gipa(v->dev.inst, "vkGetPhysicalDeviceMemoryProperties"))(v->dev.pd, &mp);
-	int best = -1, best_score = -1;
-	for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
-		if (!(mr.memoryTypeBits & (1u << i))) continue;
-		const VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
-		if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
-		const int score = (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ? 2 : 0) + (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? 0 : 1);
-		if (score > best_score) { best = (int)i; best_score = score; }
-	}
+	const int best = pick_host_memtype(v, mr.memoryTypeBits);
 	if (best < 0) { v->vk.DestroyBuffer(v->dev.d, r->buf, NULL); r->buf = VK_NULL_HANDLE; return -1; }
-	v->host_coherent = !!(mp.memoryTypes[best].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 	VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)best };
 	void *map = NULL;
 	if (v->vk.Alloc(v->dev.d, &mai, NULL, &r->mem) || v->vk.BindBuffer(v->dev.d, r->buf, r->mem, 0) ||
@@ -174,7 +230,7 @@ static int ring_reserve(Vtd *v, Ring *r, VkDeviceSize size) {
 		v->vk.DestroyBuffer(v->dev.d, r->buf, NULL); if (r->mem) v->vk.Free(v->dev.d, r->mem, NULL);
 		r->buf = VK_NULL_HANDLE; r->mem = VK_NULL_HANDLE; return -1;
 	}
-	r->map = map; r->size = sz;
+	r->map = map; r->off = 0; r->size = sz; r->owns_buf = 1;
 	return 0;
 }
 
@@ -182,6 +238,7 @@ static void drop_slot_frames(Vtd *v) {
 	for (int i = 0; i < MAX_SLOTS; i++) {
 		av_frame_free(&v->slot_frame[i]);
 		av_frame_free(&v->slot_out[i]);
+		v->slot_seq[i] = 0;
 		v->slot_w[i] = v->slot_h[i] = 0;
 	}
 }
@@ -195,7 +252,8 @@ void vtd_close(Vtd *v) {
 	av_buffer_unref(&v->frames);
 	av_buffer_unref(&v->dpb_frames);
 	free(v->as); free(v->vp); free(v->vs);
-	for (int i = 0; i < VRING; i++) if (v->ring[i].buf) { v->vk.DestroyBuffer(v->dev.d, v->ring[i].buf, NULL); v->vk.Free(v->dev.d, v->ring[i].mem, NULL); }
+	for (int i = 0; i < VRING; i++) if (v->ring[i].owns_buf && v->ring[i].buf) { v->vk.DestroyBuffer(v->dev.d, v->ring[i].buf, NULL); v->vk.Free(v->dev.d, v->ring[i].mem, NULL); }
+	if (v->slab_buf) { v->vk.DestroyBuffer(v->dev.d, v->slab_buf, NULL); v->vk.Free(v->dev.d, v->slab_mem, NULL); }
 	if (v->pool) v->vk.DestroyPool(v->dev.d, v->pool, NULL);
 	if (v->vsem) v->vk.DestroySem(v->dev.d, v->vsem, NULL);
 	if (v->session) v->vk.DestroySession(v->dev.d, v->session, NULL);
@@ -493,6 +551,7 @@ static int vtd_decode_av1(Vtd *v, const uint8_t *data, size_t n, AVFrame **out);
 static int vtd_decode_vp9(Vtd *v, const uint8_t *data, size_t n, AVFrame **out);
 int vtd_decode(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) {
 	*out = NULL;
+	v->last_out_seq = 0;
 	if (v->codec == CODEC_AV1) return vtd_decode_av1(v, data, n, out);
 	if (v->codec == CODEC_VP9) return vtd_decode_vp9(v, data, n, out);
 	const int hevc = v->codec == CODEC_HEVC;
@@ -553,7 +612,7 @@ int vtd_decode(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) {
 		// no picture to decode into: the DPB still moves on, as if it had been decoded (its references go missing)
 		av_frame_free(&f); why(v, "no picture buffer"); v->st.errors++;
 		if (hevc) hevcd_finish_picture(&v->hv, &vpic); else h264d_finish_picture(&v->h, &hpic);
-		for (int i = 0; i < v->nslots; i++) if (!dsc.slot_busy[i] && v->slot_frame[i]) av_frame_free(&v->slot_frame[i]);
+		for (int i = 0; i < v->nslots; i++) if (!dsc.slot_busy[i] && v->slot_frame[i]) { av_frame_free(&v->slot_frame[i]); v->slot_seq[i] = 0; }
 		return VTD_ERROR;
 	}
 	if (vtd_full_range(v) >= 0) f->color_range = vtd_full_range(v) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
@@ -622,7 +681,7 @@ int vtd_decode(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) {
 			hpi4 = (VkVideoDecodeH264PictureInfoKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PICTURE_INFO_KHR, &inl4, &hpic.std, hpic.nslices, hpic.slice_offsets };
 			pic_info = &hpi4;
 		}
-		VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, pic_info, 0, rg->buf, 0, range, res[dsc.nrefs],
+		VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, pic_info, 0, rg->buf, rg->off, range, res[dsc.nrefs],
 			&slots[dsc.nrefs], (uint32_t)dsc.nrefs, slots };
 		VkVideoBeginCodingInfoKHR begin = { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, NULL, 0, v->session, VK_NULL_HANDLE,
 			(uint32_t)dsc.nrefs + 1, NULL };
@@ -688,12 +747,12 @@ int vtd_decode(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) {
 		v->st.record_ns += t3 - t2 + (t2 - t1);
 		v->st.submit_ns += now_ns() - t3;
 		if (e) { snprintf(v->why, sizeof v->why, "decode submit -> %d", e); v->st.errors++; status = VTD_ERROR; }
-		else { rg->value = ++v->submitted; v->next++; v->st.pictures++; v->st.bytes += dsc.size; }
+		else { rg->value = ++v->submitted; v->next++; v->st.pictures++; v->st.bytes += dsc.size; v->last_out_seq = rg->value; }
 	}
 	// the DPB after the picture; the slots' frames follow it
 	if (hevc) hevcd_finish_picture(&v->hv, &vpic); else h264d_finish_picture(&v->h, &hpic);
-	if (dsc.slot_busy[dsc.slot]) { av_frame_free(&v->slot_frame[dsc.slot]); v->slot_frame[dsc.slot] = av_frame_clone(f); }
-	for (int i = 0; i < v->nslots; i++) if (!dsc.slot_busy[i] && v->slot_frame[i]) av_frame_free(&v->slot_frame[i]);
+	if (dsc.slot_busy[dsc.slot]) { av_frame_free(&v->slot_frame[dsc.slot]); v->slot_frame[dsc.slot] = av_frame_clone(f); v->slot_seq[dsc.slot] = status == VTD_PICTURE ? v->last_out_seq : 0; }
+	for (int i = 0; i < v->nslots; i++) if (!dsc.slot_busy[i] && v->slot_frame[i]) { av_frame_free(&v->slot_frame[i]); v->slot_seq[i] = 0; }
 	if (status != VTD_PICTURE) { av_frame_free(&f); return status; }
 	*out = f;
 	return VTD_PICTURE;
@@ -722,8 +781,9 @@ static int dpb_pool(Vtd *v) {
 
 // one frame: its tiles into a bitstream buffer, the decode recorded and submitted. 0 and *outp (the output picture,
 // a new reference), or VTD_ERROR (not decoded: the slots that would hold it lose it)
-static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVFrame **outp) {
+static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVFrame **outp, uint64_t *seqp) {
 	*outp = NULL;
+	*seqp = 0;
 	int missing = F->missing;
 	for (int i = 0; i < F->nrefs; i++) if (!v->slot_frame[F->refs[i].dpb]) missing = 1;
 	if (missing) {   // an inter frame whose references are not there (after a flush or a seek to a non-key frame)
@@ -796,7 +856,7 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
 	VkVideoDecodeAV1InlineSessionParametersInfoKHR inl = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO_KHR, NULL, &seq.std };
 	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &std_pi, { 0 }, 0, F->ntiles, offs, F->tile_size };
 	for (int i = 0; i < 7; i++) pi.referenceNameSlotIndices[i] = F->name_dpb[i];
-	VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &pi, 0, rg->buf, 0, range, dst, &slots[F->nrefs], (uint32_t)F->nrefs, slots };
+	VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &pi, 0, rg->buf, rg->off, range, dst, &slots[F->nrefs], (uint32_t)F->nrefs, slots };
 	VkVideoBeginCodingInfoKHR begin = { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, NULL, 0, v->session, VK_NULL_HANDLE, (uint32_t)F->nrefs + 1, bslots };
 	VkVideoEndCodingInfoKHR end = { VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR };
 
@@ -865,8 +925,10 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
 	av_frame_free(&v->slot_frame[F->dpb]); av_frame_free(&v->slot_out[F->dpb]);
 	if (grain) { v->slot_frame[F->dpb] = d; v->slot_out[F->dpb] = av_frame_clone(f); }
 	else v->slot_frame[F->dpb] = av_frame_clone(f);
+	v->slot_seq[F->dpb] = rg->value;
 	v->slot_w[F->dpb] = (uint32_t)F->width; v->slot_h[F->dpb] = (uint32_t)F->height;
 	*outp = f;
+	*seqp = rg->value;
 	return 0;
 }
 
@@ -909,34 +971,37 @@ static int vtd_decode_av1(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) 
 	}
 	if (tu_w && !v->av1_w) { v->av1_w = (uint32_t)tu_w; v->av1_h = (uint32_t)tu_h; }
 	AVFrame *shown = NULL, *last = NULL;
+	uint64_t shown_seq = 0, last_seq = 0;
 	int failed = 0;
 	for (int k = 0; k < S->nframes; k++) {
 		const Av1dFrame *F = &S->f[k];
 		if (F->show_existing) {
 			AVFrame *src = F->missing || F->dpb < 0 ? NULL : v->slot_out[F->dpb] ? v->slot_out[F->dpb] : v->slot_frame[F->dpb];
 			if (k == S->shown) {
-				if (src && !shown) shown = av_frame_clone(src);
+				if (src && !shown) { shown = av_frame_clone(src); shown_seq = v->slot_seq[F->dpb]; }
 				else if (!src) { snprintf(v->why, sizeof v->why, "show_existing_frame of a frame that was not decoded"); failed = 1; }
 			}
 			continue;
 		}
 		AVFrame *f = NULL;
-		if (decode_av1_frame(v, data, F, &f)) { failed = 1; continue; }
-		if (k == S->shown && !shown) shown = f;
-		else { av_frame_free(&last); last = f; }
+		uint64_t fseq = 0;
+		if (decode_av1_frame(v, data, F, &f, &fseq)) { failed = 1; continue; }
+		if (k == S->shown && !shown) { shown = f; shown_seq = fseq; }
+		else { av_frame_free(&last); last = f; last_seq = fseq; }
 	}
 	// the slots no reference frame holds any more
 	const unsigned busy = av1d_dpb_busy(&v->av);
-	for (int i = 0; i < AV1D_SLOTS; i++) if (!(busy & (1u << i))) { av_frame_free(&v->slot_frame[i]); av_frame_free(&v->slot_out[i]); v->slot_w[i] = v->slot_h[i] = 0; }
+	for (int i = 0; i < AV1D_SLOTS; i++) if (!(busy & (1u << i))) { av_frame_free(&v->slot_frame[i]); av_frame_free(&v->slot_out[i]); v->slot_seq[i] = 0; v->slot_w[i] = v->slot_h[i] = 0; }
 	if (S->shown >= 0) {
 		av_frame_free(&last);
 		if (!shown) { if (!failed) why(v, "the shown frame was not decoded"); v->st.errors++; return VTD_ERROR; }
+		v->last_out_seq = shown_seq;
 		*out = shown;
 		return VTD_PICTURE;
 	}
 	// a temporal unit that shows nothing (a client that sends frames one by one): its last decoded frame, as the
 	// libavcodec path answers it
-	if (last) { *out = last; return VTD_PICTURE; }
+	if (last) { v->last_out_seq = last_seq; *out = last; return VTD_PICTURE; }
 	if (failed) { v->st.errors++; return VTD_ERROR; }
 	return VTD_NO_PICTURE;
 }
@@ -950,8 +1015,9 @@ static int vtd_decode_av1(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) 
 
 // one frame: its bytes into a bitstream buffer, the decode recorded and submitted. 0 and *outp (a new reference to the
 // picture), or VTD_ERROR (not decoded: the slots that would hold it lose it)
-static int decode_vp9_frame(Vtd *v, const uint8_t *data, const Vp9dFrame *F, AVFrame **outp) {
+static int decode_vp9_frame(Vtd *v, const uint8_t *data, const Vp9dFrame *F, AVFrame **outp, uint64_t *seqp) {
 	*outp = NULL;
+	*seqp = 0;
 	for (int i = 0; i < F->nrefs; i++) if (!v->slot_frame[F->refs[i].dpb]) {   // (a picture lost on our side: vp9d_lost)
 		v->st.no_ref_skips++;
 		snprintf(v->why, sizeof v->why, "an inter frame without its references");
@@ -1002,7 +1068,7 @@ static int decode_vp9_frame(Vtd *v, const uint8_t *data, const Vp9dFrame *F, AVF
 	Vp9dFrame fx = *F; vp9d_frame_fix(&fx);   // (the Std pointers into this copy)
 	VkVideoDecodeVP9PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PICTURE_INFO_KHR, NULL, &fx.std, { 0 }, 0, F->uncomp_size, F->uncomp_size + F->comp_size };
 	for (int i = 0; i < 3; i++) pi.referenceNameSlotIndices[i] = F->name_dpb[i];
-	VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &pi, 0, rg->buf, 0, range, res[F->nrefs], &slots[F->nrefs], (uint32_t)F->nrefs, slots };
+	VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &pi, 0, rg->buf, rg->off, range, res[F->nrefs], &slots[F->nrefs], (uint32_t)F->nrefs, slots };
 	VkVideoBeginCodingInfoKHR begin = { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, NULL, 0, v->session, VK_NULL_HANDLE, (uint32_t)F->nrefs + 1, bslots };
 	VkVideoEndCodingInfoKHR end = { VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR };
 
@@ -1064,7 +1130,9 @@ static int decode_vp9_frame(Vtd *v, const uint8_t *data, const Vp9dFrame *F, AVF
 	rg->value = ++v->submitted; v->next++; v->st.pictures++; v->st.bytes += F->size;
 	av_frame_free(&v->slot_frame[F->dpb]);
 	v->slot_frame[F->dpb] = av_frame_clone(f);
+	v->slot_seq[F->dpb] = rg->value;
 	*outp = f;
+	*seqp = rg->value;
 	return 0;
 }
 
@@ -1117,13 +1185,14 @@ static int vtd_decode_vp9(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) 
 		av_buffer_unref(&old);
 	}
 	AVFrame *shown = NULL, *last = NULL;
+	uint64_t shown_seq = 0, last_seq = 0;
 	int failed = 0;
 	for (int k = 0; k < S->nframes; k++) {
 		const Vp9dFrame *F = &S->f[k];
 		if (F->show_existing) {
 			AVFrame *src = F->missing || F->dpb < 0 ? NULL : v->slot_frame[F->dpb];
 			if (k == S->shown) {
-				if (src && !shown) shown = av_frame_clone(src);
+				if (src && !shown) { shown = av_frame_clone(src); shown_seq = v->slot_seq[F->dpb]; }
 				else if (!src) { snprintf(v->why, sizeof v->why, "show_existing_frame of a frame that was not decoded"); failed = 1; }
 			}
 			continue;
@@ -1133,22 +1202,24 @@ static int vtd_decode_vp9(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) 
 			why(v, vp9d_why(v->vp)); failed = 1; continue;
 		}
 		AVFrame *f = NULL;
-		if (decode_vp9_frame(v, data, F, &f)) { failed = 1; continue; }
-		if (k == S->shown && !shown) shown = f;
-		else { av_frame_free(&last); last = f; }
+		uint64_t fseq = 0;
+		if (decode_vp9_frame(v, data, F, &f, &fseq)) { failed = 1; continue; }
+		if (k == S->shown && !shown) { shown = f; shown_seq = fseq; }
+		else { av_frame_free(&last); last = f; last_seq = fseq; }
 	}
 	// the slots no reference frame holds any more
 	const unsigned busy = vp9d_dpb_busy(v->vp);
-	for (int i = 0; i < VP9D_SLOTS; i++) if (!(busy & (1u << i))) av_frame_free(&v->slot_frame[i]);
+	for (int i = 0; i < VP9D_SLOTS; i++) if (!(busy & (1u << i))) { av_frame_free(&v->slot_frame[i]); v->slot_seq[i] = 0; }
 	if (S->shown >= 0) {
 		av_frame_free(&last);
 		if (!shown) { if (!failed) why(v, "the shown frame was not decoded"); v->st.errors++; return VTD_ERROR; }
+		v->last_out_seq = shown_seq;
 		*out = shown;
 		return VTD_PICTURE;
 	}
 	// a sample that shows nothing (a client that sends the frames of a superframe one by one): its last decoded frame,
 	// as the libavcodec path answers it
-	if (last) { *out = last; return VTD_PICTURE; }
+	if (last) { v->last_out_seq = last_seq; *out = last; return VTD_PICTURE; }
 	if (failed) { v->st.errors++; return VTD_ERROR; }
 	return VTD_NO_PICTURE;
 }

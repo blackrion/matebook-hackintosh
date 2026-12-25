@@ -101,4 +101,29 @@ static inline uint64_t flipWaitUsBound(uint64_t rawUs) {
     return rawUs;
 }
 
+// Late-settled VBlank miss recovery for nvSurfWaitReadyDue:
+// If the producer cleared gSurfPend (i == 32) right around/after the VBlank deadline `dueTicks`
+// before the waiter re-entered its loop check, the waiter would otherwise break out without
+// firing onDue (silently dropping ~10% of real producer VBlank misses from IntelXe disp_boost
+// and misclassifying them as Unknown in NmxTrace::classify).
+// Fire onDue once outside gSurfPendLock iff MTL UMA, dueTicks != 0 (not already fired in-loop),
+// and the matched producer settle timestamp genuinely crossed dueTicks.
+// Always false on BMG (!uma) or when settledTicks is unmatched (0) for bit-for-bit zero regression.
+static inline bool shouldNotifyLateSettled(bool uma, uint64_t dueTicks, uint64_t settledTicks) {
+    return uma && dueTicks != 0ull && settledTicks >= dueTicks;
+}
+
+// Format-gated IORegistry property probes for the 120 Hz hot path:
+// BGRA frames (100% of SDR desktop / scroll_burst traffic) never need IntelXeFBPacked10 or
+// IntelXeFBHdrReady, so gating fb->copyProperty() on the FourCC avoids 4 IORegistry lock
+// acquisitions per frame (480/s, 3 synchronously on WindowServer's performTransaction thread)
+// while preserving exact l10r/RGhA/HDR/BMG semantics.
+static inline bool needsPacked10Prop(uint32_t fmt, bool packed10Enabled) {
+    return packed10Enabled && fmt == 0x6c313072u; // 'l10r'
+}
+
+static inline bool needsHdrProp(uint32_t fmt) {
+    return fmt == 0x52476841u; // 'RGhA'
+}
+
 } // namespace NmxPacing

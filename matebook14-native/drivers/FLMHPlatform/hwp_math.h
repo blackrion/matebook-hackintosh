@@ -67,12 +67,16 @@ static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint3
         uint32_t smax = (max >= turbo_max) ? highest : (max * highest + turbo_max / 2u) / turbo_max;
         if (smax < min_r) smax = min_r;
         if (smax > highest) smax = highest;
-        nv = (nv & ~0xFF00ULL) | ((uint64_t)smax << 8) | (pkg_ctl ? FLMH_HWP_VALID_MAX : 0ULL);
+        if (smax != max || (req & FLMH_HWP_VALID_MAX)) {
+            nv = (nv & ~0xFF00ULL) | ((uint64_t)smax << 8) | (pkg_ctl ? FLMH_HWP_VALID_MAX : 0ULL);
+        }
         if (des) {
             uint32_t sdes = (des * highest + turbo_max / 2u) / turbo_max;
             if (sdes < min_r) sdes = min_r;
             if (sdes > smax) sdes = smax;
-            nv = (nv & ~0xFF0000ULL) | ((uint64_t)sdes << 16) | (pkg_ctl ? FLMH_HWP_VALID_DES : 0ULL);
+            if (sdes != des || (req & FLMH_HWP_VALID_DES)) {
+                nv = (nv & ~0xFF0000ULL) | ((uint64_t)sdes << 16) | (pkg_ctl ? FLMH_HWP_VALID_DES : 0ULL);
+            }
         }
     }
     const int eff_epp = flmh_hwp_effective_epp(xcpm_epp, ac_online, epp_ac, epp_bat, max, des, turbo_max, is_pcore);
@@ -142,4 +146,12 @@ static inline uint64_t flmh_rapl_restore_pl1(uint64_t cur_msr, uint64_t bios_msr
     if (!bios_msr) return cur_msr;
     return (cur_msr & ~FLMH_RAPL_PL1_FIELD_MASK) | (bios_msr & FLMH_RAPL_PL1_FIELD_MASK);
 }
+
+// MSR_PKG_CST_CONFIG_CONTROL (0xE2) read-only field decoders (Intel SDM Vol. 4).
+static inline uint32_t flmh_cst_cfg_limit(uint64_t msr_e2)       { return (uint32_t)(msr_e2 & 0xFu); }
+static inline uint32_t flmh_cst_cfg_locked(uint64_t msr_e2)      { return (uint32_t)((msr_e2 >> 15) & 1u); }
+static inline uint32_t flmh_cst_cfg_c3_demote(uint64_t msr_e2)   { return (uint32_t)((msr_e2 >> 25) & 1u); }
+static inline uint32_t flmh_cst_cfg_c1_demote(uint64_t msr_e2)   { return (uint32_t)((msr_e2 >> 26) & 1u); }
+static inline uint32_t flmh_cst_cfg_c3_undemote(uint64_t msr_e2) { return (uint32_t)((msr_e2 >> 27) & 1u); }
+static inline uint32_t flmh_cst_cfg_c1_undemote(uint64_t msr_e2) { return (uint32_t)((msr_e2 >> 28) & 1u); }
 #endif

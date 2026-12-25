@@ -72,6 +72,7 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -291,6 +292,9 @@ typedef struct {
 	VkDevice d; VkQueue q; int qfam;
 	VkCommandPool pool; VkCommandBuffer cmd[RING]; uint64_t cmd_value[RING]; unsigned next_cmd;
 	VkSemaphore done; uint64_t submitted;   // timeline: one value per copy
+	_Atomic uint64_t done_completed;        // highest copy timeline value completed on emitq (avoids redundant waits)
+	_Atomic uint64_t vtd_completed;         // conservative completed decode timeline value derived from completed copies
+	uint64_t last_dec_seq;                  // vtd submission seq of the picture currently being handed to output()
 	Imported imp[SURFACES];
 	int zero_copy;
 	struct {
@@ -306,7 +310,7 @@ typedef struct {
 	// the deferred copy (see the top)
 	int advance;                     // the copy waits on AND advances the picture's semaphores
 	int defer;                       // this session defers copies
-	struct { VTVideoDecoderFrame frame; AVFrame *pic; CVPixelBufferRef pb; uint64_t t0, t_defer, send_ns, seq; } dfr;
+	struct { VTVideoDecoderFrame frame; AVFrame *pic; CVPixelBufferRef pb; uint64_t t0, t_defer, send_ns, seq, dec_seq; } dfr;
 	int dfr_on;
 	uint64_t defer_ns;               // the liveness timer
 	dispatch_queue_t tq; dispatch_source_t timer;
@@ -343,6 +347,9 @@ static void copy_engine_fini(Dec *s) {
 	if (s->pool) ((PFN_vkDestroyCommandPool)gdpa(s->d, "vkDestroyCommandPool"))(s->d, s->pool, NULL);
 	if (s->done) ((PFN_vkDestroySemaphore)gdpa(s->d, "vkDestroySemaphore"))(s->d, s->done, NULL);
 	s->pool = NULL; s->done = NULL; s->d = NULL; s->submitted = 0; s->next_cmd = 0; memset(s->cmd_value, 0, sizeof s->cmd_value);
+	atomic_store_explicit(&s->done_completed, 0, memory_order_relaxed);
+	atomic_store_explicit(&s->vtd_completed, 0, memory_order_relaxed);
+	s->last_dec_seq = 0;
 }
 
 static int copy_engine_init(Dec *s) {
@@ -413,9 +420,13 @@ static uint64_t gpu_copy(Dec *s, AVFrame *pic, CVPixelBufferRef pb) {
 	if (!nimg) return 0;
 
 	const unsigned slot = s->next_cmd++ % RING;
-	if (s->cmd_value[slot]) {   // the ring is full: wait for its oldest copy (back-pressure on the decoder)
+	if (s->cmd_value[slot] && atomic_load_explicit(&s->done_completed, memory_order_acquire) < s->cmd_value[slot]) {   // the ring is full: wait for its oldest copy (back-pressure on the decoder)
 		VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &s->done, &s->cmd_value[slot] };
-		s->vk.Wait(s->d, &wi, UINT64_MAX);
+		if (s->vk.Wait(s->d, &wi, UINT64_MAX) == VK_SUCCESS) {
+			uint64_t cur = atomic_load_explicit(&s->done_completed, memory_order_relaxed);
+			while (s->cmd_value[slot] > cur &&
+			       !atomic_compare_exchange_weak_explicit(&s->done_completed, &cur, s->cmd_value[slot], memory_order_release, memory_order_relaxed)) {}
+		}
 	}
 	VkCommandBuffer cb = s->cmd[slot];
 	s->vk.Reset(cb, 0);
@@ -516,7 +527,7 @@ static long inflight_limit(int32_t w, int32_t h, int ten) {
 // in decode order on the session's emit queue: an error or dropped frame, or a picture once its copy has completed
 // pic: a reference to the decoded picture, released here once its copy has completed (NULL: nothing held)
 static void flush_deferred(Dec *s, char why);
-static void emit_held(Dec *s, VTVideoDecoderFrame frame, OSStatus st, VTDecodeInfoFlags fl, CVPixelBufferRef pb, uint64_t value, uint64_t t0, AVFrame *pic, Tr tr) {
+static void emit_held(Dec *s, VTVideoDecoderFrame frame, OSStatus st, VTDecodeInfoFlags fl, CVPixelBufferRef pb, uint64_t value, uint64_t t0, AVFrame *pic, Tr tr, uint64_t dec_seq) {
 	if (s->dfr_on) flush_deferred(s, 'e');   // a deferred picture is older than this one: decode order
 	VTVideoDecoderSession session = s->session;
 	VkDevice d = s->d; VkSemaphore done = s->done; PFN_vkWaitSemaphores wait = s->vk.Wait;
@@ -529,6 +540,18 @@ static void emit_held(Dec *s, VTVideoDecoderFrame frame, OSStatus st, VTDecodeIn
 		if (value) {
 			VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &done, &value };
 			if (wait(d, &wi, 5000000000ull) != VK_SUCCESS) r = kVTVideoDecoderMalfunctionErr;
+			else {
+				uint64_t cur = atomic_load_explicit(&s->done_completed, memory_order_relaxed);
+				while (value > cur &&
+				       !atomic_compare_exchange_weak_explicit(&s->done_completed, &cur, value, memory_order_release, memory_order_relaxed)) {}
+				// Copy waited directly on this exact picture's decode semaphore (dec_seq); once the copy
+				// completes, dec_seq and every strictly older FIFO submission on the decode queue are done.
+				if (dec_seq > 0) {
+					uint64_t dc = atomic_load_explicit(&s->vtd_completed, memory_order_relaxed);
+					while (dec_seq > dc &&
+					       !atomic_compare_exchange_weak_explicit(&s->vtd_completed, &dc, dec_seq, memory_order_release, memory_order_relaxed)) {}
+				}
+			}
 			IOSurfaceUnlock(CVPixelBufferGetIOSurface(pb), 0, NULL);
 			s->t_lat_ns += now_ns() - t0;
 			if (s->trace) {   // CPU times from StartSession, GPU times from the session's first copy (ns)
@@ -551,11 +574,11 @@ static void emit_held(Dec *s, VTVideoDecoderFrame frame, OSStatus st, VTDecodeIn
 	});
 }
 static void emit_later(Dec *s, VTVideoDecoderFrame frame, OSStatus st, VTDecodeInfoFlags fl, CVPixelBufferRef pb, uint64_t value, uint64_t t0) {
-	emit_held(s, frame, st, fl, pb, value, t0, NULL, (Tr){ 0 });
+	emit_held(s, frame, st, fl, pb, value, t0, NULL, (Tr){ 0 }, 0);
 }
 
 // copies pic into pb (the copy engine, or the CPU) and hands both to the emit queue; owned: pic is our reference
-static void copy_and_emit(Dec *s, VTVideoDecoderFrame frame, AVFrame *pic, int owned, CVPixelBufferRef pb, uint64_t t0, Tr tr) {
+static void copy_and_emit(Dec *s, VTVideoDecoderFrame frame, AVFrame *pic, int owned, CVPixelBufferRef pb, uint64_t t0, Tr tr, uint64_t dec_seq) {
 	const uint64_t t1 = now_ns();
 	OSStatus r = 0;
 	uint64_t v = 0;
@@ -577,7 +600,7 @@ static void copy_and_emit(Dec *s, VTVideoDecoderFrame frame, AVFrame *pic, int o
 		VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &s->done, &v };
 		s->vk.Wait(s->d, &wi, UINT64_MAX);
 	}
-	emit_held(s, frame, r, 0, r ? NULL : pb, v, t0, hold, tr);
+	emit_held(s, frame, r, 0, r ? NULL : pb, v, t0, hold, tr, dec_seq);
 	if (r && pb) CVPixelBufferRelease(pb);
 }
 
@@ -587,7 +610,7 @@ static void flush_deferred(Dec *s, char why) {
 	s->dfr_on = 0;
 	if (why == 't') s->by_timer++;
 	Tr tr = { s->dfr.seq, s->dfr.t_defer - s->t_start, 0, s->dfr.send_ns, why };
-	copy_and_emit(s, s->dfr.frame, s->dfr.pic, 1, s->dfr.pb, s->dfr.t0, tr);
+	copy_and_emit(s, s->dfr.frame, s->dfr.pic, 1, s->dfr.pb, s->dfr.t0, tr, s->dfr.dec_seq);
 	memset(&s->dfr, 0, sizeof s->dfr);
 }
 
@@ -638,18 +661,20 @@ static void output(Dec *s, VTVideoDecoderFrame frame, AVFrame *pic, int no_outpu
 		if (pb) CVPixelBufferRelease(pb);
 		return;
 	}
+	const uint64_t dec_seq = s->last_dec_seq;
+	s->last_dec_seq = 0;
 	const uint64_t seq = ++s->seq;
 	AVFrame *c = s->defer && s->zero_copy ? av_frame_clone(pic) : NULL;
 	// this picture's decode has been submitted: the previous picture's copy goes now, after it
 	flush_deferred(s, 'n');
 	if (c) {
 		const uint64_t t = now_ns();
-		s->dfr.frame = frame; s->dfr.pic = c; s->dfr.pb = pb; s->dfr.t0 = t0; s->dfr.t_defer = t; s->dfr.send_ns = s->send_ns; s->dfr.seq = seq;
+		s->dfr.frame = frame; s->dfr.pic = c; s->dfr.pb = pb; s->dfr.t0 = t0; s->dfr.t_defer = t; s->dfr.send_ns = s->send_ns; s->dfr.seq = seq; s->dfr.dec_seq = dec_seq;
 		s->dfr_on = 1; s->deferred++;
 		if (s->timer) dispatch_source_set_timer(s->timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)s->defer_ns), DISPATCH_TIME_FOREVER, s->defer_ns / 16);
 		return;
 	}
-	copy_and_emit(s, frame, pic, 0, pb, t0, (Tr){ seq, t0 - s->t_start, 0, s->send_ns, '-' });
+	copy_and_emit(s, frame, pic, 0, pb, t0, (Tr){ seq, t0 - s->t_start, 0, s->send_ns, '-' }, dec_seq);
 }
 // The statistics line of the last session closed in this process (IntelXeDec_LastStats; vtdec --lib prints it):
 // codec, size, which path decoded (direct: vtdirect.c; libavcodec; direct>libavcodec: handed over mid-stream), pictures,
@@ -929,8 +954,7 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession session,
 		s->emitq = dispatch_queue_create("io.github.yusufklncc.intelxe.av1.emit", DISPATCH_QUEUE_SERIAL);
 		dispatch_queue_set_specific(s->emitq, &kEmitQueueKey, (void *)&kEmitQueueKey, NULL);
 	}
-	if (s->slots) dispatch_release(s->slots);   // teardown above drained the emit queue: every slot is back
-	s->slots = dispatch_semaphore_create(inflight_limit(dim.width, dim.height, high));
+	if (s->slots) { dispatch_release(s->slots); s->slots = NULL; }   // teardown above drained the emit queue: every slot is back
 	s->session = session; s->w = dim.width; s->h = dim.height; s->ten = high; s->fd = (CMVideoFormatDescriptionRef)CFRetain(fd);
 	// the sample range, as Apple's decoders follow it: the format description's FullRangeVideo (CoreMedia sets it from the
 	// SPS/VPS VUI or the track's colr atom), else VP9's vpcC flag, else the first decoded picture (see output). Buffers of
@@ -958,6 +982,14 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession session,
 			        high ? 10 : 8, s->defer, (unsigned long long)(s->defer_ns / 1000000), s->advance);
 	}
 	s->zero_copy = copy_engine_init(s) == 0 && !getenv("INTELXEAV1_CPU_COPY");
+	{
+		long lim = inflight_limit(dim.width, dim.height, high);
+		// Cap in-flight frames to RING - 1 on the zero-copy path so DecodeFrame throttles on a
+		// zero-CPU user-space dispatch_semaphore instead of piling a second thread into kernel
+		// drmSyncobjTimelineWait (while keeping 7-8 frames pipelined across VDBOX and copy engine).
+		if (s->zero_copy && lim > RING - 1) lim = RING - 1;
+		s->slots = dispatch_semaphore_create(lim);
+	}
 	if (s->defer && s->zero_copy) {
 		if (!s->tq) s->tq = dispatch_queue_create("io.github.yusufklncc.intelxe.av1.defer", DISPATCH_QUEUE_SERIAL);
 		s->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, s->tq);
@@ -1090,6 +1122,7 @@ static int decode_direct(Dec *s, VTVideoDecoderFrame frame, CMBlockBufferRef bb,
 	else if (av_new_packet(s->pkt, (int)n) >= 0) { CMBlockBufferCopyDataBytes(bb, 0, n, s->pkt->data); data = s->pkt->data; }
 	if (!data) { emit_later(s, frame, kVTVideoDecoderBadDataErr, 0, NULL, 0, 0); return 1; }
 	const uint64_t t0 = now_ns();
+	vtd_note_completed(s->vtd, atomic_load_explicit(&s->vtd_completed, memory_order_acquire));
 	AVFrame *pic = NULL;
 	const int r = vtd_decode(s->vtd, data, n, &pic);
 	if (r == VTD_FALLBACK) {
@@ -1103,7 +1136,7 @@ static int decode_direct(Dec *s, VTVideoDecoderFrame frame, CMBlockBufferRef bb,
 	if (s->codec == 'av01' || s->codec == 'vp09') keep_for_replay(s, data, n);
 	if (data == s->pkt->data) av_packet_unref(s->pkt);
 	s->send_ns = now_ns() - t0;
-	if (r == VTD_PICTURE) { output(s, frame, pic, !!(flags & kVTDecodeFrame_DoNotOutputFrame)); av_frame_free(&pic); }
+	if (r == VTD_PICTURE) { s->last_dec_seq = vtd_last_output_seq(s->vtd); output(s, frame, pic, !!(flags & kVTDecodeFrame_DoNotOutputFrame)); av_frame_free(&pic); }
 	else if (r == VTD_NO_PICTURE) emit_later(s, frame, 0, kVTDecodeInfo_FrameDropped, NULL, 0, 0);   // parameter sets, SEI, a skipped RASL picture
 	else {
 		static _Atomic int logged;

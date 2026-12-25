@@ -215,11 +215,84 @@ static void testPoliciesAndBmgParity() {
     EQ(flipWaitUsBound(6944), 6944u);   // 180 Hz
 }
 
+// 5. Late-settled VBlank miss recovery (reproducing tok=9838/10092/10278/10416/10445 silent drop
+// where producer settled 37..519 us after dueTicks and cleared gSurfPend before loop due check).
+static void testLateSettledMissRecovery() {
+    using namespace NmxPacing;
+    const uint64_t due = 511381232000ull;
+
+    // MTL UMA: producer settled at or after dueTicks with due still armed -> must fire onDue once.
+    EQ(shouldNotifyLateSettled(true, due, due), true);
+    EQ(shouldNotifyLateSettled(true, due, due + 36852ull), true);  // tok=10092 (+37 us)
+    EQ(shouldNotifyLateSettled(true, due, due + 518828ull), true); // tok=10416 (+519 us)
+
+    // Producer settled before dueTicks (even by 1 tick, e.g. tok=9867 at -7.88 us) -> not producer miss.
+    EQ(shouldNotifyLateSettled(true, due, due - 1ull), false);
+    EQ(shouldNotifyLateSettled(true, due, due - 7880ull), false);
+
+    // Already fired in-loop (due zeroed to 0) or non-pending frame (due == 0) -> never double-fire.
+    EQ(shouldNotifyLateSettled(true, 0ull, due + 100000ull), false);
+    EQ(shouldNotifyLateSettled(true, 0ull, 0ull), false);
+
+    // Unmatched mark (collision/missing, settledTicks == 0) -> fail-closed.
+    EQ(shouldNotifyLateSettled(true, due, 0ull), false);
+
+    // BMG dGPU (!uma): unconditionally false for bit-for-bit zero regression.
+    EQ(shouldNotifyLateSettled(false, due, due), false);
+    EQ(shouldNotifyLateSettled(false, due, due + 500000ull), false);
+
+    // End-to-end waiter-exit state machine check: onDue must fire at most once across both paths.
+    auto simulateWaitExit = [](bool uma, uint64_t initialDue, bool inLoopExpired,
+                               bool ready, uint64_t settledTicks) {
+        uint64_t due = initialDue;
+        unsigned fired = 0;
+        if (inLoopExpired && due) {
+            due = 0;
+            ++fired;
+        }
+        const bool missedOnExit = ready && shouldNotifyLateSettled(uma, due, settledTicks);
+        if (missedOnExit) ++fired;
+        return fired;
+    };
+    EQ(simulateWaitExit(true, due, false, true, due + 369109ull), 1u); // raced past due -> recovered
+    EQ(simulateWaitExit(true, due, true,  true, due + 369109ull), 1u); // already fired in-loop -> no dup
+    EQ(simulateWaitExit(true, due, false, true, due - 1000ull),   0u); // on-time -> no miss
+    EQ(simulateWaitExit(true, due, false, false, due + 10000ull), 0u); // canceled/invalid -> no miss
+    EQ(simulateWaitExit(false, due, false, true, due + 10000ull), 0u); // BMG -> unchanged
+}
+
+// 6. Hot-path IORegistry copyProperty format gating: BGRA/RGBA/w30r never probe HDR/Packed10 props.
+static void testFormatPropertyGating() {
+    using namespace NmxPacing;
+    constexpr uint32_t kBgra = 0x42475241u;
+    constexpr uint32_t kRgba = 0x52474241u;
+    constexpr uint32_t kL10r = 0x6c313072u;
+    constexpr uint32_t kW30r = 0x77333072u;
+    constexpr uint32_t kRgha = 0x52476841u;
+
+    // BGRA / RGBA / w30r must skip both IORegistry property lookups (0 copyProperty per frame).
+    for (uint32_t f : {kBgra, kRgba, kW30r, 0u, 0x5231306bu}) {
+        EQ(needsPacked10Prop(f, true), false);
+        EQ(needsPacked10Prop(f, false), false);
+        EQ(needsHdrProp(f), false);
+    }
+    // l10r probes IntelXeFBPacked10 only when packed10 knob is enabled, never IntelXeFBHdrReady.
+    EQ(needsPacked10Prop(kL10r, true), true);
+    EQ(needsPacked10Prop(kL10r, false), false);
+    EQ(needsHdrProp(kL10r), false);
+
+    // RGhA probes IntelXeFBHdrReady only, never IntelXeFBPacked10.
+    EQ(needsPacked10Prop(kRgha, true), false);
+    EQ(needsHdrProp(kRgha), true);
+}
+
 int main() {
     testWaitChannelIsolation();
     testReserveEquivalence();
     testSwapCoalescer();
     testPoliciesAndBmgParity();
+    testLateSettledMissRecovery();
+    testFormatPropertyGating();
     printf("nmx_pacing_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

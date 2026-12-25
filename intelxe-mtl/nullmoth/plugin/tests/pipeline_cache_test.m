@@ -317,6 +317,57 @@ int main(void)
         nvmtl_pc_note_created();
         nvmtl_pc_save();
         assert(!nvmtl_pc_get() && !atomic_load(&pc.scheduled) && calls == prior);
+
+        // Deferred pipeline cache init + async prefetch + inline fallback tests
+        {
+            VkPhysicalDeviceProperties props = {0};
+            props.vendorID = 0x8086;
+            props.deviceID = 0x7D55;
+            props.driverVersion = 777;
+            props.pipelineCacheUUID[0] = 0x42;
+            NSString *deferDir = [base stringByAppendingPathComponent:@"defer"];
+            assert(!mkdir(deferDir.fileSystemRepresentation, 0700));
+            setenv("NVMTL_NO_SEED_CACHE", "1", 1);
+            gPCDirs = @[deferDir];
+            gPCIndex = 0;
+            gPCProbed = NO;
+            g_state = 1;
+
+            // 1) nvmtl_pc_init defers disk I/O & vkCreatePipelineCache
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            unsigned c0 = creates;
+            nvmtl_pc_init(g_dev, &props);
+            assert(atomic_load(&pc.loadState) == 1);
+            assert(pc.handle == VK_NULL_HANDLE && !pc.queue && creates == c0);
+
+            // 2) nvmtl_vk_pc_prefetch loads asynchronously; concurrent nvmtl_pc_get callers converge
+            nvmtl_vk_pc_prefetch();
+            VkPipelineCache got[8] = {0};
+            VkPipelineCache *gotp = got;
+            dispatch_apply(8, DISPATCH_APPLY_AUTO, ^(size_t i) {
+                gotp[i] = nvmtl_pc_get();
+            });
+            assert(atomic_load(&pc.loadState) == 0);
+            assert(pc.handle != VK_NULL_HANDLE && pc.queue != nil && creates == c0 + 1);
+            for (int i = 0; i < 8; ++i) assert(got[i] == pc.handle);
+            // Repeated prefetch is a no-op once loaded
+            nvmtl_vk_pc_prefetch();
+            assert(creates == c0 + 1);
+
+            // 3) nvmtl_pc_get without prior prefetch loads inline
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            unsigned c1 = creates;
+            nvmtl_pc_init(g_dev, &props);
+            assert(atomic_load(&pc.loadState) == 1 && creates == c1);
+            VkPipelineCache inlineHandle = nvmtl_pc_get();
+            assert(inlineHandle != VK_NULL_HANDLE && inlineHandle == pc.handle);
+            assert(atomic_load(&pc.loadState) == 0 && pc.queue != nil && creates == c1 + 1);
+            unsetenv("NVMTL_NO_SEED_CACHE");
+        }
+
         close(sd);
         close(fd);
         assert([[NSFileManager defaultManager] removeItemAtPath:base error:nil]);

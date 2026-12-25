@@ -34,6 +34,7 @@ static uint64_t gLastFanNs;
 enum : uint32_t { kPollIdle = 0, kPollArmed = 1, kPollSleeping = 2, kPollStopped = 3 };
 static volatile uint32_t gPollState = kPollStopped;
 static volatile uint64_t gReadSeq = 0;
+static uint64_t gSampleGen = 0;
 
 static thread_call_t gPollCall = nullptr;
 
@@ -313,7 +314,7 @@ static uint64_t sampleSensors(bool refresh) {
 static void pollSensorsOnce() {
     const uint64_t now = smcNowNs();
     const bool due = gFollowup.due(now);
-    const bool refresh = due && (!gLastFanNs || now - gLastFanNs >= 2000000000ULL);
+    const bool refresh = due && fanRefreshDue(gLastFanNs, now);
     gKbd.poll(refresh, flmhKeyboard, smcNowNs);
     publishKeyboard();
     if (gKbd.available) {
@@ -323,6 +324,12 @@ static void pollSensorsOnce() {
     if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) return;
     // Early LKSB kicks must not consume the pending RAPL baseline retry.
     const uint64_t seen = due ? sampleSensors(refresh) : 0;
+    if (due) {
+        IOLockLock(gSnapshotLock);
+        ++gSampleGen;
+        IOLockWakeup(gSnapshotLock, &gSampleGen, false);
+        IOLockUnlock(gSnapshotLock);
+    }
     if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) != kPollArmed) return;
     thread_call_t call = __atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE);
     if (!call) return;
@@ -337,6 +344,9 @@ static void pollSensorsOnce() {
             __atomic_load_n(&gReadSeq, __ATOMIC_ACQUIRE) != seen) {
             armPoll(smcNowNs());
         }
+        IOLockLock(gSnapshotLock);
+        IOLockWakeup(gSnapshotLock, &gSampleGen, false);
+        IOLockUnlock(gSnapshotLock);
     }
     // A concurrent immediate kick could have been superseded by the
     // delayed rearm above, or arrived during the transition to idle.
@@ -561,11 +571,62 @@ static void setupPlugin() {
     gVsmcNotifier = VirtualSMCAPI::registerHandler(vsmcNotify, &gPlugin);
 }
 
+static void wakeSysctlWaiters() {
+    if (auto *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        IOLockWakeup(lock, &gSampleGen, false);
+        IOLockUnlock(lock);
+    }
+}
+
+static void syncRefreshForSysctl(uint64_t now) {
+    IOLock *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping) return;
+    __atomic_fetch_add(&gReadSeq, 1, __ATOMIC_RELEASE);
+    if (!sysctlNeedsRefresh(gCache, now)) return;
+
+    IOLockLock(lock);
+    const uint64_t startGen = gSampleGen;
+    IOLockUnlock(lock);
+
+    const uint32_t st = __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE);
+    bool shouldWait = false;
+    if (st == kPollIdle) {
+        if (gRefresh.request(now, true, true)) {
+            armPoll(now);
+            shouldWait = true;
+        }
+    } else if (st == kPollArmed) {
+        shouldWait = true;
+    }
+    if (!shouldWait) return;
+
+    uint64_t budgetAbs = 0;
+    nanoseconds_to_absolutetime(kSysctlSyncBudgetNs, &budgetAbs);
+    const uint64_t deadlineAbs = mach_absolute_time() + budgetAbs;
+    const AbsoluteTime deadline = deadlineAbs;
+
+    IOLockLock(lock);
+    for (;;) {
+        if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping) break;
+        const uint64_t curNs = smcNowNs();
+        if (!sysctlNeedsRefresh(gCache, curNs)) break;
+        const bool advanced = gSampleGen != startGen;
+        if (advanced && !sysctlHasPending(gCache, curNs)) break;
+        if (advanced && __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) == kPollIdle) break;
+        if (mach_absolute_time() >= deadlineAbs) break;
+        if (IOLockSleepDeadline(lock, &gSampleGen, deadline, THREAD_ABORTSAFE) != THREAD_AWAKENED) break;
+    }
+    IOLockUnlock(lock);
+}
+
 static int sysctlSmc SYSCTL_HANDLER_ARGS {
     static const char *const names[] = {"pkg_temp", "gt_temp", "p_pkg", "p_ia", "p_gt", "fan0", "fan1", "battery_dk"};
     static_assert(sizeof(names) / sizeof(*names) == Count, "missing telemetry name");
     static const char *const states[] = {"unpolled", "hw_read_failed", "rapl_baseline_pending", "valid", "stale"};
     char b[1024];
+    syncRefreshForSysctl(smcNowNs());
     const uint64_t now = smcNowNs();
     uint64_t oldest = 0;
     bool needed = false;
@@ -579,7 +640,7 @@ static int sysctlSmc SYSCTL_HANDLER_ARGS {
         const Sample s = gCache.read(Domain(i), now);
         // Preserve the legacy seven-domain age summary.
         if (i != BatteryTemp && s.ageMs > oldest) oldest = s.ageMs;
-        needed |= !s.valid() || s.ageMs > 2000;
+        needed |= !s.valid() || s.ageMs > kFreshMaxAgeMs;
         if (length >= sizeof(b)) return EOVERFLOW;
         const int written = snprintf(b + length, sizeof(b) - length,
             " %s=%d%s %s_state=%s %s_age_ms=%llu", names[i], s.valid() ? int(s.value) : -1,
@@ -588,7 +649,7 @@ static int sysctlSmc SYSCTL_HANDLER_ARGS {
         if (written < 0) return EOVERFLOW;
         length += size_t(written);
     }
-    // Return the current snapshot immediately. Only the worker touches hardware.
+    // Fallback kick if the bounded sync wait timed out or rate-limited while still idle.
     if (gRefresh.request(now, __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) == kPollIdle, needed))
         armPoll(now);
     if (length >= sizeof(b)) return EOVERFLOW;
@@ -625,6 +686,7 @@ bool FLMHSmcSensors::start(IOService *provider) {
 }
 void FLMHSmcSensors::stop(IOService *provider) {
     __atomic_store_n(&gPollState, kPollStopped, __ATOMIC_RELEASE);
+    wakeSysctlWaiters();
     thread_call_t call = __atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE);
     drainPollCall(call);
     if (gKeyboardHID) {
@@ -651,6 +713,7 @@ IOReturn FLMHSmcSensors::setPowerState(unsigned long state, IOService *) {
                 break;
             }
         }
+        wakeSysctlWaiters();
         drainPollCall(__atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE));
         gKbd.suspend();
         publishKeyboard();

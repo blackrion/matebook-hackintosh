@@ -2576,10 +2576,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // worker waits for it, presents it and completes the transaction (isTransactionComplete stays false until then).
     const auto fmt = s->getPixelFormat();
     __atomic_store_n(&gReceivedFormat, fmt, __ATOMIC_RELAXED);
-    const bool hdrReady = nmxHdrReady(fb);
-    const bool packed = nmxPacked10Ready(fb) && NmxV3::primary10(gNmxUMA, head, true, fmt, s->getBytesPerElement()) &&
+    const bool packed = NmxPacing::needsPacked10Prop(fmt, gNmxPacked10 != 0) && nmxPacked10Ready(fb) &&
+        NmxV3::primary10(gNmxUMA, head, true, fmt, s->getBytesPerElement()) &&
         !s->getPlaneCount() && !s->getBaseOffset() && s->getWidth() <= s->getBytesPerRow() / 4;
-    const bool rgha = NmxV3::primaryRgha(gNmxUMA, head, hdrReady, fmt, s->getBytesPerElement()) &&
+    const bool rgha = NmxPacing::needsHdrProp(fmt) &&
+        NmxV3::primaryRgha(gNmxUMA, head, nmxHdrReady(fb), fmt, s->getBytesPerElement()) &&
         !s->getPlaneCount() && !s->getBaseOffset() && s->getWidth() <= s->getBytesPerRow() / 8;
     const bool highDepth = packed || rgha;
     if ((fmt == 0x42475241u || highDepth) && nmxIopAsyncOn() && nmxIopAsyncStart(this, fb, head, s, ctm, packedSeq)) return kIOReturnSuccess;
@@ -2849,7 +2850,7 @@ static void nvSurfCancel(void *owner, unsigned id = 0, NVResource *resource = nu
 }
 #include "nmx_present_trace.hpp"
 static NmxTrace::Mark gUmaMarks[256];
-static void nmxCaptureMark(void *ctx, unsigned id);
+static uint64_t nmxCaptureMark(void *ctx, unsigned id);
 static bool nvSurfMark(unsigned int id, bool pending, void *owner, uint64_t expected = 0, uint64_t *token = nullptr)
 {
     IOLock *l = nvSurfLock();
@@ -2929,14 +2930,15 @@ static bool nvSurfWaitReadyDue(unsigned int id, uint64_t due, void (*onDue)(void
     if (!l || !id) return true;
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
-    bool waited = false, ready = true, timeout = false;
+    bool waited = false, ready = true, timeout = false, missedOnExit = false;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) {
             ready = !nvInvalidLocked(id);
-            if (ready && gNmxUMA && ctx && onDue) nmxCaptureMark(ctx, id);
+            const uint64_t settledTicks = (ready && gNmxUMA && ctx && onDue) ? nmxCaptureMark(ctx, id) : 0ull;
+            missedOnExit = ready && onDue && NmxPacing::shouldNotifyLateSettled(gNmxUMA, due, settledTicks);
             break;
         }
         const uint64_t now = mach_absolute_time();
@@ -2953,10 +2955,12 @@ static bool nvSurfWaitReadyDue(unsigned int id, uint64_t due, void (*onDue)(void
     if (waited || timeout) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         if (gNmxUMA) nmxWaitSource(onDue != nullptr, ns / 1000, timeout);
-        if (!waited) return ready;
-        if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
-        OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
+        if (waited) {
+            if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
+            OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
+        }
     }
+    if (missedOnExit) onDue(ctx);
     return ready;
 }
 static bool nvSurfWaitReady(unsigned int id) { return nvSurfWaitReadyDue(id, 0, nullptr, nullptr); }
@@ -5135,7 +5139,7 @@ IOReturn nmxSurfaceV2(IntelXeSurfV2 *p, bool acquire)
         return kIOReturnSuccess;
     }
     NVAccel *a = NVAccel::gAccel;
-    const bool hdrReady = nmxHdrReady(a ? a->fFB : nullptr);
+    const bool hdrReady = NmxPacing::needsHdrProp(p->format) && nmxHdrReady(a ? a->fFB : nullptr);
     Reason why = requestFormat(*p, gNmxUMA && gNmxXeSurface && a, gNmxPacked10, hdrReady);
     if (why == Format) nmxRejectFormat(p->format);
     if (why != Ok) nmxObserveFormat(p->format, false, false, 100 + why);
@@ -5843,19 +5847,21 @@ static bool nmxHomeAfterCopy(IOService *fb, unsigned head)
     return nmxFbScanout(fb, &r) == kIOReturnSuccess;
 }
 // gSurfPendLock held. Only the present waiter supplies a non-null context.
-static void nmxCaptureMark(void *ctx, unsigned id) {
+// Returns the matched producer settle timestamp (mach absolute ticks), or 0 if unmatched.
+static uint64_t nmxCaptureMark(void *ctx, unsigned id) {
     using namespace NmxTrace;
     auto *e = static_cast<NMXIopAsync *>(ctx);
-    if (!e->deadline) return;
+    if (!e->deadline) return 0ull;
     auto *v = e->trace.v;
     const auto &m = gUmaMarks[id % 256];
     uint64_t enter = 0;
     nanoseconds_to_absolutetime(v[Enter], &enter);
-    if (!v[Pending] || !m.matches(id, enter)) return;
+    if (!v[Pending] || !m.matches(id, enter)) return 0ull;
     v[ProducerSeq] = m.seq;
     v[Marked] = ns(m.begin);
     v[Settled] = ns(m.end);
     v[ProducerTid] = m.tid;
+    return m.end;
 }
 // gNmxAsLock held: the queued frame (if any) becomes the worker's, else the worker is free and a waiting present wakes.
 static void traceFinishLocked(NMXIopAsync *e) {
@@ -6156,7 +6162,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
                 const unsigned sfmt = s->getPixelFormat();
                 // Only full-range l10r and opt-in FP16 RGhA flip with negotiated op 2 FourCC; w30r is excluded.
                 const bool flipHighDepth = !e->head &&
-                    ((gNmxPacked10 && sfmt == NmxV3::kFmtL10r) || (nmxHdrReady(e->fb) && NmxV3::rgha(sfmt)));
+                    ((gNmxPacked10 && sfmt == NmxV3::kFmtL10r) || (NmxPacing::needsHdrProp(sfmt) && nmxHdrReady(e->fb)));
                 if (flipHighDepth) {
                     if (nmxFbScanoutVersion(e->fb) < 2 || s->getBytesPerRow() != (b.isTile4 ? b.linearPitch : b.pitch)) {
                         nmxRejectFormat(sfmt);
@@ -6182,10 +6188,11 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     }
     if (early) deadlineCount(diag->aborted); // refused or invalidated flip, even if the copy succeeds
     // The firmware home surface is always BGRA. Preserve the last good frame on a packed10 / FP16 flip failure.
-    if ((gNmxPacked10 && NmxV3::packed10(s->getPixelFormat())) || (nmxHdrReady(e->fb) && NmxV3::rgha(s->getPixelFormat()))) {
-        nmxRejectFormat(s->getPixelFormat());
+    const unsigned pfmt = s->getPixelFormat();
+    if ((gNmxPacked10 && NmxV3::packed10(pfmt)) || (NmxPacing::needsHdrProp(pfmt) && nmxHdrReady(e->fb))) {
+        nmxRejectFormat(pfmt);
         if (e->packedSeq) gPacked.update(e->packedSeq, PackedTrace::Reject, 0, 4);
-        nmxObserveFormat(s->getPixelFormat(), false, false, 4); // no packed/FP16 copy fallback
+        nmxObserveFormat(pfmt, false, false, 4); // no packed/FP16 copy fallback
         return false;
     }
     nmxCopyLock(true);
@@ -6273,7 +6280,7 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     // A packed10 / FP16 frame has no BGRA copy fallback. Check a usable binding before
     // acknowledging the transaction and revalidate it after the producer wait.
     const unsigned fmt = s->getPixelFormat();
-    if ((gNmxPacked10 && NmxV3::packed10(fmt)) || (nmxHdrReady(fb) && NmxV3::rgha(fmt))) {
+    if ((gNmxPacked10 && NmxV3::packed10(fmt)) || (NmxPacing::needsHdrProp(fmt) && nmxHdrReady(fb))) {
         NMXScanBind binding;
         if (head || !gNmxFlip || nmxHeadSkips(head, kNmxCapFlip) || nmxFbScanoutVersion(fb) < 2 ||
             !nmxScanLookup(s->getSurfaceID(), &binding) || binding.readback || binding.w != s->getWidth() ||
