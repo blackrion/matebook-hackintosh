@@ -82,12 +82,23 @@ static bool nvramRead(const char *key, char *out, size_t len)
 	opt->release();
 	return ok;
 }
+static bool bootArg(const char *name) { char d[8]; return intelxeBootArg("IntelXeFB", name, d, sizeof d); }
+// Boot/shutdown diagnostic NVRAM writes (intelxe-guard, intelxefb-shutdown) are off by default so normal boot/shutdown
+// never writes diagnostic keys to SPI flash. Opt in with -intelxefb_nvram_diag or intelxefb_nvram_diag=1.
+static bool gNvramDiag = false;
+static bool nvramDiagQuery()
+{
+	int v = 0;
+	const bool hasVal = intelxeBootArg("IntelXeFB", "intelxefb_nvram_diag", &v, sizeof v);
+	return xefbmode::nvramDiagEnabled(bootArg("-intelxefb_nvram_diag"), hasVal, v);
+}
 static bool nvramRead(const char *key, char *out, size_t len);
 // val nullptr: clear (written as "ok", see below). The IONVRAM-DELETE-PROPERTY request did not delete (boot1, 03:40: "intelxe-guard cleared" logged,
 // `nvram intelxe-guard` still fb1), so a delete is removeProperty() checked by a read-back, and "ok" written if the key
 // survives it; every reader treats "ok" as absent.
 static void nvramWrite(const char *key, const char *val)
 {
+	if (!gNvramDiag) return;
 	IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
 	if (!opt) return;
 	if (val) {
@@ -103,7 +114,6 @@ static void nvramWrite(const char *key, const char *val)
 	// is also written from userspace by install.sh's LaunchDaemon, which survives a power cut.
 	opt->release();
 }
-static bool bootArg(const char *name) { char d[8]; return intelxeBootArg("IntelXeFB", name, d, sizeof d); }
 extern "C" kern_return_t IntelXeFB_stop(kmod_info_t *, void *) { return KERN_SUCCESS; }
 
 namespace {
@@ -1137,7 +1147,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	// Preserve the original firmware CSC independently of the sleep snapshot.
 	bool fCtmAllowed = false;
 	xectm::ExtendedRequest fCtm = {};
-	unsigned fCtmLoads = 0, fCtmFailures = 0;
+	unsigned fCtmLoads = 0, fCtmFailures = 0, fCtmIdentity = 0;
 	bool fCtmV2On = false;
 	unsigned fCtmV2Loads = 0;
 	// Opt-in Display 14.00 HDR/EDR/Degamma/RGhA state (intelxefb_hdr=1, MTL UMA internal panel Pipe A only).
@@ -2253,7 +2263,7 @@ public:
 		    "rx_valid=%03x rate=%02x max_lanes=%u d005=%02x d007=%02x d070=%02x d071=%02x d060=%02x d090=%02x d340=%02x d344=%02x "
 		    "displayid_raw=%04x/%04x/%04x full_mnit=%u peak10_mnit=%u min_mnit=%u colors=%04x eotf=%02x types=%02x cta_raw=%02x/%02x/%02x cta_max=%u cta_avg=%u cta_min_mnit=%u "
 		    "range=%u-%u vmin=%u vmax=%u guard=%u reason=%s allowed=%u on=%u failures=%u rollback_fail=%u ten=%u plane10=%u "
-		    "ctm_allowed=%u ctm_active=%u ctm_loads=%u ctm_fail=%u ctm_regs=%08x/%08x/%08x/%08x/%08x/%08x "
+		    "ctm_allowed=%u ctm_active=%u ctm_loads=%u ctm_id=%u ctm_fail=%u ctm_regs=%08x/%08x/%08x/%08x/%08x/%08x "
 		    "suspended=%u pending=%u wake_reason=%u before_us=%u after_us=%u before_color_csc_gamma_lut=%08x/%08x/%08x/%u wake_color_csc_gamma=%08x/%08x/%08x lut=%u target=%u readback=%u valid=%u retries=%u aux_failures=%u",
 		    fInternalPanel, p, live, ddi, live ? bpc[(ddi >> 20) & 7] : 0, live ? ((ddi >> 1) & 7) + 1 : 0, (ddi >> 16) & 1, (ddi >> 17) & 1,
 		    live ? rd(0x60410 + offset) : 0, misc, (misc >> 4) & 1, live ? rd(PLANE_CTL(p)) : 0, live ? rd(PLANE_COLOR_CTL(p)) : 0,
@@ -2264,7 +2274,7 @@ public:
 		    m.full, m.peak, m.minimum, intelxebl::milliNits(m.full), intelxebl::milliNits(m.peak), intelxebl::milliNits(m.minimum), m.colors, m.eotf, m.types,
 		    m.maxCode, m.avgCode, m.minCode, intelxebl::ctaNits(m.maxCode), intelxebl::ctaNits(m.avgCode), m.ctaMinMilli(),
 		    fProbedLo, fProbedHi, fNativeRange.min, fNativeRange.max, fNativeRange.guard, fVrrReason, fVrrAllowed, fVrrOn, fVrrFailures, fVrrRollbackFailures, fTen, fPlaneTen,
-		    fCtmAllowed, fCtm.active, fCtmLoads, fCtmFailures, fCtm.coeff[0], fCtm.coeff[1], fCtm.coeff[2], fCtm.coeff[3], fCtm.coeff[4], fCtm.coeff[5],
+		    fCtmAllowed, fCtm.active, fCtmLoads, fCtmIdentity, fCtmFailures, fCtm.coeff[0], fCtm.coeff[1], fCtm.coeff[2], fCtm.coeff[3], fCtm.coeff[4], fCtm.coeff[5],
 		    fSysSuspended, fRestorePending, fWakeReason, fBeforeUs, __atomic_load_n(&fAfterUs, __ATOMIC_RELAXED), fBeforeColor, fBeforeCsc, fBeforeGamma, fBeforeLut,
 		    fWakeColorCtl, fWakeCscMode, fWakeGammaMode, fGammaOn, fPanelGoal, gBacklight.readback.get(), gBacklight.valid.get(), fPanelRetries, fPanelFailures);
 		const size_t used = strlen(buf);
@@ -2606,7 +2616,7 @@ public:
 	bool isConsoleDevice() override { return true; }
 	void systemWillShutdown(IOOptionBits spec) override {
 		guardCheck(true);
-		nvramWrite("intelxefb-shutdown", "1 IntelXeFB systemWillShutdown");   // the kernel agent's shutdown breadcrumbs (intelxe-shutdown)
+		if (gNvramDiag) nvramWrite("intelxefb-shutdown", "1 IntelXeFB systemWillShutdown");   // opt-in diagnostic breadcrumb (-intelxefb_nvram_diag)
 		IOFramebuffer::systemWillShutdown(spec);
 	}
 	bool fCrumbRead = false;
@@ -2633,6 +2643,20 @@ public:
 		for (int i = 0; i < fNumProg; i++) modes[n++] = fProg[i].id;
 		return kIOReturnSuccess;
 	}
+	IOOptionBits modeFlags(IODisplayModeID mode) const {
+		uint32_t w, h, vt, ext; uint64_t pclk;
+		if (!modeLookup(mode, &w, &h, &vt, &pclk, &ext)) return 0;
+		// the default is the firmware's own timing (mode 1 unless an EDID rate above it sorted first)
+		const bool fw = !ext && mode >= 1 && mode <= fNumModes && fModes[mode - 1].why == intelxeedid::kWhyFirmware &&
+		                fModes[mode - 1].w == fWidth && fModes[mode - 1].h == fHeight;
+		// an EDID size of another aspect (1280x1024 on 16:9) fills the panel: say so, as Apple's drivers do
+		const bool stretched = mode >= 1 && mode <= fNumModes && fModes[mode - 1].stretched;
+		const Prog *pm = progFind(mode);
+		const bool progScaled = pm &&
+		    ((pm->t.horizontalScaled && pm->t.horizontalScaled != pm->t.horizontalActive) ||
+		     (pm->t.verticalScaled && pm->t.verticalScaled != pm->t.verticalActive));
+		return xefbmode::displayModeFlags(true, fw, stretched, progScaled || gpuScaledMode(mode));
+	}
 	IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
 		uint32_t w, h, vt, ext; uint64_t pclk;
 		if (!info || !modeLookup(mode, &w, &h, &vt, &pclk, &ext)) return kIOReturnBadArgument;
@@ -2645,15 +2669,7 @@ public:
 			info->imageHeight = hMm;
 		}
 		info->refreshRate = (pclk == fPclk && vt == fVT) ? fRefresh16 : (uint32_t)((pclk << 16) / ((uint64_t)fHT * vt));
-		// the default is the firmware's own timing (mode 1 unless an EDID rate above it sorted first)
-		const bool fw = !ext && mode >= 1 && mode <= fNumModes && fModes[mode - 1].why == intelxeedid::kWhyFirmware &&
-		                fModes[mode - 1].w == fWidth && fModes[mode - 1].h == fHeight;
-		info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (fw ? kDisplayModeDefaultFlag : 0);
-		// an EDID size of another aspect (1280x1024 on 16:9) fills the panel: say so, as Apple's drivers do
-		if (mode >= 1 && mode <= fNumModes && fModes[mode - 1].stretched) info->flags |= kDisplayModeStretchedFlag;
-		if (const Prog *pm = progFind(mode))
-			if (pm->t.horizontalScaled && pm->t.horizontalScaled != pm->t.horizontalActive) info->flags |= kDisplayModeAcceleratorBackedFlag;
-		if (gpuScaledMode(mode)) info->flags |= kDisplayModeAcceleratorBackedFlag;   // issue #10: WindowServer scales it
+		info->flags = modeFlags(mode);
 		return kIOReturnSuccess;
 	}
 	// a driver mode WindowServer scales on the GPU (intelxefb_gpuscale=1, IntelXeFBScale.h): the plane runs the panel's size
@@ -3275,6 +3291,8 @@ public:
 						stageCtm(); // TGL+ noarm, then arm at the next vblank
 						wr(PIPE_CSC_MODE(0), xectm::mode(fCscModeSaved, fCtm));
 						++fCtmLoads;
+					} else {
+						++fCtmIdentity;
 					}
 				}
 			}
@@ -3304,6 +3322,8 @@ public:
 					wr(PIPE_CSC_MODE(0), xectm::mode(fCscModeSaved, fCtm));
 					++fCtmLoads;
 					++fCtmV2Loads;
+				} else {
+					++fCtmIdentity;
 				}
 			}
 			if (rc != kIOReturnSuccess) ++fCtmFailures;
@@ -3472,7 +3492,7 @@ public:
 	void pipeBBlank(bool off);         // the second framebuffer's display sleep: plane 1 of the second pipe off/on
 	uint32_t pipeBFrame() const { return fPipeB >= 0 && fRegs ? rd(FRMCOUNT(fPipeB)) : 0; }
 	IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
-		if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+		if (flags) *flags = modeFlags(mode);
 		return kIOReturnSuccess;
 	}
 };
@@ -5645,10 +5665,10 @@ void IntelXeFramebuffer::publishScalerInfo()
 	if (!fUma && !gHidpi) { removeProperty(kIOFBScalerInfoKey); return; }   // opt-in: intelxefb-hidpi=1
 	if (!fScaling || fHomeOwned < 0 || !fCdclkKhz) { removeProperty(kIOFBScalerInfoKey); FBLOG("scaler: no HiDPI modes (scaling %d, home %d, cdclk %u)", (int)fScaling, fHomeOwned, fCdclkKhz); return; }
 	IODisplayScalerInformation si; bzero(&si, sizeof si);
-	si.scalerFeatures = kIOScaleCanDownSamplePixels;
+	si.scalerFeatures = xefbmode::scalerFeatures(fUma);
 	si.maxHorizontalPixels = kScalerMaxW; si.maxVerticalPixels = kScalerMaxH;
 	if (OSData *d = OSData::withBytes(&si, sizeof si)) { setProperty(kIOFBScalerInfoKey, d); d->release(); fScalerPublished = true; }
-	FBLOG("scaler: IOFBScalerInfo published (downscale, up to %ux%u)", kScalerMaxW, kScalerMaxH);
+	FBLOG("scaler: IOFBScalerInfo published (%s, up to %ux%u)", fUma ? "up+downscale" : "downscale", kScalerMaxW, kScalerMaxH);
 }
 
 // The HiDPI home surface: a zeroed display buffer from IntelXe.kext inside the BAR2 window, mapped write-combined and at
@@ -5724,8 +5744,8 @@ IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCou
 			info.imageHeight = hMm;
 		}
 		info.maxDepthIndex = tenAvailable() ? 1 : 0;
-		if (scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive))
-			info.flags |= kDisplayModeAcceleratorBackedFlag;
+		const bool diffScaled = scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive);
+		info.flags |= xefbmode::displayModeFlags(true, false, false, diffScaled);
 		info.refreshRate = (uint32_t)((t->pixelClock << 16) / ((uint64_t)(t->horizontalActive + t->horizontalBlanking) * vt));
 	}
 	static uint32_t okLogged;
@@ -6365,8 +6385,8 @@ void IntelXeFramebuffer::guardBegin()
 	fAccelSafe = dec.safe;
 	if (dec.writeAccelOff) {
 		snprintf(off, sizeof off, "%u accelerated boots in a row ended inside their first minute", fGuardAccelFails);
-		nvramWrite(kAccelOffKey, off);
-		FBLOG("guard: %s: acceleration OFF until `sudo nvram %s=ok`", off, kAccelOffKey);
+		if (gNvramDiag) nvramWrite(kAccelOffKey, off);
+		FBLOG("guard: %s: acceleration OFF until `sudo nvram %s=ok`%s", off, kAccelOffKey, gNvramDiag ? "" : " (nvram-diag off)");
 	} else if (dec.accelFails >= kGuardAccelSafe) {
 		FBLOG("guard: %u accelerated boots in a row ended inside their first minute: this boot arms with the safe settings "
 		      "(held from %u)", fGuardAccelFails, kGuardAccelHold);
@@ -6382,17 +6402,17 @@ void IntelXeFramebuffer::guardBegin()
 	if (held) { setProperty("IntelXeFBAccelHeld", held); FBLOG("guard: acceleration held: %s", held); }
 	char v[16];
 	snprintf(v, sizeof v, "fb%u", fails + 1);
-	nvramWrite(kGuardKey, v);
+	if (gNvramDiag) nvramWrite(kGuardKey, v);
 	fGuardLock = IOLockAlloc();
 	fGuardStage = 1;
 	fGuardT0 = mach_absolute_time();
-	setProperty("IntelXeFBGuard", v);
+	setProperty("IntelXeFBGuard", gNvramDiag ? v : "disabled (nvram-diag off)");
 	fGuardCall = thread_call_allocate(guardFire, this);
 	if (fGuardCall) thread_call_enter_delayed(fGuardCall, fGuardT0 + absNs(60000000000ull));
 }
 
 // the start failed after guardBegin for a reason that is not a crash (no monitor, a BAR that will not map): nothing to hold
-static void guardAbandon() { nvramWrite(kGuardKey, nullptr); }
+static void guardAbandon() { if (gNvramDiag) nvramWrite(kGuardKey, nullptr); }
 
 IOReturn IntelXeFramebuffer::guardAccel()
 {
@@ -6403,10 +6423,11 @@ IOReturn IntelXeFramebuffer::guardAccel()
 	fScanoutsAtAccel = fScanouts;
 	char v[16];
 	snprintf(v, sizeof v, "accel%u", fGuardAccelFails + 1);
-	nvramWrite(kGuardKey, v);
-	setProperty("IntelXeFBGuard", v);
+	if (gNvramDiag) nvramWrite(kGuardKey, v);
+	setProperty("IntelXeFBGuard", gNvramDiag ? v : "armed (nvram-diag off)");
 	if (fGuardLock) IOLockUnlock(fGuardLock);
-	FBLOG("guard: acceleration armed: intelxe-guard=accel%u until the accelerated desktop has run for a minute", fGuardAccelFails + 1);
+	if (gNvramDiag)
+		FBLOG("guard: acceleration armed: intelxe-guard=accel%u until the accelerated desktop has run for a minute", fGuardAccelFails + 1);
 	if (fGuardCall) thread_call_enter_delayed(fGuardCall, fAccelT0 + absNs(60000000000ull));
 	return kIOReturnSuccess;
 }
@@ -6424,12 +6445,16 @@ void IntelXeFramebuffer::guardCheck(bool shutdown)
 {
 	if (!shutdown && !fCrumbRead) {   // the last shutdown's breadcrumb: read and cleared here, never in start()
 		fCrumbRead = true;
-		char c[64];
-		if (nvramRead("intelxefb-shutdown", c, sizeof c) && strcmp(c, "ok")) {
-			setProperty("IntelXeFBLastShutdown", c);
-			FBLOG("last shutdown reached: %s", c);
-			nvramWrite("intelxefb-shutdown", nullptr);
-		} else setProperty("IntelXeFBLastShutdown", "no breadcrumb (no clean shutdown reached IntelXeFB, or the first boot with it)");
+		if (!gNvramDiag) {
+			setProperty("IntelXeFBLastShutdown", "disabled (set -intelxefb_nvram_diag to enable)");
+		} else {
+			char c[64];
+			if (nvramRead("intelxefb-shutdown", c, sizeof c) && strcmp(c, "ok")) {
+				setProperty("IntelXeFBLastShutdown", c);
+				FBLOG("last shutdown reached: %s", c);
+				nvramWrite("intelxefb-shutdown", nullptr);
+			} else setProperty("IntelXeFBLastShutdown", "no breadcrumb (no clean shutdown reached IntelXeFB, or the first boot with it)");
+		}
 	}
 	if (!fGuardLock) return;
 	IOLockLock(fGuardLock);
@@ -6453,11 +6478,16 @@ void IntelXeFramebuffer::guardCheck(bool shutdown)
 	if (ok) {
 		const int st = fGuardStage;
 		fGuardStage = 0;
-		nvramWrite(kGuardKey, nullptr);
-		setProperty("IntelXeFBGuard", shutdown ? "cleared at a clean shutdown" : "cleared: healthy");
+		if (gNvramDiag) {
+			nvramWrite(kGuardKey, nullptr);
+			setProperty("IntelXeFBGuard", shutdown ? "cleared at a clean shutdown" : "cleared: healthy");
+		} else {
+			setProperty("IntelXeFBGuard", shutdown ? "healthy at shutdown (nvram-diag off)" : "healthy (nvram-diag off)");
+		}
 		IOLockUnlock(fGuardLock);
-		FBLOG("guard: %s desktop healthy%s: intelxe-guard cleared (WindowServer connections %u%s, %u accelerated frame calls)",
-		      st == 2 ? "accelerated" : "framebuffer", shutdown ? " (clean shutdown)" : "", fWsOpens, fWsActive ? ", active" : "",
+		FBLOG("guard: %s desktop healthy%s: %s (WindowServer connections %u%s, %u accelerated frame calls)",
+		      st == 2 ? "accelerated" : "framebuffer", shutdown ? " (clean shutdown)" : "",
+		      gNvramDiag ? "intelxe-guard cleared" : "nvram-diag off", fWsOpens, fWsActive ? ", active" : "",
 		      st == 2 ? accelFrames : 0);
 		return;
 	}
@@ -6576,6 +6606,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fPCI = OSDynamicCast(IOPCIDevice, provider);
 	if (!fPCI) return false;
 	char dummy[8];
+	gNvramDiag = nvramDiagQuery();
 	fUma = fPCI->configRead16(2) == 0x7d55;
 	if (fUma) {
 		if (!bootArg("-intelxe_allow_mtl") || !bootArg("-intelxefb_allow_mtl") || bootArg("-intelxe_nofb") || bootArg("-intelxefb_off") || bootArg("-x")) return false;
@@ -6916,7 +6947,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
 	if (fGuardStage) guardAbandon();   // unloaded on purpose: not a failed boot
 	fGuardStage = 0;
-	nvramWrite("intelxefb-shutdown", "2 IntelXeFB stop");
+	if (gNvramDiag) nvramWrite("intelxefb-shutdown", "2 IntelXeFB stop");
 	if (fIntelXe) (void)powerRegister(false);
 	if (fResumeCall) { thread_call_cancel(fResumeCall); while (!thread_call_free(fResumeCall)) { thread_call_cancel(fResumeCall); IOSleep(5); } fResumeCall = nullptr; }
 	if (fPmGuardCall) { thread_call_cancel(fPmGuardCall); while (!thread_call_free(fPmGuardCall)) { thread_call_cancel(fPmGuardCall); IOSleep(5); } fPmGuardCall = nullptr; }

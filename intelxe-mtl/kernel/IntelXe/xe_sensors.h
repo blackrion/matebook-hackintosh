@@ -13,6 +13,8 @@
 
 struct XeSensorsSample {
 	intelxe_sensors s {};
+	uint8_t gtCstate {0};       // MTL_MIRROR_TARGET_WP1 bits 12:9 (0 = C0, 6 = RC6, 15 = deeper/reset), no forcewake
+	bool gtRc6 {false};         // act_mhz == 0 while hardware C-state/core-status reports RC6 (not a 0 MHz fault)
 	bool energyKnown {false};   // the platform reads energy from PMT telemetry (BMG): the text has the energy fields
 	int pmtErr {0};             // the telemetry read's errno (energy unavailable), with the GUID it used
 	uint32_t guid {0};
@@ -31,10 +33,12 @@ static inline void xeSensorsBegin(XeSensorsSample &x, uint32_t state, uint64_t n
 	x.s.timestamp_ns = nowNs;
 }
 
-// MTL_MIRROR_TARGET_WP1 (CAGF in 8:0), the request register (23+8:23), MTL_RP_STATE_CAP (RP0 8:0, RPn 24:16), the BMG
-// package and VRAM temperature registers (degrees in 7:0). A device that reads all ones in WP1 and the cap does not
-// answer: nothing is valid.
-static inline void xeSensorsSetRegs(XeSensorsSample &x, uint32_t wp1, uint32_t req, uint32_t cap, uint32_t pkg, uint32_t vram, bool hasTemp = true) {
+// MTL_MIRROR_TARGET_WP1 (CAGF in 8:0, C-state in 12:9: 0 = C0, 6 = RC6, 15 = deeper/reset), the request register
+// (23+8:23), MTL_RP_STATE_CAP (RP0 8:0, RPn 24:16), the BMG package and VRAM temperature registers (degrees in 7:0),
+// and optional GT_CORE_STATUS (0x138060, bits 2:0 == 3 for GT_C6, readable without forcewake). A device that reads all
+// ones in WP1 and the cap does not answer: nothing is valid.
+static inline void xeSensorsSetRegs(XeSensorsSample &x, uint32_t wp1, uint32_t req, uint32_t cap, uint32_t pkg, uint32_t vram,
+                                    bool hasTemp = true, uint32_t coreStatus = 0) {
 	if (wp1 == 0xffffffffu && cap == 0xffffffffu) {
 		x.s.state = INTELXE_SENSORS_NO_ANSWER;
 		return;
@@ -43,6 +47,8 @@ static inline void xeSensorsSetRegs(XeSensorsSample &x, uint32_t wp1, uint32_t r
 	x.s.req_mhz = xeSensorsMhz(req >> 23 & 0x1ff);
 	x.s.rp0_mhz = xeSensorsMhz(cap & 0x1ff);
 	x.s.rpn_mhz = xeSensorsMhz(cap >> 16 & 0x1ff);
+	x.gtCstate = (uint8_t)((wp1 >> 9) & 0xf);
+	x.gtRc6 = x.s.act_mhz == 0 && (x.gtCstate == 6 || x.gtCstate == 15 || (coreStatus & 7u) == 3u);
 	x.s.valid |= INTELXE_SENSORS_FREQ;
 	if (!hasTemp) return;
 	x.s.pkg_temp_c = (int32_t)(pkg & 0xff);
@@ -109,8 +115,8 @@ static inline int xeSensorsText(char *buf, size_t len, const XeSensorsSample &x)
 	size_t n;
 	if (!(s.valid & INTELXE_SENSORS_TEMP)) {
 		const bool complete = !x.energyKnown && !x.limitsKnown;
-		n = (size_t)snprintf(buf, len, "act %u MHz, req %u MHz, RP0 %u MHz, RPn %u MHz, package n/a, VRAM n/a%s",
-			s.act_mhz, s.req_mhz, s.rp0_mhz, s.rpn_mhz, complete ? "\n" : "");
+		n = (size_t)snprintf(buf, len, "act %u MHz, req %u MHz, RP0 %u MHz, RPn %u MHz, package n/a, VRAM n/a%s%s",
+			s.act_mhz, s.req_mhz, s.rp0_mhz, s.rpn_mhz, x.gtRc6 ? ", GT RC6" : "", complete ? "\n" : "");
 		if (complete) return (int)n;
 	} else {
 		n = (size_t)snprintf(buf, len, "act %u MHz, req %u MHz, RP0 %u MHz, RPn %u MHz, package %u C, VRAM %u C",

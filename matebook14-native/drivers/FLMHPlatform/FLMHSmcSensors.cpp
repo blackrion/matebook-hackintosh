@@ -27,6 +27,7 @@ using namespace telemetry;
 static Cache gCache {};
 static Refresh gRefresh {};
 static Followup gFollowup {};
+static WakeGrace gWakeGrace {};
 static uint32_t gGtRaw;
 static int gTjmax;
 static uint64_t gLastFanNs;
@@ -57,7 +58,7 @@ static uint32_t readMsr(uint32_t msr, bool *ok = nullptr) {
 }
 
 static bool mapMchbar() {
-    if (gMchMap) return true;
+    if (__atomic_load_n(&gMchMap, __ATOMIC_ACQUIRE)) return true;
     OSDictionary *matching = IOService::serviceMatching("IOPCIDevice");
     if (!matching) return false;
     OSIterator *it = IOService::getMatchingServices(matching);
@@ -79,20 +80,55 @@ static bool mapMchbar() {
     if (!(mb & 1ULL) || !(mb & ~0x7fffULL)) return false;
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress((mb & ~0x7fffULL) + 0x5000, 0x1000, kIODirectionIn);
     if (!desc) return false;
-    gMchMap = desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+    IOMemoryMap *map = desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
     desc->release();
-    if (!gMchMap) return false;
+    if (!map) return false;
+    __atomic_store_n(&gMchMap, map, __ATOMIC_RELEASE);
     __atomic_store_n(&gMchbar, mb, __ATOMIC_RELEASE);
     return true;
 }
 
 static uint32_t readGtRaw() {
-    if (!gMchMap && !mapMchbar()) return 0;
-    volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(gMchMap->getVirtualAddress());
+    IOMemoryMap *map = __atomic_load_n(&gMchMap, __ATOMIC_ACQUIRE);
+    if (!map && !mapMchbar()) return 0;
+    map = __atomic_load_n(&gMchMap, __ATOMIC_ACQUIRE);
+    if (!map) return 0;
+    volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
     return p[kGtThermOffset / 4];
 }
 
-static void armPoll() {
+// Non-blocking, lockless live hardware reads safe under VirtualSMC's IOSimpleLock.
+// Never map MCHBAR, never allocate, never touch ACPI/WMI, and never mutate gCache.
+static bool samplePkgTempFast(uint32_t *out) {
+    bool okTarget = false, okTherm = false;
+    const uint64_t target = (uint64_t)readMsr(kTempTarget, &okTarget);
+    const uint64_t therm = (uint64_t)readMsr(kPkgTherm, &okTherm);
+    if (!okTarget || !okTherm) return false;
+    int pkgValid = 0, tj = 0;
+    const int temp = flmh_smc_cpu_temp(therm, target, &pkgValid, &tj);
+    if (!pkgValid || temp < 0) return false;
+    *out = uint32_t(temp);
+    return true;
+}
+
+static bool sampleGtTempFast(uint32_t *out) {
+    IOMemoryMap *map = __atomic_load_n(&gMchMap, __ATOMIC_ACQUIRE);
+    const int tj = __atomic_load_n(&gTjmax, __ATOMIC_ACQUIRE);
+    if (!map || tj <= 0) return false;
+    volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    const uint32_t raw = p[kGtThermOffset / 4];
+    int gtValid = 0;
+    const int temp = flmh_smc_gt_temp(raw, tj, &gtValid);
+    if (!gtValid || temp < 0) return false;
+    *out = uint32_t(temp);
+    return true;
+}
+
+static void armPoll(uint64_t now) {
+    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping) return;
+    // Record wake timestamp before Idle->Armed CAS so concurrent readers in the same
+    // SMC sweep observe the bounded grace window without racing on wakeNs.
+    gWakeGrace.noteWakeIfUnset(now);
     // The thread call is permanent. A reader preempted after the CAS may
     // enqueue after PM drains. pollSensors checks Armed before any access,
     // so a late entry cannot sample during sleep/stop. Never spin in PM
@@ -125,7 +161,9 @@ static void publishKeyboard() {
     IOLockUnlock(gSnapshotLock);
 }
 static void kickKeyboard() {
+    if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping) return;
     // An armed call may already be delayed for the next RAPL sample.
+    gWakeGrace.noteWakeIfUnset(smcNowNs());
     uint32_t expected = kPollIdle;
     if (__atomic_compare_exchange_n(&gPollState, &expected, kPollArmed, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
         expected == kPollArmed)
@@ -293,12 +331,11 @@ static void pollSensorsOnce() {
         nanoseconds_to_absolutetime(gFollowup.deadlineNs, &deadline);
         thread_call_enter_delayed(call, deadline);
     } else {
+        gWakeGrace.reset();
         uint32_t expected = kPollArmed;
         if (__atomic_compare_exchange_n(&gPollState, &expected, kPollIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&gReadSeq, __ATOMIC_ACQUIRE) != seen) {
-            expected = kPollIdle;
-            if (__atomic_compare_exchange_n(&gPollState, &expected, kPollArmed, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                thread_call_enter(call);
+            armPoll(smcNowNs());
         }
     }
     // A concurrent immediate kick could have been superseded by the
@@ -348,9 +385,31 @@ public:
     SMC_RESULT readAccess() override {
         uint8_t out[16] = {};
         if (size > sizeof(out)) return SmcBadParameter;
-        const Sample sample = domain == Count ? Sample{} : gCache.read(domain, smcNowNs());
-        const bool invalid = domain != Count && !sample.valid();
-        const uint32_t value = sample.value;
+        const uint64_t now = smcNowNs();
+        uint32_t value = 0;
+        bool valid = true;
+        if (domain != Count) {
+            if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping)
+                return SmcDeviceAccessError;
+            const Sample sample = gCache.read(domain, now);
+            __atomic_fetch_add(&gReadSeq, 1, __ATOMIC_RELEASE);
+            armPoll(now);
+            if (sample.valid()) {
+                value = sample.value;
+            } else if (domain == PkgTemp) {
+                valid = samplePkgTempFast(&value);
+            } else if (domain == GtTemp) {
+                valid = sampleGtTempFast(&value);
+            } else if (gWakeGrace.allowStale(sample, now, true)) {
+                value = sample.value;
+            } else {
+                valid = false;
+            }
+        } else {
+            __atomic_fetch_add(&gReadSeq, 1, __ATOMIC_RELEASE);
+            armPoll(now);
+        }
+        if (!valid) return SmcDeviceAccessError;
         switch (format) {
             case Format::Temp: { uint16_t v = flmh_smc_be16(uint16_t(flmh_smc_sp78(int(value)))); memcpy(out, &v, 2); break; }
             case Format::Battery: { uint16_t v = flmh_smc_be16(flmh_smc_battery_sp78(value)); memcpy(out, &v, 2); break; }
@@ -362,11 +421,8 @@ public:
             case Format::Left: out[0] = 1; memcpy(out + 4, "Left Fan", 8); break;
             case Format::Right: out[0] = 1; memcpy(out + 4, "Right Fan", 9); break;
         }
-        // Invalid reads still wake the poller so the key can recover.
-        if (!invalid) memcpy(data, out, size);
-        __atomic_fetch_add(&gReadSeq, 1, __ATOMIC_RELEASE);
-        armPoll();
-        return invalid ? SmcDeviceAccessError : SmcSuccess;
+        memcpy(data, out, size);
+        return SmcSuccess;
     }
 };
 
@@ -405,7 +461,7 @@ public:
         if (__atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) >= kPollSleeping)
             return SmcDeviceAccessError;
         __atomic_fetch_add(&gReadSeq, 1, __ATOMIC_RELEASE);
-        armPoll();
+        armPoll(smcNowNs());
         if (!(word & kbd::Mailbox::Ready)) return SmcDeviceAccessError;
         kbd::encode(kbd::Mailbox::value(word), data);
         return SmcSuccess;
@@ -534,7 +590,7 @@ static int sysctlSmc SYSCTL_HANDLER_ARGS {
     }
     // Return the current snapshot immediately. Only the worker touches hardware.
     if (gRefresh.request(now, __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE) == kPollIdle, needed))
-        armPoll();
+        armPoll(now);
     if (length >= sizeof(b)) return EOVERFLOW;
     const int written = snprintf(b + length, sizeof(b) - length, " tb0t_submitted=%d age_ms=%llu",
         __atomic_load_n(&gBatterySubmitted, __ATOMIC_ACQUIRE), (unsigned long long)oldest);
@@ -564,7 +620,7 @@ bool FLMHSmcSensors::start(IOService *provider) {
     static IOPMPowerState states[2] = {{1,0,0,0,0,0,0,0,0,0}, {1,IOPMDeviceUsable,0,0,0,0,0,0,0,0}};
     __atomic_store_n(&gPollState, kPollIdle, __ATOMIC_RELEASE);
     registerPowerDriver(this, states, 2);
-    armPoll();
+    armPoll(smcNowNs());
     return true;
 }
 void FLMHSmcSensors::stop(IOService *provider) {
@@ -579,6 +635,7 @@ void FLMHSmcSensors::stop(IOService *provider) {
     gKbd.suspend();
     publishKeyboard();
     gCache.reset();
+    gWakeGrace.reset();
     // Keep submitted VirtualSMC objects, gPollCall, and gMchMap resident so
     // asynchronous VirtualSMC readAccess() calls can never touch freed memory.
     if (!gPluginBuilt && gVsmcNotifier) { gVsmcNotifier->remove(); gVsmcNotifier = nullptr; }
@@ -586,15 +643,19 @@ void FLMHSmcSensors::stop(IOService *provider) {
 }
 IOReturn FLMHSmcSensors::setPowerState(unsigned long state, IOService *) {
     if (state == 0) {
+        bool slept = false;
         uint32_t cur = __atomic_load_n(&gPollState, __ATOMIC_ACQUIRE);
         while (cur != kPollStopped && cur != kPollSleeping) {
-            if (__atomic_compare_exchange_n(&gPollState, &cur, kPollSleeping, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            if (__atomic_compare_exchange_n(&gPollState, &cur, kPollSleeping, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                slept = true;
                 break;
+            }
         }
         drainPollCall(__atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE));
         gKbd.suspend();
         publishKeyboard();
         gCache.reset();
+        gWakeGrace.reset();
         __atomic_store_n(&gGtRaw, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&gTjmax, 0, __ATOMIC_RELEASE);
         gRefresh.reset();
@@ -602,10 +663,13 @@ IOReturn FLMHSmcSensors::setPowerState(unsigned long state, IOService *) {
         gLastFanNs = 0;
         gLastActiveNs = 0;
         gPkg = gIa = gGt = {};
+        if (slept) flmhPlatformPowerState(false);
     } else if (state == 1) {
         uint32_t expected = kPollSleeping;
-        if (__atomic_compare_exchange_n(&gPollState, &expected, kPollIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            armPoll();
+        if (__atomic_compare_exchange_n(&gPollState, &expected, kPollIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            flmhPlatformPowerState(true);
+            armPoll(smcNowNs());
+        }
     }
     return IOPMAckImplied;
 }

@@ -11,4 +11,6 @@ public:
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
 };
 
+void flmhPlatformPowerState(bool awake);
+
 #endif

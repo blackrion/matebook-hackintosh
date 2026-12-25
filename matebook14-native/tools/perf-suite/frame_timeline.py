@@ -33,6 +33,10 @@ def valid(t):
     return type(t) in (float, int) and 0 <= t < 1e12 and math.isfinite(t)
 
 
+def finite_number(t):
+    return type(t) in (float, int) and math.isfinite(t)
+
+
 def key(r, i):
     if type(r) is not int or type(i) is not int or not 0 <= r < 6 or i < 0:
         raise ValueError("invalid round/index")
@@ -355,11 +359,59 @@ def join_driver(report, path, pid):
                             gpu_after_fence=sum("gpu_after_fence_us" in f for f in report["frames"]))
 
 
+def validate_report(data):
+    """Validate an already-analyzed schema-1 frame_timeline.json report."""
+    if data.get("schema") != 1:
+        raise ValueError(f"unsupported report schema: {data.get('schema')!r}")
+    if type(data.get("submitted")) is not int or data["submitted"] <= 0:
+        raise ValueError("invalid submitted count")
+    if not isinstance(data.get("issues"), list):
+        raise ValueError("expected issues array")
+    frames = data.get("frames")
+    if not isinstance(frames, list) or not frames:
+        raise ValueError("expected non-empty report frames array")
+    seen = set()
+    for frame in frames:
+        if not isinstance(frame, dict):
+            raise ValueError("invalid report frame")
+        k = key(frame.get("round"), frame.get("index"))
+        if k in seen:
+            raise ValueError(f"duplicate report frame {k}")
+        seen.add(k)
+        if not isinstance(frame.get("issues"), list):
+            raise ValueError("invalid frame issues")
+        stage_map = frame.get("stages_ms")
+        if not isinstance(stage_map, dict) or any(
+            not isinstance(name, str) or not finite_number(val)
+            for name, val in stage_map.items()
+        ):
+            raise ValueError("invalid frame stages_ms")
+        interval = frame.get("interval_ms")
+        if interval is not None and not valid(interval):
+            raise ValueError("invalid frame interval_ms")
+        missed = frame.get("missed", 0)
+        if type(missed) is not int or missed < 0:
+            raise ValueError("invalid frame missed count")
+    long_frames = data.get("long_frames")
+    if not isinstance(long_frames, list) or any(not isinstance(f, dict) for f in long_frames):
+        raise ValueError("expected long_frames array")
+    context = data.get("context")
+    if (not isinstance(context, dict) or type(context.get("frame_join")) is not bool
+            or not isinstance(context.get("kernel"), dict)
+            or not isinstance(context.get("xctrace"), dict)):
+        raise ValueError("invalid report context")
+    return data
+
+
 def analyze(path):
     path = Path(path)
     if path.is_dir():
-        path /= "frames.json"
+        frames_path = path / "frames.json"
+        timeline_path = path / "frame_timeline.json"
+        path = frames_path if frames_path.exists() or not timeline_path.exists() else timeline_path
     data = json.loads(path.read_text())
+    if isinstance(data, dict) and "schema" in data:
+        return validate_report(data)
     report = replay(data)
     driver = path.with_name("driver.bin")
     if driver.exists():

@@ -855,20 +855,14 @@ static void nvmtl_vkmsg_arm(void)
    /Library/GPUBundles/NVMTLDriver.low-latency (IntelXe Manager's switch) turns it on for every process but WindowServer
    and the system's own interface, which run whenever anything on screen moves; NVMTL_GUC_LOW_LATENCY=0/1 decides for
    one process, and a force_guc_low_latency a process was started with stands. */
+#include "nvmtl_mesa_env.h"
+
 static void nvmtl_guc_hint_env(void)
 {
-    static const char *const ui[] = { "WindowServer", "loginwindow", "Dock", "com.apple.dock.extra", "SystemUIServer",
-        "ControlCenter", "NotificationCenter", "WindowManager", "ScreenSaverEngine", "legacyScreenSaver" };
-    const char *me = getprogname(), *o = getenv("NVMTL_GUC_LOW_LATENCY"), *why; int on;
-    int system_ui = 0;
-    for (size_t i = 0; me && i < sizeof ui / sizeof *ui; i++) system_ui |= !strcmp(me, ui[i]);
-    if (o && *o) { on = *o != '0'; why = "NVMTL_GUC_LOW_LATENCY"; }
-    else if (system_ui) { on = 0; why = "the system's interface"; }
-    else if (access("/Library/GPUBundles/NVMTLDriver.low-latency", F_OK) == 0) { on = 1; why = "turned on (NVMTLDriver.low-latency)"; }
-    else if (getenv("force_guc_low_latency") && *getenv("force_guc_low_latency")) return;   // set by whoever started it
-    else { on = 0; why = "default"; }
-    setenv("force_guc_low_latency", on ? "true" : "false", 1);
-    nvlog("vk: GuC low-latency hint %s for %s (%s)", on ? "on" : "off", me ? me : "?", why);
+    const char *me = getprogname(), *why = NULL;
+    const int low_lat = access("/Library/GPUBundles/NVMTLDriver.low-latency", F_OK) == 0;
+    const int on = nvmtl_apply_guc_hint_env(me, low_lat, &why);
+    nvlog("vk: GuC low-latency hint %s for %s (%s)", on ? "on" : "off", me ? me : "?", why ? why : "?");
 }
 static int nvmtl_vk_initialize(void)
 {
@@ -877,6 +871,7 @@ static int nvmtl_vk_initialize(void)
     if (cur == -1) return -1;
     atomic_store_explicit(&g_state, 2, memory_order_release);
     nvmtl_guc_hint_env();
+    nvmtl_apply_mesa_log_env();
     if (!getenv("NVRM_FLUSH_TIMEOUT_MS")) {
         char budget[32]; snprintf(budget, sizeof budget, "%ld", nvmtl_gpu_wait_budget_ms());
         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);

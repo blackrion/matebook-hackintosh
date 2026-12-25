@@ -236,7 +236,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
     if args.target in ("memory", "all"):
         for key in ("memory", "gpu"):
             c_rc, exe = _cached_native_probe(TOOLS / probes.source_path(key), cache_dir)
-            rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode
+            cmd = [str(exe), "--quick", "--dram", "--json"] if key == "memory" else [str(exe), "--quick", "--json"]
+            rc |= c_rc or subprocess.run(cmd, cwd=str(NATIVE_REPO)).returncode
     if args.target in ("pixel", "all"):
         c_rc, exe = _cached_native_probe(TOOLS / probes.source_path("pixel"), cache_dir)
         rc |= c_rc or subprocess.run([str(exe), "--quick", "--json"], cwd=str(NATIVE_REPO)).returncode

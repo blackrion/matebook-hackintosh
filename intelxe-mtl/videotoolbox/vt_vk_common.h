@@ -121,6 +121,7 @@ static inline void *vt_vk_open_anv(const char *default_path, int allow_env_overr
 	}
 	if (!path || !*path) path = (default_path && *default_path) ? default_path : VT_VK_ANV_DEFAULT_PATH;
 
+	if (!getenv("MESA_LOG_LEVEL")) setenv("MESA_LOG_LEVEL", "error", 0);
 	void *h = NULL;
 	const char *loaded_path = path;
 	uint8_t want[16], have[16];

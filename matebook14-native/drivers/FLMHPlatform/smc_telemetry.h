@@ -79,6 +79,9 @@ struct Followup {
     }
 };
 
+static constexpr uint64_t kStaleMs = 10000ULL;
+static constexpr uint64_t kWakeGraceNs = 2000000000ULL;
+
 struct Refresh {
     uint64_t lastNs;
     bool request(uint64_t now, bool idle, bool needed) {
@@ -88,5 +91,24 @@ struct Refresh {
         return __atomic_compare_exchange_n(&lastNs, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     }
     void reset() { __atomic_store_n(&lastNs, 0, __ATOMIC_RELAXED); }
+};
+
+// Bounded grace window bridging the first SMC readAccess() sweep after >10s idle
+// while the just-woken worker refreshes slow/delta domains (fans, battery, RAPL).
+// Never hides Unpolled/Failed/Pending, never serves while sleeping, and expires if
+// the worker stalls past kWakeGraceNs without refreshing.
+struct WakeGrace {
+    uint64_t wakeNs;
+    void noteWakeIfUnset(uint64_t now) {
+        uint64_t zero = 0;
+        const uint64_t stamp = now ? now : 1ULL;
+        __atomic_compare_exchange_n(&wakeNs, &zero, stamp, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    void reset() { __atomic_store_n(&wakeNs, 0ULL, __ATOMIC_RELEASE); }
+    bool allowStale(const Sample &s, uint64_t now, bool awake) const {
+        if (!awake || s.state != Stale) return false;
+        const uint64_t w = __atomic_load_n(&wakeNs, __ATOMIC_ACQUIRE);
+        return w && now >= w && (now - w) <= kWakeGraceNs;
+    }
 };
 }

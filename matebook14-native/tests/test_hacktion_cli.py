@@ -1,6 +1,7 @@
 """Offline characterization of the extensionless workspace entry point."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import runpy
@@ -101,6 +102,36 @@ class HacktionCLI(unittest.TestCase):
             self.assertEqual(self.invoke("bench", "qos"), 1)
             self.assertEqual(run.call_args.args[0][-3:], ["tools/perf-suite/scheduler_qos_bench.py",
                                                          "--quick", "--json"])
+            run.reset_mock()
+            run.return_value.returncode = 0
+            with patch("hacktion_lib.probes._cached_native_probe",
+                       side_effect=lambda src, _cache: (0, Path(f"/tmp/fake-{src.stem}"))):
+                self.assertEqual(self.invoke("bench", "memory"), 0)
+            self.assertEqual(
+                [call.args[0] for call in run.call_args_list],
+                [
+                    ["/tmp/fake-cpu_mem_bw", "--quick", "--dram", "--json"],
+                    ["/tmp/fake-gpu_uma_bw", "--quick", "--json"],
+                ],
+            )
+
+    def test_cpu_mem_bw_l3_metadata_and_dram_flag(self):
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-memtest-", dir="/tmp") as tmp:
+            cache = Path(tmp)
+            src = NATIVE / "tools/perf-suite/cpu_mem_bw.c"
+            rc, exe = cli["_cached_native_probe"](src, cache)
+            self.assertEqual(rc, 0)
+            cp = subprocess.run([str(exe), "--mb=1", "--iters=1", "--reps=1", "--json"],
+                                capture_output=True, text=True, check=True)
+            doc = json.loads(cp.stdout)
+            for key in ("threads", "MiB_per_array", "read_GBs", "write_GBs", "copy_GBs", "triad_GBs",
+                        "l3_MiB", "exceeds_l3"):
+                self.assertIn(key, doc)
+            self.assertEqual(doc["MiB_per_array"], 1)
+            if doc["l3_MiB"] is not None:
+                self.assertIs(doc["exceeds_l3"], False)
+            bad = subprocess.run([str(exe), "--dram", "--mb=0", "--json"], capture_output=True, text=True)
+            self.assertEqual(bad.returncode, 2)
 
     def test_probe_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

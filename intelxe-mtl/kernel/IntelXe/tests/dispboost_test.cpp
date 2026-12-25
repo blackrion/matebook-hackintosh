@@ -561,7 +561,7 @@ static void mtlPolicy() {
 		const auto t = (11000 + i * 3000) * ms;
 		CHECK(xeDispAdaptJudge(a, t) == kXeDispJudgeEnded, "full failed epoch");
 		CHECK(a.holdUntilNs - t <= c.holdMaxNs, "bounded hold");
-		CHECK(i < 2 ? !a.holdFails : a.holdFails > 0, "strong consecutive evidence");
+		CHECK(a.holdFails == i + 1, "every ineffective epoch escalates backoff (%u)", a.holdFails);
 	}
 	CHECK(a.holdUntilNs == 28000 * ms, "steady video still backs off");
 	for (int mode = 0; mode < 4; ++mode) {
@@ -571,6 +571,157 @@ static void mtlPolicy() {
 		else if (mode == 2) xeDispAdaptOff(d, 30000 * ms);
 		else xeDispSwitchOff(d, 30000 * ms);
 		CHECK(!a.holdFails && !a.holdUntilNs && !a.failedEpochs, "idle/sleep/reset/off");
+	}
+
+	// MTL root-cause regressions:
+	// (a) 1-shot burstEscape must NOT rearm after 150 ms or 1.5 s gaps; only 5 s quiet or strong effective rearms it.
+	{
+		XeSlpcBoost b = {};
+		const XeSlpcBounds mtlB = {800, 2200, 800, 0};
+		b.sentMhz = 800; b.sentMaxMhz = 2200;
+		XeDispAdaptCfg mc = acfg();
+		mc.mtl = true; mc.misses = 2;
+		mc.steps[0] = 1500; mc.steps[1] = 1850; mc.steps[2] = 2200;
+		uint64_t now = 10 * ::s;
+		b.disp.a.holdUntilNs = now + 10 * ::s;
+		b.disp.a.holdFails = 1;
+		b.disp.a.lastMissNs = now - 50 * ms;
+		CHECK(amiss(b, now, mc) == kXeDispHeldOff && amiss(b, now + 30 * ms, mc) == kXeDispHeldOff, "first two held");
+		CHECK(amiss(b, now + 60 * ms, mc) == kXeDispGranted && b.disp.a.burstEscapes == 1 && b.disp.a.escaped,
+			"one-shot burst escape fires once");
+		// Force ineffective at top step -> 4 s hold-off; swap must also be cleared & suppressed during hold-off
+		b.disp.swap.activity(true, kXeDispGateOk, now + 70 * ms, 120, 45, 1000, 1850);
+		CHECK(xeBoostEffectiveMin(b, mtlB, now + 70 * ms) == 1850, "swap active before hold-off");
+		b.disp.a.step = mc.nSteps - 1; b.disp.a.mhz = mc.steps[b.disp.a.step];
+		b.disp.a.base = 20; b.disp.a.measured = true; b.disp.a.epochMisses = 15;
+		CHECK(amiss(b, now + 200 * ms, mc) == kXeDispIneffective, "MTL early ineffective stops before 1000 ms epoch");
+		CHECK(!b.disp.swap.untilNs && xeBoostEffectiveMin(b, mtlB, now + 200 * ms) == 800,
+			"non-measuring hold-off clears and suppresses swap lease");
+		// Even after a 250 ms gap (>150 ms) and a 1500 ms gap (>1 s old MTL quiet reset), no second escape!
+		now += 450 * ms;
+		CHECK(amiss(b, now, mc) == kXeDispHeldOff && amiss(b, now + 30 * ms, mc) == kXeDispHeldOff &&
+			amiss(b, now + 60 * ms, mc) == kXeDispHeldOff, "250 ms gap must not rearm burst escape");
+		now += 1500 * ms;
+		CHECK(amiss(b, now, mc) == kXeDispHeldOff && amiss(b, now + 30 * ms, mc) == kXeDispHeldOff &&
+			amiss(b, now + 60 * ms, mc) == kXeDispHeldOff, "1.5 s gap must not reset hold-off or rearm escape");
+		CHECK(b.disp.a.burstEscapes == 1 && !b.disp.a.quietResets && b.disp.a.holdFails == 2,
+			"still held off with 1 escape, 0 quiet resets (%llu/%llu/%u)",
+			(unsigned long long)b.disp.a.burstEscapes, (unsigned long long)b.disp.a.quietResets, b.disp.a.holdFails);
+		// Full 5 s quiet resets history and rearms escape
+		now += kXeDispQuietNs + 100 * ms;
+		CHECK(amiss(b, now, mc) == kXeDispStreak && b.disp.a.quietResets == 1 && !b.disp.a.holdFails && !b.disp.a.escaped,
+			"5 s quiet resets holdFails and rearms escape");
+	}
+	// (b) MTL 120 Hz workloads: real GPU heavy/light/noisy blur stays smooth; non-GPU sync stalls & HEVC10 back off!
+	{
+		const XeSlpcBounds mtlB = {800, 2200, 800, 0};
+		XeDispAdaptCfg mc = acfg();
+		mc.mtl = true; mc.misses = 2;
+		mc.steps[0] = 1500; mc.steps[1] = 1850; mc.steps[2] = 2200;
+		auto mtlBlur = [](uint32_t m) -> double { return m >= 1850 ? 0 : m >= 1500 ? 30 : 80; };
+		auto mtlHeavy = [](uint32_t m) -> double { return m >= 2200 ? 0.5 : m >= 1850 ? 25 : m >= 1500 ? 60 : 85; };
+		auto mtlLight = [](uint32_t m) -> double { return m >= 1500 ? 0 : 60; };
+		auto mtlNoisy = [](uint32_t m) -> double { return m >= 1850 ? 1.5 : m >= 1500 ? 30 : 80; };
+		auto runMtl = [&](RateFn rate, uint64_t secs, uint64_t seed, bool intermittent = false) {
+			XeSlpcBoost b = fresh(mtlB);
+			gRng = seed;
+			uint64_t timerAt = 0, misses = 0, missesAfter1s = 0, boostedMs = 0, stepMs[4] = {};
+			double phase = 0.5;
+			uint32_t hist[16];
+			for (uint32_t &h : hist) h = b.sentMhz;
+			for (uint64_t i = 0; i < secs * 1000; i++) {
+				const uint64_t now = 10 * ::s + i * ms;
+				if (timerAt && now >= timerAt) {
+					xeBoostExpire(b, now);
+					sync(b, mtlB, now);
+					timerAt = xeBoostNextNs(b, mtlB, now);
+				}
+				const uint32_t clk = hist[(i + 16 - 10) % 16];
+				bool active = !intermittent || ((i % 2000) < 600);   // 600 ms stall burst + 1400 ms lull (triggers old 150 ms & 1 s bugs)
+				bool hit = false;
+				if (active) {
+					if (seed) hit = rnd() < rate(clk) / 1000.0;
+					else { phase += rate(clk) / 1000.0; hit = phase >= 1.0; if (hit) phase -= 1.0; }
+				}
+				if (hit) {
+					misses++;
+					if (i >= 1000) missesAfter1s++;
+					xeBoostExpire(b, now);
+					xeDispAdaptMiss(b.disp, now, mc, kXeDispGateOk);
+					sync(b, mtlB, now);
+					timerAt = xeBoostNextNs(b, mtlB, now);
+				}
+				const uint32_t m = b.sentMhz;
+				hist[i % 16] = m;
+				const int k = m >= 2200 ? 3 : m >= 1850 ? 2 : m >= 1500 ? 1 : 0;
+				stepMs[k]++;
+				if (k) boostedMs++;
+			}
+			struct R { XeDispAdapt a; uint64_t misses, missesAfter1s, boostedMs, stepMs[4]; };
+			return R{b.disp.a, misses, missesAfter1s, boostedMs, {stepMs[0], stepMs[1], stepMs[2], stepMs[3]}};
+		};
+		const auto bl = runMtl(mtlBlur, 20, 0);
+		CHECK(bl.missesAfter1s <= 20 && bl.stepMs[2] > 15000 && !bl.stepMs[3] && !bl.a.ineffective,
+			"MTL blur 20 s: smooth at 1850, never 2200 (missesAfter1s %llu)", (unsigned long long)bl.missesAfter1s);
+		const auto hv = runMtl(mtlHeavy, 20, 0);
+		CHECK(hv.missesAfter1s <= 40 && hv.stepMs[3] > 17000 && !hv.a.ineffective,
+			"MTL heavy blur 20 s: held at 2200 (missesAfter1s %llu, step2 %llu)", (unsigned long long)hv.missesAfter1s,
+			(unsigned long long)hv.stepMs[3]);
+		const auto lt = runMtl(mtlLight, 20, 0);
+		CHECK(lt.missesAfter1s <= 20 && !lt.stepMs[2] && !lt.stepMs[3] && !lt.a.ineffective,
+			"MTL light blur 20 s: 1500 only (missesAfter1s %llu)", (unsigned long long)lt.missesAfter1s);
+		for (uint64_t seed = 1; seed <= 3; seed++) {
+			const auto nb = runMtl(mtlNoisy, 30, seed);
+			CHECK(nb.missesAfter1s <= 90 && !nb.a.ineffective && nb.stepMs[3] * 10 < nb.stepMs[2],
+				"MTL noisy blur seed %llu: smooth at 1850 (missesAfter1s %llu, ineff %llu)",
+				(unsigned long long)seed, (unsigned long long)nb.missesAfter1s, (unsigned long long)nb.a.ineffective);
+		}
+		// Steady 58/s non-GPU sync stall: must stay under 10% boosted!
+		const auto st = runMtl(rateVideo, 60, 0);
+		printf("  MTL steady 58/s stall 60 s: boosted %llu ms (%.1f%%), ineff %llu holdfails %u escapes %llu\n",
+			(unsigned long long)st.boostedMs, st.boostedMs / 600.0, (unsigned long long)st.a.ineffective,
+			st.a.holdFails, (unsigned long long)st.a.burstEscapes);
+		CHECK(st.boostedMs < 6000 && st.a.ineffective >= 4 && st.a.holdFails >= 4 && st.a.burstEscapes <= 1,
+			"MTL steady 58/s non-GPU stall: <10%% boosted (%llu ms), <=1 escape", (unsigned long long)st.boostedMs);
+		// Intermittent sync stalls (600 ms burst / 1400 ms lull): previously 189 escapes + 54 quiet resets!
+		const auto im = runMtl(rateVideo, 180, 0, true);
+		printf("  MTL intermittent 58/s stall 180 s: boosted %llu ms (%.1f%%), ineff %llu holdfails %u escapes %llu quiet %llu\n",
+			(unsigned long long)im.boostedMs, im.boostedMs / 1800.0, (unsigned long long)im.a.ineffective,
+			im.a.holdFails, (unsigned long long)im.a.burstEscapes, (unsigned long long)im.a.quietResets);
+		CHECK(im.boostedMs < 18000 && im.a.ineffective >= 8 && im.a.holdFails >= 7 && im.a.burstEscapes <= 1 && !im.a.quietResets,
+			"MTL intermittent stall 180 s: <10%% boosted (%llu ms), <=1 escape, 0 quiet resets", (unsigned long long)im.boostedMs);
+		// Low-base HEVC10-like (4.1/s -> 2.8/s): must escalate holdFails even when base < 12!
+		for (uint64_t seed = 1; seed <= 3; seed++) {
+			const auto he = runMtl(rateHevc, 180, seed);
+			printf("  MTL HEVC10-like seed %llu 180 s: boosted %llu ms (%.1f%%), ineff %llu holdfails %u\n",
+				(unsigned long long)seed, (unsigned long long)he.boostedMs, he.boostedMs / 1800.0,
+				(unsigned long long)he.a.ineffective, he.a.holdFails);
+			CHECK(he.boostedMs < 27000 && he.a.ineffective >= 4 && he.a.holdFails >= 4,
+				"MTL HEVC10-like seed %llu: <15%% boosted (%llu ms), holdfails %u",
+				(unsigned long long)seed, (unsigned long long)he.boostedMs, he.a.holdFails);
+		}
+		// Workload transition: 4/s video enters hold-off (no burst yet), then sudden 80/s heavy blur -> 1-shot escape boosts immediately!
+		{
+			XeSlpcBoost b = fresh(mtlB);
+			uint64_t now = 10 * ::s;
+			b.disp.a.holdUntilNs = now + 16 * ::s;
+			b.disp.a.holdFails = 3;
+			b.disp.a.measured = true;
+			b.disp.a.lastMissNs = now - 250 * ms;
+			CHECK(amiss(b, now, mc) == kXeDispHeldOff && amiss(b, now + 15 * ms, mc) == kXeDispHeldOff, "first two of blur burst");
+			CHECK(amiss(b, now + 30 * ms, mc) == kXeDispGranted && b.disp.a.burstEscapes == 1,
+				"sudden blur escapes video hold-off immediately");
+			// Step to step 1 (sustained) with strong base: 3 consecutive effective epochs unwind holdFails 3->2->1->0 and rearm escape
+			b.disp.a.step = 1; b.disp.a.mhz = 1850; b.disp.a.downAtNs = now + 10 * ::s;
+			b.disp.a.base = 20;
+			xeBoostExpire(b, now + 1050 * ms);
+			CHECK(b.disp.a.effective == 1 && b.disp.a.holdFails == 2 && b.disp.a.escaped,
+				"single effective epoch decrements holdFails without instantly rearming escape");
+			xeBoostExpire(b, now + 2050 * ms);
+			xeBoostExpire(b, now + 3050 * ms);
+			CHECK(b.disp.a.effective == 3 && !b.disp.a.holdFails && !b.disp.a.escaped,
+				"sustained effective blur clears holdFails and rearms escape");
+		}
 	}
 }
 #include <assert.h>

@@ -1,7 +1,9 @@
 #include <dispatch/dispatch.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 static int cmp(const void *a, const void *b) {
@@ -9,12 +11,14 @@ static int cmp(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 int main(int argc, char **argv) {
-  int mb = 128, iters = 4, reps = 5;
+  int mb = 128, iters = 4, reps = 5, dram = 0;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--quick")) {
       mb = 16;
       iters = 2;
       reps = 3;
+    } else if (!strcmp(argv[i], "--dram")) {
+      dram = 1;
     } else if (strcmp(argv[i], "--json") &&
                sscanf(argv[i], "--mb=%d", &mb) != 1 &&
                sscanf(argv[i], "--iters=%d", &iters) != 1 &&
@@ -23,6 +27,20 @@ int main(int argc, char **argv) {
   }
   if (mb < 1 || mb > 1024 || iters < 1 || iters > 100 || reps < 1 || reps > 99)
     return 2;
+  uint64_t l3_bytes = 0;
+  size_t l3_len = sizeof(l3_bytes);
+  if (sysctlbyname("hw.l3cachesize", &l3_bytes, &l3_len, NULL, 0) != 0)
+    l3_bytes = 0;
+  if (dram) {
+    int min_mb = 128;
+    if (l3_bytes > 0) {
+      uint64_t four_l3_mib = (4 * l3_bytes + 1048575ULL) / 1048576ULL;
+      if (four_l3_mib > (uint64_t)min_mb && four_l3_mib <= 1024)
+        min_mb = (int)four_l3_mib;
+    }
+    if (mb < min_mb)
+      mb = min_mb;
+  }
   size_t n = (size_t)mb * 262144, t = sysconf(_SC_NPROCESSORS_ONLN);
   float *a = malloc(n * 4), *b = malloc(n * 4), *c = malloc(n * 4),
         *s = calloc(t, sizeof(float));
@@ -34,6 +52,13 @@ int main(int argc, char **argv) {
     c[i] = 0;
   }
   printf("{\"threads\":%zu,\"MiB_per_array\":%d", t, mb);
+  if (l3_bytes > 0) {
+    int exceeds_l3 = (uint64_t)mb * 1048576ULL > l3_bytes;
+    printf(",\"l3_MiB\":%.2f,\"exceeds_l3\":%s",
+           (double)l3_bytes / 1048576.0, exceeds_l3 ? "true" : "false");
+  } else {
+    printf(",\"l3_MiB\":null,\"exceeds_l3\":null");
+  }
   for (int k = 0; k < 4; k++) {
     double rate[99];
     for (int r = 0; r < reps; r++) {
