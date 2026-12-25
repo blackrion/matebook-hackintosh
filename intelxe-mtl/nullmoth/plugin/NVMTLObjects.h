@@ -242,9 +242,6 @@ extern id gNVMTLMainDevice;
   __strong id _baObj[NVMTL_NBUFAT]; NSUInteger _baOff[NVMTL_NBUFAT], _baLen[NVMTL_NBUFAT], _baBase[NVMTL_NBUFAT];
   uint8_t _baN[NVMTL_NBUFAT];
   NSMutableSet *_resources;
-#ifdef NVMTL_ENABLE_NVIDIA
-  NSMutableDictionary *_sassTextures, *_sassSamplers;   // by Metal index, for kernels run from machine code
-#endif
 } @end
 @interface NVMTLBlitCommandEncoder : NSObject <MTLBlitCommandEncoder> { @public NVMTLCommandBuffer *_cb; __weak NVMTLCommandBuffer *_owner; } @end
 /* rtopt4: _b = [NVMTL_AS_HEADER: the Metal header (nvmtl_rt_layout.h)][the Vulkan structure]. _tabObj its table
@@ -329,10 +326,6 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
 @interface NVMTLFunction () { @public NSString *_label; } @end
-#ifdef NVMTL_ENABLE_NVIDIA
-// machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise
-@interface NVMTLFunction () { @public id _sassKernel; } @end
-#endif
 // the MTLFunctionDescriptor options it was made with (MTLFunctionOptionCompileToBinary for a binary function); answered by -options
 @interface NVMTLFunction () { @public MTLFunctionOptions _opts; } @end
 @interface NVMTLLibrary () { @public NSString *_label; } @end
@@ -352,10 +345,6 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLComputePipelineState () { @public uint64_t _resid; NSUInteger _attrT, _askT; } @end
 // _staticTG: the function's own threadgroup variables in bytes (staticThreadgroupMemoryLength), from its AIR
 @interface NVMTLComputePipelineState () { @public NSUInteger _staticTG; } @end
-#ifdef NVMTL_ENABLE_NVIDIA
-// _sassKernel: machine code that runs before the Vulkan pipeline; _sassOnly: there is no Vulkan pipeline
-@interface NVMTLComputePipelineState () { @public id _sassKernel; BOOL _sassOnly; } @end
-#endif
 @interface NVMTLRenderPipelineState () { @public uint64_t _resid; } @end
 // macOS 26 required threadgroup sizes, as the pipeline descriptor gave them (0x0x0 = not set). Apps read them back from
 // the pipeline; without the getters the read is an unrecognized selector and the app stops.
@@ -521,3 +510,5 @@ void nvmtl_tile_bind(NVMTLRenderCommandEncoder *e, id ps);   // setRenderPipelin
 void nvmtl_tile_flush(NVMTLRenderCommandEncoder *e);         // the written planes back into the attachments
 void nvmtl_tile_end(NVMTLRenderCommandEncoder *e);           // at endEncoding
 id nvmtl_tile_pipeline(id dev, MTLTileRenderPipelineDescriptor *d, MTLPipelineOption o, MTLAutoreleasedRenderPipelineReflection *r, NSError **err);
+int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);

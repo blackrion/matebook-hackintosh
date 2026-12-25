@@ -29,6 +29,8 @@
 #include "nvmtl_os_major.h"
 #include "nvmtl_claims.h"
 #include "nvmtl_fspath.h"
+#include "nvmtl_env_cache.h"
+#include "nvmtl_format_info.h"
 #include <sys/sysctl.h>
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
@@ -274,18 +276,6 @@ static bool nvmtl_scanout_on(void);
 @end
 #import "nvmtl_surf_pool.h"
 int nvmtl_vk_backend_lost(void);
-#ifdef NVMTL_ENABLE_NVIDIA
-void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
-                               NSDictionary<NSString *, NSString *> *stages);
-void nvmtl_vendor_attach_sass(id device, id pipelineState, id function);
-int  nvmtl_vendor_dispatch_sass(id pipelineState, nvk_cmdbuf *c,
-                                const uint32_t threads[3], const uint32_t tg[3]);
-id   nvmtl_vendor_apple_pipeline(id device, id function);
-id   nvmtl_sass_kernel_for_function(id function);
-id   nvmtl_sass_kernel_for_linked(id function, NSDictionary *mods, NSDictionary *fc);
-BOOL nvmtl_sass_tables_wanted(void);
-int  nvmtl_sass_dispatch(id encoder, MTLSize grid, MTLSize group, uint32_t kind, BOOL hasFallback);
-#endif
 NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib(NSData *lib, NSDictionary **stages, NSDictionary **airs);
 #include <sys/stat.h>
 NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSData *knownKey, NSDictionary **stages, NSDictionary **airs);
@@ -388,62 +378,6 @@ static bool nvmtl_accel_armed(void)
 #include <dlfcn.h>
 #include <libgen.h>
 #include <mach-o/dyld.h>
-#ifdef NVMTL_ENABLE_NVIDIA
-// The video libraries tile and untile frames in the Blackwell (GB20x) layout. Earlier GPUs' NVDEC/NVENC use the classic
-// one: on an RTX 3070 Laptop (issue #65, measured against Apple's software codecs) H.264 decode showed shifted macroblock
-// rows and a green stripe, and both encoders produced torn pictures. The decoder's only difference is its untiling mode
-// (1 = Blackwell, 0 = classic), so earlier GPUs load libnvdec_h264_t2d.dylib, the same library with mode 0 (51 dB on
-// GA104). The encoders are not registered on them, so apps use Apple's encoder until they are fixed for those GPUs.
-// Set from the I/O registry where no Metal device (and so no Vulkan device name) exists: -1 = unknown, use the name.
-static int g_video_blackwell = -1;
-// One string from the per-generation profile NVRM publishes on the GPU's PCI device ("nvrm-gpu-profile": chip,
-// generation, engine classes, scan-out model, video layout). False when the driver is older than the profile or the key
-// is missing; callers then keep their previous rule.
-static bool nvmtl_gpu_profile_string(CFStringRef key, char *out, size_t n)
-{
-    bool ok = false;
-    io_iterator_t it = IO_OBJECT_NULL;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) != KERN_SUCCESS) return false;
-    for (io_object_t o; !ok && (o = IOIteratorNext(it)); IOObjectRelease(o)) {
-        CFTypeRef d = IORegistryEntryCreateCFProperty(o, CFSTR("nvrm-gpu-profile"), kCFAllocatorDefault, 0);
-        if (!d) continue;
-        if (CFGetTypeID(d) == CFDictionaryGetTypeID()) {
-            CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)d, key);
-            if (v && CFGetTypeID(v) == CFStringGetTypeID()) ok = CFStringGetCString((CFStringRef)v, out, (CFIndex)n, kCFStringEncodingUTF8);
-        }
-        CFRelease(d);
-    }
-    IOObjectRelease(it);
-    return ok;
-}
-// True when the generation the driver published is this one, whatever family follows it. The TU11x cards publish
-// "Turing GTX 16" where the TU10x ones publish plain "Turing", so an exact compare left every GTX 16 card without a
-// hardware encoder. Both GTX 16 chips encode on the Turing libraries: measured on a GTX 1650 (TU117), H.264 and HEVC
-// 5 of 5 frames with no errors, although its profile lists no encoder class (the library allocates the class itself).
-static bool nvmtl_gen_is(const char *gen, const char *name)
-{
-    size_t n = strlen(name);
-    return !strncmp(gen, name, n) && (gen[n] == '\0' || gen[n] == ' ');
-}
-static bool nvmtl_video_is_blackwell(void)
-{
-    if (g_video_blackwell >= 0) return g_video_blackwell == 1;
-    char layout[32];
-    if (nvmtl_gpu_profile_string(CFSTR("video-layout"), layout, sizeof layout)) {
-        g_video_blackwell = !strcmp(layout, "blackwell");
-        return g_video_blackwell == 1;
-    }
-    return strstr(nvmtl_vk_device_name(), "NVK GB") != NULL;
-}
-// The H.264 encoder library built for this card's generation, or NULL when we ship none for it (then the app keeps
-// Apple's encoder, which is what every non-Blackwell card got before these libraries existed).
-// The setup a card's NVENC expects differs per generation: Turing and Ampere write the same picture setup apart from
-// the class byte, and Blackwell differs in the plane offsets, the input layout and the padding. Each library is
-// checked byte-for-byte against NVIDIA's own output on that generation before it ships.
-// The HEVC encoder library for this card's generation. Turing and Ampere write the same HEVC setup apart from the
-// class byte, checked byte-for-byte against NVIDIA's own output on each; Blackwell differs in the layout as it does
-// for H.264.
-#endif
 static bool nvmtl_is_sandboxed(void)
 {
     typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
@@ -454,53 +388,6 @@ static bool nvmtl_is_sandboxed(void)
     });
     return sbc ? (sbc(getpid(), NULL, 0) != 0) : false;
 }
-#ifdef NVMTL_ENABLE_NVIDIA
-static bool nvmtl_is_decode_service(const char *me)
-{
-    return me && strncmp(me, "VTDecoderXPCService", 19) == 0;
-}
-// Apple's sandboxed apps (Safari's WebKit GPU process, QuickTime Player, Preview) hand decoding to VTDecoderXPCService,
-// where the decoder is registered; inside them the in-process registration fails on the sandbox (#349). Chromium and
-// Electron decode in their own GPU process and ask VideoToolbox for a hardware decoder there, so skipping it left
-// Discord with no H.264 decoder at all and its videos stopped playing on 2.5.4. Only Apple's own processes delegate.
-static bool nvmtl_decode_is_delegated(const char *me)
-{
-    if (!nvmtl_is_sandboxed() || nvmtl_is_decode_service(me)) return false;
-    CFBundleRef main = CFBundleGetMainBundle();
-    CFStringRef ident = main ? CFBundleGetIdentifier(main) : NULL;
-    return ident && CFStringHasPrefix(ident, CFSTR("com.apple."));
-}
-static void nvmtl_nvdec_register(void)
-{
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *me = getprogname();
-        if (getenv("NVMTL_NO_NVDEC")) { nvlog("nvdec: NVMTL_NO_NVDEC set - not registering in %s", me); return; }
-        if (!strcmp(me, "WindowServer")) return;
-        if (nvmtl_decode_is_delegated(me)) {
-            nvlog("nvdec: %s is a sandboxed Apple process - not registering in-process H.264 decoder (delegates to VTDecoderXPCService)", me);
-            return;
-        }
-        typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
-        RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
-        if (!reg) { nvlog("nvdec: VideoToolbox is not loaded in %s - not registering", me); return; }
-        Dl_info di;
-        if (!dladdr((const void *)nvmtl_nvdec_register, &di) || !di.dli_fname) { nvlog("nvdec: dladdr failed - not registering"); return; }
-        char dir[1024], path[1200];
-        strlcpy(dir, di.dli_fname, sizeof dir);
-        snprintf(path, sizeof path, "%s/%s", dirname(dir), nvmtl_video_is_blackwell() ? "libnvdec_h264.dylib" : "libnvdec_h264_t2d.dylib");
-        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
-        void *fac = dlsym(h, "NVDecH264_CreateInstance");
-        if (!fac) { nvlog("nvdec: %s has no NVDecH264_CreateInstance", path); return; }
-        NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videodecoder.avc.nvdec",
-                                @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
-        int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
-        nvlog("nvdec: H.264 decoder %s in %s (VTRegisterVideoDecoderWithInfo -> %d, rating 1000, %s)",
-              st ? "NOT registered" : "REGISTERED", me, (int)st, path);
-    });
-}
-#endif
 // Loadable library gate: lstat (not stat) so a symlink cannot be followed into something else, and both the file and
 // its parent directory must be root-owned and not group/other writable.
 static bool nvmtl_loadable_root_only(const char *path)
@@ -514,45 +401,6 @@ static bool nvmtl_loadable_root_only(const char *path)
     if (!d || lstat(d, &ds) != 0 || !S_ISDIR(ds.st_mode)) return false;
     return ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH));
 }
-#ifdef NVMTL_ENABLE_NVIDIA
-// GH #175: with Chrome's GPU sandbox on, decoding runs in VTDecoderXPCService. Metal maps this bundle there (the
-// process holds the bundle's mappings but never creates a Metal device), but the decoders were registered only when a Metal
-// device came up, so that process never had them and H.264 fell to AppleH264SW. The decoder libraries open NVRM
-// themselves (IOKit; nothing from the Vulkan device), as NVIDIA's own decoder is a per-process capability needing no
-// render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
-// instead of the Vulkan device name.
-__attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
-{
-    const char *me = getprogname();
-    if (!nvmtl_is_decode_service(me) || getenv("NVMTL_NO_NVDEC")) return;
-    // off the loader's thread: the registration dlopens the decoder library
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        uint32_t dev = 0;
-        io_iterator_t it = IO_OBJECT_NULL;
-        if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
-            for (io_object_t o; !dev && (o = IOIteratorNext(it)); IOObjectRelease(o)) {
-                CFDataRef v = IORegistryEntryCreateCFProperty(o, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
-                CFDataRef c = IORegistryEntryCreateCFProperty(o, CFSTR("class-code"), kCFAllocatorDefault, 0);
-                CFDataRef d = IORegistryEntryCreateCFProperty(o, CFSTR("device-id"), kCFAllocatorDefault, 0);
-                uint32_t vv = 0, cc = 0, dd = 0;
-                if (v && CFDataGetLength(v) >= 4) CFDataGetBytes(v, CFRangeMake(0, 4), (UInt8 *)&vv);
-                if (c && CFDataGetLength(c) >= 4) CFDataGetBytes(c, CFRangeMake(0, 4), (UInt8 *)&cc);
-                if (d && CFDataGetLength(d) >= 4) CFDataGetBytes(d, CFRangeMake(0, 4), (UInt8 *)&dd);
-                if ((vv & 0xffff) == 0x10de && (cc >> 16) == 0x03) dev = dd & 0xffff;
-                if (v) CFRelease(v); if (c) CFRelease(c); if (d) CFRelease(d);
-            }
-            IOObjectRelease(it);
-        }
-        if (!dev) { nvlog("nvdec: no NVIDIA GPU in the I/O registry - not registering in %s", me); return; }
-        char layout[32];
-        if (nvmtl_gpu_profile_string(CFSTR("video-layout"), layout, sizeof layout)) g_video_blackwell = !strcmp(layout, "blackwell");
-        else g_video_blackwell = dev >= 0x2b00 && dev < 0x3000;   // no profile (older NVRM): the GB20x device-id block
-        nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
-              g_video_blackwell ? "Blackwell" : "before Blackwell");
-        nvmtl_nvdec_register();
-    });
-}
-#endif
 // IntelXe video codecs for VideoToolbox: the AV1 decoder (libintelxeav1dec.dylib) and the HEVC / H.264 encoders
 // (libintelxevenc.dylib), all Vulkan Video on the B580 through ANV, with the shared FFmpeg libraries next to them.
 //
@@ -974,11 +822,6 @@ static id nvmtl_refuse_before_init(id obj)
         return nil;
     }
     nvmtl_gl_caps_enable();
-#ifdef NVMTL_ENABLE_NVIDIA
-    if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC is an NVIDIA engine reached through NVRM */
-        nvmtl_nvdec_register();
-    }
-#endif
     /* the IntelXe codecs (AV1 decoder, HEVC/H.264 encoders) are registered at load, not here: nvmtl_intelxecodecs_at_load */
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {
@@ -1066,7 +909,6 @@ static NVMTLTexture *nvmtl_inert_texture(MTLTextureDescriptor *d, IOSurfaceRef s
     if (surf && plane >= MAX((size_t)1, IOSurfaceGetPlaneCount(surf))) return nil;
     NVMTLTexture *t = [NVMTLTexture new];
     uint32_t vkf = 0, bpp = 4; int a8 = 0;
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) != 0 || !bpp) bpp = 4;
     t->_i.w = (uint32_t)d.width;
     t->_i.h = (uint32_t)d.height;
@@ -1200,98 +1042,11 @@ static int nvmtl_managed_sysmem(void)
 
 static int nvmtl_depthfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect)
 {
-    switch (f) {
-    case MTLPixelFormatDepth16Unorm: *vk = VK_FORMAT_D16_UNORM; *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 0;
-    case MTLPixelFormatDepth32Float: *vk = VK_FORMAT_D32_SFLOAT; *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 0;
-    case MTLPixelFormatStencil8: *vk = VK_FORMAT_S8_UINT; *aspect = VK_IMAGE_ASPECT_STENCIL_BIT; return 0;
-    case MTLPixelFormatDepth24Unorm_Stencil8: *vk = VK_FORMAT_D24_UNORM_S8_UINT; *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; return 0;
-    case MTLPixelFormatDepth32Float_Stencil8: *vk = VK_FORMAT_D32_SFLOAT_S8_UINT; *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; return 0;
-    case MTLPixelFormatX32_Stencil8: *vk = VK_FORMAT_D32_SFLOAT_S8_UINT; *aspect = VK_IMAGE_ASPECT_STENCIL_BIT; return 0;
-    case MTLPixelFormatX24_Stencil8: *vk = VK_FORMAT_D24_UNORM_S8_UINT; *aspect = VK_IMAGE_ASPECT_STENCIL_BIT; return 0;
-    default: return -1;
-    }
+    return nvmtl_mtl_depth_format_info(f, vk, aspect);
 }
 static int nvmtl_pixfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8)
 {
-    *a8 = 0;
-    switch (f) {
-    case MTLPixelFormatA8Unorm:          *vk = 9  ;               *bpp = 1;  *a8 = 1; return 0;
-    // Apple's private ARGB8 format: AppleMetalOpenGLRenderer asks for it when a GL_RGBA8 texture is uploaded as GL_BGRA +
-    // GL_UNSIGNED_INT_8_8_8_8 (bytes A,R,G,B; Unity 5's ARGB32 textures). Stored as RGBA8, the view swizzle reorders it
-    // (a8 = 2). WAS nil, so the GL texture was "unloadable" and sampled as zero: Homeworld: Deserts of Kharak's UI sprites.
-    case (MTLPixelFormat)84:             *vk = 37 ;         *bpp = 4;  *a8 = 2; return 0;
-    case MTLPixelFormatR8Unorm:          *vk = 9  ;               *bpp = 1;  return 0;
-    case MTLPixelFormatR8Unorm_sRGB:     *vk = 15 ;                *bpp = 1;  return 0;
-    case MTLPixelFormatR8Snorm:          *vk = 10 ;               *bpp = 1;  return 0;
-    case MTLPixelFormatR8Uint:           *vk = 13 ;                *bpp = 1;  return 0;
-    case MTLPixelFormatR8Sint:           *vk = 14 ;                *bpp = 1;  return 0;
-    case MTLPixelFormatR16Unorm:         *vk = 70 ;              *bpp = 2;  return 0;
-    case MTLPixelFormatR16Snorm:         *vk = 71 ;              *bpp = 2;  return 0;
-    case MTLPixelFormatR16Uint:          *vk = 74 ;               *bpp = 2;  return 0;
-    case MTLPixelFormatR16Sint:          *vk = 75 ;               *bpp = 2;  return 0;
-    case MTLPixelFormatR16Float:         *vk = 76 ;             *bpp = 2;  return 0;
-    case MTLPixelFormatRG8Unorm:         *vk = 16 ;             *bpp = 2;  return 0;
-    case MTLPixelFormatRG8Unorm_sRGB:    *vk = 16 ;  *bpp = 2;  return 0;
-    case MTLPixelFormatRG8Snorm:         *vk = 17 ;             *bpp = 2;  return 0;
-    case MTLPixelFormatRG8Uint:          *vk = 20 ;              *bpp = 2;  return 0;
-    case MTLPixelFormatRG8Sint:          *vk = 21 ;              *bpp = 2;  return 0;
-    case MTLPixelFormatR32Uint:          *vk = 98 ;               *bpp = 4;  return 0;
-    case MTLPixelFormatR32Sint:          *vk = 99 ;               *bpp = 4;  return 0;
-    case MTLPixelFormatR32Float:         *vk = 100 ;            *bpp = 4;  return 0;
-    case MTLPixelFormatRG16Unorm:        *vk = 77 ;           *bpp = 4;  return 0;
-    case MTLPixelFormatRG16Snorm:        *vk = 78 ;           *bpp = 4;  return 0;
-    case MTLPixelFormatRG16Uint:         *vk = 81 ;            *bpp = 4;  return 0;
-    case MTLPixelFormatRG16Sint:         *vk = 82 ;            *bpp = 4;  return 0;
-    case MTLPixelFormatRG16Float:        *vk = 83 ;          *bpp = 4;  return 0;
-    case MTLPixelFormatRGBA8Unorm:       *vk = 37 ;         *bpp = 4;  return 0;
-    case MTLPixelFormatRGBA8Unorm_sRGB:  *vk = 43 ;          *bpp = 4;  return 0;
-    case MTLPixelFormatRGBA8Snorm:       *vk = 38 ;         *bpp = 4;  return 0;
-    case MTLPixelFormatRGBA8Uint:        *vk = 41 ;          *bpp = 4;  return 0;
-    case MTLPixelFormatRGBA8Sint:        *vk = 42 ;          *bpp = 4;  return 0;
-    case MTLPixelFormatBGRA8Unorm:       *vk = 44 ;         *bpp = 4;  return 0;
-    case MTLPixelFormatBGRA8Unorm_sRGB:  *vk = 50 ;          *bpp = 4;  return 0;
-    case MTLPixelFormatRGB10A2Unorm:     *vk = 64 ; *bpp = 4; return 0;
-    case MTLPixelFormatRGB10A2Uint:      *vk = 68 ; *bpp = 4; return 0;
-    case MTLPixelFormatBGR10A2Unorm:     *vk = 58 ; *bpp = 4; return 0;
-    case MTLPixelFormatRG11B10Float:     *vk = 122 ; *bpp = 4; return 0;
-    // Apple's extended-range formats have no Vulkan twin. CoreAnimation renders video and wide-colour layers into them
-    // (PBGRAXb is BGRA10_XR); without them Apple TV aborted on every video (#309). Each maps to a format of the same size
-    // that holds the values this driver's readers expect: the 64-bit ones to half floats (the whole -0.75..1.25 range,
-    // blendable), the 32-bit ones to 10:10:10:2 unorm (10-bit precision, values above 1.0 clamp). The bytes are not
-    // Apple's XR bit layout, which only a CPU reading raw texels would see.
-    case MTLPixelFormatBGRA10_XR:        *vk = 97 ; *bpp = 8; return 0;
-    case MTLPixelFormatBGRA10_XR_sRGB:   *vk = 97 ; *bpp = 8; return 0;
-    case MTLPixelFormatBGR10_XR:         *vk = 58 ; *bpp = 4; return 0;
-    case MTLPixelFormatBGR10_XR_sRGB:    *vk = 58 ; *bpp = 4; return 0;
-    case MTLPixelFormatRGB9E5Float:      *vk = 123 ;  *bpp = 4; return 0;
-    case MTLPixelFormatRG32Uint:         *vk = 101 ;           *bpp = 8;  return 0;
-    case MTLPixelFormatRG32Sint:         *vk = 102 ;           *bpp = 8;  return 0;
-    case MTLPixelFormatRG32Float:        *vk = 103 ;         *bpp = 8;  return 0;
-    case MTLPixelFormatRGBA16Unorm:      *vk = 91 ;     *bpp = 8;  return 0;
-    case MTLPixelFormatRGBA16Snorm:      *vk = 92 ;     *bpp = 8;  return 0;
-    case MTLPixelFormatRGBA16Uint:       *vk = 95 ;      *bpp = 8;  return 0;
-    case MTLPixelFormatRGBA16Sint:       *vk = 96 ;      *bpp = 8;  return 0;
-    case MTLPixelFormatRGBA16Float:      *vk = 97 ;    *bpp = 8;  return 0;
-    case MTLPixelFormatRGBA32Uint:       *vk = 107 ;     *bpp = 16; return 0;
-    case MTLPixelFormatRGBA32Sint:       *vk = 108 ;     *bpp = 16; return 0;
-    case MTLPixelFormatRGBA32Float:      *vk = 109 ;   *bpp = 16; return 0;
-    case MTLPixelFormatBC1_RGBA:         *vk = 133 ;   *bpp = 8;  return 0;
-    case MTLPixelFormatBC1_RGBA_sRGB:    *vk = 134 ;    *bpp = 8;  return 0;
-    case MTLPixelFormatBC2_RGBA:         *vk = 135 ;        *bpp = 16; return 0;
-    case MTLPixelFormatBC2_RGBA_sRGB:    *vk = 136 ;         *bpp = 16; return 0;
-    case MTLPixelFormatBC3_RGBA:         *vk = 137 ;        *bpp = 16; return 0;
-    case MTLPixelFormatBC3_RGBA_sRGB:    *vk = 138 ;         *bpp = 16; return 0;
-    case MTLPixelFormatBC4_RUnorm:       *vk = 139 ;        *bpp = 8;  return 0;
-    case MTLPixelFormatBC4_RSnorm:       *vk = 140 ;        *bpp = 8;  return 0;
-    case MTLPixelFormatBC5_RGUnorm:      *vk = 141 ;        *bpp = 16; return 0;
-    case MTLPixelFormatBC5_RGSnorm:      *vk = 142 ;        *bpp = 16; return 0;
-    case MTLPixelFormatBC6H_RGBUfloat:   *vk = 143 ;      *bpp = 16; return 0;
-    case MTLPixelFormatBC6H_RGBFloat:    *vk = 144 ;      *bpp = 16; return 0;
-    case MTLPixelFormatBC7_RGBAUnorm:    *vk = 145 ;        *bpp = 16; return 0;
-    case MTLPixelFormatBC7_RGBAUnorm_sRGB: *vk = 146 ;       *bpp = 16; return 0;
-    case MTLPixelFormatInvalid:          *vk = 37 ;         *bpp = 4;  return 0;
-    default: break;
-    }
+    if (nvmtl_mtl_color_format_info(f, vk, bpp, a8) == 0) return 0;
     static MTLPixelFormat seen[32]; static int nseen;
     int dup = 0; for (int i = 0; i < nseen; i++) if (seen[i] == f) dup = 1;
     if (!dup) { if (nseen < 32) seen[nseen++] = f; nvlog("pixel format %lu is NOT carried by this driver yet (compressed / depth-stencil / packed YUV) — nil", (unsigned long)f); }
@@ -1370,7 +1125,7 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
 static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane) {
     // On unless NVMTL_YUV422=0. Apple's drivers create both 4:2:2 formats for every process and CoreVideo hands camera
     // frames (2vuy, yuvs) to Metal as these textures; refusing them left a camera preview black.
-    if (nvmtl_y422_switched_off(getenv("NVMTL_YUV422"))) { static int said; if (!said++) nvlog("newTextureWithDescriptor: 4:2:2 pixel format %lu is switched off (NVMTL_YUV422=0) -> nil", (unsigned long)d.pixelFormat); return nil; }
+    if (nvmtl_hot_env_get()->yuv422_off) { static int said; if (!said++) nvlog("newTextureWithDescriptor: 4:2:2 pixel format %lu is switched off (NVMTL_YUV422=0) -> nil", (unsigned long)d.pixelFormat); return nil; }
     if (d.textureType != MTLTextureType2D || d.mipmapLevelCount != 1 || d.arrayLength > 1 || d.depth != 1 || d.sampleCount > 1 ||
         !d.width || !d.height || (d.width & 1u) || d.width > 16384 || d.height > 16384 ||
         (d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) {
@@ -1393,7 +1148,6 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     // NVMTL_SPARSE_TEXTURES off it is a whole texture, as before
     if (@available(macOS 26.0, *)) { if (d.placementSparsePageSize && nvmtl_vk_sparse_tex()) return nvmtl_sparse_new_texture(nil, d); }
     if (d.textureType == MTLTextureTypeTextureBuffer) {
-        extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
         uint32_t vkf = 0, bpp = 0; int a8 = 0;
         if (!nvmtl_vk_texel_on() || !d.width || nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) || !bpp) {
             nvlog("newTextureWithDescriptor: texture buffer %lu x fmt %lu not carried -> nil", (unsigned long)d.width, (unsigned long)d.pixelFormat); return nil; }
@@ -1671,7 +1425,8 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
                   pool->hits, pool->misses, pool->ttl, pool->cap, pool->bytes, pool->mismatch, pool->pressure,
                   (unsigned long)pool->lru.count, pool->liveBytes);
     }
-    const BOOL wsWriter = writer && getprogname() && !strcmp(getprogname(), "WindowServer");
+    const nvmtl_hot_env *henv = nvmtl_hot_env_get();
+    const BOOL wsWriter = writer && henv->is_windowserver;
     // Probe E1 import-only for potential compositors. Creating an E1 backing here
     // would permanently preclude the first post-present Tile4 upgrade.
     const char *tileSetting = wsWriter ? getenv("NVMTL_SCANOUT_TILE4") : NULL;
@@ -1688,9 +1443,9 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     BOOL shared = NO;
     // Both the process and the surface creator must opt into the non-display
     // protocol. Unknown usage includes CAMetalLayer drawables.
-    const char *hostMode = share && !backing && !candidate && !t->_fbo && d.usage != MTLTextureUsageUnknown &&
-        getprogname() && strcmp(getprogname(), "WindowServer") ? getenv("NVMTL_UMA_HOST_V3") : NULL;
-    if (hostMode && !strcmp(hostMode, "1") && d.textureType == MTLTextureType2D && d.depth == 1 &&
+    const BOOL hostMode = share && !backing && !candidate && !t->_fbo && d.usage != MTLTextureUsageUnknown &&
+        !henv->is_windowserver && henv->uma_host_v3;
+    if (hostMode && d.textureType == MTLTextureType2D && d.depth == 1 &&
         d.sampleCount == 1 && d.mipmapLevelCount == 1 && d.arrayLength == 1 && !IOSurfaceGetPlaneCount(surf) &&
         bpp == 4 && IOSurfaceGetBytesPerElement(surf) == 4 && IOSurfaceGetWidth(surf) == w && IOSurfaceGetHeight(surf) == h &&
         ((d.pixelFormat == MTLPixelFormatBGRA8Unorm && IOSurfaceGetPixelFormat(surf) == 0x42475241u) ||
@@ -1844,12 +1599,13 @@ NSError *nvmtl_unsupported_err(NSString *what)
     lib->_twinTried = YES;
     static NSMapTable *twinByKey, *twinByFile; static dispatch_once_t twinOnce;
     dispatch_once(&twinOnce, ^{ twinByKey = [NSMapTable strongToWeakObjectsMapTable]; twinByFile = [NSMapTable strongToWeakObjectsMapTable]; });
-    NSData *libKey = objc_getAssociatedObject(lib, &gNVMTLLibKeyAssoc), *ckey = getenv("NVMTL_NO_TWINMEMO") ? nil : libKey;
+    const nvmtl_hot_env *henv = nvmtl_hot_env_get();
+    NSData *libKey = objc_getAssociatedObject(lib, &gNVMTLLibKeyAssoc), *ckey = henv->no_twinmemo ? nil : libKey;
     if (ckey) {
         id t; @synchronized (twinByKey) { t = [twinByKey objectForKey:ckey]; }
         if (t) { lib->_appleTwin = t; nvlog("apple twin: shared by content key -> %s", object_getClassName(t)); return t; }
     }
-    NSArray *file = getenv("NVMTL_NO_TWINURL") ? nil : objc_getAssociatedObject(lib, &gNVMTLLibFileAssoc);
+    NSArray *file = henv->no_twinurl ? nil : objc_getAssociatedObject(lib, &gNVMTLLibFileAssoc);
     if (file.count == 2 && libKey && [file[1] length] == sizeof(struct stat)) {
         NSString *fp = file[0]; NSData *then = file[1]; struct stat now; char rp[PATH_MAX];
         Class ub = class_getSuperclass(object_getClass(self));
@@ -1893,7 +1649,7 @@ NSError *nvmtl_unsupported_err(NSString *what)
     dispatch_block_t keep = ^{ (void)raw; };
     dispatch_data_t dd = dispatch_data_create(raw.bytes, raw.length,
                                               dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
-                                              getenv("NVMTL_NO_NOCOPY") ? DISPATCH_DATA_DESTRUCTOR_DEFAULT : keep);
+                                              henv->no_nocopy ? DISPATCH_DATA_DESTRUCTOR_DEFAULT : keep);
     struct objc_super sup = { self, base };
     NSError *e = nil;
     id apple = ((id (*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(
@@ -2079,10 +1835,6 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     if (!fns) return nvmtl_fail(err, @"newLibraryWithData: translation produced nothing");
     NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = nvmtl_externs_of_airs(airs);
     lib->_raw = bytes;
-#ifdef NVMTL_ENABLE_NVIDIA
-    nvmtl_vendor_compile_airs((NSDictionary<NSString *, NSString *> *)airs,
-                              (NSDictionary<NSString *, NSString *> *)stages);
-#endif
     return lib; }
 - (id<MTLLibrary>)nvmtlBridgeAppleLibrary:(id)apple what:(const char *)what error:(NSError **)err {
     if (!apple) return nil;
@@ -2689,7 +2441,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     int linear = (sd.minFilter == MTLSamplerMinMagFilterLinear || sd.magFilter == MTLSamplerMinMagFilterLinear);
     int repeat = (sd.sAddressMode == MTLSamplerAddressModeRepeat);
     int failed;
-    if (sd.normalizedCoordinates && !getenv("NVMTL_NO_SAMPLER_CONTRACT")) {
+    if (sd.normalizedCoordinates && !nvmtl_hot_env_get()->no_sampler_contract) {
         if ((NSUInteger)sd.minFilter > 1 || (NSUInteger)sd.magFilter > 1 || (NSUInteger)sd.mipFilter > 2 ||
             (NSUInteger)sd.sAddressMode > 5 || (NSUInteger)sd.tAddressMode > 5 || (NSUInteger)sd.rAddressMode > 5 ||
             (NSUInteger)sd.compareFunction > 7 || (NSUInteger)sd.borderColor > 2 || sd.maxAnisotropy < 1 || sd.maxAnisotropy > 16) return nil;
@@ -2720,18 +2472,6 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
             @"newComputePipelineState: REFUSED - this function is not ours: %s", object_getClassName(fn)]);
     NVMTLFunction *f = (NVMTLFunction *)fn;
     if (f && f->_needsLink) { NSError *le = nil; id<MTLFunction> lk = nvmtl_link_stage(fn, nil, nil, &le); if (!lk) { if (err) *err = le; return nil; } f = (NVMTLFunction *)lk; fn = lk; }
-#ifdef NVMTL_ENABLE_NVIDIA
-    // Machine code compiled ahead of time (NVMTLSass.m), from the linker or looked up for this function, runs
-    // instead of a Vulkan pipeline, which is then never built for it.
-    id sass = f ? (f->_sassKernel ?: nvmtl_sass_kernel_for_function(f)) : nil;
-    if (sass && f.functionType == MTLFunctionTypeKernel) {
-        NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
-        ps->_function = f; ps->_attrT = nvmtl_air_max_tg(f); ps->_staticTG = nvmtl_air_static_tg(f); ps->_sassKernel = sass; ps->_sassOnly = YES;
-        nvlog("newComputePipelineStateWithFunction: %s -> %p from compiled machine code",
-              f->_fname.UTF8String, (__bridge void *)ps);
-        return ps;
-    }
-#endif
     if (!f || !f->_spirv) return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
     if (f.functionType != MTLFunctionTypeKernel) {
         nvlog("newComputePipelineState: \"%s\" is a %s, not a kernel — REFUSED",
@@ -2749,10 +2489,6 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     strlcpy(ps->_p.ktname, f->_fname.UTF8String ?: "?", sizeof ps->_p.ktname);
     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
           f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
-#ifdef NVMTL_ENABLE_NVIDIA
-    nvmtl_vendor_attach_sass(self, ps, f);
-    { id apple = nvmtl_vendor_apple_pipeline(self, f); if (apple) return apple; }
-#endif
     return ps; }
 
 - (BOOL)supportsRaytracing { return nvmtl_vk_rt_available() != 0; }
@@ -2925,7 +2661,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         nvlog("newHeapWithDescriptor: PLACEMENT %lu bytes (%s) -> %p", (unsigned long)hd.size, hd.storageMode == MTLStorageModeShared ? "shared" : "private", (__bridge void *)h);
         return h;
     }
-    if (!getenv("NVMTL_NO_HEAP_ALIAS") && (hd.storageMode == MTLStorageModePrivate || hd.storageMode == MTLStorageModeShared))
+    if (!nvmtl_hot_env_get()->no_heap_alias && (hd.storageMode == MTLStorageModePrivate || hd.storageMode == MTLStorageModeShared))
         nvmtl_heap_back(h, hd.size, hd.storageMode == MTLStorageModeShared);
     nvlog("newHeapWithDescriptor: %lu bytes -> %p", (unsigned long)hd.size, (__bridge void *)h);
     return h;
@@ -3183,9 +2919,6 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 #import "NVMTLFreeWakeup.m"
 #import "NVMTLEmbedded.m"
 #import "NVMTLMetal4.m"
-#ifdef NVMTL_ENABLE_NVIDIA
-#import "NVMTLVendorCompiler.m"
-#endif
 #include "nvmtl_vk.c"
 // Query the ICD's physical-device metadata only when starting a capture.
 static bool p10_mtl_device(void) {
@@ -3194,6 +2927,3 @@ static bool p10_mtl_device(void) {
     pvkGetPhysicalDeviceProperties(g_pdev, &props);
     return props.vendorID == 0x8086 && props.deviceID == 0x7d55;
 }
-#ifdef NVMTL_ENABLE_NVIDIA
-#import "NVMTLSass.m"
-#endif
