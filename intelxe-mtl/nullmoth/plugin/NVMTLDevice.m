@@ -274,6 +274,7 @@ static bool nvmtl_scanout_on(void);
 @end
 #import "nvmtl_surf_pool.h"
 int nvmtl_vk_backend_lost(void);
+#ifdef NVMTL_ENABLE_NVIDIA
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
                                NSDictionary<NSString *, NSString *> *stages);
 void nvmtl_vendor_attach_sass(id device, id pipelineState, id function);
@@ -284,9 +285,8 @@ id   nvmtl_sass_kernel_for_function(id function);
 id   nvmtl_sass_kernel_for_linked(id function, NSDictionary *mods, NSDictionary *fc);
 BOOL nvmtl_sass_tables_wanted(void);
 int  nvmtl_sass_dispatch(id encoder, MTLSize grid, MTLSize group, uint32_t kind, BOOL hasFallback);
+#endif
 NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib(NSData *lib, NSDictionary **stages, NSDictionary **airs);
-void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
-                               NSDictionary<NSString *, NSString *> *stages);
 #include <sys/stat.h>
 NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSData *knownKey, NSDictionary **stages, NSDictionary **airs);
 NSData *nvmtl_lib_sha256(NSData *lib);
@@ -388,6 +388,7 @@ static bool nvmtl_accel_armed(void)
 #include <dlfcn.h>
 #include <libgen.h>
 #include <mach-o/dyld.h>
+#ifdef NVMTL_ENABLE_NVIDIA
 // The video libraries tile and untile frames in the Blackwell (GB20x) layout. Earlier GPUs' NVDEC/NVENC use the classic
 // one: on an RTX 3070 Laptop (issue #65, measured against Apple's software codecs) H.264 decode showed shifted macroblock
 // rows and a green stripe, and both encoders produced torn pictures. The decoder's only difference is its untiling mode
@@ -464,6 +465,7 @@ static const char *nvmtl_nvenc_library_for_this_gpu(void)
     if (nvmtl_gen_is(gen, "Turing")) return "libnvenc_h264_tu10x.dylib";
     return NULL;
 }
+#endif
 static bool nvmtl_is_sandboxed(void)
 {
     typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
@@ -474,6 +476,7 @@ static bool nvmtl_is_sandboxed(void)
     });
     return sbc ? (sbc(getpid(), NULL, 0) != 0) : false;
 }
+#ifdef NVMTL_ENABLE_NVIDIA
 static bool nvmtl_is_decode_service(const char *me)
 {
     return me && strncmp(me, "VTDecoderXPCService", 19) == 0;
@@ -548,6 +551,7 @@ static void nvmtl_nvenc_register(void)
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
     });
 }
+#endif
 // An encoder built outside this driver can register itself beside ours and let VTRating decide which
 // one an app gets, so both can be installed and compared. The one this was written for reports H.264
 // at about 5 ms where the library we ship takes about 12, and it runs on Turing, Ampere and Ada,
@@ -569,6 +573,7 @@ static bool nvmtl_loadable_root_only(const char *path)
     if (!d || lstat(d, &ds) != 0 || !S_ISDIR(ds.st_mode)) return false;
     return ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH));
 }
+#ifdef NVMTL_ENABLE_NVIDIA
 static void nvmtl_nvencvt_register(void)
 {
     static dispatch_once_t once;
@@ -674,6 +679,7 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         nvmtl_nvdec_hevc_register();
     });
 }
+#endif
 // IntelXe video codecs for VideoToolbox: the AV1 decoder (libintelxeav1dec.dylib) and the HEVC / H.264 encoders
 // (libintelxevenc.dylib), all Vulkan Video on the B580 through ANV, with the shared FFmpeg libraries next to them.
 //
@@ -914,6 +920,7 @@ __attribute__((constructor)) static void nvmtl_intelxecodecs_at_load(void)
         nvmtl_intelxevenc_register(gpu);
     }
 }
+#ifdef NVMTL_ENABLE_NVIDIA
 static void nvmtl_nvenc_hevc_register(void)
 {
     static dispatch_once_t once;
@@ -975,6 +982,7 @@ __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
     if (cur && *cur) snprintf(v, sizeof v, "%s:%s", cur, rule); else snprintf(v, sizeof v, "%s", rule);
     setenv(key, v, 1);
 }
+#endif
 static bool nvmtl_process_is_allowed(void)
 {
     const char *me = getprogname();
@@ -1156,6 +1164,7 @@ static id nvmtl_refuse_before_init(id obj)
         return nil;
     }
     nvmtl_gl_caps_enable();
+#ifdef NVMTL_ENABLE_NVIDIA
     if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
         nvmtl_nvdec_register();
         nvmtl_nvenc_register();
@@ -1163,6 +1172,7 @@ static id nvmtl_refuse_before_init(id obj)
         nvmtl_nvenc_hevc_register();
         nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
     }
+#endif
     /* the IntelXe codecs (AV1 decoder, HEVC/H.264 encoders) are registered at load, not here: nvmtl_intelxecodecs_at_load */
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {
@@ -2263,8 +2273,10 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     if (!fns) return nvmtl_fail(err, @"newLibraryWithData: translation produced nothing");
     NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = nvmtl_externs_of_airs(airs);
     lib->_raw = bytes;
+#ifdef NVMTL_ENABLE_NVIDIA
     nvmtl_vendor_compile_airs((NSDictionary<NSString *, NSString *> *)airs,
                               (NSDictionary<NSString *, NSString *> *)stages);
+#endif
     return lib; }
 - (id<MTLLibrary>)nvmtlBridgeAppleLibrary:(id)apple what:(const char *)what error:(NSError **)err {
     if (!apple) return nil;
@@ -2902,6 +2914,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
             @"newComputePipelineState: REFUSED - this function is not ours: %s", object_getClassName(fn)]);
     NVMTLFunction *f = (NVMTLFunction *)fn;
     if (f && f->_needsLink) { NSError *le = nil; id<MTLFunction> lk = nvmtl_link_stage(fn, nil, nil, &le); if (!lk) { if (err) *err = le; return nil; } f = (NVMTLFunction *)lk; fn = lk; }
+#ifdef NVMTL_ENABLE_NVIDIA
     // Machine code compiled ahead of time (NVMTLSass.m), from the linker or looked up for this function, runs
     // instead of a Vulkan pipeline, which is then never built for it.
     id sass = f ? (f->_sassKernel ?: nvmtl_sass_kernel_for_function(f)) : nil;
@@ -2912,6 +2925,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
               f->_fname.UTF8String, (__bridge void *)ps);
         return ps;
     }
+#endif
     if (!f || !f->_spirv) return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
     if (f.functionType != MTLFunctionTypeKernel) {
         nvlog("newComputePipelineState: \"%s\" is a %s, not a kernel — REFUSED",
@@ -2929,8 +2943,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     strlcpy(ps->_p.ktname, f->_fname.UTF8String ?: "?", sizeof ps->_p.ktname);
     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
           f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
+#ifdef NVMTL_ENABLE_NVIDIA
     nvmtl_vendor_attach_sass(self, ps, f);
     { id apple = nvmtl_vendor_apple_pipeline(self, f); if (apple) return apple; }
+#endif
     return ps; }
 
 - (BOOL)supportsRaytracing { return nvmtl_vk_rt_available() != 0; }
@@ -3361,7 +3377,9 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 #import "NVMTLFreeWakeup.m"
 #import "NVMTLEmbedded.m"
 #import "NVMTLMetal4.m"
+#ifdef NVMTL_ENABLE_NVIDIA
 #import "NVMTLVendorCompiler.m"
+#endif
 #include "nvmtl_vk.c"
 // Query the ICD's physical-device metadata only when starting a capture.
 static bool p10_mtl_device(void) {
@@ -3370,4 +3388,6 @@ static bool p10_mtl_device(void) {
     pvkGetPhysicalDeviceProperties(g_pdev, &props);
     return props.vendorID == 0x8086 && props.deviceID == 0x7d55;
 }
+#ifdef NVMTL_ENABLE_NVIDIA
 #import "NVMTLSass.m"
+#endif

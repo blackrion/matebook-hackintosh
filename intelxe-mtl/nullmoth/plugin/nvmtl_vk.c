@@ -8118,6 +8118,7 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
     return found;
 }
 
+#ifdef NVMTL_ENABLE_NVIDIA
 int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
                                const void *sass, uint32_t sass_len,
                                uint32_t regs, uint32_t smem, uint32_t barriers, uint32_t nparams,
@@ -8180,6 +8181,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
                 nparams ? (unsigned long long)params[0] : 0ull);
     return 0;
 }
+#endif
 
 /* NVMTL_KTIME=1: a timestamp pair around each compute dispatch (64 per command buffer), summed per kernel and logged every
    5 s as "KTIME": dispatches, GPU time per dispatch, threadgroup size, threads per dispatch, the share of the wall the

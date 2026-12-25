@@ -3285,6 +3285,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
         }
         [t writeToFile:[dumpDir stringByAppendingFormat:@"/%@.fc.txt", fn->_fname] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     }
+#ifdef NVMTL_ENABLE_NVIDIA
     // Machine code compiled ahead of time for exactly this link (kernel AIR, chosen bodies, constants) runs
     // instead of a translation: the kernels that have it are the ones the translator cannot express or
     // expresses slowly, and asking it first cost minutes on MPS's depthwise convolution.
@@ -3299,6 +3300,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
             return mf;
         }
     }
+#endif
     NSString *te = nil;
     NSData *spv = nvmtl_translate_link_cached(linked, fn->_stage, idx, sz, pay, k2, &te);
     free(idx); free(sz); free(bytes); free(pay);

@@ -99,55 +99,11 @@ Both chains were checked to reproduce those trees byte for byte.
 | `patches/0109` | ANV, descriptor buffers: a set offset given with a set layout without bindings (no stages) flagged nothing, so `push_constants.buffer.sets[]` kept the older offset; a later layout with stages at the same offset was "no change" and its stages read the set at the older offset (issue #9: RenderBox's Safari icon with table-pc on both stages, 3 of 168 draws in the capture). Per set, the stages not flagged at the last change are flagged when a later layout has them. Reproduction `user/tests/vulkan/vk_dbuf_empty_set.c`. The plugin avoids the case on its own (empty sets at offset 0 of a page, no region there). Platform independent; applies on `f01e9b07a91` and `intelxe.diff`. Built (15 Nov) on 0.1.6's ANV source (`intelxe.diff` + `0102`-`0106`, `0108`; the same build without `0109`, signed ad-hoc, is 0.1.6's `a8445ff70ac8` bit for bit): `f68d3153d1d7`. B580, 15 Nov: `vk_dbuf_empty_set` passes with it and fails with 0.1.6's ANV. In 0.1.7. Build the reproduction with `MESA=<mesa tree> user/tests/vulkan/build.sh` |
 | `patches/0110` | `util/anon_file` on macOS: when the per-user temporary directory refuses the file, `TemporaryItems` in it, before `/tmp`. Chrome 157's GPU process (`WebNNCompilerProcess` and `MacSandboxRestrictGpuDarwinUserDirs` on by default) may create files only there: ANV's state table failed, `vkCreateDevice` returned `VK_ERROR_INITIALIZATION_FAILED` and Chromium browsers had no Metal device (issue #11). Plain diff on the released tree (`intelxe.diff` carries it). |
 | `xe2-venc/` | the 18 commits from `62a38137177` to `2663375102e` (see Bases) |
-| `working-tree/macos-anv-62a38137177-worktree.diff` | the uncommitted state of the `macos-anv` tree on 2026-10-29, as a diff against `62a38137177`: `0007`, the descriptor free list in host memory, the query pool in system memory, host-visible video session memory, the memory budget floor and `anon_file` with `geteuid` |
-| `working-tree/xe2-venc-2663375102e-worktree.diff` | the uncommitted state of the video tree against `2663375102e`. This was the tree the system-wide `libvulkan_intel.dylib` of 2026-10-29 was built from (decode + HEVC encode, `0007`/`0008` included). |
 | `configure.sh`, `darwin-x86_64.ini` | meson setup for an x86_64 macOS ANV-only build |
-
-The `working-tree` diffs overlap with `0007`/`0008` and with each other. They are snapshots, not a series: use one of them, not both, and do not combine them with `0007`/`0008`.
 
 ## History: earlier installed libraries
 
-The sections below describe builds that were installed before the released prod9 build (`intelxe.diff`); they are
-kept to reproduce older measurements.
-
-### The library of 2026-10-30
-
-`5b2fba33` (installed 04:35): the 2026-10-29 library below, then `0019`, `0020`, `0022`, `0023`, `0024`, `0025`,
-`0026`, `0021`, `0040`–`0043`, `0050`, `0044` (that much was `d8860b17`), then `0045`, `0051`, `0046`, `0047`.
-
-To rebuild it (checked: the result is, file for file, the work tree `5b2fba33` was built from):
-
-```sh
-git clone https://gitlab.freedesktop.org/mesa/mesa.git && cd mesa
-git checkout -b intelxe f01e9b07a91f7e7ab730edfbb383b083f146067b
-git am <repo>/mesa/patches/000[1-6]-*.patch            # = 62a38137177
-git am <repo>/mesa/xe2-venc/*.patch                     # = 2663375102e
-git apply <repo>/mesa/working-tree/xe2-venc-2663375102e-worktree.diff   # contains 0007 and 0008
-for n in 0009 0010 0011 0013 0014 0012 0015 0016 0017 0018 0019 0020 0022 0023 0024 0025 0026 0021 \
-         0040 0041 0042 0043 0050 0044 0045 0051 0046 0047; do git apply <repo>/mesa/patches/$n-*.patch; done
-```
-
-Then configure with the options of the next section.
-
-### The library of 2026-10-29
-
-`venc2` + sv: the video tree (`xe2-venc` + `working-tree/xe2-venc-2663375102e-worktree.diff`) with `0009`, `0010`, `0011`
-applied (that is `venc2`, the base of the installed `libvulkan_intel.dylib`), then `0013` and `0014`, then `0012`,
-`0015`, `0016`, `0017` (installed as `mesa-rel-pkg-av1lf`, c5110e4283ba). Same meson options as below.
-
-### Reproducing the earlier video library
-
-```sh
-git clone https://gitlab.freedesktop.org/mesa/mesa.git && cd mesa
-git checkout -b intelxe f01e9b07a91f7e7ab730edfbb383b083f146067b
-git am <repo>/mesa/patches/000[1-6]-*.patch
-git am <repo>/mesa/xe2-venc/*.patch
-git apply <repo>/mesa/working-tree/xe2-venc-2663375102e-worktree.diff
-# configure.sh now sets the released options; for this tree override them (later -D options win). Not re-checked since
-# configure.sh moved to the released options.
-MESA_SRC=$PWD BUILD=build-rel-video <repo>/mesa/configure.sh -Dplatforms= -Dintel-rt=disabled -Dmesa-clc=auto -Dintel-internal-shaders=stub
-ninja -C build-rel-video src/intel/vulkan/libvulkan_intel.dylib
-```
+Earlier 2026-10-29/30 pre-release `working-tree/` snapshot diffs overlapped with `patches/0007`/`0008` and have been removed; use `apply.sh` (`intelxe.diff`) or the `patches/` + `xe2-venc/` series above.
 
 ## Meson options of the released build
 

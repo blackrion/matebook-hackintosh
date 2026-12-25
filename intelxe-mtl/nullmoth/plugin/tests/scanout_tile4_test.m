@@ -1,29 +1,4 @@
 // Offline, same build flags as surfimp_test.m. No driver or present client required.
-#ifdef NVMTL_TILE4_STUBS
-static nvmtl_surfimp fakeImport = {.busy=1};
-static nvmtl_surfimp *tileImport(IOSurfaceRef s) {
-    fakeImport.base = IOSurfaceGetBaseAddress(s); ++fakeImport.busy; return &fakeImport;
-}
-static nvk_cmdbuf *recorded;
-static nvk_image *targetImage, *sourceImage;
-static nvmtl_scanbuf *backing;
-static int sequence, submitResult;
-static int tileAlias(nvk_buffer *buf, nvk_image *dst) {
-    CHECK(buf == &backing->buf); targetImage = dst; sequence = 0;
-    *dst = (nvk_image){.img=(VkImage)2,.w=2880,.h=1920}; return 0;
-}
-static int tileCopy(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst) {
-    CHECK(!sequence && src==sourceImage && dst==targetImage); recorded=c; sequence=1; return 0;
-}
-static int tileFlush(nvk_cmdbuf *c, nvk_image *dst) {
-    CHECK(sequence==1 && recorded==c && dst==targetImage); sequence=2; return 0;
-}
-#define nvmtl_vk_image_create_buffer_alias_tiled(w,h,f,b,x,y,z,buf,m,p,d) tileAlias(buf,d)
-#define nvmtl_vk_cmd_copy_image_sub(c,s,a,b,x,y,d,...) tileCopy(c,s,d)
-#define nvmtl_vk_cmd_image_flush_scanout(c,d) tileFlush(c,d)
-#define nvmtl_vk_cmd_begin(q,c) 0
-#define nvmtl_vk_submit_wait_at(c,label) submitResult
-#else
 #define NVMTL_TILE4_TEST 1
 #import <IOKit/IOKitLib.h>
 #include <stdlib.h>
@@ -51,6 +26,26 @@ static kern_return_t scalar(io_connect_t c, uint32_t sel, const uint64_t *in, ui
 #define IOConnectCallScalarMethod scalar
 #import <NVMTLDevice.m>
 #undef IOConnectCallScalarMethod
+static nvmtl_surfimp fakeImport = {.busy=1};
+static nvmtl_surfimp *tileImport(IOSurfaceRef s) {
+    fakeImport.base = IOSurfaceGetBaseAddress(s); ++fakeImport.busy; return &fakeImport;
+}
+static nvk_cmdbuf *recorded;
+static nvk_image *targetImage, *sourceImage;
+static nvmtl_scanbuf *backing;
+static int sequence, submitResult;
+static int tileAlias(nvk_buffer *buf, nvk_image *dst) {
+    CHECK(buf == &backing->buf); targetImage = dst; sequence = 0;
+    *dst = (nvk_image){.img=(VkImage)2,.w=2880,.h=1920}; return 0;
+}
+static int tileCopy(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst) {
+    CHECK(!sequence && src==sourceImage && dst==targetImage); recorded=c; sequence=1; return 0;
+}
+static int tileFlush(nvk_cmdbuf *c, nvk_image *dst) {
+    CHECK(sequence==1 && recorded==c && dst==targetImage); sequence=2; return 0;
+}
+static int tileCmdBegin(nvk_queue *q, nvk_cmdbuf *c) { (void)q; (void)c; return 0; }
+static int tileSubmitWait(nvk_cmdbuf *c, const char *label) { (void)c; (void)label; return submitResult; }
 static void mockOpen(void) { g_nmxp = 42; }
 static int dedicated, allocations, destroyed;
 static void mockInit(void) { g_state = 1; }
@@ -318,6 +313,14 @@ static int transientProbe(void) {
     return s == 0 ? -1 : (s == 1 ? 1 : -1);
 }
 int main(void) {
+    g_nvmtl_tile4_hooks = (nvmtl_tile4_test_hooks){
+        .surf_import = tileImport,
+        .tile_alias = tileAlias,
+        .tile_copy = tileCopy,
+        .tile_flush = tileFlush,
+        .cmd_begin = tileCmdBegin,
+        .submit_wait = tileSubmitWait,
+    };
     nvmtl_tile4_poll poll = NVMTL_TILE4_POLL_INIT;
     CHECK(!nvmtl_tile4_refresh(&poll, 0, alternatingProbe));
     CHECK(!nvmtl_tile4_refresh(&poll, 999999999, alternatingProbe) && pollCount == 1);
@@ -359,4 +362,3 @@ int main(void) {
     CHECK(!d.flush && d.host == &host && d.scan == &sb.buf);
     puts("scanout_tile4_test OK");
 }
-#endif

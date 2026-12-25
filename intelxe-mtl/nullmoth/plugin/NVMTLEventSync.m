@@ -769,7 +769,7 @@ static void nvmtl_fold_reserve_locked(NVMTLSubmissionPart *part, nvmtl_scanout *
 }
 #ifdef NVMTL_TILE4_TEST
 #define nvmtl_surfout_fold() true
-#define nvmtl_surfimp_get(s,w) tileImport(s)
+#define nvmtl_surfimp_get(s,w) g_nvmtl_tile4_hooks.surf_import(s)
 #define nvmtl_vk_cmd_image_to_host_scan(...) 0
 #endif
 static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
