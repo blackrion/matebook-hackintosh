@@ -74,6 +74,7 @@ static uint64_t gSVBytes;
 static std::mutex surfLock;
 static auto *gSurfLock = &surfLock;
 static void wakeAll() { assert(!held); }
+static void wakeSurface() { assert(!held && !surfHeld); }
 using thread_t = void *;
 static thread_local int task;
 static void *current_task() { return &task; }

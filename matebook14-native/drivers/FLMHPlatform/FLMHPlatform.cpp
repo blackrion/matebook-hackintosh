@@ -25,7 +25,9 @@
 #include <IOKit/IOService.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <kern/thread_call.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
+#include "FLMHSmcSensors.hpp"
 #include "hwp_math.h"
 #include "smc_telemetry.h"
 #include "kbd.h"
@@ -83,6 +85,7 @@ struct alignas(64) FlmhPerCpu {
     uint64_t smi, lastAbs, maxGapAbs, maxGapAt;
     uint64_t calls, skipNoHwp, skipPkg, skipNotHigher, rescaled;
     uint64_t lastReq, lastCap, lastPkgReq;
+    uint64_t lastXcpmReq, lastWrittenReq;
     uint32_t hwpHighestCached, highestApplied;
 };
 static FlmhPerCpu gCpu[kMaxCpu];
@@ -127,24 +130,28 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
         record(cpu.lastCap, cap);
     }
     const uint32_t highest = cpu.hwpHighestCached;
-    const uint64_t pkg0 = gHasHwpPkg && (v0 & FLMH_HWP_PKG_CONTROL) ? rdmsr64(MSR_HWP_REQUEST_PKG) : 0;
+    uint64_t lastWritten = tracked ? sample(cpu.lastWrittenReq) : 0;
+    const uint64_t baseReq = flmh_hwp_resolve_base(v0, &cpu.lastXcpmReq, &lastWritten);
+    const uint64_t pkg0 = gHasHwpPkg && (baseReq & FLMH_HWP_PKG_CONTROL) ? rdmsr64(MSR_HWP_REQUEST_PKG) : 0;
     record(cpu.lastReq, v0);
     record(cpu.lastPkgReq, pkg0);
-    if (v0 & FLMH_HWP_PKG_CONTROL) countCall(cpu.skipPkg);
-    else if (highest <= ((v0 >> 8) & 0xff)) countCall(cpu.skipNotHigher);
+    if (baseReq & FLMH_HWP_PKG_CONTROL) countCall(cpu.skipPkg);
+    else if (highest <= ((baseReq >> 8) & 0xff)) countCall(cpu.skipNotHigher);
     const int on = __atomic_load_n(&gOn, __ATOMIC_RELAXED);
     const int ac = __atomic_load_n(&gAcOnline, __ATOMIC_RELAXED);
     const int eppAc = __atomic_load_n(&gEpp, __ATOMIC_RELAXED);
     const int eppBat = __atomic_load_n(&gEppBat, __ATOMIC_RELAXED);
+    uint64_t nv = baseReq;
     if (gTurboMax && (on || eppAc >= 0 || eppBat >= 0)) {
-        const uint64_t nv = flmh_hwp_rescale_scaled(v0, pkg0, on ? highest : 0, gTurboMax, ac, eppAc, eppBat);
-        if (nv != v0) {
-            wrmsr64(MSR_HWP_REQUEST, nv);
-            countCall(cpu.rescaled);
-            if (on && ((nv >> 8) & 0xff) == highest && highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
-                __atomic_store_n(&cpu.highestApplied, highest, __ATOMIC_RELAXED);
-        }
+        nv = flmh_hwp_rescale_scaled(baseReq, pkg0, on ? highest : 0, gTurboMax, ac, eppAc, eppBat);
     }
+    if (nv != v0) {
+        wrmsr64(MSR_HWP_REQUEST, nv);
+        countCall(cpu.rescaled);
+        if (on && ((nv >> 8) & 0xff) == highest && highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
+            __atomic_store_n(&cpu.highestApplied, highest, __ATOMIC_RELAXED);
+    }
+    if (tracked) record(cpu.lastWrittenReq, nv != baseReq ? nv : 0ULL);
     return r;
 }
 
@@ -172,14 +179,17 @@ static mach_vm_address_t findSite(mach_vm_address_t base)
 }
 
 // XCPM's idle table for the spoofed CPU: 24-byte entries, MWAIT hint at +4, enable at +8.  On the FLMH spoof the
-// entries 0/2/6 are expected to be C10 (0x60), C8 (0x40) and C3 (0x10); anything else is left alone.
+// entries 0/2/6 are expected to be C10 (0x60), C8 (0x40) and C3 (0x10).  Tahoe 25G342 ships with all 8 states
+// already enabled natively (1,1,1): C8/C10 are active without kernel patching and must not be downgraded.
 static int cstSet(bool on)
 {
     uint8_t *tab = gCstTablePtr ? *reinterpret_cast<uint8_t **>(gCstTablePtr) : nullptr;
     if (!tab) return 2;
     auto hint = [&](int i) { return *reinterpret_cast<volatile uint32_t *>(tab + i * 24 + 4); };
     auto en = [&](int i) { return reinterpret_cast<volatile uint32_t *>(tab + i * 24 + 8); };
-    if (!flmh_idle_valid(hint(0),hint(2),hint(6),*en(0),*en(2),*en(6))) return 3;
+    const FlmhIdleLayout layout = flmh_idle_layout(hint(0), hint(2), hint(6), *en(0), *en(2), *en(6));
+    if (layout == FLMH_IDLE_INVALID) return 3;
+    if (layout == FLMH_IDLE_ALL_ENABLED) return on ? 1 : 5;
     const uint32_t want = on ? 1 : 0;
     if (*en(0) == want && *en(2) == want && *en(6) == !want) return on ? 1 : 0;
     if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) return 4;
@@ -200,6 +210,10 @@ static void cstDescribe()
         if (w <= 0) break;
         n += (size_t)w;
     }
+    auto hint = [&](int i) { return *reinterpret_cast<volatile uint32_t *>(tab + i * 24 + 4); };
+    auto en = [&](int i) { return *reinterpret_cast<volatile uint32_t *>(tab + i * 24 + 8); };
+    if (gCst == 0 && flmh_idle_layout(hint(0), hint(2), hint(6), en(0), en(2), en(6)) == FLMH_IDLE_ALL_ENABLED)
+        gCst = 1;
 }
 
 static int msrPl1Apply(int watts)
@@ -228,6 +242,30 @@ static void updatePowerSourceFor(IOService *svc)
     IOLockLock(gPsLock);
     if (gPsProvider == svc) __atomic_store_n(&gAcOnline, val, __ATOMIC_RELEASE);
     IOLockUnlock(gPsLock);
+}
+
+static void refreshPowerSource()
+{
+    if (!gPsLock) return;
+    IOLockLock(gPsLock);
+    IOService *svc = gPsProvider;
+    if (svc) svc->retain();
+    IOLockUnlock(gPsLock);
+    if (svc) {
+        updatePowerSourceFor(svc);
+        svc->release();
+    }
+}
+
+void flmhPlatformPowerState(bool awake)
+{
+    if (!awake) return;
+    // Clear shadow markers so post-wake HWP writes re-sync against hardware MSRs.
+    for (auto &cpu : gCpu) record(cpu.lastWrittenReq, 0);
+    refreshPowerSource();
+    const int pl1Want = __atomic_load_n(&gPl1Want, __ATOMIC_ACQUIRE);
+    if (gRoute == 1 && pl1Want >= (int)kPl1MinW && pl1Want <= (int)kPl1MaxW)
+        (void)msrPl1Apply(pl1Want);
 }
 
 static IOReturn onPowerSourceMsg(void *, void *, UInt32 messageType, IOService *provider, void *, vm_size_t)
@@ -335,7 +373,7 @@ static int sysctlMsrPl1 SYSCTL_HANDLER_ARGS
     if (err || !req->newptr) return err;
     if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
     err = msrPl1Apply(v);
-    if (!err) gPl1Want = v;
+    if (!err) __atomic_store_n(&gPl1Want, v, __ATOMIC_RELEASE);
     return err;
 }
 
@@ -546,9 +584,15 @@ static int sysctlCst SYSCTL_HANDLER_ARGS
     int err = SYSCTL_OUT(req, &v, sizeof(v));
     if (err || !req->newptr) return err;
     if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
-    gCstWant = v != 0;
-    gCst = cstSet(gCstWant);
+    const bool want = v != 0;
+    const int rc = cstSet(want);
     cstDescribe();
+    if (rc == 5) {
+        gCst = 1;
+        return ENOTSUP;
+    }
+    gCstWant = want;
+    gCst = rc;
     return gCst >= 2 ? EIO : 0;
 }
 

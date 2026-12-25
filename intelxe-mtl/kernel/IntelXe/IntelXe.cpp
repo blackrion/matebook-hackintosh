@@ -493,9 +493,13 @@ void IntelXe::sensorsSampleLocked(XeSensorsSample *x)
 		return;
 	}
 	xeSensorsBegin(*x, INTELXE_SENSORS_OK, ns);
+	// Intentionally read without forcewake: sensors/sensors_raw are world-readable polling sysctls under gDevLock, so
+	// taking forcewake here would wake the GT out of RC6 on every sample and risk 50 ms busy-wait ack stalls.
+	// MTL_MIRROR_TARGET_WP1 (0xc60, bits 12:9) and GT_CORE_STATUS (0x138060, bits 2:0, >= 0x40000) both report RC6
+	// without forcewake, allowing xeSensorsSetRegs to distinguish RC6 sleep from a 0 MHz fault.
 	const bool hasTemp = gXePlat && gXePlat->hasMbxThermalInfo;
 	xeSensorsSetRegs(*x, rd(0xc60), rd(0xa008), rd(0x138000), hasTemp ? rd(BMG_PACKAGE_TEMPERATURE) : 0,
-		hasTemp ? rd(BMG_VRAM_TEMPERATURE) : 0, hasTemp);
+		hasTemp ? rd(BMG_VRAM_TEMPERATURE) : 0, hasTemp, hasTemp ? 0 : rd(0x138060));
 	if (x->s.state != INTELXE_SENSORS_OK) return;
 	engActSample(&x->s);
 	uint32_t rpe = 0, min = 0, max = 0;
@@ -1153,6 +1157,7 @@ uint32_t xeGucSubmitVersion() {
 }
 
 static bool gHasClflushopt;
+static bool gNvramCrumb;   // opt-in (-intelxe_nvram_crumb): persist shutdown stages to SPI Flash NVRAM
 
 static bool cpuHasClflushopt() {
 	uint32_t maxLeaf, ebx, ecx, edx;
@@ -1176,6 +1181,7 @@ bool IntelXe::start(IOService *provider) {
 	if (intelxeBootArg("IntelXe", "-intelxe_nowhitelist", dummy, sizeof(dummy))) gNonpriv = 0;   // rb7p: no NONPRIV slots (as rb7o)
 	if (intelxeBootArg("IntelXe", "-intelxe_noggttwa", dummy, sizeof(dummy))) gGgttWa = 0;   // ggttwa: Wa_22019338487 off
 	if (intelxeBootArg("IntelXe", "-intelxe_default_lrc", dummy, sizeof(dummy))) gDefaultLrc = 1;   // waaudit
+	if (intelxeBootArg("IntelXe", "-intelxe_nvram_crumb", dummy, sizeof(dummy))) gNvramCrumb = true;
 	{
 		int ws = 0;   // waaudit: debug.intelxe.wa_skip at boot
 		if (intelxeBootArg("IntelXe", "intelxe_wa_skip", &ws, sizeof(ws))) gWaSkip = ws;
@@ -1254,8 +1260,6 @@ bool IntelXe::start(IOService *provider) {
 		extern void xeUmaInitAnchors();
 		xeUmaInitAnchors();
 		gDispBoostMisses = 2;
-		gDispBoostHoldMs = 500;
-		gDispBoostHoldMaxMs = 2000;
 	}
 	gHasClflushopt = cpuHasClflushopt();
 	if (plat->graphicsVerx100 < 2000) gGpgpuPreempt = 0;   // no Xe2 FFSC_PERCTX_PREEMPT_CTRL
@@ -2592,16 +2596,18 @@ void IntelXe::bringUpAsync() {
 	if (!upCall)
 		upCall = thread_call_allocate_with_options([](thread_call_param_t p0, thread_call_param_t) {
 			auto *d = static_cast<IntelXe *>(p0);
-			// how the previous shutdown went (intelxeCrumb), then cleared for this run; NVRAM is published after IntelXe
-			// starts (it loads early from OpenCore), so it is waited for here
+			// Wait for IODTNVRAM so bootGuardDecide can read guard keys. Only read/clear the shutdown crumb when
+			// -intelxe_nvram_crumb is enabled (avoids unnecessary SPI Flash NVRAM writes on every normal boot).
 			if (IOService *nv = IOService::waitForMatchingService(IOService::serviceMatching("IODTNVRAM"), 10000000000ull)) {
-				OSObject *prev = nv->copyProperty("intelxe-shutdown");
-				if (auto *str = OSDynamicCast(OSString, prev)) say("previous shutdown: IntelXe reached \"%s\"\n", str->getCStringNoCopy());
-				else if (auto *dd = OSDynamicCast(OSData, prev))
-					say("previous shutdown: IntelXe reached \"%.*s\"\n", (int)dd->getLength(), static_cast<const char *>(dd->getBytesNoCopy()));
-				else say("previous shutdown: no IntelXe record\n");
-				OSSafeReleaseNULL(prev);
-				nv->removeProperty("intelxe-shutdown");
+				if (gNvramCrumb) {
+					OSObject *prev = nv->copyProperty("intelxe-shutdown");
+					if (auto *str = OSDynamicCast(OSString, prev)) say("previous shutdown: IntelXe reached \"%s\"\n", str->getCStringNoCopy());
+					else if (auto *dd = OSDynamicCast(OSData, prev))
+						say("previous shutdown: IntelXe reached \"%.*s\"\n", (int)dd->getLength(), static_cast<const char *>(dd->getBytesNoCopy()));
+					else say("previous shutdown: no IntelXe record\n");
+					if (prev) nv->removeProperty("intelxe-shutdown");
+					OSSafeReleaseNULL(prev);
+				}
 				nv->release();
 			}
 			d->bootGuardDecide();   // NVRAM is up (or did not come in 10 s: nothing read, a normal boot)
@@ -2900,9 +2906,11 @@ int IntelXe::gpuResume() {
 
 // System power-off and restart (registerPrioritySleepWakeInterest): quiesce before the platform goes down. Sleep
 // messages are acknowledged without action (suspend/resume is setPowerState's job).
-// The shutdown stages IntelXe reached, in NVRAM ("nvram intelxe-shutdown"; the next start reports it in debug.intelxe.state):
-// whether a power-off that did not finish cleanly stopped in IntelXe or after it.
+// Always logs shutdown progress via IOLog/kprintf; only writes & syncs SPI Flash NVRAM ("intelxe-shutdown") when
+// explicitly enabled with boot-arg -intelxe_nvram_crumb to avoid wearing out motherboard SPI Flash on every reboot.
 void intelxeCrumb(const char *stage) {
+	LOG("shutdown: %s", stage);
+	if (!gNvramCrumb) return;
 	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
 	if (!o) return;
 	if (OSString *v = OSString::withCString(stage)) {

@@ -57,6 +57,7 @@
 #include "xe_engact.h"      // engact: the GuC's engine activity statistics (sensors_raw v2)
 #include "xe_barrevoke.h"   // bar_revoke: CPU-mapped BOs leave the BAR window, their mappings redirected
 #include "xe_waitlat.h"     // dispatchlat: sync_spin_us, irq_wake
+#include "xe_waitchan.h"    // precision partitioned wait/wake hub (eliminates global gWakeGen thundering herd)
 #include "xe_catdiag.h"     // catdiag: the CAT dump's event timeline (diagnostic build)
 #include "xe_preempt.h"     // catpatch: debug.intelxe.gpgpu_preempt, the saved CS_CHICKEN1 of render contexts
 
@@ -80,6 +81,7 @@ static bool requestReset(const char *why) {
 	return true;
 }
 static volatile uint32_t gWakeGen;
+static XeWaitHub gWaitHub;
 IntelXeStats gStats;
 
 // ─── small growable handle table (handle = index + 1) ─────────────────────────────────────────────────────────────
@@ -336,22 +338,60 @@ void xeDiagH2g(uint32_t gt, const uint32_t *a, uint32_t len) {
 	dgPut(gDgGuc, kDgH2g, (uint16_t)(gt ? 1 : 0), 0, 0, 0, act, id, act == 0x1001 && len > 2 ? a[2] : 0);
 }
 
-// Every waiter sleeps on one generation counter; anything that may complete a wait bumps it (interrupt, G2H, syncobj
-// changes, queue teardown). The waiter reads the generation before testing its condition and sleeps only if it has not
-// moved, under gWaitLock, so no wakeup is lost between the test and the sleep.
-// dispatchlat: atomic, as the interrupt filter (xeIrqFilter, irq_wake) bumps it too without gWaitLock; a lost increment
-// could leave a waiter that read the filter's value asleep through this wakeup.
-static inline void publishWake(uint64_t *at, uint32_t *gen) {
-	IOLockLock(gWaitLock);
-	const auto next = __atomic_add_fetch(&gWakeGen, 1, __ATOMIC_SEQ_CST);
-	if (at) { *gen=next; *at=nowNs(); }
-	IOLockWakeup(gWaitLock, const_cast<uint32_t *>(&gWakeGen), false);
-	IOLockUnlock(gWaitLock);
-}
-static void wakeAll() { publishWake(nullptr,nullptr); }
+// Partitioned wait/wake hub (xe_waitchan.h): every sleeping waiter links a stack XeWaitNode under gWaitLock and
+// sleeps on its own address (&node), woken only by matching domain events (or wakeAll for lifecycle/reset/ban).
+// Opt-in primary-IRQ filter mode (xeIrqWakeActive) keeps sleeping on &gWakeGen so xeIrqFilter stays lock-free.
+struct XeSyncobj;
+static bool waitSlotReady(uint32_t slot, uint32_t gen, uint32_t seqno);
+static bool waitTlbReady(uint32_t seq);
 // dispatchlat (xe_waitlat.h): debug.intelxe.irq_wake, sync_spin_us; counters in debug.intelxe.waitlat_stats
 int gIrqWake = 0, gSyncSpinUs = 0;
 bool gIrqFilterOn = false;   // the filter source is installed (IntelXe::irqInit: -intelxe_irqfilter / intelxe-irqfilter=1)
+static inline void wakeNode(XeWaitNode *n) { IOLockWakeup(gWaitLock, n, true); }
+static inline void wakeLegacyIfFilter() {
+	if (xeIrqWakeActive(gIrqWake, gIrqFilterOn))
+		IOLockWakeup(gWaitLock, const_cast<uint32_t *>(&gWakeGen), false);
+}
+static inline void publishWake(uint64_t *at, uint32_t *gen, bool irqOnly = false) {
+	IOLockLock(gWaitLock);
+	const auto next = __atomic_add_fetch(&gWakeGen, 1, __ATOMIC_SEQ_CST);
+	if (at) { *gen=next; *at=nowNs(); }
+	if (irqOnly) gWaitHub.wakeIrqLocked(waitSlotReady, wakeNode);
+	else gWaitHub.wakeAllLocked(wakeNode);
+	wakeLegacyIfFilter();
+	IOLockUnlock(gWaitLock);
+}
+static void wakeAll() { publishWake(nullptr,nullptr,false); }
+static void wakeIrq(uint64_t *at = nullptr, uint32_t *gen = nullptr) { publishWake(at, gen, true); }
+static void wakeSyncTags(const uintptr_t *tags, uint32_t n) {
+	if (!n) return;
+	IOLockLock(gWaitLock);
+	__atomic_add_fetch(&gWakeGen, 1, __ATOMIC_SEQ_CST);
+	gWaitHub.wakeSyncLocked(tags, n, wakeNode);
+	wakeLegacyIfFilter();
+	IOLockUnlock(gWaitLock);
+}
+static void wakeSync(const XeSyncobj *so) {
+	if (!so) return;
+	const uintptr_t tag = reinterpret_cast<uintptr_t>(so);
+	wakeSyncTags(&tag, 1);
+}
+static void wakeTlb() {
+	IOLockLock(gWaitLock);
+	__atomic_add_fetch(&gWakeGen, 1, __ATOMIC_SEQ_CST);
+	gWaitHub.wakeTlbLocked(waitTlbReady, wakeNode);
+	wakeLegacyIfFilter();
+	IOLockUnlock(gWaitLock);
+}
+static void wakeSurface() {
+	IOLockLock(gWaitLock);
+	gWaitHub.wakeSurfaceLocked(wakeNode);
+	if (xeIrqWakeActive(gIrqWake, gIrqFilterOn)) {
+		__atomic_add_fetch(&gWakeGen, 1, __ATOMIC_SEQ_CST);
+		IOLockWakeup(gWaitLock, const_cast<uint32_t *>(&gWakeGen), false);
+	}
+	IOLockUnlock(gWaitLock);
+}
 static XeWaitLatStats gWl;
 static void wlAdd(uint64_t *c, uint64_t v) { __atomic_fetch_add(c, v, __ATOMIC_RELAXED); }
 
@@ -832,6 +872,14 @@ static bool bcsFailed(const XeFence &f) {
 		if (b.failed({f.slot, f.gen, f.seqno})) return true;
 	}
 	return false;
+}
+static bool waitSlotReady(uint32_t slot, uint32_t gen, uint32_t seqno) {
+	if (!gSeqnoMem || gWedged || slot >= kSlots) return true;
+	const XeFence f {0, slot, gen, seqno};
+	if (bcsFailed(f)) return true;
+	if (gSlotGen[slot] != gen) return true;
+	if (gSlotBanGen[slot] == gen && (int32_t)(gSlotBanSeq[slot] - seqno) >= 0) return true;
+	return (int32_t)(seqnoOf(slot) - seqno) >= 0;
 }
 static bool fenceSignaled(const XeFence &f);
 static bool fenceSampled(const XeFence &f, XeSyncSample *sample) {
@@ -1409,13 +1457,15 @@ enum WaitKind : uint8_t {
 // interrupt on its way nor G2H read here explains is counted as missed (debug.intelxe.stats). Without interrupts: poll
 // every 5 us for ~0.5 ms, then every 1 ms.
 static void tlbStallCheck(uint64_t deadline = 0);
-template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutAbs, WaitKind kind, F done, xev2::Completion *trace) {
+template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutAbs, WaitKind kind, F done, xev2::Completion *trace,
+	const XeWaitTarget *targetPtr = nullptr, const uint32_t *syncGenPtr = nullptr) {
 	auto *stats = !gXePlat->isDgfx && (kind == kWaitSync || kind == kWaitKernel || kind == kWaitSurface)
 		? &XeSegments::waits[kind == kWaitSync ? 0 : kind == kWaitKernel ? 1 : 2] : nullptr;
 	const uint64_t start = stats ? nowNs() : 0;
 	bool polled = false;
 	for (uint32_t i = 0;; i++) {
-		const uint32_t gen = gWakeGen;
+		const uint32_t gen = __atomic_load_n(&gWakeGen, __ATOMIC_ACQUIRE);
+		XeWaitSnap snap = gWaitHub.captureBase();
 		__asm__ volatile("" : : : "memory");
 		if (done()) {
 			if (trace) trace->predicate=nowNs();
@@ -1428,6 +1478,11 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 			if (stats) stats->timeout.elapsed(start, now);
 			return ETIME;
 		}
+		XeWaitTarget target = targetPtr ? *targetPtr
+			: kind == kWaitSurface ? XeWaitTarget::surface()
+			: kind == kWaitTlb ? XeWaitTarget::tlb()
+			: XeWaitTarget::global();
+		if (syncGenPtr) snap.syncGen = *syncGenPtr;
 		if (trace) {
 			if (i && trace->sleep) {
 				trace->ns=now;
@@ -1441,30 +1496,38 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 		polled = false;
 		const auto owner = c ? clientDrop(c) : XeBatch::Owner{};
 		int r = THREAD_AWAKENED;
+		auto doSleep = [&](uint64_t abs) {
+			const bool legacyFilter = xeIrqWakeActive(gIrqWake, gIrqFilterOn);
+			IOLockLock(gWaitLock);
+			if (legacyFilter) {
+				if (gWakeGen == gen) {
+					if (stats) sleepAt = nowNs();
+					r = IOLockSleepDeadline(gWaitLock, const_cast<uint32_t *>(&gWakeGen), abs, THREAD_ABORTSAFE);
+					if (trace) trace->resume=nowNs(); // includes re-taking gWaitLock
+				}
+			} else if (gWaitHub.shouldSleepLocked(target, snap, waitSlotReady, waitTlbReady)) {
+				XeWaitNode node;
+				node.target = target;
+				gWaitHub.linkLocked(&node);
+				if (stats) sleepAt = nowNs();
+				r = IOLockSleepDeadline(gWaitLock, &node, abs, THREAD_ABORTSAFE);
+				if (trace) trace->resume=nowNs(); // includes re-taking gWaitLock
+				gWaitHub.unlinkLocked(&node);
+			}
+			IOLockUnlock(gWaitLock);
+		};
 		if (gDev->irqOn) {
 			uint64_t until = now + 2000000ull, abs;
 			if ((uint64_t)timeoutAbs < until) until = (uint64_t)timeoutAbs;
 			nanoseconds_to_absolutetime(until, &abs);
-			IOLockLock(gWaitLock);
-			if (gWakeGen == gen) {
-				if (stats) sleepAt = nowNs();
-				r = IOLockSleepDeadline(gWaitLock, const_cast<uint32_t *>(&gWakeGen), abs, THREAD_ABORTSAFE);
-				if (trace) trace->resume=nowNs(); // includes re-taking gWaitLock
-			}
-			IOLockUnlock(gWaitLock);
+			doSleep(abs);
 		} else if (i < 100) {
 			IODelay(5);
 		} else {   // without interrupts: 1 ms sleeps, interruptible like the interrupt path (IOSleep is THREAD_UNINT, and
 			// a signalled process then never leaves a wait whose end only its own teardown would bring)
 			uint64_t abs;
 			nanoseconds_to_absolutetime(now + 1000000ull, &abs);
-			IOLockLock(gWaitLock);
-			if (gWakeGen == gen) {
-				if (stats) sleepAt = nowNs();
-				r = IOLockSleepDeadline(gWaitLock, const_cast<uint32_t *>(&gWakeGen), abs, THREAD_ABORTSAFE);
-				if (trace) trace->resume=nowNs(); // includes re-taking gWaitLock
-			}
-			IOLockUnlock(gWaitLock);
+			doSleep(abs);
 		}
 		const uint64_t awake = stats ? nowNs() : 0;
 		if (trace) {
@@ -1486,7 +1549,10 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 			polled = true;
 			// on its way: a wakeup that came as the deadline fired (the sleep then reports a timeout), or an interrupt
 			// pending in the hardware or being handled
-			const bool inflight = gDev->irqOn && (gWakeGen != gen || gDev->irqActive || gDev->irqPending());
+			const bool inflight = gDev->irqOn &&
+				(__atomic_load_n(&gWaitHub.irqGen, __ATOMIC_ACQUIRE) != snap.irqGen ||
+				 __atomic_load_n(&gWaitHub.globalGen, __ATOMIC_ACQUIRE) != snap.globalGen ||
+				 gDev->irqActive || gDev->irqPending());
 			const uint32_t g2h = gStats.g2h[0] + gStats.g2h[1];
 			gDev->gucPoll();
 			tlbStallCheck(gXePlat->isDgfx ? 0 : uint64_t(timeoutAbs));   // rb8d: an invalidation the GuC never answered
@@ -1561,6 +1627,8 @@ bool IntelXe::slpcSet(uint32_t id, uint32_t value) {
 
 // slpcboost (xe_slpcboost.h): the lease, the GT's limits as slpcParams last read them (MHz) and the timer. gDevLock.
 static XeSlpcBoost gBoost;
+static bool gSwapActive;
+static uint64_t gSwapLastEnter, gSwapSuppressedUntil;
 static uint32_t gSlpcRpn, gSlpcRp0, gSlpcRpe;
 static thread_call_t gBoostCall;
 static XeSlpcBounds slpcBounds() {
@@ -1638,6 +1706,9 @@ static XeDispGate dispGate();
 static void consumeSwap();
 static void boostSync(uint64_t now) {
 	if (gBoost.disp.swap.untilNs && (!gSwapHold || dispGate() != kXeDispGateOk)) gBoost.disp.swap.clear();
+	__atomic_store_n(&gSwapActive, gBoost.disp.swap.untilNs != 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&gSwapSuppressedUntil,
+		(gBoost.disp.a.holdUntilNs && !gBoost.disp.a.measuring) ? gBoost.disp.a.holdUntilNs : 0ull, __ATOMIC_RELEASE);
 	const XeSlpcBounds b = slpcBounds();
 	const uint32_t m = xeBoostToSend(gBoost, b, now), max = xeSlpcMaxToSend(gBoost, b);
 	if (m || max) {
@@ -1750,7 +1821,11 @@ static XeDispEvents gDispEvents;
 static uint64_t gDispDiscardThrough;
 static bool dispMtl() { return gXePlat && !gXePlat->isDgfx && gXePlat->graphicsVerx100 / 10 == 127; }
 static void boostSleep() {
-	if (dispMtl()) gDispDiscardThrough = nowNs();
+	if (dispMtl()) {
+		gDispDiscardThrough = nowNs();
+		__atomic_store_n(&gSwapActive, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&gSwapSuppressedUntil, 0ull, __ATOMIC_RELEASE);
+	}
 	xeBoostSleep(gBoost, nowNs());
 	slpcPublish();
 }
@@ -1837,12 +1912,22 @@ static XeDispAdaptCfg dispAdaptCfg(const XeSlpcBounds &b, uint32_t rpe) {
 int gSwapHold = 120, gSwapWake = 45, gSwapFloor, gSwapPeak;
 static uint64_t gSwapPending, gSwapDiscardThrough;
 bool xeDispSwapActivity() {
-	const uint64_t at = nowNs();
-	if (!xeSwapEnabled(dispMtl(), __atomic_load_n(&gSwapHold, __ATOMIC_ACQUIRE)) || !gDispCall) return false;
+	const int hold = __atomic_load_n(&gSwapHold, __ATOMIC_ACQUIRE);
+	if (!xeSwapEnabled(dispMtl(), hold) || !gDispCall) return false;
 	if (!__atomic_load_n(&gDispBoost, __ATOMIC_ACQUIRE)) return true;   // disabled: suppress legacy fallback too
+	const uint64_t at = nowNs();
+	const uint64_t supUntil = __atomic_load_n(&gSwapSuppressedUntil, __ATOMIC_ACQUIRE);
+	if (supUntil && at < supUntil) return true;
+	// While a swap lease is already active, coalesce redundant per-frame wakeups to hold/4 (still >= 3/4 hold margin).
+	if (__atomic_load_n(&gSwapActive, __ATOMIC_ACQUIRE)) {
+		const uint64_t prevEnter = __atomic_load_n(&gSwapLastEnter, __ATOMIC_ACQUIRE);
+		const uint64_t step = (uint64_t)(hold > 1000 ? 1000 : hold) * 250000ull;
+		if (prevEnter && at > prevEnter && at - prevEnter < step) return true;
+	}
 	uint64_t prev = __atomic_load_n(&gSwapPending, __ATOMIC_RELAXED);
 	while (prev < at) {
 		if (__atomic_compare_exchange_n(&gSwapPending, &prev, at, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+			__atomic_store_n(&gSwapLastEnter, at, __ATOMIC_RELEASE);
 			thread_call_enter(gDispCall);
 			break;
 		}
@@ -1857,13 +1942,23 @@ static void consumeSwap() {
 	static uint64_t last;
 	if (at <= gDispDiscardThrough || !xeSwapFresh(at, gSwapDiscardThrough, last)) return;
 	last = at;
-	const XeDispAdaptCfg c = dispAdaptCfg(slpcBounds(), gSlpcRpe);
+	const XeDispAdapt &a = gBoost.disp.a;
+	// Do not override adaptive hold-off (boost already proven ineffective for the active workload).
+	if (a.holdUntilNs && at < a.holdUntilNs && !a.measuring) {
+		gBoost.disp.swap.clear();
+		__atomic_store_n(&gSwapActive, false, __ATOMIC_RELEASE);
+		return;
+	}
+	const XeSlpcBounds b = slpcBounds();
+	const XeDispAdaptCfg c = dispAdaptCfg(b, gSlpcRpe);
 	const uint32_t top = c.steps[c.nSteps - 1];
-	uint32_t floor = gSlpcRpe ? (gSlpcRpe + top) / 150 * 50 : c.steps[0];
-	if (floor < gSlpcRpe) floor = gSlpcRpe;
+	// Auto steady floor stays at RPe/userFloor (800 MHz on MTL) so zero-miss light desktop does not pin 1000 MHz;
+	// only the brief idle-exit wake burst (disp_swap_wake_ms) lifts the clock, unless disp_swap_floor_mhz is explicit.
+	uint32_t floor = gSlpcRpe ? gSlpcRpe : xeSlpcUserFloor(b);
 	if (gSwapFloor) floor = (uint32_t)gSwapFloor;
 	const uint32_t wake = gSwapPeak ? (uint32_t)gSwapPeak : c.nSteps > 2 ? c.steps[1] : (floor + top) / 2;
 	gBoost.disp.swap.activity(true, dispGate(), at, gSwapHold, gSwapWake, floor, wake);
+	__atomic_store_n(&gSwapActive, gBoost.disp.swap.untilNs != 0, __ATOMIC_RELEASE);
 }
 
 static void dispRun(thread_call_param_t, thread_call_param_t) {
@@ -1899,9 +1994,12 @@ static void dispRun(thread_call_param_t, thread_call_param_t) {
 	}
 	if (misses <= 0 || !gDispBoostAdapt) xeDispAdaptOff(gBoost.disp, now);   // switched off since: its lease ends
 	if (idle && !xeSwapEnabled(mtl, gSwapHold)) {   // legacy idle exit only
-		if (mtl) xeDispForgetMtl(gBoost.disp.a);
-		const int ims = gDispBoostIdleMs < 10 ? 10 : gDispBoostIdleMs > 1000 ? 1000 : gDispBoostIdleMs;
-		xeDispMiss(gBoost.disp, now, (uint64_t)ims * 1000000ull, 1, mhz, g);
+		const XeDispAdapt &a = gBoost.disp.a;
+		const bool heldMtl = mtl && a.holdUntilNs && now < a.holdUntilNs && !a.measuring;
+		if (!heldMtl) {
+			const int ims = gDispBoostIdleMs < 10 ? 10 : gDispBoostIdleMs > 1000 ? 1000 : gDispBoostIdleMs;
+			xeDispMiss(gBoost.disp, now, (uint64_t)ims * 1000000ull, 1, mhz, g);
+		}
 	}
 	boostSync(now);
 	slpcPublish();
@@ -1930,7 +2028,11 @@ static void discardDisplay(uint64_t now, bool swapOnly) {
 	if (dispMtl()) {
 		gSwapDiscardThrough = now;
 		__atomic_exchange_n(&gSwapPending, 0ull, __ATOMIC_ACQ_REL);
-		if (!swapOnly) gDispDiscardThrough = now;
+		__atomic_store_n(&gSwapActive, false, __ATOMIC_RELEASE);
+		if (!swapOnly) {
+			gDispDiscardThrough = now;
+			__atomic_store_n(&gSwapSuppressedUntil, 0ull, __ATOMIC_RELEASE);
+		}
 	}
 	__atomic_exchange_n(&gDispIdlePending, 0u, __ATOMIC_ACQ_REL);
 	if (swapOnly) gBoost.disp.swap.stop();
@@ -2502,7 +2604,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 	const uint32_t size = 0x8000;
 	flushRange(base + 0x800, 64);
 	const uint32_t tail = desc[1], status = desc[2];
-	bool wake = false, kick = false, watch = false;
+	bool wake = false, wakeTlbOnly = false, kick = false, watch = false;
 	static uint32_t lastStatus[2];
 	if (status != lastStatus[g]) {   // g2h_read: OVERFLOW/UNDERFLOW/MISMATCH mean corruption, DISABLED a stopped GuC
 		lastStatus[g] = status;
@@ -2547,7 +2649,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 						(gt ? mTlbDone : tlbDone) = d0;
 						xeTlbWordPublish();   // tlbinring: jobs waiting in the ring go on without the worker
 					}
-					wake = kick = true;
+					wakeTlbOnly = kick = true;
 					break;
 				case 0x1002:   // SCHED_CONTEXT_MODE_DONE {guc_id, runnable}: only a disable is waited for
 					dgPut(gDgGuc, kDgG2h, (uint16_t)g, 0, 0, 0, action, d0, d1);   // catdiag
@@ -2634,6 +2736,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 	flushRange(base + 0x800, 64);
 	IOLockUnlock(gG2hLock[g]);
 	if (wake) wakeAll();
+	else if (wakeTlbOnly) wakeTlb();
 	if (kick) schedKick();
 	if (watch && gWatchCall) thread_call_enter(gWatchCall);
 }
@@ -2810,6 +2913,7 @@ static uint32_t tlbInvalidateRange(uint32_t asid, uint64_t start, uint64_t end, 
 static bool tlbSeqDone(uint32_t seq) {
 	return (int32_t)(gDev->tlbDone - seq) >= 0 && (!gDev->mediaOn() || (int32_t)(gDev->mTlbDone - seq) >= 0);
 }
+static bool waitTlbReady(uint32_t seq) { return !gDev || tlbSeqDone(seq); }
 
 // rb8d: TLB invalidations the watchdog counted as done (tlbStallCheck), and how often it did
 static struct { uint32_t forced, forcedEvents; } gTlbSt;
@@ -2911,7 +3015,8 @@ bool xeGgttInvalWait(uint32_t seq, uint64_t deadline) {
 	}
 	gGgttSt.waits++;
 	const uint64_t t0 = nowNs();
-	const int err = waitUntil(nullptr, xeUmaDeadline((int64_t)(deadline && deadline < t0 + kTlbWaitNs ? deadline : t0 + kTlbWaitNs)), kWaitTlb, [&] { return tlbSeqDone(seq); });
+	const XeWaitTarget target = XeWaitTarget::tlb(seq);
+	const int err = waitObserved(nullptr, xeUmaDeadline((int64_t)(deadline && deadline < t0 + kTlbWaitNs ? deadline : t0 + kTlbWaitNs)), kWaitTlb, [&] { return tlbSeqDone(seq); }, nullptr, &target);
 	const uint64_t us = (nowNs() - t0) / 1000;
 	costAdd(gCostSt.ggttUs, us);
 	if (us > gGgttSt.maxWaitUs) gGgttSt.maxWaitUs = (uint32_t)(us > 0xffffffffull ? 0xffffffffull : us);
@@ -2925,7 +3030,8 @@ bool xeGgttInvalWait(uint32_t seq, uint64_t deadline) {
 }
 
 static bool tlbWait(XeClientState *c, uint32_t seq) {
-	const int err = waitUntil(c, (int64_t)(nowNs() + kTlbWaitNs), kWaitTlb, [&] { return tlbSeqDone(seq); });
+	const XeWaitTarget target = XeWaitTarget::tlb(seq);
+	const int err = waitObserved(c, (int64_t)(nowNs() + kTlbWaitNs), kWaitTlb, [&] { return tlbSeqDone(seq); }, nullptr, &target);
 	if (err == ETIME) {
 		gStats.tlbTimeouts++;
 		g2hLog("TLB invalidation %u: no completion within %llu ms (done %u/%u)\n", seq, kTlbWaitNs / 1000000ull,
@@ -6315,10 +6421,10 @@ void xeIrqEvent(bool gtEvent) {
 	if (xev2::enabled()) {
 		xev2::Completion r = {};
 		uint32_t gen;
-		publishWake(&r.publish,&gen);
+		wakeIrq(&r.publish,&gen);
 		r.event=xev2::WakePublish; r.ns=nowNs(); r.wakeAfter=gen; r.flags=xev2::Unknown;
 		xev2::completions.push(r);
-	} else wakeAll();
+	} else wakeIrq();
 	if (gSchedHead || gNDef || gUfaN) schedKick();
 }
 
@@ -8330,14 +8436,19 @@ static int syncWaitTarget(XeClientState *c, const drm_xe_sync &s, XeSyncobj **so
 // submit racing on another thread 10 s to materialize it (only the materialization is waited for, not the fence).
 static int waitMaterialized(XeClientState *c, const drm_xe_sync &s) {
 	bool gone = false;
-	const int err = waitUntil(c, (int64_t)(nowNs() + 10000000000ull), kWaitSubmit, [&] {
+	XeWaitTarget target = XeWaitTarget::global();
+	uint32_t targetSyncGen = 0;
+	const int err = waitObserved(c, (int64_t)(nowNs() + 10000000000ull), kWaitSubmit, [&] {
 		XeSyncobj *so;
 		uint64_t point;
 		if (syncWaitTarget(c, s, &so, &point)) return gone = true;
 		SyncGuard g(so);
+		const uintptr_t tag = reinterpret_cast<uintptr_t>(so);
+		targetSyncGen = gWaitHub.loadSyncGen(tag);
+		target = XeWaitTarget::sync(tag);
 		XeFence f;
 		return syncFind(so, point, &f) || (point && syncValue(so) >= point);
-	});
+	}, nullptr, &target, &targetSyncGen);
 	if (gone) return ENOENT;
 	if (err == ETIME) {
 		say("exec: in-fence %u point %llu never materialized\n", s.handle, s.timeline_value);
@@ -8724,26 +8835,34 @@ static void bindUfenceSignal(XeClientState *c, const drm_xe_sync &s, const XeBin
 // them all (as a sync file's several, syncReplaceN), a timeline point gets each at that point (reached when all are)
 static int signalSyncsOut(XeClientState *c, const SyncList &sl, const XeFence *f, uint32_t n) {
 	int err = 0;
+	uintptr_t tags[16];
+	uint32_t nTags = 0;
+	bool overflow = false;
 	for (uint32_t i = 0; i < sl.n && !err; i++) {
 		const drm_xe_sync &s = sl.s[i];
 		if (!(s.flags & DRM_XE_SYNC_FLAG_SIGNAL)) continue;
 		if (s.type == DRM_XE_SYNC_TYPE_USER_FENCE) continue;   // the job's ring (exec) or bindUfenceSignal (bind) writes it
 		auto *so = static_cast<XeSyncobj *>(c->syncs.get(s.handle));
 		if (!so) { err = ENOENT; break; }
-		SyncGuard g(so);
-		if (s.type == DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ) {
-			for (uint32_t k = 0; k < n; k++) {
-				XeFence t = f[k];
-				t.point = s.timeline_value;
-				syncAdd(so, t);
+		{
+			SyncGuard g(so);
+			if (s.type == DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ) {
+				for (uint32_t k = 0; k < n; k++) {
+					XeFence t = f[k];
+					t.point = s.timeline_value;
+					syncAdd(so, t);
+				}
+			} else if (n == 1) {
+				syncReplace(so, f[0]);
+			} else {
+				syncReplaceN(so, f, n);
 			}
-		} else if (n == 1) {
-			syncReplace(so, f[0]);
-		} else {
-			syncReplaceN(so, f, n);
 		}
+		if (nTags < 16) tags[nTags++] = reinterpret_cast<uintptr_t>(so);
+		else overflow = true;
 	}
-	wakeAll();   // waiters for submission (WAIT_FOR_SUBMIT, materialization)
+	if (overflow) wakeAll();
+	else if (nTags) wakeSyncTags(tags, nTags);   // waiters for submission (WAIT_FOR_SUBMIT, materialization)
 	return err;
 }
 static int signalSyncsOut(XeClientState *c, const SyncList &sl, XeFence f) { return signalSyncsOut(c, sl, &f, 1); }
@@ -10841,11 +10960,17 @@ static int syncPointFences(XeSyncobj *so, uint64_t point, DepList &deps, XeFence
 // compaction can coalesce ready values without touching this side table.
 static void surfRelease(XeClientState *c, XeSyncobj *so, uint32_t handle) {
 	if (!gSurfLock || !gSurf || gXePlat->isDgfx) return;
+	bool released = false;
 	IOLockLock(gSurfLock);
-	for (unsigned i = 0; i < kSurfEntries; ++i)
-		if (gSurf[i].imports.inFlightImports) gSurf[i].imports.release(c, so, handle);
+	for (unsigned i = 0; i < kSurfEntries; ++i) {
+		const uint32_t before = gSurf[i].imports.inFlightImports;
+		if (before) {
+			gSurf[i].imports.release(c, so, handle);
+			if (gSurf[i].imports.inFlightImports != before) released = true;
+		}
+	}
 	IOLockUnlock(gSurfLock);
-	wakeAll();
+	if (released) wakeSurface();
 }
 static void umaClose(XeClientState *);
 static void surfClose(XeClientState *c) { surfRelease(c, nullptr, 0); if (!gXePlat->isDgfx) umaClose(c); }
@@ -10893,7 +11018,7 @@ struct SurfExec {
 		}
 		claimed = false;
 		IOLockUnlock(gSurfLock);
-		wakeAll();
+		wakeSurface();
 	}
 	~SurfExec() { finish(nullptr); }
 };
@@ -10938,7 +11063,7 @@ static int surfaceAttach(XeClientState *c, const drm_intelxe_surface_fence_attac
 	for (uint32_t i = 0; e && i < fl.n && !err; i++) err = surfAdd(e, fl.f[i], usage);
 	if (e && !e->n && !e->reserved && !e->imports.inFlightImports) surfDrop((uint32_t)(e - gSurf));
 	IOLockUnlock(gSurfLock);
-	if (!err && !gXePlat->isDgfx) wakeAll();
+	if (!err && !gXePlat->isDgfx) wakeSurface();
 	if (err == ENOSPC) gStats.surfFull++;
 	else if (!err) gStats.surfAttach++;
 	return err;
@@ -10987,7 +11112,7 @@ static int surfaceImport(XeClientState *c, drm_intelxe_surface_fence_import &m) 
 			IOLockLock(gSurfLock);
 			ticket->imports.drop(*claim);
 			IOLockUnlock(gSurfLock);
-			wakeAll();
+			wakeSurface();
 			return EOVERFLOW;
 		}
 		f[n++] = {~0u, 0, 0, 0}; // ready sentinel, ordered after the actual dependencies
@@ -11001,7 +11126,7 @@ static int surfaceImport(XeClientState *c, drm_intelxe_surface_fence_import &m) 
 				IOLockLock(gSurfLock);
 				ticket->imports.drop(*claim);
 				IOLockUnlock(gSurfLock);
-				wakeAll();
+				wakeSurface();
 			}
 			return ENOMEM;
 		}
@@ -11021,7 +11146,7 @@ static int surfaceImport(XeClientState *c, drm_intelxe_surface_fence_import &m) 
 				ticket->imports.drop(*claim);
 				IOLockUnlock(gSurfLock);
 				syncTruncate(so, so->n - n, base);
-				wakeAll();
+				wakeSurface();
 				return ESTALE;
 			}
 		}
@@ -11046,7 +11171,7 @@ static int surfaceImport(XeClientState *c, drm_intelxe_surface_fence_import &m) 
 	}
 	if (n) {
 		gStats.surfImport++;
-		wakeAll();   // waiters for the materialization of these points
+		wakeSync(so);   // waiters for the materialization of these points
 	}
 	return 0;
 }
@@ -12594,8 +12719,13 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 	XeCompletion::Row sample = {};
 	if (sampleFence) sample.v[XeCompletion::Wait] = mach_absolute_time();
 	bool failed = false;
+	XeWaitTarget waitTarget = XeWaitTarget::global();
+	uint32_t waitSyncGen = 0;
 	auto met = [&] {
 		failed = false;
+		waitTarget = XeWaitTarget::global();
+		waitSyncGen = 0;
+		bool haveTarget = false;
 		XeWait::Set set;
 		for (uint32_t i = 0; i < count; i++) {
 			auto *so = static_cast<XeSyncobj *>(c->syncs.get(h[i]));   // looked up again: the lock was dropped
@@ -12604,6 +12734,8 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 			XeWait::WaitOutcome outcome;
 			{
 				SyncGuard g(so);
+				const uintptr_t tag = reinterpret_cast<uintptr_t>(so);
+				const uint32_t soSyncGen = gWaitHub.loadSyncGen(tag);
 				// Take the fence under the same guard as the successful predicate.
 				// A signaled timeline may already have pruned the requested entry.
 				XeFence observed = {};
@@ -12616,6 +12748,40 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 				            : xeSyncWaitEntryDone(0, so->n != 0, so->n && !avail && syncBinSignaled(so), 0, 0, avail);
 				outcome = XeWait::classify(sig, gXePlat->isDgfx, avail, gWedged, so->f,
 					pt[i] || sig || avail || gXePlat->isDgfx ? so->n : syncBinSpan(so), pt[i], bcsFailed);
+				if (!haveTarget && (all || count == 1) && outcome == XeWait::WaitOutcome::Pending) {
+					haveTarget = true;
+					waitSyncGen = soSyncGen;
+					if (avail) {
+						waitTarget = XeWaitTarget::sync(tag);
+					} else if (pt[i]) {
+						XeFence found = {};
+						if (!syncFind(so, pt[i], &found)) {
+							waitTarget = XeWaitTarget::sync(tag);
+						} else {
+							const uint32_t span = so->history.span(so->f, so->n, pt[i], found);
+							for (uint32_t k = 0; k < span; k++) {
+								const XeFence &uf = so->f[k];
+								if (!fenceSignaled(uf)) {
+									if (uf.slot < kSlots) waitTarget = XeWaitTarget::gpuSlot(uf.slot, uf.gen, uf.seqno, tag);
+									else if (uf.slot == kXeTlbSlot) waitTarget = XeWaitTarget::tlb(uf.seqno, tag);
+									break;
+								}
+							}
+						}
+					} else if (!so->n) {
+						waitTarget = XeWaitTarget::sync(tag);
+					} else {
+						const uint32_t span = syncBinSpan(so);
+						for (uint32_t k = 0; k < span; k++) {
+							const XeFence &uf = so->f[k];
+							if (!fenceSignaled(uf)) {
+								if (uf.slot < kSlots) waitTarget = XeWaitTarget::gpuSlot(uf.slot, uf.gen, uf.seqno, tag);
+								else if (uf.slot == kXeTlbSlot) waitTarget = XeWaitTarget::tlb(uf.seqno, tag);
+								break;
+							}
+						}
+					}
+				}
 				if (sampleFence) {
 					using namespace XeCompletion;
 					sample.v[Observed] = 0;
@@ -12653,7 +12819,7 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 		xev2::Completion r = {};
 		r.event=xev2::Wait; r.begin=nowNs(); r.client=xev2::clientId(c);
 		r.pid=uint32_t(c->pid); r.tid=thread_tid(current_thread());
-		err=waitObserved(c,timeout,kWaitSync,met,&r);
+		err=waitObserved(c,timeout,kWaitSync,met,&r,&waitTarget,&waitSyncGen);
 		r.ns=r.returned=nowNs(); r.result=uint32_t(gone ? ENOENT : failed ? EIO : err);
 		if (sampleFence && !r.result && sample.v[XeCompletion::Observed]) {
 			r.slot=uint32_t(sample.v[XeCompletion::Slot]); r.gen=uint32_t(sample.v[XeCompletion::Generation]);
@@ -12661,7 +12827,7 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 			r.flags|=xev2::Satisfied;
 		} else r.flags|=xev2::Unknown;
 		xev2::completions.push(r);
-	} else err = waitUntil(c, timeout, kWaitSync, met);
+	} else err = waitObserved(c, timeout, kWaitSync, met, nullptr, &waitTarget, &waitSyncGen);
 	if (!err && gJobTime && gJtEngBase) gJtWakeTs = jtNow(gJtEngBase);
 	if (err != ETIME || gone || timeout == end) break;
 	clientQueueReport(c, round);
@@ -13049,7 +13215,7 @@ static int objFdIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 						syncReplaceN(so, sf->f, sf->n);   // drm_syncobj_replace_fence
 					}
 					gFdShare.fileImports++;
-					wakeAll();   // waiters for submission, in every client that holds the syncobj
+					wakeSync(so);   // waiters for submission, in every client that holds the syncobj
 				}
 				if (obj) xeFdObjPut(kind, obj);
 				return err;
@@ -13734,6 +13900,9 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 		case DRM_IOCTL_SYNCOBJ_SIGNAL: {
 			auto *a = reinterpret_cast<drm_syncobj_array *>(buf);
 			if (a->pad || !a->count_handles) return EINVAL;   // drm_syncobj_reset_ioctl / drm_syncobj_signal_ioctl
+			uintptr_t tags[16];
+			uint32_t nTags = 0;
+			bool overflow = false;
 			for (uint32_t i = 0; i < a->count_handles && !err; i++) {
 				uint32_t h;
 				if ((err = getUser(a->handles + i * 4, &h, 4))) break;
@@ -13742,12 +13911,19 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					err = ENOENT;
 					continue;
 				}
-				SyncGuard g(so);
-				surfRelease(nullptr, so, 0);
-				if (request == DRM_IOCTL_SYNCOBJ_RESET) syncTruncate(so, 0, 0);
-				else syncReplace(so, XeFence{0, ~0u, 0, 0});
+				{
+					SyncGuard g(so);
+					surfRelease(nullptr, so, 0);
+					if (request == DRM_IOCTL_SYNCOBJ_RESET) syncTruncate(so, 0, 0);
+					else syncReplace(so, XeFence{0, ~0u, 0, 0});
+				}
+				if (request == DRM_IOCTL_SYNCOBJ_SIGNAL) {
+					if (nTags < 16) tags[nTags++] = reinterpret_cast<uintptr_t>(so);
+					else overflow = true;
+				}
 			}
-			wakeAll();
+			if (overflow) wakeAll();
+			else if (nTags) wakeSyncTags(tags, nTags);
 			break;
 		}
 		case DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL:
@@ -13757,6 +13933,9 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			if (!a->count_handles) return EINVAL;
 			if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL ? a->flags != 0 : (a->flags & ~(uint32_t)DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED))
 				return EINVAL;
+			uintptr_t tags[16];
+			uint32_t nTags = 0;
+			bool overflow = false;
 			for (uint32_t i = 0; i < a->count_handles && !err; i++) {
 				uint32_t h;
 				uint64_t p;
@@ -13773,12 +13952,19 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					}
 					err = putUser(a->points + i * 8, &p, 8);
 				} else if (!(err = getUser(a->points + i * 8, &p, 8))) {
-					SyncGuard g(so);
-					if (p) syncAdd(so, XeFence{p, ~0u, 0, 0});
-					else syncReplace(so, XeFence{0, ~0u, 0, 0});
+					{
+						SyncGuard g(so);
+						if (p) syncAdd(so, XeFence{p, ~0u, 0, 0});
+						else syncReplace(so, XeFence{0, ~0u, 0, 0});
+					}
+					if (nTags < 16) tags[nTags++] = reinterpret_cast<uintptr_t>(so);
+					else overflow = true;
 				}
 			}
-			if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL) wakeAll();
+			if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL) {
+				if (overflow) wakeAll();
+				else if (nTags) wakeSyncTags(tags, nTags);
+			}
 			break;
 		}
 		case DRM_IOCTL_SYNCOBJ_TRANSFER: {
@@ -13810,18 +13996,20 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					if (nMany < 2) nMany = 0;
 				}
 			}
-			SyncGuard g(dst);
-			if (nMany && !t->dst_point) {
-				syncReplaceN(dst, many, nMany);
-			} else if (nMany) {   // a timeline point of several fences: each at that point (it is reached when all are)
-				for (uint32_t k = 0; k < nMany; k++) syncAdd(dst, XeFence{t->dst_point, many[k].slot, many[k].gen, many[k].seqno});
-			} else if (t->dst_point) {
-				f.point = t->dst_point;
-				syncAdd(dst, f);
-			} else {
-				syncReplace(dst, f);
+			{
+				SyncGuard g(dst);
+				if (nMany && !t->dst_point) {
+					syncReplaceN(dst, many, nMany);
+				} else if (nMany) {   // a timeline point of several fences: each at that point (it is reached when all are)
+					for (uint32_t k = 0; k < nMany; k++) syncAdd(dst, XeFence{t->dst_point, many[k].slot, many[k].gen, many[k].seqno});
+				} else if (t->dst_point) {
+					f.point = t->dst_point;
+					syncAdd(dst, f);
+				} else {
+					syncReplace(dst, f);
+				}
 			}
-			wakeAll();
+			wakeSync(dst);
 			break;
 		}
 		case DRM_IOCTL_INTELXE_SURFACE_FENCE_ATTACH:

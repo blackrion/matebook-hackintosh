@@ -281,8 +281,18 @@ int main(void) {
     testHidReports();
     testKeyboard();
     eq("idle stock", flmh_idle_valid(0x60,0x40,0x10,0,0,1),1);
+    eq("idle legacy c8/c10", flmh_idle_valid(0x60,0x40,0x10,1,1,0),1);
+    eq("idle tahoe all-1", flmh_idle_valid(0x60,0x40,0x10,1,1,1),1);
+    eq("idle layout stock", flmh_idle_layout(0x60,0x40,0x10,0,0,1), FLMH_IDLE_EXCLUSIVE);
+    eq("idle layout c8/c10", flmh_idle_layout(0x60,0x40,0x10,1,1,0), FLMH_IDLE_EXCLUSIVE);
+    eq("idle layout tahoe all-1", flmh_idle_layout(0x60,0x40,0x10,1,1,1), FLMH_IDLE_ALL_ENABLED);
     eq("idle unknown", flmh_idle_valid(0x60,0x40,0x11,0,0,1),0);
-    eq("idle mixed", flmh_idle_valid(0x60,0x40,0x10,1,0,1),0);
+    eq("idle mixed 1,0,1", flmh_idle_valid(0x60,0x40,0x10,1,0,1),0);
+    eq("idle mixed 0,1,1", flmh_idle_valid(0x60,0x40,0x10,0,1,1),0);
+    eq("idle all-0 invalid", flmh_idle_valid(0x60,0x40,0x10,0,0,0),0);
+    eq("idle mixed 1,0,0", flmh_idle_valid(0x60,0x40,0x10,1,0,0),0);
+    eq("idle mixed 0,1,0", flmh_idle_valid(0x60,0x40,0x10,0,1,0),0);
+    eq("idle bad enable value", flmh_idle_valid(0x60,0x40,0x10,2,2,1),0);
     eq("Meteor Lake", flmh_model(0xA06A4),1);
     eq("other model", flmh_model(0x90672),0);
 
@@ -341,13 +351,39 @@ int main(void) {
     eq("scaled thermal cap preserves cap and epp",
        flmh_hwp_rescale_scaled(req_pkg, pkg_therm, 57, 45, 1, 48, -1),
        (req_pkg & ~0xFFFF00ULL) | (25ULL << 8) | (25ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
-    // 6. E-core (highest=36 <= turbo_max=45): frequency untouched, AC EPP 48 applies in normal mode, untouched on battery
-    eq("scaled ecore ac normal",
+    // 6. E-core (highest=36 <= turbo_max=45): never forced to aggressive AC EPP=48 (preserves Package Control & 0 WRMSR);
+    //    battery epp_bat==xcpm_epp (128==128) is also a no-op; battery saver epp_bat=160 > xcpm_epp=128 applies.
+    eq("scaled ecore ac normal untouched",
        flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 1, 48, -1),
-       (req_pkg & ~0xFF000000ULL) | (48ULL << 24) | FLMH_HWP_VALID_EPP);
+       req_pkg);
+    const uint64_t req_ecore_idle = FLMH_HWP_PKG_CONTROL | FLMH_HWP_VALID_DES | FLMH_HWP_VALID_EPP | req(4, 45, 6, 0x80);
+    eq("scaled ecore ac idle des=6 untouched",
+       flmh_hwp_rescale_scaled(req_ecore_idle, pkg_turbo, 36, 45, 1, 48, 128),
+       req_ecore_idle);
     eq("scaled ecore bat keeps xcpm",
        flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 0, 48, -1),
        req_pkg);
+    eq("scaled ecore bat matching epp 128 no redundant VALID_EPP",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 0, 48, 128),
+       req_pkg);
+    eq("scaled ecore bat higher epp 160 applies",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, 0, 48, 160),
+       (req_pkg & ~0xFF000000ULL) | (160ULL << 24) | FLMH_HWP_VALID_EPP);
+    // 6b. P-core idle/light/autonomous des (< turbo_max): frequency scales proportionally, EPP stays at XCPM's 128!
+    const uint64_t pkg_light = req(4, 45, 25, 0x80);
+    const uint64_t pkg_auto  = req(4, 45, 0, 0x80);
+    eq("scaled pcore ac light des=25 keeps xcpm epp",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_light, 57, 45, 1, 48, 128),
+       (req_pkg & ~0xFFFF00ULL) | (57ULL << 8) | (32ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    eq("scaled pcore ac idle des=6 keeps xcpm epp",
+       flmh_hwp_rescale_scaled(req_ecore_idle, pkg_light, 57, 45, 1, 48, 128),
+       (req_ecore_idle & ~0xFFFF00ULL) | (57ULL << 8) | (8ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    eq("scaled pcore ac autonomous des=0 keeps xcpm epp and no VALID_DES",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_auto, 57, 45, 1, 48, 128),
+       (req_pkg & ~0xFF00ULL) | (57ULL << 8) | FLMH_HWP_VALID_MAX);
+    eq("scaled pcore bat matching epp 128 no redundant VALID_EPP",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 57, 45, 0, 48, 128),
+       (req_pkg & ~0xFFFF00ULL) | (57ULL << 8) | (57ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
     eq("unknown source preserves package EPP and valid bits",
        flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 36, 45, -1, 48, 160), req_pkg);
     eq("unknown source preserves direct EPP",
@@ -356,7 +392,51 @@ int main(void) {
        flmh_hwp_rescale_scaled(pkg_lpm, 0, 57, 0, 1, 48, -1), pkg_lpm);
     eq("no turbo ratio preserves thermal cap and inherited EPP",
        flmh_hwp_rescale_scaled(req_pkg, pkg_therm, 57, 0, 1, 48, -1), req_pkg);
-    eq("no turbo ratio disables EPP alone", flmh_hwp_effective_epp(128, 1, 48, -1, 20, 0) == -1, 1);
+    eq("no turbo ratio disables EPP alone", flmh_hwp_effective_epp(128, 1, 48, -1, 20, 20, 0, 1) == -1, 1);
+    eq("effective epp rejects ecore aggressive", flmh_hwp_effective_epp(128, 1, 48, 128, 45, 45, 45, 0) == -1, 1);
+    eq("effective epp rejects pcore sub-turbo des", flmh_hwp_effective_epp(128, 1, 48, 128, 45, 31, 45, 1) == -1, 1);
+    eq("effective epp allows pcore full turbo", flmh_hwp_effective_epp(128, 1, 48, 128, 45, 45, 45, 1), 48);
+    eq("effective epp skips equal target", flmh_hwp_effective_epp(128, 0, 48, 128, 45, 45, 45, 1) == -1, 1);
+    eq("effective epp allows battery saver on ecore", flmh_hwp_effective_epp(128, 0, 48, 160, 45, 6, 45, 0), 160);
+    // 7. Shadow base resolution: XCPM skipping wrmsr 0x774 must track subsequent MSR_HWP_REQUEST_PKG drops
+    //    instead of pinning P-cores at stale des=57 / epp=48, and must not emit redundant WRMSRs when unchanged.
+    {
+        uint64_t last_xcpm = 0, last_written = 0;
+        // Step 1: XCPM writes req_pkg (pkg_ctl=1, valid=0) while pkg=pkg_turbo (des=45)
+        uint64_t v0 = req_pkg;
+        uint64_t base = flmh_hwp_resolve_base(v0, &last_xcpm, &last_written);
+        uint64_t nv = flmh_hwp_rescale_scaled(base, pkg_turbo, 57, 45, 1, 48, 128);
+        eq("shadow step1 writes turbo+epp", nv != v0, 1);
+        eq("shadow step1 epp=48", (nv >> 24) & 0xffu, 48);
+        last_written = (nv != base) ? nv : 0;
+        // Step 2: XCPM skips wrmsr (v0 == last_written), pkg unchanged -> nv == v0 -> 0 extra WRMSR!
+        v0 = nv;
+        base = flmh_hwp_resolve_base(v0, &last_xcpm, &last_written);
+        uint64_t nv2 = flmh_hwp_rescale_scaled(base, pkg_turbo, 57, 45, 1, 48, 128);
+        eq("shadow step2 unchanged skips wrmsr", nv2, v0);
+        // Step 3: XCPM lowers pkg.des to 25 and skips wrmsr -> P-core immediately drops to des=32 and VALID_EPP=0!
+        base = flmh_hwp_resolve_base(v0, &last_xcpm, &last_written);
+        uint64_t nv3 = flmh_hwp_rescale_scaled(base, pkg_light, 57, 45, 1, 48, 128);
+        eq("shadow step3 tracks pkg.des drop", (nv3 >> 16) & 0xffu, 32);
+        eq("shadow step3 drops VALID_EPP", (nv3 & FLMH_HWP_VALID_EPP) != 0, 0);
+        last_written = (nv3 != base) ? nv3 : 0;
+        // Step 4: XCPM enters thermal cap (pkg_therm: max=20, des=20) and skips wrmsr -> obeys cap!
+        v0 = nv3;
+        base = flmh_hwp_resolve_base(v0, &last_xcpm, &last_written);
+        uint64_t nv4 = flmh_hwp_rescale_scaled(base, pkg_therm, 57, 45, 1, 48, 128);
+        eq("shadow step4 tracks pkg thermal cap max", (nv4 >> 8) & 0xffu, 25);
+        eq("shadow step4 tracks pkg thermal cap des", (nv4 >> 16) & 0xffu, 25);
+        last_written = (nv4 != base) ? nv4 : 0;
+        // Step 5: Disabling rescale (on=0, epp=-1) restores exact original req_pkg and clears last_written
+        v0 = nv4;
+        base = flmh_hwp_resolve_base(v0, &last_xcpm, &last_written);
+        eq("shadow step5 restore base", base, req_pkg);
+        last_written = 0;
+        // Step 6: Fresh XCPM write (idle des=6) updates last_xcpm
+        base = flmh_hwp_resolve_base(req_ecore_idle, &last_xcpm, &last_written);
+        eq("shadow step6 fresh xcpm write", base, req_ecore_idle);
+        eq("shadow step6 updated last_xcpm", last_xcpm, req_ecore_idle);
+    }
     // 8. Package control with VALID_MIN=0: stale req.min (45 or 255) must NOT override pkg.min=4 or breach cap!
     const uint64_t req_pkg_stale_min45  = FLMH_HWP_PKG_CONTROL | req(45, 45, 45, 0x80);
     const uint64_t req_pkg_stale_min255 = FLMH_HWP_PKG_CONTROL | req(255, 45, 45, 0x80);
@@ -481,6 +561,40 @@ int main(void) {
         eq("wake pending", cache.read(PkgPower, t + 300 * ms).state, Pending);
         b.update(cache, PkgPower, t + 400 * ms, true, 101, 10);
         eq("wake recovered", cache.read(PkgPower, t + 400 * ms).valid(), true);
+
+        // WakeGrace: bounded bridge for Stale slow/delta domains after >10s idle without hiding errors or sleep.
+        WakeGrace wg {};
+        cache.reset();
+        cache.publish(Fan0, t, 2400, Valid);
+        const uint64_t tStale = t + 15000 * ms;
+        const Sample sStale = cache.read(Fan0, tStale);
+        eq("fan0 stale after 15s", sStale.state, Stale);
+        eq("fan0 stale keeps last good rpm", sStale.value, 2400);
+        eq("grace denied before wake", wg.allowStale(sStale, tStale, true), false);
+        wg.noteWakeIfUnset(tStale);
+        eq("grace allows stale on wake", wg.allowStale(sStale, tStale, true), true);
+        eq("grace allows stale at 2000ms", wg.allowStale(sStale, tStale + 2000 * ms, true), true);
+        // Subsequent noteWakeIfUnset must NOT extend deadline if worker is wedged!
+        wg.noteWakeIfUnset(tStale + 1500 * ms);
+        eq("grace expires at 2001ms", wg.allowStale(sStale, tStale + 2001 * ms, true), false);
+        eq("grace denied while sleeping", wg.allowStale(sStale, tStale, false), false);
+        // Never hides Failed, Unpolled, or Pending
+        cache.publish(Fan1, tStale, 0, Failed);
+        eq("grace never hides Failed", wg.allowStale(cache.read(Fan1, tStale), tStale, true), false);
+        eq("grace never hides Unpolled", wg.allowStale(cache.read(BatteryTemp, tStale), tStale, true), false);
+        cache.publish(PkgPower, tStale, 0, Pending);
+        eq("grace never hides Pending", wg.allowStale(cache.read(PkgPower, tStale), tStale, true), false);
+        wg.reset();
+        eq("grace denied after reset", wg.allowStale(sStale, tStale, true), false);
+        // Concurrent readers racing on Idle -> Armed wake all observe grace window
+        std::atomic<unsigned> graced{0};
+        auto reader = [&] {
+            wg.noteWakeIfUnset(tStale);
+            if (wg.allowStale(sStale, tStale + 10 * ms, true)) ++graced;
+        };
+        std::thread g1(reader), g2(reader), g3(reader), g4(reader);
+        g1.join(); g2.join(); g3.join(); g4.join();
+        eq("all concurrent wake readers bridged", graced.load(), 4);
     }
     eq("rapl invalid interval", flmh_smc_rapl_interval_valid(10, 15000000001ULL), 0);
     eq("rapl valid zero delta interval", flmh_smc_rapl_interval_valid(10, 50000000ULL), 1);

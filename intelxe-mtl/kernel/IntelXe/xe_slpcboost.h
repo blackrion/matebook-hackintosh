@@ -342,7 +342,8 @@ static inline uint32_t xeBoostEffectiveMin(const XeSlpcBoost &s, const XeSlpcBou
 		adapt = xeDispAdaptFloor(s.disp.a, b, now);
 	uint32_t m = lease > user ? lease : user;
 	if (disp > m) m = disp;
-	const uint32_t swap = s.disp.swap.mhz(b, now);
+	const bool swapHeld = s.disp.a.holdUntilNs && now < s.disp.a.holdUntilNs && !s.disp.a.measuring;
+	const uint32_t swap = swapHeld ? 0 : s.disp.swap.mhz(b, now);
 	if (swap > m) m = swap;
 	return adapt > m ? adapt : m;
 }
@@ -559,7 +560,7 @@ enum XeDispJudge { kXeDispJudgeNone, kXeDispJudgeKept, kXeDispJudgeStepped, kXeD
 static inline XeDispJudge xeDispAdaptJudge(XeDispAdapt &a, uint64_t now, bool early = false) {
 	if (!a.mhz) return kXeDispJudgeNone;
 	const uint32_t m = a.epochMisses;
-	if (xeDispAdaptEpochNs(a, now) < a.cfg.evalNs && !(early && !a.cfg.mtl && a.base >= kXeDispStrongBase && m >= xeDispAdaptThr(a)))
+	if (xeDispAdaptEpochNs(a, now) < a.cfg.evalNs && !(early && a.base >= kXeDispStrongBase && m >= xeDispAdaptThr(a)))
 		return kXeDispJudgeNone;
 	const bool top = a.step + 1 >= a.cfg.nSteps;
 	const bool cleared = m <= xeDispAdaptClear(a);
@@ -572,11 +573,7 @@ static inline XeDispJudge xeDispAdaptJudge(XeDispAdapt &a, uint64_t now, bool ea
 			return kXeDispJudgeStepped;
 		}
 		uint64_t hold;
-		if (a.cfg.mtl) {
-			a.burstFirst = a.burstLast = 0;
-			if (a.base < kXeDispStrongBase || m < 3) a.failedEpochs = 0;
-			else if (a.failedEpochs < 2) ++a.failedEpochs;
-		}
+		if (a.cfg.mtl) a.burstFirst = a.burstLast = 0;
 		if (a.base < kXeDispMinBase && !a.measured) {   // the pre-boost rate unknown: measure it
 			a.inconclusive++;
 			a.measured = true;
@@ -586,11 +583,10 @@ static inline XeDispJudge xeDispAdaptJudge(XeDispAdapt &a, uint64_t now, bool ea
 		} else {
 			a.ineffective++;   // measured stays: one inconclusive verdict per burst (until quiet or a strong effective one)
 			a.measuring = false;
-			const bool confirmed = !a.cfg.mtl || a.failedEpochs >= 2;
-			const uint32_t f = !confirmed ? 0 : a.holdFails < kXeDispHoldFailsMax ? a.holdFails : kXeDispHoldFailsMax;
+			const uint32_t f = a.holdFails < kXeDispHoldFailsMax ? a.holdFails : kXeDispHoldFailsMax;
 			hold = a.cfg.holdNs << f;
 			if (hold > a.cfg.holdMaxNs || hold < a.cfg.holdNs) hold = a.cfg.holdMaxNs;
-			if (confirmed && a.holdFails < kXeDispHoldFailsMax) a.holdFails++;
+			if (a.holdFails < kXeDispHoldFailsMax) a.holdFails++;
 		}
 		a.holdUntilNs = now + hold;
 		a.holdStartNs = now;
@@ -612,8 +608,16 @@ static inline XeDispJudge xeDispAdaptJudge(XeDispAdapt &a, uint64_t now, bool ea
 			a.nearUp = false;
 			a.effective++;
 			if (a.base >= kXeDispStrongBase) {
-				a.holdFails = 0;
-				a.measured = false;
+				if (a.cfg.mtl) {
+					if (a.holdFails) a.holdFails--;
+					if (!a.holdFails) {
+						a.measured = false;
+						a.escaped = false;
+					}
+				} else {
+					a.holdFails = 0;
+					a.measured = false;
+				}
 			}
 		} else {
 			a.partial++;
@@ -663,6 +667,9 @@ static inline bool xeDispAdaptTick(XeDispAdapt &a, uint64_t now) {
 // lease stepped down.
 static inline bool xeBoostExpire(XeSlpcBoost &s, uint64_t now) {
 	bool ended = xeDispAdaptTick(s.disp.a, now);
+	if (s.disp.a.holdUntilNs && now < s.disp.a.holdUntilNs && !s.disp.a.measuring) {
+		if (s.disp.swap.clear()) ended = true;
+	}
 	if (s.disp.swap.expire(now)) ended = true;
 	if (s.disp.mhz && now >= s.disp.untilNs) {
 		xeDispEnd(s.disp, now);
@@ -795,7 +802,7 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 	if (!a.cfg.misses) a.cfg.misses = 1;
 	if (!a.cfg.evalNs) a.cfg.evalNs = 1;
 	const uint64_t W = a.cfg.evalNs;
-	if (a.lastMissNs && now >= a.lastMissNs && now - a.lastMissNs >= (cfg.mtl ? 1000000000ull : kXeDispQuietNs)) {   // quiet: forget the history
+	if (a.lastMissNs && now >= a.lastMissNs && now - a.lastMissNs >= kXeDispQuietNs) {   // quiet: forget the history
 		if (a.holdFails || a.holdUntilNs > now || a.measured) a.quietResets++;
 		xeDispForgetMtl(a);
 		a.holdFails = 0;
@@ -803,7 +810,6 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 		a.measured = a.measuring = false;
 		a.endNs = 0;
 	}
-	if (cfg.mtl && now > a.lastMissNs && now - a.lastMissNs > kXeDispPairNs) a.escaped = false;
 	a.lastMissNs = now;
 	if (a.mhz) xeDispAdaptTick(a, now);   // the timer late: what it owed first
 	if (xeDispActive(d, now)) {   // the idle-exit lease holds its own floor: nothing to judge or start
@@ -812,6 +818,7 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 	}
 	if (a.mhz && a.step >= a.cfg.nSteps) xeDispAdaptSetStep(a, a.cfg.nSteps - 1, now);   // fewer steps since (a knob)
 	if (a.mhz && xeDispAdaptJudge(a, now) == kXeDispJudgeEnded) {   // a full epoch: its verdict before this miss
+		if (!a.measuring) d.swap.clear();
 		xeDispRingAdd(a, now);
 		a.held++;
 		return kXeDispIneffective;
@@ -820,7 +827,7 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 		xeDispRingAdd(a, now);
 		if (now < a.holdUntilNs && a.measuring && xeDispRingCount(a, a.holdStartNs, now) >= kXeDispMeasureMisses)
 			a.holdUntilNs = now;   // a measuring hold-off with enough misses: the rate is known, no need to wait
-		// One escape per continuous stream. A real gap rearms it, steady video cannot.
+		// One escape per hold-off sequence until a 5 s quiet reset or a strong effective verdict.
 		bool escape = false;
 		if (cfg.mtl && now < a.holdUntilNs && !a.measuring && now > a.burstLast) {
 			escape = !a.escaped && a.burstFirst && now - a.burstFirst <= kXeDispPairNs;
@@ -847,7 +854,7 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 			d.rateLimited++;
 			return kXeDispRateLimited;
 		}
-		if (escape) { a.holdUntilNs = now; a.escaped = true; ++a.burstEscapes; }
+		if (escape) { a.holdUntilNs = now; a.escaped = true; a.burstFirst = a.burstLast = 0; ++a.burstEscapes; }
 		d.windowGrants++;
 		const bool soon = a.endNs && now >= a.endNs && now - a.endNs < W;
 		if (soon) {   // the misses came back: the same stream, its epoch goes on
@@ -912,7 +919,10 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 		return kXeDispStepUp;
 	}
 	const XeDispJudge j = xeDispAdaptJudge(a, now, true);   // early: misses already at thr against a known base
-	if (j == kXeDispJudgeEnded) return kXeDispIneffective;
+	if (j == kXeDispJudgeEnded) {
+		if (!a.measuring) d.swap.clear();
+		return kXeDispIneffective;
+	}
 	if (j == kXeDispJudgeStepped) return kXeDispStepUp;
 	if (a.step && a.lastNs && now - a.lastNs < kXeDispPairNs) a.downAtNs = now + (a.cfg.downNs << a.shift[a.step]);   // a pair
 	a.prev2Ns = a.prevNs;

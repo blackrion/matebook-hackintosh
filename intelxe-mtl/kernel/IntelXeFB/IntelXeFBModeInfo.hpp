@@ -59,4 +59,27 @@ inline int appendVariable(Mode (&modes)[N], int &count, bool allowed, const xepa
 	for (int i = 0; i < fixed; ++i) modes[count++] = modes[i];
 	return fixed + 1;
 }
+
+// Unified IODisplayModeInformation::flags and connectFlags() computation.
+inline IOOptionBits displayModeFlags(bool valid, bool isDefault, bool stretched, bool accelBacked) {
+	if (!valid) return 0;
+	IOOptionBits flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
+	if (isDefault) flags |= kDisplayModeDefaultFlag;
+	if (stretched) flags |= kDisplayModeStretchedFlag;
+	if (accelBacked) flags |= kDisplayModeAcceleratorBackedFlag;
+	return flags;
+}
+
+// IOFBScalerInfo::scalerFeatures: BMG stays downscale-only (smaller modes come from EDID driver modes);
+// MTL UMA also advertises upsampling so CoreDisplay installs smaller-than-panel HiDPI presets
+// (e.g. 2560x1706 -> 1280x853 @2x "Larger Text") scaled by WindowServer onto the native panel plane.
+inline uint32_t scalerFeatures(bool uma) {
+	return kIOScaleCanDownSamplePixels | (uma ? kIOScaleCanUpSamplePixels : 0u);
+}
+
+// Boot/shutdown diagnostic NVRAM writes are off by default to avoid SPI flash wear on every boot/shutdown;
+// opt in explicitly with -intelxefb_nvram_diag or intelxefb_nvram_diag=1.
+inline bool nvramDiagEnabled(bool flagArg, bool valuePresent, int valueArg) {
+	return flagArg || (valuePresent && valueArg == 1);
+}
 } // namespace xefbmode

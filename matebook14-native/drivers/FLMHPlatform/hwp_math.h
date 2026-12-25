@@ -10,17 +10,37 @@
 #define FLMH_HWP_VALID_MAX   (1ULL << 62)
 #define FLMH_HWP_VALID_MIN   (1ULL << 63)
 
-// White-Mac adaptive EPP: pick AC vs battery target (-1 keeps XCPM's own EPP) while NEVER overriding XCPM downward
-// when macOS explicitly asks for efficiency (Low Power Mode / battery saver: xcpm_epp > 128) or caps frequency below turbo.
+// White-Mac adaptive EPP: pick AC vs battery target (-1 keeps XCPM's own EPP).
+// - Never writes a redundant override when target == xcpm_epp (preserves Package Control & avoids useless WRMSR).
+// - Never pushes EPP downward (more aggressive than XCPM) on E-cores (!is_pcore), in Low Power Mode / battery saver
+//   (xcpm_epp > 128), under thermal/LPM frequency caps (eff_max < turbo_max), or when XCPM is idle / below full
+//   turbo demand (eff_des < turbo_max).
+// - Pushing EPP upward (more power-efficient, e.g. battery epp_bat > xcpm_epp) remains allowed on all cores.
 static inline int flmh_hwp_effective_epp(uint32_t xcpm_epp, int ac_online, int epp_ac, int epp_bat,
-                                         uint32_t eff_max, uint32_t turbo_max)
+                                         uint32_t eff_max, uint32_t eff_des, uint32_t turbo_max, int is_pcore)
 {
     if (!turbo_max || (ac_online != 0 && ac_online != 1)) return -1;
     const int target = (ac_online == 0) ? epp_bat : epp_ac;
     if (target < 0 || target > 255) return -1;
-    if (xcpm_epp > 128u && (uint32_t)target < xcpm_epp) return -1;
-    if (eff_max > 0u && eff_max < turbo_max && (uint32_t)target < xcpm_epp) return -1;
+    if ((uint32_t)target == xcpm_epp) return -1;
+    if ((uint32_t)target < xcpm_epp) {
+        if (!is_pcore) return -1;
+        if (xcpm_epp > 128u) return -1;
+        if (eff_max < turbo_max) return -1;
+        if (eff_des < turbo_max) return -1;
+    }
     return target;
+}
+
+// Resolve XCPM's intended local IA32_HWP_REQUEST when XCPM skips wrmsr 0x774 because its software shadow still matches
+// its previous write. Without this, reading back our own prior write (with VALID_MAX/VALID_DES/VALID_EPP set) blinds
+// rescaling to subsequent IA32_HWP_REQUEST_PKG updates and pins P-cores at stale desired/EPP values.
+static inline uint64_t flmh_hwp_resolve_base(uint64_t v0, uint64_t *last_xcpm, uint64_t *last_written)
+{
+    if (*last_written && v0 == *last_written) return *last_xcpm;
+    *last_xcpm = v0;
+    *last_written = 0;
+    return v0;
 }
 
 // Proportional P-core unit rescaling + AC/battery/LPM-aware EPP:
@@ -41,8 +61,9 @@ static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint3
                                  : (uint32_t)(req >> 16) & 0xffu;
     const uint32_t xcpm_epp = pkg_ctl ? ((req & FLMH_HWP_VALID_EPP) ? (uint32_t)(req >> 24) & 0xffu : (uint32_t)(pkg >> 24) & 0xffu)
                                       : (uint32_t)(req >> 24) & 0xffu;
+    const int is_pcore = highest > turbo_max && highest < 0xffu;
     uint64_t nv = req;
-    if (max && highest > turbo_max && highest < 0xffu && min_r <= highest) {
+    if (max && is_pcore && min_r <= highest) {
         uint32_t smax = (max >= turbo_max) ? highest : (max * highest + turbo_max / 2u) / turbo_max;
         if (smax < min_r) smax = min_r;
         if (smax > highest) smax = highest;
@@ -54,7 +75,7 @@ static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint3
             nv = (nv & ~0xFF0000ULL) | ((uint64_t)sdes << 16) | (pkg_ctl ? FLMH_HWP_VALID_DES : 0ULL);
         }
     }
-    const int eff_epp = flmh_hwp_effective_epp(xcpm_epp, ac_online, epp_ac, epp_bat, max, turbo_max);
+    const int eff_epp = flmh_hwp_effective_epp(xcpm_epp, ac_online, epp_ac, epp_bat, max, des, turbo_max, is_pcore);
     if (eff_epp >= 0 && eff_epp <= 255) {
         nv = (nv & ~0xFF000000ULL) | ((uint64_t)eff_epp << 24) | (pkg_ctl ? FLMH_HWP_VALID_EPP : 0ULL);
     }

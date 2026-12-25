@@ -43,6 +43,23 @@ static void modeInfo() {
 		assert(depths(!reason) == (mask == 31 ? 6 : 2));
 	}
 	assert(!strcmp(packedBlock(true, true, true, true, false), "dpt"));
+	// Unified displayModeFlags() contract (getInformationForDisplayMode + connectFlags + validateDetailedTiming)
+	assert(displayModeFlags(false, true, true, true) == 0);
+	assert(displayModeFlags(true, true, false, false) == (kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag));
+	assert(displayModeFlags(true, false, false, true) == (kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag));
+	assert(displayModeFlags(true, false, true, false) == (kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeStretchedFlag));
+	assert(displayModeFlags(true, true, false, true) == (kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kDisplayModeAcceleratorBackedFlag));
+	// Scaler capability: UMA advertises up+downscale for smaller HiDPI presets; BMG stays downscale-only
+	assert(scalerFeatures(false) == kIOScaleCanDownSamplePixels);
+	assert(scalerFeatures(true) == (kIOScaleCanDownSamplePixels | kIOScaleCanUpSamplePixels));
+	// Diagnostic NVRAM writes: default off, enabled only via explicit debug boot-arg
+	assert(!nvramDiagEnabled(false, false, 0));
+	assert(!nvramDiagEnabled(false, true, 0));
+	assert(!nvramDiagEnabled(false, true, 2));
+	assert(!nvramDiagEnabled(false, false, 1));
+	assert(nvramDiagEnabled(true, false, 0));
+	assert(nvramDiagEnabled(false, true, 1));
+	assert(nvramDiagEnabled(true, true, 0));
 	assert(!strcmp(packedBlock(true, true, false, true, true), "slots"));
 	unsigned id = 7, attempts = 0;
 	uint32_t extension = 900;

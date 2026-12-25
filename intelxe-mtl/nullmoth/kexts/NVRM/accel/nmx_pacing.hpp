@@ -1,0 +1,104 @@
+/*
+ * NMXAccel (kexts/NVRM/accel, PolyForm Noncommercial 1.0.0 with the rest of this directory):
+ * Pure, host-testable 120 Hz pacing, per-SID wait-channel routing, swap-activity coalescing,
+ * and completion-policy helpers shared between nvrm-accel.cpp and tests/nmx_pacing_test.cpp.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#pragma once
+#include <stdint.h>
+
+namespace NmxPacing {
+
+// Per-SID wait-channel buckets for gSurfPend / readback waiters.
+// Power-of-two size so a single-surface ready/cancel/readbackEnd wakes only
+// waiters hashed to that SID instead of broadcasting to every surface waiter.
+static constexpr unsigned kWaitBuckets = 32u;
+
+static inline unsigned waitBucket(unsigned sid) {
+    return sid & (kWaitBuckets - 1u);
+}
+
+static inline uint32_t bucketBit(unsigned sid) {
+    return 1u << waitBucket(sid);
+}
+
+// Compute the exact 32-bit wait-channel bitmask to wake for nvSurfCancel:
+//  - Single-SID cancel (id != 0): only bucketBit(id) (covers both pending and readback waiters for id).
+//  - Wildcard cancel with !resource (clientClose or global reset): gSurfReadback.taint(0) affects all
+//    readback waiters, so every bucket (~0u) must wake.
+//  - Resource-scoped cancel (id == 0, resource != nullptr): union of canceled pending slots' buckets.
+static inline uint32_t cancelWakeMask(unsigned id, bool hasResource, uint32_t canceledSlotMask) {
+    if (id) return bucketBit(id);
+    if (!hasResource) return ~0u;
+    return canceledSlotMask;
+}
+
+// O(1) fast-path check for nvSurfMark's cancellation-capacity reservation.
+// Exact invariant: when !slotOccupied && !idInvalid, we require
+//   (canceledCap - canceledCount) > needed && orphanAvailable > needed
+// Since needed <= pendCap (at most one active entry per gSurfPend slot), whenever
+// canceledCount == 0 and orphanAvailable > pendCap (and canceledCap > pendCap),
+// the reservation is guaranteed satisfied without scanning gCanceledFrames[256].
+static inline bool reserveFastOk(bool slotOccupied, bool idInvalid,
+                                 unsigned canceledCount, unsigned canceledCap,
+                                 unsigned orphanAvailable, unsigned pendCap) {
+    if (slotOccupied || idInvalid) return true;
+    return canceledCount == 0u && canceledCap > pendCap && orphanAvailable > pendCap;
+}
+
+static inline bool reserveExactOk(bool slotOccupied, bool idInvalid,
+                                  unsigned canceledCount, unsigned canceledCap,
+                                  unsigned orphanAvailable, unsigned needed) {
+    if (slotOccupied || idInvalid) return true;
+    const unsigned available = canceledCount <= canceledCap ? (canceledCap - canceledCount) : 0u;
+    return available > needed && orphanAvailable > needed;
+}
+
+// Coalesce duplicate intelxeDispSwapActivity calls within one frame window on MTL UMA.
+// WindowServer commits (selector=0 pending mark) and the present worker (nmxEarlySwap)
+// fire ~87 us apart for the same frame; disp_swap_hold_ms is 120 ms (min knob 10 ms).
+// Coalescing within 4 ms eliminates 2-3x redundant IntelXe gDispCall / gDevLock wakeups
+// per 120 Hz frame while still waking immediately after any idle gap >= 4 ms.
+static constexpr uint64_t kSwapCoalesceNs = 4000000ull;
+
+struct SwapCoalescer {
+    uint64_t lastNs;
+
+    bool shouldNotify(uint64_t nowNs, uint64_t windowNs = kSwapCoalesceNs) const {
+        const uint64_t prev = __atomic_load_n(&lastNs, __ATOMIC_ACQUIRE);
+        if (!prev || nowNs < prev) return true;
+        return (nowNs - prev) >= windowNs;
+    }
+
+    void recordNotified(uint64_t nowNs) {
+        __atomic_store_n(&lastNs, nowNs, __ATOMIC_RELEASE);
+    }
+
+    void reset() {
+        __atomic_store_n(&lastNs, 0ull, __ATOMIC_RELEASE);
+    }
+};
+
+// Suppress false GPU disp_boost requests when a primary UMA frame's deadline had already
+// passed before nmxPresent even entered (NmxTrace::Entry, not Producer). Miss counters
+// remain unaffected so telemetry stays 100% honest; BMG (hasDeadline == false) always boosts.
+static inline bool shouldBoostOnDue(bool hasDeadline, uint64_t enterNs, uint64_t deadlineNs) {
+    if (hasDeadline && deadlineNs && enterNs > deadlineNs) return false;
+    return true;
+}
+
+// Default for debug.nmxaccel_finish_direct (presentcost): enabled on MTL UMA so steady-state
+// flips complete directly on IntelXeFB's VBL thread without a thread_call worker hop; kept 0
+// on BMG dGPU for bit-for-bit zero regression. Overridable via nmxfindirect / sysctl.
+static inline int defaultFinishDirect(bool uma) {
+    return uma ? 1 : 0;
+}
+
+// Bounded flip wait in nmxIopAsyncStart (microseconds): fall back to 8000 us when the
+// framebuffer has not published a mode-specific NVRMFlipWaitUs (>= 50000 us default).
+static inline uint64_t flipWaitUsBound(uint64_t rawUs) {
+    if (!rawUs || rawUs >= 50000ull) return 8000ull;
+    return rawUs;
+}
+
+} // namespace NmxPacing

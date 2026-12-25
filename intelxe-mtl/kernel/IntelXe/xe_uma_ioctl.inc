@@ -178,7 +178,7 @@ static int umaAccess(XeClientState *c, drm_intelxe_surface_v3 &q) {
         }
     }
     IOLockUnlock(gSVLock);
-    if (cancel) { IOLockUnlock(gSurfLock); if (!err) wakeAll(); }
+    if (cancel) { IOLockUnlock(gSurfLock); if (!err) wakeSurface(); }
     if (view) IOFree(view, sizeof(*view));
     if (drop) boPut(drop);
     return err;

@@ -224,3 +224,68 @@ class Timeline(unittest.TestCase):
                 self.assertEqual(run(root)[0], 2)
             path.write_text("{")
             self.assertIn("error", run(root)[1])
+
+    def test_analyzed_report_roundtrip_and_validation(self):
+        data = recording()
+        data["timeline"][0].update(drawable_id=0, iosurface_id=8, presented_callback=10.021)
+        row = sample(1)
+        for field in (*trace.CPU, "gpu_start", "gpu_end"):
+            row[field] += .01
+        row.update(drawable_id=1, iosurface_id=8)
+        data["timeline"].append(row)
+        data["frames"].append([0, 1, 10, 10.031])
+        data["submitted"] = 2
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp)
+            (root / "frames.json").write_text(json.dumps(data))
+            (root / "T0.json").write_text(json.dumps({
+                "intelxefb_frame_trace_summary": "epoch=1 scan_n=100 flip_n=10 flip_dhw1=8 flip_dhw2=2 flip_dhw_gt2=0"
+            }))
+            (root / "T1.json").write_text(json.dumps({
+                "intelxefb_frame_trace_summary": "epoch=1 scan_n=120 flip_n=15 flip_dhw1=11 flip_dhw2=3 flip_dhw_gt2=1"
+            }))
+
+            def run_cli(*args):
+                p = subprocess.run([sys.executable, "-B", HERE / "frame_timeline.py", *args],
+                                   capture_output=True, text=True)
+                self.assertFalse(p.stderr)
+                return p.returncode, json.loads(p.stdout)
+
+            code_raw, raw_report = run_cli(root / "frames.json")
+            self.assertEqual(code_raw, 0)
+            report_path = root / "frame_timeline.json"
+            report_path.write_text(json.dumps(raw_report, allow_nan=False))
+
+            code_from_frames, sum_from_frames = run_cli(root / "frames.json", "--summary")
+            code_from_report, sum_from_report = run_cli(report_path, "--summary")
+            self.assertEqual((code_from_frames, code_from_report), (0, 0))
+            self.assertEqual(sum_from_report, sum_from_frames)
+            self.assertEqual(sum_from_report["timing_ms"]["surface_presented_to_acquired"]["negative_count"], 1)
+            self.assertEqual(sum_from_report["kernel_cadence"]["status"], "available")
+
+            # Standalone frame_timeline.json without sibling frames.json/T0/T1 still summarizes cleanly.
+            isolated = root / "standalone"
+            isolated.mkdir()
+            standalone_report = isolated / "frame_timeline.json"
+            standalone_report.write_text(report_path.read_text())
+            self.assertEqual(run_cli(standalone_report, "--summary"), (0, sum_from_frames))
+            self.assertEqual(run_cli(isolated, "--summary"), (0, sum_from_frames))
+
+            # Malformed schema-1 reports must fail with rc=2 and error.
+            bad_cases = [
+                {**raw_report, "schema": 2},
+                {**raw_report, "frames": []},
+                {**raw_report, "frames": [raw_report["frames"][0], raw_report["frames"][0]]},
+                {**raw_report, "frames": [{**raw_report["frames"][0], "stages_ms": {"gpu": True}}]},
+                {**raw_report, "frames": [{**raw_report["frames"][0], "interval_ms": -1.0}]},
+                {**raw_report, "context": {}},
+                {"frames": [{"round": 0}], "submitted": 1},  # raw recording without schema still rejects dict row
+            ]
+            for idx, bad in enumerate(bad_cases):
+                with self.subTest(case=idx):
+                    bad_path = root / f"bad_{idx}.json"
+                    bad_path.write_text(json.dumps(bad))
+                    rc, out = run_cli(bad_path, "--summary")
+                    self.assertEqual(rc, 2)
+                    self.assertIn("error", out)

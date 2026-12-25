@@ -102,6 +102,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #include <IOKit/IOKitKeys.h>             // kIONVRAMSyncNowPropertyKey
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
+#include "nmx_pacing.hpp"
 #ifdef NMX_ACCEL
 #include "intelxe_surfvram_kabi.h"
 #include "../xe_bcs_gen125.h"
@@ -2766,16 +2767,21 @@ struct NVSurfPending { unsigned id; uint64_t seq; void *owner; bool tagged; NVRe
 // A disconnected producer frees its active slot without declaring stale pages valid.
 // Reserve room for every outstanding cancellation at mark admission.
 static NVSurfPending gCanceledFrames[256];
+static unsigned gCanceledCount;
 static XeBcs::OrphanInvalid gOrphanInvalid;
 static bool nvInvalidLocked(unsigned id, bool clear = false)
 {
-    for (auto &p : gCanceledFrames) if (p.id == id) {
-        if (clear) p = {};
-        return true;
+    if (gCanceledCount) {
+        for (auto &p : gCanceledFrames) if (p.id == id) {
+            if (clear) { p = {}; gCanceledCount--; }
+            return true;
+        }
     }
     return gOrphanInvalid.contains(id, clear);
 }
 static NVSurfPending gSurfPend[32];
+static uint8_t gSurfPendChan[NmxPacing::kWaitBuckets];
+static inline event_t nvSurfChan(unsigned id) { return (event_t)&gSurfPendChan[NmxPacing::waitBucket(id)]; }
 static XeBcs::ScanReadbackGuard gSurfReadback;
 static uint64_t gSurfPendSeq;
 static IOLock *gSurfPendLock;
@@ -2822,16 +2828,23 @@ static void nvSurfCancel(void *owner, unsigned id = 0, NVResource *resource = nu
         if (!nvSurfLiveLocked(p->sid)) gOrphanInvalid.forget(p->sid);
         IOFree(p, sizeof(*p));
     }
+    uint32_t canceledMask = 0;
     for (auto &p : gSurfPend) if (p.id && (!owner || p.owner == owner) && (!id || id == p.id) && (!resource || p.resource == resource)) {
+        canceledMask |= NmxPacing::bucketBit(p.id);
         if (!resource && p.resource) {
             nvInvalidLocked(p.id, true);
-            for (auto &bad : gCanceledFrames) if (!bad.id) { bad = p; break; }
+            for (auto &bad : gCanceledFrames) if (!bad.id) { bad = p; gCanceledCount++; break; }
         } else if (!resource && !nvInvalidLocked(p.id)) gOrphanInvalid.cancel(p.id);
         else if (resource && !nvSurfLiveLocked(p.id)) gOrphanInvalid.forget(p.id);
         p = {};
     }
-    if (resource) for (auto &bad : gCanceledFrames) if (bad.resource == resource) bad = {};
-    IOLockWakeup(l, gSurfPend, false);
+    if (resource && gCanceledCount) for (auto &bad : gCanceledFrames) if (bad.id && bad.resource == resource) { bad = {}; gCanceledCount--; }
+    uint32_t wakeMask = NmxPacing::cancelWakeMask(id, resource != nullptr, canceledMask);
+    while (wakeMask) {
+        const unsigned b = (unsigned)__builtin_ctz(wakeMask);
+        wakeMask &= wakeMask - 1u;
+        IOLockWakeup(l, (event_t)&gSurfPendChan[b], false);
+    }
     IOLockUnlock(l);
 }
 #include "nmx_present_trace.hpp"
@@ -2849,7 +2862,7 @@ static bool nvSurfMark(unsigned int id, bool pending, void *owner, uint64_t expe
             clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
             while (gSurfReadback.busy(id)) {
                 if (mach_absolute_time() >= deadline) { IOLockUnlock(l); return false; }
-                IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
+                IOLockSleepDeadline(l, nvSurfChan(id), deadline, THREAD_UNINT);
             }
         }
     }
@@ -2863,11 +2876,15 @@ static bool nvSurfMark(unsigned int id, bool pending, void *owner, uint64_t expe
         if (slot == 32 || (gSurfPend[slot].id && (!token || !gSurfPend[slot].tagged || gSurfPend[slot].owner != owner))) {
             IOLockUnlock(l); return false;
         }
-        unsigned available = 0, needed = 0;
-        for (const auto &bad : gCanceledFrames) available += !bad.id;
-        for (const auto &p : gSurfPend) needed += p.id && !nvInvalidLocked(p.id);
-        if (!gSurfPend[slot].id && !nvInvalidLocked(id) && (available <= needed || gOrphanInvalid.available() <= needed)) {
-            IOLockUnlock(l); return false;
+        const bool slotOccupied = gSurfPend[slot].id != 0;
+        const bool idInvalid = !slotOccupied && nvInvalidLocked(id);
+        const unsigned orphanAvail = gOrphanInvalid.available();
+        if (!NmxPacing::reserveFastOk(slotOccupied, idInvalid, gCanceledCount, 256u, orphanAvail, 32u)) {
+            unsigned needed = 0;
+            for (const auto &p : gSurfPend) needed += p.id && !nvInvalidLocked(p.id);
+            if (!NmxPacing::reserveExactOk(slotOccupied, idInvalid, gCanceledCount, 256u, orphanAvail, needed)) {
+                IOLockUnlock(l); return false;
+            }
         }
         if (!gSurfReadback.admitWrite(id)) { IOLockUnlock(l); return false; }
         gSurfPend[slot] = {id, ++gSurfPendSeq, owner, token != nullptr, gSurfPend[slot].resource};
@@ -2886,7 +2903,7 @@ static bool nvSurfMark(unsigned int id, bool pending, void *owner, uint64_t expe
                 m.tid = thread_tid(current_thread());
             }
         }
-        IOLockWakeup(l, gSurfPend, false);
+        IOLockWakeup(l, nvSurfChan(id), false);
     }
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
@@ -2930,7 +2947,7 @@ static bool nvSurfWaitReadyDue(unsigned int id, uint64_t due, void (*onDue)(void
             continue;
         }
         waited = true;
-        IOLockSleepDeadline(l, gSurfPend, due && due < deadline ? due : deadline, THREAD_UNINT);
+        IOLockSleepDeadline(l, nvSurfChan(id), due && due < deadline ? due : deadline, THREAD_UNINT);
     }
     IOLockUnlock(l);
     if (waited || timeout) {
@@ -2964,7 +2981,7 @@ static bool nvSurfReadbackBegin(unsigned int id)
         const uint64_t now = mach_absolute_time();
         if (!start) start = now;
         if (now >= deadline) { timeout = true; break; }
-        IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
+        IOLockSleepDeadline(l, nvSurfChan(id), deadline, THREAD_UNINT);
     }
     IOLockUnlock(l);
     if (gNmxUMA && start) {
@@ -2982,7 +2999,7 @@ static bool nvSurfReadbackEnd(unsigned int id)
     unsigned i = 0;
     while (i < 32 && gSurfPend[i].id != id) i++;
     const bool clean = gSurfReadback.release(id) && i == 32 && !nvInvalidLocked(id);
-    IOLockWakeup(l, gSurfPend, false);
+    IOLockWakeup(l, nvSurfChan(id), false);
     IOLockUnlock(l);
     return clean;
 }
@@ -3498,6 +3515,13 @@ static void nmxSvHotForget(void *entry)
     IOSimpleLockUnlock(l);
 }
 static IOReturn nmxIntelXeCall(const char *fn, void *p1);
+static IOReturn nmxIntelXeCallCached(const OSSymbol **slot, const char *fn, void *p1);
+static const OSSymbol *gSymXeDispBoost;
+static const OSSymbol *gSymXeDispBoostIdle;
+static const OSSymbol *gSymXeDispSwapActivity;
+static const OSSymbol *gSymXeL2Flush;
+static const OSSymbol *gSymXeSurfRef;
+static const OSSymbol *gSymXeHostBusyV2;
 static int nmxSVAdoptPending(NVVidMemory *vm)
 {
     if (!gNmxXeSurface || !gNmxSVPend.sid) return 0;
@@ -3650,7 +3674,7 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
         if (vm->fIntelXe) {
             IntelXeSurfAdopt g; bzero(&g, sizeof g);
             g.version = INTELXE_SV_KABI_VERSION; g.entry = vm->fIntelXe;
-            if (nmxIntelXeCall("intelxeSurfRef", &g) == kIOReturnSuccess) { p->entry = vm->fIntelXe; p->size = vm->fBytes; p->status = NMX_SV_OK; gNmxSVImport++; }
+            if (nmxIntelXeCallCached(&gSymXeSurfRef, "intelxeSurfRef", &g) == kIOReturnSuccess) { p->entry = vm->fIntelXe; p->size = vm->fBytes; p->status = NMX_SV_OK; gNmxSVImport++; }
             else p->status = NMX_SV_NO_VRAM;
         } else if (vm->fRmHandle || vm->fScanout || vm->fParkHandle) p->status = NMX_SV_OTHER_BACKING;
         else p->status = (p->flags & NMX_SV_CREATE) ? NMX_SV_NO_VRAM : NMX_SV_NOT_FOUND;
@@ -4807,6 +4831,7 @@ static int nmxDeadlineRead SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_present_deadline, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, nmxDeadlineRead, "A", "MTL primary present timing");
 static IOLock *nmxScanLock();
 static const OSSymbol *gSwapActivity; // protected by the scan table lock
+static NmxPacing::SwapCoalescer gSwapCoalescer;
 static int packedRead SYSCTL_HANDLER_ARGS {
     using namespace PackedTrace;
     auto *snap = (Row *)IOMalloc(sizeof gPacked.rows);
@@ -4870,6 +4895,7 @@ static void nmxDeadlineOid(bool start) {
         sysctl_unregister_oid(&sysctl__debug_nmxaccel_present_trace);
         sysctl_unregister_oid(&sysctl__debug_nmxaccel_present_deadline);
         __atomic_store_n(&gFbVersion.word, 0, __ATOMIC_RELEASE);
+        gSwapCoalescer.reset();
     }
 }
 static IOReturn nmxFbScanout(IOService *fb, NMXScanout *r)
@@ -4891,6 +4917,21 @@ static IOService *nmxIntelXe()
         if (n && !OSCompareAndSwapPtr(nullptr, n, (void *volatile *)&b)) n->release();
     }
     return b;
+}
+static IOReturn nmxIntelXeCallCached(const OSSymbol **slot, const char *fn, void *p1)
+{
+    IOService *b = nmxIntelXe();
+    if (!b) return kIOReturnNotAttached;
+    const OSSymbol *sym = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!sym) {
+        const OSSymbol *fresh = OSSymbol::withCString(fn);
+        if (!fresh) return kIOReturnNoMemory;
+        if (!__atomic_compare_exchange_n(slot, &sym, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            fresh->release();
+        else
+            sym = fresh;
+    }
+    return b->callPlatformFunction(sym, false, p1, nullptr, nullptr, nullptr);
 }
 static IOReturn nmxIntelXeCall(const char *fn, void *p1)
 {
@@ -4994,6 +5035,33 @@ static const OSSymbol *nmxEarlySwap(unsigned sid, unsigned head, unsigned w, uns
     }
     IOLockUnlock(lock);
     return sym;
+}
+// Non-blocking, coalesced swap-activity renewal for WindowServer's commit hot path (selector 0).
+// Never blocks behind gNmxScanLock / pageoff and avoids redundant IntelXe gDispCall / gDevLock wakeups.
+static void nmxTrySwapActivityForSid(unsigned sid)
+{
+    if (!gNmxUMA || !sid) return;
+    const uint64_t nowNs = NmxTrace::ns(mach_absolute_time());
+    if (!gSwapCoalescer.shouldNotify(nowNs)) return;
+    IOLock *lock = __atomic_load_n(&gNmxScanLock, __ATOMIC_ACQUIRE);
+    if (!lock || !IOLockTryLock(lock)) return;
+    const OSSymbol *sym = nullptr;
+    for (auto &b : gNmxScan) {
+        if (b.sid != sid || b.orphaned) continue;
+        if (!b.readLock || !IOLockTryLock(b.readLock)) break;
+        if (b.pin && !b.readback && gSwapActivity) {
+            sym = gSwapActivity;
+            sym->retain();
+        }
+        IOLockUnlock(b.readLock);
+        break;
+    }
+    IOLockUnlock(lock);
+    if (!sym) return;
+    IOService *xe = __atomic_load_n(&gNmxXeService, __ATOMIC_ACQUIRE);
+    if (xe && !xe->isInactive() && xe->callPlatformFunction(sym, false, nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+        gSwapCoalescer.recordNotified(nowNs);
+    sym->release();
 }
 // Only sample existing locks. A busy table is unknown (2), never wait for a page-off.
 static uint64_t packedRecord(IOSurface *s, unsigned kind, unsigned head, IOAccelDisplayPipeTransaction2 *txn,
@@ -5313,7 +5381,7 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
     IOLock *l = nmxScanLock();
     if (!a || !l || !sid) return kNmxScBad;
     if (gNmxUMA && op == 4 && !nmxTile4Ready(a->fFB)) return kNmxScOff;
-    if (gNmxUMA && op != 2 && nmxIntelXeCall("intelxeHostBusyV2", &sid) == kIOReturnBusy) return kNmxScOff;
+    if (gNmxUMA && op != 2 && nmxIntelXeCallCached(&gSymXeHostBusyV2, "intelxeHostBusyV2", &sid) == kIOReturnBusy) return kNmxScOff;
     IOLockLock(l);
     if (nmxScanReapOrphansLocked()) nmxScanScheduleLocked();
     IOLockUnlock(l);
@@ -5502,11 +5570,7 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
                 const bool accepted = !sid || nvSurfMark(sid, pending, this,
                     args->scalarInputCount >= 3 ? args->scalarInput[2] : 0, tagged ? &token : nullptr);
                 if (gSurfGpuOn && accepted) st = 0;
-                if (gNmxUMA && accepted && pending && sid) {
-                    NMXScanBind binding;
-                    if (nmxScanLookup(sid, &binding) && !binding.readback)
-                        (void)nmxIntelXeCall("intelxeDispSwapActivity", nullptr);
-                }
+                if (gNmxUMA && accepted && pending && sid) nmxTrySwapActivityForSid(sid);
             }
         }
         args->scalarOutput[0] = st;
@@ -5863,8 +5927,13 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
         }
         else if (e->earlyLease) deadlineCount(e->deadline->aborted);
     }
-    if (route == kNmxFinWorker) { e->awaitFlip = false; e->finishPending = true; }
-    else if (route == kNmxFinDirect) {
+    if (route == kNmxFinWorker) {
+        e->awaitFlip = false; e->finishPending = true;
+        if (status == 0) {
+            e->seenAt = at;
+            nmxFrameStage(e, kNmxStFlip, e->armAt, at);
+        }
+    } else if (route == kNmxFinDirect) {
         // finished here, in the same hold of the lock that saw nothing queued (nmx_finish_route.h): the stages first,
         // since a present may take the worker (and e->t0) as soon as it is free
         e->awaitFlip = false;
@@ -5878,10 +5947,6 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
     }
     IOLockUnlock(gNmxAsLock);
     if (route == kNmxFinIgnore) return;   // completed by the lost-completion guard already
-    if (route == kNmxFinWorker && status == 0) {   // on the panel: how long it took after the arm, and the worker's hop after it
-        e->seenAt = at;
-        nmxFrameStage(e, kNmxStFlip, e->armAt, e->seenAt);
-    }
     if (status == 0 && kind == 2) {
         const SInt64 n = OSAddAtomic64(1, &gCntNmxFlips);
         OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[e->head]);
@@ -5969,12 +6034,14 @@ static uint64_t nmxVblDueAbs(NMXIopAsync *e)
 static void nmxVblMissed(void *ctx)
 {
     NMXIopAsync *e = (NMXIopAsync *)ctx;
+    bool boost = true;
     if (e && e->deadline) {
         e->trace.v[NmxTrace::Miss] = e->phaseKnown;
         deadlineCount(e->phaseKnown ? e->deadline->phaseMiss : e->deadline->noPhaseMiss);
+        boost = NmxPacing::shouldBoostOnDue(true, e->trace.v[NmxTrace::Enter], e->trace.v[NmxTrace::Deadline]);
     }
     const SInt64 n = OSAddAtomic64(1, &gCntNmxVblMiss);
-    if (nmxIntelXeCall("intelxeDispBoost", nullptr) != kIOReturnSuccess) {
+    if (boost && nmxIntelXeCallCached(&gSymXeDispBoost, "intelxeDispBoost", nullptr) != kIOReturnSuccess) {
         const SInt64 f = OSAddAtomic64(1, &gCntNmxBoostFail);
         if (f < 3) ALOG("nmx: head %u: IntelXe takes no display boost (an older IntelXe.kext?)", e ? e->head : 0);
     }
@@ -6011,16 +6078,22 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
             if (swap) {
                 e->earlyLease = true;
                 deadlineCount(e->deadline->early);
-                // Pinning already resolved the service. Never initiate matching on this fast path.
-                IOService *xe = __atomic_load_n(&gNmxXeService, __ATOMIC_ACQUIRE);
-                swapReported = xe && !xe->isInactive() && xe->callPlatformFunction(swap, false, nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+                const uint64_t nowNs = e->trace.v[NmxTrace::Enter];
+                if (gSwapCoalescer.shouldNotify(nowNs)) {
+                    // Pinning already resolved the service. Never initiate matching on this fast path.
+                    IOService *xe = __atomic_load_n(&gNmxXeService, __ATOMIC_ACQUIRE);
+                    swapReported = xe && !xe->isInactive() && xe->callPlatformFunction(swap, false, nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+                    if (swapReported) gSwapCoalescer.recordNotified(nowNs);
+                } else {
+                    swapReported = true;
+                }
                 swap->release();
                 deadlineCount(swapReported ? e->deadline->hit : e->deadline->failed);
             }
         }
         if (gNmxIdleBoostMs > 0 && last && gapNs >= (uint64_t)gNmxIdleBoostMs * 1000000ull) {
             OSAddAtomic64(1, &gCntNmxIdleBoost);
-            if (!swapReported && nmxIntelXeCall("intelxeDispBoostIdle", nullptr) != kIOReturnSuccess) OSAddAtomic64(1, &gCntNmxBoostFail);
+            if (!swapReported && nmxIntelXeCallCached(&gSymXeDispBoostIdle, "intelxeDispBoostIdle", nullptr) != kIOReturnSuccess) OSAddAtomic64(1, &gCntNmxBoostFail);
         }
     }
     auto *diag = e->deadline;
@@ -6064,9 +6137,14 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     if (gNmxFlip && !noFlip) {
         NMXScanBind b;
         if (nmxScanLookup(sid, &b) && !b.readback && b.w == s->getWidth() && b.h == s->getHeight()) {
-            if (gNmxUMA && !swapReported) (void)nmxIntelXeCall("intelxeDispSwapActivity", nullptr);
+            if (gNmxUMA && !swapReported) {
+                const uint64_t swapNs = NmxTrace::ns(mach_absolute_time());
+                if (gSwapCoalescer.shouldNotify(swapNs) &&
+                    nmxIntelXeCallCached(&gSymXeDispSwapActivity, "intelxeDispSwapActivity", nullptr) == kIOReturnSuccess)
+                    gSwapCoalescer.recordNotified(swapNs);
+            }
             const uint64_t l2At = mach_absolute_time();
-            const IOReturn l2 = gNmxUMA ? kIOReturnSuccess : nmxIntelXeCall("intelxeL2Flush", nullptr);
+            const IOReturn l2 = gNmxUMA ? kIOReturnSuccess : nmxIntelXeCallCached(&gSymXeL2Flush, "intelxeL2Flush", nullptr);
             nmxStage(kNmxStL2, l2At, mach_absolute_time());
             if (l2 != kIOReturnSuccess) {
                 // the slot may still be partly in the GPU's L2: never scan it out unflushed
@@ -6214,6 +6292,10 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     nmxStageGap(now);
     bool lost = false;
     IOSurface *drop = nullptr;
+    // Sample flip wait bound outside gNmxAsLock if the head is currently busy (never take IORegistry lock under gNmxAsLock).
+    uint64_t waitUs = 0;
+    if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE) && gNmxDepth < 2)
+        waitUs = NmxPacing::flipWaitUsBound(nvAccelFlipWaitUs(fb));
     IOLockLock(gNmxAsLock);
     if (e->busy && e->awaitFlip && now - e->t0 > gNmx500ms) {
         // IntelXeFB never answered (unloaded, or its timer stopped): WindowServer must not freeze behind it
@@ -6223,21 +6305,25 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
         if (gNmxUMA && e->next) gPacked.update(e->nextPackedSeq, PackedTrace::Reject, 0, 5);
         drop = e->next; e->next = nullptr;
         __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
+        IOLockWakeup(gNmxAsLock, (event_t)&e->busy, false);
         lost = true;
     }
     if (e->busy && gNmxDepth < 2) {
-        // the previous frame is still waiting for its GPU work or its flip: give it up to a refresh and a quarter, then
-        // queue this one behind it instead of holding WindowServer longer (nvAccelIopAsyncStart's bound)
-        // (IntelXeFB publishes NVRMFlipWaitUs from its mode; an older one does not, and 50 ms is no bound at 144-180 Hz)
-        uint64_t us = nvAccelFlipWaitUs(fb);
-        if (us >= 50000) us = 8000;
-        uint64_t end = 0; clock_interval_to_deadline((uint32_t)us, kMicrosecondScale, &end);
-        while (e->busy && mach_absolute_time() < end) {
-            uint64_t next = 0; clock_interval_to_deadline(250, kMicrosecondScale, &next);
-            IOLockSleepDeadline(gNmxAsLock, (event_t)&e->busy, next < end ? next : end, THREAD_UNINT);
+        if (!waitUs) {
+            IOLockUnlock(gNmxAsLock);
+            waitUs = NmxPacing::flipWaitUsBound(nvAccelFlipWaitUs(fb));
+            IOLockLock(gNmxAsLock);
         }
-        uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
-        OSAddAtomic64((SInt64)(ns / 1000), &gCntNmxWaitUs);
+        if (e->busy) {
+            // the previous frame is still waiting for its GPU work or its flip: give it up to a refresh and a quarter, then
+            // queue this one behind it instead of holding WindowServer longer (nvAccelIopAsyncStart's bound)
+            // Event-driven sleep directly to end: every busy 1->0 transition wakes (event_t)&e->busy under gNmxAsLock.
+            uint64_t end = 0; clock_interval_to_deadline((uint32_t)waitUs, kMicrosecondScale, &end);
+            while (e->busy && mach_absolute_time() < end)
+                IOLockSleepDeadline(gNmxAsLock, (event_t)&e->busy, end, THREAD_UNINT);
+            uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
+            OSAddAtomic64((SInt64)(ns / 1000), &gCntNmxWaitUs);
+        }
     }
     if (e->busy) {
         IOSurface *old = e->next;
@@ -6633,8 +6719,10 @@ static void nmxAutoArm(NVAccel *a)
     // and a moving layer both 180 frames/s at depth 0 and 2 (the 4 Nov gain, 122 -> 165 for a window drag, was with
     // slower frames).
     gNmxDepth = gSurfGpuOn && gNmxFlip ? nmxSetting("nmxdepth", "nmx-depth", 0) : 0;
-    // presentcost: boot-arg nmxfindirect=1 or NVRAM nmx-finish-direct=1 (debug.nmxaccel_finish_direct; off in SAFE settings)
-    gNmxFinishDirect = gSurfGpuOn && gNmxFlip && nmxSetting("nmxfindirect", "nmx-finish-direct", 0) == 1 ? 1 : 0;
+    // presentcost: boot-arg nmxfindirect=0/1 or NVRAM nmx-finish-direct=0/1 (debug.nmxaccel_finish_direct; off in SAFE settings).
+    // Defaults to 1 on MTL UMA (direct VBL-thread completion eliminates worker hop) and 0 on BMG dGPU (zero regression).
+    gNmxFinishDirect = gSurfGpuOn && gNmxFlip &&
+        nmxSetting("nmxfindirect", "nmx-finish-direct", NmxPacing::defaultFinishDirect(gNmxUMA)) == 1 ? 1 : 0;
     if (!gNvAccelArmed || !gNvIop) {
         gNmxAutoState = -3;
         char m[128];

@@ -173,6 +173,44 @@ int main() {
 	xeSensorsSetRegs(mtl, 0xffffffffu, 0, 0xffffffffu, 0, 0, false);
 	CHECK(mtl.s.state == INTELXE_SENSORS_NO_ANSWER && !mtl.s.valid, "MTL absent");
 
+	// MTL RC6 without forcewake: CAGF=0 with WP1 C-state 6 (RC6) or GT_CORE_STATUS 3 reports GT RC6 cleanly;
+	// C0 with 0 MHz, all-ones coreStatus, or non-zero CAGF does not mislabel RC6; BMG text stays unchanged.
+	{
+		const uint32_t mtlCap = 48u << 16 | 132u;   // RPn 800 MHz, RP0 2200 MHz
+		XeSensorsSample rc6;
+		xeSensorsBegin(rc6, INTELXE_SENSORS_OK, 456);
+		xeSensorsSetRegs(rc6, 6u << 9, 0, mtlCap, 0, 0, false, 0);
+		CHECK(rc6.s.state == INTELXE_SENSORS_OK && rc6.s.act_mhz == 0 && rc6.s.req_mhz == 0 &&
+			rc6.s.rp0_mhz == 2200 && rc6.s.rpn_mhz == 800 && rc6.gtCstate == 6 && rc6.gtRc6, "MTL WP1 RC6");
+		const char rc6Exp[] = "act 0 MHz, req 0 MHz, RP0 2200 MHz, RPn 800 MHz, package n/a, VRAM n/a, GT RC6\n";
+		for (size_t len = 0; len <= strlen(rc6Exp) + 2; ++len) {
+			char ref[sizeof t];
+			memset(ref, 0x5a, sizeof ref);
+			memset(t, 0x5a, sizeof t);
+			int full = snprintf(ref, len, "%s", rc6Exp);
+			CHECK(xeSensorsText(t, len, rc6) == full && !memcmp(ref, t, sizeof t), "MTL RC6 len %zu", len);
+		}
+		XeSensorsSample coreRc6;
+		xeSensorsBegin(coreRc6, INTELXE_SENSORS_OK, 456);
+		xeSensorsSetRegs(coreRc6, 0, 0, mtlCap, 0, 0, false, 3u);
+		CHECK(coreRc6.gtRc6 && coreRc6.s.act_mhz == 0, "MTL GT_CORE_STATUS C6");
+		XeSensorsSample c0Zero;
+		xeSensorsBegin(c0Zero, INTELXE_SENSORS_OK, 456);
+		xeSensorsSetRegs(c0Zero, 0, 0, mtlCap, 0, 0, false, 0u);
+		CHECK(!c0Zero.gtRc6, "C0 zero CAGF not RC6");
+		XeSensorsSample badCore;
+		xeSensorsBegin(badCore, INTELXE_SENSORS_OK, 456);
+		xeSensorsSetRegs(badCore, 0, 0, mtlCap, 0, 0, false, 0xffffffffu);
+		CHECK(!badCore.gtRc6, "all-ones coreStatus not RC6");
+		XeSensorsSample activeC6;
+		xeSensorsBegin(activeC6, INTELXE_SENSORS_OK, 456);
+		xeSensorsSetRegs(activeC6, (6u << 9) | 60u, 0, mtlCap, 0, 0, false, 3u);
+		CHECK(!activeC6.gtRc6 && activeC6.s.act_mhz == 1000, "non-zero CAGF not RC6");
+		Legacy bmgRc6 = b580;
+		bmgRc6.wp1 = 6u << 9;
+		compareText(bmgRc6, "BMG RC6 text unchanged");
+	}
+
 	Legacy gone = b580;
 	gone.wp1 = gone.cap = 0xffffffffu;
 	x = sampleOf(gone);

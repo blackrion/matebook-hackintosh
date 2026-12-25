@@ -72,7 +72,17 @@ inline const char *progCheck(const Config &c, const IODetailedTimingInformationV
 		const uint32_t sw = t.horizontalScaled, sh = t.verticalScaled;
 		if (sw != t.horizontalActive || sh != t.verticalActive) {
 			if (!c.fScalerPublished || c.fHomeOwned < 0) return "no HiDPI home surface";
-			if (!sw || !sh || sw < t.horizontalActive || sh < t.verticalActive) return "upscaled timing";
+			if (!sw || !sh) return "upscaled timing";
+			const bool smaller = sw < t.horizontalActive || sh < t.verticalActive;
+			const bool larger = sw > t.horizontalActive || sh > t.verticalActive;
+			if (smaller) {
+				// BMG keeps downscale-only programmable timings (smaller modes are EDID driver modes).
+				// MTL UMA admits GPU-upscaled programmable HiDPI canvases (e.g. 2560x1706 on 2880x1920)
+				// within sane bounds (<3x upscale, no mixed-axis scaling); the plane stays native.
+				if (!c.fUma || larger || sw < 640 || sh < 480 ||
+				    (uint64_t)sw * 3 <= t.horizontalActive || (uint64_t)sh * 3 <= t.verticalActive)
+					return "upscaled timing";
+			}
 			if (t.horizontalScaledInset || t.verticalScaledInset || t.scalerFlags) return "scaler inset or flags";
 			if (sw > kScalerMaxW || (c.fUma && sh > kScalerMaxH) || (uint64_t)((sw * 4 + 63) & ~63u) * sh > kHomeMax) return "scaled size above the scaler's";
 			const uint32_t hs = (uint32_t)(((uint64_t)sw << 16) / t.horizontalActive), vs = (uint32_t)(((uint64_t)sh << 16) / t.verticalActive);

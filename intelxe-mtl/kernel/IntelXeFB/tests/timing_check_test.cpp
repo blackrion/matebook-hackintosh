@@ -31,10 +31,17 @@ int main() {
 	t.horizontalActive--; t.verticalBlanking++; expect("fixed eDP timing");
 	t.pixelClock--; expect("fixed eDP timing");
 	t.horizontalScaled = 2000; t.verticalScaled = 2305; expect("scaled size above the scaler's");
+	// MTL UMA allows GPU-upscaled programmable HiDPI canvases (e.g. 2560x1706 on 2880x1920)
+	t.horizontalScaled = 1600; t.verticalScaled = 900; expect(nullptr);
+	t.horizontalScaled = 639; t.verticalScaled = 480; expect("upscaled timing");
+	t.horizontalScaled = 640; t.verticalScaled = 360; expect("upscaled timing"); // >=3x upscale
+	t.horizontalScaled = 1600; t.verticalScaled = 1200; expect("upscaled timing"); // mixed-axis
+	t.horizontalScaled = 1600; t.verticalScaled = 0; expect("upscaled timing");
 	t.verticalBlankingExtension = 1800; expect(nullptr);
 	t.verticalBlankingExtension = 1801; expect("blanking extension");
 	t.verticalBlankingExtension = ~0u; expect("blanking extension");
 	fb.fUma = false;
+	t.horizontalScaled = 1600; t.verticalScaled = 900; expect("upscaled timing"); // BMG stays downscale-only
 	t.horizontalScaled = 2000; t.verticalScaled = 2305; expect(nullptr);
 	t.horizontalActive--; expect("active size");
 	t.horizontalBlanking++; expect("horizontal total");
@@ -113,4 +120,18 @@ int main() {
 	// HBR2 4-lane (17.28 Gbps) cannot carry 798.72 MHz * 30 bpp (23.96 Gbps)
 	hdrCfg.fLinkRateKhz = 540000u;
 	assert(!strcmp(xetiming::progCheck(hdrCfg, edo, true), "HDR link bandwidth"));
+
+	// MateBook 14 2024 EDO142 (2880x1920): DisplayProductID-142 "Larger Text" 2560x1706 (1280x853 @2x)
+	IODetailedTimingInformationV2 largerText = {};
+	largerText.horizontalActive = 2880; largerText.horizontalBlanking = 370;
+	largerText.verticalActive = 1920; largerText.verticalBlanking = 128;
+	largerText.pixelClock = 798720000ull;
+	largerText.horizontalScaled = 2560; largerText.verticalScaled = 1706;
+	assert(!xetiming::progCheck(hdrCfg, largerText, false));
+	// BMG (fUma=false) continues rejecting upscaled programmable timing
+	xetiming::Config bmgCfg = hdrCfg; bmgCfg.fUma = false;
+	assert(!strcmp(xetiming::progCheck(bmgCfg, largerText, false), "upscaled timing"));
+	// 3x upscale boundary (960x640 -> 2880x1920) is rejected on UMA
+	largerText.horizontalScaled = 960; largerText.verticalScaled = 640;
+	assert(!strcmp(xetiming::progCheck(hdrCfg, largerText, false), "upscaled timing"));
 }
