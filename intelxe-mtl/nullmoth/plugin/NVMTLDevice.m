@@ -1828,6 +1828,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
 }
 
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)err {
+    nvmtl_vk_pc_prefetch();
     if (err) *err = nil;
     NSData *bytes = [NSData dataWithData:(NSData *)data];
     NSDictionary *stages = nil, *airs = nil;
@@ -1864,6 +1865,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     return [self nvmtlLinkCI:_cmd functions:fns info:info error:err];
 }
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)src options:(MTLCompileOptions *)opt error:(NSError **)err {
+    nvmtl_vk_pc_prefetch();
     struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
     id apple = ((id (*)(struct objc_super *, SEL, id, id, NSError **))objc_msgSendSuper)(&sup, @selector(newLibraryWithSource:options:error:), src, opt, err);
     id<MTLLibrary> mine = [self nvmtlBridgeAppleLibrary:apple what:"newLibraryWithSource" error:err];
@@ -1936,6 +1938,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     return lib; }
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)err {
+    nvmtl_vk_pc_prefetch();
     return [self nvmtlLibraryFromPath:path error:err]; }
 
 enum { NVMTL_MTLBlendFactorUnspecialized = 19, NVMTL_MTLBlendOperationUnspecialized = 5 };

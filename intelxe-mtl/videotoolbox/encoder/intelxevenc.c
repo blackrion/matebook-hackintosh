@@ -254,7 +254,7 @@ typedef struct {
 	VkDevice d; VkQueue q; uint32_t qfam;
 	VkCommandPool pool; VkCommandBuffer cmd[UP_RING]; uint64_t cmd_value[UP_RING]; CVPixelBufferRef cmd_pb[UP_RING];
 	unsigned next;
-	VkSemaphore done; uint64_t submitted;   // timeline: one value per upload
+	VkSemaphore done; uint64_t submitted, last_done;   // timeline: one value per upload; cached completed watermark
 	UpSurface imp[UP_SURFACES];
 	struct {
 		PFN_vkBeginCommandBuffer Begin; PFN_vkEndCommandBuffer End; PFN_vkResetCommandBuffer Reset;
@@ -776,11 +776,13 @@ static void up_drop_surface(Upload *u, UpSurface *e) {
 // completed uploads: unlock and release their pixel buffers; drop surfaces only the cache still holds
 static void up_reap(Enc *s) {
 	Upload *u = &s->up;
-	uint64_t done = 0;
+	if (!u->submitted || u->last_done >= u->submitted) return;
+	uint64_t done = u->last_done;
 	if (u->vk.Counter(u->d, u->done, &done) != VK_SUCCESS) return;
-	for (unsigned i = 0; i < UP_RING; i++) if (u->cmd_pb[i] && u->cmd_value[i] <= done) up_unlock_slot(u, i);
+	if (done > u->last_done) u->last_done = done;
+	for (unsigned i = 0; i < UP_RING; i++) if (u->cmd_pb[i] && u->cmd_value[i] <= u->last_done) up_unlock_slot(u, i);
 	for (int i = 0; i < UP_SURFACES; i++)
-		if (u->imp[i].surf && u->imp[i].last_use <= done && CFGetRetainCount(u->imp[i].surf) == 1) { up_drop_surface(u, &u->imp[i]); s->ust.evictions++; }
+		if (u->imp[i].surf && u->imp[i].last_use <= u->last_done && CFGetRetainCount(u->imp[i].surf) == 1) { up_drop_surface(u, &u->imp[i]); s->ust.evictions++; }
 }
 
 static void up_fini(Enc *s) {
@@ -896,13 +898,15 @@ static int upload_import(Enc *s, CVPixelBufferRef img) {
 			.imageOffset = { 0, 0, 0 }, .imageExtent = { pw, ph, 1 } };
 	}
 
-	// the ring slot: wait for its last upload if it is still running (back-pressure on the client)
+	// the ring slot: wait for its last upload only if up_reap did not already observe it complete
 	const unsigned slot = u->next % UP_RING;
 	if (u->cmd_pb[slot] || u->cmd_value[slot]) {
-		VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &u->done, .pValues = &u->cmd_value[slot] };
-		uint64_t have = 0;
-		if (u->vk.Counter(u->d, u->done, &have) == VK_SUCCESS && have < u->cmd_value[slot]) s->ust.waits++;
-		if (u->vk.Wait(u->d, &wi, 5000000000ull) != VK_SUCCESS) { u->broken = 1; return -1; }
+		if (u->last_done < u->cmd_value[slot]) {
+			s->ust.waits++;
+			VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &u->done, .pValues = &u->cmd_value[slot] };
+			if (u->vk.Wait(u->d, &wi, 5000000000ull) != VK_SUCCESS) { u->broken = 1; return -1; }
+			if (u->cmd_value[slot] > u->last_done) u->last_done = u->cmd_value[slot];
+		}
 		up_unlock_slot(u, slot);
 	}
 
@@ -976,8 +980,15 @@ static int upload_import(Enc *s, CVPixelBufferRef img) {
 // Bitstream rewriting
 
 static const uint8_t *next_sc(const uint8_t *p, const uint8_t *end, int *sclen) {
-	for (; p + 3 <= end; p++)
-		if (!p[0] && !p[1] && (p[2] == 1 || (p + 4 <= end && !p[2] && p[3] == 1))) { *sclen = p[2] == 1 ? 3 : 4; return p; }
+	while (p + 3 <= end) {
+		const uint8_t *z = (const uint8_t *)memchr(p, 0, (size_t)(end - p - 2));
+		if (!z) break;
+		if (!z[1]) {
+			if (z[2] == 1) { *sclen = 3; return z; }
+			if (z + 4 <= end && !z[2] && z[3] == 1) { *sclen = 4; return z; }
+		}
+		p = z + 1;
+	}
 	*sclen = 0; return end;
 }
 typedef struct { const uint8_t *p; size_t n; } Nal;
@@ -1162,11 +1173,14 @@ static OSStatus encode_frame(Enc *s, VTEncoderFrameRef frame, CVImageBufferRef i
 			}
 		}
 		// a client that hands over a new IOSurface for (nearly) every frame instead of recycling a pool's: an import
-		// per frame costs more than the CPU copy (11 Nov), so this session goes back to it
-		if (!s->up.broken && s->ust.imported == 48 && s->ust.imports > 24) {
+		// per frame costs more than the CPU copy (11 Nov), so switch as soon as the 24-slot cache fills without reuse
+		// (avoiding 24 blocking LRU evictions before frame 48).
+		if (!s->up.broken &&
+		    ((s->ust.imports >= UP_SURFACES && s->ust.imported <= UP_SURFACES + 4) ||
+		     (s->ust.imported == 48 && s->ust.imports > 24))) {
 			s->up.broken = 1;
-			os_log(lg(), "intelxevenc: %{public}s in %{public}s: %lld surfaces in 48 frames (not recycled) - staging copies from here",
-			       codec_name(s->codec), proc(), s->ust.imports);
+			os_log(lg(), "intelxevenc: %{public}s in %{public}s: %lld surfaces in %lld frames (not recycled) - staging copies from here",
+			       codec_name(s->codec), proc(), s->ust.imports, s->ust.imported);
 		}
 	}
 	if (err >= 0 && !imported) {

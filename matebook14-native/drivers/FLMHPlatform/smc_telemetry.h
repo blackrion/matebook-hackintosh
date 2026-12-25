@@ -66,12 +66,26 @@ struct EnergyBaseline {
     }
 };
 
+static constexpr uint64_t kStaleMs = 10000ULL;
+static constexpr uint64_t kFreshMaxAgeMs = 2000ULL;
+static constexpr uint64_t kWakeGraceNs = 2000000000ULL;
+static constexpr uint64_t kPendingFollowupNs = 100000000ULL;
+static constexpr uint64_t kActiveFollowupNs = 1000000000ULL;
+static constexpr uint64_t kFanRefreshNs = 1500000000ULL;
+static constexpr uint64_t kSysctlSyncBudgetNs = 250000000ULL;
+
 struct Followup {
     bool queued;
     uint64_t deadlineNs;
     bool due(uint64_t now) const { return !deadlineNs || now >= deadlineNs; }
     void finish(uint64_t sampledNs, bool pending, bool active) {
-        deadlineNs = (schedule(pending) || active) ? sampledNs + 1000000000ULL : 0;
+        if (schedule(pending)) {
+            deadlineNs = sampledNs + kPendingFollowupNs;
+        } else if (active) {
+            deadlineNs = sampledNs + kActiveFollowupNs;
+        } else {
+            deadlineNs = 0;
+        }
     }
     bool schedule(bool pending) {
         queued = pending && !queued;
@@ -79,8 +93,27 @@ struct Followup {
     }
 };
 
-static constexpr uint64_t kStaleMs = 10000ULL;
-static constexpr uint64_t kWakeGraceNs = 2000000000ULL;
+// Return true if any cached domain is unpolled/stale/pending or older than kFreshMaxAgeMs.
+// Never treats a freshly-published Failed domain as refresh-needed (never hides real HW errors).
+static inline bool sysctlNeedsRefresh(const Cache &cache, uint64_t now) {
+    for (unsigned i = 0; i < Count; ++i) {
+        const Sample s = cache.read(Domain(i), now);
+        if (s.state == Unpolled || s.state == Stale || s.state == Pending) return true;
+        if (s.state == Valid && s.ageMs > kFreshMaxAgeMs) return true;
+    }
+    return false;
+}
+
+static inline bool sysctlHasPending(const Cache &cache, uint64_t now) {
+    for (unsigned i = 0; i < Count; ++i) {
+        if (cache.read(Domain(i), now).state == Pending) return true;
+    }
+    return false;
+}
+
+static inline bool fanRefreshDue(uint64_t lastFanNs, uint64_t now) {
+    return !lastFanNs || (now >= lastFanNs && now - lastFanNs >= kFanRefreshNs);
+}
 
 struct Refresh {
     uint64_t lastNs;

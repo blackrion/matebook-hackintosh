@@ -456,6 +456,24 @@ int main(void) {
     eq("scaled valid min=30 clamps smax and sdes",
        flmh_hwp_rescale_scaled(req_pkg_valid_min30, pkg_therm, 57, 45, 1, 48, -1),
        (req_pkg_valid_min30 & ~0xFFFF00ULL) | (30ULL << 8) | (30ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
+    // 11. Avoid redundant VALID_MAX / VALID_DES WRMSR when scaled value equals unscaled value (e.g. max=1, des=1)
+    const uint64_t pkg_min1 = req(1, 1, 1, 0x80);
+    eq("scaled unchanged max=1 des=1 keeps pkg control untouched",
+       flmh_hwp_rescale_scaled(req_pkg, pkg_min1, 57, 45, 1, 48, 128),
+       req_pkg);
+    // 12. MSR_PKG_CST_CONFIG_CONTROL (0xE2) read-only decoders
+    const uint64_t e2_pc10_locked = (1ULL << 28) | (1ULL << 26) | (1ULL << 15) | 8ULL;
+    eq("e2 limit PC10", flmh_cst_cfg_limit(e2_pc10_locked), 8);
+    eq("e2 locked", flmh_cst_cfg_locked(e2_pc10_locked), 1);
+    eq("e2 c3 demote off", flmh_cst_cfg_c3_demote(e2_pc10_locked), 0);
+    eq("e2 c1 demote on", flmh_cst_cfg_c1_demote(e2_pc10_locked), 1);
+    eq("e2 c3 undemote off", flmh_cst_cfg_c3_undemote(e2_pc10_locked), 0);
+    eq("e2 c1 undemote on", flmh_cst_cfg_c1_undemote(e2_pc10_locked), 1);
+    const uint64_t e2_c3_demote = (1ULL << 27) | (1ULL << 25) | 6ULL;
+    eq("e2 limit PC8 unlocked", flmh_cst_cfg_limit(e2_c3_demote), 6);
+    eq("e2 unlocked", flmh_cst_cfg_locked(e2_c3_demote), 0);
+    eq("e2 c3 demote on", flmh_cst_cfg_c3_demote(e2_c3_demote), 1);
+    eq("e2 c3 undemote on", flmh_cst_cfg_c3_undemote(e2_c3_demote), 1);
 
     // SMC sensor arithmetic boundaries, kept in the same host-only executable.
     int valid = 0;
@@ -540,19 +558,42 @@ int main(void) {
         eq("retry", r.request(t + 1000 * ms, true, true), true);
         const auto baseline = t + 200 * ms;
         f.finish(baseline, true, false);
-        for (unsigned delay : {10U, 49U, 999U}) {
+        for (unsigned delay : {10U, 49U, 99U}) {
             eq("early keyboard kick skips sensors", f.due(baseline + delay * ms), false);
-            eq("unchanged RAPL deadline", f.deadlineNs, baseline + 1000 * ms);
+            eq("unchanged RAPL deadline", f.deadlineNs, baseline + 100 * ms);
             eq("retry retained", f.queued, true);
         }
         const auto deadline = f.deadlineNs;
         eq("RAPL deadline reached", f.due(deadline), true);
         b.update(cache, PkgPower, deadline, true, 1034, 10);
-        eq("RAPL followup completes", cache.read(PkgPower, deadline).value, 1000);
+        eq("RAPL followup completes", cache.read(PkgPower, deadline).value, 10000);
         f.finish(deadline, cache.read(PkgPower, deadline).state == Pending, false);
         eq("idle after followup", f.deadlineNs, 0);
+        f.finish(deadline, false, true);
+        eq("steady active cadence stays 1000ms", f.deadlineNs, deadline + 1000 * ms);
         eq("one baseline retry", f.schedule(true), true);
         eq("bounded", f.schedule(true), false);
+        // Fan refresh cadence tolerates 1s timer jitter without exceeding 2000ms MAX_AGE_MS
+        eq("fan refresh first poll", fanRefreshDue(0, t), true);
+        eq("fan refresh skips 1.0s", fanRefreshDue(t, t + 1000 * ms), false);
+        eq("fan refresh skips 1.499s", fanRefreshDue(t, t + 1499 * ms), false);
+        eq("fan refresh due at 1.5s", fanRefreshDue(t, t + 1500 * ms), true);
+        eq("fan refresh due on jittered 1.95s tick", fanRefreshDue(t, t + 1950 * ms), true);
+        // sysctlNeedsRefresh / sysctlHasPending matrix: refreshes Stale/Unpolled/Pending/old, never hides Failed
+        cache.reset();
+        eq("sysctl needs refresh when unpolled", sysctlNeedsRefresh(cache, t), true);
+        eq("sysctl no pending when unpolled", sysctlHasPending(cache, t), false);
+        for (unsigned i = 0; i < Count; ++i) cache.publish(Domain(i), t, 100, Valid);
+        eq("sysctl fresh at 0ms", sysctlNeedsRefresh(cache, t), false);
+        eq("sysctl fresh at 2000ms", sysctlNeedsRefresh(cache, t + 2000 * ms), false);
+        eq("sysctl needs refresh at 2001ms", sysctlNeedsRefresh(cache, t + 2001 * ms), true);
+        eq("sysctl needs refresh when stale", sysctlNeedsRefresh(cache, t + 15000 * ms), true);
+        cache.publish(PkgPower, t + 10 * ms, 0, Pending);
+        eq("sysctl needs refresh on pending", sysctlNeedsRefresh(cache, t + 10 * ms), true);
+        eq("sysctl detects pending", sysctlHasPending(cache, t + 10 * ms), true);
+        cache.publish(PkgPower, t + 20 * ms, 0, Failed);
+        eq("sysctl does not mask fresh Failed", sysctlNeedsRefresh(cache, t + 20 * ms), false);
+        eq("sysctl no pending on Failed", sysctlHasPending(cache, t + 20 * ms), false);
         cache.reset(); b = {}; r.reset(); f = {};
         for (unsigned i = 0; i < Count; ++i)
             eq("sleep invalidates all", cache.read(Domain(i), t).state, Unpolled);

@@ -217,6 +217,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                } nvk_cmdbuf;
 #define NVMTL_VBC_NOSTRIDE (~0ull)
 int  nvmtl_vk_init(void);
+void nvmtl_vk_pc_prefetch(void);
 int  nvmtl_vk_lost_after_up(void);
 int nvmtl_vk_is_integrated(void);
 uint64_t nvmtl_vk_dedicated_bytes(void);

@@ -1001,18 +1001,21 @@ static int nvmtl_vk_initialize(void)
                                     VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME };
     enum { want_count = sizeof kWant / sizeof kWant[0], host_copy = 20 };
     const char *exts[want_count + 4]; uint32_t next = 0; int have[want_count] = {0};
+    int bext = 0;
     uint32_t na = 0;
     if (pvkEnumerateDeviceExtensionProperties &&
         pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, NULL) == VK_SUCCESS && na) {
         VkExtensionProperties *props = calloc(na, sizeof *props);
         if (props && pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, props) == VK_SUCCESS)
-            for (uint32_t i = 0; i < na; i++)
+            for (uint32_t i = 0; i < na; i++) {
+                if (!bext && !strcmp(props[i].extensionName, "VK_KHR_fragment_shader_barycentric")) bext = 1;
                 for (int w = 0; w < want_count; w++)
                     if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) {
                         have[w] = 1;
                         /* Append host copy only after gating, preserving extension order on discrete GPUs. */
                         if (w != host_copy) exts[next++] = kWant[w];
                     }
+            }
         free(props);
     }
     /* Single-sample rendering uses its fixed center; only MSAA needs this extension. */
@@ -1028,14 +1031,6 @@ static int nvmtl_vk_initialize(void)
     }
     {
         /* only asked, not enabled: the translator emits BaryCoordKHR and the claim must match what the device has */
-        int bext = 0; uint32_t nb = 0;
-        if (pvkEnumerateDeviceExtensionProperties && pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &nb, NULL) == VK_SUCCESS && nb) {
-            VkExtensionProperties *bp = calloc(nb, sizeof *bp);
-            if (bp && pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &nb, bp) == VK_SUCCESS)
-                for (uint32_t i = 0; i < nb; i++)
-                    if (!strcmp(bp[i].extensionName, "VK_KHR_fragment_shader_barycentric")) bext = 1;
-            free(bp);
-        }
         if (bext) {
             PFN_vkGetPhysicalDeviceFeatures2 gbf = (PFN_vkGetPhysicalDeviceFeatures2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
             VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR };
@@ -1920,7 +1915,7 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
     if (host_visible == NVMTL_UMA_MAPPED) host_visible = 1;
     if (host_visible == 2 && size <= NVMTL_POOL_MAX && vpool_on() && pool_buffer_create_in(1, size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
-    if (!mapped && host_visible && host_visible != 3 && size <= NVMTL_POOL_MAX && pool_buffer_create(size, out) == 0) return 0;
+    if (!mapped && host_visible && host_visible != 3 && host_visible != 5 && size <= NVMTL_POOL_MAX && pool_buffer_create(size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
     if (!host_visible && size < NVMTL_PPOOL_MAX && ppool_on() && pool_buffer_create_in(2, size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
@@ -2252,16 +2247,20 @@ int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
 static pthread_key_t g_stage_key; static pthread_once_t g_stage_once = PTHREAD_ONCE_INIT;
 static void nvmtl_stage_free(void *p) { nvk_buffer *b = p; nvmtl_vk_buffer_destroy(b); free(b); }
 static void nvmtl_stage_key_make(void) { if (pthread_key_create(&g_stage_key, nvmtl_stage_free)) nvlog("stage: pthread_key_create FAILED"); }
-static int nvmtl_vk_stage(nvk_queue *q, size_t size, nvk_buffer *out)
+static int nvmtl_vk_stage_ex(nvk_queue *q, size_t size, int direct, nvk_buffer *out)
 {
     (void)q; pthread_once(&g_stage_once, nvmtl_stage_key_make);
     nvk_buffer *s = pthread_getspecific(g_stage_key);
     if (!s) { s = calloc(1, sizeof *s); if (!s) return -1; if (pthread_setspecific(g_stage_key, s)) { free(s); nvlog("stage: pthread_setspecific FAILED"); return -1; } }
     if (s->buf && s->size >= size) { *out = *s; return 0; }
     nvmtl_vk_buffer_destroy(s); memset(s, 0, sizeof *s);
-    if (nvmtl_vk_buffer_create(size, 1, s)) { memset(s, 0, sizeof *s); return -1; }
+    if (nvmtl_vk_buffer_create(size, direct ? 5 : 1, s)) { memset(s, 0, sizeof *s); return -1; }
     *out = *s;
     return 0;
+}
+static int nvmtl_vk_stage(nvk_queue *q, size_t size, nvk_buffer *out)
+{
+    return nvmtl_vk_stage_ex(q, size, 0, out);
 }
 
 static PFN_vkGetPhysicalDeviceFormatProperties g_storage_gfp;
@@ -4238,15 +4237,16 @@ static void nvmtl_sampler_release(VkSampler handle)
 
 static int nvmtl_table_ubo(void)
 {
-    static int v = -1;
-    if (v < 0) {
+    static int v;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         (void)nvmtl_xlate_ready();
         const char *e = getenv("NVMTL_TABLE_SSBO");
         v = g_scalar_layout && xlate_lower_ex && !(e && e[0] == '1');
         nvlog("G1: address table (binding 640) is %s (NVMTL_TABLE_SSBO=%s, scalarBlockLayout %d, translator lower_ex %s)",
               v ? "a UNIFORM_BUFFER_DYNAMIC - an NVK constant bank, read with ldc" : "a STORAGE buffer (as before)", e ? e : "unset",
               g_scalar_layout, xlate_lower_ex ? "yes" : "NO");
-    }
+    });
     return v;
 }
 static VkDescriptorType binding_type(uint32_t i)
@@ -5053,7 +5053,9 @@ static int nvmtl_wit_ready(void)
     pthread_mutex_lock(&g_keep_lock);
     st = g_wit_state;
     if (!st) {
-        if (nvmtl_vk_buffer_create(NVMTL_WIT_SLOTS * 4, 1, &g_wit) == 0 && g_wit.map) { memset(g_wit.map, 0, NVMTL_WIT_SLOTS * 4); st = 1; }
+        // On Intel UMA, allocate the 16 KiB witness buffer directly (host_visible=5) so the
+        // very first submission in a process does not pull in a 32 MiB buffer-pool block (~20 ms).
+        if (nvmtl_vk_buffer_create(NVMTL_WIT_SLOTS * 4, g_integrated ? 5 : 1, &g_wit) == 0 && g_wit.map) { memset(g_wit.map, 0, NVMTL_WIT_SLOTS * 4); st = 1; }
         else { nvmtl_vk_buffer_destroy(&g_wit); st = -1;
                nvlog("vk: keep witness buffer REFUSED - command pools and address pages go back to create/destroy per commit"); }
         __atomic_store_n(&g_wit_state, st, __ATOMIC_RELEASE);
@@ -11250,7 +11252,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
     if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_write_region: origin (%u,%u) is not block-aligned (%ux%u blocks)", x, y, img->bw, img->bh); return -1; }
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_write_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
-    const size_t bytes = (size_t)cols * rows * bpp;
+    const size_t row_stride = (size_t)cols * bpp;
+    const size_t bytes = row_stride * rows;
     // Decide sync vs async. Consume any prior pending upload under g_asyncup_mutex so sync and async paths never race.
     const uint64_t prior = nvmtl_asyncup_take(img);
     nvmtl_up_state upst = { prior };
@@ -11258,6 +11261,42 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload(), &finish_first);
     if (finish_first && nvmtl_asyncup_finish(finish_first)) return -2;
     if (!prior && !nvmtl_sub_is_done(img->upload_hold)) return -2;
+    // On Intel UMA, streaming large synchronous uploads (> 4 MiB) in 4 MiB L3-resident strips
+    // avoids allocating a giant multi-tens-of-MB staging buffer (and avoids triggering a 32 MiB
+    // pool block on a cold process), cutting first-frame large texture replaceRegion by ~5x.
+    // Discrete GPUs (BMG) keep the single-submission path unchanged.
+    enum { NVMTL_UMA_STAGE_CHUNK = 4u << 20 };
+    if (g_integrated && mode == NVMTL_UP_SUBMIT_WAIT && bytes > NVMTL_UMA_STAGE_CHUNK && rows > 1 &&
+        row_stride <= NVMTL_UMA_STAGE_CHUNK) {
+        const uint32_t chunk_rows = (uint32_t)(NVMTL_UMA_STAGE_CHUNK / row_stride);
+        const size_t chunk_bytes = (size_t)chunk_rows * row_stride;
+        nvk_buffer stage_chunk;
+        if (nvmtl_vk_stage_ex(q, chunk_bytes, 1, &stage_chunk)) return -1;
+        uint8_t *dst = (uint8_t *)stage_chunk.map;
+        const uint32_t bh = img->bh ? img->bh : 1u;
+        for (uint32_t r0 = 0; r0 < rows; r0 += chunk_rows) {
+            const uint32_t rc_rows = (r0 + chunk_rows > rows) ? (rows - r0) : chunk_rows;
+            const uint8_t *rsrc = (const uint8_t *)src + (size_t)r0 * row_bytes;
+            if (row_bytes == row_stride) memcpy(dst, rsrc, (size_t)rc_rows * row_stride);
+            else for (uint32_t r = 0; r < rc_rows; r++) memcpy(dst + (size_t)r * row_stride, rsrc + (size_t)r * row_bytes, row_stride);
+            const uint32_t py = y + r0 * bh;
+            uint32_t ph = rc_rows * bh;
+            if (py + ph > y + h) ph = (y + h) - py;
+            nvk_cmdbuf c_chunk;
+            if (nvmtl_vk_cmd_begin(q, &c_chunk)) return -1;
+            if (r0 == 0)
+                img_to(&c_chunk, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 },
+                                      { (int32_t)x, (int32_t)py, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, ph, 1 } };
+            pvkCmdCopyBufferToImage(ST_CMD(&c_chunk, copy), (VkBuffer)stage_chunk.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+            if (r0 + rc_rows >= rows)
+                img_to(&c_chunk, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            if (nvmtl_vk_submit_wait(&c_chunk)) return -1;
+        }
+        return 0;
+    }
     nvmtl_asyncup *au = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;
@@ -11271,7 +11310,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         stageb = &stage_sync; c = &local_cb;
     }
     uint8_t *dst = (uint8_t *)stageb->map;
-    for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
+    if (row_bytes == row_stride) memcpy(dst, src, bytes);
+    else for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * row_stride, (const uint8_t *)src + (size_t)r * row_bytes, row_stride);
     if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);

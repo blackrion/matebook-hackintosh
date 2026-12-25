@@ -12,18 +12,85 @@ static struct {
     PFN_vkDestroyPipelineCache destroy;
     VkPipelineCache handle;
     nvpc_key key;
+    char seed[70];
     char local[112];
     dispatch_queue_t queue;
+    _Atomic int loadState; // 0 = ready/off, 1 = deferred, 2 = loading
     _Atomic uint64_t dirty, last;
     _Atomic int scheduled;
     uint64_t saved; // writer only
     uint64_t retryGen;
     unsigned retries;
 } pc;
+static pthread_mutex_t g_pc_load_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pc_load_cond = PTHREAD_COND_INITIALIZER;
+
+#define NVPC_TAG "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+static void nvmtl_pc_load(int seedfd, int localfd, const char *seedname, int root);
+
+static void nvmtl_pc_run_load(void)
+{
+    nvpc_digest(pc.key.env, (uint32_t[]){g_dbuf, nvmtl_table_ubo(), g_cs_simd, g_pstat});
+    uint8_t hash[32];
+    CC_SHA256(&pc.key, sizeof pc.key, hash);
+    char tag[33];
+    for (int i = 0; i < 32; ++i) snprintf(pc.seed + 2*i, 3, "%02x", hash[i]);
+    strcpy(pc.seed + 64, ".nvpc");
+    strlcpy(tag, getprogname(), sizeof tag);
+    for (char *c = tag; *c; ++c) if (!strchr(NVPC_TAG, *c)) *c = '_';
+    snprintf(pc.local, sizeof pc.local, "%s-%s", tag, pc.seed);
+    int seedfd = nvmtl_pc_seed_fd();
+    int fd = nvmtl_pc_local_fd();
+    nvmtl_pc_load(seedfd, fd, pc.seed, 1);
+    if (fd >= 0) {
+        close(fd);
+        if (pc.handle) pc.queue = dispatch_queue_create("nvmtl.vkpcache",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    }
+    pthread_mutex_lock(&g_pc_load_lock);
+    atomic_store_explicit(&pc.loadState, 0, memory_order_release);
+    pthread_cond_broadcast(&g_pc_load_cond);
+    pthread_mutex_unlock(&g_pc_load_lock);
+}
+
+static void nvmtl_pc_ensure_loaded(void)
+{
+    if (atomic_load_explicit(&pc.loadState, memory_order_acquire) == 0) return;
+    pthread_mutex_lock(&g_pc_load_lock);
+    int st = atomic_load_explicit(&pc.loadState, memory_order_acquire);
+    if (st == 1) {
+        atomic_store_explicit(&pc.loadState, 2, memory_order_release);
+        pthread_mutex_unlock(&g_pc_load_lock);
+        nvmtl_pc_run_load();
+        return;
+    }
+    while (atomic_load_explicit(&pc.loadState, memory_order_acquire) == 2)
+        pthread_cond_wait(&g_pc_load_cond, &g_pc_load_lock);
+    pthread_mutex_unlock(&g_pc_load_lock);
+}
+
+void nvmtl_vk_pc_prefetch(void)
+{
+    if (atomic_load_explicit(&g_state, memory_order_acquire) != 1) return;
+    if (atomic_load_explicit(&pc.loadState, memory_order_acquire) != 1) return;
+    pthread_mutex_lock(&g_pc_load_lock);
+    if (atomic_load_explicit(&pc.loadState, memory_order_acquire) == 1) {
+        atomic_store_explicit(&pc.loadState, 2, memory_order_release);
+        pthread_mutex_unlock(&g_pc_load_lock);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            nvmtl_pc_run_load();
+        });
+        return;
+    }
+    pthread_mutex_unlock(&g_pc_load_lock);
+}
 
 static VkPipelineCache nvmtl_pc_get(void)
 {
-    return g_state == 1 ? pc.handle : VK_NULL_HANDLE;
+    if (atomic_load_explicit(&g_state, memory_order_acquire) != 1) return VK_NULL_HANDLE;
+    if (__builtin_expect(atomic_load_explicit(&pc.loadState, memory_order_acquire) != 0, 0))
+        nvmtl_pc_ensure_loaded();
+    return atomic_load_explicit(&g_state, memory_order_acquire) == 1 ? pc.handle : VK_NULL_HANDLE;
 }
 
 static VkPipelineCache nvmtl_pc_create(const nvpc_header *h)
@@ -62,7 +129,6 @@ static void nvmtl_pc_load(int seedfd, int localfd, const char *seedname, int roo
     free(local);
 }
 
-#define NVPC_TAG "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 static int nvmtl_pc_entry(const char *s)
 {
     size_t n = strspn(s, NVPC_TAG);
@@ -258,21 +324,14 @@ static void nvmtl_pc_init(VkDevice dev, const VkPhysicalDeviceProperties *p)
     }
     pc.key = (nvpc_key){ {'N','V','P','C'}, 1, sizeof(nvpc_header), p->vendorID, p->deviceID, p->driverVersion, {0}, {0} };
     memcpy(pc.key.uuid, p->pipelineCacheUUID, 16);
-    nvpc_digest(pc.key.env, (uint32_t[]){g_dbuf, nvmtl_table_ubo(), g_cs_simd, g_pstat});
-    uint8_t hash[32];
-    CC_SHA256(&pc.key, sizeof pc.key, hash);
-    char seed[70], tag[33];
-    for (int i = 0; i < 32; ++i) snprintf(seed + 2*i, 3, "%02x", hash[i]);
-    strcpy(seed + 64, ".nvpc");
-    strlcpy(tag, getprogname(), sizeof tag);
-    for (char *c = tag; *c; ++c) if (!strchr(NVPC_TAG, *c)) *c = '_';
-    snprintf(pc.local, sizeof pc.local, "%s-%s", tag, seed);
-    int seedfd = nvmtl_pc_seed_fd();
-    int fd = nvmtl_pc_local_fd();
-    nvmtl_pc_load(seedfd, fd, seed, 1);
-    if (fd >= 0) {
-        close(fd);
-        if (pc.handle) pc.queue = dispatch_queue_create("nvmtl.vkpcache",
-            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-    }
+    // Defer translator probing (nvmtl_table_ubo -> dlopen + SHA256 of libnvmtl_translate.dylib,
+    // ~42 ms) and reading/deserializing the multi-MB seed/local pipeline caches (~100 ms) until
+    // a shader library is loaded (nvmtl_vk_pc_prefetch) or the first pipeline is created
+    // (nvmtl_pc_get). Blit-only / VideoToolbox / Metal-query processes pay 0 ms and 0 MB;
+    // shader-using apps overlap cache loading with AIR translation.
+    pthread_mutex_lock(&g_pc_load_lock);
+    while (atomic_load_explicit(&pc.loadState, memory_order_acquire) == 2)
+        pthread_cond_wait(&g_pc_load_cond, &g_pc_load_lock);
+    atomic_store_explicit(&pc.loadState, 1, memory_order_release);
+    pthread_mutex_unlock(&g_pc_load_lock);
 }

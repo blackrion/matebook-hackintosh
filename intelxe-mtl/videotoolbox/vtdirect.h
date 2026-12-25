@@ -58,6 +58,10 @@ void vtd_flush(Vtd *v);
 int vtd_full_range(const Vtd *v);
 const char *vtd_why(const Vtd *v);
 const VtdStats *vtd_stats(const Vtd *v);
+// timeline value of the submission that produced the picture returned by the last vtd_decode() (0 if none)
+uint64_t vtd_last_output_seq(const Vtd *v);
+// advance the known-completed decode timeline watermark (monotonic; avoids redundant vkWaitSemaphores)
+void vtd_note_completed(Vtd *v, uint64_t value);
 // waits for its decodes and frees everything
 void vtd_close(Vtd *v);
 #endif
