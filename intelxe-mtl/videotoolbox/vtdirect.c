@@ -27,6 +27,7 @@
 // no session parameters; the pictures are made at the first decoded frame's size, a larger pool when frames grow
 // (frames of another bit depth go to libavcodec; size changes stay in the session).
 #include "vtdirect.h"
+#include "vt_vk_common.h"
 #include "vtdirect_h264.h"
 #include "vtdirect_hevc.h"
 #include "vtdirect_av1.h"
@@ -270,7 +271,7 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
 	if (!(v->dcaps.flags & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR)) FAIL("the device does not decode in place (DPB_AND_OUTPUT_COINCIDE)");
 	if (v->cw > v->caps.maxCodedExtent.width || v->ch > v->caps.maxCodedExtent.height) FAIL("%ux%u is larger than the device decodes", v->cw, v->ch);
 	// the picture format: the one the device reports for DPB + output images (NV12 for 8-bit 4:2:0, P010 for 10-bit)
-	const VkFormat want = v->ten ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+	const VkFormat want = vt_vk_format_for_420(v->ten);
 	VkPhysicalDeviceVideoFormatInfoKHR fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR, &v->plist,
 		VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR | VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT };
 	PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR fmts = (PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR)dev->gipa(dev->inst, "vkGetPhysicalDeviceVideoFormatPropertiesKHR");

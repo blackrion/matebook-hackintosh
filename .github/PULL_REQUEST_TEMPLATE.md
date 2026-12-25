@@ -9,7 +9,7 @@
 ## 证据分层签收（严格区分，禁止以推测替代测量）
 
 - [ ] **离线结果**：本地 `./hacktion test --changed`（或目标单测）/ `verify.py` 通过（附关键命令与结果）
-- [ ] **云端 CI 矩阵**：GitHub Actions `native-and-acpi`、`host-tests-asan`（ASAN+UBSan）、`kext-full-matrix`、`userspace-stack` 全绿
+- [ ] **云端 CI 矩阵**：GitHub Actions `verify-and-host-asan`（ACPI / OpenCore / 探针 / Python & 全量 ASAN+UBSan 宿主单测）与 `driver-full-matrix`（5 Kext + Metal/Vulkan/VT 用户态栈，如触及驱动路径）全绿
 - [ ] **本机实测**：已在 MateBook 14 2024（`8086:7D55`）实机复测通过（如未实测，明确写明原因）
 - [ ] **原生白果对照**：已对齐原生白果参考指标，或明确标明当前缺口：`_无 / 缺口说明_`
 

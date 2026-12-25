@@ -1,0 +1,170 @@
+name: Setup Xcode & Driver SDKs
+description: Select Xcode 26 SDK and restore/fetch cached MacKernelSDK, Lilu, VirtualSMC, Vulkan-Headers, and Intel Xe firmware blobs with unified cache keys.
+
+inputs:
+  select-xcode:
+    description: Select the latest installed Xcode 26 SDK if available
+    required: false
+    default: "true"
+  require-metal4:
+    description: Fail if the selected macOS SDK lacks Metal 4 headers (MTL4CommandQueue.h)
+    required: false
+    default: "false"
+  kernel-sdks:
+    description: Restore/fetch MacKernelSDK, Lilu DEBUG SDK, and VirtualSMC SDK
+    required: false
+    default: "false"
+  vulkan-headers:
+    description: Restore/fetch KhronosGroup Vulkan-Headers
+    required: false
+    default: "false"
+  firmware:
+    description: Restore/fetch pinned Intel Xe firmware blobs
+    required: false
+    default: "false"
+  mackernelsdk-sha:
+    description: Pinned Acidanthera MacKernelSDK commit SHA
+    required: false
+    default: "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
+  vulkan-headers-tag:
+    description: Pinned KhronosGroup Vulkan-Headers tag
+    required: false
+    default: "v1.4.372"
+  lilu-version:
+    description: Pinned Acidanthera Lilu release version
+    required: false
+    default: "1.7.2"
+  virtualsmc-version:
+    description: Pinned Acidanthera VirtualSMC tag
+    required: false
+    default: "1.3.8"
+
+outputs:
+  mackernelsdk-sha:
+    description: Effective MacKernelSDK commit SHA
+    value: ${{ steps.versions.outputs.mackernelsdk_sha }}
+  vulkan-headers-tag:
+    description: Effective Vulkan-Headers tag
+    value: ${{ steps.versions.outputs.vulkan_headers_tag }}
+  lilu-version:
+    description: Effective Lilu version
+    value: ${{ steps.versions.outputs.lilu_version }}
+  virtualsmc-version:
+    description: Effective VirtualSMC version
+    value: ${{ steps.versions.outputs.virtualsmc_version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Export pinned SDK versions
+      id: versions
+      shell: bash
+      run: |
+        set -euo pipefail
+        {
+          echo "mackernelsdk_sha=${{ inputs.mackernelsdk-sha }}"
+          echo "vulkan_headers_tag=${{ inputs.vulkan-headers-tag }}"
+          echo "lilu_version=${{ inputs.lilu-version }}"
+          echo "virtualsmc_version=${{ inputs.virtualsmc-version }}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Select latest Xcode 26 SDK if available
+      if: inputs.select-xcode == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+        if [ -n "$XCODE26" ]; then
+          sudo xcode-select -s "$XCODE26/Contents/Developer"
+        fi
+        xcodebuild -version
+        if [ "${{ inputs.require-metal4 }}" = "true" ]; then
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          echo "Selected SDK: $SDK"
+          test -f "$SDK/System/Library/Frameworks/Metal.framework/Headers/MTL4CommandQueue.h" || {
+            echo "STOP: Xcode 26 / macOS 26 SDK (Metal 4 headers) not found at $SDK" >&2
+            exit 1
+          }
+        fi
+
+    - name: Cache kernel SDKs (MacKernelSDK, Lilu, VirtualSMC)
+      if: inputs.kernel-sdks == 'true'
+      uses: actions/cache@v6
+      with:
+        path: |
+          intelxe-mtl/external/MacKernelSDK
+          .devtools/ci-sdks/lilu
+          .devtools/ci-sdks/vsmc
+        key: sdks-kernel-mksdk-${{ inputs.mackernelsdk-sha }}-lilu-${{ inputs.lilu-version }}-vsmc-${{ inputs.virtualsmc-version }}
+
+    - name: Fetch missing kernel SDKs
+      if: inputs.kernel-sdks == 'true'
+      shell: bash
+      env:
+        MACKERNELSDK_SHA: ${{ inputs.mackernelsdk-sha }}
+        LILU_VERSION: ${{ inputs.lilu-version }}
+        VIRTUALSMC_VERSION: ${{ inputs.virtualsmc-version }}
+      run: |
+        set -euo pipefail
+        mkdir -p intelxe-mtl/external .devtools/ci-sdks
+
+        if [ ! -f intelxe-mtl/external/MacKernelSDK/Library/x86_64/libkmod.a ]; then
+          rm -rf intelxe-mtl/external/MacKernelSDK
+          mkdir -p intelxe-mtl/external/MacKernelSDK
+          git -C intelxe-mtl/external/MacKernelSDK init -q
+          git -C intelxe-mtl/external/MacKernelSDK remote add origin https://github.com/acidanthera/MacKernelSDK.git
+          git -C intelxe-mtl/external/MacKernelSDK fetch --depth 1 origin "${MACKERNELSDK_SHA}"
+          git -C intelxe-mtl/external/MacKernelSDK checkout -q FETCH_HEAD
+        fi
+
+        if [ ! -f .devtools/ci-sdks/lilu/Lilu.kext/Contents/Resources/Headers/plugin_start.hpp ]; then
+          rm -rf .devtools/ci-sdks/lilu
+          mkdir -p .devtools/ci-sdks/lilu
+          curl -fsSL -o /tmp/lilu-debug.zip \
+            "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
+          unzip -q /tmp/lilu-debug.zip -d .devtools/ci-sdks/lilu
+          rm -f /tmp/lilu-debug.zip
+        fi
+
+        if [ ! -f .devtools/ci-sdks/vsmc/VirtualSMCSDK/kern_vsmcapi.hpp ]; then
+          rm -rf .devtools/ci-sdks/vsmc
+          git clone --depth 1 --branch "${VIRTUALSMC_VERSION}" \
+            https://github.com/acidanthera/VirtualSMC.git \
+            .devtools/ci-sdks/vsmc
+        fi
+
+    - name: Cache Vulkan-Headers
+      if: inputs.vulkan-headers == 'true'
+      uses: actions/cache@v6
+      with:
+        path: intelxe-mtl/external/Vulkan-Headers
+        key: sdks-vulkan-headers-${{ inputs.vulkan-headers-tag }}
+
+    - name: Fetch Vulkan-Headers if missing
+      if: inputs.vulkan-headers == 'true'
+      shell: bash
+      env:
+        VULKAN_HEADERS_TAG: ${{ inputs.vulkan-headers-tag }}
+      run: |
+        set -euo pipefail
+        if [ ! -f intelxe-mtl/external/Vulkan-Headers/include/vulkan/vulkan_core.h ]; then
+          rm -rf intelxe-mtl/external/Vulkan-Headers
+          mkdir -p intelxe-mtl/external
+          git clone --depth 1 --branch "${VULKAN_HEADERS_TAG}" \
+            https://github.com/KhronosGroup/Vulkan-Headers.git \
+            intelxe-mtl/external/Vulkan-Headers
+        fi
+
+    - name: Cache Intel Xe firmware blobs
+      if: inputs.firmware == 'true'
+      uses: actions/cache@v6
+      with:
+        path: intelxe-mtl/firmware/*.bin
+        key: intelxe-fw-${{ hashFiles('intelxe-mtl/firmware/fetch.sh', 'intelxe-mtl/firmware/probe-guc.sha256') }}
+
+    - name: Fetch pinned Intel Xe firmware blobs
+      if: inputs.firmware == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sh intelxe-mtl/firmware/fetch.sh

@@ -14,7 +14,7 @@
   - `hackintosh-matebook14-tahoe/`（已归档移除）：历史整机仓库，已于 2026-12-24 完整归档至 `/Users/rains/Archives/hackintosh-matebook14-tahoe-20261224.tar.gz`（含 `.git`、未提交改动与 `refs/t3/`）并移出工作区；保留 `.gitignore` 忽略项与 `matebook14-native` 版权来源及冻结路径防误写保护。
   - `mtl-scheduler-lab/`、`qos-study/`（只读兼容镜像）：保留原始路径以兼容本机外部脚本（如 `mtl-cpu`），主线评测统一在 `matebook14-native/tools/perf-suite/` 进行。
   - `efi-backup-*`：只读 EFI 备份目录，**严禁修改或删除**。
-- `hacktion`、`fastbuild`、`.devtools/`：根工作区统一只读诊断/门禁/评测编排 CLI、带 `st_dev-st_ino` `flock` 并发互斥保护的 `clang-cache` 快速构建包装器与本地工具链缓存。
+- `hacktion`、`fastbuild`、`scripts/`、`.devtools/`：根工作区统一只读诊断/门禁/评测编排 CLI、带 `st_dev-st_ino` `flock` 并发互斥保护的 `clang-cache` 快速构建包装器、本地 `<2s` pre-push 护栏安装脚本（`scripts/install-hooks.sh`）与本地工具链缓存。
 
 ### 最高宪法：整机原生白果第一性原理（Zero-Compromise Whole-System Native Mac Parity）
 
@@ -70,7 +70,7 @@
    - **严禁本地空转**：日常编码迭代中严禁反复执行 50s+ 全量回归或无差别重建 AuxKC。
 2. **GitHub 公开仓 20 并发云端卸载（0 本机阻塞）**：
    - 将所有重型验证卸载到 `.github/workflows/` 免费 `macos-26-intel`（原生 `x86_64` macOS Tahoe 26.7.3 独立池，零 `arm64` 队列拥塞）高密度并行跑完（单次 PR 仅占 2 台 macOS VM，总墙钟目标 ~90s，且开启 `concurrency.cancel-in-progress: true` 新 push 秒杀旧跑）：
-     - `ci.yml`：`verify-and-host-asan`（ACPI `iasl`/`acpiexec`/`ocvalidate` + 12 探针 + Python 单测 + 全量 77 项宿主 C/C++/ObjC 单测 `ASAN+UBSan` + `test_xe_mtl.sh`）、`driver-full-matrix`（5 大 Kext 全量并行编译符号校验 + `NVMTLDriver.bundle` + `nvmtl_interpose.dylib` + Vulkan provider + `vtdec` 及双 Artifact 归档）。
+     - `ci.yml`：`verify-and-host-asan`（ACPI `iasl`/`acpiexec`/`ocvalidate` + 12 探针 + Python 单测 + 全量宿主 C/C++/ObjC 单测 `ASAN+UBSan` + `test_xe_mtl.sh`）、`driver-full-matrix`（5 大 Kext 全量并行编译符号校验 + `NVMTLDriver.bundle` + `nvmtl_interpose.dylib` + Vulkan provider + `vtdec` 及双 Artifact 归档；PR 仅在触及驱动/构建路径时触发）。
      - `toolchain-artifacts.yml`：云端预编译 `x86_64` Release 版 `libnvmtl_translate.dylib` 及 `MacKernelSDK` / `Vulkan-Headers` 快照并推送到滚动 Release `toolchain-cache`；本机通过 `./hacktion bootstrap --from-github` 秒拉，无需本地维护 Rust 工具链。
      - `codeql.yml`：云端免费 C/C++ 内核静态安全审计（越界、空指针、未初始化内存），零本机开销。
      - `release.yml`：推送 `v*` tag 或手动触发，全量构建 Kext + Userspace + ACPI SSDT 并打包发布分层 Release 与 `SHA256SUMS`。

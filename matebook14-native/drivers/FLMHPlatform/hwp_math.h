@@ -5,53 +5,10 @@
 #include <stdint.h>
 
 #define FLMH_HWP_PKG_CONTROL (1ULL << 42)
-
-// XCPM writes IA32_HWP_REQUEST (0x774) with max/desired in 100 MHz ratio units (max = TURBO_RATIO_LIMIT, 45 on a
-// Core Ultra 5 125H).  Hybrid P-cores count HWP performance in smaller units (Meteor Lake: 80 MHz, so their
-// IA32_HWP_CAPABILITIES highest is ~56 for 4.5 GHz), which turns "4.5 GHz" into ~3.6 GHz.  This maps the request
-// onto the core's own scale: max -> highest, desired scaled by the same factor.  Cores whose highest does not exceed
-// the requested max (E-cores, 100 MHz units) are left alone, as are package-controlled requests.  epp in 0..255
-// replaces the energy-performance preference, anything else keeps XCPM's.
-static inline uint64_t flmh_hwp_rescale(uint64_t req, uint32_t highest, int epp)
-{
-    uint64_t nv = req;
-    if (req & FLMH_HWP_PKG_CONTROL) return req;
-    const uint32_t max = (uint32_t)(req >> 8) & 0xff, des = (uint32_t)(req >> 16) & 0xff;
-    if (max != 0 && highest > max && highest < 0xff) {
-        uint32_t d = des ? (des * highest + max / 2) / max : 0;
-        if (d > highest) d = highest;
-        nv = (nv & ~0xFFFF00ULL) | ((uint64_t)highest << 8) | ((uint64_t)d << 16);
-    }
-    if (epp >= 0 && epp <= 255) nv = (nv & ~0xFF000000ULL) | ((uint64_t)epp << 24);
-    return nv;
-}
-
-// The same under package control, which is what XCPM uses on FLMH (2026-12-10 trial: every per-core request had bit 42
-// set; IA32_HWP_REQUEST_PKG max 45, desired 25, EPP 128; per-core requests override only EPP and desired through the
-// bit 60/61 valid flags).  A per-core field overrides the package one when its valid bit is set (59 window, 60 EPP,
-// 61 desired, 62 max, 63 min), so on a core whose highest exceeds the effective max the core's own max (bit 62) and
-// desired (bit 61, scaled from the per-core or the package value) are written; the package request stays XCPM's.
-#define FLMH_HWP_VALID_EPP (1ULL << 60)
-#define FLMH_HWP_VALID_DES (1ULL << 61)
-#define FLMH_HWP_VALID_MAX (1ULL << 62)
-#define FLMH_HWP_VALID_MIN (1ULL << 63)
-static inline uint64_t flmh_hwp_rescale_any(uint64_t req, uint64_t pkg, uint32_t highest, int epp)
-{
-    if (!(req & FLMH_HWP_PKG_CONTROL)) return flmh_hwp_rescale(req, highest, epp);
-    uint64_t nv = req;
-    const uint32_t max = (req & FLMH_HWP_VALID_MAX) ? (uint32_t)(req >> 8) & 0xff : (uint32_t)(pkg >> 8) & 0xff;
-    const uint32_t des = (req & FLMH_HWP_VALID_DES) ? (uint32_t)(req >> 16) & 0xff : (uint32_t)(pkg >> 16) & 0xff;
-    if (max != 0 && highest > max && highest < 0xff) {
-        nv = (nv & ~0xFF00ULL) | ((uint64_t)highest << 8) | FLMH_HWP_VALID_MAX;
-        if (des) {
-            uint32_t d = (des * highest + max / 2) / max;
-            if (d > highest) d = highest;
-            nv = (nv & ~0xFF0000ULL) | ((uint64_t)d << 16) | FLMH_HWP_VALID_DES;
-        }
-    }
-    if (epp >= 0 && epp <= 255) nv = (nv & ~0xFF000000ULL) | ((uint64_t)epp << 24) | FLMH_HWP_VALID_EPP;
-    return nv;
-}
+#define FLMH_HWP_VALID_EPP   (1ULL << 60)
+#define FLMH_HWP_VALID_DES   (1ULL << 61)
+#define FLMH_HWP_VALID_MAX   (1ULL << 62)
+#define FLMH_HWP_VALID_MIN   (1ULL << 63)
 
 // White-Mac adaptive EPP: pick AC vs battery target (-1 keeps XCPM's own EPP) while NEVER overriding XCPM downward
 // when macOS explicitly asks for efficiency (Low Power Mode / battery saver: xcpm_epp > 128) or caps frequency below turbo.
@@ -104,7 +61,7 @@ static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint3
     return nv;
 }
 
-// Package thermal & RAPL MSR helpers (pure arithmetic, shared with test_hwp_math.c).
+// Package thermal & RAPL MSR helpers (pure arithmetic, shared with tests/test_flmh_platform.cpp).
 // MSR_TEMPERATURE_TARGET (0x1A2) bits [23:16] = TjMax C; MSR_IA32_PACKAGE_THERM_STATUS (0x1B1) bits [22:16] = readout.
 static inline int flmh_pkg_tjmax_c(uint64_t temp_target_msr)
 {

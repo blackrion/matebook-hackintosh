@@ -66,5 +66,6 @@ xe-report-XR-*
 /compile_commands.json
 /.cache/
 
-# gortex repo-local Pi config (gortex init --agents pi,codex)
+# gortex repo-local state & Pi config (gortex init --agents pi,codex)
+/.gortex/
 /.pi/

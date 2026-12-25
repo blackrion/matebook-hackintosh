@@ -20,7 +20,7 @@ python3 -B tools/perf-suite/ui_smoothness_6layer.py --quick --json
 python3 -B tools/perf-suite/ui_smoothness_6layer.py --mode signoff --evidence run.json
 ```
 
-默认验证编译 12 份 SSDT、合成测试 DSDT、6 个探针并运行主机测试。额外设置 LILU（源码树内 Lilu 子目录或 DEBUG Lilu.kext）、MKSDK（MacKernelSDK 根目录）、VSMC_SDK（VirtualSMC 源码根目录）后，同一入口会链接、检查 kmod 并临时签名 kext。独立构建可用 `OUT_DIR=$(mktemp -d /tmp/matebook14-native-driver-XXXXXX) bash drivers/FLMHPlatform/build.sh`。SDK 基线见[依赖锁](drivers/integrations/dependencies.lock.json)。
+默认验证编译 12 份 SSDT、合成测试 DSDT、12 个探针并运行主机测试。额外设置 LILU（源码树内 Lilu 子目录或 DEBUG Lilu.kext）、MKSDK（MacKernelSDK 根目录）、VSMC_SDK（VirtualSMC 源码根目录）后，同一入口会链接、检查 kmod 并临时签名 kext。独立构建可用 `OUT_DIR=$(mktemp -d /tmp/matebook14-native-driver-XXXXXX) bash drivers/FLMHPlatform/build.sh`。SDK 基线见[依赖锁](drivers/integrations/dependencies.lock.json)。
 
 ## 评审边界
 

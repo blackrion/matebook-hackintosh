@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_ck.add_argument("--scope", choices=("all", "xe", "native"), default="all", help="Limit check scope for fast iteration")
     s_ck.set_defaults(func=cmd_check)
 
-    s_bn = sub.add_parser("bench", help="Run isolated native Mac parity benchmarks (scheduler/memory/pixel/audio/display)")
+    s_bn = sub.add_parser("bench", help="Run isolated native Mac parity benchmarks (scheduler/qos/memory/pixel/audio/display/startup)")
     s_bn.add_argument(
         "target",
         nargs="?",
@@ -93,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_bd.add_argument("--output", help="Custom build output directory (defaults to .devtools/build with lock)")
     s_bd.set_defaults(func=cmd_build)
 
-    s_ts = sub.add_parser("test", help="Run cached host unit tests (--changed <1s default, --all 79-test suite, --asan)")
+    s_ts = sub.add_parser("test", help="Run cached host unit tests (--changed <1s default, --all full suite, --asan)")
     ts_mode = s_ts.add_mutually_exclusive_group()
     ts_mode.add_argument("--changed", action="store_true", help="Run only tests affected by git changes (default)")
     ts_mode.add_argument("--all", action="store_true", help="Run all offline host tests")

@@ -153,16 +153,28 @@ class HacktionCLI(unittest.TestCase):
                 run.reset_mock()
 
     def test_xe_check_only_runs_offline_steps(self):
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+        from hacktion_lib import checks as checks_mod, host_tests as ht_mod
+        ran_specs = []
+
+        def fake_host_test(spec, cache_dir):
+            ran_specs.append(spec)
+            return {"rc": 0, "cache_hit": True, "output": "cached OK"}
+
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+             patch.object(checks_mod, "run_host_test_cached", side_effect=fake_host_test):
             self.assertEqual(self.invoke("check", "--scope", "xe"), 0)
             commands = [call.args[0] for call in run.call_args_list]
             self.assertIn(["git", "diff", "--check", "--", "."], commands)
             self.assertIn(["bash", "tools/mtl/test_xe_mtl.sh"], commands)
             self.assertTrue(all(call.kwargs["cwd"] == str(ROOT / "intelxe-mtl")
                                 for call in run.call_args_list))
-            products = {cmd[-1] for cmd in commands if "-o" in cmd}
-            self.assertTrue(products)
-            self.assertEqual(products, {cmd[0] for cmd in commands if len(cmd) == 1})
+            self.assertEqual({s.source for s in ran_specs}, set(ht_mod.REQUIRED_XE_TESTS))
+            for spec in ran_specs:
+                self.assertEqual(spec.repo_root, ROOT / "intelxe-mtl")
+                self.assertEqual(spec.category, "offline")
+                cmd = spec.build_command("/tmp/out")
+                self.assertIn("-o", cmd)
+                self.assertEqual(cmd[-1], "/tmp/out")
 
     def test_status_json(self):
         with patch.dict(cli["cmd_status"].__globals__, collect_status=lambda: {"ok": True}):
@@ -170,8 +182,23 @@ class HacktionCLI(unittest.TestCase):
             self.assertEqual(self.stdout.getvalue(), '{\n  "ok": true\n}\n')
 
     def test_status_redaction(self):
-        self.assertEqual(cli["_sanitize_bootargs"]("-hctput private=value amfi=0x80 flmhpmepp=256 hcboost=8"),
+        sanitize = cli["_sanitize_bootargs"]
+        self.assertEqual(sanitize("-hctput private=value amfi=0x80 flmhpmepp=256 hcboost=8"),
                          dict(architectural_flags=["-hctput", "hcboost=8"], amfi_relaxed=True))
+        for raw, expected in (
+            ("amfi=0", False),
+            ("amfi=0x4", False),
+            ("amfi=0x80", True),
+            ("amfi=0x1", True),
+            ("amfi=0x2", True),
+            ("amfi_get_out_of_my_way=0", False),
+            ("amfi_get_out_of_my_way=1", True),
+            ("amfi_allow_any_signature=1", True),
+            ("amfi_unrestrict_task_for_pid=1", True),
+            ("amfi=notanint", True),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(sanitize(raw)["amfi_relaxed"], expected)
 
     def test_new_dev_loop_commands(self):
         self.assertEqual(self.invoke("test", "--list", "--json"), 0)
@@ -352,6 +379,30 @@ class HacktionCLI(unittest.TestCase):
                 )
             self.assertEqual(rc_bad, 1)
             self.assertFalse(out_bad.exists())
+
+    def test_dev_runner_split_modules_and_standalone_help(self):
+        from hacktion_lib import bootstrap, ci_bundle, dev_runner, plugin_run
+        for mod, syms in (
+            (plugin_run, ("INTERPOSE_SRC", "BUILD_INTELXE_SH", "DEFAULT_PLUGIN_OUT",
+                          "DEFAULT_INTERPOSE_DIR", "_detect_sdk", "_detect_mesa_include",
+                          "ensure_interpose_dylib", "_resolve_or_build_plugin")),
+            (bootstrap, ("SYSTEM_BUNDLE", "DEFAULT_PREBUILT_DIR", "_infer_github_repo",
+                         "_ensure_symlink", "_unlink_top_symlinks", "_extract_archive_into",
+                         "_try_github_download", "_bootstrap_local_item",
+                         "cmd_bootstrap", "add_bootstrap_subparser")),
+            (ci_bundle, ("DEFAULT_CI_BUNDLE_ROOT", "_sha256_file", "_verify_sha256_manifest",
+                         "_copy_tree_preserve", "_stage_ci_artifacts", "_resolve_ci_run_id",
+                         "cmd_pull_ci", "add_pull_ci_subparser")),
+        ):
+            for sym in syms:
+                self.assertIs(getattr(dev_runner, sym), getattr(mod, sym))
+        cp = subprocess.run(
+            [sys.executable, "-B", str(NATIVE / "tools/hacktion_lib/dev_runner.py"), "--help"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        for sub in ("run", "bootstrap", "pull-ci"):
+            self.assertIn(sub, cp.stdout)
 
 
 if __name__ == "__main__":

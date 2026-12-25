@@ -4,8 +4,14 @@ import argparse
 import json
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1]
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+import probe_manifest as probes
 
 CLASSES = ("ui", "background", "utility", "rt")
 BUCKETS = ("p_primary", "idle_smt", "contended_smt", "e")
@@ -66,16 +72,27 @@ def placement_delta(before, after):
                 before=before, after=after)
 
 
+def _build_placement(tmp):
+    src = TOOLS / probes.source_path("ipc")
+    try:
+        from hacktion_lib.probes import _cached_native_probe, default_probe_cache_dir
+        rc, exe = _cached_native_probe(src, default_probe_cache_dir())
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, probes.compile_command(src, exe))
+        return exe
+    except ImportError:
+        exe = Path(tmp) / probes.product(src)
+        subprocess.run(probes.compile_command(src, exe), check=True)
+        return exe
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="matebook14-native-qos-") as tmp:
-        exe = Path(tmp) / "placement"
-        subprocess.run(
-            ["clang", "-O2", Path(__file__).with_name("placement.c"), "-o", exe], check=True
-        )
+        exe = _build_placement(tmp)
         before = snapshot()
         output = subprocess.check_output([exe, "200" if args.quick else "3000"])
         after = snapshot()

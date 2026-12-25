@@ -12,11 +12,13 @@
 
 ```text
 matebook-hackintosh/
+├── .github/                         # GitHub Actions CI / CodeQL / Release / Toolchain 缓存工作流与复合 Action
 ├── AGENTS.md                        # 全工作区最高工程宪法、安全红线与双 Agent 协作协议
 ├── LICENSE                          # 多组件许可证声明（BSD-2-Clause / MIT / PolyForm-Noncommercial / 上游补丁）
 ├── README.md                        # 整机下一代原生架构总览、实测基线与闭环路线（本文件）
-├── hacktion                         # 统一只读状态、120 Hz 六层门禁、跨模块离线验证与原生基准 CLI
+├── hacktion                         # 统一只读状态、120 Hz 六层门禁、跨模块离线验证、热注入与原生基准 CLI
 ├── fastbuild                        # APFS st_dev-st_ino flock 并发互斥保护的 clang-cache 快速构建包装器
+├── scripts/                         # 本地研发辅助脚本（如 install-hooks.sh 安装 <2s pre-push 护栏）
 ├── intelxe-mtl/                     # [核心模块 1] 原生 Intel Xe GPU/Display 14/NMXAccel/NVMTL/Mesa ANV/VideoToolbox
 └── matebook14-native/               # [核心模块 2] 零包袱净树整机平台、FLMHPlatform 1.0、全源码 ACPI 与 120 Hz 评测套件
 ```
@@ -44,29 +46,40 @@ matebook-hackintosh/
 ```bash
 # 1. 一屏查看整机运行态身份、已加载 vs 磁盘 UUID 漂移、120 Hz FrameTrace/零拷贝/SLPC 与传感器快照
 ./hacktion status
+./hacktion drift                  # 只读检查遗留服务、显示与 kext 版本漂移
 
-# 2. 运行纯净版 120 Hz 六层流畅度 + 六大原生白果标尺门禁（支持 --mode signoff 与 --evidence 验收）
+# 2. 运行纯净版 120 Hz 六层流畅度 + 六大原生白果标尺门禁（支持 --fast / --offline / --live / --mode signoff）
+./hacktion gate --fast
 ./hacktion gate --quick
 ./hacktion gate --mode signoff
 
-# 3. 在统一单仓内跨两个主线模块执行全量离线验证（ACPI iasl/acpiexec、OpenCore ocvalidate、FLMHPlatform 编译、8 项 IntelXe C++/ObjC 单测、零二进制卫生检查）
-./hacktion check
+# 3. 增量/全量宿主单测与跨模块离线验证
+./hacktion test --changed         # <1s 仅跑受 git 改动影响的宿主单测与 Python 单测
+./hacktion test --all --asan      # 全量宿主 C/C++/ObjC 单测（ASAN + UBSan）
+./hacktion check                  # 跨双主线模块离线验证（ACPI iasl/acpiexec、ocvalidate、FLMHPlatform、核心 IntelXe/NMX/NVMTL 宿主单测、零二进制检查）
 
-# 4. 运行原生白果基准测试套件（scheduler / memory / pixel / audio / display / all）
+# 4. 运行原生白果基准测试套件（scheduler / qos / memory / pixel / audio / display / startup / all）
 ./hacktion bench pixel            # 自包含 21 项 Metal + CoreImage + CARenderer 像素回归
 ./hacktion bench memory           # CPU LPDDR5X 多线程带宽 + Metal vec4 UMA 带宽 & 9-tap 毛玻璃吞吐
-./hacktion bench scheduler        # 4P/8T + 8E 隔离线程落核驻留率与 UI IPC 唤醒 P99
+./hacktion bench scheduler        # 4P/8T + 8E 隔离线程落核驻留率与 UI IPC 唤醒 P99（qos 为快速子项）
 ./hacktion bench audio            # CoreAudio 实时回调周期抖动与零 overload 校验
 ./hacktion bench display --gui    # 弹出真实 NSWindow + NSVisualEffectView 120 Hz 毛玻璃轨迹压测窗口
+./hacktion bench startup --gui    # Metal 冷启动首帧探针（需 --gui）
 
-# 5. 使用带并发锁的 clang-cache (CAS) 离线快速构建驱动
+# 5. 端云双引擎快速构建、零重启热注入与本地护栏
 ./hacktion build --only all --output /tmp/xe-build
+./hacktion run --plugin auto -- <cmd>   # 进程级 DYLD 热注入测试 NVMTLDriver.bundle（0 sudo / 0 重启）
+./hacktion bootstrap --from-github      # 从滚动 Release toolchain-cache 拉取预编译翻译器与 SDK
+./hacktion pull-ci --pr <PR_NUM>        # 下载并 SHA-256 校验云端 CI 构建的 kexts + userspace 产包
+./scripts/install-hooks.sh              # 可选：安装 <2s 本地 pre-push 护栏（--uninstall 卸载）
 ```
 
 ### Agent 开发与独立对照
 
 | 目的 | 入口 | 证据范围 |
 |---|---|---|
+| 系统 CTS 与物理测试缺口 | `hacktion cts` | 汇总系统 CTS 证据与缺失物理验证项 |
+| 混合负载音频与 UI 共存压测 | `hacktion coexist` | CPU / 磁盘压力下实测 CoreAudio 与 UI 响应 |
 | 从虚拟机取回原始样本 | [baseline collect / pack / report / compare](matebook14-native/docs/baseline.md) | 同一组探针可在本机和 Grok Build 独立运行。虚拟机不参与整机签收 |
 | 定位一次长帧 | [gate --live 与 trace --summary](matebook14-native/docs/frame-timeline.md) | 逐帧记录唤醒、取 drawable、提交、GPU 执行和呈现回调，内核计数按测试窗口关联 |
 | 验证改动收益 | [experiment run / compare / bisect](matebook14-native/docs/experiment.md) | 本机交替 A/B、配对统计与历史回归区间 |

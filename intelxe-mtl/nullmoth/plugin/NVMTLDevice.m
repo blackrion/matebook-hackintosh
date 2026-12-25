@@ -274,6 +274,7 @@ static bool nvmtl_scanout_on(void);
 @end
 #import "nvmtl_surf_pool.h"
 int nvmtl_vk_backend_lost(void);
+#ifdef NVMTL_ENABLE_NVIDIA
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
                                NSDictionary<NSString *, NSString *> *stages);
 void nvmtl_vendor_attach_sass(id device, id pipelineState, id function);
@@ -284,9 +285,8 @@ id   nvmtl_sass_kernel_for_function(id function);
 id   nvmtl_sass_kernel_for_linked(id function, NSDictionary *mods, NSDictionary *fc);
 BOOL nvmtl_sass_tables_wanted(void);
 int  nvmtl_sass_dispatch(id encoder, MTLSize grid, MTLSize group, uint32_t kind, BOOL hasFallback);
+#endif
 NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib(NSData *lib, NSDictionary **stages, NSDictionary **airs);
-void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
-                               NSDictionary<NSString *, NSString *> *stages);
 #include <sys/stat.h>
 NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSData *knownKey, NSDictionary **stages, NSDictionary **airs);
 NSData *nvmtl_lib_sha256(NSData *lib);
@@ -388,6 +388,7 @@ static bool nvmtl_accel_armed(void)
 #include <dlfcn.h>
 #include <libgen.h>
 #include <mach-o/dyld.h>
+#ifdef NVMTL_ENABLE_NVIDIA
 // The video libraries tile and untile frames in the Blackwell (GB20x) layout. Earlier GPUs' NVDEC/NVENC use the classic
 // one: on an RTX 3070 Laptop (issue #65, measured against Apple's software codecs) H.264 decode showed shifted macroblock
 // rows and a green stripe, and both encoders produced torn pictures. The decoder's only difference is its untiling mode
@@ -442,28 +443,7 @@ static bool nvmtl_video_is_blackwell(void)
 // The HEVC encoder library for this card's generation. Turing and Ampere write the same HEVC setup apart from the
 // class byte, checked byte-for-byte against NVIDIA's own output on each; Blackwell differs in the layout as it does
 // for H.264.
-static const char *nvmtl_nvenc_hevc_library_for_this_gpu(void)
-{
-    char gen[32];
-    if (!nvmtl_gpu_profile_string(CFSTR("generation"), gen, sizeof gen))
-        return nvmtl_video_is_blackwell() ? "libnvenc_hevc.dylib" : NULL;
-    if (nvmtl_gen_is(gen, "Blackwell")) return "libnvenc_hevc.dylib";
-    if (nvmtl_gen_is(gen, "Ampere")) return "libnvenc_hevc_ga10x.dylib";
-    if (nvmtl_gen_is(gen, "Turing")) return "libnvenc_hevc_tu10x.dylib";
-    return NULL;
-}
-static const char *nvmtl_nvenc_library_for_this_gpu(void)
-{
-    char gen[32];
-    if (!nvmtl_gpu_profile_string(CFSTR("generation"), gen, sizeof gen)) {
-        // No profile: fall back to the name test, which only recognises Blackwell.
-        return nvmtl_video_is_blackwell() ? "libnvenc_h264.dylib" : NULL;
-    }
-    if (nvmtl_gen_is(gen, "Blackwell")) return "libnvenc_h264.dylib";
-    if (nvmtl_gen_is(gen, "Ampere")) return "libnvenc_h264_ga10x.dylib";
-    if (nvmtl_gen_is(gen, "Turing")) return "libnvenc_h264_tu10x.dylib";
-    return NULL;
-}
+#endif
 static bool nvmtl_is_sandboxed(void)
 {
     typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
@@ -474,6 +454,7 @@ static bool nvmtl_is_sandboxed(void)
     });
     return sbc ? (sbc(getpid(), NULL, 0) != 0) : false;
 }
+#ifdef NVMTL_ENABLE_NVIDIA
 static bool nvmtl_is_decode_service(const char *me)
 {
     return me && strncmp(me, "VTDecoderXPCService", 19) == 0;
@@ -519,45 +500,9 @@ static void nvmtl_nvdec_register(void)
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
     });
 }
-static void nvmtl_nvenc_register(void)
-{
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *me = getprogname();
-        if (getenv("NVMTL_NO_NVENC")) { nvlog("nvenc: NVMTL_NO_NVENC set - not registering in %s", me); return; }
-        const char *lib = nvmtl_nvenc_library_for_this_gpu();
-        if (!lib) { nvlog("nvenc: no encoder library for %s - H.264 encode stays on Apple's encoder", nvmtl_vk_device_name()); return; }
-        if (!strcmp(me, "WindowServer")) return;
-        typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
-        RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
-        if (!reg) { nvlog("nvenc: VideoToolbox is not loaded in %s - not registering", me); return; }
-        Dl_info di;
-        if (!dladdr((const void *)nvmtl_nvenc_register, &di) || !di.dli_fname) { nvlog("nvenc: dladdr failed - not registering"); return; }
-        char dir[1024], path[1200];
-        strlcpy(dir, di.dli_fname, sizeof dir);
-        snprintf(path, sizeof path, "%s/%s", dirname(dir), lib);
-        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { nvlog("nvenc: dlopen %s FAILED: %s", path, dlerror()); return; }
-        void *fac = dlsym(h, "NVEncH264_CreateInstance");
-        if (!fac) { nvlog("nvenc: %s has no NVEncH264_CreateInstance", path); return; }
-        NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videoencoder.avc.nvenc",
-                                @"CMClassImplementationName": @"NVIDIA NVENC H.264",
-                                @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
-        int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
-        nvlog("nvenc: H.264 encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",
-              st ? "NOT registered" : "REGISTERED", me, (int)st, path);
-    });
-}
-// An encoder built outside this driver can register itself beside ours and let VTRating decide which
-// one an app gets, so both can be installed and compared. The one this was written for reports H.264
-// at about 5 ms where the library we ship takes about 12, and it runs on Turing, Ampere and Ada,
-// which nvmtl_nvenc_register above turns away for not being Blackwell.
-// Off unless NVMTL_NVENCVT names this process (or is 1), from nvrm610.conf or the environment.
-// This loads code into every app that encodes, so the library and the directory holding it must be
-// ours and nobody else's. The firmware taught this: it used to sit in /Users/Shared, which is mode
-// 1777, and the only permission step was a chmod that adds read bits and never takes write away, so
-// a directory left there by any user was adopted as-is. A path anyone can write is not a path you can
-// trust. lstat, not stat: a symlink must not be followed into something else.
+#endif
+// Loadable library gate: lstat (not stat) so a symlink cannot be followed into something else, and both the file and
+// its parent directory must be root-owned and not group/other writable.
 static bool nvmtl_loadable_root_only(const char *path)
 {
     struct stat st;
@@ -569,79 +514,13 @@ static bool nvmtl_loadable_root_only(const char *path)
     if (!d || lstat(d, &ds) != 0 || !S_ISDIR(ds.st_mode)) return false;
     return ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH));
 }
-static void nvmtl_nvencvt_register(void)
-{
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *me = getprogname();
-        const char *sel = getenv("NVMTL_NVENCVT");
-        if (!sel || !*sel || !strcmp(sel, "0")) return;
-        if (strcmp(sel, "1")) {                      // a process list, so one app can be moved over at a time
-            char list[512]; strlcpy(list, sel, sizeof list);
-            bool named = false;
-            for (char *t = strtok(list, ", :"); t && !named; t = strtok(NULL, ", :")) named = !strcmp(t, me);
-            if (!named) return;
-        }
-        if (!strcmp(me, "WindowServer")) return;     // the codec registrars all stay out of it
-        Dl_info di;
-        if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
-        char dir[1024], path[1200];
-        strlcpy(dir, di.dli_fname, sizeof dir);
-        snprintf(path, sizeof path, "%s/libnvencvt.dylib", dirname(dir));
-        if (!nvmtl_loadable_root_only(path)) {
-            nvlog("nvencvt: %s is absent, or is not a root-owned file inside a root-owned directory - REFUSED", path);
-            return;
-        }
-        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { nvlog("nvencvt: dlopen %s FAILED: %s", path, dlerror()); return; }
-        typedef int32_t (*RegFn)(int);
-        RegFn r = (RegFn)dlsym(h, "NVEncVT_Register");
-        if (!r) { nvlog("nvencvt: %s has no NVEncVT_Register", path); return; }
-        int rating = 1100;                           // above our own 1000, so the opt-in one wins where it is asked for
-        const char *rv = getenv("NVMTL_NVENCVT_RATING");
-        if (rv) { int v = atoi(rv); if (v > 0) rating = v; }
-        int32_t st = r(rating);
-        nvlog("nvencvt: external encoder %s in %s (NVEncVT_Register -> %d, rating %d, %s)",
-              st ? "NOT registered" : "REGISTERED", me, (int)st, rating, path);
-    });
-}
-static void nvmtl_nvdec_hevc_register(void)
-{
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *me = getprogname();
-        if (getenv("NVMTL_NO_NVDEC_HEVC")) { nvlog("nvdec: NVMTL_NO_NVDEC_HEVC set - not registering HEVC in %s", me); return; }
-        if (!strcmp(me, "WindowServer")) return;
-        if (nvmtl_decode_is_delegated(me)) {
-            nvlog("nvdec: %s is a sandboxed Apple process - not registering in-process HEVC decoder (delegates to VTDecoderXPCService)", me);
-            return;
-        }
-        typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
-        RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
-        if (!reg) { nvlog("nvdec: VideoToolbox is not loaded in %s - not registering HEVC", me); return; }
-        Dl_info di;
-        if (!dladdr((const void *)nvmtl_nvdec_hevc_register, &di) || !di.dli_fname) { nvlog("nvdec: dladdr failed - not registering HEVC"); return; }
-        char dir[1024], path[1200];
-        strlcpy(dir, di.dli_fname, sizeof dir);
-        snprintf(path, sizeof path, "%s/libnvdec_hevc.dylib", dirname(dir));
-        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
-        void *fac = dlsym(h, "NVDecHEVC_CreateInstance");
-        if (!fac) { nvlog("nvdec: %s has no NVDecHEVC_CreateInstance", path); return; }
-        NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videodecoder.hevc.nvdec",
-                                @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
-        int32_t st = reg('hvc1', (__bridge CFDictionaryRef)info, fac);
-        nvlog("nvdec: HEVC decoder %s in %s (VTRegisterVideoDecoderWithInfo -> %d, rating 1000, %s)",
-              st ? "NOT registered" : "REGISTERED", me, (int)st, path);
-    });
-}
+#ifdef NVMTL_ENABLE_NVIDIA
 // GH #175: with Chrome's GPU sandbox on, decoding runs in VTDecoderXPCService. Metal maps this bundle there (the
 // process holds the bundle's mappings but never creates a Metal device), but the decoders were registered only when a Metal
 // device came up, so that process never had them and H.264 fell to AppleH264SW. The decoder libraries open NVRM
 // themselves (IOKit; nothing from the Vulkan device), as NVIDIA's own decoder is a per-process capability needing no
 // render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
 // instead of the Vulkan device name.
-static void nvmtl_nvdec_hevc_register(void);
 __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
 {
     const char *me = getprogname();
@@ -671,9 +550,9 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
               g_video_blackwell ? "Blackwell" : "before Blackwell");
         nvmtl_nvdec_register();
-        nvmtl_nvdec_hevc_register();
     });
 }
+#endif
 // IntelXe video codecs for VideoToolbox: the AV1 decoder (libintelxeav1dec.dylib) and the HEVC / H.264 encoders
 // (libintelxevenc.dylib), all Vulkan Video on the B580 through ANV, with the shared FFmpeg libraries next to them.
 //
@@ -914,67 +793,6 @@ __attribute__((constructor)) static void nvmtl_intelxecodecs_at_load(void)
         nvmtl_intelxevenc_register(gpu);
     }
 }
-static void nvmtl_nvenc_hevc_register(void)
-{
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *me = getprogname();
-        if (getenv("NVMTL_NO_NVENC_HEVC")) { nvlog("nvenc: NVMTL_NO_NVENC_HEVC set - not registering HEVC in %s", me); return; }
-        const char *lib = nvmtl_nvenc_hevc_library_for_this_gpu();
-        if (!lib) { nvlog("nvenc: no HEVC encoder library for %s - HEVC encode stays on Apple's encoder", nvmtl_vk_device_name()); return; }
-        if (!strcmp(me, "WindowServer")) return;
-        typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
-        RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
-        if (!reg) { nvlog("nvenc: VideoToolbox is not loaded in %s - not registering HEVC", me); return; }
-        Dl_info di;
-        if (!dladdr((const void *)nvmtl_nvenc_hevc_register, &di) || !di.dli_fname) { nvlog("nvenc: dladdr failed - not registering HEVC"); return; }
-        char dir[1024], path[1200];
-        strlcpy(dir, di.dli_fname, sizeof dir);
-        snprintf(path, sizeof path, "%s/%s", dirname(dir), lib);
-        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { nvlog("nvenc: dlopen %s FAILED: %s", path, dlerror()); return; }
-        void *fac = dlsym(h, "NVEncHEVC_CreateInstance");
-        if (!fac) { nvlog("nvenc: %s has no NVEncHEVC_CreateInstance", path); return; }
-        NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videoencoder.hevc.nvenc",
-                                @"CMClassImplementationName": @"NVIDIA NVENC HEVC",
-                                @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
-        int32_t st = reg('hvc1', (__bridge CFDictionaryRef)info, fac);
-        nvlog("nvenc: HEVC encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",
-              st ? "NOT registered" : "REGISTERED", me, (int)st, path);
-    });
-}
-// ANGLE refuses Metal on NVIDIA (disableMetalOnNvidia), and Chromium on macOS has no other GL backend, so without this
-// the GPU process exits at start-up and the app draws everything on the CPU. Chrome, Chromium, Brave, Edge and Discord
-// get it by default: without it their GPU process cannot start. Electron stays opt-in (NVMTL_ANGLE_METAL=1) because it showed artifacts,
-// stutter and lost transparency on several cards. NVMTL_ANGLE_METAL=0 turns the rule off in every process. An existing
-// ANGLE override is kept; no sandbox setting is changed.
-static bool nvmtl_angle_chrome_family(void)
-{
-    const char *me = getprogname();
-    if (!me) return false;
-    return strncmp(me, "Google Chrome", 13) == 0 ||
-           strncmp(me, "Brave Browser", 13) == 0 ||
-           strncmp(me, "Microsoft Edge", 14) == 0 ||
-           strncmp(me, "Chromium", 8) == 0 ||
-           strncmp(me, "Discord", 7) == 0;
-}
-__attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
-{
-    const char *opt = getenv("NVMTL_ANGLE_METAL");
-    if (opt && !strcmp(opt, "0")) return;
-    const char *me = getprogname();
-    if (!(opt && !strcmp(opt, "1")) && !nvmtl_angle_chrome_family()) return;
-    const char *key = "ANGLE_FEATURE_OVERRIDES_DISABLED", *rule = "disableMetalOnNvidia";
-    const char *cur = getenv(key);
-    if (cur && strstr(cur, rule)) return;
-    // One line per process, outside nvlog's release failure filter: a field report must show whether the rule was
-    // active in this process.
-    syslog(LOG_NOTICE, "NullMoth: angle: Metal allowed in %s (%s; NVMTL_ANGLE_METAL=0 disables)", me ? me : "?",
-           (opt && !strcmp(opt, "1")) ? "NVMTL_ANGLE_METAL=1" : "Chrome family");
-    char v[1024];
-    if (cur && *cur) snprintf(v, sizeof v, "%s:%s", cur, rule); else snprintf(v, sizeof v, "%s", rule);
-    setenv(key, v, 1);
-}
 static bool nvmtl_process_is_allowed(void)
 {
     const char *me = getprogname();
@@ -1156,13 +974,11 @@ static id nvmtl_refuse_before_init(id obj)
         return nil;
     }
     nvmtl_gl_caps_enable();
-    if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
+#ifdef NVMTL_ENABLE_NVIDIA
+    if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC is an NVIDIA engine reached through NVRM */
         nvmtl_nvdec_register();
-        nvmtl_nvenc_register();
-        nvmtl_nvdec_hevc_register();
-        nvmtl_nvenc_hevc_register();
-        nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
     }
+#endif
     /* the IntelXe codecs (AV1 decoder, HEVC/H.264 encoders) are registered at load, not here: nvmtl_intelxecodecs_at_load */
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {
@@ -2042,7 +1858,7 @@ NSError *nvmtl_unsupported_err(NSString *what)
         NSString *byIno = [NSString stringWithFormat:@"i:%llu:%llu", (unsigned long long)((const struct stat *)then.bytes)->st_dev,
                            (unsigned long long)((const struct stat *)then.bytes)->st_ino];
         id live = nil; NSData *liveKey = nil;
-        if (!getenv("NVMTL_TWINURL_NOGUARD_TEST")) @synchronized (twinByKey) {
+        @synchronized (twinByKey) {
             for (NSString *k in @[byPath, byIno]) { id t = [twinByFile objectForKey:k]; NSData *tk = t ? objc_getAssociatedObject(t, &gNVMTLLibKeyAssoc) : nil;
                 if (t && ![tk isEqual:libKey]) { live = t; liveKey = tk; break; } } }
         if (!fpc || stat(fpc, &now) != 0 || !nvmtl_stat_same(then.bytes, &now))
@@ -2263,8 +2079,10 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     if (!fns) return nvmtl_fail(err, @"newLibraryWithData: translation produced nothing");
     NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = nvmtl_externs_of_airs(airs);
     lib->_raw = bytes;
+#ifdef NVMTL_ENABLE_NVIDIA
     nvmtl_vendor_compile_airs((NSDictionary<NSString *, NSString *> *)airs,
                               (NSDictionary<NSString *, NSString *> *)stages);
+#endif
     return lib; }
 - (id<MTLLibrary>)nvmtlBridgeAppleLibrary:(id)apple what:(const char *)what error:(NSError **)err {
     if (!apple) return nil;
@@ -2902,6 +2720,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
             @"newComputePipelineState: REFUSED - this function is not ours: %s", object_getClassName(fn)]);
     NVMTLFunction *f = (NVMTLFunction *)fn;
     if (f && f->_needsLink) { NSError *le = nil; id<MTLFunction> lk = nvmtl_link_stage(fn, nil, nil, &le); if (!lk) { if (err) *err = le; return nil; } f = (NVMTLFunction *)lk; fn = lk; }
+#ifdef NVMTL_ENABLE_NVIDIA
     // Machine code compiled ahead of time (NVMTLSass.m), from the linker or looked up for this function, runs
     // instead of a Vulkan pipeline, which is then never built for it.
     id sass = f ? (f->_sassKernel ?: nvmtl_sass_kernel_for_function(f)) : nil;
@@ -2912,6 +2731,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
               f->_fname.UTF8String, (__bridge void *)ps);
         return ps;
     }
+#endif
     if (!f || !f->_spirv) return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
     if (f.functionType != MTLFunctionTypeKernel) {
         nvlog("newComputePipelineState: \"%s\" is a %s, not a kernel — REFUSED",
@@ -2929,8 +2749,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     strlcpy(ps->_p.ktname, f->_fname.UTF8String ?: "?", sizeof ps->_p.ktname);
     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
           f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
+#ifdef NVMTL_ENABLE_NVIDIA
     nvmtl_vendor_attach_sass(self, ps, f);
     { id apple = nvmtl_vendor_apple_pipeline(self, f); if (apple) return apple; }
+#endif
     return ps; }
 
 - (BOOL)supportsRaytracing { return nvmtl_vk_rt_available() != 0; }
@@ -3361,7 +3183,9 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 #import "NVMTLFreeWakeup.m"
 #import "NVMTLEmbedded.m"
 #import "NVMTLMetal4.m"
+#ifdef NVMTL_ENABLE_NVIDIA
 #import "NVMTLVendorCompiler.m"
+#endif
 #include "nvmtl_vk.c"
 // Query the ICD's physical-device metadata only when starting a capture.
 static bool p10_mtl_device(void) {
@@ -3370,4 +3194,6 @@ static bool p10_mtl_device(void) {
     pvkGetPhysicalDeviceProperties(g_pdev, &props);
     return props.vendorID == 0x8086 && props.deviceID == 0x7d55;
 }
+#ifdef NVMTL_ENABLE_NVIDIA
 #import "NVMTLSass.m"
+#endif

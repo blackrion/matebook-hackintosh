@@ -104,3 +104,8 @@ class Joins(unittest.TestCase):
         self.put(2, a, b, c)
         self.put(3, [1]+[0]*31, epoch=43)
         self.assertFalse(self.context()["surface_fence_join"]["matches"])
+
+    def test_v2_join_module_reexports(self):
+        import v2_join
+        for sym in ("V2_HEADER", "V2_ROWS", "read_v2", "completion_segments", "join_v2"):
+            self.assertIs(getattr(trace, sym), getattr(v2_join, sym))

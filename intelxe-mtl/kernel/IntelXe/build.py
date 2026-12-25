@@ -2,17 +2,18 @@
 # SPDX-License-Identifier: MIT
 """Build IntelXe.kext (kernel/IntelXe) and IntelXeFB.kext (kernel/IntelXeFB): plain IOKit kexts, no Lilu, with the MacKernelSDK.
 
-Usage: build.py [--debug] [--release] [--output DIR] [--sdk DIR] [--firmware DIR] [--only IntelXe|IntelXeFB]
+Usage: build.py [--debug] [--release] [--with-probe-guc] [--no-probe-guc] [--output DIR] [--sdk DIR] [--firmware DIR] [--only IntelXe|IntelXeFB]
        (default output: <repo>/build)
 
-IntelXe.kext is built -O2 -g by default; --debug builds it -O0 with INTELXE_DEBUG=1 (the destructive bring-up steps and the
-batch dump sysctls). IntelXeFB.kext is -O2 -g as well (-O0 with --debug); --release is kept for old command lines.
+IntelXe.kext and IntelXeFB.kext are built -O2 -g with INTELXE_DEBUG=0 by default; --debug builds them -O0 with
+INTELXE_DEBUG=1 (destructive bring-up steps, batch dump sysctls, and debug-only fault injection knobs); --release is
+kept for old command lines.
 
 XeProbe (xe_probe.cpp, docs/PROBE-MODE.md) is a second personality of IntelXe.kext: it attaches only to the device the
-boot-arg xeprobe=0xDEVICE names. GuC images for the families it can probe are built in when present in the firmware
-directory as <stem>_guc_70.bin (stems tgl, adlp, dg1, dg2, mtl, lnl, ptl; linux-firmware i915/ and xe/;
-firmware/fetch.sh --probe fetches the ones firmware/probe-guc.sha256 pins, about 2.4 MB in all); Battlemage uses the
-image below. A missing image only makes stage 3 report it.
+boot-arg xeprobe=0xDEVICE names. Extra GuC images for the 7 non-BMG probe families (stems tgl, adlp, dg1, dg2, mtl,
+lnl, ptl; firmware/fetch.sh --probe, about 2.4 MB in all) are omitted by default (equivalent to --no-probe-guc) and
+embedded only when --with-probe-guc is explicitly passed. Battlemage uses the image below. A missing image only makes
+stage 3 report it.
 
 MacKernelSDK (https://github.com/acidanthera/MacKernelSDK, APSL-2.0) is a build dependency and is not vendored: pass
 --sdk, set MACKERNELSDK, or clone it to <repo>/external/MacKernelSDK.
@@ -146,8 +147,9 @@ def fw_digest_cached(src:Path,cache:dict):
 def main():
  p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter,allow_abbrev=False)
  p.add_argument('--release',action='store_true',help='no effect: both kexts are -O2 unless --debug')
- p.add_argument('--no-probe-guc',action='store_true',help='with --release: build without the XeProbe GuC images of other families (firmware/fetch.sh --probe)')
- p.add_argument('--debug',action='store_true',help='IntelXe at -O0 with INTELXE_DEBUG=1, IntelXeFB at -O0')
+ p.add_argument('--with-probe-guc',action='store_true',help='embed the 7-family XeProbe GuC images from --firmware (firmware/fetch.sh --probe)')
+ p.add_argument('--no-probe-guc',action='store_true',help='backward-compatible no-op (7-family XeProbe GuC images are omitted by default; use --with-probe-guc to enable)')
+ p.add_argument('--debug',action='store_true',help='IntelXe and IntelXeFB at -O0 with INTELXE_DEBUG=1')
  p.add_argument('-o','--output',type=Path,default=REPO/'build')
  p.add_argument('--sdk',type=Path,default=Path(os.environ.get('MACKERNELSDK',REPO/'external/MacKernelSDK')),
   help='MacKernelSDK checkout (default: $MACKERNELSDK or <repo>/external/MacKernelSDK)')
@@ -160,7 +162,7 @@ def main():
   sys.exit(f'MacKernelSDK not found at {sdk}: pass --sdk, set MACKERNELSDK, or clone it to {REPO/"external/MacKernelSDK"}')
  objdir=out/'obj';objdir.mkdir(parents=True,exist_ok=True)
  build_py_mtime=BUILD_PY.stat().st_mtime_ns
- # Same kernel C++ flags as HybridPM.
+ # Standard macOS x86_64 IOKit kext C++ flags.
  base=['xcrun','clang++','-arch','x86_64','-std=c++17','-g','-fapple-kext','-fno-exceptions','-fno-rtti',
   '-fno-stack-protector','-fno-builtin','-fno-asynchronous-unwind-tables','-mno-red-zone','-nostdinc','-DKERNEL','-DKERNEL_PRIVATE',
   '-D__APPLE__','-D__MACH__','-I'+str(sdk/'Headers'),'-mmacosx-version-min=10.6','-DAPPLE_KEXT_ASSERTIONS=1',
@@ -197,30 +199,31 @@ def main():
      '\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+f'\n}};\nstatic const uint32_t {name}Size = {len(fw)};\n'+
      f'static const char {name}Name[] = "{fwname}";\n')   # IntelXe::start: the platform descriptor must name this file
     stamp_path.write_text(stamp)
-  # XeProbe: whatever other GuC images are in the firmware directory. firmware/probe-guc.sha256 pins one per family
-  # (firmware/fetch.sh --probe fetches them); another linux-firmware release's image is built in too, and said so:
-  # stage 3 prints the version it loads, and debug.xeprobe.info lists every image built in.
+  # XeProbe: 7-family GuC images are omitted by default (equivalent to --no-probe-guc) to keep IntelXe.kext lean.
+  # Pass --with-probe-guc to embed whatever <stem>_guc_70.bin images exist in --firmware (firmware/fetch.sh --probe).
+  embed_probe_guc=a.with_probe_guc and not a.no_probe_guc
   probe=[]
   probe_sig=[]
-  for stem in ('tgl','adlp','dg1','dg2','mtl','lnl','ptl'):
-   f=fw_dir/f'{stem}_guc_70.bin'
-   if f.exists():
-    h,sz,fw,dirty=fw_digest_cached(f,fw_cache)
-    fw_cache_dirty=fw_cache_dirty or dirty
-    probe.append((stem,f,sz,fw));probe_sig.append(f'{stem}:{h}');pin=pins.get(f.name)
-    how=f'the pinned GuC {pin[1]}' if pin and pin[0]==h else f'NOT the pinned image (sha256 {h})' if pin else f'sha256 {h}'
-    print(f'XeProbe GuC image {f.name}: {sz} bytes, {how}')
+  if embed_probe_guc:
+   for stem in ('tgl','adlp','dg1','dg2','mtl','lnl','ptl'):
+    f=fw_dir/f'{stem}_guc_70.bin'
+    if f.exists():
+     h,sz,fw,dirty=fw_digest_cached(f,fw_cache)
+     fw_cache_dirty=fw_cache_dirty or dirty
+     probe.append((stem,f,sz,fw));probe_sig.append(f'{stem}:{h}');pin=pins.get(f.name)
+     how=f'the pinned GuC {pin[1]}' if pin and pin[0]==h else f'NOT the pinned image (sha256 {h})' if pin else f'sha256 {h}'
+     print(f'XeProbe GuC image {f.name}: {sz} bytes, {how}')
+   present_stems={s for s,_,_,_ in probe}
+   missing=[s for s in ('tgl','adlp','dg1','dg2','mtl','lnl','ptl') if s not in present_stems]
+   if missing: print(f'XeProbe: no GuC image for {", ".join(missing)} (stage 3 says so there; firmware/fetch.sh --probe)')
+   if missing and a.release:
+    sys.exit(f'--release --with-probe-guc: XeProbe GuC image(s) missing for {", ".join(missing)}: run firmware/fetch.sh --probe (into the --firmware directory)')
   if fw_cache_dirty:
    fw_cache_path.write_text(json.dumps(fw_cache,sort_keys=True))
-  present_stems={s for s,_,_,_ in probe}
-  missing=[s for s in ('tgl','adlp','dg1','dg2','mtl','lnl','ptl') if s not in present_stems]
-  if missing: print(f'XeProbe: no GuC image for {", ".join(missing)} (stage 3 says so there; firmware/fetch.sh --probe)')
-  if missing and a.release and not a.no_probe_guc:
-   sys.exit(f'--release: XeProbe GuC image(s) missing for {", ".join(missing)}: run firmware/fetch.sh --probe (into the --firmware directory), or pass --no-probe-guc')
   probe_stems=' '.join(s for s,_,_,_ in probe)
   probe_inc=objdir/'xe_probe_fw.inc'
   probe_stamp=objdir/'xe_probe_fw.inc.sha256'
-  probe_stamp_val='\n'.join(probe_sig)+'\n'
+  probe_stamp_val=('\n'.join(probe_sig)+'\n') if embed_probe_guc else 'disabled\n'
   if not (probe_inc.is_file() and probe_stamp.is_file() and probe_stamp.read_text()==probe_stamp_val):
    inc='struct XpFw { const char *name; const uint8_t *data; uint32_t size; };\n'
    for stem,f,sz,fw in probe:
@@ -357,7 +360,7 @@ def main():
   fb_changed=kext('IntelXeFB','io.github.yusufklncc.IntelXeFB',[FBDIR/'IntelXeFB.cpp',FBDIR/'IntelXeLink.cpp',FBDIR/'IntelXeEdid.cpp'],fblibs,
    fbpers,ioclass='IntelXeFramebuffer',
    more={'IntelXeFB-MTL':dict(IOClass='IntelXeFramebuffer',IOProviderClass='IOPCIDevice',IOPCIMatch=MTL_TESTER_MATCH,**fbpers)},
-   opt=['-O0'] if a.debug else ['-O2','-Wframe-larger-than=3072'],
+   opt=['-O0','-DINTELXE_DEBUG=1'] if a.debug else ['-O2','-DINTELXE_DEBUG=0','-Wframe-larger-than=3072'],
    extra_inc=['-I'+str(objdir)])
   # /Library/Extensions: install.sh refuses an unsigned binary, so the kext is signed ad hoc here (IntelXe.kext stays
   # unsigned: OpenCore injects it)

@@ -24,11 +24,8 @@
 //   no change to a GGTT entry outside the probe's own window, which must not overlap a lit plane's surface and must
 //   pass xpGgttWindowOk. All raw entries are put back at release.
 // - Stages 2 and up refuse when another GPU driver is attached to the device (IntelXe, Apple's, anything unknown).
-// - A watchdog (thread call) turns a stage that does not return within its limit into a panic that names the stage
-//   and step (debug.xeprobe.panic_on_stall, default 1), so a stall leaves a panic report instead of a frozen machine.
-// - With debug.xeprobe.nvram=1 (or boot-arg -xeprobecrumb; default off) each step writes the NVRAM variable
-//   xeprobe-crumb and syncs it before the step runs, so even a whole-machine hang shows where it stopped after the
-//   reset. collect-macos.sh --probe reads it on the next boot.
+// - A watchdog (thread call) marks a stage that does not return within its limit STALLED; with
+//   debug.xeprobe.panic_on_stall=1 (default 0) it turns that stall into a panic that names the stage and step.
 //
 // Register offsets, sequences and tables follow Linux drivers/gpu/drm/xe (MIT, Copyright Intel Corporation),
 // torvalds/master as of 2026-10-30; each function names the Linux code it follows.
@@ -37,14 +34,12 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
-#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
-#include <libkern/c++/OSData.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 #include <kern/thread_call.h>
@@ -63,33 +58,15 @@ extern int gGgttWa;                                  // IntelXe.cpp: debug.intel
 const uint8_t *intelxeGucImage(uint32_t *size);      // IntelXe.cpp: the built-in Battlemage GuC image
 static const uint8_t *xpGucByStem(const char *stem, uint32_t *size);   // stage 3 section
 
-// ─── registers (xe regs/*.h) ─────────────────────────────────────────────────────────────────────────────────────
-static constexpr uint32_t GMD_ID = 0xd8c, GMD_ID_DISPLAY = 0x510a0, MEDIA_GT = 0x380000;
-static constexpr uint32_t FORCEWAKE_GT = 0xa188, FORCEWAKE_RENDER = 0xa278;
-static constexpr uint32_t FORCEWAKE_ACK_GT = 0x130044, FORCEWAKE_ACK_GT_MTL = 0xdfc, FORCEWAKE_ACK_RENDER = 0xd84;
-static constexpr uint32_t XELP_EU_ENABLE = 0x9134, XELP_GT_GEOMETRY_DSS_ENABLE = 0x913c, GT_VEBOX_VDBOX_DISABLE = 0x9140;
-static constexpr uint32_t XEHP_GT_COMPUTE_DSS_ENABLE = 0x9144, XEHP_FUSE4 = 0x9114, GDRST = 0x941c, PMINTRMSK = 0xa168;
-static constexpr uint32_t GUC_STATUS = 0xc000, GUC_WOPCM_SIZE = 0xc050, GUC_SHIM_CONTROL = 0xc064;
-static constexpr uint32_t SOFT_SCRATCH0 = 0xc180, UOS_RSA_SCRATCH0 = 0xc200, DMA_ADDR_0_LOW = 0xc300;
-static constexpr uint32_t DMA_ADDR_0_HIGH = 0xc304, DMA_ADDR_1_LOW = 0xc308, DMA_ADDR_1_HIGH = 0xc30c;
-static constexpr uint32_t DMA_COPY_SIZE = 0xc310, DMA_CTRL = 0xc314, DMA_GUC_WOPCM_OFFSET = 0xc340;
-static constexpr uint32_t GUC_TLB_INV_CR = 0xcee8, PVC_GUC_TLB_INV_DESC0 = 0xcf7c, PVC_GUC_TLB_INV_DESC1 = 0xcf80;
-static constexpr uint32_t GT_PM_CONFIG = 0x13816c, GUC_HOST_INTERRUPT = 0x1901f0, VF_SW_FLAG0 = 0x190240;
-static constexpr uint32_t RCU_MODE = 0x14800;
-static constexpr uint32_t GU_CNTL = 0x101010, DSMBASE = 0x1080c0, GSMBASE = 0x108100, SG_TILE_ADDR_RANGE0 = 0x1083a0;
-static constexpr uint32_t XEHP_TILE_ADDR_RANGE0 = 0x4900, PCODE_SCRATCH0 = 0x138320;
-static constexpr uint32_t GGC_MMIO = 0x108040, STOLEN_RESERVED = 0x1082c0, GSCPSMI_BASE = 0x880c;   // xe regs/xe_regs.h, xe_gt_regs.h
+// ─── registers (shared GT/GuC/MI/LRC constants in xe_regs.h) ────────────────────────────────────────────────────
+#include "xe_regs.h"
+static constexpr uint32_t GMD_ID_DISPLAY = 0x510a0, MEDIA_GT = MEDIA_GT_GSI_OFFSET;
 // display, read only: TRANSCONF and the universal planes (i915 display regs)
 static constexpr uint32_t TRANSCONF_A = 0x70008, PLANE_CTL_1_A = 0x70180, PLANE_STRIDE_1_A = 0x70188;
 static constexpr uint32_t PLANE_SIZE_1_A = 0x70190, PLANE_SURF_1_A = 0x7019c;
 // ring registers, relative to the engine base
 static constexpr uint32_t RING_HEAD = 0x34, RING_TAIL = 0x30, RING_START = 0x38, RING_CTL = 0x3c, RING_ACTHD = 0x74;
 static constexpr uint32_t RING_HWS_PGA = 0x80, RING_HWSTAM = 0x98, RING_MI_MODE = 0x9c, RING_MODE = 0x29c;
-// MI commands (xe instructions/xe_mi_commands.h)
-static constexpr uint32_t MI_NOOP = 0, MI_ARB_ON_OFF = 0x8u << 23, MI_ARB_ENABLE = 1, MI_BATCH_BUFFER_END = 0xau << 23;
-static constexpr uint32_t MI_STORE_DATA_IMM = 0x20u << 23, MI_SDI_GGTT = 1u << 22, MI_LOAD_REGISTER_IMM = 0x22u << 23;
-static constexpr uint32_t MI_LRI_LRM_CS_MMIO = 1u << 19, MI_LRI_FORCE_POSTED = 1u << 12;
-static constexpr uint32_t CTX_CONTEXT_CONTROL = 3, CTX_RING_HEAD = 5, CTX_RING_TAIL = 7, CTX_RING_START = 9, CTX_RING_CTL = 11;
 
 // ─── families (xe_platform.cpp: xe_pci.c, xe_uc_fw.c, xe_wopcm.c, xe_mocs.c) ─────────────────────────────────────
 // The probe takes any entry, supported or not. It reads name, preGmdid* (IP versions of families without GMD_ID; 0 =
@@ -214,7 +191,7 @@ static volatile int gXpRunning;                     // stage now running, 0 none
 static volatile UInt32 gXpSeq;
 static const char *volatile gXpStepName = "";
 static volatile uint64_t gXpStepAt;                 // mach_absolute_time of the last step()
-static int gXpLastStage, gXpRunTo, gXpNvram, gXpPanicOnStall = 1;
+static int gXpLastStage, gXpRunTo, gXpPanicOnStall = 0;
 static char gXpFamily[16];                          // debug.xeprobe.family override for an unknown device id
 
 static void say(const char *fmt, ...) __printflike(1, 2);
@@ -248,35 +225,10 @@ static void detail(XpResult &r, const char *fmt, ...) {
 	va_end(ap);
 }
 
-// ─── NVRAM breadcrumb ────────────────────────────────────────────────────────────────────────────────────────────
-// IODTNVRAM keeps variables in memory and commits them later; the force-sync key makes it write the flash now, so a
-// hang right after still leaves this step on record. Only when asked (debug.xeprobe.nvram / -xeprobecrumb): every
-// write wears the flash, which is why there is one per step, a handful per stage.
-static void crumb(const char *what) {
-	if (!gXpNvram || !gXp) return;
-	char s[160];
-	snprintf(s, sizeof(s), "XeProbe v1 %04x:%04x stage %d %s step %s seq %u", 0x8086, gXp->devId, gXpRunning,
-		gXpRunning > 0 && gXpRunning < 10 ? kStageName[gXpRunning] : "-", what, (unsigned)gXpSeq);
-	IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
-	if (!opts) return;
-	OSData *d = OSData::withBytes(s, (unsigned)strlen(s));
-	if (d) {
-		opts->setProperty("xeprobe-crumb", d);
-		d->release();
-	}
-	OSString *k = OSString::withCString("xeprobe-crumb");
-	if (k) {
-		opts->setProperty("IONVRAM-FORCESYNCNOW-PROPERTY", k);   // kIONVRAMForceSyncNowPropertyKey (xnu IONVRAM.h)
-		k->release();
-	}
-	opts->release();
-}
-
-// A step names what the stage does next: the watchdog's panic and the breadcrumb report it.
+// A step names what the stage does next so the watchdog report can identify where it stalled.
 static void step(const char *name) {
 	gXpStepName = name;
 	gXpStepAt = mach_absolute_time();
-	crumb(name);
 }
 
 // ─── watchdog ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -287,7 +239,6 @@ static void xpWatchFired(thread_call_param_t, thread_call_param_t seq) {
 	absolutetime_to_nanoseconds(mach_absolute_time() - gXpStepAt, &ns);
 	gXp->releaseGuard.stalled(s);
 	gXp->res[s].status = XP_STALLED;
-	crumb("STALLED");
 	if (gXpPanicOnStall)
 		panic("XeProbe watchdog: stage %d (%s) on %04x:%04x stalled in step \"%s\" (%llu ms in the step, limit %u ms "
 			"for the stage)", s, kStageName[s], 0x8086, gXp->devId, gXpStepName, ns / 1000000, kStageLimitMs[s]);
@@ -1392,7 +1343,7 @@ static int infoHandler SYSCTL_HANDLER_ARGS {
 		xpCatVersion(b, cap, &n, kXpFw[i].data, kXpFw[i].size);
 		sep = ",";
 	}
-	xpCat(b, cap, &n, "\nnvram=%d\npanic_on_stall=%d\n", gXpNvram, gXpPanicOnStall);
+	xpCat(b, cap, &n, "\npanic_on_stall=%d\n", gXpPanicOnStall);
 	return SYSCTL_OUT(req, b, n + 1);
 }
 SYSCTL_PROC(_debug_xeprobe, OID_AUTO, info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, infoHandler, "A",
@@ -1403,10 +1354,8 @@ static int familyHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug_xeprobe, OID_AUTO, family, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, familyHandler, "A",
 	"family to assume for a device id not in the table (TGL, ADL-P, DG2, MTL, LNL, BMG, PTL, ...)");
-SYSCTL_INT(_debug_xeprobe, OID_AUTO, nvram, CTLFLAG_RW, &gXpNvram, 0,
-	"1 = write the NVRAM breadcrumb xeprobe-crumb before every step (wears flash; off by default)");
 SYSCTL_INT(_debug_xeprobe, OID_AUTO, panic_on_stall, CTLFLAG_RW, &gXpPanicOnStall, 0,
-	"1 = a stage over its time limit panics with its name (default); 0 = only marked STALLED");
+	"1 = a stage over its time limit panics with its name; 0 = only marked STALLED (default)");
 
 // ─── IOService ───────────────────────────────────────────────────────────────────────────────────────────────────
 // Only the device the boot-arg xeprobe=0xDEVICE names, and only a display-class function (or one an SSDT hid as
@@ -1429,8 +1378,6 @@ bool XeProbe::start(IOService *provider) {
 	gXpLogLock = IOLockAlloc();
 	gXpWatch = thread_call_allocate(xpWatchFired, nullptr);
 	if (!gXpLock || !gXpLogLock || !gXpWatch) return false;
-	char dummy[8];
-	if (PE_parse_boot_argn("-xeprobecrumb", dummy, sizeof(dummy))) gXpNvram = 1;
 	devId = pci->configRead16(kIOPCIConfigDeviceID);
 	gXp = this;
 	sysctl_register_oid(&sysctl__debug_xeprobe);
@@ -1440,7 +1387,6 @@ bool XeProbe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_xeprobe_log);
 	sysctl_register_oid(&sysctl__debug_xeprobe_info);
 	sysctl_register_oid(&sysctl__debug_xeprobe_family);
-	sysctl_register_oid(&sysctl__debug_xeprobe_nvram);
 	sysctl_register_oid(&sysctl__debug_xeprobe_panic_on_stall);
 	say("attached to 8086:%04x, idle: sysctl debug.xeprobe.stage=1 to begin\n", devId);
 	setProperty("XeProbeState", "idle until debug.xeprobe.stage is written");
@@ -1461,7 +1407,6 @@ void XeProbe::stop(IOService *provider) {
 		IOLockUnlock(gXpLock);
 	}
 	sysctl_unregister_oid(&sysctl__debug_xeprobe_panic_on_stall);
-	sysctl_unregister_oid(&sysctl__debug_xeprobe_nvram);
 	sysctl_unregister_oid(&sysctl__debug_xeprobe_family);
 	sysctl_unregister_oid(&sysctl__debug_xeprobe_info);
 	sysctl_unregister_oid(&sysctl__debug_xeprobe_log);

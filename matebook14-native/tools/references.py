@@ -7,9 +7,14 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+TOOLS = Path(__file__).resolve().parent
+if str(TOOLS / "perf-suite") not in sys.path:
+    sys.path.insert(0, str(TOOLS / "perf-suite"))
+import probe_manifest as probes
+
 KDKS = Path("/Library/Developer/KDKs")
 FRAMEWORKS = "Kernel Metal IOKit QuartzCore IOSurface CoreVideo CoreAudio CoreImage CoreMedia VideoToolbox AppKit Foundation".split()
-GRAPH = "intelxe-mtl/ → Gortex MCP explore(task) / search(symbols) / relations(callers)"
+GRAPH = "Driver sources live in ../intelxe-mtl/; this lookup covers matebook14-native/, workspace scripts, and Apple SDK/KDK."
 HEADERS = {".h", ".hpp", ".hxx", ".inc"}
 SOURCE = HEADERS | {".py", ".cpp", ".c", ".m", ".mm", ".sh", ".dsl", ".patch",
                     ".md", ".json", ".plist", ".swift", ".metal"}
@@ -102,9 +107,7 @@ def compdb(root, sdk, clang, cxx):
                     arguments=[compiler, "-isysroot", str(sdk), *flags, "-c", str(src)])
 
     for src in sorted((root / "tools").glob("*/*.[cm]")):
-        flags = ["-O3", "-Wall", "-Werror", "-fblocks", "-Wno-unused-function"]
-        if src.suffix == ".m":
-            flags.append("-fobjc-arc")
+        flags = probes.compiler_args(src)[1:]
         yield entry(root, clang, flags, src)
     driver = root / "drivers/FLMHPlatform"
     yield entry(driver, cxx, ["-I.", "-Wall", "-Werror", "-std=c++17"],

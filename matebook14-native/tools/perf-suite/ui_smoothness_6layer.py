@@ -8,7 +8,7 @@ from parity_gate import combine, parity_checks, verdict
 from scheduler_qos_bench import placement_delta
 from mixed_criticality_bench import judge
 from smc_snapshot import SMC_DOMAINS, fresh_snapshot, smc_domains
-from report import TILE, e1_ok, finite, report, tile_ok
+from report import TILE, check_epoch_non_overlapping, e1_ok, finite, report, tile_ok
 
 
 def sysctl(key):
@@ -49,14 +49,8 @@ def live():
 def independent(stats):
     if len(stats) != 3 or len({r["run_id"].strip() for r in stats}) != 3:
         return False
-    if any(a["epoch"] > b["epoch"] for a, b in zip(stats, stats[1:])):
-        return False
-    ordered = sorted(stats, key=lambda r: (r["epoch"], r["a_scan_n"]))
-    return all(
-        a["epoch"] != b["epoch"]
-        or (a["b_scan_n"] <= b["a_scan_n"] and a["b_flip_n"] <= b["a_flip_n"])
-        for a, b in zip(ordered, ordered[1:])
-    )
+    ok, _ = check_epoch_non_overlapping(stats)
+    return ok
 
 
 def fields_match(raw, evidence):

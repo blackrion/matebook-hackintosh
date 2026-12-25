@@ -32,8 +32,8 @@ db=$(mktemp -d)
 |---|---|---|
 | 拖窗迟到、滚动丢帧 | QuartzCore 的 CAMetalLayer、`native_window_drag.m` | [帧时间线](../tests/test_frame_timeline.py)、[六层门禁](../tests/test_native_mac_gate.py) |
 | 纹理像素、UMA 带宽 | Metal、IOSurface 头文件 | [像素契约](../tools/perf-suite/metal_pixel_regression.m)、[带宽探针](../tools/perf-suite/gpu_uma_bw.m) |
-| HWP、调度、SMC | [平台策略](../drivers/FLMHPlatform/sched_policy.h) | [宿主单测](../drivers/FLMHPlatform/tests/test_flmh_platform.cpp) |
+| HWP、调度、SMC | [HWP 与 SMC 算术](../drivers/FLMHPlatform/hwp_math.h) | [宿主单测](../drivers/FLMHPlatform/tests/test_flmh_platform.cpp) |
 | ACPI、板级配置 | `board/flmh-2024`、`tests/namespace.dsl` | [整机单测](../tests/test_suite.py) |
 | 内核服务与用户态接口 | Kernel 下的 IOKit 与独立 IOKit 框架 | 对照本机 SDK 声明和匹配 KDK 符号 |
 
-驱动代码只从 Gortex MCP 进入 `intelxe-mtl`。诊断用 `explore(operation="task")`，仅定位用 `explore(operation="localize")`，按返回的继续指令追踪调用关系。本工具不遍历驱动仓、旧仓或 EFI 备份。
+驱动源码位于工作区根目录 `intelxe-mtl/`；本工具聚焦 `matebook14-native/`、根工作区脚本与 Apple SDK/KDK，不遍历旧仓或 EFI 备份。

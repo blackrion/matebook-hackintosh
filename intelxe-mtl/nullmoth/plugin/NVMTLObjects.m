@@ -1430,52 +1430,6 @@ static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint
     if (ok && rename(tmp, dst) == 0) { static int told; if (!told++) nvlog("G13 frame dump: %ux%u written to %s", w, h, dst); }
     else { unlink(tmp); static int said2; if (!said2++) nvlog("G13 frame dump: write FAILED (errno %d)", errno); }
 }
-// Diagnostic (Dock icons point-sampled, 2026-10-28): with /tmp/nvmtl-dump-request, a mipmapped 8-bit texture of 256 px or
-// less that a draw samples has its levels 0 and 1 written out (nvmtl-frame-<pid>-lv<L>-<id>-<w>x<h>.bgra, each texture
-// once): a level 1 that is a 2:1 point decimation of level 0 rather than its 2x2 average shows who wrote the levels.
-static void nvmtl_mip_dump(__unsafe_unretained NVMTLTexture *t) {
-    if (!nvmtl_dump_request_on()) return;   // perf2: (WAS: -nvi asked first, on every texture bind)
-    nvk_image *i = [t nvi];
-    if (t->_parent || t->_surf || !i || i->mips < 2 || i->bpp != 4 || i->w > 256 || i->h > 256 || i->w < 16 || i->mtl_type != 2) return;
-    static NSHashTable *done; static os_unfair_lock dl = OS_UNFAIR_LOCK_INIT;
-    os_unfair_lock_lock(&dl); if (!done) done = [NSHashTable weakObjectsHashTable];
-    const BOOL fresh = ![done containsObject:t] && done.count < 12; if (fresh) [done addObject:t]; os_unfair_lock_unlock(&dl);
-    if (!fresh) return;
-    for (NSUInteger l = 0; l < 2; l++) {
-        const uint32_t w = i->w >> l, h = i->h >> l; const size_t row = (size_t)w * 4; void *px = calloc(row, h);
-        if (!px) return;
-        [t getBytes:px bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l];
-        char tag[24]; snprintf(tag, sizeof tag, "lv%lu-%05lx-", (unsigned long)l, (unsigned long)(((uintptr_t)(__bridge void *)t >> 4) & 0xfffff));
-        nvmtl_frame_dump(tag, px, row, w, h); free(px);
-    }
-    nvlog("mip dump: %ux%u texture %p (%u levels, mipsWritten %d) levels 0 and 1 written", i->w, i->h, (__bridge void *)t, i->mips, (int)t->_mipsWritten);
-}
-// Diagnostic (Dock icons): with /tmp/nvmtl-dump-request, the next pipeline that draws after a 128x128 mipmapped texture is
-// bound at fragment index 3 has its fragment module, function constants and constexpr sampler slots written to
-// /tmp/nvmtl-psodump-<pid>-<n>.spv / .json (up to 6 pipelines; its own files, not the frame-dump table).
-static __thread int t_pso_dump;
-static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn);   // NVMTLEmbedded.m
-static int nvmtl_pso_dump_on(void) { return nvmtl_dump_request_on(); }
-static void nvmtl_pso_dump(id ps, NVMTLFunction *ff, NVMTLFunction *used) {
-    static void *seen[6]; static int n; static os_unfair_lock l = OS_UNFAIR_LOCK_INIT;
-    os_unfair_lock_lock(&l); int k = -1; BOOL dup = NO;
-    for (int i = 0; i < n; i++) if (seen[i] == (__bridge void *)ps) dup = YES;
-    if (!dup && n < 6) { seen[n] = (__bridge void *)ps; k = n++; }
-    os_unfair_lock_unlock(&l);
-    if (k < 0 || !ff) return;
-    char p[128]; snprintf(p, sizeof p, "/tmp/nvmtl-psodump-%d-%d", (int)getpid(), k);
-    NSData *spv = used && used->_spirv ? used->_spirv : ff->_spirv;
-    [spv writeToFile:[NSString stringWithFormat:@"%s.spv", p] atomically:YES];
-    NSMutableArray *ss = [NSMutableArray new];
-    for (NSArray *pair in nvmtl_static_samplers(ff)) { NVMTLSamplerState *s = pair[1];
-        [ss addObject:@{ @"slot": pair[0], @"min": @(s->_s.desc.min_filter), @"mag": @(s->_s.desc.mag_filter), @"mip": @(s->_s.desc.mip_filter), @"address_s": @(s->_s.desc.address_s) }]; }
-    NSMutableDictionary *fc = [NSMutableDictionary new];
-    for (id key in ([ff->_fc isKindOfClass:[NSDictionary class]] ? ff->_fc : @{})) fc[[key description]] = [ff->_fc[key] description];
-    NSDictionary *j = @{ @"function": ff->_fname ?: @"?", @"spec_name": ff->_specName ?: @"", @"variant": @(used != nil && used != ff), @"spirv_bytes": @(spv.length),
-                         @"function_constants": fc, @"static_samplers": ss };
-    [[NSJSONSerialization dataWithJSONObject:j options:NSJSONWritingPrettyPrinted error:NULL] writeToFile:[NSString stringWithFormat:@"%s.json", p] atomically:YES];
-    nvlog("pso dump: %s (%lu B of SPIR-V, %lu function constants) -> %s.spv/.json", ff->_fname.UTF8String, (unsigned long)spv.length, (unsigned long)fc.count, p);
-}
 // The app bound sampler ns at slot i of set: remembered, so a slot a constexpr sampler takes for one pipeline can be given
 // back (nvmtl_bind_embedded). The app's binding is current again, whatever a constexpr sampler did to the slot before.
 static inline void nvmtl_note_app_sampler(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, NSUInteger i, __unsafe_unretained NVMTLSamplerState *ns) {
@@ -2537,9 +2491,20 @@ typedef struct nvmtl_tile_copy {
 } nvmtl_tile_copy;
 static nvmtl_tile_copy *g_quarantined_tile_copies; // g_scanout_mx, process lifetime
 #ifdef NVMTL_TILE4_TEST
-#define NVMTL_TILE4_STUBS 1
-#include "tests/scanout_tile4_test.m"
-#undef NVMTL_TILE4_STUBS
+typedef struct nvmtl_tile4_test_hooks {
+    nvmtl_surfimp *(*surf_import)(IOSurfaceRef s);
+    int (*tile_alias)(nvk_buffer *buf, nvk_image *dst);
+    int (*tile_copy)(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst);
+    int (*tile_flush)(nvk_cmdbuf *c, nvk_image *dst);
+    int (*cmd_begin)(nvk_queue *q, nvk_cmdbuf *c);
+    int (*submit_wait)(nvk_cmdbuf *c, const char *label);
+} nvmtl_tile4_test_hooks;
+static nvmtl_tile4_test_hooks g_nvmtl_tile4_hooks;
+#define nvmtl_vk_image_create_buffer_alias_tiled(w,h,f,b,x,y,z,buf,m,p,d) g_nvmtl_tile4_hooks.tile_alias(buf,d)
+#define nvmtl_vk_cmd_copy_image_sub(c,s,a,b,x,y,d,...) g_nvmtl_tile4_hooks.tile_copy(c,s,d)
+#define nvmtl_vk_cmd_image_flush_scanout(c,d) g_nvmtl_tile4_hooks.tile_flush(c,d)
+#define nvmtl_vk_cmd_begin(q,c) g_nvmtl_tile4_hooks.cmd_begin(q,c)
+#define nvmtl_vk_submit_wait_at(c,label) g_nvmtl_tile4_hooks.submit_wait(c,label)
 #endif
 static nvmtl_tile_copy *nvmtl_tile_copy_create(nvmtl_scanout *so) {
     nvmtl_tile_copy *copy = calloc(1,sizeof *copy);
@@ -4993,10 +4958,6 @@ __attribute__((noinline)) static void nvmtl_ps_bindfns_slow(__unsafe_unretained 
         if (!selected) return NO;
     }
     nvmtl_retain_resource(_cb, selected);
-#if !NVMTL_RELEASE
-    if (t_pso_dump) { t_pso_dump = 0; nvmtl_pso_dump(selected, (NVMTLFunction *)_ps->_descriptor.fragmentFunction,
-                                                     (NVMTLFunction *)selected->_descriptor.fragmentFunction); }
-#endif
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
     if (!__atomic_load_n(&_ps->_bindFnReady, __ATOMIC_ACQUIRE)) nvmtl_ps_bindfns_slow(_ps);
     // _ps (held by this encoder and its command buffer) keeps both functions alive: no retain per draw. Read as plain
@@ -5430,8 +5391,6 @@ static BOOL nvmtl_bytes_ring_at(__unsafe_unretained NVMTLCommandBuffer *cb, NSUI
     nvmtl_retain_resource(_cb, nt);
     if (__builtin_expect(nvmtl_dump_request_on(), 0)) {   // perf2: the dump hooks only when /tmp/nvmtl-dump-request is up
         nvmtl_surface_cpu_dump(nt->_parent ? nt->_parent : nt);
-        nvmtl_mip_dump(nt);
-        if (i == 3 && !nt->_parent && !nt->_surf && nt->_i.mips > 1 && nt->_i.w == 128 && nt->_i.h == 128) t_pso_dump = 1;
     }
     nvmtl_surface_in_for_cb(_cb, nt); nvmtl_ws_sampled(nt);
     if (__builtin_expect(nvmtl_trace_on(), 0)) { __unsafe_unretained NVMTLTexture *rt = nt->_parent ? nt->_parent : nt; nvtrace("FTEX[%lu] %ux%u surf %u view %d | %p fmt %lu levels %lu (image %u, base %u) mipsWritten %d buf %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
@@ -6983,28 +6942,10 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)s { return nvmtl_purge(&_purge, s); }
 @end
 
-enum { NVMTL_E78_H3 = 1, NVMTL_E78_H4 = 2, NVMTL_E78_H5 = 4, NVMTL_E78_P1 = 8, NVMTL_E78_H7 = 16 };
 enum { E78C_ENC, E78C_DISP, E78C_FULL, E78C_NARROW, E78C_NONE, E78C_ENDFULL, E78C_SETNEW, E78C_SETREUSE, E78C_WRITES,
        E78C_RING, E78C_RINGBYTES, E78C_RINGCHUNK, E78C_BYTESOLD, E78C_VARHIT, E78C_VARMISS, E78C_CONC, E78C_N };
 static uint64_t g_e78c[E78C_N];
-static int g_e78_off = -1, g_e78_census = -1;
-static int nvmtl_enc78_on(int row) {
-    int off = __atomic_load_n(&g_e78_off, __ATOMIC_RELAXED);
-    if (off < 0) {
-        const char *e = getenv("NVMTL_ENC78_OFF"); off = 0;
-        if (e) {
-            if (strstr(e, "all")) off = 31;
-            if (strstr(e, "h3")) off |= NVMTL_E78_H3;
-            if (strstr(e, "h4")) off |= NVMTL_E78_H4;
-            if (strstr(e, "h5")) off |= NVMTL_E78_H5;
-            if (strstr(e, "p1")) off |= NVMTL_E78_P1;
-            if (strstr(e, "h7")) off |= NVMTL_E78_H7;
-            nvlog("denc: NVMTL_ENC78_OFF=%s -> rows off 0x%x", e, off);
-        }
-        __atomic_store_n(&g_e78_off, off, __ATOMIC_RELAXED);
-    }
-    return !(off & row);
-}
+static int g_e78_census = -1;
 // counted only with NVMTL_ENC78_CENSUS set (the counters are printed nowhere else): a locked add per snapshot, setBytes and
 // dispatch was the first atomic after each draw's write-combined batch writes and paid their drain (stage 1d)
 static void nvmtl_enc78_count(int k, uint64_t n) {
@@ -7018,10 +6959,10 @@ static void nvmtl_enc78_census(void) {
     if (!g_e78_census || (g_e78_census < 2 && (n & (n - 1)))) return;
     uint64_t v[E78C_N]; for (int k = 0; k < E78C_N; k++) v[k] = __atomic_load_n(&g_e78c[k], __ATOMIC_RELAXED);
     fprintf(stderr, "ENC78 enc %llu disp %llu full %llu narrow %llu none %llu endfull %llu setnew %llu setreuse %llu writes %llu "
-            "ring %llu ringbytes %llu ringchunk %llu bytesold %llu varhit %llu varmiss %llu conc %llu rowsoff 0x%x\n",
+            "ring %llu ringbytes %llu ringchunk %llu bytesold %llu varhit %llu varmiss %llu conc %llu\n",
             v[E78C_ENC], v[E78C_DISP], v[E78C_FULL], v[E78C_NARROW], v[E78C_NONE], v[E78C_ENDFULL], v[E78C_SETNEW],
             v[E78C_SETREUSE], v[E78C_WRITES], v[E78C_RING], v[E78C_RINGBYTES], v[E78C_RINGCHUNK], v[E78C_BYTESOLD],
-            v[E78C_VARHIT], v[E78C_VARMISS], v[E78C_CONC], g_e78_off < 0 ? 0 : g_e78_off);
+            v[E78C_VARHIT], v[E78C_VARMISS], v[E78C_CONC]);
 }
 void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
 @interface NVMTLCommandBuffer () { @public NVMTLBuffer *_e78Ring; size_t _e78RingOff; } @end
@@ -7029,42 +6970,9 @@ void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
 enum { NVMTL_G79_DUPIDX = 32, NVMTL_G79_DUPMAX = 64 };
 @interface NVMTLCommandBuffer () { @public __unsafe_unretained NVMTLBuffer *_g79BRing[NVMTL_G79_DUPIDX]; size_t _g79BOff[NVMTL_G79_DUPIDX];
     uint32_t _g79BLen[NVMTL_G79_DUPIDX]; uint8_t _g79B[NVMTL_G79_DUPIDX][NVMTL_G79_DUPMAX]; } @end
-enum { NVMTL_G79_BAR = 1, NVMTL_G79_ENC = 2, NVMTL_G79_EV = 4, NVMTL_G79_DUP = 8, NVMTL_G79_WFOLD = 16, NVMTL_G79_SUB = 32 };
-enum { G79C_ENCNARROW, G79C_ENCFULL, G79C_BARLAZY, G79C_BARFOLD, G79C_OWEDPAID, G79C_SIGRIDE, G79C_WAITSELF, G79C_WAITHELD, G79C_WAITSPLIT, G79C_BYTESDUP, G79C_WAITFOLD, G79C_ENDS, G79C_N };
-static uint64_t g_g79c[G79C_N];
-static int g_g79_off = -1;
-static int nvmtl_g79_on(int row) {
-    int off = __atomic_load_n(&g_g79_off, __ATOMIC_RELAXED);
-    if (off < 0) {
-        const char *e = getenv("NVMTL_G79_OFF"); off = 0;
-        if (e) {
-            if (strstr(e, "all")) off = 63;
-            if (strstr(e, "bar")) off |= NVMTL_G79_BAR;
-            if (strstr(e, "enc")) off |= NVMTL_G79_ENC;
-            if (strstr(e, "ev")) off |= NVMTL_G79_EV;
-            if (strstr(e, "dup")) off |= NVMTL_G79_DUP;
-            if (strstr(e, "wfold")) off |= NVMTL_G79_WFOLD;
-            if (strstr(e, "sub")) off |= NVMTL_G79_SUB;
-            nvlog("gsub: NVMTL_G79_OFF=%s -> rows off 0x%x", e, off);
-        }
-        __atomic_store_n(&g_g79_off, off, __ATOMIC_RELAXED);
-    }
-    return !(off & row);
-}
-static void nvmtl_g79_count(int k) { __atomic_fetch_add(&g_g79c[k], 1, __ATOMIC_RELAXED); }
-static void nvmtl_g79_census(void) {
-    static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_G79_CENSUS"); on = e ? atoi(e) : 0; }
-    uint64_t n = __atomic_add_fetch(&g_g79c[G79C_ENDS], 1, __ATOMIC_RELAXED);
-    if (!on || (on < 2 && (n & (n - 1)))) return;
-    fprintf(stderr, "G79 ends %llu encnarrow %llu encfull %llu barlazy %llu barfold %llu owedpaid %llu sigride %llu waitself %llu "
-            "waitheld %llu waitsplit %llu bytesdup %llu waitfold %llu rowsoff 0x%x\n",
-            n, g_g79c[G79C_ENCNARROW], g_g79c[G79C_ENCFULL], g_g79c[G79C_BARLAZY], g_g79c[G79C_BARFOLD], g_g79c[G79C_OWEDPAID],
-            g_g79c[G79C_SIGRIDE], g_g79c[G79C_WAITSELF], g_g79c[G79C_WAITHELD], g_g79c[G79C_WAITSPLIT],
-            g_g79c[G79C_BYTESDUP], g_g79c[G79C_WAITFOLD], g_g79_off < 0 ? 0 : g_g79_off);
-}
 static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
     if (!cb) return;
-    if (cb->_g79Owed) { nvmtl_vk_cmd_barrier(&cb->_c); cb->_g79Owed = NO; nvmtl_g79_count(G79C_OWEDPAID); }
+    if (cb->_g79Owed) { nvmtl_vk_cmd_barrier(&cb->_c); cb->_g79Owed = NO; }
     cb->_g79C2C = NO;
 }
 @interface NVMTLComputeCommandEncoder () {
@@ -7085,7 +6993,7 @@ enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_ALIGN = 256, NVMTL_E78_RING_MA
 static BOOL nvmtl_bytes_ring_at(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off, __unsafe_unretained NVMTLBuffer **out) {
     size_t need = len < 16 ? 16 : len;
     *out = nil;
-    if (!cb || need > NVMTL_E78_RING_MAX || !nvmtl_enc78_on(NVMTL_E78_H4)) return NO;
+    if (!cb || need > NVMTL_E78_RING_MAX) return NO;
     size_t at = (cb->_e78RingOff + NVMTL_E78_RING_ALIGN - 1) & ~(size_t)(NVMTL_E78_RING_ALIGN - 1);
     if (!cb->_e78Ring || at + need > cb->_e78Ring->_b.size) {
         NVMTLBuffer *r = [NVMTLBuffer new];
@@ -7255,10 +7163,10 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
 - (NVMTLComputePipelineState *)nvmtlSamplerPipeline {
     if (!_ps) return nil;
     NVMTLComputePipelineState *selected = _ps;
-    if ((_samplers.count || _tgLen.count) && _e78VarSel && _e78VarFor == _ps && nvmtl_enc78_on(NVMTL_E78_H5)) {
+    if ((_samplers.count || _tgLen.count) && _e78VarSel && _e78VarFor == _ps) {
         selected = _e78VarSel; nvmtl_enc78_count(E78C_VARHIT, 1);
     } else if (_samplers.count || _tgLen.count) {
-        if (!_e78Key || !nvmtl_enc78_on(NVMTL_E78_H5))
+        if (!_e78Key)
             _e78Key = [NSJSONSerialization dataWithJSONObject:@{@"s": _samplers ?: @{}, @"tg": _tgLen ?: @{}} options:NSJSONWritingSortedKeys error:NULL];
         NSData *key = _e78Key;
         nvmtl_enc78_count(E78C_VARMISS, 1);
@@ -7291,14 +7199,7 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
     nvmtl_bind_embedded_enc(_cb, NVMTL_SET_VERTEX, _ps->_function, self);
     return selected;
 }
-static int nvmtl_zprobe_on(void);
-- (void)setComputePipelineState:(id<MTLComputePipelineState>)ps { _ps = (NVMTLComputePipelineState *)ps; nvmtl_retain_resource(_cb, ps);
-    if (ps && nvmtl_zprobe_on())
-        nvlog("ZENC setPipeline %s  tew=%lu maxT=%lu staticTG=%lu",
-              _ps && _ps->_function ? _ps->_function->_fname.UTF8String : "?",
-              (unsigned long)[ps threadExecutionWidth], (unsigned long)[ps maxTotalThreadsPerThreadgroup],
-              (unsigned long)[ps staticThreadgroupMemoryLength]);
-}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)ps { _ps = (NVMTLComputePipelineState *)ps; nvmtl_retain_resource(_cb, ps); }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (nb && (off & 15) && nvmtl_misaligned_copy_on() && nb->_b.map && nb->_b.size > off) {
@@ -7336,7 +7237,6 @@ static int nvmtl_zprobe_on(void);
             if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
             [_cb->_scratch addObject:zb];
         }
-        if (nvmtl_zprobe_on()) nvlog("ZENC setBuffer  idx %-3lu len 0        off 0  (nil -> zero-filled)", (unsigned long)i);
         return;
     }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -7344,19 +7244,6 @@ static int nvmtl_zprobe_on(void);
     if (i >= NVMTL_NBUFAT || _baObj[i] != (id)nb) [_cb->_resources addObject:nb];
     if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = off; _baN[i] = 2; }
     if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("compute setBuffer: bind FAILED");
-    if (nvmtl_zprobe_on()) {
-        static const char *ZH = "0123456789abcdef";
-        char hx[96]; size_t hn = 0;
-        size_t cap = nb->_b.size < 32 ? nb->_b.size : 32;
-        if (nb->_b.map) for (size_t k = 0; k < cap; k++) {
-            uint8_t byte = ((const uint8_t *)nb->_b.map)[k];
-            hx[hn++] = ZH[byte >> 4]; hx[hn++] = ZH[byte & 15];
-        }
-        hx[hn] = 0;
-        nvlog("ZENC setBuffer  idx %-3lu len %-8lu off %lu  %s%s", (unsigned long)i,
-              (unsigned long)[(id<MTLBuffer>)b length], (unsigned long)off,
-              nb->_b.map ? "bytes " : "NO HOST MAP (private - bytes unreadable from here)", hx);
-    }
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
     [self setBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
@@ -7368,13 +7255,12 @@ static int nvmtl_zprobe_on(void);
     if (i == 23 && len <= sizeof _nvcKP && bytes) { memcpy(_nvcKP, bytes, len); _nvcKPLen = (uint32_t)len; }
     else if (i == 29 && len == sizeof _nvcCP && bytes) { memcpy(_nvcCP, bytes, len); _nvcCPLen = (uint32_t)len; }
     size_t roff = 0;
-    const BOOL dupable = _cb && bytes && len && len <= NVMTL_G79_DUPMAX && i < NVMTL_G79_DUPIDX && nvmtl_g79_on(NVMTL_G79_DUP);
+    const BOOL dupable = _cb && bytes && len && len <= NVMTL_G79_DUPMAX && i < NVMTL_G79_DUPIDX;
     if (dupable && _cb->_g79BRing[i] && _cb->_g79BLen[i] == len && !memcmp(_cb->_g79B[i], bytes, len)) {
         if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &_cb->_g79BRing[i]->_b, _cb->_g79BOff[i])) nvlog("compute setBytes: bind FAILED");
         // The binding table follows the binding: kernels run from compiled machine code read their buffer
         // addresses from it, and a stale entry hands the GPU an address that belongs to nothing.
         _baObj[i] = _cb->_g79BRing[i]; _baOff[i] = _baBase[i] = _cb->_g79BOff[i]; _baLen[i] = len; _baN[i] = 4;
-        nvmtl_g79_count(G79C_BYTESDUP);
         return;
     }
     NVMTLBuffer *nb = nvmtl_bytes_ring(_cb, len, &roff);
@@ -7391,74 +7277,22 @@ static int nvmtl_zprobe_on(void);
     }
     if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = _baBase[i] = roff; _baLen[i] = len; _baN[i] = 4; }   // buffer, offset, inline length, base
     if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, roff)) nvlog("compute setBytes: bind FAILED");
-    if (nvmtl_zprobe_on()) {
-        const uint32_t *zw = (const uint32_t *)bytes; char zb[220]; int zo = 0;
-        for (NSUInteger k = 0; (k + 1) * 4 <= len && k < 13 && zo < 190; k++)
-            zo += snprintf(zb + zo, sizeof zb - (size_t)zo, "%08x ", zw[k]);
-        zb[zo] = 0;
-        nvlog("ZENC setBytes   idx %-3lu len %-4lu map %s words: %s", (unsigned long)i,
-              (unsigned long)len, nb->_b.map ? "yes" : "NO", zb);
-    }
     if (ring) return;
     if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
     [_cb->_scratch addObject:nb];
 }
 
-#define NVMTL_ZPROBE_MAX 64
-#define NVMTL_ZDISP_MAX 400
-static NSMutableArray *g_zprobe;
-static int nvmtl_zprobe_on(void) {
-    static int on = -1;
-    if (on < 0) on = NVMTL_RELEASE ? 0 : ([[NSProcessInfo processInfo] environment][@"NVMTL_ZPROBE"] ? 1 : 0);
-    return on;
-}
-static void nvmtl_zprobe_dispatch(const char *kernel, const uint32_t *t, const uint32_t *l) {
-    if (!nvmtl_zprobe_on()) return;
-    static unsigned seq = 0;
-    if (seq >= NVMTL_ZDISP_MAX) return;
-    seq++;
-    nvlog("ZDISP #%u %s threads %ux%ux%u local %ux%ux%u", seq, kernel ? kernel : "(no pipeline set)",
-          t[0], t[1], t[2], l[0], l[1], l[2]);
-}
-static void nvmtl_zprobe_record(NVMTLTexture *t, const char *kernel, unsigned idx, unsigned stex) {
-    if (!nvmtl_zprobe_on() || !t) return;
-    @synchronized ([NVMTLTexture class]) {
-        if (!g_zprobe) g_zprobe = [NSMutableArray new];
-        if (g_zprobe.count >= NVMTL_ZPROBE_MAX) return;
-        [g_zprobe addObject:@[t, @(kernel ?: "(no pipeline set)"), @(idx), @(stex)]];
-    }
-}
-static void nvmtl_zprobe_drain(void) {
-    if (!nvmtl_zprobe_on()) return;
-    NSArray *snap = nil;
-    @synchronized ([NVMTLTexture class]) { snap = g_zprobe; g_zprobe = nil; }
-    for (NSArray *e in snap) {
-        NVMTLTexture *t = e[0];
-        const char *kn = [e[1] UTF8String];
-        unsigned idx = [e[2] unsignedIntValue], stex = [e[3] unsignedIntValue];
-        nvk_image *im = [t nvi];
-        if (!im || !im->w || !im->h || !im->bpp) { nvlog("ZPROBE %s tex(%u) stex=%u: %p has no image - SKIPPED (a fact about the probe, not about the pixels)", kn, idx, stex, (__bridge void *)t); continue; }
-        uint32_t rw = im->w > 256 ? 256 : im->w, rh = im->h > 256 ? 256 : im->h;
-        size_t row = (size_t)rw * im->bpp;
-        NSMutableData *md = [NSMutableData dataWithLength:row * rh];
-        if (!md) continue;
-        [t getBytes:md.mutableBytes bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0];
-        unsigned nz = 0, nn = 0;
-        nvmtl_nonzero(md.mutableBytes, row, row, rh, &nz, &nn);
-        nvlog("ZPROBE %s tex(%u) stex=%u: %p %ux%u x%u slice(s) bpp %u storage %u -> NONZERO %u/%u bytes in %ux%u of slice 0",
-              kn, idx, stex, (__bridge void *)t, im->w, im->h, im->layers, im->bpp, im->storage, nz, nn, rw, rh);
-    }
-}
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture *nt = (NVMTLTexture *)t;
+#ifdef NVMTL_ENABLE_NVIDIA
     if (nvmtl_sass_tables_wanted()) {
         if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
         if (nt) _sassTextures[@(i)] = nt; else [_sassTextures removeObjectForKey:@(i)];
     }
+#endif
     p10_bind(&_p10, 0, i, nil);
     if (!nt) { nvlog("compute setTexture: nil at %lu", (unsigned long)i); return; }
     if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
-    nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_in_for_cb(_cb, nt); if (!(nt->_usage & MTLTextureUsageShaderWrite)) nvmtl_ws_sampled(nt);
     // Storage-image capability is also needed for read-only imageLoad. Private IOSurface images are made storage
@@ -7486,26 +7320,15 @@ static int nvmtl_conc_no_barrier(void)
     int kind;
     if (indirect) kind = 0;
     else if (!_e78NDisp) {
-        kind = _cb->_g79C2C && nvmtl_g79_on(NVMTL_G79_ENC) ? 1 : 0;
-        nvmtl_g79_count(kind ? G79C_ENCNARROW : G79C_ENCFULL);
+        kind = _cb->_g79C2C ? 1 : 0;
     }
-    // A concurrent compute encoder's later dispatches used to get NO barrier at all unless the app had called
-    // memoryBarrierWithScope: (the H7 row: kind 2 = none). That reads Metal's concurrent dispatch type as a
-    // promise that the dispatches are independent, and Cyberpunk's are not: a later dispatch read a buffer an
-    // earlier one in the same encoder was still writing, so it consumed garbage - wrong lighting, and pointers
-    // loaded out of that garbage faulted the channel at addresses no buffer covers (FAULT_PTE / FAULT_PDE).
-    // Measured 2026-11-03 on the benchmark, every other setting held: H7 on faulted in every run that reached
-    // the light pass; NVMTL_ENC78_OFF=h7 completed at 39.28 fps against 41.08 with it on, so the narrow
-    // compute->compute barrier it costs is within noise. Concurrent dispatches now take that same narrow
-    // barrier serial ones do (P1); NVMTL_ENC78_OFF still turns the rows off for an A/B.
-    // nm271: NVMTL_CONC_NO_BARRIER=1 restores the H7 row (Metal's documented concurrent semantics: no barrier unless
-    // the app asks with memoryBarrierWithScope:), for an A/B of the cost on Xe2.
-    else if (_e78Concurrent && nvmtl_conc_no_barrier() && nvmtl_enc78_on(NVMTL_E78_H7)) {
+    // A concurrent compute encoder's later dispatches default to the same narrow compute->compute barrier serial
+    // ones take; NVMTL_CONC_NO_BARRIER=1 restores Metal's documented concurrent semantics (no barrier unless the
+    // app asks with memoryBarrierWithScope:), for an A/B of the cost on Xe2.
+    else if (_e78Concurrent && nvmtl_conc_no_barrier()) {
         kind = _g79Bar ? 1 : 2;
-        if (_g79Bar) nvmtl_g79_count(G79C_BARFOLD);
     }
-    else if (nvmtl_enc78_on(NVMTL_E78_P1)) kind = 1;
-    else kind = 0;
+    else kind = 1;
     // compute2 NVMTL_CS_HAZARD: a serial pass's compute->compute barrier only on a buffer conflict (eligible kernels);
     // the encoder's first dispatch, an explicit memory barrier and a concurrent pass keep their own rules
     if (nvmtl_vk_cs_hazard_on() && !_e78Concurrent) {
@@ -7549,23 +7372,27 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     while (out[0] * out[1] * out[2] > 128 && out[0] > 32 && out[0] % 2 == 0) out[0] /= 2;
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
+#ifdef NVMTL_ENABLE_NVIDIA
     if (_ps && _ps->_sassKernel) _cb->_c.hz_unknown = 1;   // compute2: not tracked by NVMTL_CS_HAZARD
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
     }
+#endif
     if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) { _cb->_c.hz_unknown = 1; return; }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
     uint32_t t[3] = { (uint32_t)(grid.width * tg.width), (uint32_t)(grid.height * tg.height), (uint32_t)(grid.depth * tg.depth) };
     if (nvmtl_vk_tg_reject(l, t, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
-    nvmtl_zprobe_dispatch(_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, t, l);
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_);
         nvtrace("DISPATCH %s | threads %ux%ux%u tg %ux%ux%u", (_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL) ?: "-", t[0], t[1], t[2], l[0], l[1], l[2]);
         nvtrace("  BUFS%s", bufs_); }
     [self nvmtlE78Barrier:NO pipe:&selected->_p];
-    if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) {
+#ifdef NVMTL_ENABLE_NVIDIA
+    if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0)
+#endif
+    {
         uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
         nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
         if (p10_active() && t[0] && t[1] && t[2]) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
@@ -7573,22 +7400,26 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
+#ifdef NVMTL_ENABLE_NVIDIA
     if (_ps && _ps->_sassKernel) _cb->_c.hz_unknown = 1;   // compute2: not tracked by NVMTL_CS_HAZARD
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
     }
+#endif
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
     uint32_t t[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
     if (nvmtl_vk_tg_reject(l, t, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
-    nvmtl_zprobe_dispatch(_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, t, l);
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_);
         nvtrace("DISPATCH %s | threads %ux%ux%u tg %ux%ux%u", (_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL) ?: "-", t[0], t[1], t[2], l[0], l[1], l[2]);
         nvtrace("  BUFS%s", bufs_); }
     [self nvmtlE78Barrier:NO pipe:&selected->_p];
-    if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) {
+#ifdef NVMTL_ENABLE_NVIDIA
+    if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0)
+#endif
+    {
         uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
         nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
         if (p10_active() && t[0] && t[1] && t[2]) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
@@ -7611,7 +7442,6 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
     if (!_tgLen) _tgLen = [NSMutableDictionary new];
-    if (nvmtl_zprobe_on()) nvlog("ZENC tgMemory   idx %-3lu length %lu", (unsigned long)i, (unsigned long)len);
     NSUInteger was = [_tgLen[@(i).stringValue] unsignedIntegerValue];
     if (len) _tgLen[@(i).stringValue] = @(len);
     else     [_tgLen removeObjectForKey:@(i).stringValue];
@@ -7654,8 +7484,10 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
         if (c->_cps) [self setComputePipelineState:c->_cps];
         for (NSArray *e in c->_kbufs) [self setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:[e[2] unsignedLongValue]];
         if (!_ps) { static int said; if (said++ < 8) nvlog("compute executeCommandsInBuffer: slot %lu with no pipeline set", (unsigned long)i); continue; }
+#ifdef NVMTL_ENABLE_NVIDIA
         if (_ps->_sassOnly) { static int said; if (said++ < 8) nvlog("compute executeCommandsInBuffer: %s has no Vulkan pipeline - slot %lu NOT run",
                                                                      _ps->_function ? _ps->_function->_fname.UTF8String : "-", (unsigned long)i); continue; }
+#endif
         NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
         if (!selected) { nvlog("compute executeCommandsInBuffer: no valid compute sampler pipeline"); continue; }
         uint32_t tg[3] = { 0, 0, 0 };
@@ -7695,10 +7527,12 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss atIndex:(NSUInteger)i {
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
+#ifdef NVMTL_ENABLE_NVIDIA
     if (nvmtl_sass_tables_wanted()) {
         if (!_sassSamplers) _sassSamplers = [NSMutableDictionary new];
         if (ns) _sassSamplers[@(i)] = ns; else [_sassSamplers removeObjectForKey:@(i)];
     }
+#endif
     // the dictionary (the variant key) changes only for a pixel-coordinate sampler or one replacing it: the rest skip the
     // NSString key per bind (as the render encoder's _pixMask)
     const uint64_t pbit = i < 64 ? 1ull << i : 0;
@@ -7731,12 +7565,14 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
     nvmtl_retain_resource(_cb, nb);
+#ifdef NVMTL_ENABLE_NVIDIA
     // a pipeline with only compiled machine code has no Vulkan pipeline to run an indirect dispatch on
     if (_ps && _ps->_sassOnly) {
         [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
             userInfo:@{ NSLocalizedDescriptionKey: @"Indirect dispatch is not available for this kernel" }]];
         return;
     }
+#endif
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("indirect dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
@@ -7780,21 +7616,16 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i=0;i<n;i++) [self useResource:r[i] usage:u]; }
 - (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
-    if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { _g79Bar = YES; }
 - (void)updateFence:(id<MTLFence>)f {}
 - (void)waitForFence:(id<MTLFence>)f { nvmtl_vk_cmd_barrier(&_cb->_c); }
-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n {
-    if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n { _g79Bar = YES; }
 - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)sp {}
 - (void)endEncoding {
-    if (nvmtl_g79_on(NVMTL_G79_ENC)) {
-        if (_e78NDisp) { _cb->_g79C2C = YES; if (_e78Loose || _g79Bar) _cb->_g79Owed = YES; }
-        _e78Loose = NO; _g79Bar = NO;
-    } else if (_e78Loose || _g79Bar) { nvmtl_vk_cmd_barrier(&_cb->_c); _e78Loose = NO; _g79Bar = NO; nvmtl_enc78_count(E78C_ENDFULL, 1); }
-    nvmtl_g79_census();
+    if (_e78NDisp) { _cb->_g79C2C = YES; if (_e78Loose || _g79Bar) _cb->_g79Owed = YES; }
+    _e78Loose = NO; _g79Bar = NO;
     [_cb->_stTwins removeAllObjects];   // the next encoder copies each twin in again
     _cb->_nEnd++; nvmtl_enc78_census();
     // The command buffer holds every resource until the GPU is done; the encoder's own binding tables are dead after

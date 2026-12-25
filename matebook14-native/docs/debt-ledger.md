@@ -4,29 +4,20 @@
 
 ## Patch Queue
 
-跟踪基线 146 份，去重后 145 份。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
+跟踪基线 108 份（已删除被 `-all` 取代的重复 FFmpeg B 帧补丁；Wave 2 裁剪上游非主线外围资产时移除了 `compute/*` 35 份与 `zink-gl/src` 1 份补丁）。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
 
 | 目录 | 数量 | 消费入口或用途 |
 | --- | ---: | --- |
 | [Mesa 主队列](../../intelxe-mtl/mesa/patches) | 72 | [按基线选取并区分普通 diff 与邮件补丁](../../intelxe-mtl/mesa/README.md) |
 | [Xe2 编码](../../intelxe-mtl/mesa/xe2-venc) | 18 | 同上，按指定顺序 git am |
-| [compute-runtime](../../intelxe-mtl/compute/patches/compute-runtime) | 14 | [NEO](../../intelxe-mtl/compute/build-neo.sh) |
-| [gmmlib](../../intelxe-mtl/compute/patches/gmmlib) | 1 | 同上 |
-| [level-zero](../../intelxe-mtl/compute/patches/level-zero) | 1 | 同上 |
-| [igc](../../intelxe-mtl/compute/patches/igc) | 5 | [IGC](../../intelxe-mtl/compute/build-igc.sh) |
-| [opencl-clang](../../intelxe-mtl/compute/patches/opencl-clang) | 1 | 同上 |
-| [intel-llvm](../../intelxe-mtl/compute/patches/intel-llvm) | 9 | [SYCL](../../intelxe-mtl/compute/build-sycl.sh) |
-| [onednn](../../intelxe-mtl/compute/patches/onednn) | 2 | 同上 |
-| [umf](../../intelxe-mtl/compute/patches/umf) | 2 | 同上 |
-| [FFmpeg](../../intelxe-mtl/videotoolbox/ffmpeg) | 11 | [显式应用 10 份](../../intelxe-mtl/videotoolbox/ffmpeg/apply-patches.sh)，另存已被全量版本覆盖的 B 帧补丁 |
+| [FFmpeg](../../intelxe-mtl/videotoolbox/ffmpeg) | 10 | [显式应用 10 份](../../intelxe-mtl/videotoolbox/ffmpeg/apply-patches.sh) |
 | [CTS](../../intelxe-mtl/tools/cts) | 1 | [重建 deqp-vk](../../intelxe-mtl/tools/cts/README.md) |
-| [Zink](../../intelxe-mtl/zink-gl/src) | 1 | [GLFW 3.4](../../intelxe-mtl/zink-gl/README.md) |
 | [电池](../drivers/integrations/battery) | 1 | [电池构建](../drivers/integrations/battery/build_battery.py) |
 | [睡眠实验](../drivers/integrations/sleep-lab) | 1 | [S0ix 构建](../drivers/integrations/sleep-lab/build_s0ix.py) |
 | [输入](../drivers/integrations/input) | 3 | GPIO、I2C、HID，未发现按文件名调用的仓内脚本 |
 | [无线](../drivers/integrations/wireless) | 2 | [无线说明](../drivers/integrations/wireless/README.md)，含 `laobamac-upstream.patch` 与 `api83.patch`（均有 `Upstream-Status:`） |
 
-现存补丁均未检出行首 `Upstream-Status:`，统一记 Unknown。新增或复核时记 Pending（待送审）、Submitted（附链接）、Backport（附上游提交）、Inappropriate（注明本地约束）或 Superseded（注明替代项）。升级基线后验证消费者、应用顺序及回归结果再删除，保留上游原文和归属。
+除上述无线双补丁外，其余历史补丁尚未检出行首 `Upstream-Status:`，统一记 Unknown。新增或复核时记 Pending（待送审）、Submitted（附链接）、Backport（附上游提交）、Inappropriate（注明本地约束）或 Superseded（注明替代项）。升级基线后验证消费者、应用顺序及回归结果再删除，保留上游原文和归属。
 
 ## LLVM IR 双份边界
 
@@ -61,11 +52,7 @@
 
 ## inv 历史审计
 
-[70 个文件](../../intelxe-mtl/user/tests/inv)全部保留。根仓路径历史仅见 2e57ee6 合入 subtree，split bc5d377 侧见 3001ccd 初始导入和 cd0ff72 更新视频测试。没有逐轮废弃记录。
-
-本台账加入前，全仓非忽略文本按完整文件名排除自身后，仅路线图点名 [videotest](../../intelxe-mtl/user/tests/inv/videotest.sh)。其余 69 项不能据此推定不可达。[用户说明](../../intelxe-mtl/user/README.md)按程序名和通配符引用 present、采样、OpenCL、GL 及全部 19 个 final 脚本（无后缀、7–22、21b、23v）。后期脚本切换 Mesa、驱动与视频负载，不能证明新版覆盖旧版。
-
-仅列供机主决定的归档候选，未发现仓内按脚本名调用。截屏实验 [exp](../../intelxe-mtl/user/tests/inv/exp.sh)、[exp2](../../intelxe-mtl/user/tests/inv/exp2.sh) 依赖旧机器路径。[lat](../../intelxe-mtl/user/tests/inv/lat.sh)、[lat9](../../intelxe-mtl/user/tests/inv/lat9.sh)、[lat10](../../intelxe-mtl/user/tests/inv/lat10.sh)、[lat11](../../intelxe-mtl/user/tests/inv/lat11.sh) 对照不同 fix 构建。外部调用、动态拼名与历史复现实验无法排除。未执行这些脚本。
+`intelxe-mtl/user/tests/inv/` 原含 70 个一次性 B580 历史排查脚本（根仓路径历史仅见 2e57ee6 合入 subtree，split bc5d377 侧见 3001ccd 初始导入和 cd0ff72 更新视频测试）。经机主确认转自主演进（1A）后，已在 Wave 2 随上游非主线外围资产整体移除，历史文件仍保留在 Git 提交记录中；[用户说明](../../intelxe-mtl/user/README.md) 已同步移除对应条目。
 
 ## 核心生产文件拆分蓝图与表征前置条件
 

@@ -9,12 +9,14 @@ on:
       - "intelxe-mtl/nullmoth/kexts/**"
       - "matebook14-native/drivers/**"
       - ".github/workflows/codeql.yml"
+      - ".github/actions/setup-sdks/action.yml"
   pull_request:
     paths:
       - "intelxe-mtl/kernel/**"
       - "intelxe-mtl/nullmoth/kexts/**"
       - "matebook14-native/drivers/**"
       - ".github/workflows/codeql.yml"
+      - ".github/actions/setup-sdks/action.yml"
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
@@ -28,11 +30,6 @@ permissions:
   contents: read
   security-events: write
 
-env:
-  MACKERNELSDK_SHA: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
-  LILU_VERSION: "1.7.2"
-  VIRTUALSMC_VERSION: "1.3.8"
-
 jobs:
   analyze-kernel:
     name: CodeQL C/C++ Kernel Analysis
@@ -42,61 +39,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Select latest Xcode 26 SDK if available
-        run: |
-          set -euo pipefail
-          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$XCODE26" ]; then
-            sudo xcode-select -s "$XCODE26/Contents/Developer"
-          fi
-          xcodebuild -version
-
-      - name: Cache kernel SDKs
-        id: codeql-sdks-cache
-        uses: actions/cache@v6
+      - name: Setup Xcode 26, kernel SDKs & Intel Xe firmware
+        uses: ./.github/actions/setup-sdks
         with:
-          path: |
-            intelxe-mtl/external/MacKernelSDK
-            .devtools/ci-sdks/lilu
-            .devtools/ci-sdks/vsmc
-          key: kext-sdks-mksdk-${{ env.MACKERNELSDK_SHA }}-lilu-${{ env.LILU_VERSION }}-vsmc-${{ env.VIRTUALSMC_VERSION }}
-
-      - name: Fetch kernel SDKs if missing
-        if: steps.codeql-sdks-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p intelxe-mtl/external .devtools/ci-sdks
-
-          rm -rf intelxe-mtl/external/MacKernelSDK
-          mkdir -p intelxe-mtl/external/MacKernelSDK
-          git -C intelxe-mtl/external/MacKernelSDK init -q
-          git -C intelxe-mtl/external/MacKernelSDK remote add origin https://github.com/acidanthera/MacKernelSDK.git
-          git -C intelxe-mtl/external/MacKernelSDK fetch --depth 1 origin "${MACKERNELSDK_SHA}"
-          git -C intelxe-mtl/external/MacKernelSDK checkout -q FETCH_HEAD
-
-          rm -rf .devtools/ci-sdks/lilu
-          mkdir -p .devtools/ci-sdks/lilu
-          curl -fsSL -o /tmp/lilu-debug.zip \
-            "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
-          unzip -q /tmp/lilu-debug.zip -d .devtools/ci-sdks/lilu
-          rm -f /tmp/lilu-debug.zip
-
-          rm -rf .devtools/ci-sdks/vsmc
-          git clone --depth 1 --branch "${VIRTUALSMC_VERSION}" \
-            https://github.com/acidanthera/VirtualSMC.git \
-            .devtools/ci-sdks/vsmc
-
-      - name: Cache Intel Xe firmware blobs
-        uses: actions/cache@v6
-        with:
-          path: |
-            intelxe-mtl/firmware/*.bin
-          key: intelxe-fw-${{ hashFiles('intelxe-mtl/firmware/fetch.sh', 'intelxe-mtl/firmware/probe-guc.sha256') }}
-
-      - name: Fetch pinned Intel Xe firmware blobs
-        run: |
-          set -euo pipefail
-          sh intelxe-mtl/firmware/fetch.sh
+          kernel-sdks: "true"
+          firmware: "true"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4

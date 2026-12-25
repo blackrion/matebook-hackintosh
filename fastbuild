@@ -14,6 +14,52 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "matebook14-native/tool
 from output_guard import guard_output
 
 
+_SHIM_COMMON_HELPERS = r'''
+cache_dir="${FASTBUILD_SHIM_CACHE_DIR:-${LLVM_CACHE_CAS_PATH}/.shim-cache}"
+mkdir -p "$cache_dir" 2>/dev/null || true
+
+sanitize() {
+  local s="$1"
+  s="${s//[^A-Za-z0-9._-]/_}"
+  if [ "${#s}" -gt 120 ]; then
+    s="${s:0:80}_$(printf '%s' "$1" | cksum | awk '{print $1}')"
+  fi
+  printf '%s' "$s"
+}
+
+atomic_cache_write() {
+  local dst="$1" val="$2"
+  local tmp="${dst}.$$.$RANDOM"
+  printf '%s\n' "$val" > "$tmp" 2>/dev/null && mv -f "$tmp" "$dst" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+}
+
+resolve_clang_cache() {
+  local dev_key="$1"
+  local ccache_file="$cache_dir/clang_cache_${dev_key}"
+  clang_cache_bin=""
+  if [ -r "$ccache_file" ]; then
+    IFS= read -r clang_cache_bin < "$ccache_file" || clang_cache_bin=""
+    if [ "$clang_cache_bin" != "NONE" ] && [ ! -x "$clang_cache_bin" ]; then
+      clang_cache_bin=""
+    fi
+  fi
+  if [ -z "$clang_cache_bin" ]; then
+    clang_cache_bin=$(/usr/bin/xcrun --find clang-cache 2>/dev/null || true)
+    [ -n "$clang_cache_bin" ] && [ -x "$clang_cache_bin" ] || clang_cache_bin="NONE"
+    atomic_cache_write "$ccache_file" "$clang_cache_bin"
+  fi
+}
+
+exec_cached_compiler() {
+  local compiler="$1"
+  shift
+  if [ "${CACHE_TRACE:-0}" = "1" ]; then
+    set -- -Rcompile-job-cache "$@"
+  fi
+  exec "$clang_cache_bin" "$compiler" "$@"
+}
+'''
+
 _XCRUN_SHIM = r'''#!/bin/bash
 set -euo pipefail
 orig_args=("$@")
@@ -107,19 +153,7 @@ done
 if [ "$has_compile" != 1 ]; then
   exec /usr/bin/xcrun "${orig_args[@]}"
 fi
-
-cache_dir="${FASTBUILD_SHIM_CACHE_DIR:-${LLVM_CACHE_CAS_PATH}/.shim-cache}"
-mkdir -p "$cache_dir" 2>/dev/null || true
-
-sanitize() {
-  local s="$1"
-  s="${s//[^A-Za-z0-9._-]/_}"
-  if [ "${#s}" -gt 120 ]; then
-    s="${s:0:80}_$(printf '%s' "$1" | cksum | awk '{print $1}')"
-  fi
-  printf '%s' "$s"
-}
-
+''' + _SHIM_COMMON_HELPERS + r'''
 dev_key="$(sanitize "${DEVELOPER_DIR:-default}")"
 cc_key="$(sanitize "${DEVELOPER_DIR:-default}__${sdk_arg:-default}__${tc_arg:-default}__${tool}")"
 
@@ -132,8 +166,7 @@ fi
 if [ -z "$compiler" ]; then
   compiler=$(/usr/bin/xcrun ${find_args[@]+"${find_args[@]}"} --find "$tool" 2>/dev/null || true)
   if [ -n "$compiler" ] && [ -x "$compiler" ]; then
-    tmp="$cc_cache_file.$$.$RANDOM"
-    printf '%s\n' "$compiler" > "$tmp" 2>/dev/null && mv -f "$tmp" "$cc_cache_file" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+    atomic_cache_write "$cc_cache_file" "$compiler"
   else
     exec /usr/bin/xcrun "${orig_args[@]}"
   fi
@@ -153,37 +186,18 @@ if [ -n "$sdk_arg" ] && [ "$has_isysroot" != 1 ] && [ -z "${SDKROOT:-}" ]; then
     if [ -z "$resolved_sdk" ]; then
       resolved_sdk=$(/usr/bin/xcrun --sdk "$sdk_arg" --show-sdk-path 2>/dev/null || true)
       if [ -n "$resolved_sdk" ] && [ -d "$resolved_sdk" ]; then
-        tmp="$sdk_cache_file.$$.$RANDOM"
-        printf '%s\n' "$resolved_sdk" > "$tmp" 2>/dev/null && mv -f "$tmp" "$sdk_cache_file" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+        atomic_cache_write "$sdk_cache_file" "$resolved_sdk"
       fi
     fi
     [ -n "$resolved_sdk" ] && export SDKROOT="$resolved_sdk"
   fi
 fi
 
-ccache_file="$cache_dir/clang_cache_${dev_key}"
-clang_cache_bin=""
-if [ -r "$ccache_file" ]; then
-  IFS= read -r clang_cache_bin < "$ccache_file" || clang_cache_bin=""
-  if [ "$clang_cache_bin" != "NONE" ] && [ ! -x "$clang_cache_bin" ]; then
-    clang_cache_bin=""
-  fi
-fi
-if [ -z "$clang_cache_bin" ]; then
-  clang_cache_bin=$(/usr/bin/xcrun --find clang-cache 2>/dev/null || true)
-  [ -n "$clang_cache_bin" ] && [ -x "$clang_cache_bin" ] || clang_cache_bin="NONE"
-  tmp="$ccache_file.$$.$RANDOM"
-  printf '%s\n' "$clang_cache_bin" > "$tmp" 2>/dev/null && mv -f "$tmp" "$ccache_file" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
-fi
-
+resolve_clang_cache "$dev_key"
 if [ "$clang_cache_bin" = "NONE" ]; then
   exec "$compiler" "$@"
 fi
-
-if [ "${CACHE_TRACE:-0}" = "1" ]; then
-  set -- -Rcompile-job-cache "$@"
-fi
-exec "$clang_cache_bin" "$compiler" "$@"
+exec_cached_compiler "$compiler" "$@"
 '''
 
 _COMPILER_SHIM = r'''#!/bin/bash
@@ -233,35 +247,9 @@ done
 if [ "$has_compile" != 1 ]; then
   exec "$real_cc" "$@"
 fi
-
-cache_dir="${FASTBUILD_SHIM_CACHE_DIR:-${LLVM_CACHE_CAS_PATH}/.shim-cache}"
-mkdir -p "$cache_dir" 2>/dev/null || true
-
-sanitize() {
-  local s="$1"
-  s="${s//[^A-Za-z0-9._-]/_}"
-  if [ "${#s}" -gt 120 ]; then
-    s="${s:0:80}_$(printf '%s' "$1" | cksum | awk '{print $1}')"
-  fi
-  printf '%s' "$s"
-}
-
+''' + _SHIM_COMMON_HELPERS + r'''
 dev_key="$(sanitize "${DEVELOPER_DIR:-default}")"
-ccache_file="$cache_dir/clang_cache_${dev_key}"
-clang_cache_bin=""
-if [ -r "$ccache_file" ]; then
-  IFS= read -r clang_cache_bin < "$ccache_file" || clang_cache_bin=""
-  if [ "$clang_cache_bin" != "NONE" ] && [ ! -x "$clang_cache_bin" ]; then
-    clang_cache_bin=""
-  fi
-fi
-if [ -z "$clang_cache_bin" ]; then
-  clang_cache_bin=$(/usr/bin/xcrun --find clang-cache 2>/dev/null || true)
-  [ -n "$clang_cache_bin" ] && [ -x "$clang_cache_bin" ] || clang_cache_bin="NONE"
-  tmp="$ccache_file.$$.$RANDOM"
-  printf '%s\n' "$clang_cache_bin" > "$tmp" 2>/dev/null && mv -f "$tmp" "$ccache_file" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
-fi
-
+resolve_clang_cache "$dev_key"
 if [ "$clang_cache_bin" = "NONE" ]; then
   exec "$real_cc" "$@"
 fi
@@ -279,8 +267,7 @@ case "$real_cc" in
     if [ -z "$resolved" ]; then
       resolved=$(/usr/bin/xcrun --find "$tool" 2>/dev/null || true)
       if [ -n "$resolved" ] && [ -x "$resolved" ]; then
-        tmp="$cc_cache_file.$$.$RANDOM"
-        printf '%s\n' "$resolved" > "$tmp" 2>/dev/null && mv -f "$tmp" "$cc_cache_file" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+        atomic_cache_write "$cc_cache_file" "$resolved"
       fi
     fi
     if [ -n "$resolved" ] && [ -x "$resolved" ]; then
@@ -291,10 +278,7 @@ case "$real_cc" in
     ;;
 esac
 
-if [ "${CACHE_TRACE:-0}" = "1" ]; then
-  set -- -Rcompile-job-cache "$@"
-fi
-exec "$clang_cache_bin" "$compiler" "$@"
+exec_cached_compiler "$compiler" "$@"
 '''
 
 
@@ -388,6 +372,7 @@ def _resolve_command_and_output(
 
     cmd: list[str] = []
     found: list[Path] = []
+    emitted_build_py_out = False
     idx = 0
     while idx < len(raw_cmd):
         tok = raw_cmd[idx]
@@ -397,10 +382,12 @@ def _resolve_command_and_output(
                 raise SystemExit(2)
             resolved_out = _guard_writable_dir(Path(raw_cmd[idx + 1]), root, "output")
             found.append(resolved_out)
-            if invokes_build_py:
-                cmd += ["--output", str(resolved_out)]
-            elif not invokes_build_sh and cmd:
-                cmd += [tok, str(resolved_out)]
+            if cmd:
+                if invokes_build_py:
+                    cmd += ["--output", str(resolved_out)]
+                    emitted_build_py_out = True
+                elif not invokes_build_sh:
+                    cmd += [tok, str(resolved_out)]
             idx += 2
             continue
         if tok.startswith("--output="):
@@ -410,8 +397,12 @@ def _resolve_command_and_output(
                 raise SystemExit(2)
             resolved_out = _guard_writable_dir(Path(val), root, "output")
             found.append(resolved_out)
-            if not invokes_build_sh and cmd:
-                cmd.append(f"--output={resolved_out}")
+            if cmd:
+                if invokes_build_py:
+                    cmd += ["--output", str(resolved_out)]
+                    emitted_build_py_out = True
+                elif not invokes_build_sh:
+                    cmd.append(f"--output={resolved_out}")
             idx += 1
             continue
         if tok == "--out" or tok.startswith("--out="):
@@ -424,25 +415,34 @@ def _resolve_command_and_output(
         sys.stderr.write("fastbuild: ambiguous multiple --output/-o arguments refused\n")
         raise SystemExit(2)
 
+    if not cmd:
+        target_out = found[0] if found else _guard_writable_dir(default_fast_out, root, "output")
+        cmd = [
+            sys.executable,
+            str(build_py),
+            "--only",
+            "IntelXeFB",
+            "--output",
+            str(target_out),
+        ]
+        return cmd, target_out, False, bool(found or env_fast_out), True
+
     if found:
+        if invokes_build_py and not emitted_build_py_out:
+            cmd = [*cmd, "--output", str(found[0])]
         return cmd, found[0], invokes_build_sh, True, invokes_build_py
 
     if invokes_build_py:
-        if env_fast_out:
-            _guard_writable_dir(default_fast_out, root, "FASTBUILD_OUT")
-            cmd = [*cmd, "--output", str(default_fast_out)]
-            return cmd, default_fast_out, False, True, True
-        target_out = _guard_writable_dir(build_py.parents[2] / "build", root, "output")
+        target_out = _guard_writable_dir(default_fast_out, root, "FASTBUILD_OUT" if env_fast_out else "output")
         cmd = [*cmd, "--output", str(target_out)]
-        return cmd, target_out, False, False, True
+        return cmd, target_out, False, bool(env_fast_out), True
 
     if invokes_build_sh:
         out_env = os.environ.get("OUT")
         if out_env:
             return cmd, _guard_writable_dir(Path(out_env), root, "OUT"), True, True, False
-        if env_fast_out:
-            return cmd, _guard_writable_dir(default_fast_out, root, "FASTBUILD_OUT"), True, True, False
-        return cmd, _guard_writable_dir(build_sh.parents[2] / "build/nullmoth", root, "output"), True, False, False
+        target_out = _guard_writable_dir(default_fast_out, root, "FASTBUILD_OUT" if env_fast_out else "output")
+        return cmd, target_out, True, bool(env_fast_out), False
 
     return cmd, _guard_writable_dir(default_fast_out, root, "output"), False, bool(env_fast_out), False
 

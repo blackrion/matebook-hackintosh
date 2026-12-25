@@ -769,7 +769,7 @@ static void nvmtl_fold_reserve_locked(NVMTLSubmissionPart *part, nvmtl_scanout *
 }
 #ifdef NVMTL_TILE4_TEST
 #define nvmtl_surfout_fold() true
-#define nvmtl_surfimp_get(s,w) tileImport(s)
+#define nvmtl_surfimp_get(s,w) g_nvmtl_tile4_hooks.surf_import(s)
 #define nvmtl_vk_cmd_image_to_host_scan(...) 0
 #endif
 static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
@@ -1164,19 +1164,15 @@ static int nvmtl_skip_empty_on(void) {
 }
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
-    if (nvmtl_g79_on(NVMTL_G79_EV)) {
-        BOOL self_ = NO;
-        for (NSArray *p in _g79Promised) if (p[0] == event && [p[1] unsignedLongLongValue] >= value) { self_ = YES; break; }
-        BOOL held = !self_ && [event respondsToSelector:@selector(signaledValue)]
-            && ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)) >= value;
-        if (self_ || held) {
-            if (st_ring) _c.profile.flags |= ST_WAIT | ST_FOLDED;
-            if (_g79C2C && nvmtl_g79_on(NVMTL_G79_WFOLD)) { _g79Owed = YES; nvmtl_g79_count(G79C_WAITFOLD); }
-            else if (_c.cb) { nvmtl_vk_cmd_barrier(&_c); _g79Owed = NO; _g79C2C = NO; }
-            nvmtl_g79_count(self_ ? G79C_WAITSELF : G79C_WAITHELD);
-            return;
-        }
-        nvmtl_g79_count(G79C_WAITSPLIT);
+    BOOL self_ = NO;
+    for (NSArray *p in _g79Promised) if (p[0] == event && [p[1] unsignedLongLongValue] >= value) { self_ = YES; break; }
+    BOOL held = !self_ && [event respondsToSelector:@selector(signaledValue)]
+        && ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)) >= value;
+    if (self_ || held) {
+        if (st_ring) _c.profile.flags |= ST_WAIT | ST_FOLDED;
+        if (_g79C2C) { _g79Owed = YES; }
+        else if (_c.cb) { nvmtl_vk_cmd_barrier(&_c); _g79Owed = NO; _g79C2C = NO; }
+        return;
     }
     [self nvmtlSealPartWithSignal:nil value:0 restart:YES];
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
@@ -1184,15 +1180,10 @@ static int nvmtl_skip_empty_on(void) {
 }
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
-    if (nvmtl_g79_on(NVMTL_G79_EV)) {
-        if (st_ring) _c.profile.flags |= ST_SIGNAL;
-        if (!_g79Sig) _g79Sig = [NSMutableArray new];
-        if (!_g79Promised) _g79Promised = [NSMutableArray new];
-        [_g79Sig addObject:@[event, @(value)]]; [_g79Promised addObject:@[event, @(value)]];
-        nvmtl_g79_count(G79C_SIGRIDE);
-        return;
-    }
-    [self nvmtlSealPartWithSignal:event value:value restart:YES];
+    if (st_ring) _c.profile.flags |= ST_SIGNAL;
+    if (!_g79Sig) _g79Sig = [NSMutableArray new];
+    if (!_g79Promised) _g79Promised = [NSMutableArray new];
+    [_g79Sig addObject:@[event, @(value)]]; [_g79Promised addObject:@[event, @(value)]];
 }
 - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
     if (!handlers.count) return;
@@ -1394,10 +1385,10 @@ static unsigned nvmtl_gsub_cap(void) {
     if (cap < 0) { const char *e = getenv("NVMTL_GSUB_INFLIGHT"); int v = e ? atoi(e) : 16;
         cap = v < 1 ? 1 : v > 32 ? 32 : v;
         nvlog("commit: G-SUB submit-ahead %s, at most %d parts in flight (NVMTL_GSUB_INFLIGHT=%s)",
-              nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) ? "ON" : "off", cap, e ? e : "unset"); }
+              nvmtl_async_commit_on() ? "ON" : "off", cap, e ? e : "unset"); }
     return (unsigned)cap;
 }
-static BOOL nvmtl_gsub_ahead_on(void) { return nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) && nvmtl_gsub_cap(); }
+static BOOL nvmtl_gsub_ahead_on(void) { return nvmtl_async_commit_on() && nvmtl_gsub_cap(); }
 static NSMapTable *nvmtl_evfold_submitted;
 static _Atomic unsigned long long gEvFold, gEvFoldEmpty;
 static BOOL nvmtl_evfold_on(void) {

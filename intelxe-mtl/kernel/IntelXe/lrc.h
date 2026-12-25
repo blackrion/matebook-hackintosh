@@ -31,6 +31,7 @@
 #pragma once
 #include <stdint.h>
 
+#include "xe_regs.h"
 #include "xe_probe_lrc.inc"
 
 // DRM render/copy/video/enhance/compute -> GuC. Production Xe2 compute retains its XCS list.
@@ -40,27 +41,13 @@ static inline const uint8_t *xeLrcOffsets(uint32_t gfx, unsigned drm) {
 	return drm < 5 ? regOffsets(gfx, classes[drm]) : nullptr;
 }
 
-// MI commands (instructions/xe_mi_commands.h, xe_instr_defs.h)
+// MI command helpers (shared opcodes and CTX_* indices live in xe_regs.h)
 #define MI_INSTR(op) ((uint32_t)(op) << 23)
-#define MI_NOOP MI_INSTR(0x0)
-#define MI_ARB_ON_OFF MI_INSTR(0x8)
-#define   MI_ARB_ENABLE 1u
-#define MI_BATCH_BUFFER_END MI_INSTR(0xa)
-#define MI_STORE_DATA_IMM MI_INSTR(0x20)
-#define   MI_SDI_GGTT (1u << 22)
 #define   MI_SDI_NUM_DW(x) ((x) + 3 - 2)
 #define   MI_SDI_NUM_QW(x) ((2 * (x) + 3 - 2) | 1u << 21)   // bit 21: the store is a qword
-#define MI_LOAD_REGISTER_IMM MI_INSTR(0x22)
-#define   MI_LRI_LRM_CS_MMIO (1u << 19)
-#define   MI_LRI_FORCE_POSTED (1u << 12)
 #define   MI_LRI_NUM_REGS(x) (2 * (x) + 1 - 2)
 
-// Context image dword indices (regs/xe_lrc_layout.h)
-#define CTX_CONTEXT_CONTROL (0x02 + 1)
-#define CTX_RING_HEAD (0x04 + 1)
-#define CTX_RING_TAIL (0x06 + 1)
-#define CTX_RING_START (0x08 + 1)
-#define CTX_RING_CTL (0x0a + 1)
+// Additional context image dword indices (regs/xe_lrc_layout.h)
 #define CTX_TIMESTAMP (0x22 + 1)
 #define CTX_ASID (0x2e + 1)
 #define CTX_PDP0_UDW (0x30 + 1)

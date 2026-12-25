@@ -7,6 +7,8 @@ on:
     paths:
       - "intelxe-mtl/nullmoth/translator/**"
       - ".github/workflows/toolchain-artifacts.yml"
+      - ".github/actions/setup-sdks/action.yml"
+      - ".github/actions/setup-translator/action.yml"
   workflow_dispatch:
 
 concurrency:
@@ -17,8 +19,6 @@ permissions:
   contents: write
 
 env:
-  MACKERNELSDK_SHA: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
-  VULKAN_HEADERS_TAG: v1.4.372
   RELEASE_TAG: toolchain-cache
 
 jobs:
@@ -30,42 +30,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Rust stable toolchain (x86_64-apple-darwin)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Load pinned SDK versions
+        id: sdks
+        uses: ./.github/actions/setup-sdks
         with:
-          targets: x86_64-apple-darwin
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: intelxe-mtl/nullmoth/translator/wrapper
+          select-xcode: "false"
 
       - name: Build release libnvmtl_translate.dylib (x86_64)
-        run: |
-          set -euo pipefail
-          OUT=/tmp/toolchain-assets
-          rm -rf "$OUT"
-          mkdir -p "$OUT"
-          NM="$PWD/intelxe-mtl/nullmoth"
-          XL="$OUT/libnvmtl_translate.dylib"
-
-          (
-            cd "$NM/translator"
-            RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$NM/translator=/src" \
-            MACOSX_DEPLOYMENT_TARGET=15.0 \
-            cargo build --release --target x86_64-apple-darwin --manifest-path wrapper/Cargo.toml
-          )
-          cp "$NM/translator/wrapper/target/x86_64-apple-darwin/release/libnvmtl_translate.dylib" "$XL"
-          strip -S "$XL"
-          install_name_tool -id @rpath/libnvmtl_translate.dylib "$XL"
-          codesign -f -s - "$XL"
-
-          ftype=$(file "$XL")
-          echo "$ftype"
-          echo "$ftype" | grep -Fq "Mach-O 64-bit dynamically linked shared library x86_64"
-          codesign --verify --strict "$XL"
+        uses: ./.github/actions/setup-translator
+        with:
+          output: /tmp/toolchain-assets/libnvmtl_translate.dylib
+          use-cache: "false"
 
       - name: Package MacKernelSDK & Vulkan-Headers snapshots
+        env:
+          MACKERNELSDK_SHA: ${{ steps.sdks.outputs.mackernelsdk-sha }}
+          VULKAN_HEADERS_TAG: ${{ steps.sdks.outputs.vulkan-headers-tag }}
         run: |
           set -euo pipefail
           OUT=/tmp/toolchain-assets
@@ -87,6 +67,9 @@ jobs:
           COPYFILE_DISABLE=1 tar --exclude='.git' -czf "$OUT/sdk-bundle.tar.gz" -C "$STAGE" MacKernelSDK Vulkan-Headers
 
       - name: Generate manifest.json and SHA256SUMS.txt
+        env:
+          MACKERNELSDK_SHA: ${{ steps.sdks.outputs.mackernelsdk-sha }}
+          VULKAN_HEADERS_TAG: ${{ steps.sdks.outputs.vulkan-headers-tag }}
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
@@ -140,6 +123,8 @@ jobs:
       - name: Publish rolling toolchain-cache GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          MACKERNELSDK_SHA: ${{ steps.sdks.outputs.mackernelsdk-sha }}
+          VULKAN_HEADERS_TAG: ${{ steps.sdks.outputs.vulkan-headers-tag }}
         run: |
           set -euo pipefail
           OUT=/tmp/toolchain-assets

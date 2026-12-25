@@ -143,7 +143,7 @@ constexpr uint32_t PS_CTRL(int p)      { return 0x68180u + (uint32_t)p * 0x800u;
 constexpr uint32_t PS_VPHASE(int p)    { return 0x68188u + (uint32_t)p * 0x800u; }
 constexpr uint32_t PS_HPHASE(int p)    { return 0x68194u + (uint32_t)p * 0x800u; }
 constexpr uint32_t PS_SCALER_EN = 1u << 31, PS_BINDING_PLANE1 = 1u << 25;
-constexpr uint32_t SDEISR = 0xC4000;   // south display live status (hotplug)
+constexpr uint32_t SDEISR = intelxetc::kSdeIsr;   // south display live status (hotplug); single source in IntelXeTc.hpp
 // Display interrupts (Linux intel_display_regs.h; gen11_display_irq_handler, gen8_de_irq_handler, icp/mtp hotplug).
 // IntelXe.kext owns the MSI and calls IntelXeFB's handler when GFX_MSTR_IRQ has DISPLAY_IRQ (bit 16); everything below is
 // IntelXeFB's. BMG's south display is PCH_MTL-style: TC hotplug in SDE bits 27:24, status in SHOTPLUG_CTL_TC.
@@ -154,7 +154,8 @@ constexpr uint32_t DE_PIPE_IIR(int p) { return 0x44408u + (uint32_t)p * 0x10u; }
 constexpr uint32_t DE_PIPE_IER(int p) { return 0x4440Cu + (uint32_t)p * 0x10u; }
 constexpr uint32_t PIPE_VBLANK = 1u << 0, PIPE_FIFO_UNDERRUN = 1u << 31;
 constexpr uint32_t DE_MISC_IIR = 0x44468, DE_PORT_IIR = 0x44448, DE_HPD_IIR = 0x44478;
-constexpr uint32_t SDEIMR = 0xC4004, SDEIIR = 0xC4008, SDEIER = 0xC400C, SHOTPLUG_CTL_DDI = 0xC4030, SHOTPLUG_CTL_TC = 0xC4034;
+constexpr uint32_t SDEIMR = 0xC4004, SDEIIR = 0xC4008, SDEIER = 0xC400C;
+constexpr uint32_t SHOTPLUG_CTL_DDI = intelxetc::kShotplugCtlDdi, SHOTPLUG_CTL_TC = intelxetc::kShotplugCtlTc;
 constexpr uint32_t SDE_TC_HOTPLUG_MASK = 0xFu << 24;
 // Hotplug (v10f; Linux 7.2 intel_hotplug_irq.c icp_irq_handler/mtp_hpd_irq_setup, intel_hotplug.c, intel_dp.c): MTP pins
 // (hpd_mtp: what BMG uses, PCH_MTL) are DDI A/B at SDE bits 17:16 and TC1-4 at 27:24. SHOTPLUG_CTL_DDI/_TC hold, per pin
@@ -162,7 +163,7 @@ constexpr uint32_t SDE_TC_HOTPLUG_MASK = 0xFu << 24;
 // hardware HPD debounce: 250 us for DP 1.4a Table 3-4 (a short pulse is 0.5-1 ms).
 constexpr uint32_t SDE_DDI_HOTPLUG_MASK = 3u << 16, kHpdPins = SDE_TC_HOTPLUG_MASK | SDE_DDI_HOTPLUG_MASK;
 constexpr uint32_t SHPD_FILTER_CNT = 0xC4038, SHPD_FILTER_CNT_250 = 0xF8;
-constexpr uint32_t SOUTH_CHICKEN1 = 0xC2000;   // HPD inversion bits (mtp_hpd_invert); kept as the firmware set them
+constexpr uint32_t SOUTH_CHICKEN1 = intelxetc::kSouthChicken1;   // HPD inversion bits (mtp_hpd_invert); kept as the firmware set them
 constexpr uint32_t HPD_LONG = 2;   // the long-pulse status of a pin nibble (short = 1, cleared with it)
 // intel_hotplug.c: long pulses count 10, short ones 1 (short storms only without DP MST: not counted here, BMG has MST);
 // over 50 within 1 s the pin is masked and polled, and unmasked again after 2 minutes.
@@ -287,7 +288,9 @@ int gVblPrecise = 1;       // debug.intelxefb_vbl_precise: wake in two legs (see
 // display pipe's VBL handlers; 0 (default) = after them, as before. debug.intelxefb_pacing's "flip seen" latency shows it.
 int gFlipFirst = 0;
 int gPmGuard = 1;          // debug.intelxefb_pm_guard: after a resume, restore pagingState if IOGraphics' wake left it off (pmGuard)
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 int gEdidDropDisplayId = 0;   // debug.intelxefb_edid_test_drop_displayid (test knob): EDID re-reads lose their DisplayID blocks
+#endif
 // Pipe post-CSC gamma (stage 4: CoreDisplay's EOTF / system gamma in the display pipe instead of its GPU pass). Linux
 // intel_color_regs.h; pipes A/B/C 0x800 apart. Display 13+ (xe2_hpd_display: gamma_lut_size 1024) uses the 10-bit
 // mode, 1024 entries of 10:10:10 (icl_gamma_mode, bdw_load_lut_10, then ivb_load_lut_ext_max + glk_load_lut_ext2_max
@@ -1282,17 +1285,16 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		}
 		bool allocateTable() {
 			const uint32_t effCpp = cpp == 8 ? 8u : 4u;
-			const uint32_t entries = effCpp == 8u ? xehdr::dptTile4Entries(w, h, 8u) : intelxeuma::dptTile4Entries(w, h);
-			const uint32_t pages = effCpp == 8u ? xehdr::dptPages(entries) : intelxeuma::dptPages(entries);
+			const uint32_t entries = intelxeuma::dptTile4Entries(w, h, effCpp);
+			const uint32_t pages = intelxeuma::dptPages(entries);
 			if (!entries || !pages || pages > sizeof(tablePa) / sizeof(tablePa[0])) return false;
 			dpt = IOBufferMemoryDescriptor::withOptions(kIODirectionOut, pages << 12, 4096);
 			if (!dpt) return false;
-			const bool filled = effCpp == 8u
-				? xehdr::fillDptTiled((uint64_t *)dpt->getBytesNoCopy(), w, h, pitch, 8u, (uint32_t)(size >> 12), runs, nRuns, dpa)
-				: intelxeuma::fillDptTiled((uint64_t *)dpt->getBytesNoCopy(), w, h, pitch, (uint32_t)(size >> 12), runs, nRuns, dpa);
+			const bool filled = intelxeuma::fillDptTiled((uint64_t *)dpt->getBytesNoCopy(), w, h, pitch, effCpp,
+				(uint32_t)(size >> 12), runs, nRuns, dpa);
 			if (!filled) return false;
 			dptEntries = entries;
-			dptDstStride = effCpp == 8u ? xehdr::dptDstStrideTiles(w, 8u) : intelxeuma::dptDstStrideTiles(w);
+			dptDstStride = intelxeuma::dptDstStrideTiles(w, effCpp);
 			dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 46, 4096, IODMACommand::kMapped, 0, 4096);
 			if (!dma || dma->setMemoryDescriptor(dpt) != kIOReturnSuccess) return false;
 			UInt64 off = 0;
@@ -1607,10 +1609,8 @@ private:
 		FBLOG("packed RGB disabled: %s", reason);
 		if (fRangePublished) publishTimingRange(true);
 	}
-	bool computeTile4Wm8Locked(uint32_t pitch, xehdr::Watermarks &out) const {
-		xehdr::Watermarks lin = {};
-		for (unsigned i = 0; i < 9u; ++i) lin.reg[i] = fLinearWm.reg[i];
-		return xehdr::computeTile4Wm(lin, fModeW, pitch, 8u, fHT, (uint32_t)(fPclkCur / 1000),
+	bool computeTile4Wm8Locked(uint32_t pitch, intelxeuma::Watermarks &out) const {
+		return intelxeuma::computeTile4Wm(fLinearWm, fModeW, pitch, 8u, fHT, (uint32_t)(fPclkCur / 1000),
 		    intelxeuma::planeBlocks(fUmaPlaneDdb ? fUmaPlaneDdb : fBootDdb), out);
 	}
 	bool hdrAuxTransfer(uint32_t addr, uint8_t *buf, uint32_t len, bool write, bool allowStopping = false) {
@@ -1801,10 +1801,9 @@ private:
 			const uint32_t fmt4 = fPlaneTen ? xehdr::kFourccL10r : xehdr::kFourccBgra;
 			(void)xehdr::applyPlaneCtlFormat(next, fmt4, false, next);
 		}
-		const uint32_t stride = rgha
-			? xehdr::tile4ScanoutStride(fModeW, effPitch, 8u, intelxeuma::usesDpt(true, true, fChicken))
-			: (tile4 ? intelxeuma::tile4ScanoutStride(fModeW, effPitch, intelxeuma::usesDpt(true, true, fChicken))
-			         : intelxeuma::stride(effPitch, false));
+		const uint32_t stride = tile4
+			? intelxeuma::tile4ScanoutStride(fModeW, effPitch, rgha ? 8u : 4u, intelxeuma::usesDpt(true, true, fChicken))
+			: intelxeuma::stride(effPitch, false);
 		if ((rd(PLANE_STRIDE(fPipe)) & 0xFFFu) != stride) wr(PLANE_STRIDE(fPipe), stride);
 		if (next != ctl) wr(PLANE_CTL(fPipe), next);
 		fPlanePitch = effPitch;
@@ -2287,10 +2286,10 @@ public:
 			return;
 		}
 		// Strictly read-only MMIO snapshot (zero writes) for MTL Display 14.00 HDMI / USB-C topology diagnosis.
-		const uint32_t sdeIsr    = rd(intelxetc::kSdeIsr);
-		const uint32_t southCh1  = rd(intelxetc::kSouthChicken1);
-		const uint32_t shpdDdi   = rd(intelxetc::kShotplugCtlDdi);
-		const uint32_t shpdTc    = rd(intelxetc::kShotplugCtlTc);
+		const uint32_t sdeIsr    = rd(SDEISR);
+		const uint32_t southCh1  = rd(SOUTH_CHICKEN1);
+		const uint32_t shpdDdi   = rd(SHOTPLUG_CTL_DDI);
+		const uint32_t shpdTc    = rd(SHOTPLUG_CTL_TC);
 		const uint32_t picaIsr   = rd(intelxetc::kPicaInterruptIsr);
 		const uint32_t ddiA      = rd(intelxetc::ddiBufCtlReg(intelxetc::kPortA));
 		const uint32_t ddiB      = rd(intelxetc::ddiBufCtlReg(intelxetc::kPortB));
@@ -3646,10 +3645,12 @@ static int intelxefb_edid_reprobe SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_edid_reprobe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_edid_reprobe, "I",
             "test: write 1 = read the panel's EDID again now; rebuild the mode list and raise the connect interrupt if it changed "
             "(0 ok, EIO read failed, EAGAIN two reads differ, EBUSY not applied; result in debug.intelxefb_edidinfo)");
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 static int intelxefb_edid_test_drop_displayid SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_edid_test_drop_displayid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             intelxefb_edid_test_drop_displayid, "I",
             "test only: 1 = EDID re-reads drop their DisplayID blocks (the standby EDID), 0 = as read; takes effect at the next re-read");
+#endif
 static int intelxefb_edidinfo SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_edidinfo, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_edidinfo, "A",
             "EDID re-detection: the EDID in use, mode count, current mode, counters, last re-read, the sink's DPCD at the last detection");
@@ -3743,9 +3744,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		if (mapFmt && (!fUma || !fHdrReady || mapFmt != xehdr::kFourccRgha)) return kIOReturnUnsupported;
 		const uint32_t slotCpp = (fUma && fHdrReady && (mapFmt == xehdr::kFourccRgha ||
 		    (r->pitch >= (uint64_t)r->width * 8ull && fModeRB && r->pitch != fModeRB))) ? 8u : 4u;
-		const bool umaGeomOk = slotCpp == 8u
-			? xehdr::fitsSurface(tile4, r->width, r->height, r->pitch, 8u, r->size)
-			: intelxeuma::fits(tile4, r->width, r->height, r->pitch, r->size);
+		const bool umaGeomOk = intelxeuma::fitsSurface(tile4, r->width, r->height, r->pitch, slotCpp, r->size);
 		if (!r->width || !r->height || (r->pitch & 63) || r->pitch < (uint64_t)r->width * slotCpp || r->size < need || r->size > kSlotSpan ||
 		    (!runs && (r->dpa & 0xFFF)) || (runs && r->nRuns > (fUma ? 16384u : 4096u)) ||
 		    (fUma && (!runs || (r->memoryFlags & ~2u) != 1 || !umaGeomOk)))
@@ -4853,6 +4852,7 @@ int IntelXeFramebuffer::edidRecheckLocked(const char *why)
 	IOSleep(100);
 	if (fEdidStopping || fStopping) return -1;
 	dispLock(); bool r2 = readEdidInto(fAux, fEdidRd2, &l2, &c2); dispUnlock();
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 	const bool drop = gEdidDropDisplayId != 0;
 	if (drop) {   // test knob: the standby EDID, as if the sink served no DisplayID block
 		uint8_t *tmp = (uint8_t *)IOMalloc(kEdidMax);
@@ -4862,6 +4862,9 @@ int IntelXeFramebuffer::edidRecheckLocked(const char *why)
 			IOFree(tmp, kEdidMax);
 		} else r1 = r2 = false;
 	}
+#else
+	const bool drop = false;
+#endif
 	const intelxehpd::Verdict v = intelxehpd::verdict(r1 && c1, r2 && c2, intelxehpd::edidSame(fEdidRd1, l1, fEdidRd2, l2),
 	                                                  intelxehpd::edidSame(fEdidRd1, l1, fEdid, fEdidLen));
 	if (v == intelxehpd::kReadFailed) fEdidFails++;
@@ -5004,6 +5007,11 @@ int IntelXeFramebuffer::edidReprobe()
 
 int IntelXeFramebuffer::edidInfo(char *b, int n)
 {
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
+	const int dropDisplayId = gEdidDropDisplayId;
+#else
+	const int dropDisplayId = 0;
+#endif
 	return snprintf(b, (size_t)n, "AUX %s (late tries %u) | EDID in use %u bytes%s (handed to IODisplay: %u bytes%s) | %d driver modes, current %d | VRR %s | "
 	                "detections %u: changed %u, read failed %u, unstable %u; connect interrupts %u; sink D0 writes %u | retries left %d | "
 	                "test drop DisplayID %d | last: %s | sink: %s", fAux ? "found" : "NONE (the monitor was off at start)",
@@ -5011,7 +5019,7 @@ int IntelXeFramebuffer::edidInfo(char *b, int n)
 	                intelxehpd::hasDisplayIdBlock(fEdid, fEdidLen) ? " with DisplayID" : " without DisplayID",
 	                fEdidAug ? fEdidOutLen : fEdidLen, fEdidAug ? ", augmented" : ", as read", fNumModes, (int)fMode,
 	                fVrrCapable ? "capable" : "not capable", fEdidChecks, fEdidChanges, fEdidFails, fEdidUnstable, fEdidNotifies,
-	                fEdidD0Writes, (int)fEdidRetriesLeft, gEdidDropDisplayId, fEdidLast, fSinkLast);
+	                fEdidD0Writes, (int)fEdidRetriesLeft, dropDisplayId, fEdidLast, fSinkLast);
 }
 
 // Register with IntelXe.kext and unmask this pipe's vblank (and FIFO underrun, counted) and the TC hotplug pins whose
@@ -6781,7 +6789,10 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_pm); sysctl_register_oid(&sysctl__debug_intelxefb_pminfo); sysctl_register_oid(&sysctl__debug_intelxefb_pm_guard);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_window);
 	sysctl_register_oid(&sysctl__debug_intelxefb_hpd); sysctl_register_oid(&sysctl__debug_intelxefb_hpdinfo);
-	sysctl_register_oid(&sysctl__debug_intelxefb_edid_reprobe); sysctl_register_oid(&sysctl__debug_intelxefb_edid_test_drop_displayid);
+	sysctl_register_oid(&sysctl__debug_intelxefb_edid_reprobe);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
+	sysctl_register_oid(&sysctl__debug_intelxefb_edid_test_drop_displayid);
+#endif
 	sysctl_register_oid(&sysctl__debug_intelxefb_edidinfo);
 	sysctl_register_oid(&sysctl__debug_intelxefb_pipeb_mode); sysctl_register_oid(&sysctl__debug_intelxefb_pipeb_plan);   // read only
 	if (fPipeBAllowed) {   // the first connector scan (and the second pipe, if a sink is there) once this one is up
@@ -6923,7 +6934,10 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_pm); sysctl_unregister_oid(&sysctl__debug_intelxefb_pminfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pm_guard);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_window);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_hpd); sysctl_unregister_oid(&sysctl__debug_intelxefb_hpdinfo);
-		sysctl_unregister_oid(&sysctl__debug_intelxefb_edid_reprobe); sysctl_unregister_oid(&sysctl__debug_intelxefb_edid_test_drop_displayid);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_edid_reprobe);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_edid_test_drop_displayid);
+#endif
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_edidinfo);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_pipeb_mode); sysctl_unregister_oid(&sysctl__debug_intelxefb_pipeb_plan);
 		if (fPipeBAllowed) sysctl_unregister_oid(&sysctl__debug_intelxefb_pipeb);
@@ -8554,6 +8568,7 @@ static int intelxefb_edid_reprobe SYSCTL_HANDLER_ARGS
 	return gThumbFB->edidReprobe();
 }
 
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 static int intelxefb_edid_test_drop_displayid SYSCTL_HANDLER_ARGS
 {
 	if (!rootOnly()) return EPERM;
@@ -8565,6 +8580,7 @@ static int intelxefb_edid_test_drop_displayid SYSCTL_HANDLER_ARGS
 	FBLOG("edid: test knob: re-reads %s", v ? "drop their DisplayID blocks" : "as read");
 	return 0;
 }
+#endif
 
 static int intelxefb_edidinfo SYSCTL_HANDLER_ARGS
 {

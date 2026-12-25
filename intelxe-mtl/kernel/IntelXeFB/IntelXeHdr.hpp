@@ -4,6 +4,7 @@
 // exact same code compiles into IntelXeFB.kext and host unit tests.
 #pragma once
 #include <stdint.h>
+#include "IntelXeUma.h"
 
 namespace xehdr {
 
@@ -104,143 +105,19 @@ inline PlaneCsc w30rRangeExpansionCsc() {
 
 inline bool canScanoutW30r(bool planeCscReady) { return planeCscReady; }
 
-// Tile4 geometry: 128-byte x 32-row (4096-byte) tiles.
-// For 4 B/px: 32 pixels per tile width. For 8 B/px (RGhA FP16): 16 pixels per tile width.
-inline uint32_t tile4PixelsPerTileX(uint32_t cpp) {
-	return (cpp == 4 || cpp == 8) ? (128u / cpp) : 0u;
-}
-
-inline bool fitsSurface(bool tile4, uint32_t width, uint32_t height, uint32_t pitch,
-                        uint32_t cpp, uint64_t sizeBytes) {
-	if ((cpp != 4 && cpp != 8) || !width || width > 16384u || !height || height > 16384u) return false;
-	const uint64_t minRow = (uint64_t)width * cpp;
-	if (pitch < minRow || (pitch & 63u)) return false;
-	const uint32_t strideUnit = tile4 ? 128u : 64u;
-	if (pitch / strideUnit > 4095u) return false; // 12-bit PLANE_STRIDE register limit
-	if (tile4) {
-		const uint32_t pxPerTile = tile4PixelsPerTileX(cpp);
-		if (!pxPerTile || (width % pxPerTile) || (pitch & 127u)) return false;
-	}
-	const uint64_t rows = tile4 ? (((uint64_t)height + 31ull) & ~31ull) : (uint64_t)height;
-	return rows <= sizeBytes / pitch;
-}
-
-// Display 14.00 walks DPT rows at a power-of-two stride (minimum 8 tiles).
-inline uint32_t dptDstStrideTiles(uint32_t width, uint32_t cpp) {
-	if ((cpp != 4 && cpp != 8) || !width || width > 16384u) return 0u;
-	const uint32_t tiles = (width * cpp + 127u) / 128u;
-	uint32_t dst = 8u;
-	while (dst < tiles) dst <<= 1;
-	return dst;
-}
-
-inline uint32_t dptTile4Entries(uint32_t width, uint32_t height, uint32_t cpp) {
-	if (!height || height > 16384u) return 0u;
-	const uint32_t dst = dptDstStrideTiles(width, cpp);
-	return dst ? dst * ((height + 31u) / 32u) : 0u;
-}
-
-inline uint32_t dptPages(uint32_t entries) { return entries ? (entries + 511u) / 512u : 0u; }
-
-inline uint32_t tile4ScanoutStride(uint32_t width, uint32_t pitch, uint32_t cpp, bool dpt) {
-	if ((cpp != 4 && cpp != 8) || !width || width > 16384u || (pitch & 127u) ||
-	    pitch < (uint64_t)width * cpp) return 0u;
-	const uint32_t src = pitch / 128u;
-	if (src > 4095u) return 0u;
-	const uint32_t dst = dptDstStrideTiles(width, cpp);
-	return (dpt && dst && dst < src) ? dst : src;
-}
-
-inline uint32_t linearScanoutStride(uint32_t width, uint32_t pitch, uint32_t cpp) {
-	if ((cpp != 4 && cpp != 8) || !width || width > 16384u || (pitch & 63u) ||
-	    pitch < (uint64_t)width * cpp) return 0u;
-	const uint32_t units = pitch / 64u;
-	return units <= 4095u ? units : 0u;
-}
-
-inline bool dmaRangeValid(uint64_t pa, uint64_t len) {
-	return len && !((pa | len) & 4095ull) && pa < (1ull << 46) && len <= (1ull << 46) - pa;
-}
-
-// Fill Display 14.00 Tile4 DPT for either 4 B/px (BGRA/l10r) or 8 B/px (RGhA FP16).
-// PAT2 (CACHE_NONE) for display pixels, valid bit 0 set.
-template<class Run>
-inline bool fillDptTiled(uint64_t *table, uint32_t width, uint32_t height, uint32_t pitch,
-                         uint32_t cpp, uint32_t srcPages, const Run *runs, uint32_t count, uint64_t base) {
-	const uint64_t bytes = (uint64_t)srcPages << 12;
-	const uint32_t entries = dptTile4Entries(width, height, cpp);
-	if (!table || !entries || (count && !runs) || !fitsSurface(true, width, height, pitch, cpp, bytes)) return false;
-	const uint32_t dst = dptDstStrideTiles(width, cpp);
-	const uint32_t src = pitch / 128u;
-	const uint32_t cols = (width * cpp + 127u) / 128u;
-	const uint32_t rows = (height + 31u) / 32u;
-	if (!dst || cols > src) return false;
-
-	uint64_t covered = 0;
-	for (uint32_t i = 0; i < (count ? count : 1u); ++i) {
-		const uint64_t pa = count ? runs[i].dpa : base;
-		const uint64_t len = count ? runs[i].len : bytes;
-		if (!dmaRangeValid(pa, len) || len > ~0ull - covered) return false;
-		covered += len;
-	}
-	if (covered < bytes) return false;
-
-	uint32_t run = 0, out = 0;
-	uint64_t off = 0;
-	for (uint32_t row = 0; row < rows; ++row) {
-		for (uint32_t col = 0; col < cols; ++col) {
-			while (count && off >= runs[run].len) {
-				off -= runs[run].len;
-				if (++run == count) return false;
-			}
-			const uint64_t pa = (count ? runs[run].dpa : base) + off;
-			table[out++] = pa | 1ull | (2ull << 52);
-			off += 4096ull;
-		}
-		for (uint32_t col = cols; col < dst; ++col) table[out++] = 0ull;
-		off += (uint64_t)(src - cols) << 12;
-	}
-	const uint32_t totalSlots = dptPages(entries) * 512u;
-	while (out < totalSlots) table[out++] = 0ull;
-	return true;
-}
-
-// Display 14.00 Tile4 watermarks for 4 B/px and 8 B/px (RGhA FP16).
-// Bit-for-bit identical to intelxeuma::computeTile4Wm when cpp == 4.
-struct Watermarks {
-	uint32_t reg[9]; // WM0..5, SAGV, SAGV_TRANS, TRANS
-};
-
-inline bool computeTile4Wm(const Watermarks &linear, uint32_t width, uint32_t pitch, uint32_t cpp,
-                           uint32_t ht, uint32_t clockKhz, uint32_t available, Watermarks &out) {
-	if ((cpp != 4 && cpp != 8) || !width || width > 16384u || !ht || !clockKhz ||
-	    (uint64_t)width * cpp > pitch || (pitch & 127u) || !(linear.reg[0] >> 31)) return false;
-	const uint64_t tile = ((uint64_t)width * cpp * 4ull + 511ull) / 512ull + 1ull;
-	Watermarks next = linear;
-	for (unsigned i = 0; i < 9; ++i) {
-		const uint32_t v = linear.reg[i];
-		if (!(v >> 31)) continue;
-		uint32_t lines = (v >> 14) & 8191u;
-		if (lines < 4u) lines = 4u;
-		uint64_t blocks = (lines * tile + 3ull) / 4ull + 1ull;
-		const uint64_t origBlocks = v & 4095u;
-		// For 8 B/px, scale the inherited 4 B/px firmware floor by 2x so transition/WM never under-provisions.
-		const uint64_t scaledOrig = cpp == 8 ? origBlocks * 2ull : origBlocks;
-		if (blocks < scaledOrig) blocks = scaledOrig;
-		if (i >= 7) {
-			const uint32_t base = next.reg[i == 7 ? 6 : 0] & 4095u;
-			if (!base) return false;
-			const uint64_t trans = ((uint64_t)(base - 1u) > 2ull * tile ? (uint64_t)(base - 1u) : 2ull * tile) + 4ull + 10ull + 1ull;
-			if (blocks < trans) blocks = trans;
-		}
-		const uint64_t minDdb = ((lines + 3u) / 4u + 1ull) * tile;
-		const uint64_t reqDdb = (minDdb > blocks ? minDdb : blocks) + 1ull;
-		if (blocks >= available || blocks > 4095u || reqDdb > available) return false;
-		next.reg[i] = (v & ~((8191u << 14) | 4095u)) | (lines << 14) | (uint32_t)blocks;
-	}
-	out = next;
-	return true;
-}
+// Display 14.00 Tile4 geometry, DPT and Watermarks primitives live in IntelXeUma.h
+// (single source of truth shared by 4 B/px SDR/l10r and 8 B/px RGhA FP16).
+using intelxeuma::tile4PixelsPerTileX;
+using intelxeuma::fitsSurface;
+using intelxeuma::dptDstStrideTiles;
+using intelxeuma::dptTile4Entries;
+using intelxeuma::dptPages;
+using intelxeuma::tile4ScanoutStride;
+using intelxeuma::linearScanoutStride;
+using intelxeuma::fillDptTiled;
+using intelxeuma::Watermarks;
+using intelxeuma::computeTile4Wm;
+inline bool dmaRangeValid(uint64_t pa, uint64_t len) { return intelxeuma::dmaRange(pa, len); }
 
 // ─── 2. Display 14.00 Pre-CSC Degamma / Linearization LUT ──────────────────
 

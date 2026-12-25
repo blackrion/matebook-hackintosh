@@ -24,15 +24,12 @@ if __package__ in (None, ""):
         if _p not in sys.path:
             sys.path.insert(0, _p)
     from hacktion_lib.paths import INTELXE_REPO, NATIVE_REPO, ROOT, _guard_output_path
-    from hacktion_lib.probes import _compiler_identity, default_module_cache_dir
+    from hacktion_lib.probes import _compiler_identity, collect_local_includes, default_module_cache_dir
 else:
     from .paths import INTELXE_REPO, NATIVE_REPO, ROOT, _guard_output_path
-    from .probes import _compiler_identity, default_module_cache_dir
+    from .probes import _compiler_identity, collect_local_includes, default_module_cache_dir
 
 _ANY_INCLUDE_RE = re.compile(rb'^\s*#\s*(?:include|import)\s*[<"]([^>"\n]+)[>"]', re.M)
-_PY_IMPORT_RE = re.compile(r'^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.,\s]+))', re.M)
-_CACHE_LOCK = threading.Lock()
-_SCAN_CACHE: dict[tuple[str, int, int], tuple[bytes, tuple[str, ...]]] = {}
 # Throttle concurrent 40k-line NVMTLDevice.m unity-TU compilations so 4-vCPU CI runners never thrash or time out.
 _HEAVY_COMPILE_SEM = threading.Semaphore(max(1, min(4, (os.cpu_count() or 4) // 2)))
 
@@ -280,45 +277,13 @@ def discover_host_tests(
     return specs
 
 
-def _scan_source_includes(path: Path) -> tuple[bytes, tuple[str, ...]]:
-    st = path.stat()
-    key = (str(path), st.st_mtime_ns, st.st_size)
-    with _CACHE_LOCK:
-        cached = _SCAN_CACHE.get(key)
-        if cached is not None:
-            return cached
-    data = path.read_bytes()
-    h = hashlib.sha256(data).digest()
-    incs = tuple(os.fsdecode(m) for m in _ANY_INCLUDE_RE.findall(data))
-    with _CACHE_LOCK:
-        _SCAN_CACHE[key] = (h, incs)
-    return h, incs
-
-
 def resolve_test_dependencies(spec: HostTestSpec) -> dict[Path, bytes]:
     """Recursively collect all local repo files included by a HostTestSpec and their SHA-256 digests."""
     search_dirs = [
         spec.repo_root / d for d in (*spec.include_dirs, *spec.system_include_dirs)
     ]
-    pending = [spec.repo_root / spec.source] + [spec.repo_root / s for s in spec.extra_sources]
-    deps: dict[Path, bytes] = {}
-    while pending:
-        cur = pending.pop().resolve()
-        if cur in deps or not cur.is_file():
-            continue
-        file_hash, incs = _scan_source_includes(cur)
-        deps[cur] = file_hash
-        for inc in incs:
-            cand = cur.parent / inc
-            if cand.is_file():
-                pending.append(cand)
-                continue
-            for sdir in search_dirs:
-                alt = sdir / inc
-                if alt.is_file():
-                    pending.append(alt)
-                    break
-    return deps
+    entries = [spec.repo_root / spec.source] + [spec.repo_root / s for s in spec.extra_sources]
+    return collect_local_includes(entries, search_dirs, include_re=_ANY_INCLUDE_RE)
 
 
 def test_digest(spec: HostTestSpec, *, asan: bool = False) -> str:

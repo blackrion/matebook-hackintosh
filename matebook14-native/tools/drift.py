@@ -4,8 +4,14 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+TOOLS = Path(__file__).resolve().parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+from sysutil import amfi_relaxed_flags
+
+ROOT = TOOLS.parent
 DISPLAY = Path("/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-148f/DisplayProductID-142")
 
 
@@ -22,21 +28,9 @@ def loaded(text):
 
 
 def relaxed(args):
-    if args is None:
+    flags = amfi_relaxed_flags(args)
+    if flags is None:
         return "unknown"
-    flags = []
-    for word in args.split():
-        key, _, value = word.partition("=")
-        if key in ("amfi", "amfi_get_out_of_my_way", "amfi_allow_any_signature",
-                   "amfi_unrestrict_task_for_pid"):
-            try:
-                number = int(value, 0)
-            except ValueError:
-                return "unknown"
-            if key == "amfi":
-                number &= 0x83
-            if number:
-                flags.append(word)
     return " ".join(flags) or "none detected"
 
 
