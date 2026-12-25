@@ -2304,10 +2304,11 @@ public:
 			fiaDpcsss[f] = rd(intelxetc::portTxDflexDpcsss(f));
 			fiaPa1[f]    = rd(intelxetc::portTxDflexPa1(f));
 		}
-		uint32_t tcBufCtl1[4], tcDdiCtl[4];
+		uint32_t tcBufCtl1[4], tcDdiCtl[4], tcDdiSt[4];
 		for (int tc = 0; tc < 4; ++tc) {
 			tcBufCtl1[tc] = rd(intelxetc::tcPortBufCtl1(tc));
 			tcDdiCtl[tc]  = rd(intelxetc::ddiBufCtlReg(intelxetc::kPortTc1 + tc));
+			tcDdiSt[tc]   = rd(intelxetc::tcssDdiStatusReg(tc));
 		}
 		dispUnlock();
 		int off = snprintf(buf, len,
@@ -2320,15 +2321,15 @@ public:
 		for (int tc = 0; tc < 4 && off > 0 && (size_t)off < len; ++tc) {
 			const int f = tc / 2;
 			const auto d = intelxetc::decodeTcDiagPort(tc, picaIsr, sdeIsr,
-			    fiaDpsp[f], fiaDppms[f], fiaDpcsss[f], fiaPa1[f], tcBufCtl1[tc], tcDdiCtl[tc]);
+			    fiaDpsp[f], fiaDppms[f], fiaDpcsss[f], fiaPa1[f], tcBufCtl1[tc], tcDdiCtl[tc], tcDdiSt[tc]);
 			off += snprintf(buf + off, len - (size_t)off,
-			    "TC%d(FIA%d.%d): state=%s pin=%s lanes=%u(mask=0x%x) rev=%u own=%u tbt_io=%u pwr=%u rdy=%u ddi=%u "
-			    "dpsp=%08x dppms=%08x dpcsss=%08x pa1=%08x buf1=%08x ddi_ctl=%08x%s",
+			    "TC%d(FIA%d.%d): state=%s pin=%s lanes=%u(mask=0x%x) owned=0x%x rev=%u flip=%u own=%u tbt_io=%u pwr=%u rdy=%u ddi=%u "
+			    "ddi_st=%08x dpsp=%08x dppms=%08x dpcsss=%08x pa1=%08x buf1=%08x ddi_ctl=%08x%s",
 			    tc + 1, f, d.fiaIdx, intelxetc::tcModeName(d.mode, d.fiaCold),
 			    intelxetc::pinAssignmentName(d.pin), (unsigned)d.lanes.maxLanes, (unsigned)d.lanes.laneMask,
-			    (unsigned)d.reversal, (unsigned)d.phyOwned, (unsigned)d.tbtIo,
-			    (unsigned)d.tcssPowered, (unsigned)d.phyReady, (unsigned)d.ddiEnabled,
-			    fiaDpsp[f], fiaDppms[f], fiaDpcsss[f], fiaPa1[f], tcBufCtl1[tc], tcDdiCtl[tc],
+			    (unsigned)d.ownedLaneMask, (unsigned)d.reversal, (unsigned)d.cableFlipped, (unsigned)d.phyOwned,
+			    (unsigned)d.tbtIo, (unsigned)d.tcssPowered, (unsigned)d.phyReady, (unsigned)d.ddiEnabled,
+			    tcDdiSt[tc], fiaDpsp[f], fiaDppms[f], fiaDpcsss[f], fiaPa1[f], tcBufCtl1[tc], tcDdiCtl[tc],
 			    tc < 3 ? "\n" : "");
 		}
 	}
@@ -3366,7 +3367,7 @@ private:
 	// its own AUX channel (the panel's port excepted)
 	struct Conn {
 		int port;                      // enum port
-		bool panel, live, dp;          // the panel's port; SDE hotplug live; a DP sink answered (sink count > 0)
+		bool panel, live, dp;          // the panel's port; hotplug live; a DP sink answered (sink count > 0)
 		uint8_t dpcd[16];              // receiver caps 0x000-0x00F (the extended ones at 0x2200 if offered)
 		uint8_t sinkCount;             // SINK_COUNT of a branch device (0xFF: not a branch)
 		uint32_t edidLen;
@@ -3374,6 +3375,11 @@ private:
 		bool modeOk;                   // a valid EDID mode for the second pipe
 		intelxeplan::Timing mode;
 		char name[14];                 // the EDID monitor name
+		intelxetc::PinAssignment tcPin = intelxetc::PinAssignment::kNone;
+		uint8_t tcLaneMask = 0;        // FIA DFLEXDPSP DP lane mask (0x3 / 0xC / 0xF)
+		uint8_t tcOwnedLaneMask = 0;   // CX0 owned PHY lane mask (0x1 for Pin D, 0x3 for Pin C/E)
+		uint8_t tcMaxLanes = 0;        // 2 (Pin D/F) or 4 (Pin C/E)
+		bool tcCableFlipped = false;   // Diagnostic plug orientation (NEVER passed to PHY reversal in DP-Alt)
 	};
 	Conn fConn[intelxeplan::kNumPorts] = {};
 	bool fConnScanned = false;
@@ -3384,9 +3390,22 @@ private:
 	uint32_t fPipeBPw = 0;             // the power well request this driver added (HSW_PWR_WELL_CTL2 bit), 0 = none
 	IntelXeLink::NewOutput fPipeBOut = {};
 	// the global registers before the second pipe came up, put back when it goes
-	struct PipeBSaved { uint32_t pmd0, pmd1, mbusCtl, dboxA, dbufCtl[intelxeplan::kNumSlices], aux; bool valid; } fPipeBSaved = {};
-	// its surface: a zeroed display buffer from IntelXe.kext, at a GGTT range IntelXe.kext hands out
+	struct PipeBSaved {
+		uint32_t pmd0, pmd1, mbusCtl, dboxA, dbufCtl[intelxeplan::kNumSlices];
+		bool auxRequested;
+		bool valid;
+		bool pipeADdbShrunk;
+		uint32_t pipeAPlaneBufCfg, pipeACurBufCfg;
+		uint32_t pipeAPlaneWm[9];
+		uint32_t pipeAUmaPlaneDdb, pipeACurDdb;
+		intelxeuma::Watermarks pipeALinearWm, pipeATileWm;
+		xehdr::Watermarks pipeATileWm8;
+		bool tcOwned;
+		int tcPort;
+	} fPipeBSaved = {};
+	// its surface: a zeroed display buffer from IntelXe.kext (BMG VRAM or MTL UMA system memory), at a GGTT range IntelXe.kext hands out
 	void *fPipeBBo = nullptr; uint64_t fPipeBDpa = 0, fPipeBSize = 0; uint32_t fPipeBGgtt = 0; IOMemoryMap *fPipeBMap = nullptr;
+	IOBufferMemoryDescriptor *fPipeBUma = nullptr;
 	thread_call_t fPipeBCall = nullptr;
 	IntelXeFramebufferPipe *fSecond = nullptr;
 	static void pipeBFire(thread_call_param_t p0, thread_call_param_t) { ((IntelXeFramebuffer *)p0)->pipeBWork(); }
@@ -6520,6 +6539,13 @@ bool IntelXeFramebuffer::start(IOService *provider)
 			fPipeBAllowed = true;
 			FBLOG("second pipe: on (-intelxefb_pipeb / intelxefb-pipeb=1) -- untested, needs a second monitor");
 		}
+	} else {
+		int tcOpt = 0;
+		if ((intelxeBootArg("IntelXeFB", "intelxefb_tc", &tcOpt, sizeof tcOpt) && tcOpt == 1) ||
+		    intelxeBootArg("IntelXeFB", "-intelxefb_pipeb", dummy, sizeof(dummy))) {
+			fPipeBAllowed = true;
+			FBLOG("second pipe (MTL USB-C DP-Alt): on (intelxefb_tc=1 / -intelxefb_pipeb)");
+		}
 	}
 	int vrrBoot = gVrrDefault;
 	if (fUma ? PE_parse_boot_argn("intelxefb_vrr", &vrrBoot, sizeof vrrBoot) :
@@ -7278,11 +7304,13 @@ void IntelXeFramebuffer::buildModes()
 class IntelXeFramebufferPipe : public IntelXeFramebuffer {
 	OSDeclareDefaultStructors(IntelXeFramebufferPipe)
 	IntelXeFramebuffer *bOwner = nullptr;
+	IOLock *bLock = nullptr;           // serializes bMem/bMap/bPhys/bT/bRB/bEdid/bConnected across threads
 	int bPipe = -1;
 	uint32_t bRB = 0;
 	intelxeplan::Timing bT = {};
 	IOPhysicalAddress bPhys = 0;
 	IOMemoryMap *bMap = nullptr;
+	IOBufferMemoryDescriptor *bMem = nullptr;
 	uint8_t bEdid[kEdidMax] = {};
 	uint32_t bEdidLen = 0;
 	volatile bool bConnected = false, bStopping = false;
@@ -7329,43 +7357,69 @@ class IntelXeFramebufferPipe : public IntelXeFramebuffer {
 	// first framebuffer: publishTiming), and NMXAccel bounds a present's wait by the flip wait
 	// (docs/design/DESIGN-multihead-accel.md). Layout: tag, pixel clock in Hz, h visible/sync start/sync end/total, the
 	// same vertically, refresh in mHz, h and v sync positive.
-	void bPublishTiming() {
-		const intelxeplan::Timing &t = bT;
+	void bPublishTiming(const intelxeplan::Timing &t) {
 		const uint32_t tm[13] = { 0x4b350001u, t.clock * 1000u, t.hdisplay, t.hsyncStart, t.hsyncEnd, t.htotal, t.vdisplay,
 		                          t.vsyncStart, t.vsyncEnd, t.vtotal, intelxeplan::refreshMilliHz(t), t.phsync ? 1u : 0u, t.pvsync ? 1u : 0u };
 		if (OSData *d = OSData::withBytes(tm, sizeof tm)) { setProperty("NVRMTiming", d); d->release(); }
-		setProperty("NVRMFlipWaitUs", (unsigned long long)(bFrameUs() * 5 / 4), 32);
+		const uint64_t frameUs = (t.clock && t.htotal && t.vtotal) ? (uint64_t)t.htotal * t.vtotal * 1000ull / t.clock : 16667;
+		setProperty("NVRMFlipWaitUs", (unsigned long long)(frameUs * 5 / 4), 32);
 	}
 public:
+	bool init(OSDictionary *dict = nullptr) override {
+		if (!IOFramebuffer::init(dict)) return false;
+		bLock = IOLockAlloc();
+		return bLock != nullptr;
+	}
+	void free() override {
+		if (bLock) { IOLockFree(bLock); bLock = nullptr; }
+		IntelXeFramebuffer::free();
+	}
 	// Before any sink (IntelXeFB's start): the placeholder timing (intelxeplan::offlineTiming), no surface, no EDID,
 	// disconnected. pipe is the pipe a sink will be lit on.
 	void configureOffline(IntelXeFramebuffer *owner, int pipe) {
-		bOwner = owner; bPipe = pipe; bT = intelxeplan::offlineTiming(); bRB = (bT.hdisplay * 4 + 63) & ~63u; bPhys = 0;
-		OSSafeReleaseNULL(bMap);
+		IOMemoryMap *oldMap = nullptr;
+		IOBufferMemoryDescriptor *oldMem = nullptr;
+		const intelxeplan::Timing t = intelxeplan::offlineTiming();
+		if (bLock) IOLockLock(bLock);
+		bOwner = owner; bPipe = pipe; bT = t; bRB = (t.hdisplay * 4 + 63) & ~63u; bPhys = 0;
+		oldMap = bMap; bMap = nullptr;
+		oldMem = bMem; bMem = nullptr;
 		bEdidLen = 0;
 		bConnected = false;
-		bPublishTiming();
+		if (bLock) IOLockUnlock(bLock);
+		OSSafeReleaseNULL(oldMap);
+		OSSafeReleaseNULL(oldMem);
+		bPublishTiming(t);
 		setProperty("IntelXeFBConnected", false);
 	}
 	// A sink lit on the pipe (before setConnected(true)). Returns whether it is another sink than the last one configured
 	// (EDID, timing or surface), which a connected head must report even without a connection change.
 	bool configure(IntelXeFramebuffer *owner, int pipe, const intelxeplan::Timing &t, uint32_t rb, IOPhysicalAddress phys,
-	               IOMemoryMap *map, const uint8_t *edid, uint32_t edidLen) {
+	               IOMemoryMap *map, const uint8_t *edid, uint32_t edidLen, IOBufferMemoryDescriptor *mem = nullptr) {
 		const uint32_t len = edidLen <= kEdidMax ? edidLen : 0;
-		const bool changed = !intelxeplan::sameTiming(t, bT) || rb != bRB || phys != bPhys || len != bEdidLen || (len && bcmp(edid, bEdid, len));
+		IOMemoryMap *oldMap = nullptr;
+		IOBufferMemoryDescriptor *oldMem = nullptr;
+		if (bLock) IOLockLock(bLock);
+		const bool changed = !intelxeplan::sameTiming(t, bT) || rb != bRB || phys != bPhys || mem != bMem || len != bEdidLen || (len && bcmp(edid, bEdid, len));
 		bOwner = owner; bPipe = pipe; bT = t; bRB = rb; bPhys = phys;
-		if (map != bMap) { if (map) map->retain(); OSSafeReleaseNULL(bMap); bMap = map; }
+		if (map != bMap) { if (map) map->retain(); oldMap = bMap; bMap = map; }
+		if (mem != bMem) { if (mem) mem->retain(); oldMem = bMem; bMem = mem; }
 		bEdidLen = len;
 		if (bEdidLen) bcopy(edid, bEdid, bEdidLen);
-		bPublishTiming();
+		if (bLock) IOLockUnlock(bLock);
+		OSSafeReleaseNULL(oldMap);
+		OSSafeReleaseNULL(oldMem);
+		bPublishTiming(t);
 		return changed;
 	}
 	// kConnectionCheckEnable / kConnectionEnable and the mode list follow it; the connect interrupt makes IOGraphics probe
 	// the connection again (only for a real change: intelxeplan::secondFbReport). The last sink's timing, EDID and surface
 	// stay while disconnected (nvScanoutInfo answers not-ready, hasDDCConnect false).
 	void setConnected(bool on, bool sinkChanged = false) {
+		if (bLock) IOLockLock(bLock);
 		const bool was = bConnected;
 		bConnected = on;
+		if (bLock) IOLockUnlock(bLock);
 		setProperty("IntelXeFBConnected", on);
 		if (!intelxeplan::secondFbReport(was, on, sinkChanged)) {
 			FBLOG("second framebuffer: display still %s (nothing reported)", on ? "connected" : "disconnected");
@@ -7395,15 +7449,38 @@ public:
 	void stop(IOService *provider) override {
 		bStopping = true;
 		if (bVblTimer) { thread_call_cancel(bVblTimer); while (!thread_call_free(bVblTimer)) { thread_call_cancel(bVblTimer); IOSleep(5); } bVblTimer = nullptr; }
-		OSSafeReleaseNULL(bMap);
+		IOMemoryMap *oldMap = nullptr;
+		IOBufferMemoryDescriptor *oldMem = nullptr;
+		if (bLock) IOLockLock(bLock);
+		bConnected = false;
+		oldMap = bMap; bMap = nullptr;
+		oldMem = bMem; bMem = nullptr;
+		bPhys = 0;
+		if (bLock) IOLockUnlock(bLock);
+		OSSafeReleaseNULL(oldMap);
+		OSSafeReleaseNULL(oldMem);
 		IOFramebuffer::stop(provider);
 	}
 	IOReturn enableController() override { return kIOReturnSuccess; }
 	bool isConsoleDevice() override { return false; }
 	void systemWillShutdown(IOOptionBits spec) override { IOFramebuffer::systemWillShutdown(spec); }
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
-		if (aperture != kIOFBSystemAperture || !bPhys) return nullptr;
-		return IODeviceMemory::withRange(bPhys, (IOPhysicalLength)bRB * bT.vdisplay);
+		if (aperture != kIOFBSystemAperture) return nullptr;
+		IOBufferMemoryDescriptor *mem = nullptr;
+		IOPhysicalAddress phys = 0;
+		IOPhysicalLength len = 0;
+		if (bLock) IOLockLock(bLock);
+		if (bMem) {
+			mem = bMem;
+			mem->retain();
+		} else if (bPhys) {
+			phys = bPhys;
+			len = (IOPhysicalLength)bRB * bT.vdisplay;
+		}
+		if (bLock) IOLockUnlock(bLock);
+		if (mem) return reinterpret_cast<IODeviceMemory *>(mem);
+		if (!phys) return nullptr;
+		return IODeviceMemory::withRange(phys, len);
 	}
 	IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
@@ -7536,10 +7613,14 @@ public:
 		if (fn && fn->isEqualTo("nvScanoutInfo")) {
 			NVRMVramRequest *r = (NVRMVramRequest *)p1;
 			if (!r || r->version != 2) return kIOReturnBadArgument;
-			if (!bMap || !bConnected) return kIOReturnNotReady;
-			r->kva = (void *)bMap->getVirtualAddress(); r->phys = bPhys; r->actualSize = (unsigned long long)bRB * bT.vdisplay;
-			r->width = bT.hdisplay; r->height = bT.vdisplay; r->pitch = bRB;
-			return kIOReturnSuccess;
+			if (bLock) IOLockLock(bLock);
+			const bool ready = bMap && bConnected;
+			if (ready) {
+				r->kva = (void *)bMap->getVirtualAddress(); r->phys = bPhys; r->actualSize = (unsigned long long)bRB * bT.vdisplay;
+				r->width = bT.hdisplay; r->height = bT.vdisplay; r->pitch = bRB;
+			}
+			if (bLock) IOLockUnlock(bLock);
+			return ready ? kIOReturnSuccess : kIOReturnNotReady;
 		}
 		if (fn && bOwner && (fn->isEqualTo("nvAllocVram") || fn->isEqualTo("nvFreeVram") || fn->isEqualTo("intelxefbRunGated")))
 			return bOwner->callPlatformFunction(fn, wait, p1, p2, p3, p4);
@@ -7624,9 +7705,11 @@ bool IntelXeFramebuffer::connMode(Conn &c, intelxeedid::Result *res)
 			break;
 		}
 	intelxeedid::Sink sk = {};
-	sk.maxDotclk = 1305600;
+	sk.maxDotclk = (fUma && fCdclkKhz) ? (int)(fCdclkKhz * 2) : 1305600;
 	sk.linkRate = (int)intelxeplan::umin(intelxeplan::rateFromBwCode(c.dpcd[1]), 810000);
-	sk.lanes = (int)intelxeplan::umin(c.dpcd[2] & 0x1Fu, 4);
+	uint32_t maxLanes = intelxeplan::umin(c.dpcd[2] & 0x1Fu, 4);
+	if (fUma && c.tcMaxLanes) maxLanes = intelxeplan::umin(maxLanes, c.tcMaxLanes);
+	sk.lanes = (int)maxLanes;
 	sk.bpp = 24; sk.interlace = false; sk.ycbcr420 = false; sk.displayVer = 14;
 	if (sk.linkRate < 162000 || sk.lanes < 1) return false;
 	const size_t vsize = sizeof(intelxeedid::Mode) * intelxeedid::kMaxModes;
@@ -7660,9 +7743,92 @@ void IntelXeFramebuffer::connScan()
 {
 	using namespace intelxeplan;
 	if (!fRegs || fPipe < 0) return;
-	const uint32_t live = rd(SDEISR);
 	const uint32_t sel = (rd(TRANS_DDI_FUNC_CTL(fPipe)) >> 27) & 0xF;
 	intelxeedid::Result *res = (intelxeedid::Result *)IOMallocZero(sizeof(intelxeedid::Result));
+	if (fUma) {
+		const uint32_t picaIsr = rd(intelxetc::kPicaInterruptIsr);
+		auto rdFn = [this](uint32_t off) { return rd(off); };
+		auto wrFn = [this](uint32_t off, uint32_t val) { wr(off, val); };
+		auto delayFn = [](uint32_t us) { if (us >= 1000u) IOSleep((us + 999u) / 1000u); else IODelay(us); };
+		for (int i = 0; i < kNumPorts; i++) {
+			Conn &c = fConn[i];
+			Port p;
+			(void)portInfo(kPorts[i], &p);
+			const bool was = c.dp;
+			c.port = p.port;
+			c.panel = (p.port == kPortA) || sel == p.ddiSel || (fAux && fAux == p.aux);
+			if (c.panel || p.port < kPortTc1) { c.live = false; c.dp = false; continue; }
+			const int tcPort = p.port - kPortTc1;
+			// Display 14.00 (xelpdp_tc_phy_hpd_live_status): rely solely on PICAINTERRUPT_ISR DP-Alt bit so pure
+			// USB-C DP monitors starting in TCCOLD (FIA == 0xFFFFFFFF) can wake TCSS via tcPhyConnect().
+			const bool picaDp  = (picaIsr != intelxetc::kFiaInvalidRead) && ((picaIsr & intelxetc::picaDpAltLiveBit(tcPort)) != 0u);
+			const bool picaTbt = (picaIsr != intelxetc::kFiaInvalidRead) && ((picaIsr & intelxetc::picaTbtLiveBit(tcPort)) != 0u);
+			c.live = picaDp && !picaTbt;
+			if (fPipeB >= 0 && fPipeBConn == i && c.live) continue;   // lit: PHY & AUX belong to second pipe
+			bool dp = false;
+			if (c.live) {
+				intelxetc::TcConnectResult tcRes = {};
+				if (!intelxetc::tcPhyConnect(tcPort, rdFn, wrFn, delayFn, &tcRes)) {
+					FBLOG("second pipe (MTL): %s: DP-Alt connect failed (%s)", p.name, tcRes.failReason);
+				} else {
+					c.tcPin = tcRes.pin;
+					c.tcLaneMask = tcRes.dpLaneMask;
+					c.tcOwnedLaneMask = tcRes.ownedLaneMask;
+					c.tcMaxLanes = tcRes.maxLanes;
+					c.tcCableFlipped = tcRes.cableFlipped;
+					const uint32_t before = rd(p.aux);
+					bool auxPoweredHere = false;
+					if (before != ~0u && !(before & AUX_POWER_REQUEST)) {
+						wr(p.aux, before | AUX_POWER_REQUEST);
+						auxPoweredHere = true;
+						IODelay(1200);
+					}
+					if (before != ~0u) {
+						uint8_t d[16], ext[16];
+						dp = dpcdAt(p.aux, 0x000, d, 16, false) == 0 && d[0];
+						if (dp) {
+							if ((d[0x0E] & 0x80) && dpcdAt(p.aux, 0x2200, ext, 16, false) == 0 && ext[0] >= d[0]) bcopy(ext, d, 15);
+							bcopy(d, c.dpcd, 16);
+							c.sinkCount = 0xFF;
+							uint8_t sc = 0;
+							if ((d[5] & 1) && dpcdAt(p.aux, 0x200, &sc, 1, false) == 0) {
+								c.sinkCount = (uint8_t)(((sc & 0x80) >> 1) | (sc & 0x3F));
+								if (!c.sinkCount) dp = false;
+							}
+						}
+						if (dp) {
+							c.edidLen = 0;
+							if (!readEdidInto(p.aux, c.edid, &c.edidLen)) c.edidLen = 0;
+							(void)connMode(c, res);
+						}
+						if (auxPoweredHere) {
+							const uint32_t after = rd(p.aux);
+							if (after != ~0u) wr(p.aux, after & ~AUX_POWER_REQUEST);
+						}
+					}
+					// Release TCSS ownership and wait for TCSS_POWER_STATE == 0 before returning.
+					intelxetc::tcPhyDisconnect(tcPort, rdFn, wrFn, delayFn);
+				}
+			}
+			if (!dp) {
+				c.edidLen = 0; c.modeOk = false; c.sinkCount = 0xFF; c.name[0] = 0;
+				c.tcPin = intelxetc::PinAssignment::kNone;
+				c.tcLaneMask = 0; c.tcOwnedLaneMask = 0; c.tcMaxLanes = 0; c.tcCableFlipped = false;
+			}
+			c.dp = dp;
+			if (!c.live) { if (was) FBLOG("second pipe (MTL): %s: DP-Alt sink gone", p.name); continue; }
+			if (!dp) { FBLOG("second pipe (MTL): %s: DP-Alt live, no DP sink on AUX 0x%x", p.name, p.aux); continue; }
+			FBLOG("second pipe (MTL): %s: pin=%s lanes=%u(mask=0x%x owned=0x%x flip=%u), DP rev %x max 0x%02x x%u%s, EDID %u bytes \"%s\", mode %s%ux%u %u kHz (%u mHz)",
+			      p.name, intelxetc::pinAssignmentName(c.tcPin), (unsigned)c.tcMaxLanes, (unsigned)c.tcLaneMask,
+			      (unsigned)c.tcOwnedLaneMask, (unsigned)c.tcCableFlipped, c.dpcd[0], c.dpcd[1], c.dpcd[2] & 0x1F,
+			      c.sinkCount != 0xFF ? " (branch)" : "", c.edidLen, c.name, c.modeOk ? "" : "NONE ",
+			      c.mode.hdisplay, c.mode.vdisplay, c.mode.clock, refreshMilliHz(c.mode));
+		}
+		if (res) IOFree(res, sizeof(intelxeedid::Result));
+		fConnScanned = true;
+		return;
+	}
+	const uint32_t live = rd(SDEISR);
 	for (int i = 0; i < kNumPorts; i++) {
 		Conn &c = fConn[i];
 		Port p;
@@ -7714,6 +7880,33 @@ void IntelXeFramebuffer::connScan()
 bool IntelXeFramebuffer::pipeBSurface(uint64_t bytes)
 {
 	bytes = (bytes + 0xFFFF) & ~0xFFFFull;
+	if (fUma) {
+		if (fPipeBUma && fPipeBMap && fPipeBSize >= bytes) return true;
+		pipeBSurfaceFree();
+		if (fPipeBUma || fPipeBGgtt) {
+			FBLOG("second pipe (UMA): previous GGTT 0x%x is quarantined, refusing new allocation", fPipeBGgtt);
+			return false;
+		}
+		if (bytes > 0xFFFFFFFFull) return false;
+		IOService *b = intelxe();
+		const OSSymbol *ga = OSSymbol::withCString("intelxeGgttAlloc");
+		struct { uint32_t version, flags; uint64_t size, align; uint32_t ggtt; } g = { 1, 0, bytes, 0x40000, 0 };
+		const IOReturn gr = (b && ga) ? b->callPlatformFunction(ga, false, &g, nullptr, nullptr, nullptr) : kIOReturnUnsupported;
+		if (ga) ga->release();
+		if (gr != kIOReturnSuccess || !g.ggtt) {
+			FBLOG("second pipe (UMA): no GGTT range for %llu KB (0x%x)", bytes >> 10, (unsigned)gr);
+			return false;
+		}
+		fPipeBGgtt = g.ggtt;
+		fPipeBSize = bytes;
+		if (!systemAlloc(fPipeBGgtt, (uint32_t)bytes, fPipeBUma, fPipeBMap)) {
+			FBLOG("second pipe (UMA): systemAlloc %llu KB at GGTT 0x%x failed", bytes >> 10, fPipeBGgtt);
+			pipeBSurfaceFree();
+			return false;
+		}
+		FBLOG("second pipe (UMA): surface %llu KB at GGTT 0x%x (system memory)", bytes >> 10, fPipeBGgtt);
+		return true;
+	}
 	if (fPipeBBo && fPipeBSize >= bytes) return true;
 	pipeBSurfaceFree();
 	IOService *b = intelxe();
@@ -7744,8 +7937,23 @@ bool IntelXeFramebuffer::pipeBSurface(uint64_t bytes)
 
 void IntelXeFramebuffer::pipeBSurfaceFree()
 {
-	if (!fPipeBBo && !fPipeBGgtt && !fPipeBMap) return;   // never allocated (the knob off): nothing at all happens
+	if (!fPipeBBo && !fPipeBUma && !fPipeBGgtt && !fPipeBMap) return;   // never allocated (the knob off): nothing at all happens
 	IOService *b = intelxe();
+	if (fUma) {
+		OSSafeReleaseNULL(fPipeBMap);
+		if (fPipeBUma) systemFree(fPipeBUma, fPipeBGgtt);
+		// Respect GGTT quarantine: only release GGTT range if systemFree() succeeded and cleared fPipeBUma.
+		if (!fPipeBUma) {
+			if (fPipeBGgtt && b)
+				if (const OSSymbol *f = OSSymbol::withCString("intelxeGgttFree")) { b->callPlatformFunction(f, false, (void *)(uintptr_t)fPipeBGgtt, nullptr, nullptr, nullptr); f->release(); }
+			fPipeBGgtt = 0;
+			fPipeBSize = 0;
+		} else {
+			FBLOG("second pipe (UMA): GGTT 0x%x quarantined (systemFree kept descriptor)", fPipeBGgtt);
+		}
+		fPipeBBo = nullptr; fPipeBDpa = 0;
+		return;
+	}
 	if (fPipeBGgtt) {
 		for (uint64_t off = 0; off < fPipeBSize; off += 0x1000) pteW(fPipeBGgtt + (uint32_t)off, 0);
 		if (b) if (const OSSymbol *f = OSSymbol::withCString("intelxeGgttFree")) { b->callPlatformFunction(f, false, (void *)(uintptr_t)fPipeBGgtt, nullptr, nullptr, nullptr); f->release(); }
@@ -7807,13 +8015,13 @@ bool IntelXeFramebuffer::powerWellOn(int idx)
 	return on;
 }
 
-// Wa_22021048059 (waaudit; intel_display_power_well.c dss_pipe_gating_enable_disable, called from
-// hsw_power_well_post_enable / _pre_disable for the wells with an irq_pipe_mask, PW_A..D on display 14: power_map.c
-// xelpdp_power_wells_main): CLKGATE_DIS_DSSDSC 0x46548 DSS_PIPE_x_GATING_DISABLED (A 25, B 27, C 29, D 31) cleared once
-// the pipe's well is on (clock gating on), set again before it goes off. debug.intelxefb_wa_skip bit 0 leaves it out.
+// Wa_22021048059 (waaudit; Linux intel_display_wa.c:160-161 IS_DISPLAY_VER(display, 14, 35) — applies to both MTL
+// Display 14.00 and BMG Display 14.01; intel_display_power_well.c dss_pipe_gating_enable_disable, called from
+// hsw_power_well_post_enable / _pre_disable for PW_A..D): CLKGATE_DIS_DSSDSC 0x46548 DSS_PIPE_x_GATING_DISABLED
+// (A 25, B 27, C 29, D 31) cleared once the pipe's well is on, set again before it goes off.
+// Only invoked on Pipe B enable/disable (never in default single-pipe mode); debug.intelxefb_wa_skip bit 0 bypasses it.
 void IntelXeFramebuffer::dssPipeGating(int idx, bool disable)
 {
-	if (fUma) return;
 	using namespace intelxeplan;
 	const uint32_t bit = dssGatingBit(idx);
 	if ((gDispWaSkip & 1) || !bit) return;
@@ -7832,10 +8040,70 @@ void IntelXeFramebuffer::pipeBGlobalsBack(int pipeB)
 	using namespace intelxeplan;
 	if (!fPipeBSaved.valid) return;
 	const PipeBSaved &v = fPipeBSaved;
+	Port p;
+	if (v.auxRequested && portInfo(fPipeBOut.port, &p)) {
+		const uint32_t curAux = rd(p.aux);
+		if (curAux != ~0u) wr(p.aux, curAux & ~AUX_POWER_REQUEST);
+	}
+	if (fUma && v.tcOwned && v.tcPort >= 0) {
+		auto rdFn = [this](uint32_t off) { return rd(off); };
+		auto wrFn = [this](uint32_t off, uint32_t val) { wr(off, val); };
+		auto delayFn = [](uint32_t us) { if (us >= 1000u) IOSleep((us + 999u) / 1000u); else IODelay(us); };
+		intelxetc::tcPhyDisconnect(v.tcPort, rdFn, wrFn, delayFn);
+	}
 	const uint32_t mbusMask = MBUS_JOIN | MBUS_HASHING_1x4 | MBUS_PIPE_SELECT_MASK;
-	wr(MBUS_CTL, (rd(MBUS_CTL) & ~mbusMask) | (v.mbusCtl & mbusMask));
+	const uint32_t mbusPrev = rd(MBUS_CTL);
+	const uint32_t mbusNext = (mbusPrev & ~mbusMask) | (v.mbusCtl & mbusMask);
+	wr(MBUS_CTL, mbusNext);
 	wr(PIPE_MBUS_DBOX_CTL(fPipe), v.dboxA);
 	for (int s = 0; s < kNumSlices; s++) wr(DBUF_CTL_S(s), (rd(DBUF_CTL_S(s)) & ~DBUF_MIN_TRACKER_MASK) | (v.dbufCtl[s] & DBUF_MIN_TRACKER_MASK));
+	if (fUma && v.pipeADdbShrunk) {
+		auto waitPipeAVbl = [this]() -> bool {
+			if (fVrrOn) push(6);
+			const uint32_t f0 = rd(FRMCOUNT(fPipe));
+			for (int t = 0; t < 50; t++) {
+				IOSleep(1);
+				const uint32_t f1 = rd(FRMCOUNT(fPipe));
+				if (f1 != ~0u && f1 != f0) return true;
+			}
+			return false;
+		};
+		if (mbusPrev != mbusNext) (void)waitPipeAVbl();
+		// Pass 1 (overlap-free): move cursor back to its original S3/S4 range first so S1+S2 top blocks are freed.
+		// Never write 0 to CUR_BUF_CFG while the hardware cursor is active; reconstruct from v.pipeACurDdb if needed.
+		bool movedCur = false;
+		uint32_t restoredCurCfg = v.pipeACurBufCfg;
+		if (fCurReady && fCurLock) {
+			IOSimpleLockLock(fCurLock);
+			fCurDdb = v.pipeACurDdb;
+			const bool curActive = fCurWm || ((rd(CURCNTR(fPipe)) & 0x27u) != 0u);
+			if (curActive && restoredCurCfg == 0u && v.pipeACurDdb) {
+				restoredCurCfg = ((v.pipeACurDdb + kCurDdbBlocks - 1u) << 16) | v.pipeACurDdb;
+			}
+			if (curActive && restoredCurCfg != rd(CUR_BUF_CFG(fPipe))) {
+				wr(CUR_BUF_CFG(fPipe), restoredCurCfg);
+				wr(CURBASE(fPipe), rd(CURBASE(fPipe)));
+				movedCur = true;
+			}
+			IOSimpleLockUnlock(fCurLock);
+			if (movedCur && !waitPipeAVbl()) {
+				FBLOG("second pipe (MTL): timed out waiting for pipe A cursor DDB restore vblank");
+			}
+		}
+		// Pass 2: expand Plane 1 DDB and restore original watermarks.
+		fLinearWm = v.pipeALinearWm;
+		fTileWm = v.pipeATileWm;
+		fTileWm8 = v.pipeATileWm8;
+		fUmaPlaneDdb = v.pipeAUmaPlaneDdb;
+		for (unsigned i = 0; i < 9; ++i) {
+			const uint32_t wmVal = fLayoutRgha ? fTileWm8.reg[i] : (fLayoutTile4 ? fTileWm.reg[i] : fLinearWm.reg[i]);
+			wr(umaWmAddress(i), wmVal ? wmVal : v.pipeAPlaneWm[i]);
+		}
+		wr(PLANE_BUF_CFG1(fPipe), v.pipeAPlaneBufCfg);
+		wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
+		if (!waitPipeAVbl()) FBLOG("second pipe (MTL): timed out waiting for pipe A plane DDB restore vblank");
+		FBLOG("second pipe (MTL): restored pipe A DDB 0x%08x (cursor 0x%08x)", v.pipeAPlaneBufCfg, restoredCurCfg);
+	}
 	if (fPipeBPw) {
 		dssPipeGating(pipePowerWell(pipeB), true);   // hsw_power_well_pre_disable, before the well goes
 		wr(HSW_PWR_WELL_CTL2, rd(HSW_PWR_WELL_CTL2) & ~fPipeBPw);
@@ -7844,10 +8112,8 @@ void IntelXeFramebuffer::pipeBGlobalsBack(int pipeB)
 	uint8_t slices = 0;
 	for (int s = 0; s < kNumSlices; s++) if (v.dbufCtl[s] & DBUF_POWER_REQUEST) slices = (uint8_t)(slices | (1u << s));
 	dbufSlicesSet(slices);
-	Port p;
-	if (portInfo(fPipeBOut.port, &p) && !(v.aux & AUX_POWER_REQUEST)) wr(p.aux, rd(p.aux) & ~AUX_POWER_REQUEST);
 	(void)pmdemandProgram(v.pmd0, v.pmd1, "second pipe off");
-	fPipeBSaved.valid = false;
+	fPipeBSaved = {};
 	FBLOG("second pipe: pipe %c's global state put back (MBUS_CTL 0x%08x, DBOX 0x%08x, slices 0x%x)", 'A' + pipeB, rd(MBUS_CTL),
 	      rd(PIPE_MBUS_DBOX_CTL(fPipe)), slices);
 }
@@ -7855,16 +8121,19 @@ void IntelXeFramebuffer::pipeBGlobalsBack(int pipeB)
 // Light the second pipe on the scanned DP sink. The order is intel_atomic_commit_tail's for a commit that adds a pipe
 // while pipe A keeps running: PMDEMAND pre (max of old and new), the pipe's power well (its power domains), the union of
 // DBUF slices (intel_dbuf_pre_plane_update), MBUS unjoin (intel_dbuf_mbus_post_ddb_update: min tracker, DBOX of every
-// active pipe, MBUS_CTL, a vblank on pipe A; pipe A's own DDB and watermarks stay, computePlan checked they fit), then
-// hsw_crtc_enable on the new pipe (IntelXeLink kEnableNew), then PMDEMAND post. A failure takes it all back. Caller
-// holds fPipeBLock. Returns 0 or an errno.
+// active pipe, MBUS_CTL, a vblank on pipe A; on MTL if pipe A DDB exceeds S1+S2, safely shrink and latch pipe A DDB
+// before MBUS unjoin), then hsw_crtc_enable on the new pipe (IntelXeLink kEnableNew), then PMDEMAND post. A failure
+// takes it all back. Caller holds fPipeBLock. Returns 0 or an errno.
 int IntelXeFramebuffer::pipeBOn(const char *why)
 {
 	using namespace intelxeplan;
 	if (!fPipeBAllowed) return EPERM;
 	if (!fRegs || fPipe < 0 || fStopping) return ENODEV;
 	if (fPipeB >= 0) return 0;
-	if (fSysSuspended || fDpmsDown) { FBLOG("second pipe: %s: not now (%s)", why, fSysSuspended ? "system sleep" : "display powered down"); return EBUSY; }
+	if (fSysSuspended || fRestorePending || fDpmsDown) {
+		FBLOG("second pipe: %s: not now (%s)", why, fSysSuspended ? "system sleep" : fRestorePending ? "wake restore pending" : "display powered down");
+		return EBUSY;
+	}
 	int ci = -1;
 	for (int i = 0; i < kNumPorts && ci < 0; i++) if (!fConn[i].panel && fConn[i].dp && fConn[i].modeOk) ci = i;
 	if (ci < 0) { FBLOG("second pipe: %s: no DP sink with a usable mode", why); return ENODEV; }
@@ -7879,7 +8148,9 @@ int IntelXeFramebuffer::pipeBOn(const char *why)
 	int err = 0;
 	dispLock();
 	planLive(s, pb);
-	const Request q = { pb, c.port, c.mode, umin(rateFromBwCode(c.dpcd[1]), 810000), umin(c.dpcd[2] & 0x1Fu, 4) };
+	uint32_t maxLanes = umin(c.dpcd[2] & 0x1Fu, 4);
+	if (fUma && c.tcMaxLanes) maxLanes = umin(maxLanes, c.tcMaxLanes);
+	const Request q = { pb, c.port, c.mode, umin(rateFromBwCode(c.dpcd[1]), 810000), maxLanes, fUma, fCdclkKhz };
 	const int e = computePlan(*s, q, pl);
 	Port port;
 	(void)portInfo(c.port, &port);
@@ -7887,65 +8158,223 @@ int IntelXeFramebuffer::pipeBOn(const char *why)
 		FBLOG("second pipe: %s: %s %ux%u refused: %s", why, port.name, w, h, errName(e));
 		err = EINVAL;
 	} else {
-		IntelXeLink::NewOutput n = {};
-		n.port = c.port; n.pipe = pb; n.lanes = (int)pl->b.link.lanes; n.clock = (int)pl->b.link.rate;
-		n.ssc = (rd(portClockCtl(pl->portA.port)) & SSC_ENABLE_PLLB) && (c.dpcd[3] & 1);   // the VBT's SSC (as on pipe A) and sink downspread
-		const TimingRegs &tr = pl->b.regs;
-		n.funcBpcSync = tr.funcSync;   // BPC_8 = 0
-		n.htotal = tr.htotal; n.hblank = tr.hblank; n.hsync = tr.hsync; n.vtotal = tr.vtotal; n.vblank = tr.vblank; n.vsync = tr.vsync;
-		n.vsyncshift = tr.vsyncshift; n.scl = tr.scl; n.mult = tr.mult;
-		n.dataM = dataMReg(pl->b.mn); n.dataN = pl->b.mn.dataN; n.linkM = pl->b.mn.linkM; n.linkN = pl->b.mn.linkN;
-		n.pipesrc = tr.pipesrc; n.pipeMisc = kPipeMisc; n.pipeChickenSet = kPipeChickenSet; n.transconf = 0;
-		n.linetime = pl->b.linetime; n.msaMisc = kMsaMisc;
-		n.planeCtl = rd(PLANE_CTL(fPipe)) | kEnable;
-		if (fTen) n.planeCtl = xepanel::format(n.planeCtl, false);   // the panel's plane format: linear XRGB8888
-		n.planeStride = rb / 64; n.planeSize = (h - 1) << 16 | (w - 1); n.planeSurf = fPipeBGgtt; n.planeColorCtl = kPlaneColorCtl;
-		n.planeBufCfg = pl->b.wm.regBufCfg; n.planeWmTrans = pl->b.wm.regTrans; n.curBufCfg = pl->b.wm.regCurBufCfg;
-		for (int l = 0; l < 8; l++) n.planeWm[l] = pl->b.wm.regWm[l];
-		// what goes back if anything fails or when the pipe goes
-		fPipeBSaved.pmd0 = s->pmd0; fPipeBSaved.pmd1 = s->pmd1; fPipeBSaved.mbusCtl = s->mbusCtl; fPipeBSaved.dboxA = s->dbox[fPipe];
-		for (int i = 0; i < kNumSlices; i++) fPipeBSaved.dbufCtl[i] = s->dbufCtl[i];
-		fPipeBSaved.aux = rd(port.aux);
-		fPipeBSaved.valid = true;
-		fPipeBOut = n;
-		const uint32_t underruns = fIrqUnderruns, iirA = rd(DE_PIPE_IIR(fPipe));
-		FBLOG("second pipe: %s: %s %ux%u %u kHz on pipe %c, link %u kHz x%u, DDB %u-%u (bank +%u), slices 0x%x -> 0x%x, MBUS %s -> %s",
-		      why, port.name, w, h, c.mode.clock, 'A' + pb, pl->b.link.rate, pl->b.link.lanes, pl->b.ddb.start, pl->b.ddb.end,
-		      pl->b.mbusOffset, pl->slicesNow, pl->slicesAfter, pl->joinedNow ? "joined" : "unjoined", pl->joinedAfter ? "joined" : "unjoined");
-		bool ok = pmdemandProgram(pl->pmd0Pre, pl->pmd1Pre, "second pipe, before");
-		ok = ok && powerWellOn(pl->pwIdx);
-		if (ok) {
-			dbufSlicesSet((uint8_t)(pl->slicesNow | pl->slicesAfter));
-			for (int i = 0; i < kNumSlices; i++) wr(DBUF_CTL_S(i), (rd(DBUF_CTL_S(i)) & ~DBUF_MIN_TRACKER_MASK) | pl->trackerAfter << 16);
-			wr(PIPE_MBUS_DBOX_CTL(fPipe), mbusDboxCtl(pl->joinedAfter));
-			wr(PIPE_MBUS_DBOX_CTL(pb), mbusDboxCtl(pl->joinedAfter));
-			if (rd(MBUS_CTL) != pl->mbusCtlAfter) {
-				wr(MBUS_CTL, pl->mbusCtlAfter);
-				const uint32_t f0 = rd(FRMCOUNT(fPipe));   // intel_crtc_wait_for_next_vblank on pipe A
-				for (int t = 0; t < 50 && rd(FRMCOUNT(fPipe)) == f0; t++) IOSleep(1);
+		// Pre-validate Pipe A DDB shrink (if needed on MTL) before mutating any hardware register.
+		bool doShrink = false;
+		uint32_t shrinkPlaneCfg = 0, shrinkCurCfg = 0, shrinkCurStart = 0;
+		intelxeuma::Watermarks shrinkLinWm = {}, shrinkTileWm = {};
+		xehdr::Watermarks shrinkTileWm8 = {};
+		if (fUma && pl->aNeedsDdbShrink) {
+			if (fBlanked) {
+				FBLOG("second pipe (MTL): pipe A is blanked, refusing DDB shrink");
+				err = EBUSY;
+			} else if (fCurReady) {
+				const uint32_t end = pl->a2.ddb.end;
+				if (end <= kCurDdbBlocks + 64u) { err = EINVAL; }
+				else {
+					shrinkCurStart = end - kCurDdbBlocks;
+					shrinkCurCfg = ((end - 1u) << 16) | shrinkCurStart;
+					shrinkPlaneCfg = ((shrinkCurStart - 1u) << 16) | pl->a2.ddb.start;
+				}
+			} else {
+				const uint32_t end = pl->a2.ddb.end;
+				shrinkCurCfg = 0;
+				shrinkPlaneCfg = ((end - 1u) << 16) | pl->a2.ddb.start;
 			}
-			wr(port.aux, rd(port.aux) | AUX_POWER_REQUEST);   // kept while the pipe is lit
-			IODelay(1200);
-			AuxCtx ctx = { this, port.aux };
-			IntelXeLink link(fRegs, port.aux, dpcdAtThunk, &ctx);
-			const int r = link.runNew(IntelXeLink::kEnableNew, n);
-			if (r) {
-				FBLOG("second pipe: enable failed (%d, debug.intelxefb_linklog has the steps): taking it down", r);
-				AuxCtx ctx2 = { this, port.aux };
-				IntelXeLink undo(fRegs, port.aux, dpcdAtThunk, &ctx2);
-				(void)undo.runNew(IntelXeLink::kDisableNew, n);
-				ok = false;
+			if (!err) {
+				const uint32_t avail = intelxeuma::planeBlocks(shrinkPlaneCfg);
+				const Latency lat = latencyFromRegs(s->lat01, s->lat23, s->lat45, s->latSagv);
+				const uint32_t curNeed = cursorAlloc(pl->a.t.clock, pl->a.t.htotal, lat, 2, /*hwSagvWm=*/true);
+				PipeWm aWm = {};
+				if (!pipeWm(pl->a.t, fModeW ? fModeW : pl->a.t.hdisplay, lat, Ddb{ 0, avail + curNeed }, 2, &aWm, /*hwSagvWm=*/true)) {
+					FBLOG("second pipe (MTL): pipe A linear WM does not fit shrunk DDB (%u blocks)", avail);
+					err = EINVAL;
+				} else {
+					for (int l = 0; l < 8; l++) shrinkLinWm.reg[l] = aWm.regWm[l];
+					shrinkLinWm.reg[8] = aWm.regTrans;
+					if (fLayoutTile4 && !fLayoutRgha) {
+						if (!intelxeuma::computeTile4Wm(shrinkLinWm, fModeW, fModeRB, fHT, (uint32_t)(fPclkCur / 1000), avail, shrinkTileWm)) {
+							FBLOG("second pipe (MTL): pipe A Tile4 WM does not fit shrunk DDB (%u blocks)", avail);
+							err = EINVAL;
+						}
+					} else {
+						(void)intelxeuma::computeTile4Wm(shrinkLinWm, fModeW, fModeRB, fHT, (uint32_t)(fPclkCur / 1000), avail, shrinkTileWm);
+					}
+					if (!err && fLayoutRgha) {
+						xehdr::Watermarks linH = {};
+						for (unsigned i = 0; i < 9; ++i) linH.reg[i] = shrinkLinWm.reg[i];
+						const uint32_t p8 = fPlanePitch ? fPlanePitch : (fModeW * 8u);
+						if (!xehdr::computeTile4Wm(linH, fModeW, p8, 8u, fHT, (uint32_t)(fPclkCur / 1000), avail, shrinkTileWm8)) {
+							FBLOG("second pipe (MTL): pipe A RGhA Tile4 WM does not fit shrunk DDB (%u blocks)", avail);
+							err = EINVAL;
+						}
+					}
+					if (!err) doShrink = true;
+				}
 			}
 		}
-		if (ok) {
-			(void)pmdemandProgram(pl->pmd0Post, pl->pmd1Post, "second pipe, after");
-			fPipeB = pb; fPipeBConn = ci;
-		} else {
-			pipeBGlobalsBack(pb);
-			err = EIO;
+		if (!err) {
+			IntelXeLink::NewOutput n = {};
+			n.port = c.port; n.pipe = pb; n.lanes = (int)pl->b.link.lanes; n.clock = (int)pl->b.link.rate;
+			n.ssc = (rd(portClockCtl(pl->portA.port)) & SSC_ENABLE_PLLB) && (c.dpcd[3] & 1);   // the VBT's SSC (as on pipe A) and sink downspread
+			const TimingRegs &tr = pl->b.regs;
+			n.funcBpcSync = tr.funcSync;   // BPC_8 = 0
+			n.htotal = tr.htotal; n.hblank = tr.hblank; n.hsync = tr.hsync; n.vtotal = tr.vtotal; n.vblank = tr.vblank; n.vsync = tr.vsync;
+			n.vsyncshift = tr.vsyncshift; n.scl = tr.scl; n.mult = tr.mult;
+			n.dataM = dataMReg(pl->b.mn); n.dataN = pl->b.mn.dataN; n.linkM = pl->b.mn.linkM; n.linkN = pl->b.mn.linkN;
+			n.pipesrc = tr.pipesrc; n.pipeMisc = kPipeMisc; n.pipeChickenSet = kPipeChickenSet; n.transconf = 0;
+			n.linetime = pl->b.linetime; n.msaMisc = kMsaMisc;
+			n.planeCtl = rd(PLANE_CTL(fPipe)) | kEnable;
+			if (fUma) {
+				// Pipe A may run Tile4 + 10-bit l10r or FP16 RGhA; Pipe B always scans out linear XRGB8888 (BGRX).
+				n.planeCtl &= ~(xehdr::kPlaneCtlFormatMask | xehdr::kPlaneCtlOrderRgbx | (7u << 10) | (1u << 9));
+				n.planeCtl |= xehdr::kPlaneCtlFormatXrgb8888;
+			} else if (fTen) {
+				n.planeCtl = xepanel::format(n.planeCtl, false);   // the panel's plane format: linear XRGB8888
+			}
+			n.planeStride = rb / 64; n.planeSize = (h - 1) << 16 | (w - 1); n.planeSurf = fPipeBGgtt; n.planeColorCtl = kPlaneColorCtl;
+			n.planeBufCfg = pl->b.wm.regBufCfg; n.planeWmTrans = pl->b.wm.regTrans; n.curBufCfg = pl->b.wm.regCurBufCfg;
+			for (int l = 0; l < 8; l++) n.planeWm[l] = pl->b.wm.regWm[l];
+			// what goes back if anything fails or when the pipe goes
+			fPipeBSaved = {};
+			fPipeBSaved.pmd0 = s->pmd0; fPipeBSaved.pmd1 = s->pmd1; fPipeBSaved.mbusCtl = s->mbusCtl; fPipeBSaved.dboxA = s->dbox[fPipe];
+			for (int i = 0; i < kNumSlices; i++) fPipeBSaved.dbufCtl[i] = s->dbufCtl[i];
+			fPipeBSaved.auxRequested = false;
+			fPipeBSaved.tcPort = -1;
+			fPipeBSaved.valid = true;
+			fPipeBOut = n;
+			const uint32_t underruns = fIrqUnderruns, iirA = rd(DE_PIPE_IIR(fPipe));
+			FBLOG("second pipe: %s: %s %ux%u %u kHz on pipe %c, link %u kHz x%u, DDB %u-%u (bank +%u), slices 0x%x -> 0x%x, MBUS %s -> %s%s",
+			      why, port.name, w, h, c.mode.clock, 'A' + pb, pl->b.link.rate, pl->b.link.lanes, pl->b.ddb.start, pl->b.ddb.end,
+			      pl->b.mbusOffset, pl->slicesNow, pl->slicesAfter, pl->joinedNow ? "joined" : "unjoined", pl->joinedAfter ? "joined" : "unjoined",
+			      doShrink ? " (shrinking pipe A DDB to S1+S2)" : "");
+			auto waitPipeAVbl = [this]() -> bool {
+				if (fVrrOn) push(6);
+				const uint32_t f0 = rd(FRMCOUNT(fPipe));
+				for (int t = 0; t < 50; t++) {
+					IOSleep(1);
+					const uint32_t f1 = rd(FRMCOUNT(fPipe));
+					if (f1 != ~0u && f1 != f0) return true;
+				}
+				return false;
+			};
+			bool ok = true;
+			// Shrink Pipe A DDB into S1+S2 in two overlap-free passes BEFORE MBUS unjoin!
+			if (doShrink) {
+				if (fPsrState.active) (void)psrDisableLocked("pipeb-ddb-shrink");
+				fPipeBSaved.pipeAPlaneBufCfg = rd(PLANE_BUF_CFG1(fPipe));
+				fPipeBSaved.pipeACurBufCfg = rd(CUR_BUF_CFG(fPipe));
+				for (unsigned i = 0; i < 9; ++i) fPipeBSaved.pipeAPlaneWm[i] = rd(umaWmAddress(i));
+				fPipeBSaved.pipeAUmaPlaneDdb = fUmaPlaneDdb;
+				fPipeBSaved.pipeACurDdb = fCurDdb;
+				fPipeBSaved.pipeALinearWm = fLinearWm;
+				fPipeBSaved.pipeATileWm = fTileWm;
+				fPipeBSaved.pipeATileWm8 = fTileWm8;
+				// Mark shrunk before mutating registers so any abort/timeout restores cleanly via pipeBGlobalsBack.
+				fPipeBSaved.pipeADdbShrunk = true;
+				// Pass 1: shrink Plane 1 into [0..shrinkCurStart-1] and wait 1 vblank so Plane 1 releases top blocks.
+				fLinearWm = shrinkLinWm;
+				if (shrinkTileWm.reg[0]) fTileWm = shrinkTileWm;
+				if (shrinkTileWm8.reg[0]) fTileWm8 = shrinkTileWm8;
+				fUmaPlaneDdb = shrinkPlaneCfg;
+				for (unsigned i = 0; i < 9; ++i) {
+					const uint32_t wmVal = fLayoutRgha ? fTileWm8.reg[i] : (fLayoutTile4 ? fTileWm.reg[i] : fLinearWm.reg[i]);
+					wr(umaWmAddress(i), wmVal);
+				}
+				wr(PLANE_BUF_CFG1(fPipe), shrinkPlaneCfg);
+				wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
+				if (!waitPipeAVbl()) {
+					FBLOG("second pipe (MTL): pipe A DDB shrink pass 1 vblank timeout, aborting");
+					ok = false;
+				}
+				// Pass 2: move hardware cursor into the now-free top of S1+S2 and wait 1 vblank before MBUS unjoin.
+				// If hardware cursor is not armed yet (!fCurWm && HW off), only update fCurDdb without arming CURBASE.
+				if (ok && fCurReady && fCurLock) {
+					bool armedCur = false;
+					IOSimpleLockLock(fCurLock);
+					fCurDdb = shrinkCurStart;
+					const bool curActive = fCurWm || ((rd(CURCNTR(fPipe)) & 0x27u) != 0u);
+					if (curActive && shrinkCurCfg != rd(CUR_BUF_CFG(fPipe))) {
+						wr(CUR_BUF_CFG(fPipe), shrinkCurCfg);
+						wr(CURBASE(fPipe), rd(CURBASE(fPipe)));
+						armedCur = true;
+					}
+					IOSimpleLockUnlock(fCurLock);
+					if (armedCur && !waitPipeAVbl()) {
+						FBLOG("second pipe (MTL): pipe A DDB shrink pass 2 cursor vblank timeout, aborting");
+						ok = false;
+					}
+				}
+			}
+			const uint8_t both = (uint8_t)((1u << fPipe) | (1u << pb));
+			ok = ok && pmdemandProgram(pl->pmd0Pre, pl->pmd1Pre, "second pipe, before");
+			ok = ok && powerWellOn(pl->pwIdx);
+			if (ok) {
+				dbufSlicesSet((uint8_t)(pl->slicesNow | pl->slicesAfter));
+				for (int i = 0; i < kNumSlices; i++) wr(DBUF_CTL_S(i), (rd(DBUF_CTL_S(i)) & ~DBUF_MIN_TRACKER_MASK) | pl->trackerAfter << 16);
+				wr(PIPE_MBUS_DBOX_CTL(fPipe), mbusDboxCtl(pl->joinedAfter, fUma, xelpdpIsOnlyPipePerDbufBank(fPipe, both)));
+				wr(PIPE_MBUS_DBOX_CTL(pb), mbusDboxCtl(pl->joinedAfter, fUma, xelpdpIsOnlyPipePerDbufBank(pb, both)));
+				if (rd(MBUS_CTL) != pl->mbusCtlAfter) {
+					wr(MBUS_CTL, pl->mbusCtlAfter);
+					(void)waitPipeAVbl();   // intel_crtc_wait_for_next_vblank on pipe A
+				}
+				if (fUma && c.port >= kPortTc1) {
+					const int tcPort = c.port - kPortTc1;
+					auto rdFn = [this](uint32_t off) { return rd(off); };
+					auto wrFn = [this](uint32_t off, uint32_t val) { wr(off, val); };
+					auto delayFn = [](uint32_t us) { if (us >= 1000u) IOSleep((us + 999u) / 1000u); else IODelay(us); };
+					intelxetc::TcConnectResult tcRes = {};
+					if (!intelxetc::tcPhyConnect(tcPort, rdFn, wrFn, delayFn, &tcRes)) {
+						FBLOG("second pipe (MTL): %s: TCSS connect failed (%s)", port.name, tcRes.failReason);
+						ok = false;
+					} else if (tcRes.maxLanes < (uint8_t)n.lanes) {
+						FBLOG("second pipe (MTL): %s: pin %s maxLanes %u < link lanes %d", port.name,
+						      intelxetc::pinAssignmentName(tcRes.pin), (unsigned)tcRes.maxLanes, n.lanes);
+						intelxetc::tcPhyDisconnect(tcPort, rdFn, wrFn, delayFn);
+						ok = false;
+					} else {
+						fPipeBSaved.tcOwned = true;
+						fPipeBSaved.tcPort = tcPort;
+						n.ownedLaneMask = tcRes.ownedLaneMask;
+						n.reversalValid = true;
+						n.reversal = false; // HW TCSS mux handles DP-Alt cable orientation; never set PHY/DDI reversal
+						n.isMtlTc = true;
+						fPipeBOut = n;
+					}
+				}
+				if (ok) {
+					const uint32_t auxBefore = rd(port.aux);
+					if (auxBefore == ~0u) {
+						FBLOG("second pipe: %s: AUX_CH_CTL 0x%x reads 0xFFFFFFFF (unpowered)", port.name, port.aux);
+						ok = false;
+					} else if (!(auxBefore & AUX_POWER_REQUEST)) {
+						wr(port.aux, auxBefore | AUX_POWER_REQUEST);   // kept while the pipe is lit
+						fPipeBSaved.auxRequested = true;
+						IODelay(1200);
+					}
+				}
+				if (ok) {
+					AuxCtx ctx = { this, port.aux };
+					IntelXeLink link(fRegs, port.aux, dpcdAtThunk, &ctx);
+					const int r = link.runNew(IntelXeLink::kEnableNew, n);
+					if (r) {
+						FBLOG("second pipe: enable failed (%d, debug.intelxefb_linklog has the steps): taking it down", r);
+						AuxCtx ctx2 = { this, port.aux };
+						IntelXeLink undo(fRegs, port.aux, dpcdAtThunk, &ctx2);
+						(void)undo.runNew(IntelXeLink::kDisableNew, n);
+						ok = false;
+					}
+				}
+			}
+			if (ok) {
+				(void)pmdemandProgram(pl->pmd0Post, pl->pmd1Post, "second pipe, after");
+				fPipeB = pb; fPipeBConn = ci;
+			} else {
+				pipeBGlobalsBack(pb);
+				err = EIO;
+			}
+			const uint32_t iirA2 = rd(DE_PIPE_IIR(fPipe));
+			FBLOG("second pipe: %s; pipe A underruns %u -> %u, PIPE_IIR 0x%08x -> 0x%08x", ok ? "lit" : "NOT lit", underruns, fIrqUnderruns, iirA, iirA2);
 		}
-		const uint32_t iirA2 = rd(DE_PIPE_IIR(fPipe));
-		FBLOG("second pipe: %s; pipe A underruns %u -> %u, PIPE_IIR 0x%08x -> 0x%08x", ok ? "lit" : "NOT lit", underruns, fIrqUnderruns, iirA, iirA2);
 	}
 	dispUnlock();
 	IOFree(s, sizeof *s);
@@ -8000,14 +8429,16 @@ void IntelXeFramebuffer::pipeBPublishOffline()
 void IntelXeFramebuffer::pipeBPublish(const Conn &c)
 {
 	const uint32_t rb = (c.mode.hdisplay * 4 + 63) & ~63u;
+	const IOPhysicalAddress phys = fUma ? (IOPhysicalAddress)0 : fBarBase + (IOPhysicalAddress)fPipeBDpa;
+	IOBufferMemoryDescriptor *mem = fUma ? fPipeBUma : nullptr;
 	if (fSecond) {
-		const bool changed = fSecond->configure(this, fPipeB, c.mode, rb, fBarBase + (IOPhysicalAddress)fPipeBDpa, fPipeBMap, c.edid, c.edidLen);
+		const bool changed = fSecond->configure(this, fPipeB, c.mode, rb, phys, fPipeBMap, c.edid, c.edidLen, mem);
 		fSecond->setConnected(true, changed);
 		return;
 	}
 	IntelXeFramebufferPipe *f = OSTypeAlloc(IntelXeFramebufferPipe);
 	if (!f || !f->init()) { OSSafeReleaseNULL(f); FBLOG("second framebuffer: no memory"); return; }
-	(void)f->configure(this, fPipeB, c.mode, rb, fBarBase + (IOPhysicalAddress)fPipeBDpa, fPipeBMap, c.edid, c.edidLen);
+	(void)f->configure(this, fPipeB, c.mode, rb, phys, fPipeBMap, c.edid, c.edidLen, mem);
 	f->setConnected(true);   // not started yet: no interrupt, IOGraphics reads it at its open
 	if (!f->attach(fPCI)) { f->release(); FBLOG("second framebuffer: attach failed"); return; }
 	if (!f->start(fPCI)) { f->detach(fPCI); f->release(); FBLOG("second framebuffer: start failed (the pipe stays lit, unused)"); return; }
@@ -8050,7 +8481,7 @@ void IntelXeFramebuffer::pipeBBlank(bool off)
 // for a new one
 void IntelXeFramebuffer::pipeBWork()
 {
-	if (fStopping || !fPipeBAllowed || fPipe < 0 || fSysSuspended || !fPipeBLock) return;
+	if (fStopping || !fPipeBAllowed || fPipe < 0 || fSysSuspended || fRestorePending || !fPipeBLock) return;
 	IOSleep(500);   // a sink's AUX after its hotplug pulse (replugFire waits as long)
 	if (fStopping) return;
 	IOLockLock(fPipeBLock);
@@ -8089,29 +8520,48 @@ int IntelXeFramebuffer::pipeBCommand(int v)
 // written, no AUX transaction: the connectors are the last scan's (only with -intelxefb_pipeb).
 int IntelXeFramebuffer::pipeBPlanText(char *b, int n)
 {
-	if (fUma) return snprintf(b, (size_t)n, "internal eDP only");
 	using namespace intelxeplan;
 	Txt t = { b, n, 0 };
 	b[0] = 0;
-	if (!fRegs || fPipe < 0) { t.p("no pipe adopted\n"); return t.len; }
+	if (!fRegs || fPipe < 0 || fStopping || fSysSuspended || fRestorePending) { t.p("no active pipe adopted\n"); return t.len; }
 	LiveState *s = (LiveState *)IOMallocZero(sizeof(LiveState));
 	Plan *pl = (Plan *)IOMallocZero(sizeof(Plan));
 	if (!s || !pl) { if (s) IOFree(s, sizeof *s); if (pl) IOFree(pl, sizeof *pl); t.p("no memory\n"); return t.len; }
+	dispLock();
+	if (!fRegs || fPipe < 0 || fStopping || fSysSuspended || fRestorePending) {
+		dispUnlock();
+		IOFree(s, sizeof *s);
+		IOFree(pl, sizeof *pl);
+		t.p("no active pipe adopted\n");
+		return t.len;
+	}
 	const int pb = fPipe == 0 ? 1 : 0;
 	planLive(s, pb);
-	t.p("second-pipe plan -- dry run: registers read, nothing written, no AUX (Linux v6.18 arithmetic, docs/design/DESIGN-second-pipe.md)\n");
-	t.p("knob -intelxefb_pipeb: %s; second pipe: %s; second framebuffer: %s\n", fPipeBAllowed ? "on" : "off", fPipeB >= 0 ? "lit" : "off",
+	const uint32_t sdeLive = rd(SDEISR) & kHpdPins;
+	const uint32_t picaLive = fUma ? rd(intelxetc::kPicaInterruptIsr) : 0u;
+	const uint32_t pipeMsaLive = rd(TR_(fPipe, 0x60410));
+	const uint32_t pipeMiscLive = rd(TR_(fPipe, 0x70030));
+	dispUnlock();
+	t.p("second-pipe plan (%s) -- dry run: registers read, nothing written, no AUX (Linux v6.18 arithmetic, docs/design/DESIGN-second-pipe.md)\n",
+	    fUma ? "MTL Display 14.00 UMA" : "BMG Display 14.01 dGPU");
+	t.p("knob %s: %s; second pipe: %s; second framebuffer: %s\n", fUma ? "intelxefb_tc=1 / -intelxefb_pipeb" : "-intelxefb_pipeb",
+	    fPipeBAllowed ? "on" : "off", fPipeB >= 0 ? "lit" : "off",
 	    !fSecond ? "not published" : fSecond->connected() ? "published, connected" : "published, disconnected");
 	if (fConnScanned) {
 		for (int i = 0; i < kNumPorts; i++) {
 			const Conn &c = fConn[i];
 			Port p; (void)portInfo(kPorts[i], &p);
 			t.p("  %-3s %s%s", p.name, c.panel ? "the panel" : c.live ? "live" : "-", c.dp ? ", DP" : "");
+			if (fUma && c.tcMaxLanes) t.p(" [pin=%s owned=0x%x flip=%u]", intelxetc::pinAssignmentName(c.tcPin), (unsigned)c.tcOwnedLaneMask, (unsigned)c.tcCableFlipped);
 			if (c.dp) t.p(" rev %x max 0x%02x x%u, \"%s\", %s %ux%u %u kHz", c.dpcd[0], c.dpcd[1], c.dpcd[2] & 0x1F, c.name,
 			              c.modeOk ? "mode" : "NO mode", c.mode.hdisplay, c.mode.vdisplay, c.mode.clock);
 			t.p("\n");
 		}
-	} else t.p("connectors: not scanned (knob off); SDEISR hotplug live 0x%08x\n", rd(SDEISR) & kHpdPins);
+	} else if (fUma) {
+		t.p("connectors: not scanned (knob off); PICAINTERRUPT_ISR 0x%08x, SDEISR hotplug live 0x%08x\n", picaLive, sdeLive);
+	} else {
+		t.p("connectors: not scanned (knob off); SDEISR hotplug live 0x%08x\n", sdeLive);
+	}
 	// the request
 	char spec[sizeof gPipeBMode];
 	strlcpy(spec, gPipeBMode, sizeof spec);
@@ -8158,8 +8608,12 @@ int IntelXeFramebuffer::pipeBPlanText(char *b, int n)
 		}
 	}
 	uint32_t rate = 810000, lanes = 4;
-	if (c) { rate = umin(rateFromBwCode(c->dpcd[1]), 810000); lanes = umin(c->dpcd[2] & 0x1Fu, 4); }
-	const Request q = { pb, port, mode, rate, lanes };
+	if (c) {
+		rate = umin(rateFromBwCode(c->dpcd[1]), 810000);
+		lanes = umin(c->dpcd[2] & 0x1Fu, 4);
+		if (fUma && c->tcMaxLanes) lanes = umin(lanes, c->tcMaxLanes);
+	}
+	const Request q = { pb, port, mode, rate, lanes, fUma, fCdclkKhz };
 	const int e = computePlan(*s, q, pl);
 	// pipe A
 	const PipePlan &a = pl->a;
@@ -8178,7 +8632,7 @@ int IntelXeFramebuffer::pipeBPlanText(char *b, int n)
 		    a.regs.htotal, a.regs.hblank, a.regs.hsync, a.regs.vtotal, a.regs.vblank, a.regs.vsync, a.regs.scl, a.regs.pipesrc,
 		    same(a.regs.hblank, s->hblank), same(a.regs.vblank, s->vblank));
 		t.p("  WM_LINETIME live 0x%x Linux 0x%x [%s]; TRANS_MSA_MISC 0x%x (Linux 0x%x); PIPE_MISC 0x%x (Linux 0x%x)\n", s->linetime & 0x1FF,
-		    a.linetime, same(s->linetime & 0x1FF, a.linetime), rd(TR_(fPipe, 0x60410)), kMsaMisc, rd(TR_(fPipe, 0x70030)), kPipeMisc);
+		    a.linetime, same(s->linetime & 0x1FF, a.linetime), pipeMsaLive, kMsaMisc, pipeMiscLive, kPipeMisc);
 		const Latency lat = latencyFromRegs(s->lat01, s->lat23, s->lat45, s->latSagv);
 		t.p("  latency us %u %u %u %u %u %u %u %u, SAGV block %u us (MTL_LATENCY 0x%08x 0x%08x 0x%08x, SAGV 0x%08x)\n", lat.us[0], lat.us[1],
 		    lat.us[2], lat.us[3], lat.us[4], lat.us[5], lat.us[6], lat.us[7], lat.sagvUs, s->lat01, s->lat23, s->lat45, s->latSagv);
@@ -8187,14 +8641,23 @@ int IntelXeFramebuffer::pipeBPlanText(char *b, int n)
 		t.p("  DDB Linux, one pipe: pipe %u-%u, plane 1 %u-%u, cursor %u-%u (%u blocks), level %d fits, vblank allows %d, SAGV WM %s\n",
 		    a.ddb.start, a.ddb.end, a.wm.plane.start, a.wm.plane.end, a.wm.cursor.start, a.wm.cursor.end, a.wm.cursorBlocks, a.wm.ddbLevel,
 		    a.wm.vblankMaxLevel, a.wm.useSagv ? "used" : "not used");
-		for (int l = 0; l < kWmLevels; l++) {
-			const uint32_t lin = wmReg(a.wm.wm[l]), sg = l == 0 ? wmReg(a.wm.sagv0) : lin;
-			t.p("  PLANE_WM %d  live 0x%08x  Linux 0x%08x%s", l, s->planeWm[l], lin, l == 0 ? "" : "\n");
-			if (l == 0) t.p(" / SAGV 0x%08x  [%s]\n", sg, s->planeWm[0] == lin ? "match" : s->planeWm[0] == sg ? "match (SAGV)" : "DIFF");
+		if (fUma) {
+			for (int l = 0; l < kHwSagvWmLevels; l++)
+				t.p("  PLANE_WM %d      live 0x%08x  Linux 0x%08x  [%s]\n", l, s->planeWm[l], a.wm.regWm[l], same(s->planeWm[l], a.wm.regWm[l]));
+			t.p("  PLANE_WM SAGV(6) live 0x%08x  Linux 0x%08x  [%s]\n", s->planeWm[6], a.wm.regWm[6], same(s->planeWm[6], a.wm.regWm[6]));
+			t.p("  PLANE_WM SAGVT(7) live 0x%08x  Linux 0x%08x  [%s]\n", s->planeWm[7], a.wm.regWm[7], same(s->planeWm[7], a.wm.regWm[7]));
+			t.p("  PLANE_WM TRANS  live 0x%08x  Linux 0x%08x  [%s]  (MTL HAS_HW_SAGV_WM: 0-5 + SAGV(6) + SAGV_TRANS(7) + TRANS)\n",
+			    s->planeWmTrans, a.wm.regTrans, same(s->planeWmTrans, a.wm.regTrans));
+		} else {
+			for (int l = 0; l < kWmLevels; l++) {
+				const uint32_t lin = wmReg(a.wm.wm[l]), sg = l == 0 ? wmReg(a.wm.sagv0) : lin;
+				t.p("  PLANE_WM %d  live 0x%08x  Linux 0x%08x%s", l, s->planeWm[l], lin, l == 0 ? "" : "\n");
+				if (l == 0) t.p(" / SAGV 0x%08x  [%s]\n", sg, s->planeWm[0] == lin ? "match" : s->planeWm[0] == sg ? "match (SAGV)" : "DIFF");
+			}
+			t.p("  PLANE_WM T  live 0x%08x  Linux 0x%08x / SAGV 0x%08x  [%s]  (levels: [lines/blocks] differ when the GOP's DDB differs)\n",
+			    s->planeWmTrans, wmReg(a.wm.trans), wmReg(a.wm.sagvTrans), s->planeWmTrans == wmReg(a.wm.trans) ? "match" :
+			    s->planeWmTrans == wmReg(a.wm.sagvTrans) ? "match (SAGV)" : "DIFF");
 		}
-		t.p("  PLANE_WM T  live 0x%08x  Linux 0x%08x / SAGV 0x%08x  [%s]  (levels: [lines/blocks] differ when the GOP's DDB differs)\n",
-		    s->planeWmTrans, wmReg(a.wm.trans), wmReg(a.wm.sagvTrans), s->planeWmTrans == wmReg(a.wm.trans) ? "match" :
-		    s->planeWmTrans == wmReg(a.wm.sagvTrans) ? "match (SAGV)" : "DIFF");
 		t.p("  MBUS_CTL 0x%08x (joined %s), PIPE_MBUS_DBOX_CTL live 0x%08x Linux 0x%08x [%s], DBUF_CTL S1-S4 0x%08x 0x%08x 0x%08x 0x%08x "
 		    "(powered 0x%x, min tracker %u, Linux %u)\n", s->mbusCtl, pl->joinedNow ? "yes" : "no", s->dbox[fPipe], a.dbox,
 		    same(s->dbox[fPipe], a.dbox), s->dbufCtl[0], s->dbufCtl[1], s->dbufCtl[2], s->dbufCtl[3], pl->slicesNow, pl->trackerNow,
@@ -8223,24 +8686,32 @@ int IntelXeFramebuffer::pipeBPlanText(char *b, int n)
 			    "PIPE_CHICKEN |= 0x%08x\n", dataMReg(bp.mn), bp.mn.dataN, bp.mn.linkM, bp.mn.linkN, bp.linetime, kPipeMisc, kMsaMisc, kPipeChickenSet);
 			t.p("  DBUF: pipe A slices 0x%x (MBUS-relative %u-%u; its live plane %u-%u and cursor %u-%u %s), second pipe slices 0x%x "
 			    "(relative %u-%u, bank +%u)\n", pl->a2.slices, pl->a2.ddb.start, pl->a2.ddb.end, pl->aPlaneNow.start, pl->aPlaneNow.end,
-			    pl->aCursorNow.start, pl->aCursorNow.end, pl->aKeepsDdb ? "stay as they are" : "do NOT fit", bp.slices, bp.ddb.start,
-			    bp.ddb.end, bp.mbusOffset);
+			    pl->aCursorNow.start, pl->aCursorNow.end,
+			    pl->aKeepsDdb ? "stay as they are" : pl->aNeedsDdbShrink ? "will shrink safely to S1+S2 (aNeedsDdbShrink=1)" : "do NOT fit",
+			    bp.slices, bp.ddb.start, bp.ddb.end, bp.mbusOffset);
 			t.p("  DDB: plane 1 %u-%u, cursor %u-%u (%u blocks, cursor off), level %d fits, vblank allows %d, SAGV watermarks %s\n",
 			    bp.wm.plane.start, bp.wm.plane.end, bp.wm.cursor.start, bp.wm.cursor.end, bp.wm.cursorBlocks, bp.wm.ddbLevel,
-			    bp.wm.vblankMaxLevel, bp.wm.useSagv ? "in level 0/TRANS" : "not used");
-			t.p("  PLANE_WM 0-7 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x TRANS 0x%08x, PLANE_BUF_CFG 0x%08x, CUR_BUF_CFG 0x%08x\n",
-			    bp.wm.regWm[0], bp.wm.regWm[1], bp.wm.regWm[2], bp.wm.regWm[3], bp.wm.regWm[4], bp.wm.regWm[5], bp.wm.regWm[6], bp.wm.regWm[7],
-			    bp.wm.regTrans, bp.wm.regBufCfg, bp.wm.regCurBufCfg);
+			    bp.wm.vblankMaxLevel, bp.wm.hwSagvWm ? (bp.wm.useSagv ? "in HW SAGV(6)/SAGV_TRANS(7)" : "disabled") : (bp.wm.useSagv ? "in level 0/TRANS" : "not used"));
+			if (bp.wm.hwSagvWm) {
+				t.p("  PLANE_WM 0-5 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x SAGV(6) 0x%08x SAGV_T(7) 0x%08x TRANS 0x%08x, PLANE_BUF_CFG 0x%08x, CUR_BUF_CFG 0x%08x\n",
+				    bp.wm.regWm[0], bp.wm.regWm[1], bp.wm.regWm[2], bp.wm.regWm[3], bp.wm.regWm[4], bp.wm.regWm[5], bp.wm.regWm[6], bp.wm.regWm[7],
+				    bp.wm.regTrans, bp.wm.regBufCfg, bp.wm.regCurBufCfg);
+			} else {
+				t.p("  PLANE_WM 0-7 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x TRANS 0x%08x, PLANE_BUF_CFG 0x%08x, CUR_BUF_CFG 0x%08x\n",
+				    bp.wm.regWm[0], bp.wm.regWm[1], bp.wm.regWm[2], bp.wm.regWm[3], bp.wm.regWm[4], bp.wm.regWm[5], bp.wm.regWm[6], bp.wm.regWm[7],
+				    bp.wm.regTrans, bp.wm.regBufCfg, bp.wm.regCurBufCfg);
+			}
 			t.p("  DBUF slices 0x%x -> 0x%x, min tracker %u -> %u, MBUS_CTL 0x%08x -> 0x%08x, PIPE_MBUS_DBOX_CTL A 0x%08x -> 0x%08x, second 0x%08x\n",
 			    pl->slicesNow, pl->slicesNow | pl->slicesAfter, pl->trackerNow, pl->trackerAfter, s->mbusCtl, pl->mbusCtlAfter, s->dbox[fPipe],
 			    bp.dbox, bp.dbox);
 			t.p("  PMDEMAND 0x%08x 0x%08x -> before 0x%08x 0x%08x -> after 0x%08x 0x%08x (pipes %u dbufs %u phys %u plls %u ddiclk %u MHz scalers %u)\n",
 			    s->pmd0, s->pmd1, pl->pmd0Pre, pl->pmd1Pre & ~PMDEMAND_REQ, pl->pmd0Post, pl->pmd1Post & ~PMDEMAND_REQ, pl->pmdPost.pipes,
 			    pl->pmdPost.dbufs, pl->pmdPost.phys, pl->pmdPost.plls, pl->pmdPost.ddiclkMhz, pl->pmdPost.scalers);
-			t.p("  CDCLK %u kHz: needed pipe A %u, second %u; memory bandwidth %u of %u MB/s%s\n", kBmgCdclk, a.minCdclk, bp.minCdclk,
+			t.p("  CDCLK %u kHz: needed pipe A %u, second %u; memory bandwidth %u of %u MB/s%s\n",
+			    pl->cdclkLimitKhz ? pl->cdclkLimitKhz : kBmgCdclk, a.minCdclk, bp.minCdclk,
 			    pl->needMBps, pl->bwMBps, pl->bwMBps ? "" : " (no QGV information)");
 		}
-		t.p("verdict: %s%s\n", e ? "REFUSED: " : "OK -- this is what -intelxefb_pipeb would program", e ? errName(e) : "");
+		t.p("verdict: %s%s\n", e ? "REFUSED: " : (fUma ? "OK -- this is what intelxefb_tc=1 / -intelxefb_pipeb would program" : "OK -- this is what -intelxefb_pipeb would program"), e ? errName(e) : "");
 	}
 	IOFree(s, sizeof *s);
 	IOFree(pl, sizeof *pl);

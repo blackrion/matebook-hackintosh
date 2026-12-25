@@ -36,6 +36,8 @@ public:
 		bool tps3 = false, tps4 = false, postLtAdj = false;
 		uint8_t dpcd[16] = {};  // receiver caps 0x000-0x00F (extended caps 0x2200 if present)
 		uint8_t ts[4] = {};     // train_set per lane (DPCD 0x103-0x106 format)
+		uint8_t ownedLanes = 3; // CX0 owned PHY lane mask (1=lane0 only for DP-Alt Pin D, 3=both; BMG always 3)
+		bool isMtlTc = false;   // Display 14.00 (MTL) Type-C C20 PHY (uses _MTL_C20_* SRAM offsets)
 	};
 	struct C20Pll { uint16_t tx[3], cmn[4], mpll[11]; uint8_t width, serdes; };
 
@@ -53,6 +55,10 @@ public:
 		uint32_t htotal, hblank, hsync, vtotal, vblank, vsync, vsyncshift, scl, mult;
 		uint32_t dataM, dataN, linkM, linkN, pipesrc, pipeMisc, pipeChickenSet, transconf, linetime, msaMisc;
 		uint32_t planeCtl, planeStride, planeSize, planeSurf, planeColorCtl, planeBufCfg, planeWm[8], planeWmTrans, curBufCfg;
+		uint8_t ownedLaneMask = 0; // 0 => 0x3 (both lanes, BMG default); 1=lane0 only (MTL DP-Alt Pin D), 3=both (Pin C/E)
+		bool reversalValid = false;
+		bool reversal = false;
+		bool isMtlTc = false;
 	};
 	int runNew(int action, const NewOutput &n);
 
@@ -104,6 +110,7 @@ private:
 	bool sramWrite(uint16_t addr, uint16_t data);
 	int sramRead(uint16_t addr);
 	void msgbusTimer();
+	int maxPclkLane() const { return (o.ownedLanes == 1) ? 0 : (o.reversal ? 1 : 0); }
 	bool c20Readout(C20Pll *p);
 	void logC20(const char *what, const C20Pll &p);
 	void logPhyLevels();

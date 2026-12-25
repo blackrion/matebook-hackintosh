@@ -142,9 +142,36 @@ static void testWm()
 	EQ(pw.cursor.start, 2039); EQ(pw.cursor.end, 2048); EQ(pw.plane.start, 0); EQ(pw.plane.end, 2039);
 	EQ(pw.regBufCfg, 0x07F60000u); EQ(pw.regCurBufCfg, 0x07FF07F7u);
 	EQ(pw.useSagv, 1);   // SAGV WM0 (latency 26) fits
+	EQ(pw.hwSagvWm, 0);
 	EQ(pw.regWm[0], wmReg(pw.sagv0)); EQ(pw.regTrans, wmReg(pw.sagvTrans));
 	CHECK(pw.wm[1].enable && pw.wm[3].enable && !pw.wm[4].enable, "levels 1-3 on, 4 off");
 	EQ(pw.regWm[4], wmReg(WmLevel{ false, pw.wm[3].blocks, pw.wm[3].lines, 0 }));   // the copy WA keeps 3's values, disabled
+	// MTL Display 14.00 HAS_HW_SAGV_WM (hwSagvWm=true): regWm[0..5] = normal WM0..5, regWm[6] = SAGV, regWm[7] = SAGV_TRANS, regTrans = normal TRANS
+	PipeWm pwMtl = {};
+	CHECK(pipeWm(k1080, 1920, lat, Ddb{ 0, 2048 }, 2, &pwMtl, true), "1080p MTL HAS_HW_SAGV_WM");
+	EQ(pwMtl.hwSagvWm, 1);
+	EQ(pwMtl.useSagv, 1);
+	EQ(pwMtl.regWm[0], wmReg(pwMtl.wm[0]));
+	CHECK(pwMtl.regWm[0] != wmReg(pwMtl.sagv0), "MTL regWm[0] stays normal WM0, not overwritten by SAGV");
+	EQ(pwMtl.regWm[1], wmReg(pwMtl.wm[1]));
+	EQ(pwMtl.regWm[3], wmReg(pwMtl.wm[3]));
+	EQ(pwMtl.regWm[4], wmReg(WmLevel{ false, pwMtl.wm[3].blocks, pwMtl.wm[3].lines, 0 }));
+	EQ(pwMtl.regWm[5], wmReg(WmLevel{ false, pwMtl.wm[3].blocks, pwMtl.wm[3].lines, 0 }));
+	EQ(pwMtl.regWm[6], wmReg(pwMtl.sagv0));
+	EQ(pwMtl.regWm[7], wmReg(pwMtl.sagvTrans));
+	EQ(pwMtl.regTrans, wmReg(pwMtl.trans));
+	CHECK(pwMtl.regTrans != wmReg(pwMtl.sagvTrans), "MTL regTrans stays normal TRANS");
+	// Even if a latency table provides levels 6-7, hwSagvWm=true caps normal levels at 0..5 and reserves 6-7 for HW SAGV.
+	Latency lat8 = lat;
+	lat8.us[4] = 20; lat8.us[5] = 24; lat8.us[6] = 28; lat8.us[7] = 32;
+	PipeWm pwMtl8 = {};
+	CHECK(pipeWm(k1080, 1920, lat8, Ddb{ 0, 2048 }, 2, &pwMtl8, true), "1080p MTL 8-entry latency caps at WM0..5");
+	EQ(pwMtl8.ddbLevel, 5);
+	CHECK(pwMtl8.wm[5].enable && !pwMtl8.wm[6].enable && !pwMtl8.wm[7].enable, "MTL normal WMs stop at level 5");
+	EQ(pwMtl8.regWm[5], wmReg(pwMtl8.wm[5]));
+	EQ(pwMtl8.regWm[6], wmReg(pwMtl8.sagv0));
+	EQ(pwMtl8.regWm[7], wmReg(pwMtl8.sagvTrans));
+	EQ(pwMtl8.regTrans, wmReg(pwMtl8.trans));
 	// a 20-block DDB: 9 for the cursor, 11 left; level 0 needs 19 -> refused
 	CHECK(!pipeWm(k1080, 1920, lat, Ddb{ 0, 20 }, 2, &pw) && pw.ddbLevel < 0, "20 blocks: no level fits");
 	// a vblank of 2 lines: level 0 with latency 0 needs 1 + 0 + 1 line <= 2; level 1 (10 us: 1 line) does not fit
@@ -218,7 +245,9 @@ static void testPlan()
 	EQ(pl.pmdPost.pipes, 2); EQ(pl.pmdPost.phys, 2); EQ(pl.pmdPost.plls, 3); EQ(pl.pmdPost.dbufs, 3); EQ(pl.pmdPost.ddiclkMhz, 540);
 	EQ(pl.pmdPre.ddiclkMhz, 540); EQ(pl.pmd0Post >> 16, 0xFFFF); EQ((pl.pmd0Post >> 6) & 3, 2); EQ(pl.pmd1Post & 7, 3);
 	EQ(pl.bwMBps, 53000); EQ(pl.needMBps, (706250u * 4 + 148500u * 4 + 999) / 1000);
-	CHECK(pl.b.wmOk && pl.b.wm.useSagv, "pipe B watermarks");
+	CHECK(pl.b.wmOk && pl.b.wm.useSagv && !pl.b.wm.hwSagvWm, "pipe B watermarks (BMG 8-level)");
+	EQ(pl.b.wm.regWm[0], wmReg(pl.b.wm.sagv0));
+	EQ(pl.b.wm.regTrans, wmReg(pl.b.wm.sagvTrans));
 	// refusals
 	q.port = 4; EQ(computePlan(s, q, &pl), kPortInUse);
 	q.port = 1; EQ(computePlan(s, q, &pl), kBadPort);
@@ -274,6 +303,88 @@ static void testSecondFb()
 	CHECK(!sameTiming(t, u), "sameTiming sees the sync polarity");
 }
 
+static void testMtlDisplay14_00()
+{
+	// 1. xelpdp_is_only_pipe_per_dbuf_bank & MBUS_DBOX_CTL (Display 14.00 vs BMG 14.01)
+	CHECK(xelpdpIsOnlyPipePerDbufBank(0, 1), "pipe A alone");
+	CHECK(xelpdpIsOnlyPipePerDbufBank(0, 3) && xelpdpIsOnlyPipePerDbufBank(1, 3), "pipe A + pipe B each own a bank");
+	CHECK(!xelpdpIsOnlyPipePerDbufBank(0, 9), "pipe A + pipe D share bank 0");
+	CHECK(!xelpdpIsOnlyPipePerDbufBank(1, 6), "pipe B + pipe C share bank 1");
+	// BMG 14.01 stays unchanged (bits 15:14 = 0); MTL 14.00 sets 8 credits (3<<14) or 4 credits (2<<14).
+	EQ(mbusDboxCtl(true, false), 0x01030A4Cu);
+	EQ(mbusDboxCtl(false, false), 0x01030A48u);
+	EQ(mbusDboxCtl(true, true, true), 0x0103CA4Cu);
+	EQ(mbusDboxCtl(false, true, true), 0x0103CA48u);
+	EQ(mbusDboxCtl(false, true, false), 0x01038A48u);
+
+	// 2. MTL memory bandwidth (mtl_sa_info: LPDDR5 16-bit max 8 ch, DDR5 32-bit max 4 ch, 38 GB/s cap, 10% derating, 60% peak)
+	// LPDDR5 (type 2), 8 channels, 2 QGV points: dclk field 192 -> 3200 MHz -> peak = 8 * 2 * 3200 = 51200 MB/s,
+	// maxDe = min(38000, 51200 * 60 / 100 = 30720) = 30720 MB/s.
+	const uint32_t lp5Qgv[8] = { 192, 96 };
+	EQ(deratedBwMBps(2u << 8 | 8u << 4 | 2u, lp5Qgv, 8, true), 30720);
+	// DDR5 (type 1), 4 channels (4 B/ch), dclk field 240 -> 4000 MHz -> peak = 64000, maxDe = min(38000, 38400) = 38000.
+	const uint32_t ddr5Qgv[8] = { 240, 120 };
+	EQ(deratedBwMBps(2u << 8 | 4u << 4 | 1u, ddr5Qgv, 8, true), 38000);
+	// Unknown / invalid / empty QGV returns 0 (never falsely rejects).
+	EQ(deratedBwMBps(0xFFFFFFFFu, lp5Qgv, 8, true), 0);
+	EQ(deratedBwMBps(2u << 8 | 8u << 4 | 7u, lp5Qgv, 8, true), 0);
+	EQ(deratedBwMBps(0u, lp5Qgv, 8, true), 0);
+
+	// 3. MTL computePlan: Pipe A DDB > 2048 (joined S1..S4) triggers aNeedsDdbShrink on MTL (still kDdbA on BMG)
+	LiveState s = liveA();
+	// MateBook 14 2024 eDP on PORT_A (ddiSel=1), Pipe A DDB 0..4063 + cursor 4064..4095
+	s.funcCtl = (s.funcCtl & ~(0xFu << 27)) | (1u << 27);
+	s.planeBufCfg = ddbReg(Ddb{ 0, 4064 });
+	s.curBufCfg = ddbReg(Ddb{ 4064, 4096 });
+	s.memGlobal = 2u << 8 | 8u << 4 | 2u;
+	s.qgvLow[0] = 192; s.qgvLow[1] = 96;
+
+	// BMG rejects DDB > 2048 with kDdbA
+	Request qBmg = { 1, 4, k1080, 810000, 2, false, 0 };
+	Plan pl = {};
+	EQ(computePlan(s, qBmg, &pl), kDdbA);
+	EQ(pl.aNeedsDdbShrink, 0);
+
+	// MTL accepts with aNeedsDdbShrink=1, MTL DBOX credits, and live CDCLK limit
+	Request qMtl = { 1, 4, k1080, 810000, 2, true, 480000 };
+	EQ(computePlan(s, qMtl, &pl), kOk);
+	EQ(pl.aKeepsDdb, 0);
+	EQ(pl.aNeedsDdbShrink, 1);
+	EQ(pl.a.dbox, 0x0103CA4Cu);
+	EQ(pl.b.dbox, 0x0103CA48u);
+	EQ(pl.cdclkLimitKhz, 480000);
+	EQ(pl.bwMBps, 30720);
+	// Pin D 2-lane link selection for 1080p60: HBR1 x2 (540000 kB/s >= 445500 kB/s)
+	EQ(pl.b.link.rate, 270000);
+	EQ(pl.b.link.lanes, 2);
+	// MTL HAS_HW_SAGV_WM register layout on both Pipe A (a2) and Pipe B
+	CHECK(pl.a.wm.hwSagvWm && pl.a2.wm.hwSagvWm && pl.b.wm.hwSagvWm, "MTL uses HAS_HW_SAGV_WM");
+	EQ(pl.b.wm.regWm[0], wmReg(pl.b.wm.wm[0]));
+	EQ(pl.b.wm.regWm[6], wmReg(pl.b.wm.sagv0));
+	EQ(pl.b.wm.regWm[7], wmReg(pl.b.wm.sagvTrans));
+	EQ(pl.b.wm.regTrans, wmReg(pl.b.wm.trans));
+	EQ(pl.a2.wm.regWm[0], wmReg(pl.a2.wm.wm[0]));
+	EQ(pl.a2.wm.regWm[6], wmReg(pl.a2.wm.sagv0));
+	EQ(pl.a2.wm.regWm[7], wmReg(pl.a2.wm.sagvTrans));
+	EQ(pl.a2.wm.regTrans, wmReg(pl.a2.wm.trans));
+
+	// Live CDCLK limit enforcement on MTL: 4K60 (533250 kHz -> minCdclk 266625 kHz) fails at 172800 kHz CDCLK
+	Timing k4k60 = { 533250, 3840, 3888, 3920, 4000, 2160, 2163, 2168, 2222, true, false };
+	Request qLowCdclk = { 1, 4, k4k60, 810000, 2, true, 172800 };
+	EQ(computePlan(s, qLowCdclk, &pl), kCdclk);
+	Request qOkCdclk = { 1, 4, k4k60, 810000, 2, true, 480000 };
+	EQ(computePlan(s, qOkCdclk, &pl), kOk);
+	EQ(pl.b.link.rate, 810000);
+	EQ(pl.b.link.lanes, 2);
+
+	// Bank-change (Pipe A on pipe 1 moving offset 0 -> 2048) MUST still be rejected with kDdbA even on MTL
+	LiveState sBankMove = s;
+	sBankMove.pipeA = 1;
+	Request qBankMove = { 0, 4, k1080, 810000, 2, true, 480000 };
+	EQ(computePlan(sBankMove, qBankMove, &pl), kDdbA);
+	EQ(pl.aNeedsDdbShrink, 0);
+}
+
 int main()
 {
 	testSecondFb();
@@ -284,6 +395,7 @@ int main()
 	testWm();
 	testPmdemand();
 	testPlan();
+	testMtlDisplay14_00();
 	printf("plan_test: %d checks, %d failed\n", checks, fails);
 	return fails ? 1 : 0;
 }
