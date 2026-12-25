@@ -1,22 +1,23 @@
 # MateBook Hackintosh — MateBook 14 (Meteor Lake) Whole-System Native macOS Monorepo
 
 **目标机型**：HUAWEI MateBook 14 2024（`FLMH-XX-PCB`）  
-**核心硬件**：Intel Core Ultra 5 125H（4P/8T + 8E 混合架构，32 GB LPDDR5X UMA）· Intel Arc Xe-LPG（`8086:7D55`，7 Xe-cores，Graphics `12.70` / Media `13.00` / Display `14.00`）· 内屏 `EDO142` `2880×1920 @ 120 Hz` Retina OLED（原生 eDP DPCD 背光）· Intel AX201 Wi-Fi 6 / BT · Realtek ALC256 + ACE 1.5 · INTC1083 GPIO 精准触控板 · WD SN740 NVMe  
-**系统基线**：macOS 26.7.3 Tahoe（`25G342`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`）
+**核心硬件**：Intel Core Ultra 5 125H（4P/8T + 8E 混合架构，32 GB LPDDR5X UMA）· Intel Arc Xe-LPG（`8086:7D55`，7 Xe-cores，Graphics `12.70` / Media `13.00` / Display `14.00`）· 内屏 `EDO142` `2880×1920 @ 120 Hz` 10-bit Retina OLED（原生 eDP DPCD 背光）· Intel AX201 Wi-Fi 6 / BT · Realtek ALC256 + ACE 1.5 · INTC1083 GPIO 精准触控板 · WD SN740 NVMe  
+**系统基线**：macOS 26.7.3 Tahoe（`25G342`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，本机配齐同版 `KDK_26.7.3_25G342.kdk`）
 
 ---
 
-## 1. 工程哲学与全新双主线架构
+## 1. 工程哲学与双主线架构
 
-本仓库遵循 **「整机原生白果第一性原理（Zero-Compromise Whole-System Native Mac Parity）」**（完整规范见 [AGENTS.md](AGENTS.md)）：彻底抛弃历史项目的补丁堆叠与元脚本包袱，以 [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh) 的裸机原生工程纯度为参照，并在 **120 Hz 双节拍硬件 VBlank 追踪（$R_{\text{scan}}$ / $R_{\text{flip}}$）、提交阶段主动帧交换保底频点（`XeMtlSwapLease`）、零固件二进制入库 ACPI 与自包含 21 项像素契约评测** 上更进一步。
+本仓库遵循 **「整机原生白果第一性原理（Zero-Compromise Whole-System Native Mac Parity）」** 与 **四源真值对齐法**（本机 KDK 原厂契约 + Notion 硬件研究库 + 原生框架/`Snapdragon-Hackintosh` 参照 + 真实运行期底层计数器门禁），完整规范见精简宪法 [AGENTS.md](AGENTS.md) 及按需拆分文档 [docs/agents/WORKFLOW.md](docs/agents/WORKFLOW.md)、[docs/agents/ORCHESTRATION.md](docs/agents/ORCHESTRATION.md)。
 
 ```text
 matebook-hackintosh/
-├── .github/                         # GitHub Actions CI / CodeQL / Release / Toolchain 缓存工作流与复合 Action
-├── AGENTS.md                        # 全工作区最高工程宪法、安全红线与双 Agent 协作协议
+├── .github/                         # GitHub Actions CI / CodeQL / Release / Toolchain 缓存工作流与 PR 模板
+├── AGENTS.md                        # 全工作区精简最高宪法、四源对齐闭环与安全红线
+├── docs/agents/                     # 按需查阅：WORKFLOW.md（构建/CI/攒批重启）与 ORCHESTRATION.md（多模型编排/审校）
 ├── LICENSE                          # 多组件许可证声明（BSD-2-Clause / MIT / PolyForm-Noncommercial / 上游补丁）
-├── README.md                        # 整机下一代原生架构总览、实测基线与闭环路线（本文件）
-├── hacktion                         # 统一只读状态、120 Hz 六层门禁、跨模块离线验证、热注入与原生基准 CLI
+├── README.md                        # 整机原生架构总览、实测演进与主线规划（本文件）
+├── hacktion                         # 统一只读状态、120 Hz 六层门禁、EDID/色彩审计、离线验证、热注入与基准 CLI
 ├── fastbuild                        # APFS st_dev-st_ino flock 并发互斥保护的 clang-cache 快速构建包装器
 ├── scripts/                         # 本地研发辅助脚本（如 install-hooks.sh 安装 <2s pre-push 护栏）
 ├── intelxe-mtl/                     # [核心模块 1] 原生 Intel Xe GPU/Display 14/NMXAccel/NVMTL/Mesa ANV/VideoToolbox
@@ -25,30 +26,30 @@ matebook-hackintosh/
 
 ### 对标 `Snapdragon-Hackintosh` 与淘汰旧架构的核心进化对照
 
-| 关键维度 | 旧仓历史做法（已退役） | `Snapdragon-Hackintosh` 参考 | 我们新一代架构（`intelxe-mtl` + `matebook14-native`） |
+| 关键维度 | 旧仓历史做法（已退役） | `Snapdragon-Hackintosh` 参考 | 本仓双主线架构（`intelxe-mtl` + `matebook14-native`） |
 |---|---|---|---|
-| **零拷贝直扫与背光** | FreeBSD `i915`/`XeGfx` 胶水 + `selfsnap` 拷贝 + 遗留 `SSDT-PNLF` 假背光设备 | Adreno UBWC 4.0 压缩表面直绑 DPU | Display 14 原生 **Tile4 + DPT 直扫 + 原子水位线**；`IntelXeFB` 直接通过 eDP DPCD `0x340/0x354` 发布原生 `IntelXePanelParameters` 亮度，**彻底剔除 `PNLF`** |
-| **GPU 交互升频策略** | 被动等 VBlank 迟到 2 次才升频，且 `400 ms` 空闲租约在顺滑拖窗中途到期塌陷回 RPn | `X1EGpuDcvsPolicy` `swapFloorOpp` 每次交换续期 `120 ms` + `50 ms` 唤醒 | **`XeMtlSwapLease`**：在 MTL 有效交换路径替代旧 400 ms idle 租约，`WindowServer` 提交阶段即前移触发 **`45 ms` 唤醒**，每次有效显示翻页续租 **`120 ms` 交互保底频点**，静止 `120 ms` 即刻释放回 RPn（BMG 独显运行态升频/扫描决策隔离不变） |
-| **硬件级逐帧可观测性** | 仅靠应用层回调 FPS 或聚合平均值，无法区分合成慢、等待慢与翻页丢拍 | `X1EFrameTrace` 记录 `hw_frame` `dhw==1` | **`IntelXeFrameTrace`**（256 槽无锁 seqlock 环）**双节拍分离统计**：$R_{\text{scan}}$（硬件 VBlank 连续率）与 $R_{\text{flip}}$（新画面逐帧 `dhw==1` 锁相率，杜绝静止桌面虚高），并分离 `present` 与 `other` 等待峰值 |
-| **板级代码与仓库纯度** | 5,700+ 行元脚本、硬编码切片守卫与 487 KB 厂商二进制 `DSDT.aml` 入库 | 零固件入库，纯源码驱动与独立 `perf-suite/` | **`matebook14-native` 零二进制入库派生净树**（`verify.py` 强制拦截任何 `.aml/.bin/.efi/\0`；板级 ACPI/HWP/SMC 与补丁保留原始版权做去包袱派生整理，评测与编排全新编写；`FLMHPlatform 1.0.0` 默认跑宿主算术单测、配置 SDK 环境变量后完整链接 kext） |
-| **120 Hz 与像素门禁** | 宽松帧率区间、无独立像素确定性回归 | 90 Hz 毛玻璃拖窗 + 外部 M1 Max golden `21/21` 像素对比 | **120 Hz (`8.333 ms`) `native_window_drag`**（`NSVisualEffectView` 毛玻璃联动内核 `frame_trace`）+ **自包含解析参考 `21/21` Metal/CoreImage/CARenderer 像素契约** |
+| **零拷贝直扫与背光** | FreeBSD `i915`/`XeGfx` 胶水 + `selfsnap` 拷贝 + 遗留 `SSDT-PNLF` | Adreno UBWC 4.0 直绑 DPU | Display 14 原生 **Tile4 + DPT 直扫 + 原子水位线**；`IntelXeFB` 经 eDP DPCD `0x340/0x354` 发布原生亮度，**剔除 `PNLF`**；已合入 DMC v2.23、HDR 与 10-bpc eDP 直出路径 |
+| **GPU 交互升频策略** | 被动等 VBlank 迟到 2 次才升频，400 ms 空闲租约中途塌陷 | `X1EGpuDcvsPolicy` 120 ms 续期 + 50 ms 唤醒 | **`XeMtlSwapLease`**：提交阶段前移 45 ms 唤醒 + 每次翻页续租 120 ms，静止即释放（BMG 路径模块化隔离零回归） |
+| **硬件级逐帧观测** | 仅靠应用层回调 FPS，无法区分合成慢、等待慢与翻页丢拍 | `X1EFrameTrace` `hw_frame` `dhw==1` | **`IntelXeFrameTrace`**（256 槽无锁 seqlock 环）分离 $R_{\text{scan}}$ / $R_{\text{flip}}$ 与 `present`/`other` 等待峰值，联动 `nmxaccel_present_window` |
+| **板级代码与仓库纯度** | 5,700+ 行元脚本 + 487 KB 二进制 `DSDT.aml` 入库 | 零固件入库，纯源码驱动与独立 `perf-suite/` | **`matebook14-native` 零二进制入库净树**（`verify.py` 拦截 `.aml/.bin/.efi/\0`）；`FLMHPlatform 1.0.0` 全宿主单测 + 0-stale SMC 原子快照 + 硬件 C-state 直读 |
+| **120 Hz 与像素门禁** | 宽松帧率区间、无像素确定性回归 | 90 Hz 毛玻璃拖窗 + M1 Max golden `21/21` | **120 Hz (`8.333 ms`) `native_window_drag`** + **自包含 `21/21` Metal/CoreImage/CARenderer 像素契约** + **EDID/ICC v4.3 色彩核验** |
 
 ---
 
 ## 2. 常用统一命令（`./hacktion`）
 
-状态查询只读，离线验证和探针运行可创建临时目录。部分命令会保留本地文件，均不隐式修改 `/Library`、EFI、NVRAM 或电源策略。
+状态查询只读，离线验证和探针运行可创建临时目录，均不隐式修改 `/Library`、EFI、NVRAM 或电源策略。
 
 - `hacktion bench` 在 `.devtools/bench-bin` 缓存编译后的探针。
-- `hacktion build` 默认输出到 `.devtools/build`，可用 `--output` 指定独立目录。`fastbuild` 使用 `.devtools/cas` 缓存编译结果（可通过 `LLVM_CACHE_CAS_PATH` 覆盖），在 `.devtools/.locks` 写入并发锁文件。
-- 显式指定的报告、导出文件和构建产物保存在对应目标路径。
+- `hacktion build` 默认输出到 `.devtools/build`，并行构建请用 `--output` 或 `FASTBUILD_AUTO_OUT=1` 隔离；`fastbuild` 共享 `.devtools/cas` 并在 `.devtools/.locks` 维护并发锁。
 
 ```bash
-# 1. 一屏查看整机运行态身份、已加载 vs 磁盘 UUID 漂移、120 Hz FrameTrace/零拷贝/SLPC 与传感器快照
+# 1. 一屏查看整机运行态身份、UUID 漂移、120 Hz FrameTrace/零拷贝/SLPC、色彩与传感器快照
 ./hacktion status
 ./hacktion drift                  # 只读检查遗留服务、显示与 kext 版本漂移
+./hacktion edid                   # 核验 eDP 10-bit/色彩链路与 ICC 匹配（支持 --generate-icc）
 
-# 2. 运行纯净版 120 Hz 六层流畅度 + 六大原生白果标尺门禁（支持 --fast / --offline / --live / --mode signoff）
+# 2. 运行 120 Hz 六层流畅度 + 六大原生白果标尺门禁（支持 --fast / --quick / --offline / --live / --mode signoff）
 ./hacktion gate --fast
 ./hacktion gate --quick
 ./hacktion gate --mode signoff
@@ -56,69 +57,73 @@ matebook-hackintosh/
 # 3. 增量/全量宿主单测与跨模块离线验证
 ./hacktion test --changed         # <1s 仅跑受 git 改动影响的宿主单测与 Python 单测
 ./hacktion test --all --asan      # 全量宿主 C/C++/ObjC 单测（ASAN + UBSan）
-./hacktion check                  # 跨双主线模块离线验证（ACPI iasl/acpiexec、ocvalidate、FLMHPlatform、核心 IntelXe/NMX/NVMTL 宿主单测、零二进制检查）
+./hacktion check                  # 跨双主线模块离线验证（ACPI/ocvalidate/FLMHPlatform/核心 IntelXe+NMX+NVMTL 单测/零二进制检查）
 
-# 4. 运行原生白果基准测试套件（scheduler / qos / memory / pixel / audio / display / startup / all）
+# 4. 原生白果基准套件（scheduler / qos / memory / pixel / audio / display / startup / all）
 ./hacktion bench pixel            # 自包含 21 项 Metal + CoreImage + CARenderer 像素回归
-./hacktion bench memory           # CPU LPDDR5X 多线程带宽 + Metal vec4 UMA 带宽 & 9-tap 毛玻璃吞吐
-./hacktion bench scheduler        # 4P/8T + 8E 隔离线程落核驻留率与 UI IPC 唤醒 P99（qos 为快速子项）
-./hacktion bench audio            # CoreAudio 实时回调周期抖动与零 overload 校验
-./hacktion bench display --gui    # 弹出真实 NSWindow + NSVisualEffectView 120 Hz 毛玻璃轨迹压测窗口
-./hacktion bench startup --gui    # Metal 冷启动首帧探针（需 --gui）
+./hacktion bench memory           # CPU LPDDR5X 带宽 + Metal vec4 UMA 带宽 & 9-tap 毛玻璃吞吐
+./hacktion bench scheduler        # 4P/8T + 8E 落核驻留率与 UI IPC 唤醒 P99
+./hacktion bench audio            # CoreAudio 实时回调抖动与零 overload 校验
+./hacktion bench display --gui    # 真实 NSWindow + NSVisualEffectView 120 Hz 毛玻璃压测
+./hacktion bench startup --gui    # Metal 冷启动首帧探针
 
-# 5. 端云双引擎快速构建、零重启热注入与本地护栏
+# 5. 端云双引擎构建、热注入与 CI 产物拉取
 ./hacktion build --only all --output /tmp/xe-build
-./hacktion run --plugin auto -- <cmd>   # 进程级 DYLD 热注入测试 NVMTLDriver.bundle（0 sudo / 0 重启）
-./hacktion bootstrap --from-github      # 从滚动 Release toolchain-cache 拉取预编译翻译器与 SDK
-./hacktion pull-ci --pr <PR_NUM>        # 下载并 SHA-256 校验云端 CI 构建的 kexts + userspace 产包
-./scripts/install-hooks.sh              # 可选：安装 <2s 本地 pre-push 护栏（--uninstall 卸载）
+./hacktion run --plugin auto -- <cmd>   # 进程级 DYLD 热注入验证 NVMTLDriver.bundle（0 sudo / 0 重启）
+./hacktion bootstrap --from-github      # 从 toolchain-cache 拉取预编译翻译器与 SDK
+./hacktion pull-ci --pr <PR_NUM>        # 下载并 SHA-256 校验云端 CI 构建产物
+./scripts/install-hooks.sh              # 可选：安装 <2s 本地 pre-push 护栏
 ```
 
-### Agent 开发与独立对照
+### 专项评测与真值工具索引
 
-| 目的 | 入口 | 证据范围 |
+| 目的 | 入口 | 说明 |
 |---|---|---|
-| 系统 CTS 与物理测试缺口 | `hacktion cts` | 汇总系统 CTS 证据与缺失物理验证项 |
-| 混合负载音频与 UI 共存压测 | `hacktion coexist` | CPU / 磁盘压力下实测 CoreAudio 与 UI 响应 |
-| 从虚拟机取回原始样本 | [baseline collect / pack / report / compare](matebook14-native/docs/baseline.md) | 同一组探针可在本机和 Grok Build 独立运行。虚拟机不参与整机签收 |
-| 定位一次长帧 | [gate --live 与 trace --summary](matebook14-native/docs/frame-timeline.md) | 逐帧记录唤醒、取 drawable、提交、GPU 执行和呈现回调，内核计数按测试窗口关联 |
-| 验证改动收益 | [experiment run / compare / bisect](matebook14-native/docs/experiment.md) | 本机交替 A/B、配对统计与历史回归区间 |
-| 检索平台和开发资料 | [refs inventory / find / compdb](matebook14-native/docs/references.md) | 整机源码、系统头文件、KDK 与 clangd 编译数据库 |
-| 核验整机结论 | [gate --mode signoff --evidence](matebook14-native/docs/benchmarks.md) | 区分通过、失败、缺采样和不可比，必须核验物理白果来源 |
-
-`gate --quick` 的退出码 0 表示完成诊断。自动化应读取 `status`、`checks` 和 `signoff`。
-`gate --live` 会打开窗口和记录 Instruments 轨迹。它与六层门禁独立，不能代替整机签收。
+| 系统 CTS 与物理缺口 | `./hacktion cts` | 汇总 MPS/Vision/IO CTS 与缺失物理项 |
+| 混合负载音频与 UI 共存 | `./hacktion coexist` | 压力下实测 CoreAudio 与 4P+8E 放置 |
+| 本地 KDK / 源码检索 | [references.md](matebook14-native/docs/references.md) | 定位本机 `KDK_26.7.3_25G342.kdk`、SDK 与 clangd compdb |
+| 长帧定位与时间线 | [frame-timeline.md](matebook14-native/docs/frame-timeline.md) | 逐帧追踪唤醒、drawable、提交、GPU 与呈现回调 |
+| 交错 A/B 实验 | [experiment.md](matebook14-native/docs/experiment.md) | 本机交替对比与回归二分 |
+| 虚拟机样本对照 | [baseline.md](matebook14-native/docs/baseline.md) | 独立采集与对比（虚拟机不参与物理签收） |
+| 整机签收协议 | [benchmarks.md](matebook14-native/docs/benchmarks.md) | 区分 `PASS`/`FAIL`/`INCOMPARABLE`/`UNVERIFIED` |
 
 ---
 
-## 3. 本机实测基线与六大原生标尺状态（2026-12-23）
+## 3. 本机实测进展与真实缺口（2026-12-25，基线 `main@8bf5ec1`）
 
-**本机实测（25G342）**。已启用 `intelxe_surfvram=2` 和 Tile4 DPT，加载 `FLMHPlatform 1.0.0`。已部署的 `NVMTLDriver.bundle` UUID 为 `7A8CAABB-0E2C-3F5E-AFF3-A2F50C77CBD2`，`IntelXeFB.kext` UUID 为 `61017F14-AA88-3444-BA8E-410AC851F8FD`。USB 与内置 OC_ESP 的引导、背光和 EC 验证范围见[板级实测记录](matebook14-native/docs/architecture.md)。
+**本机实测（macOS 26.7.3 `25G342`）**。经历 Wave 1–4 及 PR #33–#36 后，已部署并实测确认的核心跃升与**仍暴露在真实运行期底层计数器里的硬伤**并列如下（绝不以合成指标掩盖真实短板）：
 
-| 测试 | 本机结果 |
-|---|---|
-| `metal_pixel_regression` | **21 / 21 PASS** |
-| `gpu_uma_bw` | `surface_roundtrip_us = 796.3 µs`，较优化前的 1,622.5 µs 降低 **50.9%**。另做 75 对交错测试，往返中位数为 817.4 µs，`full` 中位数为 565.9 µs |
-| `gpu_uma_bw` 吞吐 | `glass9 = 1.005 Gpixel/s`，`vec4 = 32.52 GB/s` |
-| `./hacktion bench display --gui`（120 Hz Liquid Glass 拖窗） | 平均 119.01 FPS，帧间隔 p50 为 8.332 ms，p95 为 8.402 ms，`over_16.67ms = 0.28%` |
-| 同轮显示计数 | `mark over_8333us = 0`，`underruns = 0`，`plane_faults = 0` |
+### 已实测闭环 / 大幅跃升项
 
-往返耗时不能单独证明跨进程直扫。`mark` 与拖窗帧间隔的统计范围不同，拖窗仍有长帧。
+| 维度 | 初始基线 | 当前本机实测 | 依据 / 说明 |
+|---|---|---|---|
+| **120 Hz 合成压测 (`gate --live` & 拖窗)** | `steady.miss 3.574%` · `p99 16.68 ms` · 拖窗 `116.5 FPS` (`1% Low 34.5`) | **`steady.miss 0.341%`** · **`p99 8.36 ms`** · 拖窗 **`119.66 FPS`** (`1% Low 67.3`) · `client_reacquire` **-20×** | Wave 1 精准唤醒通道（`xe_waitchan.h`）消除惊群，合成拖窗锁 120 Hz |
+| **Metal 首帧冷启动 (`bench startup`)** | `461–483 ms` (`MTLCreateDevice 141–168 ms`) | **`242.6 ms`** (`MTLCreateDevice 31 ms`) | Wave 3 延迟初始化与管线缓存加载（`-50%` / `-78%`） |
+| **UMA 带宽与像素契约** | `16.29–20.65 GB/s` / `1151–1303 µs` | **`31.49 GB/s` / `872 µs`** · **`21/21 PASS`** | Wave 1+3 恢复满血带宽 |
+| **1080p AV1/HEVC/H.264 硬编硬解** | AV1 `5/5` 帧 `-12909` 全挂；硬解 CPU `94–97%` | **AV1 `20/20` 帧 0 错 PASS**；硬解 CPU **-24~52%**；stderr `MESA: warning` 清零 | Wave 2+3 修复 `av1c` 解析与零拷贝路径 |
+| **异构大小核 QoS (`coexist --quick`)** | `hcboost=8` 致后台溢 P 核 `65.7%` (`0.709 FAIL`) | **`hcboost=0` 实测 `0.97–0.99 PASS`**（`bg_p_ratio = 0.0%`，CoreAudio `p99 46.8–58.5 µs, 0 late/0 overload`） | Wave 4 内盘已收敛 `hcboost=0` |
+| **关机 `WindowServer` 卡死** | 59/59 关机 `cpm_allocate()` `shutdownStall` | **连续 2 次关机清零**（`IntelXeVramPool` 预热 60.75 MiB） | Wave 3b 兜底生效（注：长期应改为 UMA 离散 GGTT 页） |
+| **桌面静置功耗与 SMC 鲜活度** | 静置 `23.51W`（`p_gt 3–4.9W`）；SMC 首读 7/7 `stale` (`1112 ms`) | 静置 **`8.45–8.77W`**（`p_gt 91 mW`）；SMC 首读 **7/7 `valid` (`65 ms`)**；摘除 `ECEnabler` 零回归；`manufacturer=HUAWEI` | Wave 1+3+4；`cstate_info` 已实锤 `MSR 0xE2 lim=8`（PC10 已解锁） |
+| **Display 14 管线** | 无 DMC / 8-bit 链路 + 误开 `dither=1` | **DMC v2.23** (`0 fail`) + **HDR 就绪** + **10-bpc eDP 切换（PR #35/#36）**（待 U 盘重启验收） | PR #36 已修复 GOP Fixed-RR VRR TG 准入 |
 
-### 既有本机记录（未随本轮图形测试复测）
+### 2026-12-25 深审暴露的真实运行期硬伤（待架构级根治）
 
-| 评测项 | 本机结果 | 采样说明 |
+| 真实底层计数器 / 现状 | 实测读数 | 架构根因 |
 |---|---|---|
-| **CPU LPDDR5X UMA 内存带宽（`cpu_mem_bw`）** | Read **`49.06 GB/s`** · Triad **`38.01 GB/s`** · Copy **`36.29 GB/s`** · Write **`31.93 GB/s`** | 跨缓存大工作集 |
-| **异构 CPU UI 唤醒延迟（`scheduler_qos_bench`）** | UI IPC 往返 **P99 `20.20 µs`** | UI IPC 往返 |
-| **CoreAudio 实时音频稳定性（`coreaudio_rt_probe`）** | 周期抖动 **P99 `58.41 µs`** · 迟到 **`0`** · Overload **`0`** | 本次采样窗口 |
-| **后台系统守护进程卫生** | `PerfPowerServices=0.0%` · `coreaudiod=0.0%` · `airportd=0.0%` · `bluetoothd=0.0%` | 进程 CPU 占用快照 |
+| **真实桌面 VBlank 错帧 (`nmxaccel_vbl_miss`)** | **`49,764 / 88,307`（56.4%）**；`depth=0` | `NMXAccel` 仍锁死单帧串行深度，未启用稳定双帧流水线（`depth=2`） |
+| **硬件色彩管线丢弃 (`nmxaccel_color_unhandled`)** | **`93,336 / 93,336`（100% `plane_gamma`）** | `NMXAccel` 丢弃 `plane_gamma`/degamma/post-CSC，尚未对齐 KDK `AppleIntelPlane` |
+| **GPU 内核超时兜底 (`intelxe.stats`)** | **`fallback wakeups 261,117` / `missed irq 190`** | `irq_wake`/`tlb_inring`/`bind_async`/`ANV_UFENCE` 四项零阻塞机制全部默认关闭 |
+| **Metal 着色器编译链** | 5 跳 IR（`libLLVM 146 MB` 打印 `.ll` 文本再 Rust 词法解析） | 缺系统只读预热 `seed.nvpc`、常驻编译服务（仿 `MTLCompilerService`）与直读 AIR Bitcode |
+| **整包深度省电 (`flmhpm.cstate_info`)** | **`PC3–PC10 = 0.00%`**；428 万次 HWP 拦截 | Display `PSR2/FBC/DC5-6` 全关（面板已实测 `psr2_ready=1`）+ 四套电源/调度 kext 叠加 |
+| **外设与整机闭环** | Wi-Fi 160 MHz 仅 **`1200 Mbps` (`NSS=1`)**；`SleepDisabled=1`；开机 19.5s pre-BSD 黑洞 | AX201 锁单流；`S0ixStandby 0.11.3` 尚未实机合盖复测；`NMTrust` 尚未接入收敛 `amfi=0x80` |
 
-**离线验证**覆盖源码、链接、配置结构和宿主测试，无法验证启动与唤醒。**白果对照缺口**仍为同场 Apple Silicon ProMotion 120 Hz 实机数据，当前结果不足以签收整机原生对等。
+**白果对照缺口**：同协议物理 Apple Silicon ProMotion 120 Hz JSON 仍待采集，当前不作整机原生对等签收。
 
-## 4. 下一步验证
+---
 
-1. **AppleACPIEC** 关闭补丁后已通过冷启动和桌面检查。补测交流电插拔、电池放电、开合盖与多轮睡眠唤醒，完成对照前保留模板原状。
-2. **深睡眠** 仅在独立实验 U 盘验证 `lab-s0ix`，记录低功耗驻留和唤醒后显示、输入、网络与传感器恢复情况。
-3. **内核时延** 在 `xe_core.cpp` 分别追踪 `umaSurfaceCopy` 约 1 ms 的耗时、约 143 µs 的唤醒延迟及 `nophase` 样本，核对其与拖窗长帧的关联。
-4. **原生对照** 按[评测协议](matebook14-native/docs/benchmarks.md)采集同场 Apple Silicon ProMotion 120 Hz JSON，再运行 `--mode signoff` 核对差距。
+## 4. 下一步四条原生架构攻坚主线（基于 KDK + Notion 四源对齐）
+
+1. **T1 · Display + 呈现真 120 Hz 原生闭环**：对照 KDK `IOAcceleratorFamily2` 与 `AppleIntelICLLPGraphicsFramebuffer`，打通 `nmxaccel_depth=2` 流水线、`plane_gamma`/CTM/10-bpc eDP 完整色彩管线与 VRR TG 水位，并用 UMA 离散 GGTT 页替代 `IntelXeVramPool` 连续内存池。
+2. **T2 · GPU 内核零阻塞与中断直唤**：根治 `261k fallback wakeups / 190 missed irq`（验证 `irq_wake`/IRQ filter），逐项推进 `tlb_inring`、`bind_async`、`ANV_UFENCE` 默认化并审查高频 `surface fences`。
+3. **T3 · Metal 编译栈原生化**：保留 Mesa ANV 硬件底座，补齐系统只读预热 `seed.nvpc` 缓存 → 独立常驻编译服务（仿 `MTLCompilerService`）→ Rust 直读 AIR Bitcode 甩掉 `146 MB` `libLLVM` 文本往返（中长期探索 ANV 私有 NIR 入口）。
+4. **T4 · 整机低功耗 `PC3–PC10` + 休眠 + 外设满血**：对照 Notion `i915 PSR/DC3CO` 与 `intel_display_power`，U 盘安全启用 **PSR2 + FBC + DC5/DC6** 冲击 `PC3–PC10 > 0%`；收敛多套 HWP/调度 kext 叠加；补跑 U 盘 S0ix 睡眠闭环、19.5s 开机黑洞隔离、AX201 `2×2` (`2402 Mbps`) 与 `NMTrust` 签名收敛。

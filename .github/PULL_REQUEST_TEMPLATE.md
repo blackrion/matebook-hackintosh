@@ -4,7 +4,12 @@
 - **涉及模块**：
   - [ ] `intelxe-mtl/`（内核 GPU / 显示 / 加速 / 用户态 Metal / Vulkan / VideoToolbox）
   - [ ] `matebook14-native/`（ACPI / `FLMHPlatform` / 120 Hz 评测与门禁工具）
-  - [ ] 根目录 CLI / CI / 协作规范（`hacktion` / `fastbuild` / `.github/` / `AGENTS.md`）
+  - [ ] 根目录 CLI / CI / 协作规范（`hacktion` / `fastbuild` / `.github/` / `AGENTS.md` / `docs/agents/`）
+
+## 四源真值对齐与真实计数器自检
+
+- [ ] **KDK / Notion 核对**：涉及 `IOAccelerator` / `IOFramebuffer` / 色彩 / 电源 / Display 14 / Xe / S0ix 等改动时，已核对本机 `KDK_26.7.3_25G342.kdk` 原厂符号或 Notion 硬件研究记录（不涉及填 N/A）
+- [ ] **真实运行期计数器无回归**：同步核对桌面 `nmxaccel_vbl_miss`、`nmxaccel_color_unhandled`、`intelxe.stats`（`fallback wakeups` / `missed interrupt`）、`flmhpm.cstate_info`（`PC3–PC10`）与外设真实速率，不以单一合成基准掩盖问题
 
 ## 证据分层签收（严格区分，禁止以推测替代测量）
 

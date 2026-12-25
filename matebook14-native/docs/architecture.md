@@ -28,6 +28,15 @@ MADT 校验签名、长度、校验和、x2APIC 记录、NMI 及精确拓扑。�
 
 **离线验证**仅覆盖配置、表结构和宿主测试。**白果对照缺口**为同场 Apple Silicon ProMotion 120 Hz 实机 JSON，以上记录不能证明原生性能对等。
 
+### Wave 1–4 内盘与独立 USB 增量实测记录（2026-12-25）
+
+**本机实测（25G342，截至 `main@8bf5ec1`）**。以下更新已在独立 USB 验过并在核验无误后同步至内盘 `OC_ESP`（`intelxefb_bpc10=1` 仍仅在独立 USB 实验，未上内盘）：
+
+- **平台驱动与 SMC/C-state 遥测**：`FLMHPlatform 1.0.0`（Wave 3）消除冗余 `RDMSR 0x770`、通过 `syncRefreshForSysctl` 将 SMC 首次读取由 `11 reads / 1112 ms / 7 stale` 压至 `1 read / 65 ms / 7 valid`，并新增只读 `debug.flmhpm.cstate_info`——实锤 `MSR 0xE2=0x74008008`（BIOS 已解锁至 PC10），Core C6/C7 正常驻留，但当前 `PC3–PC10 = 0%`（主要受 Display PSR2/FBC/DC5-6 未开启及活跃负载阻塞）。
+- **混合架构调度收敛**：将 `hcboost=8` 收敛至 `hcboost=0` 后，`./hacktion coexist --quick` 由 `0.7089 FAIL`（后台溢 P 核 `65.7%`）升至 **`0.97–0.99 PASS`**（`bg_p_ratio = 0.0%`，CoreAudio 抖动 `p99 46.8–58.5 µs`，0 late / 0 overload）。
+- **冗余清理与真机身份**：摘除 `ECEnabler.kext` 后纯 `SSDT-BAT0`/`SSDT-BTMP` 电池与 SMC 读数零回归；`SpoofVendor=false` 生效后 `IOPlatformExpertDevice` 实测 `manufacturer="HUAWEI"`。
+- **休眠与显示实验边界**：内盘已同步 `S0ixStandby 0.11.3`（当前仍维持 `SleepDisabled=1`，尚未执行真实合盖 S0ix 睡眠闭环）；Display 14 已稳定开启 DMC v2.23、HDR 就绪与 CTM，U 盘实测拦截了 `intelxefb_vrr=1` 触发的 4 次 FIFO underrun（已从配置剔除），PR #35/#36 实现了 GOP Fixed-RR VRR TG 下的 10-bpc eDP 切换（待 USB 重启实测验收）。
+
 ### 原厂表验收
 
 从本模块运行 `python3 -B board/flmh-2024/acpi/check_dsdt.py /path/to/DSDT.aml`。只使用目标 BIOS 的可信原始表。检查器校验签名、表长、校验和，通过 ACPICA load-only 命名空间核对以下六个零参数方法各有一个定义、目标名空闲。只输出输入摘要与作用域结果，不生成 AML 或补丁。
@@ -70,7 +79,7 @@ MADT 校验签名、长度、校验和、x2APIC 记录、NMI 及精确拓扑。�
 | `flmhpmepp=48` | 接电响应偏好 | XCPM 默认交互延迟与温控达标 |
 | `flmhpmeppbat=128` | 电池能效偏好 | 默认续航、响应和切换达标 |
 | `hcpower=4,4` | 大小核调度模式 | 默认前后台分配、温度和能耗达标 |
-| `hcboost=8` | 调度提升参数 | 默认前台尾延迟无回退 |
+| `hcboost=8` | 调度提升参数（历史基线） | 已实测收敛至 `hcboost=0`（`coexist PASS`, `bg_p_ratio=0.0%`）；待确认无前台尾延迟回归后同步更新离线模板 |
 | `-hctput` | 吞吐策略 | lab-ui-pcore 对照交互、后台吞吐和空闲功耗均通过 |
 
 从工作区根运行 `./hacktion drift`。只读报告服务、已加载扩展、AMFI 参数、显示覆盖文件的原始字节摘要和锁定版本差异。版本相同不能证明二进制一致，摘要不同也不能独自证明显示效果改变。

@@ -111,3 +111,18 @@ Wave 4 原始快测的基线 BG P 核命中率为 99.4%，负载 UI 为 73.7%，
 | darwin-bg | 80.1917 / 65.0917 / 41.2667 | 76.748 / 20.555 | 0.671733 | 96→100 | 3603/1988 | 76430/18167 | 1229/561 |
 
 修复后独立运行 `./hacktion coexist --quick` 返回 1。UI/BG/UTILITY 基线为 95.9250%/46.5750%/29.8000%，负载为 83.4667%/64.8000%/34.7333%。jitter P99 为 64.392→77.073 µs，IPC P99 为 15.696→21.543 µs，late 和 overloads 均为 0。仅 placement 未通过，0.834667 − 0.2 × 0.648 = 0.705067 < 0.95，IPC 上限仍为 1000 µs。显式后台组 UI 命中率较高，BG 命中率也较高。高温短窗、其他系统活动与顺序采样仍限制归因，未证明热节流或具体调度器缺陷，无原生 Mac 对照。
+
+*(2026-12-25 后续实测：将 `hcboost=8` 收敛至 `hcboost=0` 后，同机 `./hacktion coexist --quick` 连续实测 `0.9725–0.9948 PASS`，`bg_p_ratio = 0.0%`，CoreAudio `p99 = 48.7–61.6 µs`，0 late / 0 overload。)*
+
+## 2026-12-25 架构重审技术债补记
+
+以下 5 项经 2026-12-25 本机真实运行期底层计数器与源码重审确认，列入下一阶段架构级清退清单（均须以本机 KDK 原厂契约与真实计数器归零为退出条件）：
+
+| 债项 | 现状与源码位置 | 架构级退出条件 |
+|---|---|---|
+| 连续物理显存兜底池 | [IntelXeVramPool.h](../../intelxe-mtl/kernel/IntelXeFB/IntelXeVramPool.h) 预热锁定 60.75 MiB 连续物理内存，消除了关机 `cpm_allocate()` `shutdownStall` | UMA 核显切模/关机改用 GGTT 离散页映射，彻底不再申请连续物理内存并退役预热池 |
+| 真实桌面错帧与单帧串行 | [nvrm-accel.cpp](../../intelxe-mtl/nullmoth/kexts/NVRM/accel/nvrm-accel.cpp) `debug.nmxaccel_depth=0`，本机实测 `nmxaccel_vbl_miss` 达 56.4%（`49,764/88,307`） | 对齐 KDK `IOAcceleratorFamily2`，稳定默认启用 `depth=2` 双帧流水线且真实桌面错帧 `<1%` |
+| 硬件色彩管线丢弃 | 同上，实测 `nmxaccel_color_unhandled=93,336`（100% 帧丢弃 `plane_gamma`） | 对照 KDK `AppleIntelPlane` 打通 `plane_gamma`/degamma/CTM 与 10-bpc 直出，`color_unhandled` 归零 |
+| 内核同步兜底与关闭的零阻塞通道 | [IntelXe.cpp](../../intelxe-mtl/kernel/IntelXe/IntelXe.cpp) `tlb_inring=0`、`bind_async=0`、`irq_wake=0` 且 `ANV_UFENCE` 未启用，实测 `fallback wakeups=261,117`、`missed irq=190` | 根治丢中断并逐项验证默认启用零阻塞通路，`fallback wakeups` 与 `missed irq` 逼近 0 |
+| Metal 5 跳编译链与无共享预热 | [NVMTLLibraryLoad.m](../../intelxe-mtl/nullmoth/plugin/NVMTLLibraryLoad.m) 缓存未命中时用 146 MB `libLLVM` 打印 `.ll` 文本再交 Rust 词法解析 | 补齐只读预热 `seed.nvpc` → 独立常驻编译服务 → Rust 直读 AIR Bitcode（中长期评估 ANV 私有 NIR 入口） |
+| 整包深度省电 `PC3–PC10=0%` | [IntelXeFB.cpp](../../intelxe-mtl/kernel/IntelXeFB/IntelXeFB.cpp) `psr_optin=0`（面板实测 `psr2_ready=1`）、`fbc=0`、DC5/DC6 关闭 | U 盘安全验证启用 PSR2 + FBC + DC5/DC6 并收敛 HWP/调度叠加，`flmhpm.cstate_info` 实测 `PC3–PC10 > 0%` |

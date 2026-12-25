@@ -9,10 +9,10 @@ The development machine is a Core Ultra 5 125H (8086:7D55) driving a 2880 × 192
 | Milestone | Implemented path | Open acceptance work |
 |---|---|---|
 | M0 | `kernel/IntelXe/xe_platform.cpp` selects the device descriptor. Probe and firmware checks precede queue setup. | Compare cold boots and firmware revisions. |
-| M1 | `IntelXe.cpp` and `xe_core.cpp` manage GPU mappings, GuC queues and completion. UMA uses system pages with explicit CPU/GPU ownership. | Exercise eviction, teardown, reset and delayed fences under memory pressure. |
-| M2 | `user/xemac`, patched ANV and `nullmoth/plugin` connect Vulkan resources to Metal objects. The shared IOSurface path carries layout and synchronization across processes. | Validate CPU locks, alias lifetime, Metal applications and mixed graphics/compute. |
-| M3 | `IntelXeFB` publishes the panel and supplies VBlank callbacks. NMXAccel submits presents and receives flip completion. | Prove interrupt-only pacing during animation, direct scanout and recovery after faults. |
-| M4 | Media GT1 has its own engine and firmware state. Check `debug.intelxe.state` for HuC and VCS and inspect `debug.intelxe.media_slpc` separately from render frequency. | Validate hardware decode and encode per codec, first-frame latency and S0ix resume. |
+| M1 | `IntelXe.cpp` and `xe_core.cpp` manage GPU mappings, GuC queues, per-channel wait wakeup (`xe_waitchan.h`) and direct submission. UMA uses system pages with explicit CPU/GPU ownership. | Root-cause `fallback wakeups` / missed IRQs (`irq_wake`/IRQ filter); qualify and enable `tlb_inring`, `bind_async` and `ANV_UFENCE`; exercise eviction/reset under pressure. |
+| M2 | `user/xemac`, patched ANV and `nullmoth/plugin` connect Vulkan resources to Metal objects. Lazy pipeline/translator init cut `MTLCreateSystemDefaultDevice()` to ~31 ms and first-frame cold start to ~243 ms; shared Tile4 IOSurface carries cross-process layout/sync. | Add system read-only prewarmed `seed.nvpc`/shader cache, out-of-process compiler service (`MTLCompilerService`-style) and direct Rust AIR bitcode decoding to drop the `libLLVM` `.ll` text roundtrip. |
+| M3 | `IntelXeFB` publishes the 2880×1920@120 Hz panel with DPCD backlight, DMC v2.23, HDR readiness, VRAM pool shutdown-stall mitigation, and opt-in 10-bpc eDP direct output (`IntelXeBpc10`). `NMXAccel` submits presents and receives flip completions. | Qualify `nmxaccel_depth=2` to eliminate real-desktop `vbl_miss`, implement `plane_gamma`/CTM (`color_unhandled` → 0), fix VRR TG watermarks, enable PSR2/FBC/DC5-6 for `PC3–PC10`, and replace contiguous `VramPool` with scatter-gather GGTT pages. |
+| M4 | Media GT1 runs hardware H.264/HEVC/AV1 decode and encode via VideoToolbox (`20/20` 1080p AV1 pass, `-24~52%` decode CPU, zero `MESA: warning` stderr). | Validate sustained 4K/multi-stream playback, S0ix media resume, and system-wide cold VideoToolbox registration boundaries. |
 
 ## Read-only inspection
 

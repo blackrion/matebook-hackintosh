@@ -4,10 +4,10 @@
 
 | 硬件 | 路径和测量 |
 | --- | --- |
-| Core Ultra 5 125H | 4P/8T + 8E，BSP APIC 32，LP-E 64/66 隔离。FLMHPlatform 1.0.0 与 IntelHybridCores 0.5.1 |
-| 8086:7D55，EDO142 OLED | 2880×1920 3:2 120 Hz，IntelXeFB DPCD 亮度，独立扫描与翻页计数 |
+| Core Ultra 5 125H | 4P/8T + 8E，BSP APIC 32，LP-E 64/66 隔离。FLMHPlatform 1.0.0（0-stale SMC + 硬件 C-state 直读）与 IntelHybridCores 0.5.1（`hcboost=0`） |
+| 8086:7D55，EDO142 OLED | 2880×1920 3:2 10-bit 120 Hz，IntelXeFB DPCD 亮度、DMC v2.23、EDID/ICC v4.3 色彩审计与双节拍帧追踪 |
 | INTC1083，GXTP7863 | I2C0 + GPP_C_9，GPIO 0x49 |
-| ALC256，AX201，SN740 | SimpleHDA layout 95，API83，NVMe 恢复单独实验 |
+| ALC256，AX201，SN740 | SimpleHDA layout 95，API83，S0ixStandby 0.11.3 与 NVMe 恢复单独实验 |
 
 ## 快速检查
 

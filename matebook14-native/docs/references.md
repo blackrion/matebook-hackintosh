@@ -30,10 +30,11 @@ db=$(mktemp -d)
 
 | 问题 | 定位入口 | 对照或测试 |
 |---|---|---|
-| 拖窗迟到、滚动丢帧 | QuartzCore 的 CAMetalLayer、`native_window_drag.m` | [帧时间线](../tests/test_frame_timeline.py)、[六层门禁](../tests/test_native_mac_gate.py) |
-| 纹理像素、UMA 带宽 | Metal、IOSurface 头文件 | [像素契约](../tools/perf-suite/metal_pixel_regression.m)、[带宽探针](../tools/perf-suite/gpu_uma_bw.m) |
-| HWP、调度、SMC | [HWP 与 SMC 算术](../drivers/FLMHPlatform/hwp_math.h) | [宿主单测](../drivers/FLMHPlatform/tests/test_flmh_platform.cpp) |
+| 拖窗迟到、滚动丢帧 | QuartzCore 的 CAMetalLayer、`native_window_drag.m`、KDK `IOAcceleratorFamily2`（4,707 符号） | [帧时间线](../tests/test_frame_timeline.py)、[六层门禁](../tests/test_native_mac_gate.py) |
+| 显示色彩、10-bit、PSR/FBC | KDK `AppleIntelICLLPGraphicsFramebuffer`（18,511 符号）与 `AppleIntelICLGraphics`（5,440 符号） | [EDID 色彩审计](../tests/test_edid_color_audit.py) |
+| 纹理像素、UMA 带宽 | Metal、IOSurface 头文件与 KDK `IOGraphicsFamily.kext.dSYM` | [像素契约](../tools/perf-suite/metal_pixel_regression.m)、[带宽探针](../tools/perf-suite/gpu_uma_bw.m) |
+| HWP、调度、SMC、音频 | [HWP 与 SMC 算术](../drivers/FLMHPlatform/hwp_math.h)、KDK `kernel.dSYM` / `IOAudioFamily.kext.dSYM` | [宿主单测](../drivers/FLMHPlatform/tests/test_flmh_platform.cpp) |
 | ACPI、板级配置 | `board/flmh-2024`、`tests/namespace.dsl` | [整机单测](../tests/test_suite.py) |
-| 内核服务与用户态接口 | Kernel 下的 IOKit 与独立 IOKit 框架 | 对照本机 SDK 声明和匹配 KDK 符号 |
+| 内核服务与硬件真值 | Kernel/IOKit 框架、本机匹配 `KDK_26.7.3_25G342.kdk` 及机主 Notion「Hackintosh Research Lab」硬件研究库 | 动手前先核对 KDK 原厂契约与 Linux 上游固定快照 |
 
 驱动源码位于工作区根目录 `intelxe-mtl/`；本工具聚焦 `matebook14-native/`、根工作区脚本与 Apple SDK/KDK，不遍历旧仓或 EFI 备份。
