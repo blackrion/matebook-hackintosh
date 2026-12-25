@@ -24,43 +24,17 @@ extern const XePlatformDesc *gXePlat;
 // from it (xe_tlbinval.h xeTlbTimeoutNs, as xe_guc_ct_queue_proc_time_jiffies)
 static constexpr uint32_t kH2gBytes = 4096;
 
-// BAR0 offsets (Linux v7.2 xe)
-static constexpr uint32_t GMD_ID = 0xd8c;                 // ARCH 31:22, RELEASE 21:14, REVID 5:0
-static constexpr uint32_t MEDIA_GT_GSI_OFFSET = 0x380000;
-static constexpr uint32_t FORCEWAKE_ACK_RENDER = 0xd84;
-static constexpr uint32_t FORCEWAKE_ACK_GT_MTL = 0xdfc;    // Xe2 GT domain ack (graphics_verx100 >= 1270)
+// BAR0 offsets (Linux v7.2 xe): shared GT/GuC/forcewake/DMA/stolen offsets live in xe_regs.h.
+#include "xe_regs.h"
 static constexpr uint32_t GLOBAL_MOCS0 = 0x4000;           // XEHP_GLOBAL_MOCS(i), MCR, multicast write
 static constexpr uint32_t PAT_ATS = 0x47fc, PAT_PTA = 0x4820;
-static constexpr uint32_t GUC_STATUS = 0xc000;             // AUTH 31:30, MIA 18:16, UKERNEL 15:8, BOOTROM 7:1
 static constexpr uint32_t BOOT_HASH_CHK = 0xc010, GUC_HEADER_INFO = 0xc014;
-static constexpr uint32_t GUC_WOPCM_SIZE = 0xc050;         // SIZE 31:12, LOCKED bit 0
-static constexpr uint32_t GUC_SHIM_CONTROL = 0xc064;
-static constexpr uint32_t SOFT_SCRATCH0 = 0xc180;
-static constexpr uint32_t UOS_RSA_SCRATCH0 = 0xc200;
-static constexpr uint32_t DMA_ADDR_0_LOW = 0xc300, DMA_ADDR_0_HIGH = 0xc304, DMA_ADDR_1_LOW = 0xc308, DMA_ADDR_1_HIGH = 0xc30c;
-static constexpr uint32_t DMA_COPY_SIZE = 0xc310, DMA_CTRL = 0xc314;
-static constexpr uint32_t DMA_GUC_WOPCM_OFFSET = 0xc340;   // OFFSET 31:14, VALID bit 0
-static constexpr uint32_t PVC_GUC_TLB_INV_DESC0 = 0xcf7c, PVC_GUC_TLB_INV_DESC1 = 0xcf80;
-static constexpr uint32_t XELP_EU_ENABLE = 0x9134;
-static constexpr uint32_t XELP_GT_GEOMETRY_DSS_ENABLE = 0x913c;
-static constexpr uint32_t GT_VEBOX_VDBOX_DISABLE = 0x9140;
-static constexpr uint32_t XEHP_GT_COMPUTE_DSS_ENABLE = 0x9144, XEHPC_GT_COMPUTE_DSS_ENABLE_EXT = 0x9148;
+static constexpr uint32_t XEHPC_GT_COMPUTE_DSS_ENABLE_EXT = 0x9148;
 static constexpr uint32_t XE2_GT_COMPUTE_DSS_2 = 0x914c, XE2_GT_GEOMETRY_DSS_1 = 0x9150, XE2_GT_GEOMETRY_DSS_2 = 0x9154;
-static constexpr uint32_t PMINTRMSK = 0xa168;              // ARAT_EXPIRED_INTRMSK bit 9
-static constexpr uint32_t FORCEWAKE_GT = 0xa188;
-static constexpr uint32_t FORCEWAKE_RENDER = 0xa278;   // xe_force_wake: XE_FW_RENDER (ack FORCEWAKE_ACK_RENDER 0xd84)
-static constexpr uint32_t GT_PM_CONFIG = 0x13816c;         // GT_DOORBELL_ENABLE bit 0
-static constexpr uint32_t GU_CNTL = 0x101010;              // LMEM_INIT bit 7
 static constexpr uint32_t GU_DEBUG = 0x101018;
 static constexpr uint32_t XEHP_MTCFG_ADDR = 0x101800;      // TILE_COUNT 15:8
-static constexpr uint32_t DSMBASE = 0x1080c0;
-static constexpr uint32_t GSMBASE = 0x108100;
-static constexpr uint32_t STOLEN_RESERVED = 0x1082c0;
-static constexpr uint32_t SG_TILE_ADDR_RANGE0 = 0x1083a0;  // size GB 17:8, offset GB 7:1
-static constexpr uint32_t FORCEWAKE_ACK_GT = 0x130044;
 static constexpr uint32_t BMG_FAN_1_SPEED = 0x138140;
 static constexpr uint32_t BMG_VRAM_TEMPERATURE = 0x1382c0;
-static constexpr uint32_t PCODE_SCRATCH0 = 0x138320;       // BOOT_STATUS 3:1 (4 critical, 7 non-critical failure)
 static constexpr uint32_t BMG_PCIE_CAP = 0x138340;
 static constexpr uint32_t BMG_PACKAGE_TEMPERATURE = 0x138434;
 

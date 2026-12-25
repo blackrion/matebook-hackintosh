@@ -3324,7 +3324,7 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 // xe_guc_mmio_send_recv: request in VF_SW_FLAG(0..3), notify through GUC_HOST_INTERRUPT, reply in VF_SW_FLAG(0)
 // (ORIGIN = GuC; type 7 success with DATA0 27:0, 6 failure, 3 busy, 5 retry). The media GuC has its own
 // MED_VF_SW_FLAG(n) and MED_GUC_HOST_INTERRUPT (xe_guc_mmio_send_recv, xe_guc_comm_init_early).
-static constexpr uint32_t VF_SW_FLAG0 = 0x190240, GUC_HOST_INTERRUPT = 0x1901f0;
+// VF_SW_FLAG0 and GUC_HOST_INTERRUPT come from xe_regs.h.
 
 int IntelXe::mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32_t gt) {
 	const uint32_t flag0 = gt ? MED_VF_SW_FLAG0 : VF_SW_FLAG0;

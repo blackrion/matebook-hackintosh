@@ -63,33 +63,15 @@ extern int gGgttWa;                                  // IntelXe.cpp: debug.intel
 const uint8_t *intelxeGucImage(uint32_t *size);      // IntelXe.cpp: the built-in Battlemage GuC image
 static const uint8_t *xpGucByStem(const char *stem, uint32_t *size);   // stage 3 section
 
-// ─── registers (xe regs/*.h) ─────────────────────────────────────────────────────────────────────────────────────
-static constexpr uint32_t GMD_ID = 0xd8c, GMD_ID_DISPLAY = 0x510a0, MEDIA_GT = 0x380000;
-static constexpr uint32_t FORCEWAKE_GT = 0xa188, FORCEWAKE_RENDER = 0xa278;
-static constexpr uint32_t FORCEWAKE_ACK_GT = 0x130044, FORCEWAKE_ACK_GT_MTL = 0xdfc, FORCEWAKE_ACK_RENDER = 0xd84;
-static constexpr uint32_t XELP_EU_ENABLE = 0x9134, XELP_GT_GEOMETRY_DSS_ENABLE = 0x913c, GT_VEBOX_VDBOX_DISABLE = 0x9140;
-static constexpr uint32_t XEHP_GT_COMPUTE_DSS_ENABLE = 0x9144, XEHP_FUSE4 = 0x9114, GDRST = 0x941c, PMINTRMSK = 0xa168;
-static constexpr uint32_t GUC_STATUS = 0xc000, GUC_WOPCM_SIZE = 0xc050, GUC_SHIM_CONTROL = 0xc064;
-static constexpr uint32_t SOFT_SCRATCH0 = 0xc180, UOS_RSA_SCRATCH0 = 0xc200, DMA_ADDR_0_LOW = 0xc300;
-static constexpr uint32_t DMA_ADDR_0_HIGH = 0xc304, DMA_ADDR_1_LOW = 0xc308, DMA_ADDR_1_HIGH = 0xc30c;
-static constexpr uint32_t DMA_COPY_SIZE = 0xc310, DMA_CTRL = 0xc314, DMA_GUC_WOPCM_OFFSET = 0xc340;
-static constexpr uint32_t GUC_TLB_INV_CR = 0xcee8, PVC_GUC_TLB_INV_DESC0 = 0xcf7c, PVC_GUC_TLB_INV_DESC1 = 0xcf80;
-static constexpr uint32_t GT_PM_CONFIG = 0x13816c, GUC_HOST_INTERRUPT = 0x1901f0, VF_SW_FLAG0 = 0x190240;
-static constexpr uint32_t RCU_MODE = 0x14800;
-static constexpr uint32_t GU_CNTL = 0x101010, DSMBASE = 0x1080c0, GSMBASE = 0x108100, SG_TILE_ADDR_RANGE0 = 0x1083a0;
-static constexpr uint32_t XEHP_TILE_ADDR_RANGE0 = 0x4900, PCODE_SCRATCH0 = 0x138320;
-static constexpr uint32_t GGC_MMIO = 0x108040, STOLEN_RESERVED = 0x1082c0, GSCPSMI_BASE = 0x880c;   // xe regs/xe_regs.h, xe_gt_regs.h
+// ─── registers (shared GT/GuC/MI/LRC constants in xe_regs.h) ────────────────────────────────────────────────────
+#include "xe_regs.h"
+static constexpr uint32_t GMD_ID_DISPLAY = 0x510a0, MEDIA_GT = MEDIA_GT_GSI_OFFSET;
 // display, read only: TRANSCONF and the universal planes (i915 display regs)
 static constexpr uint32_t TRANSCONF_A = 0x70008, PLANE_CTL_1_A = 0x70180, PLANE_STRIDE_1_A = 0x70188;
 static constexpr uint32_t PLANE_SIZE_1_A = 0x70190, PLANE_SURF_1_A = 0x7019c;
 // ring registers, relative to the engine base
 static constexpr uint32_t RING_HEAD = 0x34, RING_TAIL = 0x30, RING_START = 0x38, RING_CTL = 0x3c, RING_ACTHD = 0x74;
 static constexpr uint32_t RING_HWS_PGA = 0x80, RING_HWSTAM = 0x98, RING_MI_MODE = 0x9c, RING_MODE = 0x29c;
-// MI commands (xe instructions/xe_mi_commands.h)
-static constexpr uint32_t MI_NOOP = 0, MI_ARB_ON_OFF = 0x8u << 23, MI_ARB_ENABLE = 1, MI_BATCH_BUFFER_END = 0xau << 23;
-static constexpr uint32_t MI_STORE_DATA_IMM = 0x20u << 23, MI_SDI_GGTT = 1u << 22, MI_LOAD_REGISTER_IMM = 0x22u << 23;
-static constexpr uint32_t MI_LRI_LRM_CS_MMIO = 1u << 19, MI_LRI_FORCE_POSTED = 1u << 12;
-static constexpr uint32_t CTX_CONTEXT_CONTROL = 3, CTX_RING_HEAD = 5, CTX_RING_TAIL = 7, CTX_RING_START = 9, CTX_RING_CTL = 11;
 
 // ─── families (xe_platform.cpp: xe_pci.c, xe_uc_fw.c, xe_wopcm.c, xe_mocs.c) ─────────────────────────────────────
 // The probe takes any entry, supported or not. It reads name, preGmdid* (IP versions of families without GMD_ID; 0 =

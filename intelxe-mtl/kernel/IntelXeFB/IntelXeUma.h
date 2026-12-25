@@ -39,7 +39,7 @@ inline uint64_t displayPte(bool system, uint64_t pa, uint64_t firmwareFlags) {
 inline bool usesDpt(bool uma, bool tiled, uint32_t chicken) {
 	return uma && tiled && !(chicken & (1u << 19));
 }
-inline uint32_t dptPages(uint32_t pages) { return (pages + 511) / 512; }
+inline uint32_t dptPages(uint32_t entries) { return entries ? (entries + 511u) / 512u : 0u; }
 inline uint32_t dptSurf(uint32_t base, uint32_t offset) { return base + (offset >> 9); }
 
 // Linux v6.16 xe_fb_pin.c, xe_pat.c: MTL CACHE_NONE (pixels) is PAT2,
@@ -66,31 +66,40 @@ inline uint32_t planeBlocks(uint32_t cfg) {
 }
 // Fixed GOP timing: retain firmware latency coverage. skl_watermark.c
 // Gen11+ requires another complete tile group in the DDB allocation.
-inline bool computeTile4Wm(const Watermarks &linear, uint32_t width, uint32_t pitch,
+// Supports 4 B/px (BGRA/l10r) and 8 B/px (RGhA FP16).
+inline bool computeTile4Wm(const Watermarks &linear, uint32_t width, uint32_t pitch, uint32_t cpp,
                            uint32_t ht, uint32_t clockKhz, uint32_t available, Watermarks &out) {
-	if (!width || !ht || !clockKhz || width * 4ull > pitch || (pitch & 127) || !(linear.reg[0] >> 31)) return false;
-	const uint64_t tile = (width * 4ull * 4 + 511) / 512 + 1;
+	if ((cpp != 4 && cpp != 8) || !width || width > 16384u || !ht || !clockKhz ||
+	    (uint64_t)width * cpp > pitch || (pitch & 127u) || !(linear.reg[0] >> 31)) return false;
+	const uint64_t tile = ((uint64_t)width * cpp * 4ull + 511ull) / 512ull + 1ull;
 	Watermarks next = linear;
 	for (unsigned i = 0; i < 9; ++i) {
 		const uint32_t v = linear.reg[i];
 		if (!(v >> 31)) continue;
-		uint32_t lines = (v >> 14) & 8191;
-		if (lines < 4) lines = 4;
-		uint64_t blocks = (lines * tile + 3) / 4 + 1;
-		if (blocks < (v & 4095)) blocks = v & 4095;
+		uint32_t lines = (v >> 14) & 8191u;
+		if (lines < 4u) lines = 4u;
+		uint64_t blocks = (lines * tile + 3ull) / 4ull + 1ull;
+		const uint64_t origBlocks = v & 4095u;
+		// For 8 B/px, scale the inherited 4 B/px firmware floor by 2x so transition/WM never under-provisions.
+		const uint64_t scaledOrig = cpp == 8 ? origBlocks * 2ull : origBlocks;
+		if (blocks < scaledOrig) blocks = scaledOrig;
 		if (i >= 7) {
-			const uint32_t base = next.reg[i == 7 ? 6 : 0] & 4095;
+			const uint32_t base = next.reg[i == 7 ? 6 : 0] & 4095u;
 			if (!base) return false;
-			const uint64_t trans = (base - 1 > 2 * tile ? base - 1 : 2 * tile) + 4 + 10 + 1;
+			const uint64_t trans = ((uint64_t)(base - 1u) > 2ull * tile ? (uint64_t)(base - 1u) : 2ull * tile) + 4ull + 10ull + 1ull;
 			if (blocks < trans) blocks = trans;
 		}
-		const uint64_t minDdb = ((lines + 3) / 4 + 1) * tile;
-		const uint64_t reqDdb = (minDdb > blocks ? minDdb : blocks) + 1;
-		if (blocks >= available || blocks > 4095 || reqDdb > available) return false;
+		const uint64_t minDdb = ((lines + 3u) / 4u + 1ull) * tile;
+		const uint64_t reqDdb = (minDdb > blocks ? minDdb : blocks) + 1ull;
+		if (blocks >= available || blocks > 4095u || reqDdb > available) return false;
 		next.reg[i] = (v & ~((8191u << 14) | 4095u)) | (lines << 14) | (uint32_t)blocks;
 	}
 	out = next;
 	return true;
+}
+inline bool computeTile4Wm(const Watermarks &linear, uint32_t width, uint32_t pitch,
+                           uint32_t ht, uint32_t clockKhz, uint32_t available, Watermarks &out) {
+	return computeTile4Wm(linear, width, pitch, 4u, ht, clockKhz, available, out);
 }
 constexpr uint32_t planeFault = 1u << 7, atsFault = 1u << 18, fifo = 1u << 31;
 constexpr uint32_t hardFaults = planeFault | atsFault;
@@ -193,46 +202,75 @@ struct FifoGuard {
 	}
 };
 
-// Uncompressed XRGB8888. Tile4 uses 128-byte by 32-row tiles.
+// Tile4 geometry: 128-byte by 32-row (4096-byte) tiles.
+// For 4 B/px (BGRA/l10r): 32 pixels per tile width. For 8 B/px (RGhA FP16): 16 pixels per tile width.
 // Layout must be supplied by the producer, never inferred from pitch.
+inline uint32_t tile4PixelsPerTileX(uint32_t cpp) {
+	return (cpp == 4 || cpp == 8) ? (128u / cpp) : 0u;
+}
+inline bool fitsSurface(bool tile4, uint32_t width, uint32_t height, uint32_t pitch,
+                        uint32_t cpp, uint64_t sizeBytes) {
+	if ((cpp != 4 && cpp != 8) || !width || width > 16384u || !height || height > 16384u) return false;
+	const uint64_t minRow = (uint64_t)width * cpp;
+	if (pitch < minRow || (pitch & 63u)) return false;
+	const uint32_t strideUnit = tile4 ? 128u : 64u;
+	if (pitch / strideUnit > 4095u) return false; // 12-bit PLANE_STRIDE register limit
+	if (tile4) {
+		const uint32_t pxPerTile = tile4PixelsPerTileX(cpp);
+		if (!pxPerTile || (width % pxPerTile) || (pitch & 127u)) return false;
+	}
+	const uint64_t rows = tile4 ? (((uint64_t)height + 31ull) & ~31ull) : (uint64_t)height;
+	return rows <= sizeBytes / pitch;
+}
 inline bool fits(bool tile4, uint32_t w, uint32_t h, uint32_t pitch, uint64_t size) {
-	if (!w || !h || pitch < 4ull * w || (pitch & 63)) return false;
-	if (tile4 && ((w & 31) || (pitch & 127))) return false;
-	const uint64_t rows = tile4 ? ((uint64_t)h + 31) & ~31ull : h;
-	return rows <= size / pitch;
+	return fitsSurface(tile4, w, h, pitch, 4u, size);
 }
 
-// Display 14 walks DPT rows at a power-of-two stride, independently of
+// Display 14 walks DPT rows at a power-of-two stride (minimum 8 tiles), independently of
 // the producer's tile pitch and the smaller stride allowed in PLANE_STRIDE.
-inline uint32_t dptDstStrideTiles(uint32_t width) {
-	if (!width || width > 16384) return 0;
-	const uint32_t tiles = (width * 4u + 127u) / 128u;
-	uint32_t dst = 8;
+inline uint32_t dptDstStrideTiles(uint32_t width, uint32_t cpp = 4u) {
+	if ((cpp != 4 && cpp != 8) || !width || width > 16384u) return 0u;
+	const uint32_t tiles = (width * cpp + 127u) / 128u;
+	uint32_t dst = 8u;
 	while (dst < tiles) dst <<= 1;
 	return dst;
 }
-inline uint32_t dptTile4Entries(uint32_t width, uint32_t height) {
-	if (!height || height > 16384) return 0;
-	return dptDstStrideTiles(width) * ((height + 31u) / 32u);
+inline uint32_t dptTile4Entries(uint32_t width, uint32_t height, uint32_t cpp = 4u) {
+	if (!height || height > 16384u) return 0u;
+	const uint32_t dst = dptDstStrideTiles(width, cpp);
+	return dst ? dst * ((height + 31u) / 32u) : 0u;
+}
+inline uint32_t tile4ScanoutStride(uint32_t width, uint32_t pitch, uint32_t cpp, bool dpt) {
+	if ((cpp != 4 && cpp != 8) || !width || width > 16384u || (pitch & 127u) ||
+	    pitch < (uint64_t)width * cpp) return 0u;
+	const uint32_t src = pitch / 128u;
+	if (src > 4095u) return 0u;
+	const uint32_t dst = dptDstStrideTiles(width, cpp);
+	return (dpt && dst && dst < src) ? dst : src;
 }
 inline uint32_t tile4ScanoutStride(uint32_t width, uint32_t pitch, bool dpt) {
-	if (!width || (pitch & 127) || pitch < 4ull * width) return 0;
-	const uint32_t src = pitch / 128u, dst = dptDstStrideTiles(width);
-	return dpt && dst < src ? dst : src;
+	return tile4ScanoutStride(width, pitch, 4u, dpt);
+}
+inline uint32_t linearScanoutStride(uint32_t width, uint32_t pitch, uint32_t cpp) {
+	if ((cpp != 4 && cpp != 8) || !width || width > 16384u || (pitch & 63u) ||
+	    pitch < (uint64_t)width * cpp) return 0u;
+	const uint32_t units = pitch / 64u;
+	return units <= 4095u ? units : 0u;
 }
 
-// Caller supplies dptPages(dptTile4Entries(width, height)) whole pages.
+// Caller supplies dptPages(dptTile4Entries(width, height, cpp)) whole pages.
+// PAT2 (CACHE_NONE) for display pixels, valid bit 0 set.
 template<class Run>
 inline bool fillDptTiled(uint64_t *table, uint32_t width, uint32_t height, uint32_t pitch,
-                         uint32_t srcPages, const Run *runs, uint32_t count, uint64_t base) {
+                         uint32_t cpp, uint32_t srcPages, const Run *runs, uint32_t count, uint64_t base) {
 	const uint64_t bytes = (uint64_t)srcPages << 12;
-	const uint32_t entries = dptTile4Entries(width, height);
-	if (!table || !entries || (count && !runs) || !fits(true, width, height, pitch, bytes)) return false;
-	const uint32_t dst = dptDstStrideTiles(width), src = pitch / 128u;
-	const uint32_t cols = (width * 4u + 127u) / 128u, rows = (height + 31u) / 32u;
-	if (cols > src) return false;
+	const uint32_t entries = dptTile4Entries(width, height, cpp);
+	if (!table || !entries || (count && !runs) || !fitsSurface(true, width, height, pitch, cpp, bytes)) return false;
+	const uint32_t dst = dptDstStrideTiles(width, cpp), src = pitch / 128u;
+	const uint32_t cols = (width * cpp + 127u) / 128u, rows = (height + 31u) / 32u;
+	if (!dst || cols > src) return false;
 	uint64_t covered = 0;
-	for (uint32_t i = 0; i < (count ? count : 1); ++i) {
+	for (uint32_t i = 0; i < (count ? count : 1u); ++i) {
 		const uint64_t pa = count ? runs[i].dpa : base;
 		const uint64_t len = count ? runs[i].len : bytes;
 		if (!dmaRange(pa, len) || len > ~0ull - covered) return false;
@@ -250,14 +288,20 @@ inline bool fillDptTiled(uint64_t *table, uint32_t width, uint32_t height, uint3
 				if (++run == count) return false;
 			}
 			const uint64_t pa = (count ? runs[run].dpa : base) + off;
-			table[out++] = pa | 1 | (2ull << 52);
-			off += 4096;
+			table[out++] = pa | 1ull | (2ull << 52);
+			off += 4096ull;
 		}
-		for (uint32_t col = cols; col < dst; ++col) table[out++] = 0;
+		for (uint32_t col = cols; col < dst; ++col) table[out++] = 0ull;
 		off += (uint64_t)(src - cols) << 12;
 	}
-	while (out < dptPages(entries) * 512) table[out++] = 0;
+	const uint32_t totalSlots = dptPages(entries) * 512u;
+	while (out < totalSlots) table[out++] = 0ull;
 	return true;
+}
+template<class Run>
+inline bool fillDptTiled(uint64_t *table, uint32_t width, uint32_t height, uint32_t pitch,
+                         uint32_t srcPages, const Run *runs, uint32_t count, uint64_t base) {
+	return fillDptTiled(table, width, height, pitch, 4u, srcPages, runs, count, base);
 }
 
 inline uint32_t control(uint32_t ctl, bool tile4) {

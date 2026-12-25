@@ -14,20 +14,12 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
-
-#define MAX_CPUS 64
-struct HpmCpu { uint64_t aperf, mperf, hwpReq, hwpCap; uint8_t type, temp, pad[6]; };
-struct HpmState {
-	uint32_t version, ncpu, tjmax, pkgTemp;
-	uint64_t tsc, pkgEnergy, iaEnergy, gtEnergy, raplUnit, pkgPowerLimit, mchPowerLimit, perfLimitReasons, powerCtl,
-	         turboRatio, turboRatioCores, platformInfo;
-	struct HpmCpu cpu[MAX_CPUS];
-};
+#include "hpm_abi.h"
 
 static int sample(struct HpmState *s)
 {
 	size_t len = sizeof(*s);
-	if (sysctlbyname("debug.hybridpm.state", s, &len, NULL, 0) || len != sizeof(*s) || s->version != 1) {
+	if (sysctlbyname("debug.hybridpm.state", s, &len, NULL, 0) || len != sizeof(*s) || s->version != HPM_ABI_VERSION) {
 		perror("debug.hybridpm.state");
 		return -1;
 	}
@@ -75,7 +67,7 @@ int main(int argc, char **argv)
 		limit("MCHBAR", b.mchPowerLimit, punit);
 		printf("\nturbo ratios %016llx cores %016llx\n", (unsigned long long)b.turboRatio, (unsigned long long)b.turboRatioCores);
 		printf("cpu type   MHz busy%%  hwp hi/gu/eff/lo  req min/max/des/epp  temp\n");
-		for (int c = 0; c < MAX_CPUS; c++) {
+		for (int c = 0; c < HPM_MAX_CPUS; c++) {
 			const struct HpmCpu *x = &a.cpu[c], *y = &b.cpu[c];
 			if (!y->type)
 				continue;

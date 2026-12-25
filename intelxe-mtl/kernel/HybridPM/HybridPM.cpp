@@ -39,13 +39,14 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
+#include "hpm_abi.h"
 
 static inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
 static inline void wrmsr64(uint32_t m, uint64_t v) { asm volatile("wrmsr" : : "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))); }
 static inline void cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4]) { asm volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub)); }
 static inline uint32_t cpuidEax(uint32_t leaf) { uint32_t r[4]; cpuid(leaf, 0, r); return r[0]; }
 
-static constexpr int MaxCpus = 64;
+static constexpr int MaxCpus = HPM_MAX_CPUS;
 // kHz per HWP performance unit, per core type (set by cpuSupported()); 0 = that core type counts in 100 MHz units
 // and is left as XCPM wrote it. ADL/RPL: P-cores 78741 (Linux HYBRID_SCALING_FACTOR_ADL), E-cores 100 MHz.
 static uint32_t pScale = 78741, eScale = 0;
@@ -181,14 +182,7 @@ static void apply(thread_call_param_t, thread_call_param_t) {
 	SYSLOG("hpm", "on: route %d, hwp %d, autonomous %d, epp %d, eet_off %d", route, hwpOn, autonomous, eppOverride, (int)((rdmsrOrZero(0x1FC) >> 19) & 1));
 }
 
-// ─── state for hpmstat ───────────────────────────────────────────────────────────────────────────────────────────
-struct HpmCpu { uint64_t aperf, mperf, hwpReq, hwpCap; uint8_t type, temp, pad[6]; };
-struct HpmState {
-	uint32_t version, ncpu, tjmax, pkgTemp;
-	uint64_t tsc, pkgEnergy, iaEnergy, gtEnergy, raplUnit, pkgPowerLimit, mchPowerLimit, perfLimitReasons, powerCtl,
-	         turboRatio, turboRatioCores, platformInfo;
-	HpmCpu cpu[MaxCpus];
-};
+// ─── state for hpmstat (ABI in hpm_abi.h) ──────────────────────────────────────────────────────────────────────
 static HpmState state;
 static IOMemoryMap *mchMap;
 
@@ -228,7 +222,7 @@ static void mapMchbar() {
 static int stateHandler SYSCTL_HANDLER_ARGS {
 	if (!rendezvous || !cpuNumber) return ENODEV;
 	bzero(&state, sizeof(state));
-	state.version = 1;
+	state.version = HPM_ABI_VERSION;
 	rendezvous(sampleOne, nullptr);
 	state.tsc = __builtin_ia32_rdtsc();
 	state.tjmax = (uint32_t)(rdmsrOrZero(0x1A2) >> 16) & 0xff;
