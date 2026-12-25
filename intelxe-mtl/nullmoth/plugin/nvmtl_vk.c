@@ -3171,12 +3171,6 @@ static int nvmtl_vk_surface_mark_newest(uint32_t surfaceID, uint32_t plane, uint
         if (demote < 0) { const char *e = getenv("NVMTL_NO_SURFACE_DEMOTE"); demote = !(e && e[0] == '1');
             nvlog("CPU-read VRAM-shared surfaces: %s", demote ? "may be demoted to copy-out (INTELXE_SURFACE_DIRTY_DEMOTE_OK)" : "never demoted (NVMTL_NO_SURFACE_DEMOTE=1)"); }
         const uint32_t base = (flags & 0x40000000u) ? 1u : 0u;
-        /* test hook (no kernel change needed): NVMTL_DEMOTE_TEST=N answers every mark after the first N as demoted, so the
-           copy-out path of a VRAM-shared texture can be checked on any kernel */
-        static long dtest = -2; static _Atomic long dcount;
-        if (dtest == -2) { const char *e = getenv("NVMTL_DEMOTE_TEST"); dtest = e && *e ? atol(e) : -1;
-            if (dtest >= 0) nvlog("NVMTL_DEMOTE_TEST=%ld: marks after the first %ld are treated as demoted", dtest, dtest); }
-        if (dtest >= 0 && ++dcount > dtest) return -2;
         VkResult r = panv_surf_dirty(g_dev, surfaceID, plane, base | (demote ? 2u : 0u));
         if (r == VK_ERROR_UNKNOWN && demote) {
             r = panv_surf_dirty(g_dev, surfaceID, plane, base);
@@ -5089,7 +5083,7 @@ static int nvmtl_keep_page_push(nvmtl_address_page *p)
 #define NVMTL_WSEQ_LOST 0xFFFFFFFEu
 static nvk_buffer g_wit; static int g_wit_state;
 static uint32_t g_wit_seq;
-static uint64_t g_wit_ok, g_wit_waited, g_wit_leak, g_wit_blind, g_wit_ctl_run, g_wit_ctl_fired, g_wit_lost, g_wit_lapped;
+static uint64_t g_wit_ok, g_wit_waited, g_wit_leak, g_wit_blind, g_wit_lost, g_wit_lapped;
 static int nvmtl_wit_ready(void)
 {
     int st = __atomic_load_n(&g_wit_state, __ATOMIC_ACQUIRE);
@@ -5133,14 +5127,6 @@ static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
     VkMemoryBarrier toH = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toH, 0, NULL, 0, NULL);
     return s;
-}
-static void nvmtl_wit_control(uint32_t s)
-{
-    static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_KEEP_WITNESS_CONTROL"); on = e && e[0] == '1'; }
-    if (!on || s == 0 || s >= NVMTL_WSEQ_LOST) return;
-    __atomic_add_fetch(&g_wit_ctl_run, 1, __ATOMIC_RELAXED);
-    if (nvmtl_wit_read(s) != s) __atomic_add_fetch(&g_wit_ctl_fired, 1, __ATOMIC_RELAXED);
-    else nvlog("vk: keep witness CONTROL DID NOT FIRE - slot already held %u before its submit; the witness proves nothing", s);
 }
 static int nvmtl_keep_verdict(uint32_t s)
 {
@@ -5409,11 +5395,11 @@ static void nvmtl_perf_submit(unsigned sets, const uint64_t *pt)
     memset(g_perf, 0, sizeof g_perf);
     if (!g_perf_kind) g_perf_last = pt[7];
     pthread_mutex_unlock(&g_perf_lock);
-    fprintf(stderr, "PERFSUB k%d sets %u gap %.1f hook %.1f end %.1f fence %.1f submit %.1f wait %.1f retire %.1f wit %llu:%llu:%llu:%llu ctl %llu/%llu |%s\n",
+    fprintf(stderr, "PERFSUB k%d sets %u gap %.1f hook %.1f end %.1f fence %.1f submit %.1f wait %.1f retire %.1f wit %llu:%llu:%llu:%llu |%s\n",
             g_perf_kind, sets, gap, (double)(pt[1] - pt[0]) / 1e3, (double)(pt[2] - pt[1]) / 1e3, (double)(pt[3] - pt[2]) / 1e3,
             (double)(pt[4] - pt[3]) / 1e3, (double)(pt[5] - pt[4]) / 1e3, (double)(pt[7] - pt[6]) / 1e3,
             (unsigned long long)g_wit_ok, (unsigned long long)g_wit_waited, (unsigned long long)g_wit_leak,
-            (unsigned long long)g_wit_blind, (unsigned long long)g_wit_ctl_fired, (unsigned long long)g_wit_ctl_run, s);
+            (unsigned long long)g_wit_blind, s);
 }
 static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBufferInfo *out) {
     unsigned slot = c->address_count % NVMTL_TABLES_PER_PAGE;
@@ -5761,7 +5747,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
 static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const nvk_pipeline *p)
 {
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    if (!t || which > 1 || !nvmtl_enc78_on(NVMTL_E78_H3)) return nvmtl_snapshot_set_t(c, which, p->stex_hi[which], p->tbany ? p->tbm[which] : NULL);
+    if (!t || which > 1) return nvmtl_snapshot_set_t(c, which, p->stex_hi[which], p->tbany ? p->tbm[which] : NULL);
     const uint32_t need = p->tabneed[which];
     c->tab_need[which] = need;
     const int tabok = nvmtl_tabneed_covers(t->lastneed[which], need);   /* the last set's table holds what this stage reads */
@@ -10024,7 +10010,6 @@ static int nvmtl_submit_reserved(nvk_cmdbuf *c, nvmtl_inflight *f, const char *w
     VkTimelineSemaphoreSubmitInfo tsi = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, nwait, wval, 0, NULL };
     if (nwait) { si.pNext = &tsi; si.waitSemaphoreCount = nwait; si.pWaitSemaphores = wsem; si.pWaitDstStageMask = wstage; }
     c->wseq = wseq;
-    nvmtl_wit_control(wseq);
     const uint64_t sE = nvmtl_perf_now();
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
     c->subseq = __atomic_add_fetch(&g_sub_seq, 1, __ATOMIC_ACQ_REL);

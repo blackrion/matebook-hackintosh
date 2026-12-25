@@ -14,24 +14,23 @@
 // to 4-byte length-prefixed NAL units (AV1: low-overhead OBUs without temporal delimiters) in a CMSampleBuffer whose format
 // description carries the hvcC / avcC / av1C made from the encoder's parameter sets.
 #include "vtencplugin.h"
+#include "../vt_vk_common.h"
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <os/log.h>
 #include <pthread.h>
-#include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
 #include <libproc.h>
-#include <vulkan/vulkan.h>
 #include "libavcodec/avcodec.h"
 #include "libavutil/hwcontext.h"
 #include "libavutil/hwcontext_vulkan.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 
-#define INTELXE_ANV_DEFAULT "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"
+#define INTELXE_ANV_DEFAULT VT_VK_ANV_DEFAULT_PATH
 #define MAX_PENDING 128
 #define UP_RING 16      // import uploads in flight per encoder
 #define UP_SURFACES 24  // imported IOSurfaces kept per encoder
@@ -70,10 +69,8 @@ static VkShared g_vk;
 static PFN_vkGetInstanceProcAddr anv_gipa(void) {
 	static PFN_vkGetInstanceProcAddr gipa; static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		const char *path = getenv("INTELXE_ANV");
-		if (!path || !*path) path = INTELXE_ANV_DEFAULT;
-		void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-		gipa = h ? (PFN_vkGetInstanceProcAddr)dlsym(h, "vk_icdGetInstanceProcAddr") : NULL;
+		const char *path = INTELXE_ANV_DEFAULT;
+		vt_vk_open_anv(INTELXE_ANV_DEFAULT, 1, &path, &gipa);
 		os_log(lg(), "intelxevenc: %{public}s in %{public}s: %{public}s", path, proc(), gipa ? "loaded" : dlerror());
 	});
 	return gipa;
@@ -85,35 +82,21 @@ static void vk_shared_init(void) {
 	VkShared *v = &g_vk;
 	v->err = -1;
 	if (!(v->gipa = anv_gipa())) return;
-	VKF(NULL, vkCreateInstance);
-	VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "intelxevenc",
-	                          .pEngineName = "libavcodec", .apiVersion = VK_API_VERSION_1_3 };
-	VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
-	if (!vkCreateInstance || vkCreateInstance(&ici, NULL, &v->inst) != VK_SUCCESS) { os_log_error(lg(), "intelxevenc: vkCreateInstance failed"); return; }
-	VKF(v->inst, vkEnumeratePhysicalDevices);
-	VKF(v->inst, vkGetPhysicalDeviceProperties);
-	VKF(v->inst, vkGetPhysicalDeviceFeatures2);
-	VKF(v->inst, vkGetPhysicalDeviceQueueFamilyProperties2);
-	VKF(v->inst, vkEnumerateDeviceExtensionProperties);
-	VKF(v->inst, vkCreateDevice);
-	VkPhysicalDevice pd[8]; uint32_t n = 8;
-	if (vkEnumeratePhysicalDevices(v->inst, &n, pd) < 0 || !n) { os_log_error(lg(), "intelxevenc: no Vulkan device"); return; }
-	for (uint32_t i = 0; i < n && !v->phys; i++) {
-		VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pd[i], &p);
-		if (p.vendorID == 0x8086) { v->phys = pd[i]; strlcpy(v->name, p.deviceName, sizeof v->name); }
+	if (vt_vk_create_instance(v->gipa, "intelxevenc", 0, "libavcodec", 0, &v->inst) != VK_SUCCESS) {
+		os_log_error(lg(), "intelxevenc: vkCreateInstance failed");
+		return;
 	}
-	if (!v->phys) { os_log_error(lg(), "intelxevenc: no Intel Vulkan device"); return; }
+	int pick = vt_vk_pick_physical_device(v->gipa, v->inst, VT_VK_INTEL_VENDOR_ID, &v->phys, v->name, sizeof v->name, NULL);
+	if (pick == -1) { os_log_error(lg(), "intelxevenc: no Vulkan device"); return; }
+	if (pick == -2) { os_log_error(lg(), "intelxevenc: no Intel Vulkan device"); return; }
+	VKF(v->inst, vkGetPhysicalDeviceFeatures2);
+	VKF(v->inst, vkEnumerateDeviceExtensionProperties);
 
 	// queue families: the encode family plus one that can transfer (the upload) and compute
-	uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties2(v->phys, &nq, NULL);
-	VkQueueFamilyProperties2 qp[16]; VkQueueFamilyVideoPropertiesKHR qv[16];
-	if (nq > 16) nq = 16;
-	for (uint32_t i = 0; i < nq; i++) {
-		qv[i] = (VkQueueFamilyVideoPropertiesKHR){ .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR };
-		qp[i] = (VkQueueFamilyProperties2){ .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, .pNext = &qv[i] };
-	}
-	vkGetPhysicalDeviceQueueFamilyProperties2(v->phys, &nq, qp);
-	VkDeviceQueueCreateInfo qci[16]; uint32_t nqci = 0;
+	VkQueueFamilyProperties2 qp[VT_VK_MAX_QUEUE_FAMILIES];
+	VkQueueFamilyVideoPropertiesKHR qv[VT_VK_MAX_QUEUE_FAMILIES];
+	const uint32_t nq = vt_vk_query_queue_families(v->gipa, v->inst, v->phys, qp, qv);
+	VkDeviceQueueCreateInfo qci[VT_VK_MAX_QUEUE_FAMILIES]; uint32_t nqci = 0;
 	static const float prio[16] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 	int have_xfer = 0, have_enc = 0;
 	v->copy_family = -1;
@@ -122,8 +105,7 @@ static void vk_shared_init(void) {
 		int want = 0;
 		if (!have_xfer && (fl & VK_QUEUE_COMPUTE_BIT) && (fl & VK_QUEUE_TRANSFER_BIT)) { want = 1; have_xfer = 1; }
 		if (!have_enc && (fl & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)) { want = 1; have_enc = 1; v->enc_ops = qv[i].videoCodecOperations; }
-		if (!want && v->copy_family < 0 && (fl & VK_QUEUE_TRANSFER_BIT) &&
-		    !(fl & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_VIDEO_DECODE_BIT_KHR))) {
+		if (!want && v->copy_family < 0 && vt_vk_is_dedicated_copy_family(fl)) {
 			// the copy engine: one queue, not in libavutil's base list (vk_device_ref adds it for import sessions)
 			v->copy_family = (int)i;
 			qci[nqci++] = (VkDeviceQueueCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = i,
@@ -151,20 +133,15 @@ static void vk_shared_init(void) {
 	VkExtensionProperties ep[512]; uint32_t ne = 512;
 	vkEnumerateDeviceExtensionProperties(v->phys, NULL, &ne, ep);
 	for (size_t w = 0; w < sizeof want_exts / sizeof *want_exts; w++)
-		for (uint32_t i = 0; i < ne; i++)
-			if (!strcmp(ep[i].extensionName, want_exts[w])) { v->dev_exts[v->n_dev_exts++] = want_exts[w]; break; }
+		if (vt_vk_device_has_ext(ep, ne, want_exts[w])) v->dev_exts[v->n_dev_exts++] = want_exts[w];
 	memcpy(v->create_exts, v->dev_exts, sizeof(v->dev_exts[0]) * v->n_dev_exts);
 	v->n_create_exts = v->n_dev_exts;
-	for (uint32_t i = 0; i < ne; i++)
-		if (!strcmp(ep[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
-			v->create_exts[v->n_create_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME; v->has_host_import = 1; break;
-		}
+	if (vt_vk_device_has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+		v->create_exts[v->n_create_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+		v->has_host_import = 1;
+	}
 	if (v->has_host_import) {
-		VKF(v->inst, vkGetPhysicalDeviceProperties2);
-		VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
-		VkPhysicalDeviceProperties2 pp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp };
-		if (vkGetPhysicalDeviceProperties2) vkGetPhysicalDeviceProperties2(v->phys, &pp);
-		v->host_align = hp.minImportedHostPointerAlignment;
+		vt_vk_query_host_import_props(v->gipa, v->inst, v->phys, 1, &v->host_align, NULL, NULL, 0);
 		if (!v->host_align) v->has_host_import = 0;
 	}
 
@@ -174,19 +151,14 @@ static void vk_shared_init(void) {
 	v->f12 = (VkPhysicalDeviceVulkan12Features){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &v->f13 };
 	v->f11 = (VkPhysicalDeviceVulkan11Features){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v->f12 };
 	v->f2 = (VkPhysicalDeviceFeatures2){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v->f11 };
-	int has_vm1 = 0;
-	for (int i = 0; i < v->n_dev_exts; i++) if (!strcmp(v->dev_exts[i], VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME)) has_vm1 = 1;
-	if (!has_vm1) v->f13.pNext = NULL;
+	if (!vt_vk_has_ext_name(v->dev_exts, v->n_dev_exts, VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME)) v->f13.pNext = NULL;
 	vkGetPhysicalDeviceFeatures2(v->phys, &v->f2);
 	v->f2.features.robustBufferAccess = VK_FALSE;
 
-	VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &v->f2, .queueCreateInfoCount = nqci,
-	                           .pQueueCreateInfos = qci, .enabledExtensionCount = (uint32_t)v->n_create_exts, .ppEnabledExtensionNames = v->create_exts };
-	VkResult r = vkCreateDevice(v->phys, &dci, NULL, &v->dev);
+	VkResult r = vt_vk_create_device(v->gipa, v->inst, v->phys, &v->f2, qci, nqci, v->create_exts, (uint32_t)v->n_create_exts, &v->dev);
 	if (r != VK_SUCCESS) {
 		os_log_error(lg(), "intelxevenc: vkCreateDevice on %{public}s -> %d", v->name, r);
-		VKF(v->inst, vkDestroyInstance);
-		if (vkDestroyInstance) vkDestroyInstance(v->inst, NULL);
+		vt_vk_destroy_device_and_instance(v->gipa, v->inst, VK_NULL_HANDLE, 0);
 		v->inst = NULL;
 		return;
 	}
@@ -212,12 +184,7 @@ static int vk_acquire(void) {
 static void vk_release(void) {
 	pthread_mutex_lock(&g_vk_lock);
 	if (g_vk_refs && !--g_vk_refs) {
-		VKF(g_vk.inst, vkDeviceWaitIdle);
-		VKF(g_vk.inst, vkDestroyDevice);
-		VKF(g_vk.inst, vkDestroyInstance);
-		if (vkDeviceWaitIdle) vkDeviceWaitIdle(g_vk.dev);
-		if (vkDestroyDevice) vkDestroyDevice(g_vk.dev, NULL);
-		if (vkDestroyInstance) vkDestroyInstance(g_vk.inst, NULL);
+		vt_vk_destroy_device_and_instance(g_vk.gipa, g_vk.inst, g_vk.dev, 1);
 		os_log(lg(), "intelxevenc: last session gone in %{public}s - Vulkan device destroyed", proc());
 		memset(&g_vk, 0, sizeof g_vk);
 		g_vk.err = -1;
@@ -529,8 +496,8 @@ static OSStatus StartSession(VTVideoEncoderRef e, VTEncoderSessionRef session, C
 	s->session = session; s->dim = dim; s->est_fps = 0;
 	pthread_mutex_unlock(&s->lock);
 	// NV12 (video and full range) and P010; VideoToolbox converts other sources to these
-	int32_t fmts[] = { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-	                   kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange };
+	int32_t fmts[] = { (int32_t)vt_cv_pixel_format_420(0, 0), (int32_t)vt_cv_pixel_format_420(0, 1),
+	                   (int32_t)vt_cv_pixel_format_420(1, 0), (int32_t)vt_cv_pixel_format_420(1, 1) };
 	int nf = s->codec == 'avc1' ? 2 : 4;   // H.264 is 8-bit only on this engine
 	CFMutableArrayRef fa = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
 	for (int i = 0; i < nf; i++) { CFNumberRef n = i32(fmts[i]); CFArrayAppendValue(fa, n); CFRelease(n); }
@@ -548,8 +515,8 @@ static OSStatus StartSession(VTVideoEncoderRef e, VTEncoderSessionRef session, C
 // ---------------------------------------------------------------------------------------------------------------------
 // Opening the libavcodec encoder at the first frame (the client sets its properties between session start and then)
 
-static int is10(int32_t f) { return f == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || f == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange; }
-static int isfull(int32_t f) { return f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || f == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange; }
+static int is10(int32_t f) { return vt_cv_pixel_format_is_10bit((OSType)f); }
+static int isfull(int32_t f) { return vt_cv_pixel_format_is_full_range((OSType)f); }
 
 static enum AVColorPrimaries map_primaries(CFStringRef p) {
 	if (!p) return AVCOL_PRI_UNSPECIFIED;
@@ -835,28 +802,14 @@ static UpSurface *up_import(Enc *s, IOSurfaceRef surf) {
 		up_drop_surface(u, lru); s->ust.evictions++;
 		e = lru;
 	}
-	const VkDeviceSize align = g_vk.host_align;
-	void *base = IOSurfaceGetBaseAddress(surf);
-	VkDeviceSize size = IOSurfaceGetAllocSize(surf);
-	if (!base || !size || ((uintptr_t)base % align)) return NULL;
-	size = (size + align - 1) / align * align;
-	VkMemoryHostPointerPropertiesEXT hpp = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
-	if (u->vk.HostProps(u->d, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, base, &hpp) != VK_SUCCESS || !hpp.memoryTypeBits) return NULL;
-	VkExternalMemoryBufferCreateInfo ebi = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-	                                         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
-	VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ebi, .size = size,
-	                           .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
-	VkBuffer buf; VkDeviceMemory mem;
-	if (u->vk.CreateBuffer(u->d, &bci, NULL, &buf) != VK_SUCCESS) return NULL;
-	VkMemoryRequirements mr; u->vk.Reqs(u->d, buf, &mr);
-	const uint32_t bits = mr.memoryTypeBits & hpp.memoryTypeBits;
-	if (!bits) { u->vk.DestroyBuffer(u->d, buf, NULL); return NULL; }
-	VkImportMemoryHostPointerInfoEXT imp = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-	                                         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = base };
-	VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = size,
-	                             .memoryTypeIndex = (uint32_t)__builtin_ctz(bits) };
-	if (u->vk.Alloc(u->d, &mai, NULL, &mem) != VK_SUCCESS) { u->vk.DestroyBuffer(u->d, buf, NULL); return NULL; }
-	if (u->vk.Bind(u->d, buf, mem, 0) != VK_SUCCESS) { u->vk.DestroyBuffer(u->d, buf, NULL); u->vk.Free(u->d, mem, NULL); return NULL; }
+	const VtVkHostImportFns fns = {
+		u->vk.HostProps, u->vk.CreateBuffer, u->vk.DestroyBuffer,
+		u->vk.Reqs, u->vk.Alloc, u->vk.Free, u->vk.Bind,
+	};
+	VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
+	if (vt_vk_import_host_buffer(u->d, &fns, IOSurfaceGetBaseAddress(surf), IOSurfaceGetAllocSize(surf),
+	                             g_vk.host_align, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buf, &mem) < 0)
+		return NULL;
 	*e = (UpSurface){ id, (IOSurfaceRef)CFRetain(surf), buf, mem, 0 };
 	s->ust.imports++;
 	return e;

@@ -68,19 +68,15 @@
 //   (output, the copy, its deferral, the emit queue) is the same. libavcodec is opened only for streams it does not cover, or from the sample
 //   on which it hands a stream over. IntelXeDec_LastStats gives the last session's line (path, fps, CPU per call).
 #include "vtplugin.h"
+#include "vt_vk_common.h"
 #include <IOSurface/IOSurfaceRef.h>
 #include <os/log.h>
 #include <pthread.h>
-#include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <limits.h>
 #include <libproc.h>
-#include <fcntl.h>
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <vulkan/vulkan.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
@@ -90,7 +86,7 @@
 #include "vtdirect_vp9.h"
 
 #ifndef INTELXE_ANV
-#define INTELXE_ANV "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"
+#define INTELXE_ANV VT_VK_ANV_DEFAULT_PATH
 #endif
 #define RING 8          // copies in flight per session
 #define SURFACES 32     // imported IOSurfaces per session
@@ -126,59 +122,18 @@ static void av_log_to_os_log(void *avcl, int level, const char *fmt, va_list vl)
 	os_log_error(lg(), "intelxeav1: libav: %{public}s", b);
 }
 
-static int uuid_of_header(const struct mach_header_64 *mh, uint8_t out[16]) {
-	if (!mh || mh->magic != MH_MAGIC_64) return 0;
-	const uint8_t *p = (const uint8_t *)(mh + 1);
-	for (uint32_t i = 0; i < mh->ncmds; i++) {
-		const struct load_command *lc = (const struct load_command *)p;
-		if (lc->cmd == LC_UUID) { memcpy(out, ((const struct uuid_command *)lc)->uuid, 16); return 1; }
-		p += lc->cmdsize;
-	}
-	return 0;
-}
-static int uuid_of_file(const char *path, uint8_t out[16]) {   // a thin x86_64 Mach-O (the driver as installed)
-	uint8_t b[32768];
-	const int fd = open(path, O_RDONLY);
-	if (fd < 0) return 0;
-	const ssize_t n = pread(fd, b, sizeof b, 0);
-	close(fd);
-	const struct mach_header_64 *mh = (const struct mach_header_64 *)b;
-	if (n < (ssize_t)sizeof *mh || mh->magic != MH_MAGIC_64 || sizeof *mh + mh->sizeofcmds > (size_t)n) return 0;
-	return uuid_of_header(mh, out);
-}
-// INTELXE_ANV, or the process's already loaded copy of the same build (same LC_UUID) under another path
-static void *open_anv(const char **path) {
-	static const char leaf[] = "/libvulkan_intel.dylib";
-	uint8_t want[16], have[16];
-	if (uuid_of_file(INTELXE_ANV, want))
-		for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-			const char *n = _dyld_get_image_name(i);
-			const size_t l = n ? strlen(n) : 0;
-			if (l < sizeof leaf - 1 || strcmp(n + l - (sizeof leaf - 1), leaf)) continue;
-			if (!uuid_of_header((const struct mach_header_64 *)_dyld_get_image_header(i), have) || memcmp(have, want, 16)) continue;
-			void *h = dlopen(n, RTLD_NOW | RTLD_NOLOAD);
-			if (h) { *path = n; return h; }
-		}
-	*path = INTELXE_ANV;
-	return dlopen(INTELXE_ANV, RTLD_NOW | RTLD_LOCAL);
-}
-
 #define GI(name) PFN_##name name = (PFN_##name)G.gipa(G.inst, #name)
 static int create_device(void) {
 	const char *anv = INTELXE_ANV;
-	void *h = open_anv(&anv);
-	G.gipa = h ? (PFN_vkGetInstanceProcAddr)dlsym(h, "vk_icdGetInstanceProcAddr") : NULL;
+	vt_vk_open_anv(INTELXE_ANV, 0, &anv, &G.gipa);
 	if (!G.gipa) { os_log_error(lg(), "intelxeav1: %{public}s: %{public}s", anv, dlerror()); return -1; }
-	PFN_vkCreateInstance ci = (PFN_vkCreateInstance)G.gipa(NULL, "vkCreateInstance");
-	VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "intelxeav1", 1, "libavcodec", LIBAVCODEC_VERSION_INT, VK_API_VERSION_1_3 };
-	VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai };
-	VkResult r = ci(&ici, NULL, &G.inst);
+	VkResult r = vt_vk_create_instance(G.gipa, "intelxeav1", 1, "libavcodec", LIBAVCODEC_VERSION_INT, &G.inst);
 	if (r) { os_log_error(lg(), "intelxeav1: vkCreateInstance -> %d", r); return -1; }
-	GI(vkEnumeratePhysicalDevices); GI(vkEnumerateDeviceExtensionProperties); GI(vkGetPhysicalDeviceFeatures2);
-	GI(vkGetPhysicalDeviceQueueFamilyProperties2); GI(vkCreateDevice); GI(vkGetPhysicalDeviceProperties2);
-	uint32_t n = 1;
-	r = vkEnumeratePhysicalDevices(G.inst, &n, &G.pd);
-	if ((r && r != VK_INCOMPLETE) || !n) { os_log_error(lg(), "intelxeav1: no physical device (%d)", r); return -1; }
+	if (vt_vk_pick_physical_device(G.gipa, G.inst, 0, &G.pd, NULL, 0, &r) < 0) {
+		os_log_error(lg(), "intelxeav1: no physical device (%d)", r);
+		return -1;
+	}
+	GI(vkEnumerateDeviceExtensionProperties); GI(vkGetPhysicalDeviceFeatures2);
 
 	// extensions: what libavutil can use (av_vk_get_optional_device_extensions) and the B580 has, without host image
 	// copy (libavutil would then give its frames host-transfer usage and download them on the CPU) and without
@@ -193,10 +148,10 @@ static int create_device(void) {
 #ifdef VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME
 		if (!strcmp(opt[i], VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME)) continue;
 #endif
-		for (uint32_t j = 0; j < ne; j++) if (!strcmp(opt[i], ep[j].extensionName)) { G.exts[G.nexts++] = opt[i]; break; }
+		if (vt_vk_device_has_ext(ep, ne, opt[i])) G.exts[G.nexts++] = opt[i];
 	}
 	av_free(opt);
-	for (int i = 0; i < G.nexts; i++) if (!strcmp(G.exts[i], VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) G.has_host_import = 1;
+	G.has_host_import = vt_vk_has_ext_name(G.exts, G.nexts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	free(ep);
 
 	// features: the ones libavutil turns on for a device it creates itself, where the B580 has them
@@ -213,9 +168,8 @@ static int create_device(void) {
 	G.f11 = (VkPhysicalDeviceVulkan11Features){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &G.f12 };
 	G.f = (VkPhysicalDeviceFeatures2){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &G.f11 };
 	G.fvm2 = (VkPhysicalDeviceVideoMaintenance2FeaturesKHR){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_2_FEATURES_KHR };
-	int vm1 = 0, vm2 = 0;
-	for (int i = 0; i < G.nexts; i++) if (!strcmp(G.exts[i], VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME)) vm1 = 1;
-	for (int i = 0; i < G.nexts; i++) if (!strcmp(G.exts[i], VK_KHR_VIDEO_MAINTENANCE_2_EXTENSION_NAME)) vm2 = 1;
+	const int vm1 = vt_vk_has_ext_name(G.exts, G.nexts, VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME);
+	const int vm2 = vt_vk_has_ext_name(G.exts, G.nexts, VK_KHR_VIDEO_MAINTENANCE_2_EXTENSION_NAME);
 	void **tail = &G.f13.pNext;
 	if (vm1) { *tail = &G.fvm1; tail = &G.fvm1.pNext; G.fvm1.videoMaintenance1 = svm1.videoMaintenance1; }
 	// VK_KHR_video_maintenance2: libavcodec passes the parameter sets inline once the extension is enabled; its feature
@@ -239,16 +193,11 @@ static int create_device(void) {
 
 	// queues: one of each family (two of the video decode family, for two sessions at once); the copy engine is the
 	// transfer family without graphics or compute (the B580's BCS)
-	uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties2(G.pd, &nq, NULL);
-	if (nq > 16) nq = 16;
-	VkQueueFamilyProperties2 qp[16]; VkQueueFamilyVideoPropertiesKHR vp[16];
-	for (uint32_t i = 0; i < nq; i++) {
-		vp[i] = (VkQueueFamilyVideoPropertiesKHR){ VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR };
-		qp[i] = (VkQueueFamilyProperties2){ VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, &vp[i] };
-	}
-	vkGetPhysicalDeviceQueueFamilyProperties2(G.pd, &nq, qp);
+	VkQueueFamilyProperties2 qp[VT_VK_MAX_QUEUE_FAMILIES];
+	VkQueueFamilyVideoPropertiesKHR vp[VT_VK_MAX_QUEUE_FAMILIES];
+	const uint32_t nq = vt_vk_query_queue_families(G.gipa, G.inst, G.pd, qp, vp);
 	static const float prio[4] = { 1, 1, 1, 1 };
-	VkDeviceQueueCreateInfo qci[16]; uint32_t nqci = 0;
+	VkDeviceQueueCreateInfo qci[VT_VK_MAX_QUEUE_FAMILIES]; uint32_t nqci = 0;
 	AVHWDeviceContext *dc = NULL;
 	AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
 	if (!ref) return -1;
@@ -264,22 +213,18 @@ static int create_device(void) {
 		VkQueueFlags use = fl & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | VK_QUEUE_VIDEO_DECODE_BIT_KHR);
 		hw->qf[hw->nb_qf++] = (AVVulkanDeviceQueueFamily){ (int)i, (int)cnt, use,
 			(fl & VK_QUEUE_VIDEO_DECODE_BIT_KHR) ? vp[i].videoCodecOperations : 0 };
-		if (G.copy_family < 0 && (fl & VK_QUEUE_TRANSFER_BIT) && !(fl & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) G.copy_family = (int)i;
+		if (G.copy_family < 0 && vt_vk_is_dedicated_copy_family(fl)) G.copy_family = (int)i;
 		if (G.dec_family < 0 && (fl & VK_QUEUE_VIDEO_DECODE_BIT_KHR) && (vp[i].videoCodecOperations & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)) {
 			G.dec_family = (int)i; G.dec_queues = (int)cnt;
 		}
 	}
 	if (G.copy_family < 0)   // no dedicated copy engine: any transfer-capable family
 		for (int i = 0; i < hw->nb_qf; i++) if (hw->qf[i].flags & VK_QUEUE_TRANSFER_BIT) { G.copy_family = hw->qf[i].idx; break; }
-	VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &G.f, 0, nqci, qci, 0, NULL, (uint32_t)G.nexts, G.exts, NULL };
-	r = vkCreateDevice(G.pd, &dci, NULL, &G.d);
+	r = vt_vk_create_device(G.gipa, G.inst, G.pd, &G.f, qci, nqci, G.exts, (uint32_t)G.nexts, &G.d);
 	if (r) { os_log_error(lg(), "intelxeav1: vkCreateDevice -> %d", r); av_buffer_unref(&ref); return -1; }
 
-	VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
-	VkPhysicalDeviceProperties2 pp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, G.has_host_import ? &hp : NULL };
-	vkGetPhysicalDeviceProperties2(G.pd, &pp);
-	G.host_align = G.has_host_import ? hp.minImportedHostPointerAlignment : 0;
-	G.ts_period = pp.properties.limits.timestampPeriod;
+	char dev_name[256];
+	vt_vk_query_host_import_props(G.gipa, G.inst, G.pd, G.has_host_import, &G.host_align, &G.ts_period, dev_name, sizeof dev_name);
 
 	hw->get_proc_addr = G.gipa; hw->inst = G.inst; hw->phys_dev = G.pd; hw->act_dev = G.d;
 	hw->device_features = G.f;
@@ -288,7 +233,7 @@ static int create_device(void) {
 	if (err < 0) { char e[128]; av_strerror(err, e, sizeof e); os_log_error(lg(), "intelxeav1: av_hwdevice_ctx_init: %{public}s", e); av_buffer_unref(&ref); return -1; }
 	G.dev = ref;
 	os_log(lg(), "intelxeav1: Vulkan device for %{public}s: %{public}s (%{public}s), %d extensions, copy engine family %d, host import %d (align %llu)",
-	       proc(), pp.properties.deviceName, anv, G.nexts, G.copy_family, G.has_host_import, (unsigned long long)G.host_align);
+	       proc(), dev_name, anv, G.nexts, G.copy_family, G.has_host_import, (unsigned long long)G.host_align);
 	return 0;
 }
 
@@ -298,8 +243,7 @@ static AVBufferRef *shared_device(void) {
 	if (!G.dev && !G.inst) {
 		static dispatch_once_t o; dispatch_once(&o, ^{ av_log_set_callback(av_log_to_os_log); });
 		if (create_device() < 0 && G.inst) {
-			if (G.d) ((PFN_vkDestroyDevice)G.gipa(G.inst, "vkDestroyDevice"))(G.d, NULL);
-			((PFN_vkDestroyInstance)G.gipa(G.inst, "vkDestroyInstance"))(G.inst, NULL);
+			vt_vk_destroy_device_and_instance(G.gipa, G.inst, G.d, 0);
 			G.inst = NULL; G.d = NULL; G.nexts = 0; G.copy_family = -1; G.dec_family = -1; G.inline_params = 0;
 		}
 	}
@@ -315,8 +259,7 @@ static void release_device(void) {
 	if (G.users && !--G.users && G.dev) {
 		((PFN_vkDeviceWaitIdle)G.gipa(G.inst, "vkDeviceWaitIdle"))(G.d);
 		av_buffer_unref(&G.dev);   // libavutil's context only; the device and instance are ours
-		((PFN_vkDestroyDevice)G.gipa(G.inst, "vkDestroyDevice"))(G.d, NULL);
-		((PFN_vkDestroyInstance)G.gipa(G.inst, "vkDestroyInstance"))(G.inst, NULL);
+		vt_vk_destroy_device_and_instance(G.gipa, G.inst, G.d, 0);
 		G.inst = NULL; G.d = NULL; G.pd = NULL; G.nexts = 0; G.copy_family = -1; G.has_host_import = 0; G.host_align = 0;
 		G.dec_family = -1; G.dec_queues = 0; G.inline_params = 0;
 		os_log(lg(), "intelxeav1: last session gone in %{public}s - Vulkan device destroyed", proc());
@@ -445,23 +388,14 @@ static Imported *import_surface(Dec *s, IOSurfaceRef surf) {
 		s->vk.DestroyBuffer(s->d, lru->buf, NULL); s->vk.Free(s->d, lru->mem, NULL); CFRelease(lru->surf);
 		memset(lru, 0, sizeof *lru); e = lru;
 	}
-	void *base = IOSurfaceGetBaseAddress(surf);
-	VkDeviceSize size = IOSurfaceGetAllocSize(surf);
-	if (!base || ((uintptr_t)base % G.host_align)) return NULL;
-	size = (size + G.host_align - 1) / G.host_align * G.host_align;
-	VkMemoryHostPointerPropertiesEXT hpp = { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
-	if (s->vk.HostProps(s->d, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, base, &hpp) || !hpp.memoryTypeBits) return NULL;
-	VkExternalMemoryBufferCreateInfo ebi = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
-	VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ebi, 0, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE };
-	VkBuffer buf; VkDeviceMemory mem;
-	if (s->vk.CreateBuffer(s->d, &bci, NULL, &buf)) return NULL;
-	VkMemoryRequirements mr; s->vk.Reqs(s->d, buf, &mr);
-	const uint32_t bits = mr.memoryTypeBits & hpp.memoryTypeBits;
-	if (!bits) { s->vk.DestroyBuffer(s->d, buf, NULL); return NULL; }
-	VkImportMemoryHostPointerInfoEXT imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, base };
-	VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, size, (uint32_t)__builtin_ctz(bits) };
-	if (s->vk.Alloc(s->d, &mai, NULL, &mem)) { s->vk.DestroyBuffer(s->d, buf, NULL); return NULL; }
-	if (s->vk.Bind(s->d, buf, mem, 0)) { s->vk.DestroyBuffer(s->d, buf, NULL); s->vk.Free(s->d, mem, NULL); return NULL; }
+	const VtVkHostImportFns fns = {
+		s->vk.HostProps, s->vk.CreateBuffer, s->vk.DestroyBuffer,
+		s->vk.Reqs, s->vk.Alloc, s->vk.Free, s->vk.Bind,
+	};
+	VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
+	if (vt_vk_import_host_buffer(s->d, &fns, IOSurfaceGetBaseAddress(surf), IOSurfaceGetAllocSize(surf),
+	                             G.host_align, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buf, &mem) < 0)
+		return NULL;
 	*e = (Imported){ id, (IOSurfaceRef)CFRetain(surf), buf, mem, s->submitted + 1 };
 	return e;
 }
@@ -857,8 +791,7 @@ static OSStatus set_output_size(Dec *s, int32_t width, int32_t height) {
 	VTVideoDecoderSession session = s->session;
 	const int high = s->ten;
 	CMVideoDimensions dim = { width, height };
-	const int32_t pf = high ? (s->full ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
-	                        : (s->full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+	const int32_t pf = (int32_t)vt_cv_pixel_format_420(high, s->full);
 	CFNumberRef w = CFNumberCreate(NULL, kCFNumberSInt32Type, &dim.width), h = CFNumberCreate(NULL, kCFNumberSInt32Type, &dim.height),
 	            f = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
 	CFDictionaryRef io = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);

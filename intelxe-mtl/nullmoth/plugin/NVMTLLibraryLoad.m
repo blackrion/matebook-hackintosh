@@ -1438,7 +1438,6 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
 }
 NSData *nvmtl_libkey_for_file(NSString *path, NSData *lib, const struct stat *before) {
     if (!path.length || !lib.length || getenv("NVMTL_NO_LIBMEMO")) return nil;
-    const int weak = getenv("NVMTL_LIBMEMO_WEAK_TEST") != NULL, noct = weak || getenv("NVMTL_LIBMEMO_NOCTIME_TEST") != NULL;
     struct stat now;
     nvmtl_fspath_buf ppb; const char *pp = nvmtl_fspath(path, &ppb);
     if (!pp || stat(pp, &now) != 0 || !nvmtl_stat_same(before, &now) || (uint64_t)now.st_size != lib.length) {
@@ -1457,20 +1456,17 @@ NSData *nvmtl_libkey_for_file(NSString *path, NSData *lib, const struct stat *be
         memcpy(&r, rd.bytes, sizeof r);
         const int stat_eq = !memcmp(r.magic, "NVLK1\0\0\0", 8) && r.dev == (uint64_t)now.st_dev && r.ino == (uint64_t)now.st_ino &&
             r.size == (uint64_t)now.st_size && r.mts == now.st_mtimespec.tv_sec &&
-            (weak || r.mtn == now.st_mtimespec.tv_nsec) && (noct || (r.cts == now.st_ctimespec.tv_sec && r.ctn == now.st_ctimespec.tv_nsec));
-        if (stat_eq && weak) {
-            nvlog("library key memo: NVMTL_LIBMEMO_WEAK_TEST served the recorded key for %s - no ctime, no content check (negative control only)", path.UTF8String);
-            return [NSData dataWithBytes:r.key length:sizeof r.key]; }
+            r.mtn == now.st_mtimespec.tv_nsec && r.cts == now.st_ctimespec.tv_sec && r.ctn == now.st_ctimespec.tv_nsec;
         if (stat_eq && !memcmp(r.edge, edge, sizeof edge)) {
             const unsigned long h = atomic_fetch_add(&gLkHit, 1) + 1;
-            if (!(h & (h - 1))) nvlog("library key memo: hit %lu (%lu B %s) - whole-library hash skipped; misses %lu stale %lu stored %lu%s",
+            if (!(h & (h - 1))) nvlog("library key memo: hit %lu (%lu B %s) - whole-library hash skipped; misses %lu stale %lu stored %lu",
                                       h, (unsigned long)lib.length, path.lastPathComponent.UTF8String, atomic_load(&gLkMiss),
-                                      atomic_load(&gLkStale), atomic_load(&gLkStored), noct ? " (NOCTIME_TEST: ctime ignored)" : "");
+                                      atomic_load(&gLkStale), atomic_load(&gLkStored));
             return [NSData dataWithBytes:r.key length:sizeof r.key]; }
         if (stat_eq) {
             atomic_fetch_add(&gLkStale, 1);
-            nvlog("library key memo: STALE record refused for %s - stat matches%s but the first/last 64 KiB differ; re-hashing",
-                  path.UTF8String, noct ? " (ctime ignored by NOCTIME_TEST)" : "");
+            nvlog("library key memo: STALE record refused for %s - stat matches but the first/last 64 KiB differ; re-hashing",
+                  path.UTF8String);
         }
     }
     atomic_fetch_add(&gLkMiss, 1);
@@ -2554,15 +2550,6 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
             idx[nfc] = (uint32_t)k.integerValue; sz[nfc] = (uint32_t)a.count;
             for (NSUInteger j = 0; j < a.count; j++) bytes[nfc][j] = (uint8_t)[a[j] unsignedCharValue];
             pay[nfc] = bytes[nfc]; nfc++;
-            if (getenv("NVMTL_ZPROBE")) {
-                static const char *FH = "0123456789abcdef";
-                char fx[40]; size_t fn2 = 0;
-                for (uint32_t q = 0; q < sz[nfc-1] && q < 16; q++) {
-                    fx[fn2++] = FH[bytes[nfc-1][q] >> 4]; fx[fn2++] = FH[bytes[nfc-1][q] & 15];
-                }
-                fx[fn2] = 0;
-                nvlog("ZFC idx %-4u size %-2u bytes %s", idx[nfc-1], sz[nfc-1], fx);
-            }
         }
         if(xlate_fc(fn->_air.UTF8String,fn->_stage.UTF8String,idx,sz,pay,nfc,&out,&len,e,sizeof e)) { if(err)*err=@(e); }
         else { data=[NSData dataWithBytes:out length:len]; xlate_free(out,len);
