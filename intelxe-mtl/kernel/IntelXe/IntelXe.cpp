@@ -83,8 +83,7 @@ const uint8_t *intelxeGucImage(uint32_t *size) {
 #include "xe_m4.h"
 #include "xe_m1b.h"
 #include "xe_aspm.h"   // PCIe capability register offsets
-#include "uapi/intelxe_bootargs.h"   // the boot-arg names before the rename, for one release
-#include "xe_tlbinval.h"   // xeBindTlbFenceWrite (debug.intelxe.bind_tlb_fence)
+#include "uapi/intelxe_bootargs.h"   // boot-arg helper
 #include "xe_l2flush.h"   // presentcost: forcewake domains of the L2 flush
 #include "xe_waitlat.h"    // dispatchlat: the interrupt source choice (xeIrqFilterWanted)
 #include "xe_ggttwa.h"     // ggttwa: Wa_22019338487, the GGTT write counter
@@ -279,25 +278,10 @@ int gDeferAsync = 1;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, unbind_async, CTLFLAG_RW, &gDeferAsync, 0, "VM_BIND: unbinds free their pages after an asynchronous TLB invalidation; 0 = wait in the ioctl");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, hugepages, CTLFLAG_RW, &gHugePages, 0, "new binds: 2 MB / 1 GB leaves and PS64 (0 = 4 KB only; boot-arg -intelxe_nohugepages)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, range_inval, CTLFLAG_RW, &gRangeInval, 0, "unbinds: ranged per-ASID TLB invalidation; 0 = full");
+#if INTELXE_DEBUG
 SYSCTL_INT(_debug_intelxe, OID_AUTO, tlb_op, CTLFLAG_RW, &gTlbOp, 0, "A/B test only: PPGTT TLB invalidations bit 0 = without FLUSH_CACHE, bit 1 = LITE everywhere, bit 2 = HEAVY everywhere (Linux's, before tlblite); 0 = default: LITE where the frees wait for the VM's jobs, else HEAVY");
+#endif
 SYSCTL_INT(_debug_intelxe, OID_AUTO, bind_async, CTLFLAG_RW, &gBindAsync, 0, "rb8f: 1 = a VM_BIND with in-fences pending is queued on its bind queue and applied when they signal (xe_pt_update_ops_run via a job); 0 = waited for in the ioctl (default)");
-// rb8cost: bind_tlb_fence 0 (the VM_BIND out-fence without the invalidation of what it unbound, rb8b) is unsafe: on the
-// B580 (13 Nov) its first Geekbench run had 3 GuC context resets and a GT reset, for no speed. A write of 0 is refused
-// (EPERM) unless the kext was booted with -intelxe_unsafe_bindfence (xe_tlbinval.h xeBindTlbFenceWrite); 1 always works.
-static bool gBindTlbFenceUnlock;
-static int bindTlbFenceHandler SYSCTL_HANDLER_ARGS {
-	int v = gBindTlbFence, err = sysctl_handle_int(oidp, &v, 0, req);
-	if (err || !req->newptr) return err;
-	switch (xeBindTlbFenceWrite(v, gBindTlbFenceUnlock)) {
-		case kXeKnobRange: return EINVAL;
-		case kXeKnobLocked: return EPERM;
-		case kXeKnobTaken: break;
-	}
-	gBindTlbFence = v;
-	return 0;
-}
-SYSCTL_PROC(_debug_intelxe, OID_AUTO, bind_tlb_fence, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, bindTlbFenceHandler, "I",
-	"rb8cost: 1 = a VM_BIND out-fence includes the TLB invalidation of what it unbound (rb8d, default); 0 = the clears alone (rb8b; unsafe: needs boot-arg -intelxe_unsafe_bindfence; DESIGN-rb8-cost.md)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, exec_tlb_dep, CTLFLAG_RW, &gExecTlbDep, 0, "rb8cost: 1 = an EXEC waits for TLB-invalidation in-fences (default); 0 = dropped, the batch invalidates in its ring (DESIGN-rb8-cost.md)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, defer_jobs, CTLFLAG_RW, &gDeferJobs, 0, "rb8cost: 1 = deferred frees wait for the VM's in-flight jobs (rb8c, default); 0 = for the invalidation alone (rb8b; DESIGN-rb8-cost.md)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, tlb_inring, CTLFLAG_RW, &gTlbInring, 0, "tlbinring: 0 = an EXEC whose only pending in-fences are TLB invalidations waits in the FIFO (default); 1 = waits in the ring (MI_SEMAPHORE_WAIT) when its queue is armed, which stays armed; 2 = on the normal ring path too (DESIGN-rb8-cost.md)");
@@ -1059,7 +1043,11 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 	// SYSCTL_INT/UINT oids: oid_arg1 points at the value (the same thing sysctl_handle_int reads)
 	static struct sysctl_oid *const kInts[] = {
 		&sysctl__debug_intelxe_irq, &sysctl__debug_intelxe_unbind_async, &sysctl__debug_intelxe_bind_async, &sysctl__debug_intelxe_hugepages,
-		&sysctl__debug_intelxe_range_inval, &sysctl__debug_intelxe_tlb_op, &sysctl__debug_intelxe_ctx_policies, &sysctl__debug_intelxe_rc_yield, &sysctl__debug_intelxe_lrc_vram, &sysctl__debug_intelxe_usm,
+		&sysctl__debug_intelxe_range_inval,
+#if INTELXE_DEBUG
+		&sysctl__debug_intelxe_tlb_op,
+#endif
+		&sysctl__debug_intelxe_ctx_policies, &sysctl__debug_intelxe_rc_yield, &sysctl__debug_intelxe_lrc_vram, &sysctl__debug_intelxe_usm,
 		&sysctl__debug_intelxe_job_timeout_ms, &sysctl__debug_intelxe_video, &sysctl__debug_intelxe_media_slpc, &sysctl__debug_intelxe_vcs_single,
 		&sysctl__debug_intelxe_nonpriv, &sysctl__debug_intelxe_direct_idle_us, &sysctl__debug_intelxe_irq_wake, &sysctl__debug_intelxe_sync_spin_us, &sysctl__debug_intelxe_ggtt_wa,
 		&sysctl__debug_intelxe_wa_skip, &sysctl__debug_intelxe_default_lrc, &sysctl__debug_intelxe_ds_wmb, &sysctl__debug_intelxe_gpgpu_preempt,
@@ -1186,7 +1174,6 @@ bool IntelXe::start(IOService *provider) {
 	if (intelxeBootArg("IntelXe", "-intelxe_lrcsys", dummy, sizeof(dummy))) gLrcVram = 0;   // rb7: LRCs in system memory as before
 	if (intelxeBootArg("IntelXe", "-intelxe_vcssingle", dummy, sizeof(dummy))) gVcsSingle = 1;   // rb7o: video queues on one engine
 	if (intelxeBootArg("IntelXe", "-intelxe_nowhitelist", dummy, sizeof(dummy))) gNonpriv = 0;   // rb7p: no NONPRIV slots (as rb7o)
-	if (intelxeBootArg("IntelXe", "-intelxe_unsafe_bindfence", dummy, sizeof(dummy))) gBindTlbFenceUnlock = true;   // rb8cost
 	if (intelxeBootArg("IntelXe", "-intelxe_noggttwa", dummy, sizeof(dummy))) gGgttWa = 0;   // ggttwa: Wa_22019338487 off
 	if (intelxeBootArg("IntelXe", "-intelxe_default_lrc", dummy, sizeof(dummy))) gDefaultLrc = 1;   // waaudit
 	{
@@ -1319,7 +1306,9 @@ bool IntelXe::start(IOService *provider) {
 #endif
 	sysctl_register_oid(&sysctl__debug_intelxe_unbind_async);
 	sysctl_register_oid(&sysctl__debug_intelxe_range_inval);
+#if INTELXE_DEBUG
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_op);   // tlblite
+#endif
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_every_batch);
 	sysctl_register_oid(&sysctl__debug_intelxe_gpgpu_preempt);   // catpatch
 	sysctl_register_oid(&sysctl__debug_intelxe_ds_wmb);          // catpatch
@@ -1327,7 +1316,6 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_bind_async);
 	// rb8cost knobs (DESIGN-rb8-cost.md); WAS defined but never registered, so `sysctl debug.intelxe.exec_tlb_dep` etc.
 	// were unknown and the night's phase_rb8cost skipped itself
-	sysctl_register_oid(&sysctl__debug_intelxe_bind_tlb_fence);
 	sysctl_register_oid(&sysctl__debug_intelxe_exec_tlb_dep);
 	sysctl_register_oid(&sysctl__debug_intelxe_defer_jobs);
 	sysctl_register_oid(&sysctl__debug_intelxe_ggtt_inval_wait);
@@ -1539,13 +1527,14 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ds_wmb);          // catpatch
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctxpreempt);      // catpatch
 	sysctl_unregister_oid(&sysctl__debug_intelxe_bind_async);
-	sysctl_unregister_oid(&sysctl__debug_intelxe_bind_tlb_fence);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_exec_tlb_dep);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_defer_jobs);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ggtt_inval_wait);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_inring);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_range_inval);
+#if INTELXE_DEBUG
 	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_op);   // tlblite
+#endif
 	sysctl_unregister_oid(&sysctl__debug_intelxe_hugepages);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_policies);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_rc_yield);
@@ -4550,8 +4539,8 @@ bool IntelXe::irqPending() { return bar0 && irqOn && (rd(DG1_MSTR_TILE_INTR) & 0
 
 void IntelXe::irqHandle() {
 	if (!bar0 || !irqOn) return;
-	// Workloop entry, not primary MSI filter entry. Publish only for user IRQs.
-	const uint64_t entered = !gXePlat->isDgfx ? mach_absolute_time() : 0;
+	// Workloop entry, not primary MSI filter entry. Publish only for user IRQs while jobtime tracing is active.
+	const uint64_t entered = (gJobTime && !gXePlat->isDgfx) ? mach_absolute_time() : 0;
 	irqActive = 1;
 	wr(DG1_MSTR_TILE_INTR, 0);
 	const uint32_t tile = rd(DG1_MSTR_TILE_INTR);
@@ -4591,7 +4580,7 @@ void IntelXe::irqHandle() {
 					// VIDEO_ENHANCE_CLASS 2, physical instance; GT_RENDER_USER_INTERRUPT is vector bit 0)
 					if (entered && (vec & 1)) {
 						__atomic_store_n(&XeCompletion::trace.irq, entered, __ATOMIC_RELEASE);
-						if (gJobTime) xeObserveIrqV2(entered, cls, inst, vec);
+						xeObserveIrqV2(entered, cls, inst, vec);
 					}
 					if ((cls == 1 || cls == 2) && inst < 8 && (vec & 1)) gStats.mediaUserIrqs[cls - 1][inst]++;
 					gtEvent = true;

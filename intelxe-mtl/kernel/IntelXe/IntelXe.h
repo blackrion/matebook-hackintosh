@@ -336,12 +336,14 @@ extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPol
 // rb7o: debug.intelxe.vcs_single (boot-arg -intelxe_vcssingle): 1 = new video queues on their first placement only (before rb7o)
 extern int gVcsSingle;
 extern int gTlbEveryBatch;   // rb7k
+#if INTELXE_DEBUG
 extern int gTlbOp;           // tlblite: debug.intelxe.tlb_op (A/B test of the PPGTT TLB invalidation mode)
+#endif
 extern int gWaSkip;          // waaudit: debug.intelxe.wa_skip (xe_waaudit.h kXeWaSkip*), IntelXe.cpp
 extern int gDefaultLrc;      // waaudit: debug.intelxe.default_lrc, IntelXe.cpp
 extern uint32_t gFuse4;      // waaudit: XEHP_FUSE4 (0x9114) as the last engine bring-up read it
 extern int gBindAsync;       // rb8f: debug.intelxe.bind_async (xe_core.cpp)
-extern int gBindTlbFence, gExecTlbDep, gDeferJobs, gGgttInvalWait;   // rb8cost: DESIGN-rb8-cost.md (xe_core.cpp)
+extern int gExecTlbDep, gDeferJobs, gGgttInvalWait;   // rb8cost: DESIGN-rb8-cost.md (xe_core.cpp)
 extern int gTlbInring;        // tlbinring: debug.intelxe.tlb_inring (xe_core.cpp, xe_tlbinring.h)
 extern int gGpgpuPreempt;     // catpatch: debug.intelxe.gpgpu_preempt (xe_core.cpp, xe_preempt.h)
 int xeGpgpuPreemptSet(int v);   // catpatch: EINVAL for a value the knob refuses
