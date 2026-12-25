@@ -70,6 +70,20 @@ inline IOOptionBits displayModeFlags(bool valid, bool isDefault, bool stretched,
 	return flags;
 }
 
+// On MTL UMA internal eDP, every mode (including 1:1 native 2880x1920 -> 1440x960 @2x)
+// scans out through the GPU accelerator onto the native panel plane, keeping all HiDPI
+// modes uniform with scaled presets for CoreDisplay 30-bit (ARGB2101010 / l10r) selection.
+// BMG stays unchanged (only scaled programmable / GPU-scaled driver modes set the flag).
+inline bool modeAccelBacked(bool umaInternal, bool progScaled, bool gpuScaled) {
+	return umaInternal || progScaled || gpuScaled;
+}
+
+// kConnectionControllerDitherControl reporting for MTL UMA internal eDP.
+inline uintptr_t ditherControl(bool native10Bpc, bool ditherOn) {
+	if (native10Bpc || !ditherOn) return kIODisplayDitherDisable;
+	return kIODisplayDitherSpatial;
+}
+
 // IOFBScalerInfo::scalerFeatures: BMG stays downscale-only (smaller modes come from EDID driver modes);
 // MTL UMA also advertises upsampling so CoreDisplay installs smaller-than-panel HiDPI presets
 // (e.g. 2560x1706 -> 1280x853 @2x "Larger Text") scaled by WindowServer onto the native panel plane.

@@ -112,6 +112,220 @@ class Panel(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("refusing --write-icc output", res.stderr)
+            res_gen = subprocess.run(
+                [sys.executable, "-B", audit.__file__, "--edid", str(edid_file),
+                 "--generate-icc", str(audit.MONOREPO_ROOT / "matebook14-native/bad.icc")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_gen.returncode, 0)
+            self.assertIn("refusing --generate-icc output", res_gen.stderr)
+
+    def test_generate_icc_v4_and_v2_roundtrip(self):
+        e = audit.decode(EDO142)
+        self.assertEqual(e["monitor_name"], "EDO142")
+
+        raw_v4 = audit.make_icc(e, version=4, trc="gamma22")
+        self.assertEqual(len(raw_v4) % 4, 0)
+        self.assertEqual(struct.unpack_from(">I", raw_v4, 8)[0], 0x04300000)
+        self.assertEqual(raw_v4[36:40], b"acsp")
+        self.assertIn(e["sha256"].encode("utf-16-be"), raw_v4)
+        self.assertIn("EDO142 Native (EDID Gamma 2.2)".encode("utf-16-be"), raw_v4)
+
+        p4 = audit.profile(raw_v4, e)
+        self.assertEqual(p4["icc_version"], "4.3.0")
+        self.assertTrue(p4["profile_id_valid"])
+        self.assertEqual(len(p4["profile_id"]), 32)
+        self.assertTrue(p4["device_match"])
+        self.assertTrue(p4["ndin"]["matches"])
+        self.assertEqual(p4["trc_type"], ["para", "para", "para"])
+        for g in p4["trc_gamma"]:
+            self.assertAlmostEqual(g, 2.2, delta=1e-5)
+            self.assertEqual(round(g, 4), 2.2)
+        self.assertLess(p4["max_matrix_error_vs_edid"], 1/65536)
+        self.assertLess(p4["max_matrix_error_vs_edid"], 0.001)
+
+        # Verify chad Bradford adaptation maps panel native white point to PCS D50.
+        self.assertIsNotNone(p4["chad"])
+        wx, wy = e["rgbw"][6], e["rgbw"][7]
+        native_white = [wx / wy, 1.0, (1.0 - wx - wy) / wy]
+        chad_rows = [p4["chad"][i:i+3] for i in (0, 3, 6)]
+        adapted = audit.mul(chad_rows, native_white)
+        for actual, expected in zip(adapted, audit.D50):
+            self.assertAlmostEqual(actual, expected, delta=1e-4)
+
+        # Verify ICC v4 Profile ID checksum detects tampering.
+        tampered = bytearray(raw_v4)
+        tampered[84] ^= 0x01
+        self.assertFalse(audit.profile(bytes(tampered), e)["profile_id_valid"])
+
+        # Verify sRGB / Apple Display P3 smooth TRC in both v4 (para type 3) and v2 (1024-entry curv LUT).
+        p4_srgb = audit.profile(audit.make_icc(e, version=4, trc="srgb"), e)
+        self.assertEqual(p4_srgb["trc_type"], ["para", "para", "para"])
+        for g in p4_srgb["trc_gamma"]:
+            self.assertAlmostEqual(g, 2.4, delta=1e-4)
+        self.assertLess(p4_srgb["max_matrix_error_vs_edid"], 1/65536)
+        self.assertLess(p4_srgb["delta_e76"]["sRGB"]["white"], 0.01)
+
+        p2_srgb = audit.profile(audit.make_icc(e, version=2, trc="srgb"), e)
+        self.assertEqual(p2_srgb["icc_version"], "2.4.0")
+        self.assertEqual(p2_srgb["trc_type"], ["curv", "curv", "curv"])
+        self.assertEqual(p2_srgb["trc_gamma"], (None, None, None))
+        self.assertLess(p2_srgb["max_matrix_error_vs_edid"], 1/65536)
+        self.assertLess(p2_srgb["delta_e76"]["sRGB"]["white"], 0.01)
+
+        # Verify CLI --generate-icc roundtrip and no-overwrite guard.
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-gen-icc-", dir="/tmp") as root:
+            edid_bin = Path(root) / "panel.bin"
+            icc_out = Path(root) / "sub" / "EDO142-Native.icc"
+            edid_bin.write_bytes(EDO142)
+            cmd = [sys.executable, "-B", audit.__file__, "--edid", str(edid_bin)]
+            gen = json.loads(subprocess.check_output(cmd + ["--generate-icc", str(icc_out)]))
+            self.assertEqual(gen["generated"], json.loads(json.dumps(p4)))
+            self.assertTrue(icc_out.is_file())
+            self.assertNotEqual(
+                subprocess.run(cmd + ["--generate-icc", str(icc_out)], capture_output=True).returncode,
+                0,
+            )
+            reloaded = json.loads(subprocess.check_output(cmd + ["--icc", str(icc_out)]))
+            self.assertEqual(reloaded["profiles"][str(icc_out)], gen["generated"])
+
+    def test_colorsync_verify_generated_profiles(self):
+        import ctypes
+        try:
+            cs = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/ColorSync.framework/ColorSync")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        except OSError:
+            self.skipTest("ColorSync framework unavailable")
+        cf.CFDataCreate.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long]
+        cf.CFDataCreate.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cs.ColorSyncProfileCreate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        cs.ColorSyncProfileCreate.restype = ctypes.c_void_p
+        cs.ColorSyncProfileVerify.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
+        cs.ColorSyncProfileVerify.restype = ctypes.c_bool
+
+        e = audit.decode(EDO142)
+        for version, trc in ((4, "gamma22"), (4, "srgb"), (2, "curv"), (2, "srgb")):
+            with self.subTest(version=version, trc=trc):
+                raw = audit.make_icc(e, version=version, trc=trc)
+                data = cf.CFDataCreate(None, raw, len(raw))
+                err = ctypes.c_void_p()
+                prof = cs.ColorSyncProfileCreate(data, ctypes.byref(err))
+                self.assertTrue(prof, f"ColorSyncProfileCreate failed for v{version}/{trc}")
+                errs, warns = ctypes.c_void_p(), ctypes.c_void_p()
+                ok = cs.ColorSyncProfileVerify(prof, ctypes.byref(errs), ctypes.byref(warns))
+                self.assertTrue(ok)
+                self.assertFalse(errs.value)
+                self.assertFalse(warns.value)
+                cf.CFRelease(prof)
+                cf.CFRelease(data)
+
+    def test_panel_snapshot_10bit_classification(self):
+        true_10 = audit.parse_panel_snapshot(
+            "internal=1 pipe=0 live=1 ddi=8a100006 bpc=10 lanes=4 msa=00000041 "
+            "pipe_misc=01000000 dither=0 ten=1 plane10=1 bpc10_active=1 bpc10_optin=1 "
+            "ctm_allowed=1 ctm_active=0 hdr_optin=1 hdr_ready=1 hdr_active=0"
+        )
+        self.assertEqual(true_10["output_mode"], "true_10bit_direct")
+        self.assertTrue(true_10["true_10bit_direct"])
+        self.assertFalse(true_10["pseudo_10bit_dithered"])
+        self.assertEqual(true_10["bpc"], 10)
+        self.assertFalse(true_10["dither"])
+        self.assertTrue(true_10["plane10"])
+        self.assertTrue(true_10["bpc10_active"])
+        self.assertTrue(true_10["ctm_allowed"])
+        self.assertTrue(true_10["hdr_ready"])
+        self.assertEqual(true_10["bpc10_fields"]["bpc10_optin"], "1")
+
+        # Without explicit bpc10_active key, bpc=10 dither=0 plane10=1 still classifies as true 10-bit.
+        true_10_legacy = audit.parse_panel_snapshot(
+            "internal=1 pipe=0 live=1 bpc=10 dither=0 ten=1 plane10=1"
+        )
+        self.assertEqual(true_10_legacy["output_mode"], "true_10bit_direct")
+        self.assertTrue(true_10_legacy["true_10bit_direct"])
+        self.assertIsNone(true_10_legacy["bpc10_active"])
+
+        # Contradictory telemetry (bpc=10 dither=0 plane10=1 but bpc10_active=0) must not claim true 10-bit.
+        mismatch = audit.parse_panel_snapshot(
+            "internal=1 pipe=0 live=1 bpc=10 dither=0 ten=1 plane10=1 bpc10_active=0"
+        )
+        self.assertEqual(mismatch["output_mode"], "link_10bit_mismatch")
+        self.assertFalse(mismatch["true_10bit_direct"])
+
+        # 10-bit link with 8-bit plane.
+        plane8 = audit.parse_panel_snapshot(
+            "internal=1 pipe=0 live=1 bpc=10 dither=0 ten=1 plane10=0 bpc10_active=1"
+        )
+        self.assertEqual(plane8["output_mode"], "link_10bit_plane_8bit")
+        self.assertFalse(plane8["true_10bit_direct"])
+
+        # 10-bit link with dithering enabled.
+        dither10 = audit.parse_panel_snapshot(
+            "internal=1 pipe=0 live=1 bpc=10 dither=1 ten=1 plane10=1"
+        )
+        self.assertEqual(dither10["output_mode"], "link_10bit_dithered")
+        self.assertFalse(dither10["true_10bit_direct"])
+
+        # Pseudo 10-bit via 8-bit temporal/spatial dithering (live GOP baseline).
+        pseudo = audit.parse_panel_snapshot(
+            "internal=1 pipe=0 live=1 ddi=8a000006 bpc=8 lanes=4 dither=1 "
+            "ten=1 plane10=0 ctm_allowed=1 hdr_ready=1"
+        )
+        self.assertEqual(pseudo["output_mode"], "pseudo_10bit_8bit_dithered")
+        self.assertTrue(pseudo["pseudo_10bit_dithered"])
+        self.assertFalse(pseudo["true_10bit_direct"])
+
+        # Native 8-bit undithered.
+        native8 = audit.parse_panel_snapshot("internal=1 pipe=0 live=1 bpc=8 dither=0 ten=0 plane10=0")
+        self.assertEqual(native8["output_mode"], "native_8bit")
+        self.assertFalse(native8["true_10bit_direct"])
+        self.assertFalse(native8["pseudo_10bit_dithered"])
+
+        # Inactive or non-internal panel.
+        for snap in ("internal=0", "internal=1 pipe=0 live=0 bpc=0 dither=0"):
+            res = audit.parse_panel_snapshot(snap)
+            self.assertEqual(res["output_mode"], "inactive")
+            self.assertFalse(res["true_10bit_direct"])
+
+        with self.assertRaises(ValueError):
+            audit.parse_panel_snapshot("")
+        with self.assertRaises(ValueError):
+            audit.parse_panel_snapshot("bpc=notanint")
+
+        # Offline CLI integration with --panel-snapshot.
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-edid-snap-", dir="/tmp") as root:
+            edid_bin = Path(root) / "panel.bin"
+            edid_bin.write_bytes(EDO142)
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", audit.__file__,
+                "--edid", str(edid_bin),
+                "--panel-snapshot", "internal=1 pipe=0 live=1 bpc=10 dither=0 ten=1 plane10=1 bpc10_active=1",
+            ]))
+            self.assertEqual(out["panel_link"]["output_mode"], "true_10bit_direct")
+            self.assertTrue(out["panel_link"]["true_10bit_direct"])
+
+    def test_summarize_color_alignment(self):
+        e = audit.decode(EDO142)
+        edid_prof = audit.profile(audit.make_icc(e, version=4, trc="gamma22"), e)
+        edid_prof["panel_icc_exact_match"] = True
+        matched = audit.summarize_color_alignment({
+            "/Library/ColorSync/Profiles/Displays/Built-In Retina OLED Display-test.icc": edid_prof,
+            "NSScreen": edid_prof,
+        })
+        self.assertTrue(matched["active_matches_edid"])
+        self.assertFalse(matched["suspected_generic_p3_mismatch"])
+        self.assertEqual(len(matched["available_edid_disk_profiles"]), 1)
+
+        p3_edid = dict(e, rgbw=[0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329])
+        p3_prof = audit.profile(audit.make_icc(p3_edid, version=4, trc="srgb"), e)
+        p3_prof["panel_icc_exact_match"] = False
+        mismatched = audit.summarize_color_alignment({
+            "/Library/ColorSync/Profiles/Displays/Built-In Retina OLED Display-test.icc": edid_prof,
+            "NSScreen": p3_prof,
+        })
+        self.assertFalse(mismatched["active_matches_edid"])
+        self.assertTrue(mismatched["suspected_generic_p3_mismatch"])
+        self.assertGreater(mismatched["active_max_matrix_error_vs_edid"], 0.05)
 
 
 if __name__ == "__main__":

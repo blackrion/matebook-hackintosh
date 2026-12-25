@@ -1,7 +1,8 @@
 """Read the built-in display, or use --edid FILE offline. JSON output.
---write-icc NEW_FILE creates a nominal EDID profile, never installs it.
-Delta E76 compares identical encoded RGB inputs in D50 Lab, without a CMM,
-gamut mapping or measurements. No instrument calibration is implied.
+--write-icc / --generate-icc NEW_FILE creates a nominal EDID ICC v2.4/v4.3
+profile, never installs it. Delta E76 compares identical encoded RGB inputs
+in D50 Lab, without a CMM, gamut mapping or measurements. No instrument
+calibration is implied.
 """
 import argparse
 import base64
@@ -22,11 +23,16 @@ if _TOOLS_DIR not in sys.path:
 from output_guard import guard_output
 
 
-def guard_icc_output(target: Path, *, root: Path = MONOREPO_ROOT) -> Path:
+def guard_icc_output(
+    target: Path,
+    *,
+    root: Path = MONOREPO_ROOT,
+    label: str = "--write-icc output",
+) -> Path:
     return guard_output(
         target,
         root,
-        "--write-icc output",
+        label,
         extra=(root / "intelxe-mtl", root / "matebook14-native", Path.home() / "Library"),
     )
 
@@ -109,6 +115,10 @@ def decode(raw):
         if raw[i:i+4] == b"\0\0\0\xfd":
             flags = raw[i+4]
             out["range_hz"] = [raw[i+5]+255*(flags & 1), raw[i+6]+255*((flags >> 1) & 1)]
+        elif raw[i:i+4] == b"\0\0\0\xfc":
+            name = raw[i+5:i+18].split(b"\n", 1)[0].decode("ascii", "ignore").strip()
+            if name:
+                out["monitor_name"] = name
     for i in range(128, len(raw), 128):
         ext = raw[i:i+128]
         if ext[0] == 0x70 and ext[1] >> 4 == 2:
@@ -154,41 +164,135 @@ def colorants(xy):
             for p, gain in zip((r, g, b), gains)]
 
 
+def chad_matrix(xy):
+    if len(xy) < 8 or any(y <= 0 or x+y > 1.001 for x, y in zip(xy[::2], xy[1::2])):
+        raise ValueError("invalid chromaticity")
+    wx, wy = xy[6], xy[7]
+    white = [wx/wy, 1.0, (1.0-wx-wy)/wy]
+    ratios = [a/b for a, b in zip(mul(BRADFORD, D50), mul(BRADFORD, white))]
+    cols = []
+    for i in range(3):
+        basis = [1.0 if j == i else 0.0 for j in range(3)]
+        cols.append(solve(BRADFORD, [x*k for x, k in zip(mul(BRADFORD, basis), ratios)]))
+    return [cols[c][r] for r in range(3) for c in range(3)]
+
+
 def fixed(values):
     return struct.pack(">"+str(len(values))+"i", *(round(v*65536) for v in values))
 
 
-def make_icc(edid):
+def icc_profile_id(raw):
+    if len(raw) < 128:
+        raise ValueError("short ICC header")
+    buf = bytearray(raw)
+    buf[44:48] = bytes(4)
+    buf[64:68] = bytes(4)
+    buf[84:100] = bytes(16)
+    return hashlib.md5(buf).digest()
+
+
+def _mluc(text):
+    utf16 = text.encode("utf-16-be")
+    return b"mluc"+bytes(4)+struct.pack(">II2s2sII", 1, 12, b"en", b"US", len(utf16), 28)+utf16
+
+
+def _srgb_lut_curv(entries=1024):
+    vals = []
+    for i in range(entries):
+        x = i / (entries - 1)
+        y = x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
+        vals.append(round(y * 65535))
+    return b"curv"+bytes(4)+struct.pack(f">I{entries}H", entries, *vals)
+
+
+def _trc_tag(gamma, *, version, trc):
+    if trc == "curv":
+        return b"curv"+bytes(4)+struct.pack(">IH", 1, round(gamma*256))
+    if trc in ("gamma22", "edid"):
+        target = 2.2 if trc == "gamma22" else gamma
+        if version == 4:
+            return b"para"+bytes(4)+struct.pack(">HH", 0, 0)+fixed([target])
+        return b"curv"+bytes(4)+struct.pack(">IH", 1, round(target*256))
+    if trc == "srgb":
+        if version == 4:
+            return b"para"+bytes(4)+struct.pack(">HH", 3, 0)+fixed([2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045])
+        return _srgb_lut_curv(1024)
+    raise ValueError(f"unsupported trc mode: {trc}")
+
+
+def make_icc(edid, *, version=2, trc="curv", name=None):
+    if version not in (2, 4):
+        raise ValueError(f"unsupported ICC version: {version}")
     gamma = edid["gamma"]
     if gamma is None:
         raise ValueError("undefined EDID gamma")
-    desc = ("EDID nominal "+edid["sha256"]+"\0").encode()
-    tags = {b"desc": b"desc"+bytes(4)+struct.pack(">I", len(desc))+desc+bytes(78),
-            b"cprt": b"text"+bytes(4)+b"EDID nominal, no instrument calibration\0",
-            b"wtpt": b"XYZ "+bytes(4)+fixed(D50),
-            b"vcgt": b"vcgt"+bytes(4)+struct.pack(">I", 1)+fixed([1, 0, 1]*3),
-            b"ndin": b"ndin"+bytes(4)+struct.pack(">I", 54)+fixed(edid["rgbw"]+[gamma]*3)+bytes(6)}
+    trc_bytes = _trc_tag(gamma, version=version, trc=trc)
+    panel_label = edid.get("monitor_name") or "EDID"
+    if version == 4:
+        if name is None:
+            if trc == "srgb":
+                trc_label = "sRGB TRC"
+            elif trc == "gamma22":
+                trc_label = "Gamma 2.2"
+            else:
+                trc_label = f"Gamma {gamma:g}"
+            name = f"{panel_label} Native (EDID {trc_label})"
+        desc_tag = _mluc(name)
+        cprt_tag = _mluc(f"EDID nominal {edid['sha256']}, no instrument calibration")
+        header_version = 0x04300000
+    else:
+        desc_text = (name if name is not None else "EDID nominal "+edid["sha256"])+"\0"
+        try:
+            desc = desc_text.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ValueError("ICC v2 profile name must be ASCII") from exc
+        desc_tag = b"desc"+bytes(4)+struct.pack(">I", len(desc))+desc+bytes(78)
+        cprt_tag = b"text"+bytes(4)+b"EDID nominal, no instrument calibration\0"
+        header_version = 0x02400000
+
+    tags = [
+        (b"desc", desc_tag),
+        (b"cprt", cprt_tag),
+        (b"wtpt", b"XYZ "+bytes(4)+fixed(D50)),
+        (b"chad", b"sf32"+bytes(4)+fixed(chad_matrix(edid["rgbw"]))),
+        (b"mmod", b"mmod"+bytes(4)+struct.pack(">3I", edid["vendor"], edid["product"], edid["serial"])+bytes(20)),
+        (b"vcgt", b"vcgt"+bytes(4)+struct.pack(">I", 1)+fixed([1, 0, 1]*3)),
+        (b"ndin", b"ndin"+bytes(4)+struct.pack(">I", 54)+fixed(edid["rgbw"]+[gamma]*3)+bytes(6)),
+    ]
     for channel, xyz in zip((b"r", b"g", b"b"), colorants(edid["rgbw"])):
-        tags[channel+b"XYZ"] = b"XYZ "+bytes(4)+fixed(xyz)
-        tags[channel+b"TRC"] = b"curv"+bytes(4)+struct.pack(">IH", 1, round(gamma*256))
-    # Fixed creation epoch for byte-reproducible v2 profiles.
+        tags.append((channel+b"XYZ", b"XYZ "+bytes(4)+fixed(xyz)))
+    for channel in (b"r", b"g", b"b"):
+        tags.append((channel+b"TRC", trc_bytes))
+    # Fixed creation epoch for byte-reproducible v2.4 / v4.3 profiles.
     buf = bytearray(132+12*len(tags))
-    struct.pack_into(">I12s6H4s", buf, 8, 0x02400000, b"mntrRGB XYZ ", 2000, 1, 1, 0, 0, 0, b"acsp")
+    struct.pack_into(">4sI12s6H4s4s", buf, 4, b"appl", header_version, b"mntrRGB XYZ ", 2000, 1, 1, 0, 0, 0, b"acsp", b"APPL")
     buf[68:80] = fixed(D50)
     struct.pack_into(">I", buf, 128, len(tags))
-    for i, (name, data) in enumerate(tags.items()):
-        struct.pack_into(">4sII", buf, 132+i*12, name, len(buf), len(data))
-        buf.extend(data+bytes(-len(data) % 4))
+    seen = {}
+    for i, (tag_name, data) in enumerate(tags):
+        if data in seen:
+            offset, size = seen[data]
+        else:
+            offset, size = len(buf), len(data)
+            seen[data] = (offset, size)
+            buf.extend(data+bytes(-len(data) % 4))
+        struct.pack_into(">4sII", buf, 132+i*12, tag_name, offset, size)
     struct.pack_into(">I", buf, 0, len(buf))
+    if version == 4:
+        buf[84:100] = icc_profile_id(buf)
     return bytes(buf)
 
 
 def curve(data):
     if data[:4] == b"curv":
+        if len(data) < 12:
+            raise ValueError("short TRC")
         n, = struct.unpack_from(">I", data, 8)
         if not n:
             return 1., lambda x: x
         if n == 1:
+            if len(data) < 14:
+                raise ValueError("short TRC")
             gamma = struct.unpack_from(">H", data, 12)[0]/256
             return gamma, lambda x: x**gamma
         if n > (len(data)-12)//2:
@@ -200,9 +304,13 @@ def curve(data):
             return (lut[i]+(t-i)*(lut[i+1]-lut[i]))/65535
         return None, interpolate
     if data[:4] == b"para":
+        if len(data) < 12:
+            raise ValueError("short TRC")
         kind, = struct.unpack_from(">H", data, 8)
         if kind <= 4:
             n = (1, 3, 4, 5, 7)[kind]
+            if len(data) < 12+4*n:
+                raise ValueError("short TRC")
             params = [v/65536 for v in struct.unpack_from(f">{n}i", data, 12)]
             if not kind:
                 return params[0], lambda x: x**params[0]
@@ -240,8 +348,26 @@ def profile(raw, edid):
         if start < 132+12*count or start+size > len(raw) or key in tags:
             raise ValueError("invalid ICC tag")
         tags[key] = raw[start:start+size]
-    result = dict(sha256=hashlib.sha256(raw).hexdigest(), ndin=None, device_match=None)
+    ver_major, ver_minor = raw[8], raw[9]
+    raw_pid = raw[84:100]
+    has_pid = any(raw_pid)
+    result = dict(
+        sha256=hashlib.sha256(raw).hexdigest(),
+        icc_version=f"{ver_major}.{ver_minor >> 4}.{ver_minor & 0xF}",
+        profile_id=raw_pid.hex() if has_pid else None,
+        profile_id_valid=(raw_pid == icc_profile_id(raw)) if has_pid else None,
+        chad=None,
+        ndin=None,
+        device_match=None,
+    )
+    if b"chad" in tags:
+        ch = tags[b"chad"]
+        if ch[:4] != b"sf32" or len(ch) < 44:
+            raise ValueError("invalid chad")
+        result["chad"] = [v/65536 for v in struct.unpack_from(">9i", ch, 8)]
     if b"mmod" in tags:
+        if len(tags[b"mmod"]) < 20:
+            raise ValueError("invalid mmod")
         result["device_match"] = struct.unpack_from(">3I", tags[b"mmod"], 8) == (
             edid["vendor"], edid["product"], edid["serial"])
     if b"ndin" in tags:
@@ -255,7 +381,7 @@ def profile(raw, edid):
                               all(abs(g-edid["gamma"]) <= 1/65536 for g in values[8:]))
     for name in ("rXYZ", "gXYZ", "bXYZ", "wtpt"):
         data = tags.get(name.encode(), b"")
-        if data[:4] != b"XYZ ":
+        if data[:4] != b"XYZ " or len(data) < 20:
             raise ValueError("missing "+name)
         result[name] = [v/65536 for v in struct.unpack_from(">3i", data, 8)]
     gamma, curves = zip(*(curve(tags.get(k, b"")) for k in (b"rTRC", b"gTRC", b"bTRC")))
@@ -307,16 +433,187 @@ def active():
     return {k: base64.b64decode(v, validate=True) for k, v in json.loads(data).items()}
 
 
+def _parse_int_field(kv, key):
+    val = kv.get(key)
+    if val is None:
+        return None
+    if not re.fullmatch(r"-?\d+", val):
+        raise ValueError(f"invalid integer field {key}={val!r}")
+    return int(val)
+
+
+def _parse_bool_field(kv, key):
+    val = _parse_int_field(kv, key)
+    return None if val is None else bool(val)
+
+
+def parse_panel_snapshot(raw):
+    kv = {}
+    for token in (raw or "").strip().split():
+        if "=" in token:
+            k, v = token.split("=", 1)
+            if k:
+                kv[k] = v
+    if not kv:
+        raise ValueError("empty or invalid panel snapshot")
+
+    internal = _parse_bool_field(kv, "internal")
+    pipe = _parse_int_field(kv, "pipe")
+    live = _parse_bool_field(kv, "live")
+    bpc = _parse_int_field(kv, "bpc")
+    lanes = _parse_int_field(kv, "lanes")
+    dither = _parse_bool_field(kv, "dither")
+    ten = _parse_bool_field(kv, "ten")
+    plane10 = _parse_bool_field(kv, "plane10")
+    bpc10_active = _parse_bool_field(kv, "bpc10_active")
+    ctm_allowed = _parse_bool_field(kv, "ctm_allowed")
+    ctm_active = _parse_bool_field(kv, "ctm_active")
+    hdr_optin = _parse_bool_field(kv, "hdr_optin")
+    hdr_ready = _parse_bool_field(kv, "hdr_ready")
+    hdr_active = _parse_bool_field(kv, "hdr_active")
+    degamma = _parse_bool_field(kv, "degamma")
+    ctm_v2 = _parse_bool_field(kv, "ctm_v2")
+    sdp = _parse_bool_field(kv, "sdp")
+    aux_hdr = _parse_bool_field(kv, "aux_hdr")
+    dsc = _parse_bool_field(kv, "dsc")
+    psr = _parse_bool_field(kv, "psr")
+    psr2 = _parse_bool_field(kv, "psr2")
+    fbc = _parse_bool_field(kv, "fbc")
+
+    true_10bit_direct = False
+    pseudo_10bit_dithered = False
+    if internal is False or live is False:
+        output_mode = "inactive"
+        verdict = "internal panel link inactive or non-internal"
+    elif bpc == 10 and dither is False and plane10 is True and bpc10_active is False:
+        output_mode = "link_10bit_mismatch"
+        verdict = "10-bit registers active but bpc10_active=0 (bpc=10, dither=0, plane10=1, bpc10_active=0)"
+    elif bpc == 10 and dither is False and plane10 is True:
+        output_mode = "true_10bit_direct"
+        true_10bit_direct = True
+        verdict = "true 10-bit undithered direct (bpc=10, dither=0, plane10=1)"
+    elif bpc == 10 and dither is False and plane10 is False:
+        output_mode = "link_10bit_plane_8bit"
+        verdict = "10-bit undithered link active, plane still 8-bit (bpc=10, dither=0, plane10=0)"
+    elif bpc == 10 and dither is True:
+        output_mode = "link_10bit_dithered"
+        verdict = "10-bit link with dithering enabled (bpc=10, dither=1)"
+    elif bpc == 8 and dither is True:
+        output_mode = "pseudo_10bit_8bit_dithered"
+        pseudo_10bit_dithered = True
+        verdict = "pseudo 10-bit via 8-bit dither (bpc=8, dither=1)"
+    elif bpc == 8 and dither is False:
+        output_mode = "native_8bit"
+        verdict = "native 8-bit undithered (bpc=8, dither=0)"
+    else:
+        output_mode = f"bpc_{bpc}" if bpc is not None else "unknown"
+        verdict = f"unclassified link state (bpc={bpc}, dither={dither}, plane10={plane10})"
+
+    bpc10_fields = {k: v for k, v in kv.items() if k.startswith("bpc10_")}
+    out = dict(
+        available=True,
+        source="debug.intelxefb_panel_snapshot",
+        internal=internal,
+        pipe=pipe,
+        live=live,
+        bpc=bpc,
+        lanes=lanes,
+        dither=dither,
+        ten=ten,
+        plane10=plane10,
+        bpc10_active=bpc10_active,
+        ctm_allowed=ctm_allowed,
+        ctm_active=ctm_active,
+        hdr_optin=hdr_optin,
+        hdr_ready=hdr_ready,
+        hdr_active=hdr_active,
+        degamma=degamma,
+        ctm_v2=ctm_v2,
+        sdp=sdp,
+        aux_hdr=aux_hdr,
+        dsc=dsc,
+        psr=psr,
+        psr2=psr2,
+        fbc=fbc,
+        output_mode=output_mode,
+        true_10bit_direct=true_10bit_direct,
+        pseudo_10bit_dithered=pseudo_10bit_dithered,
+        verdict=verdict,
+    )
+    for reg in ("ddi", "msa", "pipe_misc", "plane", "data_mn", "link_mn", "rate"):
+        if reg in kv:
+            out[reg] = kv[reg]
+    if bpc10_fields:
+        out["bpc10_fields"] = bpc10_fields
+    return out
+
+
+def local_panel_snapshot():
+    res = subprocess.run(
+        ["sysctl", "-n", "debug.intelxefb_panel_snapshot"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    text = (res.stdout or "").strip()
+    if res.returncode != 0 or not text:
+        return None
+    return text
+
+
+def summarize_color_alignment(profiles):
+    active_prof = profiles.get("NSScreen") or profiles.get("CGDisplayCopyColorSpace")
+    if not active_prof:
+        return None
+    disk_edid = [
+        p for p, item in profiles.items()
+        if p.startswith("/") and item.get("device_match") and (item.get("ndin") or {}).get("matches")
+    ]
+    p3_de = (active_prof.get("delta_e76") or {}).get("Display P3") or {}
+    err = active_prof.get("max_matrix_error_vs_edid")
+    exact = bool(active_prof.get("panel_icc_exact_match"))
+    suspected_p3 = (
+        not exact
+        and err is not None
+        and err > 0.01
+        and all(p3_de.get(c, 99.0) < 0.1 for c in ("red", "green", "blue"))
+    )
+    return dict(
+        active_matches_edid=bool(exact and err is not None and err < 0.001),
+        active_panel_icc_exact_match=exact,
+        active_max_matrix_error_vs_edid=err,
+        active_trc_gamma=list(active_prof.get("trc_gamma") or ()),
+        active_trc_type=list(active_prof.get("trc_type") or ()),
+        suspected_generic_p3_mismatch=suspected_p3,
+        available_edid_disk_profiles=disk_edid,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--edid", type=Path, help="binary EDID, skip live display queries")
     parser.add_argument("--icc", type=Path, action="append", help="additional ICC to inspect")
-    parser.add_argument("--write-icc", type=Path, help="new file only, outside protected/system/repo paths")
+    parser.add_argument("--panel-snapshot", help="raw debug.intelxefb_panel_snapshot string for offline 10-bit link audit")
+    out_group = parser.add_mutually_exclusive_group()
+    out_group.add_argument("--write-icc", type=Path, help="new ICC v2.4 file only, outside protected/system/repo paths")
+    out_group.add_argument("--generate-icc", type=Path, help="new ICC v4.3 EDID-matched panel profile (gamma 2.2 + Bradford chad), never installs")
+    parser.add_argument("--icc-version", type=int, choices=(2, 4), help="ICC specification major version (default: 4 for --generate-icc, 2 for --write-icc)")
+    parser.add_argument("--trc", choices=("gamma22", "edid", "srgb", "curv"), help="TRC curve mode (default: gamma22 for --generate-icc, curv for --write-icc)")
+    parser.add_argument("--icc-name", help="optional profile description name for generated ICC")
     args = parser.parse_args()
     edid = decode(args.edid.read_bytes() if args.edid else local_edid())
     report = dict(edid=edid, profiles={}, note="Nominal EDID only, no instrument calibration. "
                   "Delta E76 uses identical RGB code values, not measured display errors.")
     paths = args.icc or []
+    if args.panel_snapshot is not None:
+        report["panel_link"] = parse_panel_snapshot(args.panel_snapshot)
+    elif not args.edid:
+        snap = local_panel_snapshot()
+        report["panel_link"] = (
+            parse_panel_snapshot(snap)
+            if snap is not None
+            else dict(available=False, source="debug.intelxefb_panel_snapshot")
+        )
     if not args.edid:
         folder = Path("/Library/ColorSync/Profiles/Displays")
         disk = {str(p): p.read_bytes() for p in sorted(folder.glob("Built-In Retina OLED Display-*.icc"))}
@@ -328,12 +625,21 @@ def main():
             item["panel_icc_paths"] = [p for p, b in disk.items() if b == raw and
                                        profiles[p]["device_match"] and (profiles[p]["ndin"] or {}).get("matches")]
             item["panel_icc_exact_match"] = bool(item["panel_icc_paths"])
+        alignment = summarize_color_alignment(profiles)
+        if alignment is not None:
+            report["color_alignment"] = alignment
     for path in paths:
         report["profiles"][str(path)] = profile(path.read_bytes(), edid)
-    if args.write_icc:
-        path = guard_icc_output(args.write_icc)
-        raw = make_icc(edid)
+    out_target = args.generate_icc or args.write_icc
+    if out_target:
+        is_generate = args.generate_icc is not None
+        label = "--generate-icc output" if is_generate else "--write-icc output"
+        version = args.icc_version if args.icc_version is not None else (4 if is_generate else 2)
+        trc = args.trc if args.trc is not None else ("gamma22" if is_generate else "curv")
+        path = guard_icc_output(out_target, label=label)
+        raw = make_icc(edid, version=version, trc=trc, name=args.icc_name)
         report["generated"] = profile(raw, edid)
+        path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as f:
             f.write(raw)
     print(json.dumps(report, indent=2, allow_nan=False))

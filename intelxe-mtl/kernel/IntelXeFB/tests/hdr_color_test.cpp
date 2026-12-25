@@ -511,6 +511,19 @@ static void testCtmWithOffsetAndSpatial10() {
 	assert(pipeMiscBpc(0x40u) == 6u);
 	assert(pipeMiscBpc(0x60u) == 0u);  // reserved
 	assert(pipeMiscBpc(0x80u) == 12u); // PIPE_MISC_BPC_12_ADLP
+
+	// pipeMiscForLink(): plane-aware dithering policy
+	// 1. 8-bpc link + 8-bit plane (planeWide=false) -> dither=0 (clears stale dither=1!)
+	assert(pipeMiscForLink(0x01000010u, ddi8, msa8, 0u, false) == 0x01000000u);
+	assert(pipeMiscForLink(0x01000000u, ddi8, msa8, 0u, false) == 0x01000000u);
+	// 2. 8-bpc link + 10-bit/FP16 plane (planeWide=true) -> spatial dither=1, BPC_8
+	assert(pipeMiscForLink(0x01000000u, ddi8, msa8, 0u, true) == 0x01000010u);
+	// 3. Native 10-bpc link -> BPC_10 + dither=0 regardless of planeWide
+	assert(pipeMiscForLink(0x01000010u, ddi10, msa10, 0u, false) == 0x01000020u);
+	assert(pipeMiscForLink(0x01000010u, ddi10, msa10, 0u, true)  == 0x01000020u);
+	// 4. DSC active -> preserve misc untouched
+	assert(pipeMiscForLink(0x01000010u, ddi8, msa8, 0x80000000u, false) == 0x01000010u);
+	assert(pipeMiscForLink(0x01000010u, ddi10, msa10, 0x80000000u, true) == 0x01000010u);
 }
 
 static uint64_t agdcPixelFormatToIopTahoe(uint32_t agdcFmt) {
