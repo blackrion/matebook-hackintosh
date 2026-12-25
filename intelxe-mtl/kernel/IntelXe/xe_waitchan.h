@@ -29,12 +29,25 @@
 #include <stdint.h>
 
 enum XeWaitDomain : uint8_t {
-	kWaitDomGlobal = 0,
-	kWaitDomSlot   = 1,
-	kWaitDomSync   = 2,
-	kWaitDomTlb    = 3,
-	kWaitDomSurf   = 4,
+	kWaitDomGlobal    = 0,
+	kWaitDomSlot      = 1,
+	kWaitDomSync      = 2,
+	kWaitDomTlb       = 3,
+	kWaitDomSurf      = 4,
+	kWaitDomImmediate = 5,   // predicate became ready during target scan: never sleep, re-check immediately
 };
+
+static constexpr uint8_t kXeWaitHwClassAny = 0xffu;
+
+// Fallback safety-net sleep slice when hardware IRQs are active (waitObserved):
+// - BMG (isDgfx): keep the historic 2 ms slice for strict zero-regression.
+// - MTL (!isDgfx): 50 ms on the first slice (>6x a 120 Hz frame, >3x a 60 Hz frame) so normal GPU renders
+//   never trigger spurious timer wakeups / c->lock reacquires / G2H polls; 100 ms on subsequent slices
+//   (still >22x faster than the 2.25 s TLB stall check and 100x faster than the 10 s TDR watchdog).
+static inline uint64_t xeWaitFallbackSliceNs(uint32_t iter, bool isDgfx) {
+	if (isDgfx) return 2000000ull;
+	return iter == 0 ? 50000000ull : 100000000ull;
+}
 
 static constexpr uint32_t kXeWaitSyncBuckets = 128;
 
@@ -46,6 +59,7 @@ static inline uint32_t xeWaitSyncBucket(uintptr_t tag) {
 
 struct XeWaitTarget {
 	XeWaitDomain domain {kWaitDomGlobal};
+	uint8_t hwClass {kXeWaitHwClassAny};
 	uint32_t slot {~0u};
 	uint32_t gen {0};
 	uint32_t seqno {0};
@@ -53,6 +67,11 @@ struct XeWaitTarget {
 	uintptr_t syncTag {0};
 
 	static XeWaitTarget global() { return XeWaitTarget{}; }
+	static XeWaitTarget immediate() {
+		XeWaitTarget t;
+		t.domain = kWaitDomImmediate;
+		return t;
+	}
 	static XeWaitTarget surface() {
 		XeWaitTarget t;
 		t.domain = kWaitDomSurf;
@@ -73,9 +92,11 @@ struct XeWaitTarget {
 		t.syncTag = syncTag;
 		return t;
 	}
-	static XeWaitTarget gpuSlot(uint32_t slot, uint32_t gen, uint32_t seqno, uintptr_t syncTag = 0) {
+	static XeWaitTarget gpuSlot(uint32_t slot, uint32_t gen, uint32_t seqno, uintptr_t syncTag = 0,
+		uint8_t hwClass = kXeWaitHwClassAny) {
 		XeWaitTarget t;
 		t.domain = kWaitDomSlot;
+		t.hwClass = hwClass;
 		t.slot = slot;
 		t.gen = gen;
 		t.seqno = seqno;
@@ -154,6 +175,7 @@ struct XeWaitHub {
 	// Caller holds gWaitLock. Returns true iff no relevant event raced between predicate evaluation and locking.
 	template <typename SlotReadyFn, typename TlbReadyFn>
 	bool shouldSleepLocked(const XeWaitTarget &t, const XeWaitSnap &s, SlotReadyFn slotReady, TlbReadyFn tlbReady) const {
+		if (t.domain == kWaitDomImmediate) return false;
 		if (__atomic_load_n(&globalGen, __ATOMIC_ACQUIRE) != s.globalGen) return false;
 		switch (t.domain) {
 			case kWaitDomGlobal:
@@ -170,6 +192,33 @@ struct XeWaitHub {
 			case kWaitDomSurf:
 				return __atomic_load_n(&surfGen, __ATOMIC_ACQUIRE) == s.surfGen &&
 				       __atomic_load_n(&irqGen, __ATOMIC_ACQUIRE) == s.irqGen;
+			case kWaitDomImmediate:
+				return false;
+		}
+		return false;
+	}
+
+	// Lock-free check after a sleep timeout: returns true iff a wakeup relevant to `t` arrived since `s` was captured
+	// (so a completion observed right after THREAD_TIMED_OUT is a timeout/wake race rather than a missed interrupt).
+	bool eventRaced(const XeWaitTarget &t, const XeWaitSnap &s) const {
+		if (t.domain == kWaitDomImmediate) return true;
+		if (__atomic_load_n(&globalGen, __ATOMIC_ACQUIRE) != s.globalGen) return true;
+		switch (t.domain) {
+			case kWaitDomGlobal:
+				return __atomic_load_n(&nonSurfGen, __ATOMIC_ACQUIRE) != s.nonSurfGen;
+			case kWaitDomSlot:
+				return __atomic_load_n(&irqGen, __ATOMIC_ACQUIRE) != s.irqGen ||
+				       (t.hasSync && loadSyncGen(t.syncTag) != s.syncGen);
+			case kWaitDomSync:
+				return t.hasSync && loadSyncGen(t.syncTag) != s.syncGen;
+			case kWaitDomTlb:
+				return __atomic_load_n(&tlbGen, __ATOMIC_ACQUIRE) != s.tlbGen ||
+				       (t.hasSync && loadSyncGen(t.syncTag) != s.syncGen);
+			case kWaitDomSurf:
+				return __atomic_load_n(&surfGen, __ATOMIC_ACQUIRE) != s.surfGen ||
+				       __atomic_load_n(&irqGen, __ATOMIC_ACQUIRE) != s.irqGen;
+			case kWaitDomImmediate:
+				return true;
 		}
 		return false;
 	}
@@ -191,18 +240,27 @@ struct XeWaitHub {
 		return woken;
 	}
 
-	// Caller holds gWaitLock. Wakes only GPU-slot sleepers whose fence actually became ready, plus surface/global.
-	template <typename SlotReadyFn, typename WakeFn>
-	uint32_t wakeIrqLocked(SlotReadyFn slotReady, WakeFn wake) {
+	// Caller holds gWaitLock. Wakes GPU-slot sleepers whose fence became ready, plus surface/global sleepers.
+	// Pass 2 (posted-write rescue): if an engine class in `engineClassMask` raised MI_USER_INTERRUPT and ZERO
+	// kWaitDomSlot sleepers on that class had `slotReady == true` (e.g., MTL posted MI_STORE_DATA_IMM still
+	// draining behind the MSI, or INTR_IDENTITY_REG timeout `~0u`), wake started sleepers on that engine class
+	// so they observe the landed seqno immediately instead of stalling until the fallback timeout.
+	template <typename SlotReadyFn, typename SlotStartedFn, typename WakeFn>
+	uint32_t wakeIrqLocked(uint32_t engineClassMask, SlotReadyFn slotReady, SlotStartedFn slotStarted, WakeFn wake) {
 		__atomic_add_fetch(&irqGen, 1u, __ATOMIC_SEQ_CST);
 		__atomic_add_fetch(&nonSurfGen, 1u, __ATOMIC_SEQ_CST);
 		uint32_t woken = 0;
+		uint32_t wokenClasses = 0;
 		for (XeWaitNode *n = head; n;) {
 			XeWaitNode *next = n->next;
 			const XeWaitTarget &t = n->target;
 			bool match = false;
-			if (t.domain == kWaitDomSlot) match = slotReady(t.slot, t.gen, t.seqno);
-			else if (t.domain == kWaitDomSurf || t.domain == kWaitDomGlobal) match = true;
+			if (t.domain == kWaitDomSlot) {
+				match = slotReady(t.slot, t.gen, t.seqno);
+				if (match && t.hwClass < 32u) wokenClasses |= (1u << t.hwClass);
+			} else if (t.domain == kWaitDomSurf || t.domain == kWaitDomGlobal) {
+				match = true;
+			}
 			if (match) {
 				unlinkLocked(n);
 				n->woken = true;
@@ -211,7 +269,29 @@ struct XeWaitHub {
 			}
 			n = next;
 		}
+		const uint32_t unmatched = engineClassMask & ~wokenClasses;
+		if (unmatched && head) {
+			for (XeWaitNode *n = head; n;) {
+				XeWaitNode *next = n->next;
+				const XeWaitTarget &t = n->target;
+				const bool classMatch = engineClassMask == ~0u ||
+					(t.hwClass < 32u && (unmatched & (1u << t.hwClass)) != 0);
+				if (t.domain == kWaitDomSlot && classMatch && slotStarted(t.slot, t.gen, t.seqno)) {
+					unlinkLocked(n);
+					n->woken = true;
+					wake(n);
+					woken++;
+				}
+				n = next;
+			}
+		}
 		return woken;
+	}
+
+	// Backward-compatible 2-arg overload (no engine-class pass-2 rescue).
+	template <typename SlotReadyFn, typename WakeFn>
+	uint32_t wakeIrqLocked(SlotReadyFn slotReady, WakeFn wake) {
+		return wakeIrqLocked(0u, slotReady, [](uint32_t, uint32_t, uint32_t) { return false; }, wake);
 	}
 
 	// Caller holds gWaitLock. Wakes only sleepers attached to one of tags[0..nTags), plus global sleepers.

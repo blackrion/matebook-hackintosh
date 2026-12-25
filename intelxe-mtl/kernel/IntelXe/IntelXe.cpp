@@ -924,7 +924,9 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, direct_idle_us, CTLFLAG_RW, &gDirectIdleUs,
 static int irqWakeHandler SYSCTL_HANDLER_ARGS {
 	int v = gIrqWake, err = sysctl_handle_int(oidp, &v, 0, req);
 	if (err || !req->newptr) return err;
-	gIrqWake = v ? 1 : 0;
+	const int next = v ? 1 : 0;
+	const int prev = __atomic_exchange_n(&gIrqWake, next, __ATOMIC_ACQ_REL);
+	if (prev && !next && gIrqFilterOn) xeIrqWakeDisabled();
 	static bool told;
 	if (gIrqWake && !gIrqFilterOn && !told) {
 		told = true;
@@ -4549,20 +4551,21 @@ void IntelXe::irqHandle() {
 	if (!bar0 || !irqOn) return;
 	// Workloop entry, not primary MSI filter entry. Publish only for user IRQs while jobtime tracing is active.
 	const uint64_t entered = (gJobTime && !gXePlat->isDgfx) ? mach_absolute_time() : 0;
-	irqActive = 1;
+	__atomic_store_n(&irqActive, 1u, __ATOMIC_RELEASE);
 	wr(DG1_MSTR_TILE_INTR, 0);
 	const uint32_t tile = rd(DG1_MSTR_TILE_INTR);
 	if (!tile) {
 		wr(DG1_MSTR_TILE_INTR, 1u << 31);
-		irqActive = 0;
+		__atomic_store_n(&irqActive, 0u, __ATOMIC_RELEASE);
 		return;
 	}
 	wr(DG1_MSTR_TILE_INTR, tile);
 	bool gtEvent = false, g2h[2] = {};
+	uint32_t engClassMask = 0;
 	if (tile & 1) {
 		const uint32_t master = rd(GFX_MSTR_IRQ);
 		if (master == ~0u) {   // device inaccessible (PCIe DPC): leave it off, as Linux does
-			irqActive = 0;
+			__atomic_store_n(&irqActive, 0u, __ATOMIC_RELEASE);
 			return;
 		}
 		wr(GFX_MSTR_IRQ, master);
@@ -4576,6 +4579,7 @@ void IntelXe::irqHandle() {
 				for (int t = 0; t < 100 && !((ident = rd(INTR_IDENTITY_REG0 + 4 * bank)) & 1u << 31); t++) IODelay(1);
 				if (!(ident & 1u << 31)) {   // gt_engine_identity: "INTR_IDENTITY_REG not valid"; wake anyway
 					gStats.identTimeouts++;
+					engClassMask = ~0u;
 					gtEvent = true;
 					continue;
 				}
@@ -4591,6 +4595,7 @@ void IntelXe::irqHandle() {
 						xeObserveIrqV2(entered, cls, inst, vec);
 					}
 					if ((cls == 1 || cls == 2) && inst < 8 && (vec & 1)) gStats.mediaUserIrqs[cls - 1][inst]++;
+					engClassMask |= 1u << cls;
 					gtEvent = true;
 				}
 			}
@@ -4611,8 +4616,8 @@ void IntelXe::irqHandle() {
 	if (gtEvent || g2h[0] || g2h[1]) gStats.gtIrqs++;
 	if (g2h[0]) gucPollGt(0);
 	if (g2h[1] && mediaOn()) gucPollGt(MEDIA_GT_GSI_OFFSET);
-	xeIrqEvent(gtEvent);
-	irqActive = 0;
+	xeIrqEvent(gtEvent, engClassMask);
+	__atomic_store_n(&irqActive, 0u, __ATOMIC_RELEASE);
 }
 
 // PCIe Resizable BAR capability (ID 0x15): per BAR a capability dword (bit n set: 2^n MB supported, bits 31:4) and a

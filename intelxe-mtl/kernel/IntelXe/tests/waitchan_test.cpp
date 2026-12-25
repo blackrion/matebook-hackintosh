@@ -28,6 +28,7 @@ static int fails, checks;
 struct FakeGpu {
 	static constexpr uint32_t kSlots = 64;
 	std::atomic<uint32_t> seqno[kSlots] {};
+	std::atomic<uint32_t> startSeqno[kSlots] {};
 	std::atomic<uint32_t> gen[kSlots] {};
 	std::atomic<uint32_t> banGen[kSlots] {};
 	std::atomic<uint32_t> banSeq[kSlots] {};
@@ -43,6 +44,11 @@ struct FakeGpu {
 		if (banGen[slot].load(std::memory_order_acquire) == g &&
 		    (int32_t)(banSeq[slot].load(std::memory_order_acquire) - s) >= 0) return true;
 		return (int32_t)(seqno[slot].load(std::memory_order_acquire) - s) >= 0;
+	}
+	bool slotStarted(uint32_t slot, uint32_t g, uint32_t s) const {
+		if (wedged.load(std::memory_order_acquire) || slot >= kSlots) return true;
+		if (gen[slot].load(std::memory_order_acquire) != g) return true;
+		return (int32_t)(startSeqno[slot].load(std::memory_order_acquire) - s) >= 0;
 	}
 	bool tlbReady(uint32_t s) const {
 		return (int32_t)(tlbDone.load(std::memory_order_acquire) - s) >= 0;
@@ -201,6 +207,135 @@ static void deterministicTests() {
 		CHECK(hub.wakeAllLocked([&](XeWaitNode *) { woken++; }) == 5 && woken == 5 && hub.sleepers == 0,
 			"wakeAll wakes all 5 domains (%u)", woken);
 		for (auto &n : nodes) CHECK(!n.linked && n.woken, "every node unlinked & marked woken");
+	}
+
+	// 4b. kWaitDomImmediate: fence signaled between sig check and target scan must never sleep
+	{
+		XeWaitSnap s = hub.captureBase();
+		XeWaitTarget t = XeWaitTarget::immediate();
+		CHECK(!hub.shouldSleepLocked(t, s, slotReady, tlbReady), "kWaitDomImmediate never sleeps");
+		CHECK(hub.eventRaced(t, s), "kWaitDomImmediate always reports eventRaced=true");
+	}
+
+	// 4c. eventRaced() domain accuracy (prevents false missedBy[kWaitSync] on sync/tlb/surf/global races)
+	{
+		auto noop = [](XeWaitNode *) {};
+		const uintptr_t tagA = 0x710000u, tagB = 0x720000u;
+
+		// kWaitDomSync: matching wakeSyncLocked -> true; unrelated sync / surface / irq -> false
+		XeWaitSnap sSync = hub.captureBase();
+		sSync.syncGen = hub.loadSyncGen(tagA);
+		XeWaitTarget tSync = XeWaitTarget::sync(tagA);
+		CHECK(!hub.eventRaced(tSync, sSync), "sync initially not raced");
+		hub.wakeSurfaceLocked(noop);
+		hub.wakeSyncLocked(&tagB, 1, noop);
+		hub.wakeIrqLocked(slotReady, noop);
+		CHECK(!hub.eventRaced(tSync, sSync), "unrelated surf/sync/irq does not mark kWaitDomSync raced");
+		hub.wakeSyncLocked(&tagA, 1, noop);
+		CHECK(hub.eventRaced(tSync, sSync), "matching wakeSyncLocked marks kWaitDomSync raced");
+
+		// kWaitDomTlb: wakeTlbLocked -> true; surface -> false; matching syncTag -> true
+		XeWaitSnap sTlb = hub.captureBase();
+		sTlb.syncGen = hub.loadSyncGen(tagA);
+		XeWaitTarget tTlb = XeWaitTarget::tlb(800, tagA);
+		CHECK(!hub.eventRaced(tTlb, sTlb), "tlb initially not raced");
+		hub.wakeSurfaceLocked(noop);
+		CHECK(!hub.eventRaced(tTlb, sTlb), "surface does not mark kWaitDomTlb raced");
+		hub.wakeTlbLocked(tlbReady, noop);
+		CHECK(hub.eventRaced(tTlb, sTlb), "wakeTlbLocked marks kWaitDomTlb raced");
+
+		XeWaitSnap sTlb2 = hub.captureBase();
+		sTlb2.syncGen = hub.loadSyncGen(tagA);
+		hub.wakeSyncLocked(&tagA, 1, noop);
+		CHECK(hub.eventRaced(tTlb, sTlb2), "matching syncTag marks kWaitDomTlb raced");
+
+		// kWaitDomSlot: matching syncTag marks raced even without irqGen change
+		XeWaitSnap sSlot = hub.captureBase();
+		sSlot.syncGen = hub.loadSyncGen(tagA);
+		XeWaitTarget tSlot = XeWaitTarget::gpuSlot(15, 1, 50, tagA, 0);
+		hub.wakeSurfaceLocked(noop);
+		CHECK(!hub.eventRaced(tSlot, sSlot), "surface does not mark kWaitDomSlot raced");
+		hub.wakeSyncLocked(&tagA, 1, noop);
+		CHECK(hub.eventRaced(tSlot, sSlot), "matching syncTag marks kWaitDomSlot raced");
+
+		// kWaitDomSurf: wakeSurfaceLocked marks raced
+		XeWaitSnap sSurf = hub.captureBase();
+		XeWaitTarget tSurf = XeWaitTarget::surface();
+		CHECK(!hub.eventRaced(tSurf, sSurf), "surf initially not raced");
+		hub.wakeSurfaceLocked(noop);
+		CHECK(hub.eventRaced(tSurf, sSurf), "wakeSurfaceLocked marks kWaitDomSurf raced");
+
+		// kWaitDomGlobal: wakeSyncLocked marks raced; wakeSurfaceLocked does not
+		XeWaitSnap sGlob = hub.captureBase();
+		XeWaitTarget tGlob = XeWaitTarget::global();
+		hub.wakeSurfaceLocked(noop);
+		CHECK(!hub.eventRaced(tGlob, sGlob), "surface does not mark kWaitDomGlobal raced");
+		hub.wakeSyncLocked(&tagB, 1, noop);
+		CHECK(hub.eventRaced(tGlob, sGlob), "wakeSyncLocked marks kWaitDomGlobal raced");
+	}
+
+	// 4d. wakeIrqLocked(engineClassMask, ...) Pass 2 posted-write rescue & strict engine-class isolation
+	{
+		auto slotStarted = [&](uint32_t sl, uint32_t g, uint32_t s) { return gpu.slotStarted(sl, g, s); };
+		// Slot 21 (RCS=0): started seqno 10, done seqno 9 (posted MI_STORE_DATA_IMM still in flight behind MSI)
+		// Slot 22 (RCS=0): queued seqno 11 (NOT started: startSeqno=10 < 11)
+		// Slot 23 (BCS=3): started seqno 5, done seqno 4
+		gpu.startSeqno[21].store(10, std::memory_order_release);
+		gpu.seqno[21].store(9, std::memory_order_release);
+		gpu.startSeqno[22].store(10, std::memory_order_release);
+		gpu.seqno[22].store(9, std::memory_order_release);
+		gpu.startSeqno[23].store(5, std::memory_order_release);
+		gpu.seqno[23].store(4, std::memory_order_release);
+
+		XeWaitNode nRcsStarted, nRcsQueued, nBcsStarted;
+		nRcsStarted.target = XeWaitTarget::gpuSlot(21, 1, 10, 0, 0 /*RCS*/);
+		nRcsQueued.target  = XeWaitTarget::gpuSlot(22, 1, 11, 0, 0 /*RCS*/);
+		nBcsStarted.target = XeWaitTarget::gpuSlot(23, 1, 5,  0, 3 /*BCS*/);
+		hub.linkLocked(&nRcsStarted);
+		hub.linkLocked(&nRcsQueued);
+		hub.linkLocked(&nBcsStarted);
+
+		// RCS (cls=0) IRQ fires while slot 21's posted seqno store is still 1 us behind MSI:
+		// wakes ONLY nRcsStarted; nRcsQueued (not started) and nBcsStarted (different engine class) stay asleep!
+		uint32_t cnt = 0;
+		XeWaitNode *last = nullptr;
+		auto wake = [&](XeWaitNode *p) { cnt++; last = p; };
+		CHECK(hub.wakeIrqLocked(1u << 0, slotReady, slotStarted, wake) == 1 && cnt == 1 && last == &nRcsStarted,
+			"RCS pass-2 rescue wakes started RCS sleeper only");
+		CHECK(!nRcsStarted.linked && nRcsQueued.linked && nBcsStarted.linked && hub.sleepers == 2,
+			"unstarted RCS and started BCS sleepers stay asleep");
+
+		// Now if slot 24 (RCS=0) IS ready alongside started slot 21 (re-linked, not ready), Pass 1 satisfies RCS (bit 0)
+		// so Pass 2 must NOT spuriously wake slot 21!
+		gpu.startSeqno[24].store(7, std::memory_order_release);
+		gpu.seqno[24].store(7, std::memory_order_release);
+		XeWaitNode nRcsReady;
+		nRcsReady.target = XeWaitTarget::gpuSlot(24, 1, 7, 0, 0 /*RCS*/);
+		hub.linkLocked(&nRcsStarted);
+		hub.linkLocked(&nRcsReady);
+		cnt = 0; last = nullptr;
+		CHECK(hub.wakeIrqLocked(1u << 0, slotReady, slotStarted, wake) == 1 && cnt == 1 && last == &nRcsReady,
+			"Pass-1 ready RCS sleeper suppresses Pass-2 rescue for other RCS sleepers");
+		CHECK(nRcsStarted.linked && nRcsQueued.linked && nBcsStarted.linked && hub.sleepers == 3,
+			"other RCS and BCS sleepers stay asleep when Pass 1 matched class");
+
+		// identTimeouts (~0u): wakes all started sleepers across all classes (nRcsStarted + nBcsStarted),
+		// still leaves unstarted nRcsQueued asleep!
+		cnt = 0;
+		CHECK(hub.wakeIrqLocked(~0u, slotReady, slotStarted, wake) == 2 && cnt == 2,
+			"identTimeouts (~0u) wakes started sleepers across all classes");
+		CHECK(!nRcsStarted.linked && !nBcsStarted.linked && nRcsQueued.linked && hub.sleepers == 1,
+			"unstarted sleeper still stays asleep on identTimeouts");
+		hub.unlinkLocked(&nRcsQueued);
+	}
+
+	// 4e. xeWaitFallbackSliceNs: BMG keeps 2 ms (zero-regression); MTL uses 50 ms first slice, 100 ms subsequent
+	{
+		CHECK(xeWaitFallbackSliceNs(0, true) == 2000000ull, "BMG iter 0 slice stays 2 ms");
+		CHECK(xeWaitFallbackSliceNs(5, true) == 2000000ull, "BMG iter >0 slice stays 2 ms");
+		CHECK(xeWaitFallbackSliceNs(0, false) == 50000000ull, "MTL iter 0 slice is 50 ms");
+		CHECK(xeWaitFallbackSliceNs(1, false) == 100000000ull, "MTL iter 1 slice is 100 ms");
+		CHECK(xeWaitFallbackSliceNs(9, false) == 100000000ull, "MTL iter >1 slice is 100 ms");
 	}
 }
 
@@ -365,6 +500,73 @@ static void concurrentStressTest() {
 		}
 		for (auto &th : resetWaiters) th.join();
 		CHECK(wokeAllCount.load() == 3 && hub.sleepers == 0, "all 3 reset waiters woken and unlinked");
+	}
+
+	// 7. Concurrent delayed-seqno visibility test (simulates MTL posted MI_STORE_DATA_IMM landing AFTER MSI):
+	//    GPU raises RCS MI_USER_INTERRUPT while seqno is still old, then seqno lands 30 us later.
+	//    Pass-2 rescue must wake the started RCS waiter immediately without hitting the 500 ms fallback timeout.
+	{
+		auto slotStarted = [&](uint32_t sl, uint32_t g, uint32_t s) { return gpu.slotStarted(sl, g, s); };
+		constexpr uint32_t kSlot = 29;
+		constexpr uint32_t kRounds = 40;
+		gpu.seqno[kSlot].store(0, std::memory_order_release);
+		gpu.startSeqno[kSlot].store(0, std::memory_order_release);
+
+		std::atomic<uint32_t> timeouts {0};
+		std::atomic<uint32_t> rescuedWakes {0};
+		std::atomic<uint32_t> waiterRound {0};
+		std::thread delayedProd([&] {
+			for (uint32_t r = 1; r <= kRounds; r++) {
+				// Wait deterministically until waiter is parked on round r
+				for (;;) {
+					{
+						std::lock_guard<std::mutex> lk(waitLock);
+						if (waiterRound.load(std::memory_order_acquire) == r && hub.sleepers == 1) break;
+					}
+					std::this_thread::yield();
+				}
+				gpu.startSeqno[kSlot].store(r, std::memory_order_release);
+				// MSI arrives BEFORE posted MI_STORE_DATA_IMM lands in DRAM
+				uint32_t w = 0;
+				{
+					std::lock_guard<std::mutex> lk(waitLock);
+					w = hub.wakeIrqLocked(1u << 0 /*RCS*/, slotReady, slotStarted, wakeCv);
+				}
+				rescuedWakes.fetch_add(w, std::memory_order_relaxed);
+				// Posted seqno store lands 30 us later — no second MSI is emitted!
+				std::this_thread::sleep_for(std::chrono::microseconds(30));
+				gpu.seqno[kSlot].store(r, std::memory_order_release);
+			}
+		});
+
+		for (uint32_t r = 1; r <= kRounds; r++) {
+			waiterRound.store(r, std::memory_order_release);
+			for (;;) {
+				XeWaitSnap snap = hub.captureBase();
+				if (gpu.slotReady(kSlot, 1, r)) break;
+				XeWaitTarget t = XeWaitTarget::gpuSlot(kSlot, 1, r, 0, 0 /*RCS*/);
+				std::unique_lock<std::mutex> lk(waitLock);
+				if (hub.shouldSleepLocked(t, snap, slotReady, tlbReady)) {
+					NodeCv ncv;
+					ncv.node.target = t;
+					hub.linkLocked(&ncv.node);
+					const bool ok = ncv.cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return ncv.node.woken; });
+					hub.unlinkLocked(&ncv.node);
+					if (!ok) {
+						timeouts.fetch_add(1, std::memory_order_relaxed);
+						break;
+					}
+					// Waiter woke on Pass-2 rescue; wait briefly (simulating c->lock reacquire) for delayed store to land
+					lk.unlock();
+					for (int spin = 0; spin < 200 && !gpu.slotReady(kSlot, 1, r); spin++)
+						std::this_thread::sleep_for(std::chrono::microseconds(10));
+				}
+			}
+		}
+		delayedProd.join();
+		CHECK(timeouts.load() == 0 && rescuedWakes.load() == kRounds && hub.sleepers == 0,
+			"delayed MI_STORE_DATA_IMM rescued by Pass-2 engine-class wake: timeouts=%u rescued=%u/%u",
+			timeouts.load(), rescuedWakes.load(), kRounds);
 	}
 }
 

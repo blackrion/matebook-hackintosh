@@ -147,6 +147,7 @@ static constexpr uint32_t kMaxGucIds = 4096, kGucIdFirst = 16, kAsidFirst = 2, k
 static uint64_t gGucIdBits[2][kMaxGucIds / 64], gSlotBits[kSlots / 64], gAsidBits[kAsidEnd / 64];
 static uint32_t gAsidNext = kAsidFirst;
 static volatile uint32_t gSlotGen[kSlots];
+static uint8_t gSlotHwClass[kSlots];   // INTR_IDENTITY HW class per slot (RCS=0, VCS=1, VECS=2, BCS=3, CCS=5)
 // Last real user batch, packed (slot generation, seqno). Empty execs and
 // kernel copies cannot establish the start of a demoted writer transaction.
 // The ban floor (queueBan): a banned queue's slot seqno is set to the last seqno it handed out, but the ring may still
@@ -343,6 +344,7 @@ void xeDiagH2g(uint32_t gt, const uint32_t *a, uint32_t len) {
 // Opt-in primary-IRQ filter mode (xeIrqWakeActive) keeps sleeping on &gWakeGen so xeIrqFilter stays lock-free.
 struct XeSyncobj;
 static bool waitSlotReady(uint32_t slot, uint32_t gen, uint32_t seqno);
+static bool waitSlotStarted(uint32_t slot, uint32_t gen, uint32_t seqno);
 static bool waitTlbReady(uint32_t seq);
 // dispatchlat (xe_waitlat.h): debug.intelxe.irq_wake, sync_spin_us; counters in debug.intelxe.waitlat_stats
 int gIrqWake = 0, gSyncSpinUs = 0;
@@ -352,17 +354,30 @@ static inline void wakeLegacyIfFilter() {
 	if (xeIrqWakeActive(gIrqWake, gIrqFilterOn))
 		IOLockWakeup(gWaitLock, const_cast<uint32_t *>(&gWakeGen), false);
 }
-static inline void publishWake(uint64_t *at, uint32_t *gen, bool irqOnly = false) {
+void xeIrqWakeDisabled() {
+	if (!gWaitLock) return;
+	IOLockLock(gWaitLock);
+	__atomic_add_fetch(&gWakeGen, 1, __ATOMIC_SEQ_CST);
+	IOLockWakeup(gWaitLock, const_cast<uint32_t *>(&gWakeGen), false);
+	IOLockUnlock(gWaitLock);
+}
+static inline void publishWake(uint64_t *at, uint32_t *gen, bool irqOnly = false, uint32_t engClassMask = 0u) {
 	IOLockLock(gWaitLock);
 	const auto next = __atomic_add_fetch(&gWakeGen, 1, __ATOMIC_SEQ_CST);
 	if (at) { *gen=next; *at=nowNs(); }
-	if (irqOnly) gWaitHub.wakeIrqLocked(waitSlotReady, wakeNode);
-	else gWaitHub.wakeAllLocked(wakeNode);
+	if (irqOnly) {
+		if (gXePlat && !gXePlat->isDgfx)
+			gWaitHub.wakeIrqLocked(engClassMask, waitSlotReady, waitSlotStarted, wakeNode);
+		else
+			gWaitHub.wakeIrqLocked(waitSlotReady, wakeNode);
+	} else gWaitHub.wakeAllLocked(wakeNode);
 	wakeLegacyIfFilter();
 	IOLockUnlock(gWaitLock);
 }
 static void wakeAll() { publishWake(nullptr,nullptr,false); }
-static void wakeIrq(uint64_t *at = nullptr, uint32_t *gen = nullptr) { publishWake(at, gen, true); }
+static void wakeIrq(uint32_t engClassMask = 0u, uint64_t *at = nullptr, uint32_t *gen = nullptr) {
+	publishWake(at, gen, true, engClassMask);
+}
 static void wakeSyncTags(const uintptr_t *tags, uint32_t n) {
 	if (!n) return;
 	IOLockLock(gWaitLock);
@@ -880,6 +895,11 @@ static bool waitSlotReady(uint32_t slot, uint32_t gen, uint32_t seqno) {
 	if (gSlotGen[slot] != gen) return true;
 	if (gSlotBanGen[slot] == gen && (int32_t)(gSlotBanSeq[slot] - seqno) >= 0) return true;
 	return (int32_t)(seqnoOf(slot) - seqno) >= 0;
+}
+static bool waitSlotStarted(uint32_t slot, uint32_t gen, uint32_t seqno) {
+	if (!gSeqnoMem || gWedged || slot >= kSlots) return true;
+	if (gSlotGen[slot] != gen) return true;
+	return (int32_t)(slotWord(slot, 1) - seqno) >= 0;
 }
 static bool fenceSignaled(const XeFence &f);
 static bool fenceSampled(const XeFence &f, XeSyncSample *sample) {
@@ -1483,6 +1503,7 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 			: kind == kWaitTlb ? XeWaitTarget::tlb()
 			: XeWaitTarget::global();
 		if (syncGenPtr) snap.syncGen = *syncGenPtr;
+		const uint64_t sliceNs = xeWaitFallbackSliceNs(i, gXePlat->isDgfx);
 		if (trace) {
 			if (i && trace->sleep) {
 				trace->ns=now;
@@ -1490,14 +1511,14 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 				xev2::completions.push(*trace);
 			}
 			trace->flags=0; trace->resume=0; trace->wakeBefore=gen;
-			if (uint64_t(timeoutAbs)-now<=2000000ull) trace->flags|=xev2::Deadline;
+			if (uint64_t(timeoutAbs)-now<=sliceNs) trace->flags|=xev2::Deadline;
 		}
 		uint64_t sleepAt = 0;
 		polled = false;
+		const bool legacyFilter = xeIrqWakeActive(gIrqWake, gIrqFilterOn);
 		const auto owner = c ? clientDrop(c) : XeBatch::Owner{};
 		int r = THREAD_AWAKENED;
 		auto doSleep = [&](uint64_t abs) {
-			const bool legacyFilter = xeIrqWakeActive(gIrqWake, gIrqFilterOn);
 			IOLockLock(gWaitLock);
 			if (legacyFilter) {
 				if (gWakeGen == gen) {
@@ -1517,7 +1538,7 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 			IOLockUnlock(gWaitLock);
 		};
 		if (gDev->irqOn) {
-			uint64_t until = now + 2000000ull, abs;
+			uint64_t until = now + sliceNs, abs;
 			if ((uint64_t)timeoutAbs < until) until = (uint64_t)timeoutAbs;
 			nanoseconds_to_absolutetime(until, &abs);
 			doSleep(abs);
@@ -1549,10 +1570,11 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 			polled = true;
 			// on its way: a wakeup that came as the deadline fired (the sleep then reports a timeout), or an interrupt
 			// pending in the hardware or being handled
+			const bool racedWake = legacyFilter
+				? (__atomic_load_n(&gWakeGen, __ATOMIC_ACQUIRE) != gen)
+				: gWaitHub.eventRaced(target, snap);
 			const bool inflight = gDev->irqOn &&
-				(__atomic_load_n(&gWaitHub.irqGen, __ATOMIC_ACQUIRE) != snap.irqGen ||
-				 __atomic_load_n(&gWaitHub.globalGen, __ATOMIC_ACQUIRE) != snap.globalGen ||
-				 gDev->irqActive || gDev->irqPending());
+				(racedWake || __atomic_load_n(&gDev->irqActive, __ATOMIC_ACQUIRE) || gDev->irqPending());
 			const uint32_t g2h = gStats.g2h[0] + gStats.g2h[1];
 			gDev->gucPoll();
 			tlbStallCheck(gXePlat->isDgfx ? 0 : uint64_t(timeoutAbs));   // rb8d: an invalidation the GuC never answered
@@ -1570,6 +1592,7 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 					}
 					return 0;
 				}
+				polled = false;
 			}
 		}
 	}
@@ -4190,7 +4213,10 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	IOLockLock(gResLock);
 	q->slot = idAlloc(gSlotBits, 0, kSlots, nullptr);
 	q->gucId = idAlloc(gGucIdBits[g], kGucIdFirst, kMaxGucIds, nullptr);
-	if (q->slot != ~0u) q->gen = ++gSlotGen[q->slot];
+	if (q->slot != ~0u) {
+		__atomic_store_n(&gSlotHwClass[q->slot], (uint8_t)(eng->gucClass == 4 ? 5u : eng->gucClass), __ATOMIC_RELEASE);
+		q->gen = ++gSlotGen[q->slot];
+	}
 	IOLockUnlock(gResLock);
 	if (q->slot == ~0u || q->gucId == ~0u || ringSize + eng->lrcSize > lrcLayout().stride() || !lrcAlloc(q, ringSize + eng->lrcSize)) {
 		IOLockLock(gResLock);
@@ -6415,16 +6441,16 @@ void xeShutdown() {
 
 // Called by the interrupt handler after GT interrupts: runs the worker if jobs wait, frees wait for a TLB completion or
 // (rb8e) bind user fences wait for a clear.
-void xeIrqEvent(bool gtEvent) {
+void xeIrqEvent(bool gtEvent, uint32_t engClassMask) {
 	if (!gtEvent) return;
 	if (gJobTime && gJtEngBase && !xeIrqWakeActive(gIrqWake, gIrqFilterOn)) gJtIrqTs = jtNow(gJtEngBase);   // irq_wake: the filter stamped it
 	if (xev2::enabled()) {
 		xev2::Completion r = {};
 		uint32_t gen;
-		wakeIrq(&r.publish,&gen);
+		wakeIrq(engClassMask, &r.publish, &gen);
 		r.event=xev2::WakePublish; r.ns=nowNs(); r.wakeAfter=gen; r.flags=xev2::Unknown;
 		xev2::completions.push(r);
-	} else wakeIrq();
+	} else wakeIrq(engClassMask);
 	if (gSchedHead || gNDef || gUfaN) schedKick();
 }
 
@@ -12759,27 +12785,37 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 							waitTarget = XeWaitTarget::sync(tag);
 						} else {
 							const uint32_t span = so->history.span(so->f, so->n, pt[i], found);
+							bool foundPending = false;
 							for (uint32_t k = 0; k < span; k++) {
 								const XeFence &uf = so->f[k];
 								if (!fenceSignaled(uf)) {
-									if (uf.slot < kSlots) waitTarget = XeWaitTarget::gpuSlot(uf.slot, uf.gen, uf.seqno, tag);
-									else if (uf.slot == kXeTlbSlot) waitTarget = XeWaitTarget::tlb(uf.seqno, tag);
+									foundPending = true;
+									if (uf.slot < kSlots) {
+										const uint8_t hwCls = __atomic_load_n(&gSlotHwClass[uf.slot], __ATOMIC_ACQUIRE);
+										waitTarget = XeWaitTarget::gpuSlot(uf.slot, uf.gen, uf.seqno, tag, hwCls);
+									} else if (uf.slot == kXeTlbSlot) waitTarget = XeWaitTarget::tlb(uf.seqno, tag);
 									break;
 								}
 							}
+							if (!foundPending) waitTarget = XeWaitTarget::immediate();
 						}
 					} else if (!so->n) {
 						waitTarget = XeWaitTarget::sync(tag);
 					} else {
 						const uint32_t span = syncBinSpan(so);
+						bool foundPending = false;
 						for (uint32_t k = 0; k < span; k++) {
 							const XeFence &uf = so->f[k];
 							if (!fenceSignaled(uf)) {
-								if (uf.slot < kSlots) waitTarget = XeWaitTarget::gpuSlot(uf.slot, uf.gen, uf.seqno, tag);
-								else if (uf.slot == kXeTlbSlot) waitTarget = XeWaitTarget::tlb(uf.seqno, tag);
+								foundPending = true;
+								if (uf.slot < kSlots) {
+									const uint8_t hwCls = __atomic_load_n(&gSlotHwClass[uf.slot], __ATOMIC_ACQUIRE);
+									waitTarget = XeWaitTarget::gpuSlot(uf.slot, uf.gen, uf.seqno, tag, hwCls);
+								} else if (uf.slot == kXeTlbSlot) waitTarget = XeWaitTarget::tlb(uf.seqno, tag);
 								break;
 							}
 						}
+						if (!foundPending) waitTarget = XeWaitTarget::immediate();
 					}
 				}
 				if (sampleFence) {

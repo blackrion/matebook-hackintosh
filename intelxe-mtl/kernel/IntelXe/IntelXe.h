@@ -442,8 +442,9 @@ extern int gBarRevoke, gBarRevokeMaxMb, gBarRevokeHotMs;
 int xePurgeStats(char *out, size_t len);      // rb7r debug.intelxe.purge_stats
 int xeSyncStats(char *out, size_t len);
 int xeFdStats(char *out, size_t len);         // rb7t debug.intelxe.fd_stats (object fds, xe_fd.cpp)
-void xeIrqEvent(bool gtEvent);
+void xeIrqEvent(bool gtEvent, uint32_t engClassMask = ~0u);
 void xeIrqFilter();                            // dispatchlat: the MSI filter routine (primary interrupt context)
+void xeIrqWakeDisabled();                      // wakes any legacy &gWakeGen sleepers when irq_wake transitions 1 -> 0
 int xeWaitLatString(char *b, size_t len);     // dispatchlat: debug.intelxe.waitlat_stats
 extern int gIrqWake, gSyncSpinUs;             // dispatchlat: debug.intelxe.irq_wake, sync_spin_us (xe_waitlat.h)
 extern bool gIrqFilterOn;                     // dispatchlat: the filter interrupt source is installed (opt-in, irqInit)
