@@ -73,12 +73,7 @@ To build everything yourself, see [Building from source](#building-from-source).
 - **Video:** VideoToolbox decoders for H.264, HEVC, AV1 and VP9, and encoders for H.264, HEVC and AV1, all on the GPU,
   for QuickTime, OBS, HandBrake and ffmpeg's `videotoolbox` encoders.
 - **GPU recovery:** a hung job resets only its engine; the desktop keeps running.
-- **Hybrid Intel CPUs (12th-14th gen; Core Ultra 200S desktop, measured by a contributor; Core Ultra 200V, tested by a contributor):** the optional `HybridPM.kext` (a Lilu plugin, [`kernel/HybridPM/`](kernel/HybridPM/README.md))
-  lets macOS run their P-cores at full clock; the driver's CPU work per command buffer, and so the GPU, gets faster.
-- **IntelXe Manager:** a setup assistant, install and undo, the EFI changes, Safari on the GPU, Zink (with the list of
-  applications for the every-OpenGL-application switch), HiDPI, GPU tests, a Monitor page (clock, temperature, power,
-  frames and how full the CPU-visible 1 GB window is) with a menu bar item, and diagnostics reports. It installs a
-  release it downloads only when the release's signature checks out.
+- **Hybrid Intel CPUs (Meteor Lake):** upstream's optional `HybridPM.kext` was pruned from this fork; on MateBook 14 2024 (`FLMH-XX-PCB`), hybrid CPU power and scheduling are managed by `matebook14-native/` (`FLMHPlatform`).
 
 ### Known issues
 
@@ -107,8 +102,7 @@ To build everything yourself, see [Building from source](#building-from-source).
 
 ## Compared with Windows
 
-The same card in the same machine, Intel's Windows driver against this driver
-([full tables](docs/devices/b580.md)):
+The same card in the same machine, Intel's Windows driver against the upstream Arc B580 baseline (see [docs/PLATFORMS.md](docs/PLATFORMS.md) for current MTL and BMG status):
 
 | | Windows | macOS (this driver) |
 |---|---|---|
@@ -162,7 +156,6 @@ The goal is Intel GPUs on macOS in general. This tree maintains two verified tra
 |---|---|
 | `kernel/IntelXe/` | GPU kext and `build.py` (builds both kexts); `uapi/` |
 | `kernel/IntelXeFB/` | display kext |
-| `kernel/HybridPM/` | optional CPU power-management fix for hybrid Intel CPUs (Lilu plugin) and `hpmstat` |
 | `nullmoth/` | Metal plugin, translator, NMXAccel, NMXAGDC; `build/build-intelxe.sh` |
 | `mesa/` | Mesa changes: `intelxe.diff` on upstream `f01e9b07a91` (`apply.sh`, `configure.sh`), and the same changes as a patch series |
 | `user/` | `xemac` (user side of the uAPI), tests and tools |
@@ -171,7 +164,7 @@ The goal is Intel GPUs on macOS in general. This tree maintains two verified tra
 | `vulkan/` | the optional native Vulkan provider for Wine/DXVK/vkd3d-proton and `intelxe-vk` (experimental) |
 | `tools/` | Meteor Lake CLI (`mtl/`), Vulkan CTS (`cts/`), quality (`quality/`), Vulkan env (`vulkan/`), workaround audit (`waaudit/`), translator compare (`xlate-compare/`), code nav (`clangd/`, `cflow/`) |
 | `firmware/` | `fetch.sh` for the GuC/HuC firmware |
-| `docs/` | Meteor Lake guide (`platforms/mtl/`), measurements (`devices/b580.md`), platform table, roadmap, licensing, design notes |
+| `docs/` | Meteor Lake guide (`platforms/mtl/`), platform table, quick start, probe mode, roadmap, licensing, design notes |
 
 Order: `firmware/fetch.sh` → `kernel/IntelXe/build.py` (MacKernelSDK) → Mesa (`mesa/README.md`) →
 `nullmoth/build/build-intelxe.sh` with `ANV_DYLIB` set → the codecs (`videotoolbox/README.md`). Each script states what

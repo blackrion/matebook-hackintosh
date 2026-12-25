@@ -6,7 +6,6 @@ exact flags the kext or library was compiled with.
 
 ```sh
 tools/clangd/gen.py --clear kernel    # kernel/IntelXe/build.py: IntelXe + IntelXeFB (14 TUs)
-tools/clangd/gen.py zink-gl           # zink-gl/cgl/build.sh: libcglzink, IntelXeGL, tests
 tools/clangd/gen.py -- <cmd...>       # any other build script; recorded commands merge in by file
 ```
 
@@ -19,7 +18,6 @@ Requirements:
 
 - kernel: MacKernelSDK in `external/MacKernelSDK`, firmware in `firmware/` (the build
   generates `build/obj/*.inc` that the compile commands include via `-I build/obj`).
-- zink-gl: Xcode SDK only; output goes to `build/clangd-capture/zink`.
 
 Verify an entry with:
 
@@ -32,5 +30,4 @@ clangd --check=kernel/IntelXe/xe_core.cpp
 the log shows `Loaded compilation database from ...` and a preamble built in ~0.1 s
 when the flags are right. Real compile errors appear as `...: error:` lines.
 
-Note: `build/clangd-capture/` keeps the zink-gl objects of the capture build; the
-normal builds write to `build/` and are unaffected.
+Note: normal builds write to `build/` (or an isolated `OUT` / `FASTBUILD_OUT` directory) and are unaffected.

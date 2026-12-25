@@ -12,7 +12,7 @@ python3 -B -m unittest matebook14-native/tests/test_battery_patch.py
 ```
 
 - 请通过环境变量 `BATTERY_SDK`（或放置于工作区 `.devtools/prebuilt/battery`）提供输入目录，包含 vsmc/VirtualSMC-1.3.8 或 vsmc.tar.gz，以及 lilu/Lilu.kext（带 Headers 的 DEBUG SDK）。可用 LILU 覆盖 SDK 路径。
-- --src-dir 接受未修改的归档解包目录或 lock.json 指定的 tar.gz。目录校验包含隐藏文件，不接受额外的 .git 或构建产物。单测通过 BATTERY_SDK 选择输入。
+- --src-dir 接受未修改的归档解包目录或 [dependencies.lock.json](../dependencies.lock.json) 指定的 tar.gz。目录校验包含隐藏文件，不接受额外的 .git 或构建产物。单测通过 BATTERY_SDK 选择输入。
 - MKSDK 默认为工作区 intelxe-mtl/external/MacKernelSDK。必须用 `--kexts-dir` 或环境变量 `BATTERY_KEXTS` 指向同时包含 Lilu.kext 1.7.2 与 VirtualSMC.kext 1.3.8 的只读导出参考目录，命令行参数优先。不会写回参考目录。
 - --out 默认为 /tmp/vsmc-battery-out，须为 /tmp 的私有直接子目录。两次独立构建和验证成功后替换其中同名的 SMCBatteryManager.kext。签名为 ad hoc。复现范围限同一工具链与 SDK。
 

@@ -44,6 +44,7 @@ EXTENSIONS = {
     "experiment": (TOOLS / "perf-suite/experiment.py", "Run paired A/B probes or replay regression history"),
     "trace": (TOOLS / "perf-suite/frame_timeline.py", "Record or replay a 120 Hz frame timeline"),
     "refs": (TOOLS / "references.py", "Find platform sources, tests, SDK headers and matching KDK"),
+    "edid": (NATIVE_REPO / "board/flmh-2024/display/edid_color_audit.py", "Audit built-in display EDID, DisplayID, HDR & ICC color contract"),
 }
 
 

@@ -7,7 +7,7 @@ Writes, next to this script:
   groups.tsv             order<TAB>group<TAB>cases<TAB>mustpass file  (edit the order or delete lines to run fewer groups)
   MANIFEST               CTS tree commit/tag, sha256 of the deqp-vk this list belongs to, totals
 
-Group names start with 'g' (tools/parity/cts_import.py reads <results>/[gp]*) and contain no '.'.
+Group names start with 'g' and contain no '.'.
 
   python3 prepare.py --cts <dir with src/ (VK-GL-CTS checkout) and pkg/deqp-vk>
 """

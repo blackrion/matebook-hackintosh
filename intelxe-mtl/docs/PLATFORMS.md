@@ -1,16 +1,12 @@
-# Platformlar / Platforms
+# Platforms
 
-Üretildi / generated: upstream B580 baseline via `tools/parity/platforms.py` (`tools/parity/build.sh`) from `data/platforms.json`, `data/caps.json`, `data/video.json`. **Meteor Lake (`8086:7D55`) cells below are maintained manually for the active MateBook 14 bring-up track** ([`docs/platforms/mtl/README.md`](platforms/mtl/README.md)); `parity/svg/platforms.svg` remains the upstream B580-only snapshot.
+Maintained manually for this repository's two tracks: the active **Meteor Lake (`8086:7D55`)** bring-up track ([`docs/platforms/mtl/README.md`](platforms/mtl/README.md)) and the upstream **Arc B580 (BMG-G21)** discrete GPU baseline.
 
-**TR:** Her hücrede iki bilgi var: Intel'in kendi yığınının o platformda sunduğu (yalnızca kaynaktan, satırıyla) ve bizim durumumuz: 🟩 çalışıyor, adı geçen cihazda doğrulandı (tarih ve kanıt) · 🟨 aynı kod yolu, bu platformda test edilmedi · ⬜ henüz yok · — Intel de sunmuyor. Tahmin yok.
+Two facts per cell: what Intel's own stack offers on the platform (from upstream sources) and our status: 🟩 works, verified on the device named · 🟨 same code path, untested on this platform · ⬜ not yet · — not offered by Intel either. No estimates.
 
-**EN:** Two facts per cell: what Intel's own stack offers on the platform (from sources only, with the line) and our status: 🟩 works, verified on the device named (date and evidence) · 🟨 same code path, untested on this platform · ⬜ not yet · — not offered by Intel either. No estimates.
+Reference source trees: linux: torvalds/linux `abf8c33470f7` (7.3.0, 2026-10-30): `drivers/gpu/drm/xe`, `drivers/gpu/drm/i915/display`; mesa: Mesa `f01e9b07a91f` (2026-10-27; upstream base of our Mesa series); neo: intel/compute-runtime `248eb54` (2026-10-30); media-driver: `f55f1c8ea764` (2026-10-29).
 
-Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026-10-30): drivers/gpu/drm/xe, drivers/gpu/drm/i915/display; mesa: Mesa f01e9b07a91f (2026-10-27; the upstream base of our Mesa series); neo: intel/compute-runtime 248eb54 (2026-10-30); ours: this repository; device page docs/devices/b580.md; media-driver: f55f1c8ea764 2026-10-29 (default (ENABLE_KERNELS, ENABLE_NONFREE_KERNELS on): SET_STATUS_BY_FULL_OPEN_SOURCE(a, b) = a).
-
-![Intel GPU platforms](parity/svg/platforms.svg)
-
-## Platformlar / platforms
+## Platforms
 
 - **Xe2 dGPU: Battlemage Arc B580** — BMG-G21 8086:E20B; graphics 20.01, media 13.01, display 14.01. The development and measurement device. media-driver device IDs (media_softlet/linux/xe2_hpm/ddi/media_sysinfo_bmg.cpp): 0xe202, 0xe20b, 0xe20c, 0xe20d, 0xe210, 0xe211, 0xe212, 0xe216, 0xe220, 0xe221, 0xe222, 0xe223.
 - **Xe2 dGPU: Battlemage B570, Pro B50/B60/B70 and the other BMG IDs** — the other IDs of Linux INTEL_BMG_IDS (kernel/IntelXe/xe_probe_ids.inc kIdsBMG: E202-E223): B570 = 8086:E20C, Pro B60 = 8086:E211, Pro B50 = 8086:E212 (BMG-G21), Pro B70 = 8086:E223 (BMG-G31; Intel product pages). IntelXe.kext attaches to 8086:E20B, since 0.1.4 to 8086:E20C (reported working by a user, issue #1), and since 2026-11-13 to 8086:E211 and E212 (kernel/IntelXe/build.py IOPCIMatch; these two untested on hardware); to BMG-G31 only with the tester boot-arg -intelxe_allow_g31. media-driver device IDs (media_softlet/linux/xe2_hpm/ddi/media_sysinfo_bmg.cpp): 0xe202, 0xe20b, 0xe20c, 0xe20d, 0xe210, 0xe211, 0xe212, 0xe216, 0xe220, 0xe221, 0xe222, 0xe223.
@@ -18,13 +14,13 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 - **Xe3 iGPU: Panther Lake (and Wildcat Lake)** — graphics 30.0x (Xe3_LPG), media 30.0x (Xe3_LPM), display 30.00 / 30.02. media-driver device IDs (media_softlet/linux/xe3_lpm/ddi/media_sysinfo_ptl.cpp): 0xb080, 0xb081, 0xb082, 0xb083, 0xb084, 0xb086, 0xb08f, 0xb090, 0xb091, 0xb092, 0xb0a0, 0xb0a1, 0xb0a2, 0xb0b0, 0xb0ff, 0xfd80, 0xfd81.
 - **Xe-LPG / LPG+ iGPU: Meteor Lake, Arrow Lake** — graphics 12.70-12.74, media 13.00 (Xe_LPM+), display 14.00. In this fork, `IntelXe.kext` and `IntelXeFB.kext` bring up **Core Ultra 5 125H (`8086:7D55`)** UMA + 120 Hz internal eDP OLED with opt-in boot-args `-intelxe_allow_mtl` and `-intelxefb_allow_mtl` ([`docs/platforms/mtl/README.md`](platforms/mtl/README.md)). Upstream media-driver device IDs (media_softlet/linux/Xe_M_plus/ddi/media_sysinfo_mtl.cpp): 0x7d40, 0x7d41, 0x7d45, 0x7d51, 0x7d60, 0x7d67, 0x7dd1.
 - **Xe-HPG dGPU: Arc Alchemist (DG2)** — graphics 12.55, media 12.55 (Xe_HPM), display 13. media-driver device IDs (media_driver/linux/Xe_M/ddi/media_sysinfo_xe.cpp): 0x4f80, 0x4f81, 0x4f82, 0x4f83, 0x4f84, 0x4f85, 0x4f86, 0x4f87, 0x4f88, 0x5690, 0x5691, 0x5692, 0x5693, 0x5694, 0x5695, 0x5696, 0x5697, 0x56a0, 0x56a1, 0x56a2, 0x56a3, 0x56a4, 0x56a5, 0x56a6, 0x56af, 0x56b0, 0x56b1, 0x56b2, 0x56b3, 0x56ba, 0x56bb, 0x56bc, 0x56bd, 0x56be, 0x56bf, 0x56c0, 0x56c1, 0x56c2.
-- **Gen12 Xe-LP: Tiger/Rocket/Alder/Raptor Lake, DG1** — graphics 12.00 (DG1 12.10), media 12.00 (Xe_M), display 12 (TGL, RKL, DG1, ADL-S, RPL-S) or 13 (ADL-P, RPL-P/U). Video caps shown for Alder/Raptor Lake-S; TGL, RKL, ADL-P/N and DG1 differ only in VP8 (data/caps.json). media-driver device IDs (media_driver/linux/gen12/ddi/media_sysinfo_g12.cpp): 0x4680, 0x4681, 0x4682, 0x4683, 0x4688, 0x468a, 0x468b, 0x4690, 0x4691, 0x4692, 0x4693, 0xa780, 0xa781, 0xa782, 0xa783, 0xa788, 0xa789, 0xa78a, 0xa78b.
+- **Gen12 Xe-LP: Tiger/Rocket/Alder/Raptor Lake, DG1** — graphics 12.00 (DG1 12.10), media 12.00 (Xe_M), display 12 (TGL, RKL, DG1, ADL-S, RPL-S) or 13 (ADL-P, RPL-P/U). Video caps shown for Alder/Raptor Lake-S; TGL, RKL, ADL-P/N and DG1 differ only in VP8. media-driver device IDs (media_driver/linux/gen12/ddi/media_sysinfo_g12.cpp): 0x4680, 0x4681, 0x4682, 0x4683, 0x4688, 0x468a, 0x468b, 0x4690, 0x4691, 0x4692, 0x4693, 0xa780, 0xa781, 0xa782, 0xa783, 0xa788, 0xa789, 0xa78a, 0xa78b.
 
-## Çekirdek sürücüsü (GPU açılışı: GuC, motorlar, bellek) / Kernel driver (GPU bring-up: GuC, engines, memory)
+## Kernel driver (GPU bring-up: GuC, engines, memory)
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | IntelXe.kext: GuC 70.72.1 + SLPC, HuC 8.2.10, RCS/BCS/CCS x2/VCS x2 through GuC submission, VRAM, xe uAPI; 2026-10-28, docs/devices/b580.md#what-works-on-the-b580 | xe (default driver) | linux xe_pci.c:414 bmg_desc (no require_force_probe), :536 INTEL_BMG_IDS |
+| Arc B580 | 🟩 works | IntelXe.kext: GuC 70.72.1 + SLPC, HuC 8.2.10, RCS/BCS/CCS x2/VCS x2 through GuC submission, VRAM, xe uAPI; 2026-10-28, upstream B580 baseline | xe (default driver) | linux xe_pci.c:414 bmg_desc (no require_force_probe), :536 INTEL_BMG_IDS |
 | B570, other BMG | ⬜ not yet | B570 (8086:E20C): matched since 0.1.4 (kernel/IntelXe/build.py IOPCIMatch, PR #2), reported working by a user (issue #1: Metal 3 on 0.1.6/0.1.7, Ryzen 5 5600 + B550), not run by the project; Pro B60 (E211) and Pro B50 (E212): matched since 2026-11-13, not run on hardware; other BMG-G21 IDs: in the supported descriptor (kernel/IntelXe/xe_platform.cpp), not matched; BMG-G31 (E220-E223, Pro B70 = E223): matched, refused at start unless the tester boot-arg -intelxe_allow_g31 is set | xe (default driver) | linux xe_pci.c:414 bmg_desc, :536 INTEL_BMG_IDS |
 | Lunar Lake | ⬜ not yet | no kernel support; described in kernel/IntelXe/xe_platform.cpp (IP versions, firmware, what is missing), refused at start with a log line | xe (default driver) | linux xe_pci.c:399 lnl_desc (no require_force_probe) |
 | Panther Lake | ⬜ not yet | no kernel support; described in kernel/IntelXe/xe_platform.cpp (IP versions, firmware, what is missing), refused at start with a log line | xe (default driver) | linux xe_pci.c:441 ptl_desc (no require_force_probe), :537-538 PTL/WCL IDs |
@@ -32,23 +28,23 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | no kernel support; described in kernel/IntelXe/xe_platform.cpp (IP versions, firmware, what is missing), refused at start with a log line | xe, require_force_probe | linux xe_pci.c:352-358 dg2_desc .require_force_probe = true |
 | Gen12 Xe-LP | ⬜ not yet | no kernel support; described in kernel/IntelXe/xe_platform.cpp, refused at start with a log line; XeProbe stage 1 ran on RPL-S (row below) | xe, require_force_probe | linux xe_pci.c:209-314 tgl/rkl/adl_s/adl_p/adl_n/dg1_desc .require_force_probe = true |
 
-## XeProbe aşamalı yoklama (docs/PROBE-MODE.md) / XeProbe staged probe (docs/PROBE-MODE.md)
+## XeProbe staged probe ([docs/PROBE-MODE.md](PROBE-MODE.md))
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | stages 1 (identity) and 2 (forcewake) on 8086:E20B (xeprobe=0xe20b); stages 3-5 not run; 2026-10-30, docs/devices/b580.md (Araçlar / Tools) | - | kernel/IntelXe/xe_probe_ids.inc kIdsBMG |
+| Arc B580 | 🟩 works | stages 1 (identity) and 2 (forcewake) on 8086:E20B (xeprobe=0xe20b); stages 3-5 not run; 2026-10-30, upstream B580 baseline | - | kernel/IntelXe/xe_probe_ids.inc kIdsBMG |
 | B570, other BMG | 🟨 same code, untested | platform descriptor BMG; not run on another BMG ID | - | kernel/IntelXe/xe_probe_ids.inc kIdsBMG |
 | Lunar Lake | 🟨 same code, untested | platform descriptor LNL (GuC image lnl); not run | - | kernel/IntelXe/xe_probe_ids.inc kIdsLNL |
 | Panther Lake | 🟨 same code, untested | platform descriptor PTL/WCL (GuC image ptl); not run | - | kernel/IntelXe/xe_probe_ids.inc kIdsPTL, kIdsWCL |
 | Meteor/Arrow Lake | 🟨 same code, untested | platform descriptor MTL/ARL (GuC image mtl); not run; media GT store test not in v1 | - | kernel/IntelXe/xe_probe_ids.inc kIdsMTL, kIdsARL |
 | Alchemist DG2 | 🟨 same code, untested | platform descriptor DG2/ATS-M (GuC image dg2); not run | - | kernel/IntelXe/xe_probe_ids.inc kIdsDG2, kIdsATSM |
-| Gen12 Xe-LP | 🟩 works | stage 1 (identity) on RPL-S iGPU 8086:A780; stage 2 refused as designed (another driver attached); stages 3-5 not run; 2026-10-30, docs/devices/b580.md (Araçlar / Tools) | - | kernel/IntelXe/xe_probe_ids.inc kIdsTGL ... kIdsDG1 |
+| Gen12 Xe-LP | 🟩 works | stage 1 (identity) on RPL-S iGPU 8086:A780; stage 2 refused as designed (another driver attached); stages 3-5 not run; 2026-10-30, upstream baseline | - | kernel/IntelXe/xe_probe_ids.inc kIdsTGL ... kIdsDG1 |
 
-## Ekran / Display
+## Display
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | IntelXeFB: 2560x1440 180 Hz DP, every EDID mode (120 on the test monitor), VRR, HW cursor and gamma, link training; one monitor; hot-plug (cable replug 11 Nov; EDID read again on a long pulse, 0.1.8); HDR, DP audio untested; 2026-10-28..11-16, docs/devices/b580.md (Ekran / Display) | display 14.01 (xe2_hpd) | linux i915/display/intel_display_device.c:1526 gmdid_display_map |
+| Arc B580 | 🟩 works | IntelXeFB: 2560x1440 180 Hz DP, every EDID mode (120 on the test monitor), VRR, HW cursor and gamma, link training; one monitor; hot-plug (cable replug 11 Nov; EDID read again on a long pulse, 0.1.8); HDR, DP audio untested; 2026-10-28..11-16, upstream B580 baseline | display 14.01 (xe2_hpd) | linux i915/display/intel_display_device.c:1526 gmdid_display_map |
 | B570, other BMG | ⬜ not yet | — | display 14.01 (xe2_hpd) | linux intel_display_device.c:1526 |
 | Lunar Lake | ⬜ not yet | — | display 20.00 (xe2_lpd) | linux intel_display_device.c:1527 |
 | Panther Lake | ⬜ not yet | — | display 30.00 / WCL 30.02 | linux intel_display_device.c:1528-1529 |
@@ -56,11 +52,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | display 13 (xe_hpd) | linux intel_display_device.c:1158, :1233 xe_hpd_display |
 | Gen12 Xe-LP | ⬜ not yet | — | display 12 / 13 (ADL-P, RPL-P) | linux intel_display_device.c:992 (ver 12), :1158/:1166 xe_lpd_display (ver 13) |
 
-## Vulkan (Mesa ANV) / Vulkan (Mesa ANV)
+## Vulkan (Mesa ANV)
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | Mesa ANV over xemac; Vulkan CTS full run: 3.15 M cases, 1.77 M pass, 84 fail, no GPU hangs; Vulkan Video decode and encode; 2026-11-04, data/cts/runs.json | ANV; Vulkan Video encode off upstream on Xe2 | mesa include/pci_ids/iris_pci_ids.h:278; anv_physical_device.c:362 hw_video_encode_supported = verx10 <= 125 |
+| Arc B580 | 🟩 works | Mesa ANV over xemac; Vulkan CTS full run: 3.15 M cases, 1.77 M pass, 84 fail, no GPU hangs; Vulkan Video decode and encode; 2026-11-04 | ANV; Vulkan Video encode off upstream on Xe2 | mesa include/pci_ids/iris_pci_ids.h:278; anv_physical_device.c:362 hw_video_encode_supported = verx10 <= 125 |
 | B570, other BMG | ⬜ not yet | — | ANV; Vulkan Video encode off upstream on Xe2 | mesa iris_pci_ids.h:279 (B570); anv_physical_device.c:362 |
 | Lunar Lake | ⬜ not yet | — | ANV; Vulkan Video encode off upstream on Xe2 | mesa iris_pci_ids.h:261; anv_physical_device.c:362 |
 | Panther Lake | ⬜ not yet | — | ANV; Vulkan Video encode off upstream on Xe3 | mesa iris_pci_ids.h:291; anv_physical_device.c:362 |
@@ -68,11 +64,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | ANV, Vulkan Video encode incl. AV1 | mesa iris_pci_ids.h:239; anv_physical_device.c:362, :503 |
 | Gen12 Xe-LP | ⬜ not yet | — | ANV, Vulkan Video encode H.264/H.265 | mesa iris_pci_ids.h:194, :205, :218, :225; anv_physical_device.c:362 |
 
-## Metal / Metal
+## Metal
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | Metal plugin over ANV: WindowServer composites on it; mtl_tests 7/7; Geekbench 7 Metal 96 956 (0.1.8, macOS 26.7.1); 2026-12-07, docs/devices/b580.md | - | Metal is Apple's API; Intel's stack is Linux/Windows |
+| Arc B580 | 🟩 works | Metal plugin over ANV: WindowServer composites on it; mtl_tests 7/7; Geekbench 7 Metal 96 956 (0.1.8, macOS 26.7.1); 2026-12-07 | - | Metal is Apple's API; Intel's stack is Linux/Windows |
 | B570, other BMG | ⬜ not yet | — | - | — |
 | Lunar Lake | ⬜ not yet | — | - | — |
 | Panther Lake | ⬜ not yet | — | - | — |
@@ -80,11 +76,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | - | — |
 | Gen12 Xe-LP | ⬜ not yet | — | - | — |
 
-## OpenGL (Metal üzerinden Apple GL, Zink) / OpenGL (Apple GL over Metal, Zink)
+## OpenGL (Apple GL over Metal)
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | Apple GL 4.1 over Metal and Zink over ANV: Minecraft 1.21.1 / 26.3 measured; 2026-10-30/31, docs/devices/b580.md (3B / 3D) | Mesa iris | mesa include/pci_ids/iris_pci_ids.h:278 |
+| Arc B580 | 🟩 works | Apple GL 4.1 over Metal (upstream optional Zink packaging pruned from this fork); 2026-10-30/31 | Mesa iris | mesa include/pci_ids/iris_pci_ids.h:278 |
 | B570, other BMG | ⬜ not yet | — | Mesa iris | mesa iris_pci_ids.h:279 |
 | Lunar Lake | ⬜ not yet | — | Mesa iris | mesa iris_pci_ids.h:261 |
 | Panther Lake | ⬜ not yet | — | Mesa iris | mesa iris_pci_ids.h:291 |
@@ -92,11 +88,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | Mesa iris | mesa iris_pci_ids.h:239 |
 | Gen12 Xe-LP | ⬜ not yet | — | Mesa iris | mesa iris_pci_ids.h:194, :205, :218, :225 |
 
-## H.264 çözme / H.264 decode
+## H.264 decode
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | bit-exact in 2 cells up to 2160p; 2026-11-04, data/video.json (graded in docs/devices/b580.md) | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:66, media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:78, media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:90 |
+| Arc B580 | 🟩 works | bit-exact in 2 cells up to 2160p; 2026-11-04, upstream B580 baseline | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:66, media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:78, media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:90 |
 | B570, other BMG | ⬜ not yet | — | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:66, media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:78, media_softlet/linux/xe2_hpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_hpm_r0_specific.h:90 |
 | Lunar Lake | ⬜ not yet | — | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe2_lpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_lpm_r0_specific.h:66, media_softlet/linux/xe2_lpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_lpm_r0_specific.h:78, media_softlet/linux/xe2_lpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe2_lpm_r0_specific.h:90 |
 | Panther Lake | ⬜ not yet | — | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe3_lpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe3_lpm_r0_specific.h:74, media_softlet/linux/xe3_lpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe3_lpm_r0_specific.h:86, media_softlet/linux/xe3_lpm_r0/decode/avc/ddi/capstable_data_avc_decode_xe3_lpm_r0_specific.h:110 |
@@ -104,11 +100,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | 8-bit | media-driver f55f1c8ea764: media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:147 |
 | Gen12 Xe-LP | ⬜ not yet | — | 8-bit | media-driver f55f1c8ea764: media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:84 |
 
-## H.264 kodlama / H.264 encode
+## H.264 encode
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | streams in 2 cells up to 2160p; 2026-11-04, data/video.json (graded in docs/devices/b580.md) | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:91, media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:119, media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:147 |
+| Arc B580 | 🟩 works | streams in 2 cells up to 2160p; 2026-11-04, upstream B580 baseline | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:91, media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:119, media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:147 |
 | B570, other BMG | ⬜ not yet | — | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:91, media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:119, media_softlet/linux/xe2_hpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_hpm_r0_specific.h:147 |
 | Lunar Lake | ⬜ not yet | — | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe2_lpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_lpm_r0_specific.h:91, media_softlet/linux/xe2_lpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_lpm_r0_specific.h:119, media_softlet/linux/xe2_lpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe2_lpm_r0_specific.h:147 |
 | Panther Lake | ⬜ not yet | — | 8-bit ≤4K | media-driver f55f1c8ea764: media_softlet/linux/xe3_lpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe3_lpm_r0_specific.h:91, media_softlet/linux/xe3_lpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe3_lpm_r0_specific.h:119, media_softlet/linux/xe3_lpm_r0/encode/avc/ddi/capstable_data_avc_encode_xe3_lpm_r0_specific.h:147 |
@@ -116,11 +112,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | 8-bit | media-driver f55f1c8ea764: media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:160 |
 | Gen12 Xe-LP | ⬜ not yet | — | 8-bit | media-driver f55f1c8ea764: media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:89, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:100 |
 
-## HEVC çözme / HEVC decode
+## HEVC decode
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | bit-exact in 6 cells up to 4320p; 2026-11-04, data/video.json (graded in docs/devices/b580.md) | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:234, media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:210, media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:270 ... |
+| Arc B580 | 🟩 works | bit-exact in 6 cells up to 4320p; 2026-11-04, upstream B580 baseline | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:234, media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:210, media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:270 ... |
 | B570, other BMG | ⬜ not yet | — | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:234, media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:210, media_softlet/linux/xe2_hpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_hpm_r0_specific.h:270 ... |
 | Lunar Lake | ⬜ not yet | — | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_lpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_lpm_r0_specific.h:234, media_softlet/linux/xe2_lpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_lpm_r0_specific.h:210, media_softlet/linux/xe2_lpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe2_lpm_r0_specific.h:270 ... |
 | Panther Lake | ⬜ not yet | — | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe3_lpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe3_lpm_r0_specific.h:234, media_softlet/linux/xe3_lpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe3_lpm_r0_specific.h:210, media_softlet/linux/xe3_lpm_r0/decode/hevc/ddi/capstable_data_hevc_decode_xe3_lpm_r0_specific.h:270 ... |
@@ -128,11 +124,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | 8/10/12-bit | media-driver f55f1c8ea764: media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:179, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:181, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:180 ... |
 | Gen12 Xe-LP | ⬜ not yet | — | 8/10/12-bit | media-driver f55f1c8ea764: media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:119, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:121, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:120 ... |
 
-## HEVC kodlama / HEVC encode
+## HEVC encode
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | streams in 6 cells up to 4320p; 2026-11-04, data/video.json (graded in docs/devices/b580.md) | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:439, media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:413, media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:387 ... |
+| Arc B580 | 🟩 works | streams in 6 cells up to 4320p; 2026-11-04, upstream B580 baseline | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:439, media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:413, media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:387 ... |
 | B570, other BMG | ⬜ not yet | — | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:439, media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:413, media_softlet/linux/xe2_hpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_hpm_r0_specific.h:387 ... |
 | Lunar Lake | ⬜ not yet | — | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_lpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_lpm_r0_specific.h:439, media_softlet/linux/xe2_lpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_lpm_r0_specific.h:413, media_softlet/linux/xe2_lpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe2_lpm_r0_specific.h:387 ... |
 | Panther Lake | ⬜ not yet | — | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe3_lpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe3_lpm_r0_specific.h:439, media_softlet/linux/xe3_lpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe3_lpm_r0_specific.h:413, media_softlet/linux/xe3_lpm_r0/encode/hevc/ddi/capstable_data_hevc_encode_xe3_lpm_r0_specific.h:387 ... |
@@ -140,11 +136,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | 8/10-bit | media-driver f55f1c8ea764: media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:172, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:173, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:198 ... |
 | Gen12 Xe-LP | ⬜ not yet | — | 8/10-bit | media-driver f55f1c8ea764: media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:94, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:95, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:112 ... |
 
-## VP9 çözme / VP9 decode
+## VP9 decode
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | bit-exact in 6 cells up to 4320p; 2026-11-04, data/video.json (graded in docs/devices/b580.md) | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:110, media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:98, media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:86 ... |
+| Arc B580 | 🟩 works | bit-exact in 6 cells up to 4320p; 2026-11-04, upstream B580 baseline | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:110, media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:98, media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:86 ... |
 | B570, other BMG | ⬜ not yet | — | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:110, media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:98, media_softlet/linux/xe2_hpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_hpm_r0_specific.h:86 ... |
 | Lunar Lake | ⬜ not yet | — | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_lpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_lpm_r0_specific.h:110, media_softlet/linux/xe2_lpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_lpm_r0_specific.h:98, media_softlet/linux/xe2_lpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe2_lpm_r0_specific.h:86 ... |
 | Panther Lake | ⬜ not yet | — | 8/10/12-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe3_lpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe3_lpm_r0_specific.h:110, media_softlet/linux/xe3_lpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe3_lpm_r0_specific.h:98, media_softlet/linux/xe3_lpm_r0/decode/vp9/ddi/capstable_data_vp9_decode_xe3_lpm_r0_specific.h:86 ... |
@@ -152,11 +148,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | 8/10/12-bit | media-driver f55f1c8ea764: media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:162, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:213, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:164 ... |
 | Gen12 Xe-LP | ⬜ not yet | — | 8/10/12-bit | media-driver f55f1c8ea764: media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:102, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:153, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:104 ... |
 
-## VP9 kodlama / VP9 encode
+## VP9 encode
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | — not offered by Intel | not offered by Intel on Xe2 (data/caps.json) | - | media-driver f55f1c8ea764: no vp9 encode entrypoint (media_softlet/linux/xe2_hpm_r0/ddi/capstable_data_xe2_hpm_r0_specific.h) |
+| Arc B580 | — not offered by Intel | not offered by Intel on Xe2 | - | media-driver f55f1c8ea764: no vp9 encode entrypoint (media_softlet/linux/xe2_hpm_r0/ddi/capstable_data_xe2_hpm_r0_specific.h) |
 | B570, other BMG | — not offered by Intel | — | - | media-driver f55f1c8ea764: no vp9 encode entrypoint (media_softlet/linux/xe2_hpm_r0/ddi/capstable_data_xe2_hpm_r0_specific.h) |
 | Lunar Lake | — not offered by Intel | — | - | media-driver f55f1c8ea764: no vp9 encode entrypoint (media_softlet/linux/xe2_lpm_r0/ddi/capstable_data_xe2_lpm_r0_specific.h) |
 | Panther Lake | ⬜ not yet | — | 8/10-bit ≤8K | media-driver f55f1c8ea764: media_softlet/linux/xe3_lpm_r0/encode/vp9/ddi/capstable_data_vp9_encode_xe3_lpm_r0_specific.h:172, media_softlet/linux/xe3_lpm_r0/encode/vp9/ddi/capstable_data_vp9_encode_xe3_lpm_r0_specific.h:144, media_softlet/linux/xe3_lpm_r0/encode/vp9/ddi/capstable_data_vp9_encode_xe3_lpm_r0_specific.h:116 ... |
@@ -164,11 +160,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | 8/10-bit | media-driver f55f1c8ea764: media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:176, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:223, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:224 ... |
 | Gen12 Xe-LP | ⬜ not yet | — | 8/10-bit | media-driver f55f1c8ea764: media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:116, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:163, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:164 ... |
 
-## AV1 çözme / AV1 decode
+## AV1 decode
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | bit-exact in 6 cells up to 4320p; 2026-11-04, data/video.json (graded in docs/devices/b580.md) | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/av1/ddi/capstable_data_av1_decode_xe2_hpm_r0_specific.h:50 |
+| Arc B580 | 🟩 works | bit-exact in 6 cells up to 4320p; 2026-11-04, upstream B580 baseline | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/av1/ddi/capstable_data_av1_decode_xe2_hpm_r0_specific.h:50 |
 | B570, other BMG | ⬜ not yet | — | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/decode/av1/ddi/capstable_data_av1_decode_xe2_hpm_r0_specific.h:50 |
 | Lunar Lake | ⬜ not yet | — | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe2_lpm_r0/decode/av1/ddi/capstable_data_av1_decode_xe2_lpm_r0_specific.h:48 |
 | Panther Lake | ⬜ not yet | — | 8/10-bit ≤16K | media-driver f55f1c8ea764: media_softlet/linux/xe3_lpm_r0/decode/av1/ddi/capstable_data_av1_decode_xe3_lpm_r0_specific.h:54 |
@@ -176,11 +172,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | 8/10-bit | media-driver f55f1c8ea764: media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:166, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:165 |
 | Gen12 Xe-LP | ⬜ not yet | — | 8/10-bit | media-driver f55f1c8ea764: media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:106, media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp:105 |
 
-## AV1 kodlama / AV1 encode
+## AV1 encode
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | streams in 6 cells up to 4320p; 2026-11-04, data/video.json (graded in docs/devices/b580.md) | 8/10-bit ≤8K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/av1/ddi/capstable_data_av1_encode_xe2_hpm_r0_specific.h:67 |
+| Arc B580 | 🟩 works | streams in 6 cells up to 4320p; 2026-11-04, upstream B580 baseline | 8/10-bit ≤8K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/av1/ddi/capstable_data_av1_encode_xe2_hpm_r0_specific.h:67 |
 | B570, other BMG | ⬜ not yet | — | 8/10-bit ≤8K | media-driver f55f1c8ea764: media_softlet/linux/xe2_hpm_r0/encode/av1/ddi/capstable_data_av1_encode_xe2_hpm_r0_specific.h:67 |
 | Lunar Lake | ⬜ not yet | — | 8/10-bit ≤8K | media-driver f55f1c8ea764: media_softlet/linux/xe2_lpm_r0/encode/av1/ddi/capstable_data_av1_encode_xe2_lpm_r0_specific.h:67 |
 | Panther Lake | ⬜ not yet | — | 8/10-bit ≤8K | media-driver f55f1c8ea764: media_softlet/linux/xe3_lpm_r0/encode/av1/ddi/capstable_data_av1_encode_xe3_lpm_r0_specific.h:62 |
@@ -188,11 +184,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | 8/10-bit | media-driver f55f1c8ea764: media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:761, media_driver/linux/Xe_M/ddi/media_sku_wa_xe.cpp:762 |
 | Gen12 Xe-LP | — not offered by Intel | — | - | media-driver f55f1c8ea764: no av1 encode entrypoint (media_driver/linux/gen12/ddi/media_sku_wa_g12.cpp InitAdlsMediaSku()) |
 
-## OpenCL / OpenCL
+## OpenCL
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | OpenCL 1.2 through Apple's OpenCL over Metal on the B580 (Geekbench 7 OpenCL 90 448, 0.1.8, macOS 26.7.1); not Intel's compute-runtime; 2026-12-07, docs/devices/b580.md | compute-runtime | neo shared/source/xe2_hpg_core/bmg |
+| Arc B580 | 🟩 works | OpenCL 1.2 through Apple's OpenCL over Metal on the B580 (Geekbench 7 OpenCL 90 448, 0.1.8, macOS 26.7.1); not Intel's compute-runtime; 2026-12-07 | compute-runtime | neo shared/source/xe2_hpg_core/bmg |
 | B570, other BMG | ⬜ not yet | — | compute-runtime | neo shared/source/xe2_hpg_core/bmg |
 | Lunar Lake | ⬜ not yet | — | compute-runtime | neo shared/source/xe2_hpg_core/lnl |
 | Panther Lake | ⬜ not yet | — | compute-runtime | neo shared/source/xe3_core/ptl |
@@ -200,11 +196,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | compute-runtime | neo shared/source/xe_hpg_core/dg2 |
 | Gen12 Xe-LP | ⬜ not yet | — | compute-runtime | neo shared/source/gen12lp/{tgllp,rkl,adls,adlp,adln,dg1} |
 
-## oneAPI / Level Zero / oneAPI / Level Zero
+## oneAPI / Level Zero
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | ⬜ not yet | no Level Zero / oneAPI runtime on macOS yet; the xe uAPI items compute-runtime needs are counted in docs/parity/TODO.md | compute-runtime | neo shared/source/xe2_hpg_core/bmg |
+| Arc B580 | ⬜ not yet | no Level Zero / oneAPI runtime on macOS | compute-runtime | neo shared/source/xe2_hpg_core/bmg |
 | B570, other BMG | ⬜ not yet | — | compute-runtime | neo shared/source/xe2_hpg_core/bmg |
 | Lunar Lake | ⬜ not yet | — | compute-runtime | neo shared/source/xe2_hpg_core/lnl |
 | Panther Lake | ⬜ not yet | — | compute-runtime | neo shared/source/xe3_core/ptl |
@@ -212,11 +208,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | compute-runtime | neo shared/source/xe_hpg_core/dg2 |
 | Gen12 Xe-LP | ⬜ not yet | — | compute-runtime | neo shared/source/gen12lp/{tgllp,rkl,adls,adlp,adln,dg1} |
 
-## Sistem uykusu ve uyanma / System sleep and wake
+## System sleep and wake
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | Sleep and wake clean on the released kernel (rb7u + IntelXeFB v10m, macOS 26.7.1); earlier: RTC sleep test and two long sleeps on rb7d + v10k; 2026-11-05, docs/devices/b580.md (Uyku / Sleep) | xe S3 / s2idle | linux xe_pm.c:175 xe_pm_suspend |
+| Arc B580 | 🟩 works | Sleep and wake clean on the released kernel (rb7u + IntelXeFB v10m, macOS 26.7.1); earlier: RTC sleep test and two long sleeps on rb7d + v10k; 2026-11-05 | xe S3 / s2idle | linux xe_pm.c:175 xe_pm_suspend |
 | B570, other BMG | ⬜ not yet | — | xe S3 / s2idle | linux xe_pm.c:175 |
 | Lunar Lake | ⬜ not yet | — | xe S3 / s2idle | linux xe_pm.c:175 |
 | Panther Lake | ⬜ not yet | — | xe S3 / s2idle | linux xe_pm.c:175 |
@@ -224,11 +220,11 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | xe S3 / s2idle | linux xe_pm.c:175 |
 | Gen12 Xe-LP | ⬜ not yet | — | xe S3 / s2idle | linux xe_pm.c:175 |
 
-## GPU sıfırlamasından kurtulma / GPU reset recovery
+## GPU reset recovery
 
-| Platform | Bizim durum / our status | Kanıt / evidence | Intel | Intel kaynak / source |
+| Platform | Our status | Evidence | Intel | Intel source |
 |---|---|---|---|---|
-| Arc B580 | 🟩 works | 4 deliberate CCS hangs with WindowServer live: only the hung client reset; WindowServer's queue replaced in 0.2 ms after a GT reset (rb5/rb6b); not re-tested on the current kernel; 2026-10-30, docs/devices/b580.md (Kararlılık / Stability) | xe GuC engine reset, job timeout | linux xe_guc_submit.c:1590 guc_exec_queue_timedout_job |
+| Arc B580 | 🟩 works | 4 deliberate CCS hangs with WindowServer live: only the hung client reset; WindowServer's queue replaced in 0.2 ms after a GT reset (rb5/rb6b); not re-tested on the current kernel; 2026-10-30 | xe GuC engine reset, job timeout | linux xe_guc_submit.c:1590 guc_exec_queue_timedout_job |
 | B570, other BMG | ⬜ not yet | — | xe GuC engine reset | linux xe_guc_submit.c:1590 |
 | Lunar Lake | ⬜ not yet | — | xe GuC engine reset | linux xe_guc_submit.c:1590 |
 | Panther Lake | ⬜ not yet | — | xe GuC engine reset | linux xe_guc_submit.c:1590 |
@@ -236,9 +232,9 @@ Kaynak ağaçlar / source trees: linux: torvalds/linux abf8c33470f7 (7.3.0, 2026
 | Alchemist DG2 | ⬜ not yet | — | xe GuC engine reset | linux xe_guc_submit.c:1590 |
 | Gen12 Xe-LP | ⬜ not yet | — | xe GuC engine reset | linux xe_guc_submit.c:1590 |
 
-## Video yeteneği, platform başına / video capability per platform (media-driver)
+## Video capability per platform (media-driver)
 
-Her codec ve yön için VA-API profilleri, `VAConfigAttribRTFormat` bit derinlikleri ve en büyük resim; satır numaralı kaynak `data/caps.json`'da. / VA-API profiles, bit depths from `VAConfigAttribRTFormat` and the largest picture per codec and direction; every entry's source line is in `data/caps.json`.
+VA-API profiles, bit depths from `VAConfigAttribRTFormat`, and maximum picture dimensions per codec and direction (from Intel `media-driver` `f55f1c8ea764`).
 
 | media-driver platform | codec | decode | encode |
 |---|---|---|---|
