@@ -302,13 +302,26 @@ inline Ddb pipeDdb(int pipe, uint8_t activePipes, bool joined, const uint32_t we
 	const uint32_t size = slices.size();
 	return { slices.start - *mbusOffset + size * ws / wt, slices.start - *mbusOffset + size * we / wt };
 }
-// pipe_mbus_dbox_ctl, display 14 (14.01: no MTL BW credits, those are DISPLAY_VERx100 == 1400 only)
-inline uint32_t mbusDboxCtl(bool joined)
+// xelpdp_is_only_pipe_per_dbuf_bank (skl_watermark.c): pipes A/D share bank 0 (S1/S2), B/C share bank 1 (S3/S4).
+constexpr bool xelpdpIsOnlyPipePerDbufBank(int pipe, uint8_t activePipes)
+{
+	if (pipe < 0 || pipe > 3) return false;
+	const uint8_t bank = (pipe == 0 || pipe == 3)
+		? (uint8_t)(activePipes & ((1u << 0) | (1u << 3)))
+		: (uint8_t)(activePipes & ((1u << 1) | (1u << 2)));
+	return bank != 0u && (bank & (uint8_t)(bank - 1u)) == 0u;
+}
+// pipe_mbus_dbox_ctl (skl_watermark.c):
+//   - Display 14.01 (BMG, isMtl == false): no MTL BW credits (bits 15:14 stay 0).
+//   - Display 14.00 (MTL, isMtl == true): sets MBUS_DBOX_BW_8CREDITS_MTL (3 << 14) when the pipe is the only active
+//     pipe on its DBUF bank, else MBUS_DBOX_BW_4CREDITS_MTL (2 << 14) (skl_watermark_regs.h:20-23, skl_watermark.c:3438).
+inline uint32_t mbusDboxCtl(bool joined, bool isMtl = false, bool onlyPipeInBank = true)
 {
 	uint32_t v = 2u << 5;                              // MBUS_DBOX_I_CREDIT(2)
 	v |= 16u << 20 | 1u << 17 | 1u << 16;              // B2B_TRANSACTIONS_MAX(16), _DELAY(1), REGULATE_B2B_TRANSACTIONS_EN
 	v |= joined ? 12u : 8u;                            // MBUS_DBOX_A_CREDIT
 	v |= 0xAu << 8;                                    // MBUS_DBOX_B_CREDIT(0xA)
+	if (isMtl) v |= (onlyPipeInBank ? 3u : 2u) << 14;  // MBUS_DBOX_BW_8CREDITS_MTL / _4CREDITS_MTL (DISPLAY_VERx100 == 1400)
 	return v;
 }
 // mbus_ctl_join_update: the MBUS_CTL bits under MBUS_HASHING_MODE_MASK | MBUS_JOIN | MBUS_JOIN_PIPE_SELECT_MASK
@@ -536,14 +549,45 @@ inline PmDemand pmdemandFor(const PmDemand &cur, int pipes, uint8_t slices, int 
 // ---- memory bandwidth (intel_bw.c) ---------------------------------------------------------------------------------
 constexpr uint32_t MTL_MEM_SS_INFO_GLOBAL = 0x45700;
 constexpr uint32_t MTL_MEM_SS_INFO_QGV_POINT_LOW(int point) { return 0x45710u + (uint32_t)point * 8u; }
-// xe2_hpd_get_bw_info: per QGV point bw = channels x (32 / 8) x dclk (MB/s; GDDR channel_width 32), derated by 30 %
-// (xe2_hpd_sa_info; 45 % for GDDR with ECC, DDR type 9: xe2_hpd_ecc_sa_info), at most 53 GB/s (deprogbwlimit) and
-// peak x DEPROGBWPCLIMIT / 10;
+// xe2_hpd_get_bw_info (BMG, isMtl == false): per QGV point bw = channels x (32 / 8) x dclk (MB/s; GDDR channel_width 32),
+// derated by 30 % (xe2_hpd_sa_info; 45 % for GDDR with ECC, DDR type 9: xe2_hpd_ecc_sa_info), at most 53 GB/s
+// (deprogbwlimit) and peak x DEPROGBWPCLIMIT / 10;
+// tgl_get_bw_info + mtl_sa_info + icl_get_qgv_points (MTL Display 14.00, isMtl == true):
+//   DDR4 (0): 64-bit (8 B), max 2 ch; DDR5 (1): 32-bit (4 B), max 4 ch; LPDDR5 (2) / LPDDR4 (3): 16-bit (2 B), max 8 ch;
+//   mtl_sa_info: deprogbwlimit = 38 GB/s, derating = 10 %, DEPROGBWPCLIMIT = 60 % of peak.
 // mtl_read_qgv_point_info: dclk = round(16667 x field / 1000). Returns the best derated point (0: no information).
-inline uint32_t deratedBwMBps(uint32_t global, const uint32_t *qgvLow, int maxPoints)
+inline uint32_t deratedBwMBps(uint32_t global, const uint32_t *qgvLow, int maxPoints, bool isMtl = false)
 {
-	const uint32_t channels = (global >> 4) & 0xF, points = (global >> 8) & 0xF;
-	if (!channels || !points) return 0;
+	if (global == 0xFFFFFFFFu) return 0;
+	const uint32_t rawChannels = (global >> 4) & 0xF, points = (global >> 8) & 0xF;
+	if (!rawChannels || !points) return 0;
+	if (isMtl) {
+		uint32_t chBytes = 0, maxCh = 0;
+		switch (global & 0xFu) {
+		case 0: chBytes = 8; maxCh = 2; break; // INTEL_DRAM_DDR4
+		case 1: chBytes = 4; maxCh = 4; break; // INTEL_DRAM_DDR5
+		case 2:                                // INTEL_DRAM_LPDDR5
+		case 3: chBytes = 2; maxCh = 8; break; // INTEL_DRAM_LPDDR4
+		default: return 0;                     // unknown / no QGV info -> do not falsely reject
+		}
+		const uint32_t channels = umin(rawChannels, maxCh);
+		uint32_t maxDclk = 0, best = 0;
+		for (uint32_t i = 0; i < points && (int)i < maxPoints; i++) {
+			if (qgvLow[i] == 0xFFFFFFFFu) continue;
+			maxDclk = umax(maxDclk, divRoundClosest((uint64_t)16667 * (qgvLow[i] & 0xFFFFu), 1000));
+		}
+		if (!maxDclk) return 0;
+		const uint64_t peak = (uint64_t)channels * chBytes * maxDclk;
+		const uint32_t maxDe = umin(38u * 1000u, (uint32_t)(peak * 60u / 100u));
+		for (uint32_t i = 0; i < points && (int)i < maxPoints; i++) {
+			if (qgvLow[i] == 0xFFFFFFFFu) continue;
+			const uint32_t dclk = divRoundClosest((uint64_t)16667 * (qgvLow[i] & 0xFFFFu), 1000);
+			const uint64_t bw = (uint64_t)channels * chBytes * dclk;
+			best = umax(best, umin(maxDe, (uint32_t)((100u - 10u) * bw / 100u)));
+		}
+		return best;
+	}
+	const uint32_t channels = rawChannels;
 	uint32_t maxDclk = 0, best = 0;
 	for (uint32_t i = 0; i < points && (int)i < maxPoints; i++) maxDclk = umax(maxDclk, divRoundClosest((uint64_t)16667 * (qgvLow[i] & 0xFFFF), 1000));
 	const uint32_t peak = channels * 4 * maxDclk;
@@ -578,6 +622,8 @@ struct Request {
 	int port;                                       // enum port of its output
 	Timing mode;
 	uint32_t sinkMaxRate, sinkMaxLanes;             // DPCD 0x001 / 0x002 of the sink (or what the dry run assumes)
+	bool isMtl = false;                             // Display 14.00 (MTL UMA): MTL DBOX credits, LPDDR5/DDR5 BW, live CDCLK, DDB shrink
+	uint32_t liveCdclkKhz = 0;                      // live CDCLK_CTL frequency (kHz) on MTL when non-zero
 };
 struct PipePlan {
 	Timing t;
@@ -616,16 +662,17 @@ struct Plan {
 	bool joinedAfter;
 	Ddb aPlaneNow, aCursorNow;
 	bool aKeepsDdb;        // pipe A's live DDB lies in its two-pipe slices: kept as it is
+	bool aNeedsDdbShrink;  // MTL: pipe A's live DDB exceeds S1+S2 but stays in the same bank and fits a2.ddb/wm
 	uint8_t slicesNow, slicesAfter;
 	uint32_t mbusCtlAfter;        // MBUS_CTL value after the update (rmw on the live value)
 	uint32_t trackerNow, trackerAfter;
 	PmDemand pmdNow, pmdPre, pmdPost;
 	uint32_t pmd0Pre, pmd1Pre, pmd0Post, pmd1Post;
 	int pwIdx;
-	uint32_t bwMBps, needMBps, maxCdclkNeeded;
+	uint32_t bwMBps, needMBps, maxCdclkNeeded, cdclkLimitKhz;
 };
 inline void planPipe(const Timing &t, const Link &link, int pipe, uint8_t activePipes, bool joined, const uint32_t weight[4],
-                     const Latency &lat, PipePlan *pp)
+                     const Latency &lat, PipePlan *pp, bool isMtl = false)
 {
 	*pp = {};
 	pp->t = t;
@@ -636,7 +683,7 @@ inline void planPipe(const Timing &t, const Link &link, int pipe, uint8_t active
 	pp->slices = dbufSlices(pipe, activePipes, joined);
 	pp->ddb = pipeDdb(pipe, activePipes, joined, weight, &pp->mbusOffset);
 	pp->wmOk = pipeWm(t, t.hdisplay, lat, pp->ddb, popcount8(activePipes), &pp->wm);
-	pp->dbox = mbusDboxCtl(joined);
+	pp->dbox = mbusDboxCtl(joined, isMtl, xelpdpIsOnlyPipePerDbufBank(pipe, activePipes));
 	pp->minCdclk = umax(minCdclk(t.clock), bwMinCdclk(dataRate(t.clock)));
 }
 // Pipe A recomputed from its live registers, and everything the second pipe needs. Nothing is written anywhere.
@@ -654,7 +701,7 @@ inline int computePlan(const LiveState &s, const Request &q, Plan *o)
 	const Link linkA = { s.valfreq, wA == 4 ? 3u : wA + 1, 24 };   // DDI_PORT_WIDTH(lanes) = lanes - 1, but 3 lanes = 4
 	uint32_t weight[4] = {};
 	weight[pa] = ta.hdisplay;
-	planPipe(ta, linkA, pa, (uint8_t)(1u << pa), mbusJoined((uint8_t)(1u << pa)), weight, lat, &o->a);
+	planPipe(ta, linkA, pa, (uint8_t)(1u << pa), mbusJoined((uint8_t)(1u << pa)), weight, lat, &o->a, q.isMtl);
 	o->joinedNow = s.mbusCtl & MBUS_JOIN;
 	o->aPlaneNow = ddbFromReg(s.planeBufCfg);
 	o->aCursorNow = ddbFromReg(s.curBufCfg);
@@ -671,8 +718,8 @@ inline int computePlan(const LiveState &s, const Request &q, Plan *o)
 	const uint8_t both = (uint8_t)(1u << pa | 1u << pb);
 	o->joinedAfter = mbusJoined(both);
 	weight[pb] = q.mode.hdisplay;
-	planPipe(ta, linkA, pa, both, o->joinedAfter, weight, lat, &o->a2);
-	planPipe(q.mode, linkB, pb, both, o->joinedAfter, weight, lat, &o->b);
+	planPipe(ta, linkA, pa, both, o->joinedAfter, weight, lat, &o->a2, q.isMtl);
+	planPipe(q.mode, linkB, pb, both, o->joinedAfter, weight, lat, &o->b, q.isMtl);
 	o->slicesAfter = (uint8_t)(enabledSlices(both, o->joinedAfter) | o->slicesNow);
 	o->mbusCtlAfter = (s.mbusCtl & ~(MBUS_JOIN | MBUS_HASHING_1x4 | MBUS_PIPE_SELECT_MASK)) | mbusCtlBits(o->joinedAfter, pa);
 	o->trackerAfter = dbufMinTracker(o->joinedAfter);
@@ -680,17 +727,19 @@ inline int computePlan(const LiveState &s, const Request &q, Plan *o)
 	// pipe A keeps its DDB when its plane and cursor blocks lie inside its two-pipe range and its MBUS bank does not move
 	// (PLANE_BUF_CFG is bank-relative: pipe A stays in the S1/S2 bank, a panel on pipe B would move to S3/S4)
 	o->aKeepsDdb = o->aPlaneNow.end <= o->a2.ddb.end && o->aCursorNow.end <= o->a2.ddb.end && o->a.mbusOffset == o->a2.mbusOffset;
+	o->aNeedsDdbShrink = q.isMtl && !o->aKeepsDdb && o->a.mbusOffset == o->a2.mbusOffset && o->a2.ddb.size() > 0 && o->a2.wmOk;
 	// PMDEMAND: the current request -> two pipes (pre: the larger of both, post: the new one)
 	const PmDemand pmNew = pmdemandFor(o->pmdNow, 2, o->slicesAfter, o->portA.phy == o->portB.phy ? 1 : 2, umax(linkA.rate, linkB.rate));
 	o->pmdPre = pmdemandMax(o->pmdNow, pmNew);
 	o->pmdPost = pmNew;
 	o->pmd0Pre = s.pmd0; o->pmd1Pre = s.pmd1; pmdemandToRegs(o->pmdPre, &o->pmd0Pre, &o->pmd1Pre);
 	o->pmd0Post = s.pmd0; o->pmd1Post = s.pmd1; pmdemandToRegs(o->pmdPost, &o->pmd0Post, &o->pmd1Post);
-	o->bwMBps = deratedBwMBps(s.memGlobal, s.qgvLow, 8);
+	o->bwMBps = deratedBwMBps(s.memGlobal, s.qgvLow, 8, q.isMtl);
 	o->needMBps = divRoundUp(dataRate(ta.clock) + dataRate(q.mode.clock), 1000);
 	o->maxCdclkNeeded = umax(o->a.minCdclk, o->b.minCdclk);
-	if (o->b.minCdclk > kBmgCdclk) o->err = kCdclk;
-	else if (!o->aKeepsDdb) o->err = kDdbA;
+	o->cdclkLimitKhz = (q.isMtl && q.liveCdclkKhz) ? q.liveCdclkKhz : kBmgCdclk;
+	if (o->b.minCdclk > o->cdclkLimitKhz) o->err = kCdclk;
+	else if (!o->aKeepsDdb && !o->aNeedsDdbShrink) o->err = kDdbA;
 	else if (!o->b.wmOk) o->err = o->b.wm.vblankMaxLevel < 0 ? kVblank : kDdbB;
 	else if (o->bwMBps && o->needMBps > o->bwMBps) o->err = kBandwidth;
 	return o->err;

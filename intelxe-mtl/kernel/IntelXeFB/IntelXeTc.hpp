@@ -189,6 +189,27 @@ constexpr uint32_t tcLiveStateTbtBit(int fiaIdx) {
 }
 constexpr uint32_t kFiaInvalidRead = 0xFFFFFFFFu; // TCCOLD / unpowered FIA reads all-ones
 
+// DP_LANE_ASSIGNMENT_MASK(fiaIdx): bits [3:0] for fiaIdx 0, bits [11:8] for fiaIdx 1 (intel_tc.c get_lane_mask).
+// On MTL MateBook 14 2024 TC2 (FIA0.1): empty=0x0, Pin D normal=0x3 (lanes 0..1), Pin D reversed=0xC (lanes 2..3),
+// Pin C/E 4-lane=0xF (lanes 0..3).
+constexpr uint8_t dpLaneAssignmentMask(uint32_t dflexDpsp, int fiaIdx) {
+	if (fiaIdx < 0 || fiaIdx > 1 || dflexDpsp == kFiaInvalidRead) return 0u;
+	return (uint8_t)((dflexDpsp >> ((uint32_t)fiaIdx * 8u)) & 0xFu);
+}
+
+// Map FIA DP lane assignment mask to CX0 PHY owned lane mask (aligning with intel_cx0_get_owned_lane_mask):
+//   0x3 (DP lanes 0..1) -> 0x1 (CX0 PHY lane 0 only; lane 1 belongs to USB3)
+//   0xC (DP lanes 2..3) -> 0x2 (CX0 PHY lane 1 only; lane 0 belongs to USB3)
+//   0xF (DP lanes 0..3) -> 0x3 (both CX0 PHY lanes)
+constexpr uint8_t ownedCx0LaneMask(uint8_t dpLaneMask) {
+	switch (dpLaneMask) {
+	case 0x3u: return 0x1u;
+	case 0xCu: return 0x2u;
+	case 0xFu: return 0x3u;
+	default:   return 0u;
+	}
+}
+
 // ---- Live Status & Pin Assignment decoding -------------------------------------------------------------------------
 enum LiveStatusBit : uint8_t {
 	kLiveNone   = 0,
@@ -247,6 +268,30 @@ constexpr PinAssignment decodePinAssignment(uint32_t dflexPa1, int fiaIdx) {
 	const uint32_t v = (dflexPa1 >> ((uint32_t)fiaIdx * 4u)) & 0xFu;
 	if (v > 0x6u) return PinAssignment::kNone;
 	return static_cast<PinAssignment>(v);
+}
+
+constexpr uint8_t maxLanesForPin(PinAssignment pin) {
+	switch (pin) {
+	case PinAssignment::kC:
+	case PinAssignment::kE: return 4u;
+	case PinAssignment::kD:
+	case PinAssignment::kF: return 2u;
+	default:                return 0u;
+	}
+}
+
+constexpr bool isValidDpAltPin(PinAssignment pin) {
+	return maxLanesForPin(pin) != 0u;
+}
+
+// Determine effective DP lane reversal from FIA DFLEXDPSP lane assignment + PORT_BUF_CTL1 bit 16:
+//   0xC (lanes 2..3) -> reversed (true)
+//   0x3 (lanes 0..1) -> normal (false)
+//   0xF (lanes 0..3) -> follow bufReversal
+constexpr bool isReversedFromDpsp(uint8_t dpLaneMask, bool bufReversal) {
+	if (dpLaneMask == 0xCu) return true;
+	if (dpLaneMask == 0x3u) return false;
+	return bufReversal;
 }
 
 struct LaneConfig {
@@ -318,23 +363,28 @@ constexpr const char *pinAssignmentName(PinAssignment pin) {
 
 // Read-only diagnostic summary for a single MTL TC port (TC1..TC4), used by debug.intelxefb_tc_diag.
 struct TcDiagPort {
-	int           tcPort      = -1;
-	int           fia         = -1;
-	int           fiaIdx      = -1;
-	bool          fiaCold     = false;
-	uint8_t       liveMask    = 0;
-	uint8_t       fiaLiveMask = 0;
-	uint8_t       picaLiveMask= 0;
-	TcMode        mode        = TcMode::kDisconnected;
-	PinAssignment pin         = PinAssignment::kNone;
-	LaneConfig    lanes       = {};
-	bool          reversal    = false;
-	bool          phyOwned    = false;
-	bool          tbtIo       = false;
-	bool          tcssPowered = false;
-	bool          phyReady    = false;
-	bool          notSafe     = false;
-	bool          ddiEnabled  = false;
+	int           tcPort        = -1;
+	int           fia           = -1;
+	int           fiaIdx        = -1;
+	bool          fiaCold       = false;
+	uint8_t       liveMask      = 0;
+	uint8_t       fiaLiveMask   = 0;
+	uint8_t       picaLiveMask  = 0;
+	bool          picaDpAltLive = false;
+	bool          picaTbtLive   = false;
+	bool          sdeLegacyLive = false;
+	TcMode        mode          = TcMode::kDisconnected;
+	PinAssignment pin           = PinAssignment::kNone;
+	uint8_t       dpLaneMask    = 0;
+	uint8_t       ownedLaneMask = 0;
+	LaneConfig    lanes         = {};
+	bool          reversal      = false;
+	bool          phyOwned      = false;
+	bool          tbtIo         = false;
+	bool          tcssPowered   = false;
+	bool          phyReady      = false;
+	bool          notSafe       = false;
+	bool          ddiEnabled    = false;
 };
 
 inline TcDiagPort decodeTcDiagPort(int tcPort, uint32_t picaIsr, uint32_t sdeIsr,
@@ -343,30 +393,228 @@ inline TcDiagPort decodeTcDiagPort(int tcPort, uint32_t picaIsr, uint32_t sdeIsr
                                    uint32_t portBufCtl1, uint32_t ddiBufCtl) {
 	TcDiagPort d = {};
 	if (tcPort < 0 || tcPort > 3) return d;
-	d.tcPort       = tcPort;
-	d.fia          = tcPort / 2;
-	d.fiaIdx       = tcPort % 2;
-	d.fiaCold      = (dflexDpsp == kFiaInvalidRead);
-	d.picaLiveMask = decodePicaLiveStatus(picaIsr, sdeIsr, tcPort);
-	d.fiaLiveMask  = decodeLiveStatus(dflexDpsp, d.fiaIdx, (d.picaLiveMask & kLiveLegacy) != 0);
-	d.liveMask     = (uint8_t)(d.picaLiveMask | d.fiaLiveMask);
-	// Mode priority: Legacy > DP-Alt > TBT-Alt (matches selectTargetMode)
-	if (d.liveMask & kLiveLegacy)      d.mode = TcMode::kLegacy;
-	else if (d.liveMask & kLiveDpAlt)  d.mode = TcMode::kDpAlt;
-	else if (d.liveMask & kLiveTbtAlt) d.mode = TcMode::kTbtAlt;
-	else                               d.mode = TcMode::kDisconnected;
-	d.pin          = decodePinAssignment(dflexPa1, d.fiaIdx);
-	const bool bufValid = (portBufCtl1 != kFiaInvalidRead);
-	d.reversal     = bufValid && ((portBufCtl1 & kPortBufReversal) != 0u);
-	d.phyOwned     = bufValid && ((portBufCtl1 & kPortBufTcOwnership) != 0u);
-	d.tbtIo        = bufValid && ((portBufCtl1 & kPortBufIoSelectTbt) != 0u);
-	d.tcssPowered  = bufValid && ((portBufCtl1 & kPortBufTcssPowerState) != 0u);
-	d.phyReady     = (dflexDppms != kFiaInvalidRead && (dflexDppms & dpPhyModeStatusCompletedBit(d.fiaIdx)) != 0u) ||
-	                 (bufValid && (portBufCtl1 & kPortBufSocPhyReady) != 0u);
-	d.notSafe      = (dflexDpcsss != kFiaInvalidRead) && ((dflexDpcsss & dpPhyModeStatusNotSafeBit(d.fiaIdx)) != 0u);
-	d.ddiEnabled   = (ddiBufCtl != kFiaInvalidRead) && ((ddiBufCtl & (1u << 31)) != 0u);
-	d.lanes        = laneConfigForMode(d.mode, d.pin, d.reversal);
+	d.tcPort        = tcPort;
+	d.fia           = tcPort / 2;
+	d.fiaIdx        = tcPort % 2;
+	d.fiaCold       = (dflexDpsp == kFiaInvalidRead);
+	d.picaDpAltLive = (picaIsr != kFiaInvalidRead) && ((picaIsr & picaDpAltLiveBit(tcPort)) != 0u);
+	d.picaTbtLive   = (picaIsr != kFiaInvalidRead) && ((picaIsr & picaTbtLiveBit(tcPort)) != 0u);
+	d.sdeLegacyLive = (sdeIsr  != kFiaInvalidRead) && ((sdeIsr  & sdeTcLiveBit(tcPort)) != 0u);
+	d.picaLiveMask  = decodePicaLiveStatus(picaIsr, sdeIsr, tcPort);
+	d.fiaLiveMask   = decodeLiveStatus(dflexDpsp, d.fiaIdx, d.sdeLegacyLive);
+	d.liveMask      = (uint8_t)(d.picaLiveMask | d.fiaLiveMask);
+	d.pin           = decodePinAssignment(dflexPa1, d.fiaIdx);
+	d.dpLaneMask    = dpLaneAssignmentMask(dflexDpsp, d.fiaIdx);
+
+	// Display 14.00 mode decoding:
+	// SDEISR TC bits can float high on non-legacy Type-C ports (observed on MateBook 14 2024 TC2: sde_isr bit 25).
+	// PICA DP-Alt HPD or an active FIA Pin Assignment (C..F) with non-zero DP lane assignment MUST win over SDEISR.
+	const bool fiaDpAltHint = isValidDpAltPin(d.pin) && d.dpLaneMask != 0u;
+	if (d.picaDpAltLive || fiaDpAltHint || (!d.fiaCold && (d.fiaLiveMask & kLiveDpAlt))) {
+		d.mode = TcMode::kDpAlt;
+	} else if (d.picaTbtLive || (!d.fiaCold && (d.fiaLiveMask & kLiveTbtAlt))) {
+		d.mode = TcMode::kTbtAlt;
+	} else if (!d.picaDpAltLive && !d.picaTbtLive && d.pin == PinAssignment::kNone &&
+	           d.dpLaneMask == 0u && d.sdeLegacyLive) {
+		d.mode = TcMode::kLegacy;
+	} else {
+		d.mode = TcMode::kDisconnected;
+	}
+
+	const bool bufValid    = (portBufCtl1 != kFiaInvalidRead);
+	const bool bufReversal = bufValid && ((portBufCtl1 & kPortBufReversal) != 0u);
+	d.reversal    = (d.mode == TcMode::kDpAlt && d.dpLaneMask != 0u)
+	                    ? isReversedFromDpsp(d.dpLaneMask, bufReversal)
+	                    : bufReversal;
+	d.phyOwned    = bufValid && ((portBufCtl1 & kPortBufTcOwnership) != 0u);
+	d.tbtIo       = bufValid && ((portBufCtl1 & kPortBufIoSelectTbt) != 0u);
+	d.tcssPowered = bufValid && ((portBufCtl1 & kPortBufTcssPowerState) != 0u);
+	d.phyReady    = (dflexDppms != kFiaInvalidRead && (dflexDppms & dpPhyModeStatusCompletedBit(d.fiaIdx)) != 0u) ||
+	                (bufValid && (portBufCtl1 & kPortBufSocPhyReady) != 0u);
+	d.notSafe     = (dflexDpcsss != kFiaInvalidRead) && ((dflexDpcsss & dpPhyModeStatusNotSafeBit(d.fiaIdx)) != 0u);
+	d.ddiEnabled  = (ddiBufCtl != kFiaInvalidRead) && ((ddiBufCtl & (1u << 31)) != 0u);
+	d.lanes       = laneConfigForMode(d.mode, d.pin, d.reversal);
+	if (d.mode == TcMode::kDpAlt) {
+		const uint8_t effMask = d.dpLaneMask ? d.dpLaneMask : d.lanes.laneMask;
+		d.ownedLaneMask = ownedCx0LaneMask(effMask);
+	} else if (d.mode == TcMode::kLegacy) {
+		d.ownedLaneMask = 0x3u;
+	} else {
+		d.ownedLaneMask = 0u;
+	}
 	return d;
+}
+
+// ---- Live TCSS / FIA DP-Alt PHY connect & disconnect (xelpdp_tc_phy_connect / _disconnect) -------------------------
+struct TcConnectResult {
+	bool          ok            = false;
+	int           tcPort        = -1;
+	int           fia           = -1;
+	int           fiaIdx        = -1;
+	PinAssignment pin           = PinAssignment::kNone;
+	uint8_t       dpLaneMask    = 0;
+	uint8_t       ownedLaneMask = 0;
+	uint8_t       maxLanes      = 0;
+	bool          reversed      = false;
+	bool          tcssPowered   = false;
+	bool          phyOwned      = false;
+	bool          notSafe       = false;
+	const char   *failReason    = "none";
+};
+
+// Release FIA Safe Mode (re-enter safe mode), clear TC PHY ownership & TBT IO select, and drop TCSS power request.
+// Matches Linux xelpdp_tc_phy_disconnect / icl_tc_phy_set_safe_mode(true).
+template <typename RdFn, typename WrFn>
+inline void tcPhyDisconnect(int tcPort, RdFn rd, WrFn wr) {
+	if (tcPort < 0 || tcPort > 3) return;
+	const int fia    = tcPort / 2;
+	const int fiaIdx = tcPort % 2;
+	const uint32_t dpcsssReg  = portTxDflexDpcsss(fia);
+	const uint32_t notSafeBit = dpPhyModeStatusNotSafeBit(fiaIdx);
+	const uint32_t dpcsss     = rd(dpcsssReg);
+	if (dpcsss != kFiaInvalidRead) {
+		wr(dpcsssReg, dpcsss & ~notSafeBit);
+	}
+	const uint32_t pbReg = tcPortBufCtl1(tcPort);
+	const uint32_t pb    = rd(pbReg);
+	if (pb != kFiaInvalidRead) {
+		const uint32_t cleared = pb & ~(kPortBufTcOwnership | kPortBufIoSelectTbt);
+		wr(pbReg, cleared);
+		wr(pbReg, cleared & ~kPortBufTcssPowerReq);
+	}
+}
+
+// Connect a Display 14.00 Type-C port in DP-Alt Mode (strictly fail-closed on TBT-Alt / TCCOLD / invalid Pin).
+// Follows Linux intel_tc.c xelpdp_tc_phy_connect:
+//   (a) PORT_BUF_CTL1 |= TCSS_POWER_REQUEST, poll TCSS_POWER_STATE (<= 10 ms)
+//   (b) poll PORT_BUF_CTL1 SOC_PHY_READY (<= 10 ms)
+//   (c) poll FIA DFLEXDPPMS COMPLETED bit (<= 10 ms; immediate rollback on 0xFFFFFFFF)
+//   (d) PORT_BUF_CTL1 clear IO_SELECT_TBT, set TC_PHY_OWNERSHIP
+//   (e) FIA DFLEXDPCSSS |= NOT_SAFE(fiaIdx)
+//   (f) re-read PICA/FIA/PORT_BUF_CTL1 to verify DP-Alt live & pin/lanes; rollback via tcPhyDisconnect on any failure.
+template <typename RdFn, typename WrFn, typename DelayFn>
+inline bool tcPhyConnect(int tcPort, RdFn rd, WrFn wr, DelayFn delayUs, TcConnectResult *out) {
+	TcConnectResult res = {};
+	res.tcPort = tcPort;
+	auto fail = [&](const char *reason, bool rollback) -> bool {
+		if (rollback) tcPhyDisconnect(tcPort, rd, wr);
+		res.ok         = false;
+		res.failReason = reason;
+		if (out) *out = res;
+		return false;
+	};
+
+	if (tcPort < 0 || tcPort > 3) return fail("invalid-tc-port", false);
+	const int fia    = tcPort / 2;
+	const int fiaIdx = tcPort % 2;
+	res.fia          = fia;
+	res.fiaIdx       = fiaIdx;
+
+	// Pre-flight check: DP-Alt HPD in PICA + valid Pin C..F + non-zero DP lane assignment in FIA.
+	const uint32_t pica0 = rd(kPicaInterruptIsr);
+	if (pica0 == kFiaInvalidRead) return fail("pica-invalid", false);
+	if ((pica0 & picaDpAltLiveBit(tcPort)) == 0u) {
+		return fail((pica0 & picaTbtLiveBit(tcPort)) ? "tbt-alt-unsupported" : "no-dp-alt-hpd", false);
+	}
+
+	const uint32_t dpspReg   = portTxDflexDpsp(fia);
+	const uint32_t pa1Reg    = portTxDflexPa1(fia);
+	const uint32_t dppmsReg  = portTxDflexDppms(fia);
+	const uint32_t dpcsssReg = portTxDflexDpcsss(fia);
+	const uint32_t pbReg     = tcPortBufCtl1(tcPort);
+
+	const uint32_t dpsp0 = rd(dpspReg);
+	const uint32_t pa1_0 = rd(pa1Reg);
+	if (dpsp0 == kFiaInvalidRead || pa1_0 == kFiaInvalidRead) return fail("fia-tccold", false);
+
+	const PinAssignment pin0 = decodePinAssignment(pa1_0, fiaIdx);
+	const uint8_t lanes0     = dpLaneAssignmentMask(dpsp0, fiaIdx);
+	const uint8_t owned0     = ownedCx0LaneMask(lanes0);
+	if (!isValidDpAltPin(pin0)) return fail("invalid-pin", false);
+	if (lanes0 == 0u || owned0 == 0u) return fail("no-dp-lanes", false);
+
+	constexpr uint32_t kPollStepUs = 100u;
+	constexpr uint32_t kPollMaxSteps = 100u; // 10 ms ceiling
+
+	// (a) Request TCSS power and wait for TCSS_POWER_STATE.
+	const uint32_t pb0 = rd(pbReg);
+	if (pb0 == kFiaInvalidRead) return fail("buf-ctl1-invalid", false);
+	wr(pbReg, pb0 | kPortBufTcssPowerReq);
+
+	bool powered = false;
+	for (uint32_t step = 0; step <= kPollMaxSteps; ++step) {
+		const uint32_t v = rd(pbReg);
+		if (v == kFiaInvalidRead) return fail("tcss-power-invalid", true);
+		if ((v & kPortBufTcssPowerState) != 0u) { powered = true; break; }
+		if (step < kPollMaxSteps) delayUs(kPollStepUs);
+	}
+	if (!powered) return fail("tcss-power-timeout", true);
+
+	// (b) Wait for SOC_PHY_READY.
+	bool socReady = false;
+	for (uint32_t step = 0; step <= kPollMaxSteps; ++step) {
+		const uint32_t v = rd(pbReg);
+		if (v == kFiaInvalidRead) return fail("soc-phy-invalid", true);
+		if ((v & kPortBufSocPhyReady) != 0u) { socReady = true; break; }
+		if (step < kPollMaxSteps) delayUs(kPollStepUs);
+	}
+	if (!socReady) return fail("soc-phy-ready-timeout", true);
+
+	// (c) Wait for FIA DFLEXDPPMS COMPLETED.
+	const uint32_t readyBit = dpPhyModeStatusCompletedBit(fiaIdx);
+	bool fiaReady = false;
+	for (uint32_t step = 0; step <= kPollMaxSteps; ++step) {
+		const uint32_t v = rd(dppmsReg);
+		if (v == kFiaInvalidRead) return fail("fia-dppms-invalid", true);
+		if ((v & readyBit) != 0u) { fiaReady = true; break; }
+		if (step < kPollMaxSteps) delayUs(kPollStepUs);
+	}
+	if (!fiaReady) return fail("fia-dppms-timeout", true);
+
+	// (d) Clear IO_SELECT_TBT and assert TC_PHY_OWNERSHIP.
+	const uint32_t pbOwn = rd(pbReg);
+	if (pbOwn == kFiaInvalidRead) return fail("buf-ctl1-lost", true);
+	wr(pbReg, (pbOwn & ~kPortBufIoSelectTbt) | kPortBufTcOwnership);
+
+	// (e) Exit FIA Safe Mode (NOT_SAFE = 1).
+	const uint32_t dpcsss0 = rd(dpcsssReg);
+	if (dpcsss0 == kFiaInvalidRead) return fail("fia-dpcsss-invalid", true);
+	const uint32_t notSafeBit = dpPhyModeStatusNotSafeBit(fiaIdx);
+	wr(dpcsssReg, dpcsss0 | notSafeBit);
+
+	// (f) Re-read PICA/FIA/PORT_BUF_CTL1 to guard against cable yank during handshake.
+	const uint32_t pica1   = rd(kPicaInterruptIsr);
+	const uint32_t pa1_1   = rd(pa1Reg);
+	const uint32_t dpsp1   = rd(dpspReg);
+	const uint32_t pb1     = rd(pbReg);
+	const uint32_t dpcsss1 = rd(dpcsssReg);
+	if (pica1 == kFiaInvalidRead || (pica1 & picaDpAltLiveBit(tcPort)) == 0u) {
+		return fail("dp-alt-hpd-lost", true);
+	}
+	if (pa1_1 == kFiaInvalidRead || dpsp1 == kFiaInvalidRead ||
+	    pb1 == kFiaInvalidRead || dpcsss1 == kFiaInvalidRead) {
+		return fail("fia-lost-after-own", true);
+	}
+	const PinAssignment pin1 = decodePinAssignment(pa1_1, fiaIdx);
+	const uint8_t lanes1     = dpLaneAssignmentMask(dpsp1, fiaIdx);
+	const uint8_t owned1     = ownedCx0LaneMask(lanes1);
+	const uint8_t maxLanes1  = maxLanesForPin(pin1);
+	if (!isValidDpAltPin(pin1) || lanes1 == 0u || owned1 == 0u || maxLanes1 == 0u) {
+		return fail("pin-lost-after-own", true);
+	}
+
+	res.ok            = true;
+	res.pin           = pin1;
+	res.dpLaneMask    = lanes1;
+	res.ownedLaneMask = owned1;
+	res.maxLanes      = maxLanes1;
+	res.reversed      = isReversedFromDpsp(lanes1, (pb1 & kPortBufReversal) != 0u);
+	res.tcssPowered   = (pb1 & kPortBufTcssPowerState) != 0u;
+	res.phyOwned      = (pb1 & kPortBufTcOwnership) != 0u;
+	res.notSafe       = (dpcsss1 & notSafeBit) != 0u;
+	res.failReason    = "ok";
+	if (out) *out = res;
+	return true;
 }
 
 // ---- Target mode priority & Safe Mode / Ownership state machine (intel_tc.c) ---------------------------------------

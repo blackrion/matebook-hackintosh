@@ -350,8 +350,216 @@ static void testReadOnlyDiagDecoding() {
 
 	// 6. Legacy HDMI/DP on TC4 (FIA1 idx 1) via SDEISR bit 27
 	auto dLeg = decodeTcDiagPort(3, 0u, sdeTcLiveBit(3), 0u, dpPhyModeStatusCompletedBit(1), 0u, 0u, 0u, 0u);
-	assert(dLeg.mode == TcMode::kLegacy && dLeg.lanes.maxLanes == 4u && dLeg.lanes.laneMask == 0xFu);
+	assert(dLeg.mode == TcMode::kLegacy && dLeg.lanes.maxLanes == 4u && dLeg.lanes.laneMask == 0xFu && dLeg.ownedLaneMask == 0x3u);
 	assert(!std::strcmp(tcModeName(dLeg.mode, dLeg.fiaCold), "legacy"));
+}
+
+static void testMatebook14RealSiliconVectors() {
+	// Real MateBook 14 2024 (MTL Display 14.00, TC2 = FIA0.1, SDEISR bit 25 floats high = 0x02010000).
+	constexpr uint32_t kMbSdeFloating = 0x02010000u;
+
+	assert(dpLaneAssignmentMask(0x00001010u, 1) == 0x0u);
+	assert(dpLaneAssignmentMask(0x00001310u, 1) == 0x3u);
+	assert(dpLaneAssignmentMask(0x00001C10u, 1) == 0xCu);
+	assert(dpLaneAssignmentMask(0x00001F10u, 1) == 0xFu);
+	assert(dpLaneAssignmentMask(kFiaInvalidRead, 1) == 0x0u);
+
+	assert(ownedCx0LaneMask(0x3u) == 0x1u);
+	assert(ownedCx0LaneMask(0xCu) == 0x2u);
+	assert(ownedCx0LaneMask(0xFu) == 0x3u);
+	assert(ownedCx0LaneMask(0x0u) == 0x0u);
+	assert(ownedCx0LaneMask(0x5u) == 0x0u);
+
+	assert(maxLanesForPin(PinAssignment::kC) == 4u && maxLanesForPin(PinAssignment::kE) == 4u);
+	assert(maxLanesForPin(PinAssignment::kD) == 2u && maxLanesForPin(PinAssignment::kF) == 2u);
+	assert(maxLanesForPin(PinAssignment::kNone) == 0u && maxLanesForPin(PinAssignment::kA) == 0u);
+
+	assert(isReversedFromDpsp(0xCu, false) == true);
+	assert(isReversedFromDpsp(0x3u, true) == false);
+	assert(isReversedFromDpsp(0xFu, false) == false);
+	assert(isReversedFromDpsp(0xFu, true) == true);
+
+	// 1. Empty TC2: sde_isr=02010000, pica_isr=0, dpsp=00001010, pa1=0
+	auto dEmpty = decodeTcDiagPort(1, 0u, kMbSdeFloating, 0x00001010u, 0u, 0u, 0u, 0u, 0u);
+	assert(!dEmpty.picaDpAltLive && !dEmpty.picaTbtLive && dEmpty.sdeLegacyLive);
+	assert(dEmpty.pin == PinAssignment::kNone && dEmpty.dpLaneMask == 0u);
+	assert(dEmpty.mode == TcMode::kLegacy);
+
+	// 2. Dock reversed without monitor: sde_isr=02010000, pica_isr=0, dpsp=00001c10, pa1=00000040
+	// Must decode as dp-alt (NOT legacy!), Pin D, reversed, owned CX0 lane 1 (0x2).
+	auto dRevNoMon = decodeTcDiagPort(1, 0u, kMbSdeFloating, 0x00001C10u, 0u, 0u, 0x00000040u, 0u, 0u);
+	assert(dRevNoMon.mode == TcMode::kDpAlt);
+	assert(!std::strcmp(tcModeName(dRevNoMon.mode, dRevNoMon.fiaCold), "dp-alt"));
+	assert(dRevNoMon.pin == PinAssignment::kD && dRevNoMon.dpLaneMask == 0xCu);
+	assert(dRevNoMon.ownedLaneMask == 0x2u && dRevNoMon.reversal);
+	assert(dRevNoMon.lanes.valid && dRevNoMon.lanes.maxLanes == 2u && dRevNoMon.lanes.laneMask == 0xCu);
+
+	// 3. Dock normal with monitor HPD: sde_isr=02010000, pica_isr=00020000, dpsp=00001310, pa1=00000040
+	// Must decode as dp-alt (NOT legacy!), Pin D, normal, owned CX0 lane 0 (0x1).
+	auto dNormMon = decodeTcDiagPort(1, 0x00020000u, kMbSdeFloating, 0x00001310u, 0u, 0u, 0x00000040u, 0u, 0u);
+	assert(dNormMon.mode == TcMode::kDpAlt && dNormMon.picaDpAltLive && dNormMon.sdeLegacyLive);
+	assert(!std::strcmp(tcModeName(dNormMon.mode, dNormMon.fiaCold), "dp-alt"));
+	assert(dNormMon.pin == PinAssignment::kD && dNormMon.dpLaneMask == 0x3u);
+	assert(dNormMon.ownedLaneMask == 0x1u && !dNormMon.reversal);
+	assert(dNormMon.lanes.valid && dNormMon.lanes.maxLanes == 2u && dNormMon.lanes.laneMask == 0x3u);
+}
+
+static void testTcPhyConnectDisconnect() {
+	struct MockMmio {
+		uint32_t pica = 0;
+		uint32_t dpsp = 0;
+		uint32_t pa1 = 0;
+		uint32_t dppms = 0;
+		uint32_t dpcsss = 0;
+		uint32_t buf1 = 0;
+		bool autoPowerAck = true;
+		bool autoSocReady = true;
+		bool yankOnDpcsss = false;
+		uint32_t writes = 0;
+		uint32_t delaysUs = 0;
+
+		uint32_t rd(uint32_t off) const {
+			if (off == kPicaInterruptIsr) return pica;
+			if (off == portTxDflexDpsp(0)) return dpsp;
+			if (off == portTxDflexPa1(0)) return pa1;
+			if (off == portTxDflexDppms(0)) return dppms;
+			if (off == portTxDflexDpcsss(0)) return dpcsss;
+			if (off == tcPortBufCtl1(1)) return buf1;
+			return 0u;
+		}
+		void wr(uint32_t off, uint32_t v) {
+			++writes;
+			if (off == portTxDflexDpcsss(0)) {
+				dpcsss = v;
+				if (yankOnDpcsss && (v & dpPhyModeStatusNotSafeBit(1))) pica = 0u;
+			} else if (off == tcPortBufCtl1(1)) {
+				buf1 = v;
+				if (autoPowerAck) {
+					if (v & kPortBufTcssPowerReq) buf1 |= kPortBufTcssPowerState;
+					else buf1 &= ~kPortBufTcssPowerState;
+				}
+				if (autoSocReady && (v & kPortBufTcssPowerReq)) buf1 |= kPortBufSocPhyReady;
+			}
+		}
+	};
+
+	auto runConnect = [](MockMmio &m, int tcPort, TcConnectResult *out) {
+		return tcPhyConnect(tcPort,
+			[&](uint32_t off) { return m.rd(off); },
+			[&](uint32_t off, uint32_t v) { m.wr(off, v); },
+			[&](uint32_t us) { m.delaysUs += us; },
+			out);
+	};
+	auto runDisconnect = [](MockMmio &m, int tcPort) {
+		tcPhyDisconnect(tcPort,
+			[&](uint32_t off) { return m.rd(off); },
+			[&](uint32_t off, uint32_t v) { m.wr(off, v); });
+	};
+
+	// 1. Happy path: TC2 Pin D normal (MateBook 14 2024 real dock vector)
+	{
+		MockMmio m = {};
+		m.pica = 0x00020000u;
+		m.dpsp = 0x00001310u;
+		m.pa1 = 0x00000040u;
+		m.dppms = dpPhyModeStatusCompletedBit(1);
+		m.buf1 = kPortBufIoSelectTbt; // stale TBT bit must be cleared
+		TcConnectResult res = {};
+		assert(runConnect(m, 1, &res));
+		assert(res.ok && res.tcPort == 1 && res.fia == 0 && res.fiaIdx == 1);
+		assert(res.pin == PinAssignment::kD && res.dpLaneMask == 0x3u && res.ownedLaneMask == 0x1u);
+		assert(res.maxLanes == 2u && !res.reversed);
+		assert(res.tcssPowered && res.phyOwned && res.notSafe);
+		assert((m.buf1 & kPortBufIoSelectTbt) == 0u);
+		assert((m.buf1 & kPortBufTcOwnership) != 0u);
+		assert((m.dpcsss & dpPhyModeStatusNotSafeBit(1)) != 0u);
+
+		runDisconnect(m, 1);
+		assert((m.dpcsss & dpPhyModeStatusNotSafeBit(1)) == 0u);
+		assert((m.buf1 & (kPortBufTcOwnership | kPortBufIoSelectTbt | kPortBufTcssPowerReq)) == 0u);
+	}
+
+	// 2. Happy path: TC2 Pin D reversed (dpsp=00001C10)
+	{
+		MockMmio m = {};
+		m.pica = 0x00020000u;
+		m.dpsp = 0x00001C10u;
+		m.pa1 = 0x00000040u;
+		m.dppms = dpPhyModeStatusCompletedBit(1);
+		TcConnectResult res = {};
+		assert(runConnect(m, 1, &res));
+		assert(res.ok && res.ownedLaneMask == 0x2u && res.maxLanes == 2u && res.reversed);
+	}
+
+	// 3. Happy path: TC2 Pin C 4-lane (dpsp=00001F10, pa1=0x30)
+	{
+		MockMmio m = {};
+		m.pica = 0x00020000u;
+		m.dpsp = 0x00001F10u;
+		m.pa1 = 0x00000030u;
+		m.dppms = dpPhyModeStatusCompletedBit(1);
+		TcConnectResult res = {};
+		assert(runConnect(m, 1, &res));
+		assert(res.ok && res.pin == PinAssignment::kC && res.ownedLaneMask == 0x3u && res.maxLanes == 4u && !res.reversed);
+	}
+
+	// 4. Fail-closed pre-flight checks: zero MMIO writes!
+	{
+		MockMmio m = {};
+		TcConnectResult res = {};
+		m.pica = picaTbtLiveBit(1); // TBT-Alt only
+		assert(!runConnect(m, 1, &res) && m.writes == 0u && !std::strcmp(res.failReason, "tbt-alt-unsupported"));
+
+		m.pica = 0u;
+		assert(!runConnect(m, 1, &res) && m.writes == 0u && !std::strcmp(res.failReason, "no-dp-alt-hpd"));
+
+		m.pica = picaDpAltLiveBit(1);
+		m.dpsp = kFiaInvalidRead; // TCCOLD
+		assert(!runConnect(m, 1, &res) && m.writes == 0u && !std::strcmp(res.failReason, "fia-tccold"));
+
+		m.dpsp = 0x00001310u;
+		m.pa1 = 0u; // no pin
+		assert(!runConnect(m, 1, &res) && m.writes == 0u && !std::strcmp(res.failReason, "invalid-pin"));
+	}
+
+	// 5. Mid-handshake failures MUST auto-rollback via tcPhyDisconnect
+	{
+		// TCSS power state timeout
+		MockMmio m = {};
+		m.pica = 0x00020000u; m.dpsp = 0x00001310u; m.pa1 = 0x40u; m.dppms = dpPhyModeStatusCompletedBit(1);
+		m.autoPowerAck = false;
+		TcConnectResult res = {};
+		assert(!runConnect(m, 1, &res) && !std::strcmp(res.failReason, "tcss-power-timeout"));
+		assert((m.buf1 & (kPortBufTcssPowerReq | kPortBufTcOwnership)) == 0u);
+		assert(m.delaysUs == 10000u);
+	}
+	{
+		// SOC_PHY_READY timeout
+		MockMmio m = {};
+		m.pica = 0x00020000u; m.dpsp = 0x00001310u; m.pa1 = 0x40u; m.dppms = dpPhyModeStatusCompletedBit(1);
+		m.autoSocReady = false;
+		TcConnectResult res = {};
+		assert(!runConnect(m, 1, &res) && !std::strcmp(res.failReason, "soc-phy-ready-timeout"));
+		assert((m.buf1 & (kPortBufTcssPowerReq | kPortBufTcOwnership)) == 0u);
+	}
+	{
+		// FIA DFLEXDPPMS reads 0xFFFFFFFF -> immediate rollback (0 us delay)
+		MockMmio m = {};
+		m.pica = 0x00020000u; m.dpsp = 0x00001310u; m.pa1 = 0x40u; m.dppms = kFiaInvalidRead;
+		TcConnectResult res = {};
+		assert(!runConnect(m, 1, &res) && !std::strcmp(res.failReason, "fia-dppms-invalid"));
+		assert(m.delaysUs == 0u && (m.buf1 & (kPortBufTcssPowerReq | kPortBufTcOwnership)) == 0u);
+	}
+	{
+		// Cable yank during handshake -> auto-rollback NOT_SAFE, OWNERSHIP, TCSS_POWER_REQ
+		MockMmio m = {};
+		m.pica = 0x00020000u; m.dpsp = 0x00001310u; m.pa1 = 0x40u; m.dppms = dpPhyModeStatusCompletedBit(1);
+		m.yankOnDpcsss = true;
+		TcConnectResult res = {};
+		assert(!runConnect(m, 1, &res) && !std::strcmp(res.failReason, "dp-alt-hpd-lost"));
+		assert((m.dpcsss & dpPhyModeStatusNotSafeBit(1)) == 0u);
+		assert((m.buf1 & (kPortBufTcssPowerReq | kPortBufTcOwnership | kPortBufIoSelectTbt)) == 0u);
+	}
 }
 
 int main() {
@@ -361,6 +569,8 @@ int main() {
 	testSafeModeAndOwnershipStateMachine();
 	testHdmiGmbusAndScdcThresholds();
 	testReadOnlyDiagDecoding();
+	testMatebook14RealSiliconVectors();
+	testTcPhyConnectDisconnect();
 	std::puts("mtl_tc_test PASS");
 	return 0;
 }

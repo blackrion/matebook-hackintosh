@@ -274,6 +274,78 @@ static void testSecondFb()
 	CHECK(!sameTiming(t, u), "sameTiming sees the sync polarity");
 }
 
+static void testMtlDisplay14_00()
+{
+	// 1. xelpdp_is_only_pipe_per_dbuf_bank & MBUS_DBOX_CTL (Display 14.00 vs BMG 14.01)
+	CHECK(xelpdpIsOnlyPipePerDbufBank(0, 1), "pipe A alone");
+	CHECK(xelpdpIsOnlyPipePerDbufBank(0, 3) && xelpdpIsOnlyPipePerDbufBank(1, 3), "pipe A + pipe B each own a bank");
+	CHECK(!xelpdpIsOnlyPipePerDbufBank(0, 9), "pipe A + pipe D share bank 0");
+	CHECK(!xelpdpIsOnlyPipePerDbufBank(1, 6), "pipe B + pipe C share bank 1");
+	// BMG 14.01 stays unchanged (bits 15:14 = 0); MTL 14.00 sets 8 credits (3<<14) or 4 credits (2<<14).
+	EQ(mbusDboxCtl(true, false), 0x01030A4Cu);
+	EQ(mbusDboxCtl(false, false), 0x01030A48u);
+	EQ(mbusDboxCtl(true, true, true), 0x0103CA4Cu);
+	EQ(mbusDboxCtl(false, true, true), 0x0103CA48u);
+	EQ(mbusDboxCtl(false, true, false), 0x01038A48u);
+
+	// 2. MTL memory bandwidth (mtl_sa_info: LPDDR5 16-bit max 8 ch, DDR5 32-bit max 4 ch, 38 GB/s cap, 10% derating, 60% peak)
+	// LPDDR5 (type 2), 8 channels, 2 QGV points: dclk field 192 -> 3200 MHz -> peak = 8 * 2 * 3200 = 51200 MB/s,
+	// maxDe = min(38000, 51200 * 60 / 100 = 30720) = 30720 MB/s.
+	const uint32_t lp5Qgv[8] = { 192, 96 };
+	EQ(deratedBwMBps(2u << 8 | 8u << 4 | 2u, lp5Qgv, 8, true), 30720);
+	// DDR5 (type 1), 4 channels (4 B/ch), dclk field 240 -> 4000 MHz -> peak = 64000, maxDe = min(38000, 38400) = 38000.
+	const uint32_t ddr5Qgv[8] = { 240, 120 };
+	EQ(deratedBwMBps(2u << 8 | 4u << 4 | 1u, ddr5Qgv, 8, true), 38000);
+	// Unknown / invalid / empty QGV returns 0 (never falsely rejects).
+	EQ(deratedBwMBps(0xFFFFFFFFu, lp5Qgv, 8, true), 0);
+	EQ(deratedBwMBps(2u << 8 | 8u << 4 | 7u, lp5Qgv, 8, true), 0);
+	EQ(deratedBwMBps(0u, lp5Qgv, 8, true), 0);
+
+	// 3. MTL computePlan: Pipe A DDB > 2048 (joined S1..S4) triggers aNeedsDdbShrink on MTL (still kDdbA on BMG)
+	LiveState s = liveA();
+	// MateBook 14 2024 eDP on PORT_A (ddiSel=1), Pipe A DDB 0..4063 + cursor 4064..4095
+	s.funcCtl = (s.funcCtl & ~(0xFu << 27)) | (1u << 27);
+	s.planeBufCfg = ddbReg(Ddb{ 0, 4064 });
+	s.curBufCfg = ddbReg(Ddb{ 4064, 4096 });
+	s.memGlobal = 2u << 8 | 8u << 4 | 2u;
+	s.qgvLow[0] = 192; s.qgvLow[1] = 96;
+
+	// BMG rejects DDB > 2048 with kDdbA
+	Request qBmg = { 1, 4, k1080, 810000, 2, false, 0 };
+	Plan pl = {};
+	EQ(computePlan(s, qBmg, &pl), kDdbA);
+	EQ(pl.aNeedsDdbShrink, 0);
+
+	// MTL accepts with aNeedsDdbShrink=1, MTL DBOX credits, and live CDCLK limit
+	Request qMtl = { 1, 4, k1080, 810000, 2, true, 480000 };
+	EQ(computePlan(s, qMtl, &pl), kOk);
+	EQ(pl.aKeepsDdb, 0);
+	EQ(pl.aNeedsDdbShrink, 1);
+	EQ(pl.a.dbox, 0x0103CA4Cu);
+	EQ(pl.b.dbox, 0x0103CA48u);
+	EQ(pl.cdclkLimitKhz, 480000);
+	EQ(pl.bwMBps, 30720);
+	// Pin D 2-lane link selection for 1080p60: HBR1 x2 (540000 kB/s >= 445500 kB/s)
+	EQ(pl.b.link.rate, 270000);
+	EQ(pl.b.link.lanes, 2);
+
+	// Live CDCLK limit enforcement on MTL: 4K60 (533250 kHz -> minCdclk 266625 kHz) fails at 172800 kHz CDCLK
+	Timing k4k60 = { 533250, 3840, 3888, 3920, 4000, 2160, 2163, 2168, 2222, true, false };
+	Request qLowCdclk = { 1, 4, k4k60, 810000, 2, true, 172800 };
+	EQ(computePlan(s, qLowCdclk, &pl), kCdclk);
+	Request qOkCdclk = { 1, 4, k4k60, 810000, 2, true, 480000 };
+	EQ(computePlan(s, qOkCdclk, &pl), kOk);
+	EQ(pl.b.link.rate, 810000);
+	EQ(pl.b.link.lanes, 2);
+
+	// Bank-change (Pipe A on pipe 1 moving offset 0 -> 2048) MUST still be rejected with kDdbA even on MTL
+	LiveState sBankMove = s;
+	sBankMove.pipeA = 1;
+	Request qBankMove = { 0, 4, k1080, 810000, 2, true, 480000 };
+	EQ(computePlan(sBankMove, qBankMove, &pl), kDdbA);
+	EQ(pl.aNeedsDdbShrink, 0);
+}
+
 int main()
 {
 	testSecondFb();
@@ -284,6 +356,7 @@ int main()
 	testWm();
 	testPmdemand();
 	testPlan();
+	testMtlDisplay14_00();
 	printf("plan_test: %d checks, %d failed\n", checks, fails);
 	return fails ? 1 : 0;
 }
