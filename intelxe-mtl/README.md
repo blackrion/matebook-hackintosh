@@ -4,7 +4,7 @@ This tree supports two development tracks. The upstream discrete GPU baseline is
 
 Start with the [Meteor Lake platform guide](docs/platforms/mtl/README.md) and [120 Hz / zero-copy frame guide](docs/platforms/mtl/120hz-and-zerocopy.md) for active `8086:7D55` implementation status, firmware pins (`mtl_guc_70.bin`, `mtl_huc_gsc.bin`), and validation limits. Root-repository CI (`.github/workflows/ci.yml`) runs offline verification, ASAN/UBSan host tests, and the full 5-kext + userspace build matrix on `macos-26-intel`. The upstream B580 instructions and measurements below remain preserved for the discrete platform.
 
-**English** · [Türkçe](README.tr.md)
+**English**
 
 > [!NOTE]
 > **Built with AI.** This project is developed with AI assistance. The code in this repository (the kernel driver, the
@@ -17,11 +17,6 @@ runs Mesa's Vulkan driver (ANV) on top of it, and implements Metal on Vulkan, so
 and VideoToolbox video run on the Intel card. Today it runs on the **Arc B580** on **macOS 26 Tahoe** (x86_64,
 OpenCore); the **Arc B570**, the same chip, is not tested by us but works by a user's report (issue #1, on an AMD
 Ryzen 5 5600 with a B550 board).
-
-<p align="center">
-  <img src="docs/images/about-this-mac.png" width="27%" alt="About This Mac showing the Intel Arc B580 with 12 GB">
-  <img src="docs/images/desktop.png" width="71%" alt="The macOS desktop composited on the Arc B580">
-</p>
 
 | | On the Arc B580 (macOS 26.7.1) |
 |---|---|
@@ -54,37 +49,7 @@ by step: [DESIGN-platforms.md, "How to enable another BMG card"](docs/design/DES
 
 ## Install
 
-You prepare everything from Windows, Linux or macOS; no Mac is needed. The full guide is
-[`release/README-INSTALL.md`](release/README-INSTALL.md) (also in each package). In short:
-
-1. Install macOS with a plain OpenCore EFI ([Dortania's guide](https://dortania.github.io/OpenCore-Install-Guide/); the
-   test machine's configuration without its serial numbers is in [`efi/sample-z790/`](efi/sample-z790/)).
-   The installer runs on the card's firmware output, without acceleration; no integrated GPU is needed.
-2. In `config.plist`: SIP, the AMFI boot-arg, two quirks and `ReconnectGraphicsOnConnect = false` (otherwise
-   OpenCore's RELEASE build panics the boot). On Windows, **IntelXe Manager for Windows** makes these changes for you
-   (see step 4).
-3. On macOS: the **IntelXe Manager** app from [Releases](../../releases) downloads the package for your version and
-   installs it, or run `sudo ./install.sh --apply` from the package yourself. Either checks your setup first, backs up
-   what it replaces and can undo the install.
-4. In the EFI: `IntelXe.kext` and an ACPI table with your card's path, then reboot with the monitor on the card. The
-   app's EFI page or `efi.sh` does it from macOS on the PC (it adapts the table to your card's ACPI path, and on a
-   12th-14th gen hybrid Intel CPU or a Core Ultra 200S/200V adds `HybridPM.kext` below Lilu). From Windows,
-   **IntelXe Manager for Windows**
-   (`IntelXeManager-VERSION-win-x64.zip`, new in 0.1.5; [`windows/`](windows/README.md)) does it in the EFI you choose,
-   showing each plan before it changes anything; `IntelXe-EFI.ps1` (in `-efi.zip`) is the scripted way. All of them
-   make the same changes from one set of rules (`efi-rules.json`), back up the EFI first and change only what the
-   driver needs. The Windows app is not code-signed: Windows names it an unknown publisher, so check its SHA-256
-   against the release's list (`README-INSTALL.md`, *On Windows*); it asks for administrator rights only for disks (an
-   EFI partition, a USB stick).
-
-The IntelXe Manager app's setup assistant walks through these steps from a fresh macOS install to a tested driver;
-[`docs/QUICKSTART.md`](docs/QUICKSTART.md) is that way on one page.
-
-Starting from a Windows PC with the card in it? [`docs/WINDOWS-GUIDE.md`](docs/WINDOWS-GUIDE.md) goes step by step
-with IntelXe Manager for Windows (0.1.5): check the PC, the BIOS settings, an OpenCore EFI built for the PC, the macOS
-installer stick, the install, then the driver.
-
-Later releases install over the old one from the app's Driver page.
+For Meteor Lake (`8086:7D55`) deployment and validation, follow [`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md) and [`tools/mtl/xe-mtl.sh`](tools/mtl/xe-mtl.sh). Upstream discrete B580 packaging artifacts (IntelXe Manager macOS/Windows apps, sample Z790 EFI, and release packaging templates) have been pruned from this fork; [`docs/QUICKSTART.md`](docs/QUICKSTART.md) summarizes the discrete setup flow.
 
 To build everything yourself, see [Building from source](#building-from-source).
 
@@ -95,12 +60,7 @@ To build everything yourself, see [Building from source](#building-from-source).
 - **Metal:** apps, Chrome and games; the Metal 3 feature set including ray tracing (acceleration structures, ray
   queries, curves) through Mesa's `intel-rt`. Translated shaders are cached on disk and survive reboots and driver
   updates.
-- **OpenGL and OpenCL** through Apple's GL-over-Metal and OpenCL-over-Metal (the default). OpenGL also runs through
-  Mesa's Zink for applications that open their context with GLFW/EGL (LWJGL 3 games such as Minecraft): the optional
-  `-zink-gl.zip` ([`zink-gl/`](zink-gl/README.md)). Experimental: native CGL/NSOpenGL apps through Zink, one app at a
-  time (`cglzink-app.sh`; GZDoom MAP01 uncapped ~1910 fps against ~1600 on Apple's OpenGL), or all of them at once
-  with a switch that is off by default (`zink-gl/install.sh --global-gl on`, or the app's Zink page with its list of
-  applications; on the B580 Chess drew through Zink while Apple's own apps, Safari and Electron apps stayed out).
+- **OpenGL and OpenCL** through Apple's GL-over-Metal and OpenCL-over-Metal (the default). (Upstream's optional Zink OpenGL packaging was pruned from this fork.)
 - **Vulkan for games (experimental, not yet tried with Wine on the hardware):** the optional `-vulkan.zip`
   ([`vulkan/`](vulkan/README.md)) gives Wine's DXVK (Direct3D 8-11) and vkd3d-proton (Direct3D 12) the driver's Vulkan
   (ANV) directly instead of MoltenVK -> Metal, one game at a time (`intelxe-vk run wine game.exe`); a helper installs
@@ -119,18 +79,6 @@ To build everything yourself, see [Building from source](#building-from-source).
   applications for the every-OpenGL-application switch), HiDPI, GPU tests, a Monitor page (clock, temperature, power,
   frames and how full the CPU-visible 1 GB window is) with a menu bar item, and diagnostics reports. It installs a
   release it downloads only when the release's signature checks out.
-
-<p align="center">
-  <img src="docs/images/manager-overview.png" width="32%" alt="IntelXe Manager: the Overview page with the driver working">
-  <img src="docs/images/manager-monitor.png" width="32%" alt="IntelXe Manager: the Monitor page with clock, temperature, power, video memory and the CPU-visible window">
-  <img src="docs/images/manager-zink.png" width="32%" alt="IntelXe Manager: the Zink page with the switch for every OpenGL application and its list">
-</p>
-<p align="center">
-  <img src="docs/images/safari-webgpu.png" width="80%" alt="Safari's WebGPU on the Arc B580: the webgpu-samples Deferred Rendering sample">
-</p>
-
-*IntelXe Manager's Overview, Monitor and Zink pages, and Safari's WebGPU drawing the Deferred Rendering sample on the
-B580.*
 
 ### Known issues
 
@@ -206,14 +154,7 @@ The Metal plugin, the shader translator and the two NMX kexts come from
 
 ## Project status
 
-The goal is Intel GPUs on macOS in general. This tree maintains two verified tracks: the upstream **Arc B580** (BMG-G21 discrete GPU) baseline and the active **Meteor Lake Xe-LPG (`8086:7D55`)** UMA + 120 Hz eDP bring-up ([`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md)). The table in [docs/PLATFORMS.md](docs/PLATFORMS.md) lists per-platform evidence for both tracks (the SVG below remains the upstream B580 snapshot): 🟩 works, verified on the named device · 🟨 partial or same code path, untested on that platform · ⬜ not yet · — not offered by Intel either.
-
-![Intel GPU platforms](docs/parity/svg/platforms.svg)
-
-Code-level progress against Linux `xe` (measured, not estimated): [docs/parity](docs/parity/README.md);
-its history: [docs/parity/HISTORY.md](docs/parity/HISTORY.md); next steps: [docs/ROADMAP.md](docs/ROADMAP.md).
-
-![xe uAPI coverage](docs/parity/svg/uapi.svg)
+The goal is Intel GPUs on macOS in general. This tree maintains two verified tracks: the upstream **Arc B580** (BMG-G21 discrete GPU) baseline and the active **Meteor Lake Xe-LPG (`8086:7D55`)** UMA + 120 Hz eDP bring-up ([`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md)). The table in [docs/PLATFORMS.md](docs/PLATFORMS.md) lists per-platform evidence for both tracks: 🟩 works, verified on the named device · 🟨 partial or same code path, untested on that platform · ⬜ not yet · — not offered by Intel either. Next steps: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Building from source
 
@@ -226,15 +167,11 @@ its history: [docs/parity/HISTORY.md](docs/parity/HISTORY.md); next steps: [docs
 | `mesa/` | Mesa changes: `intelxe.diff` on upstream `f01e9b07a91` (`apply.sh`, `configure.sh`), and the same changes as a patch series |
 | `user/` | `xemac` (user side of the uAPI), tests and tools |
 | `videotoolbox/` | VideoToolbox decoder and encoders; `ffmpeg/` (patches and configure line of the shared FFmpeg libraries) |
-| `release/` | the installer and install guide of the release packages (`templates/`, filled in by `package.sh`) |
-| `app/` | the IntelXe Manager app |
-| `zink-gl/` | the optional Zink OpenGL package; `cgl/`: native OpenGL apps through Zink (experimental) |
+| `release/` | `nvmtl-allow.txt` (used by root release workflow) and `install.sh` (guard fixture for `tools/mtl/test_xe_mtl.sh`) |
 | `vulkan/` | the optional native Vulkan provider for Wine/DXVK/vkd3d-proton and `intelxe-vk` (experimental) |
-| `windows/` | IntelXe Manager for Windows (`app/`, WinUI 3, C#) and `IntelXe-EFI.ps1`, the EFI tools for Windows |
-| `tools/` | diagnostics reports (`report/`), `clbench`, the parity tables |
+| `tools/` | Meteor Lake CLI (`mtl/`), Vulkan CTS (`cts/`), quality (`quality/`), Vulkan env (`vulkan/`), workaround audit (`waaudit/`), translator compare (`xlate-compare/`), code nav (`clangd/`, `cflow/`) |
 | `firmware/` | `fetch.sh` for the GuC/HuC firmware |
-| `efi/` | OpenCore notes and `SSDT-ARCOFF.dsl` |
-| `docs/` | measurements (`devices/b580.md`), platform table, roadmap, licensing, design notes |
+| `docs/` | Meteor Lake guide (`platforms/mtl/`), measurements (`devices/b580.md`), platform table, roadmap, licensing, design notes |
 
 Order: `firmware/fetch.sh` → `kernel/IntelXe/build.py` (MacKernelSDK) → Mesa (`mesa/README.md`) →
 `nullmoth/build/build-intelxe.sh` with `ANV_DYLIB` set → the codecs (`videotoolbox/README.md`). Each script states what
@@ -273,12 +210,7 @@ private builds were called B580.
 
 ## Reporting a problem
 
-Open an issue with the bug template and a report from IntelXe Manager's Report page (turn on *Administrator mode*
-for the full report; it takes about 12 s). The report removes serial numbers, UUIDs, MAC addresses and user names
-first; please do not post raw system reports. Without the app, for example over SSH, `tools/report/collect-macos.sh`
-makes the same report. If macOS does not start, turn on boot
-logging in the EFI (the apps' EFI pages, `efi.sh --bootlog-apply`, `IntelXe-EFI.ps1 -Plan bootlog`); the report
-(`--boot-logs`, `-BootLogs`) then collects OpenCore's logs and the panics it saved.
+Use `./hacktion status` from the monorepo root or `bash intelxe-mtl/tools/mtl/xe-mtl.sh report` to collect read-only diagnostics. Remove serial numbers, UUIDs, MAC addresses and user names before sharing logs.
 
 ## Licence
 

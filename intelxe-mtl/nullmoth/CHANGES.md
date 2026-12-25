@@ -41,9 +41,7 @@ that the IntelXe stack uses, with our modifications applied.
   the 3.1 merge: e09445e is the commit the 3.1 entry above names de9dbcd, and the other hashes there no longer resolve either
   (cb6029b is now 71aa2a2, b197372 566190b). The plugin section below lists what was adapted.
 - **Our work:** one commit on a local branch `b580` (`428ca50`, "NMXAccel for the Arc B580: class-name header, no NVIDIA headers, B580-only personality"), plus working-tree changes made 2026-10-28/30. Both are included here; the repository history records each installed state.
-- **Recorded diff:** `b580-changes-vs-6e37546.diff` is the diff of these directories against the base commit as it
-  stood on 2026-10-30, with the names of that time (the stack was renamed from B580 to IntelXe on 2026-11-05). It is a
-  record and is not updated: later changes, the rename included, are in the files here and in the repository history.
+- **Recorded diff:** The historical `b580-changes-vs-6e37546.diff` (2026-10-30 snapshot before the B580 → IntelXe rename) was pruned from the working tree in Wave 2 and remains preserved in git history; all changes are tracked in the files here and in the repository history.
 
 ## Why a copy and not a subtree
 
@@ -54,7 +52,7 @@ A `git subtree` would bring the full upstream history and all of those component
 A copy of the four components gives us:
 - a self-contained build;
 - the pinned base commit;
-- this file and the diff, which record our changes exactly.
+- this file and the repository history, which record our changes.
 
 ## What is included
 
