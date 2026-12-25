@@ -3,14 +3,6 @@
 
 #include <stdint.h>
 
-static inline int flmh_smc_sample_fresh(uint64_t now, uint64_t sample_ns) {
-    return sample_ns && now >= sample_ns && now - sample_ns <= 10000000000ULL;
-}
-
-static inline int flmh_smc_gt_fresh(uint64_t now, uint64_t sample_ns) {
-    return flmh_smc_sample_fresh(now, sample_ns);
-}
-
 static inline int flmh_smc_gt_temp(uint32_t raw, int tjmax, int *valid) {
     const int ok = tjmax > 0 && raw != 0xffffffffu && (raw & 0x80000000u) != 0;
     if (valid) *valid = ok;
@@ -81,11 +73,6 @@ static inline int16_t flmh_smc_sp96(uint32_t mw) {
     return (int16_t)q;
 }
 
-static inline uint16_t flmh_smc_fpe2(uint32_t rpm) {
-    if (rpm > 16383u) rpm = 16383u;
-    return (uint16_t)(rpm * 4u);
-}
-
 /* IEEE-754 binary32 for an integer value (fan RPM on T2/MacBookPro16,1), without FPU. */
 static inline uint32_t flmh_smc_flt_u32(uint32_t v) {
     if (!v) return 0;
@@ -122,7 +109,4 @@ static inline uint16_t flmh_smc_be16(uint16_t v) {
     const uint16_t u = (uint16_t)v;
     return (uint16_t)((u >> 8) | (u << 8));
 }
-
-
-static inline uint64_t flmh_age_ms(uint64_t now, uint64_t last) { return last && last <= now ? (now-last)/1000000ULL : ~0ULL; }
 #endif

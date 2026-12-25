@@ -1,20 +1,29 @@
 """Replay 120 Hz recordings, or explicitly capture a visible burst without Instruments."""
 import argparse
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
-import struct
+from collections import defaultdict
 import json
 import math
 import os
 from pathlib import Path
 from statistics import median
+import struct
 import subprocess
 import sys
 import tempfile
-import time
 import xml.etree.ElementTree as ET
 
+from deadline_trace import (
+    PRESENT,
+    PRODUCER,
+    SHARED,
+    deadline_stats,
+    deadlines,
+    sample_deadlines,
+    trace_table,
+)
 import native_mac_gate as gate
+from v2_join import V2_HEADER, V2_ROWS, completion_segments, join_v2, read_v2
 
 CPU = ("target", "wake", "acquire", "acquired", "commit", "committed")
 STAGES = ("wake_late", "wake_to_draw", "next_drawable", "encode_and_prepare", "commit_call")
@@ -344,248 +353,6 @@ def join_driver(report, path, pid):
                               if valid(points.get(a)) and valid(points.get(b))}
     report["driver"] = dict(events=count, joined=len(used), lost=newest-count, pid=pid,
                             gpu_after_fence=sum("gpu_after_fence_us" in f for f in report["frames"]))
-
-
-V2_HEADER = struct.Struct("<8I4Q")
-V2_ROWS = {"nmxaccel_present_join_v2": struct.Struct("<12Q"),
-           "intelxefb_present_join_v2": struct.Struct("<8Q"),
-           "dependency_trace_v2": struct.Struct("<12Q8I"),
-           "completion_trace_v2": struct.Struct("<16Q16I")}
-
-
-def read_v2(path, row):
-    """Read one sysctl -b snapshot. A zero or stale retained slot is a torn snapshot."""
-    raw = path.read_bytes()
-    if len(raw) < 64:
-        raise ValueError("short_header")
-    magic, version, size, stride, cap, flags, num, den, first, last, dropped, epoch = V2_HEADER.unpack_from(raw)
-    if ((magic, version, size, stride, flags, num, den) != (0x32564558, 2, 64, row.size, 0, 1, 1)
-            or not epoch or not 0 < cap <= 65536 or len(raw) != 64 + cap*stride
-            or first != (max(1, last-cap+1) if last else 0)):
-        raise ValueError("invalid_header")
-    rows = []
-    for seq in range(first, last+1) if last else ():
-        values = row.unpack_from(raw, 64 + ((seq-1) % cap)*stride)
-        if values[0] != seq:
-            raise ValueError("missing_or_overwritten")
-        rows.append(values)
-    return epoch, dropped, rows
-
-
-def completion_segments(rows, rejected):
-    """Compute intervals in their native clock domains, with no MSI causality claim."""
-    samples, observed, waits = [], defaultdict(list), defaultdict(list)
-    for r in rows:
-        key = r[2], r[22]
-        if r[23] not in (11, 12, 13):
-            continue
-        if not r[21] or r[2] != (r[21] << 32 | r[20]) or r[24] & 6:
-            rejected["ambiguous_completion"] += 1
-            continue
-        if r[23] == 11:
-            observed[key].append(r[1])
-        elif r[23] == 13:
-            if r[24] & 8 and not r[31] and 0 < r[9] <= r[10] <= r[11] <= r[12] <= r[13]:
-                waits[key].append(r)
-        elif r[30] and not r[24]:
-            ticks = [r[31], *r[16:20]]
-            delta = [(b-a) & 0xffffffff for a, b in zip(ticks, ticks[1:])]
-            if max(delta) >= 1 << 31:
-                rejected["invalid_gpu_order"] += 1
-                continue
-            samples.append(dict(queue=r[2], seq=r[22], submit_to_start_us=delta[0]*1e6/r[30],
-                                gpu_us=sum(delta[1:])*1e6/r[30]))
-    for key, group in waits.items():
-        if len(group) != 1 or len(observed[key]) != 1:
-            rejected["non_unique_observation"] += 1
-            continue
-        r, at = group[0], observed[key][0]
-        if r[9] <= at <= r[10]:
-            samples.append(dict(queue=key[0], seq=key[1], observed_to_resume_us=(r[10]-at)/1000,
-                                client_lock_us=(r[12]-r[11])/1000))
-    return samples
-
-
-def join_v2(root, context):
-    """Run-local evidence only. Never infer a compositor edge or join by time."""
-    snapshots, rejected = {}, Counter()
-    for name, row in V2_ROWS.items():
-        path = root/(name+".bin")
-        if not path.exists():
-            continue
-        try:
-            epoch, drops, rows = read_v2(path, row)
-            snapshots[name] = epoch, rows
-            if drops:
-                rejected[name+"_dropped"] += drops
-        except (OSError, ValueError) as exc:
-            rejected[str(exc)] += 1
-    if not snapshots and not rejected:
-        return
-    nmx, fb, deps, jobs = (snapshots.get(k, (None, [])) for k in V2_ROWS)
-    flips, fences = [], []
-    by_cookie = defaultdict(list)
-    for row in fb[1]:
-        by_cookie[row[1]].append(row)
-    cookies = Counter(r[1] for r in nmx[1])
-    tokens = Counter(r[2] for r in nmx[1])
-    frames = Counter((r[2], r[4], r[5]) for r in fb[1])
-    records = Counter((r[2], r[4], r[3]) for r in fb[1])
-    for _, cookie, token, sid, producer, tid, arm, live, marked, settled, status, kind in nmx[1]:
-        if not (cookie and token and sid and 0 < arm <= live and not status and kind == 2):
-            rejected["invalid_callback"] += 1
-            continue
-        if cookies[cookie] != 1 or tokens[token] != 1 or len(by_cookie[cookie]) != 1:
-            rejected["missing_or_ambiguous_cookie"] += 1
-            continue
-        _, _, epoch, seq, pipe, hw, present, flags = by_cookie[cookie][0]
-        if (not epoch or not seq or pipe >= 4 or hw > 0xffffffff or present != 1
-                or not flags & 2048 or flags & ~0xc1f or frames[epoch, pipe, hw] != 1
-                or records[epoch, pipe, seq] != 1):
-            rejected["invalid_present"] += 1
-            continue
-        flips.append(dict(cookie=cookie, token=token, sid=sid, epoch=epoch, pipe=pipe,
-                          hw_frame=hw, record_seq=seq))
-
-    # Identity here is a particular imported sync object point and its actual
-    # source fence. SID alone cannot establish an app or backing instance.
-    imports, outputs = defaultdict(list), defaultdict(list)
-    def key(r):
-        return (r[10], r[11], r[5], *r[12:15])
-    for r in deps[1]:
-        if r[18] == 1:
-            imports[key(r)].append(r)
-        elif r[18] == 3:
-            outputs[r[10], r[2]].append(r)
-    if jobs[0] and jobs[0] != deps[0]:
-        rejected["device_epoch_mismatch"] += 1
-    else:
-        for r in deps[1]:
-            if r[18] != 2 or key(r) not in imports:
-                continue
-            src, dst = imports[key(r)], outputs[r[10], r[2]]
-            if len(src) != 1 or len(dst) != 1:
-                rejected["ambiguous_dependency"] += 1
-                continue
-            a, b = src[0], dst[0]
-            if (not all((a[4], a[5], a[10], a[11], a[13], r[2], b[16]))
-                    or not a[0] < r[0] < b[0] or a[1] > r[1]
-                    or a[8] != r[8] or a[8] != (a[13] << 32 | a[12])
-                    or b[9] != (b[16] << 32 | b[15])):
-                rejected["invalid_dependency"] += 1
-                continue
-            fences.append(dict(sid=a[4], ticket=a[3], sync=a[11], point=a[5],
-                               producer=a[8], seq=a[14], consumer=b[9], out_seq=b[17],
-                               same_queue=a[8] == b[9]))
-    def evidence(rows):
-        return dict(status="VERIFIED" if rows else "UNVERIFIED", matches=rows)
-    segments = completion_segments(jobs[1], rejected)
-    context.update(nmx_fb_join=evidence(flips), surface_fence_join=evidence(fences),
-                   composition_join=dict(status="UNVERIFIED"), join_rejections=dict(rejected),
-                   completion_segments=segments,
-                   completion_events=dict(Counter(str(r[23]) for r in jobs[1])))
-
-
-def trace_table(text, required):
-    lines = [line.split() for line in text.splitlines() if line.strip()]
-    if not lines or not required.issubset(lines[0]) or len(set(lines[0])) != len(lines[0]):
-        raise ValueError("invalid deadline trace header")
-    rows = []
-    for fields in lines[1:]:
-        if len(fields) != len(lines[0]):
-            raise ValueError("truncated deadline trace")
-        rows.append(dict(zip(lines[0], map(int, fields))))
-    return rows
-
-
-SHARED = {"surface", "token", "enter_ns", "deadline_ns", "arm_ns", "live_ns", "cause"}
-PRESENT = SHARED | {"ready_ns", "hw_frame", "phase_known", "phase_miss"}
-PRODUCER = SHARED | {"marked_ns", "settled_ns", "worker_ready_ns"}
-
-
-def deadline_stats(frames):
-    samples = defaultdict(list)
-    for frame in frames:
-        for stage, value in frame["stages_us"].items():
-            samples[stage].append(value)
-    result = {}
-    for stage, values in samples.items():
-        values.sort()
-        n = len(values)
-        result[stage] = dict(n=n, p50=median(values), p95=values[math.ceil(.95*n)-1],
-                             p99=values[math.ceil(.99*n)-1], max=values[-1])
-    return result
-
-
-def deadlines(present, producer, after_ns=0):
-    """System-wide ring evidence. A multi-scan interval alone proves no dropped frame."""
-    rows = trace_table(present, PRESENT)
-    producers = defaultdict(list)
-    for row in trace_table(producer, PRODUCER):
-        producers[row["token"]].append(row)
-    counts = Counter(row["token"] for row in rows)
-    frames, rejected = [], Counter()
-    previous = None
-    for row in rows:
-        token = row["token"]
-        scans = None
-        if previous and row["live_ns"] > previous["live_ns"]:
-            delta = (row["hw_frame"] - previous["hw_frame"]) & 0xffffffff
-            if 0 < delta < 2**31:
-                scans = delta
-        previous = row
-        if row["live_ns"] <= after_ns:
-            continue
-        if token <= 0 or counts[token] != 1 or len(producers[token]) != 1:
-            rejected["missing_or_ambiguous_token"] += 1
-            continue
-        other = producers[token][0]
-        if (any(row[k] != other[k] for k in SHARED)
-                or row["ready_ns"] != other["worker_ready_ns"]):
-            rejected["inconsistent_snapshot"] += 1
-            continue
-        enter, due, ready, arm, live = (row[k+"_ns"] for k in
-                                        ("enter", "deadline", "ready", "arm", "live"))
-        mark, settled = other["marked_ns"], other["settled_ns"]
-        if not (0 < enter <= ready <= arm <= live and due > 0):
-            rejected["invalid_timestamps"] += 1
-            continue
-        stages = dict(enter_to_due=(due-enter)/1000, worker_ready_to_arm=(arm-ready)/1000,
-                      arm_to_live=(live-arm)/1000)
-        if 0 < settled <= ready:
-            stages.update(settled_overdue=max(0, settled-due)/1000,
-                          settled_to_worker_ready=(ready-settled)/1000)
-            if 0 < mark <= settled:
-                stages["marked_to_settled"] = (settled-mark)/1000
-        miss = bool(row["phase_miss"]) if row["phase_known"] else None
-        if miss is None:
-            category = "unknown_phase"
-        elif miss:
-            category = {1: "enter_miss", 2: "producer_miss", 3: "arm_miss"}.get(
-                row["cause"], "other_miss")
-        else:
-            category = "multi_scan_no_miss" if scans and scans > 1 else "on_time"
-        frames.append(dict(token=token, surface=row["surface"], scans=scans, phase_miss=miss,
-                           category=category, cause=row["cause"], stages_us=stages))
-    misses = [f for f in frames if f["phase_miss"]]
-    return dict(scope="system", joined=len(frames), rejected=dict(rejected),
-                categories=dict(Counter(f["category"] for f in frames)), phase_misses=len(misses),
-                all_us=deadline_stats(frames), phase_miss_us=deadline_stats(misses), frames=frames)
-
-
-def sample_deadlines(seconds):
-    if not 0 < seconds <= 60:
-        raise ValueError("expected 0 < seconds <= 60")
-    def snapshot(name):
-        return subprocess.check_output(["sysctl", "-n", "debug.nmxaccel_"+name+"_trace"], text=True)
-    before = trace_table(snapshot("present"), PRESENT)
-    cutoff = max((r["live_ns"] for r in before), default=0)
-    time.sleep(seconds)
-    present = snapshot("present")
-    result = deadlines(present, snapshot("producer"), cutoff)
-    result["baseline_overwritten"] = bool(cutoff and not any(
-        r["live_ns"] == cutoff for r in trace_table(present, PRESENT)))
-    return result
 
 
 def analyze(path):

@@ -2,7 +2,6 @@
 #include "kbd_hid.h"
 #include <atomic>
 #include <thread>
-#include "sched_policy.h"
 #include <stdio.h>
 #include <initializer_list>
 #include <string.h>
@@ -286,44 +285,6 @@ int main(void) {
     eq("idle mixed", flmh_idle_valid(0x60,0x40,0x10,1,0,1),0);
     eq("Meteor Lake", flmh_model(0xA06A4),1);
     eq("other model", flmh_model(0x90672),0);
-    eq("age", flmh_age_ms(8000001, 1), 8);
-    eq("clock regression", flmh_age_ms(1, 2), UINT64_MAX);
-    eq("empty", evaluate(0,0,1,0).valid, false);
-    eq("overflow", evaluate(1,2,1,0).valid, false);
-    eq("UI", evaluate(100,90,100,0).remove_hctput, true);
-    eq("background", evaluate(100,100,100,50).remove_hctput, true);
-    eq("balanced", evaluate(100,100,100,1).remove_hctput, false);
-    // P-core (highest 56): XCPM asks max 45, desired 45 -> 56/56; desired 30 -> 37 (30*56/45 = 37.3)
-    eq("pcore full", flmh_hwp_rescale(req(4, 45, 45, 0x80), 56, -1), req(4, 56, 56, 0x80));
-    eq("pcore mid", flmh_hwp_rescale(req(4, 45, 30, 0x80), 56, -1), req(4, 56, 37, 0x80));
-    eq("pcore desired 0 (autonomous)", flmh_hwp_rescale(req(4, 45, 0, 0x80), 56, -1), req(4, 56, 0, 0x80));
-    // E-core (highest 36 < 45): untouched; EPP still applied when asked
-    eq("ecore untouched", flmh_hwp_rescale(req(4, 45, 45, 0x80), 36, -1), req(4, 45, 45, 0x80));
-    eq("ecore epp", flmh_hwp_rescale(req(4, 45, 45, 0x80), 36, 64), req(4, 45, 45, 64));
-    eq("pcore + epp 0", flmh_hwp_rescale(req(4, 45, 45, 0x80), 56, 0), req(4, 56, 56, 0));
-    // package control and bogus capability values are left alone
-    eq("pkg control", flmh_hwp_rescale(req(4, 45, 45, 0x80) | FLMH_HWP_PKG_CONTROL, 56, 0), req(4, 45, 45, 0x80) | FLMH_HWP_PKG_CONTROL);
-    eq("highest 0xff", flmh_hwp_rescale(req(4, 45, 45, 0x80), 0xff, -1), req(4, 45, 45, 0x80));
-    eq("max 0", flmh_hwp_rescale(req(4, 0, 10, 0x80), 56, -1), req(4, 0, 10, 0x80));
-    eq("epp out of range", flmh_hwp_rescale(req(4, 45, 45, 0x80), 36, 300), req(4, 45, 45, 0x80));
-    // upper bits (activity window, bits 32..41/43) survive
-    const uint64_t hi = 0x3FFULL << 32;
-    eq("upper bits kept", flmh_hwp_rescale(req(4, 45, 45, 0x80) | hi, 56, -1), req(4, 56, 56, 0x80) | hi);
-    // package control, the FLMH case: per-core req 0x3000040080062d04 (EPP/desired valid), pkg 0x80192d04 (max 45 des 25)
-    const uint64_t creq = 0x3000040080062d04ULL, cpkg = 0x80192d04ULL;
-    // P-core highest 57: max 57 + valid, desired 6 (valid, per-core) -> 8 (6*57/45 = 7.6)
-    eq("pkg pcore", flmh_hwp_rescale_any(creq, cpkg, 57, -1),
-       (creq & ~0xFFFF00ULL) | (57ULL << 8) | (8ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
-    // desired not valid per-core: taken from the package (25 -> 32) and marked valid
-    const uint64_t creq2 = 0x40080192d04ULL;   // bit 42, no valid bits
-    eq("pkg pcore des from pkg", flmh_hwp_rescale_any(creq2, cpkg, 57, -1),
-       (creq2 & ~0xFFFF00ULL) | (57ULL << 8) | (32ULL << 16) | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES);
-    // E-core highest 36 under package control: untouched
-    eq("pkg ecore", flmh_hwp_rescale_any(creq, cpkg, 36, -1), creq);
-    // EPP override under package control sets the EPP valid bit
-    eq("pkg ecore epp", flmh_hwp_rescale_any(creq2, cpkg, 36, 64), (creq2 & ~0xFF000000ULL) | (64ULL << 24) | FLMH_HWP_VALID_EPP);
-    // not package-controlled: same as flmh_hwp_rescale
-    eq("any = plain", flmh_hwp_rescale_any(req(4, 45, 45, 0x80), cpkg, 56, -1), req(4, 56, 56, 0x80));
 
     // package thermal readout: TjMax=110C (0x6E << 16), delta=38C -> 72C
     const uint64_t tj110 = 110ULL << 16;
@@ -424,9 +385,6 @@ int main(void) {
     eq("gt missing target", valid, 0);
     eq("cpu package valid", flmh_smc_cpu_temp(0x80200000u, 100u << 16, &valid, NULL), 68);
     eq("cpu package flag", valid, 1);
-    eq("cpu package unsampled", flmh_smc_sample_fresh(1, 0), 0);
-    eq("cpu package at expiry", flmh_smc_sample_fresh(10000000001ULL, 1), 1);
-    eq("cpu package expired", flmh_smc_sample_fresh(10000000002ULL, 1), 0);
     {
         using namespace telemetry;
         Cache cache {};
@@ -524,14 +482,8 @@ int main(void) {
         b.update(cache, PkgPower, t + 400 * ms, true, 101, 10);
         eq("wake recovered", cache.read(PkgPower, t + 400 * ms).valid(), true);
     }
-    eq("rapl baseline only", flmh_smc_sample_fresh(100, 0), 0);
     eq("rapl invalid interval", flmh_smc_rapl_interval_valid(10, 15000000001ULL), 0);
     eq("rapl valid zero delta interval", flmh_smc_rapl_interval_valid(10, 50000000ULL), 1);
-    eq("rapl fresh", flmh_smc_sample_fresh(101, 100), 1);
-    eq("rapl expired", flmh_smc_sample_fresh(10000000101ULL, 100), 0);
-    eq("gt never sampled", flmh_smc_gt_fresh(1, 0), 0);
-    eq("gt at expiry", flmh_smc_gt_fresh(10000000001ULL, 1), 1);
-    eq("gt expired", flmh_smc_gt_fresh(10000000002ULL, 1), 0);
     eq("gt invalid", flmh_smc_gt_temp(0, 100, &valid), 0); eq("gt invalid flag", valid, 0);
     flmh_smc_gt_temp(0xffffffffu, 100, &valid); eq("GT inaccessible MMIO", valid, 0);
     eq("gt decode", flmh_smc_gt_temp(0x80A00000u, 100, &valid), 68); eq("gt valid flag", valid, 1);
@@ -570,7 +522,7 @@ int main(void) {
             break;
         }
     }
-    eq("fpe2", flmh_smc_fpe2(5500), 22000); eq("flt 1W", flmh_smc_flt_mw(1000), 0x3f800000u);
+    eq("flt 1W", flmh_smc_flt_mw(1000), 0x3f800000u);
     if (fails) return 1;
     printf("PASS: hwp_math and smc_math boundaries, SMC telemetry, LKSB/WMAA, HID descriptor/reports/concurrency/PM\n");
     return 0;

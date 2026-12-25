@@ -55,6 +55,12 @@ class Deadlines(unittest.TestCase):
         rows = [dict(stages_us=dict(stage=i)) for i in range(1, 101)]
         self.assertEqual(trace.deadline_stats(rows)["stage"], dict(n=100, p50=50.5, p95=95, p99=99, max=100))
 
+    def test_deadline_trace_module_reexports(self):
+        import deadline_trace
+        for sym in ("SHARED", "PRESENT", "PRODUCER", "trace_table",
+                    "deadline_stats", "deadlines", "sample_deadlines"):
+            self.assertIs(getattr(trace, sym), getattr(deadline_trace, sym))
+
 
 if __name__ == "__main__":
     unittest.main()

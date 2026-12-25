@@ -380,6 +380,30 @@ class HacktionCLI(unittest.TestCase):
             self.assertEqual(rc_bad, 1)
             self.assertFalse(out_bad.exists())
 
+    def test_dev_runner_split_modules_and_standalone_help(self):
+        from hacktion_lib import bootstrap, ci_bundle, dev_runner, plugin_run
+        for mod, syms in (
+            (plugin_run, ("INTERPOSE_SRC", "BUILD_INTELXE_SH", "DEFAULT_PLUGIN_OUT",
+                          "DEFAULT_INTERPOSE_DIR", "_detect_sdk", "_detect_mesa_include",
+                          "ensure_interpose_dylib", "_resolve_or_build_plugin")),
+            (bootstrap, ("SYSTEM_BUNDLE", "DEFAULT_PREBUILT_DIR", "_infer_github_repo",
+                         "_ensure_symlink", "_unlink_top_symlinks", "_extract_archive_into",
+                         "_try_github_download", "_bootstrap_local_item",
+                         "cmd_bootstrap", "add_bootstrap_subparser")),
+            (ci_bundle, ("DEFAULT_CI_BUNDLE_ROOT", "_sha256_file", "_verify_sha256_manifest",
+                         "_copy_tree_preserve", "_stage_ci_artifacts", "_resolve_ci_run_id",
+                         "cmd_pull_ci", "add_pull_ci_subparser")),
+        ):
+            for sym in syms:
+                self.assertIs(getattr(dev_runner, sym), getattr(mod, sym))
+        cp = subprocess.run(
+            [sys.executable, "-B", str(NATIVE / "tools/hacktion_lib/dev_runner.py"), "--help"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        for sub in ("run", "bootstrap", "pull-ci"):
+            self.assertIn(sub, cp.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
