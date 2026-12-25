@@ -37,6 +37,20 @@ static AdmissionInput makeMatebookGoldenInput() {
 	return in;
 }
 
+static AdmissionInput makeMatebookFixedVrrInput() {
+	// Real MateBook 14 2024 BIOS GOP Fixed-RR VRR TG state captured on hardware:
+	// TRANS_VRR_CTL=0xa000007f (ENABLE | FLIP_LINE_EN | guard=127),
+	// VMIN=VMAX=FLIPLINE=2047 (fVT-1 for 2048), TRANS_PUSH=0x80000000 (EN).
+	AdmissionInput in = makeMatebookGoldenInput();
+	in.vrrCtl      = 0xA000007Fu;
+	in.vrrVmin     = 2047u;
+	in.vrrVmax     = 2047u;
+	in.vrrFlipline = 2047u;
+	in.transPush   = 0x80000000u;
+	in.expectedVt  = 2048u;
+	return in;
+}
+
 static void testEdidAndDpcdHelpers() {
 	uint8_t edid[128] = {};
 	edid[18] = 1u; edid[19] = 4u; edid[20] = 0xB5u; // EDO142 real bytes: EDID 1.4, digital DP, 10 bpc
@@ -169,14 +183,48 @@ static void testAdmissionExhaustive() {
 		assert(p.reason == Reason::Already10Bpc);
 		assert(p.targetPipeMisc == 0x01000020u);
 	}
+
+	// GOP Fixed-RR VRR TG admission vs dynamic VRR rejection
+	{
+		const AdmissionInput fixedVrr = makeMatebookFixedVrrInput();
+		Plan p = {};
+		assert(evaluateAdmission(fixedVrr, p));
+		assert(p.reason == Reason::Ok);
+		assert(p.saved.valid && p.saved.vrrWasOn);
+		assert(p.saved.vrrCtl == 0xA000007Fu);
+		assert(p.saved.vrrVmin == 2047u && p.saved.vrrVmax == 2047u && p.saved.vrrFlipline == 2047u);
+		assert(p.saved.transPush == 0x80000000u);
+
+		// expectedVt=0 skips exact VT match when VMIN==VMAX==FLIPLINE
+		auto noVt = fixedVrr; noVt.expectedVt = 0u;
+		assert(evaluateAdmission(noVt, p) && p.reason == Reason::Ok && p.saved.vrrWasOn);
+
+		// Legacy TG (bit 31 clear) admitted with vrrWasOn == false
+		auto legacy = fixedVrr; legacy.vrrCtl = 0x2000007Fu; legacy.transPush = 0u;
+		assert(evaluateAdmission(legacy, p) && p.reason == Reason::Ok && !p.saved.vrrWasOn);
+
+		// Dynamic VRR or mismatched/corrupt VRR registers MUST be rejected as VrrActive
+		{ auto in = fixedVrr; in.vrrActive = true;         expectReject(in, Reason::VrrActive); }
+		{ auto in = fixedVrr; in.vrrVmax = 5118u;          expectReject(in, Reason::VrrActive); }
+		{ auto in = fixedVrr; in.vrrFlipline = 2048u;      expectReject(in, Reason::VrrActive); }
+		{ auto in = fixedVrr; in.vrrVmin = 2046u; in.vrrVmax = 2046u; in.vrrFlipline = 2046u;
+		  expectReject(in, Reason::VrrActive); } // != expectedVt - 1
+		{ auto in = fixedVrr; in.vrrCtl = 0xFFFFFFFFu;     expectReject(in, Reason::VrrActive); }
+		{ auto in = fixedVrr; in.transPush = 0xFFFFFFFFu;  expectReject(in, Reason::VrrActive); }
+		{ auto in = fixedVrr; in.expectedVt = 0u; in.vrrVmin = in.vrrVmax = in.vrrFlipline = 0xFFFFFFFFu;
+		  expectReject(in, Reason::VrrActive); }
+	}
 }
 
 struct MockHw {
 	std::unordered_map<uint32_t, uint32_t> regs;
 	struct Write { uint32_t reg, val; };
 	std::vector<Write> writes;
+	struct Wait { uint32_t reg, mask, val; int afterWriteIdx; };
+	std::vector<Wait> waits;
 
 	bool failPlaneOffVblank = false;
+	bool failVrrOffWait     = false;
 	bool failTransOffWait   = false;
 	bool failTransOnWait    = false;
 	bool stallFrames        = false;
@@ -186,19 +234,34 @@ struct MockHw {
 	bool dropTransStatePost = false;
 
 	MockHw() {
-		regs[kRegTransconf]    = 0xC0000000u;
-		regs[kRegTransDdiFunc] = 0x8A000006u;
-		regs[kRegTransMsaMisc] = 0x00000021u;
-		regs[kRegPipeMisc]     = 0x01000010u;
-		regs[kRegTransDataM1]  = 0x7E5EA9C1u;
-		regs[kRegTransDataN1]  = 0x00800000u;
-		regs[kRegPlaneCtl1]    = 0x82001408u; // enabled, Tile4, XRGB2101010
-		regs[kRegPlaneSurf1]   = 0x00100000u;
-		regs[kRegCurCntr]      = 0x00000000u;
-		regs[kRegCurPos]       = 0x00000000u;
-		regs[kRegCurBase]      = 0x00200000u;
-		regs[kRegFrmCount]     = 1000u;
-		regs[kRegDePipeIir]    = 0u;
+		regs[kRegTransconf]       = 0xC0000000u;
+		regs[kRegTransDdiFunc]    = 0x8A000006u;
+		regs[kRegTransMsaMisc]    = 0x00000021u;
+		regs[kRegTransVrrCtl]     = 0x2000007Fu; // legacy fixed-RR TG (ENABLE=0)
+		regs[kRegTransVrrVmin]    = 2047u;
+		regs[kRegTransVrrVmax]    = 2047u;
+		regs[kRegTransVrrFlipline]= 2047u;
+		regs[kRegTransVrrStatus]  = 0x80600000u; // VRR_EN_LIVE (bit 27) = 0
+		regs[kRegTransPush]       = 0x00000000u;
+		regs[kRegPipeMisc]        = 0x01000010u;
+		regs[kRegTransDataM1]     = 0x7E5EA9C1u;
+		regs[kRegTransDataN1]     = 0x00800000u;
+		regs[kRegPlaneCtl1]       = 0x82001408u; // enabled, Tile4, XRGB2101010
+		regs[kRegPlaneSurf1]      = 0x00100000u;
+		regs[kRegCurCntr]         = 0x00000000u;
+		regs[kRegCurPos]          = 0x00000000u;
+		regs[kRegCurBase]         = 0x00200000u;
+		regs[kRegFrmCount]        = 1000u;
+		regs[kRegDePipeIir]       = 0u;
+	}
+
+	void enableGopFixedVrrTg() {
+		regs[kRegTransVrrCtl]      = 0xA000007Fu;
+		regs[kRegTransVrrVmin]     = 2047u;
+		regs[kRegTransVrrVmax]     = 2047u;
+		regs[kRegTransVrrFlipline] = 2047u;
+		regs[kRegTransVrrStatus]   = 0x88600000u; // bit 27 (VRR_EN_LIVE) + bit 31 (VMAX_REACHED)
+		regs[kRegTransPush]        = 0x80000000u; // TRANS_PUSH_EN
 	}
 
 	uint32_t rd(uint32_t r) {
@@ -214,6 +277,20 @@ struct MockHw {
 			regs[r] &= ~v; // W1C
 			return;
 		}
+		if (r == kRegTransVrrCtl) {
+			regs[r] = v;
+			if ((v & kEnable) == 0u) {
+				if (!failVrrOffWait) regs[kRegTransVrrStatus] &= ~kVrrStatusEnLive;
+			} else if (regs[kRegTransconf] & kTransconfState) {
+				regs[kRegTransVrrStatus] |= kVrrStatusEnLive;
+			}
+			return;
+		}
+		if (r == kRegTransPush) {
+			// Hardware self-clears TRANS_PUSH_SEND (bit 30) once latched.
+			regs[r] = v & ~kTransPushSend;
+			return;
+		}
 		if (r == kRegTransconf) {
 			// Hardware reflects TRANSCONF_STATE bit 30 to match bit 31 unless wait failure is injected.
 			if ((v & kEnable) == 0u) {
@@ -227,6 +304,7 @@ struct MockHw {
 	}
 
 	bool waitBits(uint32_t r, uint32_t mask, uint32_t val, uint32_t /*us*/) {
+		waits.push_back({r, mask, val, (int)writes.size() - 1});
 		return (regs[r] & mask) == val;
 	}
 
@@ -489,6 +567,177 @@ static void testSuspendBlankedWakeAndUnblankReapply() {
 	assert(!st.needsUnblankReapply(hw.regs[kRegTransDdiFunc]));
 }
 
+static void testGopFixedRrVrrTgUpgradeTimeoutAndRollback() {
+	const AdmissionInput in = makeMatebookFixedVrrInput();
+
+	// 1. Happy path: GOP Fixed-RR VRR TG admitted -> strict BSpec teardown (VRR TG off -> wait
+	//    VRR_EN_LIVE bit 27 clear -> TRANS_PUSH clear -> TRANSCONF off -> DDI/DATA_M/MSA 10-bpc ->
+	//    fixed-RR VRR timings -> TRANSCONF on -> planes on) -> 10-bpc active in Legacy Fixed-RR TG.
+	{
+		MockHw hw;
+		hw.enableGopFixedVrrTg();
+		hw.regs[kRegCurCntr] = 0x10000027u;
+		State st = {};
+		assert(applyBpc10(st, in, true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
+			[&](uint32_t ms) { return hw.waitVblank(ms); },
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+
+		assert(st.active && !st.rolledBack && st.reason == Reason::Ok && st.saved.vrrWasOn);
+		assert(hw.regs[kRegTransDdiFunc] == 0x8A100006u);
+		assert(hw.regs[kRegTransMsaMisc] == 0x00000041u);
+		assert(hw.regs[kRegPipeMisc]     == 0x01000020u);
+		assert(hw.regs[kRegTransDataM1]  == 0x7E765431u);
+		assert(hw.regs[kRegTransVrrCtl]  == 0x2000007Fu); // ENABLE cleared, guardband+flipline preserved
+		assert(hw.regs[kRegTransPush]    == 0x00000000u); // PUSH_EN cleared
+		assert((hw.regs[kRegTransVrrStatus] & kVrrStatusEnLive) == 0u);
+		assert(hw.regs[kRegTransVrrVmin] == 2047u && hw.regs[kRegTransVrrVmax] == 2047u &&
+		       hw.regs[kRegTransVrrFlipline] == 2047u);
+
+		const int iPlaneOff = findWriteIdx(hw.writes, kRegPlaneCtl1, kEnable, 0u);
+		const int iVrrOff   = findWriteIdx(hw.writes, kRegTransVrrCtl, kEnable, 0u);
+		const int iPushOff  = findWriteIdx(hw.writes, kRegTransPush, kTransPushEn | kTransPushSend, 0u);
+		const int iTransOff = findWriteIdx(hw.writes, kRegTransconf, kEnable, 0u);
+		const int iFuncOff  = findWriteIdx(hw.writes, kRegTransDdiFunc, kEnable, 0u);
+		const int iFuncOn   = findWriteIdx(hw.writes, kRegTransDdiFunc, kEnable | kFuncBpcMask, kEnable | kFuncBpc10);
+		const int iVrrTiming = findWriteIdx(hw.writes, kRegTransVrrCtl, ~0u, 0x2000007Fu, iFuncOn);
+		const int iTransOn  = findWriteIdx(hw.writes, kRegTransconf, kEnable, kEnable, iTransOff);
+		const int iPlaneOn  = findWriteIdx(hw.writes, kRegPlaneCtl1, kEnable, kEnable, iPlaneOff);
+		assert(iPlaneOff >= 0 && iVrrOff > iPlaneOff && iPushOff > iVrrOff && iTransOff > iPushOff);
+		assert(iFuncOff > iTransOff && iFuncOn > iFuncOff && iVrrTiming > iFuncOn && iTransOn > iVrrTiming);
+		assert(iPlaneOn > iTransOn);
+
+		// Verify VRR_STATUS_VRR_EN_LIVE (bit 27) was polled clear BETWEEN VRR_CTL off and TRANS_PUSH off.
+		bool sawVrrClearWait = false;
+		for (const auto &w : hw.waits) {
+			if (w.reg == kRegTransVrrStatus && w.mask == kVrrStatusEnLive && w.val == 0u &&
+			    w.afterWriteIdx >= iVrrOff && w.afterWriteIdx < iPushOff) {
+				sawVrrClearWait = true;
+			}
+		}
+		assert(sawVrrClearWait);
+	}
+
+	// 2. VRR_STATUS_VRR_EN_LIVE timeout: MUST NEVER touch TRANSCONF or TRANS_DDI_FUNC_CTL,
+	//    restores TRANS_PUSH + TRANS_VRR_CTL + planes, sets Reason::VrrOffTimeout + rolledBack=true.
+	{
+		MockHw hw;
+		hw.enableGopFixedVrrTg();
+		hw.regs[kRegCurCntr] = 0x10000027u;
+		hw.failVrrOffWait = true;
+		State st = {};
+		assert(!applyBpc10(st, in, true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
+			[&](uint32_t ms) { return hw.waitVblank(ms); },
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+
+		assert(!st.active && st.rolledBack && st.reason == Reason::VrrOffTimeout && st.rollbacks == 1u);
+		assert(findWriteIdx(hw.writes, kRegTransconf, 0u, 0u) == -1);
+		assert(findWriteIdx(hw.writes, kRegTransDdiFunc, 0u, 0u) == -1);
+		assert(hw.regs[kRegTransVrrCtl]  == 0xA000007Fu);
+		assert(hw.regs[kRegTransPush]    == 0x80000000u);
+		assert(hw.regs[kRegPlaneCtl1]    == 0x82001408u);
+		assert(hw.regs[kRegCurCntr]      == 0x10000027u);
+		assert(hw.regs[kRegTransDdiFunc] == 0x8A000006u);
+
+		// Locked out after VrrOffTimeout
+		hw.failVrrOffWait = false;
+		assert(!applyBpc10(st, in, true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
+			[&](uint32_t ms) { return hw.waitVblank(ms); },
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+		assert(st.reason == Reason::RollbackLocked && st.rollbacks == 1u);
+	}
+
+	// 3. Faults after VRR TG disable (TransOffTimeout, TransOnTimeout, VerifyUnderrun, VerifyDpcdLost)
+	//    must atomically restore BOTH 8-bpc GOP registers AND GOP Fixed-RR VRR TG.
+	auto runGopVrrFault = [&](auto configure, Reason expectReason) {
+		MockHw hw;
+		hw.enableGopFixedVrrTg();
+		hw.regs[kRegCurCntr] = 0x10000027u;
+		configure(hw);
+		State st = {};
+		const bool ok = applyBpc10(st, in, true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) {
+				const bool res = hw.waitBits(r, m, v, us);
+				if (!res && r == kRegTransconf && v == kTransconfState && hw.failTransOnWait) {
+					hw.failTransOnWait = false;
+				}
+				return res;
+			},
+			[&](uint32_t ms) { return hw.waitVblank(ms); },
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); });
+
+		assert(!ok && !st.active && st.rolledBack && st.reason == expectReason && st.rollbacks == 1u);
+		assert((hw.regs[kRegTransconf] & (kEnable | kTransconfState)) == (kEnable | kTransconfState));
+		assert(hw.regs[kRegTransDdiFunc]    == 0x8A000006u);
+		assert(hw.regs[kRegTransMsaMisc]    == 0x00000021u);
+		assert(hw.regs[kRegTransDataM1]     == 0x7E5EA9C1u);
+		assert(hw.regs[kRegTransDataN1]     == 0x00800000u);
+		assert(hw.regs[kRegTransVrrCtl]     == 0xA000007Fu);
+		assert(hw.regs[kRegTransVrrVmin]    == 2047u);
+		assert(hw.regs[kRegTransVrrVmax]    == 2047u);
+		assert(hw.regs[kRegTransVrrFlipline]== 2047u);
+		assert(hw.regs[kRegTransPush]       == 0x80000000u);
+		assert((hw.regs[kRegTransVrrStatus] & kVrrStatusEnLive) != 0u);
+		assert(hw.regs[kRegPlaneCtl1]       == 0x82001408u);
+		assert(hw.regs[kRegCurCntr]         == 0x10000027u);
+	};
+
+	runGopVrrFault([](MockHw &hw) { hw.failTransOffWait = true; }, Reason::TransOffTimeout);
+	runGopVrrFault([](MockHw &hw) { hw.failTransOnWait  = true; }, Reason::TransOnTimeout);
+	runGopVrrFault([](MockHw &hw) { hw.injectUnderrun   = true; }, Reason::VerifyUnderrun);
+	runGopVrrFault([](MockHw &hw) { hw.dropDpcd         = true; }, Reason::VerifyDpcdLost);
+
+	// 4. Runtime rollback when VRR TG is re-enabled live before rollback: rollbackBpc10WithPlanes
+	//    disables VRR TG before TRANSCONF off, then restores 8-bpc + GOP Fixed-RR VRR TG.
+	{
+		MockHw hw;
+		hw.enableGopFixedVrrTg();
+		State st = {};
+		assert(applyBpc10(st, in, true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
+			[&](uint32_t ms) { return hw.waitVblank(ms); },
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+		assert(st.active);
+
+		// Simulate VRR TG active again at the moment runtime rollback fires
+		hw.enableGopFixedVrrTg();
+		hw.writes.clear();
+		hw.waits.clear();
+		assert(rollbackBpc10(st, Reason::RuntimeUnderrun, true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
+			[&](uint32_t ms) { return hw.waitVblank(ms); }));
+
+		assert(!st.active && st.rolledBack && st.reason == Reason::RuntimeUnderrun);
+		assert(hw.regs[kRegTransDdiFunc] == 0x8A000006u);
+		assert(hw.regs[kRegTransVrrCtl]  == 0xA000007Fu);
+		assert(hw.regs[kRegTransPush]    == 0x80000000u);
+		assert((hw.regs[kRegTransVrrStatus] & kVrrStatusEnLive) != 0u);
+
+		const int iVrrOff   = findWriteIdx(hw.writes, kRegTransVrrCtl, kEnable, 0u);
+		const int iPushOff  = findWriteIdx(hw.writes, kRegTransPush, kTransPushEn | kTransPushSend, 0u);
+		const int iTransOff = findWriteIdx(hw.writes, kRegTransconf, kEnable, 0u);
+		const int iTransOn  = findWriteIdx(hw.writes, kRegTransconf, kEnable, kEnable, iTransOff);
+		const int iVrrOn    = findWriteIdx(hw.writes, kRegTransVrrCtl, kEnable, kEnable, iTransOn);
+		const int iPlaneOn  = findWriteIdx(hw.writes, kRegPlaneCtl1, kEnable, kEnable, iTransOn);
+		assert(iVrrOff >= 0 && iPushOff > iVrrOff && iTransOff > iPushOff);
+		assert(iTransOn > iTransOff && iVrrOn > iTransOn && iPlaneOn > iVrrOn);
+	}
+}
+
 int main() {
 	testEdidAndDpcdHelpers();
 	testDataMScalingGoldenAndBounds();
@@ -496,6 +745,7 @@ int main() {
 	testBspecSequenceHappyPathAndWake();
 	testFaultInjectionAndAtomicRollback();
 	testSuspendBlankedWakeAndUnblankReapply();
+	testGopFixedRrVrrTgUpgradeTimeoutAndRollback();
 	puts("bpc10_test OK");
 	return 0;
 }
