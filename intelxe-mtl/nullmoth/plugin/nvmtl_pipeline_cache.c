@@ -27,6 +27,45 @@ static pthread_cond_t g_pc_load_cond = PTHREAD_COND_INITIALIZER;
 
 #define NVPC_TAG "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 static void nvmtl_pc_load(int seedfd, int localfd, const char *seedname, int root);
+static void nvmtl_pc_load_seed_hdr(nvpc_header *seed, int localfd, const char *seed_src);
+
+// Resolve read-only prewarmed pipeline seed cache:
+// 1) NVMTL_SEED_CACHE="" or "0" disables pipeline seed lookup.
+// 2) NVMTL_SEED_CACHE=/path/to/seed.nvpc (or dir) overrides system defaults (unprivileged only).
+// 3) Default system fallback:
+//    - /Library/GPUBundles/nvmtl/vkpcache/<hash>.nvpc, then seed.nvpc (root-owned)
+//    - /Library/Application Support/NVMTL/seed.nvpc (root-owned)
+static nvpc_header *nvmtl_pc_read_seed(const nvpc_key *k, const char *hashname, const char **src_out)
+{
+    if (src_out) *src_out = NULL;
+    // Always bind default system seed directories before local dir selection.
+    int vkSeedFd = nvmtl_pc_seed_fd();
+    int appSupFd = nvmtl_pc_default_seed_nvpc_fd();
+
+    const char *no_seed = getenv("NVMTL_NO_SEED_CACHE");
+    if ((no_seed && !strcmp(no_seed, "1")) || atomic_load(&gSeedDenied)) return NULL;
+
+    const char *env = getenv("NVMTL_SEED_CACHE");
+    if (env != NULL) {
+        if (!env[0] || !strcmp(env, "0")) return NULL;
+        if (nvmtl_env_privileged()) return NULL;
+        nvpc_header *h = nvpc_read_seed_override(env, hashname, k);
+        if (h && src_out) *src_out = "override";
+        return h;
+    }
+
+    if (vkSeedFd >= 0) {
+        nvpc_header *h = nvpc_read(vkSeedFd, hashname, k, 1, 0);
+        if (h) { if (src_out) *src_out = "vkpcache"; return h; }
+        h = nvpc_read(vkSeedFd, "seed.nvpc", k, 1, 0);
+        if (h) { if (src_out) *src_out = "vkpcache/seed.nvpc"; return h; }
+    }
+    if (appSupFd >= 0) {
+        nvpc_header *h = nvpc_read(appSupFd, "seed.nvpc", k, 1, 0);
+        if (h) { if (src_out) *src_out = "seed.nvpc"; return h; }
+    }
+    return NULL;
+}
 
 static void nvmtl_pc_run_load(void)
 {
@@ -39,9 +78,10 @@ static void nvmtl_pc_run_load(void)
     strlcpy(tag, getprogname(), sizeof tag);
     for (char *c = tag; *c; ++c) if (!strchr(NVPC_TAG, *c)) *c = '_';
     snprintf(pc.local, sizeof pc.local, "%s-%s", tag, pc.seed);
-    int seedfd = nvmtl_pc_seed_fd();
+    const char *seed_src = NULL;
+    nvpc_header *seed = nvmtl_pc_read_seed(&pc.key, pc.seed, &seed_src);
     int fd = nvmtl_pc_local_fd();
-    nvmtl_pc_load(seedfd, fd, pc.seed, 1);
+    nvmtl_pc_load_seed_hdr(seed, fd, seed_src);
     if (fd >= 0) {
         close(fd);
         if (pc.handle) pc.queue = dispatch_queue_create("nvmtl.vkpcache",
@@ -112,9 +152,8 @@ static int nvmtl_pc_merge_initial(const nvpc_header *h)
     return r == VK_SUCCESS;
 }
 
-static void nvmtl_pc_load(int seedfd, int localfd, const char *seedname, int root)
+static void nvmtl_pc_load_seed_hdr(nvpc_header *seed, int localfd, const char *seed_src)
 {
-    nvpc_header *seed = seedfd < 0 ? NULL : nvpc_read(seedfd, seedname, &pc.key, root, 0);
     int locked = localfd >= 0 && !flock(localfd, LOCK_EX | LOCK_NB);
     nvpc_header *local = localfd < 0 ? NULL : nvpc_read(localfd, pc.local, &pc.key, 0, locked);
     if (locked) flock(localfd, LOCK_UN);
@@ -123,10 +162,22 @@ static void nvmtl_pc_load(int seedfd, int localfd, const char *seedname, int roo
         pc.destroy(g_dev, pc.handle, NULL);
         pc.handle = VK_NULL_HANDLE;
     }
-    if (pc.handle) nvlog("vkpcache: seed=%llu local=%llu%s", seed ? seed->bytes : 0,
-                         local ? local->bytes : 0, !seed && !local ? " empty" : "");
+    if (pc.handle) {
+        if (seed && seed_src)
+            nvlog("vkpcache: seed=%llu (%s) local=%llu", (unsigned long long)seed->bytes,
+                  seed_src, (unsigned long long)(local ? local->bytes : 0));
+        else
+            nvlog("vkpcache: seed=%llu local=%llu%s", (unsigned long long)(seed ? seed->bytes : 0),
+                  (unsigned long long)(local ? local->bytes : 0), !seed && !local ? " empty" : "");
+    }
     free(seed);
     free(local);
+}
+
+static void nvmtl_pc_load(int seedfd, int localfd, const char *seedname, int root)
+{
+    nvpc_header *seed = seedfd < 0 ? NULL : nvpc_read(seedfd, seedname, &pc.key, root, 0);
+    nvmtl_pc_load_seed_hdr(seed, localfd, NULL);
 }
 
 static int nvmtl_pc_entry(const char *s)

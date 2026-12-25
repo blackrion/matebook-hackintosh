@@ -43,7 +43,7 @@ static VkResult mock_create(VkDevice dev, const VkPipelineCacheCreateInfo *info,
 static VkResult mock_merge(VkDevice dev, VkPipelineCache dst, uint32_t count, const VkPipelineCache *src)
 {
     assert(dev == g_dev && count == 1 && dst && *src && dst != *src);
-    if (g_state == 1) {
+    if (g_state == 1 && atomic_load(&pc.loadState) == 0) {
         assert(dst != pc.handle && *src == pc.handle);
         expectedData = dst;
         if (entered) {
@@ -366,6 +366,120 @@ int main(void)
             assert(inlineHandle != VK_NULL_HANDLE && inlineHandle == pc.handle);
             assert(atomic_load(&pc.loadState) == 0 && pc.queue != nil && creates == c1 + 1);
             unsetenv("NVMTL_NO_SEED_CACHE");
+
+            // 4) NVMTL_SEED_CACHE read-only file override, disable ("0"/""), mismatch, corrupt, local priority, sandbox fallback
+            NSString *overrideDir = [base stringByAppendingPathComponent:@"seed_override"];
+            assert(!mkdir(overrideDir.fileSystemRepresentation, 0755));
+            NSString *seedFile = [overrideDir stringByAppendingPathComponent:@"seed.nvpc"];
+            NSString *emptyLocal = [base stringByAppendingPathComponent:@"empty_local"];
+            assert(!mkdir(emptyLocal.fileSystemRepresentation, 0700));
+
+            // Capture exact computed pc.key for props (already populated by nvmtl_pc_run_load above)
+            nvpc_key mtlKey = pc.key;
+            struct { nvpc_header header; uint32_t words[9]; } seedImg = {0};
+            seedImg.words[0] = 32;
+            seedImg.words[1] = 1;
+            seedImg.words[2] = mtlKey.vendor;
+            seedImg.words[3] = mtlKey.device;
+            memcpy(seedImg.words + 4, mtlKey.uuid, 16);
+            seedImg.words[8] = 42;
+            assert(nvpc_pack(&seedImg.header, &mtlKey, sizeof seedImg.words));
+            assert(!nvmtl_cf_write(seedFile.fileSystemRepresentation, &seedImg,
+                                   sizeof(nvpc_header) + sizeof seedImg.words));
+            assert(!chmod(seedFile.fileSystemRepresentation, 0444));
+
+            // 4a) Valid NVMTL_SEED_CACHE file hit when local writable cache misses
+            setenv("NVMTL_SEED_CACHE", seedFile.fileSystemRepresentation, 1);
+            gPCDirs = @[emptyLocal];
+            gPCIndex = 0;
+            gPCProbed = NO;
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            unsigned mBefore = merges;
+            nvmtl_pc_init(g_dev, &props);
+            assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 42 && merges == mBefore);
+
+            // 4b) NVMTL_SEED_CACHE=0 and "" explicitly disable seed lookup
+            const char *offVals[2] = { "0", "" };
+            for (size_t oi = 0; oi < 2; ++oi) {
+                setenv("NVMTL_SEED_CACHE", offVals[oi], 1);
+                mock_destroy(g_dev, pc.handle, NULL);
+                pc.handle = VK_NULL_HANDLE;
+                pc.queue = nil;
+                nvmtl_pc_init(g_dev, &props);
+                assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 0);
+            }
+
+            // 4c) Cross-GPU (BMG 0xE20B) device mismatch gracefully ignored, seed file untouched
+            VkPhysicalDeviceProperties bmgProps = props;
+            bmgProps.deviceID = 0xE20B;
+            setenv("NVMTL_SEED_CACHE", seedFile.fileSystemRepresentation, 1);
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            nvmtl_pc_init(g_dev, &bmgProps);
+            assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 0);
+            assert(!access(seedFile.fileSystemRepresentation, F_OK));
+
+            // 4d) Read-only sandbox (no writable local dir): seed still serves pipelines with zero writes
+            gPCDirs = @[];
+            gPCIndex = 0;
+            gPCProbed = YES;
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            nvmtl_pc_init(g_dev, &props);
+            assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 42 && pc.queue == nil);
+
+            // 4e) Writable local cache has priority over seed (local=99 primary, seed=42 merged)
+            int efd = open(emptyLocal.fileSystemRepresentation, O_RDONLY | O_DIRECTORY);
+            assert(efd >= 0);
+            seedImg.words[8] = 99;
+            assert(nvpc_pack(&seedImg.header, &mtlKey, sizeof seedImg.words));
+            assert(!nvmtl_cf_write_at(efd, pc.local, &seedImg,
+                                      sizeof(nvpc_header) + sizeof seedImg.words));
+            close(efd);
+            gPCDirs = @[emptyLocal];
+            gPCIndex = 0;
+            gPCProbed = NO;
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            unsigned cPri = creates, mPri = merges;
+            nvmtl_pc_init(g_dev, &props);
+            assert(nvmtl_pc_get() != VK_NULL_HANDLE);
+            assert(creates == cPri + 2 && history[cPri] == 99 && history[cPri + 1] == 42 && merges == mPri + 1);
+
+            // 4f) Directory override falls back to seed.nvpc
+            gPCDirs = @[];
+            gPCIndex = 0;
+            gPCProbed = YES;
+            setenv("NVMTL_SEED_CACHE", overrideDir.fileSystemRepresentation, 1);
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            nvmtl_pc_init(g_dev, &props);
+            assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 42);
+
+            // 4g) Missing / corrupt seed gracefully ignored without unlinking seed
+            setenv("NVMTL_SEED_CACHE", [overrideDir stringByAppendingPathComponent:@"missing.nvpc"].fileSystemRepresentation, 1);
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            nvmtl_pc_init(g_dev, &props);
+            assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 0);
+
+            assert(!chmod(seedFile.fileSystemRepresentation, 0644));
+            assert(!truncate(seedFile.fileSystemRepresentation, 8));
+            setenv("NVMTL_SEED_CACHE", seedFile.fileSystemRepresentation, 1);
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            nvmtl_pc_init(g_dev, &props);
+            assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 0 && !access(seedFile.fileSystemRepresentation, F_OK));
+
+            unsetenv("NVMTL_SEED_CACHE");
         }
 
         close(sd);

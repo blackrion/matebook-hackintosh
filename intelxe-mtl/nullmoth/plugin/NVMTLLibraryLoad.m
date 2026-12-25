@@ -494,6 +494,19 @@ static int nvmtl_pc_seed_fd(void) {
     return (off && !strcmp(off, "1")) || atomic_load(&gSeedDenied) ? -1 : root->fd;
 }
 
+// Optional fallback directory for system prewarmed seed.nvpc (/Library/Application Support/NVMTL).
+// Probed silently so absence or a tight sandbox EPERM does not disable spvcache/aircache seeds.
+static int nvmtl_pc_default_seed_nvpc_fd(void) {
+    static dispatch_once_t once;
+    nvmtl_seed_root *root = &gSeedRoots[3];
+    dispatch_once(&once, ^{
+        root->fd = nvmtl_seed_open_dir_impl(NVMTL_SEED_NVPC_DIR, YES, NO, &root->dev, &root->ino);
+        if (root->fd >= 0) atomic_store(&root->ready, 1);
+    });
+    const char *off = getenv("NVMTL_NO_SEED_CACHE");
+    return (off && !strcmp(off, "1")) || atomic_load(&gSeedDenied) ? -1 : root->fd;
+}
+
 // Owned by initialization, then exclusively by the serial writer. Explicit
 // configuration supplies exactly one candidate and can never fall back.
 static NSArray<NSString *> *gPCDirs;

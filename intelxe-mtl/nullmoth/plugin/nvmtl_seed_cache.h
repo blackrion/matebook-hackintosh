@@ -13,6 +13,9 @@
 #ifndef NVMTL_VKPCACHE_DIR
 #define NVMTL_VKPCACHE_DIR "/Library/GPUBundles/nvmtl/vkpcache"
 #endif
+#ifndef NVMTL_SEED_NVPC_DIR
+#define NVMTL_SEED_NVPC_DIR "/Library/Application Support/NVMTL"
+#endif
 
 // Configuration is fixed on first use. Sandbox restrictions can arrive later.
 static _Atomic int gSeedDenied;
@@ -22,10 +25,13 @@ static void nvmtl_seed_error(int err) {
 }
 
 typedef struct { int fd; BOOL require_root; dev_t dev; ino_t ino; _Atomic int ready; } nvmtl_seed_root;
-static nvmtl_seed_root gSeedRoots[3] = { { -1, NO, 0, 0, 0 }, { -1, NO, 0, 0, 0 }, { -1, NO, 0, 0, 0 } };
+static nvmtl_seed_root gSeedRoots[4] = {
+    { -1, NO, 0, 0, 0 }, { -1, NO, 0, 0, 0 }, { -1, NO, 0, 0, 0 }, { -1, NO, 0, 0, 0 }
+};
 
 // Walk from / with no symlink traversal. Each lookup uses the parent just verified.
-static int nvmtl_seed_open_dir(const char *path, BOOL require_root, dev_t *devOut, ino_t *inoOut) {
+static int nvmtl_seed_open_dir_impl(const char *path, BOOL require_root, BOOL report_error,
+                                    dev_t *devOut, ino_t *inoOut) {
     if (!path || *path != '/') return -1;
     int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
     int fd = open("/", flags);
@@ -33,11 +39,11 @@ static int nvmtl_seed_open_dir(const char *path, BOOL require_root, dev_t *devOu
     strlcpy(components, path, sizeof components);
     char *rest = components;
     for (;;) {
-        if (fd < 0) { nvmtl_seed_error(errno); return -1; }
+        if (fd < 0) { if (report_error) nvmtl_seed_error(errno); return -1; }
         struct stat sb;
-        if (fstat(fd, &sb)) { nvmtl_seed_error(errno); close(fd); return -1; }
+        if (fstat(fd, &sb)) { if (report_error) nvmtl_seed_error(errno); close(fd); return -1; }
         if (!S_ISDIR(sb.st_mode) || (sb.st_mode & 0022) || (require_root && sb.st_uid != 0)) {
-            nvlog("shader cache: disabling untrusted seed directory %s", path);
+            if (report_error) nvlog("shader cache: disabling untrusted seed directory %s", path);
             close(fd);
             return -1;
         }
@@ -54,6 +60,10 @@ static int nvmtl_seed_open_dir(const char *path, BOOL require_root, dev_t *devOu
         fd = next;
         errno = saved;
     }
+}
+
+static int nvmtl_seed_open_dir(const char *path, BOOL require_root, dev_t *devOut, ino_t *inoOut) {
+    return nvmtl_seed_open_dir_impl(path, require_root, YES, devOut, inoOut);
 }
 
 static const nvmtl_seed_root *nvmtl_seed_dir(BOOL spv) {
@@ -82,7 +92,7 @@ static const nvmtl_seed_root *nvmtl_seed_dir(BOOL spv) {
 
 static BOOL nvmtl_seed_matches_bound(const struct stat *st) {
     if (!st) return NO;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (atomic_load_explicit(&gSeedRoots[i].ready, memory_order_acquire) &&
             st->st_dev == gSeedRoots[i].dev && st->st_ino == gSeedRoots[i].ino) return YES;
     }
@@ -106,10 +116,16 @@ static BOOL nvmtl_seed_reserved(NSString *dir) {
     static NSArray *roots;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSMutableArray *paths = [NSMutableArray arrayWithObjects:@NVMTL_AIRCACHE_DIR, @NVMTL_SPVCACHE_DIR, @NVMTL_VKPCACHE_DIR, nil];
+        NSMutableArray *paths = [NSMutableArray arrayWithObjects:@NVMTL_AIRCACHE_DIR, @NVMTL_SPVCACHE_DIR,
+                                 @NVMTL_VKPCACHE_DIR, @NVMTL_SEED_NVPC_DIR, nil];
         for (NSString *key in @[@"NVMTL_SEED_AIRCACHE", @"NVMTL_SEED_SPVCACHE"]) {
             const char *e = getenv(key.UTF8String);
             if (e && *e) [paths addObject:@(e)];
+        }
+        const char *seedFileOrDir = getenv("NVMTL_SEED_CACHE");
+        if (seedFileOrDir && *seedFileOrDir == '/') {
+            struct stat ssb;
+            if (!stat(seedFileOrDir, &ssb) && S_ISDIR(ssb.st_mode)) [paths addObject:@(seedFileOrDir)];
         }
         NSMutableArray *resolved = [NSMutableArray new];
         for (NSString *p in paths) {
@@ -136,11 +152,14 @@ static BOOL nvmtl_seed_reserved(NSString *dir) {
     return NO;
 }
 
-static unsigned nvmtl_seed_reserved_stats(struct stat out[5]) {
-    const char *cands[5] = { NVMTL_VKPCACHE_DIR, NVMTL_AIRCACHE_DIR, NVMTL_SPVCACHE_DIR,
-                             getenv("NVMTL_SEED_AIRCACHE"), getenv("NVMTL_SEED_SPVCACHE") };
+static unsigned nvmtl_seed_reserved_stats(struct stat out[7]) {
+    const char *seedDir = getenv("NVMTL_SEED_CACHE");
+    struct stat ssb;
+    if (!seedDir || *seedDir != '/' || stat(seedDir, &ssb) != 0 || !S_ISDIR(ssb.st_mode)) seedDir = NULL;
+    const char *cands[7] = { NVMTL_VKPCACHE_DIR, NVMTL_SEED_NVPC_DIR, NVMTL_AIRCACHE_DIR, NVMTL_SPVCACHE_DIR,
+                             getenv("NVMTL_SEED_AIRCACHE"), getenv("NVMTL_SEED_SPVCACHE"), seedDir };
     unsigned n = 0;
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 7; i++)
         if (cands[i] && *cands[i] && !stat(cands[i], &out[n])) n++;
     return n;
 }
@@ -156,7 +175,7 @@ static BOOL nvmtl_seed_fd_matches(int dfd, const struct stat *rstats, unsigned n
 }
 
 static BOOL nvmtl_seed_reserved_fd(int dfd) {
-    struct stat rstats[5];
+    struct stat rstats[7];
     unsigned nr = nvmtl_seed_reserved_stats(rstats);
     return nvmtl_seed_fd_matches(dfd, rstats, nr);
 }
@@ -209,7 +228,7 @@ static int nvmtl_local_walk(NSString *dir, BOOL create) {
         [abs isEqualToString:@"/tmp"] || [abs isEqualToString:@"/var"]) {
         if (!nvmtl_fspath([@"/private" stringByAppendingString:abs], &buf)) return -1;
     }
-    struct stat rstats[5];
+    struct stat rstats[7];
     unsigned nr = nvmtl_seed_reserved_stats(rstats);
     char *rest = buf.p;
     const char *peek = rest;
