@@ -173,19 +173,22 @@ static void testSwapCoalescer() {
 
     // Multithreaded concurrent reader/writer stress (ASAN/TSAN hygiene).
     c.reset();
+    std::atomic<bool> ready{false};
     std::atomic<bool> stop{false};
     std::thread w([&] {
+        while (!ready.load(std::memory_order_acquire)) {}
         for (uint64_t i = 1; i <= 50000; ++i) {
             if (i % 100 == 0) c.reset();
             else c.recordNotified(i * 1000000ull);
         }
         stop.store(true, std::memory_order_release);
     });
+    ready.store(true, std::memory_order_release);
     unsigned checksSeen = 0;
-    while (!stop.load(std::memory_order_acquire)) {
+    do {
         (void)c.shouldNotify(25000000000ull);
         ++checksSeen;
-    }
+    } while (!stop.load(std::memory_order_acquire));
     w.join();
     EQ(checksSeen > 0, true);
 }

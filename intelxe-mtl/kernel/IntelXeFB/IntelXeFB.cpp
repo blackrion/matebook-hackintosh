@@ -57,6 +57,7 @@ static unsigned gTracePipe;   // debug.intelxefb_pacing: what paces the display,
 #include "../IntelXe/uapi/intelxe_bootguard.h"  // the boot guard's rules (shared with IntelXe.kext and the host test)
 #include "IntelXeFBVrrVbl.h"      // debug.intelxefb_vrr_vbl: when the VBL clients are called under VRR (host-tested)
 #include "IntelXeFBVrrWindow.h"   // debug.intelxefb_vrr_window: the Adaptive-Sync window a flip programs (host-tested)
+#include "IntelXeVramPool.h"      // bounded reuse pool for physically contiguous nvAllocVram buffers (host-tested)
 
 #define FBLOG(fmt, ...) IOLog("IntelXeFB: " fmt "\n", ##__VA_ARGS__)
 
@@ -981,7 +982,86 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	IOMemoryMap *fHomeMap = nullptr;
 	uint32_t fCdclkKhz = 0;           // the display clock as the firmware set it (CDCLK_CTL): scaled timings' pixel rate
 	bool fScalerPublished = false;
-	volatile SInt64 fVramBytes = 0;   // system memory handed out as nvAllocVram   // write-combined CPU view of the scan-out surface (NMXAccel copies frames here)
+	volatile SInt64 fVramBytes = 0;   // active system memory handed out by nvAllocVram
+	IOLock *fVramPoolLock = nullptr;  // leaf lock guarding fVramPool (never held across alloc/bzero/complete/release)
+	intelxevram::Pool fVramPool = {};
+	static void vramReleaseHandles(void *const *handles, size_t n) {
+		for (size_t i = 0; i < n; i++) {
+			if (IOBufferMemoryDescriptor *b = (IOBufferMemoryDescriptor *)handles[i]) {
+				b->complete();
+				b->release();
+			}
+		}
+	}
+	bool vramAllocFresh(uint64_t len, intelxevram::Entry &out) {
+		out = {};
+		IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			kIODirectionInOut | kIOMemoryPhysicallyContiguous, (mach_vm_size_t)len, 0x0000FFFFFFFFF000ull);
+		if (!b) return false;
+		if (b->prepare() != kIOReturnSuccess) { b->release(); return false; }
+		void *kva = b->getBytesNoCopy();
+		const IOPhysicalAddress phys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+		const uint64_t actualLen = (uint64_t)b->getLength();
+		if (!kva || !phys || actualLen < len) {
+			b->complete();
+			b->release();
+			return false;
+		}
+		out.handle = b; out.kva = kva; out.phys = (uint64_t)phys; out.len = actualLen;
+		return true;
+	}
+	void vramPoolCloseAndDrain() {
+		void *drained[intelxevram::kMaxEntries];
+		size_t n = 0;
+		if (fVramPoolLock) IOLockLock(fVramPoolLock);
+		n = fVramPool.closeAndDrain(drained, intelxevram::kMaxEntries);
+		if (fVramPoolLock) IOLockUnlock(fVramPoolLock);
+		vramReleaseHandles(drained, n);
+	}
+	void vramPoolPrewarm() {
+		if (!fVramPoolLock) return;
+		intelxevram::PrewarmSizer sizer;
+		dispLock();
+		if (fRowBytes && fHeight && (uint64_t)fRowBytes <= UINT64_MAX / fHeight)
+			sizer.considerBytes((uint64_t)fRowBytes * fHeight);
+		for (int i = 0; i < fNumModes; i++)
+			sizer.considerCanvas(fModes[i].w, fModes[i].h, 4);
+		dispUnlock();
+		const intelxevram::PrewarmPlan plan = sizer.finish();
+		if (!plan.count || !plan.len) return;
+		size_t ok = 0;
+		for (size_t i = 0; i < plan.count; i++) {
+			intelxevram::Entry e;
+			if (!vramAllocFresh(plan.len, e)) {
+				IOLockLock(fVramPoolLock);
+				fVramPool.stats.prewarmFailed++;
+				IOLockUnlock(fVramPoolLock);
+				break;
+			}
+			void *evicted[intelxevram::kMaxEntries];
+			size_t nEvicted = 0;
+			IOLockLock(fVramPoolLock);
+			const auto st = fVramPool.put(e, evicted, intelxevram::kMaxEntries, nEvicted, true);
+			IOLockUnlock(fVramPoolLock);
+			vramReleaseHandles(evicted, nEvicted);
+			if (st == intelxevram::PutStatus::kCached) ok++;
+			else if (st == intelxevram::PutStatus::kRejected) vramReleaseHandles(&e.handle, 1);
+		}
+		if (ok) FBLOG("vram pool: prewarmed %zu x %llu bytes", ok, (unsigned long long)plan.len);
+		else FBLOG("vram pool: prewarm %zu x %llu bytes unavailable (falling back to on-demand)", plan.count, (unsigned long long)plan.len);
+	}
+public:
+	int vramPoolInfo(char *buf, size_t cap) {
+		intelxevram::Stats st = {};
+		if (fVramPoolLock) {
+			IOLockLock(fVramPoolLock);
+			st = fVramPool.snapshot();
+			IOLockUnlock(fVramPoolLock);
+		}
+		const int64_t active = (int64_t)OSAddAtomic64(0, &fVramBytes);
+		return intelxevram::formatStats(buf, cap, st, active);
+	}
+protected:
 	// WindowServer paces a display on its VBL interrupt; until the pipe's vblank interrupt is wired, a timer at the
 	// measured refresh stands in (NMIntelFB, NVRMFB's fallback)
 	struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
@@ -1277,7 +1357,9 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	IOLock *fDispLock = nullptr;
 	// A forced unmap may still be sleeping during stop.
 	void free() override {
+		vramPoolCloseAndDrain();
 		panelStop();
+		if (fVramPoolLock) { IOLockFree(fVramPoolLock); fVramPoolLock = nullptr; }
 		if (fCurImgLock) IOLockFree(fCurImgLock);
 		if (fCurLock) IOSimpleLockFree(fCurLock);
 		if (fDispLock) IOLockFree(fDispLock);
@@ -3255,15 +3337,37 @@ public:
 		if (fn && fn->isEqualTo("nvAllocVram")) {
 			NVRMVramRequest *r = (NVRMVramRequest *)p1;
 			if (!r || r->version != 2 || !r->size) return kIOReturnBadArgument;
-			mach_vm_size_t len = (r->size + 0xFFFF) & ~0xFFFFull;
-			IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-				kIODirectionInOut | kIOMemoryPhysicallyContiguous, len, 0x0000FFFFFFFFF000ull);
-			if (!b) { FBLOG("nvAllocVram: %llu bytes: no contiguous memory", (unsigned long long)len); return kIOReturnNoMemory; }
-			b->prepare();
-			bzero(b->getBytesNoCopy(), (size_t)len);
-			r->handle = b; r->kva = b->getBytesNoCopy(); r->phys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-			r->actualSize = len; r->allocationCookie = 0;
-			r->mappedTotal = (unsigned long long)OSAddAtomic64((SInt64)len, &fVramBytes) + len;
+			const uint64_t len = intelxevram::alignSize(r->size);
+			if (!len) return kIOReturnBadArgument;
+			intelxevram::Entry entry = {};
+			bool hit = false;
+			if (fVramPoolLock) {
+				IOLockLock(fVramPoolLock);
+				if (fVramPool.closed) { IOLockUnlock(fVramPoolLock); return kIOReturnNotReady; }
+				hit = fVramPool.take(len, entry);
+				IOLockUnlock(fVramPoolLock);
+			}
+			if (!hit) {
+				if (!vramAllocFresh(len, entry)) {
+					// If memory is tight, drop cached reserves that did not match this size and retry once.
+					void *drained[intelxevram::kMaxEntries];
+					size_t nDrained = 0;
+					if (fVramPoolLock) {
+						IOLockLock(fVramPoolLock);
+						nDrained = fVramPool.drain(drained, intelxevram::kMaxEntries, true);
+						IOLockUnlock(fVramPoolLock);
+					}
+					vramReleaseHandles(drained, nDrained);
+					if (!nDrained || !vramAllocFresh(len, entry)) {
+						FBLOG("nvAllocVram: %llu bytes: no contiguous memory", (unsigned long long)len);
+						return kIOReturnNoMemory;
+					}
+				}
+			}
+			bzero(entry.kva, (size_t)entry.len);
+			r->handle = entry.handle; r->kva = entry.kva; r->phys = entry.phys;
+			r->actualSize = entry.len; r->allocationCookie = 0;
+			r->mappedTotal = (unsigned long long)OSAddAtomic64((SInt64)entry.len, &fVramBytes) + entry.len;
 			return kIOReturnSuccess;
 		}
 		// Stage 4: NMXAccel's display pipe hands over pipe CTM (v1 3x3 or v2 3x3 + PREOFF/POSTOFF),
@@ -3404,8 +3508,29 @@ public:
 			NVRMVramRequest *r = (NVRMVramRequest *)p1;
 			if (!r || r->version != 2 || !r->handle) return kIOReturnBadArgument;
 			IOBufferMemoryDescriptor *b = (IOBufferMemoryDescriptor *)r->handle;
-			OSAddAtomic64(-(SInt64)b->getLength(), &fVramBytes);
-			b->complete(); b->release();
+			const uint64_t len = (uint64_t)b->getLength();
+			intelxevram::Entry entry = {};
+			entry.handle = b;
+			entry.kva = b->getBytesNoCopy();
+			entry.phys = (uint64_t)b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+			entry.len = len;
+			void *evicted[intelxevram::kMaxEntries];
+			size_t nEvicted = 0;
+			intelxevram::PutStatus st = intelxevram::PutStatus::kRejected;
+			if (fVramPoolLock) {
+				IOLockLock(fVramPoolLock);
+				st = fVramPool.put(entry, evicted, intelxevram::kMaxEntries, nEvicted, false);
+				IOLockUnlock(fVramPoolLock);
+			}
+			if (st == intelxevram::PutStatus::kDuplicate) {
+				FBLOG("nvFreeVram: ignoring duplicate free");
+				return kIOReturnSuccess;
+			}
+			OSAddAtomic64(-(SInt64)len, &fVramBytes);
+			vramReleaseHandles(evicted, nEvicted);
+			if (st == intelxevram::PutStatus::kRejected) {
+				b->complete(); b->release();
+			}
 			return kIOReturnSuccess;
 		}
 		return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
@@ -3783,6 +3908,9 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_vrrinfo, CTLTYPE_STRING | CTLFLAG_RD | C
 static int intelxefb_pacing SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_pacing, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_pacing, "A",
             "display pacing: source, period, and per-pipe vblank interrupts, VBL client calls and flips since the last wake");
+static int intelxefb_vram_pool SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_vram_pool, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_vram_pool, "A",
+            "bounded contiguous nvAllocVram reuse pool counters and cached bytes");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_linklog, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_linklog, "A",
             "log of the last debug.intelxefb_link action");
 // The second display pipe (docs/design/DESIGN-second-pipe.md). _mode and _plan are registered always: the plan only
@@ -6748,6 +6876,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	setProperty("IOFBDependentID", 0x4235383046420001ull, 64);   // "IntelXeFB" 0001
 	setProperty("IOFBDependentIndex", 0ull, 32);
 	fDispLock = IOLockAlloc();
+	fVramPoolLock = IOLockAlloc();
 	fHpdImrLock = IOSimpleLockAlloc();
 	fFlipLock = IOSimpleLockAlloc();
 	if (fUma) { fTraceLock = IOSimpleLockAlloc(); traceFrame(0); }
@@ -6797,6 +6926,8 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
 		OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
 		if (fDispLock) { IOLockFree(fDispLock); fDispLock = nullptr; }
+		vramPoolCloseAndDrain();
+		if (fVramPoolLock) { IOLockFree(fVramPoolLock); fVramPoolLock = nullptr; }
 		if (fTraceLock) { IOSimpleLockFree(fTraceLock); fTraceLock = nullptr; }
 		if (fFlipLock) { IOSimpleLockFree(fFlipLock); fFlipLock = nullptr; }
 		if (fHpdImrLock) { IOSimpleLockFree(fHpdImrLock); fHpdImrLock = nullptr; }
@@ -6894,6 +7025,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_pacing);
+	sysctl_register_oid(&sysctl__debug_intelxefb_vram_pool);
 	if (fUma) sysctl_register_oid(&sysctl__debug_intelxefb_sleep_diag);
 	if (fTraceLock) {
 		__atomic_store_n(&gFbJoin.epoch, mach_absolute_time(), __ATOMIC_RELEASE);
@@ -6934,6 +7066,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	else if (vrrBoot == 0) (void)vrrSet(0);
 	else FBLOG("vrr: follows the display mode (on for CoreDisplay's 'Variable' timings, off for fixed ones)");
 	if (fUma && fDispLock) { dispLock(); psrSyncLocked("start"); dispUnlock(); }
+	vramPoolPrewarm();
 	return true;
 }
 
@@ -6942,6 +7075,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	dispLock();
 	fStopping = true;
 	dispUnlock();
+	vramPoolCloseAndDrain();
 	fEdidStopping = true;   // edidhpd: no new detection or retry from here on; one in flight holds fEdidLock throughout:
 	if (fEdidLock) { IOLockLock(fEdidLock); IOLockUnlock(fEdidLock); }   // done before fPipeBLock and the rest go
 	if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
@@ -7045,6 +7179,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pacing);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_vram_pool);
 		if (fUma) sysctl_unregister_oid(&sysctl__debug_intelxefb_sleep_diag);
 		if (fTraceLock) {
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_present_join_v2);
@@ -8990,6 +9125,16 @@ static int intelxefb_pacing SYSCTL_HANDLER_ARGS
 	int err = SYSCTL_OUT(req, b, (size_t)n + 1);
 	IOFree(b, 4096);
 	return err;
+}
+
+static int intelxefb_vram_pool SYSCTL_HANDLER_ARGS
+{
+	if (!gThumbFB) return ENODEV;
+	char b[512];
+	int n = gThumbFB->vramPoolInfo(b, sizeof b);
+	if (n < 0) n = 0;
+	if ((size_t)n >= sizeof b) n = (int)(sizeof b - 1);
+	return SYSCTL_OUT(req, b, (size_t)n + 1);
 }
 
 static int intelxefb_vrr_stats_reset SYSCTL_HANDLER_ARGS
