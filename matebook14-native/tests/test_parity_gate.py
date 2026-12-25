@@ -48,7 +48,27 @@ class ParityGate(unittest.TestCase):
         d = sample()
         for key in ("source", "source_verified", "native", "local"):
             del d["apple"][key]
-        self.assertFalse(evaluate(d)["signoff"])
+        res = evaluate(d)
+        self.assertFalse(res["signoff"])
+        self.assertFalse(res["apple_verified"])
+        for kind in ("matebook", "unknown", "vm"):
+            d = sample()
+            d["apple"]["native"]["kind"] = kind
+            res = evaluate(d)
+            self.assertEqual(res["status"], "INCOMPARABLE")
+            self.assertFalse(res["signoff"])
+            self.assertFalse(res["apple_verified"])
+        d = sample()
+        d["apple"]["native"]["kind"] = "apple-physical"
+        res = evaluate(d)
+        self.assertTrue(res["signoff"])
+        self.assertTrue(res["apple_verified"])
+        d = sample()
+        del d["apple"]
+        res = evaluate(d)
+        self.assertEqual(res["status"], "UNVERIFIED")
+        self.assertFalse(res["signoff"])
+        self.assertFalse(res["apple_verified"])
 
     def test_contracts(self):
         self.assertTrue(evaluate(sample())["signoff"])

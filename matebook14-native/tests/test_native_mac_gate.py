@@ -63,3 +63,11 @@ class Gate(unittest.TestCase):
             self.assertEqual(gate.trace_result(root,12,2)["hitch_ms_s"],5)
             with self.assertRaises(ValueError):
                 gate.trace_result(root,12,1440)
+
+    def test_cts_verdict_honesty(self):
+        self.assertEqual(gate.cts_verdict(dict(evidence_mode="observed_auto", cts_v_required=[]))[0], "PASS")
+        self.assertEqual(gate.cts_verdict(dict(evidence_mode="observed_auto", cts_v_required=["soak"]))[0], "UNVERIFIED")
+        self.assertEqual(gate.cts_verdict(dict(evidence_mode="enumeration_only", values=["FHD Camera"]))[0], "UNVERIFIED")
+        self.assertEqual(gate.cts_verdict(dict(evidence_mode="unverified"))[0], "UNVERIFIED")
+        self.assertEqual(gate.cts_verdict(dict(evidence_mode="failed", reason="boom"))[0], "FAIL")
+        self.assertEqual(gate.cts_verdict(None)[0], "UNVERIFIED")

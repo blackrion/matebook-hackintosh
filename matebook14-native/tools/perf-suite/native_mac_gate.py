@@ -19,6 +19,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import probe_manifest as probes
+import system_cts_probe as cts
 from smc_snapshot import fresh_snapshot, smc_domains
 from sysutil import parse_sysctl_batch_output
 
@@ -477,6 +478,33 @@ def _build_gate_probes(keys_and_names):
     return built, errors
 
 
+def cts_verdict(row):
+    if not isinstance(row, dict):
+        return "UNVERIFIED", row
+    mode = row.get("evidence_mode")
+    gaps = row.get("cts_v_required") or []
+    if mode == "failed" or row.get("status") == "failed":
+        return "FAIL", row
+    if mode == "observed_auto" and not gaps:
+        return "PASS", row
+    return "UNVERIFIED", row
+
+
+def wifi_telemetry():
+    cw_res = cts.collect(cts._corewlan_snapshot)
+    if isinstance(cw_res, dict) and "evidence_mode" in cw_res:
+        return cts_verdict(cw_res)
+    w = cts.collect(lambda: cts.wifi(cw_res))
+    r = cts.collect(lambda: cts.rssi(cw_res))
+    combined = dict(wifi=w, default_rssi=r)
+    if w.get("evidence_mode") == "failed" or r.get("evidence_mode") == "failed":
+        return "FAIL", combined
+    if (w.get("evidence_mode") == "observed_auto" and not (w.get("cts_v_required") or [])
+            and r.get("evidence_mode") == "observed_auto"):
+        return "PASS", combined
+    return "UNVERIFIED", combined
+
+
 def live(fast=False):
     root = Path(tempfile.mkdtemp(prefix=time.strftime("hacktion-gate-%Y%m%d-%H%M%S-"), dir="/tmp"))
     print(root, flush=True)
@@ -536,7 +564,7 @@ def live(fast=False):
     # In --live mode, run the kernel log audit AFTER exercised workloads complete so errors
     # emitted during burst/Metal/audio/HID probes are never missed.
     log_window = "2m" if fast else "10m"
-    with ThreadPoolExecutor(max_workers=10) as bg:
+    with ThreadPoolExecutor(max_workers=14) as bg:
         fut_logs = bg.submit(audit_logs_combined, log_window) if fast else None
         fut_plat = bg.submit(_platform_loaded)
         fut_proc = bg.submit(processes)
@@ -544,6 +572,12 @@ def live(fast=False):
         fut_hid_dev = bg.submit(hid)
         fut_drift = bg.submit(drift)
         fut_smc = bg.submit(smc)
+        fut_vt = bg.submit(lambda: cts_verdict(cts.collect(lambda: cts.video(True))))
+        fut_cam = bg.submit(lambda: cts_verdict(cts.collect(cts.camera)))
+        fut_gest = bg.submit(lambda: cts_verdict(cts.collect(cts.gestures)))
+        fut_usbc = bg.submit(lambda: cts_verdict(cts.collect(cts.usb_c)))
+        fut_wifi = bg.submit(wifi_telemetry)
+        fut_wake = bg.submit(lambda: cts_verdict(cts.collect(cts.wake)))
 
         if fast:
             add(0, "burst", lambda: ("UNVERIFIED", "skipped in --fast mode; run --live for GUI scroll + xctrace"))
@@ -556,6 +590,7 @@ def live(fast=False):
             fut_sched = bg.submit(schedule)
             add(2, PROBES[1], fut_pixel.result)
             add(2, PROBES[2], fut_gpu.result)
+            add(2, "VideoToolbox", fut_vt.result)
         else:
             try:
                 burst(root, add, startup_bin=probe_bins.get(PROBES[0]))
@@ -564,6 +599,7 @@ def live(fast=False):
                     add(i, "burst", lambda err=e: ("UNVERIFIED", str(err)))
             for name in PROBES[1:3]:
                 add(2, name, lambda n=name: benchmark(root, n, probe_bins.get(n)))
+            add(2, "VideoToolbox", fut_vt.result)
             fut_sched = bg.submit(schedule)
             fut_audio = bg.submit(benchmark, root, PROBES[3], probe_bins.get(PROBES[3]))
             fut_hid_probe = bg.submit(benchmark, root, PROBES[4], probe_bins.get(PROBES[4]))
@@ -595,11 +631,17 @@ def live(fast=False):
         add(6, "CoreAudio", fut_audio.result)
         add(6, "IOHIDDevice", fut_hid_dev.result)
         add(6, "HID 2s", fut_hid_probe.result)
+        add(6, "Gestures", fut_gest.result)
+        add(6, "Camera", fut_cam.result)
+        add(6, "USB-C", fut_usbc.result)
+        add(6, "Wi-Fi", fut_wifi.result)
         add(6, f"AppleACPIEC {log_window}", _ec_log)
         add(7, "drift", fut_drift.result)
+        add(7, "S0ix/Wake", fut_wake.result)
 
-    for name in ("S0ix", "Apple Silicon"):
-        add(7, name, lambda: ("UNVERIFIED", "未采集独立实机证据"))
+    add(7, "Apple Silicon", lambda: (
+        "UNVERIFIED", "缺少经验证的真机白果对照样本 (apple.source=apple-physical & source_verified=true)"
+    ))
     for i, dim in enumerate(dims, 1):
         dim["status"] = worst(c["status"] for c in dim["checks"].values())
         label = dim["status"]

@@ -49,6 +49,8 @@ def context_error(ref):
             return f"missing {side} context"
         if group.get("kind") in ("vm", "grok-vm") or group.get("hypervisor") not in (None, "0", 0):
             return f"virtualized {side} context"
+        if side == "native" and group.get("kind") not in (None, "apple-physical"):
+            return "native context kind must be apple-physical"
         if group.get("protocol") != ref["protocol"] or not text(group.get("workload_version")):
             return f"invalid {side} protocol or workload_version"
         resolution = group.get("resolution")

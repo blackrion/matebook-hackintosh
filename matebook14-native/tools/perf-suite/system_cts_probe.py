@@ -81,6 +81,15 @@ def collect(fn):
         return dict(evidence_mode="failed", reason=str(exc))
 
 
+def _collector(name, source, evidence_mode, **extra):
+    return dict(collector=f"system_cts_probe.{name}", source=source,
+                evidence_mode=evidence_mode, **extra)
+
+
+def _finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def compute(quick):
     with tempfile.TemporaryDirectory() as tmp:
         exe = build("compute", tmp)
@@ -94,7 +103,49 @@ def compute(quick):
         if mode == "observed_auto" and (p.returncode or not row.get("device") or
                 any(row[k]["status"] != "observed" for k in ("matrix", "blur", "vision"))):
             raise ValueError("inconsistent compute result")
-        return dict(evidence_mode=mode, **row)
+        return _collector("compute", "mps_vision_probe", mode, **row)
+
+
+def _run_vt(exe, metal_first):
+    args = [exe, "--metal-first", "--json"] if metal_first else [exe, "--json"]
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+    if not p.stdout.strip():
+        raise ValueError(f"vt_roundtrip exited {p.returncode} without data")
+    row = json.loads(p.stdout)
+    if not isinstance(row, dict):
+        raise ValueError("invalid vt_roundtrip payload")
+    return p.returncode, row
+
+
+def video(quick=False):
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = build("video", tmp)
+        rc, row = _run_vt(exe, metal_first=True)
+        direct = None
+        if not quick:
+            try:
+                _, direct = _run_vt(exe, metal_first=False)
+            except Exception as exc:
+                direct = dict(status="unverified", reason=str(exc))
+        status = row.get("status")
+        if status == "unverified":
+            extra = dict(row, cts_v_required=["hardware VideoToolbox encode/decode"])
+            if direct is not None:
+                extra["direct"] = direct
+            return _collector("video", "vt_roundtrip --metal-first", "unverified", **extra)
+        if (rc or status != "observed" or row.get("hardware_encode") is not True
+                or row.get("hardware_decode") is not True
+                or type(row.get("frames")) is not int or row["frames"] < 24
+                or not all(_finite(row.get(k)) and row[k] > 0 for k in
+                           ("encode_fps", "decode_fps", "first_frame_ms", "startup_to_first_frame_ms"))
+                or not _finite(row.get("metal_init_ms")) or row["metal_init_ms"] <= 0
+                or not isinstance(row.get("metal_device"), str) or not row["metal_device"].strip()
+                or row["startup_to_first_frame_ms"] < row["metal_init_ms"] + row["first_frame_ms"] - 1e-6):
+            raise ValueError("inconsistent VideoToolbox hardware result")
+        extra = dict(row, cts_v_required=[])
+        if direct is not None:
+            extra["direct"] = direct
+        return _collector("video", "vt_roundtrip --metal-first", "observed_auto", **extra)
 
 
 def uncached(fd):
@@ -128,9 +179,10 @@ def storage(quick):
             pos = (offset % 256)*4096
             if data != block[pos:pos+4096]:
                 raise OSError("random read mismatch")
-    return dict(evidence_mode="observed_auto", size_mib=size, samples=count,
-                write_mib_s=size/written, read_mib_s=size/read,
-                random_4k_p99_us=sorted(latencies)[math.ceil(.99*count)-1])
+    return _collector("storage", "uncached tmpfile F_NOCACHE", "observed_auto",
+                      size_mib=size, samples=count,
+                      write_mib_s=size/written, read_mib_s=size/read,
+                      random_4k_p99_us=sorted(latencies)[math.ceil(.99*count)-1])
 
 
 def profile(kind):
@@ -194,11 +246,13 @@ def nvme():
             if row:
                 rows.append(row)
         if rows:
-            return enumeration(rows)
+            return dict(enumeration(rows), collector="system_cts_probe.nvme",
+                        source="ioreg IONVMeBlockStorageDevice + diskutil")
     keys = ("device_model", "device_revision", "smart_status", "spnvme_linkspeed",
             "spnvme_linkwidth", "spnvme_trim_support")
-    return enumeration([{k: d[k] for k in keys if k in d}
-                        for bus in profile("NVMe") for d in bus.get("_items", [])])
+    return dict(enumeration([{k: d[k] for k in keys if k in d}
+                             for bus in profile("NVMe") for d in bus.get("_items", [])]),
+                collector="system_cts_probe.nvme", source="system_profiler SPNVMeDataType")
 
 
 def _corewlan_snapshot():
@@ -212,7 +266,8 @@ def _corewlan_snapshot():
 def _wifi_from_corewlan(cw):
     if not cw or not cw.get("present"):
         return None
-    connected = isinstance(cw.get("rssi"), (int, float)) and -127 <= cw["rssi"] < 0
+    rssi_val = cw.get("rssi")
+    connected = isinstance(rssi_val, (int, float)) and -127 <= rssi_val < 0
     status = "spairport_status_connected" if connected else (
         "spairport_status_not_associated" if cw.get("power") else "spairport_status_off"
     )
@@ -223,7 +278,19 @@ def _wifi_from_corewlan(cw):
     if ch_num:
         parts = [p for p in (_BAND_MAP.get(cw.get("ch_band")), _WIDTH_MAP.get(cw.get("ch_width"))) if p]
         channel = f"{ch_num} ({', '.join(parts)})" if parts else str(ch_num)
-    return enumeration([dict(status=status, phy=phy, rate_mbps=rate, channel=channel)])
+    return dict(
+        enumeration([dict(status=status, phy=phy, rate_mbps=rate, channel=channel)]),
+        collector="system_cts_probe.wifi",
+        source="CoreWLAN",
+        interface=cw.get("name"),
+        power_on=bool(cw.get("power")),
+        connected=connected,
+        rssi_dbm=int(rssi_val) if connected else None,
+        rate_mbps=rate,
+        phy=phy,
+        channel=channel,
+        cts_v_required=["wireless throughput", "roaming"],
+    )
 
 
 def wifi(cw=None):
@@ -239,59 +306,228 @@ def wifi(cw=None):
                              phy=net.get("spairport_network_phymode"),
                              rate_mbps=net.get("spairport_network_rate"),
                              channel=net.get("spairport_network_channel")))
-    return enumeration(rows)
+    return dict(enumeration(rows), collector="system_cts_probe.wifi",
+                source="system_profiler SPAirPortDataType",
+                cts_v_required=["wireless throughput", "roaming"])
 
 
 def rssi(cw=None):
     if cw is not None:
         raw_val = cw.get("rssi") if cw.get("present") else None
         if raw_val is None:
-            return dict(evidence_mode="unverified", reason="no valid default Wi-Fi RSSI")
+            return _collector("rssi", "CoreWLAN", "unverified", reason="no valid default Wi-Fi RSSI")
         value = int(raw_val)
     else:
         value = int(command("osascript", "-l", "JavaScript", "-e",
                             'ObjC.import("CoreWLAN"); $.CWWiFiClient.sharedWiFiClient.interface.rssiValue'))
     if not -127 <= value < 0:
-        return dict(evidence_mode="unverified", reason="no valid default Wi-Fi RSSI")
-    return dict(evidence_mode="observed_auto", dbm=value)
+        return _collector("rssi", "CoreWLAN", "unverified", reason="no valid default Wi-Fi RSSI")
+    return _collector("rssi", "CoreWLAN", "observed_auto", dbm=value)
 
 
 def usb_c():
     ports = command("ioreg", "-r", "-c", "AppleUSBHostPort", "-d1", "-l", "-w0")
-    return enumeration([part.split()[0] for part in ports.split("+-o ")[1:]
-                        if re.search(r'"UsbConnector" = (8|9|10)\b', part)])
+    names = []
+    details = []
+    for part in ports.split("+-o ")[1:]:
+        conn = re.search(r'"UsbConnector" = (8|9|10)\b', part)
+        if not conn:
+            continue
+        name = part.split()[0]
+        cls = re.search(r"<class ([^,]+),", part)
+        names.append(name)
+        details.append(dict(name=name, connector_type=int(conn[1]),
+                            port_class=cls[1] if cls else None))
+    return dict(enumeration(names), collector="system_cts_probe.usb_c",
+                source="ioreg AppleUSBHostPort",
+                port_count=len(details), ports=details,
+                cts_v_required=["USB-C hotplug & power/data transfer"])
 
 
 def hid(tree=None):
     if tree is None:
         tree = command("ioreg", "-p", "IOService", "-w0")
     classes = set(re.findall(r"<class ([^,]+),", tree))
-    return {name: enumeration(sorted(c for c in classes if name in c.lower()))
-            for name in ("keyboard", "trackpad")}
+    return {
+        name: dict(enumeration(sorted(c for c in classes if name in c.lower())),
+                   collector=f"system_cts_probe.{name}", source="ioreg IOService")
+        for name in ("keyboard", "trackpad")
+    }
+
+
+def _parse_ioreg_bool(text, key):
+    m = re.search(rf'"{re.escape(key)}"\s*=\s*(Yes|No|true|false)', text)
+    if not m:
+        return None
+    return m[1].lower() in ("yes", "true")
+
+
+def _parse_ioreg_int(text, key):
+    m = re.search(rf'"{re.escape(key)}"\s*=\s*(-?\d+)\b', text)
+    return int(m[1]) if m else None
+
+
+def _parse_ioreg_str(text, key):
+    m = re.search(rf'"{re.escape(key)}"\s*=\s*"([^"]*)"', text)
+    return m[1] if m else None
+
+
+def gestures(tree=None, mt_raw=None):
+    raw = mt_raw if mt_raw is not None else command("ioreg", "-r", "-c", "AppleMultitouchTrackpadHIDEventDriver", "-d", "1", "-w0")
+    drivers = sorted(set(re.findall(r"<class ([^,]*Trackpad[^,]*),", raw)))
+    if not drivers and tree:
+        drivers = sorted(set(re.findall(r"<class ([^,]*MultitouchTrackpad[^,]*),", tree)))
+    mt_hid = _parse_ioreg_bool(raw, "MTHIDDevice")
+    built_in = _parse_ioreg_bool(raw, "MT Built-In")
+    report_rate = _parse_ioreg_int(raw, "HIDPointerReportRate")
+    four_finger = _parse_ioreg_bool(raw, "TrackpadFourFingerGestures")
+    three_finger = _parse_ioreg_bool(raw, "TrackpadThreeFingerDrag")
+    momentum = _parse_ioreg_bool(raw, "TrackpadMomentumScroll")
+    force = _parse_ioreg_bool(raw, "ForceSupported")
+    return dict(
+        enumeration(drivers),
+        collector="system_cts_probe.gestures",
+        source="ioreg AppleMultitouchTrackpadHIDEventDriver",
+        mt_hid_device=mt_hid,
+        built_in=built_in,
+        report_rate_hz=report_rate,
+        four_finger_gestures=four_finger,
+        three_finger_drag=three_finger,
+        momentum_scroll=momentum,
+        force_supported=force,
+        cts_v_required=["live multitouch gesture input"],
+    )
 
 
 def _bluetooth(cw=None):
     if isinstance(cw, dict) and cw.get("bt_present") and cw.get("bt_power") in (0, 1):
-        return enumeration(["attrib_on" if cw["bt_power"] == 1 else "attrib_off"])
-    return enumeration([
+        return dict(enumeration(["attrib_on" if cw["bt_power"] == 1 else "attrib_off"]),
+                    collector="system_cts_probe.bluetooth", source="IOBluetooth")
+    return dict(enumeration([
         b["controller_properties"]["controller_state"] for b in profile("Bluetooth")
         if b.get("controller_properties", {}).get("controller_state")
-    ])
+    ]), collector="system_cts_probe.bluetooth", source="system_profiler SPBluetoothDataType")
 
 
-def _camera(tree=None):
-    if tree:
-        cams = sorted(set(re.findall(r"\+-o ([^@\n]*Camera[^@\n]*)@", tree, re.I)))
-        if cams:
-            return enumeration(cams)
-    return enumeration([c["_name"] for c in profile("Camera") if c.get("_name")])
+def _parse_uvc_devices(raw):
+    devices = []
+    blocks = re.split(r"(?=\+-o [^\n]+<class IOUSBHostDevice,)", raw)
+    for block in blocks:
+        if "<class IOUSBHostDevice," not in block:
+            continue
+        if not (re.search(r'"bInterfaceClass"\s*=\s*14\b', block)
+                or re.search(r"Camera|UVC", block, re.I)):
+            continue
+        name = _parse_ioreg_str(block, "USB Product Name")
+        if not name:
+            hdr = re.search(r"\+-o ([^@\n<]+)", block)
+            name = hdr[1].strip() if hdr else None
+        if not name:
+            continue
+        vid = _parse_ioreg_int(block, "idVendor")
+        pid = _parse_ioreg_int(block, "idProduct")
+        uvc_ctrl = bool(re.search(r'"bInterfaceClass"\s*=\s*14\b.*?"bInterfaceSubClass"\s*=\s*1\b', block, re.S))
+        uvc_stream = bool(re.search(r'"bInterfaceClass"\s*=\s*14\b.*?"bInterfaceSubClass"\s*=\s*2\b', block, re.S))
+        uvc_assistant = "UVCAssistant" in block
+        devices.append(dict(name=name, vendor_id=vid, product_id=pid,
+                            uvc_control=uvc_ctrl, uvc_streaming=uvc_stream,
+                            uvc_assistant=uvc_assistant))
+    return devices
+
+
+def camera(tree=None, uvc_raw=None):
+    devices = []
+    if uvc_raw is not None:
+        devices = _parse_uvc_devices(uvc_raw)
+    elif tree is None:
+        try:
+            devices = _parse_uvc_devices(command("ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-w0"))
+        except Exception:
+            devices = []
+    names = sorted({d["name"] for d in devices})
+    if not names and tree:
+        names = sorted(set(re.findall(r"\+-o ([^@\n]*Camera[^@\n]*)@", tree, re.I)))
+    if not names:
+        names = [c["_name"] for c in profile("Camera") if c.get("_name")]
+    return dict(
+        enumeration(names),
+        collector="system_cts_probe.camera",
+        source="ioreg IOUSBHostDevice UVC + SPCameraDataType",
+        devices=devices,
+        cts_v_required=["camera frame capture"],
+    )
+
+
+_camera = camera
 
 
 def _thunderbolt(tree=None):
     if tree:
         if "IOThunderboltController" not in tree and "Thunderbolt" not in tree:
-            return enumeration([])
-    return enumeration([b["_name"] for b in profile("Thunderbolt") if b.get("_name")])
+            return dict(enumeration([]), collector="system_cts_probe.thunderbolt",
+                        source="ioreg IOService")
+    return dict(enumeration([b["_name"] for b in profile("Thunderbolt") if b.get("_name")]),
+                collector="system_cts_probe.thunderbolt", source="system_profiler SPThunderboltDataType")
+
+
+def wake(stats_raw=None, root_raw=None, s0ix_raw=None):
+    stats = stats_raw if stats_raw is not None else command("pmset", "-g", "stats")
+    counts = {k: int(v) for k, v in re.findall(
+        r"^(Sleep Count|Dark Wake Count|User Wake Count):\s*(\d+)", stats, re.M)}
+    sleep_count = counts.get("Sleep Count")
+    dark_wake_count = counts.get("Dark Wake Count")
+    user_wake_count = counts.get("User Wake Count")
+
+    root_text = root_raw if root_raw is not None else command("ioreg", "-r", "-c", "IOPMrootDomain", "-d", "1", "-w0")
+    sleep_disabled = _parse_ioreg_bool(root_text, "SleepDisabled")
+    wake_type = _parse_ioreg_str(root_text, "Wake Type")
+    wake_reason = _parse_ioreg_str(root_text, "Wake Reason")
+
+    s0ix_text = s0ix_raw
+    if s0ix_text is None:
+        try:
+            s0ix_text = command("ioreg", "-r", "-c", "S0ixStandby", "-d", "1", "-w0")
+        except Exception:
+            s0ix_text = ""
+    s0ix_driver = "<class S0ixStandby," in s0ix_text
+    lpit_status = _parse_ioreg_str(s0ix_text, "LPIT status") if s0ix_driver else None
+    s0ix_cycles = _parse_ioreg_int(s0ix_text, "Sleep count") if s0ix_driver else None
+    last_sleep = _parse_ioreg_str(s0ix_text, "PCI-PM L1.2 last sleep") if s0ix_driver else None
+
+    if sleep_count is None or user_wake_count is None:
+        mode = "unverified"
+        reason = "pmset sleep/wake counters unavailable"
+        gaps = ["completed S0ix/wake cycle"]
+    elif sleep_count < 1 or user_wake_count < 1:
+        mode = "unverified"
+        reason = f"no completed sleep/wake cycle observed (sleep_count={sleep_count}, sleep_disabled={sleep_disabled})"
+        gaps = ["completed S0ix/wake cycle"]
+    elif sleep_disabled is True:
+        mode = "unverified"
+        reason = "SleepDisabled is active on IOPMrootDomain"
+        gaps = ["sleep-enabled S0ix/wake cycle"]
+    else:
+        mode = "observed_auto"
+        reason = "completed sleep/wake cycle observed"
+        gaps = []
+
+    return _collector(
+        "wake",
+        "pmset stats + ioreg IOPMrootDomain/S0ixStandby",
+        mode,
+        reason=reason,
+        sleep_count=sleep_count,
+        dark_wake_count=dark_wake_count,
+        user_wake_count=user_wake_count,
+        sleep_disabled=sleep_disabled,
+        wake_type=wake_type,
+        wake_reason=wake_reason,
+        s0ix_driver=s0ix_driver,
+        lpit_status=lpit_status,
+        s0ix_sleep_count=s0ix_cycles,
+        last_sleep=last_sleep,
+        cts_v_required=gaps,
+    )
 
 
 def power():
@@ -299,28 +535,36 @@ def power():
     domains = smc_domains({"flmhpm.smc": raw})
     states = {v["status"] for v in domains.values()}
     mode = "failed" if "failed" in states else "observed_auto" if states == {"valid"} else "unverified"
-    return dict(evidence_mode=mode, domains=domains, sampling=info)
+    return _collector("power", "debug.flmhpm.smc", mode, domains=domains, sampling=info)
 
 
 def battery():
     text = command("pmset", "-g", "batt")
     match = re.search(r"(\d+%[^;]*;[^;]+)", text)
-    return (dict(evidence_mode="observed_auto", state=match[1]) if match else
-            dict(evidence_mode="unverified", reason="battery state unavailable"))
+    return (_collector("battery", "pmset -g batt", "observed_auto", state=match[1]) if match else
+            _collector("battery", "pmset -g batt", "unverified", reason="battery state unavailable"))
 
 
-def system_cts(quick, *, include_compute=True):
-    with ThreadPoolExecutor(max_workers=8) as pool:
+def system_cts(quick, *, include_compute=True, include_video=True):
+    with ThreadPoolExecutor(max_workers=10) as pool:
         fut_tree = pool.submit(lambda: collect(lambda: command("ioreg", "-p", "IOService", "-w0")))
         fut_cw = pool.submit(lambda: collect(_corewlan_snapshot))
         fut_storage = pool.submit(lambda: collect(lambda: storage(quick)))
         fut_nvme = pool.submit(lambda: collect(nvme))
         fut_usbc = pool.submit(lambda: collect(usb_c))
+        fut_gestures = pool.submit(lambda: collect(gestures))
+        fut_uvc = pool.submit(lambda: collect(lambda: command("ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-w0")))
         fut_power = pool.submit(lambda: collect(power))
         fut_battery = pool.submit(lambda: collect(battery))
+        fut_wake = pool.submit(lambda: collect(wake))
         fut_compute = (
             pool.submit(lambda: collect(lambda: compute(quick)))
             if include_compute
+            else None
+        )
+        fut_video = (
+            pool.submit(lambda: collect(lambda: video(quick)))
+            if include_video
             else None
         )
 
@@ -329,9 +573,11 @@ def system_cts(quick, *, include_compute=True):
         cw_res = fut_cw.result()
         cw = cw_res if isinstance(cw_res, dict) and "evidence_mode" not in cw_res else None
         cw_err = cw_res if isinstance(cw_res, dict) and "evidence_mode" in cw_res else None
+        uvc_res = fut_uvc.result()
+        uvc_raw = uvc_res if isinstance(uvc_res, str) else None
 
         fut_bt = pool.submit(lambda: collect(lambda: _bluetooth(cw)))
-        fut_cam = pool.submit(lambda: collect(lambda: _camera(tree)))
+        fut_cam = pool.submit(lambda: collect(lambda: camera(tree, uvc_raw=uvc_raw)))
         fut_tb = pool.submit(lambda: collect(lambda: _thunderbolt(tree)))
 
         disk = fut_storage.result()
@@ -348,10 +594,14 @@ def system_cts(quick, *, include_compute=True):
         )
         if "evidence_mode" in inputs:
             inputs = dict(keyboard=inputs, trackpad=inputs)
+        gest_res = fut_gestures.result()
+        if isinstance(gest_res, dict) and gest_res.get("evidence_mode") == "unverified" and tree:
+            gest_res = collect(lambda: gestures(tree, mt_raw=""))
         devices = dict(
             usb_c=fut_usbc.result(),
             camera=fut_cam.result(),
             thunderbolt=fut_tb.result(),
+            gestures=gest_res,
             **inputs,
         )
         for group in (network, devices):
@@ -362,13 +612,22 @@ def system_cts(quick, *, include_compute=True):
         devices["cts_v_required"] = ["USB-C/Thunderbolt hotplug", "camera capture", "multitouch gestures",
                                      "keyboard input", "microphone array"]
         thermal = fut_power.result()
-        thermal.update(battery=fut_battery.result(), cts_v_required=["idle power", "thermal soak", "overnight S0ix/wake"])
+        wake_res = fut_wake.result()
+        if isinstance(wake_res, dict) and wake_res.get("evidence_mode") == "failed":
+            thermal["evidence_mode"] = "failed"
+        thermal.update(battery=fut_battery.result(), wake=wake_res,
+                       cts_v_required=["idle power", "thermal soak", "overnight S0ix/wake"])
         compute_res = (
             fut_compute.result()
             if fut_compute is not None
-            else dict(evidence_mode="unverified", reason="skipped in --fast mode")
+            else _collector("compute", "mps_vision_probe", "unverified", reason="skipped in --fast mode")
         )
-    return dict(compute=compute_res, storage=disk, network=network,
+        video_res = (
+            fut_video.result()
+            if fut_video is not None
+            else _collector("video", "vt_roundtrip --metal-first", "unverified", reason="skipped in --fast mode")
+        )
+    return dict(compute=compute_res, video=video_res, storage=disk, network=network,
                 peripherals=devices, power_thermal=thermal)
 
 
@@ -378,5 +637,7 @@ if __name__ == "__main__":
     parser.add_argument("--fast", action="store_true", help="Skip 3s Vision GPU inference for sub-second hardware CTS snapshot")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(dict(system_cts=system_cts(args.quick or args.fast, include_compute=not args.fast)),
+    print(json.dumps(dict(system_cts=system_cts(args.quick or args.fast,
+                                                include_compute=not args.fast,
+                                                include_video=not args.fast)),
                      indent=None if args.json else 2))

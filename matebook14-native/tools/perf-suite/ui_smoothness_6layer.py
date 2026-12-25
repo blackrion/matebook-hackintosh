@@ -8,6 +8,7 @@ from parity_gate import combine, parity_checks, verdict
 from scheduler_qos_bench import placement_delta
 from mixed_criticality_bench import judge
 from smc_snapshot import SMC_DOMAINS, fresh_snapshot, smc_domains
+from system_cts_probe import system_cts as collect_system_cts
 from report import TILE, check_epoch_non_overlapping, e1_ok, finite, report, tile_ok
 
 
@@ -16,7 +17,7 @@ def sysctl(key):
     return r.stdout.strip() if not r.returncode else None
 
 
-def live():
+def live(quick=False):
     raw = {
         k: sysctl(k)
         for k in (
@@ -43,6 +44,7 @@ def live():
         route=number("flmhpm.route", r"^(\d+)$"),
         e1=number("intelxe.surfvram_stats", r"surfvram (\d+)"),
         age_ms=number("flmhpm.smc", r"\bage_ms=(\d+)"),
+        system_cts=collect_system_cts(True, include_compute=not quick, include_video=True),
     )
 
 
@@ -82,43 +84,306 @@ def raw_matches(evidence, runs):
     return True
 
 
+def _failed_row(row):
+    return isinstance(row, dict) and (
+        row.get("evidence_mode") == "failed" or row.get("status") == "failed"
+    )
+
+
+def _valid_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _non_empty_values(row):
+    vals = row.get("values")
+    return isinstance(vals, list) and len(vals) > 0
+
+
+def _gaps(row):
+    gaps = row.get("cts_v_required") if isinstance(row, dict) else None
+    if gaps is None:
+        return []
+    return list(gaps) if isinstance(gaps, list) else [str(gaps)]
+
+
+def _check_compute(row):
+    if not (row.get("device") and row.get("status") == "observed" and all(
+            isinstance(row.get(k), dict) and row[k].get("status") == "observed"
+            and finite(row[k].get("ms")) and row[k]["ms"] > 0 for k in ("matrix", "blur", "vision"))):
+        return verdict("FAIL", "invalid compute measurements")
+    m, b, v = row["matrix"], row["blur"], row["vision"]
+    if (all(finite(r.get(k)) for r, k in ((m, "max_abs_error"), (b, "peak"), (b, "neighbor"),
+            (b, "sum"), (v, "dimensions"), (v, "distance"), (v, "rectangles")))
+            and 0 <= m["max_abs_error"] <= 1e-4 and 20 <= b["peak"] <= 65
+            and 0 < b["neighbor"] < b["peak"] and 200 <= b["sum"] <= 300
+            and v["dimensions"] >= 128 and v["rectangles"] >= 1 and 0 <= v["distance"] <= 1e-4):
+        return verdict("PASS", "MPS and Vision observed")
+    return verdict("FAIL", "invalid compute measurements")
+
+
+def _check_video(row):
+    if (row.get("status") != "observed"
+            or row.get("hardware_encode") is not True
+            or row.get("hardware_decode") is not True
+            or type(row.get("frames")) is not int or row["frames"] < 24
+            or not all(finite(row.get(k)) and row[k] > 0 for k in
+                       ("encode_fps", "decode_fps", "first_frame_ms", "startup_to_first_frame_ms"))):
+        return verdict("FAIL", "invalid VideoToolbox measurements")
+    if row.get("bootstrap") == "metal-first":
+        init = row.get("metal_init_ms")
+        if (not _valid_text(row.get("metal_device")) or not finite(init) or init <= 0
+                or row["startup_to_first_frame_ms"] < init + row["first_frame_ms"] - 1e-6):
+            return verdict("FAIL", "invalid VideoToolbox metal-first startup timing")
+    elif row["startup_to_first_frame_ms"] < row["first_frame_ms"] - 1e-6:
+        return verdict("FAIL", "invalid VideoToolbox startup timing")
+    return verdict("PASS", "hardware VideoToolbox encode/decode observed")
+
+
+def _check_sub(row, group_gaps, validator, pass_reason, fail_reason):
+    if not isinstance(row, dict):
+        return dict(**verdict("UNVERIFIED", "missing automated probe evidence"), evidence_mode="unverified")
+    mode = row.get("evidence_mode")
+    sub_gaps = _gaps(row)
+    if _failed_row(row):
+        return dict(**verdict("FAIL", row.get("reason") or fail_reason), evidence_mode="failed")
+    if mode != "observed_auto":
+        return dict(**verdict("UNVERIFIED", row.get("reason") or f"evidence_mode={mode or 'missing'}"),
+                    evidence_mode=mode or "unverified")
+    if group_gaps or sub_gaps:
+        all_gaps = [*group_gaps, *sub_gaps]
+        return dict(**verdict("UNVERIFIED", "cts_v_required: " + ", ".join(map(str, all_gaps))),
+                    evidence_mode=mode)
+    if validator(row):
+        return dict(**verdict("PASS", pass_reason), evidence_mode=mode)
+    return dict(**verdict("FAIL", fail_reason), evidence_mode="failed")
+
+
+def _valid_wifi(net, row):
+    vals = row.get("values")
+    entry = vals[0] if isinstance(vals, list) and vals and isinstance(vals[0], dict) else {}
+    status = entry.get("status")
+    connected = row.get("connected")
+    if connected is None:
+        connected = status == "spairport_status_connected"
+    rate = row.get("rate_mbps") if row.get("rate_mbps") is not None else entry.get("rate_mbps")
+    rssi_row = net.get("default_rssi")
+    if not isinstance(rssi_row, dict) or rssi_row.get("evidence_mode") != "observed_auto":
+        return False
+    dbm = rssi_row.get("dbm")
+    return (connected is True and finite(rate) and rate > 0
+            and type(dbm) is int and -127 <= dbm < 0)
+
+
+def _valid_gestures(row):
+    if not _non_empty_values(row):
+        return False
+    if row.get("reports") is not None:
+        return (type(row.get("reports")) is int and row["reports"] >= 3
+                and finite(row.get("effective_hz")) and row["effective_hz"] > 0
+                and type(row.get("rejected", 0)) is int and row.get("rejected", 0) == 0)
+    return (row.get("mt_hid_device") is True
+            and type(row.get("report_rate_hz")) is int and row["report_rate_hz"] > 0
+            and row.get("four_finger_gestures") is True)
+
+
+def _valid_camera(row):
+    return (_non_empty_values(row)
+            and type(row.get("frames_captured")) is int and row["frames_captured"] >= 1)
+
+
+def _valid_wake(row):
+    return (type(row.get("sleep_count")) is int and row["sleep_count"] >= 1
+            and type(row.get("user_wake_count")) is int and row["user_wake_count"] >= 1
+            and row.get("sleep_disabled") is False)
+
+
+def _valid_power_domains(row):
+    domains = row.get("domains")
+    if not isinstance(domains, dict):
+        return False
+    if not all(isinstance(domains.get(k), dict) and domains[k].get("status") == "valid"
+               for k in SMC_DOMAINS):
+        return False
+    batt = row.get("battery")
+    if batt is not None:
+        if not isinstance(batt, dict) or batt.get("evidence_mode") != "observed_auto" or not _valid_text(batt.get("state")):
+            return False
+    return True
+
+
+def cts_capability_checks(cts):
+    """Derive per-capability verdicts strictly from structured system_cts probes."""
+    if not isinstance(cts, dict):
+        return {}
+    caps = {}
+
+    comp = cts.get("compute")
+    if isinstance(comp, dict):
+        gaps = _gaps(comp)
+        mode = comp.get("evidence_mode")
+        if _failed_row(comp) or any(_failed_row(v) for v in comp.values()):
+            res = dict(**verdict("FAIL", comp.get("reason") or "compute probe failed"), evidence_mode="failed")
+        elif mode == "observed_auto" and not gaps:
+            v = _check_compute(comp)
+            res = dict(**v, evidence_mode=mode if v["status"] == "PASS" else "failed")
+        else:
+            res = dict(**verdict("UNVERIFIED", comp.get("reason") or "missing compute measurements"),
+                       evidence_mode=mode or "unverified")
+        caps["mps"] = caps["vision"] = res
+
+    vid = cts.get("video")
+    if isinstance(vid, dict):
+        gaps = _gaps(vid)
+        mode = vid.get("evidence_mode")
+        if _failed_row(vid):
+            res = dict(**verdict("FAIL", vid.get("reason") or "VideoToolbox probe failed"), evidence_mode="failed")
+        elif mode == "observed_auto" and not gaps:
+            v = _check_video(vid)
+            res = dict(**v, evidence_mode=mode if v["status"] == "PASS" else "failed")
+        else:
+            res = dict(**verdict("UNVERIFIED", vid.get("reason") or "missing VideoToolbox measurements"),
+                       evidence_mode=mode or "unverified")
+        caps["vt_encode"] = caps["vt_decode"] = caps["cold_start"] = res
+
+    st = cts.get("storage")
+    if isinstance(st, dict):
+        gaps = _gaps(st)
+        nvme_row = st.get("nvme")
+        io_ok = (st.get("evidence_mode") == "observed_auto" and not gaps
+                 and all(finite(st.get(k)) and st[k] > 0 for k in
+                         ("write_mib_s", "read_mib_s", "random_4k_p99_us", "samples")))
+        if _failed_row(st) or _failed_row(nvme_row):
+            caps["nvme"] = dict(**verdict("FAIL", st.get("reason") or "storage probe failed"), evidence_mode="failed")
+        elif st.get("evidence_mode") == "observed_auto" and not gaps and not io_ok:
+            caps["nvme"] = dict(**verdict("FAIL", "invalid storage measurements"), evidence_mode="failed")
+        elif io_ok and isinstance(nvme_row, dict):
+            caps["nvme"] = _check_sub(nvme_row, gaps, _non_empty_values,
+                                      "NVMe I/O and device observed", "invalid NVMe probe")
+        elif io_ok and nvme_row is None:
+            caps["nvme"] = dict(**verdict("PASS", "temporary filesystem I/O observed"), evidence_mode="observed_auto")
+        else:
+            caps["nvme"] = dict(**verdict("UNVERIFIED", st.get("reason") or "missing storage measurements"),
+                                evidence_mode=st.get("evidence_mode") or "unverified")
+
+    net = cts.get("network")
+    if isinstance(net, dict):
+        gaps = _gaps(net)
+        if _failed_row(net):
+            fail = dict(**verdict("FAIL", net.get("reason") or "network probe failed"), evidence_mode="failed")
+            caps["wifi"] = caps["bluetooth"] = fail
+        else:
+            wifi_row = net.get("wifi")
+            rssi_row = net.get("default_rssi")
+            if _failed_row(rssi_row):
+                caps["wifi"] = dict(**verdict("FAIL", rssi_row.get("reason") or "Wi-Fi RSSI failed"),
+                                    evidence_mode="failed")
+            elif isinstance(wifi_row, dict) and wifi_row.get("evidence_mode") == "observed_auto" and not gaps and not _gaps(wifi_row):
+                if not isinstance(rssi_row, dict) or rssi_row.get("evidence_mode") != "observed_auto":
+                    caps["wifi"] = dict(**verdict("UNVERIFIED", "missing live Wi-Fi RSSI"),
+                                        evidence_mode=(rssi_row.get("evidence_mode") if isinstance(rssi_row, dict) else "unverified"))
+                else:
+                    caps["wifi"] = _check_sub(wifi_row, gaps, lambda r: _valid_wifi(net, r),
+                                              "Wi-Fi link and RSSI observed", "invalid Wi-Fi measurements")
+            else:
+                caps["wifi"] = _check_sub(wifi_row, gaps, lambda r: _valid_wifi(net, r),
+                                          "Wi-Fi link and RSSI observed", "invalid Wi-Fi measurements")
+            caps["bluetooth"] = _check_sub(net.get("bluetooth"), gaps, _non_empty_values,
+                                           "Bluetooth controller observed", "invalid Bluetooth probe")
+
+    periph = cts.get("peripherals")
+    if isinstance(periph, dict):
+        gaps = _gaps(periph)
+        if _failed_row(periph):
+            fail = dict(**verdict("FAIL", periph.get("reason") or "peripherals probe failed"), evidence_mode="failed")
+            for k in ("gestures", "keyboard", "camera", "usb_c", "thunderbolt"):
+                caps[k] = fail
+        else:
+            gest_row = periph["gestures"] if "gestures" in periph else periph.get("trackpad")
+            caps["gestures"] = _check_sub(gest_row, gaps, _valid_gestures,
+                                          "multitouch trackpad gestures observed", "invalid gesture telemetry")
+            caps["keyboard"] = _check_sub(periph.get("keyboard"), gaps, _non_empty_values,
+                                          "keyboard HID observed", "invalid keyboard probe")
+            caps["camera"] = _check_sub(periph.get("camera"), gaps, _valid_camera,
+                                        "camera capture observed", "invalid camera measurements")
+            caps["usb_c"] = _check_sub(periph.get("usb_c"), gaps, _non_empty_values,
+                                       "USB-C ports observed", "invalid USB-C probe")
+            caps["thunderbolt"] = _check_sub(periph.get("thunderbolt"), gaps, _non_empty_values,
+                                             "Thunderbolt observed", "invalid Thunderbolt probe")
+
+    pt = cts.get("power_thermal")
+    if isinstance(pt, dict):
+        gaps = _gaps(pt)
+        mode = pt.get("evidence_mode")
+        if _failed_row(pt) or _failed_row(pt.get("battery")):
+            fail = dict(**verdict("FAIL", pt.get("reason") or "power/thermal probe failed"), evidence_mode="failed")
+            caps["idle"] = caps["thermal"] = fail
+        elif mode == "observed_auto" and not gaps:
+            if _valid_power_domains(pt):
+                ok = dict(**verdict("PASS", "SMC power and thermal domains observed"), evidence_mode=mode)
+                caps["idle"] = caps["thermal"] = ok
+            else:
+                fail = dict(**verdict("FAIL", "invalid power/thermal domain measurements"), evidence_mode="failed")
+                caps["idle"] = caps["thermal"] = fail
+        else:
+            unv = dict(**verdict("UNVERIFIED", pt.get("reason") or "missing power/thermal verification"),
+                       evidence_mode=mode or "unverified")
+            caps["idle"] = caps["thermal"] = unv
+        if _failed_row(pt):
+            caps["wake"] = dict(**verdict("FAIL", pt.get("reason") or "power/thermal probe failed"),
+                                evidence_mode="failed")
+        else:
+            caps["wake"] = _check_sub(pt.get("wake"), gaps, _valid_wake,
+                                      "sleep/wake cycle observed", "invalid sleep/wake measurements")
+
+    return caps
+
+
 def cts_checks(cts):
     checks = {}
-    for key in ("compute", "storage", "network", "peripherals", "power_thermal"):
+    caps = cts_capability_checks(cts)
+    group_caps = {
+        "network": ("wifi", "bluetooth"),
+        "peripherals": ("gestures", "keyboard", "camera", "usb_c", "thunderbolt"),
+        "power_thermal": ("idle", "thermal", "wake"),
+    }
+    for key in ("compute", "video", "storage", "network", "peripherals", "power_thermal"):
         row = cts.get(key) if isinstance(cts, dict) else None
         if not isinstance(row, dict):
             if isinstance(cts, dict) and key in cts:
                 checks[key] = dict(**verdict("UNVERIFIED", "invalid probe"), evidence_mode="unverified")
             continue
         mode = row.get("evidence_mode")
-        gaps = row.get("cts_v_required")
+        gaps = _gaps(row)
         state, reason = "UNVERIFIED", "missing measurements or physical verification"
-        if mode == "failed" or row.get("status") == "failed" or any(isinstance(v, dict) and (
-                v.get("evidence_mode") == "failed" or v.get("status") == "failed")
-                for v in row.values()):
+        if _failed_row(row) or any(_failed_row(v) for v in row.values()):
             state, reason = "FAIL", row.get("reason") or "probe failed"
         elif mode == "observed_auto" and not gaps:
-            if key == "compute" and row.get("device") and row.get("status") == "observed" and all(
-                    isinstance(row.get(k), dict) and row[k].get("status") == "observed"
-                    and finite(row[k].get("ms")) and row[k]["ms"] > 0 for k in ("matrix", "blur", "vision")):
-                m, b, v = row["matrix"], row["blur"], row["vision"]
-                if (all(finite(r.get(k)) for r, k in ((m, "max_abs_error"), (b, "peak"), (b, "neighbor"),
-                        (b, "sum"), (v, "dimensions"), (v, "distance"), (v, "rectangles")))
-                        and 0 <= m["max_abs_error"] <= 1e-4 and 20 <= b["peak"] <= 65
-                        and 0 < b["neighbor"] < b["peak"] and 200 <= b["sum"] <= 300
-                        and v["dimensions"] >= 128 and v["rectangles"] >= 1 and 0 <= v["distance"] <= 1e-4):
-                    state, reason = "PASS", "MPS and Vision observed"
+            if key == "compute":
+                res = _check_compute(row)
+                state, reason = res["status"], res["reason"]
+            elif key == "video":
+                res = _check_video(row)
+                state, reason = res["status"], res["reason"]
+            elif key == "storage":
+                if all(finite(row.get(k)) and row[k] > 0 for k in
+                       ("write_mib_s", "read_mib_s", "random_4k_p99_us", "samples")):
+                    nvme_cap = caps.get("nvme")
+                    if nvme_cap and nvme_cap["status"] != "PASS":
+                        state, reason = nvme_cap["status"], nvme_cap["reason"]
+                    else:
+                        state, reason = "PASS", "temporary filesystem I/O observed"
                 else:
-                    state, reason = "FAIL", "invalid compute measurements"
-            elif key == "storage" and all(finite(row.get(k)) and row[k] > 0 for k in
-                    ("write_mib_s", "read_mib_s", "random_4k_p99_us", "samples")):
-                state, reason = "PASS", "temporary filesystem I/O observed"
-        checks[key] = dict(**verdict(state, reason), evidence_mode=mode, cts_v_required=gaps or [])
+                    state, reason = "FAIL", "invalid storage measurements"
+            elif key in group_caps:
+                sub = combine({k: caps[k] for k in group_caps[key] if k in caps})
+                state, reason = sub["status"], sub["reason"]
+        checks[key] = dict(**verdict(state, reason), evidence_mode=mode, cts_v_required=gaps)
     return checks
 
 
 def evaluate(e):
     observed = cts_checks(e.get("system_cts"))
+    cap_observed = cts_capability_checks(e.get("system_cts"))
     modes = {}
 
     def check(ok, reason):
@@ -139,16 +404,35 @@ def evaluate(e):
     def positive(*keys):
         return ranges(**dict.fromkeys(keys, (1, 10**12)))
 
-    def yes(*keys):
+    def automated(*keys):
         result = {}
         for k in keys:
-            if k in ("mps", "vision") and "compute" in observed:
-                result[k] = observed["compute"]
-                modes[k] = result[k]["evidence_mode"]
+            raw_val = e.get(k)
+            if raw_val is False:
+                result[k] = verdict("FAIL", "explicitly failed")
+                modes[k] = "declared_boolean_failed"
+                continue
+            if k in cap_observed:
+                row = cap_observed[k]
+                if row["status"] == "PASS":
+                    result[k] = verdict("PASS", row["reason"])
+                    modes[k] = row.get("evidence_mode") or "observed_auto"
+                elif row["status"] == "FAIL":
+                    result[k] = verdict("FAIL", row["reason"])
+                    modes[k] = "failed"
+                else:
+                    suffix = "; manual boolean cannot satisfy signoff" if raw_val is True else ""
+                    result[k] = verdict("UNVERIFIED", row["reason"] + suffix)
+                    modes[k] = "declared_boolean_rejected" if raw_val is True else (row.get("evidence_mode") or "unverified")
+            elif raw_val is True:
+                result[k] = verdict("UNVERIFIED", "manual boolean cannot satisfy signoff; automated evidence required")
+                modes[k] = "declared_boolean_rejected"
+            elif raw_val is not None:
+                result[k] = verdict("FAIL", "invalid value; automated evidence required")
+                modes[k] = "invalid"
             else:
-                result[k] = field(k, lambda x: x is True)
-                if type(e.get(k)) is bool:
-                    modes[k] = "declared_boolean"
+                result[k] = verdict("UNVERIFIED", "missing automated collector evidence")
+                modes[k] = "unverified"
         return result
 
     runs = e.get("drag", [])
@@ -225,11 +509,11 @@ def evaluate(e):
         "graphics": combine({k: layers[k] for k in ("display", "tile4", "gpu", "compositor")}),
         "compute_media": combine(dict(**ranges(passed=(21, 21)),
                                       failed=field("failed", lambda x: x == []),
-                                      **yes("mps", "vision", "vt_encode", "vt_decode", "cold_start"))),
+                                      **automated("mps", "vision", "vt_encode", "vt_decode", "cold_start"))),
         "cpu": layers["scheduler"],
-        "input_audio": combine(dict(io=layers["io"], **yes("gestures", "keyboard", "camera"))),
-        "network_storage": combine(yes("wifi", "bluetooth", "nvme", "usb_c", "thunderbolt")),
-        "power": combine(yes("idle", "thermal", "wake")),
+        "input_audio": combine(dict(io=layers["io"], **automated("gestures", "keyboard", "camera"))),
+        "network_storage": combine(automated("wifi", "bluetooth", "nvme", "usb_c", "thunderbolt")),
+        "power": combine(automated("idle", "thermal", "wake")),
     }
     if "system_cts" in e and not observed:
         observed["system_cts"] = verdict("UNVERIFIED", "invalid CTS evidence")
@@ -246,8 +530,9 @@ def evaluate(e):
             result = verdict("UNVERIFIED", "missing coexistence measurements")
         observed["mixed_criticality"] = dict(**result, evidence_mode=mode)
     for key, groups in {
-        "compute": ("compute_media",), "storage": ("network_storage",),
-        "network": ("network_storage",), "peripherals": ("input_audio", "network_storage"),
+        "compute": ("compute_media",), "video": ("compute_media",),
+        "storage": ("network_storage",), "network": ("network_storage",),
+        "peripherals": ("input_audio", "network_storage"),
         "power_thermal": ("power",), "mixed_criticality": ("cpu", "input_audio"),
         "system_cts": tuple(standards),
     }.items():
@@ -255,15 +540,25 @@ def evaluate(e):
             for group in groups:
                 standards[group] = combine({group: standards[group], key: observed[key]})
     apple = parity_checks(e.get("apple"))
+    apple_summary = combine(apple)
     checks = dict(layers=layers, standards=standards, apple=apple)
     if observed:
         checks["probes"] = observed
-    overall = combine({"local": combine(standards), "apple": combine(apple)})
+    overall = combine({"local": combine(standards), "apple": apple_summary})
     flags = {group: {k: v["status"] == "PASS" for k, v in rows.items()}
              for group, rows in checks.items()}
+    mode_values = set(modes.values())
+    if "declared_boolean_rejected" in mode_values or "declared_boolean_failed" in mode_values:
+        summary_mode = "declared_boolean_rejected"
+    elif observed and mode_values == {"observed_auto"}:
+        summary_mode = "structured"
+    elif observed:
+        summary_mode = "structured_partial"
+    else:
+        summary_mode = "unverified"
     return dict(**flags, checks=checks, **overall, signoff=overall["status"] == "PASS",
-                evidence_mode="mixed" if observed and "declared_boolean" in modes.values() else
-                              "structured" if observed else "declared_boolean" if modes else "unverified",
+                apple_verified=apple_summary["status"] == "PASS",
+                evidence_mode=summary_mode,
                 evidence_modes=modes,
                 smc_domains=domains, placement=placement, smc_valid=smc_valid, drag=stats)
 
@@ -276,7 +571,7 @@ if __name__ == "__main__":
     a.add_argument("--evidence", type=Path)
     args = a.parse_args()
     try:
-        data = json.loads(args.evidence.read_text()) if args.evidence else live()
+        data = json.loads(args.evidence.read_text()) if args.evidence else live(quick=args.quick)
         if not isinstance(data, dict):
             raise ValueError("expected evidence object")
     except (ValueError, OSError) as exc:
