@@ -885,7 +885,6 @@ static void nvmtl_bpark_put(NVMTLBuffer *b, nvk_image *img, const uint32_t *key)
 }
 static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, NSUInteger offset)
 {
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     extern nvk_queue *nvmtl_device_queue(void);
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (!b || !d || !d.width || nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) || a8 || !bpp) {
@@ -922,7 +921,6 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     return c;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     if (!d) return nil;
     nvmtl_fo_wrote(self);   // NVMTL_FETCH_OVERLAP: a texture over this buffer may be rendered to or written by a shader
     if (d.textureType == MTLTextureTypeTextureBuffer) return nvmtl_texbuf_make(self, d, offset);
@@ -1466,7 +1464,6 @@ unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
     @synchronized (self) { if (!_resid) _resid = nvmtl_resid_for_texture(self); }
     MTLResourceID rid; rid._impl = _resid; return rid;
 }
-extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
 - (nvk_image *)nvi { return _parent ? [_parent nvi] : &_i; }
 - (void *)nvview {
     nvk_image *image = [self nvi];
@@ -1509,7 +1506,6 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (d.textureType == MTLTextureTypeTextureBuffer || d.sampleCount > 1 || t->_tbView) {
         nvlog("texture swizzle %u,%u,%u,%u on texture type %lu (samples %lu) is not applied", sw.red, sw.green, sw.blue, sw.alpha,
               (unsigned long)d.textureType, (unsigned long)d.sampleCount); return; }
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
     if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) ||
@@ -2998,7 +2994,6 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
 // texture is sampled through a sampler of another type (Minecraft 26's R8Sint/R32Float buffer textures), every draw
 // until it gets one.
 static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (!t->_backBuf || nvmtl_pixfmt_public(f, &vkf, &bpp, &a8) || a8 || !bpp || !t->_backBPR || t->_backBPR % bpp) {
         nvlog("newTextureView: texture-buffer view as format %lu is not carried -> nil", (unsigned long)f); return nil; }
@@ -3018,8 +3013,6 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     v->_viewSlices = _parent ? _viewSlices : (v->_viewType == 7 ? 1 : ([self nvi]->layers ?: 1));
     v->_baseSlice = _baseSlice; v->_baseLevel = _baseLevel + (uint32_t)levels.location;
     if (![v nvi]->img) return v;
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
-    extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     uint32_t dvk = 0, dasp = 0;
     if (nvmtl_depthfmt_public(f, &dvk, &dasp) == 0) {
         if (nvmtl_vk_image_view_create_range_aspect([v nvi], dvk, 0, dasp, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, &v->_ownView)) { nvlog("newTextureView: depth/stencil view FAILED (format %lu)", (unsigned long)f); return nil; }
@@ -3040,7 +3033,6 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
 int nvmtl_vk_cmd_attachment_view_fmt(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, uint32_t vkfmt, int a8,
                                      void **out, uint32_t *w, uint32_t *h);
 static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     uint32_t vk = 0, bpp = 0; *a8 = 0;
     if (!t->_fmt || nvmtl_pixfmt_public(t->_fmt, &vk, &bpp, a8)) { *a8 = 0; return 0; }
     return vk;
@@ -3065,8 +3057,6 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     v->_viewType = (uint32_t)tt; v->_viewSlices = (uint32_t)slices.length;
     v->_baseSlice = _baseSlice + (uint32_t)slices.location; v->_baseLevel = _baseLevel + (uint32_t)levels.location;
     if (![v nvi]->img) return v;
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
-    extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     uint32_t depthFormat = 0, depthAspect = 0;
     if (!nvmtl_depthfmt_public(f, &depthFormat, &depthAspect)) {
         if (depthFormat != [v nvi]->fmt || nvmtl_vk_image_view_create_range_aspect([v nvi], depthFormat, 0, depthAspect, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, (uint32_t)tt, &v->_ownView)) return nil;
@@ -3109,7 +3099,6 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
         return nil; }
     NVMTLTexture *v = (NVMTLTexture *)[self newTextureViewWithPixelFormat:f textureType:tt levels:levels slices:slices];
     if (!v || identity) return v;
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     uint32_t vkf = 0, bpp = 0; int a8 = 0; void *nv = NULL;
     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
     if (nvmtl_pixfmt_public(f, &vkf, &bpp, &a8) ||
@@ -4145,8 +4134,9 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         NSData *gen = nvmtl_translate_fc_spec_cached(_airs[name], _stages[name], name, idx, sz, pay, n, NULL);
         NSData *sv = gen ? nvmtl_fc_spec_variant(gen, idx, sz, pay, n) : nil;
-        if (sv && getenv("NVMTL_FC_SPEC_DUMP")) {   // NVMTL_FC_SPEC_DUMP=<dir>: each variant module (and below, each baked one)
-            static _Atomic unsigned seq; NSString *dir = @(getenv("NVMTL_FC_SPEC_DUMP"));
+        const char *fcSpecDump = nvmtl_hot_env_get()->fc_spec_dump;
+        if (sv && fcSpecDump) {   // NVMTL_FC_SPEC_DUMP=<dir>: each variant module (and below, each baked one)
+            static _Atomic unsigned seq; NSString *dir = @(fcSpecDump);
             [sv writeToFile:[dir stringByAppendingFormat:@"/%@-spec-%u.spv", name, atomic_fetch_add(&seq, 1)] atomically:NO];
         }
         if (sv) {
@@ -4182,8 +4172,9 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         if (error) *error = [NSError errorWithDomain:@"NVMTL" code:3 userInfo:@{NSLocalizedDescriptionKey: e ?: @"specialization failed"}];
         return nil;
     }
-    if (getenv("NVMTL_FC_SPEC_DUMP")) {
-        static _Atomic unsigned bseq; NSString *dir = @(getenv("NVMTL_FC_SPEC_DUMP"));
+    const char *fcSpecDump = nvmtl_hot_env_get()->fc_spec_dump;
+    if (fcSpecDump) {
+        static _Atomic unsigned bseq; NSString *dir = @(fcSpecDump);
         [spec writeToFile:[dir stringByAppendingFormat:@"/%@-bake-%u.spv", name, atomic_fetch_add(&bseq, 1)] atomically:NO];
     }
     nvlog("newFunctionWithName:constantValues: \"%s\" specialized with %zu constant(s)", name.UTF8String, n);
@@ -6461,8 +6452,6 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     return b;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)off {
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
-    extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     extern nvk_queue *nvmtl_device_queue(void);
     if (_type != MTLHeapTypePlacement) { nvlog("heap newTextureWithDescriptor:offset: on a non-placement heap"); return nil; }
     if (!d) return nil;
@@ -6558,8 +6547,6 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     return s.accelerationStructureSize ? [self newAccelerationStructureWithSize:s.accelerationStructureSize offset:off] : nil;
 }
 - (id<MTLTexture>)nvmtlPlacedTexture:(MTLTextureDescriptor *)d charge:(NSUInteger)charge align:(NSUInteger)al {
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
-    extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     extern nvk_queue *nvmtl_device_queue(void);
     static int noPlace = -1, noRecycle = -1;
     if (noPlace < 0) { noPlace = getenv("NVMTL_NO_HEAPTEX_PLACE") != NULL; noRecycle = getenv("NVMTL_NO_HEAPTEX_RECYCLE") != NULL;
@@ -7284,12 +7271,6 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
 
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture *nt = (NVMTLTexture *)t;
-#ifdef NVMTL_ENABLE_NVIDIA
-    if (nvmtl_sass_tables_wanted()) {
-        if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
-        if (nt) _sassTextures[@(i)] = nt; else [_sassTextures removeObjectForKey:@(i)];
-    }
-#endif
     p10_bind(&_p10, 0, i, nil);
     if (!nt) { nvlog("compute setTexture: nil at %lu", (unsigned long)i); return; }
     if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
@@ -7372,13 +7353,6 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     while (out[0] * out[1] * out[2] > 128 && out[0] > 32 && out[0] % 2 == 0) out[0] /= 2;
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
-#ifdef NVMTL_ENABLE_NVIDIA
-    if (_ps && _ps->_sassKernel) _cb->_c.hz_unknown = 1;   // compute2: not tracked by NVMTL_CS_HAZARD
-    if (_ps && _ps->_sassKernel) {
-        int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
-        if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
-    }
-#endif
     if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) { _cb->_c.hz_unknown = 1; return; }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
@@ -7389,24 +7363,12 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
         nvtrace("DISPATCH %s | threads %ux%ux%u tg %ux%ux%u", (_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL) ?: "-", t[0], t[1], t[2], l[0], l[1], l[2]);
         nvtrace("  BUFS%s", bufs_); }
     [self nvmtlE78Barrier:NO pipe:&selected->_p];
-#ifdef NVMTL_ENABLE_NVIDIA
-    if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0)
-#endif
-    {
-        uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
-        nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
-        if (p10_active() && t[0] && t[1] && t[2]) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
-    }
+    uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
+    nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
+    if (p10_active() && t[0] && t[1] && t[2]) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
-#ifdef NVMTL_ENABLE_NVIDIA
-    if (_ps && _ps->_sassKernel) _cb->_c.hz_unknown = 1;   // compute2: not tracked by NVMTL_CS_HAZARD
-    if (_ps && _ps->_sassKernel) {
-        int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
-        if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
-    }
-#endif
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
@@ -7416,14 +7378,9 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
         nvtrace("DISPATCH %s | threads %ux%ux%u tg %ux%ux%u", (_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL) ?: "-", t[0], t[1], t[2], l[0], l[1], l[2]);
         nvtrace("  BUFS%s", bufs_); }
     [self nvmtlE78Barrier:NO pipe:&selected->_p];
-#ifdef NVMTL_ENABLE_NVIDIA
-    if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0)
-#endif
-    {
-        uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
-        nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
-        if (p10_active() && t[0] && t[1] && t[2]) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
-    }
+    uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
+    nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
+    if (p10_active() && t[0] && t[1] && t[2]) p10_shader(_cb, &_p10, &selected->_p, nil, nil, true);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 - (void)setBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
@@ -7484,10 +7441,6 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
         if (c->_cps) [self setComputePipelineState:c->_cps];
         for (NSArray *e in c->_kbufs) [self setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:[e[2] unsignedLongValue]];
         if (!_ps) { static int said; if (said++ < 8) nvlog("compute executeCommandsInBuffer: slot %lu with no pipeline set", (unsigned long)i); continue; }
-#ifdef NVMTL_ENABLE_NVIDIA
-        if (_ps->_sassOnly) { static int said; if (said++ < 8) nvlog("compute executeCommandsInBuffer: %s has no Vulkan pipeline - slot %lu NOT run",
-                                                                     _ps->_function ? _ps->_function->_fname.UTF8String : "-", (unsigned long)i); continue; }
-#endif
         NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
         if (!selected) { nvlog("compute executeCommandsInBuffer: no valid compute sampler pipeline"); continue; }
         uint32_t tg[3] = { 0, 0, 0 };
@@ -7527,12 +7480,6 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss atIndex:(NSUInteger)i {
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
-#ifdef NVMTL_ENABLE_NVIDIA
-    if (nvmtl_sass_tables_wanted()) {
-        if (!_sassSamplers) _sassSamplers = [NSMutableDictionary new];
-        if (ns) _sassSamplers[@(i)] = ns; else [_sassSamplers removeObjectForKey:@(i)];
-    }
-#endif
     // the dictionary (the variant key) changes only for a pixel-coordinate sampler or one replacing it: the rest skip the
     // NSString key per bind (as the render encoder's _pixMask)
     const uint64_t pbit = i < 64 ? 1ull << i : 0;
@@ -7565,14 +7512,6 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
     nvmtl_retain_resource(_cb, nb);
-#ifdef NVMTL_ENABLE_NVIDIA
-    // a pipeline with only compiled machine code has no Vulkan pipeline to run an indirect dispatch on
-    if (_ps && _ps->_sassOnly) {
-        [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
-            userInfo:@{ NSLocalizedDescriptionKey: @"Indirect dispatch is not available for this kernel" }]];
-        return;
-    }
-#endif
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("indirect dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
@@ -7726,7 +7665,6 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
         ((t->_parent && t->_viewSlices) ? t->_viewSlices : (im->layers ? im->layers : 1u));
     if (levelCount < 2 || !layerCount) return;
     if (t->_parent && t->_fmt) {
-        extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
         uint32_t vkf = 0, bpp = 0; int a8 = 0;
         if (nvmtl_pixfmt_public(t->_fmt, &vkf, &bpp, &a8) || vkf != im->fmt) {
             nvlog("generateMipmapsForTexture: reinterpreted view pixel format %lu (root VkFormat %u) refused",

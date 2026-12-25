@@ -15,7 +15,7 @@ the 0.1.8 stack, and the tools that turn a run into the repository's data and th
 | `prepare.py` | (build Mac) the lists from a CTS checkout (`lists/<group>.txt.gz`, `groups.tsv`, `MANIFEST`) |
 | `video-limits.tsv`, `video-slow.re`, `vk-cts-video-on-osx.patch` | the video kit: limits (gv14 sampled), slow cases, the CMake option that builds deqp-vk with the video tests on macOS |
 | `selftest.sh` | (build Mac) `cts.sh` against a fake deqp-vk and fake GPU counters: 25 checks, ~2 min |
-| `site_update.py` | (build Mac) the CTS figures of `site/`, the READMEs and the platform matrix from the newest full run; `--check` |
+| `site_update.py` | (build Mac) updates the CTS figures in `README.md` and `docs/PLATFORMS.md` from a CTS runs JSON (`--runs`, `--check`) |
 
 ## What changed since the 4 Nov run
 
@@ -36,8 +36,7 @@ the 0.1.8 stack, and the tools that turn a run into the repository's data and th
   `cts.sh status` the totals, the rate, the ETA and the current case.
 - `start --uptime 20` waits inside the runner until the machine has been up 20 minutes, so it can be given right
   after login. `caffeinate -i` keeps the machine from idle sleep while the runner lives.
-- `results/sessions.tsv` records every runner start and end: `cts_import.py` takes the run's hours from it
-  (`wall_hours`), the site its "no hangs in N hours".
+- `results/sessions.tsv` records every runner start and end (`wall_hours`).
 
 ## Inputs: what exists where (29 Nov)
 
@@ -75,9 +74,7 @@ then CMake with `-DDEQP_TARGET=osx -DCMAKE_OSX_ARCHITECTURES=x86_64 -DDEQP_VK_VI
 
 ## 2. The hackintosh
 
-Requirements: the 0.1.8 stack installed (driver + zink-gl, which installs the Khronos loader
-`/usr/local/lib/libvulkan.1.dylib` and `/usr/local/share/vulkan/icd.d/intel_icd.x86_64.json`), nothing else using the
-GPU for tests, about 10 GB free. Every command below returns within seconds (the runner is detached, output to files).
+Requirements: the driver stack installed together with the Khronos Vulkan loader (`/usr/local/lib/libvulkan.1.dylib` and `/usr/local/share/vulkan/icd.d/intel_icd.x86_64.json`, or `LIB`/`VK_DRIVER_FILES` set explicitly), nothing else using the GPU for tests, about 10 GB free. Every command below returns within seconds (the runner is detached, output to files).
 
 ```sh
 rsync -a ~/hackintosh/work/ctsrefresh/kit/ <hackintosh>:b580/cts-018/          # a new folder; old results stay as they are
@@ -123,25 +120,14 @@ for all of them); gv15 (64 AV1 encodes at 1080p/4K/8K, which first generate 2.8 
 H.265 encode 26 InternalError, AV1 encode small 28 Fail. The optional 5.9 GB encode clips are not needed (the AV1
 encode cases generate missing input).
 
-## 4. Back on the build Mac: import, graphs, site
+## 4. Back on the build Mac: update summary figures
 
 ```sh
 rsync -a <hackintosh>:b580/cts-018/results/ ~/hackintosh/work/ctsrefresh/results-018/
 # with option (b), also the video kit's results:
 rsync -a <hackintosh>:b580/cts-video-018/results/ ~/hackintosh/work/ctsrefresh/results-video-018/
-python3 tools/parity/cts_import.py --full --run-id <YYYY-MM-DD>-rc018b \
-    --results ~/hackintosh/work/ctsrefresh/results-018 [--results ~/hackintosh/work/ctsrefresh/results-video-018] \
-    --stack "0.1.8 (rc018b): kernel <...>, Mesa <...>, Khronos loader /usr/local/lib/libvulkan.1.dylib" \
-    --source "hackintosh ~/b580/cts-018/results (tools/cts/cts.sh), copied <date>" --note "<what was special>"
-#   --date and wall_hours come from results/sessions.tsv; partial groups from run.log
-python3 tools/parity/render.py                   # docs/parity/svg/cts*.svg from the newest run (no other change)
-python3 tools/cts/site_update.py --check         # the diff of the site / README / platform figures
-python3 tools/cts/site_update.py                 # write them
+python3 tools/cts/site_update.py --runs /path/to/runs.json --check   # diff for README.md and docs/PLATFORMS.md
+python3 tools/cts/site_update.py --runs /path/to/runs.json           # write updates
 ```
 
-With the video kit imported next to a full run of a binary that has the video tests compiled out, give
-`--drop-group g193_video` so the video cases are not counted twice. The pages say "no GPU hangs". A run's timeouts
-are named on them ("the 50 timeouts are a CPU-side shader compile limit") only when its `runs.json` entry gives that
-cause, `"timeouts_cause": "cpu-compile"` (the 4 Nov run: the slow compiles above, with the GPU fine). For timeouts
-without it, crashes or lost devices `site_update.py` prints a note and a person decides whether the wording holds. `docs/devices/b580.md` and `docs/ROADMAP.md` describe the
-runs in prose and are updated by hand.
+The pages say "no GPU hangs". A run's timeouts are named on them ("the 50 timeouts are a CPU-side shader compile limit") only when its `runs.json` entry gives `"timeouts_cause": "cpu-compile"`. For timeouts without it, crashes, or lost devices, `site_update.py` prints a note so a person decides whether the wording holds. `docs/ROADMAP.md` describes the runs in prose and is updated by hand.

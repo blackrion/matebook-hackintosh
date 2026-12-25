@@ -3,7 +3,7 @@
 """Generate compile_commands.json for clangd by running a real build under capture.
 
   tools/clangd/gen.py kernel            # kernel/IntelXe/build.py (IntelXe + IntelXeFB)
-  tools/clangd/gen.py -- CMD [ARGS...]  # any build script (app/build.sh, zink-gl/cgl/build.sh ...)
+  tools/clangd/gen.py -- CMD [ARGS...]  # any build script (nullmoth/build/build-intelxe.sh ...)
   tools/clangd/gen.py --clear kernel    # drop previous entries first
 
 The build runs with tools/clangd/shim first in PATH; the shim records each
@@ -26,7 +26,6 @@ DB = REPO / 'compile_commands.json'
 
 PRESETS = {
     'kernel': ['python3', str(REPO / 'kernel/IntelXe/build.py')],
-    'zink-gl': ['sh', str(REPO / 'zink-gl/cgl/build.sh'), 'x86_64', str(REPO / 'build/clangd-capture/zink')],
 }
 
 

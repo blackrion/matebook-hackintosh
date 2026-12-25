@@ -1,7 +1,23 @@
 #!/bin/bash
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
-bundle=${XE_MTL_BUNDLE_DIR:-"$repo/build/cloud/intelxe-mtl-macos26-x86_64"}
+monorepo=$(cd "$repo/.." && pwd -P)
+default_bundle() {
+    local root=$monorepo/.devtools/ci-bundle latest=
+    if [[ -s $root/SHA256SUMS.txt ]]; then
+        printf '%s\n' "$root"
+        return
+    fi
+    if [[ -d $root ]]; then
+        latest=$(ls -1dt "$root"/run-* 2>/dev/null | head -n 1 || true)
+        if [[ -n $latest && -d $latest ]]; then
+            printf '%s\n' "$latest"
+            return
+        fi
+    fi
+    printf '%s\n' "$root"
+}
+bundle=${XE_MTL_BUNDLE_DIR:-$(default_bundle)}
 effective= root=/ efi= backup= out= apply=0 skip=0 stage=
 die() { echo "$*" >&2; exit 1; }
 usage() {

@@ -16,12 +16,13 @@ with patch.object(sys, "path", sys.path.copy()):
     cli = runpy.run_path(str(ROOT / "hacktion"))
 
 EXTENSIONS = {
-    "cts": "perf-suite/system_cts_probe.py",
-    "coexist": "perf-suite/mixed_criticality_bench.py",
-    "baseline": "perf-suite/baseline.py",
-    "experiment": "perf-suite/experiment.py",
-    "trace": "perf-suite/frame_timeline.py",
-    "refs": "references.py",
+    "cts": "tools/perf-suite/system_cts_probe.py",
+    "coexist": "tools/perf-suite/mixed_criticality_bench.py",
+    "baseline": "tools/perf-suite/baseline.py",
+    "experiment": "tools/perf-suite/experiment.py",
+    "trace": "tools/perf-suite/frame_timeline.py",
+    "refs": "tools/references.py",
+    "edid": "board/flmh-2024/display/edid_color_audit.py",
 }
 
 
@@ -58,7 +59,7 @@ class HacktionCLI(unittest.TestCase):
         with patch.object(subprocess, "call", return_value=17) as call:
             for name, script in EXTENSIONS.items():
                 self.assertEqual(self.invoke(name, *tail), 17)
-                call.assert_called_with([sys.executable, "-B", str(NATIVE / "tools" / script), *tail])
+                call.assert_called_with([sys.executable, "-B", str(NATIVE / script), *tail])
             self.assertEqual(self.invoke("drift"), 17)
             call.assert_called_with([sys.executable, "-B", NATIVE / "tools/drift.py"])
             self.assertEqual(self.invoke("gate", "--offline"), 17)
@@ -403,6 +404,23 @@ class HacktionCLI(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr)
         for sub in ("run", "bootstrap", "pull-ci"):
             self.assertIn(sub, cp.stdout)
+
+    def test_edid_subcommand_offline(self):
+        import json
+        sys.path.insert(0, str(NATIVE / "tests"))
+        from test_edid_color_audit import EDO142
+
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-hacktion-edid-", dir="/tmp") as tmp:
+            edid_bin = Path(tmp) / "panel.bin"
+            edid_bin.write_bytes(EDO142)
+            cp = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "hacktion"), "edid", "--edid", str(edid_bin)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            report = json.loads(cp.stdout)
+            self.assertEqual(report["edid"]["displayid"]["pixels"], [2880, 1920])
+            self.assertEqual(report["edid"]["range_hz"], [48, 120])
 
 
 if __name__ == "__main__":

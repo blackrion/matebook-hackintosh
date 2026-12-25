@@ -11,7 +11,28 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-LOCK = json.loads((HERE / "lock.json").read_text())
+DEPS_LOCK = json.loads((HERE.parent / "dependencies.lock.json").read_text())
+
+
+def _resolve_lock(deps):
+    vsmc = deps["VirtualSMC"]
+    bat = deps["SMCBatteryManager"]
+    return {
+        "version": vsmc["revision"],
+        "commit": vsmc["commit"],
+        "url": bat["archive_url"],
+        "archive_sha256": vsmc["archive_sha256"],
+        "tree_sha256": bat["tree_sha256"],
+        "patch_sha256": bat["patch_sha256"],
+        "providers": {
+            name: {"version": deps[name]["revision"], "imports": list(imports)}
+            for name, imports in bat["provider_imports"].items()
+        },
+        "patched_sha256": dict(bat["patched_sha256"]),
+    }
+
+
+LOCK = _resolve_lock(DEPS_LOCK)
 PATCH = HERE / "smcbatterymanager-native.patch"
 OUT = Path("/tmp/vsmc-battery-out")
 NAME = "SMCBatteryManager"

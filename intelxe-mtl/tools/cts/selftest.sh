@@ -3,7 +3,7 @@
 # (build Mac) cts.sh against a fake deqp-vk and a fake debug.intelxe.stats: shards, crash, hang (timeout + canary), a
 # case the binary does not know (MISSING), the CPU-busy extension of a slow case, stride, a time budget, a GT reset
 # (canary, the run goes on; MAX_GT_RESETS=0 stops it), WEDGED (clean stop, resume), STOP + resume, cts.sh groups and
-# check, then tools/parity/cts_import.py on the results. ~2 min. Prints PASS/FAIL per check; exit 1 on a failure.
+# check, and direct verification of the generated QPA/event/session outputs. ~2 min. Prints PASS/FAIL per check; exit 1 on a failure.
 #
 #   T=<empty or new dir> tools/cts/selftest.sh      (default: a new mktemp -d folder, kept for a look afterwards)
 set -u
@@ -131,18 +131,29 @@ check "sessions" "$(cut -f1 "$R/sessions.tsv" | tr '\n' ' ')" "start end start e
 g=$("$K/cts.sh" groups); echo "$g" | grep -q '7 groups: 6 done, 1 stopped, 0 not started' && pass "groups summary" || { fail "groups"; echo "$g"; }
 echo "$g" | grep -E '^2 +g002_slow +done +3 / 3' > /dev/null && pass "groups line" || { fail "groups line"; echo "$g"; }
 
-# ---- import --------------------------------------------------------------------------------------------------------------
-mkdir -p "$T/data"
-python3 "$ROOT/tools/parity/cts_import.py" --results "$R" --run-id selftest --stack fake --full --out-dir "$T/data" > "$T/import.txt" ||
-	fail "cts_import.py"
-python3 - "$T/data/runs.json" <<'EOF' && pass "import: statuses, partial, full, wall_hours, date" || fail "import"
-import json, sys
-r = json.load(open(sys.argv[1]))[-1]
+# ---- result summary verification -----------------------------------------------------------------------------------------
+python3 - "$R" <<'EOF' && pass "results: statuses, partial group, sessions" || fail "results summary"
+import glob, os, re, sys
+from collections import Counter
+
+res = sys.argv[1]
+status = Counter()
+for qpa in sorted(glob.glob(os.path.join(res, 'g*', '*.qpa'))):
+    for m in re.finditer(r'StatusCode="([^"]+)"', open(qpa).read()):
+        status[m.group(1)] += 1
+for ev in sorted(glob.glob(os.path.join(res, 'g*', 'events.txt'))):
+    for line in open(ev):
+        if line.startswith('CRASH '):
+            status['Crash'] += 1
+        elif line.startswith('TIMEOUT '):
+            status['Timeout'] += 1
 want = {'Pass': 16, 'Fail': 1, 'NotSupported': 1, 'QualityWarning': 1, 'Crash': 1, 'Timeout': 2}
-assert r['cases'] == 22, r['cases']   # e.2 was killed by the budget (trimmed), e.3 never started
-assert r['status'] == want, r['status']
-assert r['partial_groups'] == ['g004_budget'], r['partial_groups']
-assert r['full'] is True and r['wall_hours'] > 0 and len(r['date']) >= 16, r
+assert dict(status) == want, dict(status)
+assert sum(status.values()) == 22, sum(status.values())
+partial = sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(res, 'g*', 'STOPPED')))
+assert partial == ['g004_budget'], partial
+sessions = [line.strip().split('\t') for line in open(os.path.join(res, 'sessions.tsv')) if line.strip()]
+assert len(sessions) == 6 and [row[0] for row in sessions] == ['start', 'end'] * 3, sessions
 EOF
 
 # ---- MAX_GT_RESETS=0: the first GT reset stops the run ---------------------------------------------------------------------

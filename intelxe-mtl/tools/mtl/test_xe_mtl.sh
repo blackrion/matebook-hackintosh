@@ -344,6 +344,14 @@ group_bundle_dylibs() {
 }
 
 group_bundle_misc() {
+    (
+        mkdir -p mono/intelxe-mtl/tools/mtl mono/.devtools/ci-bundle
+        cp "$cli" mono/intelxe-mtl/tools/mtl/xe-mtl.sh
+        cp -R artifacts mono/.devtools/ci-bundle/run-999
+        unset XE_MTL_BUNDLE_DIR
+        mono/intelxe-mtl/tools/mtl/xe-mtl.sh check --root root > ci-bundle-check.txt
+        grep -q 'Mach-O' ci-bundle-check.txt
+    )
     echo bad >> artifacts/GPUBundles/nvmtl/intel_icd.json
     reject run_cli check
     reject run_cli stage2 --apply

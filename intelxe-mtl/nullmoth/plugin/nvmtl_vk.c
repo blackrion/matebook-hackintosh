@@ -43,22 +43,11 @@ void nvmtl_vk_copy_aspect_override(uint32_t aspect, uint32_t bpp) { g_copy_aspec
 static VkImageAspectFlags nvmtl_copy_aspect(const nvk_image *img)
 {
     if (g_copy_aspect_override) return (VkImageAspectFlags)g_copy_aspect_override;
-    switch (img ? img->fmt : 0) {
-    case VK_FORMAT_D16_UNORM: case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D32_SFLOAT:
-    case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT;
-    case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT;
-    default: return VK_IMAGE_ASPECT_COLOR_BIT;
-    }
+    return (VkImageAspectFlags)nvmtl_vk_format_depth_aspect(img ? img->fmt : 0u, 0);
 }
 static VkImageAspectFlags nvmtl_barrier_aspect(const nvk_image *img)
 {
-    switch (img ? img->fmt : 0) {
-    case VK_FORMAT_D16_UNORM: case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D32_SFLOAT: return VK_IMAGE_ASPECT_DEPTH_BIT;
-    case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
-        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-    case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT;
-    default: return VK_IMAGE_ASPECT_COLOR_BIT;
-    }
+    return (VkImageAspectFlags)nvmtl_vk_format_depth_aspect(img ? img->fmt : 0u, 1);
 }
 
 #include <unistd.h>
@@ -490,12 +479,9 @@ static VkImageCreateFlags nvmtl_sample_depth_flags(const VkImageCreateInfo *info
 {
     if (!g_sample_locations || info->samples <= VK_SAMPLE_COUNT_1_BIT || info->tiling != VK_IMAGE_TILING_OPTIMAL ||
         !(info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return info->flags;
-    switch (info->format) {
-    case VK_FORMAT_D16_UNORM: case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D32_SFLOAT:
-    case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
+    if (nvmtl_vk_format_is_depth((uint32_t)info->format))
         return info->flags | VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
-    default: return info->flags;
-    }
+    return info->flags;
 }
 static int nvmtl_fbfetch_on(void);
 static VkResult nvmtl_typed_CreateImage(VkDevice dev, const VkImageCreateInfo *info, const VkAllocationCallbacks *allocator, VkImage *out)
@@ -657,8 +643,7 @@ static int g_extfd;
 
 int nvmtl_vk_format_block(uint32_t f, uint32_t *bw, uint32_t *bh, uint32_t *block_bytes)
 {
-    if (f >= 131 && f <= 146) { *bw = *bh = 4; *block_bytes = (f <= 134 || f == 139 || f == 140) ? 8 : 16; return 1; }
-    *bw = *bh = 1; *block_bytes = 0; return 0;
+    return nvmtl_vk_format_block_info(f, bw, bh, block_bytes);
 }
 static inline uint32_t nvmtl_blocks(uint32_t v, uint32_t b) { return b > 1 ? (v + b - 1) / b : v; }
 
@@ -2348,17 +2333,6 @@ int nvmtl_vk_formats_msaa(const uint32_t *vkfmts, int n, uint32_t samples)
 }
 static int nvmtl_vk_cube_compat(uint32_t mtl_type, uint32_t w, uint32_t h, uint32_t layers)
 { return mtl_type == 3 && w == h && w <= 0x8000 && layers >= 6; }
-static uint32_t nvmtl_vk_srgb_pair(uint32_t f)
-{
-    switch (f) {
-        case VK_FORMAT_R8_UNORM: return VK_FORMAT_R8_SRGB;                          case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
-        case VK_FORMAT_R8G8_UNORM: return VK_FORMAT_R8G8_SRGB;                      case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
-        case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB;              case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
-        case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;              case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
-        case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return VK_FORMAT_A8B8G8R8_SRGB_PACK32; case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
-        default: return 0;
-    }
-}
 
 /*
  * The formats a texture may be viewed as, grouped by bytes per pixel.
@@ -3016,14 +2990,7 @@ static VkComponentMapping nvmtl_a8_mapping(int a8)
    nvk_image.storage 2 marks that: view-only storage, never the base view (t->_stex = storage == 1). */
 static uint32_t nvmtl_storage_view_twin(uint32_t f)
 {
-    switch (f) {
-    case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
-    case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
-    case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
-    case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
-    case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
-    default: return 0;
-    }
+    return nvmtl_vk_format_srgb_to_unorm(f);
 }
 static int nvmtl_storage_view_needed(uint32_t format, int requested, int native_storage, int a8, int compressed)
 {
@@ -6733,8 +6700,8 @@ static NSData *nvmtl_pc_table_shader(NSData *source, uint32_t model, nvmtl_pc_ta
     const unsigned k = atomic_fetch_add(moved ? &applied[!!model] : &refused[!!model], 1) + 1;
     if (k <= 8 || !(k & (k - 1))) nvlog("table-pc %s: %s %u entries (%u %s)", model ? "fragment" : "vertex",
         moved ? "compact push constants," : "descriptor fallback,", plan->count, k, moved ? "converted" : "unchanged");
-    const char *dump = getenv("NVMTL_PC_DUMP_DIR");
-    if (dump && *dump && k <= 256) {
+    const char *dump = nvmtl_hot_env_get()->pc_dump_dir;
+    if (dump && k <= 256) {
         uint32_t h = 2166136261u; const uint8_t *b = source.bytes;
         for (NSUInteger j = 0; j < source.length; j++) { h ^= b[j]; h *= 16777619u; }
         NSString *root = @(dump);
@@ -6806,8 +6773,8 @@ static NSData *nvmtl_gl_ubo_shader(NSData *source, uint32_t model, const nvmtl_p
     if (!out) return source;
     *mask = info.mask; memcpy(ext, info.extent, sizeof info.extent);
     NSData *result = [NSData dataWithBytesNoCopy:out length:bytes freeWhenDone:YES];
-    const char *dump = getenv("NVMTL_PC_DUMP_DIR");
-    if (dump && *dump && k <= 256) {
+    const char *dump = nvmtl_hot_env_get()->pc_dump_dir;
+    if (dump && k <= 256) {
         uint32_t h = 2166136261u; const uint8_t *b = source.bytes;
         for (NSUInteger j = 0; j < source.length; j++) { h ^= b[j]; h *= 16777619u; }
         NSString *root = @(dump);
@@ -7555,7 +7522,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         nvt_tese t0;
         if (nvt_scan_tese((const uint32_t *)vs, vn / 4, &t0) || t0.model != 2) { nvlog("tess pipeline REFUSED: the vertex module is not a TessellationEvaluation module after address lowering"); return -1; }
         uint32_t spacing = td->partition == 2 ? 3 : td->partition == 3 ? 2 : 1;
-        const char *flip = getenv("NVMTL_TESS_ORDER_FLIP"); int fl = flip && *flip == '1';
+        int fl = nvmtl_hot_env_get()->tess_order_flip ? 1 : 0;
         uint32_t order = ((td->winding == 0) != fl) ? 5 : 4;
         size_t ten = 0, tcn = 0, gvn = 0; uint32_t pidloc = ~0u, nvb = 0; const char *why = NULL; char why2[256] = "";
         uint32_t *te = nvmtl_tess_patch_tese((const uint32_t *)vs, vn / 4, spacing, order, &ten, &pidloc, &why);
@@ -7687,8 +7654,8 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     nvmtl_fo_pipeline(out, vsm.pCode, vn, fs, fn, td ? NULL : vin);   /* NVMTL_FETCH_OVERLAP: certify the vertex stage */
     // NVMTL_SKIP_FS=<hex>[,<hex>...]: draws with a fragment shader of that FNV-1a hash (the trace's "fs %08x") are skipped,
     // to find which shader hangs the GPU. A diagnostic only; unset, nothing is skipped.
-    { const char *sk = getenv("NVMTL_SKIP_FS"); out->skip_draws = 0;
-      if (sk && *sk) { uint32_t hh = 2166136261u; const uint8_t *bb = (const uint8_t *)fs; for (size_t i = 0; i < fn; i++) { hh ^= bb[i]; hh *= 16777619u; }
+    { const char *sk = nvmtl_hot_env_get()->skip_fs; out->skip_draws = 0;
+      if (sk) { uint32_t hh = 2166136261u; const uint8_t *bb = (const uint8_t *)fs; for (size_t i = 0; i < fn; i++) { hh ^= bb[i]; hh *= 16777619u; }
           char want[16]; snprintf(want, sizeof want, "%08x", hh); if (strstr(sk, want)) { out->skip_draws = 1; nvlog("NVMTL_SKIP_FS: fragment shader %s - its draws are skipped", want); } } }
     uint32_t fragment_start = 256, fragment_end = 0;
     if (g_sample_locations) { fragment_start = NVMTL_SAMPLE_POSITION_OFFSET; fragment_end = NVMTL_SAMPLE_POSITION_OFFSET + NVMTL_SAMPLE_POSITION_BYTES; }
@@ -7876,8 +7843,9 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
         data = nvmtl_address_shader_g(cs, n, 1 | (flags & NVMTL_LOWER_PUSH_NOT_DATA), NULL); if (!data) return -1;
         ag[0] = 0;
     }
-    { const char *dd = getenv("NVMTL_SPV_DUMP");   // NVMTL_SPV_DUMP=<dir>: each compute module, as given and as lowered
-      if (dd && *dd) { static _Atomic unsigned k; const unsigned i = atomic_fetch_add(&k, 1); char fp[600];
+    const char *const spv_dump = nvmtl_hot_env_get()->spv_dump;
+    { const char *dd = spv_dump;   // NVMTL_SPV_DUMP=<dir>: each compute module, as given and as lowered
+      if (dd) { static _Atomic unsigned k; const unsigned i = atomic_fetch_add(&k, 1); char fp[600];
           snprintf(fp, sizeof fp, "%s/%d-%03u-in-%zu.spv", dd, (int)getpid(), i, ag_srcn); FILE *f = fopen(fp, "wb"); if (f) { fwrite(ag_src, 1, ag_srcn, f); fclose(f); }
           snprintf(fp, sizeof fp, "%s/%d-%03u-low-%u.spv", dd, (int)getpid(), i, flags); f = fopen(fp, "wb"); if (f) { fwrite(data.bytes, 1, data.length, f); fclose(f); } } }
     cs = data.bytes; n = data.length;
@@ -7885,9 +7853,8 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     nvmtl_pc_table cs_pc = {0};
     if (nvmtl_cs_pc_table_on()) {
         data = nvmtl_cs_pc_table_shader(data, &cs_pc); cs = data.bytes; n = data.length;
-        const char *dd = getenv("NVMTL_SPV_DUMP");
-        if (cs_pc.count && dd && *dd) { static _Atomic unsigned k; char fp[600];
-            snprintf(fp, sizeof fp, "%s/%d-pc%03u-%u.spv", dd, (int)getpid(), atomic_fetch_add(&k, 1), flags);
+        if (cs_pc.count && spv_dump) { static _Atomic unsigned k; char fp[600];
+            snprintf(fp, sizeof fp, "%s/%d-pc%03u-%u.spv", spv_dump, (int)getpid(), atomic_fetch_add(&k, 1), flags);
             FILE *f = fopen(fp, "wb"); if (f) { fwrite(cs, 1, n, f); fclose(f); } }
     }
     uint32_t bufoff = 0;
@@ -7910,9 +7877,8 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
         }
         if (m) {
             data = [NSData dataWithBytesNoCopy:m length:bn freeWhenDone:YES]; cs = data.bytes; n = data.length; bufoff = bo.mask;
-            const char *dd = getenv("NVMTL_SPV_DUMP");
-            if (dd && *dd) { static _Atomic unsigned j; char fp[600];
-                snprintf(fp, sizeof fp, "%s/%d-bo%03u-%u.spv", dd, (int)getpid(), atomic_fetch_add(&j, 1), flags);
+            if (spv_dump) { static _Atomic unsigned j; char fp[600];
+                snprintf(fp, sizeof fp, "%s/%d-bo%03u-%u.spv", spv_dump, (int)getpid(), atomic_fetch_add(&j, 1), flags);
                 FILE *f = fopen(fp, "wb"); if (f) { fwrite(cs, 1, n, f); fclose(f); } }
         }
     }
@@ -8103,71 +8069,6 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
     pthread_mutex_unlock(&g_var_lock);
     return found;
 }
-
-#ifdef NVMTL_ENABLE_NVIDIA
-int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
-                               const void *sass, uint32_t sass_len,
-                               uint32_t regs, uint32_t smem, uint32_t barriers, uint32_t nparams,
-                               const uint32_t threads[3], const uint32_t tg[3])
-{
-    nvmtl_fo_taint_all("a dispatch of compiled machine code (its writes are not known)");
-    static int (*hook)(void *, const void *, uint32_t, uint32_t, uint32_t, uint32_t,
-                       const uint64_t *, uint32_t, const uint32_t *, const uint32_t *);
-    static int looked;
-    uint64_t params[16];
-    uint32_t grid[3];
-
-    if (!c || !c->cb || !sass || !sass_len) return -1;
-    if (nvmtl_vk_vendor() != 0x10de) return -3;     /* NVIDIA machine code: the caller dispatches the SPIR-V instead */
-    if (nparams > 16) { nvlog("sass dispatch: %u parameters is more than 16 — REFUSED", nparams); return -2; }
-
-    if (!looked) {
-
-        const char *path = getenv("NVMTL_NVK_DYLIB");
-        void *h = dlopen(path && *path && nvmtl_code_path_allowed(path) ? path : nvmtl_companion("libvulkan_nouveau.dylib"),
-                         RTLD_NOW | RTLD_LOCAL);
-        looked = 1;
-        if (!h) nvlog("sass dispatch: cannot open NVK: %s", dlerror());
-        else {
-            hook = (int (*)(void *, const void *, uint32_t, uint32_t, uint32_t, uint32_t,
-                            const uint64_t *, uint32_t, const uint32_t *, const uint32_t *))
-                       dlsym(h, "nvmtl_nvk_dispatch_sass_v1");
-            nvlog("sass dispatch: NVK hook %s", hook ? "found" : "MISSING — this NVK predates it");
-        }
-    }
-    if (!hook) return -3;
-
-    for (int d = 0; d < 3; d++) {
-        if (!tg[d] || !threads[d]) return -4;
-        if (threads[d] % tg[d]) {
-            nvlog("sass dispatch: %u threads is not a whole number of %u-wide groups on axis %d — "
-                  "REFUSED, the SPIR-V path owns the partial tail", threads[d], tg[d], d);
-            return -5;
-        }
-        grid[d] = threads[d] / tg[d];
-    }
-
-    if (!c->table) { nvlog("sass dispatch: no bind table"); return -6; }
-    nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    for (uint32_t i = 0; i < nparams; i++) {
-        nvmtl_slot *s = &t->s[0][i];
-        if (s->kind != NVMTL_SLOT_BUF || !s->address) {
-            nvlog("sass dispatch: parameter %u wants a buffer at [[buffer(%u)]] and slot kind is %u "
-                  "— REFUSED", i, i, s->kind);
-            return -7;
-        }
-        params[i] = s->address + (uint64_t)s->off;
-    }
-
-    int rc = hook(c->cb, sass, sass_len, regs, smem, barriers, params, nparams, tg, grid);
-    if (rc) { nvlog("sass dispatch: NVK refused it, rc=%d", rc); return -8; }
-    if (nvmtl_trace_on())
-        nvtrace("SASS DISPATCH %u B, regs %u, %u param(s) | tg %ux%ux%u grid %ux%ux%u | p0 0x%llx",
-                sass_len, regs, nparams, tg[0], tg[1], tg[2], grid[0], grid[1], grid[2],
-                nparams ? (unsigned long long)params[0] : 0ull);
-    return 0;
-}
-#endif
 
 /* NVMTL_KTIME=1: a timestamp pair around each compute dispatch (64 per command buffer), summed per kernel and logged every
    5 s as "KTIME": dispatches, GPU time per dispatch, threadgroup size, threads per dispatch, the share of the wall the
@@ -13661,11 +13562,7 @@ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
 }
 int nvmtl_vk_srgb_format(uint32_t fmt)
 {
-    switch (fmt) {
-    case VK_FORMAT_R8_SRGB: case VK_FORMAT_R8G8_SRGB: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB:
-    case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return 1;
-    default: return 0;
-    }
+    return nvmtl_vk_format_is_srgb(fmt);
 }
 int nvmtl_vk_cmd_blit_image_2d(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst, uint32_t w, uint32_t h)
 {

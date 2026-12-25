@@ -83,6 +83,36 @@ class Panel(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.make_icc(dict(e, gamma=None))
 
+    def test_write_icc_output_guard(self):
+        with tempfile.TemporaryDirectory(prefix="matebook14-native-edid-guard-", dir="/tmp") as tmp:
+            root = Path(tmp) / "workspace"
+            root.mkdir()
+            edid_file = Path(tmp) / "panel.bin"
+            edid_file.write_bytes(EDO142)
+            blocked = (
+                Path("/Library/ColorSync/Profiles/Displays/test.icc"),
+                Path("/System/Library/test.icc"),
+                Path.home() / "Library/ColorSync/Profiles/test.icc",
+                root / "efi-backup-2026/test.icc",
+                root / "Snapdragon-Hackintosh/test.icc",
+                root / "hackintosh-matebook14-tahoe/test.icc",
+                root / "intelxe-mtl/test.icc",
+                root / "matebook14-native/test.icc",
+            )
+            for target in blocked:
+                with self.subTest(target=str(target)):
+                    with self.assertRaises(ValueError):
+                        audit.guard_icc_output(target, root=root)
+            allowed = Path(tmp) / "ok.icc"
+            self.assertEqual(audit.guard_icc_output(allowed, root=root), allowed.resolve())
+            res = subprocess.run(
+                [sys.executable, "-B", audit.__file__, "--edid", str(edid_file),
+                 "--write-icc", str(audit.MONOREPO_ROOT / "matebook14-native/bad.icc")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("refusing --write-icc output", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

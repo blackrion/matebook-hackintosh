@@ -117,13 +117,13 @@ jobs:
 
           python3 -B - <<'PY'
           import hashlib, json, pathlib, urllib.request
-          lock = json.loads(pathlib.Path("matebook14-native/drivers/integrations/battery/lock.json").read_text())
+          lock = json.loads(pathlib.Path("matebook14-native/drivers/integrations/dependencies.lock.json").read_text())
           sdk_dir = pathlib.Path(".devtools/ci-sdks/battery")
           sdk_dir.mkdir(parents=True, exist_ok=True)
           tar_path = sdk_dir / "vsmc.tar.gz"
-          want = lock["archive_sha256"]
+          want = lock["VirtualSMC"]["archive_sha256"]
           if not tar_path.is_file() or hashlib.sha256(tar_path.read_bytes()).hexdigest() != want:
-              urllib.request.urlretrieve(lock["url"], tar_path)
+              urllib.request.urlretrieve(lock["SMCBatteryManager"]["archive_url"], tar_path)
           got = hashlib.sha256(tar_path.read_bytes()).hexdigest()
           assert got == want, f"vsmc.tar.gz sha256 mismatch: {got} != {want}"
           print(f"BATTERY_SDK ready: {tar_path} ({got[:12]})")

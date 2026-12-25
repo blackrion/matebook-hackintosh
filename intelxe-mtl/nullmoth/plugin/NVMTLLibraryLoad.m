@@ -1173,8 +1173,9 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
     if (!air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
     if (air.length >= 20 && *(const uint32_t *)air.bytes == 0x07230203u) return air;
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        const nvmtl_hot_env *henv = nvmtl_hot_env_get();
         NSString *spvp = nvmtl_spvcache_name(air, stage);
-        NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil : nvmtl_cache_read(spvp);
+        NSData *spvData = henv->spvcache_off ? nil : nvmtl_cache_read(spvp);
         int hit = spvData.length >= 20 && *(const uint32_t *)spvData.bytes == 0x07230203u;
         uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
         NVMTLXlateJob *job = nil;
@@ -1217,7 +1218,7 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
                     if (!(k & (k - 1))) nvlog("translate (background): %llu entries the translator refuses, left to their callers (last: %s)", k, name.UTF8String); }
                 else nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err);
                 // NVMTL_XLATE_FAIL_DUMP=<dir>: the text the translator refused, as <dir>/<entry>.ll (translator repros)
-                const char *fd = getenv("NVMTL_XLATE_FAIL_DUMP");
+                const char *fd = henv->xlate_fail_dump;
                 if (fd && *fd) [ll writeToFile:[NSString stringWithFormat:@"%s/%@.ll", fd, name] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
                 if (job) { [gXlateCond lock]; job->err = @(err); job->state = 2; [gXlateJobs removeObjectForKey:spvp]; [gXlateCond broadcast]; [gXlateCond unlock]; }
                 if (error) *error = @(err); return nil;
@@ -1239,7 +1240,7 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
         { double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6;
           nvtrace("XLATE %s %s %zu B %.1f ms %s", name.UTF8String, stage.UTF8String, (size_t)spvData.length, ms, hit ? "hit" : "miss"); }
         nvlog("library: %s (%s) -> %zu bytes of SPIR-V (%s)", name.UTF8String, stage.UTF8String, (size_t)spvData.length, hit ? "cache hit" : "translated");
-        if (getenv("NVMTL_REFLECT") && xlate_refl) {
+        if (henv->reflect && xlate_refl) {
             uint8_t *j = NULL; size_t jn = 0; char je[512] = { 0 };
             if (xlate_refl(ll.UTF8String, stage.UTF8String, &j, &jn, je, sizeof je) == 0) {
                 NSString *js = [[NSString alloc] initWithBytes:j length:jn encoding:NSUTF8StringEncoding];
@@ -1362,8 +1363,9 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
     if (![blobs isKindOfClass:NSArray.class] || ![ext isKindOfClass:NSArray.class] || ![rec[@"length"] isEqual:@(lib.length)] || !blobs.count) return nil;
     NSMutableDictionary *out = [NSMutableDictionary new], *stages = [NSMutableDictionary new], *airs = [NSMutableDictionary new];
     const uint8_t *b = lib.bytes; NSUInteger n = lib.length, visible = 0;
-    const int lazy = !getenv("NVMTL_NO_LAZYAIR"); NSMutableArray *blob = [NSMutableArray new];
-    const int nocopy = !getenv("NVMTL_NO_NOCOPY");
+    const nvmtl_hot_env *henv = nvmtl_hot_env_get();
+    const int lazy = !henv->no_lazyair; NSMutableArray *blob = [NSMutableArray new];
+    const int nocopy = !henv->no_nocopy;
     static _Atomic int nocopySaid;
     if (nocopy && !atomic_exchange(&nocopySaid, 1)) nvlog("library index: disk-indexed blobs reference the container bytes (no copy; NVMTL_NO_NOCOPY=1 copies)");
     for (NSArray *e in blobs) {
@@ -1387,7 +1389,7 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
     return [out copy];
 }
 static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
-    NSString *name = getenv("NVMTL_IDXCACHE_OFF") ? nil : nvmtl_idx_name(key);
+    NSString *name = nvmtl_hot_env_get()->idxcache_off ? nil : nvmtl_idx_name(key);
     NSString *p = nil;
     for (int layer = 0; name && layer < 2; layer++) {
         if (layer) p = [nvmtl_aircache_dir() stringByAppendingPathComponent:name];
@@ -1437,7 +1439,7 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
            a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
 }
 NSData *nvmtl_libkey_for_file(NSString *path, NSData *lib, const struct stat *before) {
-    if (!path.length || !lib.length || getenv("NVMTL_NO_LIBMEMO")) return nil;
+    if (!path.length || !lib.length || nvmtl_hot_env_get()->no_libmemo) return nil;
     struct stat now;
     nvmtl_fspath_buf ppb; const char *pp = nvmtl_fspath(path, &ppb);
     if (!pp || stat(pp, &now) != 0 || !nvmtl_stat_same(before, &now) || (uint64_t)now.st_size != lib.length) {
@@ -1518,7 +1520,7 @@ static int nvmtl_bg_xlate_on(void) {
     return on;
 }
 static void nvmtl_bg_translate_library(NSDictionary<NSString *, NSData *> *fns, NSDictionary *stages, NSDictionary *airs) {
-    if (!fns.count || !nvmtl_bg_xlate_on() || !nvmtl_xlate_ready() || getenv("NVMTL_SPVCACHE_OFF")) return;
+    if (!fns.count || !nvmtl_bg_xlate_on() || !nvmtl_xlate_ready() || nvmtl_hot_env_get()->spvcache_off) return;
     nvmtl_xlate_jobs_init();
     static unsigned maxw; static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1639,8 +1641,8 @@ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSDa
 }
 
 static NSString *nvmtl_link_dump_dir(void) {
-    const char *v = getenv("NVMTL_LINK_DUMP");
-    if (!v || !*v) return nil;
+    const char *v = nvmtl_hot_env_get()->link_dump;
+    if (!v) return nil;
     NSString *root = (v[0] == '/') ? [NSString stringWithUTF8String:v] : @"/tmp";
     return root ? [root stringByAppendingFormat:@"/nvmtl-link-%d", getpid()] : nil;
 }
@@ -1677,14 +1679,15 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
     if (!ll || !stage.length) { if (err) *err = @"no AIR kept for this function"; return nil; }
     uint8_t *out = NULL; size_t out_len = 0; char e[512] = {0};
     // NVMTL_FC_DUMP_ALL=<dir>: keep every module before it is translated, including one whose translation never returns.
-    nvmtl_fc_dump(getenv("NVMTL_FC_DUMP_ALL"), ll, stage, idx, sizes, payloads, n, NULL);
+    const nvmtl_hot_env *henv = nvmtl_hot_env_get();
+    nvmtl_fc_dump(henv->fc_dump_all, ll, stage, idx, sizes, payloads, n, NULL);
     if (xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e) != 0) {
         if (g_fc_expect_link && nvmtl_needs_visible_link(ll, @(e)))
             nvlog("function constants: this function calls linked visible functions; it is specialized when its pipeline is created");
         else nvlog("function constants: re-translate FAILED: %s", e);
         // NVMTL_FC_FAIL_DUMP=<dir>: keep the refused module (AIR text, stage, constant values, error) so the refusal can be
         // replayed offline against the translator; nothing is written unless the variable is set.
-        nvmtl_fc_dump(getenv("NVMTL_FC_FAIL_DUMP"), ll, stage, idx, sizes, payloads, n, e);
+        nvmtl_fc_dump(henv->fc_fail_dump, ll, stage, idx, sizes, payloads, n, e);
         if (err) *err = [NSString stringWithUTF8String:e[0] ? e : "specialization failed"];
         return nil;
     }
@@ -1705,7 +1708,7 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
     if (!json || !airDigest) return nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
     NSString *path = nvmtl_spvcache_name_air(airDigest, json, @"fc1");
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    const BOOL fcCacheOn = path && !getenv("NVMTL_FCCACHE_OFF");   // NSCache throws on a nil key
+    const BOOL fcCacheOn = path && !nvmtl_hot_env_get()->fccache_off;   // NSCache throws on a nil key
     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:path] : nil;
     if (hit) { gFcHit++; return hit; }
     if (fcCacheOn) hit = nvmtl_cache_read(path);
@@ -1805,7 +1808,7 @@ NSData *nvmtl_translate_fc_spec_cached(NSString *ll, NSString *stage, NSString *
     NSDictionary *config = @{ @"stage": stage, @"entry": name ?: @"", @"spec": @5, @"structural": baked, @"defined": defined };
     NSData *json = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
     NSString *path = json ? nvmtl_spvcache_name_air(airDigest, json, @"fcspec5") : nil;
-    const BOOL cacheOn = path && !getenv("NVMTL_FCCACHE_OFF");
+    const BOOL cacheOn = path && !nvmtl_hot_env_get()->fccache_off;
     // a module the translator refused is not tried again in this process (it costs a whole translation each time),
     // nor in the next one while its refusal is on disk
     static NSMutableSet *refused; static NSMutableDictionary *locks; static dispatch_once_t once;
@@ -1925,7 +1928,8 @@ static NSData *nvmtl_reflect_air_cached(NVMTLFunction *function, NSString *ll, N
                  ? [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL] : nil;
     NSString *path = (airDigest && json) ? nvmtl_spvcache_name_air(airDigest, json, @"refl1") : nil;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    const BOOL useCache = path && !getenv("NVMTL_REFLCACHE_OFF") && !getenv("NVMTL_SPVCACHE_OFF");
+    const nvmtl_hot_env *henv = nvmtl_hot_env_get();
+    const BOOL useCache = path && !henv->reflcache_off && !henv->spvcache_off;
     if (useCache) {
         NSData *mem = [nvmtl_memo() objectForKey:path];
         if (mem) { ++gRfHit; return mem; }
@@ -1975,7 +1979,8 @@ static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const 
     free(ord);
     NSString *path = nvmtl_spvcache_name(key, @"lk1");
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    NSData *hit = (getenv("NVMTL_LINKCACHE_OFF") || getenv("NVMTL_FCCACHE_OFF")) ? nil : nvmtl_cache_read(path);
+    const nvmtl_hot_env *henv = nvmtl_hot_env_get();
+    NSData *hit = (henv->linkcache_off || henv->fccache_off) ? nil : nvmtl_cache_read(path);
     uint32_t magic = 0;
     if (hit.length >= 20 && hit.length % 4 == 0) {
         memcpy(&magic, hit.bytes, 4);
@@ -2594,7 +2599,7 @@ NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32
     if (!fn->_air || !nvmtl_xlate_ready() || !xlate_sampler) { if(err)*err=@"sampler specialization has no AIR or translator";return nil; }
     NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"samplers":states ?: @{},@"constants":fn->_fc ?: @{},@"a8_targets":@(a8)} options:NSJSONWritingSortedKeys error:NULL];
     NSString *path = nil;
-    if (json && !getenv("NVMTL_SAMPCACHE_OFF")) {
+    if (json && !nvmtl_hot_env_get()->sampcache_off) {
         NSMutableData *tail = [json mutableCopy]; const char *st = fn->_stage.UTF8String ?: ""; [tail appendBytes:st length:strlen(st) + 1];
         NVMTLAirDigest *ad = nvmtl_air_state(fn->_air);
         path = ad ? nvmtl_spvcache_name_air(ad, tail, @"samp1") : nil;
@@ -2742,7 +2747,7 @@ static NSString *nvmtl_stage_in_words(MTLStageInputOutputDescriptor *sd, NSMutab
 NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutputDescriptor *sd, NSError **err)
 {
     if (err) *err = nil;
-    if (!sd || !fn || getenv("NVMTL_NO_KERNEL_STAGE_IN")) return fn;
+    if (!sd || !fn || nvmtl_hot_env_get()->no_kernel_stage_in) return fn;
     if (!fn->_air.length || fn->_needsLink) return fn;     // linked kernels were translated by the linker; not carried here
     NSMutableData *words = [NSMutableData new];
     NSString *bad = nvmtl_stage_in_words(sd, words);
@@ -3272,22 +3277,6 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
         }
         [t writeToFile:[dumpDir stringByAppendingFormat:@"/%@.fc.txt", fn->_fname] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     }
-#ifdef NVMTL_ENABLE_NVIDIA
-    // Machine code compiled ahead of time for exactly this link (kernel AIR, chosen bodies, constants) runs
-    // instead of a translation: the kernels that have it are the ones the translator cannot express or
-    // expresses slowly, and asking it first cost minutes on MPS's depthwise convolution.
-    {
-        id sass = nvmtl_sass_kernel_for_linked(fn, mods, fc);
-        if (sass) {
-            free(idx); free(sz); free(bytes); free(pay);
-            NVMTLFunction *mf = [NVMTLFunction new];
-            mf->_fname = fn->_fname; mf->_stage = fn->_stage; mf->_air = linked; mf->_fc = [fc copy];
-            mf->_lib = fn->_lib; mf->_fcv = fn->_fcv; mf->_specName = fn->_specName; mf->_sassKernel = sass;
-            nvlog("link: \"%s\" runs from its compiled machine code; no translation", fn->_fname.UTF8String);
-            return mf;
-        }
-    }
-#endif
     NSString *te = nil;
     NSData *spv = nvmtl_translate_link_cached(linked, fn->_stage, idx, sz, pay, k2, &te);
     free(idx); free(sz); free(bytes); free(pay);
@@ -3898,8 +3887,9 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
     }
     NSString *oll = nvmtl_mesh_text(oo, on), *kll = nvmtl_mesh_text(ko, kn), *vll = nvmtl_mesh_text(vo, vn);
     if (!kll || !vll || (mode == 1 && !oll)) { *why = @"lowered AIR is not UTF-8"; return nil; }
-    if (getenv("NVMTL_MESH_DUMP")) {
-        NSString *dir = @(getenv("NVMTL_MESH_DUMP"));
+    const char *meshDump = nvmtl_hot_env_get()->mesh_dump;
+    if (meshDump) {
+        NSString *dir = @(meshDump);
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
         [kll writeToFile:[dir stringByAppendingFormat:@"/%@.m%u.kernel.ll", mf->_fname, mode] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         [vll writeToFile:[dir stringByAppendingFormat:@"/%@.m%u.vertex.ll", mf->_fname, mode] atomically:YES encoding:NSUTF8StringEncoding error:NULL];

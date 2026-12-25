@@ -36,6 +36,8 @@ class BatteryPatch(unittest.TestCase):
             self.skipTest("VirtualSMC source archive not present; set BATTERY_SDK or stage under .devtools/prebuilt/battery")
 
     def test_lock_and_apply(self):
+        self.assertFalse((HERE / "lock.json").exists())
+        self.assertEqual(battery.LOCK["version"], battery.DEPS_LOCK["VirtualSMC"]["revision"])
         self.assertEqual(battery.sha(battery.PATCH), battery.LOCK["patch_sha256"])
         battery.run("git", "apply", "--stat", battery.PATCH)
         self._require_source()

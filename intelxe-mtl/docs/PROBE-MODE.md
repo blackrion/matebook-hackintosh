@@ -1,7 +1,6 @@
 # Staged probe mode (XeProbe)
 
-**Status:** first implementation (v1), built into `IntelXe.kext` since rb5 (2026-10-30). Run so far: stages 1 and 2 on the Arc B580 (`xeprobe=0xe20b`), and stage 1 on a Raptor Lake-S iGPU (8086:A780), where stage 2 refused as designed because another driver was attached (2026-10-30, [docs/devices/b580.md](devices/b580.md), Tools). Stages 3–5 have not run on any machine yet. Since 13 Nov 2026 IntelXe Manager has a Staged probe page and
-`tools/report/xeprobe.sh` runs the stages from Terminal (Tester workflow, below). Per platform: [docs/PLATFORMS.md](PLATFORMS.md).
+**Status:** first implementation (v1), built into `IntelXe.kext` since rb5 (2026-10-30). Run so far: stages 1 and 2 on the Arc B580 (`xeprobe=0xe20b`), and stage 1 on a Raptor Lake-S iGPU (8086:A780), where stage 2 refused as designed because another driver was attached (2026-10-30). Stages 3–5 have not run on any machine yet. Per platform: [docs/PLATFORMS.md](PLATFORMS.md).
 
 ## Why
 

@@ -78,7 +78,7 @@ BOOL nvmtl_gl_is_apple_gl_function(id f) {
 
 id<MTLFunction> nvmtl_gl_function(id f, NSError **err) {
     if (!nvmtl_gl_is_apple_gl_function(f)) return f;
-    if (getenv("NVMTL_NO_GL_BRIDGE")) return nvmtl_fail(err, @"GL: bridge OFF (NVMTL_NO_GL_BRIDGE) - Apple's GL function refused");
+    if (nvmtl_hot_env_get()->no_gl_bridge) return nvmtl_fail(err, @"GL: bridge OFF (NVMTL_NO_GL_BRIDGE) - Apple's GL function refused");
     NSData *ir = [NSData dataWithData:(NSData *)((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeDataInternal"))];
     id pdo = [f respondsToSelector:sel_registerName("pluginData")] ? ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("pluginData")) : nil;
     NSData *pd = [pdo isKindOfClass:[NSData class]] ? pdo : nil;
@@ -277,7 +277,7 @@ void nvmtl_gl_caps_enable(void) {
 - (id<MTLFunction>)newFunctionWithPluginData:(NSData *)pd bitcodeType:(unsigned char)bt {
     NSError *err = nil;
     NSData *air = [_lib isKindOfClass:[NVMTLLibrary class]] ? ((NVMTLLibrary *)_lib)->_fns[_fname] : nil;
-    if (getenv("NVMTL_NO_GL_BRIDGE")) { nvlog("GL: bridge OFF - newFunctionWithPluginData refused (%s)", _fname.UTF8String); return nil; }
+    if (nvmtl_hot_env_get()->no_gl_bridge) { nvlog("GL: bridge OFF - newFunctionWithPluginData refused (%s)", _fname.UTF8String); return nil; }
     if (bt != 2 || ![pd isKindOfClass:[NSData class]] || air.length < 20 || *(const uint32_t *)air.bytes == 0x07230203u) {
         nvlog("GL: newFunctionWithPluginData: %s not bridgeable (bitcodeType %u, pluginData %lu B, AIR %lu B) - refused",
               _fname.UTF8String, bt, (unsigned long)[pd length], (unsigned long)air.length);
@@ -470,9 +470,10 @@ static NSArray *nvmtl_gl_cl_bindings(NSString *ll) {
     NSString *(^str)(NSString *, NSString *) = ^NSString *(NSString *b, NSString *key) {
         NSRange r = [b rangeOfString:[NSString stringWithFormat:@"!\"%@\", !\"", key]]; if (r.location == NSNotFound) return nil;
         NSString *t = [b substringFromIndex:NSMaxRange(r)]; NSRange q = [t rangeOfString:@"\""]; return q.location == NSNotFound ? nil : [t substringToIndex:q.location]; };
+    const bool clReflTrace = nvmtl_hot_env_get()->cl_refl_trace;
     for (NSString *a in [argList componentsSeparatedByString:@", "]) {
         NSString *b = md[[a substringFromIndex:1]]; if (!b) continue;
-        if (getenv("NVMTL_CL_REFL_TRACE")) nvlog("GL: OpenCL argument metadata: %s", b.UTF8String);
+        if (clReflTrace) nvlog("GL: OpenCL argument metadata: %s", b.UTF8String);
         BOOL buf = [b rangeOfString:@"!\"air.buffer\""].location != NSNotFound, cst = [b rangeOfString:@"!\"air.constant\""].location != NSNotFound;
         if ([b rangeOfString:@"!\"air.texture\""].location != NSNotFound) {
             NVMTLGLTexBinding *t = [NVMTLGLTexBinding new]; t->_name = str(b, @"air.arg_name") ?: @"";
@@ -507,7 +508,7 @@ static NSArray *nvmtl_gl_cl_bindings(NSString *ll) {
     // reflectionWithOptions: -> arguments). It answered nil whenever the function already had SPIR-V - which is always,
     // since library entries translate when they are made - or had no air.constant argument, so OpenCL saw 0 arguments:
     // every clSetKernelArg returned -49 and Geekbench's OpenCL run stopped at its first workload.
-    if (getenv("NVMTL_CL_REFL_TRACE")) nvlog("GL: reflectionWithOptions: %s options 0x%lx spirv %lu B air %lu B kernel-list %d", _fname.UTF8String, (unsigned long)o, (unsigned long)_spirv.length, (unsigned long)_air.length, [_air containsString:@"!air.kernel"]);
+    if (nvmtl_hot_env_get()->cl_refl_trace) nvlog("GL: reflectionWithOptions: %s options 0x%lx spirv %lu B air %lu B kernel-list %d", _fname.UTF8String, (unsigned long)o, (unsigned long)_spirv.length, (unsigned long)_air.length, [_air containsString:@"!air.kernel"]);
     // A kernel is translated when its library entry is made, so _spirv is always set by now; only the AIR decides.
     if (!_air.length || ![_air containsString:@"!air.kernel"]) return nil;
     NSArray *args = nvmtl_gl_cl_bindings(_air);

@@ -12,6 +12,23 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
+
+NATIVE_ROOT = Path(__file__).resolve().parents[3]
+MONOREPO_ROOT = NATIVE_ROOT.parent
+_TOOLS_DIR = str(NATIVE_ROOT / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from output_guard import guard_output
+
+
+def guard_icc_output(target: Path, *, root: Path = MONOREPO_ROOT) -> Path:
+    return guard_output(
+        target,
+        root,
+        "--write-icc output",
+        extra=(root / "intelxe-mtl", root / "matebook14-native", Path.home() / "Library"),
+    )
 
 
 def cta(data, out):
@@ -294,7 +311,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--edid", type=Path, help="binary EDID, skip live display queries")
     parser.add_argument("--icc", type=Path, action="append", help="additional ICC to inspect")
-    parser.add_argument("--write-icc", type=Path, help="new file only, outside /Library")
+    parser.add_argument("--write-icc", type=Path, help="new file only, outside protected/system/repo paths")
     args = parser.parse_args()
     edid = decode(args.edid.read_bytes() if args.edid else local_edid())
     report = dict(edid=edid, profiles={}, note="Nominal EDID only, no instrument calibration. "
@@ -314,9 +331,7 @@ def main():
     for path in paths:
         report["profiles"][str(path)] = profile(path.read_bytes(), edid)
     if args.write_icc:
-        path = args.write_icc.resolve()
-        if any(parent.name.casefold() == "library" for parent in path.parents):
-            raise ValueError("refusing system installation")
+        path = guard_icc_output(args.write_icc)
         raw = make_icc(edid)
         report["generated"] = profile(raw, edid)
         with path.open("xb") as f:

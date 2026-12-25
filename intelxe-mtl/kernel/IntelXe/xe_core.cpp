@@ -2649,10 +2649,8 @@ static uint64_t gTlbIssueAt[64];   // rb8d: when seqno s was issued, at [s & 63]
 // a lock the path already holds; maxima are racy (stats only).
 // Measured on the B580 (13 Nov, Geekbench 6 OpenCL import, 3 runs a side): none of the four, nor all four together,
 // changes the score beyond the run-to-run spread (~4k of ~84k), so the waits are not the 3.5% and the defaults stay 1.
-// bind_tlb_fence 0 reset the GPU in its first run (3 GuC context resets, 1 GT reset): it takes 0 only with the boot-arg
-// -intelxe_unsafe_bindfence (IntelXe.cpp, xe_tlbinval.h xeBindTlbFenceWrite). defer_jobs: one low run on its "on" side,
-// being re-measured; default unchanged.
-int gBindTlbFence = 1;    // bind_tlb_fence: a VM_BIND's out-fence includes the invalidation of what it unbound (rb8d)
+// bind_tlb_fence 0 reset the GPU in its first run (3 GuC context resets, 1 GT reset) for zero gain;
+// VM_BIND out-fences now always include the invalidation of what was unbound.
 int gExecTlbDep = 1;      // exec_tlb_dep: an EXEC waits for TLB-invalidation fences among its in-fences
 int gDeferJobs = 1;       // defer_jobs: deferred frees wait for the VM's in-flight jobs too (rb8c)
 int gGgttInvalWait = 1;   // ggtt_inval_wait: GGTT invalidations through the GuC are waited for (rb8d)
@@ -2711,11 +2709,17 @@ static void costTlbDone(uint32_t seq) {
 // (send_tlb_inval_ppgtt's need_flush). The visible difference: an unbind's out-fence no longer waits until a still
 // running job of the same VM has its in-flight transactions globally observed; its memory is not freed before that job
 // ends either way.
+#if INTELXE_DEBUG
 // debug.intelxe.tlb_op (A/B test only): bit 0 drops FLUSH_CACHE, bit 1 forces LITE everywhere, bit 2 forces HEAVY
 // everywhere (Linux's operation, and this driver's before tlblite); 0 (default) = the policy above.
 int gTlbOp = 0;
+#endif
 static uint32_t tlbOpBits(bool lite) {
+#if INTELXE_DEBUG
 	return xeTlbOpBits(gXePlat->graphicsVerx100, lite, gTlbOp);
+#else
+	return xeTlbOpBits(gXePlat->graphicsVerx100, lite, 0);
+#endif
 }
 static bool tlbLiteOk(const XeVm *vm) { return gDeferJobs && gDeferAsync && vm && !vm->lr; }
 // lite: the caller's frees wait for the VM's jobs (tlbLiteOk)
@@ -4967,7 +4971,7 @@ static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_
 	if (!ringRoom(q, n)) return false;
 	if (!gDirect || !dsEnter(q, dw, n, seq, nInl)) {
 		// CPU entry to ringWrite, not hardware execution start. Direct mode is unobserved.
-		if (!gXePlat->isDgfx) XeCompletion::trace.submit(q->slot, q->gen, seq, mach_absolute_time());
+		if (xev2::enabled()) XeCompletion::trace.submit(q->slot, q->gen, seq, mach_absolute_time());
 		ringWrite(q, dw, n, seq, deadline, send);
 	}
 	if (flush) {
@@ -8953,8 +8957,14 @@ static int userptrWire(const drm_xe_vm_bind_op &op, uint32_t *flagsOut, XeBo **o
 		if (!md) return ENOMEM;
 		pr = md->prepare(dir);
 		if (!pr) {
-			say("userptr 0x%llx +%llu: not writable, bound read-only\n", op.userptr, op.range);
-			gStats.userptrRo++;   // rb8c: engineDump, debug.intelxe.stats (say's report fills up early)
+			const uint32_t roN = gStats.userptrRo++;   // rb8c: engineDump, debug.intelxe.stats (say's report fills up early)
+#if INTELXE_DEBUG
+			if (roN < 16 || (roN & 255) == 0)
+				say("userptr 0x%llx +%llu: not writable, bound read-only\n", op.userptr, op.range);
+#else
+			if (roN < 4)
+				say("userptr 0x%llx +%llu: not writable, bound read-only\n", op.userptr, op.range);
+#endif
 		}
 	}
 	if (pr) {
@@ -9178,8 +9188,7 @@ static int bindApply(XeClientState *c, XeVm *vm, XeBindTl *tl, const drm_xe_vm_b
 	// to_wait_exec_queue); WAS the VM's for every call. Binds of other queues are not ordered behind it (each
 	// queue invalidates in its ring before its next batch after any page-table change, ptGen, and unbound
 	// memory waits for its own invalidation and the VM's jobs, deferSeal).
-	// rb8cost: debug.intelxe.bind_tlb_fence 0: the clears alone, as before rb8d (the frees still wait for the invalidation)
-	const XeBindFence out = xeBindFenceNext(tl->last, ctx.clear, unbound && gBindTlbFence, seq, fenceSignaled);
+	const XeBindFence out = xeBindFenceNext(tl->last, ctx.clear, unbound, seq, fenceSignaled);
 	tl->last = out;
 	if (named) gBindQSt.binds++;
 	if (unbound) gBindSt.unbinds++;
@@ -11226,14 +11235,21 @@ int xeSurfAdopt(IntelXeSurfAdopt *a) {
 	e->big = gSVFrameBytes && size >= gSVFrameBytes;
 	if (!gSVQ.firstAdoptMs) gSVQ.firstAdoptMs = e->bornMs;
 	e->next = gSV; gSV = e;
-	gSVSt.adopts++;
+	const uint32_t adopts = ++gSVSt.adopts;
 	if (e->big && !strncmp(e->cname, "WindowServer", sizeof(e->cname))) gSVQ.wsBigMade++;
 	IOLockUnlock(gSVLock);
 	svEv('A', e->sid, (uint32_t)(size >> 10), e->big, gSVGen, e->cpid, e->cname);
 	a->entry = e; a->bytes = size; a->cookie = e->cookie;
-	if (uma) say("surfvram: surface %u -> %llu KB system WB\n", a->sid, size >> 10);
-	else say("surfvram: surface %u plane %u -> %llu KB of VRAM at DPA 0x%llx%s (%llu MB in %s)\n", a->sid, a->plane, size >> 10,
-		bo->dpa, bo->contig ? " (one run)" : "", __atomic_load_n(&gSVBytes, __ATOMIC_RELAXED) >> 20, "backings");
+#if INTELXE_DEBUG
+	const bool logAdopt = adopts <= 16 || (adopts & 255) == 0;
+#else
+	const bool logAdopt = adopts <= 4;
+#endif
+	if (logAdopt) {
+		if (uma) say("surfvram: surface %u -> %llu KB system WB\n", a->sid, size >> 10);
+		else say("surfvram: surface %u plane %u -> %llu KB of VRAM at DPA 0x%llx%s (%llu MB in %s)\n", a->sid, a->plane, size >> 10,
+			bo->dpa, bo->contig ? " (one run)" : "", __atomic_load_n(&gSVBytes, __ATOMIC_RELAXED) >> 20, "backings");
+	}
 	return 0;
 }
 static bool svKnown(const void *entry) {   // gSVLock
@@ -12574,7 +12590,7 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 			if (!syncFind(so, pt[i], &f) && (pt[i] ? syncValue(so) < pt[i] : true)) return EINVAL;   // point 0: no fence
 		}
 	bool gone = false;
-	const bool sampleFence = !gXePlat->isDgfx && !avail && count == 1;
+	const bool sampleFence = xev2::enabled() && !avail && count == 1;
 	XeCompletion::Row sample = {};
 	if (sampleFence) sample.v[XeCompletion::Wait] = mach_absolute_time();
 	bool failed = false;
@@ -14002,14 +14018,14 @@ int xeStatsString(char *out, size_t len) {
 	if (lr < 0 || (size_t)lr >= len) return head + video + uf + lr;
 	out += lr;
 	len -= (size_t)lr;
-	const int cost = snprintf(out, len, "rb8 cost (rb8cost; bind_tlb_fence %d, exec_tlb_dep %d, defer_jobs %d, "
+	const int cost = snprintf(out, len, "rb8 cost (rb8cost; bind_tlb_fence 1, exec_tlb_dep %d, defer_jobs %d, "
 		"ggtt_inval_wait %d, tlb_inring %d): TLB round trips %u (mean %llu us, max %u us); EXEC in-fences on an "
 		"invalidation %u (not waited %u); EXECs to the worker for in-fences %u (left direct mode %u); EXECs waiting in the "
 		"ring for invalidations (tlbinring): armed slot %u, normal ring %u (word already there %u); old path: other "
 		"in-fences %u, wrap guard %u, not armed %u, held %u, no TLB word %u, no ring room %u; VM_BIND waits in the ioctl %u "
 		"(on an invalidation %u, mean %llu us, max %u us); deferred-free job snapshots %u (no job in flight %u, no memory "
 		"%u); GGTT invalidation waits %llu us in all (not waited %u)\n",
-		gBindTlbFence, gExecTlbDep, gDeferJobs, gGgttInvalWait, gTlbInring, gCostSt.tlbDone,
+		gExecTlbDep, gDeferJobs, gGgttInvalWait, gTlbInring, gCostSt.tlbDone,
 		(unsigned long long)(gCostSt.tlbDone ? gCostSt.tlbUs / gCostSt.tlbDone : 0), gCostSt.tlbMaxUs, gCostSt.execTlbDeps,
 		gCostSt.execTlbDropped, gCostSt.execDepQueued, gCostSt.execDepDsExits, gCostSt.inrDirect, gCostSt.inrRing,
 		gCostSt.inrPassed, gCostSt.inrOther, gCostSt.inrWrap, gCostSt.inrUnarmed, gCostSt.inrHeld, gCostSt.inrNoWord,

@@ -115,8 +115,9 @@ id nvmtl_tile_pipeline(id dev, MTLTileRenderPipelineDescriptor *d, MTLPipelineOp
         TILE_FAIL(@"tile function \"%@\" did not lower: %s", name, e[0] ? e : "no reason given");
     NSString *kll = nvmtl_mesh_text(lo, ln);
     if (!kll) TILE_FAIL(@"tile function \"%@\": lowered AIR is not UTF-8", name);
-    if (getenv("NVMTL_TILE_DUMP")) {
-        NSString *dir = @(getenv("NVMTL_TILE_DUMP"));
+    const char *tileDump = nvmtl_hot_env_get()->tile_dump;
+    if (tileDump) {
+        NSString *dir = @(tileDump);
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
         [kll writeToFile:[dir stringByAppendingFormat:@"/%@.tile.ll", f->_fname] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     }

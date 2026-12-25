@@ -861,8 +861,14 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		    psrWaitUs);
 		__atomic_store_n(&fPsrActive, false, __ATOMIC_RELEASE);
 		__atomic_store_n(&fPsrIdleRecorded, false, __ATOMIC_RELEASE);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 		FBLOG("psr (%s): disabled ok=%u reason=%s status=0x%08x timeouts=%u",
 		    why, ok, xepsr::reasonName(fPsrState.lastReason), fPsrState.lastStatus, fPsrState.exitTimeouts);
+#else
+		if (!ok || fPsrLogs++ < 8)
+			FBLOG("psr (%s): disabled ok=%u reason=%s status=0x%08x timeouts=%u",
+			    why, ok, xepsr::reasonName(fPsrState.lastReason), fPsrState.lastStatus, fPsrState.exitTimeouts);
+#endif
 		return ok;
 	}
 	bool psrEnableLocked(const char *why) {
@@ -884,9 +890,16 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		    psrWaitUs);
 		__atomic_store_n(&fPsrIdleRecorded, false, __ATOMIC_RELEASE);
 		__atomic_store_n(&fPsrActive, ok && fPsrState.active, __ATOMIC_RELEASE);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 		FBLOG("psr (%s): %s ctl=0x%08x dpcd170=0x%02x setup=%uus vblank=%uus reason=%s",
 		    why, ok ? "enabled" : "failed", fPsrState.lastCtl, fPsrState.lastDpcd170,
 		    fPsrCaps.setupTimeUs, psrVblankUs(), xepsr::reasonName(fPsrState.lastReason));
+#else
+		if (!ok || fPsrLogs++ < 8)
+			FBLOG("psr (%s): %s ctl=0x%08x dpcd170=0x%02x setup=%uus vblank=%uus reason=%s",
+			    why, ok ? "enabled" : "failed", fPsrState.lastCtl, fPsrState.lastDpcd170,
+			    fPsrCaps.setupTimeUs, psrVblankUs(), xepsr::reasonName(fPsrState.lastReason));
+#endif
 		return ok;
 	}
 	void psrSyncLocked(const char *why) {
@@ -1363,6 +1376,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	Pend fPend = {};
 	uint64_t fPend100ms = 0;
 	uint32_t fFlips = 0, fFlipLate = 0;
+	uint32_t fModeLogs = 0, fPsrLogs = 0, fVrrLogs = 0;
 	uint64_t fAwaitFlipSince = 0; // absolute time, consumed only by a newly armed SURFLIVE match
 	// DP Adaptive-Sync (VRR). Capable: the EDID's range limits span more than 10 Hz (intel_vrr_is_capable), the sink
 	// ignores MSA timing (DPCD 0x007 bit 6) and is not a branch device. fVrrOn, the TRANS_PUSH writes and the timer's
@@ -2430,12 +2444,14 @@ private:
 		p.done(p.ctx, p.cookie, st);
 	}
 public:
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 	// MMIO read for debug.intelxefb_peek: registers below the GGTT only, 4-byte aligned. Never writes.
 	bool peek(uint32_t off, uint32_t *v) const {
 		if (!fRegs || (off & 3) || off >= kGsm) return false;
 		*v = rd(off);
 		return true;
 	}
+#endif
 	// debug.intelxefb_mode: program a mode's plane and scaler without WindowServer (hardware test from a remote shell;
 	// WindowServer keeps drawing its own mode until it is told). setDisplayMode is the real path.
 	bool testMode(IODisplayModeID mode) {
@@ -2452,6 +2468,7 @@ public:
 		return true;
 	}
 	int currentMode() const { return (int)fMode; }
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 	bool poke(uint32_t off, uint32_t v) {
 		if (fUma) return false;
 		if (!fRegs || (off & 3) || off < 0x40000 || off >= 0x200000) return false;
@@ -2459,6 +2476,7 @@ public:
 		FBLOG("poke 0x%x = 0x%08x", off, v);
 		return true;
 	}
+#endif
 	// debug.intelxefb_link: one IntelXeLink action on the adopted pipe's output (0 dump, 1 retrain, 2/3 full modeset), under
 	// the display lock so that a display sleep or mode change waits for it. Never called from anywhere else.
 	static int dpcdThunk(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len, bool write) {
@@ -2762,10 +2780,12 @@ public:
 				FBLOG("UMA mode 0x%x rejected: invalid native scanout or aperture", (unsigned)mode);
 				return kIOReturnNotReady;
 			}
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 			IOMemoryMap *old = homeMap();
 			FBLOG("UMA before mode 0x%x canvas %ux%u scanout %ux%u pitch %u phys 0x%llx kva %d actualSize %llu",
 			      (unsigned)fMode, fCurSpaceW, fCurSpaceH, fModeW, fModeH, fModeRB, (unsigned long long)homePhys(),
 			      old && old->getVirtualAddress(), old ? (unsigned long long)old->getLength() : 0ull);
+#endif
 		}
 		if (fUma && fPsrState.active) psrDisableLocked("mode change");
 		// timings change with VRR off (Linux: intel_vrr_disable before an M/N or LRR update); applyVrrLocked decides after
@@ -2800,9 +2820,11 @@ public:
 		if (fUma) {
 			__atomic_store_n(&fAwaitFlipSince, mach_absolute_time(), __ATOMIC_RELEASE);
 			__atomic_fetch_add(&gUmaModeChanges, 1, __ATOMIC_RELAXED);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 			FBLOG("UMA after mode 0x%x canvas %ux%u scanout %ux%u pitch %u phys 0x%llx kva %d actualSize %llu",
 			      (unsigned)fMode, fCurSpaceW, fCurSpaceH, fModeW, fModeH, fModeRB, (unsigned long long)homePhys(),
 			      !!fSurfMap->getVirtualAddress(), (unsigned long long)fSurfMap->getLength());
+#endif
 		}
 		fVrrModeExt = ext; fVrrModeWants = ext != 0;
 		applyVrrLocked("display mode");
@@ -2812,11 +2834,20 @@ public:
 			updateHdrOutputLocked(wantHdrMode, fPlaneRgha);
 		}
 		publishTiming();
+		const uint32_t modeLogSeq = ++fModeLogs;
 		dispUnlock();
-		const uint32_t r16 = (uint32_t)((pclk << 16) / ((uint64_t)fHT * vt));
-		FBLOG("mode 0x%x: %ux%u%s, vertical total %u, pixel clock %llu kHz (%u.%02u Hz)%s", (unsigned)mode, w, h,
-		      w == fWidth ? "" : " scaled to the panel", vt, pclk / 1000, r16 >> 16, ((r16 & 0xFFFF) * 100) >> 16,
-		      ext ? ", variable refresh" : "");
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
+		(void)modeLogSeq;
+		const bool logMode = true;
+#else
+		const bool logMode = modeLogSeq <= 8 || (modeLogSeq & 63) == 0;
+#endif
+		if (logMode) {
+			const uint32_t r16 = (uint32_t)((pclk << 16) / ((uint64_t)fHT * vt));
+			FBLOG("mode 0x%x: %ux%u%s, vertical total %u, pixel clock %llu kHz (%u.%02u Hz)%s", (unsigned)mode, w, h,
+			      w == fWidth ? "" : " scaled to the panel", vt, pclk / 1000, r16 >> 16, ((r16 & 0xFFFF) * 100) >> 16,
+			      ext ? ", variable refresh" : "");
+		}
 		return kIOReturnSuccess;
 	}
 	IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
@@ -3560,6 +3591,7 @@ static int intelxefb_tile4_stats SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_tile4, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_tile4, "I", "Allow Tile4 scanout");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_tile4_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_tile4_stats, "A", "Tile4 scanout state");
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 static uint32_t gPeekOff = 0x70180;   // PLANE_CTL(A)
 static int intelxefb_peek SYSCTL_HANDLER_ARGS;
 // debug.intelxefb_poke: write a value to the display register debug.intelxefb_peek last selected (display engine range only)
@@ -3573,6 +3605,7 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_dpcd, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
             "write: DPCD address to read (or 0x40000000|addr<<8|byte to write); read: the byte, -1 on AUX failure");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_peek, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_peek, "IU",
             "write: MMIO offset to read; read: the register at that offset");
+#endif
 
 static int intelxefb_mode SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_mode, "I",
@@ -4119,9 +4152,11 @@ bool IntelXeFramebuffer::vrrEnableLocked()
 	if (!vrrCompute(fModeVT)) { FBLOG("vrr: no timings for vertical total %u", fModeVT); return false; }
 	uint8_t ds = 0;
 	if (vrrAux(DP_DOWNSPREAD_CTRL, &ds, false)) { FBLOG("vrr: DPCD 0x107 read failed, not enabled"); return false; }
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 	if (fUma) FBLOG("vrr: pre-takeover VRR_CTL=%08x VRR_VMIN=%08x VRR_VMAX=%08x VRR_FLIPLINE=%08x VRR_PUSH=%08x VRR_VSTATUS=%08x STATUS2=%08x DPCD 0x107=%02x",
 	    rd(TRANS_VRR_CTL(t)), rd(TRANS_VRR_VMIN(t)), rd(TRANS_VRR_VMAX(t)), rd(TRANS_VRR_FLIPLINE(t)),
 	    rd(TRANS_PUSH(t)), rd(TRANS_VRR_STATUS(t)), rd(TRANS_VRR_STATUS(t) + 0x10), ds);
+#endif
 	if (fUma) {
 		IOSimpleLockLock(fFlipLock);
 		fVrrTrace.valid = 0;
@@ -4167,8 +4202,11 @@ bool IntelXeFramebuffer::vrrEnableLocked()
 	if (fUma) {
 		uint8_t verify = 0;
 		const int err = vrrAux(DP_DOWNSPREAD_CTRL, &verify, false);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 		FBLOG("vrr: DPCD 0x107 before=%02x requested=%02x readback=%02x err=%d", fMsaBoot, ds, verify, err);
+#endif
 		if (err || !(verify & DP_MSA_TIMING_PAR_IGNORE_EN)) {
+			FBLOG("vrr: DPCD 0x107 readback failed before=%02x requested=%02x readback=%02x err=%d", fMsaBoot, ds, verify, err);
 			++fVrrFailures;
 			vrrDisableLocked("DPCD readback failed");
 			return false;
@@ -4247,8 +4285,14 @@ bool IntelXeFramebuffer::vrrEnableLocked()
 	IOSimpleLockLock(fFlipLock);
 	fVrrOn = true; fVrrArming = false;
 	IOSimpleLockUnlock(fFlipLock);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 	FBLOG("vrr: ON%s, vmin %u vmax %u flipline %u guardband %u (%u-%u us per frame), DPCD 0x107 0x%02x, status 0x%08x after %d ms",
 	      inPlace ? " (in-place live TG)" : "", fVrrVmin, fVrrVmax, fVrrVmin, fVrrGuard, fVrrVminUs, fVrrVmaxUs, ds, st, ms);
+#else
+	if (fVrrLogs++ < 8)
+		FBLOG("vrr: ON%s, vmin %u vmax %u flipline %u guardband %u (%u-%u us per frame), DPCD 0x107 0x%02x, status 0x%08x after %d ms",
+		      inPlace ? " (in-place live TG)" : "", fVrrVmin, fVrrVmax, fVrrVmin, fVrrGuard, fVrrVminUs, fVrrVmaxUs, ds, st, ms);
+#endif
 	evLog(kEvState, 1, fVrrVmin, fVrrVmax);
 	setProperty("intelxefb_vrr", kOSBooleanTrue);
 	if (fUma) evLog(kEvPush, 0, 0, 0); // already sent with ENABLE
@@ -4299,7 +4343,12 @@ bool IntelXeFramebuffer::vrrDisableLocked(const char *why)
 			}
 		}
 		IOSimpleLockUnlock(fFlipLock);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 		FBLOG("vrr: OFF (%s, in-place fixed TG), %u pushes, %u LFC repeats", why, fVrrPushes, fLfcPushes);
+#else
+		if (fVrrLogs++ < 8)
+			FBLOG("vrr: OFF (%s, in-place fixed TG), %u pushes, %u LFC repeats", why, fVrrPushes, fLfcPushes);
+#endif
 		evLog(kEvState, 0, 0, 0);
 		setProperty("intelxefb_vrr", kOSBooleanFalse);
 		rearm(absIn(200), false);
@@ -4366,7 +4415,12 @@ bool IntelXeFramebuffer::vrrDisableLocked(const char *why)
 			IOSimpleLockUnlock(fFlipLock);
 		}
 	}
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 	FBLOG("vrr: OFF (%s), live cleared after %d ms, %u pushes, %u LFC repeats", why, ms, fVrrPushes, fLfcPushes);
+#else
+	if (fVrrLogs++ < 8)
+		FBLOG("vrr: OFF (%s), live cleared after %d ms, %u pushes, %u LFC repeats", why, ms, fVrrPushes, fLfcPushes);
+#endif
 	evLog(kEvState, 0, 0, 0);
 	setProperty("intelxefb_vrr", kOSBooleanFalse);
 	rearm(absIn(200), false);
@@ -6782,7 +6836,10 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	      fSysGate && fFcGate ? "ok" : "MISSING (no recovery)", fPmTap ? "on" : "MISSING");
 	registerPowerDriver(this, kPowerStates, 3);
 	changePowerStateTo(1);   // IONDRV: not below doze until the power domain goes (system sleep)
-	gThumbFB = this; sysctl_register_oid(&sysctl__debug_intelxefb_thumb); sysctl_register_oid(&sysctl__debug_intelxefb_peek);
+	gThumbFB = this; sysctl_register_oid(&sysctl__debug_intelxefb_thumb);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
+	sysctl_register_oid(&sysctl__debug_intelxefb_peek);
+#endif
 	if (fUma) {
 		sysctl_register_oid(&sysctl__debug_intelxefb_tile4);
 		sysctl_register_oid(&sysctl__debug_intelxefb_tile4_stats);
@@ -6797,7 +6854,9 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_mode);
 	sysctl_register_oid(&sysctl__debug_intelxefb_cropxy); sysctl_register_oid(&sysctl__debug_intelxefb_crop);
 	sysctl_register_oid(&sysctl__debug_intelxefb_link); sysctl_register_oid(&sysctl__debug_intelxefb_linklog);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 	sysctl_register_oid(&sysctl__debug_intelxefb_poke); sysctl_register_oid(&sysctl__debug_intelxefb_dpcd);
+#endif
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_vbl);
 	sysctl_register_oid(&sysctl__debug_intelxefb_phase_stats);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stamp_late); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stamp); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_stats_reset);
@@ -6928,7 +6987,10 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		if (p.on && p.done) p.done(p.ctx, p.cookie, -3);
 	}
 	if (gThumbFB == this) {
-		sysctl_unregister_oid(&sysctl__debug_intelxefb_thumb); sysctl_unregister_oid(&sysctl__debug_intelxefb_peek);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_thumb);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_peek);
+#endif
 		if (fUma) {
 			if (fUma) sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_trace);
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_tc_diag);
@@ -6943,7 +7005,9 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_mode);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_cropxy); sysctl_unregister_oid(&sysctl__debug_intelxefb_crop);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_link); sysctl_unregister_oid(&sysctl__debug_intelxefb_linklog);
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_poke); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpcd);
+#endif
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_vbl);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_phase_stats);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stamp_late); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stamp); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_stats_reset);
@@ -8757,6 +8821,7 @@ static int intelxefb_thumb SYSCTL_HANDLER_ARGS
 	return err;
 }
 
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 static int intelxefb_peek SYSCTL_HANDLER_ARGS
 {
 	if (!rootOnly()) return EPERM;
@@ -8771,6 +8836,7 @@ static int intelxefb_peek SYSCTL_HANDLER_ARGS
 	if (!gThumbFB->peek(gPeekOff, &v)) return EINVAL;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
+#endif
 
 static int intelxefb_mode SYSCTL_HANDLER_ARGS
 {
@@ -8782,6 +8848,7 @@ static int intelxefb_mode SYSCTL_HANDLER_ARGS
 	return gThumbFB->testMode(mode) ? 0 : EINVAL;
 }
 
+#if defined(INTELXE_DEBUG) && INTELXE_DEBUG
 static int intelxefb_poke SYSCTL_HANDLER_ARGS
 {
 	if (!rootOnly()) return EPERM;
@@ -8811,6 +8878,7 @@ static int intelxefb_dpcd SYSCTL_HANDLER_ARGS
 	if (!gThumbFB->dpcd(gDpcdAddr, &b, 1, false)) v = b;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
+#endif
 
 static int intelxefb_link SYSCTL_HANDLER_ARGS
 {

@@ -113,12 +113,26 @@ class WirelessIntegration(unittest.TestCase):
                 self.assertIn(marker, upstream_text)
 
     def test_lock_parity_with_battery_sdk(self):
+        import importlib.util
+
+        self.assertFalse(BATTERY_LOCK_PATH.exists(), "battery/lock.json must be consolidated into dependencies.lock.json")
         lock = json.loads(LOCK_PATH.read_text())
-        bat = json.loads(BATTERY_LOCK_PATH.read_text())
+        spec = importlib.util.spec_from_file_location("battery_build_lock_check", INTEGRATIONS / "battery/build_battery.py")
+        bat_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bat_mod)
+        bat = bat_mod.LOCK
         self.assertEqual(lock["Lilu"]["revision"], bat["providers"]["Lilu"]["version"])
         self.assertEqual(lock["VirtualSMC"]["revision"], bat["version"])
         self.assertEqual(lock["VirtualSMC"]["commit"], bat["commit"])
         self.assertEqual(lock["VirtualSMC"]["archive_sha256"], bat["archive_sha256"])
+        self.assertEqual(
+            hashlib.sha256((INTEGRATIONS / "battery/smcbatterymanager-native.patch").read_bytes()).hexdigest(),
+            lock["SMCBatteryManager"]["patch_sha256"],
+        )
+        self.assertEqual(
+            hashlib.sha256((INTEGRATIONS / "sleep-lab/s0ix-mtl-flmh.patch").read_bytes()).hexdigest(),
+            lock["S0ix"]["patch_sha256"],
+        )
         self.assertEqual(len(lock["Lilu"]["commit"]), 40)
         self.assertEqual(len(lock["Lilu"]["archive_sha256"]), 64)
 

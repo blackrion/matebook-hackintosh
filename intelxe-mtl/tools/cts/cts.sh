@@ -21,7 +21,7 @@
 #   <group>/DONE, STOPPED    group finished / given up (STOPPED groups are partial; rm the file to retry them)
 #   run.log progress.tsv counters.tsv sessions.tsv   runner log; one line per deqp-vk process; GPU counters per
 #                            group/attempt; one line per runner start and end (the run's hours)
-# This is the layout tools/parity/cts_import.py reads (copy <results> to the build Mac, then tools/cts/README.md).
+# Layout expected by result aggregators (copy <results> to the build Mac, then see tools/cts/README.md).
 #
 # Per-case watchdog: the qpa grows at the start and end of every case. No growth for HANG_S s (SLOW_S s when the case
 # matches slow.re; limits.tsv sets both per group) = hang, unless deqp-vk is still using the CPU (>= 30% of one core
@@ -598,7 +598,7 @@ cmd_check() {
 		[ -d "$CTS/vulkan/amber" ] && ok "archive data $CTS/vulkan ($(ls "$CTS/vulkan" | tr '\n' ' '))" ||
 			no "no CTS archive data in $CTS/vulkan (external/vulkancts/data/vulkan of the CTS tree: amber/ ...)"
 	fi
-	[ -f "$LIB" ] && ok "loader $LIB -> $(readlink "$LIB" 2>/dev/null || echo file)" || no "no Vulkan loader at $LIB (install zink-gl, or set LIB)"
+	[ -f "$LIB" ] && ok "loader $LIB -> $(readlink "$LIB" 2>/dev/null || echo file)" || no "no Vulkan loader at $LIB (install Khronos loader or set LIB)"
 	icd=${VK_DRIVER_FILES:-/usr/local/share/vulkan/icd.d/intel_icd.x86_64.json}
 	if [ -f "$icd" ]; then
 		ilib=$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$icd" | head -1)
