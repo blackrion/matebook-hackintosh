@@ -113,6 +113,23 @@ private:
 	void publishVram();
 	// gt: register base of the GT (0 primary, MEDIA_GT_GSI_OFFSET media); applies to registers below 0x40000 only.
 	bool forcewake(bool on, uint32_t gt = 0);
+	// Stack-only RAII guard around forcewake(true/false, gt) for multi-exit paths (supports explicit release()).
+	struct ForcewakeGuard {
+		IntelXe *dev;
+		uint32_t gt;
+		bool held;
+		ForcewakeGuard(IntelXe *d, uint32_t g = 0) : dev(d), gt(g), held(d && d->forcewake(true, g)) {}
+		~ForcewakeGuard() { release(); }
+		ForcewakeGuard(const ForcewakeGuard &) = delete;
+		ForcewakeGuard &operator=(const ForcewakeGuard &) = delete;
+		explicit operator bool() const { return held; }
+		void release() {
+			if (held) {
+				held = false;
+				dev->forcewake(false, gt);
+			}
+		}
+	};
 	bool forcewakeGt(bool on);   // presentcost: the primary GT's GT domain alone (xe_device_l2_flush's XE_FW_GT), counted
 	void forcewakeRestore();   // resume: request again the forcewake domains still referenced
 	void ggttInvalidate(uint32_t gt);   // GGTT TLB over MMIO, forcewake held (rb8d: xeGgttInvalidate's fallback)

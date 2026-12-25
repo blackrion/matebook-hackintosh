@@ -139,9 +139,8 @@ enough, and NMXAccel's display pipe provides both on its own: at a boot where Wi
 the guard still cleared.
 
 Scripts (`scripts/`):
-- `intelxe-accel.sh`: arms WindowServer acceleration by hand, used by builds before boot1.
-- `intelxefb-load.sh` + `io.github.yusufklncc.intelxefb.plist`: the LaunchDaemon loader for builds before boot1; a no-op with boot1.
-- `install-boot1.sh` / `rollback-boot1.sh`: switch the installed kexts to boot1 and back. Paths inside them are those of the development machine.
+- `intelxe-accel.sh`: arms WindowServer acceleration by hand, used by older manual bring-up workflows.
+- `vrrlog.py`: decodes `sysctl -b debug.intelxefb_vrrlog`.
 
 Licence: `IntelXeFB.cpp` is derived from nullmoth's NMIntelFB/NVRMFB and is therefore PolyForm Noncommercial 1.0.0. `IntelXeLink.*`, `IntelXeEdid.*`, `IntelXeDisplayPlan.h`, `IntelXeFBPacing.h` and `tests/` are MIT. See `IntelXeFB/LICENSE`.
 
@@ -215,7 +214,7 @@ at boot gets its 180 Hz mode back when it wakes). A sink found outside D0 (DPCD 
 as Linux's modeset does. A monitor that was off when the driver started (no AUX answered, the fixed mode table) is
 found at its long pulse: the port's own AUX channel is asked again, and the first EDID replaces the fixed table (the link
 the firmware trained is retrained only if its status says so). `sudo sysctl -n debug.intelxefb_edidinfo` shows the state; test knobs (root only):
-`debug.intelxefb_edid_reprobe=1` (re-read now) and `debug.intelxefb_edid_test_drop_displayid=1` (re-reads lose the
+`debug.intelxefb_edid_reprobe=1` (re-read now) and, in `--debug` (`INTELXE_DEBUG=1`) builds only, `debug.intelxefb_edid_test_drop_displayid=1` (re-reads lose the
 DisplayID block, as the G5's standby EDID). Host test: `cd kernel/IntelXeFB/tests && c++ -std=c++17 -Wall -Wextra -I..
 -o edidhpd_test edidhpd_test.cpp ../IntelXeEdid.cpp && ./edidhpd_test`.
 
@@ -254,16 +253,6 @@ next-vblank period and the stamps; `debug.intelxefb_vrr_stats_reset=1` starts th
 Host test: `cd kernel/IntelXeFB/tests && c++ -std=c++17 -Wall -Wextra -Wconversion -Wsign-conversion -Werror -I.. -o
 vrrvbl_test vrrvbl_test.cpp && ./vrrvbl_test`.
 
-## HybridPM/ — CPU clocks for hybrid Intel CPUs (`io.github.yusufklncc.HybridPM`, HybridPM.kext)
-
-A Lilu plugin, separate from the GPU driver, for Alder Lake / Raptor Lake CPUs (12th to 14th generation Core with P- and
-E-cores). macOS's XCPM writes the P-cores' HWP request in 100 MHz units where they count 78.741 MHz, and pins busy cores
-to low clocks; HybridPM converts the request and lets the hardware pick each core's clock. On the test machine's
-i7-14700K one thread went from ~55 to 128 M iterations/s and Geekbench's GPU scores rose about a third (the driver's
-CPU work per command buffer runs faster). `efi.sh` and the app add it below Lilu at stage 4 when the CPU needs it.
-Details, controls and `hpmstat`: [HybridPM/README.md](HybridPM/README.md).
-Built by `kernel/HybridPM/build.py` (MacKernelSDK and Lilu's headers).
-
 ## Building
 
 ```sh
@@ -272,7 +261,6 @@ git clone https://github.com/acidanthera/MacKernelSDK external/MacKernelSDK   # 
 python3 kernel/IntelXe/build.py                        # -> build/IntelXe.kext, build/IntelXeFB.kext
 python3 kernel/IntelXe/build.py --debug                # -O0, INTELXE_DEBUG=1 (destructive bring-up steps, batch dumps)
 python3 kernel/IntelXe/build.py --only IntelXe --output /tmp/k
-python3 kernel/HybridPM/build.py --lilu /path/to/Lilu.kext   # -> build/HybridPM/HybridPM.kext, hpmstat
 ```
 
 Built on an Apple Silicon Mac with the Command Line Tools (x86_64 kext target).

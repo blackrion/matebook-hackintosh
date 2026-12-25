@@ -3095,12 +3095,10 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	say("GuC image %s\n", fw.name);
 	say("firmware %u.%u.%u, %u bytes: ucode %u, rsa %u, private data 0x%x\n", (css->sw_version >> 16) & 0xff,
 		(css->sw_version >> 8) & 0xff, css->sw_version & 0xff, fw.size, ucode, rsa, css->private_data_size);
-	if (!forcewake(true, gt)) return ETIMEDOUT;
+	ForcewakeGuard fwGuard(this, gt);
+	if (!fwGuard) return ETIMEDOUT;
 	uint32_t s = rd(gt + GUC_STATUS);
-	if (!(s & 1) && !gucReset(gt)) {
-		forcewake(false, gt);
-		return EIO;
-	}
+	if (!(s & 1) && !gucReset(gt)) return EIO;
 
 	programPatMocs(gt);
 
@@ -3108,10 +3106,7 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	const uint32_t wopcmSize = gXePlat->wopcmBytes, ctxRsvd = 36u << 10;
 	uint32_t base, size, rs = rd(gt + GUC_WOPCM_SIZE), ro = rd(gt + DMA_GUC_WOPCM_OFFSET);
 	const bool locked = (rs & 1) && (ro & 1);
-	if (!gXePlat->isDgfx && ((rs ^ ro) & 1)) {
-		forcewake(false, gt);
-		return EIO;
-	}
+	if (!gXePlat->isDgfx && ((rs ^ ro) & 1)) return EIO;
 	if (locked) {
 		base = ro & 0xffffc000;
 		size = rs & 0xfffff000;
@@ -3122,15 +3117,11 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 		const uint32_t hucAgent = gt ? 1u << 1 : 0;
 		base = xeGucBase(gt ? hucFor(gXePlat).size : 0);
 		size = (wopcmSize - ctxRsvd - base) & 0xfffff000;
-		if (!xpWopcmFits(false, wopcmSize, base, size, upload)) {
-			forcewake(false, gt);
-			return E2BIG;
-		}
+		if (!xpWopcmFits(false, wopcmSize, base, size, upload)) return E2BIG;
 		wr(gt + GUC_WOPCM_SIZE, size);
 		rs = rd(gt + GUC_WOPCM_SIZE);
 		if ((rs & 0xfffff001) != (size | 1)) {
 			say("WOPCM size 0x%x failed to lock: 0x%08x\n", size, rs);
-			forcewake(false, gt);
 			return EIO;
 		}
 		wr(gt + DMA_GUC_WOPCM_OFFSET, base | hucAgent);
@@ -3138,13 +3129,11 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 		say("WOPCM base 0x%x size 0x%x -> regs 0x%08x 0x%08x\n", base, size, rs, ro);
 		if ((ro & (0xffffc001 | hucAgent)) != (base | 1 | hucAgent)) {
 			say("WOPCM registers did not take\n");
-			forcewake(false, gt);
 			return EIO;
 		}
 	}
 	if (locked && !xpWopcmFits(locked, wopcmSize, base, size, upload)) {
 		say("WOPCM too small for GuC\n");
-		forcewake(false, gt);
 		return E2BIG;
 	}
 
@@ -3152,16 +3141,12 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	const size_t regsetOff = round_page(sizeof(guc_ads_blob)), privOff = regsetOff + 0x1000;
 	IOBufferMemoryDescriptor *&adsM = gt ? mAdsMem : adsMem, *&miscM = gt ? mMiscMem : miscMem;
 	const uint32_t aG = gt ? mAdsG : adsG;
-	if (round_page(fw.size) > adsG - fwG || privOff + round_page(checked.priv) > (gt ? mCtG : ctG) - aG) {
-		forcewake(false, gt);
-		return E2BIG;
-	}
+	if (round_page(fw.size) > adsG - fwG || privOff + round_page(checked.priv) > (gt ? mCtG : ctG) - aG) return E2BIG;
 	if (!fwMem) fwMem = alloc(fw.size, true);
 	if (!adsM) adsM = alloc(privOff + round_page(css->private_data_size), false, xeMediaUc(gt, gXePlat->mediaVerx100));
 	if (!miscM) miscM = alloc(gt ? mMiscSize : lrcLayout().miscBytes(), false, xeMediaUc(gt, gXePlat->mediaVerx100));
 	if (!fwMem || !adsM || !miscM) {
 		say("allocation failed\n");
-		forcewake(false, gt);
 		return ENOMEM;
 	}
 	memcpy(fwMem->getBytesNoCopy(), fw.data, fw.size);
@@ -3235,10 +3220,7 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	if (!err) err = ggttMap(adsM, aG, gt);
 	if (!err) err = ggttMap(miscM, gt ? mMiscG : miscG, gt);
 	if (!err && um && gUmDpa) err = ggttMapVram(gUmDpa, kUmBytes, umG, 0, true);   // XE_BO_FLAG_NEEDS_UC
-	if (err) {
-		forcewake(false, gt);
-		return err;
-	}
+	if (err) return err;
 	say("GGTT: firmware 0x%x (%llu KB), ADS 0x%x (%llu KB, private data at +0x%zx)\n", fwG,
 		(uint64_t)fwMem->getLength() >> 10, aG, (uint64_t)adsM->getLength() >> 10, privOff);
 
@@ -3254,10 +3236,7 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	// xe_uc_load_hw: only a DMA timeout prevents reusing the transfer engine for the GuC.
 	if (full && gt) {
 		const int herr = hucUpload();
-		if (herr == ETIMEDOUT) {
-			forcewake(false, gt);
-			return ETIMEDOUT;   // START_DMA may still belong to the HuC
-		}
+		if (herr == ETIMEDOUT) return ETIMEDOUT;   // START_DMA may still belong to the HuC
 	}
 	params[GUC_CTL_ADS] = (aG >> 12) << 1;
 	params[GUC_CTL_DEVID] = (uint32_t)pci->configRead16(kIOPCIConfigDeviceID) << 16 | pci->configRead8(kIOPCIConfigRevisionID);
@@ -3282,7 +3261,6 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	const uint32_t ctrl = rd(gt + DMA_CTRL);
 	if (ctrl == ~0u || (ctrl & 1u)) {
 		say("DMA busy (DMA_CTRL 0x%08x), refusing transfer\n", ctrl);
-		forcewake(false, gt);
 		return EBUSY;
 	}
 	wr(gt + DMA_ADDR_0_LOW, fwG);
@@ -3297,7 +3275,6 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	say("DMA %s (DMA_CTRL 0x%08x)\n", dmaOk ? "done" : "TIMEOUT", dma);
 	if (!dmaOk) {
 		gucStatus(gt);
-		forcewake(false, gt);
 		return ETIMEDOUT;
 	}
 
@@ -3317,7 +3294,6 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	}
 	say("%sGuC %s after %u ms\n", gt ? "media " : "", result == 1 ? "READY" : result == 2 ? "load FAILED" : "TIMEOUT", ms);
 	gucStatus(gt);
-	forcewake(false, gt);
 	return result == 1 ? 0 : EPROTO;
 }
 
@@ -3747,12 +3723,10 @@ int IntelXe::firstBatchSetupOnly() {
 	if (!mapBar0()) return ENXIO;
 	if (!miscMem) miscMem = alloc(lrcLayout().miscBytes(), false);
 	if (!miscMem) return ENOMEM;
-	if (!forcewake(true)) return ETIMEDOUT;
+	ForcewakeGuard fw(this);
+	if (!fw) return ETIMEDOUT;
 	int err = ggttMap(miscMem, miscG);
-	if (err) {
-		forcewake(false);
-		return err;
-	}
+	if (err) return err;
 
 	// Engines: RCS0, BCS0 (BCS8 is Linux's USM reserve) and the platform's unfused CCS instances,
 	// then hw_engine_setup_default_state +
@@ -3821,10 +3795,11 @@ int IntelXe::firstBatchSetupOnly() {
 		}
 	}
 	say("engines: RCS0 BCS0 CCS mask 0x%x\n", ccs);
-	forcewake(false);
+	fw.release();
 
 	if ((err = loadGuc(true))) return err;
-	if (!forcewake(true)) return ETIMEDOUT;
+	ForcewakeGuard fwPost(this);
+	if (!fwPost) return ETIMEDOUT;
 	if (!gXePlat->isDgfx) gHwconfigLen = 0;   // never return stale MTL KLVs after a failed reload
 	uint32_t hwcfg = 0, q[4] = {0x4100, 0, 0, 0};
 	if (!mmioSend(q, 4, &hwcfg)) say("hwconfig table: %u bytes\n", hwcfg);
@@ -3847,14 +3822,9 @@ int IntelXe::firstBatchSetupOnly() {
 	}
 	if (!gXePlat->isDgfx && !gHwconfigLen) {
 		say("MTL: GuC HWCONFIG unavailable (size %u)\n", hwcfg);
-		forcewake(false);
 		return EIO;
 	}
-	if ((err = ctSetup())) {
-		forcewake(false);
-		return err;
-	}
-	forcewake(false);
+	if ((err = ctSetup())) return err;
 	return 0;
 }
 
@@ -3863,7 +3833,8 @@ int IntelXe::firstBatch() {
 	if (!lrcMem) return ENOMEM;
 	int err = firstBatchSetupOnly();
 	if (err) return err;
-	if (!forcewake(true)) return ETIMEDOUT;
+	ForcewakeGuard fw(this);
+	if (!fw) return ETIMEDOUT;
 	const uint32_t bcs = 0x22000;
 
 	// The LRC: ring (16 KB), PPHWSP (4 KB), context image (4 KB) as empty_lrc_data + xe_lrc_init build it.
@@ -3887,10 +3858,7 @@ int IntelXe::firstBatch() {
 	auto *target = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(miscMem->getBytesNoCopy()) + targetOff);
 	*target = 0x11111111;
 	flushRange(const_cast<uint32_t *>(target), 4);
-	if ((err = ggttMap(lrcMem, lrcG))) {
-		forcewake(false);
-		return err;
-	}
+	if ((err = ggttMap(lrcMem, lrcG))) return err;
 	const uint32_t lrca = lrcG + ringSize, desc = lrca | 1u | 3u << 3;   // LRC_VALID, LEGACY_64B_CONTEXT
 	say("LRC 0x%x (ring 0x%x, tail %u), descriptor 0x%08x, target 0x%x\n", lrca, lrcG, n * 4, desc, miscG + targetOff);
 
@@ -3915,7 +3883,7 @@ int IntelXe::firstBatch() {
 	flushRange(regs, 64);
 	say("context image: tail %u head %u ctl 0x%x\n", regs[CTX_RING_TAIL], regs[CTX_RING_HEAD], regs[CTX_RING_CTL]);
 	gucStatus();
-	forcewake(false);
+	fw.release();
 	if (v != 0xb580c0de) return EIO;
 	ringTail = n * 4;
 	return 0;
@@ -4028,7 +3996,8 @@ int IntelXe::ppgttTest() {
 	if (!sysPage) sysPage = alloc(0x1000, true);
 	if (!lrc1Mem) lrc1Mem = alloc(ringSize + lrcSize, false);
 	if (!sysPage || !lrc1Mem) return ENOMEM;
-	if (!forcewake(true)) return ETIMEDOUT;
+	ForcewakeGuard fw(this);
+	if (!fw) return ETIMEDOUT;
 
 	auto *vram = reinterpret_cast<volatile uint64_t *>(bar2->getVirtualAddress());
 	const uint64_t ptDpa = 32ull << 20, vramPage = 40ull << 20;
@@ -4079,10 +4048,7 @@ int IntelXe::ppgttTest() {
 	regs[CTX_RING_TAIL] = n * 4;
 	flushRange(l, lrc1Mem->getLength());
 	int err = ggttMap(lrc1Mem, lrc1G);
-	if (err) {
-		forcewake(false);
-		return err;
-	}
+	if (err) return err;
 	auto *target = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(miscMem->getBytesNoCopy()) + targetOff);
 	*target = 0;
 	flushRange(const_cast<uint32_t *>(target), 4);
@@ -4106,7 +4072,6 @@ int IntelXe::ppgttTest() {
 		ok ? "PPGTT WORKS" : "FAILED");
 	ctDrain();
 	say("BCS0: head 0x%x tail 0x%x acthd 0x%x ccid 0x%x\n", rd(bcs + 0x34), rd(bcs + 0x30), rd(bcs + 0x74), rd(bcs + 0x180));
-	forcewake(false);
 	return ok ? 0 : EIO;
 }
 
@@ -4147,7 +4112,8 @@ int IntelXe::mediaGucLoad() {
 	if (!gXePlat->isDgfx && xeGopOverlaps(mAdsG, mEaG + 0x3000)) return EBUSY;
 	if (!mMiscMem) mMiscMem = alloc(mMiscSize, false, xeMediaUc(M, gXePlat->mediaVerx100));
 	if (!mMiscMem) return ENOMEM;
-	if (!forcewake(true, M)) return ETIMEDOUT;
+	ForcewakeGuard fw(this, M);
+	if (!fw) return ETIMEDOUT;
 	uint32_t g = rd(M + GMD_ID), fuse = rd(M + GT_VEBOX_VDBOX_DISABLE);   // Xe_HP+: enable bits, VDBOX 7:0, VEBOX 19:16
 	mVdbox = fuse & 0xff & xePlatformEngines(gXePlat, XE_HW_ENGINE_VCS0, 8);     // read_media_fuses: of the engine mask
 	mVebox = (fuse >> 16) & 0xf & xePlatformEngines(gXePlat, XE_HW_ENGINE_VECS0, 4);
@@ -4155,13 +4121,11 @@ int IntelXe::mediaGucLoad() {
 		(g >> 14) & 0xff, g & 0x3f, mVdbox, mVebox, rd(M + GUC_STATUS), rd(M + 0xa210));
 	if (!mVdbox || __builtin_popcount(mVdbox) + __builtin_popcount(mVebox) > 4) {
 		say("unexpected media engine set\n");
-		forcewake(false, M);
 		return ENODEV;
 	}
 	int err = ggttMap(mMiscMem, mMiscG, M);
 	if (err || !mediaEngineWake(true)) {
 		mediaEngineWake(false);
-		forcewake(false, M);
 		return err ? err : ETIMEDOUT;
 	}
 	static const uint32_t vcsBase[8] = {0x1c0000, 0x1c4000, 0x1d0000, 0x1d4000, 0x1e0000, 0x1e4000, 0x1f0000, 0x1f4000};
@@ -4207,34 +4171,36 @@ int IntelXe::mediaGucLoad() {
 		wr(M + 0x8718, rd(M + 0x8718) | 1u << 23);   // XELPMP_SQCNT1 ENFORCE_RAR (Wa_22016670082)
 	}
 	mediaEngineWake(false);
-	forcewake(false, M);
+	fw.release();
 
 	if ((err = loadGuc(true, M))) return err;
-	if (!forcewake(true, M)) return ETIMEDOUT;
-	err = ctSetup(M);
-	if (!err) {
-		mediaPcStart();   // xe_uc_load_hw: xe_guc_pc_start, xe_guc_rc_enable, then xe_huc_auth(XE_HUC_AUTH_VIA_GUC)
-		// xe_gt_idle_enable_pg for the media GT: MEDIA_POWERGATE_ENABLE, and VDN_HCP/VDN_MFXVDENC_POWERGATE_ENABLE for each
-		// VCS except VCS0 and VCS2 (Wa_14020316580, media 13.01)
-		{
-			uint32_t pg = 1u << 1;
-			if (media1301) {   // Leave VDN ungated on 13.00.
-				for (uint32_t i = 0; i < 8; i++)
-					if ((mVdbox >> i & 1) && i != 0 && i != 2) pg |= 1u << (3 + 2 * i) | 1u << (4 + 2 * i);
+	{
+		ForcewakeGuard fwPost(this, M);
+		if (!fwPost) return ETIMEDOUT;
+		err = ctSetup(M);
+		if (!err) {
+			mediaPcStart();   // xe_uc_load_hw: xe_guc_pc_start, xe_guc_rc_enable, then xe_huc_auth(XE_HUC_AUTH_VIA_GUC)
+			// xe_gt_idle_enable_pg for the media GT: MEDIA_POWERGATE_ENABLE, and VDN_HCP/VDN_MFXVDENC_POWERGATE_ENABLE for each
+			// VCS except VCS0 and VCS2 (Wa_14020316580, media 13.01)
+			{
+				uint32_t pg = 1u << 1;
+				if (media1301) {   // Leave VDN ungated on 13.00.
+					for (uint32_t i = 0; i < 8; i++)
+						if ((mVdbox >> i & 1) && i != 0 && i != 2) pg |= 1u << (3 + 2 * i) | 1u << (4 + 2 * i);
+				}
+				wr(M + 0xa210, pg);
+				say("media POWERGATE_ENABLE 0x%08x\n", rd(M + 0xa210));
 			}
-			wr(M + 0xa210, pg);
-			say("media POWERGATE_ENABLE 0x%08x\n", rd(M + 0xa210));
+			if (mSlpcOn && gGucRc >= 0) {   // xe_guc_rc_enable on the media GuC too: it power-gates the media GT when idle
+				uint32_t rc[2] = {0x3004, (uint32_t)gGucRc};   // GUC_ACTION_HOST2GUC_SETUP_PC_GUCRC
+				ctSend(rc, 2, M);
+			}
+			engActEnable(M);   // xe_uc_load_hw: engine activity statistics after pc_start and rc_enable, before the HuC
+			hucAuth();
+			IOSleep(10);
+			ctDrain(M);
 		}
-		if (mSlpcOn && gGucRc >= 0) {   // xe_guc_rc_enable on the media GuC too: it power-gates the media GT when idle
-			uint32_t rc[2] = {0x3004, (uint32_t)gGucRc};   // GUC_ACTION_HOST2GUC_SETUP_PC_GUCRC
-			ctSend(rc, 2, M);
-		}
-		engActEnable(M);   // xe_uc_load_hw: engine activity statistics after pc_start and rc_enable, before the HuC
-		hucAuth();
-		IOSleep(10);
-		ctDrain(M);
 	}
-	forcewake(false, M);
 	if (!err) {
 		if (irqOn) mediaIrqEnable();
 		__atomic_store_n(&mQuiesceFailed, false, __ATOMIC_RELEASE);
@@ -4431,7 +4397,8 @@ int IntelXe::mediaFirstBatch() {
 	}
 	if (!mLrcMem) mLrcMem = alloc(2 * stride, false, xeMediaUc(M, gXePlat->mediaVerx100));
 	if (!mLrcMem) return ENOMEM;
-	if (!forcewake(true, M)) return ETIMEDOUT;
+	ForcewakeGuard fw(this, M);
+	if (!fw) return ETIMEDOUT;
 	auto *l = static_cast<uint8_t *>(mLrcMem->getBytesNoCopy());
 	bzero(l, mLrcMem->getLength());
 	auto *target = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(mMiscMem->getBytesNoCopy()) + mTargetOff);
@@ -4459,10 +4426,7 @@ int IntelXe::mediaFirstBatch() {
 	flushRange(l, mLrcMem->getLength());
 	flushRange(const_cast<uint32_t *>(target), 8);
 	int err = ggttMap(mLrcMem, mLrcG, M);
-	if (err) {
-		forcewake(false, M);
-		return err;
-	}
+	if (err) return err;
 	for (uint32_t k = 0; k < n; k++) {
 		const uint32_t lrca = mLrcG + k * stride + ringSize, desc = lrca | 1u | 3u << 3;   // LRC_VALID, LEGACY_64B_CONTEXT
 		say("VCS%u: LRC 0x%x descriptor 0x%08x, target 0x%x\n", phys[k], lrca, desc, mMiscG + mTargetOff + 4 * k);
@@ -4491,7 +4455,6 @@ int IntelXe::mediaFirstBatch() {
 	}
 	mediaEngineWake(false);
 	gucStatus(M);
-	forcewake(false, M);
 	return err;
 }
 
