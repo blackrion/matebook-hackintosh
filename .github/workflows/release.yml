@@ -24,12 +24,6 @@ on:
 permissions:
   contents: write
 
-env:
-  MACKERNELSDK_SHA: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
-  VULKAN_HEADERS_TAG: v1.4.372
-  LILU_VERSION: "1.7.2"
-  VIRTUALSMC_VERSION: "1.3.8"
-
 jobs:
   build-kexts:
     name: Build Release Kexts
@@ -39,61 +33,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Select latest Xcode 26 SDK if available
-        run: |
-          set -euo pipefail
-          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$XCODE26" ]; then
-            sudo xcode-select -s "$XCODE26/Contents/Developer"
-          fi
-          xcodebuild -version
-
-      - name: Cache kernel SDKs
-        id: rel-sdks-cache
-        uses: actions/cache@v6
+      - name: Setup Xcode 26, kernel SDKs & Intel Xe firmware
+        uses: ./.github/actions/setup-sdks
         with:
-          path: |
-            intelxe-mtl/external/MacKernelSDK
-            .devtools/ci-sdks/lilu
-            .devtools/ci-sdks/vsmc
-          key: kext-sdks-mksdk-${{ env.MACKERNELSDK_SHA }}-lilu-${{ env.LILU_VERSION }}-vsmc-${{ env.VIRTUALSMC_VERSION }}
+          kernel-sdks: "true"
+          firmware: "true"
 
-      - name: Fetch kernel SDKs if missing
-        if: steps.rel-sdks-cache.outputs.cache-hit != 'true'
+      - name: Build all 5 release kexts
         run: |
           set -euo pipefail
-          mkdir -p intelxe-mtl/external .devtools/ci-sdks
-
-          rm -rf intelxe-mtl/external/MacKernelSDK
-          mkdir -p intelxe-mtl/external/MacKernelSDK
-          git -C intelxe-mtl/external/MacKernelSDK init -q
-          git -C intelxe-mtl/external/MacKernelSDK remote add origin https://github.com/acidanthera/MacKernelSDK.git
-          git -C intelxe-mtl/external/MacKernelSDK fetch --depth 1 origin "${MACKERNELSDK_SHA}"
-          git -C intelxe-mtl/external/MacKernelSDK checkout -q FETCH_HEAD
-
-          rm -rf .devtools/ci-sdks/lilu
-          mkdir -p .devtools/ci-sdks/lilu
-          curl -fsSL -o /tmp/lilu-debug.zip \
-            "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
-          unzip -q /tmp/lilu-debug.zip -d .devtools/ci-sdks/lilu
-          rm -f /tmp/lilu-debug.zip
-
-          rm -rf .devtools/ci-sdks/vsmc
-          git clone --depth 1 --branch "${VIRTUALSMC_VERSION}" \
-            https://github.com/acidanthera/VirtualSMC.git \
-            .devtools/ci-sdks/vsmc
-
-      - name: Cache Intel Xe firmware blobs
-        uses: actions/cache@v6
-        with:
-          path: |
-            intelxe-mtl/firmware/*.bin
-          key: intelxe-fw-${{ hashFiles('intelxe-mtl/firmware/fetch.sh', 'intelxe-mtl/firmware/probe-guc.sha256') }}
-
-      - name: Fetch pinned firmware & build all 5 kexts
-        run: |
-          set -euo pipefail
-          sh intelxe-mtl/firmware/fetch.sh
           KSDK="$PWD/intelxe-mtl/external/MacKernelSDK"
           mkdir -p /tmp/rel-kexts/xe /tmp/rel-kexts/nmx /tmp/matebook14-native-rel-flmh /tmp/rel-stage-kexts
 
@@ -132,47 +80,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Select latest Xcode 26 SDK
-        run: |
-          set -euo pipefail
-          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$XCODE26" ]; then
-            sudo xcode-select -s "$XCODE26/Contents/Developer"
-          fi
-          xcodebuild -version
+      - name: Setup Xcode 26 & Vulkan-Headers
+        uses: ./.github/actions/setup-sdks
+        with:
+          vulkan-headers: "true"
 
-      - name: Cache Vulkan-Headers & upstream runtime archives
-        id: rel-vk-cache
+      - name: Cache upstream runtime archives
         uses: actions/cache@v6
         with:
           path: |
-            intelxe-mtl/external/Vulkan-Headers
             intelxe-mtl/external/nullmoth-nvidia-2.1.0.tar.gz
             intelxe-mtl/external/intel-gpu-macos-driver-0.1.8-tahoe.zip
-          key: release-userspace-deps-vk-${{ env.VULKAN_HEADERS_TAG }}-ixe018-v1
-          restore-keys: |
-            release-userspace-deps-vk-${{ env.VULKAN_HEADERS_TAG }}-
+          key: release-userspace-archives-nm210-ixe018-v1
 
-      - name: Fetch Vulkan-Headers if missing
-        run: |
-          set -euo pipefail
-          if [ ! -f intelxe-mtl/external/Vulkan-Headers/include/vulkan/vulkan_core.h ]; then
-            rm -rf intelxe-mtl/external/Vulkan-Headers
-            mkdir -p intelxe-mtl/external
-            git clone --depth 1 --branch "${VULKAN_HEADERS_TAG}" \
-              https://github.com/KhronosGroup/Vulkan-Headers.git \
-              intelxe-mtl/external/Vulkan-Headers
-          fi
-
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Restore or build libnvmtl_translate.dylib
+        uses: ./.github/actions/setup-translator
         with:
-          targets: x86_64-apple-darwin
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: intelxe-mtl/nullmoth/translator/wrapper
+          output: /tmp/rel-userspace/xlate/libnvmtl_translate.dylib
+          use-cache: "true"
+          token: ${{ github.token }}
 
       - name: Build release NVMTLDriver.bundle, nvmtl_interpose, Mesa ANV ICD, Vulkan provider & vtdec
         run: |
@@ -188,16 +114,8 @@ jobs:
                    "$STAGE/GPUBundles/nvmtl" \
                    "$STAGE/vulkan" "$STAGE/bin"
 
-          (
-            cd "$NM/translator"
-            RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$NM/translator=/src" \
-            MACOSX_DEPLOYMENT_TARGET=15.0 \
-            cargo build --release --target x86_64-apple-darwin --manifest-path wrapper/Cargo.toml
-          )
           XL="$STAGE/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib"
-          cp "$NM/translator/wrapper/target/x86_64-apple-darwin/release/libnvmtl_translate.dylib" "$XL"
-          strip -S "$XL"
-          install_name_tool -id @rpath/libnvmtl_translate.dylib "$XL"
+          cp /tmp/rel-userspace/xlate/libnvmtl_translate.dylib "$XL"
           codesign -f -s - "$XL"
 
           xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O1 -DNVMTL_RELEASE=1 \
