@@ -103,19 +103,32 @@ inline bool scanoutGeometryOk(unsigned w, unsigned h, unsigned pitch, uint64_t s
     if (pitch == qPitch) return true;
     return hdrReady && pitch >= (uint64_t)w * 8ull && (pitch & 127u) == 0u && pitch <= (1u << 18);
 }
-// Tahoe IOAccelDisplayPipeTransaction2 dirty-bit taxonomy:
-//   0x0001..0x000f: SetPlaneIOSurface(plane) (bit 0 = plane 0)
+// Tahoe IOAccelDisplayPipeTransaction2 dirty-bit taxonomy (verified against macOS 26.7.3 25G342 KDK
+// IOAcceleratorFamily2::set_transaction_args / set_plane_gamma_table and AppleIntelICLGraphics::DecodeTransaction):
+//   0x0001..0x0002: SetPlaneIOSurface / plane geometry (bit 0 = plane 0, bit 1 = plane 1)
+//   0x0004..0x0008: set_plane_gamma_table(plane) (bit 2 = plane 0 gamma/linearization, bit 3 = plane 1 gamma)
+//   0x0010: pipe scaler (left outside kDirtyKnownMask so unexpected scaler requests surface in unknownDirtyBits)
 //   0x0020: pipe pre-gamma, 0x0040: pipe CTM, 0x0080: pipe post-gamma
 //   0x0100: SetTimestamp
-//   0x0200: pipe degamma/linearization, 0x0400: pipe post-CSC gamma
+//   0x0200: pipe degamma/linearization VID, 0x0400: pipe post-CSC gamma VID
 //   0x10000: CommitBlankingExtensions (VRR)
 // Therefore other_dirty=0x101 observed in live telemetry is routine plane-0 surface (0x1) | timestamp (0x100).
-static constexpr uint64_t kDirtyPlane0      = 0x00001ull;
-static constexpr uint64_t kDirtyPlanesMask  = 0x0000full;
-static constexpr uint64_t kDirtyColorMask   = 0x006e0ull;
-static constexpr uint64_t kDirtyTimestamp   = 0x00100ull;
-static constexpr uint64_t kDirtyVrr         = 0x10000ull;
-static constexpr uint64_t kDirtyKnownMask   = kDirtyPlanesMask | kDirtyColorMask | kDirtyTimestamp | kDirtyVrr;
+static constexpr uint64_t kDirtyPlane0         = 0x00001ull;
+static constexpr uint64_t kDirtyPlane1         = 0x00002ull;
+static constexpr uint64_t kDirtyPlanesMask     = kDirtyPlane0 | kDirtyPlane1;
+static constexpr uint64_t kDirtyPlane0Gamma    = 0x00004ull;
+static constexpr uint64_t kDirtyPlane1Gamma    = 0x00008ull;
+static constexpr uint64_t kDirtyPlaneGammaMask = kDirtyPlane0Gamma | kDirtyPlane1Gamma;
+static constexpr uint64_t kDirtyPipePreGamma   = 0x00020ull;
+static constexpr uint64_t kDirtyPipeCtm        = 0x00040ull;
+static constexpr uint64_t kDirtyPipePostGamma  = 0x00080ull;
+static constexpr uint64_t kDirtyTimestamp      = 0x00100ull;
+static constexpr uint64_t kDirtyPipePreCscVid  = 0x00200ull;
+static constexpr uint64_t kDirtyPipePostCscVid = 0x00400ull;
+static constexpr uint64_t kDirtyColorMask      = kDirtyPlaneGammaMask | kDirtyPipePreGamma | kDirtyPipeCtm |
+                                                 kDirtyPipePostGamma | kDirtyPipePreCscVid | kDirtyPipePostCscVid;
+static constexpr uint64_t kDirtyVrr            = 0x10000ull;
+static constexpr uint64_t kDirtyKnownMask      = kDirtyPlanesMask | kDirtyColorMask | kDirtyTimestamp | kDirtyVrr;
 inline uint64_t unknownDirtyBits(uint64_t dirty) { return dirty & ~kDirtyKnownMask; }
 
 // CoreDisplay::IOPPixelFormatMaskForIOSurfacePixelFormat (Tahoe 25G342) maps RGB formats to

@@ -169,6 +169,7 @@ static bool gNmxXeSurface;
 #include "nmx_v3_admission.hpp"
 #include "../../../../kernel/IntelXeFB/IntelXeCtm.hpp"
 #include "../../../../kernel/IntelXeFB/IntelXeHdr.hpp"
+#include "nmx_color.hpp"
 static bool gNmxPacked10;
 static bool gNmxUMA; // Same singleton as NVAccel::gAccel and the scan-out slots.
 static PackedTrace::Ring gPacked;
@@ -2090,9 +2091,11 @@ static int    gNmxGamma = 1;                 // debug.nmxaccel_gamma: 0 = ignore
 static int    gNmxGammaRestore = 0;          // set when the sysctl goes 0: the next transaction restores each head
 static SInt64 gCntGammaLoads, gCntGammaFail, gCntColorUnhandled;
 static SInt64 gPreGamma, gDegamma, gCtm, gPostCsc, gPlaneGamma;
+static SInt64 gPlaneGammaLoaded, gPlaneGammaIdentity, gPlaneGammaFailed;
 static SInt64 gCtmAccepted, gCtmInvalid, gCtmFailed, gCtmWithOffset;
 static SInt64 gDegammaAccepted, gDegammaFailed;
-static const OSSymbol *gSymPipeDegamma = nullptr;
+static unsigned gGammaLogs = 0;
+static const OSSymbol *volatile gSymPipeDegamma = nullptr;
 struct NmxCtmSlot {
     xectm::Request v1;
     xectm::ExtendedRequest v2;
@@ -2116,51 +2119,109 @@ static uint32_t nmxU32Prop(IOService *fb, const char *key)
     return v;
 }
 static bool nmxHdrReady(IOService *fb) { return nmxBoolProp(fb, "IntelXeFBHdrReady"); }
-static bool nmxApplyDegamma(IOAccelDisplayPipeTransaction2 *txn, IOService *fb)
+static const OSSymbol *nmxPipeDegammaSym()
 {
-    if (!fb || nmxU32Prop(fb, "IntelXeFBPipeDegammaSize") < 2u) return false;
-    if (!gSymPipeDegamma) gSymPipeDegamma = OSSymbol::withCStringNoCopy("IntelXeFBPipeDegamma");
-    if (!gSymPipeDegamma) { OSAddAtomic64(1, &gDegammaFailed); return false; }
-    const IOAccelDisplayPipeGammaTable2 *t = txn->getPipePreGammaTable();
-    if (!t) {
-        // Explicit disable: count 0 reads only the 16-byte header (never allocates 4 KB on stack).
-        struct { uint32_t version, flags, count, reserved; } off = { 1u, 0u, 0u, 0u };
-        const bool ok = fb->callPlatformFunction(gSymPipeDegamma, false, &off, nullptr, nullptr, nullptr) == kIOReturnSuccess;
-        OSAddAtomic64(1, ok ? &gDegammaAccepted : &gDegammaFailed);
-        return ok;
+    const OSSymbol *sym = __atomic_load_n(&gSymPipeDegamma, __ATOMIC_ACQUIRE);
+    if (!sym) {
+        const OSSymbol *fresh = OSSymbol::withCStringNoCopy("IntelXeFBPipeDegamma");
+        if (fresh && !OSCompareAndSwapPtr(nullptr, (void *)fresh, (void *volatile *)&gSymPipeDegamma))
+            fresh->release();
+        sym = __atomic_load_n(&gSymPipeDegamma, __ATOMIC_ACQUIRE);
     }
+    return sym;
+}
+static NmxColor::DegammaAction nmxClassifyGammaTable(const IOAccelDisplayPipeGammaTable2 *t, bool ext,
+                                                     xehdr::DegammaRequest **outReq, unsigned *outCount)
+{
+    *outReq = nullptr;
+    *outCount = 0u;
+    if (!t) return NmxColor::DegammaAction::Disable;
     const unsigned n = t->getTableCount();
-    if (n < 2u || n > xehdr::kDegammaMaxRequestEntries) {
-        OSAddAtomic64(1, &gDegammaFailed);
-        return false;
-    }
+    *outCount = n;
+    if (n == 0u) return NmxColor::DegammaAction::Disable;
+    if (n < 2u || n > xehdr::kDegammaMaxRequestEntries) return NmxColor::DegammaAction::Invalid;
     xehdr::DegammaRequest *req = (xehdr::DegammaRequest *)IOMalloc(sizeof *req);
-    if (!req) { OSAddAtomic64(1, &gDegammaFailed); return false; }
-    const bool ext = nmxHdrReady(fb);
-    const uint32_t maxSample = ext ? xehdr::kDegammaMax : xehdr::kDegammaOne;
-    req->version = 1u;
-    req->flags = ext ? xehdr::kDegammaFlagExtended : 0u;
-    req->count = n;
-    req->reserved = 0u;
-    bool valid = true;
-    for (unsigned i = 0; i < n; ++i) {
-        uint32_t bits[3] = { 0, 0, 0 };
-        t->getTableEntry(i, (float *)&bits[0], (float *)&bits[1], (float *)&bits[2]);
-        uint32_t ur = 0, ug = 0, ub = 0;
-        if (!xehdr::f32ToU3_24(bits[0], maxSample, ur) ||
-            !xehdr::f32ToU3_24(bits[1], maxSample, ug) ||
-            !xehdr::f32ToU3_24(bits[2], maxSample, ub) ||
-            ur != ug || ug != ub) {
-            valid = false;
-            break;
-        }
-        req->entries[i] = bits[0];
+    if (!req) return NmxColor::DegammaAction::Invalid;
+    const NmxColor::DegammaAction act = NmxColor::classifyAndPackDegamma(
+        true, n, ext,
+        [t](uint32_t i, uint32_t &rBits, uint32_t &gBits, uint32_t &bBits) {
+            t->getTableEntry(i, (float *)&rBits, (float *)&gBits, (float *)&bBits);
+        },
+        req);
+    if (act == NmxColor::DegammaAction::LoadLut) {
+        *outReq = req;
+    } else {
+        IOFree(req, sizeof *req);
     }
-    bool ok = false;
-    if (valid)
-        ok = fb->callPlatformFunction(gSymPipeDegamma, false, req, nullptr, nullptr, nullptr) == kIOReturnSuccess;
-    IOFree(req, sizeof *req);
-    OSAddAtomic64(1, ok ? &gDegammaAccepted : &gDegammaFailed);
+    return act;
+}
+// Apply plane-0 linearization (dirty 0x04) and/or pipe pre-gamma (dirty 0x20) via Display 14's
+// PRE_CSC_GAMC ("IntelXeFBPipeDegamma"). Matches macOS 26.7.3 KDK IOAcceleratorFamily2 +
+// AppleIntelICLLPGraphicsFramebuffer::PerformPlaneGammaTransaction semantics:
+//   - CoreDisplay sends NVK5_CAP_LINEARIZATION (type 0x8, planeMask=1) through set_plane_gamma_table(0)
+//     (dirty bit 0x04), NOT set_pipe_pregamma_table (dirty bit 0x20).
+//   - Exact identity ramps and null/0-entry tables cleanly bypass/disable PRE_CSC_GAMMA_ENABLE.
+//   - Non-identity single-channel curves are loaded into IntelXeFB's 131-entry U3.24 PRE_CSC_GAMC.
+//   - Invalid/divergent-RGB/unsupported non-identity curves fail closed (color_unhandled++).
+static bool nmxApplyDegammaFromPlan(IOAccelDisplayPipeTransaction2 *txn, IOService *fb,
+                                    const NmxColor::ColorDirtyPlan &plan, unsigned long long dirty)
+{
+    const bool hwReady = gNmxUMA && fb && nmxU32Prop(fb, "IntelXeFBPipeDegammaSize") >= 2u;
+    const bool ext = hwReady && nmxHdrReady(fb);
+    xehdr::DegammaRequest *reqPlane = nullptr, *reqPipe = nullptr;
+    unsigned nPlane = 0u, nPipe = 0u;
+    NmxColor::DegammaAction aPlane = NmxColor::DegammaAction::Disable;
+    NmxColor::DegammaAction aPipe  = NmxColor::DegammaAction::Disable;
+    if (plan.plane0Gamma)
+        aPlane = nmxClassifyGammaTable(txn->getPlaneGammaTable(0), ext, &reqPlane, &nPlane);
+    if (plan.pipePreGamma)
+        aPipe = nmxClassifyGammaTable(txn->getPipePreGammaTable(), ext, &reqPipe, &nPipe);
+
+    bool usePlane = false;
+    const NmxColor::DegammaAction action =
+        NmxColor::resolveDualDegamma(plan.plane0Gamma, aPlane, plan.pipePreGamma, aPipe, usePlane);
+    bool shouldCallFb = false;
+    bool ok = NmxColor::applyDegammaPolicy(gNmxUMA, hwReady, action, shouldCallFb);
+    if (ok && shouldCallFb) {
+        const OSSymbol *sym = nmxPipeDegammaSym();
+        if (!sym) {
+            ok = false;
+        } else if (action == NmxColor::DegammaAction::LoadLut) {
+            xehdr::DegammaRequest *chosen = usePlane ? reqPlane : reqPipe;
+            ok = chosen && fb->callPlatformFunction(sym, false, chosen, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+        } else {
+            // Explicit disable / identity bypass: count 0 reads only the 16-byte header (off stack).
+            struct { uint32_t version, flags, count, reserved; } off = { 1u, 0u, 0u, 0u };
+            ok = fb->callPlatformFunction(sym, false, &off, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+        }
+    }
+    if (ok && gGammaLogs < 20) {
+        gGammaLogs++;
+        const xehdr::DegammaRequest *chosen = usePlane ? reqPlane : reqPipe;
+        const unsigned nLog = usePlane ? nPlane : nPipe;
+        const char *actName = action == NmxColor::DegammaAction::LoadLut ? "load-lut"
+                            : action == NmxColor::DegammaAction::BypassIdentity ? "bypass-identity"
+                            : "disable";
+        if (chosen && chosen->count >= 2u) {
+            ALOG("iop: degamma: dirty 0x%llx (%s, %u entries) -> %s (hw=%u ext=%u [0]=0x%08x [mid]=0x%08x [end]=0x%08x)",
+                 dirty, usePlane ? "plane0" : "pipe-pre", nLog, actName, (unsigned)shouldCallFb, (unsigned)ext,
+                 chosen->entries[0], chosen->entries[chosen->count / 2u], chosen->entries[chosen->count - 1u]);
+        } else {
+            ALOG("iop: degamma: dirty 0x%llx (%s, %u entries) -> %s (hw=%u)",
+                 dirty, usePlane ? "plane0" : "pipe-pre", nLog, actName, (unsigned)shouldCallFb);
+        }
+    }
+    if (reqPlane) IOFree(reqPlane, sizeof *reqPlane);
+    if (reqPipe)  IOFree(reqPipe, sizeof *reqPipe);
+
+    if (shouldCallFb) OSAddAtomic64(1, ok ? &gDegammaAccepted : &gDegammaFailed);
+    else if (!ok)     OSAddAtomic64(1, &gDegammaFailed);
+
+    if (plan.plane0Gamma) {
+        if (!ok) OSAddAtomic64(1, &gPlaneGammaFailed);
+        else if (action == NmxColor::DegammaAction::LoadLut && usePlane) OSAddAtomic64(1, &gPlaneGammaLoaded);
+        else OSAddAtomic64(1, &gPlaneGammaIdentity);
+    }
     return ok;
 }
 static bool nmxPacked10Ready(IOService *fb) { return gNmxPacked10 && nmxBoolProp(fb, "IntelXeFBPacked10"); }
@@ -2225,7 +2286,6 @@ static void nmxObserveFormat(unsigned fmt, bool transaction, bool query, unsigne
     if (reason) __atomic_store_n(&gLastRejection, ((uint64_t)reason << 32) | fmt, __ATOMIC_RELAXED);
 }
 static void nmxRejectFormat(unsigned fmt) { __atomic_store_n(&gRejectedFormat, fmt, __ATOMIC_RELAXED); }
-static unsigned gGammaLogs = 0;
 static const OSSymbol *gSymPipeGamma = nullptr;
 enum { kNmxGammaSize = 1024 };
 struct NMXPipeGamma { unsigned int version, count, lut[kNmxGammaSize]; };   // IntelXeFB.cpp, same layout
@@ -2260,14 +2320,17 @@ static void nmxGammaSend(IOService *fb, NMXPipeGamma *g)
 static void nmxApplyPipeColor(IOAccelDisplayPipeTransaction2 *txn, IOService *fb, NmxCtmSlot &ctm)
 {
     const unsigned long long dirty = txn->getTransactionDirtyBits();
-    // Tahoe IOAccelDisplayPipeTransaction2::set_transaction_args tests bit 6 for the matrix.
-    const bool planeGamma = txn->getPlaneGammaTable(0) != nullptr;
-    if (dirty & 0x20) OSAddAtomic64(1, &gPreGamma);
-    if (dirty & 0x40) OSAddAtomic64(1, &gCtm);
-    if (dirty & 0x200) OSAddAtomic64(1, &gDegamma);
-    if (dirty & 0x400) OSAddAtomic64(1, &gPostCsc);
-    if (planeGamma) OSAddAtomic64(1, &gPlaneGamma);
-    // Keep other_dirty backward compatible (all bits outside the 0x6e0 color mask).
+    // Tahoe IOAcceleratorFamily2::set_transaction_args copies pipe->fCurrentState->plane[p].gammaTable
+    // into every subsequent transaction when dirty bit (0x4 << p) is clear; gate strictly on dirty bits
+    // matching AppleIntelICLGraphics::DecodeTransaction (0x04=plane0 gamma, 0x08=plane1 gamma, 0x20=pre,
+    // 0x40=CTM, 0x80=post, 0x200=pre-CSC VID, 0x400=post-CSC VID).
+    const NmxColor::ColorDirtyPlan plan = NmxColor::decodeDirtyBits(dirty);
+    if (plan.pipePreGamma) OSAddAtomic64(1, &gPreGamma);
+    if (plan.pipeCtm) OSAddAtomic64(1, &gCtm);
+    if (plan.pipePreCscVid) OSAddAtomic64(1, &gDegamma);
+    if (plan.pipePostCscVid) OSAddAtomic64(1, &gPostCsc);
+    if (plan.anyPlaneGamma()) OSAddAtomic64(1, &gPlaneGamma);
+    // Keep other_dirty backward compatible (all bits outside kDirtyColorMask).
     // IOAccelerator 25G342 SetPlaneIOSurface sets 1 << plane (0x1 for plane 0), SetTimestamp sets 0x100,
     // and CommitBlankingExtensions sets 0x10000; hence live telemetry other_dirty=0x101 is routine plane0|timestamp.
     __atomic_store_n(&gOtherDirty, dirty & ~NmxV3::kDirtyColorMask, __ATOMIC_RELAXED);
@@ -2278,13 +2341,20 @@ static void nmxApplyPipeColor(IOAccelDisplayPipeTransaction2 *txn, IOService *fb
         __atomic_fetch_or(&gUnknownDirtyMask, unk, __ATOMIC_RELAXED);
         OSAddAtomic64(1, &gUnknownDirtyCount);
     }
-    const bool missedPreGamma = (dirty & 0x20) && !nmxApplyDegamma(txn, fb);
-    const bool missedCtm = (dirty & 0x40) && !nmxPrepareCtm(txn, fb, ctm);
+    const bool missedPlane1Gamma = plan.plane1Gamma;
+    if (missedPlane1Gamma) OSAddAtomic64(1, &gPlaneGammaFailed);
+    const bool missedDegamma = plan.anyDegamma() && !nmxApplyDegammaFromPlan(txn, fb, plan, dirty);
+    const bool missedCtm = plan.pipeCtm && !nmxPrepareCtm(txn, fb, ctm);
     // dirty 0x200 (PreCSCLinearizationVID) carries vendor-private configurationID blobs (e.g. AppleIntelICLLP's
     // 0x80868A5000020001 0x4010-byte layout) which NMXAGDC does not advertise; keep 0x200 and 0x400 fail-closed.
-    if ((dirty & 0x600) || missedPreGamma || planeGamma || missedCtm) {
+    if (plan.hasUnhandledVid() || missedDegamma || missedPlane1Gamma || missedCtm) {
         OSAddAtomic64(1, &gCntColorUnhandled);
-        if (gGammaLogs < 20) { gGammaLogs++; ALOG("iop: gamma: transaction carries colour state we do not apply (dirty 0x%llx, plane gamma %p)", dirty, txn->getPlaneGammaTable(0)); }
+        if (gGammaLogs < 20) {
+            gGammaLogs++;
+            ALOG("iop: gamma: transaction carries colour state we do not apply (dirty 0x%llx, plane0 %p, plane1 %p)",
+                 dirty, plan.plane0Gamma ? txn->getPlaneGammaTable(0) : nullptr,
+                 plan.plane1Gamma ? txn->getPlaneGammaTable(1) : nullptr);
+        }
     }
     if (!gNmxGamma) {
         if (gNmxGammaRestore) {
@@ -2347,15 +2417,19 @@ SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_gamma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 SYSCTL_QUAD(_debug, OID_AUTO, nmxaccel_gamma_loads, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntGammaLoads, "pipe gamma tables loaded into the LUT");
 SYSCTL_QUAD(_debug, OID_AUTO, nmxaccel_gamma_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntGammaFail, "pipe gamma tables not loaded (refused, bad size, no memory)");
 static int nmxColorStats SYSCTL_HANDLER_ARGS {
-    char buf[960];
+    char buf[1024];
     const uint64_t rejection = __atomic_load_n(&gLastRejection, __ATOMIC_RELAXED);
-    snprintf(buf, sizeof buf, "degamma=%lld ctm=%lld pre_gamma=%lld post_csc_gamma=%lld plane_gamma=%lld other_dirty=0x%llx received=0x%08x rejected=0x%08x ctm_accepted=%lld ctm_invalid=%lld ctm_fail=%lld"
+    snprintf(buf, sizeof buf, "degamma=%lld ctm=%lld pre_gamma=%lld post_csc_gamma=%lld plane_gamma=%lld plane_gamma_ok=%lld plane_gamma_id=%lld plane_gamma_fail=%lld other_dirty=0x%llx received=0x%08x rejected=0x%08x ctm_accepted=%lld ctm_invalid=%lld ctm_fail=%lld"
              " tx_bgra=%lld tx_l10r=%lld tx_w30r=%lld tx_r10k=%lld tx_rgha=%lld tx_other=%lld"
              " op0_l10r=%lld op0_w30r=%lld op0_other10=%lld last_non_bgra=0x%08x last_rej_fmt=0x%08x last_rej_reason=%u"
              " ctm_offset=%lld degamma_ok=%lld degamma_fail=%lld dirty_p0=%lld dirty_ts=%lld dirty_vrr=%lld unk_dirty_mask=0x%llx unk_dirty_cnt=%lld",
              (long long)__atomic_load_n(&gDegamma, __ATOMIC_RELAXED), (long long)__atomic_load_n(&gCtm, __ATOMIC_RELAXED),
              (long long)__atomic_load_n(&gPreGamma, __ATOMIC_RELAXED), (long long)__atomic_load_n(&gPostCsc, __ATOMIC_RELAXED),
-             (long long)__atomic_load_n(&gPlaneGamma, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&gOtherDirty, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&gPlaneGamma, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&gPlaneGammaLoaded, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&gPlaneGammaIdentity, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&gPlaneGammaFailed, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&gOtherDirty, __ATOMIC_RELAXED),
              __atomic_load_n(&gReceivedFormat, __ATOMIC_RELAXED), __atomic_load_n(&gRejectedFormat, __ATOMIC_RELAXED),
              (long long)__atomic_load_n(&gCtmAccepted, __ATOMIC_RELAXED), (long long)__atomic_load_n(&gCtmInvalid, __ATOMIC_RELAXED),
              (long long)__atomic_load_n(&gCtmFailed, __ATOMIC_RELAXED),

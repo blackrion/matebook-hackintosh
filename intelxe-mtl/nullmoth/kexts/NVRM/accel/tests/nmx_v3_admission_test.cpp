@@ -116,10 +116,13 @@ int main() {
     assert(!scanoutGeometryOk(2880, 1920, 23040, 23040ull * 1920 - 1, 2880, 1920, 11520, true)); // short buffer
     assert(!scanoutGeometryOk(2880, 1920, 23000, 23000ull * 1920, 2880, 1920, 11520, true)); // pitch < w*8 / unaligned
 
-    // Dirty-bit taxonomy (other_dirty=0x101 = plane0 | timestamp -> 0 unknown bits)
+    // Dirty-bit taxonomy (other_dirty=0x101 = plane0 | timestamp -> 0 unknown bits;
+    // 0x004/0x008 are plane 0/1 gamma in kDirtyColorMask per KDK IOAcceleratorFamily2)
     assert(unknownDirtyBits(0x101ull) == 0ull);
     assert(unknownDirtyBits(0x10101ull) == 0ull);
-    assert(unknownDirtyBits(0x6e0ull) == 0ull);
+    assert(unknownDirtyBits(0x6ecull) == 0ull);
+    assert((0x105ull & ~kDirtyColorMask) == 0x101ull);
+    assert((0x109ull & ~kDirtyColorMask) == 0x101ull);
     assert(unknownDirtyBits(0x901ull) == 0x800ull);
 
     // FP16 RGhA (cpp == 8) opt-in admission & bounds validation; w30r strictly excluded from direct scanout
