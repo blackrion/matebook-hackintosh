@@ -14,6 +14,7 @@
 // to 4-byte length-prefixed NAL units (AV1: low-overhead OBUs without temporal delimiters) in a CMSampleBuffer whose format
 // description carries the hvcC / avcC / av1C made from the encoder's parameter sets.
 #include "vtencplugin.h"
+#include "../av1c_util.h"
 #include "../vt_vk_common.h"
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -544,6 +545,32 @@ static enum AVColorSpace map_matrix(CFStringRef m) {
 	return AVCOL_SPC_UNSPECIFIED;
 }
 
+// Query Vulkan Video encode rate-control capabilities for this codec & bit depth.
+// Returns VkVideoEncodeRateControlModeFlagsKHR bitmask, or 0 if the query is unavailable/fails.
+static VkVideoEncodeRateControlModeFlagsKHR vk_encode_rc_modes(FourCharCode codec, int ten_bit) {
+	if (g_vk.err || !g_vk.gipa || !g_vk.inst || !g_vk.phys) return 0;
+	PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR gvc =
+		(PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)g_vk.gipa(g_vk.inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+	if (!gvc) return 0;
+	const VkVideoComponentBitDepthFlagsKHR bd = ten_bit ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+	VkVideoEncodeH264ProfileInfoKHR p264 = { VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR, NULL, STD_VIDEO_H264_PROFILE_IDC_HIGH };
+	VkVideoEncodeH265ProfileInfoKHR p265 = { VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR, NULL,
+		ten_bit ? STD_VIDEO_H265_PROFILE_IDC_MAIN_10 : STD_VIDEO_H265_PROFILE_IDC_MAIN };
+	VkVideoEncodeAV1ProfileInfoKHR pav1 = { VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, NULL, STD_VIDEO_AV1_PROFILE_MAIN };
+	VkVideoProfileInfoKHR prof = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+		codec == 'av01' ? (void *)&pav1 : codec == 'avc1' ? (void *)&p264 : (void *)&p265,
+		codec == 'av01' ? VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR :
+		codec == 'avc1' ? VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR : VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR,
+		VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, bd, bd };
+	VkVideoEncodeH264CapabilitiesKHR c264 = { VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR };
+	VkVideoEncodeH265CapabilitiesKHR c265 = { VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR };
+	VkVideoEncodeAV1CapabilitiesKHR cav1 = { VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR };
+	VkVideoEncodeCapabilitiesKHR ec = { VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
+		codec == 'av01' ? (void *)&cav1 : codec == 'avc1' ? (void *)&c264 : (void *)&c265 };
+	VkVideoCapabilitiesKHR vc = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &ec };
+	return gvc(g_vk.phys, &prof, &vc) == VK_SUCCESS ? ec.rateControlModes : 0;
+}
+
 static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 	s->cv_format = cv_format;
 	s->ten_bit = is10(cv_format);
@@ -623,6 +650,25 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 			const char *pe = getenv("INTELXEVENC_PEAK");
 			const double f = pe && *pe ? atof(pe) : s->codec == 'avc1' ? 2.0 : 0.0;
 			if (!c->rc_max_rate && f > 1.0) c->rc_max_rate = (int64_t)(f * c->bit_rate);
+		}
+	}
+	// Honor device rate-control capabilities: e.g. Meteor Lake Xe_LPM+ AV1 encode exposes only DISABLED (CQP) without
+	// CBR/VBR (B580 exposes CBR|VBR|DISABLED and stays on the requested mode unchanged).
+	if (strcmp(rc, "cqp") != 0) {
+		const VkVideoEncodeRateControlModeFlagsKHR modes = vk_encode_rc_modes(s->codec, s->ten_bit);
+		if (modes) {
+			if (!strcmp(rc, "cbr") && !(modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)) {
+				if (modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR) {
+					os_log(lg(), "intelxevenc: %{public}s device rcModes=0x%x lacks CBR - using VBR", codec_name(s->codec), modes);
+					rc = "vbr";
+				} else {
+					os_log(lg(), "intelxevenc: %{public}s device rcModes=0x%x lacks CBR/VBR - using CQP", codec_name(s->codec), modes);
+					rc = "cqp"; c->bit_rate = 0; c->rc_max_rate = 0;
+				}
+			} else if (!strcmp(rc, "vbr") && !(modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR)) {
+				os_log(lg(), "intelxevenc: %{public}s device rcModes=0x%x lacks VBR - using CQP", codec_name(s->codec), modes);
+				rc = "cqp"; c->bit_rate = 0; c->rc_max_rate = 0;
+			}
 		}
 	}
 	av_opt_set(c->priv_data, "rc_mode", rc, 0);
@@ -951,13 +997,6 @@ static int nal_type(FourCharCode codec, const uint8_t *p) { return codec == 'hvc
 static int is_param_set(FourCharCode codec, int t) { return codec == 'hvc1' ? (t >= 32 && t <= 34) : (t == 7 || t == 8); }
 static int is_aud(FourCharCode codec, int t) { return codec == 'hvc1' ? t == 35 : t == 9; }
 
-// AV1: walk the OBUs of a temporal unit (low overhead format, every OBU carries its size)
-static size_t leb128(const uint8_t *p, const uint8_t *end, uint64_t *v) {
-	*v = 0;
-	for (size_t i = 0; i < 8 && p + i < end; i++) { *v |= (uint64_t)(p[i] & 0x7f) << (7 * i); if (!(p[i] & 0x80)) return i + 1; }
-	return 0;
-}
-
 static OSStatus make_format_description(Enc *s, const uint8_t *pkt, size_t pktn) {
 	const uint8_t *hdr = s->av->extradata; size_t hn = s->av->extradata_size;
 	if (!hdr || !hn) { hdr = pkt; hn = pktn; }   // in-band only: take them from the first key frame
@@ -969,31 +1008,9 @@ static OSStatus make_format_description(Enc *s, const uint8_t *pkt, size_t pktn)
 	if (isfull(s->cv_format)) CFDictionarySetValue(ext, kCMFormatDescriptionExtension_FullRangeVideo, kCFBooleanTrue);
 	if (s->codec == 'av01') {
 		// av1C: marker/version, seq_profile/level, tier/bitdepth/chroma, then the sequence header OBU
-		const uint8_t *p = hdr, *end = hdr + hn, *seq = NULL; size_t seqn = 0;
-		while (p < end) {
-			int type = (p[0] >> 3) & 0xf, hasext = (p[0] >> 2) & 1, hassize = (p[0] >> 1) & 1;
-			size_t h = 1 + hasext; uint64_t sz = 0; size_t l = 0;
-			if (hassize) { l = leb128(p + h, end, &sz); if (!l) break; } else sz = end - p - h;
-			if (type == 1) { seq = p; seqn = h + l + sz; break; }
-			p += h + l + sz;
-		}
-		if (!seq) { CFRelease(ext); return kVTVideoEncoderMalfunctionErr; }
-		uint8_t c[4 + 512]; size_t cn = 4;
-		const uint8_t *sh = seq + 1 + ((seq[0] >> 2) & 1); uint64_t shsz; sh += leb128(sh, seq + seqn, &shsz);
-		int profile = sh[0] >> 5, level = 0, tier = 0;
-		// seq_profile(3) still_picture(1) reduced_still_picture_header(1); operating point 0: idc(12) level(5) tier(1)
-		if (!((sh[0] >> 3) & 1)) {
-			// timing_info_present_flag is the next bit; ffmpeg's Vulkan AV1 encoder writes none, so the operating points follow
-			uint32_t bits = (uint32_t)sh[0] << 24 | (uint32_t)sh[1] << 16 | (uint32_t)sh[2] << 8 | sh[3];
-			// bit 26 = timing_info_present, 25 = initial_display_delay_present, 24..20 = operating_points_cnt_minus_1,
-			// 19..8 = operating_point_idc[0], 7..3 = seq_level_idx[0], 2 = seq_tier[0] (when level > 7)
-			level = (bits >> 3) & 0x1f; tier = level > 7 ? (bits >> 2) & 1 : 0;
-		} else level = (sh[0] & 7) << 2 | sh[1] >> 6;
-		c[0] = 0x81; c[1] = (uint8_t)(profile << 5 | level);
-		c[2] = (uint8_t)(tier << 7 | (s->ten_bit ? 1 : 0) << 6 | 0 << 5 | 0 << 4 | 1 << 3 | 1 << 2 | 0);
-		c[3] = 0;
-		if (seqn > 512) seqn = 512;
-		memcpy(c + 4, seq, seqn); cn += seqn;
+		uint8_t c[4 + 512];
+		const size_t cn = vt_av1_build_av1c(hdr, hn, s->ten_bit, c, sizeof c);
+		if (!cn) { CFRelease(ext); return kVTVideoEncoderMalfunctionErr; }
 		CFDataRef d = CFDataCreate(NULL, c, cn);
 		const void *ak[] = { CFSTR("av1C") }, *av[] = { d };
 		CFDictionaryRef atoms = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -1056,7 +1073,7 @@ static void emit_packet(Enc *s, AVPacket *pkt) {
 		while (p < end) {
 			int type = (p[0] >> 3) & 0xf, hasext = (p[0] >> 2) & 1, hassize = (p[0] >> 1) & 1;
 			size_t h = 1 + hasext, l = 0; uint64_t sz;
-			if (hassize) { l = leb128(p + h, end, &sz); if (!l) break; } else sz = end - p - h;
+			if (hassize) { l = vt_av1_leb128(p + h, end, &sz); if (!l) break; } else sz = end - p - h;
 			size_t total = h + l + sz;
 			if (p + total > end) break;
 			if (type != 2) { memcpy(buf + bn, p, total); bn += total; }

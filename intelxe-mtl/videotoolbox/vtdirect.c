@@ -74,6 +74,8 @@ struct Vtd {
 	uintptr_t pool_gen;                            // pools made (VP9 makes a larger one when the frame size grows)
 	AVFrame *slot_frame[MAX_SLOTS];                 // the picture in each DPB slot that holds a reference
 	AVFrame *slot_out[MAX_SLOTS];                   // AV1 film grain: the output picture (grain applied) of that slot
+	uint32_t slot_w[MAX_SLOTS], slot_h[MAX_SLOTS];  // AV1: each DPB slot's coded dimensions (detects reference scaling)
+	uint32_t av1_w, av1_h;                          // AV1: session's locked frame size (<= cw x ch; changes fall back)
 	uint32_t host_type; int host_coherent; VkDeviceSize atom;
 	char why[160];
 	VtdStats st;
@@ -176,7 +178,13 @@ static int ring_reserve(Vtd *v, Ring *r, VkDeviceSize size) {
 	return 0;
 }
 
-static void drop_slot_frames(Vtd *v) { for (int i = 0; i < MAX_SLOTS; i++) { av_frame_free(&v->slot_frame[i]); av_frame_free(&v->slot_out[i]); } }
+static void drop_slot_frames(Vtd *v) {
+	for (int i = 0; i < MAX_SLOTS; i++) {
+		av_frame_free(&v->slot_frame[i]);
+		av_frame_free(&v->slot_out[i]);
+		v->slot_w[i] = v->slot_h[i] = 0;
+	}
+}
 
 void vtd_close(Vtd *v) {
 	if (!v) return;
@@ -417,8 +425,9 @@ Vtd *vtd_open_av1(const VtdDevice *dev, const uint8_t *av1c, size_t n, char *why
 	// own size is known); frames of another size go to libavcodec
 	v->cw = (uint32_t)q->std.max_frame_width_minus_1 + 1; v->ch = (uint32_t)q->std.max_frame_height_minus_1 + 1;
 	v->ten = q->bit_depth == 10;
-	// the profile, as libavcodec's vulkan_setup_profile makes it: Main, film grain support (libavcodec applies the grain
-	// on the GPU unless asked to export it), the stream's bit depth
+	// the profile, as libavcodec's vulkan_setup_profile makes it: Main, film grain support when the device supports it
+	// (Xe2/B580 supports filmGrainSupport = VK_TRUE; Xe_LPM+/Meteor Lake reports VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR
+	// for VK_TRUE and succeeds with VK_FALSE), the stream's bit depth.
 	const VkVideoComponentBitDepthFlagBitsKHR depth = v->ten ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
 	v->av1prof = (VkVideoDecodeAV1ProfileInfoKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, NULL, STD_VIDEO_AV1_PROFILE_MAIN, VK_TRUE };
 	v->usage = (VkVideoDecodeUsageInfoKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_USAGE_INFO_KHR, &v->av1prof, VK_VIDEO_DECODE_USAGE_DEFAULT_KHR };
@@ -426,6 +435,17 @@ Vtd *vtd_open_av1(const VtdDevice *dev, const uint8_t *av1c, size_t n, char *why
 		VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, depth };
 	v->av1caps = (VkVideoDecodeAV1CapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
 	v->dcaps.pNext = &v->av1caps;
+	{
+		PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR gvc =
+			(PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)dev->gipa(dev->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+		if (gvc) {
+			VkVideoDecodeAV1CapabilitiesKHR pc = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
+			VkVideoDecodeCapabilitiesKHR pdc = { VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &pc };
+			VkVideoCapabilitiesKHR pvc = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &pdc };
+			if (gvc(dev->pd, &v->profile, &pvc) != VK_SUCCESS)
+				v->av1prof.filmGrainSupport = VK_FALSE;
+		}
+	}
 	return open_session(v, whyp, whyn);
 }
 
@@ -718,7 +738,7 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
 	const VkDeviceSize align = v->caps.minBitstreamBufferSizeAlignment ? v->caps.minBitstreamBufferSizeAlignment : 1;
 	const VkDeviceSize range = (F->size + align - 1) / align * align;
 	AVFrame *f = av_frame_alloc(), *d = NULL;
-	const int grain = F->apply_grain;
+	const int grain = F->apply_grain && v->av1prof.filmGrainSupport;
 	if (ring_reserve(v, rg, range ? range : align) || !f || av_hwframe_get_buffer(v->frames, f, 0) < 0 ||
 	    (grain && (dpb_pool(v) || !(d = av_frame_alloc()) || av_hwframe_get_buffer(v->dpb_frames, d, 0) < 0))) {
 		av_frame_free(&f); av_frame_free(&d);
@@ -771,8 +791,10 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
 	for (int i = 0; i < F->nrefs; i++) bslots[i] = slots[i];
 	bslots[F->nrefs] = slots[F->nrefs]; bslots[F->nrefs].slotIndex = -1;   // the current picture, bound inactive
 	Av1dSeq seq = F->seq; av1d_seq_fix(&seq);
+	StdVideoDecodeAV1PictureInfo std_pi = F->std;
+	if (!grain) { std_pi.flags.apply_grain = 0; std_pi.pFilmGrain = NULL; }
 	VkVideoDecodeAV1InlineSessionParametersInfoKHR inl = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO_KHR, NULL, &seq.std };
-	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &F->std, { 0 }, 0, F->ntiles, offs, F->tile_size };
+	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &std_pi, { 0 }, 0, F->ntiles, offs, F->tile_size };
 	for (int i = 0; i < 7; i++) pi.referenceNameSlotIndices[i] = F->name_dpb[i];
 	VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &pi, 0, rg->buf, 0, range, dst, &slots[F->nrefs], (uint32_t)F->nrefs, slots };
 	VkVideoBeginCodingInfoKHR begin = { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, NULL, 0, v->session, VK_NULL_HANDLE, (uint32_t)F->nrefs + 1, bslots };
@@ -843,6 +865,7 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
 	av_frame_free(&v->slot_frame[F->dpb]); av_frame_free(&v->slot_out[F->dpb]);
 	if (grain) { v->slot_frame[F->dpb] = d; v->slot_out[F->dpb] = av_frame_clone(f); }
 	else v->slot_frame[F->dpb] = av_frame_clone(f);
+	v->slot_w[F->dpb] = (uint32_t)F->width; v->slot_h[F->dpb] = (uint32_t)F->height;
 	*outp = f;
 	return 0;
 }
@@ -855,19 +878,36 @@ static int vtd_decode_av1(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) 
 	if (r == AV1D_UNSUPPORTED) { why(v, av1d_why(&v->av)); return VTD_FALLBACK; }
 	if (r == AV1D_ERROR) { why(v, av1d_why(&v->av)); v->st.errors++; return VTD_ERROR; }
 	if (r == AV1D_NO_PICTURE) return VTD_NO_PICTURE;
-	// what the session cannot take goes to libavcodec before anything is submitted
+	// what the session cannot take goes to libavcodec before anything is submitted: frames larger than the session's
+	// pool, or true reference scaling where a frame's dimensions differ from its active references (padded sequence
+	// max_frame_width/height, e.g. 640x384 for 640x360 or 1920x1088 for 1920x1080, stays on the direct path)
+	int tu_w = (int)v->av1_w, tu_h = (int)v->av1_h;
 	for (int k = 0; k < S->nframes; k++) {
 		const Av1dFrame *F = &S->f[k];
 		if (F->show_existing) continue;
-		if ((uint32_t)F->width != v->cw || (uint32_t)F->height != v->ch) {
-			snprintf(v->why, sizeof v->why, "frame size %dx%d, the session's is %ux%u (reference scaling)", F->width, F->height, v->cw, v->ch);
+		if ((uint32_t)F->width > v->cw || (uint32_t)F->height > v->ch) {
+			snprintf(v->why, sizeof v->why, "frame size %dx%d larger than session %ux%u", F->width, F->height, v->cw, v->ch);
 			return VTD_FALLBACK;
+		}
+		if (!tu_w) { tu_w = F->width; tu_h = F->height; }
+		else if (F->width != tu_w || F->height != tu_h) {
+			snprintf(v->why, sizeof v->why, "frame size %dx%d differs from stream %dx%d (reference scaling)", F->width, F->height, tu_w, tu_h);
+			return VTD_FALLBACK;
+		}
+		for (int i = 0; i < F->nrefs; i++) {
+			const int dpb = F->refs[i].dpb;
+			if (v->slot_frame[dpb] && (v->slot_w[dpb] != (uint32_t)F->width || v->slot_h[dpb] != (uint32_t)F->height)) {
+				snprintf(v->why, sizeof v->why, "frame size %dx%d differs from reference %ux%u (reference scaling)",
+				         F->width, F->height, v->slot_w[dpb], v->slot_h[dpb]);
+				return VTD_FALLBACK;
+			}
 		}
 		if (F->seq.bit_depth != (v->ten ? 10 : 8)) {
 			snprintf(v->why, sizeof v->why, "bit depth %d, the session's is %d", F->seq.bit_depth, v->ten ? 10 : 8);
 			return VTD_FALLBACK;
 		}
 	}
+	if (tu_w && !v->av1_w) { v->av1_w = (uint32_t)tu_w; v->av1_h = (uint32_t)tu_h; }
 	AVFrame *shown = NULL, *last = NULL;
 	int failed = 0;
 	for (int k = 0; k < S->nframes; k++) {
@@ -887,7 +927,7 @@ static int vtd_decode_av1(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) 
 	}
 	// the slots no reference frame holds any more
 	const unsigned busy = av1d_dpb_busy(&v->av);
-	for (int i = 0; i < AV1D_SLOTS; i++) if (!(busy & (1u << i))) { av_frame_free(&v->slot_frame[i]); av_frame_free(&v->slot_out[i]); }
+	for (int i = 0; i < AV1D_SLOTS; i++) if (!(busy & (1u << i))) { av_frame_free(&v->slot_frame[i]); av_frame_free(&v->slot_out[i]); v->slot_w[i] = v->slot_h[i] = 0; }
 	if (S->shown >= 0) {
 		av_frame_free(&last);
 		if (!shown) { if (!failed) why(v, "the shown frame was not decoded"); v->st.errors++; return VTD_ERROR; }

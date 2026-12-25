@@ -828,6 +828,22 @@ static int direct_wanted(FourCharCode codec) {
 // a sample libavcodec can start decoding at (after a hand-over without the samples before it)
 static int key_sample(const Dec *s, const uint8_t *d, size_t n) { return s->codec == 'vp09' ? vp9d_is_key_sample(d, n) : av1d_is_key_sample(d, n); }
 
+// Whether the physical device supports AV1 Vulkan Video decode with filmGrainSupport = VK_TRUE
+// (Xe2/B580 supports it; Xe_LPM+/Meteor Lake returns VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR).
+static int av1_device_supports_film_grain(int ten) {
+	PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR caps =
+		(PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)G.gipa(G.inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+	if (!caps) return 1;
+	const VkVideoComponentBitDepthFlagsKHR depth = ten ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+	VkVideoDecodeAV1ProfileInfoKHR pav1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, NULL, STD_VIDEO_AV1_PROFILE_MAIN, VK_TRUE };
+	VkVideoProfileInfoKHR prof = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &pav1, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+		VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, depth };
+	VkVideoDecodeAV1CapabilitiesKHR cav1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
+	VkVideoDecodeCapabilitiesKHR dc = { VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &cav1 };
+	VkVideoCapabilitiesKHR vc = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &dc };
+	return caps(G.pd, &prof, &vc) == VK_SUCCESS;
+}
+
 // libavcodec for the session's stream (s->cid, s->cfg): at StartSession, or when the direct path hands the stream over
 static int open_avcodec(Dec *s) {
 	const AVCodec *codec = avcodec_find_decoder(s->cid);
@@ -837,6 +853,10 @@ static int open_avcodec(Dec *s) {
 	s->av->get_format = get_format;
 	s->av->get_buffer2 = get_buffer2;
 	s->av->opaque = s;
+	// On devices without hardware AV1 film grain synthesis (e.g. Meteor Lake Xe_LPM+), libavcodec's vulkan_decode.c
+	// only sets filmGrainSupport = VK_FALSE when AV_CODEC_EXPORT_DATA_FILM_GRAIN is requested.
+	if (s->codec == 'av01' && !av1_device_supports_film_grain(s->ten))
+		s->av->export_side_data |= AV_CODEC_EXPORT_DATA_FILM_GRAIN;
 	if (!s->last_alloc) s->last_alloc = av_frame_alloc();
 	if (!s->first_alloc) s->first_alloc = av_frame_alloc();
 	if (!(s->av->extradata = av_mallocz(s->cfgn + AV_INPUT_BUFFER_PADDING_SIZE))) return AVERROR(ENOMEM);
