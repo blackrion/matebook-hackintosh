@@ -24,6 +24,7 @@ sys.path[:0] = [str(TOOLS), str(TOOLS / "perf-suite")]
 # Keep the runpy entry points used by offline probe and workspace tests.
 from hacktion_lib.checks import cmd_check
 from hacktion_lib.commands import cmd_build, cmd_gate
+from hacktion_lib.counters import cmd_counters
 from hacktion_lib.dev_runner import (
     add_bootstrap_subparser,
     add_pull_ci_subparser,
@@ -59,6 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_st = sub.add_parser("status", help="Read-only whole-system live status & UUID drift dashboard")
     s_st.add_argument("--json", action="store_true", help="Emit JSON snapshot")
     s_st.set_defaults(func=cmd_status)
+
+    s_ct = sub.add_parser("counters", help="Compact 6-line real runtime kernel/hardware counter snapshot (<0.3s)")
+    s_ct.add_argument("--json", action="store_true", help="Emit compact JSON snapshot")
+    s_ct.add_argument("--save", help="Save JSON snapshot to path for later --diff")
+    s_ct.add_argument("--diff", help="Diff cumulative counters against a saved JSON snapshot")
+    s_ct.set_defaults(func=cmd_counters)
 
     s_gt = sub.add_parser("gate", help="Run 120 Hz 6-Layer Smoothness & 6-Pillar Native Mac Parity Gate")
     gate_mode = s_gt.add_mutually_exclusive_group()

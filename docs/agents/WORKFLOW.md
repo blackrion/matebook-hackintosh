@@ -8,7 +8,11 @@
 - **用户态零重启热注入（0 sudo / 0 `kmutil` / 0 重启）**：
   - 纯 `NVMTLDriver` 插件迭代优先走 `plugin-only` 构建 + `./hacktion run --plugin`（经 `nvmtl_interpose.dylib` 进程级热注入验证），跳过 `/Library` 部署与重启；
   - 若根因或架构升级涉及 `nullmoth/translator/`（Rust）、`mesa/` 补丁或常驻编译/缓存服务，照常按需修改并走对应构建与云端验证，**不被 `plugin-only` 限制思考与改动范围**。
-- **在线轻量体检**：日常状态与快速门禁统一使用 `./hacktion status`（`<0.3s`）与 `./hacktion gate --fast`（`~3s`）。
+- **在线轻量体检**：日常状态、真计数器红黑榜与快速门禁统一使用 `./hacktion counters`（`<0.2s` 6 行紧凑快照，支持 `--save`/`--diff`/`--json`）、`./hacktion status`（`<0.3s`）与 `./hacktion gate --fast`（`~3s`）。
+- **低 Token 四源检索工具链（已接入 T3 Code 懒加载 MCP + `~/.local/bin` CLI）**：
+  - `codebase-memory`（`codebase-memory-mcp`）：Tree-sitter SQLite 符号与调用图索引（1,489 文件 / 38k+ 节点），定位大文件精准函数行号与调用链；
+  - `ghidra-headless`（`ghidra-headless-mcp` / `ghidra-cli`，指向 `~/Applications/ghidra_12.2_PUBLIC`）+ `ipsw`：定向查本机 `KDK_26.7.3_25G342.kdk` Mach-O 符号、伪 C 反编译与 xref；
+  - `qmd`（`@tobilu/qmd`）：本地 Markdown 混合检索（已建 `native-docs`、`agent-docs`、`mtl-docs` 集合，可扩展本地 Notion 导出）。
 - **禁止本地空转**：日常编码循环中严禁反复执行 50s+ 全仓全量回归或无差别重建 AuxKC。
 
 ## 2. `fastbuild` 共享缓存与构建输出隔离

@@ -44,7 +44,8 @@ matebook-hackintosh/
 - `hacktion build` 默认输出到 `.devtools/build`，并行构建请用 `--output` 或 `FASTBUILD_AUTO_OUT=1` 隔离；`fastbuild` 共享 `.devtools/cas` 并在 `.devtools/.locks` 维护并发锁。
 
 ```bash
-# 1. 一屏查看整机运行态身份、UUID 漂移、120 Hz FrameTrace/零拷贝/SLPC、色彩与传感器快照
+# 1. 一屏查看整机运行态身份、UUID 漂移、6 大真实底层计数器、色彩与传感器快照
+./hacktion counters               # <0.2s 6 行真实运行期底层计数器红黑榜（支持 --json / --save / --diff）
 ./hacktion status
 ./hacktion drift                  # 只读检查遗留服务、显示与 kext 版本漂移
 ./hacktion edid                   # 核验 eDP 10-bit/色彩链路与 ICC 匹配（支持 --generate-icc）

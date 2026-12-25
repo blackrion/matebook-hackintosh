@@ -28,10 +28,10 @@
 
 ## 3. 四源真值对齐前置闭环（动手前必查，禁止盲猜与止疼药）
 
-1. **macOS 系统契约 → 先查本机 KDK**：本机已装逐位匹配的 [`/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk`](file:///Library/Developer/KDKs/KDK_26.7.3_25G342.kdk)（含 `IOAcceleratorFamily2`、`AppleIntelICLLPGraphicsFramebuffer`、`AppleIntelICLGraphics` 完整符号及 `kernel.dSYM`/`kernel.kasan`/`IOGraphicsFamily.dSYM`/`IOAudioFamily.dSYM`）。涉 `IOAccelerator`/`IOPresentment`/`IOFramebuffer`/色彩/gamma/UMA/电源/XNU ABI，动手前先用 `nm`/`otool` 核对苹果原厂契约。
-2. **Meteor Lake 硬件真值 → 先查 Notion + Linux 源码**：优先经 MCP `notion__notion-search` / `notion__notion-fetch` 检索机主「Hackintosh Research Lab｜黑苹果研究实验室」（已沉淀 `NMTrust`、i915 `PSR`/`DC3CO`/`intel_display_power`/`XELPDP Type-C`、PMC MUX、S0ix、iwlwifi/AWDL、SOF/LPSS/GPIO 等分证据级对照），避免重复摸黑。
-3. **用户态原生形态 → 对照 Apple 框架 + `Snapdragon-Hackintosh`**：着色器编译/预热缓存、编译服务、21 项像素契约与 6 层帧节拍以苹果框架与参考仓已验证工程为标尺。
-4. **真实底层计数器门禁（去伪存真）**：不以单一合成基准绿灯结项，必须同步盯死真实运行期计数器——桌面错帧 `nmxaccel_vbl_miss`、色彩丢弃 `nmxaccel_color_unhandled`、内核兜底/丢中断 `intelxe.stats`（`fallback wakeups`/`missed interrupt`）、深度省电 `flmhpm.cstate_info`（`PC3–PC10`）及外设真实速率（如 Wi-Fi `2402 Mbps`）。
+1. **macOS 系统契约 → 先查本机 KDK**：本机已装逐位匹配的 [`/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk`](file:///Library/Developer/KDKs/KDK_26.7.3_25G342.kdk)（含 `IOAcceleratorFamily2`、`AppleIntelICLLPGraphicsFramebuffer`、`AppleIntelICLGraphics`、`kernel.dSYM`/`kernel.kasan`）。涉系统契约时优先经 `ghidra-headless` MCP / `ghidra-cli` 查单函数伪 C 与 xref，或用 `ipsw macho` 查符号，避免裸读海量汇编。
+2. **Meteor Lake 硬件真值 → 先查 Notion + 本地 `qmd`**：经 `qmd`（已索引本仓文档，支持本地化 Notion 摘要）或 MCP `notion__notion-search` 检索「Hackintosh Research Lab｜黑苹果研究实验室」，避免重复摸黑与全页刷屏。
+3. **超大源码精准定位 → 优先 `codebase-memory` MCP**：查 `xe_core.cpp`/`nvmtl_vk.c`/`IntelXeFB.cpp` 等大文件符号与调用链优先用 `codebase-memory` 拿精准行号区间再局部读取，减少整文件盲读。
+4. **真实底层计数器门禁（去伪存真）**：每次验证先跑 `./hacktion counters`（`<0.2s` 6 行紧凑快照，支持 `--save`/`--diff`），盯死 `vbl_miss`、`color_unhandled`、`fallback wakeups`/`missed_irq`、`PC3–PC10`、`bpc10`/`PSR2`/`FBC` 与 Wi-Fi 真实速率。
 
 ## 4. 安全红线（强制）
 

@@ -38,3 +38,10 @@ db=$(mktemp -d)
 | 内核服务与硬件真值 | Kernel/IOKit 框架、本机匹配 `KDK_26.7.3_25G342.kdk` 及机主 Notion「Hackintosh Research Lab」硬件研究库 | 动手前先核对 KDK 原厂契约与 Linux 上游固定快照 |
 
 驱动源码位于工作区根目录 `intelxe-mtl/`；本工具聚焦 `matebook14-native/`、根工作区脚本与 Apple SDK/KDK，不遍历旧仓或 EFI 备份。
+
+## 低 Token 源码 / KDK / 文档检索工具链
+
+- **大仓符号与调用图**：`codebase-memory-mcp`（已接入 T3 MCP `codebase-memory`，支持 `codebase-memory-mcp cli search_graph --project Users-rains-hacktion ...`）。
+- **本机 KDK Mach-O 与伪 C 逆向**：`ipsw macho info --symbols --arch x86_64 <kext>` 与 `ghidra-headless-mcp` / `ghidra-cli`（已接入 T3 MCP `ghidra-headless`，指向 `/Users/rains/Applications/ghidra_12.2_PUBLIC`）。
+- **本地 Markdown 摘要检索**：`qmd search <query>`（已接入 T3 MCP `qmd`，内置 `native-docs`、`agent-docs`、`mtl-docs` 集合）。
+- **实时底层计数器红黑榜**：`./hacktion counters`（`<0.2s` 6 行紧凑视图，支持 `--save` / `--diff` / `--json`）。
