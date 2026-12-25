@@ -14,6 +14,12 @@ namespace xebpc10 {
 constexpr uint32_t kRegTransconf      = 0x70008u;
 constexpr uint32_t kRegTransDdiFunc   = 0x60400u;
 constexpr uint32_t kRegTransMsaMisc   = 0x60410u;
+constexpr uint32_t kRegTransVrrCtl    = 0x60420u;
+constexpr uint32_t kRegTransVrrVmax   = 0x60424u;
+constexpr uint32_t kRegTransVrrStatus = 0x6042Cu;
+constexpr uint32_t kRegTransVrrVmin   = 0x60434u;
+constexpr uint32_t kRegTransVrrFlipline = 0x60438u;
+constexpr uint32_t kRegTransPush      = 0x60A70u;
 constexpr uint32_t kRegPipeMisc       = 0x70030u;
 constexpr uint32_t kRegTransDataM1    = 0x60030u;
 constexpr uint32_t kRegTransDataN1    = 0x60034u;
@@ -28,6 +34,11 @@ constexpr uint32_t kRegDePipeIir      = 0x44408u;
 // Bitfields
 constexpr uint32_t kEnable            = 1u << 31;
 constexpr uint32_t kTransconfState    = 1u << 30;
+constexpr uint32_t kVrrStatusEnLive   = 1u << 27; // TRANS_VRR_STATUS VRR_EN_LIVE (Display 14.00)
+constexpr uint32_t kTransPushEn       = 1u << 31;
+constexpr uint32_t kTransPushSend     = 1u << 30;
+constexpr uint32_t kVrrOffTimeoutUs   = 250000u;  // 250 ms for VRR_STATUS_VRR_EN_LIVE clear
+constexpr uint32_t kVrrOnTimeoutUs    = 100000u;  // 100 ms for VRR_STATUS_VRR_EN_LIVE assert
 constexpr uint32_t kPipeFifoUnderrun  = 1u << 31;
 constexpr uint32_t kCurModeMask       = 0x27u;
 
@@ -85,6 +96,7 @@ enum class Reason : uint8_t {
 	Already10Bpc,
 	Ok,
 	PlaneOffTimeout,
+	VrrOffTimeout,
 	TransOffTimeout,
 	TransOnTimeout,
 	VerifyTransOff,
@@ -119,6 +131,7 @@ inline const char *reasonName(Reason r) {
 	case Reason::Already10Bpc:      return "already-10bpc";
 	case Reason::Ok:                return "ok";
 	case Reason::PlaneOffTimeout:   return "plane-off-timeout";
+	case Reason::VrrOffTimeout:     return "vrr-off-timeout";
 	case Reason::TransOffTimeout:   return "trans-off-timeout";
 	case Reason::TransOnTimeout:    return "trans-on-timeout";
 	case Reason::VerifyTransOff:    return "verify-trans-off";
@@ -189,6 +202,20 @@ inline uint32_t pipeMiscFor10Bpc(uint32_t misc) {
 	return (misc & ~kPipeMiscColorMask) | kPipeMiscBpc10;
 }
 
+// Identify Display 14.00 GOP Fixed-RR VRR Timing Generator (TRANS_VRR_CTL[31] == 1 with
+// VMIN == VMAX == FLIPLINE == fVT - 1 and no dead MMIO sentinel 0xFFFFFFFF).
+inline bool isFixedRrVrrTg(uint32_t vrrCtl, uint32_t vrrVmin, uint32_t vrrVmax,
+                           uint32_t vrrFlipline, uint32_t transPush, uint32_t expectedVt) {
+	if (vrrCtl == 0xFFFFFFFFu || vrrVmin == 0xFFFFFFFFu || vrrVmax == 0xFFFFFFFFu ||
+	    vrrFlipline == 0xFFFFFFFFu || transPush == 0xFFFFFFFFu) {
+		return false;
+	}
+	if ((vrrCtl & kEnable) == 0u) return false;
+	if (vrrVmin != vrrVmax || vrrVmax != vrrFlipline) return false;
+	if (expectedVt != 0u && vrrVmin != expectedVt - 1u) return false;
+	return true;
+}
+
 struct AdmissionInput {
 	bool optIn = false;
 	bool isUma = false;
@@ -210,6 +237,12 @@ struct AdmissionInput {
 	uint32_t dataM = 0;
 	uint32_t dataN = 0;
 	uint32_t dpcdMaxLanes = 0; // optional DPCD 0x002 & 0x1F (0 = unknown/skip upper-bound check)
+	uint32_t vrrCtl = 0;       // TRANS_VRR_CTL(0)
+	uint32_t vrrVmin = 0;      // TRANS_VRR_VMIN(0)
+	uint32_t vrrVmax = 0;      // TRANS_VRR_VMAX(0)
+	uint32_t vrrFlipline = 0;  // TRANS_VRR_FLIPLINE(0)
+	uint32_t transPush = 0;    // TRANS_PUSH(0)
+	uint32_t expectedVt = 0;   // expected fVT (0 = skip exact VT check)
 };
 
 struct SavedRegs {
@@ -219,7 +252,13 @@ struct SavedRegs {
 	uint32_t pipeMisc = 0;
 	uint32_t dataM = 0;
 	uint32_t dataN = 0;
-	bool valid = false;
+	uint32_t vrrCtl = 0;
+	uint32_t vrrVmin = 0;
+	uint32_t vrrVmax = 0;
+	uint32_t vrrFlipline = 0;
+	uint32_t transPush = 0;
+	bool     vrrWasOn = false;
+	bool     valid = false;
 };
 
 struct Plan {
@@ -242,7 +281,13 @@ inline bool evaluateAdmission(const AdmissionInput &in, Plan &out) {
 	if (in.pipe != 0)       { out.reason = Reason::NotPipeA;        return false; }
 	if (!in.live || !(in.transconf & kEnable)) { out.reason = Reason::NotLive; return false; }
 	if (in.dscActive)       { out.reason = Reason::DscActive;       return false; }
-	if (in.vrrActive)       { out.reason = Reason::VrrActive;       return false; }
+	const bool vrrCtlEnabled = (in.vrrCtl & kEnable) != 0u;
+	const bool fixedVrrTg = vrrCtlEnabled &&
+	    isFixedRrVrrTg(in.vrrCtl, in.vrrVmin, in.vrrVmax, in.vrrFlipline, in.transPush, in.expectedVt);
+	if (in.vrrActive || (vrrCtlEnabled && !fixedVrrTg)) {
+		out.reason = Reason::VrrActive;
+		return false;
+	}
 	if (in.psrActive)       { out.reason = Reason::PsrActive;       return false; }
 	if (in.fbcActive)       { out.reason = Reason::FbcActive;       return false; }
 	if (in.dcStatesOn)      { out.reason = Reason::DcStatesOn;      return false; }
@@ -299,7 +344,8 @@ inline bool evaluateAdmission(const AdmissionInput &in, Plan &out) {
 	out.targetPipeMisc   = pipeMiscFor10Bpc(in.pipeMisc);
 	out.targetDataM      = targetDataM;
 	out.targetDataN      = in.dataN;
-	out.saved            = {in.transconf, in.ddiFuncCtl, in.msaMisc, in.pipeMisc, in.dataM, in.dataN, true};
+	out.saved            = {in.transconf, in.ddiFuncCtl, in.msaMisc, in.pipeMisc, in.dataM, in.dataN,
+	                        in.vrrCtl, in.vrrVmin, in.vrrVmax, in.vrrFlipline, in.transPush, fixedVrrTg, true};
 	return true;
 }
 
@@ -363,6 +409,24 @@ inline PlaneSnapshot capturePlanes(Rd rd) {
 	return ps;
 }
 
+// Display 14.00 intel_vrr_tg_enable sequence after TRANSCONF is live (matches xepanel::armPanel):
+// program fixed VMIN/VMAX/FLIPLINE -> TRANS_PUSH (EN) -> TRANS_VRR_CTL (ENABLE) -> TRANS_PUSH (EN|SEND)
+// -> wait for VRR_STATUS_VRR_EN_LIVE (bit 27). Used to atomically restore GOP Fixed-RR VRR TG on rollback.
+template<class Rd, class Wr, class WaitBits>
+inline void restoreFixedVrrTg(const SavedRegs &saved, Rd rd, Wr wr, WaitBits waitBits) {
+	if (!saved.vrrWasOn) return;
+	wr(kRegTransVrrVmin, saved.vrrVmin);
+	wr(kRegTransVrrVmax, saved.vrrVmax);
+	wr(kRegTransVrrFlipline, saved.vrrFlipline);
+	const uint32_t pushEn = (saved.transPush & ~kTransPushSend) | kTransPushEn;
+	wr(kRegTransPush, pushEn);
+	wr(kRegTransVrrCtl, saved.vrrCtl);
+	(void)rd(kRegTransVrrCtl);
+	wr(kRegTransPush, pushEn | kTransPushSend);
+	(void)rd(kRegTransPush);
+	(void)waitBits(kRegTransVrrStatus, kVrrStatusEnLive, kVrrStatusEnLive, kVrrOnTimeoutUs);
+}
+
 // Atomically restore the saved GOP 8-bpc register set using the safe Display 14.00 transcoder sequence
 // (keeping DDI_BUF_CTL / PORT_BUF_CTL1 / PHY / PLL / eDP backlight powered and trained).
 template<class Rd, class Wr, class WaitBits, class WaitVblank>
@@ -392,6 +456,20 @@ inline bool rollbackBpc10WithPlanes(State &state, Reason why, bool planeWide, co
 			wr(kRegPlaneSurf1, ps.planeSurf);
 		}
 		if (livePlaneOn || liveCurOn) (void)waitVblank(50u);
+
+		// Display 14.00 BSpec: disable VRR TG before TRANSCONF off if currently enabled.
+		const uint32_t liveVrrCtl = rd(kRegTransVrrCtl);
+		if (liveVrrCtl != 0xFFFFFFFFu && (liveVrrCtl & kEnable) != 0u) {
+			wr(kRegTransVrrCtl, liveVrrCtl & ~kEnable);
+			(void)rd(kRegTransVrrCtl);
+			(void)waitBits(kRegTransVrrStatus, kVrrStatusEnLive, 0u, kVrrOffTimeoutUs);
+			const uint32_t livePush = rd(kRegTransPush);
+			if (livePush != 0xFFFFFFFFu) {
+				wr(kRegTransPush, livePush & ~(kTransPushEn | kTransPushSend));
+				(void)rd(kRegTransPush);
+			}
+		}
+
 		wr(kRegTransconf, curTrans & ~kEnable);
 		(void)waitBits(kRegTransconf, kTransconfState, 0u, 100000u);
 	}
@@ -405,10 +483,22 @@ inline bool rollbackBpc10WithPlanes(State &state, Reason why, bool planeWide, co
 	wr(kRegTransMsaMisc, state.saved.msaMisc);
 	wr(kRegTransDdiFunc, state.saved.ddiFuncCtl);
 	(void)rd(kRegTransDdiFunc);
+	if (state.saved.vrrWasOn) {
+		// BSpec: intel_vrr_set_transcoder_timings after TRANS_DDI_FUNC_CTL, before TRANSCONF (ENABLE=0).
+		wr(kRegTransVrrVmin, state.saved.vrrVmin);
+		wr(kRegTransVrrVmax, state.saved.vrrVmax);
+		wr(kRegTransVrrFlipline, state.saved.vrrFlipline);
+		wr(kRegTransVrrCtl, state.saved.vrrCtl & ~kEnable);
+		(void)rd(kRegTransVrrCtl);
+	}
 
 	wr(kRegTransconf, (state.saved.transconf & ~kTransconfState) | kEnable);
 	(void)rd(kRegTransconf);
 	const bool liveBack = waitBits(kRegTransconf, kTransconfState, kTransconfState, 100000u);
+	if (liveBack && state.saved.vrrWasOn) {
+		// Re-enable GOP Fixed-RR VRR TG while planes are still off (0 FIFO underrun risk).
+		restoreFixedVrrTg(state.saved, rd, wr, waitBits);
+	}
 
 	if (ps.planeWasOn) {
 		wr(kRegPlaneCtl1, ps.planeCtl);
@@ -506,12 +596,47 @@ inline bool applyBpc10(State &state, const AdmissionInput &in, bool planeWide,
 		return false;
 	}
 
+	// Step 1b: Display 14.00 BSpec (intel_vrr_tg_disable): if GOP Fixed-RR VRR TG is active,
+	// clear TRANS_VRR_CTL[31], wait for TRANS_VRR_STATUS[27] (VRR_EN_LIVE) == 0 (up to 250 ms),
+	// then clear TRANS_PUSH[31:30] before disabling TRANSCONF. On timeout, NEVER touch TRANSCONF.
+	const uint32_t curVrrCtl = rd(kRegTransVrrCtl);
+	const bool vrrLiveNow = plan.saved.vrrWasOn || (curVrrCtl != 0xFFFFFFFFu && (curVrrCtl & kEnable) != 0u);
+	if (vrrLiveNow) {
+		const uint32_t vrrBase = (curVrrCtl != 0xFFFFFFFFu) ? curVrrCtl : plan.saved.vrrCtl;
+		wr(kRegTransVrrCtl, vrrBase & ~kEnable);
+		(void)rd(kRegTransVrrCtl);
+		if (!waitBits(kRegTransVrrStatus, kVrrStatusEnLive, 0u, kVrrOffTimeoutUs)) {
+			// VRR TG did not go idle; never touch TRANSCONF or DDI. Restore VRR & planes and lock out.
+			if (plan.saved.vrrWasOn) {
+				wr(kRegTransPush, plan.saved.transPush & ~kTransPushSend);
+				wr(kRegTransVrrCtl, plan.saved.vrrCtl);
+			} else {
+				wr(kRegTransVrrCtl, vrrBase);
+			}
+			(void)rd(kRegTransVrrCtl);
+			restorePlanesOnly();
+			state.active = false;
+			state.rolledBack = true;
+			state.settled = false;
+			state.reason = Reason::VrrOffTimeout;
+			++state.rollbacks;
+			return false;
+		}
+		const uint32_t curPush = rd(kRegTransPush);
+		const uint32_t pushBase = (curPush != 0xFFFFFFFFu) ? curPush : plan.saved.transPush;
+		wr(kRegTransPush, pushBase & ~(kTransPushEn | kTransPushSend));
+		(void)rd(kRegTransPush);
+	}
+
 	// Step 2: Disable TRANSCONF and wait for hardware state == 0 (up to 100 ms).
 	wr(kRegTransconf, plan.saved.transconf & ~kEnable);
 	if (!waitBits(kRegTransconf, kTransconfState, 0u, 100000u)) {
-		// Transcoder did not go idle; restore TRANSCONF & planes without touching DDI/DATA_M.
+		// Transcoder did not go idle; restore TRANSCONF, GOP VRR TG (if originally on) & planes without touching DDI/DATA_M.
 		wr(kRegTransconf, (plan.saved.transconf & ~kTransconfState) | kEnable);
 		(void)rd(kRegTransconf);
+		if (plan.saved.vrrWasOn) {
+			restoreFixedVrrTg(plan.saved, rd, wr, waitBits);
+		}
 		restorePlanesOnly();
 		state.active = false;
 		state.rolledBack = true;
@@ -531,6 +656,16 @@ inline bool applyBpc10(State &state, const AdmissionInput &in, bool planeWide,
 	wr(kRegTransMsaMisc, plan.targetMsaMisc);
 	wr(kRegTransDdiFunc, plan.targetDdiFuncCtl | kEnable);
 	(void)rd(kRegTransDdiFunc);
+	if (plan.saved.vrrWasOn) {
+		// Display 14.00 (intel_vrr_always_use_vrr_tg == false): keep Legacy Fixed-RR TG after
+		// 10-bpc modeset with fixed VMIN/VMAX/FLIPLINE = fVT - 1 and VRR_CTL[31] = 0 (BSpec: after
+		// TRANS_DDI_FUNC_CTL, before TRANSCONF). Matches Linux i915/xe MTL eDP fixed-RR state.
+		wr(kRegTransVrrVmin, plan.saved.vrrVmin);
+		wr(kRegTransVrrVmax, plan.saved.vrrVmax);
+		wr(kRegTransVrrFlipline, plan.saved.vrrFlipline);
+		wr(kRegTransVrrCtl, plan.saved.vrrCtl & ~kEnable);
+		(void)rd(kRegTransVrrCtl);
+	}
 
 	// Step 4: Re-enable TRANSCONF and wait for hardware state == 1 (up to 100 ms).
 	wr(kRegTransconf, (plan.saved.transconf & ~kTransconfState) | kEnable);

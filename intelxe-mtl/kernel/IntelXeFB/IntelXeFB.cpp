@@ -1291,7 +1291,13 @@ protected:
 		in.dataM      = rd(TRANS_DATA_M1(0));
 		in.dataN      = rd(TRANS_DATA_N1(0));
 		in.dscActive  = (rd(0x78004u) & 0x80008000u) != 0u;
-		in.vrrActive  = fVrrOn || ((rd(TRANS_VRR_CTL(0)) & kEnable) != 0u);
+		in.vrrActive  = fVrrOn || fVrrArming || fRollback.pending;
+		in.vrrCtl     = rd(TRANS_VRR_CTL(0));
+		in.vrrVmin    = rd(TRANS_VRR_VMIN(0));
+		in.vrrVmax    = rd(TRANS_VRR_VMAX(0));
+		in.vrrFlipline = rd(TRANS_VRR_FLIPLINE(0));
+		in.transPush  = rd(TRANS_PUSH(0));
+		in.expectedVt = fVT;
 		in.psrActive  = fPsrState.active || ((rd(0x60800u) & kEnable) != 0u) || ((rd(0x60900u) & kEnable) != 0u);
 		in.fbcActive  = (rd(0x43208u) & kEnable) != 0u;
 		in.dcStatesOn = (rd(0x45504u) & 0x3u) != 0u;
@@ -1325,15 +1331,24 @@ protected:
 		auto waitVblFn = [this](uint32_t ms) { return bpc10WaitVblankLocked(ms); };
 		auto checkDpcdFn = [this](uint32_t lanes) { return bpc10CheckDpcdLocked(lanes); };
 		const bool ok = xebpc10::applyBpc10(fBpc10, in, planeWide, rdFn, wrFn, waitBitsFn, waitVblFn, checkDpcdFn);
-		if (ok) fBpc10UnderBase = __atomic_load_n(&fUnder, __ATOMIC_RELAXED);
+		if (ok) {
+			fBpc10UnderBase = __atomic_load_n(&fUnder, __ATOMIC_RELAXED);
+			if (!tenAvailable()) fControllerDepth = kIODisplayRGBColorComponentBits10;
+		}
 		publishBpc10PropertiesLocked();
-		FBLOG("bpc10 (%s): %s (reason=%s edid_bpc=%u ddi=%08x msa=%08x misc=%08x data_m=%08x rollbacks=%u)",
+		FBLOG("bpc10 (%s): %s (reason=%s edid_bpc=%u ddi=%08x msa=%08x misc=%08x data_m=%08x vrr_ctl=%08x vmin=%u vmax=%u fl=%u push=%08x vrr_was_on=%u rollbacks=%u)",
 		      why, ok ? "ACTIVE 10-bpc dither=0" : "8-bpc kept",
 		      xebpc10::reasonName(fBpc10.reason), fBpc10.edidBpc,
 		      fRegs && fPipe == 0 ? rd(TRANS_DDI_FUNC_CTL(0)) : 0u,
 		      fRegs && fPipe == 0 ? rd(0x60410u) : 0u,
 		      fRegs && fPipe == 0 ? rd(0x70030u) : 0u,
 		      fRegs && fPipe == 0 ? rd(TRANS_DATA_M1(0)) : 0u,
+		      fRegs && fPipe == 0 ? rd(TRANS_VRR_CTL(0)) : 0u,
+		      fRegs && fPipe == 0 ? rd(TRANS_VRR_VMIN(0)) : 0u,
+		      fRegs && fPipe == 0 ? rd(TRANS_VRR_VMAX(0)) : 0u,
+		      fRegs && fPipe == 0 ? rd(TRANS_VRR_FLIPLINE(0)) : 0u,
+		      fRegs && fPipe == 0 ? rd(TRANS_PUSH(0)) : 0u,
+		      (unsigned)fBpc10.saved.vrrWasOn,
 		      fBpc10.rollbacks);
 	}
 	void rollbackBpc10Locked(xebpc10::Reason why, const char *ctx) {
@@ -1347,10 +1362,12 @@ protected:
 		};
 		auto waitVblFn = [this](uint32_t ms) { return bpc10WaitVblankLocked(ms); };
 		const bool live = xebpc10::rollbackBpc10(fBpc10, why, planeWide, rdFn, wrFn, waitBitsFn, waitVblFn);
+		if (!tenAvailable()) fControllerDepth = kIODisplayRGBColorComponentBits8;
 		publishBpc10PropertiesLocked();
-		FBLOG("bpc10 rollback (%s): reason=%s live=%u ddi=%08x msa=%08x misc=%08x data_m=%08x rollbacks=%u",
+		FBLOG("bpc10 rollback (%s): reason=%s live=%u ddi=%08x msa=%08x misc=%08x data_m=%08x vrr_ctl=%08x push=%08x rollbacks=%u",
 		      ctx, xebpc10::reasonName(why), (unsigned)live,
-		      rd(TRANS_DDI_FUNC_CTL(0)), rd(0x60410u), rd(0x70030u), rd(TRANS_DATA_M1(0)), fBpc10.rollbacks);
+		      rd(TRANS_DDI_FUNC_CTL(0)), rd(0x60410u), rd(0x70030u), rd(TRANS_DATA_M1(0)),
+		      rd(TRANS_VRR_CTL(0)), rd(TRANS_PUSH(0)), fBpc10.rollbacks);
 	}
 	void stageCtm() {
 		const unsigned base = (unsigned)fPipe * 0x100u;
@@ -2489,13 +2506,14 @@ public:
 		if (used < len) {
 			snprintf(buf + used, len - used, " dmc_optin=%u dmc_loaded=%u dmc_ver=%u.%u psr_optin=%u psr_active=%u psr_idle=%u"
 			    " hdr_optin=%u hdr_ready=%u hdr_active=%u rgha_flips=%u degamma=%u ctm_v2=%u sdp=%u aux_hdr=%u"
-			    " bpc10_optin=%u bpc10_active=%u bpc10_rollbacks=%u bpc10_reason=%s edid_bpc=%u",
+			    " bpc10_optin=%u bpc10_active=%u bpc10_rollbacks=%u bpc10_reason=%s edid_bpc=%u bpc10_vrr_ctl=%08x",
 			    (unsigned)fDmcOptIn, (unsigned)fDmcState.loaded, fDmcState.versionMajor(), fDmcState.versionMinor(),
 			    (unsigned)fPsrOptIn, (unsigned)fPsrState.active, (unsigned)(live && psrHwIdle()),
 			    (unsigned)fHdrOptIn, (unsigned)fHdrReady, (unsigned)fHdrActive, fHdrRghaFlips,
 			    (unsigned)fDegammaLut.enabled, (unsigned)fCtmV2On, (unsigned)fHdrSdpOn, (unsigned)fHdrAuxOn,
 			    (unsigned)fBpc10OptIn, (unsigned)fBpc10.active, fBpc10.rollbacks,
-			    xebpc10::reasonName(fBpc10.reason), fBpc10.edidBpc);
+			    xebpc10::reasonName(fBpc10.reason), fBpc10.edidBpc,
+			    live ? rd(TRANS_VRR_CTL(p)) : 0u);
 		}
 		appendFifo(buf, len);
 		dispUnlock();
@@ -3382,7 +3400,7 @@ public:
 		}
 		switch (attribute) {
 		case kConnectionControllerColorDepth:
-			if (tenAvailable()) {
+			if (tenAvailable() || fBpc10.active) {
 				if (value != kIODisplayRGBColorComponentBits8 && value != kIODisplayRGBColorComponentBits10)
 					return kIOReturnUnsupported;
 				fControllerDepth = value;
