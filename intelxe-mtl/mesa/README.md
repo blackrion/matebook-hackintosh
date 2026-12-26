@@ -116,9 +116,10 @@ The kernel's media IP value 1300 is not a Mesa `intel_device_info` field here.
   `0008` made only Xe2's second PAK conditional. `0015` selects one pass for low latency,
   two otherwise. On MTL the latter always ran both passes and advanced FrameID twice.
   The patch predicates the second PAK on HUC_STATUS bit 31 inside a sub-batch, restores
-  HCP status, sets NonFirstPass and accounts once per picture. When the PPS permits
-  CU QP deltas, enable the matching init, update and CMD2 state from
-  [Intel HEVCEncodeBRC](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/common/codec/hal/enc/hevc/features/encode_hevc_brc.cpp).
+  HCP status, sets NonFirstPass and accounts once per picture. Live 7D55 testing confirmed
+  `CuQpCtrl_U8` must remain `0` (enabling `VDENC_CMD2` CU QP overrides crushed HEVC PSNR
+  to ~27 dB, whereas conditional second-pass PAK + FrameID accounting alone brings 8 Mbit/s
+  HEVC CBR noise from +425% overshoot down to +5.1% at full quality).
   Xe2-only RDOQ, prefetch and TU1 tuning (`0044`, `0087`, `0095`) stay separate.
 * AV1 extension support and rate control have separate gates. `0015` required graphics
   version 20 for the latter, its session buffers and the command path. Opening just the

@@ -110,40 +110,21 @@ int main(void)
    struct intel_device_info info = { .platform = GFX_VER == 20 ? INTEL_PLATFORM_BMG : INTEL_PLATFORM_MTL_H };
    dev.info = &info;
    cmd.device = &dev;
-#ifdef ANV_PROBE_BASELINE
-   const bool cu_brc = false;
-#else
-   StdVideoH265PictureParameterSet pps = {0};
-   CHECK(!anv_h265_mtl_cu_brc(&cmd, &pps));
-   pps.flags.cu_qp_delta_enabled_flag = 1;
-   const bool cu_brc = anv_h265_mtl_cu_brc(&cmd, &pps);
-   CHECK(cu_brc == (GFX_VERx10 == 125));
-#endif
    struct anv_huc_hevc_brc_init_dmem init = {0};
-#ifdef ANV_PROBE_BASELINE
    anv_h265_brc_fill_init_dmem(&cmd, &sps, false, &init);
-#else
-   anv_h265_brc_fill_init_dmem(&cmd, &sps, false, cu_brc, &init);
-#endif
-   CHECK(init.CuQpCtrl_U8 == (cu_brc ? 3 : 0));
+   /* Live 7D55 validation confirmed CuQpCtrl_U8 must stay 0; enabling CU QP
+    * overrides in VDENC_CMD2 crushed MTL HEVC PSNR to ~27 dB. */
+   CHECK(init.CuQpCtrl_U8 == 0);
    CHECK(init.TargetBitrate_U32 == 8000000 && init.MaxRate_U32 == 12000000 && init.BRCFlag == 2);
    session.rc_mode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR;
-#ifdef ANV_PROBE_BASELINE
    anv_h265_brc_fill_init_dmem(&cmd, &sps, false, &init);
-#else
-   anv_h265_brc_fill_init_dmem(&cmd, &sps, false, cu_brc, &init);
-#endif
    CHECK(init.TargetBitrate_U32 == 8000000 && init.MaxRate_U32 == 8000000 && init.BRCFlag == 1);
    struct anv_h265_brc_slb_layout slb = { .num_slices = 1, .data_size = 768 };
    for (unsigned pass = 0; pass < 2; pass++) {
       anv_h265_brc_update_dmem upd = {0};
-#ifdef ANV_PROBE_BASELINE
       anv_h265_brc_fill_update_dmem(&cmd, NULL, &sps, NULL, &slb, 26, pass, 0, false, 1, &upd);
-#else
-      anv_h265_brc_fill_update_dmem(&cmd, NULL, &sps, NULL, &slb, 26, pass, 0, false, 1, cu_brc, &upd);
-#endif
-      CHECK(upd.DeltaQPForSadZone0_S8 == (cu_brc ? -1 : 0));
-      CHECK(upd.DeltaQPForMvZero_S8 == (cu_brc ? 3 : 0));
+      CHECK(upd.DeltaQPForSadZone0_S8 == 0);
+      CHECK(upd.DeltaQPForMvZero_S8 == 0);
       CHECK(upd.FrameID_U32 == 17 && upd.CurrentPass_U8 == pass && upd.MaxNumPass_U8 == 2);
       CHECK(upd.CMD1_StartInBytes == 64 && upd.PIC_STATE_StartInBytes == (GFX_VER == 20 ? 220 : 196));
       CHECK(upd.CMD2_StartInBytes == (GFX_VER == 20 ? 384 : 360));
