@@ -71,7 +71,62 @@ def _copy_tree_preserve(src: Path, dst: Path) -> None:
         shutil.copytree(src, dst, symlinks=False)
 
 
-def _stage_ci_artifacts(raw_dir: Path, out_dir: Path) -> dict[str, object]:
+def _stage_air_runtime(bundle: Path, paths: list[Path] | None) -> str:
+    contents = bundle / "Contents"
+    mac = contents / "MacOS"
+    runtime = mac / "air-runtime"
+    # Never sign through a link into the original artifact or the host.
+    if bundle.is_symlink() or any(p.is_symlink() for p in bundle.rglob("*")):
+        raise ValueError(f"Unexpected symlink in staged driver: {bundle}")
+    llvm = runtime / "libLLVM.dylib"
+    if llvm.is_file() and llvm.stat().st_size:
+        return "bundled"
+    # Incomplete synthetic/partial bundles lack Info.plist or core binaries and cannot be signed as a bundle.
+    if not (
+        (contents / "Info.plist").is_file()
+        and (mac / "NVMTLDriver").is_file()
+        and (mac / "libnvmtl_translate.dylib").is_file()
+    ):
+        return "missing"
+
+    if paths is None:
+        paths = [
+            ROOT / ".devtools/prebuilt/air-runtime",
+            Path("/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime"),
+            ROOT / "intelxe-mtl/build/nullmoth/air-runtime",
+        ]
+    for source in paths:
+        candidate = source / "libLLVM.dylib"
+        if not candidate.is_file() or not candidate.stat().st_size or not os.access(candidate, os.R_OK):
+            continue
+        if runtime.is_dir():
+            shutil.rmtree(runtime)
+        # Use shutil.copy (not copy2) so macOS SF_RESTRICTED st_flags on backup/system dylibs
+        # never trigger non-root os.chflags(Operation not permitted) during pull-ci staging.
+        shutil.copytree(source, runtime, symlinks=False, copy_function=shutil.copy)
+        for dylib in runtime.glob("*.dylib"):
+            dylib.chmod(0o755)
+        licenses = source.parent / "air-runtime-licenses"
+        if source.parent.name == "MacOS":
+            licenses = source.parent.parent / "Resources/air-runtime"
+        if licenses.is_dir():
+            shutil.copytree(licenses, contents / "Resources/air-runtime", symlinks=False,
+                            copy_function=shutil.copy, dirs_exist_ok=True)
+
+        targets = sorted(runtime.glob("*.dylib"))
+        targets.append(mac / "libnvmtl_translate.dylib")
+        if (mac / "nvmtl-air-dis").exists():
+            targets.append(mac / "nvmtl-air-dis")
+        targets.extend([mac / "NVMTLDriver", bundle])
+        for target in targets:
+            subprocess.run(["codesign", "-f", "-s", "-", str(target)], check=True)
+        return "hydrated"
+    return "missing"
+
+
+def _stage_ci_artifacts(
+    raw_dir: Path, out_dir: Path, air_runtime_paths: list[Path] | None = None,
+) -> dict[str, object]:
     """Verify downloaded CI artifacts and assemble a staged bundle directory."""
     kexts_src = raw_dir / "kexts-ci-bundle"
     user_src = raw_dir / "userspace-ci-bundle"
@@ -88,6 +143,7 @@ def _stage_ci_artifacts(raw_dir: Path, out_dir: Path) -> dict[str, object]:
     staged = Path(tempfile.mkdtemp(dir=str(out_dir.parent), prefix=f".{out_dir.name}-stage-"))
     kexts_staged: list[str] = []
     userspace_staged: list[str] = []
+    air_runtime_status = "missing"
     try:
         if kexts_src.is_dir():
             (staged / "kexts").mkdir(parents=True, exist_ok=True)
@@ -101,7 +157,9 @@ def _stage_ci_artifacts(raw_dir: Path, out_dir: Path) -> dict[str, object]:
             gpu_dir.mkdir(parents=True, exist_ok=True)
             bundle = user_src / "NVMTLDriver.bundle"
             if bundle.is_dir():
-                _copy_tree_preserve(bundle, gpu_dir / "NVMTLDriver.bundle")
+                staged_bundle = gpu_dir / bundle.name
+                _copy_tree_preserve(bundle, staged_bundle)
+                air_runtime_status = _stage_air_runtime(staged_bundle, air_runtime_paths)
                 userspace_staged.append("GPUBundles/NVMTLDriver.bundle")
             interpose = user_src / "nvmtl_interpose.dylib"
             if interpose.is_file():
@@ -135,6 +193,7 @@ def _stage_ci_artifacts(raw_dir: Path, out_dir: Path) -> dict[str, object]:
         "verified_input_files": verified_files,
         "kexts": kexts_staged,
         "userspace": userspace_staged,
+        "air_runtime_status": air_runtime_status,
         "manifest": str(out_dir / "SHA256SUMS.txt"),
     }
 
@@ -243,7 +302,7 @@ def cmd_pull_ci(args: argparse.Namespace) -> int:
             return cp.returncode or 1
         try:
             summary = _stage_ci_artifacts(dl_dir, out_dir)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             print(f"ERROR: artifact verification/staging failed: {exc}", file=sys.stderr)
             return 1
 
@@ -258,7 +317,11 @@ def cmd_pull_ci(args: argparse.Namespace) -> int:
         print(f"  Kexts ({len(summary['kexts'])}): {', '.join(summary['kexts']) or 'none'}")
         print(f"  Userspace: {', '.join(summary['userspace']) or 'none'}")
         if plugin_path.is_dir():
-            print(f"  Zero-reboot test: ./hacktion run --plugin {plugin_path} -- <cmd>")
+            if summary["air_runtime_status"] == "missing":
+                print("WARNING: missing air-runtime/libLLVM.dylib. Do not overwrite "
+                      "/Library/GPUBundles/NVMTLDriver.bundle!", file=sys.stderr)
+            else:
+                print(f"  Zero-reboot test: ./hacktion run --plugin {plugin_path} -- <cmd>")
     return 0
 
 

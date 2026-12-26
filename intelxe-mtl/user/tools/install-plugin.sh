@@ -57,9 +57,28 @@ install_nvmtl() {
   sudo rm -rf "$NVMTL_DIR.old"
 }
 
-bundle() { local m; for m in "$1/Contents/MacOS/NVMTLDriver" "$1/Contents/MacOS/libnvmtl_translate.dylib" $(find "$1/Contents/MacOS/air-runtime" -name '*.dylib'); do
-             "$H/sigcheck" "$m" >/dev/null || { "$H/sigcheck" "$m"; echo "REFUSED: $m is not signed"; exit 1; }; done
-           sudo rm -rf "$P.new" "$P.old"; clone_or_ditto "$1" "$P.new"; sudo chown -R root:wheel "$P.new"; sudo mv "$P" "$P.old"; sudo mv "$P.new" "$P"; sudo rm -rf "$P.old"; }
+bundle() {
+  local mac="$1/Contents/MacOS" m
+  for m in "$mac/NVMTLDriver" "$mac/libnvmtl_translate.dylib" "$mac/air-runtime/libLLVM.dylib"; do
+    if [[ ! -f "$m" || ! -r "$m" || ! -s "$m" ]]; then
+      echo "REFUSED: missing required runtime file $m" >&2
+      exit 1
+    fi
+  done
+  local files=("$mac/NVMTLDriver" "$mac/libnvmtl_translate.dylib" "$mac/air-runtime/"*.dylib)
+  if [[ -e "$mac/nvmtl-air-dis" || -L "$mac/nvmtl-air-dis" ]]; then
+    files+=("$mac/nvmtl-air-dis")
+  fi
+  for m in "${files[@]}"; do
+    "$H/sigcheck" "$m" >/dev/null || { echo "REFUSED: $m is not signed" >&2; exit 1; }
+  done
+  sudo rm -rf "$P.new" "$P.old"
+  clone_or_ditto "$1" "$P.new"
+  sudo chown -R root:wheel "$P.new"
+  sudo mv "$P" "$P.old"
+  sudo mv "$P.new" "$P"
+  sudo rm -rf "$P.old"
+}
 case "${1:-}" in
   --undo) [ -d "$B/NVMTLDriver.bundle" ] || { echo "no $B"; exit 1; }
           bundle "$B/NVMTLDriver.bundle"

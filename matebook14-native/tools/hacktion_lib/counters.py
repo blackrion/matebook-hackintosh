@@ -23,6 +23,9 @@ _COUNTER_SYSCTL_KEYS: tuple[str, ...] = (
     "kern.bootsessionuuid",
     "debug.nmxaccel_vbl_due",
     "debug.nmxaccel_vbl_miss",
+    "debug.nmxaccel_vbl_nophase",
+    "debug.nmxaccel_vbl_unknown",
+    "debug.nmxaccel_present_deadline",
     "debug.nmxaccel_depth",
     "debug.nmxaccel_present_window",
     "debug.nmxaccel_producer_summary",
@@ -62,19 +65,45 @@ def _re_str(pattern: str, text: str) -> str | None:
     return m.group(1) if m else None
 
 
+_STEADY_FIELDS = ("pending", "ready", "phase_miss", "nophase_miss")
+
+
+def _display_rates(row: dict[str, Any]) -> dict[str, Any]:
+    """Use the same denominators for cumulative and interval samples."""
+    def pct(count, total):
+        if type(count) is int and type(total) is int and total > 0:
+            return round(count * 100.0 / total, 2)
+        return None
+
+    pending, ready, phase, other = (row["steady_" + k] for k in _STEADY_FIELDS)
+    # native_mac_gate counts all steady presents. Readiness is independent of phase.
+    total = pending + ready if type(pending) is int and type(ready) is int else None
+    misses = phase + other if type(phase) is int and type(other) is int else None
+    return {
+        "vbl_miss_pct": pct(row["vbl_miss"], row["vbl_total"]),
+        "vbl_nophase_pct": pct(row["vbl_nophase"], row["vbl_total"]),
+        "steady_total": total,
+        "steady_phase_known": None,  # No per-group phase coverage counter.
+        "steady_phase_miss_pct": pct(phase, total),
+        "steady_miss_pct": pct(misses, total),
+    }
+
+
 def parse_counters(
     sysctls: dict[str, str],
     pmset_text: str = "",
     wdutil_text: str = "",
 ) -> dict[str, Any]:
     """Pure parser converting raw sysctl/pmset/wdutil text into compact counters."""
-    vbl_due = _int_or_none(sysctls.get("debug.nmxaccel_vbl_due"))
-    vbl_miss = _int_or_none(sysctls.get("debug.nmxaccel_vbl_miss"))
-    vbl_miss_pct = (
-        round((vbl_miss * 100.0) / vbl_due, 2)
-        if vbl_due and vbl_due > 0 and vbl_miss is not None
-        else None
-    )
+    timing = {k: _int_or_none(sysctls.get("debug.nmxaccel_" + k))
+              for k in ("vbl_due", "vbl_miss", "vbl_nophase", "vbl_unknown")}
+    due = timing["vbl_due"]
+    timing["vbl_total"] = (due + (timing["vbl_nophase"] or 0) + (timing["vbl_unknown"] or 0)
+                           if due is not None else None)
+    deadline = sysctls.get("debug.nmxaccel_present_deadline", "")
+    steady = _re_str(r"(?m)^steady\b(.*)$", deadline) or ""
+    timing.update({"steady_" + k: _re_int(rf"\b{k}=(\d+)(?=\s|$)", steady)
+                   for k in _STEADY_FIELDS})
     pw = sysctls.get("debug.nmxaccel_present_window", "")
     ps = sysctls.get("debug.nmxaccel_producer_summary", "")
     cstats = sysctls.get("debug.nmxaccel_color_stats", "")
@@ -103,9 +132,8 @@ def parse_counters(
     return {
         "boot_session_uuid": sysctls.get("kern.bootsessionuuid") or None,
         "display_120hz": {
-            "vbl_due": vbl_due,
-            "vbl_miss": vbl_miss,
-            "vbl_miss_pct": vbl_miss_pct,
+            **timing,
+            **_display_rates(timing),
             "depth": _int_or_none(sysctls.get("debug.nmxaccel_depth")),
             "mark_p50_us": _re_int(r"mark n \d+ p50 (\d+)", pw),
             "mark_p99_us": _re_int(r"mark n \d+ p50 \d+ p95 \d+ p99 (\d+)", pw),
@@ -170,7 +198,8 @@ def parse_counters(
 
 _COLOR_FIELDS = ("plane_gamma", "plane_gamma_id", "plane_gamma_ok", "degamma_ok", "plane_gamma_fail")
 _CUMULATIVE_FIELDS: dict[str, tuple[str, ...]] = {
-    "display_120hz": ("vbl_due", "vbl_miss"),
+    "display_120hz": ("vbl_due", "vbl_miss", "vbl_nophase", "vbl_unknown", "vbl_total",
+                      *("steady_" + k for k in _STEADY_FIELDS)),
     "color_panel": ("color_unhandled", *_COLOR_FIELDS),
     "gpu_sync": ("fallback_wakeups", "missed_irq", "tlb_roundtrips", "worker_execs", "ufence_execs", "surface_fences_attached"),
     "power_cstate": ("pc2", "pc3", "pc6", "pc7", "pc8", "pc9", "pc10", "cc6", "cc7", "flmh_calls", "flmh_rescaled"),
@@ -220,9 +249,13 @@ def diff_counters(before: dict[str, Any], after: dict[str, Any]) -> dict[str, An
             else:
                 deltas[f] = av - bv if av >= bv else "reset"
         if group == "display_120hz":
-            dd, dm = deltas.get("vbl_due"), deltas.get("vbl_miss")
-            deltas["vbl_miss_pct"] = (round(dm * 100.0 / dd, 2)
-                                      if type(dd) is int and dd > 0 and type(dm) is int else None)
+            # A change in available buckets or a reset invalidates the aggregate.
+            buckets = ("vbl_due", "vbl_nophase", "vbl_unknown")
+            if any((b_grp.get(k) is None) != (a_grp.get(k) is None) for k in buckets):
+                deltas["vbl_total"] = None
+            elif any(deltas[k] == "reset" for k in buckets):
+                deltas["vbl_total"] = "reset"
+            deltas.update(_display_rates(deltas))
         out[group] = deltas
     return out
 
@@ -248,6 +281,21 @@ def collect_counters() -> dict[str, Any]:
     return data
 
 
+def _format_timing(row: dict[str, Any]) -> str:
+    def percent(key):
+        return f"{row[key]}%" if row.get(key) is not None else "n/a"
+
+    total = row.get("vbl_total", row.get("vbl_due"))
+    text = f"vbl_miss={row['vbl_miss']}/{total if total is not None else 'n/a'} ({percent('vbl_miss_pct')}"
+    if row.get("vbl_nophase") is not None:
+        text += f", nophase={percent('vbl_nophase_pct')}"
+    text += ")"
+    if row.get("steady_total") is not None and row.get("steady_phase_miss") is not None:
+        text += (f" steady_phase_miss={row['steady_phase_miss']}/{row['steady_total']}"
+                 f" ({percent('steady_phase_miss_pct')}) steady_miss={percent('steady_miss_pct')}")
+    return text
+
+
 def format_compact(data: dict[str, Any], delta: dict[str, Any] | None = None) -> str:
     d = data["display_120hz"]
     c = data["color_panel"]
@@ -256,7 +304,7 @@ def format_compact(data: dict[str, Any], delta: dict[str, Any] | None = None) ->
     s = data["sched_io"]
     deep_pc = {True: "NONZERO", False: "0", None: "unknown"}[p["deep_pc_nonzero"]]
     lines = [
-        f"120hz  : vbl_miss={d['vbl_miss']}/{d['vbl_due']} ({d['vbl_miss_pct']}%) depth={d['depth']} mark_p50/99={d['mark_p50_us']}/{d['mark_p99_us']}us late_prod={d['settled_after_deadline']}/{d['paired']}",
+        f"120hz  : {_format_timing(d)} depth={d['depth']} mark_p50/99={d['mark_p50_us']}/{d['mark_p99_us']}us late_prod={d['settled_after_deadline']}/{d['paired']}",
         f"color  : bpc={c['bpc']} dither={c['dither']} plane10={c['plane10']} bpc10={c['bpc10_active']}({c['bpc10_reason']}) unhandled={c['color_unhandled']} psr={c['psr_enabled']}(rdy={c['psr2_ready']}) fbc={c['fbc']} dmc={c['dmc_ver']}",
         f"gpu    : fallback={g['fallback_wakeups']} missed_irq={g['missed_irq']} tlb_rt={g['tlb_roundtrips']}({g['tlb_mean_us']}us) worker={g['worker_execs']} knobs=tlb:{g['tlb_inring']}/bind:{g['bind_async']}/irqw:{g['irq_wake']}/uf:{g['ufence_execs']}",
         f"power  : e2_lim={p['e2_lim']} pc2={p['pc2']} pc3-10={deep_pc} cc6/7={p['cc6']}/{p['cc7']} pkg/ia/gt={p['p_pkg_mw']}/{p['p_ia_mw']}/{p['p_gt_mw']}mW {p['pkg_temp_c']}C fan={p['fan0_rpm']}/{p['fan1_rpm']} flmh={p['flmh_calls']}",
@@ -265,10 +313,12 @@ def format_compact(data: dict[str, Any], delta: dict[str, Any] | None = None) ->
     if delta is not None:
         dd, dc, dg, dp = delta["display_120hz"], delta["color_panel"], delta["gpu_sync"], delta["power_cstate"]
         lines.append(
-            f"delta  : vbl_miss={dd['vbl_miss']}/{dd['vbl_due']} ({dd['vbl_miss_pct']}%) color_unh={dc['color_unhandled']} "
+            f"delta  : {_format_timing(dd)} color_unh={dc['color_unhandled']} "
             f"fallback={dg['fallback_wakeups']} missed_irq={dg['missed_irq']} flmh={dp['flmh_calls']} pc3={dp['pc3']} pc6={dp['pc6']}"
         )
-    lines.append(f"meta   : elapsed={data.get('elapsed_ms')}ms")
+        lines[-1] += f" elapsed={data.get('elapsed_ms')}ms"
+    else:
+        lines.append(f"meta   : elapsed={data.get('elapsed_ms')}ms")
     return "\n".join(lines)
 
 

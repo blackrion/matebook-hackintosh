@@ -1,16 +1,21 @@
 """Offline unit tests for `./hacktion counters` parser, formatter, and diff."""
+from argparse import Namespace
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "matebook14-native/tools"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-from hacktion_lib.counters import diff_counters, format_compact, parse_counters
+from hacktion_lib.counters import cmd_counters, diff_counters, format_compact, parse_counters
 
 
 SAMPLE_SYSCTLS = {
@@ -53,6 +58,73 @@ SAMPLE_WDUTIL = "Tx Rate : 1200.0 Mbps\nMCS Index : 11\nNSS : 1\nChannel : 5g44/
 
 
 class CountersTest(unittest.TestCase):
+    def test_phase_coverage_and_interval(self):
+        raw = {
+            "debug.nmxaccel_vbl_due": "70",
+            "debug.nmxaccel_vbl_nophase": "25",
+            "debug.nmxaccel_vbl_unknown": "5",
+            "debug.nmxaccel_vbl_miss": "30",
+            "debug.nmxaccel_present_deadline": (
+                "version_fallback=0 reprobe=0 duration=n/sum_us/max_us\n"
+                "first pending=10 ready=1 phase_miss=9 nophase_miss=0\n"
+                "steady pending=60 ready=20 phase_miss=16 nophase_miss=4 expired=0"
+            ),
+        }
+        before = parse_counters(raw)
+        row = before["display_120hz"]
+        for key, value in dict(vbl_total=100, vbl_miss_pct=30, vbl_nophase_pct=25,
+                               steady_pending=60, steady_ready=20, steady_phase_miss=16,
+                               steady_nophase_miss=4, steady_phase_miss_pct=20,
+                               steady_miss_pct=25).items():
+            self.assertEqual(row[key], value)
+        self.assertIn("vbl_miss=30/100 (30.0%, nophase=25.0%)", format_compact(before))
+        raw.update({"debug.nmxaccel_vbl_due": "76", "debug.nmxaccel_vbl_miss": "32",
+                    "debug.nmxaccel_vbl_nophase": "28", "debug.nmxaccel_vbl_unknown": "6",
+                    "debug.nmxaccel_present_deadline":
+                        "steady pending=66 ready=22 phase_miss=17 nophase_miss=5"})
+        after = parse_counters(raw)
+        delta = diff_counters(before, after)
+        d = delta["display_120hz"]
+        self.assertEqual(d["vbl_total"], 10)
+        self.assertEqual(d["vbl_miss_pct"], 20)
+        self.assertEqual(d["vbl_nophase_pct"], 30)
+        self.assertEqual(d["steady_phase_miss_pct"], 12.5)
+        self.assertEqual(d["steady_miss_pct"], 25)
+        text = format_compact(after, delta)
+        self.assertEqual(len(text.splitlines()), 6)
+        self.assertIn("vbl_miss=2/10 (20.0%, nophase=30.0%)", text)
+        self.assertIn("steady_phase_miss=1/8 (12.5%)", text)
+
+    def test_zero_due_and_bucket_reset(self):
+        raw = {"debug.nmxaccel_vbl_due": "0", "debug.nmxaccel_vbl_nophase": "4",
+               "debug.nmxaccel_vbl_miss": "1"}
+        before = parse_counters(raw)
+        self.assertEqual(before["display_120hz"]["vbl_miss_pct"], 25)
+        raw.update({"debug.nmxaccel_vbl_due": "20", "debug.nmxaccel_vbl_nophase": "1"})
+        d = diff_counters(before, parse_counters(raw))["display_120hz"]
+        self.assertEqual(d["vbl_total"], "reset")
+        self.assertIsNone(d["vbl_miss_pct"])
+
+    def test_legacy_snapshot_missing_coverage(self):
+        old = {"display_120hz": {"vbl_due": 20, "vbl_miss": 3, "vbl_miss_pct": 15.0}}
+        after = parse_counters({"debug.nmxaccel_vbl_due": "30", "debug.nmxaccel_vbl_miss": "5",
+                                "debug.nmxaccel_vbl_nophase": "10",
+                                "debug.nmxaccel_present_deadline":
+                                    "first pending=7 ready=1 phase_miss=1 nophase_miss=0"})
+        self.assertIsNone(after["display_120hz"]["steady_pending"])
+        stdout = StringIO()
+        with patch("pathlib.Path.read_text", return_value=json.dumps(old)), redirect_stdout(stdout), \
+                patch("hacktion_lib.counters.collect_counters", return_value=after):
+            self.assertEqual(cmd_counters(Namespace(diff="old.json", json=True)), 0)
+        delta = json.loads(stdout.getvalue())["delta"]
+        d = delta["display_120hz"]
+        self.assertEqual(d["vbl_due"], 10)
+        self.assertEqual(d["vbl_miss"], 2)
+        for key in ("vbl_nophase", "vbl_unknown", "vbl_total", "vbl_miss_pct",
+                    "vbl_nophase_pct", "steady_pending", "steady_miss_pct"):
+            self.assertIsNone(d[key])
+        self.assertEqual(len(format_compact(after, delta).splitlines()), 6)
+
     def test_parse_and_format(self):
         snap = parse_counters(SAMPLE_SYSCTLS, pmset_text=SAMPLE_PMSET, wdutil_text=SAMPLE_WDUTIL)
         self.assertEqual(snap["display_120hz"]["vbl_miss_pct"], 56.35)
