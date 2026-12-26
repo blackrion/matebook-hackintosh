@@ -2524,7 +2524,7 @@ static void nvAccelIopHome(IOService *fb, unsigned head);
 static bool nmxIopAsyncOn();
 static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, NmxCtmSlot &ctm, uint64_t packedSeq);
 static bool nmxIopAsyncBusy(const void *pipe);
-static void nmxNotePresented(IOSurface *s);
+static bool nmxNotePresented(IOSurface *s);
 static uint64_t packedRecord(IOSurface *, unsigned, unsigned, IOAccelDisplayPipeTransaction2 *, bool, unsigned);
 static void nmxCopyLock(bool lock);
 static bool nmxHomeAfterCopy(IOService *fb, unsigned head);
@@ -2696,6 +2696,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         return nvIopCopyOut(a, fb, head, (const volatile unsigned int *)vm->fKva, w, h, pitch, true);
 #endif
     }
+#ifdef NMX_ACCEL
+    if (gNmxUMA && s && !nmxNotePresented(s)) return kIOReturnBusy;
+#endif
     if (s && nvAccelIopFlip(fb, head, s, this)) {
 #ifdef NMX_ACCEL
         if (packedSeq) gPacked.update(packedSeq, PackedTrace::Flip);
@@ -2706,7 +2709,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     }
     if (!s) NVIOP_FAIL(kIOReturnUnsupported, "plane resource %p is not an NVResource with a CPU mapping, and there is no IOSurface", ro);
 #ifdef NMX_ACCEL
-    nmxNotePresented(s);
+    if (!gNmxUMA) (void)nmxNotePresented(s);
     // Stage 2: WindowServer committed this composite without waiting for the GPU (the plugin marked it pending); the
     // worker waits for it, presents it and completes the transaction (isTransactionComplete stays false until then).
     const auto fmt = s->getPixelFormat();
@@ -4734,9 +4737,11 @@ IOReturn NVAccel::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
     if (fn && p1 && fn->isEqualTo(NVACCEL_SS_FN))
         return nvAccelSurfVram((struct NVRMSurfShareEsc *)p1, (task_t)p2, (unsigned)(uintptr_t)p3);
 #ifdef NMX_ACCEL
-    extern IOReturn nmxSurfaceV2(IntelXeSurfV2 *, bool);
-    if (fn && p1 && fn->isEqualTo("intelxeSurfAcquireV2")) return nmxSurfaceV2((IntelXeSurfV2 *)p1, true);
-    if (fn && p1 && fn->isEqualTo("intelxeSurfReleaseV2")) return nmxSurfaceV2((IntelXeSurfV2 *)p1, false);
+    extern IOReturn nmxSurfaceV2(IntelXeSurfV2 *, bool, bool);
+    extern IOReturn nmxSurfaceV2HostEnd(IntelXeSurfV2 *);
+    if (fn && p1 && fn->isEqualTo("intelxeSurfAcquireV2")) return nmxSurfaceV2((IntelXeSurfV2 *)p1, true, false);
+    if (fn && p1 && fn->isEqualTo("intelxeSurfReleaseV2")) return nmxSurfaceV2((IntelXeSurfV2 *)p1, false, p2 != nullptr);
+    if (fn && p1 && fn->isEqualTo("intelxeSurfHostEndV2")) return nmxSurfaceV2HostEnd((IntelXeSurfV2 *)p1);
     if (fn && p1 && fn->isEqualTo("nmxSurfVram")) return nmxSurfVram((NMXSurfVramReq *)p1, false);
     if (fn && fn->isEqualTo("nmxSurfReset")) { nvSurfCancel(nullptr); return kIOReturnSuccess; }
     if (fn && p1 && fn->isEqualTo("nmxSurfDirty")) return nmxSurfVram((NMXSurfVramReq *)p1, true);
@@ -5104,6 +5109,35 @@ static volatile UInt32 gNmxPresentedN;
 static NmxV3::History gV3History;
 static IOLock *gV3HistoryLock;
 static bool gV3HistoryLost;
+struct NmxV3HostSlot { NmxV3::Surface key; uint32_t refs; };
+static NmxV3HostSlot gV3HostActive[64];
+static bool nmxV3HostBusyLocked(const NmxV3::Surface &k) {
+    for (const auto &slot : gV3HostActive)
+        if (slot.refs && (slot.key.sid == k.sid || (k.trace && slot.key.trace == k.trace))) return true;
+    return false;
+}
+static bool nmxV3HostHoldLocked(const NmxV3::Surface &k) {
+    NmxV3HostSlot *freeSlot = nullptr;
+    for (auto &slot : gV3HostActive) {
+        if (slot.refs) {
+            if (slot.key.sid == k.sid && slot.key.trace == k.trace) { ++slot.refs; return true; }
+            if (slot.key.sid == k.sid) return false;
+        } else if (!freeSlot) freeSlot = &slot;
+    }
+    if (!freeSlot) return false;
+    freeSlot->key = k;
+    freeSlot->refs = 1;
+    return true;
+}
+static void nmxV3HostDropLocked(unsigned sid, const NmxV3::Surface *k) {
+    for (auto &slot : gV3HostActive) {
+        if (!slot.refs) continue;
+        if ((k && slot.key.sid == k->sid && slot.key.trace == k->trace) || (!k && slot.key.sid == sid)) {
+            if (--slot.refs == 0) slot = {};
+            return;
+        }
+    }
+}
 static NmxV3::Surface nmxIdentity(IOSurface *s) {
     return {s->getTraceID(), s->getWidth(), s->getHeight(), s->getBytesPerRow(), s->getSurfaceID(), s->getPixelFormat()};
 }
@@ -5119,20 +5153,23 @@ static IOLock *nmxHistoryLock() {
     }
     return l;
 }
-static void nmxNotePresented(IOSurface *s)
+static bool nmxNotePresented(IOSurface *s)
 {
     if (gNmxUMA) {
         const auto key = nmxIdentity(s);
         if (auto *l = nmxHistoryLock()) {
             IOLockLock(l);
-            gV3History.note(key);
+            const bool busy = nmxV3HostBusyLocked(key);
+            if (!busy) gV3History.note(key);
             IOLockUnlock(l);
+            return !busy;
         } else __atomic_store_n(&gV3HistoryLost, true, __ATOMIC_RELEASE);
-        return;
+        return true;
     }
     const unsigned sid = s->getSurfaceID();
-    for (unsigned i = 0; i < 8; i++) if (gNmxPresented[i] == sid) return;
+    for (unsigned i = 0; i < 8; i++) if (gNmxPresented[i] == sid) return true;
     gNmxPresented[OSIncrementAtomic((volatile SInt32 *)&gNmxPresentedN) & 7] = sid;
+    return true;
 }
 static bool nmxRecentSurface(unsigned sid, task_t task) {
     auto *l = nmxHistoryLock();
@@ -5259,7 +5296,17 @@ static SInt64 gCntNmxP4Mark, gCntNmxP4MarkNoRes, gCntNmxP4Pageoff, gCntNmxP4Fail
 // does from the family lock (a scan op may hold the scan lock while it waits for the framebuffer's gate): busy reads as
 // "newer", which takes the page-off path, where a busy lock is counted and handled as before
 // No family/cache or IOSurface reference persists in the authority.
-IOReturn nmxSurfaceV2(IntelXeSurfV2 *p, bool acquire)
+IOReturn nmxSurfaceV2HostEnd(IntelXeSurfV2 *p)
+{
+    if (!p || p->version != INTELXE_SV_KABI_V2 || !p->sid) return kIOReturnBadArgument;
+    if (auto *l = nmxHistoryLock()) {
+        IOLockLock(l);
+        nmxV3HostDropLocked(p->sid, nullptr);
+        IOLockUnlock(l);
+    }
+    return kIOReturnSuccess;
+}
+IOReturn nmxSurfaceV2(IntelXeSurfV2 *p, bool acquire, bool keepLease)
 {
     using namespace NmxV3;
     if (!p || p->version != INTELXE_SV_KABI_V2) {
@@ -5269,6 +5316,14 @@ IOReturn nmxSurfaceV2(IntelXeSurfV2 *p, bool acquire)
     auto reject = [&](Reason r, IOReturn err) { gV3Stats.reject(r, p->sid); return err; };
     if (!acquire) {
         if (!p->owner || !p->descriptor) return reject(BadRelease, kIOReturnBadArgument);
+        if (!keepLease) {
+            const auto key = nmxIdentity(static_cast<IOSurface *>(p->owner));
+            if (auto *l = nmxHistoryLock()) {
+                IOLockLock(l);
+                nmxV3HostDropLocked(p->sid, &key);
+                IOLockUnlock(l);
+            }
+        }
         static_cast<IOMemoryDescriptor *>(p->descriptor)->release();
         static_cast<OSObject *>(p->owner)->release();
         p->owner = p->descriptor = nullptr;
@@ -5305,6 +5360,7 @@ IOReturn nmxSurfaceV2(IntelXeSurfV2 *p, bool acquire)
             for (const auto &slot : gNmxScan) if (slot.sid == p->sid) bound = true;
             IOLockLock(history);
             why = conflict(bound, __atomic_load_n(&gV3HistoryLost, __ATOMIC_ACQUIRE) ? HistoryUnavailable : gV3History.check(key), resource);
+            if (why == Ok && !nmxV3HostHoldLocked(key)) why = HistoryUnavailable;
             IOLockUnlock(history);
             IOLockUnlock(lock);
         } else why = ScanLock;

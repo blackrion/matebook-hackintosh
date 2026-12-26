@@ -3936,11 +3936,29 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
     for (NSUInteger k = 0; k < r.length; k++) [self setIndirectCommandBuffer:b ? b[k] : nil atIndex:r.location + k]; }
 - (void *)constantDataAtIndex:(NSUInteger)index {
     if (!_offAt) {
-        NSUInteger mx = 0; for (NSDictionary *fd in _fields) { NSUInteger a = [fd[@"argument_index"] unsignedLongValue]; if (a > mx) mx = a; }
-        int64_t *o = (int64_t *)malloc((mx + 1) * sizeof *o);
-        if (o) { for (NSUInteger k = 0; k <= mx; k++) o[k] = -1;
-                 for (NSDictionary *fd in _fields) { NSUInteger a = [fd[@"argument_index"] unsignedLongValue]; if (o[a] < 0) o[a] = (int64_t)[fd[@"field_offset"] unsignedLongValue]; }
-                 _offN = mx + 1; _offAt = o; }
+        enum { kMaxArgIdx = 65535u };
+        NSUInteger mx = 0; BOOL any = NO;
+        for (NSDictionary *fd in _fields) {
+            NSNumber *an = fd[@"argument_index"];
+            if (![an isKindOfClass:NSNumber.class] || an.longLongValue < 0) continue;
+            NSUInteger a = (NSUInteger)an.unsignedLongLongValue;
+            if (a > kMaxArgIdx) continue;
+            if (!any || a > mx) { mx = a; any = YES; }
+        }
+        if (any && mx + 1 <= SIZE_MAX / sizeof(int64_t)) {
+            int64_t *o = (int64_t *)malloc((mx + 1) * sizeof *o);
+            if (o) {
+                for (NSUInteger k = 0; k <= mx; k++) o[k] = -1;
+                for (NSDictionary *fd in _fields) {
+                    NSNumber *an = fd[@"argument_index"], *on = fd[@"field_offset"];
+                    if (![an isKindOfClass:NSNumber.class] || ![on isKindOfClass:NSNumber.class] ||
+                        an.longLongValue < 0 || on.longLongValue < 0) continue;
+                    NSUInteger a = (NSUInteger)an.unsignedLongLongValue;
+                    if (a <= mx && o[a] < 0) o[a] = (int64_t)on.unsignedLongLongValue;
+                }
+                _offN = mx + 1; _offAt = o;
+            }
+        }
     }
     if (!_offAt || index >= _offN || _offAt[index] < 0 || !_dst || !nvmtl_buf_cpu(_dst)) return NULL;
     const NSUInteger fieldOffset = (NSUInteger)_offAt[index];

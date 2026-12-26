@@ -22,6 +22,7 @@ struct UmaEntry {
     void *exec;
     XeFence proof;
     bool proofDone;
+    bool hostLeased;
     uint32_t pitch, width, height, flags;
 };
 static UmaEntry *gUmaEntries;
@@ -117,9 +118,22 @@ static bool umaLastPut(XeBo *bo) {
         IOLockUnlock(gSVLock);
         return false;
     }
-    if (e) umaUnlink(e);
+    uint32_t endSid = 0;
+    if (e) {
+        if (e->hostLeased) endSid = e->state.sid;
+        umaUnlink(e);
+    }
     IOLockUnlock(gSVLock);
     if (e) IOFree(e, sizeof(*e));
+    if (endSid) {
+        if (IOService *a = svAccel()) {
+            if (const OSSymbol *end = OSSymbol::withCString("intelxeSurfHostEndV2")) {
+                IntelXeSurfV2 p = {INTELXE_SV_KABI_V2, endSid, 0, 0, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr};
+                a->callPlatformFunction(end, false, &p, nullptr, nullptr, nullptr);
+                end->release();
+            }
+        }
+    }
     return true;
 }
 // The address only selects a candidate. Compare *wired physical pages* before

@@ -32,7 +32,7 @@ static void IOLockUnlock(std::mutex *l) {
     assert(l == gSVLock ? held : surfHeld && !held);
     (l == gSVLock ? held : surfHeld) = false; l->unlock();
 }
-static std::atomic<int> allocations, wires, maps, retains, owners;
+static std::atomic<int> allocations, wires, maps, retains, owners, hostLeases;
 enum Fault { None, Handle, Prepare, Map, Copyout, Family };
 static Fault fault;
 static void *IOMallocZero(size_t n) {
@@ -51,16 +51,24 @@ struct IOMemoryDescriptor {
     uint64_t getPhysicalSegment(uint64_t off, IOByteCount *len, int) { assert(!held); *len = 4096; return base + off; }
 } pages;
 struct OSSymbol {
-    static const OSSymbol *withCString(const char *) { static OSSymbol symbol; return &symbol; }
+    const char *name;
+    static const OSSymbol *withCString(const char *s) {
+        static OSSymbol get{"intelxeSurfAcquireV2"}, put{"intelxeSurfReleaseV2"}, end{"intelxeSurfHostEndV2"}, other{""};
+        if (s && !strcmp(s, get.name)) return &get;
+        if (s && !strcmp(s, put.name)) return &put;
+        if (s && !strcmp(s, end.name)) return &end;
+        return &other;
+    }
     void release() const {}
 };
 struct IOService {
     bool up = true;
-    int callPlatformFunction(const OSSymbol *, bool, IntelXeSurfV2 *p, void *, void *, void *) {
+    int callPlatformFunction(const OSSymbol *fn, bool, IntelXeSurfV2 *p, void *p2, void *, void *) {
         assert(!held);
-        if (p->owner) { --owners; --retains; return 0; }
+        if (fn && fn->name && !strcmp(fn->name, "intelxeSurfHostEndV2")) { --hostLeases; return 0; }
+        if (p->owner) { --owners; --retains; if (!p2) --hostLeases; return 0; }
         if (fault == Family) return EBUSY;
-        p->descriptor = &pages; p->owner = this; ++owners; ++retains; return 0;
+        p->descriptor = &pages; p->owner = this; ++owners; ++retains; ++hostLeases; return 0;
     }
 } service, *gDev = &service;
 static auto svAccel() { return gDev; }
@@ -118,7 +126,7 @@ static void boPut(XeBo *b) {
     IOFree(b, sizeof(*b));
 }
 static void clean() {
-    assert(!allocations && !maps && !wires && !retains && !owners && !gSVBytes && !gUmaHosts && !gUmaEntries);
+    assert(!allocations && !maps && !wires && !retains && !owners && !hostLeases && !gSVBytes && !gUmaHosts && !gUmaEntries);
 }
 static Request query() {
     Request q = {};

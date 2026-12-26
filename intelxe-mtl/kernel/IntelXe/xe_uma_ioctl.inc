@@ -5,8 +5,8 @@ static bool umaEnabled(XeClientState *c) {
     return dispMtl() && gUmaAnchors && gUmaHostAuthority == 1 && svAvailable() && svMode() > 0 && gSVLock &&
            !gSuspended && !gWedged && c->task == current_task() && strncmp(c->name, "WindowServer", sizeof(c->name));
 }
-static IOReturn umaFamily(IOService *a, const OSSymbol *fn, IntelXeSurfV2 &p) {
-    return a->callPlatformFunction(fn, false, &p, nullptr, nullptr, nullptr);
+static IOReturn umaFamily(IOService *a, const OSSymbol *fn, IntelXeSurfV2 &p, void *p2 = nullptr) {
+    return a->callPlatformFunction(fn, false, &p, p2, nullptr, nullptr);
 }
 static int umaOpen(XeClientState *c, drm_intelxe_surface_v3 &q) {
     if (!umaEnabled(c) || !gDev->up) return EOPNOTSUPP;
@@ -70,7 +70,7 @@ static int umaOpen(XeClientState *c, drm_intelxe_surface_v3 &q) {
         if (!err && (!umaEnabled(c) || umaFind(q.sid) != e || e->state.instance != token ||
             (create ? !XeUma::activate(e->state, token) : e->state.phase != XeUma::ACTIVE))) err = EBUSY;
         if (!err) {
-            if (create) { e->bo = bo; bo->surfCharged = true; fresh = nullptr; }
+            if (create) { e->bo = bo; bo->surfCharged = true; e->hostLeased = true; fresh = nullptr; }
             v->client = c; v->address = q.point; v->handle = ++gUmaHandle;
             if (!v->handle) v->handle = ++gUmaHandle;
             v->next = e->views; e->views = v;
@@ -83,7 +83,7 @@ static int umaOpen(XeClientState *c, drm_intelxe_surface_v3 &q) {
         }
         IOLockUnlock(gSVLock);
     }
-    if (p.owner) umaFamily(a, put, p);
+    if (p.owner) umaFamily(a, put, p, (create && !err) ? (void *)1 : nullptr);
     if (get) get->release();
     if (put) put->release();
     if (fresh) IOFree(fresh, sizeof(*fresh));

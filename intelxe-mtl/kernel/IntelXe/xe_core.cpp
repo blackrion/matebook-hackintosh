@@ -2999,14 +2999,18 @@ static void tlbStallCheck(uint64_t deadline) {
 	const uint32_t to = xeTlbTimedOut(done, issued, at, nowNs(), kTlbTimeoutNs);
 	if (to == done || !acquire()) return;
 	if (gMtlDispatch) {
-		const bool advanced = xeMtlAdvanceTlb(&gDev->tlbDone, to, issued);
-		const bool advancedMedia = media && xeMtlAdvanceTlb(&gDev->mTlbDone, to, issued);
-		if (!advanced && !advancedMedia) { IOLockUnlock(gTlbLock); return; }
 		dispatchFallback(kXeDispatchTlbTimeout);
-	} else {
-		if (!xeSeqDone(gDev->tlbDone, to)) gDev->tlbDone = to;
-		if (media && !xeSeqDone(gDev->mTlbDone, to)) gDev->mTlbDone = to;
+		IOLockUnlock(gTlbLock);
+		gTlbSt.forcedEvents++;
+		g2hLog("TLB invalidation %u..%u: no TLB_INVALIDATION_DONE within %llu ms of issue (done %u/%u): requesting GT reset "
+			"before releasing in-ring/deferred waiters\n", done + 1, to, kTlbTimeoutNs / 1000000ull, t, m);
+		requestReset("TLB invalidation timeout");
+		wakeAll();
+		schedKick();
+		return;
 	}
+	if (!xeSeqDone(gDev->tlbDone, to)) gDev->tlbDone = to;
+	if (media && !xeSeqDone(gDev->mTlbDone, to)) gDev->mTlbDone = to;
 	IOLockUnlock(gTlbLock);
 	xeTlbWordPublish();   // tlbinring: as the fence timeout signals Linux's invalidation fences
 	gTlbSt.forced += to - done;
@@ -10344,6 +10348,7 @@ static SurfVram *gSV;
 static IOLock *gSVLock, *gSVCopyLock;
 static uint64_t gSVCookie;
 static uint32_t gSVGen;
+static IOService *svAccel();
 #include "xe_uma_registry.inc"
 static void pmAdd(XeBo *bo) {
 	if (!gXePlat->isDgfx) return;
@@ -10919,13 +10924,19 @@ static bool hwDone(const XeFence &f) {
 	__sync_synchronize(); // queueBan publishes the ban generation before a synthetic seqno
 	return XeBcs::completed(gSlotBanGen[f.slot] == f.gen, gSlotGen[f.slot], f.gen, done, f.seqno);
 }
+static bool umaSurfFenceDone(const XeFence &f) {
+	if (f.slot == ~0u) return true;
+	if (f.slot == kXeTlbSlot) return !gDev || tlbSeqDone(f.seqno);
+	if (f.slot == kXeBindSlot) return xeBjSignaled(gBjTab, f, umaSurfFenceDone);
+	return hwDone(f);
+}
 static bool surfSignaled(const SurfFence &f) { return fenceSignaled(XeFence{0, f.slot, f.gen, f.seqno}); }
 static uint32_t surfBucket(uint32_t id) { return (id * 2654435761u) >> 24; }   // 8 bits
 
 static void surfPrune(SurfEntry *e) {
 	uint8_t keep = 0;
 	for (uint8_t i = 0; i < e->n; i++)
-		if (gXePlat->isDgfx ? !surfSignaled(e->f[i]) : !hwDone({0, e->f[i].slot, e->f[i].gen, e->f[i].seqno}))
+		if (gXePlat->isDgfx ? !surfSignaled(e->f[i]) : !umaSurfFenceDone({0, e->f[i].slot, e->f[i].gen, e->f[i].seqno}))
 			e->f[keep++] = e->f[i];
 	e->n = keep;
 }
@@ -11155,7 +11166,7 @@ static int surfaceAttach(XeClientState *c, const drm_intelxe_surface_fence_attac
 	SurfEntry *e = surfGet(a.surface_id, true);
 	if (!e) err = ENOSPC;
 	if (e && e->reserved) {
-		bool matched = hwDone(proof);
+		bool matched = umaSurfFenceDone(proof);
 		for (unsigned i = 0; i < e->n; ++i) {
 			const auto &p = e->f[i];
 			if (p.slot == proof.slot && p.gen == proof.gen && p.usage <= usage && (int32_t)(p.seqno - proof.seqno) >= 0) matched = true;

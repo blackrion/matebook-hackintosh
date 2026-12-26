@@ -1467,7 +1467,8 @@ NSString *nvmtl_fn_air(NVMTLFunction *fn) {
 // graph. Only the argument parsers may see it. Translation, linking and tile
 // lowering always ask nvmtl_fn_air for the actual module.
 static char gPackArgKey;
-static NSString *nvmtl_argument_air(NVMTLFunction *fn) {
+static NSString *nvmtl_argument_air_ex(NVMTLFunction *fn, BOOL *fromMeta) {
+    if (fromMeta) *fromMeta = NO;
     if (fn && fn->_hasSpvpackMeta && fn->_fname.length && fn->_stage.length &&
         [fn->_lib isKindOfClass:NVMTLLibrary.class]) {
         NVMTLLibrary *lib = fn->_lib;
@@ -1477,10 +1478,14 @@ static NSString *nvmtl_argument_air(NVMTLFunction *fn) {
             [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= (64u << 10) &&
             [text hasPrefix:[NSString stringWithFormat:@"!air.%@ = !{!", fn->_stage]] &&
             [text hasSuffix:@"}\n"] && [text containsString:[NSString stringWithFormat:@"@%@, ", fn->_fname]] &&
-            nvmtl_seed_metadata_closed(text)) return text;
+            nvmtl_seed_metadata_closed(text)) {
+            if (fromMeta) *fromMeta = YES;
+            return text;
+        }
     }
     return nvmtl_fn_air(fn);
 }
+static NSString *nvmtl_argument_air(NVMTLFunction *fn) { return nvmtl_argument_air_ex(fn, NULL); }
 static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
     const spvpack_header_v1 *h = nvmtl_hot_env_get()->idxcache_off ? NULL : nvmtl_pack();
     const spvpack_lib_rec_v1 *l = h && key.length == 32 ? spvpack_library(h, key.bytes) : NULL;
@@ -2595,12 +2600,25 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn)
 // struct), or, for a nested struct - whose member starts with `!"air.struct_type_info", !child` - `i32 id`, the
 // struct's own [[id]]. An encoder addresses a nested member by its struct's id plus its id inside the struct, at the
 // struct's offset plus its own (Metal numbers ImageIO's xdr::colorTransformIn trc.lut 11 at byte 64 this way).
+static const NSUInteger kNvmtlMaxArgIdx = 65535u;
+static const NSUInteger kNvmtlMaxArgOff = 16u << 20;
+static BOOL nvmtl_parse_bounded_u(NSString *s, NSUInteger maxVal, NSUInteger *out) {
+    const char *p = s ? s.UTF8String : NULL;
+    if (!p || !*p) return NO;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(p, &end, 10);
+    if (errno != 0 || end == p || *end != '\0' || v < 0 || (unsigned long long)v > (unsigned long long)maxVal) return NO;
+    *out = (NSUInteger)v;
+    return YES;
+}
 static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUInteger baseId, NSUInteger baseOff, NSUInteger depth,
-                                  NSUInteger bufferIndex, NSMutableArray *out)
+                                  NSUInteger bufferIndex, NSMutableArray *out, BOOL *valid)
 {
-    if (depth > 16) return;
+    if (!*valid) return;
+    if (depth > 16) { *valid = NO; return; }
     NSArray<NSString *> *tok = nvmtl_air_tuple_tokens(nodes[node]);
-    for (NSUInteger i = 0; i < tok.count; ) {
+    for (NSUInteger i = 0; i < tok.count && *valid; ) {
         NSString *child = nil; NSUInteger j = i;
         if ([tok[j] isEqualToString:@"!\"air.struct_type_info\""] && j + 1 < tok.count) { child = tok[j + 1]; j += 2; }
         if (j + 6 >= tok.count || ![tok[j] hasPrefix:@"i32 "] || ![tok[j + 1] hasPrefix:@"i32 "] || ![tok[j + 2] hasPrefix:@"i32 "]
@@ -2608,17 +2626,25 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
             || ![tok[j + 5] isEqualToString:@"!\"air.indirect_argument\""]) {
             i++; continue;
         }
-        const NSUInteger off = (NSUInteger)[[tok[j] substringFromIndex:4] integerValue], size = (NSUInteger)[[tok[j + 1] substringFromIndex:4] integerValue];
+        NSUInteger off = 0, size = 0;
+        if (!nvmtl_parse_bounded_u([tok[j] substringFromIndex:4], kNvmtlMaxArgOff, &off) ||
+            !nvmtl_parse_bounded_u([tok[j + 1] substringFromIndex:4], kNvmtlMaxArgOff, &size) ||
+            baseOff > kNvmtlMaxArgOff - off) { *valid = NO; return; }
         NSString *ref = tok[j + 6], *name = [tok[j + 4] substringWithRange:NSMakeRange(2, tok[j + 4].length - 3)];
         if (child) {
-            if ([ref hasPrefix:@"i32 "]) nvmtl_air_argbuf_walk(nodes, child, baseId + (NSUInteger)[[ref substringFromIndex:4] integerValue],
-                                                               baseOff + off, depth + 1, bufferIndex, out);
+            if ([ref hasPrefix:@"i32 "]) {
+                NSUInteger addId = 0;
+                if (!nvmtl_parse_bounded_u([ref substringFromIndex:4], kNvmtlMaxArgIdx, &addId) ||
+                    baseId > kNvmtlMaxArgIdx - addId) { *valid = NO; return; }
+                nvmtl_air_argbuf_walk(nodes, child, baseId + addId, baseOff + off, depth + 1, bufferIndex, out, valid);
+            }
         } else if ([ref hasPrefix:@"!"]) {
             NSString *leaf = nodes[ref]; NSInteger rel = leaf ? nvmtl_air_i32_after(leaf, @"air.location_index") : -1;
             NSString *kind = [leaf rangeOfString:@"!\"air.indirect_constant\""].location != NSNotFound ? @"constant"
                            : [leaf rangeOfString:@"!\"air.texture\""].location != NSNotFound ? @"texture"
                            : [leaf rangeOfString:@"!\"air.sampler\""].location != NSNotFound ? @"sampler" : @"other";
             if (rel >= 0) {
+                if ((NSUInteger)rel > kNvmtlMaxArgIdx || baseId > kNvmtlMaxArgIdx - (NSUInteger)rel) { *valid = NO; return; }
                 NSMutableDictionary *fld = [@{ @"buffer_index": @(bufferIndex), @"argument_index": @(baseId + (NSUInteger)rel), @"field_offset": @(baseOff + off),
                                                @"size": @(size), @"kind": kind, @"name": name } mutableCopy];
                 // a pointer to another argument buffer (`constant Inner *p [[id(n)]]`): its own struct's members, so that
@@ -2626,11 +2652,17 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
                 if (leaf && [leaf rangeOfString:@"!\"air.indirect_buffer\""].location != NSNotFound) {
                     NSString *inner = nvmtl_air_node_after(leaf, @"air.struct_type_info", 0, NULL);
                     if (inner) {
+                        NSInteger nsz = nvmtl_air_i32_after(leaf, @"air.arg_type_size");
+                        NSInteger nal = nvmtl_air_i32_after(leaf, @"air.arg_type_align_size");
+                        if (nsz < 0 || (NSUInteger)nsz > kNvmtlMaxArgOff || nal < 0 || (NSUInteger)nal > kNvmtlMaxArgOff) {
+                            *valid = NO; return;
+                        }
                         NSMutableArray *nested = [NSMutableArray array];
-                        nvmtl_air_argbuf_walk(nodes, inner, 0, 0, depth + 1, bufferIndex, nested);
+                        nvmtl_air_argbuf_walk(nodes, inner, 0, 0, depth + 1, bufferIndex, nested, valid);
+                        if (!*valid) return;
                         fld[@"nested_fields"] = nested;
-                        fld[@"nested_size"] = @(MAX(0, nvmtl_air_i32_after(leaf, @"air.arg_type_size")));
-                        fld[@"nested_align"] = @(MAX(0, nvmtl_air_i32_after(leaf, @"air.arg_type_align_size")));
+                        fld[@"nested_size"] = @((NSUInteger)nsz);
+                        fld[@"nested_align"] = @((NSUInteger)nal);
                     }
                 }
                 [out addObject:fld];
@@ -2639,15 +2671,12 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
         i = j + 7;
     }
 }
-// Every member of the argument buffer at [[buffer(bufferIndex)]] as the function's AIR declares it, nested structs
-// flattened, and the buffer's size and alignment. The translator's argument_buffer_fields carry only the resources
-// a shader reaches; Metal's encoder also covers the constants and the nested structs (ImageIO's HDR converter sizes
-// and fills xdr::colorTransformIn, which has no top-level resource, through it).
-NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger bufferIndex, NSUInteger *size, NSUInteger *align)
+static NSArray<NSDictionary *> *nvmtl_air_argbuf_layout_from_ll(NSString *ll, NSString *fname, NSUInteger bufferIndex,
+                                                                NSUInteger *size, NSUInteger *align, BOOL *valid)
 {
     if (size) *size = 0;
     if (align) *align = 0;
-    NSString *ll = nvmtl_argument_air(fn), *fname = fn ? fn->_fname : nil;
+    if (valid) *valid = YES;
     if (!ll.length || !fname.length) return @[];
     NSMutableDictionary *nodes = [NSMutableDictionary new]; NSString *entryLine = nil; NSRange er = NSMakeRange(NSNotFound, 0);
     NSArray *needles = @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]];
@@ -2663,15 +2692,40 @@ NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger b
     if (erefs.count < 2) return @[];
     NSString *argsRef = [erefs[1] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"} "]];
     NSMutableArray *out = [NSMutableArray array];
+    BOOL ok = YES;
     for (NSString *ref in nvmtl_air_tuple_tokens(nodes[argsRef])) {
         NSString *line = nodes[ref];
         if ([line rangeOfString:@"!\"air.indirect_buffer\""].location == NSNotFound) continue;
         if (nvmtl_air_i32_after(line, @"air.location_index") != (NSInteger)bufferIndex) continue;
-        if (size) *size = (NSUInteger)MAX(0, nvmtl_air_i32_after(line, @"air.arg_type_size"));
-        if (align) *align = (NSUInteger)MAX(0, nvmtl_air_i32_after(line, @"air.arg_type_align_size"));
+        NSInteger sz = nvmtl_air_i32_after(line, @"air.arg_type_size");
+        NSInteger al = nvmtl_air_i32_after(line, @"air.arg_type_align_size");
+        if (sz < 0 || (NSUInteger)sz > kNvmtlMaxArgOff || al < 0 || (NSUInteger)al > kNvmtlMaxArgOff) { ok = NO; break; }
+        if (size) *size = (NSUInteger)sz;
+        if (align) *align = (NSUInteger)al;
         NSString *st = nvmtl_air_node_after(line, @"air.struct_type_info", 0, NULL);
-        if (st) nvmtl_air_argbuf_walk(nodes, st, 0, 0, 0, bufferIndex, out);
+        if (st) nvmtl_air_argbuf_walk(nodes, st, 0, 0, 0, bufferIndex, out, &ok);
         break;
+    }
+    if (valid) *valid = ok;
+    if (!ok) {
+        if (size) *size = 0;
+        if (align) *align = 0;
+        return @[];
+    }
+    return out;
+}
+// Every member of the argument buffer at [[buffer(bufferIndex)]] as the function's AIR declares it, nested structs
+// flattened, and the buffer's size and alignment. The translator's argument_buffer_fields carry only the resources
+// a shader reaches; Metal's encoder also covers the constants and the nested structs (ImageIO's HDR converter sizes
+// and fills xdr::colorTransformIn, which has no top-level resource, through it).
+NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger bufferIndex, NSUInteger *size, NSUInteger *align)
+{
+    BOOL fromMeta = NO, valid = YES;
+    NSString *ll = nvmtl_argument_air_ex(fn, &fromMeta), *fname = fn ? fn->_fname : nil;
+    NSArray<NSDictionary *> *out = nvmtl_air_argbuf_layout_from_ll(ll, fname, bufferIndex, size, align, &valid);
+    if (!valid && fromMeta) {
+        NSString *full = nvmtl_fn_air(fn);
+        out = nvmtl_air_argbuf_layout_from_ll(full, fname, bufferIndex, size, align, &valid);
     }
     return out;
 }
