@@ -65,7 +65,7 @@ enum : uint32_t {
 };
 static constexpr uint32_t kPl1MinW = 15, kPl1MaxW = 65;
 
-static int gOn = 0;              // debug.flmhpm.on: rescale active (set 20 s after boot, writable for A/B)
+static int gOn = 0;              // debug.flmhpm.on: enabled at route installation, writable for A/B
 static int gEpp = -1;            // debug.flmhpm.epp: AC EPP override 0..255, -1 keeps XCPM's
 static int gEppBat = -1;         // debug.flmhpm.epp_bat: battery EPP override 0..255, -1 keeps XCPM's
 static int gAcOnline = -1;       // debug.flmhpm.ac: 1=AC, 0=Battery, -1=unknown (event-driven via IOPMPowerSource)
@@ -477,9 +477,10 @@ static void idlePower(bool awake)
     IOLockUnlock(gIdleLock);
 }
 
-static void applyProfile(thread_call_param_t, thread_call_param_t)
+// Matching may invoke a callback synchronously. Keep it off the patcher's
+// thread. Until ExternalConnected is known the HWP policy inherits XCPM EPP.
+static void watchPowerSource(thread_call_param_t, thread_call_param_t call)
 {
-    if (!gPsLock) gPsLock = IOLockAlloc();
     if (gPsLock && !gPsMatchNotifier) {
         if (OSDictionary *match = IOService::serviceMatching("IOPMPowerSource")) {
             gPsMatchNotifier = IOService::addMatchingNotification(gIOMatchedNotification, match,
@@ -487,6 +488,14 @@ static void applyProfile(thread_call_param_t, thread_call_param_t)
             match->release();
         }
     }
+    thread_call_free(static_cast<thread_call_t>(call));
+}
+
+// Only the opt-in package changes belong to the 20 s checkpoint. Never
+// overwrite an early user override of debug.flmhpm.on here or on wake.
+static void applyPackageProfile(thread_call_param_t, thread_call_param_t call)
+{
+    thread_call_free(static_cast<thread_call_t>(call));
     if (gIdleLock) {
         IOLockLock(gIdleLock);
         if (!__atomic_load_n(&gIdleEpoch, __ATOMIC_RELAXED)) gBoot[2].publish(packagePoint());
@@ -495,7 +504,6 @@ static void applyProfile(thread_call_param_t, thread_call_param_t)
     if (gCstWant) gCst = cstSet(true);
     cstDescribe();
     (void)updatePl1();
-    if (gRoute == 1 && gTurboMax) __atomic_store_n(&gOn, 1, __ATOMIC_RELEASE);   // takes effect at XCPM's next request on each CPU
     int pl1Want = -1;
     const int curPl1 = readPl1(&pl1Want);
     SYSLOG("flmhpm", "profile: route %d (+0x%llx), rescale %d, turbo_max %u, ac %d, EPP(ac=%d,bat=%d), C8/C10 %d, msr_pl1 %dW (want %dW), idle table [%s]",
@@ -1016,12 +1024,20 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
 
     if (gRoute != 1) return;
     gPl1Lock = IOLockAlloc();
+    gPsLock = IOLockAlloc();
     gIdleLock = IOLockAlloc();
+    const uint64_t boot = mach_absolute_time();
     if (gIdleLock) {
-        gIdleWindow.begin(mach_absolute_time(), false);
+        gIdleWindow.begin(boot, false);
         gIdleCall = thread_call_allocate(idleCheckpoint, nullptr);
         idleCheckpoint(nullptr, nullptr);
     }
+    // Keep the first PC2 baseline unmodified. Every CPU picks up the new
+    // policy on its next local XCPM request, even if a call allocation fails.
+    if (gTurboMax) __atomic_store_n(&gOn, 1, __ATOMIC_RELEASE);
+    if (thread_call_t t = thread_call_allocate_with_options(watchPowerSource, nullptr, THREAD_CALL_PRIORITY_KERNEL, 0))
+        thread_call_enter1(t, t);
+    else SYSLOG("flmhpm", "power source unavailable, keeping XCPM EPP");
     sysctl_register_oid(&sysctl__debug_flmhpm);
     sysctl_register_oid(&sysctl__debug_flmhpm_on);
     sysctl_register_oid(&sysctl__debug_flmhpm_epp);
@@ -1060,12 +1076,11 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_smc);
     sysctl_register_oid(&sysctl__debug_flmhpm_kbd);
 
-    uint64_t dl = 0;
-    if (thread_call_t t = thread_call_allocate(applyProfile, nullptr)) {
-        clock_interval_to_deadline(20, kSecondScale, &dl);
-        thread_call_enter_delayed(t, dl);
-    }
-    SYSLOG("flmhpm", "route %d (+0x%llx), HWP %d pkg %d, idle table %s; profile in 20 s", gRoute, gRouteOff, gHasHwp, gHasHwpPkg,
+    if (thread_call_t t = thread_call_allocate_with_options(applyPackageProfile, nullptr, THREAD_CALL_PRIORITY_KERNEL, 0))
+        thread_call_enter1_delayed(t, t, FlmhIdle::Timeline::packageDeadline(boot));
+    else SYSLOG("flmhpm", "package profile and 20 s checkpoint unavailable");
+    SYSLOG("flmhpm", "route %d (+0x%llx), HWP %d pkg %d, rescale %d, idle table %s; package checkpoint at 20 s",
+           gRoute, gRouteOff, gHasHwp, gHasHwpPkg, __atomic_load_n(&gOn, __ATOMIC_RELAXED),
            gCstTablePtr ? "found" : "missing");
 }
 

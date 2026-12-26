@@ -83,6 +83,9 @@ struct Timeline {
     unsigned stage;
     bool wake;
 
+    static constexpr uint64_t packageDeadline(uint64_t boot) {
+        return boot + uint64_t(seconds[2]) * 1000 * Millisecond;
+    }
     void begin(uint64_t now, bool afterSleep) { start = now; stage = 0; wake = afterSleep; }
     void pause() { stage = 6; }
     uint64_t next() const {
@@ -91,8 +94,8 @@ struct Timeline {
     int take(uint64_t now) {
         if (stage >= 6 || now < next()) return -1;
         const int index = int(stage++);
-        // The initial profile owns the pre-activation point at boot. A wake
-        // observes 20 s without replaying the boot profile or its overrides.
+        // Boot samples 20 s immediately before C-state / PL1 changes. HWP
+        // is already live. Wake observes 20 s without replaying boot policy.
         if (!wake && stage == 2) ++stage;
         return index;
     }

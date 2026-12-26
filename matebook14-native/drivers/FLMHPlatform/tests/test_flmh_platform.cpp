@@ -557,7 +557,15 @@ static void testIdleWake() {
     w.begin(100, false);
     eq("initial checkpoint", w.take(100), 0);
     eq("no early callback", w.take(101) == -1, true);
+    FlmhHwpPolicy early{57, 45, 1, -1, 48, 128};
+    const auto turbo = req(4, 45, 45, 128);
+    eq("boot P-core scaling before power match", (early.target(turbo, 0) >> 8) & 255, 57);
+    eq("unknown boot supply keeps EPP", (early.target(turbo, 0) >> 24) & 255, 128);
+    early.ac = 1;
+    eq("AC boot demand", (early.target(turbo, 0) >> 24) & 255, 48);
     eq("boot 15s", w.take(w.next()), 1);
+    eq("package checkpoint anchored to first sample", Timeline::packageDeadline(100), 100 + 20000 * Millisecond);
+    eq("no second 20s sample", w.take(Timeline::packageDeadline(100)) == -1, true);
     eq("profile owns boot 20s", w.take(w.next()), 3);
     w.pause();
     eq("stale call cancelled", w.take(UINT64_MAX) == -1, true);
