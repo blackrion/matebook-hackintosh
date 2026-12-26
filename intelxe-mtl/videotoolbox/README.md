@@ -154,7 +154,8 @@ A rate rejection stays visible even when frames were produced.
 | `build.sh` | builds `libintelxeav1dec.dylib` against the shared FFmpeg and copies `libavcodec.63`/`libavutil.61` next to it, and `vtdec`, all ad-hoc signed |
 | `encoder/intelxevenc.c`, `encoder/vtencplugin.h` | the encoders; the encoder plug-in ABI (checked against Apple's x86_64 encoders) |
 | `encoder/build.sh`, `encoder/vtenctest.m` | builds `libintelxevenc.dylib`, `vtenctest` and `vtencq`; `vtenctest` drives a `VTCompressionSession` the way OBS/HandBrake/ffmpeg do (a new pixel buffer per frame, so no import cache hits) |
-| `ffmpeg/apply-patches.sh`, `ffmpeg/*.patch` | our FFmpeg 9.0.2 patches: the eight the released libraries (0.1.4) carry, then the later ones (`vulkan-decode-dpb-slots-below-maxDpbSlots`, `vulkan-exec-fence-reset-at-submit`, 13 Nov), in order (two files there are not applied: see the script) |
+| `build-stack.sh`, `verify-stack.sh`, `tests/stack_smoke.c` | Build the stack outside Git, validate Mach-O dependencies and signatures, and load both plug-ins and the requested FFmpeg codecs without a GPU |
+| `ffmpeg/apply-patches.sh`, `ffmpeg/*.patch` | Ordered 9.0.2 patches, including the later DPB and fence fixes and support for Xcode 26 and Vulkan-Headers 1.4.372 |
 | `ffmpeg/configure-shared.sh` | the FFmpeg 9.0.2 configuration: shared, LGPL only, AV1/H.264/HEVC/VP9 decoders + Vulkan hwaccels, Vulkan encoders |
 | `tests/vtdec.m`, `tests/vtq.m`, `tests/sbprobe.c` | decode through `VTDecompressionSession` (`--lib`: a test build in-process and its statistics line, `--md5`, `--async`, wall and CPU per picture); what VideoToolbox offers; what a sandboxed video service can reach |
 | `tests/h264parse_test.c`, `tests/h264/` | the direct path's H.264 parser against libavcodec, without a GPU: recorded streams and their golden files (`mkstreams.sh`, `mkgolden.py`), `run.sh [--conformance DIR]` (also the 185 JVT conformance streams of FFmpeg's FATE suite) |
@@ -168,6 +169,30 @@ A rate rejection stays visible even when frames were produced.
 | `tests/vcbench.m` | decode throughput the way Video Codec Test measures it (parallel sessions, its pixel formats), and hardware vs software checksums; `VCB_DUMP=<dir>` writes each picture's visible planes for `cmp -l` |
 
 ## Building
+
+On macOS x86_64, use Xcode 26, Vulkan-Headers 1.4.372, Meson and Ninja. From `intelxe-mtl/`:
+
+```sh
+OUT=/tmp/xe-vt
+MESA_INCLUDE="$PWD/external/Vulkan-Headers/include" videotoolbox/build-stack.sh "$OUT"
+(cd "$OUT" && shasum -a 256 -c SHA256SUMS)
+```
+
+Use a dedicated output directory outside any checkout. The script checks the pinned SHA-256 of both
+source archives in `$OUT/cache` on every run. It builds static PIC dav1d 1.5.2 for the AV1 software film
+grain fallback and shared LGPL FFmpeg 9.0.2. A private pkg-config shim exposes only the local archive.
+No system pkg-config, assembler or installed FFmpeg development libraries are needed. For diagnostics,
+`--without-dav1d` skips Meson, Ninja and the software fallback. Use the default for release builds.
+
+`$OUT/ffmpeg-build` holds the patched sources and build tree. The script reuses `$OUT/ffmpeg-install`
+when the manifest, SDK, compiler, Vulkan headers, scripts, patches and dav1d selection match. Both plug-ins
+and all three tools are rebuilt on every run. The signed copies in `$OUT` retain their production install
+names. Use `DYLD_LIBRARY_PATH="$OUT"` **on the harness process** together with `--lib` to test these copies.
+Nothing is installed by the script. To verify a staged bundle, run
+`videotoolbox/verify-stack.sh LIBRARY_DIRECTORY BIN_DIRECTORY`.
+
+The individual steps also work with an existing development prefix. For the default configuration supply a
+PIC static dav1d through `PKG_CONFIG_PATH`, or pass `--without-dav1d` to `configure-shared.sh`.
 
 ```sh
 videotoolbox/ffmpeg/apply-patches.sh <ffmpeg-9.0.2>          # the released set and the later patches, in order

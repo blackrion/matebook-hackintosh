@@ -16,7 +16,8 @@
 # HEVC streams with a 16-picture DPB aborted the decoding process on ANV) and ffmpeg-9.0.2-vulkan-exec-fence-reset-at-submit
 # (an execution that is never submitted no longer leaves its fence reset: a failed vkEndCommandBuffer hung the decoder).
 #
-# Not applied: ffmpeg-9.0.2-vulkan-encode-consecutive-b-frames.patch (the AV1/HEVC half of -all, which supersedes it)
+# Vulkan-Headers 1.4.372 removed VK_KHR_portability_subset. Check the header before
+# advertising it, probe SPIR-V headers only for swscale, and drop ld64's obsolete -single_module.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 cd "${1:?usage: apply-patches.sh <ffmpeg-9.0.2 source>}"
@@ -30,7 +31,8 @@ for p in \
     ffmpeg-9.0.2-vp9-release-the-hwaccel-picture-first \
     ffmpeg-9.0.2-vulkan-exec-frame-deps-keep-the-frames-context \
     ffmpeg-9.0.2-vulkan-decode-dpb-slots-below-maxDpbSlots \
-    ffmpeg-9.0.2-vulkan-exec-fence-reset-at-submit; do
+    ffmpeg-9.0.2-vulkan-exec-fence-reset-at-submit \
+    ffmpeg-9.0.2-darwin-vulkan-build; do
   patch -p1 --forward --no-backup-if-mismatch -s < "$HERE/$p.patch"
   echo "applied $p"
 done

@@ -9,15 +9,18 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${OUT:-$HERE/build}
 : "${FFMPEG_INSTALL:?}" "${MESA_INCLUDE:?}"
-SDK=${SDK:-/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk}
-CC="xcrun --sdk $SDK clang -isysroot $SDK -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -Wall -Wno-deprecated-declarations -fvisibility=hidden"
+SDK=${SDK:-$(xcrun --sdk macosx --show-sdk-path)}
+compile() {
+  xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 "${VT_DEBUG_FLAG:--g}" \
+    -Wall -Wno-deprecated-declarations -fvisibility=hidden "$@"
+}
 mkdir -p "$OUT"
-$CC -dynamiclib -o "$OUT/libintelxevenc.dylib" "$HERE/intelxevenc.c" -I"$FFMPEG_INSTALL/include" -I"$MESA_INCLUDE" \
+compile -dynamiclib -o "$OUT/libintelxevenc.dylib" "$HERE/intelxevenc.c" -I"$FFMPEG_INSTALL/include" -I"$MESA_INCLUDE" \
   -L"$FFMPEG_INSTALL/lib" -lavcodec -lavutil -install_name /Library/GPUBundles/nvmtl/libintelxevenc.dylib \
   -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOKit -framework IOSurface
-$CC -fobjc-arc -o "$OUT/vtenctest" "$HERE/vtenctest.m" -framework Foundation -framework CoreMedia -framework CoreVideo \
+compile -fobjc-arc -o "$OUT/vtenctest" "$HERE/vtenctest.m" -framework Foundation -framework CoreMedia -framework CoreVideo \
   -framework VideoToolbox -framework Metal
-$CC -fobjc-arc -o "$OUT/vtencq" "$HERE/../tests/vtencq.m" -framework Foundation -framework CoreMedia -framework CoreVideo \
+compile -fobjc-arc -o "$OUT/vtencq" "$HERE/../tests/vtencq.m" -framework Foundation -framework CoreMedia -framework CoreVideo \
   -framework VideoToolbox -framework Metal
 # the debug map (source and object paths of this machine) stays in the .dSYM next to it, not in the shipped library
 strip -S "$OUT/libintelxevenc.dylib"

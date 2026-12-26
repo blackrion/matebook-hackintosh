@@ -1,0 +1,20 @@
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -701,3 +701,5 @@
+     /* Misc or required by other extensions */
++#ifdef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+     { VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,               FF_VK_EXT_PORTABILITY_SUBSET     },
++#endif
+     { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,                  FF_VK_EXT_PUSH_DESCRIPTOR        },
+--- a/configure
++++ b/configure
+@@ -6179,3 +6179,3 @@
+         install_name_dir_default='$(SHLIBDIR)'
+-        SHFLAGS='-dynamiclib -Wl,-single_module -Wl,-install_name,$(INSTALL_NAME_DIR)/$(SLIBNAME_WITH_MAJOR),-current_version,$(LIBVERSION),-compatibility_version,$(LIBMAJOR)'
++        SHFLAGS='-dynamiclib -Wl,-install_name,$(INSTALL_NAME_DIR)/$(SLIBNAME_WITH_MAJOR),-current_version,$(LIBVERSION),-compatibility_version,$(LIBMAJOR)'
+         enabled x86_32 && append SHFLAGS -Wl,-read_only_relocs,suppress
+@@ -7858,3 +7858,3 @@
+-if enabled vulkan; then
++if enabled vulkan && enabled swscale; then
+     check_headers spirv-headers/spirv.h ||
+     check_headers spirv/unified1/spirv.h ||
