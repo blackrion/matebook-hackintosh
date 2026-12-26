@@ -12,7 +12,7 @@ namespace xepsr {
 // ---- DPCD addresses & bitfields (VESA eDP 1.4b / 1.5) -----------------------------------------------
 constexpr uint32_t DP_RECEIVER_ALPM_CAP = 0x02Eu;
 constexpr uint8_t  DP_ALPM_CAP          = 0x01u;
-constexpr uint8_t  DP_ALPM_AUX_LESS_CAP = 0x02u;
+constexpr uint8_t  DP_ALPM_AUX_LESS_CAP = 0x04u;
 
 constexpr uint32_t DP_PSR_SUPPORT = 0x070u;
 constexpr uint8_t  DP_PSR_NONE                     = 0x00u;
@@ -93,12 +93,13 @@ constexpr uint32_t kPsrIrqAll       = kPsrIrqPreEntry | kPsrIrqPostExit | kPsrIr
 constexpr uint32_t kPsr2Enable            = 1u << 31;
 constexpr uint32_t kPsr2SuTrackEnable     = 1u << 30;
 constexpr uint32_t kPsr2BlockCountMask    = 1u << 28;
-constexpr uint32_t kPsr2YCoordEnable      = 1u << 25;
+constexpr uint32_t kPsr2YCoordEnable      = 1u << 25; // Display 10-12 only. On MTL this selects prior-scanline SDP.
 constexpr uint32_t kPsr2StatusStateShift  = 28u;
 constexpr uint32_t kPsr2StatusStateMask   = 0xFu << kPsr2StatusStateShift;
 constexpr uint32_t kPsr2StateIdle         = 0u;
 constexpr uint32_t kPsr2StateDeepSleep    = 8u;
-constexpr uint32_t kPsr2StateSleep        = 9u;
+constexpr uint32_t kPsr2StateSleep        = 3u;
+constexpr uint32_t kPsr2StateFastSleep    = 7u;
 
 // VRR hardware mutual-exclusion bits (TRANS_VRR_CTL / TRANS_VRR_STATUS)
 constexpr uint32_t kVrrCtlEnableBit       = 1u << 31;
@@ -120,6 +121,10 @@ enum class Reason : uint32_t {
 	HwInaccessible,
 	AuxFailed,
 	DisableTimeout,
+	DcNotOff,
+	ReadbackFailed,
+	SourceError,
+	BlockedByOutput,
 };
 
 inline const char *reasonName(Reason r) {
@@ -133,6 +138,10 @@ inline const char *reasonName(Reason r) {
 	case Reason::HwInaccessible:         return "hw-inaccessible";
 	case Reason::AuxFailed:              return "aux-failed";
 	case Reason::DisableTimeout:         return "disable-timeout";
+	case Reason::DcNotOff:               return "dc-not-off";
+	case Reason::ReadbackFailed:         return "readback-failed";
+	case Reason::SourceError:            return "source-error";
+	case Reason::BlockedByOutput:        return "output-busy";
 	}
 	return "unknown";
 }
@@ -309,7 +318,7 @@ inline bool isIdleFromHardware(uint32_t psrCtl, uint32_t psrStatus,
 	}
 	if (psr2Ctl != ~0u && psr2Status != ~0u && (psr2Ctl & kPsr2Enable)) {
 		const uint32_t s2 = psr2State(psr2Status);
-		if (s2 == kPsr2StateDeepSleep || s2 == kPsr2StateSleep)
+		if (s2 == kPsr2StateDeepSleep || s2 == kPsr2StateSleep || s2 == kPsr2StateFastSleep)
 			return true;
 	}
 	return false;
