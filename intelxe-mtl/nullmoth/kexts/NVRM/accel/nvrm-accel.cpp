@@ -2096,10 +2096,29 @@ static SInt64 gCtmAccepted, gCtmInvalid, gCtmFailed, gCtmWithOffset;
 static SInt64 gDegammaAccepted, gDegammaFailed;
 static unsigned gGammaLogs = 0;
 static const OSSymbol *volatile gSymPipeDegamma = nullptr;
+static void nmxFreeDegamma(xehdr::DegammaRequest *req) { IOFree(req, sizeof *req); }
 struct NmxCtmSlot {
     xectm::Request v1;
     xectm::ExtendedRequest v2;
-    bool pending() const { return v1.version != 0u || v2.version != 0u; }
+    NmxColor::PendingDegamma degamma;
+    bool pending() const { return degamma.pending || v1.version != 0u || v2.version != 0u; }
+    void discard() {
+        if (!pending()) return;
+        degamma.discard(nmxFreeDegamma);
+        v1 = {};
+        v2 = {};
+    }
+    void take(NmxCtmSlot &src) {
+        degamma.take(src.degamma, nmxFreeDegamma);
+        v1 = src.v1;
+        v2 = src.v2;
+        src.v1 = {};
+        src.v2 = {};
+    }
+};
+// Synchronous rejection (including NVIOP_FAIL) drops anything not transferred to a worker.
+struct NmxTransactionColor : NmxCtmSlot {
+    ~NmxTransactionColor() { discard(); }
 };
 static bool nmxBoolProp(IOService *fb, const char *key)
 {
@@ -2155,7 +2174,7 @@ static NmxColor::DegammaAction nmxClassifyGammaTable(const IOAccelDisplayPipeGam
     }
     return act;
 }
-// Apply plane-0 linearization (dirty 0x04) and/or pipe pre-gamma (dirty 0x20) via Display 14's
+// Prepare plane-0 linearization (dirty 0x04) and pipe pre-gamma (dirty 0x20) for Display 14's
 // PRE_CSC_GAMC ("IntelXeFBPipeDegamma"). Matches macOS 26.7.3 KDK IOAcceleratorFamily2 +
 // AppleIntelICLLPGraphicsFramebuffer::PerformPlaneGammaTransaction semantics:
 //   - CoreDisplay sends NVK5_CAP_LINEARIZATION (type 0x8, planeMask=1) through set_plane_gamma_table(0)
@@ -2163,38 +2182,22 @@ static NmxColor::DegammaAction nmxClassifyGammaTable(const IOAccelDisplayPipeGam
 //   - Exact identity ramps and null/0-entry tables cleanly bypass/disable PRE_CSC_GAMMA_ENABLE.
 //   - Non-identity single-channel curves are loaded into IntelXeFB's 131-entry U3.24 PRE_CSC_GAMC.
 //   - Invalid/divergent-RGB/unsupported non-identity curves fail closed (color_unhandled++).
-static bool nmxApplyDegammaFromPlan(IOAccelDisplayPipeTransaction2 *txn, IOService *fb,
-                                    const NmxColor::ColorDirtyPlan &plan, unsigned long long dirty)
+static bool nmxPrepareDegammaFromPlan(IOAccelDisplayPipeTransaction2 *txn, IOService *fb,
+                                      const NmxColor::ColorDirtyPlan &plan, unsigned long long dirty,
+                                      NmxColor::PendingDegamma &pending)
 {
     const bool hwReady = gNmxUMA && fb && nmxU32Prop(fb, "IntelXeFBPipeDegammaSize") >= 2u;
     const bool ext = hwReady && nmxHdrReady(fb);
     xehdr::DegammaRequest *reqPlane = nullptr, *reqPipe = nullptr;
     unsigned nPlane = 0u, nPipe = 0u;
-    NmxColor::DegammaAction aPlane = NmxColor::DegammaAction::Disable;
-    NmxColor::DegammaAction aPipe  = NmxColor::DegammaAction::Disable;
-    if (plan.plane0Gamma)
-        aPlane = nmxClassifyGammaTable(txn->getPlaneGammaTable(0), ext, &reqPlane, &nPlane);
-    if (plan.pipePreGamma)
-        aPipe = nmxClassifyGammaTable(txn->getPipePreGammaTable(), ext, &reqPipe, &nPipe);
-
     bool usePlane = false;
-    const NmxColor::DegammaAction action =
-        NmxColor::resolveDualDegamma(plan.plane0Gamma, aPlane, plan.pipePreGamma, aPipe, usePlane);
+    const auto action = NmxColor::resolveTransactionDegamma(plan, gNmxUMA, [&](bool plane) {
+        return plane ? nmxClassifyGammaTable(txn->getPlaneGammaTable(0), ext, &reqPlane, &nPlane)
+                     : nmxClassifyGammaTable(txn->getPipePreGammaTable(), ext, &reqPipe, &nPipe);
+    }, usePlane);
     bool shouldCallFb = false;
     bool ok = NmxColor::applyDegammaPolicy(gNmxUMA, hwReady, action, shouldCallFb);
-    if (ok && shouldCallFb) {
-        const OSSymbol *sym = nmxPipeDegammaSym();
-        if (!sym) {
-            ok = false;
-        } else if (action == NmxColor::DegammaAction::LoadLut) {
-            xehdr::DegammaRequest *chosen = usePlane ? reqPlane : reqPipe;
-            ok = chosen && fb->callPlatformFunction(sym, false, chosen, nullptr, nullptr, nullptr) == kIOReturnSuccess;
-        } else {
-            // Explicit disable / identity bypass: count 0 reads only the 16-byte header (off stack).
-            struct { uint32_t version, flags, count, reserved; } off = { 1u, 0u, 0u, 0u };
-            ok = fb->callPlatformFunction(sym, false, &off, nullptr, nullptr, nullptr) == kIOReturnSuccess;
-        }
-    }
+    if (ok && shouldCallFb) pending = {usePlane ? reqPlane : reqPipe, true, plan.plane0Gamma, usePlane};
     if (ok && gGammaLogs < 20) {
         gGammaLogs++;
         const xehdr::DegammaRequest *chosen = usePlane ? reqPlane : reqPipe;
@@ -2211,23 +2214,33 @@ static bool nmxApplyDegammaFromPlan(IOAccelDisplayPipeTransaction2 *txn, IOServi
                  dirty, usePlane ? "plane0" : "pipe-pre", nLog, actName, (unsigned)shouldCallFb);
         }
     }
-    if (reqPlane) IOFree(reqPlane, sizeof *reqPlane);
-    if (reqPipe)  IOFree(reqPipe, sizeof *reqPipe);
-
-    if (shouldCallFb) OSAddAtomic64(1, ok ? &gDegammaAccepted : &gDegammaFailed);
-    else if (!ok)     OSAddAtomic64(1, &gDegammaFailed);
-
-    if (plan.plane0Gamma) {
-        if (!ok) OSAddAtomic64(1, &gPlaneGammaFailed);
-        else if (action == NmxColor::DegammaAction::LoadLut && usePlane) OSAddAtomic64(1, &gPlaneGammaLoaded);
-        else OSAddAtomic64(1, &gPlaneGammaIdentity);
-    }
+    if (reqPlane && reqPlane != pending.request) nmxFreeDegamma(reqPlane);
+    if (reqPipe && reqPipe != pending.request) nmxFreeDegamma(reqPipe);
+    if (!ok) OSAddAtomic64(1, &gDegammaFailed);
+    if (plan.plane0Gamma && !pending.pending) OSAddAtomic64(1, ok ? &gPlaneGammaIdentity : &gPlaneGammaFailed);
     return ok;
+}
+static void nmxCommitDegamma(IOService *fb, NmxColor::PendingDegamma &pending)
+{
+    if (!pending.pending) return;
+    const bool planeDirty = pending.planeDirty;
+    const bool loadPlane = pending.usePlane && pending.request;
+    const bool ok = pending.finish(true, [fb](xehdr::DegammaRequest *req) {
+        const OSSymbol *sym = nmxPipeDegammaSym();
+        if (!sym) return false;
+        struct { uint32_t version, flags, count, reserved; } off = {1u, 0u, 0u, 0u};
+        void *arg = req ? (void *)req : (void *)&off;
+        return fb->callPlatformFunction(sym, false, arg, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+    }, nmxFreeDegamma);
+    OSAddAtomic64(1, ok ? &gDegammaAccepted : &gDegammaFailed);
+    if (!ok) OSAddAtomic64(1, &gCntColorUnhandled);
+    if (planeDirty) OSAddAtomic64(1, !ok ? &gPlaneGammaFailed : loadPlane ? &gPlaneGammaLoaded : &gPlaneGammaIdentity);
 }
 static bool nmxPacked10Ready(IOService *fb) { return gNmxPacked10 && nmxBoolProp(fb, "IntelXeFBPacked10"); }
 static bool nmxPrepareCtm(IOAccelDisplayPipeTransaction2 *txn, IOService *fb, NmxCtmSlot &slot)
 {
-    slot = {};
+    slot.v1 = {};
+    slot.v2 = {};
     if (!nmxBoolProp(fb, "IntelXeFBPipeCtm")) return false;
     const xectm::Matrix m = txn->getPipeColorMatrix();
     const xectm::Args args = txn->getPipeColorMatrixArgs();
@@ -2245,9 +2258,10 @@ static bool nmxPrepareCtm(IOAccelDisplayPipeTransaction2 *txn, IOService *fb, Nm
     }
     return true;
 }
-static void nmxCommitCtm(IOService *fb, const NmxCtmSlot &slot)
+static void nmxCommitColor(IOService *fb, NmxCtmSlot &slot)
 {
     if (!fb) return;
+    nmxCommitDegamma(fb, slot.degamma);
     if (slot.v2.version == 2u) {
         xectm::ExtendedRequest ext = slot.v2;
         const bool ok = fb->callPlatformFunction("nmxPipeCtmV2", false, &ext, nullptr, nullptr, nullptr) == kIOReturnSuccess;
@@ -2343,7 +2357,7 @@ static void nmxApplyPipeColor(IOAccelDisplayPipeTransaction2 *txn, IOService *fb
     }
     const bool missedPlane1Gamma = plan.plane1Gamma;
     if (missedPlane1Gamma) OSAddAtomic64(1, &gPlaneGammaFailed);
-    const bool missedDegamma = plan.anyDegamma() && !nmxApplyDegammaFromPlan(txn, fb, plan, dirty);
+    const bool missedDegamma = plan.anyDegamma() && !nmxPrepareDegammaFromPlan(txn, fb, plan, dirty, ctm.degamma);
     const bool missedCtm = plan.pipeCtm && !nmxPrepareCtm(txn, fb, ctm);
     // dirty 0x200 (PreCSCLinearizationVID) carries vendor-private configurationID blobs (e.g. AppleIntelICLLP's
     // 0x80868A5000020001 0x4010-byte layout) which NMXAGDC does not advertise; keep 0x200 and 0x400 fail-closed.
@@ -2461,7 +2475,7 @@ static void nvAccelIopHome(IOService *fb, unsigned head);
 // Frame path stages 2 and 3 (B580): the frame is presented on a thread call after WindowServer's composite has finished
 // on the GPU, by a flip of the plane when the frame has a scan-out buffer, else by the copy below. Defined at the end.
 static bool nmxIopAsyncOn();
-static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, const NmxCtmSlot &ctm, uint64_t packedSeq);
+static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, NmxCtmSlot &ctm, uint64_t packedSeq);
 static bool nmxIopAsyncBusy(const void *pipe);
 static void nmxNotePresented(IOSurface *s);
 static uint64_t packedRecord(IOSurface *, unsigned, unsigned, IOAccelDisplayPipeTransaction2 *, bool, unsigned);
@@ -2587,7 +2601,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 
 #ifdef NMX_ACCEL
     // before the frame: a gamma-only transaction has no plane. A head without a pipe LUT (knob on) is never sent one.
-    NmxCtmSlot ctm = {};
+    NmxTransactionColor ctm = {};
     if (!nmxHeadSkips(head, kNmxCapGamma)) nmxApplyPipeColor(txn, fb, ctm);
     else if (gNmxUMA && !head && (txn->getTransactionDirtyBits() & 0x40)) {
         OSAddAtomic64(1, &gCtm);
@@ -2600,7 +2614,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 #ifdef NMX_ACCEL
     const uint64_t packedSeq = gNmxUMA ? packedRecord(s, 2, head, txn, ro != nullptr, 0) : 0;
     if (s) nmxObserveFormat(s->getPixelFormat(), true, false);
-    if (!s && !ro) nmxCommitCtm(fb, ctm);
+    if (!s && !ro) nmxCommitColor(fb, ctm);
 #endif
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
@@ -2629,7 +2643,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         IOReturn r = nvIopCopyOut(a, fb, head, (const volatile unsigned int *)vm->fKva, w, h, pitch, true);
         nmxCopyLock(false);
         if (packedSeq) gPacked.update(packedSeq, PackedTrace::Copy, 0, (unsigned)r);
-        if (XeBcs::home(r) && nmxHomeAfterCopy(fb, head)) nmxCommitCtm(fb, ctm);
+        if (XeBcs::home(r) && nmxHomeAfterCopy(fb, head)) nmxCommitColor(fb, ctm);
         return r;
 #else
         return nvIopCopyOut(a, fb, head, (const volatile unsigned int *)vm->fKva, w, h, pitch, true);
@@ -2638,7 +2652,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (s && nvAccelIopFlip(fb, head, s, this)) {
 #ifdef NMX_ACCEL
         if (packedSeq) gPacked.update(packedSeq, PackedTrace::Flip);
-        nmxCommitCtm(fb, ctm);
+        nmxCommitColor(fb, ctm);
 #endif
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
@@ -2669,7 +2683,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     IOReturn r = nvIopCopySurface(this, a, fb, head, s);
     nmxCopyLock(false);
     if (packedSeq && r) gPacked.update(packedSeq, PackedTrace::Copy, 0, (unsigned)r);
-    if (XeBcs::home(r) && nmxHomeAfterCopy(fb, head)) nmxCommitCtm(fb, ctm);
+    if (XeBcs::home(r) && nmxHomeAfterCopy(fb, head)) nmxCommitColor(fb, ctm);
     return r;
 #else
     return nvIopCopySurface(this, a, fb, head, s);
@@ -5962,8 +5976,16 @@ static IOSurface *nmxFinishTakeLocked(NMXIopAsync *e)
     traceFinishLocked(e);
     IOSurface *q = e->next;
     e->next = nullptr;
-    if (q) { if (gNmxUMA) e->packedSeq = e->nextPackedSeq; e->s = q; e->ctm = e->nextCtm; e->t0 = mach_absolute_time(); }
-    else { __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE); IOLockWakeup(gNmxAsLock, (event_t)&e->busy, false); }
+    if (q) {
+        if (gNmxUMA) e->packedSeq = e->nextPackedSeq;
+        e->s = q;
+        e->ctm.take(e->nextCtm);
+        e->t0 = mach_absolute_time();
+    } else {
+        e->ctm.discard();
+        __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
+        IOLockWakeup(gNmxAsLock, (event_t)&e->busy, false);
+    }
     return q;
 }
 // The frame in flight is done: the queued one (if any) becomes the worker's, else the worker is free; then the family
@@ -5999,7 +6021,7 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
     const bool mine = e->awaitFlip && cookie == e->cookie;
     const int kind = e->flipKind;
     const NmxFinishRoute route = nmxFinishRoute(mine, status, kind, e->next != nullptr, gNmxFinishDirect && !e->ctm.pending());
-    if (mine && status != 0) e->ctm = {};
+    if (mine && status != 0) e->ctm.discard();
     if (mine && e->deadline && kind == 2) {
         if (xev2::accepted(e->awaitFlip, e->cookie, cookie, status, kind)) {
             e->trace.v[NmxTrace::Live] = NmxTrace::ns(at);
@@ -6066,7 +6088,7 @@ static int nmxArm(NMXIopAsync *e, NMXScanout *r)
     IOLockLock(gNmxAsLock);
     if (e->cookie == r->cookie) e->awaitFlip = false;
     IOLockUnlock(gNmxAsLock);
-    if (rr == kIOReturnSuccess) { nmxCommitCtm(e->fb, e->ctm); return 0; }
+    if (rr == kIOReturnSuccess) { nmxCommitColor(e->fb, e->ctm); return 0; }
     if (r->op == 2) {
         OSAddAtomic64(1, &gCntNmxFlipRefused);
         NMXLOG("flip to GGTT 0x%x refused (0x%x) -- copying this frame", r->ggtt, (unsigned)rr);
@@ -6274,7 +6296,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     nmxCopyLock(false);
     if (e->packedSeq) gPacked.update(e->packedSeq, PackedTrace::Copy, 0, (unsigned)copied);
     if (!XeBcs::home(copied)) return false;
-    if (!gNmxEverFlipped || noFlip) { nmxCommitCtm(e->fb, e->ctm); return false; }
+    if (!gNmxEverFlipped || noFlip) { nmxCommitColor(e->fb, e->ctm); return false; }
     // the copy went into the firmware's surface, which is not on the panel while a slot is: home at the next vblank,
     // and the frame completes once it is live (it was written before the plane reads it, so it does not tear)
     NMXScanout r; bzero(&r, sizeof r);
@@ -6292,8 +6314,8 @@ static void nmxIopAsyncRun(void *p0, void *)
         if (!fin) e->s = nullptr;
         IOLockUnlock(gNmxAsLock);
         if (fin) {
-            // Only the matching successful completion retains its matrix.
-            nmxCommitCtm(e->fb, e->ctm);
+            // Only the matching successful completion retains its matrix and degamma request.
+            nmxCommitColor(e->fb, e->ctm);
             if (!nmxFinish(e, true)) return;
             continue;
         }
@@ -6349,7 +6371,7 @@ static void nmxVrrStampRegister(IOService *fb, NMXIopAsync *e, unsigned head)
     gNmxStampReg[head] = true;   // an older framebuffer without the call: asked once
     if (r != kIOReturnSuccess) ALOG("nmx: head %u: framebuffer takes no VRR time stamps (0x%x)", head, (unsigned)r);
 }
-static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, const NmxCtmSlot &ctm, uint64_t packedSeq)
+static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, NmxCtmSlot &ctm, uint64_t packedSeq)
 {
     // A packed10 / FP16 frame has no BGRA copy fallback. Check a usable binding before
     // acknowledging the transaction and revalidate it after the producer wait.
@@ -6385,6 +6407,8 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
         e->awaitFlip = false; e->finishPending = false; e->cookie++;
         if (gNmxUMA && e->next) gPacked.update(e->nextPackedSeq, PackedTrace::Reject, 0, 5);
         drop = e->next; e->next = nullptr;
+        e->ctm.discard();
+        e->nextCtm.discard();
         __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
         IOLockWakeup(gNmxAsLock, (event_t)&e->busy, false);
         lost = true;
@@ -6414,7 +6438,7 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
             e->nextPackedSeq = packedSeq;
             gPacked.update(packedSeq, PackedTrace::Async);
         }
-        e->next = s; e->nextCtm = ctm;
+        e->next = s; e->nextCtm.take(ctm);
         IOLockUnlock(gNmxAsLock);
         OSAddAtomic64(1, &gCntNmxQueued);
         if (old) { OSAddAtomic64(1, &gCntNmxDrop); ((OSObject *)old)->release(); }
@@ -6423,7 +6447,7 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     }
     ((OSObject *)s)->retain();
     if (gNmxUMA) { e->packedSeq = packedSeq; gPacked.update(packedSeq, PackedTrace::Async); }
-    e->pipe = pipe; e->fb = fb; e->head = head; e->s = s; e->ctm = ctm; e->t0 = mach_absolute_time();
+    e->pipe = pipe; e->fb = fb; e->head = head; e->s = s; e->ctm.take(ctm); e->t0 = mach_absolute_time();
     __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
     IOLockUnlock(gNmxAsLock);
     nmxVrrStampRegister(fb, e, head);

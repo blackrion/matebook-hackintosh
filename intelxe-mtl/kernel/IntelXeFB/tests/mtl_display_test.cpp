@@ -63,14 +63,6 @@ static void modeInfo() {
 	// Scaler capability: UMA advertises up+downscale for smaller HiDPI presets; BMG stays downscale-only
 	assert(scalerFeatures(false) == kIOScaleCanDownSamplePixels);
 	assert(scalerFeatures(true) == (kIOScaleCanDownSamplePixels | kIOScaleCanUpSamplePixels));
-	// Diagnostic NVRAM writes: default off, enabled only via explicit debug boot-arg
-	assert(!nvramDiagEnabled(false, false, 0));
-	assert(!nvramDiagEnabled(false, true, 0));
-	assert(!nvramDiagEnabled(false, true, 2));
-	assert(!nvramDiagEnabled(false, false, 1));
-	assert(nvramDiagEnabled(true, false, 0));
-	assert(nvramDiagEnabled(false, true, 1));
-	assert(nvramDiagEnabled(true, true, 0));
 	assert(!strcmp(packedBlock(true, true, false, true, true), "slots"));
 	unsigned id = 7, attempts = 0;
 	uint32_t extension = 900;

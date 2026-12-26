@@ -90,10 +90,4 @@ inline uintptr_t ditherControl(bool native10Bpc, bool ditherOn) {
 inline uint32_t scalerFeatures(bool uma) {
 	return kIOScaleCanDownSamplePixels | (uma ? kIOScaleCanUpSamplePixels : 0u);
 }
-
-// Boot/shutdown diagnostic NVRAM writes are off by default to avoid SPI flash wear on every boot/shutdown;
-// opt in explicitly with -intelxefb_nvram_diag or intelxefb_nvram_diag=1.
-inline bool nvramDiagEnabled(bool flagArg, bool valuePresent, int valueArg) {
-	return flagArg || (valuePresent && valueArg == 1);
-}
 } // namespace xefbmode

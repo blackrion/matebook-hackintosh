@@ -105,6 +105,8 @@ enum class Reason : uint8_t {
 	VerifyUnderrun,
 	VerifyDpcdLost,
 	RuntimeUnderrun,
+	RollbackFailed,
+	RollbackUnavailable,
 };
 
 inline const char *reasonName(Reason r) {
@@ -140,6 +142,8 @@ inline const char *reasonName(Reason r) {
 	case Reason::VerifyUnderrun:    return "verify-underrun";
 	case Reason::VerifyDpcdLost:    return "verify-dpcd-lost";
 	case Reason::RuntimeUnderrun:   return "runtime-underrun";
+	case Reason::RollbackFailed:    return "rollback-failed";
+	case Reason::RollbackUnavailable: return "rollback-unavailable";
 	}
 	return "unknown";
 }
@@ -279,7 +283,7 @@ inline bool evaluateAdmission(const AdmissionInput &in, Plan &out) {
 	if (!in.isUma)          { out.reason = Reason::NotUma;          return false; }
 	if (!in.isInternal)     { out.reason = Reason::NotInternal;     return false; }
 	if (in.pipe != 0)       { out.reason = Reason::NotPipeA;        return false; }
-	if (!in.live || !(in.transconf & kEnable)) { out.reason = Reason::NotLive; return false; }
+	if (!in.live || in.transconf == ~0u || (in.transconf & (kEnable | kTransconfState)) != (kEnable | kTransconfState)) { out.reason = Reason::NotLive; return false; }
 	if (in.dscActive)       { out.reason = Reason::DscActive;       return false; }
 	const bool vrrCtlEnabled = (in.vrrCtl & kEnable) != 0u;
 	const bool fixedVrrTg = vrrCtlEnabled &&
@@ -306,8 +310,17 @@ inline bool evaluateAdmission(const AdmissionInput &in, Plan &out) {
 	}
 	out.lanes = lanes;
 
+	const uint32_t tu = ((in.dataM & kTuSizeMask) >> kTuSizeShift) + 1u;
+	const uint32_t m = in.dataM & kDataMNMask;
+	const uint32_t n = in.dataN & kDataMNMask;
+	if (tu < 32u || tu > 64u || !m || !n || m >= n || in.dataN == ~0u) {
+		out.reason = Reason::InvalidDataMN;
+		return false;
+	}
+	if (in.pipeMisc == ~0u) { out.reason = Reason::VerifyRegMismatch; return false; }
 	const uint32_t curBpc = in.ddiFuncCtl & kFuncBpcMask;
 	if (curBpc == kFuncBpc10 && (in.msaMisc & kMsaRgbCheckMask) == kMsaBpc10) {
+		if (m * 100ull > n * (uint64_t)kMaxLinkUtilPct) { out.reason = Reason::LinkBwExceeded; return false; }
 		out.reason = Reason::Already10Bpc;
 		out.targetDdiFuncCtl = in.ddiFuncCtl;
 		out.targetMsaMisc    = in.msaMisc;
@@ -325,13 +338,6 @@ inline bool evaluateAdmission(const AdmissionInput &in, Plan &out) {
 		return false;
 	}
 
-	const uint32_t tu = ((in.dataM & kTuSizeMask) >> kTuSizeShift) + 1u;
-	const uint32_t m8 = in.dataM & kDataMNMask;
-	const uint32_t n  = in.dataN & kDataMNMask;
-	if (tu < 32u || tu > 64u || !m8 || !n || m8 >= n) {
-		out.reason = Reason::InvalidDataMN;
-		return false;
-	}
 	uint32_t targetDataM = 0;
 	if (!scaleDataM8To10(in.dataM, in.dataN, kMaxLinkUtilPct, targetDataM)) {
 		out.reason = Reason::LinkBwExceeded;
@@ -349,7 +355,14 @@ inline bool evaluateAdmission(const AdmissionInput &in, Plan &out) {
 	return true;
 }
 
+struct FifoSample {
+	uint32_t iir;
+	uint32_t under;
+};
+
 struct State {
+	uint32_t  underBase = 0;
+	bool      cursorManaged = false; // Only cursorPark(false) may restore a driver-owned cursor.
 	bool      optIn = false;
 	bool      active = false;
 	bool      rolledBack = false;
@@ -374,6 +387,7 @@ struct State {
 	// (including blanked wake followed by unblank) always re-verifies or re-applies 10-bpc,
 	// while preserving rolledBack lockout and rollback counters.
 	void onSuspend() {
+		saved = {}; // Firmware may retrain the link. Never replay a pre-suspend M/N.
 		active = false;
 		settled = false;
 	}
@@ -413,8 +427,8 @@ inline PlaneSnapshot capturePlanes(Rd rd) {
 // program fixed VMIN/VMAX/FLIPLINE -> TRANS_PUSH (EN) -> TRANS_VRR_CTL (ENABLE) -> TRANS_PUSH (EN|SEND)
 // -> wait for VRR_STATUS_VRR_EN_LIVE (bit 27). Used to atomically restore GOP Fixed-RR VRR TG on rollback.
 template<class Rd, class Wr, class WaitBits>
-inline void restoreFixedVrrTg(const SavedRegs &saved, Rd rd, Wr wr, WaitBits waitBits) {
-	if (!saved.vrrWasOn) return;
+inline bool restoreFixedVrrTg(const SavedRegs &saved, Rd rd, Wr wr, WaitBits waitBits) {
+	if (!saved.vrrWasOn) return true;
 	wr(kRegTransVrrVmin, saved.vrrVmin);
 	wr(kRegTransVrrVmax, saved.vrrVmax);
 	wr(kRegTransVrrFlipline, saved.vrrFlipline);
@@ -424,7 +438,7 @@ inline void restoreFixedVrrTg(const SavedRegs &saved, Rd rd, Wr wr, WaitBits wai
 	(void)rd(kRegTransVrrCtl);
 	wr(kRegTransPush, pushEn | kTransPushSend);
 	(void)rd(kRegTransPush);
-	(void)waitBits(kRegTransVrrStatus, kVrrStatusEnLive, kVrrStatusEnLive, kVrrOnTimeoutUs);
+	return waitBits(kRegTransVrrStatus, kVrrStatusEnLive, kVrrStatusEnLive, kVrrOnTimeoutUs);
 }
 
 // Atomically restore the saved GOP 8-bpc register set using the safe Display 14.00 transcoder sequence
@@ -432,17 +446,18 @@ inline void restoreFixedVrrTg(const SavedRegs &saved, Rd rd, Wr wr, WaitBits wai
 template<class Rd, class Wr, class WaitBits, class WaitVblank>
 inline bool rollbackBpc10WithPlanes(State &state, Reason why, bool planeWide, const PlaneSnapshot &ps,
                                     Rd rd, Wr wr, WaitBits waitBits, WaitVblank waitVblank) {
+	state.active = false;
+	state.rolledBack = true; // Lock out retries even when the restore cannot complete.
+	state.settled = false;
 	if (!state.saved.valid) {
-		state.active = false;
-		state.rolledBack = true;
-		state.settled = false;
-		state.reason = why;
-		++state.rollbacks;
+		state.reason = Reason::RollbackUnavailable;
 		return false;
 	}
-
+	++state.rollbacks;
+	state.reason = Reason::RollbackFailed;
 	const uint32_t curTrans = rd(kRegTransconf);
-	if (curTrans != 0xFFFFFFFFu && (curTrans & (kEnable | kTransconfState))) {
+	if (curTrans == ~0u) return false;
+	if (curTrans & (kEnable | kTransconfState)) {
 		const uint32_t livePlane = rd(kRegPlaneCtl1);
 		const uint32_t liveCur   = rd(kRegCurCntr);
 		const bool livePlaneOn   = (livePlane != 0xFFFFFFFFu) && ((livePlane & kEnable) != 0u);
@@ -455,24 +470,25 @@ inline bool rollbackBpc10WithPlanes(State &state, Reason why, bool planeWide, co
 			wr(kRegPlaneCtl1, livePlane & ~kEnable);
 			wr(kRegPlaneSurf1, ps.planeSurf);
 		}
-		if (livePlaneOn || liveCurOn) (void)waitVblank(50u);
-
-		// Display 14.00 BSpec: disable VRR TG before TRANSCONF off if currently enabled.
-		const uint32_t liveVrrCtl = rd(kRegTransVrrCtl);
-		if (liveVrrCtl != 0xFFFFFFFFu && (liveVrrCtl & kEnable) != 0u) {
-			wr(kRegTransVrrCtl, liveVrrCtl & ~kEnable);
-			(void)rd(kRegTransVrrCtl);
-			(void)waitBits(kRegTransVrrStatus, kVrrStatusEnLive, 0u, kVrrOffTimeoutUs);
-			const uint32_t livePush = rd(kRegTransPush);
-			if (livePush != 0xFFFFFFFFu) {
-				wr(kRegTransPush, livePush & ~(kTransPushEn | kTransPushSend));
-				(void)rd(kRegTransPush);
-			}
-		}
-
-		wr(kRegTransconf, curTrans & ~kEnable);
-		(void)waitBits(kRegTransconf, kTransconfState, 0u, 100000u);
+		if ((livePlaneOn || liveCurOn) && !waitVblank(50u)) return false;
 	}
+
+	// A cleared enable request does not prove the timing generator has stopped.
+	const uint32_t liveVrrCtl = rd(kRegTransVrrCtl);
+	if (liveVrrCtl == ~0u) return false;
+	if (liveVrrCtl & kEnable) {
+		wr(kRegTransVrrCtl, liveVrrCtl & ~kEnable);
+		(void)rd(kRegTransVrrCtl);
+	}
+	if (!waitBits(kRegTransVrrStatus, kVrrStatusEnLive, 0u, kVrrOffTimeoutUs)) return false;
+	if (liveVrrCtl & kEnable) {
+		const uint32_t livePush = rd(kRegTransPush);
+		if (livePush == ~0u) return false;
+		wr(kRegTransPush, livePush & ~(kTransPushEn | kTransPushSend));
+		(void)rd(kRegTransPush);
+	}
+	if (curTrans & (kEnable | kTransconfState)) wr(kRegTransconf, curTrans & ~kEnable);
+	if (!waitBits(kRegTransconf, kTransconfState, 0u, 100000u)) return false;
 
 	const uint32_t restoreMisc = pipeMiscFor8Bpc(state.saved.pipeMisc, planeWide);
 	wr(kRegTransDdiFunc, state.saved.ddiFuncCtl & ~kEnable);
@@ -494,31 +510,24 @@ inline bool rollbackBpc10WithPlanes(State &state, Reason why, bool planeWide, co
 
 	wr(kRegTransconf, (state.saved.transconf & ~kTransconfState) | kEnable);
 	(void)rd(kRegTransconf);
-	const bool liveBack = waitBits(kRegTransconf, kTransconfState, kTransconfState, 100000u);
-	if (liveBack && state.saved.vrrWasOn) {
-		// Re-enable GOP Fixed-RR VRR TG while planes are still off (0 FIFO underrun risk).
-		restoreFixedVrrTg(state.saved, rd, wr, waitBits);
-	}
+	if (!waitBits(kRegTransconf, kTransconfState, kTransconfState, 100000u)) return false;
+	if (!restoreFixedVrrTg(state.saved, rd, wr, waitBits)) return false;
 
 	if (ps.planeWasOn) {
 		wr(kRegPlaneCtl1, ps.planeCtl);
 		wr(kRegPlaneSurf1, ps.planeSurf);
 	}
-	if (ps.curWasOn) {
+	if (ps.curWasOn && !state.cursorManaged) {
 		wr(kRegCurCntr, ps.curCntr);
 		wr(kRegCurPos, ps.curPos);
 		wr(kRegCurBase, ps.curBase);
 	}
-	if (liveBack && (ps.planeWasOn || ps.curWasOn)) (void)waitVblank(50u);
+	if ((ps.planeWasOn || ps.curWasOn) && !waitVblank(50u)) return false;
 	wr(kRegDePipeIir, kPipeFifoUnderrun);
 	(void)rd(kRegDePipeIir);
 
-	state.active = false;
-	state.rolledBack = true;
-	state.settled = false;
 	state.reason = why;
-	++state.rollbacks;
-	return liveBack;
+	return true;
 }
 
 template<class Rd, class Wr, class WaitBits, class WaitVblank>
@@ -531,9 +540,10 @@ inline bool rollbackBpc10(State &state, Reason why, bool planeWide,
 // Execute Display 14.00 BSpec safe transcoder BPC=8 -> BPC=10 (dither=0) reconfiguration with
 // full pre-check, live verification, and automatic atomic rollback on any timeout/underrun/link-loss.
 // DDI_BUF_CTL, PORT_BUF_CTL1, PHY/PLL, link rate/lanes, LINK_M/N, and eDP backlight stay powered.
-template<class Rd, class Wr, class WaitBits, class WaitVblank, class CheckDpcd>
+template<class Rd, class Wr, class WaitBits, class WaitVblank, class CheckDpcd, class SampleFifo>
 inline bool applyBpc10(State &state, const AdmissionInput &in, bool planeWide,
-                       Rd rd, Wr wr, WaitBits waitBits, WaitVblank waitVblank, CheckDpcd checkDpcd) {
+                       Rd rd, Wr wr, WaitBits waitBits, WaitVblank waitVblank, CheckDpcd checkDpcd,
+                       SampleFifo sampleFifo) {
 	state.optIn   = in.optIn;
 	state.edidBpc = in.edidBpc;
 
@@ -544,33 +554,71 @@ inline bool applyBpc10(State &state, const AdmissionInput &in, bool planeWide,
 	if (!evaluateAdmission(gated, plan)) {
 		state.active = false;
 		state.settled = false;
-		state.reason = plan.reason;
+		if (!gated.rolledBack || (state.reason != Reason::RollbackFailed && state.reason != Reason::RollbackUnavailable))
+			state.reason = plan.reason;
 		return false;
 	}
 	state.lanes = plan.lanes;
 
-	// Link is already 10-bpc RGB without DSC (e.g. firmware preserved across wake): no transcoder cycle needed.
-	if (plan.reason == Reason::Already10Bpc) {
-		const uint32_t curMisc = rd(kRegPipeMisc);
-		const uint32_t wantMisc = pipeMiscFor10Bpc(curMisc);
-		if (curMisc != 0xFFFFFFFFu && curMisc != wantMisc) wr(kRegPipeMisc, wantMisc);
+	const PlaneSnapshot ps = capturePlanes(rd);
+	// The IRQ handler may acknowledge IIR between frames. Sample both sources under
+	// its lock and carry this same baseline into the runtime guard.
+	auto verify = [&]() -> Reason {
+		state.underBase = sampleFifo(true).under;
+		const uint32_t f0 = rd(kRegFrmCount);
+		for (unsigned i = 0; i < 3u; ++i)
+			if (!waitVblank(25u)) return Reason::VerifyFrameStall;
+		const uint32_t f1 = rd(kRegFrmCount);
+		const uint32_t conf = rd(kRegTransconf);
+		if (conf == ~0u || (conf & (kEnable | kTransconfState)) != (kEnable | kTransconfState))
+			return Reason::VerifyTransOff;
+		if (rd(kRegTransDdiFunc) != plan.targetDdiFuncCtl || rd(kRegTransMsaMisc) != plan.targetMsaMisc ||
+		    (rd(kRegPipeMisc) & kPipeMiscColorMask) != kPipeMiscBpc10 ||
+		    rd(kRegTransDataM1) != plan.targetDataM || rd(kRegTransDataN1) != plan.targetDataN)
+			return Reason::VerifyRegMismatch;
+		if (f0 == ~0u || f1 == ~0u || (uint32_t)(f1 - f0) < 3u) return Reason::VerifyFrameStall;
+		const FifoSample end = sampleFifo(false);
+		if (end.under != state.underBase || (end.iir & kPipeFifoUnderrun)) return Reason::VerifyUnderrun;
+		if (!checkDpcd(plan.lanes)) return Reason::VerifyDpcdLost;
+		state.activeSinceFrame = f1;
+		return Reason::Ok;
+	};
+	auto verifyAndPublish = [&]() {
+		const Reason fail = verify();
+		if (fail != Reason::Ok) {
+			if (state.saved.valid) {
+				rollbackBpc10WithPlanes(state, fail, planeWide, ps, rd, wr, waitBits, waitVblank);
+			} else {
+				if (in.pipeMisc != plan.targetPipeMisc) wr(kRegPipeMisc, in.pipeMisc);
+				state.active = state.settled = false;
+				state.reason = fail;
+			}
+			return false;
+		}
 		state.active = true;
-		state.settled = true;
-		state.reason = Reason::Ok;
+		state.settled = false;
+		state.reason = state.saved.valid ? Reason::Ok : Reason::RollbackUnavailable;
 		return true;
+	};
+	if (plan.reason == Reason::Already10Bpc) {
+		// Only reuse an 8-bpc snapshot for the same link within this power cycle.
+		uint32_t scaled = 0;
+		if (!state.active || (state.saved.ddiFuncCtl & ~kFuncBpcMask) != (in.ddiFuncCtl & ~kFuncBpcMask) ||
+		    state.saved.dataN != in.dataN || !scaleDataM8To10(state.saved.dataM, in.dataN, kMaxLinkUtilPct, scaled) ||
+		    scaled != in.dataM) state.saved = {};
+		if (in.pipeMisc != plan.targetPipeMisc) wr(kRegPipeMisc, plan.targetPipeMisc);
+		return verifyAndPublish();
 	}
 
 	++state.attempts;
 	state.saved = plan.saved;
-
-	const PlaneSnapshot ps = capturePlanes(rd);
 
 	auto restorePlanesOnly = [&]() {
 		if (ps.planeWasOn) {
 			wr(kRegPlaneCtl1, ps.planeCtl);
 			wr(kRegPlaneSurf1, ps.planeSurf);
 		}
-		if (ps.curWasOn) {
+		if (ps.curWasOn && !state.cursorManaged) {
 			wr(kRegCurCntr, ps.curCntr);
 			wr(kRegCurPos, ps.curPos);
 			wr(kRegCurBase, ps.curBase);
@@ -614,11 +662,12 @@ inline bool applyBpc10(State &state, const AdmissionInput &in, bool planeWide,
 				wr(kRegTransVrrCtl, vrrBase);
 			}
 			(void)rd(kRegTransVrrCtl);
-			restorePlanesOnly();
+			const bool restored = waitBits(kRegTransVrrStatus, kVrrStatusEnLive, kVrrStatusEnLive, kVrrOnTimeoutUs);
+			if (restored) restorePlanesOnly();
 			state.active = false;
 			state.rolledBack = true;
 			state.settled = false;
-			state.reason = Reason::VrrOffTimeout;
+			state.reason = restored ? Reason::VrrOffTimeout : Reason::RollbackFailed;
 			++state.rollbacks;
 			return false;
 		}
@@ -634,14 +683,13 @@ inline bool applyBpc10(State &state, const AdmissionInput &in, bool planeWide,
 		// Transcoder did not go idle; restore TRANSCONF, GOP VRR TG (if originally on) & planes without touching DDI/DATA_M.
 		wr(kRegTransconf, (plan.saved.transconf & ~kTransconfState) | kEnable);
 		(void)rd(kRegTransconf);
-		if (plan.saved.vrrWasOn) {
-			restoreFixedVrrTg(plan.saved, rd, wr, waitBits);
-		}
-		restorePlanesOnly();
+		const bool restored = waitBits(kRegTransconf, kTransconfState, kTransconfState, 100000u) &&
+		                      restoreFixedVrrTg(plan.saved, rd, wr, waitBits);
+		if (restored) restorePlanesOnly();
 		state.active = false;
 		state.rolledBack = true;
 		state.settled = false;
-		state.reason = Reason::TransOffTimeout;
+		state.reason = restored ? Reason::TransOffTimeout : Reason::RollbackFailed;
 		++state.rollbacks;
 		return false;
 	}
@@ -677,47 +725,12 @@ inline bool applyBpc10(State &state, const AdmissionInput &in, bool planeWide,
 
 	// Step 5: Re-enable planes and wait 1 VBlank for plane latch.
 	restorePlanesOnly();
-	if (ps.planeWasOn || ps.curWasOn) (void)waitVblank(50u);
-
-	// Step 6: Clear any transition FIFO underrun (W1C), then verify 3 live frames with 0 underruns + DPCD lock.
-	wr(kRegDePipeIir, kPipeFifoUnderrun);
-	(void)rd(kRegDePipeIir);
-	const uint32_t f0 = rd(kRegFrmCount);
-	for (unsigned i = 0; i < 3u; ++i) (void)waitVblank(25u);
-	const uint32_t f1    = rd(kRegFrmCount);
-	const uint32_t conf  = rd(kRegTransconf);
-	const uint32_t ddi   = rd(kRegTransDdiFunc);
-	const uint32_t msa   = rd(kRegTransMsaMisc);
-	const uint32_t misc  = rd(kRegPipeMisc);
-	const uint32_t dm    = rd(kRegTransDataM1);
-	const uint32_t iir   = rd(kRegDePipeIir);
-
-	Reason fail = Reason::Ok;
-	if ((conf & (kEnable | kTransconfState)) != (kEnable | kTransconfState)) {
-		fail = Reason::VerifyTransOff;
-	} else if ((ddi & (kEnable | kFuncBpcMask)) != (kEnable | kFuncBpc10) ||
-	           (msa & kMsaRgbCheckMask) != kMsaBpc10 ||
-	           (misc & kPipeMiscColorMask) != kPipeMiscBpc10 ||
-	           dm != plan.targetDataM) {
-		fail = Reason::VerifyRegMismatch;
-	} else if ((uint32_t)(f1 - f0) < 2u) {
-		fail = Reason::VerifyFrameStall;
-	} else if ((iir & kPipeFifoUnderrun) != 0u) {
-		fail = Reason::VerifyUnderrun;
-	} else if (!checkDpcd(plan.lanes)) {
-		fail = Reason::VerifyDpcdLost;
-	}
-
-	if (fail != Reason::Ok) {
-		(void)rollbackBpc10WithPlanes(state, fail, planeWide, ps, rd, wr, waitBits, waitVblank);
+	if ((ps.planeWasOn || ps.curWasOn) && !waitVblank(50u)) {
+		rollbackBpc10WithPlanes(state, Reason::VerifyFrameStall, planeWide, ps, rd, wr, waitBits, waitVblank);
 		return false;
 	}
 
-	state.active = true;
-	state.settled = false;
-	state.activeSinceFrame = f1;
-	state.reason = Reason::Ok;
-	return true;
+	return verifyAndPublish();
 }
 
 } // namespace xebpc10

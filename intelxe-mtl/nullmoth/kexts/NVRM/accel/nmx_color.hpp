@@ -128,10 +128,8 @@ inline DegammaAction classifyAndPackDegamma(bool hasTable, uint32_t count, bool 
     return DegammaAction::LoadLut;
 }
 
-// Resolve a transaction that carries plane-0 gamma (dirty 0x04), pipe pre-gamma (dirty 0x20), or both.
-// Display 14 provides a single PRE_CSC_GAMC hardware block per pipe:
-//   - If only one source is dirty, select it directly.
-//   - If both are dirty and either is Invalid -> fail closed (Invalid).
+// Resolve the effective sources for a single PRE_CSC_GAMC block. Presence includes inherited tables.
+//   - If either effective source is Invalid -> fail closed (Invalid).
 //   - If both are non-identity LoadLut -> fail closed (Invalid; cannot silently drop one curve).
 //   - If one is LoadLut and the other is Disable/BypassIdentity -> select the LoadLut source.
 //   - If both are Disable/BypassIdentity -> Disable if both Disable, else BypassIdentity.
@@ -154,6 +152,49 @@ inline DegammaAction resolveDualDegamma(bool hasPlane0, DegammaAction plane0,
         ? DegammaAction::Disable
         : DegammaAction::BypassIdentity;
 }
+
+// Dirty bits trigger evaluation. On UMA the transaction already contains the other
+// source inherited from fCurrentState. Leave BMG's dirty-only validation unchanged.
+template<class Classify>
+inline DegammaAction resolveTransactionDegamma(const ColorDirtyPlan &plan, bool uma, Classify classify,
+                                              bool &usePlane) {
+    usePlane = false;
+    if (!plan.anyDegamma()) return DegammaAction::Disable;
+    const bool plane = uma || plan.plane0Gamma;
+    const bool pipe = uma || plan.pipePreGamma;
+    const auto a = plane ? classify(true) : DegammaAction::Disable;
+    const auto b = pipe ? classify(false) : DegammaAction::Disable;
+    return resolveDualDegamma(plane, a, pipe, b, usePlane);
+}
+
+// A frame owns its packed request until the matching present succeeds or is discarded.
+// A pending null request means an explicit disable, distinct from an unchanged frame.
+struct PendingDegamma {
+    xehdr::DegammaRequest *request;
+    bool pending, planeDirty, usePlane;
+
+    template<class Release>
+    void discard(Release release) {
+        finish(false, [](xehdr::DegammaRequest *) { return false; }, release);
+    }
+
+    template<class Release>
+    void take(PendingDegamma &src, Release release) {
+        discard(release);
+        *this = src;
+        src = {};
+    }
+
+    template<class Send, class Release>
+    bool finish(bool accepted, Send send, Release release) {
+        if (!pending) return true;
+        auto *req = request;
+        *this = {};
+        const bool ok = !accepted || send(req);
+        if (req) release(req);
+        return ok;
+    }
+};
 
 // Strict MTL/BMG execution policy for a resolved DegammaAction:
 //   - Returns true if the transaction's degamma requirement is faithfully satisfied (either via

@@ -306,7 +306,81 @@ static void testDualSourceResolutionAndMtlBmgPolicy() {
     assert(!applyDegammaPolicy(true, true, DegammaAction::Invalid, callFb) && !callFb);
 }
 
+static void testAlternatingDegammaAndRejectedFrames() {
+    FakeTable curve = makeSrgbDegammaTable(129);
+    FakeTable identity = makeLinearTable(129);
+    const FakeTable *plane = nullptr, *pipe = nullptr;
+    unsigned reads = 0, writes = 0, releases = 0;
+    uint32_t liveMid = 0;
+    auto send = [&](xehdr::DegammaRequest *req) {
+        ++writes;
+        liveMid = req ? req->entries[req->count / 2] : 0;
+        return true;
+    };
+    auto release = [&](xehdr::DegammaRequest *req) { ++releases; delete req; };
+    auto prepare = [&](uint64_t dirty) {
+        const auto plan = decodeDirtyBits(dirty);
+        bool usePlane = false;
+        xehdr::DegammaRequest *chosen = nullptr;
+        const auto action = resolveTransactionDegamma(plan, true, [&](bool fromPlane) {
+            ++reads;
+            const auto *t = fromPlane ? plane : pipe;
+            if (!t) return DegammaAction::Disable;
+            auto *req = new xehdr::DegammaRequest{};
+            const auto act = classifyAndPackDegamma(true, t->count(), false,
+                [t](uint32_t i, uint32_t &r, uint32_t &g, uint32_t &b) { t->entry(i, r, g, b); }, req);
+            if (act == DegammaAction::LoadLut) chosen = req;
+            else delete req;
+            return act;
+        }, usePlane);
+        bool call = false;
+        if (plan.anyDegamma()) assert(applyDegammaPolicy(true, true, action, call));
+        return PendingDegamma{chosen, call, plan.plane0Gamma, usePlane};
+    };
+
+    plane = &curve;
+    auto a = prepare(0x04);
+    assert(writes == 0 && a.usePlane && a.finish(true, send, release));
+    assert(liveMid == curve.r[64] && writes == 1);
+    pipe = &identity; // B inherits A's non-identity plane table.
+    auto b = prepare(0x20);
+    assert(b.usePlane && b.finish(true, send, release));
+    assert(liveMid == curve.r[64] && writes == 2 && reads == 4);
+    auto c = prepare(0x101);
+    assert(!c.pending && c.finish(true, send, release));
+    assert(reads == 4 && writes == 2 && releases == 2);
+
+    // A rejected surface, failed producer wait or lost binding must discard, even
+    // if a stale success arrives later. Explicit disables are deferred too.
+    auto rejected = prepare(0x105);
+    assert(rejected.pending && rejected.finish(false, send, release));
+    assert(rejected.finish(true, send, release) && releases == 3 && writes == 2);
+    plane = &identity;
+    auto disable = prepare(0x105);
+    assert(disable.pending && !disable.request && disable.finish(false, send, release));
+    assert(writes == 2 && liveMid == curve.r[64]);
+    auto colorOnly = prepare(0x04);
+    assert(colorOnly.finish(true, send, release) && writes == 3 && !liveMid);
+
+    pipe = &curve;
+    auto reverse = prepare(0x04);
+    assert(!reverse.usePlane && reverse.finish(true, send, release));
+    assert(liveMid == curve.r[64] && writes == 4 && releases == 4);
+
+    PendingDegamma next = {}, current = {};
+    auto old = prepare(0x125);
+    auto replacement = prepare(0x125);
+    next.take(old, release);
+    next.take(replacement, release);
+    assert(!old.pending && !replacement.pending && releases == 5 && writes == 4);
+    current.take(next, release);
+    assert(!next.pending && current.pending);
+    current.discard(release); // failed flip completion
+    assert(current.finish(true, send, release) && writes == 4 && releases == 6);
+}
+
 int main() {
+    testAlternatingDegammaAndRejectedFrames();
     testDirtyBitTaxonomyAndInheritedState();
     testIdentityAndDisableClassification();
     testNonIdentityAndHdrRoundTrip();
