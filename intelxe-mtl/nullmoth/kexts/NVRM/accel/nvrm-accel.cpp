@@ -105,6 +105,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #include "nvaccel_stubs.h"
 #include "nmx_pacing.hpp"
 #ifdef NMX_ACCEL
+#include "nmx_dynamic_depth.hpp"
 #include "intelxe_surfvram_kabi.h"
 #include "../xe_bcs_gen125.h"
 #include "nmx_telemetry.h"
@@ -2101,20 +2102,17 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
 
 static bool nvAccelIopAsyncBusy(const void *pipe);
 #ifdef NMX_ACCEL
-static bool nmxIopAsyncBusy(const void *pipe);
-static bool nmxIopAsyncQueued(const void *pipe);
-static int gNmxDepth = 0;   // nmx-tahoe2: debug.nmxaccel_depth, 0/1 = one frame per head (as before), 2 = one more queued
-#endif
-#ifdef NMX_ACCEL
+static bool nmxIopBlocked(const void *pipe, IOAccelDisplayPipeTransaction2 *txn);
+static int gNmxDepth;
+static int nmxDepthMode() { return __atomic_load_n(&gNmxDepth, __ATOMIC_ACQUIRE); }
 static void nmxVrrTxnFill(NVDisplayPipe *pipe, IOAccelDisplayPipeTransaction2 *txn);
 #endif
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn)
 {
 #ifdef NMX_ACCEL
-    // stage 2/3: the frame in flight completes from the worker or the flip. nmx-tahoe2: with debug.nmxaccel_depth=2 a
-    // second frame may be presented while one is in flight (it waits as the worker's queued frame), so WindowServer
-    // composites frame N+1 while frame N waits for its GPU work and its vblank instead of after it.
-    if (nmxIopAsyncBusy(this) && !(gNmxDepth >= 2 && !nmxIopAsyncQueued(this))) return false;
+    // This also releases the previous surface to WindowServer. Adaptive
+    // admission must protect that front until the matching SURFLIVE.
+    if (nmxIopBlocked(this, txn)) return false;
     const bool done = gNvIop != 0 && !nvAccelIopAsyncBusy(this);
     if (done) nmxVrrTxnFill(this, txn);   // vrrpace: debug.nmxaccel_vrr_txn (off by default)
     return done;
@@ -2523,7 +2521,6 @@ static void nvAccelIopHome(IOService *fb, unsigned head);
 // on the GPU, by a flip of the plane when the frame has a scan-out buffer, else by the copy below. Defined at the end.
 static bool nmxIopAsyncOn();
 static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, NmxCtmSlot &ctm, uint64_t packedSeq);
-static bool nmxIopAsyncBusy(const void *pipe);
 static bool nmxNotePresented(IOSurface *s);
 static uint64_t packedRecord(IOSurface *, unsigned, unsigned, IOAccelDisplayPipeTransaction2 *, bool, unsigned);
 static void nmxCopyLock(bool lock);
@@ -2989,10 +2986,18 @@ static void nvSurfCancel(void *owner, unsigned id = 0, NVResource *resource = nu
 #include "nmx_present_trace.hpp"
 static NmxTrace::Mark gUmaMarks[256];
 static uint64_t nmxCaptureMark(void *ctx, unsigned id);
+#ifdef NMX_ACCEL
+static bool nmxWaitOldFront(unsigned sid);
+#endif
 static bool nvSurfMark(unsigned int id, bool pending, void *owner, uint64_t expected = 0, uint64_t *token = nullptr)
 {
     IOLock *l = nvSurfLock();
     if (!l || !id) return false;
+#ifdef NMX_ACCEL
+    // The commit has not been submitted yet. Never wait with gSurfPendLock
+    // held, or until GPU completion of another command buffer in this client.
+    if (pending && gNmxUMA && !nmxWaitOldFront(id)) return false;
+#endif
     IOLockLock(l);
     if (pending) {
         // Wait for any in-flight scan-out BCS page-off on this SID before admitting a new GPU writer.
@@ -4944,9 +4949,14 @@ static int nmxV3RejectRead SYSCTL_HANDLER_ARGS {
     static_assert(sizeof(names) / sizeof(*names) == NmxV3::Count, "reject names");
     char buf[768];
     const uint64_t last = __atomic_load_n(&gV3Stats.last, __ATOMIC_ACQUIRE);
-    unsigned n = snprintf(buf, sizeof buf, "last_reason=%u last_sid=%u", unsigned(last >> 32), unsigned(last));
-    for (unsigned i = 1; i < NmxV3::Count && n < sizeof buf; ++i)
-        n += snprintf(buf + n, sizeof buf - n, " %s=%llu", names[i], __atomic_load_n(&gV3Stats.counts[i], __ATOMIC_RELAXED));
+    const int prefix = snprintf(buf, sizeof buf, "last_reason=%u last_sid=%u", unsigned(last >> 32), unsigned(last));
+    if (prefix < 0) return EIO;
+    size_t n = (size_t)prefix;
+    for (unsigned i = 1; i < NmxV3::Count && n < sizeof buf; ++i) {
+        const int count = snprintf(buf + n, sizeof buf - n, " %s=%llu", names[i], __atomic_load_n(&gV3Stats.counts[i], __ATOMIC_RELAXED));
+        if (count < 0) return EIO;
+        n += (size_t)count;
+    }
     return SYSCTL_OUT(req, buf, n < sizeof buf ? n + 1 : sizeof buf);
 }
 SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_v3_rejects, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
@@ -5217,7 +5227,7 @@ static const OSSymbol *nmxEarlySwap(unsigned sid, unsigned head, unsigned w, uns
 // Never blocks behind gNmxScanLock / pageoff and avoids redundant IntelXe gDispCall / gDevLock wakeups.
 static void nmxTrySwapActivityForSid(unsigned sid)
 {
-    if (!gNmxUMA || !sid) return;
+    if (!gNmxUMA || !sid || !gNmxFlip || gNmxHeadless || nmxHeadSkips(0, kNmxCapFlip)) return;
     const uint64_t nowNs = NmxTrace::ns(mach_absolute_time());
     if (!gSwapCoalescer.shouldNotify(nowNs)) return;
     IOLock *lock = __atomic_load_n(&gNmxScanLock, __ATOMIC_ACQUIRE);
@@ -5936,6 +5946,7 @@ static IOReturn nmxNewIntelXeClient(IOService *accel, IOService *pci, task_t own
 struct NMXIopAsync {
     uint64_t packedSeq, nextPackedSeq; // follow s and next under gNmxAsLock
     NVDisplayPipe *pipe; IOService *fb; unsigned head;
+    NVDisplayPipe *earlyPin; // family may retire early; hold through the real completion signal
     volatile SInt32 busy;
     struct thread_call *call;
     IOSurface *s, *next;            // the frame the worker takes, and the one queued behind the frame in flight
@@ -5944,6 +5955,7 @@ struct NMXIopAsync {
     NmxDeadline *deadline; // worker until arm, then owned by the matching cookie under gNmxAsLock
     uint64_t readyAt, lastPrimary;
     bool phaseKnown, earlyLease;
+    NmxPacing::ProducerWindow producer;
     NmxTrace::Row trace;
     bool awaitFlip; int flipKind;   // waiting for IntelXeFB's completion; 2 = flip to a slot, 3 = home after a copy
     unsigned retireSid; bool retireArmed;
@@ -5954,6 +5966,42 @@ struct NMXIopAsync {
 };
 static NMXIopAsync gNmxAs[kNvMaxFB];
 static IOLock *gNmxAsLock, *gNmxCopyMtx;
+// MTL primary only. The arm and matching callback serialize with admission
+// under gNmxAsLock. The family and mark fast paths only sample published SIDs.
+static NmxPacing::DynamicDepth gNmxDynamic;
+static NmxPacing::Admission gNmxAdmission;
+static unsigned gNmxFrontWaiters;
+static SInt64 gCntNmxQualified;
+static void nmxEndGrantLocked()
+{
+    gNmxAdmission.retire();
+    if (gNmxFrontWaiters) IOLockWakeup(gNmxAsLock, &gNmxAdmission, false);
+}
+static bool nmxWaitOldFront(unsigned sid)
+{
+    if (!gNmxAdmission.protects(sid)) return true;
+    // Only a flip already accepted by IntelXeFB can publish this guard.
+    // Its callback needs neither the producer's mark nor the family gate.
+    IOLockLock(gNmxAsLock);
+    bool ok = true;
+    if (gNmxAdmission.protects(sid)) {
+        uint64_t end;
+        clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &end);
+        gNmxDynamic.reuse();
+        (void)gNmxAdmission.consume();
+        ++gNmxFrontWaiters;
+        while (gNmxAdmission.protects(sid)) {
+            if (mach_absolute_time() >= end) { ++gNmxDynamic.reuseTimeouts; ok = false; break; }
+            IOLockSleepDeadline(gNmxAsLock, &gNmxAdmission, end, THREAD_UNINT);
+        }
+        --gNmxFrontWaiters;
+    }
+    // An abort or lost callback can wake waiters too. Only acknowledge a
+    // guarded write after the callback actually advanced the primary front.
+    ok = ok && gNmxDynamic.front && gNmxDynamic.front != sid;
+    IOLockUnlock(gNmxAsLock);
+    return ok;
+}
 // debug.nmxaccel_present_us (nmx_present_stats.h): each stage of a presented frame, in microseconds, since the last
 // Diagnostics protected by the leaf spinlock gWindowLock so multi-head updates,
 // cumulative snapshots, rolling-window snapshots and sysctl resets stay consistent.
@@ -6010,16 +6058,20 @@ static void nmxFrameStage(NMXIopAsync *e, int st, uint64_t from, uint64_t to)
 }
 static uint64_t gNmx500ms;
 static bool nmxIopAsyncOn() { return gSurfGpuOn != 0; }
-static bool nmxIopAsyncBusy(const void *pipe)
+static bool nmxIopBlocked(const void *pipe, IOAccelDisplayPipeTransaction2 *txn)
 {
-    for (unsigned h = 0; h < kNvMaxFB; h++)
-        if (gNmxAs[h].pipe == pipe && __atomic_load_n(&gNmxAs[h].busy, __ATOMIC_ACQUIRE)) return true;
-    return false;
-}
-static bool nmxIopAsyncQueued(const void *pipe)
-{
-    for (unsigned h = 0; h < kNvMaxFB; h++)
-        if (gNmxAs[h].pipe == pipe && __atomic_load_n(&gNmxAs[h].busy, __ATOMIC_ACQUIRE) && gNmxAs[h].next) return true;
+    for (unsigned h = 0; h < kNvMaxFB; h++) {
+        const auto &e = gNmxAs[h];
+        if (!__atomic_load_n(&e.busy, __ATOMIC_ACQUIRE) || e.pipe != pipe) continue;
+        const int mode = nmxDepthMode();
+        bool granted = false;
+        if (NmxPacing::adaptive(mode, gNmxUMA, h) && txn && gNmxFlip && gSurfGpuOn) {
+            const auto grant = gNmxAdmission.grant();
+            IOSurface *s = grant ? txn->getPlaneIOSurface(0, 0) : nullptr;
+            granted = s && s->getSurfaceID() == grant;
+        }
+        return !NmxPacing::canQueue(mode, gNmxUMA, h, granted, __atomic_load_n(&e.next, __ATOMIC_ACQUIRE) != nullptr);
+    }
     return false;
 }
 // The worker and a synchronous present (stage 2 switched off while a frame is in flight) never copy at once: both use
@@ -6079,8 +6131,9 @@ static void traceFinishLocked(NMXIopAsync *e) {
 static IOSurface *nmxFinishTakeLocked(NMXIopAsync *e)
 {
     traceFinishLocked(e);
+    if (e->deadline && !e->trace.v[NmxTrace::Live]) gNmxDynamic.reset();
     IOSurface *q = e->next;
-    e->next = nullptr;
+    __atomic_store_n(&e->next, nullptr, __ATOMIC_RELEASE);
     if (q) {
         if (gNmxUMA) e->packedSeq = e->nextPackedSeq;
         e->s = q;
@@ -6101,10 +6154,13 @@ static bool nmxFinish(NMXIopAsync *e, bool inWorker)
     nmxFrameStage(e, kNmxStTotal, e->t0, now);
     if (e->seenAt) { nmxStage(kNmxStFinish, e->seenAt, now); e->seenAt = 0; }
     IOLockLock(gNmxAsLock);
+    NVDisplayPipe *pipe = e->pipe, *pin = e->earlyPin;
+    e->earlyPin = nullptr;
     IOSurface *q = nmxFinishTakeLocked(e);
     IOLockUnlock(gNmxAsLock);
     OSAddAtomic64(1, &gCntNmxFrames);
-    _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(e->pipe, nullptr);
+    _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
+    if (pin) pin->release();
     if (q && !inWorker) thread_call_enter(e->call);
     return q != nullptr && inWorker;
 }
@@ -6142,7 +6198,10 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
     IOLockLock(gNmxAsLock);
     const bool mine = xeuma_desc::ownsFlip(e->awaitFlip, e->cookie, cookie);
     const int kind = e->flipKind;
-    const NmxFinishRoute route = nmxFinishRoute(mine, status, kind, e->next != nullptr, gNmxFinishDirect && !e->ctm.pending());
+    // An early completion's last pipe release may tear down mappings. Keep
+    // it on the worker, including when no successor arrived before vblank.
+    const NmxFinishRoute route = nmxFinishRoute(mine, status, kind, e->next != nullptr,
+                                               gNmxFinishDirect && !e->ctm.pending() && !e->earlyPin);
     if (mine && route != kNmxFinIgnore && kind == 2) gNmxRetire.armOnce(e->retireArmed, e->retireSid);
     gNmxRetire.done(mine, route == kNmxFinIgnore, kind, status);
     if (mine && status != 0) e->ctm.discard();
@@ -6152,6 +6211,15 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
             e->deadline->armLive.record(e->armAt, at);
         }
         else if (e->earlyLease) deadlineCount(e->deadline->aborted);
+    }
+    if (mine && e->deadline) {
+        nmxEndGrantLocked();
+        if (status == 0 && kind == 2) {
+            const auto &p = e->producer;
+            const bool timely = p.interactive() && e->trace.v[NmxTrace::Arm] <= p.due &&
+                                e->trace.v[NmxTrace::Live] <= p.due + p.period / 2;
+            gNmxDynamic.live(e->retireSid, timely);
+        } else gNmxDynamic.reset();
     }
     if (route == kNmxFinWorker) {
         e->awaitFlip = false; e->finishPending = true;
@@ -6187,6 +6255,14 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
     }
     thread_call_enter(e->call);
 }
+static SInt64 gCntNmxVblDue, gCntNmxVblNoPhase, gCntNmxVblUnknown, gCntNmxVblMiss, gCntNmxBoostFail, gCntNmxIdleBoost;
+static void nmxReportGpuMiss(unsigned head)
+{
+    if (nmxIntelXeCallCached(&gSymXeDispBoost, "intelxeDispBoost", nullptr) != kIOReturnSuccess) {
+        const SInt64 f = OSAddAtomic64(1, &gCntNmxBoostFail);
+        if (f < 3) ALOG("nmx: head %u: IntelXe takes no display boost (an older IntelXe.kext?)", head);
+    }
+}
 // Arms a flip (op 2) or home (op 3) with nmxFlipDone as its completion: 1 = armed, the completion finishes the frame;
 // 0 = armed with nothing to wait for (display asleep, or already home); -1 = refused.
 static int nmxArm(NMXIopAsync *e, NMXScanout *r, unsigned sid = 0)
@@ -6207,13 +6283,35 @@ static int nmxArm(NMXIopAsync *e, NMXScanout *r, unsigned sid = 0)
     e->retireSid = sid; e->retireArmed = false;
     IOLockUnlock(gNmxAsLock);
     const uint64_t seq = gNmxUMA ? e->packedSeq : 0;
+    // Snapshot before the framebuffer can complete and recycle the worker.
+    const bool missed = e->deadline && e->trace.v[NmxTrace::Miss] && e->producer.gpuMiss();
     IOReturn rr = nmxFbScanout(e->fb, r);
     if (seq) gPacked.update(seq, rr ? PackedTrace::Reject : r->op == 2 ? PackedTrace::Flip : PackedTrace::Copy, r->cookie, (unsigned)rr);
     if (rr == kIOReturnSuccess && !r->immediate) {
         if (r->op == 2) {
+            NVDisplayPipe *notify = nullptr;
             IOLockLock(gNmxAsLock);
             if (e->cookie == r->cookie) gNmxRetire.armOnce(e->retireArmed, sid);
+            if (xeuma_desc::ownsFlip(e->awaitFlip, e->cookie, r->cookie) && e->deadline &&
+                NmxPacing::adaptive(nmxDepthMode(), gNmxUMA, e->head) &&
+                gNmxDynamic.arm(sid, e->producer, gSurfGpuOn && gNmxFlip && !e->next && !e->ctm.pending())) {
+                notify = e->pipe;
+                notify->retain(); // local signal can race the actual completion
+                e->earlyPin = notify;
+                e->earlyPin->retain();
+                gNmxAdmission.publish(gNmxDynamic.front, sid);
+            }
             IOLockUnlock(gNmxAsLock);
+            if (missed) {
+                OSAddAtomic64(1, &gCntNmxQualified);
+                nmxReportGpuMiss(0);
+            }
+            if (notify) {
+                // The family's initial completion query already returned false.
+                // Ask again without holding a lock it might re-enter.
+                _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(notify, nullptr);
+                notify->release();
+            }
         }
         return 1;
     }
@@ -6231,7 +6329,6 @@ static int nmxArm(NMXIopAsync *e, NMXScanout *r, unsigned sid = 0)
 // and what happens when its GPU work is still running then. i915 does the same from the crtc's vblank queue
 // (intel_display_rps_boost_after_vblank -> do_rps_boost -> intel_rps_boost); IntelXe decides what to do with it
 // (debug.intelxe.disp_boost). The misses are counted here whatever IntelXe does, so the count compares boost off and on.
-static SInt64 gCntNmxVblDue, gCntNmxVblNoPhase, gCntNmxVblUnknown, gCntNmxVblMiss, gCntNmxBoostFail, gCntNmxIdleBoost;
 // dispboost, idle exit: the first frame after the display was quiet this long (ms; 0 = off) asks IntelXe for the boost
 // at once. The GuC's SLPC takes ~370 ms to raise the clock from idle, and in that time WindowServer composites every
 // other refresh without a frame ever being late at its vblank (B580: ~23 of the first ~60 frames 2 refreshes apart).
@@ -6256,7 +6353,10 @@ static uint64_t nmxVblDueAbs(NMXIopAsync *e)
     absolutetime_to_nanoseconds(e->t0, &t0Ns);
     if (!frameNs) frameNs = nmxFrameNsFromFlipWait(nvAccelFlipWaitUs(e->fb));
     const uint64_t last = nmxLastVblNs(qNs, agoNs, frameNs);
-    if (e->deadline) e->phaseKnown = last != 0;
+    if (e->deadline) {
+        e->phaseKnown = last != 0;
+        e->producer.period = last ? frameNs : 0;
+    }
     const uint64_t dueNs = nmxVblDueNs(t0Ns, last, frameNs);
     const bool counted = !e->deadline || e->trace.v[NmxTrace::Pending];
     if (!dueNs) { if (counted) OSAddAtomic64(1, &gCntNmxVblUnknown); return 0; }
@@ -6268,17 +6368,14 @@ static uint64_t nmxVblDueAbs(NMXIopAsync *e)
 static void nmxVblMissed(void *ctx)
 {
     NMXIopAsync *e = (NMXIopAsync *)ctx;
-    bool boost = true;
     if (e && e->deadline) {
         e->trace.v[NmxTrace::Miss] = e->phaseKnown;
         deadlineCount(e->phaseKnown ? e->deadline->phaseMiss : e->deadline->noPhaseMiss);
-        boost = NmxPacing::shouldBoostOnDue(true, e->trace.v[NmxTrace::Enter], e->trace.v[NmxTrace::Deadline]);
     }
     const SInt64 n = OSAddAtomic64(1, &gCntNmxVblMiss);
-    if (boost && nmxIntelXeCallCached(&gSymXeDispBoost, "intelxeDispBoost", nullptr) != kIOReturnSuccess) {
-        const SInt64 f = OSAddAtomic64(1, &gCntNmxBoostFail);
-        if (f < 3) ALOG("nmx: head %u: IntelXe takes no display boost (an older IntelXe.kext?)", e ? e->head : 0);
-    }
+    // Keep the raw miss even for fallback timing or an invalidated producer.
+    // MTL waits for a paired settle and a real primary flip in nmxArm.
+    if (!gNmxUMA) nmxReportGpuMiss(e ? e->head : 0);
     if (n < 3) ALOG("nmx: head %u: frame still on the GPU at the vblank it was due at (miss #%lld)", e ? e->head : 0, (long long)n + 1);
 }
 // Presents one frame on the worker. True: IntelXeFB's completion finishes it (nmxFlipDone); false: finished now.
@@ -6304,11 +6401,13 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
             e->lastPrimary = now;
             e->trace = {};
             e->trace.v[NmxTrace::Enter] = NmxTrace::ns(now);
+            e->producer = {0, primaryGap, e->trace.v[NmxTrace::Enter], 0, 0, 0};
             e->trace.v[NmxTrace::Surface] = sid;
             e->trace.v[NmxTrace::Steady] = e->deadline == &gDeadline[1];
             e->trace.v[NmxTrace::Frame] = ~0u;
-            const OSSymbol *swap = sid && e->fb && NVAccel::gAccel && gNmxFlip
-                ? nmxEarlySwap(sid, e->head, s->getWidth(), s->getHeight()) : nullptr;
+            const auto width = s->getWidth(), height = s->getHeight();
+            const OSSymbol *swap = sid && e->fb && NVAccel::gAccel && gNmxFlip && width <= ~0u && height <= ~0u
+                ? nmxEarlySwap(sid, e->head, (unsigned)width, (unsigned)height) : nullptr;
             if (swap) {
                 e->earlyLease = true;
                 deadlineCount(e->deadline->early);
@@ -6325,7 +6424,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
                 deadlineCount(swapReported ? e->deadline->hit : e->deadline->failed);
             }
         }
-        if (gNmxIdleBoostMs > 0 && last && gapNs >= (uint64_t)gNmxIdleBoostMs * 1000000ull) {
+        if ((!gNmxUMA || e->earlyLease) && gNmxIdleBoostMs > 0 && last && gapNs >= (uint64_t)gNmxIdleBoostMs * 1000000ull) {
             OSAddAtomic64(1, &gCntNmxIdleBoost);
             if (!swapReported && nmxIntelXeCallCached(&gSymXeDispBoostIdle, "intelxeDispBoostIdle", nullptr) != kIOReturnSuccess) OSAddAtomic64(1, &gCntNmxBoostFail);
         }
@@ -6342,6 +6441,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
             // A fallback budget still bounds the producer wait, but is not a measured phase.
             e->trace.v[NmxTrace::Deadline] = e->phaseKnown ? NmxTrace::ns(observedDue) : 0;
             e->trace.v[NmxTrace::Phase] = e->phaseKnown;
+            e->producer.due = e->trace.v[NmxTrace::Deadline];
         }
     }
     const uint64_t markAt = mach_absolute_time();
@@ -6354,6 +6454,8 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     nmxFrameStage(e, kNmxStMark, markAt, readyAt);
     if (diag) {
         e->readyAt = readyAt;
+        e->producer.marked = e->trace.v[NmxTrace::Marked];
+        e->producer.settled = e->trace.v[NmxTrace::Settled];
         if (markReady) e->trace.v[NmxTrace::Ready] = NmxTrace::ns(readyAt);
     }
     if (!markReady) {
@@ -6527,36 +6629,46 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     nmxStageGap(now);
     bool lost = false;
     IOSurface *drop = nullptr;
+    NVDisplayPipe *lostPin = nullptr;
+    const unsigned incoming = NmxPacing::adaptive(nmxDepthMode(), gNmxUMA, head) ? s->getSurfaceID() : 0;
+    const auto mayQueue = [&] {
+        const int mode = nmxDepthMode();
+        if (mode == 2) return true;
+        if (!NmxPacing::adaptive(mode, gNmxUMA, head) || !gNmxFlip || !gSurfGpuOn) return false;
+        return gNmxAdmission.accepts(incoming);
+    };
     // Sample flip wait bound outside gNmxAsLock if the head is currently busy (never take IORegistry lock under gNmxAsLock).
     uint64_t waitUs = 0;
-    if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE) && gNmxDepth < 2)
+    if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE) && !mayQueue())
         waitUs = NmxPacing::flipWaitUsBound(nvAccelFlipWaitUs(fb));
     IOLockLock(gNmxAsLock);
-    if (e->busy && e->awaitFlip && now - e->t0 > gNmx500ms) {
+    if (e->busy && e->awaitFlip && now > e->t0 && now - e->t0 > gNmx500ms) {
         // IntelXeFB never answered (unloaded, or its timer stopped): WindowServer must not freeze behind it
         if (e->flipKind == 2 && e->earlyLease) deadlineCount(e->deadline->aborted);
         traceFinishLocked(e);
         e->awaitFlip = false; e->finishPending = false; e->cookie++;
         if (gNmxUMA && e->next) gPacked.update(e->nextPackedSeq, PackedTrace::Reject, 0, 5);
-        drop = e->next; e->next = nullptr;
+        if (e->deadline) { nmxEndGrantLocked(); gNmxDynamic.reset(); }
+        lostPin = e->earlyPin; e->earlyPin = nullptr;
+        drop = e->next; __atomic_store_n(&e->next, nullptr, __ATOMIC_RELEASE);
         e->ctm.discard();
         e->nextCtm.discard();
         __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
         IOLockWakeup(gNmxAsLock, (event_t)&e->busy, false);
         lost = true;
     }
-    if (e->busy && gNmxDepth < 2) {
+    if (e->busy && !mayQueue()) {
         if (!waitUs) {
             IOLockUnlock(gNmxAsLock);
             waitUs = NmxPacing::flipWaitUsBound(nvAccelFlipWaitUs(fb));
             IOLockLock(gNmxAsLock);
         }
-        if (e->busy) {
+        if (e->busy && !mayQueue()) {
             // the previous frame is still waiting for its GPU work or its flip: give it up to a refresh and a quarter, then
             // queue this one behind it instead of holding WindowServer longer (nvAccelIopAsyncStart's bound)
             // Event-driven sleep directly to end: every busy 1->0 transition wakes (event_t)&e->busy under gNmxAsLock.
             uint64_t end = 0; clock_interval_to_deadline((uint32_t)waitUs, kMicrosecondScale, &end);
-            while (e->busy && mach_absolute_time() < end)
+            while (e->busy && !mayQueue() && mach_absolute_time() < end)
                 IOLockSleepDeadline(gNmxAsLock, (event_t)&e->busy, end, THREAD_UNINT);
             uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
             OSAddAtomic64((SInt64)(ns / 1000), &gCntNmxWaitUs);
@@ -6570,7 +6682,10 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
             e->nextPackedSeq = packedSeq;
             gPacked.update(packedSeq, PackedTrace::Async);
         }
-        e->next = s; e->nextCtm.take(ctm);
+        if (gNmxUMA && !head && gNmxAdmission.consume())
+            ++gNmxDynamic.queued;
+        __atomic_store_n(&e->next, s, __ATOMIC_RELEASE);
+        e->nextCtm.take(ctm);
         IOLockUnlock(gNmxAsLock);
         OSAddAtomic64(1, &gCntNmxQueued);
         if (old) { OSAddAtomic64(1, &gCntNmxDrop); ((OSObject *)old)->release(); }
@@ -6588,19 +6703,34 @@ static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
         OSAddAtomic64(1, &gCntNmxLost);
         ALOG("nmx: head %u: the framebuffer never completed a flip in 500 ms -- frame released", head);
         _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
+        if (lostPin) lostPin->release();
     }
     thread_call_enter(e->call);
     return true;
 }
 
+// An outstanding early release still relies on the producer's next pending
+// mark. A concurrent async/flip disable must not bypass that write guard.
+static int nmxSetPresentMode(int &knob, int value)
+{
+    IOLock *lock = gNmxUMA ? __atomic_load_n(&gNmxAsLock, __ATOMIC_ACQUIRE) : nullptr;
+    if (!lock) { knob = value; return 0; }
+    IOLockLock(lock);
+    const int err = !value && gNmxAdmission.snapshot() ? EBUSY : 0;
+    if (!err && knob != value) {
+        knob = value;
+        gNmxDynamic.reset();
+    }
+    IOLockUnlock(lock);
+    return err;
+}
 static int nmxaccel_async_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = gSurfGpuOn;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
     if (v != 0 && v != 1) return EINVAL;
-    gSurfGpuOn = v;
-    return 0;
+    return nmxSetPresentMode(gSurfGpuOn, v);
 }
 static int nmxaccel_flip_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -6609,8 +6739,7 @@ static int nmxaccel_flip_sysctl SYSCTL_HANDLER_ARGS
     if (err || !req->newptr) return err;
     if (v != 0 && v != 1) return EINVAL;
     if (gNmxHeadless && v) return ENOTSUP;
-    gNmxFlip = v;
-    return 0;
+    return nmxSetPresentMode(gNmxFlip, v);
 }
 SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, nmxaccel_async_sysctl, "I",
             "stage 2: 1 = WindowServer's GPU marks are taken and frames are presented on a thread call once their GPU work is done (default 0)");
@@ -6669,7 +6798,45 @@ static int nmxaccel_present_us_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_present_us, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, nmxaccel_present_us_sysctl, "A",
             "where a presented frame's time goes, us (n avg max): gap between presents, take (worker start), mark (GPU work), l2 "
             "(write-back), flip (armed -> on the panel), finish (worker hop), total (present -> done); write anything to reset");
-SYSCTL_INT(_debug, OID_AUTO, nmxaccel_depth, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxDepth, 0, "nmx-tahoe2: 2 = WindowServer may present one frame while another is in flight (queued behind it), 0 = one at a time");
+static int nmxDepthSysctl SYSCTL_HANDLER_ARGS
+{
+    int mode = nmxDepthMode();
+    const int err = sysctl_handle_int(oidp, &mode, 0, req);
+    if (err || !req->newptr) return err;
+    if (mode < 0 || mode > NmxPacing::kAdaptiveDepth) return EINVAL;
+    if (mode == NmxPacing::kAdaptiveDepth && !gNmxUMA) return ENOTSUP;
+    IOLock *lock = __atomic_load_n(&gNmxAsLock, __ATOMIC_ACQUIRE);
+    if (lock) IOLockLock(lock);
+    if (__atomic_exchange_n(&gNmxDepth, mode, __ATOMIC_ACQ_REL) != mode && lock) {
+        // Revoke admission, never the protection of an outstanding scanout.
+        (void)gNmxAdmission.consume();
+        gNmxDynamic.reset();
+    }
+    if (lock) IOLockUnlock(lock);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, nmxDepthSysctl, "I", "0/1 serial, 2 fixed extra slot, 3 adaptive MTL primary");
+static int nmxDepthStats SYSCTL_HANDLER_ARGS
+{
+    NmxPacing::DynamicDepth d = {};
+    IOLock *lock = __atomic_load_n(&gNmxAsLock, __ATOMIC_ACQUIRE);
+    if (lock) IOLockLock(lock);
+    if (lock) d = gNmxDynamic;
+    const int mode = nmxDepthMode();
+    const auto admission = gNmxAdmission.snapshot();
+    if (lock) IOLockUnlock(lock);
+    char buf[320];
+    snprintf(buf, sizeof buf, "mode=%d depth=%u promotions=%llu demotions=%llu grants=%llu queued=%llu "
+             "open=%u guarded=%u two_surfaces=%u reuse_waits=%llu reuse_timeouts=%llu boost_qualified=%lld",
+             mode, mode == 2 || (mode == NmxPacing::kAdaptiveDepth && d.deep) ? 2u : 1u,
+             d.promotions, d.demotions, d.grants, d.queued, unsigned((admission & 0xffffffffu) != 0), unsigned((admission >> 32) != 0),
+             unsigned(d.twoSurfaces), d.reuseWaits, d.reuseTimeouts,
+             (long long)__atomic_load_n(&gCntNmxQualified, __ATOMIC_RELAXED));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_depth_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, nmxDepthStats, "A", "MTL primary adaptive depth, guarded reuse and qualified GPU misses");
 static int nmxaccel_finish_direct_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = gNmxFinishDirect;
@@ -6704,7 +6871,7 @@ NVACCEL_CNT(nmxaccel_flip_home,      gCntNmxHome,        "returns of the plane t
 NVACCEL_CNT(nmxaccel_vbl_due,        gCntNmxVblDue,      "frames still on the GPU when presented, due at a vblank from IntelXeFB's phase (dispboost)");
 NVACCEL_CNT(nmxaccel_vbl_nophase,    gCntNmxVblNoPhase,  "frames still on the GPU when presented, due one refresh after it (no vblank phase)");
 NVACCEL_CNT(nmxaccel_vbl_unknown,    gCntNmxVblUnknown,  "frames still on the GPU when presented, no refresh rate known (not checked)");
-NVACCEL_CNT(nmxaccel_vbl_miss,       gCntNmxVblMiss,     "frames still on the GPU at the vblank they were due at (reported to IntelXe: debug.intelxe.disp_boost)");
+NVACCEL_CNT(nmxaccel_vbl_miss,       gCntNmxVblMiss,     "raw pending misses at the deadline (MTL boost subset in nmxaccel_depth_stats)");
 NVACCEL_CNT(nmxaccel_vbl_boost_fail, gCntNmxBoostFail,   "misses IntelXe did not take (no intelxeDispBoost: an older IntelXe.kext)");
 NVACCEL_CNT(nmxaccel_idle_boosts,    gCntNmxIdleBoost,   "first frames after a quiet display (nmxaccel_idle_boost_ms) that asked IntelXe for the boost");
 SYSCTL_INT(_debug, OID_AUTO, nmxaccel_idle_boost_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxIdleBoostMs, 0,
@@ -6851,6 +7018,7 @@ static void nmxInstallSysctl()
         sysctl_register_oid(&sysctl__debug_nmxaccel_present_us);
     }
     sysctl_register_oid(&sysctl__debug_nmxaccel_retire_stats);
+    sysctl_register_oid(&sysctl__debug_nmxaccel_depth_stats);
     sysctl_register_oid(&sysctl__debug_nmxaccel_async_frames);   sysctl_register_oid(&sysctl__debug_nmxaccel_async_queued); sysctl_register_oid(&sysctl__debug_nmxaccel_depth);
     sysctl_register_oid(&sysctl__debug_nmxaccel_finish_direct);   sysctl_register_oid(&sysctl__debug_nmxaccel_finish_direct_frames);
     sysctl_register_oid(&sysctl__debug_nmxaccel_async_drop);     sysctl_register_oid(&sysctl__debug_nmxaccel_async_wait_us);
@@ -6960,7 +7128,11 @@ static void nmxAutoArm(NVAccel *a)
     // most at the cheapest frames (6 Nov, seen in every mode, gone at depth 0). Measured 6 Nov at 180 Hz: a moving window
     // and a moving layer both 180 frames/s at depth 0 and 2 (the 4 Nov gain, 122 -> 165 for a window drag, was with
     // slower frames).
-    gNmxDepth = gSurfGpuOn && gNmxFlip ? nmxSetting("nmxdepth", "nmx-depth", 0) : 0;
+    // Opt in with nmxdepth=3 on MTL. Do not change the shipping default or
+    // allow the experimental policy to run on a discrete or safe-mode head.
+    const int depth = gSurfGpuOn && gNmxFlip ? nmxSetting("nmxdepth", "nmx-depth", 0) : 0;
+    __atomic_store_n(&gNmxDepth, depth == 1 || depth == 2 || NmxPacing::adaptive(depth, gNmxUMA, 0) ? depth : 0,
+                     __ATOMIC_RELEASE);
     // presentcost: boot-arg nmxfindirect=0/1 or NVRAM nmx-finish-direct=0/1 (debug.nmxaccel_finish_direct; off in SAFE settings).
     // Defaults to 1 on MTL UMA (direct VBL-thread completion eliminates worker hop) and 0 on BMG dGPU (zero regression).
     gNmxFinishDirect = gSurfGpuOn && gNmxFlip &&

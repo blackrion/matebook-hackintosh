@@ -87,6 +87,27 @@ static inline bool shouldBoostOnDue(bool hasDeadline, uint64_t enterNs, uint64_t
     return true;
 }
 
+// Only a measured primary scanout with a matching producer can train MTL's
+// miss controller. A first/sparse frame or one submitted with almost no
+// budget is poor evidence that a faster GT would have helped. The raw
+// deadline/producer trace is independent of this policy.
+struct ProducerWindow {
+    uint64_t period, gap, enter, due, marked, settled; // ns
+
+    bool interactive() const {
+        return period && gap && gap <= 2 * period + period / 2 && enter && due > enter;
+    }
+    bool matched() const {
+        return interactive() && marked && marked <= enter && enter - marked <= 2 * period &&
+               settled >= enter && due - marked >= period / 3;
+    }
+    bool gpuMiss() const { return matched() && settled >= due; }
+    bool pressured() const {
+        return matched() && (settled >= due || due - settled <= period / 10) &&
+               settled - marked >= period / 2;
+    }
+};
+
 // Default for debug.nmxaccel_finish_direct (presentcost): enabled on MTL UMA so steady-state
 // flips complete directly on IntelXeFB's VBL thread without a thread_call worker hop; kept 0
 // on BMG dGPU for bit-for-bit zero regression. Overridable via nmxfindirect / sysctl.

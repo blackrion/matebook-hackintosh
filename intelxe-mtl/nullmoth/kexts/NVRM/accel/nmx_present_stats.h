@@ -80,7 +80,7 @@ static inline int nmxWindowFormat(char *b, size_t len, NmxWindow &w)
                          n, rank(50), rank(95), rank(99), rank(100), slow, twice);
         if (r < 0) { b[at] = 0; break; }
         if ((size_t)r >= len - at) return (int)len - 1;
-        at += r;
+        at += (size_t)r;
     }
     if (!w.legacyFormat && at < len) {
         int r = snprintf(b + at, len - at, " | wait_src present_max_us=%llu other_max_us=%llu pending_timeouts=%llu",
