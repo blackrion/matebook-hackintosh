@@ -1,0 +1,124 @@
+name: Mesa ANV
+
+"on":
+  workflow_dispatch:
+    inputs:
+      with_ufence:
+        description: Compile Xe user-fence support (runtime opt-in via ANV_UFENCE=1)
+        type: boolean
+        default: true
+      with_mtl_brc:
+        description: Compile the Meteor Lake HEVC and AV1 HuC BRC experiment
+        type: boolean
+        default: true
+      mesa_ref:
+        description: Full Mesa commit supported by intelxe-mtl/mesa/apply.sh
+        type: string
+        required: true
+        default: f01e9b07a91f7e7ab730edfbb383b083f146067b
+  push:
+    branches: [main]
+    paths:
+      - "intelxe-mtl/mesa/**"
+      - ".github/workflows/mesa-anv.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  anv:
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Matches the tested linker and SDK. No global xcode-select changes.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      MESA_REF: ${{ inputs.mesa_ref || 'f01e9b07a91f7e7ab730edfbb383b083f146067b' }}
+      WITH_UFENCE: ${{ github.event_name == 'push' || inputs.with_ufence }}
+      WITH_MTL_BRC: ${{ github.event_name == 'push' || inputs.with_mtl_brc }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the source pin and identify the Intel host tools
+        id: host
+        run: |
+          set -euo pipefail
+          [[ "$MESA_REF" == f01e9b07a91f7e7ab730edfbb383b083f146067b ]] || {
+            echo "::error::Unsupported Mesa commit for this patch stack"
+            exit 1
+          }
+          [[ "$(uname -m)" == x86_64 ]]
+          llvm=$(python3 intelxe-mtl/mesa/anv_tools.py --llvm-version)
+          sdk=$(xcrun --sdk macosx --show-sdk-build-version)
+          printf 'llvm=%s\nsdk=%s\n' "$llvm" "$sdk" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Python build dependencies
+        run: |
+          python3 -m pip install --only-binary=:all: meson==1.13.1 ninja==1.13.2 \
+            Mako==1.4.3 MarkupSafe==3.0.4 packaging==26.4 PyYAML==6.0.5
+
+      - name: Cache pristine shallow Mesa repository
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mesa-anv/mesa.git
+          key: mesa-source-v1-${{ env.MESA_REF }}
+
+      - name: Cache native mesa_clc, vtn_bindgen2, glslangValidator and private dylibs
+        id: clc
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mesa-anv/clc
+          key: ${{ runner.os }}-${{ runner.arch }}-mesa-clc-${{ env.MESA_REF }}-llvm${{ steps.host.outputs.llvm }}-sdk${{ steps.host.outputs.sdk }}-${{ hashFiles('intelxe-mtl/mesa/anv_tools.py', 'intelxe-mtl/mesa/build-anv.sh', 'intelxe-mtl/mesa/apply.sh', 'intelxe-mtl/mesa/intelxe.diff') }}
+
+      - name: Build native shader tools on cache miss
+        if: steps.clc.outputs.cache-hit != 'true'
+        run: |
+          intelxe-mtl/mesa/build-anv.sh --build-clc-only --fetch-tools \
+            --mesa-ref "$MESA_REF" "$RUNNER_TEMP/mesa-anv"
+
+      - name: Build and sign x86_64 ANV
+        run: |
+          set -euo pipefail
+          flags=(--mesa-ref "$MESA_REF")
+          if [[ "$WITH_UFENCE" == true ]]; then flags+=(--with-ufence); fi
+          if [[ "$WITH_MTL_BRC" == true ]]; then flags+=(--with-mtl-brc); fi
+          intelxe-mtl/mesa/build-anv.sh "${flags[@]}" "$RUNNER_TEMP/mesa-anv"
+
+      - name: Verify signature, dependencies, exports, feature markers and hashes
+        run: |
+          set -euo pipefail
+          flags=(--expect-git "$MESA_REF")
+          if [[ "$WITH_UFENCE" == true ]]; then flags+=(--expect-ufence); fi
+          if [[ "$WITH_MTL_BRC" == true ]]; then flags+=(--expect-mtl-brc); fi
+          bundle="$RUNNER_TEMP/mesa-anv/bundle"
+          intelxe-mtl/mesa/verify-anv.sh "${flags[@]}" "$bundle/libvulkan_intel.dylib"
+          (cd "$bundle" && shasum -a 256 --check --strict SHA256SUMS.txt)
+
+      - name: Exercise Gfx125 and Gfx200 video contracts against the configured build
+        run: |
+          set -euo pipefail
+          if [[ "$WITH_MTL_BRC" == true ]]; then
+            python3 intelxe-mtl/mesa/tests/run_mtl_brc.py "$RUNNER_TEMP/mesa-anv/build"
+          else
+            python3 intelxe-mtl/mesa/tests/run_mtl_brc.py "$RUNNER_TEMP/mesa-anv/build" --baseline
+          fi
+
+      - name: Upload the verified ANV bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mesa-anv-bundle
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/mesa-anv/bundle/libvulkan_intel.dylib
+            ${{ runner.temp }}/mesa-anv/bundle/intelxe_icd.json
+            ${{ runner.temp }}/mesa-anv/bundle/build-meta.json
+            ${{ runner.temp }}/mesa-anv/bundle/SHA256SUMS.txt

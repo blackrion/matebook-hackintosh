@@ -61,29 +61,39 @@ check_av1(enum intel_platform platform, bool huc, bool vdenc)
       CHECK(!!size[ANV_VID_MEM_AV1_ENCODE_VDENC_STATS] == (vdenc && encode));
       CHECK(!!size[ANV_VID_MEM_BRC_HISTORY] == (vdenc && encode && huc));
       CHECK(!!size[ANV_VID_MEM_BRC_PAK_MMIO_SEM] == (vdenc && encode && huc));
+      /* Only 0111 supplies the Gfx125 CDF and SLBB definitions. */
+#if !defined(ANV_PROBE_BASELINE) || GFX_VER >= 20
       if (vdenc && encode) {
          CHECK(size[ANV_VID_MEM_AV1_ENCODE_BRC_SLB_OUT] >= 8192);
          CHECK(size[ANV_VID_MEM_AV1_ENCODE_BRC_CDF_DEFAULTS] >= 4 * ANV_AV1_BRC_CDF_TABLE_SIZE);
          CHECK(size[ANV_VID_MEM_AV1_ENCODE_BRC_CDF_IN_USE] >= ANV_AV1_BRC_CDF_TABLE_SIZE);
       }
+#endif
    }
 }
 
 int main(void)
 {
+#ifdef ANV_PROBE_BASELINE
+   const bool mtl_vdenc = false;
+#else
+   const bool mtl_vdenc = true;
+#endif
    for (unsigned hu = 0; hu <= 1; hu++) {
-      check_av1(INTEL_PLATFORM_MTL_H, hu, true);
-      check_av1(INTEL_PLATFORM_MTL_U, hu, true);
+      check_av1(INTEL_PLATFORM_MTL_H, hu, mtl_vdenc);
+      check_av1(INTEL_PLATFORM_MTL_U, hu, mtl_vdenc);
       check_av1(INTEL_PLATFORM_DG2_G10, hu, false);
       check_av1(INTEL_PLATFORM_ARL_H, hu, false);
       check_av1(INTEL_PLATFORM_BMG, hu, true);
    }
+#if !defined(ANV_PROBE_BASELINE) || GFX_VER >= 20
    struct anv_av1_brc_slb_layout av1 = anv_av1_brc_slb_layout(false);
    CHECK(av1.cmd1_offset == 80);
    CHECK(av1.cmd2_offset == (GFX_VER == 20 ? 240 : 216));
    CHECK(av1.pic_state_offset == (GFX_VER == 20 ? 492 : 468));
    CHECK(av1.size == 832);
    CHECK(anv_av1_brc_slb_layout(true).size <= ANV_AV1_BRC_PAK_INSERT_OUT_OFFSET);
+#endif
    static struct anv_cmd_buffer cmd;
    struct anv_video_session session = {
       .rc_mode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR,
@@ -100,22 +110,38 @@ int main(void)
    struct intel_device_info info = { .platform = GFX_VER == 20 ? INTEL_PLATFORM_BMG : INTEL_PLATFORM_MTL_H };
    dev.info = &info;
    cmd.device = &dev;
+#ifdef ANV_PROBE_BASELINE
+   const bool cu_brc = false;
+#else
    StdVideoH265PictureParameterSet pps = {0};
    CHECK(!anv_h265_mtl_cu_brc(&cmd, &pps));
    pps.flags.cu_qp_delta_enabled_flag = 1;
    const bool cu_brc = anv_h265_mtl_cu_brc(&cmd, &pps);
    CHECK(cu_brc == (GFX_VERx10 == 125));
+#endif
    struct anv_huc_hevc_brc_init_dmem init = {0};
+#ifdef ANV_PROBE_BASELINE
+   anv_h265_brc_fill_init_dmem(&cmd, &sps, false, &init);
+#else
    anv_h265_brc_fill_init_dmem(&cmd, &sps, false, cu_brc, &init);
+#endif
    CHECK(init.CuQpCtrl_U8 == (cu_brc ? 3 : 0));
    CHECK(init.TargetBitrate_U32 == 8000000 && init.MaxRate_U32 == 12000000 && init.BRCFlag == 2);
    session.rc_mode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR;
+#ifdef ANV_PROBE_BASELINE
+   anv_h265_brc_fill_init_dmem(&cmd, &sps, false, &init);
+#else
    anv_h265_brc_fill_init_dmem(&cmd, &sps, false, cu_brc, &init);
+#endif
    CHECK(init.TargetBitrate_U32 == 8000000 && init.MaxRate_U32 == 8000000 && init.BRCFlag == 1);
    struct anv_h265_brc_slb_layout slb = { .num_slices = 1, .data_size = 768 };
    for (unsigned pass = 0; pass < 2; pass++) {
       anv_h265_brc_update_dmem upd = {0};
+#ifdef ANV_PROBE_BASELINE
+      anv_h265_brc_fill_update_dmem(&cmd, NULL, &sps, NULL, &slb, 26, pass, 0, false, 1, &upd);
+#else
       anv_h265_brc_fill_update_dmem(&cmd, NULL, &sps, NULL, &slb, 26, pass, 0, false, 1, cu_brc, &upd);
+#endif
       CHECK(upd.DeltaQPForSadZone0_S8 == (cu_brc ? -1 : 0));
       CHECK(upd.DeltaQPForMvZero_S8 == (cu_brc ? 3 : 0));
       CHECK(upd.FrameID_U32 == 17 && upd.CurrentPass_U8 == pass && upd.MaxNumPass_U8 == 2);
@@ -124,6 +150,7 @@ int main(void)
    }
    session.vk.enc_usage.tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR;
    CHECK(anv_h265_brc_num_passes(&session) == 1);
-   printf("gfx%d: AV1 caps/session matrix, SLBB, HEVC BRC init/update PASS\n", GFX_VERx10);
+   printf("gfx%d: AV1 caps/session matrix, HEVC BRC init/update PASS (MTL BRC %s)\n",
+          GFX_VERx10, mtl_vdenc ? "on" : "off");
    return 0;
 }

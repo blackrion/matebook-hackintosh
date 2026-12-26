@@ -10,7 +10,10 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path, help="trusted Meson build with generated video headers")
-    build = parser.parse_args().build.resolve()
+    parser.add_argument("--baseline", action="store_true", help="expect unpatched MTL rate control (no 0111)")
+    args = parser.parse_args()
+    build = args.build.resolve()
+    extra = ["-DANV_PROBE_BASELINE=1"] if args.baseline else []
     commands = json.loads((build / "compile_commands.json").read_text())
     probe = Path(__file__).resolve().with_name("mtl_brc_host.c")
     with tempfile.TemporaryDirectory() as tmp:
@@ -19,12 +22,12 @@ def main():
             row = next(c for c in commands if c["output"].endswith(target))
             cwd = Path(row["directory"])
             anv = (cwd / row["file"]).resolve().parent
-            args = shlex.split(row["command"])
+            command = shlex.split(row["command"])
             # Meson appends the per-object dependency, output and source arguments.
-            flags = args[:args.index("-MD")]
+            flags = command[:command.index("-MD")]
             exe = Path(tmp) / f"mtl-brc-{gen}"
             subprocess.run([
-                *flags, "-O1", f"-I{anv}", probe, anv / "anv_video_brc_tables.c",
+                *flags, *extra, "-O1", f"-I{anv}", probe, anv / "anv_video_brc_tables.c",
                 anv.parents[1] / "vulkan/runtime/vk_video.c", "-Wl,-dead_strip", "-o", exe,
             ], cwd=cwd, check=True)
             subprocess.run([exe], check=True)
