@@ -21,12 +21,38 @@ files: `/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib`, `libintelxevenc.dylib
 
 **Measured on 2026-12-26** on a MateBook 14 2024, macOS 26.7.3 (25G342), [Intel Xe_LPM+ Media GT1](../docs/platforms/mtl/README.md)
 (GuC 70.53.0 and HuC 8.5.4 platform baseline).
-All live rows below used in-process Metal registration and the **installed** nvmtl libraries. The decoder, encoder
-and ANV SHA-256 prefixes were `b4e2cadc6119`, `5b2757f04eb2` and `a7813ad12878`. The source changes below
-still need a build with the patched FFmpeg development prefix and a separate hardware run of those dylibs.
-The later B580 and M1 Pro sections are separate references.
 
-### Hardware encode
+### Source-built stack
+
+The [source build](#building) was loaded in-process with `--lib`. The gate checked dyld paths and signed files.
+SHA-256 prefixes were `3dd05fabb7d9` (decoder), `f9df412fd75f` (encoder), `33387823ee6f` (avcodec),
+`580af0f0ce1e` (avutil) and `a7813ad12878` (installed ANV). All 840 frames across the 14 decode cases below
+matched software MD5s. Replaying the three color fixtures with and without container tags on both the direct and
+libavcodec Vulkan paths gave 120/120 matches. Every output carried SAR 4:3 and the expected CICP codes.
+
+| Fixture | Pixel format | CICP | Static metadata on each output |
+|---|---|---|---|
+| Display P3 / sRGB | `420f` | 12/13/1 | absent |
+| BT.2020 PQ / HDR10 | `x420` | 9/16/9 | 24-byte MDCV, MaxCLL 1000, MaxFALL 400 |
+| BT.2020 HLG | `xf20` | 9/18/9 | absent |
+
+The source-built H.264 and HEVC encoders reproduced the baseline bitrates and PSNR below. With `--10bit --hdr10`
+and a key interval of 30, HEVC Main10 delivered 480/480 frames at 201.5 fps, 38,531 kbit/s and 42.42 / 43.93 dB
+(Y / average). The first input carried propagated HDR10 attachments. Every output format description matched.
+Independent inspection found the expected BT.2020 PQ VUI, SAR 4:3 and both static SEI payloads on all 16 keyframes.
+
+**The full gate still exited 1.** AV1 rejected VBR (`-12900`), delivered 478/480 samples and failed independent
+dav1d checks on noise and scroll. The AV1 upload hashes diverged. No reset, banned queue or page fault was recorded.
+The [rate-control audit](tests/mtl-rate-control.md) locates the HEVC overshoot in the bytes ANV reports before VT
+packaging. B580 and application-level HDR playback have not been retested.
+
+### Installed baseline
+
+The following older measurements used in-process Metal registration and the installed nvmtl libraries. Decoder,
+encoder and ANV SHA-256 prefixes were `b4e2cadc6119`, `5b2757f04eb2` and `a7813ad12878`. The later B580 and
+M1 Pro sections are separate references.
+
+#### Hardware encode
 
 1920×1080 at 30 fps, 120 frames each of gradient, noise, text and scroll, with reordering. IntelXe hardware
 encoder IDs were requested explicitly. H.264 and HEVC used Apple's software decoder. AV1 used `--decoder any`
@@ -54,7 +80,7 @@ and 34.29 / 35.42 dB with the fallback setting. Repeat runs produced `-12909` on
 FFmpeg also reported invalid temporal units in exported IVF. The gate fails these cases. The independent
 libaom AV1 decode tests below are unaffected.
 
-### UMA upload
+#### UMA upload
 
 1080p scroll, 120 frames, eight prefilled IOSurfaces, no decode. Each cell gives harness fps / process CPU
 ms per output frame, including encode and completion. The measured import paths each imported 120/120 frames
@@ -70,7 +96,7 @@ with zero staging fallbacks. Speed varies with session startup and test order.
 All four AV1 hashes matched on the initial run, then diverged on repeat. The AV1 speeds are diagnostic only.
 The other three formats saved CPU on import at both depths. Depth four did not consistently improve throughput.
 
-### Hardware decode
+#### Hardware decode
 
 Deterministic FFmpeg 6.1.1 testsrc2 clips, 60 frames per size and profile, 30 fps. Each test requires hardware
 and checks the loaded IntelXe decoder's stats. MD5 covers the visible NV12 or P010 planes in presentation order,
@@ -93,7 +119,7 @@ interrupts, no GT or GuC context resets, no banned queues and no page faults via
 The run took 154.66 s and **exited 1** on the AV1 failures. These short synthetic streams do not establish
 full codec conformance.
 
-### Color and HDR
+#### Color and HDR
 
 Three 640×360 clips with 4:3 pixel aspect ratio were each decoded twice, once with the normal format
 description and once with only the codec configuration atom on the session and the samples. All 60 output
@@ -124,11 +150,15 @@ From `videotoolbox/`, with Xcode and an FFmpeg command-line build providing x264
 ```sh
 python3 -B tests/mtl_media_gate.py --quick
 python3 -B tests/mtl_media_gate.py
-python3 -B -m unittest discover -s tests -p test_mtl_media_gate.py
+python3 -B tests/mtl_media_gate.py --stack /tmp/xe-vt
+python3 -B -m unittest discover -s tests -p 'test_*.py'
 MESA_INCLUDE=/path/to/Vulkan-Headers/include TMPDIR=/tmp/xe-wave2-track-d tests/media_sanitizers.sh
 ```
 
-The Python gate creates a fresh directory under `/tmp/xe-wave2-track-d`, prints its path on stderr and
+With `--stack DIR`, the gate runs the signed tools in that directory, bypasses Metal registration, verifies the
+loaded codec and FFmpeg images and checks metadata on every frame. The Main10 HDR10 case uses `ffprobe` next to
+the FFmpeg CLI and checks the exported Annex B stream. The installed-stack path retains its Metal discovery tests.
+The gate creates a fresh directory under `DIR` or, by default, `/tmp/xe-wave2-track-d`, prints its path on stderr and
 writes `report.json`, `report.md`, harness logs, clips, software framemd5 files and exported AV1 samples there.
 JSON also goes to stdout. Use `--ffmpeg PATH` to choose a binary. No FFmpeg headers, plug-in replacement or
 privileged commands are needed. The quick run uses 30 scroll frames and 16-frame 1080p decode clips, skipping
@@ -146,7 +176,8 @@ A rate rejection stays visible even when frames were produced.
 
 | File | What |
 |---|---|
-| `tests/mtl_media_gate.py`, `tests/test_mtl_media_gate.py` | In-process MTL hardware, rate, pixel, metadata and upload checks, JSON/Markdown reports and offline gate tests |
+| `tests/mtl_media_gate.py`, `tests/test_mtl_media_gate.py`, `tests/test_stack_media.py` | In-process MTL hardware, rate, pixel, metadata and upload checks, JSON/Markdown reports and offline gate tests |
+| `tests/trace_rc.c` | Test-only Vulkan Video call and encode feedback recorder for the [MTL audit](tests/mtl-rate-control.md) |
 | `vt_color_signal.h`, `vt_static_hdr.h`, `vt_color_meta.h` | Per-picture CICP and SAR, static SEI / AV1 metadata, and CoreVideo / CoreMedia / compression property adapters |
 | `tests/media_sanitizers.sh`, `tests/color_meta_test.c`, `tests/nal_length_test.c` | ASan and UBSan runner for the recorded parser tests, NAL length boundaries, av1C and framework metadata round trips |
 | `intelxeav1.c`, `vtplugin.h` | the decoders (AV1, VP9, H.264, HEVC); the VideoToolbox decoder plug-in ABI (not in the public SDK: the CoreMedia derived-object layouts on macOS x86_64) |

@@ -5,7 +5,7 @@
 // --register: register the given decoder binary's IntelXeAV1_CreateInstance for av01 in this process (stage S1(a)).
 // --lib: register a test build's decoders (AV1, H.264, HEVC, VP9) in this process, nothing installed; at the end its
 //        statistics line (IntelXeDec_LastStats: which path decoded, fps, CPU and wall ms per DecodeFrame, latency).
-// --metadata: first output's propagated CICP codes, aspect ratio and static HDR bytes.
+// --metadata: first output's propagated CICP codes, aspect ratio and static HDR bytes. --metadata-all: every output.
 // --config-only: keep the codec configuration atom, stripping container display tags from both session and samples.
 // --md5: a line per output picture: "frame N pts P WxH fmt F Y[0]=y md5 M" (the visible planes; H.264 / HEVC come in
 //        decode order, so two runs compare line by line). --async: kVTDecodeFrame_EnableAsynchronousDecompression (as
@@ -48,7 +48,7 @@ static void print_metadata(CVImageBufferRef img) {
 static void cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f, CVImageBufferRef img, CMTime pts, CMTime dur) {
 	if (st || !img) { if (st || !(f & kVTDecodeInfo_FrameDropped)) { bad++; if (bad < 4 && !quiet) printf("  frame error %d\n", (int)st); } return; }
 	int frame = ++frames;
-	if (frame == 1 && metadata) print_metadata(img);
+	if (metadata == 2 || (frame == 1 && metadata)) print_metadata(img);
 	if (md5 || (frame <= 2 && !quiet)) {
 		if (CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly)) { bad++; return; }
 		unsigned char h[16]; CC_MD5_CTX c; CC_MD5_Init(&c);
@@ -82,7 +82,7 @@ static void reg(void *h, const char *sym, FourCharCode codec, NSString *cid) {
 }
 #include "pickdev.h"
 int main(int argc, char **argv) { @autoreleasepool {
-	if (argc < 2) { printf("usage: vtdec <movie> [frames] [--metal] [--metadata] [--config-only] [--register bin] [--lib libintelxeav1dec.dylib] [--md5] [--async] [--quiet]\n"); return 2; }
+	if (argc < 2) { printf("usage: vtdec <movie> [frames] [--metal] [--metadata|--metadata-all] [--config-only] [--register bin] [--lib libintelxeav1dec.dylib] [--md5] [--async] [--quiet]\n"); return 2; }
 	int metal = getenv("VT_INTELXE_METAL") != NULL;
 	int config_only = 0;
 	int max = 60, async = 0; const char *registered = NULL, *lib = NULL;
@@ -92,6 +92,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 		else if (!strcmp(argv[a], "--md5")) md5 = 1;
 		else if (!strcmp(argv[a], "--metal")) metal = 1;
 		else if (!strcmp(argv[a], "--metadata")) metadata = 1;
+		else if (!strcmp(argv[a], "--metadata-all")) metadata = 2;
 		else if (!strcmp(argv[a], "--config-only")) config_only = 1;
 		else if (!strcmp(argv[a], "--async")) async = 1;
 		else if (!strcmp(argv[a], "--quiet")) quiet = 1;

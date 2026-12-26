@@ -21,6 +21,7 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -738,6 +739,18 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 
 	err = avcodec_open2(c, codec, NULL);
 	if (err < 0) return err;
+	// Pair effective libavcodec settings with the optional tests/trace_rc.c ICD trace.
+	if (getenv("INTELXEVENC_TRACE_RC")) {
+		int64_t actual = -1, depth = -1, quality = -1, async = -1;
+		av_opt_get_int(c->priv_data, "rc_mode", 0, &actual);
+		av_opt_get_int(c->priv_data, "b_depth", 0, &depth);
+		av_opt_get_int(c->priv_data, "quality", 0, &quality);
+		av_opt_get_int(c->priv_data, "async_depth", 0, &async);
+		fprintf(stderr, "AVRC codec=%s profile=%d request=%s mode=%lld bit_rate=%lld max_rate=%lld buffer=%d initial=%d "
+		        "fps=%d/%d qmin=%d qmax=%d gop=%d b_frames=%d b_depth=%lld async=%lld quality=%lld\n",
+		        name, c->profile, rc, actual, c->bit_rate, c->rc_max_rate, c->rc_buffer_size, c->rc_initial_buffer_occupancy,
+		        c->framerate.num, c->framerate.den, c->qmin, c->qmax, c->gop_size, c->max_b_frames, depth, async, quality);
+	}
 	s->sw = av_frame_alloc(); s->hw = av_frame_alloc(); s->pkt = av_packet_alloc();
 	if (!s->sw || !s->hw || !s->pkt) return AVERROR(ENOMEM);
 	os_log(lg(), "intelxevenc: %{public}s open in %{public}s: %dx%d %{public}s %{public}s range, %.2f fps, gop %d, %d B-frames, rc %{public}s %lld/%lld bit/s%{public}s, upload %{public}s",

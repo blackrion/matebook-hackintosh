@@ -7,7 +7,7 @@
 //   vtencq [--codec h264|hevc|av1] [--bitrate N] [--cbr] [--10bit] [--frames N] [--size WxH] [--fps F]
 //          [--decoder hw|sw|any] [--encoder intelxe|system|<EncoderID>] [--lib libintelxevenc.dylib] [--metal]
 //          [--declib libintelxeav1dec.dylib] [--patterns gradient,noise,text,scroll] [--keyint N] [--noreorder]
-//          [--realtime] [--dump DIR] [--dump-source] [--list] [--upload copy,import] [--ring K] [--nodecode]
+//          [--realtime] [--hdr10] [--dump DIR] [--dump-source] [--list] [--upload copy,import] [--ring K] [--nodecode]
 //
 // Encoders: --encoder intelxe (default) asks for io.github.yusufklncc.intelxe.videoencoder.<codec>; system lets
 // VideoToolbox pick (Apple's encoders on a Mac that has them); anything else is taken as an EncoderID. The IntelXe
@@ -368,7 +368,7 @@ static void list_encoders(void) {
 typedef struct {
 	FourCharCode codec; long bitrate; int cbr, nframes, keyint, reorder, realtime, dec_mode;   // dec_mode 0 any, 1 hw, 2 sw
 	const char *encoder, *dump; int dump_source;
-	int ring, nodecode;            // --ring K, --nodecode
+	int ring, nodecode, hdr10;
 	const char *upload;            // --upload: this run's INTELXEVENC_UPLOAD (printed with its row), NULL without
 } Opts;
 
@@ -380,6 +380,24 @@ typedef struct {
 } Result;
 
 static int (*lib_stats)(char *, size_t);
+
+// Same P010 PQ, 4:3 SAR, mastering display and MaxCLL/MaxFALL as the independent x265 fixture.
+static NSDictionary *hdr10_attachments(void) {
+	static const uint8_t mastering[] = {
+		0x33,0xc2,0x86,0xc4,0x1d,0x4c,0x0b,0xb8,0x84,0xd0,0x3e,0x80,
+		0x3d,0x13,0x40,0x42,0x00,0x98,0x96,0x80,0x00,0x00,0x00,0x32
+	};
+	static const uint8_t light[] = { 0x03,0xe8,0x01,0x90 };
+	return @{
+		(id)kCVImageBufferColorPrimariesKey: (id)kCVImageBufferColorPrimaries_ITU_R_2020,
+		(id)kCVImageBufferTransferFunctionKey: (id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+		(id)kCVImageBufferYCbCrMatrixKey: (id)kCVImageBufferYCbCrMatrix_ITU_R_2020,
+		(id)kCVImageBufferPixelAspectRatioKey: @{ (id)kCVImageBufferPixelAspectRatioHorizontalSpacingKey: @4,
+		                                         (id)kCVImageBufferPixelAspectRatioVerticalSpacingKey: @3 },
+		(id)kCVImageBufferMasteringDisplayColorVolumeKey: [NSData dataWithBytes:mastering length:sizeof mastering],
+		(id)kCVImageBufferContentLightLevelInfoKey: [NSData dataWithBytes:light length:sizeof light]
+	};
+}
 
 // ref: an earlier run of the same pattern (another --upload mode); when its stream is the same, its decode is reused
 static int run_pattern(const Opts *o, int pat, Result *res, int first, const Result *ref) {
@@ -439,9 +457,12 @@ static int run_pattern(const Opts *o, int pat, Result *res, int first, const Res
 		        o->cbr ? "ConstantBitRate" : "AverageBitRate", (int)res->rate_status);
 	if (o->codec == 'hvc1') SET(kVTCompressionPropertyKey_ProfileLevel, TEN ? (__bridge id)kVTProfileLevel_HEVC_Main10_AutoLevel : (__bridge id)kVTProfileLevel_HEVC_Main_AutoLevel);
 	if (o->codec == 'avc1') SET(kVTCompressionPropertyKey_ProfileLevel, (__bridge id)kVTProfileLevel_H264_High_AutoLevel);
-	SET(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
-	SET(kVTCompressionPropertyKey_TransferFunction, (__bridge id)kCVImageBufferTransferFunction_ITU_R_709_2);
-	SET(kVTCompressionPropertyKey_YCbCrMatrix, (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+	NSDictionary *hdr = o->hdr10 ? hdr10_attachments() : nil;
+	if (!hdr) {
+		SET(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
+		SET(kVTCompressionPropertyKey_TransferFunction, (__bridge id)kCVImageBufferTransferFunction_ITU_R_709_2);
+		SET(kVTCompressionPropertyKey_YCbCrMatrix, (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+	}
 #undef SET
 	r = VTCompressionSessionPrepareToEncodeFrames(s);
 	if (r && first) fprintf(stderr, "PrepareToEncodeFrames -> %d\n", (int)r);
@@ -482,6 +503,7 @@ static int run_pattern(const Opts *o, int pat, Result *res, int first, const Res
 			} else gen_frame(pat, i, yp, ypitch, uvp, uvpitch);
 			CVPixelBufferUnlockBaseAddress(pb, 0);
 		}
+		if (hdr && i == 0) CVBufferSetAttachments(pb, (__bridge CFDictionaryRef)hdr, kCVAttachmentMode_ShouldPropagate);
 		VTEncodeInfoFlags fl = 0;
 		r = VTCompressionSessionEncodeFrame(s, pb, CMTimeMake((int64_t)i * 1000, ts), CMTimeMake(1000, ts), NULL, NULL, &fl);
 		CVPixelBufferRelease(pb);
@@ -506,6 +528,15 @@ static int run_pattern(const Opts *o, int pat, Result *res, int first, const Res
 	res->frames_out = ns;
 	for (CFIndex k = 0; k < ns; k++) {
 		CMSampleBufferRef sb = (CMSampleBufferRef)CFArrayGetValueAtIndex(eo.samples, k);
+		if (hdr) {
+			NSDictionary *ext = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(CMSampleBufferGetFormatDescription(sb));
+			for (NSString *key in hdr) {
+				if (![hdr[key] isEqual:ext[key]]) {
+					if (!res->enc_err) fprintf(stderr, "HDR10 sample %ld mismatched %s\n", (long)k, key.UTF8String);
+					res->enc_err++;
+				}
+			}
+		}
 		CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
 		CFDictionaryRef a = att && CFArrayGetCount(att) ? CFArrayGetValueAtIndex(att, 0) : NULL;
 		res->keys += !(a && CFDictionaryGetValue(a, kCMSampleAttachmentKey_NotSync) == kCFBooleanTrue);
@@ -615,7 +646,7 @@ static void usage(void) {
 	fprintf(stderr, "usage: vtencq [--codec h264|hevc|av1] [--bitrate N] [--cbr] [--10bit] [--frames N] [--size WxH] [--fps F]\n"
 	                "              [--decoder hw|sw|any] [--encoder intelxe|system|<EncoderID>] [--lib libintelxevenc.dylib] [--metal]\n"
 	                "              [--declib libintelxeav1dec.dylib] [--patterns gradient,noise,text,scroll] [--keyint N] [--noreorder]\n"
-	                "              [--realtime] [--dump DIR] [--dump-source] [--list] [--upload copy,import] [--ring K] [--nodecode]\n");
+	                "              [--realtime] [--hdr10] [--dump DIR] [--dump-source] [--list] [--upload copy,import] [--ring K] [--nodecode]\n");
 }
 
 int main(int argc, char **argv) {
@@ -633,6 +664,7 @@ int main(int argc, char **argv) {
 			else if (!strcmp(a, "--bitrate") && more) o.bitrate = atol(argv[++i]);
 			else if (!strcmp(a, "--cbr")) o.cbr = 1;
 			else if (!strcmp(a, "--10bit")) TEN = 1;
+			else if (!strcmp(a, "--hdr10")) o.hdr10 = 1;
 			else if (!strcmp(a, "--frames") && more) o.nframes = atoi(argv[++i]);
 			else if (!strcmp(a, "--size") && more) { const char *sz = argv[++i]; W = atoi(sz); const char *xp = strchr(sz, 'x'); H = xp ? atoi(xp + 1) : 0; }
 			else if (!strcmp(a, "--fps") && more) FPS = atof(argv[++i]);
@@ -657,6 +689,7 @@ int main(int argc, char **argv) {
 			else if (!strcmp(a, "--nodecode")) o.nodecode = 1;
 			else { usage(); return 2; }
 		}
+		if (o.hdr10 && (o.codec != 'hvc1' || !TEN)) { fprintf(stderr, "--hdr10 needs --codec hevc --10bit\n"); return 2; }
 		if (W < 64 || H < 64 || (W | H) & 1 || o.nframes < 1 || FPS <= 0 || (TEN && o.codec == 'avc1')) {
 			fprintf(stderr, "vtencq: bad size, frame count, frame rate, or 10-bit H.264\n"); return 2;
 		}

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 """IntelXe Meteor Lake VideoToolbox gate. No FFmpeg headers, installation or privileges.
 
-Run with --quick for a shorter 1080p check. The default run reproduces the README.
+Run with --quick for a shorter 1080p check. Use --stack DIR for the output of
+build-stack.sh, with explicit in-process registration and dyld image checks.
 Exit 0 for a complete pass, 1 for failed evidence, 2 for unavailable prerequisites,
 3 for measured capability or parity gaps. JSON goes to stdout and report.json.
 """
@@ -22,6 +23,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path("/tmp/xe-wave2-track-d")
+INSTALLED = Path("/Library/GPUBundles/nvmtl")
 FOURCC = {"h264": "avc1", "hevc": "hvc1", "av1": "av01", "vp9": "vp09"}
 ENCODES = ("h264-vbr", "h264-cbr", "hevc-vbr", "hevc-cbr", "hevc10-vbr", "av1-vbr")
 DECODES = ("h264", "hevc", "hevc10", "av1", "av1-10", "vp9", "vp9-10")
@@ -96,9 +98,24 @@ def check_counters(before, after):
         raise ResetError(f"reset/fault counters changed or restarted {changed}")
 
 
-def encode_identity(text, variant, code):
+def check_images(text, stack, *plugins):
+    # Also reject a second image of the same name loaded from the system.
+    images = re.findall(r"^dyld\[\d+\]: (?:<[^>]+> )?(/.+\.dylib)$", text, re.M)
+    for name in (*plugins, "libavcodec.63", "libavutil.61", "libvulkan_intel"):
+        leaf = name + ".dylib"
+        expected = (INSTALLED if name == "libvulkan_intel" else stack) / leaf
+        found = [Path(p) for p in images if p.endswith("/" + leaf)]
+        require(found == [expected], f"expected only {expected}, loaded {found}")
+
+
+def encode_identity(text, variant, code, stack=None):
     codec = variant.removesuffix("10")
-    require("Metal:" in text and "[Intel" in text, "no Intel Metal device")
+    if stack:
+        plugins = ("libintelxevenc", "libintelxeav1dec") if codec == "av1" else ("libintelxevenc",)
+        check_images(text, stack, *plugins)
+        require(f"IntelXeVEnc_Register ({stack}/libintelxevenc.dylib)" in text, "no local encoder registration")
+    else:
+        require("Metal:" in text and "[Intel" in text, "no Intel Metal device")
     require(f"encoder: io.github.yusufklncc.intelxe.videoencoder.{codec} (hardware yes)" in text,
             "IntelXe hardware encoder inactive")
     rejected = re.findall(r"^RATE rejected pattern=\S+ property=(\w+) status=(-?\d+)$", text, re.M)
@@ -111,12 +128,17 @@ def encode_identity(text, variant, code):
     return 0
 
 
-def parse_encode(text, code, case, quick):
+def parse_encode(text, code, case, quick, stack=None):
     variant, mode = case.split("-")
+    if mode == "hdr10":
+        mode = "vbr"
     frames, patterns = (30, ("scroll",)) if quick else (120, PATTERNS)
     depth = 10 if variant.endswith("10") else 8
     target = 6000 if variant == "av1" else 8000
-    rejected = encode_identity(text, variant, code)
+    rejected = encode_identity(text, variant, code, stack)
+    if stack:
+        stats = re.findall(r"^ +stream [0-9a-f]{16} \| .*? frames=(\d+) out=(\d+) bytes=\d+ errors=(\d+) ", text, re.M)
+        require(stats == [(str(frames), str(frames), "0")] * len(patterns), "local encoder stats incomplete")
     require(f"1920x1080 {depth}-bit, {frames} frames per pattern at 30 fps, {mode.upper()} {target} kbit/s" in text,
             "wrong encode configuration")
     if rejected:
@@ -162,8 +184,8 @@ def rate_gap(row, quick):
         return f"{row['case']} measured rate {row['rate_pct']:+.1f}%"
 
 
-def parse_upload(text, code, variant, frames):
-    rejected = encode_identity(text, variant, code)
+def parse_upload(text, code, variant, frames, stack=None):
+    rejected = encode_identity(text, variant, code, stack)
     if rejected:
         require(text.count("RATE rejected pattern=scroll property=AverageBitRate status=-12900") == len(MODES),
                 "upload modes used different rate-control capabilities")
@@ -188,9 +210,12 @@ def parse_upload(text, code, variant, frames):
     return dict(variant=variant, frames=frames, rate_status=rejected, identical=identical, modes=modes)
 
 
-def parse_decode(text, codec, size, n):
-    require("metal: Intel" in text and
-            f"session ({FOURCC[codec]}, hardware required) -> 0, using hardware yes" in text,
+def parse_decode(text, codec, size, n, stack=None):
+    if stack:
+        check_images(text, stack, "libintelxeav1dec")
+    else:
+        require("metal: Intel" in text, "no Intel Metal device")
+    require(f"session ({FOURCC[codec]}, hardware required) -> 0, using hardware yes" in text,
             "hardware session inactive")
     line = one(r"^DECODER (.+)$", text, "no IntelXe decoder statistics")
     stats = dict(re.findall(r"(\w+)=(\S+)", line))
@@ -229,11 +254,38 @@ def match_frames(text, reference, size, fmt, n):
     return len(ordered)
 
 
-def read_metadata(text):
-    p, t, m, sar, md, cl = one(
+def read_metadata(text, frames=1):
+    values = re.findall(
         r"^METADATA primaries=(\d+) transfer=(\d+) matrix=(\d+) sar=(\d+/\d+) mdcv=(\S+) clli=(\S+)$",
-        text, "missing first-frame metadata")
+        text, re.M)
+    require(len(values) == frames and len(set(values)) == 1, "missing or changing frame metadata")
+    p, t, m, sar, md, cl = values[0]
     return dict(cicp=f"{p}/{t}/{m}", sar=sar, mdcv=md, clli=cl)
+
+
+def check_hdr10_stream(probe, data, keys):
+    """Check the elementary stream independently of the CM format description."""
+    streams = probe.get("streams", [])
+    expected = dict(profile="Main 10", pix_fmt="yuv420p10le", color_primaries="bt2020",
+                    color_transfer="smpte2084", color_space="bt2020nc", sample_aspect_ratio="4:3")
+    require(len(streams) == 1 and expected.items() <= streams[0].items(), "incorrect Main10 VUI or SAR")
+    # vtencq dumps a four-byte start code per NAL. Check the actual prefix SEI
+    # on every random-access picture, even if a decoder would retain the first.
+    messages = bytes.fromhex("8918" + HDR + "900403e8019080")
+    found, pending = 0, False
+    for nal in data.split(b"\0\0\0\1")[1:]:
+        require(len(nal) >= 2, "truncated HEVC NAL")
+        kind = (nal[0] >> 1) & 63
+        if kind == 39:
+            payload = nal[2:].replace(b"\0\0\3", b"\0\0")
+            require(not pending and payload == messages, "incorrect HDR10 prefix SEI")
+            pending = True
+        elif kind < 32:
+            require(pending == (16 <= kind <= 23), "missing or misplaced HDR10 prefix SEI")
+            found += int(pending)
+            pending = False
+    require(not pending and found == keys, f"expected {keys} HDR10 keyframes, got {found}")
+    return found
 
 
 def av1_software_check(text, n):
@@ -293,9 +345,12 @@ def clip_args(variant, size, n, color=None):
     return codec, fmt, cicp, generate, reference
 
 
-def encode_args(variant, cbr, frames):
+def encode_args(variant, cbr, frames, stack=None):
     codec = variant.removesuffix("10")
-    cmd = ["--metal", "--codec", codec, "--bitrate", "6000000" if codec == "av1" else "8000000",
+    registration = ["--lib", stack / "libintelxevenc.dylib"] if stack else ["--metal"]
+    if stack and codec == "av1":
+        registration += ["--declib", stack / "libintelxeav1dec.dylib"]
+    cmd = [*registration, "--codec", codec, "--bitrate", "6000000" if codec == "av1" else "8000000",
            "--decoder", "any" if codec == "av1" else "sw", "--frames", str(frames), "--size", "1920x1080"]
     if variant.endswith("10"):
         cmd.append("--10bit")
@@ -310,8 +365,9 @@ class Unsupported(Exception):
 
 
 class Gate:
-    def __init__(self, out, ffmpeg, quick):
+    def __init__(self, out, ffmpeg, quick, stack=None):
         self.out, self.ffmpeg, self.quick = out, ffmpeg, quick
+        self.stack = stack
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(
             ("INTELXE", "VTDEC_", "VT_INTELXE", "NVMTL_NO_INTELXE", "DYLD_", "FFREPORT"))}
         self.env.update(NVMTL_PROCESS_ENV="1", TMPDIR=str(out), CLANG_MODULE_CACHE_PATH=str(out / "modules"),
@@ -322,9 +378,13 @@ class Gate:
 
     def run(self, name, cmd, accepted=(0,), timeout=120, cwd=None):
         log = self.out / (name + ".log")
+        env = self.env
+        if self.stack and cmd[0] in ("./vtdec", "./vtencq"):
+            cmd = [self.stack / cmd[0], *cmd[1:]]
+            env = dict(env, DYLD_LIBRARY_PATH=str(self.stack), DYLD_PRINT_LIBRARIES="1")
         with log.open("w") as f:
             try:
-                rc = subprocess.run(cmd, env=self.env, cwd=cwd or self.out, stdout=f,
+                rc = subprocess.run(cmd, env=env, cwd=cwd or self.out, stdout=f,
                                     stderr=subprocess.STDOUT, timeout=timeout).returncode
             except subprocess.TimeoutExpired as exc:
                 raise EvidenceError(f"{name} timed out after {timeout}s") from exc
@@ -357,11 +417,18 @@ class Gate:
         self.report["device"] = "8086:7D55"
         self.report["build"] = self.run("os", ["sw_vers", "-buildVersion"])[0].strip()
         self.report["ffmpeg"] = self.run("ffmpeg", [self.ffmpeg, "-version"])[0].splitlines()[0]
-        lib = Path("/Library/GPUBundles/nvmtl")
         self.report["sha256"] = {}
         for file in ("libintelxeav1dec", "libintelxevenc", "libvulkan_intel", "libavcodec.63", "libavutil.61"):
+            lib = INSTALLED if file == "libvulkan_intel" else self.stack or INSTALLED
             self.report["sha256"][file] = hashlib.sha256((lib / (file + ".dylib")).read_bytes()).hexdigest()
         (self.out / "clips").mkdir()
+        if self.stack:
+            # --lib and Metal registration would compete for the same codec IDs.
+            self.report["stack"] = str(self.stack)
+            self.run("verify-stack", [HERE.parent / "verify-stack.sh", self.stack])
+            self.run("manifest", ["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=self.stack)
+            self.counters()
+            return
         for tool in ("vtencq", "vtdec", "vtq"):
             cmd = ["clang", "-arch", "x86_64", "-mmacosx-version-min=15.0", "-O2", "-fobjc-arc",
                    "-Wno-deprecated-declarations", HERE / (tool + ".m"), "-o", tool]
@@ -383,13 +450,23 @@ class Gate:
 
     def encode(self, case):
         variant, mode = case.split("-")
-        flags = encode_args(variant, mode == "cbr", 30 if self.quick else 120)
+        flags = encode_args(variant, mode == "cbr", 30 if self.quick else 120, self.stack)
         if self.quick:
             flags += ["--patterns", "scroll"]
         if variant == "av1":
             flags += ["--dump", str(self.out / "av1-output")]
+        if mode == "hdr10":
+            flags += ["--hdr10", "--keyint", "30", "--dump", self.out / "hdr10-output"]
         text, rc = self.run("enc-" + case, ["./vtencq", *flags], (0, 3))
-        row = parse_encode(text, rc, case, self.quick)
+        row = parse_encode(text, rc, case, self.quick, self.stack)
+        if mode == "hdr10":
+            ffprobe = Path(self.ffmpeg).with_name("ffprobe")
+            row["hdr10_keyframes"] = 0
+            for pattern in row["patterns"]:
+                stream = self.out / "hdr10-output" / (pattern + ".hevc")
+                cmd = [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", stream]
+                probe = json.loads(self.run("hdr10-" + pattern, cmd)[0])
+                row["hdr10_keyframes"] += check_hdr10_stream(probe, stream.read_bytes(), 1 if self.quick else 4)
         self.report["encode"].append(row)
         gap = rate_gap(row, self.quick)
         if gap:
@@ -406,10 +483,10 @@ class Gate:
 
     def upload(self, variant):
         n = 30 if self.quick else 120
-        flags = [*encode_args(variant, False, n), "--patterns", "scroll", "--ring", "8",
+        flags = [*encode_args(variant, False, n, self.stack), "--patterns", "scroll", "--ring", "8",
                  "--nodecode", "--upload", ",".join(MODES)]
         text, rc = self.run("uma-" + variant, ["./vtencq", *flags], (0, 3))
-        row = parse_upload(text, rc, variant, n)
+        row = parse_upload(text, rc, variant, n, self.stack)
         self.report["upload"].append(row)
         require(row["identical"], "encoded stream hashes differ")
 
@@ -423,24 +500,26 @@ class Gate:
         self.run("make-" + name, [*ff, *generate, clip], timeout=240)
         self.run("ref-" + name, [*ff, "-hwaccel", "none", "-i", clip, *reference, md5])
         ref = md5.read_text()
-        cmd = ["./vtdec", clip, str(n), "--metal", "--async", "--quiet"]
+        registration = ["--lib", self.stack / "libintelxeav1dec.dylib"] if self.stack else ["--metal"]
+        cmd = ["./vtdec", clip, str(n), *registration, "--async", "--quiet"]
         for bare in ((False, True) if color else (False,)):
             flags = ["--config-only"] if bare else []
             tag = name + ("-config" if bare else "")
-            text = self.run("hash-" + tag, [*cmd, "--md5", "--metadata", *flags])[0]
-            evidence = parse_decode(text, codec, size, n)
+            metadata = "--metadata-all" if self.stack else "--metadata"
+            text = self.run("hash-" + tag, [*cmd, "--md5", metadata, *flags])[0]
+            evidence = parse_decode(text, codec, size, n, self.stack)
             count = match_frames(text, ref, size, fmt, n)
-            meta = read_metadata(text)
+            meta = read_metadata(text, n if self.stack else 1)
             if color:
                 expected = dict(cicp=cicp, sar="4/3", mdcv=HDR if color == "pq" else "-",
                                 clli="03e80190" if color == "pq" else "-")
                 self.report["colors"].append(dict(test=tag, fmt=fmt, matched=count, **meta, correct=meta == expected))
                 if meta != expected:
-                    self.report["gaps"].append(f"{tag} first-frame metadata differs")
+                    self.report["gaps"].append(f"{tag} metadata differs")
                 continue
             require(meta["cicp"] == cicp, f"expected CICP {cicp}, got {meta['cicp']}")
             # Never count checksum or reference-generation costs as decoder time.
-            speed = parse_decode(self.run("speed-" + name, cmd)[0], codec, size, n)
+            speed = parse_decode(self.run("speed-" + name, cmd)[0], codec, size, n, self.stack)
             require(speed["path"] == evidence["path"], "path changed between hash and throughput runs")
             self.report["decode"].append(dict(variant=variant, size=size, fmt=fmt, cicp=cicp,
                                               matched=count, frames=n, **speed))
@@ -465,6 +544,8 @@ class Gate:
             prepared = True
             for case in ENCODES:
                 self.measure("Encode " + case, self.encode, case)
+            if self.stack:
+                self.measure("Encode HEVC Main10 HDR10", self.encode, "hevc10-hdr10")
             if any(a["case"] == "av1-vbr" for a in self.report["encode"]) or any((self.out / "av1-output").glob("*.ivf")):
                 for pattern in (("scroll",) if self.quick else PATTERNS):
                     self.measure("AV1 software check " + pattern, self.verify_av1, pattern)
@@ -508,6 +589,9 @@ def markdown(r):
         delta = f"{a['delta_y']:+.2f}" if "delta_y" in a else "—"
         lines.append(f"| {a['case']} | {a['frames']} | {a['kbps']} | {rate} | {a['fps']:.1f} | "
                      f"{a['y']:.2f} / {a['avg']:.2f} | {ref} | {ref_rate} | {delta} |")
+    for a in r["encode"]:
+        if "hdr10_keyframes" in a:
+            lines += ["", f"Verified Main10 PQ / BT.2020, SAR 4:3 and HDR10 prefix SEI on {a['hdr10_keyframes']} keyframes."]
     if r["av1_software"]:
         counts = ", ".join(f"{p} {n if n is not None else 'failed'}" for p, n in r["av1_software"].items())
         lines += ["", f"Independent dav1d check of the AV1 output — {counts}."]
@@ -522,7 +606,8 @@ def markdown(r):
     for a in r["upload"]:
         values = [f"{v['fps']:.1f} / {v['cpu_ms']:.3f}" for v in (a["modes"][m] for m in MODES)]
         lines.append(f"| {a['variant']} | " + " | ".join(values) + f" | {'yes' if a['identical'] else 'no'} |")
-    lines += ["", "## First-frame color", "", "| Test | Format | MD5 | CICP | SAR | Metadata |",
+    color_title = "Every-frame color" if r.get("stack") else "First-frame color"
+    lines += ["", "## " + color_title, "", "| Test | Format | MD5 | CICP | SAR | Metadata |",
               "|---|---|---:|---|---|---|"]
     for c in r["colors"]:
         lines.append(f"| {c['test']} | {c['fmt']} | {c['matched']} | {c['cicp']} | "
@@ -535,11 +620,16 @@ def main():
     parser.add_argument("--quick", action="store_true", help="30-frame scroll encode, 16-frame 1080p decode, no M1 deltas")
     local = Path.home() / ".local/bin/ffmpeg"
     parser.add_argument("--ffmpeg", default=str(local) if local.is_file() else shutil.which("ffmpeg") or "ffmpeg")
+    parser.add_argument("--stack", type=Path, help="test build-stack.sh output and write reports below that directory")
     args = parser.parse_args()
-    ROOT.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix="gate-", dir=ROOT))
+    stack = args.stack.resolve() if args.stack else None
+    if stack and not (stack / "SHA256SUMS").is_file():
+        parser.error("--stack must point to a completed build-stack.sh output")
+    root = stack or ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix="gate-", dir=root))
     print(f"Artifacts in {out}", file=sys.stderr, flush=True)
-    gate = Gate(out, args.ffmpeg, args.quick)
+    gate = Gate(out, args.ffmpeg, args.quick, stack)
     code = gate.execute()
     data = json.dumps(gate.report, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     (out / "report.json").write_text(data + "\n")
