@@ -18,6 +18,12 @@ import uuid
 from sysutil import amfi_relaxed_flags, parse_sysctl_batch_output
 from .paths import INTELXE_REPO, NATIVE_REPO, ROOT, TOOLS
 
+if str(TOOLS / "perf-suite") not in sys.path:
+    sys.path.insert(0, str(TOOLS / "perf-suite"))
+
+import hardware_snapshot as hardware
+from smc_snapshot import fresh_snapshot as _fresh_smc, smc_domains
+
 UUID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 SAFE_BOOTARG_FLAGS = frozenset({
     "-intelxe_allow_mtl", "-intelxefb_allow_mtl", "-intelxe_nofb",
@@ -57,6 +63,7 @@ _STATUS_SYSCTL_KEYS: tuple[str, ...] = (
     "debug.nmxaccel_vbl_miss",
     "debug.hc_stat",
     "debug.flmhpm.msr_pl_info",
+    *hardware.KEYS,
 )
 
 
@@ -396,17 +403,9 @@ def _daemon_cpu() -> dict[str, float]:
     return res
 
 
-def _fresh_smc() -> tuple[str | None, dict[str, Any]]:
-    perf_dir = str(TOOLS / "perf-suite")
-    inserted = perf_dir not in sys.path
-    if inserted:
-        sys.path.insert(0, perf_dir)
-    try:
-        from smc_snapshot import fresh_snapshot
-    finally:
-        if inserted and perf_dir in sys.path:
-            sys.path.remove(perf_dir)
-    return fresh_snapshot()
+def collect_telemetry() -> dict[str, Any]:
+    """The live gate also uses this read-only subset, independently of its scores."""
+    return hardware.telemetry(_sysctl_batch(hardware.KEYS))
 
 
 def _cpu_power(
@@ -423,6 +422,7 @@ def _cpu_power(
     return {
         "hc_stat": hc_stat,
         "flmhpm_smc": raw or "",
+        "smc_domains": smc_domains({"flmhpm.smc": raw}),
         "smc_refresh": refresh,
         "flmhpm_pl": flmhpm_pl,
     }
@@ -488,6 +488,7 @@ def collect_status() -> dict[str, Any]:
             "vbl_miss": sc.get("debug.nmxaccel_vbl_miss", ""),
         },
         "cpu_power": _cpu_power(sc, smc_pair),
+        "telemetry": hardware.telemetry(sc),
         "daemons_cpu_pct": daemons,
     }
 
@@ -541,11 +542,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"  VBlank due/miss    : due={g['vbl_due']} | nophase={g['vbl_nophase']} | miss={g['vbl_miss']}")
     print(f"  GPU SLPC sensors   : {g['sensors']}")
 
+    print("\n--- UMA, Flip Retirement, Idle & Panel Power ---")
+    for line in hardware.summary_lines(data["telemetry"]):
+        print("  " + line)
+
     cp = data["cpu_power"]
     print("\n--- Hybrid CPU, Thermal/SMC & Daemon Hygiene ---")
     print(f"  IntelHybridCores   : {cp['hc_stat'] or 'n/a'}")
     print(f"  FLMHPlatform PL    : {cp['flmhpm_pl'] or 'n/a'}")
-    print(f"  FLMHPlatform SMC   : {cp['flmhpm_smc'] or 'n/a'}")
+    sensors = " ".join(
+        f"{key}={d['value']}@{d['age_ms']}ms" if d["status"] == "valid" else f"{key}={d['status']}"
+        for key, d in cp["smc_domains"].items()
+    )
+    print(f"  FLMHPlatform SMC   : {sensors} (°C, mW, rpm)")
     daemons = ", ".join(f"{k}={v}%" for k, v in data["daemons_cpu_pct"].items())
     print(f"  Daemon CPU         : {daemons}")
     return 0

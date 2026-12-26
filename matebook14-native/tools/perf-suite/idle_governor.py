@@ -16,17 +16,13 @@ import sys
 import time
 
 from idle_policy import Darwin, Policy, wake_rates
-from idle_powermetrics import STATES, parse_powermetrics
+from idle_powermetrics import parse_powermetrics
+from hardware_snapshot import CST, GPU, IDLE, PC, integer, parse_flmh, parse_gpu
 from smc_snapshot import smc_domains
 
 # Measured logical topology of FLMH-XX-PCB, 125H with LP-E disabled.
 P_CORES = ((0, 13), (9, 10), (11, 12), (14, 15))
 E_CORES = range(1, 9)
-PC = tuple("pc" + str(i) for i in STATES)
-UINT64_MAX = 2**64 - 1
-IDLE = "debug.flmhpm.idle_diag"
-GPU = "debug.intelxe.idle_diag"
-CST = "debug.flmhpm.cstate_info"
 SMC = "debug.flmhpm.smc"
 TSC = "machdep.tsc.frequency"
 BOOT = "kern.bootsessionuuid"
@@ -42,50 +38,6 @@ def read_nodes(names=NODES):
     text = result.stdout
     parts = re.split(r"(?m)^([\w.]+):[ \t]+", text)
     return {k: v.strip() for k, v in zip(parts[1::2], parts[2::2]) if k in names}
-
-
-def integer(text):
-    if not isinstance(text, str) or not re.fullmatch(r"(?:\d{1,20}|0[xX][\da-fA-F]{1,16})", text):
-        return None
-    n = int(text, 16 if text.lower().startswith("0x") else 10)
-    return n if n < UINT64_MAX else None
-
-
-def fields(line):
-    result = {}
-    for k, v in re.findall(r"\b(\w+)=([^\s(),]+)", line):
-        result[k] = integer(v) if k not in result else None
-    return result
-
-
-def parse_flmh(text, cstates=""):
-    # boot[n] contains its own pc2= and must never overwrite the live value.
-    lines = (text or "").splitlines()
-    head = fields(lines[0]) if lines else {}
-    cst = fields(cstates)
-    cores = {}
-    for key, a, b, age in re.findall(r"\bc(\d+):(\d+)/(\d+)@(\d+)ms\b", text):
-        cpu = int(key)
-        if cpu in cores:
-            cores[cpu] = None
-        else:
-            cores[cpu] = dict(cc6=integer(a), cc7=integer(b), age_ms=integer(age))
-    return dict(uptime=head.get("uptime_ms"), epoch=head.get("epoch"), cores=cores,
-                pkg={k: head.get(k, cst.get(k)) for k in PC}, c1d=cst.get("c1d"),
-                limit=head.get("e2_lim", cst.get("lim")), hwp=head.get("hwp_on"))
-
-
-def parse_gpu(text):
-    raw = fields(text)
-    live = raw.get("up") == 1 and raw.get("suspended") == 0
-    counters = {}
-    for key in ("rc6", "mc6"):
-        value = raw.get(key + "_raw")
-        valid = raw.get(key + "_valid") == 1 and value is not None and value < 0xffffffff
-        counters[key] = value if live and valid else None
-    return dict(counters=counters, forcewake={
-        k: raw.get(k) if live else None for k in ("fw_gt", "fw_media", "fw_gtonly")
-    })
 
 
 def snapshot(raw):

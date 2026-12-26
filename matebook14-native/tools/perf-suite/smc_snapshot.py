@@ -52,6 +52,12 @@ def smc_domains(raw):
     return result
 
 
+def oldest_age_ms(raw):
+    """Derive the replay field from one snapshot of the seven required sensors."""
+    ages = [d["age_ms"] for d in smc_domains(raw).values()]
+    return None if None in ages else max(ages)
+
+
 def read_raw(timeout):
     try:
         return subprocess.check_output(

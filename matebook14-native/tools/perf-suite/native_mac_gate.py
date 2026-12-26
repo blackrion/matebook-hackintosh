@@ -20,6 +20,8 @@ if str(TOOLS) not in sys.path:
 
 import probe_manifest as probes
 import system_cts_probe as cts
+from hacktion_lib.status import collect_telemetry
+from hardware_snapshot import summary_lines
 from smc_snapshot import fresh_snapshot, smc_domains
 from sysutil import parse_sysctl_batch_output
 
@@ -655,8 +657,13 @@ def live(fast=False):
             label = f"\033[{color}m{label}\033[0m"
         print(i, label, dim["name"])
     state = worst(d["status"] for d in dims)
+    # A single snapshot cannot prove residency or replace the active workload checks.
+    telemetry = collect_telemetry()
+    for line in summary_lines(telemetry):
+        print("diagnostic " + line)
     path = root/"report.json"
-    path.write_text(json.dumps(dict(status=state, dimensions=dims), ensure_ascii=False, indent=2))
+    path.write_text(json.dumps(dict(status=state, dimensions=dims, telemetry=telemetry),
+                               ensure_ascii=False, indent=2))
     print(state, path)
     return 0 if state=="PASS" else 1
 

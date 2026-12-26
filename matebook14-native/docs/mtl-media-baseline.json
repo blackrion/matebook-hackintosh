@@ -1,0 +1,90 @@
+{
+  "captured": "2026-12-26",
+  "device": "8086:7D55",
+  "build": "25G342",
+  "mode": "full",
+  "source": "mtl_media_gate.py",
+  "report_sha256": "9b62ae3c4db8df10ddd6e4d9d9cf04f182a0a9864bc673eed9dbc85dbb5ae98d",
+  "status": "failed",
+  "decode": {
+    "variants": [
+      "av1",
+      "av1-10",
+      "h264",
+      "hevc",
+      "hevc10",
+      "vp9",
+      "vp9-10"
+    ],
+    "sizes": [
+      "1920x1080",
+      "3840x2160"
+    ],
+    "matched": 840,
+    "frames": 840
+  },
+  "encode": {
+    "h264-vbr": {
+      "frames": 480,
+      "target_kbps": 8000,
+      "kbps": 4315,
+      "rate_status": 0,
+      "fps": 296.7,
+      "y": 43.34
+    },
+    "h264-cbr": {
+      "frames": 480,
+      "target_kbps": 8000,
+      "kbps": 3907,
+      "rate_status": 0,
+      "fps": 299.3,
+      "y": 43.42
+    },
+    "hevc-vbr": {
+      "frames": 480,
+      "target_kbps": 8000,
+      "kbps": 41869,
+      "rate_status": 0,
+      "fps": 219.3,
+      "y": 41.59
+    },
+    "hevc-cbr": {
+      "frames": 480,
+      "target_kbps": 8000,
+      "kbps": 41964,
+      "rate_status": 0,
+      "fps": 217.0,
+      "y": 41.59
+    },
+    "hevc10-vbr": {
+      "frames": 480,
+      "target_kbps": 8000,
+      "kbps": 39373,
+      "rate_status": 0,
+      "fps": 200.2,
+      "y": 41.76
+    },
+    "av1-vbr": {
+      "frames": 477,
+      "submitted": 480,
+      "rate_status": -12900,
+      "encode_error": -12912
+    }
+  },
+  "gaps": [
+    "h264-cbr measured rate -51.2%",
+    "hevc-vbr measured rate +423.4%",
+    "hevc-cbr measured rate +424.6%",
+    "hevc10-vbr measured rate +392.2%",
+    "color-p3-config first-frame metadata differs",
+    "color-pq-config first-frame metadata differs",
+    "color-hlg-config first-frame metadata differs"
+  ],
+  "binary_sha256": {
+    "libintelxeav1dec": "b4e2cadc611911beb5698c3660b261dab2653814c6caf98aae559ad4837da01c",
+    "libintelxevenc": "5b2757f04eb29e50a03aaac3616cf937babb9ddbd14ea399ed43d4fb2b705b6a",
+    "libvulkan_intel": "a7813ad128782a460fd0b246aae6e0dcacb44ab396f2a61ea85c1cacd3f55c00",
+    "libavcodec.63": "b710b50d01727df9f079e826b5e433736e64294a66b42aa63b72fbb69279a1c4",
+    "libavutil.61": "23e095df4a45b9b70d63f00805f76122a7664af75cd246c7fa489325e2942d3f"
+  }
+}

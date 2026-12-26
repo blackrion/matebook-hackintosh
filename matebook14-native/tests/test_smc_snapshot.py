@@ -56,6 +56,42 @@ class SmcSnapshot(unittest.TestCase):
         with patch.object(native_mac_gate, "fresh_snapshot", return_value=(raw(2001), {})):
             self.assertEqual(native_mac_gate.smc()[0], "FAIL")
 
+    def test_live_age_is_derived_from_seven_domains(self):
+        from test_suite import sample
+        data = sample()
+        good = data["raw"]["flmhpm.smc"].replace("fan1_age_ms=2", "fan1_age_ms=2000")
+        battery = " battery_dk=-1 battery_dk_state=stale battery_dk_age_ms=50000"
+
+        def capture(text):
+            with patch.object(ui, "sysctl", return_value=None), \
+                    patch.object(ui, "fresh_snapshot", return_value=(text, {"reads": 2})), \
+                    patch.object(ui, "collect_system_cts", return_value={}):
+                live = ui.live(quick=True)
+            self.assertEqual(live["smc_refresh"]["reads"], 2)
+            result = ui.evaluate(dict(data, raw=live["raw"], age_ms=live["age_ms"]))
+            return live["age_ms"], result["checks"]["layers"]["io"]["status"]
+
+        for suffix in ("", " age_ms=0", " age_ms=99999", battery, battery + " age_ms=1"):
+            self.assertEqual(capture(good + suffix), (2000, "PASS"))
+        late = good.replace("fan1_age_ms=2000", "fan1_age_ms=2001")
+        self.assertEqual(capture(late + " age_ms=0"), (2001, "FAIL"))
+        for bad in ("", "vsmc=1 age_ms=1", good.replace("fan1_age_ms=2000", ""),
+                    good + " fan1_age_ms=1", good.replace("fan1_age_ms=2000", "fan1_age_ms=bad")):
+            self.assertEqual(capture(bad), (None, "UNVERIFIED"))
+        self.assertEqual(capture(good.replace("fan1_state=valid", "fan1_state=hw_read_failed"))[1], "FAIL")
+
+    def test_refresh_keeps_the_final_snapshot_together(self):
+        from test_suite import sample
+        good = sample()["raw"]["flmhpm.smc"]
+        first = good.replace("p_ia_age_ms=2", "p_ia_age_ms=3000")
+        with patch.object(smc.time, "sleep") as delay:
+            read = iter([first, good + " battery_dk_state=stale battery_dk_age_ms=70000"])
+            snapshot, info = smc.fresh_snapshot(reader=lambda _: next(read), sleep=delay)
+        self.assertEqual(info["reads"], 2)
+        self.assertEqual(info["initial"]["p_ia"]["age_ms"], 3000)
+        self.assertEqual(smc.oldest_age_ms({"flmhpm.smc": snapshot}), 2)
+        self.assertIsNone(smc.oldest_age_ms(None))
+
     def test_power_cache_deduplicated(self):
         now = 0
         def advance(seconds):

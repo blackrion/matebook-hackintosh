@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "frame-pacing"))
 from parity_gate import combine, parity_checks, verdict
 from scheduler_qos_bench import placement_delta
 from mixed_criticality_bench import judge
-from smc_snapshot import SMC_DOMAINS, domain_status, fresh_snapshot, smc_domains
+from smc_snapshot import MAX_AGE_MS, SMC_DOMAINS, domain_status, fresh_snapshot, oldest_age_ms, smc_domains
 from system_cts_probe import system_cts as collect_system_cts, wake_evidence
 from report import TILE, check_epoch_non_overlapping, e1_ok, finite, report, tile_ok
 
@@ -43,7 +43,7 @@ def live(quick=False):
         raw=raw, smc_refresh=refresh,
         route=number("flmhpm.route", r"^(\d+)$"),
         e1=number("intelxe.surfvram_stats", r"surfvram (\d+)"),
-        age_ms=number("flmhpm.smc", r"\bage_ms=(\d+)"),
+        age_ms=oldest_age_ms(raw),
         system_cts=collect_system_cts(True, include_compute=not quick, include_video=True),
     )
 
@@ -548,7 +548,7 @@ def evaluate(e):
             and e["ui_residency"] - e["spill_penalty"] >= 0.95,
             "inconsistent counts or score below 0.95",
         )
-    io = {**ranges(age_ms=(0, 2000)), **positive("cycles"),
+    io = {**ranges(age_ms=(0, MAX_AGE_MS)), **positive("cycles"),
           **zero("overloads", "late", "io_errors"),
           "synthetic": check(e.get("synthetic", False) is False, "synthetic input"),
           "smc_valid": check(e.get("smc_valid", True) is True, "invalid SMC flag")}
@@ -557,8 +557,8 @@ def evaluate(e):
             state = "FAIL" if domain["status"] == "failed" else "UNVERIFIED"
             reason = domain["state"] or domain["status"]
             if reason == "valid":
-                reason = f"age {domain['age_ms']} ms exceeds 2000 ms" if (
-                    domain["age_ms"] is not None and domain["age_ms"] > 2000
+                reason = f"age {domain['age_ms']} ms exceeds {MAX_AGE_MS} ms" if (
+                    domain["age_ms"] is not None and domain["age_ms"] > MAX_AGE_MS
                 ) else "invalid value or SMC provider"
             io[key] = verdict(state, reason)
     layers = {
