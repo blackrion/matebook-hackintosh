@@ -75,7 +75,9 @@ static bool gPsRegistering = false;
 static int gRoute = 0;           // 1 routed; 2 symbol missing; 3 site not found; 4 route failed
 static int gCst = 0;             // 1 C8/C10 on; 0 stock; 2 table missing; 3 unexpected hints; 4 write failed
 static int gCstWant = 0;
-static int gPl1Want = 0;         // boot-arg flmhpmpl1=W (0 = leave BIOS MSR 0x610 untouched, 15..65 W)
+static int gPl1Boot = 0;         // immutable after boot argument parsing
+static FlmhPl1State gPl1;
+static IOLock *gPl1Lock = nullptr;
 static uint64_t gPowerUnitMsr = 0, gBiosPl1Msr = 0;
 static bool gHasPkgTherm = false;
 static uint64_t gRouteOff = 0;   // offset of the routed site from _xcpm_enable_pstate_ctrs
@@ -95,9 +97,8 @@ struct alignas(64) FlmhPerCpu {
     uint64_t smi, lastAbs, maxGapAbs, maxGapAt;
     uint64_t calls, skipNoHwp, skipPkg, skipNotHigher, rescaled, rescaledXcpm, rescaledPkg;
     uint64_t lastReq, lastCap, lastPkgReq;
-    uint64_t lastXcpmReq, lastWrittenReq;
+    FlmhHwpState hwp;
     uint32_t hwpHighestCached, highestApplied;
-    uint8_t hwpEnabledCached;
 };
 static FlmhPerCpu gCpu[kMaxCpu];
 extern "C" int cpu_number(void);
@@ -132,11 +133,11 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
     if (!gHasHwp) { countCall(cpu.skipNoHwp); return r; }
     // IA32_PM_ENABLE.HWP_Enable (bit 0) is sticky until reset/sleep-wake; cache per CPU
     // (cleared on wake in flmhPlatformPowerState) to avoid a serializing RDMSR on every call.
-    if (!tracked || !__atomic_load_n(&cpu.hwpEnabledCached, __ATOMIC_RELAXED)) {
+    if (!tracked || !__atomic_load_n(&cpu.hwp.enabled, __ATOMIC_ACQUIRE)) {
         const uint64_t pm = rdmsr64(MSR_PM_ENABLE);
         if (!(pm & 1)) { countCall(cpu.skipNoHwp); return r; }
         if (!sample(gLastPmEnable)) record(gLastPmEnable, pm);
-        if (tracked) __atomic_store_n(&cpu.hwpEnabledCached, 1, __ATOMIC_RELAXED);
+        if (tracked) __atomic_store_n(&cpu.hwp.enabled, 1, __ATOMIC_RELAXED);
     }
     const uint64_t v0 = rdmsr64(MSR_HWP_REQUEST);
     if (!sample(cpu.lastCap)) {
@@ -145,9 +146,8 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
         record(cpu.lastCap, cap);
     }
     const uint32_t highest = cpu.hwpHighestCached;
-    uint64_t lastWritten = tracked ? sample(cpu.lastWrittenReq) : 0;
-    const bool fromShadow = lastWritten != 0 && v0 == lastWritten;
-    const uint64_t baseReq = flmh_hwp_resolve_base(v0, &cpu.lastXcpmReq, &lastWritten);
+    const uint64_t baseReq = cpu.hwp.resolve(v0);
+    const bool fromShadow = cpu.hwp.lastWritten != 0;
     const uint64_t pkg0 = gHasHwpPkg && (baseReq & FLMH_HWP_PKG_CONTROL) ? rdmsr64(MSR_HWP_REQUEST_PKG) : 0;
     record(cpu.lastReq, v0);
     record(cpu.lastPkgReq, pkg0);
@@ -168,7 +168,7 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
         if (on && ((nv >> 8) & 0xff) == highest && highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
             __atomic_store_n(&cpu.highestApplied, highest, __ATOMIC_RELAXED);
     }
-    if (tracked) record(cpu.lastWrittenReq, nv != baseReq ? nv : 0ULL);
+    if (tracked) cpu.hwp.lastWritten = nv != baseReq ? nv : 0ULL;
     return r;
 }
 
@@ -233,20 +233,42 @@ static void cstDescribe()
         gCst = 1;
 }
 
+// Called under gPl1Lock only. Verify PL1 itself, since firmware can change PL2 independently.
 static int msrPl1Apply(int watts)
 {
     if (!gPowerUnitMsr) return ENODEV;
     const uint64_t cur = rdmsr64(MSR_PKG_POWER_LIMIT);
     if (cur & FLMH_RAPL_LOCK_BIT) return EPERM;
-    if (watts == 0) {
-        const uint64_t nv = flmh_rapl_restore_pl1(cur, gBiosPl1Msr);
-        if (nv != cur) wrmsr64(MSR_PKG_POWER_LIMIT, nv);
-        return 0;
-    }
-    if (watts < (int)kPl1MinW || watts > (int)kPl1MaxW) return EINVAL;
-    const uint64_t nv = flmh_rapl_set_pl1(gPowerUnitMsr, cur, (uint32_t)watts, kPl1MinW, kPl1MaxW);
-    if (nv != cur) wrmsr64(MSR_PKG_POWER_LIMIT, nv);
-    return 0;
+    if (!watts && !gBiosPl1Msr) return ENODEV;
+    if (watts && (watts < (int)kPl1MinW || watts > (int)kPl1MaxW)) return EINVAL;
+    if (((uint64_t)watts << flmh_rapl_unit_shift(gPowerUnitMsr)) > FLMH_RAPL_PL1_MASK) return EINVAL;
+    const uint64_t nv = watts ? flmh_rapl_set_pl1(gPowerUnitMsr, cur, (uint32_t)watts, kPl1MinW, kPl1MaxW)
+                              : flmh_rapl_restore_pl1(cur, gBiosPl1Msr);
+    if (nv == cur) return 0;
+    wrmsr64(MSR_PKG_POWER_LIMIT, nv);
+    return ((rdmsr64(MSR_PKG_POWER_LIMIT) ^ nv) & FLMH_RAPL_PL1_FIELD_MASK) ? EIO : 0;
+}
+
+// Thread contexts only (profile thread_call, IOKit setPowerState, sysctl).
+// Never take a sleeping lock from flmhSetReq or hold it across user copies.
+static int updatePl1(const int *request = nullptr)
+{
+    if (!gPl1Lock) return ENODEV;
+    struct {
+        void lock() { IOLockLock(gPl1Lock); }
+        void unlock() { IOLockUnlock(gPl1Lock); }
+    } guard;
+    return gPl1.update(guard, gPl1Boot, request, msrPl1Apply);
+}
+
+static int readPl1(int *target = nullptr)
+{
+    if (!gPl1Lock || !gPowerUnitMsr) return -1;
+    IOLockLock(gPl1Lock);
+    const int watts = (int)flmh_rapl_pl1_watts(gPowerUnitMsr, rdmsr64(MSR_PKG_POWER_LIMIT));
+    if (target) *target = gPl1.committed;
+    IOLockUnlock(gPl1Lock);
+    return watts;
 }
 
 static void updatePowerSourceFor(IOService *svc)
@@ -277,15 +299,9 @@ static void refreshPowerSource()
 void flmhPlatformPowerState(bool awake)
 {
     if (!awake) return;
-    // Clear shadow & HWP-enable markers so post-wake calls re-verify MSR_PM_ENABLE and re-sync 0x774.
-    for (auto &cpu : gCpu) {
-        record(cpu.lastWrittenReq, 0);
-        __atomic_store_n(&cpu.hwpEnabledCached, 0, __ATOMIC_RELAXED);
-    }
+    for (auto &cpu : gCpu) cpu.hwp.wake();
     refreshPowerSource();
-    const int pl1Want = __atomic_load_n(&gPl1Want, __ATOMIC_ACQUIRE);
-    if (gRoute == 1 && pl1Want >= (int)kPl1MinW && pl1Want <= (int)kPl1MaxW)
-        (void)msrPl1Apply(pl1Want);
+    if (gRoute == 1) (void)updatePl1();
 }
 
 static IOReturn onPowerSourceMsg(void *, void *, UInt32 messageType, IOService *provider, void *, vm_size_t)
@@ -353,12 +369,13 @@ static void applyProfile(thread_call_param_t, thread_call_param_t)
     }
     if (gCstWant) gCst = cstSet(true);
     cstDescribe();
-    if (gPl1Want >= (int)kPl1MinW && gPl1Want <= (int)kPl1MaxW) (void)msrPl1Apply(gPl1Want);
+    (void)updatePl1();
     if (gRoute == 1 && gTurboMax) __atomic_store_n(&gOn, 1, __ATOMIC_RELEASE);   // takes effect at XCPM's next request on each CPU
-    const uint32_t curPl1 = gPowerUnitMsr ? flmh_rapl_pl1_watts(gPowerUnitMsr, rdmsr64(MSR_PKG_POWER_LIMIT)) : 0;
-    SYSLOG("flmhpm", "profile: route %d (+0x%llx), rescale %d, turbo_max %u, ac %d, EPP(ac=%d,bat=%d), C8/C10 %d, msr_pl1 %uW (want %dW), idle table [%s]",
+    int pl1Want = -1;
+    const int curPl1 = readPl1(&pl1Want);
+    SYSLOG("flmhpm", "profile: route %d (+0x%llx), rescale %d, turbo_max %u, ac %d, EPP(ac=%d,bat=%d), C8/C10 %d, msr_pl1 %dW (want %dW), idle table [%s]",
            gRoute, gRouteOff, __atomic_load_n(&gOn, __ATOMIC_RELAXED), gTurboMax, __atomic_load_n(&gAcOnline, __ATOMIC_RELAXED),
-           __atomic_load_n(&gEpp, __ATOMIC_RELAXED), __atomic_load_n(&gEppBat, __ATOMIC_RELAXED), gCst, curPl1, gPl1Want, gCstHints);
+           __atomic_load_n(&gEpp, __ATOMIC_RELAXED), __atomic_load_n(&gEppBat, __ATOMIC_RELAXED), gCst, curPl1, pl1Want, gCstHints);
 }
 
 template <int *Var, bool Writable, int Lo, int Hi>
@@ -388,13 +405,11 @@ static int sysctlTjMax SYSCTL_HANDLER_ARGS
 
 static int sysctlMsrPl1 SYSCTL_HANDLER_ARGS
 {
-    int v = gPowerUnitMsr ? (int)flmh_rapl_pl1_watts(gPowerUnitMsr, rdmsr64(MSR_PKG_POWER_LIMIT)) : -1;
+    int v = readPl1();
     int err = SYSCTL_OUT(req, &v, sizeof(v));
     if (err || !req->newptr) return err;
     if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
-    err = msrPl1Apply(v);
-    if (!err) __atomic_store_n(&gPl1Want, v, __ATOMIC_RELEASE);
-    return err;
+    return updatePl1(&v);
 }
 
 static bool rdmsrSafe64(uint32_t msr, uint64_t &out)
@@ -818,6 +833,7 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     } else gRoute = 3;
 
     if (gRoute != 1) return;
+    gPl1Lock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_flmhpm);
     sysctl_register_oid(&sysctl__debug_flmhpm_on);
     sysctl_register_oid(&sysctl__debug_flmhpm_epp);
@@ -870,7 +886,7 @@ static void pluginStart()
     v = 0;
     if (PE_parse_boot_argn("flmhpmcst", &v, sizeof(v))) gCstWant = v != 0;
     v = 0;
-    if (PE_parse_boot_argn("flmhpmpl1", &v, sizeof(v)) && v >= (int)kPl1MinW && v <= (int)kPl1MaxW) gPl1Want = v;
+    if (PE_parse_boot_argn("flmhpmpl1", &v, sizeof(v)) && v >= (int)kPl1MinW && v <= (int)kPl1MaxW) gPl1Boot = v;
     lilu.onPatcherLoadForce(onPatcherLoad);
 }
 

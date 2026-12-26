@@ -11,9 +11,8 @@
 //     - wakeSurfaceLocked : wakes ONLY kWaitDomSurf (isolates 6M+ surfaceAttach calls from kWaitSync)
 //     - wakeSyncLocked    : wakes ONLY matching syncTag (plus kWaitDomGlobal); isolates surfaceImport /
 //                           signalSyncsOut / SYNCOBJ_SIGNAL from unrelated syncobjs
-//     - wakeTlbLocked     : wakes ONLY satisfied kWaitDomTlb (plus kWaitDomGlobal)
-//     - wakeIrqLocked     : wakes kWaitDomSlot ONLY when slotReady(slot, gen, seqno) is true
-//                           (plus kWaitDomSurf and kWaitDomGlobal); eliminates cross-queue IRQ herd
+//     - wakeTlbLocked     : wakes satisfied TLB waiters and surface/global waiters (may hold TLB fences)
+//     - wakeIrqLocked     : wakes ready slots, started slots on interrupting engines, and surface/global waiters
 //     - wakeAllLocked     : wakes EVERY active node (reset, ban, teardown, suspend, client destroy)
 //
 // Lost-wakeup freedom:
@@ -115,6 +114,34 @@ struct XeWaitSnap {
 	uint32_t syncGen {0};
 };
 
+// Scoped identity of the handle bindings observed at wait entry. c->lock protects the
+// list and all accesses. Destroy retires the binding even if an fd immediately imports
+// the very same object into the same handle. No object pointer escapes the client lock.
+struct XeSyncHandleWait {
+	XeSyncHandleWait **prev;
+	XeSyncHandleWait *next;
+	const uint32_t *handles;
+	uint32_t count;
+	bool retired {false};
+
+	XeSyncHandleWait(XeSyncHandleWait *&head, const uint32_t *h, uint32_t n)
+		: prev(&head), next(head), handles(h), count(n) {
+		if (next) next->prev = &next;
+		head = this;
+	}
+	XeSyncHandleWait(const XeSyncHandleWait &) = delete;
+	XeSyncHandleWait &operator=(const XeSyncHandleWait &) = delete;
+	~XeSyncHandleWait() {
+		*prev = next;
+		if (next) next->prev = prev;
+	}
+	static void invalidate(XeSyncHandleWait *head, uint32_t handle) {
+		for (auto *w = head; w; w = w->next)
+			for (uint32_t i = 0; i < w->count; ++i)
+				if (w->handles[i] == handle) { w->retired = true; break; }
+	}
+};
+
 struct XeWaitNode {
 	XeWaitNode *prev {nullptr};
 	XeWaitNode *next {nullptr};
@@ -181,6 +208,7 @@ struct XeWaitHub {
 			case kWaitDomGlobal:
 				return __atomic_load_n(&nonSurfGen, __ATOMIC_ACQUIRE) == s.nonSurfGen;
 			case kWaitDomSlot:
+				if (__atomic_load_n(&irqGen, __ATOMIC_ACQUIRE) != s.irqGen) return false;
 				if (t.hasSync && loadSyncGen(t.syncTag) != s.syncGen) return false;
 				return !slotReady(t.slot, t.gen, t.seqno);
 			case kWaitDomSync:
@@ -190,7 +218,8 @@ struct XeWaitHub {
 				if (t.hasSync && loadSyncGen(t.syncTag) != s.syncGen) return false;
 				return !t.seqno || !tlbReady(t.seqno);
 			case kWaitDomSurf:
-				return __atomic_load_n(&surfGen, __ATOMIC_ACQUIRE) == s.surfGen &&
+				return __atomic_load_n(&tlbGen, __ATOMIC_ACQUIRE) == s.tlbGen &&
+				       __atomic_load_n(&surfGen, __ATOMIC_ACQUIRE) == s.surfGen &&
 				       __atomic_load_n(&irqGen, __ATOMIC_ACQUIRE) == s.irqGen;
 			case kWaitDomImmediate:
 				return false;
@@ -215,7 +244,8 @@ struct XeWaitHub {
 				return __atomic_load_n(&tlbGen, __ATOMIC_ACQUIRE) != s.tlbGen ||
 				       (t.hasSync && loadSyncGen(t.syncTag) != s.syncGen);
 			case kWaitDomSurf:
-				return __atomic_load_n(&surfGen, __ATOMIC_ACQUIRE) != s.surfGen ||
+				return __atomic_load_n(&tlbGen, __ATOMIC_ACQUIRE) != s.tlbGen ||
+				       __atomic_load_n(&surfGen, __ATOMIC_ACQUIRE) != s.surfGen ||
 				       __atomic_load_n(&irqGen, __ATOMIC_ACQUIRE) != s.irqGen;
 			case kWaitDomImmediate:
 				return true;
@@ -240,24 +270,36 @@ struct XeWaitHub {
 		return woken;
 	}
 
-	// Caller holds gWaitLock. Wakes GPU-slot sleepers whose fence became ready, plus surface/global sleepers.
-	// Pass 2 (posted-write rescue): if an engine class in `engineClassMask` raised MI_USER_INTERRUPT and ZERO
-	// kWaitDomSlot sleepers on that class had `slotReady == true` (e.g., MTL posted MI_STORE_DATA_IMM still
-	// draining behind the MSI, or INTR_IDENTITY_REG timeout `~0u`), wake started sleepers on that engine class
-	// so they observe the landed seqno immediately instead of stalling until the fallback timeout.
+	// gWaitLock protects these timestamps. Record even with no sleepers: MSI may precede link.
+	// Each started slot independently rechecks its own (slot, gen, seqno) until ready or 2 ms
+	// after the last matching IRQ. No waiter consumes another's evidence. BMG never arms this.
+	uint64_t classIrqNs[32] {};
+	template <typename SlotStartedFn>
+	uint64_t recheckDeadlineLocked(const XeWaitTarget &t, uint64_t now, SlotStartedFn started) const {
+		if (t.domain != kWaitDomSlot || t.hwClass >= 32u) return 0;
+		const uint64_t irq = classIrqNs[t.hwClass];
+		if (!irq || now >= irq + 2000000 || !started(t.slot, t.gen, t.seqno)) return 0;
+		// Absolute deadlines prevent spurious wakes from restarting the backoff.
+		uint64_t offset = 25000;
+		while (irq + offset <= now) offset = offset * 2 + 25000;
+		return irq + (offset < 2000000 ? offset : 2000000);
+	}
+
 	template <typename SlotReadyFn, typename SlotStartedFn, typename WakeFn>
-	uint32_t wakeIrqLocked(uint32_t engineClassMask, SlotReadyFn slotReady, SlotStartedFn slotStarted, WakeFn wake) {
+	uint32_t wakeIrqLocked(uint32_t engineClassMask, SlotReadyFn slotReady, SlotStartedFn slotStarted, WakeFn wake, uint64_t irqNs = 0) {
+		for (uint32_t mask = engineClassMask; mask; mask &= mask - 1)
+			classIrqNs[__builtin_ctz(mask)] = irqNs;
 		__atomic_add_fetch(&irqGen, 1u, __ATOMIC_SEQ_CST);
 		__atomic_add_fetch(&nonSurfGen, 1u, __ATOMIC_SEQ_CST);
 		uint32_t woken = 0;
-		uint32_t wokenClasses = 0;
 		for (XeWaitNode *n = head; n;) {
 			XeWaitNode *next = n->next;
 			const XeWaitTarget &t = n->target;
 			bool match = false;
 			if (t.domain == kWaitDomSlot) {
-				match = slotReady(t.slot, t.gen, t.seqno);
-				if (match && t.hwClass < 32u) wokenClasses |= (1u << t.hwClass);
+				const bool classMatch = engineClassMask == ~0u ||
+					(t.hwClass < 32u && (engineClassMask & (1u << t.hwClass)));
+				match = slotReady(t.slot, t.gen, t.seqno) || (classMatch && slotStarted(t.slot, t.gen, t.seqno));
 			} else if (t.domain == kWaitDomSurf || t.domain == kWaitDomGlobal) {
 				match = true;
 			}
@@ -268,22 +310,6 @@ struct XeWaitHub {
 				woken++;
 			}
 			n = next;
-		}
-		const uint32_t unmatched = engineClassMask & ~wokenClasses;
-		if (unmatched && head) {
-			for (XeWaitNode *n = head; n;) {
-				XeWaitNode *next = n->next;
-				const XeWaitTarget &t = n->target;
-				const bool classMatch = engineClassMask == ~0u ||
-					(t.hwClass < 32u && (unmatched & (1u << t.hwClass)) != 0);
-				if (t.domain == kWaitDomSlot && classMatch && slotStarted(t.slot, t.gen, t.seqno)) {
-					unlinkLocked(n);
-					n->woken = true;
-					wake(n);
-					woken++;
-				}
-				n = next;
-			}
 		}
 		return woken;
 	}
@@ -321,7 +347,7 @@ struct XeWaitHub {
 		return woken;
 	}
 
-	// Caller holds gWaitLock. Wakes only TLB sleepers whose seqno is done (or 0), plus global sleepers.
+	// Surface predicates can include TLB fences on either platform.
 	template <typename TlbReadyFn, typename WakeFn>
 	uint32_t wakeTlbLocked(TlbReadyFn tlbReady, WakeFn wake) {
 		__atomic_add_fetch(&tlbGen, 1u, __ATOMIC_SEQ_CST);
@@ -330,7 +356,7 @@ struct XeWaitHub {
 		for (XeWaitNode *n = head; n;) {
 			XeWaitNode *next = n->next;
 			const XeWaitTarget &t = n->target;
-			bool match = t.domain == kWaitDomGlobal ||
+			bool match = t.domain == kWaitDomGlobal || t.domain == kWaitDomSurf ||
 			             (t.domain == kWaitDomTlb && (!t.seqno || tlbReady(t.seqno)));
 			if (match) {
 				unlinkLocked(n);

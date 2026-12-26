@@ -305,8 +305,7 @@ static void deterministicTests() {
 		CHECK(!nRcsStarted.linked && nRcsQueued.linked && nBcsStarted.linked && hub.sleepers == 2,
 			"unstarted RCS and started BCS sleepers stay asleep");
 
-		// Now if slot 24 (RCS=0) IS ready alongside started slot 21 (re-linked, not ready), Pass 1 satisfies RCS (bit 0)
-		// so Pass 2 must NOT spuriously wake slot 21!
+		// Slot 24 is visible. That says nothing about the posted write for slot 21.
 		gpu.startSeqno[24].store(7, std::memory_order_release);
 		gpu.seqno[24].store(7, std::memory_order_release);
 		XeWaitNode nRcsReady;
@@ -314,10 +313,14 @@ static void deterministicTests() {
 		hub.linkLocked(&nRcsStarted);
 		hub.linkLocked(&nRcsReady);
 		cnt = 0; last = nullptr;
-		CHECK(hub.wakeIrqLocked(1u << 0, slotReady, slotStarted, wake) == 1 && cnt == 1 && last == &nRcsReady,
-			"Pass-1 ready RCS sleeper suppresses Pass-2 rescue for other RCS sleepers");
-		CHECK(nRcsStarted.linked && nRcsQueued.linked && nBcsStarted.linked && hub.sleepers == 3,
-			"other RCS and BCS sleepers stay asleep when Pass 1 matched class");
+		CHECK(hub.wakeIrqLocked(1u, slotReady, slotStarted, wake, 1000) == 2 && cnt == 2 &&
+			nRcsReady.woken && nRcsStarted.woken, "visible slot cannot suppress another slot's rescue");
+		CHECK(nRcsQueued.linked && nBcsStarted.linked && hub.sleepers == 2, "queued and unrelated slots stay asleep");
+		CHECK(hub.recheckDeadlineLocked(nRcsStarted.target, 1000, slotStarted) == 26000,
+			"still waiting for slot 21 after slot 24 completed");
+		CHECK(!hub.recheckDeadlineLocked(nRcsQueued.target, 1000, slotStarted) &&
+		      !hub.recheckDeadlineLocked(nBcsStarted.target, 1000, slotStarted), "recheck is selective");
+		hub.linkLocked(&nRcsStarted);
 
 		// identTimeouts (~0u): wakes all started sleepers across all classes (nRcsStarted + nBcsStarted),
 		// still leaves unstarted nRcsQueued asleep!
@@ -327,6 +330,65 @@ static void deterministicTests() {
 		CHECK(!nRcsStarted.linked && !nBcsStarted.linked && nRcsQueued.linked && hub.sleepers == 1,
 			"unstarted sleeper still stays asleep on identTimeouts");
 		hub.unlinkLocked(&nRcsQueued);
+	}
+
+	// The only MSI races either before link or after link. Force the waiter to see the
+	// old value twice. Only the scheduled recheck can observe the final write.
+	for (bool beforeLink : {false, true}) {
+		XeWaitHub h;
+		XeWaitNode n;
+		n.target = XeWaitTarget::gpuSlot(25, 1, 8, 0, 3);
+		gpu.startSeqno[25] = 8;
+		gpu.seqno[25] = 7;
+		auto started = [&](uint32_t sl, uint32_t g, uint32_t s) { return gpu.slotStarted(sl, g, s); };
+		auto snap = h.captureBase();
+		CHECK(!slotReady(25, 1, 8), "predicate initially false");
+		if (!beforeLink) h.linkLocked(&n);
+		h.wakeIrqLocked(8, slotReady, started, [](XeWaitNode *) {}, 1000);
+		CHECK(n.woken == !beforeLink, "IRQ delivered only to linked waiter");
+		CHECK(!h.shouldSleepLocked(n.target, snap, slotReady, tlbReady), "MSI invalidated snapshot before link");
+		uint64_t now = 1000;
+		for (int step = 0; step < 2; ++step) {
+			snap = h.captureBase();
+			CHECK(h.shouldSleepLocked(n.target, snap, slotReady, tlbReady), "posted write still pending");
+			const auto check = h.recheckDeadlineLocked(n.target, now, started);
+			CHECK(check > now && check < 100000, "short recheck survives fresh predicate snapshot");
+			h.linkLocked(&n);
+			if (step == 1) gpu.seqno[25] = 8; // no wake
+			now = check;
+			h.unlinkLocked(&n);
+		}
+		CHECK(!h.shouldSleepLocked(n.target, h.captureBase(), slotReady, tlbReady), "final store observed without MSI");
+		CHECK(!h.recheckDeadlineLocked(n.target, 2001000, started), "recheck window bounded");
+	}
+	{
+		XeWaitNode surf;
+		surf.target = XeWaitTarget::surface();
+		const auto snap = hub.captureBase();
+		hub.linkLocked(&surf);
+		gpu.tlbDone = 801;
+		CHECK(hub.wakeTlbLocked(tlbReady, [](XeWaitNode *) {}) == 1 && surf.woken, "TLB wakes dependent surface");
+		CHECK(!hub.shouldSleepLocked(surf.target, snap, slotReady, tlbReady), "pre-link TLB cancels surface sleep");
+		CHECK(hub.eventRaced(surf.target, snap), "TLB at surface timeout counts as raced");
+	}
+	{
+		XeSyncHandleWait *head = nullptr;
+		const uint32_t handles[] = {5, 9};
+		XeSyncHandleWait other(head, handles, 1);
+		{
+			XeSyncHandleWait old(head, handles, 2);
+			XeWaitNode n;
+			n.target = XeWaitTarget::sync(0x1234);
+			auto snap = hub.captureBase();
+			snap.syncGen = hub.loadSyncGen(n.target.syncTag);
+			hub.linkLocked(&n);
+			XeSyncHandleWait::invalidate(head, 9);
+			hub.wakeAllLocked([](XeWaitNode *) {});
+			XeSyncHandleWait reused(head, handles + 1, 1);
+			CHECK(n.woken && old.retired && !reused.retired && !other.retired, "destroy invalidates only old bindings");
+			CHECK(!hub.shouldSleepLocked(n.target, snap, slotReady, tlbReady), "destroy before link cancels submit sleep");
+		}
+		CHECK(head == &other, "wait registration removed on return");
 	}
 
 	// 4e. xeWaitFallbackSliceNs: BMG keeps 2 ms (zero-regression); MTL uses 50 ms first slice, 100 ms subsequent
@@ -514,6 +576,8 @@ static void concurrentStressTest() {
 
 		std::atomic<uint32_t> timeouts {0};
 		std::atomic<uint32_t> rescuedWakes {0};
+		auto clockNs = [] { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count(); };
 		std::atomic<uint32_t> waiterRound {0};
 		std::thread delayedProd([&] {
 			for (uint32_t r = 1; r <= kRounds; r++) {
@@ -530,7 +594,7 @@ static void concurrentStressTest() {
 				uint32_t w = 0;
 				{
 					std::lock_guard<std::mutex> lk(waitLock);
-					w = hub.wakeIrqLocked(1u << 0 /*RCS*/, slotReady, slotStarted, wakeCv);
+					w = hub.wakeIrqLocked(1u << 0 /*RCS*/, slotReady, slotStarted, wakeCv, clockNs());
 				}
 				rescuedWakes.fetch_add(w, std::memory_order_relaxed);
 				// Posted seqno store lands 30 us later — no second MSI is emitted!
@@ -550,16 +614,15 @@ static void concurrentStressTest() {
 					NodeCv ncv;
 					ncv.node.target = t;
 					hub.linkLocked(&ncv.node);
-					const bool ok = ncv.cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return ncv.node.woken; });
+					const auto now = clockNs();
+					const auto check = hub.recheckDeadlineLocked(t, now, slotStarted);
+					const auto delay = check ? std::chrono::nanoseconds(check - now) : std::chrono::milliseconds(500);
+					const bool ok = ncv.cv.wait_for(lk, delay, [&] { return ncv.node.woken; });
 					hub.unlinkLocked(&ncv.node);
-					if (!ok) {
+					if (!ok && !check) {
 						timeouts.fetch_add(1, std::memory_order_relaxed);
 						break;
 					}
-					// Waiter woke on Pass-2 rescue; wait briefly (simulating c->lock reacquire) for delayed store to land
-					lk.unlock();
-					for (int spin = 0; spin < 200 && !gpu.slotReady(kSlot, 1, r); spin++)
-						std::this_thread::sleep_for(std::chrono::microseconds(10));
 				}
 			}
 		}
