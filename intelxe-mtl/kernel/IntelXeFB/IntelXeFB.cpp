@@ -720,6 +720,8 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	xedmc::State fDmcState = {};
 	bool fPsrOptIn = false;
 	bool fPsrReady = false;
+	bool fPsrAuxPowerOwned = false;
+	uint32_t fPsrAux = 0;
 	volatile unsigned fPsrActive = 0; // version published to the cursor and VBL paths
 	volatile bool fPsrIdleRecorded = false;
 	xepsr::Caps fPsrCaps = {};
@@ -743,34 +745,37 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	}
 	struct PsrIo {
 		IntelXeFramebuffer &fb;
-		bool powerRequested = false;
+		uint32_t auxReg() const { return fb.fAux ? fb.fAux : fb.fPsrAux; }
 		uint32_t read(uint32_t r) const { return fb.rd(r); }
 		void write(uint32_t r, uint32_t v) { fb.wr(r, v); }
 		void delay(uint32_t us) { psrWaitUs(us); }
 		bool vrrBusy() const { return fb.psrVrrBusyLocked(); }
 		bool readAux(uint32_t a, uint8_t *p, uint32_t n) { return transfer(a, p, n, false); }
 		bool writeAux(uint32_t a, uint8_t v) { return transfer(a, &v, 1, true); }
-		// One power-up per transaction, including readbacks. Release before
-		// source enable and DC admission, also on an early probe/error return.
+		// One power-up per transaction, including readbacks. Ownership persists on
+		// IntelXeFramebuffer until release is verified so failed cleanup retries before DC.
 		bool transfer(uint32_t addr, uint8_t *p, uint32_t n, bool writeData) {
+			const uint32_t aux = auxReg();
 			if (!fb.fUma || !fb.fPsrOptIn || fb.fPipe != 0 || fb.fAuxPort != 0 ||
-			    !fb.fAux || !fb.fRegs || fb.fSysSuspended || !xepower::busIdle(*this)) return false;
-			const uint32_t ctl = read(fb.fAux);
+			    !aux || !fb.fRegs || fb.fSysSuspended || !xepower::busIdle(*this)) return false;
+			const uint32_t ctl = read(aux);
 			if (ctl == ~0u) return false;
 			if (!(ctl & AUX_POWER_REQUEST)) {
-				write(fb.fAux, ctl | AUX_POWER_REQUEST);
-				powerRequested = true;
+				write(aux, ctl | AUX_POWER_REQUEST);
+				fb.fPsrAuxPowerOwned = true;
 				IODelay(1200);
 			}
-			return fb.dpcdAt(fb.fAux, addr, p, n, writeData) == 0;
+			return fb.dpcdAt(aux, addr, p, n, writeData) == 0;
 		}
 		bool finishAux() {
-			if (!powerRequested) return true;
-			const uint32_t now = read(fb.fAux);
+			if (!fb.fPsrAuxPowerOwned) return true;
+			const uint32_t aux = auxReg();
+			if (!aux || !fb.fRegs || fb.fSysSuspended) return false;
+			const uint32_t now = read(aux);
 			if (now == ~0u) return false;
-			write(fb.fAux, now & ~AUX_POWER_REQUEST);
-			if (read(fb.fAux) & AUX_POWER_REQUEST) return false;
-			powerRequested = false;
+			write(aux, now & ~AUX_POWER_REQUEST);
+			if (read(aux) & AUX_POWER_REQUEST) return false;
+			fb.fPsrAuxPowerOwned = false;
 			return true;
 		}
 		~PsrIo() { (void)finishAux(); }
@@ -892,7 +897,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 		if (!fUma || !fPsrOptIn) return true;
 		if (!psrDisableLocked(why)) return false;
 		PsrIo io{*this};
-		return xepower::busIdle(io);
+		return io.finishAux() && xepower::busIdle(io);
 	}
 	void psrSyncLocked(const char *why) {
 		if (!fPsrOptIn || !fPsrReady || !fRegs || fStopping || fSysSuspended || fRestorePending) return;
@@ -6537,14 +6542,25 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 			__atomic_store_n(&fAfterUs, 0u, __ATOMIC_RELAXED); fBeforeLut = fGammaOn;
 			if (fRestorePending) { dispUnlock(); return; }
 			if (!powerOff) {
-				// The PCI owner cannot be vetoed here. Do not touch the link or
-				// release a still-scanned surface. Retry cleanup on live wake.
+				// The PCI owner cannot be vetoed here. Avoid AUX/link mutations, but still
+				// hand plane 1 back to the linear firmware GOP surface and park the cursor so
+				// gpuResume()->checkGop() never rejects a stale Tile4/DMA surface on wake.
 				fWakeReason = 5;
 				fHdrAuxOn = fHdrSdpOn = fHdrActive = false;
+				fPlaneTen = false;
+				fPlaneRgha = false;
+				if (fPipe >= 0 && fRegs && rd(0x46070) != ~0u) {
+					if (fHomeBig) wr(PLANE_SIZE(fPipe), ((fHeight - 1) << 16) | (fWidth - 1));
+					planeLayout(false, fRowBytes);
+					wr(PLANE_SURF(fPipe), fSurf | (rd(PLANE_SURF(fPipe)) & 0xFFFu));
+					push(3);
+					for (int i = 0; i < 50 && surfLive() != fSurf; ++i) IOSleep(1);
+				}
 				abortPend();
 				dispUnlock();
 				flipCheck();
 				if (fIrqOn) irqRegister(false);
+				cursorPark(true);
 				return;
 			}
 			fBeforeColor = rd(PLANE_COLOR_CTL(fPipe)); fBeforeCsc = rd(PIPE_CSC_MODE(fPipe)); fBeforeGamma = rd(GAMMA_MODE(fPipe));
@@ -7348,9 +7364,12 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fSysGate) { if (IOWorkLoop *w = fSysGate->getWorkLoop()) w->removeEventSource(fSysGate); OSSafeReleaseNULL(fSysGate); }
 	if (fFcGate) { if (IOWorkLoop *w = fFcGate->getWorkLoop()) w->removeEventSource(fFcGate); OSSafeReleaseNULL(fFcGate); }
 	if (fPipeBCall) { thread_call_cancel(fPipeBCall); while (!thread_call_free(fPipeBCall)) { thread_call_cancel(fPipeBCall); IOSleep(5); } fPipeBCall = nullptr; }
-	if (fPipeB >= 0) (void)pipeBOff("stop");
+	int pipeBErr = 0;
+	if (fPipeB >= 0) pipeBErr = pipeBOff("stop");
 	pipeBStopSecond();
-	pipeBSurfaceFree();
+	if (!pipeBErr && fPipeB < 0) pipeBSurfaceFree();
+	else if (fPipeB >= 0)
+		FBLOG("second pipe: stop: hardware disable failed (%d), quarantining scanout backing", pipeBErr);
 	if (fPipeBLock) { IOLockFree(fPipeBLock); fPipeBLock = nullptr; }
 	if (fIrqOn || fIntelXe) irqRegister(false);   // fIntelXe stays for ggttRelease below
 	// no hotplug interrupt reaches hpdIrq after irqRegister(false) (IntelXe.kext: none in flight once unregistered)
@@ -7625,11 +7644,9 @@ void IntelXeFramebuffer::probeEdid()
 	// the panel's HPD pin (encoder->hpd_pin, hpd_mtp): DDI A/B -> SDE 16/17, TC1-4 -> SDE 24-27
 	fHpdPin = fUma ? 0 : intelxehpd::hpdPinForDdiSelect(port);
 	fAuxPort = first;   // edidhpd: the port's own AUX channel, tried again at a hotplug if nothing answered now
+	if (fUma && fPipe == 0 && first == 0) fPsrAux = kAuxCtl[0];
 	if (fPsrOptIn && first == 0) {
-		fAux = kAuxCtl[0];
-		const bool ready = psrTakeoverLocked();
-		fAux = 0;
-		if (!ready) return;
+		if (!psrTakeoverLocked()) return;
 	}
 	for (int k = -1; k < (fUma ? 0 : 6); k++) {
 		int a = k < 0 ? first : k;
