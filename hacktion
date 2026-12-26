@@ -39,6 +39,7 @@ from hacktion_lib.probes import _cached_native_probe, _probe_digest, cmd_bench, 
 from hacktion_lib.status import _cpu_power, _git_summary, _sanitize_bootargs, cmd_status, collect_status
 
 EXTENSIONS = {
+    "scorecard": (TOOLS / "hacktion_lib/scorecard.py", "Read six native Mac rulers without privileged probes"),
     "cts": (TOOLS / "perf-suite/system_cts_probe.py", "Collect system CTS evidence and physical test gaps"),
     "coexist": (TOOLS / "perf-suite/mixed_criticality_bench.py", "Measure audio and UI under CPU and disk pressure"),
     "baseline": (TOOLS / "perf-suite/baseline.py", "Collect, report or compare portable Mac and VM probes"),

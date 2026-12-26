@@ -17,6 +17,7 @@ with patch.object(sys, "path", sys.path.copy()):
     cli = runpy.run_path(str(ROOT / "hacktion"))
 
 EXTENSIONS = {
+    "scorecard": "tools/hacktion_lib/scorecard.py",
     "cts": "tools/perf-suite/system_cts_probe.py",
     "coexist": "tools/perf-suite/mixed_criticality_bench.py",
     "baseline": "tools/perf-suite/baseline.py",
