@@ -61,7 +61,7 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
 #define NVMTL_LOAD_DEPTH 2u
 #define NVMTL_LOAD_STENCIL 4u
 #define NVMTL_LOAD_ALL 0x3ffu
-typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
+typedef struct { void *rp; void *pipe; void *layout; int has_depth, rp_shader_write; uint32_t dfmt; uint32_t stex_hi[2];
     void *rpv[4]; uint32_t cfmt;
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
     uint32_t vin_mask;
@@ -493,7 +493,7 @@ typedef struct { nvk_image *col[NVMTL_NCOL]; void *colview[NVMTL_NCOL]; uint32_t
     uint32_t ds_level, ds_layer;
     uint32_t colfmt[NVMTL_NCOL], resfmt[NVMTL_NCOL];
     uint32_t col_level[NVMTL_NCOL], col_layer[NVMTL_NCOL];  } nvk_pass;
-typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples; } nvk_rtsig;
+typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples, rp_shader_write; } nvk_rtsig;
 int  nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size_t fn, const nvk_rt *rt, const void *vin, uint32_t samples,
                                  const nvk_tess_desc *td, void *out);
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);

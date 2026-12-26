@@ -105,6 +105,8 @@ __attribute__((destructor)) static void pt_flush(void) { pt_complete(NULL,0); }
     __unsafe_unretained NVMTLTexture *fold[NVMTL_PART_FOLD_MAX]; void *foldImp[NVMTL_PART_FOLD_MAX], *foldScan[NVMTL_PART_FOLD_MAX]; unsigned nFold;
     uint32_t foldScanSid[NVMTL_PART_FOLD_MAX];
     uint64_t foldScanGen[NVMTL_PART_FOLD_MAX];
+    NSMutableArray *capturePins;
+    BOOL foldPages[NVMTL_PART_FOLD_MAX];
     BOOL foldP4[NVMTL_PART_FOLD_MAX];   // gpuperf phase 4: that folded copy skipped the IOSurface's pages (published with a newer mark)
     // implicit IOSurface sync (nvmtl_vk_isync), outside WindowServer: the folded surfaces are published when the part is
     // submitted (their fences are attached, the seed moves), and the command buffer is scheduled only after that
@@ -649,6 +651,7 @@ static BOOL nvmtl_ws_gpu_intermediate(NVMTLTexture *t) {
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     return r->_surf && nvmtl_ws_written_streaming((uint32_t)IOSurfaceGetID(r->_surf), 20) && nvmtl_ws_kernel_resource(r);
 }
+static BOOL nvmtl_is_ws(void);
 static void nvmtl_ws_note_captures(NVMTLCommandBuffer *cb) {
     if (cb->_wsCaptureWait || cb.error) return;
     const int mode = nvmtl_capture_wait_mode();
@@ -656,12 +659,33 @@ static void nvmtl_ws_note_captures(NVMTLCommandBuffer *cb) {
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
         if (part->waitEvent) return;   // waiting here for an event a later commit signals would deadlock
+        const BOOL uma = nvmtl_is_ws() && nvmtl_vk_vendor() == 0x8086 && nvmtl_vk_is_integrated();
         for (NVMTLTexture *t in part->surfaces) if (t->_surf && !nvmtl_direct_publish(t) && !nvmtl_ws_presented(t)) {
             if (nvmtl_ws_gpu_intermediate(t)) {
                 static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 4)
                     nvlog("captures: surface %u %zux%zu is written and sampled by the GPU at display rate - an intermediate, its flush does not wait",
                           IOSurfaceGetID(t->_surf), IOSurfaceGetWidth(t->_surf), IOSurfaceGetHeight(t->_surf));
                 continue;
+            }
+            if (uma) {
+                // nvmtl_ws_gpu_intermediate above already recorded one streaming write for sid;
+                // do not double-count writes here, just inspect current streaming/fold/mark state.
+                NVMTLTexture *r = t->_parent ? t->_parent : t;
+                const uint32_t sid = IOSurfaceGetID(t->_surf);
+                NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
+                const BOOL early = holds && holds->early;
+                const BOOL marked = early && [holds->ids containsObject:@(sid)];
+                BOOL pages = NO;
+                for (unsigned i = 0; i < part->nFold; ++i)
+                    if (part->fold[i] == t) pages = part->foldPages[i];
+                if (r->_surf && IOSurfaceGetID(r->_surf) == sid && !part->commands.sync_failed) {
+                    id pin = nvmtl_ws_pin_stream(r, sid, nvmtl_ws_kernel_waits(), early, marked, NO, pages);
+                    if (pin) {
+                        if (!part->capturePins) part->capturePins = [NSMutableArray new];
+                        [part->capturePins addObject:pin];
+                        continue;
+                    }
+                }
             }
             cb->_wsCaptureWait = YES;
             static _Atomic unsigned said; const unsigned n = atomic_fetch_add(&said, 1);
@@ -928,6 +952,7 @@ static void nvmtl_fold_surface_out(NVMTLSubmissionPart *part, NVMTLTexture *t) {
     if (rc && !copy) { nvmtl_surfimp_put(imp); return; }
     // Count logical destination spans. A flush-only P4 has no transferred bytes.
     part->ptFoldBytes[!!p4] += ptBytes;
+    part->foldPages[part->nFold] = !rc && dst.host && !p4;
     part->fold[part->nFold] = t; part->foldScan[part->nFold] = held; part->foldP4[part->nFold] = p4 ? YES : NO; part->foldImp[part->nFold++] = imp;
     nvmtl_surfcensus(r, 1);
     // implicit sync: the part's job waits for the surface's readers and writers on the GPU and becomes its newest writer

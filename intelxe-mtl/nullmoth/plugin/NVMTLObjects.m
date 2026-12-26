@@ -1253,6 +1253,7 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
 // for the CPU).
 // Kept per IOSurface, not per texture: WindowServer writes a surface through one MTLTexture and samples it through
 // another. A small table; a collision only costs a surface its trust (it waits, as before).
+#include "nvmtl_rp_deps.h"
 enum { kWsSurfSlots = 64 };
 // per surface: GPU reads and writes counted in 500 ms windows (the last full window and the current one), and the
 // accelerator resource made for it (kres, below)
@@ -1293,6 +1294,25 @@ static BOOL nvmtl_ws_written_streaming(uint32_t id, uint32_t n) {
     os_unfair_lock_unlock(&g_ws_surf_lk);
     if (drop) CFRelease(drop);
     return ok;
+}
+// Take a strong reference while locked. A hash collision may evict the slot before completion.
+static BOOL nvmtl_ws_kernel_resource(__unsafe_unretained NVMTLTexture *t);
+static id nvmtl_ws_pin_stream(NVMTLTexture *r, uint32_t sid, BOOL kernel, BOOL early, BOOL marked, BOOL direct, BOOL pages) {
+    const char *env = getenv("NVMTL_CAPTURE_STREAM_ASYNC");
+    const BOOL enabled = !env || strcmp(env, "0");
+    const unsigned vendor = nvmtl_vk_vendor();
+    const BOOL integrated = nvmtl_vk_is_integrated();
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        os_unfair_lock_lock(&g_ws_surf_lk);
+        const __typeof__(g_ws_surf[0]) e = g_ws_surf[sid % kWsSurfSlots];
+        id pin = e.id == sid ? (__bridge id)e.kres : nil;
+        os_unfair_lock_unlock(&g_ws_surf_lk);
+        if (e.id != sid || !nvmtl_capture_async_ok(vendor, integrated, enabled, kernel, early, marked,
+                direct, pages, e.writes, e.prevWrites, pin != nil || !attempt)) return nil;
+        if (pin) return pin;
+        if (!nvmtl_ws_kernel_resource(r)) return nil;
+    }
+    return nil;
 }
 // The same test without counting a write, and whether its accelerator resource exists (nvmtl_scanout_get)
 static BOOL nvmtl_ws_is_streaming_with_resource(uint32_t id, uint32_t n) {

@@ -20,6 +20,9 @@
 #include <sys/sysctl.h>
 #include "nvmtl_uma.h"
 #include "nvmtl_vk.h"
+#include "nvmtl_rp_deps.h"
+#include <unistd.h>
+static int g_rp_narrow;
 #include "NVMTLFrameTrace.h"
 static inline int nvmtl_fo_uma(void);
 #define NVMTL_FO_UMA() nvmtl_fo_uma()
@@ -967,6 +970,9 @@ static int nvmtl_vk_initialize(void)
     g_mtl_wait = pp.vendorID == 0x8086 && pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
     g_integrated = nvmtl_unified(pp.deviceType);
+    g_rp_narrow = nvmtl_rp_narrow(g_vendor, g_integrated, getenv("NVMTL_RP_BAR"),
+                                  access("/tmp/nvmtl-rp-bar-wide", F_OK) == 0);
+    nvlog("render-pass dependencies: %s", g_rp_narrow ? "narrow" : "wide");
     g_lim = pp.limits;
     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };
       VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm };
@@ -7037,13 +7043,10 @@ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkR
     }
     VkSubpassDescription sp = { 0, VK_PIPELINE_BIND_POINT_GRAPHICS, fetch ? ncol : 0, fetch ? iref : NULL, ncol, ncol ? cref : NULL, anyres ? rref : NULL,
         p->has_depth ? &dref : NULL, 0, NULL };
-    const VkSubpassDependency deps[3] = {
-        { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
-        { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
-        { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT } };
+    VkSubpassDependency deps[3];
+    int color = 0;
+    for (uint32_t i = 0; i < ncol; ++i) color |= cf[i] != 0;
+    nvmtl_rp_plan(deps, g_rp_narrow, color, p->has_depth, fetch, p->rp_shader_write);
     VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps };
     return pvkCreateRenderPass(g_dev, &rpci, NULL, out);
 }
@@ -7553,6 +7556,10 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     out->tbany = 0; for (int k = 0; k < 4; k++) out->tbany |= (out->tbm[0][k] | out->tbm[1][k]) != 0;
     (void)vkfmt;
     VkRenderPass pass = VK_NULL_HANDLE;
+    out->rp_shader_write = g_rp_narrow && ((vn | fn) % 4 || nvmtl_rp_spv_writes_storage(vs, vn / 4) ||
+        ((fs || fn) && nvmtl_rp_spv_writes_storage(fs, fn / 4)) ||
+        (td && (nvmtl_rp_spv_writes_storage(ttcd.bytes, ttcd.length / 4) ||
+                nvmtl_rp_spv_writes_storage(tvsd.bytes, tvsd.length / 4))));
     VKCK(nvmtl_make_render_pass(out, 0, &pass), "vkCreateRenderPass");
     out->rp = pass;
 
@@ -8788,6 +8795,8 @@ void nvmtl_vk_pipeline_sig(const nvk_pipeline *p, nvk_rtsig *out)
     uint32_t rmask; memset(out, 0, sizeof *out);
     out->ncol = nvmtl_rt_shape(p, out->cfmts, &rmask);
     while (out->ncol && !out->cfmts[out->ncol - 1]) out->ncol--;
+    // A later pipeline in the same encoder must not outgrow the active pass's publication scope.
+    out->rp_shader_write = p->rp_shader_write;
     out->has_depth = p->has_depth ? 1u : 0u; out->dfmt = p->has_depth ? p->dfmt : 0u; out->samples = p->samples > 1 ? p->samples : 1u;
 }
 int nvmtl_vk_pipeline_compatible(const nvk_rtsig *sig, const nvk_pipeline *p)
@@ -8897,13 +8906,10 @@ static VkResult nvmtl_make_render_pass_shape(const nvk_pipeline *p, uint32_t loa
     }
     VkSubpassDescription2 sp = { VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, drref.attachment != VK_ATTACHMENT_UNUSED ? (const void *)&dsr : NULL, 0,
         VK_PIPELINE_BIND_POINT_GRAPHICS, 0, fetch ? ncol : 0, fetch ? iref2 : NULL, ncol, ncol ? cref : NULL, anyres ? rref : NULL, p->has_depth ? &dref : NULL, 0, NULL };
-    const VkSubpassDependency2 deps2[3] = {
-        { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0, 0 },
-        { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0, 0 },
-        { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0 } };
+    VkSubpassDependency2 deps2[3];
+    int color = 0;
+    for (uint32_t i = 0; i < ncol; ++i) color |= cf[i] != 0;
+    nvmtl_rp_plan2(deps2, g_rp_narrow, color, p->has_depth, fetch, p->rp_shader_write);
     VkRenderPassCreateInfo2 rci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps2, 0, NULL };
     return pvkCreateRenderPass2(g_dev, &rci, NULL, out);
 }

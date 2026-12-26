@@ -192,7 +192,7 @@ def _spec_for_xe_file(rel: str, full_path: Path) -> HostTestSpec:
             return HostTestSpec(
                 id=f"NVMTLPlugin/{stem}", name=stem, suite="NVMTLPlugin", repo_root=INTELXE_REPO,
                 source=rel, extra_sources=extra,
-                include_dirs=("nullmoth/plugin", "nullmoth/plugin/tests"),
+                include_dirs=("nullmoth/plugin", "nullmoth/plugin/tests", "external/Vulkan-Headers/include"),
                 compiler="clang", flags=("-O2", "-Wall", "-Wextra"),
                 libs=("-lm",), category="offline", required=req,
             )
