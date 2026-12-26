@@ -40,14 +40,78 @@ static int oversize, inject;
 static unsigned history[64];
 static dispatch_semaphore_t entered, resumeMerge;
 static VkPipelineCache expectedData;
+static VkPipelineCreationFeedbackFlags feedbackFlags;
+static unsigned feedbackRequests;
+static VkBaseInStructure existingNext;
+
+static void mock_feedback(const void *next)
+{
+    if (!next || next == &existingNext) return;
+    const VkPipelineCreationFeedbackCreateInfo *request = next;
+    assert(request->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
+    assert(!request->pNext && !request->pipelineStageCreationFeedbackCount && !request->pPipelineStageCreationFeedbacks);
+    assert(request->pPipelineCreationFeedback && !request->pPipelineCreationFeedback->flags);
+    request->pPipelineCreationFeedback->flags = feedbackFlags;
+    feedbackRequests++;
+}
 
 static VkResult mock_compute(VkDevice dev, VkPipelineCache cache, uint32_t count,
                              const VkComputePipelineCreateInfo *info,
                              const VkAllocationCallbacks *allocator, VkPipeline *out)
 {
     assert(dev == g_dev && cache == pc.handle && count == 1 && info && !allocator && out);
+    mock_feedback(info->pNext);
     *out = (VkPipeline)(uintptr_t)1;
     return VK_SUCCESS;
+}
+static VkResult mock_graphics(VkDevice dev, VkPipelineCache cache, uint32_t count,
+                              const VkGraphicsPipelineCreateInfo *info,
+                              const VkAllocationCallbacks *allocator, VkPipeline *out)
+{
+    assert(dev == g_dev && cache == pc.handle && count == 1 && info && !allocator && out);
+    mock_feedback(info->pNext);
+    *out = (VkPipeline)(uintptr_t)2;
+    return VK_SUCCESS;
+}
+
+static void check_seed_feedback(void)
+{
+    VkComputePipelineCreateInfo compute = {0};
+    VkGraphicsPipelineCreateInfo graphics = {0};
+    VkPipeline pipeline;
+    void *opaque = NULL;
+    pvkCreateGraphicsPipelines = mock_graphics;
+    uint64_t dirty = atomic_load(&pc.dirty);
+    assert(!pc.training && pc.queue && pc.seedFeedback && !atomic_load(&pc.scheduled));
+    feedbackFlags = VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT |
+                    VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+    assert(nvmtl_pc_compute(&compute, &pipeline) == VK_SUCCESS && pipeline && !compute.pNext);
+    assert(nvmtl_opaque_CreateComputePipelines(g_dev, pc.handle, 1, &compute, NULL, &opaque) == VK_SUCCESS);
+    assert(opaque && !compute.pNext);
+    assert(nvmtl_opaque_CreateGraphicsPipelines(g_dev, pc.handle, 1, &graphics, NULL, &opaque) == VK_SUCCESS);
+    assert(opaque && !graphics.pNext && feedbackRequests == 3);
+    assert(atomic_load(&pc.dirty) == dirty && !atomic_load(&pc.scheduled));
+    VkPipelineCreationFeedback outcome = {0};
+    VkPipelineCreationFeedbackCreateInfo request;
+    pc.training = 1;
+    assert(!nvmtl_pc_request_feedback(pc.handle, NULL, &request, &outcome));
+    pc.training = 0;
+
+    // Simulate a writer already queued so the test can inspect the dirty
+    // generation without starting a timer on these short-lived mock handles.
+    atomic_store(&pc.scheduled, 1);
+    feedbackFlags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+    assert(nvmtl_pc_compute(&compute, &pipeline) == VK_SUCCESS && atomic_load(&pc.dirty) == dirty + 1);
+    feedbackFlags = VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+    assert(nvmtl_pc_compute(&compute, &pipeline) == VK_SUCCESS && atomic_load(&pc.dirty) == dirty + 2);
+    feedbackFlags = 0;
+    assert(nvmtl_pc_compute(&compute, &pipeline) == VK_SUCCESS && atomic_load(&pc.dirty) == dirty + 3);
+    compute.pNext = &existingNext;
+    assert(nvmtl_pc_compute(&compute, &pipeline) == VK_SUCCESS && atomic_load(&pc.dirty) == dirty + 4);
+    assert(compute.pNext == &existingNext && feedbackRequests == 6);
+    nvmtl_pc_note_result(VK_ERROR_DEVICE_LOST, &(VkPipelineCreationFeedback){0});
+    assert(atomic_load(&pc.dirty) == dirty + 4);
+    atomic_store(&pc.scheduled, 0);
 }
 static VkResult mock_create(VkDevice dev, const VkPipelineCacheCreateInfo *info,
                             const VkAllocationCallbacks *a, VkPipelineCache *out)
@@ -354,6 +418,8 @@ int main(void)
             VkPhysicalDeviceProperties props = {0};
             props.vendorID = 0x8086;
             props.deviceID = 0x7D55;
+            props.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+            props.apiVersion = VK_API_VERSION_1_3;
             props.driverVersion = 777;
             props.pipelineCacheUUID[0] = 0x42;
             NSString *deferDir = [base stringByAppendingPathComponent:@"defer"];
@@ -430,6 +496,7 @@ int main(void)
             unsigned mBefore = merges;
             nvmtl_pc_init(g_dev, &props);
             assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 42 && merges == mBefore);
+            check_seed_feedback();
 
             assert(deniedDefault == 1 && nvmtl_pc_seed_fd() < 0);
             // 4b) NVMTL_SEED_CACHE=0 and "" explicitly disable seed lookup
@@ -441,6 +508,7 @@ int main(void)
                 pc.queue = nil;
                 nvmtl_pc_init(g_dev, &props);
                 assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 0);
+                assert(!pc.seedFeedback);
             }
 
             // 4c) Cross-GPU (BMG 0xE20B) device mismatch gracefully ignored, seed file untouched
@@ -451,8 +519,19 @@ int main(void)
             pc.handle = VK_NULL_HANDLE;
             pc.queue = nil;
             nvmtl_pc_init(g_dev, &bmgProps);
+            assert(!pc.seedFeedback);
             assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 0);
+            assert(!pc.seedFeedback);
             assert(!access(seedFile.fileSystemRepresentation, F_OK));
+
+            // A matching cache on an older API must take the original path.
+            VkPhysicalDeviceProperties oldAPI = props;
+            oldAPI.apiVersion = VK_API_VERSION_1_2;
+            mock_destroy(g_dev, pc.handle, NULL);
+            pc.handle = VK_NULL_HANDLE;
+            pc.queue = nil;
+            nvmtl_pc_init(g_dev, &oldAPI);
+            assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 42 && !pc.seedFeedback);
 
             // 4d) Read-only sandbox (no writable local dir): seed still serves pipelines with zero writes
             gPCDirs = @[];

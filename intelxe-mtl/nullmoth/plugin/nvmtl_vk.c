@@ -542,11 +542,26 @@ static VkResult nvmtl_opaque_CreateCommandPool(VkDevice dev, const VkCommandPool
 }
 #include "nvmtl_pipeline_cache.c"
 
+static VkResult nvmtl_pc_create_compute(VkDevice dev, VkPipelineCache cache,
+                                         const VkComputePipelineCreateInfo *info,
+                                         const VkAllocationCallbacks *allocator, VkPipeline *out)
+{
+    VkPipelineCreationFeedback feedback = {0};
+    VkPipelineCreationFeedbackCreateInfo request;
+    VkComputePipelineCreateInfo copy;
+    if (nvmtl_pc_request_feedback(cache, info->pNext, &request, &feedback)) {
+        copy = *info;
+        copy.pNext = &request;
+        info = &copy;
+    }
+    VkResult r = pvkCreateComputePipelines(dev, cache, 1, info, allocator, out);
+    nvmtl_pc_note_result(r, &feedback);
+    return r;
+}
+
 static VkResult nvmtl_pc_compute(const VkComputePipelineCreateInfo *info, VkPipeline *out)
 {
-    VkResult r = pvkCreateComputePipelines(g_dev, nvmtl_pc_get(), 1, info, NULL, out);
-    if (r == VK_SUCCESS) nvmtl_pc_note_created();
-    return r;
+    return nvmtl_pc_create_compute(g_dev, nvmtl_pc_get(), info, NULL, out);
 }
 
 static VkResult nvmtl_opaque_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *allocator, void **out)
@@ -554,9 +569,17 @@ static VkResult nvmtl_opaque_CreateGraphicsPipelines(VkDevice dev, VkPipelineCac
     if (count != 1) return VK_ERROR_INITIALIZATION_FAILED;
     VkPipeline handle = VK_NULL_HANDLE;
     VkGraphicsPipelineCreateInfo pinfo;
-    if (g_pstat) { pinfo = *info; pinfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR; info = &pinfo; }
+    VkPipelineCreationFeedback feedback = {0};
+    VkPipelineCreationFeedbackCreateInfo request;
+    int observe = nvmtl_pc_request_feedback(cache, info->pNext, &request, &feedback);
+    if (g_pstat || observe) {
+        pinfo = *info;
+        if (g_pstat) pinfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+        if (observe) pinfo.pNext = &request;
+        info = &pinfo;
+    }
     VkResult result = pvkCreateGraphicsPipelines(dev, cache, count, info, allocator, &handle);
-    if (result == VK_SUCCESS) nvmtl_pc_note_created();
+    nvmtl_pc_note_result(result, &feedback);
     if (result == VK_SUCCESS) *out = handle;
     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
     return result;
@@ -602,8 +625,7 @@ static VkResult nvmtl_opaque_CreateComputePipelines(VkDevice dev, VkPipelineCach
     VkPipeline handle = VK_NULL_HANDLE;
     VkComputePipelineCreateInfo pinfo;   // NVMTL_PSTAT=1: compute kernels' statistics too (KTIME rows show them)
     if (g_pstat) { pinfo = *info; pinfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR; info = &pinfo; }
-    VkResult result = pvkCreateComputePipelines(dev, cache, count, info, allocator, &handle);
-    if (result == VK_SUCCESS) nvmtl_pc_note_created();
+    VkResult result = nvmtl_pc_create_compute(dev, cache, info, allocator, &handle);
     if (result == VK_SUCCESS) *out = handle;
     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
     return result;

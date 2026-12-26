@@ -16,6 +16,7 @@ static struct {
     char local[112];
     dispatch_queue_t queue;
     int training; // explicit, private offline capture only
+    int seedFeedback;
     _Atomic int loadState; // 0 = ready/off, 1 = deferred, 2 = loading
     _Atomic uint64_t dirty, last;
     _Atomic int scheduled;
@@ -82,6 +83,7 @@ static void nvmtl_pc_run_load(void)
     const char *seed_src = NULL;
     nvpc_header *seed = nvmtl_pc_read_seed(&pc.key, pc.seed, &seed_src);
     int fd = nvmtl_pc_local_fd();
+    pc.seedFeedback = pc.seedFeedback && seed && fd >= 0;
     nvmtl_pc_load_seed_hdr(seed, fd, seed_src);
     pc.training = fd >= 0 && getenv("NVMTL_VKPCACHE") && nvmtl_profile_dir() >= 0;
     if (fd >= 0) {
@@ -348,6 +350,30 @@ static void nvmtl_pc_note_created(void)
     if (!atomic_exchange(&pc.scheduled, 1)) nvmtl_pc_schedule(now, 2ull*NSEC_PER_SEC);
 }
 
+// A successful create can be a lookup in the application-provided cache.
+// Re-publishing a multi-MiB seed on every such process needlessly takes the
+// directory lock and serializes the cache. Only whole-pipeline feedback counts.
+static int nvmtl_pc_request_feedback(VkPipelineCache cache, const void *next,
+                                     VkPipelineCreationFeedbackCreateInfo *request,
+                                     VkPipelineCreationFeedback *result)
+{
+    // Leave caller-owned pNext chains intact. Trainers need the merged image
+    // even when their last pipeline was already present in the input seed.
+    if (!cache || next || !pc.seedFeedback || pc.training || cache != pc.handle) return 0;
+    *request = (VkPipelineCreationFeedbackCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+        .pPipelineCreationFeedback = result
+    };
+    return 1;
+}
+
+static void nvmtl_pc_note_result(VkResult status, const VkPipelineCreationFeedback *feedback)
+{
+    const VkPipelineCreationFeedbackFlags hit = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
+        VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+    if (status == VK_SUCCESS && (feedback->flags & hit) != hit) nvmtl_pc_note_created();
+}
+
 static int nvmtl_pc_options_in(const char *tmp)
 {
     if (getenv("MESA_SPIRV_READ_PATH") || getenv("INTEL_SHADER_ASM_READ_PATH") ||
@@ -387,6 +413,8 @@ static void nvmtl_pc_init(VkDevice dev, const VkPhysicalDeviceProperties *p)
         return;
     }
     pc.key = (nvpc_key){ {'N','V','P','C'}, 1, sizeof(nvpc_header), p->vendorID, p->deviceID, p->driverVersion, {0}, {0} };
+    pc.seedFeedback = p->vendorID == 0x8086 && p->deviceID == 0x7D55 &&
+        p->deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && p->apiVersion >= VK_API_VERSION_1_3;
     memcpy(pc.key.uuid, p->pipelineCacheUUID, 16);
     // Defer translator probing (nvmtl_table_ubo -> dlopen + SHA256 of libnvmtl_translate.dylib,
     // ~42 ms) and reading/deserializing the multi-MB seed/local pipeline caches (~100 ms) until
