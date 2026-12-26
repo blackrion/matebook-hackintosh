@@ -157,18 +157,27 @@ struct XeDispEvents {
 	uint64_t times[32], dropped;
 	uint32_t head, tail;
 	bool busy;
-	template<class Clock> void push(Clock clock) {
+	bool pending() const {
+		return __atomic_load_n(&head, __ATOMIC_ACQUIRE) != __atomic_load_n(&tail, __ATOMIC_RELAXED);
+	}
+	void discard() {
+		__atomic_store_n(&tail, __atomic_load_n(&head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+	}
+	template<class Clock> uint64_t push(Clock clock) {
 		if (!__atomic_exchange_n(&busy, true, __ATOMIC_ACQUIRE)) {
 			const uint32_t h = __atomic_load_n(&head, __ATOMIC_RELAXED);
 			const bool room = h - __atomic_load_n(&tail, __ATOMIC_ACQUIRE) < 32;
+			uint64_t at = 0;
 			if (room) {
-				times[h % 32] = clock();
+				at = clock();
+				times[h % 32] = at;
 				__atomic_store_n(&head, h + 1, __ATOMIC_RELEASE);
 			}
 			__atomic_store_n(&busy, false, __ATOMIC_RELEASE);
-			if (room) return;
+			if (room) return at;
 		}
 		__atomic_add_fetch(&dropped, 1ull, __ATOMIC_RELAXED);
+		return 0;
 	}
 	uint32_t drain(uint64_t *out) {
 		const uint32_t h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
@@ -178,6 +187,19 @@ struct XeDispEvents {
 		return h - t;
 	}
 };
+
+// Both callbacks hold gDevLock. Merge bounded snapshots by arrival time so
+// a queued renewal precedes expiry, and pressure cannot affect an older swap.
+template<class Visit>
+static inline void xeDispDrainTimed(XeDispEvents &swaps, XeDispEvents &misses, Visit visit) {
+	uint64_t sw[32], ms[32];
+	const uint32_t ns = swaps.drain(sw), nm = misses.drain(ms);
+	uint32_t i = 0, j = 0;
+	while (i < ns || j < nm) {
+		const bool swap = j == nm || (i < ns && sw[i] <= ms[j]);
+		visit(swap ? sw[i++] : ms[j++], swap);
+	}
+}
 
 struct XeDispAdaptCfg {
 	uint32_t steps[kXeDispMaxSteps];   // floors, ascending, MHz (kXeDispCeiling = the ceiling; clamped where used)
@@ -235,8 +257,14 @@ struct XeDispAdapt {
 	uint64_t effective, partial, ineffective, inconclusive, tops;   // verdicts (one per full epoch)
 	uint64_t held, idleMisses, expiries, sleepEnds, knobEnds, quietResets;
 	uint64_t holdTotalNs;       // hold-off time started (the sum)
+	uint64_t holdServedNs;      // MTL: prior holds, excluding unused time after a reset or escape
 	uint64_t stepTimeNs[kXeDispMaxSteps];   // time at each step, the running one's part not included
 };
+
+static inline uint64_t xeDispHoldElapsedNs(const XeDispAdapt &a, uint64_t now) {
+	const uint64_t end = now < a.holdUntilNs ? now : a.holdUntilNs;
+	return a.holdServedNs + (a.holdStartNs && end > a.holdStartNs ? end - a.holdStartNs : 0);
+}
 
 static inline bool xeSwapEnabled(bool mtl, int hold) { return mtl && hold > 0; }
 static inline bool xeDispPolicyBoundary(bool swapOnly, bool manual, int old, int value) {
@@ -247,25 +275,39 @@ static inline bool xeSwapFresh(uint64_t at, uint64_t discarded, uint64_t last) {
 	return at > discarded && at > last;
 }
 
+// Batch the worker, not the timestamps. Keep at least 3/4 of a lease in
+// reserve, with ample room in XeDispEvents even at NMX's 4 ms coalescing limit.
+static inline uint64_t xeSwapBatchNs(int hold) {
+	return hold > 120 ? 30000000ull : hold > 0 ? (uint64_t)hold * 250000ull : 0;
+}
+
 struct XeMtlSwapLease {
 	uint64_t knobEnds;
 	void stop() { if (clear()) ++knobEnds; }
 	uint64_t untilNs, wakeUntilNs, starts, renewals, expiries;
 	uint32_t floorMhz, wakeMhz;
+	uint64_t lastNs, burstUntilNs, bursts;
+	uint32_t burstMhz;
+	bool rapid, seenBurst;
 	bool clear() {
 		const bool active = untilNs != 0;
-		untilNs = wakeUntilNs = 0;
-		floorMhz = wakeMhz = 0;
+		untilNs = wakeUntilNs = burstUntilNs = lastNs = 0;
+		floorMhz = wakeMhz = burstMhz = 0;
+		rapid = seenBurst = false;
 		return active;
 	}
 	bool expire(uint64_t now) {
 		if (untilNs && now >= untilNs) { ++expiries; return clear(); }
-		if (wakeUntilNs && now >= wakeUntilNs) { wakeUntilNs = 0; return true; }
-		return false;
+		bool changed = false;
+		if (wakeUntilNs && now >= wakeUntilNs) { wakeUntilNs = 0; changed = true; }
+		if (burstUntilNs && now >= burstUntilNs) { burstUntilNs = 0; changed = true; }
+		return changed;
 	}
-	void activity(bool mtl, XeDispGate gate, uint64_t at, int hold, int wake, uint32_t floor, uint32_t peak) {
+	void activity(bool mtl, XeDispGate gate, uint64_t at, int hold, int wake, uint32_t floor, uint32_t peak,
+	              uint32_t interactive = 0) {
 		if (!mtl) return;
 		if (gate != kXeDispGateOk || hold <= 0) { clear(); return; }
+		if (at <= lastNs) return;
 		expire(at);
 		if (!untilNs) {
 			++starts;
@@ -274,9 +316,25 @@ struct XeMtlSwapLease {
 		untilNs = at + (uint64_t)(hold > 1000 ? 1000 : hold) * 1000000ull;
 		floorMhz = floor;
 		wakeMhz = peak > floor ? peak : floor;
+		// Two successive fast intervals distinguish a 120 Hz animation from
+		// an isolated swap, duplicate hint or regular 24/30/60 Hz playback.
+		// A lull retains the estimate, but slow swaps cannot extend its tail.
+		const bool fast = lastNs && at - lastNs >= 4000000 && at - lastNs <= 12500000;
+		if (!interactive) burstUntilNs = 0;   // explicit steady floor
+		else if (fast && rapid) {
+			if (!burstUntilNs) ++bursts;
+			seenBurst = true;
+			burstUntilNs = untilNs;
+			burstMhz = interactive;
+		}
+		rapid = fast;
+		lastNs = at;
 	}
 	uint32_t mhz(const XeSlpcBounds &b, uint64_t now) const {
-		return now < untilNs ? xeBoostClamp(now < wakeUntilNs ? wakeMhz : floorMhz, b) : 0;
+		if (now >= untilNs) return 0;
+		uint32_t min = now < wakeUntilNs ? wakeMhz : floorMhz;
+		if (now < burstUntilNs && burstMhz > min) min = burstMhz;
+		return xeBoostClamp(min, b);
 	}
 };
 
@@ -342,8 +400,8 @@ static inline uint32_t xeBoostEffectiveMin(const XeSlpcBoost &s, const XeSlpcBou
 		adapt = xeDispAdaptFloor(s.disp.a, b, now);
 	uint32_t m = lease > user ? lease : user;
 	if (disp > m) m = disp;
-	const bool swapHeld = s.disp.a.holdUntilNs && now < s.disp.a.holdUntilNs && !s.disp.a.measuring;
-	const uint32_t swap = swapHeld ? 0 : s.disp.swap.mhz(b, now);
+	// An ineffective reactive step says nothing about the next swap burst.
+	const uint32_t swap = s.disp.swap.mhz(b, now);
 	if (swap > m) m = swap;
 	return adapt > m ? adapt : m;
 }
@@ -588,6 +646,7 @@ static inline XeDispJudge xeDispAdaptJudge(XeDispAdapt &a, uint64_t now, bool ea
 			if (hold > a.cfg.holdMaxNs || hold < a.cfg.holdNs) hold = a.cfg.holdMaxNs;
 			if (a.holdFails < kXeDispHoldFailsMax) a.holdFails++;
 		}
+		if (a.cfg.mtl) a.holdServedNs = xeDispHoldElapsedNs(a, now);
 		a.holdUntilNs = now + hold;
 		a.holdStartNs = now;
 		a.holdTotalNs += hold;
@@ -666,9 +725,16 @@ static inline bool xeDispAdaptTick(XeDispAdapt &a, uint64_t now) {
 // The timer: a lease past its end is over. True when one ended now (slpc_boost's or the display's) or the adaptive
 // lease stepped down.
 static inline bool xeBoostExpire(XeSlpcBoost &s, uint64_t now) {
-	bool ended = xeDispAdaptTick(s.disp.a, now);
-	if (s.disp.a.holdUntilNs && now < s.disp.a.holdUntilNs && !s.disp.a.measuring) {
-		if (s.disp.swap.clear()) ended = true;
+	auto &a = s.disp.a;
+	auto &w = s.disp.swap;
+	// A real animation stopped. Don't spend seconds walking reactive steps
+	// down, or turn a late timer into a verdict on a quiet desktop.
+	const bool quiet = a.cfg.mtl && w.seenBurst && now >= w.untilNs && a.lastMissNs <= w.untilNs;
+	bool ended = xeDispAdaptTick(a, quiet ? w.untilNs : now);
+	if (quiet && xeDispAdaptStop(a, w.untilNs)) {
+		a.endNs = 0;
+		++a.expiries;
+		ended = true;
 	}
 	if (s.disp.swap.expire(now)) ended = true;
 	if (s.disp.mhz && now >= s.disp.untilNs) {
@@ -683,8 +749,26 @@ static inline bool xeBoostExpire(XeSlpcBoost &s, uint64_t now) {
 	return true;
 }
 
-static inline void xeDispForgetMtl(XeDispAdapt &a) {
+// MTL swap hints are independent of miss-trigger backoff. In automatic mode
+// use the first step for a sustained burst and the wake floor after recent
+// producer pressure. An explicit steady floor overrides the estimate.
+static inline void xeDispSwap(XeSlpcBoost &s, const XeDispAdaptCfg &c, XeDispGate gate, uint64_t at,
+	int hold, int wake, uint32_t idleFloor, uint32_t floorOverride, uint32_t peakOverride) {
+	if (!c.mtl || !c.nSteps || c.nSteps > kXeDispMaxSteps) return;
+	auto &w = s.disp.swap;
+	if (w.untilNs && at >= w.untilNs) xeBoostExpire(s, at);
+	const uint32_t floor = floorOverride ? floorOverride : idleFloor;
+	const uint32_t peak = peakOverride ? peakOverride :
+		c.nSteps > 2 ? c.steps[1] : (floor + c.steps[c.nSteps - 1]) / 2;
+	const auto miss = s.disp.a.lastMissNs;
+	const bool pressure = miss && at >= miss && hold > 0 && at - miss < (uint64_t)hold * 1000000ull;
+	const uint32_t estimate = pressure || c.steps[0] > peak ? peak : c.steps[0];
+	w.activity(true, gate, at, hold, wake, floor, peak, floorOverride ? 0 : estimate);
+}
+
+static inline void xeDispForgetMtl(XeDispAdapt &a, uint64_t now = 0) {
 	if (!a.cfg.mtl) return;
+	a.holdServedNs = xeDispHoldElapsedNs(a, now ? now : a.holdUntilNs);
 	a.holdFails = a.failedEpochs = a.streak = 0;
 	a.holdUntilNs = a.holdStartNs = a.endNs = a.lastMissNs = 0;
 	a.measuring = a.measured = a.escaped = false;
@@ -703,7 +787,7 @@ static inline void xeBoostSleep(XeSlpcBoost &s, uint64_t now = 0) {
 	s.disp.streak = 0;
 	XeDispAdapt &a = s.disp.a;
 	if (a.mhz && xeDispAdaptStop(a, now ? now : a.step ? a.downAtNs : a.untilNs)) a.sleepEnds++;
-	xeDispForgetMtl(a);
+	xeDispForgetMtl(a, now);
 	a.endNs = 0;   // after the wake a new lease is a fresh one
 	s.sentMhz = 0;
 	s.sentMaxMhz = 0;
@@ -713,8 +797,8 @@ static inline void xeBoostSleep(XeSlpcBoost &s, uint64_t now = 0) {
 // A missed vblank at now (dispboost). leaseNs: the lease length (debug.intelxe.disp_boost_ms); misses: the streak that
 // starts a lease (>= 1); mhz: the floor to ask (0 = the ceiling). The glue then sends what is owed (xeBoostToSend).
 static inline XeDispVerdict xeDispMiss(XeDispLease &d, uint64_t now, uint64_t leaseNs, uint32_t misses, uint32_t mhz,
-                                       XeDispGate gate) {
-	d.misses++;
+                                       XeDispGate gate, bool mtlIdle = false) {
+	if (!mtlIdle) d.misses++;
 	switch (gate) {
 	case kXeDispGateOk: break;
 	case kXeDispGateOff: d.off++; return kXeDispIgnored;
@@ -764,7 +848,7 @@ static inline bool xeDispSwitchOff(XeDispLease &d, uint64_t now) {
 		d.a.endNs = 0;
 		any = true;
 	}
-	xeDispForgetMtl(d.a);
+	xeDispForgetMtl(d.a, now);
 	if (!xeDispEnd(d, now)) return any;
 	d.knobEnds++;
 	return true;
@@ -775,7 +859,7 @@ static inline bool xeDispAdaptOff(XeDispLease &d, uint64_t now) {
 	XeDispAdapt &a = d.a;
 	const bool ran = a.mhz && xeDispAdaptStop(a, now);
 	if (ran) a.knobEnds++;
-	xeDispForgetMtl(a);
+	xeDispForgetMtl(a, now);
 	a.endNs = 0;
 	a.holdUntilNs = 0;
 	a.holdFails = 0;
@@ -804,7 +888,7 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 	const uint64_t W = a.cfg.evalNs;
 	if (a.lastMissNs && now >= a.lastMissNs && now - a.lastMissNs >= kXeDispQuietNs) {   // quiet: forget the history
 		if (a.holdFails || a.holdUntilNs > now || a.measured) a.quietResets++;
-		xeDispForgetMtl(a);
+		xeDispForgetMtl(a, now);
 		a.holdFails = 0;
 		a.holdUntilNs = 0;
 		a.measured = a.measuring = false;
@@ -818,7 +902,6 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 	}
 	if (a.mhz && a.step >= a.cfg.nSteps) xeDispAdaptSetStep(a, a.cfg.nSteps - 1, now);   // fewer steps since (a knob)
 	if (a.mhz && xeDispAdaptJudge(a, now) == kXeDispJudgeEnded) {   // a full epoch: its verdict before this miss
-		if (!a.measuring) d.swap.clear();
 		xeDispRingAdd(a, now);
 		a.held++;
 		return kXeDispIneffective;
@@ -919,10 +1002,7 @@ static inline XeDispVerdict xeDispAdaptMiss(XeDispLease &d, uint64_t now, const 
 		return kXeDispStepUp;
 	}
 	const XeDispJudge j = xeDispAdaptJudge(a, now, true);   // early: misses already at thr against a known base
-	if (j == kXeDispJudgeEnded) {
-		if (!a.measuring) d.swap.clear();
-		return kXeDispIneffective;
-	}
+	if (j == kXeDispJudgeEnded) return kXeDispIneffective;
 	if (j == kXeDispJudgeStepped) return kXeDispStepUp;
 	if (a.step && a.lastNs && now - a.lastNs < kXeDispPairNs) a.downAtNs = now + (a.cfg.downNs << a.shift[a.step]);   // a pair
 	a.prev2Ns = a.prevNs;
@@ -960,6 +1040,7 @@ static inline uint64_t xeBoostNextNs(const XeSlpcBoost &s, const XeSlpcBounds &b
 	}
 	if (w.untilNs && (!next || w.untilNs < next)) next = w.untilNs;
 	if (w.wakeUntilNs > now && w.wakeUntilNs < next) next = w.wakeUntilNs;
+	if (w.burstUntilNs > now && w.burstUntilNs < next) next = w.burstUntilNs;
 	if (s.disp.mhz && (!next || s.disp.untilNs < next)) next = s.disp.untilNs;
 	const XeDispAdapt &a = s.disp.a;
 	if (a.mhz) {   // the step-down above the lowest step or the end at it, and the epoch's verdict

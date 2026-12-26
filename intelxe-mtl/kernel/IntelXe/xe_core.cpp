@@ -1676,7 +1676,7 @@ bool IntelXe::slpcSet(uint32_t id, uint32_t value) {
 // slpcboost (xe_slpcboost.h): the lease, the GT's limits as slpcParams last read them (MHz) and the timer. gDevLock.
 static XeSlpcBoost gBoost;
 static bool gSwapActive;
-static uint64_t gSwapLastEnter, gSwapSuppressedUntil;
+static uint64_t gSwapLastEnter;
 static uint32_t gSlpcRpn, gSlpcRp0, gSlpcRpe;
 static thread_call_t gBoostCall;
 static XeSlpcBounds slpcBounds() {
@@ -1751,12 +1751,10 @@ static bool boostReady() {
 // Sends the minimum the lease asks for when it differs from what the GuC has, and arms the timer for the lease's end (or a
 // retry, when the GT could not take it now). gDevLock.
 static XeDispGate dispGate();
-static void consumeSwap();
+static bool consumeMtlDisplay();
 static void boostSync(uint64_t now) {
 	if (gBoost.disp.swap.untilNs && (!gSwapHold || dispGate() != kXeDispGateOk)) gBoost.disp.swap.clear();
 	__atomic_store_n(&gSwapActive, gBoost.disp.swap.untilNs != 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&gSwapSuppressedUntil,
-		(gBoost.disp.a.holdUntilNs && !gBoost.disp.a.measuring) ? gBoost.disp.a.holdUntilNs : 0ull, __ATOMIC_RELEASE);
 	const XeSlpcBounds b = slpcBounds();
 	const uint32_t m = xeBoostToSend(gBoost, b, now), max = xeSlpcMaxToSend(gBoost, b);
 	if (m || max) {
@@ -1791,7 +1789,7 @@ static void boostArm(uint64_t now) {
 
 static void boostRun(thread_call_param_t, thread_call_param_t) {
 	IOLockLock(gDevLock);
-	consumeSwap();
+	consumeMtlDisplay();
 	const uint64_t now = nowNs();
 	xeBoostExpire(gBoost, now);
 	boostSync(now);
@@ -1865,14 +1863,15 @@ void xeSlpcRangeRead(uint32_t *rpeMhz, uint32_t *minMhz, uint32_t *maxMhz) {
 }
 
 // System sleep (xeSuspend, gDevLock): the leases end (slpc_boost's and the display's).
-static XeDispEvents gDispEvents;
+static XeDispEvents gDispEvents, gSwapEvents;
 static uint64_t gDispDiscardThrough;
 static bool dispMtl() { return gXePlat && !gXePlat->isDgfx && gXePlat->graphicsVerx100 / 10 == 127; }
 static void boostSleep() {
 	if (dispMtl()) {
 		gDispDiscardThrough = nowNs();
+		gDispEvents.discard();
+		gSwapEvents.discard();
 		__atomic_store_n(&gSwapActive, false, __ATOMIC_RELEASE);
-		__atomic_store_n(&gSwapSuppressedUntil, 0ull, __ATOMIC_RELEASE);
 	}
 	xeBoostSleep(gBoost, nowNs());
 	slpcPublish();
@@ -1958,83 +1957,62 @@ static XeDispAdaptCfg dispAdaptCfg(const XeSlpcBounds &b, uint32_t rpe) {
 }
 
 int gSwapHold = 120, gSwapWake = 45, gSwapFloor, gSwapPeak;
-static uint64_t gSwapPending, gSwapDiscardThrough;
+static uint64_t gSwapDiscardThrough;
 bool xeDispSwapActivity() {
 	const int hold = __atomic_load_n(&gSwapHold, __ATOMIC_ACQUIRE);
 	if (!xeSwapEnabled(dispMtl(), hold) || !gDispCall) return false;
 	if (!__atomic_load_n(&gDispBoost, __ATOMIC_ACQUIRE)) return true;   // disabled: suppress legacy fallback too
-	const uint64_t at = nowNs();
-	const uint64_t supUntil = __atomic_load_n(&gSwapSuppressedUntil, __ATOMIC_ACQUIRE);
-	if (supUntil && at < supUntil) return true;
-	// While a swap lease is already active, coalesce redundant per-frame wakeups to hold/4 (still >= 3/4 hold margin).
+	// Preserve the real cadence, including the tail before idle. Coalesce
+	// worker wakeups only. A miss verdict must never discard a fresh swap.
+	const uint64_t at = gSwapEvents.push(nowNs);
+	if (!at) return true;   // contended/full: the owner or outstanding worker will drain it
 	if (__atomic_load_n(&gSwapActive, __ATOMIC_ACQUIRE)) {
 		const uint64_t prevEnter = __atomic_load_n(&gSwapLastEnter, __ATOMIC_ACQUIRE);
-		const uint64_t step = (uint64_t)(hold > 1000 ? 1000 : hold) * 250000ull;
-		if (prevEnter && at > prevEnter && at - prevEnter < step) return true;
+		if (prevEnter && at > prevEnter && at - prevEnter < xeSwapBatchNs(hold)) return true;
 	}
-	uint64_t prev = __atomic_load_n(&gSwapPending, __ATOMIC_RELAXED);
-	while (prev < at) {
-		if (__atomic_compare_exchange_n(&gSwapPending, &prev, at, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-			__atomic_store_n(&gSwapLastEnter, at, __ATOMIC_RELEASE);
-			thread_call_enter(gDispCall);
-			break;
-		}
-	}
+	__atomic_store_n(&gSwapLastEnter, at, __ATOMIC_RELEASE);
+	thread_call_enter(gDispCall);
 	return true;
 }
 
 // Under gDevLock, also before an old timer can expire a queued renewal.
-static void consumeSwap() {
-	if (!dispMtl()) return;
-	const uint64_t at = __atomic_exchange_n(&gSwapPending, 0ull, __ATOMIC_ACQ_REL);
+static bool consumeMtlDisplay() {
+	if (!dispMtl() || (!gSwapEvents.pending() && !gDispEvents.pending())) return false;
 	static uint64_t last;
-	if (at <= gDispDiscardThrough || !xeSwapFresh(at, gSwapDiscardThrough, last)) return;
-	last = at;
-	const XeDispAdapt &a = gBoost.disp.a;
-	// Do not override adaptive hold-off (boost already proven ineffective for the active workload).
-	if (a.holdUntilNs && at < a.holdUntilNs && !a.measuring) {
-		gBoost.disp.swap.clear();
-		__atomic_store_n(&gSwapActive, false, __ATOMIC_RELEASE);
-		return;
-	}
 	const XeSlpcBounds b = slpcBounds();
 	const XeDispAdaptCfg c = dispAdaptCfg(b, gSlpcRpe);
-	const uint32_t top = c.steps[c.nSteps - 1];
-	// Auto steady floor stays at RPe/userFloor (800 MHz on MTL) so zero-miss light desktop does not pin 1000 MHz;
-	// only the brief idle-exit wake burst (disp_swap_wake_ms) lifts the clock, unless disp_swap_floor_mhz is explicit.
-	uint32_t floor = gSlpcRpe ? gSlpcRpe : xeSlpcUserFloor(b);
-	if (gSwapFloor) floor = (uint32_t)gSwapFloor;
-	const uint32_t wake = gSwapPeak ? (uint32_t)gSwapPeak : c.nSteps > 2 ? c.steps[1] : (floor + top) / 2;
-	gBoost.disp.swap.activity(true, dispGate(), at, gSwapHold, gSwapWake, floor, wake);
-	__atomic_store_n(&gSwapActive, gBoost.disp.swap.untilNs != 0, __ATOMIC_RELEASE);
+	const XeDispGate gate = dispGate();
+	xeDispDrainTimed(gSwapEvents, gDispEvents, [&](uint64_t at, bool swap) {
+		if (at <= gDispDiscardThrough) return;
+		if (swap) {
+			if (!xeSwapFresh(at, gSwapDiscardThrough, last)) return;
+			last = at;
+			xeDispSwap(gBoost, c, gate, at, gSwapHold, gSwapWake, gSlpcRpe ? gSlpcRpe : xeSlpcUserFloor(b),
+			           (uint32_t)gSwapFloor, (uint32_t)gSwapPeak);
+		} else if (gDispBoostMisses > 0) {
+			xeBoostExpire(gBoost, at);
+			if (gDispBoostAdapt) xeDispAdaptMiss(gBoost.disp, at, c, gate);
+			else xeDispMiss(gBoost.disp, at, c.leaseNs, c.misses, gDispBoostMhz > 0 ? (uint32_t)gDispBoostMhz : 0, gate);
+		}
+	});
+	return true;
 }
 
 static void dispRun(thread_call_param_t, thread_call_param_t) {
 	if (!gDevLock) return;
 	IOLockLock(gDevLock);
 	const bool mtl = dispMtl();
-	uint64_t timestamps[32];
-	const uint32_t n = mtl ? gDispEvents.drain(timestamps) : __atomic_exchange_n(&gDispPending, 0u, __ATOMIC_ACQ_REL);
+	const uint32_t n = mtl ? 0 : __atomic_exchange_n(&gDispPending, 0u, __ATOMIC_ACQ_REL);
 	const uint32_t idle = __atomic_exchange_n(&gDispIdlePending, 0u, __ATOMIC_ACQ_REL);
-	if (!n && !idle && (!mtl || !__atomic_load_n(&gSwapPending, __ATOMIC_ACQUIRE))) { IOLockUnlock(gDevLock); return; }
-	if (mtl) consumeSwap();
+	const bool consumed = mtl && consumeMtlDisplay();
+	if (!n && !idle && !consumed) { IOLockUnlock(gDevLock); return; }
 	const uint64_t now = nowNs();
-	if (!mtl) xeBoostExpire(gBoost, now);
+	xeBoostExpire(gBoost, now);
 	const XeDispGate g = dispGate();
 	const int ms = gDispBoostMs < 10 ? 10 : gDispBoostMs > 200 ? 200 : gDispBoostMs;
 	const int misses = gDispBoostMisses > 8 ? 8 : gDispBoostMisses;   // 0: the miss trigger is off
 	const uint32_t mhz = gDispBoostMhz > 0 ? (uint32_t)gDispBoostMhz : 0;
-	if (mtl) {
-		const XeDispAdaptCfg c = dispAdaptCfg(slpcBounds(), gSlpcRpe);
-		for (uint32_t i = 0; i < n && misses > 0; ++i) {
-			const uint64_t at = timestamps[i];
-			if (at <= gDispDiscardThrough) continue;
-			xeBoostExpire(gBoost, at);
-			if (gDispBoostAdapt) xeDispAdaptMiss(gBoost.disp, at, c, g);
-			else xeDispMiss(gBoost.disp, at, (uint64_t)ms * 1000000ull, (uint32_t)misses, mhz, g);
-		}
-		xeBoostExpire(gBoost, now);
-	} else if (misses > 0 && gDispBoostAdapt) {   // dispadapt
+	if (n && misses > 0 && gDispBoostAdapt) {   // discrete dispadapt
 		const XeDispAdaptCfg c = dispAdaptCfg(slpcBounds(), gSlpcRpe);
 		for (uint32_t i = 0; i < n; i++) xeDispAdaptMiss(gBoost.disp, now, c, g);
 	} else if (misses > 0) {
@@ -2046,7 +2024,7 @@ static void dispRun(thread_call_param_t, thread_call_param_t) {
 		const bool heldMtl = mtl && a.holdUntilNs && now < a.holdUntilNs && !a.measuring;
 		if (!heldMtl) {
 			const int ims = gDispBoostIdleMs < 10 ? 10 : gDispBoostIdleMs > 1000 ? 1000 : gDispBoostIdleMs;
-			xeDispMiss(gBoost.disp, now, (uint64_t)ims * 1000000ull, 1, mhz, g);
+			xeDispMiss(gBoost.disp, now, (uint64_t)ims * 1000000ull, 1, mhz, g, mtl);
 		}
 	}
 	boostSync(now);
@@ -2075,11 +2053,11 @@ static void discardDisplay(uint64_t now, bool swapOnly) {
 	// Lock-free producers may publish after the exchange. Reject their old timestamps too.
 	if (dispMtl()) {
 		gSwapDiscardThrough = now;
-		__atomic_exchange_n(&gSwapPending, 0ull, __ATOMIC_ACQ_REL);
+		gSwapEvents.discard();
 		__atomic_store_n(&gSwapActive, false, __ATOMIC_RELEASE);
 		if (!swapOnly) {
 			gDispDiscardThrough = now;
-			__atomic_store_n(&gSwapSuppressedUntil, 0ull, __ATOMIC_RELEASE);
+			gDispEvents.discard();
 		}
 	}
 	__atomic_exchange_n(&gDispIdlePending, 0u, __ATOMIC_ACQ_REL);
@@ -2165,8 +2143,11 @@ int xeDispBoostStats(char *out, size_t len) {
 	int pos = n + m;
 	if (pos && out[pos - 1] == '\n') --pos;
 	const XeMtlSwapLease &w = d.swap;
-	return pos + snprintf(out + pos, len - (size_t)pos, " swap_hold_ms %d swap_wake_ms %d swap_active %d swap_mhz %u swap_starts %llu swap_renewals %llu swap_expiries %llu swap_knob_ends %llu\n",
-		gSwapHold, gSwapWake, now < w.untilNs, w.mhz(x.bounds, now), w.starts, w.renewals, w.expiries, w.knobEnds);
+	return pos + snprintf(out + pos, len - (size_t)pos, " swap_hold_ms %d swap_wake_ms %d swap_active %d swap_mhz %u swap_starts %llu swap_renewals %llu swap_expiries %llu swap_knob_ends %llu"
+		" swap_bursts %llu swap_burst_active %d swap_drops %llu hold_elapsed_ms %llu\n",
+		gSwapHold, gSwapWake, now < w.untilNs, w.mhz(x.bounds, now), w.starts, w.renewals, w.expiries, w.knobEnds,
+		w.bursts, now < w.burstUntilNs, __atomic_load_n(&gSwapEvents.dropped, __ATOMIC_RELAXED),
+		xeDispHoldElapsedNs(d.a, now) / 1000000ull);
 }
 
 // The adaptive trigger's part (dispadapt): knobs, the floors, the running lease, the decisions, time at each step.
@@ -6384,6 +6365,10 @@ static void xeGtReset(const char *why) {
 	IOLockLock(gDevLock);
 	if (dispMtl()) {
 		gDispDiscardThrough = nowNs();
+		gDispEvents.discard();
+		gSwapEvents.discard();
+		gBoost.disp.swap.clear();
+		__atomic_store_n(&gSwapActive, false, __ATOMIC_RELEASE);
 		xeDispAdaptOff(gBoost.disp, gDispDiscardThrough);
 	}
 	const int err = gDev->gtReset();

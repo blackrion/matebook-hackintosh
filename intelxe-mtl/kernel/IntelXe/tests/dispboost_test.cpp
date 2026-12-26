@@ -35,6 +35,7 @@
 //      15. the idle-exit lease: its floor and length as before, misses under it start no adaptive lease, and a hold-off
 //          does not stop it
 // c++ -std=c++17 -Wall -Wextra -I.. -o dispboost_test dispboost_test.cpp && ./dispboost_test
+#include <initializer_list>
 #include <stdio.h>
 #include "xe_slpcboost.h"
 
@@ -522,6 +523,169 @@ static void adaptTests() {
 	}
 }
 
+static void mtlSwapBursts() {
+	const XeSlpcBounds bounds = {800, 2200, 800, 0};
+	auto c = acfg();
+	c.mtl = true; c.misses = 2;
+	c.steps[0] = 1500; c.steps[1] = 1850; c.steps[2] = 2200;
+	const uint64_t t = 10 * s, frame = s / 120;
+	auto swap = [&](XeSlpcBoost &b, uint64_t at) {
+		xeDispSwap(b, c, kXeDispGateOk, at, 120, 45, 800, 0, 0);
+		xeBoostExpire(b, at);
+		sync(b, bounds, at);
+	};
+	{
+		// Reproduce the collapse without seeding controller state. A stream
+		// of frequency-insensitive stalls exhausts the one-shot escape and
+		// drives the reactive trigger into its longest hold. Then switch to
+		// a 120 Hz workload that fits at step 0, allowing two frames to ramp.
+		auto stalled = fresh(bounds);
+		uint64_t at = t;
+		for (; at < t + 90 * s && stalled.disp.a.holdFails < 5; at += s / 58) {
+			swap(stalled, at);
+			amiss(stalled, at + ms, c);
+		}
+		const auto &a = stalled.disp.a;
+		CHECK(a.escaped && a.holdFails == 5 && a.holdUntilNs > at + 29 * s, "reached 30 s hold after real verdicts");
+		at += 250 * ms; // short lull, well below the 5 s history reset
+		auto run = [&](bool deliverSwaps) {
+			auto b = stalled;
+			uint32_t clock[2] = {800, 800};
+			for (unsigned i = 0; i < 120; ++i) {
+				const auto begin = at + i * frame;
+				if (deliverSwaps) swap(b, begin); // legacy hold dropped every hint
+				else { xeBoostExpire(b, begin); sync(b, bounds, begin); }
+				if (clock[i % 2] < 1500) amiss(b, begin + frame - 1, c);
+				clock[i % 2] = b.sentMhz;
+			}
+			return b.disp.a.held - a.held;
+		};
+		const auto old = run(false), current = run(true);
+		printf("  MTL stall -> 120 Hz transition, simulated held misses %llu -> %llu\n",
+		       (unsigned long long)old, (unsigned long long)current);
+		CHECK(old == 120 && current == 2, "protect the new workload even after the reactive escape was spent");
+	}
+	{
+		// An actual failed epoch at the top, after the single reactive escape
+		// has been spent. Formerly this suppressed even the next swap wake.
+		auto b = fresh(bounds);
+		auto &a = b.disp.a;
+		a.cfg = c; a.holdFails = 4; a.measured = a.escaped = true;
+		a.base = 20; a.epochMisses = 15; a.epochAcc = c.evalNs;
+		a.step = 2; a.mhz = c.steps[2]; a.lastMissNs = t;
+		CHECK(xeDispAdaptJudge(a, t) == kXeDispJudgeEnded && a.holdUntilNs == t + 30 * s, "30 s reactive backoff");
+		XeDispEvents events = {}, misses = {};
+		uint64_t lastEnter = 0, tick = 0;
+		unsigned protectedFrames = 0, wakes = 0;
+		auto drain = [&](uint64_t at) {
+			xeDispDrainTimed(events, misses, [&](uint64_t when, bool hint) {
+				CHECK(hint, "burst contained no misses");
+				xeDispSwap(b, c, kXeDispGateOk, when, 120, 45, 800, 0, 0);
+			});
+			xeBoostExpire(b, at); sync(b, bounds, at);
+			tick = xeBoostNextNs(b, bounds, at);
+		};
+		for (unsigned i = 0; i < 120; ++i) {
+			const uint64_t at = t + 200 * ms + i * frame;
+			CHECK(events.push([&] { return at; }) == at, "timestamp preserved");
+			const bool wake = at - lastEnter >= xeSwapBatchNs(120);
+			if (wake || (tick && at >= tick)) {
+				if (wake) { lastEnter = at; ++wakes; }
+				drain(at);
+			}
+			if (b.sentMhz >= 1500) ++protectedFrames;
+			if (i == 0) CHECK(b.sentMhz == 1850, "wake before any new miss");
+		}
+		const auto tail = t + 200 * ms + 119 * frame;
+		drain(tail);
+		printf("  MTL 120 Hz during 30 s hold: %u/120 frames >=1500 MHz, %u swap worker wakes\n", protectedFrames, wakes);
+		CHECK(protectedFrames == 120 && wakes == 30 && !events.pending() && !events.dropped, "coalesced cadence");
+		CHECK(b.disp.swap.bursts == 1 && b.sentMhz == 1500 && a.holdUntilNs == t + 30 * s &&
+		      !a.grants && !b.disp.misses, "interactive floor independent of the reactive trigger");
+		CHECK(xeBoostEffectiveMin(b, bounds, tail + 119 * ms) == 1500 &&
+		      xeBoostNextNs(b, bounds, tail) == tail + 120 * ms, "last real swap covers short sleeps");
+		CHECK(xeBoostExpire(b, tail + 120 * ms) && sync(b, bounds, tail + 120 * ms) == 800 &&
+		      !xeBoostNextNs(b, bounds, tail + 120 * ms), "quiet ends hold with no polling");
+		CHECK(xeDispHoldElapsedNs(a, t + 2 * s) == 2 * s && a.holdTotalNs == 30 * s, "elapsed versus scheduled hold");
+		xeDispAdaptOff(b.disp, t + 3 * s);
+		CHECK(xeDispHoldElapsedNs(a, t + 40 * s) == 3 * s, "early cancellation never charges the unused 27 s");
+	}
+	{
+		// The timer can win the race with the display worker. The miss must
+		// still land between its two swaps, including at a ring wrap.
+		XeDispEvents swaps{}, misses{};
+		swaps.head = swaps.tail = ~0u;
+		swaps.push([&] { return t; });
+		misses.push([&] { return t + ms; });
+		swaps.push([&] { return t + 2 * ms; });
+		misses.push([&] { return t + 2 * ms; });
+		const uint64_t expect[] = {t, t + ms, t + 2 * ms, t + 2 * ms};
+		unsigned n = 0;
+		xeDispDrainTimed(swaps, misses, [&](uint64_t at, bool hint) {
+			CHECK(n < 4 && at == expect[n] && hint == !(n & 1), "ordered sample %u", n);
+			++n;
+		});
+		CHECK(n == 4 && !swaps.pending() && !misses.pending(), "all events consumed exactly once");
+		for (unsigned i = 0; i < 32; ++i) swaps.push([&] { return t + i; });
+		swaps.discard();
+		CHECK(!swaps.pending() && swaps.push([&] { return t + s; }) == t + s && !swaps.dropped,
+		      "a full stale queue cannot drop the first post-wake swap");
+	}
+	{
+		auto b = fresh(bounds);
+		for (unsigned i = 0; i < 9; ++i) swap(b, t + i * frame);
+		const auto last = t + 8 * frame;
+		CHECK(b.sentMhz == 1500 && b.disp.swap.bursts == 1, "rapid swaps sustain the first step");
+		CHECK(amiss(b, last + ms, c) == kXeDispStreak, "pressure before reactive grant");
+		swap(b, last + frame);
+		CHECK(b.sentMhz == 1850 && !b.disp.a.grants, "recent pressure lifts the estimate before a second miss");
+		swap(b, last + 80 * ms);
+		CHECK(b.sentMhz == 1850, "short producer pause retains the estimate");
+		CHECK(xeBoostNextNs(b, bounds, last + 80 * ms) == last + frame + 120 * ms, "slow swaps cannot extend hot tail");
+		xeBoostExpire(b, last + frame + 120 * ms);
+		CHECK(sync(b, bounds, last + frame + 120 * ms) == 800, "estimate decays while sparse swaps continue");
+	}
+	{
+		auto b = fresh(bounds);
+		for (unsigned i = 0; i < 18; ++i) {
+			swap(b, t + i * frame);
+			amiss(b, t + i * frame + ms, c);
+		}
+		CHECK(b.disp.a.step == 2, "sustained heavy GPU work reaches the top");
+		const auto end = t + 17 * frame + 120 * ms;
+		xeBoostExpire(b, end); sync(b, bounds, end);
+		CHECK(!b.disp.a.mhz && b.sentMhz == 800 && !xeBoostNextNs(b, bounds, end), "no multi-second step-down after idle");
+	}
+	for (unsigned hz : {24u, 30u, 60u}) {
+		auto b = fresh(bounds);
+		for (unsigned i = 0; i < hz; ++i) swap(b, t + i * s / hz);
+		CHECK(b.sentMhz == 800 && !b.disp.swap.bursts && b.disp.swap.starts == 1, "%u Hz only wakes once", hz);
+	}
+	{
+		auto b = fresh(bounds);
+		for (unsigned i = 0; i < 9; ++i) xeDispSwap(b, c, kXeDispGateOk, t + i * frame, 120, 45, 800, 975, 1600);
+		CHECK(xeBoostEffectiveMin(b, bounds, t + 9 * frame) == 975, "explicit floor disables auto estimate");
+		for (unsigned i = 9; i < 15; ++i) swap(b, t + i * frame);
+		CHECK(xeBoostEffectiveMin(b, {800, 2200, 800, 1150}, t + 15 * frame) == 1150, "SLPC ceiling wins");
+		xeDispSwap(b, c, kXeDispGateOk, t + 15 * frame, 120, 45, 800, 975, 1600);
+		CHECK(xeBoostEffectiveMin(b, bounds, t + 15 * frame) == 975, "override replaces an active estimate");
+		xeBoostSleep(b, t + 15 * frame);
+		CHECK(!b.disp.swap.burstUntilNs && !b.disp.swap.lastNs && !b.disp.swap.rapid, "sleep clears cadence");
+		for (auto gate : {kXeDispGateOff, kXeDispGateManual, kXeDispGatePowerSaving, kXeDispGateNotReady}) {
+			swap(b, t); xeDispSwap(b, c, gate, t + ms, 120, 45, 800, 0, 0);
+			CHECK(!b.disp.swap.untilNs, "gate %d prevents interactive boost", gate);
+		}
+		c.mtl = false;
+		for (unsigned i = 0; i < 120; ++i) swap(b, t + i * frame);
+		CHECK(!b.disp.swap.untilNs && xeBoostEffectiveMin(b, bounds, t + s) == 800, "BMG ignores the MTL estimator");
+	}
+	{
+		auto b = fresh(bounds);
+		CHECK(xeDispMiss(b.disp, t, 400 * ms, 1, 0, kXeDispGateOk, true) == kXeDispGranted &&
+		      !b.disp.misses && !b.disp.a.lastMissNs, "legacy MTL idle wake is not a producer miss");
+	}
+}
+
 static void mtlPolicy() {
 	for (int mode = 0; mode < 2; ++mode) {
 		XeSlpcBoost active = {};
@@ -589,14 +753,14 @@ static void mtlPolicy() {
 		CHECK(amiss(b, now, mc) == kXeDispHeldOff && amiss(b, now + 30 * ms, mc) == kXeDispHeldOff, "first two held");
 		CHECK(amiss(b, now + 60 * ms, mc) == kXeDispGranted && b.disp.a.burstEscapes == 1 && b.disp.a.escaped,
 			"one-shot burst escape fires once");
-		// Force ineffective at top step -> 4 s hold-off; swap must also be cleared & suppressed during hold-off
+		// Force ineffective at top step after the independent 120 ms swap expired.
 		b.disp.swap.activity(true, kXeDispGateOk, now + 70 * ms, 120, 45, 1000, 1850);
 		CHECK(xeBoostEffectiveMin(b, mtlB, now + 70 * ms) == 1850, "swap active before hold-off");
 		b.disp.a.step = mc.nSteps - 1; b.disp.a.mhz = mc.steps[b.disp.a.step];
 		b.disp.a.base = 20; b.disp.a.measured = true; b.disp.a.epochMisses = 15;
 		CHECK(amiss(b, now + 200 * ms, mc) == kXeDispIneffective, "MTL early ineffective stops before 1000 ms epoch");
 		CHECK(!b.disp.swap.untilNs && xeBoostEffectiveMin(b, mtlB, now + 200 * ms) == 800,
-			"non-measuring hold-off clears and suppresses swap lease");
+			"expired swap stays off during reactive hold-off");
 		// Even after a 250 ms gap (>150 ms) and a 1500 ms gap (>1 s old MTL quiet reset), no second escape!
 		now += 450 * ms;
 		CHECK(amiss(b, now, mc) == kXeDispHeldOff && amiss(b, now + 30 * ms, mc) == kXeDispHeldOff &&
@@ -751,6 +915,7 @@ int main() {
 		w.activity(true,kXeDispGateOk,10000000002ull,0,45,800,1400);
 		assert(!w.untilNs);
 	}
+	mtlSwapBursts();
 	mtlPolicy();
 	const XeSlpcBounds def = {400, 2850, 0, 0};   // the B580: RPn 400, RP0 2850; slpc_min/max at their defaults
 	const uint64_t t = 7 * s;
