@@ -302,6 +302,8 @@ static BOOL nvmtl_parse_md_id(const char *digits, const char **after, NSUInteger
     return YES;
 }
 
+static BOOL nvmtl_seed_metadata_closed(NSString *tail);
+
 // Accept VCF1-wrapped AIR seeds (verified payload length+hash) or raw LLVM IR whose entire metadata
 // tail is closed (every referenced !N node is defined, handling arbitrary depth and cycles) and
 // includes a production entry or visible-function metadata list.
@@ -318,8 +320,11 @@ static NSString *nvmtl_seed_air_text(NSData *data) {
     NSRange def = [ir rangeOfString:@"define " options:NSBackwardsSearch];
     NSRange end = [ir rangeOfString:@"\n}\n" options:NSBackwardsSearch];
     if (def.location == NSNotFound || end.location == NSNotFound || end.location <= def.location) return nil;
-    NSString *tail = [ir substringFromIndex:NSMaxRange(end)];
-    if (!tail.length) return nil;
+    return nvmtl_seed_metadata_closed([ir substringFromIndex:NSMaxRange(end)]) ? ir : nil;
+}
+
+static BOOL nvmtl_seed_metadata_closed(NSString *tail) {
+    if (!tail.length) return NO;
     NSMutableIndexSet *defs = [NSMutableIndexSet new], *refs = [NSMutableIndexSet new];
     __block BOOL hasRoot = NO, invalidId = NO;
     [tail enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
@@ -359,12 +364,12 @@ static NSString *nvmtl_seed_air_text(NSData *data) {
             p = endp - 1;
         }
     }];
-    if (!hasRoot || invalidId) return nil;
+    if (!hasRoot || invalidId) return NO;
     __block BOOL complete = YES;
     [refs enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
         if (![defs containsIndex:idx]) { complete = NO; *stop = YES; }
     }];
-    return complete ? ir : nil;
+    return complete;
 }
 
 static _Atomic unsigned long gCacheRefused;

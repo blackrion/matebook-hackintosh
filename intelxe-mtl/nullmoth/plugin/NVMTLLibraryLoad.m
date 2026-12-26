@@ -1387,7 +1387,7 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
         NSUInteger i = [e[0] unsignedIntegerValue];
         if (i > n || n - i < 20 || !(b[i] == 0xde && b[i+1] == 0xc0 && b[i+2] == 0x17 && b[i+3] == 0x0b)) return nil;
         uint32_t off = 0, size = 0; memcpy(&off, b + i + 8, 4); memcpy(&size, b + i + 12, 4);
-        if ((NSUInteger)off + size == 0 || i + off + size > n) return nil;
+        if (off < 20 || size < 4 || (uint64_t)off + size > n - i || (uint64_t)off + size > (64u << 20)) return nil;
         NSData *air = nocopy ? [[NSData alloc] initWithBytesNoCopy:(void *)(b + i) length:off + size deallocator:^(void *p, NSUInteger l) { (void)lib; }]
                              : [NSData dataWithBytes:b + i length:off + size];
         id ll = nil;
@@ -1463,6 +1463,24 @@ NSString *nvmtl_fn_air(NVMTLFunction *fn) {
         return fn->_air;
     }
 }
+// An optional desktop-full index carries only the entry's closed metadata
+// graph. Only the argument parsers may see it. Translation, linking and tile
+// lowering always ask nvmtl_fn_air for the actual module.
+static char gPackArgKey;
+static NSString *nvmtl_argument_air(NVMTLFunction *fn) {
+    if (fn && fn->_hasSpvpackMeta && fn->_fname.length && fn->_stage.length &&
+        [fn->_lib isKindOfClass:NVMTLLibrary.class]) {
+        NVMTLLibrary *lib = fn->_lib;
+        NSDictionary *args = objc_getAssociatedObject(lib->_airs, &gPackArgKey);
+        NSString *text = args[fn->_fname];
+        if ([text isKindOfClass:NSString.class] && text.length <= (64u << 10) &&
+            [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= (64u << 10) &&
+            [text hasPrefix:[NSString stringWithFormat:@"!air.%@ = !{!", fn->_stage]] &&
+            [text hasSuffix:@"}\n"] && [text containsString:[NSString stringWithFormat:@"@%@, ", fn->_fname]] &&
+            nvmtl_seed_metadata_closed(text)) return text;
+    }
+    return nvmtl_fn_air(fn);
+}
 static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
     const spvpack_header_v1 *h = nvmtl_hot_env_get()->idxcache_off ? NULL : nvmtl_pack();
     const spvpack_lib_rec_v1 *l = h && key.length == 32 ? spvpack_library(h, key.bytes) : NULL;
@@ -1473,6 +1491,9 @@ static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDicti
             nvmtl_index_from_record(lib, rec, &st, &ai, &ext) : nil;
         if (fns) {
             objc_setAssociatedObject(ai, &gExternsKey, ext, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            NSDictionary *args = rec[@"arg_meta"];
+            if ([args isKindOfClass:NSDictionary.class] && args.count <= fns.count)
+                objc_setAssociatedObject(ai, &gPackArgKey, args, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (stageOut) *stageOut = st;
             if (airOut) *airOut = ai;
             atomic_fetch_add(&gPackLibs, 1);
@@ -2290,7 +2311,7 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
         // sampled texture reads), which is what Metal reports, not what the shader happens to do with it
         NSMutableDictionary *layout = [NSMutableDictionary new], *access = [NSMutableDictionary new];
         fn->_airNames = @{ @"args": args, @"members": members, @"types": types, @"plain": plain, @"layout": layout, @"access": access };
-        NSString *ll = nvmtl_fn_air(fn), *fname = fn->_fname;
+        NSString *ll = nvmtl_argument_air(fn), *fname = fn->_fname;
         if (!ll.length || !fname.length) return fn->_airNames;
         NSMutableDictionary *nodes = [NSMutableDictionary new];
         NSString *entryLine = nil; NSString *entryNeedle = [NSString stringWithFormat:@"@%@, ", fname];
@@ -2626,7 +2647,7 @@ NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger b
 {
     if (size) *size = 0;
     if (align) *align = 0;
-    NSString *ll = nvmtl_fn_air(fn), *fname = fn ? fn->_fname : nil;
+    NSString *ll = nvmtl_argument_air(fn), *fname = fn ? fn->_fname : nil;
     if (!ll.length || !fname.length) return @[];
     NSMutableDictionary *nodes = [NSMutableDictionary new]; NSString *entryLine = nil; NSRange er = NSMakeRange(NSNotFound, 0);
     NSArray *needles = @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]];

@@ -13,6 +13,27 @@ static NVMTLFunction *entry(NSString *stage) {
     return f;
 }
 
+static void check_argument_metadata(void) {
+    NVMTLLibrary *lib = [NVMTLLibrary new];
+    lib->_airs = @{@"example":@"original AIR for linking"};
+    NSString *text = @"!air.kernel = !{!1}\n!1 = !{ptr @example, !2, !3}\n!2 = !{}\n!3 = !{!4}\n"
+                     @"!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, !\"air.arg_name\", !\"info\"}\n";
+    objc_setAssociatedObject(lib->_airs, &gPackArgKey, @{@"example":text}, OBJC_ASSOCIATION_RETAIN);
+    NVMTLFunction *f = entry(@"kernel");
+    f->_lib = lib;
+    assert([nvmtl_air_names(f)[@"args"][@"buffer:0"] isEqual:@"info"] && !f->_air);
+    assert([nvmtl_fn_air(f) isEqual:@"original AIR for linking"]);
+    NVMTLFunction *stale = entry(@"kernel");
+    stale->_lib = lib;
+    NSString *broken = [text stringByReplacingOccurrencesOfString:@"!3 = !{!4}" withString:@"!3 = !{!9}"];
+    objc_setAssociatedObject(lib->_airs, &gPackArgKey, @{@"example":broken}, OBJC_ASSOCIATION_RETAIN);
+    assert([nvmtl_argument_air(stale) isEqual:@"original AIR for linking"]);
+    NVMTLFunction *wrongStage = entry(@"fragment");
+    wrongStage->_lib = lib;
+    objc_setAssociatedObject(lib->_airs, &gPackArgKey, @{@"example":text}, OBJC_ASSOCIATION_RETAIN);
+    assert([nvmtl_argument_air(wrongStage) isEqual:@"original AIR for linking"]);
+}
+
 static void check_variant(void) {
     unsigned char digest[32], other[32];
     memset(gXlateTag, 'a', 71);
@@ -88,6 +109,7 @@ int main(void) {
         setenv("NVMTL_AIRCACHE", cache.fileSystemRepresentation, 1);
         setenv("NVMTL_SPVCACHE_KEEP_STALE", "1", 1);
         check_variant();
+        check_argument_metadata();
         check_sync();
         [[NSFileManager defaultManager] removeItemAtPath:cache error:NULL];
     }
