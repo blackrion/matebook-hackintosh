@@ -66,7 +66,7 @@ BUILD_ONLY_TESTS: frozenset[str] = frozenset({
     "videotoolbox/tests/vp9parse_test.c",
 })
 
-# Core 10 mandatory offline tests enforced by `hacktion check --scope xe`.
+# Mandatory offline tests enforced by `hacktion check --scope xe`.
 REQUIRED_XE_TESTS: tuple[str, ...] = (
     "kernel/IntelXe/tests/mem_query_test.cpp",
     "kernel/IntelXeFB/tests/timing_check_test.cpp",
@@ -78,6 +78,7 @@ REQUIRED_XE_TESTS: tuple[str, ...] = (
     "kernel/IntelXeFB/tests/phase_test.cpp",
     "kernel/IntelXeFB/tests/frame_trace_test.cpp",
     "nullmoth/plugin/tests/scanout_tile4_test.m",
+    "nullmoth/plugin/tests/spvpack_test.c",
 )
 
 ASAN_FLAGS: tuple[str, ...] = (

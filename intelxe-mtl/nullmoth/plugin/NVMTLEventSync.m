@@ -17,18 +17,19 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
 static _Atomic int pt_enabled = -1;
 static _Atomic uint64_t pt_next;
 static inline uint64_t pt_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
-static int pt_refresh(uint64_t now) {
+static int pt_refresh(uint64_t poll_now) {
     const char *env = getenv("NVMTL_PRODTIME");
     int on = (env && !strcmp(env,"1")) || nvmtl_diag_flag("prodtime");
     atomic_store_explicit(&pt_enabled,on,memory_order_relaxed);
-    atomic_store_explicit(&pt_next,now+250000000,memory_order_relaxed);
+    atomic_store_explicit(&pt_next,poll_now+250000000ull,memory_order_relaxed);
     return on;
 }
 static inline uint64_t pt_begin(void) {
     int on = atomic_load_explicit(&pt_enabled,memory_order_relaxed);
-    if (!on) return 0;
-    uint64_t now = pt_now();
-    return on > 0 || pt_refresh(now) ? now : 0;
+    uint64_t poll_now = nvmtl_poll_ns();
+    if (on < 0 || poll_now >= atomic_load_explicit(&pt_next,memory_order_relaxed))
+        on = pt_refresh(poll_now);
+    return on > 0 ? pt_now() : 0;
 }
 static __thread pt_sample *pt_landing;
 static __thread uint64_t *pt_seal_prep;

@@ -508,6 +508,7 @@ static NSArray *nvmtl_gl_cl_bindings(NSString *ll) {
     // reflectionWithOptions: -> arguments). It answered nil whenever the function already had SPIR-V - which is always,
     // since library entries translate when they are made - or had no air.constant argument, so OpenCL saw 0 arguments:
     // every clSetKernelArg returned -49 and Geekbench's OpenCL run stopped at its first workload.
+    nvmtl_fn_air(self);
     if (nvmtl_hot_env_get()->cl_refl_trace) nvlog("GL: reflectionWithOptions: %s options 0x%lx spirv %lu B air %lu B kernel-list %d", _fname.UTF8String, (unsigned long)o, (unsigned long)_spirv.length, (unsigned long)_air.length, [_air containsString:@"!air.kernel"]);
     // A kernel is translated when its library entry is made, so _spirv is always set by now; only the AIR decides.
     if (!_air.length || ![_air containsString:@"!air.kernel"]) return nil;

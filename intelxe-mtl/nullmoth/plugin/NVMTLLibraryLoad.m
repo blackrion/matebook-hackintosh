@@ -1374,6 +1374,7 @@ static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
 static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSDictionary **stageOut, NSDictionary **airOut, NSArray **extOut) {
     NSArray *blobs = rec[@"blobs"], *ext = rec[@"externs"];
     if (![blobs isKindOfClass:NSArray.class] || ![ext isKindOfClass:NSArray.class] || ![rec[@"length"] isEqual:@(lib.length)] || !blobs.count) return nil;
+    for (id symbol in ext) if (![symbol isKindOfClass:NSString.class]) return nil;
     NSMutableDictionary *out = [NSMutableDictionary new], *stages = [NSMutableDictionary new], *airs = [NSMutableDictionary new];
     const uint8_t *b = lib.bytes; NSUInteger n = lib.length, visible = 0;
     const nvmtl_hot_env *henv = nvmtl_hot_env_get();
@@ -1392,7 +1393,12 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
         id ll = nil;
         if (lazy) { ll = @(blob.count); [blob addObject:air]; }
         else { ll = nvmtl_air_to_text(air); if (!ll) return nil; }
-        if ([e[1] isKindOfClass:NSArray.class]) { for (NSString *v in e[1]) { airs[v] = ll; stages[v] = @"visible"; visible++; } }
+        if ([e[1] isKindOfClass:NSArray.class]) {
+            for (NSString *v in e[1]) {
+                if (![v isKindOfClass:NSString.class] || !v.length) return nil;
+                airs[v] = ll; stages[v] = @"visible"; visible++;
+            }
+        }
         else if ([e[1] isKindOfClass:NSString.class] && [e[2] isKindOfClass:NSString.class]) { out[e[1]] = air; stages[e[1]] = e[2]; airs[e[1]] = ll; }
         else return nil;
     }
@@ -1401,7 +1407,73 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
     *airOut = lazy ? [[NVMTLLazyAirs alloc] initWithSlots:airs blobs:blob] : [airs copy];
     return [out copy];
 }
+#include "nvmtl_spvpack.h"
+static _Atomic unsigned long gPackHits, gPackLibs, gPackMiss;
+static const spvpack_header_v1 *nvmtl_pack(void) {
+    static const spvpack_header_v1 *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *path = getenv("NVMTL_SEED_SPVPACK"), *off = getenv("NVMTL_NO_SEED_CACHE");
+        if (nvmtl_hot_env_get()->spvcache_off || (off && !strcmp(off, "1")) ||
+            (path && (!*path || !strcmp(path, "0"))) || !nvmtl_xlate_ready() || !strcmp(gXlateTag, "untagged")) return;
+        image = spvpack_map(path ?: "/Library/GPUBundles/nvmtl/seed.spvpack", path != NULL, gXlateTag);
+        if (image) nvlog("spvpack: mapped %u libraries, %u entries", image->lib_count, image->entry_count);
+        else if (path) nvlog("spvpack: unavailable or rejected %s", path);
+    });
+    return image;
+}
+static NSData *nvmtl_pack_data(uint64_t off, uint32_t len) {
+    return len ? [NSData dataWithBytesNoCopy:(void *)spvpack_at(nvmtl_pack(), off) length:len freeWhenDone:NO] : nil;
+}
+static const spvpack_entry_rec_v1 *nvmtl_pack_lookup(NSData *air, NSString *stage) {
+    const spvpack_header_v1 *h = nvmtl_pack();
+    if (!h || !air.length) return NULL;
+    int sid = [stage isEqual:@"vertex"] ? 1 : [stage isEqual:@"fragment"] ? 2 : [stage isEqual:@"kernel"] ? 3 : 0;
+    if (!sid) return NULL;
+    NSData *key = nvmtl_lib_sha256(air);
+    const spvpack_entry_rec_v1 *e = spvpack_entry(h, key.bytes, sid);
+    return e && (e->entry_flags & SPVPACK_F_COMPLETE) ? e : NULL;
+}
+NVMTLFunction *nvmtl_pack_function(NVMTLLibrary *lib, NSString *name) {
+    const spvpack_entry_rec_v1 *e = nvmtl_pack_lookup(lib->_fns[name], lib->_stages[name]);
+    if (!e) { if (nvmtl_pack()) atomic_fetch_add(&gPackMiss, 1); return nil; }
+    NVMTLFunction *f = [NVMTLFunction new];
+    f->_lib = lib; f->_fname = name; f->_stage = lib->_stages[name];
+    f->_spirv = nvmtl_pack_data(e->spv_off, e->spv_len);
+    f->_spvpackReflJson = nvmtl_pack_data(e->refl_off, e->refl_len);
+    f->_spvpackFcJson = nvmtl_pack_data(e->fc_off, e->fc_len);
+    f->_spvpackMaxTg = e->max_workgroup_size; f->_spvpackStaticTg = e->static_tg_bytes;
+    f->_spvpackGridOnly = e->grid_only; f->_hasSpvpackMeta = YES;
+    memcpy(f->_airBitcodeSha256, e->air_sha256, 32); f->_hasAirBitcodeSha256 = YES;
+    unsigned long n = atomic_fetch_add(&gPackHits, 1) + 1;
+    if (!(n & (n - 1))) nvlog("spvpack: hit %lu (lib_hit=%lu miss=%lu lazy_air_forced=%lu)", n,
+        atomic_load(&gPackLibs), atomic_load(&gPackMiss), atomic_load(&gLazyForced));
+    return f;
+}
+NSString *nvmtl_fn_air(NVMTLFunction *fn) {
+    if (!fn) return nil;
+    @synchronized (fn) {
+        NVMTLLibrary *lib = (NVMTLLibrary *)fn->_lib;
+        if (!fn->_air && fn->_fname && [lib isKindOfClass:NVMTLLibrary.class]) fn->_air = lib->_airs[fn->_fname];
+        return fn->_air;
+    }
+}
 static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
+    const spvpack_header_v1 *h = nvmtl_hot_env_get()->idxcache_off ? NULL : nvmtl_pack();
+    const spvpack_lib_rec_v1 *l = h && key.length == 32 ? spvpack_library(h, key.bytes) : NULL;
+    if (l && l->metallib_len == lib.length) {
+        id rec = [NSJSONSerialization JSONObjectWithData:nvmtl_pack_data(l->index_off, l->index_len) options:0 error:NULL];
+        NSDictionary *st = nil, *ai = nil; NSArray *ext = nil;
+        NSDictionary *fns = [rec isKindOfClass:NSDictionary.class] && [rec[@"v"] isEqual:@1] ?
+            nvmtl_index_from_record(lib, rec, &st, &ai, &ext) : nil;
+        if (fns) {
+            objc_setAssociatedObject(ai, &gExternsKey, ext, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (stageOut) *stageOut = st;
+            if (airOut) *airOut = ai;
+            atomic_fetch_add(&gPackLibs, 1);
+            return fns;
+        }
+    }
     NSString *name = nvmtl_hot_env_get()->idxcache_off ? nil : nvmtl_idx_name(key);
     NSString *p = nil;
     for (int layer = 0; name && layer < 2; layer++) {
@@ -1547,6 +1619,7 @@ static void nvmtl_bg_translate_library(NSDictionary<NSString *, NSData *> *fns, 
         if ([name hasPrefix:@"__entry_"]) continue;
         NSData *air = fns[name];
         if (air.length >= 20 && *(const uint32_t *)air.bytes == 0x07230203u) continue;
+        if (nvmtl_pack_lookup(air, stage)) continue;
         NSString *spvp = nvmtl_spvcache_name(air, stage);
         if (!spvp || nvmtl_seed_has_spv(spvp)) continue;
         NSString *local = nvmtl_spv_local_path(spvp);
@@ -2017,9 +2090,13 @@ NSDictionary *nvmtl_function_reflection(NVMTLFunction *function)
     if (!function) return nil;
     @synchronized (function) {
         if (function->_refl) return function->_refl.count ? function->_refl : nil;
+        if (function->_spvpackReflJson) {
+            id obj = [NSJSONSerialization JSONObjectWithData:function->_spvpackReflJson options:0 error:NULL];
+            if ([obj isKindOfClass:NSDictionary.class] && [obj count]) return function->_refl = obj;
+        }
         function->_refl = @{};
         if (!nvmtl_xlate_ready() || !xlate_refl) { nvlog("reflection: translator not ready — %s cannot be reflected", function->_fname.UTF8String ?: "?"); return nil; }
-        NSString *ll = function->_air, *stage = function->_stage, *name = function->_fname;
+        NSString *ll = nvmtl_fn_air(function), *stage = function->_stage, *name = function->_fname;
         if (!ll || !stage.length) { nvlog("reflection: %s has no AIR — cannot be reflected", name.UTF8String ?: "?"); return nil; }
         char e[512] = { 0 };
         NSData *d = nvmtl_reflect_air_cached(function, ll, stage, e, sizeof e);
@@ -2126,7 +2203,7 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
         // sampled texture reads), which is what Metal reports, not what the shader happens to do with it
         NSMutableDictionary *layout = [NSMutableDictionary new], *access = [NSMutableDictionary new];
         fn->_airNames = @{ @"args": args, @"members": members, @"types": types, @"plain": plain, @"layout": layout, @"access": access };
-        NSString *ll = fn->_air, *fname = fn->_fname;
+        NSString *ll = nvmtl_fn_air(fn), *fname = fn->_fname;
         if (!ll.length || !fname.length) return fn->_airNames;
         NSMutableDictionary *nodes = [NSMutableDictionary new];
         NSString *entryLine = nil; NSString *entryNeedle = [NSString stringWithFormat:@"@%@, ", fname];
@@ -2183,7 +2260,8 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
 
 NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn)
 {
-    NSString *ll = fn ? fn->_air : nil, *fname = fn ? fn->_fname : nil;
+    if (fn && fn->_hasSpvpackMeta) return fn->_spvpackMaxTg;
+    NSString *ll = nvmtl_fn_air(fn), *fname = fn ? fn->_fname : nil;
     if (!ll.length || !fname.length) return 0;
     for (NSString *needle in @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]])
     for (NSRange r = NSMakeRange(0, ll.length);;) {
@@ -2277,7 +2355,8 @@ static const char *nvmtl_ll_type(const char *p, NSDictionary<NSString *, NSStrin
 // pipeline's module also holds its visible functions', which the pipeline allocates too).
 NSUInteger nvmtl_air_static_tg(NVMTLFunction *fn)
 {
-    NSString *ll = fn ? fn->_air : nil;
+    if (fn && fn->_hasSpvpackMeta) return fn->_spvpackStaticTg;
+    NSString *ll = nvmtl_fn_air(fn);
     if (!ll.length || [ll rangeOfString:@"addrspace(3) global " options:NSLiteralSearch].location == NSNotFound) return 0;
     NSMutableDictionary<NSString *, NSString *> *named = [NSMutableDictionary new];
     NSMutableArray<NSString *> *globals = [NSMutableArray new];
@@ -2386,7 +2465,8 @@ static os_unfair_lock g_gridonly_memo_lock = OS_UNFAIR_LOCK_INIT;
 BOOL nvmtl_air_grid_only(NVMTLFunction *fn)
 {
     if (!fn) return NO;
-    NSString *air = fn->_air, *name = fn->_fname;
+    if (fn->_hasSpvpackMeta) return fn->_spvpackGridOnly;
+    NSString *air = nvmtl_fn_air(fn), *name = fn->_fname;
     if (!air.length || !name.length) return nvmtl_air_grid_only_scan(air, name);
     os_unfair_lock_lock(&g_gridonly_memo_lock);
     if (!g_gridonly_memo) g_gridonly_memo = [NSMapTable weakToStrongObjectsMapTable];
@@ -2459,7 +2539,7 @@ NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger b
 {
     if (size) *size = 0;
     if (align) *align = 0;
-    NSString *ll = fn ? fn->_air : nil, *fname = fn ? fn->_fname : nil;
+    NSString *ll = nvmtl_fn_air(fn), *fname = fn ? fn->_fname : nil;
     if (!ll.length || !fname.length) return @[];
     NSMutableDictionary *nodes = [NSMutableDictionary new]; NSString *entryLine = nil; NSRange er = NSMakeRange(NSNotFound, 0);
     NSArray *needles = @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]];
@@ -2494,26 +2574,7 @@ NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function)
     @synchronized (function) {
         if (function->_embedded) return function->_embedded;
         const char *who = function->_fname.UTF8String ?: "?";
-        NSString *ll = function->_air, *stage = function->_stage;
-        if (!ll || !stage.length) {
-            nvlog("embedded: %s has no AIR to reflect — its argument-buffer resources CANNOT be resolved", who);
-            function->_embedded = @[];
-            return function->_embedded;
-        }
-        uint8_t *j = NULL; size_t jn = 0; char e[512] = { 0 };
-        if (!nvmtl_xlate_ready() || !xlate_refl) {
-            nvlog("embedded: no reflection in this translator — %s's argument-buffer resources CANNOT be resolved", who);
-            function->_embedded = @[];
-            return function->_embedded;
-        }
-        (void)j; (void)jn;
-        NSData *d = nvmtl_reflect_air_cached(function, ll, stage, e, sizeof e);
-        if (!d) {
-            nvlog("embedded: reflection for %s FAILED: %s — resources NOT resolved", who, e);
-            function->_embedded = @[];
-            return function->_embedded;
-        }
-        NSDictionary *refl = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+        NSDictionary *refl = nvmtl_function_reflection(function);
         NSArray *all = refl[@"bindings"];
         NSMutableArray *mine = [NSMutableArray new];
         if ([all isKindOfClass:[NSArray class]]) {
@@ -2534,7 +2595,7 @@ NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function)
 
 NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states, NSDictionary *tgLen, NSString **err) {
     if (!states.count && !tgLen.count && !g_translate_variant_forced) return fn->_spirv;
-    if (!fn->_air || !nvmtl_xlate_ready()) { if(err)*err=@"specialization has no AIR or translator";return nil; }
+    if (!nvmtl_fn_air(fn) || !nvmtl_xlate_ready()) { if(err)*err=@"specialization has no AIR or translator";return nil; }
     if (states.count && !xlate_sampler) { if(err)*err=@"sampler specialization has no translator";return nil; }
     if (tgLen.count && !xlate_tglen) { if(err)*err=@"this translator cannot size threadgroup memory";return nil; }
     uint32_t lens[32] = {0}; uint32_t high = 0;
@@ -2583,7 +2644,7 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
 
 NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDictionary *tgLen, NSString **err) {
     if (!states.count && !tgLen.count) return fn->_spirv;
-    if (!fn->_air || !nvmtl_xlate_ready()) return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
+    if (!nvmtl_fn_air(fn) || !nvmtl_xlate_ready()) return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
     NSDictionary *config=@{@"stage":fn->_stage ?: @"",@"entry":fn->_fname ?: @"",
         @"constants":fn->_fc ?: @{},@"samplers":states ?: @{},@"threadgroup":tgLen ?: @{}};
     NSData *json=[NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
@@ -2609,7 +2670,7 @@ static _Atomic unsigned long gSampHit, gSampMiss, gSampStored;
 NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32_t a8, NSString **err) {
     if (!states.count && !a8) return fn->_spirv;
     if (!fn->_air && !states.count) return fn->_spirv;   // already a specialised variant (no AIR kept): nothing more to apply
-    if (!fn->_air || !nvmtl_xlate_ready() || !xlate_sampler) { if(err)*err=@"sampler specialization has no AIR or translator";return nil; }
+    if (!nvmtl_fn_air(fn) || !nvmtl_xlate_ready() || !xlate_sampler) { if(err)*err=@"sampler specialization has no AIR or translator";return nil; }
     NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"samplers":states ?: @{},@"constants":fn->_fc ?: @{},@"a8_targets":@(a8)} options:NSJSONWritingSortedKeys error:NULL];
     NSString *path = nil;
     if (json && !nvmtl_hot_env_get()->sampcache_off) {
@@ -2713,7 +2774,7 @@ static NSString *nvmtl_air_rename_global(NSString *ll, NSString *from, NSString 
 }
 /* The AIR a linked function contributes, under the name its callers use. */
 static NSString *nvmtl_link_candidate_air(NVMTLFunction *cf, NSString **nameOut) {
-    NSString *air = cf->_air, *name = cf->_fname;
+    NSString *air = nvmtl_fn_air(cf), *name = cf->_fname;
     if (cf->_specName.length && cf->_fname.length && ![cf->_specName isEqualToString:cf->_fname]) {
         if (nvmtl_air_defines(air, cf->_specName)) name = cf->_specName;
         else {
@@ -2761,11 +2822,11 @@ NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutput
 {
     if (err) *err = nil;
     if (!sd || !fn || nvmtl_hot_env_get()->no_kernel_stage_in) return fn;
-    if (!fn->_air.length || fn->_needsLink) return fn;     // linked kernels were translated by the linker; not carried here
+    if (fn->_needsLink) return fn;     // linked kernels were translated by the linker; not carried here
     NSMutableData *words = [NSMutableData new];
     NSString *bad = nvmtl_stage_in_words(sd, words);
     if (bad) { if (err) *err = nvmtl_stagein_err([NSString stringWithFormat:@"compute stage-in: %@", bad]); return nil; }
-    if (!words.length) return fn;
+    if (!words.length || !nvmtl_fn_air(fn).length) return fn;
     if (!nvmtl_xlate_ready() || !xlate_stagein) {
         if (err) *err = nvmtl_stagein_err(@"compute stage-in: this translator has no nvmtl_translate_set_kernel_stage_in - rebuild nvmtl_translate");
         return nil;
@@ -3068,7 +3129,7 @@ NSArray *nvmtl_link_handle_list(MTLLinkedFunctions *lf)
 {
     NSMutableArray *out = [NSMutableArray new];
     for (id c in nvmtl_link_table_list(lf))
-        if ([c isKindOfClass:[NVMTLFunction class]] && ((NVMTLFunction *)c)->_air.length) [out addObject:c];
+        if ([c isKindOfClass:[NVMTLFunction class]] && nvmtl_fn_air((NVMTLFunction *)c).length) [out addObject:c];
     return out;
 }
 id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, NSArray *dylibs, NSError **err)
@@ -3077,7 +3138,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
-    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+    if ((dylibs.count || !fn->_hasSpvpackMeta) && nvmtl_fn_air(fn).length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
         fn = df;
@@ -3212,7 +3273,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     int rc;
     if (usesTable) {
         for (id c in nvmtl_link_table_list(lf)) {
-            if (![c isKindOfClass:[NVMTLFunction class]] || !((NVMTLFunction *)c)->_air.length) {
+            if (![c isKindOfClass:[NVMTLFunction class]] || !nvmtl_fn_air((NVMTLFunction *)c).length) {
                 free(syms); free(mls);
                 if (err) *err = nvmtl_link_err([NSString stringWithFormat:@"\"%@\": linked function %@ has no AIR this driver can link", fn->_fname, [c name]]);
                 return nil;
@@ -3494,7 +3555,7 @@ static MTLLinkedFunctions *nvmtl_lf_with_binaries(MTLLinkedFunctions *lf, NSArra
     MTLLinkedFunctions *n = lf ? [lf copy] : [MTLLinkedFunctions linkedFunctions];
     NSMutableArray *bin = [NSMutableArray arrayWithArray:n.binaryFunctions ?: @[]];
     for (id f in fns) {
-        if (![f isKindOfClass:[NVMTLFunction class]] || !((NVMTLFunction *)f)->_air.length) {
+        if (![f isKindOfClass:[NVMTLFunction class]] || !nvmtl_fn_air((NVMTLFunction *)f).length) {
             if (err) *err = nvmtl_link_err([NSString stringWithFormat:@"additional binary function %@ (%s) has no AIR this driver can link",
                                             [f respondsToSelector:@selector(name)] ? [f name] : @"?", object_getClassName(f)]);
             return nil;
@@ -3728,7 +3789,7 @@ static NSString *nvmtl_fn_key(id<MTLFunction> f) {
     NVMTLFunction *fn = (NVMTLFunction *)f;
     NSData *fc = fn->_fc.count ? [NSJSONSerialization dataWithJSONObject:fn->_fc options:NSJSONWritingSortedKeys error:NULL] : nil;
     NSString *fcs = fc ? [[NSString alloc] initWithData:fc encoding:NSUTF8StringEncoding] : @"";
-    return [NSString stringWithFormat:@"%@#%016llx#%016llx", fn->_fname, nvmtl_fnv64(fn->_air.UTF8String), nvmtl_fnv64(fcs.UTF8String)];
+    return [NSString stringWithFormat:@"%@#%016llx#%016llx", fn->_fname, nvmtl_fnv64(nvmtl_fn_air(fn).UTF8String), nvmtl_fnv64(fcs.UTF8String)];
 }
 NSString *nvmtl_archive_key_compute(id<MTLFunction> f) {
     NSString *k = nvmtl_fn_key(f); return k ? [@"compute:" stringByAppendingString:k] : nil;

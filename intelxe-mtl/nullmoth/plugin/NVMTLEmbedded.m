@@ -153,10 +153,7 @@ static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
     @synchronized (fn) {
         cached = objc_getAssociatedObject(fn, NVMTL_SSAMP_KEY);
         if (cached) return cached;
-        char e[512] = { 0 };
-        NSData *d = (fn->_air && fn->_stage.length && nvmtl_xlate_ready() && xlate_refl)
-                  ? nvmtl_reflect_air_cached(fn, fn->_air, fn->_stage, e, sizeof e) : nil;
-        NSDictionary *refl = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
+        NSDictionary *refl = nvmtl_function_reflection(fn);
         NSArray *all = [refl isKindOfClass:[NSDictionary class]] ? refl[@"bindings"] : nil;
         // the translator's sampler band: a constexpr sampler's metal_index is already its slot in it, a synthesized
         // read sampler's slot is its binding's offset into it

@@ -3204,7 +3204,7 @@ static NSDictionary *nvmtl_ci_entry(NVMTLFunction *fn)
         id have = objc_getAssociatedObject(fn, &nvmtl_ci_key);
         if (have) return have == [NSNull null] ? nil : have;
         NSDictionary *found = nil;
-        NSString *ll = fn->_air, *fname = fn->_fname;
+        NSString *ll = nvmtl_fn_air(fn), *fname = fn->_fname;
         if (ll.length && fname.length && [ll rangeOfString:@"\n!air.ci = "].location != NSNotFound) {
             NSMutableDictionary *nodes = [NSMutableDictionary new]; NSString *list = nil;
             for (NSString *line in [ll componentsSeparatedByString:@"\n"]) {
@@ -3264,7 +3264,7 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
         id have = objc_getAssociatedObject(fn, &nvmtl_ci_stitch_key);
         if (have) return have == [NSNull null] ? nil : have;
         NSDictionary *found = nil;
-        NSString *ll = fn->_air, *fname = fn->_fname;
+        NSString *ll = nvmtl_fn_air(fn), *fname = fn->_fname;
         if (ll.length && fname.length && [ll rangeOfString:@"\n!air.visible = "].location != NSNotFound
             && [ll rangeOfString:@"!\"air.stitching_info\""].location != NSNotFound) {
             NSMutableDictionary *nodes = [NSMutableDictionary new]; NSString *list = nil;
@@ -3332,6 +3332,17 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
         return found;
     }
 }
+static NSArray *nvmtl_pack_constants(NSData *data) {
+    if (!data) return nil;
+    id rows = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![rows isKindOfClass:NSArray.class]) return nil;
+    for (id row in rows) {
+        if (![row isKindOfClass:NSDictionary.class] || ![row[@"name"] isKindOfClass:NSString.class] ||
+            ![row[@"type"] isKindOfClass:NSString.class] || ![row[@"index"] isKindOfClass:NSNumber.class] ||
+            ![row[@"required"] isKindOfClass:NSNumber.class]) return nil;
+    }
+    return rows;
+}
 @implementation NVMTLFunction
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
     static char key;
@@ -3339,7 +3350,14 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
     if (cached) return cached;
     NSMutableDictionary *d = [NSMutableDictionary new];
     Class ci = NSClassFromString(@"MTLFunctionConstantInternal");
-    if (!_air.length) {
+    NSArray *meta = nvmtl_pack_constants(_spvpackFcJson);
+    if (meta && [ci instancesRespondToSelector:@selector(initWithName:type:index:required:)]) {
+        for (NSDictionary *row in meta) {
+            id c = [(id<NVMTLFunctionConstantInit>)[ci alloc] initWithName:row[@"name"] type:nvmtl_air_fc_type(row[@"type"])
+                index:[row[@"index"] unsignedIntegerValue] required:[row[@"required"] boolValue]];
+            if (c) d[row[@"name"]] = c;
+        }
+    } else if (!nvmtl_fn_air(self).length) {
         static int said; if (!said++) nvlog("functionConstantsDictionary: \"%s\" has no retained AIR - answering EMPTY (said once)", _fname.UTF8String ?: "?");
     } else if (!ci || ![ci instancesRespondToSelector:@selector(initWithName:type:index:required:)]) {
         static int said; if (!said++) nvlog("functionConstantsDictionary: this Metal has no MTLFunctionConstantInternal initWithName:type:index:required: - answering EMPTY (said once)");
@@ -3372,6 +3390,7 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
 - (MTLFunctionOptions)options { return _opts; }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 - (const void *)bitCodeHash {
+    if (_hasAirBitcodeSha256) return _airBitcodeSha256;
     if (!_bcHashed) {
         NSMutableData *d = [NSMutableData data];
         [d appendData:[(_fname ?: @"") dataUsingEncoding:NSUTF8StringEncoding]];
@@ -3413,7 +3432,7 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
 }
 - (NSString *)name { return _specName.length ? _specName : _fname; }
 - (MTLFunctionType)functionType {
-    if ([_stage isEqualToString:@"visible"] && _air.length && [_air rangeOfString:@"!air.intersection = "].location != NSNotFound) {
+    if ([_stage isEqualToString:@"visible"] && nvmtl_fn_air(self).length && [_air rangeOfString:@"!air.intersection = "].location != NSNotFound) {
         __block BOOL isect = NO; NSString *key = [NSString stringWithFormat:@"ptr @%@,", _fname];
         [_air enumerateLinesUsingBlock:^(NSString *l, BOOL *stop) {
             if ([l hasPrefix:@"!"] && [l rangeOfString:key].location != NSNotFound &&
@@ -3938,6 +3957,8 @@ extern NSData *nvmtl_compile_library_entry(NSData *, NSString *, NSString *, NSS
     }
 
     NSData *air = _fns[name];
+    NVMTLFunction *packedEntry = nvmtl_pack_function(self, name);
+    if (packedEntry) return packedEntry->_spirv;
     NSString *ll = _airs[name], *stage = _stages[name];
     NSString *why = nil;
     NSData *spv = nvmtl_compile_library_entry(air, ll, stage, name, &why);
@@ -3958,6 +3979,11 @@ extern NSData *nvmtl_compile_library_entry(NSData *, NSString *, NSString *, NSS
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 // NVMTL_AIR_DUMP=<dir>: write each function's AIR text, once, as <dir>/<name>.ll when an app first asks for it, so an
 // app that builds its libraries from memory can be studied offline kernel by kernel. Nothing is written when unset.
+static BOOL nvmtl_air_dump_on(void) {
+    static BOOL on; static dispatch_once_t once;
+    dispatch_once(&once, ^{ const char *dir = getenv("NVMTL_AIR_DUMP"); on = dir && *dir; });
+    return on;
+}
 static void nvmtl_air_dump(NSString *name, NSString *air)
 {
     static const char *dir; static dispatch_once_t once;
@@ -3980,7 +4006,9 @@ static BOOL nvmtl_air_is_tile_function(NSString *air)
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
     NSData *spv = [_fns objectForKey:name];
     if (!spv && !_airs[name]) { nvlog("library: no function \"%s\" (this library holds %lu, externs %lu)", name.UTF8String, (unsigned long)(_fns.count + _airs.count), (unsigned long)_externs.count); return nil; }
-    nvmtl_air_dump(name, _airs[name]);
+    if (nvmtl_air_dump_on()) nvmtl_air_dump(name, _airs[name]);
+    NVMTLFunction *packedEntry = spv ? nvmtl_pack_function(self, name) : nil;
+    if (packedEntry) return packedEntry;
     if (spv && ([_stages[name] isEqualToString:@"mesh"] || [_stages[name] isEqualToString:@"object"])) {
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = _stages[name];
         f->_air = _airs[name]; f->_lib = self; return f;
@@ -4045,7 +4073,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv error:(NSError **)error {
     if (error) *error = nil;
     NSData *spv = [_fns objectForKey:name];
-    nvmtl_air_dump(name, _airs[name]);
+    if (nvmtl_air_dump_on()) nvmtl_air_dump(name, _airs[name]);
     if (!spv && _airs[name]) {
         if (cv) nvlog("library: visible function \"%s\" asked with constant values — carried on the function",
                       name.UTF8String);
@@ -4062,11 +4090,14 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     if (cv && [cv respondsToSelector:sel]) vals = ((id (*)(id, SEL))objc_msgSend)(cv, sel);
     SEL namedSel=NSSelectorFromString(@"newNamedConstantArray");
     NSArray *named=(cv && [cv respondsToSelector:namedSel]) ? ((id(*)(id,SEL))objc_msgSend)(cv,namedSel) : nil;
+    NVMTLFunction *packedEntry = (named.count || !vals.count) ? nvmtl_pack_function(self, name) : nil;
     if(named.count) {
-        NSString *air=_airs[name];
+        NSArray *meta = packedEntry ? nvmtl_pack_constants(packedEntry->_spvpackFcJson) : nil;
+        NSString *air=meta ? @"" : _airs[name];
         if(!air){if(error)*error=[NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"named constants require retained AIR"}];return nil;}
         NSRegularExpression *re=[NSRegularExpression regularExpressionWithPattern:@"^![0-9]+ = !\\{[^\\n]*\\.MTL_FC_INIT_[^\\n]*, !\"[^\"]+\", !\"([^\"]+)\", i32 ([0-9]+), i1 (?:true|false)\\}$" options:NSRegularExpressionAnchorsMatchLines error:NULL];
         NSMutableDictionary *indices=[NSMutableDictionary new];
+        for (NSDictionary *row in meta) indices[row[@"name"]] = row[@"index"];
         for(NSTextCheckingResult *m in [re matchesInString:air options:0 range:NSMakeRange(0,air.length)])
             indices[[air substringWithRange:[m rangeAtIndex:1]]]=@([[air substringWithRange:[m rangeAtIndex:2]] longLongValue]);
         MTLFunctionConstantValues *merged=[MTLFunctionConstantValues new];
@@ -4099,6 +4130,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; return f;
     }
     if (vals.count == 0) {
+        if (packedEntry) { packedEntry->_fcv = cv; return packedEntry; }
         spv = [self nvmtlEntrySpirv:name error:error];
         if (!spv && nvmtl_air_is_tile_function(_airs[name])) { if (error) *error = nil; return [self newFunctionWithName:name]; }   // a tile function: its AIR
         if (!spv) return nil;
@@ -4853,14 +4885,18 @@ static char kNVMTLSampvarAir;
 static NSString *nvmtl_air_digest(NVMTLFunction *f) {
     if (!f) return @"-";
     NSString *h = objc_getAssociatedObject(f, &kNVMTLSampvarAir); if (h) return h;
-    NSData *u = [f->_air dataUsingEncoding:NSUTF8StringEncoding]; unsigned char md[32];
-    CC_SHA256(u.bytes, (uint32_t)u.length, md);
+    unsigned char md[32];
+    if (f->_hasAirBitcodeSha256) memcpy(md, f->_airBitcodeSha256, 32);
+    else {
+        NSData *u = [nvmtl_fn_air(f) dataUsingEncoding:NSUTF8StringEncoding];
+        CC_SHA256(u.bytes, (uint32_t)u.length, md);
+    }
     NSMutableString *x = [NSMutableString stringWithCapacity:64]; for (int i = 0; i < 32; i++) [x appendFormat:@"%02x", md[i]];
     objc_setAssociatedObject(f, &kNVMTLSampvarAir, x, OBJC_ASSOCIATION_RETAIN_NONATOMIC); return x;
 }
 static NSString *nvmtl_sampvar_key(MTLRenderPipelineDescriptor *d, NVMTLFunction *vf, NVMTLFunction *ff, NSData *skey) {
     static int off = -1; if (off < 0) off = getenv("NVMTL_NO_SAMPVAR") != NULL;
-    if (off || !d || !vf || !vf->_air || (ff && !ff->_air)) return nil;
+    if (off || !d || !vf || (!vf->_hasAirBitcodeSha256 && !vf->_air) || (ff && !ff->_hasAirBitcodeSha256 && !ff->_air)) return nil;
     MTLRenderPipelineDescriptor *c = [d copy]; c.vertexFunction = nil; c.fragmentFunction = nil; c.label = @"";
     for (MTLLinkedFunctions *lf in @[c.vertexLinkedFunctions ?: (id)[NSNull null], c.fragmentLinkedFunctions ?: (id)[NSNull null]]) {
         if ((id)lf == [NSNull null]) continue;

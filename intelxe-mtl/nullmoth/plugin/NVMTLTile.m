@@ -98,7 +98,7 @@ id nvmtl_tile_pipeline(id dev, MTLTileRenderPipelineDescriptor *d, MTLPipelineOp
     NVMTLFunction *f = (NVMTLFunction *)d.tileFunction;
     NSString *name = d.tileFunction.name ?: @"(none)";
 #define TILE_FAIL(...) do { NSError *e_ = nvmtl_tile_err([NSString stringWithFormat:__VA_ARGS__]); if (err) *err = e_; return nil; } while (0)
-    if (![f isKindOfClass:[NVMTLFunction class]] || !f->_air.length)
+    if (![f isKindOfClass:[NVMTLFunction class]] || !nvmtl_fn_air(f).length)
         TILE_FAIL(@"tile function \"%@\" is not a function of this device with AIR", name);
     MTLLinkedFunctions *lf = d.linkedFunctions;
     if (lf.functions.count || lf.binaryFunctions.count || lf.privateFunctions.count || lf.groups.count || d.preloadedLibraries.count)
