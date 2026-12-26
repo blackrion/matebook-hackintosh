@@ -141,8 +141,8 @@ class Panel(unittest.TestCase):
         for g in p4["trc_gamma"]:
             self.assertAlmostEqual(g, 2.2, delta=1e-5)
             self.assertEqual(round(g, 4), 2.2)
-        self.assertLess(p4["max_matrix_error_vs_edid"], 1/65536)
-        self.assertLess(p4["max_matrix_error_vs_edid"], 0.001)
+        self.assertLess(p4["max_matrix_error_vs_projection"], 1/65536)
+        self.assertAlmostEqual(p4["max_matrix_error_vs_edid"], 83.29433113381 / 65536, places=14)
 
         # Verify chad Bradford adaptation maps panel native white point to PCS D50.
         self.assertIsNotNone(p4["chad"])
@@ -163,7 +163,8 @@ class Panel(unittest.TestCase):
         self.assertEqual(p4_srgb["trc_type"], ["para", "para", "para"])
         for g in p4_srgb["trc_gamma"]:
             self.assertAlmostEqual(g, 2.4, delta=1e-4)
-        self.assertLess(p4_srgb["max_matrix_error_vs_edid"], 1/65536)
+        self.assertLess(p4_srgb["max_matrix_error_vs_projection"], 1/65536)
+        self.assertEqual(p4_srgb["max_matrix_error_vs_edid"], p4["max_matrix_error_vs_edid"])
         self.assertLess(p4_srgb["delta_e76"]["sRGB"]["white"], 0.01)
 
         p2_srgb = audit.profile(audit.make_icc(e, version=2, trc="srgb"), e)
@@ -188,6 +189,33 @@ class Panel(unittest.TestCase):
             )
             reloaded = json.loads(subprocess.check_output(cmd + ["--icc", str(icc_out)]))
             self.assertEqual(reloaded["profiles"][str(icc_out)], gen["generated"])
+
+    def test_v43_xyz_nonnegative_nearest_d50_and_strict_readback(self):
+        edid = audit.decode(EDO142)
+        for trc in ("gamma22", "srgb", "edid", "curv"):
+            raw = audit.make_icc(edid, version=4, trc=trc)
+            parsed = audit.profile(raw, edid, strict_xyz=True)
+            self.assertTrue(parsed["matches_pcs_fit"])
+            self.assertLess(min(parsed["chad"]), 0)
+            tags = {}
+            for i in range(struct.unpack_from(">I", raw, 128)[0]):
+                name, start, size = struct.unpack_from(">4sII", raw, 132 + 12*i)
+                if raw[start:start+4] == b"XYZ ":
+                    self.assertEqual(size, 20)
+                    tags[name] = struct.unpack_from(">3i", raw, start+8)
+                    self.assertGreaterEqual(min(tags[name]), 0)
+                    if name == b"rXYZ":
+                        red_z = start + 16
+            self.assertEqual(tags, {b"rXYZ": (38110, 17496, 0), b"gXYZ": (16276, 45118, 2282),
+                                    b"bXYZ": (8804, 2922, 51779), b"wtpt": (63190, 65536, 54061)})
+            self.assertEqual(tuple(map(sum, zip(tags[b"rXYZ"], tags[b"gXYZ"], tags[b"bXYZ"]))),
+                             struct.unpack_from(">3i", raw, 68))
+            for value in (-83, 1):
+                bad = bytearray(raw)
+                struct.pack_into(">i", bad, red_z, value)
+                with self.assertRaises(ValueError):
+                    audit.profile(bytes(bad), edid, strict_xyz=True)
+                self.assertFalse(audit.profile(bytes(bad), edid)["matches_pcs_fit"])
 
     def test_colorsync_verify_generated_profiles(self):
         import ctypes

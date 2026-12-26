@@ -20,6 +20,7 @@ from sysutil import parse_sysctl_batch_output
 from .paths import ROOT, _guard_output_path, _resolve_caller_path
 
 _COUNTER_SYSCTL_KEYS: tuple[str, ...] = (
+    "kern.bootsessionuuid",
     "debug.nmxaccel_vbl_due",
     "debug.nmxaccel_vbl_miss",
     "debug.nmxaccel_depth",
@@ -85,8 +86,9 @@ def parse_counters(
     hc = sysctls.get("debug.hc_stat", "")
 
     pc_keys = ("pc2", "pc3", "pc6", "pc7", "pc8", "pc9", "pc10")
-    pc_vals = {k: _re_int(rf"\b{k}=(\d+)", cs) for k in pc_keys}
-    deep_pc_nonzero = any((pc_vals[k] or 0) > 0 for k in ("pc3", "pc6", "pc7", "pc8", "pc9", "pc10"))
+    pc_vals = {k: _re_int(rf"\b{k}=(\d+)(?=\s|$)", cs) for k in pc_keys}
+    deep = [pc_vals[k] for k in pc_keys[1:]]
+    deep_pc_nonzero = True if any(deep) else None if None in deep else False
 
     bg_m = re.search(r"bg E/P\s+(\d+)/(\d+)", hc)
     fg_m = re.search(r"fg P/E\s+(\d+)/(\d+)", hc)
@@ -99,6 +101,7 @@ def parse_counters(
     wifi_ch = _re_str(r"(?m)^\s*Channel\s*:\s*(\S+)", wdutil_text)
 
     return {
+        "boot_session_uuid": sysctls.get("kern.bootsessionuuid") or None,
         "display_120hz": {
             "vbl_due": vbl_due,
             "vbl_miss": vbl_miss,
@@ -116,7 +119,7 @@ def parse_counters(
             "bpc10_active": _re_int(r"\bbpc10_active=(\d+)", panel),
             "bpc10_reason": _re_str(r"\bbpc10_reason=([^\s]+)", panel),
             "color_unhandled": _int_or_none(sysctls.get("debug.nmxaccel_color_unhandled")),
-            "plane_gamma_unhandled": _re_int(r"\bplane_gamma=(\d+)", cstats),
+            **{k: _re_int(rf"\b{k}=(\d+)", cstats) for k in _COLOR_FIELDS},
             "dmc_ver": _re_str(r"\bdmc_ver=([^\s]+)", panel),
             "psr_enabled": _re_int(r"\benabled=(\d+)", psr),
             "psr2_ready": _re_int(r"\bpsr2_ready=(\d+)", psr),
@@ -135,6 +138,7 @@ def parse_counters(
             "surface_fences_attached": _re_int(r"surface fences: attached (\d+)", xe),
         },
         "power_cstate": {
+            "cpu": _re_int(r"\bcpu=(\d+)", cs),
             "e2_lim": _re_int(r"lim=(\d+)", cs),
             **pc_vals,
             "deep_pc_nonzero": deep_pc_nonzero,
@@ -164,28 +168,61 @@ def parse_counters(
     }
 
 
+_COLOR_FIELDS = ("plane_gamma", "plane_gamma_id", "plane_gamma_ok", "degamma_ok", "plane_gamma_fail")
 _CUMULATIVE_FIELDS: dict[str, tuple[str, ...]] = {
     "display_120hz": ("vbl_due", "vbl_miss"),
-    "color_panel": ("color_unhandled", "plane_gamma_unhandled"),
+    "color_panel": ("color_unhandled", *_COLOR_FIELDS),
     "gpu_sync": ("fallback_wakeups", "missed_irq", "tlb_roundtrips", "worker_execs", "ufence_execs", "surface_fences_attached"),
     "power_cstate": ("pc2", "pc3", "pc6", "pc7", "pc8", "pc9", "pc10", "cc6", "cc7", "flmh_calls", "flmh_rescaled"),
     "sched_io": ("bg_e", "bg_p", "fg_p", "fg_e"),
 }
 
 
+def _validate_snapshot(snapshot: dict[str, Any]) -> None:
+    if not isinstance(snapshot, dict):
+        raise ValueError("expected a counter snapshot object")
+    session = snapshot.get("boot_session_uuid")
+    if session is not None and (not isinstance(session, str) or not session.strip()):
+        raise ValueError("invalid boot_session_uuid")
+    has_counters = False
+    for group, fields in _CUMULATIVE_FIELDS.items():
+        row = snapshot.get(group, {})
+        if not isinstance(row, dict):
+            raise ValueError(f"expected object for {group}")
+        has_counters |= any(key in row for key in fields)
+        if group == "power_cstate":
+            fields = (*fields, "cpu")
+        for key in fields:
+            value = row.get(key)
+            if value is not None and (type(value) is not int or not 0 <= value < 2**64):
+                raise ValueError(f"invalid counter {group}.{key}")
+    if not has_counters:
+        raise ValueError("missing cumulative counter fields")
+
+
 def diff_counters(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     """Compute deltas for cumulative counters between two counter snapshots."""
     out: dict[str, Any] = {}
+    _validate_snapshot(before)
+    _validate_snapshot(after)
+    old_boot, new_boot = before.get("boot_session_uuid"), after.get("boot_session_uuid")
     for group, fields in _CUMULATIVE_FIELDS.items():
-        b_grp = before.get(group, {}) if isinstance(before.get(group), dict) else {}
-        a_grp = after.get(group, {}) if isinstance(after.get(group), dict) else {}
-        deltas: dict[str, int | float | None] = {}
+        b_grp, a_grp = before.get(group, {}), after.get(group, {})
+        deltas: dict[str, Any] = {}
         for f in fields:
             bv, av = b_grp.get(f), a_grp.get(f)
-            deltas[f] = (av - bv) if isinstance(bv, int) and isinstance(av, int) else None
+            if bv is None or av is None:
+                deltas[f] = None
+            elif old_boot != new_boot:
+                deltas[f] = "reset" if old_boot and new_boot else None
+            elif f in ("cc6", "cc7") and (b_grp.get("cpu") is None or b_grp["cpu"] != a_grp.get("cpu")):
+                deltas[f] = None
+            else:
+                deltas[f] = av - bv if av >= bv else "reset"
         if group == "display_120hz":
             dd, dm = deltas.get("vbl_due"), deltas.get("vbl_miss")
-            deltas["vbl_miss_pct"] = round((dm * 100.0) / dd, 2) if dd and dd > 0 and dm is not None else None
+            deltas["vbl_miss_pct"] = (round(dm * 100.0 / dd, 2)
+                                      if type(dd) is int and dd > 0 and type(dm) is int else None)
         out[group] = deltas
     return out
 
@@ -217,11 +254,12 @@ def format_compact(data: dict[str, Any], delta: dict[str, Any] | None = None) ->
     g = data["gpu_sync"]
     p = data["power_cstate"]
     s = data["sched_io"]
+    deep_pc = {True: "NONZERO", False: "0", None: "unknown"}[p["deep_pc_nonzero"]]
     lines = [
         f"120hz  : vbl_miss={d['vbl_miss']}/{d['vbl_due']} ({d['vbl_miss_pct']}%) depth={d['depth']} mark_p50/99={d['mark_p50_us']}/{d['mark_p99_us']}us late_prod={d['settled_after_deadline']}/{d['paired']}",
         f"color  : bpc={c['bpc']} dither={c['dither']} plane10={c['plane10']} bpc10={c['bpc10_active']}({c['bpc10_reason']}) unhandled={c['color_unhandled']} psr={c['psr_enabled']}(rdy={c['psr2_ready']}) fbc={c['fbc']} dmc={c['dmc_ver']}",
         f"gpu    : fallback={g['fallback_wakeups']} missed_irq={g['missed_irq']} tlb_rt={g['tlb_roundtrips']}({g['tlb_mean_us']}us) worker={g['worker_execs']} knobs=tlb:{g['tlb_inring']}/bind:{g['bind_async']}/irqw:{g['irq_wake']}/uf:{g['ufence_execs']}",
-        f"power  : e2_lim={p['e2_lim']} pc2={p['pc2']} pc3-10={'NONZERO' if p['deep_pc_nonzero'] else '0'} cc6/7={p['cc6']}/{p['cc7']} pkg/ia/gt={p['p_pkg_mw']}/{p['p_ia_mw']}/{p['p_gt_mw']}mW {p['pkg_temp_c']}C fan={p['fan0_rpm']}/{p['fan1_rpm']} flmh={p['flmh_calls']}",
+        f"power  : e2_lim={p['e2_lim']} pc2={p['pc2']} pc3-10={deep_pc} cc6/7={p['cc6']}/{p['cc7']} pkg/ia/gt={p['p_pkg_mw']}/{p['p_ia_mw']}/{p['p_gt_mw']}mW {p['pkg_temp_c']}C fan={p['fan0_rpm']}/{p['fan1_rpm']} flmh={p['flmh_calls']}",
         f"sched  : hc_boost={s['hc_boost']} bg_E/P={s['bg_e']}/{s['bg_p']} fg_P/E={s['fg_p']}/{s['fg_e']} sleep_dis={s['sleep_disabled']} wifi={s['wifi_tx_mbps']}Mbps(NSS={s['wifi_nss']},MCS={s['wifi_mcs']},{s['wifi_channel']})",
     ]
     if delta is not None:
@@ -235,13 +273,18 @@ def format_compact(data: dict[str, Any], delta: dict[str, Any] | None = None) ->
 
 
 def cmd_counters(args: argparse.Namespace) -> int:
-    data = collect_counters()
-    delta = None
     cwd = Path.cwd()
+    before = None
     if getattr(args, "diff", None):
-        base_path = _resolve_caller_path(args.diff, cwd)
-        before = json.loads(base_path.read_text(encoding="utf-8"))
-        delta = diff_counters(before, data)
+        try:
+            base_path = _resolve_caller_path(args.diff, cwd)
+            before = json.loads(base_path.read_text(encoding="utf-8"))
+            _validate_snapshot(before)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"counters --diff {args.diff}: {exc}", file=sys.stderr)
+            return 2
+    data = collect_counters()
+    delta = diff_counters(before, data) if before is not None else None
     if getattr(args, "save", None):
         save_path = _guard_output_path(_resolve_caller_path(args.save, cwd), "--save")
         save_path.parent.mkdir(parents=True, exist_ok=True)

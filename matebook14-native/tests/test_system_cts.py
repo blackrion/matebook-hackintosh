@@ -12,6 +12,7 @@ sys.path.insert(0, str(SUITE))
 import mixed_criticality_bench as mixed
 import probe_manifest as manifest
 import system_cts_probe as cts
+import native_mac_gate as gate
 from ui_smoothness_6layer import evaluate
 from test_suite import sample
 
@@ -191,10 +192,20 @@ class SystemCTS(unittest.TestCase):
 
         stats_ok = "Sleep Count:2\nDark Wake Count:0\nUser Wake Count:2\n"
         root_ok = '  "SleepDisabled" = No\n  "Wake Type" = "Lid Open"\n  "Wake Reason" = "LID0"\n'
+        self.assertEqual(cts.wake(stats_ok, root_ok, s0ix)["evidence_mode"], "unverified")
+        s0ix += ('  "Sleep count" = 2\n  "PCI-PM L1.2 last sleep" = "#2 D0 verified, CTL1/2 vs '
+                 'post-write: SleepAction same, WakeAction same, restore: D0 restored"\n')
         w_ok = cts.wake(stats_raw=stats_ok, root_raw=root_ok, s0ix_raw=s0ix)
         self.assertEqual(w_ok["evidence_mode"], "observed_auto")
         self.assertEqual(w_ok["cts_v_required"], [])
         self.assertEqual(w_ok["wake_reason"], "LID0")
+        self.assertEqual(gate.cts_verdict(w_ok)[0], "PASS")
+        for raw, mode in [("", "unverified"), (s0ix.replace("= 2", "= 0"), "unverified"),
+                          (s0ix.replace("#2", "#1"), "unverified"), (s0ix.replace("ok", "failed"), "failed")]:
+            result = cts.wake(stats_ok, root_ok, raw)
+            self.assertEqual(result["evidence_mode"], mode)
+            self.assertEqual(gate.cts_verdict(dict(result, evidence_mode="observed_auto", cts_v_required=[]))[0],
+                             "FAIL" if mode == "failed" else "UNVERIFIED")
 
         # SleepDisabled=Yes MUST still keep wake unverified even if Sleep Count >= 1.
         w_dis = cts.wake(stats_raw=stats_ok, root_raw=root_dis, s0ix_raw=s0ix)
@@ -240,6 +251,110 @@ class SystemCTS(unittest.TestCase):
                 res = evaluate(d)
                 self.assertEqual(res["status"], "FAIL")
                 self.assertFalse(res["signoff"])
+
+    def test_storage_requires_device_and_smart(self):
+        for devices, expected in [(None, "UNVERIFIED"), ([], "UNVERIFIED"), ([{}], "UNVERIFIED"),
+                                  ([dict(device_model=" ", smart_status="Verified")], "UNVERIFIED"),
+                                  ([dict(device_model="WD", smart_status="Failing")], "FAIL")]:
+            with self.subTest(devices=devices):
+                d = sample()
+                storage = d["system_cts"]["storage"]
+                if devices is None:
+                    del storage["nvme"]
+                else:
+                    storage["nvme"]["values"] = devices
+                result = evaluate(d)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["checks"]["probes"]["storage"]["status"], expected)
+                self.assertFalse(result["signoff"])
+
+    def test_reject_contradictory_telemetry(self):
+        for group, key, changes in [
+                ("network", "bluetooth", dict(values=["attrib_off"])),
+                ("network", "bluetooth", dict(values=["attrib_on", "off"])),
+                ("network", "wifi", dict(power_on=False)),
+                ("network", "wifi", dict(connected=False)),
+                ("network", "wifi", dict(values=[dict(status="spairport_status_off", rate_mbps=1441)])),
+                ("network", "wifi", dict(rate_mbps=1)),
+                ("network", "wifi", dict(rssi_dbm=-45)),
+                ("network", "default_rssi", dict(dbm=0)),
+                ("peripherals", "usb_c", dict(values=[None], port_count=0)),
+                ("peripherals", "usb_c", dict(port_count=2)),
+                ("peripherals", "usb_c", dict(ports=[dict(name="SS02@0d100000", connector_type=255)])),
+                ("peripherals", "gestures", dict(rejected=1)),
+                ("peripherals", "gestures", dict(effective_hz=0)),
+                ("peripherals", "gestures", dict(reports=6, effective_hz=120)),
+                ("peripherals", "gestures", dict(reports=6, effective_hz=120, rejected=1)),
+                *(("peripherals", k, dict(values=[None])) for k in ("keyboard", "camera", "thunderbolt"))]:
+            with self.subTest(key=key, changes=changes):
+                d = sample()
+                d["system_cts"][group][key].update(changes)
+                self.assertEqual(evaluate(d)["status"], "FAIL")
+        d = sample()
+        d["system_cts"]["peripherals"]["gestures"].update(reports=6, effective_hz=120, rejected=0)
+        self.assertTrue(evaluate(d)["signoff"])
+
+    def test_wake_needs_cycle_and_recovery(self):
+        for changes, status in [(dict(s0ix_driver=False), "UNVERIFIED"),
+                                (dict(user_wake_count=None), "UNVERIFIED"),
+                                (dict(sleep_disabled=None), "UNVERIFIED"),
+                                (dict(s0ix_sleep_count=0), "UNVERIFIED"),
+                                (dict(s0ix_sleep_count=None), "UNVERIFIED"),
+                                (dict(last_sleep=None), "UNVERIFIED"),
+                                (dict(lpit_status="failed"), "FAIL")]:
+            d = sample()
+            row = d["system_cts"]["power_thermal"]["wake"]
+            row.update(changes)
+            self.assertEqual(gate.cts_verdict(row)[0], status)
+            self.assertEqual(evaluate(d)["status"], status)
+        self.assertEqual(gate.cts_verdict(dict(evidence_mode="observed_auto"), wake=True)[0], "UNVERIFIED")
+
+    def test_power_revalidates_smc_domains(self):
+        for changes in (dict(age_ms=90000), dict(age_ms=-1), dict(state="stale"),
+                        dict(value=None), dict(value=True), dict(value=256)):
+            d = sample()
+            d["system_cts"]["power_thermal"]["domains"]["pkg_temp"].update(changes)
+            self.assertEqual(evaluate(d)["status"], "FAIL")
+        d = sample()
+        d["system_cts"]["power_thermal"]["domains"]["pkg_temp"]["age_ms"] = 2000
+        self.assertTrue(evaluate(d)["signoff"])
+
+    def test_video_bootstrap_source_and_cold_start(self):
+        for changes in (dict(bootstrap="unknown"), dict(bootstrap="direct"), dict(source="vt_roundtrip"),
+                        dict(metal_device=" "), dict(metal_init_ms=-1), {}):
+            d = sample()
+            row = d["system_cts"]["video"]
+            if not changes:
+                del row["bootstrap"]
+            row.update(changes)
+            self.assertEqual(evaluate(d)["status"], "FAIL")
+        d = sample()
+        row = d["system_cts"]["video"]
+        row.update(metal_init_ms=0)
+        self.assertTrue(evaluate(d)["signoff"])
+        payload = {k: v for k, v in row.items() if k not in ("collector", "evidence_mode", "source")}
+        for bootstrap, mode in (("unknown", "failed"), ("direct", "failed"), ("metal-first", "observed_auto")):
+            with patch.object(cts, "build", return_value="vt_roundtrip"), \
+                 patch.object(cts, "_run_vt", return_value=(0, dict(payload, bootstrap=bootstrap))):
+                self.assertEqual(cts.collect(lambda: cts.video(quick=True))["evidence_mode"], mode)
+        row.update(source="vt_roundtrip", bootstrap="direct", metal_device=None)
+        self.assertEqual(evaluate(d)["status"], "UNVERIFIED")
+
+    def test_invalid_metadata_json(self):
+        for changes in (dict(evidence_mode=["observed_auto"]), dict(evidence_mode={}),
+                        dict(evidence_mode="unverified", reason=123), dict(reason=None)):
+            d = {"system_cts": {"network": {"wifi": changes}}}
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/"invalid.json"
+                path.write_text(json.dumps(d))
+                p = subprocess.run([sys.executable, "-B", SUITE/"ui_smoothness_6layer.py",
+                                    "--json", "--mode", "signoff", "--evidence", path],
+                                   text=True, capture_output=True)
+                self.assertEqual(p.returncode, 1)
+                self.assertFalse(p.stderr)
+                result = json.loads(p.stdout)
+                self.assertEqual(result["status"], "INCOMPARABLE")
+                self.assertFalse(result["signoff"])
 
     def test_missing_and_failed(self):
         for exc, mode in [(FileNotFoundError(), "unverified"), (OSError(), "failed"),

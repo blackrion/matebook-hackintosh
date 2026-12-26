@@ -211,6 +211,8 @@ def sample():
                 source="ioreg AppleUSBHostPort",
                 evidence_mode="observed_auto",
                 values=["SS02@0d100000"],
+                port_count=1,
+                ports=[dict(name="SS02@0d100000", connector_type=9)],
                 cts_v_required=[],
             ),
             thunderbolt=dict(
@@ -241,6 +243,8 @@ def sample():
                 user_wake_count=2,
                 sleep_disabled=False,
                 s0ix_driver=True,
+                s0ix_sleep_count=2,
+                last_sleep="#2 D0 verified, CTL1/2 vs post-write: SleepAction same, WakeAction same, restore: D0 restored",
                 lpit_status="ok",
                 cts_v_required=[],
             ),

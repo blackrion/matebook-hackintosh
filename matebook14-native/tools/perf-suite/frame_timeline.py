@@ -103,6 +103,10 @@ def stages(row, origin, stamp, issues):
     return {k: v if valid(v) else None for k, v in times.items()}, durations
 
 
+def missed_refreshes(interval_ms):
+    return max(0, math.floor(interval_ms * .12 + .5) - 1) if interval_ms is not None else 0
+
+
 def replay(data):
     callbacks, samples = index_rows(data)
     keys = sorted(callbacks.keys() | samples.keys())
@@ -184,7 +188,7 @@ def replay(data):
                     flags.append("spans_gap")
                 item.update(interval_ms=interval, previous_index=previous_index,
                             phase="first" if shown < 3 else "steady",
-                            missed=max(0, math.floor(interval*.12+.5)-1))
+                            missed=missed_refreshes(interval))
                 if item["missed"]:
                     long_frames.append(item)
                 shown += 1
@@ -234,10 +238,23 @@ def trace_context(root, pid, presented):
     return result
 
 
-def kernel_cadence(kernel):
-    evidence = kernel.get("evidence", {})
-    delta = evidence.get("delta", {})
+def _object(parent, name):
+    value = parent.get(name, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"expected object for {name}")
+    return value
+
+
+def kernel_cadence(kernel, *, strict=False):
+    evidence = _object(kernel, "evidence")
+    delta = _object(evidence, "delta")
     keys = ("scan_n", "flip_n", "flip_dhw1", "flip_dhw2", "flip_dhw_gt2")
+    if any(type(delta[k]) is not int or delta[k] < 0 for k in keys if k in delta):
+        raise ValueError("invalid cadence counter")
+    mismatch = (all(k in delta for k in keys[1:])
+                and sum(delta[k] for k in keys[2:]) != delta["flip_n"])
+    if strict and mismatch:
+        raise ValueError("flip histogram mismatch")
     if kernel.get("issue"):
         reason = kernel["issue"]
     elif evidence.get("reset"):
@@ -246,11 +263,13 @@ def kernel_cadence(kernel):
         reason = "missing_counters"
     elif not delta["scan_n"] or not delta["flip_n"]:
         reason = "empty_sample"
-    elif sum(delta[k] for k in keys[2:]) != delta["flip_n"]:
+    elif mismatch:
         reason = "flip_histogram_mismatch"
     else:
-        return dict(status="available", **{k: delta[k] for k in keys},
-                    double_refresh_ratio=delta["flip_dhw2"]/delta["flip_n"])
+        ratio = delta["flip_dhw2"] / delta["flip_n"]
+        if not 0 <= ratio <= 1:
+            raise ValueError("invalid double refresh ratio")
+        return dict(status="available", **{k: delta[k] for k in keys}, double_refresh_ratio=ratio)
     return dict(status="unavailable", reason=reason, double_refresh_ratio=None)
 
 
@@ -258,9 +277,10 @@ def summary(report):
     """Keep the full recording on disk. Expose only observed intervals to callers."""
     result = {k: v for k, v in report.items() if k not in ("frames", "long_frames", "context")}
     frames = report["frames"]
-    result["long_intervals"] = len(report["long_frames"])
+    missed = [missed_refreshes(f["interval_ms"]) for f in frames]
+    result["long_intervals"] = sum(n > 0 for n in missed)
     result["discarded"] = sum("discarded" in f["issues"] for f in frames)
-    result["missed_estimate"] = sum(f.get("missed", 0) for f in frames)
+    result["missed_estimate"] = sum(missed)
     result["timing_ms"] = {}
     for stage in ("interval", *STAGES, "commit_entry_to_gpu", "gpu", "gpu_end_to_presented",
                   "target_to_presented", "surface_presented_to_acquired", "presented_to_callback",
@@ -276,7 +296,7 @@ def summary(report):
     result["frame_join"] = context["frame_join"]
     result["kernel"] = context["kernel"].get("status", "UNVERIFIED")
     result["kernel_cadence"] = kernel_cadence(context["kernel"])
-    result["xctrace_hitches"] = context["xctrace"].get("probe", {}).get("count")
+    result["xctrace_hitches"] = _object(context["xctrace"], "probe").get("count")
     result["review_timing"] = bool(result["long_intervals"] and result["xctrace_hitches"] == 0)
     return result
 
@@ -361,7 +381,9 @@ def join_driver(report, path, pid):
 
 def validate_report(data):
     """Validate an already-analyzed schema-1 frame_timeline.json report."""
-    if data.get("schema") != 1:
+    if not isinstance(data, dict):
+        raise ValueError("expected report object")
+    if type(data.get("schema")) is not int or data["schema"] != 1:
         raise ValueError(f"unsupported report schema: {data.get('schema')!r}")
     if type(data.get("submitted")) is not int or data["submitted"] <= 0:
         raise ValueError("invalid submitted count")
@@ -386,12 +408,16 @@ def validate_report(data):
             for name, val in stage_map.items()
         ):
             raise ValueError("invalid frame stages_ms")
-        interval = frame.get("interval_ms")
-        if interval is not None and not valid(interval):
+        if "interval_ms" not in frame:
+            raise ValueError("missing frame interval_ms")
+        interval = frame["interval_ms"]
+        if (interval is None and frame.get("presented")) or (interval is not None and not valid(interval)):
             raise ValueError("invalid frame interval_ms")
         missed = frame.get("missed", 0)
         if type(missed) is not int or missed < 0:
             raise ValueError("invalid frame missed count")
+        if interval is not None or "missed" in frame:
+            frame["missed"] = missed_refreshes(interval)
     long_frames = data.get("long_frames")
     if not isinstance(long_frames, list) or any(not isinstance(f, dict) for f in long_frames):
         raise ValueError("expected long_frames array")
@@ -400,6 +426,11 @@ def validate_report(data):
             or not isinstance(context.get("kernel"), dict)
             or not isinstance(context.get("xctrace"), dict)):
         raise ValueError("invalid report context")
+    kernel_cadence(context["kernel"], strict=True)
+    probe = _object(context["xctrace"], "probe")
+    if "count" in probe and (type(probe["count"]) is not int or probe["count"] < 0):
+        raise ValueError("invalid xctrace hitch count")
+    data["long_frames"] = [f for f in frames if f.get("missed")]
     return data
 
 

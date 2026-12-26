@@ -1,6 +1,8 @@
 """Offline unit tests for `./hacktion counters` parser, formatter, and diff."""
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -81,6 +83,55 @@ class CountersTest(unittest.TestCase):
         self.assertEqual(delta["display_120hz"]["vbl_miss_pct"], 2.0)
         self.assertEqual(delta["power_cstate"]["pc3"], 50)
         self.assertTrue(after["power_cstate"]["deep_pc_nonzero"])
+
+    def test_color_counts_are_distinct(self):
+        raw = dict(SAMPLE_SYSCTLS)
+        raw["debug.nmxaccel_color_stats"] = (
+            "plane_gamma=41 plane_gamma_id=30 plane_gamma_ok=9 degamma_ok=47 plane_gamma_fail=2")
+        raw["debug.nmxaccel_color_unhandled"] = "0"
+        panel = parse_counters(raw)["color_panel"]
+        self.assertNotIn("plane_gamma_unhandled", panel)
+        for k, v in dict(plane_gamma=41, plane_gamma_id=30, plane_gamma_ok=9, degamma_ok=47,
+                         plane_gamma_fail=2, color_unhandled=0).items():
+            self.assertEqual(panel[k], v)
+
+    def test_session_core_reset_and_unknown(self):
+        raw = dict(SAMPLE_SYSCTLS)
+        raw["kern.bootsessionuuid"] = "boot-1"
+        before = parse_counters(raw)
+        self.assertEqual(before["power_cstate"]["cpu"], 9)
+        self.assertEqual(before["boot_session_uuid"], "boot-1")
+        raw["debug.nmxaccel_vbl_miss"] = "1"
+        raw["debug.nmxaccel_vbl_due"] = "88308"
+        raw["debug.flmhpm.cstate_info"] = "cpu=8 cc6=123 cc7=456 pc2=500"
+        after = parse_counters(raw)
+        delta = diff_counters(before, after)
+        self.assertEqual(delta["display_120hz"]["vbl_miss"], "reset")
+        self.assertIsNone(delta["display_120hz"]["vbl_miss_pct"])
+        self.assertEqual(delta["power_cstate"]["pc2"], 200)
+        for k in ("cc6", "cc7"):
+            self.assertIsNone(delta["power_cstate"][k])
+        after["power_cstate"]["cpu"] = 9
+        self.assertEqual(diff_counters(before, after)["power_cstate"]["cc6"], 23)
+        after["boot_session_uuid"] = "boot-2"
+        self.assertEqual(diff_counters(before, after)["power_cstate"]["pc2"], "reset")
+        for text in ("", "pc3=0", "pc3=0 pc6=0 pc7=0 pc8=0 pc9=0 pc10=0x1"):
+            snap = parse_counters({"debug.flmhpm.cstate_info": text} if text else {})
+            self.assertIsNone(snap["power_cstate"]["deep_pc_nonzero"])
+            self.assertIn("pc3-10=unknown", format_compact(snap))
+
+    def test_invalid_diff_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "base.json"
+            for value in (None, "[]", "null", "{", "{}", '{"power_cstate": []}',
+                          '{"display_120hz":{"vbl_due":true}}', '{"power_cstate":{"cpu":"9"}}'):
+                if value is not None:
+                    path.write_text(value)
+                proc = subprocess.run([sys.executable, "-B", ROOT/"hacktion", "counters", "--diff", path],
+                                      capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("--diff", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -225,6 +225,25 @@ class Timeline(unittest.TestCase):
             path.write_text("{")
             self.assertIn("error", run(root)[1])
 
+    def test_recompute_long_frames_and_reject_invalid_cadence(self):
+        report = trace.replay(recording())
+        delta = dict(scan_n=2, flip_n=1, flip_dhw1=0, flip_dhw2=1, flip_dhw_gt2=0)
+        report["context"] = dict(frame_join=False, kernel=dict(evidence=dict(delta=delta)),
+                                 xctrace=dict(probe=dict(count=0)))
+        report["long_frames"] = []
+        report["frames"][0]["missed"] = 0
+        result = trace.summary(trace.validate_report(report))
+        self.assertEqual(len(report["long_frames"]), 1)
+        self.assertEqual(result["long_intervals"], 1)
+        self.assertEqual(result["missed_estimate"], 1)
+        self.assertTrue(result["review_timing"])
+        self.assertEqual(result["kernel_cadence"]["double_refresh_ratio"], 1)
+        for bad in (dict(flip_dhw1=-1, flip_dhw2=2), dict(flip_dhw2=2), dict(scan_n=-1),
+                    dict(flip_n=True), dict(flip_dhw2=1.0)):
+            report["context"]["kernel"]["evidence"]["delta"] = dict(delta, **bad)
+            with self.assertRaises(ValueError):
+                trace.validate_report(report)
+
     def test_analyzed_report_roundtrip_and_validation(self):
         data = recording()
         data["timeline"][0].update(drawable_id=0, iosurface_id=8, presented_callback=10.021)
@@ -274,6 +293,12 @@ class Timeline(unittest.TestCase):
 
             # Malformed schema-1 reports must fail with rc=2 and error.
             bad_cases = [
+                {**raw_report, "frames": [{k: v for k, v in raw_report["frames"][0].items() if k != "interval_ms"}]},
+                *({**raw_report, "context": {**raw_report["context"], **change}} for change in (
+                    dict(kernel=dict(evidence=None)), dict(kernel=dict(evidence=dict(delta=None))),
+                    dict(xctrace=dict(probe=None)), dict(xctrace=dict(probe=dict(count=-1))),
+                    dict(kernel=dict(evidence=dict(delta=dict(scan_n=2, flip_n=1, flip_dhw1=-1,
+                                                              flip_dhw2=2, flip_dhw_gt2=0)))))),
                 {**raw_report, "schema": 2},
                 {**raw_report, "frames": []},
                 {**raw_report, "frames": [raw_report["frames"][0], raw_report["frames"][0]]},
