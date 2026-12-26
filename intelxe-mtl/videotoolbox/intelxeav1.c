@@ -193,11 +193,12 @@ static int create_device(void) {
 #undef C
 	if (!G.f12.timelineSemaphore || !G.f13.synchronization2) { os_log_error(lg(), "intelxeav1: no timeline semaphores or synchronization2"); return -1; }
 
-	// queues: one of each family (two of the video decode family, for two sessions at once); the copy engine is the
-	// transfer family without graphics or compute (the B580's BCS)
+	// Two decode queues for simultaneous sessions. Keep the physical family
+	// indices in libavutil's list even if the render family is omitted.
 	VkQueueFamilyProperties2 qp[VT_VK_MAX_QUEUE_FAMILIES];
 	VkQueueFamilyVideoPropertiesKHR vp[VT_VK_MAX_QUEUE_FAMILIES];
 	const uint32_t nq = vt_vk_query_queue_families(G.gipa, G.inst, G.pd, qp, vp);
+	const int split = vt_vk_split_media_queues(G.gipa, G.inst, G.pd, qp, nq, VK_QUEUE_VIDEO_DECODE_BIT_KHR);
 	static const float prio[4] = { 1, 1, 1, 1 };
 	VkDeviceQueueCreateInfo qci[VT_VK_MAX_QUEUE_FAMILIES]; uint32_t nqci = 0;
 	AVHWDeviceContext *dc = NULL;
@@ -207,6 +208,7 @@ static int create_device(void) {
 	AVVulkanDeviceContext *hw = dc->hwctx;
 	for (uint32_t i = 0; i < nq; i++) {
 		const VkQueueFlags fl = qp[i].queueFamilyProperties.queueFlags;
+		if (split && (fl & VK_QUEUE_GRAPHICS_BIT)) continue;
 		if (!(fl & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | VK_QUEUE_VIDEO_DECODE_BIT_KHR))) continue;
 		uint32_t cnt = (fl & VK_QUEUE_VIDEO_DECODE_BIT_KHR) ? 2 : 1;
 		if (cnt > qp[i].queueFamilyProperties.queueCount) cnt = qp[i].queueFamilyProperties.queueCount;
@@ -234,6 +236,7 @@ static int create_device(void) {
 	int err = av_hwdevice_ctx_init(ref);
 	if (err < 0) { char e[128]; av_strerror(err, e, sizeof e); os_log_error(lg(), "intelxeav1: av_hwdevice_ctx_init: %{public}s", e); av_buffer_unref(&ref); return -1; }
 	G.dev = ref;
+	if (split) os_log(lg(), "intelxeav1: media queues only, %u families, decode %d copy %d", nqci, G.dec_family, G.copy_family);
 	os_log(lg(), "intelxeav1: Vulkan device for %{public}s: %{public}s (%{public}s), %d extensions, copy engine family %d, host import %d (align %llu)",
 	       proc(), dev_name, anv, G.nexts, G.copy_family, G.has_host_import, (unsigned long long)G.host_align);
 	return 0;
@@ -259,7 +262,11 @@ static AVBufferRef *shared_device(void) {
 static void release_device(void) {
 	pthread_mutex_lock(&G.lock);
 	if (G.users && !--G.users && G.dev) {
-		((PFN_vkDeviceWaitIdle)G.gipa(G.inst, "vkDeviceWaitIdle"))(G.d);
+		uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		VkResult idle = ((PFN_vkDeviceWaitIdle)G.gipa(G.inst, "vkDeviceWaitIdle"))(G.d);
+		uint64_t wait_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begin;
+		if (idle || wait_ns >= 100000000)
+			os_log_error(lg(), "intelxeav1: device wait at close in %{public}s took %llu us, result %d", proc(), wait_ns / 1000, idle);
 		av_buffer_unref(&G.dev);   // libavutil's context only; the device and instance are ours
 		vt_vk_destroy_device_and_instance(G.gipa, G.inst, G.d, 0);
 		G.inst = NULL; G.d = NULL; G.pd = NULL; G.nexts = 0; G.copy_family = -1; G.has_host_import = 0; G.host_align = 0;
@@ -1051,7 +1058,7 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession session,
 	pthread_mutex_unlock(&s->lock);
 	if (err < 0) { char e[128]; av_strerror(err, e, sizeof e); os_log_error(lg(), "intelxeav1: Vulkan %{public}s decoder in %{public}s: %{public}s", codec_name(s->codec), proc(), e); return kVTVideoDecoderNotAvailableNowErr; }
 	OSStatus r = set_output_size(s, dim.width, dim.height);
-	os_log(lg(), "intelxeav1: session in %{public}s: %dx%d %{public}s %d-bit %{public}s on the B580 (Vulkan Video%{public}s, %{public}s%{public}s) -> %d", proc(), dim.width, dim.height, codec_name(s->codec),
+	os_log(lg(), "intelxeav1: session in %{public}s: %dx%d %{public}s %d-bit %{public}s (Vulkan Video%{public}s, %{public}s%{public}s) -> %d", proc(), dim.width, dim.height, codec_name(s->codec),
 	       high ? 10 : 8, !s->range_known ? "range from the stream" : s->full ? "full range" : "video range", s->vtd ? " direct" : "",
 	       s->zero_copy ? "copy engine into the IOSurface" : "CPU copy", s->defer ? ", copies deferred" : "", (int)r);
 	return r;

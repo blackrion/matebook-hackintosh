@@ -255,6 +255,33 @@ static inline int vt_vk_is_dedicated_copy_family(VkQueueFlags fl) {
 	               VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_VIDEO_DECODE_BIT_KHR));
 }
 
+// A media device needs video, transfer and (for libavutil frame pools) compute.
+// DeviceWaitIdle also drains every *unused* queue. On 7D55 the render queue's
+// first submission at teardown can stall for the watchdog interval. Keep the
+// device-wide wait, but don't create that queue on a verified split topology.
+static inline int vt_vk_split_media_queues(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd,
+                                            const VkQueueFamilyProperties2 *qp, uint32_t nq, VkQueueFlags video) {
+	PFN_vkGetPhysicalDeviceProperties get = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
+	if (!get) return 0;
+	VkPhysicalDeviceProperties props;
+	get(pd, &props);
+	if (props.vendorID != VT_VK_INTEL_VENDOR_ID || props.deviceID != 0x7d55) return 0;
+	int compute = 0, copy = 0, codec = 0;
+	for (uint32_t i = 0; i < nq; i++) {
+		if (!qp[i].queueFamilyProperties.queueCount) continue;
+		const VkQueueFlags fl = qp[i].queueFamilyProperties.queueFlags;
+		if (fl & VK_QUEUE_GRAPHICS_BIT) {
+			if (fl & video) return 0;
+			continue;
+		}
+		if (fl & video) codec = 1;
+		if (vt_vk_is_dedicated_copy_family(fl)) copy = 1;
+		if ((fl & VK_QUEUE_COMPUTE_BIT) && (fl & VK_QUEUE_TRANSFER_BIT) &&
+		    !(fl & (VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR))) compute = 1;
+	}
+	return compute && copy && codec;
+}
+
 static inline void vt_vk_query_host_import_props(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd,
                                                  int query_host_import, VkDeviceSize *host_align_out,
                                                  float *ts_period_out, char *device_name_out, size_t name_cap) {

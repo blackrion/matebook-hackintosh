@@ -228,7 +228,13 @@ def parse_decode(text, codec, size, n, stack=None):
         r"^RESULT frames (\d+) errors (\d+) samples (\d+) wall_ms ([\d.]+) ms_per_frame [\d.]+ cpu_pct (\d+)$",
         text, "missing decoder result")
     require(count == sent == str(n) and errors == "0", "lost/dropped frames")
-    return dict(path=stats["path"], fps=round(n * 1000 / positive(wall), 1), cpu_pct=int(cpu))
+    opened, closed = one(r"^LIFETIME open_ms (\d+\.\d+) close_ms (\d+\.\d+)$", text,
+                         "missing decoder lifetime telemetry (rebuild vtdec)")
+    # The 1 s threshold is a local stall guard. It is independent of the
+    # throughput window and catches a stalled release even on older kernels.
+    require(float(closed) < 1000, f"decoder teardown stalled for {closed} ms")
+    return dict(path=stats["path"], fps=round(n * 1000 / positive(wall), 1), cpu_pct=int(cpu),
+                open_ms=float(opened), decode_ms=float(wall), close_ms=float(closed))
 
 
 def match_frames(text, reference, size, fmt, n):
@@ -381,16 +387,25 @@ class Gate:
     def run(self, name, cmd, accepted=(0,), timeout=120, cwd=None):
         log = self.out / (name + ".log")
         env = self.env
+        decoder = cmd[0] == "./vtdec"
         if self.stack and cmd[0] in ("./vtdec", "./vtencq"):
             cmd = [self.stack / cmd[0], *cmd[1:]]
             env = dict(env, DYLD_LIBRARY_PATH=str(self.stack), DYLD_PRINT_LIBRARIES="1")
+        started = time.monotonic()
         with log.open("w") as f:
             try:
                 rc = subprocess.run(cmd, env=env, cwd=cwd or self.out, stdout=f,
                                     stderr=subprocess.STDOUT, timeout=timeout).returncode
             except subprocess.TimeoutExpired as exc:
                 raise EvidenceError(f"{name} timed out after {timeout}s") from exc
+        elapsed = round((time.monotonic() - started) * 1000, 3)
         text = log.read_text(errors="replace")
+        if decoder:
+            row = dict(process_ms=elapsed, exit=rc)
+            lifetime = re.search(r"^LIFETIME open_ms (\d+\.\d+) close_ms (\d+\.\d+)$", text, re.M)
+            if lifetime:
+                row.update(open_ms=float(lifetime[1]), close_ms=float(lifetime[2]))
+            self.report.setdefault("decoder_runs", {})[name] = row
         if rc not in accepted:
             why = re.search(r"^(?:VTCompressionSessionCreate|session \().*? -> -(?:12906|12908|12910)\b.*", text, re.M)
             if why:
@@ -576,6 +591,13 @@ def markdown(r):
     if "before" in r:
         delta = {k: r["after"][k] - v for k, v in r["before"].items()}
         lines += ["", "Counter deltas  " + "  ".join(f"`{k}={v}`" for k, v in delta.items())]
+    if r.get("decoder_runs"):
+        runs = r["decoder_runs"]
+        slowest = max(runs, key=lambda k: runs[k]["process_ms"])
+        slow = runs[slowest]
+        lines += ["", f"Slowest decoder process was {slowest} at {slow['process_ms']} ms, "
+                  f"including {slow.get('open_ms', '?')} ms opening and {slow.get('close_ms', '?')} ms closing.",
+                  "The fps column measures decoding only."]
     if r["errors"] or r["gaps"]:
         lines += ["", "## Findings", ""]
         lines += ["- " + " ".join(msg.split()) for msg in r["errors"] + r["gaps"]]

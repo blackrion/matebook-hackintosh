@@ -82,6 +82,7 @@ static void reg(void *h, const char *sym, FourCharCode codec, NSString *cid) {
 }
 #include "pickdev.h"
 int main(int argc, char **argv) { @autoreleasepool {
+	const uint64_t entered = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	if (argc < 2) { printf("usage: vtdec <movie> [frames] [--metal] [--metadata|--metadata-all] [--config-only] [--register bin] [--lib libintelxeav1dec.dylib] [--md5] [--async] [--quiet]\n"); return 2; }
 	int metal = getenv("VT_INTELXE_METAL") != NULL;
 	int config_only = 0;
@@ -180,6 +181,9 @@ int main(int argc, char **argv) { @autoreleasepool {
 	if (r.status == AVAssetReaderStatusFailed) { fprintf(stderr, "reader: %s\n", r.error.description.UTF8String); bad++; }
 	const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c1 = cpu_ns();
 	if (s) { VTDecompressionSessionInvalidate(s); CFRelease(s); }
+	const uint64_t released = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	if (t0 >= entered && t1 >= t0)
+		printf("LIFETIME open_ms %.3f close_ms %.3f\n", (t0 - entered) / 1e6, (released - t1) / 1e6);
 	if (config_only && fd) CFRelease(fd);
 	const double wall = (t1 - t0) / 1e6;
 	if (!quiet) printf("%d samples sent, %d frames out, %d errors, %.1f ms\n", sent, frames, bad, wall);

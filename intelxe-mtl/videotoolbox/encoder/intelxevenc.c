@@ -104,8 +104,10 @@ static void vk_shared_init(void) {
 	static const float prio[16] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 	int have_xfer = 0, have_enc = 0;
 	v->copy_family = -1;
+	const int split = vt_vk_split_media_queues(v->gipa, v->inst, v->phys, qp, nq, VK_QUEUE_VIDEO_ENCODE_BIT_KHR);
 	for (uint32_t i = 0; i < nq; i++) {
 		VkQueueFlags fl = qp[i].queueFamilyProperties.queueFlags;
+		if (split && (fl & VK_QUEUE_GRAPHICS_BIT)) continue;
 		int want = 0;
 		if (!have_xfer && (fl & VK_QUEUE_COMPUTE_BIT) && (fl & VK_QUEUE_TRANSFER_BIT)) { want = 1; have_xfer = 1; }
 		if (!have_enc && (fl & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)) { want = 1; have_enc = 1; v->enc_ops = qv[i].videoCodecOperations; }
@@ -167,6 +169,7 @@ static void vk_shared_init(void) {
 		return;
 	}
 	v->err = 0;
+	if (split) os_log(lg(), "intelxevenc: media queues only, %u families, copy %d", nqci, v->copy_family);
 	os_log(lg(), "intelxevenc: Vulkan device %{public}s in %{public}s, encode ops 0x%x, %d extensions, copy engine family %d, host import %d (align %llu)",
 	       v->name, proc(), v->enc_ops, v->n_dev_exts, v->copy_family, v->has_host_import, (unsigned long long)v->host_align);
 }
@@ -282,6 +285,7 @@ typedef struct {
 	int64_t max_rate_bytes; double max_rate_secs;
 	double quality;                  // < 0 = unset
 	int32_t max_keyint; double max_keyint_secs;
+	int32_t max_frame_delay;        // -1: unlimited, otherwise an input-order deadline, not FIFO occupancy
 	int realtime, allow_reorder, allow_temporal, prio_speed;
 	double expected_fps;
 	CFStringRef profile_level;
@@ -458,8 +462,14 @@ static OSStatus SetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v) {
 	else if (CFEqual(key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) { if (boolean(v, &b)) s->prio_speed = b; else r = kVTPropertyNotSupportedErr; }
 	else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { if (num_dbl(v, &d) && d > 0) s->expected_fps = d; else r = kVTPropertyNotSupportedErr; }
 	else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) set_str(&s->profile_level, v);
-	else if (CFEqual(key, kVTCompressionPropertyKey_MaximizePowerEfficiency) || CFEqual(key, kVTCompressionPropertyKey_ExpectedDuration) ||
-	         CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) r = 0;   // accepted, no effect
+	else if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) {
+		// A stream in flight cannot retroactively shorten its reorder window.
+		if (!num_i64(v, &i) || i < kVTUnlimitedFrameDelayCount || i > INT32_MAX ||
+		    (i == 0 && s->held.frame) || (s->av && i != s->max_frame_delay && i >= 0 &&
+		     i < 2LL * s->av->max_b_frames + s->async_depth - 1)) r = kVTPropertyNotSupportedErr;
+		else s->max_frame_delay = (int32_t)i;
+	}
+	else if (CFEqual(key, kVTCompressionPropertyKey_MaximizePowerEfficiency) || CFEqual(key, kVTCompressionPropertyKey_ExpectedDuration)) r = 0;   // hints
 	else r = vt_color_set(&s->color, key, v);
 	// a running stream keeps the settings it was opened with; the next session start picks the new ones up
 	if (!r && s->av) os_log(lg(), "intelxevenc: %{public}@ changed while encoding - applies from the next session", key);
@@ -487,6 +497,7 @@ static OSStatus CopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef 
 		}
 	}
 	else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) *res = !s->avg_bitrate && !s->cbr && !s->max_rate_bytes && s->quality >= 0 ? dbl(s->quality) : NULL;
+	else if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) *res = i32(s->max_frame_delay);
 	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) *res = i32(s->max_keyint);
 	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) *res = dbl(s->max_keyint_secs);
 	else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) *res = CFRetain(s->realtime ? kCFBooleanTrue : kCFBooleanFalse);
@@ -669,6 +680,15 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 	// libavcodec) but measured worse on the B580 here (INTELXEVENC_REFS=2 to try).
 	c->max_b_frames = s->allow_reorder && !s->realtime && gop != 1 ? (s->codec == 'avc1' ? 3 : 7) : 0;
 	{ const char *be = getenv("INTELXEVENC_BFRAMES"); if (be && *be && c->max_b_frames) c->max_b_frames = atoi(be); }   // tests
+	// VT requires input N-M to have been emitted before the call for N returns.
+	// Reserve up to B frames waiting for an anchor and B for coding-order
+	// displacement. Keep the largest supported GOP within that budget. The
+	// remaining delay may be spent on the encode FIFO, below.
+	if (s->max_frame_delay >= 0) {
+		const int b = s->max_frame_delay / 2;
+		const int cap = b >= 7 ? 7 : b >= 3 ? 3 : b;
+		if (c->max_b_frames > cap) c->max_b_frames = cap;
+	}
 	int b_depth = c->max_b_frames >= 7 ? 3 : c->max_b_frames >= 3 ? 2 : 1;
 	{ const char *bd = getenv("INTELXEVENC_BDEPTH"); if (bd && *bd) b_depth = atoi(bd); }   // tests
 
@@ -726,7 +746,14 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 	// It only sizes the encode FIFO and the timestamp ring (the dts values stay the same); INTELXEVENC_ASYNC=N to measure
 	// deeper pipelines (tests, 12 Nov: not measured yet).
 	s->async_depth = 2;
-	{ const char *ad = getenv("INTELXEVENC_ASYNC"); if (ad && atoi(ad) >= 1 && atoi(ad) <= 64) { s->async_depth = atoi(ad); av_opt_set_int(c->priv_data, "async_depth", s->async_depth, 0); } }
+	{ const char *ad = getenv("INTELXEVENC_ASYNC"); if (ad && atoi(ad) >= 1 && atoi(ad) <= 64) s->async_depth = atoi(ad); }
+	if (s->max_frame_delay >= 0) {
+		const int64_t slots = (int64_t)s->max_frame_delay + 1 - 2LL * c->max_b_frames;
+		if (slots < 1) return AVERROR(ENOTSUP);
+		if (s->async_depth > slots) s->async_depth = (int)slots;
+	}
+	if ((s->max_frame_delay >= 0 || s->async_depth != 2) &&
+	    av_opt_set_int(c->priv_data, "async_depth", s->async_depth, 0) < 0) return AVERROR(ENOTSUP);
 
 	// profile
 	if (s->codec == 'hvc1') c->profile = s->ten_bit ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
@@ -1257,7 +1284,7 @@ static OSStatus encode_frame(Enc *s, VTEncoderFrameRef frame, CVImageBufferRef i
 		if (!still_pending) VTEncoderSessionEmitEncodedFrame(s->session, frame, kVTVideoEncoderMalfunctionErr, 0, NULL);
 		return 0;
 	}
-	if (info) *info |= kVTEncodeInfo_Asynchronous;
+	if (info && s->max_frame_delay != 0) *info |= kVTEncodeInfo_Asynchronous;
 	pthread_mutex_unlock(&s->lock);
 	return 0;
 }
@@ -1280,7 +1307,7 @@ static OSStatus EncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImag
 	pthread_mutex_lock(&s->lock);
 	const int unknown_rate = !s->av && !s->open_failed && !(s->expected_fps > 0) && !(CMTIME_IS_NUMERIC(dur) && dur.value > 0) &&
 	                         !(s->est_fps > 0) && CMTIME_IS_NUMERIC(pts);
-	if (unknown_rate && !s->held.frame) {
+	if (unknown_rate && s->max_frame_delay != 0 && !s->held.frame) {
 		// hold it: VideoToolbox lets an encoder keep the image buffer until it emits the frame
 		s->held.frame = frame; s->held.img = CVBufferRetain(img); s->held.pts = pts; s->held.dur = dur;
 		s->held.props = props ? CFRetain(props) : NULL;
@@ -1344,6 +1371,7 @@ static OSStatus create(FourCharCode codec, CFAllocatorRef a, VTVideoEncoderRef *
 	pthread_mutexattr_destroy(&ma);
 	s->codec = codec;
 	s->quality = -1;
+	s->max_frame_delay = kVTUnlimitedFrameDelayCount;
 	s->allow_reorder = codec != 'av01';   // VideoToolbox's default: reordering allowed (AV1: ffmpeg's encoder has no B-frames here)
 	s->allow_temporal = 1;
 	*out = (VTVideoEncoderRef)o;

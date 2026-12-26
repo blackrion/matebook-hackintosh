@@ -18,6 +18,7 @@ session (hvc1, hardware required) -> 0, using hardware yes
 METADATA primaries=9 transfer=16 matrix=9 sar=1/1 mdcv=- clli=-
  frame 1 pts 512 1920x1080 fmt x420 Y[0]=0 md5 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
  frame 2 pts 0 1920x1080 fmt x420 Y[0]=0 md5 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+LIFETIME open_ms 80.130 close_ms 2.800
 DECODER HEVC 1920x1080 path=direct frames=2 errors=0 fps=50.0
 RESULT frames 2 errors 0 samples 2 wall_ms 40.0 ms_per_frame 20.0 cpu_pct 52
 """
@@ -78,7 +79,12 @@ class TelemetryTests(unittest.TestCase):
 class DecodeTests(unittest.TestCase):
     def test_decode_order_and_timing(self):
         self.assertEqual(gate.match_frames(DECODER, REF, "1920x1080", "x420", 2), 2)
-        self.assertEqual(gate.parse_decode(DECODER, "hevc", "1920x1080", 2)["fps"], 50.0)
+        result = gate.parse_decode(DECODER, "hevc", "1920x1080", 2)
+        self.assertEqual((result["fps"], result["open_ms"], result["close_ms"]), (50.0, 80.13, 2.8))
+        for broken in (DECODER.replace("close_ms 2.800", "close_ms 20123.000"),
+                       DECODER.replace("LIFETIME", "OLD")):
+            with self.assertRaises(gate.EvidenceError):
+                gate.parse_decode(broken, "hevc", "1920x1080", 2)
         self.assertEqual(gate.read_metadata(DECODER)["cicp"], "9/16/9")
 
     def test_no_subset_or_multiset_match(self):
