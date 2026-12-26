@@ -170,20 +170,33 @@ const char *nvmtl_log_path(void) {
     // Otherwise the per-run fault watcher reads an empty file and misses GPU faults.
     const char *requested = getenv("NVMTL_LOG_PATH");
     if (requested && *requested) return requested;
-    static char path[1024]; static int decided;
-    if (!decided) {
-        decided = 1;
-        // Most sandboxed processes (QuickTime Player, VTDecoderXPCService) may not write in /tmp, and trying left a sandbox
-        // violation in each one. When /tmp/nvmtl.log exists and is someone else's, or this process's sandbox does not let it
-        // write the file, it logs to its own TMPDIR (the container's tmp, or /var/folders/../T) without trying. WindowServer
-        // (sandboxed, /tmp allowed) keeps /tmp/nvmtl.log; a missing file is still tried, as sandbox_check cannot answer for it.
-        const char *t = getenv("TMPDIR");
-        if (t && *t && nvmtl_log_tmp_unusable("/private/tmp/nvmtl.log")) { snprintf(path, sizeof path, "%s/nvmtl.log", t); return path; }
-        // /tmp/nvmtl.log only when it is (or becomes) a regular file this user owns: never through a planted symlink
-        const int fd = nvmtl_diag_open("/tmp/nvmtl.log", 1);
-        if (fd >= 0) { close(fd); snprintf(path, sizeof path, "/tmp/nvmtl.log"); }
-        else snprintf(path, sizeof path, "%s/nvmtl.log", (t && *t) ? t : "/private/tmp");
-    }
+    static char path[1024]; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char cache[1024], tmp[1024];
+        const char *t = getenv("TMPDIR"), *name = getprogname();
+        if (!t || !*t) {
+            size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp);
+            t = n && n <= sizeof tmp ? tmp : NULL;
+        }
+        size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, cache, sizeof cache);
+        const char *roots[] = { "/tmp", t, n && n <= sizeof cache ? cache : NULL, t };
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!roots[i] || (!i && nvmtl_log_tmp_unusable("/private/tmp/nvmtl.log"))) continue;
+            char dir[1024]; const char *base = roots[i];
+            // Tahoe can permit only the process-named subdirectory (WindowServer).
+            if (i >= 2) {
+                if (!name || !*name || strchr(name, '/') || !strcmp(name,".") || !strcmp(name,"..")) continue;
+                if ((size_t)snprintf(dir, sizeof dir, "%s/%s", base, name) >= sizeof dir) continue;
+                struct stat st;
+                if (mkdir(dir, 0700) && (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid())) continue;
+                base = dir;
+            }
+            if ((size_t)snprintf(path, sizeof path, "%s/nvmtl.log", base) >= sizeof path) continue;
+            int fd = nvmtl_diag_open(path, 1);
+            if (fd >= 0) { close(fd); return; }
+        }
+        strcpy(path, "/private/tmp/nvmtl.log");
+    });
     return path;
 }
 void nvlog(const char *fmt, ...) {
@@ -209,7 +222,8 @@ void nvlog_keep(const char *fmt, ...) {
     if (nvmtl_log_failure(b)) syslog(LOG_ERR, "NullMoth: %s", b);
     if (!nvmtl_process_env_on()) return;   // the file below is written only for a process that opted in
 #endif
-    FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), b); fclose(f); }
+    const int fd = nvmtl_diag_open(nvmtl_log_path(), 1);
+    if (fd >= 0) { dprintf(fd, "pid %d NVMTL: %s\n", getpid(), b); close(fd); }
 }
 
 #define NVMTL_OOM_STREAK      32
