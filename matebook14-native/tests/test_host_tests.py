@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,52 @@ from hacktion_lib import host_tests as ht
 
 
 class HostTestsSuite(unittest.TestCase):
+    def test_missing_filter_and_build_only_cannot_claim_pass(self):
+        args = argparse.Namespace(all=True, filter="not-a-real-test", json=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ht.cmd_test(args), 2)
+        self.assertEqual(json.loads(out.getvalue())["status"], "empty")
+        args = argparse.Namespace(filter="cbr_filler_test", build_only=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ht.cmd_test(args), 0)
+        self.assertIn("BUILT:", out.getvalue())
+        self.assertNotIn("PASS:", out.getvalue())
+
+    def test_replay_requires_matching_streams_and_runs_every_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            spec = ht.HostTestSpec(id="VideoToolbox/h264parse_test", name="h264parse_test",
+                                   suite="VideoToolbox", repo_root=work, source="h264parse_test.c")
+            clips = work / "h264"
+            clips.mkdir()
+
+            def run():
+                return ht._finalize_or_exec_host_test(spec, work / "parser", True, 0, "")
+
+            self.assertEqual(run()["status"], "fail")
+            for name in ("a.264", "b.264", "a.txt"):
+                (clips / name).touch()
+            self.assertIn("reference data", run()["output"])
+            (clips / "b.txt").touch()
+            with patch.object(ht.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, "first", ""),
+                subprocess.CompletedProcess([], 1, "", "golden mismatch"),
+            ]) as invoke:
+                result = run()
+            self.assertEqual(len(invoke.call_args_list), 2)
+            self.assertEqual(invoke.call_args_list[1].args[0][1:], [str(clips / "b.264"), str(clips / "b.txt")])
+            self.assertEqual(result["status"], "fail")
+            self.assertEqual(result["cases_passed"], 1)
+            self.assertIn("golden mismatch", result["output"])
+
+    def test_video_change_selection(self):
+        specs = ht.discover_host_tests()
+        for codec in ("h264", "av1", "hevc", "vp9"):
+            selected = ht.select_affected_host_tests(specs, [f"intelxe-mtl/videotoolbox/tests/{codec}/sample.txt"])
+            self.assertEqual([s.id for s in selected], [f"VideoToolbox/{codec}parse_test"])
+        selected = ht.select_affected_host_tests(specs, ["intelxe-mtl/videotoolbox/encoder/intelxevenc.c"])
+        self.assertIn("VideoToolbox/cbr_filler_test", {s.id for s in selected})
+
     def test_discovery_covers_all_suites_and_categories(self):
         specs = ht.discover_host_tests()
         self.assertGreaterEqual(len(specs), 70)

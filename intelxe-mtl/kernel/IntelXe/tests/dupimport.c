@@ -12,7 +12,7 @@
 //   5. reading through VA2 still gives pattern A. rb7k and before: all zeros (scratch) -> FAIL
 //   6. UNMAP_ALL of h2 + GEM_CLOSE: VA2 now reads zeros (the unmap itself still works)
 //   7. rb7m: an import with INTELXE_SURFACE_VRAM_SAME_HANDLE returns the client's existing handle; without it, a new one
-// clang -arch x86_64 -O2 -I../uapi -o dupimport dupimport.c -framework IOKit -framework IOSurface -framework CoreFoundation
+// clang -arch x86_64 -O2 -I../uapi -o dupimport dupimport.c support/dupimport_mtl.cpp -framework IOKit -framework IOSurface -framework CoreFoundation
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurface.h>
@@ -77,11 +77,15 @@ static long mismatches(const uint32_t *p, uint32_t seed, long *zeros) {
 	return bad;
 }
 
-static struct { uint32_t vm, q, batch, sys; uint32_t *bp, *sp; } g;
-// MEM_COPY (page mode, 4 MB per command) of kBytes from src to dst on the copy engine; waits for it. 0 = done.
+static struct { uint32_t vm, q, batch, sys; uint32_t *bp, *sp; int mtl; } g;
+extern uint32_t dupimportMtlCopy(uint32_t *, uint64_t, uint64_t, uint64_t);
+// MTL uses XY_BLOCK_COPY_BLT over system memory; Xe2 uses MEM_COPY in page mode.
 static int gpuCopy(uint64_t src, uint64_t dst) {
 	uint32_t k = 0;
-	for (uint64_t off = 0; off < kBytes; off += 4u << 20) {
+	if (g.mtl) {
+		k = dupimportMtlCopy(g.bp, src, dst, kBytes);
+		if (k != 22) return EINVAL;
+	} else for (uint64_t off = 0; off < kBytes; off += 4u << 20) {
 		const uint64_t chunk = kBytes - off < (4u << 20) ? kBytes - off : (4u << 20);
 		const uint64_t s = src + off, d = dst + off;
 		g.bp[k++] = (2u << 29 | 0x5au << 22) | 1u << 19 | (10 - 2);
@@ -105,6 +109,20 @@ int main(void) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXe"));
 	if (!svc || IOServiceOpen(svc, mach_task_self(), 0, &conn)) { fprintf(stderr, "no IntelXe service\n"); return 1; }
+	struct drm_xe_device_query query = {.query = DRM_XE_DEVICE_QUERY_CONFIG};
+	if (xioctl(DRM_IOCTL_XE_DEVICE_QUERY, &query) || query.size < sizeof(struct drm_xe_query_config) || query.size > 4096) return 2;
+	struct drm_xe_query_config *cfg = calloc(1, query.size);
+	if (!cfg) return 2;
+	query.data = (uint64_t)(uintptr_t)cfg;
+	if (xioctl(DRM_IOCTL_XE_DEVICE_QUERY, &query) || cfg->num_params <= DRM_XE_QUERY_CONFIG_FLAGS ||
+	    query.size < sizeof(*cfg) + (DRM_XE_QUERY_CONFIG_FLAGS + 1) * sizeof(uint64_t)) { free(cfg); return 2; }
+	const unsigned id = cfg->info[DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID] & 0xffff;
+	const int dgfx = !!(cfg->info[DRM_XE_QUERY_CONFIG_FLAGS] & DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM);
+	free(cfg);
+	g.mtl = id == 0x7d55 && !dgfx;
+	if (!g.mtl && !dgfx) { fprintf(stderr, "unverified copy engine for %04x\n", id); return 2; }
+	const uint16_t wb = g.mtl ? 3 : 2, shared = g.mtl ? wb : 0;
+	printf("device %04x, WB PAT %u, backing PAT %u\n", id, wb, shared);
 	struct drm_get_cap cap = {.capability = INTELXE_CAP_SURFACE_VRAM};
 	if (xioctl(DRM_IOCTL_GET_CAP, &cap) || !cap.value) {
 		fprintf(stderr, "debug.intelxe.surfvram is 0: sudo sysctl -w debug.intelxe.surfvram=1\n");
@@ -135,10 +153,10 @@ int main(void) {
 	const uint64_t sysSize = (kBytes + 0xffff) & ~0xffffull;
 	g.batch = gem(0x10000, 1); g.sys = gem(sysSize, 1);
 	g.bp = map(g.batch, 0x10000); g.sp = map(g.sys, sysSize);
-	r = (!g.bp || !g.sp) ? ENOMEM : vmBind(g.vm, DRM_XE_VM_BIND_OP_MAP, g.batch, kBatch, 0x10000, 2);
-	if (!r) r = vmBind(g.vm, DRM_XE_VM_BIND_OP_MAP, g.sys, kSys, sysSize, 2);
-	if (!r) r = vmBind(g.vm, DRM_XE_VM_BIND_OP_MAP, v1.handle, kVa1, v1.size_out, 0);
-	if (!r) r = vmBind(g.vm, DRM_XE_VM_BIND_OP_MAP, v2.handle, kVa2, v2.size_out, 0);
+	r = (!g.bp || !g.sp) ? ENOMEM : vmBind(g.vm, DRM_XE_VM_BIND_OP_MAP, g.batch, kBatch, 0x10000, wb);
+	if (!r) r = vmBind(g.vm, DRM_XE_VM_BIND_OP_MAP, g.sys, kSys, sysSize, wb);
+	if (!r) r = vmBind(g.vm, DRM_XE_VM_BIND_OP_MAP, v1.handle, kVa1, v1.size_out, shared);
+	if (!r) r = vmBind(g.vm, DRM_XE_VM_BIND_OP_MAP, v2.handle, kVa2, v2.size_out, shared);
 	CHECK(!r, "VM with scratch: system BO, h1 at 0x%llx, h2 at 0x%llx (err %d)", (unsigned long long)kVa1, (unsigned long long)kVa2, r);
 	if (r) return 1;
 	struct drm_xe_engine_class_instance ei = {.engine_class = DRM_XE_ENGINE_CLASS_COPY};

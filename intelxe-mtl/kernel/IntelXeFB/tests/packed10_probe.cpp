@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // clang++ -std=c++17 packed10_probe.cpp -framework CoreGraphics -o /tmp/packed10_probe
-// Default: stage and cancel. --trial changes the live desktop for this process
+// Default: validate active 10-bit output, or stage and cancel from 8-bit.
+// --trial changes the live desktop for this process
 // only. Use with an operator present. Never persist a mode or change timings.
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
@@ -59,6 +60,17 @@ static bool ready(CGDirectDisplayID d, bool ten) {
     return true;
 }
 
+static bool deepFramebuffer() {
+    auto report = popen("LC_ALL=C /usr/sbin/system_profiler SPDisplaysDataType", "r");
+    if (!report) return false;
+    char line[1024];
+    bool deep = false;
+    while (fgets(line, sizeof line, report)) {
+        if (strstr(line, "Framebuffer Depth: 30-Bit")) deep = true;
+    }
+    return pclose(report) == 0 && deep;
+}
+
 static int selfTest() {
     Mode a{2, 0x400007, 1536, 1024, 4, 12288, 32, 8, 3, 120, 260, 260,
            IO32BitDirectPixels, 1, sizeof(Mode), 120 << 16, 0x400007, 2, 3072, 2048, 2};
@@ -103,8 +115,28 @@ int main(int argc, char **argv) {
     const auto d = CGMainDisplayID();
     uint32_t n = 0, index = 0;
     Mode from{}, to{};
-    if (!ready(d, false) || number(d, &n) || n > 4096 || current(d, &index) || index >= n ||
-        describe(d, index, &from, sizeof from) || !valid(from, index)) return 2;
+    if (number(d, &n) || n > 4096 || current(d, &index) || index >= n ||
+        describe(d, index, &from, sizeof from) || !valid(from, index)) {
+        fprintf(stderr, "unverified CGS mode %u/%u, version %u size %u flags 0x%x\n",
+                index, n, from.version, from.size, from.ioFlags);
+        return 2;
+    }
+    if (!trial && ready(d, true)) {
+        const auto panel = stats("debug.intelxefb_panel_snapshot");
+        const auto color = stats("debug.nmxaccel_color_stats");
+        uint32_t now = 0;
+        const bool ok = from.bpc == 10 && from.depth == 8 &&
+            !memcmp(from.encoding, kIO30BitDirectPixels, sizeof(kIO30BitDirectPixels)) &&
+            panel.find(" bpc10_active=1 ") != std::string::npos && panel.find(" bpc=10 ") != std::string::npos &&
+            panel.find(" dither=0 ") != std::string::npos &&
+            color.find(" received=0x6c313072 ") != std::string::npos &&
+            color.find(" rejected=0x00000000 ") != std::string::npos &&
+            deepFramebuffer() && !current(d, &now) && now == index && ready(d, true);
+        printf("%s active packed scanout: CGS %u %ux%u %.3f Hz bpc=%u depth=%u (no mode change)\n",
+               ok ? "verified" : "inconsistent", index, from.pixelsW, from.pixelsH, from.rate16 / 65536., from.bpc, from.depth);
+        return !ok;
+    }
+    if (!ready(d, false)) { fprintf(stderr, "8-bit trial prerequisites not met\n"); return 2; }
     unsigned matches = 0;
     for (unsigned i = 0; i < n; ++i) {
         Mode m{};
@@ -140,15 +172,7 @@ int main(int argc, char **argv) {
             color.find(" rejected=0x00000000 ") != std::string::npos) {
             printf("CGS %u, l10r, plane10=1. Checking system_profiler before exit.\n", now);
             fflush(stdout);
-            auto report = popen("LC_ALL=C /usr/sbin/system_profiler SPDisplaysDataType", "r");
-            if (!report) return 1;
-            char line[1024];
-            bool deep = false;
-            while (fgets(line, sizeof line, report)) {
-                fputs(line, stdout);
-                if (strstr(line, "Framebuffer Depth: 30-Bit")) deep = true;
-            }
-            return pclose(report) || !deep || current(d, &now) || now != to.index || !ready(d, true);
+            return !deepFramebuffer() || current(d, &now) || now != to.index || !ready(d, true);
         }
     }
     fprintf(stderr, "no confirmed packed scanout, CGS %u,%s\n", now, stats("debug.nmxaccel_color_stats").c_str());

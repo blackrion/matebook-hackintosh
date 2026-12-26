@@ -42,6 +42,7 @@ EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
     "kernel/IntelXe/tests/mtl_m4_test.cpp": ("kernel/IntelXe/xe_platform.cpp",),
     "kernel/IntelXe/tests/pcode_test.cpp": ("kernel/IntelXe/xe_platform.cpp",),
     "kernel/IntelXe/tests/platform_test.cpp": ("kernel/IntelXe/xe_platform.cpp",),
+    "kernel/IntelXe/tests/dupimport.c": ("kernel/IntelXe/tests/support/dupimport_mtl.cpp",),
     "kernel/IntelXe/tests/pmt_test.cpp": ("kernel/IntelXe/xe_platform.cpp",),
     "kernel/IntelXe/tests/uapi_test.cpp": ("kernel/IntelXe/xe_uapi_args.cpp",),
     "kernel/IntelXeFB/tests/edidhpd_test.cpp": ("kernel/IntelXeFB/IntelXeEdid.cpp",),
@@ -50,21 +51,20 @@ EXTRA_SOURCES: dict[str, tuple[str, ...]] = {
     "videotoolbox/tests/h264parse_test.c": ("videotoolbox/vtdirect_h264.c",),
     "videotoolbox/tests/hevcparse_test.c": ("videotoolbox/vtdirect_hevc.c",),
     "videotoolbox/tests/vp9parse_test.c": ("videotoolbox/vtdirect_vp9.c",),
+    "videotoolbox/tests/nal_length_test.c": ("videotoolbox/vtdirect_h264.c", "videotoolbox/vtdirect_hevc.c"),
+    "videotoolbox/tests/color_meta_test.c": tuple(f"videotoolbox/vtdirect_{c}.c" for c in ("h264", "hevc", "av1")),
 }
 
 # Tests that require live GPU / WindowServer / display hardware to execute.
 LIVE_TESTS: frozenset[str] = frozenset({
     "kernel/IntelXe/tests/dupimport.c",
     "kernel/IntelXeFB/tests/packed10_probe.cpp",
+    "videotoolbox/tests/frame_delay_test.c",
 })
 
-# Tests that require external recorded bitstream files as CLI arguments; verify compilation offline.
-BUILD_ONLY_TESTS: frozenset[str] = frozenset({
-    "videotoolbox/tests/av1parse_test.c",
-    "videotoolbox/tests/h264parse_test.c",
-    "videotoolbox/tests/hevcparse_test.c",
-    "videotoolbox/tests/vp9parse_test.c",
-})
+# The streams and per-frame reference data ship together in videotoolbox/tests.
+VIDEO_VECTORS = {f"{codec}parse_test": (codec, suffix) for codec, suffix in
+                 (("av1", ".ivf"), ("vp9", ".ivf"), ("h264", ".264"), ("hevc", ".265"))}
 
 # Mandatory offline tests enforced by `hacktion check --scope xe`.
 REQUIRED_XE_TESTS: tuple[str, ...] = (
@@ -75,14 +75,17 @@ REQUIRED_XE_TESTS: tuple[str, ...] = (
     "kernel/IntelXe/tests/slpcboost_test.cpp",
     "kernel/IntelXe/tests/dispboost_test.cpp",
     "nullmoth/kexts/NVRM/accel/tests/nmx_present_stats_test.cpp",
+    "nullmoth/kexts/NVRM/accel/tests/nmx_la08_test.cpp",
     "kernel/IntelXeFB/tests/phase_test.cpp",
     "kernel/IntelXeFB/tests/frame_trace_test.cpp",
     "nullmoth/plugin/tests/scanout_tile4_test.m",
     "nullmoth/plugin/tests/spvpack_test.c",
+    "videotoolbox/tests/cbr_filler_test.c",
 )
 
 ASAN_FLAGS: tuple[str, ...] = (
     "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
     "-fno-omit-frame-pointer",
     "-g",
 )
@@ -220,12 +223,14 @@ def _spec_for_xe_file(rel: str, full_path: Path) -> HostTestSpec:
             category="offline", required=req,
         )
     if rel.startswith("videotoolbox/tests/"):
+        color_fw = ("CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox")
         return HostTestSpec(
             id=f"VideoToolbox/{stem}", name=stem, suite="VideoToolbox", repo_root=INTELXE_REPO,
             source=rel, extra_sources=extra,
             include_dirs=("external/Vulkan-Headers/include", "videotoolbox"),
             compiler="clang", flags=("-O1", "-Wall"),
-            category="build_only" if rel in BUILD_ONLY_TESTS else "offline", required=req,
+            frameworks=color_fw if stem in ("color_meta_test", "frame_delay_test") else (),
+            category="live" if rel in LIVE_TESTS else "offline", required=req,
         )
     raise ValueError(f"Unsupported test path: {rel}")
 
@@ -253,7 +258,7 @@ def discover_host_tests(
 
     vt_dir = xe_repo / "videotoolbox/tests"
     if vt_dir.is_dir():
-        for p in sorted(vt_dir.glob("*parse_test.c")):
+        for p in sorted(vt_dir.glob("*_test.c")):
             rel = p.relative_to(xe_repo).as_posix()
             specs.append(_spec_for_xe_file(rel, p))
 
@@ -422,6 +427,11 @@ def select_affected_host_tests(
     selected_ids: set[str] = set()
     for rel in changed_paths:
         norm = rel.replace("\\", "/").lstrip("./")
+        for name, (codec, _) in VIDEO_VECTORS.items():
+            if norm.startswith(f"intelxe-mtl/videotoolbox/tests/{codec}/"):
+                selected_ids.add(f"VideoToolbox/{name}")
+        if norm.startswith("intelxe-mtl/videotoolbox/encoder/"):
+            selected_ids.update(s.id for s in specs if s.suite == "VideoToolbox")
         if norm in rev:
             selected_ids.update(rev[norm])
         elif fallback_required:
@@ -504,6 +514,18 @@ def _compile_host_test_cached(
     return exe, cache_hit, build_ms, build_out, None
 
 
+def _test_cases(spec: HostTestSpec) -> list[tuple[str, ...]]:
+    if spec.suite != "VideoToolbox" or spec.name not in VIDEO_VECTORS:
+        return [()]
+    codec, suffix = VIDEO_VECTORS[spec.name]
+    directory = spec.source_path().parent / codec
+    streams = {p.stem for p in directory.glob("*" + suffix) if p.is_file()}
+    golden = {p.stem for p in directory.glob("*.txt") if p.is_file()}
+    if not streams or streams != golden:
+        raise ValueError(f"{codec}: missing streams or reference data {sorted(streams ^ golden)}")
+    return [(str(directory / (stem + suffix)), str(directory / (stem + ".txt"))) for stem in sorted(streams)]
+
+
 def _finalize_or_exec_host_test(
     spec: HostTestSpec,
     exe: Path,
@@ -527,20 +549,33 @@ def _finalize_or_exec_host_test(
 
     run_timeout = max(timeout, 90) if asan else timeout
     t1 = time.monotonic()
+    outputs = [build_out]
+    completed = 0
     try:
-        cp2 = subprocess.run(
-            [str(exe)], cwd=str(spec.repo_root),
-            capture_output=True, text=True, errors="replace", timeout=run_timeout,
-        )
+        cases = _test_cases(spec)
+        for case in cases:
+            cp2 = subprocess.run(
+                [str(exe), *case], cwd=str(spec.repo_root),
+                capture_output=True, text=True, errors="replace",
+                timeout=max(0.001, run_timeout - (time.monotonic() - t1)),
+            )
+            outputs.extend([Path(case[0]).name if case else "", cp2.stdout, cp2.stderr])
+            if cp2.returncode:
+                break
+            completed += 1
         run_ms = round((time.monotonic() - t1) * 1000, 2)
-        run_out = ((cp2.stdout or "") + ("\n" + cp2.stderr if cp2.stderr else "")).strip()
-        combined = "\n".join(x for x in (build_out, run_out) if x).strip()
+        combined = "\n".join(x.strip() for x in outputs if x and x.strip())
         return {
             "id": spec.id, "suite": spec.suite, "category": spec.category,
             "status": "pass" if cp2.returncode == 0 else "fail",
+            "cases_passed": completed, "cases_total": len(cases),
             "rc": cp2.returncode, "cache_hit": cache_hit,
             "build_ms": build_ms, "run_ms": run_ms, "output": combined,
         }
+    except (ValueError, OSError) as exc:
+        return dict(id=spec.id, suite=spec.suite, category=spec.category, status="fail", rc=1,
+                    cache_hit=cache_hit, build_ms=build_ms, run_ms=round((time.monotonic() - t1) * 1000, 2),
+                    output=str(exc))
     except subprocess.TimeoutExpired:
         run_ms = round((time.monotonic() - t1) * 1000, 2)
         return {
@@ -695,16 +730,27 @@ def cmd_test(args: argparse.Namespace) -> int:
     changed_paths: list[str] = []
     change_source = "all"
     py_tests: list[Path] = []
-    if run_all:
+    if run_all or (filt and not getattr(args, "changed", False)):
+        if filt and not run_all:
+            change_source = "filter"
         selected = specs if (include_live or build_only) else [s for s in specs if s.category in ("offline", "build_only")]
     else:
         changed_paths, change_source = git_changed_files(ROOT)
         selected = select_affected_host_tests(specs, changed_paths, root=ROOT, fallback_required=True)
-        py_tests = select_affected_python_tests(changed_paths, native_repo=NATIVE_REPO, root=ROOT)
-        if not selected and not py_tests:
+        if not filt and not build_only:
+            py_tests = select_affected_python_tests(changed_paths, native_repo=NATIVE_REPO, root=ROOT)
+        if not filt and not selected and not py_tests:
             selected = [s for s in specs if s.required]
             change_source = "fallback-smoke"
 
+    if not selected and not py_tests:
+        message = "no runnable tests selected (check --filter, --changed or --include-live)"
+        if as_json:
+            print(json.dumps(dict(status="empty", selected=0, passed=0, failed=0, built_only=0,
+                                  results=[], error=message)))
+        else:
+            print(f"ERROR: {message}", file=sys.stderr)
+        return 2
     cache_dir = default_test_cache_dir()
     host_results = run_host_tests_parallel(
         selected, cache_dir, asan=asan, include_live=include_live, build_only=build_only
@@ -715,7 +761,7 @@ def cmd_test(args: argparse.Namespace) -> int:
 
     failures = [r for r in results if r["status"] not in ("pass", "built_only")]
     summary = {
-        "mode": "all" if run_all else "changed",
+        "mode": "all" if run_all else "filter" if change_source == "filter" else "changed",
         "change_source": change_source,
         "changed_files": changed_paths,
         "asan": asan,
@@ -734,8 +780,10 @@ def cmd_test(args: argparse.Namespace) -> int:
         for r in results:
             tag = "CACHE" if r["cache_hit"] else "BUILD"
             if r["status"] in ("pass", "built_only"):
+                action = "BUILT" if r["status"] == "built_only" else "PASS"
+                cases = f"{r['cases_passed']}/{r['cases_total']} cases, " if r.get("cases_total", 0) > 1 else ""
                 print(
-                    f"PASS: [{r['id']}] ({r['status']}, {tag}, "
+                    f"{action}: [{r['id']}] ({cases}{r['status']}, {tag}, "
                     f"build={r['build_ms']:.0f}ms run={r['run_ms']:.0f}ms)"
                 )
             else:
@@ -743,7 +791,7 @@ def cmd_test(args: argparse.Namespace) -> int:
                 if r["output"]:
                     print(r["output"], file=sys.stderr)
         print(
-            f"\n{'FAIL' if failures else 'PASS'}: {summary['passed']} passed, "
+            f"\n{'FAIL' if failures else 'PASS' if summary['passed'] else 'BUILT'}: {summary['passed']} passed, "
             f"{summary['built_only']} built-only, {summary['failed']} failed "
             f"(selected={summary['selected']}/{summary['discovered_total']}, "
             f"cache_hits={summary['cache_hits']}, total={total_ms:.0f}ms, mode={summary['mode']})"
