@@ -265,6 +265,15 @@ inline bool retire(uint32_t start, uint32_t reset, bool hw, bool ack, bool isola
 constexpr uint64_t tile4 = (1ull << 56) | 9; // I915_FORMAT_MOD_4_TILED
 struct Layout { uint64_t modifier; uint32_t pitch, cpp, width, height, linPitch; };
 
+// A byte-for-byte legacy linear mirror has no row conversion or auxiliary
+// planes. Bound work under the family lock. Typed images keep the BCS path.
+inline bool linearReadback(bool enabled, bool toSys, bool reserved, bool sharedWB,
+                           const Layout &l, uint64_t len, uint64_t backing, uint64_t pagesSize) {
+	return enabled && toSys && reserved && sharedWB && !l.modifier && !l.cpp && !l.pitch &&
+		!l.width && !l.height && !l.linPitch && len && !(len & 4095) && len <= (1u << 20) &&
+		len == pagesSize && len <= backing;
+}
+
 // Private extension carried only on an explicitly tagged UMA CREATE.
 constexpr uint32_t geometryFlag = 1u << 30;
 constexpr uint32_t geometryChecked = 0x58454731;

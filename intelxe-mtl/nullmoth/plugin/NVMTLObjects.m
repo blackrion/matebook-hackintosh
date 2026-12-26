@@ -3142,10 +3142,14 @@ NSData *nvmtl_translate_with_fc(NSString *air, NSString *stage, const uint32_t *
                                 const uint8_t *const *payloads, size_t n, NSString **err);
 NSData *nvmtl_translate_with_fc_cached(NSString *air, NSString *stage, NSString *name, NSDictionary *constants,
                                        const uint32_t *idx, const uint32_t *sizes,
-                                       const uint8_t *const *payloads, size_t n, NSString **err);
+                                       const uint8_t *const *payloads, size_t n, NSString **err, NSString **cacheName);
 int nvmtl_fc_spec_wanted(NSString *stage);
 NSData *nvmtl_translate_fc_spec_cached(NSString *ll, NSString *stage, NSString *name, const uint32_t *idx,
-                                       const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err);
+                                       const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err, NSString **cacheName);
+static NSString *nvmtl_pack_fc_key(NVMTLFunction *, NSDictionary *, unsigned char *);
+static NVMTLFunction *nvmtl_pack_template(NVMTLLibrary *, NSString *);
+static BOOL nvmtl_pack_fc_hit(NVMTLFunction *, NSString *, const uint32_t *, const uint32_t *, const uint8_t *const *, size_t);
+static void nvmtl_pack_fc_record(NVMTLFunction *, NSString *, NSString *, const unsigned char *);
 NSData *nvmtl_fc_spec_variant(NSData *spec, const uint32_t *idx, const uint32_t *sizes, const uint8_t *const *payloads, size_t n);
 
 #pragma mark - library / function
@@ -4090,7 +4094,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     if (cv && [cv respondsToSelector:sel]) vals = ((id (*)(id, SEL))objc_msgSend)(cv, sel);
     SEL namedSel=NSSelectorFromString(@"newNamedConstantArray");
     NSArray *named=(cv && [cv respondsToSelector:namedSel]) ? ((id(*)(id,SEL))objc_msgSend)(cv,namedSel) : nil;
-    NVMTLFunction *packedEntry = (named.count || !vals.count) ? nvmtl_pack_function(self, name) : nil;
+    NVMTLFunction *packedEntry = (named.count || vals.count) ? nvmtl_pack_template(self, name) : nvmtl_pack_function(self, name);
     if(named.count) {
         NSArray *meta = packedEntry ? nvmtl_pack_constants(packedEntry->_spvpackFcJson) : nil;
         NSString *air=meta ? @"" : _airs[name];
@@ -4164,6 +4168,15 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     NSString *e = nil;
     NSMutableDictionary *constants=[NSMutableDictionary new];
     for(size_t k=0;k<n;k++){NSMutableArray *bytes=[NSMutableArray new];for(uint32_t j=0;j<sz[k];j++)[bytes addObject:@(pay[k][j])];constants[[@(idx[k]) stringValue]]=bytes;}
+    unsigned char variantHash[32];
+    NSString *variant = n && n == constants.count ? nvmtl_pack_fc_key(packedEntry, constants, variantHash) : nil;
+    NSString *module = nil;
+    if (variant && nvmtl_pack_fc_hit(packedEntry, variant, idx, sz, pay, n)) {
+        packedEntry->_fc = [constants copy];
+        packedEntry->_fcv = cv;
+        memcpy(packedEntry->_airBitcodeSha256, variantHash, sizeof variantHash);
+        return packedEntry;
+    }
     if (([_stages[name] isEqualToString:@"mesh"] || [_stages[name] isEqualToString:@"object"]) && _airs[name]) {
         nvlog("newFunctionWithName:constantValues: \"%s\" is a %s function - %zu constant(s) DEFERRED to the mesh pipeline",
               name.UTF8String, [_stages[name] UTF8String], n);
@@ -4184,7 +4197,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     // one translation for every set of values when the function's constants can be specialization constants
     if (!linkFirst && _airs[name] && nvmtl_fc_spec_wanted(_stages[name])) {
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        NSData *gen = nvmtl_translate_fc_spec_cached(_airs[name], _stages[name], name, idx, sz, pay, n, NULL);
+        NSData *gen = nvmtl_translate_fc_spec_cached(_airs[name], _stages[name], name, idx, sz, pay, n, NULL, &module);
         NSData *sv = gen ? nvmtl_fc_spec_variant(gen, idx, sz, pay, n) : nil;
         const char *fcSpecDump = nvmtl_hot_env_get()->fc_spec_dump;
         if (sv && fcSpecDump) {   // NVMTL_FC_SPEC_DUMP=<dir>: each variant module (and below, each baked one)
@@ -4197,13 +4210,14 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
                       name.UTF8String, n, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6);
             NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = sv; f->_fc = [constants copy]; f->_fname = name;
             f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_fcSpec = YES;
+            if (variant) nvmtl_pack_fc_record(f, variant, module, variantHash);
             return f;
         }
     }
     NSData *spec = nil;
     if (!linkFirst) {
         nvmtl_fc_expect_link(1);
-        spec = nvmtl_translate_with_fc_cached(_airs[name], _stages[name], name, constants, idx, sz, pay, n, &e);
+        spec = nvmtl_translate_with_fc_cached(_airs[name], _stages[name], name, constants, idx, sz, pay, n, &e, &module);
         nvmtl_fc_expect_link(0);
     }
     if (!spec && _airs[name] && (linkFirst || nvmtl_needs_visible_link(_airs[name], e))) {
@@ -4230,7 +4244,9 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         [spec writeToFile:[dir stringByAppendingFormat:@"/%@-bake-%u.spv", name, atomic_fetch_add(&bseq, 1)] atomically:NO];
     }
     nvlog("newFunctionWithName:constantValues: \"%s\" specialized with %zu constant(s)", name.UTF8String, n);
-    NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spec; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; return f;
+    NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spec; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; f->_fcv = cv;
+    if (variant) nvmtl_pack_fc_record(f, variant, module, variantHash);
+    return f;
 }
 - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv
           completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {

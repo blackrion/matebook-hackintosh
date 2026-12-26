@@ -1434,9 +1434,9 @@ static const spvpack_entry_rec_v1 *nvmtl_pack_lookup(NSData *air, NSString *stag
     const spvpack_entry_rec_v1 *e = spvpack_entry(h, key.bytes, sid);
     return e && (e->entry_flags & SPVPACK_F_COMPLETE) ? e : NULL;
 }
-NVMTLFunction *nvmtl_pack_function(NVMTLLibrary *lib, NSString *name) {
+static NVMTLFunction *nvmtl_pack_template(NVMTLLibrary *lib, NSString *name) {
     const spvpack_entry_rec_v1 *e = nvmtl_pack_lookup(lib->_fns[name], lib->_stages[name]);
-    if (!e) { if (nvmtl_pack()) atomic_fetch_add(&gPackMiss, 1); return nil; }
+    if (!e) return nil;
     NVMTLFunction *f = [NVMTLFunction new];
     f->_lib = lib; f->_fname = name; f->_stage = lib->_stages[name];
     f->_spirv = nvmtl_pack_data(e->spv_off, e->spv_len);
@@ -1445,6 +1445,11 @@ NVMTLFunction *nvmtl_pack_function(NVMTLLibrary *lib, NSString *name) {
     f->_spvpackMaxTg = e->max_workgroup_size; f->_spvpackStaticTg = e->static_tg_bytes;
     f->_spvpackGridOnly = e->grid_only; f->_hasSpvpackMeta = YES;
     memcpy(f->_airBitcodeSha256, e->air_sha256, 32); f->_hasAirBitcodeSha256 = YES;
+    return f;
+}
+NVMTLFunction *nvmtl_pack_function(NVMTLLibrary *lib, NSString *name) {
+    NVMTLFunction *f = nvmtl_pack_template(lib, name);
+    if (!f) { if (nvmtl_pack()) atomic_fetch_add(&gPackMiss, 1); return nil; }
     unsigned long n = atomic_fetch_add(&gPackHits, 1) + 1;
     if (!(n & (n - 1))) nvlog("spvpack: hit %lu (lib_hit=%lu miss=%lu lazy_air_forced=%lu)", n,
         atomic_load(&gPackLibs), atomic_load(&gPackMiss), atomic_load(&gLazyForced));
@@ -1784,8 +1789,9 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
 
 NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
                                        const uint32_t *idx, const uint32_t *sizes,
-                                       const uint8_t *const *payloads, size_t n, NSString **err)
+                                       const uint8_t *const *payloads, size_t n, NSString **err, NSString **cacheName)
 {
+    if (cacheName) *cacheName = nil;
     if (!ll || !constants.count || !nvmtl_xlate_ready())
         return nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
     NSDictionary *config = @{ @"stage": stage ?: @"", @"entry": name ?: @"", @"constants": constants };
@@ -1793,6 +1799,7 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
     NVMTLAirDigest *airDigest = nvmtl_air_state(ll);
     if (!json || !airDigest) return nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
     NSString *path = nvmtl_spvcache_name_air(airDigest, json, @"fc1");
+    if (cacheName) *cacheName = path;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     const BOOL fcCacheOn = path && !nvmtl_hot_env_get()->fccache_off;   // NSCache throws on a nil key
     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:path] : nil;
@@ -1868,8 +1875,9 @@ static NSIndexSet *nvmtl_fc_structural_of(NSString *ll, NSString *digestHex)
 }
 // The module of the function for the structural values among (idx, sizes, payloads), translated once per such set.
 NSData *nvmtl_translate_fc_spec_cached(NSString *ll, NSString *stage, NSString *name, const uint32_t *idx,
-                                       const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err)
+                                       const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err, NSString **cacheName)
 {
+    if (cacheName) *cacheName = nil;
     if (err) *err = nil;
     if (!ll || !stage.length || !nvmtl_xlate_ready() || !xlate_fc_spec2 || !xlate_fc_structural) return nil;
     NVMTLAirDigest *airDigest = nvmtl_air_state(ll);
@@ -1894,6 +1902,7 @@ NSData *nvmtl_translate_fc_spec_cached(NSString *ll, NSString *stage, NSString *
     NSDictionary *config = @{ @"stage": stage, @"entry": name ?: @"", @"spec": @5, @"structural": baked, @"defined": defined };
     NSData *json = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
     NSString *path = json ? nvmtl_spvcache_name_air(airDigest, json, @"fcspec5") : nil;
+    if (cacheName) *cacheName = path;
     const BOOL cacheOn = path && !nvmtl_hot_env_get()->fccache_off;
     // a module the translator refused is not tried again in this process (it costs a whole translation each time),
     // nor in the next one while its refusal is on disk
@@ -2004,15 +2013,93 @@ static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *st
     return xlate_refl(ll.UTF8String, stage.UTF8String, j, jn, e, elen);
 }
 
-static _Atomic unsigned long gRfHit, gRfMiss, gRfStored;
-static NSData *nvmtl_reflect_air_cached(NVMTLFunction *function, NSString *ll, NSString *stage, char *e, size_t elen)
+static NSString *nvmtl_reflection_key(NVMTLFunction *function, NSString *ll, NSString *stage)
 {
     NVMTLAirDigest *airDigest = nvmtl_air_state(ll);
     NSDictionary *fc = (function && [function->_fc isKindOfClass:[NSDictionary class]]) ? function->_fc : @{};
     NSDictionary *config = @{ @"stage": stage ?: @"", @"fc": fc, @"fcx": @(xlate_refl_fc != NULL) };
     NSData *json = [NSJSONSerialization isValidJSONObject:config]
                  ? [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL] : nil;
-    NSString *path = (airDigest && json) ? nvmtl_spvcache_name_air(airDigest, json, @"refl1") : nil;
+    return (airDigest && json) ? nvmtl_spvcache_name_air(airDigest, json, @"refl1") : nil;
+}
+
+// A small index maps a packed bitcode digest + exact typed payloads to the
+// existing fc1/fcspec5 and *specialized* refl1 records. No duplicated modules.
+// Cold misses retain the original AIR path, including its visible-link probe.
+static NSString *nvmtl_pack_fc_key(NVMTLFunction *f, NSDictionary *fc, unsigned char *digest) {
+    if (!f || !f->_hasSpvpackMeta || !f->_hasAirBitcodeSha256 || !fc.count) return nil;
+    const nvmtl_hot_env *env = nvmtl_hot_env_get();
+    if (env->fccache_off || env->reflcache_off || env->spvcache_off || env->no_pack_fc || env->fc_spec_dump ||
+        env->fc_dump_all || nvmtl_air_dump_on()) return nil;
+    const char *freeze = getenv("NVMTL_FC_SPEC_FREEZE");
+    NSDictionary *config = @{@"stage":f->_stage, @"entry":f->_fname, @"constants":fc,
+        @"spec":@(nvmtl_fc_spec_wanted(f->_stage)), @"freeze":@(!(freeze && *freeze == '0')),
+        @"fcx":@(xlate_refl_fc != NULL)};
+    NSData *tail = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
+    if (!tail.length || tail.length > UINT32_MAX) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, f->_airBitcodeSha256, 32);
+    CC_SHA256_Update(&ctx, tail.bytes, (CC_LONG)tail.length);
+    CC_SHA256_Final(digest, &ctx);
+    return nvmtl_spvcache_name_digest(digest, @"packfc1");
+}
+static void nvmtl_pack_fc_record(NVMTLFunction *f, NSString *key, NSString *module, const unsigned char *digest) {
+    memcpy(f->_airBitcodeSha256, digest, 32);
+    f->_hasAirBitcodeSha256 = YES;
+    if (!module || !f->_air) return;
+    NSString *refl = nvmtl_reflection_key(f, f->_air, f->_stage);
+    if (!refl) return;
+    NSDictionary *record = @{@"key":key, @"module":module, @"refl":refl, @"spec":@(f->_fcSpec)};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:record options:NSJSONWritingSortedKeys error:NULL];
+    if (data && ![data isEqual:[nvmtl_memo() objectForKey:key]]) {
+        [nvmtl_memo() setObject:data forKey:key cost:data.length];
+        nvmtl_cache_store(key, data);
+    }
+}
+static BOOL nvmtl_pack_fc_name(NSString *name, NSString *stage) {
+    if (![name isKindOfClass:NSString.class] || !nvmtl_spvcache_is_entry_name(name.UTF8String)) return NO;
+    NSString *suffix = [NSString stringWithFormat:@".%@.%s.c3.spv", stage, gXlateTag];
+    return name.length == 64 + suffix.length && [name hasSuffix:suffix];
+}
+static NSData *nvmtl_pack_fc_read(NSString *name) {
+    return [nvmtl_memo() objectForKey:name] ?: nvmtl_seed_read(name, YES) ?: nvmtl_local_read(nvmtl_spv_local_path(name));
+}
+static BOOL nvmtl_pack_fc_hit(NVMTLFunction *f, NSString *key, const uint32_t *idx, const uint32_t *sizes,
+                              const uint8_t *const *payloads, size_t n) {
+    NSData *data = nvmtl_pack_fc_read(key);
+    if (!data.length || data.length > 1024) return NO;
+    NSDictionary *record = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![record isKindOfClass:NSDictionary.class] || ![key isEqual:record[@"key"]] ||
+        ![record[@"spec"] isKindOfClass:NSNumber.class]) return NO;
+    BOOL spec = [record[@"spec"] boolValue];
+    NSString *module = record[@"module"], *refl = record[@"refl"];
+    if ((spec && !nvmtl_fc_spec_wanted(f->_stage)) || !nvmtl_pack_fc_name(module, spec ? @"fcspec5" : @"fc1") ||
+        !nvmtl_pack_fc_name(refl, @"refl1")) return NO;
+    NSData *code = nvmtl_pack_fc_read(module);
+    if (!nvmtl_is_spirv(code)) return NO;
+    NSData *meta = nvmtl_pack_fc_read(refl);
+    id reflection = meta.length ? [NSJSONSerialization JSONObjectWithData:meta options:0 error:NULL] : nil;
+    if (![reflection isKindOfClass:NSDictionary.class] || ![reflection count]) return NO;
+    NSData *spv = spec ? nvmtl_fc_spec_variant(code, idx, sizes, payloads, n) : code;
+    if (!spv) return NO;
+    [nvmtl_memo() setObject:code forKey:module cost:code.length];
+    [nvmtl_memo() setObject:meta forKey:refl cost:meta.length];
+    [nvmtl_memo() setObject:data forKey:key cost:data.length];
+    f->_spirv = spv;
+    f->_refl = reflection;
+    f->_spvpackReflJson = meta;
+    f->_fcSpec = spec;
+    static _Atomic unsigned hits;
+    const unsigned k = atomic_fetch_add(&hits, 1) + 1;
+    if (!(k & (k - 1))) nvlog("spvpack: specialized hit %u lazy_air_forced=%lu", k, atomic_load(&gLazyForced));
+    return YES;
+}
+
+static _Atomic unsigned long gRfHit, gRfMiss, gRfStored;
+static NSData *nvmtl_reflect_air_cached(NVMTLFunction *function, NSString *ll, NSString *stage, char *e, size_t elen)
+{
+    NSString *path = nvmtl_reflection_key(function, ll, stage);
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     const nvmtl_hot_env *henv = nvmtl_hot_env_get();
     const BOOL useCache = path && !henv->reflcache_off && !henv->spvcache_off;

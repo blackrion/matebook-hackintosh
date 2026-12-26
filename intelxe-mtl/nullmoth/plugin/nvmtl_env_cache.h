@@ -19,7 +19,7 @@
 typedef struct {
     bool is_windowserver;
     bool yuv422_off;           /* NVMTL_YUV422=0* */
-    bool uma_host_v3;          /* NVMTL_UMA_HOST_V3=1 */
+    bool uma_host_v3;          /* NVMTL_UMA_HOST_V3=0 disables creator-marked non-display views */
     bool no_twinmemo;          /* NVMTL_NO_TWINMEMO set */
     bool no_twinurl;           /* NVMTL_NO_TWINURL set */
     bool no_nocopy;            /* NVMTL_NO_NOCOPY set */
@@ -33,6 +33,7 @@ typedef struct {
     bool idxcache_off;         /* NVMTL_IDXCACHE_OFF set */
     bool no_libmemo;           /* NVMTL_NO_LIBMEMO set */
     bool fccache_off;          /* NVMTL_FCCACHE_OFF set */
+    bool no_pack_fc;           /* NVMTL_NO_PACK_FC=1 */
     bool reflcache_off;        /* NVMTL_REFLCACHE_OFF set */
     bool linkcache_off;        /* NVMTL_LINKCACHE_OFF set */
     bool sampcache_off;        /* NVMTL_SAMPCACHE_OFF set */
@@ -68,7 +69,7 @@ static inline const nvmtl_hot_env *nvmtl_hot_env_get(void)
         cached.yuv422_off = (e && e[0] == '0');
 
         e = getenv("NVMTL_UMA_HOST_V3");
-        cached.uma_host_v3 = (e && !strcmp(e, "1"));
+        cached.uma_host_v3 = !e || !strcmp(e, "1");
 
         cached.no_twinmemo = getenv("NVMTL_NO_TWINMEMO") != NULL;
         cached.no_twinurl = getenv("NVMTL_NO_TWINURL") != NULL;
@@ -83,6 +84,8 @@ static inline const nvmtl_hot_env *nvmtl_hot_env_get(void)
         cached.idxcache_off = getenv("NVMTL_IDXCACHE_OFF") != NULL;
         cached.no_libmemo = getenv("NVMTL_NO_LIBMEMO") != NULL;
         cached.fccache_off = getenv("NVMTL_FCCACHE_OFF") != NULL;
+        e = getenv("NVMTL_NO_PACK_FC");
+        cached.no_pack_fc = e && !strcmp(e, "1");
         cached.reflcache_off = getenv("NVMTL_REFLCACHE_OFF") != NULL;
         cached.linkcache_off = getenv("NVMTL_LINKCACHE_OFF") != NULL;
         cached.sampcache_off = getenv("NVMTL_SAMPCACHE_OFF") != NULL;

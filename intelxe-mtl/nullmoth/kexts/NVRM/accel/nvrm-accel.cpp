@@ -1697,15 +1697,19 @@ OSDefineMetaClassAndStructors(NVAccel, IOGraphicsAccelerator2)
 NVAccel *NVAccel::gAccel = nullptr;
 
 #ifdef NMX_ACCEL
-static SInt64 gUmaResourceOK, gUmaResourceFailed;
+static SInt64 gUmaResourceOK, gUmaResourceFailed, gUmaResourceGated, gUmaResourceOffline;
 #endif
 IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAccelResource2 *res)
 {
 #ifdef NMX_ACCEL
     struct ResourceAttempt {
-        bool uma, success;
-        ~ResourceAttempt() { if (uma) OSAddAtomic64(1, success ? &gUmaResourceOK : &gUmaResourceFailed); }
-    } attempt{gNmxUMA, false};
+        SInt64 *counter;
+        ~ResourceAttempt() { if (counter) OSAddAtomic64(1, counter); }
+    } attempt{gNmxUMA ? &gUmaResourceFailed : nullptr};
+    if (gNmxUMA && !gNvScanout) {
+        attempt.counter = &gUmaResourceGated;
+        return nullptr;
+    }
 #endif
     if (!gNvScanout) {
         ALOG("NVDisplayPipe::initFramebufferResource(index %u): scanout gate CLOSED -- returning NULL, "
@@ -1723,12 +1727,18 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         return nullptr;
     }
 
+#ifdef NMX_ACCEL
+    if (gNmxUMA && head && nmxIdleResource(gNmxUMA, head, fb->getProperty("IntelXeFBConnected") == kOSBooleanFalse)) {
+        attempt.counter = &gUmaResourceOffline;
+        return nullptr;
+    }
+#endif
     struct NVRMVramRequest r;
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
     IOReturn ret = a->askFramebufferForScanout(&r, fb);
 #ifdef NMX_ACCEL
-    if (attempt.uma && head == 0 && (ret != kIOReturnSuccess || !r.kva || !r.phys || !r.width || !r.height ||
+    if (gNmxUMA && head == 0 && (ret != kIOReturnSuccess || !r.kva || !r.phys || !r.width || !r.height ||
         r.pitch < 4ull * r.width || (unsigned long long)r.pitch * r.height > r.actualSize)) {
         ALOG("UMA scanout rejected ret 0x%x %ux%u pitch %u phys 0x%llx kva %d actualSize %llu, keeping live plane",
              (unsigned)ret, r.width, r.height, r.pitch, (unsigned long long)r.phys, !!r.kva, (unsigned long long)r.actualSize);
@@ -1758,7 +1768,7 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         return nullptr;
     }
 #ifdef NMX_ACCEL
-    attempt.success = true;
+    if (gNmxUMA) attempt.counter = &gUmaResourceOK;
 #endif
     m->fScanout = true;
     m->fPhys    = r.phys;
@@ -6626,6 +6636,8 @@ NVACCEL_CNT(nmxaccel_mark_timeouts,  gCntSurfTimeouts,   "presents whose surface
 SYSCTL_INT(_debug, OID_AUTO, nmxaccel_mark_wait_max_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest wait for a surface's GPU work, us (write 0 to reset)");
 NVACCEL_CNT(nmxaccel_uma_resource_ok, gUmaResourceOK, "UMA framebuffer resources created");
 NVACCEL_CNT(nmxaccel_uma_resource_failed, gUmaResourceFailed, "UMA framebuffer resource failures");
+NVACCEL_CNT(nmxaccel_uma_resource_gated, gUmaResourceGated, "UMA probes before scanout registration");
+NVACCEL_CNT(nmxaccel_uma_resource_offline, gUmaResourceOffline, "UMA disconnected secondary pipe probes");
 NVACCEL_CNT(nmxaccel_flips,          gCntNmxFlips,       "frames flipped to (PLANE_SURFLIVE showed their scan-out buffer)");
 NVACCEL_CNT(nmxaccel_flip_unbound,   gCntNmxFlipUnbound, "frames copied because their surface has no scan-out buffer (or another size)");
 NVACCEL_CNT(nmxaccel_flip_refused,   gCntNmxFlipRefused, "frames copied because the framebuffer refused the flip");
@@ -6791,6 +6803,8 @@ static void nmxInstallSysctl()
     sysctl_register_oid(&sysctl__debug_nmxaccel_mark_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nmxaccel_uma_resource_ok);
     sysctl_register_oid(&sysctl__debug_nmxaccel_uma_resource_failed);
+    sysctl_register_oid(&sysctl__debug_nmxaccel_uma_resource_gated);
+    sysctl_register_oid(&sysctl__debug_nmxaccel_uma_resource_offline);
     sysctl_register_oid(&sysctl__debug_nmxaccel_flips);          sysctl_register_oid(&sysctl__debug_nmxaccel_flip_unbound);
     sysctl_register_oid(&sysctl__debug_nmxaccel_flip_refused);   sysctl_register_oid(&sysctl__debug_nmxaccel_flip_late);
     sysctl_register_oid(&sysctl__debug_nmxaccel_flip_abort);     sysctl_register_oid(&sysctl__debug_nmxaccel_flip_l2fail);

@@ -40,6 +40,13 @@ struct NmxAccelIn {
     unsigned publishedMask;  // bit i = head i published (gNvHeadsPublished)
 };
 
+// An idle secondary pipe gets its first resource on a connection change.
+// A missing property is not evidence of disconnection. Never skip head zero.
+static inline bool nmxIdleResource(bool uma, unsigned head, bool disconnected)
+{
+    return uma && head != 0 && disconnected;
+}
+
 static inline int nmxHeadVerdict(unsigned idx, const NmxHeadIn &h, const NmxAccelIn &a)
 {
     if (h.terminated && !h.published) return kNmxHeadTerminated;

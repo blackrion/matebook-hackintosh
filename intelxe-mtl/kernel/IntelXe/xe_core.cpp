@@ -1394,7 +1394,9 @@ enum Stage { Drain, Alloc, Prepare, Dma, Map, Submit, Bcs, Unmap, Issue, Ack, Cl
 struct Copy { Histogram stage[Stages]; };
 static Copy copies[4];
 static uint64_t familyBusy, otherBusy;
-static Copy &copy(bool tile, XeBo *bo) { return copies[group(tile, bo->scanout || bo->pins)]; }
+// All shared registry BOs carry a lifetime pin. Only an independent display pin
+// belongs to the scanout bucket.
+static Copy &copy(bool tile, XeBo *bo) { return copies[group(tile, bo->scanout || (bo->pins && !bo->surfShared))]; }
 struct Wait { Histogram result[4], sleep, reacquire, timeout, interrupted; };
 static Wait waits[3];
 static Histogram jobEndToWake, syncCall;
@@ -11304,6 +11306,8 @@ struct SVStats { uint32_t adopts, refused, budget, imports, importMiss, dirty, d
 	uint32_t demotedMarks;      // rb7f: SURFACE_DIRTY marks answered "demoted" (the writer copies out itself)
 	uint32_t sameHandle; };     // rb7m: imports answered with the client's existing handle (SAME_HANDLE)
 static SVStats gSVSt;
+bool gUmaLinearReadback;
+static uint64_t gUmaLinearReads, gUmaLinearBytes, gUmaLinearUs;
 // ─── rb7q: boot-time surfvram diagnostics and the WindowServer full-screen rule ────────────────────────────────────────
 // debug.intelxe.surfvram=2 from boot corrupted the screen from the lock screen on (2026-11-03), never when it was set after
 // login. Leading hypothesis (docs/reports/b580-surfvram-boot-20261103.md, to be confirmed by surfvram_list): the difference
@@ -11690,6 +11694,24 @@ static int umaSurfaceCopy(uint32_t *reservation, XeBo *bo, IOMemoryDescriptor *m
 	} else if (len > bo->size) return EINVAL;
 	if (len % 4096 || len > md->getLength()) return EINVAL;
 	auto &lat = XeSegments::copy(l.modifier != 0, bo);
+	// svCopyBo has reserved the SID and drained real hardware completions,
+	// including pending imports. A WB BO can only be bound with a coherent PAT.
+	// Keep the reservation through writeBytes and the reset-generation check.
+	if (XeBcs::linearReadback(gUmaLinearReadback, toSys, reservation && *reservation,
+		bo->kind == XeBo::UMA_SHARED && bo->surfShared && !bo->scanout && !bo->user &&
+		bo->caching == DRM_XE_GEM_CPU_CACHING_WB, l, len, bo->size, md->getLength())) {
+		const auto reset = gResetOkGen;
+		const auto start = nowNs();
+		if (!gUmaCopyOk || gSuspended || gResetting || gWedged || start >= (uint64_t)deadline) return EBUSY;
+		if (const void *src = bo->sys->getBytesNoCopy()) {
+			if (md->writeBytes(0, src, len) != len) return EIO;
+			if (gResetOkGen != reset || gSuspended || gResetting || gWedged) return ECANCELED;
+			__atomic_fetch_add(&gUmaLinearReads, 1ull, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&gUmaLinearBytes, len, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&gUmaLinearUs, (nowNs() - start) / 1000, __ATOMIC_RELAXED);
+			return 0;
+		}
+	}
 	const auto allocAt = nowNs();
 	auto *pages = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
 	lat.stage[XeSegments::Alloc].elapsed(allocAt, nowNs());
@@ -12672,12 +12694,15 @@ int xeSurfVramStats(char *out, size_t len) {
 		"tile4: layout cap %d (VRAM2 reader pid %d); VRAM2 imports %u, layout refusals (EBUSY) %u; live Tile4 backings %u, %llu MB; "
 		"page-offs Tile4 %u / linear %u, page-ons Tile4 %u / linear %u\n"
 		"demotion: %u marks answered \"demoted\" (CPU-read surfaces the writer now copies out; NMXAccel debug.nmxaccel_sv_demoted); "
-		"CPU locks that waited for GPU writers %u (%llu us, max %llu us, timeouts %u); imports given an existing handle %u\n",
+		"CPU locks that waited for GPU writers %u (%llu us, max %llu us, timeouts %u); imports given an existing handle %u\n"
+		"UMA: HOST views active on %u surfaces; linear WB enabled %d, page-offs %llu (%llu bytes, %llu us)\n",
 		gSurfVram, gSurfVramMb, n, __atomic_load_n(&gSVBytes, __ATOMIC_RELAXED) >> 20, s.adopts, s.refused, s.budget, s.imports, s.importMiss, s.dirty, s.dirtyFail,
 		s.pageoffs, s.pageons, s.pinPageoffs, s.copyFail, s.copyTimeouts, s.copyUs,
 		gSurfVram >= 2 && readerPid ? 1 : 0, readerPid, s.v2Imports, s.layoutBusy, nT4, bytesT4 >> 20,
 		s.pageoffsT4, s.pageoffs - s.pageoffsT4, s.pageonsT4, s.pageons - s.pageonsT4, s.demotedMarks,
-		gSvCpuWaits, gSvCpuWaitUs, gSvCpuWaitMaxUs, gSvCpuWaitTimeouts, s.sameHandle);
+		gSvCpuWaits, gSvCpuWaitUs, gSvCpuWaitMaxUs, gSvCpuWaitTimeouts, s.sameHandle,
+		__atomic_load_n(&gUmaHosts, __ATOMIC_ACQUIRE), gUmaLinearReadback, __atomic_load_n(&gUmaLinearReads, __ATOMIC_RELAXED),
+		__atomic_load_n(&gUmaLinearBytes, __ATOMIC_RELAXED), __atomic_load_n(&gUmaLinearUs, __ATOMIC_RELAXED));
 	if (k < 0 || (size_t)k >= len) return k;
 	// rb7q: the boot-time line (debug.intelxe.surfvram_list has the backings one by one)
 	const auto &q = gSVQ;

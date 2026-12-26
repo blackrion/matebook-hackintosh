@@ -416,7 +416,7 @@ static NSData *nvmtl_cache_read(NSString *name) {
 static int nvmtl_spvcache_stage_ok(const char *s, size_t n) {
     static const char *const kStages[] = {
         "vertex", "fragment", "kernel", "mesh", "object",
-        "fc1", "fcspec5", "refl1", "lk1", "variant1", "samp1"
+        "fc1", "fcspec5", "refl1", "lk1", "variant1", "samp1", "packfc1"
     };
     for (size_t i = 0; i < sizeof kStages / sizeof kStages[0]; i++)
         if (strlen(kStages[i]) == n && !memcmp(s, kStages[i], n)) return 1;

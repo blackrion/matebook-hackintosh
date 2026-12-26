@@ -3,6 +3,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+// A notification is only a trigger. The opt-in must be a private regular
+// file belonging to root, and is never opened for either reading or writing.
+static inline int pt_marker_allowed(const struct stat *st) {
+    return st && S_ISREG(st->st_mode) && st->st_uid == 0 && st->st_nlink == 1 &&
+           !(st->st_mode & (S_IWGRP | S_IWOTH));
+}
 
 /* One observation per completed CB. Only the first five fields partition wall
  * time. All other durations are nested observations or independent clocks. */

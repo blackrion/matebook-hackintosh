@@ -1455,8 +1455,9 @@ static NVMTLTexture *nvmtl_surface_alias(NVMTLTexture *root, MTLTextureDescripto
     nvmtl_color_sample(surf, d.pixelFormat, w, h, candidate, -2, -2);
     const uint32_t seed = share ? IOSurfaceGetSeed(surf) : 0;
     BOOL shared = NO;
-    // Both the process and the surface creator must opt into the non-display
-    // protocol. Unknown usage includes CAMetalLayer drawables.
+    // Only the creator's explicit non-display marker permits HOST. Unknown
+    // usage includes CAMetalLayer drawables. Kernel admission also checks
+    // presentation history, page identity and the authoritative backing.
     const BOOL hostMode = share && !backing && !candidate && !t->_fbo && d.usage != MTLTextureUsageUnknown &&
         !henv->is_windowserver && henv->uma_host_v3;
     if (hostMode && d.textureType == MTLTextureType2D && d.depth == 1 &&

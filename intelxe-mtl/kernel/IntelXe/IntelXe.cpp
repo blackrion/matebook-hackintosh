@@ -369,7 +369,7 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, dispcheck, CTLTYPE_STRING | CTLFLAG_RD, nu
 	"display buffers read back by CPU, copy engine (raw, decompressed) and CPU after an L2 flush (root)");
 extern int gSurfVram, gSurfVramMb, gSurfVramWsFull;
 extern int gUmaHostAuthority;
-SYSCTL_INT(_debug_intelxe, OID_AUTO, uma_host_authority, CTLFLAG_RW, &gUmaHostAuthority, 0, "MTL controlled IOSurface HOST admission (default off)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, uma_host_authority, CTLFLAG_RW, &gUmaHostAuthority, 0, "Allow controlled non-display HOST views (7d55, new views only)");
 int xeSurfVramStats(char *out, size_t len);
 int xeSurfVramList(char *out, size_t len);
 static int surfVramHandler SYSCTL_HANDLER_ARGS {
@@ -1276,6 +1276,8 @@ bool IntelXe::start(IOService *provider) {
 	gBindAsync = gMtlDispatchDefaults ? kXeBindBarriers : 0;
 	gIrqWake = gMtlDispatchDefaults ? 1 : 0;
 	gMtlDispatchFaults = 0;
+	gUmaHostAuthority = gMtlDispatch && !intelxeBootArg("IntelXe", "-intelxe_nohostv3", dummy, sizeof(dummy));
+	gUmaLinearReadback = gMtlDispatch && !intelxeBootArg("IntelXe", "-intelxe_nolinearwb", dummy, sizeof(dummy));
 	{
 		// The same line as a registry property ("IntelXePlatform"): the log of a boot does not keep a message this early
 		// (the kext starts from the boot kernel collection before logd runs, and the kernel message buffer wraps), so the

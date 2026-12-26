@@ -9730,7 +9730,7 @@ int nvmtl_vk_surface_cpu_wait(uint32_t sid, int writer, unsigned timeout_ms)
 #include "nvmtl_host_v3.inc"
 static uint64_t nvmtl_isync_import(nvk_cmdbuf *c)
 {
-    uint64_t wait = 0;
+    uint64_t wait = 0, added = 0;
     const uint32_t *sids = nvmtl_isync_sids(&c->isync);
     const uint8_t *writes = nvmtl_isync_writes(&c->isync);
     for (unsigned i = 0; i < c->isync.n; i++) {
@@ -9739,17 +9739,21 @@ static uint64_t nvmtl_isync_import(nvk_cmdbuf *c)
         if (r != VK_SUCCESS) {
             if (atomic_fetch_add(&g_isync_fail, 1) < 8 || c->shared_sync)
                 nvlog("implicit sync: surface %u import failed %d shared %d", sids[i], r, c->shared_sync);
-            if (c->shared_sync) { c->sync_failed = 1; return 0; }
+            if (c->shared_sync) { c->sync_failed = 1; wait = 0; break; }
             continue;
         }
-        if (n) { atomic_fetch_add(&g_isync_waits_added, n); if (w > wait) wait = w; }
+        // Every SID needs a ticket even when the kernel returns only the
+        // ready sentinel. Aggregate telemetry, never the tickets themselves.
+        if (n) { added += n; if (w > wait) wait = w; }
     }
-    if (wait) atomic_fetch_add(&g_isync_waited, 1);
+    if (added) atomic_fetch_add_explicit(&g_isync_waits_added, added, memory_order_relaxed);
+    if (wait) atomic_fetch_add_explicit(&g_isync_waited, 1, memory_order_relaxed);
     return wait;
 }
 /* After the submit: c's fence becomes the newest writer (or a reader) of its surfaces. */
 static void nvmtl_isync_attach(nvk_cmdbuf *c, VkFence fence)
 {
+    unsigned attached = 0;
     const uint32_t *sids = nvmtl_isync_sids(&c->isync);
     const uint8_t *writes = nvmtl_isync_writes(&c->isync);
     for (unsigned i = 0; i < c->isync.n; i++) {
@@ -9760,7 +9764,7 @@ static void nvmtl_isync_attach(nvk_cmdbuf *c, VkFence fence)
             if (!tries) atomic_fetch_add(&g_isync_notready, 1);
             usleep(50);
         }
-        if (r == VK_SUCCESS) atomic_fetch_add(&g_isync_attached, 1);
+        if (r == VK_SUCCESS) ++attached;
         else {
             if (atomic_fetch_add(&g_isync_fail, 1) < 8 || c->shared_sync)
                 nvlog("implicit sync: surface %u attach failed %d shared %d", sids[i], r, c->shared_sync);
@@ -9772,12 +9776,14 @@ static void nvmtl_isync_attach(nvk_cmdbuf *c, VkFence fence)
                     if (done == VK_ERROR_DEVICE_LOST) g_state = -1;
                     c->sync_failed = 1;
                 }
-                return;
+                break;
             }
         }
     }
-    const unsigned long long n = atomic_load(&g_isync_attached);
-    if (n && (n == 1 || n % 20000 == 0))
+    if (!attached) return;
+    const unsigned long long before = atomic_fetch_add_explicit(&g_isync_attached, attached, memory_order_relaxed);
+    const unsigned long long n = before + attached;
+    if (!before || before / 20000 != n / 20000)
         nvlog("implicit sync: %llu fences attached (peak %u/cmd, dropped %llu), %llu submissions waited on the GPU for %llu imported fences, %llu not ready at once, %llu failures",
               n, atomic_load_explicit(&g_isync_peak, memory_order_relaxed), atomic_load(&g_isync_dropped),
               atomic_load(&g_isync_waited), atomic_load(&g_isync_waits_added), atomic_load(&g_isync_notready), atomic_load(&g_isync_fail));

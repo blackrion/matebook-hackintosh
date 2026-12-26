@@ -8,6 +8,7 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
 #include "nvmtl_plock.h"
 #include <sys/mman.h>
 #include "nvmtl_prodtime.h"
+#include <notify.h>
 #include <xlocale.h>
 
 // Owned by the parts, published before _commitMarking clears. The worker alone
@@ -15,8 +16,43 @@ void nvmtl_texture_demote(NVMTLTexture *t);   // NVMTLObjects.m (rb7f)
 @interface NVMTLProducerClock : NSObject { @public pt_sample sample; } @end
 @implementation NVMTLProducerClock @end
 static _Atomic int pt_enabled = -1;
-static _Atomic uint64_t pt_next;
 static inline uint64_t pt_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+#if NVMTL_RELEASE
+static void pt_complete(pt_sample *, uint64_t);
+static void pt_release_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("NVMTL_PRODTIME");
+        const int on = env && !strcmp(env, "1");
+        atomic_store_explicit(&pt_enabled, on, memory_order_relaxed);
+        if (on || !nvmtl_hot_env_get()->is_windowserver || !nvmtl_vk_is_integrated() || nvmtl_vk_vendor() != 0x8086) return;
+        char key[96];
+        snprintf(key, sizeof key, "com.intelxe.nvmtl.prodtime.%d", getpid());
+        dispatch_queue_t q = dispatch_queue_create("com.intelxe.nvmtl.prodtime", DISPATCH_QUEUE_SERIAL);
+        int token;
+        uint32_t rc = notify_register_dispatch(key, &token, q, ^(int t) {
+            (void)t;
+            struct stat st;
+            if (atomic_load(&pt_enabled) || lstat("/private/tmp/nvmtl-prodtime", &st) || !pt_marker_allowed(&st)) return;
+            atomic_store(&pt_enabled, 1);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), q, ^{
+                atomic_store(&pt_enabled, 0);
+                pt_complete(NULL, 0);
+            });
+        });
+        if (rc) os_log_error(OS_LOG_DEFAULT, "NVMTL PRODTIME registration failed status=%u", rc);
+    });
+}
+static inline uint64_t pt_begin(void) {
+    int on = atomic_load_explicit(&pt_enabled, memory_order_relaxed);
+    if (__builtin_expect(on < 0, 0)) {
+        pt_release_init();
+        on = atomic_load_explicit(&pt_enabled, memory_order_relaxed);
+    }
+    return on ? pt_now() : 0;
+}
+#else
+static _Atomic uint64_t pt_next;
 static int pt_refresh(uint64_t poll_now) {
     const char *env = getenv("NVMTL_PRODTIME");
     int on = (env && !strcmp(env,"1")) || nvmtl_diag_flag("prodtime");
@@ -31,6 +67,7 @@ static inline uint64_t pt_begin(void) {
         on = pt_refresh(poll_now);
     return on > 0 ? pt_now() : 0;
 }
+#endif
 static __thread pt_sample *pt_landing;
 static __thread uint64_t *pt_seal_prep;
 static inline uint64_t pt_lock_start(void) { return pt_landing ? pt_now() : 0; }
@@ -43,11 +80,19 @@ static void pt_report(pt_batch *b) {
     size_t used = 0;
     for (unsigned i=0; i<PT_KINDS && used<sizeof copyInfo; ++i)
         used += snprintf(copyInfo+used,sizeof copyInfo-used," %s=%llu %s_bytes=%llu",pt_kinds[i],b->copies[i].count,pt_kinds[i],b->copies[i].bytes);
-    nvlog_keep("PRODTIME cb_count=%u surface_cb_count=%u multi_part_cbs=%u total_parts=%u max_parts_per_cb=%u capture_wait_cbs=%u ahead_parts=%u worker_parts=%u commit_to_done_ns=%llu commit_to_submit_ns=%llu copy_prep_ns=%llu submit_to_fence_ns=%llu fence_to_mark_ns=%llu mark_to_finish_ns=%llu ws_lock_wait_ns=%llu gpu_hw_ns=%llu fence_wakeup_lag_ns=%llu capture_cb_ns=%llu unaccounted_pct=%.3f metal_trace_parts=%u gpu_samples=%u lag_samples=%u mean_us=%.3f%s",
+    char line[2048];
+    snprintf(line, sizeof line, "PRODTIME cb_count=%u surface_cb_count=%u multi_part_cbs=%u total_parts=%u max_parts_per_cb=%u capture_wait_cbs=%u ahead_parts=%u worker_parts=%u commit_to_done_ns=%llu commit_to_submit_ns=%llu copy_prep_ns=%llu submit_to_fence_ns=%llu fence_to_mark_ns=%llu mark_to_finish_ns=%llu ws_lock_wait_ns=%llu gpu_hw_ns=%llu fence_wakeup_lag_ns=%llu capture_cb_ns=%llu unaccounted_pct=%.3f metal_trace_parts=%u gpu_samples=%u lag_samples=%u mean_us=%.3f%s",
         b->count,b->surface,b->multi,b->parts,b->max_parts,b->capture,b->ahead,b->worker,
         b->sum[PT_TOTAL],b->sum[PT_QUEUE],b->sum[PT_PREP],b->sum[PT_FENCE],b->sum[PT_MARK],b->sum[PT_FINISH],
         b->sum[PT_LOCK],b->sum[PT_GPU],b->sum[PT_LAG],b->sum[PT_CAPTURE],pt_unknown(b),b->trace_parts,
         b->n[PT_GPU],b->n[PT_LAG],b->sum[PT_TOTAL]/1000.0/b->count,copyInfo);
+#if NVMTL_RELEASE
+    if (!nvmtl_process_env_on()) {
+        os_log(OS_LOG_DEFAULT, "NVMTL %{public}s", line);
+        return;
+    }
+#endif
+    nvlog_keep("%s", line);
     const char *path = getenv("NVMTL_PRODTIME_JSON");
     if (!path || !*path) return;
     char tmp[1024];
@@ -1409,6 +1454,7 @@ static int nvmtl_skip_empty_on(void) {
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
     if (!error) nvmtl_res2_cb_done(self);
     [self nvmtlReleaseCapacity];
+#if !NVMTL_RELEASE
     // Reuse the existing completion timestamp. No extra clock read when off.
     static __thread uint64_t checkAfter;
     if (ptEnd >= checkAfter) {
@@ -1416,6 +1462,7 @@ static int nvmtl_skip_empty_on(void) {
         if (ptEnd >= next && atomic_compare_exchange_strong(&pt_next,&next,ptEnd+250000000)) pt_refresh(ptEnd);
         checkAfter = atomic_load_explicit(&pt_next,memory_order_relaxed);
     }
+#endif
 }
 // glcpu3: the completed handlers as the command buffer's entry vector, run in order on the same queues as
 // nvmtlDispatchHandlers; the vector and the arena chunks the entries point into are let go after the last one ran
@@ -1915,7 +1962,10 @@ static void nvmtl_v2_ahead(void) { nvmtl_combine(&gV2Ahead, nvmtl_v2_ahead_pass,
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             if (st_ring) st_settle(part->commands.subseq, published ? 0 : -1);
             if (sc_on_worker && nvmtl_sc_on()) atomic_fetch_add(&sc_w_pub_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - scf1);
-            for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+            // The writeback set is a subset of the sealed part's input candidates.
+            // A fully coherent part needs no second resource or heap walk.
+            if (!part->copyInputsPrepared || part->copyInputs.count || !nvmtl_vk_is_integrated())
+                for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
         if (!published) {
             // nm29 (nullmoth f9fe87b) -3: the command buffer was made after the GPU was lost. Metal reports a removed GPU
