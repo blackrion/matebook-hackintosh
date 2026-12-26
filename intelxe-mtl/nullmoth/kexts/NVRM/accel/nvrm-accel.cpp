@@ -108,6 +108,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #include "nmx_dynamic_depth.hpp"
 #include "intelxe_surfvram_kabi.h"
 #include "../xe_bcs_gen125.h"
+#include "nmx_la08.hpp"
 #include "nmx_telemetry.h"
 #include "intelxe_bootargs.h"   // -intelxe_noaccel and its name before the rename, for one release
 #endif
@@ -3780,7 +3781,8 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
             const auto &l = reinterpret_cast<XeBcs::Create<NMXSurfVramReq> *>(p)->layout;
             const auto w = surface->getWidth(), h = surface->getHeight(), pitch = surface->getBytesPerRow();
             const auto cpp = surface->getBytesPerElement();
-            ok = w && h && (cpp == 4 || cpp == 8) && pitch && w <= pitch / cpp && h <= sbytes / pitch;
+            const bool la08 = cpp == 2 && nmxLinearLA08(l, surface->getPixelFormat(), w, h, pitch, sbytes);
+            ok = w && h && (cpp == 4 || cpp == 8 || la08) && pitch && w <= pitch / cpp && h <= sbytes / pitch;
             if (l.cpp) ok = ok && l.width == w && l.height == h && l.cpp == cpp && l.linPitch == pitch &&
                 XeBcs::valid(l, XeBcs::pages(p->size), sbytes, pitch * h);
             else ok = ok && !l.modifier && XeBcs::pages(p->size) >= sbytes;
