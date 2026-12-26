@@ -752,6 +752,13 @@ static inline bool xeBoostExpire(XeSlpcBoost &s, uint64_t now) {
 // MTL swap hints are independent of miss-trigger backoff. In automatic mode
 // use the first step for a sustained burst and the wake floor after recent
 // producer pressure. An explicit steady floor overrides the estimate.
+static inline uint32_t xeMtlSwapDefaultFloor(uint32_t rpe, uint32_t userFloor) {
+	// Active desktop swaps on MTL (15-60 Hz typing/scrolling) must not drop to
+	// 800 MHz RPn while a 120 ms swap lease is alive; idle still releases to 0.
+	uint32_t floor = userFloor > rpe ? userFloor : rpe;
+	return floor > kXeSlpcDefaultMinMhz ? floor : kXeSlpcDefaultMinMhz;
+}
+
 static inline void xeDispSwap(XeSlpcBoost &s, const XeDispAdaptCfg &c, XeDispGate gate, uint64_t at,
 	int hold, int wake, uint32_t idleFloor, uint32_t floorOverride, uint32_t peakOverride) {
 	if (!c.mtl || !c.nSteps || c.nSteps > kXeDispMaxSteps) return;

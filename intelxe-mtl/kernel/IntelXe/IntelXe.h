@@ -393,6 +393,14 @@ struct IntelXeStats {
 	// direct submission (debug.intelxe.direct): jobs put in an armed slot, stretches started, and the stretches that ended
 	// idle, because another queue used the engine class, or otherwise (FIFO, suspend, reset, close, ban, switch off, ring)
 	uint32_t dsSubmits, dsArms, dsIdleExits, dsContendExits, dsOtherExits;
+	struct LastBan {
+		uint64_t uptimeMs;
+		int pid;
+		uint32_t gucId, seqno, done;
+		uint16_t cls, inst;
+		uint8_t gt, tdr;
+		char proc[16];
+	} lastBan;
 	uint32_t dsUfSubmits;   // rb8e: direct submits whose job carried a user fence (its post-stub stores it)
 	// rb8c: deferred frees whose TLB invalidation had completed while a job of their VM (sealed with them) still ran
 	uint32_t deferJobHeld;

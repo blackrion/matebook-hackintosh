@@ -1987,7 +1987,8 @@ static bool consumeMtlDisplay() {
 		if (swap) {
 			if (!xeSwapFresh(at, gSwapDiscardThrough, last)) return;
 			last = at;
-			xeDispSwap(gBoost, c, gate, at, gSwapHold, gSwapWake, gSlpcRpe ? gSlpcRpe : xeSlpcUserFloor(b),
+			xeDispSwap(gBoost, c, gate, at, gSwapHold, gSwapWake,
+			           xeMtlSwapDefaultFloor(gSlpcRpe, xeSlpcUserFloor(b)),
 			           (uint32_t)gSwapFloor, (uint32_t)gSwapPeak);
 		} else if (gDispBoostMisses > 0) {
 			xeBoostExpire(gBoost, at);
@@ -5221,6 +5222,17 @@ static void queueBan(XeQueue *q) {
 	gSlotBanGen[q->slot] = q->gen;
 	seqnoSet(q->slot, q->seqno);
 	gStats.bans++;
+	gStats.lastBan.uptimeMs = nowNs() / 1000000ull;
+	gStats.lastBan.pid = q->pid;
+	gStats.lastBan.gucId = q->gucId;
+	gStats.lastBan.seqno = q->submitted;
+	gStats.lastBan.done = seqnoOf(q->slot);
+	gStats.lastBan.cls = q->cls;
+	gStats.lastBan.inst = q->inst;
+	gStats.lastBan.gt = (uint8_t)gtIdx(q->eng->gt);
+	gStats.lastBan.tdr = q->tdr;
+	memcpy(gStats.lastBan.proc, q->name, sizeof(gStats.lastBan.proc));
+	gStats.lastBan.proc[sizeof(gStats.lastBan.proc) - 1] = '\0';
 	if (!gXePlat->isDgfx && q->kernel) wakeAll(); // private BCS cancellation
 }
 
@@ -14394,6 +14406,7 @@ int xeStatsString(char *out, size_t len) {
 		"%u; armed guc_id %d\n"
 		"TDR: checks %u, re-enabled %u, never started %u; GuC context resets %u; GT resets %u%s (queues banned %u, "
 		"replayed %u); H2G full %u, dead %u; page faults %u (lost %u)%s\n"
+		"last_ban: pid %d (%s) guc_id %u gt %u class %u inst %u seqno %u/%u tdr %u at %llu ms\n"
 		"queues: live %u, freed %u, leaked %u; GGTT: system mappings %u, display ranges %u/64 (%llu MB)\n"
 		"TLB invalidations %u (ranged %u, done %u/%u), timeouts %u, in-ring %u; deferred frees %u, pending %u, held by jobs "
 		"%u; PT pages %u, splits %u, detached %u, leaked %u; userptr read-only %u\n"
@@ -14409,6 +14422,9 @@ int xeStatsString(char *out, size_t len) {
 		gDirect, gDirectIdleUs, st.dsSubmits, st.dsUfSubmits, st.dsArms, st.dsIdleExits, st.dsContendExits, st.dsOtherExits, dsArmedId,
 		st.tdrChecks, st.tdrRearms, st.tdrNotStarted, st.gucCtxResets, st.gtResets, gResetting ? " (stopped)" : "",
 		st.resetBans, st.resetReplays, st.h2gFull, st.h2gDead, st.pageFaults, st.pageFaultsLost, gWedged ? "; WEDGED" : "",
+		st.lastBan.pid, st.lastBan.proc[0] ? st.lastBan.proc : "none", st.lastBan.gucId, st.lastBan.gt,
+		st.lastBan.cls, st.lastBan.inst, st.lastBan.done, st.lastBan.seqno, st.lastBan.tdr,
+		(unsigned long long)st.lastBan.uptimeMs,
 		live, st.queuesFreed, st.queuesLeaked, ggttRecCount(), ggttRanges, ggttRangeBytes >> 20,
 		st.tlbInvals, st.tlbRanged, gDev ? gDev->tlbDone : 0, gDev ? gDev->mTlbDone : 0, st.tlbTimeouts, st.tlbRingFlushes,
 		st.deferredFrees, gNDef, st.deferJobHeld, gPtPages, gPtSt.splits, gPtSt.detached, gPtSt.leaked, st.userptrRo,

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -21,6 +22,7 @@ from .paths import ROOT, _guard_output_path, _resolve_caller_path
 
 _COUNTER_SYSCTL_KEYS: tuple[str, ...] = (
     "kern.bootsessionuuid",
+    "kern.boottime",
     "debug.nmxaccel_vbl_due",
     "debug.nmxaccel_vbl_miss",
     "debug.nmxaccel_vbl_nophase",
@@ -164,6 +166,8 @@ def parse_counters(
             "bind_async": _int_or_none(sysctls.get("debug.intelxe.bind_async")),
             "irq_wake": _int_or_none(sysctls.get("debug.intelxe.irq_wake")),
             "surface_fences_attached": _re_int(r"surface fences: attached (\d+)", xe),
+            "watchdog_bans": _re_int(r"bans \d+ \(watchdog (\d+)\)", xe),
+            "last_ban": _re_str(r"(?m)^last_ban:\s+(.+)$", xe),
         },
         "power_cstate": {
             "cpu": _re_int(r"\bcpu=(\d+)", cs),
@@ -268,6 +272,83 @@ def _run_quick(cmd: list[str], timeout: float = 2.0) -> str:
         return ""
 
 
+_DIAG_DIRS: tuple[Path, ...] = (
+    Path("/Library/Logs/DiagnosticReports"),
+    Path.home() / "Library/Logs/DiagnosticReports",
+)
+
+
+def parse_boottime_epoch(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    m = re.search(r"\bsec\s*=\s*(\d+)", raw)
+    return float(int(m.group(1))) if m else None
+
+
+def classify_diagnostic_name(name: str) -> str | None:
+    low = name.lower()
+    if low.endswith(".panic") or "panic" in low:
+        return "panic"
+    if name.endswith(".shutdownStall"):
+        return "shutdown_stall"
+    if name.endswith((".hang", ".spin")):
+        return "hang_spin"
+    if name.endswith(".cpu_resource.diag"):
+        return "ws_cpu" if name.startswith("WindowServer_") else "other_cpu"
+    return None
+
+
+def collect_diagnostics(
+    boot_epoch: float | None = None,
+    *,
+    now: float | None = None,
+    dirs: tuple[Path, ...] = _DIAG_DIRS,
+) -> dict[str, Any]:
+    """Scan macOS DiagnosticReports for real hangs, spins, stalls, and panics (<5ms)."""
+    now = time.time() if now is None else now
+    cut_24h = now - 86400.0
+    cut_7d = now - 7.0 * 86400.0
+    keys = ("panic", "shutdown_stall", "hang_spin", "ws_cpu", "other_cpu")
+    since_boot = {k: 0 for k in keys}
+    last_24h = {k: 0 for k in keys}
+    last_7d = {k: 0 for k in keys}
+    latest_events: list[tuple[float, str, str]] = []
+
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    if not entry.is_file():
+                        continue
+                    kind = classify_diagnostic_name(entry.name)
+                    if kind is None:
+                        continue
+                    try:
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    if boot_epoch is not None and mtime >= boot_epoch:
+                        since_boot[kind] += 1
+                    if mtime >= cut_24h:
+                        last_24h[kind] += 1
+                    if mtime >= cut_7d:
+                        last_7d[kind] += 1
+                        latest_events.append((mtime, kind, entry.name))
+        except OSError:
+            continue
+
+    latest_events.sort(reverse=True)
+    return {
+        "boot_epoch": boot_epoch,
+        "since_boot": since_boot,
+        "last_24h": last_24h,
+        "last_7d": last_7d,
+        "latest": [{"kind": k, "name": n, "mtime": round(t, 1)} for t, k, n in latest_events[:5]],
+    }
+
+
 def collect_counters() -> dict[str, Any]:
     t0 = time.monotonic()
     raw = _run_quick(["sysctl", "-i", *_COUNTER_SYSCTL_KEYS], timeout=4.0)
@@ -277,6 +358,8 @@ def collect_counters() -> dict[str, Any]:
     # Non-interactive sudo -n wdutil info (~190ms) avoids 20s system_profiler stall; silently omitted if unavailable.
     wdutil_text = _run_quick(["sudo", "-n", "wdutil", "info"], timeout=2.0)
     data = parse_counters(sysctls, pmset_text=pmset_text, wdutil_text=wdutil_text)
+    boot_epoch = parse_boottime_epoch(sysctls.get("kern.boottime"))
+    data["diagnostics"] = collect_diagnostics(boot_epoch)
     data["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
     return data
 
@@ -306,7 +389,8 @@ def format_compact(data: dict[str, Any], delta: dict[str, Any] | None = None) ->
     lines = [
         f"120hz  : {_format_timing(d)} depth={d['depth']} mark_p50/99={d['mark_p50_us']}/{d['mark_p99_us']}us late_prod={d['settled_after_deadline']}/{d['paired']}",
         f"color  : bpc={c['bpc']} dither={c['dither']} plane10={c['plane10']} bpc10={c['bpc10_active']}({c['bpc10_reason']}) unhandled={c['color_unhandled']} psr={c['psr_enabled']}(rdy={c['psr2_ready']}) fbc={c['fbc']} dmc={c['dmc_ver']}",
-        f"gpu    : fallback={g['fallback_wakeups']} missed_irq={g['missed_irq']} tlb_rt={g['tlb_roundtrips']}({g['tlb_mean_us']}us) worker={g['worker_execs']} knobs=tlb:{g['tlb_inring']}/bind:{g['bind_async']}/irqw:{g['irq_wake']}/uf:{g['ufence_execs']}",
+        f"gpu    : fallback={g['fallback_wakeups']} missed_irq={g['missed_irq']} tlb_rt={g['tlb_roundtrips']}({g['tlb_mean_us']}us) worker={g['worker_execs']} knobs=tlb:{g['tlb_inring']}/bind:{g['bind_async']}/irqw:{g['irq_wake']}/uf:{g['ufence_execs']}"
+        + (f" wd_ban={g['watchdog_bans']}" if g.get("watchdog_bans") else ""),
         f"power  : e2_lim={p['e2_lim']} pc2={p['pc2']} pc3-10={deep_pc} cc6/7={p['cc6']}/{p['cc7']} pkg/ia/gt={p['p_pkg_mw']}/{p['p_ia_mw']}/{p['p_gt_mw']}mW {p['pkg_temp_c']}C fan={p['fan0_rpm']}/{p['fan1_rpm']} flmh={p['flmh_calls']}",
         f"sched  : hc_boost={s['hc_boost']} bg_E/P={s['bg_e']}/{s['bg_p']} fg_P/E={s['fg_p']}/{s['fg_e']} sleep_dis={s['sleep_disabled']} wifi={s['wifi_tx_mbps']}Mbps(NSS={s['wifi_nss']},MCS={s['wifi_mcs']},{s['wifi_channel']})",
     ]
@@ -318,7 +402,17 @@ def format_compact(data: dict[str, Any], delta: dict[str, Any] | None = None) ->
         )
         lines[-1] += f" elapsed={data.get('elapsed_ms')}ms"
     else:
-        lines.append(f"meta   : elapsed={data.get('elapsed_ms')}ms")
+        meta = f"meta   : elapsed={data.get('elapsed_ms')}ms"
+        diag = data.get("diagnostics")
+        if isinstance(diag, dict) and isinstance(diag.get("since_boot"), dict) and isinstance(diag.get("last_24h"), dict):
+            sb, d24 = diag["since_boot"], diag["last_24h"]
+            meta += (
+                f" diag(boot/24h)=panic:{sb['panic']}/{d24['panic']}"
+                f" stall:{sb['shutdown_stall']}/{d24['shutdown_stall']}"
+                f" hang:{sb['hang_spin']}/{d24['hang_spin']}"
+                f" wscpu:{sb['ws_cpu']}/{d24['ws_cpu']}"
+            )
+        lines.append(meta)
     return "\n".join(lines)
 
 
