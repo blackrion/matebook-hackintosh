@@ -33,3 +33,21 @@ python3 -B tools/perf-suite/ui_smoothness_6layer.py --mode signoff --evidence ru
 原创部分与继承的板级代码适用 [BSD-2-Clause](LICENSE)。保留 2026 blackrion 署名。ACPI、OpenCore 模板、显示覆盖、HWP/SMC、测试向量与集成补丁源于 blackrion/hackintosh-matebook14-tahoe 本地工作树（基线 1f898e5d0677b4ca595c90a9c96dd26090bc0131，含未提交的传感器鲜活度更新）。这些文件是有来源的派生实现。XCPM 研究归属 JulioNectar。评测与编排独立编写，方法参考 Snapdragon-Hackintosh。
 
 VoodooGPIO 源码和补丁、itlwm 补丁沿用 GPL-2.0，VoodooI2C/HID 补丁沿用 GPL-3.0，S0ixStandby 补丁沿用 BSD-3-Clause。相关版权归各自上游。发行前逐项复核上游许可证和源码分发义务。未附 NMTrust、第三方 SDK 或无线固件。
+
+## USB 逐档检查与离线暂存
+
+从仓库根目录运行独立入口。先按本机只读磁盘信息核对分区号，每次插拔后重新确认。以下变量分别指向已水合的 CI 目录、外置 USB 的 EFI 分区标识和离线配置副本。
+
+```sh
+train=matebook14-native/tools/hacktion_lib/usb_train.py
+python3 -B "$train" --bundle "$bundle" --target "$partition" --stage baseline
+python3 -B "$train" --check-ladder "$config_copy"
+```
+
+默认只读。未挂载时可用 `--config "$config_copy"` 预演。独立的 `--check-ladder` 仅验证七份临时配置的结构和变更范围。它不认证 CI、磁盘或引导资源。工具不挂载分区、不写 EFI、系统目录或 NVRAM，也不重启。`disk0s1` 永远拒绝。`disk0s5` 只在显式传入 `--allow-internal-disk0s5` 后允许查询 OC_ESP 元数据。
+
+按[面板与 HWP 顺序](drivers/integrations/sleep-lab/README.md)人工验收 `baseline → psr1 → psr2 → dc5 → dc6 → vrr → hwpmerge`。HWP 档沿用 VRR 档显示参数，仅增加 `flmhpmmerge=1`。发生异常就停止，回到上一份已验证副本。已有 S0ix 参数须完整，输出放在末尾。日用模板缺少实验前置项，工具不会替它开启这些功能。
+
+显式添加 `--stage-dir /tmp/新目录 --manifest-sha256 "$trusted_digest"` 才会发布离线文件。摘要应来自独立可信记录，覆盖水合后的 `SHA256SUMS.txt`。暂存要求已挂载的外置物理 USB、原配置、前一档参数、完整清单与签名、`plutil`、`ocvalidate 1.0.8` 和启动 KC 的 `kmutil inspect` UUID 核验。启动 KC 匹配不证明候选 kext 已加载。
+
+私有目录中的 `candidate/` 和 `rollback/` 均相对 `EFI/OC`，只含配置和原已启用的 IntelXe、FLMHPlatform。用 `rollback.json` 的分区 UUID 和两组 SHA-256 分辨原件与候选件。配置含机器标识，禁止入库。其余 CI 组件只做校验。实际部署和回滚须另行审校及授权。

@@ -1,6 +1,6 @@
 # 资产与退出条件
 
-2026-12-24 离线快照。仓内路径统一写相对链接。[资产测试](../tests/test_asset_hygiene.py) 在大仓根目录按工作树字节核对补丁、目录计数、13 对 IR 和链接，包含未忽略的新补丁，排除待提交的删除。
+2026-12-26 工作树清单。仓内路径统一写相对链接。[资产测试](../tests/test_asset_hygiene.py) 在大仓根目录按工作树字节核对补丁、目录计数、13 对 IR 和链接，包含未忽略的新补丁，排除待提交的删除。
 
 ## Patch Queue
 
@@ -29,7 +29,6 @@
 | 双轨 | 消费者 | 收缩条件 |
 | --- | --- | --- |
 | 外部 mtl-cpu 与 [cpu_status](../tools/cpu_status.py) | [迁移记录](wave3-audit.md)中默认和 status 读五项 sysctl 与当前 APIC。旧 full、one-ui 仍有独立 CSV 语义 | 外部入口迁完，旧负载与 CSV 可复现或机主确认封存后退出旧链。禁止把 QoS 快测拼入旧序列 |
-| [FLMHSmcSensors](../drivers/FLMHPlatform/FLMHSmcSensors.cpp) 汇总与逐域状态 | [六层门禁](../tools/perf-suite/ui_smoothness_6layer.py)仍读 age_ms，取包温、GT 温、包功耗、IA、GT 功耗和双风扇最老值，排除 BatteryTemp。[快照](../tools/perf-suite/smc_snapshot.py)供六层、[基线](../tools/perf-suite/baseline.py)和[原生门禁](../tools/perf-suite/native_mac_gate.py)读逐域状态 | 所有读者改用逐域值，缺失、过期、刷新和电池独立老化用例等价后方可撤汇总 |
 | [hacktion](../../hacktion) 的 _git_summary | status 经 collect_status 对有 .git 的模块独立查询，否则在根仓按模块路径查询 | 独立检出用户全部迁完，分支、脏文件和未跟踪文件归属测试通过后收缩 |
 
 ## Legacy 与诊断
@@ -114,15 +113,17 @@ Wave 4 原始快测的基线 BG P 核命中率为 99.4%，负载 UI 为 73.7%，
 
 *(2026-12-25 后续实测：将 `hcboost=8` 收敛至 `hcboost=0` 后，同机 `./hacktion coexist --quick` 连续实测 `0.9725–0.9948 PASS`，`bg_p_ratio = 0.0%`，CoreAudio `p99 = 48.7–61.6 µs`，0 late / 0 overload。)*
 
-## 2026-12-25 架构重审技术债补记
+## 2026-12-26 · Wave 1–3 复核
 
-以下 5 项经 2026-12-25 本机真实运行期底层计数器与源码重审确认，列入下一阶段架构级清退清单（均须以本机 KDK 原厂契约与真实计数器归零为退出条件）：
+以下本机观测来自 FLMH 125H / 7D55 / 25G342。源码、离线验证和运行中的驱动分别记录。[状态与原生门禁](../tools/perf-suite/hardware_snapshot.py)共享只读解析，缺项保留未知。历史媒体基线和单次快照均不参与打分。
 
-| 债项 | 现状与源码位置 | 架构级退出条件 |
-|---|---|---|
-| 连续物理显存兜底池 | [IntelXeVramPool.h](../../intelxe-mtl/kernel/IntelXeFB/IntelXeVramPool.h) 预热锁定 60.75 MiB 连续物理内存，消除了关机 `cpm_allocate()` `shutdownStall` | UMA 核显切模/关机改用 GGTT 离散页映射，彻底不再申请连续物理内存并退役预热池 |
-| 真实桌面错帧与单帧串行 | [nvrm-accel.cpp](../../intelxe-mtl/nullmoth/kexts/NVRM/accel/nvrm-accel.cpp) `debug.nmxaccel_depth=0`，本机实测 `nmxaccel_vbl_miss` 达 56.4%（`49,764/88,307`） | 对齐 KDK `IOAcceleratorFamily2`，稳定默认启用 `depth=2` 双帧流水线且真实桌面错帧 `<1%` |
-| 硬件色彩管线丢弃 | 同上，实测 `nmxaccel_color_unhandled=93,336`（100% 帧丢弃 `plane_gamma`） | 对照 KDK `AppleIntelPlane` 打通 `plane_gamma`/degamma/CTM 与 10-bpc 直出，`color_unhandled` 归零 |
-| 内核同步兜底与关闭的零阻塞通道 | [IntelXe.cpp](../../intelxe-mtl/kernel/IntelXe/IntelXe.cpp) `tlb_inring=0`、`bind_async=0`、`irq_wake=0` 且 `ANV_UFENCE` 未启用，实测 `fallback wakeups=261,117`、`missed irq=190` | 根治丢中断并逐项验证默认启用零阻塞通路，`fallback wakeups` 与 `missed irq` 逼近 0 |
-| Metal 5 跳编译链与无共享预热 | [NVMTLLibraryLoad.m](../../intelxe-mtl/nullmoth/plugin/NVMTLLibraryLoad.m) 缓存未命中时用 146 MB `libLLVM` 打印 `.ll` 文本再交 Rust 词法解析 | 补齐只读预热 `seed.nvpc` → 独立常驻编译服务 → Rust 直读 AIR Bitcode（中长期评估 ANV 私有 NIR 入口） |
-| 整包深度省电 `PC3–PC10=0%` | [IntelXeFB.cpp](../../intelxe-mtl/kernel/IntelXeFB/IntelXeFB.cpp) `psr_optin=0`（面板实测 `psr2_ready=1`）、`fbc=0`、DC5/DC6 关闭 | U 盘安全验证启用 PSR2 + FBC + DC5/DC6 并收敛 HWP/调度叠加，`flmhpm.cstate_info` 实测 `PC3–PC10 > 0%` |
+| 领域 | 已完成与证据 | 仍需实测 |
+| --- | --- | --- |
+| SMC | [六层门禁](../tools/perf-suite/ui_smoothness_6layer.py)已撤下驱动汇总年龄读者。回放字段由[七域快照](../tools/perf-suite/smc_snapshot.py)派生，电池独立，2000 ms 边界、缺失、失败与刷新均有测试 | [驱动](../drivers/FLMHPlatform/FLMHSmcSensors.cpp)仍输出旧字段供外部兼容，移除前核对仓外读者 |
+| UMA 与色彩 | 本机 `uma_discrete=1`，描述符分配 28 次，连续池缓存、命中、未命中均为 0。10 bpc、DPT 开启，`color_unhandled=0`，无 underrun | 反复切模、关机、睡醒与 BMG 回归。仅凭池计数不能证明所有路径都无连续分配 |
+| 翻页 | 本机一次 `armed=retired_live=400365`，`retired_late=0`，近期 2 个 SID | `depth=0`，另一次累计 `vbl_miss=316280/415993`。退休正常仍须独立验证真实桌面错帧 <1% 和双帧流水线 |
+| 同步 | 7D55 的提交、绑定、IRQ 保护已入源码。`0104` 与新码控补丁叠加应用通过 | 本机三个开关均为 0，累计 fallback 135、missed IRQ 0。新内核与用户栅栏的联合负载仍待验证 |
+| Metal | Wave 2 本机暂存驱动的 7 库冷索引中位数 4201→495 ms，索引未加载 LLVM，两轮像素各 21/21 | 首条管线仍可能加载 LLVM，须测日用进程冷首帧、预热覆盖和长期帧节奏 |
+| 电源 | CC6/7、启动 PC2、RC6/MC6 和 forcewake 已可观测。DMC 2.23 已加载，PSR2 就绪 | 本机 PSR、FBC 关闭，`DC_STATE_EN=0`，PC3–PC10 计数均为 0。按 [USB 顺序](../drivers/integrations/sleep-lab/README.md)逐档验证驻留、VRR 互斥、HWP 与睡醒 |
+| 媒体 | [Wave 2 实测摘要](mtl-media-baseline.json)显示七种解码 840/840 匹配，HEVC VBR 目标 8 Mbit/s 实出 41.869 Mbit/s，AV1 拒绝码控并仅输出 477/480。[0111](../../intelxe-mtl/mesa/README.md)已通过应用、对象编译及 CPU 侧契约测试，默认关闭 | 重建 ANV 后复测 8/10-bit 码率、AV1 独立解码、首帧元数据和 BMG。未签收硬件码控 |
+| USB | [离线暂存工具](../tools/hacktion_lib/usb_train.py)已覆盖七档配置与回滚。实测 `run-51906082316` 32 项摘要匹配，`IntelXe.kext` 无签名，已阻断 | 需签名完整的产物、现场分区和原配置复核、启动 KC 核验及机主逐档手动启动。未写 EFI 或系统库 |
