@@ -66,7 +66,7 @@ static unsigned gTracePipe;   // debug.intelxefb_pacing: what paces the display,
 // up, behind IOPropertyMatch intelxe-fb-armed). Off: boot-arg -intelxe_nofb (or -intelxefb_off), safe mode (-x). Loading it by
 // hand (kmutil load) still matches it: kmutil sends the personality and the kernel re-runs matching on the GPU.
 extern "C" kern_return_t IntelXeFB_start(kmod_info_t *, void *) { return KERN_SUCCESS; }
-// NVRAM (/options) for the boot guard: values written here read back as OSData after a reboot, nvram(8) writes OSData
+// Read existing boot policy from /options. Boot diagnostics never modify firmware keys.
 static bool nvramRead(const char *key, char *out, size_t len)
 {
 	if (!len) return false;
@@ -85,37 +85,6 @@ static bool nvramRead(const char *key, char *out, size_t len)
 	return ok;
 }
 static bool bootArg(const char *name) { char d[8]; return intelxeBootArg("IntelXeFB", name, d, sizeof d); }
-// Boot/shutdown diagnostic NVRAM writes (intelxe-guard, intelxefb-shutdown) are off by default so normal boot/shutdown
-// never writes diagnostic keys to SPI flash. Opt in with -intelxefb_nvram_diag or intelxefb_nvram_diag=1.
-static bool gNvramDiag = false;
-static bool nvramDiagQuery()
-{
-	int v = 0;
-	const bool hasVal = intelxeBootArg("IntelXeFB", "intelxefb_nvram_diag", &v, sizeof v);
-	return xefbmode::nvramDiagEnabled(bootArg("-intelxefb_nvram_diag"), hasVal, v);
-}
-static bool nvramRead(const char *key, char *out, size_t len);
-// val nullptr: clear (written as "ok", see below). The IONVRAM-DELETE-PROPERTY request did not delete (boot1, 03:40: "intelxe-guard cleared" logged,
-// `nvram intelxe-guard` still fb1), so a delete is removeProperty() checked by a read-back, and "ok" written if the key
-// survives it; every reader treats "ok" as absent.
-static void nvramWrite(const char *key, const char *val)
-{
-	if (!gNvramDiag) return;
-	IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
-	if (!opt) return;
-	if (val) {
-		if (OSString *v = OSString::withCString(val)) { opt->setProperty(key, v); v->release(); }
-	} else if (OSString *v = OSString::withCString("ok")) {
-		// "ok", never a delete: removeProperty() reads back as gone but does not reach flash (5 Nov: a guard cleared at
-		// 20:21:47 was read as accel1 after a power cut at 20:23). Every reader treats "ok" as absent.
-		opt->setProperty(key, v);
-		v->release();
-	}
-	// No sync request: x86's AppleEFINVRAM ignores the SYNCNOW keys (it stored them as variables), and calling
-	// IODTNVRAM::sync() here hung the boot. A kernel write reaches flash at a clean shutdown; the boot guard's "cleared"
-	// is also written from userspace by install.sh's LaunchDaemon, which survives a power cut.
-	opt->release();
-}
 extern "C" kern_return_t IntelXeFB_stop(kmod_info_t *, void *) { return KERN_SUCCESS; }
 
 namespace {
@@ -1243,7 +1212,14 @@ protected:
 	// Opt-in Display 14.00 native 10-bpc eDP link reconfiguration (intelxefb_bpc10=1, MTL UMA Pipe A only).
 	bool fBpc10OptIn = false;
 	xebpc10::State fBpc10 = {};
-	uint32_t fBpc10UnderBase = 0;
+	xebpc10::FifoSample bpc10SampleFifo(bool begin) {
+		// Same critical section as irqHandle/captureFault. No waits or AUX under this lock.
+		if (fFlipLock) IOSimpleLockLock(fFlipLock);
+		if (begin) wr(DE_PIPE_IIR(0), PIPE_FIFO_UNDERRUN);
+		const xebpc10::FifoSample sample = {rd(DE_PIPE_IIR(0)), __atomic_load_n(&fUnder, __ATOMIC_RELAXED)};
+		if (fFlipLock) IOSimpleLockUnlock(fFlipLock);
+		return sample;
+	}
 	bool bpc10WaitBitsLocked(uint32_t off, uint32_t mask, uint32_t want, uint32_t us) {
 		uint32_t v = rd(off), t = 0;
 		while ((v & mask) != want && t < us) {
@@ -1252,7 +1228,7 @@ protected:
 			else { IOSleep(1); t += 1000u; }
 			v = rd(off);
 		}
-		return (v & mask) == want;
+		return v != ~0u && (v & mask) == want;
 	}
 	bool bpc10WaitVblankLocked(uint32_t ms) {
 		const uint32_t f0 = rd(FRMCOUNT(0));
@@ -1265,7 +1241,7 @@ protected:
 		return false;
 	}
 	bool bpc10CheckDpcdLocked(uint32_t lanes) {
-		if (!fAux) return true;
+		if (!fAux) return false;
 		uint8_t st[3] = {};
 		if (!hdrAuxTransfer(0x202u, st, 3u, false)) return false;
 		return xebpc10::dpcdLinkOk(st, lanes);
@@ -1279,7 +1255,7 @@ protected:
 		in.rolledBack = fBpc10.rolledBack;
 		in.edidBpc    = xebpc10::edidBpc(fEdid, fEdidLen);
 		in.dpcdMaxLanes = (fRxValid & 2u) ? (uint32_t)(fRx[1] & 31u) : 0u;
-		if (!fRegs || fPipe != 0 || fStopping || fSysSuspended || fRestorePending || fDpmsDown) return in;
+		if (!fRegs || !fFlipLock || fPipe != 0 || fStopping || fSysSuspended || fRestorePending || fDpmsDown) return in;
 		const uint32_t pll = rd(0x46070);
 		const uint32_t trans = (pll != ~0u && (pll & (1u << 30))) ? rd(TRANSCONF(0)) : 0u;
 		in.live       = (trans != ~0u) && ((trans & kEnable) != 0u);
@@ -1311,6 +1287,8 @@ protected:
 		if (!fUma) return;
 		if (fBpc10OptIn || fBpc10.active) {
 			setProperty("IntelXeFBBpc10", fBpc10.active ? kOSBooleanTrue : kOSBooleanFalse);
+			setProperty("IntelXeFBBpc10Reason", xebpc10::reasonName(fBpc10.reason));
+			setProperty("IntelXeFBBpc10CanRollback", fBpc10.active && fBpc10.saved.valid);
 		}
 		if (fBpc10.active) {
 			setProperty("IntelXeFBBitsPerComponent", 10ull, 32);
@@ -1330,14 +1308,17 @@ protected:
 		};
 		auto waitVblFn = [this](uint32_t ms) { return bpc10WaitVblankLocked(ms); };
 		auto checkDpcdFn = [this](uint32_t lanes) { return bpc10CheckDpcdLocked(lanes); };
-		const bool ok = xebpc10::applyBpc10(fBpc10, in, planeWide, rdFn, wrFn, waitBitsFn, waitVblFn, checkDpcdFn);
+		const bool wasParked = cursorPark(true);
+		fBpc10.cursorManaged = fCurLock && fCurReady;
+		const bool ok = xebpc10::applyBpc10(fBpc10, in, planeWide, rdFn, wrFn, waitBitsFn, waitVblFn, checkDpcdFn,
+		    [this](bool begin) { return bpc10SampleFifo(begin); });
+		if (!wasParked) cursorPark(false);
 		if (ok) {
-			fBpc10UnderBase = __atomic_load_n(&fUnder, __ATOMIC_RELAXED);
 			if (!tenAvailable()) fControllerDepth = kIODisplayRGBColorComponentBits10;
 		}
 		publishBpc10PropertiesLocked();
 		FBLOG("bpc10 (%s): %s (reason=%s edid_bpc=%u ddi=%08x msa=%08x misc=%08x data_m=%08x vrr_ctl=%08x vmin=%u vmax=%u fl=%u push=%08x vrr_was_on=%u rollbacks=%u)",
-		      why, ok ? "ACTIVE 10-bpc dither=0" : "8-bpc kept",
+		      why, ok ? "ACTIVE 10-bpc dither=0" : "10-bpc not verified",
 		      xebpc10::reasonName(fBpc10.reason), fBpc10.edidBpc,
 		      fRegs && fPipe == 0 ? rd(TRANS_DDI_FUNC_CTL(0)) : 0u,
 		      fRegs && fPipe == 0 ? rd(0x60410u) : 0u,
@@ -1351,8 +1332,8 @@ protected:
 		      (unsigned)fBpc10.saved.vrrWasOn,
 		      fBpc10.rollbacks);
 	}
-	void rollbackBpc10Locked(xebpc10::Reason why, const char *ctx) {
-		if (!fUma || !fBpc10.active || !fRegs || fPipe != 0) return;
+	bool rollbackBpc10Locked(xebpc10::Reason why, const char *ctx) {
+		if (!fUma || !fBpc10.active || !fRegs || fPipe != 0) return false;
 		if (fPsrState.active) psrDisableLocked("bpc10-rollback");
 		const bool planeWide = fPlaneTen || fPlaneRgha;
 		auto rdFn = [this](uint32_t off) { return rd(off); };
@@ -1361,13 +1342,17 @@ protected:
 			return bpc10WaitBitsLocked(off, mask, want, us);
 		};
 		auto waitVblFn = [this](uint32_t ms) { return bpc10WaitVblankLocked(ms); };
+		const bool wasParked = cursorPark(true);
+		fBpc10.cursorManaged = fCurLock && fCurReady;
 		const bool live = xebpc10::rollbackBpc10(fBpc10, why, planeWide, rdFn, wrFn, waitBitsFn, waitVblFn);
-		if (!tenAvailable()) fControllerDepth = kIODisplayRGBColorComponentBits8;
+		if (!wasParked) cursorPark(false);
+		if (live && !tenAvailable()) fControllerDepth = kIODisplayRGBColorComponentBits8;
 		publishBpc10PropertiesLocked();
 		FBLOG("bpc10 rollback (%s): reason=%s live=%u ddi=%08x msa=%08x misc=%08x data_m=%08x vrr_ctl=%08x push=%08x rollbacks=%u",
-		      ctx, xebpc10::reasonName(why), (unsigned)live,
+		      ctx, xebpc10::reasonName(fBpc10.reason), (unsigned)live,
 		      rd(TRANS_DDI_FUNC_CTL(0)), rd(0x60410u), rd(0x70030u), rd(TRANS_DATA_M1(0)),
 		      rd(TRANS_VRR_CTL(0)), rd(TRANS_PUSH(0)), fBpc10.rollbacks);
+		return live;
 	}
 	void stageCtm() {
 		const unsigned base = (unsigned)fPipe * 0x100u;
@@ -1402,10 +1387,7 @@ protected:
 	void rewritePtes();
 	bool powerRegister(bool on);
 	int fSlotsOwned = 0, fCurOwned = 0;   // ggttReserve's answers for the slot window and the cursor window
-	// Boot guard (replaces the LaunchDaemon's marker file /var/db/intelxefb.attempt): NVRAM intelxe-guard holds the stage this
-	// boot reached and has not proven yet ("fb<n>" framebuffer only, "accel" once NMXAccel armed the display pipe). It
-	// is deleted once the desktop has run for a minute, or at a clean shutdown after a steady desktop; a boot that ends
-	// earlier (panic, hang, power cut) leaves it behind for the next start (guardBegin).
+	// Boot policy reads existing guard keys. Current boot health lives only in memory and IORegistry.
 	IOLock *fGuardLock = nullptr;
 	int fGuardStage = 0;                         // 1 framebuffer, 2 accelerated, 0 nothing open
 	bool fAccelSafe = false;                     // IntelXeFBAccelSafe: arm with NMXAccel's conservative settings
@@ -1747,11 +1729,23 @@ private:
 	bool cursorInit();
 	void cursorRender();
 	void cursorWriteLocked();
-	void cursorPark(bool park) {
-		if (!fCurLock) return;
-		IOSimpleLockLock(fCurLock); fCurParked = park; cursorWriteLocked(); IOSimpleLockUnlock(fCurLock);
+	// Preserve an outer park (e.g. resume). While parked, cursor updates only change
+	// software state. Unpark redraws the latest position and visibility under fCurLock.
+	bool cursorPark(bool park) {
+		if (!fCurLock) return true;
+		IOSimpleLockLock(fCurLock);
+		const bool wasParked = fCurParked;
+		fCurParked = park;
+		cursorWriteLocked();
+		IOSimpleLockUnlock(fCurLock);
+		return wasParked;
 	}
-	void cursorRefresh() { cursorPark(fCurParked); }
+	void cursorRefresh() {
+		if (!fCurLock) return;
+		IOSimpleLockLock(fCurLock);
+		cursorWriteLocked();
+		IOSimpleLockUnlock(fCurLock);
+	}
 	bool vrrCompute(uint32_t vt);
 	bool vrrEnableLocked();
 	bool vrrDisableLocked(const char *why);
@@ -2418,10 +2412,12 @@ private:
 			if (rollback) vrrDisableLocked("fifo underrun");
 			if (fUma && p == 0 && fBpc10.active && !fBpc10.settled) {
 				const uint32_t curFrame = rd(FRMCOUNT(0));
-				const bool hadFifo = (__atomic_load_n(&fUnder, __ATOMIC_RELAXED) != fBpc10UnderBase) ||
-				                     ((rd(DE_PIPE_IIR(0)) & PIPE_FIFO_UNDERRUN) != 0u);
-				if (fBpc10.observeRuntime(curFrame, hadFifo)) {
-					rollbackBpc10Locked(xebpc10::Reason::RuntimeUnderrun, "serviceFault");
+				const auto sample = bpc10SampleFifo(false);
+				const bool hadFifo = sample.under != fBpc10.underBase || (sample.iir & PIPE_FIFO_UNDERRUN);
+				if (fBpc10.observeRuntime(curFrame, hadFifo) &&
+				    !rollbackBpc10Locked(xebpc10::Reason::RuntimeUnderrun, "serviceFault")) {
+					dispUnlock();
+					return;
 				}
 			}
 			const uint32_t status = __atomic_load_n(&fFaultTrippedMask, __ATOMIC_ACQUIRE);
@@ -2845,10 +2841,8 @@ public:
 	bool isConsoleDevice() override { return true; }
 	void systemWillShutdown(IOOptionBits spec) override {
 		guardCheck(true);
-		if (gNvramDiag) nvramWrite("intelxefb-shutdown", "1 IntelXeFB systemWillShutdown");   // opt-in diagnostic breadcrumb (-intelxefb_nvram_diag)
 		IOFramebuffer::systemWillShutdown(spec);
 	}
-	bool fCrumbRead = false;
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
 		if (aperture != kIOFBSystemAperture) return nullptr;
 		if (fUma && fUmaHome && (fHomeBig ||
@@ -6647,8 +6641,7 @@ IOService *IntelXeFramebuffer::probe(IOService *provider, SInt32 *score)
 // The previous boot's intelxe-guard decides this one:
 //   "accel<n>" (plain "accel" = 1) n accelerated boots in a row ended inside their first minute. One may be a power cut,
 //            so the next boot tries again; from kGuardAccelSafe it arms with conservative settings; from kGuardAccelHold
-//            intelxe-accel-off is written (persistent): this boot and later ones stay unaccelerated (IntelXeFB only) until
-//            `sudo nvram intelxe-accel-off=ok` ("ok" counts as absent; `nvram -d` does not remove it on macOS 26).
+//            acceleration is held for this boot. Firmware keys are read-only.
 //   "fb<n>"  n boots in a row ended before the unaccelerated desktop ran for a minute: logged and published only.
 //            The guard never switches IntelXeFB off by itself; its kill switches are -intelxe_nofb and safe mode.
 // Acceleration is also held by -intelxe_noaccel and safe mode. NMXAGDC and NMXAccel arm only when IntelXeFBAccelAllowed is
@@ -6685,8 +6678,7 @@ void IntelXeFramebuffer::guardBegin()
 	fAccelSafe = dec.safe;
 	if (dec.writeAccelOff) {
 		snprintf(off, sizeof off, "%u accelerated boots in a row ended inside their first minute", fGuardAccelFails);
-		if (gNvramDiag) nvramWrite(kAccelOffKey, off);
-		FBLOG("guard: %s: acceleration OFF until `sudo nvram %s=ok`%s", off, kAccelOffKey, gNvramDiag ? "" : " (nvram-diag off)");
+		FBLOG("guard: %s: acceleration OFF this boot", off);
 	} else if (dec.accelFails >= kGuardAccelSafe) {
 		FBLOG("guard: %u accelerated boots in a row ended inside their first minute: this boot arms with the safe settings "
 		      "(held from %u)", fGuardAccelFails, kGuardAccelHold);
@@ -6702,17 +6694,13 @@ void IntelXeFramebuffer::guardBegin()
 	if (held) { setProperty("IntelXeFBAccelHeld", held); FBLOG("guard: acceleration held: %s", held); }
 	char v[16];
 	snprintf(v, sizeof v, "fb%u", fails + 1);
-	if (gNvramDiag) nvramWrite(kGuardKey, v);
 	fGuardLock = IOLockAlloc();
 	fGuardStage = 1;
 	fGuardT0 = mach_absolute_time();
-	setProperty("IntelXeFBGuard", gNvramDiag ? v : "disabled (nvram-diag off)");
+	setProperty("IntelXeFBGuard", v);
 	fGuardCall = thread_call_allocate(guardFire, this);
 	if (fGuardCall) thread_call_enter_delayed(fGuardCall, fGuardT0 + absNs(60000000000ull));
 }
-
-// the start failed after guardBegin for a reason that is not a crash (no monitor, a BAR that will not map): nothing to hold
-static void guardAbandon() { if (gNvramDiag) nvramWrite(kGuardKey, nullptr); }
 
 IOReturn IntelXeFramebuffer::guardAccel()
 {
@@ -6723,11 +6711,9 @@ IOReturn IntelXeFramebuffer::guardAccel()
 	fScanoutsAtAccel = fScanouts;
 	char v[16];
 	snprintf(v, sizeof v, "accel%u", fGuardAccelFails + 1);
-	if (gNvramDiag) nvramWrite(kGuardKey, v);
-	setProperty("IntelXeFBGuard", gNvramDiag ? v : "armed (nvram-diag off)");
+	setProperty("IntelXeFBGuard", v);
 	if (fGuardLock) IOLockUnlock(fGuardLock);
-	if (gNvramDiag)
-		FBLOG("guard: acceleration armed: intelxe-guard=accel%u until the accelerated desktop has run for a minute", fGuardAccelFails + 1);
+	FBLOG("guard: acceleration armed: %s", v);
 	if (fGuardCall) thread_call_enter_delayed(fGuardCall, fAccelT0 + absNs(60000000000ull));
 	return kIOReturnSuccess;
 }
@@ -6743,19 +6729,6 @@ IOReturn IntelXeFramebuffer::guardAccel()
 static constexpr uint32_t kGuardFrames = 120;
 void IntelXeFramebuffer::guardCheck(bool shutdown)
 {
-	if (!shutdown && !fCrumbRead) {   // the last shutdown's breadcrumb: read and cleared here, never in start()
-		fCrumbRead = true;
-		if (!gNvramDiag) {
-			setProperty("IntelXeFBLastShutdown", "disabled (set -intelxefb_nvram_diag to enable)");
-		} else {
-			char c[64];
-			if (nvramRead("intelxefb-shutdown", c, sizeof c) && strcmp(c, "ok")) {
-				setProperty("IntelXeFBLastShutdown", c);
-				FBLOG("last shutdown reached: %s", c);
-				nvramWrite("intelxefb-shutdown", nullptr);
-			} else setProperty("IntelXeFBLastShutdown", "no breadcrumb (no clean shutdown reached IntelXeFB, or the first boot with it)");
-		}
-	}
 	if (!fGuardLock) return;
 	IOLockLock(fGuardLock);
 	if (!fGuardStage) { IOLockUnlock(fGuardLock); return; }
@@ -6778,21 +6751,16 @@ void IntelXeFramebuffer::guardCheck(bool shutdown)
 	if (ok) {
 		const int st = fGuardStage;
 		fGuardStage = 0;
-		if (gNvramDiag) {
-			nvramWrite(kGuardKey, nullptr);
-			setProperty("IntelXeFBGuard", shutdown ? "cleared at a clean shutdown" : "cleared: healthy");
-		} else {
-			setProperty("IntelXeFBGuard", shutdown ? "healthy at shutdown (nvram-diag off)" : "healthy (nvram-diag off)");
-		}
+		setProperty("IntelXeFBGuard", shutdown ? "healthy at shutdown" : "healthy");
 		IOLockUnlock(fGuardLock);
-		FBLOG("guard: %s desktop healthy%s: %s (WindowServer connections %u%s, %u accelerated frame calls)",
+		FBLOG("guard: %s desktop healthy%s (WindowServer connections %u%s, %u accelerated frame calls)",
 		      st == 2 ? "accelerated" : "framebuffer", shutdown ? " (clean shutdown)" : "",
-		      gNvramDiag ? "intelxe-guard cleared" : "nvram-diag off", fWsOpens, fWsActive ? ", active" : "",
+		      fWsOpens, fWsActive ? ", active" : "",
 		      st == 2 ? accelFrames : 0);
 		return;
 	}
 	IOLockUnlock(fGuardLock);
-	if (shutdown) FBLOG("guard: shutdown before the desktop was steady: intelxe-guard stays (stage %d)", fGuardStage);
+	if (shutdown) FBLOG("guard: shutdown before the desktop was steady (stage %d)", fGuardStage);
 	else if (fGuardCall && !fStopping) thread_call_enter_delayed(fGuardCall, now + absNs(15000000000ull));
 }
 
@@ -6906,7 +6874,6 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fPCI = OSDynamicCast(IOPCIDevice, provider);
 	if (!fPCI) return false;
 	char dummy[8];
-	gNvramDiag = nvramDiagQuery();
 	fUma = fPCI->configRead16(2) == 0x7d55;
 	if (fUma) {
 		if (!bootArg("-intelxe_allow_mtl") || !bootArg("-intelxefb_allow_mtl") || bootArg("-intelxe_nofb") || bootArg("-intelxefb_off") || bootArg("-x")) return false;
@@ -7100,7 +7067,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 			ggttRelease();
 			OSSafeReleaseNULL(fIntelXe);
 		}
-		guardAbandon(); fGuardStage = 0;
+		fGuardStage = 0;
 		if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
 		OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
 		if (fDispLock) { IOLockFree(fDispLock); fDispLock = nullptr; }
@@ -7257,9 +7224,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	fEdidStopping = true;   // edidhpd: no new detection or retry from here on; one in flight holds fEdidLock throughout:
 	if (fEdidLock) { IOLockLock(fEdidLock); IOLockUnlock(fEdidLock); }   // done before fPipeBLock and the rest go
 	if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
-	if (fGuardStage) guardAbandon();   // unloaded on purpose: not a failed boot
 	fGuardStage = 0;
-	if (gNvramDiag) nvramWrite("intelxefb-shutdown", "2 IntelXeFB stop");
 	if (fIntelXe) (void)powerRegister(false);
 	if (fResumeCall) { thread_call_cancel(fResumeCall); while (!thread_call_free(fResumeCall)) { thread_call_cancel(fResumeCall); IOSleep(5); } fResumeCall = nullptr; }
 	if (fPmGuardCall) { thread_call_cancel(fPmGuardCall); while (!thread_call_free(fPmGuardCall)) { thread_call_cancel(fPmGuardCall); IOSleep(5); } fPmGuardCall = nullptr; }

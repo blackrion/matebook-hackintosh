@@ -178,6 +178,9 @@ static void testAdmissionExhaustive() {
 		in.ddiFuncCtl = 0x8A100006u;
 		in.msaMisc    = 0x00000041u;
 		in.pipeMisc   = 0x01000030u; // stale dither=1 must be cleaned to 0x01000020
+		{ auto bad = in; bad.dataM = 0; expectReject(bad, Reason::InvalidDataMN); }
+		{ auto bad = in; bad.dataN = 0; expectReject(bad, Reason::InvalidDataMN); }
+		{ auto bad = in; bad.transconf = kEnable; expectReject(bad, Reason::NotLive); }
 		Plan p = {};
 		assert(evaluateAdmission(in, p));
 		assert(p.reason == Reason::Already10Bpc);
@@ -229,6 +232,12 @@ struct MockHw {
 	bool failTransOnWait    = false;
 	bool stallFrames        = false;
 	bool injectUnderrun     = false;
+	bool irqAck = false;
+	uint32_t under = 7;
+	FifoSample sampleFifo(bool begin) {
+		if (begin) wr(kRegDePipeIir, kPipeFifoUnderrun);
+		return {rd(kRegDePipeIir), under};
+	}
 	bool dropDpcd           = false;
 	bool corruptDataMRead   = false;
 	bool dropTransStatePost = false;
@@ -318,6 +327,10 @@ struct MockHw {
 		}
 		if (injectUnderrun && (regs[kRegTransDdiFunc] & kFuncBpcMask) == kFuncBpc10) {
 			regs[kRegDePipeIir] |= kPipeFifoUnderrun;
+			if (irqAck) {
+				++under;
+				wr(kRegDePipeIir, kPipeFifoUnderrun);
+			}
 		}
 		return true;
 	}
@@ -350,7 +363,7 @@ static void testBspecSequenceHappyPathAndWake() {
 		[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 		[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 		[&](uint32_t ms) { return hw.waitVblank(ms); },
-		[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+		[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
 
 	assert(st.active && !st.rolledBack && !st.settled);
 	assert(st.reason == Reason::Ok && st.attempts == 1u && st.rollbacks == 0u);
@@ -402,8 +415,8 @@ static void testBspecSequenceHappyPathAndWake() {
 		[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 		[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 		[&](uint32_t ms) { return hw.waitVblank(ms); },
-		[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
-	assert(st.active && st.attempts == 1u && hw.regs[kRegPipeMisc] == 0x01000020u);
+		[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
+	assert(st.active && !st.settled && st.underBase == hw.under && st.attempts == 1u && hw.regs[kRegPipeMisc] == 0x01000020u);
 	assert(findWriteIdx(hw.writes, kRegTransconf, kEnable, 0u) == -1); // no transcoder bounce
 
 	// Sleep/wake case 2: firmware resets link to GOP 8-bpc -> cleanly re-applies 10-bpc
@@ -416,7 +429,7 @@ static void testBspecSequenceHappyPathAndWake() {
 		[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 		[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 		[&](uint32_t ms) { return hw.waitVblank(ms); },
-		[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+		[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
 	assert(st.active && st.attempts == 2u && st.rollbacks == 0u);
 	assert(hw.regs[kRegTransDdiFunc] == 0x8A100006u && hw.regs[kRegTransDataM1] == 0x7E765431u);
 }
@@ -441,7 +454,7 @@ static void testFaultInjectionAndAtomicRollback() {
 				return res;
 			},
 			[&](uint32_t ms) { return hw.waitVblank(ms); },
-			[&](uint32_t lanes) { return hw.checkDpcd(lanes); });
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); });
 
 		assert(!ok);
 		assert(!st.active && st.rolledBack && !st.settled);
@@ -465,7 +478,7 @@ static void testFaultInjectionAndAtomicRollback() {
 			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 			[&](uint32_t ms) { return hw.waitVblank(ms); },
-			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
 		assert(st.reason == Reason::RollbackLocked && st.rollbacks == 1u);
 	};
 
@@ -476,6 +489,7 @@ static void testFaultInjectionAndAtomicRollback() {
 	runFaultCase([](MockHw &hw) { hw.corruptDataMRead   = true; }, Reason::VerifyRegMismatch, true);
 	runFaultCase([](MockHw &hw) { hw.stallFrames        = true; }, Reason::VerifyFrameStall, true);
 	runFaultCase([](MockHw &hw) { hw.injectUnderrun     = true; }, Reason::VerifyUnderrun, true);
+	runFaultCase([](MockHw &hw) { hw.injectUnderrun = hw.irqAck = true; }, Reason::VerifyUnderrun, true);
 	runFaultCase([](MockHw &hw) { hw.injectUnderrun     = true; }, Reason::VerifyUnderrun, false); // 8-bit plane -> dither=0
 	runFaultCase([](MockHw &hw) { hw.dropDpcd           = true; }, Reason::VerifyDpcdLost, false);
 
@@ -487,7 +501,7 @@ static void testFaultInjectionAndAtomicRollback() {
 		[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 		[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 		[&](uint32_t ms) { return hw.waitVblank(ms); },
-		[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+		[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
 	assert(st.active && !st.settled);
 	assert(st.observeRuntime(st.activeSinceFrame + 120u, true));
 	assert(rollbackBpc10(st, Reason::RuntimeUnderrun, false,
@@ -503,6 +517,83 @@ static void testFaultInjectionAndAtomicRollback() {
 	assert(hw.regs[kRegPlaneCtl1]    == 0x82001408u);
 }
 
+static void testManagedCursorNeverReplaysSnapshot() {
+	for (bool fault : {false, true}) {
+		MockHw hw;
+		// The old enabled value can still read back before the park latches.
+		hw.regs[kRegCurCntr] = 0x10000027u;
+		hw.dropDpcd = fault;
+		State st = {};
+		st.cursorManaged = true;
+		const bool ok = applyBpc10(st, makeMatebookGoldenInput(), true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
+			[&](uint32_t ms) { return hw.waitVblank(ms); },
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); });
+		assert(ok != fault && hw.rd(kRegCurCntr) == 0);
+		assert(findWriteIdx(hw.writes, kRegCurPos, 0, 0) == -1);
+		assert(findWriteIdx(hw.writes, kRegCurCntr, ~0u, 0x10000027u) == -1);
+	}
+}
+
+static void testRollbackTimeouts() {
+	for (unsigned stage = 0; stage < 5; ++stage) {
+		MockHw hw;
+		hw.enableGopFixedVrrTg();
+		State st = {};
+		Plan p = {};
+		assert(evaluateAdmission(makeMatebookGoldenInput(), p));
+		st.saved = p.saved;
+		st.saved.vrrWasOn = true;
+		st.saved.vrrCtl = hw.rd(kRegTransVrrCtl);
+		st.active = true;
+		hw.failPlaneOffVblank = stage == 0;
+		hw.failVrrOffWait = stage == 1;
+		hw.failTransOffWait = stage == 2;
+		hw.failTransOnWait = stage == 3;
+		assert(!rollbackBpc10(st, Reason::RuntimeUnderrun, true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) {
+				if (stage == 4 && r == kRegTransVrrStatus && v == kVrrStatusEnLive) return false;
+				return hw.waitBits(r, m, v, us);
+			}, [&](uint32_t ms) { return hw.waitVblank(ms); }));
+		assert(!st.active && st.rolledBack && st.reason == Reason::RollbackFailed);
+		if (stage <= 1) assert(findWriteIdx(hw.writes, kRegTransconf, 0, 0) < 0);
+		if (stage <= 2) {
+			for (auto r : {kRegTransDdiFunc, kRegTransDataM1, kRegTransDataN1, kRegTransMsaMisc})
+				assert(findWriteIdx(hw.writes, r, 0, 0) < 0);
+		}
+	}
+}
+
+static void testInheritedLink() {
+	for (unsigned fault = 0; fault < 5; ++fault) {
+		MockHw hw;
+		auto in = makeMatebookGoldenInput();
+		in.ddiFuncCtl = hw.regs[kRegTransDdiFunc] = 0x8A100006u;
+		in.msaMisc = hw.regs[kRegTransMsaMisc] = 0x41u;
+		in.dataM = hw.regs[kRegTransDataM1] = 0x7E765431u;
+		hw.dropDpcd = fault == 1;
+		hw.stallFrames = fault == 2;
+		hw.dropTransStatePost = fault == 3;
+		if (fault == 4) ++hw.regs[kRegTransDataN1];
+		State st = {};
+		const bool ok = applyBpc10(st, in, true,
+			[&](uint32_t r) { return hw.rd(r); },
+			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
+			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
+			[&](uint32_t ms) { return hw.waitVblank(ms); },
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); });
+		assert(ok == (fault == 0) && st.active == ok && !st.settled && !st.saved.valid);
+		const Reason expected[] = {Reason::RollbackUnavailable, Reason::VerifyDpcdLost, Reason::VerifyFrameStall,
+		                           Reason::VerifyTransOff, Reason::VerifyRegMismatch};
+		assert(st.reason == expected[fault] && st.rollbacks == 0);
+		assert(findWriteIdx(hw.writes, kRegTransDdiFunc, 0, 0) < 0);
+	}
+}
+
 static void testSuspendBlankedWakeAndUnblankReapply() {
 	const AdmissionInput in = makeMatebookGoldenInput();
 	MockHw hw;
@@ -514,7 +605,7 @@ static void testSuspendBlankedWakeAndUnblankReapply() {
 			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 			[&](uint32_t ms) { return hw.waitVblank(ms); },
-			[&](uint32_t lanes) { return hw.checkDpcd(lanes); });
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); });
 	};
 
 	// 1. Reach active + settled 10-bpc before sleep
@@ -583,7 +674,7 @@ static void testGopFixedRrVrrTgUpgradeTimeoutAndRollback() {
 			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 			[&](uint32_t ms) { return hw.waitVblank(ms); },
-			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
 
 		assert(st.active && !st.rolledBack && st.reason == Reason::Ok && st.saved.vrrWasOn);
 		assert(hw.regs[kRegTransDdiFunc] == 0x8A100006u);
@@ -633,7 +724,7 @@ static void testGopFixedRrVrrTgUpgradeTimeoutAndRollback() {
 			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 			[&](uint32_t ms) { return hw.waitVblank(ms); },
-			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
 
 		assert(!st.active && st.rolledBack && st.reason == Reason::VrrOffTimeout && st.rollbacks == 1u);
 		assert(findWriteIdx(hw.writes, kRegTransconf, 0u, 0u) == -1);
@@ -651,7 +742,7 @@ static void testGopFixedRrVrrTgUpgradeTimeoutAndRollback() {
 			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 			[&](uint32_t ms) { return hw.waitVblank(ms); },
-			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
 		assert(st.reason == Reason::RollbackLocked && st.rollbacks == 1u);
 	}
 
@@ -674,7 +765,7 @@ static void testGopFixedRrVrrTgUpgradeTimeoutAndRollback() {
 				return res;
 			},
 			[&](uint32_t ms) { return hw.waitVblank(ms); },
-			[&](uint32_t lanes) { return hw.checkDpcd(lanes); });
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); });
 
 		assert(!ok && !st.active && st.rolledBack && st.reason == expectReason && st.rollbacks == 1u);
 		assert((hw.regs[kRegTransconf] & (kEnable | kTransconfState)) == (kEnable | kTransconfState));
@@ -708,7 +799,7 @@ static void testGopFixedRrVrrTgUpgradeTimeoutAndRollback() {
 			[&](uint32_t r, uint32_t v) { hw.wr(r, v); },
 			[&](uint32_t r, uint32_t m, uint32_t v, uint32_t us) { return hw.waitBits(r, m, v, us); },
 			[&](uint32_t ms) { return hw.waitVblank(ms); },
-			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }));
+			[&](uint32_t lanes) { return hw.checkDpcd(lanes); }, [&](bool begin) { return hw.sampleFifo(begin); }));
 		assert(st.active);
 
 		// Simulate VRR TG active again at the moment runtime rollback fires
@@ -744,6 +835,9 @@ int main() {
 	testAdmissionExhaustive();
 	testBspecSequenceHappyPathAndWake();
 	testFaultInjectionAndAtomicRollback();
+	testManagedCursorNeverReplaysSnapshot();
+	testRollbackTimeouts();
+	testInheritedLink();
 	testSuspendBlankedWakeAndUnblankReapply();
 	testGopFixedRrVrrTgUpgradeTimeoutAndRollback();
 	puts("bpc10_test OK");
