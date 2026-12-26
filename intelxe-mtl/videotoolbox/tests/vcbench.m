@@ -30,7 +30,9 @@ static void cb(void *a, void *b, OSStatus st, VTDecodeInfoFlags f, CVImageBuffer
 		if (g_dump) { char fn[1024]; snprintf(fn, sizeof fn, "%s/%lld.yuv", g_dump, pts.value); df = fopen(fn, "wb"); }
 		for (size_t p = 0; p < CVPixelBufferGetPlaneCount(img); p++) {
 			const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(img, p);
-			size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(img, p), rows = CVPixelBufferGetHeightOfPlane(img, p), wb = CVPixelBufferGetWidthOfPlane(img, p) * (p ? 2 : 1);
+			const OSType fmt = CVPixelBufferGetPixelFormatType(img);
+			const size_t bps = fmt == 'x420' || fmt == 'xf20' ? 2 : 1;
+			size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(img, p), rows = CVPixelBufferGetHeightOfPlane(img, p), wb = CVPixelBufferGetWidthOfPlane(img, p) * (p ? 2 : 1) * bps;
 			for (size_t y = 0; y < rows; y++) for (size_t x = 0; x < wb; x++) { hsh ^= base[y * bpr + x]; hsh *= 1099511628211ull; }
 			if (df) for (size_t y = 0; y < rows; y++) fwrite(base + y * bpr, 1, wb, df);
 		}
@@ -47,8 +49,10 @@ static double now(void) { return CFAbsoluteTimeGetCurrent(); }
 
 int main(int argc, char **argv) {
 	@autoreleasepool {
-		if (argc < 5) { fprintf(stderr, "usage: vcbench DIR SECONDS one|new|flush none|nv12|bgra [async 0|1]\n"); return 2; }
-		id<MTLDevice> dev = getenv("VCB_NOMETAL") ? nil : MTLCreateSystemDefaultDevice(); printf("metal %s\n", dev ? dev.name.UTF8String : "-");
+		int metal = argc > 1 && !strcmp(argv[argc - 1], "--metal");
+		if (metal) argc--;
+		if (argc < 5) { fprintf(stderr, "usage: vcbench DIR SECONDS one|new|flush none|nv12|bgra [async 0|1] [--metal]\n"); return 2; }
+		id<MTLDevice> dev = !metal && getenv("VCB_NOMETAL") ? nil : MTLCreateSystemDefaultDevice(); printf("metal %s\n", dev ? dev.name.UTF8String : "-");
 		// the codec comes from the folder's name (h264_2k, h265_4k): "." is resolved first
 		char rp[PATH_MAX];
 		NSString *dir = @(realpath(argv[1], rp) ? rp : argv[1]); double secs = atof(argv[2]); const char *mode = argv[3], *fmt = argv[4];

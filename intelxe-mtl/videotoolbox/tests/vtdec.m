@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// vtdec <movie> [frames] [--register <decoder binary>] [--lib <libintelxeav1dec.dylib>] [--md5] [--async] [--quiet]:
+// vtdec <movie> [frames] [--metal] [--register <decoder binary>] [--lib <libintelxeav1dec.dylib>] [--md5] [--async] [--quiet]:
 // decode a movie's video track through VTDecompressionSession (hardware decoder required), report which decoder ran
 // (hardware or not), frames, a checksum per frame, the time and the CPU it took.
 // --register: register the given decoder binary's IntelXeAV1_CreateInstance for av01 in this process (stage S1(a)).
@@ -17,12 +17,17 @@
 #include <sys/resource.h>
 #include <CommonCrypto/CommonDigest.h>
 extern OSStatus VTRegisterVideoDecoderWithInfo(FourCharCode, CFDictionaryRef, void *);
-static int frames, bad, md5, quiet;
+static _Atomic int frames, bad;
+static int md5, quiet, metadata;
 static void cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f, CVImageBufferRef img, CMTime pts, CMTime dur) {
 	if (st || !img) { if (st || !(f & kVTDecodeInfo_FrameDropped)) { bad++; if (bad < 4 && !quiet) printf("  frame error %d\n", (int)st); } return; }
-	frames++;
-	if (md5 || (frames <= 2 && !quiet)) {
-		CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+	int frame = ++frames;
+	if (frame == 1 && metadata) {
+		NSDictionary *a = CFBridgingRelease(CVBufferCopyAttachments(img, kCVAttachmentMode_ShouldPropagate));
+		printf("attachments: %s\n", a ? a.description.UTF8String : "(none)");
+	}
+	if (md5 || (frame <= 2 && !quiet)) {
+		if (CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly)) { bad++; return; }
 		unsigned char h[16]; CC_MD5_CTX c; CC_MD5_Init(&c);
 		const OSType pf = CVPixelBufferGetPixelFormatType(img);
 		const int ten = pf == 'x420' || pf == 'xf20';
@@ -33,10 +38,12 @@ static void cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f, CVImageBu
 		}
 		CC_MD5_Final(h, &c);
 		const uint8_t *y0 = CVPixelBufferGetBaseAddressOfPlane(img, 0);
-		printf("%s frame %d pts %lld %zux%zu fmt %.4s Y[0]=%u md5 ", md5 ? "" : " ", frames, CMTIME_IS_VALID(pts) ? pts.value : -1,
+		flockfile(stdout);
+		printf("%s frame %d pts %lld %zux%zu fmt %.4s Y[0]=%u md5 ", md5 ? "" : " ", frame, CMTIME_IS_NUMERIC(pts) ? pts.value : -1,
 		       CVPixelBufferGetWidth(img), CVPixelBufferGetHeight(img), (char *)&(uint32_t){ CFSwapInt32HostToBig(pf) }, y0 ? y0[0] : 0);
 		for (int i = 0; i < 16; i++) printf("%02x", h[i]);
 		printf("\n");
+		funlockfile(stdout);
 		CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
 	}
 }
@@ -52,17 +59,21 @@ static void reg(void *h, const char *sym, FourCharCode codec, NSString *cid) {
 }
 #include "pickdev.h"
 int main(int argc, char **argv) { @autoreleasepool {
-	if (getenv("VT_INTELXE_METAL")) { id<MTLDevice> d = mtl_pick_intelxe(); printf("metal: %s\n", d ? d.name.UTF8String : "none"); }
-	if (argc < 2) { printf("usage: vtdec <movie> [frames] [--register bin] [--lib libintelxeav1dec.dylib] [--md5] [--async] [--quiet]\n"); return 2; }
+	if (argc < 2) { printf("usage: vtdec <movie> [frames] [--metal] [--metadata] [--register bin] [--lib libintelxeav1dec.dylib] [--md5] [--async] [--quiet]\n"); return 2; }
+	int metal = getenv("VT_INTELXE_METAL") != NULL;
 	int max = 60, async = 0; const char *registered = NULL, *lib = NULL;
 	for (int a = 2; a < argc; a++) {
 		if (!strcmp(argv[a], "--register") && a + 1 < argc) registered = argv[++a];
 		else if (!strcmp(argv[a], "--lib") && a + 1 < argc) lib = argv[++a];
 		else if (!strcmp(argv[a], "--md5")) md5 = 1;
+		else if (!strcmp(argv[a], "--metal")) metal = 1;
+		else if (!strcmp(argv[a], "--metadata")) metadata = 1;
 		else if (!strcmp(argv[a], "--async")) async = 1;
 		else if (!strcmp(argv[a], "--quiet")) quiet = 1;
-		else max = atoi(argv[a]);
+		else if (atoi(argv[a]) > 0) max = atoi(argv[a]);
+		else { fprintf(stderr, "bad argument: %s\n", argv[a]); return 2; }
 	}
+	if (metal) { id<MTLDevice> d = mtl_pick_intelxe(); printf("metal: %s\n", d ? d.name.UTF8String : "none"); }
 	if (registered) {
 		void *h = dlopen(registered, RTLD_NOW); void *f = h ? dlsym(h, "IntelXeAV1_CreateInstance") : NULL;
 		NSDictionary *info = @{ @"CMClassImplementationID": @"io.github.yusufklncc.intelxe.videodecoder.av1", @"VTIsHardwareAccelerated": @YES, @"VTRating": @1000 };
@@ -109,17 +120,25 @@ int main(int argc, char **argv) { @autoreleasepool {
 			if (!st) VTSessionCopyProperty(s, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
 			printf("session (%.4s, hardware required) -> %d, using hardware %s\n", (char *)&(uint32_t){ CFSwapInt32HostToBig(CMFormatDescriptionGetMediaSubType(fd)) },
 			       (int)st, hw == kCFBooleanTrue ? "yes" : "no");
-			if (st) return 1;
+			if (hw) CFRelease(hw);
+			if (st) { CFRelease(sb); return 1; }
 			t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); c0 = cpu_ns();   // from the first sample: the session's start is not counted
 		}
 		if (!CMSampleBufferGetNumSamples(sb)) continue;
-		VTDecompressionSessionDecodeFrame(s, sb, async ? kVTDecodeFrame_EnableAsynchronousDecompression : 0, NULL, NULL); sent++;
+		OSStatus st = VTDecompressionSessionDecodeFrame(s, sb, async ? kVTDecodeFrame_EnableAsynchronousDecompression : 0, NULL, NULL);
+		if (st) { if (++bad <= 3) fprintf(stderr, "DecodeFrame %d -> %d\n", sent, (int)st); }
+		sent++;
 	}
-	if (s) VTDecompressionSessionWaitForAsynchronousFrames(s);
+	if (s && VTDecompressionSessionWaitForAsynchronousFrames(s)) bad++;
+	if (r.status == AVAssetReaderStatusFailed) { fprintf(stderr, "reader: %s\n", r.error.description.UTF8String); bad++; }
 	const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c1 = cpu_ns();
 	if (s) { VTDecompressionSessionInvalidate(s); CFRelease(s); }
 	const double wall = (t1 - t0) / 1e6;
 	if (!quiet) printf("%d samples sent, %d frames out, %d errors, %.1f ms\n", sent, frames, bad, wall);
+	if (metal && !last_stats) {
+		void *h = dlopen("/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib", RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
+		if (h) last_stats = (int (*)(char *, size_t))dlsym(h, "IntelXeDec_LastStats");
+	}
 	if (last_stats) {
 		char line[1024] = "";
 		last_stats(line, sizeof line);
@@ -127,4 +146,4 @@ int main(int argc, char **argv) { @autoreleasepool {
 	}
 	printf("RESULT frames %d errors %d samples %d wall_ms %.1f ms_per_frame %.3f cpu_pct %.0f\n", frames, bad, sent, wall,
 	       frames ? wall / frames : 0.0, wall > 0 ? 100.0 * (c1 - c0) / 1e6 / wall : 0.0);
-	return 0; } }
+	return bad || !frames; } }

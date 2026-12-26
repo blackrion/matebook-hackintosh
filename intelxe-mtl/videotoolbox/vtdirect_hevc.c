@@ -845,6 +845,7 @@ static int is_vcl(int t) { return (t >= 0 && t <= 9) || (t >= 16 && t <= 21); }
 // the lengths do not add up or a NAL unit has no header (empty NAL units are skipped)
 typedef struct { const uint8_t *p; size_t n, o; int ls; } NalIt;
 static int nal_next(NalIt *it, const uint8_t **nal, size_t *len) {
+	if (it->ls != 1 && it->ls != 2 && it->ls != 4) return -1;
 	while (it->o < it->n) {
 		if (it->n - it->o < (size_t)it->ls) return -1;
 		size_t l = 0;
@@ -876,8 +877,8 @@ int hevcd_parse_hvcc(HevcDState *s, const uint8_t *c, size_t n) {
 	// HEVCDecoderConfigurationRecord: 22 bytes of profile / format fields (lengthSizeMinusOne in the low bits of byte
 	// 21), numOfArrays, then per array: type byte, 16-bit numNalus, (16-bit length, NAL unit)...
 	if (n < 23 || c[0] != 1) return fail(s, HEVCD_ERROR, "hvcC");
-	s->nal_length_size = (c[21] & 3) + 1;
-	if (s->nal_length_size == 3) return fail(s, HEVCD_ERROR, "hvcC lengthSizeMinusOne");
+	const int ls = (c[21] & 3) + 1;
+	if (ls == 3) return fail(s, HEVCD_ERROR, "hvcC lengthSizeMinusOne");
 	size_t o = 23;
 	for (int a = 0; a < c[22]; a++) {
 		if (o + 3 > n) return fail(s, HEVCD_ERROR, "hvcC truncated");
@@ -893,6 +894,7 @@ int hevcd_parse_hvcc(HevcDState *s, const uint8_t *c, size_t n) {
 			o += len;
 		}
 	}
+	s->nal_length_size = ls;
 	return HEVCD_NO_PICTURE;
 }
 

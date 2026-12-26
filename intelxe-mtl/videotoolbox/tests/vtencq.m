@@ -32,13 +32,13 @@
 // a * after the fps marks).
 // Upload A/B (the IntelXe encoder's INTELXEVENC_UPLOAD): --upload copy,import encodes every pattern once per mode in
 // this process (setenv before each session; a mode written MODE:N also sets INTELXEVENC_ASYNC=N, e.g. import:4) and prints, under each pattern row, the mode, the stream's checksum (FNV-1a
-// over sample timing, payload and the format description's atoms) and, with --lib, the encoder's own statistics line
-// (IntelXeVEnc_LastStats: fps, CPU ms per frame for the upload and the encode call, copy engine uploads, fallbacks,
+// over sample timing, payload and the format description's atoms) and, with --lib or --metal, the encoder's statistics
+// (IntelXeVEnc_LastStats: fps, elapsed ms per frame for the upload and the encode call, copy engine uploads, fallbacks,
 // imports, evictions); a stream equal to the first mode's reuses its decode, one that differs is flagged, and the last
 // line says whether every mode gave the same streams and the speed ratio. --ring K fills K pool buffers before the clock
 // starts and hands them over in turn (frame i shows source frame i % K): encoder throughput without the client's
 // per-frame fill. --nodecode skips the PSNR decode (speed only).
-// Exit status: 0 when every pattern encoded and decoded every frame without errors, 1 otherwise, 2 on usage errors.
+// Exit status: 0 on success, 1 on frame errors, 2 on usage errors, 3 when the requested bit rate was rejected.
 // (Not tools/quality/vtencq.m, the encode driver for raw files that rd.sh runs: this one needs no source files.)
 // Build (frameworks only; x86_64 for the B580 machine, arm64 to run Apple's encoders as a reference):
 //   clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc vtencq.m -framework Foundation -framework CoreMedia \
@@ -375,10 +375,11 @@ typedef struct {
 typedef struct {
 	long frames_out, keys, bytes, enc_err, enc_drop, dec_err, dec_missing; double mse[3], minY, secs; int dec_hw, ok, decoded;
 	uint64_t stream;               // FNV-1a over every sample's timing and payload, in output order
-	char stats[512];               // the encoder's own line (IntelXeVEnc_LastStats, --lib only)
+	OSStatus rate_status;
+	char stats[512];               // IntelXeVEnc_LastStats from --lib or the already loaded Metal plug-in
 } Result;
 
-static int (*lib_stats)(char *, size_t);   // IntelXeVEnc_LastStats of the --lib encoder
+static int (*lib_stats)(char *, size_t);
 
 // ref: an earlier run of the same pattern (another --upload mode); when its stream is the same, its decode is reused
 static int run_pattern(const Opts *o, int pat, Result *res, int first, const Result *ref) {
@@ -429,8 +430,13 @@ static int run_pattern(const Opts *o, int pat, Result *res, int first, const Res
 	SET(kVTCompressionPropertyKey_AllowFrameReordering, o->reorder ? @YES : @NO);
 	SET(kVTCompressionPropertyKey_ExpectedFrameRate, @(FPS));
 	if (o->keyint) SET(kVTCompressionPropertyKey_MaxKeyFrameInterval, @(o->keyint));
-	if (o->cbr) SET(kVTCompressionPropertyKey_ConstantBitRate, @(o->bitrate));
-	else SET(kVTCompressionPropertyKey_AverageBitRate, @(o->bitrate));
+	// A rejected target can still produce a complete stream (e.g. AV1 without VBR).
+	// Keep measuring that stream, but never pass it off as the requested rate mode.
+	CFStringRef rate_key = o->cbr ? kVTCompressionPropertyKey_ConstantBitRate : kVTCompressionPropertyKey_AverageBitRate;
+	res->rate_status = VTSessionSetProperty(s, rate_key, (__bridge CFTypeRef)@(o->bitrate));
+	if (res->rate_status)
+		fprintf(stderr, "RATE rejected pattern=%s property=%s status=%d\n", pat_names[pat],
+		        o->cbr ? "ConstantBitRate" : "AverageBitRate", (int)res->rate_status);
 	if (o->codec == 'hvc1') SET(kVTCompressionPropertyKey_ProfileLevel, TEN ? (__bridge id)kVTProfileLevel_HEVC_Main10_AutoLevel : (__bridge id)kVTProfileLevel_HEVC_Main_AutoLevel);
 	if (o->codec == 'avc1') SET(kVTCompressionPropertyKey_ProfileLevel, (__bridge id)kVTProfileLevel_H264_High_AutoLevel);
 	SET(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
@@ -459,6 +465,7 @@ static int run_pattern(const Opts *o, int pat, Result *res, int first, const Res
 		for (int y = 0; y < H / 2; y++) memcpy(uvp + y * uvpitch, f + src.ysz + (size_t)y * W * src.bps, W * src.bps);
 		CVPixelBufferUnlockBaseAddress(ring[i], 0);
 	}
+	const uint64_t cpu0 = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
 	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	for (int i = 0; i < o->nframes && !res->enc_err; i++) {
 		CVPixelBufferRef pb = NULL;
@@ -482,11 +489,17 @@ static int run_pattern(const Opts *o, int pat, Result *res, int first, const Res
 	}
 	r = VTCompressionSessionCompleteFrames(s, kCMTimeInvalid);
 	const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	const uint64_t cpu1 = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
 	if (r) { fprintf(stderr, "CompleteFrames -> %d\n", (int)r); res->enc_err++; }
 	VTCompressionSessionInvalidate(s); CFRelease(s);
 	for (int i = 0; i < src.ring; i++) if (ring[i]) CVPixelBufferRelease(ring[i]);
 	CVPixelBufferPoolRelease(pool);
 	res->secs = (t1 - t0) / 1e9;
+	if (o->upload && !lib_stats) {
+		// Metal can load the codec lazily. Only observe the already registered library.
+		void *h = dlopen("/Library/GPUBundles/nvmtl/libintelxevenc.dylib", RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
+		if (h) lib_stats = (int (*)(char *, size_t))dlsym(h, "IntelXeVEnc_LastStats");
+	}
 	if (lib_stats) lib_stats(res->stats, sizeof res->stats);
 	res->enc_err += eo.errors; res->enc_drop = eo.dropped;
 	const CFIndex ns = CFArrayGetCount(eo.samples);
@@ -588,6 +601,8 @@ static int run_pattern(const Opts *o, int pat, Result *res, int first, const Res
 	if (o->upload || res->stats[0])
 		printf("  %-7s stream %016llx%s%s%s\n", o->upload ? o->upload : "", (unsigned long long)res->stream, reuse ? " (same stream: decode reused)" : "",
 		       res->stats[0] ? " | " : "", res->stats);
+	if (o->upload && ns)
+		printf("  %s process_cpu_ms_per_frame=%.4f\n", o->upload, (cpu1 - cpu0) / 1e6 / ns);
 	fflush(stdout);
 
 	CFRelease(eo.samples);
@@ -649,7 +664,7 @@ int main(int argc, char **argv) {
 		if (o.dec_mode < 0) o.dec_mode = o.codec == 'av01' ? 0 : 2;
 		if (o.dump) mkdir(o.dump, 0755);
 
-		// IntelXe's AV1 encoder is registered only when asked for (IntelXeVEnc_Register reads this, in-process)
+		// Include AV1 explicitly for older IntelXe builds that did not register it by default.
 		if (o.codec == 'av01' && !getenv("INTELXEVENC_CODECS")) setenv("INTELXEVENC_CODECS", "hevc,h264,av1", 1);
 		if (lib) {
 			void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
@@ -678,10 +693,11 @@ int main(int argc, char **argv) {
 			char *dup = strdup(pats), *save = NULL;
 			for (char *t = strtok_r(dup, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
 				int k = 0; while (k < P_COUNT && strcmp(t, pat_names[k])) k++;
-				if (k == P_COUNT) { fprintf(stderr, "vtencq: no pattern %s\n", t); return 2; }
+				if (k == P_COUNT || nsel == P_COUNT) { fprintf(stderr, "vtencq: invalid pattern list at %s\n", t); return 2; }
 				sel[nsel++] = k;
 			}
 			free(dup);
+			if (!nsel) { usage(); return 2; }
 		} else for (int k = 0; k < P_COUNT; k++) sel[nsel++] = k;
 
 		printf("vtencq: %s %dx%d %s, %d frames per pattern at %.3g fps, %s %.0f kbit/s, %s, decoder %s, VTIsHardwareDecodeSupported %d\n",
@@ -693,7 +709,7 @@ int main(int argc, char **argv) {
 		if (updup) { char *save = NULL; for (char *t = strtok_r(updup, ",", &save); t && nmodes < 4; t = strtok_r(NULL, ",", &save)) modes[nmodes++] = t; }
 		if (!nmodes) modes[nmodes++] = NULL;
 		char *async0 = getenv("INTELXEVENC_ASYNC") ? strdup(getenv("INTELXEVENC_ASYNC")) : NULL;   // restored for modes without :N
-		int fails = 0, printed = 0, differ = 0;
+		int fails = 0, printed = 0, differ = 0, rejected = 0;
 		Result tot[4]; double mse_sum[4][3]; int with_psnr[4];
 		for (int m = 0; m < 4; m++) { memset(&tot[m], 0, sizeof tot[m]); tot[m].minY = 99.99; mse_sum[m][0] = mse_sum[m][1] = mse_sum[m][2] = 0; with_psnr[m] = 0; }
 		for (int k = 0; k < nsel; k++) {
@@ -713,6 +729,7 @@ int main(int argc, char **argv) {
 				printed = 1;
 				if (rc < 0) return 1;
 				fails += rc;
+				rejected |= res.rate_status != 0;
 				if (!m) first_res = res;
 				else if (res.stream != first_res.stream) {
 					differ++;
@@ -745,7 +762,7 @@ int main(int argc, char **argv) {
 			printf("\n");
 		}
 		free(updup); free(async0);
-		printf("%s\n", fails ? "RESULT: errors (see err/miss)" : "RESULT: ok");
-		return fails ? 1 : 0;
+		printf("%s\n", fails ? "RESULT: errors (see err/miss)" : rejected ? "RESULT: frames ok, rate rejected" : "RESULT: ok");
+		return fails ? 1 : rejected ? 3 : 0;
 	}
 }

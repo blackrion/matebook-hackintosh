@@ -373,6 +373,7 @@ static int nal_type_of(const uint8_t *nal) { return nal[0] & 0x1f; }
 // the lengths do not add up (empty NAL units are skipped)
 typedef struct { const uint8_t *p; size_t n, o; int ls; } NalIt;
 static int nal_next(NalIt *it, const uint8_t **nal, size_t *len) {
+	if (it->ls != 1 && it->ls != 2 && it->ls != 4) return -1;
 	while (it->o < it->n) {
 		if (it->n - it->o < (size_t)it->ls) return -1;
 		size_t l = 0;
@@ -396,7 +397,8 @@ int h264d_parse_avcc(H264DState *s, const uint8_t *c, size_t n) {
 	// AVCDecoderConfigurationRecord: version, profile, compatibility, level, 6 bits + lengthSizeMinusOne,
 	// 3 bits + numOfSequenceParameterSets, (16-bit length, SPS)..., numOfPictureParameterSets, (16-bit length, PPS)...
 	if (n < 7 || c[0] != 1) return fail(s, H264D_ERROR, "avcC");
-	s->nal_length_size = (c[4] & 3) + 1;
+	const int ls = (c[4] & 3) + 1;
+	if (ls == 3) return fail(s, H264D_ERROR, "avcC lengthSizeMinusOne");
 	size_t o = 5;
 	for (int list = 0; list < 2; list++) {
 		if (o >= n) return fail(s, H264D_ERROR, "avcC truncated");
@@ -413,6 +415,7 @@ int h264d_parse_avcc(H264DState *s, const uint8_t *c, size_t n) {
 			o += len;
 		}
 	}
+	s->nal_length_size = ls;
 	return H264D_NO_PICTURE;
 }
 
