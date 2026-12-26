@@ -5,6 +5,8 @@
 // --register: register the given decoder binary's IntelXeAV1_CreateInstance for av01 in this process (stage S1(a)).
 // --lib: register a test build's decoders (AV1, H.264, HEVC, VP9) in this process, nothing installed; at the end its
 //        statistics line (IntelXeDec_LastStats: which path decoded, fps, CPU and wall ms per DecodeFrame, latency).
+// --metadata: first output's propagated CICP codes, aspect ratio and static HDR bytes.
+// --config-only: keep the codec configuration atom, stripping container display tags from both session and samples.
 // --md5: a line per output picture: "frame N pts P WxH fmt F Y[0]=y md5 M" (the visible planes; H.264 / HEVC come in
 //        decode order, so two runs compare line by line). --async: kVTDecodeFrame_EnableAsynchronousDecompression (as
 //        AVFoundation decodes; the default waits for each picture). frames: how many samples (default 60).
@@ -19,13 +21,34 @@
 extern OSStatus VTRegisterVideoDecoderWithInfo(FourCharCode, CFDictionaryRef, void *);
 static _Atomic int frames, bad;
 static int md5, quiet, metadata;
+static void print_hdr(CFDictionaryRef a, CFStringRef key, CFIndex size) {
+	CFDataRef d = a ? CFDictionaryGetValue(a, key) : NULL;
+	if (!d) { printf("-"); return; }
+	if (CFGetTypeID(d) != CFDataGetTypeID() || CFDataGetLength(d) != size) { printf("invalid"); return; }
+	for (CFIndex i = 0; i < size; i++) printf("%02x", CFDataGetBytePtr(d)[i]);
+}
+
+static void print_metadata(CVImageBufferRef img) {
+	NSDictionary *a = CFBridgingRelease(CVBufferCopyAttachments(img, kCVAttachmentMode_ShouldPropagate));
+	NSDictionary *sar = a[(id)kCVImageBufferPixelAspectRatioKey];
+	flockfile(stdout);
+	printf("METADATA primaries=%d transfer=%d matrix=%d sar=%d/%d mdcv=",
+	       CVColorPrimariesGetIntegerCodePointForString((__bridge CFStringRef)a[(id)kCVImageBufferColorPrimariesKey]),
+	       CVTransferFunctionGetIntegerCodePointForString((__bridge CFStringRef)a[(id)kCVImageBufferTransferFunctionKey]),
+	       CVYCbCrMatrixGetIntegerCodePointForString((__bridge CFStringRef)a[(id)kCVImageBufferYCbCrMatrixKey]),
+	       [sar[(id)kCVImageBufferPixelAspectRatioHorizontalSpacingKey] intValue],
+	       [sar[(id)kCVImageBufferPixelAspectRatioVerticalSpacingKey] intValue]);
+	print_hdr((__bridge CFDictionaryRef)a, kCVImageBufferMasteringDisplayColorVolumeKey, 24);
+	printf(" clli=");
+	print_hdr((__bridge CFDictionaryRef)a, kCVImageBufferContentLightLevelInfoKey, 4);
+	printf("\n");
+	funlockfile(stdout);
+}
+
 static void cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f, CVImageBufferRef img, CMTime pts, CMTime dur) {
 	if (st || !img) { if (st || !(f & kVTDecodeInfo_FrameDropped)) { bad++; if (bad < 4 && !quiet) printf("  frame error %d\n", (int)st); } return; }
 	int frame = ++frames;
-	if (frame == 1 && metadata) {
-		NSDictionary *a = CFBridgingRelease(CVBufferCopyAttachments(img, kCVAttachmentMode_ShouldPropagate));
-		printf("attachments: %s\n", a ? a.description.UTF8String : "(none)");
-	}
+	if (frame == 1 && metadata) print_metadata(img);
 	if (md5 || (frame <= 2 && !quiet)) {
 		if (CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly)) { bad++; return; }
 		unsigned char h[16]; CC_MD5_CTX c; CC_MD5_Init(&c);
@@ -59,8 +82,9 @@ static void reg(void *h, const char *sym, FourCharCode codec, NSString *cid) {
 }
 #include "pickdev.h"
 int main(int argc, char **argv) { @autoreleasepool {
-	if (argc < 2) { printf("usage: vtdec <movie> [frames] [--metal] [--metadata] [--register bin] [--lib libintelxeav1dec.dylib] [--md5] [--async] [--quiet]\n"); return 2; }
+	if (argc < 2) { printf("usage: vtdec <movie> [frames] [--metal] [--metadata] [--config-only] [--register bin] [--lib libintelxeav1dec.dylib] [--md5] [--async] [--quiet]\n"); return 2; }
 	int metal = getenv("VT_INTELXE_METAL") != NULL;
+	int config_only = 0;
 	int max = 60, async = 0; const char *registered = NULL, *lib = NULL;
 	for (int a = 2; a < argc; a++) {
 		if (!strcmp(argv[a], "--register") && a + 1 < argc) registered = argv[++a];
@@ -68,6 +92,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 		else if (!strcmp(argv[a], "--md5")) md5 = 1;
 		else if (!strcmp(argv[a], "--metal")) metal = 1;
 		else if (!strcmp(argv[a], "--metadata")) metadata = 1;
+		else if (!strcmp(argv[a], "--config-only")) config_only = 1;
 		else if (!strcmp(argv[a], "--async")) async = 1;
 		else if (!strcmp(argv[a], "--quiet")) quiet = 1;
 		else if (atoi(argv[a]) > 0) max = atoi(argv[a]);
@@ -112,6 +137,17 @@ int main(int argc, char **argv) { @autoreleasepool {
 		if (!CMSampleBufferGetNumSamples(sb) || !CMSampleBufferGetFormatDescription(sb)) continue;
 		if (!s) {
 			fd = (CMVideoFormatDescriptionRef)CMSampleBufferGetFormatDescription(sb);
+			if (config_only) {
+				const FourCharCode codec = CMFormatDescriptionGetMediaSubType(fd);
+				NSString *key = codec == 'avc1' ? @"avcC" : codec == 'av01' ? @"av1C" : codec == 'vp09' ? @"vpcC" : @"hvcC";
+				NSDictionary *atoms = (__bridge NSDictionary *)CMFormatDescriptionGetExtension(fd, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+				if (!atoms[key]) { fprintf(stderr, "missing codec configuration\n"); CFRelease(sb); return 1; }
+				NSDictionary *ext = @{ (id)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: @{ key: atoms[key] } };
+				CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fd);
+				if (CMVideoFormatDescriptionCreate(NULL, codec, dim.width, dim.height, (__bridge CFDictionaryRef)ext, &fd)) {
+					fprintf(stderr, "could not make config-only description\n"); CFRelease(sb); return 1;
+				}
+			}
 			NSDictionary *spec = getenv("VTDEC_NOSPEC") ? nil : @{ (id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES };
 			if (getenv("VTDEC_FD")) printf("format: %s\n", [[(__bridge id)fd description] UTF8String]);
 			VTDecompressionOutputCallbackRecord rec = { (VTDecompressionOutputCallback)cb, NULL };
@@ -121,10 +157,20 @@ int main(int argc, char **argv) { @autoreleasepool {
 			printf("session (%.4s, hardware required) -> %d, using hardware %s\n", (char *)&(uint32_t){ CFSwapInt32HostToBig(CMFormatDescriptionGetMediaSubType(fd)) },
 			       (int)st, hw == kCFBooleanTrue ? "yes" : "no");
 			if (hw) CFRelease(hw);
-			if (st) { CFRelease(sb); return 1; }
+			if (st) { if (config_only) CFRelease(fd); CFRelease(sb); return 1; }
 			t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); c0 = cpu_ns();   // from the first sample: the session's start is not counted
 		}
-		if (!CMSampleBufferGetNumSamples(sb)) continue;
+		if (config_only) {
+			CMSampleTimingInfo ti;
+			size_t size = CMSampleBufferGetTotalSampleSize(sb);
+			CMSampleBufferRef plain = NULL;
+			if (CMSampleBufferGetNumSamples(sb) != 1 || CMSampleBufferGetSampleTimingInfo(sb, 0, &ti) ||
+			    CMSampleBufferCreateReady(NULL, CMSampleBufferGetDataBuffer(sb), fd, 1, 1, &ti, 1, &size, &plain)) {
+				fprintf(stderr, "could not make config-only sample\n"); bad++; continue;
+			}
+			CFRelease(sb);
+			sb = plain;
+		}
 		OSStatus st = VTDecompressionSessionDecodeFrame(s, sb, async ? kVTDecodeFrame_EnableAsynchronousDecompression : 0, NULL, NULL);
 		if (st) { if (++bad <= 3) fprintf(stderr, "DecodeFrame %d -> %d\n", sent, (int)st); }
 		sent++;
@@ -133,6 +179,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 	if (r.status == AVAssetReaderStatusFailed) { fprintf(stderr, "reader: %s\n", r.error.description.UTF8String); bad++; }
 	const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c1 = cpu_ns();
 	if (s) { VTDecompressionSessionInvalidate(s); CFRelease(s); }
+	if (config_only && fd) CFRelease(fd);
 	const double wall = (t1 - t0) / 1e6;
 	if (!quiet) printf("%d samples sent, %d frames out, %d errors, %.1f ms\n", sent, frames, bad, wall);
 	if (metal && !last_stats) {

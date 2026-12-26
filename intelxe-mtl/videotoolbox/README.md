@@ -19,16 +19,136 @@ files: `/Library/GPUBundles/nvmtl/libintelxeav1dec.dylib`, `libintelxevenc.dylib
 
 ## Meteor Lake (`8086:7D55`) status
 
-On Meteor Lake Xe_LPM+ (Media GT1, GuC 70.53.0 `mtl_guc_70.bin` + HuC 8.5.4 `mtl_huc_gsc.bin`; see [`docs/platforms/mtl/README.md`](../docs/platforms/mtl/README.md)):
+**Measured on 2026-12-26** on a MateBook 14 2024, macOS 26.7.3 (25G342), [Intel Xe_LPM+ Media GT1](../docs/platforms/mtl/README.md)
+(GuC 70.53.0 and HuC 8.5.4 platform baseline).
+All live rows below used in-process Metal registration and the **installed** nvmtl libraries. The decoder, encoder
+and ANV SHA-256 prefixes were `b4e2cadc6119`, `5b2757f04eb2` and `a7813ad12878`. The source changes below
+still need a build with the patched FFmpeg development prefix and a separate hardware run of those dylibs.
+The later B580 and M1 Pro sections are separate references.
 
-- **Verified on hardware (`metal-first`)**: 1080p H.264 hardware encode + decode roundtrip succeeds once `NVMTLDriver.bundle` is initialized in-process (both encoder and decoder report hardware acceleration active).
-- **Known gap (cold `direct` VT session)**: a standalone process that calls `VTCompressionSessionCreate` before loading `NVMTLDriver.bundle` still fails with `-12908` because macOS does not load third-party unsigned codec plug-ins from `/Library/Video/Plug-Ins` on cold discovery (`videotoolbox/tests/vt_cold_registration.c` isolates this behavior).
-- **Open validation**: full HEVC / AV1 / VP9 bit-exact decode conformance, BD-rate encode quality, and S0ix media resume remain open on MTL; the detailed measurements below are from the upstream **Arc B580** baseline.
+### Hardware encode
+
+1920×1080 at 30 fps, 120 frames each of gradient, noise, text and scroll, with reordering. IntelXe hardware
+encoder IDs were requested explicitly. H.264 and HEVC used Apple's software decoder. AV1 used `--decoder any`
+and reported hardware decode. Rates are actual sample bytes over the input duration. Y / average are dB,
+weighted by mean square error. The M1 Pro reference is the [same workload](#encode-quality-vtencq) on macOS
+27.0.1 with system encoders (165–185 fps overall). Different achieved rates preclude a BD-rate conclusion.
+
+| Requested mode | MTL frames | MTL fps | MTL kbit/s (vs target) | MTL Y / avg | M1 Pro Y / avg | M1 rate vs target | ΔY |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| H.264 VBR 8 Mbit/s | 480/480 | 296.7 | 4,315 (−46.1%) | 43.34 / 44.52 | 41.22 / 42.28 | −29.0% | +2.12 |
+| H.264 CBR 8 Mbit/s | 480/480 | 299.3 | 3,907 (−51.2%) | 43.42 / 44.59 | 42.18 / 43.08 | +2.8% | +1.24 |
+| HEVC Main VBR 8 Mbit/s | 480/480 | 219.3 | 41,869 (+423.4%) | 41.59 / 42.98 | 41.19 / 42.58 | −42.1% | +0.40 |
+| HEVC Main CBR 8 Mbit/s | 480/480 | 217.0 | 41,964 (+424.6%) | 41.59 / 42.98 | 42.24 / 43.46 | −0.3% | −0.65 |
+| HEVC Main10 VBR 8 Mbit/s | 480/480 | 200.2 | 39,373 (+392.2%) | 41.76 / 43.20 | 41.10 / 42.58 | −46.6% | +0.66 |
+| AV1 Main VBR 6 Mbit/s | 477/480 | invalid | target rejected | failed | — | — | — |
+
+**Rate control remains open.** The 8-bit HEVC noise pattern alone reached 149,442 kbit/s in both modes.
+The elementary stream carried the bytes in VCL slices. Disabling reordering still gave 155,830 kbit/s.
+No GOP, picture quality or upload defaults were changed to mask this.
+
+**AV1 encode is unreliable on these binaries.** The encoder registered by default. The ANV rate-control mask
+was 1 (disabled only) for AV1 8/10-bit and 7 (disabled, CBR, VBR) for H.264 High 8-bit and HEVC Main/Main10.
+VT rejected AverageBitRate with `-12900`. One initial run completed 480 frames at 346.3 fps, 32,868 kbit/s
+and 34.29 / 35.42 dB with the fallback setting. Repeat runs produced `-12909` on decode or `-12912` on encode.
+FFmpeg also reported invalid temporal units in exported IVF. The gate fails these cases. The independent
+libaom AV1 decode tests below are unaffected.
+
+### UMA upload
+
+1080p scroll, 120 frames, eight prefilled IOSurfaces, no decode. Each cell gives harness fps / process CPU
+ms per output frame, including encode and completion. The measured import paths each imported 120/120 frames
+with zero staging fallbacks. Speed varies with session startup and test order.
+
+| Encoder | copy:2 | import:2 | copy:4 | import:4 | Stream checksums |
+|---|---:|---:|---:|---:|---|
+| H.264 | 291.4 / 1.382 | 312.3 / 0.787 | 299.1 / 1.374 | 295.1 / 0.994 | identical |
+| HEVC Main | 225.9 / 1.760 | 233.3 / 1.176 | 227.7 / 1.770 | 223.8 / 1.234 | identical |
+| HEVC Main10 | 202.7 / 2.222 | 201.4 / 1.560 | 198.3 / 2.711 | 197.2 / 1.930 | identical |
+| AV1 fallback | 118/120, failed | 370.7 / 1.188 | 327.0 / 1.961 | 342.9 / 1.460 | different |
+
+All four AV1 hashes matched on the initial run, then diverged on repeat. The AV1 speeds are diagnostic only.
+The other three formats saved CPU on import at both depths. Depth four did not consistently improve throughput.
+
+### Hardware decode
+
+Deterministic FFmpeg 6.1.1 testsrc2 clips, 60 frames per size and profile, 30 fps. Each test requires hardware
+and checks the loaded IntelXe decoder's stats. MD5 covers the visible NV12 or P010 planes in presentation order,
+compared with software decode. FPS is a second async run without hashing, measured from the first sample to the
+last output. There is no corresponding M1 Pro decode series in the reference data.
+
+| Stream | Format | 1080p fps | 4K fps | Matched frames at each size |
+|---|---|---:|---:|---:|
+| H.264 High 8-bit | `420v` | 508.5 | 160.2 | 60/60, 60/60 |
+| HEVC Main 8-bit | `420v` | 619.8 | 238.7 | 60/60, 60/60 |
+| HEVC Main10 | `x420` | 467.3 | 171.5 | 60/60, 60/60 |
+| AV1 Main 8-bit | `420v` | 699.3 | 262.1 | 60/60, 60/60 |
+| AV1 Main 10-bit | `x420` | 629.6 | 181.3 | 60/60, 60/60 |
+| VP9 Profile 0 8-bit | `420v` | 786.4 | 303.6 | 60/60, 60/60 |
+| VP9 Profile 2 10-bit | `x420` | 588.2 | 193.4 | 60/60, 60/60 |
+
+All 14 size/profile pairs reported `path=direct` with hardware active. All 840 frames matched. Two independent generations
+also produced identical MP4 files and software checksums. The final full gate recorded 11,744 additional VCS
+interrupts, no GT or GuC context resets, no banned queues and no page faults via `debug.intelxe.stats`.
+The run took 154.66 s and **exited 1** on the AV1 failures. These short synthetic streams do not establish
+full codec conformance.
+
+### Color and HDR
+
+Three 640×360 clips with 4:3 pixel aspect ratio were each decoded twice, once with the normal format
+description and once with only the codec configuration atom on the session and the samples. All 60 output
+frames matched the software reference. The installed decoder returned the following first-frame attachments.
+
+| Clip | Pixel format | Tagged CICP (primaries / transfer / matrix) | Configuration only |
+|---|---|---|---|
+| H.264 Display P3 / sRGB | `420f` | 12 / 13 / 1 | 6 / 1 / 6 |
+| HEVC Main10 BT.2020 PQ | `x420` | 9 / 16 / 9 | 6 / 1 / 6 |
+| HEVC Main10 BT.2020 HLG | `xf20` | 9 / 18 / 9 | 6 / 1 / 6 |
+
+The stripped path lost the aspect ratio and the PQ clip's 24-byte mastering display and 4-byte content light
+level payloads (MaxCLL 1000, MaxFALL 400). In a test process, applying the new header helpers to the first
+hardware output restored all three sets of tags. A separate FFmpeg parse of the newly generated HEVC SEI
+recovered the same coordinates and light levels, with 60/60 unchanged Main10 frames.
+
+The decoder now prefers valid format-description extensions, then explicit vpcC fields and picture-level
+VUI/CICP. Full range follows the format description, vpcC or the picture. The encoder snapshots propagated
+first-frame attachments, with explicit VT properties taking priority. Static metadata uses length-prefixed
+AVC/HEVC SEI on keyframes and [AV1 metadata OBUs in av1C](https://aomediacodec.github.io/av1-isobmff/#av1codecconfigurationbox).
+Dynamic HDR, WebKit/QuickTime application behavior, B580 hardware regression and S0ix resume are unverified.
+Cold discovery before Metal initialization remains a separate known `-12908` issue.
+
+### Reproduce the gate
+
+From `videotoolbox/`, with Xcode and an FFmpeg command-line build providing x264, x265, libaom, libvpx and dav1d.
+
+```sh
+python3 -B tests/mtl_media_gate.py --quick
+python3 -B tests/mtl_media_gate.py
+python3 -B -m unittest discover -s tests -p test_mtl_media_gate.py
+MESA_INCLUDE=/path/to/Vulkan-Headers/include TMPDIR=/tmp/xe-wave2-track-d tests/media_sanitizers.sh
+```
+
+The Python gate creates a fresh directory under `/tmp/xe-wave2-track-d`, prints its path on stderr and
+writes `report.json`, `report.md`, harness logs, clips, software framemd5 files and exported AV1 samples there.
+JSON also goes to stdout. Use `--ffmpeg PATH` to choose a binary. No FFmpeg headers, plug-in replacement or
+privileged commands are needed. The quick run uses 30 scroll frames and 16-frame 1080p decode clips, skipping
+M1 deltas and aggregate rate checks. The full run also covers 4K.
+
+The gate requires hardware session evidence, complete frame counts, valid timing, exact presentation-ordered
+NV12/P010 checksums, consistent upload paths and hashes, video interrupt activity and unchanged reset/fault
+counters. It checks AV1 output independently with dav1d. The local diagnostic floors are 25 dB Y per pattern
+and 30 dB Y overall. The full run flags CBR outside ±10% and gross VBR overshoot above twice the target.
+These local thresholds serve as diagnostics. Exit 0 means all selected checks passed, 1 means
+a failed measurement, 2 means unavailable prerequisites and 3 indicates capability or parity gaps only.
+A rate rejection stays visible even when frames were produced.
 
 ## Files
 
 | File | What |
 |---|---|
+| `tests/mtl_media_gate.py`, `tests/test_mtl_media_gate.py` | In-process MTL hardware, rate, pixel, metadata and upload checks, JSON/Markdown reports and offline gate tests |
+| `vt_color_signal.h`, `vt_static_hdr.h`, `vt_color_meta.h` | Per-picture CICP and SAR, static SEI / AV1 metadata, and CoreVideo / CoreMedia / compression property adapters |
+| `tests/media_sanitizers.sh`, `tests/color_meta_test.c`, `tests/nal_length_test.c` | ASan and UBSan runner for the recorded parser tests, NAL length boundaries, av1C and framework metadata round trips |
 | `intelxeav1.c`, `vtplugin.h` | the decoders (AV1, VP9, H.264, HEVC); the VideoToolbox decoder plug-in ABI (not in the public SDK: the CoreMedia derived-object layouts on macOS x86_64) |
 | `vtdirect.c`, `vtdirect.h`, `vtdirect_h264.c`, `vtdirect_h264.h`, `vtdirect_hevc.c`, `vtdirect_hevc.h`, `vtdirect_av1.c`, `vtdirect_av1.h`, `vtdirect_vp9.c`, `vtdirect_vp9.h` | the direct Vulkan Video decode path (H.264, HEVC, AV1 and VP9, `INTELXEDEC_DIRECT`, [below](#direct-vulkan-video-decode-intelxedec_direct)): the session, the submission, the H.264 parameter sets, slice headers, POCs and reference marking, the HEVC parameter sets, slice segment headers, POCs and RPS-driven DPB, the AV1 sequence / frame headers, tile groups and reference slots, the VP9 superframes, uncompressed headers and reference slots |
 | `build.sh` | builds `libintelxeav1dec.dylib` against the shared FFmpeg and copies `libavcodec.63`/`libavutil.61` next to it, and `vtdec`, all ad-hoc signed |
@@ -66,16 +186,16 @@ grain), `text` (glyph-like dots typed and scrolled, screen content), `scroll` (f
 sub-pixel motion) - are encoded, the encoder's CMSampleBuffers are decoded by VideoToolbox with the format description
 the encoder made, and every picture is compared with its source. PSNR is computed as FFmpeg's psnr filter averages it
 (from the mean squared error; `avg` weights Y:U:V 4:1:1; checked against `ffmpeg -lavfi psnr` on a `--dump` stream:
-same to 0.01 dB). Decoders: `sw` (the default for H.264/HEVC, Apple's, independent of the encoder) or `hw`/`any`. macOS
-has no AV1 software decoder in VideoToolbox (an `av01` session fails with -12906 on macOS 27.0.1 arm64), so AV1 goes
-through the IntelXe AV1 decoder (`--metal` or `--declib`, `--decoder any`).
+same to 0.01 dB). Decoders include `sw` (the default for H.264/HEVC, Apple's, independent of the encoder) and
+`hw`/`any`. An `av01` software session failed with -12906 on the macOS 27.0.1 arm64 reference machine. The MTL
+gate checks the actual hardware decoder selected by `--metal --decoder any` and also decodes exported IVF with dav1d.
 
 ```sh
 clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc videotoolbox/tests/vtencq.m -framework Foundation \
   -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal -o vtencq && codesign -f -s - vtencq
 ./vtencq --metal --codec hevc                                   # IntelXe encoders and decoders through the installed plug-in
 ./vtencq --lib libintelxevenc.dylib --codec hevc --decoder sw   # a test encoder build, registered in-process
-./vtencq --metal --codec av1 --bitrate 6000000                  # AV1: INTELXEVENC_CODECS gets av1 before registration
+./vtencq --metal --codec av1 --bitrate 6000000                  # watch RATE rejected on devices without AV1 VBR
 ./vtencq --encoder system --codec h264                          # whatever VideoToolbox picks (Apple's encoders on a Mac)
 ```
 
@@ -117,8 +237,8 @@ How a pixel buffer reaches the encoder's input image (`INTELXEVENC_UPLOAD`, read
   signal `sem_value + 1`, layout `TRANSFER_DST_OPTIMAL`, then the encode submission waits on it. The pixel buffer stays
   locked read-only and retained until its copy has completed. Anything the copy engine cannot take (a plane offset not
   a multiple of 4, a submit or import failure) goes the `copy` way for that frame; 8 failures in a row, or a client that
-  hands over a new IOSurface for most frames (more than 24 surfaces in the first 48: an import per frame cost more than
-  the CPU copy, 245 vs 352 fps on 11 Nov), turn it off for the session. The device always has the copy queue and the
+  hands over a new IOSurface for most frames (at least 32 imported frames, 6 evictions and 75% misses after the
+  initial 24), turn it off for the session. Where available, the device has the copy queue and the
   host-memory extension enabled; libavutil is not told about the extension, so `copy` does exactly what it did before.
 - `INTELXEVENC_ASYNC=N`: libavcodec's `async_depth` (default 2: with two encodes in flight, the next
   `avcodec_receive_packet` blocks in `vkWaitForFences` on the older one before the next frame is uploaded). Only sizes the
@@ -126,15 +246,18 @@ How a pixel buffer reaches the encoder's input image (`INTELXEVENC_UPLOAD`, read
 
 `vtencq --lib libintelxevenc.dylib --upload copy,import` encodes every pattern once per mode in one process and prints,
 under each row, the stream checksum (sample timing, payload, format description atoms) and the encoder's own line
-(`IntelXeVEnc_LastStats`: fps, CPU ms per frame in the upload and in the encode call, copy engine uploads, fallbacks,
-imports, evictions, ring waits); a stream equal to the first mode's reuses its decode, the last line says
+(`IntelXeVEnc_LastStats` reports fps, elapsed upload and encode times, copy engine uploads, fallbacks,
+imports, evictions and ring waits). With `--metal --upload`, the harness reads stats from the already loaded
+library. The separate `process_cpu_ms_per_frame` uses the process CPU clock during encode and completion.
+Subsequent modes reuse the first decode when their stream checksums match. The upload summary reports
 `bit-identical streams in every mode` or `streams DIFFER` and the speed ratio. List a mode twice
 (`copy,import,copy,import`) to see the order effect (the first session of a process pays the device's start-up).
 Measured on the B580 (13 Nov, two nights, 16 modes: H.264, HEVC 8/10-bit and AV1 at 1080p, 120 and 600 frames): the streams
 were bit-identical in every mode and `import` was 1.5-8.9% faster than `copy` in 7 of the 8 runs (AV1, 600 frames:
 1.3% slower, within the copy/copy spread of the same run). `import` is the default from 0.1.5; `INTELXEVENC_UPLOAD=copy`
 (in `/Library/GPUBundles/nvmtl/nvrm610.conf`, or the environment with `NVMTL_PROCESS_ENV=1`) goes back to the staging copy.
-A device without a transfer-only family or `VK_EXT_external_memory_host` always copies.
+A device without a dedicated copy engine can use the existing transfer family. Missing host import or
+a missing transfer queue forces the staging path.
 
 ### Driving Vulkan Video directly: assessment (12 Nov, from code reading)
 
