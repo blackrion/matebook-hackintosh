@@ -53,6 +53,12 @@ struct FlmhHwpState {
     uint64_t resolve(uint64_t local) {
         return flmh_hwp_resolve_base(local, &lastXcpm, &lastWritten);
     }
+    void committed(uint64_t xcpm, uint64_t applied) {
+        // A captured local request is authoritative even when it happens to
+        // equal our last override. Package-only calls still use resolve().
+        lastXcpm = xcpm;
+        lastWritten = applied != xcpm ? applied : 0;
+    }
 };
 
 // Proportional P-core unit rescaling + AC/battery/LPM-aware EPP:
@@ -96,6 +102,44 @@ static inline uint64_t flmh_hwp_rescale_scaled(uint64_t req, uint64_t pkg, uint3
         nv = (nv & ~0xFF000000ULL) | ((uint64_t)eff_epp << 24) | (pkg_ctl ? FLMH_HWP_VALID_EPP : 0ULL);
     }
     return nv;
+}
+
+// On the package-control branch Apple can issue a local request, a package
+// request, both, or neither. Its local write precedes its package write.
+struct FlmhHwpPolicy {
+    uint32_t highest, turbo;
+    int on, ac, eppAc, eppBat;
+
+    bool mergePcore(uint64_t raw) const {
+        return on && turbo && highest > turbo && highest < 255 && (raw & FLMH_HWP_PKG_CONTROL);
+    }
+    uint64_t target(uint64_t raw, uint64_t pkg) const {
+        if (!turbo || (!on && eppAc < 0 && eppBat < 0)) return raw;
+        return flmh_hwp_rescale_scaled(raw, pkg, on ? highest : 0, turbo, ac, eppAc, eppBat);
+    }
+};
+
+enum class FlmhLocalResult { Native, Merged, Unchanged };
+
+template<class ReadPackage, class ReadLocal, class WriteLocal>
+inline FlmhLocalResult flmh_hwp_local_commit(FlmhHwpState &state, const FlmhHwpPolicy &policy,
+                                            uint64_t raw, uint64_t nextPkg, unsigned flags,
+                                            ReadPackage readPackage, ReadLocal readLocal, WriteLocal writeLocal)
+{
+    if (!policy.mergePcore(raw)) {
+        writeLocal(raw);
+        state.committed(raw, raw);
+        return FlmhLocalResult::Native;
+    }
+    const uint64_t pkg = (flags & 2u) ? nextPkg : readPackage();
+    const uint64_t target = policy.target(raw, pkg);
+    // A matching software shadow alone never proves the register survived
+    // wake or another writer. Avoid the extra read for a changed target.
+    const bool same = state.lastWritten == target && readLocal() == target;
+    if (!same) writeLocal(target);
+    state.committed(raw, target);
+    return same ? FlmhLocalResult::Unchanged :
+           target == raw ? FlmhLocalResult::Native : FlmhLocalResult::Merged;
 }
 
 // Package thermal & RAPL MSR helpers (pure arithmetic, shared with tests/test_flmh_platform.cpp).

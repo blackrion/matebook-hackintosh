@@ -10,6 +10,7 @@ constexpr uint64_t Stale = 4 * Interval;
 struct Sample {
     uint64_t cc6, cc7, prev_cc6, prev_cc7, stamp_ns;
     bool seen;
+    uint32_t epoch;
 };
 
 // Only the due path attempts a reservation. An interrupted writer never blocks
@@ -17,12 +18,21 @@ struct Sample {
 struct alignas(64) Slot {
     uint64_t next, seq;
     Sample data;
-    template<class Read> void poll(uint64_t now, Read read) {
-        if (now < __atomic_load_n(&next, __ATOMIC_RELAXED)) return;
+    template<class Read> void poll(uint64_t now, Read read, uint32_t current = 0) {
+        if (current & 1) return;
+        if (__atomic_load_n(&data.epoch, __ATOMIC_RELAXED) == current &&
+            now < __atomic_load_n(&next, __ATOMIC_RELAXED)) return;
         uint64_t v = __atomic_load_n(&seq, __ATOMIC_RELAXED);
         if ((v & 1) || !__atomic_compare_exchange_n(&seq, &v, v + 1, false,
                                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
-        if (now >= __atomic_load_n(&next, __ATOMIC_RELAXED)) {
+        // A delayed pre-sleep reader cannot replace a newer wake baseline.
+        const uint32_t previous = __atomic_load_n(&data.epoch, __ATOMIC_RELAXED);
+        if (int32_t(current - previous) > 0) {
+            __atomic_store_n(&data.seen, false, __ATOMIC_RELAXED);
+            __atomic_store_n(&next, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&data.epoch, current, __ATOMIC_RELAXED);
+        }
+        if (int32_t(current - previous) >= 0 && now >= __atomic_load_n(&next, __ATOMIC_RELAXED)) {
             __atomic_store_n(&next, now + Interval, __ATOMIC_RELAXED);
             uint64_t a = 0, b = 0;
             if (read(a, b)) {
@@ -37,13 +47,15 @@ struct alignas(64) Slot {
         }
         __atomic_store_n(&seq, v + 2, __ATOMIC_RELEASE);
     }
-    bool snapshot(Sample &out) const {
+    bool snapshot(Sample &out, uint32_t current = 0) const {
+        if (current & 1) return false;
         for (int i = 0; i < 3; ++i) {
             const uint64_t v = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
             if (v & 1) continue;
+            if (__atomic_load_n(&data.epoch, __ATOMIC_RELAXED) != current) return false;
             out = {__atomic_load_n(&data.cc6, __ATOMIC_RELAXED), __atomic_load_n(&data.cc7, __ATOMIC_RELAXED),
                    __atomic_load_n(&data.prev_cc6, __ATOMIC_RELAXED), __atomic_load_n(&data.prev_cc7, __ATOMIC_RELAXED),
-                   __atomic_load_n(&data.stamp_ns, __ATOMIC_RELAXED), __atomic_load_n(&data.seen, __ATOMIC_RELAXED)};
+                   __atomic_load_n(&data.stamp_ns, __ATOMIC_RELAXED), __atomic_load_n(&data.seen, __ATOMIC_RELAXED), current};
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (v == __atomic_load_n(&seq, __ATOMIC_RELAXED)) return out.seen;
         }
@@ -54,13 +66,36 @@ struct alignas(64) Slot {
 struct Point {
     uint64_t uptime_ms, pc2, pc3, pc6, pc8, pc10, rescaled_total;
     int e2_limit, hwp_on;
+    uint64_t pc7, pc9;
+    uint32_t epoch;
 };
 struct Checkpoint {
     Point point;
     bool ready;
-    // Each index is published exactly once.
+    // Each index is published once per observation window, under gIdleLock.
     void publish(Point p) { point = p; __atomic_store_n(&ready, true, __ATOMIC_RELEASE); }
     bool available() const { return __atomic_load_n(&ready, __ATOMIC_ACQUIRE); }
+};
+
+struct Timeline {
+    static constexpr unsigned seconds[6] = {0, 15, 20, 25, 45, 90};
+    uint64_t start;
+    unsigned stage;
+    bool wake;
+
+    void begin(uint64_t now, bool afterSleep) { start = now; stage = 0; wake = afterSleep; }
+    void pause() { stage = 6; }
+    uint64_t next() const {
+        return stage < 6 ? start + uint64_t(seconds[stage]) * 1000 * Millisecond : 0;
+    }
+    int take(uint64_t now) {
+        if (stage >= 6 || now < next()) return -1;
+        const int index = int(stage++);
+        // The initial profile owns the pre-activation point at boot. A wake
+        // observes 20 s without replaying the boot profile or its overrides.
+        if (!wake && stage == 2) ++stage;
+        return index;
+    }
 };
 struct Text {
     char *buf;
@@ -89,7 +124,7 @@ inline size_t format(char *buf, size_t cap, const Point &p, int epp, int cst, co
     Text cpus{detail, detailCap, 0};
     for (unsigned i = 0; i < count; ++i) {
         Sample s;
-        if (!slots[i].snapshot(s)) continue;
+        if (!slots[i].snapshot(s, p.epoch)) continue;
         const uint64_t age = now > s.stamp_ns ? now - s.stamp_ns : 0;
         ++seen;
         if (age >= Stale) ++stale;
@@ -98,8 +133,9 @@ inline size_t format(char *buf, size_t cap, const Point &p, int epp, int cst, co
     }
     Text t{buf, cap, 0};
     t.add("uptime_ms=%llu pc2=%llu pc3=%llu pc6=%llu pc8=%llu pc10=%llu hwp_on=%d epp_ac=%d cst=%d "
-          "seen_cpus=%u advancing_cc67_cpus=%u stale_cpus=%u\n", U64(p.uptime_ms), U64(p.pc2), U64(p.pc3),
-          U64(p.pc6), U64(p.pc8), U64(p.pc10), p.hwp_on, epp, cst, seen, advancing, stale);
+          "seen_cpus=%u advancing_cc67_cpus=%u stale_cpus=%u pc7=%llu pc9=%llu epoch=%u e2_lim=%d\n",
+          U64(p.uptime_ms), U64(p.pc2), U64(p.pc3), U64(p.pc6), U64(p.pc8), U64(p.pc10), p.hwp_on,
+          epp, cst, seen, advancing, stale, U64(p.pc7), U64(p.pc9), p.epoch, p.e2_limit);
     const Point *prev = nullptr;
     for (unsigned i = 0; i < 6; ++i) {
         t.add("%sboot[%u]=", i ? " " : "", i);

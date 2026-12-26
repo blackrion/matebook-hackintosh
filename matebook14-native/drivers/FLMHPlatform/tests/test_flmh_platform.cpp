@@ -7,6 +7,8 @@
 #include <initializer_list>
 #include <string.h>
 #include "hwp_math.h"
+#include "hwp_local.h"
+#include <stdlib.h>
 #include "smc_telemetry.h"
 #include "idle_attribution.h"
 static int fails;
@@ -388,7 +390,190 @@ static void testIdle() {
     eq("final counter", s.cc6, 50000);
 }
 
+#if defined(__APPLE__) && defined(__x86_64__)
+static uint64_t captured[3];
+void flmhHwpLocalCommit(uint64_t raw, uint64_t nextPkg, unsigned flags) {
+    captured[0] = raw; captured[1] = nextPkg; captured[2] = flags;
+    __asm__ volatile("xorq %%r9, %%r9\n xorq %%r10, %%r10\n xorq %%r11, %%r11\n"
+                     "xorq %%rdi, %%rdi\n xorq %%rdx, %%rdx\n xorq %%rsi, %%rsi\n"
+                     : : : "r9", "r10", "r11", "rdi", "rdx", "rsi", "cc");
+}
+
+// Reproduce the live register contract at +1b3, including XCPM's frame
+// alignment. The shared bridge only calls the capture function above.
+__attribute__((naked, noinline)) static void exerciseBridge(uint64_t *, uint64_t, uint64_t, uint64_t,
+                                                            uint64_t, uint64_t) {
+    __asm__ volatile(
+        "pushq %rbp\n movq %rsp, %rbp\n pushq %rbx\n pushq %rax\n"
+        "movq %rsi, %rbx\n movq %r8, %r10\n movq $0x1234, %r11\n"
+        "movl %r9d, %eax\n movq %r9, %rsi\n shrq $32, %rsi\n"
+        "leaq 1f(%rip), %r8\n movq %r8, _flmhHwpContinue(%rip)\n"
+        "jmp _flmhHwpLocalBridge\n"
+        "1: movq %rax, (%rdi)\n movq %rcx, 8(%rdi)\n movq %rdx, 16(%rdi)\n"
+        "movq %rsi, 24(%rdi)\n movq %r8, 32(%rdi)\n movq %r9, 40(%rdi)\n"
+        "movq %r10, 48(%rdi)\n movq %r11, 56(%rdi)\n movq %rbx, 64(%rdi)\n"
+        "addq $8, %rsp\n popq %rbx\n popq %rbp\n retq\n");
+}
+#endif
+
+static void testLocalSite() {
+    uint8_t bytes[FlmhLocal::Size] = {};
+    eq("unsupported build", FlmhLocal::matches(bytes, sizeof bytes, FlmhLocal::Entry), false);
+    if (const char *path = getenv("FLMH_XCPM_WINDOW")) {
+        FILE *fp = fopen(path, "rb");
+        eq("KDK fixture opened", fp != nullptr, true);
+        if (!fp) return;
+        eq("KDK fixture length", fread(bytes, 1, sizeof bytes, fp), sizeof bytes);
+        fclose(fp);
+        eq("25G342 matched", FlmhLocal::matches(bytes, sizeof bytes, FlmhLocal::Entry), true);
+        eq("short window", FlmhLocal::matches(bytes, sizeof bytes - 1, FlmhLocal::Entry), false);
+        eq("relocated routine", FlmhLocal::matches(bytes, sizeof bytes, FlmhLocal::Entry + 1), false);
+        eq("local MOV ECX", bytes[FlmhLocal::Write], 0xb9);
+        eq("resume MOV ECX", bytes[FlmhLocal::Resume], 0x8b);
+        for (uint8_t &v : bytes) {
+            v ^= 1;
+            eq("mutated build", FlmhLocal::matches(bytes, sizeof bytes, FlmhLocal::Entry), false);
+            v ^= 1;
+        }
+    }
+#if defined(__APPLE__) && defined(__x86_64__)
+    const uint64_t raw = FLMH_HWP_PKG_CONTROL | FLMH_HWP_VALID_DES | req(4, 45, 6, 128);
+    const uint64_t low = req(4, 45, 31, 0), high = 128ULL << 24;
+    uint64_t regs[9] = {};
+    exerciseBridge(regs, low, 45, 0x107, high, raw);
+    eq("local input", captured[0], raw);
+    eq("proposed package", captured[1], low | high);
+    eq("dirty flags", captured[2], 7);
+    const uint64_t want[] = {uint32_t(raw), 0x774, 45, raw >> 32, 45, raw, high, 0x1234, low};
+    for (unsigned i = 0; i < 9; ++i) eq("XCPM live register preserved", regs[i], want[i]);
+#endif
+}
+
+static void testMergedHwp() {
+    const uint64_t turbo = req(4, 45, 45, 128), raw = FLMH_HWP_PKG_CONTROL | turbo;
+    const uint64_t thermal = req(4, 20, 20, 128), lpm = req(4, 25, 20, 192);
+    FlmhHwpState state{};
+    FlmhHwpPolicy policy{57, 45, 1, 1, 48, 128};
+    uint64_t hw = raw, pkg = turbo;
+    unsigned writes = 0, pkgReads = 0, localReads = 0;
+    auto commit = [&](uint64_t local, uint64_t proposed, unsigned flags) {
+        return flmh_hwp_local_commit(state, policy, local, proposed, flags,
+            [&] { ++pkgReads; return pkg; }, [&] { ++localReads; return hw; },
+            [&](uint64_t value) { hw = value; ++writes; });
+    };
+    auto post = [&] {
+        const auto base = state.resolve(hw);
+        const auto value = policy.target(base, pkg);
+        if (hw != value) { hw = value; ++writes; }
+        state.committed(base, value);
+    };
+    // The previous wrapper receives Apple's unscaled value every time. Its
+    // own applied value alone cannot distinguish a fresh local write.
+    unsigned oldWrites = 0;
+    FlmhHwpState old{};
+    for (unsigned i = 0; i < 10000; ++i) {
+        ++oldWrites;
+        const auto base = old.resolve(raw);
+        const auto target = policy.target(base, pkg);
+        if (target != raw) ++oldWrites;
+        old.committed(base, target);
+        const auto r = commit(raw, thermal, 1); // no package write this time
+        eq("merged or confirmed", r == (i ? FlmhLocalResult::Unchanged : FlmhLocalResult::Merged), true);
+        post();
+        eq("P turbo 57", (hw >> 8) & 255, 57);
+        eq("AC EPP 48", (hw >> 24) & 255, 48);
+    }
+    eq("unmerged writes", oldWrites, 20000);
+    eq("merged writes", writes, 1);
+    eq("elision verified in HW", localReads, 9999);
+    // A matching software shadow after a real HW reset still needs a write.
+    hw = raw;
+    commit(raw, thermal, 1);
+    eq("lost override restored", writes, 2);
+    const unsigned reads = pkgReads;
+    commit(raw, thermal, 3);
+    eq("incoming package used directly", pkgReads, reads);
+    pkg = thermal;
+    post();
+    eq("thermal no double write", writes, 3);
+    eq("thermal ceiling", (hw >> 8) & 255, 25);
+    eq("no aggressive thermal EPP", (hw >> 24) & 255, 128);
+    // A 772h-only update bypasses the bridge and must still be observed.
+    pkg = lpm;
+    post();
+    eq("package-only update", writes, 4);
+    eq("LPM ceiling", (hw >> 8) & 255, 32);
+    eq("LPM EPP follows package", (hw & FLMH_HWP_VALID_EPP) == 0, true);
+    pkg = turbo;
+    policy.ac = 0; policy.eppBat = 160;
+    post();
+    eq("battery EPP", (hw >> 24) & 255, 160);
+    const auto fresh = hw;
+    commit(fresh, thermal, 1);
+    eq("authoritative local intent", state.lastXcpm, fresh);
+    policy.on = 0;
+    policy.eppBat = -1;
+    post();
+    eq("disable restores exact last Apple request", hw, fresh);
+    policy.on = 1;
+    for (unsigned high : {36u, 45u, 57u, 255u}) {
+        policy.highest = high;
+        for (int ac : {-1, 0, 1}) {
+            policy.ac = ac;
+            for (auto next : {turbo, thermal, lpm, req(4, 45, 0, 128), req(4, 45, 6, 128)}) {
+                for (auto valid : {0ULL, FLMH_HWP_VALID_MAX, FLMH_HWP_VALID_DES, FLMH_HWP_VALID_EPP,
+                                   FLMH_HWP_VALID_MIN | FLMH_HWP_VALID_MAX | FLMH_HWP_VALID_DES}) {
+                    const auto local = raw | valid;
+                    const unsigned before = writes;
+                    const auto r = commit(local, next, 0xf);
+                    pkg = next;
+                    post();
+                    eq("same final bits as native + post hook", hw,
+                       flmh_hwp_rescale_scaled(local, pkg, high, 45, ac, 48, -1));
+                    if (high == 57) eq("one write bound", writes <= before + 1, true);
+                    else eq("non-P pass through", r == FlmhLocalResult::Native, true);
+                }
+            }
+        }
+    }
+}
+
+static void testIdleWake() {
+    using namespace FlmhIdle;
+    static_assert(sizeof(Slot) == 64, "one per-CPU cache line");
+    Slot slot{};
+    Sample s{};
+    auto sample = [](uint64_t &a, uint64_t &b) { a = 400; b = 100; return true; };
+    slot.poll(Interval, sample);
+    eq("sleep hides previous slots", slot.snapshot(s, 1), false);
+    eq("no old sample at wake", slot.snapshot(s, 2), false);
+    slot.poll(Interval + 1, [](uint64_t &a, uint64_t &b) { a = 7; b = 3; return true; }, 2);
+    eq("wake bypasses old deadline", slot.snapshot(s, 2), true);
+    eq("wake CC7 baseline", s.prev_cc7, 3);
+    eq("wake CC6 baseline", s.prev_cc6, 7);
+    slot.poll(4 * Interval, sample, 0);
+    eq("pre-sleep delayed writer rejected", slot.snapshot(s, 2) && s.cc7 == 3, true);
+    Timeline w{};
+    w.begin(100, false);
+    eq("initial checkpoint", w.take(100), 0);
+    eq("no early callback", w.take(101) == -1, true);
+    eq("boot 15s", w.take(w.next()), 1);
+    eq("profile owns boot 20s", w.take(w.next()), 3);
+    w.pause();
+    eq("stale call cancelled", w.take(UINT64_MAX) == -1, true);
+    w.begin(200, true);
+    for (unsigned i = 0; i < 6; ++i) {
+        eq("wake checkpoint", w.take(w.next()), i);
+        eq("old callback cannot duplicate", w.take(200) == -1, true);
+    }
+    eq("no overrun after 90s", w.next(), 0);
+    eq("exhausted checkpoint", w.take(UINT64_MAX) == -1, true);
+}
+
 int main(void) {
+    testLocalSite();
+    testMergedHwp();
+    testIdleWake();
     testIdle();
     testPl1Transactions();
     testHidDescriptor();

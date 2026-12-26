@@ -4,8 +4,8 @@
 // XCPM predates Intel's hybrid CPUs.  It writes IA32_HWP_REQUEST in 100 MHz ratio units, but hybrid P-cores count
 // HWP performance in smaller units (80 MHz on Meteor Lake), so the 4.5 GHz turbo of a Core Ultra 5 125H P-core ends
 // up at ~3.6 GHz (measured 3.37 GHz single-thread on FLMH, 2026-12-10).  This plugin routes the XCPM routine that
-// writes the local CPU's request and, right after Apple's write, rescales it on cores whose own HWP highest
-// performance exceeds the requested maximum (see hwp_math.h).  E-cores (100 MHz units) are left alone.
+// writes the local CPU's request. flmhpmmerge=1 can fuse the P-core conversion with the guarded 25G342
+// package-mode local write. The post hook still tracks package-only changes and verifies the final state.
 //
 // The idea and the XCPM site (_xcpm_enable_pstate_ctrs + 0x1190, a static routine that ends in mov ecx,0x774; wrmsr)
 // come from JulioNectar's XE-PM work for Raptor Lake (Hackintosh-XPS13Plus-IrisXe-Tahoe); this is an independent
@@ -29,6 +29,7 @@
 #include <sys/sysctl.h>
 #include "FLMHSmcSensors.hpp"
 #include "hwp_math.h"
+#include "hwp_local.h"
 #include "idle_attribution.h"
 #include "smc_telemetry.h"
 #include "kbd.h"
@@ -74,6 +75,8 @@ static IOLock *gPsLock = nullptr;
 static IOService *gPsProvider = nullptr;
 static bool gPsRegistering = false;
 static int gRoute = 0;           // 1 routed; 2 symbol missing; 3 site not found; 4 route failed
+static bool gMergeWant = false;
+static int gMerge = 0;           // 0 stock, 1 fused, 2 unsupported, 3 layout mismatch, 4 route failed
 static int gCst = 0;             // 1 C8/C10 on; 0 stock; 2 table missing; 3 unexpected hints; 4 write failed
 static int gCstWant = 0;
 static int gPl1Boot = 0;         // immutable after boot argument parsing
@@ -97,9 +100,10 @@ static constexpr int kMaxCpu = 32;
 struct alignas(64) FlmhPerCpu {
     uint64_t smi, lastAbs, maxGapAbs, maxGapAt;
     uint64_t calls, skipNoHwp, skipPkg, skipNotHigher, rescaled, rescaledXcpm, rescaledPkg;
+    uint64_t merged, unchanged, native;
     uint64_t lastReq, lastCap, lastPkgReq;
     FlmhHwpState hwp;
-    uint32_t hwpHighestCached, highestApplied;
+    uint32_t hwpHighestCached, highestApplied, gapEpoch;
 };
 static FlmhPerCpu gCpu[kMaxCpu];
 extern "C" int cpu_number(void);
@@ -113,21 +117,28 @@ static inline void countCall(uint64_t &v) { record(v, sample(v) + 1); }
 static bool rdmsrSafe64(uint32_t msr, uint64_t &out);
 static FlmhIdle::Slot gIdle[kMaxCpu];
 static FlmhIdle::Checkpoint gBoot[6];
+static FlmhIdle::Timeline gIdleWindow;
+static IOLock *gIdleLock;
+static thread_call_t gIdleCall;
+static uint32_t gIdleEpoch; // odd during sleep, even during an active window
+static void idlePower(bool awake);
 
 // Intel macOS absolute ticks are nanoseconds. Reuse the existing hook clock read.
-static inline void idleLocal(int c, uint64_t now)
+static inline void idleLocal(int c, uint64_t now, uint32_t epoch)
 {
     if (c < 0 || c >= kMaxCpu) return;
     gIdle[c].poll(now, [c](uint64_t &a, uint64_t &b) {
         return cpu_number() == c && rdmsrSafe64(MSR_CORE_C6_RESIDENCY, a) &&
                rdmsrSafe64(MSR_CORE_C7_RESIDENCY, b) && cpu_number() == c;
-    });
+    }, epoch);
 }
 
 static void percpuNote(FlmhPerCpu &cpu)
 {
-    const uint64_t now = mach_absolute_time(), last = sample(cpu.lastAbs);
-    idleLocal(int(&cpu - gCpu), now);
+    const uint32_t epoch = __atomic_load_n(&gIdleEpoch, __ATOMIC_ACQUIRE);
+    const uint64_t now = mach_absolute_time(), last = cpu.gapEpoch == epoch ? sample(cpu.lastAbs) : 0;
+    cpu.gapEpoch = epoch;
+    idleLocal(int(&cpu - gCpu), now, epoch);
     if (last && now > last && now - last > sample(cpu.maxGapAbs)) {
         record(cpu.maxGapAbs, now - last);
         record(cpu.maxGapAt, now);
@@ -136,6 +147,42 @@ static void percpuNote(FlmhPerCpu &cpu)
     countCall(cpu.calls);
     if ((sample(cpu.calls) & 63) == 1) record(cpu.smi, rdmsr64(0x34));   // MSR_SMI_COUNT
 }
+
+static inline FlmhHwpPolicy policyFor(const FlmhPerCpu &cpu)
+{
+    return {cpu.hwpHighestCached, gTurboMax, __atomic_load_n(&gOn, __ATOMIC_RELAXED),
+            __atomic_load_n(&gAcOnline, __ATOMIC_RELAXED), __atomic_load_n(&gEpp, __ATOMIC_RELAXED),
+            __atomic_load_n(&gEppBat, __ATOMIC_RELAXED)};
+}
+
+#if defined(__x86_64__)
+void flmhHwpLocalCommit(uint64_t raw, uint64_t nextPkg, unsigned flags)
+{
+    const int c = cpu_number();
+    if (c < 0 || c >= kMaxCpu || __atomic_load_n(&gMerge, __ATOMIC_ACQUIRE) != 1) {
+        wrmsr64(MSR_HWP_REQUEST, raw);
+        return;
+    }
+    auto &cpu = gCpu[c];
+    // The first call on each CPU (also after wake) goes through Apple's
+    // unscaled write until the post hook has checked PM_ENABLE and 771h.
+    if (!__atomic_load_n(&cpu.hwp.enabled, __ATOMIC_ACQUIRE)) {
+        wrmsr64(MSR_HWP_REQUEST, raw);
+        cpu.hwp.committed(raw, raw);
+        countCall(cpu.native);
+        return;
+    }
+    const auto result = flmh_hwp_local_commit(cpu.hwp, policyFor(cpu), raw, nextPkg, flags,
+        [] { return rdmsr64(MSR_HWP_REQUEST_PKG); },
+        [] { return rdmsr64(MSR_HWP_REQUEST); },
+        [](uint64_t value) { wrmsr64(MSR_HWP_REQUEST, value); });
+    switch (result) {
+        case FlmhLocalResult::Merged: countCall(cpu.merged); break;
+        case FlmhLocalResult::Unchanged: countCall(cpu.unchanged); break;
+        case FlmhLocalResult::Native: countCall(cpu.native); break;
+    }
+}
+#endif
 
 static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
 {
@@ -153,13 +200,14 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
         const uint64_t pm = rdmsr64(MSR_PM_ENABLE);
         if (!(pm & 1)) { countCall(cpu.skipNoHwp); return r; }
         if (!sample(gLastPmEnable)) record(gLastPmEnable, pm);
-        if (tracked) __atomic_store_n(&cpu.hwp.enabled, 1, __ATOMIC_RELAXED);
+        record(cpu.lastCap, 0);
     }
     const uint64_t v0 = rdmsr64(MSR_HWP_REQUEST);
     if (!sample(cpu.lastCap)) {
         const uint64_t cap = rdmsr64(MSR_HWP_CAPABILITIES);
         cpu.hwpHighestCached = (uint32_t)(cap & 0xff);
         record(cpu.lastCap, cap);
+        if (tracked && cap) __atomic_store_n(&cpu.hwp.enabled, 1, __ATOMIC_RELEASE);
     }
     const uint32_t highest = cpu.hwpHighestCached;
     const uint64_t baseReq = cpu.hwp.resolve(v0);
@@ -169,22 +217,17 @@ static uint64_t flmhSetReq(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3)
     record(cpu.lastPkgReq, pkg0);
     if (baseReq & FLMH_HWP_PKG_CONTROL) countCall(cpu.skipPkg);
     else if (highest <= ((baseReq >> 8) & 0xff)) countCall(cpu.skipNotHigher);
-    const int on = __atomic_load_n(&gOn, __ATOMIC_RELAXED);
-    const int ac = __atomic_load_n(&gAcOnline, __ATOMIC_RELAXED);
-    const int eppAc = __atomic_load_n(&gEpp, __ATOMIC_RELAXED);
-    const int eppBat = __atomic_load_n(&gEppBat, __ATOMIC_RELAXED);
-    uint64_t nv = baseReq;
-    if (gTurboMax && (on || eppAc >= 0 || eppBat >= 0)) {
-        nv = flmh_hwp_rescale_scaled(baseReq, pkg0, on ? highest : 0, gTurboMax, ac, eppAc, eppBat);
-    }
+    const auto policy = policyFor(cpu);
+    const uint64_t nv = policy.target(baseReq, pkg0);
     if (nv != v0) {
         wrmsr64(MSR_HWP_REQUEST, nv);
         countCall(cpu.rescaled);
         countCall(fromShadow ? cpu.rescaledPkg : cpu.rescaledXcpm);
-        if (on && ((nv >> 8) & 0xff) == highest && highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
-            __atomic_store_n(&cpu.highestApplied, highest, __ATOMIC_RELAXED);
     }
-    if (tracked) cpu.hwp.lastWritten = nv != baseReq ? nv : 0ULL;
+    if (policy.on && highest > policy.turbo && highest < 255 && ((nv >> 8) & 0xff) == highest &&
+        highest > __atomic_load_n(&cpu.highestApplied, __ATOMIC_RELAXED))
+        __atomic_store_n(&cpu.highestApplied, highest, __ATOMIC_RELAXED);
+    if (tracked) cpu.hwp.committed(baseReq, nv);
     return r;
 }
 
@@ -314,10 +357,12 @@ static void refreshPowerSource()
 
 void flmhPlatformPowerState(bool awake)
 {
-    if (!awake) return;
+    if (!awake) idlePower(false);
     for (auto &cpu : gCpu) cpu.hwp.wake();
+    if (!awake) return;
     refreshPowerSource();
     if (gRoute == 1) (void)updatePl1();
+    idlePower(true);
 }
 
 static IOReturn onPowerSourceMsg(void *, void *, UInt32 messageType, IOService *provider, void *, vm_size_t)
@@ -385,8 +430,11 @@ static FlmhIdle::Point packagePoint()
     p.pc2 = counter(MSR_PKG_C2_RESIDENCY);
     p.pc3 = counter(MSR_PKG_C3_RESIDENCY);
     p.pc6 = counter(MSR_PKG_C6_RESIDENCY);
+    p.pc7 = counter(MSR_PKG_C7_RESIDENCY);
     p.pc8 = counter(MSR_PKG_C8_RESIDENCY);
+    p.pc9 = counter(MSR_PKG_C9_RESIDENCY);
     p.pc10 = counter(MSR_PKG_C10_RESIDENCY);
+    p.epoch = __atomic_load_n(&gIdleEpoch, __ATOMIC_ACQUIRE);
     const uint64_t e2 = counter(MSR_PKG_CST_CONFIG_CONTROL);
     p.e2_limit = e2 == UINT64_MAX ? -1 : int(flmh_cst_cfg_limit(e2));
     p.hwp_on = __atomic_load_n(&gOn, __ATOMIC_ACQUIRE);
@@ -396,17 +444,37 @@ static FlmhIdle::Point packagePoint()
 
 // The plugin is resident (no unload callback). Anchor deadlines at activation
 // so a late callback does not shift the remaining observation windows.
-static thread_call_t gIdleCall;
-static uint64_t gIdleStart;
-static unsigned gIdleStage;
+static void idleCheckpointLocked()
+{
+    const int i = gIdleWindow.take(mach_absolute_time());
+    if (i >= 0) gBoot[i].publish(packagePoint());
+    if (gIdleCall && gIdleWindow.next()) thread_call_enter_delayed(gIdleCall, gIdleWindow.next());
+}
+
 static void idleCheckpoint(thread_call_param_t, thread_call_param_t)
 {
-    static constexpr unsigned index[] = {0, 1, 3, 4, 5};
-    static constexpr unsigned seconds[] = {0, 15, 25, 45, 90};
-    const unsigned stage = gIdleStage++;
-    gBoot[index[stage]].publish(packagePoint());
-    if (gIdleCall && stage + 1 < arrsize(index))
-        thread_call_enter_delayed(gIdleCall, gIdleStart + uint64_t(seconds[stage + 1]) * kSecondScale);
+    IOLockLock(gIdleLock);
+    idleCheckpointLocked();
+    IOLockUnlock(gIdleLock);
+}
+
+static void idlePower(bool awake)
+{
+    if (!gIdleLock) return;
+    IOLockLock(gIdleLock);
+    const uint32_t old = __atomic_load_n(&gIdleEpoch, __ATOMIC_RELAXED);
+    const bool wasSleeping = (old & 1u) != 0;
+    if (wasSleeping == awake) {
+        __atomic_store_n(&gIdleEpoch, old + 1, __ATOMIC_RELEASE);
+        if (gIdleCall) thread_call_cancel(gIdleCall);
+        gIdleWindow.pause();
+        for (auto &point : gBoot) point = {};
+        if (awake) {
+            gIdleWindow.begin(mach_absolute_time(), true);
+            idleCheckpointLocked();
+        }
+    }
+    IOLockUnlock(gIdleLock);
 }
 
 static void applyProfile(thread_call_param_t, thread_call_param_t)
@@ -419,7 +487,11 @@ static void applyProfile(thread_call_param_t, thread_call_param_t)
             match->release();
         }
     }
-    gBoot[2].publish(packagePoint());
+    if (gIdleLock) {
+        IOLockLock(gIdleLock);
+        if (!__atomic_load_n(&gIdleEpoch, __ATOMIC_RELAXED)) gBoot[2].publish(packagePoint());
+        IOLockUnlock(gIdleLock);
+    }
     if (gCstWant) gCst = cstSet(true);
     cstDescribe();
     (void)updatePl1();
@@ -485,14 +557,23 @@ static size_t appendMsrU64(char *buf, size_t cap, size_t pos, const char *name, 
 
 static int sysctlIdleDiag SYSCTL_HANDLER_ARGS
 {
-    idleLocal(cpu_number(), mach_absolute_time());
-    constexpr size_t kOutCap = 1536, kScratchCap = 1200, kAllocBytes = kOutCap + kScratchCap;
+    if (!gIdleLock) return ENODEV;
+    const uint32_t epoch = __atomic_load_n(&gIdleEpoch, __ATOMIC_ACQUIRE);
+    idleLocal(cpu_number(), mach_absolute_time(), epoch);
+    constexpr size_t kOutCap = 3584, kScratchCap = 2304, kAllocBytes = kOutCap + kScratchCap;
     char *mem = static_cast<char *>(IOMalloc(kAllocBytes));
     if (!mem) return ENOMEM;
+    IOLockLock(gIdleLock);
+    if (__atomic_load_n(&gIdleEpoch, __ATOMIC_RELAXED) & 1u) {
+        IOLockUnlock(gIdleLock);
+        IOFree(mem, kAllocBytes);
+        return EBUSY;
+    }
     const auto current = packagePoint();
     const size_t n = FlmhIdle::format(mem, kOutCap, current, __atomic_load_n(&gEpp, __ATOMIC_RELAXED),
                                       gCst, gBoot, gIdle, kMaxCpu, mach_absolute_time(),
                                       mem + kOutCap, kScratchCap);
+    IOLockUnlock(gIdleLock);
     const int err = SYSCTL_OUT(req, mem, n + 1);
     IOFree(mem, kAllocBytes);
     return err;
@@ -788,8 +869,16 @@ SYSCTL_PROC(_debug_flmhpm, OID_AUTO, ac, CTLTYPE_INT | CTLFLAG_RD, nullptr, 0,
 SYSCTL_UINT(_debug_flmhpm, OID_AUTO, turbo_max, CTLFLAG_RD, &gTurboMax, 0, "MSR_TURBO_RATIO_LIMIT 1-core turbo ratio (100 MHz units)");
 SYSCTL_INT(_debug_flmhpm, OID_AUTO, route, CTLFLAG_RD, &gRoute, 0, "1 routed, 2 symbol missing, 3 site not found, 4 route failed");
 SYSCTL_QUAD(_debug_flmhpm, OID_AUTO, route_off, CTLFLAG_RD, &gRouteOff, "routed site offset from _xcpm_enable_pstate_ctrs");
+SYSCTL_INT(_debug_flmhpm, OID_AUTO, merge, CTLFLAG_RD, &gMerge, 0,
+           "0 post hook only, 1 merged, 2 no package HWP, 3 unknown XCPM layout, 4 short route failed");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, merged, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::merged>, "Q", "P-core 774h requests converted before the single write");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, unchanged, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::unchanged>, "Q", "774h writes elided after hardware readback");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, native_writes, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
+            sysctlCpuSum<&FlmhPerCpu::native>, "Q", "unmodified local writes through the package-mode bridge");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, rescaled, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
-            sysctlCpuSum<&FlmhPerCpu::rescaled>, "Q", "HWP requests rewritten");
+            sysctlCpuSum<&FlmhPerCpu::rescaled>, "Q", "post-hook 774h writes, excludes merged local writes");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, rescaled_xcpm, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
             sysctlCpuSum<&FlmhPerCpu::rescaledXcpm>, "Q", "HWP rewrites after XCPM wrote MSR 0x774");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, rescaled_pkg, CTLTYPE_QUAD | CTLFLAG_RD, nullptr, 0,
@@ -815,27 +904,34 @@ SYSCTL_PROC(_debug_flmhpm, OID_AUTO, last_pkg_req, CTLTYPE_QUAD | CTLFLAG_RD, nu
             sysctlCpuLast<&FlmhPerCpu::lastPkgReq>, "Q", "MSR 0x772 at the last call, zero without package control");
 static int sysctlPercpu SYSCTL_HANDLER_ARGS
 {
-    char buf[kMaxCpu * 112];
+    constexpr size_t capacity = kMaxCpu * 320;
+    char *buf = static_cast<char *>(IOMalloc(capacity));
+    if (!buf) return ENOMEM;
     size_t n = 0;
     const uint64_t now = mach_absolute_time();
-    for (int c = 0; c < kMaxCpu && n < sizeof(buf); c++) {
+    for (int c = 0; c < kMaxCpu && n < capacity; c++) {
         const auto &cpu = gCpu[c];
         const uint64_t calls = sample(cpu.calls), at = sample(cpu.maxGapAt);
         if (!calls) continue;
         uint64_t gapNs = 0, agoNs = 0;
         absolutetime_to_nanoseconds(sample(cpu.maxGapAbs), &gapNs);
         if (at && now > at) absolutetime_to_nanoseconds(now - at, &agoNs);
-        const int w = snprintf(buf + n, sizeof(buf) - n,
-                               "cpu%d smi=%llu calls=%llu rescaled=%llu(x=%llu,p=%llu) maxgap_ms=%llu (%llu s ago)\n",
+        const int w = snprintf(buf + n, capacity - n,
+                               "cpu%d smi=%llu calls=%llu rescaled=%llu(x=%llu,p=%llu) maxgap_ms=%llu (%llu s ago)"
+                               " merged=%llu unchanged=%llu native=%llu highest=%u\n",
                                c, sample(cpu.smi), calls,
                                sample(cpu.rescaled), sample(cpu.rescaledXcpm), sample(cpu.rescaledPkg),
-                               gapNs / 1000000ULL, agoNs / 1000000000ULL);
+                               gapNs / 1000000ULL, agoNs / 1000000000ULL,
+                               sample(cpu.merged), sample(cpu.unchanged), sample(cpu.native),
+                               (unsigned)(sample(cpu.lastCap) & 255u));
         if (w <= 0) break;
         n += (size_t)w;
     }
-    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    if (n >= capacity) n = capacity - 1;
     buf[n] = 0;
-    return SYSCTL_OUT(req, buf, n + 1);
+    const int result = SYSCTL_OUT(req, buf, n + 1);
+    IOFree(buf, capacity);
+    return result;
 }
 static int sysctlPercpuReset SYSCTL_HANDLER_ARGS
 {
@@ -888,6 +984,8 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     patcher.clearError();
     if (!base) gRoute = 2;
     else if (const mach_vm_address_t site = findSite(base)) {
+        const bool known = gMergeWant && gHasHwpPkg && gTurboMax &&
+            FlmhLocal::matches(reinterpret_cast<const uint8_t *>(site), kScan - gRouteOff, gRouteOff);
         // A long jump would overwrite the RIP-relative instruction at site + 8.
         KernelPatcher::RouteRequest request {nullptr, flmhSetReq, gOrgSetReq};
         request.from = site;
@@ -899,11 +997,31 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
             gRoute = 4;
         } else {
             gRoute = 1;
+            if (gMergeWant) gMerge = gHasHwpPkg && gTurboMax ? 3 : 2;
+#if defined(__x86_64__)
+            if (known) {
+                // Install only after the outer verifier. Publish the resume
+                // address first so even a late patcher error can pass through.
+                flmhHwpContinue = site + FlmhLocal::Resume;
+                KernelPatcher::RouteRequest local {nullptr, flmhHwpLocalBridge};
+                local.from = site + FlmhLocal::Write;
+                const bool ok = patcher.routeMultipleShort(KernelPatcher::KernelID, &local, 1) &&
+                                patcher.getError() == KernelPatcher::Error::NoError;
+                __atomic_store_n(&gMerge, ok ? 1 : 4, __ATOMIC_RELEASE);
+                if (!ok) patcher.clearError();
+            }
+#endif
         }
     } else gRoute = 3;
 
     if (gRoute != 1) return;
     gPl1Lock = IOLockAlloc();
+    gIdleLock = IOLockAlloc();
+    if (gIdleLock) {
+        gIdleWindow.begin(mach_absolute_time(), false);
+        gIdleCall = thread_call_allocate(idleCheckpoint, nullptr);
+        idleCheckpoint(nullptr, nullptr);
+    }
     sysctl_register_oid(&sysctl__debug_flmhpm);
     sysctl_register_oid(&sysctl__debug_flmhpm_on);
     sysctl_register_oid(&sysctl__debug_flmhpm_epp);
@@ -912,6 +1030,10 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_turbo_max);
     sysctl_register_oid(&sysctl__debug_flmhpm_route);
     sysctl_register_oid(&sysctl__debug_flmhpm_route_off);
+    sysctl_register_oid(&sysctl__debug_flmhpm_merge);
+    sysctl_register_oid(&sysctl__debug_flmhpm_merged);
+    sysctl_register_oid(&sysctl__debug_flmhpm_unchanged);
+    sysctl_register_oid(&sysctl__debug_flmhpm_native_writes);
     sysctl_register_oid(&sysctl__debug_flmhpm_rescaled);
     sysctl_register_oid(&sysctl__debug_flmhpm_rescaled_xcpm);
     sysctl_register_oid(&sysctl__debug_flmhpm_rescaled_pkg);
@@ -938,9 +1060,6 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_smc);
     sysctl_register_oid(&sysctl__debug_flmhpm_kbd);
 
-    gIdleStart = mach_absolute_time();
-    gIdleCall = thread_call_allocate(idleCheckpoint, nullptr);
-    idleCheckpoint(nullptr, nullptr);
     uint64_t dl = 0;
     if (thread_call_t t = thread_call_allocate(applyProfile, nullptr)) {
         clock_interval_to_deadline(20, kSecondScale, &dl);
@@ -954,6 +1073,8 @@ static void pluginStart()
 {
     if (!checkKernelArgument("-flmhpm")) { SYSLOG("flmhpm", "inactive (add -flmhpm)"); return; }
     int v = -1;
+    gMergeWant = PE_parse_boot_argn("flmhpmmerge", &v, sizeof(v)) && v == 1;
+    v = -1;
     if (PE_parse_boot_argn("flmhpmepp", &v, sizeof(v)) && v >= 0 && v <= 255) gEpp = v;
     v = -1;
     if (PE_parse_boot_argn("flmhpmeppbat", &v, sizeof(v)) && v >= 0 && v <= 255) gEppBat = v;
