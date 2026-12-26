@@ -207,6 +207,51 @@ def normalize(driver, window, disabled, disk, *, version=None):
     return json_ready(result)
 
 
+def display_power(panel, psr, dmc, sleep):
+    """Capture post-wake state. These snapshots cannot prove a visible first frame."""
+    def fields(text):
+        return dict(re.findall(r"\b(\w+)=([^\s]+)", text))
+
+    p, s, d = fields(panel), fields(psr), fields(dmc)
+    issues = []
+    for name, data in (("panel", p), ("psr", s), ("dmc", d)):
+        if not data:
+            issues.append(name + "-missing")
+    if p and any(p.get(k) != v for k, v in (
+            ("live", "1"), ("suspended", "0"), ("pending", "0"), ("wake_reason", "0"))):
+        issues.append("panel-not-restored")
+    if p and (p.get("valid") != "1" or not p.get("target") or p["target"] != p.get("readback")):
+        issues.append("backlight-readback")
+    if p.get("bpc10_optin") == "1" and p.get("bpc10_active") != "1":
+        issues.append("bpc10")
+    if p.get("hdr_optin") == "1" and p.get("hdr_ready") != "1":
+        issues.append("hdr-not-ready")
+    if d.get("enabled") == "1" and (d.get("loaded") != "1" or not d.get("loads", "").isdecimal()
+                                    or int(d["loads"]) < 2):
+        issues.append("dmc-reload")
+    cfg = d.get("dc_state_en", "")
+    allowed = int(cfg, 16) & 3 if re.fullmatch(r"[0-9a-fA-F]{8}", cfg) and cfg.lower() != "ffffffff" else None
+    if allowed is None:
+        issues.append("dc-unreadable")
+    elif allowed and (allowed == 3 or d.get("loaded") != "1" or s.get("psr2_active") != "1"
+                      or s.get("active") != "1" or s.get("vrr_on") != "0"):
+        issues.append("unsafe-dc")
+    if s.get("vrr_on") == "1":
+        if s.get("active") != "0" or s.get("psr2_active", "0") != "0":
+            issues.append("vrr-psr-conflict")
+    elif s.get("enabled") == "1":
+        if s.get("active") != "1" or (s.get("requested") == "2" and s.get("psr2_active") != "1"):
+            issues.append("psr-not-restored")
+        if d.get("dc_requested") in ("5", "6") and allowed != int(d["dc_requested"]) - 4:
+            issues.append("dc-not-restored")
+    if any(s.get(k, "0") != "0" for k in ("cleanup", "timeouts", "aux_failures", "source_errors")):
+        issues.append("psr-errors")
+    if d.get("dc_failures", "0") != "0":
+        issues.append("dc-errors")
+    return dict(panel=p or None, psr=s or None, dmc=d or None, sleep_diag=sleep.strip() or None,
+                issues=issues, first_frame_verified=None)
+
+
 def append_matrix(path, record, *, label="", wake_mode="clamshell", expected_cycles=None,
                   min_duration_seconds=60, boot_args=None, forbid_new_pme=False):
     """Append one normalized cycle record to an offline multi-round matrix file."""
@@ -215,6 +260,11 @@ def append_matrix(path, record, *, label="", wake_mode="clamshell", expected_cyc
         matrix = load_record(target.read_text())
         if not isinstance(matrix, dict) or not isinstance(matrix.get("cycles"), list):
             raise ValueError("existing matrix file must be an object with a cycles list")
+        if boot_args is not None and matrix.get("boot_args", "").split() != boot_args.split():
+            raise ValueError("boot arguments changed, use a separate USB test matrix")
+        if record.get("boot_session") and matrix.get("cycles") and (
+                matrix["cycles"][0].get("boot_session") != record["boot_session"]):
+            raise ValueError("boot session changed, use a separate USB test matrix")
     else:
         matrix = dict(
             schema="flmh-s0ix-matrix-v1",
@@ -285,13 +335,22 @@ def main():
     disk = storage(registry("IOPCIDevice", 2), registry("IONVMeController"))
     result = normalize(single(registry("S0ixStandby")), window, state, disk,
                        version=kext_version())
+    def sysctl(name):
+        return read("sysctl", "-n", name).decode(errors="replace").strip()
+
+    result["boot_session"] = sysctl("kern.bootsessionuuid") or None
+    result["display_power"] = display_power(
+        sysctl("debug.intelxefb_panel_snapshot"), sysctl("debug.intelxefb_psr_stats"),
+        sysctl("debug.intelxefb_dmc_stats"), sysctl("debug.intelxefb_sleep_diag"))
     result.update(root_domain={key: root.get(key) for key in
                   ("AppleClamshellState", "AppleClamshellCausesSleep", "SleepDisabled")},
                   pipe_a_power=fb.get("IOPowerManagement", {}).get("CurrentPowerState"),
                   backlight={k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", stats)} or None)
     if args.append_matrix:
-        boot_args = read("nvram", "boot-args").decode(errors="replace").strip()
-        boot_args = boot_args.split("\t", 1)[1].strip() if "\t" in boot_args else ""
+        # The active USB boot can differ from the firmware's persisted value.
+        boot_args = sysctl("kern.bootargs")
+        if not boot_args or not result["boot_session"]:
+            parser.error("missing running boot arguments or boot session for matrix")
         matrix = append_matrix(
             args.append_matrix, result, label=args.label, wake_mode=args.wake_mode,
             expected_cycles=args.expected_cycles, min_duration_seconds=args.min_duration,

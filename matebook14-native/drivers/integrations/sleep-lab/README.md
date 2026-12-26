@@ -23,6 +23,47 @@ python3 -B "$lab/stage_s0ix_config.py" /path/to/verified-config.plist --oc /tmp/
 - 核对 BIOS、NVMe 固件、RP10 00:06.0 → SN740 01:00.0 15b7:5017、L1SS 和 D0 基线。确认备份可恢复且无待写入。另核验当前 IntelXe 睡眠与唤醒能力，历史 XeGfx 结果不能代用。
 - 用[锁定版本](../dependencies.lock.json)与[板级补丁](s0ix-mtl-flmh.patch)核验外部 S0ixStandby.kext，须为 com.labrouss.S0ixStandby 0.11.3（上游 `4b3e342`）、x86_64 KEXTBUNDLE、含 _kmod_info。记录构建来源和 SHA-256，核对 s0ixl12noclkpm、s0ixtpmidle、SN740 D0 pre-notify 以及 0.11.3 新增的 PME/SATA/EC 回放/休眠恢复标记。仅凭版本不能识别 D0 变体。确认四张 AML 和 kext 实际可用，仓库不附二进制。
 
+## EDO142 显示与 HWP 的 USB 验证顺序
+
+限 FLMH 125H、7D55、Display 14.00 与 EDO142。当前 `SleepDisabled=1`，先保持禁睡。
+从可拔除回退的独立 USB 副本起步，保留已验证的
+`-intelxe_allow_mtl -intelxefb_allow_mtl intelxefb_10bit=1 intelxefb_hdr=1 intelxefb_bpc10=1 intelxefb_dmc=1 -flmhpm flmhpmepp=48 flmhpmeppbat=128`。
+下表每行替换同名参数，去掉重复项，初始不带 `flmhpmmerge=1`。每档人工启动，确认实际 `kern.bootargs` 及驱动版本。
+
+| 阶段 | USB 参数 | 预期读回 |
+| --- | --- | --- |
+| 回退基线 | `intelxefb_psr=0 intelxefb_dc=0 intelxefb_vrr=0` | 两种 PSR 均关闭，DC 低两位为 0 |
+| PSR1 | `intelxefb_psr=1 intelxefb_dc=0 intelxefb_vrr=0` | `active=1 psr2_active=0 dpcd170=07` |
+| PSR2 | `intelxefb_psr=2 intelxefb_dc=0 intelxefb_vrr=0` | `psr2_active=1`，`dpcd170=61` 或 `71`，有回退先查 `psr2_reason` |
+| DC5 | `intelxefb_psr=2 intelxefb_dc=5 intelxefb_vrr=0` | `loaded=1 dc_allowed=5`，DC 低两位为 1 |
+| DC6 | `intelxefb_psr=2 intelxefb_dc=6 intelxefb_vrr=0` | `loaded=1 dc_allowed=6`，DC 低两位为 2 |
+| VRR 互斥 | `intelxefb_psr=2 intelxefb_dc=6 intelxefb_vrr=1` | 48–120 Hz 可变模式中 PSR 和 DC 均关闭，切回固定 120 Hz 后重新启用 |
+
+每档记录 `sysctl debug.intelxefb_psr_stats debug.intelxefb_dmc_stats debug.intelxefb_panel_snapshot`，
+检查静止、连续滚动、光标、亮度、息屏点亮、10-bit、HDR 与 USB-C 热插拔。
+DC 许可只表明允许进入。静止前后比较 `dc5_count`，该值不能证明 DC6 驻留。
+出现黑屏、闪烁、`cleanup=1`、超时、AUX 错误、回退或色彩异常就停止升级并回到上一档。
+
+单独对照 HWP 时固定显示参数，仅增加 `flmhpmmerge=1`。核对 `debug.flmhpm.merge=1`，
+在相同负载下差分 `debug.flmhpm.percpu` 中的 `merged`、`unchanged`、`rescaled`，
+并复核单核睿频、AC/电池 EPP、LPM 和热限频。去掉该参数即恢复原路径。
+`python3 -B tools/perf-suite/idle_governor.py measure --seconds 15` 默认做两段只读对照。
+可用 `--powermetrics FILE` 导入已有文本或 plist，来源单列。
+需要独立验证后台辅助进程时，`measure --clamp-bg --allow /绝对路径/辅助进程 --pid 进程号`
+只在 B 窗口降级并自动恢复。单独使用 `--clamp-bg --allow ...` 会持续到 `--restore`，
+异常退出后也用同一用户、同一 `--state-dir` 执行 `--restore`。不要在 USB 验收期间同时改变后台策略。
+
+最后回到已通过的固定刷新档，再按下文做 S0ix。叠加器要求以下六项按顺序位于参数末尾且仅出现一次，
+显示和 HWP 参数放在它们之前。已有六项时不重复追加。
+
+```text
+-s0ixlpssd3 -s0ixecfilter -s0ixtpmidle s0ixltrignore=0x02000000 -s0ixl12 -s0ixl12noclkpm
+```
+
+仅在启动前阻断项逐条通过、机主另行授权后进行睡眠验证。不同启动或参数须分开记录矩阵。
+醒后核对 `display_power.issues`、DMC 重载、PSR/DC 恢复、背光读回和首帧实况。
+现有 `evidence.py --matrix` 判定 S0ix 证据，显示快照只供独立检查，不能替代首帧观察。
+
 ## 单周期证据
 
 [示例](example.json)是合成数据。每个周期单独保存 JSON 和原始记录。可读取已保存记录或从标准输入检查本机只读快照。不要把示例值当作缺省值。
