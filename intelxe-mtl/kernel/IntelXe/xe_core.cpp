@@ -6230,12 +6230,14 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 						if (stuck) {
 							g2hLog("job timeout: queue guc_id %u%s (class %u) seqno %u: context timestamp stuck: banned%s\n",
 								q->gucId, g ? " media" : "", q->cls, done + 1, queueWhere(q, wh, sizeof(wh)));
+							dispatchFallback(kXeDispatchJobTimeout);
 							queueBan(q);
 							gStats.watchdogBans++;
 							banned = true;
 						} else if (!limitMs || ran * 105 / 100 < limitMs) {   // completed meanwhile, or not run that long: back on
 							uint32_t en[3] = {0x1001, q->gucId, 1};
-							gDev->guc(en, 3, q->eng->gt);
+							const int err = gDev->guc(en, 3, q->eng->gt);
+							if (pending && err == ETIMEDOUT) dispatchFallback(kXeDispatchJobTimeout);
 							q->schedOffSent = false;
 							q->wdSince = now;
 							q->wdSeq = done;
@@ -6244,6 +6246,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 						} else {
 							g2hLog("job timeout: queue guc_id %u%s (class %u) ran seqno %u for %llu ms: banned%s\n", q->gucId,
 								g ? " media" : "", q->cls, done + 1, ran, queueWhere(q, wh, sizeof(wh)));
+							dispatchFallback(kXeDispatchJobTimeout);
 							queueBan(q);
 							gStats.watchdogBans++;
 							banned = true;
@@ -6257,6 +6260,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 					q->tdr = 0;
 				} else if (now - q->tdrSince > 5000000000ull) {
 					if (g && !XeBcs::mayPublish(q->dependencyFailed, false, true)) continue;
+					dispatchFallback(kXeDispatchJobTimeout);   // disable itself timed out: ban or GT reset
 					if (g) {
 						g2hLog("queue guc_id %u media: schedule disable not confirmed in 5 s: banned (no media GT reset)%s\n",
 							q->gucId, queueWhere(q, wh, sizeof(wh)));
@@ -6308,7 +6312,9 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 			const int dom = g ? -1 : xeResetDomain(q->cls);
 			const bool stuck = dom >= 0 && xeStuckAfterReset(now, gDomResetNs[dom], q->wdSince, started);
 			if (!stuck && now - q->wdSince < (started ? limit : xeNotStartedLimitMs(limitMs) * 1000000ull)) continue;
-			dispatchFallback(kXeDispatchJobTimeout);
+			// A started user job has only exceeded wall time. Wait for the saved
+			// CTX_TIMESTAMP verdict above before permanently disabling fast submit.
+			if (!started || q->kernel) dispatchFallback(kXeDispatchJobTimeout);
 			if (!g && q->kernel && !gXePlat->isDgfx && q->vm->asid == 0xffff1) {
 				umaRequestResetLocked(gResetOkGen);
 				continue;
