@@ -4,11 +4,11 @@
 
 ## Patch Queue
 
-跟踪基线 108 份（已删除被 `-all` 取代的重复 FFmpeg B 帧补丁；Wave 2 裁剪上游非主线外围资产时移除了 `compute/*` 35 份与 `zink-gl/src` 1 份补丁）。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
+跟踪基线 109 份（已删除被 `-all` 取代的重复 FFmpeg B 帧补丁；Wave 2 裁剪上游非主线外围资产时移除了 `compute/*` 35 份与 `zink-gl/src` 1 份补丁）。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
 
 | 目录 | 数量 | 消费入口或用途 |
 | --- | ---: | --- |
-| [Mesa 主队列](../../intelxe-mtl/mesa/patches) | 72 | [按基线选取并区分普通 diff 与邮件补丁](../../intelxe-mtl/mesa/README.md) |
+| [Mesa 主队列](../../intelxe-mtl/mesa/patches) | 73 | [按基线选取并区分普通 diff 与邮件补丁](../../intelxe-mtl/mesa/README.md) |
 | [Xe2 编码](../../intelxe-mtl/mesa/xe2-venc) | 18 | 同上，按指定顺序 git am |
 | [FFmpeg](../../intelxe-mtl/videotoolbox/ffmpeg) | 10 | [显式应用 10 份](../../intelxe-mtl/videotoolbox/ffmpeg/apply-patches.sh) |
 | [CTS](../../intelxe-mtl/tools/cts) | 1 | [重建 deqp-vk](../../intelxe-mtl/tools/cts/README.md) |
@@ -17,7 +17,7 @@
 | [输入](../drivers/integrations/input) | 3 | GPIO、I2C、HID，未发现按文件名调用的仓内脚本 |
 | [无线](../drivers/integrations/wireless) | 2 | [无线说明](../drivers/integrations/wireless/README.md)，含 `laobamac-upstream.patch` 与 `api83.patch`（均有 `Upstream-Status:`） |
 
-除上述无线双补丁外，其余历史补丁尚未检出行首 `Upstream-Status:`，统一记 Unknown。新增或复核时记 Pending（待送审）、Submitted（附链接）、Backport（附上游提交）、Inappropriate（注明本地约束）或 Superseded（注明替代项）。升级基线后验证消费者、应用顺序及回归结果再删除，保留上游原文和归属。
+除上述无线双补丁与 [MTL 码控实验补丁](../../intelxe-mtl/mesa/patches/0111-anv-mtl-huc-brc.patch) 外，其余历史补丁尚未检出行首 `Upstream-Status:`，统一记 Unknown。新增或复核时记 Pending（待送审）、Submitted（附链接）、Backport（附上游提交）、Inappropriate（注明本地约束）或 Superseded（注明替代项）。升级基线后验证消费者、应用顺序及回归结果再删除，保留上游原文和归属。
 
 ## LLVM IR 双份边界
 

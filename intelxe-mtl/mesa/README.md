@@ -98,8 +98,46 @@ Both chains were checked to reproduce those trees byte for byte.
 | `patches/0108` | ANV: `anv_state_cache_perf_fix` (BTP+BTI keying of the render cache's state cache, `COMMON_SLICE_CHICKEN3` bit 13 through the exec queue property IntelXe.kext implements) on for the engine `mesa zink`, beside upstream's vkd3d entry: no render target flush and stall at every render pass and blorp operation. Upstream limits it to vkd3d for D3D11 register pressure (bindless descriptors), which zink's descriptor buffers already have; the hardware tag does not depend on the API. B580, 13 Nov (env knob, images identical): zgbench GPU ms per frame -10.7% (8 passes + mip chain), -36.3% (passes only). Opt-out: `anv_state_cache_perf_fix=false` (environment or `/tmp/mesa-options-<process>`). Platform independent; applies on `f01e9b07a91` and `intelxe.diff`. Built and staged (`zinkdef-stage`, ANV for zink through `VK_DRIVER_FILES`), not yet in a release |
 | `patches/0109` | ANV, descriptor buffers: a set offset given with a set layout without bindings (no stages) flagged nothing, so `push_constants.buffer.sets[]` kept the older offset; a later layout with stages at the same offset was "no change" and its stages read the set at the older offset (issue #9: RenderBox's Safari icon with table-pc on both stages, 3 of 168 draws in the capture). Per set, the stages not flagged at the last change are flagged when a later layout has them. Reproduction `user/tests/vulkan/vk_dbuf_empty_set.c`. The plugin avoids the case on its own (empty sets at offset 0 of a page, no region there). Platform independent; applies on `f01e9b07a91` and `intelxe.diff`. Built (15 Nov) on 0.1.6's ANV source (`intelxe.diff` + `0102`-`0106`, `0108`; the same build without `0109`, signed ad-hoc, is 0.1.6's `a8445ff70ac8` bit for bit): `f68d3153d1d7`. B580, 15 Nov: `vk_dbuf_empty_set` passes with it and fails with 0.1.6's ANV. In 0.1.7. Build the reproduction with `MESA=<mesa tree> user/tests/vulkan/build.sh` |
 | `patches/0110` | `util/anon_file` on macOS: when the per-user temporary directory refuses the file, `TemporaryItems` in it, before `/tmp`. Chrome 157's GPU process (`WebNNCompilerProcess` and `MacSandboxRestrictGpuDarwinUserDirs` on by default) may create files only there: ANV's state table failed, `vkCreateDevice` returned `VK_ERROR_INITIALIZATION_FAILED` and Chromium browsers had no Metal device (issue #11). Plain diff on the released tree (`intelxe.diff` carries it). |
+| [`patches/0111`](patches/0111-anv-mtl-huc-brc.patch) | Optional Meteor Lake HEVC and AV1 HuC BRC experiment, applied after `intelxe.diff` with or without `0103` and `0104` |
 | `xe2-venc/` | the 18 commits from `62a38137177` to `2663375102e` (see Bases) |
 | `configure.sh`, `darwin-x86_64.ini` | meson setup for an x86_64 macOS ANV-only build |
+
+## Meteor Lake encode experiment
+
+Run `apply.sh --with-mtl-brc <checkout>` on the pinned commit. The flag composes with
+`--with-ufence`. Both are off by default. In this checkout MTL and DG2 compile the same
+`GFX_VERx10 == 125` code. Use `intel_device_info_is_mtl` to distinguish the MTL media GT.
+The kernel's media IP value 1300 is not a Mesa `intel_device_info` field here.
+
+* HEVC already advertises CBR/VBR with HuC. `xe2-venc/0005` derives byte offsets from command
+  lengths. The 33-DW MTL CMD1 places HCP_PIC_STATE at 196 and CMD2 at 360. The Xe2 values
+  are 220 and 384. Both start the slice group at 640. The MTL slice header starts at 696
+  after 13 DW of HCP_SLICE_STATE and one batch end. No offset override is needed.
+  `0008` made only Xe2's second PAK conditional. `0015` selects one pass for low latency,
+  two otherwise. On MTL the latter always ran both passes and advanced FrameID twice.
+  The patch predicates the second PAK on HUC_STATUS bit 31 inside a sub-batch, restores
+  HCP status, sets NonFirstPass and accounts once per picture. When the PPS permits
+  CU QP deltas, enable the matching init, update and CMD2 state from
+  [Intel HEVCEncodeBRC](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/common/codec/hal/enc/hevc/features/encode_hevc_brc.cpp).
+  Xe2-only RDOQ, prefetch and TU1 tuning (`0044`, `0087`, `0095`) stay separate.
+* AV1 extension support and rate control have separate gates. `0015` required graphics
+  version 20 for the latter, its session buffers and the command path. Opening just the
+  capability bit would advertise a mode with no HuC update. MTL now uses its own CMD1 and
+  CMD2 tables inside the [shared SLBB layout](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/common/codec/hal/enc/av1/packet/encode_av1_brc_update_packet.cpp),
+  including the CDF, filter/CDEF header variants and conditional re-encode.
+  CQP and BRC both bind the DPB downscales, references and statistics, avoid unbound
+  post-CDEF output, drain AVP and read byte counts relative to the executing VDBox.
+  Keep the 4K MTL limit. DG2 and ARL retain their original paths.
+
+With generated headers in a configured macOS build, run
+`python3 tests/run_mtl_brc.py <build>` to exercise real ANV capability, allocation, SLBB
+and DMEM code on the CPU. These tests do not run firmware. In the two original MTL noise
+captures all 240 slices had zero slice QP delta at initial QP 26, with CU deltas allowed.
+That alone does not establish the QP of every CU or identify which pass generated the
+overshoot. The AV1 VBR rejection is explained by the gate. Missing or malformed temporal
+units in CQP remain a separate hardware reproduction. Before enabling by default, repeat
+both HEVC rate modes at 8 Mbit/s, with and without reordering, verify AV1 property acceptance,
+all 480 output frames and independent software decode, then rerun BMG and the decode matrix.
 
 ## History: earlier installed libraries
 
