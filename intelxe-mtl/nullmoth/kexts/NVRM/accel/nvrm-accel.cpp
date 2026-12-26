@@ -101,6 +101,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #include <IOKit/IODeviceTreeSupport.h>   // gIODTPlane: NVRAM settings for the boot-time arm
 #include <IOKit/IOKitKeys.h>             // kIONVRAMSyncNowPropertyKey
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
+#include "../../../../kernel/IntelXeFB/IntelXeUmaDesc.h"
 #include "nvaccel_stubs.h"
 #include "nmx_pacing.hpp"
 #ifdef NMX_ACCEL
@@ -1783,14 +1784,23 @@ bool NVResource::addToAperture()
     if (fApLogged < 4) { fApLogged++;
         ALOG("NVResource::addToAperture -> true (vidmem %p phys 0x%llx %llu bytes, already in BAR1)",
              m, m ? m->fPhys : 0ull, m ? m->fBytes : 0ull); }
-    return m && m->fPhys && m->fBytes;
+    return m && (m->fPhys || (m->fDiscreteDesc && m->fRmHandle)) && m->fBytes;
 }
 
-void NVResource::removeFromAperture() { }
+void NVResource::removeFromAperture()
+{
+    if (!fApDesc) return;
+    fApDesc->release();
+    fApDesc = nullptr;
+    fApCookie = 0;
+}
 
 void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
 {
     if (a0) *a0 = 0;
+    NVVidMemory *m = nvres_vidmem(this);
+    if (fApDesc && (!m || !xeuma_desc::current(fApCookie, m->fAllocationCookie, m->fDiscreteDesc, fApDesc, m->fRmHandle)))
+        removeFromAperture();
     if (!gNvAperture) {
         if (fApLogged < 4) { fApLogged++;
             ALOG("NVResource::getApertureMemoryDescriptor: aperture gate CLOSED -- returning nullptr "
@@ -1798,7 +1808,12 @@ void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
         return nullptr;
     }
     if (fApDesc) return fApDesc;
-    NVVidMemory *m = nvres_vidmem(this);
+    if (m && m->fDiscreteDesc && m->fRmHandle && m->fBytes) {
+        IOMemoryDescriptor *d = (IOBufferMemoryDescriptor *)m->fRmHandle;
+        d->retain();
+        fApDesc = d; fApCookie = m->fAllocationCookie;
+        return fApDesc;
+    }
     if (!m || !m->fPhys || !m->fBytes) {
         if (fApLogged < 8) { fApLogged++;
             ALOG("NVResource::getApertureMemoryDescriptor: no BAR1-backed vidmem at +0x88 (mem %p)", m); }
@@ -1807,7 +1822,7 @@ void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
     IODeviceMemory *d = IODeviceMemory::withRange((IOPhysicalAddress)m->fPhys, (IOPhysicalLength)m->fBytes);
     if (!d) { ALOG("NVResource::getApertureMemoryDescriptor: IODeviceMemory::withRange(0x%llx, %llu) FAILED",
                    m->fPhys, m->fBytes); return nullptr; }
-    fApDesc = d;
+    fApDesc = d; fApCookie = m->fAllocationCookie;
     if (fApLogged < 8) { fApLogged++;
         ALOG("NVResource::getApertureMemoryDescriptor -> %p over BAR1 phys 0x%llx (%llu bytes), offset 0",
              d, m->fPhys, m->fBytes); }
@@ -1860,10 +1875,11 @@ bool NVVidMemory::allocPhysical()
     if (!want) { ALOG("NVVidMemory::allocPhysical(%p): length at +0x40 is 0 -- nothing to back", this); return false; }
     if (!NVAccel::gAccel) { ALOG("NVVidMemory::allocPhysical(%p): no accelerator", this); return false; }
     if (fParkHandle) {
-        if (fParkBytes >= want) {
+        if (xeuma_desc::reusable(fParkBytes, want)) {
+            xeuma_desc::moveBacking(fDiscreteDesc, fParkDiscreteDesc);
             fRmHandle = fParkHandle; fKva = fParkKva; fPhys = fParkPhys; fBytes = fParkBytes; fAllocationCookie = fParkCookie;
             fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
-            *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fPhys;
+            *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fDiscreteDesc ? 0ull : fPhys;
             OSAddAtomic64(1, &gCntVmUnparked);
             return true;
         }
@@ -1874,8 +1890,16 @@ bool NVVidMemory::allocPhysical()
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
     r.size    = want;
+#ifdef NMX_ACCEL
+    r.flags = gNmxUMA ? NVRM_VRAM_REQ_ALLOW_DISCRETE : 0;
+#endif
+    const bool allowed = r.flags & NVRM_VRAM_REQ_ALLOW_DISCRETE;
     IOReturn ret = NVAccel::gAccel->askFramebufferForVram(&r, true);
-    if (ret != kIOReturnSuccess || !r.handle || !r.phys) {
+    const bool discrete = xeuma_desc::discrete(r.flags);
+    if (ret != kIOReturnSuccess || !r.handle ||
+        (discrete ? (!allowed || !r.kva || r.phys || r.actualSize < want) : !r.phys)) {
+        if (ret == kIOReturnSuccess && r.handle)
+            releaseVram(r.handle, r.kva, r.actualSize, r.allocationCookie, discrete);
         // A full BAR1 window refuses every frame (~100/s on a 256 MB BAR1, a third of everything the machine logs:
         // #387). Same throttle as the framebuffer's nvAllocVram: the first eight, then every 256th with the count;
         // debug.nvaccel_vm_refused keeps the exact total.
@@ -1891,9 +1915,12 @@ bool NVVidMemory::allocPhysical()
                  (long long)(gCntVmParked - gCntVmUnparked - gCntVmParkReleased));
         return false;
     }
+    static volatile SInt64 fallbackCookie = 0;
+    while (!r.allocationCookie) r.allocationCookie = (unsigned long long)OSIncrementAtomic64(&fallbackCookie) + 1;
+    fDiscreteDesc = discrete;
     fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);
-    *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fPhys;
+    *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fDiscreteDesc ? 0ull : fPhys;
     ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
          this, fBytes, fPhys, fKva, r.mappedTotal);
     return true;
@@ -1921,28 +1948,37 @@ void NVVidMemory::deallocPhysical()
     // surface keeps the memory the plugin draws into. It is released when the resource goes away or outgrows it.
     if (gVmSticky) {
         releaseParked();
+        xeuma_desc::moveBacking(fParkDiscreteDesc, fDiscreteDesc);
         fParkHandle = fRmHandle; fParkKva = fKva; fParkPhys = fPhys; fParkBytes = fBytes; fParkCookie = fAllocationCookie;
         OSAddAtomic64(1, &gCntVmParked);
     } else {
-        releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
+        releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie, fDiscreteDesc);
+        fDiscreteDesc = false;
     }
     fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
     *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = 0;
 }
 
-void NVVidMemory::releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie)
+void NVVidMemory::releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie, bool discrete)
 {
     struct NVRMVramRequest r;
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
+    r.flags = xeuma_desc::freeFlags(discrete);
     r.handle = handle; r.kva = kva; r.actualSize = bytes; r.allocationCookie = cookie;
-    if (NVAccel::gAccel) NVAccel::gAccel->askFramebufferForVram(&r, false);
+    const IOReturn ret = NVAccel::gAccel ? NVAccel::gAccel->askFramebufferForVram(&r, false) : kIOReturnNotAttached;
+    if (discrete && r.handle && ret != kIOReturnSuccess) {
+        auto *b = (IOBufferMemoryDescriptor *)r.handle;
+        b->complete();
+        b->release();
+    }
 }
 
 void NVVidMemory::releaseParked()
 {
     if (!fParkHandle) return;
-    releaseVram(fParkHandle, fParkKva, fParkBytes, fParkCookie);
+    releaseVram(fParkHandle, fParkKva, fParkBytes, fParkCookie, fParkDiscreteDesc);
+    fParkDiscreteDesc = false;
     fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
     OSAddAtomic64(1, &gCntVmParkReleased);
 }
@@ -1953,7 +1989,8 @@ void NVVidMemory::free()
     if (fIntelXe) nmxSVRelease(this);
 #endif
     if (fRmHandle && !fScanout) {
-        releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
+        releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie, fDiscreteDesc);
+        fDiscreteDesc = false;
         fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
     }
     releaseParked();
@@ -3366,8 +3403,9 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     const volatile unsigned short *valid = *(unsigned short *volatile const *)(r + 0x30);
     const unsigned long long want = *(const volatile unsigned long long *)((const unsigned char *)vm + 0x40);
     if (vm->fScanout || r[0x14] != 0xc0 || (flags & 0x8000) || !valid || plane > 15 ||
-        !want || vm->fParkBytes < want || !vm->fParkPhys || !vm->fParkKva)
+        !want || vm->fParkBytes < want || (!vm->fParkPhys && !vm->fParkDiscreteDesc) || !vm->fParkKva)
         return true;  // Preserve the original refusal and CPU-copy fallback.
+    const bool parkDiscrete = vm->fParkDiscreteDesc;
     void *const handle = vm->fParkHandle;
     void *const mapping = vm->fParkKva;
     const unsigned long long bytes = vm->fParkBytes, phys = vm->fParkPhys, cookie = vm->fParkCookie;
@@ -3376,7 +3414,7 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     // retained-allocation branch, which moves the existing backing without copying.
     _ZN16IOAccelVidMemory4wireEv(vm);
     return vm->fRmHandle == handle && vm->fKva == mapping && vm->fPhys == phys &&
-        vm->fBytes == bytes && vm->fAllocationCookie == cookie && !vm->fParkHandle;
+        vm->fDiscreteDesc == parkDiscrete && vm->fBytes == bytes && vm->fAllocationCookie == cookie && !vm->fParkHandle;
 }
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
@@ -5842,6 +5880,7 @@ struct NMXIopAsync {
     bool phaseKnown, earlyLease;
     NmxTrace::Row trace;
     bool awaitFlip; int flipKind;   // waiting for IntelXeFB's completion; 2 = flip to a slot, 3 = home after a copy
+    unsigned retireSid; bool retireArmed;
     bool finishPending;             // that completion came: the worker finishes the frame (never on IntelXeFB's VBL thread)
     uint64_t t0;
     NmxFrame sample;
@@ -6007,6 +6046,23 @@ static bool nmxFinish(NMXIopAsync *e, bool inWorker)
 // is finished on IntelXeFB's VBL thread, without the worker's wake-up; 0 (default) = always on the worker
 static int gNmxFinishDirect = 0;
 static SInt64 gCntNmxFinDirect;
+static xeuma_desc::RetireStats gNmxRetire;
+static int nmxRetireStats SYSCTL_HANDLER_ARGS
+{
+    xeuma_desc::RetireStats s = {};
+    if (gNmxAsLock) {
+        IOLockLock(gNmxAsLock);
+        s = gNmxRetire;
+        IOLockUnlock(gNmxAsLock);
+    }
+    char buf[384];
+    snprintf(buf, sizeof buf, "armed=%llu retired_live=%llu retired_late=%llu retired_abandoned=%llu "
+             "stale_cookie_ignored=%llu same_sid_consecutive=%llu distinct_sids_recent=%u",
+             s.armed, s.live, s.late, s.abandoned, s.stale, s.consecutive, s.distinct());
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_retire_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, nmxRetireStats, "A", "Asynchronous scanout flip retirement and recent surface IDs");
 // IntelXeFB, from its VBL callback (or its stop): the flip/home armed with this cookie is on the panel (0), late (-1:
 // 100 ms without PLANE_SURFLIVE showing it), abandoned for a mode change or unmap (-2), or the framebuffer stopped (-3).
 // The frame is finished on the worker: signalTransactionInterrupt may present the next frame from inside the family,
@@ -6018,9 +6074,11 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
     const uint64_t at = mach_absolute_time();
     void *pipe = nullptr;
     IOLockLock(gNmxAsLock);
-    const bool mine = e->awaitFlip && cookie == e->cookie;
+    const bool mine = xeuma_desc::ownsFlip(e->awaitFlip, e->cookie, cookie);
     const int kind = e->flipKind;
     const NmxFinishRoute route = nmxFinishRoute(mine, status, kind, e->next != nullptr, gNmxFinishDirect && !e->ctm.pending());
+    if (mine && route != kNmxFinIgnore && kind == 2) gNmxRetire.armOnce(e->retireArmed, e->retireSid);
+    gNmxRetire.done(mine, route == kNmxFinIgnore, kind, status);
     if (mine && status != 0) e->ctm.discard();
     if (mine && e->deadline && kind == 2) {
         if (xev2::accepted(e->awaitFlip, e->cookie, cookie, status, kind)) {
@@ -6065,7 +6123,7 @@ static void nmxFlipDone(void *ctx, unsigned long long cookie, int status)
 }
 // Arms a flip (op 2) or home (op 3) with nmxFlipDone as its completion: 1 = armed, the completion finishes the frame;
 // 0 = armed with nothing to wait for (display asleep, or already home); -1 = refused.
-static int nmxArm(NMXIopAsync *e, NMXScanout *r)
+static int nmxArm(NMXIopAsync *e, NMXScanout *r, unsigned sid = 0)
 {
     r->done = nmxFlipDone; r->ctx = e;
     e->armAt = mach_absolute_time(); e->seenAt = 0;
@@ -6080,11 +6138,19 @@ static int nmxArm(NMXIopAsync *e, NMXScanout *r)
         r->cookie = e->cookie = gNmxCookie;
     } else r->cookie = ++e->cookie;
     e->awaitFlip = true; e->flipKind = (int)r->op;
+    e->retireSid = sid; e->retireArmed = false;
     IOLockUnlock(gNmxAsLock);
     const uint64_t seq = gNmxUMA ? e->packedSeq : 0;
     IOReturn rr = nmxFbScanout(e->fb, r);
     if (seq) gPacked.update(seq, rr ? PackedTrace::Reject : r->op == 2 ? PackedTrace::Flip : PackedTrace::Copy, r->cookie, (unsigned)rr);
-    if (rr == kIOReturnSuccess && !r->immediate) return 1;
+    if (rr == kIOReturnSuccess && !r->immediate) {
+        if (r->op == 2) {
+            IOLockLock(gNmxAsLock);
+            if (e->cookie == r->cookie) gNmxRetire.armOnce(e->retireArmed, sid);
+            IOLockUnlock(gNmxAsLock);
+        }
+        return 1;
+    }
     IOLockLock(gNmxAsLock);
     if (e->cookie == r->cookie) e->awaitFlip = false;
     IOLockUnlock(gNmxAsLock);
@@ -6272,7 +6338,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
                 if (e->head < kNvMaxFB && gNmxVrr[e->head].flags) {
                     r.vrrFlags = 1; r.vrrMinExt = gNmxVrr[e->head].minExt; r.vrrMaxExt = gNmxVrr[e->head].maxExt;
                 }
-                const int armed = nmxArm(e, &r);
+                const int armed = nmxArm(e, &r, sid);
                 if (armed >= 0) OSCompareAndSwap(0, 1, (volatile UInt32 *)&gNmxEverFlipped);
                 if (armed > 0) return true;
                 if (armed == 0) {   // display asleep: armed, counted as presented
@@ -6716,6 +6782,7 @@ static void nmxInstallSysctl()
         sysctl_register_oid(&sysctl__debug_nmxaccel_present_window);
         sysctl_register_oid(&sysctl__debug_nmxaccel_present_us);
     }
+    sysctl_register_oid(&sysctl__debug_nmxaccel_retire_stats);
     sysctl_register_oid(&sysctl__debug_nmxaccel_async_frames);   sysctl_register_oid(&sysctl__debug_nmxaccel_async_queued); sysctl_register_oid(&sysctl__debug_nmxaccel_depth);
     sysctl_register_oid(&sysctl__debug_nmxaccel_finish_direct);   sysctl_register_oid(&sysctl__debug_nmxaccel_finish_direct_frames);
     sysctl_register_oid(&sysctl__debug_nmxaccel_async_drop);     sysctl_register_oid(&sysctl__debug_nmxaccel_async_wait_us);

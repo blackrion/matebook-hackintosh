@@ -29,6 +29,7 @@
 #include <sys/sysctl.h>
 #include "FLMHSmcSensors.hpp"
 #include "hwp_math.h"
+#include "idle_attribution.h"
 #include "smc_telemetry.h"
 #include "kbd.h"
 
@@ -109,9 +110,24 @@ static inline uint64_t sample(const uint64_t &v) { return __atomic_load_n(&v, __
 static inline void record(uint64_t &v, uint64_t n) { __atomic_store_n(&v, n, __ATOMIC_RELAXED); }
 static inline void countCall(uint64_t &v) { record(v, sample(v) + 1); }
 
+static bool rdmsrSafe64(uint32_t msr, uint64_t &out);
+static FlmhIdle::Slot gIdle[kMaxCpu];
+static FlmhIdle::Checkpoint gBoot[6];
+
+// Intel macOS absolute ticks are nanoseconds. Reuse the existing hook clock read.
+static inline void idleLocal(int c, uint64_t now)
+{
+    if (c < 0 || c >= kMaxCpu) return;
+    gIdle[c].poll(now, [c](uint64_t &a, uint64_t &b) {
+        return cpu_number() == c && rdmsrSafe64(MSR_CORE_C6_RESIDENCY, a) &&
+               rdmsrSafe64(MSR_CORE_C7_RESIDENCY, b) && cpu_number() == c;
+    });
+}
+
 static void percpuNote(FlmhPerCpu &cpu)
 {
     const uint64_t now = mach_absolute_time(), last = sample(cpu.lastAbs);
+    idleLocal(int(&cpu - gCpu), now);
     if (last && now > last && now - last > sample(cpu.maxGapAbs)) {
         record(cpu.maxGapAbs, now - last);
         record(cpu.maxGapAt, now);
@@ -357,6 +373,42 @@ static bool onPowerSourceMatched(void *, void *, IOService *newService, IONotifi
     return true;
 }
 
+static FlmhIdle::Point packagePoint()
+{
+    auto counter = [](uint32_t msr) {
+        uint64_t value = UINT64_MAX;
+        rdmsrSafe64(msr, value);
+        return value;
+    };
+    FlmhIdle::Point p{};
+    p.uptime_ms = mach_absolute_time() / FlmhIdle::Millisecond;
+    p.pc2 = counter(MSR_PKG_C2_RESIDENCY);
+    p.pc3 = counter(MSR_PKG_C3_RESIDENCY);
+    p.pc6 = counter(MSR_PKG_C6_RESIDENCY);
+    p.pc8 = counter(MSR_PKG_C8_RESIDENCY);
+    p.pc10 = counter(MSR_PKG_C10_RESIDENCY);
+    const uint64_t e2 = counter(MSR_PKG_CST_CONFIG_CONTROL);
+    p.e2_limit = e2 == UINT64_MAX ? -1 : int(flmh_cst_cfg_limit(e2));
+    p.hwp_on = __atomic_load_n(&gOn, __ATOMIC_ACQUIRE);
+    for (const auto &cpu : gCpu) p.rescaled_total += sample(cpu.rescaled);
+    return p;
+}
+
+// The plugin is resident (no unload callback). Anchor deadlines at activation
+// so a late callback does not shift the remaining observation windows.
+static thread_call_t gIdleCall;
+static uint64_t gIdleStart;
+static unsigned gIdleStage;
+static void idleCheckpoint(thread_call_param_t, thread_call_param_t)
+{
+    static constexpr unsigned index[] = {0, 1, 3, 4, 5};
+    static constexpr unsigned seconds[] = {0, 15, 25, 45, 90};
+    const unsigned stage = gIdleStage++;
+    gBoot[index[stage]].publish(packagePoint());
+    if (gIdleCall && stage + 1 < arrsize(index))
+        thread_call_enter_delayed(gIdleCall, gIdleStart + uint64_t(seconds[stage + 1]) * kSecondScale);
+}
+
 static void applyProfile(thread_call_param_t, thread_call_param_t)
 {
     if (!gPsLock) gPsLock = IOLockAlloc();
@@ -367,6 +419,7 @@ static void applyProfile(thread_call_param_t, thread_call_param_t)
             match->release();
         }
     }
+    gBoot[2].publish(packagePoint());
     if (gCstWant) gCst = cstSet(true);
     cstDescribe();
     (void)updatePl1();
@@ -428,6 +481,21 @@ static size_t appendMsrU64(char *buf, size_t cap, size_t pos, const char *name, 
         ? snprintf(buf + pos, cap - pos, " %s=%llu", name, (unsigned long long)v)
         : snprintf(buf + pos, cap - pos, " %s=na", name);
     return (w > 0 && pos + (size_t)w < cap) ? pos + (size_t)w : cap - 1;
+}
+
+static int sysctlIdleDiag SYSCTL_HANDLER_ARGS
+{
+    idleLocal(cpu_number(), mach_absolute_time());
+    constexpr size_t kOutCap = 1536, kScratchCap = 1200, kAllocBytes = kOutCap + kScratchCap;
+    char *mem = static_cast<char *>(IOMalloc(kAllocBytes));
+    if (!mem) return ENOMEM;
+    const auto current = packagePoint();
+    const size_t n = FlmhIdle::format(mem, kOutCap, current, __atomic_load_n(&gEpp, __ATOMIC_RELAXED),
+                                      gCst, gBoot, gIdle, kMaxCpu, mach_absolute_time(),
+                                      mem + kOutCap, kScratchCap);
+    const int err = SYSCTL_OUT(req, mem, n + 1);
+    IOFree(mem, kAllocBytes);
+    return err;
 }
 
 static int sysctlCstateInfo SYSCTL_HANDLER_ARGS
@@ -791,6 +859,8 @@ SYSCTL_PROC(_debug_flmhpm, OID_AUTO, msr_pl1, CTLTYPE_INT | CTLFLAG_RW, nullptr,
             "MSR 0x610 package PL1 in watts (root: 0=BIOS, 15..65)");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, msr_pl_info, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlMsrPlInfo, "A",
             "live RAPL MSR 0x610, package temp and active perf limit reasons");
+SYSCTL_PROC(_debug_flmhpm, OID_AUTO, idle_diag, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlIdleDiag, "A",
+            "Package boot checkpoints and passive per-CPU idle counters");
 SYSCTL_PROC(_debug_flmhpm, OID_AUTO, cstate_info, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, sysctlCstateInfo, "A",
             "read-only MSR 0xE2 and core/package C-state residency counters");
 static void onPatcherLoad(void *, KernelPatcher &patcher)
@@ -864,9 +934,13 @@ static void onPatcherLoad(void *, KernelPatcher &patcher)
     sysctl_register_oid(&sysctl__debug_flmhpm_msr_pl1);
     sysctl_register_oid(&sysctl__debug_flmhpm_msr_pl_info);
     sysctl_register_oid(&sysctl__debug_flmhpm_cstate_info);
+    sysctl_register_oid(&sysctl__debug_flmhpm_idle_diag);
     sysctl_register_oid(&sysctl__debug_flmhpm_smc);
     sysctl_register_oid(&sysctl__debug_flmhpm_kbd);
 
+    gIdleStart = mach_absolute_time();
+    gIdleCall = thread_call_allocate(idleCheckpoint, nullptr);
+    idleCheckpoint(nullptr, nullptr);
     uint64_t dl = 0;
     if (thread_call_t t = thread_call_allocate(applyProfile, nullptr)) {
         clock_interval_to_deadline(20, kSecondScale, &dl);

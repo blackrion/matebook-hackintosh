@@ -58,6 +58,7 @@ static unsigned gTracePipe;   // debug.intelxefb_pacing: what paces the display,
 #include "../IntelXe/uapi/intelxe_bootguard.h"  // the boot guard's rules (shared with IntelXe.kext and the host test)
 #include "IntelXeFBVrrVbl.h"      // debug.intelxefb_vrr_vbl: when the VBL clients are called under VRR (host-tested)
 #include "IntelXeFBVrrWindow.h"   // debug.intelxefb_vrr_window: the Adaptive-Sync window a flip programs (host-tested)
+#include "IntelXeUmaDesc.h"
 #include "IntelXeVramPool.h"      // bounded reuse pool for physically contiguous nvAllocVram buffers (host-tested)
 
 #define FBLOG(fmt, ...) IOLog("IntelXeFB: " fmt "\n", ##__VA_ARGS__)
@@ -300,16 +301,8 @@ constexpr uint32_t AUX_RECEIVE_ERROR = 1u << 25, AUX_POWER_REQUEST = 1u << 19;
 constexpr uint32_t AUX_SYNC = (17u << 5) | 31u;
 constexpr uint8_t DP_AUX_I2C_WRITE = 0x0, DP_AUX_I2C_READ = 0x1, DP_AUX_I2C_MOT = 0x4;
 constexpr uint32_t kEdidMax = 512;
-// nullmoth's scan-out query (kexts/NMIntelFB/nvrm_vram_abi.h, version 2): its accelerator's display pipe asks a head for
-// a CPU mapping of the scan-out surface and copies each composited frame into it (NVDisplayPipe::performTransaction)
-struct NVRMVramRequest {
-	unsigned int version, flags;
-	unsigned long long size, actualSize, phys;
-	void *kva, *handle;
-	unsigned long long mappedTotal;
-	unsigned int width, height, pitch;
-	unsigned long long allocationCookie;
-};
+// Enabled by default at MTL start. BMG never registers the switch or opts in.
+static int gUmaDiscrete = 0;
 // NMXAccel -> IntelXeFB "nmxScanout" (callPlatformFunction p1), frame path stage 3: the plane flips to WindowServer's frame
 // in a VRAM buffer (pinned by IntelXe.kext, "intelxeScanoutPin") instead of NMXAccel copying it into the firmware's surface.
 //   op 0 map    dpa/size/width/height/pitch in, ggtt/gen out: map the buffer at a free scan-out slot of the GGTT
@@ -952,6 +945,13 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	IOMemoryMap *fHomeMap = nullptr;
 	uint32_t fCdclkKhz = 0;           // the display clock as the firmware set it (CDCLK_CTL): scaled timings' pixel rate
 	bool fScalerPublished = false;
+	volatile SInt64 fUmaDescAllocs = 0, fUmaDescFrees = 0, fUmaDescActiveBytes = 0;
+	volatile SInt64 fVramCookieGen = 0;
+	uint64_t nextVramCookie() {
+		uint64_t cookie;
+		do { cookie = (uint64_t)OSIncrementAtomic64(&fVramCookieGen) + 1; } while (!cookie);
+		return cookie;
+	}
 	volatile SInt64 fVramBytes = 0;   // active system memory handed out by nvAllocVram
 	IOLock *fVramPoolLock = nullptr;  // leaf lock guarding fVramPool (never held across alloc/bzero/complete/release)
 	intelxevram::Pool fVramPool = {};
@@ -1029,7 +1029,12 @@ public:
 			IOLockUnlock(fVramPoolLock);
 		}
 		const int64_t active = (int64_t)OSAddAtomic64(0, &fVramBytes);
-		return intelxevram::formatStats(buf, cap, st, active);
+		int n = intelxevram::formatStats(buf, cap, st, active);
+		if (n < 0 || (size_t)n >= cap) return n;
+		if (n && buf[n - 1] == '\n') --n;
+		return n + snprintf(buf + n, cap - (size_t)n, " uma_discrete=%d desc_allocs=%lld desc_frees=%lld desc_active_bytes=%lld",
+			(int)(fUma && gUmaDiscrete), (long long)OSAddAtomic64(0, &fUmaDescAllocs),
+			(long long)OSAddAtomic64(0, &fUmaDescFrees), (long long)OSAddAtomic64(0, &fUmaDescActiveBytes));
 	}
 protected:
 	// WindowServer paces a display on its VBL interrupt; until the pipe's vblank interrupt is wired, a timer at the
@@ -3486,24 +3491,36 @@ public:
 			dispUnlock();
 			return kIOReturnSuccess;
 		}
-		// nullmoth's "VRAM" for WindowServer's surfaces (NVVidMemory::allocPhysical). Nothing on the B580 reads these:
-		// the plugin renders through its own Vulkan memory and the display pipe copies frames with the CPU, so wired,
-		// physically contiguous system memory stands in (the accelerator describes it with one physical range). Without
-		// it the surfaces had no CPU mapping and WindowServer's full-screen surface never prepared.
+		// NVVidMemory needs wired, CPU-mappable backing. B580 and legacy callers require
+		// a single physical range. Opted-in MTL callers enumerate the descriptor's segments.
 		if (fn && fn->isEqualTo("nvAllocVram")) {
 			NVRMVramRequest *r = (NVRMVramRequest *)p1;
 			if (!r || r->version != 2 || !r->size) return kIOReturnBadArgument;
 			const uint64_t len = intelxevram::alignSize(r->size);
 			if (!len) return kIOReturnBadArgument;
+			r->flags &= ~NVRM_VRAM_RES_DISCRETE_DESC;
+			const bool desc = xeuma_desc::requested(fUma, gUmaDiscrete, r->flags);
 			intelxevram::Entry entry = {};
 			bool hit = false;
 			if (fVramPoolLock) {
 				IOLockLock(fVramPoolLock);
 				if (fVramPool.closed) { IOLockUnlock(fVramPoolLock); return kIOReturnNotReady; }
-				hit = fVramPool.take(len, entry);
+				if (!desc) hit = fVramPool.take(len, entry);
 				IOLockUnlock(fVramPoolLock);
 			}
-			if (!hit) {
+			if (desc) {
+				auto *b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+					kIODirectionInOut | kIOMemoryKernelUserShared, (mach_vm_size_t)len, 4096);
+				if (!b) return kIOReturnNoMemory;
+				if (b->prepare() != kIOReturnSuccess) { b->release(); return kIOReturnNoMemory; }
+				entry.handle = b; entry.kva = b->getBytesNoCopy(); entry.len = b->getLength();
+				if (!entry.kva || entry.len < len) {
+					b->complete(); b->release(); return kIOReturnNoMemory;
+				}
+				r->flags |= NVRM_VRAM_RES_DISCRETE_DESC;
+				OSIncrementAtomic64(&fUmaDescAllocs);
+				OSAddAtomic64((SInt64)entry.len, &fUmaDescActiveBytes);
+			} else if (!hit) {
 				if (!vramAllocFresh(len, entry)) {
 					// If memory is tight, drop cached reserves that did not match this size and retry once.
 					void *drained[intelxevram::kMaxEntries];
@@ -3522,7 +3539,7 @@ public:
 			}
 			bzero(entry.kva, (size_t)entry.len);
 			r->handle = entry.handle; r->kva = entry.kva; r->phys = entry.phys;
-			r->actualSize = entry.len; r->allocationCookie = 0;
+			r->actualSize = entry.len; r->allocationCookie = fUma ? nextVramCookie() : 0;
 			r->mappedTotal = (unsigned long long)OSAddAtomic64((SInt64)entry.len, &fVramBytes) + entry.len;
 			return kIOReturnSuccess;
 		}
@@ -3664,7 +3681,15 @@ public:
 			NVRMVramRequest *r = (NVRMVramRequest *)p1;
 			if (!r || r->version != 2 || !r->handle) return kIOReturnBadArgument;
 			IOBufferMemoryDescriptor *b = (IOBufferMemoryDescriptor *)r->handle;
+			r->handle = nullptr;
 			const uint64_t len = (uint64_t)b->getLength();
+			if (xeuma_desc::discrete(r->flags)) {
+				OSAddAtomic64(-(SInt64)len, &fVramBytes);
+				OSIncrementAtomic64(&fUmaDescFrees);
+				OSAddAtomic64(-(SInt64)len, &fUmaDescActiveBytes);
+				b->complete(); b->release();
+				return kIOReturnSuccess;
+			}
 			intelxevram::Entry entry = {};
 			entry.handle = b;
 			entry.kva = b->getBytesNoCopy();
@@ -4068,6 +4093,7 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_vrrinfo, CTLTYPE_STRING | CTLFLAG_RD | C
 static int intelxefb_pacing SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_pacing, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_pacing, "A",
             "display pacing: source, period, and per-pipe vblank interrupts, VBL client calls and flips since the last wake");
+SYSCTL_INT(_debug, OID_AUTO, intelxefb_uma_discrete, CTLFLAG_RW | CTLFLAG_LOCKED, &gUmaDiscrete, 0, "Use non-contiguous UMA descriptors for opted-in clients");
 static int intelxefb_vram_pool SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_vram_pool, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_vram_pool, "A",
             "bounded contiguous nvAllocVram reuse pool counters and cached bytes");
@@ -6876,6 +6902,10 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	char dummy[8];
 	fUma = fPCI->configRead16(2) == 0x7d55;
 	if (fUma) {
+		gUmaDiscrete = 1;
+		PE_parse_boot_argn("intelxefb_uma_discrete", &gUmaDiscrete, sizeof gUmaDiscrete);
+	}
+	if (fUma) {
 		if (!bootArg("-intelxe_allow_mtl") || !bootArg("-intelxefb_allow_mtl") || bootArg("-intelxe_nofb") || bootArg("-intelxefb_off") || bootArg("-x")) return false;
 		fVrrAllowed = fRates = fCommonRates = false;
 	}
@@ -7170,6 +7200,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_pacing);
+	if (fUma) sysctl_register_oid(&sysctl__debug_intelxefb_uma_discrete);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vram_pool);
 	if (fUma) sysctl_register_oid(&sysctl__debug_intelxefb_sleep_diag);
 	if (fTraceLock) {
@@ -7211,7 +7242,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	else if (vrrBoot == 0) (void)vrrSet(0);
 	else FBLOG("vrr: follows the display mode (on for CoreDisplay's 'Variable' timings, off for fixed ones)");
 	if (fUma && fDispLock) { dispLock(); psrSyncLocked("start"); dispUnlock(); }
-	vramPoolPrewarm();
+	if (!fUma || !gUmaDiscrete) vramPoolPrewarm();
 	return true;
 }
 
@@ -7322,6 +7353,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pacing);
+		if (fUma) sysctl_unregister_oid(&sysctl__debug_intelxefb_uma_discrete);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vram_pool);
 		if (fUma) sysctl_unregister_oid(&sysctl__debug_intelxefb_sleep_diag);
 		if (fTraceLock) {
@@ -9273,7 +9305,7 @@ static int intelxefb_pacing SYSCTL_HANDLER_ARGS
 static int intelxefb_vram_pool SYSCTL_HANDLER_ARGS
 {
 	if (!gThumbFB) return ENODEV;
-	char b[512];
+	char b[768];
 	int n = gThumbFB->vramPoolInfo(b, sizeof b);
 	if (n < 0) n = 0;
 	if ((size_t)n >= sizeof b) n = (int)(sizeof b - 1);

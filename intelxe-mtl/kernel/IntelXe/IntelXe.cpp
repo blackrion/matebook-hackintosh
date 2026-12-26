@@ -953,6 +953,19 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, default_lrc, CTLFLAG_RW, &gDefaultLrc, 0,
 extern int xeCopySegments SYSCTL_HANDLER_ARGS;
 extern int xeWaitSegments SYSCTL_HANDLER_ARGS;
 #include "xe_sleep_diag.hpp"
+#include "xe_idle_diag.h"
+static XeIdle::Gets idleGets;
+static void (*idleSampleLocked)(IntelXe *, XeIdle::Snapshot &);
+static int gtIdleRead SYSCTL_HANDLER_ARGS {
+	if (!gDevLock || !IOLockTryLock(gDevLock)) return EBUSY;
+	XeIdle::Snapshot s{};
+	if (gDev) idleSampleLocked(gDev, s);
+	IOLockUnlock(gDevLock);
+	char buf[448];
+	const size_t n = (size_t)XeIdle::format(buf, sizeof(buf), s, idleGets);
+	return SYSCTL_OUT(req, buf, n + 1);
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, idle_diag, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, gtIdleRead, "A", "Passive GT and media idle counters");
 static XeSleepDiag gtSleep;
 static int gtSleepRead SYSCTL_HANDLER_ARGS {
 	return gtSleep.read(req, "fw_gt,fw_media,fw_gt_only,media_eng,core,rc6,mc6,fw_valid");
@@ -1347,6 +1360,24 @@ bool IntelXe::start(IOService *provider) {
 		sysctl_register_oid(&sysctl__debug_intelxe_completion_summary);
 	}
 	sysctl_register_oid(&sysctl__debug_intelxe_client_lock_stats);
+	// Bind private device access before publishing the OID. No forcewake or waiting for refs.
+	idleSampleLocked = [](IntelXe *dev, XeIdle::Snapshot &s) {
+		s.up = dev->up;
+		s.suspended = dev->suspended;
+		s.mtl = gXePlat && !gXePlat->isDgfx && xeIsMtlGfx(gXePlat->graphicsVerx100);
+		if (gFwLock && IOLockTryLock(gFwLock)) {
+			s.refs[XeIdle::GT] = dev->fwCount[0];
+			s.refs[XeIdle::Media] = dev->fwCount[1];
+			s.refs[XeIdle::GtOnly] = dev->fwGtOnly;
+			s.refs[XeIdle::Engines] = dev->mediaEngCount;
+			s.refsValid = true;
+			IOLockUnlock(gFwLock);
+		}
+		XeSleepDiag::Sample pciState{};
+		if (s.up && !s.suspended && dev->bar0 && dev->pci && XeSleepDiag::accessible(dev->pci, pciState))
+			s.collect([dev](uint32_t reg) { return dev->rd(reg); }, MEDIA_GT_GSI_OFFSET);
+	};
+	sysctl_register_oid(&sysctl__debug_intelxe_idle_diag);
 	sysctl_register_oid(&sysctl__debug_intelxe_sleep_diag);
 	if (!gXePlat->isDgfx) sysctl_register_oid(&sysctl__debug_intelxe_uma_host_authority);
 	sysctl_register_oid(&sysctl__debug_intelxe_surfvram);
@@ -1497,6 +1528,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sensors);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sensors_raw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_jobtime_stats);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_idle_diag);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_sleep_diag);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_client_lock_stats);
 	if (!gXePlat->isDgfx) {
@@ -1935,7 +1967,7 @@ bool IntelXe::forcewake(bool on, uint32_t gt) {
 			}
 			if (!ok && (g ? true : (xeFwGetFullUndo(refs) & kXeFwSleepGt))) wr(gt + FORCEWAKE_GT, 0x10000);
 		}
-		if (ok) fwCount[g]++;
+		if (ok) { fwCount[g]++; idleGets.note(g ? XeIdle::Media : XeIdle::GT); }
 	} else if (fwCount[g] && !--fwCount[g]) {
 		const unsigned w = g ? kXeFwSleepGt : xeFwPutFull({ fwCount[g], fwGtOnly });
 		if (w & kXeFwSleepRender) {
@@ -1965,7 +1997,7 @@ bool IntelXe::forcewakeGt(bool on) {
 			ok = waitFor(FORCEWAKE_ACK_GT_MTL, 1, 1, 50000, &ack) && ack != ~0u;
 			if (!ok) wr(FORCEWAKE_GT, 0x10000);
 		}
-		if (ok) fwGtOnly++;
+		if (ok) { fwGtOnly++; idleGets.note(XeIdle::GtOnly); }
 	} else if (fwGtOnly) {
 		fwGtOnly--;
 		if (xeFwPutGt({ fwCount[0], fwGtOnly }) & kXeFwSleepGt) {
@@ -1985,7 +2017,7 @@ bool IntelXe::mediaWake(bool on) {
 	IOLockLock(gFwLock);
 	if (on) {
 		if (!mediaEngCount && !(ok = mediaEngineWake(true))) mediaEngineWake(false);
-		if (ok) mediaEngCount++;
+		if (ok) { mediaEngCount++; idleGets.note(XeIdle::Engines); }
 	} else if (mediaEngCount && !--mediaEngCount) {
 		mediaEngineWake(false);
 	}

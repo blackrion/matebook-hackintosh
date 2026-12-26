@@ -7,6 +7,9 @@
 #pragma once
 
 #define NVRM_VRAM_ABI_VERSION 2u
+// Opt-in only. Echo the result bit on free, even if the allocation policy changed.
+#define NVRM_VRAM_REQ_ALLOW_DISCRETE (1u << 0)
+#define NVRM_VRAM_RES_DISCRETE_DESC  (1u << 16) // prepared descriptor, valid kva, phys=0
 #define NVRM_VRAM_FN_ALLOC    "nvAllocVram"
 #define NVRM_VRAM_FN_FREE     "nvFreeVram"
 

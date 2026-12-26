@@ -56,6 +56,7 @@ public:
     void pageon(IOAccelEvent *, bool, unsigned long long) APPLE_KEXT_OVERRIDE;
     unsigned int fApLogged = 0;
     IOMemoryDescriptor *fApDesc = nullptr;
+    unsigned long long fApCookie = 0;
     // Set by the plugin's surface-dirty escape: the allocation cookie of the VRAM the GPU wrote for this resource. The
     // family's own "VRAM newest" bit can be set on a VRAM copy nothing ever rendered into (freshly allocated,
     // zero-filled); a zero-copy flip of that copy, or a page-off from it, puts a black frame on the panel while the real
@@ -88,7 +89,9 @@ public:
     void              *fParkHandle = nullptr;
     void              *fParkKva    = nullptr;
     unsigned long long fParkPhys = 0, fParkBytes = 0, fParkCookie = 0;
-    void releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
+    bool fDiscreteDesc = false;
+    bool fParkDiscreteDesc = false;
+    void releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie, bool discrete);
     void releaseParked();
 
     bool allocPhysical() APPLE_KEXT_OVERRIDE;
@@ -97,6 +100,15 @@ public:
 
     uint64_t getPhysicalSegment(unsigned long long a0, unsigned long long* a1) APPLE_KEXT_OVERRIDE {
         const unsigned long long total = *(const volatile unsigned long long *)((const unsigned char *)this + 0x40);
+        if (fDiscreteDesc) {
+            if (a1) *a1 = 0;
+            if (!fRmHandle || fIntelXe || a0 >= total) return 0;
+            IOByteCount length = 0;
+            const IOPhysicalAddress seg = ((IOBufferMemoryDescriptor *)fRmHandle)->getPhysicalSegment((IOByteCount)a0, &length, kIOMemoryMapperNone);
+            const auto bytes = xeuma_desc::segmentLength(total, a0, seg, length);
+            if (a1) *a1 = bytes;
+            return bytes ? (uint64_t)seg : 0;
+        }
         if (!fPhys || fIntelXe || a0 >= total) { if (a1) *a1 = 0; return 0; }
         if (a1) *a1 = total - a0;
         return fPhys + a0;

@@ -8,6 +8,7 @@
 #include <string.h>
 #include "hwp_math.h"
 #include "smc_telemetry.h"
+#include "idle_attribution.h"
 static int fails;
 static void eq(const char *what, uint64_t got, uint64_t want) {
     if (got != want) { printf("FAIL %s: got 0x%llx want 0x%llx\n", what, (unsigned long long)got, (unsigned long long)want); fails++; }
@@ -320,7 +321,75 @@ static void testPl1Transactions() {
     eq("profile retries last successful target", flmh_rapl_pl1_watts(3, reg), 40);
 }
 
+static void testIdle() {
+    using namespace FlmhIdle;
+    Slot slots[3]{};
+    Sample s{};
+    Checkpoint boot[6]{};
+    FlmhIdle::Point point{};
+    char buf[1536];
+    unsigned calls = 0;
+    auto read = [&](uint64_t &a, uint64_t &b) {
+        a = 7; b = ++calls;
+        slots[0].poll(2 * Interval, [](uint64_t &, uint64_t &) { return false; });
+        return true;
+    };
+    eq("unseen", slots[0].snapshot(s), 0);
+    slots[0].poll(0, read);
+    slots[0].poll(Interval - 1, read);
+    eq("throttled", calls, 1);
+    eq("seen", slots[0].snapshot(s), 1);
+    eq("initial baseline", s.prev_cc7, 1);
+    slots[0].poll(Interval, read);
+    eq("250 ms", calls, 2);
+    eq("second sample", slots[0].snapshot(s), 1);
+    eq("previous", s.prev_cc7, 1);
+    eq("advanced", s.cc7, 2);
+    slots[1].poll(0, [](uint64_t &a, uint64_t &) { a = 3; return true; });
+    slots[2].poll(Stale, [](uint64_t &, uint64_t &) { return false; });
+    slots[2].poll(Stale + 1, read);
+    eq("failure throttled", calls, 2);
+    eq("failure unseen", slots[2].snapshot(s), 0);
+    point.pc2 = 4403968764ULL;
+    boot[0].publish(point);
+    point.uptime_ms = 15000;
+    point.pc2 += 9;
+    boot[1].publish(point);
+    point.uptime_ms = 20000;
+    boot[2].publish(point);
+    const size_t n = format(buf, sizeof(buf), point, -1, 1, boot, slots, 3, Stale);
+    eq("terminated", n, strlen(buf));
+    eq("age classification", strstr(buf, "seen_cpus=2 advancing_cc67_cpus=1 stale_cpus=1") != nullptr, 1);
+    eq("boot delta", strstr(buf, "boot[1]=ms:15000:pc2=4403968773:on=0:resc=0:d=9") != nullptr, 1);
+    eq("frozen and pending", strstr(buf, ":d=0 boot[3]=na") != nullptr, 1);
+    eq("cpu text", strstr(buf, "\nc0:7/2@750ms c1:3/0@1000ms") != nullptr, 1);
+    for (size_t cap = 0; cap <= n + 1; ++cap) {
+        buf[cap] = '!';
+        eq("bounded", format(buf, cap, point, -1, 1, boot, slots, 3, Stale), cap ? cap - 1 : 0);
+        eq("guard", buf[cap], '!');
+        if (cap) eq("null", buf[cap - 1], 0);
+    }
+    Slot concurrent{};
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+        for (uint64_t i = 1; i <= 50000; ++i)
+            concurrent.poll(i * Interval, [i](uint64_t &a, uint64_t &b) { a = i; b = ~i; return true; });
+        done.store(true);
+    });
+    do {
+        if (concurrent.snapshot(s)) {
+            eq("paired", s.cc6, ~s.cc7);
+            eq("previous pair", s.prev_cc6, ~s.prev_cc7);
+            eq("timestamp", s.stamp_ns, s.cc6 * Interval);
+        }
+    } while (!done.load());
+    writer.join();
+    eq("last snapshot", concurrent.snapshot(s), 1);
+    eq("final counter", s.cc6, 50000);
+}
+
 int main(void) {
+    testIdle();
     testPl1Transactions();
     testHidDescriptor();
     testHidReports();
