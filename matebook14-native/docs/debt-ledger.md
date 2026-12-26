@@ -4,13 +4,13 @@
 
 ## Patch Queue
 
-跟踪基线 109 份（已删除被 `-all` 取代的重复 FFmpeg B 帧补丁；Wave 2 裁剪上游非主线外围资产时移除了 `compute/*` 35 份与 `zink-gl/src` 1 份补丁）。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
+跟踪基线 110 份（已删除被 `-all` 取代的重复 FFmpeg B 帧补丁；Wave 2 裁剪上游非主线外围资产时移除了 `compute/*` 35 份与 `zink-gl/src` 1 份补丁）。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
 
 | 目录 | 数量 | 消费入口或用途 |
 | --- | ---: | --- |
 | [Mesa 主队列](../../intelxe-mtl/mesa/patches) | 73 | [按基线选取并区分普通 diff 与邮件补丁](../../intelxe-mtl/mesa/README.md) |
 | [Xe2 编码](../../intelxe-mtl/mesa/xe2-venc) | 18 | 同上，按指定顺序 git am |
-| [FFmpeg](../../intelxe-mtl/videotoolbox/ffmpeg) | 10 | [显式应用 10 份](../../intelxe-mtl/videotoolbox/ffmpeg/apply-patches.sh) |
+| [FFmpeg](../../intelxe-mtl/videotoolbox/ffmpeg) | 11 | [显式应用 11 份](../../intelxe-mtl/videotoolbox/ffmpeg/apply-patches.sh) |
 | [CTS](../../intelxe-mtl/tools/cts) | 1 | [重建 deqp-vk](../../intelxe-mtl/tools/cts/README.md) |
 | [电池](../drivers/integrations/battery) | 1 | [电池构建](../drivers/integrations/battery/build_battery.py) |
 | [睡眠实验](../drivers/integrations/sleep-lab) | 1 | [S0ix 构建](../drivers/integrations/sleep-lab/build_s0ix.py) |

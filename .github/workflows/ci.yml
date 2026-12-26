@@ -343,6 +343,7 @@ jobs:
           rm -rf "$KSTAGE"
           mkdir -p "$KSTAGE"
           cp -R /tmp/ci-kexts/xe/IntelXe.kext "$KSTAGE/"
+          codesign -f -s - "$KSTAGE/IntelXe.kext"
           cp -R /tmp/ci-kexts/xe/IntelXeFB.kext "$KSTAGE/"
           cp -R /tmp/ci-kexts/nmx/NMXAccel.kext "$KSTAGE/"
           cp -R /tmp/ci-kexts/nmx/NMXAGDC.kext "$KSTAGE/"
@@ -366,9 +367,7 @@ jobs:
               echo "STOP: $k imports fortified ___memcpy_chk despite _FORTIFY_SOURCE=0" >&2
               exit 1
             fi
-            if [ "$k" != "IntelXe" ]; then
-              codesign --verify --deep --strict "$bundle"
-            fi
+            codesign --verify --deep --strict "$bundle"
           done
           (cd "$KSTAGE" && find . -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS.txt)
 
