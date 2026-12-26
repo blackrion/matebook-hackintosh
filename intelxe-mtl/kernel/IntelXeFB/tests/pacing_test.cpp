@@ -70,6 +70,13 @@ static void testWake()
 		kick(0); kick(501);
 		EQ(w.take(), 501);
 		EQ(w.pending, false);
+		CHECK(w.begin() && !w.begin(), "only one active VBL worker");
+		CHECK(!w.finish(), "no shutdown waiter yet");
+		CHECK(w.begin() && w.kick(502), "kick during callback");
+		w.close();
+		CHECK(w.active && !w.pending && !w.allowDelay(), "closed worker cannot rearm");
+		CHECK(w.finish() && !w.active && !w.finish() && !w.begin(), "last worker signals the drain exactly once");
+		CHECK(!w.kick(503) && !w.allowDelay(), "closed source stays closed");
 	}
 }
 
@@ -96,7 +103,7 @@ static void testCallbacks()
 	char b[2048];
 	format(b, sizeof b, s);
 	HAS(b, "vbl client latency us: <100=2 100-499=2 500-999=2 1000-1999=2 >=2000=2");
-	HAS(b, "irq_to_thread_us=7900 thread_to_client_us=31");
+	HAS(b, "wake=irq irq_to_thread_us=7900 thread_to_client_us=31");
 	HAS(b, "max_us=8150 empty=1 synthetic=1 unknown=1 merged_kicks=2 protected_irqs=1");
 	c = {};
 	EQ(c.dispatch.n, 0); EQ(c.bins[4], 0); EQ(c.worstQueueUs, 0);

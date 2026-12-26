@@ -18,6 +18,7 @@
 // links IOGraphicsFamily. SSDT-ARCOFF stays: it keeps IONDRVFramebuffer off the card; this matches by PCI ID.
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 static int gTile4 = 1;
@@ -50,6 +51,7 @@ static_assert(intelxebl::panelTFT == kPanelTFTConnect, "Apple panel sense ABI");
 #include "IntelXeEdidHpd.h"
 #include "IntelXeDisplayPlan.h"
 #include "IntelXePhaseQuery.hpp"
+#include "IntelXeLifecycle.hpp"
 #include "IntelXeFrameTrace.h"
 static xev2::Ring<xev2::Fb> gFbJoin;
 static xft::IntelXeFrameTrace gFrameTrace[4];
@@ -534,6 +536,8 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	OSDeclareDefaultStructors(IntelXeFramebuffer)
 	IOPCIDevice *fPCI = nullptr;
 	bool fUma = false;
+	xelife::Framebuffer fLife{};
+	IOLock *fHaltLock = nullptr;  // terminal PM callbacks only, never taken by VBL or scanout
 	IOBufferMemoryDescriptor *fUmaCur = nullptr, *fUmaHome = nullptr;
 	IntelXePanelParameters *fParameters = nullptr;
 	IOService *fBacklight = nullptr;
@@ -541,12 +545,21 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	intelxebl::Panel fPanel;
 	uint32_t fBrightness = 0;
 	intelxebl::Target fTarget;
+	bool panelSetLocked(uint32_t raw) {
+		if (fStopping || fBlanked || fSysSuspended || fRestorePending) return true;
+		if (fLife.sameBootBrightness(fSuspends != 0, fPanel.active, raw, fPanel.raw,
+		                             gBacklight.valid.get(), gBacklight.readback.get())) {
+			__atomic_fetch_add(&fLife.brightnessReplays, 1u, __ATOMIC_RELAXED);
+			return true;
+		}
+		return panelTransfer(false, raw);
+	}
 	// Handler lock (if called from IODisplay) -> display IOLock. No handler
 	// callbacks or dictionary operations while the display lock is held.
 	bool panelApply(intelxebl::Key key, uint32_t value, intelxebl::Target &result) {
 		dispLock();
 		bool ok = fTarget.apply(key, value, fPanel.maximum, result, [this](uint32_t raw) {
-			if (!fBlanked && !fSysSuspended && !fRestorePending && !panelTransfer(false, raw)) return false;
+			if (!panelSetLocked(raw)) return false;
 			fPanel.active = true;
 			fPanel.raw = raw; // Effective output for blank/resume replay.
 			return true;
@@ -1170,7 +1183,7 @@ protected:
 		    ? intelxepace::sinceStamp(fLastVblUs, usNow(), fFrameNs) : usSinceVblank();
 		const uint64_t entered = fUma ? mach_absolute_time() : 0;
 		bool delivered = false;
-		for (int i = 0; i < kVblSlots; i++)
+		for (int i = 0; i < kVblSlots && !fStopping; i++)
 			if (fVbl[i].proc && fVblOn[i]) { delivered = true; fVblCalls[i]++; fVbl[i].proc(fVbl[i].target, fVbl[i].ref); }
 		if (fUma) {
 			uint64_t ns = 0;
@@ -1278,12 +1291,12 @@ protected:
 		}
 		return v != ~0u && (v & mask) == want;
 	}
-	bool bpc10WaitVblankLocked(uint32_t ms) {
-		const uint32_t f0 = rd(FRMCOUNT(0));
+	bool waitVblankLocked(int pipe, uint32_t ms) {
+		const uint32_t f0 = rd(FRMCOUNT(pipe));
 		if (f0 == ~0u) return false;
 		for (uint32_t t = 0; t < ms; ++t) {
 			IOSleep(1);
-			const uint32_t f1 = rd(FRMCOUNT(0));
+			const uint32_t f1 = rd(FRMCOUNT(pipe));
 			if (f1 != ~0u && f1 != f0) return true;
 		}
 		return false;
@@ -1354,7 +1367,7 @@ protected:
 		auto waitBitsFn = [this](uint32_t off, uint32_t mask, uint32_t want, uint32_t us) {
 			return bpc10WaitBitsLocked(off, mask, want, us);
 		};
-		auto waitVblFn = [this](uint32_t ms) { return bpc10WaitVblankLocked(ms); };
+		auto waitVblFn = [this](uint32_t ms) { return waitVblankLocked(0, ms); };
 		auto checkDpcdFn = [this](uint32_t lanes) { return bpc10CheckDpcdLocked(lanes); };
 		const bool wasParked = cursorPark(true);
 		fBpc10.cursorManaged = fCurLock && fCurReady;
@@ -1362,6 +1375,7 @@ protected:
 		    [this](bool begin) { return bpc10SampleFifo(begin); });
 		if (!wasParked) cursorPark(false);
 		if (ok) {
+			fLife.bpc10.mark(xelife::nowUs());
 			if (!tenAvailable()) fControllerDepth = kIODisplayRGBColorComponentBits10;
 		}
 		publishBpc10PropertiesLocked();
@@ -1389,7 +1403,7 @@ protected:
 		auto waitBitsFn = [this](uint32_t off, uint32_t mask, uint32_t want, uint32_t us) {
 			return bpc10WaitBitsLocked(off, mask, want, us);
 		};
-		auto waitVblFn = [this](uint32_t ms) { return bpc10WaitVblankLocked(ms); };
+		auto waitVblFn = [this](uint32_t ms) { return waitVblankLocked(0, ms); };
 		const bool wasParked = cursorPark(true);
 		fBpc10.cursorManaged = fCurLock && fCurReady;
 		const bool live = xebpc10::rollbackBpc10(fBpc10, why, planeWide, rdFn, wrFn, waitBitsFn, waitVblFn);
@@ -1423,6 +1437,7 @@ protected:
 	void planeNoarm(int p);
 	static void powerThunk(void *ctx, uint32_t event) { ((IntelXeFramebuffer *)ctx)->powerEvent(event); }
 	void powerEvent(uint32_t event);
+	void shutdownDisplay();
 	static void resumeFire(thread_call_param_t p0, thread_call_param_t epoch) {
 		((IntelXeFramebuffer *)p0)->resumeDisplay((unsigned)(uintptr_t)epoch);
 	}
@@ -1523,6 +1538,7 @@ protected:
 		if (fVramPoolLock) { IOLockFree(fVramPoolLock); fVramPoolLock = nullptr; }
 		if (fCurImgLock) IOLockFree(fCurImgLock);
 		if (fCurLock) IOSimpleLockFree(fCurLock);
+		if (fHaltLock) IOLockFree(fHaltLock);
 		if (fDispLock) IOLockFree(fDispLock);
 		IOFramebuffer::free();
 	}
@@ -1909,7 +1925,7 @@ private:
 		if (!(ctl & AUX_POWER_REQUEST)) wr(fAux, rd(fAux) & ~AUX_POWER_REQUEST);
 		return ok;
 	}
-	void suspendHdrOutputLocked() {
+	void suspendHdrOutputLocked(bool terminal = false) {
 		if (!fUma || fPipe != 0) return;
 		if (fRegs && (fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)) {
 			auto rdFn = [this](uint32_t off) { return rd(off); };
@@ -1917,9 +1933,9 @@ private:
 			(void)xehdr::disableDpHdrSdpDip(fPipe, rdFn, wrFn);
 		}
 		fHdrSdpOn = false;
-		if (fAux && !fStopping && !fSysSuspended && !fRestorePending &&
+		if (fAux && (!fStopping || terminal) && !fSysSuspended && !fRestorePending &&
 		    (fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)) {
-			auto auxFn = [this](uint32_t a, uint8_t *b, uint32_t l, bool w) { return hdrAuxTransfer(a, b, l, w); };
+			auto auxFn = [this, terminal](uint32_t a, uint8_t *b, uint32_t l, bool w) { return hdrAuxTransfer(a, b, l, w, terminal); };
 			fAuxHdr.rollbackToSdr(auxFn);
 		}
 		fHdrAuxOn = false;
@@ -2176,6 +2192,7 @@ private:
 		if (fPipe < 0 || !fRegs || (off == fBlanked && !fRestorePending)) return;
 		if (!off && fDpmsDown && !fRestorePending) { dpmsWake(); return; }
 		dispLock();
+		if (fUma && fLife.shutdown.get()) { dispUnlock(); return; }
 		if (fUma && (fRestorePending || fSysSuspended)) {
 			fBlanked = off;
 			if (!off) queueResumeLocked();
@@ -2343,6 +2360,31 @@ private:
 	}
 	uint64_t pte(uint32_t ggtt) const { return *(volatile uint64_t *)(fRegs + kGsm + (ggtt >> 12) * 8); }
 	bool adoptFirmwareMode(IOPhysicalAddress barBase, IOPhysicalLength barLen);
+	// Adopt the existing linear home layout only when it exactly matches
+	// planeLayout(false). A first NMX home request can then complete without
+	// rewriting watermarks, the plane, the scaler or the GOP surface.
+	bool inheritGopLocked() {
+		if (!fUma || !fInternalPanel || fPipe != 0 || !fRegs || fBlanked || fRestorePending ||
+		    fPlaneTen || fPlaneRgha || fHomeBig || fSysSuspended) return false;
+		const uint32_t ctl = rd(PLANE_CTL(0)), conf = rd(TRANSCONF(0)), ddi = rd(TRANS_DDI_FUNC_CTL(0));
+		if (!(conf & xebpc10::kTransconfState) ||
+		    (ddi & (kEnable | xebpc10::kFuncPortMask | xebpc10::kFuncModeMask)) !=
+		        (kEnable | xebpc10::kFuncPortDdiA | xebpc10::kFuncModeDpSst)) return false;
+		uint32_t desired = intelxeuma::control(ctl, false);
+		if (ctl == ~0u || conf == ~0u || !xehdr::applyPlaneCtlFormat(desired, xehdr::kFourccBgra, false, desired))
+			return false;
+		const xelife::GopPlane gop{fWidth, fHeight, fRowBytes, fSurf,
+		    (rd(HTOTAL(0)) & 0xffffu) + 1, (rd(VTOTAL(0)) & 0xffffu) + 1,
+		    rd(PLANE_SIZE(0)), rd(PLANE_STRIDE(0)), rd(PLANE_POS(0)), rd(PLANE_OFFSET(0)),
+		    rd(0x701c0), surfArmed(), surfLive(), (conf & ctl & kEnable) != 0,
+		    ctl == desired, (rd(PS_CTRL(0)) & PS_SCALER_EN) != 0};
+		if (!gop.reusable()) return false;
+		for (unsigned i = 0; i < 9; ++i)
+			if (rd(umaWmAddress(i)) != fLinearWm.reg[i]) return false;
+		fLayoutKnown = true;
+		fPlanePitch = fRowBytes;
+		return true;
+	}
 	// Microseconds since the pipe's last start of vblank, or ~0u when the timestamps do not look live.
 	uint32_t usSinceVblank() const {
 		return intelxepace::phaseUs([this] { return rd(FRMTMSTMP(fPipe)); },
@@ -2355,23 +2397,40 @@ private:
 		if (me->fStopping) return;
 		if (me->fUma) {
 			IOSimpleLockLock(me->fFlipLock);
-			if (me->fVblWake.pending) ++me->fIrqKicks; // runs, independent of merged IRQ count
+			if (!me->fVblWake.begin()) { IOSimpleLockUnlock(me->fFlipLock); return; }
+			me->fVblFromIrq = me->fVblWake.pending;
+			if (me->fVblFromIrq) ++me->fIrqKicks; // runs, independent of merged IRQ count
 			const auto at = me->fVblWake.take();
 			IOSimpleLockUnlock(me->fFlipLock);
 			me->fVblStarted = mach_absolute_time();
-			me->fVblFromIrq = at != 0;
 			me->fVblQueueUs = at ? phaseLatency(gPhase.irq, at, me->fVblStarted) : 0;
 			// Rollback can change the clock. Select the timer path only afterwards.
 			me->serviceFault();
 		}
+		if (!me->fStopping) vblRun(me);
+		if (me->fUma) {
+			IOSimpleLockLock(me->fFlipLock);
+			const bool notify = me->fVblWake.finish();
+			IOSimpleLockUnlock(me->fFlipLock);
+			if (notify) {
+				// Only the last callback at shutdown ever waits on the display mutex.
+				me->dispLock();
+				IOLockWakeup(me->fDispLock, &me->fVblWake, false);
+				me->dispUnlock();
+			}
+		}
+	}
+	static void vblRun(IntelXeFramebuffer *me) {
 		if (me->fVrrOn) { me->vblFireVrr(); return; }
 		uint32_t frame = me->rd(FRMCOUNT(me->fPipe));
+		// Stamp the selected frame before trace/flip work can cross a vblank.
+		const bool deliver = !me->fVblLocked || frame != me->fLastFrame;
+		const uint32_t stamp = me->fUma && deliver ? me->rd(FRMTMSTMP(me->fPipe)) : 0;
 		me->fVblRuns++;
 		me->irqWatch(frame != me->fLastFrame);
 		bool psrIdle = false;
 		if (me->fUma && frame != me->fLastFrame && !me->fBlanked && !me->fSysSuspended && !me->fRestorePending) {
 			__atomic_store_n(&me->fPsrIdleRecorded, false, __ATOMIC_RELEASE);
-			const auto stamp = me->rd(FRMTMSTMP(me->fPipe));
 			me->notePeriod(stamp);
 			me->traceFrame(xft::Scan, frame, stamp);
 		} else if (me->fUma && frame == me->fLastFrame && !me->fBlanked && !me->fSysSuspended && !me->fRestorePending && me->psrHwIdle()) {
@@ -2380,14 +2439,17 @@ private:
 				me->traceFrame(xft::PsrIdle, frame, me->rd(FRMTMSTMP(me->fPipe)));
 		}
 		if (gFlipFirst) me->flipCheck();   // presentcost: the flip's completion first (the call below then finds nothing)
-		if (!me->fVblLocked || frame != me->fLastFrame) {
+		if (me->fStopping) return;
+		if (deliver) {
 			if (gVrrLogOn && me->fVblLocked) me->evLog(kEvFrame, (uint16_t)(frame - me->fLastFrame), frame, 0, me->rd(FRMTMSTMP(me->fPipe)));
 			me->fLastFrame = frame;
-			me->fLastVblUs = me->rd(FRMTMSTMP(me->fPipe));
+			me->fLastVblUs = me->fUma ? stamp : me->rd(FRMTMSTMP(me->fPipe));
 			me->vblCallClients();
 		}
+		if (me->fStopping) return;
 		if (me->hpdPolling() && ++me->fHpdFrames >= 256) { me->fHpdFrames = 0; me->pollHpd(); }
 		me->flipCheck();
+		if (me->fStopping) return;
 		uint64_t frameUs = me->fFrameNs / 1000, delayNs = me->fFrameNs;
 		uint32_t since = me->fVblLocked ? me->usSinceVblank() : ~0u;
 		if (psrIdle && !me->pendOn(0)) delayNs = 50000000ull;   // PSR self-refresh idle: back off fallback timer to 50 ms
@@ -2748,6 +2810,7 @@ private:
 		if (st == 0) {
 			fFlips++;
 			if (fUma) {
+				if (!(p.traceFlags & xft::Home) && !fLife.firstFlip.get()) fLife.firstFlip.mark(xelife::nowUs());
 				uint64_t since = __atomic_load_n(&fAwaitFlipSince, __ATOMIC_ACQUIRE);
 				if (since && p.t0 >= since && __atomic_compare_exchange_n(&fAwaitFlipSince, &since, 0, false,
 				        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
@@ -2919,6 +2982,7 @@ private:
 	}
 
 public:
+	int lifecycleInfo(char *b, size_t n) const { return fLife.format(b, n); }
 	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
@@ -2926,6 +2990,8 @@ public:
 	IOReturn enableController() override { return kIOReturnSuccess; }
 	bool isConsoleDevice() override { return true; }
 	void systemWillShutdown(IOOptionBits spec) override {
+		if (fUma && (spec == kIOMessageSystemWillPowerOff || spec == kIOMessageSystemWillRestart))
+			shutdownDisplay();
 		guardCheck(true);
 		IOFramebuffer::systemWillShutdown(spec);
 	}
@@ -3250,7 +3316,9 @@ public:
 	volatile SInt32 fPmGuardSleeps = 0, fPmTestBusy = 0;
 	char fPmTest[200] = "not run";
 	IOReturn setPowerState(unsigned long ordinal, IOService *device) override {
-		if (opened) return IOFramebuffer::setPowerState(ordinal, device);   // acknowledged by IOGraphics' power work
+		const auto path = fLife.powerPath(opened);
+		if (path == xelife::Framebuffer::PowerPath::Terminal) return kIOPMAckImplied;
+		if (path == xelife::Framebuffer::PowerPath::Family) return IOFramebuffer::setPowerState(ordinal, device);
 		// Not opened yet (WindowServer's server connection opens it): IOFramebuffer::open (:9042) is what lists the
 		// framebuffer in its controller (fFbs), and the controller's power work walks only that list, so
 		// IOFramebuffer::setPowerState would wait 45 s for an acknowledge -- the "acknowledge that never comes" v2 saw.
@@ -3267,6 +3335,7 @@ public:
 	//   entering 0: WillSleep(true) (handleEvent keeps it: IOGraphics sent it at system sleep already)
 	//   leaving 0: DidWake(true) = restoreFramebuffer, pagingState, wakeupGate(&fServerConnect), VBL, DidWake(true)+(false)
 	void powerApply(uint32_t to, bool family) {
+		if (fUma && fLife.shutdown.get()) return;
 		if (to > 2) to = 2;
 		const uint32_t from = fPowerOrd;
 		if (to == from) return;
@@ -3471,7 +3540,7 @@ public:
 			}
 			dispLock();
 			uint32_t raw = intelxebl::level((uint32_t)value, fPanel.maximum);
-			bool ok = fBlanked || fSysSuspended || fRestorePending || panelTransfer(false, raw);
+			bool ok = panelSetLocked(raw);
 			if (ok) {
 				fPanel.active = true;
 				fPanel.raw = raw;
@@ -4175,6 +4244,9 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_vrrinfo, CTLTYPE_STRING | CTLFLAG_RD | C
 // wake (or start) the vblank interrupts per pipe, the VBL thread's runs, the calls per VBL client and when they came, the
 // flips, the VBL multiplier IOGraphics was given. Counters and timings only: any user may read it (the report does).
 static int intelxefb_pacing SYSCTL_HANDLER_ARGS;
+static int intelxefb_lifecycle SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, intelxefb_lifecycle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_lifecycle, "A",
+            "MTL boot and shutdown stage deltas in us from the corresponding start (-1 if not reached)");
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_pacing, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_pacing, "A",
             "display pacing: source, period, and per-pipe vblank interrupts, VBL client calls and flips since the last wake");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_uma_discrete, CTLFLAG_RW | CTLFLAG_LOCKED, &gUmaDiscrete, 0, "Use non-contiguous UMA descriptors for opted-in clients");
@@ -4314,7 +4386,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		dispLock();
 		for (int t = 0; ; ++t) {
 			if (!fRegs || fPipe < 0 || !fFlipLock) { dispUnlock(); return kIOReturnNotReady; }
-			if (fUma && (fSysSuspended || fRestorePending)) { dispUnlock(); return kIOReturnBusy; }
+			if (fUma && (fSysSuspended || fRestorePending || fLife.shutdown.get())) { dispUnlock(); return kIOReturnBusy; }
 			// A failed clear invalidates the generation, but is never proof of retirement.
 			const uint32_t index = (r->ggtt - kSlotGgtt) / kSlotSpan;
 			if (fUma && index < kSlots && fSlot[index].quarantined) { dispUnlock(); return kIOReturnBusy; }
@@ -4930,6 +5002,7 @@ void IntelXeFramebuffer::vblFireVrr()
 	}
 	if (gVrrLogOn >= 2) evLog(8, hw, rd(PLANE_SURFLIVE(p)), rd(TRANS_PUSH(p)), now);
 	if (gFlipFirst) flipCheck();   // presentcost: the flip's completion before the VBL clients (debug.intelxefb_flip_first)
+	if (fStopping) return;
 	// vrrpace: the VBL clock (IntelXeFBVrrVbl.h); modes 0-2 exactly as before, 3 re-anchors the tick at frame starts
 	const uint32_t tick = gVrrTickUs ? gVrrTickUs : fVrrVminUs;
 	bool fromHw = false;
@@ -4941,8 +5014,10 @@ void IntelXeFramebuffer::vblFireVrr()
 		evLog(kEvVbl, hw ? 1 : 2, 0, 0, now);
 		vblCallClients(fromHw);
 	}
+	if (fStopping) return;
 	if (hpdPolling() && ++fHpdFrames >= 256) { fHpdFrames = 0; pollHpd(); }
 	flipCheck();
+	if (fStopping) return;
 	// debug.intelxefb_vrr_stamp 2 / _stamp_late 1: the frame's time stamp after the flip that latched at it was completed
 	if (hw && stamping) {
 		if (intelxevbl::stampAfter(stampMode, stampLateKnob, true, fFlips != flips0)) { if (fStampFn) { vrrStamp(fLastVblUs); fStampsLate++; } }
@@ -5035,12 +5110,11 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 	if (ctl & DE_MISC_IRQ) { const uint32_t v = rd(DE_MISC_IIR); if (v) wr(DE_MISC_IIR, v); }
 	if (ctl & DE_PORT_IRQ) { const uint32_t v = rd(DE_PORT_IIR); if (v) wr(DE_PORT_IIR, v); }
 	if (ctl & DE_HPD_IRQ)  { const uint32_t v = rd(DE_HPD_IIR);  if (v) wr(DE_HPD_IIR, v); }
-	wr(GEN11_DISPLAY_INT_CTL, DISPLAY_IRQ_ENABLE);
+	if (!fUma || !fLife.shutdown.get()) wr(GEN11_DISPLAY_INT_CTL, DISPLAY_IRQ_ENABLE);
 	if (kick && fIrqOn && fVblTimer && !fStopping) {
 		if (fUma) {
 			IOSimpleLockLock(fFlipLock);
-			if (fIrqOn && !fStopping) {
-				fVblWake.kick(vblAt);
+			if (fIrqOn && !fStopping && fVblWake.kick(vblAt)) {
 				thread_call_enter(fVblTimer);
 			}
 			IOSimpleLockUnlock(fFlipLock);
@@ -6550,10 +6624,96 @@ void IntelXeFramebuffer::rewritePtes()
 	}
 }
 
-// IntelXe.kext's power events: 1 will suspend (called before its own suspend, display still powered), 2 resumed (its
-// GGTT mappings, interrupts and VRAM manager are back), 3/4 GT reset begin/end (the display is not part of it).
+// IOPower on FLMH puts both services under GFX0. Either PMHaltWorker can
+// arrive first. This mutex only joins those two terminal entries and stop,
+// never an IOGraphics gate, a rendering client or the IRQ handler.
+void IntelXeFramebuffer::shutdownDisplay()
+{
+	if (!fUma || !fHaltLock) return;
+	IOLockLock(fHaltLock);
+	if (fStopping) { IOLockUnlock(fHaltLock); return; }
+	Pend pending{};
+	bool powered = false;
+	auto drain = [&] {
+		dispLock();
+		// No new arm, unmap, wake replay or delayed enter beyond this point.
+		// The worker either owns a completion already or leaves it for us.
+		IOSimpleLockLock(fFlipLock);
+		fStopping = true;
+		fVblWake.close();
+		pending = fPend;
+		fPend = {};
+		IOSimpleLockUnlock(fFlipLock);
+		if (fResumeCall) thread_call_cancel(fResumeCall);
+		if (fPmGuardCall) thread_call_cancel(fPmGuardCall);
+		if (fVblTimer) thread_call_cancel(fVblTimer);
+		// cancel_wait is private on 25G342. Let an in-flight callback
+		// finish outside both locks, bounded even if a client stalls.
+		uint64_t deadline;
+		clock_interval_to_deadline(25, kMillisecondScale, &deadline);
+		bool idle;
+		do {
+			IOSimpleLockLock(fFlipLock);
+			idle = !fVblWake.active;
+			IOSimpleLockUnlock(fFlipLock);
+			if (idle || mach_absolute_time() >= deadline) break;
+			IOLockSleepDeadline(fDispLock, &fVblWake, deadline, THREAD_UNINT);
+		} while (true);
+		XeSleepDiag::Sample sample{};
+		powered = fRegs && (unsigned)fPipe < 4 && !fSysSuspended && !fRestorePending && !fDpmsDown &&
+		          XeSleepDiag::accessible(fPCI, sample);
+		dispUnlock();
+		// Wait for the provider's interrupt trampoline outside the display mutex.
+		if (powered && (fIrqOn || fIrqFallbacks)) irqRegister(false);
+		return idle;
+	};
+	auto darken = [&] {
+		dispLock();
+		const uint32_t pll = powered && !fBlanked ? rd(0x46070) : 0;
+		const uint32_t trans = pll != ~0u && (pll & (1u << 30)) ? rd(TRANSCONF(fPipe)) : 0;
+		const bool live = trans != ~0u && (trans & kEnable) && psrBusReadyLocked("shutdown");
+		fLife.darken(live, fBlanked, fInternalPanel && fPanel.maximum && fPanel.active, xelife::nowUs,
+		    [this] {
+			    // AppleBacklight owns the fade. Never brighten an already dark panel,
+			    // replace the user's stored target, or start a second fade timer.
+			    if (gBacklight.valid.get() && !gBacklight.readback.get()) return true;
+			    return panelTransfer(false, 0) && gBacklight.valid.get() && !gBacklight.readback.get();
+		    },
+		    [this] {
+			    if (fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive)
+				    suspendHdrOutputLocked(true);
+			    const uint32_t ctl = rd(PLANE_CTL(fPipe)), surf = rd(PLANE_SURF(fPipe));
+			    if (ctl == ~0u || surf == ~0u) return false;
+			    cursorPark(true);
+			    if (!(ctl & kEnable)) return true;
+			    // Keep the current backing pinned. Only disable plane 1 and latch
+			    // it on the running pipe. No GOP replay, link training or D3 here.
+			    wr(PLANE_CTL(fPipe), ctl & ~(kEnable | (1u << 9)));
+			    wr(PLANE_SURF(fPipe), surf);
+			    push(5);
+			    return waitVblankLocked(fPipe, 25) && !(rd(PLANE_CTL(fPipe)) & kEnable);
+		    });
+		fBlanked = true;
+		dispUnlock();
+	};
+	auto retire = [&] {
+		// nmxFlipDone can re-enter scanout. No display, flip or IRQ lock held.
+		if (pending.on && pending.done) pending.done(pending.ctx, pending.cookie, -2);
+	};
+	if (fLife.halt(fUma, xelife::nowUs, drain, darken, retire)) {
+		FBLOG("shutdown: start_us=%llu powered=%u abandoned=%u halt_flags=0x%x drained_us=%lld dimmed_us=%lld blanked_us=%lld finished_us=%lld",
+		      (unsigned long long)fLife.shutdown.get(), (unsigned)powered, (unsigned)pending.on, fLife.flags(),
+		      fLife.drained.since(fLife.shutdown), fLife.dimmed.since(fLife.shutdown),
+		      fLife.blanked.since(fLife.shutdown), fLife.finished.since(fLife.shutdown));
+	}
+	IOLockUnlock(fHaltLock);
+}
+
+// IntelXe.kext's power events: 1 will suspend, 2 resumed, 3/4 GT reset, 5 terminal quiesce.
 void IntelXeFramebuffer::powerEvent(uint32_t event)
 {
+	// Even if the sibling already set fStopping, join it before the GT reset.
+	if (event == xelife::kQuiesceDisplay) { shutdownDisplay(); return; }
 	if (fStopping || fPipe < 0) return;
 	if (fUma && (event == 1 || event == 2)) {
 		XeSleepDiag::Sample s{};
@@ -7034,6 +7194,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	char dummy[8];
 	fUma = fPCI->configRead16(2) == 0x7d55;
 	if (fUma) {
+		fLife.start.mark(xelife::nowUs());
 		gUmaDiscrete = 1;
 		PE_parse_boot_argn("intelxefb_uma_discrete", &gUmaDiscrete, sizeof gUmaDiscrete);
 	}
@@ -7079,6 +7240,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
 		return false;
 	}
+	if (fUma) fLife.gop.mark(xelife::nowUs());
 	guardBegin();   // before anything that could take the machine down; published before the framebuffer is
 	if (fUma && fPipe == 0 && ((rd(TRANS_DDI_FUNC_CTL(0)) >> 27) & 15u) == 1) {
 		int psr = 0, dc = 0;
@@ -7184,6 +7346,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	setProperty("IOFBDependentID", 0x4235383046420001ull, 64);   // "IntelXeFB" 0001
 	setProperty("IOFBDependentIndex", 0ull, 32);
 	fDispLock = IOLockAlloc();
+	if (fUma) fHaltLock = IOLockAlloc();
 	fVramPoolLock = IOLockAlloc();
 	fHpdImrLock = IOSimpleLockAlloc();
 	fFlipLock = IOSimpleLockAlloc();
@@ -7198,6 +7361,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		fBpc10.optIn = fBpc10OptIn;
 		fBpc10.edidBpc = xebpc10::edidBpc(fEdid, fEdidLen);
 		panelInit();
+		if (fInternalPanel) fLife.panel.mark(xelife::nowUs());
 		if (fDispLock) {
 			dispLock();
 			dmcInitStateLocked();
@@ -7221,8 +7385,14 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		vrrProbeCaps();
 		buildModes(); // UMA twins need the probed eDP range before IOFramebuffer starts.
 		publishTimingRange(true);
+		if (fDispLock) {
+			dispLock();
+			fLife.inherited = inheritGopLocked();
+			dispUnlock();
+		}
+		fLife.mode.mark(xelife::nowUs());
 	}
-	if ((fUma && (!fDispLock || !fFlipLock)) || !IOFramebuffer::start(provider)) {
+	if ((fUma && (!fDispLock || !fFlipLock || !fHaltLock)) || !IOFramebuffer::start(provider)) {
 		if (fUma) {
 			OSSafeReleaseNULL(fSurfMap);
 			panelStop();
@@ -7246,6 +7416,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		if (fHpdImrLock) { IOSimpleLockFree(fHpdImrLock); fHpdImrLock = nullptr; }
 		return false;
 	}
+	if (fUma) fLife.published.mark(xelife::nowUs());
 	// SSDT-ARCOFF gives the GPU class-code ff ff ff ff so that no framebuffer driver takes it at boot. IOPresentment
 	// (ioPresentmentGetNodeMap) only counts a GPU whose class-code is a display class: with ffffffff WindowServer's
 	// display-pipe map stayed empty and an accelerated desktop never got a frame. Now that this framebuffer holds the
@@ -7316,6 +7487,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_peek);
 #endif
 	if (fUma) {
+		sysctl_register_oid(&sysctl__debug_intelxefb_lifecycle);
 		sysctl_register_oid(&sysctl__debug_intelxefb_tile4);
 		sysctl_register_oid(&sysctl__debug_intelxefb_tile4_stats);
 		sysctl_register_oid(&sysctl__debug_intelxefb_panel_snapshot);
@@ -7392,10 +7564,12 @@ bool IntelXeFramebuffer::start(IOService *provider)
 
 void IntelXeFramebuffer::stop(IOService *provider)
 {
+	if (fHaltLock) IOLockLock(fHaltLock);
 	dispLock();
 	fStopping = true;
 	if (fUma && !fSysSuspended && !fRestorePending) (void)psrDisableLocked("stop");
 	dispUnlock();
+	if (fHaltLock) IOLockUnlock(fHaltLock); // before unregistering from IntelXe's pwrLock
 	vramPoolCloseAndDrain();
 	fEdidStopping = true;   // edidhpd: no new detection or retry from here on; one in flight holds fEdidLock throughout:
 	if (fEdidLock) { IOLockLock(fEdidLock); IOLockUnlock(fEdidLock); }   // done before fPipeBLock and the rest go
@@ -7424,7 +7598,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fEdidLock) { IOLockLock(fEdidLock); IOLockUnlock(fEdidLock); }   // a detection in flight (it holds the lock throughout) is done
 	if (fRegs && fShpdFilterBoot != ~0u) wr(SHPD_FILTER_CNT, fShpdFilterBoot);   // the firmware's debounce back
 	dispLock();
-	const bool canRestore = fRegs && fPipe >= 0 && (!fPsrOptIn ||
+	const bool canRestore = !fLife.shutdown.get() && fRegs && fPipe >= 0 && (!fPsrOptIn ||
 	    (!fSysSuspended && !fRestorePending && psrBusReadyLocked("stop")));
 	if (canRestore) {
 		if (fUma && (fHdrReady || fHdrSdpOn || fHdrAuxOn || fAuxHdr.state == xehdr::AuxHdrState::HdrActive))
@@ -7497,6 +7671,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_backlight_stats);
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_tile4_stats);
 			sysctl_unregister_oid(&sysctl__debug_intelxefb_tile4);
+			sysctl_unregister_oid(&sysctl__debug_intelxefb_lifecycle);
 		}
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_mode);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_cropxy); sysctl_unregister_oid(&sysctl__debug_intelxefb_crop);
@@ -9475,6 +9650,15 @@ static int intelxefb_vrrinfo SYSCTL_HANDLER_ARGS
 	int err = SYSCTL_OUT(req, b, (size_t)n + 1);
 	IOFree(b, 2048);
 	return err;
+}
+
+static int intelxefb_lifecycle SYSCTL_HANDLER_ARGS
+{
+	if (!gThumbFB) return ENODEV;
+	char buf[512];
+	const int n = gThumbFB->lifecycleInfo(buf, sizeof buf);
+	if (n < 0 || (size_t)n >= sizeof buf) return EOVERFLOW;
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
 
 static int intelxefb_pacing SYSCTL_HANDLER_ARGS

@@ -591,6 +591,9 @@ static void testInheritedLink() {
 		                           Reason::VerifyTransOff, Reason::VerifyRegMismatch};
 		assert(st.reason == expected[fault] && st.rollbacks == 0);
 		assert(findWriteIdx(hw.writes, kRegTransDdiFunc, 0, 0) < 0);
+		assert(findWriteIdx(hw.writes, kRegTransconf, 0, 0) < 0);
+		assert(findWriteIdx(hw.writes, kRegPlaneCtl1, 0, 0) < 0);
+		assert(findWriteIdx(hw.writes, kRegPlaneSurf1, 0, 0) < 0);
 	}
 }
 

@@ -181,12 +181,14 @@ public:
 	void gpuSuspend();     // xe_gt_suspend: GuC CLIENT_SOFT_RESET, interrupts off (gDevLock)
 	int gpuResume();       // xe_pm_resume: ReBAR, pcode, GGTT, GT/GuC/CT/SLPC, interrupts (gDevLock)
 	// "intelxePowerEvent" (IntelXeClient.cpp): IntelXeFB's handler for 1 will suspend, 2 resumed, 3 GT reset begins, 4 GT reset
-	// done; called on IntelXe's own threads, under pwrLock only (recursive: the handler may unregister itself).
+	// done, 5 MTL terminal display quiesce. pwrLock protects the handler lifetime, including during unregister.
 	void (*pwrHandler)(void *ctx, uint32_t event) {nullptr};
 	void *pwrCtx {nullptr};
 	IORecursiveLock *pwrLock {nullptr};
+	IOLock *pmTransitionLock {nullptr};   // serialize sleep/wake with power-plane halt, never taken by IRQ or GT workers
 	bool pwrSuspendSent {false};
-	void powerEvent(uint32_t event);
+	bool powerEvent(uint32_t event);
+	void shutdownLocked(bool powerPlane);
 	bool suspended {false};
 	uint32_t rebarOff {0}, rebarCtl[6] {}, bar2Lo {0}, bar2Hi {0}, rebarN {0};   // pci_save_rebar_state
 	void bringUpAsync();   // bring-up on a thread call after start() (xe_device_probe), -intelxe_lazy: on the first ioctl
@@ -266,7 +268,7 @@ public:
 	bool irqPending();                 // DG1_MSTR_TILE_INTR shows a tile interrupt not yet taken by irqHandle
 	uint32_t irqCount {0};
 	thread_call_t upCall {nullptr};
-	IONotifier *powerNotifier {nullptr};   // system power-off / restart: quiesce (xe_device_shutdown)
+	IONotifier *powerNotifier {nullptr};   // early shutdown intent only
 	static IOReturn powerMessage(void *target, void *refCon, UInt32 type, IOService *provider, void *arg, vm_size_t argSize);
 	void (*dispIrq)(void *ctx, uint32_t gfxMstrIrq) {nullptr};   // gDispLock
 	void *dispIrqCtx {nullptr};

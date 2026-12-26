@@ -53,13 +53,15 @@ struct Lat {
 // lets a delayed enter replace an immediate one, even with OPTIONS_ONCE.
 // Hold the same lock through the decision AND the corresponding enter.
 struct Wake {
-	bool pending;
+	bool pending, active, closed;
 	uint64_t oldestVbl; // zero for a fault-only kick
 	uint32_t merged, protectedIrqs;
-	void kick(uint64_t at) {
+	bool kick(uint64_t at) {
+		if (closed) return false;
 		if (pending) ++merged;
 		pending = true;
 		if (!oldestVbl) oldestVbl = at;
+		return true;
 	}
 	uint64_t take() {
 		const uint64_t at = oldestVbl;
@@ -68,8 +70,23 @@ struct Wake {
 		return at;
 	}
 	bool allowDelay() {
+		if (closed) return false;
 		if (pending) ++protectedIrqs;
 		return !pending;
+	}
+	bool begin() {
+		if (closed || active) return false;
+		active = true;
+		return true;
+	}
+	bool finish() {
+		const bool notify = active && closed;
+		active = false;
+		return notify;
+	}
+	void close() {
+		closed = true;
+		take();
 	}
 };
 
@@ -79,13 +96,14 @@ struct Wake {
 struct CallbackLatency : Lat {
 	uint32_t bins[5], empty, ticks, unknown, irqTail, timerTail;
 	uint32_t worstQueueUs, worstWorkUs;
+	bool worstIrq;
 	Lat dispatch;
 	void record(uint32_t us, bool delivered, bool hardware, bool irq, uint32_t queueUs, uint32_t workUs) {
 		if (us != ~0u) dispatch.add(us);
 		if (!delivered) { ++empty; return; }
 		if (!hardware) { ++ticks; return; }
 		if (us == ~0u) { ++unknown; return; }
-		if (us > max) { worstQueueUs = queueUs; worstWorkUs = workUs; }
+		if (!n || us > max) { worstQueueUs = queueUs; worstWorkUs = workUs; worstIrq = irq; }
 		add(us);
 		++bins[us < 100 ? 0 : us < 500 ? 1 : us < 1000 ? 2 : us < 2000 ? 3 : 4];
 		if (us >= 2000) ++(irq ? irqTail : timerTail);
@@ -196,8 +214,9 @@ static inline int format(char *b, size_t n, const Snapshot &s)
 	if (s.serialized) {
 		const auto &c = s.cbLate;
 		put(snprintf(b + at, n - at, "vbl client latency us: <100=%u 100-499=%u 500-999=%u 1000-1999=%u >=2000=%u"
-		     " (irq=%u timer=%u); at max: irq_to_thread_us=%u thread_to_client_us=%u\n",
-		     c.bins[0], c.bins[1], c.bins[2], c.bins[3], c.bins[4], c.irqTail, c.timerTail, c.worstQueueUs, c.worstWorkUs));
+		     " (irq=%u timer=%u); at max: wake=%s irq_to_thread_us=%u thread_to_client_us=%u\n",
+		     c.bins[0], c.bins[1], c.bins[2], c.bins[3], c.bins[4], c.irqTail, c.timerTail,
+		     !c.n ? "none" : c.worstIrq ? "irq" : "timer", c.worstQueueUs, c.worstWorkUs));
 		put(snprintf(b + at, n - at, "vbl dispatch: valid=%u avg_us=%u max_us=%u empty=%u synthetic=%u unknown=%u"
 		     " merged_kicks=%u protected_irqs=%u\n",
 		     c.dispatch.n, c.dispatch.avg(), c.dispatch.max, c.empty, c.ticks, c.unknown, s.merged, s.protectedIrqs));
