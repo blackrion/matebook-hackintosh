@@ -30,6 +30,7 @@ typedef struct {
     bool spvcache_off;         /* NVMTL_SPVCACHE_OFF set */
     bool reflect;              /* NVMTL_REFLECT set */
     bool no_lazyair;           /* NVMTL_NO_LAZYAIR set */
+    bool no_native_bc;         /* NVMTL_NO_NATIVE_BC=1 restores eager LLVM indexing */
     bool idxcache_off;         /* NVMTL_IDXCACHE_OFF set */
     bool no_libmemo;           /* NVMTL_NO_LIBMEMO set */
     bool fccache_off;          /* NVMTL_FCCACHE_OFF set */
@@ -81,6 +82,8 @@ static inline const nvmtl_hot_env *nvmtl_hot_env_get(void)
         cached.spvcache_off = getenv("NVMTL_SPVCACHE_OFF") != NULL;
         cached.reflect = getenv("NVMTL_REFLECT") != NULL;
         cached.no_lazyair = getenv("NVMTL_NO_LAZYAIR") != NULL;
+        e = getenv("NVMTL_NO_NATIVE_BC");
+        cached.no_native_bc = e && !strcmp(e, "1");
         cached.idxcache_off = getenv("NVMTL_IDXCACHE_OFF") != NULL;
         cached.no_libmemo = getenv("NVMTL_NO_LIBMEMO") != NULL;
         cached.fccache_off = getenv("NVMTL_FCCACHE_OFF") != NULL;

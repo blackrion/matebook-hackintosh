@@ -3395,6 +3395,7 @@ static NSArray *nvmtl_pack_constants(NSData *data) {
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 - (const void *)bitCodeHash {
     if (_hasAirBitcodeSha256) return _airBitcodeSha256;
+    if (_nativeBitcode) nvmtl_fn_air(self); // visible functions may share a single bitcode module
     if (!_bcHashed) {
         NSMutableData *d = [NSMutableData data];
         [d appendData:[(_fname ?: @"") dataUsingEncoding:NSUTF8StringEncoding]];
@@ -3421,8 +3422,12 @@ static NSArray *nvmtl_pack_constants(NSData *data) {
 }
 - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return (NSArray<MTLVertexAttribute *> *)nvmtl_vertex_attributes_for(self); }
 - (NSArray<MTLAttribute *> *)stageInputAttributes { return (NSArray<MTLAttribute *> *)nvmtl_vertex_attributes_for(self); }
-- (MTLPatchType)patchType { uint32_t pt = 0, n = 0; return nvmtl_spirv_tess_info(_spirv.bytes, _spirv.length, &pt, &n) ? (MTLPatchType)pt : MTLPatchTypeNone; }
+- (MTLPatchType)patchType {
+    if (!nvmtl_resolve_function(self, NULL)) return MTLPatchTypeNone;
+    uint32_t pt = 0, n = 0; return nvmtl_spirv_tess_info(_spirv.bytes, _spirv.length, &pt, &n) ? (MTLPatchType)pt : MTLPatchTypeNone;
+}
 - (NSInteger)patchControlPointCount {
+    if (!nvmtl_resolve_function(self, NULL)) return -1;
     uint32_t pt = 0, n = 0; if (!nvmtl_spirv_tess_info(_spirv.bytes, _spirv.length, &pt, &n)) return -1;
     NSDictionary *tr = nvmtl_function_reflection(self)[@"tessellation"];
     NSNumber *k = [tr isKindOfClass:[NSDictionary class]] && [tr[@"control_point_count"] isKindOfClass:[NSNumber class]] ? tr[@"control_point_count"] : nil;
@@ -3436,6 +3441,7 @@ static NSArray *nvmtl_pack_constants(NSData *data) {
 }
 - (NSString *)name { return _specName.length ? _specName : _fname; }
 - (MTLFunctionType)functionType {
+    if (_nativeVisibleType) return _nativeVisibleType;
     if ([_stage isEqualToString:@"visible"] && nvmtl_fn_air(self).length && [_air rangeOfString:@"!air.intersection = "].location != NSNotFound) {
         __block BOOL isect = NO; NSString *key = [NSString stringWithFormat:@"ptr @%@,", _fname];
         [_air enumerateLinesUsingBlock:^(NSString *l, BOOL *stop) {
@@ -4027,53 +4033,79 @@ static BOOL nvmtl_air_is_tile_function(NSString *air)
 }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
     NSData *spv = [_fns objectForKey:name];
-    if (!spv && !_airs[name]) { nvlog("library: no function \"%s\" (this library holds %lu, externs %lu)", name.UTF8String, (unsigned long)(_fns.count + _airs.count), (unsigned long)_externs.count); return nil; }
     if (nvmtl_air_dump_on()) nvmtl_air_dump(name, _airs[name]);
     NVMTLFunction *packedEntry = spv ? nvmtl_pack_function(self, name) : nil;
     if (packedEntry) return packedEntry;
+    NVMTLFunction *native = nvmtl_native_function(self, name);
+    if (native) return native;
+    if (!spv && !_airs[name]) { nvlog("library: no function \"%s\" (this library holds %lu, externs %lu)", name.UTF8String, (unsigned long)(_fns.count + _airs.count), (unsigned long)_externs.count); return nil; }
+    return [self nvmtlTranslatedFunction:name code:spv error:NULL];
+}
+- (NVMTLFunction *)nvmtlTranslatedFunction:(NSString *)name code:(NSData *)spv error:(NSError **)error {
+    NSString *ll = _airs[name];
+    if (!ll) {
+        if (error) *error = [NSError errorWithDomain:@"NVMTL" code:3 userInfo:@{NSLocalizedDescriptionKey:@"cannot decode function AIR"}];
+        return nil;
+    }
     if (spv && ([_stages[name] isEqualToString:@"mesh"] || [_stages[name] isEqualToString:@"object"])) {
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = _stages[name];
-        f->_air = _airs[name]; f->_lib = self; return f;
+        f->_air = ll; f->_lib = self; return f;
     }
-    if (spv && [_airs[name] rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound) {
+    if (spv && [ll rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound) {
         nvlog("library: \"%s\" was compiled against a dynamic library - DEFERRED to pipeline creation", name.UTF8String);
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"");
-        f->_air = _airs[name]; f->_lib = self; f->_needsLink = YES; return f;
+        f->_air = ll; f->_lib = self; f->_needsLink = YES; return f;
     }
-    if (spv && [_airs[name] rangeOfString:@"!\"air.intersection_function_table\""].location != NSNotFound) {
+    if (spv && [ll rangeOfString:@"!\"air.intersection_function_table\""].location != NSNotFound) {
         nvlog("library: \"%s\" takes an intersection function table - DEFERRED to pipeline creation", name.UTF8String);
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"");
-        f->_air = _airs[name]; f->_lib = self; f->_needsLink = YES; return f;
+        f->_air = ll; f->_lib = self; f->_needsLink = YES; return f;
     }
     if (spv) { NSError *te = nil; NSData *es = [self nvmtlEntrySpirv:name error:&te];
-        if (!es && _airs[name] && nvmtl_needs_visible_link(_airs[name], te.localizedDescription)) {
+        if (!es && nvmtl_needs_visible_link(ll, te.localizedDescription)) {
             nvlog("library: \"%s\" calls a visible function (by reference or table) - DEFERRED to pipeline creation", name.UTF8String);
             NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"");
-            f->_air = _airs[name]; f->_lib = self; f->_needsLink = YES; return f;
+            f->_air = ll; f->_lib = self; f->_needsLink = YES; return f;
         }
-        if (!es && _airs[name] && ([te.localizedDescription rangeOfString:@"`air.constant`"].location != NSNotFound || [name hasPrefix:@"__entry_"])) {
+        if (!es && ([te.localizedDescription rangeOfString:@"`air.constant`"].location != NSNotFound || [name hasPrefix:@"__entry_"])) {
             nvlog("library: \"%s\" has a by-value (air.constant) parameter - DEFERRED to newFunctionWithPluginData (OpenCL via AMOGL)", name.UTF8String);
             NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"kernel");
-            f->_air = _airs[name]; f->_lib = self; return f;
+            f->_air = ll; f->_lib = self; return f;
         }
         // An ICB encoder kernel (render_command / compute_command state commands) the translator refuses without
         // NVMTL_ICB_DGC=1: Apple returns the function and fails the pipeline, so do the same (the pipeline creation
         // says "function has no SPIR-V" with this reason logged) instead of a nil an app hands Metal's descriptor.
-        if (!es && _airs[name] && ([te.localizedDescription rangeOfString:@"_render_command"].location != NSNotFound ||
+        if (!es && ([te.localizedDescription rangeOfString:@"_render_command"].location != NSNotFound ||
                                    [te.localizedDescription rangeOfString:@"_compute_command"].location != NSNotFound)) {
             nvlog("library: \"%s\" encodes indirect commands the translator refuses (%s) - its pipeline will fail",
                   name.UTF8String, te.localizedDescription.UTF8String);
             NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"kernel");
-            f->_air = _airs[name]; f->_lib = self; return f;
+            f->_air = ll; f->_lib = self; return f;
         }
-        if (!es && nvmtl_air_is_tile_function(_airs[name])) {
+        if (!es && nvmtl_air_is_tile_function(ll)) {
             nvlog("library: \"%s\" is a tile function that does not translate as a plain kernel (%s) - DEFERRED to its tile pipeline",
                   name.UTF8String, te.localizedDescription.UTF8String ?: "?");
             NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"kernel");
-            f->_air = _airs[name]; f->_lib = self; return f;
+            f->_air = ll; f->_lib = self; return f;
         }
-        spv = es; if (!spv) return nil; }
-    NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spv; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; return f;
+        spv = es; if (!spv) { if (error) *error = te; return nil; } }
+    NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spv; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = ll; f->_lib = self; return f;
+}
+// Preserve the original translation/link classification at first executable use.
+// Keep the caller's object (including its label, options and specialized name).
+BOOL nvmtl_resolve_function(NVMTLFunction *fn, NSError **error) {
+    if (!fn || !fn->_nativeBitcode) return YES;
+    @synchronized (fn) {
+        if (fn->_nativeResolved) return YES;
+        NVMTLLibrary *lib = fn->_lib;
+        NVMTLFunction *ready = [lib nvmtlTranslatedFunction:fn->_fname code:lib->_fns[fn->_fname] error:error];
+        if (!ready) return NO;
+        if (!fn->_air) fn->_air = ready->_air;
+        fn->_spirv = ready->_spirv;
+        fn->_needsLink = ready->_needsLink;
+        fn->_nativeResolved = YES;
+        return YES;
+    }
 }
 static size_t nvmtl_fc_width(NSUInteger dataType)
 {

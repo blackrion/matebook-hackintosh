@@ -42,11 +42,15 @@ typedef struct {
     };
 } nvbc_md;
 typedef struct {
-    enum { NVBC_OTHER, NVBC_FUNCTION, NVBC_INT } kind;
-    uint32_t index;
-    int64_t integer;
+    enum { NVBC_OTHER, NVBC_FUNCTION, NVBC_INT, NVBC_GLOBAL } kind;
+    uint32_t index; // function ordinal, integer width or global address space
+    union {
+        int64_t integer;
+        struct { uint32_t offset, len; } global;
+    };
 } nvbc_value;
 typedef struct {
+    nvbc_string strtab;
     nvbc_function *functions;
     nvbc_entry *entries;
     uint32_t function_count, entry_count;
@@ -76,7 +80,6 @@ typedef struct {
     unsigned records, operands, bodies, definitions;
     bool module, version, named;
     const char *stage;
-    nvbc_string strtab;
 } nvbc_reader;
 
 static inline uint32_t nvbc_u32(const uint8_t *p) {
@@ -307,7 +310,14 @@ static inline bool nvbc_module_record(nvbc_reader *r, uint32_t code, unsigned n)
     }
     if (!r->version) return false;
     switch (code) {
-        case 7: case 9: case 14: case 18: // global, old alias, alias, ifunc
+        case 7: { // GLOBALVAR, including predicates on conditional AIR arguments
+            if (n < 8 || op[0] > UINT32_MAX || op[1] > UINT32_MAX ||
+                op[2] >= r->type_count || op[3] > UINT32_MAX) return false;
+            if (!(op[3] & 2)) return nvbc_add_value(r, (nvbc_value){0}); // implicit pointer type
+            return nvbc_add_value(r, (nvbc_value){.kind = NVBC_GLOBAL, .index = (uint32_t)op[3] >> 2,
+                .global = {(uint32_t)op[0], (uint32_t)op[1]}});
+        }
+        case 9: case 14: case 18: // old alias, alias, ifunc
             return nvbc_add_value(r, (nvbc_value){0});
         case 8: { // FUNCTION: strtab offset/length, type, cc, prototype, linkage, ..., visibility
             if (n < 10 || op[0] > UINT32_MAX || !op[1] || op[1] > NVBC_MAX_OPS ||
@@ -337,8 +347,8 @@ static inline bool nvbc_visit(nvbc_reader *r, int id, uint32_t code, unsigned n,
         case NVBC_METADATA: return nvbc_metadata(r, code, n, blob);
         case NVBC_KINDS: return code == NVBC_KIND && n >= 2;
         case NVBC_STRTAB:
-            if (r->strtab.data || code != 1 || n || !blob.data) return false;
-            r->strtab = blob;
+            if (r->m->strtab.data || code != 1 || n || !blob.data) return false;
+            r->m->strtab = blob;
             return true;
         case NVBC_TYPES:
             if (code == 1) {
@@ -454,15 +464,20 @@ done:
 
 static inline bool nvbc_resolve(nvbc_reader *r) {
     nvmtl_air_bc *m = r->m;
-    if (!r->version || !r->strtab.data || !m->function_count ||
+    if (!r->version || !m->strtab.data || !m->function_count ||
         r->type_count != r->type_expected || r->bodies != r->definitions) return false;
+    for (unsigned i = 0; i < m->value_count; i++) {
+        const nvbc_value *v = &m->values[i];
+        if (v->kind == NVBC_GLOBAL && (v->global.offset > m->strtab.len ||
+            v->global.len > m->strtab.len - v->global.offset)) return false;
+    }
     size_t name_bytes = 0;
     for (unsigned i = 0; i < m->function_count; i++) {
         nvbc_function *f = &m->functions[i];
         uint32_t n = f->name.len;
-        if (f->offset > r->strtab.len || n > r->strtab.len - f->offset ||
+        if (f->offset > m->strtab.len || n > m->strtab.len - f->offset ||
             (name_bytes += n) > (8u << 20)) return false;
-        const uint8_t *p = f->name.data = r->strtab.data + f->offset;
+        const uint8_t *p = f->name.data = m->strtab.data + f->offset;
         // Escapes and unquoted '-' differ between LLVM's printer and the
         // legacy symbol scanner. Delegate such symbols instead of guessing.
         for (unsigned j = 0; j < n; j++)
@@ -472,10 +487,12 @@ static inline bool nvbc_resolve(nvbc_reader *r) {
     }
     for (unsigned i = 0; i < m->edge_count; i++)
         if (m->edges[i] > m->node_count) return false;
+    unsigned root_edges = 0;
     for (unsigned i = 0; i < m->entry_count; i++) {
         nvbc_entry *e = &m->entries[i];
         const nvbc_md *root = &m->nodes[e->node];
-        if (root->kind != NVBC_NODE || !root->refs.count) return false;
+        if (root->kind != NVBC_NODE || !root->refs.count ||
+            (root_edges += root->refs.count) > NVBC_MAX_EDGES) return false;
         uint32_t ref = m->edges[root->refs.index];
         if (!ref || m->nodes[ref-1].kind != NVBC_VALUE) return false;
         const nvbc_value *v = &m->values[m->nodes[ref-1].value];

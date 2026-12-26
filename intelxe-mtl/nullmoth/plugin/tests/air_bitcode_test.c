@@ -72,7 +72,7 @@ static unsigned make_bc(writer *w, const char *stage, enum fault fault) {
     block types = enter(w, 17);
     REC(w, 1, 3); REC(w, 21, 0, 1); REC(w, 7, 32); REC(w, 25, 0);
     leave(w, types);
-    REC(w, 7, 0, 0, 0, 0, 0, 0, 0, 0);  // global, value #0
+    REC(w, 7, 28, 4, 1, 10, 0, 0, 0, 0);  // addrspace(2) global, value #0
     REC(w, 8, fault == BAD_OFFSET ? UINT32_MAX : 0, 4, 0, 0, 0, 0, 0, 0, 0, 0);
     REC(w, 8, 4, 6, 0, 0, 1, 0, 0, 0, 0, 0);
     REC(w, 8, 10, 4, 0, 0, 0, 3, 0, 0, 0, 0);
@@ -111,7 +111,7 @@ static unsigned make_bc(writer *w, const char *stage, enum fault fault) {
     tag(w, 2); vbr(w, 5, 2); literal(w, 1); encoding(w, 5, 0);
     tag(w, 4);
     if (fault == BAD_BLOB) vbr(w, 6, UINT64_MAX);
-    else blob(w, "testhelperprivair.addllvm.xx", 28);
+    else blob(w, "testhelperprivair.addllvm.xxpred", 32);
     leave(w, strings);
     return w->pos / 8;
 }
@@ -122,6 +122,8 @@ static void check(const void *data, size_t len, const char *stage, const char *m
     assert(m.entry_count == 1 && m.function_count == 5 && !strcmp(m.entries[0].stage, stage));
     assert(!strcmp(m.entries[0].metadata, metadata));
     assert(m.entries[0].function == 0 && m.entries[0].node == 4);
+    assert(m.values[0].kind == NVBC_GLOBAL && m.values[0].index == 2 && m.values[0].global.len == 4);
+    assert(!memcmp(m.strtab.data + m.values[0].global.offset, "pred", 4));
     assert(m.functions[0].exported && m.functions[0].name.len == 4 && !memcmp(m.functions[0].name.data, "test", 4));
     assert(m.functions[1].declaration && !m.functions[1].intrinsic && !memcmp(m.functions[1].name.data, "helper", 6));
     assert(!m.functions[2].declaration && !m.functions[2].exported);

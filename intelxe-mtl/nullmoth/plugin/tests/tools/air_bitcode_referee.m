@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Manual differential test. Build like packed_fc_test.m with -O2, put the
 // executable beside air-runtime, and pass .metallib paths as arguments.
+// Set CHECK_ARGUMENTS=1 to compare reflection and indirect buffer fields too.
 #define NVMTL_RELEASE 1
 #import <NVMTLDevice.m>
 #include "nvmtl_air_bitcode.h"
@@ -13,8 +14,31 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
 
 static struct {
     unsigned blobs, hits, fallback, errors, entries, visible, externs, no_entry;
+    unsigned graphs, graphFallback, buffers;
     uint64_t native, legacy;
 } totals;
+
+static BOOL check_arguments(NSString *meta, NSString *ll, NSString *name) {
+    NVMTLFunction *a = [NVMTLFunction new], *b = [NVMTLFunction new];
+    a->_fname = b->_fname = name;
+    a->_air = meta; b->_air = ll;
+    if (![nvmtl_air_names(a) isEqual:nvmtl_air_names(b)]) return NO;
+    if (![ll containsString:@"!\"air.indirect_buffer\""]) return YES;
+    NSMutableIndexSet *indices = [NSMutableIndexSet new];
+    for (NSString *line in [ll componentsSeparatedByString:@"\n"]) {
+        if (![line containsString:@"!\"air.indirect_buffer\""]) continue;
+        NSInteger ix = nvmtl_air_i32_after(line, @"air.location_index");
+        if (ix >= 0) [indices addIndex:(NSUInteger)ix];
+    }
+    for (NSUInteger i = indices.firstIndex; i != NSNotFound; i = [indices indexGreaterThanIndex:i]) {
+        NSUInteger s1, a1, s2, a2;
+        NSArray *x = nvmtl_air_argbuf_layout(a, i, &s1, &a1);
+        NSArray *y = nvmtl_air_argbuf_layout(b, i, &s2, &a2);
+        if (s1 != s2 || a1 != a2 || ![x isEqual:y]) return NO;
+        if (y.count || s2) totals.buffers++;
+    }
+    return YES;
+}
 
 static void check_blob(NSData *air, BOOL dynamic, const char *path, NSUInteger offset) {
     totals.blobs++;
@@ -39,6 +63,10 @@ static void check_blob(NSData *air, BOOL dynamic, const char *path, NSUInteger o
         }
         [decl minusSet:defs];
     }
+    totals.native += now_ns() - start;
+    BOOL check = getenv("CHECK_ARGUMENTS") && m.entry_count == 1 && ![stage isEqual:@"visible"];
+    NSString *meta = check ? nvmtl_bc_argument_graph(&m, names.firstObject, stage) : nil;
+    start = now_ns();
     nvmtl_air_bc_dispose(&m);
     totals.native += now_ns() - start;
 
@@ -62,6 +90,12 @@ static void check_blob(NSData *air, BOOL dynamic, const char *path, NSUInteger o
     totals.externs += decl.count;
     if ([stage isEqual:@"visible"]) totals.visible += names.count;
     if (!names.count) totals.no_entry++;
+    if (check && !meta) totals.graphFallback++;
+    if (meta) {
+        totals.graphs++;
+        if (!check_arguments(meta, ll, names.firstObject) && ++totals.errors <= 12)
+            fprintf(stderr, "argument mismatch %s +%lu %s\n", path, (unsigned long)offset, [names.firstObject UTF8String]);
+    }
     if (!ll || ![expected isEqual:names] || (stage != expectedStage && ![stage isEqual:expectedStage]) ||
         ![decl isEqual:ext]) {
         if (++totals.errors <= 12)
@@ -99,6 +133,8 @@ int main(int argc, char **argv) {
                    totals.fallback-fallbacks, totals.errors-errors, argv[i]);
             fflush(stdout);
         }
+        if (getenv("CHECK_ARGUMENTS"))
+            printf("argument_graphs=%u full_ir_required=%u indirect_buffers=%u\n", totals.graphs, totals.graphFallback, totals.buffers);
         printf("archives=%lu blobs=%u hits=%u fallback=%u mismatch=%u entries=%u visible=%u "
                "externs=%u no_entry=%u native_ms=%.3f legacy_ms=%.3f speedup=%.1fx\n",
                (unsigned long)seen.count, totals.blobs, totals.hits, totals.fallback, totals.errors,

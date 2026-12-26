@@ -76,6 +76,9 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
 @end
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSData *_spvpackReflJson, *_spvpackFcJson;
+  NSData *_nativeBitcode; // deferred plain lookup only. Specializations always use the full AIR.
+  MTLFunctionType _nativeVisibleType;
+  BOOL _nativeResolved;
   uint8_t _airBitcodeSha256[32];
   BOOL _hasAirBitcodeSha256, _hasSpvpackMeta, _spvpackGridOnly;
   uint32_t _spvpackMaxTg, _spvpackStaticTg;
@@ -136,6 +139,8 @@ extern id gNVMTLMainDevice;
   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
 NSString *nvmtl_fn_air(NVMTLFunction *fn);
 NVMTLFunction *nvmtl_pack_function(NVMTLLibrary *lib, NSString *name);
+NVMTLFunction *nvmtl_native_function(NVMTLLibrary *lib, NSString *name);
+BOOL nvmtl_resolve_function(NVMTLFunction *fn, NSError **error);
 @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
   NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; } @end

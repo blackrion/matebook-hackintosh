@@ -11,6 +11,7 @@
 #include <dirent.h>
 #import "NVMTLObjects.h"
 #include "nvmtl_fspath.h"
+#include "nvmtl_air_bitcode.h"
 #include "nvmtl_spec_fc.h"
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -936,6 +937,26 @@ static BOOL nvmtl_seed_air_complete(NSString *ll) {
     return nvmtl_visible_of(ll).count > 0;
 }
 
+static char gBCModeKey, gBCVisibleTypesKey;
+enum { NVBC_DEFER = 1, NVBC_EXPLICIT_IMAGEBLOCK };
+static _Atomic unsigned long gBCIsolatedDecodes;
+
+static NSString *nvmtl_air_dis_text(NSData *air) {
+    NSString *dir = NSTemporaryDirectory();
+    NSString *inp = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"nvmtl-%@.air", NSUUID.UUID.UUIDString]];
+    NSString *outp = [inp stringByAppendingPathExtension:@"ll"];
+    if (![air writeToFile:inp atomically:NO]) { nvlog("library: cannot write %s", inp.UTF8String); return nil; }
+    nvmtl_fspath_buf ib, ob; const char *ic = nvmtl_fspath(inp, &ib), *oc = nvmtl_fspath(outp, &ob);
+    if (!ic || !oc || !nvmtl_run_air_opt(ic, oc)) {
+        if (ic) { unlink(ic); }
+        if (oc) { unlink(oc); }
+        return nil;
+    }
+    NSString *ll = [NSString stringWithContentsOfFile:outp encoding:NSUTF8StringEncoding error:nil];
+    unlink(inp.UTF8String); unlink(outp.UTF8String);
+    return ll;
+}
+
 static NSString *nvmtl_air_to_text(NSData *air) {
     NSString *name = nvmtl_aircache_name(air);
     NSData *seed = nvmtl_seed_read(name, NO);
@@ -950,28 +971,23 @@ static NSString *nvmtl_air_to_text(NSData *air) {
     if (hit.length) { gAirHit++; return nvmtl_air_text_made(hit); }
     gAirMiss++;
     if (nvmtl_hitch_ms()) nvmtl_hitch_add_ns(NVH_SPVMISS, 0);
-    NSString *memoryIR = nvmtl_air_in_memory(air);
-    if (memoryIR.length) {
-        if (!cache || !nvmtl_air_stores_on()) {}
-        else if (nvmtl_store_text(cache, memoryIR)) gAirStored++; else nvmtl_cache_store_refused("aircache", cache);
-        return nvmtl_air_text_made(memoryIR);
+    // Explicit imageblocks can fail translation based on address arithmetic
+    // in the body. Preserve the eager lookup result without retaining LLVM in
+    // the app. The helper cannot run the unroll pass. A sandbox may deny spawn.
+    BOOL isolated = [objc_getAssociatedObject(air, &gBCModeKey) intValue] == NVBC_EXPLICIT_IMAGEBLOCK
+                 && !nvmtl_air_unroll_wanted(air);
+    NSString *ll = isolated ? nvmtl_air_dis_text(air) : nvmtl_air_in_memory(air);
+    if (isolated && ll.length) atomic_fetch_add(&gBCIsolatedDecodes, 1);
+    BOOL usedHelper = isolated;
+    if (!ll.length) {
+        usedHelper = !isolated;
+        ll = isolated ? nvmtl_air_in_memory(air) : nvmtl_air_dis_text(air);
     }
-
-    NSString *dir = NSTemporaryDirectory();
-    NSString *inp = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"nvmtl-%d-%p.air", getpid(), air]];
-    NSString *outp = [inp stringByAppendingPathExtension:@"ll"];
-    if (![air writeToFile:inp atomically:NO]) { nvlog("library: cannot write %s", inp.UTF8String); return nil; }
-    nvmtl_fspath_buf ib, ob; const char *ic = nvmtl_fspath(inp, &ib), *oc = nvmtl_fspath(outp, &ob);
-    if (!ic || !oc || !nvmtl_run_air_opt(ic, oc)) {
-        if (ic) { unlink(ic); }
-        if (oc) { unlink(oc); }
-        return nil;
-    }
-    NSString *ll = [NSString stringWithContentsOfFile:outp encoding:NSUTF8StringEncoding error:nil];
-    unlink(inp.UTF8String); unlink(outp.UTF8String);
     if (cache && ll.length && nvmtl_air_stores_on()) {
-        int dfd = nvmtl_local_walk(nvmtl_aircache_dir(), YES);
-        if (dfd >= 0) close(dfd);
+        if (usedHelper) {
+            int dfd = nvmtl_local_walk(nvmtl_aircache_dir(), YES);
+            if (dfd >= 0) close(dfd);
+        }
         if (nvmtl_store_text(cache, ll)) gAirStored++; else nvmtl_cache_store_refused("aircache", cache);
     }
     return nvmtl_air_text_made(ll);
@@ -1092,6 +1108,17 @@ static NSArray<NSString *> *nvmtl_exported_defs(NSString *ll)
     return out;
 }
 
+static void nvmtl_collect_symbols(NSString *ll, NSMutableSet *declared, NSMutableSet *defined)
+{
+    [ll enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
+        BOOL isDecl = [line hasPrefix:@"declare"];
+        if (!isDecl && ![line hasPrefix:@"define"]) return;
+        NSString *sym = nvmtl_sym_at(line);
+        if (!sym.length || [sym hasPrefix:@"air."] || [sym hasPrefix:@"llvm."]) return;
+        [(isDecl ? declared : defined) addObject:sym];
+    }];
+}
+
 NSArray<NSString *> *nvmtl_externs_uncached(NSDictionary<NSString *, NSString *> *airs)
 {
     if (!airs.count) return @[];
@@ -1103,13 +1130,7 @@ NSArray<NSString *> *nvmtl_externs_uncached(NSDictionary<NSString *, NSString *>
         NSValue *key = [NSValue valueWithPointer:(__bridge const void *)ll];
         if ([seen containsObject:key]) continue;
         [seen addObject:key];
-        [ll enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
-            BOOL isDecl = [line hasPrefix:@"declare"];
-            if (!isDecl && ![line hasPrefix:@"define"]) return;
-            NSString *sym = nvmtl_sym_at(line);
-            if (!sym.length || [sym hasPrefix:@"air."] || [sym hasPrefix:@"llvm."]) return;
-            [(isDecl ? declared : defined) addObject:sym];
-        }];
+        nvmtl_collect_symbols(ll, declared, defined);
     }
     [declared minusSet:defined];
     return declared.allObjects;
@@ -1269,55 +1290,187 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
     return spvData;
 }
 
+@interface NVMTLLazyAirs : NSDictionary {
+    NSDictionary *_slot; NSArray *_blob; NSMutableArray *_text; NSSet *_fallback; os_unfair_lock _lk;
+}
+- (instancetype)initWithSlots:(NSDictionary *)slot blobs:(NSArray *)blob decoded:(NSDictionary *)decoded;
+- (NSData *)nativeBlobForKey:(NSString *)key;
+- (NSUInteger)blobBytes;
+@end
+
+static BOOL nvmtl_native_bc_on(void) {
+    const nvmtl_hot_env *env = nvmtl_hot_env_get();
+    return !env->no_native_bc && !env->no_lazyair;
+}
+
+static _Atomic unsigned long gNativeBCHits, gNativeBCFallbacks;
+void nvmtl_native_bc_counts(uint64_t *hits, uint64_t *fallbacks, uint64_t *texts, uint64_t *isolated) {
+    if (isolated) *isolated = atomic_load(&gBCIsolatedDecodes);
+    if (hits) *hits = atomic_load(&gNativeBCHits);
+    if (fallbacks) *fallbacks = atomic_load(&gNativeBCFallbacks);
+    if (texts) *texts = atomic_load(&gAirHit) + atomic_load(&gAirMiss);
+}
+
+static NSString *nvmtl_bc_string(nvbc_string s) {
+    return [[NSString alloc] initWithBytes:s.data length:s.len encoding:NSUTF8StringEncoding];
+}
+
+static BOOL nvmtl_bc_is_string(const nvmtl_air_bc *m, uint32_t ref, const char *text) {
+    if (!ref || m->nodes[ref-1].kind != NVBC_STRING) return NO;
+    nvbc_string s = m->nodes[ref-1].string;
+    return strlen(text) == s.len && !memcmp(s.data, text, s.len);
+}
+
+// Classify argument metadata, never a substring of a symbol or of arbitrary
+// module bytes. Implicit imageblocks are lowered only by the tile pipeline.
+static BOOL nvmtl_bc_explicit_imageblock(const nvmtl_air_bc *m) {
+    if (m->entry_count != 1 || strcmp(m->entries[0].stage, "kernel")) return NO;
+    const nvbc_md *root = &m->nodes[m->entries[0].node];
+    if (root->refs.count < 3) return NO;
+    uint32_t args = m->edges[root->refs.index + 2];
+    if (!args || m->nodes[args-1].kind != NVBC_NODE) return NO;
+    const nvbc_md *list = &m->nodes[args-1];
+    uint32_t budget = NVBC_MAX_EDGES;
+    for (uint32_t i = 0; i < list->refs.count; i++) {
+        uint32_t ref = m->edges[list->refs.index + i];
+        if (!ref || m->nodes[ref-1].kind != NVBC_NODE) continue;
+        const nvbc_md *arg = &m->nodes[ref-1];
+        if (arg->refs.count > budget) return YES; // conservatively use the original translator
+        budget -= arg->refs.count;
+        // Conditional arguments have air.function_constant and a reference before the kind.
+        for (uint32_t j = 1; j + 1 < arg->refs.count; j++)
+            if (nvmtl_bc_is_string(m, m->edges[arg->refs.index + j], "air.imageblock") &&
+                nvmtl_bc_is_string(m, m->edges[arg->refs.index + j + 1], "explicit")) return YES;
+    }
+    return NO;
+}
+
+static void nvmtl_bc_note_module(NSData *air, const nvmtl_air_bc *m) {
+    if (m->entry_count && !strcmp(m->entries[0].stage, "visible")) {
+        NSMutableDictionary *types = [NSMutableDictionary new];
+        for (uint32_t i = 0; i < m->entry_count; i++) {
+            nvbc_entry e = m->entries[i];
+            const nvbc_md *root = &m->nodes[e.node];
+            MTLFunctionType type = MTLFunctionTypeVisible;
+            if (!strcmp(e.metadata, "ci") && root->refs.count >= 3) type = (MTLFunctionType)4;
+            if (!strcmp(e.metadata, "intersection")) {
+                for (uint32_t j = 1; j < root->refs.count; j++) {
+                    uint32_t ref = m->edges[root->refs.index + j];
+                    if (nvmtl_bc_is_string(m, ref, "air.triangle") || nvmtl_bc_is_string(m, ref, "air.bounding_box"))
+                        type = MTLFunctionTypeIntersection;
+                }
+            }
+            types[nvmtl_bc_string(m->functions[e.function].name)] = @(type);
+        }
+        objc_setAssociatedObject(air, &gBCVisibleTypesKey, [types copy], OBJC_ASSOCIATION_RETAIN);
+    }
+    int mode = nvmtl_bc_explicit_imageblock(m) ? NVBC_EXPLICIT_IMAGEBLOCK : NVBC_DEFER;
+    objc_setAssociatedObject(air, &gBCModeKey, @(mode), OBJC_ASSOCIATION_RETAIN);
+}
+
+// One symbol list per module. Keep declarations and definitions separate until
+// all slots (including any duplicate names and LLVM fallbacks) have been assigned.
+static NSArray *nvmtl_bc_index_blob(NSData *air, BOOL dynamic, NSArray **namesOut, NSString **stageOut) {
+    nvmtl_air_bc m;
+    if (nvmtl_air_bc_read(air.bytes, air.length, &m) != NVMTL_AIR_BC_OK) return nil;
+    NSMutableArray *names = [NSMutableArray new], *decl = [NSMutableArray new], *defs = [NSMutableArray new];
+    NSString *stage = m.entry_count ? @(m.entries[0].stage) : @"visible";
+    for (unsigned i = 0; i < m.entry_count; i++)
+        [names addObject:nvmtl_bc_string(m.functions[m.entries[i].function].name)];
+    for (unsigned i = 0; i < m.function_count; i++) {
+        nvbc_function f = m.functions[i];
+        if (f.intrinsic) continue;
+        NSString *sym = nvmtl_bc_string(f.name);
+        [(f.declaration ? decl : defs) addObject:sym];
+        if (!m.entry_count && dynamic && f.exported) [names addObject:sym];
+    }
+    if (names.count) nvmtl_bc_note_module(air, &m);
+    nvmtl_air_bc_dispose(&m);
+    // The translator handles tile shaders as kernels with implicit imageblocks.
+    // A literal !air.tile has no counterpart in nvmtl_entry_of.
+    if (!names.count || [stage isEqual:@"tile"]) return nil;
+    *namesOut = names;
+    *stageOut = stage;
+    return @[decl, defs];
+}
+
+static NSArray *nvmtl_bc_externs(NSDictionary *slots, NSArray *symbols) {
+    NSMutableSet *decl = [NSMutableSet new], *defs = [NSMutableSet new];
+    for (NSNumber *slot in [NSSet setWithArray:slots.allValues]) {
+        id pair = symbols[slot.unsignedIntegerValue];
+        if ([pair isKindOfClass:NSString.class]) nvmtl_collect_symbols(pair, decl, defs);
+        else { [decl addObjectsFromArray:pair[0]]; [defs addObjectsFromArray:pair[1]]; }
+    }
+    [decl minusSet:defs];
+    return decl.allObjects;
+}
+
 NSDictionary<NSString *, NSData *> *nvmtl_index_metallib_uncached(NSData *lib, NSDictionary **stageOut, NSDictionary **airOut, NSMutableArray *rec)
 {
     if (stageOut) *stageOut = nil;
     if (airOut) *airOut = nil;
-    if (!nvmtl_xlate_ready()) return nil;
+    const BOOL native = nvmtl_native_bc_on();
+    if (!native && !nvmtl_xlate_ready()) return nil;
     NSMutableDictionary<NSString *, NSData *> *out = [NSMutableDictionary dictionary];
     NSMutableDictionary *stages = [NSMutableDictionary new], *airs = [NSMutableDictionary new];
     const uint8_t *b = lib.bytes; NSUInteger n = lib.length, found = 0, visible = 0;
-    for (NSUInteger i = 0; i + 20 <= n; i++) {
-        if (!(b[i] == 0xde && b[i+1] == 0xc0 && b[i+2] == 0x17 && b[i+3] == 0x0b)) continue;
-        uint32_t off = 0, size = 0;
-        memcpy(&off, b + i + 8, 4); memcpy(&size, b + i + 12, 4);
-        if ((NSUInteger)off + size == 0 || i + off + size > n) continue;
+    const BOOL dynamic = n > 10 && !memcmp(b, "MTLB", 4) && b[10] == 2;
+    NSMutableArray *blobs = native ? [NSMutableArray new] : nil, *symbols = native ? [NSMutableArray new] : nil;
+    NSMutableDictionary *decoded = native ? [NSMutableDictionary new] : nil;
+    unsigned long hits = 0, fallback = 0;
+    for (NSUInteger i = 0; i < n && n - i >= 20; i++) {
+        if (b[i] != 0xde || nvbc_u32(b + i) != 0x0b17c0de) continue;
+        uint32_t off = nvbc_u32(b + i + 8), size = nvbc_u32(b + i + 12);
+        NSUInteger length = (NSUInteger)off + size;
+        if (off < 20 || size < 4 || length > n - i) continue;
         found++;
-        NSData *air = [NSData dataWithBytes:b + i length:off + size];
-        NSString *ll = nvmtl_air_to_text(air);
-        if (!ll) continue;
-        NSString *name = nil, *stage = nil;
-        if (!nvmtl_entry_of(ll, &name, &stage)) {
-            NSArray<NSString *> *vis = nvmtl_visible_of(ll);
-            for (NSString *v in vis) { airs[v] = ll; stages[v] = @"visible"; }
-            if (vis.count) [rec addObject:@[@(i), vis, @"visible"]];
-            if (vis.count) { visible += vis.count; continue; }
-            if (n > 0x0A && memcmp(b, "MTLB", 4) == 0 && b[0x0A] == 2) {
-                NSArray<NSString *> *ex = nvmtl_exported_defs(ll);
-                for (NSString *v in ex) { airs[v] = ll; stages[v] = @"visible"; }
-                if (ex.count) {
-                    [rec addObject:@[@(i), ex, @"visible"]];
-                    visible += ex.count;
-                    nvlog("library: dynamic-library blob %lu exports %lu function(s): %s", (unsigned long)found,
-                          (unsigned long)ex.count, [[ex componentsJoinedByString:@","] UTF8String]);
+        NSData *air = [NSData dataWithBytes:b + i length:length];
+        NSString *ll = nil, *stage = nil;
+        NSArray *names = nil;
+        NSArray *pair = native ? nvmtl_bc_index_blob(air, dynamic, &names, &stage) : nil;
+        if (pair) hits++;
+        else {
+            if (native) fallback++;
+            ll = nvmtl_air_to_text(air);
+            if (!ll) continue;
+            NSString *name = nil;
+            if (nvmtl_entry_of(ll, &name, &stage)) names = @[name];
+            else {
+                names = nvmtl_visible_of(ll);
+                if (!names.count && dynamic) names = nvmtl_exported_defs(ll);
+                if (!names.count) {
+                    nvlog("library: blob %lu has no air entry-point metadata and no visible functions", (unsigned long)found);
                     continue;
                 }
+                stage = @"visible";
             }
-            nvlog("library: blob %lu has no air entry-point metadata and no visible functions", (unsigned long)found);
-            continue;
         }
-        out[name] = air;
-        stages[name] = stage;
-        airs[name] = ll;
-        [rec addObject:@[@(i), name, stage]];
-        i += off + size - 1;
+        id slot = ll;
+        if (native) {
+            slot = @(blobs.count);
+            [blobs addObject:air];
+            [symbols addObject:pair ?: (id)ll];
+            if (ll) decoded[slot] = ll;
+        }
+        BOOL isVisible = [stage isEqual:@"visible"];
+        if (isVisible) visible += names.count;
+        else out[names[0]] = air;
+        for (NSString *name in names) { stages[name] = stage; airs[name] = slot; }
+        [rec addObject:@[@(i), isVisible ? names : names[0], stage]];
+        i += length - 1;
     }
+    atomic_fetch_add(&gNativeBCHits, hits);
+    atomic_fetch_add(&gNativeBCFallbacks, fallback);
     nvlog("library: metallib %lu bytes, %lu bitcode blobs, %lu entries indexed, %lu visible"
-          " | aircache %lu hit, %lu miss, %lu stored | spvcache %lu hit, %lu miss, %lu stored (%s)",
+          " | native_bc %lu hit, %lu fallback | aircache %lu hit, %lu miss, %lu stored | spvcache %lu hit, %lu miss, %lu stored",
           (unsigned long)n, (unsigned long)found, (unsigned long)out.count, (unsigned long)visible,
-          gAirHit, gAirMiss, gAirStored, gSpvHit, gSpvMiss, gSpvStored, nvmtl_aircache_dir().UTF8String);
+          hits, fallback, gAirHit, gAirMiss, gAirStored, gSpvHit, gSpvMiss, gSpvStored);
     if (stageOut) *stageOut = [stages copy];
-    if (airOut) *airOut = [airs copy];
+    if (airOut && native) {
+        NSDictionary *lazy = [[NVMTLLazyAirs alloc] initWithSlots:airs blobs:blobs decoded:decoded];
+        objc_setAssociatedObject(lazy, &gExternsKey, nvmtl_bc_externs(airs, symbols), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        *airOut = lazy;
+    } else if (airOut) *airOut = [airs copy];
     return (out.count || visible) ? [out copy] : nil;
 }
 
@@ -1327,21 +1480,22 @@ static NSString *nvmtl_idx_name(NSData *key) {
     return [h stringByAppendingString:@".plist"];
 }
 static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
-@interface NVMTLLazyAirs : NSDictionary { NSDictionary *_slot; NSArray *_blob; NSMutableArray *_text; os_unfair_lock _lk; }
-- (instancetype)initWithSlots:(NSDictionary *)slot blobs:(NSArray *)blob;
-- (NSUInteger)blobBytes;
-@end
 @implementation NVMTLLazyAirs
 - (instancetype)initWithObjects:(const id [])o forKeys:(const id<NSCopying> [])k count:(NSUInteger)n { return self; }
-- (instancetype)initWithSlots:(NSDictionary *)slot blobs:(NSArray *)blob {
+- (instancetype)initWithSlots:(NSDictionary *)slot blobs:(NSArray *)blob decoded:(NSDictionary *)decoded {
     if (!(self = [super init])) return nil;
     _slot = [slot copy]; _blob = [blob copy]; _lk = OS_UNFAIR_LOCK_INIT;
     _text = [NSMutableArray arrayWithCapacity:blob.count];
-    for (NSUInteger i = 0; i < blob.count; i++) [_text addObject:(id)kCFNull];
+    if (decoded.count) _fallback = [NSSet setWithArray:decoded.allKeys];
+    for (NSUInteger i = 0; i < blob.count; i++) [_text addObject:decoded[@(i)] ?: (id)kCFNull];
     const unsigned long libs = atomic_fetch_add(&gLazyLibs, 1) + 1; atomic_fetch_add(&gLazyNames, slot.count);
-    if (!(libs & (libs - 1))) nvlog("lazy air: %lu disk-indexed libraries hold %lu names, %lu texts decoded on first use, %lu failed",
+    if (!(libs & (libs - 1))) nvlog("lazy air: %lu indexed libraries hold %lu names, %lu texts decoded on first use, %lu failed",
                                     libs, atomic_load(&gLazyNames), atomic_load(&gLazyForced), atomic_load(&gLazyFail));
     return self;
+}
+- (NSData *)nativeBlobForKey:(NSString *)key {
+    NSNumber *s = _slot[key];
+    return s && ![_fallback containsObject:s] ? _blob[s.unsignedIntegerValue] : nil;
 }
 - (NSUInteger)count { return _slot.count; }
 - (NSEnumerator *)keyEnumerator { return [_slot keyEnumerator]; }
@@ -1366,7 +1520,7 @@ static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
     if (_text[i] == (id)kCFNull) { _text[i] = ll; atomic_fetch_add(&gLazyForced, 1); } else ll = _text[i];
     os_unfair_lock_unlock(&_lk);
     const unsigned long f = atomic_load(&gLazyForced);
-    if (!(f & (f - 1))) nvlog("lazy air: %lu texts decoded on first use across %lu disk-indexed libraries holding %lu names (%lu failed)",
+    if (!(f & (f - 1))) nvlog("lazy air: %lu texts decoded on first use across %lu indexed libraries holding %lu names (%lu failed)",
                               f, atomic_load(&gLazyLibs), atomic_load(&gLazyNames), atomic_load(&gLazyFail));
     return ll;
 }
@@ -1404,7 +1558,7 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
     }
     if (!out.count && !visible) return nil;
     *stageOut = [stages copy]; *extOut = ext;
-    *airOut = lazy ? [[NVMTLLazyAirs alloc] initWithSlots:airs blobs:blob] : [airs copy];
+    *airOut = lazy ? [[NVMTLLazyAirs alloc] initWithSlots:airs blobs:blob decoded:nil] : [airs copy];
     return [out copy];
 }
 #include "nvmtl_spvpack.h"
@@ -1455,6 +1609,34 @@ NVMTLFunction *nvmtl_pack_function(NVMTLLibrary *lib, NSString *name) {
         atomic_load(&gPackLibs), atomic_load(&gPackMiss), atomic_load(&gLazyForced));
     return f;
 }
+NVMTLFunction *nvmtl_native_function(NVMTLLibrary *lib, NSString *name) {
+    if (!nvmtl_native_bc_on() || ![lib->_airs isKindOfClass:NVMTLLazyAirs.class]) return nil;
+    NSData *air = [(NVMTLLazyAirs *)lib->_airs nativeBlobForKey:name];
+    NSString *stage = lib->_stages[name];
+    if (!air || !stage) return nil;
+    // A disk index has names and stages but no per-blob classification.
+    NSNumber *mode = objc_getAssociatedObject(air, &gBCModeKey);
+    if (!mode) {
+        nvmtl_air_bc m;
+        if (nvmtl_air_bc_read(air.bytes, air.length, &m) != NVMTL_AIR_BC_OK) return nil;
+        nvmtl_bc_note_module(air, &m);
+        nvmtl_air_bc_dispose(&m);
+        mode = objc_getAssociatedObject(air, &gBCModeKey);
+    }
+    if (mode.intValue != NVBC_DEFER) return nil;
+    NVMTLFunction *fn = [NVMTLFunction new];
+    fn->_lib = lib; fn->_fname = [name copy]; fn->_stage = stage; fn->_nativeBitcode = air;
+    if ([stage isEqual:@"visible"]) {
+        NSDictionary *types = objc_getAssociatedObject(air, &gBCVisibleTypesKey);
+        fn->_nativeVisibleType = types ? [types[name] unsignedIntegerValue] : MTLFunctionTypeVisible;
+    }
+    if (lib->_fns[name] && ![stage isEqual:@"visible"]) {
+        // Same identity as a packed entry, without forcing text to key a pipeline.
+        CC_SHA256(air.bytes, (CC_LONG)air.length, fn->_airBitcodeSha256);
+        fn->_hasAirBitcodeSha256 = YES;
+    }
+    return fn;
+}
 NSString *nvmtl_fn_air(NVMTLFunction *fn) {
     if (!fn) return nil;
     @synchronized (fn) {
@@ -1463,12 +1645,89 @@ NSString *nvmtl_fn_air(NVMTLFunction *fn) {
         return fn->_air;
     }
 }
-// An optional desktop-full index carries only the entry's closed metadata
-// graph. Only the argument parsers may see it. Translation, linking and tile
-// lowering always ask nvmtl_fn_air for the actual module.
+// The two existing argument parsers consume LLVM tuple syntax. Serialize only
+// the reachable, closed entry graph on demand. IDs need not match the printer's
+// numbering. Never publish these fragments as _air or into any module cache.
+static NSString *nvmtl_llvm_global_name(NSString *sym);
+static NSString *nvmtl_bc_argument_graph(const nvmtl_air_bc *m, NSString *name, NSString *stage) {
+    if (m->entry_count != 1 || ![stage isEqual:@(m->entries[0].stage)] || [stage isEqual:@"visible"]) return nil;
+    nvbc_entry entry = m->entries[0];
+    nvbc_string symbol = m->functions[entry.function].name;
+    if (symbol.len > 4096 || ![nvmtl_bc_string(symbol) isEqual:name] ||
+        (symbol.data[0] >= '0' && symbol.data[0] <= '9')) return nil;
+    NSString *global = nvmtl_llvm_global_name(name);
+    if (!global) return nil;
+    if (m->nodes[entry.node].refs.count < 3) return nil;
+
+    NSMutableString *text = [NSMutableString stringWithFormat:@"!air.%@ = !{!%u}\n", stage, entry.node];
+    NSMutableArray<NSNumber *> *queue = [NSMutableArray arrayWithObject:@(entry.node)];
+    NSMutableIndexSet *seen = [NSMutableIndexSet indexSetWithIndex:entry.node];
+    for (NSUInteger k = 0; k < queue.count; k++) {
+        uint32_t idn = queue[k].unsignedIntValue;
+        const nvbc_md *node = &m->nodes[idn];
+        [text appendFormat:@"!%u = !{", idn];
+        for (uint32_t j = 0; j < node->refs.count; j++) {
+            if (text.length > (64u << 10)) return nil;
+            if (j) [text appendString:@", "];
+            uint32_t ref = m->edges[node->refs.index + j];
+            if (!ref) return nil;
+            const nvbc_md *arg = &m->nodes[ref - 1];
+            if (arg->kind == NVBC_NODE) {
+                [text appendFormat:@"!%u", ref - 1];
+                if (![seen containsIndex:ref - 1]) {
+                    if (queue.count >= 1024) return nil;
+                    [seen addIndex:ref - 1];
+                    [queue addObject:@(ref - 1)];
+                }
+            } else if (arg->kind == NVBC_STRING) {
+                nvbc_string s = arg->string;
+                if (s.len > 4096) return nil;
+                for (uint32_t i = 0; i < s.len; i++)
+                    if (s.data[i] < 32 || s.data[i] > 126 || s.data[i] == '"' || s.data[i] == '\\') return nil;
+                [text appendFormat:@"!\"%@\"", nvmtl_bc_string(s)];
+            } else if (arg->kind == NVBC_VALUE) {
+                const nvbc_value *v = &m->values[arg->value];
+                if (idn == entry.node && !j) [text appendFormat:@"ptr %@", global];
+                else if (v->kind == NVBC_GLOBAL) {
+                    if (!v->global.len || v->global.len > 4096) return nil;
+                    nvbc_string s = {m->strtab.data + v->global.offset, v->global.len};
+                    for (uint32_t i = 0; i < s.len; i++)
+                        if (s.data[i] < 32 || s.data[i] > 126 || s.data[i] == '"' || s.data[i] == '\\') return nil;
+                    NSString *sym = nvmtl_llvm_global_name(nvmtl_bc_string(s));
+                    if (!sym) return nil;
+                    if (v->index) [text appendFormat:@"ptr addrspace(%u) %@", v->index, sym];
+                    else [text appendFormat:@"ptr %@", sym];
+                } else if (v->kind != NVBC_INT) return nil;
+                else if (v->index == 1) [text appendString:v->integer ? @"i1 true" : @"i1 false"];
+                else [text appendFormat:@"i%u %lld", v->index, (long long)v->integer];
+            } else return nil;
+        }
+        [text appendString:@"}\n"];
+    }
+    return text.length <= (64u << 10) && nvmtl_seed_metadata_closed(text) ? [text copy] : nil;
+}
+
 static char gPackArgKey;
 static NSString *nvmtl_argument_air_ex(NVMTLFunction *fn, BOOL *fromMeta) {
     if (fromMeta) *fromMeta = NO;
+    if (fn && fn->_nativeBitcode) @synchronized (fn) {
+        if (fn->_air) return fn->_air;
+        static char nativeArgKey;
+        NSString *text = objc_getAssociatedObject(fn, &nativeArgKey);
+        if (!text) {
+            NSData *bc = fn->_nativeBitcode;
+            nvmtl_air_bc m;
+            if (nvmtl_air_bc_read(bc.bytes, bc.length, &m) == NVMTL_AIR_BC_OK) {
+                text = nvmtl_bc_argument_graph(&m, fn->_fname, fn->_stage);
+                nvmtl_air_bc_dispose(&m);
+            }
+            if (text) objc_setAssociatedObject(fn, &nativeArgKey, text, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (text) {
+            if (fromMeta) *fromMeta = YES;
+            return text;
+        }
+    }
     if (fn && fn->_hasSpvpackMeta && fn->_fname.length && fn->_stage.length &&
         [fn->_lib isKindOfClass:NVMTLLibrary.class]) {
         NVMTLLibrary *lib = fn->_lib;
@@ -1753,7 +2012,10 @@ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSDa
             nvlog("library index: stored cost=%lu retained=%lu entries=%lu weak=%d",(unsigned long)cost,(unsigned long)retainedBytes,(unsigned long)lru.count,cost>budget);
         }
     }
-    nvmtl_bg_translate_library(fns, stages, airs);
+    // A metadata-only load must not indirectly dlopen LLVM on the worker queue.
+    // Explicit background precompilation remains available with NVMTL_BG_XLATE=1.
+    if (!lazyAirs || !nvmtl_native_bc_on() || getenv("NVMTL_BG_XLATE"))
+        nvmtl_bg_translate_library(fns, stages, airs);
     return fns;
 }
 
@@ -3300,6 +3562,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
+    if (!nvmtl_resolve_function(fn, err)) return nil;
     if ((dylibs.count || !fn->_hasSpvpackMeta) && nvmtl_fn_air(fn).length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
@@ -3376,6 +3639,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     for (id c in cands) {
         if (![c isKindOfClass:[NVMTLFunction class]]) { [seen appendFormat:@" [foreign %@ %@]", NSStringFromClass([c class]), [c name]]; continue; }
         NVMTLFunction *cf = (NVMTLFunction *)c;
+        if (cf->_nativeBitcode) nvmtl_fn_air(cf);
         [seen appendFormat:@" [%@%@%@ air=%lu fc=%lu]", cf->_fname, cf->_specName ? @"/" : @"", cf->_specName ?: @"",
             (unsigned long)cf->_air.length, (unsigned long)cf->_fc.count];
         if (!cf->_air.length) continue;
@@ -4181,10 +4445,10 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
         return nvmtl_mesh_fail(err, [NSString stringWithFormat:@"REFUSED - these functions are not ours: object %s, mesh %s, fragment %s",
                                      ofn ? object_getClassName(ofn) : "-", object_getClassName(mfn), object_getClassName(ffn)]);
     NVMTLFunction *mf = (NVMTLFunction *)mfn, *of = (NVMTLFunction *)ofn;
-    if (![mf->_stage isEqualToString:@"mesh"] || !mf->_air.length)
+    if (![mf->_stage isEqualToString:@"mesh"] || !nvmtl_fn_air(mf).length)
         return nvmtl_mesh_fail(err, [NSString stringWithFormat:@"REFUSED - \"%@\" is a %@ function with %lu B of AIR, not a [[mesh]] function",
                                      mf->_fname, mf->_stage, (unsigned long)mf->_air.length]);
-    if (of && (![of->_stage isEqualToString:@"object"] || !of->_air.length))
+    if (of && (![of->_stage isEqualToString:@"object"] || !nvmtl_fn_air(of).length))
         return nvmtl_mesh_fail(err, [NSString stringWithFormat:@"REFUSED - \"%@\" is a %@ function with %lu B of AIR, not an [[object]] function",
                                      of->_fname, of->_stage, (unsigned long)of->_air.length]);
     { NSString *tw = nvmtl_tg_mismatch(mf, md.maxTotalThreadsPerMeshThreadgroup, "mesh pipeline");
