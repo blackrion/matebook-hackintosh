@@ -80,7 +80,9 @@ def snapshot(text):
     video = one(r"^video queues: .*user interrupts (.+)$", text, "missing VCS counters")
     interrupts = re.findall(r"VCS\d+ (\d+)", video)
     require(interrupts, "missing video interrupts")
-    result = {"vcs": sum(map(int, interrupts))}
+    # A watchdog can ban one queue without a GT reset or a TDR 'queues banned' increment.
+    bans, watchdog = one(r"^jobs: .*\bbans (\d+) \(watchdog (\d+)\)", text, "missing job ban counters")
+    result = {"vcs": sum(map(int, interrupts)), "job_bans": int(bans), "watchdog_bans": int(watchdog)}
     for name, label, line in (
         ("gt", "GT resets", tdr), ("guc", "GuC context resets", tdr),
         ("banned", "queues banned", tdr), ("faults", "page faults", tdr),

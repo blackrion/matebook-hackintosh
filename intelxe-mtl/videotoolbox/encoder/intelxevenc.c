@@ -14,6 +14,7 @@
 // to 4-byte length-prefixed NAL units (AV1: low-overhead OBUs without temporal delimiters) in a CMSampleBuffer whose format
 // description carries the hvcC / avcC / av1C made from the encoder's parameter sets.
 #include "vtencplugin.h"
+#include "vt_cbr.h"
 #include "../av1c_util.h"
 #include "../vt_vk_common.h"
 #include "../vt_color_meta.h"
@@ -403,7 +404,8 @@ static VkVideoEncodeRateControlModeFlagsKHR available_modes(Enc *s) {
 }
 
 static VkVideoEncodeRateControlModeFlagBitsKHR rate_mode(int32_t avg, int32_t cbr, int64_t bytes, double secs) {
-	if (avg && cbr) return 0;
+	// VTCompressionProperties.h makes ConstantBitRate exclusive with both.
+	if (cbr && (avg || bytes)) return 0;
 	if (bytes) {
 		const double peak = bytes * 8.0 / secs;
 		if (!(peak >= 1 && peak <= INT32_MAX) || peak < avg || peak < cbr) return 0;
@@ -1020,15 +1022,16 @@ static const uint8_t *next_sc(const uint8_t *p, const uint8_t *end, int *sclen) 
 	}
 	*sclen = 0; return end;
 }
-typedef struct { const uint8_t *p; size_t n; } Nal;
+typedef struct { const uint8_t *p; size_t n, terminal_padding; } Nal;
 static int split_annexb(const uint8_t *b, size_t n, Nal *out, int max) {
 	int cnt = 0, sc;
 	const uint8_t *end = b + n, *p = next_sc(b, end, &sc);
 	while (p < end && cnt < max) {
 		const uint8_t *start = p + sc, *q = next_sc(start, end, &sc);
 		size_t len = q - start;
-		while (len && !start[len - 1]) len--;   // trailing zero bytes belong to the next start code
-		if (len) out[cnt++] = (Nal){ start, len };
+		while (len && !start[len - 1]) len--;
+		// Only zeros at the end of this packet can be hardware CBR padding.
+		if (len) out[cnt++] = (Nal){ start, len, q == end ? (size_t)(q - start) - len : 0 };
 		p = q;
 	}
 	return cnt;
@@ -1095,7 +1098,8 @@ static void emit_packet(Enc *s, AVPacket *pkt) {
 	// payload: NAL units with 4-byte big endian lengths, parameter sets and AUDs dropped (they live in the format
 	// description); AV1 keeps its OBUs minus the temporal delimiter
 	// At most 256 three-byte start codes become four-byte lengths.
-	uint8_t *buf = r ? NULL : malloc((size_t)pkt->size + 256 + VT_HDR_MAX_PREFIX);
+	const size_t capacity = (size_t)pkt->size + 256 + VT_HDR_MAX_PREFIX;
+	uint8_t *buf = r ? NULL : malloc(capacity);
 	size_t bn = 0;
 	if (buf && s->codec == 'av01') {
 		const uint8_t *p = pkt->data, *end = pkt->data + pkt->size;
@@ -1116,6 +1120,9 @@ static void emit_packet(Enc *s, AVPacket *pkt) {
 			if (is_param_set(s->codec, t) || is_aud(s->codec, t)) continue;
 			buf[bn++] = nal[i].n >> 24; buf[bn++] = nal[i].n >> 16; buf[bn++] = nal[i].n >> 8; buf[bn++] = nal[i].n;
 			memcpy(buf + bn, nal[i].p, nal[i].n); bn += nal[i].n;
+			if (s->cbr && nal[i].terminal_padding)
+				bn += vt_cbr_write_filler(buf + bn, capacity - bn, nal[i].terminal_padding,
+				                          s->codec == 'hvc1', nal[i].p, nal[i].n);
 		}
 	}
 	CMSampleBufferRef sb = NULL;

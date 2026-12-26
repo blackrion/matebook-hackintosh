@@ -10,6 +10,7 @@ import mtl_media_gate as gate
 
 STATS = """video queues: multi-engine 20, single-engine 0 (vcs_single 0); user interrupts VCS0 100 VCS1 0 VCS2 1 VCS3 0
 recovery (rb8d): CAT errors 0, GuC context resets of a primary engine 0; GT resets for a job stuck after one 0 (taken off instead 0), for a job never started in 5000 ms 0
+jobs: direct 500, via worker 100, now waiting 0 in 0 queues; worker runs 4; bans 2 (watchdog 1); same-queue in-fences skipped 42
 TDR: checks 20, re-enabled 5, never started 0; GuC context resets 2; GT resets 1 (queues banned 0, replayed 0); H2G full 0, dead 0; page faults 0 (lost 0)
 """
 DECODER = """metal: Intel Arc Graphics
@@ -53,8 +54,15 @@ class TelemetryTests(unittest.TestCase):
         gate.check_counters(before, after)
         self.assertEqual(after["vcs"] - before["vcs"], 7)
 
+    def test_watchdog_ban_without_gt_reset_still_stops_run(self):
+        before = gate.snapshot(STATS)
+        for change in ("bans 3 (watchdog 2)", "bans 3 (watchdog 1)", "bans 2 (watchdog 0)"):
+            after = gate.snapshot(STATS.replace("bans 2 (watchdog 1)", change))
+            with self.subTest(change=change), self.assertRaises(gate.ResetError):
+                gate.check_counters(before, after)
+
     def test_missing_reset_data_is_never_zero(self):
-        for field in ("TDR:", "VCS", "GT resets 1", "recovery", "CAT errors", "page faults"):
+        for field in ("TDR:", "VCS", "GT resets 1", "recovery", "CAT errors", "page faults", "jobs:", "watchdog"):
             with self.subTest(field=field), self.assertRaises(gate.EvidenceError):
                 gate.snapshot(STATS.replace(field, "unknown"))
 
