@@ -1,5 +1,7 @@
 # Local toolchains, CAS build caches, and git backups (never committed)
 /.devtools/
+/.clangd/
+/compile_commands.json
 /build/
 build-*/
 

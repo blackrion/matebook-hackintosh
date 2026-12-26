@@ -41,5 +41,6 @@
 
 ## 5. 按需查阅文档
 
+- **全仓跨层契约地图、Unity Build 边界与五大核心数据流速查**：[`docs/agents/CODE_MAP.md`](docs/agents/CODE_MAP.md)
 - **构建、本地 `<2s` 内循环、`fastbuild` 隔离、云端 CI 与攒批重启**：[`docs/agents/WORKFLOW.md`](docs/agents/WORKFLOW.md)
 - **多 Agent / 跨模型编排（Gemini / Codex）、高危单轮审校、`persistent` 护栏与交接模板**：[`docs/agents/ORCHESTRATION.md`](docs/agents/ORCHESTRATION.md)

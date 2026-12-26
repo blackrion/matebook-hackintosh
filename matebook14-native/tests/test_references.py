@@ -62,6 +62,32 @@ class References(unittest.TestCase):
             else:
                 self.assertIn("-fblocks", args)
 
+    def test_driver_compilation_units_and_code_map_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ksdk = Path(tmp) / "MacKernelSDK"
+            (ksdk / "Headers").mkdir(parents=True)
+            vk = Path(tmp) / "Vulkan-Headers/include"
+            vk.mkdir(parents=True)
+            rows = list(refs.compdb(
+                ROOT, Path("/SDK path"), "clang", "clang++",
+                include_drivers=True, kernel_sdk=ksdk, vulkan_include=vk,
+            ))
+            files_set = {Path(r["file"]) for r in rows}
+            xe_root = ROOT.parent / "intelxe-mtl"
+            if xe_root.is_dir():
+                self.assertIn(xe_root / "kernel/IntelXe/xe_core.cpp", files_set)
+                self.assertIn(xe_root / "kernel/IntelXeFB/IntelXeFB.cpp", files_set)
+                self.assertIn(xe_root / "nullmoth/kexts/NVRM/accel/nvrm-accel.cpp", files_set)
+                self.assertIn(xe_root / "nullmoth/plugin/NVMTLDevice.m", files_set)
+
+        import re
+        code_map = ROOT.parent / "docs/agents/CODE_MAP.md"
+        if code_map.is_file():
+            for link in re.findall(r"\]\(([^)]+)\)", code_map.read_text(encoding="utf-8")):
+                if "://" not in link:
+                    target = (code_map.parent / link.split("#")[0]).resolve()
+                    self.assertTrue(target.exists(), f"broken CODE_MAP link: {link} -> {target}")
+
 
 if __name__ == "__main__":
     unittest.main()
