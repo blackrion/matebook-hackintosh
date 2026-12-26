@@ -17,11 +17,12 @@
 #define NVMTL_SEED_NVPC_DIR "/Library/Application Support/NVMTL"
 #endif
 
-// Configuration is fixed on first use. Sandbox restrictions can arrive later.
-static _Atomic int gSeedDenied;
-static void nvmtl_seed_error(int err) {
-    if ((err == EACCES || err == EPERM) && !atomic_exchange(&gSeedDenied, 1))
-        nvlog("shader cache: seed access denied, disabling seed reads for this process");
+// Each dispatch_once binding caches its own failed open (fd == -1).
+// Later sandbox denials on bound AIR/SPV roots affect only that source.
+static _Atomic int gSeedDenied[2];
+static void nvmtl_seed_error(int source, int err) {
+    if ((err == EACCES || err == EPERM) && !atomic_exchange(&gSeedDenied[source], 1))
+        nvlog("shader cache: disabling denied %s seed reads", source ? "SPV" : "AIR");
 }
 
 typedef struct { int fd; BOOL require_root; dev_t dev; ino_t ino; _Atomic int ready; } nvmtl_seed_root;
@@ -39,9 +40,9 @@ static int nvmtl_seed_open_dir_impl(const char *path, BOOL require_root, BOOL re
     strlcpy(components, path, sizeof components);
     char *rest = components;
     for (;;) {
-        if (fd < 0) { if (report_error) nvmtl_seed_error(errno); return -1; }
+        if (fd < 0) { if (report_error && (errno == EPERM || errno == EACCES)) nvlog("shader cache: denied seed directory %s", path); return -1; }
         struct stat sb;
-        if (fstat(fd, &sb)) { if (report_error) nvmtl_seed_error(errno); close(fd); return -1; }
+        if (fstat(fd, &sb)) { if (report_error && (errno == EPERM || errno == EACCES)) nvlog("shader cache: denied seed directory %s", path); close(fd); return -1; }
         if (!S_ISDIR(sb.st_mode) || (sb.st_mode & 0022) || (require_root && sb.st_uid != 0)) {
             if (report_error) nvlog("shader cache: disabling untrusted seed directory %s", path);
             close(fd);
@@ -73,7 +74,7 @@ static const nvmtl_seed_root *nvmtl_seed_dir(BOOL spv) {
         root->fd = -1;
         const char *off = getenv("NVMTL_NO_SEED_CACHE");
         const char *override = getenv(spv ? "NVMTL_SEED_SPVCACHE" : "NVMTL_SEED_AIRCACHE");
-        if ((off && !strcmp(off, "1")) || atomic_load(&gSeedDenied)) return;
+        if ((off && !strcmp(off, "1")) || atomic_load(&gSeedDenied[spv])) return;
         if (!override && getenv(spv ? "NVMTL_SPVCACHE" : "NVMTL_AIRCACHE")) return;
         NSString *dir = override ? @(override) : (spv ? @NVMTL_SPVCACHE_DIR : @NVMTL_AIRCACHE_DIR);
         nvmtl_fspath_buf buf;
@@ -87,7 +88,7 @@ static const nvmtl_seed_root *nvmtl_seed_dir(BOOL spv) {
             atomic_store_explicit(&root->ready, 1, memory_order_release);
         }
     });
-    return atomic_load(&gSeedDenied) || !atomic_load_explicit(&root->ready, memory_order_acquire) ? NULL : root;
+    return atomic_load(&gSeedDenied[spv]) || !atomic_load_explicit(&root->ready, memory_order_acquire) ? NULL : root;
 }
 
 static BOOL nvmtl_seed_matches_bound(const struct stat *st) {
@@ -190,7 +191,7 @@ static BOOL nvmtl_seed_has_spv(NSString *name) {
     const char *p = root ? nvmtl_fspath(name, &buf) : NULL;
     if (!p) return NO;
     struct stat sb;
-    if (fstatat(root->fd, p, &sb, AT_SYMLINK_NOFOLLOW)) { nvmtl_seed_error(errno); return NO; }
+    if (fstatat(root->fd, p, &sb, AT_SYMLINK_NOFOLLOW)) { nvmtl_seed_error(YES, errno); return NO; }
     return nvmtl_cf_trusted(&sb, NVMTL_SEED_SPV_MAX, root->require_root) &&
            sb.st_size >= NVMTL_CF_FOOTER + 20 &&
            (((size_t)sb.st_size - NVMTL_CF_FOOTER) % 4) == 0;
@@ -207,7 +208,7 @@ static NSData *nvmtl_seed_read(NSString *name, BOOL spv) {
     size_t n = 0;
     uint8_t *bytes = nvmtl_cf_read_at(root->fd, p, limit, root->require_root, &n, NULL,
                                       spv ? NVMTL_CF_SEED : NVMTL_CF_RAW_SEED);
-    if (!bytes) { nvmtl_seed_error(errno); return nil; }
+    if (!bytes) { nvmtl_seed_error(spv, errno); return nil; }
     return [NSData dataWithBytesNoCopy:bytes length:n freeWhenDone:YES];
 }
 

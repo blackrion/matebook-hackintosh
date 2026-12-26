@@ -43,7 +43,7 @@ static nvpc_header *nvmtl_pc_read_seed(const nvpc_key *k, const char *hashname, 
     int appSupFd = nvmtl_pc_default_seed_nvpc_fd();
 
     const char *no_seed = getenv("NVMTL_NO_SEED_CACHE");
-    if ((no_seed && !strcmp(no_seed, "1")) || atomic_load(&gSeedDenied)) return NULL;
+    if (no_seed && !strcmp(no_seed, "1")) return NULL;
 
     const char *env = getenv("NVMTL_SEED_CACHE");
     if (env != NULL) {

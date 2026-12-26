@@ -80,7 +80,8 @@ static void *reader_thread(void *arg)
 
 int main(void)
 {
-    char tmp[] = "/tmp/nvpc-seed-unit.XXXXXX";
+    char tmp[PATH_MAX];
+    assert(snprintf(tmp, sizeof tmp, "%s/nvpc-seed-unit.XXXXXX", getenv("TMPDIR") ?: "/tmp") < (int)sizeof tmp);
     assert(mkdtemp(tmp) != NULL);
 
     nvpc_key mtl_key, bmg_key;
@@ -115,7 +116,11 @@ int main(void)
 
     struct stat before_sb, after_sb;
     assert(stat(seed_path, &before_sb) == 0);
-    nvpc_header *hit = nvpc_read_seed_override(seed_path, NULL, &mtl_key);
+    /* A default-directory probe left EPERM, but the explicit file is readable. */
+    assert(!setenv("NVMTL_SEED_CACHE", seed_path, 1));
+    errno = EPERM;
+    nvpc_header *hit = nvpc_read_seed_override(getenv("NVMTL_SEED_CACHE"), NULL, &mtl_key);
+    unsetenv("NVMTL_SEED_CACHE");
     assert(hit != NULL);
     assert(hit->bytes == sizeof mtl_img.words);
     assert(((const uint32_t *)(hit + 1))[8] == 0x11112222u);

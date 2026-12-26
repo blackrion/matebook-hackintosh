@@ -12,7 +12,26 @@ static void *checked_malloc(size_t n)
 #define malloc checked_malloc
 #include "../nvmtl_cache_file.h"
 #undef malloc
+#include <stdarg.h>
+// Exercise the real dispatch_once binding under a simulated sandbox denial.
+#define NVMTL_VKPCACHE_DIR "/nvpc-denied"
+static int deniedDefault;
+static int test_openat(int fd, const char *leaf, int flags, ...) {
+    if (!strcmp(leaf, "nvpc-denied") && (flags & O_DIRECTORY)) {
+        deniedDefault++;
+        errno = EPERM;
+        return -1;
+    }
+    if (!(flags & O_CREAT)) return openat(fd, leaf, flags);
+    va_list args;
+    va_start(args, flags);
+    int mode = va_arg(args, int);
+    va_end(args);
+    return openat(fd, leaf, flags, mode);
+}
+#define openat test_openat
 #import <NVMTLDevice.m>
+#undef openat
 #include <assert.h>
 
 static struct { nvpc_header header; uint32_t words[9]; } fileImage;
@@ -128,7 +147,8 @@ static void format_tests(int fd)
 int main(void)
 {
     @autoreleasepool {
-        char tmp[] = "/tmp/nvpc.XXXXXX";
+        char tmp[PATH_MAX];
+        assert(snprintf(tmp, sizeof tmp, "%s/nvpc.XXXXXX", getenv("TMPDIR") ?: "/tmp") < (int)sizeof tmp);
         assert(mkdtemp(tmp));
         NSString *base = @(tmp), *seed = [base stringByAppendingPathComponent:@"seed"];
         NSString *local = [base stringByAppendingPathComponent:@"local"];
@@ -400,6 +420,7 @@ int main(void)
             nvmtl_pc_init(g_dev, &props);
             assert(nvmtl_pc_get() != VK_NULL_HANDLE && initial == 42 && merges == mBefore);
 
+            assert(deniedDefault == 1 && nvmtl_pc_seed_fd() < 0);
             // 4b) NVMTL_SEED_CACHE=0 and "" explicitly disable seed lookup
             const char *offVals[2] = { "0", "" };
             for (size_t oi = 0; oi < 2; ++oi) {

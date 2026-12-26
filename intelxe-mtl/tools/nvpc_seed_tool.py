@@ -18,6 +18,9 @@ Wire format (little-endian, matching intelxe-mtl/nullmoth/plugin/nvmtl_pipeline_
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+import ctypes as ct
+import math
 from dataclasses import dataclass
 import hashlib
 import os
@@ -151,31 +154,103 @@ def parse_mesa_objects(vk_payload: bytes) -> list[MesaCacheObject]:
     return objs
 
 
-def serialize_mesa_cache(vk_header: bytes, objs: list[MesaCacheObject], max_bytes: int) -> tuple[bytes, int]:
-    """Serialize deduplicated Mesa vk_pipeline_cache objects up to max_bytes."""
-    assert len(vk_header) == 32
-    out = bytearray(vk_header)
-    out.extend(struct.pack("<I", 0))  # placeholder for count
-    included = 0
-    for obj in objs:
-        start_pos = _align(len(out), 4)
-        hdr_pad = start_pos - len(out)
-        key_end = start_pos + _OBJ_HDR_STRUCT.size + len(obj.key)
-        data_start = _align(key_end, 8)
-        data_pad = data_start - key_end
-        end_pos = data_start + len(obj.data)
-        if end_pos > max_bytes:
-            break
-        if hdr_pad:
-            out.extend(b"\x00" * hdr_pad)
-        out.extend(_OBJ_HDR_STRUCT.pack(obj.obj_type, len(obj.key), len(obj.data)))
-        out.extend(obj.key)
-        if data_pad:
-            out.extend(b"\x00" * data_pad)
-        out.extend(obj.data)
-        included += 1
-    struct.pack_into("<I", out, 32, included)
-    return bytes(out), included
+def merge_vulkan(key: NvpcKey, payloads: list[bytes], max_bytes: int) -> bytes:
+    """Use the same 64-bit Intel ICD entry point as the plugin, or the system Vulkan loader."""
+    if ct.sizeof(ct.c_void_p) != 8:
+        raise RuntimeError("Vulkan merge requires a 64-bit process")
+    ptr, u32, size = ct.c_void_p, ct.c_uint32, ct.c_size_t
+    icd = "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"
+    if sys.platform == "darwin" and os.path.isfile(icd):
+        gipa = ct.CDLL(icd).vk_icdGetInstanceProcAddr
+    else:
+        loader = "libvulkan.1.dylib" if sys.platform == "darwin" else "libvulkan.so.1"
+        gipa = ct.CDLL(loader).vkGetInstanceProcAddr
+    gipa.argtypes, gipa.restype = [ptr, ct.c_char_p], ptr
+    instance = ptr()
+
+    def proc(name, result, *args):
+        address = gipa(instance, name.encode("ascii"))
+        if not address:
+            raise RuntimeError(f"missing {name}")
+        return ct.CFUNCTYPE(result, *args)(address)
+
+    def check(name, result):
+        if result != 0:  # Never accept VK_INCOMPLETE or publish a truncated cache.
+            raise RuntimeError(f"{name} returned VkResult {result}")
+
+    class ApplicationInfo(ct.Structure):
+        _fields_ = [("sType", u32), ("next", ptr), ("name", ct.c_char_p), ("version", u32),
+                    ("engine", ptr), ("engineVersion", u32), ("apiVersion", u32)]
+
+    header = [("sType", u32), ("next", ptr), ("flags", u32)]
+    extensions = [("layerCount", u32), ("layers", ptr), ("extensionCount", u32), ("extensions", ptr)]
+
+    class InstanceInfo(ct.Structure):
+        _fields_ = header + [("app", ct.POINTER(ApplicationInfo))] + extensions
+
+    class Properties(ct.Structure):
+        # VkPhysicalDeviceProperties has a fixed ABI. Only its prefix is needed.
+        _fields_ = [("api", u32), ("driver", u32), ("vendor", u32), ("device", u32),
+                    ("type", u32), ("name", ct.c_char * 256), ("uuid", ct.c_ubyte * 16),
+                    ("limitsAndSparseProperties", ct.c_uint64 * 128)]
+
+    class QueueInfo(ct.Structure):
+        _fields_ = header + [("family", u32), ("count", u32), ("priorities", ct.POINTER(ct.c_float))]
+
+    class DeviceInfo(ct.Structure):
+        _fields_ = header + [("count", u32), ("queues", ct.POINTER(QueueInfo))] + extensions + [("features", ptr)]
+
+    class CacheInfo(ct.Structure):
+        _fields_ = header + [("length", size), ("initial", ct.c_char_p)]
+
+    with ExitStack() as cleanup:
+        app = ApplicationInfo(0, None, b"nvpc_seed_tool", 1, None, 0, (1 << 22) | (3 << 12))
+        info = InstanceInfo(1, None, 0, ct.pointer(app))
+        create_instance = proc("vkCreateInstance", ct.c_int, ptr, ptr, ptr)
+        check("vkCreateInstance", create_instance(ct.byref(info), None, ct.byref(instance)))
+        cleanup.callback(proc("vkDestroyInstance", None, ptr, ptr), instance, None)
+        enumerate_devices = proc("vkEnumeratePhysicalDevices", ct.c_int, ptr, ptr, ptr)
+        properties = proc("vkGetPhysicalDeviceProperties", None, ptr, ptr)
+        count = u32()
+        check("vkEnumeratePhysicalDevices", enumerate_devices(instance, ct.byref(count), None))
+        devices = (ptr * count.value)()
+        check("vkEnumeratePhysicalDevices", enumerate_devices(instance, ct.byref(count), devices))
+        for physical in devices[:count.value]:
+            props = Properties()
+            properties(physical, ct.byref(props))
+            if (props.vendor, props.device, props.driver, bytes(props.uuid)) == (key.vendor, key.device, key.driver, key.uuid):
+                break
+        else:
+            raise RuntimeError("no Vulkan device matching vendor, device, driver and pipeline cache UUID")
+
+        queue = QueueInfo(2, None, 0, 0, 1, ct.pointer(ct.c_float(1)))
+        device_info = DeviceInfo(3, None, 0, 1, ct.pointer(queue))
+        device = ptr()
+        create_device = proc("vkCreateDevice", ct.c_int, ptr, ptr, ptr, ptr)
+        check("vkCreateDevice", create_device(physical, ct.byref(device_info), None, ct.byref(device)))
+        cleanup.callback(proc("vkDestroyDevice", None, ptr, ptr), device, None)
+        create = proc("vkCreatePipelineCache", ct.c_int, ptr, ptr, ptr, ptr)
+        destroy = proc("vkDestroyPipelineCache", None, ptr, ptr, ptr)
+        merge = proc("vkMergePipelineCaches", ct.c_int, ptr, ptr, u32, ptr)
+        export = proc("vkGetPipelineCacheData", ct.c_int, ptr, ptr, ptr, ptr)
+
+        def make_cache(data):
+            ci = CacheInfo(17, None, 0, len(data), data or None)
+            cache = ptr()
+            check("vkCreatePipelineCache", create(device, ct.byref(ci), None, ct.byref(cache)))
+            cleanup.callback(destroy, device, cache, None)
+            return cache
+
+        dst = make_cache(b"")
+        sources = (ptr * len(payloads))(*(make_cache(data) for data in payloads))
+        check("vkMergePipelineCaches", merge(device, dst, len(sources), sources))
+        n = size()
+        check("vkGetPipelineCacheData", export(device, dst, ct.byref(n), None))
+        if n.value > max_bytes:
+            raise ValueError("merged Vulkan cache exceeds --max-mb")
+        buf = ct.create_string_buffer(n.value)
+        check("vkGetPipelineCacheData", export(device, dst, ct.byref(n), buf))
+        return buf.raw[:n.value]
 
 
 def pack_nvpc(key: NvpcKey, vk_payload: bytes) -> bytes:
@@ -192,14 +267,24 @@ def write_atomic_readonly_friendly(dst: Path, blob: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp-", dir=str(dst.parent))
     tmp_path = Path(tmp_name)
     try:
-        os.write(fd, blob)
-        os.close(fd)
-        fd = -1
-        os.chmod(tmp_path, 0o644)
+        try:
+            remaining = memoryview(blob)
+            while remaining:
+                n = os.write(fd, remaining)
+                if n <= 0:
+                    raise OSError("short write publishing seed")
+                remaining = remaining[n:]
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if tmp_path.stat().st_size != len(blob):
+            raise ValueError("temporary seed length mismatch")
+        verified = parse_nvpc(tmp_path)
+        if verified.key.raw != blob[:NVPC_KEY_SIZE] or verified.vk_payload != blob[NVPC_HEADER_SIZE:-VCF1_FOOTER_SIZE]:
+            raise ValueError("temporary seed content mismatch")
         os.replace(tmp_path, dst)
     except BaseException:
-        if fd >= 0:
-            os.close(fd)
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -251,8 +336,11 @@ def cmd_merge(args: argparse.Namespace) -> int:
         print("ERROR: no input .nvpc files provided", file=sys.stderr)
         return 2
 
-    max_bytes = min(NVPC_MAX, int(args.max_mb * (1 << 20)) - NVPC_HEADER_SIZE - VCF1_FOOTER_SIZE)
-    if max_bytes < 64:
+    if not math.isfinite(args.max_mb) or args.max_mb <= 0:
+        print("ERROR: invalid --max-mb", file=sys.stderr)
+        return 2
+    max_bytes = int(min(args.max_mb * (1 << 20), NVPC_LIMIT)) - NVPC_HEADER_SIZE - VCF1_FOOTER_SIZE
+    if max_bytes < _VK_HDR_STRUCT.size:
         print("ERROR: --max-mb too small", file=sys.stderr)
         return 2
 
@@ -305,44 +393,22 @@ def cmd_merge(args: argparse.Namespace) -> int:
         selected_group = next(iter(by_key.values()))
 
     key = selected_group[0].key
-    vk_header = selected_group[0].vk_payload[:32]
-
-    # Single raw (non-Mesa) file pass-through; multi-file or Mesa caches deduplicate by object key.
-    merged_objs: dict[tuple[int, bytes], MesaCacheObject] = {}
-    mesa_ok = True
-    total_seen = 0
-    for nf in selected_group:
-        try:
-            objs = parse_mesa_objects(nf.vk_payload)
-        except ValueError:
-            mesa_ok = False
-            break
-        for obj in objs:
-            total_seen += 1
-            dedup_key = (obj.obj_type, obj.key)
-            if dedup_key not in merged_objs:
-                merged_objs[dedup_key] = obj
-
-    if mesa_ok:
-        vk_blob, included = serialize_mesa_cache(vk_header, list(merged_objs.values()), max_bytes)
-    elif len(selected_group) == 1:
-        vk_blob = selected_group[0].vk_payload
-        included = 1
-        total_seen = 1
-    else:
-        print("ERROR: cannot merge multiple non-Mesa raw .nvpc payloads", file=sys.stderr)
-        return 1
-
-    out_blob = pack_nvpc(key, vk_blob)
+    # VUID-00768/00769: only the driver can produce new initial cache data.
+    payloads = [nf.vk_payload for nf in selected_group]
     out_path = Path(args.output).expanduser()
-    write_atomic_readonly_friendly(out_path, out_blob)
-    # Self-verify written file
-    verified = parse_nvpc(out_path)
-    assert verified.key.raw == key.raw
+    try:
+        vk_blob = payloads[0] if len(payloads) == 1 else merge_vulkan(key, payloads, max_bytes)
+        if len(vk_blob) > max_bytes:
+            raise ValueError("seed exceeds --max-mb (including header and footer)")
+        out_blob = pack_nvpc(key, vk_blob)
+        write_atomic_readonly_friendly(out_path, out_blob)
+    except (OSError, AttributeError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: cannot publish Vulkan seed: {exc}", file=sys.stderr)
+        return 1
     print(
         f"MERGED {len(selected_group)} files (skipped={skipped}) -> {out_path} "
         f"({len(out_blob)} bytes, dev={key.vendor:#06x}:{key.device:#06x}, "
-        f"key={key.sha256_hex[:16]}..., objects={included}/{len(merged_objs)} unique from {total_seen} total)"
+        f"key={key.sha256_hex[:16]}...)"
     )
     return 0
 
