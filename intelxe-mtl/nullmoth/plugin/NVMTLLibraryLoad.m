@@ -3066,22 +3066,54 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
     return data;
 }
 
+static NSData *nvmtl_variant_read(NSString *key) {
+    if (!key) return nil;
+    NSData *hit = [nvmtl_memo() objectForKey:key];
+    if (nvmtl_is_spirv(hit)) return hit;
+    hit = nvmtl_cache_read(key);
+    if (!nvmtl_is_spirv(hit)) return nil;
+    [nvmtl_memo() setObject:hit forKey:key cost:hit.length];
+    return hit;
+}
+
 NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDictionary *tgLen, NSString **err) {
     if (!states.count && !tgLen.count) return fn->_spirv;
-    if (!nvmtl_fn_air(fn) || !nvmtl_xlate_ready()) return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
-    NSDictionary *config=@{@"stage":fn->_stage ?: @"",@"entry":fn->_fname ?: @"",
-        @"constants":fn->_fc ?: @{},@"samplers":states ?: @{},@"threadgroup":tgLen ?: @{}};
-    NSData *json=[NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
-    NVMTLAirDigest *airDigest=nvmtl_air_state(fn->_air);
-    if(!json || !airDigest)return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
-    NSString *path=nvmtl_spvcache_name_air(airDigest,json,@"variant1");
-    if(!path)return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
-    NSData *mem=[nvmtl_memo() objectForKey:path];
-    if(mem)return mem;
-    NSData *hit=nvmtl_cache_read(path);uint32_t magic=0;
-    if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:path cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
-    NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
-    if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:path cost:result.length];BOOL stored=nvmtl_cache_store(path,result);nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}
+    if (!nvmtl_xlate_ready()) return nvmtl_translate_variant_uncached(fn, states, tgLen, err);
+    NSDictionary *config = @{@"stage":fn->_stage ?: @"", @"entry":fn->_fname ?: @"",
+        @"constants":fn->_fc ?: @{}, @"samplers":states ?: @{}, @"threadgroup":tgLen ?: @{}};
+    NSData *json = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
+    if (!json || json.length > UINT32_MAX - 64) return nvmtl_translate_variant_uncached(fn, states, tgLen, err);
+
+    // Packed MPS functions already identify the exact bitcode / FC payload.
+    // Asking for text just to construct a cache key maps LLVM even on a hit.
+    NSString *key = nil;
+    if (fn->_hasAirBitcodeSha256) {
+        NSMutableData *identity = [NSMutableData dataWithBytes:"variant-bc1" length:sizeof("variant-bc1")];
+        [identity appendBytes:fn->_airBitcodeSha256 length:sizeof fn->_airBitcodeSha256];
+        [identity appendData:json];
+        key = nvmtl_spvcache_name(identity, @"variant1");
+        NSData *hit = nvmtl_variant_read(key);
+        if (hit) { nvlog("variant cache: hit %s (bitcode)", fn->_fname.UTF8String); return hit; }
+    }
+
+    // Retain the original identity for text-only / linked functions and
+    // promote existing variant1 records on the first bitcode-key miss.
+    NVMTLAirDigest *air = nvmtl_air_state(nvmtl_fn_air(fn));
+    if (!air) return nvmtl_translate_variant_uncached(fn, states, tgLen, err);
+    NSString *legacy = nvmtl_spvcache_name_air(air, json, @"variant1");
+    NSData *result = nvmtl_variant_read(legacy);
+    if (result) {
+        nvlog("variant cache: hit %s", fn->_fname.UTF8String);
+        if (!key) return result;
+    } else {
+        result = nvmtl_translate_variant_uncached(fn, states, tgLen, err);
+        key = key ?: legacy;
+    }
+    if (key && nvmtl_is_spirv(result)) {
+        [nvmtl_memo() setObject:result forKey:key cost:result.length];
+        BOOL stored = nvmtl_cache_store(key, result);
+        nvlog("variant cache: stored %s ok=%d", fn->_fname.UTF8String, stored);
+    }
     return result;
 }
 

@@ -72,6 +72,49 @@ static void check_variant(void) {
     assert(!nvmtl_pack_fc_hit(entry(@"vertex"), key, NULL, NULL, NULL, 0));
 }
 
+// A replayed MPS specialization has the same bitcode identity as its
+// producer, but no materialized AIR. The first hit migrates a text-keyed
+// variant. The second must work without decoding or even retaining text.
+static int unexpected_translation(const char *ll, const char *stage, uint8_t **out, size_t *length,
+                                  char *error, size_t capacity) {
+    (void)ll; (void)stage; (void)out; (void)length; (void)error; (void)capacity;
+    assert(0 && "unexpected translation");
+    return -1;
+}
+
+static void check_sampler_replay(void) {
+    (void)nvmtl_xlate_ready();
+    xlate = unexpected_translation;
+    memset(gXlateTag, 'a', 71);
+    memcpy(gXlateTag, "sha256-", 7);
+    gXlateTag[71] = 0;
+    NVMTLFunction *cold = entry(@"kernel"), *replay = entry(@"kernel");
+    cold->_air = @"sampler variant test";
+    cold->_fc = replay->_fc = @{@"0": @[@1]};
+    NSDictionary *samplers = @{@"0": @{@"normalized": @NO}};
+    NSDictionary *config = @{@"stage":cold->_stage, @"entry":cold->_fname, @"constants":cold->_fc,
+                             @"samplers":samplers, @"threadgroup":@{}};
+    NSData *json = [NSJSONSerialization dataWithJSONObject:config options:NSJSONWritingSortedKeys error:NULL];
+    NSString *legacy = nvmtl_spvcache_name_air(nvmtl_air_state(cold->_air), json, @"variant1");
+    const uint32_t words[] = {0x07230203, 0x10000, 0, 2, 0};
+    NSData *code = [NSData dataWithBytes:words length:sizeof words];
+    [nvmtl_memo() setObject:code forKey:legacy];
+    assert([nvmtl_translate_variant(cold, samplers, nil, NULL) isEqual:code]);
+    [nvmtl_memo() removeAllObjects];
+    assert([nvmtl_translate_variant(replay, samplers, nil, NULL) isEqual:code]);
+    assert(!replay->_air);
+    assert(!nvmtl_translate_variant(replay, @{@"1": @{}}, nil, NULL));
+    assert(!nvmtl_translate_variant(replay, samplers, @{@"0": @16}, NULL));
+    replay->_fc = @{@"0": @[@2]};
+    assert(!nvmtl_translate_variant(replay, samplers, nil, NULL));
+    replay->_fc = cold->_fc;
+    replay->_airBitcodeSha256[31] = 2;
+    assert(!nvmtl_translate_variant(replay, samplers, nil, NULL));
+    replay->_airBitcodeSha256[31] = 0;
+    gXlateTag[7] = 'b';
+    assert(!nvmtl_translate_variant(replay, samplers, nil, NULL));
+}
+
 static unsigned imported, attached;
 static VkResult fake_import(VkDevice d, VkSemaphore sem, uint32_t sid, uint32_t flags, uint64_t *point, uint32_t *n) {
     (void)d; (void)sem;
@@ -111,6 +154,7 @@ int main(void) {
         check_variant();
         check_argument_metadata();
         check_sync();
+        check_sampler_replay();
         [[NSFileManager defaultManager] removeItemAtPath:cache error:NULL];
     }
     puts("packed FC, specialized reflection, release timing and 28-SID synchronization passed");

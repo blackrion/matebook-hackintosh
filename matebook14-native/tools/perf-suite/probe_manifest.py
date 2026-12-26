@@ -2,6 +2,7 @@
 from pathlib import Path
 
 SOURCES = {
+    "cold_first_frame": "perf-suite/metal_cold_first_frame.m",
     "compute": "perf-suite/mps_vision_probe.m",
     "ipc": "perf-suite/placement.c",
     "memory": "perf-suite/cpu_mem_bw.c",
@@ -23,6 +24,7 @@ FRAMEWORKS = ("Cocoa", "Metal", "CoreImage", "QuartzCore", "CoreVideo", "CoreAud
               "IOSurface", "IOKit", "VideoToolbox", "CoreMedia")
 _DEFAULT_FRAMEWORKS = FRAMEWORKS
 PROBE_FRAMEWORKS = {
+    "metal_cold_first_frame.m": ("Cocoa", "Metal", "IOSurface", "QuartzCore", "CoreImage", "MetalPerformanceShaders"),
     "mps_vision_probe.m": ("Cocoa", "Metal", "QuartzCore", "MetalPerformanceShaders", "Vision"),
     "metal_pixel_regression.m": ("Foundation", "Metal", "IOSurface", "QuartzCore", "CoreImage", "CoreGraphics"),
     "gpu_uma_bw.m": ("Foundation", "Metal", "IOSurface", "QuartzCore"),
