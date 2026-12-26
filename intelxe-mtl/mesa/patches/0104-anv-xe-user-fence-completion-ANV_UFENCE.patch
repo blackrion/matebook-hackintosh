@@ -36,9 +36,9 @@ Here, behind ANV_UFENCE=1 (off by default; xe only):
    kernel's answer. If the kernel satisfies 16 ALL waits whose fences are still behind (a kernel that ignores exec user
    fences), polling stops for the device, with one warning.
 
-IntelXe.kext: a job with a user fence leaves direct submission (the armed ring slot was written without the fence's
-store; xe_core.cpp queueExec), so with debug.intelxe.direct=1 this trades the direct start for the faster wake-up
-until the kernel can put the store into the armed slot.
+IntelXe.kext rb8e: dsSubmit writes the user fence into a per-job post-stub before ringing the mailbox.
+With tlb_inring enabled, TLB-only dependencies wait in the pre-stub. Neither that wait nor the user
+fence forces an armed queue out of direct submission.
 
 Tested only on xemac's fake device (XEMAC_FAKE=1, no GPU): all modes of user/tests/vulkan/vkfence_lat.c run with the
 knob off and on; with a local fake that writes exec user fences at submission, 100 fence / timeline / "wait for the
@@ -245,7 +245,7 @@ index 6543691..797985f 100644
     if (cmd_buffer_count != 0 && cmd_buffers[0]->companion_rcs_cmd_buffer &&
 diff --git a/src/intel/vulkan/xe/anv_ufence.c b/src/intel/vulkan/xe/anv_ufence.c
 new file mode 100644
-index 0000000..50a814b
+index 0000000..c8afc10
 --- /dev/null
 +++ b/src/intel/vulkan/xe/anv_ufence.c
 @@ -0,0 +1,544 @@
@@ -310,9 +310,9 @@ index 0000000..50a814b
 + * submission (WAIT_PENDING), counter queries (vkGetSemaphoreCounterValue)
 + * and timeouts all stay on the syncobj path.
 + *
-+ * In IntelXe.kext a job with a user fence leaves direct submission (the armed
-+ * ring slot was written without the fence's store), so with
-+ * debug.intelxe.direct=1 this trades the direct start for the faster wake-up.
++ * IntelXe.kext rb8e writes the per-job user fence in a post-stub, after
++ * the cache flush and before the seqno. A TLB-only dependency can wait
++ * in the pre-stub without leaving direct submission (tlb_inring).
 + *
 + * Sequence numbers are 64-bit and compared as a signed difference, so even a
 + * wrap (centuries away at one submission per microsecond) orders correctly.

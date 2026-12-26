@@ -146,6 +146,8 @@ struct XeWaitNode {
 	XeWaitNode *prev {nullptr};
 	XeWaitNode *next {nullptr};
 	XeWaitTarget target {};
+	uint64_t *earlyEvent {nullptr}; // static MTL MSI event, still woken by the hub
+	void *event() { return earlyEvent ? static_cast<void *>(earlyEvent) : this; }
 	bool linked {false};
 	bool woken {false};
 };

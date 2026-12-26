@@ -86,6 +86,7 @@ const uint8_t *intelxeGucImage(uint32_t *size) {
 #include "uapi/intelxe_bootargs.h"   // boot-arg helper
 #include "xe_l2flush.h"   // presentcost: forcewake domains of the L2 flush
 #include "xe_waitlat.h"    // dispatchlat: the interrupt source choice (xeIrqFilterWanted)
+#include "xe_mtl_dispatch.h"
 #include "xe_ggttwa.h"     // ggttwa: Wa_22019338487, the GGTT write counter
 #include "xe_waaudit.h"    // waaudit: Wa_16023588340's suspend half (debug.intelxe.wa_skip bit 2)
 #include "uapi/intelxe_bootguard.h"  // the boot guard's rules (shared with IntelXeFB.kext and tests/bootguard_test.cpp)
@@ -95,6 +96,9 @@ OSDefineMetaClassAndStructors(IntelXe, IOService)
 IntelXe *gDev;
 const XePlatformDesc *gXePlat;
 uint16_t gXePlatId;
+bool gMtlDispatch;
+uint32_t gMtlDispatchFaults;
+static bool gMtlDispatchDefaults;
 IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock;
 // xe->pmt.lock (xe_vsec.c:160): one PMT read at a time, the re-mapper index and the energy meter with it
 static IOLock *gPmtLock;
@@ -273,10 +277,10 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, range_inval, CTLFLAG_RW, &gRangeInval, 0, "
 #if INTELXE_DEBUG
 SYSCTL_INT(_debug_intelxe, OID_AUTO, tlb_op, CTLFLAG_RW, &gTlbOp, 0, "A/B test only: PPGTT TLB invalidations bit 0 = without FLUSH_CACHE, bit 1 = LITE everywhere, bit 2 = HEAVY everywhere (Linux's, before tlblite); 0 = default: LITE where the frees wait for the VM's jobs, else HEAVY");
 #endif
-SYSCTL_INT(_debug_intelxe, OID_AUTO, bind_async, CTLFLAG_RW, &gBindAsync, 0, "rb8f: 1 = a VM_BIND with in-fences pending is queued on its bind queue and applied when they signal (xe_pt_update_ops_run via a job); 0 = waited for in the ioctl (default)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, bind_async, CTLFLAG_RW, &gBindAsync, 0, "VM_BIND: 0 wait in ioctl, 1 queue all pending, 2 MTL only queue fence barriers (7d55 default)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, exec_tlb_dep, CTLFLAG_RW, &gExecTlbDep, 0, "rb8cost: 1 = an EXEC waits for TLB-invalidation in-fences (default); 0 = dropped, the batch invalidates in its ring (DESIGN-rb8-cost.md)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, defer_jobs, CTLFLAG_RW, &gDeferJobs, 0, "rb8cost: 1 = deferred frees wait for the VM's in-flight jobs (rb8c, default); 0 = for the invalidation alone (rb8b; DESIGN-rb8-cost.md)");
-SYSCTL_INT(_debug_intelxe, OID_AUTO, tlb_inring, CTLFLAG_RW, &gTlbInring, 0, "tlbinring: 0 = an EXEC whose only pending in-fences are TLB invalidations waits in the FIFO (default); 1 = waits in the ring (MI_SEMAPHORE_WAIT) when its queue is armed, which stays armed; 2 = on the normal ring path too (DESIGN-rb8-cost.md)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, tlb_inring, CTLFLAG_RW, &gTlbInring, 0, "TLB-only EXEC dependencies: 0 FIFO, 1 armed direct slots (7d55 default), 2 normal ring too");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ggtt_inval_wait, CTLFLAG_RW, &gGgttInvalWait, 0, "rb8cost: 1 = GGTT invalidations through the GuC are waited for (rb8d, default); 0 = issued only (DESIGN-rb8-cost.md)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, tlb_every_batch, CTLFLAG_RW, &gTlbEveryBatch, 0, "rb7k: 1 = every batch on a scratch VM invalidates the TLB first (Linux xe batch_invalidate_tlb); 0 = only after page-table changes (default)");
 // catpatch: the GPGPU preemption level of render contexts (xe_preempt.h; Linux's debugfs gpgpu_preemption_level)
@@ -909,10 +913,7 @@ static int directHandler SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, direct, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, directHandler, "I", "1 = direct submission for low-latency compute queues (armed ring slot, mailbox; default, -intelxe_nodirect: 0); 0 = off");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, direct_idle_us, CTLFLAG_RW, &gDirectIdleUs, 0, "direct submission: a queue leaves after this long without a job (us, 20-1000000)");
 // debug.intelxe.irq_wake / sync_spin_us / waitlat_stats (dispatchlat, xe_waitlat.h): a small job's completion seen sooner.
-// irq_wake 1: the MSI filter wakes the waiters before the work loop handles the interrupt; only with the filter source
-// (opt-in: boot-arg -intelxe_irqfilter or NVRAM intelxe-irqfilter=1), otherwise it is kept but does nothing (one log
-// line). sync_spin_us N: a syncobj wait polls its queue seqnos for up to N us (max 1000) with the client lock dropped
-// before it sleeps. Both 0 by default.
+// 7d55 uses targeted filter hints. The other platforms retain the opt-in global wake.
 static int irqWakeHandler SYSCTL_HANDLER_ARGS {
 	int v = gIrqWake, err = sysctl_handle_int(oidp, &v, 0, req);
 	if (err || !req->newptr) return err;
@@ -927,7 +928,7 @@ static int irqWakeHandler SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, irq_wake, CTLTYPE_INT | CTLFLAG_RW, &gIrqWake, 0, irqWakeHandler, "I",
-	"1 = wake waiters from the interrupt filter (dispatchlat; needs the filter source: -intelxe_irqfilter / NVRAM intelxe-irqfilter=1); 0 = from the work loop only (default)");
+	"1 = early interrupt filter wake (targeted on 7d55, default there), 0 = work loop only");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, sync_spin_us, CTLFLAG_RW, &gSyncSpinUs, 0, "syncobj waits poll their seqnos this long before sleeping (us, 0 = off, max 1000; dispatchlat)");
 // debug.intelxe.ggtt_wa (ggttwa, xe_ggttwa.h): Wa_22019338487 as Linux applies it on BMG-G21's primary GT, a dummy write
 // to GMD_ID after every 1100 CPU writes of GGTT entries (IntelXe's and IntelXeFB's together). 1 (default, Linux), 0 off
@@ -1269,6 +1270,12 @@ bool IntelXe::start(IOService *provider) {
 	gHasClflushopt = cpuHasClflushopt();
 	if (plat->graphicsVerx100 < 2000) gGpgpuPreempt = 0;   // no Xe2 FFSC_PERCTX_PREEMPT_CTRL
 	gXePlatId = id;
+	gMtlDispatch = xeMtlDispatchPlatform(plat, id);
+	gMtlDispatchDefaults = gMtlDispatch && !intelxeBootArg("IntelXe", "-intelxe_nofastsubmit", dummy, sizeof(dummy));
+	gTlbInring = gMtlDispatchDefaults ? 1 : 0;
+	gBindAsync = gMtlDispatchDefaults ? kXeBindBarriers : 0;
+	gIrqWake = gMtlDispatchDefaults ? 1 : 0;
+	gMtlDispatchFaults = 0;
 	{
 		// The same line as a registry property ("IntelXePlatform"): the log of a boot does not keep a message this early
 		// (the kext starts from the boot kernel collection before logd runs, and the kernel message buffer wraps), so the
@@ -4468,30 +4475,36 @@ bool IntelXe::irqInit() {
 		}
 	if (index < 0) {
 		say("no MSI interrupt\n");
+		xeMtlFallback(gMtlDispatch, kXeDispatchFilterFailure, gMtlDispatchFaults, gTlbInring, gBindAsync, gIrqWake);
 		return false;
 	}
 	workLoop = IOWorkLoop::workLoop();
-	// dispatchlat: the plain source by default (as 0.1.7). With -intelxe_irqfilter or NVRAM intelxe-irqfilter=1 (read when
-	// the interrupt is first set up) a filter source, whose filter (xeIrqFilter: debug.intelxe.irq_wake) runs in primary
-	// interrupt context and always lets the handler run on the work loop as before. -intelxe_noirqfilter (the switch of
-	// the first dispatchlat build) wins over both (xe_waitlat.h xeIrqFilterWanted).
+	// The filter only posts hints. Every MSI still goes through irqHandle.
 	static int filterWanted = -1;
 	if (filterWanted < 0) {
 		char dummy[8], nv[8];
 		const bool on = intelxeBootArg("IntelXe", "-intelxe_irqfilter", dummy, sizeof(dummy));
 		const bool off = intelxeBootArg("IntelXe", "-intelxe_noirqfilter", dummy, sizeof(dummy));
 		const bool nvSet = guardNvRead("intelxe-irqfilter", nv, sizeof nv);
-		filterWanted = xeIrqFilterWanted(on, off, nvSet ? nv : nullptr) ? 1 : 0;
-		say("interrupt source: %s\n", filterWanted ? "filter (-intelxe_irqfilter / intelxe-irqfilter=1)" :
-			off && (on || nvSet) ? "plain (-intelxe_noirqfilter)" : "plain (default)");
+		filterWanted = xeIrqFilterWanted(on || (gMtlDispatchDefaults && !nvSet), off, nvSet ? nv : nullptr) ? 1 : 0;
+		if (gMtlDispatch && !filterWanted) gIrqWake = 0;
 	}
-	const bool filter = filterWanted == 1;
+	bool filter = filterWanted == 1;
 	const IOInterruptEventSource::Action act = [](OSObject *o, IOInterruptEventSource *, int) { static_cast<IntelXe *>(o)->irqHandle(); };
 	if (workLoop && filter)
 		irqSource = IOFilterInterruptEventSource::filterInterruptEventSource(this, act,
 			[](OSObject *, IOFilterInterruptEventSource *) -> bool { xeIrqFilter(); return true; }, pci, index);
 	else irqSource = workLoop ? IOInterruptEventSource::interruptEventSource(this, act, pci, index) : nullptr;
-	if (!irqSource || workLoop->addEventSource(irqSource) != kIOReturnSuccess) {
+	bool installed = irqSource && workLoop->addEventSource(irqSource) == kIOReturnSuccess;
+	if (!installed && workLoop && filter && gMtlDispatch) {
+		OSSafeReleaseNULL(irqSource);
+		xeMtlFallback(true, kXeDispatchFilterFailure, gMtlDispatchFaults, gTlbInring, gBindAsync, gIrqWake);
+		filter = false;
+		irqSource = IOInterruptEventSource::interruptEventSource(this, act, pci, index);
+		installed = irqSource && workLoop->addEventSource(irqSource) == kIOReturnSuccess;
+	}
+	if (!installed) {
+		xeMtlFallback(gMtlDispatch, kXeDispatchFilterFailure, gMtlDispatchFaults, gTlbInring, gBindAsync, gIrqWake);
 		OSSafeReleaseNULL(irqSource);
 		OSSafeReleaseNULL(workLoop);
 		say("interrupt source failed\n");
@@ -4499,6 +4512,7 @@ bool IntelXe::irqInit() {
 	}
 	irqOn = true;
 	gIrqFilterOn = filter;
+	say("interrupt source: %s\n", filter ? "filter" : "plain");
 	if (gIrqWake && !filter) say("irq_wake 1 has no effect: the interrupt has the plain source\n");
 	irqSource->enable();
 	wr(DG1_MSTR_TILE_INTR, 1u << 31);
@@ -4530,6 +4544,7 @@ void IntelXe::irqTeardown() {
 	}
 	OSSafeReleaseNULL(irqSource);
 	OSSafeReleaseNULL(workLoop);
+	gIrqFilterOn = false;
 }
 
 // dg1_irq_handler + gt_irq_handler: disable and ack the tile master, ack GFX_MSTR_IRQ, read each pending GT_INTR_DW

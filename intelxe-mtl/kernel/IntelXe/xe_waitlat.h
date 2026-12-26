@@ -7,12 +7,12 @@
 // after MSI -> work loop thread -> wakeAll -> waiter (the plugin's NVMTL_FENCE_SPIN_US polled the same way from user
 // space, one ioctl and one client-lock round per poll). Linux xe does not poll (drm_syncobj.c:1174 schedule_timeout).
 //
-// The filter interrupt source (IntelXe::irqInit) is opt-in: the plain IOInterruptEventSource of 0.1.7 is the default; the
+// On 7d55 the filter defaults to targeted slot hints (xe_mtl_dispatch.h). Elsewhere the
 // boot-arg -intelxe_irqfilter or NVRAM intelxe-irqfilter=1 (read once, when the interrupt is first set up) installs the
 // IOFilterInterruptEventSource whose filter is xeIrqFilter. -intelxe_noirqfilter (the switch of the first dispatchlat
 // build, when the filter was the default) is kept and wins over both. debug.intelxe.irq_wake acts only with the filter.
 //
-// debug.intelxe.irq_wake (default 0; needs the filter source): the interrupt's filter routine (primary interrupt context) bumps the wait
+// Legacy debug.intelxe.irq_wake (default 0 outside 7d55): the primary interrupt filter bumps the wait
 // generation and wakes the waiters at once; the work loop's handler still acknowledges the interrupt and wakes them
 // again under gWaitLock, so a wakeup the filter loses to the sleep race (no lock in interrupt context) costs what it
 // costs today. Linux signals the fence from the hard interrupt (xe_irq.c:767 request_irq, xe_hw_engine.c:1046

@@ -57,6 +57,7 @@
 #include "xe_engact.h"      // engact: the GuC's engine activity statistics (sensors_raw v2)
 #include "xe_barrevoke.h"   // bar_revoke: CPU-mapped BOs leave the BAR window, their mappings redirected
 #include "xe_waitlat.h"     // dispatchlat: sync_spin_us, irq_wake
+#include "xe_mtl_dispatch.h"
 #include "xe_waitchan.h"    // precision partitioned wait/wake hub (eliminates global gWakeGen thundering herd)
 #include "xe_catdiag.h"     // catdiag: the CAT dump's event timeline (diagnostic build)
 #include "xe_preempt.h"     // catpatch: debug.intelxe.gpgpu_preempt, the saved CS_CHICKEN1 of render contexts
@@ -348,10 +349,16 @@ static bool waitSlotStarted(uint32_t slot, uint32_t gen, uint32_t seqno);
 static bool waitTlbReady(uint32_t seq);
 // dispatchlat (xe_waitlat.h): debug.intelxe.irq_wake, sync_spin_us; counters in debug.intelxe.waitlat_stats
 int gIrqWake = 0, gSyncSpinUs = 0;
-bool gIrqFilterOn = false;   // the filter source is installed (IntelXe::irqInit: -intelxe_irqfilter / intelxe-irqfilter=1)
-static inline void wakeNode(XeWaitNode *n) { IOLockWakeup(gWaitLock, n, true); }
+bool gIrqFilterOn = false;
+static XeMtlEarlyWake gEarlyWake;
+static volatile uint32_t *gEarlySeqnos; // wired for the device lifetime, published after GGTT mapping
+static inline void dispatchFallback(XeDispatchFault fault) {
+	xeMtlFallback(gMtlDispatch, fault, gMtlDispatchFaults, gTlbInring, gBindAsync, gIrqWake);
+}
+static inline bool legacyIrqWake() { return !gMtlDispatch && xeIrqWakeActive(gIrqWake, gIrqFilterOn); }
+static inline void wakeNode(XeWaitNode *n) { IOLockWakeup(gWaitLock, n->event(), true); }
 static inline void wakeLegacyIfFilter() {
-	if (xeIrqWakeActive(gIrqWake, gIrqFilterOn))
+	if (legacyIrqWake())
 		IOLockWakeup(gWaitLock, const_cast<uint32_t *>(&gWakeGen), false);
 }
 void xeIrqWakeDisabled() {
@@ -401,7 +408,7 @@ static void wakeTlb() {
 static void wakeSurface() {
 	IOLockLock(gWaitLock);
 	gWaitHub.wakeSurfaceLocked(wakeNode);
-	if (xeIrqWakeActive(gIrqWake, gIrqFilterOn)) {
+	if (legacyIrqWake()) {
 		__atomic_add_fetch(&gWakeGen, 1, __ATOMIC_SEQ_CST);
 		IOLockWakeup(gWaitLock, const_cast<uint32_t *>(&gWakeGen), false);
 	}
@@ -1516,7 +1523,7 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 		}
 		uint64_t sleepAt = 0;
 		polled = false;
-		const bool legacyFilter = xeIrqWakeActive(gIrqWake, gIrqFilterOn);
+		const bool legacyFilter = legacyIrqWake();
 		const auto owner = c ? clientDrop(c) : XeBatch::Owner{};
 		int r = THREAD_AWAKENED;
 		bool rechecking = false;
@@ -1538,11 +1545,14 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 			} else if (gWaitHub.shouldSleepLocked(target, snap, waitSlotReady, waitTlbReady)) {
 				XeWaitNode node;
 				node.target = target;
+				if (gMtlDispatch && gIrqFilterOn && __atomic_load_n(&gIrqWake, __ATOMIC_ACQUIRE))
+					node.earlyEvent = gEarlyWake.claim(target);
 				gWaitHub.linkLocked(&node);
 				if (stats) sleepAt = nowNs();
-				r = IOLockSleepDeadline(gWaitLock, &node, abs, THREAD_ABORTSAFE);
+				r = IOLockSleepDeadline(gWaitLock, node.event(), abs, THREAD_ABORTSAFE);
 				if (trace) trace->resume=nowNs(); // includes re-taking gWaitLock
 				gWaitHub.unlinkLocked(&node);
+				XeMtlEarlyWake::release(node.earlyEvent);
 			}
 			IOLockUnlock(gWaitLock);
 		};
@@ -1601,6 +1611,7 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 					else {
 						gStats.rescued++;
 						gStats.missedBy[kind]++;
+						if (target.domain == kWaitDomSlot) dispatchFallback(kXeDispatchMissedIrq);
 					}
 					return 0;
 				}
@@ -2558,6 +2569,7 @@ int IntelXe::bringUp() {
 	if (scratchInit()) return ENOMEM;
 	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
 	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
+	if (gMtlDispatch) __atomic_store_n(&gEarlySeqnos, static_cast<volatile uint32_t *>(gSeqnoMem->getBytesNoCopy()), __ATOMIC_RELEASE);
 	if (!gXePlat->isDgfx && !__atomic_load_n(&xev2::completions.epoch,__ATOMIC_ACQUIRE)) {
 		const auto epoch = nowNs();
 		__atomic_store_n(&xev2::completions.epoch,epoch,__ATOMIC_RELEASE);
@@ -2678,10 +2690,11 @@ void IntelXe::gucPollGt(uint32_t gt) {
 			switch (action) {
 				case 0x7001:   // TLB_INVALIDATION_DONE {seqno}: completions arrive in order (xe_tlb_inval_done_handler)
 					if (d0 && d0 == gUmaTarget) gUmaAck[g] = d0;
-					if ((int32_t)(d0 - (gt ? mTlbDone : tlbDone)) > 0) {
+					if (const auto prev = gt ? mTlbDone : tlbDone;
+						gMtlDispatch ? (len >= 3 && xeMtlAdvanceTlb(gt ? &mTlbDone : &tlbDone, d0, tlbSeqno)) : (int32_t)(d0 - prev) > 0) {
 						if (!gt) costTlbDone(d0);   // rb8cost: issue to TLB_INVALIDATION_DONE
-						if (!gt) xeDiagTlbDoneMark(gDgTlbDone, kDgTlbDoneN, tlbDone, d0, nowNs());   // catdiag
-						(gt ? mTlbDone : tlbDone) = d0;
+						if (!gt) xeDiagTlbDoneMark(gDgTlbDone, kDgTlbDoneN, prev, d0, nowNs());   // catdiag
+						if (!gMtlDispatch) (gt ? mTlbDone : tlbDone) = d0;
 						xeTlbWordPublish();   // tlbinring: jobs waiting in the ring go on without the worker
 					}
 					wakeTlbOnly = kick = true;
@@ -2702,6 +2715,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 					break;
 				case 0x1008:   // CONTEXT_RESET_NOTIFICATION {guc_id}
 				case 0x6000:   // NOTIFY_MEMORY_CAT_ERROR {guc_id, type}
+					dispatchFallback(kXeDispatchReset);
 					if (action == 0x6000) gRecSt.catErrors++;
 					{   // catdiag: when it arrived, for the dump's timeline (diagTimeline)
 						const uint64_t now = nowNs();
@@ -2793,7 +2807,7 @@ int gExecTlbDep = 1;      // exec_tlb_dep: an EXEC waits for TLB-invalidation fe
 int gDeferJobs = 1;       // defer_jobs: deferred frees wait for the VM's in-flight jobs too (rb8c)
 int gGgttInvalWait = 1;   // ggtt_inval_wait: GGTT invalidations through the GuC are waited for (rb8d)
 // tlbinring (xe_tlbinring.h, DESIGN-rb8-cost.md "tlbinring"): an EXEC whose only pending in-fences are TLB invalidations
-// waits for them in the ring (MI_SEMAPHORE_WAIT on the TLB word) instead of in the FIFO. 0 (default): off; 1: when the
+// waits for them in the ring (MI_SEMAPHORE_WAIT on the TLB word) instead of in the FIFO. 0: off; 1 (7d55): when the
 // queue is armed (direct submission, which it then does not leave); 2: also on the normal ring path. Needs
 // exec_tlb_dep 1 (with 0 such fences are dropped before this is looked at). B580, 13 Nov: 1 is correct (bindstress 10
 // min, no fault) but gains nothing (few EXECs find their queue armed), so the default stays 0.
@@ -2982,8 +2996,15 @@ static void tlbStallCheck(uint64_t deadline) {
 	IOLockUnlock(gTlbLock);
 	const uint32_t to = xeTlbTimedOut(done, issued, at, nowNs(), kTlbTimeoutNs);
 	if (to == done || !acquire()) return;
-	if (!xeSeqDone(gDev->tlbDone, to)) gDev->tlbDone = to;
-	if (media && !xeSeqDone(gDev->mTlbDone, to)) gDev->mTlbDone = to;
+	if (gMtlDispatch) {
+		const bool advanced = xeMtlAdvanceTlb(&gDev->tlbDone, to, issued);
+		const bool advancedMedia = media && xeMtlAdvanceTlb(&gDev->mTlbDone, to, issued);
+		if (!advanced && !advancedMedia) { IOLockUnlock(gTlbLock); return; }
+		dispatchFallback(kXeDispatchTlbTimeout);
+	} else {
+		if (!xeSeqDone(gDev->tlbDone, to)) gDev->tlbDone = to;
+		if (media && !xeSeqDone(gDev->mTlbDone, to)) gDev->mTlbDone = to;
+	}
 	IOLockUnlock(gTlbLock);
 	xeTlbWordPublish();   // tlbinring: as the fence timeout signals Linux's invalidation fences
 	gTlbSt.forced += to - done;
@@ -3057,6 +3078,7 @@ bool xeGgttInvalWait(uint32_t seq, uint64_t deadline) {
 	if (us > gGgttSt.maxWaitUs) gGgttSt.maxWaitUs = (uint32_t)(us > 0xffffffffull ? 0xffffffffull : us);
 	if (err == ETIME) {
 		gGgttSt.timeouts++;
+		dispatchFallback(kXeDispatchTlbTimeout);
 		g2hLog("GGTT invalidation %u: no completion within %llu ms (done %u/%u)\n", seq, kTlbWaitNs / 1000000ull,
 			gDev->tlbDone, gDev->mTlbDone);
 		return false;
@@ -3069,6 +3091,7 @@ static bool tlbWait(XeClientState *c, uint32_t seq) {
 	const int err = waitObserved(c, (int64_t)(nowNs() + kTlbWaitNs), kWaitTlb, [&] { return tlbSeqDone(seq); }, nullptr, &target);
 	if (err == ETIME) {
 		gStats.tlbTimeouts++;
+		dispatchFallback(kXeDispatchTlbTimeout);
 		g2hLog("TLB invalidation %u: no completion within %llu ms (done %u/%u)\n", seq, kTlbWaitNs / 1000000ull,
 			gDev->tlbDone, gDev->mTlbDone);
 	}
@@ -6174,6 +6197,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 	const uint64_t now = nowNs(), limitMs = gJobTimeoutMs > 0 ? (uint64_t)gJobTimeoutMs : 0, limit = limitMs * 1000000ull;
 	bool outstanding = false, banned = false, kick = false;
 	const char *reset = __atomic_load_n(&gResetWhy, __ATOMIC_ACQUIRE);
+	if (gMtlDispatch && !reset) tlbStallCheck(now + 1000000); // try-lock only, even with no FIFO jobs
 	xeTlbWordPublish();   // tlbinring: backstop for a job waiting in the ring for an invalidation
 	IOLockLock(gSchedLock);
 	gWatchArmed = false;
@@ -6278,6 +6302,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 			const int dom = g ? -1 : xeResetDomain(q->cls);
 			const bool stuck = dom >= 0 && xeStuckAfterReset(now, gDomResetNs[dom], q->wdSince, started);
 			if (!stuck && now - q->wdSince < (started ? limit : xeNotStartedLimitMs(limitMs) * 1000000ull)) continue;
+			dispatchFallback(kXeDispatchJobTimeout);
 			if (!g && q->kernel && !gXePlat->isDgfx && q->vm->asid == 0xffff1) {
 				umaRequestResetLocked(gResetOkGen);
 				continue;
@@ -6337,6 +6362,7 @@ static void xeGtReset(const char *why) {
 		return;
 	}
 	g2hLog("GT reset: %s\n", why);
+	dispatchFallback(kXeDispatchReset);
 	xePowerEvent(3);
 	IOLockLock(gSchedLock);
 	gResetting = true;
@@ -6455,7 +6481,7 @@ void xeShutdown() {
 // (rb8e) bind user fences wait for a clear.
 void xeIrqEvent(bool gtEvent, uint32_t engClassMask) {
 	if (!gtEvent) return;
-	if (gJobTime && gJtEngBase && !xeIrqWakeActive(gIrqWake, gIrqFilterOn)) gJtIrqTs = jtNow(gJtEngBase);   // irq_wake: the filter stamped it
+	if (gJobTime && gJtEngBase && !legacyIrqWake()) gJtIrqTs = jtNow(gJtEngBase);
 	if (xev2::enabled()) {
 		xev2::Completion r = {};
 		uint32_t gen;
@@ -6463,11 +6489,11 @@ void xeIrqEvent(bool gtEvent, uint32_t engClassMask) {
 		r.event=xev2::WakePublish; r.ns=nowNs(); r.wakeAfter=gen; r.flags=xev2::Unknown;
 		xev2::completions.push(r);
 	} else wakeIrq(engClassMask);
-	if (gSchedHead || gNDef || gUfaN) schedKick();
+	if (gSchedHead || gNDef || gUfaN || (gMtlDispatch && gBjN)) schedKick();
 }
 
-// dispatchlat: the MSI's filter routine (IntelXe::irqInit, IOFilterInterruptEventSource, installed only with
-// -intelxe_irqfilter or NVRAM intelxe-irqfilter=1), in primary interrupt context:
+// MSI filter in primary interrupt context. MTL uses only static event addresses
+// and cached reads of wired seqnos. The original opt-in path on other devices:
 // no lock may be taken and nothing may sleep. With irq_wake 1 every waiter is woken here, before the work loop thread
 // runs irqHandle (its MMIO acknowledges and its wakeAll still follow: a wakeup lost to the race between a waiter's
 // generation test and its sleep, which gWaitLock closes for wakeAll only, costs what it costs without the knob). The
@@ -6475,7 +6501,15 @@ void xeIrqEvent(bool gtEvent, uint32_t engClassMask) {
 // too, and they test their condition and sleep again. IOLockWakeup does not take the lock (thread_wakeup_prim).
 void xeIrqFilter() {
 	wlAdd(&gWl.filterIrqs, 1);
-	if (!gIrqWake || !gWaitLock) return;
+	if (!__atomic_load_n(&gIrqWake, __ATOMIC_ACQUIRE) || !gWaitLock) return;
+	if (gMtlDispatch) {
+		const auto *base = __atomic_load_n(&gEarlySeqnos, __ATOMIC_ACQUIRE);
+		if (!base || gSuspended || gResetting || gWedged) return;
+		const auto count = gEarlyWake.notify([&](uint32_t slot) { return base[slot * (kSlotBytes / 4)]; },
+			[](uint64_t *event) { IOLockWakeup(gWaitLock, event, true); });
+		if (count) wlAdd(&gWl.earlyWakes, count);
+		return;
+	}
 	if (gJobTime && gJtEngBase) gJtIrqTs = jtNow(gJtEngBase);   // one MMIO read, only while timing jobs
 	__atomic_fetch_add(&gWakeGen, 1, __ATOMIC_SEQ_CST);
 	IOLockWakeup(gWaitLock, const_cast<uint32_t *>(&gWakeGen), false);
@@ -6486,10 +6520,11 @@ int xeWaitLatString(char *b, size_t len) {
 	const uint64_t sp = __atomic_load_n(&gWl.spins, __ATOMIC_RELAXED), hit = __atomic_load_n(&gWl.spinHits, __ATOMIC_RELAXED),
 		ns = __atomic_load_n(&gWl.spinNs, __ATOMIC_RELAXED);
 	return snprintf(b, len, "irq source %s; irq_wake %d%s sync_spin_us %d; filter irqs %llu early wakes %llu; spins %llu hits %llu "
-		"(%llu.%llu us average) skipped %llu",
-		gIrqFilterOn ? "filter (-intelxe_irqfilter / intelxe-irqfilter=1)" : "plain (default)", gIrqWake,
+		"(%llu.%llu us average) skipped %llu; mtl_dispatch %d faults 0x%x",
+		gIrqFilterOn ? (gMtlDispatch ? "filter (slot hints)" : "filter (-intelxe_irqfilter / intelxe-irqfilter=1)") : "plain", gIrqWake,
 		gIrqWake && !gIrqFilterOn ? " (inactive: no filter source)" : "", gSyncSpinUs, __atomic_load_n(&gWl.filterIrqs, __ATOMIC_RELAXED), __atomic_load_n(&gWl.earlyWakes, __ATOMIC_RELAXED),
-		sp, hit, sp ? ns / sp / 1000 : 0, sp ? ns / sp % 1000 / 100 : 0, __atomic_load_n(&gWl.spinSkipped, __ATOMIC_RELAXED));
+		sp, hit, sp ? ns / sp / 1000 : 0, sp ? ns / sp % 1000 / 100 : 0, __atomic_load_n(&gWl.spinSkipped, __ATOMIC_RELAXED),
+		gMtlDispatch, __atomic_load_n(&gMtlDispatchFaults, __ATOMIC_RELAXED));
 }
 
 // ─── queue teardown (guc_exec_queue_fini / __guc_exec_queue_destroy): closed queues go to the reaper thread call,
@@ -8937,12 +8972,17 @@ static int queueExec(XeQueue *q, uint64_t batch, const DepList &deps, XeFence *o
 	// waits for them on its own (deferSeal). tlbWait: the word value it waits for, 0 for the old path.
 	uint32_t tlbWait = 0;
 	XeTlbPath tlbPath = kXeTlbPathOld;
-	if (j && deps.n && gTlbInring > 0) {
+	const int inring = __atomic_load_n(&gTlbInring, __ATOMIC_ACQUIRE);
+	if (j && deps.n && inring > 0) {
 		uint32_t target = 0;
 		const XeTlbInring plan = xeTlbInringPlan(deps.f, deps.n, dsTlbWordNow(), &target);
 		if (plan != kXeTlbInringNone) {
-			const bool free = !q->jobHead && !q->tdr && !q->lrOff && !gResetting && !gSuspended;
-			tlbPath = xeTlbInringPath(gTlbInring, plan, gDsMem != nullptr, q->dsArmed, free);
+			const bool healthy = !gMtlDispatch || (gDirect && gDev->irqOn && gExecTlbDep && gDeferJobs &&
+				gGgttInvalWait && gJobTimeoutMs > 0 && !q->vm->lr && !gWedged && !gDev->suspended &&
+				!gDev->h2gDead[0] && (!gDev->mediaOn() || !gDev->h2gDead[1]) &&
+				!__atomic_load_n(&gResetWhy, __ATOMIC_ACQUIRE));
+			const bool free = healthy && !q->jobHead && !q->tdr && !q->lrOff && !gResetting && !gSuspended;
+			tlbPath = xeTlbInringPath(inring, plan, gDsMem != nullptr, q->dsArmed, free);
 			if (tlbPath != kXeTlbPathOld) tlbWait = target;
 			else if (plan == kXeTlbInringOther) gCostSt.inrOther++;
 			else if (plan == kXeTlbInringWrap) gCostSt.inrWrap++;
@@ -9262,7 +9302,7 @@ static int vmBindOp(XeClientState *c, XeVm *vm, const drm_xe_vm_bind_op &op, Bin
 // records change when the call is applied, not in the ioctl, so an op error of a queued call is counted and logged
 // (and its out-fence signals all the same) instead of being returned; and the EBUSY check (check_ufence) sees the
 // queued calls' MAPs (bindUfBusy) but applies no other op of them in advance.
-int gBindAsync = 0;   // debug.intelxe.bind_async (default 0 until the night tests have run it)
+int gBindAsync = 0;   // 7d55 starts in barrier-only mode. Full deferred PTE updates remain opt-in.
 struct XeBindJob {
 	XeBindJob *next;            // gBjHead (gBjLock): submission order
 	XeClientState *c;
@@ -9477,6 +9517,7 @@ static int bindJobQueue(XeClientState *c, XeVm *vm, XeBindQueue *bq, XeBindTl *t
 	if (kind == 2) gBjSt.execs++;
 	if (pending > gBjSt.maxPending) gBjSt.maxPending = pending;
 	bindPoke();   // its in-fences may have signaled meanwhile
+	if (gMtlDispatch && pending == 1) schedKick(); // arm the lost-interrupt net even without a waiting EXEC
 	return 0;
 }
 
@@ -9512,7 +9553,7 @@ static void bindJobRun(XeBindJob *j) {
 	XeClientState *c = j->c;
 	IOLockLock(c->lock);
 	const bool drop = c->dying || (j->vm && j->vm->closed);
-	if (!drop && (gSuspended || c->migrating || bindJobBoMoving(j))) {
+	if (!drop && (gSuspended || (gMtlDispatch && gResetting && !gWedged) || c->migrating || bindJobBoMoving(j))) {
 		IOLockUnlock(c->lock);
 		IOLockLock(gBjLock);
 		j->running = false;
@@ -9534,6 +9575,7 @@ static void bindJobRun(XeBindJob *j) {
 	}
 	if (err) {
 		gBjSt.failed++;
+		dispatchFallback(kXeDispatchBindError);
 		g2hLog("VM_BIND (queued, %s pid %d): an op failed (%d) when applied: the call's other ops stay, its out-fence "
 			"signals\n", c->name, c->pid, err);
 	} else if (!drop) {
@@ -9665,7 +9707,26 @@ static int bindSubmit(XeClientState *c, uint32_t vmId, uint32_t qId, const drm_x
 			if (!fenceSignaled(deps.f[i])) deps.f[keep++] = deps.f[i];
 		deps.n = keep;
 		if ((err = bindUfBusy(c, vm, ops, n))) return err;   // rb8f item 1: nothing done
-		XeBindPathKind path = xeBindPath(gBindAsync, deps.n != 0, tl->pend, true);
+		const int mode = __atomic_load_n(&gBindAsync, __ATOMIC_ACQUIRE);
+		XeBindPathKind path = xeBindPath(mode, deps.n != 0, tl->pend, true);
+		if (gMtlDispatch && path == kXeBindQueue) {
+			bool barrier = false;
+			if (mode == kXeBindBarriers && !n && sl.ufence < 0) {
+				for (uint32_t i = 0; i < sl.n; ++i) {
+					if (!(sl.s[i].flags & DRM_XE_SYNC_FLAG_SIGNAL)) continue;
+					if (!c->syncs.get(sl.s[i].handle)) return ENOENT;
+					barrier = true;
+				}
+				// Keep failed-copy dependencies and unbounded imported work on the
+				// ioctl's bounded wait. A TLB barrier has its own timeout worker.
+				for (uint32_t i = 0; i < deps.n && barrier; ++i)
+					barrier = deps.f[i].slot == kXeTlbSlot;
+			}
+			const bool healthy = gDev->irqOn && gBindCall && gWorkCall && gJobTimeoutMs > 0 &&
+				!gResetting && !gSuspended && !gWedged && !gDev->suspended &&
+				!__atomic_load_n(&gResetWhy, __ATOMIC_ACQUIRE);
+			path = xeMtlBindPath(mode, healthy, barrier, deps.n != 0, tl->pend);
+		}
 		if (path == kXeBindQueue) {
 			XeUfState *uf = n && sl.ufence >= 0 ? ufStateNew() : nullptr;
 			XeFence f;
