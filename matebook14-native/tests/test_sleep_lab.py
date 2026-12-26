@@ -48,12 +48,12 @@ def baseline():
 class StageTests(unittest.TestCase):
     def test_profiles_byte_exact(self):
         expected = {
-            "daily-native": "5677035620811bfc4177058ca33a448941e3e8a153296b980d8e73e39a58b555",
-            "lab-e1-zerocopy": "b648fe1f061b7832b8bb4387d5c72e0baee794fbba8b77d4f356761c48dcf129",
-            "lab-nmtrust": "8fd7b2e6e8e200a22cb38d55f7970759c1c73e121a125bb2dc2d7833984e6aca",
-            "lab-no-ec-patch": "36f13ac1c95c4ff5a9cc37fd62062c787f58e51e137c7af72c0ca0fa9ac7ce77",
-            "lab-s0ix": "ce2668973d821a821fafac22725f74b661f6b0b6d04322ad32b8c92e7c9732a3",
-            "lab-ui-pcore": "0a09e3472b9f809e3f41e38e04558c7f7842c382cff7321788f5c19e0c241db3",
+            "daily-native": "aba15274891fa9d837a45da6f62e5785f40d8a48dd1d9dba44c2459e719099dd",
+            "lab-e1-zerocopy": "465a2b1515ec4ddd78e0a4cba4df66ff1d46efac8a309d67b805fce96c42c1a2",
+            "lab-nmtrust": "fd5938d0b8cacf0c732e6aa36a11b820a30acbc440cee5b75eb183fbdb0b8b21",
+            "lab-no-ec-patch": "816386124789db359570adc9e0ebf61a3392c33f994332454b92f5d517af34b2",
+            "lab-s0ix": "312937b76187a6d0dd59b4ee11f98c19c7a558ee0a65c54845c4038f3d3ea44d",
+            "lab-ui-pcore": "fd4ad34399d37f520c313d8cca45010d6232e9b9be9df226d0cc0c18ee7506ed",
         }
         for name, sha in expected.items():
             self.assertEqual(hashlib.sha256(plistlib.dumps(compose(name))).hexdigest(), sha)

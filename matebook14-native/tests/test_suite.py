@@ -443,6 +443,7 @@ class Test(unittest.TestCase):
             for tag in [b"XeGfx", b"PNLF", b"FLMHHybridPM", b"FTSC-OFF"]:
                 self.assertNotIn(tag, plistlib.dumps(c))
             args = c["NVRAM"]["Add"][GUID]["boot-args"].split()
+            self.assertEqual([arg for arg in args if arg.startswith("hcboost=")], ["hcboost=0"])
             self.assertEqual("-hctput" in args, name != "lab-ui-pcore")
             self.assertEqual("intelxe_surfvram=2" in args, name == "lab-e1-zerocopy")
             self.assertEqual(len(c["ACPI"]["Add"]), 12 if name == "lab-s0ix" else 8)

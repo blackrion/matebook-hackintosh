@@ -639,7 +639,7 @@
 				<key>BundlePath</key>
 				<string>IntelHybridCores.kext</string>
 				<key>Comment</key>
-				<string>IntelHybridCores 0.5.1 (QoS P/E scheduling, sig-resolved offsets + hc_selftest, hcboost, hw.perflevel; hcpower=4,4 hcboost=8 -hctput)</string>
+				<string>IntelHybridCores 0.5.1 (QoS P/E scheduling, sig-resolved offsets + hc_selftest, hcboost, hw.perflevel; hcpower=4,4 hcboost=0 -hctput)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -946,7 +946,7 @@
 				<data>
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 itlwm_mtl_internal_aux=1 itlwm_he=1 ibtidle=0 -intelxe_allow_mtl -intelxefb_allow_mtl -flmhpm flmhpmepp=48 flmhpmeppbat=128 hcpower=4,4 hcboost=8 -hctput</string>
+				<string>keepsyms=1 revpatch=sbvmm,cpuname revcpu=1 itlwm_mtl_internal_aux=1 itlwm_he=1 ibtidle=0 -intelxe_allow_mtl -intelxefb_allow_mtl -flmhpm flmhpmepp=48 flmhpmeppbat=128 hcpower=4,4 hcboost=0 -hctput</string>
 				<key>csr-active-config</key>
 				<data>
 				AAAAAA==
