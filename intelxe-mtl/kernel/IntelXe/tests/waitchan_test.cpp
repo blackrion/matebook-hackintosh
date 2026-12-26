@@ -576,6 +576,8 @@ static void concurrentStressTest() {
 
 		std::atomic<uint32_t> timeouts {0};
 		std::atomic<uint32_t> rescuedWakes {0};
+		std::atomic<uint32_t> recheckRound {0};
+		std::atomic<uint32_t> shortRechecks {0};
 		auto clockNs = [] { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
 			std::chrono::steady_clock::now().time_since_epoch()).count(); };
 		std::atomic<uint32_t> waiterRound {0};
@@ -592,13 +594,21 @@ static void concurrentStressTest() {
 				gpu.startSeqno[kSlot].store(r, std::memory_order_release);
 				// MSI arrives BEFORE posted MI_STORE_DATA_IMM lands in DRAM
 				uint32_t w = 0;
+				uint64_t irqNs = 0;
 				{
 					std::lock_guard<std::mutex> lk(waitLock);
-					w = hub.wakeIrqLocked(1u << 0 /*RCS*/, slotReady, slotStarted, wakeCv, clockNs());
+					irqNs = clockNs();
+					w = hub.wakeIrqLocked(1u << 0 /*RCS*/, slotReady, slotStarted, wakeCv, irqNs);
 				}
 				rescuedWakes.fetch_add(w, std::memory_order_relaxed);
-				// Posted seqno store lands 30 us later — no second MSI is emitted!
-				std::this_thread::sleep_for(std::chrono::microseconds(30));
+				// Hold the posted seqno store until the waiter actually re-enters the short-recheck
+				// path (or 500 us elapses). Avoid sleep_for(30us), whose macOS timer coalescing can
+				// exceed the 2 ms hardware recheck window on oversubscribed CI VMs.
+				while (recheckRound.load(std::memory_order_acquire) < r &&
+				       clockNs() - irqNs < 500000ull) {
+					std::this_thread::yield();
+				}
+				// Posted seqno store lands after MSI — no second MSI is emitted!
 				gpu.seqno[kSlot].store(r, std::memory_order_release);
 			}
 		});
@@ -616,6 +626,10 @@ static void concurrentStressTest() {
 					hub.linkLocked(&ncv.node);
 					const auto now = clockNs();
 					const auto check = hub.recheckDeadlineLocked(t, now, slotStarted);
+					if (check) {
+						recheckRound.store(r, std::memory_order_release);
+						shortRechecks.fetch_add(1, std::memory_order_relaxed);
+					}
 					const auto delay = check ? std::chrono::nanoseconds(check - now) : std::chrono::milliseconds(500);
 					const bool ok = ncv.cv.wait_for(lk, delay, [&] { return ncv.node.woken; });
 					hub.unlinkLocked(&ncv.node);
@@ -627,9 +641,9 @@ static void concurrentStressTest() {
 			}
 		}
 		delayedProd.join();
-		CHECK(timeouts.load() == 0 && rescuedWakes.load() == kRounds && hub.sleepers == 0,
-			"delayed MI_STORE_DATA_IMM rescued by Pass-2 engine-class wake: timeouts=%u rescued=%u/%u",
-			timeouts.load(), rescuedWakes.load(), kRounds);
+		CHECK(timeouts.load() == 0 && rescuedWakes.load() == kRounds && shortRechecks.load() > 0 && hub.sleepers == 0,
+			"delayed MI_STORE_DATA_IMM rescued by Pass-2 engine-class wake: timeouts=%u rescued=%u/%u rechecks=%u",
+			timeouts.load(), rescuedWakes.load(), kRounds, shortRechecks.load());
 	}
 }
 
