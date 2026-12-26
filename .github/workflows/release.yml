@@ -81,9 +81,33 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Setup Xcode 26 & Vulkan-Headers
+        id: sdks
         uses: ./.github/actions/setup-sdks
         with:
           vulkan-headers: "true"
+
+      - name: Identify the VideoToolbox toolchain
+        id: vt-sdk
+        run: echo "build=$(xcrun --sdk macosx --show-sdk-build-version)-$(xcrun clang --version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache patched FFmpeg 9.0.2 prefix and source archives
+        id: vt-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/xe-vt/cache
+            ${{ runner.temp }}/xe-vt/ffmpeg-install
+          key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-9.0.2-dav1d-1.5.2-${{ steps.vt-sdk.outputs.build }}-${{ steps.sdks.outputs.vulkan-headers-tag }}-${{ hashFiles('intelxe-mtl/videotoolbox/ffmpeg/**', 'intelxe-mtl/videotoolbox/build-stack.sh') }}
+
+      - name: Build and verify shared FFmpeg and both VideoToolbox plug-ins
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.vt-cache.outputs.cache-hit }}" != true ]]; then
+            python3 -m venv "$RUNNER_TEMP/xe-vt-tools"
+            export PATH="$RUNNER_TEMP/xe-vt-tools/bin:$PATH"
+            python3 -m pip install --only-binary=:all: meson==1.11.2 ninja==1.13.0
+          fi
+          intelxe-mtl/videotoolbox/build-stack.sh "$RUNNER_TEMP/xe-vt"
 
       - name: Cache upstream runtime archives
         uses: actions/cache@v6
@@ -100,7 +124,7 @@ jobs:
           use-cache: "true"
           token: ${{ github.token }}
 
-      - name: Build release NVMTLDriver.bundle, nvmtl_interpose, Mesa ANV ICD, Vulkan provider & vtdec
+      - name: Build release NVMTLDriver.bundle, nvmtl_interpose, Mesa ANV ICD, Vulkan provider & VideoToolbox stack
         run: |
           set -euo pipefail
           SDK=$(xcrun --sdk macosx --show-sdk-path)
@@ -167,8 +191,8 @@ jobs:
           codesign -f -s - "$STAGE/GPUBundles/NVMTLDriver.bundle"
           cp intelxe-mtl/release/nvmtl-allow.txt "$STAGE/GPUBundles/nvmtl-allow.txt"
 
-          # Stage the pinned Mesa ANV ICD (libvulkan_intel.dylib + intel_icd.json) and companion VideoToolbox/FFmpeg
-          # libraries from upstream 0.1.8 Tahoe package (verified by SHA-256) so fresh installs satisfy xe-mtl.sh & Metal/Vulkan runtime.
+          # The pinned Tahoe archive includes ANV but no ICD manifest. Extract
+          # only the Library build and use the matching manifest from this tree.
           IXE_ZIP="intelxe-mtl/external/intel-gpu-macos-driver-0.1.8-tahoe.zip"
           IXE_SHA="0e7d2d85851ad48e8164227ba1e0054f683847ba606bbdfc869c117ccd5ddcf3"
           IXE_URL="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/download/v0.1.8/intel-gpu-macos-driver-0.1.8-tahoe.zip"
@@ -180,30 +204,28 @@ jobs:
             echo "STOP: $IXE_ZIP checksum mismatch" >&2
             exit 1
           }
-          TMP_IXE=$(mktemp -d /tmp/rel-ixe.XXXXXX)
-          ditto -x -k "$IXE_ZIP" "$TMP_IXE"
-          NVMTL_UP="$TMP_IXE/intel-gpu-macos-driver-0.1.8-tahoe/Library/GPUBundles/nvmtl"
-          [ -d "$NVMTL_UP" ] || NVMTL_UP=$(find "$TMP_IXE" -type d -path '*/Library/GPUBundles/nvmtl' | head -n 1)
-          [ -n "$NVMTL_UP" ] && [ -f "$NVMTL_UP/libvulkan_intel.dylib" ] && [ -f "$NVMTL_UP/intel_icd.json" ] || {
-            echo "STOP: Mesa ANV ICD missing in $IXE_ZIP" >&2
-            rm -rf "$TMP_IXE"
-            exit 1
-          }
-          install -m 0644 "$NVMTL_UP/intel_icd.json" "$STAGE/GPUBundles/nvmtl/intel_icd.json"
-          for dylib in \
-            libvulkan_intel.dylib \
-            libavcodec.63.dylib \
-            libavutil.61.dylib \
-            libintelxeav1dec.dylib \
-            libintelxevenc.dylib; do
-            if [ -f "$NVMTL_UP/$dylib" ]; then
-              install -m 0755 "$NVMTL_UP/$dylib" "$STAGE/GPUBundles/nvmtl/$dylib"
-              file "$STAGE/GPUBundles/nvmtl/$dylib" | grep -Fq "Mach-O 64-bit"
-              file "$STAGE/GPUBundles/nvmtl/$dylib" | grep -Fq "x86_64"
-              codesign --verify --deep --strict "$STAGE/GPUBundles/nvmtl/$dylib"
-            fi
-          done
-          rm -rf "$TMP_IXE"
+          ANV="$STAGE/GPUBundles/nvmtl/libvulkan_intel.dylib"
+          ICD="$STAGE/GPUBundles/nvmtl/intel_icd.json"
+          unzip -p "$IXE_ZIP" intel-gpu-macos-driver-0.1.8-tahoe/Library/GPUBundles/nvmtl/libvulkan_intel.dylib > "$ANV"
+          chmod 0755 "$ANV"
+          file "$ANV" | grep -Fq "Mach-O 64-bit"
+          file "$ANV" | grep -Fq "x86_64"
+          codesign --verify --deep --strict "$ANV"
+          install -m 0644 intelxe-mtl/user/vulkan-loader/intel_icd.x86_64.json "$ICD"
+          python3 -B - "$ANV" "$ICD" <<'PY'
+          import ctypes as c, json, pathlib, sys
+          manifest = json.loads(pathlib.Path(sys.argv[2]).read_text())["ICD"]
+          gipa = c.CDLL(sys.argv[1]).vk_icdGetInstanceProcAddr
+          gipa.argtypes, gipa.restype = (c.c_void_p, c.c_char_p), c.c_void_p
+          addr = gipa(None, b"vkEnumerateInstanceVersion")
+          version = c.c_uint32()
+          if not addr or c.CFUNCTYPE(c.c_int32, c.POINTER(c.c_uint32))(addr)(c.byref(version)):
+              raise SystemExit("Unable to query the staged ANV ICD version")
+          api = f"{version.value >> 22}.{(version.value >> 12) & 1023}.{version.value & 4095}"
+          if (manifest["library_path"] != "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib" or
+                  manifest["library_arch"] != "64" or manifest["api_version"] != api):
+              raise SystemExit(f"ICD manifest mismatch for staged ANV {api}")
+          PY
 
           xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -dynamiclib -fobjc-arc -O2 -Wall \
             -o "$STAGE/GPUBundles/nvmtl_interpose.dylib" \
@@ -213,11 +235,7 @@ jobs:
 
           VK_HEADERS="$VKH" bash intelxe-mtl/vulkan/build.sh "$STAGE/vulkan"
 
-          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wno-deprecated-declarations -fobjc-arc \
-            -o "$STAGE/bin/vtdec" \
-            intelxe-mtl/videotoolbox/tests/vtdec.m \
-            -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal
-          codesign -f -s - "$STAGE/bin/vtdec"
+          intelxe-mtl/videotoolbox/stage-stack.sh "$RUNNER_TEMP/xe-vt" "$STAGE" GPUBundles/nvmtl
           COPYFILE_DISABLE=1 tar -czf /tmp/stage-userspace.tar.gz -C "$STAGE" .
 
       - name: Upload userspace stage

@@ -186,6 +186,7 @@ A rate rejection stays visible even when frames were produced.
 | `encoder/intelxevenc.c`, `encoder/vtencplugin.h` | the encoders; the encoder plug-in ABI (checked against Apple's x86_64 encoders) |
 | `encoder/build.sh`, `encoder/vtenctest.m` | builds `libintelxevenc.dylib`, `vtenctest` and `vtencq`; `vtenctest` drives a `VTCompressionSession` the way OBS/HandBrake/ffmpeg do (a new pixel buffer per frame, so no import cache hits) |
 | `build-stack.sh`, `verify-stack.sh`, `tests/stack_smoke.c` | Build the stack outside Git, validate Mach-O dependencies and signatures, and load both plug-ins and the requested FFmpeg codecs without a GPU |
+| `stage-stack.sh` | Copy the four signed libraries, three harnesses and corresponding sources into the CI or release bundle, check file identity, then verify the staged binaries |
 | `ffmpeg/apply-patches.sh`, `ffmpeg/*.patch` | Ordered 9.0.2 patches, including the later DPB and fence fixes and support for Xcode 26 and Vulkan-Headers 1.4.372 |
 | `ffmpeg/configure-shared.sh` | the FFmpeg 9.0.2 configuration: shared, LGPL only, AV1/H.264/HEVC/VP9 decoders + Vulkan hwaccels, Vulkan encoders |
 | `tests/vtdec.m`, `tests/vtq.m`, `tests/sbprobe.c` | decode through `VTDecompressionSession` (`--lib`: a test build in-process and its statistics line, `--md5`, `--async`, wall and CPU per picture); what VideoToolbox offers; what a sandboxed video service can reach |
@@ -221,6 +222,20 @@ and all three tools are rebuilt on every run. The signed copies in `$OUT` retain
 names. Use `DYLD_LIBRARY_PATH="$OUT"` **on the harness process** together with `--lib` to test these copies.
 Nothing is installed by the script. To verify a staged bundle, run
 `videotoolbox/verify-stack.sh LIBRARY_DIRECTORY BIN_DIRECTORY`.
+
+The full CI matrix and release job share the FFmpeg prefix and archive cache. Its key includes the compiler,
+SDK, Vulkan header tag and the FFmpeg patches and build scripts. CI stages the libraries under `nvmtl/`,
+releases under `GPUBundles/nvmtl/`, and both place the harnesses in `bin/`. Only the ANV library comes from
+the pinned Tahoe ZIP. Its API version is checked against the repository's x86_64 ICD manifest.
+
+Both bundles include `sources/videotoolbox/` with FFmpeg and dav1d source archives, licenses, the ordered
+patches and the code needed to rebuild. From an unpacked release, with the build tools above already installed:
+
+```sh
+mkdir -p /tmp/xe-vt-rebuild
+cp -R sources/videotoolbox/cache /tmp/xe-vt-rebuild/
+MESA_INCLUDE=/path/to/Vulkan-Headers/include sources/videotoolbox/build-stack.sh /tmp/xe-vt-rebuild
+```
 
 The individual steps also work with an existing development prefix. For the default configuration supply a
 PIC static dav1d through `PKG_CONFIG_PATH`, or pass `--without-dav1d` to `configure-shared.sh`.
