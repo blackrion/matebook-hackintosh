@@ -17,6 +17,12 @@
 
 namespace intelxepace {
 
+static inline uint32_t sinceStamp(uint32_t stamp, uint32_t counter, uint64_t frameNs)
+{
+	const uint32_t elapsed = counter - stamp; // modulo 2^32 microseconds
+	return frameNs && elapsed <= 2 * (frameNs / 1000) ? elapsed : ~0u;
+}
+
 // A vblank may latch a new timestamp between MMIO reads. Retry once, never spin.
 struct PhaseSample { uint32_t us; bool reread; };
 template<class Stamp, class Now>
@@ -27,8 +33,7 @@ static inline PhaseSample samplePhase(Stamp stamp, Now now, uint64_t frameNs)
 	uint32_t counter = now();
 	const uint32_t last = stamp();
 	if (first != last) counter = now();
-	const uint32_t elapsed = counter - last; // modulo 2^32 microseconds
-	return {elapsed <= 2 * (frameNs / 1000) ? elapsed : ~0u, first != last};
+	return {sinceStamp(last, counter, frameNs), first != last};
 }
 template<class Stamp, class Now>
 static inline uint32_t phaseUs(Stamp stamp, Now now, uint64_t frameNs)
@@ -42,6 +47,49 @@ struct Lat {
 	uint64_t sum;
 	void add(uint32_t us) { n++; sum += us; if (us > max) max = us; }
 	uint32_t avg() const { return n ? (uint32_t)(sum / n) : 0; }
+};
+
+// One serialized MTL thread call serves both the IRQ and the watchdog. XNU
+// lets a delayed enter replace an immediate one, even with OPTIONS_ONCE.
+// Hold the same lock through the decision AND the corresponding enter.
+struct Wake {
+	bool pending;
+	uint64_t oldestVbl; // zero for a fault-only kick
+	uint32_t merged, protectedIrqs;
+	void kick(uint64_t at) {
+		if (pending) ++merged;
+		pending = true;
+		if (!oldestVbl) oldestVbl = at;
+	}
+	uint64_t take() {
+		const uint64_t at = oldestVbl;
+		oldestVbl = 0;
+		pending = false;
+		return at;
+	}
+	bool allowDelay() {
+		if (pending) ++protectedIrqs;
+		return !pending;
+	}
+};
+
+// Count one sample at entry to the first enabled client of each hardware
+// frame. Preserve the old all-dispatch population separately, including
+// empty passes and synthetic VRR ticks, for comparisons across boots.
+struct CallbackLatency : Lat {
+	uint32_t bins[5], empty, ticks, unknown, irqTail, timerTail;
+	uint32_t worstQueueUs, worstWorkUs;
+	Lat dispatch;
+	void record(uint32_t us, bool delivered, bool hardware, bool irq, uint32_t queueUs, uint32_t workUs) {
+		if (us != ~0u) dispatch.add(us);
+		if (!delivered) { ++empty; return; }
+		if (!hardware) { ++ticks; return; }
+		if (us == ~0u) { ++unknown; return; }
+		if (us > max) { worstQueueUs = queueUs; worstWorkUs = workUs; }
+		add(us);
+		++bins[us < 100 ? 0 : us < 500 ? 1 : us < 1000 ? 2 : us < 2000 ? 3 : 4];
+		if (us >= 2000) ++(irq ? irqTail : timerTail);
+	}
 };
 
 enum Source { kSrcIrq = 0, kSrcPoll, kSrcVrrIrq, kSrcVrrPoll };
@@ -101,7 +149,9 @@ struct Snapshot {
 	uint32_t resumes, suspends;
 	Counters base, now;
 	Slot slot[kSlots];
-	Lat cbLate;                    // VBL client calls: us after the start of vblank
+	CallbackLatency cbLate;
+	bool serialized;
+	uint32_t merged, protectedIrqs;
 	Lat flipSeen;                  // flip completions: us after the start of vblank they latched at
 	uint32_t irqFallbacks;         // times vblank interrupts stopped and polling took over
 	uint64_t irqFallbackAgoMs;     // since the last one (0: none)
@@ -143,6 +193,15 @@ static inline int format(char *b, size_t n, const Snapshot &s)
 		put(snprintf(b + at, n - at, "vbl client %d %s: %s, %u calls (%u.%03u Hz)\n", i, c.cls ? c.cls : "?", c.on ? "on" : "OFF", d, r / 1000, r % 1000));
 	}
 	put(snprintf(b + at, n - at, "vbl calls after the start of vblank: %u, avg %u us, max %u us\n", s.cbLate.n, s.cbLate.avg(), s.cbLate.max));
+	if (s.serialized) {
+		const auto &c = s.cbLate;
+		put(snprintf(b + at, n - at, "vbl client latency us: <100=%u 100-499=%u 500-999=%u 1000-1999=%u >=2000=%u"
+		     " (irq=%u timer=%u); at max: irq_to_thread_us=%u thread_to_client_us=%u\n",
+		     c.bins[0], c.bins[1], c.bins[2], c.bins[3], c.bins[4], c.irqTail, c.timerTail, c.worstQueueUs, c.worstWorkUs));
+		put(snprintf(b + at, n - at, "vbl dispatch: valid=%u avg_us=%u max_us=%u empty=%u synthetic=%u unknown=%u"
+		     " merged_kicks=%u protected_irqs=%u\n",
+		     c.dispatch.n, c.dispatch.avg(), c.dispatch.max, c.empty, c.ticks, c.unknown, s.merged, s.protectedIrqs));
+	}
 	const uint32_t flips = s.now.flips - s.base.flips, frr = rateMilliHz(flips, ns);
 	put(snprintf(b + at, n - at, "flips %u (%u.%03u Hz), late %u; seen after the start of vblank: avg %u us, max %u us\n", flips, frr / 1000, frr % 1000,
 	       s.now.flipLate - s.base.flipLate, s.flipSeen.avg(), s.flipSeen.max));

@@ -320,10 +320,11 @@ static struct {
 	uint64_t calls, unlocked, valid, reread, rejected, noPeriod, legacy;
 	XeSegments::Histogram query, irq;
 } gPhase;
-static void phaseLatency(XeSegments::Histogram &h, uint64_t start) {
+static uint32_t phaseLatency(XeSegments::Histogram &h, uint64_t start, uint64_t end = mach_absolute_time()) {
 	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+	absolutetime_to_nanoseconds(end - start, &ns);
 	h.add(ns / 1000);
+	return (uint32_t)(ns / 1000);
 }
 struct NMXScanout {
 	unsigned int version;   // 1
@@ -1148,20 +1149,36 @@ protected:
 	// start and at the end of every resume, so a report reads them "since the wake"
 	volatile uint32_t fIrqVblPipe[intelxepace::kPipes] = {}, fIrqKicks = 0;
 	uint32_t fVblRuns = 0, fVblCalls[intelxepace::kSlots] = {};
-	intelxepace::Lat fLatCb = {}, fLatFlip = {};
+	intelxepace::CallbackLatency fLatCb = {};
+	intelxepace::Lat fLatFlip = {};
 	uint32_t fIrqFallbacks = 0;
 	uint64_t fIrqFallbackAt = 0;
-	uint64_t fPendingVblAt = 0;
+	intelxepace::Wake fVblWake = {};   // fFlipLock, including both thread_call_enter variants
+	// Only the serialized MTL VBL worker writes/reads these between dispatch and client entry.
+	uint64_t fVblStarted = 0;
+	uint32_t fVblQueueUs = 0;
+	bool fVblFromIrq = false;
 	uint32_t fVblmWrites = 0, fVblm = 0;
 	intelxepace::Counters fPaceBase = {};
 	const char *fPaceBaseWhy = "start";
 	void paceCounters(intelxepace::Counters &c) const;
 	void paceBaseline(const char *why);
-	void vblCallClients() {   // the VBL clients for one frame, counted, and how long after the start of vblank they ran
-		const uint32_t since = fVblLocked ? usSinceVblank() : ~0u;
-		if (since != ~0u) fLatCb.add(since);
+	void vblCallClients(bool hardware = true) {
+		// Keep the stamp of the frame we are delivering. Reading the next
+		// FRMTMSTMP here would hide a callback delayed across a frame boundary.
+		const uint32_t since = !fVblLocked ? ~0u : fUma
+		    ? intelxepace::sinceStamp(fLastVblUs, usNow(), fFrameNs) : usSinceVblank();
+		const uint64_t entered = fUma ? mach_absolute_time() : 0;
+		bool delivered = false;
 		for (int i = 0; i < kVblSlots; i++)
-			if (fVbl[i].proc && fVblOn[i]) { fVblCalls[i]++; fVbl[i].proc(fVbl[i].target, fVbl[i].ref); }
+			if (fVbl[i].proc && fVblOn[i]) { delivered = true; fVblCalls[i]++; fVbl[i].proc(fVbl[i].target, fVbl[i].ref); }
+		if (fUma) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(entered - fVblStarted, &ns);
+			IOSimpleLockLock(fFlipLock);
+			fLatCb.record(since, delivered, hardware, fVblFromIrq, fVblQueueUs, (uint32_t)(ns / 1000));
+			IOSimpleLockUnlock(fFlipLock);
+		} else if (since != ~0u) fLatCb.add(since);
 	}
 	static void irqThunk(void *ctx, uint32_t master) { ((IntelXeFramebuffer *)ctx)->irqHandle(master); }
 	void irqHandle(uint32_t master);
@@ -1721,10 +1738,16 @@ private:
 	}
 	uint32_t usNow() const { return rd(TIMESTAMP_CTR); }
 	// The timer's deadline: the VBL thread sets it (fromTimer), anyone else only brings it forward (a flip just pushed).
+	void rearmLocked(uint64_t deadline) {
+		if (fStopping || (fUma && !fVblWake.allowDelay())) return;
+		fWakeAt = deadline;
+		fVblNext = deadline;
+		thread_call_enter_delayed(fVblTimer, deadline);
+	}
 	void rearm(uint64_t deadline, bool fromTimer) {
 		if (!fVblTimer || !fFlipLock || fStopping) return;
 		IOSimpleLockLock(fFlipLock);
-		if (fromTimer || deadline < fWakeAt) { fWakeAt = deadline; fVblNext = deadline; thread_call_enter_delayed(fVblTimer, deadline); }
+		if (fromTimer || deadline < fWakeAt) rearmLocked(deadline);
 		IOSimpleLockUnlock(fFlipLock);
 	}
 	// Timer coalescing lets a thread call fire up to 1/8 of its delay late (timer_call_slop for normal-urgency kernel
@@ -2331,8 +2354,13 @@ private:
 		IntelXeFramebuffer *me = (IntelXeFramebuffer *)p0;
 		if (me->fStopping) return;
 		if (me->fUma) {
-			const auto at = __atomic_exchange_n(&me->fPendingVblAt, 0, __ATOMIC_ACQUIRE);
-			if (at) phaseLatency(gPhase.irq, at);
+			IOSimpleLockLock(me->fFlipLock);
+			if (me->fVblWake.pending) ++me->fIrqKicks; // runs, independent of merged IRQ count
+			const auto at = me->fVblWake.take();
+			IOSimpleLockUnlock(me->fFlipLock);
+			me->fVblStarted = mach_absolute_time();
+			me->fVblFromIrq = at != 0;
+			me->fVblQueueUs = at ? phaseLatency(gPhase.irq, at, me->fVblStarted) : 0;
 			// Rollback can change the clock. Select the timer path only afterwards.
 			me->serviceFault();
 		}
@@ -2881,7 +2909,11 @@ public:
 	uint32_t fVramReadFails = 0;
 private:
 	void armVbl() {
-		fVblTimer = thread_call_allocate(vblFire, this);
+		// Default is already HIGH. ONCE makes fLastFrame and client delivery
+		// single-writer even if an IRQ arrives while a client is running.
+		fVblTimer = fUma ? thread_call_allocate_with_options(vblFire, this, THREAD_CALL_PRIORITY_HIGH,
+		                                                    THREAD_CALL_OPTIONS_ONCE)
+		                 : thread_call_allocate(vblFire, this);
 		if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
 		else FBLOG("vbl timer: thread_call_allocate failed");
 	}
@@ -4907,7 +4939,7 @@ void IntelXeFramebuffer::vblFireVrr()
 	if (cb) {
 		intelxevbl::called(fVblClock, fVblStats, now, fLastVblUs, tick, fromHw);
 		evLog(kEvVbl, hw ? 1 : 2, 0, 0, now);
-		vblCallClients();
+		vblCallClients(fromHw);
 	}
 	if (hpdPolling() && ++fHpdFrames >= 256) { fHpdFrames = 0; pollHpd(); }
 	flipCheck();
@@ -4938,8 +4970,7 @@ void IntelXeFramebuffer::vblFireVrr()
 		if (fLfcLeft) { int32_t tin = (int32_t)(fLfcNextUs - now); uint32_t u = tin > 20 ? (uint32_t)tin : 20; if (u < in) in = u; }
 		// a flip in flight whose push has been taken: it latched at that start of vblank, look again shortly
 		if (fPend.on && !fIrqOn) { const uint32_t cap = (!pushed && since < 2000) ? 100 : 1000; if (in > cap) in = cap; }
-		fWakeAt = absIn(early(in)); fVblNext = fWakeAt;
-		thread_call_enter_delayed(fVblTimer, fWakeAt);
+		rearmLocked(absIn(early(in)));
 		IOSimpleLockUnlock(fFlipLock);
 		return;
 	}
@@ -5006,10 +5037,14 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 	if (ctl & DE_HPD_IRQ)  { const uint32_t v = rd(DE_HPD_IIR);  if (v) wr(DE_HPD_IIR, v); }
 	wr(GEN11_DISPLAY_INT_CTL, DISPLAY_IRQ_ENABLE);
 	if (kick && fIrqOn && fVblTimer && !fStopping) {
-		// Preserve the oldest coalesced VBlank. Fault-only kicks have no sample.
-		uint64_t empty = 0;
-		if (vblAt) __atomic_compare_exchange_n(&fPendingVblAt, &empty, vblAt, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-		fIrqKicks++; thread_call_enter(fVblTimer);
+		if (fUma) {
+			IOSimpleLockLock(fFlipLock);
+			if (fIrqOn && !fStopping) {
+				fVblWake.kick(vblAt);
+				thread_call_enter(fVblTimer);
+			}
+			IOSimpleLockUnlock(fFlipLock);
+		} else { fIrqKicks++; thread_call_enter(fVblTimer); }
 	}
 }
 
@@ -5680,7 +5715,11 @@ void IntelXeFramebuffer::paceBaseline(const char *why)
 {
 	paceCounters(fPaceBase);
 	fPaceBaseWhy = why;
-	fLatCb = {}; fLatFlip = {};
+	if (fUma) IOSimpleLockLock(fFlipLock);
+	fLatCb = {};
+	fVblWake.merged = fVblWake.protectedIrqs = 0;
+	if (fUma) IOSimpleLockUnlock(fFlipLock);
+	fLatFlip = {};
 	fVblStats = {}; fStampsLate = 0; fStampsSkipped = 0;   // vrrpace: the VRR VBL counters start over with the baseline too
 }
 
@@ -5704,7 +5743,13 @@ int IntelXeFramebuffer::pacingInfo(char *b, int n)
 		s.slot[i].on = fVblOn[i];
 		s.slot[i].cls = fVbl[i].target ? fVbl[i].target->getMetaClass()->getClassName() : "no target";
 	}
-	s.cbLate = fLatCb; s.flipSeen = fLatFlip;
+	if (fUma) IOSimpleLockLock(fFlipLock);
+	s.cbLate = fLatCb;
+	s.serialized = fUma;
+	s.merged = fVblWake.merged;
+	s.protectedIrqs = fVblWake.protectedIrqs;
+	if (fUma) IOSimpleLockUnlock(fFlipLock);
+	s.flipSeen = fLatFlip;
 	s.irqFallbacks = fIrqFallbacks;
 	if (fIrqFallbackAt) { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - fIrqFallbackAt, &ns); s.irqFallbackAgoMs = ns / 1000000; }
 	s.vblmWrites = fVblmWrites; s.vblm = fVblm;

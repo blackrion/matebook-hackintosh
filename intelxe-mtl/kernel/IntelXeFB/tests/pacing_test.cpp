@@ -45,6 +45,63 @@ static void testLat()
 	EQ(l.n, 3); EQ(l.avg(), 100); EQ(l.max, 150);
 }
 
+static void testWake()
+{
+	// XNU's pending invocation is last-writer-wins. Replay both possible
+	// orders inside the same leaf lock, including the VRR watchdog path.
+	for (unsigned irqFirst = 0; irqFirst <= 1; ++irqFirst) {
+		Wake w{};
+		uint64_t pending = ~0ull;
+		auto kick = [&](uint64_t at) { w.kick(at); pending = 0; };
+		auto rearm = [&] { if (w.allowDelay()) pending = 9833; };
+		EQ(w.take(), 0);
+		if (irqFirst) { kick(100); rearm(); }
+		else { rearm(); kick(100); }
+		EQ(pending, 0);
+		EQ(w.protectedIrqs, irqFirst);
+		kick(0); kick(220);
+		EQ(w.merged, 2);
+		EQ(w.take(), 100); // don't hide queue latency by taking the newest sample
+		rearm();
+		EQ(pending, 9833);
+		kick(0); rearm();
+		EQ(pending, 0); // fault-only work also wins, but has no VBL latency
+		EQ(w.take(), 0);
+		kick(0); kick(501);
+		EQ(w.take(), 501);
+		EQ(w.pending, false);
+	}
+}
+
+static void testCallbacks()
+{
+	EQ(sinceStamp(0xfffffff0u, 16, 8333346), 32);
+	EQ(sinceStamp(100, 8520, 8333346), 8420); // callback crossed another vblank
+	EQ(sinceStamp(100, 20000, 8333346), ~0u);
+	EQ(sinceStamp(100, 100, 0), ~0u);
+	Snapshot s{};
+	s.serialized = true;
+	s.merged = 2; s.protectedIrqs = 1;
+	auto &c = s.cbLate;
+	c.record(8100, false, true, true, 8099, 1);
+	c.record(8150, true, false, false, 0, 2);
+	c.record(~0u, true, true, true, 3, 5);
+	EQ(c.n, 0); EQ(c.empty, 1); EQ(c.ticks, 1); EQ(c.unknown, 1);
+	const uint32_t samples[] = {0, 99, 100, 499, 500, 999, 1000, 1999, 2000};
+	for (auto us : samples) c.record(us, true, true, false, 0, 3);
+	c.record(7984, true, true, true, 7900, 31);
+	for (auto bin : c.bins) EQ(bin, 2);
+	EQ(c.n, 10); EQ(c.max, 7984); EQ(c.irqTail, 1); EQ(c.timerTail, 1);
+	EQ(c.dispatch.n, 12); EQ(c.dispatch.max, 8150);
+	char b[2048];
+	format(b, sizeof b, s);
+	HAS(b, "vbl client latency us: <100=2 100-499=2 500-999=2 1000-1999=2 >=2000=2");
+	HAS(b, "irq_to_thread_us=7900 thread_to_client_us=31");
+	HAS(b, "max_us=8150 empty=1 synthetic=1 unknown=1 merged_kicks=2 protected_irqs=1");
+	c = {};
+	EQ(c.dispatch.n, 0); EQ(c.bins[4], 0); EQ(c.worstQueueUs, 0);
+}
+
 static Snapshot base180()
 {
 	Snapshot s = {};
@@ -145,6 +202,8 @@ int main()
 	testRates();
 	testSource();
 	testLat();
+	testWake();
+	testCallbacks();
 	testFormatHealthy();
 	testFormatCauses();
 	testTruncation();
