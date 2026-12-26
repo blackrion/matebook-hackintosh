@@ -578,9 +578,8 @@ static void concurrentStressTest() {
 		std::atomic<uint32_t> rescuedWakes {0};
 		std::atomic<uint32_t> recheckRound {0};
 		std::atomic<uint32_t> shortRechecks {0};
-		auto clockNs = [] { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-			std::chrono::steady_clock::now().time_since_epoch()).count(); };
 		std::atomic<uint32_t> waiterRound {0};
+		std::atomic<uint64_t> roundIrqNs {0};
 		std::thread delayedProd([&] {
 			for (uint32_t r = 1; r <= kRounds; r++) {
 				// Wait deterministically until waiter is parked on round r
@@ -593,19 +592,17 @@ static void concurrentStressTest() {
 				}
 				gpu.startSeqno[kSlot].store(r, std::memory_order_release);
 				// MSI arrives BEFORE posted MI_STORE_DATA_IMM lands in DRAM
+				const uint64_t irqNs = 10000000ull * r;
 				uint32_t w = 0;
-				uint64_t irqNs = 0;
 				{
 					std::lock_guard<std::mutex> lk(waitLock);
-					irqNs = clockNs();
+					roundIrqNs.store(irqNs, std::memory_order_release);
 					w = hub.wakeIrqLocked(1u << 0 /*RCS*/, slotReady, slotStarted, wakeCv, irqNs);
 				}
 				rescuedWakes.fetch_add(w, std::memory_order_relaxed);
-				// Hold the posted seqno store until the waiter actually re-enters the short-recheck
-				// path (or 500 us elapses). Avoid sleep_for(30us), whose macOS timer coalescing can
-				// exceed the 2 ms hardware recheck window on oversubscribed CI VMs.
-				while (recheckRound.load(std::memory_order_acquire) < r &&
-				       clockNs() - irqNs < 500000ull) {
+				// Hold the posted seqno store until the waiter actually enters the short-recheck
+				// path, then land it with no second MSI.
+				while (recheckRound.load(std::memory_order_acquire) < r) {
 					std::this_thread::yield();
 				}
 				// Posted seqno store lands after MSI — no second MSI is emitted!
@@ -615,6 +612,7 @@ static void concurrentStressTest() {
 
 		for (uint32_t r = 1; r <= kRounds; r++) {
 			waiterRound.store(r, std::memory_order_release);
+			uint64_t simNow = 0;
 			for (;;) {
 				XeWaitSnap snap = hub.captureBase();
 				if (gpu.slotReady(kSlot, 1, r)) break;
@@ -624,15 +622,21 @@ static void concurrentStressTest() {
 					NodeCv ncv;
 					ncv.node.target = t;
 					hub.linkLocked(&ncv.node);
-					const auto now = clockNs();
-					const auto check = hub.recheckDeadlineLocked(t, now, slotStarted);
+					const uint64_t irqNs = roundIrqNs.load(std::memory_order_acquire);
+					if (irqNs && simNow < irqNs) simNow = irqNs;
+					const auto check = simNow ? hub.recheckDeadlineLocked(t, simNow, slotStarted) : 0ull;
 					if (check) {
 						recheckRound.store(r, std::memory_order_release);
 						shortRechecks.fetch_add(1, std::memory_order_relaxed);
 					}
-					const auto delay = check ? std::chrono::nanoseconds(check - now) : std::chrono::milliseconds(500);
+					// Scale real wait_for slice (0.5..32 ms across the 7 backoff steps) so a 10+ ms
+					// CI VM hypervisor stall never expires the 2 ms virtual recheck window early.
+					const auto delay = check
+						? std::chrono::nanoseconds(std::max<uint64_t>(500000ull, (check - simNow) * 20ull))
+						: std::chrono::milliseconds(500);
 					const bool ok = ncv.cv.wait_for(lk, delay, [&] { return ncv.node.woken; });
 					hub.unlinkLocked(&ncv.node);
+					if (check) simNow = check;
 					if (!ok && !check) {
 						timeouts.fetch_add(1, std::memory_order_relaxed);
 						break;
@@ -641,7 +645,7 @@ static void concurrentStressTest() {
 			}
 		}
 		delayedProd.join();
-		CHECK(timeouts.load() == 0 && rescuedWakes.load() == kRounds && shortRechecks.load() > 0 && hub.sleepers == 0,
+		CHECK(timeouts.load() == 0 && rescuedWakes.load() == kRounds && shortRechecks.load() >= kRounds && hub.sleepers == 0,
 			"delayed MI_STORE_DATA_IMM rescued by Pass-2 engine-class wake: timeouts=%u rescued=%u/%u rechecks=%u",
 			timeouts.load(), rescuedWakes.load(), kRounds, shortRechecks.load());
 	}
