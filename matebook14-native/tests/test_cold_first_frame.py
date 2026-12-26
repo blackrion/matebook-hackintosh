@@ -11,6 +11,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS / "perf-suite"))
 import bench_metal_first_frame as bench
+import bench_compositor_ab as pacing
 import profile_spvpack as profile
 
 
@@ -144,6 +145,68 @@ class ProfilePackTests(unittest.TestCase):
             profile.compact(source, {"not-in-pack"})
         with self.assertRaises(ValueError):
             profile.compact(source[:-1], names)
+
+
+class PresentationTests(unittest.TestCase):
+    def test_discarded_drawables_still_have_gpu_timings(self):
+        rows = []
+        for i in range(3):
+            t = 1 + i * .008
+            rows.append(dict(round=0, index=i, origin=1, target=t, wake=t, acquire=t,
+                             acquired=t, commit=t, committed=t+.0001, completed=True,
+                             gpu_start=t+.001, gpu_end=t+.002, presented_callback=t+.003))
+        data = dict(clock="CACurrentMediaTime", submitted=3, timeline=rows, main_entry=.5,
+                    first_presented=0, frames=[[0, i, 1, 0] for i in range(3)])
+        result = pacing.client_stats("scroll", data)
+        self.assertEqual(result["presentation"], "unverified")
+        self.assertIsNone(result["startup_ms"])
+        self.assertEqual(result["shown"], 0)
+        self.assertEqual(result["discarded"], 3)
+        self.assertEqual(result["interval_ms"], {"n": 0})
+        self.assertIsNone(result["over_12_5_ms"])
+        self.assertAlmostEqual(result["gpu_end_interval_ms"]["p99"], 8)
+        self.assertAlmostEqual(result["commit_to_gpu_end_ms"]["p50"], 2)
+
+    def test_surface_identification_stays_local_and_rejects_ambiguous_ids(self):
+        rows = [dict(iosurface_id=i, completed=True, gpu_start=1, gpu_end=1.002) for i in (1, 2, 3, 4)]
+        shared = "item 7: surface 1 1800x1200 pitch 7424 -> the family's VRAM"
+        private = "item 7: surface 2 1800x1200 plane 0 -> a private image, copied in and out"
+        text = "\n".join([shared, private, "UMA surface 2 flags 101 failed VkResult -1 errno 28",
+                          shared.replace("surface 1", "surface 3"), private.replace("surface 2", "surface 3")])
+        stats = pacing.surface_stats(rows, text)
+        self.assertEqual(stats["shared"]["frames"], 1)
+        self.assertEqual(stats["private_copy"]["enospc_frames"], 1)
+        self.assertEqual(stats["unknown"]["frames"], 2)
+        self.assertAlmostEqual(stats["private_copy"]["gpu_ms"]["p50"], 2)
+
+    def test_due_and_miss_on_opposite_sides_of_sample_boundary(self):
+        def point(t, due, miss):
+            return dict(monotonic=t, cpu_seconds={}, screen_locked=True, build_processes=0,
+                        sysctls={"kern.bootsessionuuid":"same", "debug.nmxaccel_vbl_due":str(due),
+                                 "debug.nmxaccel_vbl_miss":str(miss)})
+        data = pacing.system_stats([point(1, 10, 8), point(2, 12, 11)])
+        self.assertIn("vbl_miss_pct", data["counter_window_skew"])
+        self.assertEqual(data["counters"]["display_120hz"]["vbl_miss"], 3)
+        self.assertIsNone(data["counters"]["display_120hz"]["vbl_miss_pct"])
+        self.assertIn("unverified", data["deadlines"])
+
+    def test_deadline_ring_only_counts_new_consistent_pairs(self):
+        a = {pacing.PRESENT: "surface token enter_ns deadline_ns ready_ns arm_ns live_ns hw_frame phase_known phase_miss cause\n"
+                            "2 9 1000 2000 3000 4000 5000 4 1 1 2",
+             pacing.PRODUCER: "surface token enter_ns deadline_ns marked_ns settled_ns worker_ready_ns arm_ns live_ns cause\n"
+                             "2 9 1000 2000 900 2500 3000 4000 5000 2"}
+        b = {pacing.PRESENT: a[pacing.PRESENT] + "\n2 10 6000 7000 8000 9000 10000 5 1 1 2",
+             pacing.PRODUCER: a[pacing.PRODUCER] + "\n2 10 6000 7000 5900 7500 8000 9000 10000 2"}
+        result = pacing.ring_stats([dict(sysctls=sc) for sc in (a, b, b)])
+        self.assertEqual(result["joined"], 1)
+        self.assertEqual(result["categories"], {"producer_miss": 1})
+        self.assertEqual(result["all_us"]["enter_to_ready"]["p50"], 2)
+        self.assertEqual(result["all_us"]["settled_to_worker_ready"]["p50"], .5)
+        self.assertEqual(result["overwritten_windows"], 0)
+        b[pacing.PRODUCER] = a[pacing.PRODUCER]
+        result = pacing.ring_stats([dict(sysctls=sc) for sc in (a, b)])
+        self.assertEqual(result["joined"], 0)
+        self.assertEqual(result["rejected"]["missing_or_ambiguous_token"], 1)
 
 
 if __name__ == "__main__":
