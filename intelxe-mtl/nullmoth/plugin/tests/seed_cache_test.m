@@ -96,9 +96,10 @@ static void check(NSString *mode) {
         assert(!chmod(a, 0000));
         assert([nvmtl_cache_read(name) isEqual:second]);
         assert(!chmod(a, 0644));
-        nvmtl_seed_error(EPERM);
+        nvmtl_seed_error(YES, EPERM);
+        assert(!atomic_load(&gSeedDenied[NO]));
         assert(!nvmtl_seed_has_spv(name));
-        assert([nvmtl_cache_read(name) isEqual:second] && logs == 1 && atomic_load(&gSeedDenied));
+        assert([nvmtl_cache_read(name) isEqual:second] && logs == 1 && atomic_load(&gSeedDenied[YES]));
     } else if ([mode isEqual:@"same"]) {
         local = [root stringByAppendingPathComponent:@"alias"];
         assert(!symlink(seed.fileSystemRepresentation, local.fileSystemRepresentation));

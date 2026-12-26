@@ -386,25 +386,66 @@ static void set_str(CFStringRef *dst, CFTypeRef v) {
 	*dst = v && CFGetTypeID(v) == CFStringGetTypeID() ? CFRetain(v) : NULL;
 }
 
+static VkVideoEncodeRateControlModeFlagsKHR vk_encode_rc_modes(FourCharCode codec, int ten_bit);
+
+// Before the first image the client can still choose either depth. Recheck
+// the selected profile in open_codec before creating the encoder.
+static VkVideoEncodeRateControlModeFlagsKHR available_modes(Enc *s) {
+	if (!s->vk_held) {
+		if (!vk_acquire()) return 0;
+		s->vk_held = 1;
+	}
+	if (s->av) return vk_encode_rc_modes(s->codec, s->ten_bit);
+	VkVideoEncodeRateControlModeFlagsKHR modes = vk_encode_rc_modes(s->codec, 0);
+	if (s->codec != 'avc1') modes |= vk_encode_rc_modes(s->codec, 1);
+	return modes;
+}
+
+static VkVideoEncodeRateControlModeFlagBitsKHR rate_mode(int32_t avg, int32_t cbr, int64_t bytes, double secs) {
+	if (avg && cbr) return 0;
+	if (bytes) {
+		const double peak = bytes * 8.0 / secs;
+		if (!(peak >= 1 && peak <= INT32_MAX) || peak < avg || peak < cbr) return 0;
+	}
+	if (cbr) return VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR;
+	if (avg || bytes) return VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR;
+	return VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
+}
+
+static OSStatus set_rate(Enc *s, CFStringRef key, CFTypeRef v) {
+	int32_t avg = s->avg_bitrate, cbr = s->cbr;
+	int64_t bytes = s->max_rate_bytes;
+	double secs = s->max_rate_secs;
+	if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
+		if (v && CFGetTypeID(v) != CFArrayGetTypeID()) return kVTPropertyNotSupportedErr;
+		const CFIndex n = v ? CFArrayGetCount(v) : 0;
+		if (n % 2) return kVTPropertyNotSupportedErr;
+		bytes = 0; secs = 0;
+		for (CFIndex k = 0; k < n; k += 2) {
+			int64_t by; double se;
+			if (!num_i64(CFArrayGetValueAtIndex(v, k), &by) || by <= 0 ||
+			    !num_dbl(CFArrayGetValueAtIndex(v, k+1), &se) || !(se > 0)) return kVTPropertyNotSupportedErr;
+			if (!bytes || by / se < bytes / secs) { bytes = by; secs = se; }
+		}
+	} else {
+		int64_t value;
+		if (!num_i64(v, &value) || value < 0 || value > INT32_MAX) return kVTPropertyNotSupportedErr;
+		if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) avg = (int32_t)value;
+		else cbr = (int32_t)value;
+	}
+	if (avg == s->avg_bitrate && cbr == s->cbr && bytes == s->max_rate_bytes && secs == s->max_rate_secs) return 0;
+	if (s->av || !(available_modes(s) & rate_mode(avg, cbr, bytes, secs))) return kVTPropertyNotSupportedErr;
+	s->avg_bitrate = avg; s->cbr = cbr; s->max_rate_bytes = bytes; s->max_rate_secs = secs;
+	return 0;
+}
+
 static OSStatus SetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v) {
 	Enc *s = CMBaseObjectGetDerivedStorage(o);
 	OSStatus r = 0;
 	int64_t i; double d; int b;
 	pthread_mutex_lock(&s->lock);
-	if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) { if (num_i64(v, &i) && i >= 0) s->avg_bitrate = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
-	else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) { if (num_i64(v, &i) && i >= 0) s->cbr = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
-	else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
-		// [bytes, seconds] pairs; the tightest one becomes the peak rate
-		s->max_rate_bytes = 0; s->max_rate_secs = 0;
-		if (v && CFGetTypeID(v) == CFArrayGetTypeID()) {
-			CFIndex n = CFArrayGetCount(v);
-			for (CFIndex k = 0; k + 1 < n; k += 2) {
-				int64_t by; double se;
-				if (num_i64(CFArrayGetValueAtIndex(v, k), &by) && num_dbl(CFArrayGetValueAtIndex(v, k + 1), &se) && se > 0 && by > 0 &&
-				    (!s->max_rate_secs || by / se < s->max_rate_bytes / s->max_rate_secs)) { s->max_rate_bytes = by; s->max_rate_secs = se; }
-			}
-		} else if (v) r = kVTPropertyNotSupportedErr;
-	}
+	if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate) || CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate) ||
+	    CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) r = set_rate(s, key, v);
 	else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) { if (num_dbl(v, &d)) s->quality = d < 0 ? 0 : d > 1 ? 1 : d; else if (!v) s->quality = -1; else r = kVTPropertyNotSupportedErr; }
 	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) { if (num_i64(v, &i)) s->max_keyint = (int32_t)i; else r = kVTPropertyNotSupportedErr; }
 	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (num_dbl(v, &d)) s->max_keyint_secs = d; else r = kVTPropertyNotSupportedErr; }
@@ -437,7 +478,15 @@ static OSStatus CopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef 
 	if (CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) *res = CFRetain(kCFBooleanTrue);
 	else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) *res = i32(s->avg_bitrate);
 	else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) *res = i32(s->cbr);
-	else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) *res = s->quality >= 0 ? dbl(s->quality) : NULL;
+	else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
+		*res = NULL;
+		if (s->max_rate_bytes) {
+			const void *pair[] = { CFNumberCreate(NULL, kCFNumberSInt64Type, &s->max_rate_bytes), dbl(s->max_rate_secs) };
+			*res = CFArrayCreate(NULL, pair, 2, &kCFTypeArrayCallBacks);
+			CFRelease(pair[0]); CFRelease(pair[1]);
+		}
+	}
+	else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) *res = !s->avg_bitrate && !s->cbr && !s->max_rate_bytes && s->quality >= 0 ? dbl(s->quality) : NULL;
 	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) *res = i32(s->max_keyint);
 	else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) *res = dbl(s->max_keyint_secs);
 	else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) *res = CFRetain(s->realtime ? kCFBooleanTrue : kCFBooleanFalse);
@@ -479,7 +528,17 @@ static OSStatus CopySupportedPropertyDictionary(VTVideoEncoderRef e, CFDictionar
 	for (size_t i = 0; i < sizeof k / sizeof *k; i++) v[i] = rw;
 	v[0] = ro;
 	v[12] = pl;
-	*out = CFDictionaryCreate(NULL, k, v, sizeof k / sizeof *k, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	pthread_mutex_lock(&s->lock);
+	const VkVideoEncodeRateControlModeFlagsKHR modes = available_modes(s);
+	pthread_mutex_unlock(&s->lock);
+	CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+		if ((i == 1 || i == 3) && !(modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR)) continue;
+		if (i == 2 && !(modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)) continue;
+		if (i == 4 && !(modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR)) continue;
+		CFDictionarySetValue(props, k[i], v[i]);
+	}
+	*out = props;
 	CFRelease(ro); CFRelease(rw); CFRelease(pl); CFRelease(profiles);
 	return 0;
 }
@@ -577,6 +636,8 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 	if (s->ten_bit && s->codec == 'avc1') return AVERROR(EINVAL);
 	s->timescale = pts.timescale > 0 ? pts.timescale : 1000000;
 	if (!s->vk_held) { if (!vk_acquire()) return AVERROR(ENODEV); s->vk_held = 1; }
+	const VkVideoEncodeRateControlModeFlagBitsKHR mode = rate_mode(s->avg_bitrate, s->cbr, s->max_rate_bytes, s->max_rate_secs);
+	if (!(vk_encode_rc_modes(s->codec, s->ten_bit) & mode)) return AVERROR(ENOTSUP);
 	{	// INTELXEVENC_UPLOAD=import|copy (default import since 0.1.5: 1-9% faster in 7 of 8 B580 runs of 13 Nov, the
 		// streams bit-identical; copy where the device has no copy family or host import): see upload_import
 		const char *um = getenv("INTELXEVENC_UPLOAD");
@@ -637,11 +698,11 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 
 	// rate control: constant bit rate, average bit rate (VBR, optionally capped by the data rate limits), or quality
 	const char *rc = "cqp";
-	if (s->cbr > 0) { rc = "cbr"; c->bit_rate = s->cbr; c->rc_max_rate = s->cbr; }
-	else if (s->avg_bitrate > 0) {
-		rc = "vbr"; c->bit_rate = s->avg_bitrate;
-		if (s->max_rate_secs > 0) c->rc_max_rate = (int64_t)(s->max_rate_bytes * 8 / s->max_rate_secs);
-		if (c->rc_max_rate < c->bit_rate) c->rc_max_rate = 0;
+	if (mode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR) { rc = "cbr"; c->bit_rate = s->cbr; c->rc_max_rate = s->cbr; }
+	else if (mode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR) {
+		rc = "vbr";
+		if (s->max_rate_secs > 0) c->rc_max_rate = (int64_t)(s->max_rate_bytes * 8.0 / s->max_rate_secs);
+		c->bit_rate = s->avg_bitrate ? s->avg_bitrate : c->rc_max_rate;
 		{	/* H.264 with no data rate limit from the client: a peak of twice the average, as VAAPI encoders get by
 			 * default (FFmpeg vaapi_encode: rc_max_rate unset -> 2 x bit_rate). Without it the Vulkan encoder runs
 			 * VBR with the peak at the average, which squeezes I frames (BD-rate against x264 +10.5% -> +9.5% on
@@ -652,26 +713,7 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 			if (!c->rc_max_rate && f > 1.0) c->rc_max_rate = (int64_t)(f * c->bit_rate);
 		}
 	}
-	// Honor device rate-control capabilities: e.g. Meteor Lake Xe_LPM+ AV1 encode exposes only DISABLED (CQP) without
-	// CBR/VBR (B580 exposes CBR|VBR|DISABLED and stays on the requested mode unchanged).
-	if (strcmp(rc, "cqp") != 0) {
-		const VkVideoEncodeRateControlModeFlagsKHR modes = vk_encode_rc_modes(s->codec, s->ten_bit);
-		if (modes) {
-			if (!strcmp(rc, "cbr") && !(modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)) {
-				if (modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR) {
-					os_log(lg(), "intelxevenc: %{public}s device rcModes=0x%x lacks CBR - using VBR", codec_name(s->codec), modes);
-					rc = "vbr";
-				} else {
-					os_log(lg(), "intelxevenc: %{public}s device rcModes=0x%x lacks CBR/VBR - using CQP", codec_name(s->codec), modes);
-					rc = "cqp"; c->bit_rate = 0; c->rc_max_rate = 0;
-				}
-			} else if (!strcmp(rc, "vbr") && !(modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR)) {
-				os_log(lg(), "intelxevenc: %{public}s device rcModes=0x%x lacks VBR - using CQP", codec_name(s->codec), modes);
-				rc = "cqp"; c->bit_rate = 0; c->rc_max_rate = 0;
-			}
-		}
-	}
-	av_opt_set(c->priv_data, "rc_mode", rc, 0);
+	if (av_opt_set(c->priv_data, "rc_mode", rc, 0) < 0) return AVERROR(ENOTSUP);
 	if (b_depth > 1) av_opt_set_int(c->priv_data, "b_depth", b_depth, 0);
 	{ const char *re = getenv("INTELXEVENC_REFS"); if (re && *re) c->refs = atoi(re); }   // tests
 	if (!strcmp(rc, "cqp")) {
@@ -790,7 +832,8 @@ static void up_fini(Enc *s) {
 	if (u->ready) {
 		if (u->submitted) {
 			VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &u->done, .pValues = &u->submitted };
-			u->vk.Wait(u->d, &wi, 5000000000ull);
+			VkResult r = u->vk.Wait(u->d, &wi, UINT64_MAX);
+			if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST) return;
 		}
 		for (unsigned i = 0; i < UP_RING; i++) up_unlock_slot(u, i);
 		for (int i = 0; i < UP_SURFACES; i++) if (u->imp[i].surf) up_drop_surface(u, &u->imp[i]);
@@ -867,6 +910,7 @@ static UpSurface *up_import(Enc *s, IOSurfaceRef surf) {
 // caller uploads through libavutil instead
 static int upload_import(Enc *s, CVPixelBufferRef img) {
 	Upload *u = &s->up;
+	up_reap(s);
 	if (u->broken) return -1;
 	if (!u->ready && up_init(s) < 0) {
 		os_log_error(lg(), "intelxevenc: %{public}s in %{public}s: no copy engine upload (family %d, host import %d) - staging copies",
@@ -875,7 +919,6 @@ static int upload_import(Enc *s, CVPixelBufferRef img) {
 	}
 	IOSurfaceRef surf = CVPixelBufferGetIOSurface(img);
 	if (!surf || CVPixelBufferGetPlaneCount(img) != 2 || IOSurfaceGetPlaneCount(surf) != 2) return -1;
-	up_reap(s);
 
 	AVHWFramesContext *fc = (AVHWFramesContext *)s->hw->hw_frames_ctx->data;
 	AVVulkanFramesContext *vfc = fc->hwctx;
@@ -1147,11 +1190,11 @@ static OSStatus encode_frame(Enc *s, VTEncoderFrameRef frame, CVImageBufferRef i
 		if (err < 0) {
 			char m[128]; av_strerror(err, m, sizeof m);
 			os_log_error(lg(), "intelxevenc: %{public}s encoder in %{public}s did not open: %{public}s", codec_name(s->codec), proc(), m);
-			close_codec(s); s->open_failed = 1;
+			close_codec(s); s->open_failed = err == AVERROR(ENOTSUP) ? kVTPropertyNotSupportedErr : kVTVideoEncoderNotAvailableNowErr;
 		}
 		s->t_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	}
-	if (!s->av) r = kVTVideoEncoderNotAvailableNowErr;
+	if (!s->av) r = s->open_failed;
 	else if (f != s->cv_format || (int)CVPixelBufferGetWidth(img) != s->dim.width || (int)CVPixelBufferGetHeight(img) != s->dim.height)
 		r = kVTPixelTransferNotSupportedErr;
 	else if (s->npend == MAX_PENDING) r = kVTVideoEncoderMalfunctionErr;
@@ -1172,15 +1215,18 @@ static OSStatus encode_frame(Enc *s, VTEncoderFrameRef frame, CVImageBufferRef i
 				os_log_error(lg(), "intelxevenc: %{public}s in %{public}s: 8 copy engine uploads failed in a row - staging copies from here", codec_name(s->codec), proc());
 			}
 		}
-		// a client that hands over a new IOSurface for (nearly) every frame instead of recycling a pool's: an import
-		// per frame costs more than the CPU copy (11 Nov), so switch as soon as the 24-slot cache fills without reuse
-		// (avoiding 24 blocking LRU evictions before frame 48).
-		if (!s->up.broken &&
-		    ((s->ust.imports >= UP_SURFACES && s->ust.imported <= UP_SURFACES + 4) ||
-		     (s->ust.imported == 48 && s->ust.imports > 24))) {
+		// Give a full pool a chance to recycle. Require actual evictions and
+		// at least 75% misses after the initial fill before switching to staging.
+		if (!s->up.broken && s->ust.imported >= UP_SURFACES + 8 && s->ust.evictions >= 6 &&
+		    (s->ust.imports - UP_SURFACES) * 4 >= (s->ust.imported - UP_SURFACES) * 3) {
 			s->up.broken = 1;
 			os_log(lg(), "intelxevenc: %{public}s in %{public}s: %lld surfaces in %lld frames (not recycled) - staging copies from here",
 			       codec_name(s->codec), proc(), s->ust.imports, s->ust.imported);
+		}
+		if (s->up.broken && s->up.ready) {
+			up_reap(s);
+			up_fini(s); // drain the tail even if this was the last frame
+			s->up.broken = 1;
 		}
 	}
 	if (err >= 0 && !imported) {

@@ -491,7 +491,7 @@ static int nvmtl_pc_seed_fd(void) {
         if (root->fd >= 0) atomic_store(&root->ready, 1);
     });
     const char *off = getenv("NVMTL_NO_SEED_CACHE");
-    return (off && !strcmp(off, "1")) || atomic_load(&gSeedDenied) ? -1 : root->fd;
+    return off && !strcmp(off, "1") ? -1 : root->fd;
 }
 
 // Optional fallback directory for system prewarmed seed.nvpc (/Library/Application Support/NVMTL).
@@ -504,7 +504,7 @@ static int nvmtl_pc_default_seed_nvpc_fd(void) {
         if (root->fd >= 0) atomic_store(&root->ready, 1);
     });
     const char *off = getenv("NVMTL_NO_SEED_CACHE");
-    return (off && !strcmp(off, "1")) || atomic_load(&gSeedDenied) ? -1 : root->fd;
+    return off && !strcmp(off, "1") ? -1 : root->fd;
 }
 
 // Owned by initialization, then exclusively by the serial writer. Explicit

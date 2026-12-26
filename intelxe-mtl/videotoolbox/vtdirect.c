@@ -72,7 +72,7 @@ struct Vtd {
 	VkBuffer slab_buf; VkDeviceMemory slab_mem; uint8_t *slab_map; VkDeviceSize slab_slice; int slab_tried;
 	VkPhysicalDeviceMemoryProperties mem_props; int mem_props_ok;
 	VkSemaphore vsem; uint64_t submitted;          // timeline: one value per submission
-	_Atomic uint64_t done_val;                     // highest vsem value known completed (avoids redundant wait ioctls)
+	uint64_t done_val;                            // highest vsem value known completed (avoids redundant wait ioctls)
 	uint64_t last_out_seq;                         // exact vsem value of the picture returned by the last vtd_decode()
 	View *views; int nviews, cviews;
 	uintptr_t pool_gen;                            // pools made (VP9 makes a larger one when the frame size grows)
@@ -94,6 +94,7 @@ struct Vtd {
 		PFN_vkResetCommandBuffer ResetCmd; PFN_vkCmdPipelineBarrier2 Barrier; PFN_vkCmdBeginVideoCodingKHR BeginCoding;
 		PFN_vkCmdControlVideoCodingKHR ControlCoding; PFN_vkCmdDecodeVideoKHR Decode; PFN_vkCmdEndVideoCodingKHR EndCoding;
 		PFN_vkCreateSemaphore CreateSem; PFN_vkDestroySemaphore DestroySem; PFN_vkWaitSemaphores Wait;
+		PFN_vkGetSemaphoreCounterValue Counter; PFN_vkQueueWaitIdle Idle;
 		PFN_vkQueueSubmit2 Submit; PFN_vkGetDeviceQueue GetQueue; PFN_vkCreateImageView CreateView;
 		PFN_vkDestroyImageView DestroyView;
 	} vk;
@@ -105,17 +106,21 @@ const char *vtd_why(const Vtd *v) { return v->why; }
 const VtdStats *vtd_stats(const Vtd *v) { return &v->st; }
 
 uint64_t vtd_last_output_seq(const Vtd *v) { return v ? v->last_out_seq : 0; }
-void vtd_note_completed(Vtd *v, uint64_t value) {
-	if (!v || !value) return;
-	uint64_t cur = atomic_load_explicit(&v->done_val, memory_order_relaxed);
-	while (value > cur && !atomic_compare_exchange_weak_explicit(&v->done_val, &cur, value, memory_order_release, memory_order_relaxed)) {}
-}
 
-static void wait_value(Vtd *v, uint64_t value) {
-	if (!value) return;
-	if (atomic_load_explicit(&v->done_val, memory_order_acquire) >= value) return;
+// Only the decode timeline proves ring reuse is safe. A picture signal in the
+// same submit may become visible before the vsem signal.
+static VkResult wait_value(Vtd *v, uint64_t value) {
+	if (value <= v->done_val) return VK_SUCCESS;
+	uint64_t counter;
+	if (v->vk.Counter(v->dev.d, v->vsem, &counter) == VK_SUCCESS) {
+		v->done_val = counter;
+		if (counter >= value) return VK_SUCCESS;
+	}
 	VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &v->vsem, &value };
-	if (v->vk.Wait(v->dev.d, &wi, UINT64_MAX) == VK_SUCCESS) vtd_note_completed(v, value);
+	VkResult r = v->vk.Wait(v->dev.d, &wi, UINT64_MAX);
+	if (r == VK_SUCCESS) v->done_val = value;
+	else why(v, "decode timeline wait failed");
+	return r;
 }
 
 static int submit(Vtd *v, const VkSubmitInfo2 *si) {
@@ -245,7 +250,22 @@ static void drop_slot_frames(Vtd *v) {
 
 void vtd_close(Vtd *v) {
 	if (!v) return;
-	if (v->vsem) wait_value(v, v->submitted);
+	if (v->vsem && v->submitted) {
+		VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &v->vsem, &v->submitted };
+		VkResult r = v->vk.Wait(v->dev.d, &wi, UINT64_MAX);
+		if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST) {
+#if FF_API_VULKAN_SYNC_QUEUES
+			AVHWDeviceContext *dc = (AVHWDeviceContext *)v->dev.avdev->data;
+			AVVulkanDeviceContext *hw = dc->hwctx;
+			if (hw->lock_queue) hw->lock_queue(dc, (uint32_t)v->dev.dec_family, v->qidx);
+#endif
+			r = v->vk.Idle(v->q);
+#if FF_API_VULKAN_SYNC_QUEUES
+			if (hw->unlock_queue) hw->unlock_queue(dc, (uint32_t)v->dev.dec_family, v->qidx);
+#endif
+			if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST) return; // never free in-flight resources
+		}
+	}
 	drop_slot_frames(v);
 	for (int i = 0; i < v->nviews; i++) v->vk.DestroyView(v->dev.d, v->views[i].view, NULL);
 	free(v->views);
@@ -294,6 +314,7 @@ static Vtd *vtd_alloc(const VtdDevice *dev, int codec) {
 	GD(ResetCmd, "vkResetCommandBuffer"); GD(Barrier, "vkCmdPipelineBarrier2"); GD(BeginCoding, "vkCmdBeginVideoCodingKHR");
 	GD(ControlCoding, "vkCmdControlVideoCodingKHR"); GD(Decode, "vkCmdDecodeVideoKHR"); GD(EndCoding, "vkCmdEndVideoCodingKHR");
 	GD(CreateSem, "vkCreateSemaphore"); GD(DestroySem, "vkDestroySemaphore"); GD(Wait, "vkWaitSemaphores");
+	GD(Counter, "vkGetSemaphoreCounterValue"); GD(Idle, "vkQueueWaitIdle");
 	GD(Submit, "vkQueueSubmit2"); GD(GetQueue, "vkGetDeviceQueue"); GD(CreateView, "vkCreateImageView");
 	GD(DestroyView, "vkDestroyImageView");
 	return v;
@@ -566,7 +587,7 @@ int vtd_decode(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) {
 		return r;
 	}
 	Ring *rg = &v->ring[v->next % VRING];
-	wait_value(v, rg->value);   // its last decode has completed: the command and bitstream buffers are free
+	if (wait_value(v, rg->value) != VK_SUCCESS) return VTD_ERROR;   // its last decode has completed: the command and bitstream buffers are free
 	const VkDeviceSize align = v->caps.minBitstreamBufferSizeAlignment ? v->caps.minBitstreamBufferSizeAlignment : 1;
 	const VkDeviceSize range = (need + align - 1) / align * align;   // libavcodec aligns the range the same way
 	if (ring_reserve(v, rg, range)) { snprintf(v->why, sizeof v->why, "no bitstream buffer of %zu bytes", (size_t)range); v->st.errors++; return VTD_ERROR; }
@@ -794,11 +815,11 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
 	}
 	const uint64_t t1 = now_ns();
 	Ring *rg = &v->ring[v->next % VRING];
-	wait_value(v, rg->value);
+	if (wait_value(v, rg->value) != VK_SUCCESS) return VTD_ERROR;
 	const VkDeviceSize align = v->caps.minBitstreamBufferSizeAlignment ? v->caps.minBitstreamBufferSizeAlignment : 1;
 	const VkDeviceSize range = (F->size + align - 1) / align * align;
 	AVFrame *f = av_frame_alloc(), *d = NULL;
-	const int grain = F->apply_grain && v->av1prof.filmGrainSupport;
+	const int grain = F->apply_grain;
 	if (ring_reserve(v, rg, range ? range : align) || !f || av_hwframe_get_buffer(v->frames, f, 0) < 0 ||
 	    (grain && (dpb_pool(v) || !(d = av_frame_alloc()) || av_hwframe_get_buffer(v->dpb_frames, d, 0) < 0))) {
 		av_frame_free(&f); av_frame_free(&d);
@@ -851,10 +872,8 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
 	for (int i = 0; i < F->nrefs; i++) bslots[i] = slots[i];
 	bslots[F->nrefs] = slots[F->nrefs]; bslots[F->nrefs].slotIndex = -1;   // the current picture, bound inactive
 	Av1dSeq seq = F->seq; av1d_seq_fix(&seq);
-	StdVideoDecodeAV1PictureInfo std_pi = F->std;
-	if (!grain) { std_pi.flags.apply_grain = 0; std_pi.pFilmGrain = NULL; }
 	VkVideoDecodeAV1InlineSessionParametersInfoKHR inl = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO_KHR, NULL, &seq.std };
-	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &std_pi, { 0 }, 0, F->ntiles, offs, F->tile_size };
+	VkVideoDecodeAV1PictureInfoKHR pi = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, &inl, &F->std, { 0 }, 0, F->ntiles, offs, F->tile_size };
 	for (int i = 0; i < 7; i++) pi.referenceNameSlotIndices[i] = F->name_dpb[i];
 	VkVideoDecodeInfoKHR di = { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &pi, 0, rg->buf, rg->off, range, dst, &slots[F->nrefs], (uint32_t)F->nrefs, slots };
 	VkVideoBeginCodingInfoKHR begin = { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, NULL, 0, v->session, VK_NULL_HANDLE, (uint32_t)F->nrefs + 1, bslots };
@@ -946,6 +965,10 @@ static int vtd_decode_av1(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) 
 	int tu_w = (int)v->av1_w, tu_h = (int)v->av1_h;
 	for (int k = 0; k < S->nframes; k++) {
 		const Av1dFrame *F = &S->f[k];
+		if (F->apply_grain && !v->av1prof.filmGrainSupport) {
+			why(v, "AV1 film grain requires software synthesis");
+			return VTD_FALLBACK;
+		}
 		if (F->show_existing) continue;
 		if ((uint32_t)F->width > v->cw || (uint32_t)F->height > v->ch) {
 			snprintf(v->why, sizeof v->why, "frame size %dx%d larger than session %ux%u", F->width, F->height, v->cw, v->ch);
@@ -1026,7 +1049,7 @@ static int decode_vp9_frame(Vtd *v, const uint8_t *data, const Vp9dFrame *F, AVF
 	}
 	const uint64_t t1 = now_ns();
 	Ring *rg = &v->ring[v->next % VRING];
-	wait_value(v, rg->value);
+	if (wait_value(v, rg->value) != VK_SUCCESS) return VTD_ERROR;
 	const VkDeviceSize align = v->caps.minBitstreamBufferSizeAlignment ? v->caps.minBitstreamBufferSizeAlignment : 1;
 	const VkDeviceSize range = (F->size + align - 1) / align * align;
 	AVFrame *f = av_frame_alloc();
