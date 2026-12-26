@@ -165,6 +165,10 @@ def _stage_ci_artifacts(
             if interpose.is_file():
                 shutil.copy2(interpose, gpu_dir / "nvmtl_interpose.dylib")
                 userspace_staged.append("GPUBundles/nvmtl_interpose.dylib")
+            nvmtl_dir = user_src / "nvmtl"
+            if nvmtl_dir.is_dir():
+                _copy_tree_preserve(nvmtl_dir, gpu_dir / "nvmtl")
+                userspace_staged.append("GPUBundles/nvmtl")
             for extra_dir in ("vulkan", "bin"):
                 cand = user_src / extra_dir
                 if cand.is_dir():

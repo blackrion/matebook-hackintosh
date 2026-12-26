@@ -82,6 +82,17 @@ class BundleTests(unittest.TestCase):
         write(self.mac / "air-runtime/libLLVM.dylib")
         self.assertEqual(self.stage([])["air_runtime_status"], "bundled")
 
+    def test_stages_nvmtl_vt_dylibs(self):
+        for name in ("libavcodec.63.dylib", "libavutil.61.dylib", "libintelxeav1dec.dylib", "libintelxevenc.dylib"):
+            write(self.raw / "userspace-ci-bundle/nvmtl" / name, f"vt-{name}".encode())
+        summary = self.stage([])
+        self.assertIn("GPUBundles/nvmtl", summary["userspace"])
+        for name in ("libavcodec.63.dylib", "libavutil.61.dylib", "libintelxeav1dec.dylib", "libintelxevenc.dylib"):
+            staged = self.out / "GPUBundles/nvmtl" / name
+            self.assertTrue(staged.is_file())
+            self.assertEqual(staged.read_bytes(), f"vt-{name}".encode())
+        self.assertEqual(ci_bundle._verify_sha256_manifest(self.out), 9)
+
     def test_failed_signing_preserves_previous_output(self):
         source = self.base / "air-runtime"
         write(source / "libLLVM.dylib")
