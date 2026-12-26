@@ -3,6 +3,10 @@ name: Mesa ANV
 "on":
   workflow_dispatch:
     inputs:
+      with_release_fixes:
+        description: Include post-prod9 fixes (0102/0105/0106/0108/0109, incl. DPB bounds fix)
+        type: boolean
+        default: true
       with_ufence:
         description: Compile Xe user-fence support (runtime opt-in via ANV_UFENCE=1)
         type: boolean
@@ -36,6 +40,7 @@ jobs:
       # Matches the tested linker and SDK. No global xcode-select changes.
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       MESA_REF: ${{ inputs.mesa_ref || 'f01e9b07a91f7e7ab730edfbb383b083f146067b' }}
+      WITH_RELEASE_FIXES: ${{ github.event_name == 'push' || inputs.with_release_fixes }}
       WITH_UFENCE: ${{ github.event_name == 'push' || inputs.with_ufence }}
       WITH_MTL_BRC: ${{ github.event_name == 'push' || inputs.with_mtl_brc }}
       PYTHONDONTWRITEBYTECODE: "1"
@@ -89,6 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           flags=(--mesa-ref "$MESA_REF")
+          if [[ "${WITH_RELEASE_FIXES:-false}" == true ]]; then flags+=(--with-release-fixes); fi
           if [[ "$WITH_UFENCE" == true ]]; then flags+=(--with-ufence); fi
           if [[ "$WITH_MTL_BRC" == true ]]; then flags+=(--with-mtl-brc); fi
           intelxe-mtl/mesa/build-anv.sh "${flags[@]}" "$RUNNER_TEMP/mesa-anv"

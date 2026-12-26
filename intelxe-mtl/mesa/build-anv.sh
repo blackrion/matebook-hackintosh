@@ -11,14 +11,17 @@ unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_INSE
 here=$(cd "$(dirname "$0")" && pwd -P)
 pin=f01e9b07a91f7e7ab730edfbb383b083f146067b
 ref=$pin
-variant= ufence= brc= source_tree= clc= out=
+variant= relfix= ufence= brc= source_tree= clc= out=
 clc_only=0 fetch_tools=0 jobs=${JOBS:-8}
 die() { echo "build-anv: $*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
 Usage: build-anv.sh [OPTIONS] OUT
   --build-clc-only [--fetch-tools]   Build portable host tools in OUT/clc.
-  --variant baseline|mtl-experimental  intelxe.diff only (default) or both experiments.
+  --variant baseline|mtl-experimental|mtl-daily
+                                     intelxe.diff only (default), 0104+0111, or full daily stack.
+  --with-release-fixes | --without-release-fixes
+                                     Toggle post-prod9 fixes (0102, 0105, 0106, 0108, 0109).
   --with-ufence | --without-ufence     Toggle 0103 + 0104 together.
   --with-mtl-brc | --without-mtl-brc   Toggle 0111 independently.
   --mesa-ref SHA   Only the commit pinned by apply.sh is supported.
@@ -37,6 +40,8 @@ while [[ $# -gt 0 ]]; do
         -h|--help) usage; exit 0 ;;
         --build-clc-only) clc_only=1 ;;
         --fetch-tools) fetch_tools=1 ;;
+        --with-release-fixes) relfix=1 ;;
+        --without-release-fixes) relfix=0 ;;
         --with-ufence) ufence=1 ;;
         --without-ufence) ufence=0 ;;
         --with-mtl-brc) brc=1 ;;
@@ -59,16 +64,20 @@ done
 [[ $ref == "$pin" ]] || die "apply.sh requires Mesa $pin"
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "--jobs must be positive"
 case "$variant" in
-    baseline) [[ $ufence != 1 && $brc != 1 ]] || die "baseline only applies intelxe.diff" ;;
+    baseline) [[ $relfix != 1 && $ufence != 1 && $brc != 1 ]] || die "baseline only applies intelxe.diff" ;;
     mtl-experimental) ufence=${ufence:-1}; brc=${brc:-1} ;;
+    mtl-daily) relfix=${relfix:-1}; ufence=${ufence:-1}; brc=${brc:-1} ;;
     '') ;;
     *) die "invalid variant: $variant" ;;
 esac
+relfix=${relfix:-0}
 ufence=${ufence:-0}
 brc=${brc:-0}
 variant=baseline
-if (( ufence || brc )); then variant=mtl-experimental; fi
-(( !clc_only || (!ufence && !brc) )) || die "CLC is shared across variants"
+if (( relfix && ufence && brc )); then variant=mtl-daily
+elif (( relfix || ufence || brc )); then variant=mtl-experimental
+fi
+(( !clc_only || (!relfix && !ufence && !brc) )) || die "CLC is shared across variants"
 (( clc_only || !fetch_tools )) || die "--fetch-tools requires --build-clc-only"
 export MESA_GIT_SHA1_OVERRIDE=${MESA_GIT_SHA1_OVERRIDE:-${ref:0:10}}
 [[ $MESA_GIT_SHA1_OVERRIDE =~ ^[a-f0-9]{10,40}$ ]] || die "invalid MESA_GIT_SHA1_OVERRIDE"
@@ -122,6 +131,7 @@ git clone -q --no-checkout --no-hardlinks "$source_tree" "$src"
 git -C "$src" checkout --quiet --detach "$ref"
 
 set --
+if (( relfix )); then set -- "$@" --with-release-fixes; fi
 if (( ufence )); then set -- "$@" --with-ufence; fi
 if (( brc )); then set -- "$@" --with-mtl-brc; fi
 "$here/apply.sh" "$@" "$src"
@@ -172,11 +182,11 @@ set -- --expect-git "$MESA_GIT_SHA1_OVERRIDE"
 if (( ufence )); then set -- "$@" --expect-ufence; fi
 if (( brc )); then set -- "$@" --expect-mtl-brc; fi
 "$here/verify-anv.sh" "$@" "$lib"
-python3 - "$here" "$build" "$product" "$clc" "$ref" "$variant" "$ufence" "$brc" <<'PY'
+python3 - "$here" "$build" "$product" "$clc" "$ref" "$variant" "$relfix" "$ufence" "$brc" <<'PY'
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
 here, build, out, clc = map(Path, sys.argv[1:5])
-ref, variant, ufence, brc = sys.argv[5:]
+ref, variant, relfix, ufence, brc = sys.argv[5:]
 icd = json.loads((build / "src/intel/vulkan/intel_devenv_icd.x86_64.json").read_text())
 icd["ICD"]["library_path"] = "./libvulkan_intel.dylib"
 (out / "intelxe_icd.json").write_text(json.dumps(icd, indent=2) + "\n")
@@ -185,12 +195,15 @@ def sha(path):
 def version(*cmd):
     return subprocess.check_output(cmd, text=True).splitlines()[0]
 patches = [here / "intelxe.diff"]
-for n in (["0103", "0104"] if int(ufence) else []) + (["0111"] if int(brc) else []):
+seq = (["0102"] if int(relfix) else []) + (["0103", "0104"] if int(ufence) else []) + \
+      (["0105", "0106", "0108", "0109"] if int(relfix) else []) + (["0111"] if int(brc) else [])
+for n in seq:
     patches += sorted((here / "patches").glob(n + "-*.patch"))
 meta = {
     "mesa_ref": ref, "mesa_git_sha1_override": os.environ["MESA_GIT_SHA1_OVERRIDE"][:10],
     "repository_commit": version("git", "-C", here, "rev-parse", "HEAD"),
-    "variant": variant, "with_ufence": bool(int(ufence)), "with_mtl_brc": bool(int(brc)),
+    "variant": variant, "with_release_fixes": bool(int(relfix)),
+    "with_ufence": bool(int(ufence)), "with_mtl_brc": bool(int(brc)),
     "patch_sha256": {p.name: sha(p) for p in patches},
     "llvm": (clc / "llvm-version").read_text().strip(), "clc_manifest_sha256": sha(clc / "SHA256SUMS.txt"),
     "meson": version("meson", "--version"), "ninja": version("ninja", "--version"),

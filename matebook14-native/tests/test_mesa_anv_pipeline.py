@@ -250,7 +250,7 @@ class Actions(unittest.TestCase):
             "intelxe-mtl/mesa/**", ".github/workflows/mesa-anv.yml"]})
         inputs = config["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(inputs["mesa_ref"]["default"], PIN)
-        for key in ("with_ufence", "with_mtl_brc"):
+        for key in ("with_release_fixes", "with_ufence", "with_mtl_brc"):
             self.assertIs(inputs[key]["default"], True)
             self.assertEqual(inputs[key]["type"], "boolean")
         job, = config["jobs"].values()
@@ -300,17 +300,20 @@ class Actions(unittest.TestCase):
             bundle.mkdir(parents=True)
             (bundle / "SHA256SUMS.txt").write_text("")  # never used outside the stubbed steps
             prefix = 'function shasum() { :; }\nfunction python3() { echo "$@"; }\n'
-            for ufence in ("true", "false"):
-                for brc in ("true", "false"):
-                    env = dict(os.environ, RUNNER_TEMP=tmp, MESA_REF=PIN, WITH_UFENCE=ufence, WITH_MTL_BRC=brc)
-                    out = [subprocess.check_output(["bash", "-c", prefix + cmd], cwd=root, env=env, text=True)
-                           for cmd in commands]
-                    self.assertIn(PIN, out[0])
-                    for flag, enabled in (("ufence", ufence), ("mtl-brc", brc)):
-                        self.assertEqual("--with-" + flag in out[0], enabled == "true")
-                        self.assertEqual("--expect-" + flag in out[1], enabled == "true")
-                    self.assertIn("run_mtl_brc.py", out[2])
-                    self.assertEqual("--baseline" in out[2], brc == "false")
+            for relfix in ("true", "false"):
+                for ufence in ("true", "false"):
+                    for brc in ("true", "false"):
+                        env = dict(os.environ, RUNNER_TEMP=tmp, MESA_REF=PIN,
+                                   WITH_RELEASE_FIXES=relfix, WITH_UFENCE=ufence, WITH_MTL_BRC=brc)
+                        out = [subprocess.check_output(["bash", "-c", prefix + cmd], cwd=root, env=env, text=True)
+                               for cmd in commands]
+                        self.assertIn(PIN, out[0])
+                        self.assertEqual("--with-release-fixes" in out[0], relfix == "true")
+                        for flag, enabled in (("ufence", ufence), ("mtl-brc", brc)):
+                            self.assertEqual("--with-" + flag in out[0], enabled == "true")
+                            self.assertEqual("--expect-" + flag in out[1], enabled == "true")
+                        self.assertIn("run_mtl_brc.py", out[2])
+                        self.assertEqual("--baseline" in out[2], brc == "false")
 
 
 if __name__ == "__main__":
