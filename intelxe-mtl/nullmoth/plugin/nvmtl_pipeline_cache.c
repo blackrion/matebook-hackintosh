@@ -15,6 +15,7 @@ static struct {
     char seed[70];
     char local[112];
     dispatch_queue_t queue;
+    int training; // explicit, private offline capture only
     _Atomic int loadState; // 0 = ready/off, 1 = deferred, 2 = loading
     _Atomic uint64_t dirty, last;
     _Atomic int scheduled;
@@ -82,6 +83,7 @@ static void nvmtl_pc_run_load(void)
     nvpc_header *seed = nvmtl_pc_read_seed(&pc.key, pc.seed, &seed_src);
     int fd = nvmtl_pc_local_fd();
     nvmtl_pc_load_seed_hdr(seed, fd, seed_src);
+    pc.training = fd >= 0 && getenv("NVMTL_VKPCACHE") && nvmtl_profile_dir() >= 0;
     if (fd >= 0) {
         close(fd);
         if (pc.handle) pc.queue = dispatch_queue_create("nvmtl.vkpcache",
@@ -329,6 +331,17 @@ static void nvmtl_pc_schedule(uint64_t start, uint64_t delay)
 static void nvmtl_pc_note_created(void)
 {
     if (!nvmtl_pc_get() || !pc.queue) return;
+    // Short-lived training clients can terminate before the normal debounce
+    // expires. Publish their last successful PSO through the same serial
+    // merge/validation path. Never make ordinary clients wait for disk I/O.
+    if (pc.training) {
+        dispatch_sync(pc.queue, ^{
+            uint64_t generation = atomic_fetch_add(&pc.dirty, 1) + 1;
+            if (nvmtl_pc_save() || pc.saved != generation)
+                nvlog("vkpcache: training snapshot incomplete for %s", pc.local);
+        });
+        return;
+    }
     uint64_t now = nvmtl_pc_now();
     atomic_store(&pc.last, now);
     atomic_fetch_add(&pc.dirty, 1);

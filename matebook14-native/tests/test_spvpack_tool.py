@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 TOOL = Path(__file__).resolve().parents[2] / 'intelxe-mtl/user/tools/spvpack_tool.py'
@@ -64,6 +64,13 @@ class PackTests(unittest.TestCase):
         grid, _, maximum, static, _, _, fc = next(iter(self.entries.values()))
         self.assertEqual((grid, maximum, static), (True, 256, 128))
         self.assertEqual(json.loads(fc), [dict(name='toggle', type='bool', required=True, index=7)])
+
+    def test_translator_matches_formatless_image_and_sparse_modes(self):
+        translator = Mock()
+        for suffix, caps in (('-u2', 7), ('-u2-sr', 15), ('-u2-sr-st2', 31)):
+            pack.configure_translator(translator, suffix)
+            translator.nvmtl_translate_set_caps.assert_called_with(caps)
+            self.assertIsNone(translator.nvmtl_translate_set_caps.restype)
 
     def test_defer(self):
         for marker, stage, bit in [('@air.dyld_lib_table', 'kernel', pack.LINK),
@@ -161,6 +168,16 @@ class DesktopCorpusTests(unittest.TestCase):
         self.assertEqual(report['binary_archives'], ['Frameworks/CoreImage.framework/Resources/ci_uberwrapper_bin.metallib'])
         self.assertIn('Frameworks/Vision.framework', report['missing'])
         self.assertNotIn('Frameworks/WebKit.framework', report['missing'])
+
+    def test_desktop_app_bundles_and_present_but_empty_frameworks(self):
+        trees = ('Frameworks/AppKit.framework', 'PrivateFrameworks/ControlCenter.framework',
+                 'CoreServices/Dock.app', 'CoreServices/Finder.app', 'CoreServices/ControlCenter.app')
+        files = [self.put(tree + '/Contents/Resources/nested/default.metallib') for tree in trees]
+        (self.root / 'PrivateFrameworks/FinderKit.framework').mkdir()
+        paths, _, report = pack.corpus('desktop-full', [], self.root)
+        self.assertEqual(paths, sorted(p.resolve() for p in files))
+        self.assertIn('PrivateFrameworks/FinderKit.framework', report['no_metallibs'])
+        self.assertNotIn('PrivateFrameworks/FinderKit.framework', report['missing'])
 
     def test_preset_escape_and_empty_inputs(self):
         with self.assertRaisesRegex(ValueError, 'no input'):
@@ -271,6 +288,124 @@ class DesktopCorpusTests(unittest.TestCase):
         with patch.object(pack.sys, 'argv', args + ['--output', str(a)]), self.assertRaisesRegex(ValueError, 'overlap'):
             pack.main()
         self.assertEqual(a.read_bytes(), self.blob)
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.plugin = self.root / 'NVMTLDriver.bundle'
+        dll = self.plugin / 'Contents/MacOS/libnvmtl_translate.dylib'
+        dll.parent.mkdir(parents=True)
+        dll.write_bytes(b'translator')
+        self.tag = 'sha256-' + pack.sha(dll.read_bytes()).hex() + '-u2'
+        self.source = self.root / 'full.spvpack'
+        self.out = self.root / 'profile.spvpack'
+        self.manifest = self.root / 'manifest.json'
+        self.cache = self.root / 'spv'
+        self.cache.mkdir()
+        self.lib = pack.sha(b'lib')
+        libs = {self.lib: dict(v=1, length=123, blobs=[[0, 'work', 'kernel']], externs=[])}
+        spv = pack.SPV + bytes(16)
+        rec = (True, pack.COMPLETE | pack.GRID | pack.REFL, 0, 0, spv, b'{"entry_point":"work"}', b'')
+        self.entries = {(pack.sha(b'air'), 3): rec, (pack.sha(b'other'), 3): rec}
+        self.source.write_bytes(pack.archive(libs, self.entries, self.tag))
+        self.keep = self.root / 'compact.spvpack'
+        self.keep.write_bytes(pack.archive(libs, dict(list(self.entries.items())[:1]), self.tag))
+        self.index = self.name('packfc1')
+        self.module = self.name('fcspec5')
+        self.refl = self.name('refl1')
+        self.variant = self.name('variant1')
+        self.write_index()
+        self.write(self.module, spv)
+        self.write(self.variant, spv)
+        self.write(self.refl, b'{"entry_point":"work","bindings":[1]}')
+
+    def name(self, stage):
+        return f'{pack.sha(stage.encode()).hex()}.{stage}.{self.tag}.c3.spv'
+
+    def write(self, name, payload):
+        h = 1469598103934665603
+        for b in payload:
+            h = (h ^ b) * 1099511628211 % (1 << 64)
+        (self.cache / name).write_bytes(payload + struct.pack('<4sIQ', b'VCF1', len(payload), h))
+
+    def write_index(self, **changes):
+        row = dict(key=self.index, spec=True, module=self.module, refl=self.refl)
+        row.update(changes)
+        self.write(self.index, pack.encode(row))
+
+    def run_profile(self, *extra):
+        args = ['tool', 'profile', self.source, '--plugin', self.plugin, '--spvcache', self.cache,
+                '--retain-from', self.keep, '--output', self.out, '--manifest-out', self.manifest, *extra]
+        with patch.object(pack.sys, 'argv', list(map(str, args))), contextlib.redirect_stdout(io.StringIO()):
+            pack.main()
+        return self.out.read_bytes(), json.loads(self.manifest.read_bytes())
+
+    def test_exact_selection_dedup_and_reproducibility(self):
+        hints = self.root / 'air'
+        hints.mkdir()
+        (hints / ('lk1-' + 'a' * 24 + '.bin')).write_bytes(
+            pack.LK1.pack(b'NVLK1', 1, 2, 123, 3, 4, 5, 6, bytes(32), self.lib))
+        (hints / 'ignored.ll').write_bytes(b'private AIR')
+        result = self.run_profile('--libkeys', hints)
+        image, info = result
+        self.assertEqual(result, self.run_profile('--spvcache', self.cache, '--libkeys', hints))
+        self.assertEqual(info['spvpack_sha256'], pack.sha(image).hex())
+        self.assertEqual(info['profile_count'], 5)
+        self.assertEqual((info['specializations'], info['library_hints']), (1, 1))
+        self.assertEqual(pack.verify(image, self.tag)['entry_count'], 1)
+        self.assertNotIn(b'private AIR', image)
+        self.assertEqual(pack.ENTRY.unpack_from(image, pack.HEADER.size + pack.LIB.size)[:2],
+                         (pack.sha(b'air'), 3))
+        self.assertNotEqual(pack.cache_key(self.module, 'fcspec5', self.tag),
+                            pack.cache_key(self.variant, 'variant1', self.tag))
+
+    def test_reject_torn_stale_mismatched_or_missing_dependencies(self):
+        prior = self.run_profile()
+        for change in (dict(spec=False), dict(key=self.variant), dict(module='../' + self.module),
+                       dict(refl=self.refl.replace('-u2', '-u2-sr'))):
+            self.write_index(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.run_profile()
+        self.write_index()
+        module = self.cache / self.module
+        data = module.read_bytes()
+        for damaged in (data[:-1], b'!' + data[1:], data[:-16]):
+            module.write_bytes(damaged)
+            with self.assertRaisesRegex(ValueError, 'cache'):
+                self.run_profile()
+        module.unlink()
+        with self.assertRaisesRegex(ValueError, 'regular file'):
+            self.run_profile()
+        module.symlink_to(self.cache / self.variant)
+        with self.assertRaisesRegex(ValueError, 'link'):
+            self.run_profile()
+        self.assertEqual(self.out.read_bytes(), prior[0])
+
+    def test_reject_bad_payload_or_output_alias(self):
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            self.run_profile('--output', self.cache / self.index)
+        self.write(self.variant, b'not a shader')
+        with self.assertRaisesRegex(ValueError, 'SPIR-V'):
+            self.run_profile()
+        self.write(self.variant, pack.SPV + bytes(16))
+        self.write(self.refl, b'[]')
+        with self.assertRaisesRegex(ValueError, 'reflection'):
+            self.run_profile()
+        self.assertFalse(self.out.exists())
+
+    def test_reject_resealed_profile_table_corruption(self):
+        image, _ = self.run_profile()
+        start = pack.HEADER.size + pack.LIB.size + pack.ENTRY.size
+        for offset, new in ((start, image[start+pack.CACHE.size:start+pack.CACHE.size+32]),
+                            (start+32, b'\xff'*8), (start+44, b'\xff'*4)):
+            bad = bytearray(image)
+            bad[offset:offset+len(new)] = new
+            bad[pack.HEADER.size-32:pack.HEADER.size] = pack.sha(bad[pack.HEADER.size:])
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                pack.verify(bad, self.tag)
 
 
 if __name__ == '__main__':

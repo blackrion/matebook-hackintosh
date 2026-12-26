@@ -273,6 +273,17 @@ int main(void)
         put(fd, pc.local, 7);
         nvmtl_pc_save();
         assert(merges == 6 && initial == 7);
+        // Short-lived offline trainers must publish even the last PSO before
+        // returning. Concurrent producers use the same serial merge writer.
+        pc.training = 1;
+        uint64_t saved = pc.saved;
+        fileImage.words[8] = 19;
+        dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t i) { (void)i; nvmtl_pc_note_created(); });
+        assert(pc.saved == saved + 4 && !atomic_load(&pc.scheduled));
+        h = nvpc_read(fd, pc.local, &pc.key, 0, 0);
+        assert(h && ((uint32_t *)(h + 1))[8] == 19);
+        free(h);
+        pc.training = 0;
         char other[112];
         snprintf(other, sizeof other, "other-%064x.nvpc", 2);
         put(fd, other, 4);

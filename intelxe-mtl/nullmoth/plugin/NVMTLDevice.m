@@ -1913,6 +1913,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     return [self newLibraryWithURL:u error:err];
 }
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err {
+    nvmtl_vk_pc_prefetch();
     if (err) *err = nil;
     NSString *fp = url.isFileURL ? url.absoluteURL.path : nil; struct stat s0; nvmtl_fspath_buf fpb;
     const char *fpc = nvmtl_fspath(fp, &fpb); int st0 = fpc ? stat(fpc, &s0) : -1;

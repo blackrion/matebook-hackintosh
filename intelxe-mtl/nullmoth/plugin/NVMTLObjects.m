@@ -3201,6 +3201,7 @@ static NSArray *nvmtl_ci_refs(NSString *body) {
     }
     return out;
 }
+static NSString *nvmtl_argument_air(NVMTLFunction *fn);
 static NSDictionary *nvmtl_ci_entry(NVMTLFunction *fn)
 {
     if (!fn || ![fn->_stage isEqualToString:@"visible"]) return nil;
@@ -3208,8 +3209,9 @@ static NSDictionary *nvmtl_ci_entry(NVMTLFunction *fn)
         id have = objc_getAssociatedObject(fn, &nvmtl_ci_key);
         if (have) return have == [NSNull null] ? nil : have;
         NSDictionary *found = nil;
-        NSString *ll = nvmtl_fn_air(fn), *fname = fn->_fname;
-        if (ll.length && fname.length && [ll rangeOfString:@"\n!air.ci = "].location != NSNotFound) {
+        NSString *ll = fn->_nativeVisibleType == (MTLFunctionType)4 ? nvmtl_argument_air(fn) : nvmtl_fn_air(fn);
+        NSString *fname = fn->_fname;
+        if (ll.length && fname.length && ([ll hasPrefix:@"!air.ci = "] || [ll containsString:@"\n!air.ci = "])) {
             NSMutableDictionary *nodes = [NSMutableDictionary new]; NSString *list = nil;
             for (NSString *line in [ll componentsSeparatedByString:@"\n"]) {
                 if (![line hasPrefix:@"!"]) continue;
@@ -4127,18 +4129,21 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv error:(NSError **)error {
     if (error) *error = nil;
     NSData *spv = [_fns objectForKey:name];
-    if (nvmtl_air_dump_on()) nvmtl_air_dump(name, _airs[name]);
-    if (!spv && _airs[name]) {
+    // Core Image asks for visible functions with constant values before
+    // stitching them. Ask the ordinary lookup once. Testing _airs[name]
+    // here would disassemble the module just to check that the slot exists.
+    if (!spv) {
+        id<MTLFunction> vf = [self newFunctionWithName:name];
+        if (!vf) {
+            if (error) *error = [NSError errorWithDomain:@"NVMTL" code:1 userInfo:@{NSLocalizedDescriptionKey: @"no such function"}];
+            return nil;
+        }
         if (cv) nvlog("library: visible function \"%s\" asked with constant values — carried on the function",
                       name.UTF8String);
-        id<MTLFunction> vf = [self newFunctionWithName:name];
         if (cv && [(id)vf isKindOfClass:[NVMTLFunction class]]) ((NVMTLFunction *)vf)->_fcv = cv;
         return vf;
     }
-    if (!spv) { nvlog("library: no function \"%s\" (this library holds %lu, externs %lu)", name.UTF8String,
-                      (unsigned long)(_fns.count + _airs.count), (unsigned long)_externs.count);
-        if (error) *error = [NSError errorWithDomain:@"NVMTL" code:1 userInfo:@{NSLocalizedDescriptionKey: @"no such function"}];
-        return nil; }
+    if (nvmtl_air_dump_on()) nvmtl_air_dump(name, _airs[name]);
     NSArray *vals = nil;
     SEL sel = NSSelectorFromString(@"newIndexedConstantArray");
     if (cv && [cv respondsToSelector:sel]) vals = ((id (*)(id, SEL))objc_msgSend)(cv, sel);

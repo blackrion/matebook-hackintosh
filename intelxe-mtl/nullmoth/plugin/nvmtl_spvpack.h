@@ -11,6 +11,10 @@
 #include <unistd.h>
 
 #define SPVPACK_LIMIT (256u << 20)
+// Optional table between the entry table and payload. The header bit makes
+// old readers reject this extension instead of treating it as padding.
+enum { SPVPACK_PROFILE = 1 };
+enum { SPVPACK_CODE = 1, SPVPACK_REFLECTION = 2, SPVPACK_FC_INDEX = 3, SPVPACK_LIBKEY = 4 };
 enum {
     SPVPACK_F_COMPLETE = 1, SPVPACK_F_DEFER_LINK = 2, SPVPACK_F_DEFER_TILE = 4,
     SPVPACK_F_DEFER_MESH = 8, SPVPACK_F_DEFER_BYVAL = 16,
@@ -41,9 +45,15 @@ typedef struct {
     uint64_t fc_off;
     uint32_t fc_len, pad2;
 } spvpack_entry_rec_v1;
+typedef struct {
+    uint8_t name_sha256[32]; // full cache basename (including stage/modes for c3 files)
+    uint64_t off;
+    uint32_t len, kind;
+} spvpack_cache_rec_v1;
 _Static_assert(sizeof(spvpack_header_v1) == 280, "pack header");
 _Static_assert(sizeof(spvpack_lib_rec_v1) == 56, "pack library");
 _Static_assert(sizeof(spvpack_entry_rec_v1) == 96, "pack entry");
+_Static_assert(sizeof(spvpack_cache_rec_v1) == 48, "pack cache record");
 
 static inline const void *spvpack_at(const spvpack_header_v1 *h, uint64_t off) {
     return (const unsigned char *)h + off;
@@ -55,11 +65,18 @@ static inline int spvpack_cmp(const spvpack_entry_rec_v1 *e, const uint8_t *sha,
     int c = memcmp(e->air_sha256, sha, 32);
     return c ? c : e->stage_id - stage;
 }
-static inline int spvpack_validate_image(const void *base, size_t len, const char *expected_tag) {
+static inline uint64_t spvpack_cache_start(const spvpack_header_v1 *h) {
+    return h->entry_table_off + (uint64_t)h->entry_count * sizeof(spvpack_entry_rec_v1);
+}
+static inline int spvpack_code(const spvpack_header_v1 *h, uint64_t off, uint32_t n) {
+    return n >= 20 && !((off | n) & 3) && spvpack_slice(h, off, n) &&
+           !memcmp(spvpack_at(h, off), "\x03\x02\x23\x07", 4);
+}
+static inline int spvpack_validate_body(const void *base, size_t len) {
     const spvpack_header_v1 *h = base;
-    if (!h || !expected_tag || !*expected_tag || ((uintptr_t)base & 7) || len < sizeof *h || len > SPVPACK_LIMIT ||
-        memcmp(h->magic, "SPVPACK1", 8) || h->version != 1 || h->flags || h->file_bytes != len ||
-        !memchr(h->translator_tag, 0, sizeof h->translator_tag) || strcmp(h->translator_tag, expected_tag) ||
+    if (!h || ((uintptr_t)base & 7) || len < sizeof *h || len > SPVPACK_LIMIT ||
+        memcmp(h->magic, "SPVPACK1", 8) || h->version != 1 || (h->flags & ~SPVPACK_PROFILE) || h->file_bytes != len ||
+        !h->lib_count || !h->entry_count || !h->translator_tag[0] || !memchr(h->translator_tag, 0, sizeof h->translator_tag) ||
         h->lib_table_off < sizeof *h || (h->lib_table_off | h->entry_table_off) & 7 ||
         h->payload_off > len || h->entry_table_off > h->payload_off || h->lib_table_off > h->entry_table_off ||
         h->lib_count > (h->entry_table_off - h->lib_table_off) / sizeof(spvpack_lib_rec_v1) ||
@@ -79,10 +96,48 @@ static inline int spvpack_validate_image(const void *base, size_t len, const cha
             ((f & SPVPACK_F_COMPLETE) && (e->stage_id > 3 || (f & 30) || !e->spv_len || !e->refl_len || !(f & SPVPACK_F_GRID_ONLY_KNOWN))) ||
             (i && spvpack_cmp(e - 1, e->air_sha256, e->stage_id) >= 0) ||
             !spvpack_slice(h, e->spv_off, e->spv_len) || !spvpack_slice(h, e->refl_off, e->refl_len) ||
-            !spvpack_slice(h, e->fc_off, e->fc_len) || (e->spv_len && (e->spv_len < 20 ||
-            ((e->spv_off | e->spv_len) & 3) || memcmp(spvpack_at(h, e->spv_off), "\x03\x02\x23\x07", 4)))) return 0;
+            !spvpack_slice(h, e->fc_off, e->fc_len) || (e->spv_len && !spvpack_code(h, e->spv_off, e->spv_len))) return 0;
+    }
+    if (h->flags & SPVPACK_PROFILE) {
+        uint64_t start = spvpack_cache_start(h), bytes = h->payload_off - start;
+        const spvpack_cache_rec_v1 *r = spvpack_at(h, start);
+        if (!bytes || bytes % sizeof *r) return 0;
+        uint64_t end = h->payload_off;
+        for (uint64_t i = 0; i < bytes / sizeof *r; ++i, ++r) {
+            if ((i && memcmp(r[-1].name_sha256, r->name_sha256, 32) >= 0) ||
+                !r->len || r->len > (32u << 20) || r->off < end || (r->off & 3) || !spvpack_slice(h, r->off, r->len) ||
+                r->kind < SPVPACK_CODE || r->kind > SPVPACK_LIBKEY ||
+                (r->kind == SPVPACK_CODE && !spvpack_code(h, r->off, r->len)) ||
+                (r->kind == SPVPACK_FC_INDEX && r->len > 1024) ||
+                (r->kind == SPVPACK_LIBKEY && (r->len != 128 || memcmp(spvpack_at(h, r->off), "NVLK1\0\0\0", 8)))) return 0;
+            end = r->off + r->len;
+        }
     }
     return 1;
+}
+static inline int spvpack_matches(const spvpack_header_v1 *h, const char *tag) {
+    return tag && *tag && !strcmp(h->translator_tag, tag);
+}
+static inline int spvpack_validate_image(const void *base, size_t len, const char *expected_tag) {
+    return spvpack_validate_body(base, len) && spvpack_matches(base, expected_tag);
+}
+// Only for a validated map. The file is immutable for the process lifetime.
+static inline const spvpack_cache_rec_v1 *spvpack_cached(const spvpack_header_v1 *h, const char *name, uint32_t kind) {
+    if (!h || !(h->flags & SPVPACK_PROFILE) || !name || !*name) return NULL;
+    size_t len = strlen(name);
+    if (len > 255) return NULL;
+    uint8_t key[32];
+    CC_SHA256(name, (CC_LONG)len, key);
+    uint64_t start = spvpack_cache_start(h);
+    const spvpack_cache_rec_v1 *a = spvpack_at(h, start);
+    size_t lo = 0, hi = (h->payload_off - start) / sizeof *a;
+    while (lo < hi) {
+        size_t m = lo + (hi - lo) / 2;
+        int c = memcmp(a[m].name_sha256, key, 32);
+        if (!c) return a[m].kind == kind ? a + m : NULL;
+        if (c < 0) lo = m + 1; else hi = m;
+    }
+    return NULL;
 }
 static inline const spvpack_lib_rec_v1 *spvpack_library(const spvpack_header_v1 *h, const uint8_t *sha) {
     const spvpack_lib_rec_v1 *a = spvpack_at(h, h->lib_table_off);
@@ -108,7 +163,8 @@ static inline const spvpack_entry_rec_v1 *spvpack_entry(const spvpack_header_v1 
 }
 // Pin each directory before opening the next component. Never follow a symlink,
 // except canonicalizing macOS root aliases /tmp -> /private/tmp and /var -> /private/var.
-static inline const spvpack_header_v1 *spvpack_map(const char *path, int user, const char *tag) {
+static inline const spvpack_header_v1 *spvpack_map_for_tag(const char *path, int user, const char *tag,
+                                                          const char *(*resolve_tag)(void)) {
     if (!path || *path != '/') return NULL;
     char canon[1024];
     if (!strncmp(path, "/tmp/", 5) || !strncmp(path, "/var/", 5)) {
@@ -150,8 +206,13 @@ static inline const spvpack_header_v1 *spvpack_map(const char *path, int user, c
         p = mmap(NULL, (size_t)s.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (p == MAP_FAILED) return NULL;
-    if (spvpack_validate_image(p, (size_t)s.st_size, tag)) return p;
+    // Pipeline-cache prefetch can hash the translator in parallel with the
+    // archive. Do not publish any mapped bytes until both checks succeed.
+    if (spvpack_validate_body(p, (size_t)s.st_size) && spvpack_matches(p, resolve_tag ? resolve_tag() : tag)) return p;
     munmap(p, (size_t)s.st_size);
     return NULL;
+}
+static inline const spvpack_header_v1 *spvpack_map(const char *path, int user, const char *tag) {
+    return spvpack_map_for_tag(path, user, tag, NULL);
 }
 #endif

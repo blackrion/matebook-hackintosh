@@ -83,6 +83,50 @@ static void check_imageblock_classification(void) {
     assert(!nvmtl_bc_explicit_imageblock(&m));
 }
 
+static void check_visible_constants(void) {
+    // A Core Image stitching input has a slot and native classification but
+    // no ordinary SPIR-V entry. A name lookup must not disassemble it.
+    unsigned before = mapped_llvm();
+    unsigned long forced = atomic_load(&gLazyForced), failed = atomic_load(&gLazyFail);
+    NSData *blob = [NSMutableData dataWithLength:32];
+    objc_setAssociatedObject(blob, &gBCModeKey, @(NVBC_DEFER), OBJC_ASSOCIATION_RETAIN);
+    NVMTLLibrary *lib = [NVMTLLibrary new];
+    lib->_stages = @{@"builder":@"visible"};
+    lib->_fns = @{};
+    lib->_airs = [[NVMTLLazyAirs alloc] initWithSlots:@{@"builder":@0} blobs:@[blob] decoded:nil];
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    NSError *error = nil;
+    NVMTLFunction *fn = (id)[lib newFunctionWithName:@"builder" constantValues:cv error:&error];
+    assert(fn && !error && fn.functionType == MTLFunctionTypeVisible && fn->_fcv == cv);
+    assert(fn->_nativeBitcode == blob && !fn->_air && !fn->_spirv);
+    assert(![lib newFunctionWithName:@"absent" constantValues:cv error:&error] && error.code == 1);
+    assert(mapped_llvm() == before && atomic_load(&gLazyForced) == forced && atomic_load(&gLazyFail) == failed);
+}
+
+static void check_ci_roots(void) {
+    nvbc_entry entries[] = {{"visible", "ci", 0, 0}, {"visible", "ci", 1, 1}};
+    nvbc_function functions[] = {
+        {.name = {(const uint8_t *)"blur", 4}}, {.name = {(const uint8_t *)"shadow", 6}}
+    };
+    nvbc_value values[] = {{.kind = NVBC_FUNCTION}, {.kind = NVBC_FUNCTION, .index = 1}};
+    uint32_t edges[] = {3, 5, 6, 4, 5, 6};
+    nvbc_md nodes[] = {
+        {.kind = NVBC_NODE, .refs = {0, 3}}, {.kind = NVBC_NODE, .refs = {3, 3}},
+        {.kind = NVBC_VALUE, .value = 0}, {.kind = NVBC_VALUE, .value = 1},
+        {.kind = NVBC_NODE}, {.kind = NVBC_NODE}
+    };
+    nvmtl_air_bc m = {.entries = entries, .entry_count = 2, .functions = functions, .function_count = 2,
+                      .nodes = nodes, .node_count = 6, .edges = edges, .edge_count = 6, .values = values};
+    NSString *text = nvmtl_bc_argument_graph(&m, @"shadow", @"visible");
+    assert([text hasPrefix:@"!air.ci = !{!1}"] && [text containsString:@"ptr @shadow, "]);
+    assert(![text containsString:@"@blur"] && nvmtl_seed_metadata_closed(text));
+    assert(!nvmtl_bc_argument_graph(&m, @"absent", @"visible"));
+    entries[1].metadata = "intersection";
+    assert(!nvmtl_bc_argument_graph(&m, @"shadow", @"visible"));
+    entries[1] = entries[0];
+    assert(!nvmtl_bc_argument_graph(&m, @"blur", @"visible"));
+}
+
 static void check_resolution(void) {
     NVMTLLibrary *lib = [NVMTLLibrary new];
     NSData *blob = [@"bytes" dataUsingEncoding:NSUTF8StringEncoding];
@@ -106,6 +150,8 @@ int main(void) {
         setenv("NVMTL_NO_NATIVE_BC", "0", 1);
         check_index();
         check_mixed_slots();
+        check_visible_constants();
+        check_ci_roots();
         check_imageblock_classification();
         check_resolution();
     }

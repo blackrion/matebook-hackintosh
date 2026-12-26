@@ -16,6 +16,57 @@ static void seal(fixture *x) {
 static int valid(fixture *x) {
     return spvpack_validate_image(x, sizeof *x, "test");
 }
+static const char *wrong_tag(void) { return "other"; }
+static const char *test_tag(void) { return "test"; }
+static void check_profile(const fixture *x) {
+    struct {
+        spvpack_header_v1 h;
+        spvpack_lib_rec_v1 l[2];
+        spvpack_entry_rec_v1 e[2];
+        spvpack_cache_rec_v1 records[2];
+        unsigned char payload[32];
+        unsigned char code[20];
+    } y = {0};
+    memcpy(&y, x, sizeof *x - sizeof x->payload);
+    memcpy(y.payload, x->payload, sizeof y.payload);
+    y.h.file_bytes = sizeof y;
+    y.h.flags = SPVPACK_PROFILE;
+    y.h.payload_off += sizeof y.records;
+    for (int i = 0; i < 2; ++i) {
+        y.l[i].index_off += sizeof y.records;
+        y.e[i].spv_off += sizeof y.records;
+        y.e[i].refl_off += sizeof y.records;
+        y.e[i].fc_off += sizeof y.records;
+    }
+    const char *name = "digest.variant1.tag.c3.spv";
+    CC_SHA256(name, (CC_LONG)strlen(name), y.records[1].name_sha256);
+    memcpy(y.code, x->payload, sizeof y.code);
+    y.records[1].off = y.h.payload_off + sizeof y.payload;
+    y.records[1].len = 20;
+    y.records[1].kind = SPVPACK_CODE;
+    y.records[0].off = y.h.payload_off + 20;
+    y.records[0].len = 2;
+    y.records[0].kind = SPVPACK_REFLECTION;
+    CC_SHA256(y.l, sizeof y - sizeof y.h, y.h.content_sha256);
+    assert(spvpack_validate_image(&y, sizeof y, "test"));
+    assert(spvpack_cached(&y.h, name, SPVPACK_CODE) == y.records + 1);
+    assert(!spvpack_cached(&x->h, name, SPVPACK_CODE));
+    assert(!spvpack_cached(&y.h, name, SPVPACK_REFLECTION));
+    assert(!spvpack_cached(&y.h, "digest.variant1.other.c3.spv", SPVPACK_CODE));
+#define BAD_PROFILE(expr) do { __typeof__(y) bad = y; expr; \
+    CC_SHA256(bad.l, sizeof bad - sizeof bad.h, bad.h.content_sha256); \
+    assert(!spvpack_validate_image(&bad, sizeof bad, "test")); } while (0)
+    BAD_PROFILE(bad.h.flags |= 2);
+    BAD_PROFILE(bad.h.payload_off--);
+    BAD_PROFILE(bad.records[0] = bad.records[1]);
+    BAD_PROFILE(bad.records[0].off = UINT64_MAX);
+    BAD_PROFILE(bad.records[0].kind = SPVPACK_LIBKEY);
+    BAD_PROFILE(bad.records[0].kind = 0);
+    BAD_PROFILE(bad.records[1].len = 16);
+    BAD_PROFILE(bad.records[1].off += 4);
+    BAD_PROFILE(bad.records[1].off = bad.h.payload_off);
+#undef BAD_PROFILE
+}
 #define REJECT(expr) do { fixture bad = x; expr; seal(&bad); assert(!valid(&bad)); } while (0)
 int main(int argc, char **argv) {
     fixture x = {.h = {.magic={'S','P','V','P','A','C','K','1'}, .version=1, .file_bytes=sizeof x, .translator_tag="test",
@@ -36,6 +87,7 @@ int main(int argc, char **argv) {
     }
     seal(&x);
     assert(valid(&x));
+    check_profile(&x);
     assert(spvpack_entry(&x.h, x.e[0].air_sha256, 1) == x.e);
     assert(!spvpack_entry(&x.h, x.e[0].air_sha256, 3));
     assert(spvpack_library(&x.h, x.l[1].metallib_sha256) == x.l + 1);
@@ -68,6 +120,11 @@ int main(int argc, char **argv) {
     assert(fd >= 0 && write(fd, &x, sizeof x) == sizeof x);
     const spvpack_header_v1 *map = spvpack_map(path, 1, "test");
     assert(map && !memcmp(map, &x, sizeof x));
+    const spvpack_header_v1 *late = spvpack_map_for_tag(path, 1, NULL, test_tag);
+    assert(late && !memcmp(late, &x, sizeof x));
+    munmap((void *)late, sizeof x);
+    assert(!spvpack_map_for_tag(path, 1, NULL, wrong_tag));
+    assert(!spvpack_map_for_tag(path, 1, NULL, NULL));
     char tmp_alias[128];
     snprintf(tmp_alias, sizeof tmp_alias, "/tmp/%s", strrchr(path, '/') + 1);
     const spvpack_header_v1 *alias_map = spvpack_map(tmp_alias, 1, "test");

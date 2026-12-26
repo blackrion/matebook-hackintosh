@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Build SPVPACK1 from trusted AIR inputs, or inspect an archive without loading a plugin."""
+"""Build SPVPACK1 from trusted AIR inputs, or inspect an archive without loading a plugin.
+
+For a desktop profile, build --preset desktop-full, then select hot entries
+with profile_spvpack.py. Run trusted workloads with that seed, an empty
+NVMTL_SPVCACHE, NVMTL_PROCESS_ENV=1 and NVMTL_PROFILE_DIR pointing to an
+existing 0700 directory for dynamically compiled metallibs. Use 'profile'
+with the full source, --retain-from the compact and baseline packs,
+--spvcache the trained caches and --metallib the captured containers.
+Never distribute a profile trained on private applications or documents.
+"""
 import argparse
 from collections import Counter
 import ctypes as c
@@ -17,6 +26,10 @@ import tempfile
 HEADER = struct.Struct('<8sIIQIIQQQ160s32s32s')
 LIB = struct.Struct('<32sQQII')
 ENTRY = struct.Struct('<32sBBHIIIQIIQIIQII')
+CACHE = struct.Struct('<32sQII')
+PROFILE = 1
+CODE, REFLECTION, FC_INDEX, LIBKEY = 1, 2, 3, 4
+LK1 = struct.Struct('<8sQQQqqqq32s32s')
 LIMIT = 256 << 20
 MAX_LIBRARY = 512 << 20
 MAX_AIR = 64 << 20
@@ -36,13 +49,15 @@ DESKTOP = (
 )
 DESKTOP_TREES = (
     *(f'Frameworks/{name}.framework' for name in (
+        'AppKit', 'SwiftUI', 'SwiftUICore', 'CoreGraphics', 'MetalKit',
         'CoreAnimation', 'CoreDisplay', 'QuartzCore', 'CoreImage', 'ImageIO', 'Metal', 'MetalFX',
         'WebKit', 'WebCore', 'WebGPU', 'MetalPerformanceShaders', 'MetalPerformanceShadersGraph',
         'Vision', 'VideoToolbox', 'CoreMedia', 'CoreMediaIO', 'CoreVideo', 'MediaToolbox')),
     *(f'PrivateFrameworks/{name}.framework' for name in (
         'CoreUI', 'SkyLight', 'WebCore', 'CoreAnimation', 'VisionCore', 'CoreComposite',
+        'CoreMaterial', 'MaterialKit', 'ControlCenter', 'FinderKit', 'WindowManagement',
         'IconRendering', 'RenderBox', 'VideoProcessing')),
-    'CoreServices/Finder.app',
+    *(f'CoreServices/{name}.app' for name in ('Dock', 'ControlCenter', 'Finder', 'WindowManager')),
 )
 STAGES = ('vertex', 'fragment', 'kernel', 'mesh', 'object', 'visible')
 COMPLETE, LINK, TILE, MESH, BYVAL, GRID, REFL, FC = (1 << i for i in range(8))
@@ -78,7 +93,7 @@ def read_bounded(path, limit):
 def corpus(preset, sources, root=SYSTEM_LIBRARY):
     """Return canonical inputs and the optional framework coverage for this OS."""
     root = root.resolve()
-    paths, absent, archives = set(), [], []
+    paths, absent, archives, empty = set(), [], [], []
     roots = {root}
     if root == SYSTEM_LIBRARY:
         # Tahoe's WebKit.framework is mounted from the OS Cryptex.
@@ -100,10 +115,12 @@ def corpus(preset, sources, root=SYSTEM_LIBRARY):
     if preset == 'desktop-full':
         for rel in DESKTOP_TREES:
             tree = root / rel
-            if tree.is_dir():
-                check(roots.intersection(tree.resolve().parents), f'preset tree escapes system library: {tree}')
+            if not tree.is_dir():
+                absent.append(rel)
+                continue
+            check(roots.intersection(tree.resolve().parents), f'preset tree escapes system library: {tree}')
             found = False
-            for path in sorted(tree.rglob('*.metallib')) if tree.is_dir() else ():
+            for path in sorted(tree.rglob('*.metallib')):
                 # Binary archives hold many compiled variants under the same
                 # names. They are not MTLLibrary entry-point dictionaries.
                 if path.name.endswith(('_bin.metallib', '.binary.metallib')) or path.name in ('archive.metallib', 'binary.metallib'):
@@ -113,7 +130,7 @@ def corpus(preset, sources, root=SYSTEM_LIBRARY):
                     include(path)
                     found = True
             if not found:
-                absent.append(rel)
+                empty.append(rel)
     explicit = set()
     for src in sources:
         files = sorted(src.rglob('*.metallib')) if src.is_dir() else [src]
@@ -123,14 +140,16 @@ def corpus(preset, sources, root=SYSTEM_LIBRARY):
             explicit.add(path.resolve(strict=True))
     paths.update(explicit)
     check(paths, 'no input libraries: supply --metallib or an installed --preset')
-    return sorted(paths), explicit, dict(missing=sorted(absent), binary_archives=sorted(archives))
+    return sorted(paths), explicit, dict(missing=sorted(absent), no_metallibs=sorted(empty),
+                                         binary_archives=sorted(archives))
 
 
-def archive(libs, entries, tag, nvpc=bytes(32)):
+def archive(libs, entries, tag, nvpc=bytes(32), records=None):
     tag = tag.encode('ascii')
     check(0 < len(tag) < 160 and b'\0' not in tag, 'invalid tag')
     eo = HEADER.size + len(libs) * LIB.size
-    po = eo + len(entries) * ENTRY.size
+    records = records or {}
+    po = eo + len(entries) * ENTRY.size + len(records) * CACHE.size
     check(libs and entries and po <= LIMIT and len(nvpc) == 32, 'invalid archive tables')
     tables, data = bytearray(), bytearray()
 
@@ -151,15 +170,20 @@ def archive(libs, entries, tag, nvpc=bytes(32)):
               0 <= static < 2**32, 'invalid entry fields')
         tables.extend(ENTRY.pack(key, stage, grid, 0, flags, maximum, static,
                                  *add(spv), *add(refl), *add(fc)))
+    for key, (kind, blob) in sorted(records.items()):
+        check(len(key) == 32 and kind in (CODE, REFLECTION, FC_INDEX, LIBKEY) and 0 < len(blob) <= MAX_RESULT,
+              'invalid profile record')
+        off, length, _ = add(blob)
+        tables.extend(CACHE.pack(key, off, length, kind))
     body = tables + data
-    return HEADER.pack(b'SPVPACK1', 1, 0, HEADER.size + len(body), len(libs), len(entries),
+    return HEADER.pack(b'SPVPACK1', 1, PROFILE if records else 0, HEADER.size + len(body), len(libs), len(entries),
                        HEADER.size, eo, po, tag, nvpc, sha(body)) + body
 
 
 def verify(data, expected_tag=None):
     check(HEADER.size <= len(data) <= LIMIT, 'invalid size')
     magic, version, flags, size, nl, ne, lo, eo, po, raw, nvpc, digest = HEADER.unpack_from(data)
-    check((magic, version, flags, size) == (b'SPVPACK1', 1, 0, len(data)), 'invalid header')
+    check((magic, version, size) == (b'SPVPACK1', 1, len(data)) and flags in (0, PROFILE), 'invalid header')
     tag = raw.partition(b'\0')[0].decode('ascii')
     check(tag and b'\0' in raw and not any(raw[len(tag):]) and (expected_tag is None or tag == expected_tag), 'invalid tag')
     check(nl and ne and not ((lo | eo) & 7) and HEADER.size <= lo and lo + nl * LIB.size <= eo and
@@ -170,11 +194,13 @@ def verify(data, expected_tag=None):
         check(not pad and ((n and po <= off <= size - n) or (not n and not off)), 'invalid slice')
         return data[off:off+n]
 
+    lengths = {}
     prev = None
     for i in range(nl):
         key, length, off, n, pad = LIB.unpack_from(data, lo + i * LIB.size)
         check(prev is None or key > prev, 'library order')
         prev = key
+        lengths[key] = length
         rec = json.loads(take(off, n, pad))
         check(isinstance(rec, dict) and rec.get('v') == 1 and 0 < length <= MAX_LIBRARY and rec.get('length') == length
               and isinstance(rec.get('blobs'), list) and rec['blobs'] and isinstance(rec.get('externs'), list)
@@ -216,14 +242,167 @@ def verify(data, expected_tag=None):
             check(stage <= 3 and not f & (LINK | TILE | MESH | BYVAL) and spv and refl and f & GRID,
                   'incomplete fast path')
             complete += 1
-    return dict(entry_count=ne, lib_count=nl, complete_count=complete, deferred_count=ne-complete,
-                translator_tag=tag, nvpc_manifest_sha256=nvpc.hex(), content_sha256=digest.hex())
+    summary = dict(entry_count=ne, lib_count=nl, complete_count=complete, deferred_count=ne-complete,
+                   translator_tag=tag, nvpc_manifest_sha256=nvpc.hex(), content_sha256=digest.hex())
+    if flags & PROFILE:
+        start = eo + ne * ENTRY.size
+        check(start < po and (po - start) % CACHE.size == 0, 'invalid profile table')
+        records = {}
+        prev = None
+        end = po
+        for offset in range(start, po, CACHE.size):
+            key, pos, length, kind = CACHE.unpack_from(data, offset)
+            check(prev is None or key > prev, 'profile record order')
+            prev = key
+            check(0 < length <= MAX_RESULT and pos >= end and not (pos & 3), 'invalid profile slice')
+            records[key] = kind, take(pos, length, 0)
+            end = pos + length
+        validate_records(records, tag, lengths)
+        kinds = Counter(kind for kind, _ in records.values())
+        summary.update(profile_count=len(records), specializations=kinds[FC_INDEX], library_hints=kinds[LIBKEY])
+    return summary
+
+
+def cache_key(name, stage, tag):
+    """The same basename the driver computes, including the translator and modes."""
+    check(isinstance(name, str) and re.fullmatch(r'[0-9a-f]{64}' + re.escape(f'.{stage}.{tag}.c3.spv'), name)
+          and '/' not in name and len(name) <= 255, f'invalid {stage} record name')
+    return sha(name.encode('ascii'))
+
+
+def fc_references(data, key, tag):
+    check(len(data) <= 1024, 'oversized specialization index')
+    record = json.loads(data)
+    check(isinstance(record, dict) and type(record.get('spec')) is bool and
+          cache_key(record.get('key'), 'packfc1', tag) == key, 'invalid specialization index')
+    for field, stage, kind in (('module', 'fcspec5' if record['spec'] else 'fc1', CODE),
+                               ('refl', 'refl1', REFLECTION)):
+        name = record.get(field)
+        yield name, cache_key(name, stage, tag), kind
+
+
+def validate_records(records, tag, lengths):
+    for key, (kind, data) in records.items():
+        if kind == CODE:
+            check(len(data) >= 20 and len(data) % 4 == 0 and data.startswith(SPV), 'invalid profile SPIR-V')
+        elif kind == REFLECTION:
+            obj = json.loads(data)
+            check(isinstance(obj, dict) and obj, 'invalid profile reflection')
+        elif kind == LIBKEY:
+            check(len(data) == LK1.size, 'invalid library hint size')
+            magic, _, _, length, _, mtn, _, ctn, _, lib = LK1.unpack(data)
+            check(magic == b'NVLK1\0\0\0' and 0 <= mtn < 10**9 and 0 <= ctn < 10**9 and
+                  lengths.get(lib) == length, 'invalid library hint')
+        else:
+            check(kind == FC_INDEX, 'unknown profile kind')
+            for _, ref, expected in fc_references(data, key, tag):
+                check(ref in records and records[ref][0] == expected, 'incomplete specialization')
+
+
+def read_vcf(path):
+    """Check the driver's little-endian VCF1 trailer before importing any cache payload."""
+    check(not path.is_symlink(), f'cache link: {path}')
+    data = read_bounded(path, MAX_RESULT)
+    check(len(data) > 16, f'short cache file: {path}')
+    magic, length, digest = struct.unpack_from('<4sIQ', data, len(data) - 16)
+    check(magic == b'VCF1' and length == len(data) - 16, f'invalid cache footer: {path}')
+    payload = data[:-16]
+    h = 1469598103934665603  # nvmtl_cf_hash (not the standard FNV offset basis)
+    for byte in payload:
+        h = ((h ^ byte) * 1099511628211) & 0xffffffffffffffff
+    check(h == digest, f'cache integrity failure: {path}')
+    return payload
+
+
+def trained_records(directories, tag, libkeys=()):
+    """Import only explicit variant roots and their transitive, validated dependencies."""
+    records, inputs = {}, set()
+    budget = LIMIT
+
+    def add(path, key, kind):
+        nonlocal budget
+        data = read_bounded(path, LK1.size) if kind == LIBKEY else read_vcf(path)
+        inputs.add(path.resolve())
+        if key in records:
+            check(records[key] == (kind, data), f'conflicting profile records: {path}')
+        else:
+            budget -= CACHE.size + len(data)
+            check(budget >= 0, 'profile exceeds 256 MiB')
+            records[key] = kind, data
+        return data
+
+    for directory in sorted(set(directories)):
+        check(directory.is_dir() and not directory.is_symlink(), f'invalid profile directory: {directory}')
+        for path in sorted(directory.glob('*.c3.spv')):
+            stage = path.name.split('.')[1]
+            if stage not in ('packfc1', 'variant1'):
+                continue
+            key = cache_key(path.name, stage, tag)
+            if stage == 'variant1':
+                add(path, key, CODE)
+            else:
+                index = add(path, key, FC_INDEX)
+                for name, ref, kind in fc_references(index, key, tag):
+                    add(directory / name, ref, kind)
+    check(records, 'no trained specializations or variants')
+    for directory in sorted(set(libkeys)):
+        check(directory.is_dir() and not directory.is_symlink(), f'invalid hint directory: {directory}')
+        for path in sorted(directory.glob('lk1-*.bin')):
+            check(not path.is_symlink() and re.fullmatch(r'lk1-[0-9a-f]{24}\.bin', path.name),
+                  f'invalid library hint file: {path}')
+            add(path, sha(path.name.encode('ascii')), LIBKEY)
+    return records, inputs
+
+
+def select_templates(source, keep, tag):
+    """Retain every library index. Only a complete identity (AIR hash, stage) selects code."""
+    def entries(data):
+        _, _, _, _, _, count, _, offset, *_ = HEADER.unpack_from(data)
+        for i in range(count):
+            yield ENTRY.unpack_from(data, offset + i * ENTRY.size)
+
+    wanted = set()
+    for path in keep:
+        data = read_bounded(path, LIMIT)
+        verify(data, tag)
+        wanted.update(row[:2] for row in entries(data))
+    libs, selected, names = {}, {}, set()
+    for key, stage, grid, _, flags, maximum, static, *s in entries(source):
+        if keep and (key, stage) not in wanted:
+            continue
+        spv, refl, fc = (source[s[i]:s[i]+s[i+1]] for i in (0, 3, 6))
+        selected[key, stage] = grid, flags, maximum, static, spv, refl, fc
+        if refl:
+            names.add(json.loads(refl).get('entry_point'))
+    check(wanted.issubset(selected), 'retained entries missing from source')
+    _, _, _, _, nl, _, lo, *_ = HEADER.unpack_from(source)
+    for i in range(nl):
+        key, _, offset, size, _ = LIB.unpack_from(source, lo + i * LIB.size)
+        rec = json.loads(source[offset:offset+size])
+        if keep:
+            args = {k: v for k, v in rec.pop('arg_meta', {}).items() if k in names}
+            if args:
+                rec['arg_meta'] = args
+        libs[key] = rec
+    return libs, selected
+
+
+def configure_translator(translator, mode_suffixes):
+    # Match nvmtl_xlate_ready. The wrapper starts with CAPS=0, which makes
+    # even RGBA writes use an R32f image and breaks Core Image compositing.
+    modes = mode_suffixes.split('-')
+    caps = 3 | 4 | (8 if 'sr' in modes else 0) | (16 if 'st2' in modes else 0)
+    set_caps = translator.nvmtl_translate_set_caps
+    set_caps.argtypes = [c.c_uint32]
+    set_caps.restype = None
+    set_caps(caps)
 
 
 class Runtime:
-    def __init__(self, plugin):
+    def __init__(self, plugin, mode_suffixes='-u2'):
         root = plugin / 'Contents/MacOS'
         self.x = c.CDLL(str(root / 'libnvmtl_translate.dylib'))
+        configure_translator(self.x, mode_suffixes)
         self.llvm = c.CDLL(str(root / 'air-runtime/libLLVM.dylib'))
         p, n, u = c.c_void_p, c.c_size_t, c.c_uint
         for name in ('nvmtl_translate', 'nvmtl_reflect'):
@@ -253,7 +432,7 @@ class Runtime:
         check(ctx, 'LLVM context allocation failed')
         buf, mod, msg = None, c.c_void_p(), None
         try:
-            buf = self.CreateMemoryBufferWithMemoryRangeCopy(blob, len(blob), b'air')
+            buf = self.CreateMemoryBufferWithMemoryRangeCopy(blob, len(blob), b'nvmtl-air')
             check(buf and not self.ParseBitcodeInContext2(ctx, buf, c.byref(mod)) and mod, 'invalid bitcode')
             msg = self.PrintModuleToString(mod)
             layout = self.GetModuleDataLayout(mod)
@@ -519,18 +698,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmds = parser.add_subparsers(dest='cmd', required=True)
     build = cmds.add_parser('build')
-    build.add_argument('--metallib', action='append', type=Path, default=[],
-                       help='Explicit input file or tree, can be combined with a preset')
+    profile = cmds.add_parser('profile', help='Attach trusted, measured specializations to a verified source pack')
+    profile.add_argument('source', type=Path, help='Unprofiled desktop-full SPVPACK1')
+    profile.add_argument('--retain-from', action='append', type=Path, default=[],
+                         help='Keep only the union of these packs’ entry identities, with all source library indices')
+    profile.add_argument('--spvcache', action='append', type=Path, required=True,
+                         help='Private NVMTL_SPVCACHE directory from a trusted capture, repeatable')
+    profile.add_argument('--libkeys', action='append', type=Path, default=[],
+                         help='Optional NVMTL_AIRCACHE directory for system library stat hints only, repeatable')
     build.add_argument('--preset', choices=('desktop', 'desktop-full'),
                        help='Eight desktop libraries, or include desktop, media, MPS and Vision frameworks')
     build.add_argument('--system-library', type=Path, default=SYSTEM_LIBRARY,
                        help='System/Library root for presets (default: /System/Library)')
-    build.add_argument('--plugin', type=Path, required=True)
-    build.add_argument('--output', type=Path, required=True)
-    build.add_argument('--mode-suffixes', default='-u2')
-    build.add_argument('--nvpc', type=Path)
-    build.add_argument('--manifest-out', type=Path)
-    build.add_argument('--report-out', type=Path, help='JSON input identities, missing frameworks and deferred reasons')
+    for cmd in (build, profile):
+        cmd.add_argument('--metallib', action='append', type=Path, default=[], help='Trusted input file or tree, repeatable')
+        cmd.add_argument('--plugin', type=Path, required=True)
+        cmd.add_argument('--output', type=Path, required=True)
+        cmd.add_argument('--mode-suffixes', default='-u2')
+        cmd.add_argument('--nvpc', type=Path)
+        cmd.add_argument('--manifest-out', type=Path)
+        cmd.add_argument('--report-out', type=Path, help='JSON input identities, missing frameworks and deferred reasons')
     for verb in ('verify', 'inspect'):
         sub = cmds.add_parser(verb)
         sub.add_argument('path', type=Path)
@@ -542,29 +729,50 @@ def main():
         if i + 1 < len(argv) and not argv[i+1].startswith('--'):
             argv[i:i+2] = ['--mode-suffixes=' + argv[i+1]]
     args = parser.parse_args(argv)
-    if args.cmd == 'build':
-        paths, explicit, audit = corpus(args.preset, args.metallib, args.system_library)
+    if args.cmd in ('build', 'profile'):
+        preset = getattr(args, 'preset', None)
+        paths, explicit, audit = (corpus(preset, args.metallib, getattr(args, 'system_library', SYSTEM_LIBRARY))
+                                  if args.cmd == 'build' or args.metallib else ([], set(), {}))
         outputs = [p.resolve() for p in (args.output, args.manifest_out, args.report_out) if p]
         translator = args.plugin / 'Contents/MacOS/libnvmtl_translate.dylib'
         protected = set(paths) | {translator.resolve(), (args.plugin / 'Contents/MacOS/air-runtime/libLLVM.dylib').resolve()}
         if args.nvpc:
             protected.add(args.nvpc.resolve())
-        check(len(set(outputs)) == len(outputs) and not protected.intersection(outputs), 'output paths overlap')
-        rt = Runtime(args.plugin)
         tag = 'sha256-' + sha(read_bounded(translator, MAX_LIBRARY)).hex() + args.mode_suffixes
-        libs, entries = build_inputs(rt, paths, explicit, audit if args.preset or args.report_out else None,
-                                     pack_args=args.preset == 'desktop-full')
-        pack = archive(libs, entries, tag, sha(read_bounded(args.nvpc, MAX_LIBRARY)) if args.nvpc else bytes(32))
+        records, nvpc = {}, bytes(32)
+        libs, entries = {}, {}
+        if args.cmd == 'profile':
+            source = read_bounded(args.source, LIMIT)
+            info = verify(source, tag)
+            check('profile_count' not in info, 'expected an unprofiled source')
+            nvpc = bytes.fromhex(info['nvpc_manifest_sha256'])
+            libs, entries = select_templates(source, args.retain_from, tag)
+            records, inputs = trained_records(args.spvcache, tag, args.libkeys)
+            protected.update(inputs)
+            protected.update(p.resolve() for p in [args.source, *args.retain_from])
+            audit.update(source_sha256=sha(source).hex(), retained=len(entries),
+                         profile_keys=sorted(k.hex() for k in records))
+        check(len(set(outputs)) == len(outputs) and not protected.intersection(outputs), 'output paths overlap')
+        if paths:
+            extra, code = build_inputs(Runtime(args.plugin, args.mode_suffixes), paths, explicit,
+                                       audit if preset or args.report_out else None,
+                                       pack_args=preset == 'desktop-full' or args.cmd == 'profile')
+            libs.update(extra)
+            entries.update(code)
+        if args.nvpc:
+            nvpc = sha(read_bounded(args.nvpc, MAX_LIBRARY))
+        pack = archive(libs, entries, tag, nvpc, records)
         summary = verify(pack, tag)
         atomic_write(args.output, pack)
         manifest = dict(summary, spvpack_sha256=sha(pack).hex())
         if args.manifest_out:
             atomic_write(args.manifest_out, encode(manifest) + b'\n')
         if args.report_out:
-            atomic_write(args.report_out, encode(dict(audit, preset=args.preset, **manifest)) + b'\n')
-        if args.preset:
-            summary.update(preset=args.preset, deferred_reasons=audit['deferred_reasons'],
-                           missing=audit['missing'], skipped=len(audit['binary_archives']) + len(audit['no_entries']))
+            atomic_write(args.report_out, encode(dict(audit, preset=preset, **manifest)) + b'\n')
+        if preset:
+            summary.update(preset=preset, deferred_reasons=audit['deferred_reasons'],
+                           missing=audit['missing'], no_metallibs=audit['no_metallibs'],
+                           skipped=len(audit['binary_archives']) + len(audit['no_entries']))
     else:
         summary = verify(read_bounded(args.path, LIMIT), args.tag)
     print(json.dumps(summary, sort_keys=True))

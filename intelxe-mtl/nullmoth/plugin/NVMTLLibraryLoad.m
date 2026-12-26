@@ -1563,14 +1563,18 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
 }
 #include "nvmtl_spvpack.h"
 static _Atomic unsigned long gPackHits, gPackLibs, gPackMiss;
+static const char *nvmtl_pack_tag(void) {
+    return nvmtl_xlate_ready() && strcmp(gXlateTag, "untagged") ? gXlateTag : NULL;
+}
 static const spvpack_header_v1 *nvmtl_pack(void) {
     static const spvpack_header_v1 *image;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *path = getenv("NVMTL_SEED_SPVPACK"), *off = getenv("NVMTL_NO_SEED_CACHE");
         if (nvmtl_hot_env_get()->spvcache_off || (off && !strcmp(off, "1")) ||
-            (path && (!*path || !strcmp(path, "0"))) || !nvmtl_xlate_ready() || !strcmp(gXlateTag, "untagged")) return;
-        image = spvpack_map(path ?: "/Library/GPUBundles/nvmtl/seed.spvpack", path != NULL, gXlateTag);
+            (path && (!*path || !strcmp(path, "0")))) return;
+        image = spvpack_map_for_tag(path ?: "/Library/GPUBundles/nvmtl/seed.spvpack", path != NULL,
+                                    NULL, nvmtl_pack_tag);
         if (image) nvlog("spvpack: mapped %u libraries, %u entries", image->lib_count, image->entry_count);
         else if (path) nvlog("spvpack: unavailable or rejected %s", path);
     });
@@ -1578,6 +1582,10 @@ static const spvpack_header_v1 *nvmtl_pack(void) {
 }
 static NSData *nvmtl_pack_data(uint64_t off, uint32_t len) {
     return len ? [NSData dataWithBytesNoCopy:(void *)spvpack_at(nvmtl_pack(), off) length:len freeWhenDone:NO] : nil;
+}
+static NSData *nvmtl_pack_cached(NSString *name, uint32_t kind) {
+    const spvpack_cache_rec_v1 *record = spvpack_cached(nvmtl_pack(), name.UTF8String, kind);
+    return record ? nvmtl_pack_data(record->off, record->len) : nil;
 }
 static const spvpack_entry_rec_v1 *nvmtl_pack_lookup(NSData *air, NSString *stage) {
     const spvpack_header_v1 *h = nvmtl_pack();
@@ -1650,8 +1658,24 @@ NSString *nvmtl_fn_air(NVMTLFunction *fn) {
 // numbering. Never publish these fragments as _air or into any module cache.
 static NSString *nvmtl_llvm_global_name(NSString *sym);
 static NSString *nvmtl_bc_argument_graph(const nvmtl_air_bc *m, NSString *name, NSString *stage) {
-    if (m->entry_count != 1 || ![stage isEqual:@(m->entries[0].stage)] || [stage isEqual:@"visible"]) return nil;
+    if (!m->entry_count || ![stage isEqual:@(m->entries[0].stage)]) return nil;
     nvbc_entry entry = m->entries[0];
+    if ([stage isEqual:@"visible"]) {
+        // CoreUI stores many !air.ci entry points in one module. Only the
+        // uniquely named root and its transitive type metadata belong here.
+        NSData *wanted = [name dataUsingEncoding:NSUTF8StringEncoding];
+        if (!wanted.length || wanted.length > 4096) return nil;
+        BOOL found = NO;
+        for (uint32_t i = 0; i < m->entry_count; ++i) {
+            nvbc_entry e = m->entries[i];
+            nvbc_string s = m->functions[e.function].name;
+            if (strcmp(e.metadata, "ci") || s.len != wanted.length || memcmp(s.data, wanted.bytes, s.len)) continue;
+            if (found) return nil;
+            entry = e;
+            found = YES;
+        }
+        if (!found) return nil;
+    } else if (m->entry_count != 1) return nil;
     nvbc_string symbol = m->functions[entry.function].name;
     if (symbol.len > 4096 || ![nvmtl_bc_string(symbol) isEqual:name] ||
         (symbol.data[0] >= '0' && symbol.data[0] <= '9')) return nil;
@@ -1659,7 +1683,7 @@ static NSString *nvmtl_bc_argument_graph(const nvmtl_air_bc *m, NSString *name, 
     if (!global) return nil;
     if (m->nodes[entry.node].refs.count < 3) return nil;
 
-    NSMutableString *text = [NSMutableString stringWithFormat:@"!air.%@ = !{!%u}\n", stage, entry.node];
+    NSMutableString *text = [NSMutableString stringWithFormat:@"!air.%s = !{!%u}\n", entry.metadata, entry.node];
     NSMutableArray<NSNumber *> *queue = [NSMutableArray arrayWithObject:@(entry.node)];
     NSMutableIndexSet *seen = [NSMutableIndexSet indexSetWithIndex:entry.node];
     for (NSUInteger k = 0; k < queue.count; k++) {
@@ -1745,6 +1769,27 @@ static NSString *nvmtl_argument_air_ex(NVMTLFunction *fn, BOOL *fromMeta) {
     return nvmtl_fn_air(fn);
 }
 static NSString *nvmtl_argument_air(NVMTLFunction *fn) { return nvmtl_argument_air_ex(fn, NULL); }
+
+// Explicit, per-process offline training only. Preserve the actual containers
+// emitted by Metal's source compiler and Core Image's stitcher on index misses.
+// Never export AIR into a default cache or a shared/world-readable directory.
+static int nvmtl_profile_dir(void) {
+    static dispatch_once_t once;
+    static int fd = -1;
+    dispatch_once(&once, ^{
+        const char *dir = getenv("NVMTL_PROFILE_DIR");
+        if (!dir || dir[0] != '/' || !nvmtl_process_env_on()) return;
+        int d = nvmtl_local_walk(@(dir), NO);
+        struct stat sb;
+        if (d >= 0 && !fstat(d, &sb) && sb.st_uid == geteuid() && !(sb.st_mode & 0077)) fd = d;
+        else {
+            if (d >= 0) close(d);
+            nvlog("spvpack: capture requires an existing private directory");
+        }
+    });
+    return fd;
+}
+
 static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
     const spvpack_header_v1 *h = nvmtl_hot_env_get()->idxcache_off ? NULL : nvmtl_pack();
     const spvpack_lib_rec_v1 *l = h && key.length == 32 ? spvpack_library(h, key.bytes) : NULL;
@@ -1763,6 +1808,12 @@ static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDicti
             atomic_fetch_add(&gPackLibs, 1);
             return fns;
         }
+    }
+    int profile = nvmtl_profile_dir();
+    if (profile >= 0 && key.length == 32 && lib.length >= 4 && lib.length <= (64u << 20) &&
+        !memcmp(lib.bytes, "MTLB", 4)) {
+        NSString *file = [nvmtl_idx_name(key).stringByDeletingPathExtension stringByAppendingPathExtension:@"metallib"];
+        if (!nvmtl_store_at(profile, file.UTF8String, lib)) nvlog("spvpack: capture failed for %s", file.UTF8String);
     }
     NSString *name = nvmtl_hot_env_get()->idxcache_off ? nil : nvmtl_idx_name(key);
     NSString *p = nil;
@@ -1826,15 +1877,24 @@ NSData *nvmtl_libkey_for_file(NSString *path, NSData *lib, const struct stat *be
     NSString *rp = nil;
     uint8_t edge[32]; nvmtl_lk1_edge(lib, edge);
     nvmtl_lk1_rec r;
-    for (int layer = 0; layer < 2; layer++) {
-        if (layer) rp = [nvmtl_aircache_dir() stringByAppendingPathComponent:@(name)];
-        NSData *rd = !layer ? nvmtl_seed_read(@(name), NO) : (rp ? nvmtl_local_read_raw(rp, sizeof r) : nil);
+    // A trained system-file hint never selects a shader on its own. Require
+    // the existing stat + edge checks AND membership in this exact pack.
+    BOOL system = S_ISREG(now.st_mode) && !now.st_uid && !(now.st_mode & 0022) &&
+        [path hasPrefix:@"/System/Library/"] && !nvmtl_hot_env_get()->idxcache_off;
+    for (int layer = system ? 0 : 1; layer < 3; layer++) {
+        if (layer == 2) rp = [nvmtl_aircache_dir() stringByAppendingPathComponent:@(name)];
+        NSData *rd = layer == 0 ? nvmtl_pack_cached(@(name), SPVPACK_LIBKEY) :
+                     layer == 1 ? nvmtl_seed_read(@(name), NO) : (rp ? nvmtl_local_read_raw(rp, sizeof r) : nil);
         if (rd.length != sizeof r) continue;
         memcpy(&r, rd.bytes, sizeof r);
         const int stat_eq = !memcmp(r.magic, "NVLK1\0\0\0", 8) && r.dev == (uint64_t)now.st_dev && r.ino == (uint64_t)now.st_ino &&
             r.size == (uint64_t)now.st_size && r.mts == now.st_mtimespec.tv_sec &&
             r.mtn == now.st_mtimespec.tv_nsec && r.cts == now.st_ctimespec.tv_sec && r.ctn == now.st_ctimespec.tv_nsec;
         if (stat_eq && !memcmp(r.edge, edge, sizeof edge)) {
+            if (layer == 0) {
+                const spvpack_lib_rec_v1 *l = spvpack_library(nvmtl_pack(), r.key);
+                if (!l || l->metallib_len != lib.length) continue;
+            }
             const unsigned long h = atomic_fetch_add(&gLkHit, 1) + 1;
             if (!(h & (h - 1))) nvlog("library key memo: hit %lu (%lu B %s) - whole-library hash skipped; misses %lu stale %lu stored %lu",
                                       h, (unsigned long)lib.length, path.lastPathComponent.UTF8String, atomic_load(&gLkMiss),
@@ -2344,18 +2404,22 @@ static void nvmtl_pack_fc_record(NVMTLFunction *f, NSString *key, NSString *modu
         [nvmtl_memo() setObject:data forKey:key cost:data.length];
         nvmtl_cache_store(key, data);
     }
+    // Speculative QuartzCore functions can outlive the first frame without
+    // ever requesting reflection. A profile must have the exact pair.
+    if (nvmtl_profile_dir() >= 0) (void)nvmtl_function_reflection(f);
 }
 static BOOL nvmtl_pack_fc_name(NSString *name, NSString *stage) {
     if (![name isKindOfClass:NSString.class] || !nvmtl_spvcache_is_entry_name(name.UTF8String)) return NO;
     NSString *suffix = [NSString stringWithFormat:@".%@.%s.c3.spv", stage, gXlateTag];
     return name.length == 64 + suffix.length && [name hasSuffix:suffix];
 }
-static NSData *nvmtl_pack_fc_read(NSString *name) {
-    return [nvmtl_memo() objectForKey:name] ?: nvmtl_seed_read(name, YES) ?: nvmtl_local_read(nvmtl_spv_local_path(name));
+static NSData *nvmtl_pack_fc_read(NSString *name, uint32_t kind) {
+    return [nvmtl_memo() objectForKey:name] ?: nvmtl_pack_cached(name, kind) ?:
+           nvmtl_seed_read(name, YES) ?: nvmtl_local_read(nvmtl_spv_local_path(name));
 }
 static BOOL nvmtl_pack_fc_hit(NVMTLFunction *f, NSString *key, const uint32_t *idx, const uint32_t *sizes,
                               const uint8_t *const *payloads, size_t n) {
-    NSData *data = nvmtl_pack_fc_read(key);
+    NSData *data = nvmtl_pack_fc_read(key, SPVPACK_FC_INDEX);
     if (!data.length || data.length > 1024) return NO;
     NSDictionary *record = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     if (![record isKindOfClass:NSDictionary.class] || ![key isEqual:record[@"key"]] ||
@@ -2364,9 +2428,9 @@ static BOOL nvmtl_pack_fc_hit(NVMTLFunction *f, NSString *key, const uint32_t *i
     NSString *module = record[@"module"], *refl = record[@"refl"];
     if ((spec && !nvmtl_fc_spec_wanted(f->_stage)) || !nvmtl_pack_fc_name(module, spec ? @"fcspec5" : @"fc1") ||
         !nvmtl_pack_fc_name(refl, @"refl1")) return NO;
-    NSData *code = nvmtl_pack_fc_read(module);
+    NSData *code = nvmtl_pack_fc_read(module, SPVPACK_CODE);
     if (!nvmtl_is_spirv(code)) return NO;
-    NSData *meta = nvmtl_pack_fc_read(refl);
+    NSData *meta = nvmtl_pack_fc_read(refl, SPVPACK_REFLECTION);
     id reflection = meta.length ? [NSJSONSerialization JSONObjectWithData:meta options:0 error:NULL] : nil;
     if (![reflection isKindOfClass:NSDictionary.class] || ![reflection count]) return NO;
     NSData *spv = spec ? nvmtl_fc_spec_variant(code, idx, sizes, payloads, n) : code;
@@ -3070,7 +3134,7 @@ static NSData *nvmtl_variant_read(NSString *key) {
     if (!key) return nil;
     NSData *hit = [nvmtl_memo() objectForKey:key];
     if (nvmtl_is_spirv(hit)) return hit;
-    hit = nvmtl_cache_read(key);
+    hit = nvmtl_pack_cached(key, SPVPACK_CODE) ?: nvmtl_cache_read(key);
     if (!nvmtl_is_spirv(hit)) return nil;
     [nvmtl_memo() setObject:hit forKey:key cost:hit.length];
     return hit;
