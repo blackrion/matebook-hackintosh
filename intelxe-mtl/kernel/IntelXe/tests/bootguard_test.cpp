@@ -131,10 +131,7 @@ static Boot boot(Nvram &flash, Outcome how, bool noaccel = false, bool safeMode 
 	Nvram mem = flash;
 	const Decision d = decide(mem.guard.c_str(), mem.off.c_str(), noaccel, safeMode);
 	const bool firmware = d.state == kHeld && heldDisplay(mem.display.c_str(), -1) == kDisplayFirmware;
-	if (firmware) {   // IntelXe::bootGuardDecide; IntelXeFB does not start
-		if (d.writeAccelOff) mem.off = "4 accelerated boots in a row ended inside their first minute";
-		if (const char *g = guardAfterFirmwareHold(mem.guard.c_str(), d)) mem.guard = g;
-	} else {          // IntelXeFB guardBegin, then the accelerated stage when allowed
+	if (!firmware) {   // Only model IntelXeFB writes when it actually starts.
 		if (d.writeAccelOff) mem.off = "4 accelerated boots in a row ended inside their first minute";
 		mem.guard = "fb" + std::to_string(d.fbFails + 1);
 		if (d.accelAllowed) mem.guard = "accel" + std::to_string(d.accelFails + 1);
@@ -170,28 +167,27 @@ static void testBoots()
 	// boot 5: held by the count, the firmware framebuffer shows the desktop; a clean restart without clearing
 	b = boot(nv, kHealthy);
 	CHECK(b.state == kHeld && b.heldBy == kHeldByCount && b.firmware, "boot 5 held on the firmware framebuffer");
-	CHECK(nv.guard == "ok" && isSet(nv.off.c_str()), "boot 5 recorded the hold in intelxe-accel-off and cleared the count: %s / %s",
+	CHECK(nv.guard == "accel4" && nv.off.empty(), "firmware hold leaves both keys unchanged: %s / %s",
 	      nv.guard.c_str(), nv.off.c_str());
 	b = boot(nv, kHealthy);
-	CHECK(b.state == kHeld && b.heldBy == kHeldByAccelOff && b.firmware, "boot 6 still held (intelxe-accel-off)");
+	CHECK(b.state == kHeld && b.heldBy == kHeldByCount && b.firmware, "boot 6 still held by original count");
 	// boot 7: the user clears from the held desktop (both variables), restarts
 	b = boot(nv, kHealthy, false, false, true);
 	CHECK(b.state == kHeld, "boot 7 held, cleared from its desktop");
 	b = boot(nv, kHealthy);
 	CHECK(b.state == kNormal && nv.guard == "ok" && !isSet(nv.off.c_str()), "boot 8 normal and healthy");
 
-	// a held boot whose kernel writes are lost (power cut): accel4 is still there, so the next boot is held the same way
+	// A firmware hold also preserves the count through a power cut.
 	Nvram p; p.guard = "accel4";
 	b = boot(p, kPowerCut);
 	CHECK(b.firmware && p.guard == "accel4" && !isSet(p.off.c_str()), "power cut in a held boot: nothing changed in flash");
 	b = boot(p, kHealthy);
 	CHECK(b.state == kHeld && b.heldBy == kHeldByCount && b.firmware, "and the next boot is held again");
-	// the old instruction (intelxe-accel-off=ok only) from a held boot after its writes were flushed: enough
+	// Clearing only the separate off key cannot clear a count hold.
 	b = boot(p, kHealthy, false, false, true, true);
 	CHECK(b.state == kHeld, "held, intelxe-accel-off=ok from its desktop");
 	b = boot(p, kHealthy);
-	CHECK(b.state == kNormal, "intelxe-accel-off=ok alone clears it once the held boot's own writes reached flash");
-	// ... but not when those writes were lost: the Manager therefore clears both
+	CHECK(b.state == kHeld && b.heldBy == kHeldByCount, "count persists across a clean restart");
 	Nvram q; q.guard = "accel4";
 	b = boot(q, kPowerCut, false, false, true, true);
 	b = boot(q, kHealthy);
@@ -215,11 +211,10 @@ static void testBoots()
 	b = boot(f, kHealthy);
 	CHECK(b.state == kHeld && !b.firmware && isSet(f.off.c_str()) && f.guard == "ok", "fb: IntelXeFB held as before (%s)", f.guard.c_str());
 
-	CHECK(guardAfterFirmwareHold("accel4", decide("accel4", "", false, false)) && !strcmp(guardAfterFirmwareHold("accel4", decide("accel4", "", false, false)), "ok"),
-	      "a count that made the hold is cleared");
-	CHECK(!guardAfterFirmwareHold("accel2", decide("accel2", "", true, false)) && !guardAfterFirmwareHold("fb2", decide("fb2", "x", false, false))
-	      && !guardAfterFirmwareHold("accel4", decide("accel4", "", true, false).state == kHeld ? Decision{kNormal, 0, 4, 0, true, false, true} : Decision{}),
-	      "anything else is left alone (a boot that is not held, a count below the hold, fb<n>)");
+	Nvram existing {"accel4", "existing reason", "fw"};
+	b = boot(existing, kHealthy);
+	CHECK(b.firmware && existing.guard == "accel4", "firmware hold preserves original count");
+	CHECK(existing.off == "existing reason", "firmware hold preserves original reason");
 	CHECK(!strcmp(stateName(kHeld), "held") && !strcmp(stateName(kSafe), "safe") && !strcmp(heldByName(kHeldByCount), "count"), "names");
 }
 

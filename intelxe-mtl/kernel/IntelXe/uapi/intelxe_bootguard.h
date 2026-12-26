@@ -6,8 +6,8 @@
  *   intelxe-guard        what the previous boot reached. "accel<n>" (plain "accel" = 1): n accelerated boots in a row
  *                        ended inside their first minute. "fb<n>": n boots in a row ended before the unaccelerated
  *                        framebuffer desktop ran for a minute (logged only). Written by IntelXeFB.
- *   intelxe-accel-off    set (any value but "ok"): acceleration is held on every boot until it is cleared. Written
- *                        at the first boot that sees accel<n> with n >= kGuardAccelHold; the value is the reason.
+ *   intelxe-accel-off    set (any value but "ok"): acceleration is held on every boot until it is cleared.
+ *                        IntelXe leaves both keys unchanged when handing off to the firmware framebuffer.
  *   intelxe-held-display what a held boot shows: absent, "ok", "fw" or "firmware" = the firmware framebuffer (Apple's
  *                        IONDRVFramebuffer on the GOP's surface, as the macOS installer runs on this card); "fb" or
  *                        "framebuffer" = IntelXeFB unaccelerated (the behaviour before this file: on macOS 26 the
@@ -100,16 +100,6 @@ inline int heldDisplay(const char *nvram, int bootArg) {
 	if (bootArg == 1) return kDisplayFramebuffer;
 	if (streq(nvram, "fb") || streq(nvram, "framebuffer") || streq(nvram, "1")) return kDisplayFramebuffer;
 	return kDisplayFirmware;
-}
-
-// What intelxe-guard becomes on a held boot that shows the firmware framebuffer, where IntelXeFB does not start (it would
-// have replaced the value with fb<n>). nullptr: left as it is. A count that made the hold is cleared ("ok"): the hold is
-// in intelxe-accel-off from now on, so clearing intelxe-accel-off alone ends it, as with IntelXeFB. A count below the
-// hold (a boot held by -intelxe_noaccel or safe mode) stays for the next boot without them, and so does fb<n>.
-inline const char *guardAfterFirmwareHold(const char *guard, const Decision &d) {
-	if (d.state != kHeld) return nullptr;
-	const Prev p = parsePrev(guard);
-	return p.kind == 'a' && p.n >= kGuardAccelHold ? "ok" : nullptr;
 }
 
 inline const char *stateName(int s) {

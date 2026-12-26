@@ -367,7 +367,7 @@ static inline void publishWake(uint64_t *at, uint32_t *gen, bool irqOnly = false
 	if (at) { *gen=next; *at=nowNs(); }
 	if (irqOnly) {
 		if (gXePlat && !gXePlat->isDgfx)
-			gWaitHub.wakeIrqLocked(engClassMask, waitSlotReady, waitSlotStarted, wakeNode);
+			gWaitHub.wakeIrqLocked(engClassMask, waitSlotReady, waitSlotStarted, wakeNode, nowNs());
 		else
 			gWaitHub.wakeIrqLocked(waitSlotReady, wakeNode);
 	} else gWaitHub.wakeAllLocked(wakeNode);
@@ -785,6 +785,7 @@ struct XeClientState {
 	XeBatch::Owner lockOwner;
 	bool layoutReader;
 	Table bos, vms, queues, syncs;
+	XeSyncHandleWait *syncWaiters {nullptr};
 	void *task;              // the task that opened the connection: intelxeScanoutPin looks a task's VMs up by it
 	XeClientState *next;     // gClients (gClientsLock)
 	IOLock *lock;
@@ -1518,8 +1519,16 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 		const bool legacyFilter = xeIrqWakeActive(gIrqWake, gIrqFilterOn);
 		const auto owner = c ? clientDrop(c) : XeBatch::Owner{};
 		int r = THREAD_AWAKENED;
+		bool rechecking = false;
 		auto doSleep = [&](uint64_t abs) {
 			IOLockLock(gWaitLock);
+			if (!gXePlat->isDgfx && gDev->irqOn && target.domain == kWaitDomSlot) {
+				const uint64_t check = gWaitHub.recheckDeadlineLocked(target, nowNs(), waitSlotStarted);
+				if (check && check < (uint64_t)timeoutAbs) {
+					nanoseconds_to_absolutetime(check, &abs);
+					rechecking = true;
+				}
+			}
 			if (legacyFilter) {
 				if (gWakeGen == gen) {
 					if (stats) sleepAt = nowNs();
@@ -1566,6 +1575,9 @@ template <typename F> static int waitObserved(XeClientState *c, int64_t timeoutA
 			if (stats) stats->interrupted.elapsed(start, nowNs());
 			return EINTR;
 		}
+		// A posted-write deadline only re-evaluates the predicate. Keep missed-IRQ
+		// accounting and GuC polling for actual fallback/deadline timeouts.
+		if (rechecking && r == THREAD_TIMED_OUT && gDev->irqOn) continue;
 		if (r == THREAD_TIMED_OUT || !gDev->irqOn) {
 			polled = true;
 			// on its way: a wakeup that came as the deadline fired (the sleep then reports a timeout), or an interrupt
@@ -8461,13 +8473,15 @@ static int syncWaitTarget(XeClientState *c, const drm_xe_sync &s, XeSyncobj **so
 // A point nobody has submitted yet would block forever. Linux answers it with EINVAL at once; this driver gives a
 // submit racing on another thread 10 s to materialize it (only the materialization is waited for, not the fence).
 static int waitMaterialized(XeClientState *c, const drm_xe_sync &s) {
+	const uint32_t handle = s.handle;
+	XeSyncHandleWait binding(c->syncWaiters, &handle, 1);
 	bool gone = false;
 	XeWaitTarget target = XeWaitTarget::global();
 	uint32_t targetSyncGen = 0;
 	const int err = waitObserved(c, (int64_t)(nowNs() + 10000000000ull), kWaitSubmit, [&] {
 		XeSyncobj *so;
 		uint64_t point;
-		if (syncWaitTarget(c, s, &so, &point)) return gone = true;
+		if (binding.retired || syncWaitTarget(c, s, &so, &point)) return gone = true;
 		SyncGuard g(so);
 		const uintptr_t tag = reinterpret_cast<uintptr_t>(so);
 		targetSyncGen = gWaitHub.loadSyncGen(tag);
@@ -12740,6 +12754,7 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 			XeFence f;
 			if (!syncFind(so, pt[i], &f) && (pt[i] ? syncValue(so) < pt[i] : true)) return EINVAL;   // point 0: no fence
 		}
+	XeSyncHandleWait binding(c->syncWaiters, h, count);
 	bool gone = false;
 	const bool sampleFence = xev2::enabled() && !avail && count == 1;
 	XeCompletion::Row sample = {};
@@ -12748,6 +12763,7 @@ static int syncobjWait(XeClientState *c, uint64_t handles, uint64_t points, uint
 	XeWaitTarget waitTarget = XeWaitTarget::global();
 	uint32_t waitSyncGen = 0;
 	auto met = [&] {
+		if (binding.retired) return gone = true;
 		failed = false;
 		waitTarget = XeWaitTarget::global();
 		waitSyncGen = 0;
@@ -13918,6 +13934,8 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			if (s->pad) return EINVAL;   // drm_syncobj_destroy_ioctl
 			auto *so = static_cast<XeSyncobj *>(c->syncs.take(s->handle));
 			if (!so) return ENOENT;
+			XeSyncHandleWait::invalidate(c->syncWaiters, s->handle);
+			wakeAll();   // publish removal before releasing the handle's reference
 			surfRelease(c, so, s->handle);
 			syncPut(so);   // rb7t: the handle's reference; an fd or another client's handle may keep it
 			break;

@@ -452,7 +452,7 @@ int xeGgttWaString(char *out, size_t len);    // ggttwa: the Wa_22019338487 line
 void xeGgttPteWriteFb(volatile uint8_t *regs, uint32_t ggtt, uint64_t pte);   // ggttwa: "intelxeGgttPteWriter"
 extern int gGgttWa;                           // ggttwa: debug.intelxe.ggtt_wa (1 default, -intelxe_noggttwa: 0)
 void xeShutdown();
-void intelxeCrumb(const char *stage);   // shutdown stage log; writes/syncs NVRAM "intelxe-shutdown" only with -intelxe_nvram_crumb (IntelXe.cpp)
+void intelxeCrumb(const char *stage);   // shutdown stage log only
 void xeRequestGtReset();
 // rb8d (xe_core.cpp): the GGTT TLB invalidation of both GTs, through the GuC when its CT is up (seqno to wait for) else
 // over MMIO (0); and its bounded wait (xe_tlb_inval_ggtt)

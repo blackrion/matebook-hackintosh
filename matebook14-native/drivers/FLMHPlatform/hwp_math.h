@@ -43,6 +43,18 @@ static inline uint64_t flmh_hwp_resolve_base(uint64_t v0, uint64_t *last_xcpm, u
     return v0;
 }
 
+// XCPM owns both requests on its CPU. Wake can invalidate the enable cache
+// remotely, but only the next local 0x774 read can invalidate the override.
+struct FlmhHwpState {
+    uint64_t lastXcpm, lastWritten;
+    uint8_t enabled;
+
+    void wake() { __atomic_store_n(&enabled, 0, __ATOMIC_RELEASE); }
+    uint64_t resolve(uint64_t local) {
+        return flmh_hwp_resolve_base(local, &lastXcpm, &lastWritten);
+    }
+};
+
 // Proportional P-core unit rescaling + AC/battery/LPM-aware EPP:
 // XCPM writes 100 MHz ratio units where full turbo = turbo_max (MSR_TURBO_RATIO_LIMIT[7:0], 45 on 125H).
 // Hybrid P-cores use smaller units (highest ~57 > 45). Scaling by highest/turbo_max restores full 4.5 GHz turbo
@@ -146,6 +158,22 @@ static inline uint64_t flmh_rapl_restore_pl1(uint64_t cur_msr, uint64_t bios_msr
     if (!bios_msr) return cur_msr;
     return (cur_msr & ~FLMH_RAPL_PL1_FIELD_MASK) | (bios_msr & FLMH_RAPL_PL1_FIELD_MASK);
 }
+
+// A null request replays the committed target (or the initial boot option).
+// Explicit zero restores BIOS once and suppresses later profile/wake replays.
+struct FlmhPl1State {
+    int committed {-1};
+
+    template <typename Lock, typename Apply>
+    int update(Lock &lock, int boot, const int *request, Apply apply) {
+        lock.lock();
+        const int target = request ? *request : (committed < 0 ? boot : committed);
+        const int error = (request || target) ? apply(target) : 0;
+        if (!error) committed = target;
+        lock.unlock();
+        return error;
+    }
+};
 
 // MSR_PKG_CST_CONFIG_CONTROL (0xE2) read-only field decoders (Intel SDM Vol. 4).
 static inline uint32_t flmh_cst_cfg_limit(uint64_t msr_e2)       { return (uint32_t)(msr_e2 & 0xFu); }

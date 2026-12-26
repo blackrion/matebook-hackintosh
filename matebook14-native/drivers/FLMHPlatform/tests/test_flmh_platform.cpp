@@ -1,6 +1,7 @@
 #include "cpu_guard.h"
 #include "kbd_hid.h"
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <stdio.h>
 #include <initializer_list>
@@ -276,7 +277,51 @@ static void testHidReports() {
     eq("wake GLIV level", bytes[0] | (bytes[1] << 8), 2048);
 }
 
+static void testPl1Transactions() {
+    // Stop a wake at lock acquisition, complete a sysctl first, then allow
+    // wake to run. Reading the target outside the lock would replay 55 W.
+    struct Gate {
+        std::mutex mutex;
+        std::atomic<bool> waiting {false};
+        void lock() { waiting = true; mutex.lock(); }
+        void unlock() { mutex.unlock(); }
+    } gate;
+    FlmhPl1State state;
+    const uint64_t bios = FLMH_RAPL_PL1_ENABLE | (45ULL << 3);
+    uint64_t reg = bios;
+    int writes = 0;
+    auto apply = [&](int watts) {
+        reg = watts ? flmh_rapl_set_pl1(3, reg, watts, 15, 65) : flmh_rapl_restore_pl1(reg, bios);
+        ++writes;
+        return 0;
+    };
+    eq("boot profile", state.update(gate, 55, nullptr, apply), 0);
+    for (int request : {30, 0}) {
+        std::thread wake;
+        eq("sysctl succeeds", state.update(gate, 55, &request, [&](int watts) {
+            gate.waiting = false;
+            wake = std::thread([&] { state.update(gate, 55, nullptr, apply); });
+            while (!gate.waiting) std::this_thread::yield();
+            return apply(watts);
+        }), 0);
+        wake.join();
+        eq("wake follows current target", flmh_rapl_pl1_watts(3, reg), request ? 30 : 45);
+        eq("committed target", state.committed, request);
+    }
+    eq("no stale replay after BIOS restore", writes, 4);
+    int value = 40;
+    eq("write rejected", state.update(gate, 55, &value, [](int) { return 1; }), 1);
+    eq("failed write cannot replace BIOS policy", state.committed, 0);
+    state.update(gate, 55, &value, apply);
+    value = 0;
+    eq("restore rejected", state.update(gate, 55, &value, [](int) { return 1; }), 1);
+    reg = bios;
+    state.update(gate, 55, nullptr, apply);
+    eq("profile retries last successful target", flmh_rapl_pl1_watts(3, reg), 40);
+}
+
 int main(void) {
+    testPl1Transactions();
     testHidDescriptor();
     testHidReports();
     testKeyboard();
@@ -331,6 +376,24 @@ int main(void) {
     const uint64_t pkg_lpm   = req(4, 25, 20, 0xC0); // Low Power Mode: max=25 (2.5GHz), EPP=192
     const uint64_t pkg_therm = req(4, 20, 20, 0x80); // Thermal cap: max=20 (2.0GHz), EPP=128
     const uint64_t req_pkg   = FLMH_HWP_PKG_CONTROL | req(4, 45, 45, 0x80);
+    {
+        FlmhHwpState cpu {};
+        cpu.enabled = 1;
+        const auto base = cpu.resolve(req_pkg);
+        const auto local = flmh_hwp_rescale_scaled(base, pkg_turbo, 57, 45, 1, -1, -1);
+        cpu.lastWritten = local;
+        eq("pre-sleep max", (local >> 8) & 255, 57);
+        cpu.wake();
+        eq("wake rechecks PM_ENABLE", cpu.enabled, 0);
+        // XCPM changed only 0x772 from max 45 to 20. 0x774 still contains our 57.
+        const auto capped = flmh_hwp_rescale_scaled(cpu.resolve(local), pkg_therm, 57, 45, 1, -1, -1);
+        eq("wake retains package cap", (capped >> 8) & 255, 25);
+        cpu.lastWritten = capped;
+        cpu.wake();
+        const auto fresh = req(4, 30, 10, 128);
+        eq("wake accepts replaced 0x774", cpu.resolve(fresh), fresh);
+        eq("wake drops obsolete override", cpu.lastWritten, 0);
+    }
     // 1. AC normal turbo: P-core scales 45->57 and applies AC EPP 48
     eq("scaled ac turbo pcore",
        flmh_hwp_rescale_scaled(req_pkg, pkg_turbo, 57, 45, 1, 48, -1),

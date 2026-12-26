@@ -231,14 +231,6 @@ static bool guardNvRead(const char *key, char *out, size_t len) {
 	opt->release();
 	return ok;
 }
-// A kernel write reaches flash at the next clean shutdown or restart (AppleEFINVRAM ignores the sync keys); after a
-// power cut the values of the boot before stand, which hold this boot's state again (see bootGuardDecide).
-static void guardNvWrite(const char *key, const char *val) {
-	IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
-	if (!opt) return;
-	if (OSString *v = OSString::withCString(val)) { opt->setProperty(key, v); v->release(); }
-	opt->release();
-}
 
 // debug.intelxe.bootguard and the IntelXeBootGuard property: key=value lines (IntelXe Manager, guard-clear.sh, the report)
 static int guardText(char *b, size_t n) {
@@ -1159,7 +1151,6 @@ uint32_t xeGucSubmitVersion() {
 }
 
 static bool gHasClflushopt;
-static bool gNvramCrumb;   // opt-in (-intelxe_nvram_crumb): persist shutdown stages to SPI Flash NVRAM
 
 static bool cpuHasClflushopt() {
 	uint32_t maxLeaf, ebx, ecx, edx;
@@ -1183,7 +1174,6 @@ bool IntelXe::start(IOService *provider) {
 	if (intelxeBootArg("IntelXe", "-intelxe_nowhitelist", dummy, sizeof(dummy))) gNonpriv = 0;   // rb7p: no NONPRIV slots (as rb7o)
 	if (intelxeBootArg("IntelXe", "-intelxe_noggttwa", dummy, sizeof(dummy))) gGgttWa = 0;   // ggttwa: Wa_22019338487 off
 	if (intelxeBootArg("IntelXe", "-intelxe_default_lrc", dummy, sizeof(dummy))) gDefaultLrc = 1;   // waaudit
-	if (intelxeBootArg("IntelXe", "-intelxe_nvram_crumb", dummy, sizeof(dummy))) gNvramCrumb = true;
 	{
 		int ws = 0;   // waaudit: debug.intelxe.wa_skip at boot
 		if (intelxeBootArg("IntelXe", "intelxe_wa_skip", &ws, sizeof(ws))) gWaSkip = ws;
@@ -2513,10 +2503,7 @@ bool DmaMap::lookup(uint64_t off, uint64_t *addr, uint64_t *run) const {
 // Known limit of that framebuffer (SSDT-ARCOFF's own note): its controller kept async work pending and system sleep
 // waited 90 s for IOGraphics, so a held boot is for repairing, not for sleeping.
 
-// Once per boot, after IODTNVRAM is up: the same reading as IntelXeFB's guardBegin. On a held boot that shows the firmware
-// framebuffer, what IntelXeFB would have written is written here, since IntelXeFB does not start: the hold by count goes
-// to intelxe-accel-off, and intelxe-guard is cleared ("ok"), so clearing intelxe-accel-off alone ends the hold, as before.
-// Both are kernel writes: lost in a power cut, which leaves accel<n> behind, and that holds the next boot the same way.
+// Guard keys are read-only inputs, even on firmware holds. Publish this boot's decision in memory.
 void IntelXe::bootGuardDecide() {
 	if (guardDecided) return;
 	guardDecided = true;
@@ -2539,10 +2526,6 @@ void IntelXe::bootGuardDecide() {
 	else if (dec.heldBy == intelxeguard::kHeldByCount) strlcpy(reason, counted, sizeof reason);
 	else if (dec.state == intelxeguard::kSafe) snprintf(reason, sizeof reason, "%s: NMXAccel's safe settings", counted);
 	else if (dec.state == intelxeguard::kRetry) strlcpy(reason, "the last accelerated boot ended inside its first minute: trying again", sizeof reason);
-	if (firmware) {
-		if (dec.writeAccelOff) guardNvWrite("intelxe-accel-off", counted);   // what IntelXeFB's guardBegin writes
-		if (const char *g = intelxeguard::guardAfterFirmwareHold(guard, dec)) guardNvWrite("intelxe-guard", g);
-	}
 	if (gGuardLock) IOSimpleLockLock(gGuardLock);
 	gGuard.dec = dec;
 	strlcpy(gGuard.previous, intelxeguard::isSet(guard) ? guard : "", sizeof gGuard.previous);
@@ -2598,20 +2581,8 @@ void IntelXe::bringUpAsync() {
 	if (!upCall)
 		upCall = thread_call_allocate_with_options([](thread_call_param_t p0, thread_call_param_t) {
 			auto *d = static_cast<IntelXe *>(p0);
-			// Wait for IODTNVRAM so bootGuardDecide can read guard keys. Only read/clear the shutdown crumb when
-			// -intelxe_nvram_crumb is enabled (avoids unnecessary SPI Flash NVRAM writes on every normal boot).
-			if (IOService *nv = IOService::waitForMatchingService(IOService::serviceMatching("IODTNVRAM"), 10000000000ull)) {
-				if (gNvramCrumb) {
-					OSObject *prev = nv->copyProperty("intelxe-shutdown");
-					if (auto *str = OSDynamicCast(OSString, prev)) say("previous shutdown: IntelXe reached \"%s\"\n", str->getCStringNoCopy());
-					else if (auto *dd = OSDynamicCast(OSData, prev))
-						say("previous shutdown: IntelXe reached \"%.*s\"\n", (int)dd->getLength(), static_cast<const char *>(dd->getBytesNoCopy()));
-					else say("previous shutdown: no IntelXe record\n");
-					if (prev) nv->removeProperty("intelxe-shutdown");
-					OSSafeReleaseNULL(prev);
-				}
+			if (IOService *nv = IOService::waitForMatchingService(IOService::serviceMatching("IODTNVRAM"), 10000000000ull))
 				nv->release();
-			}
 			d->bootGuardDecide();   // NVRAM is up (or did not come in 10 s: nothing read, a normal boot)
 			// rb7u: macOS 26 starts the drivers while the card is still coming out of its own reset (config space and
 			// BAR0 read 0xffff0000 / 0xffffffff for several seconds), so first wait as Linux does before probing
@@ -2908,19 +2879,8 @@ int IntelXe::gpuResume() {
 
 // System power-off and restart (registerPrioritySleepWakeInterest): quiesce before the platform goes down. Sleep
 // messages are acknowledged without action (suspend/resume is setPowerState's job).
-// Always logs shutdown progress via IOLog/kprintf; only writes & syncs SPI Flash NVRAM ("intelxe-shutdown") when
-// explicitly enabled with boot-arg -intelxe_nvram_crumb to avoid wearing out motherboard SPI Flash on every reboot.
 void intelxeCrumb(const char *stage) {
 	LOG("shutdown: %s", stage);
-	if (!gNvramCrumb) return;
-	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
-	if (!o) return;
-	if (OSString *v = OSString::withCString(stage)) {
-		o->setProperty("intelxe-shutdown", v);
-		v->release();
-	}
-	o->setProperty(kIONVRAMSyncNowPropertyKey, kOSBooleanTrue);
-	o->release();
 }
 
 void IntelXe::systemWillShutdown(IOOptionBits specifier) {
