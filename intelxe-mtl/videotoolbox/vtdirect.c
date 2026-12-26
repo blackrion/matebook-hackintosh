@@ -28,6 +28,7 @@
 // (frames of another bit depth go to libavcodec; size changes stay in the session).
 #include "vtdirect.h"
 #include "vt_vk_common.h"
+#include "vt_color_signal.h"
 #include "vtdirect_h264.h"
 #include "vtdirect_hevc.h"
 #include "vtdirect_av1.h"
@@ -636,7 +637,13 @@ int vtd_decode(Vtd *v, const uint8_t *data, size_t n, AVFrame **out) {
 		for (int i = 0; i < v->nslots; i++) if (!dsc.slot_busy[i] && v->slot_frame[i]) { av_frame_free(&v->slot_frame[i]); v->slot_seq[i] = 0; }
 		return VTD_ERROR;
 	}
-	if (vtd_full_range(v) >= 0) f->color_range = vtd_full_range(v) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+	const int full = hevc ? vpic.sps->full_range : hpic.sps->full_range;
+	if (full >= 0) f->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+	const VtColorSignal color = hevc ? vt_signal_hevc(&vpic.sps->vui) : vt_signal_avc(&hpic.sps->vui);
+	f->color_primaries = color.primaries;
+	f->color_trc = color.transfer;
+	f->colorspace = color.matrix;
+	if (color.sar_w) f->sample_aspect_ratio = (AVRational){ color.sar_w, color.sar_h };
 	// the frames this decode touches: the picture, then its references
 	AVFrame *fr[1 + MAX_REFS]; int nfr = 0;
 	fr[nfr++] = f;
@@ -837,8 +844,11 @@ static int decode_av1_frame(Vtd *v, const uint8_t *data, const Av1dFrame *F, AVF
 		VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, rg->mem, 0, VK_WHOLE_SIZE };
 		v->vk.FlushRanges(v->dev.d, 1, &mr);
 	}
-	const int vtd_full = vtd_full_range(v);
-	if (vtd_full >= 0) f->color_range = vtd_full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+	const VtColorSignal color = vt_signal_av1(&F->seq.color);
+	f->color_range = F->seq.color.flags.color_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+	f->color_primaries = color.primaries;
+	f->color_trc = color.transfer;
+	f->colorspace = color.matrix;
 
 	// the references, then the setup slot (the reference picture this frame becomes), the output
 	const VkExtent2D ext = { (uint32_t)F->width, (uint32_t)F->height };
@@ -1066,8 +1076,11 @@ static int decode_vp9_frame(Vtd *v, const uint8_t *data, const Vp9dFrame *F, AVF
 		VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, rg->mem, 0, VK_WHOLE_SIZE };
 		v->vk.FlushRanges(v->dev.d, 1, &mr);
 	}
-	const int full = vtd_full_range(v);
-	if (full >= 0) f->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+	const VtColorSignal color = vt_signal_vp9(F->color.color_space);
+	f->color_range = F->color.flags.color_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+	f->color_primaries = color.primaries;
+	f->color_trc = color.transfer;
+	f->colorspace = color.matrix;
 
 	// the references, then the setup slot (the current picture)
 	VkVideoPictureResourceInfoKHR res[4];

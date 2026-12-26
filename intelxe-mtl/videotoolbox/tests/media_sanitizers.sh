@@ -19,3 +19,8 @@ for codec in h264 hevc av1 vp9; do
 done
 "${cc[@]}" nal_length_test.c ../vtdirect_{h264,hevc}.c -o "$out/nal"
 "$out/nal"
+"${cc[@]}" -I.. av1c_parse_test.c -o "$out/av1c"
+"$out/av1c"
+"${cc[@]}" color_meta_test.c ../vtdirect_{h264,hevc,av1}.c -framework CoreFoundation -framework CoreMedia \
+    -framework CoreVideo -framework VideoToolbox -o "$out/color"
+"$out/color"

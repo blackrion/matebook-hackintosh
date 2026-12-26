@@ -16,6 +16,7 @@
 #include "vtencplugin.h"
 #include "../av1c_util.h"
 #include "../vt_vk_common.h"
+#include "../vt_color_meta.h"
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <os/log.h>
@@ -282,7 +283,7 @@ typedef struct {
 	int realtime, allow_reorder, allow_temporal, prio_speed;
 	double expected_fps;
 	CFStringRef profile_level;
-	CFStringRef primaries, transfer, matrix;
+	VtEncoderColor color;
 	int ten_bit;
 	// codec state
 	AVBufferRef *dev, *frames;
@@ -328,6 +329,7 @@ static void close_codec(Enc *s) {
 	av_buffer_unref(&s->frames); av_buffer_unref(&s->dev);
 	av_frame_free(&s->sw); av_frame_free(&s->hw); av_packet_free(&s->pkt);
 	if (s->fd) { CFRelease(s->fd); s->fd = NULL; }
+	vt_color_close(&s->color);
 	s->frames_in = s->frames_out = s->bytes_out = s->errors = 0;
 	s->t_upload_ns = s->t_encode_ns = s->t_start_ns = 0;
 	memset(&s->ust, 0, sizeof s->ust);
@@ -335,9 +337,7 @@ static void close_codec(Enc *s) {
 }
 static void release_props(Enc *s) {
 	if (s->profile_level) { CFRelease(s->profile_level); s->profile_level = NULL; }
-	if (s->primaries) { CFRelease(s->primaries); s->primaries = NULL; }
-	if (s->transfer) { CFRelease(s->transfer); s->transfer = NULL; }
-	if (s->matrix) { CFRelease(s->matrix); s->matrix = NULL; }
+	vt_color_free(&s->color);
 }
 
 static void drop_pending(Enc *s, OSStatus st) {
@@ -455,12 +455,9 @@ static OSStatus SetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v) {
 	else if (CFEqual(key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) { if (boolean(v, &b)) s->prio_speed = b; else r = kVTPropertyNotSupportedErr; }
 	else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { if (num_dbl(v, &d) && d > 0) s->expected_fps = d; else r = kVTPropertyNotSupportedErr; }
 	else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) set_str(&s->profile_level, v);
-	else if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries)) set_str(&s->primaries, v);
-	else if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction)) set_str(&s->transfer, v);
-	else if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix)) set_str(&s->matrix, v);
 	else if (CFEqual(key, kVTCompressionPropertyKey_MaximizePowerEfficiency) || CFEqual(key, kVTCompressionPropertyKey_ExpectedDuration) ||
 	         CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) r = 0;   // accepted, no effect
-	else r = kVTPropertyNotSupportedErr;
+	else r = vt_color_set(&s->color, key, v);
 	// a running stream keeps the settings it was opened with; the next session start picks the new ones up
 	if (!r && s->av) os_log(lg(), "intelxevenc: %{public}@ changed while encoding - applies from the next session", key);
 	pthread_mutex_unlock(&s->lock);
@@ -494,7 +491,7 @@ static OSStatus CopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef 
 	else if (CFEqual(key, kVTCompressionPropertyKey_AllowTemporalCompression)) *res = CFRetain(s->allow_temporal ? kCFBooleanTrue : kCFBooleanFalse);
 	else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) *res = dbl(s->expected_fps);
 	else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) *res = s->profile_level ? CFRetain(s->profile_level) : NULL;
-	else r = kVTPropertyNotSupportedErr;
+	else r = vt_color_copy(&s->color, key, res);
 	pthread_mutex_unlock(&s->lock);
 	return r;
 }
@@ -520,8 +517,7 @@ static OSStatus CopySupportedPropertyDictionary(VTVideoEncoderRef e, CFDictionar
 		kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kVTCompressionPropertyKey_RealTime,
 		kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AllowTemporalCompression,
 		kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kVTCompressionPropertyKey_ExpectedFrameRate,
-		kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_TransferFunction,
-		kVTCompressionPropertyKey_YCbCrMatrix, kVTCompressionPropertyKey_MaximizePowerEfficiency, kVTCompressionPropertyKey_ExpectedDuration,
+		kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_MaximizePowerEfficiency, kVTCompressionPropertyKey_ExpectedDuration,
 		kVTCompressionPropertyKey_MaxFrameDelayCount,
 	};
 	const void *v[sizeof k / sizeof *k];
@@ -538,6 +534,7 @@ static OSStatus CopySupportedPropertyDictionary(VTVideoEncoderRef e, CFDictionar
 		if (i == 4 && !(modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR)) continue;
 		CFDictionarySetValue(props, k[i], v[i]);
 	}
+	vt_color_advertise(props, rw);
 	*out = props;
 	CFRelease(ro); CFRelease(rw); CFRelease(pl); CFRelease(profiles);
 	return 0;
@@ -577,32 +574,6 @@ static OSStatus StartSession(VTVideoEncoderRef e, VTEncoderSessionRef session, C
 
 static int is10(int32_t f) { return vt_cv_pixel_format_is_10bit((OSType)f); }
 static int isfull(int32_t f) { return vt_cv_pixel_format_is_full_range((OSType)f); }
-
-static enum AVColorPrimaries map_primaries(CFStringRef p) {
-	if (!p) return AVCOL_PRI_UNSPECIFIED;
-	if (CFEqual(p, kCVImageBufferColorPrimaries_ITU_R_709_2)) return AVCOL_PRI_BT709;
-	if (CFEqual(p, kCVImageBufferColorPrimaries_ITU_R_2020)) return AVCOL_PRI_BT2020;
-	if (CFEqual(p, kCVImageBufferColorPrimaries_SMPTE_C)) return AVCOL_PRI_SMPTE170M;
-	if (CFEqual(p, kCVImageBufferColorPrimaries_EBU_3213)) return AVCOL_PRI_BT470BG;
-	if (CFEqual(p, kCVImageBufferColorPrimaries_P3_D65)) return AVCOL_PRI_SMPTE432;
-	return AVCOL_PRI_UNSPECIFIED;
-}
-static enum AVColorTransferCharacteristic map_transfer(CFStringRef t) {
-	if (!t) return AVCOL_TRC_UNSPECIFIED;
-	if (CFEqual(t, kCVImageBufferTransferFunction_ITU_R_709_2)) return AVCOL_TRC_BT709;
-	if (CFEqual(t, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) return AVCOL_TRC_SMPTE2084;
-	if (CFEqual(t, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) return AVCOL_TRC_ARIB_STD_B67;
-	if (CFEqual(t, kCVImageBufferTransferFunction_sRGB)) return AVCOL_TRC_IEC61966_2_1;
-	if (CFEqual(t, kCVImageBufferTransferFunction_Linear)) return AVCOL_TRC_LINEAR;
-	return AVCOL_TRC_UNSPECIFIED;
-}
-static enum AVColorSpace map_matrix(CFStringRef m) {
-	if (!m) return AVCOL_SPC_UNSPECIFIED;
-	if (CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) return AVCOL_SPC_BT709;
-	if (CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) return AVCOL_SPC_SMPTE170M;
-	if (CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020)) return AVCOL_SPC_BT2020_NCL;
-	return AVCOL_SPC_UNSPECIFIED;
-}
 
 // Query Vulkan Video encode rate-control capabilities for this codec & bit depth.
 // Returns VkVideoEncodeRateControlModeFlagsKHR bitmask, or 0 if the query is unavailable/fails.
@@ -671,9 +642,11 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 	c->framerate = av_d2q(fps, 1001000);
 	c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 	c->color_range = isfull(cv_format) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-	c->color_primaries = map_primaries(s->primaries);
-	c->color_trc = map_transfer(s->transfer);
-	c->colorspace = map_matrix(s->matrix);
+	const VtColorSignal color = vt_color_encode_signal(&s->color);
+	c->color_primaries = color.primaries;
+	c->color_trc = color.transfer;
+	c->colorspace = color.matrix;
+	if (color.sar_w) c->sample_aspect_ratio = (AVRational){ color.sar_w, color.sar_h };
 
 	// GOP: a key frame at least every max_keyint frames / max_keyint_secs seconds (VideoToolbox's default is none)
 	int gop = s->max_keyint > 0 ? s->max_keyint : 0;
@@ -1055,16 +1028,14 @@ static OSStatus make_format_description(Enc *s, const uint8_t *pkt, size_t pktn)
 	const uint8_t *hdr = s->av->extradata; size_t hn = s->av->extradata_size;
 	if (!hdr || !hn) { hdr = pkt; hn = pktn; }   // in-band only: take them from the first key frame
 	OSStatus r;
-	CFMutableDictionaryRef ext = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	if (s->primaries) CFDictionarySetValue(ext, kCMFormatDescriptionExtension_ColorPrimaries, s->primaries);
-	if (s->transfer) CFDictionarySetValue(ext, kCMFormatDescriptionExtension_TransferFunction, s->transfer);
-	if (s->matrix) CFDictionarySetValue(ext, kCMFormatDescriptionExtension_YCbCrMatrix, s->matrix);
-	if (isfull(s->cv_format)) CFDictionarySetValue(ext, kCMFormatDescriptionExtension_FullRangeVideo, kCFBooleanTrue);
+	CFMutableDictionaryRef ext = CFDictionaryCreateMutableCopy(NULL, 0, s->color.extensions);
+	if (!ext) return kVTAllocationFailedErr;
 	if (s->codec == 'av01') {
 		// av1C: marker/version, seq_profile/level, tier/bitdepth/chroma, then the sequence header OBU
-		uint8_t c[4 + 512];
-		const size_t cn = vt_av1_build_av1c(hdr, hn, s->ten_bit, c, sizeof c);
+		uint8_t c[4 + 512 + VT_HDR_MAX_PREFIX];
+		size_t cn = vt_av1_build_av1c(hdr, hn, s->ten_bit, c, sizeof c - VT_HDR_MAX_PREFIX);
 		if (!cn) { CFRelease(ext); return kVTVideoEncoderMalfunctionErr; }
+		cn += vt_hdr_write_obus(&s->color.hdr, c + cn);
 		CFDataRef d = CFDataCreate(NULL, c, cn);
 		const void *ak[] = { CFSTR("av1C") }, *av[] = { d };
 		CFDictionaryRef atoms = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -1087,19 +1058,9 @@ static OSStatus make_format_description(Enc *s, const uint8_t *pkt, size_t pktn)
 			r = CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, np, ps, psn, 4, ext, &s->fd);
 		else
 			r = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, np, ps, psn, 4, &s->fd);
-		if (!r && s->codec == 'avc1' && CFDictionaryGetCount(ext)) {
-			// the H.264 call takes no extensions: remake it with the parameter sets' atoms plus the color tags
-			CFDictionaryRef have = CMFormatDescriptionGetExtensions(s->fd);
-			CFMutableDictionaryRef all = CFDictionaryCreateMutableCopy(NULL, 0, have);
-			CFIndex ne = CFDictionaryGetCount(ext); const void *ek[8], *ev[8];
-			if (ne > 8) ne = 8;
-			CFDictionaryGetKeysAndValues(ext, ek, ev);
-			for (CFIndex i = 0; i < ne; i++) CFDictionarySetValue(all, ek[i], ev[i]);
-			CMVideoFormatDescriptionRef fd2 = NULL;
-			if (!CMVideoFormatDescriptionCreate(NULL, 'avc1', s->dim.width, s->dim.height, all, &fd2)) { CFRelease(s->fd); s->fd = fd2; }
-			CFRelease(all);
-		}
+		if (!r && s->codec == 'avc1') r = vt_color_overlay_avc(&s->fd, s->dim, ext);
 	}
+	if (r && s->fd) { CFRelease(s->fd); s->fd = NULL; }
 	CFRelease(ext);
 	return r;
 }
@@ -1120,7 +1081,8 @@ static void emit_packet(Enc *s, AVPacket *pkt) {
 
 	// payload: NAL units with 4-byte big endian lengths, parameter sets and AUDs dropped (they live in the format
 	// description); AV1 keeps its OBUs minus the temporal delimiter
-	uint8_t *buf = r ? NULL : malloc(pkt->size + 64);
+	// At most 256 three-byte start codes become four-byte lengths.
+	uint8_t *buf = r ? NULL : malloc((size_t)pkt->size + 256 + VT_HDR_MAX_PREFIX);
 	size_t bn = 0;
 	if (buf && s->codec == 'av01') {
 		const uint8_t *p = pkt->data, *end = pkt->data + pkt->size;
@@ -1135,6 +1097,7 @@ static void emit_packet(Enc *s, AVPacket *pkt) {
 		}
 	} else if (buf) {
 		Nal nal[256]; int n = split_annexb(pkt->data, pkt->size, nal, 256);
+		if (key) bn = vt_hdr_write_sei(&s->color.hdr, s->codec == 'hvc1', buf);
 		for (int i = 0; i < n; i++) {
 			int t = nal_type(s->codec, nal[i].p);
 			if (is_param_set(s->codec, t) || is_aud(s->codec, t)) continue;
@@ -1186,7 +1149,7 @@ static OSStatus encode_frame(Enc *s, VTEncoderFrameRef frame, CVImageBufferRef i
 	OSStatus r = 0;
 	const int32_t f = CVPixelBufferGetPixelFormatType(img);
 	if (!s->av && !s->open_failed) {
-		int err = open_codec(s, f, pts, dur);
+		int err = vt_color_open(&s->color, img) ? open_codec(s, f, pts, dur) : AVERROR(ENOMEM);
 		if (err < 0) {
 			char m[128]; av_strerror(err, m, sizeof m);
 			os_log_error(lg(), "intelxevenc: %{public}s encoder in %{public}s did not open: %{public}s", codec_name(s->codec), proc(), m);

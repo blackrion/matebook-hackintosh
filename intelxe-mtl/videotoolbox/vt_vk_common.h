@@ -22,6 +22,10 @@
 // ---------------------------------------------------------------------------------------------------------------------
 // CVPixelBuffer <-> VkFormat mapping (4:2:0 biplanar 8-bit NV12 and 10-bit P010)
 
+static inline int vt_cv_supports_420_depth(int luma, int chroma) {
+	return (luma == 8 || luma == 10) && chroma == luma;
+}
+
 static inline int vt_cv_pixel_format_is_10bit(OSType cv_fmt) {
 	return cv_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
 	       cv_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;

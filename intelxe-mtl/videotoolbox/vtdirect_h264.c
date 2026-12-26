@@ -88,7 +88,7 @@ static void scaling_lists(BR *b, StdVideoH264ScalingLists *sl, int n8x8) {
 	}
 }
 
-// seq_parameter_set_rbsp() up to vui_parameters_present_flag (the VUI is not needed for decoding)
+// seq_parameter_set_rbsp() through the display fields in vui_parameters()
 static int parse_sps(H264DState *s, const uint8_t *nal, size_t n) {
 	BR b; br_init(&b, nal + 1, n - 1);
 	H264DSps t; memset(&t, 0, sizeof t);
@@ -154,14 +154,27 @@ static int parse_sps(H264DState *s, const uint8_t *nal, size_t n) {
 		d->frame_crop_top_offset = br_ue(&b); d->frame_crop_bottom_offset = br_ue(&b);
 	}
 	if (b.err || d->pic_width_in_mbs_minus1 > 1023 || d->pic_height_in_map_units_minus1 > 1023) return fail(s, H264D_ERROR, "SPS truncated or too large");
-	// vui_parameters(): only as far as video_full_range_flag (the pixel buffers' range); not passed on
-	// (pSequenceParameterSetVui stays NULL: the decode does not use it)
+	// Keep the partial VUI separate from the Std structure handed to Vulkan.
 	t.full_range = -1;
 	if (br_bit(&b)) {
-		if (br_bit(&b) && br_u(&b, 8) == 255) br_u(&b, 32);   // aspect_ratio_info_present_flag, aspect_ratio_idc, sar
-		if (br_bit(&b)) br_bit(&b);                            // overscan_info_present_flag, overscan_appropriate_flag
-		if (br_bit(&b)) { br_u(&b, 3); t.full_range = (int)br_bit(&b); }   // video_signal_type_present_flag, video_format
-		if (b.err) t.full_range = -1;
+		StdVideoH264SequenceParameterSetVui *v = &t.vui;
+		v->flags.aspect_ratio_info_present_flag = br_bit(&b);
+		if (v->flags.aspect_ratio_info_present_flag) {
+			v->aspect_ratio_idc = (StdVideoH264AspectRatioIdc)br_u(&b, 8);
+			if (v->aspect_ratio_idc == 255) { v->sar_width = br_u(&b, 16); v->sar_height = br_u(&b, 16); }
+		}
+		if (br_bit(&b)) br_bit(&b);   // overscan_info_present_flag, overscan_appropriate_flag
+		if (br_bit(&b)) {
+			br_u(&b, 3);   // video_format
+			t.full_range = (int)br_bit(&b);
+			v->flags.color_description_present_flag = br_bit(&b);
+			if (v->flags.color_description_present_flag) {
+				v->colour_primaries = br_u(&b, 8);
+				v->transfer_characteristics = br_u(&b, 8);
+				v->matrix_coefficients = br_u(&b, 8);
+			}
+		}
+		if (b.err) { t.full_range = -1; memset(v, 0, sizeof *v); }
 	}
 	t.width_mbs = (int)d->pic_width_in_mbs_minus1 + 1;
 	t.height_mbs = (int)(d->pic_height_in_map_units_minus1 + 1) * (d->flags.frame_mbs_only_flag ? 1 : 2);

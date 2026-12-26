@@ -43,6 +43,7 @@ typedef struct {
 	int log2_max_frame_num, log2_max_poc_lsb;
 	int unsupported;                      // why the direct path cannot decode pictures that use it (0: it can)
 	int full_range;                       // the VUI's video_full_range_flag, -1 if absent
+	StdVideoH264SequenceParameterSetVui vui; // display metadata only, not part of the Vulkan submission
 } H264DSps;
 
 typedef struct {

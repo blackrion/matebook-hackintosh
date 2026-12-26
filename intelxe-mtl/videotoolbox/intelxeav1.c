@@ -69,6 +69,7 @@
 //   on which it hands a stream over. IntelXeDec_LastStats gives the last session's line (path, fps, CPU per call).
 #include "vtplugin.h"
 #include "vt_vk_common.h"
+#include "vt_color_meta.h"
 #include <IOSurface/IOSurfaceRef.h>
 #include <os/log.h>
 #include <pthread.h>
@@ -278,7 +279,8 @@ typedef struct {
 	VTVideoDecoderSession session;
 	CMVideoFormatDescriptionRef fd;
 	int32_t w, h; int ten;
-	int full, range_known;            // full-range samples ('420f' / 'xf20' buffers); known from the format description
+	int full, range_known;            // range_known: format description / vpcC overrides the picture
+	VtDecoderColor color;
 	AVCodecContext *av; AVBufferRef *dev; AVFrame *hw, *sw; AVPacket *pkt;
 	AVFrame *last_alloc; uint64_t allocs;
 	AVFrame *first_alloc; uint64_t allocs_mark;   // the first allocation since allocs_mark (HEVC: the current picture,
@@ -663,12 +665,15 @@ static void output(Dec *s, VTVideoDecoderFrame frame, AVFrame *pic, int no_outpu
 			return;
 		}
 	}
-	if (!s->range_known) {   // neither the format description nor the codec configuration said: the stream's own
-		s->range_known = 1;
+	if (!s->range_known && pic->color_range != AVCOL_RANGE_UNSPECIFIED) {
 		if ((pic->color_range == AVCOL_RANGE_JPEG) != s->full) {
 			flush_deferred(s, 'e');
+			const int previous = s->full;
 			s->full = pic->color_range == AVCOL_RANGE_JPEG;
-			if (set_output_size(s, s->w, s->h)) { emit_later(s, frame, kVTVideoDecoderMalfunctionErr, 0, NULL, 0, 0); return; }
+			if (set_output_size(s, s->w, s->h)) {
+				s->full = previous;
+				emit_later(s, frame, kVTVideoDecoderMalfunctionErr, 0, NULL, 0, 0); return;
+			}
 		}
 	}
 	CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(s->session);
@@ -679,6 +684,8 @@ static void output(Dec *s, VTVideoDecoderFrame frame, AVFrame *pic, int no_outpu
 		if (pb) CVPixelBufferRelease(pb);
 		return;
 	}
+	vt_color_attach(&s->color, s->fd, (VtColorSignal){ pic->color_primaries, pic->color_trc, pic->colorspace,
+	                                              pic->sample_aspect_ratio.num, pic->sample_aspect_ratio.den }, pb);
 	const uint64_t seq = ++s->seq;
 	AVFrame *c = s->defer && s->zero_copy && pic->format == AV_PIX_FMT_VULKAN ? av_frame_clone(pic) : NULL;
 	// this picture's decode has been submitted: the previous picture's copy goes now, after it
@@ -742,6 +749,7 @@ static void teardown(Dec *s) {
 	copy_engine_fini(s);
 	if (s->dev) { av_buffer_unref(&s->dev); release_device(); }
 	av_frame_free(&s->hw); av_frame_free(&s->sw); av_packet_free(&s->pkt);
+	vt_color_reset(&s->color);
 	if (s->fd) { CFRelease(s->fd); s->fd = NULL; }
 	s->frames = s->errors = s->copies_cpu = 0; s->hidden = 0; s->t_dec_ns = s->t_sub_ns = 0; s->t_lat_ns = 0;
 	s->deferred = s->by_timer = 0; s->seq = 0; s->send_ns = 0; s->gpu0 = 0; s->defer = 0;
@@ -952,7 +960,7 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession session,
 		// hvcC: general_profile_idc in byte 1, chroma_format_idc in byte 16, bit_depth_luma_minus8 in byte 17
 		if (cn < 23 || c[0] != 1) { os_log_error(lg(), "intelxeav1: hvc1 without an hvcC atom - refused"); return kVTVideoDecoderBadDataErr; }
 		const int profile = c[1] & 0x1f, chroma = c[16] & 3, depth = (c[17] & 7) + 8, cdepth = (c[18] & 7) + 8;
-		if ((profile != 1 && profile != 2 && profile != 3) || chroma != 1 || depth > 10 || cdepth != depth) {
+		if ((profile != 1 && profile != 2 && profile != 3) || chroma != 1 || !vt_cv_supports_420_depth(depth, cdepth)) {
 			os_log(lg(), "intelxeav1: HEVC profile %d, chroma %d, %d/%d-bit is not Main/Main10 4:2:0 - refused", profile, chroma, depth, cdepth);
 			return kVTVideoDecoderUnsupportedDataFormatErr;
 		}
@@ -980,10 +988,10 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession session,
 	// SPS/VPS VUI or the track's colr atom), else VP9's vpcC flag, else the first decoded picture (see output). Buffers of
 	// the other range made VideoToolbox convert every picture for a client that asks for the stream's own ('420f' for a
 	// full-range 4K stream: 45-59 fps instead of 270-720), and labelled full-range samples as video range.
-	CFTypeRef fr = CMFormatDescriptionGetExtension(fd, kCMFormatDescriptionExtension_FullRangeVideo);
-	s->range_known = fr && CFGetTypeID(fr) == CFBooleanGetTypeID();
-	s->full = s->range_known ? CFBooleanGetValue((CFBooleanRef)fr) : vp9_full == 1;
-	if (vp9_full >= 0) s->range_known = 1;
+	const int range = vt_color_range(fd, vp9_full);
+	s->range_known = range >= 0;
+	s->full = range == 1;
+	vt_color_start(&s->color, s->codec, c, vpcc ? vpccn : (size_t)cn);
 	s->dev = dev;
 	s->t_start = now_ns();
 	// deferred copies (see the top): VP9 by default; INTELXEDEC_COPY_DEFER=0 none, =all every codec
@@ -1152,6 +1160,7 @@ static int decode_direct(Dec *s, VTVideoDecoderFrame frame, CMBlockBufferRef bb,
 		if (fall_back(s) < 0) { av_packet_unref(s->pkt); emit_later(s, frame, kVTVideoDecoderMalfunctionErr, 0, NULL, 0, 0); return 1; }
 		return 0;
 	}
+	if (r == VTD_PICTURE || r == VTD_NO_PICTURE) vt_color_sample(&s->color, data, n);
 	if (s->codec == 'av01' || s->codec == 'vp09') keep_for_replay(s, data, n);
 	if (data == s->pkt->data) av_packet_unref(s->pkt);
 	s->send_ns = now_ns() - t0;
@@ -1191,6 +1200,7 @@ static void decode_locked(Dec *s, VTVideoDecoderFrame frame, CMSampleBufferRef s
 		int err = avcodec_send_packet(s->av, s->pkt);
 		if (err == AVERROR(EAGAIN)) { while (avcodec_receive_frame(s->av, s->hw) == 0) av_frame_unref(s->hw); err = avcodec_send_packet(s->av, s->pkt); }
 		s->send_ns = now_ns() - t0;
+		if (err >= 0) vt_color_sample(&s->color, s->pkt->data, n);
 		av_packet_unref(s->pkt);
 		while (avcodec_receive_frame(s->av, s->hw) == 0) av_frame_unref(s->hw);
 		if (err < 0) emit_later(s, frame, kVTVideoDecoderBadDataErr, 0, NULL, 0, 0);
@@ -1214,6 +1224,7 @@ static void decode_locked(Dec *s, VTVideoDecoderFrame frame, CMSampleBufferRef s
 	int err = avcodec_send_packet(s->av, s->pkt);
 	if (err == AVERROR(EAGAIN)) { drain(s); err = avcodec_send_packet(s->av, s->pkt); }
 	s->send_ns = now_ns() - t0;   // the decode's submission, host waits included (ff_vk_exec_get)
+	if (err >= 0) vt_color_sample(&s->color, s->pkt->data, n);
 	av_packet_unref(s->pkt);
 	unsigned i = 0; while (i < s->npend && (s->pend[i].pts & ~NO_OUTPUT_BIT) != pts) i++;
 	if (err < 0) {
@@ -1258,6 +1269,7 @@ static OSStatus FinishDelayedFrames(VTVideoDecoderRef d) {
 		avcodec_flush_buffers(s->av);
 	} else if (s->av) { avcodec_send_packet(s->av, NULL); drain(s); avcodec_flush_buffers(s->av); }
 	flush_deferred(s, 'f');
+	vt_color_flush(&s->color);
 	while (s->npend) { VTVideoDecoderFrame f = take(s, s->pend[0].pts, NULL); emit_later(s, f, 0, kVTDecodeInfo_FrameDropped, NULL, 0, 0); }
 	dispatch_queue_t q = s->emitq;
 	pthread_mutex_unlock(&s->lock);

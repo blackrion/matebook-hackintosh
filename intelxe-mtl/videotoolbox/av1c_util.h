@@ -96,7 +96,7 @@ static inline size_t vt_av1_build_av1c(const uint8_t *hdr, size_t hn, int ten_bi
 		if (p[0] & 0x80u) return 0;   // obu_forbidden_bit
 		const int type = (p[0] >> 3) & 0xf, hasext = (p[0] >> 2) & 1, hassize = (p[0] >> 1) & 1;
 		const size_t h = 1u + (size_t)hasext;
-		if (p + h > end) return 0;
+		if (h > (size_t)(end - p)) return 0;
 		uint64_t sz = 0;
 		size_t l = 0;
 		if (hassize) {
@@ -122,6 +122,22 @@ static inline size_t vt_av1_build_av1c(const uint8_t *hdr, size_t hn, int ten_bi
 	out[1] = (uint8_t)(((profile & 7) << 5) | (level & 0x1f));
 	out[2] = (uint8_t)(((tier & 1) << 7) | ((ten_bit ? 1 : 0) << 6) | (0 << 5) | (0 << 4) | (1 << 3) | (1 << 2) | 0);
 	out[3] = 0u;
+	// All configOBUs must carry sizes. Without this the sequence header
+	// consumes the static HDR metadata OBUs that follow it in av1C.
+	if (!(seq[0] & 2)) {
+		size_t h = seqn - shn, len = shn;
+		uint8_t leb[8]; size_t k = 0;
+		do {
+			if (k == sizeof leb) return 0;
+			leb[k++] = (uint8_t)((len & 0x7f) | (len >= 128 ? 0x80 : 0));
+			len >>= 7;
+		} while (len);
+		if (k > out_cap - 4u - seqn) return 0;
+		memcpy(out + 4, seq, h); out[4] |= 2;
+		memcpy(out + 4 + h, leb, k);
+		memcpy(out + 4 + h + k, sh, shn);
+		return 4u + seqn + k;
+	}
 	memcpy(out + 4, seq, seqn);
 	return 4u + seqn;
 }
