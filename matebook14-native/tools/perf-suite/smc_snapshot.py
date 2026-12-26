@@ -16,6 +16,15 @@ def fields_of(text):
     return fields
 
 
+def domain_status(name, state, age, value):
+    if state in ("hw_read_failed", "stale") or (type(value) is int and value < 0):
+        return "failed"
+    if state != "valid" or type(age) is not int or type(value) is not int:
+        return "unverified"
+    limit = 250000 if name.startswith("p_") else 65535 if name.startswith("fan") else 255
+    return "valid" if 0 <= age <= MAX_AGE_MS and value <= limit else "failed"
+
+
 def smc_domains(raw):
     """Keep legacy readings visible without treating ambiguous zeros as valid."""
     fields = fields_of(raw.get("flmhpm.smc") if isinstance(raw, dict) else None)
@@ -31,12 +40,7 @@ def smc_domains(raw):
         suffix = "mW" if name.startswith("p_") else ""
         match = re.fullmatch(r"(-?[0-9]{1,6})" + suffix, value or "")
         value = int(match[1]) if match else None
-        limit = 250000 if suffix else 65535 if name.startswith("fan") else 255
-        status = "unverified"
-        if state in ("hw_read_failed", "stale") or (value is not None and value < 0):
-            status = "failed"
-        elif state == "valid" and age is not None and value is not None:
-            status = "valid" if age <= MAX_AGE_MS and value <= limit else "failed"
+        status = domain_status(name, state, age, value)
         vsmc = fields.get("vsmc")
         if (vsmc is not None and vsmc != "1") or (status == "valid" and vsmc != "1"):
             status = "failed"

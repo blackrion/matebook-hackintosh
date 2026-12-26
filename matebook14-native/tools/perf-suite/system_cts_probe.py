@@ -18,6 +18,8 @@ TOOLS = Path(__file__).resolve().parents[1]
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+sys.path.insert(0, str(TOOLS.parent / "drivers/integrations/sleep-lab"))
+from evidence import sn740_verified
 import probe_manifest as probes
 from smc_snapshot import fresh_snapshot, smc_domains
 
@@ -133,12 +135,13 @@ def video(quick=False):
             if direct is not None:
                 extra["direct"] = direct
             return _collector("video", "vt_roundtrip --metal-first", "unverified", **extra)
-        if (rc or status != "observed" or row.get("hardware_encode") is not True
+        if (rc or status != "observed" or row.get("bootstrap") != "metal-first"
+                or row.get("hardware_encode") is not True
                 or row.get("hardware_decode") is not True
                 or type(row.get("frames")) is not int or row["frames"] < 24
                 or not all(_finite(row.get(k)) and row[k] > 0 for k in
                            ("encode_fps", "decode_fps", "first_frame_ms", "startup_to_first_frame_ms"))
-                or not _finite(row.get("metal_init_ms")) or row["metal_init_ms"] <= 0
+                or not _finite(row.get("metal_init_ms")) or row["metal_init_ms"] < 0
                 or not isinstance(row.get("metal_device"), str) or not row["metal_device"].strip()
                 or row["startup_to_first_frame_ms"] < row["metal_init_ms"] + row["first_frame_ms"] - 1e-6):
             raise ValueError("inconsistent VideoToolbox hardware result")
@@ -470,6 +473,29 @@ def _thunderbolt(tree=None):
                 collector="system_cts_probe.thunderbolt", source="system_profiler SPThunderboltDataType")
 
 
+def wake_evidence(row):
+    """Validate a completed board S0ix cycle independently of collector labels."""
+    lpit = row.get("lpit_status")
+    last = row.get("last_sleep")
+    if isinstance(lpit, str) and lpit.strip().lower() in ("failed", "failure", "error", "fail"):
+        return "failed", "LPIT failure"
+    if isinstance(last, str) and re.search(r"\b(failed|failure|error)\b", last, re.I):
+        return "failed", "S0ix recovery failed"
+    system_counts = (row.get("sleep_count"), row.get("user_wake_count"))
+    if row.get("evidence_mode") == "observed_auto" and (
+            row.get("sleep_disabled") is True or any(
+                n is not None and (type(n) is not int or n < 1) for n in system_counts)):
+        return "failed", "observed wake contradicts system sleep/wake counters or policy"
+    if row.get("sleep_disabled") is not False or any(type(n) is not int or n < 1 for n in system_counts):
+        return "unverified", "missing sleep-enabled system sleep/wake cycle"
+    cycles = row.get("s0ix_sleep_count")
+    if row.get("s0ix_driver") is not True or type(cycles) is not int or cycles < 1:
+        return "unverified", "missing S0ix driver or completed S0ix cycle"
+    if lpit != "ok" or not sn740_verified(row, cycles):
+        return "unverified", "missing LPIT or matching S0ix D0 recovery evidence"
+    return "observed_auto", "S0ix cycle and D0 recovery verified"
+
+
 def wake(stats_raw=None, root_raw=None, s0ix_raw=None):
     stats = stats_raw if stats_raw is not None else command("pmset", "-g", "stats")
     counts = {k: int(v) for k, v in re.findall(
@@ -494,28 +520,7 @@ def wake(stats_raw=None, root_raw=None, s0ix_raw=None):
     s0ix_cycles = _parse_ioreg_int(s0ix_text, "Sleep count") if s0ix_driver else None
     last_sleep = _parse_ioreg_str(s0ix_text, "PCI-PM L1.2 last sleep") if s0ix_driver else None
 
-    if sleep_count is None or user_wake_count is None:
-        mode = "unverified"
-        reason = "pmset sleep/wake counters unavailable"
-        gaps = ["completed S0ix/wake cycle"]
-    elif sleep_count < 1 or user_wake_count < 1:
-        mode = "unverified"
-        reason = f"no completed sleep/wake cycle observed (sleep_count={sleep_count}, sleep_disabled={sleep_disabled})"
-        gaps = ["completed S0ix/wake cycle"]
-    elif sleep_disabled is True:
-        mode = "unverified"
-        reason = "SleepDisabled is active on IOPMrootDomain"
-        gaps = ["sleep-enabled S0ix/wake cycle"]
-    else:
-        mode = "observed_auto"
-        reason = "completed sleep/wake cycle observed"
-        gaps = []
-
-    return _collector(
-        "wake",
-        "pmset stats + ioreg IOPMrootDomain/S0ixStandby",
-        mode,
-        reason=reason,
+    row = dict(
         sleep_count=sleep_count,
         dark_wake_count=dark_wake_count,
         user_wake_count=user_wake_count,
@@ -526,8 +531,11 @@ def wake(stats_raw=None, root_raw=None, s0ix_raw=None):
         lpit_status=lpit_status,
         s0ix_sleep_count=s0ix_cycles,
         last_sleep=last_sleep,
-        cts_v_required=gaps,
     )
+    mode, reason = wake_evidence(row)
+    return _collector("wake", "pmset stats + ioreg IOPMrootDomain/S0ixStandby", mode,
+                      reason=reason, **row,
+                      cts_v_required=[] if mode == "observed_auto" else ["completed S0ix/wake cycle"])
 
 
 def power():

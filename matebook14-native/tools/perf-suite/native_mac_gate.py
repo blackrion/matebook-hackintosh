@@ -478,13 +478,18 @@ def _build_gate_probes(keys_and_names):
     return built, errors
 
 
-def cts_verdict(row):
+def cts_verdict(row, *, wake=False):
     if not isinstance(row, dict):
         return "UNVERIFIED", row
     mode = row.get("evidence_mode")
     gaps = row.get("cts_v_required") or []
     if mode == "failed" or row.get("status") == "failed":
         return "FAIL", row
+    if (wake or row.get("collector") == "system_cts_probe.wake"
+            or any(k in row for k in ("sleep_count", "user_wake_count", "s0ix_driver", "s0ix_sleep_count", "lpit_status"))):
+        recovery, reason = cts.wake_evidence(row)
+        if recovery != "observed_auto":
+            return ("FAIL" if recovery == "failed" else "UNVERIFIED"), dict(row, reason=reason)
     if mode == "observed_auto" and not gaps:
         return "PASS", row
     return "UNVERIFIED", row
@@ -577,7 +582,7 @@ def live(fast=False):
         fut_gest = bg.submit(lambda: cts_verdict(cts.collect(cts.gestures)))
         fut_usbc = bg.submit(lambda: cts_verdict(cts.collect(cts.usb_c)))
         fut_wifi = bg.submit(wifi_telemetry)
-        fut_wake = bg.submit(lambda: cts_verdict(cts.collect(cts.wake)))
+        fut_wake = bg.submit(lambda: cts_verdict(cts.collect(cts.wake), wake=True))
 
         if fast:
             add(0, "burst", lambda: ("UNVERIFIED", "skipped in --fast mode; run --live for GUI scroll + xctrace"))

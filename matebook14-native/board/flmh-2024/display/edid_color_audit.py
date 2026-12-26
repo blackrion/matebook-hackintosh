@@ -131,6 +131,7 @@ def decode(raw):
 
 
 D50 = (.9642, 1., .8249)
+D50_PCS = tuple(round(v * 65536) for v in D50)
 BRADFORD = ((.8951, .2664, -.1614), (-.7502, 1.7135, .0367), (.0389, -.0685, 1.0296))
 
 
@@ -179,6 +180,45 @@ def chad_matrix(xy):
 
 def fixed(values):
     return struct.pack(">"+str(len(values))+"i", *(round(v*65536) for v in values))
+
+
+def _pcs_axis(values, total):
+    """Euclidean projection onto the nonnegative simplex, in s15Fixed16 units."""
+    scaled = [v * 65536 for v in values]
+    descending = sorted(scaled, reverse=True)
+    for n in range(1, len(scaled) + 1):
+        shift = (sum(descending[:n]) - total) / n
+        if n == len(scaled) or descending[n] <= shift:
+            break
+    projected = [max(0., v - shift) for v in scaled]
+    # Largest remainders minimize squared rounding error at the exact PCS sum.
+    units = [math.floor(v) for v in projected]
+    order = sorted(range(len(units)), key=lambda i: units[i] - projected[i])
+    for i in order[:total - sum(units)]:
+        units[i] += 1
+    return projected, units
+
+
+def _pcs_fit(columns):
+    axes = [_pcs_axis(axis, total) for axis, total in zip(zip(*columns), D50_PCS)]
+    projected, units = zip(*axes)
+    return list(zip(*projected)), list(zip(*units))
+
+
+def _check_xyz(tags):
+    # chad is a signed sf32 matrix, never an XYZType.
+    xyz = {}
+    for name, data in tags.items():
+        if data[:4] != b"XYZ ":
+            continue
+        if len(data) != 20:
+            raise ValueError(f"invalid XYZType size for {name!r}")
+        xyz[name] = struct.unpack_from(">3i", data, 8)
+        if min(xyz[name]) < 0:
+            raise ValueError(f"negative XYZType component in {name!r}")
+    if (xyz.get(b"wtpt") != D50_PCS or not all(k in xyz for k in (b"rXYZ", b"gXYZ", b"bXYZ"))
+            or tuple(map(sum, zip(xyz[b"rXYZ"], xyz[b"gXYZ"], xyz[b"bXYZ"]))) != D50_PCS):
+        raise ValueError("XYZType colorants do not sum to D50 PCS")
 
 
 def icc_profile_id(raw):
@@ -259,8 +299,14 @@ def make_icc(edid, *, version=2, trc="curv", name=None):
         (b"vcgt", b"vcgt"+bytes(4)+struct.pack(">I", 1)+fixed([1, 0, 1]*3)),
         (b"ndin", b"ndin"+bytes(4)+struct.pack(">I", 54)+fixed(edid["rgbw"]+[gamma]*3)+bytes(6)),
     ]
-    for channel, xyz in zip((b"r", b"g", b"b"), colorants(edid["rgbw"])):
-        tags.append((channel+b"XYZ", b"XYZ "+bytes(4)+fixed(xyz)))
+    columns = colorants(edid["rgbw"])
+    if version == 4:
+        _, units = _pcs_fit(columns)
+        encoded = [struct.pack(">3i", *xyz) for xyz in units]
+    else:
+        encoded = [fixed(xyz) for xyz in columns]
+    for channel, xyz in zip((b"r", b"g", b"b"), encoded):
+        tags.append((channel+b"XYZ", b"XYZ "+bytes(4)+xyz))
     for channel in (b"r", b"g", b"b"):
         tags.append((channel+b"TRC", trc_bytes))
     # Fixed creation epoch for byte-reproducible v2.4 / v4.3 profiles.
@@ -280,6 +326,7 @@ def make_icc(edid, *, version=2, trc="curv", name=None):
     struct.pack_into(">I", buf, 0, len(buf))
     if version == 4:
         buf[84:100] = icc_profile_id(buf)
+        _check_xyz(dict(tags))
     return bytes(buf)
 
 
@@ -335,7 +382,7 @@ def samples(columns, curves):
             for name, rgb in tests.items()}
 
 
-def profile(raw, edid):
+def profile(raw, edid, *, strict_xyz=False):
     if (len(raw) < 132 or raw[36:40] != b"acsp" or raw[16:24] != b"RGB XYZ "
             or int.from_bytes(raw[:4], "big") != len(raw)):
         raise ValueError("invalid RGB ICC")
@@ -348,6 +395,8 @@ def profile(raw, edid):
         if start < 132+12*count or start+size > len(raw) or key in tags:
             raise ValueError("invalid ICC tag")
         tags[key] = raw[start:start+size]
+    if strict_xyz:
+        _check_xyz(tags)
     ver_major, ver_minor = raw[8], raw[9]
     raw_pid = raw[84:100]
     has_pid = any(raw_pid)
@@ -388,6 +437,14 @@ def profile(raw, edid):
     result["trc_gamma"] = gamma
     result["trc_type"] = [tags[k][:4].decode("ascii") for k in (b"rTRC", b"gTRC", b"bTRC")]
     nominal = colorants(edid["rgbw"])
+    if ver_major == 4:
+        encoded = [tuple(round(v * 65536) for v in result[key])
+                   for key in ("rXYZ", "gXYZ", "bXYZ", "wtpt")]
+        projected, units = _pcs_fit(nominal)
+        result["matches_pcs_fit"] = encoded == [*units, D50_PCS]
+        result["max_matrix_error_vs_projection"] = max(
+            abs(a - b / 65536) for key, col in zip(("rXYZ", "gXYZ", "bXYZ"), projected)
+            for a, b in zip(result[key], col))
     result["max_matrix_error_vs_edid"] = max(
         abs(a-b) for key, col in zip(("rXYZ", "gXYZ", "bXYZ"), nominal)
         for a, b in zip(result[key], col))
@@ -397,7 +454,11 @@ def profile(raw, edid):
         return x/12.92 if x <= .04045 else ((x+.055)/1.055)**2.4
     for label, primaries in (("sRGB", [.64, .33, .30, .60, .15, .06]),
                              ("Display P3", [.68, .32, .265, .69, .15, .06])):
-        ref = samples(colorants(primaries+[.3127, .329]), [linear]*3)
+        reference = colorants(primaries+[.3127, .329])
+        if label == "Display P3" and ver_major == 4:
+            # Preserve nominal Delta E while recognizing the legal v4 encoding.
+            result["matches_p3_pcs_fit"] = encoded == [*_pcs_fit(reference)[1], D50_PCS]
+        ref = samples(reference, [linear]*3)
         result["delta_e76"][label] = {k: round(math.dist(ref[k], v), 4)
                                       for k, v in observed.items()}
     return result
@@ -576,10 +637,12 @@ def summarize_color_alignment(profiles):
         not exact
         and err is not None
         and err > 0.01
-        and all(p3_de.get(c, 99.0) < 0.1 for c in ("red", "green", "blue"))
+        and (active_prof.get("matches_p3_pcs_fit", False)
+             or all(p3_de.get(c, 99.0) < 0.1 for c in ("red", "green", "blue")))
     )
+    matches = active_prof.get("matches_pcs_fit", err is not None and err < 0.001)
     return dict(
-        active_matches_edid=bool(exact and err is not None and err < 0.001),
+        active_matches_edid=bool(exact and matches),
         active_panel_icc_exact_match=exact,
         active_max_matrix_error_vs_edid=err,
         active_trc_gamma=list(active_prof.get("trc_gamma") or ()),
@@ -638,7 +701,7 @@ def main():
         trc = args.trc if args.trc is not None else ("gamma22" if is_generate else "curv")
         path = guard_icc_output(out_target, label=label)
         raw = make_icc(edid, version=version, trc=trc, name=args.icc_name)
-        report["generated"] = profile(raw, edid)
+        report["generated"] = profile(raw, edid, strict_xyz=version == 4)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as f:
             f.write(raw)
