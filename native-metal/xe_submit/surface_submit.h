@@ -23,11 +23,11 @@ static IOSurfaceRef create_target(bool tiled) {
     return surface;
 }
 
-static int bind_surface(uint32_t vm, void *ptr) {
+static int bind_surface(uint32_t vm, void *ptr, unsigned target) {
     struct drm_xe_vm_bind b = {.vm_id = vm, .num_binds = 1};
     b.bind.op = DRM_XE_VM_BIND_OP_MAP_USERPTR;
     b.bind.userptr = (uintptr_t)ptr;
-    b.bind.addr = BASE + RT;
+    b.bind.addr = BASE + RT + target * RT_BYTES;
     b.bind.range = RT_BYTES;
     b.bind.pat_index = 3; // MTL coherent WB
     return xe_ioctl(DRM_IOCTL_XE_VM_BIND, &b);
@@ -39,6 +39,7 @@ typedef struct {
     bool (*verify)(const uint32_t *, bool, bool);
     void (*uniforms)(uint8_t *, unsigned);
     unsigned draws;
+    bool (*verify_mrt)(const uint32_t *, const float *);
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -75,11 +76,16 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     int status = 1;
     uint32_t bo = 0;
     uint8_t *mem = NULL;
-    bool bound = false, imported = false;
+    bool bound = false;
+    unsigned imported = 0, targets = test->verify_mrt ? 2 : 1;
     // The IOSurface occupies the entire RT range. No shadow GEM backing.
     const unsigned bo_size = textured && (!tiled || test->uniforms) ? RT : BYTES;
-    IOSurfaceRef io = NULL;
-    void *pixels = NULL;
+    IOSurfaceRef io[2] = {0};
+    void *pixels[2] = {0};
+    if (test->verify_mrt && (bo_size != RT || compute || tiled || RT < Z_OFFSET + RT_BYTES)) {
+        IOServiceClose(g_conn);
+        return 1;
+    }
     struct drm_xe_vm_create vm = {0};
     struct drm_xe_engine_class_instance engine = {.engine_class = compute ? DRM_XE_ENGINE_CLASS_COMPUTE : DRM_XE_ENGINE_CLASS_RENDER};
     struct drm_xe_exec_queue_create q = {
@@ -95,22 +101,22 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     bound = true;
     memcpy(mem, image, bo_size);
     cpu_clflush_range(mem, bo_size);
-    pixels = mem + RT;
-    if (textured && (!tiled || test->uniforms)) {
-        io = create_target(tiled);
-        if (!io || IOSurfaceGetBytesPerRow(io) != SIDE * 4 ||
-            IOSurfaceGetAllocSize(io) < RT_BYTES || IOSurfaceLock(io, 0, NULL)) goto done;
-        pixels = IOSurfaceGetBaseAddress(io);
-        if (pixels) {
+    pixels[0] = mem + RT;
+    for (unsigned j = 0; bo_size == RT && j < targets; j++) {
+        io[j] = create_target(tiled);
+        if (!io[j] || IOSurfaceGetBytesPerRow(io[j]) != SIDE * 4 ||
+            IOSurfaceGetAllocSize(io[j]) < RT_BYTES || IOSurfaceLock(io[j], 0, NULL)) goto done;
+        pixels[j] = IOSurfaceGetBaseAddress(io[j]);
+        if (pixels[j]) {
             for (unsigned i = 0; i < SIDE * SIDE; i++)
-                ((uint32_t *)pixels)[i] = test->background(tiled);
-            cpu_clflush_range(pixels, RT_BYTES);
+                ((uint32_t *)pixels[j])[i] = test->background(tiled);
+            cpu_clflush_range(pixels[j], RT_BYTES);
         }
-        if (IOSurfaceUnlock(io, 0, NULL) || !pixels || ((uintptr_t)pixels & 4095)) goto done;
-        if (bind_surface(vm.vm_id, pixels)) { perror("MAP_USERPTR"); goto done; }
-        imported = true;
-        printf("IOSurface id=%u pitch=%zu MAP_USERPTR\n", IOSurfaceGetID(io),
-               IOSurfaceGetBytesPerRow(io));
+        if (IOSurfaceUnlock(io[j], 0, NULL) || !pixels[j] || ((uintptr_t)pixels[j] & 4095)) goto done;
+        if (bind_surface(vm.vm_id, pixels[j], j)) { perror("MAP_USERPTR"); goto done; }
+        imported++;
+        printf("IOSurface id=%u pitch=%zu MAP_USERPTR\n", IOSurfaceGetID(io[j]),
+               IOSurfaceGetBytesPerRow(io[j]));
     }
     if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q)) { perror("EXEC_QUEUE_CREATE"); goto done; }
     volatile uint64_t *sync = (volatile uint64_t *)(mem + SYNC);
@@ -139,20 +145,24 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         if (!counters_unchanged()) goto done;
         if (rc || sync[0] != uf.timeline_value || sync[1] != POST) goto done;
     }
-    {
-        if (io && IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL)) goto done;
-        cpu_clflush_range(pixels, RT_BYTES);
-        if ((!io || pixels == IOSurfaceGetBaseAddress(io)) && test->verify(pixels, textured, tiled))
-            status = 0;
-        if (io && IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL)) status = 1;
+    status = 0;
+    for (unsigned j = 0; j < targets; j++) {
+        if (io[j] && IOSurfaceLock(io[j], kIOSurfaceLockReadOnly, NULL)) { status = 1; goto done; }
+        cpu_clflush_range(pixels[j], RT_BYTES);
+        if (j) cpu_clflush_range(mem + Z_OFFSET, RT_BYTES);
+        if ((io[j] && pixels[j] != IOSurfaceGetBaseAddress(io[j])) ||
+            !(j ? test->verify_mrt(pixels[j], (const float *)(mem + Z_OFFSET)) :
+                  test->verify(pixels[j], textured, tiled))) status = 1;
+        if (io[j] && IOSurfaceUnlock(io[j], kIOSurfaceLockReadOnly, NULL)) status = 1;
     }
 done:
     if (q.exec_queue_id) {
         struct drm_xe_exec_queue_destroy destroy = {.exec_queue_id = q.exec_queue_id};
         if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &destroy)) status = 1;
     }
-    if (imported && xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0,
-                                  BASE + RT, RT_BYTES)) status = 1;
+    for (unsigned j = 0; j < imported; j++)
+        if (xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0,
+                                  BASE + RT + j * RT_BYTES, RT_BYTES)) status = 1;
     if (bound && xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0, BASE, bo_size)) status = 1;
     xe_bo_unmap(bo, mem);
     xe_bo_close(bo);
@@ -161,7 +171,7 @@ done:
         if (xe_ioctl(DRM_IOCTL_XE_VM_DESTROY, &destroy)) status = 1;
     }
     IOServiceClose(g_conn);
-    if (io) CFRelease(io);
+    for (unsigned j = 0; j < targets; j++) if (io[j]) CFRelease(io[j]);
     image_audit_t images = audit_loaded_images();
     printf("dyld zero_vulkan=%d zero_libLLVM=%d zero_nvmtl=%d zero_spirv=%d\n",
            !images.vulkan, !images.llvm, !images.nvmtl, !images.spirv);

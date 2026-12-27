@@ -576,3 +576,28 @@ done
 最终快速回归和限时语料脚本通过。SkyLight 31/31、QuartzCore 180/180、CoreUI AIR 17/17。CoreImage 独立 ISA 60/360，单目标和双目标各 360/360。SkyLight 单入口限 5 秒，QuartzCore 三个大型 fixed_frag 入口各限 300 秒，其余非 MPS 扫描入口各限 15 秒。C11 使用 -Wall -Wextra -Werror，otool、nm、dyld 映像审计通过，系统 libllvm-flatbuffers 单列。缓存专测另通过 ASan 和 UBSan。引用与资产单测 7/7。
 
 本次启动从任务开始至离线扫描结束，dispatch_faults 0x22、missed_irq 0、hang 1、stall 0 均未变。全机 fallback 从 874 增至 907，在首次纹理 EIO 后的回归期间保持 907。已有粘滞故障位无法排除同位重复置位，全机计数也无法用于归因单个进程。
+
+## Stage 1.2l · 7D55 RCS0 双目标、深度和 SkyLight 横向模糊
+
+本机 25G342 离屏验证。两个脚本均支持 `--offline`，只编译、审计并生成批次。真机模式核对 PCI ID，每次 EXEC 等待 user fence 最长 2 秒，同时核对 PIPE_CONTROL PostSync 和提交前后故障计数。
+
+```sh
+./hacktion counters
+# 仅当本次启动已核实历史粘滞位为 0x22 时设置，默认期望 0
+export NM_EXPECT_DISPATCH_FAULTS=0x22
+./native-metal/scripts/build_stage1_3d_primitives.sh
+./native-metal/scripts/build_stage1_skylight_blur_live.sh
+```
+
+[primitives.metal](tests/primitives.metal) 用 vertex_id 选择顶点、instance_id 区分左右半屏。一次 EXEC 先用 UINT16 索引绘制中间 128 行（Z=0.25），再用 UINT32 索引覆盖全屏（Z=0.75）。每次 RANDOM 绘制 6 个索引、2 个实例，base vertex 和 base instance 均为 0。ISL 为 R32_FLOAT 深度用途生成 gen125 D32_FLOAT Tile4、空模板、空 HiZ 和 CLEAR_PARAMS 状态。未启用 HiZ 快清，提交前 CPU 将深度逐点初始化为 1。LESS 测试与深度写入开启。片元结构体同时写绑定槽 0 和 1，各槽映射一张独立的线性 BGRA8 IOSurface。当前双目标样例不绑定纹理，单目标纹理仍使用槽 1。
+
+| 256×256 读回 | 本机结果 |
+| --- | --- |
+| RT0 实例和远近标记 | 65536/65536 精确 |
+| RT1 互补标记 | 65536/65536 精确 |
+| Tile4 D32 逐点解址 | 65536/65536 精确，近远各 32768 |
+| SkyLight 横向模糊 | 64110/65536 精确，65536/65536 在 1 LSB 内 |
+
+[模糊测试](xe_submit/skylight_blur_live.c) 只读解析系统 SkyLightShaders.air64.metallib，链接 SimpleVertexShadow 和 ShadowHorizontalBlurFragment。按名称设置横向、半径 12、关闭 rim 的布尔常量，检查原始半径 12 辅助函数的 13 次采样后内联。输入是逐行变化的高频 alpha 图案，采用非归一化像素坐标、线性过滤和边缘钳制，关闭颜色混合。CPU 用双精度把六对线性采样展开为 25 点卷积。BGRA8 的 B 为原始 alpha，R 和 A 为零，三者必须精确。G 为卷积结果，允许线性过滤和 UNORM 量化带来 1 级误差。实测 1426 个像素相差 1 级，最大绝对误差 1。该验证仅覆盖上述特化，未接入 WindowServer。
+
+同轮快速回归通过。除上述两项外，还运行了 compute、render、textured、skylight、helper、write_2d、skylight_live、quartzcore_live、coreimage_live、mps_live 和 isa_cache。SkyLight 语料 31/31，引用与资产单测 7/7。另取 MPSCore 前 8 个计算入口，沿用解码和编译各 2 秒的限制，AIR、NIR、ISA 均为 8/8，未重跑七库全扫。严格编译、otool、nm 和运行时映像审计通过。全程 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，fallback 保持 907。粘滞位无法识别同位重复置位。

@@ -94,7 +94,7 @@ static bool verify(const uint32_t *pixels, bool textured, bool tiled) {
 }
 
 int main(int argc, char **argv) {
-    scene test = {background, texel, verify, uniforms, 2};
+    scene test = {background, texel, verify, uniforms, .draws = 2};
     if (argc != 2 && !(argc == 3 && !strcmp(argv[2],"--offline"))) return 1;
     if (run_scene(argv[1], true, argc == 3, &test)) return 1;
     probe = true;

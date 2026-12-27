@@ -127,6 +127,9 @@ typedef struct nm_air_module {
     unsigned visible_count;
     // Explicit corpus specialization for named prefix/postfix callbacks.
     bool strided_callbacks;
+    // Borrowed post-initialization booleans, indexed by module-global SSA ID.
+    // Zero means unspecified, 1/2 encode false/true.
+    const uint8_t *bool_constants;
 } nm_air_module_t;
 
 // Decode an unwrapped AIR LLVM bitcode buffer (starting with "BC\xC0\xDE") for `entry_name`

@@ -233,10 +233,11 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (!vs) in->data.interpolation = arg->linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
-        } else if (vs && (arg->kind == NM_ARG_VERTEX_ID || (standalone && arg->kind == NM_ARG_INSTANCE_ID))) {
+        } else if (vs && (arg->kind == NM_ARG_VERTEX_ID || arg->kind == NM_ARG_INSTANCE_ID)) {
             if (t->kind != NM_TY_INT || (t->bits != 16 && t->bits != 32)) return NULL;
             nir_def *index = arg->kind == NM_ARG_VERTEX_ID ? nir_load_vertex_id_zero_base(b) :
-                nir_iadd(b,nir_load_instance_id(b),nir_load_base_instance(b));
+                standalone ? nir_iadd(b,nir_load_instance_id(b),nir_load_base_instance(b)) :
+                nir_load_instance_id(b); // Linked draws always have base instance zero.
             v[id] = nir_u2uN(b,index,t->bits);
         } else if (standalone && !vs && arg->kind == NM_ARG_POINT_COORD) {
             nir_variable *in = nir_variable_create(b->shader,nir_var_shader_in,glsl_vec2_type(),"point_coord");
@@ -283,11 +284,13 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     }
     for (unsigned i = call && !external ? m->first_param_val_id : 0; i < m->value_count; i++) {
         const nm_bc_value_t *value = &m->values[i];
-        // Standalone compilation reserves sampler slots for module globals.
+        // Linked programs can bind one AIR global sampler at slot zero.
         // The sampler descriptor is external state, never baked into the ISA.
-        if (standalone && value->cast_source) {
+        if (value->cast_source) {
             unsigned global = value->cast_source - 1;
+            if (global >= m->value_count) return NULL;
             const nm_bc_value_t *source = m->values + global;
+            if (!standalone && strcmp(source->name,"__air_sampler_state")) continue;
             // AIR also bitcasts function constants and implicit locations.
             // Those addresses must not consume any of the 16 sampler slots.
             if (strstr(source->name,"__metal_implicit_attr_int_expr_") ||
@@ -301,6 +304,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (!state->global_sampler[global] && state->next_sampler < 16)
                     state->global_sampler[global] = ++state->next_sampler;
                 samplers[i] = state->global_sampler[global];
+                if (!standalone && samplers[i] != 1) return NULL;
                 if (samplers[i]) v[i] = nir_imm_int64(b,samplers[i]-1);
             }
         }
@@ -563,6 +567,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             // The host materializes post-initialization function constants.
             // A byte per global SSA ID keeps all alternatives live in the ISA.
             const nm_bc_value_t *ptr = &m->values[op->op0];
+            if (!a && root->bool_constants && op->op0 < root->first_param_val_id &&
+                root->bool_constants[op->op0] && ptr->initializer && ptr->global_as == 2 &&
+                dst->kind == NM_TY_INT && dst->bits == 8) {
+                res = nir_imm_intN_t(b,root->bool_constants[op->op0] - 1,8);
+                break;
+            }
             if (!a && standalone && ptr->initializer && op->op0 < 4096 &&
                 ptr->global_as == 2 && dst->kind == NM_TY_INT && dst->bits == 8)
                 a = nir_imm_int64(b,NM_BUFFER_VA(31) + op->op0);
@@ -1311,7 +1321,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     }
     if (!vs && !a && m->color_count == 1) a = agg[return_id].field[0];
     if (!vs && m->color_count > 1) {
-        if (!standalone || m->color_count > 8) return NULL;
+        if (m->color_count > 8) return NULL;
         a = agg[return_id].field[0];
         for (unsigned j = 1; j < m->color_count; j++) {
             nir_def *field = agg[return_id].field[j];
@@ -1424,6 +1434,8 @@ bool nm_compile_render(const nm_air_module_t *vs, const nm_air_module_t *fs,
                        nm_render_program *p) {
     *p = (nm_render_program){0};
     if (vs->stage != NM_AIR_STAGE_VERTEX || fs->stage != NM_AIR_STAGE_FRAGMENT) return false;
+    if (!fs->color_count || fs->color_count > 2 || fs->color_slot[0] ||
+        (fs->color_count == 2 && fs->color_slot[1] != 1)) return false;
     process_intel_debug_variable();
     glsl_type_singleton_init_or_ref();
     p->ctx = ralloc_context(NULL);
@@ -1437,7 +1449,7 @@ bool nm_compile_render(const nm_air_module_t *vs, const nm_air_module_t *fs,
     p->vs_code = compile_stage(compiler, vs, p, vs);
     if (!p->vs_code) goto fail;
     p->fs_code = compile_stage(compiler, fs, p, vs);
-    if (!p->fs_code) goto fail;
+    if (!p->fs_code || (fs->color_count == 2 && p->sampled)) goto fail;
     p->vs_threads = dev->max_vs_threads;
     p->ps_threads = dev->max_threads_per_psd;
     p->push_kb = dev->max_constant_urb_size_kb;

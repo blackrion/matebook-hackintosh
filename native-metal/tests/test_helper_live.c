@@ -80,6 +80,6 @@ static bool check_calls(const char *path) {
 int main(int argc, char **argv) {
     if (argc != 2 && !(argc == 3 && !strcmp(argv[2],"--offline"))) return 1;
     if (!check_calls(argv[1])) return 1;
-    const scene test = {background, texel, verify, NULL, 1};
+    const scene test = {background, texel, verify, NULL, .draws = 1};
     return run_scene(argv[1],true,argc == 3,&test);
 }

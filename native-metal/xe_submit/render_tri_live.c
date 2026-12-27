@@ -63,6 +63,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s [--textured] library.metallib [--offline]\n", exe);
         return 1;
     }
-    const scene test = {background, texel, verify, NULL, 1};
+    const scene test = {background, texel, verify, NULL, .draws = 1};
     return run_scene(argv[1], textured, argc == 3, &test);
 }

@@ -38,7 +38,7 @@ static bool verify(const uint32_t *pixels, bool surface, bool tiled) {
 int main(int argc, char **argv) {
     bool offline = argc == 3 && !strcmp(argv[1],"--offline");
     if (argc != 2 && !offline) return 1;
-    const scene test = {background,texel,verify,inputs,1};
+    const scene test = {background,texel,verify,inputs, .draws = 1};
     for (kind=QC_FLOAT; kind<=QC_UINT; kind++)
         if (run_render_scene(argv[argc-1],true,offline,&test,kind)) return 1;
     return 0;

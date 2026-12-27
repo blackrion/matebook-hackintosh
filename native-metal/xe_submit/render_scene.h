@@ -4,7 +4,7 @@
 #include "render_batch.h"
 #include "../air/direct.h"
 
-enum scene_kind { LOCAL, SKYLIGHT, QC_FLOAT, QC_UINT };
+
 #include <IOSurface/IOSurfaceRef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +26,8 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
     for (unsigned i = 0; ok && i < 2; i++) {
         const nm_metallib_fn_t *f = nm_metallib_find(&lib, kind >= QC_FLOAT ?
             (i ? (kind == QC_UINT ? "read_surf_frag_rg_uint" : "read_surf_frag") : "read_surf_vert") :
+            kind == PRIMITIVES ? (i ? "primitives_fs" : "primitives_vs") :
+            kind == BLUR ? (i ? "ShadowHorizontalBlurFragment" : "SimpleVertexShadow") :
             kind == SKYLIGHT ?
             (textured ? (i ? "SimpleTextureFragment" : "SimpleVertex") :
                         (i ? "SimpleColorFragment" : "SimpleColorVertex")) : layers ?
@@ -35,7 +37,46 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
                     f->name, &m[i], err, sizeof(err)) && m[i].stage == i;
         if (ok) printf("AIR %s: %u instructions, %u helpers\n", f->name, m[i].inst_count, m[i].helper_count);
     }
-    if (ok && kind >= QC_FLOAT) {
+    if (ok && m[1].color_count != (kind == PRIMITIVES ? 2u : 1u)) ok = false;
+    uint8_t constants[256] = {0};
+    if (ok && kind == BLUR) {
+        const nm_air_arg_t *v = m[0].args, *f = m[1].args;
+        ok = m[0].arg_count == 3 && m[0].varying_count == 1 &&
+             v[0].kind == NM_ARG_ATTRIBUTE && !v[0].buffer_index &&
+             v[1].kind == NM_ARG_ATTRIBUTE && v[1].buffer_index == 1 &&
+             v[2].kind == NM_ARG_BUFFER && v[2].buffer_index == 1 &&
+             m[1].arg_count == 6 && f[0].kind == NM_ARG_POSITION && f[1].kind == NM_ARG_VARYING &&
+             !strcmp(m[0].outputs[0],f[1].semantic) && f[2].kind == NM_ARG_TEXTURE && !f[2].buffer_index &&
+             f[3].kind == NM_ARG_BUFFER && f[3].buffer_index == 2 &&
+             f[4].kind == NM_ARG_BUFFER && f[4].buffer_index == 3 &&
+             f[5].kind == NM_ARG_BUFFER && f[5].buffer_index == 1 &&
+             m[1].first_param_val_id <= sizeof(constants) && m[1].color_count == 1;
+        bool radius = false, horizontal = false;
+        for (unsigned j = 0; ok && j < m[1].first_param_val_id; j++) {
+            const char *name = m[1].values[j].name;
+            if (!strcmp(name,"_ZL13is_horizontal")) { horizontal = true; constants[j] = 2; }
+            if (strncmp(name,"_ZL",3) || (!strstr(name,"is_radius_") && !strstr(name,"is_rim_"))) continue;
+            bool selected = !strcmp(name,"_ZL15is_radius_eq_12");
+            constants[j] = 1 + selected;
+            radius |= selected;
+        }
+        unsigned samples = 0;
+        for (unsigned j = 0; ok && j < m[1].helper_count; j++) {
+            const nm_air_module_t *h = m[1].helpers + j;
+            if (!strstr(m[1].values[h->kernel_fn_val_id].name,"apply_gaussian_blur_horizontal_radius_12N"))
+                continue;
+            for (unsigned k = 0; k < h->inst_count; k++)
+                if (h->insts[k].kind == NM_OP_CALL &&
+                    !strcmp(h->values[h->insts[k].subop].name,"air.sample_texture_2d.v4f32")) samples++;
+        }
+        ok = ok && radius && horizontal && samples == 13;
+        if (ok) puts("SkyLight horizontal radius 12, 13 linear samples, rim disabled");
+        m[1].bool_constants = constants;
+    } else if (ok && kind == PRIMITIVES) {
+        ok = m[0].arg_count == 2 && m[0].args[0].kind == NM_ARG_VERTEX_ID &&
+             m[0].args[1].kind == NM_ARG_INSTANCE_ID && m[0].varying_count == 1 &&
+             m[1].color_count == 2 && !m[1].color_slot[0] && m[1].color_slot[1] == 1;
+    } else if (ok && kind >= QC_FLOAT) {
         const nm_air_arg_t *f = m[1].args;
         ok = m[0].arg_count == 1 && m[0].args[0].kind == NM_ARG_VERTEX_ID &&
              !m[0].varying_count && m[1].color_count == 1 && !m[1].color_slot[0] &&
@@ -110,7 +151,8 @@ static inline unsigned quantize(unsigned c, unsigned max) {
 
 static int run_render_scene(const char *path, bool textured, bool offline, const scene *test, enum scene_kind kind) {
     nm_render_program p, second = {0};
-    nm_render_program *upper = test->draws == 2 ? &second : NULL;
+    nm_render_program *upper = test->draws == 2 && kind != PRIMITIVES ? &second : NULL;
+    if ((kind == PRIMITIVES) != (test->verify_mrt != NULL)) return 1;
     if (!test->draws || test->draws > 2 || (upper && (!test->uniforms || RT == UPPER_TEX))) return 1;
     if (!compile_library(path, textured, test->uniforms != NULL, kind, &p, upper)) return 1;
     printf("VS %uB vertex_id=%d urb_read=%u grf_start=%u urb=%ux%u@%u threads=%u\n",
@@ -126,11 +168,11 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
            p.fs.uses_src_depth, p.fs.uses_src_w, p.fs.num_varying_inputs);
     int status = 1;
     uint8_t *image = calloc(1, BYTES);
-    if (!image || !p.vs.uses_vertexid || !p.vs.base.urb_read_length ||
+    if (!image || p.vs.uses_instanceid != (kind == PRIMITIVES) || !p.vs.uses_vertexid || !p.vs.base.urb_read_length ||
         !p.vs.base.base.program_size || p.vs.base.base.program_size > 4096 ||
         p.fs.base.program_size > 4096 || !p.fs.dispatch_16 ||
         p.fs.prog_offset_16 >= p.fs.base.program_size || p.fs.prog_offset_16 % 64 ||
-        p.sampled != textured || p.fs.num_varying_inputs != (kind >= QC_FLOAT ? 0u : kind == SKYLIGHT ? 1u : textured ? 2u : 0u) ||
+        p.sampled != textured || p.fs.num_varying_inputs != (kind >= QC_FLOAT ? 0u : kind != LOCAL ? 1u : textured ? 2u : 0u) ||
         p.vs.base.base.total_scratch || p.fs.base.total_scratch) {
         fprintf(stderr, "Unsupported shader payload\n");
         goto done;
@@ -175,11 +217,11 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
             for (unsigned i = RT; i < BYTES; i += 4)
                 *(uint32_t *)(image + i) = textured ? test->background(tiled) : SENTINEL;
         }
-        size_t bytes = build_batch(image, &p, tiled, kind >= QC_FLOAT, kind == QC_UINT, upper);
+        size_t bytes = build_batch(image, &p, tiled, kind, upper);
         printf("gen125 batch=%zuB push=%uKiB PS threads=%u\n", bytes, p.push_kb, p.ps_threads);
         fflush(stdout);
         if (!bytes || bytes > VS_OFFSET) { status = 1; break; }
-        status = offline ? 0 : submit(image, textured || kind == SKYLIGHT, tiled, test, false);
+        status = offline ? 0 : submit(image, textured || kind == SKYLIGHT || kind == PRIMITIVES, tiled, test, false);
         if (status) break;
     }
 done:

@@ -14,7 +14,7 @@
 static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
                     enum isl_format format, bool tiled, bool source, unsigned mocs) {
     unsigned side = source ? TEX_SIDE : SIDE;
-    unsigned address = offset == UPPER_SOURCE ? UPPER_TEX : source ? TEX : RT;
+    unsigned address = offset == SECOND_SURFACE ? RT + RT_BYTES : offset == UPPER_SOURCE ? UPPER_TEX : source ? TEX : RT;
     isl_surf_usage_flags_t usage = source ? ISL_SURF_USAGE_TEXTURE_BIT :
                                             ISL_SURF_USAGE_RENDER_TARGET_BIT;
     struct isl_surf surf;
@@ -36,7 +36,11 @@ static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
     return true;
 }
 
-static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, bool quad, bool integer, const nm_render_program *upper) {
+enum scene_kind { LOCAL, SKYLIGHT, PRIMITIVES, BLUR, QC_FLOAT, QC_UINT };
+
+static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper) {
+    bool mrt = kind == PRIMITIVES, blur = kind == BLUR;
+    bool quad = kind >= QC_FLOAT || blur, integer = kind == QC_UINT;
     uint32_t *dw = (uint32_t *)(mem + BATCH);
     uint8_t *state = mem + STATE;
     const unsigned mocs = 2; // MTL internal WB
@@ -45,6 +49,11 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     *(uint32_t *)(state + TABLE) = SURFACE;
     if (!surface(&dev, state, SURFACE, tiled ? ISL_FORMAT_R10G10B10A2_UNORM :
                  ISL_FORMAT_B8G8R8A8_UNORM, tiled, false, mocs)) return 0;
+    if (mrt) {
+        if (tiled || upper || p->sampled || RT < Z_OFFSET + RT_BYTES) return 0;
+        *(uint32_t *)(state + TABLE + 4) = SECOND_SURFACE;
+        if (!surface(&dev,state,SECOND_SURFACE,ISL_FORMAT_B8G8R8A8_UNORM,false,false,mocs)) return 0;
+    }
     if (upper) {
         uint32_t *table = (uint32_t *)(state + UPPER_TABLE);
         table[0] = SURFACE;
@@ -56,13 +65,17 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         if (!surface(&dev, state, SOURCE, integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs))
             return 0;
         GFX125_SAMPLER_STATE_pack(NULL, state + SAMPLER, &(struct GFX125_SAMPLER_STATE){
-            .MinModeFilter = MAPFILTER_NEAREST, .MagModeFilter = MAPFILTER_NEAREST,
+            .MinModeFilter = blur ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
+            .MagModeFilter = blur ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
+            .NonnormalizedCoordinateEnable = blur,
+            .UAddressMinFilterRoundingEnable = blur, .UAddressMagFilterRoundingEnable = blur,
+            .VAddressMinFilterRoundingEnable = blur, .VAddressMagFilterRoundingEnable = blur,
             .TCXAddressControlMode = TCM_CLAMP, .TCYAddressControlMode = TCM_CLAMP,
             .TCZAddressControlMode = TCM_CLAMP,
         });
         GFX125_BLEND_STATE_ENTRY_pack(NULL, state + BLEND + 4 * GFX125_BLEND_STATE_length,
             &(struct GFX125_BLEND_STATE_ENTRY){
-                .ColorBufferBlendEnable = true, .ColorClampRange = COLORCLAMP_RTFORMAT,
+                .ColorBufferBlendEnable = !blur, .ColorClampRange = COLORCLAMP_RTFORMAT,
                 .PreBlendColorClampEnable = true, .PostBlendColorClampEnable = true,
                 .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
                 .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
@@ -139,11 +152,32 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     EMIT(3DSTATE_SAMPLE_PATTERN, ._1xSample0XOffset = 0.5f, ._1xSample0YOffset = 0.5f);
     EMIT(3DSTATE_MULTISAMPLE);
     EMIT(3DSTATE_SAMPLE_MASK, .SampleMask = 1);
-    EMIT(3DSTATE_DEPTH_BUFFER, .SurfaceType = SURFTYPE_NULL, .SurfaceFormat = D32_FLOAT,
-         .TiledMode = TILE4, .MOCS = mocs);
-    EMIT(3DSTATE_STENCIL_BUFFER, .MOCS = mocs);
-    EMIT(3DSTATE_HIER_DEPTH_BUFFER, .MOCS = mocs);
-    EMIT(3DSTATE_WM_DEPTH_STENCIL);
+    if (mrt) {
+        struct isl_surf z;
+        if (!isl_surf_init_s(&dev, &z, &(struct isl_surf_init_info){.dim = ISL_SURF_DIM_2D, .format = ISL_FORMAT_R32_FLOAT,
+                .width = SIDE, .height = SIDE, .depth = 1, .levels = 1, .array_len = 1,
+                .samples = 1, .usage = ISL_SURF_USAGE_DEPTH_BIT, .tiling_flags = ISL_TILING_4_BIT}) ||
+            z.tiling != ISL_TILING_4 || z.row_pitch_B != SIDE * 4 || z.size_B != RT_BYTES ||
+            (BASE + Z_OFFSET) % z.alignment_B ||
+            dev.ds.size != 4 * (GFX125_3DSTATE_DEPTH_BUFFER_length + GFX125_3DSTATE_STENCIL_BUFFER_length +
+                GFX125_3DSTATE_HIER_DEPTH_BUFFER_length + GFX125_3DSTATE_CLEAR_PARAMS_length)) return 0;
+        // Without HiZ, CLEAR_PARAMS carries no fast clear. Initialize every D32 texel.
+        float *depth = (float *)(mem + Z_OFFSET);
+        for (unsigned j = 0; j < SIDE * SIDE; j++) depth[j] = 1.0f;
+        struct isl_view view = {.format = z.format, .usage = ISL_SURF_USAGE_DEPTH_BIT,
+                                .levels = 1, .array_len = 1};
+        isl_emit_depth_stencil_hiz(&dev, dw, .depth_surf = &z, .view = &view,
+            .depth_address = BASE + Z_OFFSET, .mocs = mocs, .depth_clear_value = 1.0f);
+        dw += dev.ds.size / 4;
+        EMIT(3DSTATE_WM_DEPTH_STENCIL, .DepthTestEnable = true, .DepthBufferWriteEnable = true,
+             .DepthTestFunction = COMPAREFUNCTION_LESS);
+    } else {
+        EMIT(3DSTATE_DEPTH_BUFFER, .SurfaceType = SURFTYPE_NULL, .SurfaceFormat = D32_FLOAT,
+             .TiledMode = TILE4, .MOCS = mocs);
+        EMIT(3DSTATE_STENCIL_BUFFER, .MOCS = mocs);
+        EMIT(3DSTATE_HIER_DEPTH_BUFFER, .MOCS = mocs);
+        EMIT(3DSTATE_WM_DEPTH_STENCIL);
+    }
     EMIT(3DSTATE_WM_HZ_OP);
     EMIT(3DSTATE_VF);
     EMIT(3DSTATE_VF_TOPOLOGY, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST);
@@ -156,7 +190,8 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     });
     dw += GFX125_VERTEX_ELEMENT_STATE_length;
     EMIT(3DSTATE_VF_INSTANCING);
-    EMIT(3DSTATE_VF_SGVS, .VertexIDEnable = true, .VertexIDComponentNumber = COMP_2);
+    EMIT(3DSTATE_VF_SGVS, .VertexIDEnable = true, .VertexIDComponentNumber = COMP_2,
+         .InstanceIDEnable = mrt, .InstanceIDComponentNumber = mrt ? COMP_3 : 0);
     EMIT(3DSTATE_VF_SGVS_2);
     // Shader addresses are relative to the instruction base, tables to STATE.
     for (unsigned layer=0; layer < (upper ? 2u : 1u); layer++) {
@@ -189,7 +224,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         EMIT(3DSTATE_WM, .BarycentricInterpolationMode = p->fs.barycentric_interp_modes,
              .ForceThreadDispatchEnable = ForceON);
         EMIT(3DSTATE_PS, .KernelStartPointer0 = (layer ? UPPER_FS : FS_OFFSET) - VS_OFFSET + p->fs.prog_offset_16,
-             ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled,
+             ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled + mrt,
              .SamplerCount = p->sampled ? 1 : 0,
              .VectorMaskEnable = p->fs.uses_vmask, .MaximumNumberofThreadsPerPSD = p->ps_threads - 1,
              .DispatchGRFStartRegisterForConstantSetupData0 = p->fs.dispatch_grf_start_reg_16);
@@ -198,16 +233,28 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
              .PixelShaderUsesSourceW = p->fs.uses_src_w,
              .PixelShaderRequiresSourceDepthandorWPlaneCoefficients = p->fs.uses_depth_w_coefficients,
              .PixelShaderKillsPixel = p->fs.uses_kill);
-        EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled,
+        EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled && !blur,
              .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
              .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
              .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,
              .DestinationAlphaBlendFactor = BLENDFACTOR_INV_SRC_ALPHA);
-        EMIT(3DPRIMITIVE, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
+        if (mrt) {
+            const uint16_t near_ids[] = {0,1,2,2,1,3};
+            const uint32_t far_ids[] = {4,5,6,6,5,7};
+            memcpy(mem + INDEX_OFFSET, near_ids, sizeof(near_ids));
+            memcpy(mem + INDEX_OFFSET + 64, far_ids, sizeof(far_ids));
+            for (unsigned far = 0; far < 2; far++) {
+                EMIT(3DSTATE_INDEX_BUFFER, .MOCS = mocs, .IndexFormat = far ? INDEX_DWORD : INDEX_WORD,
+                     .BufferStartingAddress = BASE + INDEX_OFFSET + 64 * far,
+                     .BufferSize = far ? sizeof(far_ids) : sizeof(near_ids));
+                EMIT(3DPRIMITIVE, .PrimitiveTopologyType = _3DPRIM_TRILIST, .VertexAccessType = RANDOM,
+                     .EndOffsetEnable = false, .VertexCountPerInstance = 6, .InstanceCount = 2);
+            }
+        } else EMIT(3DPRIMITIVE, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
              .VertexCountPerInstance = quad ? 4 : 3, .InstanceCount = 1);
     }
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
-         .TileCacheFlushEnable = true, .DCFlushEnable = true,
+         .DepthCacheFlushEnable = mrt, .TileCacheFlushEnable = true, .DCFlushEnable = true,
          .PostSyncOperation = WriteImmediateData, .Address = BASE + SYNC + 8, .ImmediateData = POST);
     EMIT(MI_BATCH_BUFFER_END);
     return (uint8_t *)dw - mem;
