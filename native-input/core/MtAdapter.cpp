@@ -16,6 +16,7 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
     uint16_t next=0, held=0;
     Origin anchors[16]{};
     unsigned touches=0;
+    const bool suppress=typing && typing->recent(nowUs,window);
     for (unsigned i=0; i<r.count; ++i) {
         const auto &c=r.contacts[i];
         if (!c.tip || !c.confident || c.areaMm2>=300) continue;
@@ -23,6 +24,7 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
         // deliberate 1 mm displacement. Keep tracking drags into the rim.
         const unsigned bit=1u<<c.id;
         if (!(active&bit)) {
+            if (suppress) continue;
             const unsigned x=c.x*11760u/3684, y=c.y*6960u/2176;
             if ((pending&bit) || x<200 || y<200 || x>11560 || y>6760) {
                 auto &a=anchors[c.id];

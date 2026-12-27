@@ -1,10 +1,26 @@
-# FLMHTouchpad · Stage 4e
+# FLMHTouchpad + FLMHKeyboard · Stage 4f
 
 MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链接依赖。**原始 PTP 自动接管未成立**。现役设备依靠转换层，不能据此卸载现有驱动。
 
 [LPSS / GPIO 映射与证据分层](hw/Mapping.md) 记录 BAR0、Community、组内位、所有权门禁与公开规格来源。默认 `FLMH_INPUT_ALLOW_START=0` 直接拒绝启动。隔离的 1 产物仅供审查，禁止部署。
 
 [键盘、热键、背光、UVC 与环境光接管盘点](hw/Peripherals.md) 区分现役绑定和待验证功能。
+
+## 键盘和 Fn 桥接
+
+本轮只读 `ioreg -r -n PS2K -d1 -l` 可见 MSFT0001、PNP0303、端口 0x60/0x64 和 IRQ 1。现役 PS/2 驱动仍绑定，不能据此确认控制器翻译模式或华为 Fn 码。参考 [Set-1 表](https://wiki.osdev.org/PS/2_Keyboard#Scan_Code_Set_1) 与本机 SDK 的 IOHIDUsageTables.h。未读写端口、采集真实按键或控制背光。
+
+[Set1](keyboard/Set1.cpp) 接收已翻译的字节，区分 make/break、E0、Print Screen 假 Shift 和 E1 Pause。键盘 ID 1 是 Page 7 的 232 位位图，包含八个修饰键。Caps Lock 只报按下和松开，锁定状态由系统处理，未接 LED 输出。重复 make/break 去重。Consumer ID 2 是 Page 0x0C 单选择器，多键同时按下时取槽号最高者。媒体、静音、音量、屏幕亮度和键盘背光 Usage 见 [Fn](keyboard/Set1.hpp)。华为专有码全部为 `unverified_ec_scancode`，默认空表。构造时可传入生命周期覆盖解码器的最多 16 项 EcBinding，测试用编号纯属合成。
+
+[FLMHKeyboard](keyboard/FLMHKeyboard.cpp) 继承 IOHIDDevice，默认 `FLMH_KBD_ALLOW_START=0`。START=1 仅匹配预留的 FLMHSet1Provider，本轮不实现 i8042 端口所有者。约定由同一工作循环同步发送 vendor message，参数按整数值传递。1 为扫描字节，2 为睡前、醒后或丢包时全释放，3 为看门狗 tick，4/5 为 EC 按下/释放。stop 也清键。批量输入上限 64 B，溢出、未知码、前缀中断超时 50 ms 或单键 30 s 未刷新均清键。发送失败在下一次调用重试双报告释放。超时是离线假设，长按不重复的修饰键可能被提前释放。
+
+[键盘仿真](tests/keyboard.cpp) 驱动同一解码器和报告生成器，检查 200 轮睡醒、截断 E0、丢断码、溢出、12,800 个连续坏字节、接收失败和并发时间戳更新。未加载键盘 kext，未验证系统枚举、真实 PM 通知和热键响应。
+
+## 打字防误触
+
+成功上报非修饰键首次按下后，键盘仅向 FLMHLpss 发送单调微秒时间，不传键值。触控板用原子最大值防止乱序覆盖。MtAdapter::bindTyping 默认窗口 250 ms，可传 0 禁用。窗口内忽略新触点，原有触点仍可移动、释放，物理按键独立传递。到期后仍在板上的触点重新走常规边缘判定。窗口可能延迟刻意的新落指，尚未真机调参。
+
+[打字回归](tests/stress.inc) 通过同一 Set1 和 Typing 在主机模拟跨设备通知，200 组共 6,000 帧，经下述真实解析器检查拖动、滚动、三枚新触点、边缘位移、按键 ID 2、抬指及窗口到期前后 1 µs。未实测内核服务发现、消息时延或实际手势识别。
 
 ## 本机只读证据
 
@@ -67,4 +83,4 @@ python3 -B -m unittest matebook14-native/tests/test_references.py matebook14-nat
 
 SDK 缺少 IOHIDPrivateKeys.h，用空头补齐 include。双模式均用 C++17、-Wall -Wextra -Werror。核对 MH_KEXT_BUNDLE、纯虚引用、KDK 导出和 328 个 IOHIDDevice、266 个 IOService 虚表槽。ASan/UBSan 主机测试覆盖 FIFO、帧边界、触点生命周期、集合分配失败、共享中断、200 次所有者睡醒、100 次核心状态机睡醒和 9 个传输故障位置。另行构建普通分配器版本，用 leaks --atExit 检查主机进程。
 
-打包脚本无参数，自动重跑双模式和 ASan/UBSan。MT2 仿真在本机进程内调用 UUID 固定的 25G342 框架解析合成数据，覆盖 0–5 指、平移、按键、拒收重试、抬起与回绕。主机仿真不触碰输入设备。脚本仅对 START=0 临时副本做 ad hoc 签名，并在签名后复核 KDK 依赖版本、导入、虚表和纯虚引用。结果位于 `/tmp/native-input-usb-stage/`，含 FLMHTouchpad.kext、REVIEW.txt 和 SHA256SUMS。重复运行会保留上一版临时目录。仅供离线审查，无安装、挂载或重启操作。
+打包脚本无参数，自动重跑双模式、ASan/UBSan、独立 TSan 和 leaks。MT2 仿真在本机进程内调用 UUID 固定的 25G342 框架解析合成数据，覆盖 0–5 指、平移、按键、拒收重试、抬起与回绕。主机仿真不触碰输入设备。脚本仅对 START=0 临时副本做 ad hoc 签名，并在签名后复核 KDK 依赖版本、导入、虚表和纯虚引用。结果位于 `/tmp/native-input-usb-stage/`，含 FLMHTouchpad.kext、FLMHKeyboard.kext、REVIEW.txt 和 SHA256SUMS。重复运行会保留上一版临时目录。仅供离线审查，无安装、挂载或重启操作。

@@ -117,3 +117,57 @@ static void stress() {
     }
     std::printf("PASS Apple MT2 + ID2 12000/12000 frames, %u paths, 12000 malformed rejected\n",paths);
 }
+
+#include "../keyboard/Set1.hpp"
+
+static void typingStress() {
+    Typing clock;
+    Set1 keys({&clock,[](void *,const uint8_t *,unsigned){return true;},
+               [](void *p,uint64_t t){static_cast<Typing *>(p)->press(t);}});
+    Capture log;
+    Mt2Encoder encoder({&log,Capture::emit});
+    MtAdapter pad(encoder.sink());
+    pad.bindTyping(clock);
+    for (unsigned i=0;i<200;i++) {
+        uint64_t t=1000000ull*(i+1);
+        Gxtp7863Report r{};
+        auto send=[&](unsigned offset,unsigned count) {
+            r.scan=uint16_t(log.frames);
+            assert(pad.update(r,t+offset));
+            assert(log.last.bytes[16]==count && log.last.mouse[1]==r.click);
+        };
+        assert(keys.byte(0x2a,t));
+        r.count=2;
+        r.contacts[0]={0,true,true,1000,900};
+        r.contacts[1]={1,true,true,2000,900};
+        send(1,2);
+        assert(keys.byte(0x1e,t+2));
+        r.count=5;
+        for (unsigned j=2;j<5;j++) r.contacts[j]={uint8_t(j),true,true,1500,1000};
+        r.contacts[2].x=5;
+        for (unsigned j=0;j<25;j++) {
+            r.click=j>=3 && j<15;
+            r.contacts[0].x+=10;
+            r.contacts[1].x+=10;
+            r.contacts[2].x+=10;
+            send(10000*j+3,2);
+            auto *p=log.last.bytes+22;
+            assert(p[0]==1 && p[1]==4 && p[22]==2 && p[23]==4);
+            assert(log.last.buttonChanged==(j==3 || j==15));
+        }
+        assert(keys.byte(0x9e,t+245000) && keys.byte(0xaa,t+245001));
+        send(250001,2);
+        send(250002,5);
+        for (unsigned j=2;j<5;j++) assert(log.last.bytes[23+22*j]==3);
+        assert(keys.byte(0x30,t+250003));
+        r.count=0;
+        r.click=true;
+        send(250004,5);
+        for (unsigned j=0;j<5;j++) assert(log.last.bytes[23+22*j]==5);
+        r.click=false;
+        send(250005,0);
+        assert(keys.releaseAllKeys());
+    }
+    assert(log.frames==6000);
+    std::puts("PASS Apple MT2 typing + ID2 6000/6000 frames, 250ms boundary, active drag, lifts");
+}

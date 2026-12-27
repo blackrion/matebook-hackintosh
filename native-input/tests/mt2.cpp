@@ -4,6 +4,7 @@
 
 int main() {
     palms();
+    typingStress();
     stress();
     Capture log;
     Mt2Encoder encoder({&log,Capture::emit});

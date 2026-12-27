@@ -52,13 +52,18 @@ ext = root / 'Extensions'
 providers = {'kernel': root / 'Kernels/kernel'}
 providers['IOHIDFamily'] = ext / 'IOHIDFamily.kext/Contents/MacOS/IOHIDFamily'
 providers['IOPCIFamily'] = ext / 'IOPCIFamily.kext/Contents/MacOS/IOPCIFamily'
+keyboard = binary.name == 'FLMHKeyboard'
+if keyboard:
+    del providers['IOPCIFamily']
 undefined = set(run('nm', '-ju', binary).split())
 require(undefined and 'cxa_pure_virtual' not in run('nm', binary), 'empty imports or pure virtual')
 owner = {'__ZN11IOPCIDevice9metaClassE', '__ZN10IOWorkLoop8workLoopEv',
          '__ZN18IOTimerEventSource16timerEventSourceEP8OSObjectPFvS1_PS_E',
          '__ZN22IOInterruptEventSource20interruptEventSourceEP8OSObjectPFvS1_PS_iEP9IOServicei'}
+if keyboard:
+    owner = {'_mach_absolute_time'}
 require((undefined & owner) == (owner if start else set()), 'wrong START owner imports')
-print(f'START={start} PCI/workloop/IRQ/timer import gate checked')
+print(f'START={start} {binary.name} import gate checked')
 missing = undefined.copy()
 for name, path in providers.items():
     provided = exports(path)
@@ -73,6 +78,8 @@ info = plistlib.loads((binary.parent.parent / 'Info.plist').read_bytes())
 libraries = {}
 allowed = set()
 for name in ('IOHIDFamily', 'IOPCIFamily', 'BSDKernel', 'IOKit', 'Libkern', 'Mach'):
+    if keyboard and name == 'IOPCIFamily':
+        continue
     if name in providers:
         allowed.update(exports(providers[name]))
         directory = providers[name].parent.parent
@@ -88,22 +95,26 @@ print('25G342 OSBundleLibraries and declared interfaces checked', libraries)
 hid = Path('build/IOHIDFamily.x86_64')
 run('lipo', providers['IOHIDFamily'], '-thin', 'x86_64', '-output', hid)
 base = table(hid, '11IOHIDDevice')
-derived = table(binary, '12FLMHTouchpad')
+cls = '12' + binary.name
+derived = table(binary, cls)
 require(len(base) == len(derived) == 328, 'vtable size drift')
 for i, (old, new) in enumerate(zip(base, derived)):
     if old & new:
         continue
     if '___cxa_pure_virtual' in old:
-        require('__ZNK12FLMHTouchpad19newReportDescriptorEPP18IOMemoryDescriptor' in new,
+        require(f'__ZNK{cls}19newReportDescriptorEPP18IOMemoryDescriptor' in new,
                 'newReportDescriptor ABI')
         print('newReportDescriptor slot', i)
         continue
     # Compare mangled method names/signatures after stripping the class.
     def methods(names):
-        return {re.sub(r'^__ZN(K?)(?:11IOHIDDevice|12FLMHTouchpad|9IOService|8OSObject)', r'\1', n)
+        return {re.sub(r'^__ZN(K?)(?:11IOHIDDevice|12FLMHTouchpad|12FLMHKeyboard|9IOService|8OSObject)', r'\1', n)
                 for n in names}
     require(methods(old) & methods(new), f'slot {i}: {old} -> {new}')
 print(len(base), 'IOHIDDevice slots checked')
+
+if keyboard:
+    sys.exit(0)
 
 # The PCI owner inherits IOService. Unlike the kexts the release kernel
 # uses unslid virtual addresses, with segment-specific file offsets.
@@ -123,7 +134,7 @@ pointers = struct.unpack_from('<266Q', kernel.read_bytes(), int(offset) + vt - i
 for i, (pointer, actual) in enumerate(zip(pointers, owner_slots)):
     expected = symbols[pointer]
     override = {re.sub(r'^__ZN(K?)(9IOService|8OSObject)', r'__ZN\g<1>8FLMHLpss', name)
-                .replace('EPS_', 'EP9IOService').replace('EmPS_', 'EmP9IOService')
+                .replace('EjPS_', 'EjP9IOService').replace('EPS_', 'EP9IOService').replace('EmPS_', 'EmP9IOService')
                 for name in expected}
     require((expected | override) & actual, f'IOService slot {i}: {expected} -> {actual}')
     if '__ZN9IOService13setPowerStateEmPS_' in expected:

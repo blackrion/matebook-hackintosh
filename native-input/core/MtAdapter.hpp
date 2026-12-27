@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "Typing.hpp"
 #include "Gxtp7863Report.hpp"
 
 namespace flmh {
@@ -26,6 +27,8 @@ struct EventSink {
 
 class MtAdapter {
     EventSink sink;
+    const Typing *typing=nullptr;
+    uint64_t window=250000;
     Finger previous[16]{};
     struct Origin { uint16_t x,y; } origin[16]{};
     uint16_t active=0, pending=0;
@@ -35,6 +38,10 @@ class MtAdapter {
     bool send(const Gxtp7863Report &,uint64_t nowUs);
 public:
     explicit MtAdapter(EventSink output) : sink(output) {}
+    void bindTyping(const Typing &clock,uint64_t windowUs=250000) {
+        typing=&clock;
+        window=windowUs;
+    }
     bool update(const Gxtp7863Report &, uint64_t nowUs);
     bool release();
     bool expire(uint64_t nowUs);

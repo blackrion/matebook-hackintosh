@@ -55,6 +55,7 @@ class FLMHLpss : public IOService {
     IOInterruptEventSource *irq=nullptr;
     IOTimerEventSource *timer=nullptr;
     FLMHTouchpad *child=nullptr;
+    flmh::Typing typing;
     flmh::InputSession *session=nullptr;
     bool memory=false,pm=false,online=false,recovering=false,irqAdded=false,timerAdded=false;
     unsigned retries=0;
@@ -118,7 +119,9 @@ class FLMHLpss : public IOService {
                                        community->getLength(),pin)) return false;
         if (!session) session=new flmh::InputSession(pin,io,{this,report});
         else session->gpio=flmh::GpioInt73(pin);
-        if (!session || !session->power.setPowerState(true,now())) return false;
+        if (!session) return false;
+        session->events.bindTyping(typing);
+        if (!session->power.setPowerState(true,now())) return false;
         irq->enable();
         timer->setTimeoutMS(50);
         return true;
@@ -217,11 +220,22 @@ public:
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         pci=OSDynamicCast(IOPCIDevice,provider);
 #pragma clang diagnostic pop
-        if (acquire()) return true;
+        if (acquire()) {
+            registerService();
+            return true;
+        }
         shutdownPad();
         IOService::stop(provider);
         return false;
     }
+#ifdef KERNEL
+    IOReturn message(UInt32 type,IOService *sender,void *arg) override {
+        if (type!=flmh::typingMessage) return IOService::message(type,sender,arg);
+        if (!sender || !sender->metaCast("FLMHKeyboard")) return kIOReturnBadArgument;
+        typing.press(reinterpret_cast<uintptr_t>(arg));
+        return kIOReturnSuccess;
+    }
+#endif
     void stop(IOService *provider) override {
         shutdownPad();
         IOService::stop(provider);
