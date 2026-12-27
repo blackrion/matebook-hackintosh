@@ -31,7 +31,9 @@ for i, control in enumerate(global_words):
         sys.exit(f"MTL MOCS[{i}] mismatch GLOBAL={control:#x} L3={l3:#x}")
 print("MTL source table PASS 16/16, cached=1 UC/NoLKUP/GO:Mem=9 (no MMIO readback)")
 
-if len(sys.argv) == 2:
+if len(sys.argv) > 3:
+    sys.exit("usage: gt1_truth.py [media-driver [gmmlib]]")
+if len(sys.argv) >= 2:
     base = Path(sys.argv[1]) / "media_softlet/agnostic/Xe_M_plus"
     mfx = (base / "Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_hwcmd_xe_lpm_plus.h").read_text()
     mi = (base / "Xe_LPM_plus_base/hw/mhw_mi_hwcmd_xe_lpm_plus_base_next.h").read_text()
@@ -62,4 +64,9 @@ if len(sys.argv) == 2:
     field(flush, "VideoPipelineCacheInvalidate", 7, 7)
     field(flush, "PostSyncOperation", 14, 15)
     print("Xe_LPM+ field positions PASS 19/19, cache bases 4/4")
-print("Level B BLOCKED: no verified per-resource policy or reconstruction layout")
+if len(sys.argv) == 3:
+    from avc_policy import check
+    check(sys.argv[1], sys.argv[2], global_words, packed)
+else:
+    print("Stage 2f policy source checks SKIPPED (need media-driver and gmmlib)")
+print("Level B BLOCKED: missing final patch words and reconstruction allocation evidence")

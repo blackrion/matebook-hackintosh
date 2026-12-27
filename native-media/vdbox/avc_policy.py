@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: MIT
+"""Offline Xe-LPG source checks. Never produce an executable command buffer."""
+import re
+from pathlib import Path
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit("AVC policy mismatch: " + message)
+
+
+def check(media, gmm, global_words, packed):
+    lib = Path(gmm) / "Source/GmmLib"
+    policy = lib / "CachePolicy/GmmXe_LPGCachePolicy"
+    header = policy.with_suffix(".h").read_text()
+    impl = policy.with_suffix(".cpp").read_text()
+    # GMM selects the first matching nonzero index. 8 and 15 alias.
+    table = {}
+    for row in re.findall(r"GMM_DEFINE_MOCS\(\s*(\d+\s*,[^)]+)\)", impl):
+        i, lookup, go, l3, l4, ignore = map(str.strip, row.split(","))
+        if int(i) and ignore == "1":
+            table[int(i)] = (int(lookup), int(go), l3, l4)
+    indices = {}
+    for name, expected in (("OUTPUT_PICTURE", 3), ("INPUT_REFERENCE", 8),
+                           ("INPUT_BITSTREAM", 9), ("INTERNAL_READ_WRITE_CACHE", 9),
+                           ("INTERNAL_READ_WRITE_NOCACHE", 9)):
+        rows = re.findall(r"DEFINE_CACHE_ELEMENT\(GMM_RESOURCE_USAGE_DECODE_" + name +
+                          r"\s*,([^)]+)\)", header)
+        require(len(rows) == 1, name)
+        l3, scc, go, lookup, _, _, l4, coherent = map(int, rows[0].split(","))
+        require((l3, scc, coherent) == (0, 0, 0) and l4 in (0, 1), name)
+        key = (lookup, go, "L3_UC", "L4_WB" if l4 else "L4_UC")
+        index = min((i for i in table if table[i] == key), default=None)
+        require(index == expected, f"{name} index {index}")
+        local = (packed[index // 2] >> (16 * (index % 2))) & 0xffff
+        require(local == (0x10 | go << 6 | lookup << 7) and
+                global_words[index] == (0x100 if l4 else 0x10c), name + " GT1")
+        indices[name] = index
+
+    src = Path(media) / "media_softlet"
+    common = src / "agnostic/common"
+    avc = common / "codec/hal/dec/avc"
+    picture = (avc / "packet/decode_avc_picture_packet.cpp").read_text()
+    refs = (avc / "features/decode_avc_reference_frames.cpp").read_text()
+    basic = (avc.parent / "shared/features/decode_basic_feature.cpp").read_text()
+    require("m_resDataBuffer.OsResource, resourceInputBitstream" in basic and
+            "m_destSurface.OsResource, resourceOutputPicture" in basic and
+            "resRefPic, resourceInputReference" in refs, "decode resource usages")
+    for name in ("Deblocking", "Mpc", "Intra", "Mpr"):
+        require(re.search(f'"{name}ScratchBuffer",\\s*resourceInternalReadWriteCache', picture),
+                name + " scratch usage")
+    require("par.presReferences[i] = validRefPic;" in picture and
+            "return &(m_basicFeature->m_destSurface.OsResource);" in refs, "IDR fallback")
+    mos = (src / "linux/common/os/mos_interface.cpp").read_text()
+    for legacy in ("REFERENCE_PICTURE_CODEC", "PRE_DEBLOCKING_CODEC", "POST_DEBLOCKING_CODEC"):
+        usage = "GMM_RESOURCE_USAGE_" + legacy
+        require(usage in mos and usage not in header, legacy)
+    require("return GetDefaultCachePolicyMemoryObject(gmmClientContext);" in mos and
+            "CachePolicyGetMemoryObject(nullptr, GMM_RESOURCE_USAGE_DECODE_INTERNAL_READ_WRITE_NOCACHE)" in mos,
+            "Linux fallback")
+    hw = src / "agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox"
+    pipe = (hw / "mhw_vdbox_mfx_impl_xe_lpm_plus.h").read_text()
+    loop = pipe.index("PMOS_RESOURCE *references")
+    init = pipe.index("InitMocsParams(resourceParams, &cmd.DW51.Value, 1, 6);")
+    require(re.findall(r"InitMocsParams\(resourceParams, &cmd.DW(\d+).Value, 1, 6\);",
+                       pipe[:loop])[-2:] == ["15", "18"], "external scratch patch targets")
+    require(loop < init and "InitMocsParams" not in pipe[loop:init] and
+            "AddResourceToCmd(" in pipe[loop:init] and
+            "resourceParams.dwSharedMocsOffset = 51 - resourceParams.dwLocationInCmd;" in pipe[loop:init],
+            "reference patch order")
+    assignment = re.sub(r"//[^\n]*", "", pipe[init:]).split(";", 2)[1].strip()
+    require(assignment ==
+        "cmd.DW51.ReferncePictureMemoryObjectControlState = m_referncePictureMemoryObjectControlStateCtrl.Gen12_7.Index",
+        "DW51 assignment")
+    util = (common / "hw/mhw_utilities_next.cpp").read_text()
+    require(util.count("Mhw_SetMocsTableIndex(pOsInterface, pParams->presResource, pParams->mocsParams);") == 2,
+            "address and patch-list MOCS updates")
+    require("*data = value | (memObjCtrlStateValue << bitFieldLow);" in util and
+            "value = value & mask;" in util, "MOCS patch")
+    fallback = indices["INTERNAL_READ_WRITE_NOCACHE"]
+    output = indices["OUTPUT_PICTURE"] << 1
+    print("Xe-LPG source MOCS", indices)
+    print(f"Conditional Linux model: pre/post low7={fallback & 1 | output:#04x}, "
+          f"DW51 low7={fallback:#04x}, external DW18 after IDR repatch={output:#04x}")
+
+    sku = (src / "linux/Xe_M_plus/ddi/media_sysinfo_mtl.cpp").read_text()
+    ddi = (src / "linux/common/ddi/media_libva_util_next.cpp").read_text()
+    nv12 = ddi.split("case Media_Format_NV12:", 1)[1].split("break;", 1)[0]
+    require("params.alignedHeight = MOS_ALIGN_CEIL(params.height, 32);" in nv12 and
+            "tileFormat = TILING_Y;" in nv12, "NV12 DDI alignment")
+    tiles = (lib / "Resource/GmmResourceInfoCommonEx.cpp").read_text()
+    platform = (lib / "Platform/GmmGen12Platform.cpp").read_text()
+    require("RegisterDevice(0X7D55, &mtlInfo)" in sku and "skuTable->FtrTileY = 0;" in sku
+            and "IsYUVSurface || IsYCrCbSurface" in tiles, "MTL planar tiling")
+    require(re.search(r"SET_TILE_MODE_INFO\(TILE4,\s*128,\s*32,", platform)
+            and "params.psSurface->dwPitch - 1" in picture
+            and "UPlaneOffset.iSurfaceOffset" in picture, "Tile4 geometry")
+    print("Tile4 geometry 128 B x 32 rows; actual pitch and UV offsets require allocation metadata")

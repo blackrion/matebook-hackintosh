@@ -1,3 +1,72 @@
+# Stage 2f · Meteor Lake 7D55 / GT1 / Media 13.00
+
+**2026-12-27，Level A。未提交 VCS0 AVC，硬件 Y/Cb/Cr 无样本。**
+本机 `kmutil showloaded` 仍为下文的 IntelXe 0.1.8、UUID 3882B73C-1C1E-335D-8310-FB5E260663C0。
+[离线检查](../../native-media/vdbox/avc_policy.py) 读取两个 Intel 源码树和本仓 GT1 表。
+它检查源码模式，未执行 Linux GMM 分配器，未回读 GT1 MMIO。
+
+## 逐资源 MOCS 与最终写入顺序
+
+[DecodeBasicFeature](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/common/codec/hal/dec/shared/features/decode_basic_feature.cpp#L114-L122)
+标注输入和输出。[AVC packet](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/common/codec/hal/dec/avc/packet/decode_avc_picture_packet.cpp#L130-L201)
+为四个外存 scratch 指定 INTERNAL_READ_WRITE_CACHE。
+[Xe-LPG usage](https://github.com/intel/gmmlib/blob/9bb7b2c24ce5b1fce3c92c6f8de7e8cf8d8ae9a1/Source/GmmLib/CachePolicy/GmmXe_LPGCachePolicy.h#L204-L215)
+按 [GMM 表](https://github.com/intel/gmmlib/blob/9bb7b2c24ce5b1fce3c92c6f8de7e8cf8d8ae9a1/Source/GmmLib/CachePolicy/GmmXe_LPGCachePolicy.cpp#L389-L401)
+从索引 1 开始匹配 L3、Lookup、GO、L4，8 和 15 同值取 8。以下编码只列 [6:1] 的贡献。
+
+|资源与位置|usage（省略 DECODE_）|索引|index << 1|本仓 GLOBAL / L3|
+|---|---|---:|---:|---|
+|PIPE DW3 长格式 Pre 或 DW6 短格式 Post|OUTPUT_PICTURE|3|0x06|10c / 90|
+|实际有效历史参考，当前 IDR 无此项|INPUT_REFERENCE|8|0x10|100 / 50|
+|IND_OBJ DW3|INPUT_BITSTREAM|9|0x12|10c / 50|
+|PIPE DW15、18 与 BSP DW3、6 外存|INTERNAL_READ_WRITE_CACHE|9|0x12|10c / 50|
+
+内部行缓存只用 bit12 和缓存基址。外存 DW18 还有后续写入风险。
+[Linux MOS](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/linux/common/os/mos_interface.cpp#L1445-L1510)
+对未初始化的旧 PRE/POST/REFERENCE_PICTURE_CODEC usage 优先回退到
+DECODE_INTERNAL_READ_WRITE_NOCACHE（9）。[地址补丁](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/common/hw/mhw_utilities_next.cpp#L75-L121)
+只覆盖 [6:1]，保留 bit0。若旧 usage 回退到 9、输出按 3 补丁，则 Pre/Post 低七位为 0x07。
+
+## 空参考列表与 DW51
+
+[GetValidReference](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/common/codec/hal/dec/avc/features/decode_avc_reference_frames.cpp#L118-L145)
+在无可用参考时返回当前输出。packet:342–369 先选有效 dummy，否则按此路径填满 16 个空槽。
+PIPE DW19–50 写 Y 基址，逻辑参考列表仍为空。
+[Xe_LPM_plus](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_impl_xe_lpm_plus.h#L188-L259)
+循环中只改 shared offset，循环后才把 MOCS 指针切至 DW51，并向 [6:0] 直接赋未移位的 Gen12_7.Index。
+上述回退条件下，此处得到 **0x09**。循环中复用的指针仍可能指向外存 DW18，
+若最后以当前输出补丁则 DW18 低七位从 0x12 变为 0x06。
+缺同版本 7D55 完成所有 patch 后的 DW3/6、18、51 捕获，不能把条件推导当安全提交值。
+
+## 单宏块 NV12
+
+[MTL 7D55](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/linux/Xe_M_plus/ddi/media_sysinfo_mtl.cpp#L131-L188)
+关闭 FtrTileY。[DDI](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/linux/common/ddi/media_libva_util_next.cpp#L140-L189)
+普通内部解码 NV12 选 TILING_Y，高度对齐 32，宽度对齐 8。
+[GMM 自动选择](https://github.com/intel/gmmlib/blob/9bb7b2c24ce5b1fce3c92c6f8de7e8cf8d8ae9a1/Source/GmmLib/Resource/GmmResourceInfoCommonEx.cpp#L99-L136)
+在无显式 tiling 的上述平台为 planar YUV 选 Tile4（MOS_TILE_4_GMM=3）。
+GmmGen12Platform.cpp:137 和 [本仓显示侧](../../intelxe-mtl/kernel/IntelXeFB/IntelXeUma.h#L205-L225)
+均给出 128 B × 32 行。显示代码只接收 cpp 4/8，无法证明 NV12 分配。
+
+packet:258–294 从资源取宽高、pitch 和 tilemode。无压缩、最小整 tile 分配假设下，
+pitch 128、UV 起点 4096、renderY=0 对应 DW3=0x480003fb、DW4 U 行 32、X=0。
+DW5 需独立取 V 元数据。该命令使用 YOffsetForUCb，未见单独的 UVPixelOffsetUDirection 写入。
+仍需实取宽高、pitch、U/V base 与 render offset、MMC/CCS 和 BO 大小，验证 CPU 解包与 IOSurface 一致。
+默认 Tile4 路径不能证明所有 Linear 均非法，也不足以放行 64 B Linear。
+下文 Stage 2e 的提交前后序列门禁继续有效。
+
+## 本机回归
+
+411 B VT 参考 Y 256/256、Cb 64/64、Cr 64/64。四组 Xe_LPM+ 长短格式、14 种命令、
+19 个位域、4 个缓存基址、16 项本仓表及仓库测试 7/7 通过。
+MI VCS0、VECS0 各 8192/8192，PostSync 和 fence 命中，等待 285.801、147.025 µs。
+构建前、MI 前、MI 后均为 dispatch_faults=0x22、missed_irq=0、hang=1/4、stall=0/6
+（启动/24h），四项 Δ=0。既有 hang 计数非零。
+-Wall -Wextra -Werror、otool -L、nm -u 通过。严格 dyld 返回 2，
+MI 与空 IOKit 各命中 16 项，差集 0。未放宽该检查。
+
+---
+
 # Stage 2e · Meteor Lake 7D55 / GT1 / Media 13.00
 
 2026-12-27，25G342 x86_64。本次止于 **Level A**。系统参考解码通过，

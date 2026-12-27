@@ -1,4 +1,27 @@
-# Stage 2e · 7D55 GT1 媒体通道
+# Stage 2f · GT1 AVC 资源核对
+
+**Level A，禁止提交 MFX。** 新增 [逐资源核对](vdbox/avc_policy.py)。
+Xe-LPG 输出、有效参考、码流及外部行缓存的策略索引依次为 3、8、9、9。
+无历史参考且无 dummy 时 16 项地址回填当前输出。DW51 与外存 DW18 仍缺最终命令记录。
+Tile4 几何已核对，实际分配的 pitch、UV 行和压缩状态未取证。
+[证据、条件推导和剩余门禁](../docs/native-bringup/stage2-media13-vdbox-truth.md)。
+
+使用 [media-driver 8d86c52](https://github.com/intel/media-driver/tree/8d86c52ce485cf134c6a6da919743273d1e34cdb)
+和 [gmmlib 9bb7b2c](https://github.com/intel/gmmlib/tree/9bb7b2c24ce5b1fce3c92c6f8de7e8cf8d8ae9a1)
+的源码根目录分别设置并导出 `INTEL_MEDIA_SRC`、`INTEL_GMM_SRC`。
+
+```sh
+# 只读离线核对
+python3 -B native-media/vdbox/gt1_truth.py "$INTEL_MEDIA_SRC" "$INTEL_GMM_SRC"
+# 完整回归，包含真机 MI 写回
+native-media/scripts/build_stage2_media.sh
+```
+
+缺少 GMM 源码时显式跳过 2f 策略核对。完整脚本在证据目录写入 `gt1-policy`。
+旧 330/314 DW 片段仍用合成地址和 Linear 布局，仅作离线字段回归。
+严格 dyld 审计仍返回 2，详见下文。
+
+## Stage 2e · 7D55 GT1 媒体通道
 
 **Level A。** 系统 VideoToolbox 参考解码 384/384 字节匹配。独立的
 [xe_lpm.c](vdbox/xe_lpm.c) 只生成短格式 330 DW 和长格式 314 DW 图片片段。

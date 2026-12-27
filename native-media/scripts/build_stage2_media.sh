@@ -27,7 +27,11 @@ for mode in short long; do
     "$out/xe_lpm" "$mode" > "$out/$mode.bin"
     "$out/xe_lpm" "$mode" internal > "$out/$mode-internal.bin"
 done
-python3 native-media/vdbox/gt1_truth.py ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC"}
+if [[ -n ${INTEL_GMM_SRC:-} && -z ${INTEL_MEDIA_SRC:-} ]]; then
+    echo "INTEL_GMM_SRC requires INTEL_MEDIA_SRC" >&2
+    exit 1
+fi
+python3 native-media/vdbox/gt1_truth.py ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC"}     ${INTEL_GMM_SRC:+"$INTEL_GMM_SRC"} | tee "$out/gt1-policy"
 python3 native-media/vdbox/verify.py "$out" ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC"}
 "${cc[@]}" native-media/vdbox/vt_reference.c -framework VideoToolbox -framework CoreMedia \
     -framework CoreVideo -framework CoreFoundation -o "$out/vt_reference"
