@@ -1,0 +1,65 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+root=/tmp/native-media-proto
+mkdir -p "$root"
+out=$(mktemp -d "$root/avd.XXXXXXXX")
+echo "Evidence $out"
+./hacktion counters | tee "$out/before"
+src=native-media/avd_driver
+cc=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
+    -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi
+    -framework CoreFoundation -framework IOSurface -framework IOKit)
+printf '%s\n' _AVD_CreateAVDAccelerator _AVD_DestroyAVDAccelerator > "$out/exports"
+for mode in sanitize release; do
+    dir=$out/$mode
+    bundle=$dir/XeVADriver.bundle
+    bin=$bundle/Contents/MacOS/XeVADriver
+    mkdir -p "$bundle/Contents/MacOS"
+    opts=(-O2)
+    if [[ $mode == sanitize ]]; then opts=(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer); fi
+    "${cc[@]}" "${opts[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" \
+        "$src/driver.c" "$src/transport.c" -o "$bin"
+    "${cc[@]}" "${opts[@]}" "$src/test_avd_host.c" -o "$dir/host"
+    cat > "$bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.hacktion.XeVADriver</string>
+<key>CFBundleExecutable</key><string>XeVADriver</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+</dict></plist>
+PLIST
+    plutil -lint "$bundle/Contents/Info.plist"
+    codesign -s - "$bundle"
+    codesign --verify --strict "$bundle"
+    nm -gjU "$bin" | LC_ALL=C sort > "$dir/exports"
+    diff -u "$out/exports" "$dir/exports"
+    if [[ $mode == release ]]; then
+        otool -L "$bin" | tee "$dir/deps"
+        nm -u "$bin" > "$dir/imports"
+        if tail -n +2 "$dir/deps" | grep -Ev '^[[:space:]]+(/usr/lib/libSystem.B.dylib|/System/Library/Frameworks/(CoreFoundation|IOSurface|IOKit)\.framework/)'; then exit 1; fi
+        if grep -Ei 'libav(codec|util)|ffmpeg|vulkan|libanv|Metal|_MTL|LLVM|GPUCompiler' "$dir/imports"; then exit 1; fi
+    fi
+    "$dir/host" "$bin" | tee "$dir/offline"
+done
+leaks --atExit -- "$dir/host" "$bin" > "$out/leaks"
+grep '0 leaks for 0 total leaked bytes' "$out/leaks"
+./hacktion counters > "$out/pre-live"
+status=0
+"$dir/host" "$bin" --live | tee "$out/live" || status=$?
+./hacktion counters | tee "$out/after"
+python3 - "$out" <<'PY'
+import re, sys
+from pathlib import Path
+for name in ('dispatch_faults', 'missed_irq', 'hang', 'stall'):
+    values = [re.search(r'\b'+name+r'[:=](0x[\da-fA-F]+|\d+(?:/\d+)?)\b',
+                        (Path(sys.argv[1])/stage).read_text())[1]
+              for stage in ('before', 'pre-live', 'after')]
+    if len(set(values)) != 1:
+        sys.exit(f'{name} changed {values}')
+    print(name, *values, 'delta=0')
+PY
+exit "$status"

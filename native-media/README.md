@@ -1,4 +1,37 @@
-# Stage 2f · GT1 AVC 资源核对
+# Stage 2g · XeVADriver 隔离宿主
+
+**25G342 本机通过 AVD 表到 GT1 的 MI 传输验证。** 在仓库根运行
+`native-media/scripts/build_stage2_avd.sh`。脚本会实际提交 VCS0 和 VECS0。
+产物在 `/tmp/native-media-proto/avd.XXXXXXXX/{sanitize,release}/`，
+只对临时 bundle 做 ad-hoc 签名。单独运行 `host <bundle 内 Mach-O 绝对路径>`
+仅测试离线生命周期。加 `--live` 才打开 IntelXe。先检查路径信任，再 dlopen 和
+dlsym。release 只导出两个 AVD 入口，直接依赖 CoreFoundation、IOSurface、
+IOKit 和 libSystem。
+
+[实证 ABI](../docs/native-bringup/stage2-applegva-avd-abi.md) 和
+[隔离协议](avd_driver/xe_avd.h) 分开维护。表长 0x88，未确认的顶层 +28/+40
+留空。私有协议使用 XE_REPLAY 和独立 renderer 0x7d55，不冒用 ICL 身份。
+能力头记录 3 个引擎和 0x24 个槽，仅填写 AVC Decode、ENC、PAK 和 HEVC Decode
+四项，其余为零。服务选择、描述符输出、纹理导入、参数键 1 和 MI payload
+仅供宿主重放。四条路由共用二级 init/exec。离线事件在 wait 时完成。
+单线程使用，每个命令链以首项为传输请求，检查全链，事件句柄保留至 DeleteDriver。
+真机每个 driver 仅允许一个在途请求，Rendering 仅为逻辑句柄。
+
+2026-12-27 本机 `avd.w8BbFnUA`。ASan/UBSan 覆盖错误输入、越界、坏上下文、
+跨 driver、循环链和有未完成事件时提前销毁，release 离线 leaks 为 0。
+真机从 Create、CreateDriver、CreateContexts 到 Schedule、QueryEvents，
+VCS0 和 VECS0 各测得 test=2、wait=1。64×64 420v IOSurface 原页映射，
+MI_STORE_DATA_IMM 写 Y 前 4 字节，MI_FLUSH_DW PostSync 写 UV 前 8 字节，
+user_fence 同步后逐字节核对两处写入及其余哨兵，各 8192/8192。
+dispatch_faults=0x22、missed_irq=0、hang=1/2、stall=0/3 前后未变。
+未提交 MFX，未验证编解码、系统自动发现或白果对照。
+
+旧脚本 `build_stage2_media.sh` 在 `run.Wil5WT2l` 通过 VT 411B 参考解码、
+Xe_LPM+ 离线逐字核对和 7/7 单测。严格 dyld 审计仍返回 2。
+仅链接 IOKit 的对照也命中相同 16 个系统映像，additional.hits 为空。
+直接依赖通过不代表进程内无间接加载。
+
+## Stage 2f · GT1 AVC 资源核对
 
 **Level A，禁止提交 MFX。** 新增 [逐资源核对](vdbox/avc_policy.py)。
 Xe-LPG 输出、有效参考、码流及外部行缓存的策略索引依次为 3、8、9、9。
