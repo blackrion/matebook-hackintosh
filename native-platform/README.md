@@ -1,6 +1,20 @@
-# FLMH 整机只读审计 · Stage 3d / 4c / 5b / 6b
+# FLMH 整机只读审计 · Stage 3e / 4e / 5c / 6b
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
+
+## 静音时钟和 I/O 健康
+
+完整审计在当次私有目录生成以下文件。实时采样依次进行，各报告时间窗独立。
+
+- `audio_bench.json` 来自 [C11 探针](audio/audio_bench.c)。枚举全体 HAL 设备，按输入、输出列出安全偏移、设备延迟及各流延迟，单位均为帧。空流列表表示该方向没有流。缓冲区时长为 buffer_frames / sample_hz 秒，不能据此推导物理端到端延迟。所有设备共享约 3 秒的 overload 监听窗口，注册失败时事件数为 null。只在 running_any 为 1 时每约 100 ms 查询设备时间，按最后连续有效段的样本帧增量与主机时间增量计算相对标称频率的 ppm。时钟读取失败、时间倒退时重建窗口，端点频率变化或样本不足时漂移为 null。clock_status 为末次运行状态下的 OSStatus，1937010544 对应 stop。全程不开流。静默窗口没有 overload 不能证明负载下实时性。基线收集器通过 `--audio-bench` 将该报告作为 schema v1 的可选字段一起校验，旧基线仍可读取。
+- `io.json` 可单独用 `python3 -B -Werror native-platform/io/io_probe.py` 生成到标准输出。按 bundle ID 区分 Apple、第三方与未知来源。NVMe 按唯一型号关联控制器，SMART 只记系统暴露的状态。Wi-Fi 按接口关联系统报告，tx_mbps 和驱动 io_link_bps 分列。蓝牙连接指 HCI 传输状态。亮度请求、原始回读与系统滑块分列，不能直接换算尼特。摄像头仅查枚举，环境光仅查已发布属性。缺值保留 null，工具异常见 errors。原始注册表、无线网络名和序列号不写入该报告。
+
+## 五模块离线总检
+
+从仓库根执行 `native-platform/scripts/verify_native_all.sh`。仅检查各模块 README、关键脚本 MIT 声明及 Bash 语法、MIT 许可正文和现有预检包，不执行其他模块构建或 MPS 扫描。每模块限 20 秒，平台单测与四表检查各限 45 秒，USB 总装限 90 秒。单测包含静音二进制的 CoreAudio 导入符号校验。总览原子写入 `/tmp/native-platform-audit/FULL_NATIVE_STATUS.json`。
+
+- `passed` 表示离线项齐备。`incomplete` 表示必需检查通过但有缺项，两者退出码为 0，完整性判断须读取 status。当前 Metal 目录仅在 README 和脚本声明 MIT，没有独立 LICENSE，记为 `missing_LICENSE_spdx_only`。无独立 Metal 临时包记为 `not_staged_in_tmp`。若存在则核验 SHA256SUMS 与目录内文件一一对应。
+- 必需检查失败、超时或已有包损坏时为 `failed`，退出码为 1。缺少 kext、input、media 任一包时仍标明缺包，USB 总装同时阻断。Stage 4d 触控板仅接受 FLMHLpss PCI 匹配和含 IOPCIFamily 的精确 KDK 依赖。隔离审阅包允许启动，禁止部署。
 
 ## 只读窗口与离线总装
 

@@ -17,7 +17,7 @@ KDK = Path("/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk/System/Library/Extensi
 PACKAGES = {"kext": ("XeGraphics.kext", "XeFramebuffer.kext", "XeMTLDriver.bundle"),
             "input": ("FLMHTouchpad.kext",), "media": ("XeVADriver.bundle",)}
 LIMITS = {"kext": "未验证启动资源移交、显示恢复、120 Hz 与 Metal",
-          "input": "LPSS 启动仍禁用，未验证实际触控传输",
+          "input": "隔离包允许 LPSS 启动，禁止部署，未验证实际触控传输",
           "media": "临时路径未获信任，未验证系统发现、硬件解码"}
 MEDIA = "build.log signature.txt exports.txt deps.txt imports.txt offline.txt".split()
 KPI = ["System.kext/PlugIns/"+n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
@@ -25,7 +25,7 @@ GRAPHICS = KPI + ["IOGraphicsFamily", "IOPCIFamily"]
 PROVIDERS = {
     "XeGraphics": GRAPHICS + ["IOAcceleratorFamily2", "IOSurface"],
     "XeFramebuffer": GRAPHICS + ["AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDeviceControl"],
-    "FLMHTouchpad": KPI + ["IOHIDFamily"],
+    "FLMHTouchpad": KPI + ["IOHIDFamily", "IOPCIFamily"],
 }
 LEGACY = re.compile(r"IntelXe|NMXAccel|NMXAGDC|NVRM|NVMTL|VoodooI2C|Vulkan|FFmpeg|libav(codec|util|format)|libanv|_anv_|_vk[A-Z]|_avcodec_", re.I)
 
@@ -111,8 +111,7 @@ def metadata(item, info, ids, matches):
     if name == "XeGraphics":
         expected[name].update(IOMatchCategory="IOAccelerator", MetalPluginName="XeMTLDriver")
     if name == "FLMHTouchpad":
-        expected = dict(FLMHLpss=dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7e788086"),
-                        FLMHTouchpad=dict(IOProviderClass="FLMHLpss", IONameMatch="PNP0C50"))
+        expected = dict(FLMHLpss=dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7e788086"))
     for cls, entry in expected.items():
         entry.update(IOClass=cls, CFBundleIdentifier=ident)
     require(info.get("IOKitPersonalities", {}) == expected, "unexpected PCI/ACPI match "+name)

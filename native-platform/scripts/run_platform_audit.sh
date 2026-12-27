@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 umask 077
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin"
 cd "$(dirname "$0")/../.."
 base=/tmp/native-platform-audit
 if [[ ! -d "$base" ]]; then mkdir -m 700 "$base"; fi
@@ -21,9 +22,13 @@ audit_python native-platform/usb_manifest/verify_stack_bundle.py > "$out/NATIVE_
 audit_python native-platform/power/idle_window.py --run-dir "$out"
 audit_python native-platform/power/power_audit.py > "$out/power.json"
 audit_python native-platform/peripherals/hw_inventory.py > "$out/hardware.json"
+xcrun clang -std=c11 -Wall -Wextra -Werror native-platform/audio/audio_bench.c \
+    -framework CoreAudio -framework CoreFoundation -o "$out/audio_bench"
+"$out/audio_bench" > "$out/audio_bench.json"
+audit_python native-platform/io/io_probe.py > "$out/io.json"
 audit_python native-platform/scripts/ledger.py > "$out/ledger.json"
 audit_python native-platform/acpi/ssdt_audit.py > "$out/ssdt.json"
-audit_python native-platform/acceptance/collect_baseline.py > "$out/baseline.json"
+audit_python native-platform/acceptance/collect_baseline.py --audio-bench "$out/audio_bench.json" > "$out/baseline.json"
 audit_python native-platform/acceptance/compare_baselines.py \
     "$out/baseline.json" "$out/baseline.json" > "$out/self-diff.json"
 echo "PASS $out"

@@ -127,3 +127,19 @@ class Staging(unittest.TestCase):
         info["OSBundleLibraries"]["com.apple.kpi.bsd"] = "25.5.0"
         with self.assertRaisesRegex(ValueError, "KDK mismatch"):
             stack.metadata("XeFramebuffer.kext", info, set(), set())
+
+    @patch.object(stack, "libraries", return_value={"com.apple.iokit.IOPCIFamily": "2.9"})
+    def test_stage4d_pci_owner(self, libraries):
+        self.assertIn("IOPCIFamily", stack.PROVIDERS["FLMHTouchpad"])
+        ident = "org.hacktion.FLMHTouchpad"
+        pci = dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7e788086",
+                   CFBundleIdentifier=ident, IOClass="FLMHLpss")
+        info = dict(CFBundleIdentifier=ident, CFBundleExecutable="FLMHTouchpad",
+                    CFBundlePackageType="KEXT", IOKitPersonalities={"FLMHLpss": pci},
+                    OSBundleLibraries=libraries.return_value)
+        stack.metadata("FLMHTouchpad.kext", info, set(), set())
+        with self.assertRaisesRegex(ValueError, "KDK mismatch"):
+            stack.metadata("FLMHTouchpad.kext", dict(info, OSBundleLibraries={}), set(), set())
+        info["IOKitPersonalities"]["FLMHTouchpad"] = dict(IONameMatch="PNP0C50")
+        with self.assertRaisesRegex(ValueError, "unexpected PCI"):
+            stack.metadata("FLMHTouchpad.kext", info, set(), set())

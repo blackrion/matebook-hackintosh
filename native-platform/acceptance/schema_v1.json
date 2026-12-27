@@ -5,6 +5,44 @@
     "text": {"type": ["string", "null"]},
     "count": {"type": ["integer", "null"]},
     "number": {"type": ["number", "null"]},
+    "hal_direction": {
+      "type": "object", "additionalProperties": false,
+      "required": ["safety_frames", "latency_frames", "stream_latency_frames"],
+      "properties": {
+        "safety_frames": {"$ref": "#/$defs/count"},
+        "latency_frames": {"$ref": "#/$defs/count"},
+        "stream_latency_frames": {"type": ["array", "null"], "items": {"$ref": "#/$defs/count"}}
+      }
+    },
+    "audio_bench": {
+      "type": "object", "additionalProperties": false,
+      "required": ["window_s", "devices"],
+      "properties": {
+        "window_s": {"type": "number"},
+        "devices": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "name", "sample_hz", "buffer_frames", "input", "output", "listener_status", "overload_events", "running_any", "clock_status", "clock_samples", "clock_seconds", "drift_ppm"],
+            "properties": {
+              "id": {"type": "integer"},
+              "name": {"$ref": "#/$defs/text"},
+              "sample_hz": {"$ref": "#/$defs/number"},
+              "buffer_frames": {"$ref": "#/$defs/count"},
+              "input": {"$ref": "#/$defs/hal_direction"},
+              "output": {"$ref": "#/$defs/hal_direction"},
+              "listener_status": {"type": "integer"},
+              "overload_events": {"$ref": "#/$defs/count"},
+              "running_any": {"$ref": "#/$defs/count"},
+              "clock_status": {"$ref": "#/$defs/count"},
+              "clock_samples": {"type": "integer"},
+              "clock_seconds": {"type": "number"},
+              "drift_ppm": {"$ref": "#/$defs/number"}
+            }
+          }
+        }
+      }
+    },
     "snapshot": {
       "type": "object",
       "required": ["boot", "loadavg", "raw", "vbl_miss", "vbl_checked", "color_unhandled", "fallback_wakeups", "missed_irq", "bpc", "bpc10_active", "psr2_ready", "fbc", "pc2", "pc3", "pc6", "pc7", "pc8", "pc9", "pc10", "p_pkg_mw"],
@@ -110,6 +148,7 @@
         }
       }
     },
+    "audio_bench": {"$ref": "#/$defs/audio_bench"},
     "default_hal": {
       "type": ["array", "null"],
       "items": {

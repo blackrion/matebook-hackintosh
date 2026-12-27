@@ -191,6 +191,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workload", default="inventory")
     parser.add_argument("--counters-only", action="store_true")
+    parser.add_argument("--audio-bench", type=Path)
     args = parser.parse_args()
     probe = Probe()
     if args.counters_only:
@@ -199,4 +200,8 @@ if __name__ == "__main__":
             sys.exit("local counters unavailable")
         print(raw)
     else:
-        print(json.dumps(probe.collect(args.workload), ensure_ascii=False, indent=2))
+        result = probe.collect(args.workload)
+        if args.audio_bench:
+            result["audio_bench"] = json.loads(args.audio_bench.read_text())
+            validate(result)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
