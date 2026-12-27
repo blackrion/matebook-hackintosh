@@ -50,14 +50,15 @@ static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
     return true;
 }
 
-enum scene_kind { LOCAL, SKYLIGHT, PRIMITIVES, BLUR, VBUF, QC_FX, QC_AXIAL, HDR_MIP, QC_FLOAT, QC_UINT };
+enum scene_kind { LOCAL, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, QC_FLOAT, QC_UINT };
 
 static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper, level_writer fill_level) {
     if ((kind == HDR_MIP) != (fill_level != NULL)) return 0;
     bool mrt = kind == PRIMITIVES, blur = kind == BLUR;
-    bool fetch = kind == VBUF || kind == QC_FX || kind == QC_AXIAL;
+    bool fetch = kind == VBUF || kind == QC_FX || (kind == QC_AXIAL || kind == QC_EDR);
     if (fetch != p->vertex_fetch) return 0;
-    bool quad = kind >= QC_FX || blur, integer = kind == QC_UINT;
+    bool stencil = kind == STENCIL;
+    bool quad = kind >= QC_FX || blur || stencil, integer = kind == QC_UINT;
     uint32_t *dw = (uint32_t *)(mem + BATCH);
     uint8_t *state = mem + STATE;
     const unsigned mocs = 2; // MTL internal WB
@@ -128,7 +129,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
          .GeneralStateBufferSizeModifyEnable = true, .GeneralStateBufferSize = 0xfffff,
          .DynamicStateBufferSizeModifyEnable = true, .DynamicStateBufferSize = 1,
          .IndirectObjectBufferSizeModifyEnable = true, .IndirectObjectBufferSize = 1,
-         .InstructionBuffersizeModifyEnable = true, .InstructionBufferSize = upper ? (UPPER_FS + 4096 - VS_OFFSET)/4096 : 2,
+         .InstructionBuffersizeModifyEnable = true, .InstructionBufferSize = upper ? (UPPER_FS + 4096 - VS_OFFSET)/4096 : (STATE - VS_OFFSET)/4096,
          .BindlessSurfaceStateMOCS = mocs, .BindlessSamplerStateMOCS = mocs);
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .StateCacheInvalidationEnable = true,
          .InstructionCacheInvalidateEnable = true, .TextureCacheInvalidationEnable = true);
@@ -172,7 +173,23 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     EMIT(3DSTATE_SAMPLE_PATTERN, ._1xSample0XOffset = 0.5f, ._1xSample0YOffset = 0.5f);
     EMIT(3DSTATE_MULTISAMPLE);
     EMIT(3DSTATE_SAMPLE_MASK, .SampleMask = 1);
-    if (mrt) {
+    if (stencil) {
+        struct isl_surf s;
+        if (RT < Z_OFFSET + SIDE * SIDE ||
+            !isl_surf_init_s(&dev,&s,&(struct isl_surf_init_info){
+                .dim=ISL_SURF_DIM_2D, .format=ISL_FORMAT_R8_UINT, .width=SIDE, .height=SIDE,
+                .depth=1, .levels=1, .array_len=1, .samples=1,
+                .usage=ISL_SURF_USAGE_STENCIL_BIT, .tiling_flags=ISL_TILING_4_BIT}) ||
+            s.tiling != ISL_TILING_4 || s.row_pitch_B != SIDE || s.size_B != SIDE * SIDE ||
+            (BASE + Z_OFFSET) % s.alignment_B ||
+            dev.ds.size != 4 * (GFX125_3DSTATE_DEPTH_BUFFER_length + GFX125_3DSTATE_STENCIL_BUFFER_length +
+                GFX125_3DSTATE_HIER_DEPTH_BUFFER_length + GFX125_3DSTATE_CLEAR_PARAMS_length)) return 0;
+        struct isl_view view = {.format=s.format,.usage=ISL_SURF_USAGE_STENCIL_BIT,.levels=1,.array_len=1};
+        memset(mem + Z_OFFSET,0,SIDE*SIDE);
+        isl_emit_depth_stencil_hiz(&dev,dw,.stencil_surf=&s,.view=&view,
+            .stencil_address=BASE+Z_OFFSET,.mocs=mocs);
+        dw += dev.ds.size/4;
+    } else if (mrt) {
         struct isl_surf z;
         if (!isl_surf_init_s(&dev, &z, &(struct isl_surf_init_info){.dim = ISL_SURF_DIM_2D, .format = ISL_FORMAT_R32_FLOAT,
                 .width = SIDE, .height = SIDE, .depth = 1, .levels = 1, .array_len = 1,
@@ -202,7 +219,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     EMIT(3DSTATE_VF);
     EMIT(3DSTATE_VF_TOPOLOGY, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST);
     if (fetch) {
-        bool axial = kind == QC_AXIAL;
+        bool axial = (kind == QC_AXIAL || kind == QC_EDR);
         bool fx = kind == QC_FX || axial;
         unsigned elements = axial ? 3 : 2;
         GFX125_3DSTATE_VERTEX_BUFFERS_pack(NULL,dw++,&(struct GFX125_3DSTATE_VERTEX_BUFFERS){
@@ -309,11 +326,29 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
                 EMIT(3DPRIMITIVE, .PrimitiveTopologyType = _3DPRIM_TRILIST, .VertexAccessType = RANDOM,
                      .EndOffsetEnable = false, .VertexCountPerInstance = 6, .InstanceCount = 2);
             }
+        } else if (stencil) {
+            enum { MASK_BLEND = 832 };
+            GFX125_BLEND_STATE_ENTRY_pack(NULL,state+MASK_BLEND+4*GFX125_BLEND_STATE_length,
+                &(struct GFX125_BLEND_STATE_ENTRY){.WriteDisableBlue=true,.WriteDisableRed=true,
+                    .WriteDisableGreen=true,.WriteDisableAlpha=true});
+            for (unsigned pass=0; pass<2; pass++) {
+                if (pass) EMIT(PIPE_CONTROL,.CommandStreamerStallEnable=true,.DepthCacheFlushEnable=true,
+                               .RenderTargetCacheFlushEnable=true,.TileCacheFlushEnable=true);
+                EMIT(3DSTATE_BLEND_STATE_POINTERS,.BlendStatePointerValid=true,
+                     .BlendStatePointer=pass ? BLEND : MASK_BLEND);
+                EMIT(3DSTATE_PS_BLEND,.HasWriteableRT=pass != 0);
+                EMIT(3DSTATE_WM_DEPTH_STENCIL,.StencilTestEnable=true,.StencilBufferWriteEnable=!pass,
+                     .StencilTestFunction=pass ? COMPAREFUNCTION_EQUAL : COMPAREFUNCTION_ALWAYS,
+                     .StencilPassDepthPassOp=pass ? STENCILOP_KEEP : STENCILOP_REPLACE,
+                     .StencilReferenceValue=0x5a,.StencilTestMask=255,.StencilWriteMask=pass ? 0 : 255);
+                EMIT(3DPRIMITIVE,.PrimitiveTopologyType=_3DPRIM_TRISTRIP,
+                     .StartVertexLocation=4*pass,.VertexCountPerInstance=4,.InstanceCount=1);
+            }
         } else EMIT(3DPRIMITIVE, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
              .VertexCountPerInstance = quad ? 4 : 3, .InstanceCount = 1);
     }
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
-         .DepthCacheFlushEnable = mrt, .TileCacheFlushEnable = true, .DCFlushEnable = true,
+         .DepthCacheFlushEnable = mrt || stencil, .TileCacheFlushEnable = true, .DCFlushEnable = true,
          .PostSyncOperation = WriteImmediateData, .Address = BASE + SYNC + 8, .ImmediateData = POST);
     EMIT(MI_BATCH_BUFFER_END);
     return (uint8_t *)dw - mem;

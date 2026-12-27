@@ -196,7 +196,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (!width || width > value->num_components || t->kind != NM_TY_INT ||
                 (t->bits != 16 && t->bits != 32)) return NULL;
             v[id] = nir_u2uN(b,nir_trim_vector(b,value,width),t->bits);
-        } else if (standalone && !vs && arg->kind == NM_ARG_TARGET && arg->buffer_index < 8) {
+        } else if (!cs && !vs && arg->kind == NM_ARG_TARGET && arg->buffer_index < 8) {
             unsigned width = t->kind == NM_TY_VECTOR ? t->bits : 1;
             unsigned elem = t->kind == NM_TY_VECTOR ? t->elem_type : arg->type_id;
             if (!width || width > 4 || elem >= m->type_count ||
@@ -211,7 +211,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             v[id] = nir_trim_vector(b,nir_load_var(b,rt),width);
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if (arg->kind == NM_ARG_BUFFER && (standalone || !arg->writable) && t->kind == NM_TY_PTR &&
-            (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 7u)) {
+            (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 8u)) {
             v[id] = nir_imm_int64(b, NM_BUFFER_VA(arg->buffer_index));
         } else if (!standalone && !program->vertex_fetch && vs && arg->kind == NM_ARG_ATTRIBUTE) {
             // Pull float attributes from two 16-byte slots per vertex in buffer 0.
@@ -291,7 +291,13 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             unsigned global = value->cast_source - 1;
             if (global >= m->value_count) return NULL;
             const nm_bc_value_t *source = m->values + global;
-            if (!standalone && strcmp(source->name,"__air_sampler_state")) continue;
+            if (!standalone && strcmp(source->name,"__air_sampler_state")) {
+                // AIR uniquifies constexpr samplers with a decimal suffix.
+                const char prefix[] = "__air_sampler_state.";
+                if (strncmp(source->name,prefix,sizeof(prefix)-1)) continue;
+                const char *suffix = source->name + sizeof(prefix)-1;
+                if (!*suffix || suffix[strspn(suffix,"0123456789")]) continue;
+            }
             // AIR also bitcasts function constants and implicit locations.
             // Those addresses must not consume any of the 16 sampler slots.
             if (strstr(source->name,"__metal_implicit_attr_int_expr_") ||

@@ -41,6 +41,9 @@ typedef struct {
     unsigned draws;
     bool (*verify_mrt)(const uint32_t *, const float *);
     level_writer fill_level;
+    uint32_t (*copy_source)(unsigned, unsigned);
+    bool (*verify_stencil)(const uint8_t *);
+    void (*init_target)(void *);
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -73,22 +76,29 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     }
 
 
-    printf("device %04llx:%04llx rev 0x%02llx %s\n", pci[0], pci[1], pci[2], compute ? "CCS0" : "RCS0");
+    bool copy = test->copy_source != NULL;
+    printf("device %04llx:%04llx rev 0x%02llx %s\n", pci[0], pci[1], pci[2], copy ? "BCS0" : compute ? "CCS0" : "RCS0");
     int status = 1;
     uint32_t bo = 0;
     uint8_t *mem = NULL;
     bool bound = false;
-    unsigned imported = 0, targets = test->verify_mrt ? 2 : 1;
+    unsigned imported = 0, targets = copy ? 3 : test->verify_mrt ? 2 : 1;
     // The IOSurface occupies the entire RT range. No shadow GEM backing.
     const unsigned bo_size = textured && (!tiled || test->uniforms) ? RT : BYTES;
-    IOSurfaceRef io[2] = {0};
-    void *pixels[2] = {0};
-    if (test->verify_mrt && (bo_size != RT || compute || tiled || RT < Z_OFFSET + RT_BYTES)) {
+    IOSurfaceRef io[3] = {0};
+    void *pixels[3] = {0};
+    if ((copy && (bo_size != RT || compute || tiled || test->verify_mrt)) ||
+        (test->verify_stencil && (bo_size != RT || RT < Z_OFFSET + SIDE * SIDE)) ||
+        (test->verify_mrt && (bo_size != RT || compute || tiled || RT < Z_OFFSET + RT_BYTES))) {
         IOServiceClose(g_conn);
         return 1;
     }
     struct drm_xe_vm_create vm = {0};
-    struct drm_xe_engine_class_instance engine = {.engine_class = compute ? DRM_XE_ENGINE_CLASS_COMPUTE : DRM_XE_ENGINE_CLASS_RENDER};
+    struct drm_xe_engine_class_instance engine = {
+        .engine_class = copy ? DRM_XE_ENGINE_CLASS_COPY :
+                        compute ? DRM_XE_ENGINE_CLASS_COMPUTE : DRM_XE_ENGINE_CLASS_RENDER,
+        .engine_instance = 0, .gt_id = 0,
+    };
     struct drm_xe_exec_queue_create q = {
         .width = 1, .num_placements = 1, .instances = (uintptr_t)&engine,
     };
@@ -104,14 +114,17 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     cpu_clflush_range(mem, bo_size);
     pixels[0] = mem + RT;
     for (unsigned j = 0; bo_size == RT && j < targets; j++) {
-        io[j] = create_target(tiled);
+        bool opaque = copy ? j == 1 : tiled;
+        io[j] = create_target(opaque);
+        if (copy && io[j] && !opaque && IOSurfaceGetPixelFormat(io[j]) != 0x42475241) goto done;
         if (!io[j] || (RT_BPP == 8 && (IOSurfaceGetPixelFormat(io[j]) != 0x52476841 ||
             IOSurfaceGetBytesPerElement(io[j]) != 8)) || IOSurfaceGetBytesPerRow(io[j]) != SIDE * RT_BPP ||
             IOSurfaceGetAllocSize(io[j]) < RT_BYTES || IOSurfaceLock(io[j], 0, NULL)) goto done;
         pixels[j] = IOSurfaceGetBaseAddress(io[j]);
         if (pixels[j]) {
             for (unsigned i = 0; i < RT_BYTES / 4; i++)
-                ((uint32_t *)pixels[j])[i] = test->background(tiled);
+                ((uint32_t *)pixels[j])[i] = copy && !j ? test->copy_source(i % SIDE,i / SIDE) : test->background(opaque);
+            if (test->init_target) test->init_target(pixels[j]);
             cpu_clflush_range(pixels[j], RT_BYTES);
         }
         if (IOSurfaceUnlock(io[j], 0, NULL) || !pixels[j] || ((uintptr_t)pixels[j] & 4095)) goto done;
@@ -144,17 +157,22 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         if (rc) perror("WAIT_USER_FENCE");
         cpu_clflush_range(sync, 64);
         printf("draws=%u EXEC=1 user_fence=0x%llx postsync=0x%llx\n", test->draws, sync[0], sync[1]);
+        if (copy) printf("BCS0 first PostSync=0x%llx\n",sync[2]);
         if (!counters_unchanged()) goto done;
-        if (rc || sync[0] != uf.timeline_value || sync[1] != POST) goto done;
+        if ((copy && sync[2] != 1) || rc || sync[0] != uf.timeline_value || sync[1] != POST) goto done;
+    }
+    if (test->verify_stencil) {
+        cpu_clflush_range(mem + Z_OFFSET, SIDE * SIDE);
+        if (!test->verify_stencil(mem + Z_OFFSET)) goto done;
     }
     status = 0;
-    for (unsigned j = 0; j < targets; j++) {
+    for (unsigned j = copy ? 1 : 0; j < targets; j++) {
         if (io[j] && IOSurfaceLock(io[j], kIOSurfaceLockReadOnly, NULL)) { status = 1; goto done; }
         cpu_clflush_range(pixels[j], RT_BYTES);
-        if (j) cpu_clflush_range(mem + Z_OFFSET, RT_BYTES);
+        if (!copy && j) cpu_clflush_range(mem + Z_OFFSET, RT_BYTES);
         if ((io[j] && pixels[j] != IOSurfaceGetBaseAddress(io[j])) ||
-            !(j ? test->verify_mrt(pixels[j], (const float *)(mem + Z_OFFSET)) :
-                  test->verify(pixels[j], textured, tiled))) status = 1;
+            !(!copy && j ? test->verify_mrt(pixels[j], (const float *)(mem + Z_OFFSET)) :
+                  test->verify(pixels[j], textured, copy ? j == 1 : tiled))) status = 1;
         if (io[j] && IOSurfaceUnlock(io[j], kIOSurfaceLockReadOnly, NULL)) status = 1;
     }
 done:

@@ -26,7 +26,9 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
     for (unsigned i = 0; ok && i < 2; i++) {
         const nm_metallib_fn_t *f = nm_metallib_find(&lib, kind >= QC_FLOAT ?
             (i ? (kind == QC_UINT ? "read_surf_frag_rg_uint" : "read_surf_frag") : "read_surf_vert") :
+            kind == STENCIL ? (i ? "mask_fs" : "mask_vs") :
             kind == HDR_MIP ? (i ? "hdr_fs" : "hdr_vs") :
+            kind == QC_EDR ? (i ? "edr_scale_lph" : "std_vert1_lph") :
             kind == QC_AXIAL ? (i ? "axial_shading_frag_lph" : "std_vert1_lph") :
             kind == VBUF ? (i ? "vbuf_fs" : "vbuf_vs") :
             kind == QC_FX ? (i ? "single_pass_blur_3_lph" : "downsample_blur_vert_lph") :
@@ -41,31 +43,45 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
                     f->name, &m[i], err, sizeof(err)) && m[i].stage == i;
         if (ok) printf("AIR %s: %u instructions, %u helpers\n", f->name, m[i].inst_count, m[i].helper_count);
     }
-    if (ok && kind == QC_AXIAL) {
+    bool std_vert = kind == QC_AXIAL || kind == QC_EDR;
+    if (ok && std_vert) {
         const nm_air_arg_t *v = m[0].args, *f = m[1].args;
         ok = m[0].arg_count == 5 && m[0].varying_count == 2 &&
              v[0].kind == NM_ARG_ATTRIBUTE && !v[0].buffer_index &&
              v[1].kind == NM_ARG_ATTRIBUTE && v[1].buffer_index == 1 &&
              v[2].kind == NM_ARG_ATTRIBUTE && v[2].buffer_index == 3 &&
              v[3].kind == NM_ARG_BUFFER && v[3].buffer_index == 2 &&
-             v[4].kind == NM_ARG_BUFFER && v[4].buffer_index == 3 &&
-             m[1].arg_count == 6 && f[0].kind == NM_ARG_POSITION &&
-             f[1].kind == NM_ARG_VARYING && !strcmp(m[0].outputs[0],f[1].semantic) &&
-             f[2].kind == NM_ARG_VARYING && !strcmp(m[0].outputs[1],f[2].semantic) &&
-             f[3].kind == NM_ARG_TEXTURE && f[3].buffer_index == 3 &&
-             f[4].kind == NM_ARG_SAMPLER && !f[4].buffer_index &&
-             f[5].kind == NM_ARG_BUFFER && f[5].buffer_index == 1 &&
-             m[1].color_count == 2 && !m[1].color_slot[0] && m[1].color_slot[1] == 1;
-        if (ok) {
-            // Bind only attachment 0. Both framework AIR functions remain immutable.
-            m[1].color_count = 1;
-            m[1].args[3].buffer_index = 0;
+             v[4].kind == NM_ARG_BUFFER && v[4].buffer_index == 3;
+        if (kind == QC_EDR) {
+            ok = ok && m[1].arg_count == 8 && f[0].kind == NM_ARG_POSITION &&
+                 f[1].kind == NM_ARG_VARYING && !strcmp(m[0].outputs[0],f[1].semantic) &&
+                 f[2].kind == NM_ARG_VARYING && !strcmp(m[0].outputs[1],f[2].semantic) &&
+                 f[3].kind == NM_ARG_BUFFER && f[3].buffer_index == 7 &&
+                 f[4].kind == NM_ARG_BUFFER && f[4].buffer_index == 5 &&
+                 f[5].kind == NM_ARG_TEXTURE && f[5].buffer_index == 9 &&
+                 f[6].kind == NM_ARG_TARGET && !f[6].buffer_index &&
+                 f[7].kind == NM_ARG_BUFFER && f[7].buffer_index == 1 &&
+                 m[1].color_count == 1 && !m[1].color_slot[0];
+            if (ok) m[1].args[5].buffer_index = 0;
+        } else {
+            ok = ok && m[1].arg_count == 6 && f[0].kind == NM_ARG_POSITION &&
+                 f[1].kind == NM_ARG_VARYING && !strcmp(m[0].outputs[0],f[1].semantic) &&
+                 f[2].kind == NM_ARG_VARYING && !strcmp(m[0].outputs[1],f[2].semantic) &&
+                 f[3].kind == NM_ARG_TEXTURE && f[3].buffer_index == 3 &&
+                 f[4].kind == NM_ARG_SAMPLER && !f[4].buffer_index &&
+                 f[5].kind == NM_ARG_BUFFER && f[5].buffer_index == 1 &&
+                 m[1].color_count == 2 && !m[1].color_slot[0] && m[1].color_slot[1] == 1;
+            if (ok) {
+                // Bind only attachment 0. Both framework AIR functions remain immutable.
+                m[1].color_count = 1;
+                m[1].args[3].buffer_index = 0;
+            }
         }
     }
     if (ok && m[1].color_count != (kind == PRIMITIVES ? 2u : 1u)) ok = false;
     uint8_t constants[256] = {0};
-    bool fetch = kind == VBUF || kind == QC_FX || kind == QC_AXIAL;
-    if (ok && fetch && kind != QC_AXIAL) {
+    bool fetch = kind == VBUF || kind == QC_FX || kind == QC_AXIAL || kind == QC_EDR;
+    if (ok && fetch && !std_vert) {
         const nm_air_arg_t *v = m[0].args, *f = m[1].args;
         bool fx = kind == QC_FX;
         ok = m[0].arg_count == (fx ? 5u : 2u) && m[0].varying_count == 1 &&
@@ -154,7 +170,7 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
                             f[3].kind == NM_ARG_SAMPLER && !f[3].buffer_index));
         if (ok) printf("attributes 0/1 matrix buffer 1 varying %s%s\n",f[1].semantic,
                        textured ? " texture 0 sampler 0" : "");
-    } else if (ok && layers && kind != QC_AXIAL) {
+    } else if (ok && layers && !std_vert) {
         unsigned mask = 0;
         for (unsigned stage = 0; stage < 2; stage++) {
             bool bound = false;
@@ -189,15 +205,6 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
     return ok;
 }
 
-// 128-byte x 32-row Tile4. Each 512-byte block contains two rows of
-// four 4x4-pixel cache lines. Return a dword index, not a byte offset.
-static inline unsigned tile4_index(unsigned x, unsigned y) {
-    unsigned tile = (y / 32) * (SIDE / 32) + x / 32;
-    unsigned block = (y % 32 / 8) * 2 + x % 32 / 16;
-    unsigned line = (y % 8 / 4) * 4 + x % 16 / 4;
-    return tile * 1024 + block * 128 + line * 16 + (y % 4) * 4 + x % 4;
-}
-
 // Empirical 7D55 RGBA8 nearest sample -> R10G10B10A2 blend input.
 // Transition points measured at full alpha, checked at 1/3 and 2/3.
 static inline unsigned quantize(unsigned c, unsigned max) {
@@ -209,7 +216,9 @@ static inline unsigned quantize(unsigned c, unsigned max) {
 
 static int run_render_scene(const char *path, bool textured, bool offline, const scene *test, enum scene_kind kind) {
     nm_render_program p, second = {0};
-    nm_render_program *upper = test->draws == 2 && kind != PRIMITIVES ? &second : NULL;
+    nm_render_program *upper = test->draws == 2 && kind != STENCIL && kind != PRIMITIVES ? &second : NULL;
+    if ((kind == STENCIL) != (test->verify_stencil != NULL) ||
+        (kind == QC_EDR) != (test->init_target != NULL)) return 1;
     if ((kind == PRIMITIVES) != (test->verify_mrt != NULL)) return 1;
     if (!test->draws || test->draws > 2 || (upper && (!test->uniforms || RT == UPPER_TEX))) return 1;
     if (!compile_library(path, textured, test->uniforms != NULL, kind, &p, upper)) return 1;
@@ -226,17 +235,18 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
            p.fs.uses_src_depth, p.fs.uses_src_w, p.fs.num_varying_inputs);
     int status = 1;
     uint8_t *image = calloc(1, BYTES);
-    bool fetch = kind == VBUF || kind == QC_FX || kind == QC_AXIAL;
-    if (fetch && (p.vs.inputs_read != ((kind == QC_AXIAL ? UINT64_C(11) : UINT64_C(3)) << VERT_ATTRIB_GENERIC0) ||
-                  p.vs.base.urb_read_length != (kind == QC_AXIAL ? 2u : 1u))) {
+    bool fetch = kind == VBUF || kind == QC_FX || kind == QC_AXIAL || kind == QC_EDR;
+    bool std_vert = kind == QC_AXIAL || kind == QC_EDR;
+    if (fetch && (p.vs.inputs_read != ((std_vert ? UINT64_C(11) : UINT64_C(3)) << VERT_ATTRIB_GENERIC0) ||
+                  p.vs.base.urb_read_length != (std_vert ? 2u : 1u))) {
         fprintf(stderr,"Unexpected VF mask %llx\n",(unsigned long long)p.vs.inputs_read);
         goto done;
     }
     if (!image || p.vs.uses_instanceid != (kind == PRIMITIVES) || p.vs.uses_vertexid == fetch || !p.vs.base.urb_read_length ||
         !p.vs.base.base.program_size || p.vs.base.base.program_size > 4096 ||
-        p.fs.base.program_size > 4096 || !p.fs.dispatch_16 ||
+        p.fs.base.program_size > STATE - FS_OFFSET || !p.fs.dispatch_16 ||
         p.fs.prog_offset_16 >= p.fs.base.program_size || p.fs.prog_offset_16 % 64 ||
-        p.sampled != textured || p.fs.num_varying_inputs != (kind >= HDR_MIP ? 0u : kind == QC_AXIAL ? 2u : kind != LOCAL ? 1u : textured ? 2u : 0u) ||
+        p.sampled != textured || p.fs.num_varying_inputs != (kind >= QC_EDR ? 0u : kind == QC_AXIAL ? 2u : kind == STENCIL ? 0u : kind != LOCAL ? 1u : textured ? 2u : 0u) ||
         p.vs.base.base.total_scratch || p.fs.base.total_scratch) {
         fprintf(stderr, "Unsupported shader payload\n");
         goto done;
@@ -285,7 +295,7 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
         printf("gen125 batch=%zuB push=%uKiB PS threads=%u\n", bytes, p.push_kb, p.ps_threads);
         fflush(stdout);
         if (!bytes || bytes > VS_OFFSET) { status = 1; break; }
-        status = offline ? !audit_passed(audit_loaded_images()) : submit(image, textured || fetch || kind == SKYLIGHT || kind == PRIMITIVES, tiled, test, false);
+        status = offline ? !audit_passed(audit_loaded_images()) : submit(image, textured || fetch || kind == STENCIL || kind == SKYLIGHT || kind == PRIMITIVES, tiled, test, false);
         if (status) break;
     }
 done:

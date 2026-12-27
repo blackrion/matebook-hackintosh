@@ -10,10 +10,19 @@ typedef void (*level_writer)(uint8_t *base, unsigned pitch, unsigned side, unsig
 
 // One private PPGTT. Place the RT last, on a 1 MiB boundary for Tile4.
 enum {
-    BASE = 0xfe0000, BATCH = 0, VS_OFFSET = 4096, FS_OFFSET = 8192, STATE = 12288,
-    SYNC = 16384, TEX = 65536, TEX_SIDE = NM_TEXTURE_SIDE, UPPER_TEX = TEX + TEX_SIDE * TEX_SIDE * 4,
+    BASE = 0xfe0000, BATCH = 0, VS_OFFSET = 4096, FS_OFFSET = 8192,
+#ifdef NM_EDR_SCALE
+    STATE = 16384, SYNC = 20480,
+    TEX = 0x30000, // buffer 7 contains two 32768-entry half LUTs
+#else
+    STATE = 12288, SYNC = 16384,
+    TEX = 65536,
+#endif
+    TEX_SIDE = NM_TEXTURE_SIDE, UPPER_TEX = TEX + TEX_SIDE * TEX_SIDE * 4,
 #ifdef NM_HDR
     RT = 0x60000, // room for both mip levels or the full-size axial texture
+#elif defined(NM_STENCIL)
+    RT = 0x30000, // one 64 KiB S8 Tile4 plane at Z_OFFSET
 #elif defined(NM_PRIMITIVES)
     RT = 0x60000, // 0x20000..0x5ffff holds D32 Tile4
 #elif defined(NM_TWO_LAYERS)
@@ -33,3 +42,12 @@ enum {
 };
 #define POST UINT64_C(0xc0ffee123456789a)
 #define SENTINEL UINT32_C(0xdeadbeef)
+
+// 128-byte x 32-row Tile4. Each 512-byte block contains two rows of
+// four 4x4-pixel cache lines. Return a dword index, not a byte offset.
+static inline unsigned tile4_index(unsigned x, unsigned y) {
+    unsigned tile = (y / 32) * (SIDE / 32) + x / 32;
+    unsigned block = (y % 32 / 8) * 2 + x % 32 / 16;
+    unsigned line = (y % 8 / 4) * 4 + x % 16 / 4;
+    return tile * 1024 + block * 128 + line * 16 + (y % 4) * 4 + x % 4;
+}

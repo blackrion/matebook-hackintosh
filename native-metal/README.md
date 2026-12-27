@@ -647,3 +647,22 @@ QuartzCore 从系统框架 Resources/default.metallib 的直接 AIR64 切片读�
 - [QuartzCore 轴向着色](xe_submit/quartzcore_edr_live.c) 实测 65536/65536，最大绝对误差 0。从系统 default.metallib 直接解码 std_vert1_lph 与 axial_shading_frag_lph。绑定属性 0、1、3 和纹理 3，使用 half4 顶点色调制中间 128 列的采样值及两侧的区间外颜色。仅绑定颜色附件 0，未改写原始 AIR。未验证第二附件、edr_scale_lph、Liquid Glass 或屏幕 EDR 输出。
 
 本机快速回归 15/15，仓库单测 7/7。严格编译、otool、nm 与加载映像审计通过。每次提交均检查 2 秒 user fence 与 PostSync。回归前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0。粘滞位无法识别同位重复置位。仅运行快速 MPS 用例。
+
+## Stage 1.2o  BCS0 双向 Tile4、S8 模板与 QuartzCore EDR
+
+在仓库根目录运行。默认要求 dispatch_faults 为零。仅当本次启动已确认基线为 0x22 时，才按前文设置 NM_EXPECT_DISPATCH_FAULTS。
+
+```sh
+./hacktion counters
+./native-metal/scripts/build_stage1_bcs_stencil.sh --offline
+./native-metal/scripts/build_stage1_bcs_stencil.sh
+./native-metal/scripts/regress_stage1_fast.sh
+```
+
+以下为 macOS 26.7.3 25G342、8086:7D55 rev 08 的 256×256 离屏结果。每次 EXEC 均设 2 秒 user fence 超时，检查 PostSync，并在 IOSurfaceLock 内核对输出。
+
+- [GT0 BCS0](xe_submit/bcs_blit_live.c) 在同一批次中对三块直接 MAP_USERPTR 的 IOSurface 连做两次硬件复制。Linear BGRA8 → 不透明 Tile4 和 Tile4 → 独立 Linear BGRA8 各匹配 65536/65536。两次 MI_FLUSH_DW 分别写回 1 和 0xc0ffee123456789a。CPU 只初始化、读回及按 Tile4 地址公式核对，未参与布局转换。固定 Mesa f01e9b0 的 gen125_pack.h 无 GFX125_XY_FAST_COPY_BLT，实际使用 GFX125_XY_BLOCK_COPY_BLT。按仓内 bcs_gen125_test 核对系统内存标志、MTL UC 索引 9、HALIGN_128 和 VALIGN_4。线性 pitch 以字节计，Tile4 以 dword 计。此结果覆盖该硬件复制路径，未验证 FAST_COPY 指令或完整 MTLBlitCommandEncoder API。
+- [RCS0 模板](xe_submit/stencil_live.c) 由 ISL 生成含 3DSTATE_STENCIL_BUFFER 的 Tile4 S8 状态。[第一遍](tests/stencil_mask.metal) 绘制中心 128×128，禁用四通道颜色写入，以 ALWAYS/REPLACE 写 0x5A。第二遍全屏 EQUAL/KEEP，写掩码为零。S8 原始字节和 BGRA8 输出各匹配 65536/65536，中心为洋红，外围保留 0xdeadbeef。
+- [RCS0 QuartzCore](xe_submit/quartzcore_glass_live.c) 从系统 QuartzCore.framework/Resources/default.metallib 的 AIR64 切片读取原版 std_vert1_lph 和 edr_scale_lph，未改写字节码。FS 4208 字节，专用指令区为 8 KiB。通过 framebuffer fetch 读取 RGBA16Float 颜色附件 0，缓冲区 7 提供两张各 32768 项的 half 查找表，纹理 9 映射到唯一采样表项。测试使用 alpha 1、精确可表示的渐变、缩放系数 2 和 0.5、32×32 边缘钳制棋盘噪声。CPU 直接计算各 RGB 分量的两倍加 0.5，再对非黑像素叠加 ±0.125。四通道逐位匹配 65536/65536，最大绝对误差 0。该组参数不代表系统合成器配置，未验证 Liquid Glass 或面板 EDR 输出。
+
+本机快速回归 16/16、仓库单测 7/7 通过。严格编译、otool、nm 和加载映像审计通过。回归前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，fallback 保持 907。粘滞位无法识别同位重复置位。仅运行快速 MPS 用例。
