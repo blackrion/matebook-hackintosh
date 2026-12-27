@@ -1,4 +1,4 @@
-# Stage 2d · 7D55 GT1 媒体通道
+# Stage 2e · 7D55 GT1 媒体通道
 
 **Level A。** 系统 VideoToolbox 参考解码 384/384 字节匹配。独立的
 [xe_lpm.c](vdbox/xe_lpm.c) 只生成短格式 330 DW 和长格式 314 DW 图片片段。
@@ -7,7 +7,12 @@
 AppleGVA 4/2 与 4/8 分类不同，所查分支无法证明两者能力等价。
 详见[字段、证据和未通过的硬件门禁](../docs/native-bringup/stage2-media13-vdbox-truth.md)。
 
-下方脚本同时运行 Stage 2c 对照和 Stage 2d 检查。可用
+构建脚本同时检查内核 MTL 表 16 项及外部、内部 Rowstore 两组长短格式。
+设置 `INTEL_MEDIA_SRC` 为 [Intel 8d86c52](https://github.com/intel/media-driver/tree/8d86c52ce485cf134c6a6da919743273d1e34cdb)
+源码根目录，还会核对 19 个位域、4 个缓存基址和 14 种命令。脚本会运行 MI 实测。
+单独运行 `python3 native-media/vdbox/gt1_truth.py "$INTEL_MEDIA_SRC"` 只读源码。
+GT1 驱动写表路径确认 cached=1、通用 UC=9，仍缺逐资源策略和重建布局，禁止提交解码。
+可用
 `python3 native-media/vdbox/verify.py "$out" "$INTEL_MEDIA_SRC"`
 对产物追加 Intel 14 种命令头和长度检查，第二个参数为文档所列版本的源码根目录。
 该命令只读文件。VT 参考程序单独链接 VideoToolbox、CoreMedia、CoreVideo、

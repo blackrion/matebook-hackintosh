@@ -103,9 +103,11 @@ assert pos == len(lpm) - 6
 print("Xe_LPM+ layout comparison PASS 302 DWORDs (offline only)")
 
 
-def check_picture(long_mode):
+def check_picture(long_mode, internal=False):
     # Sparse golden words, independent of gen125_pack and the C address helper.
     name = "long" if long_mode else "short"
+    if internal:
+        name += "-internal"
     raw = (root / (name + ".bin")).read_bytes()
     pos = 0
 
@@ -127,10 +129,13 @@ def check_picture(long_mode):
     packet(0x70010004, {2: 0x3c00f0, 3: 0x480001f8, 4: 16, 5: 16})
     pipe = {1: 4096, 2: 1, 3: 2} if long_mode else {4: 4096, 5: 1, 6: 2}
     pipe.update({13: 8192, 14: 1, 15: 2, 16: 12288, 17: 1, 18: 2, 51: 2})
+    if internal:
+        pipe.update({13: 0x8000, 14: 0, 15: 0x1000, 16: 0xc000, 17: 0, 18: 0x1000})
     pipe.update({i: 4096 if i % 2 else 1 for i in range(19, 51)})
     packet(0x70020042, pipe)
     packet(0x70030018, {1: 16384, 2: 1, 3: 2, 4: 20480, 5: 1})
-    packet(0x70040008, {1: 20480, 2: 1, 3: 2, 4: 24576, 5: 1, 6: 2})
+    packet(0x70040008, {3: 0x1000, 4: 0x4000, 6: 0x1000} if internal else
+           {1: 20480, 2: 1, 3: 2, 4: 24576, 5: 1, 6: 2})
     if not long_mode:
         packet(0x71260019)
     packet(0x71250008, {1: 1})
@@ -156,6 +161,8 @@ def check_picture(long_mode):
 
 check_picture(False)
 check_picture(True)
+check_picture(False, True)
+check_picture(True, True)
 
 # Optional independent check of the Intel source tree, never linked into a binary.
 if len(sys.argv) == 3:
@@ -183,7 +190,7 @@ if len(sys.argv) == 3:
             opcode -= 1  # no QWord, allocation still includes padding
         packets[opcode] = size
     seen = set()
-    for mode in ("short", "long"):
+    for mode in ("short", "long", "short-internal", "long-internal"):
         raw = (root / (mode + ".bin")).read_bytes()
         cursor = 0
         while cursor < len(raw):

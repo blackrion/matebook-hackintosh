@@ -11,7 +11,8 @@ static void address(uint32_t *p, unsigned page) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || (strcmp(argv[1], "short") && strcmp(argv[1], "long"))) return 2;
+    if ((argc != 2 && argc != 3) || (strcmp(argv[1], "short") && strcmp(argv[1], "long"))) return 2;
+    if (argc == 3 && strcmp(argv[2], "internal")) return 2;
     const int long_mode = !strcmp(argv[1], "long");
     const uint32_t wait[] = {0x68000100};
     // Short format always enables ILDB. Long knows disable_deblocking_filter_idc=1.
@@ -30,6 +31,15 @@ int main(int argc, char **argv) {
     uint32_t bsp[10] = {0x70040008, [3]=2, [6]=2};
     address(bsp+1, 5);
     address(bsp+4, 6);
+    if (argc == 3) {
+        // Intel progressive AVC cache bases in 64-byte units. No external VA or MOCS.
+        pipe[13] = 512u << 6;
+        pipe[16] = 768u << 6;
+        bsp[1] = 0;
+        bsp[4] = 256u << 6;
+        pipe[14] = pipe[17] = bsp[2] = bsp[5] = 0;
+        pipe[15] = pipe[18] = bsp[3] = bsp[6] = 1u << 12;
+    }
     const uint32_t dpb[27] = {0x71260019};
     const uint32_t picid[10] = {0x71250008, 1}; // remapping disabled
     const uint32_t img[21] = {0x71000013,1,[4]=0x414,1u<<27,[13]=0x10100,1u<<15};

@@ -1,9 +1,89 @@
-# Stage 2d · Meteor Lake 7D55 / GT1 / Media 13.00
+# Stage 2e · Meteor Lake 7D55 / GT1 / Media 13.00
 
 2026-12-27，25G342 x86_64。本次止于 **Level A**。系统参考解码通过，
 真机仅提交既有 MI 写回。没有 VCS0 AVC 解码结果，没有白果对照。
 
-## 参考像素与复现
+## Stage 2e 安全门禁
+
+**停止 Level B。** GT1 有初始化路径。仍缺逐资源缓存策略、实际重建分配和完整提交前后序列。
+没有创建可提交的 AVC 程序。以下数据区分驱动写入、离线打包和真机 MI，不把 2 秒超时当成防挂保护。
+
+### GT1 写表证据
+
+`kmutil showloaded` 中 IntelXe 0.1.8 的 UUID 为 `3882B73C-1C1E-335D-8310-FB5E260663C0`，
+与本地 CI 51966401237 的 IntelXe.kext 经 `dwarfdump --uuid` 核对一致。
+对该文件用 `otool -tvV` 和 `otool -s __TEXT __const` 检查未滑移地址。
+0xc48a 传 0x380000，0xc48f 调 loadGuc，0x8ee7 调 programPatMocs。
+0xe1e6 起写 GLOBAL，表在 0x161ee0，0xe221–0xe310 展开写 L3。没有进行 MMIO 回读。
+
+本仓 [mediaGucLoad](../../intelxe-mtl/kernel/IntelXe/IntelXe.cpp#L4156) 在 4228 行调用
+`loadGuc(true, M)`，M 见 xe_regs.h:10。3150–3155 行在 forcewake 和 GuC 状态检查后调用
+[programPatMocs](../../intelxe-mtl/kernel/IntelXe/IntelXe.cpp#L2095)。
+MTL 分支写 PAT 0/4/12/2/3、16 个 GLOBAL 和 8 个 LNCFCMOCS。
+[本仓表](../../intelxe-mtl/kernel/IntelXe/xe_m1a.h#L138) 与 Linux v6.15
+[mtl_mocs_desc](https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/xe/xe_mocs.c#L427-L475)
+及 [MTL 选择](https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/xe/xe_mocs.c#L571-L578) 对齐。
+
+|起始偏移，每 DWORD 加 4|写入值，十六进制，按地址递增|
+|---|---|
+|0x384000，索引 0–7|000 100 100 10c 100 10c 100 10c|
+|0x384020，索引 8–15|100 10c 100 100 100 100 104 100|
+|0x38b020，每对低索引占低 16 位|00b000b0 00900090 00d000d0 00100010 00500050 00b000b0 00b000b0 005000b0|
+
+0 禁用，1 为 L3+L4 WB，10–13 填 1 的值。3/5/7/9 均 UC，9 为 NoLKUP、GO:Mem。
+xe_platform.cpp:131 与 xe_m4.h:77、IntelXe.cpp:4191 给出 RING_CMD_CCTL 写值
+`0x3f7e0912`，读写均 9。引擎命令访问和各图片资源分别选策略。
+
+### 逐资源编码仍有歧义
+
+对照下文固定版本的 [Xe_LPM_plus 实现](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_impl_xe_lpm_plus.h#L65-L258)
+和 common/hw/mhw_utilities_next.h:600–605、cpp:75–121、180、305。
+Gen12_7.Index 从策略字取 [6:1]。资源补丁取六位索引写 [6:1]，仅索引贡献为
+`index << 1`，1→0x02、9→0x12。C 位域若已从 bit 1 开始，赋逻辑索引即可。
+
+|命令和资源|属性 DW|字段与决策路径|
+|---|---|---|
+|PIPE_BUF 重建 Pre / Post|3 / 6|完整 [6:0]，先赋 Gen12_7.Index，再经 AddResourceToCmd 补 [6:1]，补丁保留 bit 0|
+|PIPE_BUF Intra / Deblock 外存|15 / 18|完整 [6:0]，按绑定资源补 [6:1]|
+|PIPE_BUF 参考图|51|16 个共享 [6:0]，循环结束后直接赋 Gen12_7.Index，不能推定再补一次|
+|IND_OBJ 码流|3|独立命令，通用地址属性 [6:1]|
+|BSP BSD/MPC、MPR 外存|3 / 6|显式索引 [6:1]|
+|AVC_DIRECTMODE DMV 读 / 写|33 / 36|通用地址属性 [6:1]|
+
+公共 mfx_impl.h:112–184 按 usage 查询，资源补丁另取实际对象策略。本机没有这些分配的
+GMM 返回值及 DW51 最终字证据。样本统一属性 2 仅作字段测试，不能认定为 Intel 最终输出。
+
+### 重建、Rowstore 和同步
+
+- decode_avc_basic_feature.cpp:333–350、picture_packet.cpp:232–233、301–308 和
+  media_driver/agnostic/common/codec/hal/codechal_decode_avc.cpp:1492–1501 对齐。
+  本单片长格式 idc=1，只绑定 Pre，短格式硬件解析片头，启用 ILDB，只绑定 Post。
+  SURFACE DW3 [1:0] 取资源 tilemode，[19:3] 为 pitch−1。REF ID 0 的 U/V 行分别由
+  `ceil_align((planeOffset-base)/pitch + renderY, 16)` 得出。16 行对齐不保证起始行就是 16。
+  样本 Linear、64 B、UV 字节 1024 仅为离线假设，缺 7D55 可写 Linear 或 Tile4 的
+  分配证明、实际 pitch、平面偏移、压缩状态与 IOSurface 一致性证据。
+- 公共 mfx_impl.h:38–42、71–105、439–476、514–589、771–815 和平台实现 166–211
+  显示非模拟默认支持缓存。本帧逐行、非 MBAFF、宽度 ≤4K，在四项支持时使用内部缓存。
+  PIPE DW15/18、BSP DW3/6 的 bit 12 为 1，地址域 [31:6] 分别填 512/768/0/256，
+  对应低 DWORD 0x8000/0xc000/0/0x4000。bit 12 为 0 走外部资源（枚举 LLC），
+  4 KiB 独立页能覆盖下文尺寸，不能据此判断外存更安全。
+- Xe_LPM_plus_base 的 decode_avc_picture_packet:42–51 与 common/hw/mhw_mi_impl.h:1371
+  在 PIPE_MODE_SELECT 紧前、紧后各发 WAIT，bit 8=1。decode_avc_packet:49–61、91–149
+  在末片后直接 EnsureAllCommandsExecuted，无额外 WAIT。无保护、无写回时尾部
+  MI_FLUSH_DW 为 0x13000002，bit 7=0，[15:14]=0，四个有效 DW 加一个填充。
+  不要套用到前导，mhw_utilities_next.cpp:600–610 的非渲染分支置 bit 7 并传 store 资源。
+  片段省略条件唤醒、帧跟踪和状态报告，不能直接提交。
+
+### Stage 2e 回归
+
+设置下文的 `INTEL_MEDIA_SRC` 后执行构建脚本，产物 `/tmp/native-media-proto/run.4ALQjIH5`。
+源码表 16/16、Intel 位域 19/19、缓存基址 4/4、命令 14/14，内外两组短 330 DW、长 314 DW
+均通过。VT 411 B 得 Y 256/256、Cb 64/64、Cr 64/64。MI 写回 VCS0、VECS0 各
+8192/8192，等待 613.724、159.902 µs。构建前、MI 前后均为 dispatch_faults=0x2、
+missed_irq=0、hang=0/4、stall=0/6（启动/24h），Δ 全零。编译警告门禁、otool、nm 和
+7/7 单测通过。严格 dyld 仍退出 2，MI 与空 IOKit 对照各命中 16 项，新增 0。
+
+## Stage 2d 参考像素与复现
 
 从仓库根运行 `native-media/scripts/build_stage2_media.sh`，包含双队列 MI 实测。
 本次产物在 `/tmp/native-media-proto/run.8RfeGDPV`。单独复查可用
@@ -58,7 +138,7 @@ Intel 根目录对应 [media-driver 8d86c52](https://github.com/intel/media-driv
 - mos_resource_defs.h:520 和 mhw_utilities_next.h:43 确认 GMM Tile4=3，线性=0。
   重建 UV 默认对齐 16 行。pitch、U/V 的真实偏移由资源描述决定。没有证实 7D55 对单 MB
   线性重建的最小分配、Tile4 实际 pitch/平面布局及 IOSurface 一致性，不能只改低两位。
-- [Linux Xe v6.15](https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/xe/xe_mocs.c#L449-L496)
+- [Linux Xe v6.15](https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/xe/xe_mocs.c#L427-L475)
   和本仓 IntelXe 的 xe_m1a.h:138、xe_platform.cpp:131、IntelXe.cpp:2095、4191
   一致。MTL PAT 表为 0/4/12/2/3，userptr 用 PAT 3。MOCS 0 保留，1 为 L3+L4 缓存，
   9 为 UC、NoLKUP、GO:Mem。通用 UC 和 ring CCTL 不能决定每个 MFX 资源的策略。
@@ -89,7 +169,7 @@ Intel 根目录对应 [media-driver 8d86c52](https://github.com/intel/media-driv
 判定 AVC/HEVC 编解码支持集、绝对尺寸上限、Main10 或 profile 等价。
 缺少两种真实插件能力记录及对应 VT 建会话结果。未伪装 ID，未加载私有工厂。
 
-## 真机回归
+## Stage 2d 真机回归
 
 VCS0 与 VECS0 各 8192/8192，分别等待 636.733、106.762 µs。
 两者仅写 12 B 并检查其余哨兵。构建前、提交前、提交后均为 dispatch_faults=0x2、

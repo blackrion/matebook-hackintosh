@@ -25,8 +25,10 @@ done
 "$out/reference" > "$out/reference.bin"
 for mode in short long; do
     "$out/xe_lpm" "$mode" > "$out/$mode.bin"
+    "$out/xe_lpm" "$mode" internal > "$out/$mode-internal.bin"
 done
-python3 native-media/vdbox/verify.py "$out"
+python3 native-media/vdbox/gt1_truth.py ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC"}
+python3 native-media/vdbox/verify.py "$out" ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC"}
 "${cc[@]}" native-media/vdbox/vt_reference.c -framework VideoToolbox -framework CoreMedia \
     -framework CoreVideo -framework CoreFoundation -o "$out/vt_reference"
 "$out/vt_reference" < "$out/frame.264" | tee "$out/vt.log"
