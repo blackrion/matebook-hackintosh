@@ -2,12 +2,12 @@
 #include "Display.hpp"
 
 namespace xe {
-bool Panel::valid() const {
+bool PanelMode::valid() const {
     return w == width && h == height && hz == 120 && bpc == 10 && rgb10a2 &&
            tile4 && pitch >= width * 4 && !(pitch % 128);
 }
 
-bool DisplayPipe::enqueue(const Panel &mode, uint64_t id, uint64_t target) {
+bool DisplayPipe::enqueueFlip(const PanelMode &mode, uint64_t id, uint64_t target) {
     if (!mode.valid() || count == 4 || id <= lastID || target <= lastVbl || target <= lastTarget)
         return false;
     ring[(head + count) % 4] = {id, target, false};

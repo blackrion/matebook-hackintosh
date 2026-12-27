@@ -3,12 +3,17 @@
 #include <IOKit/graphics/IOAccelerator.h>
 
 // x86_64 MetaClass C1: movl $classSize,%ecx immediately before
-// OSMetaClass C2. Opaque storage only. No private calls or extra virtuals.
+// OSMetaClass C2. Opaque storage only. Only redeclare verified SDK overrides.
 // The offline build completes inherited slots from KDK relocations.
 static_assert(sizeof(IOAccelerator) == 0x88); // IOGraphicsFamily C2 0x24c3f
 class IOGraphicsAccelerator2 : public IOAccelerator {
     OSDeclareAbstractStructors(IOGraphicsAccelerator2)
     unsigned char opaque[0xdd8 - sizeof(IOAccelerator)];
+public:
+    bool start(IOService *) override;
+    void stop(IOService *) override;
+    using IOService::newUserClient;
+    IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) override;
 };
 static_assert(sizeof(IOGraphicsAccelerator2) == 0xdd8); // Family2 0x3a283
 
@@ -28,6 +33,10 @@ class IOPCIDevice;
     class name : public parent { \
         OSDeclareAbstractStructors(name) \
         unsigned char opaque[bytes - sizeof(parent)]; \
+    public: \
+        bool start(IOService *) override; \
+        void stop(IOService *) override; \
+        IOReturn externalMethod(UInt32, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) override; \
     }; \
     static_assert(sizeof(name) == bytes)
 XE_OPAQUE(IOAccelDevice2, IOUserClient, 0x188);

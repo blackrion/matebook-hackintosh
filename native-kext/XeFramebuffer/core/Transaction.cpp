@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT
+#include "Transaction.hpp"
+
+namespace xe {
+bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard) {
+    PanelMode mode;
+    if (!signalTransactionComplete || active || !sequence || sequence == UINT64_MAX || !pinnedGGTT ||
+        (pinnedGGTT & 4095) || uint64_t(pinnedGGTT)+mode.pitch*mode.h > (1ull<<32) ||
+        !sync.arm(fence, guard) || !pipe.enqueueFlip(mode, fence, sequence+1)) return false;
+    active = fence;
+    address = pinnedGGTT;
+    return true;
+}
+
+bool Transaction::produced(uint64_t fence, uint64_t ns) {
+    if (!active || active != fence || programmed || ns < stamp) return false;
+    auto next = sync;
+    if (!next.signal(fence, ns) ||
+        !panel.arm(address, PanelMode{}.pitch, false, (PanelMode::clockHz+500)/1000)) return false;
+    sync = next;
+    programmed = pipe.produced(fence);
+    return programmed;
+}
+
+Panel::Result Transaction::vblank(uint64_t seq, uint64_t ns, bool expired) {
+    using R = Panel::Result;
+    if (seq <= sequence || ns <= stamp) return R::Fault;
+    sequence = seq;
+    stamp = ns;
+    auto result = panel.vblank(expired);
+    if (result == R::Latched) programmed = false;
+    if (result == R::Restored) {
+        // The old plane is live again. Never signal the failed frame.
+        sync.cancel();
+        pipe = {};
+        active = 0;
+        programmed = false;
+    }
+    uint64_t done = sync.vblank(seq, ns, !programmed);
+    if (result == R::Restoring || result == R::Restored || result == R::Fault) return result;
+    if (!done) return active ? R::Pending : R::Idle;
+    if (pipe.vblank(seq) != done || done != active) return R::Fault;
+    active = 0;
+    signalTransactionComplete(context, done);
+    return R::Latched;
+}
+}

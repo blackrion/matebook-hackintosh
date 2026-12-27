@@ -2,6 +2,8 @@
 #import "../XeMTLDriver/Offline.h"
 #import <IOSurface/IOSurface.h>
 #include "../../native-metal/tests/image_audit.h"
+#include <servers/bootstrap.h>
+#include <unistd.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
 static id<MTLLibrary> library(id<MTLDevice> d, NSString *name) {
@@ -49,7 +51,64 @@ static unsigned tileIndex(unsigned x, unsigned y) {
     return tile * 1024 + block * 128 + line * 16 + (y % 4) * 4 + x % 4;
 }
 
-static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled) {
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t surface;
+    uint32_t identity;
+} SurfaceMessage;
+
+static int verifyPixels(IOSurfaceRef s, BOOL tiled) {
+    CHECK(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+    const uint32_t *pixels = IOSurfaceGetBaseAddress(s);
+    CHECK(pixels);
+    unsigned matches = 0, inside = 0;
+    for (int y = 0; y < 256; y++) for (int x = 0; x < 256; x++) {
+        int dx = 2*x + 1 - 128, dy = 319 - 2*y;
+        BOOL hit = dx > 0 && dy > 0 && dx + 2*dy < 256;
+        unsigned green = ((2*x + 1)*255 + 256) / 512;
+        uint32_t expected = hit ? 0xffff0080u | (green << 8) : 0xdeadbeef;
+        if (hit && tiled) {
+            green = ((2*x + 1)*1023 + 256) / 512;
+            expected = 0xe00003ffu | (green << 10);
+        }
+        uint32_t actual = pixels[tiled ? tileIndex(x,y) : 256*y+x];
+        if (actual != expected && matches == (unsigned)(256*y+x))
+            fprintf(stderr, "(%d,%d) %08x expected %08x\n", x,y,actual,expected);
+        matches += actual == expected;
+        inside += hit;
+    }
+    CHECK(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+    printf("Render %s IOSurface %u/65536 exact inside=%u\n", tiled ? "RGB10A2 Tile4" : "BGRA8", matches, inside);
+    CHECK(matches == 65536 && inside == 4096);
+    return 0;
+}
+
+static int consume(char *service, BOOL tiled) {
+    mach_port_t receiver;
+    CHECK(!bootstrap_check_in(bootstrap_port, service, &receiver));
+    struct { SurfaceMessage msg; mach_msg_max_trailer_t trailer; } buffer = {0};
+    SurfaceMessage *m = &buffer.msg;
+    CHECK(!mach_msg(&m->header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(buffer),
+                    receiver, 15000, MACH_PORT_NULL));
+    CHECK(m->header.msgh_id == 42 && m->header.msgh_size == sizeof(*m) &&
+          (m->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) && m->body.msgh_descriptor_count == 1 &&
+          m->surface.type == MACH_MSG_PORT_DESCRIPTOR && m->surface.disposition == MACH_MSG_TYPE_PORT_SEND);
+    IOSurfaceRef s = IOSurfaceLookupFromMachPort(m->surface.name);
+    uint32_t expectedID = m->identity;
+    mach_msg_destroy(&m->header);
+    mach_port_mod_refs(mach_task_self(), receiver, MACH_PORT_RIGHT_RECEIVE, -1);
+    CHECK(s && IOSurfaceGetID(s) == expectedID && IOSurfaceGetWidth(s) == 256 &&
+          IOSurfaceGetHeight(s) == 256 && IOSurfaceGetBytesPerRow(s) == 1024 &&
+          IOSurfaceGetBytesPerElement(s) == 4 && IOSurfaceGetAllocSize(s) >= 262144 &&
+          IOSurfaceGetPixelFormat(s) == (tiled ? 0u : 0x42475241u));
+    printf("Consumer pid=%d IOSurface=%u\n", getpid(), expectedID);
+    int status = verifyPixels(s, tiled);
+    CFRelease(s);
+    return status;
+}
+
+static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled, char *service) {
     MTLPixelFormat format = tiled ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
     id<MTLLibrary> lib = library(d, @"tri_render");
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -89,32 +148,44 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled)
     [cb waitUntilCompleted];
     if (!live) { CHECK(cb.status == MTLCommandBufferStatusError && cb.error); return 0; }
     CHECK(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
-    CHECK(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) && IOSurfaceGetBaseAddress(s) == pixels);
-    unsigned matches = 0, inside = 0;
-    for (int y = 0; y < 256; y++) for (int x = 0; x < 256; x++) {
-        int dx = 2*x + 1 - 128, dy = 319 - 2*y;
-        BOOL hit = dx > 0 && dy > 0 && dx + 2*dy < 256;
-        unsigned green = ((2*x + 1)*255 + 256) / 512;
-        uint32_t expected = hit ? 0xffff0080u | (green << 8) : 0xdeadbeef;
-        if (hit && tiled) {
-            green = ((2*x + 1)*1023 + 256) / 512;
-            expected = 0xe00003ffu | (green << 10);
-        }
-        uint32_t actual = pixels[tiled ? tileIndex(x,y) : 256*y+x];
-        if (actual != expected && matches == (unsigned)(256*y+x))
-            fprintf(stderr, "(%d,%d) %08x expected %08x\n", x,y,actual,expected);
-        matches += actual == expected;
-        inside += hit;
+    CHECK(IOSurfaceGetBaseAddress(s) == pixels);
+    if (!service) return verifyPixels(s, tiled);
+
+    mach_port_t remote = MACH_PORT_NULL;
+    for (unsigned i = 0; i < 100; ++i) {
+        if (!bootstrap_look_up(bootstrap_port, service, &remote)) break;
+        usleep(10000);
     }
-    CHECK(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
-    printf("Render %s IOSurface %u/65536 exact inside=%u\n", tiled ? "RGB10A2 Tile4" : "BGRA8", matches, inside);
-    CHECK(matches == 65536 && inside == 4096);
+    CHECK(MACH_PORT_VALID(remote));
+    SurfaceMessage msg = {0};
+    msg.header.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+    msg.header.msgh_remote_port = remote;
+    msg.header.msgh_id = 42;
+    msg.body.msgh_descriptor_count = 1;
+    msg.surface.type = MACH_MSG_PORT_DESCRIPTOR;
+    msg.surface.disposition = MACH_MSG_TYPE_COPY_SEND;
+    msg.surface.name = IOSurfaceCreateMachPort(s);
+    msg.identity = IOSurfaceGetID(s);
+    CHECK(MACH_PORT_VALID(msg.surface.name));
+    kern_return_t kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+        sizeof(msg), 0, MACH_PORT_NULL, 3000, MACH_PORT_NULL);
+    mach_port_deallocate(mach_task_self(), msg.surface.name);
+    mach_port_deallocate(mach_task_self(), remote);
+    CHECK(!kr);
+    printf("Producer pid=%d IOSurface=%u\n", getpid(), msg.identity);
     return 0;
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        CHECK(argc == 3 && (!strcmp(argv[2],"offline") || !strcmp(argv[2],"compute") || !strcmp(argv[2],"render") || !strcmp(argv[2],"tile4")));
+        if (argc == 4 && !strcmp(argv[1], "consume")) {
+            CHECK(!strcmp(argv[2],"render") || !strcmp(argv[2],"tile4"));
+            CHECK(!consume(argv[3], !strcmp(argv[2],"tile4")));
+            CHECK(audit_passed(audit_loaded_images()));
+            return 0;
+        }
+        char *service = argc == 4 ? argv[3] : NULL;
+        CHECK((argc == 3 || service) && (!strcmp(argv[2],"offline") || !strcmp(argv[2],"compute") || !strcmp(argv[2],"render") || !strcmp(argv[2],"tile4")));
         BOOL live = strcmp(argv[2],"offline") != 0;
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         CHECK([bundle load]);
@@ -137,8 +208,8 @@ int main(int argc, char **argv) {
         [unfinished waitUntilCompleted];
         CHECK(unfinished.status == MTLCommandBufferStatusError);
         if (!live || !strcmp(argv[2],"compute")) CHECK(!compute(d,q,live));
-        if (!live || !strcmp(argv[2],"render")) CHECK(!render(d,q,live,NO));
-        if (!live || !strcmp(argv[2],"tile4")) CHECK(!render(d,q,live,YES));
+        if (!live || !strcmp(argv[2],"render")) CHECK(!render(d,q,live,NO,service));
+        if (!live || !strcmp(argv[2],"tile4")) CHECK(!render(d,q,live,YES,service));
         CHECK(audit_passed(audit_loaded_images()));
     }
     puts("Metal object lifecycle passed");

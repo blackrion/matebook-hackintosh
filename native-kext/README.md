@@ -1,13 +1,51 @@
-# Stage 1.3e · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3f · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 53d4e2f）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 838ba40）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3f 联合验证
+
+默认输出在 `build/`。六个类的 `start` 均由
+[编译期开关](abi/25G342/Gate.hpp) 保护，默认值为 0。验证器检查默认二进制
+在返回 false 前不调用函数。开关为 1 的独立编译结果仅写入 `build/isolated/`。
+每种模式都检查 1930 槽、类大小、纯虚引用和 KDK 导出。两个目录均禁止安装。
+
+- [XeGraphics](XeGraphics/XeGraphics.cpp) 限定 PCI 8086:7D55，持有 BAR0、
+  Forcewake 和 GuC 启动状态。启动需要内核所有者先提供复位后的固定 GGTT、
+  ADS、WOPCM、70.53.0 CSS 和 CT 交换回调。缺少这些条件时隔离构建也拒绝启动。
+  5/6/8 使用 Family2 的工厂、生命周期及 externalMethod。共享客户端为 48 位
+  PPGTT 单独分配连续内存。仅开放 Device 0/1、Shared 0/1/7/8、Queue 0/1，
+  先检查参数个数、结构大小和异步端口，再由父类解析私有参数。
+- [XeFramebuffer](XeFramebuffer/XeFramebuffer.cpp) 配对 XeFBClientControl，
+  只描述内屏 10 bpc 模式。[事务](XeFramebuffer/core/Transaction.cpp) 由显示所有者
+  串行提交、通知生产完成并传入 VBlank。硬件帧号推进且 PLANE_SURFLIVE 命中后才
+  回调完成。超时恢复旧平面，失败帧不报成功。不能将 Tile4 当作线性 CPU aperture。
+- [主机集成](tests/lifecycle.cpp) 在 ASan/UBSan 下走合成 CSS、模拟 MMIO、
+  H2G 注册与使能、G2H MODE_DONE、5/6/8、共享内存、异步通知端口、提交、
+  外部 fence 退休与翻页。2880×1920×4 共 5400 个 PAT3 叶项，337 组 PS64 加
+  8 个普通尾页。PLANE_CTL 为 0x82101408，PLANE_SURF 为 0x02000000。
+  测试覆盖迟到、旧平面恢复、在途断连、过期 token 和停机释放 Forcewake。
+  G2H 确认上下文使能，命令完成由独立 fence 驱动，不虚构 GuC 退休消息。
+- [分段编码](XeMTLDriver/Segment.h) 依据 Family2 0x33a68、0x33b44、0x33b68
+  和 0x45b1a、0x45847。仅支持 24 字节头、单个 88 字节组、一个资源 ID 和
+  16 字节时间戳命令。资源列表与命令连续拼接、资源创建回包及其外层提交结构
+  只用于仿真。Shared 7 的 16 字节回包按 0x2cde2 和 0x2a23e 解码。
+- 真机模式额外启动独立 Producer 和 Consumer。每轮使用唯一 bootstrap 名称，
+  Mach 消息仅携带 IOSurface 发送权和 ID。Producer 用 bundle 的 Metal 绘制，
+  Consumer 不加载插件，核对 ID、格式、尺寸、行距后只读锁定，按线性或 Tile4
+  地址逐像素校验。BGRA8 和 RGB10A2 Tile4 均实测 65536/65536，三角形内 4096。
+  监测 stall、hang、missed_irq、dispatch_faults 的增量。桌面 vbl_miss 单独观察。
+
+**未签收的边界**。上述联合测试执行可移植核心与模拟 IOKit 调用。当前没有提供
+真实的启动资源所有者、CT 中断桥、Family2 资源到 PPGTT 的绑定和显示 IRQ 来源。
+内核对象、AGDC 私有属性、系统 DisplayPipe 事件和标准 Queue 的真实 GPU 提交
+仍未贯通。真机 Metal 继续使用已加载的 IntelXe 原型通道，不能据此判定新双 Kext 可部署。
 
 ## 1.3e 标准传输与硬件层
 
@@ -19,9 +57,9 @@ IOAccelerator 的 5、6、8，读 Device 0/1 各 64 字节，按 8、6、5 关�
 `XeIOAccelerator.exchange` 仅匹配 XeGraphics。每次交易独占连接，调用 Shared 0
 创建、Queue 1 提交、等待、关闭队列、Shared 1 释放，保留首个错误。25G342
 方法表只确定变长结构及标量数量。调用者提供资源请求、回包解析、命令结构和有界
-等待函数。等待超时后必须保留外部映射直至确认硬件停止。未接入私有结构编码器或
-Metal compute/render 转换。新 Kext 的 start 仍拒绝启动，完整交易只经
-[Mock](tests/ioaccel.c) 验证，覆盖 13 个错误注入点与畸形回包。
+等待函数。可选 XeChannel 请求 Shared 7，注册 Queue 0 异步通知，关闭队列后
+以 Shared 8 销毁共享内存。等待超时后必须保留外部映射直至确认硬件停止。
+[Mock](tests/ioaccel.c) 覆盖 15 个错误注入点及畸形回包。
 
 [硬件层](XeGraphics/hw/Hardware.cpp) 对 8086:7D55 映射非缓存 BAR0。
 Tahoe 将 IOPCIDevice 标为弃用，仅在内核适配函数签名局部处理该诊断。
@@ -48,10 +86,10 @@ CSS/WOPCM/DMA、翻页及异常恢复。未验证真实面板翻页、低功耗�
 ## 1.3d 真机门禁
 
 在仓库根目录先运行 `./hacktion counters`。确认本次开机已有的故障位后再显式开启真机模式。
-默认期望 dispatch_faults 为 0，本次 25G342 实测开机值已为 0x2，复现命令如下。
+默认期望 dispatch_faults 为 0，1.3f 本机 25G342 的既有值为 0x22，复现命令如下。
 
 ```sh
-XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x2 native-kext/scripts/verify_abi_and_build.sh
+XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x22 native-kext/scripts/verify_abi_and_build.sh
 ```
 
 [验证程序](tests/verify_metal_live.m) 用 NSBundle 加载插件，由主类
@@ -125,7 +163,7 @@ SHA-256 并打印。目标 PCI ID 为 7D55，渲染路径另核对 Mesa 平台 M
   [Linux Xe PAT 表](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/xe/xe_pat.c)
   和本仓 7D55 页表编码，未直接核对 BSpec 45101 原文。未分配硬件页或刷新 TLB。
 - [UserClient](XeGraphics/core/Clients.cpp) 按[实证同步表](../docs/native-bringup/stage1-desktop-air-and-ioaccel.md)
-  路由。三个 0x850 槽对已知请求返回 NotReady，未知请求返回 Unsupported。
+  路由。默认构建的三个 0x850 槽对开放请求返回 NotReady，其他请求返回 Unsupported。
   主机 Session 使用归一化参数模拟 5 → 6 → 8，最多 32 个资源和 8 个在途命令。
   逻辑删除阻止新提交，在途引用保留至 FIFO fence 完成。关闭取消未完成命令并清空资源。
   未推定私有请求结构、异步消息和 trap 的 ABI。
@@ -175,10 +213,9 @@ Family2 的 newUserClient（0x3deae）在 0x3e154 取相对跳转表 0x3e6bc。
 | 6 | 0x3e357 | 0x3e35d | 0xa10 | 0x2482a | XeAccelSharedUserClient |
 | 8 | 0x3e2fe | 0x3e304 | 0xae0 | 0x2497a | XeAccelCommandQueue |
 
-队列另有 7 个本地实现无法导入。按 Family2 的 0x4785a、0x47868、0x47876
-分别读取 RAX、RAX、EAX 的行为，离线桩返回空任务和零 PID。0x47882 的复位通知
-无操作，0x47888 的 shouldHardwareCommandNooped 离线返回 true，0x47890 的
-canSubmitCommandBuffer 返回 false，0x47898 的暂停桩不睡眠。禁止进入提交循环。
+队列另有 7 个本地实现无法导入。隔离构建按 Family2 的 0x4785a、
+0x47868、0x47876 读取任务、GPU 任务和 PID，验证器核对三条读取指令。
+默认构建拒绝提交。隔离构建要求服务仍活动且两种任务均存在。
 
 ## 20 个目标槽
 
@@ -194,8 +231,8 @@ canSubmitCommandBuffer 返回 false，0x47898 的暂停桩不睡眠。禁止进�
 | 0x888 | 0x247e2 | newEventMachine() | IGAccelEventMachine 元类 alloc | 空 |
 | 0x998 | 0x28a1e | createUserGPUTask() | RAX 取已有任务或尾调 IGAccelTask::withOptions | 空 |
 | 0x9b0 | 0x233bc | populateAccelConfig(IOAccelConfig*) | 写配置，Family2 0x3ace4 不消费返回值 | 无操作 |
-| 0x9c0 | 0x24678 | configureDevice(IOPCIDevice*) | 0x24699 setne AL，Family2 0x3aa2e testb | false |
-| 0x9c8 | 0x246d8 | teardownDevice(IOPCIDevice*) | 直接返回，无结果写入 | 无操作 |
+| 0x9c0 | 0x24678 | configureDevice(IOPCIDevice*) | 0x24699 setne AL，Family2 0x3aa2e testb | 核对 CT 交换与使能确认 |
+| 0x9c8 | 0x246d8 | teardownDevice(IOPCIDevice*) | 直接返回，无结果写入 | 停机、释放 BAR0 |
 | 0x9d0 | 0x28a14 | createKernelGPUTask() | 尾调 IGAccelTask::withOptions，Family2 0x3bd33 存 RAX | 空 |
 | 0xa00 | 0x247fa | newDisplayMachine() | IGAccelDisplayMachine 元类 alloc | 空 |
 | 0xa20 | 0x2485a | newGLContext() | IGAccelGLContext 元类 alloc | 空 |
@@ -212,7 +249,7 @@ canSubmitCommandBuffer 返回 false，0x47898 的暂停桩不睡眠。禁止进�
 **证据边界**。这些非模板成员的修饰名不含返回类型。反汇编能确认寄存器宽度、
 对象分配路径、错误码和调用方使用方式，无法唯一确定原始 typedef、整数符号性、
 指针静态类型或仅返回零的方法原型。代码中的 void * 等只表达本地 x86_64 桩的
-返回约定。没有用推断的私有类声明调用系统方法。精确源码返回类型仍待带类型信息的证据。
+返回约定。父类调用限于可核对的 SDK 覆盖签名。精确源码返回类型仍待带类型信息的证据。
 
 ## 产物门禁
 
@@ -220,10 +257,10 @@ canSubmitCommandBuffer 返回 false，0x47898 的暂停桩不睡眠。禁止进�
 以 KDK 重定位补齐继承项。禁止直接链接 clang 中间结果。最终对六个类逐项检查
 元类 alloc 槽、分配字节数、父构造调用、实例表全部 1930 槽与尾零。两个
 MH_KEXT_BUNDLE 都必须没有 pure virtual 引用。nm -ju 逐项对照 kernel、
-IOGraphicsFamily、IOAcceleratorFamily2、AppleGraphicsDeviceControl 的 nm -gjU。XeGraphics 另校验 IOPCIFamily 2.9 导出。
+IOGraphicsFamily、IOAcceleratorFamily2、AppleGraphicsDeviceControl 的 nm -gjU。双 Kext 另校验 IOPCIFamily 2.9 导出。
 
 只匹配 8086:7D55。XeGraphics 声明 MetalPluginName 为 XeMTLDriver，未发布 GVA。
-六个 start 均拒绝启动，newUserClient 清空输出并返回不支持。未提供模块启动流程。
+默认构建拒绝启动。未提供模块启动流程。
 离线未执行内核对象构造、启动集合链接、KPI 策略验证、硬件访问或显示测试。
 
 ## Metal 离线验证

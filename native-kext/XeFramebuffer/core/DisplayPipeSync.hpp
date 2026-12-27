@@ -13,7 +13,8 @@ public:
     };
     bool arm(uint64_t fence, uint64_t guardNs);
     bool signal(uint64_t fence, uint64_t ns);
-    uint64_t vblank(uint64_t sequence, uint64_t ns);
+    uint64_t vblank(uint64_t sequence, uint64_t ns, bool hardwareReady = true);
+    void cancel() { target = readyAt = 0; }
     const Stats &stats() const { return counters; }
 private:
     Stats counters{};

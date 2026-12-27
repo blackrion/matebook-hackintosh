@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 #ifdef KERNEL
-class IOPCIDevice;
+class IOService;
 class IOMemoryMap;
 #endif
 
@@ -24,7 +24,8 @@ public:
     Bar0(const Bar0 &) = delete;
     Bar0 &operator=(const Bar0 &) = delete;
     ~Bar0();
-    bool attach(IOPCIDevice *, XeMMIO &);
+    void detach();
+    bool attach(IOService *, XeMMIO &);
 };
 #endif
 

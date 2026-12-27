@@ -8,6 +8,9 @@ kern_return_t xeTransaction(const XeIO *io, io_service_t service, XeIdentity *id
     if (!io || !io->open || !io->call || !io->close || !service || !id ||
         (p && (!p->create || !p->createSize || !p->reply || !p->capacity ||
                !p->decode || !p->wait || !p->timeoutMS))) return kIOReturnBadArgument;
+    XeChannel *channel = p ? p->channel : NULL;
+    if (channel && (!io->notify || !MACH_PORT_VALID(channel->wake))) return kIOReturnBadArgument;
+    if (channel) channel->memory = (XeShmem){0};
     *id = (XeIdentity){0};
     const unsigned types[] = {5, 6, 8};
     io_connect_t ports[3] = {0};
@@ -27,6 +30,18 @@ kern_return_t xeTransaction(const XeIO *io, io_service_t service, XeIdentity *id
                       i ? id->name : id->config, &len);
         if (!kr && len != sizeof(id->config)) kr = kIOReturnBadArgument;
         if (!kr) ++id->queried;
+    }
+    if (!kr && channel) {
+        uint64_t page = 4096;
+        size_t size = sizeof(XeShmem);
+        XeShmem mem = {0};
+        kr = io->call(ports[1], 7, &page, 1, NULL, 0, NULL, NULL, &mem, &size);
+        if (!kr && (size != sizeof(mem) || !mem.address || mem.bytes < page || !mem.id))
+            kr = kIOReturnBadArgument;
+        if (!kr) {
+            channel->memory = mem;
+            kr = io->notify(ports[2], 0, channel->wake, &channel->reference, 1, NULL, 0, NULL, NULL);
+        }
     }
     if (!kr && p) {
         size_t len = p->capacity, bytes = 0;
@@ -48,6 +63,12 @@ kern_return_t xeTransaction(const XeIO *io, io_service_t service, XeIdentity *id
             kern_return_t err = io->call(port, 1, &scalar, 1, NULL, 0, NULL, NULL, NULL, NULL);
             if (!kr) kr = err;
         }
+        if (i == 1 && channel && channel->memory.id) {
+            uint64_t scalar = channel->memory.id;
+            kern_return_t err = io->call(port, 8, &scalar, 1, NULL, 0, NULL, NULL, NULL, NULL);
+            channel->memory = (XeShmem){0};
+            if (!kr) kr = err;
+        }
         kern_return_t err = io->close(port);
         if (!kr) kr = err;
     }
@@ -55,7 +76,7 @@ kern_return_t xeTransaction(const XeIO *io, io_service_t service, XeIdentity *id
 }
 
 static kern_return_t run(XeIdentity *id, const XePacket *p) {
-    static const XeIO io = {IOServiceOpen, IOConnectCallMethod, IOServiceClose};
+    static const XeIO io = {IOServiceOpen, IOConnectCallMethod, IOServiceClose, IOConnectCallAsyncScalarMethod};
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
         IOServiceMatching(p ? "XeGraphics" : "IOAccelerator"));
     if (!service) return kIOReturnNotFound;
@@ -69,4 +90,15 @@ kern_return_t xeHandshake(XeIdentity *id) { return run(id, NULL); }
 kern_return_t xeExchange(const XePacket *p) {
     XeIdentity id;
     return p ? run(&id, p) : kIOReturnBadArgument;
+}
+
+_Static_assert(offsetof(XeSegmentResourceList, used) == 0x18 + 0x56, "group count");
+_Static_assert(offsetof(XeSegment, command) == 0x70 && sizeof(XeSegment) == 128, "segment");
+kern_return_t xeEncodeSegment(uint32_t handle, XeSegment *segment) {
+    if (!handle || !segment) return kIOReturnBadArgument;
+    *segment = (XeSegment){
+        .list = {.resources=1, .groups=1, .used=1, .ids={handle}},
+        .command = {.opcode=2, .bytes=sizeof(XeKernelCommand)}
+    };
+    return KERN_SUCCESS;
 }

@@ -115,3 +115,34 @@ void Session::close() {
     phase = 0;
 }
 }
+
+bool xe::implemented(unsigned type, unsigned selector) {
+    switch (route(type, selector)) {
+        case Method::Config: case Method::Name:
+        case Method::NewResource: case Method::DeleteResource:
+        case Method::CreateShmem: case Method::DestroyShmem:
+        case Method::Notify: case Method::Submit: return true;
+        default: return false;
+    }
+}
+
+// KDK 25G342: Device 6fbb0, Shared 77cb0/780a0, Queue 7c770.
+// Keep device-specific variable-length contents in their owning adapter.
+bool xe::accepts(Method method, unsigned scalars, unsigned input, unsigned output, bool async) {
+    if (async != (method == Method::Notify)) return false;
+    switch (method) {
+        case Method::Config: case Method::Name:
+            return !scalars && !input && output == 64;
+        case Method::NewResource:
+            return !scalars && input && output;
+        case Method::DeleteResource: case Method::DestroyShmem:
+            return scalars == 1 && !input && !output;
+        case Method::CreateShmem:
+            return scalars == 1 && !input && output == 16;
+        case Method::Notify:
+            return !scalars && !input && !output;
+        case Method::Submit:
+            return !scalars && input && !output;
+        default: return false;
+    }
+}

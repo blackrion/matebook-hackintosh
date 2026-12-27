@@ -102,7 +102,7 @@ static void session() {
     assert(!s.complete(1) && !s.open(5) && !s.externalMethod(5, 0, 0, out));
 }
 static void panel() {
-    Panel p;
+    PanelMode p;
     assert(p.valid() && p.frameNs == 8333346 && p.pitch == 11520);
     p.hz = 60;
     assert(!p.valid());
@@ -113,25 +113,25 @@ static void panel() {
     p = {}; p.rgb10a2 = false;
     assert(!p.valid());
     p = {}; ++p.pitch;
-    assert(!DisplayPipe().enqueue(p, 1, 1));
+    assert(!DisplayPipe().enqueueFlip(p, 1, 1));
 }
 static void flips() {
     DisplayPipe d;
-    for (unsigned i = 1; i <= 4; ++i) assert(d.enqueue({}, i, i));
-    assert(!d.enqueue({}, 5, 5) && d.pending() == 4);
+    for (unsigned i = 1; i <= 4; ++i) assert(d.enqueueFlip({}, i, i));
+    assert(!d.enqueueFlip({}, 5, 5) && d.pending() == 4);
     assert(d.produced(1) && !d.produced(1) && d.vblank(1) == 1);
-    assert(!d.enqueue({}, 5, 4) && d.enqueue({}, 5, 5));
+    assert(!d.enqueueFlip({}, 5, 4) && d.enqueueFlip({}, 5, 5));
     for (unsigned i = 2; i <= 5; ++i) assert(d.produced(i) && d.vblank(i) == i);
     assert(!d.pending() && !d.vbl_miss() && !d.late_prod());
 }
 static void lateProducer() {
     DisplayPipe d;
-    assert(d.enqueue({}, 1, 10) && d.enqueue({}, 2, 11) && d.produced(2));
+    assert(d.enqueueFlip({}, 1, 10) && d.enqueueFlip({}, 2, 11) && d.produced(2));
     assert(!d.vblank(9) && !d.vblank(10) && !d.vblank(10));
     assert(d.late_prod() == 1 && d.vbl_miss() == 1 && d.pending() == 2);
     assert(d.produced(1) && d.vblank(11) == 1 && d.vblank(12) == 2);
     assert(d.vbl_miss() == 2 && d.late_prod() == 1);
-    assert(!d.enqueue({}, 3, 12) && d.enqueue({}, 3, 13) && d.produced(3));
+    assert(!d.enqueueFlip({}, 3, 12) && d.enqueueFlip({}, 3, 13) && d.produced(3));
     assert(d.vblank(15) == 3 && d.vbl_miss() == 3 && d.late_prod() == 1);
 }
 int main() {

@@ -59,7 +59,7 @@ static void context() {
 
 static void display() {
     DisplayPipeSync p;
-    constexpr auto f = Panel::frameNs;
+    constexpr auto f = PanelMode::frameNs;
     assert(!p.arm(1, 100) && !p.vblank(1, f));
     assert(!p.arm(1, f) && p.arm(2, 100) && !p.arm(3, 100));
     assert(p.signal(1, f + 1) && !p.signal(1, f + 2));

@@ -24,6 +24,16 @@ static kern_return_t method(mach_port_t port, uint32_t sel, const uint64_t *in, 
                             const void *data, size_t len, uint64_t *out, uint32_t *count,
                             void *reply, size_t *bytes) {
     assert(!out && !count);
+    if (port == 6 && sel == 7) {
+        assert(n == 1 && *in == 4096 && *bytes == sizeof(XeShmem));
+        *(XeShmem *)reply = (XeShmem){0x1000,4096,123};
+        if (malformed == 5) --*bytes;
+        return step('M');
+    }
+    if (port == 6 && sel == 8) {
+        assert(n == 1 && *in == 123);
+        return step('X');
+    }
     if (port == 6 && sel == 1) {
         assert(in && *in == 42 && n == 1 && !data && !len && !reply && !bytes);
         ++deleted;
@@ -56,10 +66,16 @@ static kern_return_t waitDone(void *ctx, io_connect_t port, uint32_t ms) {
     assert(!ctx && port == 8 && ms == 50);
     return step('W');
 }
+static kern_return_t notify(mach_port_t port, uint32_t sel, mach_port_t wake, uint64_t *ref,
+                             uint32_t refs, const uint64_t *in, uint32_t n, uint64_t *out, uint32_t *count) {
+    assert(port == 8 && !sel && wake == 31 && refs == 1 && *ref == 9 && !in && !n && !out && !count);
+    return step('T');
+}
+
 int main(void) {
-    XeIO io = {openPort, method, closePort};
+    XeIO io = {openPort, method, closePort, NULL};
     XeIdentity id;
-    XePacket p = {&input,4,&output,4,NULL,decode,waitDone,50};
+    XePacket p = {&input,4,&output,4,NULL,decode,waitDone,50,NULL};
     const char *order = "568CNAPSWqDsd";
     for (fail = 0; fail <= strlen(order); ++fail) {
         calls = closed = deleted = 0;
@@ -80,7 +96,21 @@ int main(void) {
     calls = malformed = 0;
     memset(trace, 0, sizeof(trace));
     assert(!xeTransaction(&io,99,&id,NULL) && !strcmp(trace,"568CNqsd"));
+    XeChannel channel = {.wake=31, .reference=9};
+    p.channel = &channel;
+    io.notify = notify;
+    for (fail = 6; fail <= 7; ++fail) {
+        calls = closed = 0;
+        memset(trace, 0, sizeof(trace));
+        assert(xeTransaction(&io,99,&id,&p) == kIOReturnTimeout);
+        assert(!strcmp(trace, fail == 6 ? "568CNMqsd" : "568CNMTqXsd"));
+        assert(!channel.memory.address && closed == 3);
+    }
+    calls = closed = fail = 0;
+    malformed = 5;
+    assert(xeTransaction(&io,99,&id,&p) == kIOReturnBadArgument && closed == 3);
+    assert(!channel.memory.id);
     p.timeoutMS = 0;
     assert(xeTransaction(&io,99,&id,&p) == kIOReturnBadArgument);
-    puts("IOAccel: handshake, submit, 13 failure sites, malformed replies and timeout cleanup passed");
+    puts("IOAccel: handshake, submit, 15 failure sites, malformed replies and timeout cleanup passed");
 }

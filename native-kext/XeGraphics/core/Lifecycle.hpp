@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "Clients.hpp"
+#include "PPGTT.hpp"
+#include "GuCTransport.hpp"
+#include "../hw/Hardware.hpp"
+
+namespace xe {
+// Serialized by the caller. GGTT addresses must already be pinned by the
+// device owner, with WOPCM/ADS and reset complete. No user-supplied PAs.
+struct Boot {
+    const uint8_t *css;
+    uint32_t bytes, firmwareGGTT, lrcGGTT;
+};
+class Graphics {
+    XeMMIO io;
+    Forcewake wake;
+    bool awake = false;
+    uint64_t nextToken = 1;
+    friend class AddressSpace;
+public:
+    GuCTransport guc;
+    explicit Graphics(XeMMIO m) : io(m), wake(m) {}
+    bool start(const Boot &);
+    bool stop();
+    bool ready() const { return awake && guc.state() == GuCTransport::ready; }
+};
+
+// One shared owner, one registered context, one pending buffer.
+// Physical backing and completion events belong to the device adapter.
+class AddressSpace {
+    PPGTT pt;
+    Session session;
+    uint64_t va = 0, handle = 0, pending = 0, token = 0;
+    uint32_t size = 0;
+    bool notification = false, shmem = false;
+    bool unbind();
+public:
+    explicit AddressSpace(uint64_t root) : pt(root) {}
+    bool open(unsigned type) { return pt.tables() && session.open(type); }
+    bool bind(uint64_t address, uint64_t backing, uint32_t bytes, uint32_t &id);
+    bool remove(uint32_t id);
+    bool createShmem(uint32_t bytes);
+    bool notify();
+    bool destroyShmem();
+    bool submit(Graphics &, const void *, unsigned, uint64_t deadline);
+    bool complete(Graphics &, uint64_t fence);
+    bool close(Graphics &);
+    unsigned tables() const { return pt.tables(); }
+    uint64_t entry(uint64_t address) const { return pt.entry(address); }
+};
+}

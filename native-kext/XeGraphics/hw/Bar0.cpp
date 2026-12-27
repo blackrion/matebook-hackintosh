@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MIT
+#include "Hardware.hpp"
+#ifdef KERNEL
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOLib.h>
+#endif
+
+namespace xe {
+#ifdef KERNEL
+// IntelXe.cpp: map BAR0 uncached. Borrowed callbacks expire with Bar0.
+Bar0::~Bar0() { detach(); }
+void Bar0::detach() { if (map) map->release(); map = nullptr; }
+// Tahoe marks the PCI provider deprecated. A kernel IOKit driver cannot use PCIDriverKit.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+bool Bar0::attach(IOService *provider, XeMMIO &io) {
+    auto pci = OSDynamicCast(IOPCIDevice, provider);
+#pragma clang diagnostic pop
+    if (!pci || map || pci->configRead32(kIOPCIConfigVendorID) != 0x7d558086) return false;
+    map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    if (!map || !map->getVirtualAddress() || map->getLength() < 0x390000) { detach(); return false; }
+    io = {reinterpret_cast<void *>(map->getVirtualAddress()),
+          [](void *p, uint32_t r) -> uint32_t {
+              if ((r & 3) || r >= 0x390000) return ~0u;
+              return static_cast<volatile uint32_t *>(p)[r/4];
+          },
+          [](void *p, uint32_t r, uint32_t v) {
+              if (!(r & 3) && r < 0x390000) static_cast<volatile uint32_t *>(p)[r/4] = v;
+          }, [](unsigned us) { IODelay(us); }};
+    return true;
+}
+#endif
+
+}

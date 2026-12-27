@@ -12,6 +12,8 @@ enum class Method {
     BufferBlit, Preferences, Notify, Submit, Priority, QoS, QueueInfo
 };
 Method route(unsigned type, unsigned selector);
+bool implemented(unsigned type, unsigned selector);
+bool accepts(Method, unsigned scalars, unsigned input, unsigned output, bool async);
 
 // One serialized owner per process. Monotonic handles never alias recycled slots.
 class XeAccelSharedUserClient {
@@ -51,6 +53,7 @@ public:
     Session() = default;
     Session(const Session &) = delete;
     bool open(unsigned type);
+    bool isOpen(unsigned type) const { return !closed && phase >= type; }
     bool externalMethod(unsigned type, unsigned selector, uint64_t input, uint64_t &output);
     bool complete(uint64_t fence) { return queue.complete(fence); }
     void close();

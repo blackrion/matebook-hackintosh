@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 namespace xe {
-struct Panel {
+struct PanelMode {
     // EDO142, startup-timing on FLMH-XX-PCB. Keep the measured clock,
     // including the small difference from the nominal 120 Hz.
     static constexpr unsigned width = 2880, hSyncStart = 3036, hSyncEnd = 3068, hTotal = 3250;
@@ -24,7 +24,7 @@ class DisplayPipe {
     uint64_t lastVbl = 0, lastID = 0, lastTarget = 0;
     uint64_t misses = 0, late = 0;
 public:
-    bool enqueue(const Panel &, uint64_t id, uint64_t target);
+    bool enqueueFlip(const PanelMode &, uint64_t id, uint64_t target);
     bool produced(uint64_t id);
     uint64_t vblank(uint64_t sequence);
     uint64_t vbl_miss() const { return misses; }

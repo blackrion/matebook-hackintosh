@@ -43,11 +43,22 @@ class Image:
             if "UNSIGND" in line and line.split()[-1].startswith("_"):
                 self.external[int(line.split()[0], 16)] = line.split()[-1]
         self.asm = run("otool", "-tvV", path)
+        # otool -V sometimes symbolizes a size immediate that happens to
+        # equal a local function address. Decode the actual movl operand.
+        self.asm = re.sub(r"(?m)^([0-9a-f]+)\s+movl\s+\$__[^,]+, %(ecx|edi)[^\n]*",
+                          self.immediate, self.asm)
         # All inspected kext bundles have identity-mapped __DATA.
         data = run("otool", "-l", path).split("segname __DATA\n", 1)[1]
         vm = int(re.search(r"vmaddr (\S+)", data)[1], 0)
         off = int(re.search(r"fileoff (\d+)", data)[1])
         require(vm == off, path)
+
+    def immediate(self, m):
+        addr = int(m[1], 16)
+        if self.data[addr] != {"ecx": 0xb9, "edi": 0xbf}[m[2]]:
+            return m[0]
+        value, = struct.unpack_from("<I", self.data, addr + 1)
+        return f"{m[1]} movl ${value:#x}, %{m[2]}"
 
     def pointer(self, addr):
         if addr in self.external:
@@ -114,7 +125,7 @@ def main():
     require(run("plutil", "-extract", "ProductBuildVersion", "raw",
                 kdk / "System/Library/CoreServices/SystemVersion.plist").strip() == "25G342", kdk)
     ext = kdk / "System/Library/Extensions"
-    build = Path("build")
+    build = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("build")
     gfx = build / "IOGraphicsFamily.x86_64"
     run("lipo", ext / "IOGraphicsFamily.kext/IOGraphicsFamily", "-thin", "x86_64", "-output", gfx)
 
@@ -146,6 +157,10 @@ def main():
     family.expect("IOAccelDisplayPipe", 0x988, "22framebuffer_terminatedEv")
     for base in ("IOAccelDevice2", "IOAccelSharedUserClient2", "IOAccelCommandQueue"):
         family.expect(base, 0x850, "14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv")
+    for site, code in [(0x4785e, "48 8b 87 70 05 00 00"), (0x4786c, "48 8b 87 b0 05 00 00"),
+                       (0x4787a, "8b 87 78 05 00 00"), (0x33aae, "49 6b ce 58"),
+                       (0x45b50, "45 8b 4a 04"), (0x45847, "49 83 ff 07")]:
+        require(family.data.startswith(bytes.fromhex(code), site), f"Family2 operand {site:#x}")
     pure = {o for o in range(0, 0xaf8, 8) if family.slot(acc, o) == "___cxa_pure_virtual"}
     require(pure == set(ACCEL) - {0x860, 0x868, 0xa10, 0xa18, 0xae0}, "17 pure accelerator slots")
     for offset, site in [(0x860, 0x434aa), (0x868, 0x434b6)]:
@@ -173,10 +188,11 @@ def main():
                 f"newUserClient type {kind} -> {slot:#x}")
     # Device/Shared legacy methods and Shared/Queue dispatch descriptors.
     for base, expected in ((0x6fbb0, (2, 0, 64)), (0x6fbe0, (2, 0, 64)),
-                           (0x77cb0, (3, 0xffffffff, 0xffffffff)), (0x77ce0, (0, 1, 0))):
+                           (0x77cb0, (3, 0xffffffff, 0xffffffff)), (0x77ce0, (0, 1, 0)),
+                           (0x77e00, (2, 1, 16)), (0x77e30, (0, 1, 0))):
         require(struct.unpack_from("<QQQ", family.data, base + 24) == expected, hex(base))
     for base, expected in ((0x780a0, (0, 0xffffffff, 0, 0xffffffff)),
-                           (0x7c788, (0, 0xffffffff, 0, 0))):
+                           (0x7c770, (0, 0, 0, 0)), (0x7c788, (0, 0xffffffff, 0, 0))):
         require(struct.unpack_from("<IIII", family.data, base + 8) == expected, hex(base))
     allowed = set()
     for path in [kdk / "System/Library/Kernels/kernel", gfx, family.path, control.path]:
@@ -186,15 +202,16 @@ def main():
         "XeFBClientControl": adapters(fb, "IntelFBClientControl", "XeFBClientControl", CONTROL),
         "XeAccelCommandQueue": adapters(family, "IOAccelCommandQueue", "XeAccelCommandQueue", QUEUE),
     }
+    verified = 0
     for name, tables in {
         "XeGraphics": [
-            (family, acc, "XeGraphics", 0xaf8, 0xdd8),
+            (family, acc, "XeGraphics", 0xaf8, 0xe08),
             (family, "IOAccelDevice2", "XeAccelDevice", 0x9b0, 0x188),
-            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x168),
+            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x178),
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x110),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x1d0)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x1f8)],
     }.items():
         asm = (build / (name + ".s")).read_text()
         for source, parent, child, length, _ in tables:
@@ -217,19 +234,20 @@ def main():
         (bundle / "Info.plist").write_bytes(info)
         objects = [build / src.with_suffix(".o").name for folder in ("core", "hw")
                    for src in sorted((Path(name) / folder).glob("*.cpp"))]
+        if name == "XeFramebuffer":
+            objects.append(build / "Bar0.o")
         run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, *objects, "-o", binary)
-        cores = (("PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport", "Bar0", "Forcewake") if name == "XeGraphics"
-                 else ("DisplayPipe", "DisplayPipeSync", "Panel"))
+        cores = (("Graphics", "AddressSpace", "PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport", "Bar0", "Forcewake") if name == "XeGraphics"
+                 else ("Transaction", "DisplayPipe", "DisplayPipeSync", "Panel"))
         defined = run("nm", "-gjU", binary)
         for core in cores:
             require("__ZN2xe" + tag(core) in defined, name + " missing " + core)
         result = Image(binary)
         undefined = set(run("nm", "-ju", binary).split())
         providers = allowed.copy()
-        if name == "XeGraphics":
-            require(plistlib.loads(info)["OSBundleLibraries"]["com.apple.iokit.IOPCIFamily"] == "2.9",
-                    "PCI provider dependency")
-            providers.update(exports(ext / "IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"))
+        require(plistlib.loads(info)["OSBundleLibraries"]["com.apple.iokit.IOPCIFamily"] == "2.9",
+                "PCI provider dependency")
+        providers.update(exports(ext / "IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"))
         require(undefined and not undefined - providers, sorted(undefined - providers))
         print(f"{name}: {len(undefined)} imports resolved")
         require(struct.unpack_from("<I", result.data, 12)[0] == 0xb, "MH_KEXT_BUNDLE")
@@ -238,6 +256,10 @@ def main():
         for image, base, cls, extent, size in tables:
             result.check(cls, base, size)
             result.expect(cls, 0x5c0, "5startEP9IOService")
+            start = result.asm.split(f"__ZN{tag(cls)}5startEP9IOService:", 1)[1].split("retq", 1)[0]
+            if build == Path("build"):
+                require("xorl\t%eax, %eax" in start and "callq" not in start and "jmp" not in start,
+                        cls + " default start guard")
             result.expect(cls, 0x5c8, "4stopEP9IOService")
             alloc = f"__ZNK{tag(cls)}9MetaClass5allocEv"
             require(result.pointer(result.symbols[f"__ZTVN{tag(cls)}9MetaClassE"] + 16 + 0x88) == alloc
@@ -277,7 +299,10 @@ def main():
                     require(actual == image.slot(base, offset),
                             f"{cls}+{offset:#x}: {actual}")
                 require((actual == "0") == (offset == extent - 8), f"{cls} terminator")
+            verified += extent // 8 - 1
             print(f"{cls}: {extent // 8 - 1} slots and terminator verified")
+    require(verified == 1930, "combined slot count")
+    print(f"{build}: {verified}/1930 slots verified")
 
 
 if __name__ == "__main__":

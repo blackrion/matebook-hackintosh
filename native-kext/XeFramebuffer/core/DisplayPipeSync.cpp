@@ -3,7 +3,7 @@
 
 namespace xe {
 bool DisplayPipeSync::arm(uint64_t fence, uint64_t guardNs) {
-    if (!seq || target || !fence || fence <= lastTarget || guardNs >= Panel::frameNs) return false;
+    if (!seq || target || !fence || fence <= lastTarget || guardNs >= PanelMode::frameNs) return false;
     lastTarget = target = fence;
     // Already signaled when armed. Use the latest observed signal conservatively.
     if (watermark >= fence) readyAt = signaledAt;
@@ -20,24 +20,24 @@ bool DisplayPipeSync::signal(uint64_t fence, uint64_t ns) {
     return true;
 }
 
-uint64_t DisplayPipeSync::vblank(uint64_t sequence, uint64_t ns) {
+uint64_t DisplayPipeSync::vblank(uint64_t sequence, uint64_t ns, bool hardwareReady) {
     if (sequence <= seq || ns <= stamp || ns < signaledAt) return 0;
     uint64_t gap = sequence - seq;
     if (seq) {
-        if (gap > INT64_MAX / Panel::frameNs || ns - stamp > INT64_MAX) return 0;
-        counters.phaseErrorNs = int64_t(ns - stamp) - int64_t(gap * Panel::frameNs);
+        if (gap > INT64_MAX / PanelMode::frameNs || ns - stamp > INT64_MAX) return 0;
+        counters.phaseErrorNs = int64_t(ns - stamp) - int64_t(gap * PanelMode::frameNs);
         counters.skipped += gap - 1;
     }
     seq = sequence;
     stamp = ns;
     if (!target) return 0;
     bool ready = readyAt && ns - readyAt >= guard;
-    if (!missed && (gap > 1 || !ready)) {
+    if (!missed && (gap > 1 || !ready || !hardwareReady)) {
         missed = true;
         ++counters.missed;
         if (!ready) ++counters.lateFence;
     }
-    if (!ready) return 0;
+    if (!ready || !hardwareReady) return 0;
     ++counters.latched;
     uint64_t id = target;
     target = readyAt = 0;
