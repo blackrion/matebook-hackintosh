@@ -14,7 +14,9 @@ bundle=FLMHTouchpad.kext
 bin=$bundle/Contents/MacOS/FLMHTouchpad
 {
     echo 'OFFLINE ONLY | 25G342 x86_64 | FLMH_INPUT_ALLOW_START=1'
-    echo 'No hardware acceptance. FLMHLpss::start disabled. No live MT2 transport.'
+    echo 'Stage 4d | PCI owner enabled in isolated copy. Default START=0 refuses start.
+    INTC1083 GPI0 resource 0 / group 2 bit 9 / Level ActiveLow. PADBAR and ownership need live review.
+    HID ID 4 only. MT2 parser is host-only. No hardware acceptance. DO NOT INSTALL.'
     scripts/verify_input.sh
     if cmp -s "build/start-0/$bin" "build/start-1/$bin"; then
         echo 'START binaries unexpectedly identical'
@@ -26,7 +28,7 @@ bin=$bundle/Contents/MacOS/FLMHTouchpad
     plutil -lint "$stage/$bundle/Contents/Info.plist"
     codesign --force --sign - --timestamp=none "$stage/$bundle"
     codesign -v --strict --verbose=2 "$stage/$bundle"
-    python3 -B abi/25G342/verify.py "$K" "$stage/$bin"
+    python3 -B abi/25G342/verify.py "$K" "$stage/$bin" 1
     echo 'PASS signed START=1 copy | ad hoc | SHA256SUMS covers bundle and REVIEW.txt'
 } >"$stage/REVIEW.txt" 2>&1
 trap - ERR

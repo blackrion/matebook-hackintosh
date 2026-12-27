@@ -45,12 +45,20 @@ def table(path, name):
     return slots[:-1]
 
 
-root, binary = map(Path, sys.argv[1:])
+root, binary = map(Path, sys.argv[1:3])
+start = int(sys.argv[3])
+require(start in (0, 1), 'invalid start gate')
 ext = root / 'Extensions'
 providers = {'kernel': root / 'Kernels/kernel'}
 providers['IOHIDFamily'] = ext / 'IOHIDFamily.kext/Contents/MacOS/IOHIDFamily'
+providers['IOPCIFamily'] = ext / 'IOPCIFamily.kext/Contents/MacOS/IOPCIFamily'
 undefined = set(run('nm', '-ju', binary).split())
 require(undefined and 'cxa_pure_virtual' not in run('nm', binary), 'empty imports or pure virtual')
+owner = {'__ZN11IOPCIDevice9metaClassE', '__ZN10IOWorkLoop8workLoopEv',
+         '__ZN18IOTimerEventSource16timerEventSourceEP8OSObjectPFvS1_PS_E',
+         '__ZN22IOInterruptEventSource20interruptEventSourceEP8OSObjectPFvS1_PS_iEP9IOServicei'}
+require((undefined & owner) == (owner if start else set()), 'wrong START owner imports')
+print(f'START={start} PCI/workloop/IRQ/timer import gate checked')
 missing = undefined.copy()
 for name, path in providers.items():
     provided = exports(path)
@@ -63,9 +71,10 @@ print(f'MH_KEXT_BUNDLE {len(undefined)}/{len(undefined)} resolved, pure virtual=
 # Mach-Os list their kernel-facing symbols as undefined, not as definitions.
 info = plistlib.loads((binary.parent.parent / 'Info.plist').read_bytes())
 libraries = {}
-allowed = exports(providers['IOHIDFamily'])
-for name in ('IOHIDFamily', 'BSDKernel', 'IOKit', 'Libkern', 'Mach'):
-    if name == 'IOHIDFamily':
+allowed = set()
+for name in ('IOHIDFamily', 'IOPCIFamily', 'BSDKernel', 'IOKit', 'Libkern', 'Mach'):
+    if name in providers:
+        allowed.update(exports(providers[name]))
         directory = providers[name].parent.parent
     else:
         directory = ext / 'System.kext/PlugIns' / (name + '.kext')
@@ -83,10 +92,6 @@ derived = table(binary, '12FLMHTouchpad')
 require(len(base) == len(derived) == 328, 'vtable size drift')
 for i, (old, new) in enumerate(zip(base, derived)):
     if old & new:
-        continue
-    if i == 253:
-        require('__ZN9IOService13setPowerStateEmPS_' in old and
-                '__ZN12FLMHTouchpad13setPowerStateEmP9IOService' in new, 'PM override ABI')
         continue
     if '___cxa_pure_virtual' in old:
         require('__ZNK12FLMHTouchpad19newReportDescriptorEPP18IOMemoryDescriptor' in new,

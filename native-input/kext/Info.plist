@@ -25,20 +25,11 @@
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 		</dict>
-		<key>FLMHTouchpad</key>
-		<dict>
-			<key>CFBundleIdentifier</key>
-			<string>org.hacktion.FLMHTouchpad</string>
-			<key>IOClass</key>
-			<string>FLMHTouchpad</string>
-			<key>IONameMatch</key>
-			<string>PNP0C50</string>
-			<key>IOProviderClass</key>
-			<string>FLMHLpss</string>
-		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>2.9</string>
 		<key>com.apple.iokit.IOHIDFamily</key>
 		<string>2.0.0</string>
 		<key>com.apple.kpi.bsd</key>

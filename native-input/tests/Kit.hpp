@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT
+// Single-threaded IOKit boundary for the owner. No kernel calls or live devices.
+#pragma once
+#include "../hw/MeteorLake.hpp"
+#define OSDeclareDefaultStructors(...)
+#define OSDefineMetaClassAndStructors(...)
+#define KMOD_EXPLICIT_DECL(...)
+#define OSDynamicCast(type,p) dynamic_cast<type *>(p)
+#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p)=nullptr; } while (0)
+using IOReturn=int;
+enum { kIOReturnSuccess=0, IOPMAckImplied=0, kIOReturnNoMemory=1, kIOReturnBadArgument,
+       kIODirectionNone,kIOHIDReportTypeInput,kIOServiceSynchronous,kIOPMPowerOn,kIOPMDeviceUsable };
+struct IOPMPowerState { unsigned fields[12]; };
+static uint64_t clockNs;
+static uint64_t mach_absolute_time() {return clockNs;}
+struct OSObject {
+    inline static int live=0;
+    OSObject(){++live;}
+    virtual ~OSObject(){--live;}
+    void release(){delete this;}
+};
+struct OSNumber {static OSNumber *withNumber(int,int){return nullptr;}};
+struct OSString {static OSString *withCString(const char *){return nullptr;}};
+struct IOMemoryMap : OSObject {
+    flmh::Registers hooks;
+    uint64_t address,size;
+    IOMemoryMap(flmh::Registers io,uint64_t a,uint64_t n):hooks(io),address(a),size(n){}
+    uint64_t getPhysicalAddress(){return address;}
+    uint64_t getLength(){return size;}
+};
+static flmh::Registers controllerIO,padIO;
+static bool occupied;
+struct IOService : OSObject {
+    IOService *owner=nullptr;
+    bool pm=false;
+    ~IOService(){assert(!owner && !pm);}
+    virtual bool start(IOService *){return true;}
+    virtual void stop(IOService *){}
+    virtual int setPowerState(unsigned long,IOService *){return 0;}
+    bool open(IOService *p){assert(!owner);owner=p;return true;}
+    bool isOpen(IOService *p){return p==owner;}
+    void close(IOService *p){assert(isOpen(p));owner=nullptr;}
+    IOService *getClient(){return occupied ? this : nullptr;}
+    static OSObject *nameMatching(const char *n){assert(!strcmp(n,"INTC1083"));return new OSObject;}
+    static IOService *copyMatchingService(OSObject *){return new IOService;}
+    IOMemoryMap *mapDeviceMemoryWithIndex(int n){
+        assert(owner && !n);
+        return new IOMemoryMap(padIO,0xe0d10000,65536);
+    }
+    void PMinit(){pm=true;}
+    void PMstop(){assert(pm);pm=false;}
+    void joinPMtree(IOService *p){assert(p->pm);}
+    int registerPowerDriver(IOService *p,IOPMPowerState *,int n){assert(pm && p==this && n==2);return 0;}
+    bool init(){return true;}
+    bool attach(IOService *){return true;}
+    void detach(IOService *){}
+    void registerService(){}
+    void terminate(int){}
+};
+struct IOPCIDevice : IOService {
+    bool enabled=false;
+    unsigned getDeviceNumber(){return 0x15;}
+    unsigned getFunctionNumber(){return 0;}
+    bool setMemoryEnable(bool v){bool old=enabled;enabled=v;return old;}
+    IOMemoryMap *mapDeviceMemoryWithRegister(unsigned n){
+        assert(owner && enabled && n==16);
+        return new IOMemoryMap(controllerIO,0x4019290000,4096);
+    }
+};
+struct IOBufferMemoryDescriptor : OSObject {
+    Bytes bytes;
+    static IOBufferMemoryDescriptor *withBytes(const uint8_t *p,unsigned n,int){
+        auto *b=new IOBufferMemoryDescriptor;
+        b->bytes.assign(p,p+n);
+        return b;
+    }
+};
+using IOMemoryDescriptor=IOBufferMemoryDescriptor;
+static void receive(const Bytes &);
+struct IOHIDDevice : IOService {
+    virtual OSString *newTransportString() const=0;
+    virtual OSNumber *newVendorIDNumber() const=0;
+    virtual OSNumber *newProductIDNumber() const=0;
+    virtual int newReportDescriptor(IOMemoryDescriptor **) const=0;
+    bool start(IOService *) override {
+        IOMemoryDescriptor *b=nullptr;
+        assert(!newReportDescriptor(&b) && b->bytes==Bytes(descriptor,descriptor+665));
+        b->release();
+        return true;
+    }
+    int handleReport(IOMemoryDescriptor *b,int kind){
+        assert(kind==kIOHIDReportTypeInput);
+        receive(b->bytes);
+        return 0;
+    }
+};
+struct IOWorkLoop : OSObject {
+    int sources=0;
+    ~IOWorkLoop(){assert(!sources);}
+    static IOWorkLoop *workLoop(){return new IOWorkLoop;}
+    inline static int failAt=-1;
+    int addEventSource(OSObject *){
+        if (sources==failAt) return 1;
+        ++sources;
+        return 0;
+    }
+    void removeEventSource(OSObject *){--sources;}
+    template<typename F> int runAction(F f,OSObject *p,void *arg){return f(p,arg,nullptr,nullptr,nullptr);}
+};
+struct IOInterruptEventSource : OSObject {
+    inline static IOInterruptEventSource *source=nullptr;
+    OSObject *target;
+    bool enabled=false;
+    using Action=void (*)(OSObject *,IOInterruptEventSource *,int);
+    Action action;
+    static IOInterruptEventSource *interruptEventSource(OSObject *p,Action f,IOService *port,int index){
+        assert(port->isOpen(static_cast<IOService *>(p)) && !index);
+        source=new IOInterruptEventSource;
+        source->target=p;
+        source->action=f;
+        return source;
+    }
+    void enable(){enabled=true;}
+    void disable(){enabled=false;}
+    void fire(){assert(enabled);action(target,this,1);}
+    ~IOInterruptEventSource(){assert(!enabled);source=nullptr;}
+};
+struct IOTimerEventSource : OSObject {
+    inline static IOTimerEventSource *source=nullptr;
+    OSObject *target;
+    bool armed=false;
+    using Action=void (*)(OSObject *,IOTimerEventSource *);
+    Action action;
+    static IOTimerEventSource *timerEventSource(OSObject *p,Action f){
+        source=new IOTimerEventSource;
+        source->target=p;
+        source->action=f;
+        return source;
+    }
+    void setTimeoutMS(int ms){assert(ms==50);armed=true;}
+    void cancelTimeout(){armed=false;}
+    void fire(){assert(armed);armed=false;action(target,this);}
+    ~IOTimerEventSource(){assert(!armed);source=nullptr;}
+};

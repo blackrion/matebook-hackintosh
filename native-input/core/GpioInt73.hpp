@@ -15,6 +15,7 @@ struct Community73 {
 
 class GpioInt73 {
     Community73 map;
+    unsigned saved=0;
     bool configured=false, busy=false;
     unsigned mask() const { return 1u<<map.bit; }
     unsigned read(unsigned r) { return map.io.read(map.io.context,r); }

@@ -14,7 +14,7 @@ constexpr uint8_t descriptor[]={
 // Two-entry FIFO, one command consumed every three simulated microseconds.
 // Independent register offsets and expected bytes make wire regressions visible.
 struct Sim {
-    unsigned regs[132]{}, ticks=0, resets=0, abortAt=0, reason=1, executed=0;
+    unsigned regs[1024]{}, ticks=0, resets=0, abortAt=0, reason=1, executed=0;
     bool stall=false, stuckEnable=false, dropStop=false;
     std::deque<unsigned> tx, rx;
     std::deque<uint8_t> source;
@@ -32,6 +32,7 @@ struct Sim {
     void feed(const Bytes &b) { source.insert(source.end(),b.begin(),b.end()); }
     unsigned read(unsigned r) {
         switch (r) {
+        case 0xfc: return 0x44570140;
         case 0x10: {
             assert(!rx.empty());
             auto v=rx.front();
@@ -256,7 +257,9 @@ static void lifecycle() {
 }
 
 #include "wave10.inc"
+#include "start.inc"
 int main() {
+    startup();
     controller();
     reports();
     lifecycle();

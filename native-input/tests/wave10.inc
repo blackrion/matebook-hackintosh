@@ -183,7 +183,7 @@ static void powerCycles() {
         uint64_t t=cycle*2000000ull;
         r.g.pad=0x40000000;
         assert(r.wake(t) && r.pm.state()==State::streaming);
-        assert(r.g.pad==0x40900100 && r.g.status==1 && r.g.enable==(1|g.bit));
+        assert(r.g.pad==0x40800100 && r.g.status==1 && r.g.enable==(1|g.bit));
         assert(r.s.regs[7]==100 && r.s.regs[8]==200);
         assert(!r.pm.interrupt(8,t+2));
         r.g.status|=g.bit;
