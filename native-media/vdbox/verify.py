@@ -54,19 +54,21 @@ def frame(data):
     i = Reader(idr[1:])
     assert (i.ue(), i.ue(), i.ue()) == (0, 2, 0)
     assert (i.take(4), i.ue(), i.take(4), i.take(2)) == (0, 0, 0, 0)
-    assert (i.se(), i.ue(), i.ue()) == (0, 1, 25)
+    assert (i.se(), i.ue()) == (0, 1)
+    header_bits = i.pos
+    assert i.ue() == 25
     assert i.take(-i.pos % 8) == 0
     for count, sample in [(256, 81), (64, 90), (64, 240)]:
         assert all(i.take(8) == sample for _ in range(count))
     i.finish()
-    return len(data) - len(idr), len(idr)
+    return len(data) - len(idr), len(idr), header_bits
 
 
 if not __debug__:
     sys.exit("Assertions required")
 root = Path(sys.argv[1])
 data = (root / "frame.264").read_bytes()
-offset, length = frame(data)
+offset, length, header_bits = frame(data)
 for pos in range(len(data)):
     try:
         frame(data[:pos] + bytes([data[pos] ^ 1]) + data[pos+1:])
@@ -99,3 +101,95 @@ for header in (0x70010004, 0x70020042, 0x70030018, 0x70040008, 0x71260019,
     pos += (header & 0xfff) + 2
 assert pos == len(lpm) - 6
 print("Xe_LPM+ layout comparison PASS 302 DWORDs (offline only)")
+
+
+def check_picture(long_mode):
+    # Sparse golden words, independent of gen125_pack and the C address helper.
+    name = "long" if long_mode else "short"
+    raw = (root / (name + ".bin")).read_bytes()
+    pos = 0
+
+    def packet(header, fields=None, size=None):
+        nonlocal pos
+        n = size or ((header & 0xfff) + 2)
+        words = [header] + [0] * (n - 1)
+        for index, value in (fields or {}).items():
+            words[index] = value
+        for i, value in enumerate(words):
+            actual, = struct.unpack_from("<I", raw, 4 * (pos + i))
+            if value != actual:
+                sys.exit(f"{name} {header:08x} DW{i} @{pos+i}: {actual:08x} != {value:08x}")
+        pos += n
+
+    packet(0x68000100, size=1)
+    packet(0x70000003, {1: 0x20102 if long_mode else 0x202})
+    packet(0x68000100, size=1)
+    packet(0x70010004, {2: 0x3c00f0, 3: 0x480001f8, 4: 16, 5: 16})
+    pipe = {1: 4096, 2: 1, 3: 2} if long_mode else {4: 4096, 5: 1, 6: 2}
+    pipe.update({13: 8192, 14: 1, 15: 2, 16: 12288, 17: 1, 18: 2, 51: 2})
+    pipe.update({i: 4096 if i % 2 else 1 for i in range(19, 51)})
+    packet(0x70020042, pipe)
+    packet(0x70030018, {1: 16384, 2: 1, 3: 2, 4: 20480, 5: 1})
+    packet(0x70040008, {1: 20480, 2: 1, 3: 2, 4: 24576, 5: 1, 6: 2})
+    if not long_mode:
+        packet(0x71260019)
+    packet(0x71250008, {1: 1})
+    packet(0x71000013, {1: 1, 4: 1044, 5: 134217728, 13: 65792, 14: 32768})
+    for kind in range(4):
+        matrix = {i: 269488144 for i in range(2, 14 if kind < 2 else 18)}
+        matrix[1] = kind
+        packet(0x70070010, matrix)
+    direct = {i: 32768 if i % 2 else 1 for i in range(1, 33)}
+    direct.update({33: 2, 34: 28672, 35: 1, 36: 2})
+    packet(0x71020045, direct)
+    first = 0
+    if long_mode:
+        packet(0x71030009, {1: 2, 3: 0x081a0000, 5: 65536, 6: 524288, 9: 0x2d000000})
+        byte, bit = divmod(8 + header_bits, 8)
+        first = byte << 16 | bit
+    packet(0x71280005, {1: length, 2: offset, 3: 0x20000000, 4: first | 136, 5: 2147483651})
+    packet(0x13000002)
+    packet(0, size=1)
+    assert pos * 4 == len(raw)
+    print("Xe_LPM+ offline", name, pos, "DWORDs PASS, first MB offset", hex(first))
+
+
+check_picture(False)
+check_picture(True)
+
+# Optional independent check of the Intel source tree, never linked into a binary.
+if len(sys.argv) == 3:
+    import re
+
+    base = Path(sys.argv[2]) / "media_softlet/agnostic/Xe_M_plus"
+    stem = base / "Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_hwcmd_xe_lpm_plus"
+    header = stem.with_suffix(".h").read_text()
+    constructors = stem.with_suffix(".cpp").read_text()
+    mi = (base / "Xe_LPM_plus_base/hw/mhw_mi_hwcmd_xe_lpm_plus_base_next.h").read_text()
+    packets = {}
+    names = ("MFX_PIPE_MODE_SELECT MFX_SURFACE_STATE MFX_PIPE_BUF_ADDR_STATE "
+             "MFX_IND_OBJ_BASE_ADDR_STATE MFX_BSP_BUF_BASE_ADDR_STATE MFD_AVC_DPB_STATE "
+             "MFD_AVC_PICID_STATE MFX_AVC_IMG_STATE MFX_QM_STATE MFX_AVC_DIRECTMODE_STATE "
+             "MFX_AVC_SLICE_STATE MFD_AVC_BSD_OBJECT MFX_WAIT MI_FLUSH_DW")
+    for name in names.split():
+        is_mi = name in ("MI_FLUSH_DW", "MFX_WAIT")
+        body = (mi if is_mi else header).split("struct " + name + "_CMD", 1)[1]
+        size = int(re.search(r"dwSize\s*=\s*(\d+)", body)[1])
+        ctor = (body if is_mi else constructors).split(name + "_CMD()", 1)[1]
+        opcode = int(re.search(r"DW0.Value\s*=\s*(0x\w+)", ctor)[1], 16)
+        if name == "MFX_WAIT":
+            opcode |= 1 << 8
+        elif name == "MI_FLUSH_DW":
+            opcode -= 1  # no QWord, allocation still includes padding
+        packets[opcode] = size
+    seen = set()
+    for mode in ("short", "long"):
+        raw = (root / (mode + ".bin")).read_bytes()
+        cursor = 0
+        while cursor < len(raw):
+            opcode, = struct.unpack_from("<I", raw, cursor)
+            seen.add(opcode)
+            cursor += 4 * packets[opcode]
+        assert cursor == len(raw)
+    assert seen == packets.keys() and len(seen) == 14
+    print("Intel Xe_LPM+ constructors and packet sizes PASS", len(seen))

@@ -14,7 +14,7 @@ cc=(clang -std=c11 -arch x86_64 -O2 -Wall -Wextra -Werror)
 src=${MESA_SRC:-/tmp/mesa-brw-src}/src
 xml=$src/intel/genxml
 python3 "$xml/gen_pack_header.py" --engines video --pack "$xml/gen125.xml" > "$out/gen125_pack.h"
-for tool in frame decode; do
+for tool in frame decode xe_lpm; do
     "${cc[@]}" "native-media/vdbox/$tool.c" -o "$out/$tool"
 done
 "${cc[@]}" -isystem "$out" -isystem "$src" -isystem "$xml" -isystem "$src/../include" \
@@ -23,11 +23,17 @@ done
 "$out/decode" < "$out/frame.264" > "$out/decode.bin"
 "$out/decode" --xe-lpm-plus < "$out/frame.264" > "$out/lpm.bin"
 "$out/reference" > "$out/reference.bin"
+for mode in short long; do
+    "$out/xe_lpm" "$mode" > "$out/$mode.bin"
+done
 python3 native-media/vdbox/verify.py "$out"
+"${cc[@]}" native-media/vdbox/vt_reference.c -framework VideoToolbox -framework CoreMedia \
+    -framework CoreVideo -framework CoreFoundation -o "$out/vt_reference"
+"$out/vt_reference" < "$out/frame.264" | tee "$out/vt.log"
 "${cc[@]}" -Iintelxe-mtl/kernel/IntelXe/uapi native-media/xe_media/media_engines_live.c \
     -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/media"
-otool -L "$out"/{test,frame,decode,reference,media} | tee "$out/deps"
-nm -u "$out"/{test,frame,decode,reference,media} > "$out/imports"
+otool -L "$out"/{test,frame,decode,reference,xe_lpm,vt_reference,media} | tee "$out/deps"
+nm -u "$out"/{test,frame,decode,reference,xe_lpm,vt_reference,media} > "$out/imports"
 deny='libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCompiler'
 if grep -Ei "$deny|_MTL" "$out/deps" "$out/imports"; then exit 1; fi
 cache=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h

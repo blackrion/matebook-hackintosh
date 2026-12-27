@@ -1,4 +1,19 @@
-# Stage 2c · 7D55 GT1 媒体通道
+# Stage 2d · 7D55 GT1 媒体通道
+
+**Level A。** 系统 VideoToolbox 参考解码 384/384 字节匹配。独立的
+[xe_lpm.c](vdbox/xe_lpm.c) 只生成短格式 330 DW 和长格式 314 DW 图片片段。
+两者已逐字核验，未向 GPU 提交 MFX。真机 VCS0 和 VECS0 仅运行 MI 写回，
+各 8192/8192，四项计数器无新增。严格 dyld 审计仍返回 2。
+AppleGVA 4/2 与 4/8 分类不同，所查分支无法证明两者能力等价。
+详见[字段、证据和未通过的硬件门禁](../docs/native-bringup/stage2-media13-vdbox-truth.md)。
+
+下方脚本同时运行 Stage 2c 对照和 Stage 2d 检查。可用
+`python3 native-media/vdbox/verify.py "$out" "$INTEL_MEDIA_SRC"`
+对产物追加 Intel 14 种命令头和长度检查，第二个参数为文档所列版本的源码根目录。
+该命令只读文件。VT 参考程序单独链接 VideoToolbox、CoreMedia、CoreVideo、
+CoreFoundation 和 libSystem，未链接进真机队列程序。
+
+## Stage 2c 历史对照
 
 **Level A 离线短格式通过。双队列 MI 写回通过。严格 dyld 零 Metal 门禁未通过。** 仅验证命令流、同步和进程内线性 NV12 映射。未执行 AVC 解码、视频增强或系统 VT 发现。新增源码采用 MIT。
 

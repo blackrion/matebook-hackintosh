@@ -168,3 +168,40 @@ for symbol in ("SupportedProfiles", "PerProfileSupport", "MaxDecodeLevel", "IsHa
     if not any(line.endswith("_" + symbol) and "Decoder" in line for line in symbols.splitlines()):
         sys.exit("Missing decoder capability key " + symbol)
     print("VT decoder capability key", symbol)
+
+# Follow the destination pointers through selector 0. In particular the +8
+# read on r10 below is a capability record payload, not the generation.
+for pc, code in [
+    (0x5c972b, "4c8d7304"),                         # &out[4]
+    (0x5c9742, "488d53084c89ff4c89f6"),            # &out[8], this, &out[4]
+    (0x5c99eb, "b904000000890e8902"),              # store family and generation
+    (0x5c975c, "488d730c488d5310488d4b144c89ff"),  # separate outputs
+    (0x5c9ae1, "4d8b52084983fa02410f44f14983fa04450f44c1eb0949837a0801410f44f1"),
+    (0x5c9b08, "31c04109f0741183fe01ba0100000083daff8911"),
+    (0x5c9792, "c785c0f7ffff020000004c89b5c8f7ffff"),
+    (0x5c97a3, "498b9798010000498b8fa0010000"),    # interface, instance
+    (0x5c98ab, "8b85d4f7ffff894318"),              # result count
+    (0x5c98bb, "4883c31c488db5d8f7ffffba00080000"),
+    (0x5bc64a, "8b502c83fa01752c8b5004448b803008000081fa90000000752f"),
+    (0x5bc693, "4585c0753831c9807d84007430"),
+    (0x616ed5, "488d15142803008b14028d730439d70f4ef3"),
+    (0x616f6e, "41f6c6047415"),
+    (0x6121f4, "488b9f48682400488b43188bb0100e000039b72c0300007308"),
+    (0x612215, "8b90140e0000399730030000733a"),
+    (0x612266, "3d763032347516488b43188bb02c0e00008b90300e000089f009d07504"),
+]:
+    if not data.startswith(bytes.fromhex(code), pc-origin):
+        sys.exit(f"Capability operand changed at {pc:x}")
+check_call(0x611f41, 0x6121ee)
+if (target(0x5c9a00, 1) != 0x5c992b or mapping(0x1080001)[1:] != (4, 2)
+        or mapping(0x1080080)[1:] != (4, 8)):
+    sys.exit("Changed Intel generation routes")
+for pc, needle in [(0x5bc67e, "chroma_format_idc"), (0x612241, "input frame size")]:
+    if needle not in diagnostic(pc):
+        sys.exit(f"Unexpected capability diagnostic {pc:x}")
+table = 0x616edc + word(0x616ed8, "i")
+print("AVC level MaxFS table", hex(table), [word(table + 4*i) for i in range(20)])
+print("4/2 vs 4/8: selector 0 returns class separately from +1a8 records and +80 reply.")
+print("AVC: SPS chroma != 1, profile 144 or conditional field rejection; MaxFS is level data.")
+print("HEVC: SPS dimensions vs context +32c/+330; 420v rejects nonzero depth-minus-8.")
+print("No renderer-specific maxima, Main10 or profile support inferred from these checks.")
