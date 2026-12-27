@@ -24,12 +24,35 @@ def census(path, *, partial=False):
     return kernels, exports
 
 
+def category(row):
+    # Classify only the first observed blocker. A portable operation may hide
+    # an AGX intrinsic further down the same control-flow graph.
+    if row[3]:
+        return "ISA"
+    reason = row[4]
+    if reason.startswith("timeout "):
+        return "timeout"
+    if re.search(r"^(?:llvm|air)\.agx[0-9]*\.", reason) or "cooperative_tensor" in reason or "imageblock" in reason:
+        return "B"
+    return "A"
+
+
+def distribution(rows):
+    counts = Counter(map(category, rows))
+    return " ".join(f"{key}={counts[key]}" for key in ("A", "B", "timeout", "ISA"))
+
+
 def check(path, baseline=None, retry=None):
     kernels, exports = census(path)
+    print("Current first blockers", distribution(kernels))
     timeouts = Counter(row[4] for row in kernels if row[4].startswith("timeout "))
     print("Timeouts (excluded from ISA)", sum(timeouts.values()), dict(timeouts))
     if baseline:
         previous, library = census(baseline)
+        print("Previous first blockers", distribution(previous))
+        for group in ("A", "B"):
+            print(f"Previous {group} now", distribution(
+                new for old, new in zip(previous, kernels) if category(old) == group))
         gains = Counter()
         expired = []
         for index, (before, after) in enumerate(zip(previous, kernels), 1):
@@ -76,7 +99,10 @@ def check(path, baseline=None, retry=None):
     required = {"generate_keypoint_list", "batchNormSimpleBufferCopy", "batchNormSimpleBufferFillFloat",
                 "equalize_bins_1x1_rgba_image", "ndArrayIdentityComplexF32", "canny_trace_edges",
                 "NDArrayGridSampleInputGradient", "single_pass_scan_float_float",
-                "MPSMatrixLUColumnScale", "gradientNormalize_lines", "generateDistances",
+                "MPSMatrixLUColumnScale", "MPSMatrixLUUpdate", "gradientNormalize_lines", "generateDistances",
+                "gradientCombine_lines", "mergeLines_parallel", "new_distance_transform_refRight",
+                "dequant_mx_fp6_e2m3_fp8_e8m0_32", "encodeNode0Kernel", "ndArrayMathUnary",
+                "reduce_array_argument_min_feature_channels_quadshuffle_rgba_uint",
                 "k1xNRGBA1X6Yf", "kNx1RGBA6X1Yh", "ndArrayPadGradient", "MPSCNNMath_Arithmetic"}
     # Verify shared-pointer PHIs on a short kernel. Also track the large
     # convolution explicitly when it exhausts the per-entry budget.

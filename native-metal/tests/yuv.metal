@@ -10,7 +10,16 @@ vertex float4 yuv_vs(uint id [[vertex_id]]) {
 
 fragment float4 yuv_fs(float4 pos [[position]], texture2d<float> luma [[texture(0)]],
                        texture2d<float> chroma [[texture(1)]], sampler point [[sampler(0)]]) {
+#ifdef NM_OLED
+    float2 uv = pos.xy / float2(2880.0f,1920.0f);
+#else
     float2 uv = pos.xy / 256.0f;
+#endif
+#ifdef NM_COMPOSE
+    float3 bg = luma.sample(point,uv,level(0.0f)).rgb;
+    float4 fg = chroma.sample(point,uv,level(0.0f));
+    return float4(bg+(fg.rgb-bg)*fg.a,1.0f);
+#else
     float y = luma.sample(point,uv,level(0.0f)).r;
     float2 c = chroma.sample(point,uv,level(0.0f)).rg;
 #if P010
@@ -24,4 +33,5 @@ fragment float4 yuv_fs(float4 pos [[position]], texture2d<float> luma [[texture(
     y = (y*scale-16.0f)/219.0f;
     c = (c*scale-128.0f)/224.0f;
     return float4(y+matrix.x*c.y,y+matrix.y*c.x+matrix.z*c.y,y+matrix.w*c.x,1.0f);
+#endif
 }

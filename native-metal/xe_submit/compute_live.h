@@ -26,7 +26,8 @@ typedef void (*group_reference)(float *input, float *reference, unsigned groups,
 static int run_compute(int argc, char **argv, group_reference reduce, group_reference histogram) {
     bool fill = argc == 3 && !strcmp(argv[1],"--mps-fill");
     bool lu = argc == 3 && !strcmp(argv[1],"--mps-lu");
-    bool mps = lu || fill || (argc == 3 && !strcmp(argv[1],"--mps-copy"));
+    bool update = argc == 3 && !strcmp(argv[1],"--mps-update");
+    bool mps = update || lu || fill || (argc == 3 && !strcmp(argv[1],"--mps-copy"));
     bool stack = argc == 3 && !strcmp(argv[1],"--stack");
 #ifdef NM_ARGBUF
     const bool argbuf = true;
@@ -38,7 +39,7 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
 #ifdef NM_SIMDGROUP
     const char *entry = "simdgroup_ops";
 #else
-    const char *entry = argbuf ? "arg_scale" : histogram ? "atomic_hist" : reduce ? "slm_reduce" : lu ? "MPSMatrixLUColumnScale" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
+    const char *entry = argbuf ? "arg_scale" : histogram ? "atomic_hist" : reduce ? "slm_reduce" : update ? "MPSMatrixLUUpdate" : lu ? "MPSMatrixLUColumnScale" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
 #endif
     const char *path = (argc > 1) ? argv[argc-1] : "/tmp/native-metal-proto/vec_add.metallib";
     enum { N = 4096 };
@@ -98,16 +99,20 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
                 a->fields[i].pointer!=(i<2) || a->fields[i].size!=(i<2 ? 8u : 4u)) return 1;
         printf("AIR64 Args buffer(0) size=24 align=8 offsets=0,8,16,20 src=%llx dst=%llx\n",VA_B,VA_C);
     }
-    if (lu) {
+    if (lu || update) {
         // Pin the complete 25G342 AIR, including buffer indices and byte-stride ABI.
         static const unsigned char expected[CC_SHA256_DIGEST_LENGTH] = {
             0x1a,0x2f,0x7e,0x70,0xf2,0x27,0xdf,0x29,0x0d,0x90,0xa4,0xc5,0xe2,0x62,0xcd,0x05,
             0xe5,0x14,0xe5,0x97,0xb5,0x3c,0x7b,0x6e,0x6c,0x32,0xb4,0xd2,0x69,0xe8,0x7a,0x56
         };
+        static const unsigned char rank_one[CC_SHA256_DIGEST_LENGTH] = {
+            0xf3,0x3b,0x43,0x83,0x6d,0xd9,0xfe,0x0f,0x1c,0x7b,0xfe,0xd0,0x45,0x6f,0x3c,0xc1,
+            0x2a,0x00,0xf3,0x94,0x99,0x2e,0x32,0x19,0x6e,0xc1,0x4a,0x91,0x4d,0x7a,0x36,0x50
+        };
         unsigned char digest[CC_SHA256_DIGEST_LENGTH];
         if (fn->bitcode_size > UINT32_MAX ||
             !CC_SHA256(fn->bitcode,(CC_LONG)fn->bitcode_size,digest) ||
-            memcmp(digest,expected,sizeof(digest))) return 1;
+            memcmp(digest,update ? rank_one : expected,sizeof(digest))) return 1;
     } else if (mps && !mps_contract(&mod,fill)) return 1;
     nm_air_module_t targets[2] = {0};
     if (dispatch) {
@@ -137,7 +142,7 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
 
     for (unsigned i=0; i<mod.visible_count; i++) nm_air_module_dispose(targets+i);
     if (bin.scratch_bytes || bin.binary_size > 4096 || bin.prog_offset >= bin.binary_size ||
-        !bin.uses_inline_data || bin.num_buffers != (argbuf ? 1u : 3u) || bin.push_size != 0 ||
+        !bin.uses_inline_data || bin.num_buffers != (argbuf ? 1u : update ? 2u : 3u) || bin.push_size != 0 ||
         bin.local_size[0] != LOCAL_X || bin.local_size[1] != 1 || bin.local_size[2] != 1) {
         fprintf(stderr, "compiled kernel does not fit the Stage 1.1 walker\n");
         return 1;
@@ -266,7 +271,17 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
 #endif
     const uint16_t length = N-17;
     enum { ROWS = N/2-17 };
-    if (lu) {
+    enum { UPDATE_ROWS=503, STRIDE=8, FIRST=3 };
+    if (update) {
+        // Offset the pivot so that column 1 and every float4 row are aligned.
+        const uint32_t params[] = {UPDATE_ROWS,5,STRIDE*sizeof(float)};
+        memcpy(p_b,params,sizeof(params));
+        for (unsigned i=0;i<N;i++)
+            reference[i]=p_c[i]=((int)(i*37%251)-125)*0.0625f;
+        for (unsigned row=1;row<UPDATE_ROWS;row++)
+            for (unsigned col=1;col<=4;col++)
+                reference[FIRST+row*STRIDE+col] -= p_c[FIRST+row*STRIDE]*p_c[FIRST+col];
+    } else if (lu) {
         const uint32_t params[] = {ROWS,1,2*sizeof(float)};
         memcpy(p_a,params,sizeof(params));
         // Interleave untouched padding with a strided in-place column.
@@ -293,7 +308,7 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
     p_sync[1] = 0; // COMPUTE_WALKER PostSync slot at VA_SYNC + 8
 
     memset(p_batch, 0, 4096);
-    size_t batch_bytes = emit_compute_batch(p_batch, &bin, VA_ISA, mps ? VA_C : VA_A, argbuf ? 0 : VA_B, argbuf ? 0 : mps ? VA_A : VA_C,
+    size_t batch_bytes = emit_compute_batch(p_batch, &bin, VA_ISA, update ? VA_C+FIRST*sizeof(float) : mps ? VA_C : VA_A, argbuf ? 0 : VA_B, argbuf ? 0 : mps ? VA_A : VA_C,
                                             VA_SYNC + 8, GROUPS_X, 1, 0);
 
     if (!batch_bytes || batch_bytes > 4096) return 1;
@@ -441,7 +456,8 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
            (unsigned long long)fence_val, (unsigned long long)postsync_val);
     printf("  verify       : %u/%u exact matches (mismatches=%u, max_err=%g)\n",
            N - mismatches, N, mismatches, max_err);
-    if (lu && !mismatches) printf("  LU column    : %u scaled, pivot and %u guards intact\n",ROWS-1,N-ROWS);
+    if (update && !mismatches) printf("  MPSMatrixLUUpdate %u updated, %u unchanged\n",4*(UPDATE_ROWS-1),N-4*(UPDATE_ROWS-1));
+    else if (lu && !mismatches) printf("  LU column    : %u scaled, pivot and %u guards intact\n",ROWS-1,N-ROWS);
     else if (mps && !mismatches) printf("  bitwise      : %u overwritten, %u tail sentinels intact\n",length,N-length);
     printf("  timings_ms   : compile=%.3f submit=%.3f gpu_wait=%.3f teardown=%.3f\n",
            compile_ms, t_sub1 - t_sub0, t_done - t_sub1, t_rel1 - t_rel0);

@@ -21,14 +21,14 @@ static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
                                             ISL_SURF_USAGE_RENDER_TARGET_BIT;
     struct isl_surf surf;
     struct isl_surf_init_info info = {.dim = ISL_SURF_DIM_2D, .format = format,
-        .width = side, .height = side, .depth = 1, .levels = mip ? 2 : 1, .array_len = 1,
+        .width = side, .height = source ? side : RT_HEIGHT, .depth = 1, .levels = mip ? 2 : 1, .array_len = 1,
         .samples = 1, .usage = usage, .row_pitch_B = side * bpp,
         .tiling_flags = tiled ? ISL_TILING_4_BIT : ISL_TILING_LINEAR_BIT};
     if (!isl_surf_init_s(dev, &surf, &info))
         return false;
     printf("ISL format=%u tiling=%u pitch=%u size=%llu alignment=%u\n",
            format, surf.tiling, surf.row_pitch_B, (unsigned long long)surf.size_B, surf.alignment_B);
-    if (surf.row_pitch_B != side * bpp || surf.size_B > (mip ? RT-TEX : side * side * bpp) ||
+    if (surf.row_pitch_B != side * bpp || surf.size_B > (mip ? RT-TEX : side * info.height * bpp) ||
         (BASE + address) % surf.alignment_B ||
         surf.tiling != (tiled ? ISL_TILING_4 : ISL_TILING_LINEAR)) return false;
     if (mip) {
@@ -107,28 +107,42 @@ static inline bool volume_surface(struct isl_device *dev, uint8_t *state, bool c
     return true;
 }
 
-enum scene_kind { LOCAL, VOLUME, CUBE, ARRAY_DIRECT, ARRAY_INDIRECT, EDGE, RESOLVE, GLASS, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, YUV8, YUV10, QC_FLOAT, QC_UINT };
+enum scene_kind { LOCAL, VOLUME, CUBE, ARRAY_DIRECT, ARRAY_INDIRECT, EDGE, RESOLVE, GLASS, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, YUV8, YUV10, OLED_LAYERS, QC_FLOAT, QC_UINT };
 
 // Both planes share one USERPTR mapping immediately after the destination.
 // Deliberately pad the pitches differently and leave a page between planes.
 static unsigned yuv_pitch(bool ten, unsigned plane) {
-    return SIDE * (ten ? 2 : 1) + 64 * (plane+1);
+    return VIDEO_W * (ten ? 2 : 1) + 64 * (plane+1);
 }
 
-static unsigned chroma_offset(bool ten) { return SIDE*yuv_pitch(ten,0)+4096; }
+static unsigned chroma_offset(bool ten) { return ((VIDEO_H*yuv_pitch(ten,0)+4095)&~4095u)+4096; }
 
-static bool yuv_views(struct isl_device *dev, uint8_t *state, bool ten, unsigned mocs) {
+static bool two_inputs(enum scene_kind kind) {
+    return kind==YUV8 || kind==YUV10 || kind==OLED_LAYERS;
+}
+
+static bool input_views(struct isl_device *dev, uint8_t *state, enum scene_kind kind, unsigned mocs) {
+    bool ten=kind==YUV10;
     for (unsigned i=0; i<2; i++) {
-        unsigned side=SIDE>>i, pitch=yuv_pitch(ten,i), off=i ? chroma_offset(ten) : 0;
+        unsigned side=VIDEO_W>>i, rows=VIDEO_H>>i, pitch=yuv_pitch(ten,i), off=i ? chroma_offset(ten) : 0;
         enum isl_format fmt = ten ? (i ? ISL_FORMAT_R16G16_UNORM : ISL_FORMAT_R16_UNORM) :
                                     (i ? ISL_FORMAT_R8G8_UNORM : ISL_FORMAT_R8_UNORM);
+        unsigned base=BASE+RT+RT_BYTES;
+        if (kind==OLED_LAYERS) {
+            side=SIDE;
+            rows=RT_HEIGHT;
+            pitch=SIDE*4;
+            base+=i*RT_BYTES;
+            off=0;
+            fmt=ISL_FORMAT_R10G10B10A2_UNORM;
+        }
         struct isl_surf surf;
-        struct isl_surf_init_info init = {.dim=ISL_SURF_DIM_2D,.format=fmt,.width=side,.height=side,
+        struct isl_surf_init_info init = {.dim=ISL_SURF_DIM_2D,.format=fmt,.width=side,.height=rows,
             .depth=1,.levels=1,.array_len=1,.samples=1,.usage=ISL_SURF_USAGE_TEXTURE_BIT,
             .row_pitch_B=pitch,.tiling_flags=ISL_TILING_LINEAR_BIT};
-        unsigned addr=BASE+RT+RT_BYTES+off;
+        unsigned addr=base+off;
         if (!isl_surf_init_s(dev,&surf,&init) || surf.row_pitch_B!=pitch ||
-            surf.size_B > side*pitch || off+side*pitch>RT_BYTES || addr%surf.alignment_B) return false;
+            surf.size_B > rows*pitch || off+rows*pitch>RT_BYTES || addr%surf.alignment_B) return false;
         struct isl_view view={.usage=ISL_SURF_USAGE_TEXTURE_BIT,.format=fmt,.levels=1,
                               .array_len=1,.swizzle=ISL_SWIZZLE_IDENTITY};
         unsigned slot=i ? UPPER_SOURCE : SOURCE;
@@ -140,7 +154,8 @@ static bool yuv_views(struct isl_device *dev, uint8_t *state, bool ten, unsigned
 
 static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper, level_writer fill_level) {
     if ((kind == HDR_MIP) != (fill_level != NULL)) return 0;
-    bool yuv = kind==YUV8 || kind==YUV10;
+    bool dual = two_inputs(kind);
+    bool ten_bit_scale = kind==YUV10 && VIDEO_W != SIDE;
     bool mrt = kind == PRIMITIVES, blur = kind == BLUR;
     bool fetch = kind == VBUF || kind == QC_FX || (kind == QC_AXIAL || kind == QC_EDR);
     if (fetch != p->vertex_fetch) return 0;
@@ -171,8 +186,8 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     }
     if (p->sampled) {
         *(uint32_t *)(state + TABLE + 4) = SOURCE;
-        if (yuv) {
-            if (!yuv_views(&dev,state,kind==YUV10,mocs)) return 0;
+        if (dual) {
+            if (!input_views(&dev,state,kind,mocs)) return 0;
         } else if (kind==VOLUME || kind==CUBE) {
             if (!volume_surface(&dev,state,kind==CUBE,false)) return 0;
         } else if (array) {
@@ -181,7 +196,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
             if (!multisample_surface(&dev,state,true,mocs)) return 0;
         } else if (!surface(&dev, state, SOURCE, kind == HDR_MIP ? ISL_FORMAT_R16G16B16A16_FLOAT : integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs, fill_level))
             return 0;
-        bool linear = glass || blur || kind == QC_FX || RT_BPP == 8;
+        bool linear = ten_bit_scale || glass || blur || kind == QC_FX || RT_BPP == 8;
         GFX125_SAMPLER_STATE_pack(NULL, state + SAMPLER, &(struct GFX125_SAMPLER_STATE){
             .MinModeFilter = linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
             .MagModeFilter = linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
@@ -203,7 +218,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         }
         GFX125_BLEND_STATE_ENTRY_pack(NULL, state + BLEND + 4 * GFX125_BLEND_STATE_length,
             &(struct GFX125_BLEND_STATE_ENTRY){
-                .ColorBufferBlendEnable = !blur && !resolve && !glass && !yuv && RT_BPP == 4, .ColorClampRange = COLORCLAMP_RTFORMAT,
+                .ColorBufferBlendEnable = !blur && !resolve && !glass && !dual && RT_BPP == 4, .ColorClampRange = COLORCLAMP_RTFORMAT,
                 .PreBlendColorClampEnable = RT_BPP == 4, .PostBlendColorClampEnable = RT_BPP == 4,
                 .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
                 .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
@@ -212,9 +227,9 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
             });
     }
     GFX125_SF_CLIP_VIEWPORT_pack(NULL, state + VIEW, &(struct GFX125_SF_CLIP_VIEWPORT){
-        .ViewportMatrixElementm00 = 128, .ViewportMatrixElementm11 = -128,
-        .ViewportMatrixElementm22 = 1, .ViewportMatrixElementm30 = 128,
-        .ViewportMatrixElementm31 = 128, .XMaxViewPort = 255, .YMaxViewPort = 255,
+        .ViewportMatrixElementm00 = SIDE/2, .ViewportMatrixElementm11 = -RT_HEIGHT/2,
+        .ViewportMatrixElementm22 = 1, .ViewportMatrixElementm30 = SIDE/2,
+        .ViewportMatrixElementm31 = RT_HEIGHT/2, .XMaxViewPort = SIDE-1, .YMaxViewPort = RT_HEIGHT-1,
         .XMinClipGuardband = -1, .YMinClipGuardband = -1,
         .XMaxClipGuardband = 1, .YMaxClipGuardband = 1,
     });
@@ -223,6 +238,10 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
          .DepthCacheFlushEnable = true, .DCFlushEnable = true);
     EMIT(PIPELINE_SELECT, .PipelineSelection = _3D, .MaskBits = 3);
+#ifdef NM_OLED
+    EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true,
+         .PostSyncOperation = WriteTimestamp, .Address = BASE + SYNC + 16);
+#endif
     EMIT(STATE_BASE_ADDRESS,
          .GeneralStateBaseAddressModifyEnable = true, .GeneralStateMOCS = mocs,
          .StatelessDataPortAccessMOCS = 10, .L1CacheControl = L1CC_WB,
@@ -276,7 +295,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     EMIT(3DSTATE_BINDING_TABLE_POINTERS_PS, .PointertoPSBindingTable = TABLE);
     if (p->sampled) EMIT(3DSTATE_SAMPLER_STATE_POINTERS_PS, .PointertoPSSamplerState = SAMPLER);
     EMIT(3DSTATE_DRAWING_RECTANGLE, .ClippedDrawingRectangleXMax = SIDE - 1,
-         .ClippedDrawingRectangleYMax = SIDE - 1);
+         .ClippedDrawingRectangleYMax = RT_HEIGHT - 1);
     EMIT(3DSTATE_SAMPLE_PATTERN, ._1xSample0XOffset = 0.5f, ._1xSample0YOffset = 0.5f,
          ._4xSample0XOffset=0.375f, ._4xSample0YOffset=0.125f,
          ._4xSample1XOffset=0.875f, ._4xSample1YOffset=0.375f,
@@ -413,7 +432,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         EMIT(3DSTATE_WM, .BarycentricInterpolationMode = p->fs.barycentric_interp_modes,
              .ForceThreadDispatchEnable = ForceON);
         EMIT(3DSTATE_PS, .KernelStartPointer0 = (layer ? UPPER_FS : FS_OFFSET) - VS_OFFSET + p->fs.prog_offset_16,
-             ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled + mrt + glass + yuv + (kind==CUBE),
+             ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled + mrt + glass + dual + (kind==CUBE),
              .SamplerCount = p->sampled ? 1 : 0,
              .VectorMaskEnable = p->fs.uses_vmask, .MaximumNumberofThreadsPerPSD = p->ps_threads - 1,
              .DispatchGRFStartRegisterForConstantSetupData0 = p->fs.dispatch_grf_start_reg_16);
@@ -422,7 +441,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
              .PixelShaderUsesSourceW = p->fs.uses_src_w,
              .PixelShaderRequiresSourceDepthandorWPlaneCoefficients = p->fs.uses_depth_w_coefficients,
              .PixelShaderKillsPixel = p->fs.uses_kill);
-        EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled && !blur && !resolve && !glass && !yuv && RT_BPP == 4,
+        EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled && !blur && !resolve && !glass && !dual && RT_BPP == 4,
              .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
              .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
              .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,
@@ -472,6 +491,10 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
          .DepthCacheFlushEnable = mrt || stencil, .TileCacheFlushEnable = true, .DCFlushEnable = true,
          .PostSyncOperation = WriteImmediateData, .Address = BASE + SYNC + 8, .ImmediateData = POST);
+#ifdef NM_OLED
+    EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true,
+         .PostSyncOperation = WriteTimestamp, .Address = BASE + SYNC + 24);
+#endif
     EMIT(MI_BATCH_BUFFER_END);
     return (uint8_t *)dw - mem;
 }

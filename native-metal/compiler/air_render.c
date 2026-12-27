@@ -543,7 +543,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 dst = m->types + m->types[ty].elem_type;
                 if (dst->bits != 16 && dst->bits != 32) return NULL;
             }
-            if (!block || !width || width > 4 || !dst->bits) return NULL;
+            if (!block || !width || (width > 4 && width != 8 && width != 16) || !dst->bits) return NULL;
             nir_phi_instr *phi = nir_phi_instr_create(b->shader);
             nir_def_init(&phi->instr,&phi->def,width,dst->bits);
             if (color) {
@@ -590,7 +590,10 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 snprintf(program->error,sizeof(program->error),"dynamic alloca requires a size bound");
                 return NULL;
             }
-            if (!size || (uint64_t)count->const_i64 > 16384/size || size > 16384) return NULL;
+            if (!size || (uint64_t)count->const_i64 > 16384/size || size > 16384) {
+                snprintf(program->error,sizeof(program->error),"ALLOCA operands=%u x %lld",size,(long long)count->const_i64);
+                return NULL;
+            }
             // Even zero-sized objects need a distinct stack binding.
             if (count->const_i64) size *= count->const_i64;
             mem[op->dst_val].stack_base = true;
@@ -614,7 +617,10 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (!a || !r || a->bit_size != 64 || r->bit_size < 8) return NULL;
             storage ptr = mem[op->op0];
             if (ptr.temp) {
-                if (r->bit_size == 64) r = nir_bitcast_vector(b,r,32);
+                if (r->bit_size == 64) {
+                    if (r->num_components > 8 || r->num_components == 3) return NULL;
+                    r = nir_bitcast_vector(b,r,32);
+                }
                 if (r->bit_size > 32) return NULL;
                 for (unsigned j=0; j<r->num_components; j++) {
                     nir_def *off = nir_iadd_imm(b,nir_u2u32(b,a),j*(r->bit_size/8));
@@ -673,8 +679,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 (dst->bits != 8 && dst->bits != 16 && dst->bits != 32 && dst->bits != 64)) return NULL;
             if (mem[op->op0].temp) {
                 if (dst->bits == 64) {
-                    if (width > 2) return NULL;
-                    nir_def *words[4];
+                    if (width > 8 || width == 3) return NULL;
+                    nir_def *words[16];
                     nir_def *base = nir_ushr_imm(b,nir_u2u32(b,a),2);
                     for (unsigned j=0; j<2*width; j++)
                         words[j] = nir_load_array_var(b,mem[op->op0].temp,nir_iadd_imm(b,base,j));
@@ -978,6 +984,16 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 }
                 continue;
             }
+            if (cs && op->count == 4 && !strcmp(name,"llvm.memset.p1i8.i64")) {
+                const nm_bc_value_t *len=m->values+op->op2, *vol=m->values+op->ids[3];
+                if (!a || !r || r->bit_size!=8 || a->bit_size!=64 || mem[op->op0].shared ||
+                    mem[op->op0].temp || !len->is_const || (uint64_t)len->const_i64>256 ||
+                    !vol->is_const || vol->const_i64) return NULL;
+                // Device byte ranges have no implied alignment.
+                for (int j=0;j<len->const_i64;j++)
+                    nir_store_global(b,r,nir_iadd_imm(b,a,j),.align_mul=1);
+                continue;
+            }
             if (op->count == 4 && !strcmp(name,"llvm.memcpy.p0i8.p0i8.i64")) {
                 const nm_bc_value_t *len = m->values+op->op2, *vol = m->values+op->ids[3];
                 nir_variable *to = mem[op->op0].temp, *from = mem[op->op1].temp;
@@ -1000,15 +1016,20 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 break;
             }
             if (cs && a && r && op->count == 2 &&
-                (!strcmp(name,"air.quad_shuffle_down.u.v4i32") || !strcmp(name,"air.quad_shuffle.u.i32") ||
+                (!strcmp(name,"air.quad_shuffle_down.u.i32") || !strcmp(name,"air.quad_shuffle.v2f32") || !strcmp(name,"air.quad_shuffle.s.i32") ||
+                 !strcmp(name,"air.quad_shuffle_down.u.v4i32") || !strcmp(name,"air.quad_shuffle.u.i32") ||
                  !strcmp(name,"air.quad_shuffle_up.f32") || !strcmp(name,"air.quad_shuffle.f32") ||
                  !strcmp(name,"air.quad_shuffle_down.v4f32") || !strcmp(name,"air.quad_shuffle_down.f32") ||
                  !strcmp(name,"air.quad_shuffle_rotate_down.f32") || !strcmp(name,"air.quad_shuffle_rotate_down.v4f32"))) {
                 nir_def *lane = nir_load_subgroup_invocation(b);
                 nir_def *delta = nir_u2u32(b,r);
-                nir_def *offset = (!strcmp(name,"air.quad_shuffle.f32") || !strcmp(name,"air.quad_shuffle.u.i32")) ? delta :
+                nir_def *offset = !strncmp(name,"air.quad_shuffle.",17) ? delta :
                     strstr(name,"_up.") ? nir_isub(b,lane,delta) : nir_iadd(b,lane,delta);
                 res = nir_shuffle(b,a,nir_ior(b,nir_iand_imm(b,lane,~3u),nir_iand_imm(b,offset,3)));
+                break;
+            }
+            if (cs && a && op->count == 1 && a->bit_size == 1 && !strcmp(name,"air.simd_all")) {
+                res = nir_vote_all(b,1,a);
                 break;
             }
             if (cs && a && op->count == 1 && a->bit_size == 1 && !strcmp(name,"air.simd_ballot.i64")) {
@@ -1066,14 +1087,16 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 res = nir_exclusive_scan(b,a,.reduction_op=nir_op_fadd);
                 break;
             }
-            if (cs && a && r && op->count == 2 && (!strcmp(name,"air.quad_broadcast.v4f32") || !strcmp(name,"air.quad_broadcast.f32") || !strcmp(name,"air.quad_broadcast.v3f32"))) {
+            if (cs && a && r && op->count == 2 && (!strcmp(name,"air.quad_broadcast.u.i32") || !strcmp(name,"air.quad_broadcast.v4f32") || !strcmp(name,"air.quad_broadcast.f32") || !strcmp(name,"air.quad_broadcast.v3f32"))) {
                 res = nir_quad_broadcast(b,a,nir_u2u32(b,r));
                 break;
             }
-            if (cs && a && op->count == 1 && a->num_components == 2 &&
-                (!strcmp(name,"air.is_uniform.v2i16") || !strcmp(name,"air.is_uniform.v2i32"))) {
-                res = nir_iand(b,nir_vote_ieq(b,1,nir_u2u32(b,nir_channel(b,a,0))),
-                                 nir_vote_ieq(b,1,nir_u2u32(b,nir_channel(b,a,1))));
+            if (cs && a && op->count == 1 &&
+                (!strcmp(name,"air.is_uniform.v2i16") || !strcmp(name,"air.is_uniform.v2i32") ||
+                 !strcmp(name,"air.is_uniform.v4i16"))) {
+                res = nir_vote_ieq(b,1,nir_u2u32(b,nir_channel(b,a,0)));
+                for (unsigned j=1;j<a->num_components;j++)
+                    res = nir_iand(b,res,nir_vote_ieq(b,1,nir_u2u32(b,nir_channel(b,a,j))));
                 break;
             }
             if (cs && a && op->count == 1 && a->num_components == 1 &&
@@ -1095,7 +1118,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 res = nir_shuffle_xor(b,a,nir_u2u32(b,r));
                 break;
             }
-            if (cs && op->count == 2 && a && r && (!strcmp(name,"air.simd_shuffle_down.u.i16") || !strcmp(name,"air.simd_shuffle_down.u.v4i16") || !strcmp(name,"air.simd_shuffle_down.u.i32") || !strcmp(name,"air.simd_shuffle_down.v4f32") || !strcmp(name,"air.simd_shuffle_down.f32") || !strcmp(name,"air.simd_shuffle_down.v2f32"))) {
+            if (cs && op->count == 2 && a && r && (!strcmp(name,"air.simd_shuffle_down.s.i32") || !strcmp(name,"air.simd_shuffle_down.u.i16") || !strcmp(name,"air.simd_shuffle_down.u.v4i16") || !strcmp(name,"air.simd_shuffle_down.u.i32") || !strcmp(name,"air.simd_shuffle_down.v4f32") || !strcmp(name,"air.simd_shuffle_down.f32") || !strcmp(name,"air.simd_shuffle_down.v2f32"))) {
                 res = nir_shuffle_down(b,a,nir_u2u32(b,r));
                 break;
             }
@@ -1109,9 +1132,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 break;
             }
             if (cs && op->count == 2 && !strcmp(name,"air.simdgroup.barrier") &&
-                m->values[op->op0].const_i64 == 2 && m->values[op->op1].const_i64 == 4) {
+                m->values[op->op0].is_const && m->values[op->op1].is_const &&
+                (m->values[op->op0].const_i64 == 1 || m->values[op->op0].const_i64 == 2) &&
+                m->values[op->op1].const_i64 == 4) {
                 nir_barrier(b,.execution_scope=SCOPE_SUBGROUP,.memory_scope=SCOPE_SUBGROUP,
-                            .memory_semantics=NIR_MEMORY_ACQ_REL,.memory_modes=nir_var_mem_shared);
+                            .memory_semantics=NIR_MEMORY_ACQ_REL,
+                            .memory_modes=m->values[op->op0].const_i64 == 1 ? nir_var_mem_global : nir_var_mem_shared);
                 continue;
             }
             if (cs && ((op->count == 4 && !strcmp(name,"air.load.implicit_imageblock.v4f16")) ||
@@ -1361,11 +1387,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 continue;
             }
             if (cs && (binding || dynamic) && op->count == 6 && r && z &&
-                (!strcmp(name,"air.write_texture_2d_array.i16.s.v4i32") || !strcmp(name,"air.write_texture_2d_array.s.v4i32") || !strcmp(name,"air.write_texture_2d_array.u.v4i32") || !strcmp(name,"air.write_texture_2d_array.i16.u.v4i32") ||
+                (!strcmp(name,"air.write_texture_2d_array.i16.u.v4i16") || !strcmp(name,"air.write_texture_2d_array.i16.s.v4i32") || !strcmp(name,"air.write_texture_2d_array.s.v4i32") || !strcmp(name,"air.write_texture_2d_array.u.v4i32") || !strcmp(name,"air.write_texture_2d_array.i16.u.v4i32") ||
                  !strcmp(name,"air.write_texture_2d_array.i16.v4f16") || !strcmp(name,"air.write_texture_2d_array.v4f16") ||
                  !strcmp(name,"air.write_texture_2d_array.i16.v4f32") || !strcmp(name,"air.write_texture_2d_array.v4f32"))) {
                 nir_def *rgba = v[op->ids[3]], *lod = v[op->ids[4]];
                 if (!rgba || !lod || r->num_components != 2) return NULL;
+                if (strstr(name,".u.v4i16")) rgba=nir_u2u32(b,rgba);
                 nir_def *xy = nir_u2u32(b,r);
                 nir_image_store(b,nir_u2u32(b,a),
                     nir_vec4(b,nir_channel(b,xy,0),nir_channel(b,xy,1),nir_u2u32(b,z),nir_imm_int(b,0)),
@@ -1411,12 +1438,13 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             bool array2 = !vs && (!strcmp(name,"air.sample_texture_2d_array.v4f32") ||
                                  !strcmp(name,"air.sample_texture_2d_array.v4f16") ||
                                  !strcmp(name,"air.sample_texture_2d_array.s.v4i32") ||
+                                 !strcmp(name,"air.sample_texture_2d_array.u.v4i16") ||
                                  !strcmp(name,"air.sample_texture_2d_array.u.v4i32"));
             bool array = standalone && !strcmp(name,"air.sample_texture_1d_array.v4f32");
             bool one = array || (standalone && !strcmp(name,"air.sample_texture_1d.v4f32"));
             bool three = !vs && (!strcmp(name,"air.sample_texture_3d.v4f16") ||
                                          !strcmp(name,"air.sample_texture_3d.v4f32"));
-            if (!one && !three && !array2 && !(cs && (!strcmp(name,"air.sample_texture_2d.u.v4i32") || !strcmp(name,"air.sample_texture_2d.s.v4i32"))) && strcmp(name,"air.sample_texture_2d.v4f32") && strcmp(name,"air.sample_texture_2d.v4f16")) {
+            if (!one && !three && !array2 && !(cs && (!strcmp(name,"air.sample_texture_2d.s.v4i16") || !strcmp(name,"air.sample_texture_2d.u.v4i32") || !strcmp(name,"air.sample_texture_2d.s.v4i32"))) && strcmp(name,"air.sample_texture_2d.v4f32") && strcmp(name,"air.sample_texture_2d.v4f16")) {
                 res = math_call(b,name,op->count,a,r,z);
                 break;
             }
@@ -1458,7 +1486,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             const nm_bc_value_t *offset = &m->values[op->ids[4+array2]];
             if (!one && (!offset->is_const || offset->lanes[0] || offset->lanes[1] || (three && offset->lanes[2])))
                 nir_tex_instr_add_src(nir_def_as_tex(sample),nir_tex_src_offset,v[op->ids[4+array2]]);
-            agg[op->dst_val].field[0] = strstr(name,"f16") ? nir_f2f16(b,sample) : sample;
+            agg[op->dst_val].field[0] = strstr(name,"f16") ? nir_f2f16(b,sample) :
+                strstr(name,"v4i16") ? nir_u2u16(b,sample) : sample;
             program->sampled = true;
             continue;
         }

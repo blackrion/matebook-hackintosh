@@ -11,7 +11,7 @@ static IOSurfaceRef create_target(bool tiled) {
     if (!props) return NULL;
     CFStringRef keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
                           kIOSurfaceBytesPerRow, kIOSurfacePixelFormat};
-    int values[] = {SIDE, SIDE, RT_BPP, SIDE * RT_BPP, tiled ? 0 : RT_BPP == 8 ? 0x52476841 : 0x42475241}; // Tile4 is opaque storage, never advertise linear BGRA
+    int values[] = {SIDE, RT_HEIGHT, RT_BPP, SIDE * RT_BPP, tiled ? 0 : RT_BPP == 8 ? 0x52476841 : 0x42475241}; // Tile4 is opaque storage, never advertise linear BGRA
     for (unsigned i = 0; i < sizeof(values)/sizeof(values[0]); i++) {
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &values[i]);
         if (!n) { CFRelease(props); return NULL; }
@@ -46,7 +46,8 @@ typedef struct {
     void (*init_target)(void *);
     const uint8_t *resolve_commands;
     bool compute_resolve;
-    IOSurfaceRef yuv;
+    IOSurfaceRef input;
+    IOSurfaceRef overlay;
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -54,6 +55,10 @@ static bool counters_unchanged(void) {
     return !getenv("NM_COUNTER_BASE") ||
         system("python3 native-metal/tests/check_counters.py \"$NM_COUNTER_BASE\"") == 0;
 }
+
+#ifdef NM_OLED
+#include "oled_frames.h"
+#endif
 
 static int submit(const uint8_t *image, bool textured, bool tiled, const scene *test, bool compute) {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXe"));
@@ -87,7 +92,7 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     bool bound = false;
     unsigned imported = 0, targets = copy ? 3 : test->verify_mrt ? 2 : 1;
     // The IOSurface occupies the entire RT range. No shadow GEM backing.
-    const unsigned bo_size = textured && (!tiled || test->uniforms || test->yuv) ? RT : BYTES;
+    const unsigned bo_size = textured && (!tiled || test->uniforms || test->input) ? RT : BYTES;
     IOSurfaceRef io[3] = {0};
     void *pixels[3] = {0};
     if ((copy && (bo_size != RT || compute || tiled || test->verify_mrt)) ||
@@ -120,7 +125,8 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         bool opaque = copy ? j == 1 : tiled;
         io[j] = create_target(opaque);
         if (copy && io[j] && !opaque && IOSurfaceGetPixelFormat(io[j]) != 0x42475241) goto done;
-        if (!io[j] || (RT_BPP == 8 && (IOSurfaceGetPixelFormat(io[j]) != 0x52476841 ||
+        if (!io[j] || IOSurfaceGetWidth(io[j]) != SIDE || IOSurfaceGetHeight(io[j]) != RT_HEIGHT ||
+            (RT_BPP == 8 && (IOSurfaceGetPixelFormat(io[j]) != 0x52476841 ||
             IOSurfaceGetBytesPerElement(io[j]) != 8)) || IOSurfaceGetBytesPerRow(io[j]) != SIDE * RT_BPP ||
             IOSurfaceGetAllocSize(io[j]) < RT_BYTES || IOSurfaceLock(io[j], 0, NULL)) goto done;
         pixels[j] = IOSurfaceGetBaseAddress(io[j]);
@@ -136,10 +142,16 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         printf("IOSurface id=%u pitch=%zu MAP_USERPTR\n", IOSurfaceGetID(io[j]),
                IOSurfaceGetBytesPerRow(io[j]));
     }
-    if (test->yuv) {
-        void *base = IOSurfaceGetBaseAddress(test->yuv);
+    if (test->input) {
+        void *base = IOSurfaceGetBaseAddress(test->input);
         if (imported != 1 || !base || ((uintptr_t)base & 4095) ||
-            IOSurfaceGetAllocSize(test->yuv) < RT_BYTES || bind_surface(vm.vm_id,base,1)) goto done;
+            IOSurfaceGetAllocSize(test->input) < RT_BYTES || bind_surface(vm.vm_id,base,1)) goto done;
+        imported++;
+    }
+    if (test->overlay) {
+        void *base = IOSurfaceGetBaseAddress(test->overlay);
+        if (imported != 2 || !base || ((uintptr_t)base & 4095) ||
+            IOSurfaceGetAllocSize(test->overlay) < RT_BYTES || bind_surface(vm.vm_id,base,2)) goto done;
         imported++;
     }
     if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q)) { perror("EXEC_QUEUE_CREATE"); goto done; }
@@ -157,6 +169,9 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         .value = uf.timeline_value, .mask = ~0ull, .timeout = 2000000000ll,
         .exec_queue_id = q.exec_queue_id,
     };
+#ifdef NM_OLED
+    if (!oled_frames(&ex,&wait,&uf,sync,test->overlay ? 60 : 1)) goto done;
+#else
     for (unsigned pass = 0; pass < (test->resolve_commands ? 2u : 1u); pass++) {
         if (pass) {
             if (compute && !test->compute_resolve) {
@@ -188,6 +203,7 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         if (!counters_unchanged()) goto done;
         if ((copy && sync[2] != 1) || rc || sync[0] != uf.timeline_value || sync[1] != POST) goto done;
     }
+#endif
     if (test->verify_stencil) {
         cpu_clflush_range(mem + Z_OFFSET, SIDE * SIDE);
         if (!test->verify_stencil(mem + Z_OFFSET)) goto done;
