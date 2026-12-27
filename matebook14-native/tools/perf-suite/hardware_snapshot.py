@@ -113,11 +113,14 @@ def display_power(sc):
 def _media_line(baseline):
     dec, enc = baseline["decode"], baseline["encode"]
     av1 = enc["av1-vbr"]
+    direct = baseline.get("direct_h264") or {}
+    cbr = "/".join(str(enc.get(key, {}).get("kbps", "?")) for key in ("h264-cbr", "hevc-cbr"))
     return (f"VideoToolbox recorded {baseline['captured']} {baseline['device']} {baseline['build']} "
-            f"({baseline['status']}) | decode={dec['matched']}/{dec['frames']} | "
+            f"({baseline.get('scope', 'recorded run')}: {baseline['status']}) | decode={dec['matched']}/{dec['frames']} | "
             f"VBR kbit/s H.264={enc['h264-vbr']['kbps']} HEVC={enc['hevc-vbr']['kbps']} "
             f"target={enc['hevc-vbr']['target_kbps']} | AV1={av1['frames']}/{av1['submitted']} "
-            f"rate_status={av1['rate_status']}")
+            f"rate_status={av1['rate_status']} | CBR H.264/HEVC={cbr} kbit/s | "
+            f"direct H.264={direct.get('status', 'unverified')} OSStatus={direct.get('osstatus', '?')}")
 
 
 def recorded_media():

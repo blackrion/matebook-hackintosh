@@ -29,6 +29,8 @@ _COUNTER_SYSCTL_KEYS: tuple[str, ...] = (
     "debug.nmxaccel_vbl_unknown",
     "debug.nmxaccel_present_deadline",
     "debug.nmxaccel_depth",
+    "debug.nmxaccel_depth_stats",
+    "debug.intelxefb_frame_trace_summary",
     "debug.nmxaccel_present_window",
     "debug.nmxaccel_producer_summary",
     "debug.nmxaccel_color_unhandled",
@@ -36,6 +38,7 @@ _COUNTER_SYSCTL_KEYS: tuple[str, ...] = (
     "debug.intelxefb_panel_snapshot",
     "debug.intelxefb_psr_stats",
     "debug.intelxe.stats",
+    "debug.intelxe.waitlat_stats",
     "debug.intelxe.tlb_inring",
     "debug.intelxe.bind_async",
     "debug.intelxe.irq_wake",
@@ -68,6 +71,7 @@ def _re_str(pattern: str, text: str) -> str | None:
 
 
 _STEADY_FIELDS = ("pending", "ready", "phase_miss", "nophase_miss")
+_DEPTH_COUNTERS = ("promotions", "demotions", "grants", "reuse_waits", "reuse_timeouts", "boost_qualified")
 
 
 def _display_rates(row: dict[str, Any]) -> dict[str, Any]:
@@ -81,8 +85,13 @@ def _display_rates(row: dict[str, Any]) -> dict[str, Any]:
     # native_mac_gate counts all steady presents. Readiness is independent of phase.
     total = pending + ready if type(pending) is int and type(ready) is int else None
     misses = phase + other if type(phase) is int and type(other) is int else None
+    due, nophase = row.get("vbl_due"), row.get("vbl_nophase")
+    checked = due + nophase if type(due) is int and type(nophase) is int else None
     return {
-        "vbl_miss_pct": pct(row["vbl_miss"], row["vbl_total"]),
+        # vbl_unknown has no deadline. It contributes to coverage, never to
+        # the denominator for success or failure.
+        "vbl_checked": checked,
+        "vbl_miss_pct": pct(row["vbl_miss"], checked),
         "vbl_nophase_pct": pct(row["vbl_nophase"], row["vbl_total"]),
         "steady_total": total,
         "steady_phase_known": None,  # No per-group phase coverage counter.
@@ -108,10 +117,13 @@ def parse_counters(
                    for k in _STEADY_FIELDS})
     pw = sysctls.get("debug.nmxaccel_present_window", "")
     ps = sysctls.get("debug.nmxaccel_producer_summary", "")
+    depth = sysctls.get("debug.nmxaccel_depth_stats", "")
+    trace = sysctls.get("debug.intelxefb_frame_trace_summary", "")
     cstats = sysctls.get("debug.nmxaccel_color_stats", "")
     panel = sysctls.get("debug.intelxefb_panel_snapshot", "")
     psr = sysctls.get("debug.intelxefb_psr_stats", "")
     xe = sysctls.get("debug.intelxe.stats", "")
+    dispatch = sysctls.get("debug.intelxe.waitlat_stats", "")
     cs = sysctls.get("debug.flmhpm.cstate_info", "")
     smc = sysctls.get("debug.flmhpm.smc", "")
     hc = sysctls.get("debug.hc_stat", "")
@@ -137,6 +149,10 @@ def parse_counters(
             **timing,
             **_display_rates(timing),
             "depth": _int_or_none(sysctls.get("debug.nmxaccel_depth")),
+            "effective_depth": _re_int(r"\bdepth=(\d+)", depth),
+            "two_surfaces": _re_int(r"\btwo_surfaces=(\d+)", depth),
+            **{k: _re_int(rf"\b{k}=(\d+)\b", depth) for k in _DEPTH_COUNTERS},
+            **{k: _re_int(rf"\b{k}=(\d+)", trace) for k in ("pipe", "epoch", "scan_n", "flip_n")},
             "mark_p50_us": _re_int(r"mark n \d+ p50 (\d+)", pw),
             "mark_p99_us": _re_int(r"mark n \d+ p50 \d+ p95 \d+ p99 (\d+)", pw),
             "settled_after_deadline": _re_int(r"settled_after_deadline=(\d+)", ps),
@@ -168,6 +184,7 @@ def parse_counters(
             "surface_fences_attached": _re_int(r"surface fences: attached (\d+)", xe),
             "watchdog_bans": _re_int(r"bans \d+ \(watchdog (\d+)\)", xe),
             "last_ban": _re_str(r"(?m)^last_ban:\s+(.+)$", xe),
+            "dispatch_faults": _re_str(r"\bmtl_dispatch 1 faults (0x[0-9a-fA-F]+)", dispatch),
         },
         "power_cstate": {
             "cpu": _re_int(r"\bcpu=(\d+)", cs),
@@ -192,6 +209,8 @@ def parse_counters(
             "fg_p": int(fg_m.group(1)) if fg_m else None,
             "fg_e": int(fg_m.group(2)) if fg_m else None,
             "sleep_disabled": sleep_disabled,
+            "idle_sleep_minutes": _re_int(r"(?m)^\s*sleep\s+(\d+)\b", pmset_text),
+            "display_sleep_minutes": _re_int(r"(?m)^\s*displaysleep\s+(\d+)\b", pmset_text),
             "wifi_tx_mbps": wifi_tx,
             "wifi_nss": wifi_nss,
             "wifi_mcs": wifi_mcs,
@@ -202,10 +221,10 @@ def parse_counters(
 
 _COLOR_FIELDS = ("plane_gamma", "plane_gamma_id", "plane_gamma_ok", "degamma_ok", "plane_gamma_fail")
 _CUMULATIVE_FIELDS: dict[str, tuple[str, ...]] = {
-    "display_120hz": ("vbl_due", "vbl_miss", "vbl_nophase", "vbl_unknown", "vbl_total",
-                      *("steady_" + k for k in _STEADY_FIELDS)),
+    "display_120hz": ("vbl_due", "vbl_miss", "vbl_nophase", "vbl_unknown", "vbl_total", "scan_n", "flip_n",
+                      *_DEPTH_COUNTERS, *("steady_" + k for k in _STEADY_FIELDS)),
     "color_panel": ("color_unhandled", *_COLOR_FIELDS),
-    "gpu_sync": ("fallback_wakeups", "missed_irq", "tlb_roundtrips", "worker_execs", "ufence_execs", "surface_fences_attached"),
+    "gpu_sync": ("fallback_wakeups", "missed_irq", "watchdog_bans", "tlb_roundtrips", "worker_execs", "ufence_execs", "surface_fences_attached"),
     "power_cstate": ("pc2", "pc3", "pc6", "pc7", "pc8", "pc9", "pc10", "cc6", "cc7", "flmh_calls", "flmh_rescaled"),
     "sched_io": ("bg_e", "bg_p", "fg_p", "fg_e"),
 }
@@ -253,6 +272,9 @@ def diff_counters(before: dict[str, Any], after: dict[str, Any]) -> dict[str, An
             else:
                 deltas[f] = av - bv if av >= bv else "reset"
         if group == "display_120hz":
+            if any(a_grp.get(k) != b_grp.get(k) for k in ("pipe", "epoch")):
+                for key in ("scan_n", "flip_n"):
+                    deltas[key] = "reset"
             # A change in available buckets or a reset invalidates the aggregate.
             buckets = ("vbl_due", "vbl_nophase", "vbl_unknown")
             if any((b_grp.get(k) is None) != (a_grp.get(k) is None) for k in buckets):
@@ -287,8 +309,13 @@ def parse_boottime_epoch(raw: str | None) -> float | None:
 
 def classify_diagnostic_name(name: str) -> str | None:
     low = name.lower()
-    if low.endswith(".panic") or "panic" in low:
+    # .contents.panic is an attachment manifest, not another incident.
+    if low.startswith("."):
+        return None
+    if low.endswith(".panic") or (low.startswith(("panic-full-", "panic-base-")) and low.endswith(".ips")):
         return "panic"
+    if low.startswith("windowserver-") and low.endswith(".ips"):
+        return "ws_ips"
     if name.endswith(".shutdownStall"):
         return "shutdown_stall"
     if name.endswith((".hang", ".spin")):
@@ -308,44 +335,64 @@ def collect_diagnostics(
     now = time.time() if now is None else now
     cut_24h = now - 86400.0
     cut_7d = now - 7.0 * 86400.0
-    keys = ("panic", "shutdown_stall", "hang_spin", "ws_cpu", "other_cpu")
+    keys = ("panic", "shutdown_stall", "hang_spin", "ws_cpu", "ws_ips", "other_cpu")
     since_boot = {k: 0 for k in keys}
     last_24h = {k: 0 for k in keys}
     last_7d = {k: 0 for k in keys}
-    latest_events: list[tuple[float, str, str]] = []
+    latest_events: list[tuple[float, str, str, float]] = []
 
-    for base in dirs:
-        if not base.is_dir():
-            continue
+    scanned = 0
+    errors = 0
+    seen: set[str] = set()
+    for base in (p for root in dirs for p in (root, root / "Retired")):
         try:
             with os.scandir(base) as it:
                 for entry in it:
-                    if not entry.is_file():
+                    if entry.name in seen or not entry.is_file(follow_symlinks=False):
                         continue
                     kind = classify_diagnostic_name(entry.name)
                     if kind is None:
                         continue
                     try:
-                        mtime = entry.stat().st_mtime
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
                     except OSError:
+                        errors += 1
                         continue
-                    if boot_epoch is not None and mtime >= boot_epoch:
+                    seen.add(entry.name)
+                    # A report can be re-symbolicated or retired after a reboot.
+                    # Use its local timestamp when available, never the move time.
+                    match = re.search(r"[-_](\d{4}-\d{2}-\d{2}-\d{6})(?=[_.])", entry.name)
+                    when = mtime
+                    if match:
+                        try:
+                            when = time.mktime(time.strptime(match[1], "%Y-%m-%d-%H%M%S"))
+                        except (OverflowError, ValueError):
+                            pass
+                    if when > now:
+                        continue
+                    if boot_epoch is not None and when >= boot_epoch:
                         since_boot[kind] += 1
-                    if mtime >= cut_24h:
+                    if when >= cut_24h:
                         last_24h[kind] += 1
-                    if mtime >= cut_7d:
+                    if when >= cut_7d:
                         last_7d[kind] += 1
-                        latest_events.append((mtime, kind, entry.name))
-        except OSError:
+                        latest_events.append((when, kind, entry.name, mtime))
+                scanned += 1
+        except FileNotFoundError:
             continue
+        except OSError:
+            errors += 1
 
     latest_events.sort(reverse=True)
     return {
         "boot_epoch": boot_epoch,
+        "directories_scanned": scanned,
+        "scan_errors": errors,
         "since_boot": since_boot,
         "last_24h": last_24h,
         "last_7d": last_7d,
-        "latest": [{"kind": k, "name": n, "mtime": round(t, 1)} for t, k, n in latest_events[:5]],
+        "latest": [{"kind": k, "name": n, "event_epoch": t, "mtime": round(m, 1)}
+                   for t, k, n, m in latest_events[:5]],
     }
 
 
@@ -358,6 +405,15 @@ def collect_counters() -> dict[str, Any]:
     # Non-interactive sudo -n wdutil info (~190ms) avoids 20s system_profiler stall; silently omitted if unavailable.
     wdutil_text = _run_quick(["sudo", "-n", "wdutil", "info"], timeout=2.0)
     data = parse_counters(sysctls, pmset_text=pmset_text, wdutil_text=wdutil_text)
+    gpu = data["gpu_sync"]
+    if gpu["watchdog_bans"] and not gpu["last_ban"]:
+        # Older builds retain the queue class and reason only in the GuC log.
+        # Do not copy unrelated kernel logs into field reports.
+        events = _run_quick(["sudo", "-n", "sysctl", "-n", "debug.intelxe.g2h"])
+        bans = [line for line in events.splitlines()
+                if line.startswith("job timeout: queue guc_id ") and ": banned" in line]
+        if bans:
+            gpu["last_ban"] = bans[-1]
     boot_epoch = parse_boottime_epoch(sysctls.get("kern.boottime"))
     data["diagnostics"] = collect_diagnostics(boot_epoch)
     data["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
@@ -368,11 +424,13 @@ def _format_timing(row: dict[str, Any]) -> str:
     def percent(key):
         return f"{row[key]}%" if row.get(key) is not None else "n/a"
 
-    total = row.get("vbl_total", row.get("vbl_due"))
+    total = row.get("vbl_checked")
     text = f"vbl_miss={row['vbl_miss']}/{total if total is not None else 'n/a'} ({percent('vbl_miss_pct')}"
     if row.get("vbl_nophase") is not None:
         text += f", nophase={percent('vbl_nophase_pct')}"
     text += ")"
+    if row.get("vbl_unknown") != 0:
+        text += f" unchecked={row.get('vbl_unknown') if row.get('vbl_unknown') is not None else 'n/a'}"
     if row.get("steady_total") is not None and row.get("steady_phase_miss") is not None:
         text += (f" steady_phase_miss={row['steady_phase_miss']}/{row['steady_total']}"
                  f" ({percent('steady_phase_miss_pct')}) steady_miss={percent('steady_miss_pct')}")
@@ -387,13 +445,15 @@ def format_compact(data: dict[str, Any], delta: dict[str, Any] | None = None) ->
     s = data["sched_io"]
     deep_pc = {True: "NONZERO", False: "0", None: "unknown"}[p["deep_pc_nonzero"]]
     lines = [
-        f"120hz  : {_format_timing(d)} depth={d['depth']} mark_p50/99={d['mark_p50_us']}/{d['mark_p99_us']}us late_prod={d['settled_after_deadline']}/{d['paired']}",
+        f"120hz  : {_format_timing(d)} depth_mode={d['depth']} effective={d.get('effective_depth')} mark_p50/99={d['mark_p50_us']}/{d['mark_p99_us']}us late_prod={d['settled_after_deadline']}/{d['paired']}",
         f"color  : bpc={c['bpc']} dither={c['dither']} plane10={c['plane10']} bpc10={c['bpc10_active']}({c['bpc10_reason']}) unhandled={c['color_unhandled']} psr={c['psr_enabled']}(rdy={c['psr2_ready']}) fbc={c['fbc']} dmc={c['dmc_ver']}",
         f"gpu    : fallback={g['fallback_wakeups']} missed_irq={g['missed_irq']} tlb_rt={g['tlb_roundtrips']}({g['tlb_mean_us']}us) worker={g['worker_execs']} knobs=tlb:{g['tlb_inring']}/bind:{g['bind_async']}/irqw:{g['irq_wake']}/uf:{g['ufence_execs']}"
         + (f" wd_ban={g['watchdog_bans']}" if g.get("watchdog_bans") else ""),
         f"power  : e2_lim={p['e2_lim']} pc2={p['pc2']} pc3-10={deep_pc} cc6/7={p['cc6']}/{p['cc7']} pkg/ia/gt={p['p_pkg_mw']}/{p['p_ia_mw']}/{p['p_gt_mw']}mW {p['pkg_temp_c']}C fan={p['fan0_rpm']}/{p['fan1_rpm']} flmh={p['flmh_calls']}",
-        f"sched  : hc_boost={s['hc_boost']} bg_E/P={s['bg_e']}/{s['bg_p']} fg_P/E={s['fg_p']}/{s['fg_e']} sleep_dis={s['sleep_disabled']} wifi={s['wifi_tx_mbps']}Mbps(NSS={s['wifi_nss']},MCS={s['wifi_mcs']},{s['wifi_channel']})",
+        f"sched  : hc_boost={s['hc_boost']} bg_E/P={s['bg_e']}/{s['bg_p']} fg_P/E={s['fg_p']}/{s['fg_e']} sleep_dis={s['sleep_disabled']} idle/display_min={s.get('idle_sleep_minutes')}/{s.get('display_sleep_minutes')} wifi={s['wifi_tx_mbps']}Mbps(NSS={s['wifi_nss']},MCS={s['wifi_mcs']},{s['wifi_channel']})",
     ]
+    if g.get("dispatch_faults"):
+        lines[2] += f" dispatch_faults={g['dispatch_faults']}"
     if delta is not None:
         dd, dc, dg, dp = delta["display_120hz"], delta["color_panel"], delta["gpu_sync"], delta["power_cstate"]
         lines.append(

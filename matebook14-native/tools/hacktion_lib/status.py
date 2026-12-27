@@ -258,36 +258,44 @@ def _loaded_kexts_fast() -> dict[str, tuple[str, str]] | None:
         return None
 
 
-def _verify_windowserver_nvmtl(nvmtl_bin: Path) -> tuple[str, bool]:
-    """Check whether WindowServer currently maps the exact on-disk NVMTLDriver vnode."""
-    if not nvmtl_bin.is_file():
-        return "disk-missing", False
-    try:
-        st = nvmtl_bin.stat()
-        disk_node = f"{st.st_dev}:{st.st_ino}"
-    except OSError:
-        return "disk-unreadable", False
-
+def _windowserver_images(paths: list[Path]) -> dict[Path, tuple[str, bool]]:
+    """A plugin can match while its already mapped Vulkan library has changed on disk."""
     rc, pid_out = _capture(["pgrep", "-x", "WindowServer"], timeout=4)
     pid = pid_out.strip()
     if rc != 0 or not pid.isdigit():
-        return "unknown (WindowServer pid unavailable)", False
+        return dict.fromkeys(paths, ("unknown (WindowServer pid unavailable)", False))
 
-    rc, lsof_out = _capture(["lsof", "-nP", "-a", "-p", pid, "-d", "txt", "-FfDin"], timeout=6)
+    cmd = ["/usr/sbin/lsof", "-nP", "-a", "-p", pid, "-d", "txt", "-FfDin"]
+    rc, lsof_out = _capture(cmd, timeout=6)
     if rc != 0 or "\nftxt\n" not in lsof_out:
-        return "unverified (lsof restricted without root)", False
+        # WindowServer runs as another user. Only query its mapped files, and
+        # never prompt for privileges or persist any other process paths.
+        rc, lsof_out = _capture(["/usr/bin/sudo", "-n", *cmd], timeout=6)
+    if rc != 0 or "\nftxt\n" not in lsof_out:
+        return dict.fromkeys(paths, ("unverified (lsof restricted without root)", False))
 
-    mapped_nodes: set[str] = set()
+    nodes = {str(path): set() for path in paths}
     for rec in lsof_out.split("\nftxt\n")[1:]:
         fields = {ln[0]: ln[1:] for ln in rec.splitlines() if ln}
-        if fields.get("n") != str(nvmtl_bin):
+        name = fields.get("n")
+        if name not in nodes:
             continue
         dev_hex, ino = fields.get("D", ""), fields.get("i", "")
         if re.fullmatch(r"0x[0-9a-fA-F]+", dev_hex) and ino.isdigit():
-            mapped_nodes.add(f"{int(dev_hex, 16)}:{ino}")
+            nodes[name].add(f"{int(dev_hex, 16)}:{ino}")
+    return {path: _vnode_state(path, nodes[str(path)]) for path in paths}
 
+
+def _vnode_state(path: Path, mapped_nodes: set[str]) -> tuple[str, bool]:
+    try:
+        st = path.stat()
+        disk_node = f"{st.st_dev}:{st.st_ino}"
+    except FileNotFoundError:
+        return "disk-missing", False
+    except OSError:
+        return "disk-unreadable", False
     if not mapped_nodes:
-        return "unverified (not visible in non-root lsof)", False
+        return "unverified (mapping not found)", False
     if len(mapped_nodes) == 1 and disk_node in mapped_nodes:
         return f"verified-vnode ({disk_node})", False
     return f"vnode-mismatch ({sorted(mapped_nodes)} != {disk_node})", True
@@ -299,13 +307,15 @@ def _collect_driver_uuids() -> list[dict[str, Any]]:
         "NMXAccel": Path("/Library/Extensions/NMXAccel.kext/Contents/MacOS/NMXAccel"),
         "NMXAGDC": Path("/Library/Extensions/NMXAGDC.kext/Contents/MacOS/NMXAGDC"),
     }
-    nvmtl_bin = Path("/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver")
+    user_images = {
+        "NVMTLDriver.bundle": Path("/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"),
+        "libvulkan_intel.dylib": Path("/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"),
+    }
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         fut_fast = pool.submit(_loaded_kexts_fast)
-        fut_ws = pool.submit(_verify_windowserver_nvmtl, nvmtl_bin)
-        fut_uuids = {name: pool.submit(_disk_uuid, path) for name, path in disk_targets.items()}
-        fut_nvmtl_uid = pool.submit(_disk_uuid, nvmtl_bin)
+        fut_ws = pool.submit(_windowserver_images, list(user_images.values()))
+        fut_uuids = {name: pool.submit(_disk_uuid, path) for name, path in {**disk_targets, **user_images}.items()}
 
         loaded_map = fut_fast.result()
         if loaded_map is None:
@@ -317,9 +327,8 @@ def _collect_driver_uuids() -> list[dict[str, Any]]:
                     bundle_id, ver, uid = m.group(1), m.group(2), m.group(3).upper()
                     loaded_map[bundle_id.split(".")[-1]] = (ver, uid)
 
-        ws_state, ws_drift = fut_ws.result()
+        images = fut_ws.result()
         disk_uuids = {name: fut.result() for name, fut in fut_uuids.items()}
-        nvmtl_uid = fut_nvmtl_uid.result()
 
     platform_name = "FLMHPlatform" if "FLMHPlatform" in loaded_map else "FLMHHybridPM"
     targets = [
@@ -349,14 +358,13 @@ def _collect_driver_uuids() -> list[dict[str, Any]]:
             "drift": drift,
         })
 
-    rows.append({
-        "component": "NVMTLDriver.bundle",
-        "location": "/Library/GPUBundles",
-        "loaded_version": "userspace",
-        "loaded_uuid": ws_state,
-        "disk_uuid": nvmtl_uid,
-        "drift": ws_drift,
-    })
+    for name, path in user_images.items():
+        ws_state, ws_drift = images[path]
+        rows.append({
+            "component": name, "location": "/Library/GPUBundles", "process": "WindowServer",
+            "loaded_version": "userspace", "loaded_uuid": ws_state, "disk_uuid": disk_uuids[name],
+            "drift": ws_drift,
+        })
     return rows
 
 
@@ -524,7 +532,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     print("\n--- Loaded vs Disk Driver Identity ---")
     for d in data["drivers"]:
-        flag = " [DRIFT: reboot/deploy needed]" if d["drift"] else ""
+        flag = (" [DRIFT: WindowServer maps a different file]" if d.get("process") == "WindowServer"
+                else " [DRIFT: kernel and disk UUIDs differ]") if d["drift"] else ""
         print(
             f"  {d['component']:<20} ver={d['loaded_version']:<10} "
             f"loaded={d['loaded_uuid']}  disk={d['disk_uuid']}{flag}"

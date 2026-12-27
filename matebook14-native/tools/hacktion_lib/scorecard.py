@@ -93,7 +93,7 @@ def archived_media(raw):
                 covered=len(DECODE_VARIANTS.intersection(variants)), expected=len(DECODE_VARIANTS)),
                 encode={key: select(value, "frames submitted kbps target_kbps rate_status")
                         for key, value in encode.items() if isinstance(value, dict)},
-                gaps=raw.get("gaps", []))
+                direct_h264=raw.get("direct_h264"), scope=raw.get("scope"), gaps=raw.get("gaps", []))
 
 
 def build_scorecard(sc, *, interfaces=None, records=None):
@@ -108,7 +108,7 @@ def build_scorecard(sc, *, interfaces=None, records=None):
     timing = counters["display_120hz"]
     # Never infer complete phase coverage from a legacy counter subset.
     if any(timing[k] is None for k in ("vbl_due", "vbl_nophase", "vbl_unknown")):
-        for key in ("vbl_total", "vbl_miss_pct", "vbl_nophase_pct"):
+        for key in ("vbl_total", "vbl_checked", "vbl_miss_pct", "vbl_nophase_pct"):
             timing.pop(key, None)
     scan = re.search(r"period \d+ ns \((\d{1,4}(?:\.\d+)?) Hz\)", sc.get("debug.intelxefb_pacing", ""))
     tile = hardware.fields(sc.get("debug.intelxefb_tile4_stats", ""))
@@ -136,14 +136,18 @@ def build_scorecard(sc, *, interfaces=None, records=None):
     pending_display = []
     if psr.get("psr2_active") != 1 or dmc.get("dc_state_en") in (None, "00000000"):
         pending_display.append("PSR2 / DC5–6 与 VRR 互斥待 USB 启动验证")
-    if not all(counters["gpu_sync"].get(k) == 1 for k in ("tlb_inring", "bind_async", "irq_wake")):
-        pending_display.append("新内核提交、绑定与 IRQ 路径待联合验证")
     display_gaps = ["实体 Mac 同负载帧节奏、切模及长期错帧率"]
+    sync = counters["gpu_sync"]
+    if (sync.get("tlb_inring"), sync.get("bind_async"), sync.get("irq_wake")) != (1, 2, 1):
+        display_gaps.append("TLB、绑定与中断唤醒未处于 7D55 默认组合，需核对运行参数与保护回退")
+    if sync.get("watchdog_bans"):
+        display_gaps.append(f"本次启动 GPU 看门狗已封禁 {sync['watchdog_bans']} 个队列")
     if records.get("pacing", {}).get("locked") is True:
         display_gaps.insert(0, LOCKED)
     elif not records.get("pacing", {}).get("shown"):
         display_gaps.insert(0, "无可见呈现记录，" + LOCKED)
-    compute_gaps = ["HDR10、P3、PQ、HLG 首帧元数据与实体 Mac 媒体对照"]
+    compute_gaps = ["HDR10、P3、PQ、HLG 首帧元数据与实体 Mac 媒体对照",
+                    "本次快照未测试普通进程直接启动 VideoToolbox"]
     if records.get("pixel", {}).get("passed") != 21:
         compute_gaps.append("本次未提供完整通过的 21 项像素记录")
     compute_gaps.append("更多应用的冷首帧与零 LLVM 覆盖" if "cold" in records else "未导入冷首帧与零 LLVM 实测")
@@ -160,7 +164,7 @@ def build_scorecard(sc, *, interfaces=None, records=None):
         "compute": ruler(dict(hdr=select(hdr, "ready active rgha_flips sdp_on aux_hdr_on"),
                               color=select(hardware.fields(sc.get("debug.nmxaccel_color_stats", "")),
                                            "tx_l10r tx_rgha degamma_ok degamma_fail")),
-                         ["HEVC / AV1 码控待重建 ANV 并复测，单独重启不足以验证"],
+                         [],
                          compute_gaps),
         "cpu": ruler(dict(scheduler=sc.get("kern.sched"), physical=number("hw.physicalcpu"),
                           logical=number("hw.logicalcpu"), nperflevels=number("hw.nperflevels"),
@@ -294,7 +298,7 @@ def compact(data):
         f"图形 / 120 Hz        {show(g,'scan_hz')} Hz  bpc/10bit/DPT {show(panel,'bpc','bpc10_active')}/"
         f"{show(g.get('tile4',{}),'dpt_enabled')}  色彩未处理 {show(panel,'color_unhandled')}  "
         f"退休 live/late {show(retire,'retired_live','retired_late')}",
-        f"                     VBL 错帧 {show(timing,'vbl_miss','vbl_total')}  "
+        f"                     VBL 逾期/已检查 {show(timing,'vbl_miss','vbl_checked')}  模式/实际队列深度 {show(timing,'depth','effective_depth')}  "
         f"mark P50/P99 {show(timing,'mark_p50_us','mark_p99_us')} µs  "
         f"held/ineffective {show(g.get('boost',{}),'held','ineffective')}",
         f"计算 / 媒体          HDR ready/active {show(compute.get('hdr',{}),'ready','active')}  "
@@ -318,9 +322,11 @@ def compact(data):
     if "media" in saved:
         media = saved["media"]
         decode, encode = media["decode"], media["encode"]
+        direct = media.get("direct_h264") or {}
         lines.append(f"  媒体 {media['captured']}  硬解覆盖 {show(decode,'covered','expected')}，匹配 {show(decode,'matched','frames')}  "
-                     f"HEVC VBR 实际/目标 {show(encode.get('hevc-vbr',{}),'kbps','target_kbps')} kbit/s  "
-                     f"AV1 {show(encode.get('av1-vbr',{}),'frames','submitted')}  总门禁 {media['status']}")
+                     f"H.264 / HEVC CBR {show(encode.get('h264-cbr',{}),'kbps')} / {show(encode.get('hevc-cbr',{}),'kbps')} kbit/s  "
+                     f"AV1 {show(encode.get('av1-vbr',{}),'frames','submitted')}  "
+                     f"{media.get('scope') or '历史测试'} {media['status']}  直接启动 H.264 OSStatus {show(direct,'osstatus')}")
     else:
         lines.append("  硬解与码控基线未测")
     lines.append("  像素 " + (show(saved["pixel"], "passed", "cases") if "pixel" in saved else "未导入") +

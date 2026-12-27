@@ -20,6 +20,8 @@ from hacktion_lib.counters import cmd_counters, diff_counters, format_compact, p
 
 SAMPLE_SYSCTLS = {
     "debug.nmxaccel_vbl_due": "88307",
+    "debug.nmxaccel_vbl_nophase": "0",
+    "debug.nmxaccel_vbl_unknown": "0",
     "debug.nmxaccel_vbl_miss": "49764",
     "debug.nmxaccel_depth": "0",
     "debug.nmxaccel_present_window": (
@@ -72,12 +74,12 @@ class CountersTest(unittest.TestCase):
         }
         before = parse_counters(raw)
         row = before["display_120hz"]
-        for key, value in dict(vbl_total=100, vbl_miss_pct=30, vbl_nophase_pct=25,
+        for key, value in dict(vbl_total=100, vbl_checked=95, vbl_miss_pct=31.58, vbl_nophase_pct=25,
                                steady_pending=60, steady_ready=20, steady_phase_miss=16,
                                steady_nophase_miss=4, steady_phase_miss_pct=20,
                                steady_miss_pct=25).items():
             self.assertEqual(row[key], value)
-        self.assertIn("vbl_miss=30/100 (30.0%, nophase=25.0%)", format_compact(before))
+        self.assertIn("vbl_miss=30/95 (31.58%, nophase=25.0%) unchecked=5", format_compact(before))
         raw.update({"debug.nmxaccel_vbl_due": "76", "debug.nmxaccel_vbl_miss": "32",
                     "debug.nmxaccel_vbl_nophase": "28", "debug.nmxaccel_vbl_unknown": "6",
                     "debug.nmxaccel_present_deadline":
@@ -86,13 +88,13 @@ class CountersTest(unittest.TestCase):
         delta = diff_counters(before, after)
         d = delta["display_120hz"]
         self.assertEqual(d["vbl_total"], 10)
-        self.assertEqual(d["vbl_miss_pct"], 20)
+        self.assertEqual(d["vbl_miss_pct"], 22.22)
         self.assertEqual(d["vbl_nophase_pct"], 30)
         self.assertEqual(d["steady_phase_miss_pct"], 12.5)
         self.assertEqual(d["steady_miss_pct"], 25)
         text = format_compact(after, delta)
         self.assertEqual(len(text.splitlines()), 6)
-        self.assertIn("vbl_miss=2/10 (20.0%, nophase=30.0%)", text)
+        self.assertIn("vbl_miss=2/9 (22.22%, nophase=30.0%) unchecked=1", text)
         self.assertIn("steady_phase_miss=1/8 (12.5%)", text)
 
     def test_zero_due_and_bucket_reset(self):
@@ -106,6 +108,8 @@ class CountersTest(unittest.TestCase):
         self.assertIsNone(d["vbl_miss_pct"])
 
     def test_legacy_snapshot_missing_coverage(self):
+        due_only = parse_counters({"debug.nmxaccel_vbl_due": "10", "debug.nmxaccel_vbl_miss": "2"})
+        self.assertIsNone(due_only["display_120hz"]["vbl_miss_pct"])
         old = {"display_120hz": {"vbl_due": 20, "vbl_miss": 3, "vbl_miss_pct": 15.0}}
         after = parse_counters({"debug.nmxaccel_vbl_due": "30", "debug.nmxaccel_vbl_miss": "5",
                                 "debug.nmxaccel_vbl_nophase": "10",

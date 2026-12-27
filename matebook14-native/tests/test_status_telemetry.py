@@ -37,6 +37,24 @@ def sample():
 
 
 class StatusTelemetry(unittest.TestCase):
+    def test_windowserver_identity_needs_an_exact_mapping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            driver = Path(directory)/"NVMTLDriver"
+            driver.touch()
+            icd = Path(directory)/"libvulkan_intel.dylib"
+            icd.touch()
+            stat = driver.stat()
+            for delta, expected in ((0, False), (1, True)):
+                data = f"p204\nftxt\nD{stat.st_dev:#x}\ni{stat.st_ino+delta}\nn{driver}\n"
+                data += f"ftxt\nD{stat.st_dev:#x}\ni{icd.stat().st_ino+1}\nn{icd}\n"
+                with patch.object(status, "_capture", side_effect=[(0, "204"), (1, ""), (0, data)]) as run:
+                    result = status._windowserver_images([driver, icd])
+                    name, drift = result[driver]
+                self.assertTrue(result[icd][1])
+                self.assertEqual(drift, expected)
+                self.assertTrue(name.startswith("vnode-mismatch" if expected else "verified-vnode"))
+                self.assertEqual(run.call_args.args[0][:2], ["/usr/bin/sudo", "-n"])
+
     def test_one_batch_preserves_multiline_and_raw_zero(self):
         raw = "\n".join(f"{k}: {v}" for k, v in sample().items())
         with patch.object(status, "_capture", return_value=(0, raw)) as capture:
@@ -122,9 +140,9 @@ class StatusTelemetry(unittest.TestCase):
         self.assertEqual(data["telemetry"], hw.telemetry(sample()))
         self.assertEqual(data["cpu_power"]["smc_domains"]["p_pkg"]["status"], "unverified")
         baseline = data["telemetry"]["videotoolbox_baseline"]
-        self.assertEqual(baseline["status"], "failed")
-        self.assertEqual(baseline["decode"]["matched"], 840)
-        self.assertEqual(baseline["encode"]["av1-vbr"]["rate_status"], -12900)
+        self.assertEqual(baseline, json.loads(hw.MEDIA_BASELINE.read_text()))
+        self.assertIn("direct H.264", hw._media_line(baseline))
+        self.assertIn(str(baseline["encode"]["hevc-cbr"]["kbps"]), hw._media_line(baseline))
 
     def test_missing_or_invalid_archive_does_not_break_live_status(self):
         for raw in ("?", "{}", '{"device":"8086:7D55","encode":{}}'):
@@ -153,7 +171,7 @@ class StatusTelemetry(unittest.TestCase):
                 self.assertEqual(gate.live(fast=True), 1)
             report = json.loads((Path(directory) / "report.json").read_text())
             self.assertIn("diagnostic UMA", out.getvalue())
-            self.assertEqual(report["telemetry"]["videotoolbox_baseline"]["status"], "failed")
+            self.assertEqual(report["telemetry"]["videotoolbox_baseline"], hw.recorded_media())
             self.assertEqual(report["status"], "UNVERIFIED")
             self.assertEqual(len(report["dimensions"]), 8)
             self.assertEqual(report["dimensions"][2]["checks"]["VideoToolbox"]["status"], "PASS")
