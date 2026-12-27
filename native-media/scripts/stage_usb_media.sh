@@ -34,11 +34,14 @@ if grep -Ei 'libav(codec|util|format)|ffmpeg|vulkan|libanv|Metal|_MTL|LLVM|GPUCo
 fi
 "$release/host" "$stage/$bin" | tee offline.txt
 grep -Fx "gpu_bundle_is_path_trusted=0 $stage/$bin" offline.txt
+grep -Fx "offline concurrent 4x100 shared/private PASS" offline.txt
 for route in "AVC ENC 84/84" "AVC PAK 84/84" "HEVC Encode Main 122/122" "HEVC Encode Main10 122/122"; do
     grep -Fx "offline AVD $route DWORD PASS" offline.txt
 done
 cat >REVIEW.txt <<'TXT'
 XeVADriver.bundle · 8086:7D55 · Tahoe 25G342 · 仅供机主离线审阅
+Stage 2k 离线复核共享和独立会话 4×100 轮，构建日志含 ASan/UBSan、TSan 与 release。
+私有 GT1 实例参数不扩充 Apple 能力表。VCS0、VCS1、VECS0 真机仅允许 MI 标记测试。
 此目录未安装到系统或写入 USB。签名为 ad-hoc。请在本目录执行 shasum -a 256 -c SHA256SUMS。
 核对 exports.txt、deps.txt、signature.txt 和 offline.txt。信任函数在临时 Mach-O 路径返回 0，
 不能据此推断系统自动发现、安装许可或硬件解码可用。仅隔离宿主支持私有 XE_REPLAY 协议。

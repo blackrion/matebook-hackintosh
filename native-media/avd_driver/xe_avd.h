@@ -26,7 +26,8 @@ typedef struct { void *context; uint32_t key, value; } xe_param;
 typedef struct {
     uint32_t engine;
     uint32_t magic;
-    uint64_t reserved;
+    uint32_t instance; // XE_MFX only: GT1 VCS0 or VCS1
+    uint32_t signature;
     IOSurfaceRef surface;
 } xe_transfer;
 _Static_assert(offsetof(xe_transfer, surface) == 16, "HEVC surface");

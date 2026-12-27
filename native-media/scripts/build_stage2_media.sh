@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if (( $# > 1 )) || [[ -n ${1:-} && $1 != --offline ]]; then exit 64; fi
 export PYTHONDONTWRITEBYTECODE=1
 root=/tmp/native-media-proto
 mkdir -p "$root"
 out=$(mktemp -d "$root/run.XXXXXXXX")
 echo "Evidence $out"
 cc=(clang -std=c11 -arch x86_64 -O2 -Wall -Wextra -Werror)
-./hacktion counters | tee "$out/before"
+python3 -B native-media/scripts/counters.py | tee "$out/before"
 "${cc[@]}" native-media/vdbox/test.c -o "$out/test"
 "$out/test"
 src=${MESA_SRC:-/tmp/mesa-brw-src}/src
@@ -72,6 +73,9 @@ python3 native-media/vdbox/gt1_truth.py ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC"}  
 python3 native-media/vdbox/verify.py "$out" ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC"}
 "${cc[@]}" native-media/vdbox/vt_reference.c -framework VideoToolbox -framework CoreMedia \
     -framework CoreVideo -framework CoreFoundation -o "$out/vt_reference"
+"${cc[@]}" "$vdbox/vt_encode_reference.c" -framework VideoToolbox -framework CoreMedia \
+    -framework CoreVideo -framework CoreFoundation -o "$out/vt_encode_reference"
+"$out/vt_encode_reference" | tee "$out/vt-encode.log"
 "$out/vt_reference" < "$out/frame.264" | tee "$out/vt.log"
 "$out/vt_reference" av1 | tee "$out/av1.log"
 python3 "$vdbox/hevc_frame.py" > "$out/frame.265"
@@ -83,8 +87,8 @@ python3 "$vdbox/verify_encode.py" "$out"
 "$out/vt_reference" main10 < "$out/pak-main10.265" | tee "$out/pak-main10.log"
 "${cc[@]}" -Iintelxe-mtl/kernel/IntelXe/uapi native-media/xe_media/media_engines_live.c \
     -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/media"
-otool -L "$out"/{test,test_encode,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,media} | tee "$out/deps"
-nm -u "$out"/{test,test_encode,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,media} > "$out/imports"
+otool -L "$out"/{test,test_encode,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,vt_encode_reference,media} | tee "$out/deps"
+nm -u "$out"/{test,test_encode,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,vt_encode_reference,media} > "$out/imports"
 deny='libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCompiler'
 if grep -Ei "$deny|_MTL" "$out/deps" "$out/imports"; then exit 1; fi
 cache=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h
@@ -93,13 +97,18 @@ ipsw dyld extract "$cache" VideoToolbox --no-locals -o "$out"
 python3 native-media/gva_whitelist/probe.py "$out/AppleGVA" "$out/VideoToolbox" | tee "$out/gva"
 python3 -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 
+if [[ ${1:-} == --offline ]]; then
+    echo "Offline commands, VT references and GVA predicates PASS (live dyld audit not run)"
+    exit 0
+fi
+
 # Reproduce transitive loads with an empty program on the same OS.
 echo 'int main(void) { return 0; }' | "${cc[@]}" -x c - -framework IOKit -o "$out/control"
 DYLD_PRINT_LIBRARIES=1 "$out/control" 2>"$out/control.dyld"
-./hacktion counters > "$out/pre-live"
+python3 -B native-media/scripts/counters.py > "$out/pre-live"
 status=0
 DYLD_PRINT_LIBRARIES=1 "$out/media" --live 2>"$out/media.dyld" | tee "$out/live" || status=$?
-./hacktion counters | tee "$out/after"
+python3 -B native-media/scripts/counters.py | tee "$out/after"
 if (( status )); then tail -20 "$out/media.dyld"; exit "$status"; fi
 python3 - "$out" <<'PY'
 import re

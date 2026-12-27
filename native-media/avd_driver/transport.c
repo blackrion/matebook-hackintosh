@@ -13,7 +13,7 @@
 enum { BATCH = 0x100000, IMAGE = 0x200000, OUTPUT = 0x300000 };
 struct xe_device {
     io_connect_t client;
-    struct drm_xe_engine_class_instance targets[2];
+    struct drm_xe_engine_class_instance targets[3];
     bool failed;
 };
 struct xe_job {
@@ -83,12 +83,15 @@ xe_device *xe_open(void) {
     }
     for (unsigned i = 0; i < eng->num_engines; i++) {
         struct drm_xe_engine_class_instance e = eng->engines[i].instance;
-        if (e.gt_id != 1 || e.engine_instance) continue;
+        if (e.gt_id != 1) continue;
+        if (e.engine_instance == 1 && e.engine_class == DRM_XE_ENGINE_CLASS_VIDEO_DECODE)
+            d->targets[2] = e;
+        if (e.engine_instance) continue;
         if (e.engine_class == DRM_XE_ENGINE_CLASS_VIDEO_DECODE) d->targets[0] = e;
         if (e.engine_class == DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE) d->targets[1] = e;
     }
     free(eng);
-    if (d->targets[0].gt_id && d->targets[1].gt_id) return d;
+    if (d->targets[0].gt_id && d->targets[1].gt_id && d->targets[2].gt_id) return d;
 fail:
     xe_close(d);
     return NULL;
@@ -105,8 +108,8 @@ static bool bind_pages(io_connect_t client, uint32_t vm, void *cpu, uint64_t gpu
     return request(client, DRM_IOCTL_XE_VM_BIND, &b);
 }
 
-xe_job *xe_submit(xe_device *d, unsigned index, IOSurfaceRef s, void *output) {
-    if (index > 1 || (output && index) || d->failed) return NULL;
+xe_job *xe_submit(xe_device *d, unsigned index, uint32_t signature, IOSurfaceRef s, void *output) {
+    if (index > 2 || (output && index) || d->failed) return NULL;
     xe_job *j = calloc(1, sizeof(*j));
     if (!j) return NULL;
     j->device = d;
@@ -125,9 +128,9 @@ xe_job *xe_submit(xe_device *d, unsigned index, IOSurfaceRef s, void *output) {
     if (posix_memalign(&j->page, 4096, 4096)) goto fail;
     void *page = j->page;
     memset(page, 0, 4096);
-    const uint32_t y = 0x24365870u + index;
-    const uint64_t uv = 0x9182736455463728ull + index;
-    const uint64_t done = 0x7d55000012345678ull + index;
+    const uint32_t y = 0x24365870u + index + signature;
+    const uint64_t uv = 0x9182736455463728ull + index + signature;
+    const uint64_t done = 0x7d55000012345678ull + index + signature;
     j->done = done;
     j->fence = (volatile uint64_t *)((char *)page + 128);
     // Encode replay maps input pages but targets only a separate raw page.

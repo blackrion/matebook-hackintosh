@@ -1,3 +1,69 @@
+# Stage 2k · GT1 三引擎与多会话
+
+**25G342 本机 3×10 次并发 MI 回读通过。严格 dyld 审计仍返回 2。**
+仅验证私有 XE_REPLAY 的 0x88 表、队列、同步与 IOSurface 原页写回。
+硬件编解码、VEBOX 处理和系统自动发现均未验收。
+
+从仓库根目录执行下列入口。默认离线，另加 `--live` 才运行真机 MI 回放及严格 dyld 审计。
+
+```sh
+native-media/scripts/verify_stage2k.sh
+native-media/scripts/verify_stage2k.sh --live
+```
+
+需要 25G342、Xcode、ipsw 和 `MESA_SRC`（默认 /tmp/mesa-brw-src，仅用于生成离线对照）。
+本次设置 `INTEL_MEDIA_SRC` 指向 media-driver 8d86c52，`INTEL_GMM_SRC` 指向 gmmlib 9bb7b2c。
+省略两者时使用已有固定摘要，跳过外部 Intel 源码复编。USB 预检仅在 /tmp/native-media-usb-stage
+下创建独立 review 目录。计数器入口复用 hacktion，子命令只允许 sysctl 和 pmset，缺少四项中任一项就退出。
+
+## 2026-12-27 真机记录
+
+`avd.q1wgYbXf` 的三个线程共用一个 accelerator，各持独立 driver 和连接。
+每轮先汇合，再分别 Schedule，三次返回后才 QueryEvents。每次独立 VM、单目标队列、
+PAT3 MAP_USERPTR 和 user fence，等值等待上限 2 秒。每个请求使用唯一 Store、PostSync 和 fence 值。
+Y 首 4 字节、UV 首 8 字节及其余哨兵全部比对，含分配尾部。未测硬件执行时间重叠。
+
+|GT1 目标（class, instance）|NV12 每次 8192 字节|P010 每次 12288 字节|PostSync / fence|
+|---|---:|---:|---:|
+|VCS0 (2,0)|5/5|5/5|10/10|
+|VCS1 (2,1)|5/5|5/5|10/10|
+|VECS0 (3,0)|5/5|5/5|10/10|
+
+- 另通过原有 50 次 AVD 回放及独立探针 2 次 MI 回读。两组前后均为
+  stall 0/2、hang 1/2、missed_irq 0、dispatch_faults 0x22。前两项是诊断报告开机以来/24h 计数。
+- 私有 xe_transfer 原保留区拆为 instance 和 signature。实例 1 只供 XE_MFX 解码类回放。
+  不增加 Apple 能力项。仍限制每个 live driver 一个在途请求。
+- 注册表锁保护 accelerator 和 driver 的查找与摘除。每个 driver 的锁保护上下文、资源、事件和队列，
+  摘除后等待已进入的调用退出再释放。driver、context、event 均使用进程内不透明 ID，
+  不得解引用。调用方负责在卸载前结束表访问，不得在销毁后访问表或能力指针。
+- ASan+UBSan 和独立 TSan 分别覆盖宿主与 bundle，4 线程各 100 轮交替共享和独立 driver，
+  覆盖参数错误、上下文重建后旧 ID、未等待销毁、查询与删除竞争。release 离线及真机 leaks 均为 0。
+- USB 预检复核 ad-hoc 签名、两个 AVD 导出、临时路径信任值 0、REVIEW.txt 与 SHA256SUMS。
+  另用 `avd.k7NfdG02` 宿主直接加载 `review.JDVnfxPS` 中的签名文件，复测三路 30 次与原有 50 次均通过。
+  bundle 直接依赖仅 CoreFoundation、IOSurface、IOKit、libSystem。
+  `run.2GQ6a41B` 的独立 MI 宿主与空 IOKit 对照命中列表逐行相同（各 16，差集 0）。
+  默认真机脚本保留严格失败码 2。仓库引用与资产单测 7/7。
+
+## 离线覆盖
+
+|路径|逐 DWORD 对照|VT 参考或限制|
+|---|---|---|
+|AVC MFX 解码|短 330、长 314，各含外部及内部两版，另核 gen125 299 和布局 302|16×16 420v 全像素|
+|HEVC HCP 解码|Main、Main10 各 221|64×64 420v、x420 全像素|
+|AV1 AVP 解码|NV12、P010 各 325|64×64 420v 全像素，未测 10 位 VT|
+|AVC 编码|ENC/PAK 共用 84|重建 411 字节一致，VT 解码通过|
+|HEVC 编码|Main、Main10 各 122|重建 6231、7767 字节一致，VT 解码通过|
+|VEBOX|6 组各 44|仅状态布局|
+
+独立 VTCompressionSession 指定 Apple AVC 和 HEVC 软件编码器，禁用硬件，64×64 各输出一个样本
+（95、20 字节），核对类型、尺寸和非空负载。硬件属性查询均返回 -12900。
+AV1 禁用硬件后建编码会话返回 -12908，未通过编码实测。
+上述 PAK 参考由重建片头与参考 PCM 拼合，未向 GPU 提交任何编解码或 VEBOX 包。
+Level B 仍缺最终资源补丁与重建分配证据。
+
+本机 AppleGVA 静态核对 `0x01080001` 为 INTEL 4/2，默认候选、单实例、多实例和离线 ID 检查通过。
+下文矩阵中的 ICL 为 4/8。分类与能力记录分开，无法据此认定相同的 profile、上限或硬解能力。
+
 # Stage 2j · Media 13.00 AVC PAK 与 HEVC Encode
 
 **25G342 本机通过 328/328 DWORD 离线对照、三份 VT 参考帧和 50 次 GT1 MI 回放。
@@ -153,7 +219,7 @@ IOKit 和 libSystem。
 能力头记录 3 个引擎和 0x24 个槽，仅填写 AVC Decode、ENC、PAK 和 HEVC Decode
 四项，其余为零。服务选择、描述符输出、纹理导入、参数键 1 和 MI payload
 仅供宿主重放。四条路由共用二级 init/exec。离线事件在 wait 时完成。
-单线程使用，每个命令链以首项为传输请求，检查全链，事件句柄保留至 DeleteDriver。
+Stage 2k 起同一 driver 内串行，不同 driver 可并发。每个命令链以首项为传输请求，检查全链，事件句柄保留至 DeleteDriver。
 真机每个 driver 仅允许一个在途请求，Rendering 仅为逻辑句柄。
 
 2026-12-27 本机 `avd.w8BbFnUA`。ASan/UBSan 覆盖错误输入、越界、坏上下文、

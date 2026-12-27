@@ -6,6 +6,8 @@
 #include "../vdbox/hevc_hcp.h"
 #include "../vdbox/xe_lpm.h"
 #include <stdlib.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 
 typedef struct driver driver;
@@ -21,6 +23,7 @@ _Static_assert(offsetof(methods, init) == 16 && offsetof(methods, exec) == 40, "
 struct context {
     const methods *ops;
     driver *owner;
+    void *token;
     avd_context_prefix desc;
     uint32_t offline[MFX_SHORT_WORDS];
     _Static_assert(MFX_SHORT_WORDS >= AVP_WORDS && MFX_SHORT_WORDS >= VEBOX_WORDS, "offline storage");
@@ -29,6 +32,7 @@ struct context {
 };
 typedef struct { uint32_t id, sequence; } engine;
 struct event {
+    void *token;
     engine *source;
     unsigned status;
     IOSurfaceRef surface;
@@ -36,7 +40,9 @@ struct event {
     bool uses_output;
     event *next;
 };
-typedef struct {
+typedef struct state {
+    struct state *next;
+    avd_table *table;
     avd_input input;
     uint32_t services[32];
     xe_caps caps;
@@ -44,7 +50,8 @@ typedef struct {
 } state;
 typedef struct { void *items[XE_LIMIT]; size_t bytes; } pool;
 struct driver {
-    state *parent;
+    pthread_mutex_t lock;
+    void *token;
     driver *next;
     engine engines[3];
     context *contexts[XE_LIMIT];
@@ -54,6 +61,33 @@ struct driver {
     xe_device *device;
     uint32_t value;
 };
+
+// Registry protects membership. Take the session lock before releasing
+// registry so removal can drain the last call without racing a new lookup.
+static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
+static state *states;
+
+// Opaque replay IDs never alias recycled allocations, even across drivers.
+static void *new_token(void) {
+    static _Atomic uintptr_t next = 0x10000;
+    return (void *)atomic_fetch_add_explicit(&next, 1, memory_order_relaxed);
+}
+
+static driver **locate(void *token) {
+    for (state *s = states; s; s = s->next)
+        for (driver **p = &s->drivers; *p; p = &(*p)->next)
+            if ((*p)->token == token) return p;
+    return NULL;
+}
+
+static driver *acquire(void *token) {
+    pthread_mutex_lock(&registry);
+    driver **p = locate(token);
+    driver *d = p ? *p : NULL;
+    if (d) pthread_mutex_lock(&d->lock);
+    pthread_mutex_unlock(&registry);
+    return d;
+}
 
 static const xe_caps supported = {
     3, { XE_RENDER, XE_MFX, XE_VEBOX }, 0x24,
@@ -66,11 +100,12 @@ static engine *lookup(driver *d, uint32_t id) {
     return NULL;
 }
 
-static int create_driver(void **out, avd_driver_create *args) {
+static int create_locked(void **out, avd_driver_create *args) {
     if (!out) return 5;
     *out = NULL;
     if (!args || !args->accelerator || args->selector >= 32) return 5;
-    state *s = args->accelerator->private_data;
+    state *s = states;
+    while (s && s->table != args->accelerator) s = s->next;
     if (!s || !(s->input.mask & (1u << args->selector))) return 5;
     uint32_t service = s->services[args->selector];
     if (service != XE_OFFLINE && service != XE_LIVE) return 5;
@@ -78,10 +113,15 @@ static int create_driver(void **out, avd_driver_create *args) {
     if (!d) return 7;
     if (service == XE_LIVE && !(d->device = xe_open())) { free(d); return 1; }
     for (unsigned i = 0; i < 3; i++) d->engines[i].id = supported.ids[i];
-    d->parent = s;
+    if (pthread_mutex_init(&d->lock, NULL)) {
+        if (d->device) xe_close(d->device);
+        free(d);
+        return 7;
+    }
+    d->token = new_token();
     d->next = s->drivers;
     s->drivers = d;
-    *out = d;
+    *out = d->token;
     return 0;
 }
 
@@ -181,7 +221,8 @@ static int execute(context *c, const avd_command *cmd, void **out) {
     e->source = lookup(d, t->engine);
     if (d->device) {
         e->uses_output = c->desc.kind == 0x20;
-        e->job = xe_submit(d->device, t->engine == XE_VEBOX, t->surface,
+        unsigned index = t->instance ? 2 : t->engine == XE_VEBOX;
+        e->job = xe_submit(d->device, index, t->signature, t->surface,
                            e->uses_output ? d->raw[1].items[0] : NULL);
         if (!e->job) { free(e); return 1; }
     } else if (c->desc.kind == 0x20) {
@@ -209,14 +250,14 @@ static int execute(context *c, const avd_command *cmd, void **out) {
     e->status = 2;
     e->next = d->events;
     d->events = e;
-    *out = e;
+    *out = e->token = new_token();
     return 0;
 }
 static const methods ops = {.init = init, .exec = execute};
 
 static context **find(driver *d, void *token) {
     for (unsigned i = 0; i < XE_LIMIT; i++)
-        if (d->contexts[i] == token) return &d->contexts[i];
+        if ((d->contexts[i] ? d->contexts[i]->token : NULL) == token) return &d->contexts[i];
     return NULL;
 }
 
@@ -245,7 +286,7 @@ static int create_contexts(void *handle, void *args) {
     }
     for (unsigned i = 0; i < l->count; i++) {
         *find(d, NULL) = tmp[i];
-        a->contexts[i] = tmp[i];
+        a->contexts[i] = tmp[i]->token = new_token();
     }
     return 0;
 }
@@ -280,12 +321,14 @@ static int schedule(void *handle, avd_pointer_list *l, avd_pointer_list *out) {
         unsigned depth = 0;
         for (avd_command *m = l->items[i]; m; m = m->next) {
             if (++depth > XE_LIMIT) return 5;
-            context *c = m->context;
-            if (!c || !find(d, c) || c->ops != &ops || c->owner != d ||
+            context **slot = m->context ? find(d, m->context) : NULL;
+            context *c = slot ? *slot : NULL;
+            if (!c || c->ops != &ops || c->owner != d ||
                 m->kind != c->desc.kind || m->variant != c->desc.variant ||
                 m->discriminator != XE_REPLAY) return 4;
             xe_transfer *t = m->payload;
             if (!t || t->magic != XE_REPLAY || !t->surface || !lookup(d, t->engine) ||
+                t->instance > 1 || (t->instance && (t->engine != XE_MFX || c->desc.kind != 1)) ||
                 (d->device && (t->engine == XE_RENDER || c->desc.width != 64 || c->desc.height != 64))) return 5;
             unsigned k = 1;
             while (k <= 27 && d->textures[k] != t->surface) k++;
@@ -309,7 +352,7 @@ static int schedule(void *handle, avd_pointer_list *l, avd_pointer_list *out) {
         if (!selected[i]) return 4;
     }
     for (unsigned i = 0; i < l->count; i++) {
-        context *c = selected[i]->context;
+        context *c = *find(d, selected[i]->context);
         if (c->ops->exec(c, selected[i], &out->items[i])) return 1;
     }
     return 0;
@@ -326,7 +369,7 @@ static int query(void *handle, avd_status_list *l) {
         if (!source) return 6;
         if (!s->event) { s->status = 1; continue; }
         event *e = d->events;
-        while (e && e != s->event) e = e->next;
+        while (e && e->token != s->event) e = e->next;
         if (!e || e->source != source) { rc = 5; continue; }
         if (e->status == 2) {
             e->status = e->job ? xe_poll(e->job, s->wait != 0) : (s->wait ? 1 : 2);
@@ -368,13 +411,8 @@ static int get_context(void *d, xe_param *p) { return parameter(d, p, true, fals
 static int set_driver(void *d, xe_param *p) { return parameter(d, p, false, true); }
 static int get_driver(void *d, xe_param *p) { return parameter(d, p, false, false); }
 
-static int delete_driver(void *handle) {
-    driver *d = handle;
-    if (!d) return 5;
-    driver **link = &d->parent->drivers;
-    while (*link && *link != d) link = &(*link)->next;
-    if (!*link) return 5;
-    *link = d->next;
+static void retire(driver *d) {
+    pthread_mutex_lock(&d->lock);
     while (d->events) {
         event *e = d->events;
         d->events = e->next;
@@ -387,8 +425,56 @@ static int delete_driver(void *handle) {
     release_raw(d, 0);
     release_raw(d, 5);
     for (unsigned i = 0; i < XE_LIMIT; i++) free(d->contexts[i]);
+    pthread_mutex_unlock(&d->lock);
+    pthread_mutex_destroy(&d->lock);
     free(d);
+}
+
+static int create_driver(void **out, avd_driver_create *args) {
+    pthread_mutex_lock(&registry);
+    int rc = create_locked(out, args);
+    pthread_mutex_unlock(&registry);
+    return rc;
+}
+
+static int delete_driver(void *token) {
+    pthread_mutex_lock(&registry);
+    driver **p = locate(token);
+    driver *d = p ? *p : NULL;
+    if (d) *p = d->next;
+    pthread_mutex_unlock(&registry);
+    if (!d) return 5;
+    retire(d);
     return 0;
+}
+
+// All public session calls share the same lifetime and locking protocol.
+#define SESSION_CALL(name, type) \
+    static int safe_##name(void *token, type arg) { \
+        driver *d = acquire(token); \
+        if (!d) return 5; \
+        int rc = name(d, arg); \
+        pthread_mutex_unlock(&d->lock); \
+        return rc; \
+    }
+SESSION_CALL(create_contexts, void *)
+SESSION_CALL(delete_contexts, avd_pointer_list *)
+SESSION_CALL(allocate_raw, xe_raw *)
+SESSION_CALL(release_raw, uint32_t)
+SESSION_CALL(import_texture, xe_texture *)
+SESSION_CALL(release_texture, uint32_t)
+SESSION_CALL(query, avd_status_list *)
+SESSION_CALL(set_context, xe_param *)
+SESSION_CALL(get_context, xe_param *)
+SESSION_CALL(set_driver, xe_param *)
+SESSION_CALL(get_driver, xe_param *)
+
+static int safe_schedule(void *token, avd_pointer_list *l, avd_pointer_list *out) {
+    driver *d = acquire(token);
+    if (!d) return 5;
+    int rc = schedule(d, l, out);
+    pthread_mutex_unlock(&d->lock);
+    return rc;
 }
 
 int32_t AVD_CreateAVDAccelerator(avd_table **out, const avd_input *in, avd_info *info) {
@@ -407,22 +493,36 @@ int32_t AVD_CreateAVDAccelerator(avd_table **out, const avd_input *in, avd_info 
     s->input.services = s->services;
     s->caps = supported;
     *a = (avd_table){
-        s, create_driver, (uintptr_t)delete_driver, create_contexts, (uintptr_t)delete_contexts,
-        0, (uintptr_t)allocate_raw, (uintptr_t)release_raw, 0,
-        (uintptr_t)import_texture, (uintptr_t)release_texture, schedule, query,
-        (uintptr_t)set_context, (uintptr_t)get_context, (uintptr_t)set_driver, (uintptr_t)get_driver
+        s, create_driver, (uintptr_t)delete_driver, safe_create_contexts, (uintptr_t)safe_delete_contexts,
+        0, (uintptr_t)safe_allocate_raw, (uintptr_t)safe_release_raw, 0,
+        (uintptr_t)safe_import_texture, (uintptr_t)safe_release_texture, safe_schedule, safe_query,
+        (uintptr_t)safe_set_context, (uintptr_t)safe_get_context, (uintptr_t)safe_set_driver, (uintptr_t)safe_get_driver
     };
     *info = (avd_info){.renderer = 0x7d55, .capabilities = &s->caps, .name_prefix = "XeVADriver"};
     const uint32_t fields[] = {4, 9, 0};
     memcpy(info->reserved10, fields, sizeof fields);
+    s->table = a;
+    pthread_mutex_lock(&registry);
+    s->next = states;
+    states = s;
+    pthread_mutex_unlock(&registry);
     *out = a;
     return 0;
 }
 
 int32_t AVD_DestroyAVDAccelerator(avd_table *a) {
-    if (!a || !a->private_data) return 5;
-    state *s = a->private_data;
-    while (s->drivers) delete_driver(s->drivers);
+    pthread_mutex_lock(&registry);
+    state **link = &states;
+    while (*link && (*link)->table != a) link = &(*link)->next;
+    state *s = *link;
+    if (s) *link = s->next;
+    pthread_mutex_unlock(&registry);
+    if (!s) return 5;
+    while (s->drivers) {
+        driver *d = s->drivers;
+        s->drivers = d->next;
+        retire(d);
+    }
     free(s);
     free(a);
     return 0;

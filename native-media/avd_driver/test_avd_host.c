@@ -171,11 +171,9 @@ static void exercise(bool live, bool early, bool ten) {
     cmd.context = (void *)1;
     REQUIRE(a->schedule(d, &commands, &outputs) == 4);
     cmd.context = ctx[0];
-    unsigned char saved[8];
-    memcpy(saved, ctx[0], 8);
-    memset(ctx[0], 0, 8);
+    cmd.context = d; // wrong opaque handle type
     REQUIRE(a->schedule(d, &commands, &outputs) == 4);
-    memcpy(ctx[0], saved, 8);
+    cmd.context = ctx[0];
     REQUIRE(!token);
     avd_status_entry entries[2] = {{.engine=XE_RENDER}, {.engine=XE_RENDER}};
     avd_status_list list = {.count=2, .items=entries};
@@ -287,6 +285,8 @@ static void exercise(bool live, bool early, bool ten) {
     CFRelease(s);
 }
 
+#include "concurrent.h"
+
 int main(int argc, char **argv) {
     REQUIRE(argc == 2 || (argc == 3 && !strcmp(argv[2], "--live")));
     int (*trusted)(const char *) = dlsym(RTLD_DEFAULT, "gpu_bundle_is_path_trusted");
@@ -300,6 +300,7 @@ int main(int argc, char **argv) {
     create = dlsym(h, "AVD_CreateAVDAccelerator");
     destroy = dlsym(h, "AVD_DestroyAVDAccelerator");
     REQUIRE(create && destroy);
+    concurrent(argc == 3);
     if (argc == 3) {
         for (unsigned round = 0; round < 10; round++) {
             exercise(true, false, round % 2);
