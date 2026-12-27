@@ -211,7 +211,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             v[id] = nir_trim_vector(b,nir_load_var(b,rt),width);
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if (arg->kind == NM_ARG_BUFFER && (standalone || !arg->writable) && t->kind == NM_TY_PTR &&
-            (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 2u)) {
+            (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 4u)) {
             v[id] = nir_imm_int64(b, NM_BUFFER_VA(arg->buffer_index));
         } else if (!standalone && vs && arg->kind == NM_ARG_ATTRIBUTE) {
             // Pull float attributes from two 16-byte slots per vertex in buffer 0.

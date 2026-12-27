@@ -5,6 +5,7 @@
 #endif
 #include "image_audit.h"
 #include <stdlib.h>
+#include <unistd.h>
 
 int main(int argc, char **argv) {
     bool fixture = argc == 3 && !strcmp(argv[2],"--fixture");
@@ -24,6 +25,7 @@ int main(int argc, char **argv) {
     }
     unsigned air = 0, nir = 0, isa = 0, vs = 0, vs_isa = 0, fs = 0;
     for (size_t i = 0; i < lib.function_count; i++) {
+        alarm(5);
         nm_metallib_fn_t *f = lib.functions + i;
         nm_air_module_t m;
         printf("%s %s ", f->stage ? "FS" : "VS", f->name);
@@ -40,6 +42,7 @@ int main(int argc, char **argv) {
         vs_isa += bytes && f->stage == NM_AIR_STAGE_VERTEX;
         printf("AIR=%d NIR=%d ISA=%uB %s\n", ok, valid, bytes, err);
         nm_air_module_dispose(&m);
+        alarm(0);
     }
     printf("AIR=%u/%zu NIR=%u/%zu ISA=%u/%zu VS=%u\n", air, lib.function_count, nir, lib.function_count, isa, lib.function_count, vs);
     printf("7D55 ISA VS=%u/%u FS=%u/%u\n",vs_isa,vs,isa-vs_isa,fs);

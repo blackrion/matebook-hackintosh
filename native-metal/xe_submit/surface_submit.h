@@ -3,6 +3,7 @@
 #include "../compiler/air_render.h"
 #include "surface_layout.h"
 #include <IOSurface/IOSurfaceRef.h>
+#include <time.h>
 
 static IOSurfaceRef create_target(bool tiled) {
     CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0,
@@ -126,22 +127,15 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         .value = uf.timeline_value, .mask = ~0ull, .timeout = 2000000000ll,
         .exec_queue_id = q.exec_queue_id,
     };
-    for (unsigned draw = 0; draw < test->draws; draw++) {
-        if (draw) {
-            // The previous fence retires all reads of these fixed-address uniforms.
-            test->uniforms(mem, draw);
-            cpu_clflush_range(mem + (NM_BUFFER_VA(0)-BASE), 8192);
-            uf.timeline_value++;
-            wait.value = uf.timeline_value;
-            sync[1] = 0;
-            cpu_clflush_range(sync, 64);
-        }
+    {
         if (!counters_unchanged()) goto done;
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (xe_ioctl(DRM_IOCTL_XE_EXEC, &ex)) { perror("EXEC"); goto done; }
         int rc = xe_ioctl(DRM_IOCTL_XE_WAIT_USER_FENCE, &wait);
+        printf("EXEC to fence %.3f us\n", (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.0);
         if (rc) perror("WAIT_USER_FENCE");
         cpu_clflush_range(sync, 64);
-        printf("draw=%u user_fence=0x%llx postsync=0x%llx\n", draw, sync[0], sync[1]);
+        printf("draws=%u EXEC=1 user_fence=0x%llx postsync=0x%llx\n", test->draws, sync[0], sync[1]);
         if (!counters_unchanged()) goto done;
         if (rc || sync[0] != uf.timeline_value || sync[1] != POST) goto done;
     }

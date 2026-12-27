@@ -10,7 +10,7 @@ enum scene_kind { LOCAL, SKYLIGHT, QC_FLOAT, QC_UINT };
 #include <stdlib.h>
 #include <string.h>
 
-static bool compile_library(const char *path, bool textured, bool layers, enum scene_kind kind, nm_render_program *p) {
+static bool compile_library(const char *path, bool textured, bool layers, enum scene_kind kind, nm_render_program *p, nm_render_program *upper) {
     FILE *fp = fopen(path, "rb");
     if (!fp) { perror(path); return false; }
     if (fseek(fp,0,SEEK_END)) { fclose(fp); return false; }
@@ -75,6 +75,14 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
         if (!ok) snprintf(err,sizeof(err),"unexpected layer bindings or AIR control flow");
     }
     if (ok) ok = nm_compile_render(&m[0], &m[1], p);
+    if (ok && upper) {
+        // Specialize only the decoded resource slots. The AIR bytes stay immutable.
+        for (unsigned stage=0; stage<2; stage++)
+            for (unsigned j=0; j<m[stage].arg_count; j++)
+                if (m[stage].args[j].kind == NM_ARG_BUFFER) m[stage].args[j].buffer_index += 2;
+        ok = nm_compile_render(&m[0], &m[1], upper);
+        if (!ok) nm_render_dispose(p);
+    }
     if (!ok) fprintf(stderr, "Graphics compilation failed: %s\n", err);
     for (unsigned i = 0; i < 2; i++) nm_air_module_dispose(&m[i]);
     nm_metallib_dispose(&lib);
@@ -101,8 +109,10 @@ static inline unsigned quantize(unsigned c, unsigned max) {
 #include "surface_submit.h"
 
 static int run_render_scene(const char *path, bool textured, bool offline, const scene *test, enum scene_kind kind) {
-    nm_render_program p;
-    if (!compile_library(path, textured, test->uniforms != NULL, kind, &p)) return 1;
+    nm_render_program p, second = {0};
+    nm_render_program *upper = test->draws == 2 ? &second : NULL;
+    if (!test->draws || test->draws > 2 || (upper && (!test->uniforms || RT == UPPER_TEX))) return 1;
+    if (!compile_library(path, textured, test->uniforms != NULL, kind, &p, upper)) return 1;
     printf("VS %uB vertex_id=%d urb_read=%u grf_start=%u urb=%ux%u@%u threads=%u\n",
            p.vs.base.base.program_size, p.vs.uses_vertexid, p.vs.base.urb_read_length,
            p.vs.base.base.dispatch_grf_start_reg, p.urb.entries[0], p.urb.size[0],
@@ -143,14 +153,29 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
             for (unsigned x = 0; x < TEX_SIDE; x++)
                 ((uint32_t *)(image + TEX))[y * TEX_SIDE + x] = test->texel(x, y);
     }
-    if (test->uniforms) test->uniforms(image, 0);
+    if (upper) {
+        // Both draws share the VUE, URB, sampler, and PS dispatch configuration.
+        if (!second.sampled || !second.vs.base.base.program_size || second.vs.base.base.program_size > 4096 ||
+            second.fs.base.program_size > 4096 || !second.fs.dispatch_16 ||
+            second.fs.prog_offset_16 >= second.fs.base.program_size || second.fs.prog_offset_16 % 64 ||
+            second.vs.base.base.total_scratch || second.fs.base.total_scratch ||
+            second.vs.base.urb_read_length != p.vs.base.urb_read_length ||
+            second.vs.base.base.dispatch_grf_start_reg != p.vs.base.base.dispatch_grf_start_reg ||
+            second.fs.dispatch_grf_start_reg_16 != p.fs.dispatch_grf_start_reg_16 ||
+            second.fs.num_varying_inputs != p.fs.num_varying_inputs ||
+            second.fs.barycentric_interp_modes != p.fs.barycentric_interp_modes) goto done;
+        memcpy(image+UPPER_VS,second.vs_code,second.vs.base.base.program_size);
+        memcpy(image+UPPER_FS,second.fs_code,second.fs.base.program_size);
+    }
+    if (test->uniforms)
+        for (unsigned i=0; i<test->draws; i++) test->uniforms(image,i);
     for (unsigned target = 0; target < (textured && kind == LOCAL ? 2u : 1u); target++) {
         bool tiled = target == 1;
         if (!textured || (tiled && !test->uniforms)) {
             for (unsigned i = RT; i < BYTES; i += 4)
                 *(uint32_t *)(image + i) = textured ? test->background(tiled) : SENTINEL;
         }
-        size_t bytes = build_batch(image, &p, tiled, kind >= QC_FLOAT, kind == QC_UINT);
+        size_t bytes = build_batch(image, &p, tiled, kind >= QC_FLOAT, kind == QC_UINT, upper);
         printf("gen125 batch=%zuB push=%uKiB PS threads=%u\n", bytes, p.push_kb, p.ps_threads);
         fflush(stdout);
         if (!bytes || bytes > VS_OFFSET) { status = 1; break; }
@@ -159,6 +184,7 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
     }
 done:
     free(image);
+    if (upper) nm_render_dispose(upper);
     nm_render_dispose(&p);
     return status;
 }

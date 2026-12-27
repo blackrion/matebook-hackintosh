@@ -525,3 +525,54 @@ NM_MPS_LOG=/tmp/mps-1.2j-bounded.log ./native-metal/scripts/build_stage1_mps.sh
 | stall（开机/24h） | 0/6 | 0/3 | 0/3 | 0 |
 
 全机 fallback 792 → 873，限时扫描窗口 872 → 873。四项开机计数无增量，24 小时滚动窗口中旧事件移出，已有粘滞位重复置位无法从差值排除。
+
+## Stage 1.2k · CoreImage、计算 ISA 缓存与单批双层合成
+
+### 25G342 真机结果
+
+从系统 CoreImage.framework 的 Resources/default.metallib 只读选择直接 AIR64 切片。[真机入口](xe_submit/coreimage_live.c)核对两个函数的 bitcode SHA-256，拒绝未知版本。两者均无需可见函数链接，原始字节不变。每个 ushort2 线程处理四个 RGB8 像素。参数为宽度 252、输入行距 768 字节、输出行距 1024 字节。每行发射 64 个线程，最后一个由原内核宽度检查屏蔽。输出 256×256，右侧四列及底部三行保留 0xdeadbeef。CPU 独立按坐标和通道计算期望值，逐字比较全部输出。
+
+| 7D55 CCS0 系统入口 | SIMD16 ISA | 目标 | 有效像素 | 哨兵 |
+|---|---:|---|---:|---:|
+| convert_rgb8_to_rgba8_buffer | 2432 B | RGBA8 UMA | 63756/63756 | 1780/1780 |
+| convert_rgb8_to_rgba8_texture | 4192 B | BGRA8 IOSurface | 63756/63756 | 1780/1780 |
+
+纹理入口首次等待 fence 返回 EIO，PostSync 和 user fence 均为零。旧 STATE_BASE_ADDRESS 只声明一页指令，4192 字节跨两页。[计算批次](xe_submit/compute_batch.h)改为按 ISA 字节数向上取整，入口在提交前回读 DW15。修正后两个入口各两轮磁盘回读执行通过。此次覆盖四个系统库的选定入口，尚未覆盖完整 CoreImage 滤镜管线或系统 Metal 插件。
+
+### 缓存与基准
+
+[isa_cache](compiler/isa_cache.h)仅接受独立计算入口。键包含原始 bitcode 的 SHA-256、入口名、local_x、PCI 0x7d55 和 NM_ISA_ABI。修改编译语义、后端版本或调度布局时需提升 ABI。进程内每个句柄有互斥锁和 8 个轮换槽，返回可独立释放的副本。磁盘保存固定小端头、调度字段和 ISA，排除指针与时间。校验魔数、版本、目标、键、长度与头部及代码的 SHA-256。损坏时重编译并在同目录通过 mkstemp 和 rename 替换。使用当前用户私有目录，摘要用于检出损坏。默认目录位于临时构建树，可用 NM_ISA_DIR 指向持久目录，未实现磁盘容量淘汰。
+
+[专测](tests/test_isa_cache.c)覆盖选项变化、错误入口与截短 bitcode、代码及元数据篡改、ABI 不匹配、截断文件和 8 个独立进程并发重建。8 个写入者完成，最终文件摘要与初次生成一致。buffer 入口冷编译 7.260612 ms（从已解码 AIR 开始），内存命中 2000 次平均 0.012694 ms（572.0×），重新打开句柄读磁盘 200 次平均 0.041301 ms（175.8×）。命中包含键计算、复制、比对与释放。文件读数允许系统页缓存命中。
+
+### RCS0 双层
+
+[合成器](xe_submit/compositor_live.c)在提交前填好两套纹理与 UBO 0/1、2/3。上层按新槽位编译，使用独立 VS、PS 地址和绑定表。[单条批次](xe_submit/render_batch.h)先画底层，依次用带 CS Stall 的 PIPE_CONTROL 刷新 RT 和 Tile Cache、失效纹理缓存，再切换上层资源并绘制。结尾一次 PostSync、一次 user fence，等待上限 2 秒。两种目标各覆盖背景 61152、仅底层 1164、仅上层 920、重叠 2300 像素。单层探针仍覆盖 768/768 个源值与透明度组合。
+
+| IOSurface | 原两次 EXEC 至 fence 时间合计 | 单次 EXEC 至 fence | CPU 逐像素 |
+|---|---:|---:|---:|
+| BGRA8 | 701 + 790 µs | 810 µs | 65536/65536 |
+| RGB10A2 Tile4 | 862 + 578 µs | 690 µs | 65536/65536 |
+
+时间为同机单次墙钟样本，包含驱动排队和等待，排除采样、编译及两次提交之间的 CPU 改写。不能据此推算稳态帧率。
+
+### 复现
+
+仅本次开机已确认历史故障位为 0x22。其他启动需先核对基线。脚本默认期望 0。
+
+```sh
+./hacktion counters
+export NM_EXPECT_DISPATCH_FAULTS=0x22
+for kind in isa_cache coreimage_live skylight compute render textured helper write_2d skylight_live quartzcore_live mps_live corpus; do
+    ./native-metal/scripts/build_stage1_${kind}.sh || exit 1
+done
+./native-metal/scripts/build_stage1_mps.sh
+(cd matebook14-native/tests && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_references test_asset_hygiene)
+./hacktion counters
+```
+
+七库 MPS 保持 8 进程、解码和编译各 2 秒的单入口上限。AIR 3311/3378，ISA 2734/3378，365 个编译超时。对比 1.2j 限时日志，12 个原超时入口通过，18 个原通过入口超时，无其他回退。按原顺序筛出这 18 个入口，保留相同 2 秒限制，单进程复测 18/18，未将复测结果合并进全量数字。
+
+最终快速回归和限时语料脚本通过。SkyLight 31/31、QuartzCore 180/180、CoreUI AIR 17/17。CoreImage 独立 ISA 60/360，单目标和双目标各 360/360。SkyLight 单入口限 5 秒，QuartzCore 三个大型 fixed_frag 入口各限 300 秒，其余非 MPS 扫描入口各限 15 秒。C11 使用 -Wall -Wextra -Werror，otool、nm、dyld 映像审计通过，系统 libllvm-flatbuffers 单列。缓存专测另通过 ASan 和 UBSan。引用与资产单测 7/7。
+
+本次启动从任务开始至离线扫描结束，dispatch_faults 0x22、missed_irq 0、hang 1、stall 0 均未变。全机 fallback 从 874 增至 907，在首次纹理 EIO 后的回归期间保持 907。已有粘滞故障位无法排除同位重复置位，全机计数也无法用于归因单个进程。

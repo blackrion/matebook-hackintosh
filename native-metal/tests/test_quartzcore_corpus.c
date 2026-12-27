@@ -165,6 +165,9 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             jobs[active++] = (job){pid,fd[0],result};
             continue;
         }
+        // The three QuartzCore fixed fragments produce ~1.6 MiB each.
+        bool large = f->stage == NM_AIR_STAGE_FRAGMENT && !strncmp(f->name,"fixed_frag_",11);
+        alarm(large ? 300 : 15);
         bool ok = nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,&m,err,sizeof(err));
         if (ok && (library ? m.stage != NM_AIR_STAGE_UNKNOWN : m.stage != f->stage)) return 1;
         if (library) {
@@ -185,6 +188,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
                 totals[3].air += ok;
             }
             if (!ok && !results) record(list,count,err);
+            alarm(0);
             continue;
         }
 
@@ -230,6 +234,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             totals[j].isa += bytes != 0;
         }
         nm_air_module_dispose(&m);
+        alarm(0);
     }
     while (active) if (!collect(jobs,&active)) return 1;
     for (unsigned i=0; i<kernels; i++) {

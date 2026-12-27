@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#define NM_TWO_LAYERS
 #include "render_scene.h"
 
 static bool probe;
@@ -31,12 +32,11 @@ static void uniforms(uint8_t *mem, unsigned draw) {
     if (draw) {
         for (unsigned y = 0; y < TEX_SIDE; y++)
             for (unsigned x = 0; x < TEX_SIDE; x++)
-                ((uint32_t *)(mem + TEX))[y*TEX_SIDE+x] = foreground(x,y);
-        cpu_clflush_range(mem + TEX, TEX_SIDE*TEX_SIDE*4);
+                ((uint32_t *)(mem + UPPER_TEX))[y*TEX_SIDE+x] = foreground(x,y);
     }
     const float clip[] = {73,109,188,170};
-    memcpy(mem + (NM_BUFFER_VA(0)-BASE), layers[draw], sizeof(layers[draw]));
-    memcpy(mem + (NM_BUFFER_VA(1)-BASE), clip, sizeof(clip));
+    memcpy(mem + (NM_BUFFER_VA(2*draw)-BASE), layers[draw], sizeof(layers[draw]));
+    memcpy(mem + (NM_BUFFER_VA(2*draw+1)-BASE), clip, sizeof(clip));
 }
 
 static uint32_t blend(uint32_t dst, uint32_t src, bool tiled, unsigned layer) {

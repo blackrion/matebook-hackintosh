@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "compute_batch.h"
-#include "surface_submit.h"
-#include "intel/dev/intel_device_info.h"
+#include "storage_2d.h"
 
 static uint32_t clear_pixel(bool tiled) {
     (void)tiled;
@@ -24,27 +22,12 @@ static bool verify(const uint32_t *pixels, bool textured, bool tiled) {
 }
 
 static bool build(uint8_t *image, const nm_intel_cs_binary_t *bin) {
-    struct intel_device_info info = {0};
-    if (!intel_get_device_info_for_build(0x7d55,&info)) return false;
-    info.mem_alignment = 4096;
-    struct isl_device dev = {0};
-    isl_device_init(&dev,&info);
-    struct isl_surf surf;
-    struct isl_surf_init_info init = {.dim=ISL_SURF_DIM_2D,.format=ISL_FORMAT_B8G8R8A8_UNORM,
-        .width=SIDE,.height=SIDE,.depth=1,.levels=1,.array_len=1,.samples=1,
-        .usage=ISL_SURF_USAGE_STORAGE_BIT,.row_pitch_B=SIDE*4,.tiling_flags=ISL_TILING_LINEAR_BIT};
-    if (!isl_surf_init_s(&dev,&surf,&init) ||
-        surf.size_B > RT_BYTES || surf.row_pitch_B != SIDE*4 || (BASE+RT)%surf.alignment_B) return false;
-    struct isl_view view = {.usage=ISL_SURF_USAGE_STORAGE_BIT,.format=surf.format,
-        .levels=1,.array_len=1,.swizzle=ISL_SWIZZLE_IDENTITY};
-    isl_surf_fill_state(&dev,image+STATE+SURFACE,.surf=&surf,.view=&view,.address=BASE+RT,.mocs=2);
-    uint32_t *table = (uint32_t *)(image+STATE+NM_CS_TABLE);
-    table[1] = SURFACE;
+    if (!bind_storage_2d(image)) return false;
     memcpy(image+VS_OFFSET,bin->binary,bin->binary_size);
     size_t bytes = emit_compute_batch((uint32_t *)image,bin,BASE+VS_OFFSET,0,0,0,
                                       BASE+SYNC+8,SIDE/bin->local_size[0],SIDE,BASE+STATE);
     printf("SIMD%u ISA=%uB walker batch=%zuB BTI=1 pitch=%u groups=%ux%u\n",
-           bin->simd_size,bin->binary_size,bytes,surf.row_pitch_B,SIDE/bin->local_size[0],SIDE);
+           bin->simd_size,bin->binary_size,bytes,SIDE*4,SIDE/bin->local_size[0],SIDE);
     return bytes <= VS_OFFSET;
 }
 

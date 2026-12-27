@@ -9,7 +9,13 @@
 // One private PPGTT. Place the RT last, on a 1 MiB boundary for Tile4.
 enum {
     BASE = 0xfe0000, BATCH = 0, VS_OFFSET = 4096, FS_OFFSET = 8192, STATE = 12288,
-    SYNC = 16384, TEX = 65536, TEX_SIDE = NM_TEXTURE_SIDE, RT = TEX + TEX_SIDE * TEX_SIDE * 4,
+    SYNC = 16384, TEX = 65536, TEX_SIDE = NM_TEXTURE_SIDE, UPPER_TEX = TEX + TEX_SIDE * TEX_SIDE * 4,
+#ifdef NM_TWO_LAYERS
+    RT = UPPER_TEX + 1024 * 1024, // preserve Tile4 alignment
+#else
+    RT = UPPER_TEX,
+#endif
+    UPPER_TABLE = 576, UPPER_SOURCE = 640, UPPER_VS = 20480, UPPER_FS = 24576,
     SIDE = 256, RT_BYTES = SIDE * SIDE * 4, BYTES = RT + RT_BYTES,
     TABLE = 64, SURFACE = 128, VIEW = 256, CC = 320, BLEND = 384, SOURCE = 448, SAMPLER = 512,
 };
