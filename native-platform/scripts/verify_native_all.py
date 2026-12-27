@@ -133,6 +133,7 @@ def main():
         ("tests", ["-m", "unittest", "discover", "-s", str(HERE)], 45),
         ("four_ssdt", [HERE/"acpi/verify_minimal_set.py"], 45),
         ("usb_stack", [HERE/"usb_manifest/verify_stack_bundle.py"], 90),
+        ("oc_patch_plan", [HERE/"usb_manifest/oc_patch_plan.py"], 90),
     ):
         result = step(PYTHON + args, limit)
         result.pop("output", None)

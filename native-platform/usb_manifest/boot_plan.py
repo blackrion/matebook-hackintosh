@@ -19,7 +19,7 @@ PAIRS = {
     "IntelXe": "XeGraphics.kext", "NMXAccel": "XeGraphics.kext",
     "NMXAGDC": "XeFramebuffer.kext (AGDC)", "IntelXeFB": "XeFramebuffer.kext",
     "FLMHPlatform": "FLMHPlatformNative.kext 只覆盖部分策略，禁止整包撤除",
-    "PS2Controller": "缺原生键盘传输", "PS2Keyboard": "缺原生键盘与背光",
+    "PS2Controller": "FLMHKeyboard.kext 缺 FLMHSet1Provider", "PS2Keyboard": "FLMHKeyboard.kext 待验证键盘与背光",
     "VoodooInput": "AppleMultitouchTrackpadHIDEventDriver 待绑定",
     **{name: "FLMHTouchpad.kext 待硬件验证" for name in
        ("VoodooGPIO", "VoodooI2C", "VoodooI2CServices", "VoodooI2CHID")},

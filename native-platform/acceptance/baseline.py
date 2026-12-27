@@ -32,6 +32,8 @@ def validate(value, rule=SCHEMA, path="$"):
             if child is False:
                 raise ValueError(path + " unknown " + key)
             validate(item, child, path + "." + key)
+    if rule is SCHEMA["$defs"]["ranges"]["items"] and not 0 <= value["minimum"] <= value["maximum"]:
+        raise ValueError(path + " invalid HAL range")
     if kind == "array":
         for index, item in enumerate(value):
             validate(item, rule["items"], f"{path}[{index}]")

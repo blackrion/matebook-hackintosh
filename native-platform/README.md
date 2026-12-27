@@ -1,4 +1,4 @@
-# FLMH 整机只读审计 · Stage 3g / 4e / 5d / 6c
+# FLMH 整机只读审计 · Stage 3h / 4f / 5d / 6d
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
 
@@ -65,8 +65,20 @@ Xcode SDK 内核头，双模式 `-Wall -Wextra -Werror`、临时签名严格校�
 从仓库根执行 `native-platform/scripts/verify_native_all.sh`。仅检查各模块 README、关键脚本 MIT 声明及 Bash 语法、MIT 许可正文和现有预检包，不执行其他模块构建或 MPS 扫描。每模块限 20 秒，平台单测与四表检查各限 45 秒，USB 总装限 90 秒。单测包含静音二进制的 CoreAudio 导入符号校验。总览原子写入 `/tmp/native-platform-audit/FULL_NATIVE_STATUS.json`。
 
 - 只有五模块和四包全部通过且完成 KDK 检查才返回 0 并设置 `offline_ready=true`。受限模式 `FLMH_SOURCE_ONLY=1` 仅对照源码 plist，无法通过完整验收。缺包、损坏、超时和安全门禁失败均返回非零。始终记录 `live_boot_verified=false`。
-- 本轮五模块 MIT、README、关键脚本通过。Metal 无独立预检包，媒体为用户态包，无 START 门禁。四包签名和散列均通过，平台与输入为 0。图形源码默认 0，现有打包脚本选取 isolated 版并声明 START=1，故总检阻断。必须先由图形模块提供真正禁用启动的双 Kext 包。不得改写审阅声明冒充禁用版。
-- 平台包复查 0 版二进制和双模式构建记录。输入检查所有者导入，图形只接受两个 start 均为直接返回 false 的 x86_64 优化桩。上述静态检查无法证明实际加载行为。
+- Stage 3h 本机总检通过。Metal 为源码模块，媒体为用户态包。图形、输入和平台共五个 Kext 均默认拒绝启动。临时签名与同目录 SHA256SUMS 只能证明离线一致性。
+- 输入包必须同时包含 FLMHTouchpad 和 FLMHKeyboard，首行两个独立宏都为 0。检查触控板、LPSS 和键盘的拒绝启动桩，并在临时目录复用 native-input 的 25G342 校验器复查实际签名副本的导入、声明接口与虚表。平台复查双模式记录和禁用版二进制，图形复查两个禁用桩。
+
+### Stage 3h 独立 U 盘蓝图
+
+总检包含限时 90 秒的蓝图检查。也可单独运行 `python3 -B -Werror native-platform/usb_manifest/oc_patch_plan.py`。输出为 `/tmp/native-platform-audit/OC_NATIVE_USB_DIFF.json` 与同名 Markdown。只读取仓内清单、预检包和校验所需的系统及 KDK 元数据，不探测 EFI，不生成 config.plist。
+
+四张保留表按提供方优先排序，八张 C 类表列为停用候选。11 个 A 类旧 ID 须待对应功能接管后再停用。保留 B 类 FLMHPlatform 的板级职责。五个 Kext 的声明依赖均来自 Apple，独立项依次为 XeGraphics、XeFramebuffer、FLMHTouchpad、FLMHKeyboard、FLMHPlatformNative。重复 ID、循环、未解析依赖、缺件或散列不符均阻断。XeMTLDriver、XeVADriver 仅供用户态复核。缺 FLMHSet1Provider，固件接口与 FLMH0001 未签收，禁止据此引导。
+
+### Stage 6d 静音对照
+
+`acceptance/collect_baseline.py` 读取默认输入输出的缓冲帧及标称采样率范围，`--audio-bench` 可附带全体设备的同类数据。每段分别保存 minimum 和 maximum，离散点两端相等。只读 HAL 属性，不开流、不改设置。可选扩展沿用 schema v1，旧报告可读，缺失值保留 null。对照工具逐字段报告变化和缺项。
+
+IOService 路径保留 PCI、USB 端口、Type-C、USB4 与 Thunderbolt 服务层级及 UsbConnector 原值。逻辑端口数不能推断物理插口数，未枚举不能证明硬件缺失。电池记录循环、外接供电、充电状态及 AppleRawMaxCapacity / DesignCapacity 百分比，缺原始容量或分母为零时不估算。该比例不代表系统维修诊断。
 
 ## 只读窗口与离线总装
 

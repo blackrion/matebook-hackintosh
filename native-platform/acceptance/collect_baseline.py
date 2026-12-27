@@ -23,12 +23,29 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 def default_hal():
     """AudioHardware.h selectors. Query default endpoints without creating IOProcs."""
     try:
-        read = ct.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio").AudioObjectGetPropertyData
+        hal = ct.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        read = hal.AudioObjectGetPropertyData
+        size_of = hal.AudioObjectGetPropertyDataSize
     except (AttributeError, OSError):
         return None
     uint = ct.c_uint32
     read.argtypes = [uint, ct.POINTER(uint), uint, ct.c_void_p, ct.POINTER(uint), ct.c_void_p]
     read.restype = ct.c_int32
+    size_of.argtypes = read.argtypes[:-1]
+    size_of.restype = ct.c_int32
+
+    def ranges(device, key):
+        address = (uint * 3)(int.from_bytes(key, "big"), int.from_bytes(b"glob", "big"), 0)
+        size = uint()
+        pair = ct.c_double * 2
+        if size_of(device, address, 0, None, ct.byref(size)) or not 0 < size.value <= 65536:
+            return None
+        if size.value % ct.sizeof(pair):
+            return None
+        values = (pair * (size.value // ct.sizeof(pair)))()
+        if read(device, address, 0, None, ct.byref(size), values) or size.value != ct.sizeof(values):
+            return None
+        return [dict(minimum=lo, maximum=hi) for lo, hi in values]
 
     def prop(device, key, scope=b"glob", kind=uint):
         address = (uint * 3)(int.from_bytes(key, "big"), int.from_bytes(scope, "big"), 0)
@@ -44,9 +61,44 @@ def default_hal():
         if device:
             rows.append(dict(direction=direction, sample_hz=prop(device, b"nsrt", kind=ct.c_double),
                              buffer_frames=prop(device, b"fsiz"), running_any=prop(device, b"gone"),
+                             buffer_ranges_frames=ranges(device, b"fsz#"),
+                             sample_ranges_hz=ranges(device, b"nsr#"),
                              safety_frames=prop(device, b"saft", scope),
                              latency_frames=prop(device, b"ltnc", scope)))
     return rows or None
+
+
+def topology(text):
+    stack, rows = [], []
+    current = None
+    for line in text.splitlines():
+        node = re.match(r"([ |]*)\+-o (.*?)  <class ([^,]+),", line)
+        if node:
+            depth = len(node[1]) // 2
+            stack[depth:] = [node[2]]
+            cls = node[3]
+            current = None
+            if re.search(r"IOPCIDevice|Thunderbolt|USB4|UCSI|TypeC|USB.*Port", cls, re.I):
+                current = dict(path="/".join(stack), driver=cls, connector=None)
+                rows.append(current)
+        elif current is not None:
+            port = re.match(r'^[ |]*"UsbConnector" = (\d+)$', line)
+            if port:
+                current["connector"] = int(port[1])
+    return rows if stack else None
+
+
+def battery(text):
+    fields = dict(re.findall(r'^\s*"(CycleCount|AppleRawMaxCapacity|DesignCapacity|IsCharging|ExternalConnected)" = (Yes|No|\d+)$',
+                             text, re.M))
+    if not fields:
+        return None
+    full, design = (int(fields.get(key, 0)) for key in ("AppleRawMaxCapacity", "DesignCapacity"))
+    flags = {"Yes": True, "No": False}
+    return dict(cycles=int(fields["CycleCount"]) if "CycleCount" in fields else None,
+                charging=flags.get(fields.get("IsCharging")), external=flags.get(fields.get("ExternalConnected")),
+                raw_full=full or None, design=design or None,
+                health_pct=round(100*full/design, 2) if full and design else None)
 
 
 def kexts(text):
@@ -187,6 +239,8 @@ print(json.dumps(c.parse_counters(c.parse_sysctl_batch_output(raw, keys))))
         data = dict(schema_version=1, environment=env, start=start, errors=self.errors,
                     identity=dict(git_sha=sha, worktree_status=status, kexts=kexts(self.run("kextstat"))),
                     displays=displays(report), audio=audio or None, default_hal=default_hal(),
+                    topology=topology(self.run("ioreg", "-p", "IOService", "-w0", "-k", "UsbConnector")),
+                    battery=battery(self.run("ioreg", "-r", "-c", "AppleSmartBattery", "-d1", "-l")),
                     power=dict(policy=self.run("pmset", "-g", "custom") or None, assertions=counts or None),
                     network=dict(interfaces=interfaces(self.run("ifconfig", "-a")),
                                  wifi_tx_mbps=wifi(self.report("SPAirPortDataType"))))

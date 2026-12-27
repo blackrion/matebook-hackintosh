@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.output import BASE, publish
@@ -21,10 +22,10 @@ GATES = {
 }
 PACKAGES = {"platform": ("FLMHPlatformNative.kext",),
             "kext": ("XeGraphics.kext", "XeFramebuffer.kext", "XeMTLDriver.bundle"),
-            "input": ("FLMHTouchpad.kext",), "media": ("XeVADriver.bundle",)}
+            "input": ("FLMHTouchpad.kext", "FLMHKeyboard.kext"), "media": ("XeVADriver.bundle",)}
 LIMITS = {"platform": "未验证 FLMH0001 提供方及睡醒",
           "kext": "未验证启动资源移交、显示恢复、120 Hz 与 Metal",
-          "input": "要求 LPSS 禁用，禁止部署，未验证实际触控传输",
+          "input": "要求 LPSS 禁用，禁止部署，缺 FLMHSet1Provider，未验证触控及键盘传输",
           "media": "临时路径未获信任，未验证系统发现、硬件解码"}
 MEDIA = "build.log signature.txt exports.txt deps.txt imports.txt offline.txt".split()
 KPI = ["System.kext/PlugIns/"+n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
@@ -33,6 +34,7 @@ PROVIDERS = {
     "FLMHPlatformNative": KPI,
     "XeGraphics": GRAPHICS + ["IOAcceleratorFamily2", "IOSurface"],
     "XeFramebuffer": GRAPHICS + ["AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDeviceControl"],
+    "FLMHKeyboard": KPI + ["IOHIDFamily"],
     "FLMHTouchpad": KPI + ["IOHIDFamily", "IOPCIFamily"],
 }
 LEGACY = re.compile(r"IntelXe|NMXAccel|NMXAGDC|NVRM|NVMTL|VoodooI2C|Vulkan|FFmpeg|libav(codec|util|format)|libanv|_anv_|_vk[A-Z]|_avcodec_", re.I)
@@ -99,6 +101,8 @@ def libraries(name):
     if SOURCE_ONLY and name in PROVIDERS:
         repo = Path(__file__).resolve().parents[2]
         folder = repo/"native-input/kext" if name == "FLMHTouchpad" else repo/"native-kext"/name
+        if name == "FLMHKeyboard":
+            folder = repo/"native-input/keyboard"
         if name == "FLMHPlatformNative":
             folder = repo/"native-platform/flmh-trim"
         return plistlib.loads((folder/"Info.plist").read_bytes())["OSBundleLibraries"]
@@ -134,6 +138,8 @@ def metadata(item, info, ids, matches):
         expected[name] = dict(IOProviderClass="IOACPIPlatformDevice", IONameMatch="FLMH0001")
     if name == "FLMHTouchpad":
         expected = dict(FLMHLpss=dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7e788086"))
+    if name == "FLMHKeyboard":
+        expected[name] = dict(IOProviderClass="FLMHSet1Provider")
     for cls, entry in expected.items():
         entry.update(IOClass=cls, CFBundleIdentifier=ident)
     require(info.get("IOKitPersonalities", {}) == expected, "unexpected PCI/ACPI match "+name)
@@ -149,9 +155,39 @@ def command(*args):
 
 def default_start(group):
     path, macro = GATES[group]
+    value = macro_default(group, path, macro)
+    if group == "input" and macro_default(group, "keyboard/FLMHKeyboard.cpp", "FLMH_KBD_ALLOW_START") != value:
+        return None
+    return value
+
+
+def macro_default(group, path, macro):
     source = (Path(__file__).resolve().parents[2]/("native-"+group)/path).read_text()
     values = re.findall(r"^#define\s+"+macro+r"\s+([01])\s*$", source, re.M)
     return int(values[0]) if len(values) == 1 else None
+
+
+def input_gate(root):
+    verifier = Path(__file__).resolve().parents[2]/"native-input/abi/25G342/verify.py"
+    for item in PACKAGES["input"]:
+        name = Path(item).stem
+        binary = root/item/"Contents/MacOS"/name
+        imports = command("nm", "-ju", binary)
+        require(not re.search("IOPCIDevice9metaClass|IOWorkLoop8workLoop|IOTimerEventSource16timerEventSource|"
+                              "IOInterruptEventSource20interruptEventSource", imports), "active input imports")
+        asm = command("otool", "-tvV", binary)
+        for cls in ([name, "FLMHLpss"] if name == "FLMHTouchpad" else [name]):
+            label = f"__ZN{len(cls)}{cls}5startEP9IOService:"
+            lines = asm.split(label+"\n")
+            require(len(lines) == 2 and [" ".join(line.split()[1:]) for line in lines[1].splitlines()[:5]]
+                    == ["pushq %rbp", "movq %rsp, %rbp", "xorl %eax, %eax", "popq %rbp", "retq"],
+                    cls+" start is not a disabled stub")
+        if not SOURCE_ONLY:
+            # The repository verifier writes a thin KDK image relative to cwd.
+            with tempfile.TemporaryDirectory() as work:
+                (Path(work)/"build").mkdir()
+                subprocess.check_output([sys.executable, "-B", "-Werror", verifier, KDK.parent,
+                                         binary.absolute(), "0"], cwd=work, timeout=30)
 
 
 def gate(root, group, evidence=None):
@@ -159,6 +195,10 @@ def gate(root, group, evidence=None):
         return None
     review = (root/"REVIEW.txt").read_text()
     modes = re.findall(r"START=([01])\b", review.partition("\n")[0])
+    if group == "input":
+        require(review.splitlines()[:1] == ["OFFLINE ONLY | 25G342 x86_64 | FLMH_INPUT_ALLOW_START=0 | FLMH_KBD_ALLOW_START=0"],
+                "input requires START=0 for both drivers")
+        modes = ["0"]
     if evidence is not None:
         evidence["staged_start"] = int(modes[0]) if len(modes) == 1 else "unknown"
     require(default_start(group) == 0, group+" source must default to START=0")
@@ -171,9 +211,7 @@ def gate(root, group, evidence=None):
             command(sys.executable, "-B", "-Werror", Path(__file__).resolve().parents[1]/"flmh-trim/verify.py",
                     root/"FLMHPlatformNative.kext/Contents/MacOS/FLMHPlatformNative", "0")
     elif group == "input":
-        imports = command("nm", "-ju", root/"FLMHTouchpad.kext/Contents/MacOS/FLMHTouchpad")
-        require(not re.search("IOPCIDevice9metaClass|IOWorkLoop8workLoop|IOTimerEventSource16timerEventSource|"
-                              "IOInterruptEventSource20interruptEventSource", imports), "active input imports")
+        input_gate(root)
     else:
         for name in ("XeGraphics", "XeFramebuffer"):
             asm = command("otool", "-tvV", root/(name+".kext")/"Contents/MacOS"/name)

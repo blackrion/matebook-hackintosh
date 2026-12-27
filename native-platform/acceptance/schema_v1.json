@@ -5,6 +5,14 @@
     "text": {"type": ["string", "null"]},
     "count": {"type": ["integer", "null"]},
     "number": {"type": ["number", "null"]},
+    "ranges": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["minimum", "maximum"],
+        "properties": {"minimum": {"type": "number"}, "maximum": {"type": "number"}}
+      }
+    },
     "hal_direction": {
       "type": "object", "additionalProperties": false,
       "required": ["safety_frames", "latency_frames", "stream_latency_frames"],
@@ -37,6 +45,8 @@
               "name": {"$ref": "#/$defs/text"},
               "sample_hz": {"$ref": "#/$defs/number"},
               "buffer_frames": {"$ref": "#/$defs/count"},
+              "buffer_ranges_frames": {"$ref": "#/$defs/ranges"},
+              "sample_ranges_hz": {"$ref": "#/$defs/ranges"},
               "input": {"$ref": "#/$defs/hal_direction"},
               "output": {"$ref": "#/$defs/hal_direction"},
               "listener_status": {"type": "integer"},
@@ -174,6 +184,25 @@
       }
     },
     "audio_bench": {"$ref": "#/$defs/audio_bench"},
+    "battery": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": ["cycles", "charging", "external", "raw_full", "design", "health_pct"],
+      "properties": {
+        "cycles": {"$ref": "#/$defs/count"}, "charging": {"type": ["boolean", "null"]},
+        "external": {"type": ["boolean", "null"]}, "health_pct": {"$ref": "#/$defs/number"},
+        "raw_full": {"$ref": "#/$defs/count"}, "design": {"$ref": "#/$defs/count"}
+      }
+    },
+    "topology": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "driver", "connector"],
+        "properties": {
+          "path": {"type": "string"}, "driver": {"type": "string"}, "connector": {"$ref": "#/$defs/count"}
+        }
+      }
+    },
     "default_hal": {
       "type": ["array", "null"],
       "items": {
@@ -182,6 +211,8 @@
         "additionalProperties": false,
         "properties": {
           "direction": {"type": "string"},
+          "buffer_ranges_frames": {"$ref": "#/$defs/ranges"},
+          "sample_ranges_hz": {"$ref": "#/$defs/ranges"},
           "sample_hz": {"$ref": "#/$defs/number"},
           "buffer_frames": {"$ref": "#/$defs/count"},
           "running_any": {"$ref": "#/$defs/count"},

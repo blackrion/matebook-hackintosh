@@ -31,6 +31,30 @@ static void frames(AudioObjectID id, UInt32 key, UInt32 scope) {
     else printf("null");
 }
 
+static void ranges(AudioDeviceID id, UInt32 key) {
+    Address a = {key, GLOBAL, kAudioObjectPropertyElementMain};
+    UInt32 size;
+    if (AudioObjectGetPropertyDataSize(id, &a, 0, NULL, &size) ||
+        !size || size > 65536 || size % sizeof(AudioValueRange)) {
+        printf("null");
+        return;
+    }
+    AudioValueRange *values = malloc(size);
+    size_t count = size / sizeof *values;
+    int valid = values && get(id, key, GLOBAL, values, size);
+    for (size_t i = 0; valid && i < count; ++i)
+        valid = isfinite(values[i].mMinimum) && isfinite(values[i].mMaximum) &&
+                values[i].mMinimum >= 0 && values[i].mMinimum <= values[i].mMaximum;
+    if (valid) {
+        putchar('[');
+        for (size_t i = 0; i < count; ++i)
+            printf("%s{\"minimum\":%.17g,\"maximum\":%.17g}", i ? "," : "",
+                   values[i].mMinimum, values[i].mMaximum);
+        putchar(']');
+    } else printf("null");
+    free(values);
+}
+
 static void direction(AudioDeviceID id, UInt32 scope) {
     Address a = {kAudioDevicePropertyStreams, scope, kAudioObjectPropertyElementMain};
     UInt32 size;
@@ -108,6 +132,10 @@ static void report(AudioDeviceID id, Observation *o) {
     else printf("null");
     printf(",\"buffer_frames\":");
     frames(id, kAudioDevicePropertyBufferFrameSize, GLOBAL);
+    printf(",\"buffer_ranges_frames\":");
+    ranges(id, kAudioDevicePropertyBufferFrameSizeRange);
+    printf(",\"sample_ranges_hz\":");
+    ranges(id, kAudioDevicePropertyAvailableNominalSampleRates);
     printf(",\"input\":");
     direction(id, kAudioDevicePropertyScopeInput);
     printf(",\"output\":");

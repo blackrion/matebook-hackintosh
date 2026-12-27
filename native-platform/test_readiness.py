@@ -60,9 +60,11 @@ class Staging(unittest.TestCase):
         self.addCleanup(td.cleanup)
         self.root = Path(td.name)
         lines = []
-        for name in ("REVIEW.txt", "FLMHTouchpad.kext/Contents/Info.plist",
-                     "FLMHTouchpad.kext/Contents/MacOS/FLMHTouchpad",
-                     "FLMHTouchpad.kext/Contents/_CodeSignature/CodeResources"):
+        names = ["REVIEW.txt"]
+        for driver in ("FLMHTouchpad", "FLMHKeyboard"):
+            names.extend(driver+".kext/Contents/"+part for part in
+                         ("Info.plist", "MacOS/"+driver, "_CodeSignature/CodeResources"))
+        for name in names:
             path = self.root/name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"sample")
@@ -82,12 +84,19 @@ class Staging(unittest.TestCase):
             review.write_text(header)
             with self.assertRaisesRegex(ValueError, "requires START=0"):
                 stack.gate(self.root, "kext")
-        review.write_text("FLMH_INPUT_ALLOW_START=0")
+        header = "OFFLINE ONLY | 25G342 x86_64 | FLMH_INPUT_ALLOW_START=0 | FLMH_KBD_ALLOW_START=0"
+        for bad in (header.split(" | FLMH_KBD")[0], header[:-1]+"1", header.replace("INPUT_ALLOW_START=0", "INPUT_ALLOW_START=1")):
+            review.write_text(bad)
+            with self.assertRaisesRegex(ValueError, "requires START=0"):
+                stack.gate(self.root, "input")
+        review.write_text(header)
         with patch.object(stack, "command", return_value="__ZN11IOPCIDevice9metaClassE"):
             with self.assertRaisesRegex(ValueError, "active input"):
                 stack.gate(self.root, "input")
         with patch.object(stack, "command", return_value=""):
-            self.assertEqual(stack.gate(self.root, "input"), 0)
+            with self.assertRaisesRegex(ValueError, "disabled stub"):
+                stack.gate(self.root, "input")
+        review.write_text("START=0")
         with self.assertRaisesRegex(ValueError, "dual-mode"):
             stack.gate(self.root, "platform")
 
