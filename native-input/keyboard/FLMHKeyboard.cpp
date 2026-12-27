@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: MIT
+#ifdef KERNEL
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/IOMessage.h>
 #include <libkern/c++/OSString.h>
 #include <mach/mach_time.h>
-#include "Set1.hpp"
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOLib.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSData.h>
+#include "Ports.hpp"
+#else
+#include "../tests/Kit.hpp"
+#endif
+#include "I8042.hpp"
 
 #ifndef FLMH_KBD_ALLOW_START
 #define FLMH_KBD_ALLOW_START 0
@@ -17,6 +28,8 @@ class FLMHKeyboard : public IOHIDDevice {
 #pragma clang diagnostic pop
     OSDeclareDefaultStructors(FLMHKeyboard)
 #if FLMH_KBD_ALLOW_START
+    uint8_t requested=0;
+public:
     static bool report(void *ctx,const uint8_t *data,unsigned size) {
         auto *buf=IOBufferMemoryDescriptor::withBytes(data,size,kIODirectionNone);
         if (!buf) return false;
@@ -35,51 +48,30 @@ class FLMHKeyboard : public IOHIDDevice {
             pad->release();
         }
     }
-    flmh::Set1 keyboard{{this,report,press}};
+    uint8_t leds() const { return __atomic_load_n(&requested,__ATOMIC_RELAXED); }
+    using IOHIDDevice::setReport;
+    IOReturn setReport(IOMemoryDescriptor *buf,IOHIDReportType type,IOOptionBits options) override {
+        uint8_t out[2]{};
+        if (!buf || type!=kIOHIDReportTypeOutput || buf->getLength()!=2 ||
+            (options&255)>1 || buf->readBytes(0,out,2)!=2 || out[0]!=1)
+            return kIOReturnBadArgument;
+        // HID output may re-enter during handleReport. Defer port I/O to tick.
+        __atomic_store_n(&requested,out[1]&7,__ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
 #endif
 public:
     bool start(IOService *provider) override {
         return FLMH_KBD_ALLOW_START && IOHIDDevice::start(provider);
     }
-#if FLMH_KBD_ALLOW_START
-    // Synchronous provider workloop only. No polling, port or IRQ ownership.
-    IOReturn message(UInt32 type,IOService *sender,void *arg) override {
-        if (sender && sender==getProvider()) {
-            const auto now=mach_absolute_time()/1000;
-            bool ok;
-            switch (type) {
-            case iokit_vendor_specific_msg(1):
-                ok=keyboard.byte(uint8_t(reinterpret_cast<uintptr_t>(arg)),now);
-                break;
-            case iokit_vendor_specific_msg(2): // sleep, wake or FIFO loss
-                ok=keyboard.releaseAllKeys();
-                break;
-            case iokit_vendor_specific_msg(3):
-                ok=keyboard.tick(now);
-                break;
-            case iokit_vendor_specific_msg(4): // EC make
-            case iokit_vendor_specific_msg(5): // EC break, bindings empty by default
-                ok=keyboard.ec(uint16_t(reinterpret_cast<uintptr_t>(arg)),
-                               type==iokit_vendor_specific_msg(4),now);
-                break;
-            default: return IOHIDDevice::message(type,sender,arg);
-            }
-            return ok ? kIOReturnSuccess : kIOReturnError;
-        }
-        return IOHIDDevice::message(type,sender,arg);
-    }
-    void stop(IOService *provider) override {
-        keyboard.releaseAllKeys();
-        IOHIDDevice::stop(provider);
-    }
-#endif
     OSString *newTransportString() const override { return OSString::withCString("PS/2"); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out) return kIOReturnBadArgument;
         static const uint8_t descriptor[]={
             // Keyboard: ID 1, 232 bits indexed by usage (including modifiers).
             5,1,9,6,0xa1,1,0x85,1,5,7,0x19,0,0x29,0xe7,
-            0x15,0,0x25,1,0x75,1,0x95,0xe8,0x81,2,0xc0,
+            0x15,0,0x25,1,0x75,1,0x95,0xe8,0x81,2,
+            5,8,0x19,1,0x29,3,0x95,3,0x91,2,0x95,5,0x91,3,0xc0,
             // Consumer control: ID 2, one little-endian selector.
             5,12,9,1,0xa1,1,0x85,2,0x19,0,0x2a,0x2a,2,
             0x15,0,0x26,0x2a,2,0x75,16,0x95,1,0x81,0,0xc0
@@ -89,6 +81,7 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(FLMHKeyboard, IOHIDDevice)
+#include "Provider.inc"
 extern "C" {
 KMOD_EXPLICIT_DECL(org.hacktion.FLMHKeyboard, "0.1.0", nullptr, nullptr)
 }

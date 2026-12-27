@@ -12,7 +12,7 @@ stage=$(mktemp -d /tmp/native-input-usb-stage.XXXXXXXX)
 trap 'if [[ -f "$stage/REVIEW.txt" ]]; then cat "$stage/REVIEW.txt" >&2; fi' ERR
 {
     echo 'OFFLINE ONLY | 25G342 x86_64 | FLMH_INPUT_ALLOW_START=0 | FLMH_KBD_ALLOW_START=0'
-    echo 'Stage 4f | FLMHSet1Provider absent by design. No EC bindings or i8042 ownership.
+    echo 'Stage 4g | Internal FLMHSet1Provider. PS2K matching and port I/O only in START=1. No EC bindings.
     Typing suppression tested on synthetic frames. No live input acceptance.
     PCI owner disabled. START=0 refuses start.
     INTC1083 GPI0 resource 0 / group 2 bit 9 / Level ActiveLow. PADBAR and ownership need live review.

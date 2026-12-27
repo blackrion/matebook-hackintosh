@@ -10,6 +10,8 @@ namespace flmh {
 #ifdef KERNEL
 // Private, synchronous IOService message. Argument is monotonic us by value.
 constexpr unsigned typingMessage=iokit_vendor_specific_msg(0x4b44);
+#else
+constexpr unsigned typingMessage=0x4b44;
 #endif
 class Typing {
     alignas(8) uint64_t stamp=0;

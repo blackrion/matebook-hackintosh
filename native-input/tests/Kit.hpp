@@ -8,6 +8,10 @@
 #define OSDynamicCast(type,p) dynamic_cast<type *>(p)
 #define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p)=nullptr; } while (0)
 using IOReturn=int;
+using UInt32=unsigned;
+using IOOptionBits=unsigned;
+using IOHIDReportType=int;
+constexpr int kIOHIDReportTypeOutput=42;
 enum { kIOReturnSuccess=0, IOPMAckImplied=0, kIOReturnNoMemory=1, kIOReturnBadArgument,
        kIODirectionNone,kIOHIDReportTypeInput,kIOServiceSynchronous,kIOPMPowerOn,kIOPMDeviceUsable };
 struct IOPMPowerState { unsigned fields[12]; };
@@ -17,7 +21,8 @@ struct OSObject {
     inline static int live=0;
     OSObject(){++live;}
     virtual ~OSObject(){--live;}
-    void release(){delete this;}
+    unsigned refs=1;
+    void release(){if (!--refs) delete this;}
 };
 struct OSNumber {static OSNumber *withNumber(int,int){return nullptr;}};
 struct OSString {static OSString *withCString(const char *){return nullptr;}};
@@ -32,7 +37,12 @@ static flmh::Registers controllerIO,padIO;
 static bool occupied;
 struct IOService : OSObject {
     IOService *owner=nullptr;
-    bool pm=false;
+    bool pm=false,ps2=false;
+    inline static IOService *pad=nullptr;
+    inline static IOService *keyboard=nullptr;
+    virtual int message(unsigned,IOService *,void *){return 1;}
+    bool metaCast(const char *n){return this==keyboard && !strcmp(n,"FLMHKeyboard");}
+    static OSObject *serviceMatching(const char *n){assert(!strcmp(n,"FLMHLpss"));return new OSObject;}
     ~IOService(){assert(!owner && !pm);}
     virtual bool start(IOService *){return true;}
     virtual void stop(IOService *){}
@@ -42,7 +52,11 @@ struct IOService : OSObject {
     void close(IOService *p){assert(isOpen(p));owner=nullptr;}
     IOService *getClient(){return occupied ? this : nullptr;}
     static OSObject *nameMatching(const char *n){assert(!strcmp(n,"INTC1083"));return new OSObject;}
-    static IOService *copyMatchingService(OSObject *){return new IOService;}
+    static IOService *copyMatchingService(OSObject *){
+        if (!pad) return new IOService;
+        ++pad->refs;
+        return pad;
+    }
     IOMemoryMap *mapDeviceMemoryWithIndex(int n){
         assert(owner && !n);
         return new IOMemoryMap(padIO,0xe0d10000,65536);
@@ -69,6 +83,10 @@ struct IOPCIDevice : IOService {
 };
 struct IOBufferMemoryDescriptor : OSObject {
     Bytes bytes;
+    size_t getLength(){return bytes.size();}
+    size_t readBytes(unsigned i,void *p,unsigned n){
+        assert(i+n<=bytes.size()); memcpy(p,bytes.data()+i,n); return n;
+    }
     static IOBufferMemoryDescriptor *withBytes(const uint8_t *p,unsigned n,int){
         auto *b=new IOBufferMemoryDescriptor;
         b->bytes.assign(p,p+n);
@@ -79,12 +97,18 @@ using IOMemoryDescriptor=IOBufferMemoryDescriptor;
 static void receive(const Bytes &);
 struct IOHIDDevice : IOService {
     virtual OSString *newTransportString() const=0;
-    virtual OSNumber *newVendorIDNumber() const=0;
-    virtual OSNumber *newProductIDNumber() const=0;
+    virtual int setReport(IOMemoryDescriptor *,int,unsigned){return 1;}
+    virtual OSNumber *newVendorIDNumber() const{return nullptr;}
+    virtual OSNumber *newProductIDNumber() const{return nullptr;}
     virtual int newReportDescriptor(IOMemoryDescriptor **) const=0;
     bool start(IOService *) override {
         IOMemoryDescriptor *b=nullptr;
-        assert(!newReportDescriptor(&b) && b->bytes==Bytes(descriptor,descriptor+665));
+        assert(!newReportDescriptor(&b));
+        if (b->bytes.size()==665) assert(b->bytes==Bytes(descriptor,descriptor+665));
+        else {
+            assert(b->bytes.at(1)==1 && b->bytes.at(3)==6);
+            keyboard=this;
+        }
         b->release();
         return true;
     }

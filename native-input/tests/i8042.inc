@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT
+struct KeyboardPorts {
+    inline static std::deque<uint8_t> fifo;
+    inline static Bytes writes;
+    inline static uint8_t config=0x24;
+    inline static bool configuring=false,busy=false,full=false,silent=false;
+    inline static unsigned resend=0,delays=0,reads=0;
+    static uint64_t now(){return clockNs/1000;}
+    static void delay(){++delays;clockNs+=10000;}
+    static uint8_t read(uint16_t port) {
+        if (port==0x64) return (busy ? 2 : 0)|(full || !fifo.empty());
+        assert(port==0x60);
+        ++reads;
+        if (full) return 0x1e;
+        assert(!fifo.empty());
+        auto value=fifo.front();
+        fifo.pop_front();
+        return value;
+    }
+    static void write(uint16_t port,uint8_t value) {
+        assert(!busy);
+        if (port==0x64) {
+            assert(value==0x20 || value==0x60);
+            if (value==0x20) fifo.push_back(config);
+            else configuring=true;
+            return;
+        }
+        assert(port==0x60);
+        if (configuring) {
+            config=value;
+            configuring=false;
+            return;
+        }
+        writes.push_back(value);
+        if (silent) return;
+        if (resend) {--resend;fifo.push_back(0xfe);}
+        else fifo.push_back(0xfa);
+    }
+};
+#define FLMH_KBD_ALLOW_START 1
+#include "../keyboard/FLMHKeyboard.cpp"
+
+static Bytes bitmap,media;
+static bool held(unsigned usage) {return bitmap.at(1+usage/8)&(1u<<(usage%8));}
+
+template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
+    using P=KeyboardPorts;
+    auto *padIRQ=IOInterruptEventSource::source;
+    auto *padTimer=IOTimerEventSource::source;
+    IOService port;
+    FLMHSet1Provider keyboard;
+    assert(!keyboard.start(&port));
+    port.ps2=true;
+    occupied=true;
+    assert(!keyboard.start(&port) && !port.owner);
+    occupied=false;
+    for (int at:{0,1}) {
+        IOWorkLoop::failAt=at;
+        FLMHSet1Provider partial;
+        assert(!partial.start(&port) && !port.owner);
+    }
+    IOWorkLoop::failAt=-1;
+    assert(keyboard.start(&port));
+    IOService::pad=&pad;
+    auto *irq=IOInterruptEventSource::source;
+    auto *timer=IOTimerEventSource::source;
+    auto scan=[&](Bytes bytes) {
+        assert(P::fifo.empty());
+        P::fifo.assign(bytes.begin(),bytes.end());
+        irq->fire();
+        assert(P::fifo.empty());
+    };
+    auto output=[&](uint8_t bits) {
+        IOMemoryDescriptor out;
+        out.bytes={1,bits};
+        assert(!static_cast<IOHIDDevice *>(IOService::keyboard)->setReport(&out,kIOHIDReportTypeOutput,1));
+        timer->fire();
+    };
+    auto power=[&](bool on){assert(!keyboard.setPowerState(on,&port));};
+    for (unsigned i=0;i<200;i++) {
+        P::writes.clear();
+        power(true);
+        assert(P::config==0x65 && irq->enabled && timer->armed);
+        assert(P::writes==Bytes({0xf5,0xf6,0xf0,2,0xed,uint8_t(i ? 6 : 0),0xf4}));
+        scan({0x2a,0xe0,0x1d});
+        assert(held(225) && held(228));
+        if (!i) touch(padIRQ,2,2);
+        scan({0x1e});
+        assert(held(4) && held(225) && held(228));
+        if (!i) {
+            for (unsigned j=0;j<5;j++) {
+                clockNs+=48000000;
+                touch(padIRQ,5,2);
+            }
+            clockNs+=5000000;
+            touch(padIRQ,5,5);
+            touch(padIRQ,0,5);
+            scan({0x9e,0xaa,0xe0,0x9d,0x3a});
+            assert(!held(4) && !held(225) && !held(228) && held(57));
+            P::writes.clear();
+            P::resend=1;
+            P::fifo.push_back(0xba);
+            output(2);
+            assert(!held(57) && P::writes==Bytes({0xed,0xed,4}));
+            output(3);
+            assert(P::writes==Bytes({0xed,0xed,4,0xed,6}));
+        }
+        scan({0xe0,0x48,0xe0,0x30});
+        assert(held(82) && media==Bytes({2,0xe9,0}));
+        power(false);
+        assert(P::config==0x24 && !irq->enabled && !timer->armed);
+        Bytes empty(30);
+        empty[0]=1;
+        assert(bitmap==empty && media==Bytes({2,0,0}));
+        irq->action(irq->target,irq,1);
+        timer->action(timer->target,timer);
+        assert(!irq->enabled && !timer->armed);
+    }
+    power(true);
+    for (unsigned i=0;i<64;i++) irq->fire();
+    assert(irq->enabled);
+    irq->fire();
+    assert(!irq->enabled && timer->delay==50);
+    timer->fire();
+    assert(irq->enabled);
+    power(false);
+    P::busy=true;
+    P::delays=0;
+    power(true);
+    assert(!irq->enabled && P::delays==200);
+    P::busy=false;
+    P::full=true;
+    P::reads=0;
+    timer->fire();
+    assert(!irq->enabled && P::reads==64);
+    P::full=false;
+    P::silent=true;
+    P::delays=0;
+    timer->fire();
+    assert(!irq->enabled && P::delays==2000);
+    P::silent=false;
+    P::resend=6;
+    timer->fire();
+    assert(!irq->enabled && P::resend==3);
+    timer->fire();
+    assert(!irq->enabled && !timer->armed && !P::resend);
+    keyboard.stop(&port);
+    assert(!port.owner);
+    IOService::pad=IOService::keyboard=nullptr;
+    IOInterruptEventSource::source=padIRQ;
+    IOTimerEventSource::source=padTimer;
+    std::puts("PASS START=1 i8042 IRQ1 -> HID -> FLMHLpss -> MT2 2/5 fingers, LED ACK/RESEND, IBF/OBF, storm, 200 PM cycles");
+}

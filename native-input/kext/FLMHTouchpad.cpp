@@ -228,14 +228,12 @@ public:
         IOService::stop(provider);
         return false;
     }
-#ifdef KERNEL
     IOReturn message(UInt32 type,IOService *sender,void *arg) override {
         if (type!=flmh::typingMessage) return IOService::message(type,sender,arg);
         if (!sender || !sender->metaCast("FLMHKeyboard")) return kIOReturnBadArgument;
         typing.press(reinterpret_cast<uintptr_t>(arg));
         return kIOReturnSuccess;
     }
-#endif
     void stop(IOService *provider) override {
         shutdownPad();
         IOService::stop(provider);

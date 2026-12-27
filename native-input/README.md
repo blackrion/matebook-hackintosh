@@ -1,4 +1,4 @@
-# FLMHTouchpad + FLMHKeyboard · Stage 4f
+# FLMHTouchpad + FLMHKeyboard · Stage 4g
 
 MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链接依赖。**原始 PTP 自动接管未成立**。现役设备依靠转换层，不能据此卸载现有驱动。
 
@@ -10,15 +10,21 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链
 
 本轮只读 `ioreg -r -n PS2K -d1 -l` 可见 MSFT0001、PNP0303、端口 0x60/0x64 和 IRQ 1。现役 PS/2 驱动仍绑定，不能据此确认控制器翻译模式或华为 Fn 码。参考 [Set-1 表](https://wiki.osdev.org/PS/2_Keyboard#Scan_Code_Set_1) 与本机 SDK 的 IOHIDUsageTables.h。未读写端口、采集真实按键或控制背光。
 
-[Set1](keyboard/Set1.cpp) 接收已翻译的字节，区分 make/break、E0、Print Screen 假 Shift 和 E1 Pause。键盘 ID 1 是 Page 7 的 232 位位图，包含八个修饰键。Caps Lock 只报按下和松开，锁定状态由系统处理，未接 LED 输出。重复 make/break 去重。Consumer ID 2 是 Page 0x0C 单选择器，多键同时按下时取槽号最高者。媒体、静音、音量、屏幕亮度和键盘背光 Usage 见 [Fn](keyboard/Set1.hpp)。华为专有码全部为 `unverified_ec_scancode`，默认空表。构造时可传入生命周期覆盖解码器的最多 16 项 EcBinding，测试用编号纯属合成。
+[Set1](keyboard/Set1.cpp) 接收已翻译的字节，区分 make/break、E0、Print Screen 假 Shift 和 E1 Pause。键盘 ID 1 是 Page 7 的 232 位位图，包含八个修饰键。锁定状态由系统处理。ID 1 的输出报告含 Num、Caps、Scroll 三位，工作循环合并最新状态后用 0xED 更新 LED。重复 make/break 去重。Consumer ID 2 是 Page 0x0C 单选择器，多键同时按下时取槽号最高者。媒体、静音、音量、屏幕亮度和键盘背光 Usage 见 [Fn](keyboard/Set1.hpp)。华为专有码全部为 `unverified_ec_scancode`，默认空表。构造时可传入生命周期覆盖解码器的最多 16 项 EcBinding，测试用编号纯属合成。
 
-[FLMHKeyboard](keyboard/FLMHKeyboard.cpp) 继承 IOHIDDevice，默认 `FLMH_KBD_ALLOW_START=0`。START=1 仅匹配预留的 FLMHSet1Provider，本轮不实现 i8042 端口所有者。约定由同一工作循环同步发送 vendor message，参数按整数值传递。1 为扫描字节，2 为睡前、醒后或丢包时全释放，3 为看门狗 tick，4/5 为 EC 按下/释放。stop 也清键。批量输入上限 64 B，溢出、未知码、前缀中断超时 50 ms 或单键 30 s 未刷新均清键。发送失败在下一次调用重试双报告释放。超时是离线假设，长按不重复的修饰键可能被提前释放。
+[FLMHKeyboard](keyboard/FLMHKeyboard.cpp) 继承 IOHIDDevice。包内的 [FLMHSet1Provider](keyboard/Provider.inc) 继承 IOService。默认 `FLMH_KBD_ALLOW_START=0`，两类均拒绝启动，沿用全栈离线清单的禁用匹配表，不含端口操作。仅 [构建脚本](scripts/verify_input.sh) 的 START=1 审查副本匹配 IOACPIPlatformDevice / PNP0303。所有者检查 PS2K、两个单字节资源、IRQ 1 及占用情况，打开节点后创建 HID 子设备。两个模式分别核对匹配表和虚表。平台侧旧提示仍写着缺少提供者，未改动跨模块脚本。
+
+[i8042](keyboard/I8042.hpp) 在同一工作循环处理 IRQ、PM 和 LED。唤醒时两次核对控制字，保留第二通道设置，开启翻译，停扫并恢复默认值，选择扫描集 2，恢复 LED 后开启 IRQ 1 和扫描。睡眠和故障时屏蔽事件源，尝试恢复原控制字，释放键盘和消费键。状态轮询间隔 10 µs，输入忙上限 200 次，单字节响应上限 2,000 次，RESEND 每字节最多重发两次。每次最多排空 64 字节，每 25 ms 允许 64 次中断，故障按 50/100/200/400 ms 退避。只在命令事务中等待响应，常态由中断读键。未验证固件时序、实际输出报告格式、IRQ 竞争及睡醒恢复。
+
+批量输入上限 64 B，溢出、未知码、前缀中断超时 50 ms 或单键 30 s 未刷新均清键。发送失败在下一次调用重试双报告释放。超时是离线假设，长按不重复的修饰键可能被提前释放。
 
 [键盘仿真](tests/keyboard.cpp) 驱动同一解码器和报告生成器，检查 200 轮睡醒、截断 E0、丢断码、溢出、12,800 个连续坏字节、接收失败和并发时间戳更新。未加载键盘 kext，未验证系统枚举、真实 PM 通知和热键响应。
 
 ## 打字防误触
 
 成功上报非修饰键首次按下后，键盘仅向 FLMHLpss 发送单调微秒时间，不传键值。触控板用原子最大值防止乱序覆盖。MtAdapter::bindTyping 默认窗口 250 ms，可传 0 禁用。窗口内忽略新触点，原有触点仍可移动、释放，物理按键独立传递。到期后仍在板上的触点重新走常规边缘判定。窗口可能延迟刻意的新落指，尚未真机调参。
+
+[联合仿真](tests/i8042.inc) 用虚拟端口和 IRQ 1 执行 START=1 提供者与 HID 子设备，覆盖 Shift、右 Ctrl、E0、媒体键、LED 期间穿插的断码、ACK/RESEND、输入忙、输出持续满、无应答、风暴、退避耗尽和 200 轮睡醒。模拟服务查找后，实际 FLMHLpss::message 接收打字时间戳。虚拟 GXTP7863 从两指增加到五指，经触控板 HID ID 4 和本机 MT2 解析器核对窗口内两指、窗口后五指及释放。
 
 [打字回归](tests/stress.inc) 通过同一 Set1 和 Typing 在主机模拟跨设备通知，200 组共 6,000 帧，经下述真实解析器检查拖动、滚动、三枚新触点、边缘位移、按键 ID 2、抬指及窗口到期前后 1 µs。未实测内核服务发现、消息时延或实际手势识别。
 
@@ -67,7 +73,7 @@ FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。单独
 
 [启动测试](tests/start.inc) 用单线程 IOKit 替身执行同一份 START=1 所有者代码。模拟 PCI、MMIO、PM、IRQ 和 handleReport，验证资源冲突、事件源注册失败回收、锁与所有权拒绝。模拟总线检查 30 B / 665 B 读取、SET_POWER、RESET、两个 Feature 的精确字节。连续 200 轮睡醒，每轮注入滞留回调，电平风暴、连续 NACK、部分读、持续忙各 50 轮。另测初始 NACK、取消退避和重试耗尽。检查 0–5 指、点击、疑似掌压、释放，以及停止后模拟对象归零。
 
-仅主机端把 handleReport 收到的 ID 4 再解码为 MT2，调用本机 UUID 锁定的 MultitouchSupport 解析器和 MTContact 转换函数。每帧 0x44 头长 22 B，每条路径 22 B，点击另走 ID 2。启动仿真 4,000 帧、11,000 条路径逐条比对 ID、阶段和坐标。测试坐标为合成的边界及中点，不能证明真机轨迹精度或 Apple 手势接管。内核不向 GXTP7863 描述符发送 0x44。
+仅主机端把 handleReport 收到的 ID 4 再解码为 MT2，调用本机 UUID 锁定的 MultitouchSupport 解析器和 MTContact 转换函数。每帧 0x44 头长 22 B，每条路径 22 B，点击另走 ID 2。启动仿真含 8 帧联合测试，另有 4,000 帧、11,000 条路径逐条比对 ID、阶段和坐标。测试坐标为合成的边界及中点，不能证明真机轨迹精度或 Apple 手势接管。内核不向 GXTP7863 描述符发送 0x44。
 
 [确定性压测](tests/stress.inc) 从 I2C 长度头、ID 4 到 MT2 + ID 2，种子 0x7863。12,000 帧、33,345 条路径覆盖单指移动和按下拖拽、双指滚动和缩放、三指拖拽、四指滑动、五指交错进出、乱序与整组换 ID。按原始轨迹独立核对坐标、阶段、时间、按钮与 ID 集合，再由本机解析结果逐字节核对。另 12,000 个截断、越界、全零、异常数量、重复 ID 或保留位错误的包在进入 Apple 解析器前拒绝。另测 32 位毫秒回绕。系统私有框架本身未插桩。
 

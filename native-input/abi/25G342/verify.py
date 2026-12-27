@@ -61,7 +61,8 @@ owner = {'__ZN11IOPCIDevice9metaClassE', '__ZN10IOWorkLoop8workLoopEv',
          '__ZN18IOTimerEventSource16timerEventSourceEP8OSObjectPFvS1_PS_E',
          '__ZN22IOInterruptEventSource20interruptEventSourceEP8OSObjectPFvS1_PS_iEP9IOServicei'}
 if keyboard:
-    owner = {'_mach_absolute_time'}
+    owner.remove('__ZN11IOPCIDevice9metaClassE')
+    owner.add('_mach_absolute_time')
 require((undefined & owner) == (owner if start else set()), 'wrong START owner imports')
 print(f'START={start} {binary.name} import gate checked')
 missing = undefined.copy()
@@ -114,9 +115,12 @@ for i, (old, new) in enumerate(zip(base, derived)):
 print(len(base), 'IOHIDDevice slots checked')
 
 if keyboard:
-    sys.exit(0)
+    match = dict(IOProviderClass="IOACPIPlatformDevice", IONameMatch="PNP0303") if start else dict(IOProviderClass="FLMHSet1Provider")
+    driver = "FLMHSet1Provider" if start else "FLMHKeyboard"
+    match.update(IOClass=driver, CFBundleIdentifier="org.hacktion.FLMHKeyboard")
+    require(info["IOKitPersonalities"] == {driver: match}, "keyboard START personality mismatch")
 
-# The PCI owner inherits IOService. Unlike the kexts the release kernel
+# The PCI or ACPI owner inherits IOService. Unlike the kexts the release kernel
 # uses unslid virtual addresses, with segment-specific file offsets.
 kernel = providers['kernel']
 symbols = {}
@@ -127,21 +131,25 @@ for value, symbol in re.findall(r'^([0-9a-f]{16}) . (\S+)$', run('nm', '-n', ker
 vt = addresses['__ZTV9IOService']
 vm, offset = re.search(r'segname __DATA_CONST\s+vmaddr (0x\w+)\s+vmsize \S+\s+fileoff (\d+)',
                        run('otool', '-l', kernel)).groups()
-owner_slots = table(binary, '8FLMHLpss')
+owner_class = '16FLMHSet1Provider' if keyboard else '8FLMHLpss'
+owner_slots = table(binary, owner_class)
 require(len(owner_slots) == 266 and addresses['_kOSBooleanTrue'] - vt == 8 * 269,
         'IOService vtable size drift')
 pointers = struct.unpack_from('<266Q', kernel.read_bytes(), int(offset) + vt - int(vm, 16) + 16)
 for i, (pointer, actual) in enumerate(zip(pointers, owner_slots)):
     expected = symbols[pointer]
-    override = {re.sub(r'^__ZN(K?)(9IOService|8OSObject)', r'__ZN\g<1>8FLMHLpss', name)
+    override = {re.sub(r'^__ZN(K?)(9IOService|8OSObject)', r'__ZN\g<1>' + owner_class, name)
                 .replace('EjPS_', 'EjP9IOService').replace('EPS_', 'EP9IOService').replace('EmPS_', 'EmP9IOService')
                 for name in expected}
     require((expected | override) & actual, f'IOService slot {i}: {expected} -> {actual}')
     if '__ZN9IOService13setPowerStateEmPS_' in expected:
-        require(('__ZN8FLMHLpss13setPowerStateEmP9IOService' if start else
+        require((f'__ZN{owner_class}13setPowerStateEmP9IOService' if start else
                  '__ZN9IOService13setPowerStateEmPS_') in actual, 'PM owner override')
         print('setPowerState slot', i)
 print(len(owner_slots), 'IOService slots checked')
+
+if keyboard:
+    sys.exit(0)
 
 plugins = ext / 'AppleTopCase.kext/Contents/PlugIns'
 for directory, name, symbol in (

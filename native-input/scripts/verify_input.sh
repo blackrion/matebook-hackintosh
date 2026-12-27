@@ -22,6 +22,11 @@ for start in 0 1; do
         bin=$bundle/MacOS/$device
         mkdir -p "$bundle/MacOS"
         cp "$src"/Info.plist "$bundle/"
+        if [[ $device == FLMHKeyboard && $start == 1 ]]; then
+            plutil -replace IOKitPersonalities -json '{"FLMHSet1Provider":{
+                "CFBundleIdentifier":"org.hacktion.FLMHKeyboard","IOClass":"FLMHSet1Provider",
+                "IOProviderClass":"IOACPIPlatformDevice","IONameMatch":"PNP0303"}}' "$bundle/Info.plist"
+        fi
         objects=()
         for file in "${files[@]}"; do
             obj=$out/$(basename "$file" .cpp).o
@@ -39,7 +44,7 @@ done
 for test in keyboard mt2 sim; do
     sources=("tests/$test.cpp")
     if [[ $test != keyboard ]]; then sources+=(core/*.cpp); fi
-    if [[ $test != sim ]]; then sources+=(keyboard/Set1.cpp); fi
+    sources+=(keyboard/Set1.cpp)
     for sanitizer in address,undefined thread; do
         echo "$test $sanitizer"
         xcrun clang++ "${flags[@]}" -fsanitize="$sanitizer" -fno-sanitize-recover=all \

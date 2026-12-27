@@ -3,9 +3,13 @@
 #define FLMH_INPUT_ALLOW_START 1
 #include "../kext/FLMHTouchpad.cpp"
 
+#include "i8042.inc"
+
 // Only the host consumes published ID 4 through the experimental MT2 adapter.
 static MtAdapter *consumer;
 static void receive(const Bytes &b) {
+    if (b.at(0)==1) {assert(b.size()==30);bitmap=b;return;}
+    if (b.at(0)==2) {assert(b.size()==3);media=b;return;}
     Gxtp7863Report r{};
     assert(r.decode(b.data(),b.size()) && consumer->update(r,clockNs/1000));
 }
@@ -170,6 +174,19 @@ static void startup() {
             tick->action(tick->target,tick);
             assert(s.executed==before && !irq->enabled && !tick->armed);
         }
+        boot(false);
+        typingHardware(owner,[&](IOInterruptEventSource *padIRQ,unsigned n,unsigned expected){
+            clockNs+=1000000;
+            auto b=packet(n);
+            b[28]=uint8_t(log.frames);
+            s.feed(b);
+            g[0x208]|=512;
+            g[0x960]|=2;
+            unsigned before=log.frames;
+            padIRQ->fire();
+            assert(log.frames==before+1 && log.last.bytes[16]==expected);
+        });
+        assert(!owner.setPowerState(0,&owner));
         // Initial power-on can NACK too. Sleep cancels a queued retry, and
         // sustained failure leaves both sources disabled after three retries.
         auto *tick=IOTimerEventSource::source;
@@ -192,6 +209,6 @@ static void startup() {
         assert(!pci.enabled && !pci.owner && !owner.IOService::pm);
     }
     consumer=nullptr;
-    assert(!OSObject::live && log.frames==4000 && paths==11000);
-    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 4000 frames, 11000 paths, 200 cycles, storm/NACK/partial/busy/stale IRQ, live mock objects=0");
+    assert(!OSObject::live && log.frames==4008 && paths==11000);
+    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 4008 frames, 11000 baseline paths, 200 cycles, storm/NACK/partial/busy/stale IRQ, live mock objects=0");
 }
