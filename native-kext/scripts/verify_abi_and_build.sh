@@ -13,22 +13,26 @@ kernel_flags=( "${flags[@]}" -std=c++17 -mkernel -fapple-kext -fno-exceptions -f
         -DKERNEL -nostdinc -isystem "$sdk/System/Library/Frameworks/Kernel.framework/Headers" \
         -isystem "$(clang -print-resource-dir)/include" -Iabi/25G342)
 for n in XeGraphics XeFramebuffer; do
-    for file in "$n"/core/*.cpp; do
+    for file in "$n"/{core,hw}/*.cpp; do
         xcrun clang++ "${kernel_flags[@]}" -c "$file" -o "build/$(basename "$file" .cpp).o"
     done
     xcrun clang++ "${kernel_flags[@]}" -S "$n/$n.cpp" -o "build/$n.s"
 done
-for suite in core sync; do
+for suite in core sync hardware; do
     xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
-        -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/core/*.cpp XeFramebuffer/core/*.cpp -o "build/$suite-tests"
+        -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp -o "build/$suite-tests"
     "build/$suite-tests"
 done
+xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    tests/ioaccel.c XeMTLDriver/IOAccel.c -framework IOKit -o build/ioaccel-tests
+build/ioaccel-tests
 python3 -B abi/25G342/verify.py "$K"
 
 source scripts/compiler.sh
 xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
     -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
-objects+=(build/XeTransport.o)
+xcrun clang "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
+objects+=(build/XeTransport.o build/IOAccel.o)
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
 mkdir -p "$(dirname "$bin")"
@@ -53,7 +57,7 @@ while read -r path rest; do
 done < <(tail -n +2 <<< "$deps")
 nm "$bin" > build/bundle.symbols
 if grep -Ei ' (_+anv_|_+vk[A-Z]|_+spirv_|_+LLVM[A-Z]|_+nvmtl|_+nmx|_+nvrm)' build/bundle.symbols; then exit 1; fi
-for entry in nm_compile_air_to_intel_cs nm_compile_render brw_compile_cs brw_compile_vs brw_compile_fs; do
+for entry in xeTransaction xeExchange xeHandshake nm_compile_air_to_intel_cs nm_compile_render brw_compile_cs brw_compile_vs brw_compile_fs; do
     grep -Eq " [tT] _${entry}$" build/bundle.symbols
 done
 symbols=$(nm -g "$bin")
@@ -78,11 +82,13 @@ build/verify_metal_live "$bundle" offline
 
 # Only the explicitly requested hardware gate opens the prototype service.
 if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
+    xcrun clang "${flags[@]}" "${includes[@]}" tests/handshake.c -framework IOKit -o build/handshake
     cd ..
     out="$PWD/native-kext/build"
     ./hacktion counters | tee "$out/before"
     # Reject an unexpected sticky fault mask before opening the device.
     python3 -B native-metal/tests/check_counters.py "$out/before" "$out/before" >/dev/null
+    "$out/handshake" "$bin"
     for stage in compute render tile4; do
         status=0
         (cd native-kext && build/verify_metal_live "$bundle" "$stage") || status=$?

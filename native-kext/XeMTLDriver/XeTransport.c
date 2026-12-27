@@ -281,5 +281,19 @@ static bool render(const nm_render_program *p, void *pixels, bool tiled) {
 }
 
 static bool offline(void) { return false; }
-const XeTransport XeOffline = {offline, NULL, NULL};
-const XeTransport XePrototype = {available, compute, render};
+const XeTransport XeOffline = {.available = offline};
+const XeTransport XePrototype = {.available = available, .compute = compute, .render = render};
+
+static bool standardAvailable(void) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGraphics"));
+    if (!service) return false;
+    bool ok = IOObjectConformsTo(service, "IOAccelerator");
+    IOObjectRelease(service);
+    return ok;
+}
+
+// Packet transport only. No speculative translation of Metal shaders
+// to undocumented IOAccelNewResourceArgs or CommandQueueSubmitArgs.
+const XeTransport XeIOAccelerator = {
+    .available = standardAvailable, .handshake = xeHandshake, .exchange = xeExchange
+};

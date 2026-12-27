@@ -171,6 +171,13 @@ def main():
         require(table + delta == entry and
                 family.data[entry:entry + 12] == bytes.fromhex("49 8b 07 4c 89 ff ff 90") + struct.pack("<I", slot),
                 f"newUserClient type {kind} -> {slot:#x}")
+    # Device/Shared legacy methods and Shared/Queue dispatch descriptors.
+    for base, expected in ((0x6fbb0, (2, 0, 64)), (0x6fbe0, (2, 0, 64)),
+                           (0x77cb0, (3, 0xffffffff, 0xffffffff)), (0x77ce0, (0, 1, 0))):
+        require(struct.unpack_from("<QQQ", family.data, base + 24) == expected, hex(base))
+    for base, expected in ((0x780a0, (0, 0xffffffff, 0, 0xffffffff)),
+                           (0x7c788, (0, 0xffffffff, 0, 0))):
+        require(struct.unpack_from("<IIII", family.data, base + 8) == expected, hex(base))
     allowed = set()
     for path in [kdk / "System/Library/Kernels/kernel", gfx, family.path, control.path]:
         allowed.update(exports(path))
@@ -208,16 +215,22 @@ def main():
             require(match["IOMatchCategory"] == "IOAccelerator" and
                     match["MetalPluginName"] == "XeMTLDriver", "Metal matching")
         (bundle / "Info.plist").write_bytes(info)
-        objects = [build / src.with_suffix(".o").name for src in sorted((Path(name) / "core").glob("*.cpp"))]
+        objects = [build / src.with_suffix(".o").name for folder in ("core", "hw")
+                   for src in sorted((Path(name) / folder).glob("*.cpp"))]
         run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, *objects, "-o", binary)
-        cores = (("PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport") if name == "XeGraphics"
-                 else ("DisplayPipe", "DisplayPipeSync"))
+        cores = (("PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport", "Bar0", "Forcewake") if name == "XeGraphics"
+                 else ("DisplayPipe", "DisplayPipeSync", "Panel"))
         defined = run("nm", "-gjU", binary)
         for core in cores:
             require("__ZN2xe" + tag(core) in defined, name + " missing " + core)
         result = Image(binary)
         undefined = set(run("nm", "-ju", binary).split())
-        require(undefined and not undefined - allowed, sorted(undefined - allowed))
+        providers = allowed.copy()
+        if name == "XeGraphics":
+            require(plistlib.loads(info)["OSBundleLibraries"]["com.apple.iokit.IOPCIFamily"] == "2.9",
+                    "PCI provider dependency")
+            providers.update(exports(ext / "IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"))
+        require(undefined and not undefined - providers, sorted(undefined - providers))
         print(f"{name}: {len(undefined)} imports resolved")
         require(struct.unpack_from("<I", result.data, 12)[0] == 0xb, "MH_KEXT_BUNDLE")
         require("cxa_pure_virtual" not in run("nm", binary), name + " pure virtual")

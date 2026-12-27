@@ -1,13 +1,49 @@
-# Stage 1.3d · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3e · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 22bda88）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 53d4e2f）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3e 标准传输与硬件层
+
+[标准传输](XeMTLDriver/IOAccel.c) 通过 `XeIOAccelerator.handshake` 打开同一
+IOAccelerator 的 5、6、8，读 Device 0/1 各 64 字节，按 8、6、5 关闭。
+真机门禁从已签名 bundle 取出该接口。本机现役节点返回 NVIDIAAccelerator。
+只读握手成功不代表该节点支持新驱动的命令格式。
+
+`XeIOAccelerator.exchange` 仅匹配 XeGraphics。每次交易独占连接，调用 Shared 0
+创建、Queue 1 提交、等待、关闭队列、Shared 1 释放，保留首个错误。25G342
+方法表只确定变长结构及标量数量。调用者提供资源请求、回包解析、命令结构和有界
+等待函数。等待超时后必须保留外部映射直至确认硬件停止。未接入私有结构编码器或
+Metal compute/render 转换。新 Kext 的 start 仍拒绝启动，完整交易只经
+[Mock](tests/ioaccel.c) 验证，覆盖 13 个错误注入点与畸形回包。
+
+[硬件层](XeGraphics/hw/Hardware.cpp) 对 8086:7D55 映射非缓存 BAR0。
+Tahoe 将 IOPCIDevice 标为弃用，仅在内核适配函数签名局部处理该诊断。
+GT0 含 Render，GT1 使用媒体 GSI 偏移。每域引用计数，ACK 超时回退。
+CSS 检查结构、版本、长度与 RSA 区间，HuC 先解析 GSC CPD。签名认证由硬件负责。
+GuC DMA 入口要求调用方已完成复位、固定 GGTT 映射、ADS、启动参数和 WOPCM 锁定。
+本阶段只在仿真器执行 DMA，不运行真实硬件初始化。可用本地固件额外复核布局。
+
+```sh
+native-kext/build/hardware-tests /path/to/mtl_guc_70.bin /path/to/mtl_huc_gsc.bin
+```
+
+本机 GuC 70.53.0 与 HuC 8.5.4 解析得到上传长度 319936 和 558784 字节，
+RSA 各 384 字节。两镜像共同分区算例的 base 为 0x90000，size 为 0x367000。
+
+[内屏](XeFramebuffer/hw/Panel.cpp) 仅接管已建立的 Pipe A、DDI A 四通道 SST
+10 bpc 模式。依据像素时钟和 HTOTAL/VTOTAL 核对 2880×1920、120 Hz ±0.5 Hz。
+PSR、PSR2 或 FBC 开启时拒绝翻页。调用者负责链路、水位和映射。
+RGB10A2 低位为 R，设置 RGBX 顺序位。Tile4 以 128 字节为步长单位，
+最后写 PLANE_SURF，帧号变化且 SURFLIVE 命中后才确认。超时恢复旧平面，
+恢复失败保留两块映射。[三组仿真测试](tests/hardware.cpp) 覆盖 Forcewake、
+CSS/WOPCM/DMA、翻页及异常恢复。未验证真实面板翻页、低功耗或 120 Hz 帧节奏。
 
 ## 1.3d 真机门禁
 
@@ -24,7 +60,7 @@ XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x2 native-kext/scripts/verify_abi_and
 [编码器](XeMTLDriver/Commands.inc) 每个命令缓冲区只支持一次 dispatch 或 draw，
 同步 commit 等待硬件 user fence（2 秒超时）并检查 PostSync，waitUntilCompleted 与 commit 共用锁。
 [传输接口](XeMTLDriver/XeTransport.h) 隔离引擎、VM 和提交生命周期。
-当前使用已加载的 IntelXe type 0 原型通道，未连接未来的 IOAccelerator type 5/6/8。
+这三项真机提交仍使用已加载的 IntelXe type 0 原型通道。
 
 | 7D55 目标 | 输入与布局 | 本机 CPU 逐项比对 |
 |---|---|---|
@@ -184,7 +220,7 @@ canSubmitCommandBuffer 返回 false，0x47898 的暂停桩不睡眠。禁止进�
 以 KDK 重定位补齐继承项。禁止直接链接 clang 中间结果。最终对六个类逐项检查
 元类 alloc 槽、分配字节数、父构造调用、实例表全部 1930 槽与尾零。两个
 MH_KEXT_BUNDLE 都必须没有 pure virtual 引用。nm -ju 逐项对照 kernel、
-IOGraphicsFamily、IOAcceleratorFamily2、AppleGraphicsDeviceControl 的 nm -gjU。
+IOGraphicsFamily、IOAcceleratorFamily2、AppleGraphicsDeviceControl 的 nm -gjU。XeGraphics 另校验 IOPCIFamily 2.9 导出。
 
 只匹配 8086:7D55。XeGraphics 声明 MetalPluginName 为 XeMTLDriver，未发布 GVA。
 六个 start 均拒绝启动，newUserClient 清空输出并返回不支持。未提供模块启动流程。
