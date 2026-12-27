@@ -46,6 +46,10 @@ fi
 if [ "$with_mtl_brc" = 1 ]; then
     git apply "$HERE/patches/0111-anv-mtl-huc-brc.patch"
 fi
+# The full daily variant also defers the spare RCS on 7D55 media devices.
+if [ "$with_release_fixes$with_ufence$with_mtl_brc" = 111 ]; then
+    git apply "$HERE/patches/0112-anv-mtl-defer-media-companions.patch"
+fi
 # an empty generated header the diff cannot carry
 mkdir -p src/intel/blorp/stub && : > src/intel/blorp/stub/blorp_shaders.h
 echo "patched: now run $HERE/configure.sh with MESA_SRC=$(pwd)"

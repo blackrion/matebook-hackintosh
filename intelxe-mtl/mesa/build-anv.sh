@@ -3,8 +3,8 @@
 # Each stage owns a fresh build directory. Only mesa.git and clc are cacheable.
 # intelxe.diff already includes 0110 (anon_file.c blob a90b874). 0102,
 # 0105, 0106, 0108 and 0109 are separate, independently applicable changes.
-# In particular neither variant includes the later 0106 DPB fix. Treat these
-# as experiment inputs, not drop-in replacements for every 0.1.8 workload.
+# Only the full mtl-daily variant applies 0112 (deferred MTL media RCS).
+# Post-prod9 release fixes include the 0106 DPB fix.
 set -euo pipefail
 export LC_ALL=C
 unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_INSERT_LIBRARIES
@@ -197,12 +197,15 @@ def version(*cmd):
 patches = [here / "intelxe.diff"]
 seq = (["0102"] if int(relfix) else []) + (["0103", "0104"] if int(ufence) else []) + \
       (["0105", "0106", "0108", "0109"] if int(relfix) else []) + (["0111"] if int(brc) else [])
+if variant == "mtl-daily":
+    seq.append("0112")
 for n in seq:
     patches += sorted((here / "patches").glob(n + "-*.patch"))
 meta = {
     "mesa_ref": ref, "mesa_git_sha1_override": os.environ["MESA_GIT_SHA1_OVERRIDE"][:10],
     "repository_commit": version("git", "-C", here, "rev-parse", "HEAD"),
     "variant": variant, "with_release_fixes": bool(int(relfix)),
+    "with_deferred_media_companions": variant == "mtl-daily",
     "with_ufence": bool(int(ufence)), "with_mtl_brc": bool(int(brc)),
     "patch_sha256": {p.name: sha(p) for p in patches},
     "llvm": (clc / "llvm-version").read_text().strip(), "clc_manifest_sha256": sha(clc / "SHA256SUMS.txt"),

@@ -1,0 +1,131 @@
+Subject: [PATCH] anv: initialize 7D55 media companion RCS on first use
+
+Upstream-Status: Inappropriate [macOS Xe media integration]
+SPDX-License-Identifier: MIT
+
+The video-only device still has compute and transfer queues. Their spare
+render contexts need initial state for MSAA copies but not ordinary video.
+Delay those submissions until an actual companion command is present,
+including after context recovery. Never skip synchronization of submitted
+work.
+
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1985,4 +1985,5 @@
+     */
+    bool                                      rt_state_initialized;
++   bool                                      defer_companion_init;
+    struct anv_async_submit                  *rt_init_submit;
+
+diff --git a/src/intel/vulkan/anv_genX.h b/src/intel/vulkan/anv_genX.h
+--- a/src/intel/vulkan/anv_genX.h
++++ b/src/intel/vulkan/anv_genX.h
+@@ -53,4 +53,6 @@
+
+ VkResult genX(init_queue_state)(struct anv_queue *queue);
++
++VkResult genX(queue_init_companion_state)(struct anv_queue *queue);
+
+ VkResult genX(queue_init_rt_state)(struct anv_queue *queue);
+diff --git a/src/intel/vulkan/genX_init_state.c b/src/intel/vulkan/genX_init_state.c
+--- a/src/intel/vulkan/genX_init_state.c
++++ b/src/intel/vulkan/genX_init_state.c
+@@ -1069,4 +1069,39 @@
+ }
+
++/* The 7D55 media device never uses RCS for its ordinary video/transfer
++ * work. Without this guard, creating compute and copy queues submits two
++ * independent render init batches that can block last-session teardown.
++ * Keep the original path for graphics clients, other devices and i915.
++ */
++static bool
++defer_media_companions(const struct anv_device *device)
++{
++   if (device->info->kmd_type != INTEL_KMD_TYPE_XE ||
++       device->info->pci_device_id != 0x7d55)
++      return false;
++
++   bool video = false;
++   for (uint32_t i = 0; i < device->queue_count; i++) {
++      const struct anv_queue_family *family = device->queues[i].family;
++      if (family->engine_class == INTEL_ENGINE_CLASS_RENDER)
++         return false;
++      video |= family->engine_class == INTEL_ENGINE_CLASS_VIDEO;
++   }
++   return video;
++}
++
++/* The queue's first real companion batch follows its state on the same
++ * engine. Keep the asynchronous fence and normal cleanup for that work.
++ */
++VkResult
++genX(queue_init_companion_state)(struct anv_queue *queue)
++{
++   assert(queue->defer_companion_init && !queue->init_companion_submit);
++   VkResult result = init_render_queue_state(queue, true);
++   if (result == VK_SUCCESS)
++      queue->defer_companion_init = false;
++   return result;
++}
++
+ /* The initial state of one queue's hardware contexts (its exec queue and, for compute and copy queues, the companion
+  * RCS one). Also used by nvmtl_anv_device_recover_v1 (anv_nvmtl_recover.c) when a banned exec queue is replaced by a
+@@ -1080,4 +1115,6 @@
+
+    queue->rt_state_initialized = false;
++   /* Also reset on recovery, which replaces the hardware contexts. */
++   queue->defer_companion_init = false;
+
+    switch (queue->family->engine_class) {
+@@ -1085,29 +1122,17 @@
+       res = init_render_queue_state(queue, false /* is_companion_rcs_batch */);
+       break;
+-   case INTEL_ENGINE_CLASS_COMPUTE: {
+-      res = init_compute_queue_state(queue);
+-      if (res != VK_SUCCESS)
+-         return res;
+-
+-      /**
+-       * Execute RCS init batch by default on the companion RCS command buffer in
+-       * order to support MSAA copy/clear operations on compute queue.
+-       */
+-      res = init_render_queue_state(queue, true /* is_companion_rcs_batch */);
+-      break;
+-   }
+    case INTEL_ENGINE_CLASS_VIDEO:
+       res = init_copy_video_queue_state(queue);
+       break;
++   case INTEL_ENGINE_CLASS_COMPUTE:
+    case INTEL_ENGINE_CLASS_COPY:
+-      res = init_copy_video_queue_state(queue);
++      res = queue->family->engine_class == INTEL_ENGINE_CLASS_COMPUTE ?
++         init_compute_queue_state(queue) : init_copy_video_queue_state(queue);
+       if (res != VK_SUCCESS)
+          return res;
+
+-      /**
+-       * Execute RCS init batch by default on the companion RCS command buffer in
+-       * order to support MSAA copy/clear operations on copy queue.
+-       */
+-      res = init_render_queue_state(queue, true /* is_companion_rcs_batch */);
++      queue->defer_companion_init = defer_media_companions(device);
++      if (!queue->defer_companion_init)
++         res = init_render_queue_state(queue, true);
+       break;
+    default:
+diff --git a/src/intel/vulkan/anv_batch_chain.c b/src/intel/vulkan/anv_batch_chain.c
+--- a/src/intel/vulkan/anv_batch_chain.c
++++ b/src/intel/vulkan/anv_batch_chain.c
+@@ -1533,4 +1533,11 @@
+       struct anv_cmd_buffer *cmd_buffer = (void *)submit->command_buffers[i];
+       if (!list_is_empty(&cmd_buffer->batch_bos)) {
++         /* Under device->mutex, before any batch in this submission. */
++         if (queue->defer_companion_init && cmd_buffer->companion_rcs_cmd_buffer) {
++            result = anv_genX(queue->device->info,
++                              queue_init_companion_state)(queue);
++            if (result != VK_SUCCESS)
++               goto fail;
++         }
+          cmd_buffers[cmd_buffer_count++] = cmd_buffer;
+       }
