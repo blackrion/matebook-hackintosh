@@ -4,6 +4,19 @@
 #include "compiler/air_to_intel.h"
 #include "compiler/air_render.h"
 
+typedef struct {
+    const void *indices;
+    unsigned count, width, instances;
+} XeIndexed;
+typedef struct {
+    unsigned x, y, width, height;
+    const void *texture, *vertex, *uniform;
+    void *second, *depth;
+    XeIndexed draws[2];
+    unsigned count;
+    bool sky;
+} XeDraw;
+
 // Synchronous contract. Resources are retained by the caller until retirement.
 typedef struct {
     void *pages;
@@ -12,8 +25,8 @@ typedef struct {
 
 typedef struct {
     bool (*available)(void);
-    bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding [3], unsigned groups);
-    bool (*render)(const nm_render_program *, void *pixels, bool tile4, const void *texture, const void *vertex, const void *clip);
+    bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding[3], unsigned groups);
+    bool (*render)(const nm_render_program *, void *pixels, bool tile4, const XeDraw *);
     kern_return_t (*handshake)(XeIdentity *);
     kern_return_t (*exchange)(const XePacket *);
 } XeTransport;

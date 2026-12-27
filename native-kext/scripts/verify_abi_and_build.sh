@@ -27,10 +27,10 @@ for mode in 0 1; do
 done
 xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -c XeMTLDriver/IOAccel.c -o build/test-io.o
-for suite in core sync hardware lifecycle connections callbacks bringup display; do
+for suite in core sync hardware lifecycle connections callbacks bringup display aux; do
     xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
         -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp build/test-io.o -framework IOKit -o "build/$suite-tests"
-    if [[ $suite == display && -n ${XE_PANEL_EDID:-} ]]; then
+    if [[ ( $suite == display || $suite == aux ) && -n ${XE_PANEL_EDID:-} ]]; then
         "build/$suite-tests" "$XE_PANEL_EDID"
     elif [[ $suite == bringup && -n ${XE_GUC_CSS:-} ]]; then
         expected=$(awk '/i915\/mtl_guc_70.bin/{print $1}' ../intelxe-mtl/firmware/probe-guc.sha256)
@@ -102,7 +102,13 @@ expect_failure 65 "$bundle" 25G341
 echo "Invalid arguments and wrong system build rejected"
 xcrun clang "${flags[@]}" -fobjc-arc tests/verify_metal_live.m \
     -framework Foundation -framework Metal -framework IOSurface -o build/verify_metal_live
-build/verify_metal_live "$bundle" offline
+build/verify_metal_live "$bundle" offline | tee build/advanced-cold.log
+# A second process must restore the additional linked pairs and both walkers.
+build/verify_metal_live "$bundle" offline > build/advanced-hot.log
+[[ $(grep -c 'Render ISA source=compiled' build/advanced-cold.log) -ge 2 ]]
+[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 6 ]]
+[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 3 ]]
+grep -q 'SkyLight PSO memory hit' build/advanced-hot.log
 
 # Only the explicitly requested hardware gate opens the prototype service.
 if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
@@ -121,7 +127,7 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?

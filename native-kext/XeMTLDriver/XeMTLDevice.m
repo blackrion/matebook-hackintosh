@@ -130,7 +130,7 @@ static NSData *digest(NSData *data) {
     if (_kernel) { nm_intel_cs_binary_dispose(_kernel); free(_kernel); }
 }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
-- (NSUInteger)staticThreadgroupMemoryLength { return 0; }
+- (NSUInteger)staticThreadgroupMemoryLength { return _kernel ? _kernel->shared_bytes : 0; }
 - (NSUInteger)threadExecutionWidth { return _width; }
 - (NSData *)xeCode:(MTLFunctionType)s { return s == MTLFunctionTypeKernel ? _code : nil; }
 - (NSUInteger)xeWidth:(MTLFunctionType)s { return s == MTLFunctionTypeKernel ? _width : 0; }
@@ -145,7 +145,7 @@ static NSData *digest(NSData *data) {
     MTLPixelFormat _format;
     NSData *_storage;
     struct intel_device_info *_dev;
-    BOOL _uniforms;
+    BOOL _uniforms, _sky, _mrt;
 }
 - (void)dealloc {
     free(_dev);
@@ -163,11 +163,11 @@ static NSData *digest(NSData *data) {
 
 // Xcode emits contiguous, 16-byte padded Darwin wrappers. Verify the
 // metallib HASH over each complete wrapper before decoding borrowed AIR.
-static BOOL validSlices(const uint8_t *bytes, size_t length, const nm_metallib_t *lib) {
+static BOOL validSlices(const uint8_t *bytes, size_t length, const nm_metallib_t *lib, BOOL apple) {
     uint64_t offset, size;
     memcpy(&offset, bytes + 72, 8);
     memcpy(&size, bytes + 80, 8);
-    if (offset > length || size != length - offset) return NO;
+    if (offset > length || size > length - offset || (!apple && size != length - offset)) return NO;
     for (size_t i = 0; i < lib->function_count; ++i) {
         const nm_metallib_fn_t *fn = &lib->functions[i];
         if (size < 20 || fn->bitcode != bytes + offset + 20 || fn->bitcode_size > size - 20)
@@ -237,15 +237,24 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         memcpy(&offset, (const char *)bytes + 24, 8);
     }
     NSMutableDictionary *entries = [NSMutableDictionary dictionary];
+    // 25G342 SkyLight carries an additional NAME/debug section after AIR.
+    // Admit only the exact system image here. Still verify all 31 slice hashes.
+    static const uint8_t skyHash[] = {
+        0x82,0xc3,0x92,0x11,0xaa,0xf9,0x13,0x62,0x3f,0x4c,0xb0,0x53,0x7f,0x55,0x07,0x80,
+        0xfe,0x96,0x3b,0x34,0xc1,0xc0,0x5b,0x77,0x9b,0x9f,0xff,0x17,0xd2,0x23,0x8f,0x61};
+    unsigned char hash[32];
+    BOOL apple = mapped && length==557392 && CC_SHA256(bytes,(CC_LONG)length,hash) &&
+                 !memcmp(hash,skyHash,sizeof(hash));
     BOOL ok = mapped && declared == length && nm_metallib_parse(bytes, length, &lib, msg, sizeof(msg));
     if (ok) {
         uint32_t count;
         memcpy(&count, (const char *)bytes + offset, 4);
-        ok = count == lib.function_count && validSlices(bytes, length, &lib);
+        ok = count == lib.function_count && validSlices(bytes, length, &lib, apple);
     }
     for (size_t i = 0; ok && i < lib.function_count; ++i) {
         const nm_metallib_fn_t *f = &lib.functions[i];
         NSString *name = @(f->name);
+        if (apple && ![name isEqual:@"SimpleVertex"] && ![name isEqual:@"SimpleTextureFragment"]) continue;
         XeMTLFunction *fn = [XeMTLFunction new];
         ok = name.length && !entries[name] && f->stage <= NM_AIR_STAGE_KERNEL && fn &&
              nm_air_bc_decode(f->bitcode, f->bitcode_size, f->name, &fn->_air, msg, sizeof(msg)) &&
@@ -273,9 +282,11 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Expected Xe kernel");
     nm_metallib_fn_t input = {.stage=NM_AIR_STAGE_KERNEL, .name=kernel->_air.kernel_name,
         .bitcode=kernel->_bitcode.bytes, .bitcode_size=kernel->_bitcode.length};
+    BOOL storage=[fn.name isEqual:@"write_2d"], reduce=[fn.name isEqual:@"slm_reduce"];
+    unsigned width=storage?32:64;
     nm_isa_source source;
-    if (!(computeCache ? nm_isa_get(computeCache,&input,64,&bin,&source,msg,sizeof(msg)) :
-          nm_compile_air_to_intel_cs(&kernel->_air,64,&bin,msg,sizeof(msg)))) {
+    if (!(computeCache ? nm_isa_get(computeCache,&input,width,&bin,&source,msg,sizeof(msg)) :
+          nm_compile_air_to_intel_cs(&kernel->_air,width,&bin,msg,sizeof(msg)))) {
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure,
                     [NSString stringWithUTF8String:msg] ?: @"Compute compilation failed");
     }
@@ -283,7 +294,9 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     if (computeCache) printf("Compute ISA source=%d\n",source);
     state->_code = [NSData dataWithBytes:bin.binary length:bin.binary_size];
     state->_width = bin.simd_size;
-    if ([fn.name isEqualToString:@"vec_add"] && (state->_kernel = malloc(sizeof(bin))))
+    if (([fn.name isEqual:@"vec_add"] || reduce || storage) &&
+        (reduce ? bin.shared_bytes==256 && bin.uses_barrier && bin.threads_per_tg>=2 :
+                  !bin.shared_bytes && !bin.uses_barrier) && storage==!bin.num_buffers && (state->_kernel = malloc(sizeof(bin))))
         *state->_kernel = bin;
     else nm_intel_cs_binary_dispose(&bin);
     return state;
@@ -297,6 +310,14 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Expected vertex + fragment");
     MTLRenderPipelineColorAttachmentDescriptor *a = desc.colorAttachments[0];
     BOOL blend = a.blendingEnabled;
+    BOOL sky=[vs.name isEqual:@"SimpleVertex"] && [fs.name isEqual:@"SimpleTextureFragment"];
+    BOOL mrt=[vs.name isEqual:@"primitives_vs"] && [fs.name isEqual:@"primitives_fs"];
+    MTLRenderPipelineColorAttachmentDescriptor *b=desc.colorAttachments[1];
+    if (desc.depthAttachmentPixelFormat!=(mrt?MTLPixelFormatDepth32Float:MTLPixelFormatInvalid) ||
+        desc.stencilAttachmentPixelFormat || b.pixelFormat!=(mrt?MTLPixelFormatBGRA8Unorm:MTLPixelFormatInvalid) ||
+        (mrt && (b.blendingEnabled || b.writeMask!=MTLColorWriteMaskAll || blend)) ||
+        ((sky || mrt) && a.pixelFormat!=MTLPixelFormatBGRA8Unorm) || (sky && !blend)) return nil;
+    for (unsigned i=2;i<8;i++) if (desc.colorAttachments[i].pixelFormat) return nil;
     if (blend && (a.sourceRGBBlendFactor != MTLBlendFactorSourceAlpha ||
         a.sourceAlphaBlendFactor != MTLBlendFactorSourceAlpha ||
         a.destinationRGBBlendFactor != MTLBlendFactorOneMinusSourceAlpha ||
@@ -304,7 +325,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         a.rgbBlendOperation != MTLBlendOperationAdd || a.alphaBlendOperation != MTLBlendOperationAdd))
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Unsupported blend factors");
     initCache();
-    NSArray *identity = @[@(NM_ISA_ABI), vs->_key, fs->_key, vs.name, fs.name, @(a.pixelFormat),
+    NSArray *identity = @[@3, @(NM_ISA_ABI), @(mrt), @(sky), vs->_key, fs->_key, vs.name, fs.name, @(a.pixelFormat),
                           @(blend), @(desc.rasterSampleCount), @(a.writeMask)];
     XeMTLRenderPipelineState *state = [pipelines objectForKey:identity];
     if (state) return state;
@@ -324,8 +345,8 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Unsupported Xe render pair");
     }
     // The fixed SBE layout in render_batch.h reads exactly two vec4 slots.
-    if (!disk && p.sampled) {
-        for (unsigned i=0; i<2; i++) {
+    if (!disk && (p.sampled || mrt)) {
+        for (unsigned i=0; i<(sky || mrt ? 1u : 2u); i++) {
             if (p.vs.base.vue_map.varying_to_slot[VARYING_SLOT_VAR0+i] != (int)i+2 ||
                 p.fs.urb_setup[VARYING_SLOT_VAR0+i] != (int)i || p.fs.flat_inputs ||
                 !p.fs.barycentric_interp_modes) {
@@ -341,9 +362,10 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_fsWidth = 16;
     state->_format = a.pixelFormat;
     state->_uniforms = [vs.name isEqual:@"composite_vs"] && [fs.name isEqual:@"composite_fs"];
-    BOOL textured = state->_uniforms || ([vs.name isEqual:@"tex_vs"] && [fs.name isEqual:@"tex_fs"]);
+    state->_sky=sky; state->_mrt=mrt;
+    BOOL textured = sky || state->_uniforms || ([vs.name isEqual:@"tex_vs"] && [fs.name isEqual:@"tex_fs"]);
     BOOL triangle = [vs.name isEqual:@"tri_vs"] && [fs.name isEqual:@"tri_fs"];
-    if (((triangle && !blend && !p.sampled) || (textured && blend && p.sampled &&
+    if ((((triangle || mrt) && !blend && !p.sampled) || (textured && blend && p.sampled &&
           a.pixelFormat == MTLPixelFormatBGRA8Unorm)) && desc.rasterSampleCount == 1 &&
         a.writeMask == MTLColorWriteMaskAll && (state->_program = malloc(sizeof(p)))) *state->_program = p;
     else nm_render_dispose(&p);

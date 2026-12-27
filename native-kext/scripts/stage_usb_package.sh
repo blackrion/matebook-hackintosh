@@ -25,7 +25,7 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 cat >"$tmp/REVIEW.txt" <<'LIST'
 25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=1
-Stage 1.3k 仅供离线审查。当前禁止引导，未验证真实设备启动。
+Stage 1.3l 仅供离线审查。当前禁止引导，未验证真实设备启动。
 [ ] XeReserveMTL7D55V1 仅隔离版。仍需可信 XeBootLeaseMTL7D55V1。核对 CSS、DMA、独占 GGTT、
     启动扫描面和 Family2 资源归属。停机前移交 PLANE_SURF 和 LIVE，复位失败保留映射。
 [ ] 核实 AGDC 0x925 / 0x941 与真机状态。未实现链路配置、色深及电源扩展查询。
@@ -37,7 +37,7 @@ Stage 1.3k 仅供离线审查。当前禁止引导，未验证真实设备启动
 [ ] 手动测试时先核实加载的两个 Kext 与插件身份，再核实类型 5/6/8、事件退休与回收。
 [ ] 核对内屏 2880×1920、标称 120 Hz、10-bit、VBlank、AGDC、跨进程 Tile4。
 [ ] 核对 EDO142 EDID、XePanelStep7D55V1 链路所有者、PSR2 退出、暗屏恢复 LUT/CTM、
-    新帧锁存与背光顺序。50 轮为仿真。现役服务的 Metal/握手结果不能签收新驱动。
+    新帧锁存与背光顺序。AUX、CR/EQ 和 50 轮睡醒仅仿真。现役服务的 Metal/握手结果不能签收新驱动。
 [ ] 记录故障计数、真实锁存和唤醒恢复。黑屏、超时、故障增加或回滚失败即停止测试。
 LIST
 (

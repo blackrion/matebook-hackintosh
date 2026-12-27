@@ -22,7 +22,7 @@ static void initCache(void) {
 // Linked stages cannot use nm_isa_get (compute-only). Serialize just the
 // scalar inputs of render_batch.h. Never persist Mesa pointers or padding.
 #define FIELDS(X) X(vs.base.dispatch_mode) X(sampled) X(vs.base.base.program_size) X(fs.base.program_size) \
- X(vs.uses_vertexid) X(vs.base.urb_read_length) X(vs.base.base.dispatch_grf_start_reg) \
+ X(vs.uses_instanceid) X(vs.uses_vertexid) X(vs.base.urb_read_length) X(vs.base.base.dispatch_grf_start_reg) \
  X(vs.base.base.total_scratch) X(fs.base.total_scratch) X(fs.dispatch_16) X(fs.prog_offset_16) \
  X(fs.num_varying_inputs) X(fs.flat_inputs) X(fs.barycentric_interp_modes) X(fs.uses_vmask) \
  X(fs.dispatch_grf_start_reg_16) X(fs.uses_src_depth) X(fs.uses_src_w) \

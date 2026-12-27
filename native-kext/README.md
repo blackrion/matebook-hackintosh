@@ -1,13 +1,82 @@
-# Stage 1.3k · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3l · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 eaa57b4）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 66041fa）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3l · Wave 13 · eDP AUX 与 7D55 Metal 真机测试
+
+在 25G342 上沿用下节的双模式构建、实机回归和离线 USB 预检命令。
+默认 `XE_ALLOW_LIVE_HW_START=0`。只有隔离目录使用 1。
+`XE_METAL_LIVE=1` 仅允许测试程序通过当前已加载的服务提交，不改变 Kext 的启动开关。
+
+### DDI A 与面板边界
+
+[AuxBacklight](XeFramebuffer/hw/AuxBacklight.cpp) 采用 Display Ver 14 地址
+`0x64010` 和五个大端数据寄存器 `0x64014…0x64024`。
+依据为仓内 7D55 [端口表](../intelxe-mtl/kernel/IntelXeFB/IntelXeDisplayPlan.h)、
+[AUX 与 I²C 帧](../intelxe-mtl/kernel/IntelXeFB/IntelXeFB.cpp)、
+[背光能力位](../intelxe-mtl/kernel/IntelXeFB/IntelXeBacklight.h)和
+[链路训练](../intelxe-mtl/kernel/IntelXeFB/IntelXeLink.cpp)。实现范围如下。
+
+- 原生 DPCD 每次 1–16 字节，最多 8 次尝试，DEFER 间隔 400 µs，
+  单次忙等待上限 10 ms。忙超时后不重发，不强制切断通道电源。
+  EDID 块 0 和 1 各用一次偏移写、八次 MOT 读、一次地址形式 STOP。
+- 按 `0x700…0x702`、`0x724` 探测亮度位宽。保留 `0x720` 和 `0x721` 无关位，
+  仅选择 DPCD 模式并写 `0x722…0x723`。百分比钳位到 0–100，每毫秒插值一步，
+  最多 1000 步，另计总线耗时。唤醒重新探测，用最后成功的百分比恢复。
+- 调用者串行持有显示电源域，预先配置相同速率和通道数，并通过 Source 回调执行
+  PHY 变更。CR 用 TPS1，EQ 按能力选择 TPS2/3/4，每阶段最多 5 次，
+  读取各通道电平请求，退出训练后复查符号锁定和对齐。
+  当前没有绑定真实面板所有者，未写物理 AUX、调光或执行睡醒。
+
+[ASan/UBSan 仿真](tests/aux.cpp) 覆盖超时、忙、短回复、两类 DEFER/NACK、亮度边界、
+五步渐变、恢复、训练成功与失败清理。提供 `XE_PANEL_EDID` 时还会将采集的 256 字节
+EDO142 数据送入寄存器模拟器，逐字节读回并交给 PanelEDID 解析。本机样本为 798720 kHz。
+
+### 标准 Metal 选择器与实际传输
+
+[验收程序](tests/Advanced.inc) 用 NSBundle 加载本次插件，经原型工厂取得设备。
+计算与绘制均走标准 Metal 选择器，底层仍使用当前 IntelXe type 0 提交。
+5/6/8 握手单独测试现役 IOAccelerator，返回 `NVIDIAAccelerator`、opened=3、
+queried=2、kr=0。没有安装新驱动，也没有验证系统自动发现、WindowServer 接管或白果对照。
+
+| 8086:7D55 工作负载 | 本机结果 |
+|---|---|
+| UINT16 近面后画 UINT32 远面，两实例、D32 LESS、双 BGRA8 IOSurface | RT0、RT1 各 65536/65536 |
+| 改为一条 UINT16 远面绘制、单实例，右半保留原值 | RT0、RT1 各 65536/65536 |
+| CCS0 静态 256 B SLM 和线程组屏障，64 组 × 64 线程 | 64/64，max_err=0 |
+| CCS0 write_2d，texture(0)，32 × 1 线程 | 65536/65536 |
+| 原版 SkyLight SimpleVertex + SimpleTextureFragment | 65536/65536，覆盖 4096 点 |
+| 同上，裁剪到 (80,110) 起的 36 × 27 区域 | 65536/65536，覆盖 828 点 |
+
+[绘制](XeMTLDriver/Render.inc) 限定为 256 × 256、单采样、颜色 Load/Store、
+D32 清为 1、LESS 写入。一个 pass 可提交最多两条同状态索引绘制，每条最多 4096 字节索引。
+深度效果由重叠区域的两张输出验证。顶点、索引和采样纹理复制到提交缓冲，颜色目标直接映射。
+[计算](XeMTLDriver/Commands.inc) 限定为已验证的三个内核。线程组额外空间按 16 字节对齐，
+静态与额外空间共用 1 KiB 硬件分配。归约着色器使用静态数组，未验证任意动态指针参数。
+
+使用 `newLibraryWithData:error:` 直接读取 25G342 系统 SkyLightShaders.air64.metallib。
+仅对匹配整库 SHA-256 的系统文件接受 AIR 后的附加区，继续验证全部 31 个切片，
+仅解码本次用到的两个函数。测试检查进程内 PSO 对象复用和跨进程磁盘 ISA 恢复。
+每队列串行异步提交，硬件 user fence 与 PostSync 都成功才更新事件，完成回调恰好一次。
+[事件](XeMTLDriver/Events.inc) 仅实现进程内计数和限时等待，不提供跨进程句柄。
+成功时计数从 3 到 9，离线错误路径保持 3。四项开机计数增量均为零，
+基线 stall=0、hang=1、missed_irq=0、dispatch_faults=0x22。相同粘滞位无法排除同位重触发。
+
+### 2026-12-27 验收记录
+
+两种模式各 2868/2868 槽、零纯虚引用、零编译警告。XeGraphics / XeFramebuffer
+在默认模式解析 714 / 398 个导入，隔离模式解析 728 / 407 个，全部匹配 25G342。
+ASan/UBSan、三个零泄漏检查、仓库 7/7 和 11 组真机计数器检查通过。
+SkyLight 两次进程内热命中样本为 21591 ns 和 4178 ns。离线 USB 预检包
+`/tmp/native-kext-usb-stage` 通过签名、KDK 依赖、ABI 与 10 项 SHA-256 校验，
+其中 bundle 可执行文件与实测产物逐字节相同。未写入 U 盘或引导分区。
 
 ## 1.3k · Wave 12 · 7D55 预约、显示与 Metal
 
@@ -37,7 +106,7 @@ DDC 只读提供方的 IODisplayEDID。已打开时 IOFramebuffer 调度电源�
 执行状态迁移。未完成翻页时拒绝下电。保存模式和色彩、退出 PSR2、停翻页、暗屏、断链，
 唤醒时先训练，再恢复 LUT/CTM，新帧代次递增且锁存后才允许亮屏。
 XePanelStep7D55V1 需由受信任的面板所有者同步提供保存、暗屏、下电、训练、新帧锁存和亮屏操作。
-本包未提供实际 AUX 训练和背光控制，缺少这些操作时拒绝对应迁移。未测试物理睡醒。
+1.3k 尚未提供 AUX 训练和背光控制，缺少这些操作时拒绝对应迁移。未测试物理睡醒。
 
 [Metal](XeMTLDriver/Commands.inc) 通过原型设备的标准 Metal 选择器提交。范围限定为
 128×128 RGBA8、归一化 nearest/clamp、源 Alpha 与 1−源 Alpha 同时作用于 RGB 和 Alpha，
@@ -391,8 +460,8 @@ XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x22 native-kext/scripts/verify_abi_an
 [验证程序](tests/verify_metal_live.m) 用 NSBundle 加载插件，由主类
 `+xeDeviceWithLiveTransport:` 选择传输。传 NO 时编码可用，提交以 Error 结束，不开端口。
 传 YES 时核对 8086:7D55，服务不可用则返回 nil。工厂之后仅调用标准 Metal 方法。
-[编码器](XeMTLDriver/Commands.inc) 每个命令缓冲区只支持一次 dispatch 或 draw，
-同步 commit 等待硬件 user fence（2 秒超时）并检查 PostSync，waitUntilCompleted 与 commit 共用锁。
+[编码器](XeMTLDriver/Commands.inc) 每个命令缓冲区支持一次 dispatch 或一个渲染 pass。
+1.3l 起 commit 异步提交，队列等待硬件 user fence（2 秒超时）并检查 PostSync，waitUntilCompleted 等到回调结束。
 [传输接口](XeMTLDriver/XeTransport.h) 隔离引擎、VM 和提交生命周期。
 这三项真机提交仍使用已加载的 IntelXe type 0 原型通道。
 

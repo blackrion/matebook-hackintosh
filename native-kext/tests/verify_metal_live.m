@@ -9,7 +9,7 @@ static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
 static id<MTLLibrary> library(id<MTLDevice> d, NSString *name) {
-    NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"build/%@.metallib", name]];
+    NSData *data = [NSData dataWithContentsOfFile:name.isAbsolutePath?name:[NSString stringWithFormat:@"build/%@.metallib", name]];
     if (!data.length) return nil;
     dispatch_data_t blob = dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     return [d newLibraryWithData:blob error:NULL];
@@ -235,6 +235,8 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
     return 0;
 }
 
+#include "Advanced.inc"
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4 && !strcmp(argv[1], "consume")) {
@@ -244,7 +246,9 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        CHECK((argc == 3 || service) && (!strcmp(argv[2],"offline") || !strcmp(argv[2],"compute") || !strcmp(argv[2],"tex_blend") || !strcmp(argv[2],"ubo") || !strcmp(argv[2],"render") || !strcmp(argv[2],"tile4")));
+        NSArray *stages=@[@"offline",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
+                           @"mrt",@"slm",@"storage",@"sky"];
+        CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
         BOOL live = strcmp(argv[2],"offline") != 0;
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         CHECK([bundle load]);
@@ -266,6 +270,16 @@ int main(int argc, char **argv) {
         [active endEncoding];
         [unfinished waitUntilCompleted];
         CHECK(unfinished.status == MTLCommandBufferStatusError);
+        if (!live || !strcmp(argv[2],"mrt")) {
+            CHECK(!advancedRender(d,q,live,NO,NO));
+            CHECK(!advancedRender(d,q,live,NO,YES));
+        }
+        if (!live || !strcmp(argv[2],"slm")) CHECK(!advancedCompute(d,q,live,NO));
+        if (!live || !strcmp(argv[2],"storage")) CHECK(!advancedCompute(d,q,live,YES));
+        if (!live || !strcmp(argv[2],"sky")) {
+            CHECK(!advancedRender(d,q,live,YES,NO));
+            CHECK(!advancedRender(d,q,live,YES,YES));
+        }
         if (!live || !strcmp(argv[2],"compute")) CHECK(!compute(d,q,live));
         if (!live || !strcmp(argv[2],"render")) CHECK(!render(d,q,live,NO,service,0));
         if (!live || !strcmp(argv[2],"tile4")) CHECK(!render(d,q,live,YES,service,0));
