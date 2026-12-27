@@ -4,6 +4,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include "../core/TouchpadPower.hpp"
+#include "../core/Mt2Report.hpp"
 #include <mach/mach_time.h>
 
 #ifndef FLMH_INPUT_ALLOW_START
@@ -19,8 +20,8 @@ struct InputSession {
     flmh::HidOverI2C hid;
     flmh::MtAdapter events;
     flmh::TouchpadPower power;
-    InputSession(flmh::Community73 pin,flmh::Registers controller,IOHIDEventService *service)
-        : gpio(pin),bus(controller),hid(bus),events({service,emitDigitizer}),
+    InputSession(flmh::Community73 pin,flmh::Registers controller,flmh::EventSink sink)
+        : gpio(pin),bus(controller),hid(bus),events(sink),
           power(gpio,hid,events) {}
 };
 
@@ -34,6 +35,11 @@ public:
     // Requires a validated, exclusively owned mapping and an existing event service.
     InputSession *session=nullptr;
     bool bind(flmh::Community73,flmh::Registers,IOHIDEventService *);
+    // Caller owns the encoder and its batch sink for the entire session.
+    bool bindMt2(flmh::Community73,flmh::Registers,flmh::Mt2Encoder &);
+private:
+    bool bindSink(flmh::Community73,flmh::Registers,flmh::EventSink);
+public:
     void free() override {
         if (session) session->power.setPowerState(false,nowUs());
         delete session;
@@ -43,10 +49,16 @@ public:
     bool timeout();
 };
 OSDefineMetaClassAndStructors(FLMHLpss, IOService)
-bool FLMHLpss::bind(flmh::Community73 pin,flmh::Registers controller,IOHIDEventService *service) {
-    if (!FLMH_INPUT_ALLOW_START || session || !service || !controller.read ||
+bool FLMHLpss::bind(flmh::Community73 pin,flmh::Registers regs,IOHIDEventService *service) {
+    return service && bindSink(pin,regs,{service,emitDigitizer});
+}
+bool FLMHLpss::bindMt2(flmh::Community73 pin,flmh::Registers regs,flmh::Mt2Encoder &encoder) {
+    return bindSink(pin,regs,encoder.sink());
+}
+bool FLMHLpss::bindSink(flmh::Community73 pin,flmh::Registers controller,flmh::EventSink sink) {
+    if (!FLMH_INPUT_ALLOW_START || session || !sink.emit || !controller.read ||
         !controller.write || !controller.waitMicrosecond) return false;
-    session=new InputSession(pin,controller,service);
+    session=new InputSession(pin,controller,sink);
     if (!session) return false;
     if (session->power.setPowerState(true,nowUs())) return true;
     delete session;

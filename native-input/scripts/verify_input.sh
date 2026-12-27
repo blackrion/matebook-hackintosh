@@ -30,3 +30,6 @@ done
 xcrun clang++ "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all \
     -fno-omit-frame-pointer tests/sim.cpp core/*.cpp -o build/sim
 build/sim
+xcrun clang++ "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -fno-omit-frame-pointer tests/mt2.cpp core/Gxtp7863Report.cpp core/MtAdapter.cpp core/Mt2Report.cpp -o build/mt2
+build/mt2

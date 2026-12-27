@@ -40,15 +40,15 @@
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.iokit.IOHIDFamily</key>
-		<string>1.0.0</string>
+		<string>2.0.0</string>
 		<key>com.apple.kpi.bsd</key>
-		<string>8.0.0</string>
+		<string>25.6.0</string>
 		<key>com.apple.kpi.iokit</key>
-		<string>8.0.0</string>
+		<string>25.6.0</string>
 		<key>com.apple.kpi.libkern</key>
-		<string>8.0.0</string>
+		<string>25.6.0</string>
 		<key>com.apple.kpi.mach</key>
-		<string>8.0.0</string>
+		<string>25.6.0</string>
 	</dict>
 </dict>
 </plist>

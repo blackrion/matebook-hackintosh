@@ -1,4 +1,4 @@
-# FLMHTouchpad · Stage 4b · Wave 10
+# FLMHTouchpad · Stage 4c · Wave 12
 
 MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链接依赖。**原始 PTP 自动接管未成立**。现役设备依靠转换层，不能据此卸载现有驱动。
 
@@ -31,9 +31,11 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链
 
 ## Apple 接口和离线边界
 
-[25G342 证据记录](abi/25G342/Multitouch.md) 给出系统匹配字典、现役父子关系、报告 ID 筛选和 KDK 函数地址。现役 641 项要求 IOHIDInterface、VID 1452、PID 641、用途 1/2。GXTP7863 的 VID/PID 不符，ID 4 也未命中 V2 的多指报告分支。不能据 0x44 容量推导 Apple MT2 帧布局。没有伪造身份或构造未知的 Apple 帧。
+[25G342 证据记录](abi/25G342/Multitouch.md) 给出系统匹配字典、现役父子关系、报告 ID 筛选和 KDK 函数地址。现役 641 项要求 IOHIDInterface、VID 1452、PID 641、用途 1/2。GXTP7863 的 VID/PID 不符，ID 4 也未命中 V2 的多指报告分支。不能据 0x44 容量推导 Apple MT2 帧布局。KDK 只证明转发和回调。逐字节布局来自它直接链接的本机 25G342 MultitouchSupport，详见证据记录。
 
-本轮实现通用 IOHIDEventService Digitizer 集合路径。MtAdapter 使用 Q16.16 坐标，按 ID 跟踪 0–5 指，过滤无置信度的触点，保留独立机械按键。16 位扫描时间按半周期判序。单帧可同时发出 5 个新触点和 5 个释放。畸形包在电源层释放已派发触点，100 ms 静默也释放，避免断帧粘连。该超时为试验值，静止时若固件停报可能误抬起。双指平移和三至四指手势仅验证触点序列，未证实 macOS 会生成滚动或切换桌面。
+默认走通用 IOHIDEventService Digitizer 集合路径。MtAdapter 使用 Q16.16 坐标，按 ID 跟踪 0–5 指，过滤无置信度的触点，保留独立机械按键。16 位扫描时间按半周期判序。单帧可同时发出 5 个新触点和 5 个释放。畸形包在电源层释放已派发触点，100 ms 静默也释放，避免断帧粘连。该超时为试验值，静止时若固件停报可能误抬起。双指平移和三至四指手势仅验证触点序列，未证实 macOS 会生成滚动或切换桌面。
+
+另可在新会话中选择 `Mt2Encoder encoder({context, emitBatch})` 和 `MtAdapter adapter(encoder.sink())`，或由所有者调用 `bindMt2`。编码器与接收端必须比会话长寿，切换前释放旧会话。每批含 22 B 的 0x44 头和每条 22 B 的路径，机械点击边沿另走 ID 2。接收端需整批接受或拒绝，失败时保留序号、时间和触点状态。原始包继续严格校验，MT2 适配器对直接传入的越界坐标钳位。无实机 MT2 发送端，未修改设备身份或描述符。
 
 GpioInt73 限定 pin 73 / IRQ 8，先检查所有权与锁，按 PADCFG_DW0 输入、反相电平和 IOxAPIC 路由模型配置。共享使能位读改写，状态只写本位清零。屏蔽后相隔 1 µs 两次采样有效电平，再交给串行工作循环。Community 偏移、组内位和实际电平回调须由所有者提供。ioreg 只证明 pin、IRQ 和 INTC1083，不能从 73 或 8 推导物理偏移。测试偏移与位号仅供仿真，未核准硬件映射或唤醒路由。
 
@@ -47,7 +49,10 @@ FLMH_INPUT_ALLOW_START 默认 0。隔离的 1 构建编入会话绑定、IRQ、�
 
 ```sh
 native-input/scripts/verify_input.sh
+native-input/scripts/stage_usb_input.sh
 python3 -B -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 ```
 
 SDK 缺少 IOHIDPrivateKeys.h，用空头补齐 include。双模式均用 C++17、-Wall -Wextra -Werror。核对 MH_KEXT_BUNDLE、纯虚引用、KDK 导出和 328 个虚表槽。ASan/UBSan 主机测试覆盖 FIFO、帧边界、触点生命周期、集合分配失败、共享中断、100 次睡醒和 9 个传输故障位置。主机端用记录器代替内核事件对象。
+
+打包脚本无参数，自动重跑双模式和 ASan/UBSan。MT2 仿真在本机进程内调用 UUID 固定的 25G342 框架解析合成数据，覆盖 0–5 指、平移、按键、拒收重试、抬起与回绕。主机仿真不触碰输入设备。脚本仅对 START=1 临时副本做 ad hoc 签名，并在签名后复核 KDK 依赖版本、导入、虚表和纯虚引用。结果位于 `/tmp/native-input-usb-stage/`，含 FLMHTouchpad.kext、REVIEW.txt 和 SHA256SUMS。重复运行会保留上一版临时目录。仅供离线审查，无安装、挂载或重启操作。

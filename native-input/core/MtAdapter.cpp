@@ -3,12 +3,14 @@
 
 namespace flmh {
 static int fixed(unsigned value, unsigned maximum) {
+    if (value>maximum) value=maximum;
     return int((value*65536u+maximum/2)/maximum);
 }
 
-bool MtAdapter::send(const Gxtp7863Report &r) {
+bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
     Collection frame{};
     frame.scan=r.scan;
+    frame.nowUs=nowUs;
     frame.button=r.click;
     frame.changes=button!=r.click ? 0x80 : 0;
     uint16_t next=0;
@@ -40,7 +42,8 @@ bool MtAdapter::send(const Gxtp7863Report &r) {
         up.changes=3;
         frame.changes|=3;
     }
-    if ((frame.count || frame.changes || button) && !sink.emit(sink.context,frame))
+    const bool emit=sink.mode==EventSink::Mode::mt2 || frame.count || frame.changes || button;
+    if (emit && !sink.emit(sink.context,frame))
         return false; // keep last delivered state for a retry
     for (unsigned i=0; i<touches; ++i)
         previous[frame.children[i].index-1]=frame.children[i];
@@ -52,7 +55,7 @@ bool MtAdapter::send(const Gxtp7863Report &r) {
 bool MtAdapter::release() {
     Gxtp7863Report empty{};
     empty.scan=lastScan;
-    return send(empty);
+    return send(empty,lastUs);
 }
 
 bool MtAdapter::expire(uint64_t nowUs) {
@@ -64,12 +67,13 @@ bool MtAdapter::update(const Gxtp7863Report &r, uint64_t nowUs) {
     unsigned seen=0;
     for (unsigned i=0; i<r.count; ++i) {
         const auto &c=r.contacts[i];
-        if (c.id>15 || c.x>3684 || c.y>2176 || (seen & (1u<<c.id))) return false;
+        if (c.id>15 || (seen & (1u<<c.id))) return false;
+        if (sink.mode==EventSink::Mode::digitizer && (c.x>3684 || c.y>2176)) return false;
         seen|=1u<<c.id;
     }
     if (!expire(nowUs)) return false;
     if ((active || button) && uint16_t(r.scan-lastScan)>=0x8000) return false;
-    if (!send(r)) return false;
+    if (!send(r,nowUs)) return false;
     lastScan=r.scan;
     lastUs=nowUs;
     return true;

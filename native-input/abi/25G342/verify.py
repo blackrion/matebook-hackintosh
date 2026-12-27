@@ -48,8 +48,7 @@ def table(path, name):
 root, binary = map(Path, sys.argv[1:])
 ext = root / 'Extensions'
 providers = {'kernel': root / 'Kernels/kernel'}
-for name in ('IOHIDFamily', 'IOACPIFamily', 'IOPCIFamily'):
-    providers[name] = ext / (name + '.kext') / 'Contents/MacOS' / name
+providers['IOHIDFamily'] = ext / 'IOHIDFamily.kext/Contents/MacOS/IOHIDFamily'
 undefined = set(run('nm', '-ju', binary).split())
 require(undefined and 'cxa_pure_virtual' not in run('nm', binary), 'empty imports or pure virtual')
 missing = undefined.copy()
@@ -59,6 +58,23 @@ for name, path in providers.items():
     missing -= provided
 require(not missing, 'missing KDK exports: ' + str(sorted(missing)))
 print(f'MH_KEXT_BUNDLE {len(undefined)}/{len(undefined)} resolved, pure virtual=0')
+
+# Check the actual bundle, including the signed staging copy. KPI interface
+# Mach-Os list their kernel-facing symbols as undefined, not as definitions.
+info = plistlib.loads((binary.parent.parent / 'Info.plist').read_bytes())
+libraries = {}
+allowed = exports(providers['IOHIDFamily'])
+for name in ('IOHIDFamily', 'BSDKernel', 'IOKit', 'Libkern', 'Mach'):
+    if name == 'IOHIDFamily':
+        directory = providers[name].parent.parent
+    else:
+        directory = ext / 'System.kext/PlugIns' / (name + '.kext')
+        allowed.update(run('nm', '-arch', 'x86_64', '-ju', directory / name).split())
+    provider = plistlib.loads((directory / 'Info.plist').read_bytes())
+    libraries[provider['CFBundleIdentifier']] = provider['CFBundleVersion']
+require(info['OSBundleLibraries'] == libraries, f'25G342 requires {libraries}')
+require(undefined <= allowed, f'outside declared interfaces: {sorted(undefined - allowed)}')
+print('25G342 OSBundleLibraries and declared interfaces checked', libraries)
 
 hid = Path('build/IOHIDFamily.x86_64')
 run('lipo', providers['IOHIDFamily'], '-thin', 'x86_64', '-output', hid)

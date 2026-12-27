@@ -15,10 +15,13 @@ struct Collection {
     int x, y;
     bool touch, button;
     uint16_t scan;
+    uint64_t nowUs;
 };
 struct EventSink {
+    enum class Mode { digitizer, mt2 };
     void *context;
     bool (*emit)(void *, const Collection &);
+    Mode mode=Mode::digitizer;
 };
 
 class MtAdapter {
@@ -28,7 +31,7 @@ class MtAdapter {
     bool button=false;
     uint64_t lastUs=0;
     uint16_t lastScan=0;
-    bool send(const Gxtp7863Report &);
+    bool send(const Gxtp7863Report &,uint64_t nowUs);
 public:
     explicit MtAdapter(EventSink output) : sink(output) {}
     bool update(const Gxtp7863Report &, uint64_t nowUs);
