@@ -1,6 +1,41 @@
-# FLMH 整机只读审计 · Stage 3e / 4e / 5c / 6b
+# FLMH 整机只读审计 · Stage 3f / 4e / 5d / 6b
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
+
+## Stage 3f + 5d · 原生平台离线原型和隔离清单
+
+本节命令从仓库根执行。只生成临时审阅材料。禁止据此引导或撤掉现役 FLMHPlatform。
+
+```sh
+native-platform/flmh-trim/build.sh
+python3 -B -Werror native-platform/power/blockers.py
+python3 -B -Werror native-platform/usb_manifest/boot_plan.py
+python3 -B -Werror -m unittest discover -s native-platform
+python3 -B -Werror -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
+FLMH_SOURCE_ONLY=1 native-platform/scripts/verify_native_all.sh
+```
+
+### 2026-12-27 本机 25G342 离线结果
+
+| FLMH_NATIVE_ALLOW_START | x86_64 MH_KEXT_BUNDLE 导入数 | 主类虚表重定位槽 / 纯虚引用 | 主机 ASan + UBSan / 独立 leaks | KDK 导出与 KPI |
+|---|---:|---:|---|---|
+| 0 默认拒绝 | 288 | 266 / 0 | 通过 / 0 字节 | 未核验 |
+| 1 隔离编译 | 289 | 266 / 0 | 通过 / 0 字节 | 未核验 |
+
+Xcode SDK 内核头，双模式 `-Wall -Wextra -Werror`、临时签名严格校验通过。构建只将 0 包、REVIEW.txt、SHA256SUMS 放入 `/tmp/native-platform-usb-stage/`。1 包检查后随临时目录清除。虚表检查按当前链接器的 8 字节尾部对齐，逐槽检查重定位及全符号表纯虚引用，未证明运行时 ABI。受限环境禁止读系统 KDK。可在有独立副本时为构建指定 `FLMH_OFFLINE_KDK` 指向 25G342 .kdk 根目录，逐符号核对 kernel 导出和四组 KPI 及版本，缺失即失败。没有副本时明确记录 UNCHECKED。
+
+`FLMH0001` 是未接入的提供方契约。1 模式要求 FLMHP、FLMHE、FLMHThreads 为 4、8、16，FLMHHWP 为 1，FLMHProfile 为 0/1/2。无有效输入就拒绝启动，唤醒丢失能力时撤销提案。AC/电池采用既有 48/128，交互 32 是仿真假设。状态机支持单步回滚，睡醒后清空回滚记录。ProposedEPP 为 256 表示无效。主机替身覆盖 PM 注册失败、错误对象、拓扑溢出、能力丢失和 100 轮回调。未读取真实各核能力、接入供电切换或写 MSR，不改 dualq、空闲表、PL1 或 XCPM。未接管 EC、传感器和键盘。
+
+### 深睡观察和隔离准入
+
+`PC_BLOCKERS.{json,md}` 和 `NATIVE_USB_BOOT_PLAN.{json,md}` 输出到 `/tmp/native-platform-audit/`。采集子进程使用绝对路径和空搜索目录。默认不调用 pmset。可追加 `--history run.N67cHjcr` 关联本机已有历史窗口，临时记录可能清理。只有允许 pmset 只读采集时才使用互斥选项 `--live-assertions` 查询 assertions 与 batt。本轮未执行。SleepDisabled 仅取历史策略。
+
+- A · 22:07 历史记录为 AC、3 个 caffeinate PID 共 7 条断言，SleepDisabled=1。未确认当前仍有效。
+- B · 22:18 本机 PSR2 ready=1、active=0，PSR requested=0，DC requested=0、DC5 count=0，未暴露 DC6 计数，FBC=0。
+- C · 20 个 PCI 设备均暴露 IOPM，2 个暴露 ASPM 默认值，0 个暴露 L1SS。5 个 USB 设备无明确选择性挂起证据。3 条活动驱动断言唯一匹配网卡、接收器和 HIKSEMI。
+- D · 5.051 秒普通负载窗口 PC2/3/6/7/8/9/10 增量均为 0，IA 端点 19215/19383 mW，dualq、rescaled 增量 2020。不能从该窗口归因。按报告顺序另测去保活、同供电静置与息屏、外设逐件断开、原生显示和 HWP 对照。
+
+四表独立编译闭合，排除 8 表，固件接口未验。27 项中 11 项接管后停用、9 项保留必要适配、7 项需独立对照。图形与输入源码默认 0，审阅包声明 1。用户态两条替换路径单列。五模块均未获引导准入。平台单测 42/42，仓库门禁 7/7。受限总检使用仓内 plist 对照依赖，另写 USB_SOURCE_ONLY.md，KDK 标记 skipped，整体 incomplete。Metal 缺独立 LICENSE 和临时包。未加载、部署、睡醒或进行白果对照。
 
 ## 静音时钟和 I/O 健康
 

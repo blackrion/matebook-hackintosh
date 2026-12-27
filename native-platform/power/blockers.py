@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: MIT
+"""Bounded package counter window. No policy writes or implicit privilege escalation."""
+import argparse
+from datetime import datetime
+import json
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from power.power_audit import devices, walk, delta, encode
+from scripts.output import BASE, private, publish
+
+ORDER = [
+    "A · 先核对保活 PID 与到期时间，机主确认结束后复查断言和息屏。",
+    "D · 核对 SleepDisabled、供电和 IA 功率，保持负载一致，记录静置窗口与息屏窗口。",
+    "C · 安全弹出非启动外设后逐件断开，比较同一 location 的断言、IOPM 与 PC 增量。",
+    "B · 原生显示接管签收后逐项复测 PSR2、DC5/6、FBC 活动及 120 Hz、色彩和恢复。",
+    "D · 最后隔离 HWP 校正，保持 dualq 和拓扑不变，比较相同负载下的功率与延迟。"]
+
+
+def read(tool, *args):
+    return subprocess.check_output([tool, *args], env={"PATH": "/var/empty", "LC_ALL": "C"},
+                                   timeout=30)
+
+
+def fields(text, names):
+    result = {}
+    for name in names.split():
+        m = re.search(r"\b"+name+r"=(\d+)(?:mW)?\b", text)
+        result[name] = int(m[1]) if m else None
+    return result
+
+
+def assertions(text):
+    return [dict(pid=int(pid), kind=kind) for pid, kind in re.findall(
+        r"pid\s+(\d+)\(caffeinate\):[^\n]*?\s(Prevent\w+|UserIsActive)\b", text)]
+
+
+def historical(folder):
+    if not folder:
+        return dict(source="unavailable", caffeinate=None, SleepDisabled=None, power=None)
+    if not re.fullmatch(r"run\.[\w-]+", folder):
+        raise ValueError("expected audit run name")
+    root = private(BASE)/folder
+    if root.is_symlink():
+        raise ValueError("unsafe run")
+    def load(name):
+        path = root/(name+".json")
+        if path.is_symlink():
+            raise ValueError("unsafe snapshot")
+        return json.loads(path.read_text())
+    power, idle, window = map(load, ("power", "idle_delta", "idle_window"))
+    env = window["environment"]
+    if power["build"] != "25G342" or env["build"] != "25G342":
+        raise ValueError("wrong snapshot build")
+    m = re.search(r"\bSleepDisabled\s+(\d+)", "\n".join(power["policy"]))
+    return dict(source="historical "+folder, policy_date=power["timestamp"], window_date=env["date"],
+                caffeinate=assertions(idle["end"]["assertion_detail"]), power=env["power"],
+                SleepDisabled=int(m[1]) if m else None)
+
+
+def inventory(roots):
+    pci, usb = devices(roots)
+    for row in pci:
+        for label, regex in (("ASPM", "aspm"), ("L1SS", r"l1[._ ]?(?:ss|su|1|2)")):
+            row[label] = {k: v for k, v in row["exposed"].items() if re.search(regex, k, re.I)} or None
+    owners = []
+    for node, _ in walk(roots):
+        for item in node.get("DriverPMAssertionsDetailed", []):
+            m = re.fullmatch(r"com.apple.usb.externaldevice\.([0-9a-fA-F]{8})", item.get("Owner", ""))
+            if m and item.get("Level", 0)>0:
+                loc = m[1].lower()
+                owners.append(dict(location=loc, id=item.get("ID"), level=item["Level"],
+                                   matches=sum(u["location"] == loc for u in usb)))
+    for u in usb:
+        u["suspend_keys"] = sorted({k for part in [u]+u["interfaces"]
+                                    for k in part["exposed"] if "suspend" in k.lower()})
+    return dict(pci=pci, usb=usb, active_usb=owners,
+                exposed={k: sum(r[k] is not None for r in pci) for k in ("ASPM","L1SS","pm")})
+
+
+def collect(context):
+    errors = []
+    def sysctl(key):
+        try:
+            return read("/usr/sbin/sysctl", "-n", key).decode().strip()
+        except (subprocess.SubprocessError, OSError):
+            errors.append(key)
+            return ""
+    def sample():
+        raw = sysctl("debug.flmhpm.cstate_info")
+        counts = {k: int(v) for k,v in re.findall(r"\b(pc\d+)=(\d+)", raw)}
+        return dict(counts=counts, smc=sysctl("debug.flmhpm.smc"),
+                    rescaled=fields("n="+sysctl("debug.flmhpm.rescaled"), "n")["n"])
+    roots = plistlib.loads(read("/usr/sbin/ioreg", "-alw0"))
+    links = inventory(roots if isinstance(roots,list) else [roots])
+    display = dict(psr=fields(sysctl("debug.intelxefb_psr_stats"),
+                              "enabled requested psr2_ready psr2_active"),
+                   dc=fields(sysctl("debug.intelxefb_dmc_stats"),
+                             "dc_requested dc_allowed dc5_count dc6_count"),
+                   panel=fields(sysctl("debug.intelxefb_panel_snapshot"), "fbc bpc"))
+    start = time.monotonic()
+    first = sample()
+    time.sleep(5)
+    last = sample()
+    elapsed = time.monotonic()-start
+    a, b = first["rescaled"], last["rescaled"]
+    for point in (first, last):
+        raw = point.pop("smc")
+        point["mw"] = {k:v if k+"_state=valid" in raw else None
+                       for k,v in fields(raw,"p_ia p_pkg p_gt").items()}
+    context = context.copy()
+    cpu = dict(scheduler=sysctl("kern.sched"), epp=sysctl("debug.flmhpm.epp"),
+               epp_bat=sysctl("debug.flmhpm.epp_bat"), SleepDisabled=context.pop("SleepDisabled"),
+               policy_source=context["source"] if "policy_date" in context else "unavailable", policy_date=context.get("policy_date"),
+               rescaled_delta=b-a if None not in (a,b) and b>=a else None)
+    return dict(timestamp=datetime.now().astimezone().isoformat(), build=sysctl("kern.osversion"),
+                seconds=elapsed, samples=[first,last], ticks=delta(first["counts"],last["counts"]),
+                A=context, B=display, C=links, D=cpu, errors=errors, order=ORDER)
+
+
+def render(r):
+    def fmt(obj):
+        return json.dumps(obj, default=encode, ensure_ascii=False)
+    c = r["C"]
+    lines = ["# PC3–PC10 分层观察", r["timestamp"]+" · "+r["build"],
+             f'{r["seconds"]:.3f} s Δticks {fmt(r["ticks"])}',
+             "普通负载窗口。null 表示缺失或计数回退。断言影响系统睡眠，不能单独证明包驻留因果。",
+             "采集缺项 "+fmt(r["errors"]), "## A 人工断言与供电", fmt(r["A"]),
+             "## B 显示请求与活动", fmt(r["B"]), "## C PCIe 与 USB",
+             f'{len(c["pci"])} PCI，属性暴露数 {fmt(c["exposed"])}。未暴露不代表关闭，IOPM 不等于链路驻留。',
+             "|设备|ASPM|L1SS|IOPM 当前/最大|","|---|---|---|---|"]
+    for p in c["pci"]:
+        pm = p["pm"] or {}
+        lines.append(f'|{p["path"].split("/")[-1]} {p["vid_did"]}|{fmt(p["ASPM"])}|{fmt(p["L1SS"])}|'
+                     f'{pm.get("CurrentPowerState","?")}/{pm.get("MaxPowerState","?")}|')
+    lines.extend(["", "活动 USB 驱动断言 "+fmt(c["active_usb"])])
+    for u in c["usb"]:
+        lines.append(f'- {u["location"]} {u["name"]} 挂起属性 {u["suspend_keys"]}，选择性挂起未验证')
+    lines.extend(["## D CPU 与系统策略", fmt(r["D"]), "起止功率 mW "+fmt([s["mw"] for s in r["samples"]]),
+                  "## 明早人工解阻验证顺序", *[f"{i}. {s}" for i,s in enumerate(r["order"],1)]])
+    return "\n".join(lines)+"\n"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    option = parser.add_mutually_exclusive_group()
+    option.add_argument("--history", help="prior run.NAME in private audit directory")
+    option.add_argument("--live-assertions", action="store_true", help="requires permission for pmset reads")
+    args = parser.parse_args()
+    ctx = historical(args.history)
+    if args.live_assertions:
+        ctx.update(source="live pmset", caffeinate=assertions(read("/usr/bin/pmset","-g","assertions").decode()),
+                   power=read("/usr/bin/pmset","-g","batt").decode().splitlines()[0])
+    report = collect(ctx)
+    publish(BASE/"PC_BLOCKERS.json", json.dumps(report, default=encode, indent=2, ensure_ascii=False)+"\n")
+    publish(BASE/"PC_BLOCKERS.md", render(report))

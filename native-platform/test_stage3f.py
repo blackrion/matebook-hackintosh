@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: MIT
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from power import blockers
+from power.power_audit import CLASS, CHILDREN
+from scripts.ledger import rules
+from usb_manifest import boot_plan
+
+
+class Policy(unittest.TestCase):
+    def test_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp)/"sim"
+            src = Path(__file__).parent/"flmh-trim/sim.cpp"
+            for mode in (0, 1):
+                subprocess.run(["/usr/bin/clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                                f"-DFLMH_NATIVE_ALLOW_START={mode}", src, "-o", exe], check=True, timeout=20)
+                subprocess.run([exe], check=True, timeout=5)
+
+
+class Blockers(unittest.TestCase):
+    def test_no_privileged_path(self):
+        with patch.object(subprocess, "check_output") as call:
+            blockers.read("/usr/sbin/sysctl", "-n", "kern.sched")
+            self.assertEqual(call.call_args.kwargs["env"]["PATH"], "/var/empty")
+
+    def test_context(self):
+        self.assertIsNone(blockers.historical(None)["caffeinate"])
+        with self.assertRaises(ValueError):
+            blockers.historical("../other")
+        self.assertEqual(blockers.assertions(
+            "pid 9(caffeinate): [a] 03:04:05 PreventSystemSleep named: tool\n"
+            "pid 1(other): [a] 03:04:05 PreventSystemSleep named: caffeinate"),
+            [dict(pid=9,kind="PreventSystemSleep")])
+
+    def test_absent_not_zero(self):
+        self.assertEqual(blockers.fields("dc_requested=0 p_ia=317mW", "requested dc_requested p_ia"),
+                         dict(requested=None, dc_requested=0, p_ia=317))
+
+    def test_inventory(self):
+        owner = dict(Owner="com.apple.usb.externaldevice.14100000", Level=255)
+        usb = {CLASS:"IOUSBHostDevice", "locationID":0x14100000, "SuspendSupported":False}
+        pci = {CLASS:"IOPCIDevice", "pci-aspm-default":0, "L1SS":False}
+        root = {"DriverPMAssertionsDetailed":[owner, dict(owner, Level=0)], CHILDREN:[pci, usb, usb]}
+        c = blockers.inventory([root])
+        self.assertEqual(c["exposed"], dict(ASPM=1,L1SS=1,pm=0))
+        self.assertEqual([o["matches"] for o in c["active_usb"]], [2])
+        self.assertEqual(c["usb"][0]["selective_suspend"], "unknown")
+
+
+class BootPlan(unittest.TestCase):
+    def test_ledger(self):
+        mapping = rules()
+        rows = boot_plan.ledger(mapping)
+        self.assertEqual(len(rows), 27)
+        self.assertEqual(sum("停用" in r["action"] for r in rows), 11)
+        del mapping["com.flmh.FLMHPlatform"]
+        with self.assertRaises(ValueError):
+            boot_plan.ledger(mapping)
+
+    def test_unmapped(self):
+        mapping = rules()
+        mapping["test.unknown"] = mapping.pop("com.nullmoth.NMXAccel")
+        with self.assertRaises(ValueError):
+            boot_plan.ledger(mapping)
+
+    def test_closed(self):
+        with patch.object(boot_plan, "module", side_effect=lambda group:
+                          dict(stage=dict(status="not_staged_in_tmp"), source="checked")):
+            for group in boot_plan.SCRIPTS:
+                row = boot_plan.gates(group)
+                self.assertFalse(row["boot_allowed"])
+                self.assertIsNone(row["staged_start"])
+                if group in boot_plan.GATES:
+                    self.assertEqual(row["default_start"], 0)
+
+    def test_invalid_closure(self):
+        with patch.object(boot_plan, "audit", return_value=dict(valid=False,errors=["missing"])):
+            with self.assertRaisesRegex(ValueError,"missing"):
+                boot_plan.plan()

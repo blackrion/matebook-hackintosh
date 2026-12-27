@@ -56,7 +56,7 @@ def manifest(root, group):
     expected = {"REVIEW.txt"}
     if group == "media":
         expected.update(MEDIA)
-    for item in PACKAGES[group]:
+    for item in (("FLMHPlatformNative.kext",) if group == "platform" else PACKAGES[group]):
         expected.update(item+"/Contents/"+p for p in
                         ("Info.plist", "MacOS/"+Path(item).stem, "_CodeSignature/CodeResources"))
     dirs = {str(parent) for name in expected for parent in Path(name).parents}
@@ -84,7 +84,14 @@ def manifest(root, group):
     return hashlib.sha256((root/"SHA256SUMS").read_bytes()).hexdigest()
 
 
+SOURCE_ONLY = os.environ.get("FLMH_SOURCE_ONLY") == "1"
+
+
 def libraries(name):
+    if SOURCE_ONLY and name in PROVIDERS:
+        repo = Path(__file__).resolve().parents[2]
+        folder = repo/"native-input/kext" if name == "FLMHTouchpad" else repo/"native-kext"/name
+        return plistlib.loads((folder/"Info.plist").read_bytes())["OSBundleLibraries"]
     result = {}
     for provider in PROVIDERS.get(name, []):
         path = KDK/(provider+".kext")
@@ -164,11 +171,14 @@ def audit(tmp=Path("/tmp")):
     rows.extend(["", "总装离线检查"+("通过" if ok else "阻断"), "",
                  "逐文件 SHA-256、严格签名、Bundle ID、匹配类别、KDK 依赖及旧栈链接检查。"
                  "7D55 的 IOAccelerator 与默认类别分开匹配。检查包清单、plist、动态依赖和符号表，未验证运行时绑定或排除隐藏代码。", "", *evidence])
+    if SOURCE_ONLY:
+        rows = [line.replace("KDK 依赖", "仓内 plist 依赖") for line in rows]
+        rows.insert(2, "**受限模式，未校验 KDK，验收不完整。**")
     return ok, "\n".join(rows)+"\n"
 
 
 if __name__ == "__main__":
     valid, report = audit()
-    publish(BASE/"NATIVE_USB_READINESS.md", report)
+    publish(BASE/("USB_SOURCE_ONLY.md" if SOURCE_ONLY else "NATIVE_USB_READINESS.md"), report)
     print(report, end="")
     sys.exit(int(not valid))

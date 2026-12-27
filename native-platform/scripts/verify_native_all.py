@@ -14,7 +14,7 @@ import sys
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from scripts.output import BASE, publish
-from usb_manifest.verify_stack_bundle import directory, locate, manifest, require
+from usb_manifest.verify_stack_bundle import SOURCE_ONLY, directory, locate, manifest, require
 
 SCRIPTS = {
     "platform": ["run_platform_audit.sh", "verify_native_all.sh"],
@@ -80,7 +80,15 @@ def stage(group, tmp):
         return dict(status="not_staged_in_tmp")
     root = locate(group, tmp)
     digest = metal_manifest(root) if group == "metal" else manifest(root, group)
-    return dict(status="verified", path=str(root), manifest_sha256=digest)
+    report = dict(status="verified", path=str(root), manifest_sha256=digest)
+    if group == "platform":
+        review = (root/"REVIEW.txt").read_text()
+        require(review.startswith("OFFLINE ONLY | 25G342 x86_64 | FLMH_NATIVE_ALLOW_START=0\n"),
+                "platform review must declare START=0")
+        report["kdk_claim"] = "verified" if all(re.search(
+            rf"^START={mode} MH_KEXT_BUNDLE .* pure=0 KDK=25G342 verified$", review, re.M)
+            for mode in (0, 1)) else "unchecked"
+    return report
 
 
 def step(cmd, timeout):
@@ -107,11 +115,10 @@ def module(group):
         result["source"] = "checked"
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result.update(source="failed", error=str(exc))
-    if group != "platform":
-        try:
-            result["stage"] = stage(group, Path("/tmp"))
-        except (OSError, ValueError, KeyError) as exc:
-            result["stage"] = dict(status="failed", error=str(exc))
+    try:
+        result["stage"] = stage(group, Path("/tmp"))
+    except (OSError, ValueError, KeyError) as exc:
+        result["stage"] = dict(status="failed", error=str(exc))
     return result
 
 
@@ -132,7 +139,10 @@ def main():
     failed = any(c["status"] != "passed" for c in checks.values()) or any(
         m.get("source") != "checked" or m.get("stage", {}).get("status") == "failed"
         for m in modules.values())
-    incomplete = any(m.get("license") != "MIT" or m.get("stage", {}).get("status") == "not_staged_in_tmp"
+    if SOURCE_ONLY:
+        checks["kdk"] = dict(status="skipped", reason="FLMH_SOURCE_ONLY")
+    incomplete = SOURCE_ONLY or modules["platform"].get("stage", {}).get("kdk_claim") != "verified"
+    incomplete |= any(m.get("license") != "MIT" or m.get("stage", {}).get("status") == "not_staged_in_tmp"
                      for m in modules.values())
     status = "failed" if failed else "incomplete" if incomplete else "passed"
     report = dict(status=status, utc=datetime.now(timezone.utc).isoformat(), modules=modules, checks=checks)
