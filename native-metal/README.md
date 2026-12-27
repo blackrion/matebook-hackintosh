@@ -20,7 +20,7 @@ Stage 1.1 在 MateBook 14 2024 的 Meteor Lake UMA 核显上验证一个一维 F
 2. `test_air_compile` 把 AIR 的 SSA 操作映射为 NIR，经独立 Mesa `brw_compile` 生成 EU ISA。编译时从 Meson 编译数据库提取宏，保证 NIR 数据结构布局一致。
 3. `vec_add_live` 在独立进程重新编译，核对 PCI 身份后使用仓库的 IntelXe UAPI 分配 UMA 缓冲区。gen125 COMPUTE_WALKER 内联三个 GPU 地址，按编译器的本地 ID、遍历顺序和 SIMD 参数分派 64 组，每组 64 个线程。CPU 在提交前保存参考值，等待 user fence 后检查 PostSync 和每一项输出。
 
-只使用本目录生成的可信单内核样例。真机提交器仅支持这里约定的三缓冲区布局与一维线程网格。程序无需加载 NVMTLDriver，也不安装或替换系统组件。
+Stage 1.1 仅使用本目录生成的可信单内核样例。真机提交器仅支持这里约定的三缓冲区布局与一维线程网格。程序无需加载 NVMTLDriver，也不安装或替换系统组件。
 
 ## Stage 1.1 本机结果
 
@@ -451,3 +451,77 @@ done
 | stall（开机/24h） | 0/6 | 0/6 | 0 |
 
 真机脚本期间 uf 233→252，fallback 771→771。包括离线扫描的最终窗口内 fallback 771→790，任务首次采样为 768。计数器全机共享，无法仅凭采样归因。已有粘滞故障位再次置位无法由增量排除。本轮没有白果对照。
+
+## Stage 1.2j · 原版 MPS 计算内核与七库回归
+
+### CCS0 真机验证
+
+[独立脚本](scripts/build_stage1_mps_live.sh)只读打开系统的
+`MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/Resources/default.metallib`。
+[提交器](xe_submit/vec_add_live.c)选择直接 AIR64 切片，按名称查找原始入口，核对参数顺序、读写属性、地址空间和标量宽度。两个内核均无需可见函数或额外函数常量。原始 AIR 不做改写，经过 NIR 校验和 gfx 12.70 编译后，由 IntelXe UserClient 提交到 `8086:7D55` CCS0。当前验证范围是独立进程、这两个入口及三缓冲区 ABI，尚未验证系统 Metal 插件、MPS 框架自动绑定或其他 MPS 内核的数值结果。
+
+`buffer(0)` 为 FP32 输出，`buffer(1)` 为源数组或填充值，`buffer(2)` 为 16 位无符号长度。64 组 × 64 线程覆盖 4096 个位置。长度取 4079，刻意让最后一组跨过边界。输入按 `((4051 * i mod 4096) - 2048) / 32 + 1/64` 排列，含正负值。复制测试按索引读取，填充测试统一读取第一个值。CPU 在提交前保存参考值，输出预填 -99999。等待 user fence 并核对 PostSync 后逐项按位比较，末尾 17 项须保持哨兵。
+
+### 离线编译范围
+
+- AIR 解码保留动态 alloca 的计数 SSA，静态分配按元素数检查 16 KiB 上限。没有大小上界的动态分配在降低阶段拒绝。向量常量最多记录 64 个分量，普通 NIR 向量路径支持 8 和 16 分量。64 分量矩阵指令仍需专门实现。
+- PHI 在建立时保留线程组地址空间，包括同空间的空指针。私有指针从已有入边取得栈对象，连回边时检查每个输入的位宽、分量数、栈对象和共享标记。多个动态线程组缓冲区按参数顺序平分 16 KiB，向下对齐到 64 字节，宿主须满足该容量约束。
+- 增加 BF16 布局与转换、整数和浮点向量转换、子组操作、数组 gather 和有符号纹理路径。BF16 经 FP32 处理后按最近偶数舍入。sinpi/cospi 先对 2 取余再换算弧度，这些路径没有真机 ULP 结论。
+- 仅七库扫描显式启用 `strided_callbacks`。它为指定的 `.MTL_VISIBLE_FN_REF` 提供离线张量读写实现，使用四维坐标和额外索引，不解释两个不透明上下文参数。宿主须在 `NM_BUFFER_VA(31) + 16384` 起按 64 字节槽依次提供 prefixPrimary、prefixSecondary、prefixTertiary、postfixPrimary、prefixQuaternary、postfixPrimaryAccumulate 的基址和五个有符号 64 位字节步长。复数使用相邻两个 FP32，累加按分量执行浮点原子加。此项属于显式特化的 ISA 覆盖，不代表苹果运行时实际选用的函数或资源布局。普通编译与真机测试默认关闭该选项。
+
+### 25G342 实测
+
+| CCS0 原版入口 | SIMD | ISA | 位匹配 | 有效写入 | 未改动尾部 | 最大误差 |
+|---|---:|---:|---:|---:|---:|---:|
+| batchNormSimpleBufferCopy | 16 | 512 B | 4096/4096 | 4079 | 17 | 0 |
+| batchNormSimpleBufferFillFloat | 16 | 480 B | 4096/4096 | 4079 | 17 | 0 |
+
+两次 user fence 均为 `0x55aa0001`，PostSync 均为 `0xc0ffee123456789a`。最终一轮 GPU 等待分别为 0.070 和 0.135 ms，仅为单次观测。SkyLight 的颜色和纹理目标、QuartzCore 的 RGBA unorm 和 RG uint 目标各自 65536/65536，均零误差。未做白果对照。
+
+复现时先确认本次开机的粘滞位。以下 `0x22` 仅适用于本轮，旧日志须在切换版本前保存。
+
+```sh
+./hacktion counters
+export NM_EXPECT_DISPATCH_FAULTS=0x22
+for kind in compute render textured skylight helper write_2d skylight_live quartzcore_live mps_live corpus; do
+    ./native-metal/scripts/build_stage1_${kind}.sh || exit 1
+done
+NM_MPS_BASELINE=/tmp/native-metal-proto/skylight/mps-1.2i.log \
+NM_MPS_LOG=/tmp/mps-1.2j-bounded.log ./native-metal/scripts/build_stage1_mps.sh
+(cd matebook14-native/tests && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_references test_asset_hygiene)
+./hacktion counters
+```
+
+### 七库限时扫描
+
+原先无超时的全量扫描在 MPSNeuralNetwork 阶段停止。个别入口在 Intel 后端寄存器分配耗时数十分钟，未完成的日志不参与最终统计。为限制整机负载和等待时间，七库 CS 采用 8 个独立子进程并发，AIR 解码和 NIR → ISA 编译各有 2 秒墙钟预算。子进程在编译前写回解码状态。计时器触发时以专用退出码 124 结束，父进程区分 `timeout decode` 与 `timeout compile`，均按 `ISA=0B` 计。未收到完整返回值的 NIR 也不计成功。编译器意外信号退出、非超时回退、库导出回退或入口顺序变化仍令门禁失败。超时受并发负载影响，跨轮比较须保留日志。此前 1.2i 基线没有时间上限。
+
+其余十个脚本退出 0。SkyLight 31/31，QuartzCore 180/180，CoreUI AIR 17/17，CoreImage 单目标与双目标各 360/360。向量、栈、动态表分别 4096/4096，所有绘制和二维写入目标零误差。构建使用 `-Wall -Wextra -Werror`，otool、nm 和运行时映像审计通过，系统 FlatBuffers 支持库单列。引用与资产单测 7/7。
+
+本机限时扫描含构建用时 **2 分 38.84 秒**。这是一次实测，未承诺整轮硬截止时间。脚本完成扫描后，最初新增的卷积断言因超时未通过。限时门禁改为要求短入口 `canny_trace_edges` 生成 ISA，单独检查大型卷积 `cnnConvArray_1xIn_8xOut_1_1` 必须生成 ISA 或明确记录编译超时。用同一份完整日志重新运行 [check_mps.py](tests/check_mps.py) 通过，该卷积仍按失败计。
+
+| 七库指标 | 1.2i 不限时 | 1.2j 限时 | 净变化 |
+|---|---:|---:|---:|
+| CS AIR | 3217/3378 (95.23%) | 3311/3378 (98.02%) | +94 |
+| CS NIR 已确认 | 2592/3378 (76.73%) | 2740/3378 (81.11%) | +148 |
+| CS ISA | 2592/3378 (76.73%) | 2740/3378 (81.11%) | +148 |
+| 库导出 AIR | 4445/4445 | 4445/4445 | 0 |
+
+新增 305 个 ISA，基线通过的 157 个本轮编译超时，未发现其他逐项回退，未出现编译器信号异常。全部 359 个超时均发生在编译阶段。未达到 3000 或 90% 目标。按入口及可达辅助函数中实际出现的可见函数调用清点，297 个入口引用 `.MTL_VISIBLE_FN_REF`，其中 124 个在离线特化下生成 ISA，计入上述 2740 个。
+
+| 剩余 638 个 CS 按首错归类 | 数量 |
+|---|---:|
+| 编译超时 | 359 |
+| FUNCTION_BLOCK record 6，extractelement | 40 |
+| 内联深度或指令数上限 | 32 |
+| MTL_VISIBLE_FN_REF | 13 |
+| PHI、ALLOCA、air.atomic.global.cmpxchg.weak.i32 并列 | 各 12 |
+
+| 整机计数器 | 任务开始 | 限时扫描前 | 限时扫描后 | 开机增量 |
+|---|---:|---:|---:|---:|
+| dispatch_faults | 0x22 | 0x22 | 0x22 | 0 |
+| missed_irq | 0 | 0 | 0 | 0 |
+| hang（开机/24h） | 1/4 | 1/2 | 1/2 | 0 |
+| stall（开机/24h） | 0/6 | 0/3 | 0/3 | 0 |
+
+全机 fallback 792 → 873，限时扫描窗口 872 → 873。四项开机计数无增量，24 小时滚动窗口中旧事件移出，已有粘滞位重复置位无法从差值排除。

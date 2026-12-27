@@ -327,6 +327,10 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
         t.kind = NM_TY_FLOAT;
         t.bits = 32;
         return push_type(d, &t);
+    case 23: // BFLOAT
+        t.kind = NM_TY_BFLOAT;
+        t.bits = 16;
+        return push_type(d, &t);
     case 10: // HALF
         t.kind = NM_TY_HALF;
         t.bits = 16;
@@ -374,7 +378,7 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
         t.kind = NM_TY_METADATA;
         return push_type(d, &t);
     case 4: case 5: case 6: case 9: case 13: case 14: case 15:
-    case 19: case 22: case 23: case 24: case 25:
+    case 19: case 22: case 24: case 25:
         // Other LLVM types that consume a TypeID slot (DOUBLE, LABEL, OPAQUE, ARRAY, STRUCT, METADATA, ...)
         return push_type(d, &t);
     default:
@@ -498,9 +502,9 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
     if (code == 19) {
         // ALLOCA uses an absolute count ID and an explicit element type.
         if (nops != 4 || ops[0] >= d->mod->type_count || ops[2] >= cur ||
-            !(ops[3] & 64) || !d->mod->values[ops[2]].is_const ||
-            d->mod->values[ops[2]].const_i64 != 1) return false;
-        nm_bc_inst_t in = {.kind=NM_OP_ALLOCA, .dst_type=ops[0]};
+            !(ops[3] & 64) || ops[1] >= d->mod->type_count ||
+            d->mod->types[ops[1]].kind != NM_TY_INT) return false;
+        nm_bc_inst_t in = {.kind=NM_OP_ALLOCA, .dst_type=ops[0], .op0=ops[2]};
         in.dst_val = push_value(d,in.dst_type,false,0);
         return push_inst(d,&in);
     }
@@ -517,7 +521,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
     }
     if (code == 11) {
         if (nops != 1 && nops != 3) return false;
-        if (nops == 3 && (!ops[2] || ops[2] > cur)) return false;
+        if (nops == 3 && (!ops[2] || ops[2] > UINT32_MAX)) return false;
         nm_bc_inst_t in = {.kind = NM_OP_BR, .count = nops, .subop = ops[0],
             .flags = nops == 3 ? ops[1] : 0, .op0 = nops == 3 ? cur - ops[2] : 0};
         return push_inst(d, &in);
@@ -537,7 +541,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
     if (code == 28 || code == 29 || code == 56) {
         unsigned n = code == 28 ? 2 : code == 29 ? 3 : 1;
         if (nops < (code == 56 ? 2u : 3u)) return false;
-        bool forward = code == 28 && ops[0] > cur;
+        bool forward = (code == 28 || code == 29) && ops[0] > cur;
         uint64_t pair[3];
         unsigned explicit_type = 0;
         if (forward) {
@@ -548,7 +552,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         }
         for (unsigned i = 0; i < n; i++)
             if (!ops[i] || ops[i] > UINT32_MAX ||
-                (ops[i] > cur && !(forward && !i) && !(code == 29 && i == 1))) return false;
+                (ops[i] > cur && !(forward && !i) && !(i && (code == 29 || code == 28)))) return false;
         nm_bc_inst_t in = {.kind = code == 28 ? NM_OP_CMP : code == 29 ? NM_OP_SELECT : NM_OP_NEG,
             .op0 = cur - ops[0], .op1 = n >= 2 ? cur - ops[1] : 0,
             .op2 = n == 3 ? cur - ops[2] : 0, .subop = n == 3 ? 0 : ops[n]};
@@ -633,7 +637,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         unsigned ids = nops - (code >= 26);
         for (unsigned i = 0; i < ids; i++)
             if (!ops[i] || ops[i] > UINT32_MAX ||
-                (ops[i] > cur && !(forward && !i) && !(code == 7 && i == 1))) return false;
+                (ops[i] > cur && !(forward && !i) && !(i && (code == 6 || code == 7)))) return false;
         nm_bc_inst_t in = {.op0 = cur - ops[0], .op1 = ids >= 2 ? cur - ops[1] : 0,
                            .op2 = ids == 3 ? cur - ops[2] : 0};
         uint32_t ty = forward ? explicit_type : d->mod->values[in.op0].type_id;
@@ -661,7 +665,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
             in.kind = code == 27 ? NM_OP_INSERT_VALUE : NM_OP_EXTRACT_VALUE;
             if (code == 26) ty = field;
         } else {
-            if (type->kind != NM_TY_VECTOR || (type->bits > 4 || type->bits < 2)) return false;
+            if (type->kind != NM_TY_VECTOR || (type->bits > 256 || type->bits < 2)) return false;
             in.kind = code == 6 ? NM_OP_EXTRACT_ELEMENT :
                       code == 7 ? NM_OP_INSERT_ELEMENT : NM_OP_SHUFFLE;
             if (code == 8) {
@@ -972,7 +976,11 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                     d->mod->values[id].is_const = code == 22;
                     continue;
                 }
-                if (!id || nops > 4) { ok = false; break; }
+                if (!id || nops > 64) {
+                    dec_err(d,"vector constant exceeds 64 lanes");
+                    ok = false;
+                    break;
+                }
                 for (unsigned i = 0; i < nops; i++) {
                     uint64_t v = d->ops[i];
                     if (code == 7) {
@@ -1166,6 +1174,8 @@ arguments: ;
                                       md_is_str(d, name, "texture2d<short, sample>") ||
                                       md_is_str(d, name, "texture2d_array<int, sample>") ||
                                       md_is_str(d, name, "array_ref<texture2d<float, sample>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d<uint, write>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d_array<uint, write>>") ||
                                       md_is_str(d, name, "array_ref<texture2d<float, write>>") ||
                                       md_is_str(d, name, "array_ref<texture2d<half, sample>>") ||
                                       md_is_str(d, name, "array_ref<texture2d<half, write>>") ||
@@ -1198,7 +1208,7 @@ arguments: ;
                                       md_is_str(d, name, "texture3d<float, sample>") ||
                                       md_is_str(d, name, "texture1d<float, sample>"))) ||
                                     (arg.kind == NM_ARG_SAMPLER && md_is_str(d, name, "sampler"));
-                } else if (md_is_str(d, tok, "air.buffer")) {
+                } else if (md_is_str(d, tok, "air.buffer") || md_is_str(d,tok,"air.indirect_buffer")) {
                     arg.kind = NM_ARG_BUFFER;
                 } else if (md_is_str(d,tok,"air.thread_index_in_quadgroup")) {
                     arg.kind = NM_ARG_QUAD_LANE;

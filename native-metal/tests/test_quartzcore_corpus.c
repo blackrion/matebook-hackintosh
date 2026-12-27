@@ -5,6 +5,7 @@
 #include "image_audit.h"
 #include <stdlib.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -54,8 +55,13 @@ static const char *label[] = {"VS","FS","CS","total","imageblock","library"};
 static nm_air_module_t visible[2];
 static unsigned linked, linked_isa, exports, decoded_exports, unlinked, freezes;
 
-// Keep up to four isolated MPS compilers busy. The parent decodes AIR,
-// then prints results in original export order regardless of completion order.
+// Isolate both decoding and compilation. Each phase has a wall-clock
+// budget. Only a fully returned binary is counted. Preserve export order.
+enum { MPS_WORKERS = 8, MPS_TIMEOUT = 2 };
+static void timed_out(int sig) {
+    (void)sig;
+    _exit(124);
+}
 typedef struct {
     const char *name;
     bool tile, air, valid;
@@ -65,7 +71,7 @@ typedef struct {
 
 typedef struct { pid_t pid; int fd; kernel_result *result; } job;
 
-static bool collect(job jobs[4], unsigned *active) {
+static bool collect(job jobs[MPS_WORKERS], unsigned *active) {
     int status;
     pid_t pid = waitpid(-1,&status,0);
     unsigned i = 0;
@@ -74,13 +80,23 @@ static bool collect(job jobs[4], unsigned *active) {
     job done = jobs[i];
     jobs[i] = jobs[--*active];
     kernel_result *result = done.result;
-    ssize_t bytes = read(done.fd,result,sizeof(*result));
+    bool decoded = false;
+    ssize_t header = read(done.fd,&decoded,sizeof(decoded));
+    kernel_result reply;
+    ssize_t bytes = read(done.fd,&reply,sizeof(reply));
     close(done.fd);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 124) {
+        result->air = header == sizeof(decoded) && decoded;
+        snprintf(result->error,sizeof(result->error),"timeout %s %us",result->air ? "compile" : "decode",MPS_TIMEOUT);
+        return true;
+    }
     if (WIFSIGNALED(status)) {
         snprintf(result->error,sizeof(result->error),"compiler signal %d",WTERMSIG(status));
         return true;
     }
-    return !status && bytes == sizeof(*result);
+    if (status || header != sizeof(decoded) || bytes != sizeof(reply)) return false;
+    *result = reply;
+    return true;
 }
 
 static int scan(const char *path, stats totals[6], failure **failures, unsigned *count) {
@@ -97,7 +113,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
     memset(list+*count,0,lib.function_count*sizeof(*list));
     *failures = list;
     unsigned modules = 0, active = 0, kernels = 0;
-    job jobs[4];
+    job jobs[MPS_WORKERS];
     kernel_result *results = getenv("NM_MPS") ? calloc(lib.function_count,sizeof(*results)) : NULL;
     if (getenv("NM_MPS") && !results) return 1;
     for (size_t i = 0; i < lib.function_count; i++) {
@@ -115,6 +131,40 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         fflush(stdout);
         char err[768];
         nm_air_module_t m;
+        if (results && f->stage == NM_AIR_STAGE_KERNEL) {
+            kernel_result *result = &results[kernels++];
+            result->name = f->name;
+            result->tile = tile;
+            if (active == MPS_WORKERS && !collect(jobs,&active)) return 1;
+            int fd[2];
+            if (pipe(fd)) return 1;
+            pid_t pid = fork();
+            if (pid < 0) return 1;
+            if (!pid) {
+                close(fd[0]);
+                if (signal(SIGALRM,timed_out) == SIG_ERR) _exit(1);
+                alarm(MPS_TIMEOUT);
+                result->air = nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,&m,
+                                               result->error,sizeof(result->error));
+                alarm(0);
+                if (write(fd[1],&result->air,sizeof(result->air)) != sizeof(result->air)) _exit(1);
+                if (result->air) {
+                    if (m.stage != f->stage) _exit(1);
+                    m.strided_callbacks = true;
+                    nm_intel_cs_binary_t cs;
+                    alarm(MPS_TIMEOUT);
+                    if (nm_compile_air_to_intel_cs(&m,32,&cs,result->error,sizeof(result->error)))
+                        result->bytes = cs.binary_size;
+                    alarm(0);
+                    result->valid = cs.validated;
+                    nm_intel_cs_binary_dispose(&cs);
+                }
+                _exit(write(fd[1],result,sizeof(*result)) == sizeof(*result) ? 0 : 1);
+            }
+            close(fd[1]);
+            jobs[active++] = (job){pid,fd[0],result};
+            continue;
+        }
         bool ok = nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,&m,err,sizeof(err));
         if (ok && (library ? m.stage != NM_AIR_STAGE_UNKNOWN : m.stage != f->stage)) return 1;
         if (library) {
@@ -138,33 +188,6 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             continue;
         }
 
-        if (results && f->stage == NM_AIR_STAGE_KERNEL) {
-            kernel_result *result = &results[kernels++];
-            result->name = f->name;
-            result->tile = tile;
-            result->air = ok;
-            if (!ok) snprintf(result->error,sizeof(result->error),"%s",err);
-            else {
-                if (active == 4 && !collect(jobs,&active)) return 1;
-                int fd[2];
-                if (pipe(fd)) return 1;
-                pid_t pid = fork();
-                if (pid < 0) return 1;
-                if (!pid) {
-                    close(fd[0]);
-                    nm_intel_cs_binary_t cs;
-                    if (nm_compile_air_to_intel_cs(&m,32,&cs,result->error,sizeof(result->error)))
-                        result->bytes = cs.binary_size;
-                    result->valid = cs.validated;
-                    nm_intel_cs_binary_dispose(&cs);
-                    _exit(write(fd[1],result,sizeof(*result)) == sizeof(*result) ? 0 : 1);
-                }
-                close(fd[1]);
-                jobs[active++] = (job){pid,fd[0],result};
-            }
-            nm_air_module_dispose(&m);
-            continue;
-        }
         bool valid = false;
         unsigned bytes = 0;
         if (ok && f->stage == NM_AIR_STAGE_KERNEL) {

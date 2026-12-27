@@ -19,7 +19,7 @@ typedef enum {
     NM_TY_FUNC,
     NM_TY_VECTOR,
     NM_TY_STRUCT,
-    NM_TY_ARRAY, NM_TY_OTHER, NM_TY_METADATA,
+    NM_TY_ARRAY, NM_TY_OTHER, NM_TY_METADATA, NM_TY_BFLOAT,
 } nm_bc_type_kind_t;
 
 typedef struct {
@@ -89,7 +89,7 @@ typedef struct {
     bool is_const;
     uint32_t type_id;
     int64_t const_i64;
-    uint32_t lanes[4]; // Raw bits, including FP32 constants
+    uint32_t lanes[64]; // Raw bits, including FP32 constants
 } nm_bc_value_t;
 
 typedef struct nm_air_module {
@@ -125,6 +125,8 @@ typedef struct nm_air_module {
     // Borrowed definitions. Zero count retains the single-target specialization.
     const struct nm_air_module *visible;
     unsigned visible_count;
+    // Explicit corpus specialization for named prefix/postfix callbacks.
+    bool strided_callbacks;
 } nm_air_module_t;
 
 // Decode an unwrapped AIR LLVM bitcode buffer (starting with "BC\xC0\xDE") for `entry_name`

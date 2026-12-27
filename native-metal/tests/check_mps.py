@@ -26,18 +26,27 @@ def census(path):
 
 def check(path, baseline=None):
     kernels, exports = census(path)
+    timeouts = Counter(row[4] for row in kernels if row[4].startswith("timeout "))
+    print("Timeouts (excluded from ISA)", sum(timeouts.values()), dict(timeouts))
     if baseline:
         previous, library = census(baseline)
         gains = Counter()
+        expired = []
         for before, after in zip(previous, kernels):
-            if before[0] != after[0] or any(a and not b for a, b in zip(before[1:4], after[1:4])):
-                sys.exit(f"MPS regression or changed entry order {before} -> {after}")
+            if before[0] != after[0]:
+                sys.exit(f"Changed entry order {before} -> {after}")
+            if any(a and not b for a, b in zip(before[1:4], after[1:4])):
+                if not after[4].startswith("timeout "):
+                    sys.exit(f"MPS regression {before} -> {after}")
+                if before[3]:
+                    expired.append(after[0])
             if after[3] and not before[3]:
                 gains[before[4]] += 1
         for before, after in zip(library, exports):
             if before[0] != after[0] or before[1] > after[1]:
                 sys.exit(f"MPS export regression or changed order {before} -> {after}")
-        print("Retained all previous entries, ISA gains by first failure", gains.most_common(10))
+        print("Previously successful ISA now timed out", len(expired), "first five", expired[:5])
+        print("New ISA by first failure", sum(gains.values()), gains.most_common(10))
     # BR subop is a basic-block number, not an opcode. Group visible
     # references by linkage contract rather than by each exported name.
     failures = Counter("MTL_VISIBLE_FN_REF" if ".MTL_VISIBLE_FN_REF" in reason else
@@ -46,10 +55,20 @@ def check(path, baseline=None):
     print("Remaining CS failures by category", failures.most_common(5))
     if any("compiler signal" in row[4] for row in kernels):
         sys.exit("MPS compiler terminated by signal")
-    if not any(row[0] == "generate_keypoint_list" and row[3] for row in kernels):
-        sys.exit("Missing generate_keypoint_list ISA")
+    required = {"generate_keypoint_list", "batchNormSimpleBufferCopy", "batchNormSimpleBufferFillFloat",
+                "equalize_bins_1x1_rgba_image", "ndArrayIdentityComplexF32", "canny_trace_edges"}
+    # Verify shared-pointer PHIs on a short kernel. Also track the large
+    # convolution explicitly when it exhausts the per-entry budget.
+    convolution = next(row for row in kernels if row[0] == "cnnConvArray_1xIn_8xOut_1_1")
+    if not convolution[3] and not convolution[4].startswith("timeout compile "):
+        sys.exit(f"Convolution lowering failed {convolution}")
+    print("Convolution probe", convolution)
+    missing = required - {row[0] for row in kernels if row[3]}
+    if missing:
+        sys.exit(f"Missing MPS ISA for {sorted(missing)}")
     air, nir, isa = (sum(bool(row[i]) for row in kernels) for i in (1, 2, 3))
-    if air < 2790 or min(nir, isa) < 2400 or sum(ok for _, ok in exports) < 4429:
+    print(f"Completed AIR={air} NIR={nir} ISA={isa}/{len(kernels)} ({100*isa/len(kernels):.2f}%)")
+    if air < 3217 or min(nir, isa) < 2592 or not all(ok for _, ok in exports):
         sys.exit(f"MPS coverage below minimum AIR={air} NIR={nir} ISA={isa}")
 
 

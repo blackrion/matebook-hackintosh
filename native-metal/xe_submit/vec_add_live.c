@@ -18,11 +18,32 @@
 
 #include "compute_batch.h"
 
+#include "../air/direct.h"
+
+static bool mps_contract(const nm_air_module_t *m, bool fill) {
+    if (m->stage != NM_AIR_STAGE_KERNEL || m->arg_count != 4 || m->helper_count) return false;
+    for (unsigned i=0; i<4; i++) {
+        const nm_air_arg_t *arg = &m->args[i];
+        if (arg->type_id >= m->type_count || arg->param_index != i) return false;
+        const nm_bc_type_t *t = &m->types[arg->type_id];
+        if (i == 3)
+            return arg->kind == NM_ARG_THREAD_POSITION_IN_GRID && t->kind == NM_TY_INT && t->bits == 16;
+        if (arg->kind != NM_ARG_BUFFER || arg->buffer_index != i || arg->location_global ||
+            arg->writable != (i == 0) || t->kind != NM_TY_PTR || t->elem_type >= m->type_count ||
+            t->addr_space != (unsigned)(i == 2 || (i == 1 && fill) ? 2 : 1)) return false;
+        t = &m->types[t->elem_type];
+        if (i == 2 ? (t->kind != NM_TY_INT || t->bits != 16) : t->kind != NM_TY_FLOAT) return false;
+    }
+    return false;
+}
+
 int main(int argc, char **argv) {
+    bool fill = argc == 3 && !strcmp(argv[1],"--mps-fill");
+    bool mps = fill || (argc == 3 && !strcmp(argv[1],"--mps-copy"));
     bool stack = argc == 3 && !strcmp(argv[1],"--stack");
     bool offline = argc == 3 && !strcmp(argv[1],"--check-dispatch");
     bool dispatch = offline || (argc == 3 && !strcmp(argv[1],"--dispatch"));
-    const char *entry = dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
+    const char *entry = fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
     const char *path = (argc > 1) ? argv[argc-1] : "/tmp/native-metal-proto/vec_add.metallib";
     enum { N = 4096 };
     const uint32_t LOCAL_X = 64;
@@ -43,7 +64,7 @@ int main(int argc, char **argv) {
 
     char err[256] = {0};
     nm_metallib_t lib;
-    if (!nm_metallib_parse(fbuf, (size_t)fsz, &lib, err, sizeof(err))) {
+    if (!direct(fbuf, (size_t)fsz, &lib)) {
         fprintf(stderr, "metallib parse failed: %s\n", err);
         free(fbuf); return 1;
     }
@@ -57,6 +78,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "AIR decode failed: %s\n", err);
         nm_metallib_dispose(&lib); free(fbuf); return 1;
     }
+    if (mps && !mps_contract(&mod,fill)) return 1;
     nm_air_module_t targets[2] = {0};
     if (dispatch) {
         for (unsigned i=0; i<2; i++) {
@@ -195,13 +217,21 @@ int main(int argc, char **argv) {
         }
         p_c[i] = -99999.0f; // sentinel proving GPU overwrote every element
     }
+    const uint16_t length = N-17;
+    if (mps) {
+        memcpy(p_a,&length,sizeof(length));
+        for (unsigned i=0; i<N; i++) {
+            p_b[i] = ((int)((i*4051u) & (N-1))-2048) * 0.03125f + 0.015625f;
+            reference[i] = i < length ? p_b[fill ? 0 : i] : -99999.0f;
+        }
+    }
     memset(p_isa, 0, 4096);
     memcpy(p_isa, bin.binary, bin.binary_size);
     p_sync[0] = 0; // user fence slot at VA_SYNC + 0
     p_sync[1] = 0; // COMPUTE_WALKER PostSync slot at VA_SYNC + 8
 
     memset(p_batch, 0, 4096);
-    size_t batch_bytes = emit_compute_batch(p_batch, &bin, VA_ISA, VA_A, VA_B, VA_C,
+    size_t batch_bytes = emit_compute_batch(p_batch, &bin, VA_ISA, mps ? VA_C : VA_A, VA_B, mps ? VA_A : VA_C,
                                             VA_SYNC + 8, GROUPS_X, 1, 0);
 
     // Flush CPU caches to memory before GPU execution (UMA PAT 3 WB)
@@ -280,7 +310,7 @@ int main(int argc, char **argv) {
         float diff = fabsf(got - expect);
         if (!isfinite(diff)) max_err = INFINITY;
         else if (diff > max_err) max_err = diff;
-        if (got != expect) {
+        if (memcmp(&got,&expect,sizeof(got))) {
             if (mismatches < 8) {
                 fprintf(stderr, "  MISMATCH[%u]: a=%f b=%f expect=%f got=%f\n",
                         i, p_a[i], p_b[i], expect, got);
@@ -333,6 +363,7 @@ int main(int argc, char **argv) {
            (unsigned long long)fence_val, (unsigned long long)postsync_val);
     printf("  verify       : %u/%u exact matches (mismatches=%u, max_err=%g)\n",
            N - mismatches, N, mismatches, max_err);
+    if (mps && !mismatches) printf("  bitwise      : %u overwritten, %u tail sentinels intact\n",length,N-length);
     printf("  timings_ms   : compile=%.3f submit=%.3f gpu_wait=%.3f teardown=%.3f\n",
            compile_ms, t_sub1 - t_sub0, t_done - t_sub1, t_rel1 - t_rel0);
 
