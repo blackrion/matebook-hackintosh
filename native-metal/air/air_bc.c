@@ -250,6 +250,7 @@ static uint32_t push_value(decoder_t *d, uint32_t type_id, bool is_const, int64_
         d->val_cap = ncap;
     }
     uint32_t id = d->mod->value_count++;
+    d->mod->values[id] = (nm_bc_value_t){0};
     d->mod->values[id].type_id = type_id;
     d->mod->values[id].is_const = is_const;
     d->mod->values[id].const_i64 = cval;
@@ -341,6 +342,12 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
         t.bits = (nops >= 1) ? (uint32_t)ops[0] : 1;
         t.elem_type = (nops >= 2) ? (uint32_t)ops[1] : 0;
         return push_type(d, &t);
+    case 18: case 20: // Single-field AIR return aggregate
+        if (nops == 2) {
+            t.kind = NM_TY_STRUCT;
+            t.elem_type = (uint32_t)ops[1];
+        }
+        return push_type(d, &t);
     case 21: // FUNCTION (isvararg, ret_ty, param0, param1, ...)
         t.kind = NM_TY_FUNC;
         t.elem_type = (nops >= 2) ? (uint32_t)ops[1] : 0;
@@ -351,7 +358,7 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
         }
         return push_type(d, &t);
     case 4: case 5: case 6: case 9: case 11: case 13: case 14: case 15:
-    case 16: case 18: case 19: case 20: case 22: case 23: case 24: case 25:
+    case 16: case 19: case 22: case 23: case 24: case 25:
         // Other LLVM types that consume a TypeID slot (DOUBLE, LABEL, OPAQUE, ARRAY, STRUCT, METADATA, ...)
         return push_type(d, &t);
     default:
@@ -430,10 +437,14 @@ static bool handle_metadata_record(decoder_t *d, uint32_t code, const uint64_t *
     }
     if (code == 10) {
         // METADATA_NAMED_NODE (0-based MD indices!)
-        if (strcmp(d->pending_named_md, "air.kernel") == 0) {
-            for (uint32_t i = 0; i < nops && d->air_kernel_md_count < 16; ++i) {
-                d->air_kernel_md_nodes[d->air_kernel_md_count++] = (uint32_t)ops[i];
-            }
+        nm_air_stage_t stage = NM_AIR_STAGE_UNKNOWN;
+        if (!strcmp(d->pending_named_md, "air.kernel")) stage = NM_AIR_STAGE_KERNEL;
+        if (!strcmp(d->pending_named_md, "air.vertex")) stage = NM_AIR_STAGE_VERTEX;
+        if (!strcmp(d->pending_named_md, "air.fragment")) stage = NM_AIR_STAGE_FRAGMENT;
+        if (stage != NM_AIR_STAGE_UNKNOWN) {
+            if (d->air_kernel_md_count || nops != 1) return false;
+            d->mod->stage = stage;
+            d->air_kernel_md_nodes[d->air_kernel_md_count++] = (uint32_t)ops[0];
         }
         d->pending_named_md[0] = '\0';
         return true;
@@ -457,7 +468,32 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
     }
     if (code == 10) {
         // INST_RET
-        nm_bc_inst_t in = { .kind = NM_OP_RET };
+        if (nops > 1 || (nops && (!ops[0] || ops[0] > cur))) return false;
+        nm_bc_inst_t in = { .kind = NM_OP_RET, .op0 = nops ? cur - ops[0] : 0 };
+        return push_inst(d, &in);
+    }
+    if (code == 6 || code == 7 || code == 8 || code == 27) {
+        // Bitcode operands use relative SSA IDs except for insertvalue's field.
+        if (nops != (code == 6 ? 2u : 3u) || (code == 27 && ops[2])) return false;
+        for (unsigned i = 0; i < (code == 27 ? 2u : nops); i++)
+            if (!ops[i] || ops[i] > cur) return false;
+        nm_bc_inst_t in = { .op0 = cur - ops[0], .op1 = cur - ops[1],
+                            .op2 = nops == 3 && code != 27 ? cur - ops[2] : 0 };
+        uint32_t ty = d->mod->values[in.op0].type_id;
+        if (ty >= d->mod->type_count) return false;
+        const nm_bc_type_t *type = &d->mod->types[ty];
+        if (code == 27) {
+            if (type->kind != NM_TY_STRUCT || type->elem_type != d->mod->values[in.op1].type_id)
+                return false;
+            in.kind = NM_OP_INSERT_VALUE;
+        } else {
+            if (type->kind != NM_TY_VECTOR || type->bits != 4) return false;
+            in.kind = code == 6 ? NM_OP_EXTRACT_ELEMENT :
+                      code == 7 ? NM_OP_INSERT_ELEMENT : NM_OP_SHUFFLE;
+            if (code == 6) ty = type->elem_type;
+        }
+        in.dst_type = ty;
+        in.dst_val = push_value(d, ty, false, 0);
         return push_inst(d, &in);
     }
     if (code == 3 && nops >= 3) {
@@ -665,19 +701,30 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
             } else if (code == 16 && nops > 0) {
                 // SOURCE_FILENAME (optional)
             }
-        } else if (block_id == BC_BLK_CONSTANTS && !in_function) {
+        } else if (block_id == BC_BLK_CONSTANTS) {
             if (code == 1 && nops >= 1) {
                 d->const_cur_type = (uint32_t)d->ops[0];
-            } else if (code == 2 || code == 3) {
+            } else if (code == 2 || code == 3 || code == 26) {
                 push_value(d, d->const_cur_type, true, 0);
             } else if (code == 4 && nops >= 1) {
                 // Signed VBR decode: (v >> 1) ^ -(v & 1)
                 uint64_t raw_v = d->ops[0];
                 int64_t sv = (raw_v & 1u) ? -(int64_t)(raw_v >> 1) : (int64_t)(raw_v >> 1);
                 push_value(d, d->const_cur_type, true, sv);
-            } else if (code == 6 || code == 7 || code == 8 || code == 22) {
-                push_value(d, d->const_cur_type, true, 0);
-            }
+            } else if (code == 6 && nops == 1) {
+                push_value(d, d->const_cur_type, true, (uint32_t)d->ops[0]);
+            } else if (code == 7 || code == 22) {
+                uint32_t id = push_value(d, d->const_cur_type, true, 0);
+                if (!id || nops > 4) { ok = false; break; }
+                for (unsigned i = 0; i < nops; i++) {
+                    uint64_t v = d->ops[i];
+                    if (code == 7) {
+                        if (v >= id || !d->mod->values[v].is_const) { ok = false; break; }
+                        v = d->mod->values[v].const_i64;
+                    }
+                    d->mod->values[id].lanes[i] = (uint32_t)v;
+                }
+            } else ok = false;
         } else if (block_id == BC_BLK_METADATA) {
             ok = handle_metadata_record(d, code, d->ops, nops, blob, blob_len, in_function);
         } else if (block_id == BC_BLK_FUNCTION && in_function) {
@@ -704,8 +751,8 @@ static bool md_get_i64(const decoder_t *d, uint32_t md1, int64_t *out) {
     return true;
 }
 
-static bool parse_air_kernel_metadata(decoder_t *d) {
-    // !air.kernel -> list of 0-based kernel MD node indices.
+static bool parse_air_entry_metadata(decoder_t *d) {
+    // Each metallib slice has a single kernel, vertex or fragment entry.
     // Each kernel node is: !{ptr @fn, !{}, !{arg0_md, arg1_md, ...}}
     for (uint32_t k = 0; k < d->air_kernel_md_count; ++k) {
         uint32_t kn_idx = d->air_kernel_md_nodes[k];
@@ -713,6 +760,22 @@ static bool parse_air_kernel_metadata(decoder_t *d) {
         const md_node_t *kn = &d->md[kn_idx];
         if (kn->kind != MD_NODE || kn->ref_count < 3) continue;
 
+        uint32_t fn = d->md_refs[kn->ref_start];
+        if (!fn || fn > d->md_count || d->md[fn - 1].kind != MD_VALUE ||
+            d->md[fn - 1].val_id != d->mod->kernel_fn_val_id) return false;
+        if (d->mod->stage != NM_AIR_STAGE_KERNEL) {
+            uint32_t list = d->md_refs[kn->ref_start + 1];
+            if (!list || list > d->md_count || d->md[list - 1].ref_count != 1) return false;
+            uint32_t field = d->md_refs[d->md[list - 1].ref_start];
+            if (!field || field > d->md_count || !d->md[field - 1].ref_count) return false;
+            const md_node_t *output = &d->md[field - 1];
+            bool vs = d->mod->stage == NM_AIR_STAGE_VERTEX;
+            if (!md_is_str(d, d->md_refs[output->ref_start],
+                           vs ? "air.position" : "air.render_target")) return false;
+            int64_t rt;
+            if (!vs && (output->ref_count < 2 ||
+                !md_get_i64(d, d->md_refs[output->ref_start + 1], &rt) || rt != 0)) return false;
+        }
         uint32_t args_md1 = d->md_refs[kn->ref_start + 2];
         if (args_md1 == 0 || args_md1 > d->md_count) continue;
         const md_node_t *args_node = &d->md[args_md1 - 1];
@@ -742,7 +805,11 @@ static bool parse_air_kernel_metadata(decoder_t *d) {
 
             for (uint32_t j = 1; j < an->ref_count; ++j) {
                 uint32_t tok = d->md_refs[an->ref_start + j];
-                if (md_is_str(d, tok, "air.buffer")) {
+                if (md_is_str(d, tok, "air.vertex_id")) {
+                    arg.kind = NM_ARG_VERTEX_ID;
+                } else if (md_is_str(d, tok, "air.position")) {
+                    arg.kind = NM_ARG_POSITION;
+                } else if (md_is_str(d, tok, "air.buffer")) {
                     arg.kind = NM_ARG_BUFFER;
                 } else if (md_is_str(d, tok, "air.thread_position_in_grid")) {
                     arg.kind = NM_ARG_THREAD_POSITION_IN_GRID;
@@ -798,8 +865,8 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
         dec_err(&d, "no kernel FUNCTION_BLOCK decoded");
         ok = false;
     }
-    if (ok && !parse_air_kernel_metadata(&d)) {
-        dec_err(&d, "failed to locate !air.kernel metadata");
+    if (ok && !parse_air_entry_metadata(&d)) {
+        dec_err(&d, "invalid AIR entry metadata");
         ok = false;
     }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "metallib.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +18,7 @@ typedef enum {
     NM_TY_PTR,
     NM_TY_FUNC,
     NM_TY_VECTOR,
+    NM_TY_STRUCT,
     NM_TY_OTHER,
 } nm_bc_type_kind_t;
 
@@ -35,6 +37,8 @@ typedef enum {
     NM_ARG_THREAD_POSITION_IN_GRID,
     NM_ARG_THREADGROUP_POSITION_IN_GRID,
     NM_ARG_THREAD_POSITION_IN_THREADGROUP,
+    NM_ARG_VERTEX_ID,
+    NM_ARG_POSITION,
 } nm_air_arg_kind_t;
 
 typedef struct {
@@ -53,6 +57,10 @@ typedef enum {
     NM_OP_STORE,
     NM_OP_BINOP,
     NM_OP_RET,
+    NM_OP_INSERT_ELEMENT,
+    NM_OP_EXTRACT_ELEMENT,
+    NM_OP_SHUFFLE,
+    NM_OP_INSERT_VALUE,
 } nm_bc_op_kind_t;
 
 typedef struct {
@@ -62,6 +70,7 @@ typedef struct {
     uint32_t subop;         // LLVM BINOP/CAST opcode
     uint32_t op0;           // Value ID (base ptr / lhs / cast src)
     uint32_t op1;           // Value ID (index / rhs / store val)
+    uint32_t op2;
     uint32_t flags;         // Fast-math flags or inbounds
 } nm_bc_inst_t;
 
@@ -69,9 +78,11 @@ typedef struct {
     bool is_const;
     uint32_t type_id;
     int64_t const_i64;
+    uint32_t lanes[4]; // Raw bits, including FP32 constants
 } nm_bc_value_t;
 
 typedef struct {
+    nm_air_stage_t stage;
     char kernel_name[128];
     nm_bc_type_t *types;
     uint32_t type_count;
@@ -94,7 +105,7 @@ typedef struct {
 } nm_air_module_t;
 
 // Decode an unwrapped AIR LLVM bitcode buffer (starting with "BC\xC0\xDE") for `entry_name`
-// (or first !air.kernel if entry_name == NULL). Zero libLLVM dependency.
+// (one entry per metallib slice). Zero libLLVM dependency.
 bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
                       nm_air_module_t *out, char *err, size_t err_cap);
 void nm_air_module_dispose(nm_air_module_t *mod);

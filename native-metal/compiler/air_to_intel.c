@@ -223,6 +223,7 @@ static nir_shader *build_nir_from_air(const nm_air_module_t *mod,
                              .align_offset = 0);
             break;
         }
+        default: ok = false; break;
         case NM_OP_RET:
             break;
         }
@@ -249,7 +250,7 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
                                 char *err, size_t err_cap) {
     memset(out, 0, sizeof(*out));
     if (err && err_cap) err[0] = '\0';
-    if (!mod || local_size_x == 0 || local_size_x > 1024) {
+    if (!mod || mod->stage != NM_AIR_STAGE_KERNEL || local_size_x == 0 || local_size_x > 1024) {
         if (err && err_cap) snprintf(err, err_cap, "invalid arguments");
         return false;
     }

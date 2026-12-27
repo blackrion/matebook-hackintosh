@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "intel/isl/isl.h"
+#include "xe_live.h"
+
+// One private PPGTT mapping. All offsets except the RT occupy distinct pages.
+enum {
+    BASE = 0x1000000, BATCH = 0, VS_OFFSET = 4096, FS_OFFSET = 8192, STATE = 12288,
+    SYNC = 16384, RT = 20480, SIDE = 256, BYTES = RT + SIDE * SIDE * 4,
+    TABLE = 64, SURFACE = 128, VIEW = 256, CC = 320, BLEND = 384,
+};
+#define POST UINT64_C(0xc0ffee123456789a)
+#define SENTINEL UINT32_C(0xdeadbeef)
+
+#define EMIT(cmd, ...) do { \
+    struct GFX125_##cmd packet = { GFX125_##cmd##_header, __VA_ARGS__ }; \
+    GFX125_##cmd##_pack(NULL, dw, &packet); \
+    dw += GFX125_##cmd##_length; \
+} while (0)
+
+static size_t build_batch(uint8_t *mem, const nm_render_program *p) {
+    uint32_t *dw = (uint32_t *)(mem + BATCH);
+    uint8_t *state = mem + STATE;
+    const unsigned mocs = 2; // MTL internal WB
+    *(uint32_t *)(state + TABLE) = SURFACE;
+    GFX125_RENDER_SURFACE_STATE_pack(NULL, state + SURFACE,
+        &(struct GFX125_RENDER_SURFACE_STATE){
+            .SurfaceType = SURFTYPE_2D, .SurfaceFormat = ISL_FORMAT_B8G8R8A8_UNORM,
+            .SurfaceBaseAddress = BASE + RT, .MOCS = mocs, .TileMode = LINEAR,
+            .Width = SIDE - 1, .Height = SIDE - 1, .SurfacePitch = SIDE * 4 - 1,
+            .SurfaceHorizontalAlignment = HALIGN_16, .SurfaceVerticalAlignment = VALIGN_4,
+            .MipTailStartLOD = 15, .ShaderChannelSelectRed = SCS_RED,
+            .ShaderChannelSelectGreen = SCS_GREEN, .ShaderChannelSelectBlue = SCS_BLUE,
+            .ShaderChannelSelectAlpha = SCS_ALPHA,
+        });
+    GFX125_SF_CLIP_VIEWPORT_pack(NULL, state + VIEW, &(struct GFX125_SF_CLIP_VIEWPORT){
+        .ViewportMatrixElementm00 = 128, .ViewportMatrixElementm11 = -128,
+        .ViewportMatrixElementm22 = 1, .ViewportMatrixElementm30 = 128,
+        .ViewportMatrixElementm31 = 128, .XMaxViewPort = 255, .YMaxViewPort = 255,
+        .XMinClipGuardband = -1, .YMinClipGuardband = -1,
+        .XMaxClipGuardband = 1, .YMaxClipGuardband = 1,
+    });
+    GFX125_CC_VIEWPORT_pack(NULL, state + CC, &(struct GFX125_CC_VIEWPORT){.MaximumDepth = 1});
+    // Zero BLEND_STATE and one zero entry enable all channels, blending off.
+    EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
+         .DepthCacheFlushEnable = true, .DCFlushEnable = true);
+    EMIT(PIPELINE_SELECT, .PipelineSelection = _3D, .MaskBits = 3);
+    EMIT(STATE_BASE_ADDRESS,
+         .GeneralStateBaseAddressModifyEnable = true, .GeneralStateMOCS = mocs,
+         .StatelessDataPortAccessMOCS = 10, .L1CacheControl = L1CC_UC,
+         .SurfaceStateBaseAddressModifyEnable = true, .SurfaceStateMOCS = mocs,
+         .SurfaceStateBaseAddress = BASE + STATE,
+         .DynamicStateBaseAddressModifyEnable = true, .DynamicStateMOCS = mocs,
+         .DynamicStateBaseAddress = BASE + STATE,
+         .IndirectObjectBaseAddressModifyEnable = true, .IndirectObjectMOCS = mocs,
+         .InstructionBaseAddressModifyEnable = true, .InstructionMOCS = mocs,
+         .InstructionBaseAddress = BASE + VS_OFFSET,
+         .GeneralStateBufferSizeModifyEnable = true, .GeneralStateBufferSize = 0xfffff,
+         .DynamicStateBufferSizeModifyEnable = true, .DynamicStateBufferSize = 1,
+         .IndirectObjectBufferSizeModifyEnable = true, .IndirectObjectBufferSize = 1,
+         .InstructionBuffersizeModifyEnable = true, .InstructionBufferSize = 2,
+         .BindlessSurfaceStateMOCS = mocs, .BindlessSamplerStateMOCS = mocs);
+    EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .StateCacheInvalidationEnable = true,
+         .InstructionCacheInvalidateEnable = true, .TextureCacheInvalidationEnable = true);
+    EMIT(3DSTATE_BINDING_TABLE_POOL_ALLOC, .MOCS = mocs,
+         .BindingTablePoolBaseAddress = BASE + STATE, .BindingTablePoolBufferSize = 1);
+    EMIT(3DSTATE_MESH_CONTROL);
+    EMIT(3DSTATE_TASK_CONTROL);
+    for (unsigned i = 0; i < 4; i++) {
+        struct GFX125_3DSTATE_PUSH_CONSTANT_ALLOC_VS alloc = {
+            GFX125_3DSTATE_PUSH_CONSTANT_ALLOC_VS_header,
+            .ConstantBufferOffset = i * (p->push_kb / 4), .ConstantBufferSize = p->push_kb / 4,
+        };
+        alloc._3DCommandSubOpcode += i;
+        GFX125_3DSTATE_PUSH_CONSTANT_ALLOC_VS_pack(NULL, dw, &alloc);
+        dw += GFX125_3DSTATE_PUSH_CONSTANT_ALLOC_VS_length;
+    }
+    // MTL Wa_18022330953: empty constant update immediately after allocation.
+    EMIT(3DSTATE_CONSTANT_ALL, .ShaderUpdateEnable = 31, .MOCS = mocs);
+    for (unsigned i = 0; i < 4; i++) {
+        struct GFX125_3DSTATE_URB_ALLOC_VS urb = {
+            GFX125_3DSTATE_URB_ALLOC_VS_header,
+            .VSURBEntryAllocationSize = p->urb.size[i] - 1,
+            .VSURBStartingAddressSlice0 = p->urb.start[i],
+            .VSURBStartingAddressSliceN = p->urb.start[i],
+            .VSNumberofURBEntriesSlice0 = p->urb.entries[i],
+            .VSNumberofURBEntriesSliceN = p->urb.entries[i],
+        };
+        urb._3DCommandSubOpcode += i;
+        GFX125_3DSTATE_URB_ALLOC_VS_pack(NULL, dw, &urb);
+        dw += GFX125_3DSTATE_URB_ALLOC_VS_length;
+    }
+    EMIT(3DSTATE_URB_ALLOC_MESH);
+    EMIT(3DSTATE_URB_ALLOC_TASK);
+    EMIT(3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP, .SFClipViewportPointer = VIEW);
+    EMIT(3DSTATE_VIEWPORT_STATE_POINTERS_CC, .CCViewportPointer = CC);
+    EMIT(3DSTATE_BLEND_STATE_POINTERS, .BlendStatePointerValid = true, .BlendStatePointer = BLEND);
+    EMIT(3DSTATE_BINDING_TABLE_POINTERS_PS, .PointertoPSBindingTable = TABLE);
+    EMIT(3DSTATE_DRAWING_RECTANGLE, .ClippedDrawingRectangleXMax = SIDE - 1,
+         .ClippedDrawingRectangleYMax = SIDE - 1);
+    EMIT(3DSTATE_SAMPLE_PATTERN, ._1xSample0XOffset = 0.5f, ._1xSample0YOffset = 0.5f);
+    EMIT(3DSTATE_MULTISAMPLE);
+    EMIT(3DSTATE_SAMPLE_MASK, .SampleMask = 1);
+    EMIT(3DSTATE_DEPTH_BUFFER, .SurfaceType = SURFTYPE_NULL, .SurfaceFormat = D32_FLOAT,
+         .TiledMode = TILE4, .MOCS = mocs);
+    EMIT(3DSTATE_STENCIL_BUFFER, .MOCS = mocs);
+    EMIT(3DSTATE_HIER_DEPTH_BUFFER, .MOCS = mocs);
+    EMIT(3DSTATE_WM_DEPTH_STENCIL);
+    EMIT(3DSTATE_WM_HZ_OP);
+    EMIT(3DSTATE_VF);
+    EMIT(3DSTATE_VF_TOPOLOGY, .PrimitiveTopologyType = _3DPRIM_TRILIST);
+    GFX125_3DSTATE_VERTEX_ELEMENTS_pack(NULL, dw++, &(struct GFX125_3DSTATE_VERTEX_ELEMENTS){
+        GFX125_3DSTATE_VERTEX_ELEMENTS_header });
+    GFX125_VERTEX_ELEMENT_STATE_pack(NULL, dw, &(struct GFX125_VERTEX_ELEMENT_STATE){
+        .Valid = true, .SourceElementFormat = ISL_FORMAT_R32G32_UINT,
+        .Component0Control = VFCOMP_STORE_0, .Component1Control = VFCOMP_STORE_0,
+        .Component2Control = VFCOMP_STORE_0, .Component3Control = VFCOMP_STORE_0,
+    });
+    dw += GFX125_VERTEX_ELEMENT_STATE_length;
+    EMIT(3DSTATE_VF_INSTANCING);
+    EMIT(3DSTATE_VF_SGVS, .VertexIDEnable = true, .VertexIDComponentNumber = COMP_2);
+    EMIT(3DSTATE_VF_SGVS_2);
+    EMIT(3DSTATE_VS, .Enable = true, .SIMD8DispatchEnable = true,
+         .MaximumNumberofThreads = p->vs_threads - 1,
+         .VertexURBEntryReadLength = p->vs.base.urb_read_length,
+         .DispatchGRFStartRegisterForURBData = p->vs.base.base.dispatch_grf_start_reg);
+    EMIT(3DSTATE_HS);
+    EMIT(3DSTATE_TE);
+    EMIT(3DSTATE_DS);
+    EMIT(3DSTATE_GS);
+    EMIT(3DSTATE_STREAMOUT);
+    EMIT(3DSTATE_CLIP, .ClipEnable = true, .ViewportXYClipTestEnable = true,
+         .APIMode = APIMODE_D3D, .MinimumPointWidth = 1, .MaximumPointWidth = 1);
+    EMIT(3DSTATE_SF, .ViewportTransformEnable = true, .DerefBlockSize = p->urb.deref_block_size,
+         .LineWidth = 1, .PointWidth = 1);
+    EMIT(3DSTATE_RASTER, .CullMode = CULLMODE_NONE, .APIMode = DX101,
+         .ViewportZNearClipTestEnable = true, .ViewportZFarClipTestEnable = true);
+    EMIT(3DSTATE_SBE, .ForceVertexURBEntryReadLength = true, .VertexURBEntryReadLength = 1,
+         .ForceVertexURBEntryReadOffset = true, .VertexURBEntryReadOffset = 1, .ConstantInterpolationEnable = p->fs.flat_inputs);
+    EMIT(3DSTATE_WM, .BarycentricInterpolationMode = p->fs.barycentric_interp_modes,
+         .ForceThreadDispatchEnable = ForceON);
+    EMIT(3DSTATE_PS, .KernelStartPointer0 = FS_OFFSET - VS_OFFSET + p->fs.prog_offset_16,
+         ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1,
+         .VectorMaskEnable = p->fs.uses_vmask, .MaximumNumberofThreadsPerPSD = p->ps_threads - 1,
+         .DispatchGRFStartRegisterForConstantSetupData0 = p->fs.dispatch_grf_start_reg_16);
+    EMIT(3DSTATE_PS_EXTRA, .PixelShaderValid = true,
+         .PixelShaderUsesSourceDepth = p->fs.uses_src_depth,
+         .PixelShaderUsesSourceW = p->fs.uses_src_w,
+         .PixelShaderRequiresSourceDepthandorWPlaneCoefficients = p->fs.uses_depth_w_coefficients,
+         .PixelShaderKillsPixel = p->fs.uses_kill);
+    EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true);
+    EMIT(3DPRIMITIVE, .PrimitiveTopologyType = _3DPRIM_TRILIST,
+         .VertexCountPerInstance = 3, .InstanceCount = 1);
+    EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
+         .TileCacheFlushEnable = true, .DCFlushEnable = true,
+         .PostSyncOperation = WriteImmediateData, .Address = BASE + SYNC + 8, .ImmediateData = POST);
+    EMIT(MI_BATCH_BUFFER_END);
+    return (uint8_t *)dw - mem;
+}
+#undef EMIT
