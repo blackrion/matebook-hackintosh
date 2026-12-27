@@ -68,6 +68,10 @@ require(len(base) == len(derived) == 328, 'vtable size drift')
 for i, (old, new) in enumerate(zip(base, derived)):
     if old & new:
         continue
+    if i == 253:
+        require('__ZN9IOService13setPowerStateEmPS_' in old and
+                '__ZN12FLMHTouchpad13setPowerStateEmP9IOService' in new, 'PM override ABI')
+        continue
     if '___cxa_pure_virtual' in old:
         require('__ZNK12FLMHTouchpad19newReportDescriptorEPP18IOMemoryDescriptor' in new,
                 'newReportDescriptor ABI')
@@ -104,3 +108,27 @@ for path in ext.rglob('*.kext/Contents/Info.plist'):
 require(matches == {(None, 'FIFO'): 32, (1452, None): 18, (76, None): 2},
         f'check new trackpad personalities: {matches}')
 print('52 Apple trackpad personalities and GXTP7863 descriptor checked')
+
+required = {
+    '__ZN10IOHIDEvent14digitizerEventEyjjbjiiiiiij',
+    '__ZN10IOHIDEvent11appendChildEPS_',
+    '__ZN10IOHIDEvent15setIntegerValueEjij',
+    '__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj',
+}
+require(required <= undefined, 'digitizer adapter missing from linked bundle')
+for name, uuid in (
+        ('IOHIDFamily', 'A8EF2954-3C44-31F2-AE2C-DAD460B7AAED'),
+        ('AppleMultitouchDriver', '26A716E7-84A3-300E-A09A-706C1FCB85A2'),
+        ('AppleTopCaseHIDEventDriver', '87839D2C-962C-3D63-967A-51BFE41D2797')):
+    directory = plugins if name.startswith('AppleTop') else ext
+    path = directory / (name + '.kext') / 'Contents/MacOS' / name
+    require(uuid + ' (x86_64)' in run('dwarfdump', '--uuid', path), name + ' UUID drift')
+system = Path('/System/Library/Extensions')
+live = plistlib.loads((system / info.relative_to(ext)).read_bytes())
+require(live['IOKitPersonalities']['Mac SPI MT - TopCase - 641'] == match,
+        'installed TopCase 641 personality differs from KDK')
+require(all(match[k] is True for k in ('TrackpadEmbedded', 'MTEventSource', 'BuildAMDWithMTInit')),
+        '641 configuration drift')
+require(not {'MTBuiltIn', 'Multitouch ID', 'Sensor Dimensions', 'ReportDescriptor',
+             'Transport'}.intersection(match), 'new 641 property constraint')
+print('3 KDK UUIDs, installed 641 personality and 4 digitizer imports checked')

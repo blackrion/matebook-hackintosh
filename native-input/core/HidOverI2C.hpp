@@ -12,6 +12,7 @@ public:
     bool interrupt(); // called by the owner on GPIO 73
     void resetTimedOut() { if (phase==State::resetting) fail(); }
     bool sleep();
+    bool quiet() { return bus.quiet(); }
     State state() const { return phase; }
     const Gxtp7863Report &last() const { return report; }
     const uint8_t *descriptor() const { return phase==State::streaming ? bytes : nullptr; }

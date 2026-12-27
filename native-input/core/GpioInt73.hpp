@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "LpssI2C.hpp"
+
+namespace flmh {
+// Offsets relative to one validated Community mapping, supplied by the owner.
+// ACPI pin and IRQ do not determine PADCFG offset or GPI group numbering.
+struct Community73 {
+    Registers io;
+    unsigned pin, irq, padCfg0, status, enable, bit;
+    bool hostOwned, unlocked;
+    // Logical asserted level after PADCFG inversion, sampled from the live pad.
+    bool (*asserted)(void *);
+};
+
+class GpioInt73 {
+    Community73 map;
+    bool configured=false, busy=false;
+    unsigned mask() const { return 1u<<map.bit; }
+    unsigned read(unsigned r) { return map.io.read(map.io.context,r); }
+    void write(unsigned r,unsigned v) { map.io.write(map.io.context,r,v); }
+    void enable(bool on);
+public:
+    explicit GpioInt73(Community73 regs) : map(regs) {}
+    bool prepare();
+    void arm();
+    bool claim(unsigned irq);
+    void quiet();
+};
+}

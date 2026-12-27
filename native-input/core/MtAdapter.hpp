@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "Gxtp7863Report.hpp"
+
+namespace flmh {
+struct Finger {
+    unsigned index;
+    int x, y; // IOFixed
+    bool touch;
+    unsigned changes;
+};
+struct Collection {
+    Finger children[10]; // disjoint old and new ID sets
+    unsigned count, changes;
+    int x, y;
+    bool touch, button;
+    uint16_t scan;
+};
+struct EventSink {
+    void *context;
+    bool (*emit)(void *, const Collection &);
+};
+
+class MtAdapter {
+    EventSink sink;
+    Finger previous[16]{};
+    uint16_t active=0;
+    bool button=false;
+    uint64_t lastUs=0;
+    uint16_t lastScan=0;
+    bool send(const Gxtp7863Report &);
+public:
+    explicit MtAdapter(EventSink output) : sink(output) {}
+    bool update(const Gxtp7863Report &, uint64_t nowUs);
+    bool release();
+    bool expire(uint64_t nowUs);
+};
+}

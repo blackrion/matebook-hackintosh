@@ -1,6 +1,6 @@
-# FLMHTouchpad · Stage 4a
+# FLMHTouchpad · Stage 4b · Wave 10
 
-MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线骨架，无 Voodoo 链接依赖。**原始 PTP 自动接管未成立**。现役设备依靠转换层，不能据此卸载现有驱动。
+MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链接依赖。**原始 PTP 自动接管未成立**。现役设备依靠转换层，不能据此卸载现有驱动。
 
 ## 本机只读证据
 
@@ -31,19 +31,23 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线骨架，无 Voodoo 链
 
 ## Apple 接口和离线边界
 
-25G342 的 IOHIDFamily 导出 IOHIDDevice 虚表、start、handleReport 和 handleReportWithTime。newReportDescriptor 是子类必须实现的纯虚槽（从 0 起第 278 槽）。骨架提供真实 VID/PID、Transport 和描述符，由系统解析用途。AppleMultitouchDriver 中有 AppleMultitouchDevice，具体触控板事件类位于 AppleTopCaseHIDEventDriver，匹配项位于 AppleTopCaseDriverV2。
+[25G342 证据记录](abi/25G342/Multitouch.md) 给出系统匹配字典、现役父子关系、报告 ID 筛选和 KDK 函数地址。现役 641 项要求 IOHIDInterface、VID 1452、PID 641、用途 1/2。GXTP7863 的 VID/PID 不符，ID 4 也未命中 V2 的多指报告分支。不能据 0x44 容量推导 Apple MT2 帧布局。没有伪造身份或构造未知的 Apple 帧。
 
-KDK 与本机系统 Extensions 下 52 个该事件类的 personality 中，32 个要求 Transport=FIFO，18 个指定 VendorID=1452，2 个指定 76。当前命中的 Mac SPI MT - TopCase - 641 要求 IOHIDInterface、VendorID 1452、ProductIDArray [641]、DeviceUsagePairs 1/2，未指定 Transport。TrackpadEmbedded、MTEventSource 为该项配置。模拟描述符包括厂商页 0xFF00、ID 0x44、1387 字节数据，原始 ID 4 不满足这一格式。未发现显式按 13/5 自动接管的原生 PTP personality。静态匹配不排除动态探测，也无法证明通用事件服务会提供完整手势。仍须验证原生事件接口或实现触点、时间戳、按键及 feature 适配。当前不伪造 Apple ID，不发送未经验证的 Apple 报告。
+本轮实现通用 IOHIDEventService Digitizer 集合路径。MtAdapter 使用 Q16.16 坐标，按 ID 跟踪 0–5 指，过滤无置信度的触点，保留独立机械按键。16 位扫描时间按半周期判序。单帧可同时发出 5 个新触点和 5 个释放。畸形包在电源层释放已派发触点，100 ms 静默也释放，避免断帧粘连。该超时为试验值，静止时若固件停报可能误抬起。双指平移和三至四指手势仅验证触点序列，未证实 macOS 会生成滚动或切换桌面。
 
-Info.plist 分两层限定 PCI 0x7e788086 和自有 FLMHLpss provider 上的 PNP0C50。两个 start 均返回 false，编译期拒绝开启 FLMH_INPUT_ALLOW_START。没有映射 BAR、发布子设备、注册 GPIO/定时器、电源回调或递交真实输入。寄存器回调只接仿真器，假设固件时钟已配置，LPSS 复位保留 DMA 位。事务使用有界等待和单个在途读请求，错误后重配控制器，不自动重放。未验证物理 SCL、卡线清除、真实 IRQ 与睡醒时序。
+GpioInt73 限定 pin 73 / IRQ 8，先检查所有权与锁，按 PADCFG_DW0 输入、反相电平和 IOxAPIC 路由模型配置。共享使能位读改写，状态只写本位清零。屏蔽后相隔 1 µs 两次采样有效电平，再交给串行工作循环。Community 偏移、组内位和实际电平回调须由所有者提供。ioreg 只证明 pin、IRQ 和 INTC1083，不能从 73 或 8 推导物理偏移。测试偏移与位号仅供仿真，未核准硬件映射或唤醒路由。
+
+TouchpadPower 睡眠时屏蔽 GPIO、释放事件、发送 SLEEP、关闭控制器。唤醒时重配 GPIO、重建 400 kHz 配置、ON、RESET，等待中断零长度确认后校验描述符并写两个 Feature。1 秒复位超时或总线错误进入 fault。需串行驱动 IRQ 和 timer。setPowerState 返回时唤醒可能仍在等待确认。
+
+FLMH_INPUT_ALLOW_START 默认 0。隔离的 1 构建编入会话绑定、IRQ、超时、PM 与事件调用，需由所有者保证 IOHIDEventService 和映射的生命周期。FLMHLpss::start 保持关闭，尚未接入真实 BAR、创建事件服务、注册中断、定时器及 IOPM，也未发布子设备。两个产物均不能用于部署。KDK 导出存在不保证可加载。
 
 ## 复验
 
-从仓库根目录运行。产物在忽略的 native-input/build 下。
+从仓库根目录运行。产物分别位于 native-input/build/start-0 和 start-1。
 
 ```sh
 native-input/scripts/verify_input.sh
-python3 -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
+python3 -B -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 ```
 
-SDK 缺少 IOHIDPrivateKeys.h，用空头补齐 include，不声明私有键。仅在继承声明处局部处理 SDK 的 DriverKit 弃用提示。其余使用 C++17、-Wall -Wextra -Werror。校验实际 MH_KEXT_BUNDLE 的未定义符号与四个 KDK 提供者的外部定义、纯虚引用、328 个虚表槽和匹配项。KDK 符号存在不保证可加载或受支持的 KPI。ASan/UBSan 测试覆盖两项深度 FIFO、重复起始、STOP、NACK、仲裁、超时、帧边界、0–5 指、三轮睡醒与分阶段故障注入。
+SDK 缺少 IOHIDPrivateKeys.h，用空头补齐 include。双模式均用 C++17、-Wall -Wextra -Werror。核对 MH_KEXT_BUNDLE、纯虚引用、KDK 导出和 328 个虚表槽。ASan/UBSan 主机测试覆盖 FIFO、帧边界、触点生命周期、集合分配失败、共享中断、100 次睡醒和 9 个传输故障位置。主机端用记录器代替内核事件对象。

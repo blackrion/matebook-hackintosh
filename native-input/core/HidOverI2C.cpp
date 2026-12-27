@@ -66,7 +66,7 @@ bool HidOverI2C::interrupt() {
 
 bool HidOverI2C::sleep() {
     const uint8_t cmd[]={5,0,1,8};
-    if (phase!=State::streaming) return false;
+    if (phase!=State::streaming && phase!=State::resetting) return false;
     if (bus.transfer(cmd,4,nullptr,0)!=Result::ok) return fail();
     report={};
     phase=State::asleep;

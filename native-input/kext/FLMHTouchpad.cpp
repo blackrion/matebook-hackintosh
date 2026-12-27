@@ -3,21 +3,62 @@
 #include <IOKit/hid/IOHIDDevice.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
-#include "../core/HidOverI2C.hpp"
+#include "../core/TouchpadPower.hpp"
+#include <mach/mach_time.h>
 
 #ifndef FLMH_INPUT_ALLOW_START
 #define FLMH_INPUT_ALLOW_START 0
 #endif
-static_assert(FLMH_INPUT_ALLOW_START==0, "Stage 4a is offline only");
+static_assert(FLMH_INPUT_ALLOW_START==0 || FLMH_INPUT_ALLOW_START==1);
+class IOHIDEventService;
+bool emitDigitizer(void *,const flmh::Collection &);
+
+struct InputSession {
+    flmh::GpioInt73 gpio;
+    flmh::LpssI2C bus;
+    flmh::HidOverI2C hid;
+    flmh::MtAdapter events;
+    flmh::TouchpadPower power;
+    InputSession(flmh::Community73 pin,flmh::Registers controller,IOHIDEventService *service)
+        : gpio(pin),bus(controller),hid(bus),events({service,emitDigitizer}),
+          power(gpio,hid,events) {}
+};
+
+// x86_64 25G342 absolute time ticks are nanoseconds.
+static uint64_t nowUs() { return mach_absolute_time()/1000; }
 
 class FLMHLpss : public IOService {
     OSDeclareDefaultStructors(FLMHLpss)
 public:
     bool start(IOService *) override { return false; }
-    // Future owner must validate TPDX before publishing the PNP0C50 name.
-    flmh::HidOverI2C *transport = nullptr;
+    // Requires a validated, exclusively owned mapping and an existing event service.
+    InputSession *session=nullptr;
+    bool bind(flmh::Community73,flmh::Registers,IOHIDEventService *);
+    void free() override {
+        if (session) session->power.setPowerState(false,nowUs());
+        delete session;
+        IOService::free();
+    }
+    bool irq(unsigned source);
+    bool timeout();
 };
 OSDefineMetaClassAndStructors(FLMHLpss, IOService)
+bool FLMHLpss::bind(flmh::Community73 pin,flmh::Registers controller,IOHIDEventService *service) {
+    if (!FLMH_INPUT_ALLOW_START || session || !service || !controller.read ||
+        !controller.write || !controller.waitMicrosecond) return false;
+    session=new InputSession(pin,controller,service);
+    if (!session) return false;
+    if (session->power.setPowerState(true,nowUs())) return true;
+    delete session;
+    session=nullptr;
+    return false;
+}
+bool FLMHLpss::irq(unsigned source) {
+    return session && session->power.interrupt(source,nowUs());
+}
+bool FLMHLpss::timeout() {
+    return session && session->power.timer(nowUs());
+}
 
 // The requested Tahoe kernel ABI marks the base deprecated in favor of DriverKit.
 #pragma clang diagnostic push
@@ -26,7 +67,18 @@ class FLMHTouchpad : public IOHIDDevice {
 #pragma clang diagnostic pop
     OSDeclareDefaultStructors(FLMHTouchpad)
 public:
-    bool start(IOService *) override { return false; }
+    bool start(IOService *provider) override {
+        auto *owner=OSDynamicCast(FLMHLpss,provider);
+        return FLMH_INPUT_ALLOW_START && owner && owner->session &&
+            owner->session->power.state()==flmh::TouchpadPower::State::streaming &&
+            IOHIDDevice::start(provider);
+    }
+    IOReturn setPowerState(unsigned long ordinal,IOService *) override {
+        auto *owner=OSDynamicCast(FLMHLpss,getProvider());
+        if (!FLMH_INPUT_ALLOW_START || !owner || !owner->session) return kIOReturnNotReady;
+        return owner->session->power.setPowerState(ordinal!=0,nowUs()) ?
+            IOPMAckImplied : kIOReturnIOError;
+    }
     OSString *newTransportString() const override { return OSString::withCString("I2C"); }
     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(10182,32); }
     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(480,32); }
@@ -34,8 +86,8 @@ public:
         if (!out) return kIOReturnBadArgument;
         *out=nullptr;
         auto *owner=OSDynamicCast(FLMHLpss,getProvider());
-        if (!owner || !owner->transport) return kIOReturnNotReady;
-        auto *data=owner->transport->descriptor();
+        if (!owner || !owner->session) return kIOReturnNotReady;
+        auto *data=owner->session->hid.descriptor();
         if (!data) return kIOReturnNotReady;
         *out=IOBufferMemoryDescriptor::withBytes(data,665,kIODirectionNone);
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;

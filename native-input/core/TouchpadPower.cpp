@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+#include "TouchpadPower.hpp"
+
+namespace flmh {
+bool TouchpadPower::fault() {
+    gpio.quiet();
+    hid.quiet();
+    mt.release();
+    phase=State::fault;
+    return false;
+}
+
+bool TouchpadPower::setPowerState(bool on,uint64_t nowUs) {
+    if (!on) {
+        if (phase==State::off) return true;
+        gpio.quiet();
+        bool released=mt.release();
+        bool slept=phase==State::fault || hid.sleep();
+        bool disabled=hid.quiet();
+        phase=released && slept && disabled ? State::off : State::fault;
+        return phase==State::off;
+    }
+    if (phase==State::streaming || phase==State::resetting) return true;
+    if (!mt.release() || !gpio.prepare()) {
+        phase=State::fault;
+        return false;
+    }
+    if (!hid.wake()) return fault();
+    phase=State::resetting;
+    resetStart=nowUs;
+    gpio.arm(); // keep any pending RESET completion
+    return true;
+}
+
+bool TouchpadPower::timer(uint64_t nowUs) {
+    if (phase==State::resetting && nowUs-resetStart>=1000000) {
+        hid.resetTimedOut();
+        return fault();
+    }
+    if (phase==State::streaming && !mt.expire(nowUs)) return fault();
+    return phase!=State::fault;
+}
+
+bool TouchpadPower::interrupt(unsigned irq,uint64_t nowUs) {
+    if (!timer(nowUs) || !gpio.claim(irq)) return false;
+    if (!hid.interrupt()) {
+        if (hid.state()==HidOverI2C::State::fault || !mt.release()) return fault();
+        gpio.arm();
+        return false;
+    }
+    if (phase==State::resetting) phase=State::streaming;
+    else if (!mt.update(hid.last(),nowUs)) return fault();
+    gpio.arm();
+    return true;
+}
+}

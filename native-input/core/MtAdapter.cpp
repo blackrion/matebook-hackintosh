@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT
+#include "MtAdapter.hpp"
+
+namespace flmh {
+static int fixed(unsigned value, unsigned maximum) {
+    return int((value*65536u+maximum/2)/maximum);
+}
+
+bool MtAdapter::send(const Gxtp7863Report &r) {
+    Collection frame{};
+    frame.scan=r.scan;
+    frame.button=r.click;
+    frame.changes=button!=r.click ? 0x80 : 0;
+    uint16_t next=0;
+    unsigned touches=0;
+    for (unsigned i=0; i<r.count; ++i) {
+        const auto &c=r.contacts[i];
+        if (!c.tip || !c.confident) continue;
+        next|=1u<<c.id;
+        auto &f=frame.children[frame.count++];
+        f={unsigned(c.id)+1,fixed(c.x,3684),fixed(c.y,2176),true,0};
+        const auto &old=previous[c.id];
+        if (!(active & (1u<<c.id))) f.changes=7;
+        else if (old.x!=f.x || old.y!=f.y) f.changes=4;
+        frame.changes|=f.changes;
+        frame.x+=f.x;
+        frame.y+=f.y;
+        ++touches;
+    }
+    if (touches) {
+        frame.touch=true;
+        frame.x/=int(touches);
+        frame.y/=int(touches);
+    }
+    for (unsigned id=0; id<16; ++id) {
+        if (!(active & ~next & (1u<<id))) continue;
+        auto &up=frame.children[frame.count++];
+        up=previous[id];
+        up.touch=false;
+        up.changes=3;
+        frame.changes|=3;
+    }
+    if ((frame.count || frame.changes || button) && !sink.emit(sink.context,frame))
+        return false; // keep last delivered state for a retry
+    for (unsigned i=0; i<touches; ++i)
+        previous[frame.children[i].index-1]=frame.children[i];
+    active=next;
+    button=r.click;
+    return true;
+}
+
+bool MtAdapter::release() {
+    Gxtp7863Report empty{};
+    empty.scan=lastScan;
+    return send(empty);
+}
+
+bool MtAdapter::expire(uint64_t nowUs) {
+    return (!active && !button) || nowUs-lastUs<100000 || release();
+}
+
+bool MtAdapter::update(const Gxtp7863Report &r, uint64_t nowUs) {
+    if (r.count>5) return false;
+    unsigned seen=0;
+    for (unsigned i=0; i<r.count; ++i) {
+        const auto &c=r.contacts[i];
+        if (c.id>15 || c.x>3684 || c.y>2176 || (seen & (1u<<c.id))) return false;
+        seen|=1u<<c.id;
+    }
+    if (!expire(nowUs)) return false;
+    if ((active || button) && uint16_t(r.scan-lastScan)>=0x8000) return false;
+    if (!send(r)) return false;
+    lastScan=r.scan;
+    lastUs=nowUs;
+    return true;
+}
+}

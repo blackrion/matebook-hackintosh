@@ -255,9 +255,12 @@ static void lifecycle() {
     }
 }
 
+#include "wave10.inc"
 int main() {
     controller();
     reports();
     lifecycle();
+    multitouch();
+    powerCycles();
     std::puts("PASS LPSS FIFO/recovery, GXTP7863 contacts/frames, HID reset/features/sleep/faults");
 }

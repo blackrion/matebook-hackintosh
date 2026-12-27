@@ -22,6 +22,7 @@ class LpssI2C {
 public:
     explicit LpssI2C(Registers regs) : io(regs) {}
     bool configure();
+    bool quiet() { ready=false; return enable(false); }
     Result transfer(const uint8_t *tx, size_t n, uint8_t *rx, size_t m);
 };
 }
