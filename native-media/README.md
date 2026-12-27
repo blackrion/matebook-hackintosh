@@ -1,3 +1,48 @@
+# Stage 2i · Media 13.00 AV1 AVP 与 VEBOX
+
+**25G342 本机实测通过 914 DWORD 离线对照、VT AV1 软件参考解码和 AVD 20 次 MI 回读。严格 dyld 审计仍失败。**
+复验沿用下方 Stage 2h 的三条命令。设置 `INTEL_MEDIA_SRC` 才会重编 Intel 对照程序，
+否则仅比对固定 SHA-256。未安装驱动、未写 USB，未验证硬件解码、色彩转换或系统自动发现。
+
+### 命令布局
+
+[intel_avp_vebox.cpp](vdbox/intel_avp_vebox.cpp) 直接编译 Intel media-driver 8d86c52 的
+[AVP](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_avp_hwcmd_xe_lpm_plus.h)、
+[VDENC](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_vdenc_hwcmd_xe_lpm_plus.h)、
+[VEBOX](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/mhw_vebox_hwcmd_xe_lpm_plus_next.h)
+及配套构造函数。该版本 VEBOX 文件名含 `_next`。本机 run.KL38cBxO 对照包含所有保留字。
+
+- [AVP](vdbox/av1_avp.c) 的 PIPE_MODE_SELECT、SURFACE_STATE、PIPE_BUF_ADDR_STATE、
+  IND_OBJ_BASE_ADDR_STATE、PIC_STATE、SEGMENT_STATE、TILE_CODING、BSD_OBJECT 和
+  VD_PIPELINE_FLUSH 分别为 7、5、212、9、76、4、7、3、2 DWORD。
+  NV12 和 P010 Tile4 各 325/325。输出、占位参考、码流和外部行缓存 MOCS 为 3、8、9、9。
+  P010 仅验证布局，复用 8 位样本的 BSD 区间。未分配真实 CDF、参考图或完整解码资源。
+- [VEBOX](vdbox/vebox.c) 每组 STATE 21、输入和输出 SURFACE_STATE 各 9、
+  TILING_CONVERT 5 DWORD。NV12、P010、BGRA8 同格式 Linear 与 Tile4 双向各 44/44，
+  共 264/264。格式转换和像素正确性仍需独立验证。
+- 私有 XE_REPLAY 离线上下文按 64×64 NV12 或 P010 构造 AVP 和 Linear 到 Tile4 的
+  VEBOX 片段，逐字读回。真机拒绝这两个私有变体。合成地址仅用于字段测试，禁止提交。
+
+### 参考像素与真机传输
+
+[35 字节样本](vdbox/av1_frame.h) 来自自制 64×64 纯红图，按本仓 MIT 授权。
+生成时用 Pillow 11.3.0 的 `Image.new("RGB", (64,64), "red")` 保存 AVIF，
+参数 `quality=100, subsampling="4:2:0"`，取 mdat 负载，含时间分隔、序列头和帧 OBU。
+构建及运行均不需要编码器。系统 VT 的 av01 会话请求关闭硬件加速，25G342 默认返回
+-12906。仅参考进程使用私有选项 `EnableAppleOnlySWAV1`，硬件属性查询返回 -12900。
+截断序列头返回 -12909，同会话有效帧输出 420v，Y=82、Cb=91、Cr=240，
+分别通过 4096、1024、1024 个样本。未验证 10 位 VT AV1。
+
+- avd.BxBzSL2D 在同一宿主进程连续创建并销毁 10 轮实例，按轮交替 NV12 和 P010。
+  每轮 VCS0 后接 VECS0，仅执行 MI_STORE_DATA_IMM、MI_FLUSH_DW 和 user_fence。
+  各引擎各格式 5 次，逐字节核对 8192 或 12288 字节，共 204800 字节。
+  队列或 VM 销毁失败会使事件失败。离线 ASan/UBSan 通过，离线和真机进程 leaks 均为 0。
+  dispatch_faults=0x22、missed_irq=0、hang=1/2、stall=0/2 均无增量。
+- review.zAhhCsEd 临时 USB 预检通过，签名、导出、依赖、离线回放和校验和均已复核。
+- build_stage2_media.sh 独立另跑两次 MI。仓库测试 7/7，直接依赖和导入通过。
+  严格 dyld 检查返回 2，IOKit 空对照与宿主的 16 个匹配映像逐行相同，additional.hits 为空。
+  保留原门禁，不能宣称进程零加载 Metal 或 GPUCompiler 相关系统映像。
+
 # Stage 2h · Media 13.00 HEVC 与 P010
 
 **离线命令布局、VT Main 参考解码、AVD 双引擎 MI 回读和临时打包通过。严格 dyld 审计仍失败。**

@@ -159,7 +159,7 @@ unsigned xe_poll(xe_job *j, bool wait) {
     return 1;
 }
 
-void xe_finish(xe_job *j) {
+bool xe_finish(xe_job *j) {
     if (j->submitted && !j->device->failed) xe_poll(j, true);
     io_connect_t client = j->device->client;
     struct drm_xe_exec_queue_destroy dq = {.exec_queue_id = j->queue};
@@ -173,5 +173,7 @@ void xe_finish(xe_job *j) {
         j->device->client = IO_OBJECT_NULL;
     }
     free(j->page);
+    bool ok = !j->device->failed;
     free(j);
+    return ok;
 }

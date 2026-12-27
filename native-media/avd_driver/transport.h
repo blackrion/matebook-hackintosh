@@ -9,4 +9,4 @@ xe_device *xe_open(void);
 void xe_close(xe_device *);
 xe_job *xe_submit(xe_device *, unsigned index, IOSurfaceRef);
 unsigned xe_poll(xe_job *, bool wait);
-void xe_finish(xe_job *);
+bool xe_finish(xe_job *);

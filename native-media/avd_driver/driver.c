@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "transport.h"
+#include "../vdbox/av1_avp.h"
+#include "../vdbox/vebox.h"
 #include "../vdbox/hevc_hcp.h"
 #include "../vdbox/xe_lpm.h"
 #include <stdlib.h>
@@ -19,7 +21,8 @@ struct context {
     const methods *ops;
     driver *owner;
     avd_context_prefix desc;
-    uint32_t offline[MFX_LONG_WORDS];
+    uint32_t offline[MFX_SHORT_WORDS];
+    _Static_assert(MFX_SHORT_WORDS >= AVP_WORDS && MFX_SHORT_WORDS >= VEBOX_WORDS, "offline storage");
     size_t words;
     uint32_t value;
 };
@@ -139,6 +142,12 @@ static int release_texture(void *handle, uint32_t type) {
 
 static int init(context *c, const avd_context_prefix *p) {
     if (!p || !p->width || !p->height || p->width > 7680 || p->height > 4320) return 5;
+    // Private layout probes. Never advertise these as observed Apple routes.
+    if (p->kind == 1 && (p->variant == XE_AV1_LAYOUT || p->variant == XE_VEBOX_LAYOUT)) {
+        if (c->owner->device || p->width != 64 || p->height != 64) return 4;
+        c->desc = *p;
+        return 0;
+    }
     for (unsigned i = 0; i < supported.count; i++) {
         if (p->kind && p->kind == supported.routes[i].kind && p->variant == supported.routes[i].variant) {
             c->desc = *p;
@@ -160,7 +169,11 @@ static int execute(context *c, const avd_command *cmd, void **out) {
     } else if (c->desc.kind == 1) {
         // Synthetic CPU-only fragments. Never exposed to the live transport.
         const unsigned depth = IOSurfaceGetPixelFormat(t->surface) == XE_P010 ? 10 : 8;
-        c->words = c->desc.variant == 0x200 ?
+        if (c->desc.variant == XE_AV1_LAYOUT)
+            c->words = av1_avp(c->offline, MFX_SHORT_WORDS, 1ull << 32, depth);
+        else if (c->desc.variant == XE_VEBOX_LAYOUT)
+            c->words = vebox(c->offline, MFX_SHORT_WORDS, 1ull << 32, depth == 10 ? VE_P010 : VE_NV12, false);
+        else c->words = c->desc.variant == 0x200 ?
             mfx_picture(c->offline, MFX_LONG_WORDS, 1, 0) :
             hevc_hcp(c->offline, MFX_LONG_WORDS, (hcp_picture){
                 1ull << 32, depth, depth == 10 ? MAIN10_BYTES : MAIN_BYTES});
@@ -253,7 +266,9 @@ static int schedule(void *handle, avd_pointer_list *l, avd_pointer_list *out) {
             unsigned k = 1;
             while (k <= 27 && d->textures[k] != t->surface) k++;
             if (k > 27) return 5;
-            if (IOSurfaceGetPixelFormat(t->surface) == XE_P010 &&
+            if (c->desc.variant == XE_AV1_LAYOUT || c->desc.variant == XE_VEBOX_LAYOUT) {
+                if (t->engine != (c->desc.variant == XE_AV1_LAYOUT ? XE_MFX : XE_VEBOX)) return 5;
+            } else if (IOSurfaceGetPixelFormat(t->surface) == XE_P010 &&
                 (c->desc.kind != 1 || c->desc.variant != 0x800)) return 5;
             if (!d->device && c->desc.kind == 1) {
                 unsigned side = c->desc.variant == 0x200 ? 16 : 64;
@@ -286,7 +301,7 @@ static int query(void *handle, avd_status_list *l) {
         if (e->status == 2) {
             e->status = e->job ? xe_poll(e->job, s->wait != 0) : (s->wait ? 1 : 2);
             if (e->status != 2) {
-                if (e->job) xe_finish(e->job);
+                if (e->job && !xe_finish(e->job)) e->status = 3;
                 e->job = NULL;
                 CFRelease(e->surface);
                 e->surface = NULL;

@@ -9,7 +9,7 @@ out=$(mktemp -d "$root/avd.XXXXXXXX")
 echo "Evidence $out"
 ./hacktion counters | tee "$out/before"
 src=native-media/avd_driver
-pack=(native-media/vdbox/{hevc_hcp,xe_lpm}.c)
+pack=(native-media/vdbox/{hevc_hcp,xe_lpm,av1_avp,vebox}.c)
 cc=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
     -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi
     -framework CoreFoundation -framework IOSurface -framework IOKit)
@@ -53,7 +53,7 @@ grep '0 leaks for 0 total leaked bytes' "$out/leaks"
 if [[ ${1:-} == --offline ]]; then exit 0; fi
 ./hacktion counters > "$out/pre-live"
 status=0
-"$dir/host" "$bin" --live | tee "$out/live" || status=$?
+leaks --atExit -- "$dir/host" "$bin" --live | tee "$out/live" || status=$?
 ./hacktion counters | tee "$out/after"
 python3 - "$out" <<'PY'
 import re, sys
@@ -66,4 +66,8 @@ for name in ('dispatch_faults', 'missed_irq', 'hang', 'stall'):
         sys.exit(f'{name} changed {values}')
     print(name, *values, 'delta=0')
 PY
+grep -q "0 leaks for 0 total leaked bytes" "$out/live"
+test "$(grep -c "GT1 VCS0 Schedule" "$out/live")" = 10
+test "$(grep -c "GT1 VECS0 Schedule" "$out/live")" = 10
+grep -Fx "live round 10/10 released" "$out/live"
 exit "$status"

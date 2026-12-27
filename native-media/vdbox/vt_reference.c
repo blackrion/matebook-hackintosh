@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Fixed Annex B fixtures only. Request software decoding for both codecs.
+#include "av1_frame.h"
 #include <VideoToolbox/VideoToolbox.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +8,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "Failed: %s\n", #x); exit(1); } } while (0)
 #define VT_OK(x) do { OSStatus err = (x); if (err) { fprintf(stderr, "%s: %d\n", #x, (int)err); exit(1); } } while (0)
 
-static unsigned width = 16;
+static unsigned width = 16, luma = 81, cb_value = 90;
 
 static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flags,
                    CVImageBufferRef image, CMTime pts, CMTime duration) {
@@ -29,7 +29,7 @@ static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flag
               CVPixelBufferGetHeightOfPlane(image, p) == n);
         for (size_t y = 0; y < n; y++)
             for (size_t x = 0; x < width; x++)
-                if (base[y*stride+x] != (p ? (x & 1 ? 240 : 90) : 81)) {
+                if (base[y*stride+x] != (p ? (x & 1 ? 240 : cb_value) : luma)) {
                     fprintf(stderr, "plane %zu (%zu,%zu) got %u\n", p, x, y, base[y*stride+x]);
                     exit(1);
                 }
@@ -39,13 +39,31 @@ static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flag
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 1 || (argc == 2 && !strcmp(argv[1], "hevc")));
+    bool av1 = argc == 2 && !strcmp(argv[1], "av1");
+    CHECK(av1 || argc == 1 || (argc == 2 && !strcmp(argv[1], "hevc")));
     uint8_t bytes[6232];
-    size_t n = fread(bytes, 1, sizeof bytes, stdin);
-    CHECK(feof(stdin) && !ferror(stdin));
+    size_t n = av1 ? sizeof av1_obu : fread(bytes, 1, sizeof bytes, stdin);
+    if (av1) memcpy(bytes, av1_obu, n);
+    else CHECK(feof(stdin) && !ferror(stdin));
     CMVideoFormatDescriptionRef fmt;
     size_t offset;
-    if (argc == 2) {
+    if (av1) {
+        width = 64;
+        offset = 0;
+        luma = 82;
+        cb_value = 91;
+        const uint8_t config[] = {0x81, 0, 0x0c, 0};
+        CFDataRef data = CFDataCreate(NULL, config, sizeof config);
+        const void *key = CFSTR("av1C"), *value = data;
+        CFDictionaryRef atoms = CFDictionaryCreate(NULL, &key, &value, 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        key = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms;
+        value = atoms;
+        CFDictionaryRef ext = CFDictionaryCreate(NULL, &key, &value, 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        VT_OK(CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_AV1, 64, 64, ext, &fmt));
+        CFRelease(ext); CFRelease(atoms); CFRelease(data);
+    } else if (argc == 2) {
         width = 64;
         CHECK(n == 6231);
         const uint8_t *sets[] = {bytes+4, bytes+31, bytes+63};
@@ -64,10 +82,10 @@ int main(int argc, char **argv) {
         offset = 21;
         VT_OK(CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &fmt));
     }
-    uint8_t *sample = bytes + offset - 4;
-    size_t length = n - offset + 4;
+    uint8_t *sample = av1 ? bytes : bytes + offset - 4;
+    size_t length = av1 ? n : n - offset + 4;
     uint32_t be = CFSwapInt32HostToBig((uint32_t)(length - 4));
-    memcpy(sample, &be, 4);
+    if (!av1) memcpy(sample, &be, 4);
     CMBlockBufferRef block;
     VT_OK(CMBlockBufferCreateWithMemoryBlock(NULL, sample, length, kCFAllocatorNull,
           NULL, 0, length, 0, &block));
@@ -75,12 +93,17 @@ int main(int argc, char **argv) {
     VT_OK(CMSampleBufferCreateReady(NULL, block, fmt, 1, 0, NULL, 1, (size_t[]){length}, &sb));
     const void *key = kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder;
     const void *value = kCFBooleanFalse;
-    CFDictionaryRef spec = CFDictionaryCreate(NULL, &key, &value, 1, NULL, NULL);
+    // 25G342 private software decoder opt-in. Reference process only.
+    const void *keys[] = {key, CFSTR("EnableAppleOnlySWAV1")};
+    const void *values[] = {value, kCFBooleanTrue};
+    CFDictionaryRef spec = CFDictionaryCreate(NULL, keys, values, av1 ? 2 : 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     int32_t format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &format);
     key = kCVPixelBufferPixelFormatTypeKey;
     value = number;
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, &key, &value, 1, NULL, NULL);
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, &key, &value, 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     unsigned count = 0;
     VTDecompressionOutputCallbackRecord cb = {output, &count};
     VTDecompressionSessionRef session;
@@ -94,6 +117,7 @@ int main(int argc, char **argv) {
         // A truncated access unit with a length exceeding the whole sample.
         // Use a separate block so the valid sample remains immutable.
         uint8_t bad[] = {0, 0, 24, 13, 38, 1};
+        if (av1) memcpy(bad, av1_obu, sizeof bad);
         CMBlockBufferRef truncated;
         CMSampleBufferRef damaged;
         VT_OK(CMBlockBufferCreateWithMemoryBlock(NULL, bad, sizeof bad, kCFAllocatorNull,
@@ -105,7 +129,7 @@ int main(int argc, char **argv) {
         VT_OK(VTDecompressionSessionWaitForAsynchronousFrames(session));
         if (!rc) rc = error;
         CHECK(rc == kVTVideoDecoderBadDataErr && !count);
-        printf("VT HEVC truncated sample rejected %d\n", (int)rc);
+        printf("VT %s truncated sample rejected %d\n", av1 ? "AV1" : "HEVC", (int)rc);
         CFRelease(damaged);
         CFRelease(truncated);
     }
@@ -114,7 +138,8 @@ int main(int argc, char **argv) {
     VT_OK(VTDecompressionSessionWaitForAsynchronousFrames(session));
     VTDecompressionSessionInvalidate(session);
     CHECK(count == 1);
-    if (width == 64) puts("VT HEVC Main 64x64 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
+    if (av1) puts("VT AV1 Main 64x64 420v Y=82 Cb=91 Cr=240 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
+    else if (width == 64) puts("VT HEVC Main 64x64 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
     else puts("VT reference 411B -> 420v 16x16 Y 256/256 Cb 64/64 Cr 64/64 PASS");
     if (hw) CFRelease(hw);
     CFRelease(session); CFRelease(attrs); CFRelease(number);

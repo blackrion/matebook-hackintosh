@@ -7,6 +7,8 @@
 #include <stdbool.h>
 
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "%d: %s failed\n", __LINE__, #c); exit(1); } } while (0)
+#include "../vdbox/av1_avp.h"
+#include "../vdbox/vebox.h"
 #include "../vdbox/hevc_hcp.h"
 #include "../vdbox/xe_lpm.h"
 #include <CoreVideo/CVPixelBuffer.h>
@@ -16,10 +18,13 @@ _Static_assert(XE_P010 == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, "x42
 static int32_t (*create)(avd_table **, const avd_input *, avd_info *);
 static int32_t (*destroy)(avd_table *);
 
-static void check_batch(avd_table *a, void *d, void *ctx, bool hevc, bool ten) {
-    uint32_t words[MFX_LONG_WORDS];
+static void check_batch(avd_table *a, void *d, void *ctx, unsigned k, bool ten) {
+    uint32_t words[MFX_SHORT_WORDS];
     REQUIRE(!mfx_picture(words, MFX_LONG_WORDS-1, 1, 0));
-    size_t n = hevc ? hevc_hcp(words, MFX_LONG_WORDS, (hcp_picture){
+    size_t n;
+    if (k == 4) n = av1_avp(words, MFX_SHORT_WORDS, 1ull << 32, ten ? 10 : 8);
+    else if (k == 5) n = vebox(words, MFX_SHORT_WORDS, 1ull << 32, ten ? VE_P010 : VE_NV12, false);
+    else n = k == 3 ? hevc_hcp(words, MFX_LONG_WORDS, (hcp_picture){
         1ull << 32, ten ? 10u : 8u, ten ? MAIN10_BYTES : MAIN_BYTES}) :
         mfx_picture(words, MFX_LONG_WORDS, 1, 0);
     xe_param p = {.context=ctx, .key=XE_WORD_COUNT};
@@ -32,7 +37,9 @@ static void check_batch(avd_table *a, void *d, void *ctx, bool hevc, bool ten) {
     p.key++;
     REQUIRE(get(d, &p) == 5);
     printf("offline AVD %s %zu/%zu DWORD PASS\n",
-           hevc ? (ten ? "Main10" : "Main") : "AVC", n, n);
+           k == 4 ? (ten ? "AVP P010" : "AVP NV12") :
+           k == 5 ? (ten ? "VEBOX P010" : "VEBOX NV12") :
+           k == 3 ? (ten ? "Main10" : "Main") : "AVC", n, n);
 }
 
 static void exercise(bool live, bool early, bool ten) {
@@ -56,17 +63,18 @@ static void exercise(bool live, bool early, bool ten) {
     REQUIRE(a->create_driver(&d, &args) == 5 && !d);
     args.selector = 0;
     REQUIRE(!a->create_driver(&d, &args) && d);
-    avd_context_prefix desc[4] = {
+    avd_context_prefix desc[6] = {
         {.kind=1, .variant=512}, {.kind=32, .variant=64},
-        {.kind=32, .variant=128}, {.kind=1, .variant=2048}
+        {.kind=32, .variant=128}, {.kind=1, .variant=2048},
+        {.kind=1, .variant=XE_AV1_LAYOUT}, {.kind=1, .variant=XE_VEBOX_LAYOUT}
     };
-    void *ptrs[4], *ctx[4] = {0};
-    for (unsigned i = 0; i < 4; i++) {
+    void *ptrs[6], *ctx[6] = {0};
+    for (unsigned i = 0; i < 6; i++) {
         ptrs[i] = &desc[i];
         desc[i].width = desc[i].height = 64;
     }
     if (!live) desc[0].width = desc[0].height = 16;
-    avd_pointer_list descriptors = {.count=4, .items=ptrs};
+    avd_pointer_list descriptors = {.count=6, .items=ptrs};
     xe_init init = {&descriptors, ctx};
     desc[2].width = 7681;
     REQUIRE(a->create_contexts(d, &init) == 5 && !ctx[0]);
@@ -80,8 +88,12 @@ static void exercise(bool live, bool early, bool ten) {
     desc[2].kind++;
     REQUIRE(a->create_contexts(d, &init) == 4);
     desc[2].kind--;
+    if (live) {
+        REQUIRE(a->create_contexts(d, &init) == 4 && !ctx[0]);
+        descriptors.count = 4;
+    }
     REQUIRE(!a->create_contexts(d, &init));
-    for (unsigned i = 0; i < 4; i++) REQUIRE(ctx[i]);
+    for (unsigned i = 0; i < descriptors.count; i++) REQUIRE(ctx[i]);
     xe_param p = {.key=1, .value=9};
     REQUIRE(!((xe_parameter)a->set_driver)(d, &p));
     p.context = ctx[0];
@@ -149,12 +161,19 @@ static void exercise(bool live, bool early, bool ten) {
     REQUIRE(a->query_status(d, &list) == 5 && entries[0].status == 3);
     uint8_t *base = IOSurfaceGetBaseAddress(s);
     if (ten) REQUIRE(a->schedule(d, &commands, &outputs) == 5 && !token);
-    for (unsigned i = 0; i < (live ? 2u : ten ? 1u : 4u); i++) {
-        unsigned k = ten || (live && i) ? 3 : i;
+    for (unsigned i = 0; i < (live ? 2u : ten ? 3u : 6u); i++) {
+        unsigned k = live ? (ten || i ? 3 : 0) : (ten ? 3+i : i);
         cmd.context = ctx[k];
         cmd.kind = desc[k].kind;
         cmd.variant = desc[k].variant;
-        transfer.engine = i == 1 ? XE_VEBOX : i == 2 ? XE_RENDER : XE_MFX;
+        transfer.engine = live ? (i ? XE_VEBOX : XE_MFX) :
+            (k == 1 || k == 5 ? XE_VEBOX : k == 2 ? XE_RENDER : XE_MFX);
+        if (!live && k >= 4) {
+            uint32_t engine = transfer.engine;
+            transfer.engine = XE_RENDER;
+            REQUIRE(a->schedule(d, &commands, &outputs) == 5);
+            transfer.engine = engine;
+        }
         avd_command tail = cmd;
         cmd.next = live ? NULL : &tail;
         REQUIRE(!IOSurfaceLock(s, 0, NULL));
@@ -171,7 +190,7 @@ static void exercise(bool live, bool early, bool ten) {
         REQUIRE(!a->query_status(d, &list) && entries[0].status == 1 && entries[1].status == 1);
         entries[1] = entries[0];
         if (!live) {
-            if (cmd.kind == 1) check_batch(a, d, ctx[k], k == 3, ten);
+            if (cmd.kind == 1) check_batch(a, d, ctx[k], k, ten);
             continue;
         }
         uint8_t expected[XE_P010_BYTES];
@@ -194,7 +213,7 @@ static void exercise(bool live, bool early, bool ten) {
         REQUIRE(!a->create_driver(&other, &args) && other && other != d);
         REQUIRE(a->schedule(other, &commands, &outputs) == 4);
     } else {
-        avd_pointer_list contexts = {.count=4, .items=ctx};
+        avd_pointer_list contexts = {.count=descriptors.count, .items=ctx};
         REQUIRE(!((xe_list_op)a->delete_contexts)(d, &contexts));
         REQUIRE(a->schedule(d, &commands, &outputs) == 4);
         REQUIRE(!((xe_release)a->release_resources)(d, 14));
@@ -220,8 +239,10 @@ int main(int argc, char **argv) {
     destroy = dlsym(h, "AVD_DestroyAVDAccelerator");
     REQUIRE(create && destroy);
     if (argc == 3) {
-        exercise(true, false, false);
-        exercise(true, false, true);
+        for (unsigned round = 0; round < 10; round++) {
+            exercise(true, false, round % 2);
+            printf("live round %u/10 released\n", round+1);
+        }
     }
     else {
         exercise(false, false, false);
