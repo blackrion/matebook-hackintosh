@@ -86,7 +86,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled) 
     EMIT(PIPELINE_SELECT, .PipelineSelection = _3D, .MaskBits = 3);
     EMIT(STATE_BASE_ADDRESS,
          .GeneralStateBaseAddressModifyEnable = true, .GeneralStateMOCS = mocs,
-         .StatelessDataPortAccessMOCS = 10, .L1CacheControl = L1CC_UC,
+         .StatelessDataPortAccessMOCS = 10, .L1CacheControl = L1CC_WB,
          .SurfaceStateBaseAddressModifyEnable = true, .SurfaceStateMOCS = mocs,
          .SurfaceStateBaseAddress = BASE + STATE,
          .DynamicStateBaseAddressModifyEnable = true, .DynamicStateMOCS = mocs,

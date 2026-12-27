@@ -153,6 +153,7 @@ static nir_shader *build_nir_from_air(const nm_air_module_t *mod,
             break;
         }
         case NM_OP_GEP: {
+            if (in->count != 1) { ok = false; break; }
             nir_def *base = (in->op0 < mod->value_count) ? val_map[in->op0] : NULL;
             nir_def *idx  = (in->op1 < mod->value_count) ? val_map[in->op1] : NULL;
             if (!base || !idx) { ok = false; break; }

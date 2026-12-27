@@ -92,10 +92,10 @@ Stage 1.2a 样例仅覆盖可信直线程序、单采样、单个 RT 和 positio
 
 ### 回读与精度
 
-- 源为 128×128 RGBA8 非对称棋盘和双轴梯度。覆盖像素 (x,y) 对应源坐标 (x−64,159−y)。tint 将绿色减半，源 alpha 为 85/255。CPU 以整数计算每通道 `round((c × max + 510 × d) / 765)`，其中 c 是染色后的 8 位值，d 是背景原始通道值，max 取 255、1023 或 3。逐点比较全部 32 位，包括 alpha 和未覆盖区域。
+- 源为 128×128 RGBA8 非对称棋盘和双轴梯度。覆盖像素 (x,y) 对应源坐标 (x−64,159−y)。tint 将绿色减半，源 alpha 为 85/255。Stage 1.2d 恢复连续红色梯度，并按下文实测的先量化后混合公式逐通道比较，包含 alpha 和未覆盖区域。
 - 线性 BGRA8 的背景为 0xff1854ba。IOSurface 的页通过 MAP_USERPTR 绑定到目标 GPU 地址，GEM BO 在该地址之前结束。等待 user fence 与 PostSync 后直接锁定并读取同一 IOSurface，无 GPU 到 CPU 的中间表面复制。
 - RGB10A2 的背景为 (96,333,729,3)。Tile4 UMA BO 的目标地址按 ISL 要求对齐到 1 MiB。每个 128 字节宽、32 行高的 tile 按 2×4 个 512 字节块排列。每块含 4×2 条缓存线，每条存放 4×4 个像素。[CPU 校验](xe_submit/render_tri_live.c)独立计算地址，R/G/B/A 分别从位 0、10、20、30 开始。
-- 初版连续红色梯度 `3 × (u mod 85)` 在 u=43 的 42 个点读到 236，理想值约 236.506，按公式应为 237。尚未定位硬件内部精度差异。验收图案把两轴低 5 位编码在红绿通道，高位编码在蓝色棋盘中，使理想值远离半整数。比较仍为零容差。结果仅覆盖该图案，不能推断所有临界值均与无限精度公式一致。
+- 初版连续梯度在 u=43 有 42 个点读到 236。Stage 1.2d 用独立不透明探针定位到混合前的源量化，已恢复该边界测试。
 
 ### 2026-12-27 本机结果
 
@@ -110,3 +110,62 @@ dyld zero_vulkan=1 zero_libLLVM=1 zero_nvmtl=1 zero_spirv=1
 两次绘制均收到 user fence 0x55aa0002 和 PostSync 0xc0ffee123456789a。脚本前后 dispatch_faults=0x0、missed_irq=0、stall:0/7、hang:0/4、fallback=21，uf 从 20 增至 22。otool -L 仅列出 libc++、libz、IOKit、IOSurface、CoreFoundation 和 libSystem，nm 与进程内映像检查通过。Stage 1.1 和 1.2a 真机回归分别精确匹配 4096/4096、65536/65536。
 
 本轮仅验证独立进程的离屏合成原语。未验证跨进程 IOSurface 同步、Tile4 IOSurface、OLED 扫描输出、系统 Metal 插件、SkyLight 或 QuartzCore 模块运行及白果对照。
+
+## Stage 1.2d SkyLight 入口编译与双层合成
+
+2026-12-27，25G342 本机。**离线编译和真机像素比较通过，整轮零故障门禁未通过**。调试中发生过一次 RCS0 队列重置，详情见下方。第一条命令只做离线验证，第二条还会提交 GPU。
+
+```sh
+./native-metal/scripts/build_stage1_skylight.sh --offline
+./native-metal/scripts/build_stage1_skylight.sh
+```
+
+脚本从系统 SkyLight.framework/Resources 只读打开 SkyLightShaders.air64.metallib。[批量工具](tests/test_skylight_corpus.c)遍历函数表，逐项核对名称与阶段。产物位于 `/tmp/native-metal-proto/skylight/`。其中 `corpus.log` 列出各入口的 AIR、NIR、ISA 字节数和首个失败位置。独立 Mesa f01e9b0 采用 debugoptimized，测试拒绝 NDEBUG，以实际执行 nir_validate_shader。编译器按阶段调用 brw_compile，设备为 7D55。两份测试程序都检查 otool、nm 和 dyld 映像，未发现 Vulkan、ANV、SPIR-V、LLVM 编译器或 NVMTLDriver。xcrun metal 仅生成自有测试素材。
+
+| 入口 | AIR 解码 | NIR 校验 | Xe-LPG ISA |
+|---|---:|---:|---:|
+| VS | 7/7 | 7/7 | 7/7 |
+| FS | 24/24 | 17/24 | 17/24 |
+| 总计 | 31/31 | 24/31 | 24/31 |
+
+七项均停在直接 CALL。下表使用从零开始的指令序号，完整修饰名见日志。
+
+| 片元入口 | 序号 | 首个未展开的函数 |
+|---|---:|---|
+| ShadowHorizontalBlurFragment | 10 | apply_gaussian_blur_horizontal_radius_12 |
+| ShadowVerticalBlurFragment | 20 | apply_gaussian_blur_vertical_radius_12 |
+| ShadowVerticalBlurRGBAFragment | 16 | apply_gaussian_blur_vertical_radius_12 |
+| UberCompositeFragment | 12 | tap_rotbox |
+| BlurComposite | 6 | tap_rotbox |
+| UberResampleLanczosFragmentBGRA | 2 | ScaledSample |
+| UberResampleLanczosFragmentYCbCr | 2 | ScaledSample |
+
+这里统计单个入口的离线代码生成。按 AIR 元数据选择入口，跳过初始化器和其他函数体。未实现多函数内联、循环回边或 WindowServer 管线链接。独立 FS 按输入顺序构建 VUE，内联 sampler 分配独立槽位，描述符由宿主提供。原型按 4 KiB 分槽绑定只读 A64 地址。涉及内部 i8 全局量的入口假定宿主在第 31 槽按全局 SSA 编号提供初始化后的值，未执行系统库的初始化器。不能据此推断实际 SkyLight 渲染正确。另用 [air_math.metal](tests/air_math.metal) 验证 device 矩阵、fma、half 往返、fabs 和 clamp，生成 1568 字节 FS。
+
+### 双层 RCS0 实测
+
+[compositor.metal](tests/compositor.metal) 由 xcrun metal 和 metallib 构建。VS 从 constant buffer(0) 读取缩放、平移和 tint/alpha，FS 读取 buffer(1) 的矩形边界。测试要求 AIR 实际出现 GEP、LOAD、CMP2、SELECT、BR、PHI。前向分支按边谓词合并，BRW 可将其优化为选择指令。裁剪外返回透明黑，硬件按源 alpha 和 1−源 alpha 混合。
+
+[合成器](xe_submit/compositor_live.c)在同一 VM、RCS0 队列和目标上提交两次三角形，前一次 user fence 和 PostSync 完成后更新固定地址参数及第二张纹理。CPU 在两层之间等待，尚未实现全 GPU 同步。目标通过 MAP_USERPTR 直接绑定 256×256 IOSurface，Tile4 使用不声明线性格式的原始存储，CPU 按 Tile4 地址回读，未验证其他进程对该布局的识别或显示直翻。
+
+| 目标 | 逐像素完全匹配 | 背景 | 仅底层 | 仅上层 | 两层重叠 |
+|---|---:|---:|---:|---:|---:|
+| BGRA8 linear | 65536/65536 | 61152 | 1164 | 920 | 2300 |
+| RGB10A2 Tile4 | 65536/65536 | 61152 | 1164 | 920 | 2300 |
+
+### 1 LSB 边界
+
+独立单层探针对每种目标覆盖 256 个源通道值 × 3 档 alpha，均为 768/768 组合、65536/65536 像素。先用全不透明样本测出量化阈值，再用 1/3、2/3 验证混合。设 c 为 RGBA8 最近邻采样后以 8 位表示的整数颜色，d 为目标原始通道值，k 为 1、2 或 3，方括号表示条件成立时取 1。
+
+```text
+Q10(c) = 4c + [c ≥ 43] + [c ≥ 130] + [c ≥ 214]
+out10 = floor((k × Q10(c) + (3−k) × d + 1) / 3)
+```
+
+c=129、d=96 时，k=3、2、1 实测分别为 517、377、236。全不透明时已读到 517，因此用无限精度直接混合再一次舍入得到的 237 不适用。公式仅描述该设备、格式、采样方式和测试域，无法确定内部定点位宽。恢复 1.2c 的 3 × (u mod 85) 梯度后两目标均零误差。
+
+### 故障与签收边界
+
+开发中一次六顶点动态索引实验写入 PostSync，但 user fence 返回 EIO。驱动记有一次队列重置、一次 CAT 错误，dispatch_faults 从 0x0 变为 0x2，tlb/bind/irqw 从 1/2/1 自动回退至 0/0/0。具体触发原因未确认。提交版本使用两次固定地址绘制。没有清除标志、修改系统策略或重启。
+
+最终按 skylight、compute、render、textured 顺序回归。10 次新提交全部完成，user fence 成功数 47→57，队列重置保持 1，CAT 错误保持 1，missed_irq=0，fallback=21，stall=0/7，hang=0/4，dispatch_faults=0x2→0x2。向量 4096/4096、三角形和两种纹理目标各 65536/65536，Python 引用与资产检查 7/7。四个真机脚本均因原有非零故障门禁退出 1。仍需在机主手动重启后的正常调度状态下重验，当前结果仅覆盖回退状态。

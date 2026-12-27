@@ -192,12 +192,10 @@ typedef struct {
 
     // Current constants type
     uint32_t const_cur_type;
-    // Module-level function counter & first function body decoded
-    uint32_t module_val_count;
+    // Body order excludes declarations. Initializers may precede the entry.
+    unsigned bodies[256], body_count, next_body;
     bool decoded_kernel_body;
-    uint32_t sample_fn, sample_offset;
-    bool has_sample, sample_verified;
-    const char *want_entry;
+
     char *err;
     size_t err_cap;
 } decoder_t;
@@ -339,6 +337,12 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
         t.elem_type = (nops >= 1) ? (uint32_t)ops[0] : 0;
         t.addr_space = (nops >= 2) ? (uint32_t)ops[1] : 0;
         return push_type(d, &t);
+    case 11: // ARRAY
+        if (nops != 2) return false;
+        t.kind = NM_TY_ARRAY;
+        t.bits = ops[0];
+        t.elem_type = ops[1];
+        return push_type(d, &t);
     case 12: // VECTOR (n, elem_ty)
         t.kind = NM_TY_VECTOR;
         t.bits = (nops >= 1) ? (uint32_t)ops[0] : 1;
@@ -347,6 +351,7 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
     case 18: case 20:
         if (!nops) return false;
         t.kind = NM_TY_STRUCT;
+        t.bits = ops[0]; // packed
         t.param_start = d->mod->func_param_count;
         t.param_count = nops - 1;
         for (unsigned i = 1; i < nops; i++)
@@ -361,7 +366,7 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
             if (!push_func_param(d, (uint32_t)ops[i])) return false;
         }
         return push_type(d, &t);
-    case 4: case 5: case 6: case 9: case 11: case 13: case 14: case 15:
+    case 4: case 5: case 6: case 9: case 13: case 14: case 15:
     case 16: case 19: case 22: case 23: case 24: case 25:
         // Other LLVM types that consume a TypeID slot (DOUBLE, LABEL, OPAQUE, ARRAY, STRUCT, METADATA, ...)
         return push_type(d, &t);
@@ -467,8 +472,53 @@ static bool handle_metadata_record(decoder_t *d, uint32_t code, const uint64_t *
 static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *ops, uint32_t nops) {
     uint32_t cur = d->mod->value_count;
     if (code == 1) {
-        // Stage 1.1 supports a single straight-line basic block.
-        return nops == 1 && ops[0] == 1;
+        return nops == 1 && ops[0] && ops[0] <= 4096;
+    }
+    if (code == 11) {
+        if (nops != 1 && nops != 3) return false;
+        if (nops == 3 && (!ops[2] || ops[2] > cur)) return false;
+        nm_bc_inst_t in = {.kind = NM_OP_BR, .count = nops, .subop = ops[0],
+            .flags = nops == 3 ? ops[1] : 0, .op0 = nops == 3 ? cur - ops[2] : 0};
+        return push_inst(d, &in);
+    }
+    if (code == 16) {
+        if (!(nops & 1) && nops) nops--; // optional fast math flags
+        if (nops < 3 || nops > 65 || ops[0] >= d->mod->type_count) return false;
+        nm_bc_inst_t in = {.kind = NM_OP_PHI, .dst_type = ops[0], .count = nops - 1};
+        for (unsigned i = 1; i < nops; i += 2) {
+            uint32_t diff = ops[i] >> 1;
+            in.ids[i-1] = (ops[i] & 1) ? cur + diff : cur - diff;
+            in.ids[i] = ops[i+1];
+        }
+        in.dst_val = push_value(d, in.dst_type, false, 0);
+        return push_inst(d, &in);
+    }
+    if (code == 28 || code == 29 || code == 56) {
+        unsigned n = code == 28 ? 2 : code == 29 ? 3 : 1;
+        if (nops < (code == 56 ? 2u : 3u)) return false;
+        for (unsigned i = 0; i < n; i++) if (!ops[i] || ops[i] > cur) return false;
+        nm_bc_inst_t in = {.kind = code == 28 ? NM_OP_CMP : code == 29 ? NM_OP_SELECT : NM_OP_NEG,
+            .op0 = cur - ops[0], .op1 = n >= 2 ? cur - ops[1] : 0,
+            .op2 = n == 3 ? cur - ops[2] : 0, .subop = n == 3 ? 0 : ops[n]};
+        in.dst_type = d->mod->values[in.op0].type_id;
+        if (code == 28) {
+            if (in.dst_type >= d->mod->type_count) return false;
+            const nm_bc_type_t *src = &d->mod->types[in.dst_type];
+            for (unsigned j = 0; j < d->mod->type_count; j++) {
+                const nm_bc_type_t *candidate = &d->mod->types[j];
+                if (src->kind == NM_TY_VECTOR) {
+                    if (candidate->kind != NM_TY_VECTOR || candidate->bits != src->bits ||
+                        candidate->elem_type >= d->mod->type_count) continue;
+                    candidate = &d->mod->types[candidate->elem_type];
+                }
+                if (candidate->kind == NM_TY_INT && candidate->bits == 1) {
+                    in.dst_type = j;
+                    break;
+                }
+            }
+        }
+        in.dst_val = push_value(d, in.dst_type, false, 0);
+        return push_inst(d, &in);
     }
     if (code == 10) {
         // INST_RET
@@ -477,26 +527,26 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         return push_inst(d, &in);
     }
     if (code == 34) {
-        // Explicit function type, direct call, nine arguments. Resolve the
-        // declaration name when the trailing module string table arrives.
-        if (nops != 13 || (ops[1] & ~1ull) != 32768 || !ops[3] || ops[3] > cur ||
-            cur - ops[3] != d->sample_fn || !d->sample_fn ||
-            ops[2] != d->mod->values[d->sample_fn].type_id ||
-            ops[2] >= d->mod->type_count) return false;
-        const nm_bc_type_t *fn = &d->mod->types[ops[2]];
-        if (fn->kind != NM_TY_FUNC || fn->param_count != 9) return false;
-        for (unsigned i = 0; i < 9; i++) {
-            if (!ops[i+4] || ops[i+4] > cur) return false;
-            const nm_bc_value_t *v = &d->mod->values[cur - ops[i+4]];
-            if (v->type_id != d->mod->func_params[fn->param_start + i]) return false;
-            // Normalized coordinates, zero offset, implicit LOD, no bias.
-            if (i >= 3 && (!v->is_const || v->const_i64 != (i == 3 ? -1 : 0) ||
-                           v->lanes[0] || v->lanes[1])) return false;
+        if (nops < 4 || !(ops[1] & 32768)) return false;
+        unsigned k = 2 + !!(ops[1] & 131072); // optional fast math flags
+        if (nops < k + 2 || ops[k] >= d->mod->type_count || !ops[k+1] || ops[k+1] > cur)
+            return false;
+        const nm_bc_type_t *fn = &d->mod->types[ops[k]];
+        nm_bc_inst_t in = {.kind = NM_OP_CALL, .subop = cur - ops[k+1],
+                           .dst_type = fn->elem_type, .count = nops - k - 2};
+        if (fn->kind != NM_TY_FUNC || in.count != fn->param_count || in.count > 16 ||
+            d->mod->values[in.subop].type_id != ops[k] || in.dst_type >= d->mod->type_count)
+            return false;
+        for (unsigned i = 0; i < in.count; i++) {
+            uint64_t rel = ops[k+2+i];
+            if (!rel || rel > cur) return false;
+            in.ids[i] = cur - rel;
         }
-        d->has_sample = true;
-        nm_bc_inst_t in = {.kind = NM_OP_SAMPLE_2D, .dst_type = fn->elem_type,
-            .op0 = cur - ops[4], .op1 = cur - ops[5], .op2 = cur - ops[6]};
-        in.dst_val = push_value(d, in.dst_type, false, 0);
+        in.op0 = in.ids[0];
+        in.op1 = in.ids[1];
+        in.op2 = in.ids[2];
+        if (d->mod->types[in.dst_type].kind != NM_TY_VOID)
+            in.dst_val = push_value(d, in.dst_type, false, 0);
         return push_inst(d, &in);
     }
     if (code == 6 || code == 7 || code == 8 || code == 26 || code == 27) {
@@ -517,9 +567,19 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
             in.kind = code == 27 ? NM_OP_INSERT_VALUE : NM_OP_EXTRACT_VALUE;
             if (code == 26) ty = field;
         } else {
-            if (type->kind != NM_TY_VECTOR || (type->bits != 4 && type->bits != 2)) return false;
+            if (type->kind != NM_TY_VECTOR || (type->bits > 4 || type->bits < 2)) return false;
             in.kind = code == 6 ? NM_OP_EXTRACT_ELEMENT :
                       code == 7 ? NM_OP_INSERT_ELEMENT : NM_OP_SHUFFLE;
+            if (code == 8) {
+                unsigned mask = d->mod->values[in.op2].type_id;
+                if (mask >= d->mod->type_count) return false;
+                unsigned width = d->mod->types[mask].bits;
+                for (unsigned j = 0; j < d->mod->type_count; j++) {
+                    const nm_bc_type_t *t = d->mod->types + j;
+                    if (t->kind == NM_TY_VECTOR && t->bits == width && t->elem_type == type->elem_type)
+                        ty = j;
+                }
+            }
             if (code == 6) ty = type->elem_type;
         }
         in.dst_type = ty;
@@ -538,8 +598,9 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         };
         return push_inst(d, &in);
     }
-    if (code == 43 && nops == 4) {
+    if (code == 43 && nops >= 4 && nops <= 19) {
         // INST_GEP: [inbounds, elem_ty, rel_ptr, rel_idx0, ...]
+        for (unsigned i = 2; i < nops; i++) if (!ops[i] || ops[i] > cur) return false;
         uint32_t inbounds = (uint32_t)ops[0];
         uint32_t elem_ty = (uint32_t)ops[1];
         uint32_t ptr = cur - (uint32_t)ops[2];
@@ -550,6 +611,8 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
             .kind = NM_OP_GEP, .dst_val = dst, .dst_type = elem_ty,
             .op0 = ptr, .op1 = idx, .flags = inbounds
         };
+        in.count = nops - 3;
+        for (unsigned i = 0; i < in.count; i++) in.ids[i] = cur - ops[i+3];
         return push_inst(d, &in);
     }
     if (code == 20 && nops >= 3) {
@@ -623,6 +686,19 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
             if (br->err || br->pos + nwords * 32ull > br->end) { ok = false; break; }
             size_t sub_end = br->pos + (size_t)nwords * 32u;
 
+            if (sub_id == BC_BLK_FUNCTION) {
+                if (d->next_body >= d->body_count) { ok = false; break; }
+                unsigned id = d->bodies[d->next_body++];
+                if (d->air_kernel_md_count) {
+                    unsigned n = d->air_kernel_md_nodes[0];
+                    if (n >= d->md_count || !d->md[n].ref_count) { ok = false; break; }
+                    unsigned ref = d->md_refs[d->md[n].ref_start];
+                    if (!ref || ref > d->md_count) { ok = false; break; }
+                    if (d->md[ref-1].val_id != id) { br->pos = sub_end; continue; }
+                }
+                d->mod->kernel_fn_val_id = id;
+                d->mod->kernel_fn_type_id = d->mod->values[id].type_id;
+            }
             if (sub_id == BC_BLK_FUNCTION && !d->decoded_kernel_body &&
                 d->mod->kernel_fn_type_id < d->mod->type_count &&
                 d->mod->types[d->mod->kernel_fn_type_id].kind == NM_TY_FUNC) {
@@ -710,7 +786,12 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
         } else if (block_id == BC_BLK_TYPE) {
             ok = handle_type_record_exact(d, code, d->ops, nops);
         } else if (block_id == BC_BLK_MODULE) {
-            if (code == 8 && nops >= 8) {
+            if (code == 7 && nops >= 3) {
+                unsigned id = push_value(d, d->ops[2], false, 0);
+                d->mod->values[id].name_offset = d->ops[0];
+                d->mod->values[id].name_size = d->ops[1];
+                if (nops >= 5) d->mod->values[id].initializer = d->ops[4];
+            } else if (code == 8 && nops >= 8) {
                 // MODULE_CODE_FUNCTION: [strtab_off, strtab_sz, type_id, callingconv, isproto, ...]
                 // Note: LLVM 14+ with STRTAB prefixes [strtab_off, strtab_sz] before type_id!
                 // Detect whether ops[2] is a FUNC type ID or ops[0] is a FUNC type ID.
@@ -724,23 +805,23 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                     is_proto = (d->ops[2] != 0);
                 }
                 uint32_t vid = push_value(d, fn_ty, false, 0);
-                if (is_proto && d->ops[1] == strlen("air.sample_texture_2d.v4f32") &&
-                    d->ops[0] <= UINT32_MAX) {
-                    d->sample_fn = vid;
-                    d->sample_offset = d->ops[0];
-                }
-                if (!is_proto && d->mod->kernel_fn_type_id == 0) {
-                    d->mod->kernel_fn_val_id = vid;
-                    d->mod->kernel_fn_type_id = fn_ty;
+                d->mod->values[vid].name_offset = d->ops[0];
+                d->mod->values[vid].name_size = d->ops[1];
+                if (!is_proto) {
+                    if (d->body_count == 256) { ok = false; break; }
+                    d->bodies[d->body_count++] = vid;
                 }
             } else if (code == 16 && nops > 0) {
                 // SOURCE_FILENAME (optional)
             }
         } else if (block_id == BC_BLK_STRTAB && code == 1 && blob) {
-            const char name[] = "air.sample_texture_2d.v4f32";
-            d->sample_verified = d->sample_offset <= blob_len &&
-                sizeof(name)-1 <= blob_len - d->sample_offset &&
-                !memcmp(blob + d->sample_offset, name, sizeof(name)-1);
+            for (unsigned j = 0; j < d->mod->value_count; j++) {
+                nm_bc_value_t *v = &d->mod->values[j];
+                if (!v->name_size) continue;
+                if (v->name_offset > blob_len || v->name_size > blob_len - v->name_offset ||
+                    v->name_size >= sizeof(v->name)) { ok = false; break; }
+                memcpy(v->name, blob + v->name_offset, v->name_size);
+            }
         } else if (block_id == BC_BLK_CONSTANTS) {
             if (code == 1 && nops >= 1) {
                 d->const_cur_type = (uint32_t)d->ops[0];
@@ -753,8 +834,18 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                 push_value(d, d->const_cur_type, true, sv);
             } else if (code == 6 && nops == 1) {
                 push_value(d, d->const_cur_type, true, (uint32_t)d->ops[0]);
+            } else if (code == 11) {
+                // Module constant expression cast. Preserve numbering, never fold as zero.
+                unsigned id = push_value(d, d->const_cur_type, false, 0);
+                if (nops == 3 && d->ops[0] == 11 && d->ops[2] < id)
+                    d->mod->values[id].cast_source = d->ops[2] + 1;
             } else if (code == 7 || code == 22) {
                 uint32_t id = push_value(d, d->const_cur_type, true, 0);
+                if (d->const_cur_type >= d->mod->type_count) { ok = false; break; }
+                if (d->mod->types[d->const_cur_type].kind != NM_TY_VECTOR) {
+                    d->mod->values[id].is_const = code == 22;
+                    continue;
+                }
                 if (!id || nops > 4) { ok = false; break; }
                 for (unsigned i = 0; i < nops; i++) {
                     uint64_t v = d->ops[i];
@@ -770,6 +861,9 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
         } else if (block_id == BC_BLK_FUNCTION && in_function) {
             ok = handle_function_inst(d, code, d->ops, nops);
         }
+        if (!ok && d->err && d->err_cap && !*d->err)
+            snprintf(d->err, d->err_cap, "block=%d record=%u operands=%u inst=%u",
+                     block_id, code, nops, d->mod->inst_count);
     }
 
     free(local.items);
@@ -821,9 +915,18 @@ static bool parse_air_entry_metadata(decoder_t *d) {
             if (!md_is_str(d, d->md_refs[output->ref_start],
                            vs ? "air.position" : "air.render_target")) return false;
             unsigned count = d->md[list - 1].ref_count - 1;
-            if (count > 2 || (!vs && count)) return false;
-            d->mod->varying_count = count;
-            for (unsigned j = 0; j < count; j++) {
+            if (count > 16) return false;
+            d->mod->varying_count = vs ? count : 0;
+            d->mod->color_count = vs ? 0 : count + 1;
+            for (unsigned j = 1; !vs && j <= count; j++) {
+                unsigned id = d->md_refs[d->md[list-1].ref_start+j];
+                if (!id || id > d->md_count) return false;
+                const md_node_t *node = d->md + id - 1;
+                int64_t index;
+                if (node->ref_count < 2 || !md_is_str(d,d->md_refs[node->ref_start],"air.render_target") ||
+                    !md_get_i64(d,d->md_refs[node->ref_start+1],&index) || index != j) return false;
+            }
+            for (unsigned j = 0; vs && j < count; j++) {
                 uint32_t id = d->md_refs[d->md[list - 1].ref_start + j + 1];
                 if (!id || id > d->md_count) return false;
                 const md_node_t *node = &d->md[id - 1];
@@ -865,7 +968,14 @@ static bool parse_air_entry_metadata(decoder_t *d) {
 
             for (uint32_t j = 1; j < an->ref_count; ++j) {
                 uint32_t tok = d->md_refs[an->ref_start + j];
-                if (md_is_str(d, tok, "air.vertex_id")) {
+                if (md_is_str(d, tok, "air.render_target")) {
+                    int64_t index;
+                    if (j+1 >= an->ref_count ||
+                        !md_get_i64(d,d->md_refs[an->ref_start+j+1],&index) || index != 0) return false;
+                    arg.kind = NM_ARG_TARGET;
+                } else if (md_is_str(d, tok, "air.vertex_input")) {
+                    arg.kind = NM_ARG_ATTRIBUTE;
+                } else if (md_is_str(d, tok, "air.vertex_id")) {
                     arg.kind = NM_ARG_VERTEX_ID;
                 } else if (md_is_str(d, tok, "air.position")) {
                     arg.kind = NM_ARG_POSITION;
@@ -884,7 +994,11 @@ static bool parse_air_entry_metadata(decoder_t *d) {
                 } else if (md_is_str(d, tok, "air.arg_type_name") && j + 1 < an->ref_count) {
                     uint32_t name = d->md_refs[an->ref_start + j + 1];
                     resource_type = (arg.kind == NM_ARG_TEXTURE &&
-                                     md_is_str(d, name, "texture2d<float, sample>")) ||
+                                     (md_is_str(d, name, "texture2d<float, sample>") ||
+                                      md_is_str(d, name, "texture2d<half, sample>") ||
+                                      md_is_str(d, name, "texture1d_array<float, sample>") ||
+                                      md_is_str(d, name, "texture3d<float, sample>") ||
+                                      md_is_str(d, name, "texture1d<float, sample>"))) ||
                                     (arg.kind == NM_ARG_SAMPLER && md_is_str(d, name, "sampler"));
                 } else if (md_is_str(d, tok, "air.buffer")) {
                     arg.kind = NM_ARG_BUFFER;
@@ -934,13 +1048,17 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
     decoder_t d;
     memset(&d, 0, sizeof(d));
     d.mod = out;
-    d.want_entry = entry_name;
     d.err = err;
     d.err_cap = err_cap;
 
     bitreader_t br = { .buf = bc, .pos = 32, .end = len * 8, .err = false };
     bool ok = walk_block(&d, &br, 2, -1, false);
-    if (ok && d.has_sample && !d.sample_verified) ok = false;
+
+    if (ok && entry_name && (out->kernel_fn_val_id >= out->value_count ||
+        strcmp(entry_name, out->values[out->kernel_fn_val_id].name))) {
+        dec_err(&d, "AIR function name does not match metallib");
+        ok = false;
+    }
     if (ok && !d.decoded_kernel_body) {
         dec_err(&d, "no kernel FUNCTION_BLOCK decoded");
         ok = false;

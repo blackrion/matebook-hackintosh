@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+// AIR64 allocation size and alignment. Packed structures have no inter-field
+// padding. A three-lane vector occupies the allocation of a four-lane vector.
+static unsigned layout(const nm_air_module_t *m, unsigned ty, unsigned depth,
+                       unsigned *align, unsigned field) {
+    if (ty >= m->type_count || depth > 16) return 0;
+    const nm_bc_type_t *t = m->types + ty;
+    if (t->kind == NM_TY_STRUCT) {
+        unsigned size = 0, max = 1;
+        for (unsigned i = 0; i < t->param_count; i++) {
+            unsigned a, n = layout(m, m->func_params[t->param_start+i], depth+1, &a, UINT32_MAX);
+            if (!n) return 0;
+            if (t->bits) a = 1;
+            if (a > max) max = a;
+            size = (size + a-1) & ~(a-1);
+            if (i == field) return size;
+            size += n;
+        }
+        *align = max;
+        return (size + max-1) & ~(max-1);
+    }
+    if (t->kind == NM_TY_ARRAY || t->kind == NM_TY_VECTOR) {
+        unsigned n = layout(m, t->elem_type, depth+1, align, UINT32_MAX);
+        if (!n || !t->bits || t->bits > UINT32_MAX / n) return 0;
+        if (t->kind == NM_TY_VECTOR) return *align = n * (t->bits == 3 ? 4 : t->bits);
+        return n * t->bits;
+    }
+    return *align = (t->bits + 7) / 8;
+}
+
+static nir_def *gep(nir_builder *b, const nm_air_module_t *m, const nm_bc_inst_t *op,
+                    nir_def **v) {
+    nir_def *ptr = v[op->op0];
+    unsigned ty = op->dst_type;
+    if (!ptr || ptr->bit_size != 64) return NULL;
+    for (unsigned i = 0; i < op->count; i++) {
+        if (ty >= m->type_count) return NULL;
+        const nm_bc_type_t *t = m->types + ty;
+        unsigned id = op->ids[i], align;
+        if (i && t->kind == NM_TY_STRUCT) {
+            const nm_bc_value_t *c = m->values + id;
+            if (!c->is_const || (uint64_t)c->const_i64 >= t->param_count) return NULL;
+            unsigned field = c->const_i64;
+            unsigned offset = layout(m, ty, 0, &align, field);
+            if (field && !offset) return NULL;
+            ptr = nir_iadd_imm(b, ptr, offset);
+            ty = m->func_params[t->param_start+field];
+        } else {
+            if (i && t->kind != NM_TY_ARRAY && t->kind != NM_TY_VECTOR) return NULL;
+            if (i) ty = t->elem_type;
+            unsigned stride = layout(m, ty, 0, &align, UINT32_MAX);
+            if (!stride || !v[id]) return NULL;
+            ptr = nir_iadd(b, ptr, nir_imul_imm(b, nir_i2i64(b, v[id]), stride));
+        }
+    }
+    return ptr;
+}
+
+static nir_def *compare(nir_builder *b, unsigned pred, nir_def *x, nir_def *y) {
+    if (!x || !y) return NULL;
+    switch (pred) {
+    case 1: return nir_feq(b,x,y);
+    case 2: return nir_flt(b,y,x);
+    case 3: return nir_fge(b,x,y);
+    case 4: return nir_flt(b,x,y);
+    case 5: return nir_fge(b,y,x);
+    case 6: return nir_ior(b,nir_flt(b,x,y),nir_flt(b,y,x));
+    case 9: return nir_inot(b,compare(b,6,x,y));
+    case 10: return nir_inot(b,nir_fge(b,y,x));
+    case 11: return nir_inot(b,nir_flt(b,x,y));
+    case 12: return nir_inot(b,nir_fge(b,x,y));
+    case 13: return nir_inot(b,nir_flt(b,y,x));
+    case 14: return nir_fneu(b,x,y);
+    case 32: return nir_ieq(b,x,y);
+    case 33: return nir_ine(b,x,y);
+    case 34: return nir_ult(b,y,x);
+    case 35: return nir_uge(b,x,y);
+    case 36: return nir_ult(b,x,y);
+    case 37: return nir_uge(b,y,x);
+    case 38: return nir_ilt(b,y,x);
+    case 39: return nir_ige(b,x,y);
+    case 40: return nir_ilt(b,x,y);
+    case 41: return nir_ige(b,y,x);
+    default: return NULL;
+    }
+}
+
+static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
+                          nir_def *x, nir_def *y, nir_def *z) {
+    if (!x || (n >= 2 && !y) || (n >= 3 && !z)) return NULL;
+    char suffix[16];
+    if (x->num_components == 1) snprintf(suffix, sizeof(suffix), ".f%u", x->bit_size);
+    else snprintf(suffix, sizeof(suffix), ".v%uf%u", x->num_components, x->bit_size);
+    if (n == 1 && (x->bit_size == 16 || x->bit_size == 32)) {
+        unsigned to = x->bit_size == 16 ? 32 : 16;
+        char conversion[64];
+        if (x->num_components == 1)
+            snprintf(conversion,sizeof(conversion),"air.convert.f.f%u.f%s",to,suffix);
+        else
+            snprintf(conversion,sizeof(conversion),"air.convert.f.v%uf%u.f%s",x->num_components,to,suffix);
+        if (!strcmp(name,conversion)) return nir_f2fN(b,x,to);
+    }
+    if (n == 1 && !strcmp(name, "air.convert.f.f32.s.i32")) return nir_i2f32(b,x);
+    if (n == 1 && (!strcmp(name,"air.all.v3i1") || !strcmp(name,"air.any.v4i1"))) {
+        nir_def *r = nir_channel(b,x,0);
+        for (unsigned i = 1; i < x->num_components; i++)
+            r = name[5] == 'l' ? nir_iand(b,r,nir_channel(b,x,i)) : nir_ior(b,r,nir_channel(b,x,i));
+        return r;
+    }
+#define MATCH(op, argc) (n == argc && !strncmp(name,"air." op, sizeof("air." op)-1) && \
+                         !strcmp(name+sizeof("air." op)-1,suffix))
+    if (MATCH("dot",2)) return nir_fdot(b,x,y);
+    if (MATCH("fast_rsqrt",1)) return nir_frsq(b,x);
+    if (MATCH("fast_sqrt",1)) return nir_fsqrt(b,x);
+    if (MATCH("fast_pow",2)) return nir_fpow(b,x,y);
+    if (MATCH("fast_fract",1)) return nir_ffract(b,x);
+    if (MATCH("sign",1)) return nir_fsign(b,x);
+    if (MATCH("fast_saturate",1)) return nir_fsat(b,x);
+    if (MATCH("fast_fabs",1) || MATCH("fabs",1)) return nir_fabs(b,x);
+    if (MATCH("fast_fmax",2) || MATCH("fmax",2)) return nir_fmax(b,x,y);
+    if (MATCH("fast_fmin",2) || MATCH("fmin",2)) return nir_fmin(b,x,y);
+    if (MATCH("fast_clamp",3) || MATCH("clamp",3)) return nir_fmin(b,nir_fmax(b,x,y),z);
+    if (MATCH("fma",3) || MATCH("fast_fma",3)) return nir_ffma(b,x,y,z);
+#undef MATCH
+    return NULL;
+}

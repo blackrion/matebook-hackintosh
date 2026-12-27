@@ -8,6 +8,8 @@ typedef struct {
     void *ctx;
     const struct intel_device_info *dev;
     bool sampled;
+    bool validated;
+    char error[640];
     struct brw_vs_prog_data vs;
     struct brw_fs_prog_data fs;
     const unsigned *vs_code, *fs_code;
@@ -19,3 +21,7 @@ typedef struct {
 bool nm_compile_render(const nm_air_module_t *vs, const nm_air_module_t *fs,
                        nm_render_program *program);
 void nm_render_dispose(nm_render_program *program);
+
+// Prototype PPGTT convention. Each read-only buffer has its own 4 KiB slot.
+#define NM_BUFFER_VA(index) (UINT64_C(0xfe8000) + 4096ull * (index))
+unsigned nm_compile_stage(const nm_air_module_t *m, bool *validated, char *error, size_t cap);

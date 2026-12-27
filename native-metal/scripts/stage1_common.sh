@@ -13,6 +13,13 @@ mkdir -p "$out"
 base="$out/mesa-$rev-$(shasum -a 256 "$patch" | cut -c1-12)"
 s="$base/src"
 b="$base/build-release"
+build_type=release
+if [[ ${NM_VALIDATE:-0} == 1 ]]; then
+    b="$base/build-validate"
+    build_type=debugoptimized
+    out="$out/skylight"
+    mkdir -p "$out"
+fi
 if [[ ! -d "$s" ]]; then
     repo=${MESA_REPO:-$cache/mesa.git}
     if [[ -z ${MESA_REPO:-} ]] && ! git -C "$repo" cat-file -e "$rev^{commit}" 2>/dev/null; then
@@ -28,7 +35,7 @@ if [[ ! -d "$s" ]]; then
 fi
 if [[ ! -f "$b/build.ninja" ]]; then
     # Mesa uses C99 array designators in its C++ tables. Keep our C flags strict.
-    meson setup "$b" "$s" -Dcpp_args=-Wno-c99-designator --buildtype=release -Dplatforms= -Dvulkan-drivers= \
+    meson setup "$b" "$s" -Dcpp_args=-Wno-c99-designator --buildtype="$build_type" -Dplatforms= -Dvulkan-drivers= \
         -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dintel-elk=false \
         -Dintel-rt=disabled -Dllvm=disabled -Dglx=disabled -Degl=disabled \
         -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dshared-glapi=disabled \
@@ -67,8 +74,8 @@ for name in metallib air_bc; do
 done
 objs=("$out/metallib.o" "$out/air_bc.o")
 
-run_stage1() {
-    local exe=$1 library=$2 prefix=$3 status
+audit_stage1() {
+    local exe=$1 prefix=$2
     otool -L "$exe" | tee "$out/${prefix}dependencies.txt"
     if grep -Ei 'vulkan|libLLVM|nvmtl|spirv|libanv' "$out/${prefix}dependencies.txt"; then
         echo "Unexpected dynamic dependency" >&2
@@ -80,6 +87,11 @@ run_stage1() {
         exit 1
     fi
 
+}
+
+run_stage1() {
+    local exe=$1 library=$2 prefix=$3 status
+    audit_stage1 "$exe" "$prefix"
     ./hacktion counters | tee "$out/${prefix}before.txt"
     status=0
     "$exe" "${@:4}" "$library" || status=$?
