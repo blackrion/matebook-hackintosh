@@ -15,6 +15,8 @@ static size_t emit_compute_batch(uint32_t *dw,
                                  uint32_t num_groups_x,
                                  uint32_t num_groups_y,
                                  uint64_t state_va) {
+    // Only the 1 KiB SLM allocation has been validated for this walker.
+    if (bin->shared_bytes > 1024) return 0;
     uint32_t *start = dw;
 
     // 1. PIPELINE_SELECT -> GPGPU
@@ -128,7 +130,10 @@ static size_t emit_compute_batch(uint32_t *dw,
                     .BindingTableEntryCount = state_va ? 2 : 0,
                     .BindingTablePointer = state_va ? NM_CS_TABLE : 0,
                     .NumberofThreadsinGPGPUThreadGroup = bin->threads_per_tg,
-                    .SharedLocalMemorySize = Encodes0K,
+                    .SharedLocalMemorySize = bin->shared_bytes ? Encodes1K : Encodes0K,
+                    .PreferredSLMAllocationSize = bin->preferred_slm,
+                    .BarrierEnable = bin->uses_barrier,
+                    .NumberOfBarriers = bin->uses_barrier ? BARRIER_SIZE_B1 : BARRIER_SIZE_NONE,
                 },
                 .PostSync = {
                     .Operation = WriteImmediateData,
@@ -151,6 +156,8 @@ static size_t emit_compute_batch(uint32_t *dw,
     }
 
     // 5. MI_BATCH_BUFFER_END
-    *dw++ = (0x0au << 23);
+    GFX125_MI_BATCH_BUFFER_END_pack(NULL,dw,&(struct GFX125_MI_BATCH_BUFFER_END){
+        GFX125_MI_BATCH_BUFFER_END_header });
+    dw += GFX125_MI_BATCH_BUFFER_END_length;
     return (size_t)(dw - start) * sizeof(uint32_t);
 }

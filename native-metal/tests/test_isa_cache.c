@@ -20,10 +20,12 @@ static nm_isa_source fetch(nm_isa_cache *c, const nm_metallib_fn_t *fn,
     nm_intel_cs_binary_t b = {0};
     char err[256];
     nm_isa_source source;
-    CHECK(nm_isa_get(c,fn,32,&b,&source,err,sizeof(err)));
+    CHECK(nm_isa_get(c,fn,ref->local_size[0],&b,&source,err,sizeof(err)));
     CHECK(b.validated && b.binary_size == ref->binary_size && b.prog_offset == ref->prog_offset &&
           b.simd_size == ref->simd_size && b.right_mask == ref->right_mask &&
-          b.threads_per_tg == ref->threads_per_tg && b.local_size[0] == 32 &&
+          b.threads_per_tg == ref->threads_per_tg && b.local_size[0] == ref->local_size[0] &&
+          b.shared_bytes == ref->shared_bytes && b.uses_barrier == ref->uses_barrier &&
+          b.preferred_slm == ref->preferred_slm &&
           b.num_buffers == ref->num_buffers && !memcmp(b.binary,ref->binary,b.binary_size));
     b.binary[0] ^= 1; // callers must not alias the memory cache
     nm_intel_cs_binary_dispose(&b);
@@ -64,7 +66,7 @@ static void file_digest(const char *path, unsigned char hash[32]) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc==3);
+    CHECK(argc==3 || argc==4);
     const char *dir = argv[1];
     FILE *fp = fopen(argv[2],"rb");
     CHECK(fp && !fseek(fp,0,SEEK_END));
@@ -75,18 +77,29 @@ int main(int argc, char **argv) {
     fclose(fp);
     nm_metallib_t lib = {0};
     CHECK(direct(data,size,&lib));
-    const nm_metallib_fn_t *fn = nm_metallib_find(&lib,"convert_rgb8_to_rgba8_buffer");
+    const nm_metallib_fn_t *fn = nm_metallib_find(&lib,argc==4 ? "slm_reduce" : "convert_rgb8_to_rgba8_buffer");
     nm_air_module_t m = {0};
     nm_intel_cs_binary_t ref = {0}, other = {0};
     char err[256];
     alarm(5);
     CHECK(fn && nm_air_bc_decode(fn->bitcode,fn->bitcode_size,fn->name,&m,err,sizeof(err)));
     double start = ms();
-    CHECK(nm_compile_air_to_intel_cs(&m,32,&ref,err,sizeof(err)));
+    CHECK(nm_compile_air_to_intel_cs(&m,argc==4 ? 64 : 32,&ref,err,sizeof(err)));
     double cold = ms()-start;
     nm_air_module_dispose(&m);
     nm_isa_cache *c = nm_isa_open(dir);
     CHECK(c && fetch(c,fn,&ref)==NM_COMPILED);
+    if (argc==4) {
+        CHECK(!strcmp(argv[3],"--slm") && ref.shared_bytes==256 && ref.uses_barrier && ref.preferred_slm);
+        CHECK(fetch(c,fn,&ref)==NM_MEMORY);
+        nm_isa_close(c);
+        CHECK(reopen(dir,fn,&ref)==NM_DISK);
+        nm_intel_cs_binary_dispose(&ref);
+        nm_metallib_dispose(&lib);
+        free(data);
+        puts("SLM and barrier metadata preserved in memory and on disk");
+        return !audit_passed(audit_loaded_images());
+    }
     enum { N=2000, D=200 };
     start = ms();
     for (unsigned i=0;i<N;i++) CHECK(fetch(c,fn,&ref)==NM_MEMORY);

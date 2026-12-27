@@ -21,6 +21,8 @@ typedef struct {
     uint32_t push_size;         // Push constant bytes (buffer 64-bit GPU VAs)
     uint32_t curbe_read_length; // In 32-byte GRF units
     uint32_t scratch_bytes;   // Per-thread scratch required by BRW
+    uint32_t shared_bytes, preferred_slm;
+    bool uses_barrier;
     uint32_t grf_count;         // GRFs per thread (for InterfaceDescriptorData)
     uint32_t threads_per_tg;    // Number of EU threads per threadgroup
     uint32_t right_mask;        // Right execution mask for COMPUTE_WALKER

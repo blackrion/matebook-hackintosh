@@ -28,7 +28,7 @@ static bool build(uint8_t *image, const nm_intel_cs_binary_t *bin) {
                                       BASE+SYNC+8,SIDE/bin->local_size[0],SIDE,BASE+STATE);
     printf("SIMD%u ISA=%uB walker batch=%zuB BTI=1 pitch=%u groups=%ux%u\n",
            bin->simd_size,bin->binary_size,bytes,SIDE*4,SIDE/bin->local_size[0],SIDE);
-    return bytes <= VS_OFFSET;
+    return bytes && bytes <= VS_OFFSET;
 }
 
 int main(int argc, char **argv) {

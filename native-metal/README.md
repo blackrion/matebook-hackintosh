@@ -601,3 +601,30 @@ export NM_EXPECT_DISPATCH_FAULTS=0x22
 [模糊测试](xe_submit/skylight_blur_live.c) 只读解析系统 SkyLightShaders.air64.metallib，链接 SimpleVertexShadow 和 ShadowHorizontalBlurFragment。按名称设置横向、半径 12、关闭 rim 的布尔常量，检查原始半径 12 辅助函数的 13 次采样后内联。输入是逐行变化的高频 alpha 图案，采用非归一化像素坐标、线性过滤和边缘钳制，关闭颜色混合。CPU 用双精度把六对线性采样展开为 25 点卷积。BGRA8 的 B 为原始 alpha，R 和 A 为零，三者必须精确。G 为卷积结果，允许线性过滤和 UNORM 量化带来 1 级误差。实测 1426 个像素相差 1 级，最大绝对误差 1。该验证仅覆盖上述特化，未接入 WindowServer。
 
 同轮快速回归通过。除上述两项外，还运行了 compute、render、textured、skylight、helper、write_2d、skylight_live、quartzcore_live、coreimage_live、mps_live 和 isa_cache。SkyLight 语料 31/31，引用与资产单测 7/7。另取 MPSCore 前 8 个计算入口，沿用解码和编译各 2 秒的限制，AIR、NIR、ISA 均为 8/8，未重跑七库全扫。严格编译、otool、nm 和运行时映像审计通过。全程 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，fallback 保持 907。粘滞位无法识别同位重复置位。
+
+## Stage 1.2m · 7D55 硬件顶点拾取、裁剪、共享内存归约与 QuartzCore 模糊
+
+在仓库根目录运行。默认要求 `dispatch_faults=0`。本次 25G342 启动已有 `0x22`，仅在确认本机基线相同时设置下方环境变量。
+
+```sh
+./hacktion counters
+export NM_EXPECT_DISPATCH_FAULTS=0x22
+./native-metal/scripts/build_stage1_vbuf_slm.sh --offline
+./native-metal/scripts/build_stage1_vbuf_slm.sh
+# 包括上述三项真机验证、另外 13 个快速脚本和仓库单测
+./native-metal/scripts/regress_stage1_fast.sh
+```
+
+| 本机提交 | CPU 参考与实测 |
+| --- | --- |
+| RCS0 [stage_in 与裁剪](xe_submit/vbuf_scissor_live.c) | BGRA8 IOSurface 65536/65536 精确。框内 29568 个渐变像素，框外 35968 个 0xdeadbeef |
+| CCS0 [线程组归约](xe_submit/slm_reduce_live.c) | 4096 个 FP32 输入，64/64 组与串行求和逐位相等，最大误差 0。输出尾部 4032 个哨兵全部保留 |
+| RCS0 [QuartzCore 四次双线性采样](xe_submit/quartzcore_fx_live.c) | BGRA8 IOSurface 65536/65536 精确，100%，最大误差 0 LSB，门槛为每通道 ≤1 LSB |
+
+[顶点测试](tests/vbuf_scissor.metal) 使用步长 32 字节的交错数据，偏移 0 和 16 处分别为 float2 和 float4。编译器将属性降为 NIR 顶点输入，提交前检查 BRW 输入掩码、URB 读长和 vertex_id 禁用状态。gen125 的 VERTEX_BUFFERS 和 VERTEX_ELEMENTS 提供属性。超大三角形覆盖整个 256×256 目标，RASTER 开启硬件裁剪，SCISSOR_RECT 的闭区间为 X 37–212、Y 29–196。CPU 直接从像素坐标构造预期颜色。
+
+[归约内核](tests/slm_reduce.metal) 依次以 32、16、8、4、2、1 为步长，每轮全部线程在分支前同步。BRW 报告 4 个 SIMD16 线程、256 字节静态 SLM。INTERFACE_DESCRIPTOR_DATA 使用 Encodes1K，首选分配编码 9（16 KiB），BarrierEnable 开启，NumberOfBarriers 为 1。此提交器只接受最多 1 KiB SLM。ISA 缓存 ABI 升至 2，保存共享字节数、首选分配编码和屏障标记，专测验证内存和磁盘回读。
+
+QuartzCore 从系统框架 Resources/default.metallib 的直接 AIR64 切片读取 downsample_blur_vert_lph 和 single_pass_blur_3_lph。仅将解码后的纹理槽 3 绑定到唯一的采样表项，保留系统字节码。使用归一化坐标、四个半像素偏移和边缘钳制，输入含双色棋盘及 X/Y 渐变。CPU 在整数域用两个方向的 [1, 2, 1] 权重计算 3×3 卷积，独立核对 BGRA 四通道。结果限于该参数组合和独立进程离屏提交，未验证系统合成器接入。
+
+本机 14 个快速脚本、引用与资产单测 7/7 全部通过。C11 严格编译无警告，otool、nm 和运行时映像审计通过，系统 libllvm-flatbuffers 支持库单列。每次提交均使用 2 秒 user fence 超时并检查 PostSync。回归前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，fallback 保持 907。粘滞位无法识别同位重复置位。未跑全量 MPS 语料。

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "air_to_intel.h"
 #include "air_render.h"
+#include "intel/common/intel_compute_slm.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,6 +125,11 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
     out->push_size = prog_data.push.cross_thread.size + prog_data.push.per_thread.size;
     out->curbe_read_length = prog_data.push.cross_thread.regs + prog_data.push.per_thread.regs;
     out->scratch_bytes = prog_data.base.total_scratch;
+    out->shared_bytes = prog_data.base.total_shared;
+    out->uses_barrier = prog_data.uses_barrier;
+    if (out->shared_bytes)
+        out->preferred_slm = intel_compute_preferred_slm_calc_encode_size(
+            &devinfo,out->shared_bytes,local_size_x,disp.simd_size);
     out->grf_count = prog_data.base.grf_used;
     out->threads_per_tg = disp.threads;
     out->right_mask = disp.right_mask;

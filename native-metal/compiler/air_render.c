@@ -211,9 +211,9 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             v[id] = nir_trim_vector(b,nir_load_var(b,rt),width);
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if (arg->kind == NM_ARG_BUFFER && (standalone || !arg->writable) && t->kind == NM_TY_PTR &&
-            (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 4u)) {
+            (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 7u)) {
             v[id] = nir_imm_int64(b, NM_BUFFER_VA(arg->buffer_index));
-        } else if (!standalone && vs && arg->kind == NM_ARG_ATTRIBUTE) {
+        } else if (!standalone && !program->vertex_fetch && vs && arg->kind == NM_ARG_ATTRIBUTE) {
             // Pull float attributes from two 16-byte slots per vertex in buffer 0.
             if (arg->buffer_index > 1 || t->kind != NM_TY_VECTOR ||
                 (t->bits != 2 && t->bits != 4) || t->elem_type >= m->type_count ||
@@ -221,8 +221,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             nir_def *offset = nir_imul_imm(b,nir_load_vertex_id_zero_base(b),32);
             nir_def *addr = nir_iadd_imm(b,nir_u2u64(b,offset),NM_BUFFER_VA(0)+16*arg->buffer_index);
             v[id] = nir_load_global(b,t->bits,32,addr,.align_mul=16);
-        } else if (standalone && ((vs && arg->kind == NM_ARG_ATTRIBUTE) ||
-                                  (!vs && arg->kind == NM_ARG_VARYING))) {
+        } else if (((standalone || program->vertex_fetch) && vs && arg->kind == NM_ARG_ATTRIBUTE) ||
+                   (standalone && !vs && arg->kind == NM_ARG_VARYING)) {
             unsigned width = t->kind == NM_TY_VECTOR ? t->bits : 1;
             unsigned elem = t->kind == NM_TY_VECTOR ? t->elem_type : arg->type_id;
             if (elem >= m->type_count || (m->types[elem].kind != NM_TY_FLOAT && m->types[elem].kind != NM_TY_HALF) ||
@@ -1430,8 +1430,8 @@ static const unsigned *compile_stage(const struct brw_compiler *compiler,
     return code;
 }
 
-bool nm_compile_render(const nm_air_module_t *vs, const nm_air_module_t *fs,
-                       nm_render_program *p) {
+bool nm_compile_render_with_fetch(const nm_air_module_t *vs, const nm_air_module_t *fs,
+                       bool vertex_fetch, nm_render_program *p) {
     *p = (nm_render_program){0};
     if (vs->stage != NM_AIR_STAGE_VERTEX || fs->stage != NM_AIR_STAGE_FRAGMENT) return false;
     if (!fs->color_count || fs->color_count > 2 || fs->color_slot[0] ||
@@ -1446,6 +1446,7 @@ bool nm_compile_render(const nm_air_module_t *vs, const nm_air_module_t *fs,
     if (!compiler) goto fail;
     compiler->shader_debug_log = compiler->shader_perf_log = quiet;
     p->dev = dev;
+    p->vertex_fetch = vertex_fetch;
     p->vs_code = compile_stage(compiler, vs, p, vs);
     if (!p->vs_code) goto fail;
     p->fs_code = compile_stage(compiler, fs, p, vs);
@@ -1463,6 +1464,11 @@ fail:
     fprintf(stderr,"stage compile: %s\n",p->error);
     nm_render_dispose(p);
     return false;
+}
+
+bool nm_compile_render(const nm_air_module_t *vs, const nm_air_module_t *fs,
+                       nm_render_program *program) {
+    return nm_compile_render_with_fetch(vs,fs,false,program);
 }
 
 void nm_render_dispose(nm_render_program *p) {

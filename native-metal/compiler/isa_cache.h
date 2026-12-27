@@ -3,7 +3,7 @@
 #include "air_to_intel.h"
 
 // Bump for any change to AIR lowering, BRW revision, or dispatch ABI.
-enum { NM_ISA_ABI = 1 };
+enum { NM_ISA_ABI = 2 };
 typedef struct nm_isa_cache nm_isa_cache;
 typedef enum { NM_COMPILED, NM_DISK, NM_MEMORY } nm_isa_source;
 

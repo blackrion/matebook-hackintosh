@@ -14,10 +14,11 @@ enum { SLOTS = 8, MAX_ISA = 4*1024*1024 };
 // Fixed little-endian 7D55 format. Never serialize pointers, padding or timing.
 typedef struct {
     uint32_t magic, abi, pci, size, offset, simd, local[3], push, curbe, scratch,
-             grf, threads, mask, ids, order, max_threads, inline_data, buffers;
+             grf, threads, mask, ids, order, max_threads, inline_data, buffers,
+             shared_bytes, preferred_slm, barrier;
     unsigned char key[32];
 } header;
-_Static_assert(sizeof(header) == 112, "ISA header layout");
+_Static_assert(sizeof(header) == 124, "ISA header layout");
 typedef struct {
     header h;
     unsigned char digest[32];
@@ -112,7 +113,8 @@ static record *compile(const nm_metallib_fn_t *fn, unsigned x, const unsigned ch
         r->h = (header){0x4153494e,NM_ISA_ABI,0x7d55,b.binary_size,b.prog_offset,b.simd_size,
             {b.local_size[0],b.local_size[1],b.local_size[2]},b.push_size,b.curbe_read_length,
             b.scratch_bytes,b.grf_count,b.threads_per_tg,b.right_mask,b.generate_local_id,
-            b.walk_order,b.max_cs_threads,b.uses_inline_data,b.num_buffers,{0}};
+            b.walk_order,b.max_cs_threads,b.uses_inline_data,b.num_buffers,
+            b.shared_bytes,b.preferred_slm,b.uses_barrier,{0}};
         memcpy(r->h.key,key,32);
         memcpy(r->code,b.binary,b.binary_size);
         checksum(r,r->digest);
@@ -173,6 +175,7 @@ bool nm_isa_get(nm_isa_cache *c, const nm_metallib_fn_t *fn, uint32_t x,
             .grf_count=h->grf, .threads_per_tg=h->threads, .right_mask=h->mask,
             .generate_local_id=h->ids, .walk_order=h->order, .max_cs_threads=h->max_threads,
             .uses_inline_data=h->inline_data, .num_buffers=h->buffers,
+            .shared_bytes=h->shared_bytes, .preferred_slm=h->preferred_slm, .uses_barrier=h->barrier,
         };
         ok = out->binary != NULL;
         if (ok) memcpy(out->binary,r->code,h->size);

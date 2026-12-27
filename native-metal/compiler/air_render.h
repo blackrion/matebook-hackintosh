@@ -7,7 +7,7 @@
 typedef struct {
     void *ctx;
     const struct intel_device_info *dev;
-    bool sampled;
+    bool sampled, vertex_fetch;
     bool validated;
     char error[640];
     struct brw_vs_prog_data vs;
@@ -18,6 +18,8 @@ typedef struct {
 } nm_render_program;
 
 // All code and prog_data pointers belong to ctx until nm_render_dispose.
+bool nm_compile_render_with_fetch(const nm_air_module_t *vs, const nm_air_module_t *fs,
+                       bool vertex_fetch, nm_render_program *program);
 bool nm_compile_render(const nm_air_module_t *vs, const nm_air_module_t *fs,
                        nm_render_program *program);
 void nm_render_dispose(nm_render_program *program);

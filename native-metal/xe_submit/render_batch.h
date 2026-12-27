@@ -36,11 +36,13 @@ static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
     return true;
 }
 
-enum scene_kind { LOCAL, SKYLIGHT, PRIMITIVES, BLUR, QC_FLOAT, QC_UINT };
+enum scene_kind { LOCAL, SKYLIGHT, PRIMITIVES, BLUR, VBUF, QC_FX, QC_FLOAT, QC_UINT };
 
 static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper) {
     bool mrt = kind == PRIMITIVES, blur = kind == BLUR;
-    bool quad = kind >= QC_FLOAT || blur, integer = kind == QC_UINT;
+    bool fetch = kind == VBUF || kind == QC_FX;
+    if (fetch != p->vertex_fetch) return 0;
+    bool quad = kind >= QC_FX || blur, integer = kind == QC_UINT;
     uint32_t *dw = (uint32_t *)(mem + BATCH);
     uint8_t *state = mem + STATE;
     const unsigned mocs = 2; // MTL internal WB
@@ -64,12 +66,13 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         *(uint32_t *)(state + TABLE + 4) = SOURCE;
         if (!surface(&dev, state, SOURCE, integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs))
             return 0;
+        bool linear = blur || kind == QC_FX;
         GFX125_SAMPLER_STATE_pack(NULL, state + SAMPLER, &(struct GFX125_SAMPLER_STATE){
-            .MinModeFilter = blur ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
-            .MagModeFilter = blur ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
+            .MinModeFilter = linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
+            .MagModeFilter = linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
             .NonnormalizedCoordinateEnable = blur,
-            .UAddressMinFilterRoundingEnable = blur, .UAddressMagFilterRoundingEnable = blur,
-            .VAddressMinFilterRoundingEnable = blur, .VAddressMagFilterRoundingEnable = blur,
+            .UAddressMinFilterRoundingEnable = linear, .UAddressMagFilterRoundingEnable = linear,
+            .VAddressMinFilterRoundingEnable = linear, .VAddressMagFilterRoundingEnable = linear,
             .TCXAddressControlMode = TCM_CLAMP, .TCYAddressControlMode = TCM_CLAMP,
             .TCZAddressControlMode = TCM_CLAMP,
         });
@@ -181,17 +184,53 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     EMIT(3DSTATE_WM_HZ_OP);
     EMIT(3DSTATE_VF);
     EMIT(3DSTATE_VF_TOPOLOGY, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST);
-    GFX125_3DSTATE_VERTEX_ELEMENTS_pack(NULL, dw++, &(struct GFX125_3DSTATE_VERTEX_ELEMENTS){
-        GFX125_3DSTATE_VERTEX_ELEMENTS_header });
-    GFX125_VERTEX_ELEMENT_STATE_pack(NULL, dw, &(struct GFX125_VERTEX_ELEMENT_STATE){
-        .Valid = true, .SourceElementFormat = ISL_FORMAT_R32G32_UINT,
-        .Component0Control = VFCOMP_STORE_0, .Component1Control = VFCOMP_STORE_0,
-        .Component2Control = VFCOMP_STORE_0, .Component3Control = VFCOMP_STORE_0,
-    });
-    dw += GFX125_VERTEX_ELEMENT_STATE_length;
-    EMIT(3DSTATE_VF_INSTANCING);
-    EMIT(3DSTATE_VF_SGVS, .VertexIDEnable = true, .VertexIDComponentNumber = COMP_2,
-         .InstanceIDEnable = mrt, .InstanceIDComponentNumber = mrt ? COMP_3 : 0);
+    if (fetch) {
+        bool fx = kind == QC_FX;
+        GFX125_3DSTATE_VERTEX_BUFFERS_pack(NULL,dw++,&(struct GFX125_3DSTATE_VERTEX_BUFFERS){
+            GFX125_3DSTATE_VERTEX_BUFFERS_header });
+        GFX125_VERTEX_BUFFER_STATE_pack(NULL,dw,&(struct GFX125_VERTEX_BUFFER_STATE){
+            .BufferPitch = 32, .AddressModifyEnable = true, .MOCS = mocs,
+            .BufferStartingAddress = NM_BUFFER_VA(0), .BufferSize = 32 * (fx ? 4 : 3),
+        });
+        dw += GFX125_VERTEX_BUFFER_STATE_length;
+        struct GFX125_3DSTATE_VERTEX_ELEMENTS ve = { GFX125_3DSTATE_VERTEX_ELEMENTS_header };
+        ve.DWordLength = 1 + 2 * GFX125_VERTEX_ELEMENT_STATE_length - GFX125_3DSTATE_VERTEX_ELEMENTS_length_bias;
+        GFX125_3DSTATE_VERTEX_ELEMENTS_pack(NULL,dw++,&ve);
+        for (unsigned i=0; i<2; i++) {
+            bool wide = fx ? !i : i;
+            GFX125_VERTEX_ELEMENT_STATE_pack(NULL,dw,&(struct GFX125_VERTEX_ELEMENT_STATE){
+                .Valid = true, .SourceElementOffset = 16*i,
+                .SourceElementFormat = wide ? ISL_FORMAT_R32G32B32A32_FLOAT : ISL_FORMAT_R32G32_FLOAT,
+                .Component0Control = VFCOMP_STORE_SRC, .Component1Control = VFCOMP_STORE_SRC,
+                .Component2Control = wide ? VFCOMP_STORE_SRC : VFCOMP_STORE_0,
+                .Component3Control = wide ? VFCOMP_STORE_SRC : VFCOMP_STORE_1_FP,
+            });
+            dw += GFX125_VERTEX_ELEMENT_STATE_length;
+        }
+        EMIT(3DSTATE_VF_INSTANCING, .VertexElementIndex = 0);
+        EMIT(3DSTATE_VF_INSTANCING, .VertexElementIndex = 1);
+        EMIT(3DSTATE_VF_SGVS);
+        if (!fx) {
+            enum { SCISSOR = 768 };
+            GFX125_SCISSOR_RECT_pack(NULL,state+SCISSOR,&(struct GFX125_SCISSOR_RECT){
+                .ScissorRectangleXMin = 37, .ScissorRectangleYMin = 29,
+                .ScissorRectangleXMax = 212, .ScissorRectangleYMax = 196,
+            });
+            EMIT(3DSTATE_SCISSOR_STATE_POINTERS, .ScissorRectPointer = SCISSOR);
+        }
+    } else {
+        GFX125_3DSTATE_VERTEX_ELEMENTS_pack(NULL, dw++, &(struct GFX125_3DSTATE_VERTEX_ELEMENTS){
+            GFX125_3DSTATE_VERTEX_ELEMENTS_header });
+        GFX125_VERTEX_ELEMENT_STATE_pack(NULL, dw, &(struct GFX125_VERTEX_ELEMENT_STATE){
+            .Valid = true, .SourceElementFormat = ISL_FORMAT_R32G32_UINT,
+            .Component0Control = VFCOMP_STORE_0, .Component1Control = VFCOMP_STORE_0,
+            .Component2Control = VFCOMP_STORE_0, .Component3Control = VFCOMP_STORE_0,
+        });
+        dw += GFX125_VERTEX_ELEMENT_STATE_length;
+        EMIT(3DSTATE_VF_INSTANCING);
+        EMIT(3DSTATE_VF_SGVS, .VertexIDEnable = true, .VertexIDComponentNumber = COMP_2,
+             .InstanceIDEnable = mrt, .InstanceIDComponentNumber = mrt ? COMP_3 : 0);
+    }
     EMIT(3DSTATE_VF_SGVS_2);
     // Shader addresses are relative to the instruction base, tables to STATE.
     for (unsigned layer=0; layer < (upper ? 2u : 1u); layer++) {
@@ -215,7 +254,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
              .APIMode = APIMODE_D3D, .MinimumPointWidth = 1, .MaximumPointWidth = 1);
         EMIT(3DSTATE_SF, .ViewportTransformEnable = true, .DerefBlockSize = p->urb.deref_block_size,
              .LineWidth = 1, .PointWidth = 1);
-        EMIT(3DSTATE_RASTER, .CullMode = CULLMODE_NONE, .APIMode = DX101,
+        EMIT(3DSTATE_RASTER, .CullMode = CULLMODE_NONE, .APIMode = DX101, .ScissorRectangleEnable = kind == VBUF,
              .ViewportZNearClipTestEnable = true, .ViewportZFarClipTestEnable = true);
         EMIT(3DSTATE_SBE, .NumberofSFOutputAttributes = p->fs.num_varying_inputs,
              .AttributeActiveComponentFormat = {ACTIVE_COMPONENT_XYZW, ACTIVE_COMPONENT_XYZW},

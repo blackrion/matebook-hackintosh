@@ -9,3 +9,6 @@ clang "${flags[@]}" "${includes[@]}" native-metal/compiler/{air_render,air_to_in
     native-metal/tests/test_isa_cache.c "${objs[@]}" "${libs[@]}" -o "$out/test_isa_cache"
 audit_stage1 "$out/test_isa_cache" isa-cache-
 "$out/test_isa_cache" "$dir" /System/Library/Frameworks/CoreImage.framework/Resources/default.metallib
+xcrun -sdk macosx metal -Wall -Wextra -Werror -c native-metal/tests/slm_reduce.metal -o "$dir/slm.air"
+xcrun -sdk macosx metallib "$dir/slm.air" -o "$dir/slm.metallib"
+"$out/test_isa_cache" "$dir" "$dir/slm.metallib" --slm
