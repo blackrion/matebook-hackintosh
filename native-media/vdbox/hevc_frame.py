@@ -22,12 +22,13 @@ def nal(kind, rbsp):
     sys.stdout.buffer.write(b'\0\0\0\1' + data)
 
 
-ptl = '00000001' + '01' + '0'*30 + '1001' + '0'*44 + '00011110'
+ten = sys.argv[1:] == ['main10']
+ptl = ('00000010' + '001' + '0'*29 if ten else '00000001' + '01' + '0'*30) + '1001' + '0'*44 + '00011110'
 ordering = '0' + ue(1) + ue(0)*2
 nal(32, aligned('0000110000000001' + '1'*16 + ptl + ordering + '000000100'))
 sps = '00000001' + ptl + ue(0) + ue(1) + ue(64)*2 + '0'
-sps += ue(0)*3 + ordering + ue(0) + ue(2) + ue(0) + ue(3) + ue(0)*2
-sps += '0001' + '01110111' + ue(2) + ue(0) + '1'  # PCM only at 32, no filtering
+sps += ue(2 if ten else 0)*2 + ue(0) + ordering + ue(0) + ue(2) + ue(0) + ue(3) + ue(0)*2
+sps += '0001' + ('10011001' if ten else '01110111') + ue(2) + ue(0) + '1'  # PCM only at 32, no filtering
 nal(33, aligned(sps + ue(0) + '00000'))
 pps = ue(0)*2 + '0000000' + ue(0)*3 + '000' + ue(0)*2 + '000000'
 nal(34, aligned(pps + '0101' + '00' + ue(0) + '00'))
@@ -38,5 +39,9 @@ idr = aligned('10' + ue(0) + ue(2) + ue(0))
 for i, lps in enumerate((240, 227, 216, 205)):
     low = (508 if i else 510) - lps - 2
     idr += aligned(f'{low >> 1:08b}')
-    idr += bytes([81])*1024 + bytes([90])*256 + bytes([240])*256
+    for value, count in ((81, 1024), (90, 256), (240, 256)):
+        if ten:
+            idr += int(f'{value*4:010b}'*4, 2).to_bytes(5, 'big')*(count//4)
+        else:
+            idr += bytes([value])*count
 nal(19, idr + aligned('11111110'))  # end_of_slice_segment_flag=1

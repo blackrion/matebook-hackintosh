@@ -7,6 +7,6 @@ typedef struct xe_device xe_device;
 typedef struct xe_job xe_job;
 xe_device *xe_open(void);
 void xe_close(xe_device *);
-xe_job *xe_submit(xe_device *, unsigned index, IOSurfaceRef);
+xe_job *xe_submit(xe_device *, unsigned index, IOSurfaceRef, void *output);
 unsigned xe_poll(xe_job *, bool wait);
 bool xe_finish(xe_job *);

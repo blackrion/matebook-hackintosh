@@ -20,9 +20,19 @@ vdbox=native-media/vdbox
 "$out/test_hcp" > "$out/hcp.bin"
 "${cc[@]}" "$vdbox"/{test_avp_vebox,av1_avp,vebox}.c -o "$out/test_avp_vebox"
 "$out/test_avp_vebox" > "$out/layout.bin"
+"${cc[@]}" "$vdbox"/{test_encode,encode_pak}.c -o "$out/test_encode"
+"$out/test_encode" > "$out/encode.bin"
 if [[ -n ${INTEL_MEDIA_SRC:-} ]]; then
     agnostic=$INTEL_MEDIA_SRC/media_softlet/agnostic
     hw=$agnostic/Xe_M_plus/Xe_LPM_plus/hw
+    # MFX .cpp only uses MOS_ZeroMemory, supplied in the test translation unit.
+    touch "$out/mos_utilities.h"
+    clang++ -std=c++17 -Wall -Wextra -Werror -isystem "$agnostic/common/hw" \
+        -isystem "$agnostic/common/shared/classtrace" -isystem "$hw/vdbox" -I"$out" \
+        "$vdbox/intel_encode.cpp" -o "$out/intel_encode"
+    "$out/intel_encode" > "$out/intel_encode.bin"
+    cmp "$out/intel_encode.bin" "$out/encode.bin"
+    echo 'Intel Xe_LPM_plus AVC PAK 84/84 HEVC Main 122/122 Main10 122/122 DWORD PASS'
     clang++ -std=c++17 -Wall -Wextra -Werror -isystem "$agnostic/common/hw" \
         -isystem "$agnostic/common/shared/classtrace" -isystem "$hw" -isystem "$hw/vdbox" \
         "$vdbox/intel_avp_vebox.cpp" -o "$out/intel_layout"
@@ -36,6 +46,7 @@ if [[ -n ${INTEL_MEDIA_SRC:-} ]]; then
     cmp "$out/intel.bin" "$out/hcp.bin"
     echo 'Intel Xe_LPM_plus HCP + VD_PIPELINE_FLUSH Main 221/221 Main10 221/221 DWORD PASS'
 fi
+echo "e6975301f41c3ba3f19e496baca9850bd5c97d24ef166c19ebb917b458610357  $out/encode.bin" | shasum -a 256 -c -
 # Pinned output from intel_avp_vebox.cpp including reserved fields.
 echo "d4745b141895a09ae289caad693ef0d25133328867ca855801ea73d90c72c1f5  $out/layout.bin" | shasum -a 256 -c -
 # Pinned output from intel_hcp.cpp against 8d86c52, including all reserved words.
@@ -65,10 +76,15 @@ python3 native-media/vdbox/verify.py "$out" ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC
 "$out/vt_reference" av1 | tee "$out/av1.log"
 python3 "$vdbox/hevc_frame.py" > "$out/frame.265"
 "$out/vt_reference" hevc < "$out/frame.265" | tee "$out/hevc.log"
+python3 "$vdbox/hevc_frame.py" main10 > "$out/main10.265"
+python3 "$vdbox/verify_encode.py" "$out"
+"$out/vt_reference" < "$out/pak-frame.264" | tee "$out/pak-avc.log"
+"$out/vt_reference" hevc < "$out/pak-frame.265" | tee "$out/pak-hevc.log"
+"$out/vt_reference" main10 < "$out/pak-main10.265" | tee "$out/pak-main10.log"
 "${cc[@]}" -Iintelxe-mtl/kernel/IntelXe/uapi native-media/xe_media/media_engines_live.c \
     -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/media"
-otool -L "$out"/{test,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,media} | tee "$out/deps"
-nm -u "$out"/{test,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,media} > "$out/imports"
+otool -L "$out"/{test,test_encode,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,media} | tee "$out/deps"
+nm -u "$out"/{test,test_encode,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,media} > "$out/imports"
 deny='libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCompiler'
 if grep -Ei "$deny|_MTL" "$out/deps" "$out/imports"; then exit 1; fi
 cache=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h

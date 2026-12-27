@@ -9,7 +9,7 @@ out=$(mktemp -d "$root/avd.XXXXXXXX")
 echo "Evidence $out"
 ./hacktion counters | tee "$out/before"
 src=native-media/avd_driver
-pack=(native-media/vdbox/{hevc_hcp,xe_lpm,av1_avp,vebox}.c)
+pack=(native-media/vdbox/{encode_pak,hevc_hcp,xe_lpm,av1_avp,vebox}.c)
 cc=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
     -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi
     -framework CoreFoundation -framework IOSurface -framework IOKit)
@@ -69,5 +69,10 @@ PY
 grep -q "0 leaks for 0 total leaked bytes" "$out/live"
 test "$(grep -c "GT1 VCS0 Schedule" "$out/live")" = 10
 test "$(grep -c "GT1 VECS0 Schedule" "$out/live")" = 10
+for format in NV12 P010; do
+    for route in ENC PAK HEVC; do
+        test "$(grep -c "GT1 VCS0 $route $format input unchanged" "$out/live")" = 5
+    done
+done
 grep -Fx "live round 10/10 released" "$out/live"
 exit "$status"

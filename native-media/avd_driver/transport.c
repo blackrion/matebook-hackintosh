@@ -10,7 +10,7 @@
 
 #include "transport.h"
 
-enum { BATCH = 0x100000, IMAGE = 0x200000 };
+enum { BATCH = 0x100000, IMAGE = 0x200000, OUTPUT = 0x300000 };
 struct xe_device {
     io_connect_t client;
     struct drm_xe_engine_class_instance targets[2];
@@ -105,8 +105,8 @@ static bool bind_pages(io_connect_t client, uint32_t vm, void *cpu, uint64_t gpu
     return request(client, DRM_IOCTL_XE_VM_BIND, &b);
 }
 
-xe_job *xe_submit(xe_device *d, unsigned index, IOSurfaceRef s) {
-    if (index > 1 || d->failed) return NULL;
+xe_job *xe_submit(xe_device *d, unsigned index, IOSurfaceRef s, void *output) {
+    if (index > 1 || (output && index) || d->failed) return NULL;
     xe_job *j = calloc(1, sizeof(*j));
     if (!j) return NULL;
     j->device = d;
@@ -130,7 +130,12 @@ xe_job *xe_submit(xe_device *d, unsigned index, IOSurfaceRef s) {
     const uint64_t done = 0x7d55000012345678ull + index;
     j->done = done;
     j->fence = (volatile uint64_t *)((char *)page + 128);
-    if (!media_batch(page, IMAGE, IMAGE + IOSurfaceGetBytesPerRowOfPlane(s, 0)*64, y, uv) ||
+    // Encode replay maps input pages but targets only a separate raw page.
+    // No caller-provided commands or addresses enter the executable batch.
+    uint64_t store = output ? OUTPUT : IMAGE;
+    uint64_t post = output ? OUTPUT + 8 : IMAGE + IOSurfaceGetBytesPerRowOfPlane(s, 0)*64;
+    if (!media_batch(page, store, post, y, uv) ||
+        (output && !bind_pages(client, vm.vm_id, output, OUTPUT, 4096)) ||
         !bind_pages(client, vm.vm_id, page, BATCH, 4096) ||
         !bind_pages(client, vm.vm_id, base, IMAGE, IOSurfaceGetAllocSize(s))) goto fail;
     struct drm_xe_sync sync = {.type = DRM_XE_SYNC_TYPE_USER_FENCE,

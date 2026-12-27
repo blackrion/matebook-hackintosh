@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "xe_avd.h"
+#include "../vdbox/encode_pak.h"
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,8 +23,11 @@ static void check_batch(avd_table *a, void *d, void *ctx, unsigned k, bool ten) 
     uint32_t words[MFX_SHORT_WORDS];
     REQUIRE(!mfx_picture(words, MFX_LONG_WORDS-1, 1, 0));
     size_t n;
-    if (k == 4) n = av1_avp(words, MFX_SHORT_WORDS, 1ull << 32, ten ? 10 : 8);
-    else if (k == 5) n = vebox(words, MFX_SHORT_WORDS, 1ull << 32, ten ? VE_P010 : VE_NV12, false);
+    if (k == 1 || k == 2 || k == 4)
+        n = encode_pak(words, MFX_SHORT_WORDS, k != 4 ? PAK_AVC : ten ? PAK_MAIN10 : PAK_MAIN,
+                       64, 64, k == 1 ? 0 : k == 2 ? 51 : 26);
+    else if (k == 5) n = av1_avp(words, MFX_SHORT_WORDS, 1ull << 32, ten ? 10 : 8);
+    else if (k == 6) n = vebox(words, MFX_SHORT_WORDS, 1ull << 32, ten ? VE_P010 : VE_NV12, false);
     else n = k == 3 ? hevc_hcp(words, MFX_LONG_WORDS, (hcp_picture){
         1ull << 32, ten ? 10u : 8u, ten ? MAIN10_BYTES : MAIN_BYTES}) :
         mfx_picture(words, MFX_LONG_WORDS, 1, 0);
@@ -37,8 +41,10 @@ static void check_batch(avd_table *a, void *d, void *ctx, unsigned k, bool ten) 
     p.key++;
     REQUIRE(get(d, &p) == 5);
     printf("offline AVD %s %zu/%zu DWORD PASS\n",
-           k == 4 ? (ten ? "AVP P010" : "AVP NV12") :
-           k == 5 ? (ten ? "VEBOX P010" : "VEBOX NV12") :
+           k == 1 ? "AVC ENC" : k == 2 ? "AVC PAK" :
+           k == 4 ? (ten ? "HEVC Encode Main10" : "HEVC Encode Main") :
+           k == 5 ? (ten ? "AVP P010" : "AVP NV12") :
+           k == 6 ? (ten ? "VEBOX P010" : "VEBOX NV12") :
            k == 3 ? (ten ? "Main10" : "Main") : "AVC", n, n);
 }
 
@@ -63,19 +69,22 @@ static void exercise(bool live, bool early, bool ten) {
     REQUIRE(a->create_driver(&d, &args) == 5 && !d);
     args.selector = 0;
     REQUIRE(!a->create_driver(&d, &args) && d);
-    avd_context_prefix desc[6] = {
+    avd_context_prefix desc[7] = {
         {.kind=1, .variant=512}, {.kind=32, .variant=64},
         {.kind=32, .variant=128}, {.kind=1, .variant=2048},
+        {.kind=32, .variant=XE_HEVC_ENCODE},
         {.kind=1, .variant=XE_AV1_LAYOUT}, {.kind=1, .variant=XE_VEBOX_LAYOUT}
     };
-    void *ptrs[6], *ctx[6] = {0};
-    for (unsigned i = 0; i < 6; i++) {
+    void *ptrs[7], *ctx[7] = {0};
+    for (unsigned i = 0; i < 7; i++) {
         ptrs[i] = &desc[i];
         desc[i].width = desc[i].height = 64;
     }
     if (!live) desc[0].width = desc[0].height = 16;
-    avd_pointer_list descriptors = {.count=6, .items=ptrs};
+    avd_pointer_list descriptors = {.count=7, .items=ptrs};
     xe_init init = {&descriptors, ctx};
+    desc[2].width = 0;
+    REQUIRE(a->create_contexts(d, &init) == 5 && !ctx[0]);
     desc[2].width = 7681;
     REQUIRE(a->create_contexts(d, &init) == 5 && !ctx[0]);
     desc[2].width = 7680;
@@ -90,10 +99,27 @@ static void exercise(bool live, bool early, bool ten) {
     desc[2].kind--;
     if (live) {
         REQUIRE(a->create_contexts(d, &init) == 4 && !ctx[0]);
-        descriptors.count = 4;
+        descriptors.count = 5;
     }
     REQUIRE(!a->create_contexts(d, &init));
+    avd_pointer_list boundary = {.count=descriptors.count, .items=ctx};
+    REQUIRE(!((xe_list_op)a->delete_contexts)(d, &boundary));
+    desc[2].width = desc[2].height = 64;
+    REQUIRE(!a->create_contexts(d, &init));
     for (unsigned i = 0; i < descriptors.count; i++) REQUIRE(ctx[i]);
+    for (unsigned k = 1; k <= 4; k++) {
+        if (k == 3) continue;
+        xe_param qp = {.context=ctx[k], .key=XE_QP};
+        REQUIRE(!((xe_parameter)a->get_context)(d, &qp) && qp.value == 26);
+        qp.value = k == 1 ? 0 : k == 2 ? 51 : 26;
+        REQUIRE(!((xe_parameter)a->set_context)(d, &qp));
+        unsigned valid = qp.value;
+        qp.value = 52;
+        REQUIRE(((xe_parameter)a->set_context)(d, &qp) == 5);
+        qp.value = UINT32_MAX;
+        REQUIRE(((xe_parameter)a->set_context)(d, &qp) == 5);
+        REQUIRE(!((xe_parameter)a->get_context)(d, &qp) && qp.value == valid);
+    }
     xe_param p = {.key=1, .value=9};
     REQUIRE(!((xe_parameter)a->set_driver)(d, &p));
     p.context = ctx[0];
@@ -161,18 +187,38 @@ static void exercise(bool live, bool early, bool ten) {
     REQUIRE(a->query_status(d, &list) == 5 && entries[0].status == 3);
     uint8_t *base = IOSurfaceGetBaseAddress(s);
     if (ten) REQUIRE(a->schedule(d, &commands, &outputs) == 5 && !token);
-    for (unsigned i = 0; i < (live ? 2u : ten ? 3u : 6u); i++) {
-        unsigned k = live ? (ten || i ? 3 : 0) : (ten ? 3+i : i);
+    if (live || ten) {
+        cmd.context = ctx[1];
+        cmd.kind = desc[1].kind;
+        cmd.variant = desc[1].variant;
+        if (live) REQUIRE(!((xe_release)a->release_raw)(d, 5));
+        REQUIRE(a->schedule(d, &commands, &outputs) == 5 && !token);
+        if (live) {
+            r.bytes = 4095;
+            REQUIRE(!((xe_alloc)a->allocate_raw)(d, &r));
+            REQUIRE(a->schedule(d, &commands, &outputs) == 5 && !token);
+            REQUIRE(!((xe_release)a->release_raw)(d, 5));
+            r.bytes = 4096;
+            REQUIRE(!((xe_alloc)a->allocate_raw)(d, &r));
+        }
+    }
+    const unsigned routes[] = {ten ? 3u : 0u, 3, 1, 2, 4};
+    for (unsigned i = 0; i < (live ? 5u : ten ? 4u : 7u); i++) {
+        unsigned k = live ? routes[i] : (ten ? 3+i : i);
+        bool encode = desc[k].kind == 32;
         cmd.context = ctx[k];
         cmd.kind = desc[k].kind;
         cmd.variant = desc[k].variant;
-        transfer.engine = live ? (i ? XE_VEBOX : XE_MFX) :
-            (k == 1 || k == 5 ? XE_VEBOX : k == 2 ? XE_RENDER : XE_MFX);
-        if (!live && k >= 4) {
+        transfer.engine = (live ? i == 1 : k == 6) ? XE_VEBOX : XE_MFX;
+        if (encode || (!live && k >= 5)) {
             uint32_t engine = transfer.engine;
             transfer.engine = XE_RENDER;
             REQUIRE(a->schedule(d, &commands, &outputs) == 5);
             transfer.engine = engine;
+        }
+        if (live && encode) {
+            REQUIRE(!((uintptr_t)raw[0] & 4095) && raw[0] != base);
+            memset(raw[0], 0xcc, 4096);
         }
         avd_command tail = cmd;
         cmd.next = live ? NULL : &tail;
@@ -181,6 +227,7 @@ static void exercise(bool live, bool early, bool ten) {
         REQUIRE(!IOSurfaceUnlock(s, 0, NULL));
         REQUIRE(!a->schedule(d, &commands, &outputs) && token);
         cmd.next = NULL;
+        if (live && encode) REQUIRE(((xe_release)a->release_raw)(d, 5) == 5);
         if (early) break;
         entries[0] = (avd_status_entry){.event=token, .engine=transfer.engine};
         REQUIRE(!a->query_status(d, &list));
@@ -190,11 +237,26 @@ static void exercise(bool live, bool early, bool ten) {
         REQUIRE(!a->query_status(d, &list) && entries[0].status == 1 && entries[1].status == 1);
         entries[1] = entries[0];
         if (!live) {
-            if (cmd.kind == 1) check_batch(a, d, ctx[k], k, ten);
+            check_batch(a, d, ctx[k], k, ten);
             continue;
         }
         uint8_t expected[XE_P010_BYTES];
         memset(expected, 0xa5, size);
+        if (encode) {
+            uint8_t output[4096];
+            memset(output, 0xcc, sizeof output);
+            uint32_t marker = 0x24365870;
+            uint64_t stamp = 0x9182736455463728ull;
+            memcpy(output, &marker, 4);
+            memcpy(output+8, &stamp, 8);
+            REQUIRE(!memcmp(raw[0], output, sizeof output));
+            REQUIRE(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+            REQUIRE(base == IOSurfaceGetBaseAddress(s) && !memcmp(base, expected, size));
+            REQUIRE(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+            printf("GT1 VCS0 %s %s input unchanged %zu bytes PAT3 output 4096/4096 store=%08x post=%016llx\n",
+                   k == 1 ? "ENC" : k == 2 ? "PAK" : "HEVC", ten ? "P010" : "NV12", size, marker, stamp);
+            continue;
+        }
         uint32_t store = 0x24365870u + i;
         uint64_t post = 0x9182736455463728ull + i;
         memcpy(expected, &store, 4);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "transport.h"
+#include "../vdbox/encode_pak.h"
 #include "../vdbox/av1_avp.h"
 #include "../vdbox/vebox.h"
 #include "../vdbox/hevc_hcp.h"
@@ -32,6 +33,7 @@ struct event {
     unsigned status;
     IOSurfaceRef surface;
     xe_job *job;
+    bool uses_output;
     event *next;
 };
 typedef struct {
@@ -40,7 +42,7 @@ typedef struct {
     xe_caps caps;
     driver *drivers;
 } state;
-typedef struct { void *items[XE_LIMIT]; } pool;
+typedef struct { void *items[XE_LIMIT]; size_t bytes; } pool;
 struct driver {
     state *parent;
     driver *next;
@@ -91,11 +93,17 @@ static int allocate_raw(void *handle, xe_raw *r) {
     pool *p = &d->raw[r->type != 0];
     if (p->items[0]) return 5;
     for (unsigned i = 0; i < r->count; i++) {
-        if (!(p->items[i] = calloc(1, r->bytes))) {
+        if (r->type == 5) {
+            void *page = NULL;
+            if (!posix_memalign(&page, 4096, r->bytes))
+                p->items[i] = memset(page, 0, r->bytes);
+        } else p->items[i] = calloc(1, r->bytes);
+        if (!p->items[i]) {
             while (i) { --i; free(p->items[i]); p->items[i] = NULL; }
             return 7;
         }
     }
+    p->bytes = r->bytes;
     memcpy(r->items, p->items, sizeof(void *) * r->count);
     return 0;
 }
@@ -105,6 +113,8 @@ static int release_raw(void *handle, uint32_t type) {
     if (!d || (type && type != 5)) return 5;
     pool *p = &d->raw[type != 0];
     if (!p->items[0]) return 5;
+    if (type == 5)
+        for (event *e = d->events; e; e = e->next) if (e->job && e->uses_output) return 5;
     for (unsigned i = 0; i < XE_LIMIT; i++) free(p->items[i]);
     *p = (pool){0};
     return 0;
@@ -142,6 +152,12 @@ static int release_texture(void *handle, uint32_t type) {
 
 static int init(context *c, const avd_context_prefix *p) {
     if (!p || !p->width || !p->height || p->width > 7680 || p->height > 4320) return 5;
+    if (p->kind == 0x20) {
+        if (p->variant != 0x40 && p->variant != 0x80 && p->variant != XE_HEVC_ENCODE) return 4;
+        c->value = 26;
+        c->desc = *p;
+        return 0;
+    }
     // Private layout probes. Never advertise these as observed Apple routes.
     if (p->kind == 1 && (p->variant == XE_AV1_LAYOUT || p->variant == XE_VEBOX_LAYOUT)) {
         if (c->owner->device || p->width != 64 || p->height != 64) return 4;
@@ -164,8 +180,16 @@ static int execute(context *c, const avd_command *cmd, void **out) {
     if (!e) return 7;
     e->source = lookup(d, t->engine);
     if (d->device) {
-        e->job = xe_submit(d->device, t->engine == XE_VEBOX, t->surface);
+        e->uses_output = c->desc.kind == 0x20;
+        e->job = xe_submit(d->device, t->engine == XE_VEBOX, t->surface,
+                           e->uses_output ? d->raw[1].items[0] : NULL);
         if (!e->job) { free(e); return 1; }
+    } else if (c->desc.kind == 0x20) {
+        pak_codec codec = c->desc.variant != XE_HEVC_ENCODE ? PAK_AVC :
+            IOSurfaceGetPixelFormat(t->surface) == XE_P010 ? PAK_MAIN10 : PAK_MAIN;
+        c->words = encode_pak(c->offline, MFX_SHORT_WORDS, codec,
+                              c->desc.width, c->desc.height, c->value);
+        if (!c->words) { free(e); return 5; }
     } else if (c->desc.kind == 1) {
         // Synthetic CPU-only fragments. Never exposed to the live transport.
         const unsigned depth = IOSurfaceGetPixelFormat(t->surface) == XE_P010 ? 10 : 8;
@@ -266,7 +290,13 @@ static int schedule(void *handle, avd_pointer_list *l, avd_pointer_list *out) {
             unsigned k = 1;
             while (k <= 27 && d->textures[k] != t->surface) k++;
             if (k > 27) return 5;
-            if (c->desc.variant == XE_AV1_LAYOUT || c->desc.variant == XE_VEBOX_LAYOUT) {
+            if (c->desc.kind == 0x20) {
+                if (t->engine != XE_MFX || c->desc.width != 64 || c->desc.height != 64) return 5;
+                if (d->device) {
+                    if (!d->raw[1].items[0] || d->raw[1].bytes < 4096) return 5;
+                } else if (c->desc.variant != XE_HEVC_ENCODE &&
+                           IOSurfaceGetPixelFormat(t->surface) == XE_P010) return 5;
+            } else if (c->desc.variant == XE_AV1_LAYOUT || c->desc.variant == XE_VEBOX_LAYOUT) {
                 if (t->engine != (c->desc.variant == XE_AV1_LAYOUT ? XE_MFX : XE_VEBOX)) return 5;
             } else if (IOSurfaceGetPixelFormat(t->surface) == XE_P010 &&
                 (c->desc.kind != 1 || c->desc.variant != 0x800)) return 5;
@@ -325,6 +355,7 @@ static int parameter(driver *d, xe_param *p, bool local, bool set) {
             else return 5;
             return 0;
         }
+        if (set && (*slot)->desc.kind == 0x20 && p->value > 51) return 5;
         value = &(*slot)->value;
     }
     if (p->key != 1) return 5;

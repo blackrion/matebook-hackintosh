@@ -8,6 +8,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "Failed: %s\n", #x); exit(1); } } while (0)
 #define VT_OK(x) do { OSStatus err = (x); if (err) { fprintf(stderr, "%s: %d\n", #x, (int)err); exit(1); } } while (0)
 
+static bool ten;
 static unsigned width = 16, luma = 81, cb_value = 90;
 
 static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flags,
@@ -19,20 +20,22 @@ static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flag
     }
     (void)pts; (void)duration;
     CHECK(!status && !(flags & kVTDecodeInfo_FrameDropped) && image);
-    CHECK(CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    CHECK(CVPixelBufferGetPixelFormatType(image) == (ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange));
     CHECK(CVPixelBufferGetPlaneCount(image) == 2);
     VT_OK(CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
     for (size_t p = 0; p < 2; p++) {
         size_t n = width >> p, stride = CVPixelBufferGetBytesPerRowOfPlane(image, p);
         const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, p);
-        CHECK(base && stride >= width && CVPixelBufferGetWidthOfPlane(image, p) == n &&
+        CHECK(base && stride >= width*(ten ? 2 : 1) && CVPixelBufferGetWidthOfPlane(image, p) == n &&
               CVPixelBufferGetHeightOfPlane(image, p) == n);
         for (size_t y = 0; y < n; y++)
-            for (size_t x = 0; x < width; x++)
-                if (base[y*stride+x] != (p ? (x & 1 ? 240 : cb_value) : luma)) {
-                    fprintf(stderr, "plane %zu (%zu,%zu) got %u\n", p, x, y, base[y*stride+x]);
+            for (size_t x = 0; x < width; x++) {
+                unsigned sample = ten ? ((const uint16_t *)(base+y*stride))[x] : base[y*stride+x];
+                if (sample != (p ? (x & 1 ? 240 : cb_value) : luma)*(ten ? 256 : 1)) {
+                    fprintf(stderr, "plane %zu (%zu,%zu) got %u\n", p, x, y, sample);
                     exit(1);
                 }
+            }
     }
     VT_OK(CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly));
     ++*(unsigned *)ctx;
@@ -40,8 +43,9 @@ static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flag
 
 int main(int argc, char **argv) {
     bool av1 = argc == 2 && !strcmp(argv[1], "av1");
-    CHECK(av1 || argc == 1 || (argc == 2 && !strcmp(argv[1], "hevc")));
-    uint8_t bytes[6232];
+    ten = argc == 2 && !strcmp(argv[1], "main10");
+    CHECK(ten || av1 || argc == 1 || (argc == 2 && !strcmp(argv[1], "hevc")));
+    uint8_t bytes[7768];
     size_t n = av1 ? sizeof av1_obu : fread(bytes, 1, sizeof bytes, stdin);
     if (av1) memcpy(bytes, av1_obu, n);
     else CHECK(feof(stdin) && !ferror(stdin));
@@ -65,7 +69,7 @@ int main(int argc, char **argv) {
         CFRelease(ext); CFRelease(atoms); CFRelease(data);
     } else if (argc == 2) {
         width = 64;
-        CHECK(n == 6231);
+        CHECK(n == (ten ? 7767u : 6231u));
         const uint8_t *sets[] = {bytes+4, bytes+31, bytes+63};
         const size_t sizes[] = {23, 28, 7};
         offset = 74;
@@ -98,7 +102,7 @@ int main(int argc, char **argv) {
     const void *values[] = {value, kCFBooleanTrue};
     CFDictionaryRef spec = CFDictionaryCreate(NULL, keys, values, av1 ? 2 : 1,
             &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    int32_t format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    int32_t format = ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &format);
     key = kCVPixelBufferPixelFormatTypeKey;
     value = number;
@@ -139,6 +143,7 @@ int main(int argc, char **argv) {
     VTDecompressionSessionInvalidate(session);
     CHECK(count == 1);
     if (av1) puts("VT AV1 Main 64x64 420v Y=82 Cb=91 Cr=240 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
+    else if (ten) puts("VT HEVC Main10 x420 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
     else if (width == 64) puts("VT HEVC Main 64x64 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
     else puts("VT reference 411B -> 420v 16x16 Y 256/256 Cb 64/64 Cr 64/64 PASS");
     if (hw) CFRelease(hw);

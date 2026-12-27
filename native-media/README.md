@@ -1,3 +1,52 @@
+# Stage 2j · Media 13.00 AVC PAK 与 HEVC Encode
+
+**25G342 本机通过 328/328 DWORD 离线对照、三份 VT 参考帧和 50 次 GT1 MI 回放。
+严格 dyld 审计仍返回 2。** 真机只验证映射、标记写回与事件生命周期。没有提交编码或解码包，
+没有生成硬件码流，也没有验证系统自动发现。
+
+### 离线核验
+
+按 Stage 2h 的命令复验。设置 `INTEL_MEDIA_SRC` 指向 Intel media-driver
+`8d86c52ce485cf134c6a6da919743273d1e34cdb` 以重编 [字段对照程序](vdbox/intel_encode.cpp)，
+未设置时仅核对该版本输出的固定 SHA-256。本机 run.UEV4IyZz 使用 Intel 源码及 gmmlib 9bb7b2c。
+[打包器](vdbox/encode_pak.c) 参照
+[MFX 头文件](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_hwcmd_xe_lpm_plus.h)、
+[MFX 构造函数](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_hwcmd_xe_lpm_plus.cpp)
+和 [HCP 头文件](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_hcp_hwcmd_xe_lpm_plus.h)。
+对照包含构造默认值、保留位、有效位长、仿竞争标志、跳过字节和填充。
+
+|QP 26 单 I 片|PIPE_MODE_SELECT|IMG/PIC|FQM|SLICE|INSERT（含负载）|合计 DWORD|
+|---|---:|---:|---:|---:|---:|---:|
+|AVC Baseline 16×16|5|21|34|11|5+4+4|84/84|
+|HEVC Main 64×64|7|41|34|13|8+10+5+4|122/122|
+|HEVC Main10 64×64|7|41|34|13|8+10+5+4|122/122|
+
+- 仅覆盖平坦 4×4 帧内 FQM 和上述状态片段，缺少完整资源及 MB/CTU 编码对象，禁止提交。
+  [核验脚本](vdbox/verify_encode.py) 从实际 INSERT 还原 AVC SPS/PPS 或 HEVC VPS/SPS/PPS
+  及 IDR 片头，执行仿竞争插入，接上独立参考样本的 PCM 数据。三帧分别与参考的
+  411、6231、7767 字节完全一致。VT 请求关闭硬件解码，420v 和 x420 全部像素通过，
+  Main10 的十位 Y/Cb/Cr 为 324/360/960。结论限于这些样本。
+- 私有 XE_REPLAY 的 AVC ENC 0x20/0x40 与 PAK 0x20/0x80 共用离线打包器。
+  HEVC Encode 使用私有 0x20/XE_HEVC_ENCODE，不填入 Apple 能力表。
+  QP 默认 26，覆盖 0..51，拒绝 52 和 UINT32_MAX。描述符接受 7680×4320，拒绝零尺寸和越界。
+  回放限定 64×64。独立 HEVC 打包器按 32 对齐，覆盖 8K 边界。AVC 按 16 对齐，
+  宽高减一及下一片纵坐标受 8 位字段限制，最多 256×255 宏块且总数不超过 36864，
+  拒绝 8K。AVC 离线仅接收 NV12，P010 在 AVC 真机路径只测传输。
+
+### 本机回放与预检
+
+- avd.vDugBA4H 连续 10 轮交替 NV12/P010，每轮原有 VCS0 和 VECS0 各一次，
+  新增 VCS0 ENC、PAK、HEVC 各一次。输入 IOSurface 与 type 5 首个独立输出页通过
+  PAT3 MAP_USERPTR 绑定。仅执行 MI_STORE_DATA_IMM、MI_FLUSH_DW 和 user_fence。
+  QueryEvents 后逐字节核对输入未变及输出 4096 字节（偏移 0 和 8 为标记）。
+  MI 未读取输入像素。缺页、短页、在途释放均被拒绝。
+- ASan/UBSan 离线通过，离线及真机 leaks 均为 0。dispatch_faults=0x22、
+  missed_irq=0、hang=1/2、stall=0/2 前后不变。仓库单测 7/7，原 AVC/HCP/AVP/VEBOX 对照通过。
+- review.XvyvItxj 临时 USB 预检通过，复核 ad-hoc 签名、双导出、依赖、四组编码回放及校验和。
+  临时路径信任值为 0。未安装或写 USB。
+- build_stage2_media.sh 的直接依赖和导入通过。严格 dyld 审计中，空 IOKit 程序与媒体宿主
+  匹配的 16 个映像逐行相同，additional.hits 为空。保留失败状态，不能宣称进程零加载相关系统映像。
+
 # Stage 2i · Media 13.00 AV1 AVP 与 VEBOX
 
 **25G342 本机实测通过 914 DWORD 离线对照、VT AV1 软件参考解码和 AVD 20 次 MI 回读。严格 dyld 审计仍失败。**
