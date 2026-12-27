@@ -78,9 +78,9 @@ def opened(r, key, t):
     entry = r[key]['opens'].get(t)
     return f"{entry['kr']}/{entry['errno']}" if entry else 'unmatched'
 
-print('profile | IOAccel 0/1/2/5 (kr/errno) | IntelXe 0 | IOSurfaceRoot 0 | surface ID | Metal / ID | read | dlopen')
+print('profile | IOAccel 0/1/2/5/6/8 (kr/errno) | IntelXe 0 | IOSurfaceRoot 0 | surface ID | Metal / ID | read | dlopen')
 for name, r in reports.items():
-    acc = ' '.join(opened(r, 'IOAccelerator', t) for t in '0125')
+    acc = ' '.join(opened(r, 'IOAccelerator', t) for t in '012568')
     m, d, s = r['metal'], r['mapping'], r['surface']
     print(name, acc, opened(r, 'IntelXe', '0'), opened(r, 'IOSurfaceRoot', '0'),
           f"{s['id']} errno={s['errno']}", f"{m['name']} / {m['registryID']} errno={m['errno']}",

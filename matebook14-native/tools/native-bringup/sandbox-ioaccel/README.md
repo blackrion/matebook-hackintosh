@@ -27,7 +27,7 @@ mapping 先以 O_RDONLY 打开文件，再用 RTLD_NOW | RTLD_LOCAL 加载，可
 
 ## 25G342 本机记录
 
-| 档位 | IOAccelerator 0/1/2/5 | IntelXe 0 | IOSurfaceRoot 0 / 分配 | Metal | 插件读取 / dlopen |
+| 档位 | IOAccelerator 0/1/2/5/6/8 | IntelXe 0 | IOSurfaceRoot 0 / 分配 | Metal | 插件读取 / dlopen |
 |---|---|---|---|---|---|
 | unsandboxed | 全部 0 | 0 | 0 / 成功 | Intel Arc Graphics | 成功 / 成功 |
 | app-sandbox | 全部 0xe00002e2 | 0xe00002e2 | 0xe00002e2 / 失败 | nil | 拒绝 / blocked by sandbox |
@@ -37,3 +37,9 @@ mapping 先以 O_RDONLY 打开文件，再用 RTLD_NOW | RTLD_LOCAL 加载，可
 与该服务一致，实际加载了 NVMTLDriver 和 libvulkan_intel.dylib。这是现役旧栈的结果。
 以 IOServiceOpen 的 kr、API 返回值和 dlerror 为准。errno 为调用前清零后的即时快照，
 成功时也可能非零。属性为 null 只表示未取到。脚本成功表示采集完成，无法据此签收原生图形栈。
+
+2026-12-27 在 25G342 重测。type 5（Device）、6（Shared）、8（CommandQueue）
+各自独立打开并立即关闭，成功项的 close_kr 均为 0。IOAccelerator 的 registryID
+为 4294968690。WebKit-like 的 YES 分支在 sandbox_apply 阶段返回 71
+（Operation not permitted），表中数据来自 NO 分支。未发送资源创建或命令提交消息，
+连接成功无法证明现役服务实现了对应的原生 UserClient 协议。

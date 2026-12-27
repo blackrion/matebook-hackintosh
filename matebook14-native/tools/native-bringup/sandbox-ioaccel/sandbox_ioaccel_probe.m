@@ -111,7 +111,7 @@ int main(int argc, const char *argv[]) {
         NSString *mode = argc == 2 ? @(argv[1]) : nil;
         NSMutableDictionary *report = [NSMutableDictionary dictionary];
         if (!mode || [mode isEqual:@"io"]) {
-            report[@"IOAccelerator"] = service(@"IOAccelerator", @[@0, @1, @2, @5]);
+            report[@"IOAccelerator"] = service(@"IOAccelerator", @[@0, @1, @2, @5, @6, @8]);
             report[@"IntelXe"] = service(@"IntelXe", @[@0]);
             report[@"IOSurfaceRoot"] = service(@"IOSurfaceRoot", @[@0]);
         }
