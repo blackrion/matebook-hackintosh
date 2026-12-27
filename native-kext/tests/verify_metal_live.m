@@ -28,16 +28,7 @@ static id<MTLComputePipelineState> computePSO(id<MTLDevice> d,id<MTLFunction> f)
     return p;
 }
 
-static int compute(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
-    id<MTLFunction> fn = [library(d, @"vec_add") newFunctionWithName:@"vec_add"];
-    uint64_t start=now();
-    id<MTLComputePipelineState> p = computePSO(d,fn);
-    uint64_t mid=now();
-    id<XeISA> hot=(id)computePSO(d,fn);
-    uint64_t end=now();
-    printf("Compute first=%llu ns hot=%llu ns\n",mid-start,end-mid);
-    CHECK(p && p.threadExecutionWidth == 16 && (archive || end-mid < 100000));
-    CHECK([[hot xeCode:MTLFunctionTypeKernel] isEqual:[(id<XeISA>)p xeCode:MTLFunctionTypeKernel]]);
+static int runCompute(id<MTLDevice> d,id<MTLCommandQueue> q,BOOL live,id<MTLComputePipelineState> p) {
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     CHECK(e);
@@ -62,6 +53,19 @@ static int compute(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
     for (unsigned j = 1; j <= 4096; j++) CHECK(out[j] == j * .25f + (j % 73) * 2.f);
     puts("Compute 4096/4096 exact");
     return 0;
+}
+
+static int compute(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
+    id<MTLFunction> fn = [library(d, @"vec_add") newFunctionWithName:@"vec_add"];
+    uint64_t start=now();
+    id<MTLComputePipelineState> p = computePSO(d,fn);
+    uint64_t mid=now();
+    id<XeISA> hot=(id)computePSO(d,fn);
+    uint64_t end=now();
+    printf("Compute first=%llu ns hot=%llu ns\n",mid-start,end-mid);
+    CHECK(p && p.threadExecutionWidth == 16 && (archive || end-mid < 100000));
+    CHECK([[hot xeCode:MTLFunctionTypeKernel] isEqual:[(id<XeISA>)p xeCode:MTLFunctionTypeKernel]]);
+    return runCompute(d,q,live,p);
 }
 
 // Tile4 is stored as opaque 128-byte x 32-row tiles in the IOSurface.
@@ -144,31 +148,8 @@ static int consume(char *service, BOOL tiled) {
     return status;
 }
 
-static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled, char *service, unsigned scene) {
-    MTLPixelFormat format = tiled ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
-    id<MTLLibrary> lib = library(d, (@[@"tri_render",@"tex_blend",@"compositor"])[scene]);
-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:(@[@"tri_vs",@"tex_vs",@"composite_vs"])[scene]];
-    pd.fragmentFunction = [lib newFunctionWithName:(@[@"tri_fs",@"tex_fs",@"composite_fs"])[scene]];
-    pd.colorAttachments[0].pixelFormat = format;
-    if (scene) {
-        MTLRenderPipelineColorAttachmentDescriptor *a=pd.colorAttachments[0];
-        a.blendingEnabled=YES;
-        CHECK(![d newRenderPipelineStateWithDescriptor:pd error:NULL]);
-        a.sourceRGBBlendFactor=a.sourceAlphaBlendFactor=MTLBlendFactorSourceAlpha;
-        a.destinationRGBBlendFactor=a.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
-    }
-    if (archive) pd.binaryArchives=@[archive];
-    uint64_t start=now();
-    id<MTLRenderPipelineState> p = archive ? [d newRenderPipelineStateWithDescriptor:pd
-        options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:NULL error:NULL] :
-        [d newRenderPipelineStateWithDescriptor:pd error:NULL];
-    uint64_t mid=now();
-    id<XeISA> hot=(id)[d newRenderPipelineStateWithDescriptor:pd error:NULL];
-    uint64_t end=now();
-    printf("Render scene=%u first=%llu ns hot=%llu ns\n",scene,mid-start,end-mid);
-    CHECK(p && hot && (archive || end-mid < 100000));
-    for (unsigned i=1;i<=2;i++) CHECK([[hot xeCode:i] isEqual:[(id<XeISA>)p xeCode:i]]);
+static int runRender(id<MTLDevice> d,id<MTLCommandQueue> q,BOOL live,id<MTLRenderPipelineState> p, BOOL tiled, char *service, unsigned scene) {
+    MTLPixelFormat format=tiled ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
     NSDictionary *props = @{(id)kIOSurfaceWidth:@256, (id)kIOSurfaceHeight:@256,
         (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@1024,
         (id)kIOSurfacePixelFormat:@(tiled ? 0 : 0x42475241)};
@@ -251,6 +232,34 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
     return 0;
 }
 
+static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled, char *service, unsigned scene) {
+    MTLPixelFormat format = tiled ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
+    id<MTLLibrary> lib = library(d, (@[@"tri_render",@"tex_blend",@"compositor"])[scene]);
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:(@[@"tri_vs",@"tex_vs",@"composite_vs"])[scene]];
+    pd.fragmentFunction = [lib newFunctionWithName:(@[@"tri_fs",@"tex_fs",@"composite_fs"])[scene]];
+    pd.colorAttachments[0].pixelFormat = format;
+    if (scene) {
+        MTLRenderPipelineColorAttachmentDescriptor *a=pd.colorAttachments[0];
+        a.blendingEnabled=YES;
+        CHECK(![d newRenderPipelineStateWithDescriptor:pd error:NULL]);
+        a.sourceRGBBlendFactor=a.sourceAlphaBlendFactor=MTLBlendFactorSourceAlpha;
+        a.destinationRGBBlendFactor=a.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+    }
+    if (archive) pd.binaryArchives=@[archive];
+    uint64_t start=now();
+    id<MTLRenderPipelineState> p = archive ? [d newRenderPipelineStateWithDescriptor:pd
+        options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:NULL error:NULL] :
+        [d newRenderPipelineStateWithDescriptor:pd error:NULL];
+    uint64_t mid=now();
+    id<XeISA> hot=(id)[d newRenderPipelineStateWithDescriptor:pd error:NULL];
+    uint64_t end=now();
+    printf("Render scene=%u first=%llu ns hot=%llu ns\n",scene,mid-start,end-mid);
+    CHECK(p && hot && (archive || end-mid < 100000));
+    for (unsigned i=1;i<=2;i++) CHECK([[hot xeCode:i] isEqual:[(id<XeISA>)p xeCode:i]]);
+    return runRender(d,q,live,p, tiled, service, scene);
+}
+
 #include "Advanced.inc"
 #include "Wave14.inc"
 #include "Wave15.inc"
@@ -259,6 +268,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 #include "Wave17.inc"
 #include "Wave18.inc"
 #include "Wave19.inc"
+#include "Wave20.inc"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -269,7 +279,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        NSArray *stages=@[@"offline",@"archive-build",@"archive-check",@"archive",@"ci-chain",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
+        NSArray *stages=@[@"visible",@"graph",@"async",@"offline",@"archive-build",@"archive-check",@"archive",@"ci-chain",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
                            @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"relay",@"mrt",@"slm",@"storage",@"sky"];
         CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
         BOOL live = strcmp(argv[2],"offline") && strcmp(argv[2],"archive-build") && strcmp(argv[2],"archive-check");
@@ -278,6 +288,12 @@ int main(int argc, char **argv) {
         id<MTLDevice> d = [(Class<XeDeviceFactory>)bundle.principalClass xeDeviceWithLiveTransport:live];
         CHECK(d);
         id<MTLCommandQueue> q = [d newCommandQueue];
+        if (!strcmp(argv[2],"async")) CHECK(!asyncTest(d));
+        if (!strcmp(argv[2],"visible")) CHECK(!visibleTest(d,q));
+        if (!strcmp(argv[2],"graph")) {
+            CHECK(!graphTest(d,q,NO));
+            CHECK(!graphTest(d,q,YES));
+        }
         if (!strncmp(argv[2],"archive",7)) return archiveTest(d,q,!strcmp(argv[2],"archive-build"),live);
         if (!live || !strcmp(argv[2],"ci-chain")) CHECK(!convertRGB(d,q,live,YES));
         if (!live || !strcmp(argv[2],"constants")) CHECK(!constants(d,q,nil,live));

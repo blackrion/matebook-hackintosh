@@ -45,15 +45,16 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
                    const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect, unsigned pitch) {
     bool array=cs && !cs->num_buffers && (groups==4 || layers);
     bool arguments=cs && cs->num_buffers==1 && cs->local_size[0]==64;
+    bool graph=draw && draw->producer;
     bool sampleArray=draw && draw->array;
     bool ok = false, mapped = false;
     bool mrt = draw && draw->second, ci = pitch != 0;
     bool storage = (ci && cs->num_buffers == 2) || (cs && !cs->num_buffers);
     bool glass = draw && draw->glassUniforms;
     const nm_render_program *resolve = draw ? draw->resolve : NULL;
-    unsigned syncOffset = glass ? XeGlassSync : SYNC;
+    unsigned syncOffset = graph ? XeGraphOffset+SYNC : glass ? XeGlassSync : SYNC;
     unsigned target = (array || sampleArray) ? TEX : glass ? XeGlassTarget : resolve ? XeMSAATarget : draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
-    unsigned imported = 0, count = copy || mrt || ci || sampleArray ? 2 : 1;
+    unsigned imported = 0, count = copy || mrt || ci || sampleArray || graph ? 2 : 1;
     // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
     if (ci) count=2;
     else if (arguments) count=3;
@@ -107,9 +108,10 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
         } else bytes = emit_compute_batch((uint32_t *)mem, cs, BASE + VS_OFFSET, va[0], va[1], va[2],
                                    BASE + SYNC + 8, groups, (storage || ci) ? SIDE : 1, storage ? BASE + STATE : 0);
     } else {
-        memcpy(mem + VS_OFFSET, render->vs_code, render->vs.base.base.program_size);
-        memcpy(mem + FS_OFFSET, render->fs_code, render->fs.base.program_size);
-        if (!draw->array && !glass && draw->texture && !draw->hdr && !draw->quartz) memcpy(mem + TEX, draw->texture, TEX_SIDE * TEX_SIDE * 4);
+        const nm_render_program *first=graph ? draw->producer : render;
+        memcpy(mem + VS_OFFSET, first->vs_code, first->vs.base.base.program_size);
+        memcpy(mem + FS_OFFSET, first->fs_code, first->fs.base.program_size);
+        if (!graph && !draw->array && !glass && draw->texture && !draw->hdr && !draw->quartz) memcpy(mem + TEX, draw->texture, TEX_SIDE * TEX_SIDE * 4);
         if (draw->vertex) memcpy(mem + NM_BUFFER_VA(0) - BASE, draw->vertex, draw->sky ? 96 : 32);
         if (draw->uniform) memcpy(mem + NM_BUFFER_VA(1) - BASE, draw->uniform, draw->sky ? 64 : 16);
         if (draw->array) {
@@ -130,7 +132,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     cpu_clflush_range(mem, target);
     uint64_t va[3];
     for (unsigned i=0;i<count;++i)
-        va[i]=arguments && i ? argumentVA(i-1) : sampleArray ? BASE+(i ? TEX : draw->layers ? 0x30000 : RT) : address(i,mrt,target);
+        va[i]=graph ? BASE+(i ? XeGraphInput : XeGraphOutput) : arguments && i ? argumentVA(i-1) : sampleArray ? BASE+(i ? TEX : draw->layers ? 0x30000 : RT) : address(i,mrt,target);
     if (arguments) imported=1;
     for (; imported < count; imported++) {
         XeBinding r = bindings[imported];
@@ -236,13 +238,21 @@ static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigne
 }
 
 static bool render(const nm_render_program *p, void *pixels, bool tiled, const XeDraw *d) {
+    _Static_assert(RT==XeGraphInput && XeGraphInput+RT_BYTES<=XeGraphOutput,"graph layout");
+    if (d->producer) {
+        const nm_render_program *a=d->producer;
+        if (!tiled || !a->vs.uses_vertexid || a->sampled || a->vs.base.base.program_size>4096 ||
+            a->fs.base.program_size>4096 || a->fs.prog_offset_16>=a->fs.base.program_size ||
+            a->fs.prog_offset_16%64 || a->vs.base.base.total_scratch || a->fs.base.total_scratch ||
+            a->fs.num_varying_inputs || pixels==d->texture) return false;
+    }
     bool mrt = d->second != NULL;
     if (p->dual_texture != !!d->glassUniforms || p->multisample != !!d->resolve ||
         (d->glassUniforms && (d->analytic==!!d->sdf || !d->opacity || !d->texture || mrt || tiled)) ||
         (d->resolve && (mrt || tiled || d->texture))) return false;
     if (mrt != p->vs.uses_instanceid || mrt != !!d->depth || mrt != !!d->count) return false;
     if (!p->vs.uses_vertexid || !p->vs.base.urb_read_length || p->sampled != !!d->texture ||
-        ((d->texture || mrt) && tiled) || (!!d->vertex != !!d->uniform) || !p->vs.base.base.program_size ||
+        ((d->texture || mrt) && tiled && !d->producer) || (!!d->vertex != !!d->uniform) || !p->vs.base.base.program_size ||
         p->vs.base.base.program_size > 4096 || p->fs.base.program_size > (d->analytic ? 64912u : d->sdf ? 30400u : 4096u) || !p->fs.dispatch_16 ||
         p->fs.prog_offset_16 >= p->fs.base.program_size || p->fs.prog_offset_16 % 64 ||
         p->fs.num_varying_inputs != (mrt || d->sky ? 1
@@ -251,7 +261,7 @@ static bool render(const nm_render_program *p, void *pixels, bool tiled, const X
         p->vs.base.base.total_scratch || p->fs.base.total_scratch)
         return false;
     XeBinding target[] = {{pixels, d->hdr ? 2*RT_BYTES : RT_BYTES, 0},
-                          {d->array ? (void *)d->texture : d->second, d->layers ? 131072u : RT_BYTES, 0}};
+                          {(d->array || d->producer) ? (void *)d->texture : d->second, d->layers ? 131072u : RT_BYTES, 0}};
     return submit(NULL, target, 0, p, tiled, d, NULL,0,NULL,0);
 }
 

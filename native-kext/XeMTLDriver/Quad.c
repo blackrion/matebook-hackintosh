@@ -11,6 +11,9 @@
 #else
 #define NM_TEXTURE_SIDE 256
 #endif
+#ifdef NM_GRAPH
+#include "Graph.inc"
+#else
 #include "xe_submit/render_batch.h"
 #if defined(NM_VOLUME)
 _Static_assert(TEX==65536 && RT==0x30000 && STATE==12288 && SYNC==16384,"volume layout");
@@ -63,4 +66,5 @@ size_t xeQuartz(uint8_t *mem, const nm_render_program *p, const void *texture) {
     memset(mem + (NM_BUFFER_VA(0) - BASE), 0, 4);
     return build_batch(mem, p, false, QC_FLOAT, NULL, NULL);
 }
+#endif
 #endif

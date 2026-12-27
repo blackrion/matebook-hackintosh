@@ -39,7 +39,7 @@ public:
 #if defined(KERNEL) && XE_ALLOW_LIVE_HW_START
     // Only module-lifetime banks and names may be registered. Materialize the
     // dictionary at registry read time, never allocate on an IRQ or flip path.
-    bool publish(IORegistryEntry *owner, const char *(&names)[N]) {
+    bool publish(IORegistryEntry *owner, const char *(&names)[N], const char *property="XeCounters") {
         OSSerializer *serializer = OSSerializer::forTarget(this, [](void *target, void *ref, OSSerialize *out) {
             auto labels = static_cast<const char **>(ref);
             auto s = static_cast<CounterBank *>(target)->snapshot();
@@ -56,7 +56,7 @@ public:
             return ok;
         }, names);
         if (!serializer) return false;
-        bool ok = owner->setProperty("XeCounters", serializer);
+        bool ok = owner->setProperty(property, serializer);
         serializer->release();
         return ok;
     }

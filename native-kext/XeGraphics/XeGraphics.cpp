@@ -21,12 +21,16 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
                             IOExternalMethodDispatch *dispatch, OSObject *target, void *ref) override { \
         if (!xe::implemented(type, selector)) return kIOReturnUnsupported; \
         if (!XE_ALLOW_LIVE_HW_START || isInactive()) return kIOReturnNotReady; \
+        if (type == 8 && selector == 1 && (!args || args->structureInputDescriptor || \
+            !xeValidSubmit(args->structureInput, args->structureInputSize, 0, 0))) { \
+            xe::admission.add(args && args->structureInputSize>sizeof(XeSubmitArgs) ? \
+                xe::Admission::oversized : xe::Admission::malformed); \
+            return kIOReturnBadArgument; \
+        } \
         if (!args || args->scalarOutputCount || !xe::accepts(xe::route(type, selector), \
             args->scalarInputCount, args->structureInputDescriptor ? 1 : args->structureInputSize, \
             args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize, \
             args->asyncWakePort != nullptr)) return kIOReturnBadArgument; \
-        if (type == 8 && selector == 1 && (args->structureInputDescriptor || \
-            !xeValidSubmit(args->structureInput, args->structureInputSize, 0, 0))) return kIOReturnBadArgument; \
         return parent::externalMethod(selector, args, dispatch, target, ref); \
     }
 
@@ -156,7 +160,9 @@ public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || engine || platform || !p || !xe::Bar0::matches(p)) return false;
 #if XE_ALLOW_LIVE_HW_START
-        if (!xe::graphicsCounters.publish(this, xe::Counters::names)) return false;
+        static const char *names[]={"oversized","bounds","malformed","excess","preemptions"};
+        if (!xe::graphicsCounters.publish(this, xe::Counters::names) ||
+            !xe::admission.publish(this,names,"XeQueueCounters")) return false;
 #endif
         if (!device.gate) device.gate = IORecursiveLockAlloc();
         if (!device.gate) return false;

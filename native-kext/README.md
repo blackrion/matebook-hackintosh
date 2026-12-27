@@ -1,4 +1,4 @@
-# Stage 1.3r · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3s · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
@@ -8,6 +8,41 @@ KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。�
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3s · Wave 20 · 可见函数、双 Pass 渲染、异步编译和队列检查
+
+在 25G342、8086:7D55 运行 [Metal 用例](tests/Wave20.inc)。复测沿用下节构建命令，
+仅在已核实历史粘滞位后启用真机门禁。现役 IntelXe type 0 提供原型提交，每次 GPU
+用户栅栏等待上限 2 秒。默认门禁与 USB 离线包保持 START=0。
+
+2026-12-27 本机复测通过既有 31 段及新增 3 段。每段相对基线 stall=0、hang=1、
+missed_irq=0、dispatch_faults=0x22 的四项增量均为零。新增三段各自通过 leaks 检查，
+异步段 9 次回调来自 9 个工作线程。双模式 KDK 每种通过 2868/2868 槽，零纯虚引用。
+XeGraphics / XeFramebuffer 分别解析 START=0 的 714 / 398 和 START=1 的 731 / 410 项导入。
+
+| 真机段 | 路径 | 验收 |
+|---|---|---|
+| visible | CCS0，两个可见函数，交换两个槽位 | 每种顺序 4096/4096 |
+| graph | RCS0，BGRA8 → RGB10A2 Tile4 IOSurface | 正反绕序下两遍各 65536/65536 |
+| async | 并发创建计算和渲染管线并从回调提交 | 4 × 4096/4096、4 × 65536/65536，另测一次错误回调 |
+
+- [可见函数表](XeMTLDriver/Visible.inc) 限 dispatch_visible 的两槽签名。使用 SDK 的
+  newVisibleFunctionTableWithDescriptor:，另提供无 new 的入口。创建管线时链接默认顺序，
+  编码时快照槽位，换序单独链接。编译器将目标内联，GPU 逐线程按索引选择，不支持任意间接调用。
+- [渲染图](XeMTLDriver/Graph.inc) 限同一命令缓冲区的两次三角形绘制，片元阶段更新和等待
+  同一个设备的 fence。单个 RCS0 batch 内用 PIPE_CONTROL 刷新 RT 和 Tile Cache，再失效纹理和
+  状态缓存，复用首遍的 IOSurface 页。仅最终提交等待 CPU 可见的完成信号。第二遍
+  [着色器](tests/graph.metal) 显式舍入到 10-bit，CPU 独立按整数公式验算，包含背景。
+- [异步接口](XeMTLDriver/Async.inc) 复制渲染描述符，使用并发队列回调。原型传输仍串行持有连接。
+- [三级调度](XeGraphics/core/Scheduler.cpp) 由调用方在设备锁下串行操作，每级 16 项，优先级与
+  工作量来自可信调用方。High、Normal、Background 在时间片边界重新仲裁，同级 FIFO。
+  [并发仿真](tests/scheduler.cpp) 用 1 ms 虚拟时间片和 120 Hz 释放周期，后台满载时
+  1200/1200 帧在下一时间片执行，最坏模拟完成延迟 1,666,667 ns。ASan+UBSan、TSan 分开运行，
+  系统分配器另跑 leaks。4000 个异常输入全部拒绝，额外拒绝一次队列超额。
+  Resource 与 AddressSpace 检查命令长度、句柄、页边界与在途提交。START=1 的 XeQueueCounters
+  发布 oversized、bounds、malformed、excess、preemptions，保留原 XeCounters 契约。
+- 未接入 GuC 实机抢占、WindowServer 身份授权或系统自动发现。仿真不证明桌面 120 Hz，
+  也不证明独立 XeGraphics 能加载、启动或接管显示。不得引导此包。
 
 ## 1.3r · Wave 19 · 二进制归档、CoreImage 串联与共享资源回收
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Backing.hpp"
-#include "../../XeMTLDriver/Segment.h"
+#include "Scheduler.hpp"
 
 namespace xe {
 // Family2 serializes these calls. One context, one mapping, nested prepare.
@@ -42,11 +42,8 @@ public:
     void *prepared(uint64_t va) const { return depth && va == address ? object : nullptr; }
     uint32_t handle(void *key) const { return key == object && depth ? id : 0; }
     bool submit(Graphics &gpu, void *key, const void *begin, const void *end, void *ctx, Stage stage) {
-        XeKernelCommand command;
-        if (!handle(key) || !begin || uintptr_t(end) < uintptr_t(begin) ||
-            uintptr_t(end)-uintptr_t(begin) != sizeof(command)) return false;
-        __builtin_memcpy(&command, begin, sizeof(command));
-        return command.opcode == 2 && command.bytes == sizeof(command) && !command.timestamp &&
+        if (!handle(key) || uintptr_t(end)<uintptr_t(begin)) return admission.reject(Admission::bounds);
+        return admission.command(begin,uintptr_t(end)-uintptr_t(begin)) &&
                space->submitPrepared(gpu, id, ctx, stage);
     }
     bool complete(void *key) {

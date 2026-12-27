@@ -13,6 +13,8 @@
     NSUInteger _vo[2], _io[2];
     XeMTLDepthStencilState *_depthState;
     XeDraw _draw;
+    XeMTLRenderCommandEncoder *_producer;
+    XeFence *_update;
     XeMTLBuffer *_indirect;
     NSUInteger _argumentOffset;
     unsigned _passes, _ref;
@@ -20,6 +22,28 @@
 - (instancetype)init {
     if ((self = [super init])) _draw.width = _draw.height = 256;
     return self;
+}
+- (void)setCullMode:(MTLCullMode)mode {
+    if (![self canEncode] || _draw.count || mode>MTLCullModeBack) self.cb.invalid=YES;
+    else _draw.cull=(unsigned)mode;
+}
+- (void)setFrontFacingWinding:(MTLWinding)winding {
+    if (![self canEncode] || _draw.count || winding>MTLWindingCounterClockwise) self.cb.invalid=YES;
+    else _draw.winding=(unsigned)winding;
+}
+- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)stages {
+    if (!self.cb.active || !self.cb.operation || _update || self.cb.producer ||
+        ![f isMemberOfClass:XeFence.class] || f.device!=(id)self.cb.queue.owner ||
+        stages!=MTLRenderStageFragment || !_state || !_state->_program || _state->_program->sampled ||
+        _target.format!=MTLPixelFormatBGRA8Unorm || !_target.iosurface ||
+        !(_target.usage & MTLTextureUsageShaderRead) || _stencil || _multisample || _second)
+        self.cb.invalid=YES;
+    else _update=(id)f;
+}
+- (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)stages {
+    if (![self canEncode] || !self.cb.producer || _producer || self.cb.fence!=(id)f ||
+        stages!=MTLRenderStageFragment) self.cb.invalid=YES;
+    else _producer=self.cb.producer;
 }
 - (void)setScissorRect:(MTLScissorRect)r {
     if (![self canEncode] || _draw.count || !r.width || !r.height || r.x >= 256 || r.y >= 256 ||
@@ -97,7 +121,7 @@
         if (i == 3) _background = (XeMTLTexture *)t;
         else _sdf = (XeMTLTexture *)t;
     } else if ([self canEncode] && !_draw.count && !i && [t isMemberOfClass:XeMTLTexture.class] &&
-        (((XeMTLTexture *)t).rgba || ((XeMTLTexture *)t).layers || t.arrayLength==4))
+        ((t== (id)_producer.target && (t.usage & MTLTextureUsageShaderRead)) || ((XeMTLTexture *)t).rgba || ((XeMTLTexture *)t).layers || t.arrayLength==4))
         _source = (XeMTLTexture *)t;
     else
         self.cb.invalid = YES;
@@ -122,6 +146,17 @@
     [self drawPrimitives:type vertexStart:0 vertexCount:4];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)first vertexCount:(NSUInteger)n {
+    if (self.cb.producer || (_state && _state->_graph)) {
+        if (![self canEncode] || !_producer || !_state || !_state->_graph || !_state->_program ||
+            _source!=_producer.target || !_sampler || _sampler.linearMip || _target.format!=_state->_format ||
+            !_target.iosurface || _second || _stencil || _multisample || _depthState || _vertex || _clip ||
+            _mip || _vb[0] || _vb[1] || _background || _sdf || _glassUniforms || _opacity ||
+            first || n!=3 || type!=MTLPrimitiveTypeTriangle || _draw.cull || _draw.winding ||
+            _draw.width!=256 || _draw.height!=256) { self.cb.invalid=YES; return; }
+        self.cb.producer=nil;
+        [self record];
+        return;
+    }
     BOOL glass = _state && _state->_program && _state->_program->dual_texture;
     if (_multisample || glass) {
         if (![self canEncode] || !_state || !_state->_program || _state->_program->multisample != _multisample ||
@@ -180,6 +215,11 @@
             d.texture=self->_source.linear;
             if (self->_indirect) d.indirect=(uint8_t *)self->_indirect.contents+self->_argumentOffset;
         }
+        if (self->_producer) {
+            d=self->_producer->_draw;
+            d.producer=self->_producer->_state->_program;
+            d.texture=IOSurfaceGetBaseAddress(self->_source.iosurface);
+        }
         d.analytic=self->_state->_analytic;
         d.sdf = self->_sdf.rgba.bytes;
         d.glassUniforms = self->_glassUniforms.bytes;
@@ -202,6 +242,12 @@
 }
 - (void)endEncoding {
     if (_draw.count) [self record];
+    XeMTLCommandBuffer *cb=self.cb;
     [super endEncoding];
+    if (_update) {
+        cb.fence=_update;
+        cb.producer=self;
+        cb.operation=nil;
+    }
 }
 @end

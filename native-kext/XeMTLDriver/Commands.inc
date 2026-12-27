@@ -12,7 +12,16 @@
 @property XePrototypeDevice *owner;
 @property dispatch_queue_t worker;
 @end
+@interface XeFence : NSObject
+@property id<MTLDevice> device;
+@property (copy) NSString *label;
+@end
+@implementation XeFence
+@end
+@class XeMTLRenderCommandEncoder;
 @interface XeMTLCommandBuffer : NSObject
+@property XeFence *fence;
+@property XeMTLRenderCommandEncoder *producer;
 @property XeMTLCommandQueue *queue;
 @property dispatch_group_t completion;
 @property NSMutableArray *handlers;
@@ -182,6 +191,7 @@
 @interface XeMTLComputeCommandEncoder : XeEncoder
 @end
 @implementation XeMTLComputeCommandEncoder {
+    XeTable *_table;
     XeMTLComputePipelineState *_state;
     XeMTLBuffer *_buffers[3], *_resident[2];
     NSUInteger _offsets[3], _slm;
@@ -221,6 +231,11 @@
     _buffers[i] = (XeMTLBuffer *)b;
     _offsets[i] = o;
 }
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)i {
+    if (![self canEncode] || i!=3 || (table && ![table isMemberOfClass:XeTable.class]))
+        self.cb.invalid=YES;
+    else _table=(id)table;
+}
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o
                         threadsPerThreadgroup:(MTLSize)t {
     if (![b isMemberOfClass:XeMTLBuffer.class] || o%4 || o>b.length || b.length-o<12 ||
@@ -230,6 +245,21 @@
     [self dispatchThreadgroups:MTLSizeMake(4,128,4) threadsPerThreadgroup:t];
 }
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
+    if (_table || (_state && _state->_entry)) {
+        if (![self canEncode] || !_state || _table.pipeline!=_state || _storage || _slm || _indirect) {
+            self.cb.invalid=YES;
+            return;
+        }
+        // Lower the bound slots to an inlined GPU switch. Never key this ISA
+        // solely by the entry AIR or mutate a shared pipeline.
+        XeMTLFunction *a, *b;
+        @synchronized(_table) { a=_table.first; b=_table.second; }
+        if (!a || !b) { self.cb.invalid=YES; return; }
+        if (_state->_targets[0]!=a || _state->_targets[1]!=b) {
+            _state=linkVisible(_state->_entry,a,b);
+            if (!_state) { self.cb.invalid=YES; return; }
+        }
+    }
     const nm_intel_cs_binary_t *k = _state ? _state->_kernel : NULL;
     if (k && _state->_arguments) {
         if (![self canEncode] || _storage || _slm || _offsets[0]%8 || _buffers[0].length-_offsets[0]<24 ||
@@ -378,7 +408,7 @@
         a.resolveTexture.iosurface && a.resolveTexture.pixelFormat == a.texture.pixelFormat &&
         a.resolveTexture.usage == MTLTextureUsageRenderTarget :
         a.loadAction == MTLLoadActionLoad && a.storeAction == MTLStoreActionStore && !a.resolveTexture;
-    if (![a.texture isMemberOfClass:XeMTLTexture.class] || a.texture.usage != MTLTextureUsageRenderTarget ||
+    if (![a.texture isMemberOfClass:XeMTLTexture.class] || !(a.texture.usage & MTLTextureUsageRenderTarget) ||
         !validStore || (!ms && !a.texture.iosurface && !((XeMTLTexture *)a.texture).linear) || a.level || a.slice ||
         a.depthPlane || (s.texture && (![s.texture isMemberOfClass:XeMTLTexture.class] ||
         s.texture.pixelFormat != MTLPixelFormatStencil8 || s.loadAction != MTLLoadActionClear || s.clearStencil ||
@@ -444,7 +474,7 @@
         if (_result) return;
         BOOL (^operation)(const XeTransport *) = _operation;
         _operation = nil;
-        BOOL valid = _queue.owner.transport && !_active && !_invalid && operation;
+        BOOL valid = !_producer && _queue.owner.transport && !_active && !_invalid && operation;
         _result = valid ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusError;
         dispatch_group_async(_completion, _queue.worker, ^{
             BOOL ok = valid && (!self.dependency ||
@@ -478,7 +508,9 @@
 
 #include "Suballocate.inc"
 @implementation XePrototypeDevice
+#include "Fence.inc"
 #include "ArchiveDevice.inc"
+#include "Async.inc"
 #include "Memory.inc"
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count {
     return count == 1 || count == 4;
@@ -615,7 +647,8 @@
         (!tile && !hdr && d.pixelFormat != MTLPixelFormatBGRA8Unorm) || d.width != 256 || d.height != 256 ||
         d.textureType != MTLTextureType2D || d.arrayLength != 1 || d.depth != 1 || d.mipmapLevelCount != 1 ||
         d.sampleCount != 1 ||
-        (!opaque && d.usage != MTLTextureUsageRenderTarget && d.usage != MTLTextureUsageShaderWrite) ||
+        (!opaque && d.usage != MTLTextureUsageRenderTarget && d.usage != MTLTextureUsageShaderWrite &&
+         (tile || d.usage!=(MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead))) ||
         d.storageMode != MTLStorageModeShared)
         return nil;
     XeMTLTexture *t = [XeMTLTexture new];

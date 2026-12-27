@@ -111,6 +111,7 @@ static BOOL argumentLayout(const nm_air_module_t *m) {
     switch (_air.stage) {
         case NM_AIR_STAGE_KERNEL: return MTLFunctionTypeKernel;
         case NM_AIR_STAGE_VERTEX: return MTLFunctionTypeVertex;
+        case NM_AIR_STAGE_UNKNOWN: return MTLFunctionTypeVisible;
         default: return MTLFunctionTypeFragment;
     }
 }
@@ -147,6 +148,7 @@ static NSData *digest(NSData *data) {
 #include "Cache.inc"
 #include "air/direct.h"
 
+#include "Visible.inc"
 @implementation XeMTLComputePipelineState {
 @public
     NSData *_code;
@@ -154,6 +156,24 @@ static NSData *digest(NSData *data) {
     uint8_t _layers;
     BOOL _arguments, _array, _atomic, _ciBuffer, _ci, _mps;
     nm_intel_cs_binary_t *_kernel;
+    XeMTLFunction *_entry;
+    NSArray *_targets;
+}
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)fn {
+    if (!_targets || [_targets indexOfObjectIdenticalTo:fn]==NSNotFound) return nil;
+    XeHandle *h=[XeHandle new];
+    h.pipeline=self;
+    h.function=(id)fn;
+    return (id)h;
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)d {
+    if (!_entry || d.functionCount!=2) return nil;
+    XeTable *table=[XeTable new];
+    table.pipeline=self;
+    return (id)table;
+}
+- (id<MTLVisibleFunctionTable>)visibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)d {
+    return [self newVisibleFunctionTableWithDescriptor:d];
 }
 - (void)dealloc {
     if (_kernel) { nm_intel_cs_binary_dispose(_kernel); free(_kernel); }
@@ -166,6 +186,23 @@ static NSData *digest(NSData *data) {
 - (NSData *)xeHash:(MTLFunctionType)s { return digest([self xeCode:s]); }
 @end
 
+// Link before accepting the pipeline. A table permutation gets a separate
+// binary so neither the entry-only cache nor another encoder can alias it.
+static XeMTLComputePipelineState *linkVisible(XeMTLFunction *entry, XeMTLFunction *a, XeMTLFunction *b) {
+    nm_air_module_t root=entry->_air, targets[]={a->_air,b->_air};
+    root.visible=targets;
+    root.visible_count=2;
+    XeMTLComputePipelineState *state=[XeMTLComputePipelineState new];
+    char error[256]={};
+    nm_intel_cs_binary_t *k=state->_kernel=calloc(1,sizeof(*k));
+    if (!k || !nm_compile_air_to_intel_cs(&root,64,k,error,sizeof(error)) ||
+        k->num_buffers!=3 || k->shared_bytes || k->uses_barrier || !k->validated ||
+        k->scratch_bytes || k->binary_size>4096) return nil;
+    state->_width=k->simd_size;
+    state->_code=[NSData dataWithBytes:k->binary length:k->binary_size];
+    return state;
+}
+
 @implementation XeMTLRenderPipelineState {
 @public
     NSData *_vertex, *_fragment;
@@ -175,7 +212,7 @@ static NSData *digest(NSData *data) {
     NSData *_storage, *_archiveKey;
     struct intel_device_info *_dev;
     uint8_t _layers;
-    BOOL _analytic, _array, _uniforms, _sky, _mrt, _stencil, _maskWrite, _hdr, _quartz;
+    BOOL _graph, _analytic, _array, _uniforms, _sky, _mrt, _stencil, _maskWrite, _hdr, _quartz;
 }
 - (void)dealloc {
     if (_resolve) { nm_render_dispose(_resolve); free(_resolve); }
@@ -225,6 +262,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
 
 @implementation XeMTLDevice
 #include "ArchiveDevice.inc"
+#include "Async.inc"
 + (id<MTLDevice>)xeDeviceWithLiveTransport:(BOOL)live {
     const XeTransport *transport = live ? &XePrototype : &XeOffline;
     if (live && !transport->available()) return nil;
@@ -246,7 +284,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
 - (NSString *)name { return @"Intel Xe-LPG (offline compiler)"; }
 - (uint64_t)registryID { return [super registryID]; }
 - (id<MTLCommandQueue>)newCommandQueue { return nil; }
-- (id<MTLFence>)newFence { return nil; }
+#include "Fence.inc"
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
     return [XeMTLDevice xeNewLibraryWithData:data error:error];
 }
@@ -305,7 +343,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         if (ci && ![name isEqual:@"convert_rgb8_to_rgba8_texture"] && ![name isEqual:@"convert_rgb8_to_rgba8_buffer"]) continue;
         XeMTLFunction *fn = [XeMTLFunction new];
         if (fn) fn->_system = quartz || ci || mps;
-        ok = name.length && !entries[name] && f->stage <= NM_AIR_STAGE_KERNEL && fn &&
+        ok = name.length && !entries[name] && (f->stage <= NM_AIR_STAGE_KERNEL || f->stage == NM_AIR_STAGE_UNKNOWN) && fn &&
              nm_air_bc_decode(f->bitcode, f->bitcode_size, f->name, &fn->_air, msg, sizeof(msg)) &&
              fn->_air.stage == f->stage;
         if (ok) {
@@ -487,9 +525,10 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_stencil=stencil; state->_maskWrite=stencil && !a.writeMask;
     state->_layers=layers; state->_analytic=analytic;
     state->_array=array; state->_hdr=hdr; state->_quartz=quartz; state->_sky=sky; state->_mrt=mrt;
+    state->_graph=[vs.name isEqual:@"graph_vs"] && [fs.name isEqual:@"graph_fs"];
     BOOL textured = quartz || sky || state->_uniforms || ([vs.name isEqual:@"tex_vs"] && [fs.name isEqual:@"tex_fs"]);
     BOOL triangle = [vs.name isEqual:@"tri_vs"] && [fs.name isEqual:@"tri_fs"];
-    if (((array && p.sampled) || (glass && p.sampled) || (edge && !p.sampled) || (hdr && p.sampled) || ((triangle || mrt || stencil) && !blend && !p.sampled) || (textured && blend && p.sampled &&
+    if (((state->_graph && blend && p.sampled && a.pixelFormat==MTLPixelFormatRGB10A2Unorm) || (array && p.sampled) || (glass && p.sampled) || (edge && !p.sampled) || (hdr && p.sampled) || ((triangle || mrt || stencil) && !blend && !p.sampled) || (textured && blend && p.sampled &&
           a.pixelFormat == MTLPixelFormatBGRA8Unorm)) &&
         (stencil || a.writeMask == MTLColorWriteMaskAll) && (state->_program = malloc(sizeof(p)))) *state->_program = p;
     else nm_render_dispose(&p);

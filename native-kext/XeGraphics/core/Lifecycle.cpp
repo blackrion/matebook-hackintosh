@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Lifecycle.hpp"
 #include "Counters.hpp"
-#include "../../XeMTLDriver/Segment.h"
+#include "Scheduler.hpp"
 
 namespace xe {
 bool Graphics::attachPower(const PowerLease &p) {
@@ -193,13 +193,20 @@ bool AddressSpace::notify() {
 bool AddressSpace::submitPages(Graphics &device, const void *args, unsigned bytes, SubmissionPage a,
                                SubmissionPage b, uint64_t deadline) {
     XeSegment segment;
-    return xeSnapshotSubmit(args, bytes, a.id, b.id, a.data, a.bytes, b.data, b.bytes, &segment) &&
-           submit(device, &segment, sizeof(segment), deadline);
+    if (a.bytes>4096 || b.bytes>4096 || bytes>sizeof(XeSubmitArgs)) return admission.reject(Admission::oversized);
+    if (!a.data || !b.data || a.bytes<sizeof(XeKernelCommand) || b.bytes<sizeof(XeSegmentBlock))
+        return admission.reject(Admission::bounds);
+    if (!xeSnapshotSubmit(args, bytes, a.id, b.id, a.data, a.bytes, b.data, b.bytes, &segment))
+        return admission.reject(Admission::malformed);
+    return submit(device, &segment, sizeof(segment), deadline);
 }
 
 bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, uint64_t deadline) {
-    if (!device.ready() || !device.nextToken || !notification || shmem != 2 || !handle || pending || !deadline ||
-        xeParseSegment(data, bytes) != handle ||
+    if (pending) return admission.reject(Admission::excess);
+    if (bytes>sizeof(XeSegment)) return admission.reject(Admission::oversized);
+    if (!data || bytes<sizeof(XeSegment)) return admission.reject(Admission::bounds);
+    if (!handle || xeParseSegment(data, bytes)!=handle) return admission.reject(Admission::malformed);
+    if (!device.ready() || !device.nextToken || !notification || shmem != 2 || !deadline ||
         !session.externalMethod(8, 1, handle, pending)) return false;
     token = device.nextToken++;
     if (device.beginJob() && device.guc.schedule(token, deadline)) return true;
@@ -211,7 +218,8 @@ bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, ui
 }
 
 bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stage stage) {
-    if (!stage || !device.ready() || !device.nextToken || !id || id != handle || pending ||
+    if (pending) return admission.reject(Admission::excess);
+    if (!stage || !device.ready() || !device.nextToken || !id || id != handle ||
         (!session.isOpen(8) && !session.open(8)) ||
         !session.externalMethod(8, 1, id, pending)) return false;
     token = device.nextToken++;

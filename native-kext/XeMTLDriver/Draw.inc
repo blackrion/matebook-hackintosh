@@ -24,7 +24,7 @@ static size_t encodeDraw(uint8_t *mem, const nm_render_program *p, bool tiled, c
         }
         return size;
     }
-    size_t bytes = build_batch(mem, p, tiled, d->second ? PRIMITIVES : d->sky ? SKYLIGHT : LOCAL, NULL, NULL);
+    size_t bytes = build_batch(mem, d->producer ?: p, tiled && !d->producer, d->second ? PRIMITIVES : d->sky ? SKYLIGHT : LOCAL, NULL, NULL);
     if (!bytes || bytes + 128 > VS_OFFSET) return 0;
     unsigned tail = GFX125_PIPE_CONTROL_length + GFX125_MI_BATCH_BUFFER_END_length +
                     (d->second ? 2 * (GFX125_3DSTATE_INDEX_BUFFER_length + GFX125_3DPRIMITIVE_length)
@@ -36,14 +36,15 @@ static size_t encodeDraw(uint8_t *mem, const nm_render_program *p, bool tiled, c
         GFX125_##cmd##_pack(NULL, dw, &(struct GFX125_##cmd){GFX125_##cmd##_header, __VA_ARGS__});           \
         dw += GFX125_##cmd##_length;                                                                         \
     } while (0)
-    if (d->width != SIDE || d->height != SIDE) {
+    if (d->cull || d->winding || d->width != SIDE || d->height != SIDE) {
         GFX125_SCISSOR_RECT_pack(NULL, mem + STATE + 768,
                                  &(struct GFX125_SCISSOR_RECT){.ScissorRectangleXMin = d->x,
                                                                .ScissorRectangleYMin = d->y,
                                                                .ScissorRectangleXMax = d->x + d->width - 1,
                                                                .ScissorRectangleYMax = d->y + d->height - 1});
         PACK(3DSTATE_SCISSOR_STATE_POINTERS, .ScissorRectPointer = 768);
-        PACK(3DSTATE_RASTER, .CullMode = CULLMODE_NONE, .APIMode = DX101, .ScissorRectangleEnable = true,
+        PACK(3DSTATE_RASTER, .CullMode = d->cull==2 ? CULLMODE_BACK : d->cull ? CULLMODE_FRONT : CULLMODE_NONE,
+             .FrontWinding = d->winding, .APIMode = DX101, .ScissorRectangleEnable = true,
              .ViewportZNearClipTestEnable = true, .ViewportZFarClipTestEnable = true);
     }
     for (unsigned i = 0; i < d->count; i++) {
@@ -61,6 +62,14 @@ static size_t encodeDraw(uint8_t *mem, const nm_render_program *p, bool tiled, c
     PACK(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
          .DepthCacheFlushEnable = d->second != NULL, .TileCacheFlushEnable = true, .DCFlushEnable = true,
          .PostSyncOperation = WriteImmediateData, .Address = BASE + SYNC + 8, .ImmediateData = POST);
+    if (d->producer) {
+        PACK(PIPE_CONTROL, .CommandStreamerStallEnable=true, .TextureCacheInvalidationEnable=true,
+             .StateCacheInvalidationEnable=true, .InstructionCacheInvalidateEnable=true);
+        size_t n=xeComposite(mem+XeGraphOffset,p);
+        if (!n || (uint8_t *)dw-mem+n>VS_OFFSET) return 0;
+        memcpy(dw,mem+XeGraphOffset,n);
+        return (uint8_t *)dw-mem+n;
+    }
     PACK(MI_BATCH_BUFFER_END);
 #undef PACK
     return (uint8_t *)dw - mem;

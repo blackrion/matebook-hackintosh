@@ -8,6 +8,21 @@
     options:(MTLPipelineOption)options reflection:(MTLComputePipelineReflection *__autoreleasing *)reflection error:(NSError **)error {
     if (reflection) *reflection=nil;
     if (options & ~MTLPipelineOptionFailOnBinaryArchiveMiss) return archiveMiss(error);
+    NSArray *linked=[desc.linkedFunctions.functions copy];
+    if (linked.count) {
+        XeMTLFunction *entry=(id)desc.computeFunction;
+        if (options || desc.binaryArchives.count || linked.count!=2 ||
+            ![entry isMemberOfClass:XeMTLFunction.class] || ![entry.name isEqual:@"dispatch_visible"] ||
+            entry.functionType!=MTLFunctionTypeKernel) return archiveMiss(error);
+        for (XeMTLFunction *fn in linked)
+            if (![fn isMemberOfClass:XeMTLFunction.class] || fn.functionType!=MTLFunctionTypeVisible)
+                return archiveMiss(error);
+        XeMTLComputePipelineState *state=linkVisible(entry,linked[0],linked[1]);
+        if (!state) return fail(error,MTLLibraryErrorDomain,MTLLibraryErrorCompileFailure,@"Visible link failed");
+        state->_entry=entry;
+        state->_targets=linked;
+        return state;
+    }
     NSData *record=lookupArchive(desc.binaryArchives,computeKey((id)desc.computeFunction),self);
     if (record) {
         id state=loadCompute(record,[desc.computeFunction.name isEqual:@"specialize"]);

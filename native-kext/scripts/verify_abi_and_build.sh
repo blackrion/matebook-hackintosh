@@ -76,12 +76,13 @@ grep -F '0 leaks for 0 total leaked bytes.' build/display-leaks.log
 
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
 source scripts/check_surfaces.sh
+source scripts/check_scheduler.sh
 source scripts/compiler.sh
 xxd -i < build/msaa4x.metallib > build/resolve.inc
 xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
     -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
 xcrun clang "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
-for layout in HDR Quartz MSAA GLASS VOLUME; do
+for layout in HDR Quartz MSAA GLASS VOLUME GRAPH; do
     xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
         "-DNM_$layout" -c XeMTLDriver/Quad.c -o "build/$layout.o"
     objects+=("build/$layout.o")
@@ -161,7 +162,7 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass constants array indirect heap volume cube arguments sdf archive ci-chain; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass constants array indirect heap volume cube arguments sdf archive ci-chain visible graph async; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?
@@ -178,6 +179,11 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
             cat "$out/$stage.log"
             grep -q '0 leaks for 0 total leaked bytes.' "$out/$stage.log" || status=1
             [[ $(grep -c 'Compute ISA source=2' "$out/$stage.log") -ge 2 ]] || status=1
+        elif [[ $stage == async || $stage == visible || $stage == graph ]]; then
+            (cd native-kext && XE_ISA_CACHE_DIR=$(mktemp -d "$XE_ISA_CACHE_DIR/$stage.XXXXXXXX") \
+                leaks --atExit -- build/verify_metal_live "$bundle" "$stage") > "$out/$stage.log" 2>&1 || status=$?
+            cat "$out/$stage.log"
+            grep -q '0 leaks for 0 total leaked bytes.' "$out/$stage.log" || status=1
         elif [[ $stage == relay ]]; then
             (cd native-kext && leaks --atExit -- build/verify_metal_live "$bundle" relay) > "$out/relay.log" 2>&1 || status=$?
             cat "$out/relay.log"

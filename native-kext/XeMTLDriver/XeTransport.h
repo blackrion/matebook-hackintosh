@@ -9,6 +9,8 @@ typedef struct {
     unsigned count, width, instances;
 } XeIndexed;
 typedef struct {
+    const nm_render_program *producer;
+    unsigned cull, winding;
     unsigned x, y, width, height;
     const void *texture, *vertex, *uniform;
     void *second, *depth;
@@ -23,6 +25,8 @@ typedef struct {
     unsigned reference[2];
 } XeDraw;
 
+enum { XeGraphOffset=0x8000, XeGraphInput=0x120000, XeGraphOutput=0x220000 };
+size_t xeComposite(uint8_t *, const nm_render_program *);
 enum { XeGlassTarget = 0xe2000, XeGlassSync = 0x19000, XeMSAATarget = 0x120000 };
 static inline uint64_t argumentVA(unsigned index) {
     return index ? 0x203000000ull : 0x102000000ull;
