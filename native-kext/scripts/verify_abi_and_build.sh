@@ -9,25 +9,46 @@ K=/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk
 mkdir -p build
 sdk=$(xcrun --show-sdk-path)
 flags=(-arch x86_64 -Wall -Wextra -Werror -O2)
-for n in XeGraphics XeFramebuffer; do
-    xcrun clang++ "${flags[@]}" -std=c++17 -mkernel -fapple-kext -fno-exceptions -fno-rtti \
+kernel_flags=( "${flags[@]}" -std=c++17 -mkernel -fapple-kext -fno-exceptions -fno-rtti \
         -DKERNEL -nostdinc -isystem "$sdk/System/Library/Frameworks/Kernel.framework/Headers" \
-        -isystem "$(clang -print-resource-dir)/include" -Iabi/25G342 -S "$n/$n.cpp" -o "build/$n.s"
+        -isystem "$(clang -print-resource-dir)/include" -Iabi/25G342)
+for n in XeGraphics XeFramebuffer; do
+    for file in "$n"/core/*.cpp; do
+        xcrun clang++ "${kernel_flags[@]}" -c "$file" -o "build/$(basename "$file" .cpp).o"
+    done
+    xcrun clang++ "${kernel_flags[@]}" -S "$n/$n.cpp" -o "build/$n.s"
 done
+xcrun clang++ "${flags[@]}" -std=c++17 tests/core.cpp XeGraphics/core/*.cpp XeFramebuffer/core/*.cpp -o build/core-tests
+build/core-tests
 python3 -B abi/25G342/verify.py "$K"
 
+source scripts/compiler.sh
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
 mkdir -p "$(dirname "$bin")"
 cp XeMTLDriver/Info.plist "$bundle/Contents/"
-xcrun clang "${flags[@]}" -fobjc-arc -bundle XeMTLDriver/XeMTLDevice.m \
+xcrun clang "${flags[@]}" -fobjc-arc -bundle "${includes[@]}" XeMTLDriver/XeMTLDevice.m "${objects[@]}" "${libs[@]}" -Wl,-dead_strip \
     -framework Metal -framework Foundation -framework IOKit -o "$bin"
 codesign --force --sign - "$bundle"
 codesign -dv "$bundle"
 codesign --verify --strict "$bundle"
 deps=$(otool -L "$bin")
 echo "$deps"
-if grep -Eiq 'vulkan|llvm|nvmtl|spir-v|nmx|nvrm' <<< "$deps"; then exit 1; fi
+while read -r path rest; do
+    case "$path" in
+        /usr/lib/libc++.1.dylib|/usr/lib/libz.1.dylib|/usr/lib/libobjc.A.dylib|/usr/lib/libSystem.B.dylib) ;;
+        /System/Library/Frameworks/Metal.framework/Versions/A/Metal|\
+        /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation|\
+        /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation|\
+        /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit) ;;
+        *) echo "Unexpected dependency $path" >&2; exit 1 ;;
+    esac
+done < <(tail -n +2 <<< "$deps")
+nm "$bin" > build/bundle.symbols
+if grep -Ei ' (_+anv_|_+vk[A-Z]|_+spirv_|_+LLVM[A-Z]|_+nvmtl|_+nmx|_+nvrm)' build/bundle.symbols; then exit 1; fi
+for entry in nm_compile_air_to_intel_cs nm_compile_render brw_compile_cs brw_compile_vs brw_compile_fs; do
+    grep -Eq " [tT] _${entry}$" build/bundle.symbols
+done
 symbols=$(nm -g "$bin")
 grep -F ' S _OBJC_CLASS_$_XeMTLDevice' <<< "$symbols"
 grep -F ' U _OBJC_CLASS_$_MTLIOAccelDevice' <<< "$symbols"

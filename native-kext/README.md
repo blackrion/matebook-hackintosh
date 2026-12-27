@@ -1,7 +1,54 @@
-# Stage 1.3b · Tahoe 25G342 x86_64 离线骨架
+# Stage 1.3c · Tahoe 25G342 x86_64 离线编译与状态机
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
+
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 1da9bee）及
+配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
+NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
+只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
+无需网络、管理员权限或已安装的 Xe 服务。
+
+## 1.3c 离线验收
+
+`xcrun metal` 和 `metallib` 现场生成四份输入。验证器在当前进程用 NSBundle
+加载插件，通过 XeMTLDevice 的 xeNew 系列类方法执行三个同名用途的实例方法所共享的编译逻辑。
+保留设备分配禁令。输入限定为当前 Xcode 生成的连续、16 字节补齐的 Darwin AIR 包装。
+先校验长度、入口数和逐段 SHA-256，再解码 AIR 并检查函数名与阶段。函数拥有解码结果，
+管线复制编译器生成的 ISA。验证器检查空数据、截断、损坏、缺失函数及阶段错误。
+本阶段只验证编译和代码持有，不实现通用渲染状态或 GPU 提交。
+
+| 样本 | CS 字节 | VS 字节 | FS 字节 |
+|---|---:|---:|---:|
+| vec_add | 512 | — | — |
+| tri_render | — | 224 | 336 |
+| tex_blend | — | 320 | 640 |
+| compositor | — | 464 | 1280 |
+
+CS 使用 64×1×1 工作组，选 SIMD16。VS 使用 SIMD8，FS 选择 SIMD16，字节数包含
+所有已编译变体。只读接口见 [Offline.h](XeMTLDriver/Offline.h)。脚本对每段代码复算
+SHA-256 并打印。目标 PCI ID 为 7D55，渲染路径另核对 Mesa 平台 MTL_H。
+离线设备信息无法实测 GMD ID。库、函数、计算和渲染管线在 DSC 父类之后各增加
+8、sizeof(nm_air_module_t)、16、24 字节，验证器分别核对父类和子类大小。
+
+[11 组主机测试](tests/core.cpp) 与双 Kext 使用同一份 C++17 源码，调用方负责串行化。
+
+- [PPGTT](XeGraphics/core/PPGTT.cpp) 使用 32 页离线池和四级 9 位索引。
+  48 位地址按无符号偏移输入，单次映射 4 KiB 或对齐的 64 KiB。PAT 索引 3
+  取位 4、3，连同 RW/P 为 0x1b。64 KiB 在 16 个叶项上同时置 PS64 位 8，
+  只允许整组解绑。回收空分支并保留根。编码交叉依据为
+  [Linux Xe PAT 表](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/xe/xe_pat.c)
+  和本仓 7D55 页表编码，未直接核对 BSpec 45101 原文。未分配硬件页或刷新 TLB。
+- [UserClient](XeGraphics/core/Clients.cpp) 按[实证同步表](../docs/native-bringup/stage1-desktop-air-and-ioaccel.md)
+  路由。三个 0x850 槽对已知请求返回 NotReady，未知请求返回 Unsupported。
+  主机 Session 使用归一化参数模拟 5 → 6 → 8，最多 32 个资源和 8 个在途命令。
+  逻辑删除阻止新提交，在途引用保留至 FIFO fence 完成。关闭取消未完成命令并清空资源。
+  未推定私有请求结构、异步消息和 trap 的 ABI。
+- [DisplayPipe](XeFramebuffer/core/Display.cpp) 使用本机 EDO142 的 startup-timing，
+  水平 2880/3036/3068/3250，垂直 1920/1944/1950/2048，像素时钟 798718757 Hz，
+  标称 120 Hz，周期约 8333346 ns。只接受 10 bpc RGB10A2 Tile4。
+  四槽 FIFO 满时拒绝入队，每次 VBL 最多完成一帧。每个目标错过只计一次 vbl_miss，
+  目标到期时尚未就绪另计 late_prod。计数属于离线模型，未接入系统统计。
 
 ## 内核证据
 
@@ -97,10 +144,10 @@ IOGraphicsFamily、IOAcceleratorFamily2、AppleGraphicsDeviceControl 的 nm -gjU
 ## Metal 离线验证
 
 本地 ad hoc 签名后用 NSBundle 加载。从 25G342 DSC 读取真实类链及实例大小。
-XeMTLDevice 核验五个覆盖方法。其余八类按运行时协议递归核对全部必需实例方法编码，
+XeMTLDevice 核验八个覆盖方法。其余八类按运行时协议递归核对全部必需实例方法编码，
 包含继承协议。基类接口中的协议用于编译期声明，运行时检查以 Xe 子类为准。
 
-| XeMTL 后缀 | DSC 直接父类 | 字节 |
+| XeMTL 后缀 | DSC 直接父类 | 父类字节 |
 |---|---|---|
 | Device | MTLIOAccelDevice | 54424 |
 | CommandQueue | MTLIOAccelCommandQueue | 712 |

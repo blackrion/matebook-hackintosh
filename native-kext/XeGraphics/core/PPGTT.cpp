@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MIT
+#include "PPGTT.hpp"
+
+namespace xe {
+bool PPGTT::valid(uint64_t address, unsigned bytes) {
+    return (bytes == page || bytes == large) && !(address & (bytes - 1)) && address <= limit - bytes;
+}
+
+PPGTT::PPGTT(uint64_t rootPA) : base(rootPA) {
+    if (valid(base, page) && base <= limit - sizeof(pool)) {
+        allocated[0] = true;
+        used = 1;
+    }
+}
+
+uint64_t PPGTT::entry(uint64_t va, unsigned level) const {
+    if (!used || va >= limit || level > 3) return 0;
+    unsigned table = 0;
+    for (unsigned l = 3; ; --l) {
+        uint64_t e = pool[table].slot[index(va, l)];
+        if (!e || l == level) return e;
+        table = child(e);
+    }
+}
+
+bool PPGTT::map(uint64_t va, uint64_t pa, unsigned bytes) {
+    if (!used || !valid(va, bytes) || !valid(pa, bytes)) return false;
+    unsigned table = 0;
+    for (unsigned l = 3; l; --l) {
+        auto &e = pool[table].slot[index(va, l)];
+        if (!e) {
+            // Once a branch is absent all levels below it will be new.
+            if (capacity - used < l) return false;
+            unsigned free = 1;
+            while (allocated[free]) ++free;
+            allocated[free] = true;
+            ++used;
+            e = (base + free * page) | flags;
+        }
+        table = child(e);
+    }
+    auto *leaves = &pool[table].slot[index(va, 0)];
+    for (unsigned i = 0; i < bytes / page; ++i)
+        if (leaves[i]) return false;
+    for (unsigned i = 0; i < bytes / page; ++i)
+        leaves[i] = (pa + i * page) | flags | (bytes == large ? ps64 : 0);
+    return true;
+}
+
+bool PPGTT::unmap(uint64_t va, unsigned bytes) {
+    if (!used || !valid(va, bytes)) return false;
+    unsigned path[4] = {};
+    for (unsigned l = 3; l; --l) {
+        auto e = pool[path[l]].slot[index(va, l)];
+        if (!e) return false;
+        path[l - 1] = child(e);
+    }
+    auto *leaves = &pool[path[0]].slot[index(va, 0)];
+    for (unsigned i = 0; i < bytes / page; ++i)
+        if (!leaves[i] || bool(leaves[i] & ps64) != (bytes == large)) return false;
+    for (unsigned i = 0; i < bytes / page; ++i) leaves[i] = 0;
+    for (unsigned l = 0; l < 3; ++l) {
+        for (auto e : pool[path[l]].slot) if (e) return true;
+        allocated[path[l]] = false;
+        --used;
+        pool[path[l + 1]].slot[index(va, l + 1)] = 0;
+    }
+    return true;
+}
+}

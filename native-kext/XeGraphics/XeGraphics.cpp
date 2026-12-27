@@ -1,23 +1,35 @@
 // SPDX-License-Identifier: MIT
 #include "Private.hpp"
+#include "core/Clients.hpp"
 #include <mach/kmod.h>
 
-#define XE_CLIENT(name, parent) \
+// No wire layout has been approved. Distinguish unknown selectors from
+// recognized requests on a service which deliberately cannot start.
+#define XE_EXTERNAL(type) \
+    IOReturn externalMethod(UInt32 selector, IOExternalMethodArguments *, \
+                            IOExternalMethodDispatch *, OSObject *, void *) override { \
+        return xe::route(type, selector) == xe::Method::Unknown ? \
+            kIOReturnUnsupported : kIOReturnNotReady; \
+    }
+
+#define XE_CLIENT(name, parent, type) \
     class name final : public parent { \
         OSDeclareDefaultStructors(name) \
     public: \
+        XE_EXTERNAL(type) \
         bool start(IOService *) override { return false; } \
         void stop(IOService *) override {} \
     }; \
     static_assert(sizeof(name) == sizeof(parent)); \
     OSDefineMetaClassAndStructors(name, parent)
-XE_CLIENT(XeAccelDevice, IOAccelDevice2)
-XE_CLIENT(XeAccelSharedUserClient, IOAccelSharedUserClient2)
+XE_CLIENT(XeAccelDevice, IOAccelDevice2, 5)
+XE_CLIENT(XeAccelSharedUserClient, IOAccelSharedUserClient2, 6)
 #undef XE_CLIENT
 
 class XeAccelCommandQueue final : public IOAccelCommandQueue {
     OSDeclareDefaultStructors(XeAccelCommandQueue)
 public:
+    XE_EXTERNAL(8)
     bool start(IOService *) override { return false; }
     void stop(IOService *) override {}
     void *getOwningTask() const;
@@ -28,6 +40,7 @@ public:
     bool canSubmitCommandBuffer();
     void pauseSubmitCommandBuffer();
 };
+#undef XE_EXTERNAL
 static_assert(sizeof(XeAccelCommandQueue) == sizeof(IOAccelCommandQueue));
 OSDefineMetaClassAndStructors(XeAccelCommandQueue, IOAccelCommandQueue)
 void *XeAccelCommandQueue::getOwningTask() const { return nullptr; }

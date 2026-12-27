@@ -3,7 +3,9 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <sys/sysctl.h>
-#import <Metal/Metal.h>
+#import "../../XeMTLDriver/Offline.h"
+#import <CommonCrypto/CommonDigest.h>
+#include "../../../native-metal/air/air_bc.h"
 
 @protocol XeOfflineInit
 + (instancetype)deviceWithAcceleratorPort:(unsigned int)port;
@@ -35,6 +37,74 @@ static int checkProtocol(Class cls, Protocol *protocol) {
     return 0;
 }
 
+static int checkISA(id<XeISA> state, MTLFunctionType stage, NSUInteger bytes, NSUInteger width) {
+    NSData *code = [state xeCode:stage], *hash = [state xeHash:stage];
+    printf("7D55 %s stage=%lu bytes=%lu SIMD%lu SHA256=", object_getClassName(state),
+           stage, code.length, [state xeWidth:stage]);
+    for (NSUInteger i = 0; i < hash.length; ++i) printf("%02x", ((const uint8_t *)hash.bytes)[i]);
+    puts("");
+    CHECK(code.length && code.length == bytes && [state xeWidth:stage] == width);
+    unsigned char expected[32];
+    CC_SHA256(code.bytes, (CC_LONG)code.length, expected);
+    CHECK(hash.length == sizeof(expected) && !memcmp(hash.bytes, expected, sizeof(expected)));
+    CHECK(code == [state xeCode:stage]);
+    return 0;
+}
+
+static int compileFixtures(Class<XeCompiler> device) {
+    for (NSArray *fixture in @[@[@"vec_add", @"vec_add"], @[@"tri_render", @"tri_vs", @"tri_fs"],
+                               @[@"tex_blend", @"tex_vs", @"tex_fs"], @[@"compositor", @"composite_vs", @"composite_fs"]]) {
+        @autoreleasepool {
+            NSString *file = [NSString stringWithFormat:@"build/%@.metallib", fixture[0]];
+            NSData *data = [NSData dataWithContentsOfFile:file];
+            CHECK(data.length > 88);
+            dispatch_data_t blob = dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            NSError *error = nil;
+            for (NSNumber *cut in @[@0, @87, @(data.length - 1)]) {
+                dispatch_data_t bad = dispatch_data_create_subrange(blob, 0, cut.unsignedIntegerValue);
+                error = nil;
+                CHECK(![device xeNewLibraryWithData:bad error:&error] && [error.domain isEqual:MTLLibraryErrorDomain]);
+            }
+            NSMutableData *broken = [data mutableCopy];
+            ((uint8_t *)broken.mutableBytes)[data.length - 32] ^= 1;
+            dispatch_data_t corrupt = dispatch_data_create(broken.bytes, broken.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            error = nil;
+            CHECK(![device xeNewLibraryWithData:corrupt error:&error] && error);
+            error = nil;
+            id<MTLLibrary> lib = [device xeNewLibraryWithData:blob error:&error];
+            if (!lib) NSLog(@"%@ %@", file, error);
+            CHECK(lib && !error && lib.functionNames.count == fixture.count - 1);
+            CHECK(![lib newFunctionWithName:@"missing"]);
+            id<MTLFunction> fn = [lib newFunctionWithName:fixture[1]];
+            CHECK([fn.name isEqual:fixture[1]]);
+            printf("%s\n", file.UTF8String);
+            if (fixture.count == 2) {
+                CHECK(fn.functionType == MTLFunctionTypeKernel);
+                id<MTLComputePipelineState> cs = [device xeNewComputePipelineStateWithFunction:fn error:&error];
+                CHECK(cs && !error && cs.threadExecutionWidth == 16);
+                CHECK(!checkISA((id)cs, MTLFunctionTypeKernel, 512, 16));
+            } else {
+                MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+                desc.vertexFunction = fn;
+                desc.fragmentFunction = [lib newFunctionWithName:fixture[2]];
+                desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                CHECK(fn.functionType == MTLFunctionTypeVertex && desc.fragmentFunction.functionType == MTLFunctionTypeFragment);
+                id<MTLRenderPipelineState> ps = [device xeNewRenderPipelineStateWithDescriptor:desc error:&error];
+                CHECK(ps && !error);
+                BOOL tri = [fixture[0] isEqual:@"tri_render"];
+                BOOL tex = [fixture[0] isEqual:@"tex_blend"];
+                CHECK(!checkISA((id)ps, MTLFunctionTypeVertex, tri ? 224 : tex ? 320 : 464, 8));
+                CHECK(!checkISA((id)ps, MTLFunctionTypeFragment, tri ? 336 : tex ? 640 : 1280, 16));
+                CHECK(![device xeNewComputePipelineStateWithFunction:fn error:&error] && error);
+                desc.fragmentFunction = nil;
+                error = nil;
+                CHECK(![device xeNewRenderPipelineStateWithDescriptor:desc error:&error] && error);
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 3 || !argv[1][0] || argv[1][0] != '/') return 64;
@@ -57,6 +127,9 @@ int main(int argc, const char **argv) {
         CHECK(class_getInstanceSize(xe) == class_getInstanceSize(base));
         NSDictionary *types = @{@"initWithAcceleratorPort:": @"@20@0:8I16",
                                 @"name": @"@16@0:8", @"registryID": @"Q16@0:8",
+                                @"newLibraryWithData:error:": @"@32@0:8@16^@24",
+                                @"newComputePipelineStateWithFunction:error:": @"@32@0:8@16^@24",
+                                @"newRenderPipelineStateWithDescriptor:error:": @"@32@0:8@16^@24",
                                 @"newCommandQueue": @"@16@0:8", @"newFence": @"@16@0:8"};
         for (NSString *selector in types) {
             SEL sel = NSSelectorFromString(selector);
@@ -86,9 +159,11 @@ int main(int argc, const char **argv) {
             Protocol *protocol = NSProtocolFromString(api);
             CHECK(cls && protocol && [NSBundle bundleForClass:cls] == bundle);
             CHECK(class_conformsToProtocol(cls, protocol));
-            CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue]);
+            NSDictionary *extra = @{@"MTLLibrary": @8, @"MTLFunction": @(sizeof(nm_air_module_t)),
+                                    @"MTLComputePipelineState": @16, @"MTLRenderPipelineState": @24};
+            CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue] + [extra[api] unsignedIntegerValue]);
             Class cursor = class_getSuperclass(cls);
-            CHECK(class_getInstanceSize(cursor) == class_getInstanceSize(cls));
+            CHECK(class_getInstanceSize(cursor) == [chain[1] unsignedIntegerValue]);
             for (id item in chain) {
                 if (![item isKindOfClass:NSString.class]) continue;
                 CHECK(cursor && cursor == NSClassFromString(item));
@@ -98,7 +173,8 @@ int main(int argc, const char **argv) {
             CHECK(checkProtocol(cls, protocol) == 0);
             printf("%s: DSC hierarchy, size and required instance selectors verified\n", class_getName(cls));
         }
-        puts("DSC IOAccelerator symbols, XeMTLDevice, 5 overrides and null port rejection verified");
+        CHECK(!compileFixtures(xe));
+        puts("DSC IOAccelerator symbols, XeMTLDevice, 8 overrides and null port rejection verified");
     }
     return 0;
 }

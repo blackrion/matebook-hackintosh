@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: MIT
+#include "Display.hpp"
+
+namespace xe {
+bool Panel::valid() const {
+    return w == width && h == height && hz == 120 && bpc == 10 && rgb10a2 &&
+           tile4 && pitch >= width * 4 && !(pitch % 128);
+}
+
+bool DisplayPipe::enqueue(const Panel &mode, uint64_t id, uint64_t target) {
+    if (!mode.valid() || count == 4 || id <= lastID || target <= lastVbl || target <= lastTarget)
+        return false;
+    ring[(head + count) % 4] = {id, target, false};
+    lastID = id;
+    lastTarget = target;
+    ++count;
+    return true;
+}
+
+bool DisplayPipe::produced(uint64_t id) {
+    for (unsigned i = 0; i < count; ++i) {
+        auto &flip = ring[(head + i) % 4];
+        if (flip.id == id && !flip.ready) {
+            flip.ready = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t DisplayPipe::vblank(uint64_t sequence) {
+    if (sequence <= lastVbl) return 0;
+    // Count each target once, including gaps and head-of-line blocking.
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &flip = ring[(head + i) % 4];
+        if (flip.target > lastVbl && flip.target <= sequence) {
+            if (!flip.ready) ++late;
+            if (i || !flip.ready || flip.target < sequence) ++misses;
+        }
+    }
+    lastVbl = sequence;
+    const auto &first = ring[head];
+    if (!count || !first.ready || first.target > sequence) return 0;
+    head = (head + 1) % 4;
+    --count;
+    return first.id;
+}
+}

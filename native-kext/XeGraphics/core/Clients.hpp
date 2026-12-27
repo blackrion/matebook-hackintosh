@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stdint.h>
+
+namespace xe {
+enum class Method {
+    Unknown, Config, Name, EventMachine, Stereo, GlobalID, TraceFilter, DeviceInfo, Group,
+    APIProperty, Workarounds, Caps, Debug, Telemetry, InitOA, ReadOA, MapOA, Capture, Hardware,
+    NewResource, DeleteResource, PageOff, Purgeable, SurfaceInfo, ResourceInfo, CreateShmem,
+    DestroyShmem, SharedInfo, DirtyRing, DirtyCommands, FenceMemory, DestroyEvent, MemoryData,
+    Disconnect, BulkPurgeable, Owner, DepthResolve, MemoryInfo, ColorResolve, TelemetryRead,
+    BufferBlit, Preferences, Notify, Submit, Priority, QoS, QueueInfo
+};
+Method route(unsigned type, unsigned selector);
+
+// One serialized owner per process. Monotonic handles never alias recycled slots.
+class XeAccelSharedUserClient {
+    struct Resource { uint64_t id; unsigned refs; bool owned; };
+    Resource slots[32]{};
+    uint64_t next = 1;
+public:
+    uint64_t allocate();
+    bool retain(uint64_t id);
+    bool remove(uint64_t id);
+    bool release(uint64_t id);
+    unsigned refs(uint64_t id) const;
+    void close();
+};
+
+class XeAccelCommandQueue {
+    struct Slot { uint64_t handle, fence; };
+    Slot ring[8]{};
+    unsigned head = 0, count = 0;
+    uint64_t next = 1, completed = 0;
+    XeAccelSharedUserClient &shared;
+public:
+    explicit XeAccelCommandQueue(XeAccelSharedUserClient &owner) : shared(owner) {}
+    uint64_t submit(uint64_t handle);
+    bool complete(uint64_t fence);
+    uint64_t timeline() const { return completed; }
+    void close();
+};
+
+// Normalized offline calls only. No assumptions about private wire structs.
+class Session {
+    unsigned phase = 0;
+    bool closed = false;
+    XeAccelSharedUserClient shared;
+    XeAccelCommandQueue queue{shared};
+public:
+    Session() = default;
+    Session(const Session &) = delete;
+    bool open(unsigned type);
+    bool externalMethod(unsigned type, unsigned selector, uint64_t input, uint64_t &output);
+    bool complete(uint64_t fence) { return queue.complete(fence); }
+    void close();
+};
+}

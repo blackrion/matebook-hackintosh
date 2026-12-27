@@ -208,7 +208,12 @@ def main():
             require(match["IOMatchCategory"] == "IOAccelerator" and
                     match["MetalPluginName"] == "XeMTLDriver", "Metal matching")
         (bundle / "Info.plist").write_bytes(info)
-        run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, "-o", binary)
+        objects = [build / src.with_suffix(".o").name for src in sorted((Path(name) / "core").glob("*.cpp"))]
+        run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, *objects, "-o", binary)
+        cores = ("PPGTT", "Session", "XeAccelCommandQueue") if name == "XeGraphics" else ("DisplayPipe",)
+        defined = run("nm", "-gjU", binary)
+        for core in cores:
+            require("__ZN2xe" + tag(core) in defined, name + " missing " + core)
         result = Image(binary)
         undefined = set(run("nm", "-ju", binary).split())
         require(undefined and not undefined - allowed, sorted(undefined - allowed))
@@ -232,6 +237,8 @@ def main():
             }
             if cls == "XeGraphics":
                 overrides.update({0x688: "11getWorkLoopEv", 0x778: client})
+            elif cls.startswith("XeAccel"):
+                overrides[0x850] = "14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv"
             elif cls == "XeFramebuffer":
                 overrides.update({
                     0x9a8: "16getApertureRangeEi",
