@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
     bool offline = argc == 3 && !strcmp(argv[1],"--offline");
     if (argc != 2 && !offline) return 1;
     const scene test = {background,texel,verify,inputs,1};
-    if (run_render_scene(argv[argc-1],false,offline,&test,true)) return 1;
+    if (run_render_scene(argv[argc-1],false,offline,&test,SKYLIGHT)) return 1;
     texture = true;
-    return run_render_scene(argv[argc-1],true,offline,&test,true);
+    return run_render_scene(argv[argc-1],true,offline,&test,SKYLIGHT);
 }

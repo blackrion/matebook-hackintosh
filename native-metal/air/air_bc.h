@@ -39,7 +39,7 @@ typedef enum {
     NM_ARG_THREAD_POSITION_IN_THREADGROUP,
     NM_ARG_VERTEX_ID, NM_ARG_INSTANCE_ID,
     NM_ARG_POSITION, NM_ARG_POINT_COORD,
-    NM_ARG_FUNCTION_TABLE, NM_ARG_QUAD_ID, NM_ARG_QUAD_LANE, NM_ARG_IMAGEBLOCK, NM_ARG_VARYING, NM_ARG_TEXTURE, NM_ARG_SAMPLER,
+    NM_ARG_FUNCTION_TABLE, NM_ARG_QUAD_ID, NM_ARG_QUAD_LANE, NM_ARG_IMAGEBLOCK, NM_ARG_VARYING, NM_ARG_TEXTURE, NM_ARG_SAMPLER, NM_ARG_THREADS_GRID, NM_ARG_SIMD_WIDTH,
 } nm_air_arg_kind_t;
 
 typedef struct {
@@ -48,6 +48,8 @@ typedef struct {
     uint32_t buffer_index;  // [[buffer(N)]] location index
     uint32_t addr_space;
     char semantic[96];
+    uint32_t location_global; // one-based SSA ID for a function-constant location
+    bool array_ref;
     bool linear;
     bool writable;          // air.read_write or air.write
     uint32_t type_id;       // LLVM type ID of parameter
@@ -63,7 +65,7 @@ typedef enum {
     NM_OP_INSERT_ELEMENT,
     NM_OP_EXTRACT_ELEMENT,
     NM_OP_SHUFFLE,
-    NM_OP_INSERT_VALUE, NM_OP_EXTRACT_VALUE, NM_OP_CALL, NM_OP_CMP, NM_OP_SELECT, NM_OP_BR, NM_OP_PHI, NM_OP_NEG, NM_OP_ALLOCA, NM_OP_SWITCH, NM_OP_FREEZE,
+    NM_OP_INSERT_VALUE, NM_OP_EXTRACT_VALUE, NM_OP_CALL, NM_OP_CMP, NM_OP_SELECT, NM_OP_BR, NM_OP_PHI, NM_OP_NEG, NM_OP_ALLOCA, NM_OP_SWITCH, NM_OP_FREEZE, NM_OP_UNREACHABLE,
 } nm_bc_op_kind_t;
 
 typedef struct {

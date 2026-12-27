@@ -36,7 +36,7 @@ static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
     return true;
 }
 
-static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled) {
+static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, bool quad, bool integer) {
     uint32_t *dw = (uint32_t *)(mem + BATCH);
     uint8_t *state = mem + STATE;
     const unsigned mocs = 2; // MTL internal WB
@@ -47,7 +47,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled) 
                  ISL_FORMAT_B8G8R8A8_UNORM, tiled, false, mocs)) return 0;
     if (p->sampled) {
         *(uint32_t *)(state + TABLE + 4) = SOURCE;
-        if (!surface(&dev, state, SOURCE, ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs))
+        if (!surface(&dev, state, SOURCE, integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs))
             return 0;
         GFX125_SAMPLER_STATE_pack(NULL, state + SAMPLER, &(struct GFX125_SAMPLER_STATE){
             .MinModeFilter = MAPFILTER_NEAREST, .MagModeFilter = MAPFILTER_NEAREST,
@@ -140,7 +140,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled) 
     EMIT(3DSTATE_WM_DEPTH_STENCIL);
     EMIT(3DSTATE_WM_HZ_OP);
     EMIT(3DSTATE_VF);
-    EMIT(3DSTATE_VF_TOPOLOGY, .PrimitiveTopologyType = _3DPRIM_TRILIST);
+    EMIT(3DSTATE_VF_TOPOLOGY, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST);
     GFX125_3DSTATE_VERTEX_ELEMENTS_pack(NULL, dw++, &(struct GFX125_3DSTATE_VERTEX_ELEMENTS){
         GFX125_3DSTATE_VERTEX_ELEMENTS_header });
     GFX125_VERTEX_ELEMENT_STATE_pack(NULL, dw, &(struct GFX125_VERTEX_ELEMENT_STATE){
@@ -188,8 +188,8 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled) 
          .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
          .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,
          .DestinationAlphaBlendFactor = BLENDFACTOR_INV_SRC_ALPHA);
-    EMIT(3DPRIMITIVE, .PrimitiveTopologyType = _3DPRIM_TRILIST,
-         .VertexCountPerInstance = 3, .InstanceCount = 1);
+    EMIT(3DPRIMITIVE, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
+         .VertexCountPerInstance = quad ? 4 : 3, .InstanceCount = 1);
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
          .TileCacheFlushEnable = true, .DCFlushEnable = true,
          .PostSyncOperation = WriteImmediateData, .Address = BASE + SYNC + 8, .ImmediateData = POST);

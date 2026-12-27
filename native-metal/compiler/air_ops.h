@@ -92,10 +92,19 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
                           nir_def *x, nir_def *y, nir_def *z) {
     if (!x || (n >= 2 && !y) || (n >= 3 && !z)) return NULL;
     if ((n >= 2 && x->bit_size != y->bit_size) || (n >= 3 && x->bit_size != z->bit_size)) return NULL;
+    if (n == 1 && !strcmp(name,"air.convert.u.v2i32.s.v2i16")) return nir_i2i32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.u.v3i16.f.v3f32")) return nir_f2u16(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v4f32.s.v4i32")) return nir_i2f32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v4f32.u.v4i32")) return nir_u2f32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v4f32.s.v4i16")) return nir_i2f32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.f16.s.i8")) return nir_i2f16(b,x);
+    if (n == 2 && (!strcmp(name,"air.min.u.i16") || !strcmp(name,"air.min.u.v3i16"))) return nir_umin(b,x,y);
     if (n == 1 && !strcmp(name,"air.convert.u.v2i32.u.v2i16")) return nir_u2u32(b,x);
     if (n == 1 && !strcmp(name,"air.convert.s.v2i32.s.v2i16")) return nir_i2i32(b,x);
     if (n == 1 && !strcmp(name,"air.convert.u.v2i16.u.v2i32")) return nir_u2u16(b,x);
     if (n == 2 && x->bit_size == 32 && x->num_components == 1 && y->num_components == 1) {
+        if (!strcmp(name,"llvm.usub.sat.i32")) return nir_usub_sat(b,x,y);
+        if (!strcmp(name,"air.mul_hi.u.i32")) return nir_umul_high(b,x,y);
         if (!strcmp(name,"llvm.umin.i32")) return nir_umin(b,x,y);
         if (!strcmp(name,"llvm.umax.i32")) return nir_umax(b,x,y);
         if (!strcmp(name,"llvm.smin.i32") || !strcmp(name,"air.min.s.i32")) return nir_imin(b,x,y);
@@ -126,6 +135,9 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     if (n == 1 && !strcmp(name,"air.convert.s.v3i32.u.v3i16")) return nir_u2u32(b,x);
     if (n == 1 && !strcmp(name,"air.convert.u.v2i16.s.v2i32")) return nir_u2u16(b,x);
     if (n == 1 && !strcmp(name,"air.convert.f.v3f32.u.v3i16")) return nir_u2f32(b,x);
+    if (n == 1 && (!strcmp(name,"air.convert.f.f32.s.i8") || !strcmp(name,"air.convert.f.v3f32.s.v3i16") ||
+                   !strcmp(name,"air.convert.f.v4f32.s.v4i8"))) return nir_i2f32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v4f16.s.v4i8")) return nir_i2f16(b,x);
     if (n == 1 && !strcmp(name,"air.convert.f.f32.s.i16")) return nir_i2f32(b,x);
     if (n == 1 && !strcmp(name,"air.convert.u.v4i32.f.v4f16")) return nir_f2u32(b,x);
     if (n == 1 && !strcmp(name,"air.reverse_bits.i32")) return nir_bitfield_reverse(b,x);
@@ -159,7 +171,7 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     if (n == 1 && !strcmp(name,"air.convert.f.f16.s.i32")) return nir_i2f16(b,x);
     if (n == 1 && !strcmp(name,"air.convert.f.f16.u.i8")) return nir_u2f16(b,x);
     if (n == 1 && !strcmp(name,"air.convert.f.f32.u.i8")) return nir_u2f32(b,x);
-    if (n == 1 && (!strcmp(name,"air.all.v2i1") || !strcmp(name,"air.all.v3i1") || !strcmp(name,"air.any.v2i1") || !strcmp(name,"air.any.v3i1") || !strcmp(name,"air.any.v4i1"))) {
+    if (n == 1 && (!strcmp(name,"air.all.v4i1") || !strcmp(name,"air.all.v2i1") || !strcmp(name,"air.all.v3i1") || !strcmp(name,"air.any.v2i1") || !strcmp(name,"air.any.v3i1") || !strcmp(name,"air.any.v4i1"))) {
         nir_def *r = nir_channel(b,x,0);
         for (unsigned i = 1; i < x->num_components; i++)
             r = name[5] == 'l' ? nir_iand(b,r,nir_channel(b,x,i)) : nir_ior(b,r,nir_channel(b,x,i));
@@ -167,6 +179,9 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     }
 #define MATCH(op, argc) (n == argc && !strncmp(name,"air." op, sizeof("air." op)-1) && \
                          !strcmp(name+sizeof("air." op)-1,suffix))
+    if (MATCH("fast_rint",1)) return nir_fround_even(b,x);
+    if (MATCH("fast_tanh",1) || MATCH("tanh",1))
+        return x->bit_size == 16 ? nir_f2f16(b,nir_tanh_emulated(b,nir_f2f32(b,x))) : nir_tanh_emulated(b,x);
     if (MATCH("fast_fmod",2)) return nir_frem(b,x,y);
     if (MATCH("round",1)) return nir_fmul(b,nir_fsign(b,x),nir_ffloor(b,nir_fadd_imm(b,nir_fabs(b,x),0.5)));
     if (MATCH("fast_ceil",1) || MATCH("ceil",1)) return nir_fceil(b,x);

@@ -2,12 +2,15 @@
 #pragma once
 #include "../compiler/air_render.h"
 #include "render_batch.h"
+#include "../air/direct.h"
+
+enum scene_kind { LOCAL, SKYLIGHT, QC_FLOAT, QC_UINT };
 #include <IOSurface/IOSurfaceRef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static bool compile_library(const char *path, bool textured, bool layers, bool sky, nm_render_program *p) {
+static bool compile_library(const char *path, bool textured, bool layers, enum scene_kind kind, nm_render_program *p) {
     FILE *fp = fopen(path, "rb");
     if (!fp) { perror(path); return false; }
     if (fseek(fp,0,SEEK_END)) { fclose(fp); return false; }
@@ -19,9 +22,11 @@ static bool compile_library(const char *path, bool textured, bool layers, bool s
     char err[256] = {0};
     nm_metallib_t lib = {0};
     nm_air_module_t m[2] = {0};
-    bool ok = size && size == (size_t)len && nm_metallib_parse(data, size, &lib, err, sizeof(err));
+    bool ok = size && size == (size_t)len && direct(data, size, &lib);
     for (unsigned i = 0; ok && i < 2; i++) {
-        const nm_metallib_fn_t *f = nm_metallib_find(&lib, sky ?
+        const nm_metallib_fn_t *f = nm_metallib_find(&lib, kind >= QC_FLOAT ?
+            (i ? (kind == QC_UINT ? "read_surf_frag_rg_uint" : "read_surf_frag") : "read_surf_vert") :
+            kind == SKYLIGHT ?
             (textured ? (i ? "SimpleTextureFragment" : "SimpleVertex") :
                         (i ? "SimpleColorFragment" : "SimpleColorVertex")) : layers ?
             (i ? "composite_fs" : "composite_vs") : textured ?
@@ -30,7 +35,15 @@ static bool compile_library(const char *path, bool textured, bool layers, bool s
                     f->name, &m[i], err, sizeof(err)) && m[i].stage == i;
         if (ok) printf("AIR %s: %u instructions, %u helpers\n", f->name, m[i].inst_count, m[i].helper_count);
     }
-    if (ok && sky) {
+    if (ok && kind >= QC_FLOAT) {
+        const nm_air_arg_t *f = m[1].args;
+        ok = m[0].arg_count == 1 && m[0].args[0].kind == NM_ARG_VERTEX_ID &&
+             !m[0].varying_count && m[1].color_count == 1 && !m[1].color_slot[0] &&
+             m[1].arg_count == 3 && f[0].kind == NM_ARG_POSITION &&
+             f[1].kind == NM_ARG_BUFFER && !f[1].buffer_index && !f[1].writable &&
+             f[2].kind == NM_ARG_TEXTURE && !f[2].buffer_index && !f[2].writable;
+        if (ok) puts("VUE position only, buffer 0 mip=0, texture 0, built-in read sampler, RT 0");
+    } else if (ok && kind == SKYLIGHT) {
         const nm_air_arg_t *v = m[0].args, *f = m[1].args;
         ok = m[0].arg_count == 3 && m[0].varying_count == 1 &&
              v[0].kind == NM_ARG_ATTRIBUTE && !v[0].buffer_index &&
@@ -87,9 +100,9 @@ static inline unsigned quantize(unsigned c, unsigned max) {
 
 #include "surface_submit.h"
 
-static int run_render_scene(const char *path, bool textured, bool offline, const scene *test, bool sky) {
+static int run_render_scene(const char *path, bool textured, bool offline, const scene *test, enum scene_kind kind) {
     nm_render_program p;
-    if (!compile_library(path, textured, test->uniforms != NULL, sky, &p)) return 1;
+    if (!compile_library(path, textured, test->uniforms != NULL, kind, &p)) return 1;
     printf("VS %uB vertex_id=%d urb_read=%u grf_start=%u urb=%ux%u@%u threads=%u\n",
            p.vs.base.base.program_size, p.vs.uses_vertexid, p.vs.base.urb_read_length,
            p.vs.base.base.dispatch_grf_start_reg, p.urb.entries[0], p.urb.size[0],
@@ -107,7 +120,7 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
         !p.vs.base.base.program_size || p.vs.base.base.program_size > 4096 ||
         p.fs.base.program_size > 4096 || !p.fs.dispatch_16 ||
         p.fs.prog_offset_16 >= p.fs.base.program_size || p.fs.prog_offset_16 % 64 ||
-        p.sampled != textured || p.fs.num_varying_inputs != (sky ? 1u : textured ? 2u : 0u) ||
+        p.sampled != textured || p.fs.num_varying_inputs != (kind >= QC_FLOAT ? 0u : kind == SKYLIGHT ? 1u : textured ? 2u : 0u) ||
         p.vs.base.base.total_scratch || p.fs.base.total_scratch) {
         fprintf(stderr, "Unsupported shader payload\n");
         goto done;
@@ -131,17 +144,17 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
                 ((uint32_t *)(image + TEX))[y * TEX_SIDE + x] = test->texel(x, y);
     }
     if (test->uniforms) test->uniforms(image, 0);
-    for (unsigned target = 0; target < (textured && !sky ? 2u : 1u); target++) {
+    for (unsigned target = 0; target < (textured && kind == LOCAL ? 2u : 1u); target++) {
         bool tiled = target == 1;
         if (!textured || (tiled && !test->uniforms)) {
             for (unsigned i = RT; i < BYTES; i += 4)
                 *(uint32_t *)(image + i) = textured ? test->background(tiled) : SENTINEL;
         }
-        size_t bytes = build_batch(image, &p, tiled);
+        size_t bytes = build_batch(image, &p, tiled, kind >= QC_FLOAT, kind == QC_UINT);
         printf("gen125 batch=%zuB push=%uKiB PS threads=%u\n", bytes, p.push_kb, p.ps_threads);
         fflush(stdout);
         if (!bytes || bytes > VS_OFFSET) { status = 1; break; }
-        status = offline ? 0 : submit(image, textured || sky, tiled, test, false);
+        status = offline ? 0 : submit(image, textured || kind == SKYLIGHT, tiled, test, false);
         if (status) break;
     }
 done:
@@ -151,5 +164,5 @@ done:
 }
 
 static inline int run_scene(const char *path, bool textured, bool offline, const scene *test) {
-    return run_render_scene(path, textured, offline, test, false);
+    return run_render_scene(path, textured, offline, test, LOCAL);
 }

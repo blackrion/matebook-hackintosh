@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../air/direct.h"
 #include "../compiler/air_render.h"
 #include "../compiler/air_to_intel.h"
 #include "image_audit.h"
@@ -13,33 +14,6 @@
 
 typedef struct { unsigned count, air, nir, isa; } stats;
 typedef struct { char reason[256]; unsigned count; } failure;
-
-static uint32_t be32(const uint8_t *p) {
-    return (uint32_t)p[0]<<24 | (uint32_t)p[1]<<16 | (uint32_t)p[2]<<8 | p[3];
-}
-
-// Only the direct AIR64 slice counts. The GPU archives contain additional
-// embedded MTLB headers which are not framework entry points.
-static bool direct(const uint8_t *data, size_t size, nm_metallib_t *lib) {
-    if (size >= 4 && !memcmp(data,"MTLB",4)) {
-        char err[256];
-        if (nm_metallib_parse(data,size,lib,err,sizeof(err))) return true;
-        fprintf(stderr,"%s\n",err);
-        return false;
-    }
-    if (size < 8 || be32(data) != 0xcafebabe || be32(data+4) > (size-8)/20) return false;
-    for (unsigned i = 0; i < be32(data+4); i++) {
-        const uint8_t *arch = data + 8 + 20*i;
-        if (be32(arch) != 0x01000017) continue;
-        size_t off = be32(arch+8), len = be32(arch+12);
-        if (off > size || len > size-off) return false;
-        char err[256];
-        if (nm_metallib_parse(data+off,len,lib,err,sizeof(err))) return true;
-        fprintf(stderr,"%s\n",err);
-        return false;
-    }
-    return false;
-}
 
 static int ranked(const void *a, const void *b) {
     const failure *x = a, *y = b;
@@ -80,6 +54,35 @@ static const char *label[] = {"VS","FS","CS","total","imageblock","library"};
 static nm_air_module_t visible[2];
 static unsigned linked, linked_isa, exports, decoded_exports, unlinked, freezes;
 
+// Keep up to four isolated MPS compilers busy. The parent decodes AIR,
+// then prints results in original export order regardless of completion order.
+typedef struct {
+    const char *name;
+    bool tile, air, valid;
+    unsigned bytes;
+    char error[768];
+} kernel_result;
+
+typedef struct { pid_t pid; int fd; kernel_result *result; } job;
+
+static bool collect(job jobs[4], unsigned *active) {
+    int status;
+    pid_t pid = waitpid(-1,&status,0);
+    unsigned i = 0;
+    while (i < *active && jobs[i].pid != pid) i++;
+    if (pid < 0 || i == *active) return false;
+    job done = jobs[i];
+    jobs[i] = jobs[--*active];
+    kernel_result *result = done.result;
+    ssize_t bytes = read(done.fd,result,sizeof(*result));
+    close(done.fd);
+    if (WIFSIGNALED(status)) {
+        snprintf(result->error,sizeof(result->error),"compiler signal %d",WTERMSIG(status));
+        return true;
+    }
+    return !status && bytes == sizeof(*result);
+}
+
 static int scan(const char *path, stats totals[6], failure **failures, unsigned *count) {
     FILE *fp = fopen(path,"rb");
     struct stat st;
@@ -93,7 +96,10 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
     if (!list) return 1;
     memset(list+*count,0,lib.function_count*sizeof(*list));
     *failures = list;
-    unsigned modules = 0;
+    unsigned modules = 0, active = 0, kernels = 0;
+    job jobs[4];
+    kernel_result *results = getenv("NM_MPS") ? calloc(lib.function_count,sizeof(*results)) : NULL;
+    if (getenv("NM_MPS") && !results) return 1;
     for (size_t i = 0; i < lib.function_count; i++) {
         nm_metallib_fn_t *f = &lib.functions[i];
         // Several exported names may share the same bitcode slice.
@@ -104,7 +110,8 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         if (!alias) modules++;
         bool library = f->stage > NM_AIR_STAGE_KERNEL;
         bool tile = !library && memmem(f->bitcode,f->bitcode_size,"imageblock",10) != NULL;
-        printf("%s %s%s ",label[library ? 5 : f->stage],f->name,tile ? " [imageblock]" : "");
+        if (!results || f->stage != NM_AIR_STAGE_KERNEL)
+            printf("%s %s%s ",label[library ? 5 : f->stage],f->name,tile ? " [imageblock]" : "");
         fflush(stdout);
         char err[768];
         nm_air_module_t m;
@@ -127,10 +134,37 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
                 totals[5].air += ok;
                 totals[3].air += ok;
             }
-            if (!ok) record(list,count,err);
+            if (!ok && !results) record(list,count,err);
             continue;
         }
 
+        if (results && f->stage == NM_AIR_STAGE_KERNEL) {
+            kernel_result *result = &results[kernels++];
+            result->name = f->name;
+            result->tile = tile;
+            result->air = ok;
+            if (!ok) snprintf(result->error,sizeof(result->error),"%s",err);
+            else {
+                if (active == 4 && !collect(jobs,&active)) return 1;
+                int fd[2];
+                if (pipe(fd)) return 1;
+                pid_t pid = fork();
+                if (pid < 0) return 1;
+                if (!pid) {
+                    close(fd[0]);
+                    nm_intel_cs_binary_t cs;
+                    if (nm_compile_air_to_intel_cs(&m,32,&cs,result->error,sizeof(result->error)))
+                        result->bytes = cs.binary_size;
+                    result->valid = cs.validated;
+                    nm_intel_cs_binary_dispose(&cs);
+                    _exit(write(fd[1],result,sizeof(*result)) == sizeof(*result) ? 0 : 1);
+                }
+                close(fd[1]);
+                jobs[active++] = (job){pid,fd[0],result};
+            }
+            nm_air_module_dispose(&m);
+            continue;
+        }
         bool valid = false;
         unsigned bytes = 0;
         if (ok && f->stage == NM_AIR_STAGE_KERNEL) {
@@ -154,38 +188,10 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
                     printf("[linked %s] ",visible[0].kernel_name);
                     break;
                 }
-            // Isolate Mesa validation failures so a bad module cannot truncate the census.
-            struct { unsigned bytes; bool valid; char error[768]; } result = {0};
-            int fd[2];
-            pid_t child = 0;
-            bool isolate = getenv("NM_MPS") != NULL;
-            if (isolate && (pipe(fd) || (child = fork()) < 0)) return 1;
-            if (!child) {
-                nm_intel_cs_binary_t cs;
-                if (nm_compile_air_to_intel_cs(&m,32,&cs,err,sizeof(err))) bytes = cs.binary_size;
-                valid = cs.validated;
-                nm_intel_cs_binary_dispose(&cs);
-                if (isolate) {
-                    close(fd[0]);
-                    result.bytes = bytes;
-                    result.valid = valid;
-                    snprintf(result.error,sizeof(result.error),"%s",err);
-                    _exit(write(fd[1],&result,sizeof(result)) == sizeof(result) ? 0 : 1);
-                }
-            } else {
-                close(fd[1]);
-                ssize_t got = read(fd[0],&result,sizeof(result));
-                close(fd[0]);
-                int status;
-                if (waitpid(child,&status,0) != child) return 1;
-                if (WIFSIGNALED(status)) snprintf(err,sizeof(err),"compiler signal %d",WTERMSIG(status));
-                else {
-                    if (status || got != sizeof(result)) return 1;
-                    bytes = result.bytes;
-                    valid = result.valid;
-                    snprintf(err,sizeof(err),"%s",result.error);
-                }
-            }
+            nm_intel_cs_binary_t cs;
+            if (nm_compile_air_to_intel_cs(&m,32,&cs,err,sizeof(err))) bytes = cs.binary_size;
+            valid = cs.validated;
+            nm_intel_cs_binary_dispose(&cs);
             if (m.visible && bytes) linked_isa++;
             if (!bytes && !strcmp(err,"unlinked visible function table")) unlinked++;
         } else if (ok) bytes = nm_compile_stage(&m,&valid,err,sizeof(err));
@@ -202,6 +208,21 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         }
         nm_air_module_dispose(&m);
     }
+    while (active) if (!collect(jobs,&active)) return 1;
+    for (unsigned i=0; i<kernels; i++) {
+        kernel_result *r = results+i;
+        printf("CS %s%s AIR=%d NIR=%d ISA=%uB %s\n",r->name,r->tile ? " [imageblock]" : "",
+               r->air,r->valid,r->bytes,r->error);
+        if (r->bytes && !r->valid) return 1;
+        if (!r->bytes) record(list,count,r->error);
+        for (unsigned j=2; j <= (r->tile ? 4u : 3u); j++) {
+            totals[j].count++;
+            totals[j].air += r->air;
+            totals[j].nir += r->valid;
+            totals[j].isa += r->bytes != 0;
+        }
+    }
+    free(results);
     printf("%s exports=%zu modules=%u\n",path,lib.function_count,modules);
     nm_metallib_dispose(&lib);
     munmap(data,st.st_size);

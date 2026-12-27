@@ -14,3 +14,14 @@ index 23e754e..11f9374 100644
  files_libnir = []
 +with_nir_headers_only = false # native-metal
  if with_nir_headers_only
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -2284,3 +2284,7 @@ nir_is_scalar_nuw(nir_shader *shader, struct hash_table *range_ht, nir_scalar scalar)
+       nir_scalar src0 = nir_scalar_chase_alu_src(scalar, 0);
+       nir_scalar src1 = nir_scalar_chase_alu_src(scalar, 1);
++      /* ishl has a 32-bit shift count even for narrow data. The equal-width
++       * bound proof cannot establish NUW for this case. */
++      if (alu->op == nir_op_ishl && src0.def->bit_size != src1.def->bit_size)
++         return false;
+       return nir_is_op_nuw(shader, range_ht, alu->op, src0, src1);

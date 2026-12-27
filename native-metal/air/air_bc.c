@@ -483,6 +483,10 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         d->mod->block_count = ops[0];
         return true;
     }
+    if (code == 15 && !nops) {
+        nm_bc_inst_t in = {.kind=NM_OP_UNREACHABLE};
+        return push_inst(d,&in);
+    }
     if (code == 58) {
         // FREEZE has one relative value operand (backward reference).
         if (nops != 1 || !ops[0] || ops[0] > cur) return false;
@@ -691,21 +695,26 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         return push_inst(d, &in);
     }
     if (code == 43 && nops >= 4 && nops <= 19) {
-        // INST_GEP: [inbounds, elem_ty, rel_ptr, rel_idx0, ...]
-        for (unsigned i = 2; i < nops; i++) if (!ops[i] || ops[i] > cur) return false;
-        uint32_t inbounds = (uint32_t)ops[0];
-        uint32_t elem_ty = (uint32_t)ops[1];
-        uint32_t ptr = cur - (uint32_t)ops[2];
-        uint32_t idx = cur - (uint32_t)ops[3];
-        uint32_t ptr_ty = (ptr < d->mod->value_count) ? d->mod->values[ptr].type_id : 0;
-        uint32_t dst = push_value(d, ptr_ty, false, 0);
-        nm_bc_inst_t in = {
-            .kind = NM_OP_GEP, .dst_val = dst, .dst_type = elem_ty,
-            .op0 = ptr, .op1 = idx, .flags = inbounds
-        };
-        in.count = nops - 3;
-        for (unsigned i = 0; i < in.count; i++) in.ids[i] = cur - ops[i+3];
-        return push_inst(d, &in);
+        // Each GEP operand is a relative value/type pair. Forward
+        // references wrap at 32 bits and carry an explicit type ID.
+        nm_bc_inst_t in = {.kind=NM_OP_GEP,.flags=ops[0],.dst_type=ops[1]};
+        uint32_t ptr_ty = 0;
+        for (unsigned k=2; k<nops;) {
+            bool base = k == 2;
+            uint64_t rel = ops[k++];
+            if (!rel || rel > UINT32_MAX) return false;
+            uint32_t id = cur - (uint32_t)rel;
+            if (id >= cur && (k >= nops || ops[k] >= d->mod->type_count)) return false;
+            uint32_t ty = id >= cur ? ops[k++] : d->mod->values[id].type_id;
+            if (base) {
+                in.op0 = id;
+                ptr_ty = ty;
+            } else in.ids[in.count++] = id;
+        }
+        if (!in.count) return false;
+        in.op1 = in.ids[0];
+        in.dst_val = push_value(d,ptr_ty,false,0);
+        return push_inst(d,&in);
     }
     if (code == 20 && nops >= 3) {
         // INST_LOAD: [rel_ptr, ty, align, isvolatile]
@@ -720,10 +729,13 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
     if (code == 2 && nops >= 3) {
         // INST_BINOP: [rel_lhs, rel_rhs, opcode, (optional flags)]
         uint32_t lhs = cur - (uint32_t)ops[0];
-        uint32_t rhs = cur - (uint32_t)ops[1];
-        uint32_t binop = (uint32_t)ops[2];
-        uint32_t flags = (nops >= 4) ? (uint32_t)ops[3] : 0;
-        uint32_t res_ty = (lhs < d->mod->value_count) ? d->mod->values[lhs].type_id : 0;
+        unsigned k = lhs >= cur ? 2 : 1;
+        if (nops < k+2 || !ops[0] || ops[0] > UINT32_MAX || !ops[k] || ops[k] > UINT32_MAX) return false;
+        uint32_t rhs = cur - (uint32_t)ops[k];
+        uint32_t binop = ops[k+1];
+        uint32_t flags = nops > k+2 ? ops[k+2] : 0;
+        uint32_t res_ty = lhs < cur ? d->mod->values[lhs].type_id : ops[1];
+        if (res_ty >= d->mod->type_count) return false;
         uint32_t dst = push_value(d, res_ty, false, 0);
         nm_bc_inst_t in = {
             .kind = NM_OP_BINOP, .dst_val = dst, .dst_type = res_ty,
@@ -1138,8 +1150,27 @@ arguments: ;
                     arg.buffer_index = UINT32_MAX;
                 } else if (md_is_str(d, tok, "air.arg_type_name") && j + 1 < an->ref_count) {
                     uint32_t name = d->md_refs[an->ref_start + j + 1];
+                    arg.array_ref = name && name <= d->md_count && d->md[name-1].kind == MD_STRING &&
+                        !strncmp(d->md_strbuf + d->md[name-1].str_offset,"array_ref<",10);
                     resource_type = (arg.kind == NM_ARG_TEXTURE &&
                                      (md_is_str(d, name, "texture2d<float, sample>") ||
+                                      md_is_str(d, name, "array_ref<texture2d_array<ushort, write>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d_array<ushort, sample>>") ||
+                                      md_is_str(d, name, "texture2d_array<ushort, write>") ||
+                                      md_is_str(d, name, "texture2d_array<ushort, sample>") ||
+                                      md_is_str(d, name, "texture2d_array<int, write>") ||
+                                      md_is_str(d, name, "array_ref<texture2d_array<half, sample>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d_array<half, write>>") ||
+                                      md_is_str(d, name, "texture2d<int, write>") ||
+                                      md_is_str(d, name, "texture2d<short, read>") ||
+                                      md_is_str(d, name, "texture2d<short, sample>") ||
+                                      md_is_str(d, name, "texture2d_array<int, sample>") ||
+                                      md_is_str(d, name, "array_ref<texture2d<float, sample>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d<float, write>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d<half, sample>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d<half, write>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d_array<float, sample>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d_array<float, write>>") ||
                                       md_is_str(d, name, "texture2d<uint, write>") ||
                                       md_is_str(d, name, "texture2d<int, sample>") ||
                                       md_is_str(d, name, "texture2d_array<half, sample>") ||
@@ -1177,6 +1208,10 @@ arguments: ;
                     arg.kind = NM_ARG_LID;
                 } else if (md_is_str(d,tok,"air.threads_per_threadgroup")) {
                     arg.kind = NM_ARG_SIZE;
+                } else if (md_is_str(d,tok,"air.threads_per_simdgroup")) {
+                    arg.kind = NM_ARG_SIMD_WIDTH;
+                } else if (md_is_str(d,tok,"air.threads_per_grid")) {
+                    arg.kind = NM_ARG_THREADS_GRID;
                 } else if (md_is_str(d,tok,"air.threadgroups_per_grid")) {
                     arg.kind = NM_ARG_GRID;
                 } else if (md_is_str(d,tok,"air.simdgroup_index_in_threadgroup")) {
@@ -1197,6 +1232,19 @@ arguments: ;
                     int64_t loc = 0;
                     if (md_get_i64(d, d->md_refs[an->ref_start + j + 1], &loc)) {
                         arg.buffer_index = (uint32_t)loc;
+                    } else if (d->mod->stage == NM_AIR_STAGE_KERNEL && arg.kind == NM_ARG_TEXTURE) {
+                        uint32_t ref = d->md_refs[an->ref_start+j+1];
+                        if (!ref || ref > d->md_count || d->md[ref-1].kind != MD_VALUE) return false;
+                        unsigned id = d->md[ref-1].val_id;
+                        if (id >= d->mod->first_param_val_id || arg.param_index >= 111) return false;
+                        const nm_bc_value_t *g = d->mod->values + id;
+                        if (g->global_as != 2 || !g->initializer ||
+                            (strncmp(g->name,"_ZL3",4) || g->name[4] < '2' || g->name[4] > '9' ||
+                             strncmp(g->name+5,"__metal_implicit_attr_int_expr_",31))) return false;
+                        // Offline binding table reserves BTIs 129..239 for
+                        // symbolic texture locations. Keep the global for relocation.
+                        arg.location_global = id+1;
+                        arg.buffer_index = 128 + arg.param_index;
                     }
                     j++;
                 } else if (md_is_str(d, tok, "air.address_space") && j + 1 < an->ref_count) {
@@ -1324,7 +1372,7 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
             const nm_bc_inst_t *in = m->insts+i;
             if (in->op0 >= m->value_count || in->op1 >= m->value_count ||
                 in->op2 >= m->value_count || in->dst_type >= m->type_count) ok = false;
-            if (in->kind == NM_OP_CALL || in->kind == NM_OP_PHI)
+            if (in->kind == NM_OP_CALL || in->kind == NM_OP_PHI || in->kind == NM_OP_GEP)
                 for (unsigned j=0; j<in->count; j += in->kind == NM_OP_PHI ? 2 : 1)
                     if (in->ids[j] >= m->value_count) ok = false;
             if (!ok) dec_err(&d,"unresolved AIR operand");

@@ -384,3 +384,70 @@ done
 | stall（开机/24h） | 0/6 | 0/6 | 0 |
 
 fallback 保持 768。已有粘滞位再次置位无法由增量排除。以上只覆盖本次开机的设备状态。
+
+## Stage 1.2i · QuartzCore 系统着色器真机验证与 MPS 七库回归
+
+### QuartzCore · 25G342 本机 8086:7D55 rev 08
+
+[真机脚本](scripts/build_stage1_quartzcore_live.sh)只读打开
+`/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib`。
+[切片解析](air/direct.h)只接受直接 MTLB 或 FAT 表中的 AIR64（0x01000017），不搜索 GPU 归档中的嵌套 MTLB。以下两组共享苹果原版 VS，原始 AIR 未改写。经 NIR 校验和 Intel 12.70 后端编译，RCS0 以四顶点 triangle strip 覆盖全屏，PS 使用 SIMD16。
+
+| VS | FS | 源纹理 | VS / FS 字节 | BGRA8 匹配 | 错误 |
+|---|---|---|---:|---:|---:|
+| read_surf_vert | read_surf_frag | RGBA8 UNORM | 224 / 976 | 65536/65536 | 0 |
+| read_surf_vert | read_surf_frag_rg_uint | RGBA8 UINT | 224 / 880 | 65536/65536 | 0 |
+
+VS 只读 vertex_id，VUE 传位置，无用户 varying。FS 取像素中心坐标、只读 buffer 0 的 mip 0 和 texture 0（BTI 1），通过 `air.get_read_sampler` 和整数坐标读取，不需要外部 sampler 参数。输出为 RT 0（BTI 0）。源纹理和目标均为 256×256，源 RGBA 字节为 (x, y, x XOR y, 255)。[CPU 参考](xe_submit/quartzcore_live.c)对第一组独立计算 BGRA 通道顺序，第二组按原始 half 系数 0x1419 缩放 R/G，先舍入到 half 再量化至 UNORM8，B=0、A=255。两次均直接 MAP_USERPTR 到行距 1024 的 IOSurface。user fence 0x55aa0002 和 PostSync 0xc0ffee123456789a 完成后重新 IOSurfaceLock 逐像素检查。该测试覆盖这两条读取路径，未运行完整 Core Animation 合成器。
+
+### MPS · 离线编译
+
+对 0101a86 和本轮使用相同的七个系统库与 32 线程编译配置。按 CS 的首次失败统计，原先 1769 个失败的前五类为 FUNCTION_BLOCK record 15 共 261、二维数组 f32 采样 193、入口元数据 105、二维 f32 gather 89、私有内存 memset 87。上一节的 277 包括 16 个库导出。本轮分开统计库导出，按库内导出顺序汇总 CS，最多并行四个隔离的编译子进程。
+
+- record 15 解为 unreachable，作为 CFG 终结指令处理，保留 PHI 前驱关系。GEP 和 BINOP 解码识别前向 SSA 引用附带的类型。
+- 二维数组采样将层索引与坐标组合，偏移仍为二维。gather 和写入支持经 helper 传递的动态资源句柄。栈上的 64 位句柄由两个 32 位字重组。非易失、常量长度且按整字覆盖的栈基址 memset 复制字节模式并检查分配长度。
+- 入口识别 array_ref、额外纹理类型、网格线程数和 SIMD 宽度。离线 ABI 为符号位置保留 BTI 129–239 并记录位置全局量，array_ref 描述符按参数序号放在 0x20000000 起的 64 KiB 槽。buffer 31 基址加 4112 存网格线程数，加 8192 存函数常量存在位。需要宿主填充这些资源，未在真机运行 MPS 内核或验证框架绑定。
+- `generate_keypoint_list` 基线在 Mesa 访存向量化过程中触发 `nir_is_op_nuw` 等宽断言。窄整数左移使用 32 位移位量。[Mesa 补丁](patches/mesa-f01e9b0.diff)在操作数宽度不同时放弃该左移的无符号无溢出推断，保留断言及 `nir_validate_shader`。本机离线生成 2848 字节 ISA。
+
+| 七库指标 | 0101a86 | 1.2i | 新增 |
+|---|---:|---:|---:|
+| CS AIR | 2790/3378 (82.59%) | 3217/3378 (95.23%) | 427 |
+| CS NIR 校验 | 1609/3378 (47.63%) | 2592/3378 (76.73%) | 983 |
+| CS ISA | 1609/3378 (47.63%) | 2592/3378 (76.73%) | 983 |
+| 库导出 AIR | 4429/4445 (99.64%) | 4445/4445 (100%) | 16 |
+
+[逐项门禁](tests/check_mps.py)按名称与扫描顺序核对，原有 AIR、NIR、ISA 通过项全部保留，最终无子进程信号退出。原五类按同一批入口跟踪，record 15 的 261 项中有 255 项通过 AIR、89 项生成 ISA，二维数组 f32 采样 193/193、入口元数据 16/105（AIR 102/105）、二维 f32 gather 89/89、memset 84/87 生成 ISA。剩余两个 memset 超出当前处理范围，另一个入口未支持 ctz。50,000 多条 AIR 指令的 copyWeightsAndBiasesApple 生成 5,611,568 字节 ISA，寄存器分配耗时数分钟。
+
+剩余 786 个 CS 按首错分类。下表合并同类可见函数名和 BR 的目标块号，保留完整日志便于逐项诊断。BR 表示最后记录的指令，可能在后续 PHI 连边时才失败，不能据此认定跳转指令本身有误。
+
+| 剩余前五类 | CS 数 |
+|---|---:|
+| MTL_VISIBLE_FN_REF 外部可见函数引用 | 150 |
+| BR 及其后续控制流处理 | 130 |
+| AIR bitcode decode failed，未细分 | 34 |
+| FUNCTION_BLOCK record 19，alloca | 30 |
+| FUNCTION_BLOCK record 7，insertelement | 29 |
+
+### 复现与计数器
+
+从仓库根目录执行。基线日志须在旧版本运行扫描后另存，避免被新日志覆盖。可通过 `NM_MPS_BASELINE` 指定，未设置时仍检查总量、最低覆盖率、关键内核及异常退出。可用 `NM_MPS_LOG` 指定输出文件。本轮实际使用 `/tmp/native-metal-proto/skylight/mps-1.2i.log`。
+
+```sh
+./hacktion counters
+for kind in compute render textured skylight helper write_2d skylight_live quartzcore_live corpus mps; do
+    NM_EXPECT_DISPATCH_FAULTS=0x22 ./native-metal/scripts/build_stage1_${kind}.sh || break
+done
+(cd matebook14-native/tests && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_references test_asset_hygiene)
+./hacktion counters
+```
+
+上述 0x22 仅适用于本轮开机。十个脚本均退出 0。C11 编译使用 -Wall -Wextra -Werror，otool、nm 与 dyld 映像审计通过，系统 libllvm-flatbuffers.dylib 单列。SkyLight 31/31、QuartzCore 180/180、CoreUI AIR 17/17、CoreImage 单目标及双目标各 360/360。向量、栈、动态表各 4096/4096，所有绘制与二维写入目标各 65536/65536。引用与资产单测 7/7。额外 Python 测试共 339 项，跳过 4 项，其余通过。额外的全仓宿主测试 `./hacktion test --all` 有 91 项通过、20 项失败，其中 IntelXe 固件测试打开文件失败，11 个历史插件测试和 8 个旧媒体测试缺少 Vulkan 或 vk_video 头文件。
+
+| 本机计数器 | 最终回归开始 | 最终回归结束 | 开机增量 |
+|---|---:|---:|---:|
+| dispatch_faults | 0x22 | 0x22 | 0 |
+| missed_irq | 0 | 0 | 0 |
+| hang（开机/24h） | 1/4 | 1/4 | 0 |
+| stall（开机/24h） | 0/6 | 0/6 | 0 |
+
+真机脚本期间 uf 233→252，fallback 771→771。包括离线扫描的最终窗口内 fallback 771→790，任务首次采样为 768。计数器全机共享，无法仅凭采样归因。已有粘滞故障位再次置位无法由增量排除。本轮没有白果对照。
