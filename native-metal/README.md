@@ -6,7 +6,7 @@ Stage 1.1 在 MateBook 14 2024 的 Meteor Lake UMA 核显上验证一个一维 F
 
 ## Stage 1.1 计算构建与真机自检
 
-从仓库根目录执行。当前脚本分别为向量加法和 Stage 1.2f 复杂样例各提交一次 CCS0 任务。加 `--offline` 可只编译和审计。
+从仓库根目录执行。当前脚本为向量加法、Stage 1.2f 栈样例和 Stage 1.2h 动态分派各提交一次 CCS0 任务。加 `--offline` 可只编译和审计。
 
 ```sh
 ./native-metal/scripts/build_stage1_compute.sh
@@ -324,3 +324,63 @@ done
 | stall（开机/24h） | 0/6 | 0/6 | 0 |
 
 fallback 保持 22，tlb/bind/irqw 为 0/0/0。本次仅覆盖已有回退状态。相同 sticky 位再次置位无法靠差值识别。未改动系统组件、引导和电源策略。
+
+## Stage 1.2h · 系统 SkyLight 像素、动态可见函数与 MPS 语料
+
+本机 macOS 26.7.3（25G342），Intel 8086:7D55 rev 08。下列真机验证使用独立进程、私有 PPGTT 和现有 IntelXe 提交通道。未接管 WindowServer，未在白果上对照。
+
+### 原版 SkyLight 的两次 RCS0 绘制
+
+[测试程序](xe_submit/skylight_live.c)只读加载系统 `/System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib`，SHA-256 为 `82c39211aaf913623f4cb0537f550780fe963b34c1c05b779b9fff17d2238f61`。从库目录按名称选择 AIR，未修改字节码。顶点缓冲区 0 按 vertex_id 拉取，每顶点 32 字节，两个属性分别从 0、16 字节开始。缓冲区 1 放列主序矩阵，位置变换为 (x−0.5, y/2−0.25, 0.5, 1)。链接时检查原始语义和向量类型，两组均为 VUE 2 → FS 0，SIMD16 像素着色。
+
+| Apple VS + FS | 属性 0 / 1 | VS / FS ISA 字节 | BGRA8 精确匹配 |
+|---|---|---:|---:|
+| SimpleColorVertex + SimpleColorFragment | float4 颜色 / float2 位置 | 720 / 384 | 65536/65536 |
+| SimpleVertex + SimpleTextureFragment | float2 位置 / float2 UV | 720 / 272 | 65536/65536 |
+
+纹理 0 是 128×128 RGBA8，采样器 0 使用 nearest、clamp。纹理按 (u, v, u XOR v, 255) 填充。CPU 根据屏幕像素中心和三角形顶点 (64,160)、(192,160)、(64,96) 单独判断覆盖。内部 4096 点应为颜色 0xffff8040 或纹理 (x−64,159−y) 的 BGRA 值，外部 61440 点保留 0xdeadbeef。两次均直接绑定 256×256、行距 1024 的 IOSurface，user fence 0x55aa0002 和 PostSync 0xc0ffee123456789a 完成后重新 IOSurfaceLock，只读逐像素比较，误差为零。
+
+### 两目标 visible_function_table
+
+[编译器](compiler/air_render.c)保留运行时索引，按槽位生成条件跳转，在命中分支内联对应函数并通过 PHI 合并。每个目标独立校验签名。显式表支持 1–32 个无嵌套 helper 的标量或短向量返回目标。越界返回零是本原型约定。未指定数量时沿用单目标特化。
+
+- [真机 Metal 样例](tests/dispatch.metal)把 add_values 和 subtract_values 绑定到 0、1。编译后由 CPU 填充索引 (i XOR (i >> 4)) AND 1，在同一 SIMD 组内切换。CCS0 SIMD16、592 字节 ISA，每个目标 2048 点，4096/4096 精确匹配，最大误差 0。另测了第二个目标签名错误时拒绝编译。
+- CoreImage 系统语料使用[签名匹配的测试函数](tests/visible.metal) apply_gain 和 add_bias 进行链接。2887/2887 个导出完成 AIR 解码，未链接时 CS ISA 为 60/360，单目标与双目标均为 360/360，其中表调用各 300/300。系统语料测编译覆盖率，真机数值来自上面的自编 Metal 样例，未执行系统滤镜。
+
+### MPS 首轮离线扫描
+
+[扫描脚本](scripts/build_stage1_mps.sh)只取七个子框架 Resources 目录的直接 AIR 切片，按计算入口和库导出分别统计。每个 CS 在独立子进程内编译，异常退出计作失败，防止截断其余语料。计数按首次失败归类，消除首个缺口后可能暴露下一条不支持的指令。visible 只计 AIR 解码。未执行 MPS 工作负载。
+
+基线 838ba40 的前五类为别名作用域元数据误作 SSA 操作数 532、air.convert.u.v2i32.u.v2i16 529、FUNCTION_BLOCK record 15（unreachable）277、入口元数据 177、air.sample_texture_2d_array.v4f32 146。本轮识别只含 metadata 参数的 void noalias 声明，补全带符号和无符号的两通道整数宽度转换、i32 极值运算，并扩充纹理资源类型识别。未将未支持的资源操作视作成功。
+
+| 指标 | 基线 | 本轮 | 新增 |
+|---|---:|---:|---:|
+| CS AIR | 2718/3378 (80.46%) | 2790/3378 (82.59%) | 72 |
+| CS NIR 验证及 ISA | 1268/3378 (37.54%) | 1609/3378 (47.63%) | 341 |
+| 库导出 AIR | 3897/4445 (87.67%) | 4429/4445 (99.64%) | 532 |
+
+逐条对齐七库扫描顺序与名称，原有 1268 个 ISA 入口全保留。新增项按原首错分组，272 个来自整数转换，69 个来自 i32 极值。剩余前五类为 record 15 共 277、二维数组采样 193、入口元数据 105、二维 gather 89、memset 87。MPSImage 的 generate_keypoint_list 在前后两轮都触发 Mesa nir_is_op_nuw 位宽断言（子进程 SIGABRT），计入失败。未关闭断言，未给该内核生成可用 ISA。
+
+### 回归与复现
+
+从仓库根目录执行。下列 0x22 只对应这次开机，脚本会拒绝与基线不符的故障位。仅测试 SkyLight 编译和批次时可加 `--offline`。MPS 详细日志在 `/tmp/native-metal-proto/skylight/mps.log`，CoreImage 双目标日志为同目录 `coreimage-dynamic.log`。
+
+```sh
+./hacktion counters
+for kind in compute render textured skylight helper write_2d skylight_live corpus mps; do
+    NM_EXPECT_DISPATCH_FAULTS=0x22 ./native-metal/scripts/build_stage1_${kind}.sh || break
+done
+(cd matebook14-native/tests && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_references test_asset_hygiene)
+./hacktion counters
+```
+
+离线 SkyLight 31/31、QuartzCore 180/180 生成 ISA，CoreUI 17/17 导出完成 AIR 解码。向量、栈与动态表各 4096/4096，三角形、纹理、双层合成、量化探针、三点滤波、二维写入和两次 SkyLight 绘制的每个目标均为 65536/65536。C11 使用 -Wall -Wextra -Werror，otool、nm 与 dyld 映像检查通过。系统 libllvm-flatbuffers.dylib 按既有规则单列。引用和资产测试 7/7 通过。整套 Python 测试共 339 项，跳过 4 项，其余通过。
+
+| 本机计数器 | 开始 | 结束 | 开机增量 |
+|---|---:|---:|---:|
+| dispatch_faults | 0x22 | 0x22 | 0 |
+| missed_irq | 0 | 0 | 0 |
+| hang（开机/24h） | 1/4 | 1/4 | 0 |
+| stall（开机/24h） | 0/6 | 0/6 | 0 |
+
+fallback 保持 768。已有粘滞位再次置位无法由增量排除。以上只覆盖本次开机的设备状态。

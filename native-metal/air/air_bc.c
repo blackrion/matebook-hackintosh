@@ -370,8 +370,11 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
             if (!push_func_param(d, (uint32_t)ops[i])) return false;
         }
         return push_type(d, &t);
+    case 16:
+        t.kind = NM_TY_METADATA;
+        return push_type(d, &t);
     case 4: case 5: case 6: case 9: case 13: case 14: case 15:
-    case 16: case 19: case 22: case 23: case 24: case 25:
+    case 19: case 22: case 23: case 24: case 25:
         // Other LLVM types that consume a TypeID slot (DOUBLE, LABEL, OPAQUE, ARRAY, STRUCT, METADATA, ...)
         return push_type(d, &t);
     default:
@@ -587,6 +590,13 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         if (fn->kind != NM_TY_FUNC || in.count != fn->param_count || in.count > 128 ||
             (ty != ops[k] && (callee->kind != NM_TY_PTR || callee->elem_type != ops[k])) || in.dst_type >= d->mod->type_count)
             return false;
+        // This void declaration only introduces alias analysis metadata.
+        // Its operand belongs to the metadata namespace, never SSA.
+        if (in.count == 1 && d->mod->types[in.dst_type].kind == NM_TY_VOID &&
+            !strcmp(d->mod->values[in.subop].name,"llvm.experimental.noalias.scope.decl")) {
+            unsigned param = d->mod->func_params[fn->param_start];
+            return param < d->mod->type_count && d->mod->types[param].kind == NM_TY_METADATA;
+        }
         for (unsigned i = 0; i < in.count; i++) {
             uint64_t rel = ops[k+2+i];
             if (!rel || rel > UINT32_MAX) return false;
@@ -1130,6 +1140,14 @@ arguments: ;
                     uint32_t name = d->md_refs[an->ref_start + j + 1];
                     resource_type = (arg.kind == NM_ARG_TEXTURE &&
                                      (md_is_str(d, name, "texture2d<float, sample>") ||
+                                      md_is_str(d, name, "texture2d<uint, write>") ||
+                                      md_is_str(d, name, "texture2d<int, sample>") ||
+                                      md_is_str(d, name, "texture2d_array<half, sample>") ||
+                                      md_is_str(d, name, "texture2d_array<half, write>") ||
+                                      md_is_str(d, name, "texture2d_array<uint, write>") ||
+                                      md_is_str(d, name, "texture2d_array<uint, sample>") ||
+                                      md_is_str(d, name, "texture2d_array<float, read_write>") ||
+                                      md_is_str(d, name, "texture2d<short, write>") ||
                                       md_is_str(d, name, "texture2d<uint, sample>") ||
                                       md_is_str(d, name, "texture2d<float, read_write>") ||
                                       md_is_str(d, name, "texture2d<half, read_write>") ||

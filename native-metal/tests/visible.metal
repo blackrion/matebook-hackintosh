@@ -9,3 +9,9 @@ struct Resource { texture2d<float> tex; sampler smp; };
     (void)resources;
     return values[info->input] * (float(args[info->offset]) / 255.0f);
 }
+
+[[visible]] float4 add_bias(constant uchar *args, constant ArgumentInfo *info,
+                            thread float4 *values, thread Resource *resources) {
+    (void)resources;
+    return values[info->input] + float(args[info->offset]);
+}

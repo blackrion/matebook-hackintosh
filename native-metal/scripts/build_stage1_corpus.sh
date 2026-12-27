@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 NM_VALIDATE=1
-unset NM_VISIBLE_METALLIB NM_CHECK_UNLINKED
+unset NM_VISIBLE_METALLIB NM_CHECK_UNLINKED NM_DYNAMIC NM_MPS
 source "$(dirname "$0")/stage1_common.sh"
 clang "${flags[@]}" "${includes[@]}" native-metal/compiler/{air_render,air_to_intel}.c \
     native-metal/tests/test_quartzcore_corpus.c "${objs[@]}" "${libs[@]}" -o "$out/quartzcore"
@@ -19,3 +19,4 @@ NM_CHECK_UNLINKED=1 "$out/quartzcore" "${coreimage[@]}" | tee "$out/coreimage-un
 xcrun -sdk macosx metal -Wall -Wextra -Werror -c native-metal/tests/visible.metal -o "$out/visible.air"
 xcrun -sdk macosx metallib "$out/visible.air" -o "$out/visible.metallib"
 NM_VISIBLE_METALLIB="$out/visible.metallib" "$out/quartzcore" "${coreimage[@]}" | tee "$out/coreimage.log"
+NM_DYNAMIC=1 NM_VISIBLE_METALLIB="$out/visible.metallib" "$out/quartzcore" "${coreimage[@]}" | tee "$out/coreimage-dynamic.log"

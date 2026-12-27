@@ -19,7 +19,7 @@ typedef enum {
     NM_TY_FUNC,
     NM_TY_VECTOR,
     NM_TY_STRUCT,
-    NM_TY_ARRAY, NM_TY_OTHER,
+    NM_TY_ARRAY, NM_TY_OTHER, NM_TY_METADATA,
 } nm_bc_type_kind_t;
 
 typedef struct {
@@ -120,8 +120,9 @@ typedef struct nm_air_module {
     // has an independent function-local SSA namespace.
     struct nm_air_module *helpers;
     unsigned helper_count;
-    // Optional borrowed, monomorphic visible function table specialization.
+    // Borrowed definitions. Zero count retains the single-target specialization.
     const struct nm_air_module *visible;
+    unsigned visible_count;
 } nm_air_module_t;
 
 // Decode an unwrapped AIR LLVM bitcode buffer (starting with "BC\xC0\xDE") for `entry_name`

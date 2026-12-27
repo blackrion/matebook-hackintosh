@@ -31,6 +31,13 @@ typedef struct {
     unsigned *textures, *samplers;
 } frame;
 
+static nir_block *append_block(nir_builder *b) {
+    nir_block *block = nir_block_create(b->impl);
+    block->cf_node.parent = &b->impl->cf_node;
+    exec_list_push_tail(&b->impl->body,&block->cf_node.node);
+    return block;
+}
+
 static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_module_t *m,
                       frame *caller, const nm_bc_inst_t *call, unsigned depth, inline_state *state,
                       const nm_air_module_t *vertex, nm_render_program *program) {
@@ -79,8 +86,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         const nm_bc_type_t *t = &m->types[arg->type_id];
         snprintf(program->error, sizeof(program->error), "argument %u kind=%u", i, arg->kind);
         if (cs && arg->kind == NM_ARG_FUNCTION_TABLE) {
-            if (!root->visible || root->visible->stage != NM_AIR_STAGE_UNKNOWN ||
-                root->visible->helper_count || root->visible->visible) {
+            if (!root->visible || root->visible_count > 32) {
                 snprintf(program->error,sizeof(program->error),"unlinked visible function table");
                 return NULL;
             }
@@ -140,6 +146,14 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         } else if (arg->kind == NM_ARG_BUFFER && (standalone || !arg->writable) && t->kind == NM_TY_PTR &&
             (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 2u)) {
             v[id] = nir_imm_int64(b, NM_BUFFER_VA(arg->buffer_index));
+        } else if (!standalone && vs && arg->kind == NM_ARG_ATTRIBUTE) {
+            // Pull float attributes from two 16-byte slots per vertex in buffer 0.
+            if (arg->buffer_index > 1 || t->kind != NM_TY_VECTOR ||
+                (t->bits != 2 && t->bits != 4) || t->elem_type >= m->type_count ||
+                m->types[t->elem_type].kind != NM_TY_FLOAT) return NULL;
+            nir_def *offset = nir_imul_imm(b,nir_load_vertex_id_zero_base(b),32);
+            nir_def *addr = nir_iadd_imm(b,nir_u2u64(b,offset),NM_BUFFER_VA(0)+16*arg->buffer_index);
+            v[id] = nir_load_global(b,t->bits,32,addr,.align_mul=16);
         } else if (standalone && ((vs && arg->kind == NM_ARG_ATTRIBUTE) ||
                                   (!vs && arg->kind == NM_ARG_VARYING))) {
             unsigned width = t->kind == NM_TY_VECTOR ? t->bits : 1;
@@ -559,25 +573,62 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             for (unsigned k=0; k<op->count; k++) if (op->ids[k] >= m->value_count) return NULL;
             if (cs && op->count == 2 && mem[op->op0].table && r &&
                 !strcmp(name,"air.get_function_pointer_visible_function_table")) {
-                // Every valid index in this specialization resolves to one definition.
+                if (r->num_components != 1 || r->bit_size != 32) return NULL;
+                // Preserve the runtime index through the function pointer bitcast.
                 mem[op->dst_val].visible = true;
                 res = nir_u2u64(b,r);
                 break;
             }
             if (cs && mem[op->subop].visible && root->visible) {
-                const nm_air_module_t *target = root->visible;
                 unsigned ty = m->values[op->subop].type_id;
-                if (ty >= m->type_count || m->types[ty].kind != NM_TY_PTR ||
-                    !same_type(m,m->types[ty].elem_type,target,target->kernel_fn_type_id,0)) {
-                    snprintf(program->error,sizeof(program->error),"visible signature mismatch");
+                unsigned count = root->visible_count;
+                nir_def *index = v[op->subop];
+                if (!index || !op->dst_val || !width || width > 4 ||
+                    (dst->kind != NM_TY_FLOAT && dst->kind != NM_TY_HALF && dst->kind != NM_TY_INT))
                     return NULL;
+                nir_block *join = count ? append_block(b) : NULL;
+                nir_phi_instr *phi = NULL;
+                if (join) {
+                    phi = nir_phi_instr_create(b->shader);
+                    nir_def_init(&phi->instr,&phi->def,width,dst->bits);
                 }
-                inline_state nested = *state;
-                nested.global_sampler = rzalloc_array(program->ctx,unsigned,target->first_param_val_id);
-                if (!nested.global_sampler) return NULL;
-                res = lower(b,target,target,&local,op,depth+1,&nested,vertex,program);
-                state->remaining = nested.remaining;
-                state->next_sampler = nested.next_sampler;
+                for (unsigned j=0; j<(count ? count : 1); j++) {
+                    const nm_air_module_t *target = root->visible+j;
+                    if (target->stage != NM_AIR_STAGE_UNKNOWN || target->helper_count || target->visible ||
+                        ty >= m->type_count || m->types[ty].kind != NM_TY_PTR ||
+                        !same_type(m,m->types[ty].elem_type,target,target->kernel_fn_type_id,0)) {
+                        snprintf(program->error,sizeof(program->error),"visible signature mismatch");
+                        return NULL;
+                    }
+                    nir_block *next_case = NULL;
+                    if (join) {
+                        nir_block *body = append_block(b);
+                        next_case = append_block(b);
+                        nir_goto_if(b,body,nir_ieq_imm(b,index,j),next_case);
+                        b->cursor = nir_after_block(body);
+                    }
+                    inline_state nested = *state;
+                    nested.global_sampler = rzalloc_array(program->ctx,unsigned,target->first_param_val_id);
+                    if (!nested.global_sampler) return NULL;
+                    res = lower(b,target,target,&local,op,depth+1,&nested,vertex,program);
+                    state->remaining = nested.remaining;
+                    state->next_sampler = nested.next_sampler;
+                    if (!res || res->num_components != width || res->bit_size != dst->bits) return NULL;
+                    if (join) {
+                        nir_phi_instr_add_src(phi,nir_cursor_current_block(b->cursor),res);
+                        nir_goto(b,join);
+                        b->cursor = nir_after_block(next_case);
+                    }
+                }
+                if (join) {
+                    // Unbound indices return zero without executing a target.
+                    nir_def *zero = nir_imm_zero(b,width,dst->bits);
+                    nir_phi_instr_add_src(phi,nir_cursor_current_block(b->cursor),zero);
+                    nir_goto(b,join);
+                    nir_instr_insert(nir_before_block(join),&phi->instr);
+                    b->cursor = nir_after_block(join);
+                    res = &phi->def;
+                }
                 break;
             }
             if (helper) {
@@ -1064,6 +1115,7 @@ bool nm_compile_render(const nm_air_module_t *vs, const nm_air_module_t *fs,
                          &p->urb, &constrained);
     return true;
 fail:
+    fprintf(stderr,"stage compile: %s\n",p->error);
     nm_render_dispose(p);
     return false;
 }

@@ -3,6 +3,8 @@
 #include "../compiler/air_to_intel.h"
 #include "image_audit.h"
 #include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #ifdef NDEBUG
@@ -75,7 +77,7 @@ static void record(failure *list, unsigned *count, const char *err) {
 
 static const char *label[] = {"VS","FS","CS","total","imageblock","library"};
 
-static nm_air_module_t visible;
+static nm_air_module_t visible[2];
 static unsigned linked, linked_isa, exports, decoded_exports, unlinked, freezes;
 
 static int scan(const char *path, stats totals[6], failure **failures, unsigned *count) {
@@ -135,32 +137,61 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             if (tile) for (unsigned j=0; j<m.inst_count; j++)
                 if (m.insts[j].kind == NM_OP_FREEZE) { freezes++; break; }
             for (unsigned j=0; j<m.arg_count; j++)
-                if (m.args[j].kind == NM_ARG_FUNCTION_TABLE && visible.inst_count) {
+                if (m.args[j].kind == NM_ARG_FUNCTION_TABLE && visible[0].inst_count) {
                     if (!linked) {
                         // An incompatible signature must not be silently substituted.
-                        nm_air_module_t bad = visible;
-                        bad.kernel_fn_type_id = visible.types[visible.kernel_fn_type_id].elem_type;
+                        nm_air_module_t bad = visible[0];
+                        bad.kernel_fn_type_id = bad.types[bad.kernel_fn_type_id].elem_type;
                         m.visible = &bad;
                         nm_intel_cs_binary_t rejected;
                         if (nm_compile_air_to_intel_cs(&m,32,&rejected,err,sizeof(err)) ||
                             !strstr(err,"visible signature mismatch")) return 1;
                         nm_intel_cs_binary_dispose(&rejected);
                     }
-                    m.visible = &visible;
+                    m.visible = visible;
+                    m.visible_count = visible[1].inst_count ? 2 : 0;
                     linked++;
-                    printf("[linked %s] ",visible.kernel_name);
+                    printf("[linked %s] ",visible[0].kernel_name);
                     break;
                 }
-            nm_intel_cs_binary_t cs;
-            if (nm_compile_air_to_intel_cs(&m,32,&cs,err,sizeof(err))) bytes = cs.binary_size;
-            valid = cs.validated;
+            // Isolate Mesa validation failures so a bad module cannot truncate the census.
+            struct { unsigned bytes; bool valid; char error[768]; } result = {0};
+            int fd[2];
+            pid_t child = 0;
+            bool isolate = getenv("NM_MPS") != NULL;
+            if (isolate && (pipe(fd) || (child = fork()) < 0)) return 1;
+            if (!child) {
+                nm_intel_cs_binary_t cs;
+                if (nm_compile_air_to_intel_cs(&m,32,&cs,err,sizeof(err))) bytes = cs.binary_size;
+                valid = cs.validated;
+                nm_intel_cs_binary_dispose(&cs);
+                if (isolate) {
+                    close(fd[0]);
+                    result.bytes = bytes;
+                    result.valid = valid;
+                    snprintf(result.error,sizeof(result.error),"%s",err);
+                    _exit(write(fd[1],&result,sizeof(result)) == sizeof(result) ? 0 : 1);
+                }
+            } else {
+                close(fd[1]);
+                ssize_t got = read(fd[0],&result,sizeof(result));
+                close(fd[0]);
+                int status;
+                if (waitpid(child,&status,0) != child) return 1;
+                if (WIFSIGNALED(status)) snprintf(err,sizeof(err),"compiler signal %d",WTERMSIG(status));
+                else {
+                    if (status || got != sizeof(result)) return 1;
+                    bytes = result.bytes;
+                    valid = result.valid;
+                    snprintf(err,sizeof(err),"%s",result.error);
+                }
+            }
             if (m.visible && bytes) linked_isa++;
             if (!bytes && !strcmp(err,"unlinked visible function table")) unlinked++;
-            nm_intel_cs_binary_dispose(&cs);
         } else if (ok) bytes = nm_compile_stage(&m,&valid,err,sizeof(err));
         printf("AIR=%d NIR=%d ISA=%uB %s\n",ok,valid,bytes,err);
         if (bytes && !valid) return 1;
-        if (!bytes && !tile)
+        if (!bytes && (!tile || getenv("NM_MPS")))
             record(list,count,err);
         for (unsigned j = 0; j < 6; j++) {
             if (j != (library ? 5u : (unsigned)f->stage) && j != 3 && !(tile && j == 4)) continue;
@@ -189,8 +220,13 @@ int main(int argc, char **argv) {
         char err[256];
         if (!direct(data,size,&lib)) return 1;
         const nm_metallib_fn_t *f = nm_metallib_find(&lib,"apply_gain");
-        if (!f || !nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,&visible,err,sizeof(err)) ||
-            visible.stage != NM_AIR_STAGE_UNKNOWN) return 1;
+        if (!f || !nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,visible,err,sizeof(err)) ||
+            visible[0].stage != NM_AIR_STAGE_UNKNOWN) return 1;
+        if (getenv("NM_DYNAMIC")) {
+            f = nm_metallib_find(&lib,"add_bias");
+            if (!f || !nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,visible+1,err,sizeof(err)) ||
+                visible[1].stage != NM_AIR_STAGE_UNKNOWN) return 1;
+        }
         nm_metallib_dispose(&lib);
     }
     stats totals[6] = {0};
@@ -203,15 +239,16 @@ int main(int argc, char **argv) {
         if (scan(argv[i],totals,&failures,&count)) return 1;
     if (count) qsort(failures,count,sizeof(*failures),ranked);
     for (unsigned i=0; i<count && i<5; i++)
-        printf("non-imageblock %u %s\n",failures[i].count,failures[i].reason);
+        printf("%s %u %s\n",getenv("NM_MPS") ? "MPS" : "non-imageblock",failures[i].count,failures[i].reason);
     free(failures);
     for (unsigned j=0; j<6; j++) {
         stats t = totals[j];
         if (t.count) printf("%s AIR=%u/%u NIR=%u/%u ISA=%u/%u\n",label[j],t.air,t.count,t.nir,t.count,t.isa,t.count);
     }
-    nm_air_module_dispose(&visible);
+    nm_air_module_dispose(visible);
+    nm_air_module_dispose(visible+1);
     if (exports) printf("library exports AIR=%u/%u (no independent stage)\n",decoded_exports,exports);
-    if (linked) printf("monomorphic visible linkage ISA=%u/%u\n",linked_isa,linked);
+    if (linked) printf("%s visible linkage ISA=%u/%u\n",getenv("NM_DYNAMIC") ? "dynamic" : "monomorphic",linked_isa,linked);
     if (!audit_passed(audit_loaded_images())) return 1;
     if (fixture || getenv("NM_CHECK_UNLINKED")) {
         if (totals[2].count != 360 || totals[2].air != 360 || totals[5].count != 1822 ||

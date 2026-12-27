@@ -20,6 +20,9 @@
 
 int main(int argc, char **argv) {
     bool stack = argc == 3 && !strcmp(argv[1],"--stack");
+    bool offline = argc == 3 && !strcmp(argv[1],"--check-dispatch");
+    bool dispatch = offline || (argc == 3 && !strcmp(argv[1],"--dispatch"));
+    const char *entry = dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
     const char *path = (argc > 1) ? argv[argc-1] : "/tmp/native-metal-proto/vec_add.metallib";
     enum { N = 4096 };
     const uint32_t LOCAL_X = 64;
@@ -44,7 +47,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "metallib parse failed: %s\n", err);
         free(fbuf); return 1;
     }
-    const nm_metallib_fn_t *fn = nm_metallib_find(&lib,stack ? "stack_switch" : "vec_add");
+    const nm_metallib_fn_t *fn = nm_metallib_find(&lib,entry);
     if (!fn) {
         fprintf(stderr, "kernel not found\n");
         nm_metallib_dispose(&lib); free(fbuf); return 1;
@@ -54,17 +57,47 @@ int main(int argc, char **argv) {
         fprintf(stderr, "AIR decode failed: %s\n", err);
         nm_metallib_dispose(&lib); free(fbuf); return 1;
     }
+    nm_air_module_t targets[2] = {0};
+    if (dispatch) {
+        for (unsigned i=0; i<2; i++) {
+            const nm_metallib_fn_t *target = nm_metallib_find(&lib,i ? "subtract_values" : "add_values");
+            if (!target || !nm_air_bc_decode(target->bitcode,target->bitcode_size,target->name,
+                                              targets+i,err,sizeof(err))) return 1;
+        }
+        mod.visible = targets;
+        mod.visible_count = 2;
+        if (offline) {
+            // The second entry must be type checked even if slot zero is valid.
+            uint32_t saved = targets[1].kernel_fn_type_id;
+            targets[1].kernel_fn_type_id = targets[1].types[saved].elem_type;
+            nm_intel_cs_binary_t rejected;
+            bool accepted = nm_compile_air_to_intel_cs(&mod,LOCAL_X,&rejected,err,sizeof(err));
+            nm_intel_cs_binary_dispose(&rejected);
+            if (accepted || !strstr(err,"visible signature mismatch")) return 1;
+            targets[1].kernel_fn_type_id = saved;
+        }
+    }
     nm_intel_cs_binary_t bin;
     if (!nm_compile_air_to_intel_cs(&mod, LOCAL_X, &bin, err, sizeof(err))) {
         fprintf(stderr, "AIR->NIR->Intel Xe-LPG compile failed: %s\n", err);
         nm_air_module_dispose(&mod); nm_metallib_dispose(&lib); free(fbuf); return 1;
     }
 
+    for (unsigned i=0; i<mod.visible_count; i++) nm_air_module_dispose(targets+i);
     if (bin.scratch_bytes || bin.binary_size > 4096 || bin.prog_offset >= bin.binary_size ||
         !bin.uses_inline_data || bin.num_buffers != 3 || bin.push_size != 0 ||
         bin.local_size[0] != LOCAL_X || bin.local_size[1] != 1 || bin.local_size[2] != 1) {
         fprintf(stderr, "compiled kernel does not fit the Stage 1.1 walker\n");
         return 1;
+    }
+
+    if (offline) {
+        printf("dispatch_visible: slot 1 mismatch rejected, valid table ISA=%uB\n",bin.binary_size);
+        nm_intel_cs_binary_dispose(&bin);
+        nm_air_module_dispose(&mod);
+        nm_metallib_dispose(&lib);
+        free(fbuf);
+        return !audit_passed(audit_loaded_images());
     }
 
     // 2. Open live 8086:7D55 device (prototype submission channel; Stage 1.3 converges to IOAccelerator)
@@ -144,7 +177,12 @@ int main(int argc, char **argv) {
         p_b[i] = (float)(N - i) * 0.25f - 3.5f;
         float x = p_a[i], y = p_b[i];
         reference[i] = x+y;
-        if (stack) {
+        if (dispatch) {
+            // Different per lane, supplied after compilation. Both targets run within each SIMD group.
+            unsigned slot = (i ^ (i >> 4)) & 1;
+            p_b[i] = slot;
+            reference[i] = slot == 0 ? x+3.5f : x-3.5f;
+        } else if (stack) {
             float values[] = {x < 512 ? x-y : x, y < 256 ? x+y : y,
                               x+y < 1536 ? y : x+y, x-y < 0 ? x : x-y};
             float t = values[(i >> 2) & 3];
@@ -284,7 +322,7 @@ int main(int argc, char **argv) {
     free(fbuf);
     double t_rel1 = now_ms();
 
-    printf("=== Native Intel Xe-LPG Compute %s ===\n",stack ? "stack_switch" : "vec_add");
+    printf("=== Native Intel Xe-LPG Compute %s ===\n",entry);
     printf("  device       : %04llx:%04llx (rev 0x%02llx) CCS0\n",
            (unsigned long long)pci[0], (unsigned long long)pci[1], (unsigned long long)pci[2]);
     printf("  pipeline     : .metallib -> AIR Bitcode -> NIR -> Intel Xe-LPG ISA (SIMD%u, %uB, gen_lid=0x%x) -> gen125 COMPUTE_WALKER (%zuB)\n",

@@ -92,6 +92,15 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
                           nir_def *x, nir_def *y, nir_def *z) {
     if (!x || (n >= 2 && !y) || (n >= 3 && !z)) return NULL;
     if ((n >= 2 && x->bit_size != y->bit_size) || (n >= 3 && x->bit_size != z->bit_size)) return NULL;
+    if (n == 1 && !strcmp(name,"air.convert.u.v2i32.u.v2i16")) return nir_u2u32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.s.v2i32.s.v2i16")) return nir_i2i32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.u.v2i16.u.v2i32")) return nir_u2u16(b,x);
+    if (n == 2 && x->bit_size == 32 && x->num_components == 1 && y->num_components == 1) {
+        if (!strcmp(name,"llvm.umin.i32")) return nir_umin(b,x,y);
+        if (!strcmp(name,"llvm.umax.i32")) return nir_umax(b,x,y);
+        if (!strcmp(name,"llvm.smin.i32") || !strcmp(name,"air.min.s.i32")) return nir_imin(b,x,y);
+        if (!strcmp(name,"llvm.smax.i32") || !strcmp(name,"air.max.s.i32")) return nir_imax(b,x,y);
+    }
     if (n == 1 && !strcmp(name,"air.convert.u.i16.f.f32")) return nir_f2u16(b,x);
     if (n == 1 && !strcmp(name,"air.unpack.unorm4x8.v4f16")) return nir_f2f16(b,nir_unpack_unorm_4x8(b,x));
     if (n == 1 && !strcmp(name,"air.unpack.unorm4x8.v4f32")) return nir_unpack_unorm_4x8(b,x);

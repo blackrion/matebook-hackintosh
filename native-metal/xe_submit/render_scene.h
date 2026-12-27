@@ -7,25 +7,42 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool compile_library(const char *path, bool textured, bool layers, nm_render_program *p) {
+static bool compile_library(const char *path, bool textured, bool layers, bool sky, nm_render_program *p) {
     FILE *fp = fopen(path, "rb");
     if (!fp) { perror(path); return false; }
-    uint8_t data[65536];
-    size_t size = fread(data, 1, sizeof(data), fp);
+    if (fseek(fp,0,SEEK_END)) { fclose(fp); return false; }
+    long len = ftell(fp);
+    rewind(fp);
+    uint8_t *data = len > 0 ? malloc(len) : NULL;
+    size_t size = data ? fread(data,1,len,fp) : 0;
     fclose(fp);
     char err[256] = {0};
     nm_metallib_t lib = {0};
     nm_air_module_t m[2] = {0};
-    bool ok = nm_metallib_parse(data, size, &lib, err, sizeof(err));
+    bool ok = size && size == (size_t)len && nm_metallib_parse(data, size, &lib, err, sizeof(err));
     for (unsigned i = 0; ok && i < 2; i++) {
-        const nm_metallib_fn_t *f = nm_metallib_find(&lib, layers ?
+        const nm_metallib_fn_t *f = nm_metallib_find(&lib, sky ?
+            (textured ? (i ? "SimpleTextureFragment" : "SimpleVertex") :
+                        (i ? "SimpleColorFragment" : "SimpleColorVertex")) : layers ?
             (i ? "composite_fs" : "composite_vs") : textured ?
             (i ? "tex_fs" : "tex_vs") : (i ? "tri_fs" : "tri_vs"));
         ok = f && f->stage == i && nm_air_bc_decode(f->bitcode, f->bitcode_size,
                     f->name, &m[i], err, sizeof(err)) && m[i].stage == i;
         if (ok) printf("AIR %s: %u instructions, %u helpers\n", f->name, m[i].inst_count, m[i].helper_count);
     }
-    if (ok && layers) {
+    if (ok && sky) {
+        const nm_air_arg_t *v = m[0].args, *f = m[1].args;
+        ok = m[0].arg_count == 3 && m[0].varying_count == 1 &&
+             v[0].kind == NM_ARG_ATTRIBUTE && !v[0].buffer_index &&
+             v[1].kind == NM_ARG_ATTRIBUTE && v[1].buffer_index == 1 &&
+             v[2].kind == NM_ARG_BUFFER && v[2].buffer_index == 1 &&
+             m[1].arg_count == (textured ? 4u : 2u) && f[0].kind == NM_ARG_POSITION &&
+             f[1].kind == NM_ARG_VARYING && !strcmp(m[0].outputs[0],f[1].semantic) &&
+             (!textured || (f[2].kind == NM_ARG_TEXTURE && !f[2].buffer_index &&
+                            f[3].kind == NM_ARG_SAMPLER && !f[3].buffer_index));
+        if (ok) printf("attributes 0/1 matrix buffer 1 varying %s%s\n",f[1].semantic,
+                       textured ? " texture 0 sampler 0" : "");
+    } else if (ok && layers) {
         unsigned mask = 0;
         for (unsigned stage = 0; stage < 2; stage++) {
             bool bound = false;
@@ -48,12 +65,13 @@ static bool compile_library(const char *path, bool textured, bool layers, nm_ren
     if (!ok) fprintf(stderr, "Graphics compilation failed: %s\n", err);
     for (unsigned i = 0; i < 2; i++) nm_air_module_dispose(&m[i]);
     nm_metallib_dispose(&lib);
+    free(data);
     return ok;
 }
 
 // 128-byte x 32-row Tile4. Each 512-byte block contains two rows of
 // four 4x4-pixel cache lines. Return a dword index, not a byte offset.
-static unsigned tile4_index(unsigned x, unsigned y) {
+static inline unsigned tile4_index(unsigned x, unsigned y) {
     unsigned tile = (y / 32) * (SIDE / 32) + x / 32;
     unsigned block = (y % 32 / 8) * 2 + x % 32 / 16;
     unsigned line = (y % 8 / 4) * 4 + x % 16 / 4;
@@ -62,16 +80,16 @@ static unsigned tile4_index(unsigned x, unsigned y) {
 
 // Empirical 7D55 RGBA8 nearest sample -> R10G10B10A2 blend input.
 // Transition points measured at full alpha, checked at 1/3 and 2/3.
-static unsigned quantize(unsigned c, unsigned max) {
+static inline unsigned quantize(unsigned c, unsigned max) {
     return max == 1023 ? 4*c + (c >= 43) + (c >= 130) + (c >= 214)
                        : (c*max + 127) / 255;
 }
 
 #include "surface_submit.h"
 
-static int run_scene(const char *path, bool textured, bool offline, const scene *test) {
+static int run_render_scene(const char *path, bool textured, bool offline, const scene *test, bool sky) {
     nm_render_program p;
-    if (!compile_library(path, textured, test->uniforms != NULL, &p)) return 1;
+    if (!compile_library(path, textured, test->uniforms != NULL, sky, &p)) return 1;
     printf("VS %uB vertex_id=%d urb_read=%u grf_start=%u urb=%ux%u@%u threads=%u\n",
            p.vs.base.base.program_size, p.vs.uses_vertexid, p.vs.base.urb_read_length,
            p.vs.base.base.dispatch_grf_start_reg, p.urb.entries[0], p.urb.size[0],
@@ -89,29 +107,31 @@ static int run_scene(const char *path, bool textured, bool offline, const scene 
         !p.vs.base.base.program_size || p.vs.base.base.program_size > 4096 ||
         p.fs.base.program_size > 4096 || !p.fs.dispatch_16 ||
         p.fs.prog_offset_16 >= p.fs.base.program_size || p.fs.prog_offset_16 % 64 ||
-        p.sampled != textured || p.fs.num_varying_inputs != (textured ? 2u : 0u) ||
+        p.sampled != textured || p.fs.num_varying_inputs != (sky ? 1u : textured ? 2u : 0u) ||
         p.vs.base.base.total_scratch || p.fs.base.total_scratch) {
         fprintf(stderr, "Unsupported shader payload\n");
         goto done;
     }
     memcpy(image + VS_OFFSET, p.vs_code, p.vs.base.base.program_size);
     memcpy(image + FS_OFFSET, p.fs_code, p.fs.base.program_size);
-    if (textured) {
+    if (p.fs.num_varying_inputs) {
         // SBE reads one pair of vec4s after the header/position. Without
         // swizzling, VUE order must exactly match the FS attribute indices.
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < (int)p.fs.num_varying_inputs; i++) {
             int slot = p.vs.base.vue_map.varying_to_slot[VARYING_SLOT_VAR0 + i];
             int attr = p.fs.urb_setup[VARYING_SLOT_VAR0 + i];
             printf("varying %d VUE=%d FS=%d\n", i, slot, attr);
             if (slot != 2 + i || attr != i || p.fs.flat_inputs || !p.fs.barycentric_interp_modes)
                 goto done;
         }
+    }
+    if (textured) {
         for (unsigned y = 0; y < TEX_SIDE; y++)
             for (unsigned x = 0; x < TEX_SIDE; x++)
                 ((uint32_t *)(image + TEX))[y * TEX_SIDE + x] = test->texel(x, y);
     }
     if (test->uniforms) test->uniforms(image, 0);
-    for (unsigned target = 0; target < (textured ? 2u : 1u); target++) {
+    for (unsigned target = 0; target < (textured && !sky ? 2u : 1u); target++) {
         bool tiled = target == 1;
         if (!textured || (tiled && !test->uniforms)) {
             for (unsigned i = RT; i < BYTES; i += 4)
@@ -121,11 +141,15 @@ static int run_scene(const char *path, bool textured, bool offline, const scene 
         printf("gen125 batch=%zuB push=%uKiB PS threads=%u\n", bytes, p.push_kb, p.ps_threads);
         fflush(stdout);
         if (!bytes || bytes > VS_OFFSET) { status = 1; break; }
-        status = offline ? 0 : submit(image, textured, tiled, test, false);
+        status = offline ? 0 : submit(image, textured || sky, tiled, test, false);
         if (status) break;
     }
 done:
     free(image);
     nm_render_dispose(&p);
     return status;
+}
+
+static inline int run_scene(const char *path, bool textured, bool offline, const scene *test) {
+    return run_render_scene(path, textured, offline, test, false);
 }
