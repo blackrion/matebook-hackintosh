@@ -1,0 +1,61 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export PYTHONDONTWRITEBYTECODE=1
+root=/tmp/native-media-proto
+mkdir -p "$root"
+out=$(mktemp -d "$root/run.XXXXXXXX")
+echo "Evidence $out"
+cc=(clang -std=c11 -arch x86_64 -O2 -Wall -Wextra -Werror)
+./hacktion counters | tee "$out/before"
+"${cc[@]}" native-media/vdbox/test.c -o "$out/test"
+"$out/test"
+"${cc[@]}" -Iintelxe-mtl/kernel/IntelXe/uapi native-media/xe_media/media_engines_live.c \
+    -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/media"
+otool -L "$out/media" | tee "$out/deps"
+nm -u "$out/media" > "$out/imports"
+deny='libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCompiler'
+if grep -Ei "$deny|_MTL" "$out/deps" "$out/imports"; then exit 1; fi
+cache=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h
+ipsw dyld extract "$cache" AppleGVA --no-locals -o "$out"
+python3 native-media/gva_whitelist/probe.py "$out/AppleGVA" | tee "$out/gva"
+python3 -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
+
+# Reproduce transitive loads with an empty program on the same OS.
+echo 'int main(void) { return 0; }' | "${cc[@]}" -x c - -framework IOKit -o "$out/control"
+DYLD_PRINT_LIBRARIES=1 "$out/control" 2>"$out/control.dyld"
+./hacktion counters > "$out/pre-live"
+status=0
+DYLD_PRINT_LIBRARIES=1 "$out/media" --live 2>"$out/media.dyld" | tee "$out/live" || status=$?
+./hacktion counters | tee "$out/after"
+if (( status )); then tail -20 "$out/media.dyld"; exit "$status"; fi
+python3 - "$out" <<'PY'
+import re
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for key in ("dispatch_faults", "missed_irq", "hang", "stall"):
+    values = []
+    for stage in ("before", "pre-live", "after"):
+        match = re.search(r"\b" + key + r"[:=](0x[\da-fA-F]+|\d+(?:/\d+)?)\b",
+                          (root / stage).read_text())
+        if not match:
+            sys.exit("Missing " + key)
+        values.append(match[1])
+    print(key, *values)
+    if len(set(values)) != 1:
+        sys.exit("Changed " + key)
+PY
+for name in control media; do
+    grep -q 'libSystem.B.dylib' "$out/$name.dyld"
+    awk '/^dyld\[.*> \// {print $NF}' "$out/$name.dyld" | LC_ALL=C sort -u > "$out/$name.images"
+    test -s "$out/$name.images"
+    grep -Ei "$deny" "$out/$name.images" > "$out/$name.hits" || true
+done
+LC_ALL=C comm -13 "$out/control.hits" "$out/media.hits" > "$out/additional.hits"
+if [[ -s "$out/media.hits" ]]; then
+    echo "FAIL strict dyld audit. All matches in $out/media.hits, additional over IOKit in additional.hits" >&2
+    cat "$out/media.hits" >&2
+    exit 2
+fi
