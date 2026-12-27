@@ -30,7 +30,9 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
 cat >>"$tmp/REVIEW.txt" <<'LIST'
-Stage 1.3s 仅供离线审查。当前禁止引导，未验证真实设备启动。
+Stage 1.3t 仅供离线审查。当前禁止引导，未验证真实设备启动。
+[ ] 在独立 XeGraphics 复测 420v/x420 双平面、MPSMatrixLUColumnScale、GPU 时间戳及异常输入回收。
+[ ] 验证共享 CT 下 CCS0 超时隔离、RCS0 翻页连续性和唤醒首帧。联合生命周期仅离线模拟。
 [ ] 独立 XeGraphics 复测可见函数表、RCS0 双 Pass GPU fence 与异步编译。现役 IntelXe 仅验证原型提交。
 [ ] 核对 XeQueueCounters 五项及可信优先级来源。时间片抢占仅离线仿真，未接入 GuC。
 [ ] 复测 3D/Cube、A64 ArgumentEncoder 与 QuartzCore SDF。核实 Pipe B HPD、EDID、断连时 Pipe A 帧节奏。

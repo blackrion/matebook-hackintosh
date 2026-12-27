@@ -5,7 +5,7 @@
 @end
 @implementation XeMTLRenderCommandEncoder {
     XeMTLRenderPipelineState *_state;
-    XeMTLTexture *_source, *_background, *_sdf;
+    XeMTLTexture *_planes[2], *_source, *_background, *_sdf;
     NSData *_glassUniforms, *_opacity;
     XeMTLSamplerState *_sampler;
     NSData *_vertex, *_clip, *_mip;
@@ -115,7 +115,10 @@
         self.cb.invalid = YES;
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
-    if ([self canEncode] && !_draw.count && (i == 3 || i == 4) &&
+    if ([self canEncode] && !_draw.count && i<2 && [t isMemberOfClass:XeMTLTexture.class] &&
+        ((XeMTLTexture *)t).video && t.iosurfacePlane==i) {
+        _planes[i]=(XeMTLTexture *)t;
+    } else if ([self canEncode] && !_draw.count && (i == 3 || i == 4) &&
         [t isMemberOfClass:XeMTLTexture.class] && t.width == 256 && ((XeMTLTexture *)t).rgba &&
         t.pixelFormat == (i == 3 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float)) {
         if (i == 3) _background = (XeMTLTexture *)t;
@@ -146,6 +149,27 @@
     [self drawPrimitives:type vertexStart:0 vertexCount:4];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)first vertexCount:(NSUInteger)n {
+    if ((_state && _state->_video) || _planes[0] || _planes[1]) {
+        XeMTLTexture *y=_planes[0], *uv=_planes[1];
+        if (![self canEncode] || !_state || !_state->_program || !_state->_video ||
+            _state->_video!=y.video || y.video!=uv.video || y.backing!=uv.backing ||
+            y.planeOffset+y.pitch*256>uv.planeOffset || _state->_format!=_target.format ||
+            !_target.iosurface || _second || _depthState || _multisample || _stencil ||
+            !_sampler || _sampler.linearMip || _source || _vertex || _clip || _mip ||
+            _vb[0] || _vb[1] || _background || _sdf || _glassUniforms || _opacity ||
+            self.cb.producer || first || n!=3 || type!=MTLPrimitiveTypeTriangle ||
+            _draw.cull || _draw.winding || _draw.width!=256 || _draw.height!=256) {
+            self.cb.invalid=YES; return;
+        }
+        _draw.video=y.video;
+        _draw.videoBytes=(unsigned)IOSurfaceGetAllocSize(y.iosurface);
+        for (unsigned i=0;i<2;i++) {
+            _draw.pitch[i]=(unsigned)_planes[i].pitch;
+            _draw.offset[i]=(unsigned)_planes[i].planeOffset;
+        }
+        [self record];
+        return;
+    }
     if (self.cb.producer || (_state && _state->_graph)) {
         if (![self canEncode] || !_producer || !_state || !_state->_graph || !_state->_program ||
             _source!=_producer.target || !_sampler || _sampler.linearMip || _target.format!=_state->_format ||
@@ -210,6 +234,7 @@
         d.stencil = self.stencil.z.mutableBytes;
         d.resolve = self->_state->_resolve;
         d.texture = (self->_background ?: self->_source).rgba.bytes;
+        if (d.video) d.texture=IOSurfaceGetBaseAddress(self->_planes[0].iosurface);
         if (self->_state->_array) {
             d.array=true; d.layers=self->_state->_layers;
             d.texture=self->_source.linear;

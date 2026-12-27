@@ -96,12 +96,19 @@ bool GuCTransport::retire(uint64_t token) {
 
 bool GuCTransport::expire(uint64_t now) {
     if (!due || now < due) return false;
-    reset();
+    // A running job has already received its enable ACK. Its timeout
+    // revokes only this context. The sibling still owns the shared CT.
+    if (phase==running) resetContext();
+    else reset();
     return true;
 }
 
 void GuCTransport::reset() {
     if (physical) physical->invalidate();
+    resetContext();
+}
+
+void GuCTransport::resetContext() {
     h2g.reset();
     g2h.reset();
     context = due = 0;

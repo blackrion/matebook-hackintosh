@@ -4,6 +4,9 @@
 #include "compiler/air_to_intel.h"
 #include "compiler/air_render.h"
 
+typedef struct { double kernelStart,kernelEnd,gpuStart,gpuEnd; } XeTimes;
+void xeMeasure(XeTimes *);
+
 typedef struct {
     const void *indices;
     unsigned count, width, instances;
@@ -16,6 +19,7 @@ typedef struct {
     void *second, *depth;
     XeIndexed draws[2];
     unsigned count;
+    unsigned video, pitch[2], offset[2], videoBytes;
     bool sky, hdr, quartz, array, analytic;
     unsigned layers;
     const void *indirect;
@@ -48,6 +52,7 @@ typedef struct {
     bool (*blit)(XeBinding, XeBinding, unsigned rows, bool srcTile, bool dstTile);
     bool (*available)(void);
     bool (*convert)(const nm_intel_cs_binary_t *, XeBinding, XeBinding, unsigned pitch);
+    bool (*column)(const nm_intel_cs_binary_t *, const XeBinding[3]);
     bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding[3], unsigned groups, unsigned layers, const void *indirect);
     bool (*render)(const nm_render_program *, void *pixels, bool tile4, const XeDraw *);
     kern_return_t (*handshake)(XeIdentity *);

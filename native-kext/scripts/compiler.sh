@@ -39,3 +39,10 @@ for name in vec_add tri_render tex_blend compositor primitives slm_reduce write_
 done
 xcrun -sdk macosx metal -Wall -Wextra -Werror -c tests/graph.metal -o build/graph.air
 xcrun -sdk macosx metallib build/graph.air -o build/graph.metallib
+for ten in 0 1; do
+    xcrun -sdk macosx metal -Wall -Wextra -Werror -DP010=$ten -c ../native-metal/tests/yuv.metal -o build/yuv$ten.air
+    xcrun -sdk macosx metallib build/yuv$ten.air -o build/yuv$ten.metallib
+done
+for ten in 0 1; do
+    printf '"%s",\n' "$(shasum -a 256 build/yuv$ten.metallib | cut -d' ' -f1)"
+done > build/yuv_hashes.inc

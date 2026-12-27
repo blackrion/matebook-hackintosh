@@ -112,3 +112,31 @@ static bool bind_storage_2d(uint8_t *image, bool array) {
     table[1] = SURFACE;
     return true;
 }
+
+// Import the allocation once. Replace both example views with the actual
+// IOSurface layout before publishing the command BO to the engine.
+static size_t encodeVideo(uint8_t *mem,const nm_render_program *p,bool tiled,const XeDraw *d) {
+    bool ten=d->video==2;
+    size_t bytes=build_batch(mem,p,tiled,ten ? YUV10 : YUV8,NULL,NULL);
+    if (!bytes) return 0;
+    struct isl_device dev={0};
+    isl_device_init(&dev,p->dev);
+    for (unsigned i=0;i<2;i++) {
+        enum isl_format fmt=ten ? (i ? ISL_FORMAT_R16G16_UNORM : ISL_FORMAT_R16_UNORM)
+                                : (i ? ISL_FORMAT_R8G8_UNORM : ISL_FORMAT_R8_UNORM);
+        unsigned side=SIDE>>i;
+        struct isl_surf surf;
+        struct isl_surf_init_info init={.dim=ISL_SURF_DIM_2D,.format=fmt,.width=side,.height=side,
+            .depth=1,.levels=1,.array_len=1,.samples=1,.usage=ISL_SURF_USAGE_TEXTURE_BIT,
+            .row_pitch_B=d->pitch[i],.tiling_flags=ISL_TILING_LINEAR_BIT};
+        uint64_t addr=BASE+RT+RT_BYTES+d->offset[i];
+        if (!isl_surf_init_s(&dev,&surf,&init) || surf.row_pitch_B!=d->pitch[i] ||
+            surf.size_B>side*d->pitch[i] || d->offset[i]+surf.size_B>d->videoBytes ||
+            addr%surf.alignment_B) return 0;
+        struct isl_view view={.usage=ISL_SURF_USAGE_TEXTURE_BIT,.format=fmt,.levels=1,
+            .array_len=1,.swizzle=ISL_SWIZZLE_IDENTITY};
+        isl_surf_fill_state(&dev,mem+STATE+(i ? UPPER_SOURCE : SOURCE),
+                            .surf=&surf,.view=&view,.address=addr,.mocs=2);
+    }
+    return bytes;
+}

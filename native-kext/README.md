@@ -1,4 +1,4 @@
-# Stage 1.3s · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
@@ -8,6 +8,45 @@ KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。�
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3t · Wave 21 · 双平面视频、LU 列缩放与 GPU 时间戳
+
+2026-12-27，25G342、8086:7D55。通过本地 bundle 的原型设备调用标准 Metal 方法。
+[真机测试](tests/Wave21.inc)使用现役 IntelXe type 0 提交，每次用户栅栏最多等 2 秒。
+既有 34 段和新增 nv12、p010、column 共 37 段通过。每段相对启动基线
+stall=0、hang=1、missed_irq=0、dispatch_faults=0x22 的增量均为零。新增三段各自通过 leaks。
+
+| 引擎与路径 | 实测结果 | 清除 P010 有效码低两位后仍在 1 LSB 内 |
+|---|---|---|
+| RCS0 · NV12 → BGRA8 | 65536/65536，最大 1 LSB | 不适用 |
+| RCS0 · NV12 → RGB10A2 Tile4 | 65536/65536，最大 1 LSB | 不适用 |
+| RCS0 · P010 → BGRA8 | 65536/65536，最大 1 LSB | 44358/65536，最大误差 3 |
+| RCS0 · P010 → RGB10A2 Tile4 | 65536/65536，最大 1 LSB | 11480/65536，最大误差 10 |
+| CCS0 · MPSMatrixLUColumnScale | 4096/4096 逐位相同，最大误差 0 | 不适用 |
+
+- [视图](XeMTLDriver/Commands.inc)限定 256×256 视频范围 420v 和 x420，两个共享只读平面。
+  亮度为 R8/R16Unorm，色度为 128×128 RG8/RG16Unorm。分配须整页，偏移与行距须按 64 字节对齐。
+  [渲染编码](XeMTLDriver/Draw.inc)只导入一次源分配，按真实偏移和行距建立两个线性纹理状态。
+  测试在创建视图后才写入，首平面从 4096 开始，两平面间隔 8192 字节，两种目标使用不同填充。
+  仅接受由同次构建的 yuv.metal 编译出的两份 metallib，按 SHA-256 区分 BT.709 和 BT.2020。
+- LU 读取系统 MPSMatrix.framework 的 default.metallib，校验整库 SHA-256 后只开放原版列缩放入口。
+  固定 64×64 线程、步长 8 字节、2031 行测试。内核使用已验证并快照的参数，逐项检查主元、
+  2030 个缩放值及 2065 个保护值。完整 LU 分解及 MPS 框架自动选路未验证。
+- [计时](XeMTLDriver/Timing.inc)用 CLOCK_UPTIME_RAW 记录 EXEC 调用边界，用两条
+  MI_STORE_REGISTER_MEM 读取引擎 RING_TIMESTAMP。按 GT reference_clock 与 ENGINE_CYCLES
+  的 CPU 时间中点换算，处理低 32 位回绕。完成时发布首尾时间，多批次覆盖首批开始至末批结束。
+  新增 7 次成功提交均满足提交开始 < 提交返回 ≤ GPU 开始 < GPU 结束 ≤ 等待返回。
+  LU 样本中 EXEC 耗时 15.599 µs、GPU 5.000 µs，命令缓冲总计 7832.238 µs，包含建 VM、映射、
+  排队与清理。无效管线、越界步长和错误平面绑定进入 Error，回调一次，时间戳为零。
+- [联合仿真](tests/joint.cpp)经 XeReserve/XeAcquire 和真实 70.53.0 CSS 输入模拟启动。
+  两个进程会话模型共享同一表面，核对客户端 PPGTT 与显示 DPT 的 5400 页。高优先级任务抢占
+  后台时间片。第 30 帧注入 CCS0 作业超时，保留共享 CT，隔离一个客户端并重放无辜任务。
+  Pipe A 120/120 帧完成，Pipe B 热插拔后拒绝旧回调。第 90 帧前模拟息屏、深睡、GuC 重建、
+  AUX 链路训练与背光恢复，拒绝旧帧。核对两组各九个计数及停机资源。ASan+UBSan、TSan
+  与独立 leaks 检查通过。帧时钟、进程身份、抢占、复位确认及面板均为仿真，未实机加载双 Kext。
+- START=0 / 1 各通过 2868/2868 虚表槽，零纯虚引用。XeGraphics / XeFramebuffer 分别匹配
+  714 / 398 和 731 / 410 项 KDK 导入。默认 USB 预检仍为 START=0。真机复测沿用下文命令，
+  先核实历史粘滞位，提供 XE_GUC_CSS 时检查固件哈希，否则联合仿真使用合成 CSS 头。
 
 ## 1.3s · Wave 20 · 可见函数、双 Pass 渲染、异步编译和队列检查
 

@@ -33,6 +33,7 @@ public:
     uint64_t doorbells() const { return notifications; }
     uint64_t resets() const { return recoveries; }
 private:
+    void resetContext();
     bool send(const uint32_t *, unsigned);
     State phase = idle;
     uint16_t context = 0;

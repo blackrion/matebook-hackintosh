@@ -31,6 +31,7 @@
 @property BOOL active, invalid;
 @property (copy) BOOL (^operation)(const XeTransport *);
 @property MTLCommandBufferStatus result;
+@property XeTimes timing;
 @end
 #include "Heap.inc"
 @interface XeMTLBuffer : XeAllocation
@@ -51,7 +52,8 @@
 @interface XeMTLTexture : XeAllocation
 @property void *linear;
 @property NSMutableData *rgba, *z;
-@property NSUInteger side;
+@property NSUInteger side, plane, pitch, planeOffset;
+@property unsigned video;
 @property unsigned layers;
 @property BOOL multisample;
 @property MTLTextureUsage usage;
@@ -118,7 +120,7 @@
     return (__bridge IOSurfaceRef)_backing;
 }
 - (NSUInteger)iosurfacePlane {
-    return 0;
+    return _plane;
 }
 - (NSUInteger)width {
     return _side ?: 256;
@@ -332,6 +334,22 @@
         self.cb.invalid = YES;
         return;
     }
+    if (_state->_lu) {
+        // Fixed 25G342 column ABI. Snapshot metadata in the command BO so a
+        // client cannot change the byte stride after validation.
+        if (g.width!=64 || _offsets[0] || _offsets[1] || _offsets[2] ||
+            _buffers[0].length<16384 || _buffers[1].length<16384 || _buffers[2].length<12 ||
+            _buffers[0]==_buffers[1] || _buffers[0]==_buffers[2] || _buffers[1]==_buffers[2]) {
+            self.cb.invalid=YES; return;
+        }
+        self.cb.operation=^BOOL(const XeTransport *transport) {
+            XeBinding b[3]={};
+            for (unsigned i=0;i<3;i++)
+                b[i]=(XeBinding){self->_buffers[i].contents,self->_buffers[i].capacity,0};
+            return transport->column && transport->column(self->_state->_kernel,b);
+        };
+        return;
+    }
     if (_state->_mps && g.width > 1024) { self.cb.invalid = YES; return; }
     if (!_storage)
         for (unsigned i = 0; i < 3; i++) {
@@ -478,9 +496,16 @@
         _result = valid ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusError;
         dispatch_group_async(_completion, _queue.worker, ^{
             BOOL ok = valid && (!self.dependency ||
-                [self.dependency waitUntilSignaledValue:self.threshold timeoutMS:5000]) &&
-                operation(self.queue.owner.transport);
+                [self.dependency waitUntilSignaledValue:self.threshold timeoutMS:5000]);
+            XeTimes times={0};
+            if (ok) {
+                @synchronized(self) { self.result=MTLCommandBufferStatusScheduled; }
+                xeMeasure(&times);
+                ok=operation(self.queue.owner.transport);
+                xeMeasure(NULL);
+            }
             @synchronized(self) {
+                if (ok) self.timing=times;
                 self.result = ok ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError;
                 if (ok) self.event.signaledValue = self.signal;
             }
@@ -490,6 +515,10 @@
         });
     }
 }
+- (CFTimeInterval)kernelStartTime { return self.timing.kernelStart; }
+- (CFTimeInterval)kernelEndTime { return self.timing.kernelEnd; }
+- (CFTimeInterval)GPUStartTime { return self.timing.gpuStart; }
+- (CFTimeInterval)GPUEndTime { return self.timing.gpuEnd; }
 - (void)waitUntilCompleted {
     dispatch_group_wait(_completion, DISPATCH_TIME_FOREVER);
 }
@@ -635,6 +664,30 @@
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
                                  iosurface:(IOSurfaceRef)s
                                      plane:(NSUInteger)plane {
+    if (s && IOSurfaceGetPlaneCount(s)==2) {
+        BOOL ten=IOSurfaceGetPixelFormat(s)=='x420';
+        if ((!ten && IOSurfaceGetPixelFormat(s)!='420v') || plane>1 ||
+            IOSurfaceGetWidth(s)!=256 || IOSurfaceGetHeight(s)!=256 ||
+            d.textureType!=MTLTextureType2D || d.arrayLength!=1 || d.depth!=1 ||
+            d.mipmapLevelCount!=1 || d.sampleCount!=1 || d.storageMode!=MTLStorageModeShared ||
+            d.usage!=MTLTextureUsageShaderRead) return nil;
+        MTLPixelFormat expected=ten ? (plane ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
+                                    : (plane ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm);
+        size_t side=256u>>plane, bpp=(ten ? 2u : 1u)<<plane;
+        size_t pitch=IOSurfaceGetBytesPerRowOfPlane(s,plane), size=IOSurfaceGetAllocSize(s);
+        uintptr_t base=(uintptr_t)IOSurfaceGetBaseAddress(s);
+        size_t off=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(s,plane)-base;
+        if (!base || base%4096 || !size || size%4096 || size>(1u<<24) || off>=size || off%64 ||
+            pitch<side*bpp || pitch%64 || pitch>(size-off)/side || pitch>262144 ||
+            d.width!=side || d.height!=side || d.pixelFormat!=expected ||
+            IOSurfaceGetWidthOfPlane(s,plane)!=side || IOSurfaceGetHeightOfPlane(s,plane)!=side ||
+            IOSurfaceGetBytesPerElementOfPlane(s,plane)!=bpp) return nil;
+        XeMTLTexture *t=[XeMTLTexture new];
+        t.backing=(__bridge id)s;
+        t.side=side; t.format=expected; t.usage=d.usage;
+        t.video=ten ? 2 : 1; t.plane=plane; t.pitch=pitch; t.planeOffset=off;
+        return (id)t;
+    }
     BOOL hdr = d.pixelFormat == MTLPixelFormatRGBA16Float;
     unsigned bpp = hdr ? 8 : 4;
     BOOL opaque = s && !IOSurfaceGetPixelFormat(s) && d.pixelFormat == MTLPixelFormatBGRA8Unorm &&

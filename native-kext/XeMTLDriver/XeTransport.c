@@ -33,6 +33,7 @@ static bool available(void) {
     return ok;
 }
 
+#include "Timing.inc"
 #include "Draw.inc"
 
 static uint64_t address(unsigned i, bool mrt, unsigned target) { return BASE + target + i * (mrt ? RT_BYTES : 1u << 24); }
@@ -42,9 +43,10 @@ static uint64_t address(unsigned i, bool mrt, unsigned target) { return BASE + t
 typedef struct { unsigned rows; bool srcTile, dstTile; } XeCopy;
 
 static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, unsigned groups,
-                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect, unsigned pitch) {
+                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect, unsigned pitch, bool lu) {
     bool array=cs && !cs->num_buffers && (groups==4 || layers);
     bool arguments=cs && cs->num_buffers==1 && cs->local_size[0]==64;
+    bool video=draw && draw->video;
     bool graph=draw && draw->producer;
     bool sampleArray=draw && draw->array;
     bool ok = false, mapped = false;
@@ -54,9 +56,15 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     const nm_render_program *resolve = draw ? draw->resolve : NULL;
     unsigned syncOffset = graph ? XeGraphOffset+SYNC : glass ? XeGlassSync : SYNC;
     unsigned target = (array || sampleArray) ? TEX : glass ? XeGlassTarget : resolve ? XeMSAATarget : draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
-    unsigned imported = 0, count = copy || mrt || ci || sampleArray || graph ? 2 : 1;
+    unsigned imported = 0, count = video || copy || mrt || ci || sampleArray || graph ? 2 : 1;
     // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
-    if (ci) count=2;
+    uint32_t columnParams[3];
+    if (lu) {
+        memcpy(columnParams,bindings[2].pages,sizeof(columnParams));
+        if (!columnParams[0] || columnParams[0]>2048 || columnParams[1]!=1 || columnParams[2]!=8)
+            return false;
+        count=2;
+    } else if (ci) count=2;
     else if (arguments) count=3;
     else if (cs && !storage && cs->num_buffers!=1) count = bindings[2].pages ? 3 : 2;
     uint32_t bo = 0;
@@ -94,6 +102,11 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
             va[0] = BASE + 32768;
             if (!storage) va[2] = address(0,false,target) + bindings[0].offset;
             va[1] = address(1, false, target) + bindings[1].offset;
+        } else if (lu) {
+            memcpy(mem+32768,columnParams,sizeof(columnParams));
+            va[0]=address(0,false,target);
+            va[1]=address(1,false,target);
+            va[2]=BASE+32768;
         } else if (!storage)
             for (unsigned i = 0; i < count; i++)
                 va[count == 2 && i == 1 ? 2 : i] = address(i, false, target) + bindings[i].offset;
@@ -111,10 +124,11 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
         const nm_render_program *first=graph ? draw->producer : render;
         memcpy(mem + VS_OFFSET, first->vs_code, first->vs.base.base.program_size);
         memcpy(mem + FS_OFFSET, first->fs_code, first->fs.base.program_size);
-        if (!graph && !draw->array && !glass && draw->texture && !draw->hdr && !draw->quartz) memcpy(mem + TEX, draw->texture, TEX_SIDE * TEX_SIDE * 4);
+        if (!video && !graph && !draw->array && !glass && draw->texture && !draw->hdr && !draw->quartz) memcpy(mem + TEX, draw->texture, TEX_SIDE * TEX_SIDE * 4);
         if (draw->vertex) memcpy(mem + NM_BUFFER_VA(0) - BASE, draw->vertex, draw->sky ? 96 : 32);
         if (draw->uniform) memcpy(mem + NM_BUFFER_VA(1) - BASE, draw->uniform, draw->sky ? 64 : 16);
-        if (draw->array) {
+        if (video) bytes=encodeVideo(mem,render,tiled,draw);
+        else if (draw->array) {
             // Both surfaces are imported. Reuse the CCS0 pages at TEX and
             // place the color attachment at RT, beyond the command BO.
             _Static_assert(TEX+RT_BYTES<=RT,"overlapping array and render target");
@@ -128,11 +142,11 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
                 resolve ? xeMSAA(mem, render, false) : draw->hdr ? xeHDR(mem, render, draw->texture) :
                 draw->quartz ? xeQuartz(mem, render, draw->texture) : encodeDraw(mem, render, tiled, draw);
     }
-    if (!bytes || bytes > VS_OFFSET) goto done;
+    if (!instrument(mem,bytes,syncOffset,cs!=NULL)) goto done;
     cpu_clflush_range(mem, target);
     uint64_t va[3];
     for (unsigned i=0;i<count;++i)
-        va[i]=graph ? BASE+(i ? XeGraphInput : XeGraphOutput) : arguments && i ? argumentVA(i-1) : sampleArray ? BASE+(i ? TEX : draw->layers ? 0x30000 : RT) : address(i,mrt,target);
+        va[i]=graph ? BASE+(i ? XeGraphInput : XeGraphOutput) : arguments && i ? argumentVA(i-1) : sampleArray ? BASE+(i ? TEX : draw->layers ? 0x30000 : RT) : address(i,mrt || video,target);
     if (arguments) imported=1;
     for (; imported < count; imported++) {
         XeBinding r = bindings[imported];
@@ -172,13 +186,39 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
             memcpy(mem + VS_OFFSET, resolve->vs_code, resolve->vs.base.base.program_size);
             memcpy(mem + FS_OFFSET, resolve->fs_code, resolve->fs.base.program_size);
             bytes = xeMSAA(mem, resolve, true);
-            if (!bytes || bytes > VS_OFFSET) goto done;
+            if (!instrument(mem,bytes,syncOffset,cs!=NULL)) goto done;
             cpu_clflush_range(mem, SYNC + 4096);
             wait.value = ++uf.timeline_value;
             wait.timeout = 2000000000ll;
         }
-        if (xe_ioctl(DRM_IOCTL_XE_EXEC, &ex) || xe_ioctl(DRM_IOCTL_XE_WAIT_USER_FENCE, &wait)) goto done;
+        struct drm_xe_query_engine_cycles anchor={0};
+        unsigned hz;
+        if (!queryClock(engine,&anchor,&hz)) goto done;
+        double start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9;
+        if (xe_ioctl(DRM_IOCTL_XE_EXEC,&ex)) goto done;
+        double submitted=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9;
+        if (xe_ioctl(DRM_IOCTL_XE_WAIT_USER_FENCE,&wait)) goto done;
         cpu_clflush_range(sync, 64);
+        // Unsigned low-word deltas span the bounded fence interval even
+        // across rollover. Reject missing or stale writes before publication.
+        uint32_t ticks[2];
+        memcpy(ticks,mem+syncOffset+16,sizeof(ticks));
+        double origin=(anchor.cpu_timestamp+anchor.cpu_delta/2)*1e-9;
+        double first=origin+(uint32_t)(ticks[0]-anchor.engine_cycles)/(double)hz;
+        double last=origin+(uint32_t)(ticks[1]-anchor.engine_cycles)/(double)hz;
+        if (first<start || last<=first || last>clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9) {
+            fprintf(stderr,"Invalid GPU interval %x..%x @%u anchor=%llx relative=%g..%g\n",
+                    ticks[0],ticks[1],hz,anchor.engine_cycles,first-start,last-start);
+            goto done;
+        }
+        if (currentTimes) {
+            if (!currentTimes->gpuStart) {
+                currentTimes->kernelStart=start;
+                currentTimes->gpuStart=first;
+            }
+            currentTimes->kernelEnd=submitted;
+            currentTimes->gpuEnd=last;
+        }
         printf("8086:7D55 %s PAT3 user_fence=%llx postsync=%llx\n", copy ? "BCS0" : cs ? "CCS0" : "RCS0", sync[0], sync[1]);
         if (sync[0] != uf.timeline_value || sync[1] != POST) goto done;
     }
@@ -223,10 +263,10 @@ static bool convert(const nm_intel_cs_binary_t *c, XeBinding dst, XeBinding src,
         c->prog_offset>=c->binary_size || c->local_size[0]!=32 ||
         c->local_size[1]!=1 || c->local_size[2]!=1) return false;
     XeBinding pair[]={dst,src};
-    return submit(c,pair,2,NULL,false,NULL,NULL,0,NULL,pitch);
+    return submit(c,pair,2,NULL,false,NULL,NULL,0,NULL,pitch,false);
 }
 
-static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups, unsigned layers, const void *indirect) {
+static bool dispatchCompute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups, unsigned layers, const void *indirect, bool lu) {
     bool ci = c->num_buffers == 2;
     if (!groups || groups > 65536 || !c->binary_size || c->binary_size > (ci ? STATE - VS_OFFSET : 4096) ||
         (ci && groups != 2) ||
@@ -234,7 +274,14 @@ static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigne
         (c->num_buffers ? (!c->uses_inline_data || (!ci && c->num_buffers != 3 && c->num_buffers != 1)) : (groups != 8 && groups != 4 && !(groups==2 && (layers==6 || layers==8)))) || c->push_size ||
         c->local_size[0] != (c->num_buffers == 3 || (c->num_buffers==1 && groups==64) ? 64u : 32u) || c->local_size[1] != 1 || c->local_size[2] != 1)
         return false;
-    return submit(c, b, groups, NULL, false, NULL, NULL, layers, indirect,0);
+    return submit(c, b, groups, NULL, false, NULL, NULL, layers, indirect,0,lu);
+}
+
+static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups, unsigned layers, const void *indirect) {
+    return dispatchCompute(c,b,groups,layers,indirect,false);
+}
+static bool column(const nm_intel_cs_binary_t *c, const XeBinding b[3]) {
+    return dispatchCompute(c,b,64,0,NULL,true);
 }
 
 static bool render(const nm_render_program *p, void *pixels, bool tiled, const XeDraw *d) {
@@ -247,22 +294,22 @@ static bool render(const nm_render_program *p, void *pixels, bool tiled, const X
             a->fs.num_varying_inputs || pixels==d->texture) return false;
     }
     bool mrt = d->second != NULL;
-    if (p->dual_texture != !!d->glassUniforms || p->multisample != !!d->resolve ||
+    if (p->dual_texture != (d->video || d->glassUniforms) || p->multisample != !!d->resolve ||
         (d->glassUniforms && (d->analytic==!!d->sdf || !d->opacity || !d->texture || mrt || tiled)) ||
         (d->resolve && (mrt || tiled || d->texture))) return false;
     if (mrt != p->vs.uses_instanceid || mrt != !!d->depth || mrt != !!d->count) return false;
     if (!p->vs.uses_vertexid || !p->vs.base.urb_read_length || p->sampled != !!d->texture ||
-        ((d->texture || mrt) && tiled && !d->producer) || (!!d->vertex != !!d->uniform) || !p->vs.base.base.program_size ||
+        ((d->texture || mrt) && tiled && !d->producer && !d->video) || (!!d->vertex != !!d->uniform) || !p->vs.base.base.program_size ||
         p->vs.base.base.program_size > 4096 || p->fs.base.program_size > (d->analytic ? 64912u : d->sdf ? 30400u : 4096u) || !p->fs.dispatch_16 ||
         p->fs.prog_offset_16 >= p->fs.base.program_size || p->fs.prog_offset_16 % 64 ||
         p->fs.num_varying_inputs != (mrt || d->sky ? 1
-                                     : d->texture && !d->hdr && !d->quartz && !d->array ? 2
+                                     : d->texture && !d->video && !d->hdr && !d->quartz && !d->array ? 2
                                                    : 0) ||
         p->vs.base.base.total_scratch || p->fs.base.total_scratch)
         return false;
     XeBinding target[] = {{pixels, d->hdr ? 2*RT_BYTES : RT_BYTES, 0},
-                          {(d->array || d->producer) ? (void *)d->texture : d->second, d->layers ? 131072u : RT_BYTES, 0}};
-    return submit(NULL, target, 0, p, tiled, d, NULL,0,NULL,0);
+                          {(d->video || d->array || d->producer) ? (void *)d->texture : d->second, d->video ? d->videoBytes : d->layers ? 131072u : RT_BYTES, 0}};
+    return submit(NULL, target, 0, p, tiled, d, NULL,0,NULL,0,false);
 }
 
 static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
@@ -270,12 +317,12 @@ static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
         a.length<rows*1024 || b.length<rows*1024 || a.pages==b.pages) return false;
     XeBinding pair[] = {a,b};
     XeCopy layout = {rows,src,dst};
-    return submit(NULL,pair,0,NULL,false,NULL,&layout,0,NULL,0);
+    return submit(NULL,pair,0,NULL,false,NULL,&layout,0,NULL,0,false);
 }
 
 static bool offline(void) { return false; }
 const XeTransport XeOffline = {.available = offline};
-const XeTransport XePrototype = {.available = available, .blit = blit, .convert = convert, .compute = compute, .render = render};
+const XeTransport XePrototype = {.available = available, .blit = blit, .convert = convert, .compute = compute, .column = column, .render = render};
 
 static bool standardAvailable(void) {
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGraphics"));
