@@ -44,6 +44,7 @@ typedef struct {
     uint32_t (*copy_source)(unsigned, unsigned);
     bool (*verify_stencil)(const uint8_t *);
     void (*init_target)(void *);
+    const uint8_t *resolve_commands;
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -148,7 +149,16 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         .value = uf.timeline_value, .mask = ~0ull, .timeout = 2000000000ll,
         .exec_queue_id = q.exec_queue_id,
     };
-    {
+    for (unsigned pass = 0; pass < (test->resolve_commands ? 2u : 1u); pass++) {
+        if (pass) {
+            // Replace only the command, shader and state pages after the first
+            // fence. The multisample allocation remains resident and untouched.
+            if (compute || copy || bo_size != RT || SYNC + 4096 > Z_OFFSET) goto done;
+            memcpy(mem, test->resolve_commands, SYNC + 4096);
+            cpu_clflush_range(mem, SYNC + 4096);
+            wait.value = ++uf.timeline_value;
+            wait.timeout = 2000000000ll;
+        }
         if (!counters_unchanged()) goto done;
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (xe_ioctl(DRM_IOCTL_XE_EXEC, &ex)) { perror("EXEC"); goto done; }

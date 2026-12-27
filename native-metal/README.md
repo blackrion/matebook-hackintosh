@@ -666,3 +666,22 @@ QuartzCore 从系统框架 Resources/default.metallib 的直接 AIR64 切片读�
 - [RCS0 QuartzCore](xe_submit/quartzcore_glass_live.c) 从系统 QuartzCore.framework/Resources/default.metallib 的 AIR64 切片读取原版 std_vert1_lph 和 edr_scale_lph，未改写字节码。FS 4208 字节，专用指令区为 8 KiB。通过 framebuffer fetch 读取 RGBA16Float 颜色附件 0，缓冲区 7 提供两张各 32768 项的 half 查找表，纹理 9 映射到唯一采样表项。测试使用 alpha 1、精确可表示的渐变、缩放系数 2 和 0.5、32×32 边缘钳制棋盘噪声。CPU 直接计算各 RGB 分量的两倍加 0.5，再对非黑像素叠加 ±0.125。四通道逐位匹配 65536/65536，最大绝对误差 0。该组参数不代表系统合成器配置，未验证 Liquid Glass 或面板 EDR 输出。
 
 本机快速回归 16/16、仓库单测 7/7 通过。严格编译、otool、nm 和加载映像审计通过。回归前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，fallback 保持 907。粘滞位无法识别同位重复置位。仅运行快速 MPS 用例。
+
+## Stage 1.2p  4x MSAA、SIMD 子组与 Tahoe Liquid Glass
+
+在仓库根目录运行。默认要求 `dispatch_faults=0`。仅当本次启动已确认基线为 `0x22` 时，才按前文设置 `NM_EXPECT_DISPATCH_FAULTS`。
+
+```sh
+./hacktion counters
+./native-metal/scripts/build_stage1_msaa_glass.sh --offline
+./native-metal/scripts/build_stage1_msaa_glass.sh
+./native-metal/scripts/regress_stage1_fast.sh
+```
+
+以下为 macOS 26.7.3 25G342、8086:7D55 rev 08 本机离屏结果。每次 EXEC 分别检查 2 秒 user fence 和 PostSync。
+
+- [RCS0 4x MSAA](xe_submit/msaa4x_live.c) 使用 ISL 创建 1 MiB BGRA8 颜色面。当前 Mesa 的 `isl_gfx12.c` 要求多采样使用 Tile64，颜色样本按 ARRAY 排列。实测 ISL 拒绝 Tile4。标准 4x 采样位置配合 mask 0xf 和 DXMultisampleRasterizationEnable。实测打开 ForceMultisampling 会使全部 160 个部分覆盖像素退化成黑白两值，因此保持该位关闭。两次提交共用同一个 VM 和多采样面，第二个 [Metal 片元着色器](tests/msaa4x.metal) 通过四次 `texture2d_ms.read` 取平均，直写 256×256 线性 BGRA8 IOSurface。CPU 使用八分之一像素整数边函数，匹配 65536/65536。覆盖率 0%、25%、50%、75%、100% 各有 54192、48、64、48、11184 个像素。
+- [CCS0 子组](xe_submit/simdgroup_live.c) 的 [Metal 核函数](tests/simdgroup_ops.metal) 对一组输入执行 `simd_sum`，对另一组执行 `simd_shuffle_xor(...,13)`。整数和与 1/32 通道标记可精确相加。脚本分别选择 BRW cs16 和 cs32，核对实际派发宽度。SIMD16（864 B）和 SIMD32（1616 B）分别逐位匹配 4096/4096，max_err=0。
+- [RCS0 Liquid Glass](xe_submit/liquid_glass_live.c) 只读加载系统 QuartzCore 的 `default.metallib`，核对 AIR64 入口 HASH。原版 `glass_background_no_bleed_lph` 和内联 helper 生成 30400 B 片元 ISA。测试顶点着色器提供两组同名 UV。纹理 3、4 分别绑定 RGBA8 底图和 RGBA16Float 距离场，映射到 BTI 1、2。两个内置采样器在单 mip 测试中均使用线性钳制。缓冲 1 使用 AIR 元数据规定的 224 B、16 B 对齐 GlassBackgroundUniforms，缓冲 6 提供 half 类型的 EDR 比例 1。全内区、恒等色矩阵和不透明参数下，三次 BGRA8 输出均与 CPU 通道重排结果逐位匹配 65536/65536。相同输入两次差异为 0，红色由 64 改为 192 后差异为 65536。该门禁验证恒等参数下的最终像素，无法从 UNORM 回读判定每个中间浮点值，也不覆盖系统合成器的动态折射或屏幕效果。
+
+本机快速回归 17/17，仓库单测 7/7。严格编译无警告，otool、nm 和运行时映像审计通过。首次预跑 ISA 缓存磁盘读取 0.161487 ms 超过 0.1 ms 门槛，完整回归时为 0.037619 ms，门槛未改。回归前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，fallback 保持 907。粘滞位无法识别同位重复置位。仅运行快速 MPS 用例。

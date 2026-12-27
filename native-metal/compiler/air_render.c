@@ -212,7 +212,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if (arg->kind == NM_ARG_BUFFER && (standalone || !arg->writable) && t->kind == NM_TY_PTR &&
             (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 8u)) {
-            v[id] = nir_imm_int64(b, NM_BUFFER_VA(arg->buffer_index));
+            v[id] = nir_imm_int64(b, program->dual_texture ? NM_DUAL_BUFFER_VA(arg->buffer_index) : NM_BUFFER_VA(arg->buffer_index));
         } else if (!standalone && !program->vertex_fetch && vs && arg->kind == NM_ARG_ATTRIBUTE) {
             // Pull float attributes from two 16-byte slots per vertex in buffer 0.
             if (arg->buffer_index > 1 || t->kind != NM_TY_VECTOR ||
@@ -270,7 +270,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             in->data.interpolation = INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
             if (m->types[t->elem_type].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
-        } else if (!vs && (standalone || !arg->buffer_index) && t->kind == NM_TY_PTR && (!arg->writable || standalone)) {
+        } else if (!vs && (standalone || !arg->buffer_index || (program->dual_texture && arg->kind == NM_ARG_TEXTURE && arg->buffer_index == 1)) && t->kind == NM_TY_PTR && (!arg->writable || standalone)) {
             if (arg->kind == NM_ARG_TEXTURE && t->addr_space == 1 && (arg->buffer_index < 128 || (cs && arg->location_global && arg->buffer_index < 239))) {
                 textures[id] = 1 + arg->buffer_index;
                 v[id] = nir_imm_int64(b,textures[id]);
@@ -285,7 +285,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     }
     for (unsigned i = call && !external ? m->first_param_val_id : 0; i < m->value_count; i++) {
         const nm_bc_value_t *value = &m->values[i];
-        // Linked programs can bind one AIR global sampler at slot zero.
+        // Linked programs bind one global sampler, or two for dual-texture draws.
         // The sampler descriptor is external state, never baked into the ISA.
         if (value->cast_source) {
             unsigned global = value->cast_source - 1;
@@ -311,7 +311,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (!state->global_sampler[global] && state->next_sampler < 16)
                     state->global_sampler[global] = ++state->next_sampler;
                 samplers[i] = state->global_sampler[global];
-                if (!standalone && samplers[i] != 1) return NULL;
+                if (!standalone && (!samplers[i] || samplers[i] > (program->dual_texture ? 2u : 1u))) return NULL;
                 if (samplers[i]) v[i] = nir_imm_int64(b,samplers[i]-1);
             }
         }
@@ -1176,6 +1176,17 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 res = nir_channel(b,size,!strcmp(name,"air.get_height_texture_2d"));
                 break;
             }
+            if (op->count == 5 && binding && samplers[op->op1] == UINT32_MAX &&
+                !strcmp(name,"air.read_texture_2d_ms.v4f32")) {
+                const nm_bc_value_t *sample = &m->values[op->ids[3]], *flags = &m->values[op->ids[4]];
+                if (!z || z->num_components != 2 || z->bit_size != 32 ||
+                    !sample->is_const || (uint64_t)sample->const_i64 >= 4 ||
+                    !flags->is_const || flags->const_i64 != 1) return NULL;
+                program->sampled = true;
+                agg[op->dst_val].field[0] = nir_txf_ms(b,z,nir_imm_int(b,sample->const_i64),
+                    .texture_index=binding,.dim=GLSL_SAMPLER_DIM_MS,.dest_type=nir_type_float32);
+                continue;
+            }
             if (op->count == 6 && (binding || dynamic) && samplers[op->op1] == UINT32_MAX &&
                 (!strcmp(name,"air.read_texture_2d.i16.v4f32") || !strcmp(name,"air.read_texture_2d.i16.v4f16") ||
                  !strcmp(name,"air.read_texture_2d.i16.s.v4i32") || !strcmp(name,"air.read_texture_2d.i16.u.v4i32") || !strcmp(name,"air.read_texture_2d.i16.u.v4i16") ||
@@ -1218,7 +1229,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 const nm_bc_value_t *c = m->values + op->ids[j];
                 if (standalone && !one && k == 4 && v[op->ids[j]] && v[op->ids[j]]->num_components == (three ? 3 : 2)) continue;
                 if (!one && k == 5 && c->is_const && c->const_i64 == -1) continue;
-                if (!one && k == 6 && (m->values[op->ids[5+array2]].const_i64 == -1 || (standalone && !cs && !vs)) && v[op->ids[6+array2]]) continue;
+                if (!one && k == 6 && (m->values[op->ids[5+array2]].const_i64 == -1 || ((standalone || program->dual_texture) && !cs && !vs)) && v[op->ids[6+array2]]) continue;
                 if (!c->is_const || c->const_i64 != (k == 3 && !one ? -1 : 0) || c->lanes[0] || c->lanes[1])
                     return NULL;
             }
@@ -1417,7 +1428,7 @@ static const unsigned *compile_stage(const struct brw_compiler *compiler,
     brw_preprocess_nir(compiler, b.shader, &opts);
     nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
     struct brw_vs_prog_key vk = {.max_payload_percent = 90};
-    struct brw_fs_prog_key fk = {0};
+    struct brw_fs_prog_key fk = {.multisample_fbo = p->multisample ? INTEL_ALWAYS : INTEL_NEVER};
     for (unsigned i = 0; i < m->color_count; i++)
         if (fk.nr_color_regions <= m->color_slot[i]) fk.nr_color_regions = m->color_slot[i]+1;
     struct brw_compile_params params = {
@@ -1439,7 +1450,12 @@ static const unsigned *compile_stage(const struct brw_compiler *compiler,
 
 bool nm_compile_render_with_fetch(const nm_air_module_t *vs, const nm_air_module_t *fs,
                        bool vertex_fetch, nm_render_program *p) {
-    *p = (nm_render_program){0};
+    return nm_compile_render_options(vs,fs,vertex_fetch,false,false,p);
+}
+
+bool nm_compile_render_options(const nm_air_module_t *vs, const nm_air_module_t *fs,
+                       bool vertex_fetch, bool multisample, bool dual_texture, nm_render_program *p) {
+    *p = (nm_render_program){.multisample=multisample,.dual_texture=dual_texture};
     if (vs->stage != NM_AIR_STAGE_VERTEX || fs->stage != NM_AIR_STAGE_FRAGMENT) return false;
     if (!fs->color_count || fs->color_count > 2 || fs->color_slot[0] ||
         (fs->color_count == 2 && fs->color_slot[1] != 1)) return false;

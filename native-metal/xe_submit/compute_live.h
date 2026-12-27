@@ -28,7 +28,11 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
     bool stack = argc == 3 && !strcmp(argv[1],"--stack");
     bool offline = argc == 3 && !strcmp(argv[1],(reduce || histogram) ? "--offline" : "--check-dispatch");
     bool dispatch = (offline && !reduce && !histogram) || (argc == 3 && !strcmp(argv[1],"--dispatch"));
+#ifdef NM_SIMDGROUP
+    const char *entry = "simdgroup_ops";
+#else
     const char *entry = histogram ? "atomic_hist" : reduce ? "slm_reduce" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
+#endif
     const char *path = (argc > 1) ? argv[argc-1] : "/tmp/native-metal-proto/vec_add.metallib";
     enum { N = 4096 };
     const uint32_t LOCAL_X = 64;
@@ -107,12 +111,19 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
         return 1;
     }
 
+#ifdef NM_SIMDGROUP
+    const char *request = getenv("INTEL_SIMD_DEBUG");
+    printf("simdgroup_ops SIMD%u ISA=%uB\n",bin.simd_size,bin.binary_size);
+    if (request && strcmp(request,bin.simd_size == 16 ? "cs16" : "cs32")) return 1;
+    if ((bin.simd_size != 16 && bin.simd_size != 32) || bin.shared_bytes || bin.uses_barrier) return 1;
+#else
     if (reduce) {
         printf("SLM bytes=%u preferred=%u barrier=%u threads=%u SIMD%u\n",
                bin.shared_bytes,bin.preferred_slm,bin.uses_barrier,bin.threads_per_tg,bin.simd_size);
         if (bin.shared_bytes != 256 || !bin.uses_barrier || bin.threads_per_tg < 2 ||
             bin.preferred_slm < SLM_ENCODES_16K || bin.preferred_slm > SLM_ENCODES_128K) return 1;
     } else if (bin.shared_bytes || bin.uses_barrier) return 1;
+#endif
     if (offline) {
         if (reduce || histogram) {
             uint32_t batch[1024];
@@ -215,7 +226,12 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
         memset(p_c,0,18*sizeof(uint32_t));
         histogram(p_a,reference,GROUPS_X,LOCAL_X);
     }
+#ifdef NM_SIMDGROUP
+    for (unsigned i = 0; i < N; i++) p_b[i] = (i % bin.simd_size) / 32.f;
+    reduce(p_a,reference,N / bin.simd_size,bin.simd_size);
+#else
     if (reduce) reduce(p_a,reference,GROUPS_X,LOCAL_X);
+#endif
     const uint16_t length = N-17;
     if (mps) {
         memcpy(p_a,&length,sizeof(length));

@@ -1162,6 +1162,7 @@ arguments: ;
                         !strncmp(d->md_strbuf + d->md[name-1].str_offset,"array_ref<",10);
                     resource_type = (arg.kind == NM_ARG_TEXTURE &&
                                      (md_is_str(d, name, "texture2d<float, sample>") ||
+                                      md_is_str(d, name, "texture2d_ms<float, read>") ||
                                       md_is_str(d, name, "array_ref<texture2d_array<ushort, write>>") ||
                                       md_is_str(d, name, "array_ref<texture2d_array<ushort, sample>>") ||
                                       md_is_str(d, name, "texture2d_array<ushort, write>") ||

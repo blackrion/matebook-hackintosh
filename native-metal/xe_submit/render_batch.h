@@ -50,7 +50,27 @@ static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
     return true;
 }
 
-enum scene_kind { LOCAL, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, QC_FLOAT, QC_UINT };
+static bool multisample_surface(struct isl_device *dev, uint8_t *state, bool read, unsigned mocs) {
+    struct isl_surf surf;
+    struct isl_surf_init_info info = {.dim=ISL_SURF_DIM_2D, .format=ISL_FORMAT_B8G8R8A8_UNORM,
+        .width=SIDE,.height=SIDE,.depth=1,.levels=1,.array_len=1,.samples=4,
+        .usage=ISL_SURF_USAGE_TEXTURE_BIT | ISL_SURF_USAGE_RENDER_TARGET_BIT,
+        .tiling_flags=ISL_TILING_4_BIT};
+    // Gfx12.5 NumberofMultisamples > 1 requires Tile64 (isl_gfx12.c).
+    if (isl_surf_init_s(dev,&surf,&info)) return false;
+    info.tiling_flags = ISL_TILING_64_BIT;
+    if (!isl_surf_init_s(dev,&surf,&info) || surf.tiling != ISL_TILING_64 ||
+        surf.msaa_layout != ISL_MSAA_LAYOUT_ARRAY || surf.size_B != 4 * RT_BYTES ||
+        Z_OFFSET + surf.size_B > RT || (BASE + Z_OFFSET) % surf.alignment_B) return false;
+    struct isl_view view = {.usage=read ? ISL_SURF_USAGE_TEXTURE_BIT : ISL_SURF_USAGE_RENDER_TARGET_BIT,
+        .format=info.format,.levels=1,.array_len=1,.swizzle=ISL_SWIZZLE_IDENTITY};
+    isl_surf_fill_state(dev,state + (read ? SOURCE : SURFACE),.surf=&surf,.view=&view,
+                        .address=BASE+Z_OFFSET,.mocs=mocs);
+    printf("4x BGRA8 Tile64 ARRAY pitch=%u size=%llu\n",surf.row_pitch_B,(unsigned long long)surf.size_B);
+    return true;
+}
+
+enum scene_kind { LOCAL, EDGE, RESOLVE, GLASS, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, QC_FLOAT, QC_UINT };
 
 static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper, level_writer fill_level) {
     if ((kind == HDR_MIP) != (fill_level != NULL)) return 0;
@@ -58,14 +78,17 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     bool fetch = kind == VBUF || kind == QC_FX || (kind == QC_AXIAL || kind == QC_EDR);
     if (fetch != p->vertex_fetch) return 0;
     bool stencil = kind == STENCIL;
-    bool quad = kind >= QC_FX || blur || stencil, integer = kind == QC_UINT;
+    bool ms = kind == EDGE, resolve = kind == RESOLVE, glass = kind == GLASS;
+    bool quad = resolve || glass || kind >= QC_FX || blur || stencil, integer = kind == QC_UINT;
     uint32_t *dw = (uint32_t *)(mem + BATCH);
     uint8_t *state = mem + STATE;
     const unsigned mocs = 2; // MTL internal WB
     struct isl_device dev = {0};
     isl_device_init(&dev, p->dev);
     *(uint32_t *)(state + TABLE) = SURFACE;
-    if (!surface(&dev, state, SURFACE, RT_BPP == 8 ? ISL_FORMAT_R16G16B16A16_FLOAT : tiled ? ISL_FORMAT_R10G10B10A2_UNORM :
+    if (ms) {
+        if (!multisample_surface(&dev,state,false,mocs)) return 0;
+    } else if (!surface(&dev, state, SURFACE, RT_BPP == 8 ? ISL_FORMAT_R16G16B16A16_FLOAT : tiled ? ISL_FORMAT_R10G10B10A2_UNORM :
                  ISL_FORMAT_B8G8R8A8_UNORM, tiled, false, mocs, NULL)) return 0;
     if (mrt) {
         if (tiled || upper || p->sampled || RT < Z_OFFSET + RT_BYTES) return 0;
@@ -80,9 +103,11 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     }
     if (p->sampled) {
         *(uint32_t *)(state + TABLE + 4) = SOURCE;
-        if (!surface(&dev, state, SOURCE, kind == HDR_MIP ? ISL_FORMAT_R16G16B16A16_FLOAT : integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs, fill_level))
+        if (resolve) {
+            if (!multisample_surface(&dev,state,true,mocs)) return 0;
+        } else if (!surface(&dev, state, SOURCE, kind == HDR_MIP ? ISL_FORMAT_R16G16B16A16_FLOAT : integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs, fill_level))
             return 0;
-        bool linear = blur || kind == QC_FX || RT_BPP == 8;
+        bool linear = glass || blur || kind == QC_FX || RT_BPP == 8;
         GFX125_SAMPLER_STATE_pack(NULL, state + SAMPLER, &(struct GFX125_SAMPLER_STATE){
             .MinModeFilter = linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
             .MagModeFilter = linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
@@ -94,9 +119,17 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
             .TCXAddressControlMode = TCM_CLAMP, .TCYAddressControlMode = TCM_CLAMP,
             .TCZAddressControlMode = TCM_CLAMP,
         });
+        if (glass) {
+            if (RT < UPPER_TEX + TEX_SIDE*TEX_SIDE*8 ||
+                !surface(&dev,state,UPPER_SOURCE,ISL_FORMAT_R16G16B16A16_FLOAT,false,true,mocs,NULL)) return 0;
+            *(uint32_t *)(state+TABLE+8) = UPPER_SOURCE;
+            // Both constexpr samplers use a single mip level in this scene.
+            const unsigned stride = 4 * GFX125_SAMPLER_STATE_length;
+            memcpy(state+SAMPLER+stride,state+SAMPLER,stride);
+        }
         GFX125_BLEND_STATE_ENTRY_pack(NULL, state + BLEND + 4 * GFX125_BLEND_STATE_length,
             &(struct GFX125_BLEND_STATE_ENTRY){
-                .ColorBufferBlendEnable = !blur && RT_BPP == 4, .ColorClampRange = COLORCLAMP_RTFORMAT,
+                .ColorBufferBlendEnable = !blur && !resolve && !glass && RT_BPP == 4, .ColorClampRange = COLORCLAMP_RTFORMAT,
                 .PreBlendColorClampEnable = RT_BPP == 4, .PostBlendColorClampEnable = RT_BPP == 4,
                 .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
                 .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
@@ -170,9 +203,13 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     if (p->sampled) EMIT(3DSTATE_SAMPLER_STATE_POINTERS_PS, .PointertoPSSamplerState = SAMPLER);
     EMIT(3DSTATE_DRAWING_RECTANGLE, .ClippedDrawingRectangleXMax = SIDE - 1,
          .ClippedDrawingRectangleYMax = SIDE - 1);
-    EMIT(3DSTATE_SAMPLE_PATTERN, ._1xSample0XOffset = 0.5f, ._1xSample0YOffset = 0.5f);
-    EMIT(3DSTATE_MULTISAMPLE);
-    EMIT(3DSTATE_SAMPLE_MASK, .SampleMask = 1);
+    EMIT(3DSTATE_SAMPLE_PATTERN, ._1xSample0XOffset = 0.5f, ._1xSample0YOffset = 0.5f,
+         ._4xSample0XOffset=0.375f, ._4xSample0YOffset=0.125f,
+         ._4xSample1XOffset=0.875f, ._4xSample1YOffset=0.375f,
+         ._4xSample2XOffset=0.125f, ._4xSample2YOffset=0.625f,
+         ._4xSample3XOffset=0.625f, ._4xSample3YOffset=0.875f);
+    EMIT(3DSTATE_MULTISAMPLE, .NumberofMultisamples = ms ? 2 : 0);
+    EMIT(3DSTATE_SAMPLE_MASK, .SampleMask = ms ? 15 : 1);
     if (stencil) {
         struct isl_surf s;
         if (RT < Z_OFFSET + SIDE * SIDE ||
@@ -291,7 +328,9 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
              .APIMode = APIMODE_D3D, .MinimumPointWidth = 1, .MaximumPointWidth = 1);
         EMIT(3DSTATE_SF, .ViewportTransformEnable = true, .DerefBlockSize = p->urb.deref_block_size,
              .LineWidth = 1, .PointWidth = 1);
-        EMIT(3DSTATE_RASTER, .CullMode = CULLMODE_NONE, .APIMode = DX101, .ScissorRectangleEnable = kind == VBUF,
+        // Enabling ForceMultisampling here loses partial coverage on 7D55.
+        EMIT(3DSTATE_RASTER, .CullMode = CULLMODE_NONE, .APIMode = DX101, .DXMultisampleRasterizationEnable = ms,
+             .ForceMultisampling = false, .ScissorRectangleEnable = kind == VBUF,
              .ViewportZNearClipTestEnable = true, .ViewportZFarClipTestEnable = true);
         EMIT(3DSTATE_SBE, .NumberofSFOutputAttributes = p->fs.num_varying_inputs,
              .AttributeActiveComponentFormat = {ACTIVE_COMPONENT_XYZW, ACTIVE_COMPONENT_XYZW},
@@ -300,7 +339,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         EMIT(3DSTATE_WM, .BarycentricInterpolationMode = p->fs.barycentric_interp_modes,
              .ForceThreadDispatchEnable = ForceON);
         EMIT(3DSTATE_PS, .KernelStartPointer0 = (layer ? UPPER_FS : FS_OFFSET) - VS_OFFSET + p->fs.prog_offset_16,
-             ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled + mrt,
+             ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled + mrt + glass,
              .SamplerCount = p->sampled ? 1 : 0,
              .VectorMaskEnable = p->fs.uses_vmask, .MaximumNumberofThreadsPerPSD = p->ps_threads - 1,
              .DispatchGRFStartRegisterForConstantSetupData0 = p->fs.dispatch_grf_start_reg_16);
@@ -309,7 +348,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
              .PixelShaderUsesSourceW = p->fs.uses_src_w,
              .PixelShaderRequiresSourceDepthandorWPlaneCoefficients = p->fs.uses_depth_w_coefficients,
              .PixelShaderKillsPixel = p->fs.uses_kill);
-        EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled && !blur && RT_BPP == 4,
+        EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled && !blur && !resolve && !glass && RT_BPP == 4,
              .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
              .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
              .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,

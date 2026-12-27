@@ -11,7 +11,9 @@ typedef void (*level_writer)(uint8_t *base, unsigned pitch, unsigned side, unsig
 // One private PPGTT. Place the RT last, on a 1 MiB boundary for Tile4.
 enum {
     BASE = 0xfe0000, BATCH = 0, VS_OFFSET = 4096, FS_OFFSET = 8192,
-#ifdef NM_EDR_SCALE
+#ifdef NM_GLASS
+    STATE = 0x18000, SYNC = 0x19000, TEX = 0x22000,
+#elif defined(NM_EDR_SCALE)
     STATE = 16384, SYNC = 20480,
     TEX = 0x30000, // buffer 7 contains two 32768-entry half LUTs
 #else
@@ -19,7 +21,11 @@ enum {
     TEX = 65536,
 #endif
     TEX_SIDE = NM_TEXTURE_SIDE, UPPER_TEX = TEX + TEX_SIDE * TEX_SIDE * 4,
-#ifdef NM_HDR
+#if defined(NM_MSAA)
+    RT = 0x120000, // Tile64 MSS at BASE + 0x20000, four 256 KiB samples
+#elif defined(NM_GLASS)
+    RT = UPPER_TEX + TEX_SIDE * TEX_SIDE * 8,
+#elif defined(NM_HDR)
     RT = 0x60000, // room for both mip levels or the full-size axial texture
 #elif defined(NM_STENCIL)
     RT = 0x30000, // one 64 KiB S8 Tile4 plane at Z_OFFSET
