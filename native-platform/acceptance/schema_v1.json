@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "SPDX-License-Identifier: MIT",
+  "$defs": {
+    "text": {"type": ["string", "null"]},
+    "count": {"type": ["integer", "null"]},
+    "number": {"type": ["number", "null"]},
+    "snapshot": {
+      "type": "object",
+      "required": ["boot", "loadavg", "raw", "vbl_miss", "vbl_checked", "color_unhandled", "fallback_wakeups", "missed_irq", "bpc", "bpc10_active", "psr2_ready", "fbc", "pc2", "pc3", "pc6", "pc7", "pc8", "pc9", "pc10", "p_pkg_mw"],
+      "additionalProperties": false,
+      "properties": {
+        "boot": {"$ref": "#/$defs/text"},
+        "loadavg": {"$ref": "#/$defs/text"},
+        "raw": {"$ref": "#/$defs/text"},
+        "vbl_miss": {"$ref": "#/$defs/count"},
+        "vbl_checked": {"$ref": "#/$defs/count"},
+        "color_unhandled": {"$ref": "#/$defs/count"},
+        "fallback_wakeups": {"$ref": "#/$defs/count"},
+        "missed_irq": {"$ref": "#/$defs/count"},
+        "bpc": {"$ref": "#/$defs/count"},
+        "bpc10_active": {"$ref": "#/$defs/count"},
+        "psr2_ready": {"$ref": "#/$defs/count"},
+        "fbc": {"$ref": "#/$defs/count"},
+        "pc2": {"$ref": "#/$defs/count"},
+        "pc3": {"$ref": "#/$defs/count"},
+        "pc6": {"$ref": "#/$defs/count"},
+        "pc7": {"$ref": "#/$defs/count"},
+        "pc8": {"$ref": "#/$defs/count"},
+        "pc9": {"$ref": "#/$defs/count"},
+        "pc10": {"$ref": "#/$defs/count"},
+        "p_pkg_mw": {"$ref": "#/$defs/count"}
+      }
+    }
+  },
+  "type": "object",
+  "required": ["schema_version", "environment", "identity", "start", "end", "displays", "power", "audio", "default_hal", "network", "errors"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "environment": {
+      "type": "object",
+      "required": ["date", "model", "arch", "macos", "build", "power", "workload", "duration_s"],
+      "additionalProperties": false,
+      "properties": {
+        "date": {"$ref": "#/$defs/text"},
+        "model": {"$ref": "#/$defs/text"},
+        "arch": {"$ref": "#/$defs/text"},
+        "macos": {"$ref": "#/$defs/text"},
+        "build": {"$ref": "#/$defs/text"},
+        "power": {"$ref": "#/$defs/text"},
+        "workload": {"$ref": "#/$defs/text"},
+        "duration_s": {"$ref": "#/$defs/number"}
+      }
+    },
+    "identity": {
+      "type": "object",
+      "required": ["git_sha", "worktree_status", "kexts"],
+      "additionalProperties": false,
+      "properties": {
+        "git_sha": {"$ref": "#/$defs/text"},
+        "worktree_status": {"$ref": "#/$defs/text"},
+        "kexts": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "required": ["bundle", "uuid"],
+            "additionalProperties": false,
+            "properties": {"bundle": {"type": "string"}, "uuid": {"$ref": "#/$defs/text"}}
+          }
+        }
+      }
+    },
+    "start": {"$ref": "#/$defs/snapshot"},
+    "end": {"$ref": "#/$defs/snapshot"},
+    "displays": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["mode", "pixels", "refresh_hz", "depth"],
+        "additionalProperties": false,
+        "properties": {
+          "mode": {"$ref": "#/$defs/text"},
+          "pixels": {"$ref": "#/$defs/text"},
+          "refresh_hz": {"$ref": "#/$defs/number"},
+          "depth": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "power": {
+      "type": "object",
+      "required": ["policy", "assertions"],
+      "additionalProperties": false,
+      "properties": {
+        "policy": {"$ref": "#/$defs/text"},
+        "assertions": {"type": ["object", "null"], "additionalProperties": {"$ref": "#/$defs/count"}}
+      }
+    },
+    "audio": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["name", "sample_hz", "inputs", "outputs"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"$ref": "#/$defs/text"},
+          "sample_hz": {"$ref": "#/$defs/number"},
+          "inputs": {"$ref": "#/$defs/count"},
+          "outputs": {"$ref": "#/$defs/count"}
+        }
+      }
+    },
+    "default_hal": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["direction", "sample_hz", "buffer_frames", "running_any", "safety_frames", "latency_frames"],
+        "additionalProperties": false,
+        "properties": {
+          "direction": {"type": "string"},
+          "sample_hz": {"$ref": "#/$defs/number"},
+          "buffer_frames": {"$ref": "#/$defs/count"},
+          "running_any": {"$ref": "#/$defs/count"},
+          "safety_frames": {"$ref": "#/$defs/count"},
+          "latency_frames": {"$ref": "#/$defs/count"}
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "required": ["wifi_tx_mbps", "interfaces"],
+      "additionalProperties": false,
+      "properties": {
+        "wifi_tx_mbps": {"$ref": "#/$defs/number"},
+        "interfaces": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "required": ["name", "status", "media", "mbps"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {"$ref": "#/$defs/text"},
+              "status": {"$ref": "#/$defs/text"},
+              "media": {"$ref": "#/$defs/text"},
+              "mbps": {"$ref": "#/$defs/number"}
+            }
+          }
+        }
+      }
+    },
+    "errors": {"type": "array", "items": {"type": "string"}}
+  }
+}

@@ -12,10 +12,15 @@ if [[ ! -d "$base" ]]; then mkdir -m 700 "$base"; fi
 out=$(mktemp -d "$base/run.XXXXXXXX")
 echo "$out"
 export PYTHONDONTWRITEBYTECODE=1 TMPDIR="$out" CLANG_MODULE_CACHE_PATH="$out/modules"
-./hacktion counters | tee "$out/counters.txt"
-python3 -B -Werror -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
-python3 -B -Werror -m unittest discover -s native-platform -p 'test_*.py'
-python3 -B -Werror native-platform/power/power_audit.py > "$out/power.json"
-python3 -B -Werror native-platform/peripherals/hw_inventory.py > "$out/hardware.json"
-python3 -B -Werror native-platform/scripts/ledger.py > "$out/ledger.json"
+audit_python() { python3 -B -Werror "$@"; }
+audit_python native-platform/acceptance/collect_baseline.py --counters-only > "$out/counters.json"
+audit_python -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
+audit_python -m unittest discover -s native-platform -p 'test_*.py'
+audit_python native-platform/power/power_audit.py > "$out/power.json"
+audit_python native-platform/peripherals/hw_inventory.py > "$out/hardware.json"
+audit_python native-platform/scripts/ledger.py > "$out/ledger.json"
+audit_python native-platform/acpi/ssdt_audit.py > "$out/ssdt.json"
+audit_python native-platform/acceptance/collect_baseline.py > "$out/baseline.json"
+audit_python native-platform/acceptance/compare_baselines.py \
+    "$out/baseline.json" "$out/baseline.json" > "$out/self-diff.json"
 echo "PASS $out"

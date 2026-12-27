@@ -1,6 +1,30 @@
-# FLMH 整机只读审计 · Stage 3b / 4c / 5a
+# FLMH 整机只读审计 · Stage 3c / 4c / 5b / 6a
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
+
+## 可移植对照包
+
+仅复制整个 [acceptance](acceptance/) 目录即可在装有 Python 3.9+ 的 Intel 或 Apple Silicon Mac 运行。仅用标准库和系统自带框架、命令。完整仓库的统一入口另有上文所列依赖。下列示例在 acceptance 目录执行，先在各机分别采样，将文件汇总后再比较。第一份始终是参照。
+
+```sh
+umask 077
+python3 -B -Werror collect_baseline.py --workload inventory > candidate.json
+python3 -B -Werror compare_baselines.py candidate.json candidate.json
+python3 -B -Werror compare_baselines.py old.json candidate.json
+python3 -B -Werror compare_baselines.py --mode mac physical-mac.json candidate.json
+```
+
+- 写出前及读入时按 [schema_v1.json](acceptance/schema_v1.json) 校验版本、必填键、类型和未知字段。完整门禁在每次独立目录中生成 counters.json、ssdt.json、baseline.json、self-diff.json。收集两个同启动端点与原始 counters JSON。运行 hacktion 时 PATH 仅含 sysctl、pmset，禁用可选提权探针。独立包无仓库时 Git 和专用计数为 null，仍查启动会话、负载、系统显示报告、默认 HAL 属性、断言摘要和链路。无线报告可能耗时数十秒，命令超时或失败记入 errors。动态刷新率未公布时不猜测。HAL 只读默认端点，额外设备由系统报告列出。Wi-Fi 为当前发送链路速率，接口 media 为系统报告值，不代表吞吐。
+- 缺失端点、重启、累计值倒退不计算相应增量。缺项列为 MISSING_REFERENCE 或 MISSING_CANDIDATE，双缺也保留前者。A/B 以窗口内漏帧比例、其他事件增量增加或新增已知旧图形 kext 为回归信号，退出 1。须控制负载和窗口时长，采集本身也产生负载。mac 模式报告差异及新增/移除清单，不据机型字符串推断实体身份。退出 0 不表示完整或对等，先核对 errors、missing、same_build、启动、供电和模式。设备数组按报告顺序比较，热插拔后需核对顺序。
+- 记录含启动 UUID、kext UUID、工作树路径和设备名，分享前脱敏。git_sha 与 worktree_status 标识采集时源码，不能证明已加载二进制对应源码。正式实验另附产物哈希、进程映射、亮度、失败轮次与退出/回退记录。尚无实体 Mac 实测或录制负载验收。
+
+## SSDT 与调度
+
+[ssdt_audit.py](acpi/ssdt_audit.py) 从下方总账读取分级，按 ASL 命名空间展开 Scope、Device、Processor、Method、Name、OperationRegion 和 FieldUnit，匹配 External、Scope 及显式路径，保留 _OSI 调用位置。External 仅为声明。outside_set 包含固件、预定义作用域或重命名依赖。分析限本板源码子集，不能解析动态 AML、任意宏、隐式向上搜索或证明实际注入次序。
+
+12 份源表 B=4、C=8。唯一跨表关系为 C 类 BTMP 消费 B 类 BAT0 在 HWEC 下定义的 ECRB 区域与 EPW8 字段。保留 BTMP 时必须先满足 BAT0 依赖，未发现 B 反向依赖 C。LID-PRW0 提供 PRW0，LIDWAKE 提供 _PRW，同一盖设备的不同实验，不能按符号无冲突推定可混用。本机 iasl 在临时副本上逐份编译 12/12 成功，PLUG-ALT 有 16 条旧 Processor 语法警告 3168，BAT0、TPDX 分别有 2、3 条备注。原文随报告留存。未安装 iasl 时标 SKIPPED。
+
+[调度退场审计](sched/dualq_audit.md) 区分选核、XCPM 请求和板级功能。当前空闲表已全开，cst=1 不能证明发生写表。先隔离 EPP 再评估比例校正。
 
 ## 本机快照与判读（2026-12-27，Tahoe 26.7.3 / 25G342）
 
