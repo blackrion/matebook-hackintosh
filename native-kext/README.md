@@ -1,20 +1,20 @@
-# Stage 1.3f · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3g · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 838ba40）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 0101a86）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
 
-## 1.3f 联合验证
+## 1.3g 联合验证
 
 默认输出在 `build/`。六个类的 `start` 均由
 [编译期开关](abi/25G342/Gate.hpp) 保护，默认值为 0。验证器检查默认二进制
 在返回 false 前不调用函数。开关为 1 的独立编译结果仅写入 `build/isolated/`。
-每种模式都检查 1930 槽、类大小、纯虚引用和 KDK 导出。两个目录均禁止安装。
+每种模式都检查 2009 槽、类大小、纯虚引用和 KDK 导出。两个目录均禁止安装。
 
 - [XeGraphics](XeGraphics/XeGraphics.cpp) 限定 PCI 8086:7D55，持有 BAR0、
   Forcewake 和 GuC 启动状态。启动需要内核所有者先提供复位后的固定 GGTT、
@@ -34,18 +34,56 @@ NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱
   G2H 确认上下文使能，命令完成由独立 fence 驱动，不虚构 GuC 退休消息。
 - [分段编码](XeMTLDriver/Segment.h) 依据 Family2 0x33a68、0x33b44、0x33b68
   和 0x45b1a、0x45847。仅支持 24 字节头、单个 88 字节组、一个资源 ID 和
-  16 字节时间戳命令。资源列表与命令连续拼接、资源创建回包及其外层提交结构
-  只用于仿真。Shared 7 的 16 字节回包按 0x2cde2 和 0x2a23e 解码。
+  16 字节时间戳命令。连续拼接只作为内部快照，线上布局拆为两块共享内存。
+  资源创建回包仍为仿真输入。Shared 7 的 16 字节回包按 0x2cde2 和 0x2a23e 解码。
 - 真机模式额外启动独立 Producer 和 Consumer。每轮使用唯一 bootstrap 名称，
   Mach 消息仅携带 IOSurface 发送权和 ID。Producer 用 bundle 的 Metal 绘制，
   Consumer 不加载插件，核对 ID、格式、尺寸、行距后只读锁定，按线性或 Tile4
   地址逐像素校验。BGRA8 和 RGB10A2 Tile4 均实测 65536/65536，三角形内 4096。
   监测 stall、hang、missed_irq、dispatch_faults 的增量。桌面 vbl_miss 单独观察。
 
-**未签收的边界**。上述联合测试执行可移植核心与模拟 IOKit 调用。当前没有提供
-真实的启动资源所有者、CT 中断桥、Family2 资源到 PPGTT 的绑定和显示 IRQ 来源。
-内核对象、AGDC 私有属性、系统 DisplayPipe 事件和标准 Queue 的真实 GPU 提交
-仍未贯通。真机 Metal 继续使用已加载的 IntelXe 原型通道，不能据此判定新双 Kext 可部署。
+### 本机验收记录
+
+两种模式均通过 2009/2009 槽，含 XeAccelResource 的 79 槽。默认模式 XeGraphics
+和 XeFramebuffer 各解析 519、400 个导入，隔离模式各 528、402 个，纯虚引用均为零。
+ASan/UBSan 主机套件和仓库引用与资产检查 7/7 通过。现役服务 NVIDIAAccelerator
+打开 3 个连接，查询 2 次，返回 0。Compute 4096/4096，单进程与跨进程的 BGRA8、
+RGB10A2 Tile4 均为 65536/65536。两轮 stall、hang、missed_irq、dispatch_faults
+增量均为零，既有 hang=1、dispatch_faults=0x22。首轮桌面 vbl_miss 增加 1，
+最终轮 727789 → 727789。以上结果不覆盖新驱动上机。
+
+### 25G342 提交结构与中断证据
+
+- DSC 的 `IOAccelCommandQueueSubmitCommandBuffers` 从 +4 读取计数，
+  按 8 + 24 × count 计算长度并选择方法 1。Family2 0x44210、0x44292 校验长度与计数，
+  0x451a5–0x451bb 取两个 u32 和两个 u64。0x46fb1、0x46fc3 对两个 ID 分别调用
+  `lookupDeviceShmem`。仅实现单项，头部首字与末两个 u64 保持零，未假设其语义。
+- [编码器](XeMTLDriver/IOAccel.c) 把时间戳命令放在第一块，第二块的 16 字节头在
+  +8 写段数 1，+12 写 0（0x47165、0x472dd 单块路径）。0x45fe2、0x45ffd、
+  0x460c9–0x4610d 对应段头 +8/+12 的命令起止、+16/+20 的资源数与组数。
+  端口关闭顺序为队列、资源、两块共享内存逆序、Shared、Device。
+- [启动所有者](XeGraphics/hw/Owner.cpp) 按 BAR0、CSS 连续页、地址空间连续页、
+  GGTT 固定顺序获取，逆序释放。主机注入 10 种失败，含短物理段、未对齐地址、
+  空 CPU 映射与固定失败。平台仍须提供 GGTT 固定及解除、复位、ADS、WOPCM 和 LRC。
+- 资源基类 C2 0x2108f 给出 0x180 字节，`allocMemory`、`initialize`、`prepare`
+  继承槽为 0x120、0x140、0x170。7 个纯虚槽按 ICL `IGAccelResource` 参数编码核对，
+  暂无分页重建和 aperture 实现。6 个非导出继承方法经导出的父虚表尾调，核对每条
+  跳转与重定位。Family2 0x243cf 调用 IOSurface 0xa63c 的 `getMemoryDescriptor() const`。
+  [绑定](XeGraphics/core/Backing.hpp) 只接收已准备的连续物理段，解除映射后配对释放。
+- [中断](XeGraphics/hw/Interrupt.cpp) 对照 IntelXe.cpp 4514、4604–4663，
+  由单个 PCI 消息中断源分发。GT0 OTHER 实例 0 的位 15 消费 G2H MODE_DONE，
+  RCS0 用户中断读取独立 stamp，只有匹配在途 token 才唤醒。禁止用 MODE_DONE 代替退休。
+  [显示端](XeFramebuffer/hw/VBlank.cpp) 对照 IntelXeFB.cpp 135–140、5073–5124，
+  检查 GFX/Display 位 16、Pipe A IIR 位 0，读取 0x70040 并过滤重复帧。
+  Family2 0x4d67a 的基类实现直接返回。调用方必须提供持有到完成或取消的真实
+  DisplayPipe 和 IOAccelEvent，按虚槽 0x8e0 分发。
+
+**验收边界**。主机测试执行共享核心、模拟 IOConnect、合成 CTB、MMIO 和 backing。
+隔离内核的 `prepareBoot` 尚无平台调用方。Family2 资源创建到 `bindSurface`、
+共享内存解析到 `submitPages`、物理 CT 环和门铃、显示对象到 `submitFamily` 的运行时
+连接均未签收。共享客户端的独立页表尚未和设备地址空间统一。AGDC 私有属性、
+系统 DisplayPipe 生命周期及异常停机后的 DMA 静默也未验证。真机 Metal 使用现役
+IntelXe 原型通道。标准 5/6/8 仅做只读握手。禁止加载本阶段双 Kext。
 
 ## 1.3e 标准传输与硬件层
 
@@ -59,7 +97,7 @@ IOAccelerator 的 5、6、8，读 Device 0/1 各 64 字节，按 8、6、5 关�
 方法表只确定变长结构及标量数量。调用者提供资源请求、回包解析、命令结构和有界
 等待函数。可选 XeChannel 请求 Shared 7，注册 Queue 0 异步通知，关闭队列后
 以 Shared 8 销毁共享内存。等待超时后必须保留外部映射直至确认硬件停止。
-[Mock](tests/ioaccel.c) 覆盖 15 个错误注入点及畸形回包。
+[Mock](tests/ioaccel.c) 覆盖 26 个失败注入位置（含两种交易流程）及畸形回包。
 
 [硬件层](XeGraphics/hw/Hardware.cpp) 对 8086:7D55 映射非缓存 BAR0。
 Tahoe 将 IOPCIDevice 标为弃用，仅在内核适配函数签名局部处理该诊断。
@@ -86,7 +124,7 @@ CSS/WOPCM/DMA、翻页及异常恢复。未验证真实面板翻页、低功耗�
 ## 1.3d 真机门禁
 
 在仓库根目录先运行 `./hacktion counters`。确认本次开机已有的故障位后再显式开启真机模式。
-默认期望 dispatch_faults 为 0，1.3f 本机 25G342 的既有值为 0x22，复现命令如下。
+默认期望 dispatch_faults 为 0，1.3g 本机 25G342 的既有值为 0x22，复现命令如下。
 
 ```sh
 XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x22 native-kext/scripts/verify_abi_and_build.sh
@@ -242,7 +280,7 @@ Family2 的 newUserClient（0x3deae）在 0x3e154 取相对跳转表 0x3e6bc。
 | 0xa40 | 0x248ba | newVideoContext() | xor EAX，Family2 0x3ea4a 尾调 | 零 |
 | 0xa60 | 0x24912 | newSysMemory() | IGAccelSysMemory 元类 alloc | 空 |
 | 0xa68 | 0x24972 | newVidMemory() | xor EAX，Family2 0x3e8f9 testq RAX | 空 |
-| 0xa70 | 0x2492a | newResource() | IGAccelResource 元类 alloc | 空 |
+| 0xa70 | 0x2492a | newResource() | IGAccelResource 元类 alloc | 仅隔离模式分配 XeAccelResource |
 | 0xa88 | 0x2495a | newMemoryMap() | IGAccelMemoryMap 元类 alloc | 空 |
 | 0x850 | 0xa71f8 | vendor_doDeviceAttribute(unsigned int, unsigned long*, unsigned long, unsigned long*, unsigned long*, IOExternalMethodArguments*) | 0xa728d 调 doAttribute，0xa5cf8 等使用 32 位 IOKit 错误码 | kIOReturnUnsupported |
 
@@ -254,8 +292,8 @@ Family2 的 newUserClient（0x3deae）在 0x3e154 取相对跳转表 0x3e6bc。
 ## 产物门禁
 
 私有基类只提供不透明存储。脚本保留 SDK 覆盖项，将具名成员适配器放入上述指定槽，
-以 KDK 重定位补齐继承项。禁止直接链接 clang 中间结果。最终对六个类逐项检查
-元类 alloc 槽、分配字节数、父构造调用、实例表全部 1930 槽与尾零。两个
+以 KDK 重定位补齐继承项。禁止直接链接 clang 中间结果。最终对七个类逐项检查
+元类 alloc 槽、分配字节数、父构造调用、实例表全部 2009 槽与尾零。两个
 MH_KEXT_BUNDLE 都必须没有 pure virtual 引用。nm -ju 逐项对照 kernel、
 IOGraphicsFamily、IOAcceleratorFamily2、AppleGraphicsDeviceControl 的 nm -gjU。双 Kext 另校验 IOPCIFamily 2.9 导出。
 

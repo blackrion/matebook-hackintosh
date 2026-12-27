@@ -37,6 +37,7 @@ xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-re
 build/ioaccel-tests
 
 
+(cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
 source scripts/compiler.sh
 xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
     -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
@@ -66,7 +67,7 @@ while read -r path rest; do
 done < <(tail -n +2 <<< "$deps")
 nm "$bin" > build/bundle.symbols
 if grep -Ei ' (_+anv_|_+vk[A-Z]|_+spirv_|_+LLVM[A-Z]|_+nvmtl|_+nmx|_+nvrm)' build/bundle.symbols; then exit 1; fi
-for entry in xeEncodeSegment xeTransaction xeExchange xeHandshake nm_compile_air_to_intel_cs nm_compile_render brw_compile_cs brw_compile_vs brw_compile_fs; do
+for entry in xeEncodeSubmit xeEncodeSegment xeTransaction xeExchange xeHandshake nm_compile_air_to_intel_cs nm_compile_render brw_compile_cs brw_compile_vs brw_compile_fs; do
     grep -Eq " [tT] _${entry}$" build/bundle.symbols
 done
 symbols=$(nm -g "$bin")

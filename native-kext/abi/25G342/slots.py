@@ -37,3 +37,13 @@ QUEUE = {
     0xa78: (0x47890, "22canSubmitCommandBufferEv"),
     0xa80: (0x47898, "24pauseSubmitCommandBufferEv"),
 }
+
+RESOURCE = {
+    0x1d0: (0x66d4c, "19rebuildPagingBufferEv"),
+    0x1e0: (0x6b620, "14getLevelOffsetEhhPi"),
+    0x1e8: (0x6b6c6, "21getBackingLevelOffsetEhhPi"),
+    0x1f0: (0x6a8d6, "38calculateIOSurfaceDeviceCacheVRAMBytesEPyS0_"),
+    0x1f8: (0x6bf6c, "13addToApertureEv"),
+    0x200: (0x6c0f6, "18removeFromApertureEv"),
+    0x208: (0x6c150, "27getApertureMemoryDescriptorEPy"),
+}

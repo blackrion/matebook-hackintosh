@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include "Sim.hpp"
+#include "Memory.hpp"
+#include "../XeGraphics/core/Backing.hpp"
+#include "../XeGraphics/hw/Interrupt.hpp"
+#include "../XeFramebuffer/hw/VBlank.hpp"
 #include "../XeGraphics/core/Lifecycle.hpp"
 #include "../XeFramebuffer/core/Transaction.hpp"
 extern "C" {
@@ -10,11 +13,14 @@ extern "C" {
 #include <cstring>
 
 using namespace xe;
-alignas(4096) static uint8_t page[4096];
-static XeChannel channel{17, 42, {}};
+alignas(4096) static uint8_t page[2][4096];
+static unsigned pages, refs;
+static Backing resource;
+static XeChannel channel{17, 42, {}, {}};
 static Sim sim;
 static Graphics gpu(sim.io());
-static AddressSpace owner(0x100000);
+static XeHardwareOwner hardware;
+static AddressSpace &space() { return *hardware.space; }
 static uint64_t latched;
 static Transaction display(sim.io(), &latched, [](void *p, uint64_t id) {
     *static_cast<uint64_t *>(p) = id;
@@ -32,7 +38,7 @@ static void consumeH2G(uint32_t action, unsigned length) {
 }
 
 static kern_return_t openPort(io_service_t, task_port_t, uint32_t type, io_connect_t *out) {
-    assert(gpu.ready() && owner.open(type));
+    assert(gpu.ready() && space().open(type));
     *out = type;
     return 0;
 }
@@ -52,23 +58,42 @@ static kern_return_t call(mach_port_t port, uint32_t sel, const uint64_t *in, ui
         break;
     case Method::NewResource:
         assert(length == 4 && *static_cast<const uint32_t *>(data) == bytes && *capacity == 4);
-        assert(owner.bind(surface, backing, bytes, *static_cast<uint32_t *>(reply)));
+        assert(resource.bind(space(), surface, bytes, &refs, [](void *d, unsigned n) -> uint64_t {
+            assert(n == bytes);
+            ++*static_cast<unsigned *>(d);
+            return backing;
+        }, [](void *d) { --*static_cast<unsigned *>(d); }, *static_cast<uint32_t *>(reply)));
         for (unsigned i = 0; i < bytes; i += 4096)
-            assert(owner.entry(surface+i) == ((backing+i) | (i < bytes / 65536 * 65536 ? 0x11b : 0x1b)));
+            assert(space().entry(surface+i) == ((backing+i) | (i < bytes / 65536 * 65536 ? 0x11b : 0x1b)));
         break;
     case Method::CreateShmem:
-        assert(count == 1 && *capacity == 16 && owner.createShmem(*in));
-        *static_cast<XeShmem *>(reply) = {uintptr_t(page), sizeof(page), 77};
+        assert(count == 1 && *capacity == 16 && space().createShmem(*in));
+        *static_cast<XeShmem *>(reply) = {uintptr_t(page[pages]), sizeof(page[0]), 77+pages};
+        ++pages;
         break;
     case Method::DestroyShmem:
-        assert(count == 1 && *in == 77 && owner.destroyShmem());
+        assert(count == 1 && *in == 76+pages && space().destroyShmem());
+        --pages;
         break;
-    case Method::Submit:
-        assert(owner.submit(gpu, data, length, 2000000));
-        assert(!owner.remove(1) && !owner.submit(gpu, data, length, 2000000));
+    case Method::Submit: {
+        assert(xeValidSubmit(data, length, 77, 78));
+        for (size_t n = 0; n < length; ++n) assert(!xeValidSubmit(data, n, 77, 78));
+        assert(!xeValidSubmit(data, length, 78, 77));
+        auto decodePages = [&] {
+            return space().submitPages(gpu, data, length, {77, page[0], 4096}, {78, page[1], 4096}, 2000000);
+        };
+        for (unsigned offset : {8u, 12u, 24u, 28u, 32u, 36u}) {
+            page[1][offset] ^= 1;
+            assert(!decodePages());
+            page[1][offset] ^= 1;
+        }
+        assert(decodePages());
+        assert(!resource.remove(space(), 1) && refs == 1);
+        assert(!decodePages());
         break;
+    }
     case Method::DeleteResource:
-        assert(count == 1 && owner.remove(*in));
+        assert(count == 1 && resource.remove(space(), *in));
         break;
     default: return kIOReturnUnsupported;
     }
@@ -79,7 +104,7 @@ static kern_return_t notify(mach_port_t port, uint32_t sel, mach_port_t wake, ui
                             uint32_t n, const uint64_t *, uint32_t count, uint64_t *, uint32_t *) {
     assert(accepts(route(port, sel), count, 0, 0, true));
     assert(route(port, sel) == Method::Notify && wake == 17 && n == 1 && *reference == 42 && !count);
-    return owner.notify() ? 0 : kIOReturnBadArgument;
+    return space().notify() ? 0 : kIOReturnBadArgument;
 }
 
 static kern_return_t decode(void *ctx, const void *reply, size_t len, uint32_t *id,
@@ -95,41 +120,73 @@ static kern_return_t decode(void *ctx, const void *reply, size_t len, uint32_t *
     bad = *s;
     bad.command.bytes = 12;
     assert(!xeParseSegment(&bad, sizeof(bad)));
-    assert(channel.memory.address == uintptr_t(page) && channel.memory.bytes == sizeof(page));
-    memcpy(page, s, sizeof(*s));
-    *commands = page;
-    *length = sizeof(*s);
+    assert(channel.memory.address == uintptr_t(page[0]) && channel.second.address == uintptr_t(page[1]));
+    static XeSubmitArgs args;
+    assert(!xeEncodeSubmit(&channel, s, &args));
+    *commands = &args;
+    *length = sizeof(args);
     return 0;
+}
+
+static VBlank source;
+static uint64_t stamp, woken, now;
+static bool expire;
+static Panel::Result result;
+static Events events{nullptr, [](void *) { return stamp; },
+    [](void *, uint64_t token) { assert(!woken); woken = token; },
+    [](void *, uint32_t m) { result = source.handle(sim.io(), display, m, now, expire); }};
+static bool gt(uint32_t identity) {
+    auto &r = sim.regs;
+    r[0x190008] = r[0x190010] = r[0x190018] = 1;
+    r[0x190060] = identity;
+    return interrupt(sim.io(), gpu, space(), events);
+}
+static Panel::Result blank(uint32_t seq, uint64_t ns, bool expired = false) {
+    auto &r = sim.regs;
+    r[0x190008] = 1;
+    r[0x190010] = 0x10000;
+    r[0x44200] = 0x80010000;
+    r[0x44408] = 1;
+    r[0x70040] = seq;
+    now = ns;
+    expire = expired;
+    result = Panel::Result::Fault;
+    assert(interrupt(sim.io(), gpu, space(), events));
+    assert(!r[0x44408] && !r[0x190010] && r[0x190008] == 0x80000000);
+    return result;
 }
 
 static kern_return_t waitFence(void *, io_connect_t port, uint32_t timeout) {
     assert(port == 8 && timeout && gpu.guc.doorbells() == 3);
     consumeH2G(0x20001000, 2);
     using R = Panel::Result;
-    assert(display.vblank(1, frame) == R::Idle);
+    assert(blank(1, frame) == R::Idle);
+    assert(blank(1, frame+1) == R::Idle && !latched);
     assert(display.submitTransaction(1, surface, 500));
     assert(!display.submitTransaction(2, surface, 500));
-    assert(display.vblank(2, 2*frame) == R::Pending && !latched);
-    assert(!owner.complete(gpu, 2) && owner.complete(gpu, 1));
-    assert(display.produced(1, 2*frame+10));
+    assert(blank(2, 2*frame) == R::Pending && !latched);
+    stamp = 2;
+    assert(gt(0x80000001) && !woken);
+    stamp = 1;
+    assert(gt(0x80000001) && woken == 1);
+    assert(gt(0x80000001));
+    assert(display.produced(woken, 2*frame+10));
     auto &r = sim.regs;
     assert(r[0x7019c] == surface && r[0x70180] == 0x82101408 && r[0x70188] == 90);
-    assert(display.vblank(3, 3*frame) == R::Pending && !latched);
-    ++r[0x70040];
+    assert(blank(3, 3*frame) == R::Pending && !latched);
     r[0x701ac] = surface;
-    assert(display.vblank(4, 4*frame) == R::Latched && latched == 1 && display.idle());
+    assert(blank(4, 4*frame) == R::Latched && latched == 1 && display.idle());
     assert(display.stats().latched == 1 && display.stats().missed == 1 && display.stats().lateFence == 1);
     assert(display.submitTransaction(2, surface+bytes, 500));
     assert(display.produced(2, 4*frame+10));
-    assert(display.vblank(5, 5*frame, true) == R::Restoring);
-    ++r[0x70040];
-    assert(display.vblank(6, 6*frame) == R::Restored && display.idle());
+    assert(blank(5, 5*frame, true) == R::Restoring);
+    assert(blank(6, 6*frame) == R::Restored && display.idle());
     assert(latched == 1 && display.stats().latched == 1 && display.stats().lateFence == 1);
     return 0;
 }
 
 static kern_return_t closePort(io_connect_t port) {
-    if (port == 6) assert(owner.close(gpu));
+    if (port == 6) assert(resource.close(space(), gpu));
     return 0;
 }
 
@@ -148,6 +205,16 @@ int main() {
     css[16] = 0x463400;
     assert(!gpu.start(b) && sim.writes.empty());
     css[16] = 0x463500;
+    Memory memory{sim};
+    for (memory.fail = 1; memory.fail <= 10; ++memory.fail) {
+        assert(!hardware.acquire(memory.allocator(), b));
+        hardware.release();
+        memory.clean();
+    }
+    memory.fail = 0;
+    assert(hardware.acquire(memory.allocator(), b) && !hardware.acquire(memory.allocator(), b));
+    assert(hardware.boot.css != b.css && !memcmp(hardware.boot.css, b.css, b.bytes));
+    b = hardware.boot;
     sim.stuck = 0xc314;
     assert(!gpu.start(b) && !sim.regs[0xdfc]);
     sim.stuck = 0;
@@ -155,7 +222,9 @@ int main() {
     consumeH2G(0x20004502, 12);
     consumeH2G(0x20001001, 3);
     uint32_t ack[] = {0x90001002,1,1};
-    assert(gpu.guc.g2h.put(ack, 3, 2, false) == CTB::ok && gpu.guc.receive() && gpu.ready());
+    assert(gpu.guc.g2h.put(ack, 3, 2, false) == CTB::ok);
+    assert(!gt(0) && !gt(0x81048000) && !gpu.ready());
+    assert(gt(0x80048000) && gpu.ready() && !woken);
     XeSegment segment{};
     uint32_t reply;
     XeIdentity identity{};
@@ -163,14 +232,26 @@ int main() {
     XePacket packet{&bytes, 4, &reply, 4, &segment, decode, waitFence, 1000, &channel};
     assert(!xeTransaction(&io, 1, &identity, &packet));
     assert(identity.queried == 2 && !strcmp((char *)identity.name,"XeGraphics"));
-    assert(!channel.memory.address && owner.tables() == 1 && !owner.entry(surface));
+    assert(!refs && !pages && !channel.second.address && !channel.memory.address && space().tables() == 1 && !space().entry(surface));
     AddressSpace aborted(0x180000);
     assert(aborted.open(5) && aborted.open(6) && aborted.open(8));
-    assert(aborted.bind(surface, backing, bytes, reply) && aborted.createShmem(4096) && aborted.notify());
+    auto prepare = [](void *d, unsigned) -> uint64_t {
+        ++*static_cast<unsigned *>(d);
+        return backing;
+    };
+    auto release = [](void *d) { --*static_cast<unsigned *>(d); };
+    assert(!resource.bind(aborted, surface+1, bytes, &refs, prepare, release, reply) && !refs);
+    assert(resource.bind(aborted, surface, bytes, &refs, prepare, release, reply) && refs == 1);
+    assert(!resource.close(space(), gpu) && refs == 1);
+    assert(aborted.createShmem(4096) && aborted.createShmem(4096) && aborted.notify());
     assert(aborted.submit(gpu, &segment, sizeof(segment), 3000000));
     assert(!aborted.complete(gpu, 1) && !aborted.destroyShmem());
-    assert(aborted.close(gpu) && aborted.tables() == 1 && !aborted.entry(surface));
+    assert(resource.close(aborted, gpu) && !refs && aborted.tables() == 1 && !aborted.entry(surface));
     assert(gpu.guc.state() == GuCTransport::idle && !aborted.complete(gpu, 2));
     assert(gpu.stop() && gpu.stop() && !sim.regs[0xdfc] && !sim.regs[0xd84]);
+    hardware.release();
+    hardware.release();
+    memory.clean();
+    puts("owner: 10 faults clean, SubmitArgs 8+24, GT0 CT + RCS fence, Pipe A IRQ");
     puts("7D55 simulation: GuC 70.53.0, 5/6/8, 5400 PAT3 pages, 3 doorbells + 1 aborted, Tile4 82101408, latch=1 late=1, close/stop clean");
 }

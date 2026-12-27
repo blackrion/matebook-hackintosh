@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Private.hpp"
 #include "Gate.hpp"
-#include "core/Transaction.hpp"
+#include "hw/VBlank.hpp"
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <mach/kmod.h>
 
@@ -20,9 +20,29 @@ IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int, unsigned long
 static_assert(sizeof(XeFBClientControl) == sizeof(AppleGraphicsDeviceControl));
 OSDefineMetaClassAndStructors(XeFBClientControl, AppleGraphicsDeviceControl)
 
+class IOAccelDisplayPipe;
+class IOAccelEvent;
+// Caller owns both objects until latch or cancellation. The exported
+// base method is empty, so dispatch the verified *virtual* slot.
+struct FamilyCompletion {
+    IOAccelDisplayPipe *pipe;
+    IOAccelEvent *event;
+    static void signal(void *ctx, uint64_t) {
+        auto &pair = *static_cast<FamilyCompletion *>(ctx);
+        using Action = void (*)(IOAccelDisplayPipe *, IOAccelEvent *);
+        const uint8_t *vtable;
+        Action callback;
+        __builtin_memcpy(&vtable, pair.pipe, sizeof(vtable));
+        __builtin_memcpy(&callback, vtable + 0x8e0, sizeof(callback));
+        callback(pair.pipe, pair.event);
+    }
+};
+
 class XeFramebuffer final : public IOFramebuffer {
     OSDeclareDefaultStructors(XeFramebuffer)
     xe::Bar0 bar;
+    xe::VBlank source;
+    xe::XeMMIO registers{};
     xe::Transaction *pipe = nullptr;
     XeFBClientControl *control = nullptr;
     using Completion = void (*)(void *, uint64_t);
@@ -30,6 +50,8 @@ class XeFramebuffer final : public IOFramebuffer {
     void *completionContext = nullptr;
     using Mode = xe::PanelMode;
     void unwind() {
+        source = {};
+        registers = {};
         complete = nullptr;
         completionContext = nullptr;
         if (control) control->release();
@@ -43,6 +65,7 @@ public:
         if (!XE_ALLOW_LIVE_HW_START || pipe) return false;
         xe::XeMMIO io{};
         if (!bar.attach(p, io)) return false;
+        registers = io;
         pipe = new xe::Transaction(io, this, [](void *ctx, uint64_t fence) {
             static_cast<XeFramebuffer *>(ctx)->signalTransactionComplete(fence);
         });
@@ -67,8 +90,9 @@ public:
     xe::Transaction *transactions() const { return pipe; }
     // Serialized by the display owner with producer and IRQ callbacks.
     bool submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard, Completion, void *);
+    bool submitFamily(uint64_t, uint32_t, uint64_t, FamilyCompletion &);
     bool produced(uint64_t fence, uint64_t ns);
-    xe::Panel::Result vblank(uint64_t seq, uint64_t ns, bool expired);
+    xe::Panel::Result displayIRQ(uint32_t master, uint64_t ns, bool expired);
     void signalTransactionComplete(uint64_t fence) {
         auto callback = complete;
         auto ctx = completionContext;
@@ -119,7 +143,7 @@ public:
     }
 };
 static_assert(sizeof(IOFramebuffer) == 0x1d0);
-static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 40);
+static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 88);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,
@@ -129,12 +153,16 @@ bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t gu
     completionContext = ctx;
     return true;
 }
+bool XeFramebuffer::submitFamily(uint64_t fence, uint32_t ggtt, uint64_t guard, FamilyCompletion &pair) {
+    return XE_ALLOW_LIVE_HW_START && pair.pipe && pair.event &&
+        submitTransaction(fence, ggtt, guard, FamilyCompletion::signal, &pair);
+}
 bool XeFramebuffer::produced(uint64_t fence, uint64_t ns) {
     return pipe && pipe->produced(fence, ns);
 }
-xe::Panel::Result XeFramebuffer::vblank(uint64_t seq, uint64_t ns, bool expired) {
+xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool expired) {
     if (!pipe) return xe::Panel::Result::Fault;
-    auto result = pipe->vblank(seq, ns, expired);
+    auto result = source.handle(registers, *pipe, master, ns, expired);
     if (result == xe::Panel::Result::Restored) {
         complete = nullptr;
         completionContext = nullptr;

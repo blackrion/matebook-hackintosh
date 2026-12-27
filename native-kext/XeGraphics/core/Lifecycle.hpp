@@ -28,12 +28,18 @@ public:
 
 // One shared owner, one registered context, one pending buffer.
 // Physical backing and completion events belong to the device adapter.
+struct SubmissionPage {
+    uint32_t id;
+    const void *data;
+    unsigned bytes;
+};
 class AddressSpace {
     PPGTT pt;
     Session session;
     uint64_t va = 0, handle = 0, pending = 0, token = 0;
     uint32_t size = 0;
-    bool notification = false, shmem = false;
+    bool notification = false;
+    unsigned shmem = 0;
     bool unbind();
 public:
     explicit AddressSpace(uint64_t root) : pt(root) {}
@@ -43,6 +49,8 @@ public:
     bool createShmem(uint32_t bytes);
     bool notify();
     bool destroyShmem();
+    bool submitPages(Graphics &, const void *, unsigned, SubmissionPage commands,
+                     SubmissionPage segments, uint64_t deadline);
     bool submit(Graphics &, const void *, unsigned, uint64_t deadline);
     bool complete(Graphics &, uint64_t fence);
     bool close(Graphics &);

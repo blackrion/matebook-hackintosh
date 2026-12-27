@@ -11,6 +11,16 @@ struct Sim {
     static void write(void *ctx, uint32_t r, uint32_t v) {
         auto &s = *static_cast<Sim *>(ctx);
         s.writes.push_back(r);
+        // Tile enable is R/W, pending tile and leaf identities are W1C.
+        if (r == 0x190008) {
+            s.regs[r] = (s.regs[r] & ~v & 0x7fffffff) | (v & 0x80000000);
+            return;
+        }
+        if (r == 0x190010 || r == 0x190018 || r == 0x19001c ||
+            r == 0x190060 || r == 0x190064 || r == 0x44408) {
+            s.regs[r] &= ~v;
+            return;
+        }
         s.regs[r] = v;
         if (r == s.stuck) return;
         if (r == 0xa188) s.regs[0xdfc] = v&1;

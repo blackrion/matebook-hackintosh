@@ -44,3 +44,9 @@ XE_OPAQUE(IOAccelSharedUserClient2, IOUserClient, 0x168);
 XE_OPAQUE(IOAccelSubmitter2, IOUserClient, 0x568);
 XE_OPAQUE(IOAccelCommandQueue, IOAccelSubmitter2, 0x6a8);
 #undef XE_OPAQUE
+
+class IOAccelResource2 : public OSObject {
+    OSDeclareAbstractStructors(IOAccelResource2)
+    unsigned char opaque[0x180 - sizeof(OSObject)];
+};
+static_assert(sizeof(IOAccelResource2) == 0x180);

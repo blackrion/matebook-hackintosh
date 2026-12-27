@@ -61,14 +61,14 @@ bool AddressSpace::remove(uint32_t id) {
 }
 
 bool AddressSpace::createShmem(uint32_t bytes) {
-    if (shmem || !session.isOpen(6) || bytes != PPGTT::page) return false;
-    shmem = true;
+    if (shmem >= 2 || !session.isOpen(6) || bytes != PPGTT::page) return false;
+    ++shmem;
     return true;
 }
 
 bool AddressSpace::destroyShmem() {
     if (!shmem || pending) return false;
-    shmem = false;
+    --shmem;
     return true;
 }
 
@@ -78,8 +78,17 @@ bool AddressSpace::notify() {
     return true;
 }
 
+// The caller resolves both IDs in the submitting task, never in another
+// client's namespace. Snapshot once before consulting any resource handle.
+bool AddressSpace::submitPages(Graphics &device, const void *args, unsigned bytes, SubmissionPage a,
+                               SubmissionPage b, uint64_t deadline) {
+    XeSegment segment;
+    return xeSnapshotSubmit(args, bytes, a.id, b.id, a.data, a.bytes, b.data, b.bytes, &segment) &&
+           submit(device, &segment, sizeof(segment), deadline);
+}
+
 bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, uint64_t deadline) {
-    if (!device.ready() || !device.nextToken || !notification || !shmem || !handle || pending || !deadline ||
+    if (!device.ready() || !device.nextToken || !notification || shmem != 2 || !handle || pending || !deadline ||
         xeParseSegment(data, bytes) != handle ||
         !session.externalMethod(8, 1, handle, pending)) return false;
     token = device.nextToken++;
@@ -100,7 +109,8 @@ bool AddressSpace::close(Graphics &device) {
     if (pending) device.guc.reset();
     session.close();
     pending = 0;
-    shmem = notification = false;
+    shmem = 0;
+    notification = false;
     return unbind();
 }
 }

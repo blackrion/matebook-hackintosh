@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "Private.hpp"
 #include "Gate.hpp"
-#include "core/Lifecycle.hpp"
+#include "../XeMTLDriver/Segment.h"
+#include "hw/Device.hpp"
+#include "core/Backing.hpp"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <mach/kmod.h>
 #include <IOKit/IOLib.h>
@@ -19,6 +21,8 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
             args->scalarInputCount, args->structureInputDescriptor ? 1 : args->structureInputSize, \
             args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize, \
             args->asyncWakePort != nullptr)) return kIOReturnBadArgument; \
+        if (type == 8 && selector == 1 && (args->structureInputDescriptor || \
+            !xeValidSubmit(args->structureInput, args->structureInputSize, 0, 0))) return kIOReturnBadArgument; \
         return parent::externalMethod(selector, args, dispatch, target, ref); \
     }
 
@@ -105,25 +109,34 @@ void XeAccelCommandQueue::pauseSubmitCommandBuffer() { if (XE_ALLOW_LIVE_HW_STAR
 // are never dereferenced. Only the three offline client factories allocate.
 class XeGraphics final : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(XeGraphics)
-    xe::Bar0 bar;
+    xe::Device device;
     xe::Graphics *engine = nullptr;
     xe::Boot boot{};
     using Exchange = bool (*)(xe::GuCTransport &);
     Exchange exchange = nullptr;
 public:
     // Called only by the kernel GGTT owner after reset and WOPCM setup.
-    bool prepareBoot(const xe::Boot &, Exchange);
+    bool prepareBoot(const xe::Boot &, Exchange, xe::Events,
+                     decltype(xe::KernelMemory::pin), decltype(xe::KernelMemory::unpin));
     IOWorkLoop *getWorkLoop() const override { return IOService::getWorkLoop(); }
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || engine || !exchange || !boot.css) return false;
-        xe::XeMMIO io{};
-        if (!bar.attach(p, io)) return false;
-        engine = new xe::Graphics(io);
-        if (engine && engine->start(boot) && IOGraphicsAccelerator2::start(p)) return true;
+        device.memory.provider = p;
+        auto &owner = device.owner;
+        if (owner.acquire(device.memory.allocator(), boot)) {
+            engine = new xe::Graphics(owner.io);
+            if (engine && engine->start(owner.boot) &&
+                device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
+                    auto g = static_cast<XeGraphics *>(obj);
+                    auto &d = g->device;
+                    xe::interrupt(d.owner.io, *g->engine, *d.owner.space, d.events);
+                }) && IOGraphicsAccelerator2::start(p)) return true;
+        }
         teardownDevice(nullptr);
         return false;
     }
     void stop(IOService *p) override {
+        device.disconnect();
         if (engine) IOGraphicsAccelerator2::stop(p);
         teardownDevice(nullptr);
     }
@@ -165,22 +178,31 @@ void *XeGraphics::getStampMemory(unsigned int *offset) {
     return nullptr;
 }
 void XeGraphics::populateAccelConfig(IOAccelConfig *) {}
-bool XeGraphics::prepareBoot(const xe::Boot &image, Exchange transport) {
+bool XeGraphics::prepareBoot(const xe::Boot &image, Exchange transport, xe::Events events,
+                             decltype(xe::KernelMemory::pin) pin, decltype(xe::KernelMemory::unpin) unpin) {
     if (!XE_ALLOW_LIVE_HW_START || engine || boot.css || !image.css || !transport) return false;
+    if (!pin || !unpin || !events.stamp || !events.wake || !events.display) return false;
+    device.events = events;
+    device.memory.context = events.ctx;
+    device.memory.pin = pin;
+    device.memory.unpin = unpin;
     boot = image;
     exchange = transport;
     return true;
 }
 bool XeGraphics::configureDevice(IOPCIDevice *) {
-    return engine && exchange && exchange(engine->guc) && engine->guc.receive() && engine->ready();
+    return engine && exchange && exchange(engine->guc) && engine->ready();
 }
 void XeGraphics::teardownDevice(IOPCIDevice *) {
+    device.disconnect();
     if (engine) engine->stop();
     delete engine;
     engine = nullptr;
     boot = {};
     exchange = nullptr;
-    bar.detach();
+    device.owner.release();
+    device.events = {};
+    device.memory.provider = nullptr;
 }
 XeAccelDevice *XeGraphics::newDevice() { return new XeAccelDevice; }
 XeAccelSharedUserClient *XeGraphics::newSharedUserClient() { return new XeAccelSharedUserClient; }
@@ -196,9 +218,66 @@ void *XeGraphics::new2DContext() { return nullptr; }
 void *XeGraphics::newVideoContext() { return nullptr; }
 void *XeGraphics::newSysMemory() { return nullptr; }
 void *XeGraphics::newVidMemory() { return nullptr; }
-void *XeGraphics::newResource() { return nullptr; }
+// ICL 25G342 slot adapters only. Unsupported paging/aperture operations
+// must never publish a mapping. Family2 owns initialize/prepare/complete.
+class IOSurface {
+public:
+    IOMemoryDescriptor *getMemoryDescriptor() const;
+};
+class XeAccelResource final : public IOAccelResource2 {
+    OSDeclareDefaultStructors(XeAccelResource)
+public:
+    bool bindSurface(const IOSurface *, xe::Backing &, xe::AddressSpace &, uint64_t, unsigned, uint32_t &);
+    unsigned rebuildPagingBuffer();
+    unsigned getLevelOffset(unsigned char, unsigned char, int *);
+    unsigned getBackingLevelOffset(unsigned char, unsigned char, int *);
+    void calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *, unsigned long long *);
+    unsigned addToAperture();
+    void removeFromAperture();
+    IOMemoryDescriptor *getApertureMemoryDescriptor(unsigned long long *);
+};
+OSDefineMetaClassAndStructors(XeAccelResource, IOAccelResource2)
+// Family2 0x243cf / IOSurface 0xa63c. Caller holds a validated surface
+// reference. Retain its borrowed descriptor across GPU access.
+bool XeAccelResource::bindSurface(const IOSurface *surface, xe::Backing &binding, xe::AddressSpace &space,
+                                  uint64_t va, unsigned bytes, uint32_t &id) {
+    if (!XE_ALLOW_LIVE_HW_START || !surface) return false;
+    return binding.bind(space, va, bytes, surface->getMemoryDescriptor(),
+        [](void *ptr, unsigned length) -> uint64_t {
+            auto d = static_cast<IOMemoryDescriptor *>(ptr);
+            if (d->getLength() < length || d->prepare() != kIOReturnSuccess) return 0;
+            IOByteCount span = 0;
+            auto pa = d->getPhysicalSegment(0, &span);
+            if (!pa || span < length) { d->complete(); return 0; }
+            d->retain();
+            return pa;
+        }, [](void *ptr) {
+            auto d = static_cast<IOMemoryDescriptor *>(ptr);
+            d->complete();
+            d->release();
+        }, id);
+}
+unsigned XeAccelResource::rebuildPagingBuffer() { return 0; }
+unsigned XeAccelResource::getLevelOffset(unsigned char, unsigned char, int *n) {
+    if (n) *n = 0;
+    return 0;
+}
+unsigned XeAccelResource::getBackingLevelOffset(unsigned char a, unsigned char b, int *n) {
+    return getLevelOffset(a, b, n);
+}
+void XeAccelResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *a, unsigned long long *b) {
+    if (a) *a = 0;
+    if (b) *b = 0;
+}
+unsigned XeAccelResource::addToAperture() { return 0; }
+void XeAccelResource::removeFromAperture() {}
+IOMemoryDescriptor *XeAccelResource::getApertureMemoryDescriptor(unsigned long long *offset) {
+    if (offset) *offset = 0;
+    return nullptr;
+}
+void *XeGraphics::newResource() { return XE_ALLOW_LIVE_HW_START ? new XeAccelResource : nullptr; }
 void *XeGraphics::newMemoryMap() { return nullptr; }
-static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + 48);
+static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + 40);
 OSDefineMetaClassAndStructors(XeGraphics, IOGraphicsAccelerator2)
 extern "C" {
 KMOD_EXPLICIT_DECL(org.hacktion.XeGraphics, "0.1.0", nullptr, nullptr)

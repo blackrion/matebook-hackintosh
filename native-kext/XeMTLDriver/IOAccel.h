@@ -11,7 +11,7 @@ typedef struct {
 typedef struct {
     mach_port_t wake;
     uint64_t reference;
-    XeShmem memory;
+    XeShmem memory, second;
 } XeChannel;
 
 // One synchronous transaction. The packet owner supplies the device-specific
@@ -47,3 +47,4 @@ kern_return_t xeExchange(const XePacket *);
 
 #include "Segment.h"
 kern_return_t xeEncodeSegment(uint32_t, XeSegment *);
+kern_return_t xeEncodeSubmit(const XeChannel *, const XeSegment *, XeSubmitArgs *);
