@@ -15,6 +15,9 @@ struct Boot {
     CTMemory *ct = nullptr;
     void (*quiesce)(void *) = nullptr;
     void *context = nullptr;
+    uint32_t computeGGTT = 0;
+    bool (*prepare)(void *, uint64_t root) = nullptr;
+    bool (*safeToFree)(void *) = nullptr;
 };
 class Graphics {
     XeMMIO io;
@@ -22,11 +25,12 @@ class Graphics {
     GuCPhysCT physical;
     void (*quiesce)(void *) = nullptr;
     void *context = nullptr;
+    bool (*safe)(void *) = nullptr;
     bool awake = false;
     uint64_t nextToken = 1;
     friend class AddressSpace;
 public:
-    GuCTransport guc;
+    GuCTransport guc, compute;
     explicit Graphics(XeMMIO m) : io(m), wake(m) {}
     bool start(const Boot &);
     bool stop();

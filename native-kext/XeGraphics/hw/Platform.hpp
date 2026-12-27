@@ -10,6 +10,17 @@ namespace xe {
 // Kernel-only handoff. On success the platform owns reset, locked WOPCM,
 // ADS, pinned LRC and stamp storage until release. On error it unwinds
 // internally. No registry data is interpreted as pointers.
+// Trusted boot integration supplies signed CSS, exclusive DMA-visible ranges
+// and the Family2 resource owner. No registry or userspace pointer decoding.
+struct Reservation {
+    const uint8_t *css;
+    unsigned bytes, base, length;
+    Block pixels;
+    Family family;
+    IORangeAllocator *ranges[2];
+    void (*wake)(void *,uint64_t);
+    void (*drop)(void *);
+};
 struct Platform {
     DisplayLink display{};
     bool connect(IOService *pci, IOService *accelerator) {
@@ -47,3 +58,6 @@ struct Platform {
     }
 };
 }
+#if XE_ALLOW_LIVE_HW_START
+namespace xe { bool XeAcquireMTL7D55V1(IOService *, Platform &); }
+#endif

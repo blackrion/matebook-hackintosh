@@ -18,9 +18,9 @@ public:
     IOReturn vendor_doDeviceAttribute(unsigned int, unsigned long *, unsigned long,
                                       unsigned long *, unsigned long *, IOExternalMethodArguments *);
 };
-IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int selector, unsigned long *, unsigned long bytes,
+IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int selector, unsigned long *input, unsigned long bytes,
                                                      unsigned long *out, unsigned long *size, IOExternalMethodArguments *) {
-    switch (state.query(selector, bytes, out, size)) {
+    switch (state.query(selector, bytes, out, size, input)) {
         case xe::Control::Success: return kIOReturnSuccess;
         case xe::Control::Invalid: return kIOReturnBadArgument;
         case xe::Control::Offline: return kIOReturnNotReady;
@@ -124,7 +124,7 @@ public:
     }
     xe::Transaction *transactions() const { return pipe; }
     // Serialized by the display owner with producer and IRQ callbacks.
-    bool submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard, Completion, void *);
+    bool submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard, Completion, void *, bool);
     bool connectDisplay(Family &);
     using IOFramebuffer::callPlatformFunction;
     IOReturn callPlatformFunction(const char *name, bool wait, void *a, void *b, void *c, void *d) override {
@@ -215,9 +215,9 @@ static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 136);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,
-                                      Completion callback, void *ctx) {
+                                      Completion callback, void *ctx, bool dpt) {
     Guard held(lock);
-    if (!pipe || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard)) return false;
+    if (!pipe || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard, dpt)) return false;
     complete = callback;
     completionContext = ctx;
     return true;
@@ -228,7 +228,7 @@ bool XeFramebuffer::connectDisplay(Family &ops) {
     if (!XE_ALLOW_LIVE_HW_START || !pipe) return false;
     ops.submit = [](void *, IOFramebuffer *fb, xe::Flip f, void *p, Completion done) {
         auto target = OSDynamicCast(XeFramebuffer, fb);
-        return target && target->submitTransaction(f.fence, f.ggtt, f.guard, done, p);
+        return target && target->submitTransaction(f.fence, f.ggtt, f.guard, done, p, f.dpt);
     };
     ops.cancel = [](void *, IOFramebuffer *fb, void *p) {
         auto target = OSDynamicCast(XeFramebuffer, fb);

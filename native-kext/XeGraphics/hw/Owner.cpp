@@ -52,7 +52,7 @@ bool XeHardwareOwner::acquire(Allocator a, Boot image) {
                     a.pin(a.ctx, ct, image.ctGGTT)) {
                     ctPinned = true;
                     boot.ct = static_cast<CTMemory *>(ct.cpu);
-                    return true;
+                    if (!boot.prepare || boot.prepare(boot.context, pool.pa)) return true;
                 }
             }
         }
@@ -61,6 +61,8 @@ bool XeHardwareOwner::acquire(Allocator a, Boot image) {
     return false;
 }
 void XeHardwareOwner::release() {
+    // Quarantine the complete allocation set if DMA or scanout still owns it.
+    if (boot.safeToFree && !boot.safeToFree(boot.context)) return;
     if (ctPinned) ops.unpin(ops.ctx, ct, boot.ctGGTT);
     ctPinned = false;
     if (pinned) ops.unpin(ops.ctx, fw, boot.firmwareGGTT);

@@ -26,6 +26,7 @@ public:
     ~Bar0();
     void detach();
     static bool matches(IOService *);
+    volatile uint64_t *gsm() const;
     bool attach(IOService *, XeMMIO &);
 };
 #endif

@@ -8,6 +8,7 @@ struct Flip {
     void *event;
     uint64_t fence, guard;
     uint32_t ggtt;
+    bool dpt = false;
 };
 struct Pipe {
     void *resource = nullptr, *transaction = nullptr;

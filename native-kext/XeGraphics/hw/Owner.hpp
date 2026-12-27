@@ -7,8 +7,8 @@ struct Block {
     void *ref, *cpu;
     uint64_t pa, length;
 };
-// A successful pin must establish GGTT visibility for this exact allocation.
-// The platform supplies pin/unpin after reset, WOPCM and ADS setup.
+// Pin reserves the exact backing. With Boot::prepare, publish all PTEs
+// together after reset. Otherwise pin must establish visibility itself.
 struct Allocator {
     void *ctx;
     bool (*map)(void *, XeMMIO &);

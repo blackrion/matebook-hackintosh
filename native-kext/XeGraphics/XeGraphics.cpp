@@ -60,7 +60,7 @@ public:
     bool prepare(IOAccelShared2 *, IOAccelResource2 *);
     void complete(IOAccelResource2 *r) { mapping.complete(r); }
     bool submit(IOAccelResource2 *r, const void *a, const void *b) {
-        return mapping.submit(*gpu, r, a, b, ops.ctx, ops.stage);
+        return mapping.submit(*gpu, r, a, b, ops.hardware, ops.stage);
     }
     void reap() { mapping.reap(); }
     bool start(IOService *p) override {
@@ -158,8 +158,9 @@ public:
         if (!device.gate) return false;
         auto lease = new xe::Platform;
         if (!lease) return false;
-        if (p->callPlatformFunction("XeAcquireMTL7D55V1", false, p, lease, nullptr, nullptr)
-            != kIOReturnSuccess) { delete lease; return false; }
+#if XE_ALLOW_LIVE_HW_START
+        if (!xe::XeAcquireMTL7D55V1(p,*lease)) { delete lease; return false; }
+#endif
         platform = lease;
         if (!lease->connect(p, this) || !lease->valid() || !prepareBoot(lease->image, lease->family, lease->events,
                                             lease->pin, lease->unpin)) {

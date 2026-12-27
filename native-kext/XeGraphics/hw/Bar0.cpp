@@ -10,6 +10,11 @@ namespace xe {
 // IntelXe.cpp: map BAR0 uncached. Borrowed callbacks expire with Bar0.
 Bar0::~Bar0() { detach(); }
 void Bar0::detach() { if (map) map->release(); map = nullptr; }
+// xe_probe.cpp stage 1 uses the BAR0 mirror of the full 8 MiB GSM.
+volatile uint64_t *Bar0::gsm() const {
+    if (!map || map->getLength() < 0x1000000) return nullptr;
+    return reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress()+0x800000);
+}
 // Tahoe marks the PCI provider deprecated. A kernel IOKit driver cannot use PCIDriverKit.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

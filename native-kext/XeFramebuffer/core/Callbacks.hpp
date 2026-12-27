@@ -38,8 +38,23 @@ class Control {
 public:
     enum Result { Success, Offline, Invalid, Unsupported };
     void setOnline(bool state) { __atomic_store_n(&online, state, __ATOMIC_RELEASE); }
-    Result query(unsigned selector, unsigned long inputBytes, void *output, unsigned long *size) const {
+    Result query(unsigned selector, unsigned long inputBytes, void *output, unsigned long *size, const void *input = nullptr) const {
         if (!__atomic_load_n(&online, __ATOMIC_ACQUIRE)) return Offline;
+        // ICL 0xa6c20[5] -> 0xa67e8 -> GetPortStatus 0x810b0.
+        // Only the one-based internal port is exposed. Read before writing (in-place allowed).
+        // 0xa6c44[1] -> 0xa6aea -> GetPortCapability 0x822a0.
+        // Baseline only, no optional controller flag bits at 0x82304/0x82318.
+        if (selector == 0x925 || selector == 0x941) {
+            const unsigned n = selector == 0x925 ? 12 : 16;
+            if (!input || inputBytes < 4 || !output || !size || *size < n) return Invalid;
+            uint32_t port;
+            __builtin_memcpy(&port,input,4);
+            if (port != 1) return Unsupported;
+            const uint32_t status[4] = {port,0,selector==0x925 ? 1u : 0x0101001au,13};
+            __builtin_memcpy(output,status,n);
+            *size = n;
+            return Success;
+        }
         if (selector != 1 && selector != 0x980) return Unsupported;
         unsigned n = selector == 1 ? 0x2c : 0xdc;
         if (inputBytes || !output || !size || *size < n) return Invalid;

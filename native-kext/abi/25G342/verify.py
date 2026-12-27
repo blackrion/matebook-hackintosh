@@ -292,16 +292,16 @@ def main():
             private.setdefault(child, {})[off] = label
     for name, tables in {
         "XeGraphics": [
-            (family, acc, "XeGraphics", 0xaf8, 0xfe0),
+            (family, acc, "XeGraphics", 0xaf8, 0x1020),
             (family, fast, "XeEventMachine", 0x300, 0xd40),
             (family, task, "XeTask", 0x1a0, 0x258),
-            (family, "IOAccelDisplayMachine", "XeDisplayMachine", 0x8e8, 0x1c8),
-            (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3b0),
+            (family, "IOAccelDisplayMachine", "XeDisplayMachine", 0x8e8, 0x1d8),
+            (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3c0),
             (family, "IOAccelSysMemory", "XeSysMemory", 0x218, 0x198),
             (family, "IOAccelMemoryMap", "XeMemoryMap", 0x1d0, 0x120),
             (family, resource, "XeAccelResource", 0x280, 0x198),
             (family, "IOAccelDevice2", "XeAccelDevice", 0x9b0, 0x188),
-            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x230),
+            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x240),
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
@@ -348,6 +348,9 @@ def main():
         defined = run("nm", "-gjU", binary)
         for core in cores:
             require("__ZN2xe" + tag(core) in defined, name + " missing " + core)
+        if name == "XeGraphics":
+            require(("XeAcquireMTL7D55V1" in defined) == (build != Path("build")),
+                    "7D55 PCI provider isolation")
         result = Image(binary)
         if name == "XeGraphics":
             for (parent, off), label in forward.items():

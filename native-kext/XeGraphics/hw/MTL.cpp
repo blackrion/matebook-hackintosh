@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+#include "MTL.hpp"
+#include "MTLOffsets.inc"
+namespace xe::mtl {
+// xe_probe.cpp checks PCI memory decoding and bus mastering before DMA.
+bool pciReady(uint32_t id, uint16_t command, uint64_t bar2Bytes) {
+    return id==0x7d558086 && command!=0xffff && (command&6)==6 && bar2Bytes>=(8u<<20);
+}
+// xe_ggtt.c xelpg_ggtt_pte_flags, IntelXeFB/IntelXeUma.h.
+// System pages only. No local memory bit. The display DMA limit is 46 bits.
+uint64_t pte(uint64_t pa, unsigned pat) {
+    if (!pa || (pa&4095) || pa >= (1ull<<48) || pat>3) return 0;
+    return pa | (uint64_t(pat)<<52) | 1;
+}
+bool Window::valid() const {
+    return gsm && !(uintptr_t(gsm)&7) && base >= 4*1024*1024 && !(base&65535) &&
+        bytes >= offset[Count] && uint64_t(base)+bytes <= (1ull<<32);
+}
+bool Window::change(Slot s, Block b, bool install) const {
+    if (!valid() || s>=Count || !b.length || (b.length&4095) ||
+        b.length>offset[s+1]-offset[s] || !pte(b.pa,3) ||
+        b.pa+b.length > (1ull<<48)) return false;
+    auto entries = gsm+offset[s]/page;
+    // Preflight the entire span before changing a single PTE.
+    for (unsigned i=0; i<b.length/page; ++i)
+        if (entries[i] != (install ? 0 : pte(b.pa+i*page,3))) return false;
+    for (unsigned i=0; i<b.length/page; ++i)
+        entries[i] = install ? pte(b.pa+i*page,3) : 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return true;
+}
+bool tile4(Block table, Block pixels, unsigned pitch) {
+    if (!table.cpu || (uintptr_t(table.cpu)&7) || table.length<dptBytes ||
+        !pte(pixels.pa,2) || pitch<11520 || (pitch&127) ||
+        uint64_t(pitch)*1920>pixels.length || pixels.pa+uint64_t(pitch)*1920>(1ull<<46)) return false;
+    auto out = static_cast<uint64_t *>(table.cpu);
+    for (unsigned row=0; row<60; ++row)
+        for (unsigned x=0; x<128; ++x)
+            *out++ = x<90 ? pte(pixels.pa+uint64_t(row)*32*pitch+x*page,2) : 0;
+    return true;
+}
+// xe_probe.cpp setOffsets, lrc.h xeLrcRoot, xe_regs.h. PPHWSP precedes the register image.
+bool lrc(Block b, uint32_t ring, uint64_t root, unsigned engine,
+         uint32_t head, uint32_t tail, uint32_t &descriptor) {
+    if (!b.cpu || (uintptr_t(b.cpu)&3) || b.length<ringBytes+contextBytes ||
+        !ring || (ring&4095) || uint64_t(ring)+ringBytes+contextBytes>(1ull<<32) ||
+        !pte(root,0) || (engine!=0 && engine!=4) || head>=ringBytes || tail>=ringBytes ||
+        (head&3) || (tail&7)) return false;
+    __builtin_memset(b.cpu,0,ringBytes+contextBytes);
+    auto regs = static_cast<uint32_t *>(b.cpu)+(ringBytes+page)/4;
+    auto list = engine ? xp_dg2_xcs_offsets : xp_mtl_rcs_offsets;
+    unsigned i=0;
+    while (*list) {
+        unsigned op=*list++;
+        if (op&128) { i+=op&127; continue; }
+        unsigned n=op&63;
+        regs[i++]=0x11080000 | ((op&64)?4096:0) | (2*n-1);
+        while (n--) {
+            unsigned reg=0, v;
+            do { v=*list++; reg=(reg<<7)|(v&127); } while (v&128);
+            regs[i]=(engine?0x1a000:0x2000)+4*reg;
+            i+=2;
+        }
+    }
+    regs[i]=0x05000001;
+    regs[3]=0x90009;
+    regs[5]=head;
+    regs[7]=tail;
+    regs[9]=ring;
+    regs[11]=(ringBytes-page)|1;
+    regs[0x31]=root>>32;
+    regs[0x33]=uint32_t(root);
+    descriptor=(ring+ringBytes)|0x119;
+    return true;
+}
+bool ads(Block b, uint32_t addr, unsigned priv, uint32_t golden) {
+    if (!b.cpu || (uintptr_t(b.cpu)&3) || !addr || !golden || ((addr|golden)&4095) ||
+        b.length<privateOffset+uint64_t(priv) || uint64_t(addr)+privateOffset+priv>UINT32_MAX ||
+        uint64_t(golden)+contextBytes>(1ull<<32)) return false;
+    __builtin_memset(b.cpu,0,privateOffset+priv);
+    auto &a=*static_cast<AdsBlob *>(b.cpu);
+    a.policy.promote=500000;
+    a.policy.valid=1;
+    a.policy.maxWork=15;
+    __builtin_memset(a.info.map,32,sizeof(a.info.map));
+    for (unsigned c=0; c<=4; c+=4) {
+        a.info.map[c][0]=0;
+        a.info.masks[c]=1;
+        a.header.golden[c]=golden;
+        a.header.engineSize[c]=contextBytes-page-96*4;
+    }
+    a.header.policies=addr+__builtin_offsetof(AdsBlob,policy);
+    a.header.system=addr+__builtin_offsetof(AdsBlob,info);
+    a.header.priv=addr+privateOffset;
+    return true;
+}
+// IntelXe.cpp do_gt_reset and xe_probe.cpp stages 3/4. Caller holds GT/render wake.
+bool reset(XeMMIO io) {
+    io.write(0x941c,1);
+    if (!io.poll(0x941c,1,0,5000000)) return false;
+    if (!(io.read(0xc000)&1)) io.write(0x941c,8);
+    return io.poll(0x941c,8,0,5000) && io.poll(0xc000,1,1,5000);
+}
+bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t hwsp) {
+    Partition p{};
+    auto size=io.read(0xc050), base=io.read(0xc340);
+    if (!addr || !hwsp || ((addr|hwsp)&4095) || hwsp>0xffffe000 ||
+        !partition(upload,0,size,base,p)) return false;
+    if (!(size&1)) {
+        io.write(0xc050,p.size);
+        if ((io.read(0xc050)&0xfffff001)!=(p.size|1)) return false;
+        io.write(0xc340,p.base);
+        if ((io.read(0xc340)&0xffffc001)!=(p.base|1)) return false;
+    }
+    for (unsigned i=0;i<2;++i) {
+        unsigned engine=i?0x1a000:0x2000;
+        io.write(engine+0x98,~0u);
+        io.write(engine+0x80,hwsp+i*page);
+        io.write(engine+0x29c,0x80008);
+    }
+    io.write(0x14800,0x10001);
+    io.write(0xcee8,1);
+    uint32_t params[15]={0,0,0,16,64,addr>>11,0x7d550000u|rev};
+    for (unsigned i=0;i<15;++i) io.write(0xc180+4*i,params[i]);
+    io.write(0xc064,0x8602);
+    io.write(0x13816c,1);
+    io.write(0xa168,io.read(0xa168)&~512u);
+    return true;
+}
+}

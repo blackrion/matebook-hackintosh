@@ -1,4 +1,4 @@
-# Stage 1.3i · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3j · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
@@ -9,14 +9,74 @@ NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
 
-## 1.3i · Wave 10 离线审查
+## 1.3j · Wave 11 · 7D55 启动与显示
 
-**暂不可引导。** 默认 `XE_ALLOW_LIVE_HW_START=0`。隔离模式的启动调用方已接入
-[平台接口](XeGraphics/hw/Platform.hpp)，但本目录没有实现 `XeAcquireMTL7D55V1` 的
-PCI 平台提供者。此名称是项目定义的内核调用契约，未声称 Apple 提供该函数。
-因此当前 XeGraphics 会在写硬件前拒绝启动。禁止用用户输入、硬编码 GGTT 地址或
-伪造成功的复位回调绕过检查。XeFramebuffer 仍缺少经过验证的启动扫描输出显存范围，
-`getApertureRange` 返回空。未验证启动集合、实际 MSI-X 可用性或 Kext 装载。
+**禁止引导。** 默认 `XE_ALLOW_LIVE_HW_START=0`。[PCI 提供者](XeGraphics/hw/Provider.cpp)
+仅编入隔离版。ABI 门禁检查两份二进制的 `XeAcquireMTL7D55V1` 符号是否按此隔离。
+新入口仍需通过项目私有的 `XeReserveMTL7D55V1` 取得可信启动资源。
+当前没有该预约接口的实现，普通 IOPCIDevice 不提供它。缺少授权时在映射 BAR 前拒绝启动。
+不得把扫描到的空 PTE 当作所有权凭证。
+
+[Reservation](XeGraphics/hw/Platform.hpp) 需要启动端持有 GuC CSS、支持直接 DMA 地址的
+独占 GGTT 窗口、连续的 2880×1920 RGB10A2 Tile4 扫描面、两个任务分配器、Family2 资源和
+事件回调。PCI 需已上电并开启内存解码和总线主控。当前实现检查状态，不修改 PCI 电源策略。
+启动端还必须保证 decode 只接纳对应的扫描面。尚缺真实扫描面移交、DMA 地址域验证、
+Family2 事件写入和 MSI-X 实机验证。`getApertureRange` 仍返回空。
+
+### 7D55 真值与范围
+
+- [GGTT 和 DPT](XeGraphics/hw/MTL.cpp) 对照
+  [Linux Xe 的 xelpg_ggtt_pte_flags](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/xe/xe_ggtt.c)、
+  本仓 IntelXe/xe_probe.cpp 的 GSM 初始化与 IntelXeFB/IntelXeUma.h 的 fillDptTiled。
+  通过 BAR0 + 8 MiB 写 GSM，另校验 BAR2 映射。每项 8 字节，4 KiB 页，地址上限 48 位，
+  PAT 在 53:52，位 0 为有效位。GSM 使用 PAT3，像素受 46 位 DMA 限制并使用 PAT2。
+  60 行各取 90 个有效 Tile4 页，DPT 每行填至 128 项，PLANE_STRIDE 仍为 90。
+  Pipe A 0x7026c 位 19 禁用 DPT 时拒绝提交。窗口偏移是本项目布局，按租约基址重定位。
+- [启动状态机](XeGraphics/hw/GuCBoot.cpp) 依据 IntelXe/IntelXe.cpp 的 do_gt_reset、
+  xe_probe.cpp 阶段 3、xe_regs.h、guc_abi.h。先取得 GT 和 Render Forcewake，
+  再写 GDRST 0x941c，检查 MIA 复位位，发布 GGTT。WOPCM 0xc050 和 0xc340
+  保留固件锁，未锁时写后校验。锁定不可逆，回滚不尝试解锁。
+  ADS 头 4572 字节，策略 96 字节，系统信息 640 字节，私有区从 0x6000 开始。
+  MMIO 保存列表与 golden context 按最小探针清零，不支持故障重放。
+  DMA 和 READY 轮询沿用 [Hardware.cpp](XeGraphics/hw/Hardware.cpp)。
+- [寄存器表](XeGraphics/hw/MTLOffsets.inc) 取自 MIT 的 IntelXe/xe_probe_lrc.inc，
+  RCS0 使用 mtl_rcs，CCS0 使用 dg2_xcs。按 lrc.h 写 PML4，16 KiB 环后跟
+  PPHWSP 和 13 页上下文。描述符沿用本仓 GuCTransport 的 0x119 标志。
+  CCS0 使能确认后再注册 RCS0。现有提交只接受经过验证的 opcode 2，按 xe_core.cpp
+  jobPost 写 RCS token 和用户中断。stamp 页第 0 行留给 Family2，第 1 行记录 token。
+  此仿真没有执行 Metal 着色器，也未测试 CCS0 工作负载。
+- [主机仿真](tests/bringup.cpp) 校验 PCI 状态、GGTT 冲突、两类 LRC、CT 报文、
+  资源提交和显示锁存。8 个分配失败、8 个启动故障、2 个停机故障。
+  复位失败或 SURF/LIVE 仍指向 DPT 时保留映射，仿真恢复控制后显式重试。
+  内核路径不自动重试。可用 `XE_GUC_CSS=/path/to/mtl_guc_70.bin` 提供本机文件。
+  未提供时使用合成 CSS。两者均由模型回应 DMA、认证状态、CT 和 VBlank。
+
+### AGDC 只读查询
+
+本机 25G342 KDK，AppleIntelICLLPGraphicsFramebuffer 的 IntelFBClientControl::doAttribute。
+[查询实现](XeFramebuffer/core/Callbacks.hpp) 和 [边界测试](tests/callbacks.cpp)
+只接收内屏端口 1。下表长度为本实现覆盖的最小输出，未推断完整私有结构长度。
+
+| 选择器 | KDK 分派及字段依据 | 返回 |
+|---|---|---|
+| 0x925 | 0xa5e50、0xa6c20[5]、0xa681e、0x810c1–0x810eb | 12 字节，+8 为状态，当前取在线内屏模型值 1 |
+| 0x941 | 0xa625e、0xa6c44[1]、0xa6b20、0x822d6、0x8234a | 16 字节，+8 为 0x0101001a，+12 为 13，未声明可选能力 |
+
+0x921 在 0xa67c6 调用 GetLinkConfig，依赖真实链路状态。链路、独立电源及色深查询仍返回
+Unsupported。未采集 WindowServer 调用频次，也未验证 ICL 基础能力位在 7D55 上的实际表现。
+
+### 2026-12-27 验证记录
+
+两种模式均通过 2868/2868 槽、零纯虚引用和全部导入检查。XeGraphics / XeFramebuffer
+默认导入数 714 / 401，隔离版 728 / 408。ASan/UBSan 通过，connections 和 bringup
+分别经系统 leaks 检查为 0 字节，仓库测试 7/7。实读本机 70.53.0 CSS 共 320320 字节，
+模拟 DMA 319936 字节，18 个故障场景通过。USB 暂存副本签名、依赖和 10 项 SHA-256 均通过。
+
+现役 NVIDIAAccelerator 的 5/6/8 只读握手 opened=3、queried=2、kr=0。
+Compute 4096/4096，单进程与跨进程 BGRA8 和 RGB10A2 Tile4 四次各 65536/65536。
+五段的 stall、hang、missed_irq、dispatch_faults 基线为 0、1、0、0x22，增量均为 0。
+同窗桌面 vbl_miss 从 811673 增至 811857（+184）。未归因，未签收 120 Hz。
+新 Kext 未安装或加载，没有白果对照。
 
 在仓库根目录依次运行
 
@@ -30,6 +90,8 @@ native-kext/scripts/stage_usb_package.sh
 导入、全部虚表、禁用符号和动态依赖。输出 `/tmp/native-kext-usb-stage/` 下的三个包、
 `SHA256SUMS` 和 `REVIEW.txt`。重复运行会保留旧包。Kext 为 ad hoc 签名。
 nm 导出匹配不证明 KPI 可用，签名通过不证明系统会允许加载。
+
+## 1.3i · Wave 10 历史基线
 
 ### 启动、事件和显示
 

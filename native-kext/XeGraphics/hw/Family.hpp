@@ -24,4 +24,6 @@ struct Family {
     void (*cancel)(void *, IOFramebuffer *, void *);
     void (*signal)(void *, IOAccelEvent *);
     void (*mode)(void *, bool);
+    void *hardware = nullptr;
+    uint32_t (*scanout)(void *) = nullptr;
 };

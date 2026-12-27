@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "Owner.hpp"
+namespace xe::mtl {
+// Exclusive, initially empty GSM window supplied by the boot owner.
+// Offsets relative to that reservation, never absolute GPU addresses.
+enum Slot : unsigned { CSS, CT, ADS, Render, Compute, DPT, StampPage, Count };
+constexpr unsigned page = 4096, contextBytes = 14*page, ringBytes = 4*page;
+constexpr unsigned dptBytes = 128*60*8, pixelBytes = 90*60*page;
+constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1550000, 0x1551000};
+struct Window {
+    volatile uint64_t *gsm;
+    uint32_t base, bytes;
+    uint32_t address(Slot s) const { return base + offset[s]; }
+    bool valid() const;
+    bool change(Slot, Block, bool install) const;
+};
+bool pciReady(uint32_t id, uint16_t command, uint64_t bar2Bytes);
+uint64_t pte(uint64_t pa, unsigned pat);
+bool tile4(Block table, Block pixels, unsigned pitch);
+bool lrc(Block storage, uint32_t ring, uint64_t root, unsigned engine,
+         uint32_t head, uint32_t tail, uint32_t &descriptor);
+
+// IntelXe/guc_abi.h, xe_guc_fwif.h and xe_guc_ads.c, GuC 70.53.0.
+struct guc_mmio_reg_state { uint32_t address; uint16_t count, reserved; };
+struct guc_ads {
+    guc_mmio_reg_state state[16][32];
+    uint32_t pad, policies, system, reserved, control, golden[16], engineSize[16];
+    uint32_t priv, um, capture[2][16], classes[2][16], global[2], wa[3], spare[11];
+};
+struct guc_policies { uint32_t depth[16], promote, valid, maxWork, flags, spare[4]; };
+struct guc_gt_system_info { uint8_t map[16][32]; uint32_t masks[16], generic[16]; };
+struct AdsBlob {
+    guc_ads header;
+    guc_policies policy;
+    guc_gt_system_info info;
+    uint8_t usage[16][32][32], um[128];
+};
+static_assert(sizeof(guc_ads)==4572 && sizeof(guc_policies)==96 && sizeof(guc_gt_system_info)==640);
+constexpr unsigned privateOffset = (sizeof(AdsBlob)+4095)&~4095u;
+bool ads(Block, uint32_t address, unsigned privateBytes, uint32_t golden);
+bool reset(XeMMIO);
+bool parameters(XeMMIO, unsigned upload, uint32_t ads, uint8_t revision, uint32_t hwsp);
+}

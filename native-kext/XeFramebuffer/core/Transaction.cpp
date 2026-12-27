@@ -2,12 +2,13 @@
 #include "Transaction.hpp"
 
 namespace xe {
-bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard) {
+bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard, bool dpt) {
     PanelMode mode;
     if (!activity() || !signalTransactionComplete || active || !sequence || sequence == UINT64_MAX || !pinnedGGTT ||
         (pinnedGGTT & 4095) || uint64_t(pinnedGGTT)+mode.pitch*mode.h > (1ull<<32) ||
         !sync.arm(fence, guard) || !pipe.enqueueFlip(mode, fence, sequence+1)) return false;
     active = fence;
+    tiledDpt = dpt;
     address = pinnedGGTT;
     return true;
 }
@@ -16,7 +17,7 @@ bool Transaction::produced(uint64_t fence, uint64_t ns) {
     if (!active || active != fence || programmed || ns < stamp) return false;
     auto next = sync;
     if (!next.signal(fence, ns) ||
-        !panel.arm(address, PanelMode{}.pitch, false, (PanelMode::clockHz+500)/1000)) return false;
+        !panel.arm(address, PanelMode{}.pitch, tiledDpt, (PanelMode::clockHz+500)/1000)) return false;
     sync = next;
     programmed = pipe.produced(fence);
     return programmed;

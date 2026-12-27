@@ -83,6 +83,8 @@ void Panel::program(State s) {
 bool Panel::arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz) {
     if (!activity() || pending || !address || (address & 4095) || (pitch & 127) ||
         pitch < 2880*4 || pitch/128 > 4095) return false;
+    // IntelXeFB.cpp packed path, PLANE_CHICKEN bit 19 disables DPT.
+    if (dpt && (io.read(0x7026c)&(1u<<19))) return false;
     if (io.read(dc) & (otherDC|3)) return false;
     uint32_t h = io.read(htotal), v = io.read(vtotal);
     uint64_t total = uint64_t((h>>16)+1)*((v>>16)+1);

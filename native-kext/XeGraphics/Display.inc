@@ -77,6 +77,8 @@ IOReturn XeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *t) {
     xe::Flip flip{};
     if (!t || !state.resource || state.transaction ||
         !ops.decode(ops.ctx, t, state.resource, flip)) return kIOReturnBadArgument;
+    if (!ops.scanout || !(flip.ggtt=ops.scanout(ops.hardware))) return kIOReturnNotReady;
+    flip.dpt=true;
     // Both Family2 completion paths pass the embedded event, never a
     // pointer decoded from a client submission (4cba2, 4d43d).
     flip.event = reinterpret_cast<uint8_t *>(t) + 0xa0;

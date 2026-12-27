@@ -9,22 +9,39 @@ bool Graphics::start(const Boot &b) {
         !parseFirmware(b.css, b.bytes, false, fw) || fw.version != 0x463500 ||
         !wake.acquire(0)) return false;
     awake = true;
+    safe = b.safeToFree;
     quiesce = b.quiesce;
     context = b.context;
     if (b.ct) guc.attach(physical);
     if (uploadGuC(io, b.css, b.bytes, b.firmwareGGTT) &&
         (!b.ct || (quiesce && physical.enable(io, b.ct, b.ctGGTT))) &&
-        guc.registerLRC(1, b.lrcGGTT, 0) && guc.enable(1000000)) return true;
+        (!b.computeGGTT || (b.ct && b.computeGGTT != b.lrcGGTT))) {
+        // Serialize the two enable ACKs before handing RX to the IRQ workloop.
+        if (b.computeGGTT) {
+            compute.attach(physical);
+            if (!compute.registerLRC(2,b.computeGGTT,4) || !compute.enable(1000000)) {
+                stop();
+                return false;
+            }
+            for (unsigned i=0; i<10000 && compute.state()==GuCTransport::enabling; ++i) {
+                if (compute.receive()) break;
+                io.delayUS(10);
+            }
+            if (compute.state()!=GuCTransport::ready) { stop(); return false; }
+        }
+        if (guc.registerLRC(1, b.lrcGGTT, 0) && guc.enable(1000000)) return true;
+    }
     stop();
     return false;
 }
 
 bool Graphics::stop() {
-    if (!awake) return true;
+    if (!awake) return !safe || safe(context);
     if (quiesce) quiesce(context);
+    compute.reset();
     guc.reset();
     awake = false;
-    return wake.release(0);
+    return wake.release(0) && (!safe || safe(context));
 }
 
 bool AddressSpace::bind(uint64_t address, uint64_t backing, uint32_t bytes, uint32_t &id) {
@@ -142,8 +159,9 @@ bool AddressSpace::complete(Graphics &device, uint64_t fence) {
 
 bool AddressSpace::close(Graphics &device) {
     if (pending) {
-        if (device.quiesce) device.stop();
-        else device.guc.reset();
+        if (device.quiesce) {
+            if (!device.stop()) return false;
+        } else device.guc.reset();
     }
     session.close();
     pending = 0;

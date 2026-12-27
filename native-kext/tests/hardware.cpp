@@ -88,6 +88,9 @@ static void flips() {
     assert(p.vblank(false) == R::Pending);
     r[0x701ac] = 0x200000;
     assert(p.vblank(false) == R::Latched && p.vblank(false) == R::Idle);
+    r[0x7026c]=1u<<19;
+    assert(!p.arm(0x300000,32768,true,720000));
+    r[0x7026c]=0;
     assert(p.arm(0x300000,32768,true,720000) && r[0x70188] == 128);
     assert(p.vblank(true) == R::Restoring && r[0x7019c] == 0x200000 && r[0x70188] == 90);
     ++r[0x70040];
