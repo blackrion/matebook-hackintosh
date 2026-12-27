@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if (( $# > 1 )) || [[ ${1:-} != "" && $1 != --offline ]]; then exit 64; fi
 root=/tmp/native-media-proto
 mkdir -p "$root"
 out=$(mktemp -d "$root/avd.XXXXXXXX")
 echo "Evidence $out"
 ./hacktion counters | tee "$out/before"
 src=native-media/avd_driver
+pack=(native-media/vdbox/{hevc_hcp,xe_lpm}.c)
 cc=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
     -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi
     -framework CoreFoundation -framework IOSurface -framework IOKit)
@@ -20,8 +22,8 @@ for mode in sanitize release; do
     opts=(-O2)
     if [[ $mode == sanitize ]]; then opts=(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer); fi
     "${cc[@]}" "${opts[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" \
-        "$src/driver.c" "$src/transport.c" -o "$bin"
-    "${cc[@]}" "${opts[@]}" "$src/test_avd_host.c" -o "$dir/host"
+        "$src/driver.c" "$src/transport.c" "${pack[@]}" -o "$bin"
+    "${cc[@]}" "${opts[@]}" "$src/test_avd_host.c" "${pack[@]}" -o "$dir/host"
     cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -33,6 +35,7 @@ for mode in sanitize release; do
 </dict></plist>
 PLIST
     plutil -lint "$bundle/Contents/Info.plist"
+    if [[ -d $bin.dSYM ]]; then mv "$bin.dSYM" "$dir/"; fi
     codesign -s - "$bundle"
     codesign --verify --strict "$bundle"
     nm -gjU "$bin" | LC_ALL=C sort > "$dir/exports"
@@ -47,6 +50,7 @@ PLIST
 done
 leaks --atExit -- "$dir/host" "$bin" > "$out/leaks"
 grep '0 leaks for 0 total leaked bytes' "$out/leaks"
+if [[ ${1:-} == --offline ]]; then exit 0; fi
 ./hacktion counters > "$out/pre-live"
 status=0
 "$dir/host" "$bin" --live | tee "$out/live" || status=$?

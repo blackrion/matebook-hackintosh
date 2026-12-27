@@ -2,7 +2,7 @@
 // Offline picture fragments only. No batch prologue, BBE, VM or submit path.
 // Synthetic 4 KiB pages above 4 GiB. Attribute 2 models index 1, not a policy.
 #include <stdint.h>
-#include <stdio.h>
+#include "xe_lpm.h"
 #include <string.h>
 
 static void address(uint32_t *p, unsigned page) {
@@ -10,10 +10,9 @@ static void address(uint32_t *p, unsigned page) {
     p[1] = 1;
 }
 
-int main(int argc, char **argv) {
-    if ((argc != 2 && argc != 3) || (strcmp(argv[1], "short") && strcmp(argv[1], "long"))) return 2;
-    if (argc == 3 && strcmp(argv[2], "internal")) return 2;
-    const int long_mode = !strcmp(argv[1], "long");
+size_t mfx_picture(uint32_t *out, size_t capacity, int long_mode, int internal) {
+    if (!out || capacity < (long_mode ? MFX_LONG_WORDS : MFX_SHORT_WORDS)) return 0;
+    size_t used = 0;
     const uint32_t wait[] = {0x68000100};
     // Short format always enables ILDB. Long knows disable_deblocking_filter_idc=1.
     const uint32_t mode[5] = {0x70000003, 2 | (long_mode ? (1u<<17)|(1u<<8) : 1u<<9)};
@@ -31,7 +30,7 @@ int main(int argc, char **argv) {
     uint32_t bsp[10] = {0x70040008, [3]=2, [6]=2};
     address(bsp+1, 5);
     address(bsp+4, 6);
-    if (argc == 3) {
+    if (internal) {
         // Intel progressive AVC cache bases in 64-byte units. No external VA or MOCS.
         pipe[13] = 512u << 6;
         pipe[16] = 768u << 6;
@@ -56,7 +55,10 @@ int main(int argc, char **argv) {
     const uint32_t bsd[7] = {0x71280005,390,21,1u<<29,
                              0x88 | (long_mode ? (3u<<16)|4 : 0),0x80000003,0};
     const uint32_t flush[5] = {0x13000002}; // no QWord, final DW is padding
-#define EMIT(a) do { if (fwrite(a, sizeof(a), 1, stdout) != 1) return 1; } while (0)
+#define EMIT(a) do { \
+    if (sizeof(a)/4 > capacity-used) return 0; \
+    memcpy(out+used, a, sizeof(a)); used += sizeof(a)/4; \
+ } while (0)
     EMIT(wait); EMIT(mode); EMIT(wait); EMIT(surface); EMIT(pipe);
     EMIT(indirect); EMIT(bsp);
     if (!long_mode) EMIT(dpb);
@@ -69,5 +71,5 @@ int main(int argc, char **argv) {
     EMIT(direct);
     if (long_mode) EMIT(slice);
     EMIT(bsd); EMIT(flush);
-    return fflush(stdout) != 0;
+    return used;
 }

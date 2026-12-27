@@ -7,7 +7,8 @@
 // The factory requires this opt-in so system clients cannot select live IO.
 enum { XE_REPLAY = 0x58454156, XE_LIVE = 0x7d550001, XE_OFFLINE = 1,
        XE_RENDER = 0x3ea, XE_MFX = 0x3e9, XE_VEBOX = 0x3eb, XE_RAW = 0x72617762,
-       XE_LIMIT = 32, XE_BYTES = 8192 };
+       XE_LIMIT = 32, XE_BYTES = 8192, XE_P010_BYTES = 12288, XE_P010 = 0x78343230,
+       XE_WORD_COUNT = 2, XE_FIRST_WORD = 3 };
 typedef struct {
     uint32_t engines, ids[3], count;
     struct { uint32_t kind; uint64_t variant; } routes[0x24];

@@ -1,4 +1,49 @@
-# Stage 2g · XeVADriver 隔离宿主
+# Stage 2h · Media 13.00 HEVC 与 P010
+
+**离线命令布局、VT Main 参考解码、AVD 双引擎 MI 回读和临时打包通过。严格 dyld 审计仍失败。**
+仅面向 8086:7D55 / 25G342。真机仅使用既有 MI_STORE_DATA_IMM、MI_FLUSH_DW
+和 user_fence。未提交 HCP/MFX，未测试硬件解码、系统发现或白果对照。
+
+## 复验与证据
+
+在仓库根运行。前两条会实际提交 MI，第三条只构建和离线检查。
+
+```sh
+INTEL_MEDIA_SRC=/path/to/media-driver native-media/scripts/build_stage2_media.sh
+native-media/scripts/build_stage2_avd.sh
+native-media/scripts/stage_usb_media.sh
+```
+
+- [Intel 8d86c52 HCP](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_hcp_hwcmd_xe_lpm_plus.h)
+  和[同版 VDENC](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_vdenc_hwcmd_xe_lpm_plus.h)
+  作为独立 C++ 对照。设置 INTEL_MEDIA_SRC 后按字段填充官方结构，逐字比较整个输出，含保留位和默认值。
+  未设置时仅校验已固定的对照 SHA-256。PIPE_MODE_SELECT、SURFACE_STATE、
+  PIPE_BUF_ADDR_STATE、IND_OBJ_BASE_ADDR_STATE、PIC_STATE、SLICE_STATE、
+  BSD_OBJECT、VD_PIPELINE_FLUSH 依次为 7、5、121、29、41、13、3、2 DWORD。
+  Tile4 取 MOS_TILE_4_GMM=3，pitch 128，UV 行 64，输出、参考、码流及外部行缓存
+  的 MOCS 分别为 3、8、9、9。地址为合成的 48 位页对齐地址。仅验证固定图像的八条命令，
+  不证明资源尺寸、完整硬件初始化或可执行性。
+- 本机 run.B3VYNMss 使用上述 Intel 头文件，Main 和 Main10 各 221/221 DWORD，
+  仓库测试 7/7，四项故障增量为 0。build_stage2_media.sh 最终返回 2。
+  仅链接 IOKit 的空程序和真机宿主均加载相同 16 个匹配系统映像，additional.hits 为空。
+  直接依赖与导入检查通过，保留严格进程加载门槛。
+- [手写码流](vdbox/hevc_frame.py) 生成 6231 字节 VPS/SPS/PPS/IDR_W_RADL，
+  64×64 Main，四个 32×32 I_PCM CTU。VT 请求关闭硬件加速，硬件属性查询返回
+  -12900。截断样本返回 -12909，正常样本 Y=81、Cb=90、Cr=240，共 6144/6144。
+  Main10 只验命令布局及 x420 传输。
+- 私有 XE_REPLAY 离线 Schedule 使用 16×16 AVC 长格式、64×64 HEVC Main/Main10
+  固定模型。get_context 键 2 返回最近一次构造长度，键 3+i 读取 DWORD i。
+  真机分支不提供这些键。加 --offline 可单独运行 AVD 离线检查。
+- 2026-12-27 本机 avd.7UnsbKwJ，ASan/UBSan 无报错，release 离线 leaks 为 0。
+  VCS0、VECS0 各自通过线性 420v 8192/8192 和 x420 12288/12288 字节对比。
+  x420 使用 HEVC 1/0x800 上下文，双平面行距 128，UV 偏移 8192。
+  直接 PAT3 MAP_USERPTR 原页，核对 Y 首 4 字节、UV 首 8 字节及全部未写哨兵。
+  dispatch_faults=0x22、missed_irq=0、hang=1/2、stall=0/2 均无增量。
+- stage_usb_media.sh 在 /tmp/native-media-usb-stage/review.XXXXXXXX/ 独立构建并复验
+  plist、ad-hoc 签名、两个导出、直接依赖、路径函数返回 0 及 SHA256SUMS。
+  参阅 REVIEW.txt。脚本不安装、不写 USB，不触发真机提交。
+
+## Stage 2g · XeVADriver 隔离宿主
 
 **25G342 本机通过 AVD 表到 GT1 的 MI 传输验证。** 在仓库根运行
 `native-media/scripts/build_stage2_avd.sh`。脚本会实际提交 VCS0 和 VECS0。

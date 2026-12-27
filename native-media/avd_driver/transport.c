@@ -10,7 +10,7 @@
 
 #include "transport.h"
 
-enum { BATCH = 0x100000, IMAGE = 0x200000, Y_SIZE = 4096, SIZE = XE_BYTES };
+enum { BATCH = 0x100000, IMAGE = 0x200000 };
 struct xe_device {
     io_connect_t client;
     struct drm_xe_engine_class_instance targets[2];
@@ -130,9 +130,9 @@ xe_job *xe_submit(xe_device *d, unsigned index, IOSurfaceRef s) {
     const uint64_t done = 0x7d55000012345678ull + index;
     j->done = done;
     j->fence = (volatile uint64_t *)((char *)page + 128);
-    if (!media_batch(page, IMAGE, IMAGE + Y_SIZE, y, uv) ||
+    if (!media_batch(page, IMAGE, IMAGE + IOSurfaceGetBytesPerRowOfPlane(s, 0)*64, y, uv) ||
         !bind_pages(client, vm.vm_id, page, BATCH, 4096) ||
-        !bind_pages(client, vm.vm_id, base, IMAGE, SIZE)) goto fail;
+        !bind_pages(client, vm.vm_id, base, IMAGE, IOSurfaceGetAllocSize(s))) goto fail;
     struct drm_xe_sync sync = {.type = DRM_XE_SYNC_TYPE_USER_FENCE,
         .flags = DRM_XE_SYNC_FLAG_SIGNAL, .addr = BATCH + 128, .timeline_value = done};
     struct drm_xe_exec x = {.exec_queue_id = q.exec_queue_id, .num_syncs = 1,

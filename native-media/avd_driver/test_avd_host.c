@@ -7,13 +7,35 @@
 #include <stdbool.h>
 
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "%d: %s failed\n", __LINE__, #c); exit(1); } } while (0)
-enum { Y_SIZE = 4096, SIZE = XE_BYTES };
+#include "../vdbox/hevc_hcp.h"
+#include "../vdbox/xe_lpm.h"
+#include <CoreVideo/CVPixelBuffer.h>
+_Static_assert(XE_P010 == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, "x420");
 #include "../xe_media/nv12.h"
 
 static int32_t (*create)(avd_table **, const avd_input *, avd_info *);
 static int32_t (*destroy)(avd_table *);
 
-static void exercise(bool live, bool early) {
+static void check_batch(avd_table *a, void *d, void *ctx, bool hevc, bool ten) {
+    uint32_t words[MFX_LONG_WORDS];
+    REQUIRE(!mfx_picture(words, MFX_LONG_WORDS-1, 1, 0));
+    size_t n = hevc ? hevc_hcp(words, MFX_LONG_WORDS, (hcp_picture){
+        1ull << 32, ten ? 10u : 8u, ten ? MAIN10_BYTES : MAIN_BYTES}) :
+        mfx_picture(words, MFX_LONG_WORDS, 1, 0);
+    xe_param p = {.context=ctx, .key=XE_WORD_COUNT};
+    xe_parameter get = (xe_parameter)a->get_context;
+    REQUIRE(n && !get(d, &p) && p.value == n);
+    for (unsigned i = 0; i < n; ++i) {
+        p.key = XE_FIRST_WORD + i;
+        REQUIRE(!get(d, &p) && p.value == words[i]);
+    }
+    p.key++;
+    REQUIRE(get(d, &p) == 5);
+    printf("offline AVD %s %zu/%zu DWORD PASS\n",
+           hevc ? (ten ? "Main10" : "Main") : "AVC", n, n);
+}
+
+static void exercise(bool live, bool early, bool ten) {
     uint32_t service = live ? XE_LIVE : XE_OFFLINE, magic = XE_REPLAY;
     avd_input input = {.services = &service, .mask = 1};
     avd_info info;
@@ -43,6 +65,7 @@ static void exercise(bool live, bool early) {
         ptrs[i] = &desc[i];
         desc[i].width = desc[i].height = 64;
     }
+    if (!live) desc[0].width = desc[0].height = 16;
     avd_pointer_list descriptors = {.count=4, .items=ptrs};
     xe_init init = {&descriptors, ctx};
     desc[2].width = 7681;
@@ -83,11 +106,19 @@ static void exercise(bool live, bool early) {
     REQUIRE(((xe_release)a->release_raw)(d, 0) == 5);
     r.type = 5;
     REQUIRE(!((xe_alloc)a->allocate_raw)(d, &r));
-    IOSurfaceRef s = nv12();
+    IOSurfaceRef s = bi_planar(ten ? 2 : 1);
+    const size_t size = ten ? XE_P010_BYTES : XE_BYTES;
     CFIndex refs = CFGetRetainCount(s);
     xe_texture texture = {28, s};
     REQUIRE(((xe_import)a->allocate_resources)(d, &texture) == 5);
     texture.type = 14;
+    if (ten && !live) {
+        // x420 metadata cannot describe a one-byte luma layout.
+        IOSurfaceRef malformed = make_planes(1, XE_P010);
+        xe_texture bad = {14, malformed};
+        REQUIRE(((xe_import)a->allocate_resources)(d, &bad) == 5);
+        CFRelease(malformed);
+    }
     REQUIRE(!((xe_import)a->allocate_resources)(d, &texture));
     REQUIRE(((xe_import)a->allocate_resources)(d, &texture) == 5);
     REQUIRE(CFGetRetainCount(s) == refs + 1);
@@ -117,8 +148,9 @@ static void exercise(bool live, bool early) {
     entries[0].event = (void *)1;
     REQUIRE(a->query_status(d, &list) == 5 && entries[0].status == 3);
     uint8_t *base = IOSurfaceGetBaseAddress(s);
-    for (unsigned i = 0; i < (live ? 2u : 4u); i++) {
-        unsigned k = live && i ? 3 : i;
+    if (ten) REQUIRE(a->schedule(d, &commands, &outputs) == 5 && !token);
+    for (unsigned i = 0; i < (live ? 2u : ten ? 1u : 4u); i++) {
+        unsigned k = ten || (live && i) ? 3 : i;
         cmd.context = ctx[k];
         cmd.kind = desc[k].kind;
         cmd.variant = desc[k].variant;
@@ -126,7 +158,7 @@ static void exercise(bool live, bool early) {
         avd_command tail = cmd;
         cmd.next = live ? NULL : &tail;
         REQUIRE(!IOSurfaceLock(s, 0, NULL));
-        memset(base, 0xa5, SIZE);
+        memset(base, 0xa5, size);
         REQUIRE(!IOSurfaceUnlock(s, 0, NULL));
         REQUIRE(!a->schedule(d, &commands, &outputs) && token);
         cmd.next = NULL;
@@ -138,18 +170,21 @@ static void exercise(bool live, bool early) {
         entries[0].wait = 1;
         REQUIRE(!a->query_status(d, &list) && entries[0].status == 1 && entries[1].status == 1);
         entries[1] = entries[0];
-        if (!live) continue;
-        uint8_t expected[SIZE];
-        memset(expected, 0xa5, SIZE);
+        if (!live) {
+            if (cmd.kind == 1) check_batch(a, d, ctx[k], k == 3, ten);
+            continue;
+        }
+        uint8_t expected[XE_P010_BYTES];
+        memset(expected, 0xa5, size);
         uint32_t store = 0x24365870u + i;
         uint64_t post = 0x9182736455463728ull + i;
         memcpy(expected, &store, 4);
-        memcpy(expected + Y_SIZE, &post, 8);
+        memcpy(expected + (ten ? 8192 : 4096), &post, 8);
         REQUIRE(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
-        REQUIRE(base == IOSurfaceGetBaseAddress(s) && !memcmp(base, expected, SIZE));
+        REQUIRE(base == IOSurfaceGetBaseAddress(s) && !memcmp(base, expected, size));
         REQUIRE(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
-        printf("8086:7D55 GT1 %s Schedule -> QueryEvents test=%u wait=%u NV12 %d/%d store=%08x post=%016llx\n",
-               i ? "VECS0" : "VCS0", test, entries[0].status, SIZE, SIZE, store, post);
+        printf("8086:7D55 GT1 %s Schedule -> QueryEvents test=%u wait=%u %s %zu/%zu store=%08x post=%016llx\n",
+               i ? "VECS0" : "VCS0", test, entries[0].status, ten ? "P010" : "NV12", size, size, store, post);
     }
     if (early) {
         // The outstanding event owns the last driver reference to the surface.
@@ -184,10 +219,14 @@ int main(int argc, char **argv) {
     create = dlsym(h, "AVD_CreateAVDAccelerator");
     destroy = dlsym(h, "AVD_DestroyAVDAccelerator");
     REQUIRE(create && destroy);
-    if (argc == 3) exercise(true, false);
+    if (argc == 3) {
+        exercise(true, false, false);
+        exercise(true, false, true);
+    }
     else {
-        exercise(false, false);
-        exercise(false, true);
+        exercise(false, false, false);
+        exercise(false, false, true);
+        exercise(false, true, false);
         puts("offline 0x88 lifecycle, negative cases and early destroy PASS");
     }
     REQUIRE(!dlclose(h));

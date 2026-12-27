@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "transport.h"
+#include "../vdbox/hevc_hcp.h"
+#include "../vdbox/xe_lpm.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +19,8 @@ struct context {
     const methods *ops;
     driver *owner;
     avd_context_prefix desc;
+    uint32_t offline[MFX_LONG_WORDS];
+    size_t words;
     uint32_t value;
 };
 typedef struct { uint32_t id, sequence; } engine;
@@ -107,18 +111,19 @@ static int import_texture(void *handle, xe_texture *r) {
     driver *d = handle;
     if (!d || !r || !r->type || r->type > 27 || d->textures[r->type]) return 5;
     IOSurfaceRef s = r->surface;
-    if (!s || CFGetTypeID(s) != IOSurfaceGetTypeID() ||
-        IOSurfaceGetPixelFormat(s) != 0x34323076 || IOSurfaceGetPlaneCount(s) != 2 ||
-        IOSurfaceGetAllocSize(s) != XE_BYTES || IOSurfaceGetWidth(s) != 64 ||
+    if (!s || CFGetTypeID(s) != IOSurfaceGetTypeID()) return 5;
+    size_t scale = IOSurfaceGetPixelFormat(s) == XE_P010 ? 2 : 1;
+    if ((scale == 1 && IOSurfaceGetPixelFormat(s) != 0x34323076) || IOSurfaceGetPlaneCount(s) != 2 ||
+        IOSurfaceGetAllocSize(s) != (scale == 2 ? XE_P010_BYTES : XE_BYTES) || IOSurfaceGetWidth(s) != 64 ||
         IOSurfaceGetHeight(s) != 64) return 5;
     uint8_t *base = IOSurfaceGetBaseAddress(s);
     if (!base || ((uintptr_t)base & 4095)) return 5;
     for (unsigned i = 0; i < 2; i++)
-        if (IOSurfaceGetBaseAddressOfPlane(s, i) != base + i * 4096 ||
-            IOSurfaceGetBytesPerRowOfPlane(s, i) != 64 ||
+        if (IOSurfaceGetBaseAddressOfPlane(s, i) != base + i * 4096 * scale ||
+            IOSurfaceGetBytesPerRowOfPlane(s, i) != 64 * scale ||
             IOSurfaceGetWidthOfPlane(s, i) != (64u >> i) ||
             IOSurfaceGetHeightOfPlane(s, i) != (64u >> i) ||
-            IOSurfaceGetBytesPerElementOfPlane(s, i) != (1u << i)) return 5;
+            IOSurfaceGetBytesPerElementOfPlane(s, i) != (scale << i)) return 5;
     CFRetain(s);
     d->textures[r->type] = s;
     return 0;
@@ -152,6 +157,14 @@ static int execute(context *c, const avd_command *cmd, void **out) {
     if (d->device) {
         e->job = xe_submit(d->device, t->engine == XE_VEBOX, t->surface);
         if (!e->job) { free(e); return 1; }
+    } else if (c->desc.kind == 1) {
+        // Synthetic CPU-only fragments. Never exposed to the live transport.
+        const unsigned depth = IOSurfaceGetPixelFormat(t->surface) == XE_P010 ? 10 : 8;
+        c->words = c->desc.variant == 0x200 ?
+            mfx_picture(c->offline, MFX_LONG_WORDS, 1, 0) :
+            hevc_hcp(c->offline, MFX_LONG_WORDS, (hcp_picture){
+                1ull << 32, depth, depth == 10 ? MAIN10_BYTES : MAIN_BYTES});
+        if (!c->words) { free(e); return 5; }
     }
     e->source->sequence++;
     CFRetain(t->surface);
@@ -240,6 +253,12 @@ static int schedule(void *handle, avd_pointer_list *l, avd_pointer_list *out) {
             unsigned k = 1;
             while (k <= 27 && d->textures[k] != t->surface) k++;
             if (k > 27) return 5;
+            if (IOSurfaceGetPixelFormat(t->surface) == XE_P010 &&
+                (c->desc.kind != 1 || c->desc.variant != 0x800)) return 5;
+            if (!d->device && c->desc.kind == 1) {
+                unsigned side = c->desc.variant == 0x200 ? 16 : 64;
+                if (c->desc.width != side || c->desc.height != side) return 5;
+            }
             if (!selected[i]) selected[i] = m;
         }
         if (!selected[i]) return 4;
@@ -279,13 +298,21 @@ static int query(void *handle, avd_status_list *l) {
 }
 
 static int parameter(driver *d, xe_param *p, bool local, bool set) {
-    if (!d || !p || p->key != 1 || local != !!p->context) return 5;
+    if (!d || !p || local != !!p->context) return 5;
     uint32_t *value = &d->value;
     if (local) {
         context **slot = find(d, p->context);
         if (!slot || (*slot)->ops != &ops) return 4;
+        if (!set && !d->device && p->key >= XE_WORD_COUNT) {
+            context *c = *slot;
+            if (p->key == XE_WORD_COUNT) p->value = (uint32_t)c->words;
+            else if (p->key - XE_FIRST_WORD < c->words) p->value = c->offline[p->key - XE_FIRST_WORD];
+            else return 5;
+            return 0;
+        }
         value = &(*slot)->value;
     }
+    if (p->key != 1) return 5;
     if (set) *value = p->value;
     else p->value = *value;
     return 0;

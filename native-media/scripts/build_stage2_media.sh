@@ -14,7 +14,22 @@ cc=(clang -std=c11 -arch x86_64 -O2 -Wall -Wextra -Werror)
 src=${MESA_SRC:-/tmp/mesa-brw-src}/src
 xml=$src/intel/genxml
 python3 "$xml/gen_pack_header.py" --engines video --pack "$xml/gen125.xml" > "$out/gen125_pack.h"
-for tool in frame decode xe_lpm; do
+vdbox=native-media/vdbox
+"${cc[@]}" "$vdbox"/{mfx_cli,xe_lpm}.c -o "$out/xe_lpm"
+"${cc[@]}" "$vdbox"/{test_hcp,hevc_hcp}.c -o "$out/test_hcp"
+"$out/test_hcp" > "$out/hcp.bin"
+if [[ -n ${INTEL_MEDIA_SRC:-} ]]; then
+    agnostic=$INTEL_MEDIA_SRC/media_softlet/agnostic
+    clang++ -std=c++17 -Wall -Wextra -Werror -isystem "$agnostic/common/hw" \
+        -isystem "$agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox" \
+        "$vdbox/intel_hcp.cpp" -o "$out/intel_hcp"
+    "$out/intel_hcp" > "$out/intel.bin"
+    cmp "$out/intel.bin" "$out/hcp.bin"
+    echo 'Intel Xe_LPM_plus HCP + VD_PIPELINE_FLUSH Main 221/221 Main10 221/221 DWORD PASS'
+fi
+# Pinned output from intel_hcp.cpp against 8d86c52, including all reserved words.
+echo "bcb2acbafb131ffe4d706eb65aa6e55a34b2e741ee50f93e5c86ee4b4b0284c6  $out/hcp.bin" | shasum -a 256 -c -
+for tool in frame decode; do
     "${cc[@]}" "native-media/vdbox/$tool.c" -o "$out/$tool"
 done
 "${cc[@]}" -isystem "$out" -isystem "$src" -isystem "$xml" -isystem "$src/../include" \
@@ -36,10 +51,12 @@ python3 native-media/vdbox/verify.py "$out" ${INTEL_MEDIA_SRC:+"$INTEL_MEDIA_SRC
 "${cc[@]}" native-media/vdbox/vt_reference.c -framework VideoToolbox -framework CoreMedia \
     -framework CoreVideo -framework CoreFoundation -o "$out/vt_reference"
 "$out/vt_reference" < "$out/frame.264" | tee "$out/vt.log"
+python3 "$vdbox/hevc_frame.py" > "$out/frame.265"
+"$out/vt_reference" hevc < "$out/frame.265" | tee "$out/hevc.log"
 "${cc[@]}" -Iintelxe-mtl/kernel/IntelXe/uapi native-media/xe_media/media_engines_live.c \
     -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/media"
-otool -L "$out"/{test,frame,decode,reference,xe_lpm,vt_reference,media} | tee "$out/deps"
-nm -u "$out"/{test,frame,decode,reference,xe_lpm,vt_reference,media} > "$out/imports"
+otool -L "$out"/{test,test_hcp,frame,decode,reference,xe_lpm,vt_reference,media} | tee "$out/deps"
+nm -u "$out"/{test,test_hcp,frame,decode,reference,xe_lpm,vt_reference,media} > "$out/imports"
 deny='libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCompiler'
 if grep -Ei "$deny|_MTL" "$out/deps" "$out/imports"; then exit 1; fi
 cache=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h

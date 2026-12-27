@@ -55,7 +55,7 @@ static void run(struct drm_xe_engine_class_instance e, unsigned index) {
     struct drm_xe_exec_queue_create q = {.vm_id = vm.vm_id, .width = 1,
         .num_placements = 1, .instances = (uintptr_t)&e};
     request(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q);
-    IOSurfaceRef s = nv12();
+    IOSurfaceRef s = bi_planar(1);
     REQUIRE(!IOSurfaceLock(s, 0, NULL));
     uint8_t *base = IOSurfaceGetBaseAddress(s);
     REQUIRE(base && IOSurfaceGetBaseAddressOfPlane(s, 0) == base &&
