@@ -164,7 +164,7 @@ typedef struct {
     uint32_t ref_count;
 } md_node_t;
 
-enum { MAX_BODIES = 1024 };
+enum { MAX_BODIES = 2048 };
 
 typedef struct {
     nm_air_module_t *mod;
@@ -492,7 +492,7 @@ static bool handle_metadata_record(decoder_t *d, uint32_t code, const uint64_t *
 static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *ops, uint32_t nops) {
     uint32_t cur = d->mod->value_count;
     if (code == 1) {
-        if (nops != 1 || !ops[0] || ops[0] > 4096) return false;
+        if (nops != 1 || !ops[0] || ops[0] > 16384) return false;
         d->mod->block_count = ops[0];
         return true;
     }
@@ -629,7 +629,8 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
     if (code == 6 || code == 7 || code == 8 || code == 26 || code == 27) {
         // A forward first operand carries an extra type ID. The relative
         // offset is modulo 2^32. Other operands have an implied type.
-        bool forward = (code == 8 || code == 6 || code == 7) && nops == (code == 6 ? 3u : 4u) && ops[0] > cur;
+        bool forward = (code == 26 && (nops == 3 || nops == 4) && ops[0] > cur) ||
+                       ((code == 8 || code == 6 || code == 7) && nops == (code == 6 ? 3u : 4u) && ops[0] > cur);
         uint32_t explicit_type = forward ? ops[1] : 0;
         uint64_t normalized[3];
         if (forward) {

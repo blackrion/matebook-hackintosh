@@ -27,6 +27,7 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
         const nm_metallib_fn_t *f = nm_metallib_find(&lib, kind >= QC_FLOAT ?
             (i ? (kind == QC_UINT ? "read_surf_frag_rg_uint" : "read_surf_frag") : "read_surf_vert") :
             kind == STENCIL ? (i ? "mask_fs" : "mask_vs") :
+            (kind == YUV8 || kind == YUV10) ? (i ? "yuv_fs" : "yuv_vs") :
             kind == HDR_MIP ? (i ? "hdr_fs" : "hdr_vs") :
             kind == QC_EDR ? (i ? "edr_scale_lph" : "std_vert1_lph") :
             kind == QC_AXIAL ? (i ? "axial_shading_frag_lph" : "std_vert1_lph") :
@@ -189,7 +190,7 @@ static bool compile_library(const char *path, bool textured, bool layers, enum s
         if ((mask & required) != required) ok = false;
         if (!ok) snprintf(err,sizeof(err),"unexpected layer bindings or AIR control flow");
     }
-    if (ok) ok = nm_compile_render_with_fetch(&m[0], &m[1], fetch, p);
+    if (ok) ok = nm_compile_render_options(&m[0], &m[1], fetch, false, kind==YUV8 || kind==YUV10, p);
     if (ok && upper) {
         // Specialize only the decoded resource slots. The AIR bytes stay immutable.
         for (unsigned stage=0; stage<2; stage++)
@@ -264,7 +265,7 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
                 goto done;
         }
     }
-    if (textured && kind != HDR_MIP) {
+    if (textured && kind != HDR_MIP && !test->yuv) {
         for (unsigned y = 0; y < TEX_SIDE; y++)
             for (unsigned x = 0; x < TEX_SIDE; x++)
                 ((uint32_t *)(image + TEX))[y * TEX_SIDE + x] = test->texel(x, y);
@@ -285,9 +286,9 @@ static int run_render_scene(const char *path, bool textured, bool offline, const
     }
     if (test->uniforms)
         for (unsigned i=0; i<test->draws; i++) test->uniforms(image,i);
-    for (unsigned target = 0; target < (textured && kind == LOCAL ? 2u : 1u); target++) {
+    for (unsigned target = 0; target < (textured && (kind == LOCAL || test->yuv) ? 2u : 1u); target++) {
         bool tiled = target == 1;
-        if (!textured || (tiled && !test->uniforms)) {
+        if (!textured || (tiled && !test->uniforms && !test->yuv)) {
             for (unsigned i = RT; i < BYTES; i += 4)
                 *(uint32_t *)(image + i) = textured ? test->background(tiled) : SENTINEL;
         }

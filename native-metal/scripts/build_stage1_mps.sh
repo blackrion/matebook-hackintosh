@@ -16,6 +16,22 @@ if [[ -n ${NM_MPS_RETRY:-} ]]; then
 fi
 unset NM_MPS_RETRY
 log=${NM_MPS_LOG:-$out/mps.log}
-NM_MPS=1 "$out/mps" "${files[@]}" > "$log"
+# The child owns the per-entry alarms. Bound the entire process group too.
+NM_MPS=1 python3 - "$out/mps" "${files[@]}" > "$log" <<'PYSCAN'
+import os, signal, subprocess, sys, time
+
+start = time.monotonic()
+scan = subprocess.Popen(sys.argv[1:], start_new_session=True)
+try:
+    status = scan.wait(timeout=179)
+finally:
+    try:
+        os.killpg(scan.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    scan.wait()
+    print(f"Seven-library scan {time.monotonic()-start:.2f}s", file=sys.stderr)
+sys.exit(status)
+PYSCAN
 tail -12 "$log"
 python3 native-metal/tests/check_mps.py "$log" ${NM_MPS_BASELINE:+"$NM_MPS_BASELINE"}

@@ -804,3 +804,62 @@ OneSweep 采用离线 u8 步长回调、组合的设备与线程组内存屏障�
 最终独立复测 onesweep_scatter 用时 14.470 秒（含进程启动及七库遍历），ISA 722352 B。并发负载下也观察到 18 秒超时。两轮中原先通过后超时的入口去重后共 30 个，与 onesweep_histogram（106176 B）串行复测，按序号和名称核对 31/31。未发现原通过项回退，进程表确认扫描无残留。LICM 调整后做了定向复测，表中全扫数字保留原始记录。
 
 快速回归 20/20，引用与资产单测 7/7。归档创建器在两个冷进程产生逐字节相同的文件。严格编译、依赖和符号审计通过。快速回归的 170 次计数器检查及整个任务首尾比较均通过。stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，粘滞位无法识别同一位重复置位。全部为本机独立进程及离线结果，未做白果对照。
+
+## Stage 1.2t · 双平面视频采样、LU 列缩放与 MPS 第二轮
+
+在仓库根目录运行。计数器默认要求 dispatch_faults 为零。本机已确认本次启动的历史值为 0x22，只有基线相同时才设置下面的环境变量。
+
+```sh
+python3 native-metal/tests/check_counters.py --sample
+export NM_EXPECT_DISPATCH_FAULTS=0x22
+bash native-metal/scripts/build_stage1_yuv_mps.sh
+bash native-metal/scripts/regress_stage1_fast.sh
+```
+
+### 256 × 256 双平面 IOSurface → RCS0
+
+[输入与 CPU 参考](xe_submit/yuv_live.c)用 IOSurfaceCreate 分配 420v 和 x420。两个平面共享一次 MAP_USERPTR，UV 起点前留出 4096 B，填充区写入 0xcd。逐平面核对实际地址、行距、尺寸和元素宽度后，ISL 以两个独立纹理视图绑定同一分配。[片元程序](tests/yuv.metal)由 xcrun metal 编译，两个版本均为 976 B Xe ISA。按像素中心最近邻采样，NV12 使用 R8/RG8 UNORM 和 BT.709，P010 使用 R16/RG16 UNORM 和 BT.2020 非恒定亮度矩阵，10 位码值存于高 10 位。两者都按视频范围处理。
+
+输出直接写入另一个 IOSurface。BGRA8 使用线性布局，RGB10A2 使用不透明 IOSurface 存储与 Tile4 硬件布局。CPU 从坐标重新生成码值，使用双精度 Kr/Kb 公式计算参考值，独立寻址 Tile4。RGB 每通道最多允许 1 个目标码值，alpha 必须精确全满。25G342、8086:7D55 单次结果如下。
+
+| 输入 | Y/UV 行距 B | UV 偏移 B | 输出 | 完全相同像素 | 容差内像素 | 最大误差 | EXEC 至 fence |
+|---|---:|---:|---|---:|---:|---:|---:|
+| NV12 | 320/384 | 86016 | BGRA8 | 65159 | 65536 | 1 | 747 µs |
+| NV12 | 320/384 | 86016 | RGB10A2 Tile4 | 64179 | 65536 | 1 | 468 µs |
+| P010 | 576/640 | 151552 | BGRA8 | 65153 | 65536 | 1 | 969 µs |
+| P010 | 576/640 | 151552 | RGB10A2 Tile4 | 64073 | 65536 | 1 | 774 µs |
+
+另做 CPU 负对照，将 P010 码值低两位截断后再计算 RGB10A2，46258 个像素与完整参考相差超过 2 个码值，最大差 10。该图案能检出直接截断到 8 位的路径。
+
+零拷贝范围为 CPU 生成视频图案之后到 RCS0 写出为止，无中间纹理上传或 CPU 重排。没有接入解码器、跨进程共享、WindowServer、面板扫描输出、HDR 传递函数或 120 Hz 帧节奏验证。
+
+### 原版 MPSMatrix 计算
+
+[CCS0 测试](xe_submit/compute_live.h)校验系统 MPSMatrix.framework 的 MPSMatrixLUColumnScale AIR SHA-256，原样解码并生成 SIMD16 ISA 768 B。矩阵共 2031 行，行距 8 B，主元 −4，列元素取正负可精确表示的二进制小数。4096 个线程执行带边界判断的原位除法。CPU 逐位核对 2030 个缩放值、主元和 2065 个行间及尾部保护值，4096/4096，max_err=0。单次提交 34 µs，等待 84 µs，合计 118 µs，包含主机开销。没有验证完整 LU 分解或系统 MPS API 调度。
+
+### MPS 离线覆盖
+
+沿用 1.2s 的七库和序号。完整扫描用独立进程组，179 秒截止，10 个工作进程，单入口解码与编译各限 2 秒。独立串行复测仍为解码 2 秒、编译 18 秒。下例中的 before.log 指 1.2s 原始日志。复测时使用比较输出中的 NM_MPS_RETRY 序号列表。
+
+```sh
+NM_MPS_BASELINE=/tmp/before.log NM_MPS_LOG=/tmp/after.log bash native-metal/scripts/build_stage1_mps.sh | tee /tmp/mps-summary.log
+retry=$(sed -n 's/^NM_MPS_RETRY=//p' /tmp/mps-summary.log)
+if [ -n "$retry" ]; then
+    NM_MPS_RETRY="$retry" bash native-metal/scripts/build_stage1_mps.sh > /tmp/retry.log
+    python3 native-metal/tests/check_mps.py /tmp/after.log /tmp/before.log /tmp/retry.log
+fi
+```
+
+基线首错前五类为内联深度或指令预算 31、协作张量尺寸 30、ALLOCA 29、PHI 14、AGX edgecheck 11。扩展 extractvalue 前向引用解码，放宽函数体和基本块数量上限。仅启用离线 strided_callbacks 的 CS 将内联预算提高至 20 万条，深度仍限 16。补齐有界非易失 memcpy、整数原子 OR、前导零计数、布尔向量转换、子组操作和部分纹理变体。ISA 缓存及二进制归档 ABI 升至 5。内联后会暴露更深层的 AGX 操作，首错消失不保证编译成功。保留协作张量、超大私有分配、宽向量 PHI 和 AGX 专用指令的失败检查。
+
+| 单次扫描，3378 个 CS | AIR | 非超时失败 | 超时 | ISA | 扫描耗时 |
+|---|---:|---:|---:|---:|---:|
+| 1.2s 留存完整日志 | 3360 | 254 | 431 | 2693 | 150.78 s |
+| 1.2t 首轮 | 3365 | 220 | 437 | 2721 | 152.20 s |
+| 1.2t 最终，与快速回归并行 | 3365 | 205 | 446 | 2727 | 160.24 s |
+
+最终库导出 4445/4445。全扫 444 个编译超时、2 个解码超时。基线通过的 2693 项中 2687 项直接通过，另外 6 项超时后按序号与名称串行复验 6/6，未发现原通过项回退。40 个新增 ISA 含 13 个旧超时和 27 个旧非超时失败。原 254 项另有 22 项转为超时，205 项仍失败。复测不并入全扫。剩余首错前五类为协作张量尺寸 30、ALLOCA 29、AGX edgecheck 26、PHI 14、AGX wide.edgecheck 13。抽查 mps_gather_qvm_n_float，edgecheck 返回的 i16 直接参与带掩码的全局读取。mps_gather_qmm_rhs_t_float_16 的张量大小调用还含运行时参数。未将这些操作替换为常量或无掩码读取。离线 ISA 统计不代表数值验收。
+
+对 22 个原非超时失败转超时项另做复测。串行批次触及 179 秒上限后改为独立进程逐条留存结果，最多并行 5 项。7 项生成 ISA，13 项仍在编译 18 秒时超时，scan_max 与 scan_min 解码成功后分别停在 air.max.s.i64 与 air.min.s.i64。合计有 34/254 项在全扫或复测中生成过 ISA。
+
+快速回归 21/21，引用与资产单测 7/7。C 和 Metal 使用 -Wall -Wextra -Werror，动态依赖、符号与运行时映像审计通过。真机提交 fence 上限 2 秒。184 次计数器核查均为 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量为零。粘滞位无法识别同位重复置位。

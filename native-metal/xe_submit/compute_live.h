@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "compute_batch.h"
+#include <CommonCrypto/CommonDigest.h>
 #include "../air/direct.h"
 
 static bool mps_contract(const nm_air_module_t *m, bool fill) {
@@ -24,7 +25,8 @@ typedef void (*group_reference)(float *input, float *reference, unsigned groups,
 
 static int run_compute(int argc, char **argv, group_reference reduce, group_reference histogram) {
     bool fill = argc == 3 && !strcmp(argv[1],"--mps-fill");
-    bool mps = fill || (argc == 3 && !strcmp(argv[1],"--mps-copy"));
+    bool lu = argc == 3 && !strcmp(argv[1],"--mps-lu");
+    bool mps = lu || fill || (argc == 3 && !strcmp(argv[1],"--mps-copy"));
     bool stack = argc == 3 && !strcmp(argv[1],"--stack");
 #ifdef NM_ARGBUF
     const bool argbuf = true;
@@ -36,7 +38,7 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
 #ifdef NM_SIMDGROUP
     const char *entry = "simdgroup_ops";
 #else
-    const char *entry = argbuf ? "arg_scale" : histogram ? "atomic_hist" : reduce ? "slm_reduce" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
+    const char *entry = argbuf ? "arg_scale" : histogram ? "atomic_hist" : reduce ? "slm_reduce" : lu ? "MPSMatrixLUColumnScale" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
 #endif
     const char *path = (argc > 1) ? argv[argc-1] : "/tmp/native-metal-proto/vec_add.metallib";
     enum { N = 4096 };
@@ -96,7 +98,17 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
                 a->fields[i].pointer!=(i<2) || a->fields[i].size!=(i<2 ? 8u : 4u)) return 1;
         printf("AIR64 Args buffer(0) size=24 align=8 offsets=0,8,16,20 src=%llx dst=%llx\n",VA_B,VA_C);
     }
-    if (mps && !mps_contract(&mod,fill)) return 1;
+    if (lu) {
+        // Pin the complete 25G342 AIR, including buffer indices and byte-stride ABI.
+        static const unsigned char expected[CC_SHA256_DIGEST_LENGTH] = {
+            0x1a,0x2f,0x7e,0x70,0xf2,0x27,0xdf,0x29,0x0d,0x90,0xa4,0xc5,0xe2,0x62,0xcd,0x05,
+            0xe5,0x14,0xe5,0x97,0xb5,0x3c,0x7b,0x6e,0x6c,0x32,0xb4,0xd2,0x69,0xe8,0x7a,0x56
+        };
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        if (fn->bitcode_size > UINT32_MAX ||
+            !CC_SHA256(fn->bitcode,(CC_LONG)fn->bitcode_size,digest) ||
+            memcmp(digest,expected,sizeof(digest))) return 1;
+    } else if (mps && !mps_contract(&mod,fill)) return 1;
     nm_air_module_t targets[2] = {0};
     if (dispatch) {
         for (unsigned i=0; i<2; i++) {
@@ -253,7 +265,17 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
     if (reduce) reduce(p_a,reference,GROUPS_X,LOCAL_X);
 #endif
     const uint16_t length = N-17;
-    if (mps) {
+    enum { ROWS = N/2-17 };
+    if (lu) {
+        const uint32_t params[] = {ROWS,1,2*sizeof(float)};
+        memcpy(p_a,params,sizeof(params));
+        // Interleave untouched padding with a strided in-place column.
+        for (unsigned i=0; i<N; i++) {
+            float input = i ? ((int)((i*4051u) & (N-1))-2048)*0.03125f+0.015625f : -4.f;
+            p_c[i] = input;
+            reference[i] = i && !(i&1) && i/2 < ROWS ? input / -4.f : input;
+        }
+    } else if (mps) {
         memcpy(p_a,&length,sizeof(length));
         for (unsigned i=0; i<N; i++) {
             p_b[i] = ((int)((i*4051u) & (N-1))-2048) * 0.03125f + 0.015625f;
@@ -419,7 +441,8 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
            (unsigned long long)fence_val, (unsigned long long)postsync_val);
     printf("  verify       : %u/%u exact matches (mismatches=%u, max_err=%g)\n",
            N - mismatches, N, mismatches, max_err);
-    if (mps && !mismatches) printf("  bitwise      : %u overwritten, %u tail sentinels intact\n",length,N-length);
+    if (lu && !mismatches) printf("  LU column    : %u scaled, pivot and %u guards intact\n",ROWS-1,N-ROWS);
+    else if (mps && !mismatches) printf("  bitwise      : %u overwritten, %u tail sentinels intact\n",length,N-length);
     printf("  timings_ms   : compile=%.3f submit=%.3f gpu_wait=%.3f teardown=%.3f\n",
            compile_ms, t_sub1 - t_sub0, t_done - t_sub1, t_rel1 - t_rel0);
 

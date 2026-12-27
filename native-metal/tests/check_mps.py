@@ -6,7 +6,7 @@ import re
 import sys
 
 
-def census(path):
+def census(path, *, partial=False):
     kernels, exports = [], []
     for line in Path(path).read_text().splitlines():
         match = re.fullmatch(r"CS (\S+)(?: \[imageblock\])? AIR=([01]) NIR=([01]) ISA=(\d+)B ?(.*)", line)
@@ -19,12 +19,12 @@ def census(path):
         match = re.match(r"library (\S+) visible AIR=([01])", line)
         if match:
             exports.append((match[1], int(match[2])))
-    if len(kernels) != 3378 or len(exports) != 4445:
+    if not partial and (len(kernels) != 3378 or len(exports) != 4445):
         sys.exit(f"Incomplete MPS scan {len(kernels)} kernels, {len(exports)} exports")
     return kernels, exports
 
 
-def check(path, baseline=None):
+def check(path, baseline=None, retry=None):
     kernels, exports = census(path)
     timeouts = Counter(row[4] for row in kernels if row[4].startswith("timeout "))
     print("Timeouts (excluded from ISA)", sum(timeouts.values()), dict(timeouts))
@@ -48,6 +48,16 @@ def check(path, baseline=None):
         print("Previously successful ISA now timed out", len(expired))
         if expired:
             print("NM_MPS_RETRY=," + ",".join(map(str, expired)) + ",")
+        if retry:
+            # Preserve full-scan numbers. Retry logs must contain exactly the
+            # requested entries, in library order, including duplicate names.
+            retried, _ = census(retry, partial=True)
+            if len(retried) != len(expired):
+                sys.exit(f"Expected {len(expired)} retries, got {len(retried)}")
+            for index, row in zip(expired, retried):
+                if row[0] != previous[index-1][0] or not row[3]:
+                    sys.exit(f"Failed MPS retry at {index}: {row}")
+            print(f"Original ISA revalidated {len(retried)}/{len(expired)} retries")
         print("New ISA by first failure", sum(gains.values()), gains.most_common(10))
     # BR subop is a basic-block number, not an opcode. Group visible
     # references by linkage contract rather than by each exported name.
@@ -65,7 +75,9 @@ def check(path, baseline=None):
         sys.exit("MPS compiler terminated by signal")
     required = {"generate_keypoint_list", "batchNormSimpleBufferCopy", "batchNormSimpleBufferFillFloat",
                 "equalize_bins_1x1_rgba_image", "ndArrayIdentityComplexF32", "canny_trace_edges",
-                "NDArrayGridSampleInputGradient", "single_pass_scan_float_float"}
+                "NDArrayGridSampleInputGradient", "single_pass_scan_float_float",
+                "MPSMatrixLUColumnScale", "gradientNormalize_lines", "generateDistances",
+                "k1xNRGBA1X6Yf", "kNx1RGBA6X1Yh", "ndArrayPadGradient", "MPSCNNMath_Arithmetic"}
     # Verify shared-pointer PHIs on a short kernel. Also track the large
     # convolution explicitly when it exhausts the per-entry budget.
     convolution = next(row for row in kernels if row[0] == "cnnConvArray_1xIn_8xOut_1_1")

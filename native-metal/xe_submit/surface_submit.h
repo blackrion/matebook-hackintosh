@@ -46,6 +46,7 @@ typedef struct {
     void (*init_target)(void *);
     const uint8_t *resolve_commands;
     bool compute_resolve;
+    IOSurfaceRef yuv;
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -86,7 +87,7 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     bool bound = false;
     unsigned imported = 0, targets = copy ? 3 : test->verify_mrt ? 2 : 1;
     // The IOSurface occupies the entire RT range. No shadow GEM backing.
-    const unsigned bo_size = textured && (!tiled || test->uniforms) ? RT : BYTES;
+    const unsigned bo_size = textured && (!tiled || test->uniforms || test->yuv) ? RT : BYTES;
     IOSurfaceRef io[3] = {0};
     void *pixels[3] = {0};
     if ((copy && (bo_size != RT || compute || tiled || test->verify_mrt)) ||
@@ -134,6 +135,12 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
         imported++;
         printf("IOSurface id=%u pitch=%zu MAP_USERPTR\n", IOSurfaceGetID(io[j]),
                IOSurfaceGetBytesPerRow(io[j]));
+    }
+    if (test->yuv) {
+        void *base = IOSurfaceGetBaseAddress(test->yuv);
+        if (imported != 1 || !base || ((uintptr_t)base & 4095) ||
+            IOSurfaceGetAllocSize(test->yuv) < RT_BYTES || bind_surface(vm.vm_id,base,1)) goto done;
+        imported++;
     }
     if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q)) { perror("EXEC_QUEUE_CREATE"); goto done; }
     volatile uint64_t *sync = (volatile uint64_t *)(mem + SYNC);
