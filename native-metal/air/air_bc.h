@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    NM_TY_VOID = 0,
+    NM_TY_FLOAT,
+    NM_TY_HALF,
+    NM_TY_INT,
+    NM_TY_PTR,
+    NM_TY_FUNC,
+    NM_TY_VECTOR,
+    NM_TY_OTHER,
+} nm_bc_type_kind_t;
+
+typedef struct {
+    nm_bc_type_kind_t kind;
+    uint32_t bits;          // INT width (e.g. 32, 64) or VECTOR lanes
+    uint32_t elem_type;     // PTR pointee, VECTOR elem, or FUNC return type
+    uint32_t addr_space;    // PTR address space (1=device, 2=constant, 3=threadgroup)
+    uint32_t param_start;   // FUNC param type indices in module.func_params[]
+    uint32_t param_count;
+} nm_bc_type_t;
+
+typedef enum {
+    NM_ARG_UNKNOWN = 0,
+    NM_ARG_BUFFER,
+    NM_ARG_THREAD_POSITION_IN_GRID,
+    NM_ARG_THREADGROUP_POSITION_IN_GRID,
+    NM_ARG_THREAD_POSITION_IN_THREADGROUP,
+} nm_air_arg_kind_t;
+
+typedef struct {
+    nm_air_arg_kind_t kind;
+    uint32_t param_index;   // LLVM function argument ordinal
+    uint32_t buffer_index;  // [[buffer(N)]] location index
+    uint32_t addr_space;
+    bool writable;          // air.read_write or air.write
+    uint32_t type_id;       // LLVM type ID of parameter
+} nm_air_arg_t;
+
+typedef enum {
+    NM_OP_CAST = 1,
+    NM_OP_GEP,
+    NM_OP_LOAD,
+    NM_OP_STORE,
+    NM_OP_BINOP,
+    NM_OP_RET,
+} nm_bc_op_kind_t;
+
+typedef struct {
+    nm_bc_op_kind_t kind;
+    uint32_t dst_val;       // SSA value ID produced (0 for STORE/RET)
+    uint32_t dst_type;      // Type ID of dst_val (or element type for GEP)
+    uint32_t subop;         // LLVM BINOP/CAST opcode
+    uint32_t op0;           // Value ID (base ptr / lhs / cast src)
+    uint32_t op1;           // Value ID (index / rhs / store val)
+    uint32_t flags;         // Fast-math flags or inbounds
+} nm_bc_inst_t;
+
+typedef struct {
+    bool is_const;
+    uint32_t type_id;
+    int64_t const_i64;
+} nm_bc_value_t;
+
+typedef struct {
+    char kernel_name[128];
+    nm_bc_type_t *types;
+    uint32_t type_count;
+    uint32_t *func_params;
+    uint32_t func_param_count;
+
+    uint32_t kernel_fn_val_id;
+    uint32_t kernel_fn_type_id;
+    uint32_t kernel_param_count;
+    uint32_t first_param_val_id; // SSA value ID of param 0 inside FUNCTION_BLOCK
+
+    nm_air_arg_t *args;
+    uint32_t arg_count;
+
+    nm_bc_value_t *values;       // Module-level values + function params + inst results
+    uint32_t value_count;
+
+    nm_bc_inst_t *insts;
+    uint32_t inst_count;
+} nm_air_module_t;
+
+// Decode an unwrapped AIR LLVM bitcode buffer (starting with "BC\xC0\xDE") for `entry_name`
+// (or first !air.kernel if entry_name == NULL). Zero libLLVM dependency.
+bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
+                      nm_air_module_t *out, char *err, size_t err_cap);
+void nm_air_module_dispose(nm_air_module_t *mod);
+
+#ifdef __cplusplus
+}
+#endif

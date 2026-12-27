@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: MIT
+#include "air_bc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    BC_BLK_BLOCKINFO = 0,
+    BC_BLK_MODULE    = 8,
+    BC_BLK_CONSTANTS = 11,
+    BC_BLK_FUNCTION  = 12,
+    BC_BLK_METADATA  = 15,
+    BC_BLK_TYPE      = 17,
+    BC_BLK_STRTAB    = 23,
+};
+
+enum {
+    BC_ENC_LITERAL = 0,
+    BC_ENC_FIXED   = 1,
+    BC_ENC_VBR     = 2,
+    BC_ENC_ARRAY   = 3,
+    BC_ENC_CHAR6   = 4,
+    BC_ENC_BLOB    = 5,
+};
+
+typedef struct {
+    uint8_t enc;
+    uint32_t arg;
+} abbrev_field_t;
+
+typedef struct {
+    uint32_t count;
+    abbrev_field_t fields[64];
+} abbrev_t;
+
+typedef struct {
+    abbrev_t *items;
+    uint32_t count;
+    uint32_t cap;
+} abbrev_list_t;
+
+typedef struct {
+    const uint8_t *buf;
+    size_t pos;  // bit offset
+    size_t end;  // total bits
+    bool err;
+} bitreader_t;
+
+static uint64_t br_read(bitreader_t *br, unsigned width) {
+    if (width == 0) return 0;
+    if (width > 64 || br->pos + width > br->end) {
+        br->err = true;
+        return 0;
+    }
+    uint64_t out = 0;
+    for (unsigned i = 0; i < width; ++i) {
+        size_t p = br->pos++;
+        uint64_t b = (uint64_t)((br->buf[p >> 3] >> (p & 7)) & 1u);
+        out |= (b << i);
+    }
+    return out;
+}
+
+static uint64_t br_vbr(bitreader_t *br, unsigned width) {
+    if (width < 2 || width > 32) {
+        br->err = true;
+        return 0;
+    }
+    uint64_t out = 0;
+    unsigned shift = 0;
+    uint64_t cont = 1ull << (width - 1);
+    uint64_t mask = cont - 1;
+    for (;;) {
+        uint64_t piece = br_read(br, width);
+        if (br->err) return 0;
+        if (shift < 64) {
+            out |= (piece & mask) << shift;
+        }
+        if ((piece & cont) == 0) return out;
+        shift += (width - 1);
+        if (shift >= 64) {
+            br->err = true;
+            return 0;
+        }
+    }
+}
+
+static void br_align32(bitreader_t *br) {
+    size_t rem = br->pos & 31u;
+    if (rem) {
+        size_t skip = 32u - rem;
+        if (br->pos + skip > br->end) {
+            br->err = true;
+            br->pos = br->end;
+        } else {
+            br->pos += skip;
+        }
+    }
+}
+
+static uint64_t br_decode_scalar(bitreader_t *br, const abbrev_field_t *f) {
+    static const char kChar6[65] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+    switch (f->enc) {
+    case BC_ENC_LITERAL: return f->arg;
+    case BC_ENC_FIXED:   return br_read(br, f->arg);
+    case BC_ENC_VBR:     return br_vbr(br, f->arg);
+    case BC_ENC_CHAR6:   return (uint64_t)(unsigned char)kChar6[br_read(br, 6) & 63u];
+    default:
+        br->err = true;
+        return 0;
+    }
+}
+
+static bool abbrev_list_push(abbrev_list_t *list, const abbrev_t *a) {
+    if (list->count == list->cap) {
+        uint32_t ncap = list->cap ? list->cap * 2 : 16;
+        abbrev_t *n = (abbrev_t *)realloc(list->items, ncap * sizeof(*n));
+        if (!n) return false;
+        list->items = n;
+        list->cap = ncap;
+    }
+    list->items[list->count++] = *a;
+    return true;
+}
+
+static bool parse_abbrev_def(bitreader_t *br, abbrev_t *out) {
+    memset(out, 0, sizeof(*out));
+    uint64_t n = br_vbr(br, 5);
+    if (br->err || n == 0 || n > 64) return false;
+    out->count = (uint32_t)n;
+    for (uint32_t i = 0; i < out->count; ++i) {
+        uint64_t is_lit = br_read(br, 1);
+        if (is_lit) {
+            out->fields[i].enc = BC_ENC_LITERAL;
+            out->fields[i].arg = (uint32_t)br_vbr(br, 8);
+        } else {
+            uint64_t enc = br_read(br, 3);
+            out->fields[i].enc = (uint8_t)enc;
+            if (enc == BC_ENC_FIXED || enc == BC_ENC_VBR) {
+                out->fields[i].arg = (uint32_t)br_vbr(br, 5);
+            }
+        }
+        if (br->err) return false;
+    }
+    return true;
+}
+
+typedef enum {
+    MD_NONE = 0,
+    MD_STRING,
+    MD_VALUE,
+    MD_NODE,
+} md_kind_t;
+
+typedef struct {
+    md_kind_t kind;
+    size_t str_offset;
+    uint32_t str_len;
+    uint32_t val_type;
+    uint32_t val_id;
+    uint32_t ref_start;
+    uint32_t ref_count;
+} md_node_t;
+
+typedef struct {
+    nm_air_module_t *mod;
+    abbrev_list_t blockinfo[32];
+
+    uint32_t type_cap;
+    uint32_t func_param_cap;
+    uint32_t val_cap;
+    uint32_t inst_cap;
+    uint32_t arg_cap;
+
+    // Metadata storage (module-level only; function-local MD ignored)
+    md_node_t *md;
+    uint32_t md_count, md_cap;
+    uint32_t *md_refs;
+    uint32_t md_ref_count, md_ref_cap;
+    char *md_strbuf;
+    size_t md_str_len, md_str_cap;
+
+    char pending_named_md[128];
+    uint32_t air_kernel_md_nodes[16];
+    uint32_t air_kernel_md_count;
+
+    // Scratch operand buffer
+    uint64_t *ops;
+    uint32_t ops_cap;
+
+    // Current constants type
+    uint32_t const_cur_type;
+    // Module-level function counter & first function body decoded
+    uint32_t module_val_count;
+    bool decoded_kernel_body;
+    const char *want_entry;
+    char *err;
+    size_t err_cap;
+} decoder_t;
+
+static void dec_err(decoder_t *d, const char *msg) {
+    if (d->err && d->err_cap && d->err[0] == '\0') {
+        snprintf(d->err, d->err_cap, "%s", msg);
+    }
+}
+
+static bool ensure_ops(decoder_t *d, uint32_t need) {
+    if (need <= d->ops_cap) return true;
+    uint32_t ncap = d->ops_cap ? d->ops_cap : 64;
+    while (ncap < need) ncap *= 2;
+    uint64_t *n = (uint64_t *)realloc(d->ops, ncap * sizeof(*n));
+    if (!n) return false;
+    d->ops = n;
+    d->ops_cap = ncap;
+    return true;
+}
+
+static bool push_type(decoder_t *d, const nm_bc_type_t *t) {
+    if (d->mod->type_count == d->type_cap) {
+        uint32_t ncap = d->type_cap ? d->type_cap * 2 : 32;
+        nm_bc_type_t *n = (nm_bc_type_t *)realloc(d->mod->types, ncap * sizeof(*n));
+        if (!n) return false;
+        d->mod->types = n;
+        d->type_cap = ncap;
+    }
+    d->mod->types[d->mod->type_count++] = *t;
+    return true;
+}
+
+static bool push_func_param(decoder_t *d, uint32_t ty) {
+    if (d->mod->func_param_count == d->func_param_cap) {
+        uint32_t ncap = d->func_param_cap ? d->func_param_cap * 2 : 16;
+        uint32_t *n = (uint32_t *)realloc(d->mod->func_params, ncap * sizeof(*n));
+        if (!n) return false;
+        d->mod->func_params = n;
+        d->func_param_cap = ncap;
+    }
+    d->mod->func_params[d->mod->func_param_count++] = ty;
+    return true;
+}
+
+static uint32_t push_value(decoder_t *d, uint32_t type_id, bool is_const, int64_t cval) {
+    if (d->mod->value_count == d->val_cap) {
+        uint32_t ncap = d->val_cap ? d->val_cap * 2 : 64;
+        nm_bc_value_t *n = (nm_bc_value_t *)realloc(d->mod->values, ncap * sizeof(*n));
+        if (!n) return 0;
+        d->mod->values = n;
+        d->val_cap = ncap;
+    }
+    uint32_t id = d->mod->value_count++;
+    d->mod->values[id].type_id = type_id;
+    d->mod->values[id].is_const = is_const;
+    d->mod->values[id].const_i64 = cval;
+    return id;
+}
+
+static bool push_inst(decoder_t *d, const nm_bc_inst_t *in) {
+    if (d->mod->inst_count == d->inst_cap) {
+        uint32_t ncap = d->inst_cap ? d->inst_cap * 2 : 64;
+        nm_bc_inst_t *n = (nm_bc_inst_t *)realloc(d->mod->insts, ncap * sizeof(*n));
+        if (!n) return false;
+        d->mod->insts = n;
+        d->inst_cap = ncap;
+    }
+    d->mod->insts[d->mod->inst_count++] = *in;
+    return true;
+}
+
+static bool push_md(decoder_t *d, const md_node_t *m) {
+    if (d->md_count == d->md_cap) {
+        uint32_t ncap = d->md_cap ? d->md_cap * 2 : 128;
+        md_node_t *n = (md_node_t *)realloc(d->md, ncap * sizeof(*n));
+        if (!n) return false;
+        d->md = n;
+        d->md_cap = ncap;
+    }
+    d->md[d->md_count++] = *m;
+    return true;
+}
+
+static bool push_md_ref(decoder_t *d, uint32_t r) {
+    if (d->md_ref_count == d->md_ref_cap) {
+        uint32_t ncap = d->md_ref_cap ? d->md_ref_cap * 2 : 256;
+        uint32_t *n = (uint32_t *)realloc(d->md_refs, ncap * sizeof(*n));
+        if (!n) return false;
+        d->md_refs = n;
+        d->md_ref_cap = ncap;
+    }
+    d->md_refs[d->md_ref_count++] = r;
+    return true;
+}
+
+static const char *copy_md_str(decoder_t *d, const uint8_t *s, uint32_t len) {
+    if (d->md_str_len + len + 1 > d->md_str_cap) {
+        size_t ncap = d->md_str_cap ? d->md_str_cap * 2 : 1024;
+        while (ncap < d->md_str_len + len + 1) ncap *= 2;
+        char *n = (char *)realloc(d->md_strbuf, ncap);
+        if (!n) return NULL;
+        d->md_strbuf = n;
+        d->md_str_cap = ncap;
+    }
+    char *dst = d->md_strbuf + d->md_str_len;
+    if (len) memcpy(dst, s, len);
+    dst[len] = '\0';
+    d->md_str_len += len + 1;
+    return dst;
+}
+
+static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops, uint32_t nops) {
+    nm_bc_type_t t;
+    memset(&t, 0, sizeof(t));
+    t.kind = NM_TY_OTHER;
+    switch (code) {
+    case 1:  // NUMENTRY
+        return true;
+    case 2:  // VOID
+        t.kind = NM_TY_VOID;
+        return push_type(d, &t);
+    case 3:  // FLOAT
+        t.kind = NM_TY_FLOAT;
+        t.bits = 32;
+        return push_type(d, &t);
+    case 10: // HALF
+        t.kind = NM_TY_HALF;
+        t.bits = 16;
+        return push_type(d, &t);
+    case 7:  // INTEGER
+        t.kind = NM_TY_INT;
+        t.bits = (nops >= 1) ? (uint32_t)ops[0] : 32;
+        return push_type(d, &t);
+    case 8:  // POINTER (pointee_ty, addrspace)
+        t.kind = NM_TY_PTR;
+        t.bits = 64;
+        t.elem_type = (nops >= 1) ? (uint32_t)ops[0] : 0;
+        t.addr_space = (nops >= 2) ? (uint32_t)ops[1] : 0;
+        return push_type(d, &t);
+    case 12: // VECTOR (n, elem_ty)
+        t.kind = NM_TY_VECTOR;
+        t.bits = (nops >= 1) ? (uint32_t)ops[0] : 1;
+        t.elem_type = (nops >= 2) ? (uint32_t)ops[1] : 0;
+        return push_type(d, &t);
+    case 21: // FUNCTION (isvararg, ret_ty, param0, param1, ...)
+        t.kind = NM_TY_FUNC;
+        t.elem_type = (nops >= 2) ? (uint32_t)ops[1] : 0;
+        t.param_start = d->mod->func_param_count;
+        t.param_count = (nops > 2) ? (nops - 2) : 0;
+        for (uint32_t i = 2; i < nops; ++i) {
+            if (!push_func_param(d, (uint32_t)ops[i])) return false;
+        }
+        return push_type(d, &t);
+    case 4: case 5: case 6: case 9: case 11: case 13: case 14: case 15:
+    case 16: case 18: case 19: case 20: case 22: case 23: case 24: case 25:
+        // Other LLVM types that consume a TypeID slot (DOUBLE, LABEL, OPAQUE, ARRAY, STRUCT, METADATA, ...)
+        return push_type(d, &t);
+    default:
+        // TYPE_CODE_STRUCT_NAME(19) does NOT produce a type entry; wait:
+        // In LLVM Bitcode: STRUCT_NAME = 19 does NOT consume a type ID!
+        return true;
+    }
+}
+
+static bool handle_type_record_exact(decoder_t *d, uint32_t code, const uint64_t *ops, uint32_t nops) {
+    // LLVM TypeCodes: 1=NUMENTRY, 19=STRUCT_NAME do NOT allocate a type ID.
+    if (code == 1 || code == 19) return true;
+    return handle_type_record(d, code, ops, nops);
+}
+
+static bool handle_metadata_record(decoder_t *d, uint32_t code, const uint64_t *ops, uint32_t nops,
+                                   const uint8_t *blob, size_t blob_len, bool in_function) {
+    if (in_function) return true; // Skip function-local debug/TBAA metadata
+
+    if (code == 35 && blob && nops >= 2) {
+        // METADATA_STRINGS: [count, offset_to_blob_payload]
+        // Lengths are packed as 6-bit VBR values inside blob[0..str_off).
+        uint32_t count = (uint32_t)ops[0];
+        size_t str_off = (size_t)ops[1];
+        if (str_off > blob_len) return false;
+        bitreader_t lbr = { .buf = blob, .pos = 0, .end = str_off * 8u, .err = false };
+        size_t cur_str = str_off;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t slen = br_vbr(&lbr, 6);
+            if (lbr.err || slen > UINT32_MAX || slen > blob_len - cur_str) return false;
+            const char *copied = copy_md_str(d, blob + cur_str, (uint32_t)slen);
+            if (!copied) return false;
+            md_node_t m;
+            memset(&m, 0, sizeof(m));
+            m.kind = MD_STRING;
+            m.str_offset = copied - d->md_strbuf;
+            m.str_len = (uint32_t)slen;
+            if (!push_md(d, &m)) return false;
+            cur_str += (size_t)slen;
+        }
+        return true;
+    }
+    if (code == 1) {
+        // METADATA_STRING_OLD
+        uint8_t tmp[512];
+        uint32_t l = (nops < sizeof(tmp)) ? nops : (uint32_t)(sizeof(tmp) - 1);
+        for (uint32_t i = 0; i < l; ++i) tmp[i] = (uint8_t)ops[i];
+        const char *copied = copy_md_str(d, tmp, l);
+        if (!copied) return false;
+        md_node_t m = { .kind = MD_STRING, .str_offset = copied - d->md_strbuf, .str_len = l };
+        return push_md(d, &m);
+    }
+    if (code == 2 && nops >= 2) {
+        // METADATA_VALUE: [type_id, value_id]
+        md_node_t m = { .kind = MD_VALUE, .val_type = (uint32_t)ops[0], .val_id = (uint32_t)ops[1] };
+        return push_md(d, &m);
+    }
+    if (code == 3 || code == 5) {
+        // METADATA_NODE / METADATA_DISTINCT_NODE (operands are 1-based MD indices, 0=null)
+        md_node_t m;
+        memset(&m, 0, sizeof(m));
+        m.kind = MD_NODE;
+        m.ref_start = d->md_ref_count;
+        m.ref_count = nops;
+        for (uint32_t i = 0; i < nops; ++i) {
+            if (!push_md_ref(d, (uint32_t)ops[i])) return false;
+        }
+        return push_md(d, &m);
+    }
+    if (code == 4) {
+        // METADATA_NAME (precedes METADATA_NAMED_NODE)
+        uint32_t l = (nops < sizeof(d->pending_named_md) - 1) ? nops : (uint32_t)(sizeof(d->pending_named_md) - 1);
+        for (uint32_t i = 0; i < l; ++i) d->pending_named_md[i] = (char)ops[i];
+        d->pending_named_md[l] = '\0';
+        return true;
+    }
+    if (code == 10) {
+        // METADATA_NAMED_NODE (0-based MD indices!)
+        if (strcmp(d->pending_named_md, "air.kernel") == 0) {
+            for (uint32_t i = 0; i < nops && d->air_kernel_md_count < 16; ++i) {
+                d->air_kernel_md_nodes[d->air_kernel_md_count++] = (uint32_t)ops[i];
+            }
+        }
+        d->pending_named_md[0] = '\0';
+        return true;
+    }
+    if (code == 38 || code == 39 || code == 6 || code == 7 || code == 8 || code == 9) {
+        // INDEX_OFFSET(38), INDEX(39), KIND(6), ATTACHMENT(7) do not add MD nodes.
+        return true;
+    }
+    // Other DI* metadata records consume an MD slot as placeholder.
+    md_node_t m;
+    memset(&m, 0, sizeof(m));
+    m.kind = MD_NONE;
+    return push_md(d, &m);
+}
+
+static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *ops, uint32_t nops) {
+    uint32_t cur = d->mod->value_count;
+    if (code == 1) {
+        // Stage 1.1 supports a single straight-line basic block.
+        return nops == 1 && ops[0] == 1;
+    }
+    if (code == 10) {
+        // INST_RET
+        nm_bc_inst_t in = { .kind = NM_OP_RET };
+        return push_inst(d, &in);
+    }
+    if (code == 3 && nops >= 3) {
+        // INST_CAST: [rel_val, dest_ty, cast_op]
+        uint32_t src = cur - (uint32_t)ops[0];
+        uint32_t dst_ty = (uint32_t)ops[1];
+        uint32_t cast_op = (uint32_t)ops[2];
+        uint32_t dst = push_value(d, dst_ty, false, 0);
+        nm_bc_inst_t in = {
+            .kind = NM_OP_CAST, .dst_val = dst, .dst_type = dst_ty,
+            .subop = cast_op, .op0 = src
+        };
+        return push_inst(d, &in);
+    }
+    if (code == 43 && nops == 4) {
+        // INST_GEP: [inbounds, elem_ty, rel_ptr, rel_idx0, ...]
+        uint32_t inbounds = (uint32_t)ops[0];
+        uint32_t elem_ty = (uint32_t)ops[1];
+        uint32_t ptr = cur - (uint32_t)ops[2];
+        uint32_t idx = cur - (uint32_t)ops[3];
+        uint32_t ptr_ty = (ptr < d->mod->value_count) ? d->mod->values[ptr].type_id : 0;
+        uint32_t dst = push_value(d, ptr_ty, false, 0);
+        nm_bc_inst_t in = {
+            .kind = NM_OP_GEP, .dst_val = dst, .dst_type = elem_ty,
+            .op0 = ptr, .op1 = idx, .flags = inbounds
+        };
+        return push_inst(d, &in);
+    }
+    if (code == 20 && nops >= 3) {
+        // INST_LOAD: [rel_ptr, ty, align, isvolatile]
+        uint32_t ptr = cur - (uint32_t)ops[0];
+        uint32_t load_ty = (uint32_t)ops[1];
+        uint32_t dst = push_value(d, load_ty, false, 0);
+        nm_bc_inst_t in = {
+            .kind = NM_OP_LOAD, .dst_val = dst, .dst_type = load_ty, .op0 = ptr
+        };
+        return push_inst(d, &in);
+    }
+    if (code == 2 && nops >= 3) {
+        // INST_BINOP: [rel_lhs, rel_rhs, opcode, (optional flags)]
+        uint32_t lhs = cur - (uint32_t)ops[0];
+        uint32_t rhs = cur - (uint32_t)ops[1];
+        uint32_t binop = (uint32_t)ops[2];
+        uint32_t flags = (nops >= 4) ? (uint32_t)ops[3] : 0;
+        uint32_t res_ty = (lhs < d->mod->value_count) ? d->mod->values[lhs].type_id : 0;
+        uint32_t dst = push_value(d, res_ty, false, 0);
+        nm_bc_inst_t in = {
+            .kind = NM_OP_BINOP, .dst_val = dst, .dst_type = res_ty,
+            .subop = binop, .op0 = lhs, .op1 = rhs, .flags = flags
+        };
+        return push_inst(d, &in);
+    }
+    if (code == 44 && nops >= 3) {
+        // INST_STORE: [rel_ptr, rel_val, align, isvolatile]
+        uint32_t ptr = cur - (uint32_t)ops[0];
+        uint32_t val = cur - (uint32_t)ops[1];
+        nm_bc_inst_t in = {
+            .kind = NM_OP_STORE, .op0 = ptr, .op1 = val
+        };
+        return push_inst(d, &in);
+    }
+    // Skipping an instruction can silently shift all subsequent SSA IDs.
+    return false;
+}
+
+static uint64_t ops_safe_first(const uint64_t *ops) { return ops[0]; }
+
+static bool ops_is_func_type(const decoder_t *d, uint32_t tid) {
+    return tid < d->mod->type_count && d->mod->types[tid].kind == NM_TY_FUNC;
+}
+
+static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int block_id, bool in_function) {
+    abbrev_list_t local = {0};
+    if (block_id >= 0 && block_id < 32) {
+        for (uint32_t i = 0; i < d->blockinfo[block_id].count; ++i) {
+            if (!abbrev_list_push(&local, &d->blockinfo[block_id].items[i])) {
+                free(local.items);
+                return false;
+            }
+        }
+    }
+    int bi_cur = -1;
+    bool ok = true;
+
+    while (ok && br->pos < br->end && !br->err) {
+        uint64_t aid = br_read(br, abbrev_w);
+        if (br->err) { ok = false; break; }
+        if (aid == 0) {
+            br_align32(br);
+            break;
+        }
+        if (aid == 1) {
+            uint64_t sub_id = br_vbr(br, 8);
+            uint64_t new_aw = br_vbr(br, 4);
+            br_align32(br);
+            uint64_t nwords = br_read(br, 32);
+            if (br->err || br->pos + nwords * 32ull > br->end) { ok = false; break; }
+            size_t sub_end = br->pos + (size_t)nwords * 32u;
+
+            if (sub_id == BC_BLK_FUNCTION && !d->decoded_kernel_body &&
+                d->mod->kernel_fn_type_id < d->mod->type_count &&
+                d->mod->types[d->mod->kernel_fn_type_id].kind == NM_TY_FUNC) {
+                // Bind function parameters into value table right after module values
+                d->mod->first_param_val_id = d->mod->value_count;
+                const nm_bc_type_t *ft = &d->mod->types[d->mod->kernel_fn_type_id];
+                d->mod->kernel_param_count = ft->param_count;
+                for (uint32_t pi = 0; pi < ft->param_count; ++pi) {
+                    uint32_t pty = d->mod->func_params[ft->param_start + pi];
+                    push_value(d, pty, false, 0);
+                }
+                ok = walk_block(d, br, (unsigned)new_aw, (int)sub_id, true);
+                d->decoded_kernel_body = true;
+            } else if (sub_id == BC_BLK_BLOCKINFO || sub_id == BC_BLK_MODULE ||
+                       sub_id == BC_BLK_TYPE || sub_id == BC_BLK_CONSTANTS ||
+                       sub_id == BC_BLK_METADATA) {
+                ok = walk_block(d, br, (unsigned)new_aw, (int)sub_id, in_function);
+            }
+            br->pos = sub_end;
+            continue;
+        }
+        if (aid == 2) {
+            abbrev_t a;
+            if (!parse_abbrev_def(br, &a)) { ok = false; break; }
+            if (block_id == BC_BLK_BLOCKINFO) {
+                if (bi_cur >= 0 && bi_cur < 32) {
+                    ok = abbrev_list_push(&d->blockinfo[bi_cur], &a);
+                }
+            } else {
+                ok = abbrev_list_push(&local, &a);
+            }
+            continue;
+        }
+
+        uint32_t code = 0;
+        uint32_t nops = 0;
+        const uint8_t *blob = NULL;
+        size_t blob_len = 0;
+
+        if (aid == 3) {
+            code = (uint32_t)br_vbr(br, 6);
+            nops = (uint32_t)br_vbr(br, 6);
+            if (br->err || !ensure_ops(d, nops)) { ok = false; break; }
+            for (uint32_t i = 0; i < nops; ++i) d->ops[i] = br_vbr(br, 6);
+        } else {
+            uint64_t idx = aid - 4;
+            if (idx >= local.count) { ok = false; break; }
+            const abbrev_t *a = &local.items[idx];
+            uint32_t total = 0;
+            for (uint32_t fi = 0; fi < a->count; ) {
+                const abbrev_field_t *f = &a->fields[fi];
+                if (f->enc == BC_ENC_ARRAY) {
+                    uint64_t cnt = br_vbr(br, 6);
+                    if (fi + 1 >= a->count || br->err) { ok = false; break; }
+                    if (!ensure_ops(d, total + (uint32_t)cnt)) { ok = false; break; }
+                    const abbrev_field_t *ef = &a->fields[fi + 1];
+                    for (uint64_t k = 0; k < cnt; ++k) {
+                        d->ops[total++] = br_decode_scalar(br, ef);
+                    }
+                    fi += 2;
+                } else if (f->enc == BC_ENC_BLOB) {
+                    uint64_t cnt = br_vbr(br, 6);
+                    br_align32(br);
+                    size_t byte_off = br->pos >> 3;
+                    if (br->err || byte_off + cnt > (br->end >> 3)) { ok = false; break; }
+                    blob = br->buf + byte_off;
+                    blob_len = (size_t)cnt;
+                    br->pos += (size_t)cnt * 8u;
+                    br_align32(br);
+                    fi += 1;
+                } else {
+                    if (!ensure_ops(d, total + 1)) { ok = false; break; }
+                    d->ops[total++] = br_decode_scalar(br, f);
+                    fi += 1;
+                }
+            }
+            if (!ok || br->err || total == 0) { ok = false; break; }
+            code = (uint32_t)d->ops[0];
+            nops = total - 1;
+            if (nops) memmove(d->ops, d->ops + 1, nops * sizeof(uint64_t));
+        }
+
+        if (block_id == BC_BLK_BLOCKINFO) {
+            if (code == 1 && nops >= 1) bi_cur = (int)ops_safe_first(d->ops);
+        } else if (block_id == BC_BLK_TYPE) {
+            ok = handle_type_record_exact(d, code, d->ops, nops);
+        } else if (block_id == BC_BLK_MODULE) {
+            if (code == 8 && nops >= 8) {
+                // MODULE_CODE_FUNCTION: [strtab_off, strtab_sz, type_id, callingconv, isproto, ...]
+                // Note: LLVM 14+ with STRTAB prefixes [strtab_off, strtab_sz] before type_id!
+                // Detect whether ops[2] is a FUNC type ID or ops[0] is a FUNC type ID.
+                uint32_t fn_ty = 0;
+                bool is_proto = false;
+                if (ops_is_func_type(d, (uint32_t)d->ops[2])) {
+                    fn_ty = (uint32_t)d->ops[2];
+                    is_proto = (d->ops[4] != 0);
+                } else if (ops_is_func_type(d, (uint32_t)d->ops[0])) {
+                    fn_ty = (uint32_t)d->ops[0];
+                    is_proto = (d->ops[2] != 0);
+                }
+                uint32_t vid = push_value(d, fn_ty, false, 0);
+                if (!is_proto && d->mod->kernel_fn_type_id == 0) {
+                    d->mod->kernel_fn_val_id = vid;
+                    d->mod->kernel_fn_type_id = fn_ty;
+                }
+            } else if (code == 16 && nops > 0) {
+                // SOURCE_FILENAME (optional)
+            }
+        } else if (block_id == BC_BLK_CONSTANTS && !in_function) {
+            if (code == 1 && nops >= 1) {
+                d->const_cur_type = (uint32_t)d->ops[0];
+            } else if (code == 2 || code == 3) {
+                push_value(d, d->const_cur_type, true, 0);
+            } else if (code == 4 && nops >= 1) {
+                // Signed VBR decode: (v >> 1) ^ -(v & 1)
+                uint64_t raw_v = d->ops[0];
+                int64_t sv = (raw_v & 1u) ? -(int64_t)(raw_v >> 1) : (int64_t)(raw_v >> 1);
+                push_value(d, d->const_cur_type, true, sv);
+            } else if (code == 6 || code == 7 || code == 8 || code == 22) {
+                push_value(d, d->const_cur_type, true, 0);
+            }
+        } else if (block_id == BC_BLK_METADATA) {
+            ok = handle_metadata_record(d, code, d->ops, nops, blob, blob_len, in_function);
+        } else if (block_id == BC_BLK_FUNCTION && in_function) {
+            ok = handle_function_inst(d, code, d->ops, nops);
+        }
+    }
+
+    free(local.items);
+    return ok && !br->err;
+}
+
+static bool md_is_str(const decoder_t *d, uint32_t md1, const char *s) {
+    if (md1 == 0 || md1 > d->md_count) return false;
+    const md_node_t *m = &d->md[md1 - 1];
+    return m->kind == MD_STRING && m->str_len == strlen(s) && strcmp(d->md_strbuf + m->str_offset, s) == 0;
+}
+
+static bool md_get_i64(const decoder_t *d, uint32_t md1, int64_t *out) {
+    if (md1 == 0 || md1 > d->md_count) return false;
+    const md_node_t *m = &d->md[md1 - 1];
+    if (m->kind != MD_VALUE) return false;
+    if (m->val_id >= d->mod->value_count || !d->mod->values[m->val_id].is_const) return false;
+    *out = d->mod->values[m->val_id].const_i64;
+    return true;
+}
+
+static bool parse_air_kernel_metadata(decoder_t *d) {
+    // !air.kernel -> list of 0-based kernel MD node indices.
+    // Each kernel node is: !{ptr @fn, !{}, !{arg0_md, arg1_md, ...}}
+    for (uint32_t k = 0; k < d->air_kernel_md_count; ++k) {
+        uint32_t kn_idx = d->air_kernel_md_nodes[k];
+        if (kn_idx >= d->md_count) continue;
+        const md_node_t *kn = &d->md[kn_idx];
+        if (kn->kind != MD_NODE || kn->ref_count < 3) continue;
+
+        uint32_t args_md1 = d->md_refs[kn->ref_start + 2];
+        if (args_md1 == 0 || args_md1 > d->md_count) continue;
+        const md_node_t *args_node = &d->md[args_md1 - 1];
+        if (args_node->kind != MD_NODE) continue;
+
+        d->mod->args = (nm_air_arg_t *)calloc(args_node->ref_count ? args_node->ref_count : 1,
+                                              sizeof(nm_air_arg_t));
+        if (!d->mod->args) return false;
+        d->mod->arg_count = 0;
+
+        for (uint32_t i = 0; i < args_node->ref_count; ++i) {
+            uint32_t a1 = d->md_refs[args_node->ref_start + i];
+            if (a1 == 0 || a1 > d->md_count) continue;
+            const md_node_t *an = &d->md[a1 - 1];
+            if (an->kind != MD_NODE || an->ref_count < 2) continue;
+
+            nm_air_arg_t arg;
+            memset(&arg, 0, sizeof(arg));
+            int64_t param_ord = 0;
+            if (md_get_i64(d, d->md_refs[an->ref_start + 0], &param_ord)) {
+                arg.param_index = (uint32_t)param_ord;
+            }
+            if (arg.param_index < d->mod->kernel_param_count) {
+                uint32_t pvid = d->mod->first_param_val_id + arg.param_index;
+                if (pvid < d->mod->value_count) arg.type_id = d->mod->values[pvid].type_id;
+            }
+
+            for (uint32_t j = 1; j < an->ref_count; ++j) {
+                uint32_t tok = d->md_refs[an->ref_start + j];
+                if (md_is_str(d, tok, "air.buffer")) {
+                    arg.kind = NM_ARG_BUFFER;
+                } else if (md_is_str(d, tok, "air.thread_position_in_grid")) {
+                    arg.kind = NM_ARG_THREAD_POSITION_IN_GRID;
+                } else if (md_is_str(d, tok, "air.threadgroup_position_in_grid")) {
+                    arg.kind = NM_ARG_THREADGROUP_POSITION_IN_GRID;
+                } else if (md_is_str(d, tok, "air.thread_position_in_threadgroup")) {
+                    arg.kind = NM_ARG_THREAD_POSITION_IN_THREADGROUP;
+                } else if (md_is_str(d, tok, "air.read_write") || md_is_str(d, tok, "air.write")) {
+                    arg.writable = true;
+                } else if (md_is_str(d, tok, "air.location_index") && j + 1 < an->ref_count) {
+                    int64_t loc = 0;
+                    if (md_get_i64(d, d->md_refs[an->ref_start + j + 1], &loc)) {
+                        arg.buffer_index = (uint32_t)loc;
+                    }
+                    j++;
+                } else if (md_is_str(d, tok, "air.address_space") && j + 1 < an->ref_count) {
+                    int64_t as = 0;
+                    if (md_get_i64(d, d->md_refs[an->ref_start + j + 1], &as)) {
+                        arg.addr_space = (uint32_t)as;
+                    }
+                    j++;
+                }
+            }
+            d->mod->args[d->mod->arg_count++] = arg;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
+                      nm_air_module_t *out, char *err, size_t err_cap) {
+    memset(out, 0, sizeof(*out));
+    if (err && err_cap) err[0] = '\0';
+    if (!bc || len < 8 || bc[0] != 'B' || bc[1] != 'C' || bc[2] != 0xC0 || bc[3] != 0xDE) {
+        if (err && err_cap) snprintf(err, err_cap, "invalid LLVM bitcode magic");
+        return false;
+    }
+    if (entry_name) {
+        snprintf(out->kernel_name, sizeof(out->kernel_name), "%s", entry_name);
+    }
+
+    decoder_t d;
+    memset(&d, 0, sizeof(d));
+    d.mod = out;
+    d.want_entry = entry_name;
+    d.err = err;
+    d.err_cap = err_cap;
+
+    bitreader_t br = { .buf = bc, .pos = 32, .end = len * 8, .err = false };
+    bool ok = walk_block(&d, &br, 2, -1, false);
+    if (ok && !d.decoded_kernel_body) {
+        dec_err(&d, "no kernel FUNCTION_BLOCK decoded");
+        ok = false;
+    }
+    if (ok && !parse_air_kernel_metadata(&d)) {
+        dec_err(&d, "failed to locate !air.kernel metadata");
+        ok = false;
+    }
+
+    for (int i = 0; i < 32; ++i) free(d.blockinfo[i].items);
+    free(d.md);
+    free(d.md_refs);
+    free(d.md_strbuf);
+    free(d.ops);
+
+    if (!ok) {
+        nm_air_module_dispose(out);
+        if (err && err_cap && err[0] == '\0') snprintf(err, err_cap, "AIR bitcode decode failed");
+    }
+    return ok;
+}
+
+void nm_air_module_dispose(nm_air_module_t *mod) {
+    if (!mod) return;
+    free(mod->types);
+    free(mod->func_params);
+    free(mod->args);
+    free(mod->values);
+    free(mod->insts);
+    memset(mod, 0, sizeof(*mod));
+}

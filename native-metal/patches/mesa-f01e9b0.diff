@@ -1,0 +1,16 @@
+diff --git a/meson.build b/meson.build
+index d33c531..80fcf05 100644
+--- a/meson.build
++++ b/meson.build
+@@ -393,2 +393,3 @@ with_intel_vk_rt = get_option('intel-rt') \
+ with_any_intel = [
++  true,
+   with_gallium_crocus,
+diff --git a/src/compiler/nir/meson.build b/src/compiler/nir/meson.build
+index 23e754e..11f9374 100644
+--- a/src/compiler/nir/meson.build
++++ b/src/compiler/nir/meson.build
+@@ -96,2 +96,3 @@ with_nir_headers_only = not with_gfx_compute or (
+ files_libnir = []
++with_nir_headers_only = false # native-metal
+ if with_nir_headers_only
