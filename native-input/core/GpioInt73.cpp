@@ -35,9 +35,13 @@ void GpioInt73::arm() {
     enable(true);
 }
 
+bool GpioInt73::pending(unsigned irq) {
+    return configured && !busy && irq==map.irq && (read(map.enable)&mask()) &&
+           (read(map.status)&mask());
+}
+
 bool GpioInt73::claim(unsigned irq) {
-    if (!configured || busy || irq!=8 || !(read(map.enable)&mask()) ||
-        !(read(map.status)&mask())) return false;
+    if (!pending(irq)) return false;
     busy=true;
     enable(false);
     // W1C status may outlive the pulse. Sample the actual line as well.

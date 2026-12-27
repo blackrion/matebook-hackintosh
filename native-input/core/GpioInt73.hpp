@@ -25,6 +25,7 @@ public:
     explicit GpioInt73(Community73 regs) : map(regs) {}
     bool prepare();
     void arm();
+    bool pending(unsigned irq);
     bool claim(unsigned irq);
     void quiet();
 };

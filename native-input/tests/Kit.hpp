@@ -137,8 +137,9 @@ struct IOTimerEventSource : OSObject {
         source->action=f;
         return source;
     }
-    void setTimeoutMS(int ms){assert(ms==50);armed=true;}
+    int delay=0;
+    void setTimeoutMS(int ms){delay=ms;armed=true;}
     void cancelTimeout(){armed=false;}
-    void fire(){assert(armed);armed=false;action(target,this);}
+    void fire(){assert(armed);clockNs+=delay*1000000ull;armed=false;action(target,this);}
     ~IOTimerEventSource(){assert(!armed);source=nullptr;}
 };

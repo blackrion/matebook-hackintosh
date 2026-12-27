@@ -27,7 +27,8 @@ bool TouchpadPower::setPowerState(bool on,uint64_t nowUs) {
     }
     if (!hid.wake()) return fault();
     phase=State::resetting;
-    resetStart=nowUs;
+    resetStart=windowStart=nowUs;
+    claims=0;
     gpio.arm(); // keep any pending RESET completion
     return true;
 }
@@ -42,7 +43,15 @@ bool TouchpadPower::timer(uint64_t nowUs) {
 }
 
 bool TouchpadPower::interrupt(unsigned irq,uint64_t nowUs) {
-    if (!timer(nowUs) || !gpio.claim(irq)) return false;
+    if ((phase!=State::resetting && phase!=State::streaming) ||
+        !timer(nowUs) || !gpio.pending(irq)) return false;
+    // Count our latched glitches too, never charge another pin on the shared IRQ.
+    if (nowUs-windowStart>=10000) {
+        windowStart=nowUs;
+        claims=0;
+    }
+    if (++claims>16) return fault();
+    if (!gpio.claim(irq)) return false;
     if (!hid.interrupt()) {
         if (hid.state()==HidOverI2C::State::fault || !mt.release()) return fault();
         gpio.arm();

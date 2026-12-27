@@ -56,7 +56,7 @@ class FLMHLpss : public IOService {
     IOTimerEventSource *timer=nullptr;
     FLMHTouchpad *child=nullptr;
     flmh::InputSession *session=nullptr;
-    bool memory=false,pm=false,online=false,irqAdded=false,timerAdded=false;
+    bool memory=false,pm=false,online=false,recovering=false,irqAdded=false,timerAdded=false;
     unsigned retries=0;
     using State=flmh::TouchpadPower::State;
     static uint64_t now() { return mach_absolute_time()/1000; }
@@ -128,6 +128,13 @@ class FLMHLpss : public IOService {
         timer->cancelTimeout();
         if (session) session->power.setPowerState(false,now());
     }
+    void retryLater() {
+        irq->disable();
+        online=false;
+        recovering=retries<3;
+        if (recovering) timer->setTimeoutMS(50u<<retries++);
+        else timer->cancelTimeout();
+    }
     static void interrupted(OSObject *target,IOInterruptEventSource *,int) {
         auto *self=static_cast<FLMHLpss *>(target);
         if (!self->online || !self->session) return;
@@ -136,15 +143,18 @@ class FLMHLpss : public IOService {
             !self->child && !self->publish()) {
             self->online=false;
             self->sleepPad();
-        }
+        } else if (power.state()==State::fault) self->retryLater();
     }
     static void tick(OSObject *target,IOTimerEventSource *) {
         auto *self=static_cast<FLMHLpss *>(target);
-        if (!self->online || !self->session) return;
-        if (!self->session->power.timer(now())) {
-            self->sleepPad();
-            self->online=++self->retries<=3 && self->wake();
-        } else self->timer->setTimeoutMS(50);
+        if (self->recovering) {
+            self->recovering=false;
+            self->online=self->wake();
+            if (!self->online) self->retryLater();
+        } else if (self->online && self->session) {
+            if (!self->session->power.timer(now())) self->retryLater();
+            else self->timer->setTimeoutMS(50);
+        }
     }
     bool acquire() {
         if (!pci || pci->getDeviceNumber()!=0x15 || pci->getFunctionNumber()!=0 ||
@@ -217,16 +227,18 @@ public:
         IOService::stop(provider);
     }
     IOReturn setPowerState(unsigned long ordinal,IOService *) override {
-        return loop->runAction(transition,this,ordinal ? this : nullptr);
+        if (loop && ordinal<=1) loop->runAction(transition,this,ordinal ? this : nullptr);
+        return IOPMAckImplied;
     }
     static IOReturn transition(OSObject *target,void *on,void *,void *,void *) {
         auto *self=static_cast<FLMHLpss *>(target);
         if (!on) {
-            self->online=false;
+            self->recovering=self->online=false;
             self->sleepPad();
-        } else if (!self->online) {
+        } else if (!self->online && !self->recovering) {
             self->retries=0;
             self->online=self->wake();
+            if (!self->online) self->retryLater();
         }
         return IOPMAckImplied;
     }

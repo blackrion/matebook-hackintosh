@@ -66,6 +66,12 @@ Result LpssI2C::transfer(const uint8_t *tx, size_t n, uint8_t *rx, size_t m) {
             if (sent!=n+m) return recover(Result::abort);
         }
         const auto status=get(Status);
+        // Never enqueue the first command while IC_STATUS.ACTIVITY is set.
+        // Repeated starts in this transfer must still be allowed.
+        if (!sent && (status&1)) {
+            io.waitMicrosecond(io.context);
+            continue;
+        }
         if (status & 8) {
             if (received>=m || sent<=n+received) return recover(Result::abort);
             rx[received++]=uint8_t(get(Data));

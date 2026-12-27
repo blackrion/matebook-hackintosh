@@ -20,7 +20,8 @@ private:
     HidOverI2C &hid;
     MtAdapter &mt;
     State phase=State::off;
-    uint64_t resetStart=0;
+    uint64_t resetStart=0, windowStart=0;
+    unsigned claims=0;
     bool fault();
 };
 }

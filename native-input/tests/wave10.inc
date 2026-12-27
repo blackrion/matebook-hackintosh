@@ -78,8 +78,8 @@ static void multitouch() {
         auto b=packet(n);
         assert(r.decode(b.data()+2,30));
         r.scan=65535;
-        r.contacts[0].x=3684;
-        r.contacts[0].y=2176;
+        r.contacts[0].x=921;
+        r.contacts[0].y=544;
         r.click=true;
         assert(mt.update(r,++t));
         auto f=log.frames.back();
@@ -92,7 +92,7 @@ static void multitouch() {
             if (api.dispatched) {
                 assert(api.appended==n && api.nodes[0].collection && api.nodes[0].buttons);
                 assert(api.nodes[1].index==1 && api.nodes[1].touch && api.nodes[1].changes==7);
-                assert(api.nodes[1].x==65536 && api.nodes[1].y==65536);
+                assert(api.nodes[1].x==16384 && api.nodes[1].y==16384);
             }
         }
         r.scan=0;

@@ -9,6 +9,7 @@ struct Contact {
     uint8_t id;
     bool confident, tip;
     uint16_t x, y;
+    uint16_t areaMm2=0; // Unknown on the 665-byte GXTP descriptor.
 };
 struct Gxtp7863Report {
     Contact contacts[5];

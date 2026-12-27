@@ -13,8 +13,8 @@ trap 'if [[ -f "$stage/REVIEW.txt" ]]; then cat "$stage/REVIEW.txt" >&2; fi' ERR
 bundle=FLMHTouchpad.kext
 bin=$bundle/Contents/MacOS/FLMHTouchpad
 {
-    echo 'OFFLINE ONLY | 25G342 x86_64 | FLMH_INPUT_ALLOW_START=1'
-    echo 'Stage 4d | PCI owner enabled in isolated copy. Default START=0 refuses start.
+    echo 'OFFLINE ONLY | 25G342 x86_64 | FLMH_INPUT_ALLOW_START=0'
+    echo 'Stage 4e | PCI owner disabled. START=0 refuses start.
     INTC1083 GPI0 resource 0 / group 2 bit 9 / Level ActiveLow. PADBAR and ownership need live review.
     HID ID 4 only. MT2 parser is host-only. No hardware acceptance. DO NOT INSTALL.'
     scripts/verify_input.sh
@@ -23,13 +23,13 @@ bin=$bundle/Contents/MacOS/FLMHTouchpad
         exit 1
     fi
     mkdir -p "$stage/$bundle/Contents/MacOS"
-    cp "build/start-1/$bin" "$stage/$bin"
-    cp "build/start-1/$bundle/Contents/Info.plist" "$stage/$bundle/Contents/"
+    cp "build/start-0/$bin" "$stage/$bin"
+    cp "build/start-0/$bundle/Contents/Info.plist" "$stage/$bundle/Contents/"
     plutil -lint "$stage/$bundle/Contents/Info.plist"
     codesign --force --sign - --timestamp=none "$stage/$bundle"
     codesign -v --strict --verbose=2 "$stage/$bundle"
-    python3 -B abi/25G342/verify.py "$K" "$stage/$bin" 1
-    echo 'PASS signed START=1 copy | ad hoc | SHA256SUMS covers bundle and REVIEW.txt'
+    python3 -B abi/25G342/verify.py "$K" "$stage/$bin" 0
+    echo 'PASS signed START=0 copy | ad hoc | SHA256SUMS covers bundle and REVIEW.txt'
 } >"$stage/REVIEW.txt" 2>&1
 trap - ERR
 cat "$stage/REVIEW.txt"

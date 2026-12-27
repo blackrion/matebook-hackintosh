@@ -15,7 +15,7 @@ constexpr uint8_t descriptor[]={
 // Independent register offsets and expected bytes make wire regressions visible.
 struct Sim {
     unsigned regs[1024]{}, ticks=0, resets=0, abortAt=0, reason=1, executed=0;
-    bool stall=false, stuckEnable=false, dropStop=false;
+    bool busy=false, stall=false, stuckEnable=false, dropStop=false;
     std::deque<unsigned> tx, rx;
     std::deque<uint8_t> source;
     std::vector<Bytes> writes;
@@ -40,7 +40,7 @@ struct Sim {
             return v;
         }
         case 0x70:
-            return (tx.size()<2?2:0) | (tx.empty()?4:1) | (rx.empty()?0:8);
+            return unsigned(busy) | (tx.size()<2?2:0) | (tx.empty()?4:1) | (rx.empty()?0:8);
         case 0x40: regs[0x34/4]=0; return 0;
         case 0x54: regs[0x34/4]&=~64u; regs[0x80/4]=0; return 0;
         case 0x60: regs[0x34/4]&=~512u; return 0;
@@ -58,7 +58,7 @@ struct Sim {
         } else if (r==0x6c) {
             if (!stuckEnable) regs[0x9c/4]=v;
         } else if (r==0x10) {
-            assert(regs[0x9c/4] && tx.size()<2);
+            assert(!busy && regs[0x9c/4] && tx.size()<2);
             tx.push_back(v);
             return;
         } else if (r!=0x204) {
@@ -136,8 +136,8 @@ static Bytes packet(unsigned fingers) {
     b[2]=4;
     for (unsigned i=0; i<fingers; ++i) {
         b[3+i*5]=uint8_t(3+16*i);
-        b[4+i*5]=uint8_t(10+i);
-        b[6+i*5]=uint8_t(20+i);
+        b[4+i*5]=uint8_t(110+i);
+        b[6+i*5]=uint8_t(120+i);
     }
     b[30]=uint8_t(fingers);
     return b;
@@ -158,7 +158,7 @@ static void reports() {
         b[28]=b[29]=b[31]=0;
         assert(r.decode(b.data()+2,30) && !r.released && !r.click && !r.scan);
         for (unsigned i=0; i<n; ++i)
-            assert(r.contacts[i].x==30+i && r.contacts[i].y==50+i);
+            assert(r.contacts[i].x==130+i && r.contacts[i].y==150+i);
         for (unsigned i=0; i<n; ++i) b[3+5*i]&=~2;
         assert(r.decode(b.data()+2,30) && r.released==(1u<<n)-1 && !r.active);
     }

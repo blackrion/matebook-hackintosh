@@ -13,11 +13,27 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
     frame.nowUs=nowUs;
     frame.button=r.click;
     frame.changes=button!=r.click ? 0x80 : 0;
-    uint16_t next=0;
+    uint16_t next=0, held=0;
+    Origin anchors[16]{};
     unsigned touches=0;
     for (unsigned i=0; i<r.count; ++i) {
         const auto &c=r.contacts[i];
-        if (!c.tip || !c.confident) continue;
+        if (!c.tip || !c.confident || c.areaMm2>=300) continue;
+        // Hundredths of a mm. Hold new contacts in a 2 mm rim until
+        // deliberate 1 mm displacement. Keep tracking drags into the rim.
+        const unsigned bit=1u<<c.id;
+        if (!(active&bit)) {
+            const unsigned x=c.x*11760u/3684, y=c.y*6960u/2176;
+            if ((pending&bit) || x<200 || y<200 || x>11560 || y>6760) {
+                auto &a=anchors[c.id];
+                a=(pending&bit) ? origin[c.id] : Origin{uint16_t(x),uint16_t(y)};
+                const int dx=int(x)-a.x, dy=int(y)-a.y;
+                if (dx*dx+dy*dy<10000) {
+                    held|=bit;
+                    continue;
+                }
+            }
+        }
         next|=1u<<c.id;
         auto &f=frame.children[frame.count++];
         f={unsigned(c.id)+1,fixed(c.x,3684),fixed(c.y,2176),true,0};
@@ -47,6 +63,8 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
         return false; // keep last delivered state for a retry
     for (unsigned i=0; i<touches; ++i)
         previous[frame.children[i].index-1]=frame.children[i];
+    for (unsigned i=0;i<16;i++) if (held&(1u<<i)) origin[i]=anchors[i];
+    pending=held;
     active=next;
     button=r.click;
     return true;
@@ -59,7 +77,7 @@ bool MtAdapter::release() {
 }
 
 bool MtAdapter::expire(uint64_t nowUs) {
-    return (!active && !button) || nowUs-lastUs<100000 || release();
+    return (!active && !button && !pending) || nowUs-lastUs<100000 || release();
 }
 
 bool MtAdapter::update(const Gxtp7863Report &r, uint64_t nowUs) {
@@ -68,11 +86,11 @@ bool MtAdapter::update(const Gxtp7863Report &r, uint64_t nowUs) {
     for (unsigned i=0; i<r.count; ++i) {
         const auto &c=r.contacts[i];
         if (c.id>15 || (seen & (1u<<c.id))) return false;
-        if (sink.mode==EventSink::Mode::digitizer && (c.x>3684 || c.y>2176)) return false;
+        if (c.x>3684 || c.y>2176) return false;
         seen|=1u<<c.id;
     }
     if (!expire(nowUs)) return false;
-    if ((active || button) && uint16_t(r.scan-lastScan)>=0x8000) return false;
+    if ((active || pending || button) && uint16_t(r.scan-lastScan)>=0x8000) return false;
     if (!send(r,nowUs)) return false;
     lastScan=r.scan;
     lastUs=nowUs;

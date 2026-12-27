@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "Parser.hpp"
+#include "stress.inc"
 
 int main() {
+    palms();
+    stress();
     Capture log;
     Mt2Encoder encoder({&log,Capture::emit});
     MtAdapter adapter(encoder.sink());
@@ -19,10 +22,10 @@ int main() {
     };
     for (unsigned n=1;n<=5;n++) {
         r.count=n;
-        for (unsigned i=0;i<n;i++) r.contacts[i]={uint8_t(15-i),true,true,uint16_t(i*100),0};
+        for (unsigned i=0;i<n;i++) r.contacts[i]={uint8_t(15-i),true,true,uint16_t(921+i*100),544};
         next();
         if (n==1) assert(read32(h+4)==6554);
-        assert(h[16]==n && int16_t(le16(h+26))==-7356 && le16(h+28)==9956);
+        assert(h[16]==n && int16_t(le16(h+26))==-3550 && le16(h+28)==7424);
         for (unsigned i=0;i<n;i++) assert(h[22+22*i]==16-i && h[23+22*i]==3);
         for (unsigned i=0;i<n;i++) {
             r.contacts[i].x+=n==2 ? 0 : 100;
@@ -32,7 +35,7 @@ int main() {
         for (unsigned i=0;i<n;i++) {
             const auto *p=h+22+22*i;
             assert(p[1]==4 && (le16(p+6)==9956)==(n==4));
-            assert(int16_t(le16(p+4))==-7356+int((r.contacts[i].x*15225u+1842)/3684));
+            assert(int16_t(le16(p+4))==-7356+int((((r.contacts[i].x*65536u+1842)/3684)*15225u+32768)/65536));
         }
         r.click=true;
         r.contacts[0].confident=false;
@@ -48,10 +51,15 @@ int main() {
         assert(frame.size==22 && !frame.buttonChanged);
     }
     r.count=5;
-    for (unsigned i=0;i<5;i++) r.contacts[i]={uint8_t(i),true,true,65535,65535};
+    for (unsigned i=0;i<5;i++) r.contacts[i]={uint8_t(i),true,true,1842,1088};
+    r.contacts[0].x=65535;
+    assert(!adapter.update(r,now));
+    r.contacts[0].x=1842;
+    next();
+    for (auto &c:r.contacts) { c.x=3684; c.y=2176; }
     next();
     assert(le16(h+26)==7869 && int16_t(le16(h+28))==-174);
-    for (auto &c:r.contacts) c.id+=5;
+    for (auto &c:r.contacts) { c.id+=5; c.x=1842; c.y=1088; }
     log.accept=false;
     assert(!adapter.update(r,now));
     log.accept=true;

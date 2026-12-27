@@ -91,14 +91,14 @@ static void startup() {
             assert(s.writes==std::vector<Bytes>({{1,0},{5,0,0,8},{5,0,0,1},{},{2,0},
                 {5,0,51,3,6,0,5,0,3,3,0},{5,0,53,3,6,0,5,0,5,3,0}}));
         };
-        for (unsigned cycle=0;cycle<100;cycle++) {
+        for (unsigned cycle=0;cycle<200;cycle++) {
             boot(false);
             for (unsigned n=1;n<=5;n++) {
                 for (unsigned step=0;step<4;step++) {
                     auto b=packet(step==3 ? 0 : n);
                     b[28]=uint8_t(10*(4*n+step));
                     for (unsigned i=0;i<n && step!=3;i++) {
-                        unsigned x=step ? 3684 : 0, y=i%2 ? 2176 : 1088;
+                        unsigned x=step ? 3684 : 1842, y=step && i%2 ? 2176 : 1088;
                         b[4+i*5]=uint8_t(x); b[5+i*5]=x>>8;
                         b[6+i*5]=uint8_t(y); b[7+i*5]=y>>8;
                     }
@@ -115,28 +115,83 @@ static void startup() {
                         unsigned id=(i+(step>=2))%n;
                         unsigned phase=step==0 ? 3 : step==3 || (step==2 && !id) ? 5 : 4;
                         assert(p[0]==id+1 && p[1]==phase);
-                        assert(int16_t(le16(p+4))==(step ? 7869 : -7356));
-                        assert(int16_t(le16(p+6))==(id%2 ? -174 : 4891));
+                        assert(int16_t(le16(p+4))==(step ? 7869 : 257));
+                        assert(int16_t(le16(p+6))==(step && id%2 ? -174 : 4891));
                         ++paths;
                     }
                 }
             }
-            if (cycle<2) {
-                if (!cycle) s.abortAt=s.executed+1;
-                else s.stall=true;
+            auto *tick=IOTimerEventSource::source;
+            auto *irq=IOInterruptEventSource::source;
+            if (cycle%4==0) {
+                // A stuck level with invalid input cannot monopolize the work loop.
+                clockNs+=10000000;
+                auto before=s.executed;
+                for (unsigned i=0;i<17;i++) {
+                    if (i<16) s.feed(packet(0));
+                    g[0x208]|=512;
+                    irq->fire();
+                }
+                assert(s.executed==before+16*32 && !irq->enabled && g[0x218]==1);
+                assert(tick->armed && tick->delay==50);
+                boot(true);
+            } else if (cycle%4==1) {
+                s.abortAt=s.executed+1;
+                fire();
+                for (int delay:{50,100}) {
+                    assert(!irq->enabled && tick->armed && tick->delay==delay);
+                    s.abortAt=s.executed+1;
+                    tick->fire();
+                }
+                assert(tick->delay==200);
+                boot(true);
+            } else if (cycle%4==2) {
+                // Abort after seven bytes. No incomplete input may reach HID.
+                auto before=log.frames;
+                s.feed(Bytes(7));
+                s.abortAt=s.executed+8;
+                fire();
+                assert(s.source.empty() && !irq->enabled && log.frames==before);
+                boot(true);
+            } else {
+                s.busy=true;
                 fire();
                 assert(g[0x218]==1 && !s.read(0x9c));
-                s.stall=false;
+                s.busy=false;
                 boot(true);
             }
             assert(!owner.setPowerState(0,&owner));
             assert(s.writes.back()==Bytes({5,0,1,8}) && !s.read(0x9c));
             assert(g[0x218]==1 && g[0x960]==0x40000000 && s.source.empty());
+            assert(!tick->armed && !irq->enabled);
+            g[0x208]|=512;
+            auto before=s.executed;
+            irq->action(irq->target,irq,1);
+            tick->action(tick->target,tick);
+            assert(s.executed==before && !irq->enabled && !tick->armed);
+        }
+        // Initial power-on can NACK too. Sleep cancels a queued retry, and
+        // sustained failure leaves both sources disabled after three retries.
+        auto *tick=IOTimerEventSource::source;
+        auto *irq=IOInterruptEventSource::source;
+        for (unsigned attempts:{0,3}) {
+            s.abortAt=s.executed+1;
+            assert(!owner.setPowerState(1,&owner) && !irq->enabled && tick->armed);
+            for (unsigned i=0;i<attempts;i++) {
+                assert(tick->delay==int(50u<<i));
+                s.abortAt=s.executed+1;
+                tick->fire();
+            }
+            assert(tick->armed==(attempts==0) && !irq->enabled);
+            assert(!owner.setPowerState(0,&owner));
+            auto before=s.executed;
+            tick->action(tick->target,tick);
+            assert(!tick->armed && !irq->enabled && before==s.executed);
         }
         owner.stop(&pci);
         assert(!pci.enabled && !pci.owner && !owner.IOService::pm);
     }
     consumer=nullptr;
-    assert(!OSObject::live && log.frames==2000 && paths==5500);
-    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 2000 frames, 5500 paths, 100 cycles, NACK + timeout, live mock objects=0");
+    assert(!OSObject::live && log.frames==4000 && paths==11000);
+    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 4000 frames, 11000 paths, 200 cycles, storm/NACK/partial/busy/stale IRQ, live mock objects=0");
 }

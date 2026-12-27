@@ -105,6 +105,33 @@ for i, (old, new) in enumerate(zip(base, derived)):
     require(methods(old) & methods(new), f'slot {i}: {old} -> {new}')
 print(len(base), 'IOHIDDevice slots checked')
 
+# The PCI owner inherits IOService. Unlike the kexts the release kernel
+# uses unslid virtual addresses, with segment-specific file offsets.
+kernel = providers['kernel']
+symbols = {}
+addresses = {}
+for value, symbol in re.findall(r'^([0-9a-f]{16}) . (\S+)$', run('nm', '-n', kernel), re.M):
+    addresses[symbol] = int(value, 16)
+    symbols.setdefault(int(value, 16), set()).add(symbol)
+vt = addresses['__ZTV9IOService']
+vm, offset = re.search(r'segname __DATA_CONST\s+vmaddr (0x\w+)\s+vmsize \S+\s+fileoff (\d+)',
+                       run('otool', '-l', kernel)).groups()
+owner_slots = table(binary, '8FLMHLpss')
+require(len(owner_slots) == 266 and addresses['_kOSBooleanTrue'] - vt == 8 * 269,
+        'IOService vtable size drift')
+pointers = struct.unpack_from('<266Q', kernel.read_bytes(), int(offset) + vt - int(vm, 16) + 16)
+for i, (pointer, actual) in enumerate(zip(pointers, owner_slots)):
+    expected = symbols[pointer]
+    override = {re.sub(r'^__ZN(K?)(9IOService|8OSObject)', r'__ZN\g<1>8FLMHLpss', name)
+                .replace('EPS_', 'EP9IOService').replace('EmPS_', 'EmP9IOService')
+                for name in expected}
+    require((expected | override) & actual, f'IOService slot {i}: {expected} -> {actual}')
+    if '__ZN9IOService13setPowerStateEmPS_' in expected:
+        require(('__ZN8FLMHLpss13setPowerStateEmP9IOService' if start else
+                 '__ZN9IOService13setPowerStateEmPS_') in actual, 'PM owner override')
+        print('setPowerState slot', i)
+print(len(owner_slots), 'IOService slots checked')
+
 plugins = ext / 'AppleTopCase.kext/Contents/PlugIns'
 for directory, name, symbol in (
         (ext, 'AppleMultitouchDriver', '__ZTV21AppleMultitouchDevice'),

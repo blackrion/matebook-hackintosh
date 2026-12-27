@@ -31,10 +31,13 @@ xcrun clang++ "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=a
     -fno-omit-frame-pointer tests/sim.cpp core/*.cpp -o build/sim
 build/sim
 xcrun clang++ "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -fno-omit-frame-pointer tests/mt2.cpp core/Gxtp7863Report.cpp core/MtAdapter.cpp core/Mt2Report.cpp -o build/mt2
+    -fno-omit-frame-pointer tests/mt2.cpp core/*.cpp -o build/mt2
 build/mt2
 
 # Darwin leaks inspects the normal allocator in a separate, unsanitized process.
 xcrun clang++ "${flags[@]}" tests/sim.cpp core/*.cpp -o build/sim-leaks
 leaks --atExit -- build/sim-leaks >build/leaks.log 2>&1
 grep '0 leaks for 0 total leaked bytes' build/leaks.log
+xcrun clang++ "${flags[@]}" tests/mt2.cpp core/*.cpp -o build/mt2-leaks
+leaks --atExit -- build/mt2-leaks >build/mt2-leaks.log 2>&1
+grep '0 leaks for 0 total leaked bytes' build/mt2-leaks.log
