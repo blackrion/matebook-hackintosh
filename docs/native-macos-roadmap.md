@@ -8,9 +8,15 @@
 - 唯一目标硬件为本机 **HUAWEI MateBook 14 2024（Core Ultra 5 125H / Intel Xe-LPG `8086:7D55` UMA / `2880×1920 @ 120 Hz` OLED）**，不再背负 Arc BMG 独显、独立 Vulkan 应用、Mesa ANV、AIR→SPIR-V 转译器、`NVRM`/`NMXAccel`/`NMXAGDC` 桥接层或 `FFmpeg` 媒体包装的兼容性义务。
 - 旧栈仅作为当前桌面运行态对照并**冻结新特性开发**（只修阻塞日用的 P0 崩溃/息屏）；所有新开发直接面向纯 Apple 原生终态，验收通过即整批删除旧实现，严禁为了“兼容旧代码”妥协新设计。
 
-本文是正式重构路线图。当前旧栈整机验收未通过，缺同负载实体 Mac 对照。当前并行推进两条线：阶段 0 收口（息屏恢复、120 Hz 超期四段归因、VideoToolbox 最小 stub 发现验证）与阶段 1.1（独立进程验证 Intel Xe-LPG 原生 Metal 最小计算原型）。
+本文是正式重构路线图。当前旧栈整机验收未通过，缺同负载实体 Mac 对照。计划并行验证阶段 0 的系统接入与稳定性、GPU 资源生命周期，以及阶段 1.1 的独立进程原生 Metal 最小计算原型。下文的验收场景是设计要求，实测结果另行记录。
 
 ## 1. 怎样判断一层该不该留
+
+**从用户操作定义验收目标，按 macOS 系统契约划分职责，让 Meteor Lake 的硬件特性决定底层实现。** 以合盖前正在播放的视频为例，开盖后用户应能从原位置继续播放，画面、声音和触控板都应正常，无需重开应用或重置设备。
+
+**已确定的目标是让普通应用沿系统默认路径工作。** 优先复用系统的输入、调度、合成和媒体服务。驱动负责硬件差异，保证读写顺序、完成通知、错误传播和资源回收。
+
+**首选设计仍需在 7D55 上验证。** 以 Apple Intel 的双 Kext、`IOGraphicsAccelerator2` 和 `MTLIOAccelDevice` 为设计基线。25G342 上观察到的类关系只说明 Apple 如何组织 ICL 驱动。还需验证 GuC 提交、UMA 一致性、显示锁存和故障恢复，不能凭类名或扩展数量判定原生体验达标。
 
 | 处理方式 | 判断依据 | 退出条件 |
 | --- | --- | --- |
@@ -39,8 +45,18 @@
 
 - **Apple 原生 Intel 图形同构模型**：本机 `AppleIntelICLGraphics.kext` 直接继承 `IOGraphicsAccelerator2`（`IOMatchCategory = IOAccelerator`），与内置 AGDC 的 `AppleIntelICLLPGraphicsFramebuffer.kext` 构成双 Kext 架构；用户态 `AppleIntelICLGraphicsMTLDriver.bundle` 以 `MTLIOAccelDevice` 为基类，通过 `IOAccelerator.framework` 标准 UserClient 与内核通信，并由 `MTLCompilerService.xpc` 隔离编译。
 - **沙盒与 IOKit 硬边界**：`system.sb` 与 `com.apple.WebKit.GPUProcess.sb` 均只放行 `iokit-connection "IOAccelerator"`（后者启用了 `apply-message-filter`，限定标准 x86 external method 编号与 trap），**拒绝旁路 `IOService` 连接**。此外，`com.apple.WebKit.GPUProcess.sb` 仅对 `/Library/GPUBundles` 授予 `file-read*`，其 `file-map-executable` 白名单只含 `/System/Library/Extensions` 等受 SSV 保护的系统路径——这是非系统卷第三方 Metal 插件在 WebKit GPU 进程中面临的独立平台限制，必须如实建档，禁止破坏 SSV 或放宽沙盒绕过。
-- **VideoToolbox 自动发现边界**：本机 `VTDecoderXPCService.xpc` 与 `VTEncoderXPCService.xpc` 均带 `com.apple.security.cs.disable-library-validation = true`。`VideoToolbox.framework` 存在三条原生发现路径：`/Library/Video/Plug-Ins`（`CMClassImplementations` 插件，多数组件沙盒放行，但 `WebKit.GPUProcess.sb` 仅放行 `/System/Library/Video/Plug-Ins`）、`MediaExtension`（`com.apple.mediaextension.videodecoder`，适用于第三方解码扩展）以及 `AppleGVA`（通过 `IOAccelerator` 的 `IODVDBundleName` / `IOVARendererID` 加载，但内建 Intel 代际只到 ICL 且不含 AV1）。阶段 2 前须先用最小 stub 验证 `/Library/Video/Plug-Ins` 与 `MediaExtension` 在冷启进程和 XPC 下的实际发现结果。
+- **VideoToolbox 能否自动发现插件仍待验证。** 本机 `VTDecoderXPCService.xpc` 与 `VTEncoderXPCService.xpc` 均带 `com.apple.security.cs.disable-library-validation = true`。这项权限不能证明服务会搜索、选用或执行第三方编解码器。三种入口的适用范围见下表。
 - **I2C 触控板原生边界**：本机触控板 `TPDX`（`GXTP7863`）挂在 Meteor Lake `pci8086,7e78` 下，声明标准 HID-over-I2C（`PNP0C50`）。系统 `/System/Library/Extensions` 中无 `PNP0C50` 驱动，且 `AppleIntelLpssI2C.kext` 的 `IOPCIMatch` 不覆盖 `0x7e78`。因此触控板需保留最小 LPSS I2C + `PNP0C50` 传输层，上层直接对接已激活的系统原生 `IOHIDFamily` 与 `AppleMultitouchTrackpadHIDEventDriver`。
+
+### 媒体入口能覆盖哪些应用
+
+| 入口 | 已知边界 | 仍需验证 |
+| --- | --- | --- |
+| `/Library/Video/Plug-Ins` 下的 `CMClassImplementations` 插件 | 本机 WebKit GPU 沙盒对视频插件目录仅放行 `/System/Library/Video/Plug-Ins` | 用最小工厂分别记录普通进程、解码 XPC 和编码 XPC 是否发现插件、是否调用工厂，以及调用发生在哪个进程 |
+| `MediaExtension` 视频解码扩展 | [MEVideoDecoder](https://developer.apple.com/documentation/MediaExtension/MEVideoDecoder) 要求扩展具备专用授权与描述文件，客户端须主动调用 [VTRegisterProfessionalVideoWorkflowVideoDecoders()](https://developer.apple.com/documentation/videotoolbox/vtregisterprofessionalvideoworkflowvideodecoders%28%29)。Apple 不建议浏览器使用该接口 | 单列显式注册的专业应用结果，不外推至普通应用、Safari 或编码器。专业插件目录 `/Library/Video/Professional Video Workflow Plug-Ins/` 与上一行目录分开记录 |
+| `AppleGVA` | 本机观察到 `IOAccelerator` 的 `IODVDBundleName` / `IOVARendererID` 加载路径，内建 Intel 代际只到 ICL 且不含 AV1 | 按编码格式核实 7D55 上的实际选择和硬件执行，单列不支持的格式 |
+
+普通进程冷启动时不预热 Metal、不显式注册插件。将显式注册和 Metal 先启动分别作为对照。每种格式分开记录发现、工厂调用、会话创建、硬件执行、首帧正确性和销毁。最小工厂只能验证发现与调用。再用 QuickTime Player、访达快速查看和 Safari 播放同一素材，分别记录实际后端，无法确认时标为未知。
 
 证据入口包括[日用体验审计](../matebook14-native/docs/native-audit-20261227.md)、[验收方法](../matebook14-native/docs/reframe-native-experience.md)、[板级架构与部署记录](../matebook14-native/docs/architecture.md)和[历史补丁清单](../matebook14-native/docs/debt-ledger.md)。审计记录与本路线图分别维护。
 
@@ -96,7 +112,7 @@
 
 现有路线源于 Intel B580 驱动。上游提交 `3001ccd` 已包含 AIR 转译器和 ANV。2026-12-21 的 `8ab9572` 适配 Meteor Lake 统一内存，12 月 23 日由 `2e57ee6` 合入整机仓库。没有找到当时系统比较所有原生后端的决策记录。
 
-拟验证的路径如下。箭头表示最对齐 Apple 原生模型（`MTLIOAccelDevice` + 双 Kext）的目标数据流。
+最小计算原型验证编译与提交能力。同期核实普通进程和默认沙盒能否加载插件、打开标准 `IOAccelerator` 连接并完成一次请求。分别记录结果，避免计算已经跑通才发现目标进程无法接入。首选设计的目标数据流如下。
 
 ```text
 应用 / WindowServer → Metal.framework → Intel 原生 Metal 用户态驱动 (MTLIOAccelDevice)
@@ -111,6 +127,16 @@
 4. **最后接入系统桌面并退场旧栈。** 先验证普通应用和沙盒进程，再验证 WindowServer。对比冷启动、稳态帧间隔、功耗和长时稳定性。**全栈仅针对 7D55（Xe-LPG 12.70 UMA、PAT 一致性、Tile4）按最简原生模型实现，不再承担 BMG 独显或独立 Vulkan 应用的兼容义务。**
 
 直接编译与直接提交是两个独立里程碑。移除 SPIR-V 不能证明已移除 Vulkan。只有切断旧后端依赖后仍能跑完同一组场景，才能标记 Metal 独立运行。原生重构期间，**完全冻结旧 ANV/SPIR-V/`NMXAccel`/FFmpeg 路径的新特性开发**（仅允许修阻断当前日用的 P0 崩溃或息屏），新栈切入验收通过后整批删除旧代码及旧补丁队列。
+
+### 同一张 IOSurface 从写入到回收
+
+先用一张跨进程共享的表面说明各方在什么时候可以读、写、复用和释放。图形、显示与媒体都按同一套规则验证。
+
+1. **验证写入对消费者可见。** 记录底层分配、写入者和提交序号。生产者完成写入并满足缓存一致性要求后，消费者才能读取。用每帧不同的像素内容检测旧帧、撕裂和覆盖。
+2. **确认旧表面何时可复用。** 分别记录 GPU 写完、显示锁存、扫描输出不再引用旧表面的时刻。息屏期间完成或取消的事务单列，不能计作可见翻页。所有硬件访问结束且软件引用释放后才能回收存储。
+3. **验证异常退出和恢复。** 让生产者在提交后退出，或在等待显示期间取消请求、关闭屏幕。逐笔核对请求只有一个终态，等待者能得到完成或错误，旧队列的迟到通知不会释放新队列仍在使用的资源。
+
+**零拷贝与交互性能分别验收。** 同一分配、复制字节数和像素结果用来判断共享是否正确。再按同一负载比较 CPU 阻塞、GPU 等待、内存带宽、帧延迟和能耗。若复制减少而等待增加，先定位同步开销，不能据此宣称提速。
 
 ### 可参考的开源实现
 
@@ -137,6 +163,20 @@
 | 6 · 启动与清理 | 移除已证实冗余的补丁、旧后端和构建依赖 | 独立介质冷启动与恢复验证完成，原消费者均已迁移 |
 
 各阶段可以独立验证。每项迁移都要有明确的旧路径退出条件，避免将双实现长期留在生产环境。发生数据不一致、黑屏、看门狗、设备丢失或功耗明显退化时，停止切换并保留现场。不得靠降刷新率、降画质、禁用休眠或静默软件回退通过验收。
+
+### 用连续的日常操作验收整机
+
+以触控板滚动为例，从真实手势开始，沿 HID 输入、应用处理、Core Animation 合成、GPU 执行、显示锁存追到屏幕变化。用同一时基和可核对的事件、帧与提交标识关联各段。无法配对时只报告分段耗时，不把时间相近的事件拼成一帧。需要验证手指动作到面板实际发光的延迟时，用外部高速拍摄补足软件观测的两端。
+
+| 场景 | 观察重点 | 需要保留的失败证据 |
+| --- | --- | --- |
+| 滚动长网页，同时播放视频 | 首次响应、惯性滚动、停止后的最后一帧、音画同步 | 分开报告首帧与稳态延迟分布，保留最慢帧和未配对样本。120 Hz 回调不能代替可见内容更新 |
+| 多轮锁屏、息屏、合盖过夜再开盖 | 区分显示关闭与系统睡眠，检查首张新画面、首个输入、音频、网络和外设恢复 | 记录实际电源状态、待机耗电、黑屏或旧帧、需重开应用或重连设备的次数 |
+| 连续数天使用，交替接电、用电池并经历内存压力 | 重复打开与关闭相同工作负载，比较每轮静置后的驻留内存、未释放表面、功耗和风扇 | 留存随时间持续增长的资源、异常唤醒及首次出现退化的操作顺序，区分可回收缓存与未释放引用 |
+| 应用异常退出或 GPU 队列故障 | 在隔离环境验证其他应用能否继续响应、桌面能否保留、失败应用能否重新提交 | 记录受影响进程、错误返回、回收时间与 WindowServer 是否重启。重新登录后恢复仍算会话中断 |
+| macOS 小版本升级 | 同一组应用在升级前后重复冷启动、滚动、播放与睡醒 | 分开记录接口检查、实际加载和行为差异。能启动桌面只证明启动路径可用 |
+
+比较前固定素材、显示模式、亮度、供电、后台负载和测量起止点。先记录同版本实体 MacBook Pro 的机型、重复次数和波动范围，再为各场景约定可接受的差异。缺少实体机数据时只报告本机结果与同机回归。
 
 ### 每次验收应留存的记录
 
