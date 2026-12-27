@@ -2207,6 +2207,9 @@ private:
 		wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
 		push(5);
 		fBlanked = off;
+		// A flip armed just before display sleep cannot rely on another VBL.
+		// Complete that cookie as abandoned, never as a successful latch.
+		if (fUma && off) abortPend();
 		if (fPanel.maximum && fPanel.active && !fSysSuspended && !panelRestore(off ? 0 : fPanel.raw))
 			FBLOG("blank: AUX brightness verification failed (off=%d)", off);
 		cursorRefresh();   // hidden while asleep
@@ -2219,6 +2222,7 @@ private:
 			applyBpc10Locked("unblank");
 		if (fUma && !off) psrSyncLocked("unblank");
 		dispUnlock();
+		if (fUma && off) flipCheck();   // completion can re-enter scanout
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
 		// Linux's crtc disable does; the wake is a full modeset at the same mode (dpmsWake). Off by default until tested.
@@ -4414,7 +4418,14 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		dispLock();
 		if (fStopping) { dispUnlock(); return kIOReturnNotReady; }
 		uint32_t traceFlags = r->op == 3 ? xft::Home : 0u;
-		if (fSysSuspended || fRestorePending) { traceFrame(traceFlags | xft::Immediate); dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
+		if (intelxepace::completeWithoutLatch(fUma, fBlanked, fSysSuspended, fRestorePending, r->op)) {
+			// No new hardware ownership: preserve the last armed mapping and do
+			// not touch plane layout, DPT, colour or VRR while powered down.
+			traceFrame(traceFlags | xft::Immediate);
+			r->immediate = 1;
+			dispUnlock();
+			return kIOReturnSuccess;
+		}
 		uint32_t target = homeGgtt();
 		bool tile4 = false;
 		uint32_t flipFmt = 0u;

@@ -4794,6 +4794,7 @@ IOReturn NVAccel::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
 static int gNmxFlip = 0;
 static SInt64 gCntNmxFrames, gCntNmxQueued, gCntNmxDrop, gCntNmxWaitUs, gCntNmxLost, gCntNmxMarkLate;
 static SInt64 gCntNmxFlips, gCntNmxFlipUnbound, gCntNmxFlipRefused, gCntNmxFlipLate, gCntNmxFlipAbort, gCntNmxL2Fail, gCntNmxHome;
+static SInt64 gCntNmxUmaImmediate;
 static SInt64 gCntNmxBinds, gCntNmxUnbinds, gCntNmxBindRefused;
 static volatile SInt32 gNmxEverFlipped;
 static unsigned gNmxLogs;
@@ -6509,10 +6510,12 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
                     r.vrrFlags = 1; r.vrrMinExt = gNmxVrr[e->head].minExt; r.vrrMaxExt = gNmxVrr[e->head].maxExt;
                 }
                 const int armed = nmxArm(e, &r, sid);
-                if (armed >= 0) OSCompareAndSwap(0, 1, (volatile UInt32 *)&gNmxEverFlipped);
+                if (armed > 0 || (armed == 0 && !gNmxUMA)) OSCompareAndSwap(0, 1, (volatile UInt32 *)&gNmxEverFlipped);
                 if (armed > 0) return true;
-                if (armed == 0) {   // display asleep: armed, counted as presented
-                    OSAddAtomic64(1, &gCntNmxFlips); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[e->head]);
+                if (armed == 0) {   // CoreDisplay transaction accepted, no UMA latch observed
+                    if (gNmxUMA) OSAddAtomic64(1, &gCntNmxUmaImmediate);
+                    else OSAddAtomic64(1, &gCntNmxFlips);
+                    OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[e->head]);
                     return false;
                 }
             }
@@ -6864,6 +6867,7 @@ NVACCEL_CNT(nmxaccel_uma_resource_failed, gUmaResourceFailed, "UMA framebuffer r
 NVACCEL_CNT(nmxaccel_uma_resource_gated, gUmaResourceGated, "UMA probes before scanout registration");
 NVACCEL_CNT(nmxaccel_uma_resource_offline, gUmaResourceOffline, "UMA disconnected secondary pipe probes");
 NVACCEL_CNT(nmxaccel_flips,          gCntNmxFlips,       "frames flipped to (PLANE_SURFLIVE showed their scan-out buffer)");
+NVACCEL_CNT(nmxaccel_uma_immediate,  gCntNmxUmaImmediate, "UMA display transactions completed without a hardware latch");
 NVACCEL_CNT(nmxaccel_flip_unbound,   gCntNmxFlipUnbound, "frames copied because their surface has no scan-out buffer (or another size)");
 NVACCEL_CNT(nmxaccel_flip_refused,   gCntNmxFlipRefused, "frames copied because the framebuffer refused the flip");
 NVACCEL_CNT(nmxaccel_flip_late,      gCntNmxFlipLate,    "flips/homes not on the panel within 100 ms (completed anyway)");

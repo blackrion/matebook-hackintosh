@@ -17,6 +17,14 @@
 
 namespace intelxepace {
 
+// A display-only sleep (power 2 -> 1) can still receive a final composition.
+// There is no surface latch to await until the plane is enabled again. Keep
+// explicit home operations available for unmap/retirement while blanked.
+static inline bool completeWithoutLatch(bool uma, bool blanked, bool suspended, bool restoring, uint32_t op)
+{
+	return suspended || restoring || (uma && blanked && op == 2);
+}
+
 static inline uint32_t sinceStamp(uint32_t stamp, uint32_t counter, uint64_t frameNs)
 {
 	const uint32_t elapsed = counter - stamp; // modulo 2^32 microseconds

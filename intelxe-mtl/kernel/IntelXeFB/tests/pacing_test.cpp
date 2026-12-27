@@ -14,6 +14,19 @@ static int fails, checks;
 #define EQ(a, b) CHECK((uint64_t)(a) == (uint64_t)(b), "%s = %llu, want %llu", #a, (unsigned long long)(a), (unsigned long long)(b))
 #define HAS(text, needle) CHECK(strstr(text, needle) != nullptr, "missing \"%s\" in:\n%s", needle, text)
 
+static void testDisplaySleep()
+{
+	// A final Tile4 flip arrived after DidPowerOff (2 -> 1). The next wake
+	// must restore normal hardware completion, and home must remain usable.
+	EQ(completeWithoutLatch(true, false, false, false, 2), false);
+	EQ(completeWithoutLatch(true, true, false, false, 2), true);
+	EQ(completeWithoutLatch(true, true, false, false, 3), false);
+	EQ(completeWithoutLatch(false, true, false, false, 2), false);
+	EQ(completeWithoutLatch(true, false, true, false, 2), true);
+	EQ(completeWithoutLatch(true, false, false, true, 3), true);
+	EQ(completeWithoutLatch(true, false, false, false, 2), false);
+}
+
 static void testRates()
 {
 	EQ(rateMilliHz(180, 1000000000ull), 180000);             // 180 events in 1 s
@@ -206,6 +219,7 @@ int main()
 		auto none = samplePhase([&] { return ++stamps; }, [&] { return ++clocks; }, 0);
 		EQ(none.us, ~0u); EQ(stamps, 2); EQ(clocks, 2);
 	}
+	testDisplaySleep();
 	testRates();
 	testSource();
 	testLat();
