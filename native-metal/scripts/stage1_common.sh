@@ -82,7 +82,7 @@ run_stage1() {
 
     ./hacktion counters | tee "$out/${prefix}before.txt"
     status=0
-    "$exe" "$library" || status=$?
+    "$exe" "${@:4}" "$library" || status=$?
     ./hacktion counters | tee "$out/${prefix}after.txt"
     python3 - "$out/${prefix}before.txt" "$out/${prefix}after.txt" <<'PY'
 import re, sys

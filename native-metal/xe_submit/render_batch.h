@@ -3,11 +3,12 @@
 #include "intel/isl/isl.h"
 #include "xe_live.h"
 
-// One private PPGTT mapping. All offsets except the RT occupy distinct pages.
+// One private PPGTT. Place the RT last, on a 1 MiB boundary for Tile4.
 enum {
-    BASE = 0x1000000, BATCH = 0, VS_OFFSET = 4096, FS_OFFSET = 8192, STATE = 12288,
-    SYNC = 16384, RT = 20480, SIDE = 256, BYTES = RT + SIDE * SIDE * 4,
-    TABLE = 64, SURFACE = 128, VIEW = 256, CC = 320, BLEND = 384,
+    BASE = 0xfe0000, BATCH = 0, VS_OFFSET = 4096, FS_OFFSET = 8192, STATE = 12288,
+    SYNC = 16384, TEX = 65536, TEX_SIDE = 128, RT = TEX + TEX_SIDE * TEX_SIDE * 4,
+    SIDE = 256, RT_BYTES = SIDE * SIDE * 4, BYTES = RT + RT_BYTES,
+    TABLE = 64, SURFACE = 128, VIEW = 256, CC = 320, BLEND = 384, SOURCE = 448, SAMPLER = 512,
 };
 #define POST UINT64_C(0xc0ffee123456789a)
 #define SENTINEL UINT32_C(0xdeadbeef)
@@ -18,21 +19,59 @@ enum {
     dw += GFX125_##cmd##_length; \
 } while (0)
 
-static size_t build_batch(uint8_t *mem, const nm_render_program *p) {
+static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
+                    enum isl_format format, bool tiled, bool source, unsigned mocs) {
+    unsigned side = source ? TEX_SIDE : SIDE;
+    unsigned address = source ? TEX : RT;
+    isl_surf_usage_flags_t usage = source ? ISL_SURF_USAGE_TEXTURE_BIT :
+                                            ISL_SURF_USAGE_RENDER_TARGET_BIT;
+    struct isl_surf surf;
+    struct isl_surf_init_info info = {.dim = ISL_SURF_DIM_2D, .format = format,
+        .width = side, .height = side, .depth = 1, .levels = 1, .array_len = 1,
+        .samples = 1, .usage = usage, .row_pitch_B = side * 4,
+        .tiling_flags = tiled ? ISL_TILING_4_BIT : ISL_TILING_LINEAR_BIT};
+    if (!isl_surf_init_s(dev, &surf, &info))
+        return false;
+    printf("ISL format=%u tiling=%u pitch=%u size=%llu alignment=%u\n",
+           format, surf.tiling, surf.row_pitch_B, (unsigned long long)surf.size_B, surf.alignment_B);
+    if (surf.row_pitch_B != side * 4 || surf.size_B > side * side * 4 ||
+        (BASE + address) % surf.alignment_B ||
+        surf.tiling != (tiled ? ISL_TILING_4 : ISL_TILING_LINEAR)) return false;
+    struct isl_view view = {.usage = usage, .format = format, .levels = 1,
+                            .array_len = 1, .swizzle = ISL_SWIZZLE_IDENTITY};
+    isl_surf_fill_state(dev, state + offset, .surf = &surf, .view = &view,
+                        .address = BASE + address, .mocs = mocs);
+    return true;
+}
+
+static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled) {
     uint32_t *dw = (uint32_t *)(mem + BATCH);
     uint8_t *state = mem + STATE;
     const unsigned mocs = 2; // MTL internal WB
+    struct isl_device dev = {0};
+    isl_device_init(&dev, p->dev);
     *(uint32_t *)(state + TABLE) = SURFACE;
-    GFX125_RENDER_SURFACE_STATE_pack(NULL, state + SURFACE,
-        &(struct GFX125_RENDER_SURFACE_STATE){
-            .SurfaceType = SURFTYPE_2D, .SurfaceFormat = ISL_FORMAT_B8G8R8A8_UNORM,
-            .SurfaceBaseAddress = BASE + RT, .MOCS = mocs, .TileMode = LINEAR,
-            .Width = SIDE - 1, .Height = SIDE - 1, .SurfacePitch = SIDE * 4 - 1,
-            .SurfaceHorizontalAlignment = HALIGN_16, .SurfaceVerticalAlignment = VALIGN_4,
-            .MipTailStartLOD = 15, .ShaderChannelSelectRed = SCS_RED,
-            .ShaderChannelSelectGreen = SCS_GREEN, .ShaderChannelSelectBlue = SCS_BLUE,
-            .ShaderChannelSelectAlpha = SCS_ALPHA,
+    if (!surface(&dev, state, SURFACE, tiled ? ISL_FORMAT_R10G10B10A2_UNORM :
+                 ISL_FORMAT_B8G8R8A8_UNORM, tiled, false, mocs)) return 0;
+    if (p->sampled) {
+        *(uint32_t *)(state + TABLE + 4) = SOURCE;
+        if (!surface(&dev, state, SOURCE, ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs))
+            return 0;
+        GFX125_SAMPLER_STATE_pack(NULL, state + SAMPLER, &(struct GFX125_SAMPLER_STATE){
+            .MinModeFilter = MAPFILTER_NEAREST, .MagModeFilter = MAPFILTER_NEAREST,
+            .TCXAddressControlMode = TCM_CLAMP, .TCYAddressControlMode = TCM_CLAMP,
+            .TCZAddressControlMode = TCM_CLAMP,
         });
+        GFX125_BLEND_STATE_ENTRY_pack(NULL, state + BLEND + 4 * GFX125_BLEND_STATE_length,
+            &(struct GFX125_BLEND_STATE_ENTRY){
+                .ColorBufferBlendEnable = true, .ColorClampRange = COLORCLAMP_RTFORMAT,
+                .PreBlendColorClampEnable = true, .PostBlendColorClampEnable = true,
+                .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
+                .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
+                .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,
+                .DestinationAlphaBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
+            });
+    }
     GFX125_SF_CLIP_VIEWPORT_pack(NULL, state + VIEW, &(struct GFX125_SF_CLIP_VIEWPORT){
         .ViewportMatrixElementm00 = 128, .ViewportMatrixElementm11 = -128,
         .ViewportMatrixElementm22 = 1, .ViewportMatrixElementm30 = 128,
@@ -41,7 +80,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p) {
         .XMaxClipGuardband = 1, .YMaxClipGuardband = 1,
     });
     GFX125_CC_VIEWPORT_pack(NULL, state + CC, &(struct GFX125_CC_VIEWPORT){.MaximumDepth = 1});
-    // Zero BLEND_STATE and one zero entry enable all channels, blending off.
+
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
          .DepthCacheFlushEnable = true, .DCFlushEnable = true);
     EMIT(PIPELINE_SELECT, .PipelineSelection = _3D, .MaskBits = 3);
@@ -96,6 +135,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p) {
     EMIT(3DSTATE_VIEWPORT_STATE_POINTERS_CC, .CCViewportPointer = CC);
     EMIT(3DSTATE_BLEND_STATE_POINTERS, .BlendStatePointerValid = true, .BlendStatePointer = BLEND);
     EMIT(3DSTATE_BINDING_TABLE_POINTERS_PS, .PointertoPSBindingTable = TABLE);
+    if (p->sampled) EMIT(3DSTATE_SAMPLER_STATE_POINTERS_PS, .PointertoPSSamplerState = SAMPLER);
     EMIT(3DSTATE_DRAWING_RECTANGLE, .ClippedDrawingRectangleXMax = SIDE - 1,
          .ClippedDrawingRectangleYMax = SIDE - 1);
     EMIT(3DSTATE_SAMPLE_PATTERN, ._1xSample0XOffset = 0.5f, ._1xSample0YOffset = 0.5f);
@@ -135,20 +175,27 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p) {
          .LineWidth = 1, .PointWidth = 1);
     EMIT(3DSTATE_RASTER, .CullMode = CULLMODE_NONE, .APIMode = DX101,
          .ViewportZNearClipTestEnable = true, .ViewportZFarClipTestEnable = true);
-    EMIT(3DSTATE_SBE, .ForceVertexURBEntryReadLength = true, .VertexURBEntryReadLength = 1,
+    EMIT(3DSTATE_SBE, .NumberofSFOutputAttributes = p->fs.num_varying_inputs,
+         .AttributeActiveComponentFormat = {ACTIVE_COMPONENT_XYZW, ACTIVE_COMPONENT_XYZW},
+         .ForceVertexURBEntryReadLength = true, .VertexURBEntryReadLength = 1,
          .ForceVertexURBEntryReadOffset = true, .VertexURBEntryReadOffset = 1, .ConstantInterpolationEnable = p->fs.flat_inputs);
     EMIT(3DSTATE_WM, .BarycentricInterpolationMode = p->fs.barycentric_interp_modes,
          .ForceThreadDispatchEnable = ForceON);
     EMIT(3DSTATE_PS, .KernelStartPointer0 = FS_OFFSET - VS_OFFSET + p->fs.prog_offset_16,
-         ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1,
+         ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled,
+         .SamplerCount = p->sampled ? 1 : 0,
          .VectorMaskEnable = p->fs.uses_vmask, .MaximumNumberofThreadsPerPSD = p->ps_threads - 1,
          .DispatchGRFStartRegisterForConstantSetupData0 = p->fs.dispatch_grf_start_reg_16);
-    EMIT(3DSTATE_PS_EXTRA, .PixelShaderValid = true,
+    EMIT(3DSTATE_PS_EXTRA, .PixelShaderValid = true, .AttributeEnable = p->fs.num_varying_inputs != 0,
          .PixelShaderUsesSourceDepth = p->fs.uses_src_depth,
          .PixelShaderUsesSourceW = p->fs.uses_src_w,
          .PixelShaderRequiresSourceDepthandorWPlaneCoefficients = p->fs.uses_depth_w_coefficients,
          .PixelShaderKillsPixel = p->fs.uses_kill);
-    EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true);
+    EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled,
+         .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
+         .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
+         .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,
+         .DestinationAlphaBlendFactor = BLENDFACTOR_INV_SRC_ALPHA);
     EMIT(3DPRIMITIVE, .PrimitiveTopologyType = _3DPRIM_TRILIST,
          .VertexCountPerInstance = 3, .InstanceCount = 1);
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,

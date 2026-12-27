@@ -195,6 +195,8 @@ typedef struct {
     // Module-level function counter & first function body decoded
     uint32_t module_val_count;
     bool decoded_kernel_body;
+    uint32_t sample_fn, sample_offset;
+    bool has_sample, sample_verified;
     const char *want_entry;
     char *err;
     size_t err_cap;
@@ -342,11 +344,13 @@ static bool handle_type_record(decoder_t *d, uint32_t code, const uint64_t *ops,
         t.bits = (nops >= 1) ? (uint32_t)ops[0] : 1;
         t.elem_type = (nops >= 2) ? (uint32_t)ops[1] : 0;
         return push_type(d, &t);
-    case 18: case 20: // Single-field AIR return aggregate
-        if (nops == 2) {
-            t.kind = NM_TY_STRUCT;
-            t.elem_type = (uint32_t)ops[1];
-        }
+    case 18: case 20:
+        if (!nops) return false;
+        t.kind = NM_TY_STRUCT;
+        t.param_start = d->mod->func_param_count;
+        t.param_count = nops - 1;
+        for (unsigned i = 1; i < nops; i++)
+            if (!push_func_param(d, ops[i])) return false;
         return push_type(d, &t);
     case 21: // FUNCTION (isvararg, ret_ty, param0, param1, ...)
         t.kind = NM_TY_FUNC;
@@ -472,22 +476,48 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         nm_bc_inst_t in = { .kind = NM_OP_RET, .op0 = nops ? cur - ops[0] : 0 };
         return push_inst(d, &in);
     }
-    if (code == 6 || code == 7 || code == 8 || code == 27) {
-        // Bitcode operands use relative SSA IDs except for insertvalue's field.
-        if (nops != (code == 6 ? 2u : 3u) || (code == 27 && ops[2])) return false;
-        for (unsigned i = 0; i < (code == 27 ? 2u : nops); i++)
+    if (code == 34) {
+        // Explicit function type, direct call, nine arguments. Resolve the
+        // declaration name when the trailing module string table arrives.
+        if (nops != 13 || (ops[1] & ~1ull) != 32768 || !ops[3] || ops[3] > cur ||
+            cur - ops[3] != d->sample_fn || !d->sample_fn ||
+            ops[2] != d->mod->values[d->sample_fn].type_id ||
+            ops[2] >= d->mod->type_count) return false;
+        const nm_bc_type_t *fn = &d->mod->types[ops[2]];
+        if (fn->kind != NM_TY_FUNC || fn->param_count != 9) return false;
+        for (unsigned i = 0; i < 9; i++) {
+            if (!ops[i+4] || ops[i+4] > cur) return false;
+            const nm_bc_value_t *v = &d->mod->values[cur - ops[i+4]];
+            if (v->type_id != d->mod->func_params[fn->param_start + i]) return false;
+            // Normalized coordinates, zero offset, implicit LOD, no bias.
+            if (i >= 3 && (!v->is_const || v->const_i64 != (i == 3 ? -1 : 0) ||
+                           v->lanes[0] || v->lanes[1])) return false;
+        }
+        d->has_sample = true;
+        nm_bc_inst_t in = {.kind = NM_OP_SAMPLE_2D, .dst_type = fn->elem_type,
+            .op0 = cur - ops[4], .op1 = cur - ops[5], .op2 = cur - ops[6]};
+        in.dst_val = push_value(d, in.dst_type, false, 0);
+        return push_inst(d, &in);
+    }
+    if (code == 6 || code == 7 || code == 8 || code == 26 || code == 27) {
+        if (nops != (code == 6 || code == 26 ? 2u : 3u)) return false;
+        unsigned ids = nops - (code >= 26);
+        for (unsigned i = 0; i < ids; i++)
             if (!ops[i] || ops[i] > cur) return false;
-        nm_bc_inst_t in = { .op0 = cur - ops[0], .op1 = cur - ops[1],
-                            .op2 = nops == 3 && code != 27 ? cur - ops[2] : 0 };
+        nm_bc_inst_t in = {.op0 = cur - ops[0], .op1 = ids >= 2 ? cur - ops[1] : 0,
+                           .op2 = ids == 3 ? cur - ops[2] : 0};
         uint32_t ty = d->mod->values[in.op0].type_id;
         if (ty >= d->mod->type_count) return false;
         const nm_bc_type_t *type = &d->mod->types[ty];
-        if (code == 27) {
-            if (type->kind != NM_TY_STRUCT || type->elem_type != d->mod->values[in.op1].type_id)
-                return false;
-            in.kind = NM_OP_INSERT_VALUE;
+        if (code >= 26) {
+            if (type->kind != NM_TY_STRUCT || ops[ids] >= type->param_count) return false;
+            in.subop = ops[ids];
+            uint32_t field = d->mod->func_params[type->param_start + in.subop];
+            if (code == 27 && field != d->mod->values[in.op1].type_id) return false;
+            in.kind = code == 27 ? NM_OP_INSERT_VALUE : NM_OP_EXTRACT_VALUE;
+            if (code == 26) ty = field;
         } else {
-            if (type->kind != NM_TY_VECTOR || type->bits != 4) return false;
+            if (type->kind != NM_TY_VECTOR || (type->bits != 4 && type->bits != 2)) return false;
             in.kind = code == 6 ? NM_OP_EXTRACT_ELEMENT :
                       code == 7 ? NM_OP_INSERT_ELEMENT : NM_OP_SHUFFLE;
             if (code == 6) ty = type->elem_type;
@@ -608,7 +638,7 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                 d->decoded_kernel_body = true;
             } else if (sub_id == BC_BLK_BLOCKINFO || sub_id == BC_BLK_MODULE ||
                        sub_id == BC_BLK_TYPE || sub_id == BC_BLK_CONSTANTS ||
-                       sub_id == BC_BLK_METADATA) {
+                       sub_id == BC_BLK_METADATA || sub_id == BC_BLK_STRTAB) {
                 ok = walk_block(d, br, (unsigned)new_aw, (int)sub_id, in_function);
             }
             br->pos = sub_end;
@@ -694,6 +724,11 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                     is_proto = (d->ops[2] != 0);
                 }
                 uint32_t vid = push_value(d, fn_ty, false, 0);
+                if (is_proto && d->ops[1] == strlen("air.sample_texture_2d.v4f32") &&
+                    d->ops[0] <= UINT32_MAX) {
+                    d->sample_fn = vid;
+                    d->sample_offset = d->ops[0];
+                }
                 if (!is_proto && d->mod->kernel_fn_type_id == 0) {
                     d->mod->kernel_fn_val_id = vid;
                     d->mod->kernel_fn_type_id = fn_ty;
@@ -701,6 +736,11 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
             } else if (code == 16 && nops > 0) {
                 // SOURCE_FILENAME (optional)
             }
+        } else if (block_id == BC_BLK_STRTAB && code == 1 && blob) {
+            const char name[] = "air.sample_texture_2d.v4f32";
+            d->sample_verified = d->sample_offset <= blob_len &&
+                sizeof(name)-1 <= blob_len - d->sample_offset &&
+                !memcmp(blob + d->sample_offset, name, sizeof(name)-1);
         } else if (block_id == BC_BLK_CONSTANTS) {
             if (code == 1 && nops >= 1) {
                 d->const_cur_type = (uint32_t)d->ops[0];
@@ -751,6 +791,14 @@ static bool md_get_i64(const decoder_t *d, uint32_t md1, int64_t *out) {
     return true;
 }
 
+static bool semantic(const decoder_t *d, uint32_t id, char dst[96]) {
+    if (!id || id > d->md_count) return false;
+    const md_node_t *m = &d->md[id - 1];
+    if (m->kind != MD_STRING || !m->str_len || m->str_len >= 96) return false;
+    memcpy(dst, d->md_strbuf + m->str_offset, m->str_len + 1);
+    return true;
+}
+
 static bool parse_air_entry_metadata(decoder_t *d) {
     // Each metallib slice has a single kernel, vertex or fragment entry.
     // Each kernel node is: !{ptr @fn, !{}, !{arg0_md, arg1_md, ...}}
@@ -765,13 +813,24 @@ static bool parse_air_entry_metadata(decoder_t *d) {
             d->md[fn - 1].val_id != d->mod->kernel_fn_val_id) return false;
         if (d->mod->stage != NM_AIR_STAGE_KERNEL) {
             uint32_t list = d->md_refs[kn->ref_start + 1];
-            if (!list || list > d->md_count || d->md[list - 1].ref_count != 1) return false;
+            if (!list || list > d->md_count || !d->md[list - 1].ref_count) return false;
             uint32_t field = d->md_refs[d->md[list - 1].ref_start];
             if (!field || field > d->md_count || !d->md[field - 1].ref_count) return false;
             const md_node_t *output = &d->md[field - 1];
             bool vs = d->mod->stage == NM_AIR_STAGE_VERTEX;
             if (!md_is_str(d, d->md_refs[output->ref_start],
                            vs ? "air.position" : "air.render_target")) return false;
+            unsigned count = d->md[list - 1].ref_count - 1;
+            if (count > 2 || (!vs && count)) return false;
+            d->mod->varying_count = count;
+            for (unsigned j = 0; j < count; j++) {
+                uint32_t id = d->md_refs[d->md[list - 1].ref_start + j + 1];
+                if (!id || id > d->md_count) return false;
+                const md_node_t *node = &d->md[id - 1];
+                if (node->ref_count < 2 ||
+                    !md_is_str(d, d->md_refs[node->ref_start], "air.vertex_output") ||
+                    !semantic(d, d->md_refs[node->ref_start+1], d->mod->outputs[j])) return false;
+            }
             int64_t rt;
             if (!vs && (output->ref_count < 2 ||
                 !md_get_i64(d, d->md_refs[output->ref_start + 1], &rt) || rt != 0)) return false;
@@ -794,6 +853,7 @@ static bool parse_air_entry_metadata(decoder_t *d) {
 
             nm_air_arg_t arg;
             memset(&arg, 0, sizeof(arg));
+            bool resource_type = false;
             int64_t param_ord = 0;
             if (md_get_i64(d, d->md_refs[an->ref_start + 0], &param_ord)) {
                 arg.param_index = (uint32_t)param_ord;
@@ -809,6 +869,23 @@ static bool parse_air_entry_metadata(decoder_t *d) {
                     arg.kind = NM_ARG_VERTEX_ID;
                 } else if (md_is_str(d, tok, "air.position")) {
                     arg.kind = NM_ARG_POSITION;
+                } else if (md_is_str(d, tok, "air.fragment_input")) {
+                    arg.kind = NM_ARG_VARYING;
+                    if (j + 3 >= an->ref_count ||
+                        !semantic(d, d->md_refs[an->ref_start+j+1], arg.semantic) ||
+                        !md_is_str(d, d->md_refs[an->ref_start+j+2], "air.center") ||
+                        !md_is_str(d, d->md_refs[an->ref_start+j+3], "air.perspective")) return false;
+                } else if (md_is_str(d, tok, "air.texture")) {
+                    arg.kind = NM_ARG_TEXTURE;
+                    arg.buffer_index = UINT32_MAX;
+                } else if (md_is_str(d, tok, "air.sampler")) {
+                    arg.kind = NM_ARG_SAMPLER;
+                    arg.buffer_index = UINT32_MAX;
+                } else if (md_is_str(d, tok, "air.arg_type_name") && j + 1 < an->ref_count) {
+                    uint32_t name = d->md_refs[an->ref_start + j + 1];
+                    resource_type = (arg.kind == NM_ARG_TEXTURE &&
+                                     md_is_str(d, name, "texture2d<float, sample>")) ||
+                                    (arg.kind == NM_ARG_SAMPLER && md_is_str(d, name, "sampler"));
                 } else if (md_is_str(d, tok, "air.buffer")) {
                     arg.kind = NM_ARG_BUFFER;
                 } else if (md_is_str(d, tok, "air.thread_position_in_grid")) {
@@ -833,6 +910,8 @@ static bool parse_air_entry_metadata(decoder_t *d) {
                     j++;
                 }
             }
+            if ((arg.kind == NM_ARG_TEXTURE || arg.kind == NM_ARG_SAMPLER) &&
+                (!resource_type || arg.buffer_index == UINT32_MAX)) return false;
             d->mod->args[d->mod->arg_count++] = arg;
         }
         return true;
@@ -861,6 +940,7 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
 
     bitreader_t br = { .buf = bc, .pos = 32, .end = len * 8, .err = false };
     bool ok = walk_block(&d, &br, 2, -1, false);
+    if (ok && d.has_sample && !d.sample_verified) ok = false;
     if (ok && !d.decoded_kernel_body) {
         dec_err(&d, "no kernel FUNCTION_BLOCK decoded");
         ok = false;

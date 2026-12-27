@@ -27,7 +27,7 @@ typedef struct {
     uint32_t bits;          // INT width (e.g. 32, 64) or VECTOR lanes
     uint32_t elem_type;     // PTR pointee, VECTOR elem, or FUNC return type
     uint32_t addr_space;    // PTR address space (1=device, 2=constant, 3=threadgroup)
-    uint32_t param_start;   // FUNC param type indices in module.func_params[]
+    uint32_t param_start;   // STRUCT field or FUNC param type indices in module.func_params[]
     uint32_t param_count;
 } nm_bc_type_t;
 
@@ -39,6 +39,7 @@ typedef enum {
     NM_ARG_THREAD_POSITION_IN_THREADGROUP,
     NM_ARG_VERTEX_ID,
     NM_ARG_POSITION,
+    NM_ARG_VARYING, NM_ARG_TEXTURE, NM_ARG_SAMPLER,
 } nm_air_arg_kind_t;
 
 typedef struct {
@@ -46,6 +47,7 @@ typedef struct {
     uint32_t param_index;   // LLVM function argument ordinal
     uint32_t buffer_index;  // [[buffer(N)]] location index
     uint32_t addr_space;
+    char semantic[96];
     bool writable;          // air.read_write or air.write
     uint32_t type_id;       // LLVM type ID of parameter
 } nm_air_arg_t;
@@ -60,7 +62,7 @@ typedef enum {
     NM_OP_INSERT_ELEMENT,
     NM_OP_EXTRACT_ELEMENT,
     NM_OP_SHUFFLE,
-    NM_OP_INSERT_VALUE,
+    NM_OP_INSERT_VALUE, NM_OP_EXTRACT_VALUE, NM_OP_SAMPLE_2D,
 } nm_bc_op_kind_t;
 
 typedef struct {
@@ -94,6 +96,8 @@ typedef struct {
     uint32_t kernel_param_count;
     uint32_t first_param_val_id; // SSA value ID of param 0 inside FUNCTION_BLOCK
 
+    char outputs[2][96];
+    unsigned varying_count;
     nm_air_arg_t *args;
     uint32_t arg_count;
 

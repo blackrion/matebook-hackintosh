@@ -71,8 +71,42 @@ dyld zero_vulkan=1 zero_libLLVM=1 zero_nvmtl=1 zero_spirv=1
 
 本次绘制前后均为 dispatch_faults=0x0、missed_irq=0、stall:0/7、hang:0/4、fallback=18，uf 从 11 增至 12。otool -L 仅列出 libc++、libz、IOKit、libSystem。nm 和进程内映像检查通过。脚本在 /tmp/native-metal-proto/ 保留 render-before.txt、render-after.txt、render-dependencies.txt、render-symbols.txt。两条构建脚本都检查 dispatch_faults 为零以及 missed_irq、本次启动的 stall、hang 计数不变。
 
-仅支持本目录生成的可信直线样例、单采样、单个 RT 和 position 输入，未验证用户自定义插值、IOSurface、Tile4、系统 Metal 插件、桌面显示或白果对照。已有产物可用以下命令离线重建批处理，跳过 GPU 提交和像素验收。
+Stage 1.2a 样例仅覆盖可信直线程序、单采样、单个 RT 和 position 输入。自定义插值、IOSurface 和 Tile4 见下节。已有产物可用以下命令离线重建批处理，跳过 GPU 提交和像素验收。
 
 ```sh
 /tmp/native-metal-proto/render_tri_live /tmp/native-metal-proto/tri.metallib --offline
 ```
+
+## Stage 1.2c 纹理采样、插值与硬件混合
+
+从仓库根目录运行。脚本在 `/tmp/native-metal-proto/` 生成双入口 metallib、独立可执行文件和 `textured-{dependencies,symbols,before,after}.txt`。第二条命令仅重建两份批处理，不提交 GPU。
+
+```sh
+./native-metal/scripts/build_stage1_textured.sh
+/tmp/native-metal-proto/render_tex_live --textured /tmp/native-metal-proto/tex.metallib --offline
+```
+
+[Metal 样例](tests/tex_blend.metal)沿用 Stage 1.2a 的三角形。VS 返回 position、float2 UV、float4 tint。解码器按字段保留 insertvalue 和 extractvalue，核对 AIR 字符串表中的直接调用名 `air.sample_texture_2d.v4f32`，只取返回结构的颜色字段。支持当前工具链的中心透视插值、texture2d<float, sample> 和 sampler 各一个，均为位置 0。仅支持归一化坐标、隐式 LOD、零偏移。脚本先用[离线反例](tests/test_textured.py)检查错误调用、资源类型和语义不匹配。
+
+[编译器](compiler/air_render.c)按语义名和向量宽度链接 VS 与 FS。实测 VUE 槽 2、3 对应 brw_fs_prog_data.urb_setup 的属性 0、1。SBE 跳过 header 与 position，读取一个 32 字节单元。FS 的 num_varying_inputs 为 2，barycentric_interp_modes 为 1。NIR nir_texop_tex 使用 BTI 1 和采样器 0，BTI 0 留给 RT。两个目标和源纹理由 ISL 创建并填充表面状态。采样器为 nearest、clamp，BLEND_STATE 与 3DSTATE_PS_BLEND 的 RGBA 混合因子均为 SrcAlpha 和 OneMinusSrcAlpha。
+
+### 回读与精度
+
+- 源为 128×128 RGBA8 非对称棋盘和双轴梯度。覆盖像素 (x,y) 对应源坐标 (x−64,159−y)。tint 将绿色减半，源 alpha 为 85/255。CPU 以整数计算每通道 `round((c × max + 510 × d) / 765)`，其中 c 是染色后的 8 位值，d 是背景原始通道值，max 取 255、1023 或 3。逐点比较全部 32 位，包括 alpha 和未覆盖区域。
+- 线性 BGRA8 的背景为 0xff1854ba。IOSurface 的页通过 MAP_USERPTR 绑定到目标 GPU 地址，GEM BO 在该地址之前结束。等待 user fence 与 PostSync 后直接锁定并读取同一 IOSurface，无 GPU 到 CPU 的中间表面复制。
+- RGB10A2 的背景为 (96,333,729,3)。Tile4 UMA BO 的目标地址按 ISL 要求对齐到 1 MiB。每个 128 字节宽、32 行高的 tile 按 2×4 个 512 字节块排列。每块含 4×2 条缓存线，每条存放 4×4 个像素。[CPU 校验](xe_submit/render_tri_live.c)独立计算地址，R/G/B/A 分别从位 0、10、20、30 开始。
+- 初版连续红色梯度 `3 × (u mod 85)` 在 u=43 的 42 个点读到 236，理想值约 236.506，按公式应为 237。尚未定位硬件内部精度差异。验收图案把两轴低 5 位编码在红绿通道，高位编码在蓝色棋盘中，使理想值远离半整数。比较仍为零容差。结果仅覆盖该图案，不能推断所有临界值均与无限精度公式一致。
+
+### 2026-12-27 本机结果
+
+```text
+device 8086:7d55 rev 0x08 RCS0
+VS 320B, FS 640B, SIMD16, batch 992B
+BGRA8 linear IOSurface: inside=4096/4096 outside=61440/61440 written=4096 mismatches=0
+RGB10A2 Tile4 UMA: inside=4096/4096 outside=61440/61440 written=4096 mismatches=0
+dyld zero_vulkan=1 zero_libLLVM=1 zero_nvmtl=1 zero_spirv=1
+```
+
+两次绘制均收到 user fence 0x55aa0002 和 PostSync 0xc0ffee123456789a。脚本前后 dispatch_faults=0x0、missed_irq=0、stall:0/7、hang:0/4、fallback=21，uf 从 20 增至 22。otool -L 仅列出 libc++、libz、IOKit、IOSurface、CoreFoundation 和 libSystem，nm 与进程内映像检查通过。Stage 1.1 和 1.2a 真机回归分别精确匹配 4096/4096、65536/65536。
+
+本轮仅验证独立进程的离屏合成原语。未验证跨进程 IOSurface 同步、Tile4 IOSurface、OLED 扫描输出、系统 Metal 插件、SkyLight 或 QuartzCore 模块运行及白果对照。

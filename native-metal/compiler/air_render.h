@@ -6,6 +6,8 @@
 
 typedef struct {
     void *ctx;
+    const struct intel_device_info *dev;
+    bool sampled;
     struct brw_vs_prog_data vs;
     struct brw_fs_prog_data fs;
     const unsigned *vs_code, *fs_code;
