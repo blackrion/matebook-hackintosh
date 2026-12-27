@@ -262,3 +262,65 @@ SkyLight VS 7/7、FS 24/24。QuartzCore 非 imageblock 从 137/164 升至 164/16
 - FUNCTION_BLOCK record 58 阻塞 10 项，包括 `tile_downsample_4`、`tile_downsample_8`、`tile_simd_blur_27`、`tile_simd_blur_23`、`tile_simd_blur_19`、`tile_simd_blur_15`、`tile_simd_blur_11`、`tile_simd_blur_7`、`tile_simd_blur_5`、`tile_average_luma_quad`。
 
 CoreUI 单个共享库切片的首个导出 `CUIScaleClampKernel` 在入口名称核对处失败。CoreImage 前五类缺口按首个失败归类，依次为无独立阶段的库导出 1822、FUNCTION_BLOCK record 34 CALL 300、入口元数据 16、`air.gather_texture_2d.v4f16` 4、`air.atomic.global.store.i32` 3。库导出的计数表示当前解码器要求独立阶段入口，未测试宿主拼接后的可用性。
+
+## Stage 1.2g · imageblock、可见函数链接和 CCS0 二维纹理写回
+
+2026-12-27，macOS 26.7.3 25G342，8086:7D55 rev 08。下表按不同 AIR 切片统计。库函数另按导出名核对，不能当作独立计算管线。
+
+| 语料 | 1.2f ISA | 1.2g AIR | 1.2g NIR / ISA |
+|---|---:|---:|---:|
+| SkyLight | 31/31 | 31/31 | 31/31 |
+| QuartzCore 非 imageblock | 164/164 | 164/164 | 164/164 |
+| QuartzCore imageblock | 0/16 | 16/16 | 16/16 |
+| QuartzCore 合计 | 164/180 | 180/180 | 180/180 |
+| CoreUI 库 | 无独立入口 | 1/1，17/17 导出 | 不适用 |
+| CoreImage 库 | 无独立入口 | 1822/1822，2887/2887 导出 | 不适用 |
+| CoreImage CS 未绑定可见函数表 | 19/360 | 360/360 | 60/360 |
+| CoreImage CS 绑定单一可见函数 | 未测 | 360/360 | 360/360 |
+
+QuartzCore 分阶段为 VS 37/37、FS 119/119、CS 24/24。CoreImage 两行使用相同的 360 个入口。60 个独立通过，另 300 个需要指定链接目标。单目标编译没有剩余失败项，未绑定时只有一类失败，即 300 个 `unlinked visible function table`。上轮五类阻塞的处理如下。
+
+| 1.2f 首个阻塞 | 1.2g 结果 |
+|---|---|
+| 1822 个无独立阶段的库切片 | 按 STRTAB 精确匹配函数名，解码指定函数体和可达 helper。只计 AIR |
+| 300 个 record 34 CALL | 识别显式函数类型和指向该类型的指针，校验跨模块签名，单目标内联 300/300 |
+| 16 个入口元数据错误 | 识别 read_write、uint、ushort 和二维数组纹理 |
+| 4 个 gather | NIR tg4，显式通道和偏移 |
+| 3 个 global atomic store | 32 位 relaxed exchange，另支持 add、signed min/max 与 SLM 原子操作 |
+
+[语料门禁](tests/test_quartzcore_corpus.c)分别检查未绑定和绑定两种结果，并拒绝不存在的导出名和不相容的调用签名。[apply_gain](tests/visible.metal)由 Metal 工具链独立编译，从参数表读取输入索引和增益，返回经缩放的 float4。离线假定所有有效表项均指向该定义。比较返回类型、参数、结构布局与地址空间，opaque 资源仅比较外层结构和地址空间。未实现不同表项指向不同函数的运行时分派。没有以此验证系统 CoreImage 管线、CoreUI 宿主调用、实际参数布局或系统滤镜输出。
+
+### imageblock 离线约定
+
+10 个失败切片中首次出现的 FUNCTION_BLOCK record 58 均为单操作数 1，表示对前一个 SSA 结果执行 FREEZE。例如 `tile_simd_blur_27` 在纹理读取后冻结聚合返回值，再提取颜色。解码器保留源类型与独立 SSA 编号。降低沿用已具体化的值或聚合字段，未实现完整 poison 传播。另 6 个切片原先卡在参数 0。现在识别 `air.imageblock`、quad lane 和 quadgroup 编号，支持 quad XOR、SIMD shuffle、跨向量填充和屏障。
+
+- 隐式布局使用 BTI 241 的浮点二维图集，工作组原点为组坐标乘 32，叠加块内坐标。仅覆盖当前语料的零附件、零样本选择。
+- 显式布局把 SLM 前 32 KiB 留给线程组对象，后 8 KiB 存放 32×32 个 half4，行距 256 字节。切片导出每个线程写一个 texel，使用 AIR 提供的源偏移、目的位置和 LOD。
+- 语料仍按 32×1×1 编译。这里的图集、SLM、四线程分组和逐线程导出都是离线约定。尚未验证 Apple tile 尺寸、跨阶段驻留、整块导出的覆盖范围或同步等价性。没有把这些系统着色器提交到 GPU。
+
+### 真机闭环与复现
+
+[write_2d.metal](tests/write_2d.metal)使用 `texture2d<float, access::write>`，要求 AIR 恰有一条 `air.write_texture_2d.v4f32`。[CCS0 测试](xe_submit/write_2d_live.c)使用 ISL 线性 B8G8R8A8_UNORM storage surface、BTI 1、gen125 Binding Table Pool 和 COMPUTE_WALKER。SIMD16，ISA 464 字节，8×256 组，每组 32×1。IOSurface 以 MAP_USERPTR 绑定，行距 1024 字节，无影子缓冲。GPU 覆盖哨兵后，CPU 等待 user fence 和 PostSync，重新锁定同一 IOSurface，按 B=x XOR y、G=y、R=x、A=255 逐字节核对，65536/65536，误差 0。此项只验证自编二维写入内核。没有白果对照。
+
+从仓库根目录运行。下例的故障位只对应本次开机，先核对实际基线。独立检查新批次可用 `native-metal/scripts/build_stage1_write_2d.sh --offline`。
+
+```sh
+./hacktion counters
+for kind in compute render textured skylight helper write_2d corpus; do
+    NM_EXPECT_DISPATCH_FAULTS=0x2 ./native-metal/scripts/build_stage1_${kind}.sh || break
+done
+./hacktion counters
+```
+
+语料日志在 `/tmp/native-metal-proto/skylight/` 下的 `corpus.log`、`quartzcore.log`、`coreui.log`、`coreimage-unlinked.log` 和 `coreimage.log`。
+
+最终六个真机脚本共 14 次提交，uf 137→151。向量与栈测试各 4096/4096，三角形、纹理、合成、量化探针、三点滤波及二维写入各目标均为 65536/65536。二维写入的 user fence 为 `0x55aa0002`，PostSync 为 `0xc0ffee123456789a`。严格 C 编译、otool、nm、dyld 映像审计和引用与资产单测 7/7 均通过。系统 libllvm-flatbuffers.dylib 沿用既有单独记录规则。验证版 gen125 打包器拒绝原 walker 的 L1CC_UC，两个计算路径统一使用 L1CC_WB 并重新实测。
+
+| 真机窗口 | 前 | 后 | 开机增量 |
+|---|---:|---:|---:|
+| dispatch_faults | 0x2 | 0x2 | 0 |
+| missed_irq | 0 | 0 | 0 |
+| hang（开机/24h） | 0/4 | 0/4 | 0 |
+| stall（开机/24h） | 0/6 | 0/6 | 0 |
+
+fallback 保持 22，tlb/bind/irqw 为 0/0/0。本次仅覆盖已有回退状态。相同 sticky 位再次置位无法靠差值识别。未改动系统组件、引导和电源策略。

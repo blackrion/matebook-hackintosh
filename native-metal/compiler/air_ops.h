@@ -106,6 +106,25 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
                    !strcmp(name,"air.convert.f.v2f32.u.v2i32"))) return nir_u2f32(b,x);
     if (n == 1 && !strcmp(name,"air.convert.f.v2f16.u.v2i32")) return nir_u2f16(b,x);
     if (n == 1 && !strcmp(name,"air.abs.s.i32")) return nir_iabs(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v4f16.u.v4i8")) return nir_u2f16(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.u.v4i16.f.v4f32")) return nir_f2u16(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.s.v2i32.u.v2i16")) return nir_u2u32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.f16.u.i32")) return nir_u2f16(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v2f32.s.v2i16")) return nir_i2f32(b,x);
+    if (n == 2 && !strcmp(name,"llvm.umax.i16")) return nir_umax(b,x,y);
+    if (n == 2 && !strcmp(name,"air.rotate.i32")) return nir_ior(b,nir_ishl(b,x,y),nir_ushr(b,x,nir_ineg(b,y)));
+    if (n == 3 && !strcmp(name,"air.clamp.s.i32")) return nir_imin(b,nir_imax(b,x,y),z);
+    if (n == 1 && !strcmp(name,"air.convert.s.v3i32.u.v3i16")) return nir_u2u32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.u.v2i16.s.v2i32")) return nir_u2u16(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v3f32.u.v3i16")) return nir_u2f32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.f32.s.i16")) return nir_i2f32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.u.v4i32.f.v4f16")) return nir_f2u32(b,x);
+    if (n == 1 && !strcmp(name,"air.reverse_bits.i32")) return nir_bitfield_reverse(b,x);
+    if (n == 2 && !strcmp(name,"air.max.s.v2i32")) return nir_imax(b,x,y);
+    if (n == 2 && (!strcmp(name,"llvm.smin.i16") || !strcmp(name,"air.min.s.i32") ||
+                   !strcmp(name,"air.min.s.v2i32"))) return nir_imin(b,x,y);
+    if (n == 2 && !strcmp(name,"air.fast_ldexp.f32")) return nir_ldexp(b,x,y);
+    if (n == 1 && !strcmp(name,"air.fast_cos.f32")) return nir_fcos(b,x);
     char suffix[16];
     if (x->num_components == 1) snprintf(suffix, sizeof(suffix), ".f%u", x->bit_size);
     else snprintf(suffix, sizeof(suffix), ".v%uf%u", x->num_components, x->bit_size);
@@ -139,6 +158,8 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     }
 #define MATCH(op, argc) (n == argc && !strncmp(name,"air." op, sizeof("air." op)-1) && \
                          !strcmp(name+sizeof("air." op)-1,suffix))
+    if (MATCH("fast_fmod",2)) return nir_frem(b,x,y);
+    if (MATCH("round",1)) return nir_fmul(b,nir_fsign(b,x),nir_ffloor(b,nir_fadd_imm(b,nir_fabs(b,x),0.5)));
     if (MATCH("fast_ceil",1) || MATCH("ceil",1)) return nir_fceil(b,x);
     if (MATCH("fast_fmax3",3) || MATCH("fmax3",3)) return nir_fmax(b,nir_fmax(b,x,y),z);
     if (MATCH("fast_exp",1) || MATCH("exp",1)) return nir_fexp2(b,nir_fmul_imm(b,x,1.4426950408889634));
@@ -167,4 +188,21 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     if (MATCH("fma",3) || MATCH("fast_fma",3)) return nir_ffma(b,x,y,z);
 #undef MATCH
     return NULL;
+}
+
+// Compare the AIR64 signatures across two independently numbered type tables.
+// Opaque resources are only compared by address space and wrapper layout.
+static bool same_type(const nm_air_module_t *a, unsigned ai,
+                      const nm_air_module_t *b, unsigned bi, unsigned depth) {
+    if (depth > 16 || ai >= a->type_count || bi >= b->type_count) return false;
+    const nm_bc_type_t *x = a->types+ai, *y = b->types+bi;
+    if (x->kind != y->kind || x->bits != y->bits || x->addr_space != y->addr_space ||
+        x->param_count != y->param_count) return false;
+    if (x->kind == NM_TY_PTR || x->kind == NM_TY_FUNC ||
+        x->kind == NM_TY_VECTOR || x->kind == NM_TY_ARRAY)
+        if (!same_type(a,x->elem_type,b,y->elem_type,depth+1)) return false;
+    for (unsigned i=0; i<x->param_count; i++)
+        if (!same_type(a,a->func_params[x->param_start+i],
+                       b,b->func_params[y->param_start+i],depth+1)) return false;
+    return true;
 }

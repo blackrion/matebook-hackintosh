@@ -75,6 +75,9 @@ static void record(failure *list, unsigned *count, const char *err) {
 
 static const char *label[] = {"VS","FS","CS","total","imageblock","library"};
 
+static nm_air_module_t visible;
+static unsigned linked, linked_isa, exports, decoded_exports, unlinked, freezes;
+
 static int scan(const char *path, stats totals[6], failure **failures, unsigned *count) {
     FILE *fp = fopen(path,"rb");
     struct stat st;
@@ -95,8 +98,8 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         bool alias = false;
         for (size_t j=0; j<i; j++)
             if (lib.functions[j].bitcode == f->bitcode) alias = true;
-        if (alias) continue;
-        modules++;
+        if (alias && f->stage <= NM_AIR_STAGE_KERNEL) continue;
+        if (!alias) modules++;
         bool library = f->stage > NM_AIR_STAGE_KERNEL;
         bool tile = !library && memmem(f->bitcode,f->bitcode_size,"imageblock",10) != NULL;
         printf("%s %s%s ",label[library ? 5 : f->stage],f->name,tile ? " [imageblock]" : "");
@@ -104,20 +107,61 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         char err[768];
         nm_air_module_t m;
         bool ok = nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,&m,err,sizeof(err));
-        if (ok && !library && m.stage != f->stage) return 1;
+        if (ok && (library ? m.stage != NM_AIR_STAGE_UNKNOWN : m.stage != f->stage)) return 1;
+        if (library) {
+            if (!exports) {
+                nm_air_module_t absent;
+                char why[128];
+                if (nm_air_bc_decode(f->bitcode,f->bitcode_size,"__missing_export__",&absent,why,sizeof(why)))
+                    return 1;
+            }
+            exports++;
+            decoded_exports += ok;
+            printf("visible AIR=%d %s\n",ok,err);
+            nm_air_module_dispose(&m);
+            if (!alias) {
+                totals[5].count++;
+                totals[3].count++;
+                totals[5].air += ok;
+                totals[3].air += ok;
+            }
+            if (!ok) record(list,count,err);
+            continue;
+        }
 
         bool valid = false;
         unsigned bytes = 0;
         if (ok && f->stage == NM_AIR_STAGE_KERNEL) {
+            if (tile) for (unsigned j=0; j<m.inst_count; j++)
+                if (m.insts[j].kind == NM_OP_FREEZE) { freezes++; break; }
+            for (unsigned j=0; j<m.arg_count; j++)
+                if (m.args[j].kind == NM_ARG_FUNCTION_TABLE && visible.inst_count) {
+                    if (!linked) {
+                        // An incompatible signature must not be silently substituted.
+                        nm_air_module_t bad = visible;
+                        bad.kernel_fn_type_id = visible.types[visible.kernel_fn_type_id].elem_type;
+                        m.visible = &bad;
+                        nm_intel_cs_binary_t rejected;
+                        if (nm_compile_air_to_intel_cs(&m,32,&rejected,err,sizeof(err)) ||
+                            !strstr(err,"visible signature mismatch")) return 1;
+                        nm_intel_cs_binary_dispose(&rejected);
+                    }
+                    m.visible = &visible;
+                    linked++;
+                    printf("[linked %s] ",visible.kernel_name);
+                    break;
+                }
             nm_intel_cs_binary_t cs;
             if (nm_compile_air_to_intel_cs(&m,32,&cs,err,sizeof(err))) bytes = cs.binary_size;
             valid = cs.validated;
+            if (m.visible && bytes) linked_isa++;
+            if (!bytes && !strcmp(err,"unlinked visible function table")) unlinked++;
             nm_intel_cs_binary_dispose(&cs);
         } else if (ok) bytes = nm_compile_stage(&m,&valid,err,sizeof(err));
         printf("AIR=%d NIR=%d ISA=%uB %s\n",ok,valid,bytes,err);
         if (bytes && !valid) return 1;
         if (!bytes && !tile)
-            record(list,count,library ? "library export without VS/FS/CS entry" : err);
+            record(list,count,err);
         for (unsigned j = 0; j < 6; j++) {
             if (j != (library ? 5u : (unsigned)f->stage) && j != 3 && !(tile && j == 4)) continue;
             totals[j].count++;
@@ -134,6 +178,21 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
 }
 
 int main(int argc, char **argv) {
+    const char *fixture = getenv("NM_VISIBLE_METALLIB");
+    if (fixture) {
+        uint8_t data[65536];
+        FILE *fp = fopen(fixture,"rb");
+        if (!fp) return 1;
+        size_t size = fread(data,1,sizeof(data),fp);
+        fclose(fp);
+        nm_metallib_t lib = {0};
+        char err[256];
+        if (!direct(data,size,&lib)) return 1;
+        const nm_metallib_fn_t *f = nm_metallib_find(&lib,"apply_gain");
+        if (!f || !nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,&visible,err,sizeof(err)) ||
+            visible.stage != NM_AIR_STAGE_UNKNOWN) return 1;
+        nm_metallib_dispose(&lib);
+    }
     stats totals[6] = {0};
     failure *failures = NULL;
     unsigned count = 0;
@@ -150,9 +209,20 @@ int main(int argc, char **argv) {
         stats t = totals[j];
         if (t.count) printf("%s AIR=%u/%u NIR=%u/%u ISA=%u/%u\n",label[j],t.air,t.count,t.nir,t.count,t.isa,t.count);
     }
+    nm_air_module_dispose(&visible);
+    if (exports) printf("library exports AIR=%u/%u (no independent stage)\n",decoded_exports,exports);
+    if (linked) printf("monomorphic visible linkage ISA=%u/%u\n",linked_isa,linked);
     if (!audit_passed(audit_loaded_images())) return 1;
+    if (fixture || getenv("NM_CHECK_UNLINKED")) {
+        if (totals[2].count != 360 || totals[2].air != 360 || totals[5].count != 1822 ||
+            exports != 2887 || decoded_exports != exports) return 1;
+        if (!fixture) return totals[2].isa != 60 || unlinked != 300;
+        return totals[2].isa != 360 || linked != 300 || linked_isa != 300;
+    }
+    if (argc == 2 && strstr(argv[1],"/CoreUI.framework/"))
+        return exports != 17 || decoded_exports != 17 || totals[5].count != 1;
     if (argc > 1) return !totals[3].count;
     return !(totals[0].count == 37 && totals[1].count == 119 && totals[2].count == 24 &&
              totals[4].count == 16 && totals[0].isa == 37 && totals[1].isa == 119 &&
-             totals[2].isa - totals[4].isa == 8 && totals[3].air >= 170);
+             freezes >= 10 && totals[2].isa == 24 && totals[4].isa == 16 && totals[3].isa == 180);
 }

@@ -39,7 +39,7 @@ typedef enum {
     NM_ARG_THREAD_POSITION_IN_THREADGROUP,
     NM_ARG_VERTEX_ID, NM_ARG_INSTANCE_ID,
     NM_ARG_POSITION, NM_ARG_POINT_COORD,
-    NM_ARG_VARYING, NM_ARG_TEXTURE, NM_ARG_SAMPLER,
+    NM_ARG_FUNCTION_TABLE, NM_ARG_QUAD_ID, NM_ARG_QUAD_LANE, NM_ARG_IMAGEBLOCK, NM_ARG_VARYING, NM_ARG_TEXTURE, NM_ARG_SAMPLER,
 } nm_air_arg_kind_t;
 
 typedef struct {
@@ -63,7 +63,7 @@ typedef enum {
     NM_OP_INSERT_ELEMENT,
     NM_OP_EXTRACT_ELEMENT,
     NM_OP_SHUFFLE,
-    NM_OP_INSERT_VALUE, NM_OP_EXTRACT_VALUE, NM_OP_CALL, NM_OP_CMP, NM_OP_SELECT, NM_OP_BR, NM_OP_PHI, NM_OP_NEG, NM_OP_ALLOCA, NM_OP_SWITCH,
+    NM_OP_INSERT_VALUE, NM_OP_EXTRACT_VALUE, NM_OP_CALL, NM_OP_CMP, NM_OP_SELECT, NM_OP_BR, NM_OP_PHI, NM_OP_NEG, NM_OP_ALLOCA, NM_OP_SWITCH, NM_OP_FREEZE,
 } nm_bc_op_kind_t;
 
 typedef struct {
@@ -81,6 +81,7 @@ typedef struct {
 typedef struct {
     uint32_t name_offset, name_size;
     char name[512];
+    uint32_t global_as;
     uint32_t initializer, cast_source; // one-based global initializer / bitcast source
     unsigned gep_base, gep_type, num_indices, indices[16];
     bool is_const;
@@ -119,6 +120,8 @@ typedef struct nm_air_module {
     // has an independent function-local SSA namespace.
     struct nm_air_module *helpers;
     unsigned helper_count;
+    // Optional borrowed, monomorphic visible function table specialization.
+    const struct nm_air_module *visible;
 } nm_air_module_t;
 
 // Decode an unwrapped AIR LLVM bitcode buffer (starting with "BC\xC0\xDE") for `entry_name`

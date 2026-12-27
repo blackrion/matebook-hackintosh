@@ -3,15 +3,7 @@
 #include "intel/isl/isl.h"
 #include "xe_live.h"
 
-// One private PPGTT. Place the RT last, on a 1 MiB boundary for Tile4.
-enum {
-    BASE = 0xfe0000, BATCH = 0, VS_OFFSET = 4096, FS_OFFSET = 8192, STATE = 12288,
-    SYNC = 16384, TEX = 65536, TEX_SIDE = 128, RT = TEX + TEX_SIDE * TEX_SIDE * 4,
-    SIDE = 256, RT_BYTES = SIDE * SIDE * 4, BYTES = RT + RT_BYTES,
-    TABLE = 64, SURFACE = 128, VIEW = 256, CC = 320, BLEND = 384, SOURCE = 448, SAMPLER = 512,
-};
-#define POST UINT64_C(0xc0ffee123456789a)
-#define SENTINEL UINT32_C(0xdeadbeef)
+#include "surface_layout.h"
 
 #define EMIT(cmd, ...) do { \
     struct GFX125_##cmd packet = { GFX125_##cmd##_header, __VA_ARGS__ }; \
