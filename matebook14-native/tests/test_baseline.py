@@ -18,7 +18,9 @@ def bundle(kind):
     runs = []
     for i in range(3):
         samples = dict(pixel=dict(rc=0, raw=dict(passed=21, failed=[])),
-                       gpu=dict(rc=0, raw=dict(vec4_GBs=[30, 34, 32][i], glass9_Gpix_s=1, surface_roundtrip_us=500)))
+                       gpu=dict(rc=0, raw=dict(vec4_GBs=[30, 34, 32][i], glass9_Gpix_s=1, surface_roundtrip_us=500,
+                                              verified_values=8<<23, elements=1<<23, repetitions=16,
+                                              verified_surface_pixels=512**2)))
         runs.append(dict(run_id=kind + str(i), samples=samples, power="ac", end_power="ac"))
     return dict(protocol=b.PROTOCOL, host=host, workload="a"*64, quick=False, runs=runs)
 
@@ -60,13 +62,30 @@ class Baseline(unittest.TestCase):
         a, m = bundle("apple-physical"), bundle("matebook")
         self.assertEqual(b.compare(a, m)["probes"]["gpu"]["delta"]["vec4_GBs"]["candidate_minus_reference"], 0)
         self.assertEqual(b.compare(a, a)["probes"]["pixel"]["status"], "INCOMPARABLE")
-        for key, value in (("workload", "b"*64), ("quick", True), ("runs", m["runs"][:2])):
+        for key, value in (("workload", "b"*64), ("runs", m["runs"][:2])):
             self.assertEqual(b.compare(a, dict(m, **{key:value}))["probes"]["gpu"]["status"], "INCOMPARABLE")
         m["runs"][0]["end_power"] = "battery"
         self.assertEqual(b.compare(a, m)["probes"]["gpu"]["status"], "INCOMPARABLE")
         m["runs"][1]["run_id"] = m["runs"][0]["run_id"]
         with self.assertRaises(ValueError):
             b.report(m)
+
+    def test_workload_shape_and_audio_coverage(self):
+        m = bundle("matebook")
+        self.assertEqual(b.report(dict(m, quick=True))["probes"]["gpu"]["status"], "UNVERIFIED")
+        short = bundle("matebook")
+        short["quick"] = True
+        for run in short["runs"]:
+            run["samples"]["gpu"]["raw"].update(verified_values=8<<20, elements=1<<20, repetitions=3)
+        self.assertEqual(b.compare(bundle("apple-physical"), short)["probes"]["gpu"]["status"], "INCOMPARABLE")
+        m["runs"][0]["samples"]["gpu"]["raw"]["verified_values"] = 1
+        self.assertEqual(b.report(m)["probes"]["gpu"]["status"], "UNVERIFIED")
+        audio = dict(synthetic=False, frames=512, sample_rate=44100, span_s=10, cycles=861,
+                     jitter_p99_us=30, late=0, overloads=0)
+        self.assertEqual(b.extract("audio", dict(rc=0, raw=audio), False)["late"], 0)
+        for change in (dict(cycles=1), dict(span_s=2), dict(synthetic=True), dict(frames=True)):
+            with self.assertRaises(ValueError):
+                b.extract("audio", dict(rc=0, raw=dict(audio, **change)), False)
 
     def test_recompute(self):
         m = bundle("matebook")

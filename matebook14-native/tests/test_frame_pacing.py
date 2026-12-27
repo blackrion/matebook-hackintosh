@@ -89,7 +89,9 @@ def make_drag_round(
     doc = dict(
         run_id=run_id,
         schema=1,
+        clock="CADisplayLink",
         target_hz=120,
+        visibility=dict(checks=2, awake_unlocked=2, draws=len(intervals), visible=len(intervals), maximum_hz=120),
         interval_ms=intervals,
         before=before,
         after=after,
@@ -106,6 +108,15 @@ def make_drag_round(
 
 
 class TestFramePacingReport(unittest.TestCase):
+    def test_series_rejects_smoke_and_unknown_visibility_despite_perfect_counters(self):
+        docs = [make_drag_round(run_id=str(i), start=4000*i + 100) for i in range(3)]
+        self.assertTrue(report_series(docs)["signoff"])
+        for change in (dict(clock="CVDisplayLink"), dict(visibility={}), dict(quick=True), dict(synthetic=True)):
+            with self.subTest(change=change):
+                result = report_series([dict(docs[0], **change), *docs[1:]])
+                self.assertFalse(result["signoff"])
+                self.assertTrue(result["reasons"])
+
     def test_parse_present_window_live_format(self):
         raw = (
             "mark n 256 p50 5034 p95 7946 p99 8960 max 9700 over_8333us 11 over_16667us 0 | "

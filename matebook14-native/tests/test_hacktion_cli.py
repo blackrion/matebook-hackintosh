@@ -102,13 +102,19 @@ class HacktionCLI(unittest.TestCase):
             self.assertEqual(self.invoke("build", "--only", "plugin", "--output", tmp), 9)
             self.assertEqual(run.call_args.args[0][-1], "plugin-only")
             self.assertEqual(self.invoke("bench", "qos"), 1)
-            self.assertEqual(run.call_args.args[0][-3:], ["tools/perf-suite/scheduler_qos_bench.py",
-                                                         "--quick", "--json"])
+            self.assertEqual(run.call_args.args[0][-2:], ["tools/perf-suite/scheduler_qos_bench.py", "--json"])
             run.reset_mock()
             run.return_value.returncode = 0
             with patch("hacktion_lib.probes._cached_native_probe",
                        side_effect=lambda src, _cache: (0, Path(f"/tmp/fake-{src.stem}"))):
-                self.assertEqual(self.invoke("bench", "memory"), 0)
+                self.assertEqual(self.invoke("bench", "display"), 2)
+                run.assert_not_called()
+                run.return_value.stdout = "{}"
+                self.assertEqual(self.invoke("bench", "display", "--gui"), 2)
+                self.assertEqual(json.loads(self.stdout.getvalue())["status"], "unverified")
+                self.assertEqual(run.call_args.args[0], ["/tmp/fake-native_window_drag", "--json"])
+                run.reset_mock()
+                self.assertEqual(self.invoke("bench", "memory", "--quick"), 0)
             self.assertEqual(
                 [call.args[0] for call in run.call_args_list],
                 [
@@ -116,6 +122,28 @@ class HacktionCLI(unittest.TestCase):
                     ["/tmp/fake-gpu_uma_bw", "--quick", "--json"],
                 ],
             )
+
+    def test_lan_only_between_two_requested_local_interfaces(self):
+        with patch("hacktion_lib.probes._cached_native_probe", return_value=(0, Path("/tmp/lan"))), \
+                patch.object(subprocess, "run") as run:
+            for opts in ([], ["--interfaces", "en0", "en0"], ["--interfaces", "en0", "lo0"],
+                         ["--interfaces", "en0", "en1", "--mbps", "121"]):
+                self.assertEqual(self.invoke("bench", "lan", *opts), 2)
+            self.assertEqual(self.invoke("bench", "all", "--interfaces", "en0", "en1"), 2)
+            run.assert_not_called()
+            run.side_effect = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]
+            self.assertEqual(self.invoke("bench", "lan", "--interfaces", "en0", "en1", "--quick"), 1)
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [["/tmp/lan", "en0", "en1", "60", "2"], ["/tmp/lan", "en1", "en0", "60", "2"]])
+
+    def test_audio_exit_status_requires_complete_clean_measurement(self):
+        row = dict(synthetic=False, cycles=861, sample_rate=44100, frames=512, span_s=10, late=0, overloads=0)
+        with patch("hacktion_lib.probes._cached_native_probe", return_value=(0, Path("/tmp/audio"))), \
+                patch.object(subprocess, "run") as run:
+            for change, rc in (({}, 0), (dict(overloads=1), 1), (dict(late=1), 1), (dict(span_s=2), 2)):
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(dict(row, **change)), "")
+                self.assertEqual(self.invoke("bench", "audio"), rc)
+                self.assertEqual(self.invoke("bench", "audio", "--seconds", "120"), 2)
 
     def test_cpu_mem_bw_l3_metadata_and_dram_flag(self):
         with tempfile.TemporaryDirectory(prefix="matebook14-native-memtest-", dir="/tmp") as tmp:

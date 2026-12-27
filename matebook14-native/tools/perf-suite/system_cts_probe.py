@@ -119,36 +119,141 @@ def _run_vt(exe, metal_first):
     return p.returncode, row
 
 
+def _video_path(row, bootstrap):
+    """Validate one new-process round trip, including old reports without rc."""
+    if row is None:
+        return "unverified", f"{bootstrap}: no measurement"
+    if not isinstance(row, dict):
+        return "failed", f"{bootstrap}: malformed video result"
+    error = row.get("osstatus", 0)
+    rc = row.get("rc", 0)
+    if type(error) is not int or type(rc) is not int or error or rc or row.get("status") == "failed":
+        return "failed", f"{bootstrap}: {row.get('reason', 'VT probe failed')} (OSStatus {error}, exit {rc})"
+    if row.get("status") == "unverified":
+        return "unverified", f"{bootstrap}: {row.get('reason', 'no measurement')}"
+    init = row.get("metal_init_ms")
+    device = row.get("metal_device")
+    if (row.get("status") != "observed" or row.get("bootstrap") != bootstrap
+            or row.get("hardware_encode") is not True or row.get("hardware_decode") is not True
+            or type(row.get("frames")) is not int or row["frames"] < 24
+            or not all(_finite(row.get(k)) and row[k] > 0 for k in
+                       ("encode_fps", "decode_fps", "first_frame_ms", "startup_to_first_frame_ms"))
+            or not _finite(init) or init < 0
+            or row["startup_to_first_frame_ms"] < init + row["first_frame_ms"] - 1e-6
+            or (bootstrap == "metal-first" and (not isinstance(device, str) or not device.strip()))
+            or (bootstrap == "direct" and (device is not None or init != 0))):
+        return "failed", f"{bootstrap}: inconsistent VideoToolbox hardware result"
+    return "observed_auto", f"{bootstrap}: hardware round trip observed"
+
+
+def video_evidence(row):
+    """Both launch orders are required. Re-evaluate imported and live observations alike."""
+    if row.get("evidence_mode") == "failed":
+        return "failed", row.get("reason") or "VideoToolbox probe failed"
+    if row.get("bootstrap") == "direct" and row.get("source") == "vt_roundtrip":
+        # A historical direct-only capture cannot establish Metal startup.
+        mode, reason = _video_path(row, "direct")
+        return ("unverified", "missing Metal startup") if mode == "observed_auto" else (mode, reason)
+    if row.get("source") != "vt_roundtrip --metal-first":
+        return "failed", "invalid VideoToolbox source"
+    results = [_video_path(row.get("direct"), "direct"), _video_path(row, "metal-first")]
+    for state in ("failed", "unverified"):
+        reasons = [msg for mode, msg in results if mode == state]
+        if reasons:
+            return state, " / ".join(reasons)
+    return "observed_auto", "hardware H.264 round trips observed in both launch orders"
+
+
+def _decoder_control(exe):
+    """No encoder, demuxer or device lookup before the direct decoder call."""
+    vector = TOOLS.parents[1] / "intelxe-mtl/videotoolbox/tests/h264/apple-vt.264"
+    units = [n for n in re.split(b"\x00\x00\x00?\x01", vector.read_bytes()) if n]
+    if [u[0] & 31 for u in units[:5]] != [7, 8, 6, 5, 1]:
+        raise ValueError("unexpected H.264 control vector")
+    packet = plistlib.dumps(dict(sps=units[0], pps=units[1],
+                                 frame=len(units[3]).to_bytes(4, "big") + units[3]), fmt=plistlib.FMT_BINARY)
+    results = {}
+    for order, flags in (("direct", []), ("metal-first", ["--metal-first"])):
+        p = subprocess.run([exe, *flags, "--decode-only"], input=packet, capture_output=True, timeout=20)
+        raw = json.loads(p.stdout)
+        if not isinstance(raw, dict) or raw.get("bootstrap") != order or p.returncode:
+            raise ValueError("invalid decoder-only probe result")
+        results[order] = raw
+    return results
+
+
 def video(quick=False):
     with tempfile.TemporaryDirectory() as tmp:
         exe = build("video", tmp)
-        rc, row = _run_vt(exe, metal_first=True)
-        direct = None
-        if not quick:
+
+        def measure(metal_first):
             try:
-                _, direct = _run_vt(exe, metal_first=False)
-            except Exception as exc:
-                direct = dict(status="unverified", reason=str(exc))
-        status = row.get("status")
-        if status == "unverified":
-            extra = dict(row, cts_v_required=["hardware VideoToolbox encode/decode"])
-            if direct is not None:
-                extra["direct"] = direct
-            return _collector("video", "vt_roundtrip --metal-first", "unverified", **extra)
-        if (rc or status != "observed" or row.get("bootstrap") != "metal-first"
-                or row.get("hardware_encode") is not True
-                or row.get("hardware_decode") is not True
-                or type(row.get("frames")) is not int or row["frames"] < 24
-                or not all(_finite(row.get(k)) and row[k] > 0 for k in
-                           ("encode_fps", "decode_fps", "first_frame_ms", "startup_to_first_frame_ms"))
-                or not _finite(row.get("metal_init_ms")) or row["metal_init_ms"] < 0
-                or not isinstance(row.get("metal_device"), str) or not row["metal_device"].strip()
-                or row["startup_to_first_frame_ms"] < row["metal_init_ms"] + row["first_frame_ms"] - 1e-6):
-            raise ValueError("inconsistent VideoToolbox hardware result")
-        extra = dict(row, cts_v_required=[])
+                rc, sample = _run_vt(exe, metal_first=metal_first)
+                return dict(sample, rc=rc)
+            except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+                return dict(status="unverified", reason=str(exc))
+            except (OSError, ValueError) as exc:
+                return dict(status="failed", reason=str(exc))
+
+        # Keep the previous top-level Metal metrics for consumers. Run direct first
+        # so the probe cannot prime any shared service before ordinary application use.
+        direct = None if quick else measure(False)
+        row = _collector("video", "vt_roundtrip --metal-first", "unverified", **measure(True))
         if direct is not None:
-            extra["direct"] = direct
-        return _collector("video", "vt_roundtrip --metal-first", "observed_auto", **extra)
+            row["direct"] = direct
+            if direct.get("osstatus") == -12908:
+                row["decoder_only"] = collect(lambda: _decoder_control(exe))
+        mode, reason = video_evidence(row)
+        row.update(evidence_mode=mode, cts_v_required=[])
+        if mode != "observed_auto":
+            row.update(reason=reason, cts_v_required=["direct and Metal-first hardware VideoToolbox"])
+        return row
+
+
+def _export_once(exe, tmp, codec, tag, method):
+    try:
+        p = subprocess.run([exe, codec, method, tmp], capture_output=True, text=True, timeout=12)
+    except subprocess.TimeoutExpired as exc:
+        stderr = exc.stderr or b""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        steps = [s for s in stderr.splitlines() if s in ("append", "finish", "readback")]
+        return dict(status="failed", reason="timeout", seconds=exc.timeout,
+                    stage=steps[-1] if steps else "startup")
+    try:
+        row = json.loads(p.stdout)
+    except ValueError:
+        return dict(status="failed", reason="invalid export output", exit=p.returncode)
+    if not isinstance(row, dict):
+        return dict(status="failed", reason="invalid export result")
+    if row.get("status") == "unverified" and p.returncode == 2:
+        return row
+    if (p.returncode or row.get("status") != "observed" or row.get("codec") != tag
+            or row.get("method") != method
+            or row.get("source") != "AVAssetWriter/AVAssetReader" or row.get("synthetic")
+            or row.get("hardware_encoder_required") is not True or row.get("resolution") != [1280, 720]
+            or row.get("frames") != 90 or row.get("fps") != 30 or row.get("matched_luma_samples") != 720):
+        return dict(status="failed", reason="export or readback failed", result=row)
+    return row
+
+
+def export_movies(quick=False):
+    """Run both AVFoundation delivery APIs in fresh processes. Never retry away a hang."""
+    samples = {method: {"h264": [], "hevc": []} for method in ("ready", "async")}
+    failures, gaps = [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = build("export", tmp)
+        for i in range(1 if quick else 3):
+            for method in (reversed(samples) if i % 2 else samples):
+                for codec, tag in (("h264", "avc1"), ("hevc", "hvc1")):
+                    row = _export_once(exe, tmp, codec, tag, method)
+                    samples[method][codec].append(row)
+                    if row["status"] != "observed":
+                        bucket = gaps if row["status"] == "unverified" else failures
+                        bucket.append(f"{method}/{codec}/{i+1}")
+    mode = "failed" if failures else "unverified" if gaps else "observed_auto"
+    return _collector("export", "AVAssetWriter/AVAssetReader", mode, samples=samples,
+                      quick=quick, failed=failures, unverified=gaps)
 
 
 def uncached(fd):
@@ -642,7 +747,7 @@ def system_cts(quick, *, include_compute=True, include_video=True):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quick", action="store_true")
-    parser.add_argument("--fast", action="store_true", help="Skip 3s Vision GPU inference for sub-second hardware CTS snapshot")
+    parser.add_argument("--fast", action="store_true", help="Skip compute and video workloads for a device snapshot")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     print(json.dumps(dict(system_cts=system_cts(args.quick or args.fast,

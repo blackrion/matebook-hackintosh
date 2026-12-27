@@ -28,6 +28,7 @@ import probe_manifest
 import producer_breakdown
 from bench_metal_first_frame import cold_env, sha256
 from hacktion_lib.counters import _COUNTER_SYSCTL_KEYS, diff_counters, parse_counters
+from hacktion_lib.field import _screen_locked as screen_locked
 from hacktion_lib.paths import ROOT, TOOLS, _guard_output_path
 from hacktion_lib.status import _loaded_kexts_fast, _sysctl_batch
 
@@ -50,16 +51,6 @@ def percentiles(data):
         return {"n": 0}
     return {"n": len(values), "p50": median(values), "p95": values[math.ceil(.95*len(values))-1],
             "p99": values[math.ceil(.99*len(values))-1], "max": values[-1]}
-
-
-def screen_locked():
-    # Keep only the lock bit. Do not persist the session dictionary.
-    try:
-        raw = subprocess.check_output(["ioreg", "-n", "Root", "-d1", "-l"], text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    match = re.search(r'"CGSSessionScreenIsLocked"\s*=\s*(Yes|No)', raw)
-    return match[1] == "Yes" if match else None
 
 
 def activity():
@@ -186,6 +177,7 @@ def client_stats(work, data):
         if not data.get("interval_ms"):
             raise ValueError("drag has no callback intervals")
         return dict(endpoint=data["clock"], interval_ms=percentiles(data["interval_ms"]),
+                    visible_120hz=probe_manifest.visible_120hz(data, len(data["interval_ms"]), 2),
                     avg_fps=data["metrics"]["avg_fps"])
     report = frame_timeline.replay(data)
     frames = report["frames"]
@@ -208,8 +200,9 @@ def client_stats(work, data):
     stages = {name: percentiles(f["stages_ms"][name] for f in frames if name in f["stages_ms"])
               for name in ("wake_late", "next_drawable", "encode_and_prepare", "commit_call", "gpu",
                            "gpu_end_to_presented", "target_to_presented")}
-    return dict(endpoint=report["endpoint"], interval_ms=percentiles(intervals),
-                presentation="observed" if intervals else "unverified",
+    visible = probe_manifest.visible_120hz(data, report["submitted"], 12)
+    return dict(endpoint=report["endpoint"], interval_ms=percentiles(intervals), visible_120hz=visible,
+                presentation="observed" if intervals and visible else "unverified",
                 commit_interval_ms=percentiles(commits), gpu_end_interval_ms=percentiles(gpu_ends),
                 commit_to_gpu_end_ms=percentiles(latency),
                 gpu_completed=sum(row.get("completed") is True for row in data["timeline"]),

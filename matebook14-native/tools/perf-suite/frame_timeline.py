@@ -1,10 +1,12 @@
 """Replay 120 Hz recordings, or explicitly capture a visible burst without Instruments."""
 import argparse
+from contextlib import contextmanager
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 import json
 import math
 import os
+import select
 from pathlib import Path
 from statistics import median
 import struct
@@ -27,6 +29,7 @@ from v2_join import V2_HEADER, V2_ROWS, completion_segments, join_v2, read_v2
 
 CPU = ("target", "wake", "acquire", "acquired", "commit", "committed")
 STAGES = ("wake_late", "wake_to_draw", "next_drawable", "encode_and_prepare", "commit_call")
+SCENES = ("desktop", "plain", "text", "scroll", "material")
 
 
 def valid(t):
@@ -187,8 +190,9 @@ def replay(data):
                 if gap:
                     flags.append("spans_gap")
                 item.update(interval_ms=interval, previous_index=previous_index,
+                            interval_kind="cadence" if shown else "start_to_first",
                             phase="first" if shown < 3 else "steady",
-                            missed=missed_refreshes(interval))
+                            missed=missed_refreshes(interval) if shown else 0)
                 if item["missed"]:
                     long_frames.append(item)
                 shown += 1
@@ -201,6 +205,7 @@ def replay(data):
     main, first = data.get("main_entry"), data.get("first_presented")
     startup_ms = (first-main)*1000 if clock_ok and valid(main) and valid(first) and first > main else None
     return dict(schema=1, clock="CACurrentMediaTime" if clock_ok or not samples else None,
+                visibility=data.get("visibility"),
                 maximum_drawable_count=data.get("maximum_drawable_count"),
                 display_sync_enabled=data.get("display_sync_enabled"),
                 main_to_first_presented_ms=startup_ms, startup_attempts=data.get("startup_attempts"),
@@ -277,7 +282,20 @@ def summary(report):
     """Keep the full recording on disk. Expose only observed intervals to callers."""
     result = {k: v for k, v in report.items() if k not in ("frames", "long_frames", "context")}
     frames = report["frames"]
-    missed = [missed_refreshes(f["interval_ms"]) for f in frames]
+    result["visible_120hz"] = (gate.probes.visible_120hz(report, report["submitted"], 12)
+                               if report.get("visibility") is not None else None)
+    result["scene"] = report["context"].get("scene")
+    if "ring_coverage" in report["context"]:
+        result["ring_coverage"] = report["context"]["ring_coverage"]
+        for name in ("nmx_fb_join", "surface_fence_join"):
+            result[name + "_count"] = len(report["context"].get(name, {}).get("matches", []))
+        result["join_rejections"] = report["context"].get("join_rejections", {})
+    # Schema 1 kept the time from each burst's origin to its first picture
+    # in interval_ms. There is no previous presentation at that boundary.
+    starts = [f for f in frames if f.get("interval_kind") == "start_to_first"]
+    cadence = [f for f in frames if f.get("interval_kind") == "cadence"]
+    result["start_to_first_ms"] = [f["interval_ms"] for f in sorted(starts, key=lambda f: f["round"])]
+    missed = [missed_refreshes(f["interval_ms"]) for f in cadence]
     result["long_intervals"] = sum(n > 0 for n in missed)
     result["discarded"] = sum("discarded" in f["issues"] for f in frames)
     result["missed_estimate"] = sum(missed)
@@ -285,11 +303,13 @@ def summary(report):
     for stage in ("interval", *STAGES, "commit_entry_to_gpu", "gpu", "gpu_end_to_presented",
                   "target_to_presented", "surface_presented_to_acquired", "presented_to_callback",
                   "surface_callback_to_acquired"):
-        values = [f["interval_ms"] if stage == "interval" else f["stages_ms"].get(stage) for f in frames]
+        values = ([f["interval_ms"] for f in cadence] if stage == "interval"
+                  else [f["stages_ms"].get(stage) for f in frames])
         valid_ms = sorted(v for v in values if v is not None)
         if valid_ms:
             result["timing_ms"][stage] = dict(n=len(valid_ms), median=median(valid_ms),
-                                                p95=valid_ms[math.ceil(.95*len(valid_ms))-1])
+                                                p95=valid_ms[math.ceil(.95*len(valid_ms))-1],
+                                                p99=valid_ms[math.ceil(.99*len(valid_ms))-1], maximum=valid_ms[-1])
             if stage in ("surface_presented_to_acquired", "presented_to_callback", "surface_callback_to_acquired"):
                 result["timing_ms"][stage]["negative_count"] = sum(v < 0 for v in valid_ms)
     context = report["context"]
@@ -411,13 +431,23 @@ def validate_report(data):
         if "interval_ms" not in frame:
             raise ValueError("missing frame interval_ms")
         interval = frame["interval_ms"]
-        if (interval is None and frame.get("presented")) or (interval is not None and not valid(interval)):
+        if (interval is None and frame.get("presented")) or (interval is not None and (not valid(interval) or not interval)):
             raise ValueError("invalid frame interval_ms")
         missed = frame.get("missed", 0)
         if type(missed) is not int or missed < 0:
             raise ValueError("invalid frame missed count")
-        if interval is not None or "missed" in frame:
-            frame["missed"] = missed_refreshes(interval)
+    # Upgrade earlier recordings from the raw ordered observations. Never
+    # trust a cached classification or use JSON order to identify a burst.
+    started = set()
+    for frame in sorted(frames, key=lambda f: (f["round"], f["index"])):
+        if frame["interval_ms"] is None:
+            frame.pop("interval_kind", None)
+            frame.pop("missed", None)
+            continue
+        first = frame["round"] not in started
+        started.add(frame["round"])
+        frame["interval_kind"] = "start_to_first" if first else "cadence"
+        frame["missed"] = 0 if first else missed_refreshes(frame["interval_ms"])
     long_frames = data.get("long_frames")
     if not isinstance(long_frames, list) or any(not isinstance(f, dict) for f in long_frames):
         raise ValueError("expected long_frames array")
@@ -449,6 +479,9 @@ def analyze(path):
         join_driver(report, driver, data.get("pid"))
     presented = sum(bool(f["presented"]) for f in report["frames"])
     context = {"scope": "run_only", "frame_join": False}
+    scene = path.with_name("scene.json")
+    if scene.is_file():
+        context["scene"] = json.loads(scene.read_text())
     for name, read in (("kernel", lambda: kernel_context(path.parent)),
                        ("xctrace", lambda: trace_context(path.parent, data.get("pid"), presented))):
         try:
@@ -461,7 +494,56 @@ def analyze(path):
     return report
 
 
-def capture(candidate=None):
+def validate_scene(scene, record, foreground=None):
+    if scene not in SCENES[1:] or not isinstance(record, dict) or record.get("scene") != scene:
+        raise ValueError("AppKit scene mismatch")
+    v = _object(record, "visibility")
+    draws, distance, duration = v.get("draws"), record.get("distance_pt"), record.get("seconds")
+    moving = scene in ("scroll", "material")
+    if (not gate.probes.visible_120hz(record, draws, 2)
+            or not valid(duration) or duration < 13.4 or not valid(distance)
+            or (moving and (draws < 2 or distance <= 0))
+            or (not moving and (draws != 2 or distance))
+            or (scene == "material" and record.get("reduce_transparency") is not False)):
+        raise ValueError("AppKit scene not verified: check duration, visibility, motion and transparency")
+    if foreground is not None:
+        start, end = record.get("start_s"), record.get("end_s")
+        frames = foreground.get("frames")
+        if (not valid(start) or not valid(end) or abs(end-start-duration) > .001
+                or foreground.get("clock") != "CACurrentMediaTime" or not isinstance(frames, list)
+                or not frames or any(not isinstance(f, list) or len(f) != 4 or not valid(f[2])
+                                     or f[2] < start or f[2] > end or not valid(f[3]) or f[3] > end
+                                     for f in frames)):
+            raise ValueError("AppKit scene did not cover the foreground presentation window")
+
+
+@contextmanager
+def appkit_scene(root, scene):
+    if scene == "desktop":
+        yield None
+        return
+    from system_cts_probe import build
+    exe = build("scene", root)
+    with (root / "scene.log").open("w") as log:
+        proc = subprocess.Popen([exe, scene], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=log, text=True)
+        try:
+            if not select.select([proc.stdout], [], [], 10)[0] or proc.stdout.readline().strip() != "ready":
+                raise ValueError(f"AppKit scene did not become visible, see {root}/scene.log")
+            yield proc
+            output, _ = proc.communicate("s", timeout=5)
+            if proc.returncode:
+                raise ValueError(f"AppKit scene exit {proc.returncode}, see {root}/scene.log")
+            record = json.loads(output)
+            (root / "scene.json").write_text(json.dumps(record, allow_nan=False))
+            validate_scene(scene, record, json.loads((root / "frames.json").read_text()))
+        finally:
+            gate.stop(proc)
+            proc.stdin.close()
+            proc.stdout.close()
+
+
+def capture(candidate=None, scene="desktop"):
     root = Path(tempfile.mkdtemp(prefix="hacktion-trace-", dir=os.getenv("TMPDIR") if candidate else "/tmp"))
     print(root, file=sys.stderr, flush=True)
     src = gate.TOOLS / gate.probes.source_path("startup")
@@ -480,11 +562,17 @@ def capture(candidate=None):
                    DYLD_LIBRARY_PATH=os.pathsep.join(filter(None, [str(bundle/"Contents/MacOS"),
                                                                env.get("DYLD_LIBRARY_PATH")])),
                    DYLD_PRINT_LIBRARIES="1", TMPDIR=str(root)+"/")
-    with (root/"scroll.log").open("w") as log:
+    with appkit_scene(root, scene) as background, (root/"scroll.log").open("w") as log:
         proc = subprocess.Popen([probe, f"hacktion.trace.{os.getpid()}"], cwd=root, stderr=log, env=env)
         try:
             if not gate.wait_for(root/"ready", proc, 12):
                 raise ValueError(f"startup failed, see {root}/scroll.log")
+            if background:
+                background.stdin.write("g")
+                background.stdin.flush()
+                if (not select.select([background.stdout], [], [], 5)[0]
+                        or background.stdout.readline().strip() != "started"):
+                    raise ValueError(f"AppKit scene start not confirmed, see {root}/scene.log")
             gate.snapshot(root, "T0.json")
             (root/"go").touch()
             if proc.wait(timeout=24):
@@ -506,11 +594,14 @@ if __name__ == "__main__":
     mode.add_argument("--deadline-traces", nargs=2, type=Path, metavar=("PRESENT", "PRODUCER"),
                       help="replay two sysctl -n text snapshots")
     parser.add_argument("--candidate", type=Path, help="probe an isolated NVMTLDriver.bundle with --capture")
+    parser.add_argument("--scene", choices=SCENES, help="background behind the probe: desktop, opaque window, text, scrolling text or scrolling text with an AppKit material")
     parser.add_argument("--summary", action="store_true", help="stage distributions and evidence gaps")
     try:
         args = parser.parse_args()
         if args.candidate and not args.capture:
             parser.error("--candidate requires --capture")
+        if args.scene and not args.capture:
+            parser.error("--scene requires --capture")
         if args.deadline_seconds is not None or args.deadline_traces:
             result = (deadlines(*(p.read_text() for p in args.deadline_traces))
                       if args.deadline_traces else sample_deadlines(args.deadline_seconds))
@@ -518,7 +609,7 @@ if __name__ == "__main__":
                 del result["frames"]
             print(json.dumps(result, allow_nan=False))
             sys.exit(0)
-        root = capture(args.candidate) if args.capture else args.path
+        root = capture(args.candidate, scene=args.scene or "desktop") if args.capture else args.path
         result = analyze(root)
         if args.candidate and not result.get("driver", {}).get("joined"):
             raise ValueError("no verified candidate frames")

@@ -24,6 +24,7 @@ from hacktion_lib.status import collect_telemetry
 from hardware_snapshot import summary_lines
 from smc_snapshot import fresh_snapshot, smc_domains
 from sysutil import parse_sysctl_batch_output
+from v2_join import snapshot_v2
 
 STATUS = ("PASS", "WARN", "UNVERIFIED", "FAIL")
 NAMES = ("急滚与 Animation Hitches", "内核增量", "Metal 与 UMA 本机基线",
@@ -56,11 +57,14 @@ def summary(intervals):
 
 def client(data):
     frames = sorted(data["frames"])
-    if len(frames) != data["submitted"] or data["scale"] < 2:
+    if (len(frames) != data["submitted"] or data["scale"] < 2
+            or any(type(f[0]) is not int or f[0] not in range(6) for f in frames)):
         raise ValueError("missing callbacks or non-Retina display")
-    first, steady = [], []
+    first, steady, cadence, starts = [], [], [], []
     for r in range(6):
         rows = [row for row in frames if row[0] == r]
+        if not rows or not math.isfinite(rows[0][2]):
+            raise ValueError("missing burst or invalid origin")
         start = previous = rows[0][2]
         intervals = []
         for i, (_, index, origin, stamp) in enumerate(rows):
@@ -76,8 +80,52 @@ def client(data):
             raise ValueError("incomplete burst")
         first.extend(intervals[:3])
         steady.extend(intervals[3:])
+        # First input-to-display latency includes pipeline depth, not a previous frame.
+        starts.append(intervals[0])
+        cadence.extend(intervals[1:])
     return dict(scale=data["scale"], discarded=len(frames)-len(first)-len(steady),
-                first=summary(first), steady=summary(steady), all=summary(first+steady))
+                visibility=data.get("visibility"), start_to_first_ms=starts,
+                cadence=summary(cadence), first=summary(first), steady=summary(steady),
+                all=summary(first+steady))
+
+
+def presentation_verdict(data, stats):
+    if (not probes.visible_120hz(data, data.get("submitted"), 12)
+            or data.get("display_sync_enabled") is not True
+            or data.get("clock") != "CACurrentMediaTime"):
+        return "UNVERIFIED", dict(stats, reason="visible, synchronized 120 Hz presentation not confirmed")
+    if stats["discarded"]:
+        return "FAIL", dict(stats, reason="discarded drawable during a measured burst")
+    # A burst starts with no previous image time. Preserve those six startup
+    # latencies in start_to_first_ms, but never turn latency into skipped VSYNCs.
+    return grade(stats["cadence"]["hitch_ms_s"]), stats
+
+
+def hitch_verdict(data, client_stats, trace):
+    if presentation_verdict(data, client_stats)[0] == "UNVERIFIED":
+        return "UNVERIFIED", dict(trace, reason="visible client presentation not confirmed")
+    if trace["count"] == 0 and (client_stats["cadence"]["missed"] or client_stats["discarded"]):
+        return "UNVERIFIED", dict(trace, reason="empty hitch table disagrees with drawable timestamps")
+    return grade(trace["hitch_ms_s"]), trace
+
+
+def appkit_composition(scene):
+    """Exercise the installed desktop compositor with an independent AppKit producer."""
+    from frame_timeline import analyze, capture, summary
+    root = capture(scene=scene)
+    raw = json.loads((root / "frames.json").read_text())
+    status, observations = presentation_verdict(raw, client(raw))
+    timeline = analyze(root)
+    (root / "frame_timeline.json").write_text(json.dumps(timeline, allow_nan=False))
+    metrics = summary(timeline)
+    kernel_result = timeline["context"]["kernel"]
+    return worst([status, kernel_result["status"]]), dict(
+        recording=str(root), scene=metrics["scene"], client_status=status,
+        first_present_ms=observations["start_to_first_ms"], cadence=observations["cadence"],
+        submitted=metrics["submitted"], discarded=metrics["discarded"],
+        kernel_status=kernel_result["status"], kernel_cadence=metrics["kernel_cadence"],
+        steady_miss_pct=kernel_result.get("evidence", {}).get("delta", {}).get("steady.miss_pct"),
+        reason=observations.get("reason") or kernel_result.get("issue"))
 
 
 def numbers(raw):
@@ -203,6 +251,8 @@ def sysctl(key):
 
 
 def snapshot(root, name):
+    if name == "T0.json":
+        snapshot_v2(root, before=True)
     raw = {"start_ns": time.monotonic_ns(), "errors": {}}
     full_keys = [f"debug.{k}" for k in KEYS]
     p = sp.run(["sysctl", "-i", *full_keys], text=True, capture_output=True, timeout=10, errors="replace")
@@ -215,6 +265,8 @@ def snapshot(root, name):
             raw["errors"][key] = f"missing sysctl {fk}"
     raw["end_ns"] = time.monotonic_ns()
     (root/name).write_text(json.dumps(raw, indent=2))
+    if name == "T1.json":
+        snapshot_v2(root, before=False)
     return raw
 
 
@@ -260,10 +312,14 @@ def burst(root, add, startup_bin=None):
                 raise RuntimeError(f"probe exit {rc}, see scroll.log")
             add(1, "T0→T1", lambda: kernel(before, after))
             data = json.loads((root/"frames.json").read_text())
-            def present():
-                stats = client(data)
-                return grade(stats["all"]["hitch_ms_s"]), stats
-            add(0, "presentedTime", present)
+            if not probes.visible_120hz(data, data.get("submitted"), 12):
+                add(0, "presentedTime", lambda: ("UNVERIFIED", dict(
+                    reason="foreground visibility or unlocked display missing",
+                    visibility=data.get("visibility"), submitted=data.get("submitted"))))
+                add(0, "xctrace", lambda: ("UNVERIFIED", "foreground presentation not verified"))
+                return
+            client_stats = client(data)
+            add(0, "presentedTime", lambda: presentation_verdict(data, client_stats))
 
             def apple():
                 if not recorder or recorder.wait(timeout=120) or not traced:
@@ -273,7 +329,7 @@ def burst(root, add, startup_bin=None):
                         f'/trace-toc/run[@number="1"]/data/table[@schema="{schema}"]',
                         "--output", root/filename, timeout=60)
                 stats = trace_result(root, proc.pid, sum(f[-1]>0 for f in data["frames"]))
-                return grade(stats["hitch_ms_s"]), stats
+                return hitch_verdict(data, client_stats, stats)
             add(0, "xctrace", apple)
             # Diagnostic artifact only. Preserve the existing gate verdicts.
             try:
@@ -406,8 +462,9 @@ def properties(key, expected):
                  for k,v in expected.items()), raw
 
 
-def schedule():
-    data = json.loads(run(sys.executable, "-B", HERE/"scheduler_qos_bench.py", "--quick", "--json"))
+def schedule(quick=False):
+    data = json.loads(run(sys.executable, "-B", HERE/"scheduler_qos_bench.py",
+                          *(["--quick"] if quick else []), "--json"))
     if data["intel_hybrid_cores"]["status"] != "observed":
         return "UNVERIFIED", data
     return verdict(data["ui_residency"]-data["spill_penalty"] >= .95
@@ -435,24 +492,94 @@ def drift():
     return state, raw.splitlines()
 
 
-def benchmark(root, name, exe=None):
+def benchmark(root, name, exe=None, *, quick=False):
     target = exe or (root/name)
-    p = sp.run([target, "--quick", "--json"], capture_output=True, text=True, timeout=40)
+    p = sp.run([target, *(["--quick"] if quick else []), "--json"],
+               capture_output=True, text=True, timeout=40)
     if not p.stdout.strip():
         raise RuntimeError(f"{name} exit {p.returncode} {p.stderr[-500:]}")
     data = json.loads(p.stdout)
-    if data.get("status")=="unverified":
+    if data.get("synthetic") or data.get("status")=="unverified":
         return "UNVERIFIED", data
     if name == PROBES[1]:
         ok = data["passed"] == 21 and data["failed"] == []
     elif name == PROBES[2]:
+        if not probes.complete_gpu(data, quick):
+            return "UNVERIFIED", dict(data, reason="missing validated GPU outputs for the requested workload")
         ok = (0 < data["surface_roundtrip_us"] <= 1000 and data["glass9_Gpix_s"] >= .90
               and data["vec4_GBs"] >= 28)
     elif name == PROBES[3]:
+        if not probes.complete_audio(data, 2 if quick else 10):
+            return "UNVERIFIED", dict(data, reason="incomplete live audio interval")
         ok = data["late"] == data["overloads"] == 0
     else:
         ok = data["status"] == "observed" and data["effective_hz"] > 0
     return verdict(ok and p.returncode==0), data
+
+
+def image_reference(root):
+    exe = cts.build("image", root)
+    p = sp.run([exe, "--json"], text=True, capture_output=True, timeout=45)
+    if not p.stdout:
+        return "UNVERIFIED", dict(reason=f"Core Image probe exited {p.returncode}")
+    data = json.loads(p.stdout)
+    (root / "coreimage.json").write_text(json.dumps(data, allow_nan=False))
+    rows = data.get("cases", [])
+    names = ["identity", "source-over-P3", "blur", "adjust", "sepia", "tone-curve", "lanczos"]
+    if (not data.get("device") or data.get("reference") != "Core Image software RGBAh"
+            or [row.get("case") for row in rows] != names):
+        return "UNVERIFIED", dict(data, reason="incomplete Core Image comparison")
+    for row in rows:
+        if row.get("error"):
+            return "FAIL", data
+        pixels = 384*255 if row["case"] == "lanczos" else 769*511
+        if row.get("channels") != pixels*4 or not all(
+                type(row.get(k)) is int and row[k] >= 0 for k in ("max", "p999", "nonopaque")):
+            return "UNVERIFIED", dict(data, reason="incomplete channel coverage")
+        if (not row.get("reference_ok") or row["nonopaque"] or row["p999"] > 2
+                or row["max"] > (0 if row["case"] == "identity" else 4)):
+            return "FAIL", data
+    return verdict(p.returncode == 0 and data.get("status") == "observed"), data
+
+
+def surface_handoff(root):
+    exe = cts.build("surface", root)
+    p = sp.run([exe, "--json"], text=True, capture_output=True, timeout=70)
+    if not p.stdout:
+        return "UNVERIFIED", dict(reason=f"IOSurface probe exited {p.returncode}")
+    data = json.loads(p.stdout)
+    (root / "iosurface.json").write_text(json.dumps(data, allow_nan=False))
+    cases = data.get("cases", [])
+    if [(r.get("format"), r.get("width")) for r in cases] != [
+            ("RGBA", 1440), ("RGhA", 720), ("LA08", 2846), ("LA08", 2848), ("LA08", 2880)]:
+        return "UNVERIFIED", dict(data, reason="incomplete surface matrix")
+    if not all(r.get("reader_ok") is True for r in cases):
+        return "UNVERIFIED", dict(data, reason="reader did not complete")
+    if not all(r.get("cpu_matches") == r.get("gpu_matches") == r.get("rounds") == 8 for r in cases):
+        return "FAIL", dict(data, reason="GPU or CPU readback mismatch")
+    if not all(r.get("shared") is True and r.get("imports", 0) >= 2 and r.get("dirty_marks", 0) >= 8
+               and r.get("pitch") == 5888 and r.get("bytes") == 11304960 for r in cases):
+        return "UNVERIFIED", dict(data, reason="pixels matched, shared backing not established for every layout")
+    return verdict(p.returncode == 0 and data.get("status") == "observed"), data
+
+
+def webkit_pixels(root):
+    exe = cts.build("webkit", root)
+    p = sp.run([exe], text=True, capture_output=True, timeout=20)
+    if not p.stdout:
+        return "UNVERIFIED", dict(reason=f"WebKit probe exited {p.returncode}")
+    data = json.loads(p.stdout)
+    (root / "webkit.json").write_text(json.dumps(data, allow_nan=False))
+    if data.get("status") == "unverified" or not probes.visible_120hz(data, 2, 2):
+        return "UNVERIFIED", data
+    result = data.get("result") or {}
+    expected = [[0, 255, 0, 255], [255, 0, 0, 255]]
+    samples = result.get("webgl") or []
+    ok = (p.returncode == 0 and data.get("status") == "observed" and result.get("visible") is True
+          and result.get("canvas") == expected[0] and result.get("context") is True and len(samples) == 2
+          and all(s.get("lost") is False and s.get("error") == 0 and s.get("rgba") == rgba
+                  for s, rgba in zip(samples, expected)))
+    return verdict(ok), data
 
 
 def _build_gate_probes(keys_and_names):
@@ -487,6 +614,10 @@ def cts_verdict(row, *, wake=False):
     gaps = row.get("cts_v_required") or []
     if mode == "failed" or row.get("status") == "failed":
         return "FAIL", row
+    if row.get("collector") == "system_cts_probe.video" and mode == "observed_auto":
+        verified, reason = cts.video_evidence(row)
+        if verified != "observed_auto":
+            return ("FAIL" if verified == "failed" else "UNVERIFIED"), dict(row, reason=reason)
     if (wake or row.get("collector") == "system_cts_probe.wake"
             or any(k in row for k in ("sleep_count", "user_wake_count", "s0ix_driver", "s0ix_sleep_count", "lpit_status"))):
         recovery, reason = cts.wake_evidence(row)
@@ -579,7 +710,6 @@ def live(fast=False):
         fut_hid_dev = bg.submit(hid)
         fut_drift = bg.submit(drift)
         fut_smc = bg.submit(smc)
-        fut_vt = bg.submit(lambda: cts_verdict(cts.collect(lambda: cts.video(True))))
         fut_cam = bg.submit(lambda: cts_verdict(cts.collect(cts.camera)))
         fut_gest = bg.submit(lambda: cts_verdict(cts.collect(cts.gestures)))
         fut_usbc = bg.submit(lambda: cts_verdict(cts.collect(cts.usb_c)))
@@ -589,12 +719,13 @@ def live(fast=False):
         if fast:
             add(0, "burst", lambda: ("UNVERIFIED", "skipped in --fast mode; run --live for GUI scroll + xctrace"))
             add(1, "T0→T1", lambda: ("UNVERIFIED", "skipped in --fast mode; run --live for T0→T1 burst delta"))
+            fut_vt = bg.submit(lambda: cts_verdict(cts.collect(cts.video)))
             # Run short cached probes concurrently in --fast mode to stay within 2–3.5s.
-            fut_pixel = bg.submit(benchmark, root, PROBES[1], probe_bins.get(PROBES[1]))
-            fut_gpu = bg.submit(benchmark, root, PROBES[2], probe_bins.get(PROBES[2]))
-            fut_audio = bg.submit(benchmark, root, PROBES[3], probe_bins.get(PROBES[3]))
-            fut_hid_probe = bg.submit(benchmark, root, PROBES[4], probe_bins.get(PROBES[4]))
-            fut_sched = bg.submit(schedule)
+            fut_pixel = bg.submit(benchmark, root, PROBES[1], probe_bins.get(PROBES[1]), quick=True)
+            fut_gpu = bg.submit(benchmark, root, PROBES[2], probe_bins.get(PROBES[2]), quick=True)
+            fut_audio = bg.submit(benchmark, root, PROBES[3], probe_bins.get(PROBES[3]), quick=True)
+            fut_hid_probe = bg.submit(benchmark, root, PROBES[4], probe_bins.get(PROBES[4]), quick=True)
+            fut_sched = bg.submit(schedule, quick=True)
             add(2, PROBES[1], fut_pixel.result)
             add(2, PROBES[2], fut_gpu.result)
             add(2, "VideoToolbox", fut_vt.result)
@@ -604,9 +735,15 @@ def live(fast=False):
             except Exception as e:
                 for i in (0, 1):
                     add(i, "burst", lambda err=e: ("UNVERIFIED", str(err)))
+            for scene in ("text", "scroll", "material"):
+                add(0, "AppKit " + scene, lambda s=scene: appkit_composition(s))
             for name in PROBES[1:3]:
                 add(2, name, lambda n=name: benchmark(root, n, probe_bins.get(n)))
-            add(2, "VideoToolbox", fut_vt.result)
+            add(2, "Core Image software vs Metal", lambda: image_reference(root))
+            add(2, "IOSurface handoff", lambda: surface_handoff(root))
+            add(2, "VideoToolbox", lambda: cts_verdict(cts.collect(cts.video)))
+            add(2, "AVFoundation export", lambda: cts_verdict(cts.collect(cts.export_movies)))
+            add(3, "WebKit Canvas/WebGL2", lambda: webkit_pixels(root))
             fut_sched = bg.submit(schedule)
             fut_audio = bg.submit(benchmark, root, PROBES[3], probe_bins.get(PROBES[3]))
             fut_hid_probe = bg.submit(benchmark, root, PROBES[4], probe_bins.get(PROBES[4]))
@@ -637,7 +774,7 @@ def live(fast=False):
         add(5, "scheduler", fut_sched.result)
         add(6, "CoreAudio", fut_audio.result)
         add(6, "IOHIDDevice", fut_hid_dev.result)
-        add(6, "HID 2s", fut_hid_probe.result)
+        add(6, "HID reports 2s" if fast else "HID reports 10s", fut_hid_probe.result)
         add(6, "Gestures", fut_gest.result)
         add(6, "Camera", fut_cam.result)
         add(6, "USB-C", fut_usbc.result)
@@ -662,7 +799,8 @@ def live(fast=False):
     for line in summary_lines(telemetry):
         print("diagnostic " + line)
     path = root/"report.json"
-    path.write_text(json.dumps(dict(status=state, dimensions=dims, telemetry=telemetry),
+    path.write_text(json.dumps(dict(status=state, mode="fast" if fast else "live", signoff=False,
+                                    dimensions=dims, telemetry=telemetry),
                                ensure_ascii=False, indent=2))
     print(state, path)
     return 0 if state=="PASS" else 1

@@ -146,6 +146,54 @@ static NSDictionary *measure(double startup, VTCompressionSessionRef *encoder,
   };
 }
 
+// When encoder discovery fails, a normal round trip never calls the decoder.
+// Use the same fixed H.264 access unit in two independent processes instead.
+static NSDictionary *decodeOnly(void) {
+  NSData *input = [NSFileHandle.fileHandleWithStandardInput readDataToEndOfFile];
+  id packet = [NSPropertyListSerialization propertyListWithData:input options:NSPropertyListImmutable
+                                                         format:nil error:nil];
+  if (![packet isKindOfClass:NSDictionary.class]) return unverified(@"missing access unit", 0);
+  for (NSString *key in @[@"sps", @"pps", @"frame"]) {
+    if (![packet[key] isKindOfClass:NSData.class] || ![packet[key] length])
+      return unverified(@"incomplete access unit", 0);
+  }
+  NSData *sps = packet[@"sps"], *pps = packet[@"pps"];
+  __attribute__((objc_precise_lifetime)) NSData *frame = packet[@"frame"];
+  const uint8_t *params[] = {sps.bytes, pps.bytes};
+  size_t lengths[] = {sps.length, pps.length}, n = frame.length;
+  CMVideoFormatDescriptionRef format = NULL;
+  OSStatus err = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, params, lengths, 4, &format);
+  if (err) return unverified(@"invalid H.264 access unit", err);
+  NSDictionary *spec = @{(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES};
+  VTDecompressionSessionRef session = NULL;
+  err = VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)spec, NULL, NULL, &session);
+  if (err) {
+    CFRelease(format);
+    return unverified(@"hardware H.264 decoder creation failed", err);
+  }
+  CMBlockBufferRef block = NULL;
+  CMSampleBufferRef sample = NULL;
+  CMSampleTimingInfo timing = {CMTimeMake(1, 30), kCMTimeZero, kCMTimeInvalid};
+  err = CMBlockBufferCreateWithMemoryBlock(NULL, (void *)frame.bytes, n, kCFAllocatorNull, NULL, 0, n, 0, &block);
+  if (!err) err = CMSampleBufferCreateReady(NULL, block, format, 1, 1, &timing, 1, &n, &sample);
+  __block BOOL decoded = NO;
+  if (!err) err = VTDecompressionSessionDecodeFrameWithOutputHandler(session, sample, 0, NULL,
+      ^(OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef im, CMTime pts, CMTime duration) {
+        decoded = !status && !(flags & kVTDecodeInfo_FrameDropped) && im &&
+                  CVPixelBufferGetWidth(im) == 176 && CVPixelBufferGetHeight(im) == 144;
+      });
+  if (!err) err = VTDecompressionSessionFinishDelayedFrames(session);
+  if (!err) err = VTDecompressionSessionWaitForAsynchronousFrames(session);
+  BOOL hw = hardware(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder);
+  VTDecompressionSessionInvalidate(session);
+  CFRelease(session);
+  if (sample) CFRelease(sample);
+  if (block) CFRelease(block);
+  CFRelease(format);
+  if (!decoded || !hw || err) return unverified(@"hardware H.264 IDR decode failed", err);
+  return @{@"status": @"observed", @"frames": @1, @"hardware_decode": @YES};
+}
+
 int main(int argc, char **argv) {
   double startup = CACurrentMediaTime();
   @autoreleasepool {
@@ -156,7 +204,8 @@ int main(int argc, char **argv) {
       @"metal_init_ms" : @0, @"metal_device" : NSNull.null,
       @"startup_to_first_frame_ms" : NSNull.null
     } mutableCopy];
-    if (argc > next && (argc != next + 1 || strcmp(argv[next], "--json"))) {
+    BOOL decoderOnly = argc == next + 1 && !strcmp(argv[next], "--decode-only");
+    if (!decoderOnly && argc > next && (argc != next + 1 || strcmp(argv[next], "--json"))) {
       [report addEntriesFromDictionary:unverified(@"expected vt_roundtrip [--metal-first] [--json]", 0)];
       emit(report);
       return 2;
@@ -173,6 +222,11 @@ int main(int argc, char **argv) {
         return 0;
       }
       report[@"metal_device"] = device.name;
+    }
+    if (decoderOnly) {
+      [report addEntriesFromDictionary:decodeOnly()];
+      emit(report);
+      return 0;
     }
     VTCompressionSessionRef encoder = NULL;
     VTDecompressionSessionRef decoder = NULL;

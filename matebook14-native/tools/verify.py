@@ -155,7 +155,8 @@ def main():
         )
 
         sources = sorted(Path("tools") / path for path in probes.SOURCES.values())
-        if set(sources) != set(Path("tools").glob("*/*.[cm]")):
+        actual = {p for p in Path("tools").glob("*/*") if p.suffix in (".c", ".m", ".swift")}
+        if set(sources) != actual:
             raise ValueError("probe manifest and tool sources differ")
 
         def _build_acpi():

@@ -1,6 +1,9 @@
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"tools/perf-suite"))
@@ -26,6 +29,66 @@ def telemetry(n):
 
 
 class Gate(unittest.TestCase):
+    def test_webkit_context_creation_without_pixels_is_a_failure(self):
+        samples = [dict(error=0, lost=False, rgba=rgba) for rgba in ([0,255,0,255], [255,0,0,255])]
+        record = dict(status="observed", result=dict(visible=True, context=True, canvas=[0,255,0,255], webgl=samples),
+                      visibility=dict(draws=2, visible=2, maximum_hz=120, awake_unlocked=2, checks=2))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate.cts, "build", return_value="webkit"), \
+                patch.object(gate.sp, "run") as run:
+            def grade():
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(record), "")
+                return gate.webkit_pixels(Path(tmp))[0]
+            self.assertEqual(grade(), "PASS")
+            samples[0].update(error=37442, lost=True, rgba=[0]*4)
+            self.assertEqual(grade(), "FAIL")
+            record["visibility"]["visible"] = 0
+            self.assertEqual(grade(), "UNVERIFIED")
+
+    def test_core_image_requires_complete_comparison_even_when_reported_successful(self):
+        rows = [dict(case=name, reference_ok=True, nonopaque=0, max=0, p999=0,
+                     channels=4 * (384*255 if name == "lanczos" else 769*511))
+                for name in ("identity", "source-over-P3", "blur", "adjust", "sepia", "tone-curve", "lanczos")]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate.cts, "build", return_value="image"), \
+                patch.object(gate.sp, "run") as run:
+            def result():
+                report = dict(device="test", reference="Core Image software RGBAh", status="observed", cases=rows)
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(report), "")
+                return gate.image_reference(Path(tmp))[0]
+            self.assertEqual(result(), "PASS")
+            rows[-1]["max"] = 30
+            self.assertEqual(result(), "FAIL")
+            rows[-1].update(max=2, channels=4)
+            self.assertEqual(result(), "UNVERIFIED")
+
+    def test_pixel_match_does_not_prove_shared_backing(self):
+        rows = [dict(format=name, width=w, pitch=5888, bytes=11304960,
+                     reader_ok=True, correct=True, gpu_matches=8, cpu_matches=8, rounds=8,
+                     imports=2, dirty_marks=8, shared=True)
+                for name, w in (("RGBA", 1440), ("RGhA", 720), ("LA08", 2846), ("LA08", 2848), ("LA08", 2880))]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate.cts, "build", return_value="handoff"), \
+                patch.object(gate.sp, "run") as run:
+            def result():
+                raw = json.dumps(dict(status="observed", cases=rows))
+                run.return_value = subprocess.CompletedProcess([], 0, raw, "")
+                return gate.surface_handoff(Path(tmp))[0]
+            self.assertEqual(result(), "PASS")
+            rows[-1]["imports"] = 1
+            self.assertEqual(result(), "UNVERIFIED")
+            rows[-1]["gpu_matches"] = 7
+            self.assertEqual(result(), "FAIL")
+            rows.pop()
+            self.assertEqual(result(), "UNVERIFIED")
+
+    def test_live_uma_requires_full_workload_and_readback(self):
+        values = dict(glass9_Gpix_s=2, surface_roundtrip_us=50, vec4_GBs=40,
+                      verified_values=8<<20, elements=1<<20, repetitions=3, verified_surface_pixels=512**2)
+        with patch.object(gate.sp, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(values), "")) as run:
+            self.assertEqual(gate.benchmark(Path("."), gate.PROBES[2])[0], "UNVERIFIED")
+            self.assertNotIn("--quick", run.call_args.args[0])
+            self.assertEqual(gate.benchmark(Path("."), gate.PROBES[2], quick=True)[0], "PASS")
+            self.assertIn("--quick", run.call_args.args[0])
+
     def test_kernel(self):
         a, b = telemetry(1), telemetry(2)
         self.assertEqual(gate.kernel(a,b)[0], "PASS")
@@ -63,6 +126,28 @@ class Gate(unittest.TestCase):
             self.assertEqual(gate.trace_result(root,12,2)["hitch_ms_s"],5)
             with self.assertRaises(ValueError):
                 gate.trace_result(root,12,1440)
+
+    def test_empty_instruments_table_cannot_erase_client_hitches(self):
+        frames = [[i, j, i*2.25, i*2.25+(j+3)/120] for i in range(6) for j in range(240)]
+        data = dict(scale=2, submitted=len(frames), frames=frames,
+                    clock="CACurrentMediaTime", display_sync_enabled=True)
+        trace = dict(count=0, hitch_ms_s=0)
+        stats = gate.client(data)
+        self.assertEqual(stats["cadence"]["missed"], 0)
+        self.assertAlmostEqual(stats["start_to_first_ms"][0], 25)
+        self.assertEqual(gate.presentation_verdict(data, stats)[0], "UNVERIFIED")
+        data["visibility"] = dict(checks=12, awake_unlocked=12, maximum_hz=120,
+                                  draws=len(frames), visible=len(frames))
+        self.assertEqual(gate.presentation_verdict(data, stats)[0], "PASS")
+        self.assertEqual(gate.hitch_verdict(data, stats, trace)[0], "PASS")
+        frames[15][-1] = 0
+        stats = gate.client(data)
+        self.assertEqual(gate.presentation_verdict(data, stats)[0], "FAIL")
+        self.assertEqual(gate.hitch_verdict(data, stats, trace)[0], "UNVERIFIED")
+        self.assertEqual(gate.hitch_verdict(data, stats, dict(count=2, hitch_ms_s=20))[0], "FAIL")
+        for key, value in (("awake_unlocked", 11), ("draws", 1), ("visible", 0), ("maximum_hz", 60)):
+            obscured = dict(data, visibility=dict(data["visibility"], **{key: value}))
+            self.assertEqual(gate.presentation_verdict(obscured, stats)[0], "UNVERIFIED")
 
     def test_cts_verdict_honesty(self):
         self.assertEqual(gate.cts_verdict(dict(evidence_mode="observed_auto", cts_v_required=[]))[0], "PASS")

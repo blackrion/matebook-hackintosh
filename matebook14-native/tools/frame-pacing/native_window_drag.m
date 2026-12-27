@@ -1,5 +1,6 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #import "../perf-suite/common.h"
+#import "../perf-suite/display_visibility.h"
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <sys/sysctl.h>
@@ -34,16 +35,38 @@ static NSDictionary *snapshot(void) {
 }
 static NSMutableArray *intervals;
 static NSWindow *window;
-static double start, last, duration;
+static NSDictionary *before;
+static double ordered, start, last, duration;
+static NSUInteger previsibleCallbacks;
 static BOOL done;
+static DisplayVisibility visibility;
+static void stopApplication(void) {
+  [NSApp stop:nil];
+  // stop: takes effect after the next event. Wake the local AppKit loop even
+  // when no one is using the keyboard or trackpad.
+  [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+      location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+      subtype:0 data1:0 data2:0] atStart:NO];
+}
 static void tick(void) {
   if (done)
     return;
+  // Measure startup separately. Once dragging begins, keep every interval,
+  // including any occlusion or stall in the middle of a run.
+  if (!start) {
+    if (!window.isVisible || !(window.occlusionState & NSWindowOcclusionStateVisible)) {
+      ++previsibleCallbacks;
+      return;
+    }
+    checkDisplay(&visibility, window);
+    before = snapshot();
+    start = CACurrentMediaTime();
+  }
   double now = CACurrentMediaTime();
-  if (!start)
-    start = now;
-  if (last)
+  if (last) {
     [intervals addObject:@((now - last) * 1000)];
+    observeWindow(&visibility, window);
+  }
   last = now;
   double t = now - start;
   NSRect f = window.screen.visibleFrame;
@@ -53,8 +76,10 @@ static void tick(void) {
                                      f.origin.y + (f.size.height -
                                                    window.frame.size.height) *
                                                       (.5 + .42 * cos(7 * t)))];
-  if (t >= duration)
+  if (t >= duration) {
     done = YES;
+    stopApplication();
+  }
 }
 @interface Driver : NSObject
 - (void)frame:(CADisplayLink *)sender;
@@ -109,6 +134,8 @@ int main() {
       return [m[@"p99_ms"] intValue] != 20;
     }
     [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
     NSScreen *screen = NSScreen.mainScreen;
     if (!screen)
       return 2;
@@ -125,11 +152,11 @@ int main() {
     window.backgroundColor = NSColor.clearColor;
     window.contentView = view;
     [window center];
+    ordered = CACurrentMediaTime();
     [window orderFrontRegardless];
     intervals = [NSMutableArray array];
     duration = flag(@"--quick") ? 3 : 30;
     BOOL cv = flag(@"--cv");
-    NSDictionary *before = snapshot();
     CVDisplayLinkRef ref = NULL;
     CADisplayLink *link = nil;
     if (cv) {
@@ -146,19 +173,17 @@ int main() {
       link.preferredFrameRateRange = CAFrameRateRangeMake(120, 120, 120);
       [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
-    double deadline = CACurrentMediaTime() + duration + 5;
-    while (!done && CACurrentMediaTime() < deadline) {
-      @autoreleasepool {
-        [NSRunLoop.mainRunLoop
-            runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
-      }
-    }
+    // NSRunLoop alone never dispatches this window's occlusion events.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((duration + 5) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ if (!done) stopApplication(); });
+    [NSApp run];
     if (cv) {
       CVDisplayLinkStop(ref);
       CVDisplayLinkRelease(ref);
     } else
       [link invalidate];
     NSDictionary *after = snapshot();
+    checkDisplay(&visibility, window);
     [window orderOut:nil];
     if (!done || !intervals.count)
       return 1;
@@ -166,7 +191,12 @@ int main() {
       @"run_id" : NSUUID.UUID.UUIDString,
       @"schema" : @1,
       @"clock" : cv ? @"CVDisplayLink" : @"CADisplayLink",
+      @"quick" : @(flag(@"--quick")),
+      @"stimulus" : @"scripted NSWindow movement",
       @"target_hz" : @120,
+      @"order_to_visible_tick_ms" : @((start - ordered) * 1000.),
+      @"previsible_callbacks" : @(previsibleCallbacks),
+      @"visibility" : displayEvidence(&visibility),
       @"before" : before,
       @"after" : after,
       @"interval_ms" : intervals,

@@ -71,6 +71,21 @@ class Joins(unittest.TestCase):
             self.assertEqual(ctx["nmx_fb_join"]["status"], "UNVERIFIED")
             self.assertTrue(ctx["join_rejections"])
 
+    def test_capture_excludes_preexisting_flips_and_epoch_changes(self):
+        for i, record in enumerate((self.nmx, self.fb)):
+            path = self.put(i, record)
+            path.with_name("T0-" + path.name).write_bytes(path.read_bytes())
+        ctx = self.context()
+        self.assertEqual(ctx["nmx_fb_join"]["matches"], [])
+        self.assertEqual(ctx["ring_coverage"]["nmxaccel_present_join_v2"]["produced"], 0)
+        self.put(0, self.nmx, [2, 124, 78, *self.nmx[3:]])
+        self.put(1, self.fb, [2, 124, 3, 8, 1, 1, 1, 2048])
+        self.assertEqual([r["cookie"] for r in self.context()["nmx_fb_join"]["matches"]], [124])
+        self.put(1, self.fb, [2, 124, 3, 8, 1, 1, 1, 2048], epoch=43)
+        ctx = self.context()
+        self.assertEqual(ctx["nmx_fb_join"]["matches"], [])
+        self.assertEqual(ctx["join_rejections"]["intelxefb_present_join_v2_reset"], 1)
+
     def test_independent_clocks_and_ambiguity(self):
         for start, wake in ((1100, 20), (20, 1100)):
             gpu, irq, wait = ([0]*32 for _ in range(3))

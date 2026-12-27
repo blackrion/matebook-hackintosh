@@ -13,7 +13,7 @@ import mixed_criticality_bench as mixed
 import probe_manifest as manifest
 import system_cts_probe as cts
 import native_mac_gate as gate
-from ui_smoothness_6layer import evaluate
+from ui_smoothness_6layer import cts_capability_checks, evaluate
 from test_suite import sample
 
 
@@ -26,7 +26,7 @@ def observed():
     part = dict(status="observed", ms=1)
     return dict(evidence_mode="observed_auto", device="fixture", status="observed",
                 matrix=dict(part, max_abs_error=0), blur=dict(part, peak=40, neighbor=20, sum=255),
-                vision=dict(part, dimensions=768, distance=0, rectangles=1))
+                vision=dict(part, dimensions=768, distance=0, control_distance=1.0, rectangles=1))
 
 
 MANUAL_KEYS = (
@@ -38,6 +38,27 @@ MANUAL_KEYS = (
 
 
 class SystemCTS(unittest.TestCase):
+    def test_export_requires_both_codecs_and_complete_content(self):
+        def result(codec, samples, method="ready"):
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(codec=codec, method=method, matched_luma_samples=samples,
+                status="observed", resolution=[1280,720], source="AVAssetWriter/AVAssetReader",
+                frames=90, fps=30, hardware_encoder_required=True)), "")
+        with patch.object(cts, "build", return_value="av_export"), patch.object(cts.subprocess, "run") as run:
+            for second, expected in ((result("hvc1", 720), "observed_auto"), (result("avc1", 720), "failed"),
+                                     (result("hvc1", 719), "failed")):
+                run.side_effect = [result("avc1", 720), second, result("avc1", 720, "async"),
+                                   result("hvc1", 720, "async")]
+                self.assertEqual(cts.export_movies(quick=True)["evidence_mode"], expected)
+            ready = [result("avc1", 720), result("hvc1", 720)]
+            suspend = [result("avc1", 720, "async"), result("hvc1", 720, "async")]
+            timeout = subprocess.TimeoutExpired("av_export", 12, stderr=b"append\n")
+            run.side_effect = ready + [suspend[0], timeout] + suspend + ready + ready + suspend
+            out = cts.export_movies()
+            self.assertEqual(out["evidence_mode"], "failed")
+            self.assertEqual(out["failed"], ["async/hevc/1"])
+            self.assertEqual(out["samples"]["async"]["hevc"][0]["stage"], "append")
+            self.assertEqual(len(out["samples"]["ready"]["hevc"]), 3)
+
     def test_compile(self):
         self.assertEqual(manifest.source_path("compute").name, "mps_vision_probe.m")
         self.assertEqual(manifest.source_path("video").name, "vt_roundtrip.m")
@@ -47,8 +68,10 @@ class SystemCTS(unittest.TestCase):
 
     def test_structured_signoff_and_manual_boolean_rejection(self):
         result = evaluate(sample())
-        self.assertTrue(result["signoff"])
-        self.assertTrue(result["apple_verified"])
+        self.assertTrue(result["contract_passed"])
+        self.assertTrue(result["apple_contract_passed"])
+        self.assertFalse(result["signoff"])
+        self.assertFalse(result["apple_verified"])
         self.assertEqual(result["evidence_mode"], "structured")
         for key in MANUAL_KEYS:
             self.assertEqual(result["evidence_modes"][key], "observed_auto")
@@ -58,7 +81,7 @@ class SystemCTS(unittest.TestCase):
         del manual["system_cts"]
         manual.update(dict.fromkeys(MANUAL_KEYS, True))
         rejected = evaluate(manual)
-        self.assertFalse(rejected["signoff"])
+        self.assertFalse(rejected["contract_passed"])
         self.assertEqual(rejected["status"], "UNVERIFIED")
         self.assertEqual(rejected["evidence_mode"], "declared_boolean_rejected")
         for key in MANUAL_KEYS:
@@ -67,21 +90,27 @@ class SystemCTS(unittest.TestCase):
         # Even partial automated evidence + manual booleans for remaining fields MUST stay UNVERIFIED.
         partial = dict(manual, system_cts={"compute": observed()})
         part_res = evaluate(partial)
-        self.assertFalse(part_res["signoff"])
+        self.assertFalse(part_res["contract_passed"])
         self.assertEqual(part_res["status"], "UNVERIFIED")
         self.assertEqual(part_res["evidence_mode"], "declared_boolean_rejected")
 
         # Explicit False boolean MUST surface as FAIL (never downgraded to UNVERIFIED).
         failed = dict(sample(), camera=False)
         fail_res = evaluate(failed)
-        self.assertFalse(fail_res["signoff"])
+        self.assertFalse(fail_res["contract_passed"])
         self.assertEqual(fail_res["status"], "FAIL")
         self.assertEqual(fail_res["evidence_modes"]["camera"], "declared_boolean_failed")
 
     def test_compute_and_video_automated_checks(self):
         data = sample()
         data["system_cts"]["compute"] = observed()
-        self.assertTrue(evaluate(data)["signoff"])
+        self.assertTrue(evaluate(data)["contract_passed"])
+        vision = data["system_cts"]["compute"]["vision"]
+        vision["control_distance"] = 0
+        self.assertEqual(evaluate(data)["status"], "FAIL")
+        del vision["control_distance"]
+        self.assertEqual(evaluate(data)["status"], "UNVERIFIED")
+        vision["control_distance"] = 1.0
         data["system_cts"]["compute"]["vision"]["distance"] = .1
         self.assertEqual(evaluate(data)["status"], "FAIL")
 
@@ -96,7 +125,7 @@ class SystemCTS(unittest.TestCase):
         data["vt_encode"] = data["vt_decode"] = data["cold_start"] = True
         res = evaluate(data)
         self.assertEqual(res["status"], "UNVERIFIED")
-        self.assertFalse(res["signoff"])
+        self.assertFalse(res["contract_passed"])
 
     def test_partial_never_overrides_gate(self):
         for key in ("network", "storage", "peripherals", "power_thermal", "compute", "video"):
@@ -108,7 +137,7 @@ class SystemCTS(unittest.TestCase):
                     d.update(dict.fromkeys(MANUAL_KEYS, True))
                     res = evaluate(d)
                     self.assertEqual(res["status"], "UNVERIFIED")
-                    self.assertFalse(res["signoff"])
+                    self.assertFalse(res["contract_passed"])
             d = sample()
             d["system_cts"][key] = dict(evidence_mode="failed")
             self.assertEqual(evaluate(d)["status"], "FAIL")
@@ -222,13 +251,15 @@ class SystemCTS(unittest.TestCase):
              patch.object(cts, "_run_vt", return_value=(0, vt_good)):
             v_ok = cts.video(quick=True)
         self.assertEqual(v_ok["collector"], "system_cts_probe.video")
-        self.assertEqual(v_ok["evidence_mode"], "observed_auto")
-        self.assertEqual(v_ok["cts_v_required"], [])
+        self.assertEqual(v_ok["status"], "observed")
+        self.assertEqual(v_ok["evidence_mode"], "unverified")
+        self.assertTrue(v_ok["cts_v_required"])
+        self.assertEqual(gate.cts_verdict(v_ok)[0], "UNVERIFIED")
 
         with patch.object(cts, "build", return_value=Path("/tmp/fake-vt")), \
              patch.object(cts, "_run_vt", return_value=(0, dict(status="unverified", osstatus=-12908))):
             v_unv = cts.video(quick=True)
-        self.assertEqual(v_unv["evidence_mode"], "unverified")
+        self.assertEqual(v_unv["evidence_mode"], "failed")
 
         with patch.object(cts, "build", return_value=Path("/tmp/fake-vt")), \
              patch.object(cts, "_run_vt", return_value=(0, dict(vt_good, hardware_encode=False))):
@@ -250,7 +281,7 @@ class SystemCTS(unittest.TestCase):
                 mutate(d["system_cts"])
                 res = evaluate(d)
                 self.assertEqual(res["status"], "FAIL")
-                self.assertFalse(res["signoff"])
+                self.assertFalse(res["contract_passed"])
 
     def test_storage_requires_device_and_smart(self):
         for devices, expected in [(None, "UNVERIFIED"), ([], "UNVERIFIED"), ([{}], "UNVERIFIED"),
@@ -292,7 +323,7 @@ class SystemCTS(unittest.TestCase):
                 self.assertEqual(evaluate(d)["status"], "FAIL")
         d = sample()
         d["system_cts"]["peripherals"]["gestures"].update(reports=6, effective_hz=120, rejected=0)
-        self.assertTrue(evaluate(d)["signoff"])
+        self.assertTrue(evaluate(d)["contract_passed"])
 
     def test_wake_needs_cycle_and_recovery(self):
         for changes, status in [(dict(s0ix_driver=False), "UNVERIFIED"),
@@ -317,7 +348,48 @@ class SystemCTS(unittest.TestCase):
             self.assertEqual(evaluate(d)["status"], "FAIL")
         d = sample()
         d["system_cts"]["power_thermal"]["domains"]["pkg_temp"]["age_ms"] = 2000
-        self.assertTrue(evaluate(d)["signoff"])
+        self.assertTrue(evaluate(d)["contract_passed"])
+
+    def test_direct_failure_cannot_hide_behind_metal(self):
+        d = sample()
+        row = d["system_cts"]["video"]
+        direct_error = dict(bootstrap="direct", status="unverified", osstatus=-12908,
+                            reason="hardware H.264 encoder creation failed")
+        row["direct"] = direct_error
+        self.assertEqual(cts_capability_checks(d["system_cts"])["vt_decode"]["status"], "UNVERIFIED")
+        self.assertEqual(gate.cts_verdict(row)[0], "FAIL")
+        self.assertFalse(evaluate(d)["contract_passed"])
+        self.assertEqual(evaluate(d)["checks"]["probes"]["video"]["status"], "FAIL")
+        del row["direct"]
+        self.assertEqual(gate.cts_verdict(row)[0], "UNVERIFIED")
+        self.assertEqual(evaluate(d)["status"], "UNVERIFIED")
+        metal = {k: v for k, v in row.items() if k not in
+                 ("source", "collector", "evidence_mode", "cts_v_required")}
+        pair = {"direct": dict(bootstrap="direct", osstatus=-12906),
+                "metal-first": dict(bootstrap="metal-first", frames=1, hardware_decode=True, status="observed")}
+        with patch.object(cts, "build", return_value="probe"), patch.object(cts, "_decoder_control", return_value=pair), \
+             patch.object(cts, "_run_vt", side_effect=[(0, direct_error), (0, metal)]) as run:
+            result = cts.video()
+        self.assertEqual([c.kwargs["metal_first"] for c in run.call_args_list], [False, True])
+        self.assertEqual(result["evidence_mode"], "failed")
+        self.assertEqual(result["direct"]["osstatus"], -12908)
+        self.assertTrue(result["hardware_encode"])
+        self.assertIn("-12908", result["reason"])
+        self.assertIn("-12906", cts_capability_checks({"video":result})["vt_decode"]["reason"])
+
+    def test_direct_evidence_must_be_independent_and_complete(self):
+        for changes in (dict(bootstrap="metal-first"), dict(metal_init_ms=True),
+                        dict(metal_device="primed"), dict(frames=23), dict(hardware_decode=False),
+                        dict(startup_to_first_frame_ms=1), dict(encode_fps=float("nan")),
+                        dict(rc=1), dict(osstatus=-12908)):
+            d = sample()
+            v = d["system_cts"]["video"]
+            v["direct"].update(changes)
+            with self.subTest(changes=changes):
+                self.assertEqual(gate.cts_verdict(v)[0], "FAIL")
+                self.assertEqual(evaluate(d)["status"], "FAIL")
+        v["direct"] = dict(status="unverified", reason="probe unavailable")
+        self.assertEqual(evaluate(d)["status"], "UNVERIFIED")
 
     def test_video_bootstrap_source_and_cold_start(self):
         for changes in (dict(bootstrap="unknown"), dict(bootstrap="direct"), dict(source="vt_roundtrip"),
@@ -331,9 +403,9 @@ class SystemCTS(unittest.TestCase):
         d = sample()
         row = d["system_cts"]["video"]
         row.update(metal_init_ms=0)
-        self.assertTrue(evaluate(d)["signoff"])
-        payload = {k: v for k, v in row.items() if k not in ("collector", "evidence_mode", "source")}
-        for bootstrap, mode in (("unknown", "failed"), ("direct", "failed"), ("metal-first", "observed_auto")):
+        self.assertTrue(evaluate(d)["contract_passed"])
+        payload = {k: v for k, v in row.items() if k not in ("collector", "evidence_mode", "source", "direct", "cts_v_required")}
+        for bootstrap, mode in (("unknown", "failed"), ("direct", "failed"), ("metal-first", "unverified")):
             with patch.object(cts, "build", return_value="vt_roundtrip"), \
                  patch.object(cts, "_run_vt", return_value=(0, dict(payload, bootstrap=bootstrap))):
                 self.assertEqual(cts.collect(lambda: cts.video(quick=True))["evidence_mode"], mode)
@@ -371,18 +443,18 @@ class SystemCTS(unittest.TestCase):
             self.assertIn("gestures", data["peripherals"])
             self.assertIn("wake", data["power_thermal"])
             self.assertIn("video", data)
-            self.assertFalse(evaluate(dict(sample(), system_cts=data))["signoff"])
+            self.assertFalse(evaluate(dict(sample(), system_cts=data))["contract_passed"])
 
     def test_mixed_thresholds(self):
         base = metrics()
         ok = mixed.judge(base, dict(base, jitter_p99_us=40))
         self.assertEqual(ok["delta"]["jitter_p99_us"], 15)
-        self.assertTrue(evaluate(dict(sample(), mixed_criticality=ok))["signoff"])
+        self.assertTrue(evaluate(dict(sample(), mixed_criticality=ok))["contract_passed"])
         for key, value in dict(late=1, overloads=1, ipc_p99_us=1000.01, ui_p_ratio=.98, bg_p_ratio=.21).items():
             row = mixed.judge(base, dict(base, **{key: value}))
             self.assertEqual(row["evidence_mode"], "failed")
             row["evidence_mode"] = "observed_auto"
-            self.assertFalse(evaluate(dict(sample(), mixed_criticality=row))["signoff"])
+            self.assertFalse(evaluate(dict(sample(), mixed_criticality=row))["contract_passed"])
 
     def test_mixed_invalid(self):
         for row in ({}, None, dict(metrics(), late=False), dict(metrics(), ipc_p99_us=float("nan")),

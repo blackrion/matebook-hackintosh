@@ -53,7 +53,9 @@ def drag(good=3600, flips=3600, start=1, epoch=7, flip_start=None):
     return dict(
         run_id="test",
         schema=1,
+        clock="CADisplayLink",
         target_hz=120,
+        visibility=dict(checks=2, awake_unlocked=2, draws=3600, visible=3600, maximum_hz=120),
         interval_ms=[1000 / 120] * 3600,
         before=snap(start, flip_start, max(0, flip_start - 1)),
         after=snap(start + 3600, flip_start + flips, max(0, flip_start + good - 1)),
@@ -69,6 +71,7 @@ def hc(n):
 
 def sample():
     d = dict(
+        synthetic=True,
         drag=[dict(drag(start=3600 * i), run_id=str(i)) for i in range(3)],
         e1=2,
         dpt_enabled=1,
@@ -114,7 +117,7 @@ def sample():
             cts_v_required=[],
             matrix=dict(part, max_abs_error=0.0),
             blur=dict(part, peak=40.0, neighbor=20.0, sum=255.0),
-            vision=dict(part, dimensions=768, distance=0.0, rectangles=1),
+            vision=dict(part, dimensions=768, distance=0.0, control_distance=1.0, rectangles=1),
         ),
         video=dict(
             collector="system_cts_probe.video",
@@ -131,6 +134,10 @@ def sample():
             startup_to_first_frame_ms=150.0,
             hardware_encode=True,
             hardware_decode=True,
+            direct=dict(status="observed", bootstrap="direct", metal_device=None,
+                        metal_init_ms=0, frames=24, encode_fps=200.0, decode_fps=400.0,
+                        first_frame_ms=100.0, startup_to_first_frame_ms=110.0,
+                        hardware_encode=True, hardware_decode=True),
             cts_v_required=[],
         ),
         storage=dict(
@@ -470,7 +477,7 @@ class Test(unittest.TestCase):
         ]:
             d = sample()
             d["drag"][1]["after"][key] = value
-            self.assertFalse(evaluate(d)["signoff"])
+            self.assertFalse(evaluate(d)["contract_passed"])
 
     def test_first_epoch(self):
         for start in (0, 1, 3600):
@@ -489,16 +496,16 @@ class Test(unittest.TestCase):
                     snap = d["drag"][1][side]
                     snap[key] = snap[key].replace(f"{field}=0", replacement)
                     self.assertFalse(report(d["drag"][1])["engineering"])
-                    self.assertFalse(evaluate(d)["signoff"])
+                    self.assertFalse(evaluate(d)["contract_passed"])
 
     def test_windows(self):
         d = sample()
         for second in (drag(start=0), drag(start=3599), drag(start=3600, flip_start=3599)):
             d["drag"][1] = dict(second, run_id="1")
-            self.assertFalse(evaluate(d)["signoff"])
+            self.assertFalse(evaluate(d)["contract_passed"])
         for epochs, ok in [((7, 7, 7), False), ((7, 8, 9), True), ((7, 9, 8), False)]:
             d["drag"] = [dict(drag(start=0, epoch=x), run_id=str(i)) for i, x in enumerate(epochs)]
-            self.assertEqual(evaluate(d)["signoff"], ok)
+            self.assertEqual(evaluate(d)["contract_passed"], ok)
 
     def test_raw(self):
         key = "intelxefb_tile4_stats"
@@ -509,18 +516,18 @@ class Test(unittest.TestCase):
                 snap = d["raw"] if side == "raw" else d["drag"][0][side]
                 old = int(field == "dpt_enabled")
                 snap[key] = snap[key].replace(f"{field}={old}", f"{field}={1-old}")
-                self.assertFalse(evaluate(d)["signoff"])
+                self.assertFalse(evaluate(d)["contract_passed"])
         d = sample()
-        self.assertTrue(evaluate(dict(d, raw={**d["raw"], **d["drag"][-1]["after"]}))["signoff"])
+        self.assertTrue(evaluate(dict(d, raw={**d["raw"], **d["drag"][-1]["after"]}))["contract_passed"])
         for raw in ({"intelxe.surfvram_stats": "surfvram 0"}, {"nmxaccel_vbl_miss": "6"},
                     {"vbl_miss": 1}, {"plane_faults": 1}, {"e1": 0}):
-            self.assertFalse(evaluate(dict(d, raw={**d["raw"], **raw}))["signoff"])
+            self.assertFalse(evaluate(dict(d, raw={**d["raw"], **raw}))["contract_passed"])
         for field in ("plane_faults", "vbl_miss", "e1", "dpt_enabled"):
             d["drag"][0]["before"][field] = 99
-            self.assertFalse(evaluate(d)["signoff"])
+            self.assertFalse(evaluate(d)["contract_passed"])
             del d["drag"][0]["before"][field]
         del d["drag"][0]["before"][key]
-        self.assertFalse(evaluate(d)["signoff"])
+        self.assertFalse(evaluate(d)["contract_passed"])
 
     def test_smc_domains(self):
         d = sample()
@@ -542,7 +549,7 @@ class Test(unittest.TestCase):
             d["raw"]["flmhpm.smc"] = text.replace("vsmc=1", bad_vsmc)
             res = evaluate(d)
             self.assertFalse(res["smc_valid"])
-            self.assertFalse(res["signoff"])
+            self.assertFalse(res["contract_passed"])
         d["raw"]["flmhpm.smc"] = ("vsmc=1 gt_valid=0 gt_temp=-1 pkg_temp=-1 "
                                   "p_pkg=0mW p_ia=0mW p_gt=0mW fans=3600/3240 rpm")
         result = evaluate(d)
@@ -572,14 +579,14 @@ class Test(unittest.TestCase):
             d = sample()
             d["intel_hybrid_cores"].update(after=after, status="observed")
             self.assertFalse(evaluate(d)["layers"]["scheduler"])
-            self.assertFalse(evaluate(d)["signoff"])
+            self.assertFalse(evaluate(d)["contract_passed"])
         self.assertEqual(placement_delta(hc(1), hc(3))["delta"]["rt"]["p_primary"], 2)
 
     def test_scheduler(self):
         d = sample()
         for bad in (dict(ui_p=0, bg_p=100), dict(ui_p=True), dict(bg_p=-1),
                     dict(samples_each=100.0), dict(ui_p=101), dict(bg_p=0)):
-            self.assertFalse(evaluate(dict(d, **bad))["signoff"])
+            self.assertFalse(evaluate(dict(d, **bad))["contract_passed"])
 
     def test_metadata(self):
         for key in ("model", "build", "protocol", "metric", "unit"):
@@ -587,13 +594,13 @@ class Test(unittest.TestCase):
             row = d["apple"]["graphics"] if key in ("metric", "unit") else d["apple"]
             for value in (True, float("nan"), 123, "", "   "):
                 row[key] = value
-                self.assertFalse(evaluate(d)["signoff"])
+                self.assertFalse(evaluate(d)["contract_passed"])
 
     def test_extremes(self):
         d = sample()
-        self.assertFalse(evaluate(dict(d, cycles=10**400))["signoff"])
+        self.assertFalse(evaluate(dict(d, cycles=10**400))["contract_passed"])
         d["apple"]["graphics"]["native"] = 10**400
-        self.assertFalse(evaluate(d)["signoff"])
+        self.assertFalse(evaluate(d)["contract_passed"])
         doc = dict(drag(), interval_ms=[5e-324])
         with self.assertRaisesRegex(ValueError, "duration too small"):
             report(doc)
@@ -666,7 +673,7 @@ int main(void) {
 
     def test_gate(self):
         d = sample()
-        self.assertTrue(evaluate(d)["signoff"])
+        self.assertTrue(evaluate(d)["contract_passed"])
         for key, value in dict(
             route=2,
             e1=0,
@@ -683,10 +690,12 @@ int main(void) {
             dpt_enabled=0,
         ).items():
             with self.subTest(key=key):
-                self.assertFalse(evaluate(dict(d, **{key: value}))["signoff"])
-        self.assertFalse(evaluate(dict(d, drag=[drag()] * 3))["signoff"])
-        for k in d:
+                self.assertFalse(evaluate(dict(d, **{key: value}))["contract_passed"])
+        self.assertFalse(evaluate(dict(d, drag=[drag()] * 3))["contract_passed"])
+        # The source marker controls eligibility, not the numerical thresholds.
+        self.assertFalse(evaluate(d)["signoff"])
+        for k in d.keys() - {"synthetic"}:
             with self.subTest(missing=k):
                 self.assertFalse(
-                    evaluate({i: x for i, x in d.items() if i != k})["signoff"]
+                    evaluate({i: x for i, x in d.items() if i != k})["contract_passed"]
                 )

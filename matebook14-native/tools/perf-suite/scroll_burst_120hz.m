@@ -9,6 +9,7 @@
 #include <stdatomic.h>
 #import <objc/runtime.h>
 #import <IOKit/IOKitLib.h>
+#import "display_visibility.h"
 
 @protocol ProbeDeviceInit
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
@@ -113,6 +114,30 @@ static void pump(double deadline) {
   }
 }
 
+// WindowServer may acknowledge a drawable before AppKit has dispatched the
+// initial occlusion notification. Wait before submitting the timed picture.
+static BOOL awaitWindow(NSWindow *window) {
+  if (window.occlusionState & NSWindowOcclusionStateVisible) return YES;
+  void (^stop)(void) = ^{
+    [NSApp stop:nil];
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+        location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+        subtype:0 data1:0 data2:0] atStart:NO];
+  };
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  id observer = [center addObserverForName:NSWindowDidChangeOcclusionStateNotification
+      object:window queue:nil usingBlock:^(NSNotification *note) {
+        if (window.occlusionState & NSWindowOcclusionStateVisible) stop();
+      }];
+  NSTimer *limit = [NSTimer scheduledTimerWithTimeInterval:1 repeats:NO block:^(NSTimer *t) {
+    stop();
+  }];
+  [NSApp run];
+  [limit invalidate];
+  [center removeObserver:observer];
+  return window.isVisible && (window.occlusionState & NSWindowOcclusionStateVisible);
+}
+
 int main(int argc, char **argv) {
   double enteredMain = CACurrentMediaTime();
   @autoreleasepool {
@@ -135,6 +160,9 @@ int main(int argc, char **argv) {
     window.contentView.wantsLayer = YES;
     window.contentView.layer = layer;
     [window orderFrontRegardless];
+    BOOL startupOnly = !strcmp(argv[1], "--startup");
+    DisplayVisibility startupVisibility = {0};
+    if (startupOnly) checkDisplay(&startupVisibility, window);
     id<MTLCommandQueue> queue = [layer.device newCommandQueue];
     id<MTLTexture> atlas = feed(layer.device,w,4*h,scale);
     if (!queue || !atlas) return 3;
@@ -185,6 +213,9 @@ int main(int argc, char **argv) {
       [cb commit];
       if (s) s->committed = CACurrentMediaTime();
     };
+    double waiting = CACurrentMediaTime();
+    BOOL visibleBeforeDraw = awaitWindow(window);
+    double waitMs = (CACurrentMediaTime() - waiting) * 1000;
     // A drawable discarded during layer creation has presentedTime == 0.
     // Issue another only after the previous callback, never count it as shown.
     int attempts = 0;
@@ -202,9 +233,14 @@ int main(int argc, char **argv) {
     } while (attempts < 8 && CACurrentMediaTime() < deadline);
     id first = atomic_load_explicit(&firstReady, memory_order_acquire)
         ? timestamp(firstPresented) : NSNull.null;
-    if (!strcmp(argv[1], "--startup")) {
-      BOOL shown = first != NSNull.null && [first doubleValue] > enteredMain;
+    if (startupOnly) {
+      observeWindow(&startupVisibility, window);
+      checkDisplay(&startupVisibility, window);
+      BOOL shown = visibleBeforeDraw && first != NSNull.null && [first doubleValue] > enteredMain
+          && startupVisibility.visible == 1 && startupVisibility.ready == 2;
       NSDictionary *metrics = @{@"status":shown ? @"observed" : @"unverified",
+          @"visibility":displayEvidence(&startupVisibility), @"display_sync_enabled":@(layer.displaySyncEnabled),
+          @"appkit_visibility_wait_ms":@(waitMs),
           @"attempts":@(attempts), @"main_to_first_presented_ms":shown
               ? @(([first doubleValue]-enteredMain)*1000) : NSNull.null};
       NSData *out = [NSJSONSerialization dataWithJSONObject:metrics options:0 error:nil];
@@ -224,11 +260,19 @@ int main(int argc, char **argv) {
       if (changed) [@"" writeToFile:@"tracing" atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     if (access("go",F_OK)) return 6;
+    // Recorder setup can put another window in front of the idle probe.
+    // Order once before the measured bursts. Never undo an occlusion mid-run.
+    if (!(window.occlusionState & NSWindowOcclusionStateVisible)) {
+      [window orderFrontRegardless];
+      pump(CACurrentMediaTime() + .05);
+    }
     NSUInteger maximumDrawableCount = layer.maximumDrawableCount;
     BOOL displaySyncEnabled = layer.displaySyncEnabled;
     int submitted = 0;
+    DisplayVisibility visibility = {0};
     for (int r=0; r<6; r++) {
       pump(CACurrentMediaTime()+0.25);
+      checkDisplay(&visibility, window);
       double start = CACurrentMediaTime();
       int last = -1, index = 0;
       while (1) {
@@ -245,10 +289,12 @@ int main(int argc, char **argv) {
           s->origin = start;
           s->target = target;
           s->wake = wake;
+          observeWindow(&visibility, window);
           draw(s,(int)(1.5*h*(1-cos(M_PI*t))));
           submitted++;
         }
       }
+      checkDisplay(&visibility, window);
     }
     double end = CACurrentMediaTime()+1;
     while (CACurrentMediaTime()<end) {
@@ -274,6 +320,7 @@ int main(int argc, char **argv) {
           @"gpu_end":gpu ? timestamp(s->gpuEnd) : NSNull.null}];
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"frames":frames,
+        @"visibility":displayEvidence(&visibility),
         @"maximum_drawable_count":@(maximumDrawableCount), @"display_sync_enabled":@(displaySyncEnabled),
         @"main_entry":@(enteredMain), @"first_presented":first, @"startup_attempts":@(attempts),
         @"submitted":@(submitted),@"scale":@(scale),@"pid":@(getpid()),

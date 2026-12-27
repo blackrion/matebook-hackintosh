@@ -84,7 +84,9 @@ static NSDictionary *blur(id<MTLCommandQueue> q) {
 
 static NSDictionary *vision(int repeats) {
     CVPixelBufferRef image = NULL;
-    require(CVPixelBufferCreate(NULL, 512, 512, kCVPixelFormatType_32BGRA, NULL, &image) == 0,
+    NSDictionary *attributes = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+    require(CVPixelBufferCreate(NULL, 512, 512, kCVPixelFormatType_32BGRA,
+                                (__bridge CFDictionaryRef)attributes, &image) == 0,
             @"pixel buffer allocation failed");
     @try {
         require(CVPixelBufferLockBaseAddress(image, 0) == 0, @"pixel buffer lock failed");
@@ -94,7 +96,7 @@ static NSDictionary *vision(int repeats) {
             for (int x = 0; x < 512; ++x)
                 row[x] = x >= 64 && x < 448 && y >= 96 && y < 416 ? 0xffffffff : 0xff000000;
         }
-        CVPixelBufferUnlockBaseAddress(image, 0);
+        require(CVPixelBufferUnlockBaseAddress(image, 0) == 0, @"pixel buffer unlock failed");
         VNFeaturePrintObservation *first = nil;
         float distance = NAN;
         NSUInteger rectangles = 0;
@@ -123,7 +125,26 @@ static NSDictionary *vision(int repeats) {
                         err.localizedDescription ?: @"feature repeat distance exceeds tolerance");
             } else first = obs;
         }
-        return @{@"repeats": @(repeats), @"rectangles": @(rectangles), @"dimensions": @(first.elementCount), @"distance": @(distance)};
+        // Reuse the same pixel buffer with different contents. An invariant
+        // output or stale IOSurface must not pass just because it repeats.
+        require(CVPixelBufferLockBaseAddress(image, 0) == 0, @"control lock failed");
+        for (int y = 0; y < 512; ++y) {
+            uint32_t *row = (uint32_t *)((uint8_t *)CVPixelBufferGetBaseAddress(image)
+                                         + y * CVPixelBufferGetBytesPerRow(image));
+            for (int x = 0; x < 512; ++x)
+                row[x] = ((x / 48 + y / 48) & 1) ? 0xff2476e4 : 0xffedca37;
+        }
+        require(CVPixelBufferUnlockBaseAddress(image, 0) == 0, @"control unlock failed");
+        VNGenerateImageFeaturePrintRequest *other = [VNGenerateImageFeaturePrintRequest new];
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:image options:@{}];
+        NSError *error = nil;
+        float control = NAN;
+        require([handler performRequests:@[other] error:&error] && other.results.count == 1 &&
+                [first computeDistance:&control toFeaturePrintObservation:other.results.firstObject error:&error] &&
+                isfinite(control) && control > 1e-4,
+                error.localizedDescription ?: @"different image returned the same feature print");
+        return @{@"repeats": @(repeats), @"rectangles": @(rectangles), @"dimensions": @(first.elementCount),
+                 @"distance": @(distance), @"control_distance": @(control)};
     } @finally {
         CVPixelBufferRelease(image);
     }

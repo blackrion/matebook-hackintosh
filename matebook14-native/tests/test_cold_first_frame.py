@@ -183,12 +183,19 @@ class PresentationTests(unittest.TestCase):
         def point(t, due, miss):
             return dict(monotonic=t, cpu_seconds={}, screen_locked=True, build_processes=0,
                         sysctls={"kern.bootsessionuuid":"same", "debug.nmxaccel_vbl_due":str(due),
+                                 "debug.nmxaccel_vbl_nophase":"0", "debug.nmxaccel_vbl_unknown":"0",
                                  "debug.nmxaccel_vbl_miss":str(miss)})
         data = pacing.system_stats([point(1, 10, 8), point(2, 12, 11)])
         self.assertIn("vbl_miss_pct", data["counter_window_skew"])
         self.assertEqual(data["counters"]["display_120hz"]["vbl_miss"], 3)
         self.assertIsNone(data["counters"]["display_120hz"]["vbl_miss_pct"])
         self.assertIn("unverified", data["deadlines"])
+        legacy = [point(1, 10, 8), point(2, 12, 11)]
+        for side in legacy:
+            del side["sysctls"]["debug.nmxaccel_vbl_nophase"]
+        partial = pacing.system_stats(legacy)
+        self.assertIsNone(partial["counters"]["display_120hz"]["vbl_miss_pct"])
+        self.assertNotIn("vbl_miss_pct", partial["counter_window_skew"])
 
     def test_deadline_ring_only_counts_new_consistent_pairs(self):
         a = {pacing.PRESENT: "surface token enter_ns deadline_ns ready_ns arm_ns live_ns hw_frame phase_known phase_miss cause\n"

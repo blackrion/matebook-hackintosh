@@ -23,6 +23,21 @@ def recording():
 
 
 class Timeline(unittest.TestCase):
+    def test_scene_requires_real_motion_and_visible_window(self):
+        recorded = dict(scene="material", seconds=13.5, distance_pt=4300, reduce_transparency=False,
+                        visibility=dict(checks=2, awake_unlocked=2, draws=1200, visible=1200, maximum_hz=120))
+        trace.validate_scene("material", recorded)
+        timed = dict(recorded, start_s=1, end_s=14.5)
+        foreground = dict(clock="CACurrentMediaTime", frames=[[0,0,1.5,1.51],[5,239,12,14.4]])
+        trace.validate_scene("material", timed, foreground)
+        for a, b in ((1.6,15.1), (.8,14.3)):
+            with self.assertRaises(ValueError):
+                trace.validate_scene("material", dict(timed, start_s=a, end_s=b), foreground)
+        for change in (dict(seconds=1), dict(distance_pt=0), dict(reduce_transparency=True),
+                       dict(visibility=dict(recorded["visibility"], visible=0)), dict(scene="plain")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                trace.validate_scene("material", dict(recorded, **change))
+
     def test_driver_ring(self):
         data = recording()
         data["pid"] = 12
@@ -135,20 +150,22 @@ class Timeline(unittest.TestCase):
         data["first_presented"] = 1.125
         self.assertEqual(trace.replay(data)["main_to_first_presented_ms"], 125)
 
-    def test_summary_preserves_disagreement_and_missing_gpu(self):
+    def test_initial_latency_alone_is_not_a_skipped_refresh(self):
         data = recording()
         data["timeline"][0]["gpu_end"] = 0
         result = trace.replay(data)
         result["context"] = dict(frame_join=False, kernel={}, xctrace={"probe": {"count": 0}})
         report = trace.summary(result)
-        self.assertTrue(report["review_timing"])
+        self.assertFalse(report["review_timing"])
         self.assertFalse(report["frame_join"])
         self.assertEqual(report["kernel"], "UNVERIFIED")
         self.assertNotIn("gpu", report["timing_ms"])
         self.assertNotIn("surface_presented_to_acquired", report["timing_ms"])
         self.assertIsNone(report["display_sync_enabled"])
         self.assertAlmostEqual(report["timing_ms"]["next_drawable"]["median"], 2)
-        self.assertEqual(report["long_intervals"], 1)
+        self.assertEqual(report["long_intervals"], 0)
+        self.assertAlmostEqual(report["start_to_first_ms"][0], 20)
+        self.assertNotIn("interval", report["timing_ms"])
 
     def test_legacy(self):
         rows = [[r, i, r*3, r*3+(i+1)/120] for r in range(6) for i in range(240)]
@@ -156,9 +173,10 @@ class Timeline(unittest.TestCase):
         data = dict(frames=rows[::-1], submitted=len(rows), scale=2)
         result = trace.replay(data)
         self.assertEqual(result["issues"], ["legacy_no_timeline"])
-        self.assertEqual(len(result["long_frames"]), 1)
-        frame, = result["long_frames"]
-        self.assertEqual(frame["missed"], gate.client(data)["all"]["missed"])
+        self.assertEqual(result["long_frames"], [])
+        frame = result["frames"][1]
+        self.assertEqual(frame["missed"], gate.client(data)["cadence"]["missed"])
+        self.assertEqual(frame["interval_kind"], "start_to_first")
         self.assertEqual(frame["stages_ms"], {})
         self.assertIn("spans_gap", frame["issues"])
         self.assertIn("discarded", result["frames"][0]["issues"])
@@ -172,7 +190,7 @@ class Timeline(unittest.TestCase):
         self.assertIn("missing_callback", second["issues"])
         self.assertIsNone(second["interval_ms"])
         self.assertEqual(first["issues"], [])
-        durations = result["long_frames"][0]["stages_ms"]
+        durations = first["stages_ms"]
         for name, ms in dict(wake_late=1, next_drawable=2, encode_and_prepare=2,
                              commit_call=1, commit_entry_to_gpu=.5, gpu=2.5,
                              gpu_end_to_presented=11, target_to_presented=20).items():
@@ -226,14 +244,24 @@ class Timeline(unittest.TestCase):
             self.assertIn("error", run(root)[1])
 
     def test_recompute_long_frames_and_reject_invalid_cadence(self):
-        report = trace.replay(recording())
+        data = recording()
+        data["submitted"] = 2
+        data["frames"].append([0, 1, 10, 10.037])
+        data["timeline"].append(sample(1))
+        report = trace.replay(data)
         delta = dict(scan_n=2, flip_n=1, flip_dhw1=0, flip_dhw2=1, flip_dhw_gt2=0)
         report["context"] = dict(frame_join=False, kernel=dict(evidence=dict(delta=delta)),
                                  xctrace=dict(probe=dict(count=0)))
         report["long_frames"] = []
-        report["frames"][0]["missed"] = 0
+        report["frames"].reverse()
+        for frame in report["frames"]:
+            frame["missed"] = 0
+            frame.pop("interval_kind")
         result = trace.summary(trace.validate_report(report))
         self.assertEqual(len(report["long_frames"]), 1)
+        self.assertEqual(report["long_frames"][0]["index"], 1)
+        self.assertEqual(result["timing_ms"]["interval"]["n"], 1)
+        self.assertAlmostEqual(result["timing_ms"]["interval"]["p99"], 17)
         self.assertEqual(result["long_intervals"], 1)
         self.assertEqual(result["missed_estimate"], 1)
         self.assertTrue(result["review_timing"])

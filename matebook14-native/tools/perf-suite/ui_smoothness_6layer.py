@@ -8,7 +8,7 @@ from parity_gate import combine, parity_checks, verdict
 from scheduler_qos_bench import placement_delta
 from mixed_criticality_bench import judge
 from smc_snapshot import MAX_AGE_MS, SMC_DOMAINS, domain_status, fresh_snapshot, oldest_age_ms, smc_domains
-from system_cts_probe import system_cts as collect_system_cts, wake_evidence
+from system_cts_probe import system_cts as collect_system_cts, video_evidence, wake_evidence
 from report import TILE, check_epoch_non_overlapping, e1_ok, finite, report, tile_ok
 
 
@@ -44,7 +44,7 @@ def live(quick=False):
         route=number("flmhpm.route", r"^(\d+)$"),
         e1=number("intelxe.surfvram_stats", r"surfvram (\d+)"),
         age_ms=oldest_age_ms(raw),
-        system_cts=collect_system_cts(True, include_compute=not quick, include_video=True),
+        system_cts=collect_system_cts(quick, include_compute=not quick, include_video=True),
     )
 
 
@@ -150,36 +150,21 @@ def _check_compute(row):
             and finite(row[k].get("ms")) and row[k]["ms"] > 0 for k in ("matrix", "blur", "vision"))):
         return verdict("FAIL", "invalid compute measurements")
     m, b, v = row["matrix"], row["blur"], row["vision"]
+    if "control_distance" not in v:
+        return verdict("UNVERIFIED", "missing changed-image Vision control")
     if (all(finite(r.get(k)) for r, k in ((m, "max_abs_error"), (b, "peak"), (b, "neighbor"),
             (b, "sum"), (v, "dimensions"), (v, "distance"), (v, "rectangles")))
             and 0 <= m["max_abs_error"] <= 1e-4 and 20 <= b["peak"] <= 65
             and 0 < b["neighbor"] < b["peak"] and 200 <= b["sum"] <= 300
-            and v["dimensions"] >= 128 and v["rectangles"] >= 1 and 0 <= v["distance"] <= 1e-4):
+            and v["dimensions"] >= 128 and v["rectangles"] >= 1 and 0 <= v["distance"] <= 1e-4
+            and finite(v.get("control_distance")) and v["control_distance"] > 1e-4):
         return verdict("PASS", "MPS and Vision observed")
     return verdict("FAIL", "invalid compute measurements")
 
 
 def _check_video(row):
-    if (row.get("status") != "observed"
-            or row.get("hardware_encode") is not True
-            or row.get("hardware_decode") is not True
-            or type(row.get("frames")) is not int or row["frames"] < 24
-            or not all(finite(row.get(k)) and row[k] > 0 for k in
-                       ("encode_fps", "decode_fps", "first_frame_ms", "startup_to_first_frame_ms"))):
-        return verdict("FAIL", "invalid VideoToolbox measurements")
-    bootstrap = row.get("bootstrap")
-    if (bootstrap not in ("metal-first", "direct")
-            or row.get("source") != ("vt_roundtrip --metal-first" if bootstrap == "metal-first" else "vt_roundtrip")):
-        return verdict("FAIL", "invalid VideoToolbox bootstrap or source")
-    if bootstrap == "metal-first":
-        init = row.get("metal_init_ms")
-        if (not _valid_text(row.get("metal_device")) or not finite(init) or init < 0
-                or row["startup_to_first_frame_ms"] < init + row["first_frame_ms"] - 1e-6):
-            return verdict("FAIL", "invalid VideoToolbox metal-first startup timing")
-    elif (row.get("metal_device") is not None or row.get("metal_init_ms", 0) != 0
-          or row["startup_to_first_frame_ms"] < row["first_frame_ms"] - 1e-6):
-        return verdict("FAIL", "invalid VideoToolbox startup timing")
-    return verdict("PASS", "hardware VideoToolbox encode/decode observed")
+    mode, reason = video_evidence(row)
+    return verdict({"observed_auto": "PASS", "failed": "FAIL", "unverified": "UNVERIFIED"}[mode], reason)
 
 
 def _check_sub(row, group_gaps, validator, pass_reason, fail_reason):
@@ -280,7 +265,7 @@ def cts_capability_checks(cts):
             res = dict(**verdict("FAIL", comp.get("reason") or "compute probe failed"), evidence_mode="failed")
         elif mode == "observed_auto" and not gaps:
             v = _check_compute(comp)
-            res = dict(**v, evidence_mode=mode if v["status"] == "PASS" else "failed")
+            res = dict(**v, evidence_mode={"PASS": mode, "FAIL": "failed", "UNVERIFIED": "unverified"}[v["status"]])
         else:
             res = dict(**verdict("UNVERIFIED", comp.get("reason") or "missing compute measurements"),
                        evidence_mode=mode or "unverified")
@@ -294,14 +279,26 @@ def cts_capability_checks(cts):
             res = dict(**verdict("FAIL", vid.get("reason") or "VideoToolbox probe failed"), evidence_mode="failed")
         elif mode == "observed_auto" and not gaps:
             v = _check_video(vid)
-            res = dict(**v, evidence_mode=mode if v["status"] == "PASS" else "failed")
+            res = dict(**v, evidence_mode={"PASS": mode, "FAIL": "failed", "UNVERIFIED": "unverified"}[v["status"]])
         else:
             res = dict(**verdict("UNVERIFIED", vid.get("reason") or "missing VideoToolbox measurements"),
                        evidence_mode=mode or "unverified")
         caps["vt_encode"] = caps["vt_decode"] = caps["cold_start"] = res
-        if res["status"] == "PASS" and vid["bootstrap"] == "direct":
-            caps["cold_start"] = dict(**verdict("UNVERIFIED", "missing Metal cold start"),
-                                      evidence_mode="unverified")
+        # No decoder call happens when the encoder cannot be created.
+        direct = vid.get("direct")
+        if isinstance(direct, dict) and direct.get("osstatus") == -12908:
+            pair = vid.get("decoder_only")
+            dec = pair.get("direct") if isinstance(pair, dict) else None
+            ctrl = pair.get("metal-first") if isinstance(pair, dict) else None
+            if (isinstance(dec, dict) and dec.get("bootstrap") == "direct" and dec.get("osstatus") == -12906
+                    and isinstance(ctrl, dict) and ctrl.get("bootstrap") == "metal-first"
+                    and ctrl.get("hardware_decode") is True and ctrl.get("frames") == 1
+                    and ctrl.get("status") == "observed"):
+                caps["vt_decode"] = dict(**verdict("FAIL", "direct H.264 decoder unavailable (OSStatus -12906)"),
+                                         evidence_mode="failed")
+            else:
+                caps["vt_decode"] = dict(**verdict("UNVERIFIED", "encoder failed before the decode round trip"),
+                                         evidence_mode="unverified")
 
     st = cts.get("storage")
     if isinstance(st, dict):
@@ -448,10 +445,46 @@ def _metadata_error(e):
             pending.extend(obj)
 
 
+def _capture_gap(data):
+    """Threshold replay is valid for fixtures. Physical acceptance is a separate claim."""
+    pending = [data]
+    while pending:
+        row = pending.pop()
+        if isinstance(row, list):
+            pending.extend(row)
+        if not isinstance(row, dict):
+            continue
+        for flag in ("synthetic", "quick"):
+            if row.get(flag, False) is not False:
+                return f"{flag} measurements cannot establish physical parity"
+        pending.extend(row.values())
+    ref = data.get("apple")
+    if not isinstance(ref, dict):
+        return "missing physical reference"
+    # Model names are configurable on the target. Check both captures instead
+    # of recognizing specific examples by their names or protocol strings.
+    for key, kind in (("native", "apple-physical"), ("local", "matebook")):
+        side = ref.get(key)
+        if not isinstance(side, dict) or side.get("kind") != kind:
+            return f"missing {key} machine kind"
+        if str(side.get("hypervisor")) != "0":
+            return f"unverified {key} virtualization state"
+        model = side.get("model")
+        if not isinstance(model, str) or not model.strip() or "virtual" in model.lower():
+            return f"missing or virtual {key} model"
+        if key == "native" and model != ref.get("model"):
+            return "Apple reference model mismatch"
+        if not side.get("build") or side["build"] != ref.get("build"):
+            return f"missing or unmatched {key} OS build"
+    return None
+
+
 def evaluate(e):
     error = _metadata_error(e)
     if error:
-        return dict(signoff=False, error=error, **verdict("INCOMPARABLE", error))
+        return dict(signoff=False, apple_verified=False, contract_passed=False,
+                    apple_contract_passed=False, contract_status="INCOMPARABLE",
+                    error=error, **verdict("INCOMPARABLE", error))
     observed = cts_checks(e.get("system_cts"))
     cap_observed = cts_capability_checks(e.get("system_cts"))
     modes = {}
@@ -550,7 +583,6 @@ def evaluate(e):
         )
     io = {**ranges(age_ms=(0, MAX_AGE_MS)), **positive("cycles"),
           **zero("overloads", "late", "io_errors"),
-          "synthetic": check(e.get("synthetic", False) is False, "synthetic input"),
           "smc_valid": check(e.get("smc_valid", True) is True, "invalid SMC flag")}
     for key, domain in domains.items():
         if domain["status"] != "valid":
@@ -615,6 +647,10 @@ def evaluate(e):
     if observed:
         checks["probes"] = observed
     overall = combine({"local": combine(standards), "apple": apple_summary})
+    contract = overall["status"]
+    capture_gap = _capture_gap(e)
+    if capture_gap and contract == "PASS":
+        overall = verdict("UNVERIFIED", capture_gap)
     flags = {group: {k: v["status"] == "PASS" for k, v in rows.items()}
              for group, rows in checks.items()}
     mode_values = set(modes.values())
@@ -627,7 +663,9 @@ def evaluate(e):
     else:
         summary_mode = "unverified"
     return dict(**flags, checks=checks, **overall, signoff=overall["status"] == "PASS",
-                apple_verified=apple_summary["status"] == "PASS",
+                contract_status=contract, contract_passed=contract == "PASS", capture_gap=capture_gap,
+                apple_contract_passed=apple_summary["status"] == "PASS",
+                apple_verified=not capture_gap and apple_summary["status"] == "PASS",
                 evidence_mode=summary_mode,
                 evidence_modes=modes,
                 smc_domains=domains, placement=placement, smc_valid=smc_valid, drag=stats)

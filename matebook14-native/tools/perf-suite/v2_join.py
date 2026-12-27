@@ -1,12 +1,29 @@
 """Binary sysctl v2 ring snapshot reader and run-local join logic."""
 from collections import Counter, defaultdict
 import struct
+import subprocess
 
 V2_HEADER = struct.Struct("<8I4Q")
 V2_ROWS = {"nmxaccel_present_join_v2": struct.Struct("<12Q"),
            "intelxefb_present_join_v2": struct.Struct("<8Q"),
            "dependency_trace_v2": struct.Struct("<12Q8I"),
            "completion_trace_v2": struct.Struct("<16Q16I")}
+
+
+def snapshot_v2(root, *, before):
+    """Read only. Never enable GPU tracing or change power settings from a probe."""
+    for name, row in V2_ROWS.items():
+        prefix = "debug." if name.startswith(("nmxaccel", "intelxefb")) else "debug.intelxe."
+        path = root / (("T0-" if before else "") + name + ".bin")
+        if not before and not (root / ("T0-" + name + ".bin")).is_file():
+            continue
+        try:
+            data = subprocess.check_output(["sysctl", "-bn", prefix + name],
+                                           stderr=subprocess.DEVNULL, timeout=2)
+            if data:
+                path.write_bytes(data)
+        except (OSError, subprocess.SubprocessError):
+            continue
 
 
 def read_v2(path, row):
@@ -71,6 +88,19 @@ def join_v2(root, context):
             continue
         try:
             epoch, drops, rows = read_v2(path, row)
+            baseline = root / ("T0-" + name + ".bin")
+            if baseline.is_file():
+                old_epoch, old_drops, old = read_v2(baseline, row)
+                cutoff = old[-1][0] if old else 0
+                last = rows[-1][0] if rows else 0
+                if epoch != old_epoch or drops < old_drops or last < cutoff:
+                    rejected[name + "_reset"] += 1
+                    continue
+                drops -= old_drops
+                rows = [r for r in rows if r[0] > cutoff]
+                # A bounded ring stores only the tail of a long workload.
+                context.setdefault("ring_coverage", {})[name] = dict(
+                    recorded=len(rows), produced=last - cutoff, overwritten=last - cutoff - len(rows))
             snapshots[name] = epoch, rows
             if drops:
                 rejected[name+"_dropped"] += drops

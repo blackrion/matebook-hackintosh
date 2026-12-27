@@ -49,29 +49,29 @@ class ParityGate(unittest.TestCase):
         for key in ("source", "source_verified", "native", "local"):
             del d["apple"][key]
         res = evaluate(d)
-        self.assertFalse(res["signoff"])
-        self.assertFalse(res["apple_verified"])
+        self.assertFalse(res["contract_passed"])
+        self.assertFalse(res["apple_contract_passed"])
         for kind in ("matebook", "unknown", "vm"):
             d = sample()
             d["apple"]["native"]["kind"] = kind
             res = evaluate(d)
             self.assertEqual(res["status"], "INCOMPARABLE")
-            self.assertFalse(res["signoff"])
-            self.assertFalse(res["apple_verified"])
+            self.assertFalse(res["contract_passed"])
+            self.assertFalse(res["apple_contract_passed"])
         d = sample()
         d["apple"]["native"]["kind"] = "apple-physical"
         res = evaluate(d)
-        self.assertTrue(res["signoff"])
-        self.assertTrue(res["apple_verified"])
+        self.assertTrue(res["contract_passed"])
+        self.assertTrue(res["apple_contract_passed"])
         d = sample()
         del d["apple"]
         res = evaluate(d)
         self.assertEqual(res["status"], "UNVERIFIED")
-        self.assertFalse(res["signoff"])
-        self.assertFalse(res["apple_verified"])
+        self.assertFalse(res["contract_passed"])
+        self.assertFalse(res["apple_contract_passed"])
 
     def test_contracts(self):
-        self.assertTrue(evaluate(sample())["signoff"])
+        self.assertTrue(evaluate(sample())["contract_passed"])
         for key in evaluate(sample())["apple"]:
             for field, value in (("unit", "?"), ("metric", "?"), ("direction", "?"),
                                  ("native", 99), ("local", 99)):
@@ -80,7 +80,7 @@ class ParityGate(unittest.TestCase):
                 self.assertEqual(evaluate(d)["checks"]["apple"][key]["status"], "INCOMPARABLE")
         d = sample()
         d["apple"]["cpu"].update(metric="latency", unit="GB/s")
-        self.assertFalse(evaluate(d)["signoff"])
+        self.assertFalse(evaluate(d)["contract_passed"])
         for key, bad in (("graphics", -1), ("graphics", 0.5), ("cpu", 0),
                          ("power", True), ("network_storage", float("inf")),
                          ("compute_media", float("nan"))):
@@ -99,13 +99,48 @@ class ParityGate(unittest.TestCase):
                 run[key] = value
             d["apple"][key]["local"] = value
             result = evaluate(d)
-            self.assertEqual(result["status"], status)
-            self.assertEqual(result["signoff"], status == "PASS")
+            self.assertEqual(result["contract_status"], status)
+            self.assertEqual(result["contract_passed"], status == "PASS")
+
+    def test_fixture_passes_thresholds_but_never_certifies_a_machine(self):
+        d = sample()
+        for key in ("synthetic", "quick"):
+            d.pop("synthetic", None)
+            d[key] = True
+            result = evaluate(d)
+            self.assertTrue(result["contract_passed"])
+            self.assertFalse(result["signoff"])
+            self.assertFalse(result["apple_verified"])
+            self.assertEqual(result["status"], "UNVERIFIED")
+            del d[key]
+        self.assertFalse(evaluate(d)["signoff"])  # historical fixture without a marker
+        d["system_cts"]["video"]["direct"]["synthetic"] = True
+        self.assertIn("synthetic", evaluate(d)["reason"])
+
+    def test_capture_requires_both_host_identities_even_if_the_sample_is_renamed(self):
+        d = sample()
+        d.pop("synthetic", None)
+        ref = d["apple"]
+        ref.update(model="Reference", build="25G342", protocol="paired-v2")
+        for key in ("native", "local"):
+            ref[key]["protocol"] = ref["protocol"]
+        self.assertFalse(evaluate(d)["signoff"])
+        for side, kind in (("native", "apple-physical"), ("local", "matebook")):
+            ref[side].update(model="Reference" if side == "native" else "Target",
+                             kind=kind, hypervisor="0", build=ref["build"])
+        # Only exercise the metadata contract here. No test issues a hardware certificate.
+        self.assertIsNone(evaluate(dict(d, overloads=1))["capture_gap"])
+        for side, change in (("local", dict(hypervisor=False)), ("native", dict(model="Other")),
+                             ("local", dict(build="25F1")), ("native", dict(hypervisor=None)),
+                             ("local", dict(model="VirtualMac2,1"))):
+            with self.subTest(side=side, change=change):
+                mixed = dict(ref, **{side: dict(ref[side], **change)})
+                self.assertFalse(evaluate(dict(d, apple=mixed))["signoff"])
 
     def test_cli(self):
         for mode, data, code, status in (("diagnose", {}, 0, "UNVERIFIED"),
                                          ("signoff", {}, 1, "UNVERIFIED"),
-                                         ("signoff", sample(), 0, "PASS")):
+                                         ("signoff", sample(), 1, "UNVERIFIED")):
             proc = subprocess.run(
                 [sys.executable, "-B", root / "tools/perf-suite/ui_smoothness_6layer.py",
                  "--quick", "--json", "--mode", mode, "--evidence", "/dev/stdin"],

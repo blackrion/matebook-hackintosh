@@ -12,6 +12,10 @@ import json
 import math
 import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf-suite"))
+from probe_manifest import visible_120hz
 
 
 def counters(raw):
@@ -154,6 +158,7 @@ def _issue_verdict(result):
 
     issue1_checks = dict(
         same_epoch=same_epoch,
+        visible_120hz=result.get("visible_120hz") is True,
         r_flip_ok=r_flip is not None and r_flip >= 0.999,
         r_scan_ok=r_scan is not None and r_scan >= 0.999,
         direct_scanout=bool(result.get("direct_scanout")),
@@ -165,7 +170,7 @@ def _issue_verdict(result):
     )
     issue1_pass = all(issue1_checks.values())
 
-    if mark_p99_us is None:
+    if mark_p99_us is None or not result.get("visible_120hz") or not same_epoch:
         issue4_status = "UNVERIFIED"
         issue4_ok = False
     elif mark_p99_us <= MARK_P99_BUDGET_US:
@@ -211,6 +216,10 @@ def report(doc):
         p99_ms=iv["p99_ms"],
         max_interval_ms=iv["max_interval_ms"],
         metrics_consistent=metrics_ok,
+        clock=doc.get("clock"),
+        quick=doc.get("quick", False),
+        synthetic=doc.get("synthetic", False),
+        visible_120hz=visible_120hz(doc, len(dt), 2),
         engineering=False,
         ultimate=False,
     )
@@ -285,6 +294,9 @@ def report(doc):
     )
     valid = (
         metrics_ok
+        and result["visible_120hz"]
+        and result["clock"] == "CADisplayLink"
+        and result["synthetic"] is False
         and result["tile_ok"]
         and seconds >= 2
         and max(dt) <= 16.67
@@ -331,6 +343,13 @@ def report_series(docs, *, required_rounds=3, min_round_seconds=30.0, require_ma
     distinct_run_ids = len(set(run_ids)) == len(rounds)
     if not distinct_run_ids:
         reasons.append("duplicate run_id across rounds")
+    for i, r in enumerate(rounds):
+        if not r["visible_120hz"] or r["clock"] != "CADisplayLink":
+            reasons.append(f"round[{i}]: visible 120 Hz CADisplayLink window not confirmed")
+        if r["quick"] is not False or r["synthetic"] is not False:
+            reasons.append(f"round[{i}]: smoke or synthetic sample")
+        if "gap" not in r and not all(119 <= r[k] <= 121 for k in ("callback_fps", "scan_hz", "flip_hz")):
+            reasons.append(f"round[{i}]: callback, scan or flip rate outside 119–121 Hz")
 
     gaps = [f"round[{i}]: {r['gap']}" for i, r in enumerate(rounds) if "gap" in r]
     if gaps:
@@ -376,7 +395,9 @@ def report_series(docs, *, required_rounds=3, min_round_seconds=30.0, require_ma
     max_interval_ms = max(r["max_interval_ms"] for r in rounds)
 
     mark_vals = [r["mark_p99_us"] for r in rounds]
-    if all(v is not None for v in mark_vals):
+    if not gaps and all(v is not None for v in mark_vals) and all(
+            r["visible_120hz"] and r["clock"] == "CADisplayLink"
+            and r["quick"] is False and r["synthetic"] is False for r in rounds):
         max_mark_p99 = max(mark_vals)
         issue4_ok = max_mark_p99 <= MARK_P99_BUDGET_US
         issue4_status = "PASS" if issue4_ok else "FAIL"
@@ -387,7 +408,7 @@ def report_series(docs, *, required_rounds=3, min_round_seconds=30.0, require_ma
         issue4_ok = False
         issue4_status = "UNVERIFIED"
         if require_mark_p99:
-            reasons.append("missing nmxaccel_present_window mark_p99_us telemetry")
+            reasons.append("missing nmxaccel_present_window mark_p99_us telemetry or unverified window")
 
     if not gaps:
         if min_r_flip < 0.999:
@@ -403,7 +424,8 @@ def report_series(docs, *, required_rounds=3, min_round_seconds=30.0, require_ma
     if max_over_16_67 > 0.0:
         reasons.append(f"over_16.67_pct {max_over_16_67:.3f}% > 0")
 
-    independent_ok = distinct_run_ids and non_overlapping and not gaps
+    independent_ok = (distinct_run_ids and non_overlapping and not gaps
+                      and all(r["quick"] is False and r["synthetic"] is False for r in rounds))
     engineering = independent_ok and all(r["engineering"] for r in rounds)
     ultimate = (
         independent_ok

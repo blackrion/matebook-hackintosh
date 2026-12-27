@@ -84,14 +84,20 @@ def build_parser() -> argparse.ArgumentParser:
     s_ck.add_argument("--scope", choices=("all", "xe", "native"), default="all", help="Limit check scope for fast iteration")
     s_ck.set_defaults(func=cmd_check)
 
-    s_bn = sub.add_parser("bench", help="Run isolated native Mac parity benchmarks (scheduler/qos/memory/pixel/audio/display/startup)")
+    s_bn = sub.add_parser("bench", help="Run live benchmarks, including cross-process IOSurface handoff")
     s_bn.add_argument(
         "target",
         nargs="?",
-        choices=("scheduler", "qos", "memory", "pixel", "audio", "display", "startup", "all"),
+        choices=("scheduler", "qos", "memory", "pixel", "image", "surface", "export", "webkit", "audio", "display", "startup", "lan", "msaa", "all"),
         default="all",
     )
-    s_bn.add_argument("--gui", action="store_true", help="Show the selected drag or Metal startup probe")
+    s_bn.add_argument("--gui", action="store_true", help="Show the selected drag, WebKit or Metal startup probe")
+    s_bn.add_argument("--quick", action="store_true", help="Short smoke workload where supported")
+    s_bn.add_argument("--seconds", type=int, help="Audio duration (1–600 s, up to 65,534 callbacks) or LAN seconds per direction (1–60)")
+    s_bn.add_argument("--interfaces", nargs=2, metavar=("FIRST", "SECOND"),
+                      help="LAN only. Two active en interfaces of this Mac on the same private subnet")
+    s_bn.add_argument("--mbps", type=int, help="LAN UDP payload rate (1–120 Mbps, default 60)")
+    s_bn.add_argument("--icd", type=Path, help="Only for bench msaa. Path to the staged ANV dylib")
     s_bn.set_defaults(func=cmd_bench)
 
     s_bd = sub.add_parser("build", help="Compile IntelXe / IntelXeFB / NMX kexts or NVMTL plugin offline via cached fastbuild")

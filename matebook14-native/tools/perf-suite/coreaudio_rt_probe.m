@@ -5,6 +5,8 @@
 #include <unistd.h>
 static uint64_t ticks[65536];
 static _Atomic unsigned count, overloads;
+static unsigned seconds;
+static UInt32 transport;
 static OSStatus callback(AudioDeviceID id, const AudioTimeStamp *now,
                          const AudioBufferList *in, const AudioTimeStamp *it,
                          AudioBufferList *out, const AudioTimeStamp *ot,
@@ -67,7 +69,7 @@ static int capture(AudioDeviceID dev) {
   if (!status) {
     status = AudioDeviceStart(dev, proc);
     if (!status) {
-      unsigned remaining = sleep(flag(@"--quick") ? 2 : 10);
+      unsigned remaining = sleep(seconds);
       status = AudioDeviceStop(dev, proc);
       if (remaining)
         status = -1;
@@ -89,6 +91,11 @@ static int summarize(Float64 hz, UInt32 frames, BOOL synthetic) {
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
   double period = 1e6 * frames / hz;
+  double span = (ticks[n - 1] - ticks[0]) * (double)tb.numer / tb.denom / 1e9;
+  if (!synthetic && span + fmax(0.10, 3 * period / 1e6) < seconds) {
+    emit(@{@"status": @"unverified", @"callbacks": @(n), @"span_s": @(span)});
+    return 1;
+  }
   static double errors[65536], periods[65536];
   unsigned late = 0;
   for (int i = 1; i < n; i++) {
@@ -102,6 +109,8 @@ static int summarize(Float64 hz, UInt32 frames, BOOL synthetic) {
   qsort(periods, n - 1, sizeof(double), cmp);
   emit(@{
     @"synthetic": @(synthetic), @"sample_rate": @(hz), @"frames": @(frames),
+    @"span_s": @(span), @"transport": @(transport),
+    @"built_in": @((BOOL)(transport == kAudioDeviceTransportTypeBuiltIn)),
     @"period_p99_us": @(periods[p99Index(n - 1)]),
     @"period_p999_us": @(periods[(999 * (n - 1) - 1) / 1000]),
     @"max_deviation_us": @(errors[n - 2]),
@@ -128,10 +137,15 @@ static int measure(AudioDeviceID dev, Float64 hz, UInt32 frames,
       !get(dev, sr, &actualRate, sizeof(actualRate)) &&
       !get(dev, fs, &actualFrames, sizeof(actualFrames)) &&
       actualRate == (rate ?: hz) && actualFrames && (!buffer || actualFrames == buffer)) {
-    rc = capture(dev);
+    // Keep a bounded, allocation-free real-time callback even for long captures.
+    if (seconds * actualRate / actualFrames < 65534)
+      rc = capture(dev);
+    AudioDeviceID endDevice;
     Float64 endRate;
     UInt32 endFrames;
-    if (get(dev, sr, &endRate, sizeof(endRate)) || endRate != actualRate ||
+    if (get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice,
+            &endDevice, sizeof(endDevice)) || endDevice != dev ||
+        get(dev, sr, &endRate, sizeof(endRate)) || endRate != actualRate ||
         get(dev, fs, &endFrames, sizeof(endFrames)) || endFrames != actualFrames)
       rc = 2;
   }
@@ -149,7 +163,7 @@ int main(void) {
   @autoreleasepool {
     if (flag(@"--help")) {
       puts("coreaudio_rt_probe [--sample-rate 44100|48000] [--frames N] "
-           "[--quick] [--json] [--headless-check|--self-check]\n"
+           "[--quick | --seconds 1..600] [--json] [--headless-check|--self-check]\n"
            "Explicit settings temporarily change the default output device. "
            "Late means >1.5 periods.");
       return 0;
@@ -157,6 +171,7 @@ int main(void) {
     NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
     Float64 rate = 0;
     UInt32 buffer = 0;
+    seconds = flag(@"--quick") ? 2 : 10;
     for (NSUInteger i = 1; i < args.count; ++i) {
       NSString *key = args[i];
       if ([@[@"--quick", @"--json", @"--headless-check", @"--self-check"] containsObject:key])
@@ -168,6 +183,8 @@ int main(void) {
         rate = v;
       else if ([key isEqualToString:@"--frames"] && v > 0 && v <= 65536)
         buffer = (UInt32)v;
+      else if ([key isEqualToString:@"--seconds"] && v > 0 && v <= 600 && !flag(@"--quick"))
+        seconds = (unsigned)v;
       else return 2;
     }
     if (flag(@"--self-check")) {
@@ -186,6 +203,7 @@ int main(void) {
     const UInt32 sr = kAudioDevicePropertyNominalSampleRate;
     const UInt32 fs = kAudioDevicePropertyBufferFrameSize;
     CHECK(get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, &dev, sizeof(dev)));
+    CHECK(get(dev, kAudioDevicePropertyTransportType, &transport, sizeof(transport)));
     CHECK(get(dev, sr, &hz, sizeof(hz)));
     CHECK(get(dev, fs, &frames, sizeof(frames)));
     if (!isfinite(hz) || hz <= 0 || !frames) return 2;

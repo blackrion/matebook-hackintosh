@@ -14,13 +14,14 @@ import tempfile
 import time
 import uuid
 
-from probe_manifest import BASELINE, compile_command, product, source_path
+from probe_manifest import BASELINE, compile_command, product, source_path, visible_120hz, complete_gpu, complete_audio
 
 PROTOCOL = "mac-probes/v1"
 KINDS = ("grok-vm", "vm", "matebook", "apple-physical", "unknown")
 FILES = {key: source_path(key).name for key in BASELINE}
 SOURCE_PATHS = {path.name: path for path in map(source_path, (*BASELINE, "context"))}
 SOURCE_PATHS["common.h"] = source_path("context").with_name("common.h")
+SOURCE_PATHS["display_visibility.h"] = source_path("context").with_name("display_visibility.h")
 # The public schema is fixed. Do not infer direction or units from the imported file.
 METRICS = {
     "ipc": {"pipe_rtt_p99_us": "us"},
@@ -218,6 +219,8 @@ def extract(name, row, quick):
         if (not isinstance(dt, list) or not dt or not numbers(dt) or sum(dt) < (3000 if quick else 30000)
                 or data.get("clock") != "CADisplayLink" or data.get("target_hz") != 120):
             raise ValueError("incomplete CADisplayLink window")
+        if not visible_120hz(data, len(dt), 2):
+            raise ValueError("missing visible 120 Hz window on an awake, unlocked display")
         data = dict(p99_ms=sorted(dt)[math.ceil(len(dt)*.99)-1], drag_stutters=sum(x > 10.42 for x in dt))
     elif name == "memory" and data.get("MiB_per_array") != (16 if quick else 128):
         raise ValueError("wrong memory load")
@@ -225,9 +228,10 @@ def extract(name, row, quick):
         failed = data.get("failed")
         if not isinstance(failed, list) or data.get("passed") != 21-len(failed) or bool(failed) != bool(row["rc"]):
             raise ValueError("inconsistent pixel count")
-    elif name == "audio" and (data.get("synthetic") is not False or
-                              not numbers([data.get(k) for k in ("cycles", "frames", "sample_rate")])):
-        raise ValueError("missing live audio format")
+    elif name == "audio" and not complete_audio(data, 2 if quick else 10):
+        raise ValueError("incomplete live audio interval")
+    elif name == "gpu" and not complete_gpu(data, quick):
+        raise ValueError("incomplete GPU output verification")
     elif name in ("video", "video_metal"):
         if (data.get("hardware_encode") is not True or data.get("hardware_decode") is not True
                 or data.get("frames") != 24 or data.get("status") != "observed"):
@@ -292,6 +296,8 @@ def report(doc):
             failed = (name == "pixel" and any(r["passed"] != 21 for r in series)
                       or name == "audio" and any(r["overloads"] or r["late"] for r in series))
             result[name] = dict(status="FAIL" if failed else "PASS", metrics=metrics)
+            if name == "drag":
+                result[name]["endpoint"] = "CADisplayLink callbacks, not scanout or per-window frames"
             if name in ("video", "video_metal"):
                 result[name]["bootstrap"] = "direct" if name == "video" else "metal-first"
                 startup = [r["samples"][name]["raw"].get("startup_to_first_frame_ms") for r in runs]
@@ -327,6 +333,8 @@ def compare(reference, candidate):
             kinds = {h["kind"] for h in hosts}
             if "unknown" in kinds or (kinds & {"vm", "grok-vm"} and len(kinds) != 1):
                 reason = "virtual or unknown environment cannot stand in for hardware"
+            elif any(h["kind"] in ("apple-physical", "matebook") and h.get("hypervisor") != "0" for h in hosts):
+                reason = "incomplete physical host identity"
             elif any(not h.get("model") or not h.get("arch") or type(h.get("low_power")) is not bool
                      or h.get("thermal") not in (0, 1, 2, 3) for h in hosts):
                 reason = "incomplete environment"
