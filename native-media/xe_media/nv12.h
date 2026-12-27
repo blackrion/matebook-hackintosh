@@ -15,10 +15,15 @@ static CFMutableDictionaryRef dictionary(void) {
     return d;
 }
 
-static IOSurfaceRef make_planes(int scale, uint32_t format) {
+static IOSurfaceRef fixture_planes(int scale, uint32_t format, int global) {
     REQUIRE(scale == 1 || scale == 2);
     const int y = 4096 * scale, size = y + 4096;
     CFMutableDictionaryRef d = dictionary();
+    // Synthetic patterns only. ID lookup by an unrelated task requires global visibility.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (global) CFDictionarySetValue(d, kIOSurfaceIsGlobal, kCFBooleanTrue);
+#pragma clang diagnostic pop
     number(d, kIOSurfaceWidth, 64);
     number(d, kIOSurfaceHeight, 64);
     number(d, kIOSurfacePixelFormat, format);
@@ -43,6 +48,10 @@ static IOSurfaceRef make_planes(int scale, uint32_t format) {
     REQUIRE(s && IOSurfaceGetPlaneCount(s) == 2 && IOSurfaceGetAllocSize(s) == (size_t)size);
     REQUIRE(IOSurfaceGetPixelFormat(s) == format);
     return s;
+}
+
+static IOSurfaceRef make_planes(int scale, uint32_t format) {
+    return fixture_planes(scale, format, 0);
 }
 
 static IOSurfaceRef bi_planar(int scale) {

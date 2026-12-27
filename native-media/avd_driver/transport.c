@@ -108,7 +108,7 @@ static bool bind_pages(io_connect_t client, uint32_t vm, void *cpu, uint64_t gpu
     return request(client, DRM_IOCTL_XE_VM_BIND, &b);
 }
 
-xe_job *xe_submit(xe_device *d, unsigned index, uint32_t signature, IOSurfaceRef s, void *output) {
+xe_job *xe_prepare(xe_device *d, unsigned index, uint32_t signature, IOSurfaceRef s, void *output) {
     if (index > 2 || (output && index) || d->failed) return NULL;
     xe_job *j = calloc(1, sizeof(*j));
     if (!j) return NULL;
@@ -141,16 +141,29 @@ xe_job *xe_submit(xe_device *d, unsigned index, uint32_t signature, IOSurfaceRef
         (output && !bind_pages(client, vm.vm_id, output, OUTPUT, 4096)) ||
         !bind_pages(client, vm.vm_id, page, BATCH, 4096) ||
         !bind_pages(client, vm.vm_id, base, IMAGE, IOSurfaceGetAllocSize(s))) goto fail;
-    struct drm_xe_sync sync = {.type = DRM_XE_SYNC_TYPE_USER_FENCE,
-        .flags = DRM_XE_SYNC_FLAG_SIGNAL, .addr = BATCH + 128, .timeline_value = done};
-    struct drm_xe_exec x = {.exec_queue_id = q.exec_queue_id, .num_syncs = 1,
-        .syncs = (uintptr_t)&sync, .address = BATCH, .num_batch_buffer = 1};
-    if (!request(client, DRM_IOCTL_XE_EXEC, &x)) goto fail;
-    j->submitted = true;
     return j;
 fail:
     xe_finish(j);
     return NULL;
+}
+
+bool xe_enqueue(xe_job *j) {
+    if (!j || j->submitted || j->device->failed) return false;
+    struct drm_xe_sync sync = {.type = DRM_XE_SYNC_TYPE_USER_FENCE,
+        .flags = DRM_XE_SYNC_FLAG_SIGNAL, .addr = BATCH + 128, .timeline_value = j->done};
+    struct drm_xe_exec x = {.exec_queue_id = j->queue, .num_syncs = 1,
+        .syncs = (uintptr_t)&sync, .address = BATCH, .num_batch_buffer = 1};
+    j->submitted = request(j->device->client, DRM_IOCTL_XE_EXEC, &x);
+    return j->submitted;
+}
+
+xe_job *xe_submit(xe_device *d, unsigned index, uint32_t signature, IOSurfaceRef s, void *output) {
+    xe_job *j = xe_prepare(d, index, signature, s, output);
+    if (j && !xe_enqueue(j)) {
+        xe_finish(j);
+        return NULL;
+    }
+    return j;
 }
 
 unsigned xe_poll(xe_job *j, bool wait) {

@@ -286,9 +286,11 @@ static void exercise(bool live, bool early, bool ten) {
 }
 
 #include "concurrent.h"
+#include "handoff.h"
 
 int main(int argc, char **argv) {
-    REQUIRE(argc == 2 || (argc == 3 && !strcmp(argv[2], "--live")));
+    bool child = argc == 5 && !strcmp(argv[2], "--live-import");
+    REQUIRE(child || argc == 2 || (argc == 3 && !strcmp(argv[2], "--live")));
     int (*trusted)(const char *) = dlsym(RTLD_DEFAULT, "gpu_bundle_is_path_trusted");
     REQUIRE(trusted);
     int result = trusted(argv[1]);
@@ -300,8 +302,14 @@ int main(int argc, char **argv) {
     create = dlsym(h, "AVD_CreateAVDAccelerator");
     destroy = dlsym(h, "AVD_DestroyAVDAccelerator");
     REQUIRE(create && destroy);
+    if (child) {
+        consume((IOSurfaceID)strtoul(argv[3], NULL, 10), atoi(argv[4]));
+        REQUIRE(!dlclose(h));
+        return 0;
+    }
     concurrent(argc == 3);
     if (argc == 3) {
+        handoff(argv[0], argv[1]);
         for (unsigned round = 0; round < 10; round++) {
             exercise(true, false, round % 2);
             printf("live round %u/10 released\n", round+1);

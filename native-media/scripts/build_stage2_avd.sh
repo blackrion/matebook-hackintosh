@@ -82,7 +82,12 @@ for name in ("VCS0", "VCS1", "VECS0"):
             sys.exit("Unexpected allocation coverage for " + name)
     print(name, "5 NV12 + 5 P010 PASS")
 CHECK
-grep -q "0 leaks for 0 total leaked bytes" "$out/live"
+test "$(grep -c "0 leaks for 0 total leaked bytes" "$out/live")" = 5
+for engine in VCS0 VCS1; do
+    for format in NV12 P010; do
+        grep -E "^handoff $engine -> VECS0 $format id=[1-9][0-9]* [0-9]+ bytes PASS$" "$out/live"
+    done
+done
 test "$(grep -c "GT1 VCS0 Schedule" "$out/live")" = 10
 test "$(grep -c "GT1 VECS0 Schedule" "$out/live")" = 10
 for format in NV12 P010; do

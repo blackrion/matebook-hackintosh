@@ -40,7 +40,8 @@ for route in "AVC ENC 84/84" "AVC PAK 84/84" "HEVC Encode Main 122/122" "HEVC En
 done
 cat >REVIEW.txt <<'TXT'
 XeVADriver.bundle · 8086:7D55 · Tahoe 25G342 · 仅供机主离线审阅
-Stage 2k 离线复核共享和独立会话 4×100 轮，构建日志含 ASan/UBSan、TSan 与 release。
+Stage 2l 离线复核共享和独立会话 4×100 轮，构建日志含 ASan/UBSan、TSan 与 release。
+跨进程 ID 查找仅用于合成图案。三队列在途采样和多帧 DPB 宿主不随 bundle 安装。
 私有 GT1 实例参数不扩充 Apple 能力表。VCS0、VCS1、VECS0 真机仅允许 MI 标记测试。
 此目录未安装到系统或写入 USB。签名为 ad-hoc。请在本目录执行 shasum -a 256 -c SHA256SUMS。
 核对 exports.txt、deps.txt、signature.txt 和 offline.txt。信任函数在临时 Mach-O 路径返回 0，
