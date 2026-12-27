@@ -6,7 +6,7 @@ import re
 import struct
 import subprocess
 import sys
-from slots import ACCEL, CONTROL, QUEUE, RESOURCE, RESOURCE_LIFE, PIPE, MACHINE, MEMORY_MAP
+from slots import EVENT, ACCEL, CONTROL, QUEUE, RESOURCE, RESOURCE_LIFE, PIPE, MACHINE, MEMORY_MAP
 
 
 def run(*args):
@@ -101,7 +101,7 @@ def adapters(image, reference, child, entries):
     return result
 
 
-OBJECTS = {"XeAccelResource", "XeSysMemory", "XeMemoryMap"}
+OBJECTS = {"XeTask", "XeEventMachine", "XeAccelResource", "XeSysMemory", "XeMemoryMap"}
 
 
 def inherit(image, parent, child, asm, length, replacements):
@@ -129,6 +129,7 @@ def main():
                 kdk / "System/Library/CoreServices/SystemVersion.plist").strip() == "25G342", kdk)
     ext = kdk / "System/Library/Extensions"
     build = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("build")
+    staged = Path(sys.argv[3]) if len(sys.argv) > 3 else None
     gfx = build / "IOGraphicsFamily.x86_64"
     run("lipo", ext / "IOGraphicsFamily.kext/IOGraphicsFamily", "-thin", "x86_64", "-output", gfx)
 
@@ -148,6 +149,36 @@ def main():
     icl.check("IntelAccelerator", acc, 0x3740, 0x1f543)
     fb.check("AppleIntelFramebuffer", "IOFramebuffer", 0x9338, 0x211ce)
     fb.check("IntelFBClientControl", agdc, 0x110, 0xa59fe)
+    for offset, suffix in [(0x9f8, "14setDisplayModeEii"),
+                           (0xad0, "24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_"),
+                           (0xad8, "19unregisterInterruptEPv"), (0xae0, "17setInterruptStateEPvj")]:
+        graphics.expect("IOFramebuffer", offset, suffix)
+    require(fb.data.startswith(bytes.fromhex("41 83 fc 01"), 0xa6207) and
+            0xa6c58 + struct.unpack_from("<i", fb.data, 0xa6c58)[0] == 0xa5fa8 and
+            fb.data.startswith(bytes.fromhex("49 c7 45 00 dc 00 00 00"), 0xa6015) and
+            fb.data.startswith(bytes.fromhex("49 c7 45 00 2c 00 00 00"), 0xa6731),
+            "AGDC selectors and output lengths")
+    event, fast, task = "IOAccelEventMachine2", "IOAccelEventMachineFast2", "IOAccelTask"
+    family.check(event, "OSObject", 0xf0, 0x11eb9)
+    family.check(fast, event, 0xd30, 0x2ff2d)
+    family.check(task, "OSObject", 0x258, 0x38c51)
+    family.expect(acc, 0x908, "17createDisplayPipeEP13IOFramebufferj")
+    family.expect("IOAccelDisplayMachine", 0x858, "5startEP11IOPCIDevice")
+    family.expect("IOAccelDisplayMachine", 0x8d8, "17found_framebufferEP13IOFramebuffer")
+    family.expect(acc, 0x880, "18createEventMachineEv")
+    family.expect(task, 0x118, "4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator")
+    family.expect(event, 0x228, "11signalStampEij")
+    family.expect(event, 0x130, "19setStampBaseAddressEPVj")
+    require(family.symbols["__ZN22IOGraphicsAccelerator218createEventMachineEv"] == 0x3e82e,
+            "createEventMachine")
+    for pc, op in [(0xddaf, "ff 91 d8 08 00 00"), (0xe04f, "ff 90 08 09 00 00"),
+                   (0x3bd2d, "ff 90 d0 09 00 00"), (0x3e83b, "ff 90 88 08 00 00"), (0x3e873, "ff 90 18 01 00 00")]:
+        require(family.data.startswith(bytes.fromhex(op), pc), f"factory dispatch {pc:#x}")
+    for base, extent, pure in [(event, 0x2a8, {0x120, 0x258, 0x260, 0x270, 0x278} |
+                              set(range(0x140, 0x228, 8))),
+                              (fast, 0x300, set(range(0x2a0, 0x2c0, 8))), (task, 0x1a0, set())]:
+        require({o for o in range(0, extent, 8) if family.slot(base, o) == "___cxa_pure_virtual"}
+                == pure, base + " pure slots")
     family.check("IOAccelDevice2", "IOUserClient", 0x188, 0xca35)
     family.check("IOAccelSharedUserClient2", "IOUserClient", 0x168, 0x2aea1)
     family.check("IOAccelSubmitter2", "IOUserClient", 0x568, 0x183a7, 2)
@@ -236,6 +267,7 @@ def main():
     for path in [kdk / "System/Library/Kernels/kernel", gfx, family.path, control.path]:
         allowed.update(exports(path))
     private = {
+        "XeEventMachine": adapters(icl, "IGAccelEventMachine", "XeEventMachine", EVENT),
         "XeAccelResource": adapters(icl, "IGAccelResource", "XeAccelResource", RESOURCE),
         "XeGraphics": adapters(icl, "IntelAccelerator", "XeGraphics", ACCEL),
         "XeFBClientControl": adapters(fb, "IntelFBClientControl", "XeFBClientControl", CONTROL),
@@ -249,6 +281,7 @@ def main():
     # Inherited local text is callable only through the exported base table.
     forward = {}
     for parent, child, offsets in (
+            (fast, "XeEventMachine", (0x230,)),
             (resource, "XeAccelResource", (0x18, 0x1b0, 0x1b8, 0x1c0, 0x1c8, 0x1d8)),
             ("IOAccelSysMemory", "XeSysMemory", (0x120, 0x168, 0x170)),
             ("IOAccelMemoryMap", "XeMemoryMap", (0x120, 0x168))):
@@ -259,7 +292,9 @@ def main():
             private.setdefault(child, {})[off] = label
     for name, tables in {
         "XeGraphics": [
-            (family, acc, "XeGraphics", 0xaf8, 0xfc0),
+            (family, acc, "XeGraphics", 0xaf8, 0xfe0),
+            (family, fast, "XeEventMachine", 0x300, 0xd40),
+            (family, task, "XeTask", 0x1a0, 0x258),
             (family, "IOAccelDisplayMachine", "XeDisplayMachine", 0x8e8, 0x1c8),
             (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3b0),
             (family, "IOAccelSysMemory", "XeSysMemory", 0x218, 0x198),
@@ -269,39 +304,45 @@ def main():
             (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x230),
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
-            (control, agdc, "XeFBClientControl", 0x8a8, 0x110),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x228)],
+            (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x258)],
     }.items():
-        asm = (build / (name + ".s")).read_text()
-        for source, parent, child, length, _ in tables:
-            if child != "XeFramebuffer":
-                asm = inherit(source, parent, child, asm, length, private.get(child, {}))
-        if name == "XeGraphics":
-            asm += "\n.text\n"
-            for (parent, off), label in forward.items():
-                asm += (f".globl {label}\n{label}:\n"
-                        f"movq __ZTV{tag(parent)}@GOTPCREL(%rip), %rax\n"
-                        f"jmpq *{off+16}(%rax)\n")
-        output = build / (name + ".inherited.s")
-        output.write_text(asm)
-        bundle = build / (name + ".kext/Contents")
-        binary = bundle / "MacOS" / name
-        binary.parent.mkdir(parents=True, exist_ok=True)
-        info = (Path(name) / "Info.plist").read_bytes()
-        personalities = plistlib.loads(info)["IOKitPersonalities"]
-        match = personalities[name]
-        require(len(personalities) == 1 and match["IOClass"] == name and
-                match["IOProviderClass"] == "IOPCIDevice" and
-                match["IOPCIPrimaryMatch"] == "0x7d558086", name + " PCI match")
-        if name == "XeGraphics":
-            require(match["IOMatchCategory"] == "IOAccelerator" and
-                    match["MetalPluginName"] == "XeMTLDriver", "Metal matching")
-        (bundle / "Info.plist").write_bytes(info)
-        objects = [build / src.with_suffix(".o").name for folder in ("core", "hw")
-                   for src in sorted((Path(name) / folder).glob("*.cpp"))]
-        if name == "XeFramebuffer":
-            objects.append(build / "Bar0.o")
-        run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, *objects, "-o", binary)
+        if staged:
+            bundle = staged / (name + ".kext/Contents")
+            binary = bundle / "MacOS" / name
+            info = (bundle / "Info.plist").read_bytes()
+            require(info == (Path(name) / "Info.plist").read_bytes(), name + " staged plist")
+        else:
+            asm = (build / (name + ".s")).read_text()
+            for source, parent, child, length, _ in tables:
+                if child != "XeFramebuffer":
+                    asm = inherit(source, parent, child, asm, length, private.get(child, {}))
+            if name == "XeGraphics":
+                asm += "\n.text\n"
+                for (parent, off), label in forward.items():
+                    asm += (f".globl {label}\n{label}:\n"
+                            f"movq __ZTV{tag(parent)}@GOTPCREL(%rip), %rax\n"
+                            f"jmpq *{off+16}(%rax)\n")
+            output = build / (name + ".inherited.s")
+            output.write_text(asm)
+            bundle = build / (name + ".kext/Contents")
+            binary = bundle / "MacOS" / name
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            info = (Path(name) / "Info.plist").read_bytes()
+            personalities = plistlib.loads(info)["IOKitPersonalities"]
+            match = personalities[name]
+            require(len(personalities) == 1 and match["IOClass"] == name and
+                    match["IOProviderClass"] == "IOPCIDevice" and
+                    match["IOPCIPrimaryMatch"] == "0x7d558086", name + " PCI match")
+            if name == "XeGraphics":
+                require(match["IOMatchCategory"] == "IOAccelerator" and
+                        match["MetalPluginName"] == "XeMTLDriver", "Metal matching")
+            (bundle / "Info.plist").write_bytes(info)
+            objects = [build / src.with_suffix(".o").name for folder in ("core", "hw")
+                       for src in sorted((Path(name) / folder).glob("*.cpp"))]
+            if name == "XeFramebuffer":
+                objects.append(build / "Bar0.o")
+            run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, *objects, "-o", binary)
         cores = (("Graphics", "AddressSpace", "PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport", "GuCPhysCT", "Bar0", "Forcewake") if name == "XeGraphics"
                  else ("Transaction", "DisplayPipe", "DisplayPipeSync", "Panel"))
         defined = run("nm", "-gjU", binary)
@@ -333,7 +374,11 @@ def main():
             result.check(cls, base, size)
             if cls not in OBJECTS:
                 result.expect(cls, 0x5c0, "5startEP9IOService")
-                start = result.asm.split(f"__ZN{tag(cls)}5startEP9IOService:", 1)[1].split("retq", 1)[0]
+                body = result.asm.split(f"__ZN{tag(cls)}5startEP9IOService:", 1)[1]
+                start = re.split(r"(?m)^\S+:$", body, maxsplit=1)[0]
+                if build != Path("build") and cls in ("XeGraphics", "XeFramebuffer"):
+                    method = "7matches" if cls == "XeGraphics" else "6attach"
+                    require("callq\t__ZN2xe4Bar0" + method in start, cls + " START=1")
                 if build == Path("build"):
                     require("xorl\t%eax, %eax" in start and "callq" not in start and "jmp" not in start,
                             cls + " default start guard")
@@ -353,7 +398,7 @@ def main():
                 0: "D1Ev", 8: "D0Ev", 0x38: "12getMetaClassEv",
                 0x5c0: "5startEP9IOService", 0x5c8: "4stopEP9IOService",
             }
-            if cls in ("XeDisplayPipe", "XeAccelResource"):
+            if cls in ("XeEventMachine", "XeDisplayPipe", "XeAccelResource"):
                 overrides[0x90] = "4freeEv"
             if cls == "XeGraphics":
                 overrides.update({0x688: "11getWorkLoopEv", 0x778: client})
@@ -361,6 +406,12 @@ def main():
                 overrides[0x850] = "14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv"
             elif cls == "XeFramebuffer":
                 overrides.update({
+                    0x90: "4freeEv",
+                    0x6c0: "20callPlatformFunctionEPKcbPvS2_S2_S2_",
+                    0x9f8: "14setDisplayModeEii",
+                    0xad0: "24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_",
+                    0xad8: "19unregisterInterruptEPv",
+                    0xae0: "17setInterruptStateEPvj",
                     0xa70: "14setCursorImageEPv",
                     0xa78: "14setCursorStateEiib",
                     0x9a8: "16getApertureRangeEi",
@@ -387,8 +438,8 @@ def main():
                 require((actual == "0") == (offset == extent - 8), f"{cls} terminator")
             verified += extent // 8 - 1
             print(f"{cls}: {extent // 8 - 1} slots and terminator verified")
-    require(verified == 2722, "combined slot count")
-    print(f"{build}: {verified}/2722 slots verified")
+    require(verified == 2868, "combined slot count")
+    print(f"{build}: {verified}/2868 slots verified")
 
 
 if __name__ == "__main__":

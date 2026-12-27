@@ -1,0 +1,60 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Offline only. No device enumeration, installation or boot configuration.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+K=/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk
+[[ $(sw_vers -buildVersion) == 25G342 && $(uname -m) == x86_64 ]]
+out=/tmp/native-kext-usb-stage
+tmp=$(mktemp -d /tmp/native-kext-usb-stage.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+for item in XeGraphics.kext XeFramebuffer.kext XeMTLDriver.bundle; do
+    src=build/isolated/$item
+    if [[ $item == *.bundle ]]; then src=build/$item; fi
+    [[ -d $src && ! -L $src && -z $(find "$src" -type l -print -quit) ]]
+    cp -R "$src" "$tmp/"
+    if [[ $item == *.kext ]]; then
+        codesign --force --sign - "$tmp/$item"
+    fi
+    codesign -v --strict "$tmp/$item"
+done
+python3 -B scripts/check_package.py "$K" "$tmp"
+python3 -B abi/25G342/verify.py "$K" build/isolated "$tmp"
+bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
+source scripts/check_metal.sh
+cat >"$tmp/REVIEW.txt" <<'LIST'
+25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=1
+仅供离线审查。当前禁止引导，缺少平台所有者和真实设备启动验证。
+[ ] 核对 SHA256SUMS、签名、KDK 匹配、启动集合链接与 KPI 策略。临时签名不能证明可加载。
+[ ] 核对 XeAcquireMTL7D55V1 提供者、复位、ADS、锁定的 WOPCM、GuC 70.53.0、
+    GGTT、LRC、stamp 页、MSI-X、显示管线注册、DMA 停止和失败回滚。缺一即停止。
+[ ] 机主单独授权后才可规划独立测试 U 盘，保留已验证的恢复引导，隔离旧驱动。
+    不改内置引导、Windows EFI、NVRAM、系统封印或安全策略。
+[ ] 手动测试时先核实加载的两个 Kext 与插件身份，再核实类型 5/6/8、事件退休与回收。
+[ ] 核对内屏 2880×1920、标称 120 Hz、10-bit、VBlank、AGDC、跨进程 Tile4。
+[ ] 记录故障计数、真实锁存和唤醒恢复。黑屏、超时、故障增加或回滚失败即停止测试。
+LIST
+(
+    cd "$tmp"
+    find . -type f ! -name SHA256SUMS -print | LC_ALL=C sort | while read -r f; do
+        shasum -a 256 "$f"
+    done > SHA256SUMS
+    shasum -a 256 -c SHA256SUMS
+)
+# Keep an earlier package intact. Never follow a destination symlink.
+python3 - "$tmp" "$out" <<'PY'
+import os, sys, tempfile
+src, dst = sys.argv[1:]
+if os.path.lexists(dst):
+    if (os.path.islink(dst) or not os.path.isdir(dst) or os.stat(dst).st_uid != os.getuid()
+            or not os.path.isfile(dst + "/SHA256SUMS") or os.path.ismount(dst)):
+        sys.exit("Refusing to replace unrelated destination")
+    backup = tempfile.mkdtemp(prefix="native-kext-usb-stage.previous.", dir="/tmp")
+    os.rename(dst, backup + "/package")
+    print("Previous package retained in", backup)
+os.rename(src, dst)
+PY
+trap - EXIT
+echo "Offline checks passed: $out"
+cat "$out/REVIEW.txt"

@@ -1,15 +1,75 @@
-# Stage 1.3h · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3i · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 041ae22）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 e8cf988）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
 
-## 1.3h 双 Kext 连接与验收范围
+## 1.3i · Wave 10 离线审查
+
+**暂不可引导。** 默认 `XE_ALLOW_LIVE_HW_START=0`。隔离模式的启动调用方已接入
+[平台接口](XeGraphics/hw/Platform.hpp)，但本目录没有实现 `XeAcquireMTL7D55V1` 的
+PCI 平台提供者。此名称是项目定义的内核调用契约，未声称 Apple 提供该函数。
+因此当前 XeGraphics 会在写硬件前拒绝启动。禁止用用户输入、硬编码 GGTT 地址或
+伪造成功的复位回调绕过检查。XeFramebuffer 仍缺少经过验证的启动扫描输出显存范围，
+`getApertureRange` 返回空。未验证启动集合、实际 MSI-X 可用性或 Kext 装载。
+
+在仓库根目录依次运行
+
+```sh
+native-kext/scripts/verify_abi_and_build.sh
+native-kext/scripts/stage_usb_package.sh
+```
+
+第二条只在 `/tmp` 暂存。读取 `build/isolated` 的两份 Kext 与 `build` 的插件。
+检查副本的 Bundle ID、KDK 各声明提供者的精确 CFBundleVersion、签名、启动分支、
+导入、全部虚表、禁用符号和动态依赖。输出 `/tmp/native-kext-usb-stage/` 下的三个包、
+`SHA256SUMS` 和 `REVIEW.txt`。重复运行会保留旧包。Kext 为 ad hoc 签名。
+nm 导出匹配不证明 KPI 可用，签名通过不证明系统会允许加载。
+
+### 启动、事件和显示
+
+- XeGraphics 先匹配 8086:7D55。平台成功返回时必须已经持有复位、ADS、WOPCM、
+  LRC、两个地址分配器、已固定的 stamp 页、GuC CSS 和相应的解除函数。失败由提供者
+  自行撤销。调用方绑定同一 PCI 提供者的 XeFramebuffer，调用 prepareBoot，检查
+  GuC 70.53.0，再映射 BAR0、固定固件和 CT、启动 GuC、接入 MSI-X 工作循环。
+  失败先断开 IRQ、停 DMA，再释放固定页、映射和平台引用。平台端的故障回滚仍待实测。
+- [事件机](XeGraphics/Events.inc) 沿用 Fast2。Family2 的 0x880 在 0x3e83b 调
+  0x888 分配，0x3e873 调 0x118 初始化。0x138 对应每通道 64 字节间距，0x2a0
+  写入偏移与 stamp。只允许单 RCS 通道，0x2a8/0x2b0/0x2b8 不支持跨引擎屏障。
+  RCS token 精确退休后读取独立的 Family2 stamp 页，按 32 位回绕去重，再调用
+  0x228 对应的 signalStamp。平台必须保证 GPU 在退休前写入这两种状态。
+  0x998 和 0x9d0 创建 XeTask，按 ICL 0x4c52–0x4c71 传入两个分配器。
+- Family2 的 IOAccelDisplayMachine::start(IOPCIDevice*) 通过 0x8d8 发现 framebuffer，
+  0xe04f 调 0x908，0x3f26b 调 0xa48，0x3f290 调管线 0x850 初始化。
+  [显示连接](XeGraphics/hw/DisplayLink.hpp) 由同一 PCI 下的两个服务同步建立，
+  传递真实生产完成和 Pipe A IRQ。SDK 0x9f8 只接受当前 2880×1920 标称 120 Hz、
+  深度索引 0 的 RGB10A2 模式。0xad0/0xad8/0xae0 注册、注销和开关 VBlank，
+  拒绝过期句柄。AGDC 只支持只读 1 和 0x980，长度 0x2c 和 0xdc，依据 ICL FB
+  0xa6207、0xa6731、0xa6c58 和 0xa6015。报告本驱动身份，外接端口掩码及指针清零。
+  其余链路训练、显示能力扩展和配置写操作仍不支持。
+
+### 1.3i 证据范围
+
+两种模式各检查 13 类、2868 槽和尾零。XeEventMachine 为 0xd40 字节、95 槽，
+XeTask 为 0x258 字节、51 槽。默认两个 Kext 分别匹配 713 和 398 个导入，
+隔离模式分别为 725 和 405。新增 [主机测试](tests/callbacks.cpp) 覆盖序号回绕、
+重复通知、过期句柄、停机与 AGDC 越界。故障注入只覆盖主机可执行路径。
+现役驱动回归通过 `XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x22` 显式开启，
+该值仅适用于当前已经观测到该故障掩码的会话。未执行新 Kext 的内核构造和硬件启动。
+
+2026-12-27 最终运行通过 ASan/UBSan、连接测试的系统 leaks 检查（0 字节）、
+仓库测试 7/7 和三份副本签名验证。预检负例分别拒绝错误依赖字典和混入的默认构建。
+现役 NVIDIAAccelerator 的 5/6/8 握手 opened=3、queried=2、kr=0。Compute
+4096/4096，单进程与跨进程 BGRA8、RGB10A2 Tile4 四次各 65536/65536。
+五段检查的 stall、hang、missed_irq、dispatch_faults 基线 0、1、0、0x22，增量均为零。
+桌面 vbl_miss 从 803255 增至 803260。没有白果对照，未签收 120 Hz 零迟到。
+
+## 1.3h 历史连接与验收范围
 
 开关仍默认为 0。隔离构建只写入 `build/isolated/`，两种产物均禁止安装。
 本轮只运行主机仿真、产物检查和现役驱动回归。未启动新 Kext。
@@ -279,6 +339,9 @@ classSize，前三个参数分别为 this、类名和父类元对象。IOAcceler
 | 类 | movl 地址 | classSize |
 |---|---|---|
 | IOAccelerator | 0x24c3f | 0x88 |
+| IOAccelEventMachine2 | 0x11eb9 | 0xf0 |
+| IOAccelEventMachineFast2 | 0x2ff2d | 0xd30 |
+| IOAccelTask | 0x38c51 | 0x258 |
 | IOGraphicsAccelerator2 | 0x3a283 | 0xdd8 |
 | IOFramebuffer | 0xbe55 | 0x1d0 |
 | AppleGraphicsDeviceControl | 0xe0f | 0x110 |
@@ -323,14 +386,14 @@ Family2 的 newUserClient（0x3deae）在 0x3e154 取相对跳转表 0x3e6bc。
 |---|---|---|---|---|
 | 0x860 | 0x29cde | tmpTotalVRAM() | Family2 0x434aa，movl 到 EAX | 0 |
 | 0x868 | 0x24658 | totalTextureMemory() | Family2 0x434b6，movq 到 RAX，Intel 用 64 位运算 | 0 |
-| 0x878 | 0x23376 | getStampMemory(unsigned int*) | 写零后尾调 getMemoryDescriptor | 非空出参清零，返回空 |
-| 0x888 | 0x247e2 | newEventMachine() | IGAccelEventMachine 元类 alloc | 空 |
-| 0x998 | 0x28a1e | createUserGPUTask() | RAX 取已有任务或尾调 IGAccelTask::withOptions | 空 |
+| 0x878 | 0x23376 | getStampMemory(unsigned int*) | 写零后尾调 getMemoryDescriptor | 平台 stamp 描述符 |
+| 0x888 | 0x247e2 | newEventMachine() | IGAccelEventMachine 元类 alloc | XeEventMachine |
+| 0x998 | 0x28a1e | createUserGPUTask() | RAX 取已有任务或尾调 IGAccelTask::withOptions | XeTask |
 | 0x9b0 | 0x233bc | populateAccelConfig(IOAccelConfig*) | 写配置，Family2 0x3ace4 不消费返回值 | 无操作 |
 | 0x9c0 | 0x24678 | configureDevice(IOPCIDevice*) | 0x24699 setne AL，Family2 0x3aa2e testb | 核对 CT 交换与使能确认 |
 | 0x9c8 | 0x246d8 | teardownDevice(IOPCIDevice*) | 直接返回，无结果写入 | 停机、释放 BAR0 |
-| 0x9d0 | 0x28a14 | createKernelGPUTask() | 尾调 IGAccelTask::withOptions，Family2 0x3bd33 存 RAX | 空 |
-| 0xa00 | 0x247fa | newDisplayMachine() | IGAccelDisplayMachine 元类 alloc | 空 |
+| 0x9d0 | 0x28a14 | createKernelGPUTask() | 尾调 IGAccelTask::withOptions，Family2 0x3bd33 存 RAX | XeTask |
+| 0xa00 | 0x247fa | newDisplayMachine() | IGAccelDisplayMachine 元类 alloc | XeDisplayMachine |
 | 0xa20 | 0x2485a | newGLContext() | IGAccelGLContext 元类 alloc | 空 |
 | 0xa28 | 0x24872 | newCLContext() | IGAccelCLContext 元类 alloc | 空 |
 | 0xa30 | 0x2488a | newSurface() | IGAccelSurface 元类 alloc | 空 |
@@ -340,7 +403,7 @@ Family2 的 newUserClient（0x3deae）在 0x3e154 取相对跳转表 0x3e6bc。
 | 0xa68 | 0x24972 | newVidMemory() | xor EAX，Family2 0x3e8f9 testq RAX | 空 |
 | 0xa70 | 0x2492a | newResource() | IGAccelResource 元类 alloc | 仅隔离模式分配 XeAccelResource |
 | 0xa88 | 0x2495a | newMemoryMap() | IGAccelMemoryMap 元类 alloc | 空 |
-| 0x850 | 0xa71f8 | vendor_doDeviceAttribute(unsigned int, unsigned long*, unsigned long, unsigned long*, unsigned long*, IOExternalMethodArguments*) | 0xa728d 调 doAttribute，0xa5cf8 等使用 32 位 IOKit 错误码 | kIOReturnUnsupported |
+| 0x850 | 0xa71f8 | vendor_doDeviceAttribute(unsigned int, unsigned long*, unsigned long, unsigned long*, unsigned long*, IOExternalMethodArguments*) | 0xa728d 调 doAttribute，0xa5cf8 等使用 32 位 IOKit 错误码 | 查询 1 和 0x980 |
 
 **证据边界**。这些非模板成员的修饰名不含返回类型。反汇编能确认寄存器宽度、
 对象分配路径、错误码和调用方使用方式，无法唯一确定原始 typedef、整数符号性、
@@ -350,8 +413,8 @@ Family2 的 newUserClient（0x3deae）在 0x3e154 取相对跳转表 0x3e6bc。
 ## 产物门禁
 
 私有基类只提供不透明存储。脚本保留 SDK 覆盖项，将具名成员适配器放入上述指定槽，
-以 KDK 重定位补齐继承项。禁止直接链接 clang 中间结果。最终对十一个类逐项检查
-元类 alloc 槽、分配字节数、父构造调用、实例表全部 2722 槽与尾零。两个
+以 KDK 重定位补齐继承项。禁止直接链接 clang 中间结果。最终对十三个类逐项检查
+元类 alloc 槽、分配字节数、父构造调用、实例表全部 2868 槽与尾零。两个
 MH_KEXT_BUNDLE 都必须没有 pure virtual 引用。nm -ju 逐项对照 kernel、
 IOGraphicsFamily、IOAcceleratorFamily2、AppleGraphicsDeviceControl 的 nm -gjU。双 Kext 另校验 IOPCIFamily 2.9 导出。
 

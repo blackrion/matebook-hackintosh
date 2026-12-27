@@ -44,9 +44,12 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
     // stamp only on an engine event and wake after the exact token retires.
     if (render && events.stamp && events.wake) {
         auto token = events.stamp(events.ctx);
-        if (space.complete(gpu, token)) events.wake(events.ctx, token);
+        if (space.complete(gpu, token)) {
+            if (events.retired) events.retired(events.receiver, token);
+            events.wake(events.ctx, token);
+        }
     }
-    if ((m&0x10000) && events.display) events.display(events.ctx, m);
+    if ((m&0x10000) && events.display) events.display(events.receiver, m);
     io.write(tile, enable);
     return ct || render || ((m&0x10000) && events.display);
 }

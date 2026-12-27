@@ -5,6 +5,8 @@
 #include "hw/Device.hpp"
 #include "hw/Family.hpp"
 #include "Display.inc"
+#include "hw/Platform.hpp"
+#include "Events.inc"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <mach/kmod.h>
 #include <IOKit/IOLib.h>
@@ -132,6 +134,8 @@ void XeAccelCommandQueue::pauseSubmitCommandBuffer() { if (XE_ALLOW_LIVE_HW_STAR
 class XeGraphics final : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(XeGraphics)
     xe::Device device;
+    xe::Platform *platform = nullptr;
+    XeEventMachine *machine = nullptr;
     xe::Graphics *engine = nullptr;
     xe::Boot boot{};
     Family ops{};
@@ -149,9 +153,19 @@ public:
     }
     IOWorkLoop *getWorkLoop() const override { return IOService::getWorkLoop(); }
     bool start(IOService *p) override {
-        if (!XE_ALLOW_LIVE_HW_START || engine || !boot.ctGGTT || !boot.css) return false;
+        if (!XE_ALLOW_LIVE_HW_START || engine || platform || !p || !xe::Bar0::matches(p)) return false;
         if (!device.gate) device.gate = IORecursiveLockAlloc();
         if (!device.gate) return false;
+        auto lease = new xe::Platform;
+        if (!lease) return false;
+        if (p->callPlatformFunction("XeAcquireMTL7D55V1", false, p, lease, nullptr, nullptr)
+            != kIOReturnSuccess) { delete lease; return false; }
+        platform = lease;
+        if (!lease->connect(p, this) || !lease->valid() || !prepareBoot(lease->image, lease->family, lease->events,
+                                            lease->pin, lease->unpin)) {
+            teardownDevice(nullptr);
+            return false;
+        }
         device.memory.provider = p;
         auto &owner = device.owner;
         if (owner.acquire(device.memory.allocator(), boot)) {
@@ -211,16 +225,28 @@ public:
 UInt32 XeGraphics::tmpTotalVRAM() { return 0; }
 UInt64 XeGraphics::totalTextureMemory() { return 0; }
 void *XeGraphics::getStampMemory(unsigned int *offset) {
-    if (offset) *offset = 0;
-    return nullptr;
+    if (!offset || !platform) return nullptr;
+    *offset = 0;
+    return platform->stamps;
 }
 void XeGraphics::populateAccelConfig(IOAccelConfig *) {}
 bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events events,
                              decltype(xe::KernelMemory::pin) pin, decltype(xe::KernelMemory::unpin) unpin) {
     if (!XE_ALLOW_LIVE_HW_START || engine || boot.css || !image.css || !image.ctGGTT || !image.quiesce ||
         !family.stage || !family.mode || !family.resolve) return false;
-    if (!pin || !unpin || !events.stamp || !events.wake || !events.display) return false;
+    if (!pin || !unpin || !events.stamp || !events.wake) return false;
     device.events = events;
+    device.events.receiver = this;
+    device.events.display = [](void *ctx, uint32_t master) {
+        auto &link = static_cast<XeGraphics *>(ctx)->platform->display;
+        link.interrupt(link.fb, master);
+    };
+    device.events.retired = [](void *ctx, uint64_t token) {
+        auto &link = static_cast<XeGraphics *>(ctx)->platform->display;
+        link.produced(link.fb, token);
+        auto m = static_cast<XeGraphics *>(ctx)->machine;
+        if (m) m->retire();
+    };
     device.memory.context = events.ctx;
     device.memory.pin = pin;
     device.memory.unpin = unpin;
@@ -260,6 +286,16 @@ void XeGraphics::teardownDevice(IOPCIDevice *) {
     device.owner.release();
     device.events = {};
     device.memory.provider = nullptr;
+    device.memory.context = nullptr;
+    device.memory.pin = nullptr;
+    device.memory.unpin = nullptr;
+    if (machine) machine->release();
+    machine = nullptr;
+    auto lease = platform;
+    platform = nullptr;
+    if (lease && lease->display.fb) lease->display.fb->release();
+    if (lease && lease->release) lease->release(lease->events.ctx);
+    delete lease;
 }
 XeAccelDevice *XeGraphics::newDevice() { return new XeAccelDevice; }
 XeAccelSharedUserClient *XeGraphics::newSharedUserClient() {
@@ -270,14 +306,28 @@ XeAccelSharedUserClient *XeGraphics::newSharedUserClient() {
     return c;
 }
 XeAccelCommandQueue *XeGraphics::newCommandQueue() { return new XeAccelCommandQueue; }
-void *XeGraphics::newEventMachine() { return nullptr; }
-void *XeGraphics::createUserGPUTask() { return nullptr; }
-void *XeGraphics::createKernelGPUTask() { return nullptr; }
+void *XeGraphics::newEventMachine() {
+    xe::Locked guard(device.gate);
+    if (!XE_ALLOW_LIVE_HW_START || !platform || machine) return nullptr;
+    machine = new XeEventMachine;
+    if (machine) {
+        machine->page = platform->stamps;
+        machine->page->retain();
+        machine->retain(); // IRQ owner, released after disconnect
+    }
+    return machine;
+}
+void *XeGraphics::createUserGPUTask() {
+    xe::Locked guard(device.gate);
+    return XE_ALLOW_LIVE_HW_START && platform && machine && machine->ready()
+        ? XeTask::create(this, platform->ranges) : nullptr;
+}
+void *XeGraphics::createKernelGPUTask() { return createUserGPUTask(); }
 void *XeGraphics::newDisplayMachine() {
     if (!XE_ALLOW_LIVE_HW_START || !ops.mode) return nullptr;
-    auto machine = new XeDisplayMachine;
-    if (machine) machine->ops = ops;
-    return machine;
+    auto displayMachine = new XeDisplayMachine;
+    if (displayMachine) displayMachine->ops = ops;
+    return displayMachine;
 }
 void *XeGraphics::newDisplayPipe() {
     if (!XE_ALLOW_LIVE_HW_START || !engine) return nullptr;
@@ -447,7 +497,7 @@ void *XeGraphics::newMemoryMap() {
     if (map) map->graphics = this;
     return map;
 }
-static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + sizeof(xe::Boot) + sizeof(Family) + 16);
+static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + sizeof(xe::Boot) + sizeof(Family) + 32);
 OSDefineMetaClassAndStructors(XeGraphics, IOGraphicsAccelerator2)
 extern "C" {
 KMOD_EXPLICIT_DECL(org.hacktion.XeGraphics, "0.1.0", nullptr, nullptr)

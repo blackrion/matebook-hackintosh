@@ -131,10 +131,15 @@ static kern_return_t decode(void *ctx, const void *reply, size_t len, uint32_t *
 static VBlank source;
 static uint64_t stamp, woken, now;
 static bool expire;
+static unsigned retired;
 static Panel::Result result;
 static Events events{nullptr, [](void *) { return stamp; },
     [](void *, uint64_t token) { assert(!woken); woken = token; },
-    [](void *, uint32_t m) { result = source.handle(sim.io(), display, m, now, expire); }};
+    [](void *, uint32_t m) { result = source.handle(sim.io(), display, m, now, expire); },
+    &retired, [](void *p, uint64_t token) {
+        assert(token == 1 && !woken);
+        ++*static_cast<unsigned *>(p);
+    }};
 static bool gt(uint32_t identity) {
     auto &r = sim.regs;
     r[0x190008] = r[0x190010] = r[0x190018] = 1;
@@ -166,10 +171,11 @@ static kern_return_t waitFence(void *, io_connect_t port, uint32_t timeout) {
     assert(!display.submitTransaction(2, surface, 500));
     assert(blank(2, 2*frame) == R::Pending && !latched);
     stamp = 2;
-    assert(gt(0x80000001) && !woken);
+    assert(gt(0x80000001) && !woken && retired == 0);
     stamp = 1;
     assert(gt(0x80000001) && woken == 1);
     assert(gt(0x80000001));
+    assert(retired == 1);
     assert(display.produced(woken, 2*frame+10));
     auto &r = sim.regs;
     assert(r[0x7019c] == surface && r[0x70180] == 0x82101408 && r[0x70188] == 90);

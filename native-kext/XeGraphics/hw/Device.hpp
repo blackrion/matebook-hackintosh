@@ -27,8 +27,8 @@ struct Device {
     bool listen(IOService *sender, IOInterruptEventSource::Action action) {
         if (irq) return false;
         int type = 0;
-        for (int i = 0; memory.provider->getInterruptType(i, &type) == kIOReturnSuccess; ++i) {
-            if (!(type & (kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX))) continue;
+        for (int i = 0; i < 2048 && memory.provider->getInterruptType(i, &type) == kIOReturnSuccess; ++i) {
+            if (!(type & kIOInterruptTypePCIMessagedX)) continue;
             irq = IOInterruptEventSource::interruptEventSource(sender, action, memory.provider, i);
             if (!irq) return false;
             loop = IOWorkLoop::workLoop();

@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stdint.h>
+namespace xe {
+// Serialized by the framebuffer's recursive lock. Never recycle a cookie.
+template<class Target> class VBlankCallback {
+    using Proc = void (*)(Target *, void *);
+    Proc proc = nullptr;
+    Target *target = nullptr;
+    void *ref = nullptr;
+    uintptr_t generation = 0;
+    bool enabled = false;
+public:
+    uintptr_t install(Proc fn, Target *t, void *r) {
+        if (proc || !fn || generation == UINTPTR_MAX) return 0;
+        proc = fn;
+        target = t;
+        ref = r;
+        enabled = true;
+        return ++generation;
+    }
+    bool enable(uintptr_t id, bool state) {
+        if (!proc || id != generation) return false;
+        enabled = state;
+        return true;
+    }
+    bool remove(uintptr_t id) {
+        if (!enable(id, false)) return false;
+        clear();
+        return true;
+    }
+    void clear() { proc = nullptr; target = nullptr; ref = nullptr; enabled = false; }
+    void deliver() { if (enabled && proc) proc(target, ref); }
+};
+
+class Control {
+    bool online = false;
+public:
+    enum Result { Success, Offline, Invalid, Unsupported };
+    void setOnline(bool state) { __atomic_store_n(&online, state, __ATOMIC_RELEASE); }
+    Result query(unsigned selector, unsigned long inputBytes, void *output, unsigned long *size) const {
+        if (!__atomic_load_n(&online, __ATOMIC_ACQUIRE)) return Offline;
+        if (selector != 1 && selector != 0x980) return Unsupported;
+        unsigned n = selector == 1 ? 0x2c : 0xdc;
+        if (inputBytes || !output || !size || *size < n) return Invalid;
+        auto out = static_cast<uint8_t *>(output);
+        __builtin_memset(out, 0, n);
+        if (selector == 1) {
+            // ICL a66e4..a6731. Report our own name and PCI vendor.
+            constexpr uint32_t version = 0x10000, vendor = 0x8086, count = 1;
+            __builtin_memcpy(out, &version, 4);
+            __builtin_memcpy(out+4, "XeFramebuffer", sizeof("XeFramebuffer"));
+            __builtin_memcpy(out+36, &vendor, 4);
+            __builtin_memcpy(out+40, &count, 4);
+        } else {
+            // 800ba..801f7. No external port or controller pointers exported.
+            constexpr uint64_t revision = 0x300000002ULL;
+            constexpr uint32_t count = 1;
+            __builtin_memcpy(out+0x28, &revision, 8);
+            __builtin_memcpy(out+0x30, &count, 4);
+        }
+        *size = n;
+        return Success;
+    }
+};
+}

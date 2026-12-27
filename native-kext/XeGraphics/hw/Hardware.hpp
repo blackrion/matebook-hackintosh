@@ -25,6 +25,7 @@ public:
     Bar0 &operator=(const Bar0 &) = delete;
     ~Bar0();
     void detach();
+    static bool matches(IOService *);
     bool attach(IOService *, XeMMIO &);
 };
 #endif

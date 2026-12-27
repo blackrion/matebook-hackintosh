@@ -13,10 +13,14 @@ void Bar0::detach() { if (map) map->release(); map = nullptr; }
 // Tahoe marks the PCI provider deprecated. A kernel IOKit driver cannot use PCIDriverKit.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+bool Bar0::matches(IOService *provider) {
+    auto pci = OSDynamicCast(IOPCIDevice, provider);
+    return pci && pci->configRead32(kIOPCIConfigVendorID) == 0x7d558086;
+}
 bool Bar0::attach(IOService *provider, XeMMIO &io) {
     auto pci = OSDynamicCast(IOPCIDevice, provider);
 #pragma clang diagnostic pop
-    if (!pci || map || pci->configRead32(kIOPCIConfigVendorID) != 0x7d558086) return false;
+    if (map || !matches(provider)) return false;
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
     if (!map || !map->getVirtualAddress() || map->getLength() < 0x390000) { detach(); return false; }
     io = {reinterpret_cast<void *>(map->getVirtualAddress()),

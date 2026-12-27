@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MIT
+"""Validate identifiers and exact dependencies of the copied artifacts."""
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+
+ext = Path(sys.argv[1]) / "System/Library/Extensions"
+stage = Path(sys.argv[2])
+
+
+def info(directory):
+    path = directory / "Contents/Info.plist"
+    if not path.exists():
+        path = directory / "Info.plist"
+    return plistlib.loads(path.read_bytes())
+
+
+shared = ["IOGraphicsFamily", "IOPCIFamily"] + [
+    "System.kext/PlugIns/" + n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
+for name, providers in {
+    "XeGraphics": shared + ["IOAcceleratorFamily2", "IOSurface"],
+    "XeFramebuffer": shared + ["AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDeviceControl"],
+    "XeMTLDriver": [],
+}.items():
+    bundle = stage / (name + (".kext" if providers else ".bundle"))
+    data = info(bundle)
+    if (data != info(Path(name)) or data["CFBundleIdentifier"] != "org.hacktion." + name
+            or data["CFBundleExecutable"] != name):
+        sys.exit("Unexpected metadata for " + name)
+    expected = {}
+    for provider in providers:
+        p = info(ext / (provider + ".kext"))
+        expected[p["CFBundleIdentifier"]] = p["CFBundleVersion"]
+    if data.get("OSBundleLibraries", {}) != expected:
+        sys.exit(f"{name} requires {expected}")
+    binary = bundle / "Contents/MacOS" / name
+    if providers and len(subprocess.check_output(["otool", "-L", binary]).splitlines()) != 1:
+        sys.exit("Dynamic dependency in " + name)
+    print(name, "verified", len(expected), "exact KDK dependencies")

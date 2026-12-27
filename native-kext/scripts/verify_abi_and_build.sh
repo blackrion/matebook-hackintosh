@@ -27,7 +27,7 @@ for mode in 0 1; do
 done
 xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -c XeMTLDriver/IOAccel.c -o build/test-io.o
-for suite in core sync hardware lifecycle connections; do
+for suite in core sync hardware lifecycle connections callbacks; do
     xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
         -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp build/test-io.o -framework IOKit -o "build/$suite-tests"
     "build/$suite-tests"
@@ -58,27 +58,7 @@ xcrun clang "${flags[@]}" -fobjc-arc -bundle "${includes[@]}" XeMTLDriver/XeMTLD
 codesign --force --sign - "$bundle"
 codesign -dv "$bundle"
 codesign --verify --strict "$bundle"
-deps=$(otool -L "$bin")
-echo "$deps"
-while read -r path rest; do
-    case "$path" in
-        /usr/lib/libc++.1.dylib|/usr/lib/libz.1.dylib|/usr/lib/libobjc.A.dylib|/usr/lib/libSystem.B.dylib) ;;
-        /System/Library/Frameworks/Metal.framework/Versions/A/Metal|\
-        /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation|\
-        /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation|\
-        /System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface|\
-        /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit) ;;
-        *) echo "Unexpected dependency $path" >&2; exit 1 ;;
-    esac
-done < <(tail -n +2 <<< "$deps")
-nm "$bin" > build/bundle.symbols
-if grep -Ei ' (_+anv_|_+vk[A-Z]|_+spirv_|_+LLVM[A-Z]|_+nvmtl|_+nmx|_+nvrm)' build/bundle.symbols; then exit 1; fi
-for entry in xeEncodeSubmit xeEncodeSegment xeTransaction xeExchange xeHandshake nm_compile_air_to_intel_cs nm_compile_render brw_compile_cs brw_compile_vs brw_compile_fs; do
-    grep -Eq " [tT] _${entry}$" build/bundle.symbols
-done
-symbols=$(nm -g "$bin")
-grep -F ' S _OBJC_CLASS_$_XeMTLDevice' <<< "$symbols"
-grep -F ' U _OBJC_CLASS_$_MTLIOAccelDevice' <<< "$symbols"
+source scripts/check_metal.sh
 xcrun clang "${flags[@]}" -fobjc-arc abi/25G342/verify_metal.m \
     -framework Foundation -framework Metal -o build/verify_metal
 build/verify_metal "$bundle" 25G342

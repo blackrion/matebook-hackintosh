@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+#include "../XeGraphics/core/Stamp.hpp"
+#include "../XeFramebuffer/core/Callbacks.hpp"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+int main() {
+    xe::Stamp stamp;
+    assert(!stamp.advance(1));
+    stamp.start(0xfffffffe);
+    assert(stamp.advance(0xffffffff) && stamp.advance(0) && !stamp.advance(0));
+    assert(!stamp.advance(0xffffffff) && !stamp.advance(0x80000000));
+    stamp.stop();
+    assert(!stamp.advance(1));
+
+    xe::VBlankCallback<unsigned> cb;
+    unsigned count = 0, step = 2;
+    auto proc = [](unsigned *p, void *r) { *p += *static_cast<unsigned *>(r); };
+    assert(!cb.install(nullptr, &count, &step));
+    auto id = cb.install(proc, &count, &step);
+    assert(id && !cb.install(proc, &count, &step));
+    cb.deliver();
+    assert(cb.enable(id, false));
+    cb.deliver();
+    assert(count == 2 && cb.enable(id, true));
+    cb.deliver();
+    assert(cb.remove(id) && !cb.remove(id));
+    cb.deliver();
+    assert(count == 4 && cb.install(proc, &count, &step) != id && !cb.enable(id, false));
+    cb.clear();
+    cb.deliver();
+    assert(count == 4);
+
+    xe::Control ctrl;
+    unsigned char data[221];
+    memset(data, 0xcc, sizeof(data));
+    unsigned long size = sizeof(data);
+    assert(ctrl.query(1,0,data,&size) == ctrl.Offline);
+    ctrl.setOnline(true);
+    assert(ctrl.query(2,0,data,&size) == ctrl.Unsupported);
+    assert(ctrl.query(1,1,data,&size) == ctrl.Invalid);
+    assert(ctrl.query(1,0,nullptr,&size) == ctrl.Invalid);
+    assert(ctrl.query(1,0,data,nullptr) == ctrl.Invalid);
+    size = 43;
+    assert(ctrl.query(1,0,data,&size) == ctrl.Invalid && data[0] == 0xcc);
+    size = sizeof(data);
+    assert(ctrl.query(1,0,data,&size) == ctrl.Success && size == 44);
+    assert(!strcmp(reinterpret_cast<char *>(data+4),"XeFramebuffer"));
+    assert(data[36] == 0x86 && data[37] == 0x80 && data[40] == 1 && data[44] == 0xcc);
+    assert(ctrl.query(0x980,0,data,&size) == ctrl.Invalid);
+    size = sizeof(data);
+    assert(ctrl.query(0x980,0,data,&size) == ctrl.Success && size == 220);
+    assert(data[40] == 2 && data[44] == 3 && data[48] == 1 && data[220] == 0xcc);
+    ctrl.setOnline(false);
+    assert(ctrl.query(0x980,0,data,&size) == ctrl.Offline);
+    puts("Stamp wrap, VBlank cancellation and AGDC bounds passed");
+}

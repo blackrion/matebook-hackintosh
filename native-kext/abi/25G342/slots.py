@@ -76,3 +76,12 @@ MEMORY_MAP = {
     0x178: (0xed34, "23releaseFromGPUPageTableEv"),
     0x180: (0xee74, "18updateGPUPageTableEv"),
 }
+
+EVENT = {
+    0x118: (0x1265c, "4initEP22IOGraphicsAccelerator2ji"),
+    0x138: (0x1277e, "14getStampOffsetEi"),
+    0x2a0: (0x128bc, "10writeStampEiP17vendevtCommandRecj"),
+    0x2a8: (0x12b7e, "14prepareBarrierEP17vendevtBarrierRec"),
+    0x2b0: (0x12b9e, "15completeBarrierEP17vendevtBarrierRec"),
+    0x2b8: (0x12b84, "19writeBarrierElementEP17vendevtBarrierRecij"),
+}

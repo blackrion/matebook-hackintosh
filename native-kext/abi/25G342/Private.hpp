@@ -20,6 +20,9 @@ static_assert(sizeof(IOGraphicsAccelerator2) == 0xdd8); // Family2 0x3a283
 class AppleGraphicsDeviceControl : public IOService {
     OSDeclareAbstractStructors(AppleGraphicsDeviceControl)
     unsigned char opaque[0x110 - sizeof(IOService)];
+public:
+    bool start(IOService *) override;
+    void stop(IOService *) override;
 };
 static_assert(sizeof(AppleGraphicsDeviceControl) == 0x110); // AGDC 0xe0f
 
@@ -94,3 +97,29 @@ public:
 };
 static_assert(sizeof(IOAccelMemory) == 0xb0 && sizeof(IOAccelSysMemory) == 0x198 &&
               sizeof(IOAccelMemoryMap) == 0x118);
+
+class IOAccelEventMachine2 : public OSObject {
+    OSDeclareAbstractStructors(IOAccelEventMachine2)
+    unsigned char opaque[0xf0 - sizeof(OSObject)];
+public:
+    void setStampBaseAddress(volatile unsigned *);
+    void signalStamp(int, unsigned);
+};
+class IOAccelEventMachineFast2 : public IOAccelEventMachine2 {
+    OSDeclareAbstractStructors(IOAccelEventMachineFast2)
+    unsigned char storage[0xd30 - sizeof(IOAccelEventMachine2)];
+public:
+    using OSObject::init;
+    void free() override;
+    bool init(IOGraphicsAccelerator2 *, unsigned, int);
+};
+class IORangeAllocator;
+class IOAccelTask : public OSObject {
+    OSDeclareAbstractStructors(IOAccelTask)
+    unsigned char opaque[0x258 - sizeof(OSObject)];
+public:
+    using OSObject::init;
+    bool init(IOGraphicsAccelerator2 *, unsigned, IORangeAllocator **);
+};
+static_assert(sizeof(IOAccelEventMachine2)==0xf0 && sizeof(IOAccelEventMachineFast2)==0xd30 &&
+              sizeof(IOAccelTask)==0x258);
