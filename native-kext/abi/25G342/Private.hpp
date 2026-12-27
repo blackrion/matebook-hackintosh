@@ -17,3 +17,21 @@ class AppleGraphicsDeviceControl : public IOService {
     unsigned char opaque[0x110 - sizeof(IOService)];
 };
 static_assert(sizeof(AppleGraphicsDeviceControl) == 0x110); // AGDC 0xe0f
+
+#include <IOKit/IOUserClient.h>
+class IOAccelConfig;
+class IOPCIDevice;
+
+// Opaque extents include the SDK base. The queue's immediate base is
+// IOAccelSubmitter2, not IOUserClient.
+#define XE_OPAQUE(name, parent, bytes) \
+    class name : public parent { \
+        OSDeclareAbstractStructors(name) \
+        unsigned char opaque[bytes - sizeof(parent)]; \
+    }; \
+    static_assert(sizeof(name) == bytes)
+XE_OPAQUE(IOAccelDevice2, IOUserClient, 0x188);
+XE_OPAQUE(IOAccelSharedUserClient2, IOUserClient, 0x168);
+XE_OPAQUE(IOAccelSubmitter2, IOUserClient, 0x568);
+XE_OPAQUE(IOAccelCommandQueue, IOAccelSubmitter2, 0x6a8);
+#undef XE_OPAQUE

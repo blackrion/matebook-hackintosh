@@ -26,6 +26,7 @@
 			<string>0x7d558086</string>
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
+			<!-- GVA property hook reserved until media capability is verified. -->
 			<key>MetalPluginName</key>
 			<string>XeMTLDriver</string>
 		</dict>

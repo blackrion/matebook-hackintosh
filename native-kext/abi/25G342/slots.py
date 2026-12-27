@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+# Address-point offset -> (reference implementation address, Itanium suffix).
+# Return types aren't encoded in these non-template names.
+ACCEL = {
+    0x860: (0x29cde, "12tmpTotalVRAMEv"),
+    0x868: (0x24658, "18totalTextureMemoryEv"),
+    0x878: (0x23376, "14getStampMemoryEPj"),
+    0x888: (0x247e2, "15newEventMachineEv"),
+    0x998: (0x28a1e, "17createUserGPUTaskEv"),
+    0x9b0: (0x233bc, "19populateAccelConfigEP13IOAccelConfig"),
+    0x9c0: (0x24678, "15configureDeviceEP11IOPCIDevice"),
+    0x9c8: (0x246d8, "14teardownDeviceEP11IOPCIDevice"),
+    0x9d0: (0x28a14, "19createKernelGPUTaskEv"),
+    0xa00: (0x247fa, "17newDisplayMachineEv"),
+    0xa10: (0x2482a, "19newSharedUserClientEv"),
+    0xa18: (0x24842, "9newDeviceEv"),
+    0xa20: (0x2485a, "12newGLContextEv"),
+    0xa28: (0x24872, "12newCLContextEv"),
+    0xa30: (0x2488a, "10newSurfaceEv"),
+    0xa38: (0x248a2, "12new2DContextEv"),
+    0xa40: (0x248ba, "15newVideoContextEv"),
+    0xa60: (0x24912, "12newSysMemoryEv"),
+    0xa68: (0x24972, "12newVidMemoryEv"),
+    0xa70: (0x2492a, "11newResourceEv"),
+    0xa88: (0x2495a, "12newMemoryMapEv"),
+    0xae0: (0x2497a, "15newCommandQueueEv"),
+}
+CONTROL = {
+    0x850: (0xa71f8, "24vendor_doDeviceAttributeEjPmmS0_S0_P25IOExternalMethodArguments"),
+}
+QUEUE = {
+    0x960: (0x4785a, "13getOwningTaskEv"),
+    0x968: (0x47868, "10getGPUTaskEv"),
+    0x970: (0x47876, "16getOwningTaskPidEv"),
+    0x978: (0x47882, "23affectedByHardwareResetEbj"),
+    0x988: (0x47888, "27shouldHardwareCommandNoopedEv"),
+    0xa78: (0x47890, "22canSubmitCommandBufferEv"),
+    0xa80: (0x47898, "24pauseSubmitCommandBufferEv"),
+}

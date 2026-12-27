@@ -6,6 +6,7 @@ import re
 import struct
 import subprocess
 import sys
+from slots import ACCEL, CONTROL, QUEUE
 
 
 def run(*args):
@@ -77,32 +78,34 @@ def exports(path):
     return {line.split()[-1] for line in run("nm", "-gjU", path).splitlines() if line}
 
 
-def inherited_target(image, parent, offset):
-    symbol = image.slot(parent, offset)
-    # Local inline implementations have no external linkage. Keep the
-    # corresponding slots abstract until their signatures are established.
-    if symbol in {"__ZN22IOGraphicsAccelerator212tmpTotalVRAMEv",
-                  "__ZN22IOGraphicsAccelerator218totalTextureMemoryEv"}:
-        return "___cxa_pure_virtual"
-    return symbol
+def adapters(image, reference, child, entries):
+    result = {}
+    for offset, (address, suffix) in entries.items():
+        target = image.slot(reference, offset)
+        owner = "IOGraphicsAccelerator2" if offset == 0x860 else reference
+        prefix = "__ZNK" if entries is QUEUE and offset <= 0x970 else "__ZN"
+        require(target == prefix + tag(owner) + suffix and image.symbols[target] == address,
+                f"{reference}+{offset:#x}: {target} @ {address:#x}")
+        result[offset] = prefix + tag(child) + suffix
+    return result
 
 
-def inherit(image, parent, child, asm, length):
-    # Preserve compiler-emitted local overrides. Materialize inherited pointers,
-    # including pure slots, without inventing callable signatures for them.
+def inherit(image, parent, child, asm, length, replacements):
+    # Only SDK overrides and pinned private adapters may replace KDK slots.
     label = "__ZTV" + tag(child) + ":\n"
     before, rest = asm.split(label)
     table = re.match(r"(?:\s*\.quad\s+\S+\n)+", rest)[0]
     entries = table.split()
     values = entries[1::2]
-    require(values[-1] == "0" and values[:2] == ["0", "0"] and len(values[2:]) == 0x858 // 8, child + " SDK prefix")
+    require(values[-1] == "0" and values[:2] == ["0", "0"] and len(values[2:]) == (0x968 if child.startswith("XeAccel") else 0x858) // 8, child + " SDK prefix")
     base = image.symbols["__ZTV" + tag(parent)] + 16
     require(image.symbols[f"__ZTVN{tag(parent)}9MetaClassE"] == base + length, parent + " extent")
     slots = []
     for offset in range(0, length, 8):
         index = 2 + offset // 8
         local = values[index] if index < len(values) else ""
-        slots.append(local if tag(child) in local else inherited_target(image, parent, offset))
+        target = replacements.get(offset, image.slot(parent, offset))
+        slots.append(local if tag(child) in local else target)
     return before + label + "".join("\t.quad\t" + x + "\n" for x in ["0", "0"] + slots) + rest[len(table):]
 
 
@@ -131,6 +134,22 @@ def main():
     icl.check("IntelAccelerator", acc, 0x3740, 0x1f543)
     fb.check("AppleIntelFramebuffer", "IOFramebuffer", 0x9338, 0x211ce)
     fb.check("IntelFBClientControl", agdc, 0x110, 0xa59fe)
+    family.check("IOAccelDevice2", "IOUserClient", 0x188, 0xca35)
+    family.check("IOAccelSharedUserClient2", "IOUserClient", 0x168, 0x2aea1)
+    family.check("IOAccelSubmitter2", "IOUserClient", 0x568, 0x183a7, 2)
+    family.check("IOAccelCommandQueue", "IOAccelSubmitter2", 0x6a8, 0x44377)
+    family.check("IOAccelResource2", "OSObject", 0x180, 0x2108f, 2)
+    family.check("IOAccelDisplayPipe", "IOService", 0x318, 0x491a3)
+    family.expect("IOAccelResource2", 0x1b0, "6pageonEP12IOAccelEventb")
+    family.expect("IOAccelResource2", 0x1c0, "7pageoffEP12IOAccelEventbPb")
+    family.expect("IOAccelDisplayPipe", 0x980, "24framebuffer_did_power_onEv")
+    family.expect("IOAccelDisplayPipe", 0x988, "22framebuffer_terminatedEv")
+    for base in ("IOAccelDevice2", "IOAccelSharedUserClient2", "IOAccelCommandQueue"):
+        family.expect(base, 0x850, "14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv")
+    pure = {o for o in range(0, 0xaf8, 8) if family.slot(acc, o) == "___cxa_pure_virtual"}
+    require(pure == set(ACCEL) - {0x860, 0x868, 0xa10, 0xa18, 0xae0}, "17 pure accelerator slots")
+    for offset, site in [(0x860, 0x434aa), (0x868, 0x434b6)]:
+        require(family.symbols[family.slot(acc, offset)] == site, "local VRAM methods")
     for image, name in [(family, acc), (control, agdc), (graphics, "IOFramebuffer"),
                         (icl, "IntelAccelerator"), (fb, "AppleIntelFramebuffer")]:
         image.expect(name, 0x5c0, "5startEP9IOService")
@@ -145,13 +164,35 @@ def main():
     fb.expect("AppleIntelFramebuffer", 0x9c8, "19getDisplayModeCountEv")
     client = "13newUserClientEP4taskPvjPP12IOUserClient"
     family.expect(acc, 0x778, client)
+    # newUserClient: relative jump table at RIP(0x3e15b) + 0x561.
+    table = 0x3e6bc
+    for kind, entry, slot in [(5, 0x3e224, 0xa18), (6, 0x3e357, 0xa10), (8, 0x3e2fe, 0xae0)]:
+        delta, = struct.unpack_from("<i", family.data, table + 4 * kind)
+        require(table + delta == entry and
+                family.data[entry:entry + 12] == bytes.fromhex("49 8b 07 4c 89 ff ff 90") + struct.pack("<I", slot),
+                f"newUserClient type {kind} -> {slot:#x}")
     allowed = set()
     for path in [kdk / "System/Library/Kernels/kernel", gfx, family.path, control.path]:
         allowed.update(exports(path))
-    for name, parent, child, source, length in [
-            ("XeGraphics", acc, "XeGraphics", family, 0xaf8),
-            ("XeFramebuffer", agdc, "XeFBClientControl", control, 0x8a8)]:
-        asm = inherit(source, parent, child, (build / (name + ".s")).read_text(), length)
+    private = {
+        "XeGraphics": adapters(icl, "IntelAccelerator", "XeGraphics", ACCEL),
+        "XeFBClientControl": adapters(fb, "IntelFBClientControl", "XeFBClientControl", CONTROL),
+        "XeAccelCommandQueue": adapters(family, "IOAccelCommandQueue", "XeAccelCommandQueue", QUEUE),
+    }
+    for name, tables in {
+        "XeGraphics": [
+            (family, acc, "XeGraphics", 0xaf8, 0xdd8),
+            (family, "IOAccelDevice2", "XeAccelDevice", 0x9b0, 0x188),
+            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x168),
+            (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
+        "XeFramebuffer": [
+            (control, agdc, "XeFBClientControl", 0x8a8, 0x110),
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x1d0)],
+    }.items():
+        asm = (build / (name + ".s")).read_text()
+        for source, parent, child, length, _ in tables:
+            if child != "XeFramebuffer":
+                asm = inherit(source, parent, child, asm, length, private.get(child, {}))
         output = build / (name + ".inherited.s")
         output.write_text(asm)
         bundle = build / (name + ".kext/Contents")
@@ -172,28 +213,47 @@ def main():
         undefined = set(run("nm", "-ju", binary).split())
         require(undefined and not undefined - allowed, sorted(undefined - allowed))
         print(f"{name}: {len(undefined)} imports resolved")
-        for cls, base, size in ([(child, parent, 0xdd8)] if name == "XeGraphics" else
-                               [(child, parent, 0x110), (name, "IOFramebuffer", 0x1d0)]):
+        require(struct.unpack_from("<I", result.data, 12)[0] == 0xb, "MH_KEXT_BUNDLE")
+        require("cxa_pure_virtual" not in run("nm", binary), name + " pure virtual")
+        print(f"{name}: MH_KEXT_BUNDLE, zero pure virtual references")
+        for image, base, cls, extent, size in tables:
             result.check(cls, base, size)
             result.expect(cls, 0x5c0, "5startEP9IOService")
             result.expect(cls, 0x5c8, "4stopEP9IOService")
-        if name == "XeGraphics":
-            result.expect(name, 0x778, client)
-        tables = [(source, parent, child, length)]
-        if name == "XeFramebuffer":
-            tables.append((graphics, "IOFramebuffer", name, 0xaf8))
-        for image, base, cls, extent in tables:
-            overrides = {0, 8, 0x38, 0x5c0, 0x5c8}
+            alloc = f"__ZNK{tag(cls)}9MetaClass5allocEv"
+            require(result.pointer(result.symbols[f"__ZTVN{tag(cls)}9MetaClassE"] + 16 + 0x88) == alloc
+                    and alloc in result.symbols, cls + " allocator")
+            body = result.asm.split(alloc + ":", 1)[1].split("retq", 1)[0]
+            require(f"${size:#x}, %edi" in body and "__ZN8OSObjectnwEm" in body and
+                    f"__ZN{tag(base)}C2EPK11OSMetaClass" in body, cls + " concrete allocation")
+            overrides = {
+                0: "D1Ev", 8: "D0Ev", 0x38: "12getMetaClassEv",
+                0x5c0: "5startEP9IOService", 0x5c8: "4stopEP9IOService",
+            }
             if cls == "XeGraphics":
-                overrides.update((0x688, 0x778))
+                overrides.update({0x688: "11getWorkLoopEv", 0x778: client})
             elif cls == "XeFramebuffer":
-                overrides.update((0x9a8, *range(0x9c0, 0x9f8, 8)))
+                overrides.update({
+                    0x9a8: "16getApertureRangeEi",
+                    0x9c0: "15getPixelFormatsEv",
+                    0x9c8: "19getDisplayModeCountEv",
+                    0x9d0: "15getDisplayModesEPi",
+                    0x9d8: "28getInformationForDisplayModeEiP24IODisplayModeInformation",
+                    0x9e0: "29getPixelFormatsForDisplayModeEii",
+                    0x9e8: "19getPixelInformationEiiiP18IOPixelInformation",
+                    0x9f0: "21getCurrentDisplayModeEPiS0_",
+                })
             for offset in range(0, extent, 8):
                 actual = result.slot(cls, offset)
-                if offset in overrides:
-                    require(tag(cls) in actual, f"{cls}+{offset:#x}: missing override")
+                if offset in private.get(cls, {}):
+                    require(actual == private[cls][offset] and actual in result.symbols,
+                            f"{cls}+{offset:#x}: {actual}")
+                elif offset in overrides:
+                    prefix = "__ZNK" if offset in (0x38, 0x688) else "__ZN"
+                    require(actual == prefix + tag(cls) + overrides[offset] and actual in result.symbols,
+                            f"{cls}+{offset:#x}: {actual}")
                 else:
-                    require(actual == inherited_target(image, base, offset),
+                    require(actual == image.slot(base, offset),
                             f"{cls}+{offset:#x}: {actual}")
                 require((actual == "0") == (offset == extent - 8), f"{cls} terminator")
             print(f"{cls}: {extent // 8 - 1} slots and terminator verified")

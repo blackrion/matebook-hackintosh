@@ -14,7 +14,7 @@ for n in XeGraphics XeFramebuffer; do
         -DKERNEL -nostdinc -isystem "$sdk/System/Library/Frameworks/Kernel.framework/Headers" \
         -isystem "$(clang -print-resource-dir)/include" -Iabi/25G342 -S "$n/$n.cpp" -o "build/$n.s"
 done
-python3 abi/25G342/verify.py "$K"
+python3 -B abi/25G342/verify.py "$K"
 
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
@@ -33,4 +33,14 @@ grep -F ' S _OBJC_CLASS_$_XeMTLDevice' <<< "$symbols"
 grep -F ' U _OBJC_CLASS_$_MTLIOAccelDevice' <<< "$symbols"
 xcrun clang "${flags[@]}" -fobjc-arc abi/25G342/verify_metal.m \
     -framework Foundation -framework Metal -o build/verify_metal
-build/verify_metal "$bundle"
+build/verify_metal "$bundle" 25G342
+expect_failure() {
+    local expected=$1 status=0
+    shift
+    build/verify_metal "$@" || status=$?
+    [[ "$status" == "$expected" ]] || { echo "Expected $expected, got $status" >&2; exit 1; }
+}
+expect_failure 64
+expect_failure 64 "" 25G342
+expect_failure 65 "$bundle" 25G341
+echo "Invalid arguments and wrong system build rejected"

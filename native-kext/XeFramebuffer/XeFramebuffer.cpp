@@ -27,13 +27,19 @@ static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer));
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 class XeFBClientControl final : public AppleGraphicsDeviceControl {
-    OSDeclareAbstractStructors(XeFBClientControl)
+    OSDeclareDefaultStructors(XeFBClientControl)
 public:
     bool start(IOService *) override { return false; }
     void stop(IOService *) override {}
+    IOReturn vendor_doDeviceAttribute(unsigned int, unsigned long *, unsigned long,
+                                      unsigned long *, unsigned long *, IOExternalMethodArguments *);
 };
+IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int, unsigned long *, unsigned long,
+                                                     unsigned long *, unsigned long *, IOExternalMethodArguments *) {
+    return kIOReturnUnsupported;
+}
 static_assert(sizeof(XeFBClientControl) == sizeof(AppleGraphicsDeviceControl));
-OSDefineMetaClassAndAbstractStructors(XeFBClientControl, AppleGraphicsDeviceControl)
+OSDefineMetaClassAndStructors(XeFBClientControl, AppleGraphicsDeviceControl)
 extern "C" {
 KMOD_EXPLICIT_DECL(org.hacktion.XeFramebuffer, "0.1.0", nullptr, nullptr)
 }
