@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     printf("AIR=%u/%zu NIR=%u/%zu ISA=%u/%zu VS=%u\n", air, lib.function_count, nir, lib.function_count, isa, lib.function_count, vs);
     printf("7D55 ISA VS=%u/%u FS=%u/%u\n",vs_isa,vs,isa-vs_isa,fs);
     bool pass = air == lib.function_count && nir == isa &&
-                (fixture ? isa == 1 : vs == 7 && fs == 24 && vs_isa == 7 && isa >= 24);
+                (fixture ? isa == 1 : vs == 7 && fs == 24 && vs_isa == 7 && isa == 31);
     nm_metallib_dispose(&lib);
     free(data);
     return !audit_passed(audit_loaded_images()) || !pass;

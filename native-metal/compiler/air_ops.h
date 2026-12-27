@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "compiler/nir/nir_builtin_builder.h"
 
 // AIR64 allocation size and alignment. Packed structures have no inter-field
 // padding. A three-lane vector occupies the allocation of a four-lane vector.
@@ -90,6 +91,11 @@ static nir_def *compare(nir_builder *b, unsigned pred, nir_def *x, nir_def *y) {
 static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
                           nir_def *x, nir_def *y, nir_def *z) {
     if (!x || (n >= 2 && !y) || (n >= 3 && !z)) return NULL;
+    if ((n >= 2 && x->bit_size != y->bit_size) || (n >= 3 && x->bit_size != z->bit_size)) return NULL;
+    if (n == 1 && (!strcmp(name,"air.convert.f.f32.u.i32") ||
+                   !strcmp(name,"air.convert.f.v2f32.u.v2i32"))) return nir_u2f32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v2f16.u.v2i32")) return nir_u2f16(b,x);
+    if (n == 1 && !strcmp(name,"air.abs.s.i32")) return nir_iabs(b,x);
     char suffix[16];
     if (x->num_components == 1) snprintf(suffix, sizeof(suffix), ".f%u", x->bit_size);
     else snprintf(suffix, sizeof(suffix), ".v%uf%u", x->num_components, x->bit_size);
@@ -102,8 +108,20 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
             snprintf(conversion,sizeof(conversion),"air.convert.f.v%uf%u.f%s",x->num_components,to,suffix);
         if (!strcmp(name,conversion)) return nir_f2fN(b,x,to);
     }
-    if (n == 1 && !strcmp(name, "air.convert.f.f32.s.i32")) return nir_i2f32(b,x);
-    if (n == 1 && (!strcmp(name,"air.all.v3i1") || !strcmp(name,"air.any.v4i1"))) {
+    if (n == 1 && (!strcmp(name,"air.convert.f.f32.s.i32") ||
+                   !strcmp(name,"air.convert.f.v2f32.s.v2i32"))) return nir_i2f32(b,x);
+    if (n == 1 && (!strcmp(name,"air.convert.f.f32.u.i1") ||
+                   !strcmp(name,"air.convert.f.v3f32.u.v3i1"))) return nir_b2f32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.v3f16.u.v3i1")) return nir_b2f16(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.u.i1.f.f32")) return nir_fneu_imm(b,x,0);
+    if (n == 1 && (!strcmp(name,"air.convert.s.i32.f.f32") ||
+                   !strcmp(name,"air.convert.s.i32.f.f16") ||
+                   !strcmp(name,"air.convert.s.v2i32.f.v2f32"))) return nir_f2i32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.u.v2i32.f.v2f32")) return nir_f2u32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.f16.s.i32")) return nir_i2f16(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.f16.u.i8")) return nir_u2f16(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.f.f32.u.i8")) return nir_u2f32(b,x);
+    if (n == 1 && (!strcmp(name,"air.all.v2i1") || !strcmp(name,"air.all.v3i1") || !strcmp(name,"air.any.v4i1"))) {
         nir_def *r = nir_channel(b,x,0);
         for (unsigned i = 1; i < x->num_components; i++)
             r = name[5] == 'l' ? nir_iand(b,r,nir_channel(b,x,i)) : nir_ior(b,r,nir_channel(b,x,i));
@@ -111,13 +129,22 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     }
 #define MATCH(op, argc) (n == argc && !strncmp(name,"air." op, sizeof("air." op)-1) && \
                          !strcmp(name+sizeof("air." op)-1,suffix))
+    if (MATCH("fwidth",1))
+        return nir_fadd(b,nir_fabs(b,nir_ddx(b,x)),nir_fabs(b,nir_ddy(b,x)));
+    if (MATCH("dfdx",1)) return nir_ddx(b,x);
+    if (MATCH("dfdy",1)) return nir_ddy(b,x);
+    if (MATCH("fast_atan2",2)) return nir_atan2(b,x,y);
+    if (MATCH("mix",3)) return nir_flrp(b,x,y,z);
+    if (MATCH("fast_floor",1) || MATCH("floor",1)) return nir_ffloor(b,x);
+    if (MATCH("fast_log2",1) || MATCH("log2",1)) return nir_flog2(b,x);
+    if (MATCH("fast_exp2",1) || MATCH("exp2",1)) return nir_fexp2(b,x);
     if (MATCH("dot",2)) return nir_fdot(b,x,y);
-    if (MATCH("fast_rsqrt",1)) return nir_frsq(b,x);
-    if (MATCH("fast_sqrt",1)) return nir_fsqrt(b,x);
-    if (MATCH("fast_pow",2)) return nir_fpow(b,x,y);
-    if (MATCH("fast_fract",1)) return nir_ffract(b,x);
+    if (MATCH("fast_rsqrt",1) || MATCH("rsqrt",1)) return nir_frsq(b,x);
+    if (MATCH("fast_sqrt",1) || MATCH("sqrt",1)) return nir_fsqrt(b,x);
+    if (MATCH("fast_pow",2) || MATCH("pow",2)) return nir_fpow(b,x,y);
+    if (MATCH("fast_fract",1) || MATCH("fract",1)) return nir_ffract(b,x);
     if (MATCH("sign",1)) return nir_fsign(b,x);
-    if (MATCH("fast_saturate",1)) return nir_fsat(b,x);
+    if (MATCH("fast_saturate",1) || MATCH("saturate",1)) return nir_fsat(b,x);
     if (MATCH("fast_fabs",1) || MATCH("fabs",1)) return nir_fabs(b,x);
     if (MATCH("fast_fmax",2) || MATCH("fmax",2)) return nir_fmax(b,x,y);
     if (MATCH("fast_fmin",2) || MATCH("fmin",2)) return nir_fmin(b,x,y);

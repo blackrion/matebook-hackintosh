@@ -194,6 +194,8 @@ typedef struct {
     uint32_t const_cur_type;
     // Body order excludes declarations. Initializers may precede the entry.
     unsigned bodies[256], body_count, next_body;
+    bitreader_t body[256];
+    unsigned body_width[256];
     bool decoded_kernel_body;
 
     char *err;
@@ -472,7 +474,9 @@ static bool handle_metadata_record(decoder_t *d, uint32_t code, const uint64_t *
 static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *ops, uint32_t nops) {
     uint32_t cur = d->mod->value_count;
     if (code == 1) {
-        return nops == 1 && ops[0] && ops[0] <= 4096;
+        if (nops != 1 || !ops[0] || ops[0] > 4096) return false;
+        d->mod->block_count = ops[0];
+        return true;
     }
     if (code == 11) {
         if (nops != 1 && nops != 3) return false;
@@ -688,7 +692,11 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
 
             if (sub_id == BC_BLK_FUNCTION) {
                 if (d->next_body >= d->body_count) { ok = false; break; }
-                unsigned id = d->bodies[d->next_body++];
+                unsigned index = d->next_body++;
+                unsigned id = d->bodies[index];
+                d->body[index] = *br;
+                d->body[index].end = sub_end;
+                d->body_width[index] = new_aw;
                 if (d->air_kernel_md_count) {
                     unsigned n = d->air_kernel_md_nodes[0];
                     if (n >= d->md_count || !d->md[n].ref_count) { ok = false; break; }
@@ -834,6 +842,11 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                 push_value(d, d->const_cur_type, true, sv);
             } else if (code == 6 && nops == 1) {
                 push_value(d, d->const_cur_type, true, (uint32_t)d->ops[0]);
+            } else if (code == 20) {
+                // Inbounds constant GEP. Preserve its SSA slot as unresolved
+                // until a global address is supplied by the host.
+                if (nops < 3 || !(nops & 1)) { ok = false; break; }
+                push_value(d, d->const_cur_type, false, 0);
             } else if (code == 11) {
                 // Module constant expression cast. Preserve numbering, never fold as zero.
                 unsigned id = push_value(d, d->const_cur_type, false, 0);
@@ -907,7 +920,10 @@ static bool parse_air_entry_metadata(decoder_t *d) {
             d->md[fn - 1].val_id != d->mod->kernel_fn_val_id) return false;
         if (d->mod->stage != NM_AIR_STAGE_KERNEL) {
             uint32_t list = d->md_refs[kn->ref_start + 1];
-            if (!list || list > d->md_count || !d->md[list - 1].ref_count) return false;
+            if (!list || list > d->md_count || !d->md[list-1].ref_count) {
+                dec_err(d,"missing stage outputs");
+                return false;
+            }
             uint32_t field = d->md_refs[d->md[list - 1].ref_start];
             if (!field || field > d->md_count || !d->md[field - 1].ref_count) return false;
             const md_node_t *output = &d->md[field - 1];
@@ -918,25 +934,31 @@ static bool parse_air_entry_metadata(decoder_t *d) {
             if (count > 16) return false;
             d->mod->varying_count = vs ? count : 0;
             d->mod->color_count = vs ? 0 : count + 1;
-            for (unsigned j = 1; !vs && j <= count; j++) {
+            if (!vs && count >= 8) return false;
+            unsigned used = 0;
+            for (unsigned j = 0; !vs && j <= count; j++) {
                 unsigned id = d->md_refs[d->md[list-1].ref_start+j];
                 if (!id || id > d->md_count) return false;
                 const md_node_t *node = d->md + id - 1;
                 int64_t index;
                 if (node->ref_count < 2 || !md_is_str(d,d->md_refs[node->ref_start],"air.render_target") ||
-                    !md_get_i64(d,d->md_refs[node->ref_start+1],&index) || index != j) return false;
+                    !md_get_i64(d,d->md_refs[node->ref_start+1],&index) ||
+                    index < 0 || index >= 8 || (used & (1u << index))) return false;
+                used |= 1u << index;
+                d->mod->color_slot[j] = index;
             }
             for (unsigned j = 0; vs && j < count; j++) {
                 uint32_t id = d->md_refs[d->md[list - 1].ref_start + j + 1];
                 if (!id || id > d->md_count) return false;
                 const md_node_t *node = &d->md[id - 1];
+                if (node->ref_count && md_is_str(d,d->md_refs[node->ref_start],"air.function_constant")) {
+                    dec_err(d,"function-constant vertex output");
+                    return false;
+                }
                 if (node->ref_count < 2 ||
                     !md_is_str(d, d->md_refs[node->ref_start], "air.vertex_output") ||
                     !semantic(d, d->md_refs[node->ref_start+1], d->mod->outputs[j])) return false;
             }
-            int64_t rt;
-            if (!vs && (output->ref_count < 2 ||
-                !md_get_i64(d, d->md_refs[output->ref_start + 1], &rt) || rt != 0)) return false;
         }
         uint32_t args_md1 = d->md_refs[kn->ref_start + 2];
         if (args_md1 == 0 || args_md1 > d->md_count) continue;
@@ -971,12 +993,16 @@ static bool parse_air_entry_metadata(decoder_t *d) {
                 if (md_is_str(d, tok, "air.render_target")) {
                     int64_t index;
                     if (j+1 >= an->ref_count ||
-                        !md_get_i64(d,d->md_refs[an->ref_start+j+1],&index) || index != 0) return false;
+                        !md_get_i64(d,d->md_refs[an->ref_start+j+1],&index) ||
+                        index < 0 || index >= 8) return false;
+                    arg.buffer_index = index;
                     arg.kind = NM_ARG_TARGET;
                 } else if (md_is_str(d, tok, "air.vertex_input")) {
                     arg.kind = NM_ARG_ATTRIBUTE;
                 } else if (md_is_str(d, tok, "air.vertex_id")) {
                     arg.kind = NM_ARG_VERTEX_ID;
+                } else if (md_is_str(d, tok, "air.instance_id")) {
+                    arg.kind = NM_ARG_INSTANCE_ID;
                 } else if (md_is_str(d, tok, "air.position")) {
                     arg.kind = NM_ARG_POSITION;
                 } else if (md_is_str(d, tok, "air.fragment_input")) {
@@ -995,6 +1021,11 @@ static bool parse_air_entry_metadata(decoder_t *d) {
                     uint32_t name = d->md_refs[an->ref_start + j + 1];
                     resource_type = (arg.kind == NM_ARG_TEXTURE &&
                                      (md_is_str(d, name, "texture2d<float, sample>") ||
+                                      md_is_str(d, name, "texture2d<uint, sample>") ||
+                                      md_is_str(d, name, "texture2d<float, read>") ||
+                                      md_is_str(d, name, "texture2d<half, read>") ||
+                                      md_is_str(d, name, "texture2d<float, write>") ||
+                                      md_is_str(d, name, "texture2d<half, write>") ||
                                       md_is_str(d, name, "texture2d<half, sample>") ||
                                       md_is_str(d, name, "texture1d_array<float, sample>") ||
                                       md_is_str(d, name, "texture3d<float, sample>") ||
@@ -1033,6 +1064,53 @@ static bool parse_air_entry_metadata(decoder_t *d) {
     return false;
 }
 
+// Decode after STRTAB resolution. Walking the growing list also discovers
+// nested calls, irrespective of definition order. Decode each body once.
+static bool decode_helpers(decoder_t *d) {
+    nm_air_module_t *root = d->mod;
+    if (d->next_body != d->body_count) return false;
+    if (d->body_count <= 1) return true;
+    root->helpers = calloc(d->body_count, sizeof(*root->helpers));
+    if (!root->helpers) return false;
+    bool seen[256] = {0};
+    for (unsigned k = 0; k <= root->helper_count; k++) {
+        const nm_air_module_t *caller = k ? &root->helpers[k-1] : root;
+        for (unsigned i = 0; i < caller->inst_count; i++) {
+            const nm_bc_inst_t *call = &caller->insts[i];
+            if (call->kind != NM_OP_CALL) continue;
+            unsigned j = 0;
+            while (j < d->body_count && d->bodies[j] != call->subop) j++;
+            if (j == d->body_count || seen[j]) continue;
+            if (call->subop == root->kernel_fn_val_id || call->subop >= root->first_param_val_id)
+                return false;
+            seen[j] = true;
+            nm_air_module_t *h = &root->helpers[root->helper_count++];
+            h->types = root->types;
+            h->type_count = root->type_count;
+            h->func_params = root->func_params;
+            h->func_param_count = root->func_param_count;
+            h->stage = root->stage;
+            h->kernel_fn_val_id = call->subop;
+            h->kernel_fn_type_id = root->values[call->subop].type_id;
+            const nm_bc_type_t *ft = &h->types[h->kernel_fn_type_id];
+            h->kernel_param_count = ft->param_count;
+            h->first_param_val_id = h->value_count = root->first_param_val_id;
+            h->values = calloc(h->value_count, sizeof(*h->values));
+            if (!h->values) return false;
+            memcpy(h->values, root->values, h->value_count * sizeof(*h->values));
+            d->mod = h;
+            d->val_cap = h->value_count;
+            d->inst_cap = 0;
+            for (unsigned p = 0; p < ft->param_count; p++)
+                if (!push_value(d, h->func_params[ft->param_start+p], false, 0)) return false;
+            if (!walk_block(d, &d->body[j], d->body_width[j], BC_BLK_FUNCTION, true))
+                return false;
+            d->mod = root;
+        }
+    }
+    return true;
+}
+
 bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
                       nm_air_module_t *out, char *err, size_t err_cap) {
     memset(out, 0, sizeof(*out));
@@ -1068,6 +1146,7 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
         ok = false;
     }
 
+    if (ok) ok = decode_helpers(&d);
     for (int i = 0; i < 32; ++i) free(d.blockinfo[i].items);
     free(d.md);
     free(d.md_refs);
@@ -1083,6 +1162,11 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
 
 void nm_air_module_dispose(nm_air_module_t *mod) {
     if (!mod) return;
+    for (unsigned i = 0; i < mod->helper_count; i++) {
+        free(mod->helpers[i].values);
+        free(mod->helpers[i].insts);
+    }
+    free(mod->helpers);
     free(mod->types);
     free(mod->func_params);
     free(mod->args);

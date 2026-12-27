@@ -93,27 +93,12 @@ run_stage1() {
     local exe=$1 library=$2 prefix=$3 status
     audit_stage1 "$exe" "$prefix"
     ./hacktion counters | tee "$out/${prefix}before.txt"
+    export NM_COUNTER_BASE="$out/${prefix}before.txt"
+    python3 native-metal/tests/check_counters.py "$NM_COUNTER_BASE" "$NM_COUNTER_BASE"
     status=0
     "$exe" "${@:4}" "$library" || status=$?
     ./hacktion counters | tee "$out/${prefix}after.txt"
-    python3 - "$out/${prefix}before.txt" "$out/${prefix}after.txt" <<'PY'
-import re, sys
-
-def diagnostics(path):
-    text = open(path).read()
-    if not re.search(r'\bdispatch_faults=0x0\b', text):
-        sys.exit(f"{path}: missing or nonzero dispatch_faults")
-    values = dict(re.findall(r'\b(stall|hang):(\d+)/\d+', text))
-    if len(values) != 2:
-        sys.exit(f"{path}: missing boot diagnostics")
-    irq = re.search(r'\bmissed_irq=(\d+)\b', text)
-    if not irq:
-        sys.exit(f"{path}: missing missed_irq")
-    values['missed_irq'] = irq[1]
-    return values
-
-if diagnostics(sys.argv[1]) != diagnostics(sys.argv[2]):
-    sys.exit("Boot hang/stall or missed_irq counts changed")
-PY
+    python3 native-metal/tests/check_counters.py "$NM_COUNTER_BASE" "$out/${prefix}after.txt"
+    unset NM_COUNTER_BASE
     return "$status"
 }

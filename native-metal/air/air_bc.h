@@ -37,7 +37,7 @@ typedef enum {
     NM_ARG_THREAD_POSITION_IN_GRID,
     NM_ARG_THREADGROUP_POSITION_IN_GRID,
     NM_ARG_THREAD_POSITION_IN_THREADGROUP,
-    NM_ARG_VERTEX_ID,
+    NM_ARG_VERTEX_ID, NM_ARG_INSTANCE_ID,
     NM_ARG_POSITION,
     NM_ARG_VARYING, NM_ARG_TEXTURE, NM_ARG_SAMPLER,
 } nm_air_arg_kind_t;
@@ -87,7 +87,7 @@ typedef struct {
     uint32_t lanes[4]; // Raw bits, including FP32 constants
 } nm_bc_value_t;
 
-typedef struct {
+typedef struct nm_air_module {
     nm_air_stage_t stage;
     char kernel_name[128];
     nm_bc_type_t *types;
@@ -101,6 +101,7 @@ typedef struct {
     uint32_t first_param_val_id; // SSA value ID of param 0 inside FUNCTION_BLOCK
 
     char outputs[16][96];
+    unsigned color_slot[8];
     unsigned varying_count, color_count;
     nm_air_arg_t *args;
     uint32_t arg_count;
@@ -110,6 +111,11 @@ typedef struct {
 
     nm_bc_inst_t *insts;
     uint32_t inst_count;
+    uint32_t block_count;
+    // Entry owns the reachable bodies. Each borrows its type tables and
+    // has an independent function-local SSA namespace.
+    struct nm_air_module *helpers;
+    unsigned helper_count;
 } nm_air_module_t;
 
 // Decode an unwrapped AIR LLVM bitcode buffer (starting with "BC\xC0\xDE") for `entry_name`

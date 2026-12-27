@@ -23,7 +23,7 @@ static bool compile_library(const char *path, bool textured, bool layers, nm_ren
             (i ? "tex_fs" : "tex_vs") : (i ? "tri_fs" : "tri_vs"));
         ok = f && f->stage == i && nm_air_bc_decode(f->bitcode, f->bitcode_size,
                     f->name, &m[i], err, sizeof(err)) && m[i].stage == i;
-        if (ok) printf("AIR %s: %u instructions\n", f->name, m[i].inst_count);
+        if (ok) printf("AIR %s: %u instructions, %u helpers\n", f->name, m[i].inst_count, m[i].helper_count);
     }
     if (ok && layers) {
         unsigned mask = 0;
@@ -102,6 +102,12 @@ typedef struct {
     void (*uniforms)(uint8_t *, unsigned);
     unsigned draws;
 } scene;
+
+// A scene can submit several draws between the outer script snapshots.
+static bool counters_unchanged(void) {
+    return !getenv("NM_COUNTER_BASE") ||
+        system("python3 native-metal/tests/check_counters.py \"$NM_COUNTER_BASE\"") == 0;
+}
 
 static int submit(const uint8_t *image, bool textured, bool tiled, const scene *test) {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXe"));
@@ -193,11 +199,13 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
             sync[1] = 0;
             cpu_clflush_range(sync, 64);
         }
+        if (!counters_unchanged()) goto done;
         if (xe_ioctl(DRM_IOCTL_XE_EXEC, &ex)) { perror("EXEC"); goto done; }
         int rc = xe_ioctl(DRM_IOCTL_XE_WAIT_USER_FENCE, &wait);
         if (rc) perror("WAIT_USER_FENCE");
         cpu_clflush_range(sync, 64);
         printf("draw=%u user_fence=0x%llx postsync=0x%llx\n", draw, sync[0], sync[1]);
+        if (!counters_unchanged()) goto done;
         if (rc || sync[0] != uf.timeline_value || sync[1] != POST) goto done;
     }
     {

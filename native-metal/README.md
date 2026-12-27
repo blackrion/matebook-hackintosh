@@ -169,3 +169,50 @@ c=129、d=96 时，k=3、2、1 实测分别为 517、377、236。全不透明时
 开发中一次六顶点动态索引实验写入 PostSync，但 user fence 返回 EIO。驱动记有一次队列重置、一次 CAT 错误，dispatch_faults 从 0x0 变为 0x2，tlb/bind/irqw 从 1/2/1 自动回退至 0/0/0。具体触发原因未确认。提交版本使用两次固定地址绘制。没有清除标志、修改系统策略或重启。
 
 最终按 skylight、compute、render、textured 顺序回归。10 次新提交全部完成，user fence 成功数 47→57，队列重置保持 1，CAT 错误保持 1，missed_irq=0，fallback=21，stall=0/7，hang=0/4，dispatch_faults=0x2→0x2。向量 4096/4096、三角形和两种纹理目标各 65536/65536，Python 引用与资产检查 7/7。四个真机脚本均因原有非零故障门禁退出 1。仍需在机主手动重启后的正常调度状态下重验，当前结果仅覆盖回退状态。
+
+## Stage 1.2e 模块内调用与系统库覆盖率
+
+2026-12-27，25G342 本机系统库，只读离线编译。下面的结果取代 1.2d 的入口覆盖率。每项均按导出名和阶段解码，图形入口在 Mesa 结构化前后各做一次 NIR 校验。ISA 以 7D55 后端返回非空机器码为准。
+
+| 系统库 | 入口 | AIR | NIR | Xe-LPG ISA |
+|---|---|---:|---:|---:|
+| SkyLight | VS | 7/7 | 7/7 | 7/7 |
+| SkyLight | FS | 24/24 | 24/24 | 24/24 |
+| SkyLight | 合计 | 31/31 | 31/31 | 31/31 |
+| QuartzCore | VS | 29/37 | 29/37 | 29/37 |
+| QuartzCore | FS | 108/119 | 108/119 | 108/119 |
+| QuartzCore | CS | 13/24 | 0/24 | 0/24 |
+| QuartzCore | 合计 | 150/180 | 137/180 | 137/180 |
+| 其中 imageblock | CS 子集 | 6/16 | 0/16 | 0/16 |
+
+[解码器](air/air_bc.c)按定义顺序记录 FUNCTION_BLOCK 的位范围。字符串表就绪后，从入口沿直接调用逐层解码，每个可达函数只解码一次。各函数共享类型表，分别保存参数、局部常量、SSA 指令和基本块。[图形编译器](compiler/air_render.c)在调用点展开，传递 SSA 值、结构字段、纹理和采样器绑定，按真实前驱出口补齐 PHI 回边。按逆后序排列基本块后交给 Mesa 的 nir_lower_goto_ifs 处理嵌套循环和分支。每个入口最多 16 层调用帧（含入口）、100000 条展开指令。当前支持单个返回块，可位于循环体之前。递归超限、未知调用和不支持的控制流显式失败。
+
+SkyLight 原有七个失败入口均生成 ISA，覆盖三个 Shadow 模糊、UberComposite、两种 Lanczos 和 BlurComposite。补齐 1D 数组采样、导数、discard、mix、整数及布尔转换。保留 1.2d 的宿主全局量和独立 VUE 约定。未运行系统库初始化器，未验证实际 WindowServer 管线链接、系统 shader 像素或白果对照。
+
+[QuartzCore 评测器](tests/test_quartzcore_corpus.c)读取 default.metallib 的大端 FAT 目录，只解析 AIR64 直接切片。按模块内 imageblock 字符串单独标记 16 项，仍逐项尝试解码和编译。CS 调用计算后端，离线工作组假设为 32×1×1。按首个失败位置归类，每项只计一次。首轮补齐的共性缺口包括 half 顶点属性与插值、ushort 顶点及实例 ID、fwidth 和显式 LOD/偏移采样，另支持多目标槽号、帧缓冲读回、纹理尺寸及整数坐标读取。
+
+非 imageblock 通过 137/164。其余 27 项为 ALLOCA 5、SWITCH 4、含前向引用的 SHUFFLEVECTOR 4、CS EXTRACTELEMENT 3、CS 多索引 GEP 2、VSELECT 2、函数常量控制的顶点输出 2、无颜色输出的写纹理片元 2、CS 转换与读采样器各 1、CALL 解码 1。imageblock 中 10 项停在 FUNCTION_BLOCK record 58，另 6 项在计算转换阶段失败。日志目录为 `/tmp/native-metal-proto/skylight/`，分别查看 `corpus.log` 和 `quartzcore.log`。
+
+### 复现与真机验收
+
+从仓库根目录执行。前两条只做离线编译，第三条仅验证辅助函数样例及批处理。
+
+```sh
+./native-metal/scripts/build_stage1_skylight.sh --offline
+./native-metal/scripts/build_stage1_corpus.sh
+./native-metal/scripts/build_stage1_helper.sh --offline
+```
+
+真机脚本默认要求 dispatch_faults 为 0。仅本次已知历史故障为 0x2 的启动使用以下命令。每项都核对实际值，变化或缺失立即失败。每次 RCS0 绘制前后另采样，与脚本起点比较。CCS0 脚本每次仅一次提交。stall 与 hang 取本次启动计数，斜线后是滚动 24 小时历史。
+
+```sh
+for kind in compute render textured skylight helper; do
+    NM_EXPECT_DISPATCH_FAULTS=0x2 ./native-metal/scripts/build_stage1_${kind}.sh || break
+done
+```
+
+[三点滤波](tests/helper_blur.metal)有两层 noinline 调用。测试确认 tex_fs 调用 blur，blur 三次调用 tap，并用临时自调用反例验证深度限制。真机重新解码原文件，RCS0 对 128×128 RGBA8 源执行横向 [1,2,1]/4 滤波和绿色减半。[CPU 参考](tests/test_helper_live.c)用整数计算 clamp 边界与通道值，逐像素检查 256×256 目标，包含三角形内 4096 点和背景 61440 点。线性 BGRA8 IOSurface 与 RGB10A2 Tile4 UMA 均为 65536/65536，零误差。Tile4 此项使用独立 UMA 缓冲区。
+
+最终回归按 compute、render、textured、skylight、helper、corpus 顺序运行，六个脚本均退出 0。user fence 成功计数依次为 64→65→66→68→74→76，最后的 corpus 仅离线编译。12 次提交前后 dispatch_faults=0x2→0x2、missed_irq=0→0、hang=0/4→0/4、stall=0/7→0/7，四项增量均为 0。fallback=21，tlb/bind/irqw=0/0/0，全程处于原有回退状态。相同故障位再次置位无法仅凭 sticky 位判断。
+
+向量 4096/4096，三角形、纹理、双层合成及量化探针各目标 65536/65536。严格编译、otool、nm、dyld 映像审计及引用与资产单测 7/7 均通过。系统 libllvm-flatbuffers.dylib 仍按既有规则单独记录。此轮未改系统组件、引导或电源策略。

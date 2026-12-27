@@ -13,6 +13,7 @@ extern "C" {
 
 typedef struct {
     uint8_t *binary;            // Heap-allocated Intel Xe-LPG (12.70) EU machine code
+    bool validated;
     uint32_t binary_size;       // Total bytes in `binary`
     uint32_t prog_offset;       // Entry offset for chosen SIMD variant
     uint32_t simd_size;         // 8, 16, or 32

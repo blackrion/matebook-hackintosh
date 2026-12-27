@@ -153,7 +153,11 @@ static nir_shader *build_nir_from_air(const nm_air_module_t *mod,
             break;
         }
         case NM_OP_GEP: {
-            if (in->count != 1) { ok = false; break; }
+            if (in->count != 1) {
+                if (err && err_cap) snprintf(err,err_cap,"CS multi-index GEP");
+                ok = false;
+                break;
+            }
             nir_def *base = (in->op0 < mod->value_count) ? val_map[in->op0] : NULL;
             nir_def *idx  = (in->op1 < mod->value_count) ? val_map[in->op1] : NULL;
             if (!base || !idx) { ok = false; break; }
@@ -224,7 +228,14 @@ static nir_shader *build_nir_from_air(const nm_air_module_t *mod,
                              .align_offset = 0);
             break;
         }
-        default: ok = false; break;
+        default:
+            if (err && err_cap) {
+                if (in->kind == NM_OP_EXTRACT_ELEMENT) snprintf(err,err_cap,"CS EXTRACTELEMENT");
+                else if (in->kind == NM_OP_CALL) snprintf(err,err_cap,"CS CALL %s",mod->values[in->subop].name);
+                else snprintf(err,err_cap,"CS unsupported op=%u",in->kind);
+            }
+            ok = false;
+            break;
         case NM_OP_RET:
             break;
         }
@@ -287,6 +298,7 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
         glsl_type_singleton_decref();
         return false;
     }
+    out->validated = true;
     ralloc_steal(mem_ctx, nir);
 
     struct brw_nir_compiler_opts nir_opts = {0};
