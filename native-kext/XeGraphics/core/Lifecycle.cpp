@@ -9,7 +9,11 @@ bool Graphics::start(const Boot &b) {
         !parseFirmware(b.css, b.bytes, false, fw) || fw.version != 0x463500 ||
         !wake.acquire(0)) return false;
     awake = true;
+    quiesce = b.quiesce;
+    context = b.context;
+    if (b.ct) guc.attach(physical);
     if (uploadGuC(io, b.css, b.bytes, b.firmwareGGTT) &&
+        (!b.ct || (quiesce && physical.enable(io, b.ct, b.ctGGTT))) &&
         guc.registerLRC(1, b.lrcGGTT, 0) && guc.enable(1000000)) return true;
     stop();
     return false;
@@ -17,6 +21,7 @@ bool Graphics::start(const Boot &b) {
 
 bool Graphics::stop() {
     if (!awake) return true;
+    if (quiesce) quiesce(context);
     guc.reset();
     awake = false;
     return wake.release(0);
@@ -45,9 +50,25 @@ bool AddressSpace::bind(uint64_t address, uint64_t backing, uint32_t bytes, uint
     return true;
 }
 
+bool AddressSpace::importPages(uint64_t address, uint32_t bytes, void *d,
+                               uint64_t (*page)(void *, unsigned), uint32_t &id) {
+    id = 0;
+    if (handle || !d || !page || !address || !bytes || bytes > 32u*1024*1024 ||
+        (address|bytes) % PPGTT::page || address > PPGTT::limit-bytes) return false;
+    va = address;
+    while (size < bytes) {
+        auto pa = page(d, size);
+        if (!pa || !pt.map(va+size, pa, PPGTT::page)) { unbind(); return false; }
+        size += PPGTT::page;
+    }
+    if (!session.externalMethod(6, 0, 0, handle)) { unbind(); return false; }
+    id = uint32_t(handle);
+    return true;
+}
+
 bool AddressSpace::unbind() {
     while (size) {
-        unsigned chunk = size % PPGTT::large ? PPGTT::page : PPGTT::large;
+        unsigned chunk = (pt.entry(va+size-PPGTT::page) & (1u<<8)) ? PPGTT::large : PPGTT::page;
         if (!pt.unmap(va+size-chunk, chunk)) return false;
         size -= chunk;
     }
@@ -98,6 +119,20 @@ bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, ui
     return false;
 }
 
+bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stage stage) {
+    if (!stage || !device.ready() || !device.nextToken || !id || id != handle || pending ||
+        (!session.isOpen(8) && !session.open(8)) ||
+        !session.externalMethod(8, 1, id, pending)) return false;
+    token = device.nextToken++;
+    auto deadline = stage(ctx, pt.root(), token);
+    if (deadline && device.guc.schedule(token, deadline)) return true;
+    // A staged LRC tail must not be consumed after its pages are unpinned.
+    if (deadline) device.stop();
+    session.complete(pending);
+    pending = 0;
+    return false;
+}
+
 bool AddressSpace::complete(Graphics &device, uint64_t fence) {
     if (!pending || fence != token || !device.guc.retire(fence) || !session.complete(pending))
         return false;
@@ -106,7 +141,10 @@ bool AddressSpace::complete(Graphics &device, uint64_t fence) {
 }
 
 bool AddressSpace::close(Graphics &device) {
-    if (pending) device.guc.reset();
+    if (pending) {
+        if (device.quiesce) device.stop();
+        else device.guc.reset();
+    }
     session.close();
     pending = 0;
     shmem = 0;

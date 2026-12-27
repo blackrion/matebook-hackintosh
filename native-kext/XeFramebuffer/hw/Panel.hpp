@@ -5,6 +5,12 @@
 namespace xe {
 // Pipe A only. The link owner supplies the measured pixel clock, an
 // established 10-bit SST mode, watermarks and a pinned Tile4 mapping.
+struct IdleWindow {
+    // Revalidate on each idle window after link training/modeset/resume.
+    bool psr2Ready, sinkConfigured, fencesDone, clean, auxIdle, fixedRefresh;
+    bool dmcLoaded, watermarks, wellsReleased, wakeBudget;
+    unsigned dc; // 0, 5, 6
+};
 class Panel {
     XeMMIO io;
     struct State { uint32_t ctl, stride, size, pos, offset, color, surface; };
@@ -12,10 +18,18 @@ class Panel {
     uint32_t frame = 0, target = 0;
     bool pending = false, restoring = false;
     void program(State);
+    bool requested = false;
+    unsigned dcRequest = 0;
 public:
     enum class Result { Idle, Pending, Latched, Restoring, Restored, Fault };
     explicit Panel(XeMMIO mmio) : io(mmio) {}
     Panel(const Panel &) = delete;
+    bool idle(const IdleWindow &);
+    bool activity();
+    bool psrRequested() const { return requested; }
+    unsigned dcRequested() const { return dcRequest; }
+    enum class FBC { Active, Blocked10Bit, NeedsValidation };
+    FBC compression();
     bool arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz);
     Result vblank(bool expired);
 };

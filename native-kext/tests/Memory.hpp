@@ -8,7 +8,7 @@
 struct Memory {
     Sim &sim;
     unsigned fail = 0, live = 0;
-    bool mapped = false, pinned = false;
+    bool mapped = false, pinned = false, ctPinned = false;
     xe::Allocator allocator() {
         return {this, [](void *ctx, xe::XeMMIO &io) {
             auto &m = *static_cast<Memory *>(ctx);
@@ -20,7 +20,7 @@ struct Memory {
             m.mapped = false;
         }, [](void *ctx, unsigned size) -> xe::Block {
             auto &m = *static_cast<Memory *>(ctx);
-            unsigned fault = 2+4*m.live;
+            unsigned fault = m.live == 2 ? 11 : 2+4*m.live;
             if (m.fail == fault) return {};
             void *p = nullptr;
             assert(!posix_memalign(&p, 4096, size));
@@ -34,13 +34,20 @@ struct Memory {
             --m.live;
         }, [](void *ctx, xe::Block b, uint32_t addr) {
             auto &m = *static_cast<Memory *>(ctx);
+            if (m.live == 3) {
+                assert(m.pinned && b.pa == 0x300000 && addr == 0xa00000);
+                m.ctPinned = m.fail != 15;
+                return m.ctPinned;
+            }
             assert(m.live == 2 && b.pa == 0x100000 && addr == 0x800000);
             m.pinned = m.fail != 10; return m.pinned;
-        }, [](void *ctx, xe::Block, uint32_t) {
+        }, [](void *ctx, xe::Block, uint32_t addr) {
             auto &m = *static_cast<Memory *>(ctx);
             assert(m.pinned);
+            if (addr == 0xa00000) { assert(m.ctPinned); m.ctPinned = false; return; }
+            assert(!m.ctPinned);
             m.pinned = false;
         }};
     }
-    void clean() const { assert(!mapped && !pinned && !live); }
+    void clean() const { assert(!mapped && !pinned && !ctPinned && !live); }
 };

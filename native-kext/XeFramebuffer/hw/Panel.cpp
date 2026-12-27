@@ -11,6 +11,65 @@ static constexpr uint32_t ctl=0x70180, stride=0x70188, pos=0x7018c, size=0x70190
     psr=0x60800, psr2=0x60900, fbc=0x43208, htotal=0x60000, vtotal=0x6000c, iir=0x44408;
 static constexpr uint32_t enable=1u<<31;
 
+// Pipe A PSR2 must already have sink/ALPM and selective update configured.
+// DC_STATE_EN bits 1:0 are an allow mask, never residency evidence.
+static constexpr uint32_t dc = 0x45504, status2 = 0x60940, otherDC = (1u<<30) | 8;
+Panel::FBC Panel::compression() {
+    if (io.read(fbc)&enable) return FBC::Active;
+    return (io.read(misc)&0xfc) == 0x20 ? FBC::Blocked10Bit : FBC::NeedsValidation;
+}
+bool Panel::activity() {
+    if (dcRequest) {
+        auto v = io.read(dc);
+        if ((v & otherDC) || ((v & 3) && (v & 3) != dcRequest)) return false;
+        if (v & 3) io.write(dc, v & ~3u);
+        if (io.read(dc) & (otherDC|3)) return false;
+        dcRequest = 0;
+    }
+    if (requested) {
+        auto v = io.read(psr2);
+        if (v == ~0u) return false;
+        if (v & enable) io.write(psr2, v & ~enable);
+        if ((io.read(psr2) & enable) || io.read(status2)>>28) return false;
+        requested = false;
+    }
+    return true;
+}
+bool Panel::idle(const IdleWindow &w) {
+    if (pending || !w.psr2Ready || !w.sinkConfigured || !w.fencesDone || !w.clean ||
+        !w.auxIdle || !w.fixedRefresh || !w.wakeBudget ||
+        (w.dc && w.dc != 5 && w.dc != 6) || compression() != FBC::Blocked10Bit ||
+        (io.read(psr)&enable) || (io.read(iir)&enable)) {
+        activity();
+        return false;
+    }
+    unsigned allow = w.dmcLoaded && w.watermarks && w.wellsReleased && w.dc ? w.dc-4 : 0;
+    auto power = io.read(dc), control = io.read(psr2);
+    if ((power & (otherDC|3)) != dcRequest || control == ~0u ||
+        !!(control&enable) != requested || (dcRequest && dcRequest != allow)) {
+        activity();
+        return false;
+    }
+    if (!requested) {
+        if (io.read(status2)>>28) return false;
+        io.write(psr2, control | enable);
+        requested = true;
+        if (io.read(psr2) != (control | enable)) { activity(); return false; }
+        return true;
+    }
+    unsigned state = io.read(status2)>>28;
+    if (state != 3 && state != 7 && state != 8) {
+        if (dcRequest || state == 15) { activity(); return false; }
+        return true;
+    }
+    if (allow && !dcRequest) {
+        dcRequest = allow;
+        io.write(dc, power | allow);
+        if (io.read(dc) != (power | allow)) { activity(); return false; }
+    }
+    return true;
+}
+
 void Panel::program(State s) {
     io.write(stride, s.stride);
     io.write(size, s.size);
@@ -22,8 +81,9 @@ void Panel::program(State s) {
 }
 
 bool Panel::arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz) {
-    if (pending || !address || (address & 4095) || (pitch & 127) ||
+    if (!activity() || pending || !address || (address & 4095) || (pitch & 127) ||
         pitch < 2880*4 || pitch/128 > 4095) return false;
+    if (io.read(dc) & (otherDC|3)) return false;
     uint32_t h = io.read(htotal), v = io.read(vtotal);
     uint64_t total = uint64_t((h>>16)+1)*((v>>16)+1);
     uint64_t rate = uint64_t(pixelKHz)*1000000/total;

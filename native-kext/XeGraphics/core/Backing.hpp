@@ -2,7 +2,7 @@
 #pragma once
 #include "Lifecycle.hpp"
 namespace xe {
-// One prepared, physically contiguous IOSurface range. A failed deletion
+// One prepared contiguous range or page-wise import. A failed deletion
 // (GPU still running) keeps the descriptor pinned until queue cancellation.
 class Backing {
     AddressSpace *owner = nullptr;
@@ -19,6 +19,17 @@ public:
         auto pa = prepare(d, bytes);
         if (!pa) return false;
         if (!space.bind(va, pa, bytes, id)) { complete(d); return false; }
+        owner = &space;
+        descriptor = d;
+        finish = complete;
+        out = id;
+        return true;
+    }
+    // Takes one pin even on failure. The descriptor can be discontiguous.
+    bool import(AddressSpace &space, uint64_t va, unsigned bytes, void *d,
+                uint64_t (*page)(void *, unsigned), void (*complete)(void *), uint32_t &out) {
+        out = 0;
+        if (descriptor || !space.importPages(va, bytes, d, page, id)) { complete(d); return false; }
         owner = &space;
         descriptor = d;
         finish = complete;

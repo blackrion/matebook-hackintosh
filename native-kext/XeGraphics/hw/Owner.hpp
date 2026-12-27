@@ -20,7 +20,8 @@ struct Allocator {
 };
 class XeHardwareOwner {
     Allocator ops{};
-    Block fw{}, pool{};
+    Block fw{}, pool{}, ct{};
+    bool ctPinned = false;
     bool mapped = false, pinned = false;
 public:
     XeMMIO io{};

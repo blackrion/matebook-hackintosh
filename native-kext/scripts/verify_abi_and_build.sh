@@ -27,7 +27,7 @@ for mode in 0 1; do
 done
 xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -c XeMTLDriver/IOAccel.c -o build/test-io.o
-for suite in core sync hardware lifecycle; do
+for suite in core sync hardware lifecycle connections; do
     xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
         -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp build/test-io.o -framework IOKit -o "build/$suite-tests"
     "build/$suite-tests"
@@ -36,6 +36,12 @@ xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-re
     tests/ioaccel.c XeMTLDriver/IOAccel.c -framework IOKit -o build/ioaccel-tests
 build/ioaccel-tests
 
+# Apple's ASan runtime lacks LeakSanitizer. Check the same fixture with
+# the system allocator, without ASan interposition.
+xcrun clang++ "${flags[@]}" -std=c++17 tests/connections.cpp XeGraphics/{core,hw}/*.cpp \
+    XeFramebuffer/{core,hw}/*.cpp -o build/connections-leaks
+leaks --atExit -- build/connections-leaks > build/leaks.log 2>&1 || { cat build/leaks.log; exit 1; }
+grep -F '0 leaks for 0 total leaked bytes.' build/leaks.log
 
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
 source scripts/compiler.sh

@@ -16,6 +16,8 @@ class Transaction {
 public:
     Transaction(XeMMIO io, void *ctx, void (*done)(void *, uint64_t))
         : panel(io), context(ctx), signalTransactionComplete(done) {}
+    bool requestIdle(const IdleWindow &w) { return !active && sequence && panel.idle(w); }
+    bool activity() { return panel.activity(); }
     bool submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard);
     bool produced(uint64_t fence, uint64_t ns);
     Panel::Result vblank(uint64_t seq, uint64_t ns, bool expired = false);

@@ -13,6 +13,7 @@ public:
     bool map(uint64_t va, uint64_t pa, unsigned bytes);
     bool unmap(uint64_t va, unsigned bytes);
     uint64_t entry(uint64_t va, unsigned level = 0) const;
+    uint64_t root() const { return used ? base : 0; }
     unsigned tables() const { return used; }
 
 private:

@@ -4,7 +4,7 @@
 namespace xe {
 bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard) {
     PanelMode mode;
-    if (!signalTransactionComplete || active || !sequence || sequence == UINT64_MAX || !pinnedGGTT ||
+    if (!activity() || !signalTransactionComplete || active || !sequence || sequence == UINT64_MAX || !pinnedGGTT ||
         (pinnedGGTT & 4095) || uint64_t(pinnedGGTT)+mode.pitch*mode.h > (1ull<<32) ||
         !sync.arm(fence, guard) || !pipe.enqueueFlip(mode, fence, sequence+1)) return false;
     active = fence;

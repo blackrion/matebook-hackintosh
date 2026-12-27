@@ -14,9 +14,12 @@ struct CTB {
     void reset() { head = tail = status = 0; }
 };
 
+class GuCPhysCT;
 class GuCTransport {
+    GuCPhysCT *physical = nullptr;
 public:
     enum State { idle, registered, enabling, ready, running };
+    void attach(GuCPhysCT &ct) { physical = &ct; }
     CTB h2g, g2h;
     bool registerLRC(uint16_t id, uint32_t ggtt, unsigned gucClass);
     bool enable(uint64_t deadline);

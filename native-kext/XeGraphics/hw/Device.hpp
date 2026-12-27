@@ -4,10 +4,21 @@
 #include "Interrupt.hpp"
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/pci/IOPCIFamilyDefinitions.h>
 
 namespace xe {
+// Workloop actions run in thread context. Family2 resource preparation,
+// cancellation and stamp retirement must share the same mapping lifetime.
+class Locked {
+    IORecursiveLock *lock;
+public:
+    explicit Locked(IORecursiveLock *l) : lock(l) { if (lock) IORecursiveLockLock(lock); }
+    ~Locked() { if (lock) IORecursiveLockUnlock(lock); }
+    Locked(const Locked &) = delete;
+};
 struct Device {
+    IORecursiveLock *gate = nullptr;
     KernelMemory memory{};
     XeHardwareOwner owner;
     Events events{};
@@ -33,7 +44,7 @@ struct Device {
         }
         return false;
     }
-    ~Device() { disconnect(); }
+    ~Device() { disconnect(); if (gate) IORecursiveLockFree(gate); }
     void disconnect() {
         if (!irq) return;
         irq->disable();

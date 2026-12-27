@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stdint.h>
+namespace xe {
+// The display owner retains the event and transaction until done/cancel.
+// Completion is authorized only by a matching hardware latch.
+struct Flip {
+    void *event;
+    uint64_t fence, guard;
+    uint32_t ggtt;
+};
+struct Pipe {
+    void *resource = nullptr, *transaction = nullptr;
+    void *completed = nullptr;
+    Flip pending{};
+    bool latched = false;
+    bool bind(void *r) {
+        if (!r || resource) return false;
+        resource = r;
+        return true;
+    }
+    bool submit(void *t, Flip flip) {
+        if (!resource || transaction || !t || !flip.event || !flip.fence ||
+            !flip.ggtt || (flip.ggtt&4095)) return false;
+        completed = nullptr;
+        transaction = t;
+        pending = flip;
+        return true;
+    }
+    bool latch(uint64_t fence) {
+        if (!transaction || latched || pending.fence != fence) return false;
+        latched = true; return true;
+    }
+    bool signal(void *event) {
+        if (!latched || pending.event != event) return false;
+        completed = transaction;
+        cancel();
+        return true;
+    }
+    void cancel() { pending = {}; transaction = nullptr; latched = false; }
+};
+}

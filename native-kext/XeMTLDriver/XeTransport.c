@@ -201,7 +201,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     } else {
         memcpy(mem + VS_OFFSET, render->vs_code, render->vs.base.base.program_size);
         memcpy(mem + FS_OFFSET, render->fs_code, render->fs.base.program_size);
-        bytes = build_batch(mem, render, tiled);
+        bytes = build_batch(mem, render, tiled, false, false);
     }
     if (!bytes || bytes > VS_OFFSET) goto done;
     cpu_clflush_range(mem, RT);

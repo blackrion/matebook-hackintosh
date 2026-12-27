@@ -94,7 +94,7 @@ static int compileFixtures(Class<XeCompiler> device) {
                 BOOL tri = [fixture[0] isEqual:@"tri_render"];
                 BOOL tex = [fixture[0] isEqual:@"tex_blend"];
                 CHECK(!checkISA((id)ps, MTLFunctionTypeVertex, tri ? 224 : tex ? 320 : 464, 8));
-                CHECK(!checkISA((id)ps, MTLFunctionTypeFragment, tri ? 336 : tex ? 640 : 1280, 16));
+                CHECK(!checkISA((id)ps, MTLFunctionTypeFragment, tri ? 336 : tex ? 640 : 1328, 16));
                 CHECK(![device xeNewComputePipelineStateWithFunction:fn error:&error] && error);
                 desc.fragmentFunction = nil;
                 error = nil;

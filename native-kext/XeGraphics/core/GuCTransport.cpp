@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "GuCTransport.hpp"
+#include "../hw/GuCPhysCT.hpp"
 
 namespace xe {
 CTB::Result CTB::put(const uint32_t *hxg, unsigned n, uint16_t fence, bool h2g) {
@@ -36,7 +36,8 @@ CTB::Result CTB::get(uint32_t *hxg, unsigned capacity, unsigned &n, uint16_t &fe
 }
 
 bool GuCTransport::send(const uint32_t *msg, unsigned n) {
-    auto result = h2g.put(msg, n, uint16_t(notifications + 1), true);
+    auto fence = uint16_t(notifications + 1);
+    auto result = physical ? physical->put(msg, n, fence) : h2g.put(msg, n, fence, true);
     if (result == CTB::broken) reset();
     if (result != CTB::ok) return false;
     ++notifications; // model GUC_HOST_INTERRUPT after tail publication
@@ -64,7 +65,7 @@ bool GuCTransport::receive() {
     uint32_t msg[3];
     unsigned n;
     uint16_t fence;
-    auto r = g2h.get(msg, 3, n, fence, false);
+    auto r = physical ? physical->get(msg, 3, n, fence) : g2h.get(msg, 3, n, fence, false);
     if (r == CTB::empty) return false;
     // Single-context model only accepts GuC SCHED_CONTEXT_MODE_DONE.
     if (r != CTB::ok || n != 3 || msg[0] != 0x90001002 || msg[1] != context ||
@@ -100,6 +101,7 @@ bool GuCTransport::expire(uint64_t now) {
 }
 
 void GuCTransport::reset() {
+    if (physical) physical->invalidate();
     h2g.reset();
     g2h.reset();
     context = due = 0;

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "../core/Pipe.hpp"
+#include "../core/Resource.hpp"
+class IOSurface;
+class IOAccelVidMemory;
+
+// These callbacks belong to the serialized GGTT/display and task owners.
+// No userspace handles, virtual addresses or raw PAs are trusted here.
+struct Family {
+    void *ctx;
+    xe::Stage stage;
+    struct Range {
+        const IOSurface *surface;
+        IOMemoryDescriptor *descriptor;
+        uint64_t va;
+        unsigned bytes;
+    };
+    bool (*resolve)(void *, IOAccelShared2 *, IOAccelResource2 *, Range &);
+    IOAccelVidMemory *(*framebuffer)(void *, IOFramebuffer *, IOAccelResource2 *);
+    void (*destroy)(void *, IOFramebuffer *, IOAccelResource2 *);
+    bool (*decode)(void *, IOAccelDisplayPipeTransaction2 *, void *, xe::Flip &);
+    bool (*submit)(void *, IOFramebuffer *, xe::Flip, void *, void (*)(void *, uint64_t));
+    void (*cancel)(void *, IOFramebuffer *, void *);
+    void (*signal)(void *, IOAccelEvent *);
+    void (*mode)(void *, bool);
+};

@@ -2,6 +2,7 @@
 #include "Private.hpp"
 #include "Gate.hpp"
 #include "hw/VBlank.hpp"
+#include "../XeGraphics/hw/Family.hpp"
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <mach/kmod.h>
 
@@ -20,24 +21,6 @@ IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int, unsigned long
 static_assert(sizeof(XeFBClientControl) == sizeof(AppleGraphicsDeviceControl));
 OSDefineMetaClassAndStructors(XeFBClientControl, AppleGraphicsDeviceControl)
 
-class IOAccelDisplayPipe;
-class IOAccelEvent;
-// Caller owns both objects until latch or cancellation. The exported
-// base method is empty, so dispatch the verified *virtual* slot.
-struct FamilyCompletion {
-    IOAccelDisplayPipe *pipe;
-    IOAccelEvent *event;
-    static void signal(void *ctx, uint64_t) {
-        auto &pair = *static_cast<FamilyCompletion *>(ctx);
-        using Action = void (*)(IOAccelDisplayPipe *, IOAccelEvent *);
-        const uint8_t *vtable;
-        Action callback;
-        __builtin_memcpy(&vtable, pair.pipe, sizeof(vtable));
-        __builtin_memcpy(&callback, vtable + 0x8e0, sizeof(callback));
-        callback(pair.pipe, pair.event);
-    }
-};
-
 class XeFramebuffer final : public IOFramebuffer {
     OSDeclareDefaultStructors(XeFramebuffer)
     xe::Bar0 bar;
@@ -50,6 +33,8 @@ class XeFramebuffer final : public IOFramebuffer {
     void *completionContext = nullptr;
     using Mode = xe::PanelMode;
     void unwind() {
+        if (pipe) pipe->activity();
+        if (complete) signalTransactionComplete(0);
         source = {};
         registers = {};
         complete = nullptr;
@@ -90,7 +75,16 @@ public:
     xe::Transaction *transactions() const { return pipe; }
     // Serialized by the display owner with producer and IRQ callbacks.
     bool submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard, Completion, void *);
-    bool submitFamily(uint64_t, uint32_t, uint64_t, FamilyCompletion &);
+    bool connectDisplay(Family &);
+    bool requestIdle(const xe::IdleWindow &);
+    IOReturn setCursorImage(void *image) override {
+        if (!pipe || !pipe->activity()) return kIOReturnNotReady;
+        return IOFramebuffer::setCursorImage(image);
+    }
+    IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
+        if (!pipe || !pipe->activity()) return kIOReturnNotReady;
+        return IOFramebuffer::setCursorState(x,y,visible);
+    }
     bool produced(uint64_t fence, uint64_t ns);
     xe::Panel::Result displayIRQ(uint32_t master, uint64_t ns, bool expired);
     void signalTransactionComplete(uint64_t fence) {
@@ -153,9 +147,24 @@ bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t gu
     completionContext = ctx;
     return true;
 }
-bool XeFramebuffer::submitFamily(uint64_t fence, uint32_t ggtt, uint64_t guard, FamilyCompletion &pair) {
-    return XE_ALLOW_LIVE_HW_START && pair.pipe && pair.event &&
-        submitTransaction(fence, ggtt, guard, FamilyCompletion::signal, &pair);
+// The display owner binds these callbacks before prepareBoot, and drains
+// producer/IRQ callbacks before destruction. No cross-kext vtable casts.
+bool XeFramebuffer::connectDisplay(Family &ops) {
+    if (!XE_ALLOW_LIVE_HW_START || !pipe) return false;
+    ops.submit = [](void *, IOFramebuffer *fb, xe::Flip f, void *p, Completion done) {
+        auto target = OSDynamicCast(XeFramebuffer, fb);
+        return target && target->submitTransaction(f.fence, f.ggtt, f.guard, done, p);
+    };
+    ops.cancel = [](void *, IOFramebuffer *fb, void *p) {
+        auto target = OSDynamicCast(XeFramebuffer, fb);
+        if (!target || target->completionContext != p) return;
+        target->complete = nullptr;
+        target->completionContext = nullptr;
+    };
+    return true;
+}
+bool XeFramebuffer::requestIdle(const xe::IdleWindow &window) {
+    return XE_ALLOW_LIVE_HW_START && pipe && pipe->requestIdle(window);
 }
 bool XeFramebuffer::produced(uint64_t fence, uint64_t ns) {
     return pipe && pipe->produced(fence, ns);
@@ -163,10 +172,7 @@ bool XeFramebuffer::produced(uint64_t fence, uint64_t ns) {
 xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool expired) {
     if (!pipe) return xe::Panel::Result::Fault;
     auto result = source.handle(registers, *pipe, master, ns, expired);
-    if (result == xe::Panel::Result::Restored) {
-        complete = nullptr;
-        completionContext = nullptr;
-    }
+    if (result == xe::Panel::Result::Restored) signalTransactionComplete(0);
     return result;
 }
 

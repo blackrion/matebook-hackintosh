@@ -19,6 +19,7 @@ ACCEL = {
     0xa30: (0x2488a, "10newSurfaceEv"),
     0xa38: (0x248a2, "12new2DContextEv"),
     0xa40: (0x248ba, "15newVideoContextEv"),
+    0xa48: (0x24812, "14newDisplayPipeEv"),
     0xa60: (0x24912, "12newSysMemoryEv"),
     0xa68: (0x24972, "12newVidMemoryEv"),
     0xa70: (0x2492a, "11newResourceEv"),
@@ -34,6 +35,7 @@ QUEUE = {
     0x970: (0x47876, "16getOwningTaskPidEv"),
     0x978: (0x47882, "23affectedByHardwareResetEbj"),
     0x988: (0x47888, "27shouldHardwareCommandNoopedEv"),
+    0xa00: (0x45b1a, "28processSegmentKernelCommandsEP26IOAccelSegmentResourceListPK20IOAccelKernelCommandS4_"),
     0xa78: (0x47890, "22canSubmitCommandBufferEv"),
     0xa80: (0x47898, "24pauseSubmitCommandBufferEv"),
 }
@@ -46,4 +48,31 @@ RESOURCE = {
     0x1f8: (0x6bf6c, "13addToApertureEv"),
     0x200: (0x6c0f6, "18removeFromApertureEv"),
     0x208: (0x6c150, "27getApertureMemoryDescriptorEPy"),
+}
+
+MACHINE = {
+    0x868: (0x75e32, "21displayModeWillChangeEv"),
+    0x870: (0x75e44, "20displayModeDidChangeEv"),
+}
+PIPE = {
+    0x850: (0x76ae6, "4initEP22IOGraphicsAccelerator2P21IOAccelDisplayMachineP13IOFramebufferj"),
+    0x858: (0x77096, "23initFramebufferResourceEjP16IOAccelResource2"),
+    0x860: (0x77406, "26destroyFramebufferResourceEjP16IOAccelResource2"),
+    0x8a8: (0x78a52, "18performTransactionEP30IOAccelDisplayPipeTransaction2"),
+    0x8b0: (0x792a0, "21isTransactionCompleteEP30IOAccelDisplayPipeTransaction2"),
+    0x8b8: (0x789e6, "17submitTransactionEP30IOAccelDisplayPipeTransaction2"),
+    0x8e0: (0x78988, "25signalTransactionCompleteEP12IOAccelEvent"),
+}
+RESOURCE_LIFE = {
+    0x120: (0x23918, "11allocMemoryEP14IOAccelShared2"),
+    0x138: (0x210de, "4initEP22IOGraphicsAccelerator2P14IOAccelShared2j"),
+    0x140: (0x23c08, "10initializeEP22IOAccelNewResourceArgsy"),
+    0x170: (0x26efa, "7prepareEv"),
+    0x178: (0x27412, "8completeEv"),
+}
+
+MEMORY_MAP = {
+    0x170: (0xebf4, "22commitIntoGPUPageTableEv"),
+    0x178: (0xed34, "23releaseFromGPUPageTableEv"),
+    0x180: (0xee74, "18updateGPUPageTableEv"),
 }
