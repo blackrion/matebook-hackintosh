@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "intel/isl/isl.h"
-#include "xe_live.h"
+#include "indirect.h"
 
 #include "surface_layout.h"
 
@@ -70,7 +70,22 @@ static bool multisample_surface(struct isl_device *dev, uint8_t *state, bool rea
     return true;
 }
 
-enum scene_kind { LOCAL, EDGE, RESOLVE, GLASS, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, QC_FLOAT, QC_UINT };
+static inline bool array_surface(struct isl_device *dev, uint8_t *state, bool write) {
+    struct isl_surf surf;
+    struct isl_surf_init_info init = {.dim=ISL_SURF_DIM_2D,.format=ISL_FORMAT_B8G8R8A8_UNORM,
+        .width=TEX_SIDE,.height=TEX_SIDE,.depth=1,.levels=1,.array_len=4,.samples=1,
+        .usage=ISL_SURF_USAGE_STORAGE_BIT | ISL_SURF_USAGE_TEXTURE_BIT,
+        .row_pitch_B=TEX_SIDE*4,.tiling_flags=ISL_TILING_LINEAR_BIT};
+    if (!isl_surf_init_s(dev,&surf,&init) || surf.row_pitch_B!=TEX_SIDE*4 ||
+        surf.size_B>RT-TEX || (BASE+TEX)%surf.alignment_B) return false;
+    struct isl_view view = {.usage=write ? ISL_SURF_USAGE_STORAGE_BIT : ISL_SURF_USAGE_TEXTURE_BIT,
+        .format=surf.format,.levels=1,.array_len=4,.swizzle=ISL_SWIZZLE_IDENTITY};
+    isl_surf_fill_state(dev,state,.surf=&surf,.view=&view,.address=BASE+TEX,.mocs=2);
+    printf("ISL array layers=4 pitch=%u size=%llu\n",surf.row_pitch_B,surf.size_B);
+    return true;
+}
+
+enum scene_kind { LOCAL, ARRAY_DIRECT, ARRAY_INDIRECT, EDGE, RESOLVE, GLASS, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, QC_FLOAT, QC_UINT };
 
 static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper, level_writer fill_level) {
     if ((kind == HDR_MIP) != (fill_level != NULL)) return 0;
@@ -79,7 +94,8 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     if (fetch != p->vertex_fetch) return 0;
     bool stencil = kind == STENCIL;
     bool ms = kind == EDGE, resolve = kind == RESOLVE, glass = kind == GLASS;
-    bool quad = resolve || glass || kind >= QC_FX || blur || stencil, integer = kind == QC_UINT;
+    bool array = kind==ARRAY_DIRECT || kind==ARRAY_INDIRECT;
+    bool quad = array || resolve || glass || kind >= QC_FX || blur || stencil, integer = kind == QC_UINT;
     uint32_t *dw = (uint32_t *)(mem + BATCH);
     uint8_t *state = mem + STATE;
     const unsigned mocs = 2; // MTL internal WB
@@ -103,7 +119,9 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     }
     if (p->sampled) {
         *(uint32_t *)(state + TABLE + 4) = SOURCE;
-        if (resolve) {
+        if (array) {
+            if (!array_surface(&dev,state+SOURCE,false)) return 0;
+        } else if (resolve) {
             if (!multisample_surface(&dev,state,true,mocs)) return 0;
         } else if (!surface(&dev, state, SOURCE, kind == HDR_MIP ? ISL_FORMAT_R16G16B16A16_FLOAT : integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs, fill_level))
             return 0;
@@ -383,6 +401,15 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
                 EMIT(3DPRIMITIVE,.PrimitiveTopologyType=_3DPRIM_TRISTRIP,
                      .StartVertexLocation=4*pass,.VertexCountPerInstance=4,.InstanceCount=1);
             }
+        } else if (kind==ARRAY_INDIRECT) {
+            // genX_cmd_draw.c GFX7_3DPRIM_* and emit_indirect_draw_regs.
+            // Metal non-indexed arguments plus an explicit zero base vertex.
+            const uint32_t regs[] = {0x2434,0x2438,0x2430,0x243c,0x2440};
+            const uint32_t args[] = {4,1,0,0,0};
+            memcpy(mem+SYNC+64,args,sizeof(args));
+            for (unsigned j=0; j<5; j++)
+                load_cs_register(&dw,regs[j],BASE+SYNC+64+j*4);
+            EMIT(3DPRIMITIVE,.PrimitiveTopologyType=_3DPRIM_TRISTRIP,.IndirectParameterEnable=true);
         } else EMIT(3DPRIMITIVE, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
              .VertexCountPerInstance = quad ? 4 : 3, .InstanceCount = 1);
     }

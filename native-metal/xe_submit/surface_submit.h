@@ -151,9 +151,18 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     };
     for (unsigned pass = 0; pass < (test->resolve_commands ? 2u : 1u); pass++) {
         if (pass) {
+            if (compute) {
+                struct drm_xe_exec_queue_destroy destroy = {.exec_queue_id=q.exec_queue_id};
+                if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY,&destroy)) goto done;
+                q.exec_queue_id=0;
+                engine.engine_class=DRM_XE_ENGINE_CLASS_RENDER;
+                if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_CREATE,&q)) goto done;
+                wait.exec_queue_id=ex.exec_queue_id=q.exec_queue_id;
+                puts("RCS0 sampling CCS0 storage in the same VM");
+            }
             // Replace only the command, shader and state pages after the first
-            // fence. The multisample allocation remains resident and untouched.
-            if (compute || copy || bo_size != RT || SYNC + 4096 > Z_OFFSET) goto done;
+            // fence. The texture allocation remains resident and untouched.
+            if (copy || bo_size != RT || SYNC + 4096 > (compute ? TEX : Z_OFFSET)) goto done;
             memcpy(mem, test->resolve_commands, SYNC + 4096);
             cpu_clflush_range(mem, SYNC + 4096);
             wait.value = ++uf.timeline_value;

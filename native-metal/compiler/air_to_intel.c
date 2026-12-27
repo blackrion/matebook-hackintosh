@@ -70,6 +70,15 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
         glsl_type_singleton_decref();
         return false;
     }
+    if (mod->specialization) {
+        bool progress;
+        do {
+            progress = nir_opt_constant_folding(nir);
+            progress |= nir_opt_dead_cf(nir);
+            progress |= nir_opt_dce(nir);
+        } while (progress);
+        nir_validate_shader(nir,"specialized AIR");
+    }
     out->validated = true;
 
 

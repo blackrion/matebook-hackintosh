@@ -92,6 +92,53 @@ typedef struct {
     uint32_t lanes[64]; // Raw bits, including FP32 constants
 } nm_bc_value_t;
 
+typedef enum {
+    NM_FC_BOOL=1, NM_FC_I32, NM_FC_U32, NM_FC_F32, NM_FC_HALF, NM_FC_SHORT,
+    NM_FC_USHORT, NM_FC_UCHAR, NM_FC_LONG, NM_FC_ULONG, NM_FC_INT4,
+    NM_FC_FLOAT2, NM_FC_FLOAT4, NM_FC_SHORT2, NM_FC_USHORT2, NM_FC_UCHAR2, NM_FC_UCHAR4
+} nm_fc_type;
+
+static inline unsigned nm_fc_width(unsigned type) {
+    switch (type) {
+    case NM_FC_FLOAT4: case NM_FC_INT4: case NM_FC_UCHAR4: return 4;
+    case NM_FC_FLOAT2: case NM_FC_SHORT2: case NM_FC_USHORT2: case NM_FC_UCHAR2: return 2;
+    default: return 1;
+    }
+}
+static inline unsigned nm_fc_bits(unsigned type) {
+    switch (type) {
+    case NM_FC_BOOL: case NM_FC_UCHAR: case NM_FC_UCHAR2: case NM_FC_UCHAR4: return 8;
+    case NM_FC_HALF: case NM_FC_SHORT: case NM_FC_USHORT: case NM_FC_SHORT2: case NM_FC_USHORT2: return 16;
+    case NM_FC_LONG: case NM_FC_ULONG: return 64;
+    default: return 32;
+    }
+}
+typedef struct {
+    uint32_t index, type;
+    uint64_t bits[4]; // raw bits per component, bool is 0 or 1
+} nm_func_const_t;
+typedef struct {
+    const nm_func_const_t *entries; // strictly increasing Metal indices
+    size_t count;
+} nm_specialization;
+typedef struct {
+    uint32_t index, type, initializer;
+} nm_fc_decl;
+
+static inline bool nm_valid_specialization(const nm_specialization *s) {
+    if (!s || s->count > 65536 || (s->count && !s->entries)) return false;
+    for (size_t i=0; i<s->count; i++) {
+        const nm_func_const_t *c = s->entries+i;
+        if (c->index > UINT16_MAX || (i && c[-1].index >= c->index) ||
+            c->type < NM_FC_BOOL || c->type > NM_FC_UCHAR4 ||
+            (c->type == NM_FC_BOOL && c->bits[0] > 1)) return false;
+        unsigned bits = nm_fc_bits(c->type);
+        for (unsigned j=0; j<nm_fc_width(c->type); j++)
+            if (bits<64 && (c->bits[j]>>bits)) return false;
+    }
+    return true;
+}
+
 typedef struct nm_air_module {
     nm_air_stage_t stage;
     char kernel_name[128];
@@ -130,12 +177,18 @@ typedef struct nm_air_module {
     // Borrowed post-initialization booleans, indexed by module-global SSA ID.
     // Zero means unspecified, 1/2 encode false/true.
     const uint8_t *bool_constants;
+    struct nm_air_module *static_init; // borrowed from helpers
+    nm_fc_decl *constants;
+    size_t constant_count;
+    const nm_specialization *specialization; // borrowed, NULL for unspecialized corpus
 } nm_air_module_t;
 
 // Decode an unwrapped AIR LLVM bitcode buffer (starting with "BC\xC0\xDE") for `entry_name`
 // (one entry per metallib slice). Zero libLLVM dependency.
 bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
                       nm_air_module_t *out, char *err, size_t err_cap);
+// Reflection only. Skip instruction bodies, including unsupported opcodes.
+bool nm_air_bc_constants(const uint8_t *bc, size_t len, nm_air_module_t *out, char *err, size_t cap);
 void nm_air_module_dispose(nm_air_module_t *mod);
 
 #ifdef __cplusplus

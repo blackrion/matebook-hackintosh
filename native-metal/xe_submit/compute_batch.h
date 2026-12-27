@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "../compiler/air_to_intel.h"
-#include "xe_live.h"
+#include "indirect.h"
 
 enum { NM_CS_TABLE = 64 };
 
-static size_t emit_compute_batch(uint32_t *dw,
+static size_t emit_compute_grid(uint32_t *dw,
                                  const nm_intel_cs_binary_t *bin,
                                  uint64_t isa_va,
                                  uint64_t a_va,
@@ -14,7 +14,7 @@ static size_t emit_compute_batch(uint32_t *dw,
                                  uint64_t postsync_va,
                                  uint32_t num_groups_x,
                                  uint32_t num_groups_y,
-                                 uint64_t state_va) {
+                                 uint64_t state_va, uint32_t groups_z, uint64_t indirect_va) {
     // Only the 1 KiB SLM allocation has been validated for this walker.
     if (bin->shared_bytes > 1024) return 0;
     uint32_t *start = dw;
@@ -96,12 +96,19 @@ static size_t emit_compute_batch(uint32_t *dw,
         dw += GFX125_CFE_STATE_length;
     }
 
+    if (indirect_va) {
+        // genX_cmd_compute.c compute_load_indirect_params, offsets 0/4/8.
+        load_cs_register(&dw,GFX125_GPGPU_DISPATCHDIMX_num,indirect_va);
+        load_cs_register(&dw,GFX125_GPGPU_DISPATCHDIMY_num,indirect_va+4);
+        load_cs_register(&dw,GFX125_GPGPU_DISPATCHDIMZ_num,indirect_va+8);
+    }
     // 4. COMPUTE_WALKER with 24-byte inline buffer pointers + PostSync flush/write
     {
         uint32_t simd_enc = (bin->simd_size == 32) ? SIMD32 :
                             (bin->simd_size == 16) ? SIMD16 : SIMD8;
         struct GFX125_COMPUTE_WALKER cw = {
             GFX125_COMPUTE_WALKER_header,
+            .IndirectParameterEnable = indirect_va != 0,
             .body = {
                 .IndirectDataLength = 0,
                 .IndirectDataStartAddress = 0,
@@ -116,9 +123,9 @@ static size_t emit_compute_batch(uint32_t *dw,
                 .LocalXMaximum = bin->local_size[0] - 1,
                 .LocalYMaximum = bin->local_size[1] - 1,
                 .LocalZMaximum = bin->local_size[2] - 1,
-                .ThreadGroupIDXDimension = num_groups_x,
-                .ThreadGroupIDYDimension = num_groups_y,
-                .ThreadGroupIDZDimension = 1,
+                .ThreadGroupIDXDimension = indirect_va ? 0 : num_groups_x,
+                .ThreadGroupIDYDimension = indirect_va ? 0 : num_groups_y,
+                .ThreadGroupIDZDimension = indirect_va ? 0 : groups_z,
                 .ThreadGroupIDStartingX = 0,
                 .ThreadGroupIDStartingY = 0,
                 .ThreadGroupIDStartingZ = 0,
@@ -160,4 +167,10 @@ static size_t emit_compute_batch(uint32_t *dw,
         GFX125_MI_BATCH_BUFFER_END_header });
     dw += GFX125_MI_BATCH_BUFFER_END_length;
     return (size_t)(dw - start) * sizeof(uint32_t);
+}
+
+static inline size_t emit_compute_batch(uint32_t *dw, const nm_intel_cs_binary_t *bin,
+        uint64_t isa, uint64_t a, uint64_t b, uint64_t c, uint64_t post,
+        uint32_t x, uint32_t y, uint64_t state) {
+    return emit_compute_grid(dw,bin,isa,a,b,c,post,x,y,state,1,0);
 }

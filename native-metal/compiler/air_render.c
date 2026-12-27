@@ -9,6 +9,7 @@
 #include "util/ralloc.h"
 
 #include "air_ops.h"
+#include "func_const.h"
 
 typedef struct { nir_def *field[17], **nested[17]; unsigned texture[17], sampler[17]; } aggregate;
 
@@ -16,6 +17,7 @@ typedef struct {
     unsigned remaining, next_sampler, buffers;
     bool wrote_image;
     unsigned *global_sampler;
+    nir_def **initialized;
     nir_variable *rt[8];
 } inline_state;
 
@@ -90,9 +92,51 @@ static nir_def *strided_callback(nir_builder *b, const char *name, const nm_bc_i
     return nir_load_global(b,width,bits,addr,.align_mul=bits/8);
 }
 
+static const nm_func_const_t *lookup_fc(const nm_specialization *spec, unsigned index) {
+    for (size_t i=0; i<spec->count; i++)
+        if (spec->entries[i].index == index) return spec->entries+i;
+    return NULL;
+}
+
+static const nm_fc_decl *fc_global(const nm_air_module_t *m, unsigned id) {
+    for (size_t i=0; i<m->constant_count; i++) {
+        const nm_fc_decl *c = m->constants+i;
+        if (c->initializer == id) return c;
+    }
+    return NULL;
+}
+
+static bool optional_fc(const nm_air_module_t *root, const nm_fc_decl *c) {
+    for (unsigned h=0; h<=root->helper_count; h++) {
+        const nm_air_module_t *m = h ? root->helpers+h-1 : root;
+        for (unsigned i=0; i<m->inst_count; i++) {
+            const nm_bc_inst_t *op = m->insts+i;
+            if (op->kind != NM_OP_CALL || op->count != 1 ||
+                strcmp(m->values[op->subop].name,"air.is_function_constant_defined")) continue;
+            unsigned id = op->op0;
+            if (m->values[id].cast_source) id = m->values[id].cast_source-1;
+            if (fc_global(root,id)==c) return true;
+        }
+    }
+    return false;
+}
+
 static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_module_t *m,
                       frame *caller, const nm_bc_inst_t *call, unsigned depth, inline_state *state,
                       const nm_air_module_t *vertex, nm_render_program *program) {
+    if (root->specialization && !depth) {
+        const nm_specialization *spec = root->specialization;
+        if (!nm_valid_specialization(spec)) return NULL;
+        for (size_t i=0; i<root->constant_count; i++) {
+            const nm_fc_decl *c = root->constants+i;
+            const nm_func_const_t *fc = lookup_fc(spec,c->index);
+            if (!c->type || c->initializer == UINT32_MAX ||
+                (fc ? fc->type != c->type : !optional_fc(root,c))) {
+                snprintf(program->error,sizeof(program->error),"unresolved or invalid function constant %u",c->index);
+                return NULL;
+            }
+        }
+    }
     if (depth >= 16 || state->remaining < m->inst_count) {
         snprintf(program->error,sizeof(program->error),"inline depth or instruction limit");
         return NULL;
@@ -377,6 +421,16 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             v[i] = nir_imm_intN_t(b, value->const_i64, t->bits);
         }
     }
+    // AIR static_init loads the initializer symbols and may derive several
+    // globals from one Metal index. A straight-line constructor dominates
+    // the entry. Its stores define SSA values, never external GPU addresses.
+    if (!depth && root->specialization && root->static_init) {
+        const nm_air_module_t *init = root->static_init;
+        state->initialized = rzalloc_array(program->ctx,nir_def *,root->first_param_val_id);
+        nm_bc_inst_t invoke = {.kind=NM_OP_CALL};
+        if (!state->initialized || init->block_count!=1 || init->kernel_param_count ||
+            !lower(b,root,init,&local,&invoke,1,state,vertex,program)) return NULL;
+    }
     // Inline directly into the caller CFG. A call may split its block,
     // so PHI inputs must use the actual exit block of each predecessor.
     unsigned block = 0, n = m->block_count;
@@ -548,6 +602,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             res = gep(b,m,op,v);
             break;
         case NM_OP_STORE: {
+            if (m==root->static_init && root->specialization) {
+                if (!r || op->op0>=root->first_param_val_id || m->values[op->op0].global_as!=2 ||
+                    !state->initialized) return NULL;
+                state->initialized[op->op0]=r;
+                continue;
+            }
             if (!a || !r || a->bit_size != 64 || r->bit_size < 8) return NULL;
             storage ptr = mem[op->op0];
             if (ptr.temp) {
@@ -571,6 +631,26 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             continue;
         }
         case NM_OP_LOAD: {
+            if (state->initialized && op->op0<root->first_param_val_id && state->initialized[op->op0]) {
+                res=state->initialized[op->op0];
+                if (res->num_components!=width || res->bit_size!=dst->bits) return NULL;
+                break;
+            }
+            const nm_fc_decl *decl = root->specialization ? fc_global(root,op->op0) : NULL;
+            if (decl) {
+                const nm_func_const_t *fc = lookup_fc(root->specialization,decl->index);
+                if (width != nm_fc_width(decl->type) || dst->bits != nm_fc_bits(decl->type)) return NULL;
+                if (!fc) res = nir_undef(b,width,dst->bits);
+                else res = nm_fc_immediate(b,fc);
+                break;
+            }
+            // A specialization must not fall through to the corpus ABI for
+            // an unresolved static initializer or derived constant.
+            if (root->specialization && op->op0<root->first_param_val_id &&
+                m->values[op->op0].global_as==2 && m->values[op->op0].initializer) {
+                snprintf(program->error,sizeof(program->error),"unresolved constant global %u",op->op0);
+                return NULL;
+            }
             // The host materializes post-initialization function constants.
             // A byte per global SSA ID keeps all alternatives live in the ISA.
             const nm_bc_value_t *ptr = &m->values[op->op0];
@@ -828,10 +908,22 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (res && dst->kind == NM_TY_STRUCT && agg[op->dst_val].field[0]) continue;
                 break;
             }
-            if (cs && op->count == 1 && !strcmp(name,"air.is_function_constant_defined")) {
+            if (root->specialization && op->count==1 && a && a->bit_size==8 &&
+                a->num_components==1 && dst->bits==8 &&
+                !strcmp(name,"air.normalize_function_constant_predicate.i8")) {
+                res = nir_b2i8(b,nir_ine_imm(b,a,0));
+                break;
+            }
+            if ((cs || root->specialization) && op->count == 1 && !strcmp(name,"air.is_function_constant_defined")) {
                 // A separate byte table tracks presence independently of value.
                 unsigned id = op->op0;
                 if (m->values[id].cast_source) id = m->values[id].cast_source-1;
+                if (root->specialization) {
+                    const nm_fc_decl *decl = fc_global(root,id);
+                    if (!decl) return NULL;
+                    res = nir_imm_bool(b,lookup_fc(root->specialization,decl->index)!=NULL);
+                    break;
+                }
                 if (id >= root->first_param_val_id || id >= 4096 || !m->values[id].initializer) return NULL;
                 nir_def *flag = nir_load_global(b,1,8,nir_imm_int64(b,NM_BUFFER_VA(31)+8192+id),.align_mul=1);
                 res = nir_ine_imm(b,flag,0);
@@ -1204,7 +1296,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                     strstr(name,"v4i16") ? nir_u2u16(b,read) : read;
                 continue;
             }
-            bool array2 = cs && (!strcmp(name,"air.sample_texture_2d_array.v4f32") ||
+            bool array2 = !vs && (!strcmp(name,"air.sample_texture_2d_array.v4f32") ||
                                  !strcmp(name,"air.sample_texture_2d_array.v4f16") ||
                                  !strcmp(name,"air.sample_texture_2d_array.s.v4i32") ||
                                  !strcmp(name,"air.sample_texture_2d_array.u.v4i32"));

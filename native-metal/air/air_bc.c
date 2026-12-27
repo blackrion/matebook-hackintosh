@@ -187,6 +187,8 @@ typedef struct {
     char pending_named_md[128];
     uint32_t air_kernel_md_nodes[16];
     uint32_t air_kernel_md_count;
+    uint32_t *fc_nodes;
+    bool constants_only;
 
     // Scratch operand buffer
     uint64_t *ops;
@@ -457,6 +459,13 @@ static bool handle_metadata_record(decoder_t *d, uint32_t code, const uint64_t *
     }
     if (code == 10) {
         // METADATA_NAMED_NODE (0-based MD indices!)
+        if (!strcmp(d->pending_named_md,"air.function_constants") && nops) {
+            if (d->fc_nodes || nops > 65536) return false;
+            d->fc_nodes = calloc(nops,sizeof(*d->fc_nodes));
+            if (!d->fc_nodes) return false;
+            for (unsigned i=0; i<nops; i++) d->fc_nodes[i] = ops[i];
+            d->mod->constant_count = nops;
+        }
         nm_air_stage_t stage = NM_AIR_STAGE_UNKNOWN;
         if (!strcmp(d->pending_named_md, "air.kernel")) stage = NM_AIR_STAGE_KERNEL;
         if (!strcmp(d->pending_named_md, "air.vertex")) stage = NM_AIR_STAGE_VERTEX;
@@ -795,6 +804,7 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
             size_t sub_end = br->pos + (size_t)nwords * 32u;
 
             if (sub_id == BC_BLK_FUNCTION) {
+                if (d->constants_only) { br->pos=sub_end; continue; }
                 if (d->next_body >= d->body_count) { ok = false; break; }
                 unsigned index = d->next_body++;
                 unsigned id = d->bodies[index];
@@ -923,7 +933,7 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                 uint32_t vid = push_value(d, fn_ty, false, 0);
                 d->mod->values[vid].name_offset = d->ops[0];
                 d->mod->values[vid].name_size = d->ops[1];
-                if (!is_proto) {
+                if (!is_proto && !d->constants_only) {
                     if (d->body_count == MAX_BODIES) { dec_err(d,"too many function bodies"); ok = false; break; }
                     d->bodies[d->body_count++] = vid;
                 }
@@ -933,7 +943,7 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
         } else if (block_id == BC_BLK_STRTAB && code == 1 && blob) {
             for (unsigned j = 0; j < d->mod->value_count; j++) {
                 nm_bc_value_t *v = &d->mod->values[j];
-                if (!v->name_size) continue;
+                if (!v->name_size || (d->constants_only && v->global_as!=2)) continue;
                 if (v->name_offset > blob_len || v->name_size > blob_len - v->name_offset ||
                     v->name_size >= sizeof(v->name)) { ok = false; break; }
                 memcpy(v->name, blob + v->name_offset, v->name_size);
@@ -1024,6 +1034,48 @@ static bool semantic(const decoder_t *d, uint32_t id, char dst[96]) {
     const md_node_t *m = &d->md[id - 1];
     if (m->kind != MD_STRING || !m->str_len || m->str_len >= 96) return false;
     memcpy(dst, d->md_strbuf + m->str_offset, m->str_len + 1);
+    return true;
+}
+
+// AIR metadata refers to the externally initialized object. Entry loads
+// normally use the corresponding translation-unit-local static instead.
+static bool parse_constants(decoder_t *d) {
+    nm_air_module_t *m = d->mod;
+    if (!m->constant_count) return true;
+    m->constants = calloc(m->constant_count,sizeof(*m->constants));
+    if (!m->constants) return false;
+    for (size_t i=0; i<m->constant_count; i++) {
+        nm_fc_decl *c = m->constants+i;
+        c->initializer = UINT32_MAX;
+        if (d->fc_nodes[i] >= d->md_count) continue;
+        const md_node_t *n = d->md+d->fc_nodes[i];
+        if (n->kind != MD_NODE || n->ref_count < 4) continue;
+        const uint32_t *ref = d->md_refs+n->ref_start;
+        int64_t index;
+        if (!ref[0] || ref[0]>d->md_count || !md_get_i64(d,ref[3],&index) ||
+            index < 0 || index > UINT16_MAX) continue;
+        const md_node_t *v = d->md+ref[0]-1;
+        if (v->kind != MD_VALUE || v->val_id >= m->first_param_val_id) continue;
+        c->index = index;
+        c->initializer = v->val_id;
+        c->type = md_is_str(d,ref[1],"bool") ? NM_FC_BOOL :
+                  md_is_str(d,ref[1],"int") ? NM_FC_I32 :
+                  md_is_str(d,ref[1],"uint") ? NM_FC_U32 :
+                  md_is_str(d,ref[1],"float") ? NM_FC_F32 :
+                  md_is_str(d,ref[1],"half") ? NM_FC_HALF :
+                  md_is_str(d,ref[1],"short") ? NM_FC_SHORT :
+                  md_is_str(d,ref[1],"ushort") ? NM_FC_USHORT :
+                  md_is_str(d,ref[1],"uchar") ? NM_FC_UCHAR :
+                  md_is_str(d,ref[1],"long") ? NM_FC_LONG :
+                  md_is_str(d,ref[1],"ulong") ? NM_FC_ULONG :
+                  md_is_str(d,ref[1],"int4") ? NM_FC_INT4 :
+                  md_is_str(d,ref[1],"float2") ? NM_FC_FLOAT2 :
+                  md_is_str(d,ref[1],"float4") ? NM_FC_FLOAT4 :
+                  md_is_str(d,ref[1],"short2") ? NM_FC_SHORT2 :
+                  md_is_str(d,ref[1],"ushort2") ? NM_FC_USHORT2 :
+                  md_is_str(d,ref[1],"uchar2") ? NM_FC_UCHAR2 :
+                  md_is_str(d,ref[1],"uchar4") ? NM_FC_UCHAR4 : 0;
+    }
     return true;
 }
 
@@ -1275,6 +1327,33 @@ arguments: ;
     return false;
 }
 
+static bool decode_body(decoder_t *d, unsigned j) {
+    nm_air_module_t *root = d->mod;
+    nm_air_module_t *h = &root->helpers[root->helper_count++];
+    h->types = root->types;
+    h->type_count = root->type_count;
+    h->func_params = root->func_params;
+    h->func_param_count = root->func_param_count;
+    h->stage = root->stage;
+    h->kernel_fn_val_id = d->bodies[j];
+    h->kernel_fn_type_id = root->values[d->bodies[j]].type_id;
+    const nm_bc_type_t *ft = &h->types[h->kernel_fn_type_id];
+    h->kernel_param_count = ft->param_count;
+    h->first_param_val_id = h->value_count = root->first_param_val_id;
+    h->values = calloc(h->value_count, sizeof(*h->values));
+    if (!h->values) return false;
+    memcpy(h->values, root->values, h->value_count * sizeof(*h->values));
+    d->mod = h;
+    d->val_cap = h->value_count;
+    d->inst_cap = 0;
+    for (unsigned p = 0; p < ft->param_count; p++)
+        if (!push_value(d, h->func_params[ft->param_start+p], false, 0)) return false;
+    if (!walk_block(d, &d->body[j], d->body_width[j], BC_BLK_FUNCTION, true))
+        return false;
+    d->mod = root;
+    return true;
+}
+
 // Decode after STRTAB resolution. Walking the growing list also discovers
 // nested calls, irrespective of definition order. Decode each body once.
 static bool decode_helpers(decoder_t *d) {
@@ -1284,6 +1363,16 @@ static bool decode_helpers(decoder_t *d) {
     root->helpers = calloc(d->body_count, sizeof(*root->helpers));
     if (!root->helpers) return false;
     bool seen[MAX_BODIES] = {0};
+    if (root->constant_count) {
+        for (unsigned j=0; j<d->body_count; j++) {
+            unsigned id = d->bodies[j];
+            if (id >= root->first_param_val_id ||
+                strncmp(root->values[id].name,"_GLOBAL__sub_I_",15)) continue;
+            if (root->static_init || !decode_body(d,j)) return false;
+            root->static_init = &root->helpers[root->helper_count-1];
+            seen[j] = true;
+        }
+    }
     for (unsigned k = 0; k <= root->helper_count; k++) {
         const nm_air_module_t *caller = k ? &root->helpers[k-1] : root;
         for (unsigned i = 0; i < caller->inst_count; i++) {
@@ -1295,34 +1384,13 @@ static bool decode_helpers(decoder_t *d) {
             if (call->subop == root->kernel_fn_val_id || call->subop >= root->first_param_val_id)
                 return false;
             seen[j] = true;
-            nm_air_module_t *h = &root->helpers[root->helper_count++];
-            h->types = root->types;
-            h->type_count = root->type_count;
-            h->func_params = root->func_params;
-            h->func_param_count = root->func_param_count;
-            h->stage = root->stage;
-            h->kernel_fn_val_id = call->subop;
-            h->kernel_fn_type_id = root->values[call->subop].type_id;
-            const nm_bc_type_t *ft = &h->types[h->kernel_fn_type_id];
-            h->kernel_param_count = ft->param_count;
-            h->first_param_val_id = h->value_count = root->first_param_val_id;
-            h->values = calloc(h->value_count, sizeof(*h->values));
-            if (!h->values) return false;
-            memcpy(h->values, root->values, h->value_count * sizeof(*h->values));
-            d->mod = h;
-            d->val_cap = h->value_count;
-            d->inst_cap = 0;
-            for (unsigned p = 0; p < ft->param_count; p++)
-                if (!push_value(d, h->func_params[ft->param_start+p], false, 0)) return false;
-            if (!walk_block(d, &d->body[j], d->body_width[j], BC_BLK_FUNCTION, true))
-                return false;
-            d->mod = root;
+            if (!decode_body(d,j)) return false;
         }
     }
     return true;
 }
 
-bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
+static bool decode(bool constants_only, const uint8_t *bc, size_t len, const char *entry_name,
                       nm_air_module_t *out, char *err, size_t err_cap) {
     memset(out, 0, sizeof(*out));
     if (err && err_cap) err[0] = '\0';
@@ -1337,12 +1405,18 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
     decoder_t d;
     memset(&d, 0, sizeof(d));
     d.mod = out;
+    d.constants_only = constants_only;
     d.err = err;
     d.err_cap = err_cap;
 
     bitreader_t br = { .buf = bc, .pos = 32, .end = len * 8, .err = false };
     bool ok = walk_block(&d, &br, 2, -1, false);
 
+    if (constants_only) {
+        out->first_param_val_id = out->value_count;
+        ok = ok && parse_constants(&d);
+        goto cleanup;
+    }
     if (ok && !d.air_kernel_md_count && entry_name) {
         out->stage = NM_AIR_STAGE_UNKNOWN;
         for (unsigned j=0; j<d.body_count; j++) {
@@ -1375,7 +1449,8 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
         ok = false;
     }
 
-    if (ok) ok = decode_helpers(&d);
+    if (ok) ok = parse_constants(&d) && decode_helpers(&d);
+
     // Forward SSA IDs can only be checked once each body is complete.
     for (unsigned h=0; ok && h<=out->helper_count; h++) {
         const nm_air_module_t *m = h ? out->helpers+h-1 : out;
@@ -1389,6 +1464,8 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
             if (!ok) dec_err(&d,"unresolved AIR operand");
         }
     }
+cleanup:
+    free(d.fc_nodes);
     for (int i = 0; i < 32; ++i) free(d.blockinfo[i].items);
     free(d.md);
     free(d.md_refs);
@@ -1402,12 +1479,22 @@ bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
     return ok;
 }
 
+bool nm_air_bc_decode(const uint8_t *bc, size_t len, const char *entry_name,
+                      nm_air_module_t *out, char *err, size_t err_cap) {
+    return decode(false,bc,len,entry_name,out,err,err_cap);
+}
+
+bool nm_air_bc_constants(const uint8_t *bc, size_t len, nm_air_module_t *out, char *err, size_t cap) {
+    return decode(true,bc,len,NULL,out,err,cap);
+}
+
 void nm_air_module_dispose(nm_air_module_t *mod) {
     if (!mod) return;
     for (unsigned i = 0; i < mod->helper_count; i++) {
         free(mod->helpers[i].values);
         free(mod->helpers[i].insts);
     }
+    free(mod->constants);
     free(mod->helpers);
     free(mod->types);
     free(mod->func_params);

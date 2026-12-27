@@ -685,3 +685,42 @@ QuartzCore 从系统框架 Resources/default.metallib 的直接 AIR64 切片读�
 - [RCS0 Liquid Glass](xe_submit/liquid_glass_live.c) 只读加载系统 QuartzCore 的 `default.metallib`，核对 AIR64 入口 HASH。原版 `glass_background_no_bleed_lph` 和内联 helper 生成 30400 B 片元 ISA。测试顶点着色器提供两组同名 UV。纹理 3、4 分别绑定 RGBA8 底图和 RGBA16Float 距离场，映射到 BTI 1、2。两个内置采样器在单 mip 测试中均使用线性钳制。缓冲 1 使用 AIR 元数据规定的 224 B、16 B 对齐 GlassBackgroundUniforms，缓冲 6 提供 half 类型的 EDR 比例 1。全内区、恒等色矩阵和不透明参数下，三次 BGRA8 输出均与 CPU 通道重排结果逐位匹配 65536/65536。相同输入两次差异为 0，红色由 64 改为 192 后差异为 65536。该门禁验证恒等参数下的最终像素，无法从 UNORM 回读判定每个中间浮点值，也不覆盖系统合成器的动态折射或屏幕效果。
 
 本机快速回归 17/17，仓库单测 7/7。严格编译无警告，otool、nm 和运行时映像审计通过。首次预跑 ISA 缓存磁盘读取 0.161487 ms 超过 0.1 ms 门槛，完整回归时为 0.037619 ms，门槛未改。回归前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，fallback 保持 907。粘滞位无法识别同位重复置位。仅运行快速 MPS 用例。
+
+## Stage 1.2q · 函数常量、四层数组和间接执行
+
+从仓库根目录运行。首次执行先核对本次启动的故障位，默认要求零。只有确认历史基线仍为 `0x22` 时才设置 `NM_EXPECT_DISPATCH_FAULTS=0x22`。
+
+```sh
+./hacktion counters
+native-metal/scripts/build_stage1_fc_array_indirect.sh --offline
+native-metal/scripts/build_stage1_fc_array_indirect.sh
+native-metal/scripts/regress_stage1_fast.sh
+```
+
+### 编译期特化
+
+`nm_air_module_t.specialization` 借用按 Metal index 严格递增的 `nm_func_const_t` 表，按分量填写原始位。空表和 NULL 含义不同。空表表示未提供任何值，NULL 保留现有离线语料路径。缺失必需值、重复索引、非法布尔值及类型不匹配会失败。可选常量的存在性由 `air.is_function_constant_defined` 单独决定，显式 false 仍然算已定义。
+
+解码 `air.function_constants`，以初始化对象的 SSA ID 定位常量。编译器内联单基本块的 AIR 静态初始化函数，把写入派生全局变量的结果保留在 SSA 中，再由 NIR 折叠常量、删除死分支和无用指令。多基本块初始化函数尚不支持。计算缓存入口 `nm_isa_get_specialized` 使用 ABI 3，对是否特化、条目数量、索引、类型和有效分量逐项散列，不读取结构体填充字节。
+
+| 7D55 CCS0 实测 | ISA 字节 | SHA-256 | FP32 逐位匹配 |
+|---|---:|---|---:|
+| false、2.0、未定义 bias、mask 341 | 272 | `ffca9c5a67d3adffdc53721e0981c5f4470e3a19a0bf596046f27e2a5908bfef` | 65536/65536 |
+| true、0.5、bias −7、mask 341 | 304 | `7fb7ec0d685f11247914dcf556c12c13470bd5dcaec25450e1445dc7a9498c01` | 65536/65536 |
+
+仅把第一组的 mask 改成 13 会重新编译，得到完全相同的 ISA，证明未选分支的值已经消除。再次请求原值命中内存缓存，关闭并重新打开后第二组命中磁盘缓存。
+
+25G342 定向离线门禁读取 SkyLight、QuartzCore、CoreImage 和七个 MPS 库的直接 AIR。2,136 个含初始化符号的模块共 8,662 项常量，逐项核对元数据索引、类型和 NIR 立即数位模式。该项跳过函数体。另对 MPSCore 的 `reduce_add_int8_int32` 做完整 AIR → NIR → BRW 编译，index 127 分别设为 0 和 1024，派生谓词产生 9,568 和 9,312 字节的不同 ISA。没有将 2,136 个模块全量编译或提交到 GPU。
+
+### CCS0 写入与 RCS0 采样
+
+ISL 在同一 VM 的 GEM 中创建四层 128×128 BGRA8 线性纹理，pitch 512 B，共 262144 B。CCS0 每组 32 线程，4×128×4 组写入各层。检查 2 秒 user fence 和 PostSync 后切换到 RCS0，仅替换命令、程序和状态页，保留纹理。RCS0 以最近邻采样四个象限，输出 256×256 BGRA8 IOSurface。两次提交都检查计数器和独立的完成值。
+
+| 实测路径 | RCS0 片元特化 | BGRA8 精确匹配 |
+|---|---|---:|
+| 直接 dispatch 和 draw | 原通道，倍率 1，624 B | 65536/65536 |
+| 间接 dispatch 和 draw | 红蓝互换，倍率 0.5，640 B | 65536/65536 |
+
+间接参数由 CPU 预填到 GPU 可读的 GEM，命令内直接尺寸和顶点数为零。按 Mesa f01e9b0 的 gen125_pack.h、genX_cmd_compute.c、genX_cmd_draw.c 和 common/mi_builder.h 核对。MI_LOAD_REGISTER_MEM 对 0x2000 至 0x3fff 的寄存器减去 0x2000 并设置 AddCSMMIOStartOffset。CCS0 依次加载 GPGPU_DISPATCHDIMX/Y/Z，RCS0 加载顶点数、实例数、起始顶点、起始实例和基顶点，分别启用 COMPUTE_WALKER 与 3DPRIMITIVE 的 IndirectParameterEnable。
+
+本机快速回归 18/18，引用与资产单测 7/7。补完 MPSCore 派生谓词、非法表和 AIR 类型检查后，单独重跑本节一键脚本通过。严格编译、otool、nm 和加载映像审计均通过。全程 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量为零，fallback 保持 907。粘滞位无法识别同位重复置位。

@@ -100,11 +100,12 @@ static bool publish(const char *path, const record *r) {
     return false;
 }
 
-static record *compile(const nm_metallib_fn_t *fn, unsigned x, const unsigned char key[32],
+static record *compile(const nm_specialization *spec, const nm_metallib_fn_t *fn, unsigned x, const unsigned char key[32],
                        char *err, size_t cap) {
     nm_air_module_t m = {0};
     nm_intel_cs_binary_t b = {0};
     if (!nm_air_bc_decode(fn->bitcode,fn->bitcode_size,fn->name,&m,err,cap)) return NULL;
+    m.specialization = spec;
     bool ok = m.stage == NM_AIR_STAGE_KERNEL && nm_compile_air_to_intel_cs(&m,x,&b,err,cap);
     nm_air_module_dispose(&m);
     record *r = ok && b.validated && b.binary_size <= MAX_ISA && b.prog_offset < b.binary_size ?
@@ -123,18 +124,25 @@ static record *compile(const nm_metallib_fn_t *fn, unsigned x, const unsigned ch
     return r;
 }
 
-bool nm_isa_get(nm_isa_cache *c, const nm_metallib_fn_t *fn, uint32_t x,
+bool nm_isa_get_specialized(const nm_specialization *spec, nm_isa_cache *c, const nm_metallib_fn_t *fn, uint32_t x,
                 nm_intel_cs_binary_t *out, nm_isa_source *source, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!c || !out || !source || !fn || fn->stage != NM_AIR_STAGE_KERNEL ||
         !fn->name || !fn->bitcode || !fn->bitcode_size || fn->bitcode_size > UINT32_MAX || !x || x>1024) return false;
+    if (spec && !nm_valid_specialization(spec)) return false;
     unsigned char bc[32], key[32];
     CC_SHA256(fn->bitcode,(CC_LONG)fn->bitcode_size,bc);
-    uint32_t options[] = {NM_ISA_ABI,0x7d55,x};
+    uint32_t options[] = {NM_ISA_ABI,0x7d55,x,spec ? (uint32_t)spec->count+1 : 0};
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     CC_SHA256_Update(&ctx,bc,sizeof(bc));
     CC_SHA256_Update(&ctx,options,sizeof(options));
+    for (size_t i=0; spec && i<spec->count; i++) {
+        const nm_func_const_t *c = spec->entries+i;
+        uint32_t words[] = {c->index,c->type};
+        CC_SHA256_Update(&ctx,words,sizeof(words));
+        CC_SHA256_Update(&ctx,c->bits,nm_fc_width(c->type)*sizeof(uint64_t));
+    }
     CC_SHA256_Update(&ctx,fn->name,(CC_LONG)strlen(fn->name));
     CC_SHA256_Final(key,&ctx);
 
@@ -151,7 +159,7 @@ bool nm_isa_get(nm_isa_cache *c, const nm_metallib_fn_t *fn, uint32_t x,
         r = load(path,key,x);
         if (!r) {
             *source = NM_COMPILED;
-            r = compile(fn,x,key,err,cap);
+            r = compile(spec,fn,x,key,err,cap);
             if (r && !publish(path,r)) {
                 if (err && cap) snprintf(err,cap,"ISA publication failed");
                 free(r);
@@ -182,4 +190,9 @@ bool nm_isa_get(nm_isa_cache *c, const nm_metallib_fn_t *fn, uint32_t x,
     }
     pthread_mutex_unlock(&c->lock);
     return ok;
+}
+
+bool nm_isa_get(nm_isa_cache *c, const nm_metallib_fn_t *fn, uint32_t x,
+                nm_intel_cs_binary_t *out, nm_isa_source *source, char *err, size_t cap) {
+    return nm_isa_get_specialized(NULL,c,fn,x,out,source,err,cap);
 }
