@@ -155,7 +155,8 @@ static size_t emit_compute_batch(uint32_t *dw,
 }
 
 int main(int argc, char **argv) {
-    const char *path = (argc > 1) ? argv[1] : "/tmp/native-metal-proto/vec_add.metallib";
+    bool stack = argc == 3 && !strcmp(argv[1],"--stack");
+    const char *path = (argc > 1) ? argv[argc-1] : "/tmp/native-metal-proto/vec_add.metallib";
     enum { N = 4096 };
     const uint32_t LOCAL_X = 64;
     const uint32_t GROUPS_X = N / LOCAL_X;
@@ -179,9 +180,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "metallib parse failed: %s\n", err);
         free(fbuf); return 1;
     }
-    const nm_metallib_fn_t *fn = nm_metallib_find(&lib, "vec_add");
+    const nm_metallib_fn_t *fn = nm_metallib_find(&lib,stack ? "stack_switch" : "vec_add");
     if (!fn) {
-        fprintf(stderr, "vec_add not found\n");
+        fprintf(stderr, "kernel not found\n");
         nm_metallib_dispose(&lib); free(fbuf); return 1;
     }
     nm_air_module_t mod;
@@ -195,7 +196,7 @@ int main(int argc, char **argv) {
         nm_air_module_dispose(&mod); nm_metallib_dispose(&lib); free(fbuf); return 1;
     }
 
-    if (bin.binary_size > 4096 || bin.prog_offset >= bin.binary_size ||
+    if (bin.scratch_bytes || bin.binary_size > 4096 || bin.prog_offset >= bin.binary_size ||
         !bin.uses_inline_data || bin.num_buffers != 3 || bin.push_size != 0 ||
         bin.local_size[0] != LOCAL_X || bin.local_size[1] != 1 || bin.local_size[2] != 1) {
         fprintf(stderr, "compiled kernel does not fit the Stage 1.1 walker\n");
@@ -277,7 +278,19 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < N; ++i) {
         p_a[i] = (float)i * 0.5f + 1.25f;
         p_b[i] = (float)(N - i) * 0.25f - 3.5f;
-        reference[i] = p_a[i] + p_b[i];
+        float x = p_a[i], y = p_b[i];
+        reference[i] = x+y;
+        if (stack) {
+            float values[] = {x < 512 ? x-y : x, y < 256 ? x+y : y,
+                              x+y < 1536 ? y : x+y, x-y < 0 ? x : x-y};
+            float t = values[(i >> 2) & 3];
+            switch (i & 7) {
+            case 0: reference[i] = t*x; break;
+            case 2: reference[i] = t+y; break;
+            case 5: reference[i] = t*y; break;
+            default: reference[i] = t-x; break;
+            }
+        }
         p_c[i] = -99999.0f; // sentinel proving GPU overwrote every element
     }
     memset(p_isa, 0, 4096);
@@ -407,7 +420,7 @@ int main(int argc, char **argv) {
     free(fbuf);
     double t_rel1 = now_ms();
 
-    printf("=== Stage 1.1 Native Intel Xe-LPG Compute Live Verification ===\n");
+    printf("=== Native Intel Xe-LPG Compute %s ===\n",stack ? "stack_switch" : "vec_add");
     printf("  device       : %04llx:%04llx (rev 0x%02llx) CCS0\n",
            (unsigned long long)pci[0], (unsigned long long)pci[1], (unsigned long long)pci[2]);
     printf("  pipeline     : .metallib -> AIR Bitcode -> NIR -> Intel Xe-LPG ISA (SIMD%u, %uB, gen_lid=0x%x) -> gen125 COMPUTE_WALKER (%zuB)\n",

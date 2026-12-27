@@ -92,6 +92,16 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
                           nir_def *x, nir_def *y, nir_def *z) {
     if (!x || (n >= 2 && !y) || (n >= 3 && !z)) return NULL;
     if ((n >= 2 && x->bit_size != y->bit_size) || (n >= 3 && x->bit_size != z->bit_size)) return NULL;
+    if (n == 1 && !strcmp(name,"air.convert.u.i16.f.f32")) return nir_f2u16(b,x);
+    if (n == 1 && !strcmp(name,"air.unpack.unorm4x8.v4f16")) return nir_f2f16(b,nir_unpack_unorm_4x8(b,x));
+    if (n == 1 && !strcmp(name,"air.unpack.unorm4x8.v4f32")) return nir_unpack_unorm_4x8(b,x);
+    if (n == 1 && (!strcmp(name,"air.convert.u.i32.f.f32") ||
+                   !strcmp(name,"air.convert.u.i32.f.f16"))) return nir_f2u32(b,x);
+    if (n == 1 && !strcmp(name,"air.convert.u.v2i16.f.v2f32")) return nir_f2u16(b,x);
+    if (n == 1 && (!strcmp(name,"air.convert.f.f32.u.i16") ||
+                   !strcmp(name,"air.convert.f.v2f32.u.v2i16"))) return nir_u2f32(b,x);
+    if (n == 2 && (!strcmp(name,"air.min.u.i32") || !strcmp(name,"air.min.u.v2i16"))) return nir_umin(b,x,y);
+    if (n == 3 && !strcmp(name,"air.clamp.s.v2i16")) return nir_imin(b,nir_imax(b,x,y),z);
     if (n == 1 && (!strcmp(name,"air.convert.f.f32.u.i32") ||
                    !strcmp(name,"air.convert.f.v2f32.u.v2i32"))) return nir_u2f32(b,x);
     if (n == 1 && !strcmp(name,"air.convert.f.v2f16.u.v2i32")) return nir_u2f16(b,x);
@@ -121,7 +131,7 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     if (n == 1 && !strcmp(name,"air.convert.f.f16.s.i32")) return nir_i2f16(b,x);
     if (n == 1 && !strcmp(name,"air.convert.f.f16.u.i8")) return nir_u2f16(b,x);
     if (n == 1 && !strcmp(name,"air.convert.f.f32.u.i8")) return nir_u2f32(b,x);
-    if (n == 1 && (!strcmp(name,"air.all.v2i1") || !strcmp(name,"air.all.v3i1") || !strcmp(name,"air.any.v4i1"))) {
+    if (n == 1 && (!strcmp(name,"air.all.v2i1") || !strcmp(name,"air.all.v3i1") || !strcmp(name,"air.any.v2i1") || !strcmp(name,"air.any.v3i1") || !strcmp(name,"air.any.v4i1"))) {
         nir_def *r = nir_channel(b,x,0);
         for (unsigned i = 1; i < x->num_components; i++)
             r = name[5] == 'l' ? nir_iand(b,r,nir_channel(b,x,i)) : nir_ior(b,r,nir_channel(b,x,i));
@@ -129,6 +139,11 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     }
 #define MATCH(op, argc) (n == argc && !strncmp(name,"air." op, sizeof("air." op)-1) && \
                          !strcmp(name+sizeof("air." op)-1,suffix))
+    if (MATCH("fast_ceil",1) || MATCH("ceil",1)) return nir_fceil(b,x);
+    if (MATCH("fast_fmax3",3) || MATCH("fmax3",3)) return nir_fmax(b,nir_fmax(b,x,y),z);
+    if (MATCH("fast_exp",1) || MATCH("exp",1)) return nir_fexp2(b,nir_fmul_imm(b,x,1.4426950408889634));
+    if (MATCH("fast_log",1) || MATCH("log",1)) return nir_fmul_imm(b,nir_flog2(b,x),0.6931471805599453);
+    if (MATCH("fast_powr",2) || MATCH("powr",2)) return nir_fpow(b,x,y);
     if (MATCH("fwidth",1))
         return nir_fadd(b,nir_fabs(b,nir_ddx(b,x)),nir_fabs(b,nir_ddy(b,x)));
     if (MATCH("dfdx",1)) return nir_ddx(b,x);

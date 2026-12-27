@@ -10,15 +10,22 @@
 
 #include "air_ops.h"
 
-typedef struct { nir_def *field[17]; } aggregate;
+typedef struct { nir_def *field[17], **nested[17]; } aggregate;
 
 typedef struct {
-    unsigned remaining, next_sampler;
+    unsigned remaining, next_sampler, buffers;
+    bool wrote_image;
     unsigned *global_sampler;
     nir_variable *rt[8];
 } inline_state;
 
 typedef struct {
+    nir_variable *temp;
+    bool shared;
+} storage;
+
+typedef struct {
+    storage *mem;
     nir_def **v;
     aggregate *agg;
     unsigned *textures, *samplers;
@@ -43,7 +50,10 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     unsigned *textures = rzalloc_array(program->ctx, unsigned, m->value_count);
     unsigned *samplers = rzalloc_array(program->ctx, unsigned, m->value_count);
     if (!textures || !samplers) return NULL;
-    frame local = {v, agg, textures, samplers};
+    bool cs = m->stage == NM_AIR_STAGE_KERNEL;
+    storage *mem = rzalloc_array(program->ctx, storage, m->value_count);
+    if (!mem) return NULL;
+    frame local = {mem,v,agg,textures,samplers};
     if (call) {
         for (unsigned i = 0; i < m->first_param_val_id; i++) {
             v[i] = caller->v[i];
@@ -53,6 +63,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         for (unsigned i = 0; i < call->count; i++) {
             unsigned id = m->first_param_val_id + i, src = call->ids[i];
+            mem[id] = caller->mem[src];
             v[id] = caller->v[src];
             agg[id] = caller->agg[src];
             textures[id] = caller->textures[src];
@@ -65,7 +76,40 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         if (arg->param_index != i || arg->type_id >= m->type_count) return NULL;
         const nm_bc_type_t *t = &m->types[arg->type_id];
         snprintf(program->error, sizeof(program->error), "argument %u kind=%u", i, arg->kind);
-        if (standalone && !vs && arg->kind == NM_ARG_TARGET && arg->buffer_index < 8) {
+        if (cs && arg->kind == NM_ARG_BUFFER && t->kind == NM_TY_PTR) {
+            if (t->addr_space == 3) {
+                // Offline ABI reserves one 16 KiB dynamic threadgroup buffer.
+                if (b->shader->info.shared_size) return NULL;
+                b->shader->info.shared_size = 16384;
+                mem[id].shared = true;
+                v[id] = nir_imm_int64(b,0);
+            } else {
+                unsigned slot = arg->buffer_index;
+                if (slot >= 31) return NULL;
+                if (slot >= state->buffers) state->buffers = slot+1;
+                v[id] = slot < 4 ? nir_load_inline_data_intel(b,1,64,nir_imm_int(b,8*slot),.base=0) :
+                                   nir_imm_int64(b,NM_BUFFER_VA(slot));
+            }
+        } else if (cs && arg->kind != NM_ARG_TEXTURE && arg->kind != NM_ARG_SAMPLER) {
+            nir_def *value;
+            switch (arg->kind) {
+            case NM_ARG_THREAD_POSITION_IN_GRID: value = nir_load_global_invocation_id(b,32); break;
+            case NM_ARG_THREAD_POSITION_IN_THREADGROUP: value = nir_load_local_invocation_id(b); break;
+            case NM_ARG_THREADGROUP_POSITION_IN_GRID: value = nir_load_workgroup_id(b); break;
+            case NM_ARG_LID: value = nir_load_local_invocation_index(b); break;
+            case NM_ARG_SIZE: value = nir_load_workgroup_size(b); break;
+            case NM_ARG_GRID: value = nir_load_global(b,3,32,nir_imm_int64(b,NM_BUFFER_VA(31)+4096),.align_mul=4); break;
+            case NM_ARG_SGID: value = nir_load_subgroup_id(b); break;
+            case NM_ARG_SGCOUNT: value = nir_load_num_subgroups(b); break;
+            case NM_ARG_LANE: value = nir_load_subgroup_invocation(b); break;
+            default: return NULL;
+            }
+            unsigned width = t->kind == NM_TY_VECTOR ? t->bits : 1;
+            if (t->kind == NM_TY_VECTOR && t->elem_type < m->type_count) t = m->types+t->elem_type;
+            if (!width || width > value->num_components || t->kind != NM_TY_INT ||
+                (t->bits != 16 && t->bits != 32)) return NULL;
+            v[id] = nir_u2uN(b,nir_trim_vector(b,value,width),t->bits);
+        } else if (standalone && !vs && arg->kind == NM_ARG_TARGET && arg->buffer_index < 8) {
             unsigned width = t->kind == NM_TY_VECTOR ? t->bits : 1;
             unsigned elem = t->kind == NM_TY_VECTOR ? t->elem_type : arg->type_id;
             if (!width || width > 4 || elem >= m->type_count ||
@@ -79,7 +123,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             rt->data.fb_fetch_output = true;
             v[id] = nir_trim_vector(b,nir_load_var(b,rt),width);
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
-        } else if (arg->kind == NM_ARG_BUFFER && !arg->writable && t->kind == NM_TY_PTR &&
+        } else if (arg->kind == NM_ARG_BUFFER && (standalone || !arg->writable) && t->kind == NM_TY_PTR &&
             (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 2u)) {
             v[id] = nir_imm_int64(b, NM_BUFFER_VA(arg->buffer_index));
         } else if (standalone && ((vs && arg->kind == NM_ARG_ATTRIBUTE) ||
@@ -91,7 +135,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             nir_variable *in = nir_variable_create(b->shader, nir_var_shader_in,
                 glsl_vec_type(width), arg->semantic);
             in->data.location = vs ? VERT_ATTRIB_GENERIC0 + arg->buffer_index : VARYING_SLOT_VAR0 + varying++;
-            if (!vs) in->data.interpolation = INTERP_MODE_SMOOTH;
+            if (!vs) in->data.interpolation = arg->linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if (vs && (arg->kind == NM_ARG_VERTEX_ID || (standalone && arg->kind == NM_ARG_INSTANCE_ID))) {
@@ -99,6 +143,11 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             nir_def *index = arg->kind == NM_ARG_VERTEX_ID ? nir_load_vertex_id_zero_base(b) :
                 nir_iadd(b,nir_load_instance_id(b),nir_load_base_instance(b));
             v[id] = nir_u2uN(b,index,t->bits);
+        } else if (standalone && !vs && arg->kind == NM_ARG_POINT_COORD) {
+            nir_variable *in = nir_variable_create(b->shader,nir_var_shader_in,glsl_vec2_type(),"point_coord");
+            in->data.location = VARYING_SLOT_PNTC;
+            in->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+            v[id] = nir_load_var(b,in);
         } else if (!vs && arg->kind == NM_ARG_POSITION)
             v[id] = nir_load_frag_coord(b);
         else if (!vs && arg->kind == NM_ARG_VARYING) {
@@ -124,10 +173,14 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             in->data.location = VARYING_SLOT_VAR0 + slot;
             in->data.interpolation = INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
-        } else if (!vs && (standalone || !arg->buffer_index) && t->kind == NM_TY_PTR && !arg->writable) {
-            if (arg->kind == NM_ARG_TEXTURE && t->addr_space == 1) textures[id] = 1 + arg->buffer_index;
+        } else if (!vs && (standalone || !arg->buffer_index) && t->kind == NM_TY_PTR && (!arg->writable || standalone)) {
+            if (arg->kind == NM_ARG_TEXTURE && t->addr_space == 1 && arg->buffer_index < 128) {
+                textures[id] = 1 + arg->buffer_index;
+                v[id] = nir_imm_int64(b,textures[id]);
+            }
             else if (arg->kind == NM_ARG_SAMPLER && t->addr_space == 2 && arg->buffer_index < 16) {
                 samplers[id] = 1 + arg->buffer_index;
+                v[id] = nir_imm_int64(b,arg->buffer_index);
                 if (samplers[id] > state->next_sampler) state->next_sampler = samplers[id];
             }
             else return NULL;
@@ -145,11 +198,27 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (!state->global_sampler[global] && state->next_sampler < 16)
                     state->global_sampler[global] = ++state->next_sampler;
                 samplers[i] = state->global_sampler[global];
+                if (samplers[i]) v[i] = nir_imm_int64(b,samplers[i]-1);
+            }
+        }
+        if (standalone && value->initializer && i < root->first_param_val_id &&
+            value->type_id < m->type_count && m->types[value->type_id].kind == NM_TY_STRUCT)
+            v[i] = nir_imm_int64(b,UINT64_C(0x10000000)+65536ull*i);
+        if (standalone && value->gep_base && value->gep_base <= root->first_param_val_id) {
+            // Host materializes initialized constant objects in a separate
+            // address range, indexed by module-global SSA ID.
+            unsigned base = value->gep_base-1;
+            if (m->values[base].initializer) {
+                if (!v[base]) v[base] = nir_imm_int64(b,UINT64_C(0x10000000)+65536ull*base);
+                nm_bc_inst_t expr = {.op0=base,.dst_type=value->gep_type,.count=value->num_indices};
+                memcpy(expr.ids,value->indices,sizeof(value->indices));
+                v[i] = gep(b,m,&expr,v);
             }
         }
         if (!value->is_const) continue;
         if (value->type_id >= m->type_count) return NULL;
         const nm_bc_type_t *t = &m->types[value->type_id];
+        if (t->kind == NM_TY_PTR && !value->const_i64) v[i] = nir_imm_int64(b,0);
         if (t->kind == NM_TY_VECTOR && t->bits <= 4 && t->elem_type < m->type_count) {
             nir_def *lanes[4];
             unsigned bits = m->types[t->elem_type].bits;
@@ -185,13 +254,48 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         blocks[i]->cf_node.parent = &b->impl->cf_node;
         exec_list_push_tail(&b->impl->body, &blocks[i]->cf_node.node);
     }
+    // Visit dominators before their users even when AIR serializes a
+    // dominated block first. PHIs are wired after the final block.
+    unsigned *start = rzalloc_array(program->ctx,unsigned,n+1);
+    unsigned *order = rzalloc_array(program->ctx,unsigned,n);
+    bool *seen = rzalloc_array(program->ctx,bool,n);
+    nir_block ***edges = rzalloc_array(program->ctx,nir_block **,n);
+    if (!start || !order || !seen || !edges) return NULL;
+    unsigned ends = 0;
+    for (unsigned i=0; i<m->inst_count; i++) {
+        nm_bc_op_kind_t kind = m->insts[i].kind;
+        if (kind == NM_OP_BR || kind == NM_OP_SWITCH || kind == NM_OP_RET) {
+            if (ends >= n) return NULL;
+            start[++ends] = i+1;
+        }
+    }
+    if (ends != n || start[n] != m->inst_count) return NULL;
+    unsigned tail = 1;
+    seen[0] = true;
+    for (unsigned i=0; i<tail; i++) {
+        const nm_bc_inst_t *term = m->insts+start[order[i]+1]-1;
+        if (term->kind == NM_OP_RET) continue;
+        unsigned successors = term->kind == NM_OP_SWITCH ? term->count/2+1 : term->count == 3 ? 2 : 1;
+        for (unsigned j=0; j<successors; j++) {
+            unsigned to = !j ? term->subop : term->kind == NM_OP_SWITCH ? term->ids[2*j-1] : term->flags;
+            if (to >= n) return NULL;
+            if (!seen[to]) { seen[to]=true; order[tail++]=to; }
+        }
+    }
+    if (tail != n) return NULL;
     static const char *ops[] = {"?", "CAST", "GEP", "LOAD", "STORE", "BINOP", "RET",
         "INSERTELEMENT","EXTRACTELEMENT","SHUFFLEVECTOR","INSERTVAL","EXTRACTVAL",
-        "CALL","CMP2","SELECT","BR","PHI","NEG"};
+        "CALL","CMP2","SELECT","BR","PHI","NEG","ALLOCA","SWITCH"};
     nir_block *return_block = NULL;
     nir_def *returned = NULL;
     unsigned return_id = 0;
-    for (unsigned i = 0; i < m->inst_count; i++) {
+    unsigned next = 0;
+    for (unsigned step = 0, i = 0; step < m->inst_count; step++, i++) {
+        if (i == start[block+1]) {
+            block = order[++next];
+            b->cursor = nir_after_block(blocks[block]);
+            i = start[block];
+        }
         const nm_bc_inst_t *op = &m->insts[i];
         if (op->op0 >= m->value_count || op->op1 >= m->value_count ||
             op->op2 >= m->value_count || op->dst_val >= m->value_count) return NULL;
@@ -204,22 +308,35 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         if (dst->kind == NM_TY_VECTOR && dst->elem_type < m->type_count) dst = m->types + dst->elem_type;
         nir_def *z = v[op->op2];
         switch (op->kind) {
+        case NM_OP_SWITCH:
+            if (!a || a->num_components != 1) return NULL;
+            edges[block] = rzalloc_array(program->ctx,nir_block *,n);
+            if (!edges[block]) return NULL;
+            for (unsigned j=0; j<op->count; j+=2) {
+                unsigned to = op->ids[j+1];
+                if (to == op->subop || edges[block][to]) continue;
+                nir_def *test = NULL;
+                for (unsigned k=j; k<op->count; k+=2) {
+                    if (op->ids[k+1] != to) continue;
+                    nir_def *match = nir_ieq_imm(b,a,m->values[op->ids[k]].const_i64);
+                    test = test ? nir_ior(b,test,match) : match;
+                }
+                nir_block *other = nir_block_create(b->impl);
+                other->cf_node.parent = &b->impl->cf_node;
+                exec_list_push_tail(&b->impl->body,&other->cf_node.node);
+                edges[block][to] = nir_cursor_current_block(b->cursor);
+                nir_goto_if(b,blocks[to],test,other);
+                b->cursor = nir_after_block(other);
+            }
+            edges[block][op->subop] = nir_cursor_current_block(b->cursor);
+            nir_goto(b,blocks[op->subop]);
+            continue;
         case NM_OP_BR:
             if (op->count == 3 && (!a || a->bit_size != 1 || a->num_components != 1)) return NULL;
-            if (op->subop >= n || op->flags >= n) return NULL;
             exits[block] = nir_cursor_current_block(b->cursor);
-            if (op->count == 3)
-                nir_goto_if(b,blocks[op->subop],a,blocks[op->flags]);
-            else
-                nir_goto(b,blocks[op->subop]);
-            if (++block < n) {
-                b->cursor = nir_after_block(blocks[block]);
-                continue;
-            }
-            if (i + 1 != m->inst_count || !return_block) return NULL;
-            b->cursor = nir_after_block(return_block);
-            a = returned;
-            goto finish;
+            if (op->count == 3) nir_goto_if(b,blocks[op->subop],a,blocks[op->flags]);
+            else nir_goto(b,blocks[op->subop]);
+            continue;
         case NM_OP_PHI: {
             if (!block || !width || width > 4 || !dst->bits) return NULL;
             nir_phi_instr *phi = nir_phi_instr_create(b->shader);
@@ -229,11 +346,48 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         case NM_OP_CMP: res = compare(b,op->subop,a,r); break;
         case NM_OP_SELECT:
-            if (!a || !r || !z || z->bit_size != 1) return NULL;
+            if (!a || !r || !z || z->bit_size != 1 || a->bit_size != r->bit_size || a->num_components != r->num_components ||
+                (z->num_components != 1 && z->num_components != a->num_components)) return NULL;
+            if (mem[op->op0].temp != mem[op->op1].temp ||
+                mem[op->op0].shared != mem[op->op1].shared) return NULL;
+            mem[op->dst_val] = mem[op->op0];
             res = nir_bcsel(b,z,a,r);
             break;
         case NM_OP_NEG: if (a && !op->subop) res = nir_fneg(b,a); break;
-        case NM_OP_GEP: res = gep(b,m,op,v); break;
+        case NM_OP_ALLOCA: {
+            unsigned align, size = layout(m,op->dst_type,0,&align,UINT32_MAX);
+            if (!size || size > 16384) return NULL;
+            mem[op->dst_val].temp = nir_local_variable_create(b->impl,
+                glsl_array_type(glsl_uint_type(),(size+3)/4,0),"stack");
+            res = nir_imm_int64(b,0);
+            break;
+        }
+        case NM_OP_GEP:
+            mem[op->dst_val] = mem[op->op0];
+            res = gep(b,m,op,v);
+            break;
+        case NM_OP_STORE: {
+            if (!a || !r || a->bit_size != 64 || r->bit_size < 8) return NULL;
+            storage ptr = mem[op->op0];
+            if (ptr.temp) {
+                if (r->bit_size > 32) return NULL;
+                for (unsigned j=0; j<r->num_components; j++) {
+                    nir_def *off = nir_iadd_imm(b,nir_u2u32(b,a),j*(r->bit_size/8));
+                    nir_def *idx = nir_ushr_imm(b,off,2);
+                    nir_def *value = nir_u2u32(b,nir_channel(b,r,j));
+                    if (r->bit_size < 32) {
+                        nir_def *shift = nir_ishl_imm(b,nir_iand_imm(b,off,3),3);
+                        nir_def *mask = nir_ishl(b,nir_imm_int(b,(1u<<r->bit_size)-1),shift);
+                        nir_def *old = nir_load_array_var(b,ptr.temp,idx);
+                        value = nir_ior(b,nir_iand(b,old,nir_inot(b,mask)),nir_ishl(b,value,shift));
+                    }
+                    nir_store_array_var(b,ptr.temp,idx,value,1);
+                }
+            } else if (ptr.shared)
+                nir_store_shared(b,r,nir_u2u32(b,a),.align_mul=r->bit_size/8);
+            else nir_store_global(b,r,a,.align_mul=r->bit_size/8);
+            continue;
+        }
         case NM_OP_LOAD: {
             // The host materializes post-initialization function constants.
             // A byte per global SSA ID keeps all alternatives live in the ISA.
@@ -246,7 +400,20 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 i, op->op0, m->values[op->op0].initializer, dst->bits);
             if (!a || a->bit_size != 64 || !width || width > 4 ||
                 (dst->bits != 8 && dst->bits != 16 && dst->bits != 32 && dst->bits != 64)) return NULL;
-            res = nir_load_global(b,width,dst->bits,a,.align_mul=dst->bits/8);
+            if (mem[op->op0].temp) {
+                if (dst->bits > 32) return NULL;
+                nir_def *lanes[4];
+                for (unsigned j=0; j<width; j++) {
+                    nir_def *off = nir_iadd_imm(b,nir_u2u32(b,a),j*(dst->bits/8));
+                    nir_def *word = nir_load_array_var(b,mem[op->op0].temp,nir_ushr_imm(b,off,2));
+                    if (dst->bits < 32)
+                        word = nir_ushr(b,word,nir_ishl_imm(b,nir_iand_imm(b,off,3),3));
+                    lanes[j] = nir_u2uN(b,word,dst->bits);
+                }
+                res = nir_vec(b,lanes,width);
+            } else if (mem[op->op0].shared)
+                res = nir_load_shared(b,width,dst->bits,nir_u2u32(b,a),.align_mul=dst->bits/8);
+            else res = nir_load_global(b,width,dst->bits,a,.align_mul=dst->bits/8);
             break;
         }
         case NM_OP_CAST:
@@ -254,8 +421,16 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             switch (op->subop) {
             case 0: case 1: res = nir_u2uN(b,a,dst->bits); break;
             case 2: res = nir_i2iN(b,a,dst->bits); break;
+            case 3: res = nir_f2uN(b,a,dst->bits); break;
+            case 4: res = nir_f2iN(b,a,dst->bits); break;
+            case 5: res = nir_u2fN(b,a,dst->bits); break;
+            case 6: res = nir_i2fN(b,a,dst->bits); break;
             case 7: case 8: res = nir_f2fN(b,a,dst->bits); break;
-            case 11: if (a->bit_size == dst->bits && width == a->num_components) res = a; break;
+            case 11:
+                if (a->bit_size*a->num_components != dst->bits*width) return NULL;
+                res = nir_bitcast_vector(b,a,dst->bits);
+                mem[op->dst_val] = mem[op->op0];
+                break;
             default: return NULL;
             }
             break;
@@ -271,10 +446,13 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (t->kind == NM_TY_FLOAT || t->kind == NM_TY_HALF)
                     res = op->subop == 0 ? nir_fadd(b,a,r) : op->subop == 1 ? nir_fsub(b,a,r) :
                           op->subop == 2 ? nir_fmul(b,a,r) : nir_fdiv(b,a,r);
+                else if (t->kind == NM_TY_INT && op->subop == 4) res = nir_idiv(b,a,r);
                 else if (t->kind == NM_TY_INT && op->subop <= 2)
                     res = op->subop == 0 ? nir_iadd(b,a,r) : op->subop == 1 ? nir_isub(b,a,r) : nir_imul(b,a,r);
                 break;
             }
+            case 3: res = nir_udiv(b,a,r); break;
+            case 9: res = nir_ishr(b,a,nir_u2u32(b,r)); break;
             case 7: res = nir_ishl(b, a, nir_u2u32(b,r)); break;
             case 8: res = nir_ushr(b,a,nir_u2u32(b,r)); break;
             case 11: res = nir_ior(b,a,r); break;
@@ -287,6 +465,14 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         case NM_OP_EXTRACT_ELEMENT: {
             bool insert = op->kind == NM_OP_INSERT_ELEMENT;
             const nm_bc_value_t *idx = &m->values[insert ? op->op2 : op->op1];
+            if (insert && a && r && z && !idx->is_const && r->num_components == 1 && z->num_components == 1) {
+                res = nir_vector_insert(b,a,r,nir_u2u32(b,z));
+                break;
+            }
+            if (!insert && a && r && !idx->is_const && r->num_components == 1) {
+                res = nir_vector_extract(b,a,nir_u2u32(b,r));
+                break;
+            }
             if (!a || !idx->is_const || (uint64_t)idx->const_i64 >= a->num_components)
                 return NULL;
             if (insert && (!r || r->num_components != 1)) return NULL;
@@ -310,6 +496,18 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         case NM_OP_INSERT_VALUE:
             if (!r || op->subop >= 17) return NULL;
+            if (op->flags) {
+                // Keep nested fields separate from the outer stage outputs.
+                if (op->flags > 16) return NULL;
+                agg[op->dst_val] = agg[op->op0];
+                nir_def **fields = rzalloc_array(program->ctx,nir_def *,16);
+                if (!fields) return NULL;
+                if (agg[op->op0].nested[op->subop])
+                    memcpy(fields,agg[op->op0].nested[op->subop],16*sizeof(*fields));
+                agg[op->dst_val].nested[op->subop] = fields;
+                fields[op->flags-1] = r;
+                continue;
+            }
             agg[op->dst_val] = agg[op->op0];
             agg[op->dst_val].field[op->subop] = r;
             continue;
@@ -319,11 +517,57 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             for (unsigned j = 0; j < root->helper_count; j++)
                 if (root->helpers[j].kernel_fn_val_id == op->subop)
                     helper = &root->helpers[j];
+            for (unsigned k=0; k<op->count; k++) if (op->ids[k] >= m->value_count) return NULL;
             if (helper) {
-                if (!op->dst_val || helper->kernel_param_count != op->count) return NULL;
+                if (helper->kernel_param_count != op->count) return NULL;
                 res = lower(b,root,helper,&local,op,depth+1,state,vertex,program);
+                if (!op->dst_val && res) continue;
                 if (res && dst->kind == NM_TY_STRUCT && agg[op->dst_val].field[0]) continue;
                 break;
+            }
+            if (op->count == 4 && !strcmp(name,"llvm.memcpy.p0i8.p0i8.i64")) {
+                const nm_bc_value_t *len = m->values+op->op2, *vol = m->values+op->ids[3];
+                nir_variable *to = mem[op->op0].temp, *from = mem[op->op1].temp;
+                if (!a || !r || !to || !from || !len->is_const || len->const_i64 % 4 ||
+                    (uint64_t)len->const_i64 > 16384 || !vol->is_const || vol->const_i64) return NULL;
+                nir_def *di = nir_ushr_imm(b,nir_u2u32(b,a),2);
+                nir_def *si = nir_ushr_imm(b,nir_u2u32(b,r),2);
+                for (int j=0; j<len->const_i64/4; j++)
+                    nir_store_array_var(b,to,nir_iadd_imm(b,di,j),
+                        nir_load_array_var(b,from,nir_iadd_imm(b,si,j)),1);
+                continue;
+            }
+            if (op->count == 2 && (!strcmp(name,"llvm.lifetime.start.p0i8") ||
+                                   !strcmp(name,"llvm.lifetime.end.p0i8"))) continue;
+            if (standalone && !op->count && (!strcmp(name,"air.get_null_texture_2d") ||
+                                              !strcmp(name,"air.get_null_texture_3d"))) {
+                // Reserve a host-bound null surface for optional resources.
+                textures[op->dst_val] = 240;
+                res = nir_imm_int64(b,240);
+                break;
+            }
+            if (cs && op->count == 2 && !strcmp(name,"air.wg.barrier")) {
+                if (!m->values[op->op0].is_const || m->values[op->op0].const_i64 != 2 ||
+                    !m->values[op->op1].is_const || m->values[op->op1].const_i64 != 1) return NULL;
+                nir_barrier(b,.execution_scope=SCOPE_WORKGROUP,.memory_scope=SCOPE_WORKGROUP,
+                            .memory_semantics=NIR_MEMORY_ACQ_REL,.memory_modes=nir_var_mem_shared);
+                continue;
+            }
+            if (cs && a && op->count == 1 && !strcmp(name,"air.simd_sum.v3f32")) {
+                res = nir_reduce(b,a,.reduction_op=nir_op_fadd);
+                break;
+            }
+            if (standalone && op->count == 5 && textures[op->op0] &&
+                (!strcmp(name,"air.write_texture_2d.v4f16") || !strcmp(name,"air.write_texture_2d.v4f32") ||
+                 !strcmp(name,"air.write_texture_2d.i16.v4f16") || !strcmp(name,"air.write_texture_2d.i16.v4f32"))) {
+                const nm_bc_value_t *lod = m->values+op->ids[3], *flags = m->values+op->ids[4];
+                if (!r || !z || r->num_components != 2 || z->num_components != 4 ||
+                    !lod->is_const || lod->const_i64 || !flags->is_const || flags->const_i64 != 2) return NULL;
+                nir_image_store(b,nir_imm_int(b,textures[op->op0]),nir_pad_vector(b,nir_u2u32(b,r),4),
+                    nir_imm_int(b,0),nir_f2f32(b,z),nir_imm_int(b,0),
+                    .image_dim=GLSL_SAMPLER_DIM_2D,.src_type=nir_type_float32);
+                state->wrote_image = true;
+                continue;
             }
             if (!vs && !op->count && !strcmp(name,"air.discard_fragment")) {
                 nir_demote(b);
@@ -333,21 +577,24 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 samplers[op->dst_val] = UINT32_MAX;
                 continue;
             }
-            if (standalone && op->count == 2 && textures[op->op0] && r &&
+            unsigned binding = textures[op->op0];
+            nir_def *dynamic = !binding && a && a->bit_size == 64 && a->num_components == 1 &&
+                strstr(name,"texture_") ? nir_u2u32(b,a) : NULL;
+            if (standalone && op->count == 2 && (binding || dynamic) && r &&
                 (!strcmp(name,"air.get_width_texture_2d") || !strcmp(name,"air.get_height_texture_2d"))) {
-                nir_def *size = nir_build_tex(b,nir_texop_txs,.texture_index=textures[op->op0],
+                nir_def *size = nir_build_tex(b,nir_texop_txs,.texture_index=binding,.texture_offset=dynamic,
                                               .dim=GLSL_SAMPLER_DIM_2D,.lod=r);
                 res = nir_channel(b,size,!strcmp(name,"air.get_height_texture_2d"));
                 break;
             }
-            if (standalone && op->count == 6 && textures[op->op0] && samplers[op->op1] == UINT32_MAX &&
+            if (standalone && op->count == 6 && (binding || dynamic) && samplers[op->op1] == UINT32_MAX &&
                 (!strcmp(name,"air.read_texture_2d.v4f32") || !strcmp(name,"air.read_texture_2d.v4f16") ||
                  !strcmp(name,"air.read_texture_2d.u.v4i32"))) {
                 nir_def *offset = v[op->ids[3]], *lod = v[op->ids[4]];
                 const nm_bc_value_t *flags = &m->values[op->ids[5]];
                 if (!z || z->num_components != 2 || !offset || offset->num_components != 2 ||
-                    !lod || !flags->is_const || flags->const_i64) return NULL;
-                nir_def *read = nir_build_tex(b,nir_texop_txf,.texture_index=textures[op->op0],
+                    !lod || !flags->is_const || (flags->const_i64 && flags->const_i64 != 1)) return NULL;
+                nir_def *read = nir_build_tex(b,nir_texop_txf,.texture_index=binding,.texture_offset=dynamic,
                     .dim=GLSL_SAMPLER_DIM_2D,.lod=lod,.coord=nir_iadd(b,z,offset),
                     .dest_type=strstr(name,"i32") ? nir_type_uint32 : nir_type_float32);
                 agg[op->dst_val].field[0] = strstr(name,"f16") ? nir_f2f16(b,read) : read;
@@ -355,12 +602,17 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             }
             bool array = standalone && !strcmp(name,"air.sample_texture_1d_array.v4f32");
             bool one = array || (standalone && !strcmp(name,"air.sample_texture_1d.v4f32"));
-            if (!one && strcmp(name,"air.sample_texture_2d.v4f32") && strcmp(name,"air.sample_texture_2d.v4f16")) {
+            bool three = standalone && (!strcmp(name,"air.sample_texture_3d.v4f16") ||
+                                         !strcmp(name,"air.sample_texture_3d.v4f32"));
+            if (!one && !three && strcmp(name,"air.sample_texture_2d.v4f32") && strcmp(name,"air.sample_texture_2d.v4f16")) {
                 res = math_call(b,name,op->count,a,r,z);
                 break;
             }
-            if (vs || op->count != 9u + array || !textures[op->op0] || !z || z->num_components != (one ? 1 : 2) ||
-                !samplers[op->op1] || samplers[op->op1] > 16) return NULL;
+            unsigned sampler = samplers[op->op1];
+            nir_def *sampler_offset = !sampler && r && r->bit_size == 64 && r->num_components == 1 ?
+                nir_u2u32(b,r) : NULL;
+            if (vs || op->count != 9u + array || (!binding && !dynamic) || !z || z->num_components != (one ? 1 : three ? 3 : 2) ||
+                (!sampler && !sampler_offset) || sampler > 16) return NULL;
             const nm_bc_type_t *fn = m->types + m->values[op->subop].type_id;
             for (unsigned j = 0; j < op->count; j++) {
                 if (m->values[op->ids[j]].type_id != m->func_params[fn->param_start+j]) return NULL;
@@ -368,7 +620,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 const nm_bc_value_t *c = m->values + op->ids[j];
                 if (standalone && !one && j == 4 && v[op->ids[j]] && v[op->ids[j]]->num_components == 2) continue;
                 if (standalone && !one && j == 5 && c->is_const && c->const_i64 == -1) continue;
-                if (standalone && !one && j == 6 && m->values[op->ids[5]].const_i64 == -1 && v[op->ids[6]]) continue;
+                if (standalone && !one && j == 6 && (m->values[op->ids[5]].const_i64 == -1 || (!cs && !vs)) && v[op->ids[6]]) continue;
                 if (!c->is_const || c->const_i64 != (j == 3 && !one ? -1 : 0) || c->lanes[0] || c->lanes[1])
                     return NULL;
             }
@@ -378,12 +630,16 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             }
             nir_def *lod = one ? nir_imm_float(b,0) :
                 m->values[op->ids[5]].const_i64 == -1 ? v[op->ids[6]] : NULL;
-            nir_def *sample = nir_build_tex(b, lod ? nir_texop_txl : nir_texop_tex, .coord = z,
+            const nm_bc_value_t *level = m->values+op->ids[6];
+            nir_def *bias = !lod && (!level->is_const || level->const_i64) ? v[op->ids[6]] : NULL;
+            nir_def *sample = nir_build_tex(b, lod ? nir_texop_txl : bias ? nir_texop_txb : nir_texop_tex, .coord = z,
                 .lod = lod, .is_array = array,
-                .texture_index = textures[op->op0], .sampler_index = samplers[op->op1]-1,
-                .dim = one ? GLSL_SAMPLER_DIM_1D : GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+                .texture_index=binding,.texture_offset=dynamic, .sampler_index=sampler ? sampler-1 : 0, .sampler_offset=sampler_offset,
+                .dim = one ? GLSL_SAMPLER_DIM_1D : three ? GLSL_SAMPLER_DIM_3D : GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+            // This Mesa builder counts bias without attaching its source.
+            if (bias) nir_tex_instr_add_src(nir_def_as_tex(sample),nir_tex_src_bias,bias);
             const nm_bc_value_t *offset = &m->values[op->ids[4]];
-            if (!one && (!offset->is_const || offset->lanes[0] || offset->lanes[1]))
+            if (!one && (!offset->is_const || offset->lanes[0] || offset->lanes[1] || (three && offset->lanes[2])))
                 nir_tex_instr_add_src(nir_def_as_tex(sample),nir_tex_src_offset,v[op->ids[4]]);
             agg[op->dst_val].field[0] = strstr(name,"f16") ? nir_f2f16(b,sample) : sample;
             program->sampled = true;
@@ -391,82 +647,113 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         case NM_OP_EXTRACT_VALUE:
             if (op->subop >= 17) return NULL;
-            res = agg[op->op0].field[op->subop];
+            if (op->flags > 16 || (op->flags && !agg[op->op0].nested[op->subop])) return NULL;
+            res = op->flags ? agg[op->op0].nested[op->subop][op->flags-1] : agg[op->op0].field[op->subop];
             break;
         case NM_OP_RET:
             if (return_block) return NULL;
-            if (i + 1 != m->inst_count) {
-                if (!call || block + 1 >= n) return NULL;
-                return_block = nir_cursor_current_block(b->cursor);
-                returned = a;
-                return_id = op->op0;
-                b->cursor = nir_after_block(blocks[++block]);
-                continue;
-            }
-            if (block + 1 != n) return NULL;
+            return_block = nir_cursor_current_block(b->cursor);
+            returned = a;
             return_id = op->op0;
-finish:
-            // Resolve backedges after all local definitions are available.
-            for (unsigned k = 0, dest = 0; k < i; k++) {
-                const nm_bc_inst_t *in = &m->insts[k];
-                if (in->kind == NM_OP_BR || in->kind == NM_OP_RET) dest++;
-                if (in->kind != NM_OP_PHI) continue;
-                nir_phi_instr *phi = nir_def_as_phi(v[in->dst_val]);
-                for (unsigned j = 0; j < in->count; j += 2) {
-                    unsigned id = in->ids[j], from = in->ids[j+1];
-                    if (from >= n || !exits[from] || id >= m->value_count || !v[id] ||
-                        v[id]->bit_size != phi->def.bit_size ||
-                        v[id]->num_components != phi->def.num_components) return NULL;
-                    nir_phi_instr_add_src(phi,exits[from],v[id]);
-                }
-                nir_instr_insert(nir_before_block(blocks[dest]),&phi->instr);
-            }
-            if (call) {
-                if (!a && agg[return_id].field[0]) {
-                    caller->agg[call->dst_val] = agg[return_id];
-                    return agg[return_id].field[0];
-                }
-                return a;
-            }
-            if (vs) {
-                if (!a) a = agg[return_id].field[0];
-                for (unsigned j = 0; j < m->varying_count; j++) {
-                    nir_def *field = agg[return_id].field[j+1];
-                    if (field && field->bit_size == 16) field = nir_f2f32(b,field);
-                    if (!field || field->num_components > 4)
-                        return NULL;
-                    nir_variable *out = nir_variable_create(b->shader, nir_var_shader_out,
-                        glsl_vec_type(field->num_components), m->outputs[j]);
-                    out->data.location = VARYING_SLOT_VAR0 + j;
-                    nir_store_var(b, out, field, (1u << field->num_components) - 1);
-                }
-            }
-            if (!vs && !a && m->color_count == 1) a = agg[return_id].field[0];
-            if (!vs && m->color_count > 1) {
-                if (!standalone || m->color_count > 8) return NULL;
-                a = agg[return_id].field[0];
-                for (unsigned j = 1; j < m->color_count; j++) {
-                    nir_def *field = agg[return_id].field[j];
-                    if (field && field->bit_size == 16) field = nir_f2f32(b,field);
-                    if (!field || field->bit_size != 32 || field->num_components > 4) return NULL;
-                    nir_variable *rt = state->rt[m->color_slot[j]];
-                    if (!rt) rt = nir_variable_create(b->shader, nir_var_shader_out,
-                        glsl_vec_type(field->num_components), "color");
-                    if (glsl_get_vector_elements(rt->type) != field->num_components) return NULL;
-                    rt->data.location = FRAG_RESULT_DATA0 + m->color_slot[j];
-                    nir_store_var(b,rt,field,(1u << field->num_components)-1);
-                }
-            }
-            if (!vs && standalone && a && a->num_components < 4)
-                a = nir_pad_vector(b,a,4);
-            if (a && a->bit_size == 16) a = nir_f2f32(b,a);
-            return i + 1 == m->inst_count && a && a->num_components == 4 ? a : NULL;
+            continue;
         default: return NULL;
         }
         if (!res) return NULL;
         v[op->dst_val] = res;
     }
-    return NULL;
+    if (!return_block) return NULL;
+    b->cursor = nir_after_block(return_block);
+    nir_def *a = returned;
+    // Resolve backedges after all local definitions are available.
+    for (unsigned k = 0, dest = 0; k < m->inst_count; k++) {
+        const nm_bc_inst_t *in = &m->insts[k];
+        if (in->kind == NM_OP_BR || in->kind == NM_OP_SWITCH || in->kind == NM_OP_RET) dest++;
+        if (in->kind != NM_OP_PHI) continue;
+        nir_phi_instr *phi = nir_def_as_phi(v[in->dst_val]);
+        for (unsigned j = 0; j < in->count; j += 2) {
+            unsigned id = in->ids[j], from = in->ids[j+1];
+            if (from >= n || dest >= n || id >= m->value_count || !v[id] ||
+                mem[id].temp || mem[id].shared ||
+                v[id]->bit_size != phi->def.bit_size ||
+                v[id]->num_components != phi->def.num_components) return NULL;
+            nir_block *pred = edges[from] ? edges[from][dest] : exits[from];
+            if (!pred) return NULL;
+            bool duplicate = false;
+            for (unsigned l=0; l<j; l+=2) if (in->ids[l+1] == from) {
+                if (in->ids[l] != id) return NULL;
+                duplicate = true;
+            }
+            if (!duplicate) nir_phi_instr_add_src(phi,pred,v[id]);
+        }
+        nir_instr_insert(nir_before_block(blocks[dest]),&phi->instr);
+    }
+    if (call) {
+        if (!call->dst_val) return nir_imm_true(b);
+        if (!a && agg[return_id].field[0]) {
+            caller->agg[call->dst_val] = agg[return_id];
+            return agg[return_id].field[0];
+        }
+        return a;
+    }
+    if (cs || (!vs && !m->color_count && state->wrote_image)) return nir_imm_true(b);
+    if (vs) {
+        if (!a) a = agg[return_id].field[0];
+        for (unsigned j = 0; j < m->varying_count; j++) {
+            nir_def *field = agg[return_id].field[j+1];
+            if (field && field->bit_size == 16) field = nir_f2f32(b,field);
+            if (!field || field->num_components > 4)
+                return NULL;
+            nir_variable *out = nir_variable_create(b->shader, nir_var_shader_out,
+                glsl_vec_type(field->num_components), m->outputs[j]);
+            out->data.location = m->point_size_field == j+1 ? VARYING_SLOT_PSIZ : VARYING_SLOT_VAR0+j;
+            nir_store_var(b, out, field, (1u << field->num_components) - 1);
+        }
+    }
+    if (!vs && !a && m->color_count == 1) a = agg[return_id].field[0];
+    if (!vs && m->color_count > 1) {
+        if (!standalone || m->color_count > 8) return NULL;
+        a = agg[return_id].field[0];
+        for (unsigned j = 1; j < m->color_count; j++) {
+            nir_def *field = agg[return_id].field[j];
+            if (field && field->bit_size == 16) field = nir_f2f32(b,field);
+            if (!field || field->bit_size != 32 || field->num_components > 4) return NULL;
+            nir_variable *rt = state->rt[m->color_slot[j]];
+            if (!rt) rt = nir_variable_create(b->shader, nir_var_shader_out,
+                glsl_vec_type(field->num_components), "color");
+            if (glsl_get_vector_elements(rt->type) != field->num_components) return NULL;
+            rt->data.location = FRAG_RESULT_DATA0 + m->color_slot[j];
+            nir_store_var(b,rt,field,(1u << field->num_components)-1);
+        }
+    }
+    if (!vs && standalone && a && a->num_components < 4)
+        a = nir_pad_vector(b,a,4);
+    if (a && a->bit_size == 16) a = nir_f2f32(b,a);
+    return a && a->num_components == 4 ? a : NULL;
+}
+
+nir_shader *nm_lower_cs(const nm_air_module_t *m, const struct brw_compiler *compiler,
+                         void *ctx, unsigned size, unsigned *buffers, char *err, size_t cap) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+        &compiler->nir_options[MESA_SHADER_COMPUTE],"%s",m->kernel_name);
+    ralloc_steal(ctx,b.shader);
+    b.impl->structured = false;
+    b.shader->info.workgroup_size[0] = size;
+    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+    inline_state state = {.remaining=100000};
+    state.global_sampler = rzalloc_array(ctx,unsigned,m->first_param_val_id);
+    nm_render_program p = {.ctx=ctx};
+    if (!state.global_sampler || !lower(&b,m,m,NULL,NULL,0,&state,NULL,&p)) {
+        if (err && cap) snprintf(err,cap,"%s",p.error);
+        return NULL;
+    }
+    *buffers = state.buffers;
+    nir_jump(&b,nir_jump_return);
+    nir_sort_unstructured_blocks(b.impl);
+    nir_validate_shader(b.shader,"AIR compute CFG");
+    nir_lower_goto_ifs(b.shader);
+    nir_lower_indirect_derefs_to_if_else_trees(b.shader,nir_var_function_temp,32);
+    nir_validate_shader(b.shader,"AIR compute");
+    return b.shader;
 }
 
 static void quiet(void *data, unsigned *id, const char *fmt, ...) {
@@ -485,13 +772,15 @@ static const unsigned *compile_stage(const struct brw_compiler *compiler,
     inline_state state = {.remaining = 100000};
     state.global_sampler = rzalloc_array(p->ctx,unsigned,m->first_param_val_id);
     if (!state.global_sampler) return NULL;
-    nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
-                                             glsl_vec4_type(), vs ? "position" : "color");
-    out->data.location = vs ? VARYING_SLOT_POS : FRAG_RESULT_DATA0 + m->color_slot[0];
-    state.rt[m->color_slot[0]] = out;
+    nir_variable *out = NULL;
+    if (vs || m->color_count) {
+        out = nir_variable_create(b.shader,nir_var_shader_out,glsl_vec4_type(),vs ? "position" : "color");
+        out->data.location = vs ? VARYING_SLOT_POS : FRAG_RESULT_DATA0 + m->color_slot[0];
+        state.rt[m->color_slot[0]] = out;
+    }
     nir_def *result = lower(&b,m,m,NULL,NULL,0,&state,vertex,p);
     if (!result) return NULL;
-    nir_store_var(&b, out, result, 0xf);
+    if (out) nir_store_var(&b,out,result,0xf);
     nir_jump(&b,nir_jump_return);
     nir_sort_unstructured_blocks(b.impl);
     nir_validate_shader(b.shader,"AIR inlined CFG");

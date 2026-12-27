@@ -25,3 +25,6 @@ void nm_render_dispose(nm_render_program *program);
 // Prototype PPGTT convention. Each read-only buffer has its own 4 KiB slot.
 #define NM_BUFFER_VA(index) (UINT64_C(0xfe8000) + 4096ull * (index))
 unsigned nm_compile_stage(const nm_air_module_t *m, bool *validated, char *error, size_t cap);
+
+struct nir_shader *nm_lower_cs(const nm_air_module_t *m, const struct brw_compiler *compiler,
+                               void *ctx, unsigned size, unsigned *buffers, char *err, size_t cap);

@@ -41,6 +41,18 @@ int main(int argc, char **argv) {
         nm_metallib_dispose(&lib); free(buf); return 1;
     }
 
+    if (!strcmp(entry,"stack_switch")) {
+        unsigned allocas=0, switches=0, selects=0, shuffles=0;
+        for (unsigned i=0; i<mod.inst_count; i++) {
+            const nm_bc_inst_t *op = mod.insts+i;
+            allocas += op->kind == NM_OP_ALLOCA;
+            switches += op->kind == NM_OP_SWITCH;
+            shuffles += op->kind == NM_OP_SHUFFLE;
+            selects += op->kind == NM_OP_SELECT && mod.types[mod.values[op->op2].type_id].kind == NM_TY_VECTOR;
+        }
+        printf("ALLOCA=%u SWITCH=%u VSELECT=%u SHUFFLEVECTOR=%u\n",allocas,switches,selects,shuffles);
+        if (!allocas || !switches || !selects || !shuffles) return 1;
+    }
     nm_intel_cs_binary_t bin;
     if (!nm_compile_air_to_intel_cs(&mod, 64, &bin, err, sizeof(err))) {
         fprintf(stderr, "AIR->NIR->Intel Xe-LPG compile failed: %s\n", err);

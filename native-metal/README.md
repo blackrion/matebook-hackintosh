@@ -6,7 +6,7 @@ Stage 1.1 在 MateBook 14 2024 的 Meteor Lake UMA 核显上验证一个一维 F
 
 ## Stage 1.1 计算构建与真机自检
 
-从仓库根目录执行，进程会向当前运行的 IntelXe 服务提交一次 CCS0 任务。
+从仓库根目录执行。当前脚本分别为向量加法和 Stage 1.2f 复杂样例各提交一次 CCS0 任务。加 `--offline` 可只编译和审计。
 
 ```sh
 ./native-metal/scripts/build_stage1_compute.sh
@@ -20,7 +20,7 @@ Stage 1.1 在 MateBook 14 2024 的 Meteor Lake UMA 核显上验证一个一维 F
 2. `test_air_compile` 把 AIR 的 SSA 操作映射为 NIR，经独立 Mesa `brw_compile` 生成 EU ISA。编译时从 Meson 编译数据库提取宏，保证 NIR 数据结构布局一致。
 3. `vec_add_live` 在独立进程重新编译，核对 PCI 身份后使用仓库的 IntelXe UAPI 分配 UMA 缓冲区。gen125 COMPUTE_WALKER 内联三个 GPU 地址，按编译器的本地 ID、遍历顺序和 SIMD 参数分派 64 组，每组 64 个线程。CPU 在提交前保存参考值，等待 user fence 后检查 PostSync 和每一项输出。
 
-只使用本目录生成的可信单内核样例。解码器仅覆盖直线标量指令子集，不支持通用 AIR、任意缓冲区布局或任意线程网格。程序无需加载 NVMTLDriver，也不安装或替换系统组件。
+只使用本目录生成的可信单内核样例。真机提交器仅支持这里约定的三缓冲区布局与一维线程网格。程序无需加载 NVMTLDriver，也不安装或替换系统组件。
 
 ## Stage 1.1 本机结果
 
@@ -203,7 +203,7 @@ SkyLight 原有七个失败入口均生成 ISA，覆盖三个 Shadow 模糊、Ub
 ./native-metal/scripts/build_stage1_helper.sh --offline
 ```
 
-真机脚本默认要求 dispatch_faults 为 0。仅本次已知历史故障为 0x2 的启动使用以下命令。每项都核对实际值，变化或缺失立即失败。每次 RCS0 绘制前后另采样，与脚本起点比较。CCS0 脚本每次仅一次提交。stall 与 hang 取本次启动计数，斜线后是滚动 24 小时历史。
+真机脚本默认要求 dispatch_faults 为 0。仅本次已知历史故障为 0x2 的启动使用以下命令。每项都核对实际值，变化或缺失立即失败。每次 RCS0 绘制前后另采样，与脚本起点比较。CCS0 脚本对两个内核分别执行提交前后检查。stall 与 hang 取本次启动计数，斜线后是滚动 24 小时历史。
 
 ```sh
 for kind in compute render textured skylight helper; do
@@ -216,3 +216,49 @@ done
 最终回归按 compute、render、textured、skylight、helper、corpus 顺序运行，六个脚本均退出 0。user fence 成功计数依次为 64→65→66→68→74→76，最后的 corpus 仅离线编译。12 次提交前后 dispatch_faults=0x2→0x2、missed_irq=0→0、hang=0/4→0/4、stall=0/7→0/7，四项增量均为 0。fallback=21，tlb/bind/irqw=0/0/0，全程处于原有回退状态。相同故障位再次置位无法仅凭 sticky 位判断。
 
 向量 4096/4096，三角形、纹理、双层合成及量化探针各目标 65536/65536。严格编译、otool、nm、dyld 映像审计及引用与资产单测 7/7 均通过。系统 libllvm-flatbuffers.dylib 仍按既有规则单独记录。此轮未改系统组件、引导或电源策略。
+
+## Stage 1.2f · 共享 AIR 降低、系统语料和 CCS0 写回
+
+2026-12-27，25G342，Xe-LPG 8086:7D55。复现沿用上节命令。语料脚本仅离线运行，日志位于 `/tmp/native-metal-proto/skylight/{quartzcore,coreui,coreimage}.log`。大型 `fixed_frag` 的寄存器分配可能使单个入口耗时超过一分钟。
+
+### 编译范围
+
+[计算入口](compiler/air_to_intel.c)与图形入口共用 [AIR 指令降低](compiler/air_render.c)。解码后检查前向 SSA 编号，按 CFG 从入口遍历基本块，在所有定义就绪后补 PHI。SWITCH 把指向同一目标的 case 合并，记录各条边的实际前驱。ALLOCA 使用函数局部 NIR 数组，GEP 按 AIR64 布局计算字节偏移。仅接受固定对象，单对象上限 16 KiB，支持 8/16/32 位分量的自然对齐访问。动态索引的小数组在计算阶段降低为条件分支。支持嵌套一层的聚合字段、向量条件选择、动态向量索引和函数内联。
+
+独立编译保留函数常量可能启用的输出，包括点大小和多个颜色目标。空输出列表要求片元返回 void，并实际生成 image store。计算侧支持线程及工作组坐标、线程组内存、屏障、子组归约和纹理读写。以下绑定是离线编译约定，系统库未接入真实宿主。
+
+- 计算缓冲区 0–3 用内联地址，更高槽位按 `NM_BUFFER_VA` 映射。线程组数量放在第 32 槽，工作组假定为 32×1×1，单个动态线程组缓冲区预留 16 KiB。
+- 初始化后的全局结构体由宿主在 `0x10000000 + SSA编号 × 65536` 提供。独立纹理绑定从 1 开始，240 预留为空表面。纹理和采样器可经 PHI 或 select 传递动态索引。
+- ISA 统计只证明通过 NIR 校验并生成目标机器码。尚未验证系统管线链接、函数常量特化、宿主资源布局、系统着色器输出和白果对照。
+
+### CCS0 真机结果
+
+[stack_switch.metal](tests/stack_switch.metal)先根据逐通道比较选择原向量或反序向量，再动态读取局部数组，用 switch 计算结果，写回 FP32 缓冲区。编译测试要求 AIR 中实际存在 ALLOCA、SWITCH、向量 VSELECT 和 SHUFFLEVECTOR。本次各 1 条，SIMD16，832 字节，64 组 × 64 线程。[提交器](xe_submit/vec_add_live.c)拒绝需要 scratch 的程序，验证 user fence、PostSync、哨兵覆盖和每个 CPU 参考值。两个内核分别 4096/4096 完全匹配，最大误差均为 0。此项验证缓冲区写回，二维纹理写入仅离线编译。
+
+五个真机脚本 compute、render、textured、skylight、helper 均退出 0。三角形、纹理、合成和三点滤波的逐像素目标均为 65536/65536。最终回归 13 次提交，uf 99→112，dispatch_faults 0x2→0x2，missed_irq 0→0，hang 0/4→0/4，stall 0/6→0/6，四项开机增量均为 0。任务最初采样为 stall 0/7，滚动 24 小时窗口在最终回归前减少 1。fallback 保持 21，tlb/bind/irqw 为 0/0/0。已有 sticky 故障位无法指示同位重复置位。严格 C 编译、otool、nm、dyld 映像审计及引用与资产单测 7/7 通过。
+
+### 系统语料
+
+按每个文件中不同的 bitcode 切片计数。共享切片只计一次。QuartzCore 只读 FAT 中的 AIR64 切片。CoreImage 扫描 11 个 MTLB 文件，另 3 个 `*_bin.metallib` GPU 归档没有直接 AIR64 切片。CoreUI 的 17 个导出共享 1 个库模块。库导出没有可直接编译的 VS/FS/CS 入口，计入总数并单列。
+
+| 系统库或子集 | AIR | NIR | Xe-LPG ISA |
+|---|---:|---:|---:|
+| SkyLight | 31/31 | 31/31 | 31/31 |
+| QuartzCore VS | 37/37 | 37/37 | 37/37 |
+| QuartzCore FS | 119/119 | 119/119 | 119/119 |
+| QuartzCore CS | 14/24 | 8/24 | 8/24 |
+| QuartzCore 全部 | 170/180 | 164/180 | 164/180 |
+| 其中非 imageblock | 164/164 | 164/164 | 164/164 |
+| 其中 imageblock | 6/16 | 0/16 | 0/16 |
+| CoreUI | 0/1 | 0/1 | 0/1 |
+| CoreImage 全部 | 43/2182 | 19/2182 | 19/2182 |
+| 其中 CoreImage CS | 43/360 | 19/360 | 19/360 |
+
+SkyLight VS 7/7、FS 24/24。QuartzCore 非 imageblock 从 137/164 升至 164/164。`glass_foreground_lph` 和 `glass_foreground_sdf_lph` 分别生成 16,672 和 25,760 字节 ISA，两个 lpf 变体也通过。`fixed_frag_lph_cph`、`fixed_frag_lph_cpf`、`fixed_frag_lpf_cpf` 分别生成 1,623,712、1,624,128、1,560,016 字节 ISA。当前门禁要求 37 个 VS、119 个 FS 和 8 个常规 CS 全部通过。
+
+16 个 imageblock 入口仍未通过，按首个阻塞位置列出。
+
+- 解码通过但参数 0 的 imageblock 资源尚未映射到 NIR 的 6 项包括 `variable_blur_copy_base_mip_compute`、`variable_blur_downsample_compute`、`variable_blur_downsample_compute_agx2`、`tile_downsample_1`、`tile_downsample_2`、`tile_average_luma`。
+- FUNCTION_BLOCK record 58 阻塞 10 项，包括 `tile_downsample_4`、`tile_downsample_8`、`tile_simd_blur_27`、`tile_simd_blur_23`、`tile_simd_blur_19`、`tile_simd_blur_15`、`tile_simd_blur_11`、`tile_simd_blur_7`、`tile_simd_blur_5`、`tile_average_luma_quad`。
+
+CoreUI 单个共享库切片的首个导出 `CUIScaleClampKernel` 在入口名称核对处失败。CoreImage 前五类缺口按首个失败归类，依次为无独立阶段的库导出 1822、FUNCTION_BLOCK record 34 CALL 300、入口元数据 16、`air.gather_texture_2d.v4f16` 4、`air.atomic.global.store.i32` 3。库导出的计数表示当前解码器要求独立阶段入口，未测试宿主拼接后的可用性。

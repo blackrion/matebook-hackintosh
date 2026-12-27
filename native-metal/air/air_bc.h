@@ -32,13 +32,13 @@ typedef struct {
 } nm_bc_type_t;
 
 typedef enum {
-    NM_ARG_UNKNOWN = 0, NM_ARG_ATTRIBUTE, NM_ARG_TARGET,
+    NM_ARG_UNKNOWN = 0, NM_ARG_LID, NM_ARG_SIZE, NM_ARG_GRID, NM_ARG_SGID, NM_ARG_SGCOUNT, NM_ARG_LANE, NM_ARG_ATTRIBUTE, NM_ARG_TARGET,
     NM_ARG_BUFFER,
     NM_ARG_THREAD_POSITION_IN_GRID,
     NM_ARG_THREADGROUP_POSITION_IN_GRID,
     NM_ARG_THREAD_POSITION_IN_THREADGROUP,
     NM_ARG_VERTEX_ID, NM_ARG_INSTANCE_ID,
-    NM_ARG_POSITION,
+    NM_ARG_POSITION, NM_ARG_POINT_COORD,
     NM_ARG_VARYING, NM_ARG_TEXTURE, NM_ARG_SAMPLER,
 } nm_air_arg_kind_t;
 
@@ -48,6 +48,7 @@ typedef struct {
     uint32_t buffer_index;  // [[buffer(N)]] location index
     uint32_t addr_space;
     char semantic[96];
+    bool linear;
     bool writable;          // air.read_write or air.write
     uint32_t type_id;       // LLVM type ID of parameter
 } nm_air_arg_t;
@@ -62,7 +63,7 @@ typedef enum {
     NM_OP_INSERT_ELEMENT,
     NM_OP_EXTRACT_ELEMENT,
     NM_OP_SHUFFLE,
-    NM_OP_INSERT_VALUE, NM_OP_EXTRACT_VALUE, NM_OP_CALL, NM_OP_CMP, NM_OP_SELECT, NM_OP_BR, NM_OP_PHI, NM_OP_NEG,
+    NM_OP_INSERT_VALUE, NM_OP_EXTRACT_VALUE, NM_OP_CALL, NM_OP_CMP, NM_OP_SELECT, NM_OP_BR, NM_OP_PHI, NM_OP_NEG, NM_OP_ALLOCA, NM_OP_SWITCH,
 } nm_bc_op_kind_t;
 
 typedef struct {
@@ -73,7 +74,7 @@ typedef struct {
     uint32_t op0;           // Value ID (base ptr / lhs / cast src)
     uint32_t op1;           // Value ID (index / rhs / store val)
     uint32_t op2;
-    uint32_t count, ids[64]; // GEP indices, call arguments or PHI (value, block) pairs
+    uint32_t count, ids[256]; // GEP indices, call arguments or PHI (value, block) pairs
     uint32_t flags;         // Fast-math flags or inbounds
 } nm_bc_inst_t;
 
@@ -81,6 +82,7 @@ typedef struct {
     uint32_t name_offset, name_size;
     char name[512];
     uint32_t initializer, cast_source; // one-based global initializer / bitcast source
+    unsigned gep_base, gep_type, num_indices, indices[16];
     bool is_const;
     uint32_t type_id;
     int64_t const_i64;
@@ -101,6 +103,7 @@ typedef struct nm_air_module {
     uint32_t first_param_val_id; // SSA value ID of param 0 inside FUNCTION_BLOCK
 
     char outputs[16][96];
+    unsigned point_size_field;
     unsigned color_slot[8];
     unsigned varying_count, color_count;
     nm_air_arg_t *args;
