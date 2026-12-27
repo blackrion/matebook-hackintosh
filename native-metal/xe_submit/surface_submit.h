@@ -11,7 +11,7 @@ static IOSurfaceRef create_target(bool tiled) {
     if (!props) return NULL;
     CFStringRef keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
                           kIOSurfaceBytesPerRow, kIOSurfacePixelFormat};
-    int values[] = {SIDE, SIDE, 4, SIDE * 4, tiled ? 0 : 0x42475241}; // Tile4 is opaque storage, never advertise linear BGRA
+    int values[] = {SIDE, SIDE, RT_BPP, SIDE * RT_BPP, tiled ? 0 : RT_BPP == 8 ? 0x52476841 : 0x42475241}; // Tile4 is opaque storage, never advertise linear BGRA
     for (unsigned i = 0; i < sizeof(values)/sizeof(values[0]); i++) {
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &values[i]);
         if (!n) { CFRelease(props); return NULL; }
@@ -40,6 +40,7 @@ typedef struct {
     void (*uniforms)(uint8_t *, unsigned);
     unsigned draws;
     bool (*verify_mrt)(const uint32_t *, const float *);
+    level_writer fill_level;
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -104,11 +105,12 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     pixels[0] = mem + RT;
     for (unsigned j = 0; bo_size == RT && j < targets; j++) {
         io[j] = create_target(tiled);
-        if (!io[j] || IOSurfaceGetBytesPerRow(io[j]) != SIDE * 4 ||
+        if (!io[j] || (RT_BPP == 8 && (IOSurfaceGetPixelFormat(io[j]) != 0x52476841 ||
+            IOSurfaceGetBytesPerElement(io[j]) != 8)) || IOSurfaceGetBytesPerRow(io[j]) != SIDE * RT_BPP ||
             IOSurfaceGetAllocSize(io[j]) < RT_BYTES || IOSurfaceLock(io[j], 0, NULL)) goto done;
         pixels[j] = IOSurfaceGetBaseAddress(io[j]);
         if (pixels[j]) {
-            for (unsigned i = 0; i < SIDE * SIDE; i++)
+            for (unsigned i = 0; i < RT_BYTES / 4; i++)
                 ((uint32_t *)pixels[j])[i] = test->background(tiled);
             cpu_clflush_range(pixels[j], RT_BYTES);
         }

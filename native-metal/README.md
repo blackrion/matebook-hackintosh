@@ -628,3 +628,22 @@ export NM_EXPECT_DISPATCH_FAULTS=0x22
 QuartzCore 从系统框架 Resources/default.metallib 的直接 AIR64 切片读取 downsample_blur_vert_lph 和 single_pass_blur_3_lph。仅将解码后的纹理槽 3 绑定到唯一的采样表项，保留系统字节码。使用归一化坐标、四个半像素偏移和边缘钳制，输入含双色棋盘及 X/Y 渐变。CPU 在整数域用两个方向的 [1, 2, 1] 权重计算 3×3 卷积，独立核对 BGRA 四通道。结果限于该参数组合和独立进程离屏提交，未验证系统合成器接入。
 
 本机 14 个快速脚本、引用与资产单测 7/7 全部通过。C11 严格编译无警告，otool、nm 和运行时映像审计通过，系统 libllvm-flatbuffers 支持库单列。每次提交均使用 2 秒 user fence 超时并检查 PostSync。回归前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，fallback 保持 907。粘滞位无法识别同位重复置位。未跑全量 MPS 语料。
+
+## Stage 1.2n 半精度渲染、Mipmap 和全局原子
+
+从仓库根目录运行。先核对本次启动的计数器。默认要求 `dispatch_faults=0`，本次实测已有 `0x22`，仅在确认基线相同时沿用上一节的环境变量。
+
+```sh
+./hacktion counters
+./native-metal/scripts/build_stage1_hdr_atomic.sh --offline
+./native-metal/scripts/build_stage1_hdr_atomic.sh
+./native-metal/scripts/regress_stage1_fast.sh
+```
+
+以下结果来自 25G342 的 8086:7D55。两项 RCS0 用例都直接绑定 256×256 线性 RGhA IOSurface，每行 2048 字节。CPU 在 IOSurfaceLock 内逐像素比较全部四个 binary16 分量的原始位。
+
+- [HDR 与 Mipmap](xe_submit/hdr_mipmap_live.c) 实测 65536/65536。ISL 计算两级 RGBA16Float 纹理的偏移和行距。64×64 的红色分量为 1.5–2.5，32×32 为 4 和 5 交替。[片元函数](tests/hdr_mipmap.metal) 将 LOD 0、LOD 1、LOD 0 双轴偏移半个纹素、LOD 0.5 分别写入 RGBA。CPU 独立计算边缘钳制、四点加权和跨级插值。首轮 L1 使用四分之一步长时仅 48000/65536 逐位匹配，观察到半精度舍入差异。最终向量使用可精确表示的插值结果，未放宽比较条件。任意数据的舍入行为仍待验证。
+- [CCS0 直方图](tests/atomic_hist.metal) 以 64 组各 64 线程竞争同一组全局地址。16/16 桶与串行计数一致，最大值 8189，总和 16816655，4078 个尾部哨兵完好。
+- [QuartzCore 轴向着色](xe_submit/quartzcore_edr_live.c) 实测 65536/65536，最大绝对误差 0。从系统 default.metallib 直接解码 std_vert1_lph 与 axial_shading_frag_lph。绑定属性 0、1、3 和纹理 3，使用 half4 顶点色调制中间 128 列的采样值及两侧的区间外颜色。仅绑定颜色附件 0，未改写原始 AIR。未验证第二附件、edr_scale_lph、Liquid Glass 或屏幕 EDR 输出。
+
+本机快速回归 15/15，仓库单测 7/7。严格编译、otool、nm 与加载映像审计通过。每次提交均检查 2 秒 user fence 与 PostSync。回归前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0。粘滞位无法识别同位重复置位。仅运行快速 MPS 用例。

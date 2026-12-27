@@ -252,7 +252,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 slot++;
             if (slot == vertex->varying_count || t->kind != NM_TY_VECTOR ||
                 (t->bits != 2 && t->bits != 4) || t->elem_type >= m->type_count ||
-                m->types[t->elem_type].kind != NM_TY_FLOAT) return NULL;
+                (m->types[t->elem_type].kind != NM_TY_FLOAT && m->types[t->elem_type].kind != NM_TY_HALF)) return NULL;
             const nm_bc_type_t *fn = &vertex->types[vertex->kernel_fn_type_id];
             if (fn->elem_type >= vertex->type_count) return NULL;
             const nm_bc_type_t *ret = &vertex->types[fn->elem_type];
@@ -262,13 +262,14 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (field >= vertex->type_count || vertex->types[field].kind != NM_TY_VECTOR ||
                 vertex->types[field].bits != t->bits ||
                 vertex->types[field].elem_type >= vertex->type_count ||
-                vertex->types[vertex->types[field].elem_type].kind != NM_TY_FLOAT) return NULL;
+                vertex->types[vertex->types[field].elem_type].kind != m->types[t->elem_type].kind) return NULL;
             linked |= 1u << slot;
             nir_variable *in = nir_variable_create(b->shader, nir_var_shader_in,
                                                     glsl_vec_type(t->bits), arg->semantic);
             in->data.location = VARYING_SLOT_VAR0 + slot;
             in->data.interpolation = INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
+            if (m->types[t->elem_type].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if (!vs && (standalone || !arg->buffer_index) && t->kind == NM_TY_PTR && (!arg->writable || standalone)) {
             if (arg->kind == NM_ARG_TEXTURE && t->addr_space == 1 && (arg->buffer_index < 128 || (cs && arg->location_global && arg->buffer_index < 239))) {
                 textures[id] = 1 + arg->buffer_index;
@@ -1210,8 +1211,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 unsigned k = j - array2;
                 const nm_bc_value_t *c = m->values + op->ids[j];
                 if (standalone && !one && k == 4 && v[op->ids[j]] && v[op->ids[j]]->num_components == (three ? 3 : 2)) continue;
-                if (standalone && !one && k == 5 && c->is_const && c->const_i64 == -1) continue;
-                if (standalone && !one && k == 6 && (m->values[op->ids[5+array2]].const_i64 == -1 || (!cs && !vs)) && v[op->ids[6+array2]]) continue;
+                if (!one && k == 5 && c->is_const && c->const_i64 == -1) continue;
+                if (!one && k == 6 && (m->values[op->ids[5+array2]].const_i64 == -1 || (standalone && !cs && !vs)) && v[op->ids[6+array2]]) continue;
                 if (!c->is_const || c->const_i64 != (k == 3 && !one ? -1 : 0) || c->lanes[0] || c->lanes[1])
                     return NULL;
             }

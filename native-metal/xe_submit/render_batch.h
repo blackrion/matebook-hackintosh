@@ -12,35 +12,50 @@
 } while (0)
 
 static bool surface(struct isl_device *dev, uint8_t *state, unsigned offset,
-                    enum isl_format format, bool tiled, bool source, unsigned mocs) {
+                    enum isl_format format, bool tiled, bool source, unsigned mocs, level_writer fill_level) {
+    bool mip = fill_level != NULL;
+    unsigned bpp = format == ISL_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
     unsigned side = source ? TEX_SIDE : SIDE;
     unsigned address = offset == SECOND_SURFACE ? RT + RT_BYTES : offset == UPPER_SOURCE ? UPPER_TEX : source ? TEX : RT;
     isl_surf_usage_flags_t usage = source ? ISL_SURF_USAGE_TEXTURE_BIT :
                                             ISL_SURF_USAGE_RENDER_TARGET_BIT;
     struct isl_surf surf;
     struct isl_surf_init_info info = {.dim = ISL_SURF_DIM_2D, .format = format,
-        .width = side, .height = side, .depth = 1, .levels = 1, .array_len = 1,
-        .samples = 1, .usage = usage, .row_pitch_B = side * 4,
+        .width = side, .height = side, .depth = 1, .levels = mip ? 2 : 1, .array_len = 1,
+        .samples = 1, .usage = usage, .row_pitch_B = side * bpp,
         .tiling_flags = tiled ? ISL_TILING_4_BIT : ISL_TILING_LINEAR_BIT};
     if (!isl_surf_init_s(dev, &surf, &info))
         return false;
     printf("ISL format=%u tiling=%u pitch=%u size=%llu alignment=%u\n",
            format, surf.tiling, surf.row_pitch_B, (unsigned long long)surf.size_B, surf.alignment_B);
-    if (surf.row_pitch_B != side * 4 || surf.size_B > side * side * 4 ||
+    if (surf.row_pitch_B != side * bpp || surf.size_B > (mip ? RT-TEX : side * side * bpp) ||
         (BASE + address) % surf.alignment_B ||
         surf.tiling != (tiled ? ISL_TILING_4 : ISL_TILING_LINEAR)) return false;
-    struct isl_view view = {.usage = usage, .format = format, .levels = 1,
+    if (mip) {
+        // Linear images share one row pitch. Resolve each origin through ISL.
+        for (unsigned l=0; l<2; l++) {
+            uint64_t off;
+            uint32_t ox, oy;
+            isl_surf_get_image_offset_B_tile_sa(&surf,l,0,0,&off,&ox,&oy);
+            unsigned n = side >> l;
+            if (ox || oy || off % 8 || off > surf.size_B ||
+                (n-1)*surf.row_pitch_B + n*bpp > surf.size_B-off) return false;
+            fill_level(state-STATE+address+off,surf.row_pitch_B,n,l);
+        }
+    }
+    struct isl_view view = {.usage = usage, .format = format, .levels = info.levels,
                             .array_len = 1, .swizzle = ISL_SWIZZLE_IDENTITY};
     isl_surf_fill_state(dev, state + offset, .surf = &surf, .view = &view,
                         .address = BASE + address, .mocs = mocs);
     return true;
 }
 
-enum scene_kind { LOCAL, SKYLIGHT, PRIMITIVES, BLUR, VBUF, QC_FX, QC_FLOAT, QC_UINT };
+enum scene_kind { LOCAL, SKYLIGHT, PRIMITIVES, BLUR, VBUF, QC_FX, QC_AXIAL, HDR_MIP, QC_FLOAT, QC_UINT };
 
-static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper) {
+static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper, level_writer fill_level) {
+    if ((kind == HDR_MIP) != (fill_level != NULL)) return 0;
     bool mrt = kind == PRIMITIVES, blur = kind == BLUR;
-    bool fetch = kind == VBUF || kind == QC_FX;
+    bool fetch = kind == VBUF || kind == QC_FX || kind == QC_AXIAL;
     if (fetch != p->vertex_fetch) return 0;
     bool quad = kind >= QC_FX || blur, integer = kind == QC_UINT;
     uint32_t *dw = (uint32_t *)(mem + BATCH);
@@ -49,27 +64,29 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     struct isl_device dev = {0};
     isl_device_init(&dev, p->dev);
     *(uint32_t *)(state + TABLE) = SURFACE;
-    if (!surface(&dev, state, SURFACE, tiled ? ISL_FORMAT_R10G10B10A2_UNORM :
-                 ISL_FORMAT_B8G8R8A8_UNORM, tiled, false, mocs)) return 0;
+    if (!surface(&dev, state, SURFACE, RT_BPP == 8 ? ISL_FORMAT_R16G16B16A16_FLOAT : tiled ? ISL_FORMAT_R10G10B10A2_UNORM :
+                 ISL_FORMAT_B8G8R8A8_UNORM, tiled, false, mocs, NULL)) return 0;
     if (mrt) {
         if (tiled || upper || p->sampled || RT < Z_OFFSET + RT_BYTES) return 0;
         *(uint32_t *)(state + TABLE + 4) = SECOND_SURFACE;
-        if (!surface(&dev,state,SECOND_SURFACE,ISL_FORMAT_B8G8R8A8_UNORM,false,false,mocs)) return 0;
+        if (!surface(&dev,state,SECOND_SURFACE,ISL_FORMAT_B8G8R8A8_UNORM,false,false,mocs,NULL)) return 0;
     }
     if (upper) {
         uint32_t *table = (uint32_t *)(state + UPPER_TABLE);
         table[0] = SURFACE;
         table[1] = UPPER_SOURCE;
-        if (!surface(&dev,state,UPPER_SOURCE,ISL_FORMAT_R8G8B8A8_UNORM,false,true,mocs)) return 0;
+        if (!surface(&dev,state,UPPER_SOURCE,ISL_FORMAT_R8G8B8A8_UNORM,false,true,mocs,NULL)) return 0;
     }
     if (p->sampled) {
         *(uint32_t *)(state + TABLE + 4) = SOURCE;
-        if (!surface(&dev, state, SOURCE, integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs))
+        if (!surface(&dev, state, SOURCE, kind == HDR_MIP ? ISL_FORMAT_R16G16B16A16_FLOAT : integer ? ISL_FORMAT_R8G8B8A8_UINT : ISL_FORMAT_R8G8B8A8_UNORM, false, true, mocs, fill_level))
             return 0;
-        bool linear = blur || kind == QC_FX;
+        bool linear = blur || kind == QC_FX || RT_BPP == 8;
         GFX125_SAMPLER_STATE_pack(NULL, state + SAMPLER, &(struct GFX125_SAMPLER_STATE){
             .MinModeFilter = linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
             .MagModeFilter = linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
+            .MipModeFilter = kind == HDR_MIP ? MIPFILTER_LINEAR : MIPFILTER_NONE,
+            .MaxLOD = kind == HDR_MIP ? 1.0f : 0.0f,
             .NonnormalizedCoordinateEnable = blur,
             .UAddressMinFilterRoundingEnable = linear, .UAddressMagFilterRoundingEnable = linear,
             .VAddressMinFilterRoundingEnable = linear, .VAddressMagFilterRoundingEnable = linear,
@@ -78,8 +95,8 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         });
         GFX125_BLEND_STATE_ENTRY_pack(NULL, state + BLEND + 4 * GFX125_BLEND_STATE_length,
             &(struct GFX125_BLEND_STATE_ENTRY){
-                .ColorBufferBlendEnable = !blur, .ColorClampRange = COLORCLAMP_RTFORMAT,
-                .PreBlendColorClampEnable = true, .PostBlendColorClampEnable = true,
+                .ColorBufferBlendEnable = !blur && RT_BPP == 4, .ColorClampRange = COLORCLAMP_RTFORMAT,
+                .PreBlendColorClampEnable = RT_BPP == 4, .PostBlendColorClampEnable = RT_BPP == 4,
                 .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
                 .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
                 .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,
@@ -185,7 +202,9 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     EMIT(3DSTATE_VF);
     EMIT(3DSTATE_VF_TOPOLOGY, .PrimitiveTopologyType = quad ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST);
     if (fetch) {
-        bool fx = kind == QC_FX;
+        bool axial = kind == QC_AXIAL;
+        bool fx = kind == QC_FX || axial;
+        unsigned elements = axial ? 3 : 2;
         GFX125_3DSTATE_VERTEX_BUFFERS_pack(NULL,dw++,&(struct GFX125_3DSTATE_VERTEX_BUFFERS){
             GFX125_3DSTATE_VERTEX_BUFFERS_header });
         GFX125_VERTEX_BUFFER_STATE_pack(NULL,dw,&(struct GFX125_VERTEX_BUFFER_STATE){
@@ -194,13 +213,13 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         });
         dw += GFX125_VERTEX_BUFFER_STATE_length;
         struct GFX125_3DSTATE_VERTEX_ELEMENTS ve = { GFX125_3DSTATE_VERTEX_ELEMENTS_header };
-        ve.DWordLength = 1 + 2 * GFX125_VERTEX_ELEMENT_STATE_length - GFX125_3DSTATE_VERTEX_ELEMENTS_length_bias;
+        ve.DWordLength = 1 + elements * GFX125_VERTEX_ELEMENT_STATE_length - GFX125_3DSTATE_VERTEX_ELEMENTS_length_bias;
         GFX125_3DSTATE_VERTEX_ELEMENTS_pack(NULL,dw++,&ve);
-        for (unsigned i=0; i<2; i++) {
-            bool wide = fx ? !i : i;
+        for (unsigned i=0; i<elements; i++) {
+            bool wide = fx ? i != 1 : i;
             GFX125_VERTEX_ELEMENT_STATE_pack(NULL,dw,&(struct GFX125_VERTEX_ELEMENT_STATE){
-                .Valid = true, .SourceElementOffset = 16*i,
-                .SourceElementFormat = wide ? ISL_FORMAT_R32G32B32A32_FLOAT : ISL_FORMAT_R32G32_FLOAT,
+                .Valid = true, .SourceElementOffset = i == 2 ? 24 : 16*i,
+                .SourceElementFormat = i == 2 ? ISL_FORMAT_R16G16B16A16_FLOAT : wide ? ISL_FORMAT_R32G32B32A32_FLOAT : ISL_FORMAT_R32G32_FLOAT,
                 .Component0Control = VFCOMP_STORE_SRC, .Component1Control = VFCOMP_STORE_SRC,
                 .Component2Control = wide ? VFCOMP_STORE_SRC : VFCOMP_STORE_0,
                 .Component3Control = wide ? VFCOMP_STORE_SRC : VFCOMP_STORE_1_FP,
@@ -209,6 +228,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         }
         EMIT(3DSTATE_VF_INSTANCING, .VertexElementIndex = 0);
         EMIT(3DSTATE_VF_INSTANCING, .VertexElementIndex = 1);
+        if (axial) EMIT(3DSTATE_VF_INSTANCING, .VertexElementIndex = 2);
         EMIT(3DSTATE_VF_SGVS);
         if (!fx) {
             enum { SCISSOR = 768 };
@@ -272,7 +292,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
              .PixelShaderUsesSourceW = p->fs.uses_src_w,
              .PixelShaderRequiresSourceDepthandorWPlaneCoefficients = p->fs.uses_depth_w_coefficients,
              .PixelShaderKillsPixel = p->fs.uses_kill);
-        EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled && !blur,
+        EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = p->sampled && !blur && RT_BPP == 4,
              .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
              .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
              .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,

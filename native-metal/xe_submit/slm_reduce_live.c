@@ -17,5 +17,5 @@ static void reference(float *input, float *expected, unsigned groups, unsigned l
 
 int main(int argc, char **argv) {
     if (argc != 2 && !(argc == 3 && !strcmp(argv[1],"--offline"))) return 1;
-    return run_compute(argc,argv,reference);
+    return run_compute(argc,argv,reference,NULL);
 }

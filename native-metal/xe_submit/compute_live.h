@@ -22,13 +22,13 @@ static bool mps_contract(const nm_air_module_t *m, bool fill) {
 
 typedef void (*group_reference)(float *input, float *reference, unsigned groups, unsigned lanes);
 
-static int run_compute(int argc, char **argv, group_reference reduce) {
+static int run_compute(int argc, char **argv, group_reference reduce, group_reference histogram) {
     bool fill = argc == 3 && !strcmp(argv[1],"--mps-fill");
     bool mps = fill || (argc == 3 && !strcmp(argv[1],"--mps-copy"));
     bool stack = argc == 3 && !strcmp(argv[1],"--stack");
-    bool offline = argc == 3 && !strcmp(argv[1],reduce ? "--offline" : "--check-dispatch");
-    bool dispatch = (offline && !reduce) || (argc == 3 && !strcmp(argv[1],"--dispatch"));
-    const char *entry = reduce ? "slm_reduce" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
+    bool offline = argc == 3 && !strcmp(argv[1],(reduce || histogram) ? "--offline" : "--check-dispatch");
+    bool dispatch = (offline && !reduce && !histogram) || (argc == 3 && !strcmp(argv[1],"--dispatch"));
+    const char *entry = histogram ? "atomic_hist" : reduce ? "slm_reduce" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
     const char *path = (argc > 1) ? argv[argc-1] : "/tmp/native-metal-proto/vec_add.metallib";
     enum { N = 4096 };
     const uint32_t LOCAL_X = 64;
@@ -114,7 +114,7 @@ static int run_compute(int argc, char **argv, group_reference reduce) {
             bin.preferred_slm < SLM_ENCODES_16K || bin.preferred_slm > SLM_ENCODES_128K) return 1;
     } else if (bin.shared_bytes || bin.uses_barrier) return 1;
     if (offline) {
-        if (reduce) {
+        if (reduce || histogram) {
             uint32_t batch[1024];
             if (!emit_compute_batch(batch,&bin,VA_ISA,VA_A,VA_B,VA_C,VA_SYNC+8,GROUPS_X,1,0)) return 1;
         } else printf("dispatch_visible: slot 1 mismatch rejected, valid table ISA=%uB\n",bin.binary_size);
@@ -211,6 +211,10 @@ static int run_compute(int argc, char **argv, group_reference reduce) {
         }
         p_c[i] = -99999.0f; // sentinel proving GPU overwrote every element
     }
+    if (histogram) {
+        memset(p_c,0,18*sizeof(uint32_t));
+        histogram(p_a,reference,GROUPS_X,LOCAL_X);
+    }
     if (reduce) reduce(p_a,reference,GROUPS_X,LOCAL_X);
     const uint16_t length = N-17;
     if (mps) {
@@ -301,6 +305,14 @@ static int run_compute(int argc, char **argv, group_reference reduce) {
     uint32_t mismatches = 0;
     float max_err = 0.0f;
     for (uint32_t i = 0; i < N; ++i) {
+        if (histogram) {
+            uint32_t got, want;
+            memcpy(&got,p_c+i,sizeof(got));
+            memcpy(&want,reference+i,sizeof(want));
+            if (got != want && mismatches++ < 8)
+                fprintf(stderr,"word %u expected %u got %u\n",i,want,got);
+            continue;
+        }
         float expect = reference[i];
         float got = p_c[i];
         float diff = fabsf(got - expect);
@@ -315,6 +327,11 @@ static int run_compute(int argc, char **argv, group_reference reduce) {
         }
     }
 
+    if (histogram && !mismatches) {
+        uint32_t totals[2];
+        memcpy(totals,p_c+16,sizeof(totals));
+        printf("CCS0 %u threads 16/16 exact max=%u sum=%u tail=%u intact\n",N,totals[0],totals[1],N-18);
+    }
     if (reduce && !mismatches)
         printf("SLM %u/%u exact groups max_err=%g tail=%u intact\n",GROUPS_X,GROUPS_X,max_err,N-GROUPS_X);
     uint64_t fence_val = p_sync[0];
