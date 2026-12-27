@@ -2,6 +2,28 @@
 // Reuse render_batch.h state setup. Replace its example draw tail with
 // caller-supplied index ranges, instance counts and inclusive HW scissor.
 static size_t encodeDraw(uint8_t *mem, const nm_render_program *p, bool tiled, const XeDraw *d) {
+    if (d->stencil) {
+        size_t size = build_batch(mem,p,false,STENCIL,NULL,NULL);
+        // Repack the two fixed-function packets at their known tail positions.
+        unsigned passWords = GFX125_3DSTATE_BLEND_STATE_POINTERS_length + GFX125_3DSTATE_PS_BLEND_length +
+            GFX125_3DSTATE_WM_DEPTH_STENCIL_length + GFX125_3DPRIMITIVE_length;
+        unsigned tail = GFX125_MI_BATCH_BUFFER_END_length + GFX125_PIPE_CONTROL_length +
+            GFX125_3DPRIMITIVE_length + GFX125_3DSTATE_WM_DEPTH_STENCIL_length;
+        if (size > VS_OFFSET || size < 4*(tail+passWords+GFX125_PIPE_CONTROL_length)) return 0;
+        for (unsigned i=0;i<2;i++) {
+            uint32_t *at = (uint32_t *)(mem+size)-tail-(i ? 0 : passWords+GFX125_PIPE_CONTROL_length);
+            struct GFX125_3DSTATE_WM_DEPTH_STENCIL cmd = {
+                GFX125_3DSTATE_WM_DEPTH_STENCIL_header,.StencilTestEnable=true,.StencilBufferWriteEnable=!i,
+                .StencilTestFunction=i ? COMPAREFUNCTION_EQUAL : COMPAREFUNCTION_ALWAYS,
+                .StencilPassDepthPassOp=i ? STENCILOP_KEEP : STENCILOP_REPLACE,
+                .StencilReferenceValue=d->reference[i],.StencilTestMask=255,.StencilWriteMask=i ? 0 : 255};
+            uint32_t packet[GFX125_3DSTATE_WM_DEPTH_STENCIL_length];
+            GFX125_3DSTATE_WM_DEPTH_STENCIL_pack(NULL,packet,&cmd);
+            if (*at != packet[0]) return 0;
+            memcpy(at,packet,sizeof(packet));
+        }
+        return size;
+    }
     size_t bytes = build_batch(mem, p, tiled, d->second ? PRIMITIVES : d->sky ? SKYLIGHT : LOCAL, NULL, NULL);
     if (!bytes || bytes + 128 > VS_OFFSET) return 0;
     unsigned tail = GFX125_PIPE_CONTROL_length + GFX125_MI_BATCH_BUFFER_END_length +

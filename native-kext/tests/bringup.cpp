@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Sim.hpp"
+#include "PowerSim.hpp"
 #include "../XeGraphics/hw/Reserve.hpp"
 #include "../XeGraphics/core/Resource.hpp"
 #include "../XeFramebuffer/core/Transaction.hpp"
@@ -126,10 +127,22 @@ struct Board : Sim {
         if (barFault==4) { assert(w.gsm[42]==1); w.gsm[42]=0; }
         if (ok) {
             Graphics gpu(mmio());
+            DualGT domains;
+            bool cycles=!shutdownFault && fault==none;
+            if (cycles) assert(gpu.attachPower(domains.lease));
             ok=gpu.start(owner.boot);
             if (ok) {
                 assert(gpu.compute.state()==GuCTransport::ready && gpu.guc.receive());
-                execute(gpu,*owner.space);
+                if (cycles) assert(gpu.activate());
+                execute(gpu,*owner.space,1);
+                if (cycles) for (unsigned i=0;i<30;i++) {
+                    assert(gpu.sleep() && !boot.scanout() && !w.gsm[0]);
+                    assert(owner.space->renew() && gpu.resume(owner.boot,owner.space->root()));
+                    assert(!static_cast<uint32_t *>(boot.stamps().cpu)[16]);
+                    assert(gpu.compute.state()==GuCTransport::ready && gpu.guc.receive() && gpu.activate());
+                    regs[0x70040]=0;
+                    execute(gpu,*owner.space,i+2);
+                }
                 if (shutdownFault) {
                     if (shutdownFault==1) fault=gt;
                     else regs[0x701ac]=w.address(DPT);
@@ -148,7 +161,7 @@ struct Board : Sim {
         for (auto entry:gsm) assert(!entry);
         power=false;
     }
-    void execute(Graphics &gpu, AddressSpace &as) {
+    void execute(Graphics &gpu, AddressSpace &as, unsigned expected) {
         auto &a=*static_cast<AdsBlob *>(allocs[0].cpu);
         assert(a.header.priv==w.address(ADS)+0x6000 && a.header.policies==w.address(ADS)+4572);
         assert(a.policy.valid && a.info.map[4][0]==0 && a.info.map[4][1]==32 && a.info.masks[0]==1);
@@ -173,7 +186,7 @@ struct Board : Sim {
         };
         assert(res.submit(gpu,this,&cmd,&cmd+1,&boot,stage));
         auto token=static_cast<uint32_t *>(boot.stamps().cpu)[16];
-        assert(token==1 && as.complete(gpu,token) && res.complete(this));
+        assert(token==expected && as.complete(gpu,token) && res.complete(this));
         assert(res.close(as,gpu));
         regs.insert({{0x60000,(3249u<<16)|2879},{0x6000c,(2047u<<16)|1919},
             {0x70008,0xc0000000},{0x60400,0x8a100006},{0x60410,0x41},{0x70030,0x01000020},
@@ -226,5 +239,5 @@ int main(int argc,char **argv) {
                  Board::ready,Board::klv,Board::enable}) { Board s; s.fault=f; s.run(); }
     for (unsigned i=1;i<=2;++i) { Board s; s.shutdownFault=i; s.run(); }
     b.run(argc>1?argv[1]:nullptr);
-    puts("7D55 simulated GT0/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 23 faults, 0 live blocks");
+    puts("7D55 simulated GT0/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 30 reboots of GuC, 23 faults, 0 live blocks");
 }

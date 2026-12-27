@@ -71,6 +71,8 @@ bool GuCBoot::prepare(uint64_t pml4) {
         return false;
     }
     if (!wake.release(0)) { unsafe=true; return false; }
+    tail=0;
+    __atomic_store_n(static_cast<uint32_t *>(blocks[StampPage].cpu)+16,0,__ATOMIC_RELEASE);
     root=pml4;
     active=true;
     return true;

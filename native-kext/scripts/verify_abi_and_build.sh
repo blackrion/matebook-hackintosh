@@ -108,11 +108,11 @@ echo "Invalid arguments and wrong system build rejected"
 xcrun clang "${flags[@]}" -fobjc-arc tests/verify_metal_live.m \
     -framework Foundation -framework Metal -framework IOSurface -o build/verify_metal_live
 build/verify_metal_live "$bundle" offline | tee build/advanced-cold.log
-# A second process must restore the additional linked pairs and all five walkers.
+# A second process must restore the additional linked pairs and all seven walkers.
 build/verify_metal_live "$bundle" offline > build/advanced-hot.log
 [[ $(grep -c 'Render ISA source=compiled' build/advanced-cold.log) -ge 4 ]]
-[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 8 ]]
-[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 5 ]]
+[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 10 ]]
+[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 7 ]]
 grep -q 'SkyLight PSO memory hit' build/advanced-hot.log
 
 # Only the explicitly requested hardware gate opens the prototype service.
@@ -132,10 +132,21 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci stress; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?
+        elif [[ $stage == relay ]]; then
+            (cd native-kext && leaks --atExit -- build/verify_metal_live "$bundle" relay) > "$out/relay.log" 2>&1 || status=$?
+            cat "$out/relay.log"
+            for result in 'BCS0 Linear -> Tile4 65536/65536 exact' 'BCS0 Tile4 -> Linear 65536/65536 exact' \
+                'RCS0 Tile4 S8 plane 65536/65536 exact' 'RCS0 S8 REPLACE/EQUAL 65536/65536 exact' \
+                'CCS0 batchNormSimpleBufferCopy 4096/4096 bitwise max_err=0' \
+                'CCS0 batchNormSimpleBufferFillFloat 4096/4096 bitwise max_err=0' \
+                'BCS0 buffer 16384 bytes exact, three queues event=5' 'Metal object lifecycle passed'; do
+                grep -Fxq "$result" "$out/relay.log" || status=1
+            done
+            grep -q '0 leaks for 0 total leaked bytes.' "$out/relay.log" || status=1
         elif [[ $stage == stress ]]; then
             (cd native-kext && XE_ISA_CACHE_DIR=$(mktemp -d "$XE_ISA_CACHE_DIR/stress.XXXXXXXX") \
                 leaks --atExit -- build/verify_metal_live "$bundle" stress) > "$out/stress.log" 2>&1 || status=$?

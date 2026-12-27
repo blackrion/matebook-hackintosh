@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Clients.hpp"
+#include "../hw/PowerMgmt.hpp"
 #include "PPGTT.hpp"
 #include "../hw/GuCPhysCT.hpp"
 #include "../hw/Hardware.hpp"
@@ -19,7 +20,24 @@ struct Boot {
     bool (*prepare)(void *, uint64_t root) = nullptr;
     bool (*safeToFree)(void *) = nullptr;
 };
+// Supplied by the trusted PCI owner. Pages and CT callbacks live until
+// the boot lease is dropped. Media GuC is outside the GT0 CT namespace.
+struct PowerLease {
+    struct Domain {
+        PowerIO io;
+        volatile uint32_t *page;
+        uint32_t ggtt, floor, ceiling, boost;
+    } gt[2];
+    bool (*restoreMedia)(void *);
+    unsigned onOrdinal;
+};
 class Graphics {
+    PowerLease lease{};
+    PowerMgmt power[2];
+    bool online = false, sleeping = false, boosted = false, bootWake = false;
+    bool beginJob();
+    bool endJob();
+    bool park();
     XeMMIO io;
     Forcewake wake;
     GuCPhysCT physical;
@@ -32,9 +50,15 @@ class Graphics {
 public:
     GuCTransport guc, compute;
     explicit Graphics(XeMMIO m) : io(m), wake(m) {}
+    bool attachPower(const PowerLease &);
+    bool activate();
+    bool sleep();
+    bool resume(const Boot &, uint64_t root);
+    bool suspended() const { return sleeping; }
+    bool active() const { return awake; }
     bool start(const Boot &);
     bool stop();
-    bool ready() const { return awake && guc.state() == GuCTransport::ready; }
+    bool ready() const { return awake && (!lease.onOrdinal || online) && guc.state() == GuCTransport::ready; }
 };
 
 // One shared owner, one registered context, one pending buffer.
@@ -70,6 +94,8 @@ public:
     bool submitPrepared(Graphics &, uint32_t id, void *, Stage);
     bool complete(Graphics &, uint64_t fence);
     bool close(Graphics &);
+    bool renew() { return !pending && !handle && !size && pt.tables()==1 && session.renew(); }
+    uint64_t root() const { return pt.root(); }
     unsigned tables() const { return pt.tables(); }
     uint64_t entry(uint64_t address) const { return pt.entry(address); }
 };

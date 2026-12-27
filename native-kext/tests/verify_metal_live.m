@@ -237,6 +237,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 
 #include "Advanced.inc"
 #include "Wave14.inc"
+#include "Wave15.inc"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -248,7 +249,7 @@ int main(int argc, char **argv) {
         }
         char *service = argc == 4 ? argv[3] : NULL;
         NSArray *stages=@[@"offline",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
-                           @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"mrt",@"slm",@"storage",@"sky"];
+                           @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"relay",@"mrt",@"slm",@"storage",@"sky"];
         CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
         BOOL live = strcmp(argv[2],"offline") != 0;
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
@@ -275,6 +276,7 @@ int main(int argc, char **argv) {
         if (!live || !strcmp(argv[2],"atomic")) CHECK(!histogram(d,q,live,0));
         if (!live || !strcmp(argv[2],"quartz")) CHECK(!quad(d,q,live,NO));
         if (!live || !strcmp(argv[2],"ci")) CHECK(!convertRGB(d,q,live));
+        if (!live || !strcmp(argv[2],"relay")) CHECK(!relay(d,live));
         if (!strcmp(argv[2],"stress")) CHECK(!stress(d,live));
         if (!live || !strcmp(argv[2],"mrt")) {
             CHECK(!advancedRender(d,q,live,NO,NO));

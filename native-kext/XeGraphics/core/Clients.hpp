@@ -17,6 +17,7 @@ bool accepts(Method, unsigned scalars, unsigned input, unsigned output, bool asy
 
 // One serialized owner per process. Monotonic handles never alias recycled slots.
 class XeAccelSharedUserClient {
+    friend class Session;
     struct Resource { uint64_t id; unsigned refs; bool owned; };
     Resource slots[32]{};
     uint64_t next = 1;
@@ -30,6 +31,7 @@ public:
 };
 
 class XeAccelCommandQueue {
+    friend class Session;
     struct Slot { uint64_t handle, fence; };
     Slot ring[8]{};
     unsigned head = 0, count = 0;
@@ -47,9 +49,19 @@ public:
 class Session {
     unsigned phase = 0;
     bool closed = false;
+    uint64_t nextResource = 1, nextFence = 1;
     XeAccelSharedUserClient shared;
     XeAccelCommandQueue queue{shared};
 public:
+    // Reopen only after the old client and all DMA have been detached.
+    bool renew() {
+        if (!closed) return !phase;
+        if (!nextResource || nextResource > UINT32_MAX || !nextFence) return false;
+        shared.next = nextResource;
+        queue.next = nextFence;
+        closed = false;
+        return true;
+    }
     Session() = default;
     Session(const Session &) = delete;
     bool open(unsigned type);

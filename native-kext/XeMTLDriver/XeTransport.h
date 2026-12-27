@@ -15,6 +15,8 @@ typedef struct {
     XeIndexed draws[2];
     unsigned count;
     bool sky, hdr, quartz;
+    void *stencil;
+    unsigned reference[2];
 } XeDraw;
 
 enum { XeHDRTarget = 0x60000, XeQuartzTarget = 0x50000 };
@@ -28,6 +30,7 @@ typedef struct {
 } XeBinding;
 
 typedef struct {
+    bool (*blit)(XeBinding, XeBinding, unsigned rows, bool srcTile, bool dstTile);
     bool (*available)(void);
     bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding[3], unsigned groups);
     bool (*render)(const nm_render_program *, void *pixels, bool tile4, const XeDraw *);

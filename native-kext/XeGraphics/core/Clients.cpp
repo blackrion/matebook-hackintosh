@@ -109,6 +109,9 @@ bool Session::externalMethod(unsigned type, unsigned selector, uint64_t input, u
     }
 }
 void Session::close() {
+    if (closed) return;
+    nextResource = shared.next;
+    nextFence = queue.next;
     queue.close();
     shared.close();
     closed = true;

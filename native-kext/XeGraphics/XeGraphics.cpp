@@ -69,7 +69,7 @@ public:
         xe::Locked guard(gate);
         // SharedUserClient2::new_resource 2ba42, 2bca8.
         __builtin_memcpy(&shared, reinterpret_cast<const uint8_t *>(this)+0x100, sizeof(shared));
-        if (!*slot && shared && space->open(5) && space->open(6)) { *slot = this; return true; }
+        if (!*slot && shared && gpu->ready() && space->open(5) && space->open(6)) { *slot = this; return true; }
         IOAccelSharedUserClient2::stop(p);
         return false;
     }
@@ -171,17 +171,40 @@ public:
         auto &owner = device.owner;
         if (owner.acquire(device.memory.allocator(), boot)) {
             engine = new xe::Graphics(owner.io);
-            if (engine && engine->start(owner.boot) &&
+            if (engine && engine->attachPower(lease->power) && engine->start(owner.boot) &&
                 device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
                     auto g = static_cast<XeGraphics *>(obj);
                     auto &d = g->device;
                     xe::Locked guard(d.gate);
+                    if (!g->engine || !g->engine->active()) return;
                     xe::interrupt(d.owner.io, *g->engine, *d.owner.space, d.events);
                     if (g->client) g->client->reap();
                 }) && IOGraphicsAccelerator2::start(p)) return true;
         }
         teardownDevice(nullptr);
         return false;
+    }
+    IOReturn setPowerState(unsigned long ordinal, IOService *target) override {
+        if (!XE_ALLOW_LIVE_HW_START || target!=this || !device.gate) return kIOReturnNotReady;
+        xe::Locked guard(device.gate);
+        if (!engine || !platform || ordinal>platform->power.onOrdinal) return kIOReturnBadArgument;
+        auto &owner=device.owner;
+        if (ordinal<platform->power.onOrdinal) {
+            if (!engine->sleep()) return kIOReturnIOError;
+            if (client) client->shutdown();
+        } else if (engine->suspended()) {
+            if (!owner.space->renew() || !engine->resume(owner.boot,owner.space->root())) return kIOReturnIOError;
+            // IRQ handler shares the gate. Consume the new enable ACK here.
+            for (unsigned i=0;i<1000 && engine->guc.state()==xe::GuCTransport::enabling;i++) {
+                if (engine->guc.receive()) break;
+                IOSleep(1);
+            }
+            if (!engine->activate()) { engine->stop(); return kIOReturnIOError; }
+        } else if (!engine->active()) {
+            // A failed park/reset must never be acknowledged as a wake.
+            return kIOReturnNotReady;
+        }
+        return IOPMAckImplied;
     }
     void stop(IOService *p) override {
         device.disconnect();
@@ -267,7 +290,7 @@ bool XeGraphics::configureDevice(IOPCIDevice *) {
         {
             xe::Locked guard(device.gate);
             if (!engine || engine->guc.state() == xe::GuCTransport::idle) return false;
-            if (engine->ready()) return true;
+            if (engine->guc.state()==xe::GuCTransport::ready) return engine->activate();
         }
         IOSleep(1);
     }
@@ -301,7 +324,7 @@ void XeGraphics::teardownDevice(IOPCIDevice *) {
 XeAccelDevice *XeGraphics::newDevice() { return new XeAccelDevice; }
 XeAccelSharedUserClient *XeGraphics::newSharedUserClient() {
     xe::Locked guard(device.gate);
-    if (!XE_ALLOW_LIVE_HW_START || !engine || client) return nullptr;
+    if (!XE_ALLOW_LIVE_HW_START || !engine || !engine->ready() || client) return nullptr;
     auto c = new XeAccelSharedUserClient;
     if (c) { c->gate = device.gate; c->space = device.owner.space; c->gpu = engine; c->slot = &client; c->ops = ops; }
     return c;

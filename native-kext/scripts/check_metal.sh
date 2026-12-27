@@ -19,5 +19,6 @@ for entry in xeEncodeSubmit xeEncodeSegment xeTransaction xeExchange xeHandshake
     grep -Eq " [tT] _${entry}$" build/bundle.symbols
 done
 symbols=$(nm -g "$bin")
+grep -F ' S _OBJC_CLASS_$_XeMTLBlitCommandEncoder' <<< "$symbols"
 grep -F ' S _OBJC_CLASS_$_XeMTLDevice' <<< "$symbols"
 grep -F ' U _OBJC_CLASS_$_MTLIOAccelDevice' <<< "$symbols"

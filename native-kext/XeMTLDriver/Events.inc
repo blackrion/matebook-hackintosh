@@ -36,6 +36,7 @@
 }
 @end
 @interface XeMTLDepthStencilState : NSObject
+@property BOOL stencil, replace;
 @end
 @implementation XeMTLDepthStencilState
 @end

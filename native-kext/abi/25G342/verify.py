@@ -405,7 +405,7 @@ def main():
             if cls in ("XeEventMachine", "XeDisplayPipe", "XeAccelResource"):
                 overrides[0x90] = "4freeEv"
             if cls == "XeGraphics":
-                overrides.update({0x688: "11getWorkLoopEv", 0x778: client})
+                overrides.update({0x688: "11getWorkLoopEv", 0x778: client, 0x7e8: "13setPowerStateEmP9IOService"})
             elif cls.startswith("XeAccel"):
                 overrides[0x850] = "14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv"
             elif cls == "XeFramebuffer":

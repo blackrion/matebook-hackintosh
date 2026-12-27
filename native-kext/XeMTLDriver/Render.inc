@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 @interface XeMTLRenderCommandEncoder : XeEncoder
-@property XeMTLTexture *target, *second, *depth;
+@property XeMTLTexture *target, *second, *depth, *stencil;
 @end
 @implementation XeMTLRenderCommandEncoder {
     XeMTLRenderPipelineState *_state;
@@ -11,6 +11,7 @@
     NSUInteger _vo[2], _io[2];
     XeMTLDepthStencilState *_depthState;
     XeDraw _draw;
+    unsigned _passes, _ref;
 }
 - (instancetype)init {
     if ((self = [super init])) _draw.width = _draw.height = 256;
@@ -26,6 +27,10 @@
     _draw.y = (unsigned)r.y;
     _draw.width = (unsigned)r.width;
     _draw.height = (unsigned)r.height;
+}
+- (void)setStencilReferenceValue:(uint32_t)value {
+    if (![self canEncode] || !_stencil || value > 255) self.cb.invalid = YES;
+    else _ref = value;
 }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s {
     if ([self canEncode] && !_draw.count && [s isMemberOfClass:XeMTLDepthStencilState.class])
@@ -49,7 +54,7 @@
             indexBufferOffset:(NSUInteger)o
                 instanceCount:(NSUInteger)instances {
     unsigned width = type == MTLIndexTypeUInt16 ? 2 : 4;
-    if (![self canEncode] || !_state || !_state->_program || !_state->_mrt || !_second || !_depthState ||
+    if (![self canEncode] || !_state || !_state->_program || !_state->_mrt || !_second || !_depthState || _depthState.stencil ||
         _source || _sampler || _vb[0] || _vb[1] || _vertex || _clip || _mip || _draw.count >= 2 ||
         t != MTLPrimitiveTypeTriangle || type > MTLIndexTypeUInt32 || !n || n > 4096 / width || !instances ||
         instances > 65536 || ![b isMemberOfClass:XeMTLBuffer.class] || o % width || o > b.length ||
@@ -96,7 +101,17 @@
         self.cb.invalid = YES;
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)first vertexCount:(NSUInteger)n {
-    if (![self canEncode] || !_state || !_state->_program || _state->_mrt || _second || _depthState ||
+    if (_stencil) {
+        if (![self canEncode] || !_state || !_state->_program || !_state->_stencil || !_depthState.stencil ||
+            _passes >= 2 || _depthState.replace != !_passes || _state->_maskWrite != !_passes ||
+            type != MTLPrimitiveTypeTriangleStrip || n != 4 || first != 4*_passes ||
+            _draw.width != 256 || _draw.height != 256 || _source || _sampler || _vb[0] || _vb[1] ||
+            _vertex || _clip || _mip) { self.cb.invalid = YES; return; }
+        _draw.reference[_passes++] = _ref;
+        if (_passes == 2) [self record];
+        return;
+    }
+    if (![self canEncode] || !_state || !_state->_program || _state->_stencil || _state->_mrt || _second || _depthState ||
         _state->_format != _target.format || first ||
         ((_state->_hdr || _state->_quartz) ?
           (type != MTLPrimitiveTypeTriangleStrip || n != 4 || _draw.width != 256 || _draw.height != 256) :
@@ -113,6 +128,7 @@
 - (void)record {
     self.cb.operation = ^BOOL(const XeTransport *transport) {
         XeDraw d = self->_draw;
+        d.stencil = self.stencil.z.mutableBytes;
         d.texture = self->_source.rgba.bytes;
         d.sky = self->_state->_sky;
         d.hdr = self->_state->_hdr;

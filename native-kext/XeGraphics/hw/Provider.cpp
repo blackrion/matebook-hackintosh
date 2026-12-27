@@ -27,6 +27,8 @@ bool XeAcquireMTL7D55V1(IOService *service, Platform &out) {
     // Fail before MMIO even if the device is already powered by another driver.
     if (pci->callPlatformFunction("XeBootLeaseMTL7D55V1",false,&g,nullptr,nullptr,nullptr)
         != kIOReturnSuccess) { p->grant={}; delete p; return false; }
+    if (pci->callPlatformFunction("XePowerLeaseMTL7D55V1",false,&out.power,nullptr,nullptr,nullptr)
+        != kIOReturnSuccess) { delete p; return false; }
     auto command=pci->configRead16(kIOPCIConfigCommand);
     p->memory.provider=pci;
 

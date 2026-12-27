@@ -1,13 +1,65 @@
-# Stage 1.3m · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3n · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 3206041）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 0c2b058）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3n · Wave 15 · Blit、S8、MPS 与电源回调
+
+### 25G342 本机实测
+
+[接力测试](tests/Wave15.inc) 通过 NSBundle 加载本地 XeMTLDriver，使用原型设备工厂和
+Metal 编码器。所有引擎经现役 IntelXe type 0 提交，逐次核对 8086:7D55、user fence 和
+postsync。没有安装 Kext 或插件，未验证系统自动发现、独立 XeGraphics 或白果对照。
+
+| 项目 | 结果 |
+|---|---|
+| GT0 BCS0 XY_BLOCK_COPY_BLT，Linear BGRA8 IOSurface → Tile4 → Linear | 两个方向各 65536/65536，另验 16384 字节缓冲区复制 |
+| RCS0 Tile4 Stencil8，ALWAYS + REPLACE，再 EQUAL + KEEP | S8 原始平面和 BGRA8 输出各 65536/65536，引用值 0x39 |
+| CCS0 MPSNeuralNetwork batchNormSimpleBufferCopy、batchNormSimpleBufferFillFloat | 各 4096/4096 位精确，max_err=0 |
+| 同进程三队列 | BCS0 → RCS0 → CCS0，MTLSharedEvent 依次到 2、3、4、5，leaks 为 0 字节 |
+| 四线程各 20 次提交 | 80/80，1 次冷编译、79 次内存命中，leaks 为 0 字节 |
+
+先独立验证两个方向，再清空目标，按 Compute、Render、Blit 顺序提交等待者和生产者。
+RCS0 保留遮罩外的原图。CCS0 通过 newBufferWithBytesNoCopy 别名读取同一 IOSurface
+内同时含绘制区和未绘制区的 16 行。原型事件由队列工作线程在硬件完成后通知，等待上限 5 秒。
+连接锁串行保护提交。测试未观察到竞态，不能证明所有调度下无竞态或引擎并行。
+CPU 仅在测试中按 Tile4 索引核对结果，复制路径未做 CPU swizzle。S8 原始平面另读私有快照核验。
+
+[Blit 编码器](XeMTLDriver/Blit.inc) 限定 256²、单层整面、无别名。像素格式字段为 0、
+usage 为 Unknown 的不透明 IOSurface 承载 BGRA8 Tile4。线性缓冲区以 1024 字节为行，
+偏移按 4096 字节对齐，最多 256 行。Stencil 限定清零、前后面相同、全掩码写入和只读比较，
+用 mask_vs / mask_fs 两次四顶点三角带。MPS 仅放行 SHA-256 匹配的系统
+MPSNeuralNetwork default.metallib 中上述两个入口。SkyLight、QuartzCore、CoreImage、
+MPS 均有原版着色器经 bundle 运行的证据，范围不包括四个框架的完整 API。
+
+### 双 GT 电源与显示联动（离线）
+
+[XeGraphics](XeGraphics/XeGraphics.cpp) 覆盖 25G342 的 setPowerState 槽 0x7e8。
+[Lifecycle](XeGraphics/core/Lifecycle.cpp) 与 IRQ 共用设备锁。启动提供者须在既有
+XeBootLeaseMTL7D55V1 外实现 XePowerLeaseMTL7D55V1，提供 Family2 开机档位、双 GT
+各自独占的 8 KiB GGTT 页、Forcewake、同步 CT 回复、寄存器访问、媒体 GuC 恢复及 SLPC
+频率策略。资源有效期覆盖整个启动租约。缺少提供者则隔离版拒绝启动。本仓未提供该外部服务，
+未测真实 S3/S0ix、驻留时间、功耗、面板移交或系统电源回调顺序。默认 START=0。
+
+低于开机档位时停止接收提交，退 boost，核对 RC6/MC6 驻留计数增量后执行软复位。
+保留频率策略，唤醒重新准备 GGTT、LRC、GuC、CT，等待启用确认后重新下发 SLPC，
+不回写旧固件页。资源 ID 和提交戳跨代递增。重建前须由显示端移交扫描面，
+未移交或复位失败保留映射。[联合仿真](tests/Sleep.inc) 在有未完成提交时进行
+30 轮息屏或深睡与恢复，拒绝旧句柄、旧戳、旧帧，另测 MC6 计数冻结。
+[板级仿真](tests/bringup.cpp) 另做 30 轮 GuC 重建，核验双队列 ACK、戳清零、
+新提交和 Tile4 DPT 翻页，覆盖 23 个故障点。
+
+复验命令沿用下节。两版各 2868/2868 槽、零纯虚引用，XeGraphics / XeFramebuffer
+导入为 714 / 398 与 728 / 407，全部匹配 KDK。跨进程恢复 10 个渲染管线和 7 个计算内核。
+17 段真机检查的 stall、hang、missed_irq、dispatch_faults 基线为 0、1、0、0x22，
+各段增量均为 0。同一粘滞位再次置位无法区分。未以此判定 120 Hz 帧节奏达标。
+USB 预检仅在本地生成审查包，禁止引导。
 
 ## 1.3m · Wave 14 · 双 GT 功耗仿真与原版系统着色器
 

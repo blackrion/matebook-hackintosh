@@ -22,6 +22,7 @@ struct Reservation {
     void (*drop)(void *);
 };
 struct Platform {
+    PowerLease power{};
     DisplayLink display{};
     bool connect(IOService *pci, IOService *accelerator) {
         OSIterator *clients = pci->getClientIterator();

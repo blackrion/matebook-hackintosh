@@ -3,12 +3,80 @@
 #include "../../XeMTLDriver/Segment.h"
 
 namespace xe {
+bool Graphics::attachPower(const PowerLease &p) {
+    if (awake || lease.onOrdinal || !p.onOrdinal || !p.restoreMedia ||
+        p.gt[0].page == p.gt[1].page) return false;
+    for (auto &g : p.gt)
+        if (!g.page || (uintptr_t(g.page)&4095) || !g.ggtt || (g.ggtt&4095) ||
+            !g.io.forcewake || !g.io.ct || !g.io.mmioSend || !g.io.read || !g.io.sync ||
+            !g.io.delayUs || !g.floor || g.floor>g.boost || g.boost>g.ceiling) return false;
+    lease = p;
+    return true;
+}
+
+// Called under the same serialization gate as IRQ retirement, after GuC ACK.
+bool Graphics::activate() {
+    if (ready()) return true;
+    if (!awake || !bootWake || !lease.onOrdinal || guc.state()!=GuCTransport::ready) return false;
+    bootWake = false;
+    if (!wake.release(0) || !lease.restoreMedia(lease.gt[1].io.ctx)) return false;
+    for (unsigned i=0;i<2;i++) {
+        auto &g=lease.gt[i];
+        if (!power[i].start(g.io,i,g.page,g.ggtt,g.floor,g.ceiling,g.boost)) return false;
+    }
+    sleeping = false;
+    online = true;
+    return true;
+}
+bool Graphics::beginJob() {
+    if (!lease.onOrdinal) return true;
+    if (!online || boosted || !power[0].submit(true)) { online=false; return false; }
+    boosted=true;
+    return true;
+}
+bool Graphics::endJob() {
+    if (!boosted) return true;
+    boosted=false;
+    if (power[0].retire(true)) return true;
+    online=false;
+    return false;
+}
+bool Graphics::park() {
+    online=false;
+    bool ok=endJob();
+    // Observe real residency before CLIENT_SOFT_RESET, never infer it from
+    // idle queues. Bound both GT waits even if a residency counter freezes.
+    for (unsigned i=2;i--;) {
+        auto &m=power[i];
+        auto &bus=lease.gt[i].io;
+        if (m.state()==PowerMgmt::Cold || m.state()==PowerMgmt::Suspended) continue;
+        while (m.state()==PowerMgmt::Idle) {
+            bus.delayUs(bus.ctx,1000);
+            if (!m.pollIdle()) break;
+        }
+        if (m.state()!=PowerMgmt::Resident || !m.suspend()) ok=false;
+    }
+    return ok;
+}
+bool Graphics::sleep() {
+    if (sleeping) return true;
+    if (!awake || !lease.onOrdinal || !online) return false;
+    sleeping=stop();
+    return sleeping;
+}
+bool Graphics::resume(const Boot &b, uint64_t root) {
+    if (!sleeping || awake || !root || !b.prepare || !b.prepare(b.context,root)) return false;
+    if (start(b)) return true;
+    if (b.quiesce) b.quiesce(b.context);
+    return false;
+}
+
 bool Graphics::start(const Boot &b) {
     Firmware fw;
     if (awake || !b.lrcGGTT || (b.lrcGGTT & 4095) ||
         !parseFirmware(b.css, b.bytes, false, fw) || fw.version != 0x463500 ||
         !wake.acquire(0)) return false;
-    awake = true;
+    awake = bootWake = true;
     safe = b.safeToFree;
     quiesce = b.quiesce;
     context = b.context;
@@ -37,11 +105,14 @@ bool Graphics::start(const Boot &b) {
 
 bool Graphics::stop() {
     if (!awake) return !safe || safe(context);
+    bool ok = !lease.onOrdinal || park();
     if (quiesce) quiesce(context);
     compute.reset();
     guc.reset();
     awake = false;
-    return wake.release(0) && (!safe || safe(context));
+    if (bootWake && !wake.release(0)) ok=false;
+    bootWake=false;
+    return (!safe || safe(context)) && ok;
 }
 
 bool AddressSpace::bind(uint64_t address, uint64_t backing, uint32_t bytes, uint32_t &id) {
@@ -130,7 +201,8 @@ bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, ui
         xeParseSegment(data, bytes) != handle ||
         !session.externalMethod(8, 1, handle, pending)) return false;
     token = device.nextToken++;
-    if (device.guc.schedule(token, deadline)) return true;
+    if (device.beginJob() && device.guc.schedule(token, deadline)) return true;
+    device.endJob();
     session.complete(pending);
     pending = 0;
     return false;
@@ -141,10 +213,11 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
         (!session.isOpen(8) && !session.open(8)) ||
         !session.externalMethod(8, 1, id, pending)) return false;
     token = device.nextToken++;
-    auto deadline = stage(ctx, pt.root(), token);
+    auto deadline = device.beginJob() ? stage(ctx, pt.root(), token) : 0;
     if (deadline && device.guc.schedule(token, deadline)) return true;
     // A staged LRC tail must not be consumed after its pages are unpinned.
     if (deadline) device.stop();
+    else device.endJob();
     session.complete(pending);
     pending = 0;
     return false;
@@ -154,7 +227,7 @@ bool AddressSpace::complete(Graphics &device, uint64_t fence) {
     if (!pending || fence != token || !device.guc.retire(fence) || !session.complete(pending))
         return false;
     pending = 0;
-    return true;
+    return device.endJob();
 }
 
 bool AddressSpace::close(Graphics &device) {

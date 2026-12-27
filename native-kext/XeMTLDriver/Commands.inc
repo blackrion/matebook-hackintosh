@@ -14,7 +14,8 @@
 @property XeMTLCommandQueue *queue;
 @property dispatch_group_t completion;
 @property NSMutableArray *handlers;
-@property XeSharedEvent *event;
+@property XeSharedEvent *event, *dependency;
+@property uint64_t threshold;
 @property uint64_t signal;
 @property BOOL active, invalid;
 @property (copy) BOOL (^operation)(const XeTransport *);
@@ -22,6 +23,7 @@
 @end
 @interface XeMTLBuffer : NSObject
 @property void *pages;
+@property (copy) void (^releasePages)(void *, NSUInteger);
 @property NSUInteger capacity;
 @property NSUInteger requested;
 @end
@@ -40,7 +42,8 @@
 
 @implementation XeMTLBuffer
 - (void)dealloc {
-    free(_pages);
+    if (_releasePages) _releasePages(_pages,_requested);
+    else free(_pages);
 }
 - (void *)contents {
     return _pages;
@@ -191,10 +194,16 @@
             return;
         }
     }
+    if (_state->_mps && g.width > 1024) { self.cb.invalid = YES; return; }
     if (!_storage)
         for (unsigned i = 0; i < 3; i++) {
             if ((k->shared_bytes || _state->_atomic) && i == 1) continue;
-            NSUInteger required = _state->_atomic && i == 2 ? 18 * 4 : g.width * (k->shared_bytes && i == 2 ? 4 : 256);
+            NSUInteger required = g.width * 256;
+            if (i == 2) {
+                if (_state->_mps) required = 2;
+                else if (_state->_atomic) required = 18 * 4;
+                else if (k->shared_bytes) required = g.width * 4;
+            }
             if (_buffers[i].length - _offsets[i] < required) {
                 self.cb.invalid = YES;
                 return;
@@ -220,11 +229,15 @@
 }
 @end
 
+#include "Blit.inc"
 #include "Render.inc"
 
 @implementation XeMTLCommandBuffer
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
-    return nil;
+    if (![self begin]) return nil;
+    XeMTLBlitCommandEncoder *e = [XeMTLBlitCommandEncoder new];
+    e.cb = self;
+    return (id)e;
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)d {
@@ -249,9 +262,13 @@
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
+    MTLRenderPassStencilAttachmentDescriptor *s = d.stencilAttachment;
     if (![a.texture isMemberOfClass:XeMTLTexture.class] || a.texture.usage != MTLTextureUsageRenderTarget ||
         a.loadAction != MTLLoadActionLoad || a.storeAction != MTLStoreActionStore || a.level || a.slice ||
-        a.depthPlane || d.stencilAttachment.texture) {
+        a.depthPlane || (s.texture && (![s.texture isMemberOfClass:XeMTLTexture.class] ||
+        s.texture.pixelFormat != MTLPixelFormatStencil8 || s.loadAction != MTLLoadActionClear || s.clearStencil ||
+        s.storeAction != MTLStoreActionStore || s.level || s.slice || s.depthPlane || d.depthAttachment.texture ||
+        a.texture.pixelFormat != MTLPixelFormatBGRA8Unorm))) {
         _invalid = YES;
         return nil;
     }
@@ -279,6 +296,7 @@
     if (![self begin]) return nil;
     XeMTLRenderCommandEncoder *e = [XeMTLRenderCommandEncoder new];
     e.cb = self;
+    e.stencil = (XeMTLTexture *)s.texture;
     e.second = (XeMTLTexture *)b.texture;
     e.depth = (XeMTLTexture *)z.texture;
     e.target = (XeMTLTexture *)a.texture;
@@ -288,6 +306,14 @@
     @synchronized(self) {
         if (!_result && handler) [_handlers addObject:[handler copy]];
     }
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    if (_active || _result || _dependency || _operation || ![event isMemberOfClass:XeSharedEvent.class]) {
+        _invalid = YES;
+        return;
+    }
+    _dependency = (XeSharedEvent *)event;
+    _threshold = value;
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (_active || _result || _event || !_operation || ![event isMemberOfClass:XeSharedEvent.class]) {
@@ -305,7 +331,9 @@
         BOOL valid = _queue.owner.transport && !_active && !_invalid && operation;
         _result = valid ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusError;
         dispatch_group_async(_completion, _queue.worker, ^{
-            BOOL ok = valid && operation(self.queue.owner.transport);
+            BOOL ok = valid && (!self.dependency ||
+                [self.dependency waitUntilSignaledValue:self.threshold timeoutMS:5000]) &&
+                operation(self.queue.owner.transport);
             @synchronized(self) {
                 self.result = ok ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError;
                 if (ok) self.event.signaledValue = self.signal;
@@ -337,6 +365,20 @@
     return (id)[XeSharedEvent new];
 }
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d {
+    if (d.depthCompareFunction == MTLCompareFunctionAlways && !d.depthWriteEnabled) {
+        XeMTLDepthStencilState *state = [XeMTLDepthStencilState new];
+        state.stencil = YES;
+        state.replace = d.frontFaceStencil.stencilCompareFunction == MTLCompareFunctionAlways;
+        for (unsigned i=0; i<2; i++) {
+            MTLStencilDescriptor *f = i ? d.backFaceStencil : d.frontFaceStencil;
+            if (!f || (f.readMask & 255) != 255 || (f.writeMask & 255) != (state.replace ? 255u : 0u) ||
+                f.stencilCompareFunction != (state.replace ? MTLCompareFunctionAlways : MTLCompareFunctionEqual) ||
+                f.depthStencilPassOperation != (state.replace ? MTLStencilOperationReplace : MTLStencilOperationKeep) ||
+                f.stencilFailureOperation != MTLStencilOperationKeep || f.depthFailureOperation != MTLStencilOperationKeep)
+                return nil;
+        }
+        return (id)state;
+    }
     if (d.depthCompareFunction != MTLCompareFunctionLess || !d.depthWriteEnabled) return nil;
     for (unsigned i = 0; i < 2; i++) {
         MTLStencilDescriptor *face = i ? d.backFaceStencil : d.frontFaceStencil;
@@ -362,12 +404,12 @@
     return (id)s;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
-    if (d.pixelFormat == MTLPixelFormatDepth32Float && d.textureType == MTLTextureType2D && d.width == 256 &&
+    if ((d.pixelFormat == MTLPixelFormatDepth32Float || d.pixelFormat == MTLPixelFormatStencil8) && d.textureType == MTLTextureType2D && d.width == 256 &&
         d.height == 256 && d.depth == 1 && d.mipmapLevelCount == 1 && d.sampleCount == 1 &&
         d.arrayLength == 1 && d.usage == MTLTextureUsageRenderTarget &&
         d.storageMode == MTLStorageModePrivate) {
         XeMTLTexture *t = [XeMTLTexture new];
-        t.z = [NSMutableData dataWithLength:262144];
+        t.z = [NSMutableData dataWithLength:d.pixelFormat == MTLPixelFormatStencil8 ? 65536 : 262144];
         t.format = d.pixelFormat;
         t.usage = d.usage;
         return (id)t;
@@ -392,6 +434,15 @@
     q.worker = dispatch_queue_create("org.hacktion.XeMTL.queue", DISPATCH_QUEUE_SERIAL);
     return (id)q;
 }
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)n options:(MTLResourceOptions)options
+                              deallocator:(void (^)(void *, NSUInteger))release {
+    if (!bytes || ((uintptr_t)bytes & 4095) || !n || n%4096 || n>(1u<<24) || options) return nil;
+    XeMTLBuffer *b = [XeMTLBuffer new];
+    b.pages = bytes;
+    b.requested = b.capacity = n;
+    b.releasePages = release ?: ^(void *p, NSUInteger size) { (void)p; (void)size; };
+    return (id)b;
+}
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)opts {
     if (!n || n > (1u << 24) || opts != MTLResourceStorageModeShared) return nil;
     size_t size = (n + 4095) & ~4095ull;
@@ -413,7 +464,9 @@
                                      plane:(NSUInteger)plane {
     BOOL hdr = d.pixelFormat == MTLPixelFormatRGBA16Float;
     unsigned bpp = hdr ? 8 : 4;
-    BOOL tile = d.pixelFormat == MTLPixelFormatRGB10A2Unorm;
+    BOOL opaque = s && !IOSurfaceGetPixelFormat(s) && d.pixelFormat == MTLPixelFormatBGRA8Unorm &&
+                  d.usage == MTLTextureUsageUnknown;
+    BOOL tile = opaque || d.pixelFormat == MTLPixelFormatRGB10A2Unorm;
     if (!s || plane || (hdr && d.usage != MTLTextureUsageRenderTarget) || IOSurfaceGetPlaneCount(s) || IOSurfaceGetWidth(s) != 256 ||
         IOSurfaceGetHeight(s) != 256 || IOSurfaceGetBytesPerRow(s) != 256*bpp ||
         IOSurfaceGetBytesPerElement(s) != bpp || IOSurfaceGetAllocSize(s) < 65536*bpp ||
@@ -421,7 +474,7 @@
         (!tile && !hdr && d.pixelFormat != MTLPixelFormatBGRA8Unorm) || d.width != 256 || d.height != 256 ||
         d.textureType != MTLTextureType2D || d.arrayLength != 1 || d.depth != 1 || d.mipmapLevelCount != 1 ||
         d.sampleCount != 1 ||
-        (d.usage != MTLTextureUsageRenderTarget && d.usage != MTLTextureUsageShaderWrite) ||
+        (!opaque && d.usage != MTLTextureUsageRenderTarget && d.usage != MTLTextureUsageShaderWrite) ||
         d.storageMode != MTLStorageModeShared)
         return nil;
     XeMTLTexture *t = [XeMTLTexture new];

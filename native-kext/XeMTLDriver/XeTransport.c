@@ -37,20 +37,25 @@ static bool available(void) {
 
 static uint64_t address(unsigned i, bool mrt, unsigned target) { return BASE + target + i * (mrt ? RT_BYTES : 1u << 24); }
 
+#include "Copy.inc"
+
+typedef struct { unsigned rows; bool srcTile, dstTile; } XeCopy;
+
 static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, unsigned groups,
-                   const nm_render_program *render, bool tiled, const XeDraw *draw) {
+                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy) {
     bool ok = false, mapped = false;
     bool mrt = draw && draw->second, ci = cs && cs->num_buffers == 2;
     bool storage = ci || (cs && !cs->num_buffers);
     unsigned target = draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
-    unsigned imported = 0, count = mrt || ci ? 2 : 1;
+    unsigned imported = 0, count = copy || mrt || ci ? 2 : 1;
     // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
     if (cs && !storage) count = bindings[2].pages ? 3 : 2;
     uint32_t bo = 0;
     uint8_t *mem = NULL;
     struct drm_xe_vm_create vm = {0};
-    struct drm_xe_engine_class_instance engine = {.engine_class = cs ? DRM_XE_ENGINE_CLASS_COMPUTE
-                                                                     : DRM_XE_ENGINE_CLASS_RENDER};
+    struct drm_xe_engine_class_instance engine = {
+        .engine_class = copy ? DRM_XE_ENGINE_CLASS_COPY :
+                        cs ? DRM_XE_ENGINE_CLASS_COMPUTE : DRM_XE_ENGINE_CLASS_RENDER};
     struct drm_xe_exec_queue_create q = {.width = 1, .num_placements = 1, .instances = (uintptr_t)&engine};
     pthread_mutex_lock(&lock);
     if (!connectGPU()) goto unlock;
@@ -62,7 +67,8 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     mapped = true;
     memset(mem, 0, target);
     size_t bytes;
-    if (cs) {
+    if (copy) bytes = encodeCopy(mem, copy->rows, copy->srcTile, copy->dstTile);
+    else if (cs) {
         memcpy(mem + VS_OFFSET, cs->binary, cs->binary_size);
         if (storage && !bind_storage_2d(mem)) goto done;
         uint64_t va[3] = {};
@@ -120,10 +126,14 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
                                           .exec_queue_id = q.exec_queue_id};
     if (xe_ioctl(DRM_IOCTL_XE_EXEC, &ex) || xe_ioctl(DRM_IOCTL_XE_WAIT_USER_FENCE, &wait)) goto done;
     cpu_clflush_range(sync, 64);
-    printf("8086:7D55 %s PAT3 user_fence=%llx postsync=%llx\n", cs ? "CCS0" : "RCS0", sync[0], sync[1]);
+    printf("8086:7D55 %s PAT3 user_fence=%llx postsync=%llx\n", copy ? "BCS0" : cs ? "CCS0" : "RCS0", sync[0], sync[1]);
     ok = sync[0] == uf.timeline_value && sync[1] == POST;
     for (unsigned i = 0; i < count; i++)
         cpu_clflush_range(bindings[i].pages, bindings[i].length);
+    if (ok && draw && draw->stencil) {
+        cpu_clflush_range(mem + Z_OFFSET, SIDE*SIDE);
+        memcpy(draw->stencil, mem + Z_OFFSET, SIDE*SIDE);
+    }
     if (ok && mrt) {
         cpu_clflush_range(mem + Z_OFFSET, RT_BYTES);
         memcpy(draw->depth, mem + Z_OFFSET, RT_BYTES);
@@ -160,7 +170,7 @@ static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigne
         (c->num_buffers ? (!c->uses_inline_data || (!ci && c->num_buffers != 3)) : groups != 8) || c->push_size ||
         c->local_size[0] != (c->num_buffers == 3 ? 64u : 32u) || c->local_size[1] != 1 || c->local_size[2] != 1)
         return false;
-    return submit(c, b, groups, NULL, false, NULL);
+    return submit(c, b, groups, NULL, false, NULL, NULL);
 }
 
 static bool render(const nm_render_program *p, void *pixels, bool tiled, const XeDraw *d) {
@@ -176,12 +186,20 @@ static bool render(const nm_render_program *p, void *pixels, bool tiled, const X
         p->vs.base.base.total_scratch || p->fs.base.total_scratch)
         return false;
     XeBinding target[] = {{pixels, d->hdr ? 2*RT_BYTES : RT_BYTES, 0}, {d->second, RT_BYTES, 0}};
-    return submit(NULL, target, 0, p, tiled, d);
+    return submit(NULL, target, 0, p, tiled, d, NULL);
+}
+
+static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
+    if (!rows || rows>SIDE || ((src || dst) && rows!=SIDE) ||
+        a.length<rows*1024 || b.length<rows*1024 || a.pages==b.pages) return false;
+    XeBinding pair[] = {a,b};
+    XeCopy layout = {rows,src,dst};
+    return submit(NULL,pair,0,NULL,false,NULL,&layout);
 }
 
 static bool offline(void) { return false; }
 const XeTransport XeOffline = {.available = offline};
-const XeTransport XePrototype = {.available = available, .compute = compute, .render = render};
+const XeTransport XePrototype = {.available = available, .blit = blit, .compute = compute, .render = render};
 
 static bool standardAvailable(void) {
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGraphics"));
