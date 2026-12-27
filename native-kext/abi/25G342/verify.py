@@ -210,7 +210,8 @@ def main():
         (bundle / "Info.plist").write_bytes(info)
         objects = [build / src.with_suffix(".o").name for src in sorted((Path(name) / "core").glob("*.cpp"))]
         run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, *objects, "-o", binary)
-        cores = ("PPGTT", "Session", "XeAccelCommandQueue") if name == "XeGraphics" else ("DisplayPipe",)
+        cores = (("PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport") if name == "XeGraphics"
+                 else ("DisplayPipe", "DisplayPipeSync"))
         defined = run("nm", "-gjU", binary)
         for core in cores:
             require("__ZN2xe" + tag(core) in defined, name + " missing " + core)

@@ -155,12 +155,13 @@ int main(int argc, const char **argv) {
         };
         for (NSString *api in chains) {
             NSArray *chain = chains[api];
-            Class cls = NSClassFromString([@"Xe" stringByAppendingString:api]);
+            NSString *prefix = [chain[0] hasPrefix:@"MTLIOAccel"] ? @"XeABI" : @"Xe";
+            Class cls = NSClassFromString([prefix stringByAppendingString:api]);
             Protocol *protocol = NSProtocolFromString(api);
             CHECK(cls && protocol && [NSBundle bundleForClass:cls] == bundle);
             CHECK(class_conformsToProtocol(cls, protocol));
             NSDictionary *extra = @{@"MTLLibrary": @8, @"MTLFunction": @(sizeof(nm_air_module_t)),
-                                    @"MTLComputePipelineState": @16, @"MTLRenderPipelineState": @24};
+                                    @"MTLComputePipelineState": @24, @"MTLRenderPipelineState": @40};
             CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue] + [extra[api] unsignedIntegerValue]);
             Class cursor = class_getSuperclass(cls);
             CHECK(class_getInstanceSize(cursor) == [chain[1] unsignedIntegerValue]);
@@ -172,6 +173,33 @@ int main(int argc, const char **argv) {
             CHECK(cursor == NSObject.class);
             CHECK(checkProtocol(cls, protocol) == 0);
             printf("%s: DSC hierarchy, size and required instance selectors verified\n", class_getName(cls));
+        }
+        // Check the actual prototype selectors against Metal as well as the DSC probes above.
+        NSDictionary *subset = @{
+            @"MTLDevice": @[@"newBufferWithLength:options:", @"newTextureWithDescriptor:iosurface:plane:",
+                            @"newCommandQueue", @"newLibraryWithData:error:",
+                            @"newComputePipelineStateWithFunction:error:", @"newRenderPipelineStateWithDescriptor:error:"],
+            @"MTLCommandQueue": @[@"commandBuffer"],
+            @"MTLCommandBuffer": @[@"computeCommandEncoder", @"renderCommandEncoderWithDescriptor:",
+                                   @"commit", @"waitUntilCompleted", @"status", @"error"],
+            @"MTLBuffer": @[@"contents", @"length"],
+            @"MTLTexture": @[@"iosurface", @"pixelFormat", @"width", @"height"],
+            @"MTLComputeCommandEncoder": @[@"setComputePipelineState:", @"setBuffer:offset:atIndex:",
+                                            @"dispatchThreadgroups:threadsPerThreadgroup:"],
+            @"MTLRenderCommandEncoder": @[@"setRenderPipelineState:", @"drawPrimitives:vertexStart:vertexCount:"]
+        };
+        for (NSString *api in subset) {
+            Class cls = NSClassFromString([api isEqual:@"MTLDevice"] ? @"XePrototypeDevice" :
+                                          [@"Xe" stringByAppendingString:api]);
+            Protocol *proto = NSProtocolFromString(api);
+            CHECK(cls && proto && [NSBundle bundleForClass:cls] == bundle);
+            for (NSString *name in subset[api]) {
+                SEL sel = NSSelectorFromString(name);
+                Method method = class_getInstanceMethod(cls, sel);
+                struct objc_method_description desc = protocol_getMethodDescription(proto, sel, YES, YES);
+                CHECK(method && desc.types && !strcmp(desc.types, method_getTypeEncoding(method)));
+            }
+            if ([api hasSuffix:@"Encoder"]) CHECK(class_getInstanceMethod(cls, @selector(endEncoding)));
         }
         CHECK(!compileFixtures(xe));
         puts("DSC IOAccelerator symbols, XeMTLDevice, 8 overrides and null port rejection verified");

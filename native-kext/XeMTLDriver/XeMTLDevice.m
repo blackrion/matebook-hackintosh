@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #import "Offline.h"
+#import <IOSurface/IOSurface.h>
+#include "XeTransport.h"
 #import <CommonCrypto/CommonDigest.h>
-#include "compiler/air_to_intel.h"
-#include "compiler/air_render.h"
 #import <IOKit/IOKitLib.h>
 
 // Non-fragile ObjC ABI. No access to private ivars. verify_metal.m checks
@@ -17,10 +17,12 @@
 - (id<MTLFence>)newFence;
 @end
 
-@interface XeMTLDevice : MTLIOAccelDevice <XeCompiler>
+@interface XeMTLDevice : MTLIOAccelDevice <XeCompiler, XeDeviceFactory>
 + (instancetype)deviceWithAcceleratorPort:(io_service_t)port;
 @end
 
+// XeABI classes are DSC layout probes only. Their private destructors require
+// an initialized system connection and cannot own prototype resources.
 // Compile-time method inventories for the inherited private classes.
 // Only the Xe classes below publish protocol metadata. The verifier checks
 // the actual DSC implementations separately, including missing selectors.
@@ -31,28 +33,28 @@
 @interface _MTLCommandQueue : _MTLObjectWithLabel @end
 @interface _MTLCommandBuffer : _MTLObjectWithLabel @end
 
-#define XE_METAL_CLASS(base, parent, api) \
+#define XE_METAL_CLASS(base, parent, api, child) \
     @interface base : parent <api> @end \
-    @interface Xe##api : base <api> @end
+    @interface child : base <api> @end
 
-XE_METAL_CLASS(MTLIOAccelCommandQueue, _MTLCommandQueue, MTLCommandQueue)
-XE_METAL_CLASS(MTLIOAccelCommandBuffer, _MTLCommandBuffer, MTLCommandBuffer)
-XE_METAL_CLASS(MTLIOAccelBuffer, MTLIOAccelResource, MTLBuffer)
-XE_METAL_CLASS(MTLIOAccelTexture, MTLIOAccelResource, MTLTexture)
-XE_METAL_CLASS(_MTLLibrary, _MTLObjectWithLabel, MTLLibrary)
-XE_METAL_CLASS(_MTLFunction, _MTLObjectWithLabel, MTLFunction)
-XE_METAL_CLASS(_MTLComputePipelineState, _MTLAllocation, MTLComputePipelineState)
-XE_METAL_CLASS(_MTLRenderPipelineState, _MTLAllocation, MTLRenderPipelineState)
+XE_METAL_CLASS(MTLIOAccelCommandQueue, _MTLCommandQueue, MTLCommandQueue, XeABIMTLCommandQueue)
+XE_METAL_CLASS(MTLIOAccelCommandBuffer, _MTLCommandBuffer, MTLCommandBuffer, XeABIMTLCommandBuffer)
+XE_METAL_CLASS(MTLIOAccelBuffer, MTLIOAccelResource, MTLBuffer, XeABIMTLBuffer)
+XE_METAL_CLASS(MTLIOAccelTexture, MTLIOAccelResource, MTLTexture, XeABIMTLTexture)
+XE_METAL_CLASS(_MTLLibrary, _MTLObjectWithLabel, MTLLibrary, XeMTLLibrary)
+XE_METAL_CLASS(_MTLFunction, _MTLObjectWithLabel, MTLFunction, XeMTLFunction)
+XE_METAL_CLASS(_MTLComputePipelineState, _MTLAllocation, MTLComputePipelineState, XeMTLComputePipelineState)
+XE_METAL_CLASS(_MTLRenderPipelineState, _MTLAllocation, MTLRenderPipelineState, XeMTLRenderPipelineState)
 #undef XE_METAL_CLASS
 
-@implementation XeMTLCommandQueue
+@implementation XeABIMTLCommandQueue
 - (id<MTLCommandBuffer>)commandBuffer { return nil; }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return nil; }
 - (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained *)sets count:(NSUInteger)count {}
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained *)sets count:(NSUInteger)count {}
 @end
 
-@implementation XeMTLCommandBuffer
+@implementation XeABIMTLCommandBuffer
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder { return nil; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder { return nil; }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
@@ -62,12 +64,12 @@ XE_METAL_CLASS(_MTLRenderPipelineState, _MTLAllocation, MTLRenderPipelineState)
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 @end
 
-@implementation XeMTLBuffer
+@implementation XeABIMTLBuffer
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset
                                bytesPerRow:(NSUInteger)stride { return nil; }
 @end
 
-@implementation XeMTLTexture
+@implementation XeABIMTLTexture
 - (void)getBytes:(void *)dst bytesPerRow:(NSUInteger)stride bytesPerImage:(NSUInteger)size
       fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {}
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
@@ -119,6 +121,10 @@ static NSData *digest(NSData *data) {
 @public
     NSData *_code;
     NSUInteger _width;
+    nm_intel_cs_binary_t *_kernel;
+}
+- (void)dealloc {
+    if (_kernel) { nm_intel_cs_binary_dispose(_kernel); free(_kernel); }
 }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
 - (NSUInteger)staticThreadgroupMemoryLength { return 0; }
@@ -132,6 +138,11 @@ static NSData *digest(NSData *data) {
 @public
     NSData *_vertex, *_fragment;
     NSUInteger _fsWidth;
+    nm_render_program *_program;
+    MTLPixelFormat _format;
+}
+- (void)dealloc {
+    if (_program) { nm_render_dispose(_program); free(_program); }
 }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 0; }
 - (NSData *)xeCode:(MTLFunctionType)s {
@@ -171,7 +182,16 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     return nil;
 }
 
+#include "Commands.inc"
+
 @implementation XeMTLDevice
++ (id<MTLDevice>)xeDeviceWithLiveTransport:(BOOL)live {
+    const XeTransport *transport = live ? &XePrototype : &XeOffline;
+    if (live && !transport->available()) return nil;
+    XePrototypeDevice *device = [XePrototypeDevice new];
+    device.transport = transport;
+    return (id)device;
+}
 // _MTLDevice dealloc assumes initialized dispatch objects. Never allocate
 // an uninitialized device on the offline path, even via +new or +alloc.
 + (instancetype)allocWithZone:(NSZone *)zone { return nil; }
@@ -244,7 +264,9 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     XeMTLComputePipelineState *state = [XeMTLComputePipelineState new];
     state->_code = [NSData dataWithBytes:bin.binary length:bin.binary_size];
     state->_width = bin.simd_size;
-    nm_intel_cs_binary_dispose(&bin);
+    if ([fn.name isEqualToString:@"vec_add"] && (state->_kernel = malloc(sizeof(bin))))
+        *state->_kernel = bin;
+    else nm_intel_cs_binary_dispose(&bin);
     return state;
 }
 
@@ -264,7 +286,12 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_vertex = [NSData dataWithBytes:p.vs_code length:p.vs.base.base.program_size];
     state->_fragment = [NSData dataWithBytes:p.fs_code length:p.fs.base.program_size];
     state->_fsWidth = 16;
-    nm_render_dispose(&p);
+    state->_format = desc.colorAttachments[0].pixelFormat;
+    if ([vs.name isEqualToString:@"tri_vs"] && [fs.name isEqualToString:@"tri_fs"] &&
+        !desc.colorAttachments[0].blendingEnabled && desc.rasterSampleCount == 1 &&
+        desc.colorAttachments[0].writeMask == MTLColorWriteMaskAll &&
+        (state->_program = malloc(sizeof(p)))) *state->_program = p;
+    else nm_render_dispose(&p);
     return state;
 }
 @end

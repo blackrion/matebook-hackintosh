@@ -18,17 +18,23 @@ for n in XeGraphics XeFramebuffer; do
     done
     xcrun clang++ "${kernel_flags[@]}" -S "$n/$n.cpp" -o "build/$n.s"
 done
-xcrun clang++ "${flags[@]}" -std=c++17 tests/core.cpp XeGraphics/core/*.cpp XeFramebuffer/core/*.cpp -o build/core-tests
-build/core-tests
+for suite in core sync; do
+    xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/core/*.cpp XeFramebuffer/core/*.cpp -o "build/$suite-tests"
+    "build/$suite-tests"
+done
 python3 -B abi/25G342/verify.py "$K"
 
 source scripts/compiler.sh
+xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
+    -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
+objects+=(build/XeTransport.o)
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
 mkdir -p "$(dirname "$bin")"
 cp XeMTLDriver/Info.plist "$bundle/Contents/"
 xcrun clang "${flags[@]}" -fobjc-arc -bundle "${includes[@]}" XeMTLDriver/XeMTLDevice.m "${objects[@]}" "${libs[@]}" -Wl,-dead_strip \
-    -framework Metal -framework Foundation -framework IOKit -o "$bin"
+    -framework Metal -framework Foundation -framework IOSurface -framework IOKit -o "$bin"
 codesign --force --sign - "$bundle"
 codesign -dv "$bundle"
 codesign --verify --strict "$bundle"
@@ -40,6 +46,7 @@ while read -r path rest; do
         /System/Library/Frameworks/Metal.framework/Versions/A/Metal|\
         /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation|\
         /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation|\
+        /System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface|\
         /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit) ;;
         *) echo "Unexpected dependency $path" >&2; exit 1 ;;
     esac
@@ -65,3 +72,22 @@ expect_failure 64
 expect_failure 64 "" 25G342
 expect_failure 65 "$bundle" 25G341
 echo "Invalid arguments and wrong system build rejected"
+xcrun clang "${flags[@]}" -fobjc-arc tests/verify_metal_live.m \
+    -framework Foundation -framework Metal -framework IOSurface -o build/verify_metal_live
+build/verify_metal_live "$bundle" offline
+
+# Only the explicitly requested hardware gate opens the prototype service.
+if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
+    cd ..
+    out="$PWD/native-kext/build"
+    ./hacktion counters | tee "$out/before"
+    # Reject an unexpected sticky fault mask before opening the device.
+    python3 -B native-metal/tests/check_counters.py "$out/before" "$out/before" >/dev/null
+    for stage in compute render tile4; do
+        status=0
+        (cd native-kext && build/verify_metal_live "$bundle" "$stage") || status=$?
+        ./hacktion counters | tee "$out/after-$stage"
+        python3 -B native-metal/tests/check_counters.py "$out/before" "$out/after-$stage"
+        [[ $status == 0 ]] || exit "$status"
+    done
+fi

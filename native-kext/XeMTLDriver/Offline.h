@@ -13,3 +13,7 @@
 - (NSUInteger)xeWidth:(MTLFunctionType)stage;
 - (NSData *)xeHash:(MTLFunctionType)stage;
 @end
+
+@protocol XeDeviceFactory
++ (id<MTLDevice>)xeDeviceWithLiveTransport:(BOOL)live;
+@end

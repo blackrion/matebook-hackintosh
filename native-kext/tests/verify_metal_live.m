@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+#import "../XeMTLDriver/Offline.h"
+#import <IOSurface/IOSurface.h>
+#include "../../native-metal/tests/image_audit.h"
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+static id<MTLLibrary> library(id<MTLDevice> d, NSString *name) {
+    NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"build/%@.metallib", name]];
+    if (!data.length) return nil;
+    dispatch_data_t blob = dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    return [d newLibraryWithData:blob error:NULL];
+}
+
+static int compute(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
+    id<MTLFunction> fn = [library(d, @"vec_add") newFunctionWithName:@"vec_add"];
+    id<MTLComputePipelineState> p = [d newComputePipelineStateWithFunction:fn error:NULL];
+    CHECK(p && p.threadExecutionWidth == 16);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    CHECK(e);
+    [e setComputePipelineState:p];
+    id<MTLBuffer> b[3];
+    for (unsigned i = 0; i < 3; i++) {
+        b[i] = [d newBufferWithLength:16388 options:MTLResourceStorageModeShared];
+        CHECK(b[i].length == 16388 && b[i].contents && !((uintptr_t)b[i].contents & 4095));
+        float *v = b[i].contents;
+        v[0] = -111;
+        for (unsigned j = 1; j <= 4096; j++) v[j] = i == 0 ? j * .25f : i == 1 ? (j % 73) * 2.f : -1.f;
+        [e setBuffer:b[i] offset:4 atIndex:i];
+    }
+    [e dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (!live) { CHECK(cb.status == MTLCommandBufferStatusError && cb.error); return 0; }
+    CHECK(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+    float *out = b[2].contents;
+    CHECK(out[0] == -111);
+    for (unsigned j = 1; j <= 4096; j++) CHECK(out[j] == j * .25f + (j % 73) * 2.f);
+    puts("Compute 4096/4096 exact");
+    return 0;
+}
+
+// Tile4 is stored as opaque 128-byte x 32-row tiles in the IOSurface.
+static unsigned tileIndex(unsigned x, unsigned y) {
+    unsigned tile = (y / 32) * 8 + x / 32;
+    unsigned block = (y % 32 / 8) * 2 + x % 32 / 16;
+    unsigned line = (y % 8 / 4) * 4 + x % 16 / 4;
+    return tile * 1024 + block * 128 + line * 16 + (y % 4) * 4 + x % 4;
+}
+
+static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled) {
+    MTLPixelFormat format = tiled ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
+    id<MTLLibrary> lib = library(d, @"tri_render");
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"tri_vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"tri_fs"];
+    pd.colorAttachments[0].pixelFormat = format;
+    id<MTLRenderPipelineState> p = [d newRenderPipelineStateWithDescriptor:pd error:NULL];
+    CHECK(p);
+    NSDictionary *props = @{(id)kIOSurfaceWidth:@256, (id)kIOSurfaceHeight:@256,
+        (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@1024,
+        (id)kIOSurfacePixelFormat:@(tiled ? 0 : 0x42475241)};
+    id owner = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)props));
+    IOSurfaceRef s = (__bridge IOSurfaceRef)owner;
+    CHECK(s && !IOSurfaceLock(s, 0, NULL));
+    uint32_t *pixels = IOSurfaceGetBaseAddress(s);
+    CHECK(pixels);
+    for (int i = 0; i < 65536; i++) pixels[i] = 0xdeadbeef;
+    CHECK(!IOSurfaceUnlock(s, 0, NULL));
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:256 height:256 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget;
+    CHECK(![d newTextureWithDescriptor:td iosurface:s plane:1]);
+    id<MTLTexture> texture = [d newTextureWithDescriptor:td iosurface:s plane:0];
+    CHECK(texture.iosurface == s && texture.width == 256);
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+    CHECK(e);
+    [e setRenderPipelineState:p];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (!live) { CHECK(cb.status == MTLCommandBufferStatusError && cb.error); return 0; }
+    CHECK(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+    CHECK(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) && IOSurfaceGetBaseAddress(s) == pixels);
+    unsigned matches = 0, inside = 0;
+    for (int y = 0; y < 256; y++) for (int x = 0; x < 256; x++) {
+        int dx = 2*x + 1 - 128, dy = 319 - 2*y;
+        BOOL hit = dx > 0 && dy > 0 && dx + 2*dy < 256;
+        unsigned green = ((2*x + 1)*255 + 256) / 512;
+        uint32_t expected = hit ? 0xffff0080u | (green << 8) : 0xdeadbeef;
+        if (hit && tiled) {
+            green = ((2*x + 1)*1023 + 256) / 512;
+            expected = 0xe00003ffu | (green << 10);
+        }
+        uint32_t actual = pixels[tiled ? tileIndex(x,y) : 256*y+x];
+        if (actual != expected && matches == (unsigned)(256*y+x))
+            fprintf(stderr, "(%d,%d) %08x expected %08x\n", x,y,actual,expected);
+        matches += actual == expected;
+        inside += hit;
+    }
+    CHECK(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+    printf("Render %s IOSurface %u/65536 exact inside=%u\n", tiled ? "RGB10A2 Tile4" : "BGRA8", matches, inside);
+    CHECK(matches == 65536 && inside == 4096);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        CHECK(argc == 3 && (!strcmp(argv[2],"offline") || !strcmp(argv[2],"compute") || !strcmp(argv[2],"render") || !strcmp(argv[2],"tile4")));
+        BOOL live = strcmp(argv[2],"offline") != 0;
+        NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
+        CHECK([bundle load]);
+        id<MTLDevice> d = [(Class<XeDeviceFactory>)bundle.principalClass xeDeviceWithLiveTransport:live];
+        CHECK(d);
+        id<MTLCommandQueue> q = [d newCommandQueue];
+        CHECK(q && ![d newBufferWithLength:0 options:0]);
+        id<MTLCommandBuffer> bad = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [bad computeCommandEncoder];
+        [e setBuffer:nil offset:NSUIntegerMax atIndex:3];
+        [e endEncoding];
+        [bad commit];
+        CHECK(bad.status == MTLCommandBufferStatusError);
+        CHECK(![bad computeCommandEncoder]);
+        id<MTLCommandBuffer> unfinished = [q commandBuffer];
+        id<MTLComputeCommandEncoder> active = [unfinished computeCommandEncoder];
+        CHECK(active && ![unfinished computeCommandEncoder]);
+        [unfinished commit];
+        [active endEncoding];
+        [unfinished waitUntilCompleted];
+        CHECK(unfinished.status == MTLCommandBufferStatusError);
+        if (!live || !strcmp(argv[2],"compute")) CHECK(!compute(d,q,live));
+        if (!live || !strcmp(argv[2],"render")) CHECK(!render(d,q,live,NO));
+        if (!live || !strcmp(argv[2],"tile4")) CHECK(!render(d,q,live,YES));
+        CHECK(audit_passed(audit_loaded_images()));
+    }
+    puts("Metal object lifecycle passed");
+    return 0;
+}

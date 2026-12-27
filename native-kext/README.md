@@ -1,13 +1,62 @@
-# Stage 1.3c · Tahoe 25G342 x86_64 离线编译与状态机
+# Stage 1.3d · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 1da9bee）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 22bda88）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
-无需网络、管理员权限或已安装的 Xe 服务。
+默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3d 真机门禁
+
+在仓库根目录先运行 `./hacktion counters`。确认本次开机已有的故障位后再显式开启真机模式。
+默认期望 dispatch_faults 为 0，本次 25G342 实测开机值已为 0x2，复现命令如下。
+
+```sh
+XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x2 native-kext/scripts/verify_abi_and_build.sh
+```
+
+[验证程序](tests/verify_metal_live.m) 用 NSBundle 加载插件，由主类
+`+xeDeviceWithLiveTransport:` 选择传输。传 NO 时编码可用，提交以 Error 结束，不开端口。
+传 YES 时核对 8086:7D55，服务不可用则返回 nil。工厂之后仅调用标准 Metal 方法。
+[编码器](XeMTLDriver/Commands.inc) 每个命令缓冲区只支持一次 dispatch 或 draw，
+同步 commit 等待硬件 user fence（2 秒超时）并检查 PostSync，waitUntilCompleted 与 commit 共用锁。
+[传输接口](XeMTLDriver/XeTransport.h) 隔离引擎、VM 和提交生命周期。
+当前使用已加载的 IntelXe type 0 原型通道，未连接未来的 IOAccelerator type 5/6/8。
+
+| 7D55 目标 | 输入与布局 | 本机 CPU 逐项比对 |
+|---|---|---|
+| CCS0 | vec_add，64 组 × 64 线程，三个 PAT3 页对齐缓冲区，偏移 4 字节 | 4096/4096 |
+| RCS0 | tri_render，256×256 BGRA8 线性 IOSurface | 65536/65536 |
+| RCS0 | tri_render，256×256 RGB10A2 Tile4 不透明 IOSurface | 65536/65536 |
+
+渲染固定为单采样、Load/Store、顶点 0–2 的三角形，命中 4096 点，背景 61440 点。
+Tile4 的 IOSurface 使用格式码 0，调用方必须了解布局。两种目标均直接映射原始页面，
+无影子缓冲。这里只支持受信任的本仓样例，不验证任意着色器的内存访问。
+运行时图像检查区分系统 libllvm-flatbuffers 与 LLVM 编译器。
+每次提交后检查开机计数，原始快照在 build/before、build/after-{compute,render,tile4}。
+dispatch_faults 0x2 → 0x2，missed_irq、hang、stall 均 0 → 0。粘滞位相同无法排除同位重触发。
+
+**对象边界**。无有效系统队列时，实测私有 MTLIOAccelCommandBuffer 的析构会在
+MTLUnsignedAtomicDecrement 崩溃。私有队列、命令缓冲区、缓冲区、纹理的继承探针
+使用 XeABI 前缀，保留原始父类大小、协议和方法校验。实际运行的 XePrototypeDevice、
+XeMTLCommandQueue、XeMTLCommandBuffer、XeMTLBuffer、XeMTLTexture 及编码器使用
+NSObject 生命周期，单独验证所用 Metal 方法签名。只实现上述 Metal 子集，未实现系统
+自动发现、完整 MTLDevice 协议或沙盒加载。库、函数和管线使用下表的 Metal 父类。
+
+## 1.3d 离线控制面
+
+- [GuCTransport](XeGraphics/core/GuCTransport.cpp) 按本仓 7D55 实现封装 CTB/HXG。
+  主机模型每环 512 个双字，H2G 尾部补零，G2H 支持跨尾读取。单上下文按 LRC 注册、
+  调度使能、MODE_DONE、提交、外部 fence 退休推进。doorbell 只统计发布次数。
+  畸形消息或超时清环，保留 token 水位。未接入固件、MMIO、中断或实际 GT 复位。
+- [DisplayPipeSync](XeFramebuffer/core/DisplayPipeSync.cpp) 使用 Panel 周期和调用者给出的
+  锁存提前量，跟踪相位误差、跳帧、生产者时间线及单个待锁存目标。每个错过目标只计一次。
+  [状态机测试](tests/sync.cpp) 与原有主机测试均开启 ASan 和 UBSan。
+  两个模块已编入离线 Kext，未用于上面的真机用户态提交。
+
 
 ## 1.3c 离线验收
 
@@ -16,7 +65,7 @@ NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱
 保留设备分配禁令。输入限定为当前 Xcode 生成的连续、16 字节补齐的 Darwin AIR 包装。
 先校验长度、入口数和逐段 SHA-256，再解码 AIR 并检查函数名与阶段。函数拥有解码结果，
 管线复制编译器生成的 ISA。验证器检查空数据、截断、损坏、缺失函数及阶段错误。
-本阶段只验证编译和代码持有，不实现通用渲染状态或 GPU 提交。
+本节只验证编译和代码持有。
 
 | 样本 | CS 字节 | VS 字节 | FS 字节 |
 |---|---:|---:|---:|
@@ -29,7 +78,7 @@ CS 使用 64×1×1 工作组，选 SIMD16。VS 使用 SIMD8，FS 选择 SIMD16�
 所有已编译变体。只读接口见 [Offline.h](XeMTLDriver/Offline.h)。脚本对每段代码复算
 SHA-256 并打印。目标 PCI ID 为 7D55，渲染路径另核对 Mesa 平台 MTL_H。
 离线设备信息无法实测 GMD ID。库、函数、计算和渲染管线在 DSC 父类之后各增加
-8、sizeof(nm_air_module_t)、16、24 字节，验证器分别核对父类和子类大小。
+8、sizeof(nm_air_module_t)、24、40 字节，验证器分别核对父类和子类大小。
 
 [11 组主机测试](tests/core.cpp) 与双 Kext 使用同一份 C++17 源码，调用方负责串行化。
 
@@ -161,5 +210,4 @@ XeMTLDevice 核验八个覆盖方法。其余八类按运行时协议递归核�
 
 本机复现过空端口导致初始化提前失败，ARC 释放半初始化对象时在 _MTLDevice dealloc
 的 dispatch_release 崩溃。现在工厂先拒绝空端口和死端口，离线设备类禁止分配。
-验证器检查参数错误退出 64、系统 build 不符退出 65。未创建设备、提交命令或验证
-自动发现、沙盒加载与渲染。方法编码通过只代表 ABI 检查通过。
+验证器检查参数错误退出 64、系统 build 不符退出 65。此处方法编码通过只代表 ABI 检查通过。
