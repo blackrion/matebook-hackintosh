@@ -18,7 +18,7 @@ class Panel {
     uint32_t frame = 0, target = 0;
     bool pending = false, restoring = false;
     void program(State);
-    bool requested = false;
+    bool requested = false, entered = false;
     unsigned dcRequest = 0;
 public:
     enum class Result { Idle, Pending, Latched, Restoring, Restored, Fault };

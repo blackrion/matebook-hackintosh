@@ -161,7 +161,7 @@ int main(int argc, const char **argv) {
             CHECK(cls && protocol && [NSBundle bundleForClass:cls] == bundle);
             CHECK(class_conformsToProtocol(cls, protocol));
             NSDictionary *extra = @{@"MTLLibrary": @8, @"MTLFunction": @(sizeof(nm_air_module_t)+24),
-                                    @"MTLComputePipelineState": @32, @"MTLRenderPipelineState": @64};
+                                    @"MTLComputePipelineState": @32, @"MTLRenderPipelineState": @72};
             CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue] + [extra[api] unsignedIntegerValue]);
             Class cursor = class_getSuperclass(cls);
             CHECK(class_getInstanceSize(cursor) == [chain[1] unsignedIntegerValue]);
@@ -176,14 +176,14 @@ int main(int argc, const char **argv) {
         }
         // Check the actual prototype selectors against Metal as well as the DSC probes above.
         NSDictionary *subset = @{
-            @"MTLDevice": @[@"newSamplerStateWithDescriptor:", @"newTextureWithDescriptor:", @"newBufferWithLength:options:", @"newTextureWithDescriptor:iosurface:plane:",
+            @"MTLDevice": @[@"supportsTextureSampleCount:", @"newSamplerStateWithDescriptor:", @"newTextureWithDescriptor:", @"newBufferWithLength:options:", @"newTextureWithDescriptor:iosurface:plane:",
                             @"newCommandQueue", @"newLibraryWithData:error:",
                             @"newComputePipelineStateWithFunction:error:", @"newRenderPipelineStateWithDescriptor:error:"],
             @"MTLCommandQueue": @[@"commandBuffer"],
             @"MTLCommandBuffer": @[@"computeCommandEncoder", @"renderCommandEncoderWithDescriptor:",
                                    @"commit", @"waitUntilCompleted", @"status", @"error"],
             @"MTLBuffer": @[@"contents", @"length"],
-            @"MTLTexture": @[@"iosurface", @"pixelFormat", @"width", @"height"],
+            @"MTLTexture": @[@"sampleCount", @"textureType", @"iosurface", @"pixelFormat", @"width", @"height"],
             @"MTLComputeCommandEncoder": @[@"setComputePipelineState:", @"setBuffer:offset:atIndex:",
                                             @"dispatchThreadgroups:threadsPerThreadgroup:"],
             @"MTLRenderCommandEncoder": @[@"setVertexBytes:length:atIndex:", @"setFragmentBytes:length:atIndex:", @"setFragmentTexture:atIndex:", @"setFragmentSamplerState:atIndex:", @"setRenderPipelineState:", @"drawPrimitives:vertexStart:vertexCount:"]

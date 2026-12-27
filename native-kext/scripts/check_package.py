@@ -37,4 +37,13 @@ for name, providers in {
     binary = bundle / "Contents/MacOS" / name
     if providers and len(subprocess.check_output(["otool", "-L", binary]).splitlines()) != 1:
         sys.exit("Dynamic dependency in " + name)
+    if providers:
+        fields = ("dispatch_faults missed_irq fallback_wakeups tlb_rt_us rc6_transitions mc6_transitions"
+                  if name == "XeGraphics" else
+                  "vbl_miss steady_miss late_prod psr2_entries fbc_active bpc10_active")
+        image = binary.read_bytes()
+        if any(field.encode() + b"\0" not in image for field in ["XeCounters", *fields.split()]):
+            sys.exit("Missing XeCounters dictionary fields in " + name)
+        if b"__ZN12OSSerializer9forTarget" not in subprocess.check_output(["nm", "-ju", binary]):
+            sys.exit("Missing XeCounters serializer in " + name)
     print(name, "verified", len(expected), "exact KDK dependencies")

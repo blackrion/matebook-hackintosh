@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../XeGraphics/core/Counters.hpp"
 #include <initializer_list>
 #include "../XeGraphics/hw/PowerMgmt.hpp"
 #include <cassert>
@@ -12,6 +13,8 @@ int main() {
         for (unsigned fail=0,limit=1;fail<=limit;fail++) {
             PowerSim s{gt,fail};
             PowerMgmt m;
+            auto field=gt ? Counters::mc6_transitions : Counters::rc6_transitions;
+            auto prior=graphicsCounters.snapshot().value[field];
             auto start=[&]{return m.start(s.bus(),gt,s.page,0x2000,400,1800,1400);};
             assert(!m.start(s.bus(),gt,s.page,1,400,1800,1400) && !m.submit(true));
             bool ok=start() && s.mhz==400 && !s.held && m.pollIdle() &&
@@ -20,7 +23,10 @@ int main() {
                 !m.suspend() && m.retire(true) && s.mhz==1400 && m.retire(true) &&
                 !m.retire(true) && s.mhz==400 && m.retire(false) && m.suspend() && s.reset &&
                 !m.submit(false) && start() && m.submit(true) && m.retire(true);
-            if (!fail) { assert(ok); limit=s.step; }
+            if (!fail) {
+                assert(ok && graphicsCounters.snapshot().value[field]==prior+1);
+                limit=s.step;
+            }
             else assert(!ok && m.state()==PowerMgmt::Fault);
             assert(!s.held);
         }

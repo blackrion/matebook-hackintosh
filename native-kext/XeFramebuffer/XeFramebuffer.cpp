@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Private.hpp"
 #include "Gate.hpp"
+#include "core/FbCounters.hpp"
 #include "hw/VBlank.hpp"
 #include "core/Callbacks.hpp"
 #include <IOKit/IOLocks.h>
@@ -66,6 +67,9 @@ class XeFramebuffer final : public IOFramebuffer {
 public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || pipe) return false;
+#if XE_ALLOW_LIVE_HW_START
+        if (!xe::fbCounters.publish(this, xe::FbCounters::names)) return false;
+#endif
         if (!lock) lock = IORecursiveLockAlloc();
         if (!lock) return false;
         xe::XeMMIO io{};

@@ -46,7 +46,10 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     bool ok = false, mapped = false;
     bool mrt = draw && draw->second, ci = cs && cs->num_buffers == 2;
     bool storage = ci || (cs && !cs->num_buffers);
-    unsigned target = draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
+    bool glass = draw && draw->sdf;
+    const nm_render_program *resolve = draw ? draw->resolve : NULL;
+    unsigned syncOffset = glass ? XeGlassSync : SYNC;
+    unsigned target = glass ? XeGlassTarget : resolve ? XeMSAATarget : draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
     unsigned imported = 0, count = copy || mrt || ci ? 2 : 1;
     // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
     if (cs && !storage) count = bindings[2].pages ? 3 : 2;
@@ -85,10 +88,11 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     } else {
         memcpy(mem + VS_OFFSET, render->vs_code, render->vs.base.base.program_size);
         memcpy(mem + FS_OFFSET, render->fs_code, render->fs.base.program_size);
-        if (draw->texture && !draw->hdr && !draw->quartz) memcpy(mem + TEX, draw->texture, TEX_SIDE * TEX_SIDE * 4);
+        if (!glass && draw->texture && !draw->hdr && !draw->quartz) memcpy(mem + TEX, draw->texture, TEX_SIDE * TEX_SIDE * 4);
         if (draw->vertex) memcpy(mem + NM_BUFFER_VA(0) - BASE, draw->vertex, draw->sky ? 96 : 32);
         if (draw->uniform) memcpy(mem + NM_BUFFER_VA(1) - BASE, draw->uniform, draw->sky ? 64 : 16);
-        bytes = draw->hdr ? xeHDR(mem, render, draw->texture) :
+        bytes = glass ? xeGlass(mem, render, draw) :
+                resolve ? xeMSAA(mem, render, false) : draw->hdr ? xeHDR(mem, render, draw->texture) :
                 draw->quartz ? xeQuartz(mem, render, draw->texture) : encodeDraw(mem, render, tiled, draw);
     }
     if (!bytes || bytes > VS_OFFSET) goto done;
@@ -108,10 +112,10 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
         if (xe_ioctl(DRM_IOCTL_XE_VM_BIND, &b)) goto done;
     }
     if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q)) goto done;
-    volatile uint64_t *sync = (volatile uint64_t *)(mem + SYNC);
+    volatile uint64_t *sync = (volatile uint64_t *)(mem + syncOffset);
     struct drm_xe_sync uf = {.type = DRM_XE_SYNC_TYPE_USER_FENCE,
                              .flags = DRM_XE_SYNC_FLAG_SIGNAL,
-                             .addr = BASE + SYNC,
+                             .addr = BASE + syncOffset,
                              .timeline_value = 0x55aa0002};
     struct drm_xe_exec ex = {.exec_queue_id = q.exec_queue_id,
                              .num_syncs = 1,
@@ -124,10 +128,24 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
                                           .mask = ~0ull,
                                           .timeout = 2000000000ll,
                                           .exec_queue_id = q.exec_queue_id};
-    if (xe_ioctl(DRM_IOCTL_XE_EXEC, &ex) || xe_ioctl(DRM_IOCTL_XE_WAIT_USER_FENCE, &wait)) goto done;
-    cpu_clflush_range(sync, 64);
-    printf("8086:7D55 %s PAT3 user_fence=%llx postsync=%llx\n", copy ? "BCS0" : cs ? "CCS0" : "RCS0", sync[0], sync[1]);
-    ok = sync[0] == uf.timeline_value && sync[1] == POST;
+    for (unsigned pass = 0; pass < (resolve ? 2u : 1u); ++pass) {
+        if (pass) {
+            // Retire EDGE before reusing command pages. Keep all four samples resident.
+            memset(mem, 0, SYNC + 4096);
+            memcpy(mem + VS_OFFSET, resolve->vs_code, resolve->vs.base.base.program_size);
+            memcpy(mem + FS_OFFSET, resolve->fs_code, resolve->fs.base.program_size);
+            bytes = xeMSAA(mem, resolve, true);
+            if (!bytes || bytes > VS_OFFSET) goto done;
+            cpu_clflush_range(mem, SYNC + 4096);
+            wait.value = ++uf.timeline_value;
+            wait.timeout = 2000000000ll;
+        }
+        if (xe_ioctl(DRM_IOCTL_XE_EXEC, &ex) || xe_ioctl(DRM_IOCTL_XE_WAIT_USER_FENCE, &wait)) goto done;
+        cpu_clflush_range(sync, 64);
+        printf("8086:7D55 %s PAT3 user_fence=%llx postsync=%llx\n", copy ? "BCS0" : cs ? "CCS0" : "RCS0", sync[0], sync[1]);
+        if (sync[0] != uf.timeline_value || sync[1] != POST) goto done;
+    }
+    ok = true;
     for (unsigned i = 0; i < count; i++)
         cpu_clflush_range(bindings[i].pages, bindings[i].length);
     if (ok && draw && draw->stencil) {
@@ -175,10 +193,13 @@ static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigne
 
 static bool render(const nm_render_program *p, void *pixels, bool tiled, const XeDraw *d) {
     bool mrt = d->second != NULL;
+    if (p->dual_texture != !!d->sdf || p->multisample != !!d->resolve ||
+        (d->sdf && (!d->glassUniforms || !d->opacity || !d->texture || mrt || tiled)) ||
+        (d->resolve && (mrt || tiled || d->texture))) return false;
     if (mrt != p->vs.uses_instanceid || mrt != !!d->depth || mrt != !!d->count) return false;
     if (!p->vs.uses_vertexid || !p->vs.base.urb_read_length || p->sampled != !!d->texture ||
         ((d->texture || mrt) && tiled) || (!!d->vertex != !!d->uniform) || !p->vs.base.base.program_size ||
-        p->vs.base.base.program_size > 4096 || p->fs.base.program_size > 4096 || !p->fs.dispatch_16 ||
+        p->vs.base.base.program_size > 4096 || p->fs.base.program_size > (d->sdf ? 30400u : 4096u) || !p->fs.dispatch_16 ||
         p->fs.prog_offset_16 >= p->fs.base.program_size || p->fs.prog_offset_16 % 64 ||
         p->fs.num_varying_inputs != (mrt || d->sky ? 1
                                      : d->texture && !d->hdr && !d->quartz ? 2

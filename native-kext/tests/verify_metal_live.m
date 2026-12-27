@@ -239,6 +239,8 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 #include "Wave14.inc"
 #include "Wave15.inc"
 
+#include "Wave16.inc"
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4 && !strcmp(argv[1], "consume")) {
@@ -248,7 +250,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        NSArray *stages=@[@"offline",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
+        NSArray *stages=@[@"offline",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
                            @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"relay",@"mrt",@"slm",@"storage",@"sky"];
         CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
         BOOL live = strcmp(argv[2],"offline") != 0;
@@ -272,6 +274,10 @@ int main(int argc, char **argv) {
         [active endEncoding];
         [unfinished waitUntilCompleted];
         CHECK(unfinished.status == MTLCommandBufferStatusError);
+        if (!live || !strcmp(argv[2],"msaa")) CHECK(!edgeGlass(d,q,live,NO));
+        if (!live || !strcmp(argv[2],"glass")) CHECK(!edgeGlass(d,q,live,YES));
+        if (!live || !strcmp(argv[2],"simd16")) CHECK(!simdgroup(d,q,live,16));
+        if (!strcmp(argv[2],"simd32")) CHECK(!simdgroup(d,q,live,32));
         if (!live || !strcmp(argv[2],"hdr")) CHECK(!quad(d,q,live,YES));
         if (!live || !strcmp(argv[2],"atomic")) CHECK(!histogram(d,q,live,0));
         if (!live || !strcmp(argv[2],"quartz")) CHECK(!quad(d,q,live,NO));

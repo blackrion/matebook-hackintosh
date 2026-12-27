@@ -15,10 +15,15 @@ typedef struct {
     XeIndexed draws[2];
     unsigned count;
     bool sky, hdr, quartz;
+    const nm_render_program *resolve;
+    const void *sdf, *glassUniforms, *opacity;
     void *stencil;
     unsigned reference[2];
 } XeDraw;
 
+enum { XeGlassTarget = 0xe2000, XeGlassSync = 0x19000, XeMSAATarget = 0x120000 };
+size_t xeMSAA(uint8_t *, const nm_render_program *, bool);
+size_t xeGlass(uint8_t *, const nm_render_program *, const XeDraw *);
 enum { XeHDRTarget = 0x60000, XeQuartzTarget = 0x50000 };
 size_t xeHDR(uint8_t *, const nm_render_program *, const void *);
 size_t xeQuartz(uint8_t *, const nm_render_program *, const void *);

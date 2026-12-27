@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Lifecycle.hpp"
+#include "Counters.hpp"
 #include "../../XeMTLDriver/Segment.h"
 
 namespace xe {
@@ -202,6 +203,7 @@ bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, ui
         !session.externalMethod(8, 1, handle, pending)) return false;
     token = device.nextToken++;
     if (device.beginJob() && device.guc.schedule(token, deadline)) return true;
+    graphicsCounters.add(Counters::dispatch_faults);
     device.endJob();
     session.complete(pending);
     pending = 0;
@@ -215,6 +217,7 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
     token = device.nextToken++;
     auto deadline = device.beginJob() ? stage(ctx, pt.root(), token) : 0;
     if (deadline && device.guc.schedule(token, deadline)) return true;
+    graphicsCounters.add(Counters::dispatch_faults);
     // A staged LRC tail must not be consumed after its pages are unpinned.
     if (deadline) device.stop();
     else device.endJob();

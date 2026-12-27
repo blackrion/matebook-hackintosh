@@ -25,7 +25,9 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 cat >"$tmp/REVIEW.txt" <<'LIST'
 25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=1
-Stage 1.3n 仅供离线审查。当前禁止引导，未验证真实设备启动。
+Stage 1.3o 仅供离线审查。当前禁止引导，未验证真实设备启动。
+[ ] 核对两个服务的 XeCounters 字典各六项、事件来源与快照一致性。零值需独立确认采集路径。
+[ ] 在独立 XeGraphics 复测 Tile64 ARRAY 4x Resolve、CCS0 SIMD16/32 和 QuartzCore Glass BGRA8。
 [ ] XeGraphics setPowerState 仅仿真。核对 XePowerLeaseMTL7D55V1、Family2 电源档位、GT1 GuC 恢复、
     双 GT SLPC 独占 GGTT 页、CT 回复、Forcewake、RC6/MC6 驻留、MMIO 软复位及睡醒首帧。
 [ ] BCS0 双向 Tile4、RCS0 S8 和 MPS 双内核接力使用现役 IntelXe。待独立 XeGraphics 复测。

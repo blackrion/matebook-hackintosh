@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "DisplayPipeSync.hpp"
+#include "FbCounters.hpp"
 
 namespace xe {
 bool DisplayPipeSync::arm(uint64_t fence, uint64_t guardNs) {
@@ -35,6 +36,9 @@ uint64_t DisplayPipeSync::vblank(uint64_t sequence, uint64_t ns, bool hardwareRe
     if (!missed && (gap > 1 || !ready || !hardwareReady)) {
         missed = true;
         ++counters.missed;
+        fbCounters.add(FbCounters::vbl_miss);
+        if (gap == 1 && counters.latched) fbCounters.add(FbCounters::steady_miss);
+        if (!ready) fbCounters.add(FbCounters::late_prod);
         if (!ready) ++counters.lateFence;
     }
     if (!ready || !hardwareReady) return 0;

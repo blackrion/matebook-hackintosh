@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Build the two fixed ISL layouts independently. Only need the packet
+// Build the fixed ISL layouts independently. Only need the packet
 // definitions from xe_live.h, never its standalone connection helpers.
 #include "XeTransport.h"
 #pragma clang diagnostic push
@@ -12,7 +12,25 @@
 #define NM_TEXTURE_SIDE 256
 #endif
 #include "xe_submit/render_batch.h"
-#ifdef NM_HDR
+#if defined(NM_GLASS)
+_Static_assert(RT == XeGlassTarget && SYNC == XeGlassSync, "Glass binding");
+_Static_assert(BASE+SYNC+4096 <= NM_DUAL_BUFFER_VA(1) && NM_DUAL_BUFFER_VA(6)+2 <= BASE+TEX,
+               "Glass constants");
+size_t xeGlass(uint8_t *mem, const nm_render_program *p, const XeDraw *draw) {
+    memcpy(mem + TEX, draw->texture, RT_BYTES);
+    memcpy(mem + UPPER_TEX, draw->sdf, 2 * RT_BYTES);
+    memcpy(mem + (NM_DUAL_BUFFER_VA(1) - BASE), draw->glassUniforms, 224);
+    memcpy(mem + (NM_DUAL_BUFFER_VA(6) - BASE), draw->opacity, 2);
+    return build_batch(mem, p, false, GLASS, NULL, NULL);
+}
+#elif defined(NM_MSAA)
+_Static_assert(RT == XeMSAATarget && SYNC + 4096 <= Z_OFFSET, "Tile64 binding");
+size_t xeMSAA(uint8_t *mem, const nm_render_program *p, bool resolve) {
+    if (!resolve)
+        for (unsigned i = Z_OFFSET; i < RT; i += 4) *(uint32_t *)(mem+i) = 0xff000000;
+    return build_batch(mem, p, false, resolve ? RESOLVE : EDGE, NULL, NULL);
+}
+#elif defined(NM_HDR)
 _Static_assert(RT == XeHDRTarget, "HDR binding");
 static _Thread_local const uint8_t *levels;
 static void upload(uint8_t *base, unsigned pitch, unsigned side, unsigned level) {

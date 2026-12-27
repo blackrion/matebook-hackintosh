@@ -27,7 +27,7 @@ for mode in 0 1; do
 done
 xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -c XeMTLDriver/IOAccel.c -o build/test-io.o
-for suite in core power sync hardware lifecycle connections callbacks bringup display aux; do
+for suite in counters core power sync hardware lifecycle connections callbacks bringup display aux; do
     xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
         -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp build/test-io.o -framework IOKit -o "build/$suite-tests"
     if [[ ( $suite == display || $suite == aux ) && -n ${XE_PANEL_EDID:-} ]]; then
@@ -43,6 +43,10 @@ done
 xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
     tests/ioaccel.c XeMTLDriver/IOAccel.c -framework IOKit -o build/ioaccel-tests
 build/ioaccel-tests
+# ASan and TSan require separate executables.
+xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=thread tests/counters.cpp \
+    XeGraphics/core/Counters.cpp XeFramebuffer/core/FbCounters.cpp -o build/counters-tsan
+build/counters-tsan
 
 # Apple's ASan runtime lacks LeakSanitizer. Check the same fixture with
 # the system allocator, without ASan interposition.
@@ -61,10 +65,11 @@ grep -F '0 leaks for 0 total leaked bytes.' build/display-leaks.log
 
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
 source scripts/compiler.sh
+xxd -i < build/msaa4x.metallib > build/resolve.inc
 xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
     -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
 xcrun clang "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
-for layout in HDR Quartz; do
+for layout in HDR Quartz MSAA GLASS; do
     xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
         "-DNM_$layout" -c XeMTLDriver/Quad.c -o "build/$layout.o"
     objects+=("build/$layout.o")
@@ -74,7 +79,7 @@ bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
 mkdir -p "$(dirname "$bin")"
 cp XeMTLDriver/Info.plist "$bundle/Contents/"
-xcrun clang "${flags[@]}" -fobjc-arc -bundle "${includes[@]}" XeMTLDriver/XeMTLDevice.m "${objects[@]}" "${libs[@]}" -Wl,-dead_strip \
+xcrun clang "${flags[@]}" -fobjc-arc -bundle "${includes[@]}" -Ibuild XeMTLDriver/XeMTLDevice.m "${objects[@]}" "${libs[@]}" -Wl,-dead_strip \
     -framework Metal -framework Foundation -framework IOSurface -framework IOKit -o "$bin"
 codesign --force --sign - "$bundle"
 codesign -dv "$bundle"
@@ -108,11 +113,11 @@ echo "Invalid arguments and wrong system build rejected"
 xcrun clang "${flags[@]}" -fobjc-arc tests/verify_metal_live.m \
     -framework Foundation -framework Metal -framework IOSurface -o build/verify_metal_live
 build/verify_metal_live "$bundle" offline | tee build/advanced-cold.log
-# A second process must restore the additional linked pairs and all seven walkers.
+# A second process must restore the additional linked pairs and all eight walkers.
 build/verify_metal_live "$bundle" offline > build/advanced-hot.log
 [[ $(grep -c 'Render ISA source=compiled' build/advanced-cold.log) -ge 4 ]]
-[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 10 ]]
-[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 7 ]]
+[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 12 ]]
+[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 8 ]]
 grep -q 'SkyLight PSO memory hit' build/advanced-hot.log
 
 # Only the explicitly requested hardware gate opens the prototype service.
@@ -132,10 +137,13 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?
+        elif [[ $stage == simd* ]]; then
+            (cd native-kext && INTEL_SIMD_DEBUG="cs${stage#simd}" \
+                build/verify_metal_live "$bundle" "$stage") || status=$?
         elif [[ $stage == relay ]]; then
             (cd native-kext && leaks --atExit -- build/verify_metal_live "$bundle" relay) > "$out/relay.log" 2>&1 || status=$?
             cat "$out/relay.log"

@@ -35,6 +35,7 @@
 @interface XeMTLTexture : NSObject
 @property NSMutableData *rgba, *z;
 @property NSUInteger side;
+@property BOOL multisample;
 @property MTLTextureUsage usage;
 @property id backing;
 @property MTLPixelFormat format;
@@ -85,23 +86,23 @@
     return 1;
 }
 - (NSUInteger)sampleCount {
-    return 1;
+    return _multisample ? 4 : 1;
 }
 - (NSUInteger)mipmapLevelCount {
-    return _rgba && _format == MTLPixelFormatRGBA16Float ? 2 : 1;
+    return _side == 64 && _rgba && _format == MTLPixelFormatRGBA16Float ? 2 : 1;
 }
 - (NSUInteger)arrayLength {
     return 1;
 }
 - (MTLTextureType)textureType {
-    return MTLTextureType2D;
+    return _multisample ? MTLTextureType2DMultisample : MTLTextureType2D;
 }
 - (MTLPixelFormat)pixelFormat {
     return _format;
 }
 
 - (MTLStorageMode)storageMode {
-    return _z ? MTLStorageModePrivate : MTLStorageModeShared;
+    return _z || _multisample ? MTLStorageModePrivate : MTLStorageModeShared;
 }
 @end
 
@@ -263,8 +264,17 @@
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
     MTLRenderPassStencilAttachmentDescriptor *s = d.stencilAttachment;
+    BOOL ms = [a.texture isMemberOfClass:XeMTLTexture.class] && a.texture.sampleCount == 4;
+    BOOL validStore = ms ?
+        a.loadAction == MTLLoadActionClear && !a.clearColor.red && !a.clearColor.green &&
+        !a.clearColor.blue && a.clearColor.alpha == 1 && !s.texture && !d.colorAttachments[1].texture &&
+        a.storeAction == MTLStoreActionMultisampleResolve && !a.resolveSlice && !a.resolveLevel &&
+        !a.resolveDepthPlane && [a.resolveTexture isMemberOfClass:XeMTLTexture.class] &&
+        a.resolveTexture.iosurface && a.resolveTexture.pixelFormat == a.texture.pixelFormat &&
+        a.resolveTexture.usage == MTLTextureUsageRenderTarget :
+        a.loadAction == MTLLoadActionLoad && a.storeAction == MTLStoreActionStore && !a.resolveTexture;
     if (![a.texture isMemberOfClass:XeMTLTexture.class] || a.texture.usage != MTLTextureUsageRenderTarget ||
-        a.loadAction != MTLLoadActionLoad || a.storeAction != MTLStoreActionStore || a.level || a.slice ||
+        !validStore || (!ms && !a.texture.iosurface) || a.level || a.slice ||
         a.depthPlane || (s.texture && (![s.texture isMemberOfClass:XeMTLTexture.class] ||
         s.texture.pixelFormat != MTLPixelFormatStencil8 || s.loadAction != MTLLoadActionClear || s.clearStencil ||
         s.storeAction != MTLStoreActionStore || s.level || s.slice || s.depthPlane || d.depthAttachment.texture ||
@@ -279,7 +289,7 @@
          (![b.texture isMemberOfClass:XeMTLTexture.class] ||
           ![z.texture isMemberOfClass:XeMTLTexture.class] ||
           a.texture.pixelFormat != MTLPixelFormatBGRA8Unorm ||
-          b.texture.pixelFormat != a.texture.pixelFormat || b.texture.iosurface == a.texture.iosurface ||
+          !b.texture.iosurface || b.resolveTexture || b.texture.pixelFormat != a.texture.pixelFormat || b.texture.iosurface == a.texture.iosurface ||
           b.texture.usage != MTLTextureUsageRenderTarget || b.loadAction != MTLLoadActionLoad ||
           b.storeAction != MTLStoreActionStore || b.level || b.slice || b.depthPlane ||
           z.texture.pixelFormat != MTLPixelFormatDepth32Float || z.loadAction != MTLLoadActionClear ||
@@ -299,7 +309,8 @@
     e.stencil = (XeMTLTexture *)s.texture;
     e.second = (XeMTLTexture *)b.texture;
     e.depth = (XeMTLTexture *)z.texture;
-    e.target = (XeMTLTexture *)a.texture;
+    e.multisample = ms;
+    e.target = (XeMTLTexture *)(ms ? a.resolveTexture : a.texture);
     return (id)e;
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler {
@@ -361,6 +372,9 @@
 @end
 
 @implementation XePrototypeDevice
+- (BOOL)supportsTextureSampleCount:(NSUInteger)count {
+    return count == 1 || count == 4;
+}
 - (id<MTLSharedEvent>)newSharedEvent {
     return (id)[XeSharedEvent new];
 }
@@ -404,6 +418,16 @@
     return (id)s;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+    if (d.textureType == MTLTextureType2DMultisample && d.sampleCount == 4 &&
+        d.width == 256 && d.height == 256 && d.depth == 1 && d.arrayLength == 1 &&
+        d.mipmapLevelCount == 1 && d.pixelFormat == MTLPixelFormatBGRA8Unorm &&
+        d.storageMode == MTLStorageModePrivate && d.usage == MTLTextureUsageRenderTarget) {
+        XeMTLTexture *t = [XeMTLTexture new];
+        t.multisample = YES; // transient allocation belongs to the render submission
+        t.format = d.pixelFormat;
+        t.usage = d.usage;
+        return (id)t;
+    }
     if ((d.pixelFormat == MTLPixelFormatDepth32Float || d.pixelFormat == MTLPixelFormatStencil8) && d.textureType == MTLTextureType2D && d.width == 256 &&
         d.height == 256 && d.depth == 1 && d.mipmapLevelCount == 1 && d.sampleCount == 1 &&
         d.arrayLength == 1 && d.usage == MTLTextureUsageRenderTarget &&
@@ -416,16 +440,16 @@
     }
     BOOL hdr = d.pixelFormat == MTLPixelFormatRGBA16Float;
     if (d.textureType != MTLTextureType2D || d.width != d.height || d.depth != 1 ||
-        (hdr ? d.width != 64 : (d.pixelFormat != MTLPixelFormatRGBA8Unorm || (d.width != 128 && d.width != 256))) ||
+        (hdr ? (d.width != 64 && d.width != 256) : (d.pixelFormat != MTLPixelFormatRGBA8Unorm || (d.width != 128 && d.width != 256))) ||
         d.usage != MTLTextureUsageShaderRead ||
-        d.storageMode != MTLStorageModeShared || d.mipmapLevelCount != (hdr ? 2 : 1) || d.sampleCount != 1 ||
+        d.storageMode != MTLStorageModeShared || d.mipmapLevelCount != (hdr && d.width == 64 ? 2 : 1) || d.sampleCount != 1 ||
         d.arrayLength != 1)
         return nil;
     XeMTLTexture *t = [XeMTLTexture new];
     t.format = d.pixelFormat;
     t.usage = d.usage;
     t.side = d.width;
-    t.rgba = [NSMutableData dataWithLength:hdr ? 40960 : d.width * d.height * 4];
+    t.rgba = [NSMutableData dataWithLength:hdr ? (d.width == 64 ? 40960 : 524288) : d.width * d.height * 4];
     return (id)t;
 }
 - (id<MTLCommandQueue>)newCommandQueue {

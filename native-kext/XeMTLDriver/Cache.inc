@@ -14,6 +14,12 @@ static void initCache(void) {
         NSString *dir = NSProcessInfo.processInfo.environment[@"XE_ISA_CACHE_DIR"];
         if (!dir.length) dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"XeMTL-7D55-v2"];
         mkdir(dir.fileSystemRepresentation, 0700);
+        // nm_isa_get keys on AIR and workgroup size, not forced SIMD width.
+        NSString *simd = NSProcessInfo.processInfo.environment[@"INTEL_SIMD_DEBUG"];
+        if ([simd isEqual:@"cs16"] || [simd isEqual:@"cs32"]) {
+            dir = [dir stringByAppendingPathComponent:simd];
+            mkdir(dir.fileSystemRepresentation, 0700);
+        }
         computeCache = nm_isa_open(dir.fileSystemRepresentation);
         if (computeCache) directory = dir;
     });
@@ -27,14 +33,14 @@ static void initCache(void) {
  X(fs.num_varying_inputs) X(fs.flat_inputs) X(fs.barycentric_interp_modes) X(fs.uses_vmask) \
  X(fs.dispatch_grf_start_reg_16) X(fs.uses_src_depth) X(fs.uses_src_w) \
  X(fs.uses_depth_w_coefficients) X(fs.uses_kill) X(urb.deref_block_size) \
- X(vs_threads) X(ps_threads) X(push_kb)
+ X(multisample) X(dual_texture) X(vs_threads) X(ps_threads) X(push_kb)
 typedef struct {
     uint32_t fields[32], size[4], start[4], entries[4];
     uint8_t key[32];
 } RenderHeader;
 
 static void persist(NSString *path, NSData *key, const nm_render_program *p) {
-    if (!path || p->vs.base.base.program_size > 4096 || p->fs.base.program_size > 4096) return;
+    if (!path || p->vs.base.base.program_size > 4096 || p->fs.base.program_size > 30400) return;
     RenderHeader h = {0};
     unsigned j = 0;
 #define STORE(f) h.fields[j++] = p->f;
@@ -55,7 +61,7 @@ static BOOL restore(NSString *path, NSData *key, nm_render_program *out, struct 
                     NSData *__strong *storage) {
     struct stat st;
     if (!path || lstat(path.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) ||
-        st.st_uid != geteuid() || (st.st_mode & 0077) || st.st_size > (off_t)sizeof(RenderHeader)+8192+32) return NO;
+        st.st_uid != geteuid() || (st.st_mode & 0077) || st.st_size > (off_t)sizeof(RenderHeader)+4096+30400+32) return NO;
     NSData *record = [NSData dataWithContentsOfFile:path];
     RenderHeader h;
     if (record.length < sizeof(h)+32) return NO;
@@ -70,7 +76,7 @@ static BOOL restore(NSString *path, NSData *key, nm_render_program *out, struct 
     FIELDS(LOAD)
 #undef LOAD
     unsigned v=p.vs.base.base.program_size, f=p.fs.base.program_size;
-    if (!v || !f || v>4096 || f>4096 || v%4 || f%4 || sizeof(h)+v+f!=n ||
+    if (!v || !f || v>4096 || f>30400 || v%4 || f%4 || sizeof(h)+v+f!=n ||
         !intel_get_device_info_for_build(0x7d55,dev)) return NO;
     dev->mem_alignment=4096;
     p.dev=dev;

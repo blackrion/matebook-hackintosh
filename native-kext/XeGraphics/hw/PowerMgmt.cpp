@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "PowerMgmt.hpp"
+#include "../core/Counters.hpp"
 // 7D55 reference: intelxe-mtl/kernel/IntelXe/xe_core.cpp pcStart,
 // slpcParams, slpcMinSet, IntelXe.cpp mediaPcStart, GuC RC setup and GT_GFX_RC6 / GT_MEDIA_MC6 residency.
 // IntelXe.cpp gpuSuspend uses MMIO CLIENT_SOFT_RESET, never SLPC CT.
@@ -69,7 +70,10 @@ bool PowerMgmt::pollIdle() {
     if (phase != Idle) return false;
     uint32_t n;
     if (!io.read(io.ctx,residency(),&n)) return fault();
-    if (n != sample) phase = Resident;
+    if (n != sample) {
+        graphicsCounters.add(id ? Counters::mc6_transitions : Counters::rc6_transitions);
+        phase = Resident;
+    }
     else if (++polls == 1000) return fault();
     return true;
 }

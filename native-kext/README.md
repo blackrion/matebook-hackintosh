@@ -1,13 +1,61 @@
-# Stage 1.3n · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3o · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 0c2b058）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 42d2e2b）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3o · Wave 16 · 4x Resolve、simdgroup、Liquid Glass 与诊断计数器
+
+### 25G342 本机 Metal 验证
+
+[Wave16](tests/Wave16.inc) 从构建目录加载 bundle，通过原型设备工厂取得 MTLDevice，
+用标准 Metal 描述符、管线和编码器提交。现役 IntelXe type 0 提供 8086:7D55 的 VM、
+队列与栅栏。未安装插件或 Kext，未验证系统自动发现、独立 XeGraphics 接管或白果对照。
+
+| 测试 | 本机结果 |
+|---|---|
+| RCS0 4x MSAA → BGRA8 IOSurface | 65536/65536 精确，0%、25%、50%、75%、100% 覆盖各 54192、48、64、48、11184 像素 |
+| CCS0 simd_sum 与 simd_shuffle_xor | SIMD16 和 SIMD32 各 4096/4096，max_err=0 |
+| QuartzCore glass_background_no_bleed_lph | FS 30400 B，三轮各 65536/65536 精确，重复输入变化 0，红通道从 64 改为 192 后变化 65536，全量真机回归中管线内存命中 9.416 µs |
+
+[渲染路径](XeMTLDriver/Render.inc) 限定 256²。4x 私有 BGRA8 附件支持黑色不透明清屏、
+edge_vs / edge_fs 与 MultisampleResolve。ISL 校验 Tile64 ARRAY、1024 字节行距与
+1 MiB 存储。第一遍栅栏和 postsync 完成后保留全部样本，用构建时嵌入的
+resolve_vs / resolve_fs 在第二遍读取四个样本并平均。CPU 仅初始化清屏值和核验覆盖率。
+SIMD 宽度用独立进程的 INTEL_SIMD_DEBUG=cs16 或 cs32 选择，缓存按宽度分目录。
+
+Glass 使用整库 SHA-256 固定的系统 QuartzCore default.metallib 与本地 glass_vs。
+按 AIR 语义检查两个插值槽，纹理 3、4 分别绑定 RGBA8 底图、RGBA16Float 距离场，
+缓冲 1、6 传入 224 字节参数和 half。平坦距离场与单位色彩矩阵用于精确参考，
+结果只覆盖此参数组合。热命中计时包含第二次创建同一 PSO 的 API 调用，门槛为 50 µs。
+
+### 双 Kext 诊断（离线）
+
+START=1 在每个服务注册一个 XeCounters 属性。读取时由 OSSerializer 各生成六项
+64 位字典。[CounterBank](XeGraphics/core/CounterBank.hpp) 使用无锁饱和累加和两次
+相同的顺序一致读取。每组快照各自一致，两个服务间没有共同时间戳。IRQ 写入不分配内存。
+每个模块仅有一组计数器，生命周期与该单机型 Kext 一致。START=0 不注册属性。
+
+* XeGraphics 的 dispatch_faults 统计通过参数验证后调度失败的次数。rc6_transitions、
+  mc6_transitions 记录空闲后观察到驻留计数增长的次数。missed_irq、fallback_wakeups、
+  tlb_rt_us 提供累加接口。当前原生路径缺少这三项的可靠事件源，零值不能证明硬件无故障。
+* XeFramebuffer 的 vbl_miss、late_prod 按待翻页事务首次错过或生产迟到计数。
+  steady_miss 限定已有成功锁存且帧号连续。psr2_entries 按每次请求后首次确认进入计数。
+  fbc_active、bpc10_active 分别累计 FBC 活跃读数和 10-bit 成功锁存次数，均非瞬时开关。
+* [并发测试](tests/counters.cpp) 核对字段、四个写线程每项各 20000 次累加、快照顺序与饱和，
+  分别用 ASan/UBSan 和 TSan。另以功耗、翻页和 PSR2 仿真验证事件来源。未在运行内核读取新字典。
+
+沿用下方复验命令。两版各 2868/2868 槽，零纯虚引用。XeGraphics / XeFramebuffer 的
+START=0 导入为 714 / 398，START=1 为 731 / 410，均通过 25G342 导出表检查。
+跨进程恢复 12 个渲染管线与 8 个计算内核。仓库单测 7/7，21 段真机回归的
+stall、hang、missed_irq、dispatch_faults 分别保持 0、1、0、0x22，全部增量为零。
+同一粘滞位再次置位无法区分。末次 vbl_miss 为 49.82%，120 Hz 帧节奏仍未达标。
+USB 离线包通过签名、ABI、依赖、计数器字段和 SHA256SUMS 检查，未写入启动设备。
 
 ## 1.3n · Wave 15 · Blit、S8、MPS 与电源回调
 

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 @interface XeMTLRenderCommandEncoder : XeEncoder
+@property BOOL multisample;
 @property XeMTLTexture *target, *second, *depth, *stencil;
 @end
 @implementation XeMTLRenderCommandEncoder {
     XeMTLRenderPipelineState *_state;
-    XeMTLTexture *_source;
+    XeMTLTexture *_source, *_background, *_sdf;
+    NSData *_glassUniforms, *_opacity;
     XeMTLSamplerState *_sampler;
     NSData *_vertex, *_clip, *_mip;
     XeMTLBuffer *_vb[2], *_ib[2];
@@ -55,6 +57,7 @@
                 instanceCount:(NSUInteger)instances {
     unsigned width = type == MTLIndexTypeUInt16 ? 2 : 4;
     if (![self canEncode] || !_state || !_state->_program || !_state->_mrt || !_second || !_depthState || _depthState.stencil ||
+        _background || _sdf || _glassUniforms || _opacity ||
         _source || _sampler || _vb[0] || _vb[1] || _vertex || _clip || _mip || _draw.count >= 2 ||
         t != MTLPrimitiveTypeTriangle || type > MTLIndexTypeUInt32 || !n || n > 4096 / width || !instances ||
         instances > 65536 || ![b isMemberOfClass:XeMTLBuffer.class] || o % width || o > b.length ||
@@ -74,7 +77,11 @@
         self.cb.invalid = YES;
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {
-    if ([self canEncode] && !_draw.count && !i && n == 4 && bytes && !memcmp(bytes, &(uint32_t){0}, 4))
+    if ([self canEncode] && !_draw.count && i == 1 && n == 224 && bytes)
+        _glassUniforms = [NSData dataWithBytes:bytes length:n];
+    else if ([self canEncode] && !_draw.count && i == 6 && n == 2 && bytes)
+        _opacity = [NSData dataWithBytes:bytes length:n];
+    else if ([self canEncode] && !_draw.count && !i && n == 4 && bytes && !memcmp(bytes, &(uint32_t){0}, 4))
         _mip = [NSData dataWithBytes:bytes length:n];
     else if ([self canEncode] && !_draw.count && i == 1 && n == 16 && bytes)
         _clip = [NSData dataWithBytes:bytes length:n];
@@ -82,7 +89,12 @@
         self.cb.invalid = YES;
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
-    if ([self canEncode] && !_draw.count && !i && [t isMemberOfClass:XeMTLTexture.class] &&
+    if ([self canEncode] && !_draw.count && (i == 3 || i == 4) &&
+        [t isMemberOfClass:XeMTLTexture.class] && t.width == 256 && ((XeMTLTexture *)t).rgba &&
+        t.pixelFormat == (i == 3 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float)) {
+        if (i == 3) _background = (XeMTLTexture *)t;
+        else _sdf = (XeMTLTexture *)t;
+    } else if ([self canEncode] && !_draw.count && !i && [t isMemberOfClass:XeMTLTexture.class] &&
         ((XeMTLTexture *)t).rgba)
         _source = (XeMTLTexture *)t;
     else
@@ -101,6 +113,26 @@
         self.cb.invalid = YES;
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)first vertexCount:(NSUInteger)n {
+    BOOL glass = _state && _state->_program && _state->_program->dual_texture;
+    if (_multisample || glass) {
+        if (![self canEncode] || !_state || !_state->_program || _state->_program->multisample != _multisample ||
+            _target.format != _state->_format || _second || _stencil || _depthState || first ||
+            _draw.width != 256 || _draw.height != 256 || _source || _sampler || _vb[0] || _vb[1] ||
+            _vertex || _clip || _mip || glass != !!_background || glass != !!_sdf ||
+            glass != !!_glassUniforms || glass != !!_opacity ||
+            (glass ? (type != MTLPrimitiveTypeTriangleStrip || n != 4) :
+                     (type != MTLPrimitiveTypeTriangle || n != 3))) {
+            self.cb.invalid = YES;
+            return;
+        }
+        [self record];
+        return;
+    }
+    if (_background || _sdf || _glassUniforms || _opacity ||
+        (_state && _state->_program && _state->_program->multisample)) {
+        self.cb.invalid = YES;
+        return;
+    }
     if (_stencil) {
         if (![self canEncode] || !_state || !_state->_program || !_state->_stencil || !_depthState.stencil ||
             _passes >= 2 || _depthState.replace != !_passes || _state->_maskWrite != !_passes ||
@@ -116,7 +148,8 @@
         ((_state->_hdr || _state->_quartz) ?
           (type != MTLPrimitiveTypeTriangleStrip || n != 4 || _draw.width != 256 || _draw.height != 256) :
           (type != MTLPrimitiveTypeTriangle || n != 3)) ||
-        (_source && _source.width != (_state->_hdr ? 64 : _state->_quartz ? 256 : 128)) ||
+        (_source && (_source.width != (_state->_hdr ? 64 : _state->_quartz ? 256 : 128) ||
+                     _source.format != (_state->_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm))) ||
         _state->_hdr != _sampler.linearMip || _state->_quartz != !!_mip ||
         _state->_program->sampled != !!_source || (!!_source && !_state->_quartz) != !!_sampler || _state->_uniforms != !!_vertex ||
         !!_vertex != !!_clip || _state->_sky != !!_vb[0] || !!_vb[0] != !!_vb[1]) {
@@ -129,7 +162,11 @@
     self.cb.operation = ^BOOL(const XeTransport *transport) {
         XeDraw d = self->_draw;
         d.stencil = self.stencil.z.mutableBytes;
-        d.texture = self->_source.rgba.bytes;
+        d.resolve = self->_state->_resolve;
+        d.texture = (self->_background ?: self->_source).rgba.bytes;
+        d.sdf = self->_sdf.rgba.bytes;
+        d.glassUniforms = self->_glassUniforms.bytes;
+        d.opacity = self->_opacity.bytes;
         d.sky = self->_state->_sky;
         d.hdr = self->_state->_hdr;
         d.quartz = self->_state->_quartz;

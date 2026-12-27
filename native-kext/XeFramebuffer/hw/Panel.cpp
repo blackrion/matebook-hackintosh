@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Panel.hpp"
+#include "../core/FbCounters.hpp"
 
 namespace xe {
 // IntelXeFB/IntelXeFB.cpp PLANE_* and IntelXeLink.cpp TRANS_*.
@@ -15,7 +16,12 @@ static constexpr uint32_t enable=1u<<31;
 // DC_STATE_EN bits 1:0 are an allow mask, never residency evidence.
 static constexpr uint32_t dc = 0x45504, status2 = 0x60940, otherDC = (1u<<30) | 8;
 Panel::FBC Panel::compression() {
-    if (io.read(fbc)&enable) return FBC::Active;
+    auto status = io.read(fbc);
+    if (status == ~0u) return FBC::NeedsValidation;
+    if (status&enable) {
+        fbCounters.add(FbCounters::fbc_active);
+        return FBC::Active;
+    }
     return (io.read(misc)&0xfc) == 0x20 ? FBC::Blocked10Bit : FBC::NeedsValidation;
 }
 bool Panel::activity() {
@@ -31,7 +37,7 @@ bool Panel::activity() {
         if (v == ~0u) return false;
         if (v & enable) io.write(psr2, v & ~enable);
         if ((io.read(psr2) & enable) || io.read(status2)>>28) return false;
-        requested = false;
+        requested = entered = false;
     }
     return true;
 }
@@ -62,6 +68,8 @@ bool Panel::idle(const IdleWindow &w) {
         if (dcRequest || state == 15) { activity(); return false; }
         return true;
     }
+    if (!entered) fbCounters.add(FbCounters::psr2_entries);
+    entered = true;
     if (allow && !dcRequest) {
         dcRequest = allow;
         io.write(dc, power | allow);
@@ -123,6 +131,7 @@ Panel::Result Panel::vblank(bool expired) {
     uint32_t now = io.read(count);
     if (now != frame && io.read(live) == target && !(io.read(iir) & enable)) {
         pending = false;
+        if (!restoring && (io.read(misc)&0xfc)==0x20) fbCounters.add(FbCounters::bpc10_active);
         return restoring ? Result::Restored : Result::Latched;
     }
     if (!expired && !(io.read(iir) & enable)) return Result::Pending;

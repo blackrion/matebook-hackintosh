@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../XeFramebuffer/core/FbCounters.hpp"
 #include "../XeGraphics/core/GuCTransport.hpp"
 #include "../XeFramebuffer/core/DisplayPipeSync.hpp"
 #include <cassert>
@@ -59,6 +60,7 @@ static void context() {
 
 static void display() {
     DisplayPipeSync p;
+    auto before=fbCounters.snapshot();
     constexpr auto f = PanelMode::frameNs;
     assert(!p.arm(1, 100) && !p.vblank(1, f));
     assert(!p.arm(1, f) && p.arm(2, 100) && !p.arm(3, 100));
@@ -74,6 +76,8 @@ static void display() {
            p.stats().latched == 3);
     assert(p.signal(6, 9*f+1) && p.arm(6, 100) && p.vblank(10, 10*f) == 6);
     assert(!p.arm(6, 100));
+    auto after=fbCounters.snapshot();
+    for (unsigned i=0; i<3; ++i) assert(after.value[i]==before.value[i]+2);
 }
 
 int main() {

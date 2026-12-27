@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../XeFramebuffer/core/FbCounters.hpp"
 #include "Memory.hpp"
 #include "../XeGraphics/core/Resource.hpp"
 #include "../XeGraphics/core/Pipe.hpp"
@@ -192,6 +193,7 @@ static void display() {
         return irq.handle(mmio(),tx,0x10000,n*PanelMode::frameNs);
     };
     IdleWindow w{true,true,true,true,true,true,true,true,true,true,6};
+    auto beforeIdle=fbCounters.snapshot();
     assert(!tx.requestIdle(w) && blank(1) == Panel::Result::Idle);
     r[0x45504] = 0x108;
     assert(!tx.requestIdle(w) && r[0x45504] == 0x108);
@@ -227,6 +229,10 @@ static void display() {
     assert(tx.produced(1,PanelMode::frameNs+100));
     r[0x701ac] = flip.ggtt;
     assert(blank(2) == Panel::Result::Latched && !state.transaction && tx.idle());
+    auto afterLatch=fbCounters.snapshot();
+    assert(afterLatch.value[FbCounters::psr2_entries]==beforeIdle.value[FbCounters::psr2_entries]+3);
+    assert(afterLatch.value[FbCounters::fbc_active]==beforeIdle.value[FbCounters::fbc_active]+1);
+    assert(afterLatch.value[FbCounters::bpc10_active]==beforeIdle.value[FbCounters::bpc10_active]+1);
     assert(state.completed == &tx);
     assert(state.submit(&tx,flip) && !state.completed);
     state.cancel();

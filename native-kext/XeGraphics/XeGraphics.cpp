@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Private.hpp"
 #include "Gate.hpp"
+#include "core/Counters.hpp"
 #include "../XeMTLDriver/Segment.h"
 #include "hw/Device.hpp"
 #include "hw/Family.hpp"
@@ -154,6 +155,9 @@ public:
     IOWorkLoop *getWorkLoop() const override { return IOService::getWorkLoop(); }
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || engine || platform || !p || !xe::Bar0::matches(p)) return false;
+#if XE_ALLOW_LIVE_HW_START
+        if (!xe::graphicsCounters.publish(this, xe::Counters::names)) return false;
+#endif
         if (!device.gate) device.gate = IORecursiveLockAlloc();
         if (!device.gate) return false;
         auto lease = new xe::Platform;
