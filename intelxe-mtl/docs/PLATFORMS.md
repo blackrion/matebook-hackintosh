@@ -1,6 +1,7 @@
-# Platforms
+# Platforms（历史多平台硬件能力参考表）
 
-Maintained manually for this repository's two tracks: the active **Meteor Lake (`8086:7D55`)** bring-up track ([`docs/platforms/mtl/README.md`](platforms/mtl/README.md)) and the upstream **Arc B580 (BMG-G21)** discrete GPU baseline.
+> [!NOTE]
+> **仅作硬件能力与上游溯源参考**：本仓已正式定调仅服务 **Meteor Lake Xe-LPG（`8086:7D55`）** 纯原生 macOS 重构（见[整机 macOS 原生化路线图](../../docs/native-macos-roadmap.md)），**不再维护 Arc B580/BMG 独显或其它代际的兼容义务**。下表保留上游 Linux `xe` / `media-driver` 的硬件规格对照以供查证 7D55 能力边界。
 
 Two facts per cell: what Intel's own stack offers on the platform (from upstream sources) and our status: 🟩 works, verified on the device named · 🟨 same code path, untested on this platform · ⬜ not yet · — not offered by Intel either. No estimates.
 

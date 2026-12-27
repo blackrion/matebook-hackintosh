@@ -53,9 +53,9 @@
 
 `intelxe-mtl/user/tests/inv/` 原含 70 个一次性 B580 历史排查脚本（根仓路径历史仅见 2e57ee6 合入 subtree，split bc5d377 侧见 3001ccd 初始导入和 cd0ff72 更新视频测试）。经机主确认转自主演进（1A）后，已在 Wave 2 随上游非主线外围资产整体移除，历史文件仍保留在 Git 提交记录中；[用户说明](../../intelxe-mtl/user/README.md) 已同步移除对应条目。
 
-## 核心生产文件拆分蓝图与表征前置条件
+## 核心遗留文件拆分记录（已冻结，仅作旧栈退场前参考）
 
-先记录现有实现的返回值、事件顺序和失败路径，再逐轴提取。MTL 与 BMG 分别保留黄金向量，离线通过后仍须实机复核。
+> 2026-12-27 定调转向纯原生 Apple 架构重构后，以下遗留旧栈文件（`xe_core.cpp`、`nvmtl_vk.c`、`NVMTLObjects.m`、`IntelXeFB.cpp` 中的 BMG/Vulkan/NVRM 兼容路径）不再新增特性，也不再承担 BMG 独显兼容义务；重构直接按[整机 macOS 原生化路线图](../../docs/native-macos-roadmap.md)推进。以下保留已完成的表征记录。
 
 首批拆分沿用原 kext 编译单元。以下两组宿主测试先对原实现运行，提取后由 `./hacktion check --scope xe` 编译并运行同一组向量。
 

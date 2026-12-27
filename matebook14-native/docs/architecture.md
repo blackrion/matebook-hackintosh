@@ -1,6 +1,7 @@
 # 板级边界
 
-INTC1083 GPP_C_9 → VoodooGPIO → I2C0 TPDX → HID/PTP → AppKit 交互线程 → XNU 4P+8E → Metal / NVMTLDriver / ANV → IOSurface → WindowServer → NMXAccel → IntelXeFB Tile4 DPT → EDO142。此链描述设计目标。共享分配、GPU fence 和实际翻页必须分别举证。CPU 访问才需要同步与解块，单个 IOSurface 往返无法证明跨进程直扫。
+- **原生重构目标链（见[整机 macOS 原生化路线图](../../docs/native-macos-roadmap.md)）**：`INTC1083 GPP_C_9 → 最小 LPSS I2C / PNP0C50 传输层 → IOHIDFamily / AppleMultitouchTrackpadHIDEventDriver → AppKit → XNU 4P+8E → 原生 MTLIOAccelDevice → 标准 IOAccelerator → 原生 IntelXeGraphics (IOGraphicsAccelerator2) / IOSurface 统一内存 → 原生 IntelXeGraphicsFramebuffer (含 AGDC) Tile4 DPT → EDO142`。
+- **遗留运行链（已冻结，待替换）**：旧链中的 `NVMTLDriver / ANV`、`NMXAccel`、`NMXAGDC` 仅作当前桌面基线对照，不再继续叠加兼容特性。共享分配、GPU fence 和实际翻页必须分别举证；CPU 访问才需要同步与解块，单个 IOSurface 往返无法证明跨进程直扫。
 
 [驱动](../drivers/FLMHPlatform/FLMHPlatform.cpp)检查真实 CPUID、HWP、EPP 和唯一指令位置。在原核 XCPM 请求返回后按本核 highest 与 turbo 比例映射 45→57，保留未请求的字段，不广播 IPI。AC/Battery EPP 跟随电源通知。C8/C10 与 PL1 默认不主动修改，表布局或状态不匹配时拒绝更改。percpu 记录 SMI 与调用间隔，后者只表示采样空窗。VirtualSMC 用原子快照提供温度、功耗、双风扇与单调时钟 age_ms，过期读数不作证据。调度模型仅供 A/B 分析。
 

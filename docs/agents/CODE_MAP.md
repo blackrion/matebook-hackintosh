@@ -1,10 +1,13 @@
 # 全仓跨层契约与大文件速查地图 (`CODE_MAP`)
 
-本文件供 Agent 在 `<5s` 内定位跨进程/跨内核链路与超巨型单文件边界。本文件的所有仓库相对路径由 `matebook14-native/tests/test_references.py` 自动校验存在性。
+> [!IMPORTANT]
+> **仅作旧栈定位参考（已冻结）**：本页记录当前存量的遗留调用链，**不代表新架构要求**。本仓已全面切入 MateBook 14 2024（`8086:7D55`）纯原生 macOS 重构（详见[整机 macOS 原生化路线图](../native-macos-roadmap.md)）：**不再兼容 BMG 独显、Vulkan/ANV、SPIR-V 转译、`NVRM`/`NMXAccel`/`NMXAGDC` 桥接与 FFmpeg 媒体包装**。严禁以本页旧链路为理由继续在旧栈叠加新特性或做兼容妥协。
 
-## 1. 必知编译单元（Unity Build）与检索铁律
+本文件供 Agent 在 `<5s` 内定位存量跨进程/跨内核链路与超巨型单文件边界。本文件的所有仓库相对路径由 `matebook14-native/tests/test_references.py` 自动校验存在性。
 
-1. **`NVMTLDriver` 是单编译单元（Unity TU）**：
+## 1. 存量遗留编译单元（Legacy Unity Build）与检索铁律
+
+1. **遗留 `NVMTLDriver` 是单编译单元（已冻结，待原生 `MTLIOAccelDevice` 替代）**：
    - 唯一主入口是 [`intelxe-mtl/nullmoth/plugin/NVMTLDevice.m`](../../intelxe-mtl/nullmoth/plugin/NVMTLDevice.m)，末尾依次 `#import` 了 `NVMTLDevice_contract.m`、`NVMTLObjects.m`（其内部又 `#import "NVMTLEventSync.m"`）、`NVMTLSparse.m`、`NVMTLForward.m`、`NVMTLLibraryLoad.m`、`NVMTLTile.m`、`NVMTLGL.m`、`NVMTLGLVBlank.m`、`NVMTLFreeWakeup.m`、`NVMTLEmbedded.m`、`NVMTLMetal4.m` 及 `#include "nvmtl_vk.c"`。
    - **推论**：Tree-sitter（`codebase-memory`）对被包含的 `.m` 子文件会出现 `parse_partial` / `parse_unusable`。查 `.m` 符号、ivar（如 `_air`、`_wsCaptureWait`）或日志关键字时，**必须配合 `rg -n` 或根级 `compile_commands.json`（`./hacktion refs compdb --all --write`）**。
 2. **七大核心巨型文件（占核心 C/ObjC/C++ 近 80%，严禁整文件盲翻）**：

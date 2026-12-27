@@ -2,28 +2,32 @@
 
 本文件适用于 HUAWEI MateBook 14 2024（Meteor Lake `FLMH-XX-PCB`，macOS 26.7.3 Tahoe）整机原生白果大仓内所有 Agent。保持精简高信噪比，详细流程按需查阅下方拆分文档。
 
-## 1. 工作区边界
+## 1. 工作区边界与单目标定调
 
+- **唯一目标平台**：HUAWEI MateBook 14 2024（`FLMH-XX-PCB`，Core Ultra 5 125H，Intel Xe-LPG `8086:7D55` UMA，内屏 `2880×1920 @ 120 Hz` 10-bit OLED，macOS 26.7.3 Tahoe `25G342`）。
+- **放弃旧栈兼容（强制定调）**：本仓已正式进入**纯原生 macOS 重构主线**。**不再兼容也不再维护** Arc BMG 独显、Vulkan/Mesa ANV 主路径、AIR→SPIR-V 转译器、`NVRM`/`NMXAccel`/`NMXAGDC` 桥接层、`FFmpeg` 媒体包装或历史兼容开关。旧代码仅作当前桌面应急对照与只读参考，**冻结新特性开发**，严禁为了“兼容旧栈/保 BMG 零回归”而扭曲或妥协原生新架构。
 - **两大主线模块**：
-  - `intelxe-mtl/`：Intel Xe MTL（`8086:7D55` UMA）与 BMG 内核驱动（`IntelXe`/`IntelXeFB`）、`NMXAccel`/`NMXAGDC`、用户态 Metal/Vulkan（`NVMTLDriver`/`nullmoth/translator`/Mesa ANV）及 `VideoToolbox`。
-  - `matebook14-native/`：零二进制入库整机平台、源码 ACPI、`FLMHPlatform` 及 120 Hz / UMA / 21 项像素契约评测套件。
-- **统一入口**：日常体检/单测/门禁/热注入统一走 [`./hacktion`](hacktion)（详见 [`README.md`](README.md)）。
+  - `intelxe-mtl/`：图形与媒体模块。当前存量（`IntelXe`/`IntelXeFB`/`NMXAccel`/`NMXAGDC`/`NVMTLDriver`/Mesa ANV/`VideoToolbox`）属**待替换遗留栈**；新原生重构在此推进为 **双 Kext 同构（直接继承 `IOGraphicsAccelerator2` 的加速内核 + 含 AGDC 的 `IOFramebuffer`）+ 原生 `MTLIOAccelDevice`（`AIR Bitcode → NIR → Intel Xe-LPG ISA` 直出）+ 原生自动发现 VideoToolbox 引擎直驱**。
+  - `matebook14-native/`：零二进制入库整机平台、源码 ACPI、`FLMHPlatform` 及 120 Hz / UMA / 像素契约评测套件。
+- **统一入口**：日常体检/单测/门禁统一走 [`./hacktion`](hacktion)（详见 [`README.md`](README.md)）。
 - **严格只读目录（严禁写入或入库）**：`Snapdragon-Hackintosh/`（原生架构参考）、`efi-backup-*`（EFI 备份）、`mtl-scheduler-lab/`、`qos-study/`。
 
-## 2. 最高宪法：整机原生白果第一性原理
+## 2. 最高宪法：纯原生 Apple 同构第一性原理
 
-目标不是“能跑就行”，而是**整机全栈在架构与体感上无限逼近原生白果（Apple Silicon / Apple 原生核显 Mac）**：
+目标不是“在旧兼容层上打补丁”，而是**整机全栈按 Apple 原生 macOS（Tahoe 26 SDK/KDK 语义）从头对齐、直接替代旧栈**：
 
-1. **原生同构优先，主动架构破局**：以苹果原生 macOS（Tahoe 26 SDK/KDK 语义）第一性原理为准，不搬运旧仓补丁包袱，不靠降帧/降画质/关特性换稳定。
-   - **严禁把上游既有架构当成不可挑战的前提**：`intelxe-mtl/README.md` 等上游说明（如“尽量不改 Mesa ANV”）仅代表上游来源，不限制本仓演进；遇结构性瓶颈（多跳着色器编译链、`libLLVM` 文本往返、沙盒重复编译、Vulkan/Metal 语义摩擦等），**必须主动提出整栈更优架构方案**（只读预热缓存、常驻编译服务、Rust 直读 AIR Bitcode、ANV 私有扩展等），绝不停留在战术补丁里“打地鼠”。
+1. **纯原生同构，拒绝兼容妥协**：
+   - **架构、迁移顺序与 25G342 实测边界统一查阅[原生化路线图](docs/native-macos-roadmap.md)**。
+   - **能用 macOS 系统服务与标准接口就绝不自造旁路**：图形内核直接继承 `IOGraphicsAccelerator2`（`IOMatchCategory = IOAccelerator`）并走标准 `IOAccelerator` UserClient；Metal 插件向 `MTLIOAccelDevice` 对齐，零 Vulkan、零 ANV、零 SPIR-V、编译与渲染解耦；VideoToolbox 直接对接系统自动发现与 Intel VCS/VECS 硬件引擎，零 FFmpeg、无需 Metal 预热。
+   - **禁止向旧架构滑坡**：代码地图、上游 B580 文档、历史补丁和旧机型配置仅用于定位历史实现。**禁止**给旧 ANV/SPIR-V/`NMXAccel`/`NVRM`/BMG 路径加新特性或做兼容性折中，**禁止**靠降帧、降画质、禁用睡眠或破坏系统安全换取通过。
 2. **整机六大白果标尺**：
-   - **图形与 120 Hz 显示**：跨进程零拷贝 Tiled `IOSurface`、纯 GPU 同步与硬件直翻、真 10-bit/色彩管线完整落地、全程零轮询回退与零迟到翻页。
-   - **计算与媒体**：Metal / MPS / Vision / CoreImage / VideoToolbox 全契约达标，冷启首帧与稳态帧节奏对标白果。
-   - **CPU 混合架构调度**：前台交互、WindowServer、音频实时线程优先占 P 核，后台归 E 核，无调度抖动与无谓内核拦截。
-   - **音频与输入**：CoreAudio 零 overload/迟到，触控板原生高回报手势、键盘/背光/摄像头/传感器准确丝滑。
-   - **网络、存储与 I/O**：Wi-Fi 6（2×2 满速率）/ BT / NVMe / USB-C / Thunderbolt 吞吐与延迟对齐白果。
-   - **电源、温控与休眠**：空闲深度低功耗（`PC3–PC10` + Display PSR/FBC/DC5-6）、风扇安静、休眠唤醒全链路干净恢复。
-3. **跨平台零回归**：改动 `intelxe-mtl/` 时按代/按能力模块化隔离，保持 BMG 独显既有路径零回归，不以保守兼容阻挡 MTL 架构演进。
+   - **图形与 120 Hz 显示**：跨进程零拷贝 Tiled `IOSurface`（BGRA/10-bit/LA08/NV12/P010/Tile4）、纯 GPU 同步与硬件直翻、真 10-bit/色彩管线完整落地、全程零轮询回退与零迟到翻页。
+   - **计算与媒体**：Metal / MPS / Vision / CoreImage / VideoToolbox 全契约达标，普通进程冷启直接可用，首帧与稳态帧节奏对标白果。
+   - **CPU 混合架构调度**：把调度权尽量还给 XNU `dualq` 与准确拓扑/CPPC，前台交互、WindowServer、音频实时线程优先占 P 核，后台归 E 核，无调度抖动与无谓内核拦截。
+   - **音频与输入**：CoreAudio 零 overload/迟到；触控板保留最小 LPSS I2C + `PNP0C50` 传输层并直连原生 `AppleMultitouchTrackpadHIDEventDriver`，键盘/背光/摄像头/传感器准确丝滑。
+   - **网络、存储与 I/O**：Wi-Fi 6 / BT / NVMe / USB-C / Thunderbolt 吞吐与延迟对齐白果，尽量由系统原生类驱动接管。
+   - **电源、温控与休眠**：空闲深度低功耗（`PC3–PC10` + Display PSR2/FBC/DC5-6）、风扇安静、真息屏与真休眠唤醒全链路干净恢复。
+3. **单一目标极致纯净**：所有新增与重构代码仅面向 MateBook 14 2024（`8086:7D55`）原生 macOS 目标，**彻底解除 BMG 独显、独立 Vulkan 应用与旧兼容开关的约束**；每完成一项原生替代并验证通过，立即清理对应旧依赖，不留长期双轨。
 4. **证据分层与诚实签收**：严格区分 **离线结果 / 云端 CI / 本机实测 / 白果对照**，缺对照项明示，绝不以推测替代测量。
 
 ## 3. 四源真值对齐前置闭环（动手前必查，禁止盲猜与止疼药）

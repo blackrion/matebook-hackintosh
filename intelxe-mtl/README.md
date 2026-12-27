@@ -1,227 +1,46 @@
-# intel-gpu-macos-driver
+# intelxe-mtl — Meteor Lake (`8086:7D55`) 原生 macOS 图形与媒体模块
 
-This tree supports two development tracks. The upstream discrete GPU baseline is **Arc B580/B570 (BMG-G21)**. The current bring-up target is **Meteor Lake Xe-LPG (8086:7D55)** on the Core Ultra 5 125H, with UMA and a 120 Hz internal eDP OLED.
+> [!IMPORTANT]
+> **架构定调（2026-12-27，放弃旧兼容）**：本目录唯一目标为 HUAWEI MateBook 14 2024（Core Ultra 5 125H / Intel Xe-LPG `8086:7D55` UMA / 120 Hz OLED / macOS 26.7.3 Tahoe）。
+> - **现存旧栈已冻结**：目录中源自上游 Arc B580 的 **Vulkan / Mesa ANV（`mesa/`）**、**AIR→SPIR-V 转译器（`nullmoth/translator/`）**、**`NVMTLDriver`（`nullmoth/plugin/`）**、**`NVRM`/`NMXAccel`/`NMXAGDC` 桥接** 与 **FFmpeg 媒体包装（`videotoolbox/ffmpeg/`）** 均属**待整批替换的遗留栈**，不再添加新特性，也不再维护 BMG 独显或独立 Vulkan 兼容性。
+> - **唯一演进主线**：见根仓库[整机 macOS 原生化路线图](../docs/native-macos-roadmap.md)——直接构建 Apple 同构双 Kext（`IOGraphicsAccelerator2` + 含 AGDC 的 `IOFramebuffer`）、原生 `MTLIOAccelDevice`（`AIR Bitcode → NIR → Intel Xe-LPG ISA`）与原生自动发现 VideoToolbox 媒体直驱。
 
-Start with the [Meteor Lake platform guide](docs/platforms/mtl/README.md) and [120 Hz / zero-copy frame guide](docs/platforms/mtl/120hz-and-zerocopy.md) for active `8086:7D55` implementation status, firmware pins (`mtl_guc_70.bin`, `mtl_huc_gsc.bin`), and validation limits. Root-repository CI (`.github/workflows/ci.yml`) runs offline verification, ASAN/UBSan host tests, and the full 5-kext + userspace build matrix on `macos-26-intel`. The upstream B580 instructions and measurements below remain preserved for the discrete platform.
+## 当前目录边界（区分“待替换遗留代码”与“可复用底层硬件知识”）
 
-**English**
+| 路径 | 当前定位 | 重构去向 |
+| --- | --- | --- |
+| `kernel/IntelXe/` | 现有 GuC/HuC/PPGTT/SLPC/Xe 硬件代码（含旁路 xe uAPI） | 提取 7D55 硬件真值并重构为直接继承 `IOGraphicsAccelerator2` 的原生加速内核，淘汰旁路 `IOService` 与 BMG 分支 |
+| `kernel/IntelXeFB/` | 现有 Display 14（120 Hz eDP / DPT / DPCD 背光 / 10-bpc） | 并入 AGDC 成为原生 `IOFramebuffer` + `DisplayPipe` 单一显示内核，直接共享加速内核 UMA 页 |
+| `nullmoth/` | **遗留已冻结**：`NVMTLDriver` + AIR→SPIR-V + `NMXAccel`/`NMXAGDC` | 待原生 `MTLIOAccelDevice` 与双 Kext 验收通过后整批删除 |
+| `mesa/` | **遗留已冻结**：Mesa ANV Vulkan 驱动及 92 份旧补丁 | 不再作为 Metal 后端；新编译器仅按需直接复用上游 Intel NIR→ISA 编译器模块 |
+| `videotoolbox/` | **遗留已冻结**：依赖 FFmpeg 与 Vulkan Video 的编解码包装 | 待原生自动发现 + VCS/VECS 零拷贝直驱验收通过后整批删除 |
+| `vulkan/` | **遗留已冻结**：可选 Wine/DXVK Vulkan 提供者 | 不再维护，随旧栈退出 |
+| `firmware/`、`tools/`、`docs/` | 固件拉取脚本、MTL 工具与历史设计记录 | 仅按 7D55 原生需求保留和演进 |
 
-> [!NOTE]
-> **Built with AI.** This project is developed with AI assistance. The code in this repository (the kernel driver, the
-> changes to nullmoth and Mesa, the tools and the documentation) was written by Anthropic's **Claude Opus 5.5** model at
-> the **High** effort level, under the direction of the maintainer, who tests every build on the real hardware.
-> Third-party code it builds on (nullmoth, Mesa, Linux, FFmpeg) keeps its original authors.
+---
 
-**A Metal driver that runs Intel Arc graphics cards on macOS.** It brings the GPU up the way Linux's `xe` driver does,
-runs Mesa's Vulkan driver (ANV) on top of it, and implements Metal on Vulkan, so WindowServer, Metal apps and games,
-and VideoToolbox video run on the Intel card. Today it runs on the **Arc B580** on **macOS 26 Tahoe** (x86_64,
-OpenCore); the **Arc B570**, the same chip, is not tested by us but works by a user's report (issue #1, on an AMD
-Ryzen 5 5600 with a B550 board).
+*历史说明：如需查阅原始上游 Arc B580 / ANV 项目的完整 README 与测量数据，请使用 `git show 2e57ee6:intelxe-mtl/README.md`。历史文档仅用于溯源，不构成本仓架构约束。*
 
-| | On the Arc B580 (macOS 26.7.1) |
-|---|---|
-| Desktop | composited on the GPU, 165 fps window dragging on a 180 Hz monitor, VRR (fixed in 0.1.8: 180 fps with *Variable*, 0 of 913 frames late), optional HiDPI modes |
-| Geekbench 7 | Metal **96 956** · OpenCL **90 448** (0.1.8, 6-7 Dec; 87% / 83% of the same card's Vulkan / OpenCL scores on Windows) |
-| Video | H.264 / HEVC / AV1 / VP9 decode bit-exact and faster than Windows up to 4K; H.264 / HEVC / AV1 encode |
-| Vulkan CTS | 3.15 M cases, no GPU hangs: 1.77 M pass, 84 fail; the 50 timeouts are a CPU-side shader compile limit |
+## Hardware references and licence
 
-> [!WARNING]
-> **Experimental.** Only the B580 is tested, on one machine; a user reports the B570 working on an AMD Ryzen board. Installing needs relaxed system security
-> (SIP and AMFI settings, unsigned kexts), and a bad build can stop the Mac at boot. Keep a USB stick with a working
-> OpenCore EFI before you try it. Releases are not signed by Apple and come without support; from 0.1.4 each release's
-> list of checksums is signed with the project's own key, which IntelXe Manager checks before it installs a download.
-
-## Will it run on my Mac?
-
-| | Supported | Notes |
-|---|---|---|
-| GPU | **Meteor Lake Xe-LPG** (`8086:7D55`, Core Ultra 5 125H UMA, opt-in `-intelxe_allow_mtl` / `-intelxefb_allow_mtl`); Intel Arc **B580** (8086:E20B); Arc **B570** (8086:E20C) from 0.1.4; Arc **Pro B60** (8086:E211) and **Pro B50** (8086:E212) from 0.1.5 | Meteor Lake `8086:7D55` is the active iGPU bring-up target in this tree ([`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md)); on discrete BMG, B580 is the upstream baseline, B570 works by a user's report (issue #1), Pro B60/B50 are untested, and **Pro B70** (8086:E223, BMG-G31) starts only with `-intelxe_allow_g31`; other Intel GPUs: see [Project status](#project-status) |
-| macOS | **26 Tahoe** (tested on 26.7.1; users run 0.1.7 on 26.7.3, issues #1 and #10); 15 Sequoia (built from the same sources, not re-tested since the move to Tahoe) | x86_64 only |
-| Machine | a PC with OpenCore (tested: Z790, i7-14700K; a user runs it on a Ryzen 5 5600 + B550, issue #1) | Above 4G decoding and Resizable BAR on; AMD needs OpenCore's AMD kernel patches, and the Windows EFI builder makes Intel EFIs only so far |
-| Monitor | Meteor Lake `8086:7D55`: internal 2880×1920 120 Hz eDP OLED (native DPCD backlight + Tile4 DPT scanout); Arc B580: one DisplayPort monitor on the card | multi-monitor output is not supported yet |
-| Apple Silicon | no | Apple Silicon Macs cannot take a PCIe GPU |
-
-**Testers wanted.** We run the driver on the B580 only; a user runs it on a B570 (issue #1). The B570, Pro B60 and Pro B50 are the same BMG-G21 chip and use
-the same code; the driver reads their VRAM and BAR sizes from the card. If you have one, run the install as usual and
-open an issue with a report from IntelXe Manager's Report page, even when everything works. The Pro B70 (BMG-G31) is a different
-chip: its kernel bring-up can be tried with the boot-arg `-intelxe_allow_g31` (no Metal yet). What a tester checks, step
-by step: [DESIGN-platforms.md, "How to enable another BMG card"](docs/design/DESIGN-platforms.md#how-to-enable-another-bmg-card).
-
-## Install
-
-For Meteor Lake (`8086:7D55`) deployment and validation, follow [`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md) and [`tools/mtl/xe-mtl.sh`](tools/mtl/xe-mtl.sh). Upstream discrete B580 packaging artifacts (IntelXe Manager macOS/Windows apps, sample Z790 EFI, and release packaging templates) have been pruned from this fork; [`docs/QUICKSTART.md`](docs/QUICKSTART.md) summarizes the discrete setup flow.
-
-To build everything yourself, see [Building from source](#building-from-source).
-
-## What works
-
-- **Desktop:** WindowServer composites on the GPU with real page flips; transparency, blur and animations are
-  accelerated. One monitor over DisplayPort, all of its modes and refresh rates, VRR, optional HiDPI modes (display scaling at full refresh rate), hardware cursor, sleep and wake.
-- **Metal:** apps, Chrome and games; the Metal 3 feature set including ray tracing (acceleration structures, ray
-  queries, curves) through Mesa's `intel-rt`. Translated shaders are cached on disk and survive reboots and driver
-  updates.
-- **OpenGL and OpenCL** through Apple's GL-over-Metal and OpenCL-over-Metal (the default). (Upstream's optional Zink OpenGL packaging was pruned from this fork.)
-- **Vulkan for games (experimental, not yet tried with Wine on the hardware):** the optional `-vulkan.zip`
-  ([`vulkan/`](vulkan/README.md)) gives Wine's DXVK (Direct3D 8-11) and vkd3d-proton (Direct3D 12) the driver's Vulkan
-  (ANV) directly instead of MoltenVK -> Metal, one game at a time (`intelxe-vk run wine game.exe`); a helper installs
-  DXVK and vkd3d-proton into a Wine prefix and restores it.
-- **Safari** on the GPU with the optional copy of the driver on the system volume (Safari's GPU
-  process may only load code from there); desktop widgets and the Dock's icons on the GPU. **WebGPU** in Safari: the
-  webgpu-samples (compute, particles, shadows, deferred rendering, render bundles, bitonic sort) and three.js pages
-  draw, and the regression sweep of 41 WebGPU features passes 40 (the 41st, `timestamp-query`, WebKit does not offer
-  on Intel GPUs).
-- **Video:** VideoToolbox decoders for H.264, HEVC, AV1 and VP9, and encoders for H.264, HEVC and AV1, all on the GPU,
-  for QuickTime, OBS, HandBrake and ffmpeg's `videotoolbox` encoders.
-- **GPU recovery:** a hung job resets only its engine; the desktop keeps running.
-- **Hybrid Intel CPUs (Meteor Lake):** upstream's optional `HybridPM.kext` was pruned from this fork; on MateBook 14 2024 (`FLMH-XX-PCB`), hybrid CPU power and scheduling are managed by `matebook14-native/` (`FLMHPlatform`).
-
-### Known issues
-
-- Only 1 GB of the card's 12 GB is CPU-visible (macOS cannot map a larger BAR). The driver keeps that window for what
-  needs it and puts background processes' buffers in system memory; many GPU-heavy apps at once can still fill it.
-- Without the system-volume copy Safari runs on macOS's software path, where some elements with CSS colour filters
-  are not drawn (a CoreGraphics problem without a Metal device; the install guide has the workaround).
-- The first seconds after login are still less smooth than later. 0.1.3 halved WindowServer's work there (it kept no
-  compiled shaders before: Mesa turned its disk cache off in WindowServer); the first login after an install compiles
-  them once.
-- After a restart, the login screen shows a light grey band behind "Your password is required to log in".
-- Geekbench's Background Blur and Super Resolution are further behind Windows than the other GPU tests. They are bound
-  by latency, not by the GPU (it is busy about 11-12% of the time during Background Blur, most of it Geekbench's own
-  waits); no quick driver fix is known yet. The GuC low-latency hint, off by default since 0.1.4, no longer gains
-  anything (17 Nov: OpenCL 85.6k / 86.9k off, 86.3k / 86.5k on); it stays opt-in (the app's *Power and app* page,
-  *Fast GPU response for apps*, or `/Library/GPUBundles/NVMTLDriver.low-latency`).
-- A scaled 2560x1440 mode on a 4K panel garbles the output (issue #10, since 0.1.4). The opt-in GPU scaling of 0.1.8
-  (`sudo nvram intelxefb-gpuscale=1`, then restart) makes the 1x modes stable on a 1440p panel, where windows vanished
-  and reappeared, but has not been tried on a 4K panel yet. Use the native mode or another scaled mode meanwhile.
-- The optional HiDPI modes stop at sizes whose double fits 4096x2304. On a 3840x2160 panel that leaves only "looks like
-  1920x1080"; "looks like 2560x1440" needs a 5120x2880 backing, which is planned.
-- With the optional HiDPI modes on, the first ~10 seconds after a restart show a half-size wallpaper in the top-left
-  quarter: macOS starts in its 1280x720 2x default and applies the chosen size only after login.
-- Command-line tools whose first Metal use is a VideoToolbox encode (ffmpeg) do not see our encoders in their first
-  session; apps that bring Metal up first (OBS, QuickTime, HandBrake) do.
-
-## Compared with Windows
-
-The same card in the same machine, Intel's Windows driver against the upstream Arc B580 baseline (see [docs/PLATFORMS.md](docs/PLATFORMS.md) for current MTL and BMG status):
-
-| | Windows | macOS (this driver) |
-|---|---|---|
-| Geekbench 7 GPU | Vulkan 111 056 · OpenCL 108 544 | Metal 96 956 · OpenCL 90 448 (0.1.8) |
-| Video decode up to 4K | reference | bit-exact and faster |
-| Encode quality against Intel QSV (BD-rate) | reference | better for HEVC and AV1; H.264 within 1.5% |
-| Minecraft Java 1.21.1, Sodium + Iris + BSL (HIGH), windowed, same spot | 214–218 fps (Intel's OpenGL) | 197–205 fps (Zink) |
-| The same without a shader pack | 700–1000 fps | 1400–1500 fps (Zink) |
-
-## How it works
-
-```
- apps / WindowServer (Metal, Core Animation, OpenGL-over-Metal, OpenCL-over-Metal)
-        │
- NVMTLDriver.bundle ── Metal driver plugin (nullmoth, modified)            nullmoth/plugin
-        │   └── libnvmtl_translate ── AIR → SPIR-V shader translator        nullmoth/translator
-        │
- Mesa ANV (libvulkan_intel.dylib) ── Vulkan + Vulkan Video, xe backend      mesa/  (+ user/xemac)
-        │   xemac: xe uAPI over an IOUserClient instead of /dev/dri
-        ▼
- NMXAccel.kext ── IOAccelerator for WindowServer; hands out the xe client   nullmoth/kexts/NVRM/accel
- NMXAGDC.kext  ── AppleGraphicsDeviceControl (display pipe for IOPresentment) nullmoth/kexts/NVRMAGDC
-        │
- IntelXeFB.kext ── IOFramebuffer: modes, EDID, link training, VRR, flips    kernel/IntelXeFB
-        │
- IntelXe.kext ── GPU core: GuC/HuC, GGTT/PPGTT, VRAM, engines, xe uAPI      kernel/IntelXe
-        ▼
- Intel GPU (Arc B580/B570 BMG-G21: gfx 20.01, media 13.01, disp 14.01;
-            Meteor Lake 8086:7D55 UMA: gfx 12.70, media 13.00, disp 14.00)
-```
-
-From the hardware up:
-- **IntelXe.kext** brings the GPU up the way Linux `xe` does (GuC submission on every engine, SLPC power management,
-  HuC, VRAM, page tables, GPU reset recovery) and offers the same xe uAPI that Mesa's ANV already speaks. Hardware
-  knowledge is organised per IP version, as in `xe`.
-- **IntelXeFB** drives the display.
-- **NMXAccel and NMXAGDC** give WindowServer the accelerator and display-pipe services it expects from a GPU.
-- **The Metal plugin** implements Metal on Vulkan and translates Metal's AIR shaders to SPIR-V.
-
-The Metal plugin, the shader translator and the two NMX kexts come from
-[nullmoth](https://github.com/nullmoth/nvidia-macos-driver), a Metal driver for NVIDIA cards, adapted here to Intel
-(`nullmoth/CHANGES.md`).
-
-## Project status
-
-The goal is Intel GPUs on macOS in general. This tree maintains two verified tracks: the upstream **Arc B580** (BMG-G21 discrete GPU) baseline and the active **Meteor Lake Xe-LPG (`8086:7D55`)** UMA + 120 Hz eDP bring-up ([`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md)). The table in [docs/PLATFORMS.md](docs/PLATFORMS.md) lists per-platform evidence for both tracks: 🟩 works, verified on the named device · 🟨 partial or same code path, untested on that platform · ⬜ not yet · — not offered by Intel either. Next steps: [docs/ROADMAP.md](docs/ROADMAP.md).
-
-## Building from source
-
-| Path | Contents |
-|---|---|
-| `kernel/IntelXe/` | GPU kext and `build.py` (builds both kexts); `uapi/` |
-| `kernel/IntelXeFB/` | display kext |
-| `nullmoth/` | Metal plugin, translator, NMXAccel, NMXAGDC; `build/build-intelxe.sh` |
-| `mesa/` | Mesa changes: `intelxe.diff` on upstream `f01e9b07a91` (`apply.sh`, `configure.sh`), and the same changes as a patch series |
-| `user/` | `xemac` (user side of the uAPI), tests and tools |
-| `videotoolbox/` | VideoToolbox decoder and encoders; `ffmpeg/` (patches and configure line of the shared FFmpeg libraries) |
-| `release/` | `nvmtl-allow.txt` (used by root release workflow) and `install.sh` (guard fixture for `tools/mtl/test_xe_mtl.sh`) |
-| `vulkan/` | the optional native Vulkan provider for Wine/DXVK/vkd3d-proton and `intelxe-vk` (experimental) |
-| `tools/` | Meteor Lake CLI (`mtl/`), Vulkan CTS (`cts/`), quality (`quality/`), Vulkan env (`vulkan/`), workaround audit (`waaudit/`), translator compare (`xlate-compare/`), code nav (`clangd/`, `cflow/`) |
-| `firmware/` | `fetch.sh` for the GuC/HuC firmware |
-| `docs/` | Meteor Lake guide (`platforms/mtl/`), platform table, quick start, probe mode, roadmap, licensing, design notes |
-
-Order: `firmware/fetch.sh` → `kernel/IntelXe/build.py` (MacKernelSDK) → Mesa (`mesa/README.md`) →
-`nullmoth/build/build-intelxe.sh` with `ANV_DYLIB` set → the codecs (`videotoolbox/README.md`). Each script states what
-it needs at its top.
-
-## Versioning
-
-Releases follow [Semantic Versioning](https://semver.org) in its 0.x form until the driver is ready for daily use
-(1.0.0): a new feature, a new macOS version or a new GPU raises the minor number (0.2.0); fixes alone raise the patch
-number (0.1.1). A change that needs manual steps when updating (an EFI change, renamed boot-args) comes with upgrade
-steps in the release notes. Packages, the GitHub tag and `install.sh` carry the release number; a kext or the Metal
-driver carries the number of the release that last rebuilt it; the site's
-[Drivers page](https://yusufklncc.github.io/intel-gpu-macos-driver/drivers.html) lists it for each part ("Built in").
-
-## Philosophy
-
-- **Faithful to Linux and Mesa.** The kernel driver follows Linux `xe` and i915 display (GuC ABI, LRC layouts,
-  workarounds, SLPC, page tables, DP link training, C20 PHY); each function names the Linux code it comes from. Mesa's
-  ANV runs essentially unchanged and talks to the kernel through the real xe uAPI.
-- **Proper fixes, not workarounds.** A fix goes where Linux or Mesa would put it; stopgaps are listed and replaced.
-- **Modular per GPU generation.** Hardware knowledge is organised by IP version, so later generations are modules,
-  not conditionals.
-
-## FAQ
-
-**Is this an official Intel or Apple driver?** No. It is an independent project, not affiliated with Intel, Apple or
-NullMoth Systems.
-
-**Will my Arc A-series card, another B-series card or integrated graphics work?** On integrated graphics, **Meteor Lake Xe-LPG (`8086:7D55`)** is actively brought up in this fork with opt-in `-intelxe_allow_mtl` / `-intelxefb_allow_mtl` ([`docs/platforms/mtl/README.md`](docs/platforms/mtl/README.md)). On discrete cards, the upstream baseline covers the Arc B580 and other BMG-G21 IDs (Arc B570 from 0.1.4 by user report; Arc Pro B60 and Pro B50 from 0.1.5, untested). Other iGPUs and Arc A-series (DG2) remain unsupported: the kext describes those families the way Linux `xe_pci.c` does and refuses them at start with one log line; [docs/PLATFORMS.md](docs/PLATFORMS.md) and [DESIGN-platforms.md](docs/design/DESIGN-platforms.md) list what each one still needs.
-
-**Is it safe?** It changes how your Mac boots and runs with relaxed security. Keep a bootable USB EFI, and use
-`./install.sh --undo` to go back.
-
-**Why is it called IntelXe?** The driver targets Intel's Xe GPUs, like the Linux `xe` driver it follows. Earlier
-private builds were called B580.
+Linux `xe`、i915、Intel `media-driver` 与 Mesa Intel 编译器仅作为 **Meteor Lake Xe-LPG（`8086:7D55`）** 硬件规格与编译后端参考。新重构代码不再维护 BMG 独显或独立 Vulkan 路径，统一按[整机 macOS 原生化路线图](../docs/native-macos-roadmap.md)验收。
 
 ## Reporting a problem
 
-Use `./hacktion status` from the monorepo root or `bash intelxe-mtl/tools/mtl/xe-mtl.sh report` to collect read-only diagnostics. Remove serial numbers, UUIDs, MAC addresses and user names before sharing logs.
+Use `./hacktion status` and `./hacktion counters` from the monorepo root to collect read-only diagnostics. Remove serial numbers, UUIDs, MAC addresses and user names before sharing logs.
 
 ## Licence
 
 - **Our code:** MIT (`LICENSE`).
-- **PolyForm Noncommercial 1.0.0:** `nullmoth/` and `kernel/IntelXeFB/IntelXeFB.cpp`.
-- **LGPL-3.0-or-later:** `nullmoth/translator/`.
-- **GuC/HuC firmware:** Intel's `LICENSE.xe`; not in the repository (`firmware/fetch.sh` downloads it), built into
-  `IntelXe.kext` in the release packages.
+- **PolyForm Noncommercial 1.0.0:** 遗留 `nullmoth/` 与 `kernel/IntelXeFB/IntelXeFB.cpp`.
+- **LGPL-3.0-or-later:** 遗留 `nullmoth/translator/`.
+- **GuC/HuC firmware:** Intel's `LICENSE.xe`; not in the repository (`firmware/fetch.sh` downloads it).
 
-The repository and the release packages are for **noncommercial use**. Details: `docs/LICENSING.md` and `NOTICE`.
+详情见 `docs/LICENSING.md` 与 `NOTICE`。
 
 ## Credits
 
-- [nullmoth](https://github.com/nullmoth/nvidia-macos-driver) (NullMoth Systems): the Metal plugin, the AIR to SPIR-V
-  translator and the accelerator kexts this stack is built on.
-- [metal2vulkan](https://github.com/steelbrain/metal2vulkan) by Anees Iqbal: the translator nullmoth's is based on.
-- Linux `xe` and i915 (Intel), which the kernel driver follows; [Mesa](https://mesa3d.org) ANV, the Vulkan driver.
-- Emil J. Tywoniak ([widlarizer/mesa](https://github.com/widlarizer/mesa)): the Xe2 VDEnc work in `mesa/xe2-venc/`.
-- FFmpeg: the Vulkan video code the VideoToolbox codecs use.
+- Linux `xe`、i915、`media-driver`（Intel）与 [Mesa](https://mesa3d.org)（硬件文档与 Intel 编译器参考）。
+- 遗留旧栈历史致谢：[nullmoth](https://github.com/nullmoth/nvidia-macos-driver)、[metal2vulkan](https://github.com/steelbrain/metal2vulkan)、[widlarizer/mesa](https://github.com/widlarizer/mesa) 与 FFmpeg（随旧栈退出）。
 
 Intel, Arc, Apple, macOS and Metal are trademarks of their owners.

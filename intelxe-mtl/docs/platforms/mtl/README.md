@@ -1,23 +1,22 @@
-# Meteor Lake Xe-LPG on macOS Tahoe
+# Meteor Lake Xe-LPG (`8086:7D55`) 历史 Bring-up 记录
 
-The development machine is a Core Ultra 5 125H (8086:7D55) driving a 2880 × 1920 internal eDP OLED at 120 Hz. Graphics 12.70, Media 13.00 and Display 14.00 have separate responsibilities. The BMG-G21 baseline uses discrete VRAM and different engine versions. Keep command encoding, cache policy and display capability checks platform-specific.
+> [!IMPORTANT]
+> **仅作历史状态参考（旧 ANV/NMX 栈已冻结）**：当前唯一演进主线见根仓库[整机 macOS 原生化路线图](../../../../docs/native-macos-roadmap.md)。本仓已放弃 BMG 独显、Vulkan/ANV、AIR→SPIR-V、`NMXAccel`/`NMXAGDC` 桥接与 FFmpeg 媒体包装的兼容义务；下表仅记录旧栈已验证过的硬件点亮事实，**不得作为继续给 ANV/`NMXAccel`/SPIR-V 添加特性的开发待办**。
 
-[Design and milestones](../../design/DESIGN-meteor-lake.md) · [Frame path and validation](120hz-and-zerocopy.md) · [Development tools](../../../tools/README.md)
+目标设备为 Core Ultra 5 125H（`8086:7D55`，Graphics `12.70` / Media `13.00` / Display `14.00`）驱动 `2880 × 1920 @ 120 Hz` 内屏 eDP OLED。
 
-## From PCI discovery to display
+[历史设计记录](../../design/DESIGN-meteor-lake.md) · [帧路径与验证](120hz-and-zerocopy.md) · [开发工具](../../../tools/README.md)
 
-| Milestone | Implemented path | Open acceptance work |
+## 旧栈已验证的硬件能力基线（供原生重构复查硬件真值）
+
+| 里程碑 | 遗留栈已证实的 7D55 硬件事实 | 原生重构去向（见路线图） |
 |---|---|---|
-| M0 | `kernel/IntelXe/xe_platform.cpp` selects the device descriptor. Probe and firmware checks precede queue setup. | Compare cold boots and firmware revisions. |
-| M1 | `IntelXe.cpp` and `xe_core.cpp` manage GPU mappings, GuC queues, per-channel wait wakeup (`xe_waitchan.h`) and direct submission. UMA uses system pages with explicit CPU/GPU ownership. | Root-cause `fallback wakeups` / missed IRQs (`irq_wake`/IRQ filter); qualify and enable `tlb_inring`, `bind_async` and `ANV_UFENCE`; exercise eviction/reset under pressure. |
-| M2 | `user/xemac`, patched ANV and `nullmoth/plugin` connect Vulkan resources to Metal objects. Lazy pipeline/translator init cut `MTLCreateSystemDefaultDevice()` to ~31 ms and first-frame cold start to ~243 ms; shared Tile4 IOSurface carries cross-process layout/sync. | Add system read-only prewarmed `seed.nvpc`/shader cache, out-of-process compiler service (`MTLCompilerService`-style) and direct Rust AIR bitcode decoding to drop the `libLLVM` `.ll` text roundtrip. |
-| M3 | `IntelXeFB` publishes the 2880×1920@120 Hz panel with DPCD backlight, DMC v2.23, HDR readiness, VRAM pool shutdown-stall mitigation, and opt-in 10-bpc eDP direct output (`IntelXeBpc10`). `NMXAccel` submits presents and receives flip completions. | Qualify `nmxaccel_depth=2` to eliminate real-desktop `vbl_miss`, implement `plane_gamma`/CTM (`color_unhandled` → 0), fix VRR TG watermarks, enable PSR2/FBC/DC5-6 for `PC3–PC10`, and replace contiguous `VramPool` with scatter-gather GGTT pages. |
-| M4 | Media GT1 runs hardware H.264/HEVC/AV1 decode and encode via VideoToolbox (`20/20` 1080p AV1 pass, `-24~52%` decode CPU, zero `MESA: warning` stderr). | Validate sustained 4K/multi-stream playback, S0ix media resume, and system-wide cold VideoToolbox registration boundaries. |
+| M0 | `xe_platform.cpp` 与 `mtl_guc_70.bin` / `mtl_huc_gsc.bin` 固件加载已验证 | 仅保留 7D55 硬件初始化与固件加载，剥离 BMG 分支 |
+| M1 | GuC 队列提交、PPGTT/UMA 系统页映射、中断与 `xe_waitchan` 已跑通 | 重构为直接继承 `IOGraphicsAccelerator2` 的单一权威加速内核，彻底移除旁路 `IOService` |
+| M2 | 遗留 `xemac` + ANV + `nullmoth/plugin` 跑通基础桌面与像素测试（已冻结） | **整批替换**：直接实现基于 `MTLIOAccelDevice` 的原生 Metal 与 `AIR Bitcode → NIR → Intel Xe-LPG ISA`（零 Vulkan / 零 ANV / 零 SPIR-V） |
+| M3 | Display 14（`2880×1920@120 Hz`、DPCD 背光、DMC v2.23、10-bpc、Tile4 DPT 直扫）已点亮 | 将 AGDC 并入显示内核并淘汰 `NMXAccel` 夹层，在原生双 Kext 架构上落地真 120 Hz、色彩管线与 PSR2/FBC/DC5-6 |
+| M4 | 7D55 Media GT1 硬件具备 H.264/HEVC/AV1 编解码能力（旧栈依赖 FFmpeg+Vulkan，已冻结） | **整批替换**：先验证系统级 VideoToolbox 自动发现边界，再直驱 VCS/VECS 硬件媒体引擎零拷贝读写 `IOSurface` |
 
-## Read-only inspection
+## 只读运行态核查
 
-Run `bash tools/mtl/xe-mtl.sh status` from the repository root. It needs neither a build bundle nor root. Compare each loaded kernel UUID with its own installed x86_64 binary before attributing observations to a build. `UNKNOWN` means one side is missing or unreadable. `DRIFT` means both were read and differ. The user-space NVMTLDriver disk UUID alone cannot identify the image mapped by WindowServer.
-
-Check the effective `surfvram` mode, import counters and framebuffer capability together. A panel running at 120 Hz can repeatedly scan the previous buffer. Measure fresh flip completions and display interrupts separately. Missing optional sysctls leave an evidence gap on older builds.
-
-Offline host fixtures exercise encoding, layout, timing math and CLI behavior. They cannot establish panel behavior, BMG hardware parity or equivalence to an Apple GPU. Record OS build, driver UUIDs, display mode, power source, workload and sampling interval for each hardware comparison.
+在仓库根目录优先使用 `./hacktion status` 与 `./hacktion counters`（或 `bash intelxe-mtl/tools/mtl/xe-mtl.sh status`），核对加载 Kext UUID、实际翻页与底层硬件计数，严禁以旧合成结果代替实机证据。

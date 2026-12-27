@@ -5,9 +5,9 @@
 ## 1. 本地 `<2s` 极速内循环（零重启优先）
 
 - **增量宿主单测（`<1s`）**：改完代码优先执行 `./hacktion test --changed`，只跑受改动影响的最小宿主单测集合。
-- **用户态零重启热注入（0 sudo / 0 `kmutil` / 0 重启）**：
-  - 纯 `NVMTLDriver` 插件迭代优先走 `plugin-only` 构建 + `./hacktion run --plugin`（经 `nvmtl_interpose.dylib` 进程级热注入验证），跳过 `/Library` 部署与重启；
-  - 若根因或架构升级涉及 `nullmoth/translator/`（Rust）、`mesa/` 补丁或常驻编译/缓存服务，照常按需修改并走对应构建与云端验证，**不被 `plugin-only` 限制思考与改动范围**。
+- **新原生原型优先独立进程验证（0 sudo / 0 `kmutil` / 0 重启）**：
+  - 新原生 Metal（`AIR Bitcode → NIR → Intel Xe-LPG ISA`）、VideoToolbox 自动发现 stub、原生 `IOAccelerator` 原型优先在独立进程/独立测试二进制中闭环验收，不污染当前桌面也不依赖旧栈的 `plugin-only` / `nvmtl_interpose.dylib` 机制；
+  - 旧 `NVMTLDriver` / `nullmoth/translator/`（SPIR-V）/ `mesa/`（ANV）已进入**冻结状态**（仅允许修阻断当前日用的 P0 崩溃或息屏），严禁因旧构建流程便利而继续把新需求往旧栈里塞。
 - **在线轻量体检**：日常状态、真计数器红黑榜与快速门禁统一使用 `./hacktion counters`（`<0.2s` 6 行紧凑快照，支持 `--save`/`--diff`/`--json`）、`./hacktion status`（`<0.3s`）与 `./hacktion gate --fast`（`~3s`）。
 - **低 Token 四源检索工具链（已接入 T3 Code 懒加载 MCP + `~/.local/bin` CLI）**：
   - `codebase-memory`（`codebase-memory-mcp`）：Tree-sitter SQLite 符号与调用图索引（1,489 文件 / 38k+ 节点），定位大文件精准函数行号与调用链；
@@ -27,8 +27,8 @@
 
 | 工作流 | 职责 |
 |---|---|
-| `ci.yml` | `verify-and-host-asan`（ACPI `iasl`/`acpiexec`/`ocvalidate` + 12 探针 + Python 单测 + 全量 C/C++/ObjC `ASAN+UBSan` + `test_xe_mtl.sh`）；`driver-full-matrix`（5 大 Kext + `NVMTLDriver.bundle` + `nvmtl_interpose.dylib` + Vulkan provider + `vtdec` 全量构建与归档） |
-| `toolchain-artifacts.yml` | 云端预编译 `x86_64` Release `libnvmtl_translate.dylib` 及 `MacKernelSDK` / `Vulkan-Headers` 快照推送至滚动 Release `toolchain-cache`，供非翻译器迭代通过 `./hacktion bootstrap --from-github` 秒拉提速（**仅为构建缓存加速，严禁把 `nullmoth/translator/` 或 `mesa/` 当成不可修改的黑盒**） |
+| `ci.yml` | `verify-and-host-asan`（ACPI `iasl`/`acpiexec`/`ocvalidate` + 12 探针 + Python 单测 + 全量 C/C++/ObjC `ASAN+UBSan` + `test_xe_mtl.sh`）；`driver-full-matrix`（存量驱动与新原生构件的构建与归档，随旧栈退场同步精简） |
+| `toolchain-artifacts.yml` | 云端预编译旧栈工具链及 `MacKernelSDK` 快照推送至滚动 Release `toolchain-cache`（仅为构建缓存加速；旧 `libnvmtl_translate.dylib` 与 `Vulkan-Headers` 随原生 Metal 替换后一起退役） |
 | `codeql.yml` | 云端 C/C++ 内核静态安全审计（越界、空指针、未初始化内存） |
 | `release.yml` | 推送 `v*` tag 或手动触发，全量构建并发布分层 Release 与 `SHA256SUMS` |
 

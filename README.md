@@ -6,30 +6,33 @@
 
 ---
 
-## 1. 工程哲学与双主线架构
+## 1. 工程哲学与纯原生重构定调
+
+**架构目标、纯原生重构定调、25G342 实测边界与退出条件统一见[整机 macOS 原生化路线图](docs/native-macos-roadmap.md)。** 本仓唯一目标为 MateBook 14 2024（`8086:7D55`），**不再兼容 BMG 独显、Vulkan/Mesa ANV 主路径、SPIR-V 转译、`NVRM`/`NMXAccel`/`NMXAGDC` 桥接或 `FFmpeg` 媒体包装**；下文记录当前运行中的遗留基线与统一测试入口。
 
 目标是普通 macOS 应用无需特殊启动步骤即可长期稳定使用。先用系统框架复现用户动作，再把结果与本机 SDK、KDK、硬件资料和运行中的驱动计数相互核对。见[整机审计](matebook14-native/docs/native-audit-20261227.md)、[开发工作流](docs/agents/WORKFLOW.md)和[协作说明](docs/agents/ORCHESTRATION.md)。
 
 ```text
 matebook-hackintosh/
-├── .github/                         # GitHub Actions CI / CodeQL / Release / Toolchain 缓存工作流与 PR 模板
-├── AGENTS.md                        # 全工作区精简最高宪法、四源对齐闭环与安全红线
-├── docs/agents/                     # 按需查阅：WORKFLOW.md（构建/CI/攒批重启）与 ORCHESTRATION.md（多模型编排/审校）
+├── .github/                         # GitHub Actions CI / CodeQL / Release 工作流与 PR 模板
+├── AGENTS.md                        # 全工作区精简最高宪法、纯原生单目标定调与安全红线
+├── docs/agents/                     # 按需查阅：CODE_MAP.md、WORKFLOW.md 与 ORCHESTRATION.md
 ├── LICENSE                          # 多组件许可证声明（BSD-2-Clause / MIT / PolyForm-Noncommercial / 上游补丁）
-├── README.md                        # 整机原生架构总览、实测演进与主线规划（本文件）
-├── hacktion                         # 统一只读状态、120 Hz 六层门禁、EDID/色彩审计、离线验证、热注入与基准 CLI
+├── docs/native-macos-roadmap.md      # 整机纯原生架构目标、实测边界与重构验收
+├── README.md                        # 当前基线、实测记录与操作入口
+├── hacktion                         # 统一只读状态、120 Hz 六层门禁、EDID/色彩审计、离线验证与基准 CLI
 ├── fastbuild                        # APFS st_dev-st_ino flock 并发互斥保护的 clang-cache 快速构建包装器
 ├── scripts/                         # 本地研发辅助脚本（如 install-hooks.sh 安装 <2s pre-push 护栏）
-├── intelxe-mtl/                     # [核心模块 1] 原生 Intel Xe GPU/Display 14/NMXAccel/NVMTL/Mesa ANV/VideoToolbox
+├── intelxe-mtl/                     # [核心模块 1] Intel Xe-LPG 7D55 图形/显示/媒体模块（旧 ANV/NMX 栈已冻结，待纯原生双 Kext + MTLIOAccelDevice 替代）
 └── matebook14-native/               # [核心模块 2] 零包袱净树整机平台、FLMHPlatform 1.0、全源码 ACPI 与 120 Hz 评测套件
 ```
 
 ### 对标 `Snapdragon-Hackintosh` 与淘汰旧架构的核心进化对照
 
-| 关键维度 | 旧仓历史做法（已退役） | `Snapdragon-Hackintosh` 参考 | 本仓双主线架构（`intelxe-mtl` + `matebook14-native`） |
+| 关键维度 | 旧仓历史做法（已退役） | `Snapdragon-Hackintosh` 参考 | 本仓演进与原生目标（`intelxe-mtl` + `matebook14-native`） |
 |---|---|---|---|
-| **零拷贝直扫与背光** | FreeBSD `i915`/`XeGfx` 胶水 + `selfsnap` 拷贝 + 遗留 `SSDT-PNLF` | Adreno UBWC 4.0 直绑 DPU | Display 14 原生 **Tile4 + DPT 直扫 + 原子水位线**；`IntelXeFB` 经 eDP DPCD `0x340/0x354` 发布原生亮度，**剔除 `PNLF`**；已合入 DMC v2.23、HDR 与 10-bpc eDP 直出路径 |
-| **GPU 交互升频策略** | 被动等 VBlank 迟到 2 次才升频，400 ms 空闲租约中途塌陷 | `X1EGpuDcvsPolicy` 120 ms 续期 + 50 ms 唤醒 | **`XeMtlSwapLease`**：提交阶段前移 45 ms 唤醒 + 每次翻页续租 120 ms，静止即释放（BMG 路径模块化隔离零回归） |
+| **零拷贝直扫与背光** | FreeBSD `i915`/`XeGfx` 胶水 + `selfsnap` 拷贝 + 遗留 `SSDT-PNLF` | Adreno UBWC 4.0 直绑 DPU | Display 14 原生 **Tile4 + DPT 直扫 + 原子水位线**；`IntelXeFB` 经 eDP DPCD `0x340/0x354` 发布原生亮度，**剔除 `PNLF`**；向含 AGDC 的原生 `IOFramebuffer` 收敛 |
+| **GPU 交互升频策略** | 被动等 VBlank 迟到 2 次才升频，400 ms 空闲租约中途塌陷 | `X1EGpuDcvsPolicy` 120 ms 续期 + 50 ms 唤醒 | **`XeMtlSwapLease`**：提交阶段前移 45 ms 唤醒 + 每次翻页续租 120 ms，静止即释放（仅服务 7D55 原生路径） |
 | **硬件级逐帧观测** | 仅靠应用层回调 FPS，无法区分合成慢、等待慢与翻页丢拍 | `X1EFrameTrace` `hw_frame` `dhw==1` | **`IntelXeFrameTrace`**（256 槽无锁 seqlock 环）分离 $R_{\text{scan}}$ / $R_{\text{flip}}$ 与 `present`/`other` 等待峰值，联动 `nmxaccel_present_window` |
 | **板级代码与仓库纯度** | 5,700+ 行元脚本 + 487 KB 二进制 `DSDT.aml` 入库 | 零固件入库，纯源码驱动与独立 `perf-suite/` | **`matebook14-native` 零二进制入库净树**（`verify.py` 拦截 `.aml/.bin/.efi/\0`）；`FLMHPlatform 1.0.0` 全宿主单测 + 0-stale SMC 原子快照 + 硬件 C-state 直读 |
 | **120 Hz 与像素门禁** | 宽松帧率区间、无像素确定性回归 | 90 Hz 毛玻璃拖窗 + M1 Max golden `21/21` | **120 Hz (`8.333 ms`) `native_window_drag`** + **自包含 `21/21` Metal/CoreImage/CARenderer 像素契约** + **EDID/ICC v4.3 色彩核验** |
