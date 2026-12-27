@@ -60,7 +60,7 @@
     XeMTLTexture *t=[XeMTLTexture new];
     t.linear=[self reserve:textureLayout(d).size resource:t];
     if (!t.linear) return nil;
-    t.side=d.width;
+    t.side=d.width; t.layers=d.textureType==MTLTextureTypeCube ? 6 : d.depth==8 ? 8 : 0;
     t.usage=d.usage;
     t.format=d.pixelFormat;
     return (id)t;

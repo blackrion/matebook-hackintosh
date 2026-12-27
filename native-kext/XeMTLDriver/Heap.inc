@@ -56,8 +56,11 @@ static MTLSizeAndAlign textureLayout(MTLTextureDescriptor *d) {
         d.usage==(MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite);
     BOOL rt=d.textureType==MTLTextureType2D && d.arrayLength==1 && d.width==256 &&
         d.usage==MTLTextureUsageRenderTarget;
-    BOOL valid=(array || rt) && d.pixelFormat==MTLPixelFormatBGRA8Unorm &&
-        d.height==d.width && d.depth==1 && d.sampleCount==1 && d.mipmapLevelCount==1 &&
+    BOOL volume=d.width==64 && d.arrayLength==1 &&
+        ((d.textureType==MTLTextureType3D && d.depth==8) || (d.textureType==MTLTextureTypeCube && d.depth==1)) &&
+        d.usage==(MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite);
+    BOOL valid=(volume || ((array || rt) && d.depth==1)) && d.pixelFormat==MTLPixelFormatBGRA8Unorm &&
+        d.height==d.width && d.sampleCount==1 && d.mipmapLevelCount==1 &&
         d.storageMode==MTLStorageModeShared && d.cpuCacheMode==MTLCPUCacheModeDefaultCache;
-    return (MTLSizeAndAlign){valid ? 262144u : 0u,4096};
+    return (MTLSizeAndAlign){valid ? (volume ? 131072u : 262144u) : 0u,4096};
 }

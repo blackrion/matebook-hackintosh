@@ -14,7 +14,8 @@ typedef struct {
     void *second, *depth;
     XeIndexed draws[2];
     unsigned count;
-    bool sky, hdr, quartz, array;
+    bool sky, hdr, quartz, array, analytic;
+    unsigned layers;
     const void *indirect;
     const nm_render_program *resolve;
     const void *sdf, *glassUniforms, *opacity;
@@ -23,6 +24,10 @@ typedef struct {
 } XeDraw;
 
 enum { XeGlassTarget = 0xe2000, XeGlassSync = 0x19000, XeMSAATarget = 0x120000 };
+static inline uint64_t argumentVA(unsigned index) {
+    return index ? 0x203000000ull : 0x102000000ull;
+}
+size_t xeVolume(uint8_t *, const nm_render_program *, bool);
 size_t xeMSAA(uint8_t *, const nm_render_program *, bool);
 size_t xeGlass(uint8_t *, const nm_render_program *, const XeDraw *);
 enum { XeHDRTarget = 0x60000, XeQuartzTarget = 0x50000 };
@@ -38,7 +43,7 @@ typedef struct {
 typedef struct {
     bool (*blit)(XeBinding, XeBinding, unsigned rows, bool srcTile, bool dstTile);
     bool (*available)(void);
-    bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding[3], unsigned groups, const void *indirect);
+    bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding[3], unsigned groups, unsigned layers, const void *indirect);
     bool (*render)(const nm_render_program *, void *pixels, bool tile4, const XeDraw *);
     kern_return_t (*handshake)(XeIdentity *);
     kern_return_t (*exchange)(const XePacket *);

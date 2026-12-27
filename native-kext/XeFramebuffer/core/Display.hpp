@@ -22,6 +22,7 @@ class DisplayPipe {
     Flip ring[4]{};
     unsigned head = 0, count = 0;
     uint64_t lastVbl = 0, lastID = 0, lastTarget = 0;
+    bool delayed=false;
     uint64_t misses = 0, late = 0;
 public:
     bool enqueueFlip(const PanelMode &, uint64_t id, uint64_t target);
@@ -29,6 +30,7 @@ public:
     uint64_t vblank(uint64_t sequence);
     uint64_t vbl_miss() const { return misses; }
     uint64_t late_prod() const { return late; }
+    bool latchedLate() const { return delayed; }
     unsigned pending() const { return count; }
 };
 }

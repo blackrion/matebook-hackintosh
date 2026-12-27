@@ -1,13 +1,56 @@
-# Stage 1.3p · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3q · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（含 Stage 1.2q，基线 d510ba7）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（含 Stage 1.2r，基线 74de590）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3q · Wave 18 · 体积纹理、立方体、A64 与解析 SDF
+
+[标准 API 测试](tests/Wave18.inc) 通过原型设备工厂和现役 IntelXe type 0 提交到 8086:7D55。
+每次 user fence 超时为 2 秒。仅覆盖下列固定形状、着色器与资源布局。
+
+| 真机路径 | 精确回读 |
+|---|---|
+| 64×64×8 BGRA8 3D，CCS0 写、RCS0 sample/read | 256² 输出 65536/65536，层掩码 0xff |
+| 64×64×6 BGRA8 Cube，CCS0 写、RCS0 sample/read | 256² 输出 65536/65536，面掩码 0x3f |
+| CCS0 arg_scale，64×64 线程 | FP32 4096/4096，max_err=0 |
+| [QuartzCore 原版 glass_background_sdf_lph](tests/Wave16.inc)，FS 64912 B | RCS0 三次各 65536/65536，重复差异 0，换底图变化 65536 |
+
+[Argument Encoder](XeMTLDriver/Arguments.inc) 仅支持 buffer(0) 的一个 24 B AIR64 记录，
+对齐 8 B。指针、count、scale 偏移为 0/8/16/20。用 useResource 声明一读一写，
+提交时核对对象身份、范围和地址高位，在私有 VM 中映射到 0x102000000 与 0x203000000，
+并快照参数。测试含非零偏移及篡改高位拒绝。地址仅在该次提交中有效。
+SDF 使用系统库摘要校验、48 B 解析参数和 224 B GlassBackgroundUniforms，
+覆盖整屏内部模式，未覆盖复杂边缘或 WindowServer 合成。热命中测量同一 PSO 的九次查询，
+本轮真机首次 17.624 µs、中位 2.546 µs、最大 17.624 µs，不含 GPU 执行时间。
+
+完整回归 29/29，跨进程恢复 17 个渲染管线和 14 个计算内核。各段对照同一启动基线，
+stall/hang/missed_irq/dispatch_faults 保持 0/1/0/0x22，四项 Δ 均为 0。粘滞位无法排除
+同位重复触发。依赖白名单与进程映像检查通过。双模式各 2868/2868 个虚表槽，零纯虚引用，
+START=0 和 START=1 的 XeGraphics/XeFramebuffer 导入分别为 714/398、731/410。
+仓库单测 7/7。复验命令见下方 Wave 17，运行前须重新确认本次启动的粘滞位。
+
+### 双管线与面板策略（仅离线）
+
+[DualDisplay](XeFramebuffer/core/DualDisplay.cpp) 将 Pipe A 和 Pipe B 事件分开串行化。
+Pipe B 模拟 DP/HDMI，采用 50 ms 去抖假设，检查数字 EDID 1.3/1.4 长度、各块校验和及
+首个逐行基础 DTD。扩展块不参与选模。断连使旧代完成失效，拒绝坏 EDID 和链路失败。
+[并发测试](tests/dual.cpp) 每轮在连接与断开阶段各翻 30 帧，100 轮合计 6000/6000。
+内屏按 798718757 Hz 像素时钟推导周期 8333346 ns，注入 ±100 ns 间隔偏差，
+峰值 100 ns，正常段零 miss。另注入一次迟到，late_prod、late_flip、vbl_miss 各增 1。
+FbCounters 追加 late_flip、intervals、jitter_ns 三项，后两者为样本数与绝对偏差总和。
+ASan+UBSan、TSan 分开运行，系统分配器 leaks 为零。
+
+按 [i915 intel_fbc.c](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/display/intel_fbc.c)
+的格式检查与 BSpec 50422 互斥规则，Display 14 保持 RGB10A2 时禁用 FBC。
+仅不透明 BGRA8 且其他条件满足时可列为候选。选择更新期间排除 FBC，接收端就绪才选择 PSR2，
+切换先经过 Off。没有降低内屏位深，也没有写寄存器。HPD、链路训练、FBC、PSR2 和实机
+120 Hz 锁存仍待独立验证。默认 START=0，USB 目录仅用于离线预检。
 
 ## 1.3p · Wave 17 · 特化、数组、间接执行与共享堆
 

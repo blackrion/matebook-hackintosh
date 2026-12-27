@@ -41,6 +41,7 @@ uint64_t DisplayPipe::vblank(uint64_t sequence) {
     lastVbl = sequence;
     const auto &first = ring[head];
     if (!count || !first.ready || first.target > sequence) return 0;
+    delayed=first.target<sequence;
     head = (head + 1) % 4;
     --count;
     return first.id;

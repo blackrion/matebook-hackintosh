@@ -79,7 +79,7 @@
         self.cb.invalid = YES;
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {
-    if ([self canEncode] && !_draw.count && i == 1 && n == 224 && bytes)
+    if ([self canEncode] && !_draw.count && i == 1 && (n == 224 || n == 272) && bytes)
         _glassUniforms = [NSData dataWithBytes:bytes length:n];
     else if ([self canEncode] && !_draw.count && i == 6 && n == 2 && bytes)
         _opacity = [NSData dataWithBytes:bytes length:n];
@@ -97,7 +97,7 @@
         if (i == 3) _background = (XeMTLTexture *)t;
         else _sdf = (XeMTLTexture *)t;
     } else if ([self canEncode] && !_draw.count && !i && [t isMemberOfClass:XeMTLTexture.class] &&
-        (((XeMTLTexture *)t).rgba || t.arrayLength==4))
+        (((XeMTLTexture *)t).rgba || ((XeMTLTexture *)t).layers || t.arrayLength==4))
         _source = (XeMTLTexture *)t;
     else
         self.cb.invalid = YES;
@@ -116,7 +116,7 @@
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o {
     if (![b isMemberOfClass:XeMTLBuffer.class] || o%4 || o>b.length || b.length-o<16 ||
-        !_state || !_state->_array) { self.cb.invalid=YES; return; }
+        !_state || !_state->_array || _state->_layers) { self.cb.invalid=YES; return; }
     _indirect=(id)b;
     _argumentOffset=o;
     [self drawPrimitives:type vertexStart:0 vertexCount:4];
@@ -127,7 +127,8 @@
         if (![self canEncode] || !_state || !_state->_program || _state->_program->multisample != _multisample ||
             _target.format != _state->_format || _second || _stencil || _depthState || first ||
             _draw.width != 256 || _draw.height != 256 || _source || _sampler || _vb[0] || _vb[1] ||
-            _vertex || _clip || _mip || glass != !!_background || glass != !!_sdf ||
+            _vertex || _clip || _mip || glass != !!_background || (glass && !_state->_analytic) != !!_sdf ||
+            (glass && _glassUniforms.length!=(_state->_analytic ? 272u : 224u)) ||
             glass != !!_glassUniforms || glass != !!_opacity ||
             (glass ? (type != MTLPrimitiveTypeTriangleStrip || n != 4) :
                      (type != MTLPrimitiveTypeTriangle || n != 3))) {
@@ -154,11 +155,11 @@
     }
     if (![self canEncode] || !_state || !_state->_program || _state->_stencil || _state->_mrt || _second || _depthState ||
         _state->_format != _target.format || first ||
-        (_state->_array != (_source.arrayLength==4)) ||
+        _state->_layers!=_source.layers || (_state->_array != (_source.layers || _source.arrayLength==4)) ||
         ((_state->_array || _state->_hdr || _state->_quartz) ?
           (type != MTLPrimitiveTypeTriangleStrip || n != 4 || _draw.width != 256 || _draw.height != 256) :
           (type != MTLPrimitiveTypeTriangle || n != 3)) ||
-        (_source && (_source.width != (_state->_hdr ? 64 : _state->_quartz ? 256 : 128) ||
+        (_source && (_source.width != (_state->_hdr || _state->_layers ? 64 : _state->_quartz ? 256 : 128) ||
                      _source.format != (_state->_array ? MTLPixelFormatBGRA8Unorm : _state->_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm))) ||
         _state->_hdr != _sampler.linearMip || _state->_quartz != !!_mip ||
         _state->_program->sampled != !!_source || (!!_source && !_state->_quartz) != !!_sampler || _state->_uniforms != !!_vertex ||
@@ -175,10 +176,11 @@
         d.resolve = self->_state->_resolve;
         d.texture = (self->_background ?: self->_source).rgba.bytes;
         if (self->_state->_array) {
-            d.array=true;
+            d.array=true; d.layers=self->_state->_layers;
             d.texture=self->_source.linear;
             if (self->_indirect) d.indirect=(uint8_t *)self->_indirect.contents+self->_argumentOffset;
         }
+        d.analytic=self->_state->_analytic;
         d.sdf = self->_sdf.rgba.bytes;
         d.glassUniforms = self->_glassUniforms.bytes;
         d.opacity = self->_opacity.bytes;

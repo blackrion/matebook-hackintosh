@@ -82,12 +82,27 @@ XE_METAL_CLASS(_MTLRenderPipelineState, _MTLAllocation, MTLRenderPipelineState, 
                                         swizzle:(MTLTextureSwizzleChannels)swizzle { return nil; }
 @end
 
+static id<MTLArgumentEncoder> makeEncoder(void);
+static BOOL argumentLayout(const nm_air_module_t *m) {
+    if (m->arg_count!=2 || m->args[1].kind!=NM_ARG_THREAD_POSITION_IN_GRID) return NO;
+    const nm_air_arg_t *a=m->args;
+    if (!a->indirect_buffer || a->writable || a->buffer_index || a->buffer_size!=24 ||
+        a->buffer_align!=8 || a->field_count!=4) return NO;
+    unsigned offsets[]={0,8,16,20};
+    for (unsigned i=0;i<4;i++)
+        if (a->fields[i].id!=i || a->fields[i].offset!=offsets[i] ||
+            a->fields[i].pointer!=(i<2) || a->fields[i].size!=(i<2 ? 8u : 4u)) return NO;
+    return YES;
+}
 @implementation XeMTLFunction {
 @public
     nm_air_module_t _air;
     BOOL _system;
     NSData *_bitcode, *_key, *_values;
     nm_specialization _spec;
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)i {
+    return !i && [self.name isEqual:@"arg_scale"] && argumentLayout(&_air) ? makeEncoder() : nil;
 }
 - (void)dealloc { nm_air_module_dispose(&_air); }
 - (NSString *)name { return @(_air.kernel_name); }
@@ -135,7 +150,8 @@ static NSData *digest(NSData *data) {
 @public
     NSData *_code;
     NSUInteger _width;
-    BOOL _array, _atomic, _ci, _mps;
+    uint8_t _layers;
+    BOOL _arguments, _array, _atomic, _ci, _mps;
     nm_intel_cs_binary_t *_kernel;
 }
 - (void)dealloc {
@@ -157,7 +173,8 @@ static NSData *digest(NSData *data) {
     MTLPixelFormat _format;
     NSData *_storage;
     struct intel_device_info *_dev;
-    BOOL _array, _uniforms, _sky, _mrt, _stencil, _maskWrite, _hdr, _quartz;
+    uint8_t _layers;
+    BOOL _analytic, _array, _uniforms, _sky, _mrt, _stencil, _maskWrite, _hdr, _quartz;
 }
 - (void)dealloc {
     if (_resolve) { nm_render_dispose(_resolve); free(_resolve); }
@@ -280,7 +297,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         NSString *name = @(f->name);
         if (apple && ![name isEqual:@"SimpleVertex"] && ![name isEqual:@"SimpleTextureFragment"]) continue;
         if (quartz && ![name isEqual:@"read_surf_vert"] && ![name isEqual:@"read_surf_frag"] &&
-            ![name isEqual:@"glass_background_no_bleed_lph"]) continue;
+            ![name isEqual:@"glass_background_no_bleed_lph"] && ![name isEqual:@"glass_background_sdf_lph"]) continue;
         if (mps && ![name isEqual:@"batchNormSimpleBufferCopy"] && ![name isEqual:@"batchNormSimpleBufferFillFloat"]) continue;
         if (ci && ![name isEqual:@"convert_rgb8_to_rgba8_texture"]) continue;
         XeMTLFunction *fn = [XeMTLFunction new];
@@ -311,7 +328,9 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Expected Xe kernel");
     nm_metallib_fn_t input = {.stage=NM_AIR_STAGE_KERNEL, .name=kernel->_air.kernel_name,
         .bitcode=kernel->_bitcode.bytes, .bitcode_size=kernel->_bitcode.length};
-    BOOL array=[fn.name isEqual:@"array_write"];
+    unsigned layers=[fn.name isEqual:@"cube_write"] ? 6 : [fn.name isEqual:@"volume_write"] ? 8 : 0;
+    BOOL array=layers || [fn.name isEqual:@"array_write"];
+    BOOL arguments=[fn.name isEqual:@"arg_scale"] && argumentLayout(&kernel->_air);
     BOOL fc=[fn.name isEqual:@"specialize"] && kernel->_air.specialization;
     BOOL storage=array || [fn.name isEqual:@"write_2d"], reduce=[fn.name isEqual:@"slm_reduce"];
     BOOL ci=kernel->_system && [fn.name isEqual:@"convert_rgb8_to_rgba8_texture"];
@@ -328,12 +347,12 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_code = [NSData dataWithBytes:bin.binary length:bin.binary_size];
     state->_width = bin.simd_size;
     state->_atomic = atomic;
-    state->_array = array;
+    state->_array = array; state->_layers=layers; state->_arguments=arguments;
     state->_ci = ci;
     state->_mps = kernel->_system && ([fn.name isEqual:@"batchNormSimpleBufferCopy"] || [fn.name isEqual:@"batchNormSimpleBufferFillFloat"]);
-    if ((fc || [fn.name isEqual:@"simdgroup_ops"] || [fn.name isEqual:@"vec_add"] || reduce || storage || ci || atomic || state->_mps) &&
+    if ((arguments || fc || [fn.name isEqual:@"simdgroup_ops"] || [fn.name isEqual:@"vec_add"] || reduce || storage || ci || atomic || state->_mps) &&
         (reduce ? bin.shared_bytes==256 && bin.uses_barrier && bin.threads_per_tg>=2 :
-                  !bin.shared_bytes && !bin.uses_barrier) && bin.num_buffers==(storage?0u:ci?2u:fc?1u:3u) && (state->_kernel = malloc(sizeof(bin))))
+                  !bin.shared_bytes && !bin.uses_barrier) && bin.num_buffers==(storage?0u:ci?2u:(fc || arguments)?1u:3u) && (state->_kernel = malloc(sizeof(bin))))
         *state->_kernel = bin;
     else nm_intel_cs_binary_dispose(&bin);
     return state;
@@ -351,11 +370,14 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     BOOL quartz=vs->_system && fs->_system && [vs.name isEqual:@"read_surf_vert"] && [fs.name isEqual:@"read_surf_frag"];
     if ((hdr != (a.pixelFormat==MTLPixelFormatRGBA16Float)) || (hdr && blend) ||
         (quartz && (!blend || a.pixelFormat!=MTLPixelFormatBGRA8Unorm))) return nil;
-    BOOL array = [vs.name isEqual:@"array_vs"] && [fs.name isEqual:@"array_fs"];
-    if (array && (!fs->_air.specialization || blend || a.pixelFormat!=MTLPixelFormatBGRA8Unorm)) return nil;
+    unsigned layers=[vs.name isEqual:@"quad_vs"] ?
+        ([fs.name isEqual:@"cube_fs"] ? 6 : [fs.name isEqual:@"volume_fs"] ? 8 : 0) : 0;
+    BOOL array = layers || ([vs.name isEqual:@"array_vs"] && [fs.name isEqual:@"array_fs"]);
+    if (array && ((!layers && !fs->_air.specialization) || blend || a.pixelFormat!=MTLPixelFormatBGRA8Unorm)) return nil;
     BOOL edge = [vs.name isEqual:@"edge_vs"] && [fs.name isEqual:@"edge_fs"];
-    BOOL glass = fs->_system && [vs.name isEqual:@"glass_vs"] &&
-                 [fs.name isEqual:@"glass_background_no_bleed_lph"];
+    BOOL analytic=fs->_system && [vs.name isEqual:@"sdf_vs"] && [fs.name isEqual:@"glass_background_sdf_lph"];
+    BOOL glass = analytic || (fs->_system && [vs.name isEqual:@"glass_vs"] &&
+                 [fs.name isEqual:@"glass_background_no_bleed_lph"]);
     if (desc.rasterSampleCount != (edge ? 4u : 1u) ||
         ((edge || glass) && (blend || a.pixelFormat != MTLPixelFormatBGRA8Unorm ||
          a.writeMask != MTLColorWriteMaskAll || vs->_air.arg_count != 1 ||
@@ -395,16 +417,16 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     nm_air_module_t fragment = fs->_air;
     nm_air_arg_t args[7];
     if (glass) {
-        if (fragment.arg_count != 7 || fragment.helper_count != 1 || vs->_air.varying_count != 2 ||
+        if (fragment.arg_count != (analytic?6u:7u) || fragment.helper_count != (analytic?4u:1u) || vs->_air.varying_count != 2 ||
             fragment.args[0].kind != NM_ARG_POSITION) return nil;
-        memcpy(args, fragment.args, sizeof(args));
+        memcpy(args, fragment.args, fragment.arg_count*sizeof(*args));
         fragment.args = args;
         for (unsigned i = 0; i < 2; ++i) {
             if (args[1+i].kind != NM_ARG_VARYING || strcmp(vs->_air.outputs[i], args[1+i].semantic) ||
-                args[3+i].kind != NM_ARG_TEXTURE || args[3+i].buffer_index != 3+i || args[3+i].writable ||
-                args[5+i].kind != NM_ARG_BUFFER || args[5+i].buffer_index != (i ? 6u : 1u) ||
-                args[5+i].writable) return nil;
-            args[3+i].buffer_index = i;
+                ((!analytic || !i) && (args[3+i].kind != NM_ARG_TEXTURE || args[3+i].buffer_index != 3+i || args[3+i].writable)) ||
+                args[(analytic?4:5)+i].kind != NM_ARG_BUFFER || args[(analytic?4:5)+i].buffer_index != (i ? 6u : 1u) ||
+                args[(analytic?4:5)+i].writable) return nil;
+            if (!analytic || !i) args[3+i].buffer_index = i;
         }
     }
     if (edge) {
@@ -426,7 +448,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     }
     if ((!disk && !nm_compile_render_options(&vs->_air,&fragment,false,edge,glass,&p)) ||
         p.multisample != edge || p.dual_texture != glass ||
-        (glass && p.fs.base.program_size != 30400) ||
+        (glass && p.fs.base.program_size != (analytic?64912u:30400u)) ||
         p.dev->pci_device_id != 0x7d55 || p.dev->platform != INTEL_PLATFORM_MTL_H ||
         p.vs.base.dispatch_mode != INTEL_DISPATCH_MODE_SIMD8 || !p.fs.dispatch_16) {
         nm_render_dispose(&p);
@@ -451,6 +473,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_format = a.pixelFormat;
     state->_uniforms = [vs.name isEqual:@"composite_vs"] && [fs.name isEqual:@"composite_fs"];
     state->_stencil=stencil; state->_maskWrite=stencil && !a.writeMask;
+    state->_layers=layers; state->_analytic=analytic;
     state->_array=array; state->_hdr=hdr; state->_quartz=quartz; state->_sky=sky; state->_mrt=mrt;
     BOOL textured = quartz || sky || state->_uniforms || ([vs.name isEqual:@"tex_vs"] && [fs.name isEqual:@"tex_fs"]);
     BOOL triangle = [vs.name isEqual:@"tri_vs"] && [fs.name isEqual:@"tri_fs"];

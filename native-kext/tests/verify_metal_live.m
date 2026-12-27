@@ -241,6 +241,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 
 #include "Wave16.inc"
 #include "Wave17.inc"
+#include "Wave18.inc"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -251,7 +252,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        NSArray *stages=@[@"offline",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
+        NSArray *stages=@[@"offline",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
                            @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"relay",@"mrt",@"slm",@"storage",@"sky"];
         CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
         BOOL live = strcmp(argv[2],"offline") != 0;
@@ -261,6 +262,10 @@ int main(int argc, char **argv) {
         CHECK(d);
         id<MTLCommandQueue> q = [d newCommandQueue];
         if (!live || !strcmp(argv[2],"constants")) CHECK(!constants(d,q,nil,live));
+        if (!live || !strcmp(argv[2],"volume")) CHECK(!volumeTest(d,q,live,NO));
+        if (!live || !strcmp(argv[2],"cube")) CHECK(!volumeTest(d,q,live,YES));
+        if (!live || !strcmp(argv[2],"arguments")) CHECK(!argumentsTest(d,q,live));
+        if (!live || !strcmp(argv[2],"sdf")) CHECK(!edgeGlass(d,q,live,YES,YES));
         if (!live || !strcmp(argv[2],"array")) CHECK(!layered(d,q,nil,live,NO));
         if (!live || !strcmp(argv[2],"indirect")) CHECK(!layered(d,q,nil,live,YES));
         if (!live || !strcmp(argv[2],"heap")) CHECK(!heapTest(d,q,live));
@@ -279,8 +284,8 @@ int main(int argc, char **argv) {
         [active endEncoding];
         [unfinished waitUntilCompleted];
         CHECK(unfinished.status == MTLCommandBufferStatusError);
-        if (!live || !strcmp(argv[2],"msaa")) CHECK(!edgeGlass(d,q,live,NO));
-        if (!live || !strcmp(argv[2],"glass")) CHECK(!edgeGlass(d,q,live,YES));
+        if (!live || !strcmp(argv[2],"msaa")) CHECK(!edgeGlass(d,q,live,NO,NO));
+        if (!live || !strcmp(argv[2],"glass")) CHECK(!edgeGlass(d,q,live,YES,NO));
         if (!live || !strcmp(argv[2],"simd16")) CHECK(!simdgroup(d,q,live,16));
         if (!strcmp(argv[2],"simd32")) CHECK(!simdgroup(d,q,live,32));
         if (!live || !strcmp(argv[2],"hdr")) CHECK(!quad(d,q,live,YES));

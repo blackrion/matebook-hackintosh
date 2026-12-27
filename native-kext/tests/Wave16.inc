@@ -68,12 +68,12 @@ _Static_assert(sizeof(glass_uniforms)==224 && offsetof(glass_uniforms,color_matr
                offsetof(glass_uniforms,face_opacity)==182 && offsetof(glass_uniforms,complex_refraction)==208,
                "GlassBackgroundUniforms ABI");
 
-static int edgeGlass(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL glass) {
+static int edgeGlass(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL glass, BOOL analytic) {
     id<MTLLibrary> lib = library(d, @"msaa4x");
     id<MTLLibrary> fs = glass ? library(d, @"/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib") : lib;
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:glass ? @"glass_vs" : @"edge_vs"];
-    pd.fragmentFunction = [fs newFunctionWithName:glass ? @"glass_background_no_bleed_lph" : @"edge_fs"];
+    pd.vertexFunction = [lib newFunctionWithName:analytic ? @"sdf_vs" : glass ? @"glass_vs" : @"edge_vs"];
+    pd.fragmentFunction = [fs newFunctionWithName:analytic ? @"glass_background_sdf_lph" : glass ? @"glass_background_no_bleed_lph" : @"edge_fs"];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     pd.rasterSampleCount = glass ? 4 : 1;
     CHECK(![d newRenderPipelineStateWithDescriptor:pd error:NULL]);
@@ -83,9 +83,24 @@ static int edgeGlass(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL gla
     uint64_t start=now();
     id<MTLRenderPipelineState> hot = [d newRenderPipelineStateWithDescriptor:pd error:NULL];
     uint64_t elapsed=now()-start;
+    if (analytic) {
+        CHECK(hot==p);
+        uint64_t samples[9]={elapsed};
+        for (unsigned i=1;i<9;i++) {
+            start=now();
+            hot=[d newRenderPipelineStateWithDescriptor:pd error:NULL];
+            uint64_t ns=now()-start;
+            CHECK(hot==p);
+            unsigned j=i;
+            while (j && samples[j-1]>ns) { samples[j]=samples[j-1]; --j; }
+            samples[j]=ns;
+        }
+        printf("SDF hot PSO first=%llu ns median=%llu ns max=%llu ns\n",elapsed,samples[4],samples[8]);
+        elapsed=samples[4];
+    }
     NSUInteger size=[(id<XeISA>)p xeCode:MTLFunctionTypeFragment].length;
-    printf("%s FS=%lu B memory hit=%llu ns\n",glass?"glass_background_no_bleed_lph":"MSAA",size,elapsed);
-    CHECK(hot==p && (!glass || (size==30400 && elapsed<50000)));
+    printf("%s FS=%lu B memory hit=%llu ns\n",analytic?"glass_background_sdf_lph":glass?"glass_background_no_bleed_lph":"MSAA",size,elapsed);
+    CHECK(hot==p && (!glass || (size==(analytic?64912u:30400u) && elapsed<50000)));
     NSDictionary *props = @{(id)kIOSurfaceWidth:@256, (id)kIOSurfaceHeight:@256,
         (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@1024,
         (id)kIOSurfacePixelFormat:@(0x42475241)};
@@ -163,8 +178,13 @@ static int edgeGlass(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL gla
             [bg replaceRegion:MTLRegionMake2D(0,0,256,256) mipmapLevel:0 withBytes:rgba bytesPerRow:1024];
             [sdf replaceRegion:MTLRegionMake2D(0,0,256,256) mipmapLevel:0 withBytes:field bytesPerRow:2048];
             [e setFragmentTexture:bg atIndex:3];
-            [e setFragmentTexture:sdf atIndex:4];
-            [e setFragmentBytes:&u length:sizeof(u) atIndex:1];
+            if (analytic) {
+                struct { float params[12]; glass_uniforms glass; } block={{2,2,0,0,1,0,0,1},u};
+                [e setFragmentBytes:&block length:sizeof(block) atIndex:1];
+            } else {
+                [e setFragmentTexture:sdf atIndex:4];
+                [e setFragmentBytes:&u length:sizeof(u) atIndex:1];
+            }
             [e setFragmentBytes:&opacity length:sizeof(opacity) atIndex:6];
         }
         [e drawPrimitives:glass ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle

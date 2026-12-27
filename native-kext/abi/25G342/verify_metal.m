@@ -161,7 +161,7 @@ int main(int argc, const char **argv) {
             CHECK(cls && protocol && [NSBundle bundleForClass:cls] == bundle);
             CHECK(class_conformsToProtocol(cls, protocol));
             NSDictionary *extra = @{@"MTLLibrary": @8, @"MTLFunction": @(sizeof(nm_air_module_t)+32+sizeof(nm_specialization)),
-                                    @"MTLComputePipelineState": @32, @"MTLRenderPipelineState": @72};
+                                    @"MTLComputePipelineState": @32, @"MTLRenderPipelineState": @80};
             CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue] + [extra[api] unsignedIntegerValue]);
             Class cursor = class_getSuperclass(cls);
             CHECK(class_getInstanceSize(cursor) == [chain[1] unsignedIntegerValue]);
@@ -182,6 +182,7 @@ int main(int argc, const char **argv) {
             @"MTLCommandQueue": @[@"commandBuffer"],
             @"MTLCommandBuffer": @[@"computeCommandEncoder", @"renderCommandEncoderWithDescriptor:",
                                    @"commit", @"waitUntilCompleted", @"status", @"error"],
+            @"MTLArgumentEncoder": @[@"setArgumentBuffer:offset:", @"setBuffer:offset:atIndex:", @"constantDataAtIndex:", @"encodedLength", @"alignment"],
             @"MTLBuffer": @[@"contents", @"length"],
             @"MTLTexture": @[@"sampleCount", @"textureType", @"iosurface", @"pixelFormat", @"width", @"height"],
             @"MTLComputeCommandEncoder": @[@"setComputePipelineState:", @"setBuffer:offset:atIndex:",
@@ -199,7 +200,7 @@ int main(int argc, const char **argv) {
                 struct objc_method_description desc = protocol_getMethodDescription(proto, sel, YES, YES);
                 CHECK(method && desc.types && !strcmp(desc.types, method_getTypeEncoding(method)));
             }
-            if ([api hasSuffix:@"Encoder"]) CHECK(class_getInstanceMethod(cls, @selector(endEncoding)));
+            if ([api hasSuffix:@"CommandEncoder"]) CHECK(class_getInstanceMethod(cls, @selector(endEncoding)));
         }
         CHECK(!compileFixtures(xe));
         puts("DSC IOAccelerator symbols, XeMTLDevice, 8 overrides and null port rejection verified");

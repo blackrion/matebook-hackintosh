@@ -86,6 +86,6 @@ int main() {
     exercise(xe::graphicsCounters, {"dispatch_faults","missed_irq","fallback_wakeups",
                                    "tlb_rt_us","rc6_transitions","mc6_transitions","hang","reset","banned_clients"});
     exercise(xe::fbCounters, {"vbl_miss","steady_miss","late_prod","psr2_entries",
-                             "fbc_active","bpc10_active"});
-    puts("XeCounters: 15/15 exact, four writers, coherent snapshots, saturation passed");
+                             "fbc_active","bpc10_active","late_flip","intervals","jitter_ns"});
+    puts("XeCounters: 18/18 exact, four writers, coherent snapshots, saturation passed");
 }

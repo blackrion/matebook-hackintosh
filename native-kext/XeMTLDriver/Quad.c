@@ -6,20 +6,31 @@
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "xe_submit/xe_live.h"
 #pragma clang diagnostic pop
-#ifdef NM_HDR
+#if defined(NM_HDR) || defined(NM_VOLUME)
 #define NM_TEXTURE_SIDE 64
 #else
 #define NM_TEXTURE_SIDE 256
 #endif
 #include "xe_submit/render_batch.h"
-#if defined(NM_GLASS)
+#if defined(NM_VOLUME)
+_Static_assert(TEX==65536 && RT==0x30000 && STATE==12288 && SYNC==16384,"volume layout");
+size_t xeVolume(uint8_t *mem, const nm_render_program *p, bool cube) {
+    if (p) return build_batch(mem,p,false,cube ? CUBE : VOLUME,NULL,NULL);
+    struct intel_device_info info={0};
+    if (!intel_get_device_info_for_build(0x7d55,&info)) return 0;
+    info.mem_alignment=4096;
+    struct isl_device dev={0};
+    isl_device_init(&dev,&info);
+    return volume_surface(&dev,mem+STATE,cube,true);
+}
+#elif defined(NM_GLASS)
 _Static_assert(RT == XeGlassTarget && SYNC == XeGlassSync, "Glass binding");
 _Static_assert(BASE+SYNC+4096 <= NM_DUAL_BUFFER_VA(1) && NM_DUAL_BUFFER_VA(6)+2 <= BASE+TEX,
                "Glass constants");
 size_t xeGlass(uint8_t *mem, const nm_render_program *p, const XeDraw *draw) {
     memcpy(mem + TEX, draw->texture, RT_BYTES);
-    memcpy(mem + UPPER_TEX, draw->sdf, 2 * RT_BYTES);
-    memcpy(mem + (NM_DUAL_BUFFER_VA(1) - BASE), draw->glassUniforms, 224);
+    if (!draw->analytic) memcpy(mem + UPPER_TEX, draw->sdf, 2 * RT_BYTES);
+    memcpy(mem + (NM_DUAL_BUFFER_VA(1) - BASE), draw->glassUniforms, draw->analytic ? 272 : 224);
     memcpy(mem + (NM_DUAL_BUFFER_VA(6) - BASE), draw->opacity, 2);
     return build_batch(mem, p, false, GLASS, NULL, NULL);
 }

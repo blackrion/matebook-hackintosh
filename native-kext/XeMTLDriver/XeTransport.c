@@ -42,19 +42,21 @@ static uint64_t address(unsigned i, bool mrt, unsigned target) { return BASE + t
 typedef struct { unsigned rows; bool srcTile, dstTile; } XeCopy;
 
 static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, unsigned groups,
-                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, const void *indirect) {
-    bool array=cs && !cs->num_buffers && groups==4;
+                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect) {
+    bool array=cs && !cs->num_buffers && (groups==4 || layers);
+    bool arguments=cs && cs->num_buffers==1 && cs->local_size[0]==64;
     bool sampleArray=draw && draw->array;
     bool ok = false, mapped = false;
     bool mrt = draw && draw->second, ci = cs && cs->num_buffers == 2;
     bool storage = ci || (cs && !cs->num_buffers);
-    bool glass = draw && draw->sdf;
+    bool glass = draw && draw->glassUniforms;
     const nm_render_program *resolve = draw ? draw->resolve : NULL;
     unsigned syncOffset = glass ? XeGlassSync : SYNC;
     unsigned target = (array || sampleArray) ? TEX : glass ? XeGlassTarget : resolve ? XeMSAATarget : draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
     unsigned imported = 0, count = copy || mrt || ci || sampleArray ? 2 : 1;
     // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
-    if (cs && !storage && cs->num_buffers!=1) count = bindings[2].pages ? 3 : 2;
+    if (arguments) count=3;
+    else if (cs && !storage && cs->num_buffers!=1) count = bindings[2].pages ? 3 : 2;
     uint32_t bo = 0;
     uint8_t *mem = NULL;
     struct drm_xe_vm_create vm = {0};
@@ -75,9 +77,16 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     if (copy) bytes = encodeCopy(mem, copy->rows, copy->srcTile, copy->dstTile);
     else if (cs) {
         memcpy(mem + VS_OFFSET, cs->binary, cs->binary_size);
-        if (storage && !bind_storage_2d(mem,array)) goto done;
+        if (layers) {
+            if (!xeVolume(mem,NULL,layers==6)) goto done;
+            *(uint32_t *)(mem+STATE+NM_CS_TABLE+4)=SURFACE;
+        } else if (storage && !bind_storage_2d(mem,array)) goto done;
         uint64_t va[3] = {};
-        if (ci) {
+        if (arguments) {
+            // Snapshot the validated AIR64 record before the GPU can dereference it.
+            memcpy(mem+32768,bindings[0].pages,24);
+            va[0]=BASE+32768;
+        } else if (ci) {
             const uint32_t params[] = {256, 768, 1024};
             memcpy(mem + 32768, params, sizeof(params));
             va[0] = BASE + 32768;
@@ -92,7 +101,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
                 if (memcmp(mem+SYNC+64,grid,sizeof(grid))) goto done;
             }
             bytes=emit_compute_grid((uint32_t *)mem,cs,BASE+VS_OFFSET,0,0,0,
-                BASE+SYNC+8,4,128,BASE+STATE,4,indirect ? BASE+SYNC+64 : 0);
+                BASE+SYNC+8,groups,layers ? 64 : 128,BASE+STATE,layers ?: 4,indirect ? BASE+SYNC+64 : 0);
         } else bytes = emit_compute_batch((uint32_t *)mem, cs, BASE + VS_OFFSET, va[0], va[1], va[2],
                                    BASE + SYNC + 8, groups, storage ? SIDE : 1, storage ? BASE + STATE : 0);
     } else {
@@ -105,7 +114,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
             // Both surfaces are imported. Reuse the CCS0 pages at TEX and
             // place the color attachment at RT, beyond the command BO.
             _Static_assert(TEX+RT_BYTES<=RT,"overlapping array and render target");
-            bytes=build_batch(mem,render,false,draw->indirect ? ARRAY_INDIRECT : ARRAY_DIRECT,NULL,NULL);
+            bytes=draw->layers ? xeVolume(mem,render,draw->layers==6) : build_batch(mem,render,false,draw->indirect ? ARRAY_INDIRECT : ARRAY_DIRECT,NULL,NULL);
             if (draw->indirect) {
                 const uint32_t quad[]={4,1,0,0};
                 memcpy(mem+SYNC+64,draw->indirect,sizeof(quad));
@@ -119,7 +128,8 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     cpu_clflush_range(mem, target);
     uint64_t va[3];
     for (unsigned i=0;i<count;++i)
-        va[i]=sampleArray ? BASE+(i ? TEX : RT) : address(i,mrt,target);
+        va[i]=arguments && i ? argumentVA(i-1) : sampleArray ? BASE+(i ? TEX : draw->layers ? 0x30000 : RT) : address(i,mrt,target);
+    if (arguments) imported=1;
     for (; imported < count; imported++) {
         XeBinding r = bindings[imported];
         if (!r.pages || ((uintptr_t)r.pages & 4095) || !r.length || (r.length & 4095) ||
@@ -184,7 +194,7 @@ done:
         struct drm_xe_exec_queue_destroy d = {.exec_queue_id = q.exec_queue_id};
         if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &d)) ok = false;
     }
-    while (imported) {
+    while (imported > (arguments ? 1u : 0u)) {
         --imported;
         if (xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0, va[imported],
                           bindings[imported].length))
@@ -203,26 +213,26 @@ unlock:
     return ok;
 }
 
-static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups, const void *indirect) {
+static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups, unsigned layers, const void *indirect) {
     bool ci = c->num_buffers == 2;
     if (!groups || groups > 65536 || !c->binary_size || c->binary_size > (ci ? STATE - VS_OFFSET : 4096) ||
         (ci && groups != 2) ||
         c->prog_offset >= c->binary_size || !c->validated || c->scratch_bytes ||
-        (c->num_buffers ? (!c->uses_inline_data || (!ci && c->num_buffers != 3 && c->num_buffers != 1)) : (groups != 8 && groups != 4)) || c->push_size ||
-        c->local_size[0] != (c->num_buffers == 3 ? 64u : 32u) || c->local_size[1] != 1 || c->local_size[2] != 1)
+        (c->num_buffers ? (!c->uses_inline_data || (!ci && c->num_buffers != 3 && c->num_buffers != 1)) : (groups != 8 && groups != 4 && !(groups==2 && (layers==6 || layers==8)))) || c->push_size ||
+        c->local_size[0] != (c->num_buffers == 3 || (c->num_buffers==1 && groups==64) ? 64u : 32u) || c->local_size[1] != 1 || c->local_size[2] != 1)
         return false;
-    return submit(c, b, groups, NULL, false, NULL, NULL, indirect);
+    return submit(c, b, groups, NULL, false, NULL, NULL, layers, indirect);
 }
 
 static bool render(const nm_render_program *p, void *pixels, bool tiled, const XeDraw *d) {
     bool mrt = d->second != NULL;
-    if (p->dual_texture != !!d->sdf || p->multisample != !!d->resolve ||
-        (d->sdf && (!d->glassUniforms || !d->opacity || !d->texture || mrt || tiled)) ||
+    if (p->dual_texture != !!d->glassUniforms || p->multisample != !!d->resolve ||
+        (d->glassUniforms && (d->analytic==!!d->sdf || !d->opacity || !d->texture || mrt || tiled)) ||
         (d->resolve && (mrt || tiled || d->texture))) return false;
     if (mrt != p->vs.uses_instanceid || mrt != !!d->depth || mrt != !!d->count) return false;
     if (!p->vs.uses_vertexid || !p->vs.base.urb_read_length || p->sampled != !!d->texture ||
         ((d->texture || mrt) && tiled) || (!!d->vertex != !!d->uniform) || !p->vs.base.base.program_size ||
-        p->vs.base.base.program_size > 4096 || p->fs.base.program_size > (d->sdf ? 30400u : 4096u) || !p->fs.dispatch_16 ||
+        p->vs.base.base.program_size > 4096 || p->fs.base.program_size > (d->analytic ? 64912u : d->sdf ? 30400u : 4096u) || !p->fs.dispatch_16 ||
         p->fs.prog_offset_16 >= p->fs.base.program_size || p->fs.prog_offset_16 % 64 ||
         p->fs.num_varying_inputs != (mrt || d->sky ? 1
                                      : d->texture && !d->hdr && !d->quartz && !d->array ? 2
@@ -230,8 +240,8 @@ static bool render(const nm_render_program *p, void *pixels, bool tiled, const X
         p->vs.base.base.total_scratch || p->fs.base.total_scratch)
         return false;
     XeBinding target[] = {{pixels, d->hdr ? 2*RT_BYTES : RT_BYTES, 0},
-                          {d->array ? (void *)d->texture : d->second, RT_BYTES, 0}};
-    return submit(NULL, target, 0, p, tiled, d, NULL,NULL);
+                          {d->array ? (void *)d->texture : d->second, d->layers ? 131072u : RT_BYTES, 0}};
+    return submit(NULL, target, 0, p, tiled, d, NULL,0,NULL);
 }
 
 static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
@@ -239,7 +249,7 @@ static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
         a.length<rows*1024 || b.length<rows*1024 || a.pages==b.pages) return false;
     XeBinding pair[] = {a,b};
     XeCopy layout = {rows,src,dst};
-    return submit(NULL,pair,0,NULL,false,NULL,&layout,NULL);
+    return submit(NULL,pair,0,NULL,false,NULL,&layout,0,NULL);
 }
 
 static bool offline(void) { return false; }

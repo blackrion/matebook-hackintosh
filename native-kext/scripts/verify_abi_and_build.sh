@@ -48,6 +48,15 @@ xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=thread tests/counters.cpp \
     XeGraphics/core/Counters.cpp XeFramebuffer/core/FbCounters.cpp -o build/counters-tsan
 build/counters-tsan
 
+dual=(tests/dual.cpp XeFramebuffer/core/{Display,DualDisplay,FbCounters}.cpp)
+for san in address,undefined thread; do
+    xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize="$san" -fno-sanitize-recover=all "${dual[@]}" -o "build/dual-$san"
+    "build/dual-$san"
+done
+xcrun clang++ "${flags[@]}" -std=c++17 "${dual[@]}" -o build/dual-leaks
+leaks --atExit -- build/dual-leaks > build/dual-leaks.log 2>&1 || { cat build/dual-leaks.log; exit 1; }
+grep -F '0 leaks for 0 total leaked bytes.' build/dual-leaks.log
+
 # Apple's ASan runtime lacks LeakSanitizer. Check the same fixture with
 # the system allocator, without ASan interposition.
 xcrun clang++ "${flags[@]}" -std=c++17 tests/connections.cpp XeGraphics/{core,hw}/*.cpp \
@@ -69,7 +78,7 @@ xxd -i < build/msaa4x.metallib > build/resolve.inc
 xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
     -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
 xcrun clang "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
-for layout in HDR Quartz MSAA GLASS; do
+for layout in HDR Quartz MSAA GLASS VOLUME; do
     xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
         "-DNM_$layout" -c XeMTLDriver/Quad.c -o "build/$layout.o"
     objects+=("build/$layout.o")
@@ -113,11 +122,11 @@ echo "Invalid arguments and wrong system build rejected"
 xcrun clang "${flags[@]}" -fobjc-arc tests/verify_metal_live.m \
     -framework Foundation -framework Metal -framework IOSurface -o build/verify_metal_live
 build/verify_metal_live "$bundle" offline | tee build/advanced-cold.log
-# A second process must restore the additional linked pairs and all eleven walkers.
+# A second process must restore the additional linked pairs and all walkers.
 build/verify_metal_live "$bundle" offline > build/advanced-hot.log
 [[ $(grep -c 'Render ISA source=compiled' build/advanced-cold.log) -ge 4 ]]
-[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 14 ]]
-[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 11 ]]
+[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 17 ]]
+[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 14 ]]
 grep -q 'SkyLight PSO memory hit' build/advanced-hot.log
 
 # Only the explicitly requested hardware gate opens the prototype service.
@@ -137,7 +146,7 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass constants array indirect heap; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass constants array indirect heap volume cube arguments sdf; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?
