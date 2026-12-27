@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: MIT
+"""Inspect local review directories. Never execute staged code or enumerate volumes."""
+import hashlib
+import os
+from pathlib import Path
+from xml.parsers.expat import ExpatError
+import plistlib
+import re
+import stat
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.output import BASE, publish
+
+KDK = Path("/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk/System/Library/Extensions")
+PACKAGES = {"kext": ("XeGraphics.kext", "XeFramebuffer.kext", "XeMTLDriver.bundle"),
+            "input": ("FLMHTouchpad.kext",), "media": ("XeVADriver.bundle",)}
+LIMITS = {"kext": "未验证启动资源移交、显示恢复、120 Hz 与 Metal",
+          "input": "LPSS 启动仍禁用，未验证实际触控传输",
+          "media": "临时路径未获信任，未验证系统发现、硬件解码"}
+MEDIA = "build.log signature.txt exports.txt deps.txt imports.txt offline.txt".split()
+KPI = ["System.kext/PlugIns/"+n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
+GRAPHICS = KPI + ["IOGraphicsFamily", "IOPCIFamily"]
+PROVIDERS = {
+    "XeGraphics": GRAPHICS + ["IOAcceleratorFamily2", "IOSurface"],
+    "XeFramebuffer": GRAPHICS + ["AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDeviceControl"],
+    "FLMHTouchpad": KPI + ["IOHIDFamily"],
+}
+LEGACY = re.compile(r"IntelXe|NMXAccel|NMXAGDC|NVRM|NVMTL|VoodooI2C|Vulkan|FFmpeg|libav(codec|util|format)|libanv|_anv_|_vk[A-Z]|_avcodec_", re.I)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def directory(path):
+    st = path.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+            and st.st_dev == Path("/tmp").stat().st_dev, f"unsafe directory {path}")
+    return path
+
+
+def locate(group, tmp=Path("/tmp")):
+    root = directory(tmp/f"native-{group}-usb-stage")
+    if group != "media":
+        return root
+    # Never fall back silently to an older successful review.
+    choices = list(root.glob("review.*"))
+    require(choices, "missing media review")
+    return directory(max(choices, key=lambda p: (p.lstat().st_mtime_ns, p.name)))
+
+
+def manifest(root, group):
+    expected = {"REVIEW.txt"}
+    if group == "media":
+        expected.update(MEDIA)
+    for item in PACKAGES[group]:
+        expected.update(item+"/Contents/"+p for p in
+                        ("Info.plist", "MacOS/"+Path(item).stem, "_CodeSignature/CodeResources"))
+    dirs = {str(parent) for name in expected for parent in Path(name).parents}
+    files = set()
+    def visit(folder):
+        for path in directory(folder).iterdir():
+            name = str(path.relative_to(root))
+            st = path.lstat()
+            if name in dirs:
+                visit(path)
+            else:
+                require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and
+                        name in expected | {"SHA256SUMS"}, "unexpected or unsafe file "+name)
+                files.add(name)
+    visit(root)
+    require(files == expected | {"SHA256SUMS"}, "missing package files")
+    hashes = {}
+    for line in (root/"SHA256SUMS").read_text().splitlines():
+        m = re.fullmatch(r"([0-9a-f]{64})  (?:\./)?(.+)", line)
+        require(m and m[2] in expected and m[2] not in hashes, "invalid manifest entry")
+        hashes[m[2]] = m[1]
+    require(hashes.keys() == expected, "incomplete SHA256SUMS")
+    for name, digest in hashes.items():
+        require(hashlib.sha256((root/name).read_bytes()).hexdigest() == digest, "SHA256 mismatch "+name)
+    return hashlib.sha256((root/"SHA256SUMS").read_bytes()).hexdigest()
+
+
+def libraries(name):
+    result = {}
+    for provider in PROVIDERS.get(name, []):
+        path = KDK/(provider+".kext")
+        if (path/"Contents").is_dir():
+            path /= "Contents"
+        info = plistlib.loads((path/"Info.plist").read_bytes())
+        result[info["CFBundleIdentifier"]] = info["CFBundleVersion"]
+    return result
+
+
+def metadata(item, info, ids, matches):
+    name = Path(item).stem
+    ident = "org.hacktion."+name
+    require(isinstance(info, dict) and not LEGACY.search(str(info)), "legacy or invalid plist "+name)
+    require(info.get("CFBundleIdentifier") == ident and ident not in ids and
+            info.get("CFBundleExecutable") == name and
+            info.get("CFBundlePackageType") == ("KEXT" if name in PROVIDERS else "BNDL"),
+            "duplicate or invalid identity "+name)
+    ids.add(ident)
+    require(info.get("OSBundleLibraries", {}) == libraries(name), "KDK mismatch "+name)
+    expected = {}
+    if name in PROVIDERS:
+        expected[name] = dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7d558086")
+    if name == "XeGraphics":
+        expected[name].update(IOMatchCategory="IOAccelerator", MetalPluginName="XeMTLDriver")
+    if name == "FLMHTouchpad":
+        expected = dict(FLMHLpss=dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7e788086"),
+                        FLMHTouchpad=dict(IOProviderClass="FLMHLpss", IONameMatch="PNP0C50"))
+    for cls, entry in expected.items():
+        entry.update(IOClass=cls, CFBundleIdentifier=ident)
+    require(info.get("IOKitPersonalities", {}) == expected, "unexpected PCI/ACPI match "+name)
+    for p in expected.values():
+        key = (p["IOProviderClass"], p.get("IOPCIPrimaryMatch", p.get("IONameMatch")), p.get("IOMatchCategory"))
+        require(key not in matches, "duplicate match "+name)
+        matches.add(key)
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=30).strip()
+
+
+def inspect(root, group, ids, matches):
+    digest = manifest(root, group)
+    require(command("sw_vers", "-buildVersion") == "25G342" and command("uname", "-m") == "x86_64",
+            "requires 25G342 x86_64")
+    for item in PACKAGES[group]:
+        bundle = root/item
+        contents = bundle/"Contents"
+        metadata(item, plistlib.loads((contents/"Info.plist").read_bytes()), ids, matches)
+        binary = contents/"MacOS"/Path(item).stem
+        command("codesign", "--verify", "--strict", bundle)
+        require(command("lipo", "-archs", binary) == "x86_64", "wrong architecture "+item)
+        deps = command("otool", "-L", binary).splitlines()[1:]
+        require(not (item.endswith(".kext") and deps), "dynamic kext dependency")
+        require(not LEGACY.search("\n".join(deps)+"\n"+command("nm", binary)), "legacy linkage "+item)
+    return digest
+
+
+def audit(tmp=Path("/tmp")):
+    ids, matches = set(), set()
+    rows = ["# 原生独立 U 盘离线审阅 · 25G342 x86_64", "",
+            "**禁止据此引导。未写入 U 盘，未实机引导验证。** 临时签名和同目录散列无法证明来源、系统信任或可加载性。",
+            "", "| 子系统及产物 | 可离线打包 | 实机边界 |", "|---|---|---|"]
+    evidence = []
+    ok = True
+    for group, items in PACKAGES.items():
+        root = None
+        try:
+            root = locate(group, tmp)
+            digest = inspect(root, group, ids, matches)
+            status = "通过"
+            evidence.append(f"- {root} · SHA256SUMS 摘要 `{digest}`")
+        except (OSError, ValueError, KeyError, ExpatError, subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
+            ok = False
+            status = "阻断"
+            evidence.append(f"- {root or group} · {exc}")
+        rows.append(f"| {group} · {', '.join(items)} | {status} | {LIMITS[group]} |")
+    rows.extend(["", "总装离线检查"+("通过" if ok else "阻断"), "",
+                 "逐文件 SHA-256、严格签名、Bundle ID、匹配类别、KDK 依赖及旧栈链接检查。"
+                 "7D55 的 IOAccelerator 与默认类别分开匹配。检查包清单、plist、动态依赖和符号表，未验证运行时绑定或排除隐藏代码。", "", *evidence])
+    return ok, "\n".join(rows)+"\n"
+
+
+if __name__ == "__main__":
+    valid, report = audit()
+    publish(BASE/"NATIVE_USB_READINESS.md", report)
+    print(report, end="")
+    sys.exit(int(not valid))

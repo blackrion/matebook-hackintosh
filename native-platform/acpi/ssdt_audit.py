@@ -87,10 +87,9 @@ def compile_table(compiler, path):
     if not compiler:
         return dict(status="SKIPPED")
     with tempfile.TemporaryDirectory() as tmp:
-        shutil.copyfile(path, Path(tmp) / path.name)
-        result = subprocess.run([compiler, path.name], cwd=tmp, stdout=subprocess.PIPE,
+        result = subprocess.run([compiler, "-p", "table", str(path.resolve())], cwd=tmp, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=30, text=True)
-        return dict(status="FAIL" if result.returncode else "PASS", log=result.stdout)
+        return dict(status="FAIL" if result.returncode or not (Path(tmp)/"table.aml").is_file() else "PASS", log=result.stdout)
 
 
 def audit():

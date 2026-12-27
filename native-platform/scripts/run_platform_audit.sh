@@ -16,6 +16,9 @@ audit_python() { python3 -B -Werror "$@"; }
 audit_python native-platform/acceptance/collect_baseline.py --counters-only > "$out/counters.json"
 audit_python -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 audit_python -m unittest discover -s native-platform -p 'test_*.py'
+audit_python native-platform/acpi/verify_minimal_set.py > "$out/minimal.json"
+audit_python native-platform/usb_manifest/verify_stack_bundle.py > "$out/NATIVE_USB_READINESS.md"
+audit_python native-platform/power/idle_window.py --run-dir "$out"
 audit_python native-platform/power/power_audit.py > "$out/power.json"
 audit_python native-platform/peripherals/hw_inventory.py > "$out/hardware.json"
 audit_python native-platform/scripts/ledger.py > "$out/ledger.json"

@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: MIT
+import hashlib
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from acpi import verify_minimal_set as minimal
+from power.idle_window import differences
+from usb_manifest import verify_stack_bundle as stack
+
+
+class Window(unittest.TestCase):
+    def test_same_cpu_only_and_reset(self):
+        a = dict(boot="boot", pc2=20, pc3=0, vbl_miss=2, vbl_checked=10,
+                 color_unhandled=0, fallback_wakeups=1, missed_irq=0)
+        b = dict(a, pc2=1, vbl_checked=18, vbl_miss=4)
+        start = dict(cores={"2": dict(cc6=4, cc7=20)}, assertions={"PreventSystemSleep": 1})
+        end = dict(cores={"2": dict(cc6=5, cc7=0), "4": dict(cc6=5, cc7=6)},
+                   assertions={"PreventSystemSleep": 0})
+        d = differences(dict(start=a, end=b), start, end)
+        self.assertEqual(d["display"]["miss_fraction"], .25)
+        self.assertEqual(d["core_ticks"]["2"], dict(cc6=1, cc7=None))
+        self.assertIsNone(d["core_ticks"]["4"]["cc6"])
+        self.assertIsNone(d["package_ticks"]["pc2"])
+        self.assertEqual(d["package_ticks"]["pc3"], 0)
+        self.assertEqual(d["assertions"]["PreventSystemSleep"], -1)
+        b["boot"] = "other"
+        self.assertIsNone(differences(dict(start=a, end=b), start, end))
+
+
+class Minimal(unittest.TestCase):
+    def setUp(self):
+        with patch.object(minimal, "compile_table", return_value={"status": "PASS"}):
+            report = minimal.audit()
+        self.assertTrue(report["valid"])
+        self.tables = report["kept"].copy()
+        for name, row in report["removed"].items():
+            path = row["path"]
+            self.tables[name] = dict(minimal.parse((minimal.ACPI/path).read_text()), group="C", path=path)
+
+    def test_external_does_not_prove_closure(self):
+        for symbol in ("_SB_.BAD0", next(iter(self.tables["BTMP"]["definitions"]))):
+            self.tables["BAT0"]["external"][symbol] = "DeviceObj"
+            self.assertFalse(minimal.verify(self.tables)["valid"])
+            del self.tables["BAT0"]["external"][symbol]
+
+    def test_no_compiler(self):
+        self.tables["TPDX"]["iasl"] = dict(status="SKIPPED")
+        self.assertFalse(minimal.verify(self.tables)["valid"])
+
+    def test_missing_method(self):
+        del self.tables["TPDX"]["definitions"][minimal.TP+"._DSM"]
+        self.assertFalse(minimal.verify(self.tables)["valid"])
+
+
+class Staging(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        lines = []
+        for name in ("REVIEW.txt", "FLMHTouchpad.kext/Contents/Info.plist",
+                     "FLMHTouchpad.kext/Contents/MacOS/FLMHTouchpad",
+                     "FLMHTouchpad.kext/Contents/_CodeSignature/CodeResources"):
+            path = self.root/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"sample")
+            lines.append(hashlib.sha256(b"sample").hexdigest()+"  ./"+name+"\n")
+        self.sums = self.root/"SHA256SUMS"
+        self.sums.write_text("".join(lines))
+        stack.manifest(self.root, "input")
+
+    def test_missing_packages(self):
+        ok, text = stack.audit(self.root)
+        self.assertFalse(ok)
+        self.assertEqual(text.count("| 阻断 |"), 3)
+
+    def test_unlisted_legacy(self):
+        (self.root/"VoodooI2C.kext").mkdir()
+        with self.assertRaises(ValueError):
+            stack.manifest(self.root, "input")
+
+    def test_tampered(self):
+        (self.root/"REVIEW.txt").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+            stack.manifest(self.root, "input")
+
+    def test_incomplete_and_traversal(self):
+        lines = self.sums.read_text().splitlines(True)
+        for text in ("".join(lines[1:]), "".join(lines+lines), "".join(lines).replace("./", "../")):
+            self.sums.write_text(text)
+            with self.assertRaises(ValueError):
+                stack.manifest(self.root, "input")
+
+    def test_symlink(self):
+        path = self.root/"REVIEW.txt"
+        path.unlink()
+        path.symlink_to(self.sums)
+        with self.assertRaises(ValueError):
+            stack.manifest(self.root, "input")
+
+    def test_identity_legacy_and_matching(self):
+        info = dict(CFBundleIdentifier="org.hacktion.XeVADriver", CFBundleExecutable="XeVADriver",
+                    CFBundlePackageType="BNDL")
+        ids = set()
+        stack.metadata("XeVADriver.bundle", info, ids, set())
+        with self.assertRaises(ValueError):
+            stack.metadata("XeVADriver.bundle", info, ids, set())
+        for extra in (dict(NSPrincipalClass="NVMTLDriver"), dict(IOKitPersonalities={"bad": {}}),
+                      dict(OSBundleLibraries={"com.apple.kpi.bsd": "0"})):
+            with self.assertRaises(ValueError):
+                stack.metadata("XeVADriver.bundle", dict(info, **extra), set(), set())
+
+    @patch.object(stack, "libraries", return_value={"com.apple.kpi.bsd": "25.6.0"})
+    def test_collision_and_version(self, _libraries):
+        ident = "org.hacktion.XeFramebuffer"
+        match = dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7d558086",
+                     CFBundleIdentifier=ident, IOClass="XeFramebuffer")
+        info = dict(CFBundleIdentifier=ident, CFBundleExecutable="XeFramebuffer",
+                    CFBundlePackageType="KEXT", IOKitPersonalities={"XeFramebuffer": match},
+                    OSBundleLibraries={"com.apple.kpi.bsd": "25.6.0"})
+        matches = {("IOPCIDevice", "0x7d558086", "IOAccelerator")}
+        stack.metadata("XeFramebuffer.kext", info, set(), matches)
+        with self.assertRaisesRegex(ValueError, "duplicate match"):
+            stack.metadata("XeFramebuffer.kext", info, set(), matches)
+        info["OSBundleLibraries"]["com.apple.kpi.bsd"] = "25.5.0"
+        with self.assertRaisesRegex(ValueError, "KDK mismatch"):
+            stack.metadata("XeFramebuffer.kext", info, set(), set())

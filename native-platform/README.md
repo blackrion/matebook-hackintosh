@@ -1,6 +1,20 @@
-# FLMH 整机只读审计 · Stage 3c / 4c / 5b / 6a
+# FLMH 整机只读审计 · Stage 3d / 4c / 5b / 6b
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
+
+## 只读窗口与离线总装
+
+完整入口还要求 iasl、25G342 x86_64 KDK 和三个已存在的本地预检包。缺包会阻断总装，脚本不负责生成或部署包。可从仓库根独立执行以下检查。
+
+```sh
+python3 -B -Werror native-platform/power/idle_window.py --seconds 5
+python3 -B -Werror native-platform/acpi/verify_minimal_set.py
+python3 -B -Werror native-platform/usb_manifest/verify_stack_bundle.py
+```
+
+- 窗口默认 5 秒。独立运行写入私有目录 `/tmp/native-platform-audit/`，完整入口写入当次 run 目录。`idle_window.json` 严格遵循 schema v1，未采集项为 null。`idle_delta.json` 保存两端断言、热限制、风扇、温度、CPU 系统报告频率（非实时核心时钟）及增量。按单调时钟安排端点，采集有开销，短窗口以 elapsed_s 为准。约每秒读取有效 SMC 包功率，记录缓存年龄和算术均值，不能代表整机能耗。对比同启动的 PC2/3/6/7/8/9/10 与 idle_diag 同编号 CPU 的 CC6/7 原始计数，线程可能共享核心，禁止相加。计数倒退或缺失不作零处理。漏帧分母为零或分子超出分母时 ratio_valid 为假，不能据此推算实际 FPS。检查负载、策略与断言后再判断静置条件。
+- `minimal.json` 核验 BAT0、EC-USBX、PS2VIS、TPDX 的独立 AML、关键方法及删表后的外部引用。以板级重命名后的固件接口为前提，15 个外部符号逐名逐类型核对。缺编译器、未知声明、依赖退场表或关键方法丢失均阻断。没有加载真实 DSDT，未验证重命名是否生效。四表不提供背光设备。removed 给出八项影响与回退检查，回退以原先已验证的组合为准，不能一次启用全部实验表。
+- 总表固定写入 `/tmp/native-platform-audit/NATIVE_USB_READINESS.md`，完整入口另存当次副本。只检查 `/tmp/native-{kext,input}-usb-stage` 和 `/tmp/native-media-usb-stage/review.*` 中修改时间最新的一份，失败不回选旧包。严格文件集合与 SHA256SUMS 全覆盖，逐包检查签名、架构、标识、匹配字典、KDK 版本、动态依赖和符号。Metal 编译器含 Vulkan、IntelXe 文本常量，孤立字符串不作为旧驱动链接证据。同目录清单不提供来源认证。未加载驱动，未验证系统信任、引导或真实硬件功能。
 
 ## 可移植对照包
 
@@ -22,7 +36,7 @@ python3 -B -Werror compare_baselines.py --mode mac physical-mac.json candidate.j
 
 [ssdt_audit.py](acpi/ssdt_audit.py) 从下方总账读取分级，按 ASL 命名空间展开 Scope、Device、Processor、Method、Name、OperationRegion 和 FieldUnit，匹配 External、Scope 及显式路径，保留 _OSI 调用位置。External 仅为声明。outside_set 包含固件、预定义作用域或重命名依赖。分析限本板源码子集，不能解析动态 AML、任意宏、隐式向上搜索或证明实际注入次序。
 
-12 份源表 B=4、C=8。唯一跨表关系为 C 类 BTMP 消费 B 类 BAT0 在 HWEC 下定义的 ECRB 区域与 EPW8 字段。保留 BTMP 时必须先满足 BAT0 依赖，未发现 B 反向依赖 C。LID-PRW0 提供 PRW0，LIDWAKE 提供 _PRW，同一盖设备的不同实验，不能按符号无冲突推定可混用。本机 iasl 在临时副本上逐份编译 12/12 成功，PLUG-ALT 有 16 条旧 Processor 语法警告 3168，BAT0、TPDX 分别有 2、3 条备注。原文随报告留存。未安装 iasl 时标 SKIPPED。
+12 份源表 B=4、C=8。唯一跨表关系为 C 类 BTMP 消费 B 类 BAT0 在 HWEC 下定义的 ECRB 区域与 EPW8 字段。保留 BTMP 时必须先满足 BAT0 依赖，未发现 B 反向依赖 C。LID-PRW0 提供 PRW0，LIDWAKE 提供 _PRW，同一盖设备的不同实验，不能按符号无冲突推定可混用。本机 iasl 直接读取源码，使用临时输出前缀，逐份编译 12/12 成功，PLUG-ALT 有 16 条旧 Processor 语法警告 3168，BAT0、TPDX 分别有 2、3 条备注。原文随报告留存。未安装 iasl 时标 SKIPPED。
 
 [调度退场审计](sched/dualq_audit.md) 区分选核、XCPM 请求和板级功能。当前空闲表已全开，cst=1 不能证明发生写表。先隔离 EPP 再评估比例校正。
 
