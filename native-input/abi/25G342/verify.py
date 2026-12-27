@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: MIT
+"""Check the linked x86_64 image against release KDK providers."""
+from collections import Counter
+import hashlib
+import plistlib
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True)
+
+
+def require(condition, message):
+    if not condition:
+        sys.exit(message)
+
+
+def exports(path):
+    return set(run('nm', '-arch', 'x86_64', '-gjU', path).split())
+
+
+def table(path, name):
+    # Both thin kexts map __DATA at the corresponding file offset.
+    data = path.read_bytes()
+    require(struct.unpack_from('<4I', data)[:2] == (0xfeedfacf, 0x1000007)
+            and struct.unpack_from('<I', data, 12)[0] == 11, 'expected x86_64 MH_KEXT_BUNDLE')
+    symbols = {s: int(a, 16) for a, s in re.findall(
+        r'^([0-9a-f]{16}) . (\S+)$', run('nm', '-n', path), re.M)}
+    begin = symbols['__ZTV' + name]
+    end = symbols['__ZTVN' + name + '9MetaClassE']
+    reloc = {int(a, 16): s for a, s in re.findall(
+        r'^([0-9a-f]+) .*?True\s+UNSIGND\s+False\s+(\S+)$', run('otool', '-rv', path), re.M)}
+    slots = []
+    for addr in range(begin + 16, end, 8):
+        pointer = struct.unpack_from('<Q', data, addr)[0]
+        if addr in reloc:
+            slots.append({reloc[addr]})
+        else:
+            slots.append({s for s, value in symbols.items() if pointer and value == pointer})
+    require(data[end-8:end] == bytes(8) and end-8 not in reloc, "vtable padding")
+    return slots[:-1]
+
+
+root, binary = map(Path, sys.argv[1:])
+ext = root / 'Extensions'
+providers = {'kernel': root / 'Kernels/kernel'}
+for name in ('IOHIDFamily', 'IOACPIFamily', 'IOPCIFamily'):
+    providers[name] = ext / (name + '.kext') / 'Contents/MacOS' / name
+undefined = set(run('nm', '-ju', binary).split())
+require(undefined and 'cxa_pure_virtual' not in run('nm', binary), 'empty imports or pure virtual')
+missing = undefined.copy()
+for name, path in providers.items():
+    provided = exports(path)
+    print(name, len(provided & undefined), 'imports')
+    missing -= provided
+require(not missing, 'missing KDK exports: ' + str(sorted(missing)))
+print(f'MH_KEXT_BUNDLE {len(undefined)}/{len(undefined)} resolved, pure virtual=0')
+
+hid = Path('build/IOHIDFamily.x86_64')
+run('lipo', providers['IOHIDFamily'], '-thin', 'x86_64', '-output', hid)
+base = table(hid, '11IOHIDDevice')
+derived = table(binary, '12FLMHTouchpad')
+require(len(base) == len(derived) == 328, 'vtable size drift')
+for i, (old, new) in enumerate(zip(base, derived)):
+    if old & new:
+        continue
+    if '___cxa_pure_virtual' in old:
+        require('__ZNK12FLMHTouchpad19newReportDescriptorEPP18IOMemoryDescriptor' in new,
+                'newReportDescriptor ABI')
+        print('newReportDescriptor slot', i)
+        continue
+    # Compare mangled method names/signatures after stripping the class.
+    def methods(names):
+        return {re.sub(r'^__ZN(K?)(?:11IOHIDDevice|12FLMHTouchpad|9IOService|8OSObject)', r'\1', n)
+                for n in names}
+    require(methods(old) & methods(new), f'slot {i}: {old} -> {new}')
+print(len(base), 'IOHIDDevice slots checked')
+
+plugins = ext / 'AppleTopCase.kext/Contents/PlugIns'
+for directory, name, symbol in (
+        (ext, 'AppleMultitouchDriver', '__ZTV21AppleMultitouchDevice'),
+        (plugins, 'AppleTopCaseHIDEventDriver', '__ZTV37AppleMultitouchTrackpadHIDEventDriver')):
+    path = directory / (name + '.kext') / 'Contents/MacOS' / name
+    require(symbol in run('nm', '-arch', 'x86_64', path).split(), symbol)
+info = plugins / 'AppleTopCaseDriverV2.kext/Contents/Info.plist'
+match = plistlib.loads(info.read_bytes())['IOKitPersonalities']['Mac SPI MT - TopCase - 641']
+for key, expected in dict(IOClass='AppleMultitouchTrackpadHIDEventDriver', IOProviderClass='IOHIDInterface',
+                          VendorID=1452, ProductIDArray=[641],
+                          DeviceUsagePairs=[dict(DeviceUsagePage=1, DeviceUsage=2)]).items():
+    require(match[key] == expected, key)
+fixture = bytes.fromhex(''.join(re.findall('0x(..)', Path(__file__).with_name('descriptor.inc').read_text())))
+require(hashlib.sha256(fixture).hexdigest() ==
+        '07be1dcd9d46a952916802a28acf721c2fe4c904b094db090b5a94811fd4e3b6', 'descriptor drift')
+matches = Counter()
+for path in ext.rglob('*.kext/Contents/Info.plist'):
+    personalities = plistlib.loads(path.read_bytes()).get('IOKitPersonalities', {})
+    for entry in personalities.values():
+        if isinstance(entry, dict) and entry.get('IOClass') == match['IOClass']:
+            matches[entry.get('VendorID'), entry.get('Transport')] += 1
+require(matches == {(None, 'FIFO'): 32, (1452, None): 18, (76, None): 2},
+        f'check new trackpad personalities: {matches}')
+print('52 Apple trackpad personalities and GXTP7863 descriptor checked')

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "LpssI2C.hpp"
+#include "Gxtp7863Report.hpp"
+
+namespace flmh {
+class HidOverI2C {
+public:
+    enum class State { cold, resetting, streaming, asleep, fault };
+    explicit HidOverI2C(LpssI2C &controller) : bus(controller) {}
+    bool wake();
+    bool interrupt(); // called by the owner on GPIO 73
+    void resetTimedOut() { if (phase==State::resetting) fail(); }
+    bool sleep();
+    State state() const { return phase; }
+    const Gxtp7863Report &last() const { return report; }
+    const uint8_t *descriptor() const { return phase==State::streaming ? bytes : nullptr; }
+    static bool frame(const uint8_t *p, size_t available, size_t &payload);
+private:
+    LpssI2C &bus;
+    State phase=State::cold;
+    Gxtp7863Report report{};
+    uint8_t bytes[665]{};
+    bool fail();
+    bool feature(uint8_t id);
+};
+}
