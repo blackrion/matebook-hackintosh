@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../XeFramebuffer/core/FbCounters.hpp"
-#include "../XeGraphics/core/GuCTransport.hpp"
+#include "../XeGraphics/core/Recovery.hpp"
 #include "../XeFramebuffer/core/DisplayPipeSync.hpp"
 #include <cassert>
 #include <cstdio>
@@ -80,7 +80,38 @@ static void display() {
     for (unsigned i=0; i<3; ++i) assert(after.value[i]==before.value[i]+2);
 }
 
+static void replay() {
+    using R=Recovery;
+    Counters bank;
+    R queues(bank);
+    GuCTransport guc;
+    auto client=queues.open(), ws=queues.open();
+    auto guilty=queues.submit(R::CCS0,client);
+    auto survivor=queues.submit(R::CCS0,ws);
+    auto display=queues.submit(R::RCS0,ws);
+    assert(queues.submit(R::RCS0,client)); // pending only, no RCS reset
+    auto bind=[&](uint16_t id) {
+        uint32_t ack[]={0x90001002,id,1};
+        assert(guc.registerLRC(id,0x1000,4) && guc.enable(20));
+        assert(guc.g2h.put(ack,3,0,false)==CTB::ok && guc.receive());
+    };
+    bind(7);
+    assert(guc.schedule(guilty,40) && !queues.timeout(R::CCS0,guc,39));
+    assert(!queues.timeout(R::RCS0,guc,40) && queues.timeout(R::CCS0,guc,40));
+    assert(guc.state()==GuCTransport::idle && !queues.submit(R::RCS0,client));
+    assert(queues.head(R::RCS0).fence==display && queues.retire(R::RCS0,queues.head(R::RCS0)));
+    assert(!queues.head(R::RCS0).fence && queues.acknowledge(R::CCS0,R::Quiescing,true));
+    assert(queues.acknowledge(R::CCS0,R::Resetting,true));
+    bind(8);
+    assert(queues.acknowledge(R::CCS0,R::Rebinding,guc.state()==GuCTransport::ready));
+    assert(queues.head(R::CCS0).fence==survivor && guc.schedule(survivor,80));
+    assert(!guc.retire(guilty) && guc.retire(survivor) && queues.retire(R::CCS0,queues.head(R::CCS0)));
+    assert(queues.close(ws) && queues.close(client) && guc.resets()==1);
+    assert(bank.snapshot().value[Counters::reset]==1);
+}
+
 int main() {
+    replay();
     ring(true);
     ring(false);
     context();

@@ -25,8 +25,10 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 cat >"$tmp/REVIEW.txt" <<'LIST'
 25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=1
-Stage 1.3o 仅供离线审查。当前禁止引导，未验证真实设备启动。
-[ ] 核对两个服务的 XeCounters 字典各六项、事件来源与快照一致性。零值需独立确认采集路径。
+Stage 1.3p 仅供离线审查。当前禁止引导，未验证真实设备启动。
+[ ] 独立 XeGraphics 复测特化、数组、间接提交及共享堆。验证 DMA 停止后回收、GuC 重建与无辜队列重放。
+[ ] XeAppleGVAProbe 仅静态候选 0x01080001。IOGVACodec 未签收，禁止据此宣称硬解发现。
+[ ] 核对两个服务的 XeCounters 字典分别九项和六项、事件来源与快照一致性。零值需独立确认采集路径。
 [ ] 在独立 XeGraphics 复测 Tile64 ARRAY 4x Resolve、CCS0 SIMD16/32 和 QuartzCore Glass BGRA8。
 [ ] XeGraphics setPowerState 仅仿真。核对 XePowerLeaseMTL7D55V1、Family2 电源档位、GT1 GuC 恢复、
     双 GT SLPC 独占 GGTT 页、CT 回复、Forcewake、RC6/MC6 驻留、MMIO 软复位及睡醒首帧。

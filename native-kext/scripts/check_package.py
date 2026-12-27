@@ -28,6 +28,16 @@ for name, providers in {
     if (data != info(Path(name)) or data["CFBundleIdentifier"] != "org.hacktion." + name
             or data["CFBundleExecutable"] != name):
         sys.exit("Unexpected metadata for " + name)
+    if name == "XeGraphics":
+        personality = data["IOKitPersonalities"][name]
+        probe = personality["XeAppleGVAProbe"]
+        icl = info(ext / "AppleIntelICLGraphics.kext")["IOKitPersonalities"]
+        generations = {entry.get("IOGVACodec") for entry in icl.values()}
+        if ("IOGVACodec" in personality or probe["Verified"] is not False
+                or probe["CandidateRendererID"] != 0x01080001
+                or (probe["KE1Class"], probe["KE1Variant"]) != (4, 2)
+                or probe["ICLReference"]["IOGVACodec"] not in generations):
+            sys.exit("Unexpected AppleGVA probe metadata")
     expected = {}
     for provider in providers:
         p = info(ext / (provider + ".kext"))
@@ -38,7 +48,7 @@ for name, providers in {
     if providers and len(subprocess.check_output(["otool", "-L", binary]).splitlines()) != 1:
         sys.exit("Dynamic dependency in " + name)
     if providers:
-        fields = ("dispatch_faults missed_irq fallback_wakeups tlb_rt_us rc6_transitions mc6_transitions"
+        fields = ("dispatch_faults missed_irq fallback_wakeups tlb_rt_us rc6_transitions mc6_transitions hang reset banned_clients"
                   if name == "XeGraphics" else
                   "vbl_miss steady_miss late_prod psr2_entries fbc_active bpc10_active")
         image = binary.read_bytes()

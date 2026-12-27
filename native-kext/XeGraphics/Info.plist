@@ -26,7 +26,21 @@
 			<string>0x7d558086</string>
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
-			<!-- GVA property hook reserved until media capability is verified. -->
+			<!-- 25G342 Stage 2a–2d static predicates only. KE1 4/2 passes the
+			     default Intel ID filter. The ICL KDK personality uses a generation
+			     string, not a bit mask. Neither Gen11 nor the renderer candidate
+			     is advertised to AppleGVA as a verified Meteor Lake property. -->
+			<key>XeAppleGVAProbe</key>
+			<dict>
+				<key>CandidateRendererID</key><integer>0x01080001</integer>
+				<key>KE1Class</key><integer>4</integer>
+				<key>KE1Variant</key><integer>2</integer>
+				<key>ICLReference</key>
+				<dict>
+					<key>IOGVACodec</key><string>Gen11</string>
+				</dict>
+				<key>Verified</key><false/>
+			</dict>
 			<key>MetalPluginName</key>
 			<string>XeMTLDriver</string>
 		</dict>

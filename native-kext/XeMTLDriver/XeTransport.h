@@ -14,7 +14,8 @@ typedef struct {
     void *second, *depth;
     XeIndexed draws[2];
     unsigned count;
-    bool sky, hdr, quartz;
+    bool sky, hdr, quartz, array;
+    const void *indirect;
     const nm_render_program *resolve;
     const void *sdf, *glassUniforms, *opacity;
     void *stencil;
@@ -37,7 +38,7 @@ typedef struct {
 typedef struct {
     bool (*blit)(XeBinding, XeBinding, unsigned rows, bool srcTile, bool dstTile);
     bool (*available)(void);
-    bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding[3], unsigned groups);
+    bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding[3], unsigned groups, const void *indirect);
     bool (*render)(const nm_render_program *, void *pixels, bool tile4, const XeDraw *);
     kern_return_t (*handshake)(XeIdentity *);
     kern_return_t (*exchange)(const XePacket *);

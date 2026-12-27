@@ -82,19 +82,12 @@ XE_METAL_CLASS(_MTLRenderPipelineState, _MTLAllocation, MTLRenderPipelineState, 
                                         swizzle:(MTLTextureSwizzleChannels)swizzle { return nil; }
 @end
 
-@implementation XeMTLLibrary {
-@public
-    NSDictionary<NSString *, id<MTLFunction>> *_entries;
-}
-- (NSArray<NSString *> *)functionNames { return _entries.allKeys; }
-- (id<MTLFunction>)newFunctionWithName:(NSString *)name { return name ? _entries[name] : nil; }
-@end
-
 @implementation XeMTLFunction {
 @public
     nm_air_module_t _air;
     BOOL _system;
-    NSData *_bitcode, *_key;
+    NSData *_bitcode, *_key, *_values;
+    nm_specialization _spec;
 }
 - (void)dealloc { nm_air_module_dispose(&_air); }
 - (NSString *)name { return @(_air.kernel_name); }
@@ -119,6 +112,22 @@ static NSData *digest(NSData *data) {
     return [NSData dataWithBytes:bytes length:sizeof(bytes)];
 }
 
+#include "Constants.inc"
+@implementation XeMTLLibrary {
+@public
+    NSDictionary<NSString *, id<MTLFunction>> *_entries;
+}
+- (NSArray<NSString *> *)functionNames { return _entries.allKeys; }
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name { return name ? _entries[name] : nil; }
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values
+                                error:(NSError **)error {
+    XeMTLFunction *fn = specialize((id)[self newFunctionWithName:name],values);
+    if (!fn && error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain
+        code:MTLLibraryErrorCompileFailure userInfo:nil];
+    return fn;
+}
+@end
+
 #include "Cache.inc"
 #include "air/direct.h"
 
@@ -126,7 +135,7 @@ static NSData *digest(NSData *data) {
 @public
     NSData *_code;
     NSUInteger _width;
-    BOOL _atomic, _ci, _mps;
+    BOOL _array, _atomic, _ci, _mps;
     nm_intel_cs_binary_t *_kernel;
 }
 - (void)dealloc {
@@ -148,7 +157,7 @@ static NSData *digest(NSData *data) {
     MTLPixelFormat _format;
     NSData *_storage;
     struct intel_device_info *_dev;
-    BOOL _uniforms, _sky, _mrt, _stencil, _maskWrite, _hdr, _quartz;
+    BOOL _array, _uniforms, _sky, _mrt, _stencil, _maskWrite, _hdr, _quartz;
 }
 - (void)dealloc {
     if (_resolve) { nm_render_dispose(_resolve); free(_resolve); }
@@ -302,12 +311,14 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Expected Xe kernel");
     nm_metallib_fn_t input = {.stage=NM_AIR_STAGE_KERNEL, .name=kernel->_air.kernel_name,
         .bitcode=kernel->_bitcode.bytes, .bitcode_size=kernel->_bitcode.length};
-    BOOL storage=[fn.name isEqual:@"write_2d"], reduce=[fn.name isEqual:@"slm_reduce"];
+    BOOL array=[fn.name isEqual:@"array_write"];
+    BOOL fc=[fn.name isEqual:@"specialize"] && kernel->_air.specialization;
+    BOOL storage=array || [fn.name isEqual:@"write_2d"], reduce=[fn.name isEqual:@"slm_reduce"];
     BOOL ci=kernel->_system && [fn.name isEqual:@"convert_rgb8_to_rgba8_texture"];
     BOOL atomic=[fn.name isEqual:@"atomic_hist"];
-    unsigned width=(storage || ci)?32:64;
+    unsigned width=(storage || ci || fc)?32:64;
     nm_isa_source source;
-    if (!(computeCache ? nm_isa_get(computeCache,&input,width,&bin,&source,msg,sizeof(msg)) :
+    if (!(computeCache ? nm_isa_get_specialized(kernel->_air.specialization,computeCache,&input,width,&bin,&source,msg,sizeof(msg)) :
           nm_compile_air_to_intel_cs(&kernel->_air,width,&bin,msg,sizeof(msg)))) {
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure,
                     [NSString stringWithUTF8String:msg] ?: @"Compute compilation failed");
@@ -317,11 +328,12 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_code = [NSData dataWithBytes:bin.binary length:bin.binary_size];
     state->_width = bin.simd_size;
     state->_atomic = atomic;
+    state->_array = array;
     state->_ci = ci;
     state->_mps = kernel->_system && ([fn.name isEqual:@"batchNormSimpleBufferCopy"] || [fn.name isEqual:@"batchNormSimpleBufferFillFloat"]);
-    if (([fn.name isEqual:@"simdgroup_ops"] || [fn.name isEqual:@"vec_add"] || reduce || storage || ci || atomic || state->_mps) &&
+    if ((fc || [fn.name isEqual:@"simdgroup_ops"] || [fn.name isEqual:@"vec_add"] || reduce || storage || ci || atomic || state->_mps) &&
         (reduce ? bin.shared_bytes==256 && bin.uses_barrier && bin.threads_per_tg>=2 :
-                  !bin.shared_bytes && !bin.uses_barrier) && bin.num_buffers==(storage?0u:ci?2u:3u) && (state->_kernel = malloc(sizeof(bin))))
+                  !bin.shared_bytes && !bin.uses_barrier) && bin.num_buffers==(storage?0u:ci?2u:fc?1u:3u) && (state->_kernel = malloc(sizeof(bin))))
         *state->_kernel = bin;
     else nm_intel_cs_binary_dispose(&bin);
     return state;
@@ -339,6 +351,8 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     BOOL quartz=vs->_system && fs->_system && [vs.name isEqual:@"read_surf_vert"] && [fs.name isEqual:@"read_surf_frag"];
     if ((hdr != (a.pixelFormat==MTLPixelFormatRGBA16Float)) || (hdr && blend) ||
         (quartz && (!blend || a.pixelFormat!=MTLPixelFormatBGRA8Unorm))) return nil;
+    BOOL array = [vs.name isEqual:@"array_vs"] && [fs.name isEqual:@"array_fs"];
+    if (array && (!fs->_air.specialization || blend || a.pixelFormat!=MTLPixelFormatBGRA8Unorm)) return nil;
     BOOL edge = [vs.name isEqual:@"edge_vs"] && [fs.name isEqual:@"edge_fs"];
     BOOL glass = fs->_system && [vs.name isEqual:@"glass_vs"] &&
                  [fs.name isEqual:@"glass_background_no_bleed_lph"];
@@ -419,7 +433,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Unsupported Xe render pair");
     }
     // The fixed SBE layout in render_batch.h reads exactly two vec4 slots.
-    if (!disk && !hdr && !quartz && (p.sampled || mrt)) {
+    if (!disk && !array && !hdr && !quartz && (p.sampled || mrt)) {
         for (unsigned i=0; i<(sky || mrt ? 1u : 2u); i++) {
             if (p.vs.base.vue_map.varying_to_slot[VARYING_SLOT_VAR0+i] != (int)i+2 ||
                 p.fs.urb_setup[VARYING_SLOT_VAR0+i] != (int)i || p.fs.flat_inputs ||
@@ -437,10 +451,10 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_format = a.pixelFormat;
     state->_uniforms = [vs.name isEqual:@"composite_vs"] && [fs.name isEqual:@"composite_fs"];
     state->_stencil=stencil; state->_maskWrite=stencil && !a.writeMask;
-    state->_hdr=hdr; state->_quartz=quartz; state->_sky=sky; state->_mrt=mrt;
+    state->_array=array; state->_hdr=hdr; state->_quartz=quartz; state->_sky=sky; state->_mrt=mrt;
     BOOL textured = quartz || sky || state->_uniforms || ([vs.name isEqual:@"tex_vs"] && [fs.name isEqual:@"tex_fs"]);
     BOOL triangle = [vs.name isEqual:@"tri_vs"] && [fs.name isEqual:@"tri_fs"];
-    if (((glass && p.sampled) || (edge && !p.sampled) || (hdr && p.sampled) || ((triangle || mrt || stencil) && !blend && !p.sampled) || (textured && blend && p.sampled &&
+    if (((array && p.sampled) || (glass && p.sampled) || (edge && !p.sampled) || (hdr && p.sampled) || ((triangle || mrt || stencil) && !blend && !p.sampled) || (textured && blend && p.sampled &&
           a.pixelFormat == MTLPixelFormatBGRA8Unorm)) &&
         (stencil || a.writeMask == MTLColorWriteMaskAll) && (state->_program = malloc(sizeof(p)))) *state->_program = p;
     else nm_render_dispose(&p);

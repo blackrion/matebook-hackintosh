@@ -113,11 +113,11 @@ echo "Invalid arguments and wrong system build rejected"
 xcrun clang "${flags[@]}" -fobjc-arc tests/verify_metal_live.m \
     -framework Foundation -framework Metal -framework IOSurface -o build/verify_metal_live
 build/verify_metal_live "$bundle" offline | tee build/advanced-cold.log
-# A second process must restore the additional linked pairs and all eight walkers.
+# A second process must restore the additional linked pairs and all eleven walkers.
 build/verify_metal_live "$bundle" offline > build/advanced-hot.log
 [[ $(grep -c 'Render ISA source=compiled' build/advanced-cold.log) -ge 4 ]]
-[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 12 ]]
-[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 8 ]]
+[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 14 ]]
+[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 11 ]]
 grep -q 'SkyLight PSO memory hit' build/advanced-hot.log
 
 # Only the explicitly requested hardware gate opens the prototype service.
@@ -125,7 +125,7 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
     xcrun clang "${flags[@]}" "${includes[@]}" tests/handshake.c -framework IOKit -o build/handshake
     cd ..
     out="$PWD/native-kext/build"
-    ./hacktion counters | tee "$out/before"
+    python3 -B native-kext/scripts/gpu_counters.py | tee "$out/before"
     # Reject an unexpected sticky fault mask before opening the device.
     python3 -B native-metal/tests/check_counters.py "$out/before" "$out/before" >/dev/null
     "$out/handshake" "$bin"
@@ -137,13 +137,18 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass constants array indirect heap; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?
         elif [[ $stage == simd* ]]; then
             (cd native-kext && INTEL_SIMD_DEBUG="cs${stage#simd}" \
                 build/verify_metal_live "$bundle" "$stage") || status=$?
+        elif [[ $stage == heap || $stage == constants ]]; then
+            (cd native-kext && leaks --atExit -- build/verify_metal_live "$bundle" "$stage") > "$out/$stage.log" 2>&1 || status=$?
+            cat "$out/$stage.log"
+            grep -q '0 leaks for 0 total leaked bytes.' "$out/$stage.log" || status=1
+            [[ $(grep -c 'Compute ISA source=2' "$out/$stage.log") -ge 2 ]] || status=1
         elif [[ $stage == relay ]]; then
             (cd native-kext && leaks --atExit -- build/verify_metal_live "$bundle" relay) > "$out/relay.log" 2>&1 || status=$?
             cat "$out/relay.log"
@@ -166,7 +171,7 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         else
             (cd native-kext && build/verify_metal_live "$bundle" "$stage") || status=$?
         fi
-        ./hacktion counters | tee "$out/after-$stage"
+        python3 -B native-kext/scripts/gpu_counters.py | tee "$out/after-$stage"
         python3 -B native-metal/tests/check_counters.py "$out/before" "$out/after-$stage"
         [[ $status == 0 ]] || exit "$status"
     done

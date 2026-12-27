@@ -28,6 +28,7 @@ public:
     bool retire(uint64_t token);
     bool expire(uint64_t now);
     void reset();
+    uint64_t runningToken() const { return phase==running ? lastToken : 0; }
     State state() const { return phase; }
     uint64_t doorbells() const { return notifications; }
     uint64_t resets() const { return recoveries; }

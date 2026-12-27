@@ -4,6 +4,8 @@
 #include "Events.inc"
 @interface XePrototypeDevice : NSObject
 @property const XeTransport *transport;
+@property NSUInteger resident;
+- (void)releaseBytes:(NSUInteger)n;
 @end
 
 @interface XeMTLCommandQueue : NSObject
@@ -21,7 +23,8 @@
 @property (copy) BOOL (^operation)(const XeTransport *);
 @property MTLCommandBufferStatus result;
 @end
-@interface XeMTLBuffer : NSObject
+#include "Heap.inc"
+@interface XeMTLBuffer : XeAllocation
 @property void *pages;
 @property (copy) void (^releasePages)(void *, NSUInteger);
 @property NSUInteger capacity;
@@ -32,7 +35,8 @@
 @end
 @implementation XeMTLSamplerState
 @end
-@interface XeMTLTexture : NSObject
+@interface XeMTLTexture : XeAllocation
+@property void *linear;
 @property NSMutableData *rgba, *z;
 @property NSUInteger side;
 @property BOOL multisample;
@@ -44,7 +48,6 @@
 @implementation XeMTLBuffer
 - (void)dealloc {
     if (_releasePages) _releasePages(_pages,_requested);
-    else free(_pages);
 }
 - (void *)contents {
     return _pages;
@@ -58,10 +61,34 @@
 @end
 
 @implementation XeMTLTexture
+
+- (void)transfer:(void *)ptr row:(NSUInteger)stride region:(MTLRegion)r level:(NSUInteger)level
+           slice:(NSUInteger)slice write:(BOOL)write {
+    if (!_linear || !ptr || level || slice>=self.arrayLength || r.origin.z || r.size.depth!=1 ||
+        r.origin.x>=_side || r.origin.y>=_side || r.size.width>_side-r.origin.x ||
+        r.size.height>_side-r.origin.y || stride<4*r.size.width || stride>NSUIntegerMax/_side) return;
+    for (NSUInteger y=0;y<r.size.height;++y) {
+        void *gpu=(uint32_t *)_linear+(slice*_side+r.origin.y+y)*_side+r.origin.x;
+        void *cpu=(uint8_t *)ptr+y*stride;
+        memcpy(write ? gpu : cpu,write ? cpu : gpu,4*r.size.width);
+    }
+}
+- (void)getBytes:(void *)p bytesPerRow:(NSUInteger)b bytesPerImage:(NSUInteger)i
+      fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m slice:(NSUInteger)s {
+    [self transfer:p row:b region:r level:m slice:s write:NO];
+}
+- (void)getBytes:(void *)p bytesPerRow:(NSUInteger)b fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m {
+    [self transfer:p row:b region:r level:m slice:0 write:NO];
+}
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m slice:(NSUInteger)s
+            withBytes:(const void *)p bytesPerRow:(NSUInteger)b bytesPerImage:(NSUInteger)i {
+    [self transfer:(void *)p row:b region:r level:m slice:s write:YES];
+}
 - (void)replaceRegion:(MTLRegion)r
           mipmapLevel:(NSUInteger)level
             withBytes:(const void *)src
           bytesPerRow:(NSUInteger)stride {
+    if (_linear) { [self transfer:(void *)src row:stride region:r level:level slice:0 write:YES]; return; }
     if (!_rgba || !src || level >= self.mipmapLevelCount) return;
     NSUInteger n = _side >> level, row = n * (_format == MTLPixelFormatRGBA16Float ? 8 : 4);
     if (r.origin.x || r.origin.y || r.origin.z || r.size.depth != 1 ||
@@ -77,10 +104,10 @@
     return 0;
 }
 - (NSUInteger)width {
-    return _rgba ? _side : 256;
+    return _side ?: 256;
 }
 - (NSUInteger)height {
-    return _rgba ? _side : 256;
+    return _side ?: 256;
 }
 - (NSUInteger)depth {
     return 1;
@@ -92,9 +119,10 @@
     return _side == 64 && _rgba && _format == MTLPixelFormatRGBA16Float ? 2 : 1;
 }
 - (NSUInteger)arrayLength {
-    return 1;
+    return _linear && _side==128 ? 4 : 1;
 }
 - (MTLTextureType)textureType {
+    if (self.arrayLength==4) return MTLTextureType2DArray;
     return _multisample ? MTLTextureType2DMultisample : MTLTextureType2D;
 }
 - (MTLPixelFormat)pixelFormat {
@@ -149,6 +177,8 @@
     XeMTLBuffer *_buffers[3];
     NSUInteger _offsets[3], _slm;
     XeMTLTexture *_storage;
+    XeMTLBuffer *_indirect;
+    NSUInteger _argumentOffset;
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
     if (![self canEncode] || i || n % 16 || n > 768)
@@ -158,7 +188,7 @@
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     if (![self canEncode] || i || ![t isMemberOfClass:XeMTLTexture.class] ||
-        t.usage != MTLTextureUsageShaderWrite || t.pixelFormat != MTLPixelFormatBGRA8Unorm)
+        !(t.usage & MTLTextureUsageShaderWrite) || t.pixelFormat != MTLPixelFormatBGRA8Unorm)
         self.cb.invalid = YES;
     else
         _storage = (XeMTLTexture *)t;
@@ -177,9 +207,32 @@
     _buffers[i] = (XeMTLBuffer *)b;
     _offsets[i] = o;
 }
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o
+                        threadsPerThreadgroup:(MTLSize)t {
+    if (![b isMemberOfClass:XeMTLBuffer.class] || o%4 || o>b.length || b.length-o<12 ||
+        !_state || !_state->_array) { self.cb.invalid=YES; return; }
+    _indirect=(id)b;
+    _argumentOffset=o;
+    [self dispatchThreadgroups:MTLSizeMake(4,128,4) threadsPerThreadgroup:t];
+}
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
     const nm_intel_cs_binary_t *k = _state ? _state->_kernel : NULL;
-    if (![self canEncode] || !k || !g.width || g.width > 65536 || g.depth != 1 ||
+    if (k && (_state->_array || k->num_buffers==1)) {
+        BOOL array=_state->_array;
+        if (![self canEncode] || _slm || t.width!=32 || t.height!=1 || t.depth!=1 ||
+            (array ? (_storage.arrayLength!=4 || g.width!=4 || g.height!=128 || g.depth!=4) :
+             (_storage || g.width!=2048 || g.height!=1 || g.depth!=1 ||
+              _buffers[0].length-_offsets[0]<262144))) { self.cb.invalid=YES; return; }
+        self.cb.operation=^BOOL(const XeTransport *transport) {
+            XeBinding b[3]={};
+            if (array) b[0]=(XeBinding){self->_storage.linear,262144,0};
+            else b[0]=(XeBinding){self->_buffers[0].contents,self->_buffers[0].capacity,self->_offsets[0]};
+            const void *args=self->_indirect ? (uint8_t *)self->_indirect.contents+self->_argumentOffset : NULL;
+            return transport->compute && transport->compute(self->_state->_kernel,b,(unsigned)g.width,args);
+        };
+        return;
+    }
+    if (_storage.arrayLength==4 || ![self canEncode] || !k || !g.width || g.width > 65536 || g.depth != 1 ||
         g.height != (_storage ? 256 : 1) || t.width != k->local_size[0] || t.height != 1 || t.depth != 1 ||
         !!_storage != (!k->num_buffers || _state->_ci) || (_storage && g.width != (_state->_ci ? 2 : 8)) ||
         (_slm && (!k->shared_bytes || k->shared_bytes + _slm > 1024))) {
@@ -225,7 +278,7 @@
         // A dispatch owns its allocation size. Do not mutate the cached PSO.
         nm_intel_cs_binary_t dispatch = *self->_state->_kernel;
         dispatch.shared_bytes += (uint32_t)self->_slm;
-        return transport->compute && transport->compute(&dispatch, bindings, (unsigned)g.width);
+        return transport->compute && transport->compute(&dispatch, bindings, (unsigned)g.width,NULL);
     };
 }
 @end
@@ -274,7 +327,7 @@
         a.resolveTexture.usage == MTLTextureUsageRenderTarget :
         a.loadAction == MTLLoadActionLoad && a.storeAction == MTLStoreActionStore && !a.resolveTexture;
     if (![a.texture isMemberOfClass:XeMTLTexture.class] || a.texture.usage != MTLTextureUsageRenderTarget ||
-        !validStore || (!ms && !a.texture.iosurface) || a.level || a.slice ||
+        !validStore || (!ms && !a.texture.iosurface && !((XeMTLTexture *)a.texture).linear) || a.level || a.slice ||
         a.depthPlane || (s.texture && (![s.texture isMemberOfClass:XeMTLTexture.class] ||
         s.texture.pixelFormat != MTLPixelFormatStencil8 || s.loadAction != MTLLoadActionClear || s.clearStencil ||
         s.storeAction != MTLStoreActionStore || s.level || s.slice || s.depthPlane || d.depthAttachment.texture ||
@@ -371,7 +424,9 @@
 }
 @end
 
+#include "Suballocate.inc"
 @implementation XePrototypeDevice
+#include "Memory.inc"
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count {
     return count == 1 || count == 4;
 }
@@ -418,6 +473,17 @@
     return (id)s;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+    NSUInteger n=textureLayout(d).size;
+    if (n) {
+        XeMTLTexture *t=[XeMTLTexture new];
+        t.linear=[t allocatePages:n];
+        if (!t.linear) return nil;
+        t.side=d.width;
+        t.usage=d.usage;
+        t.format=d.pixelFormat;
+        [self charge:t size:n];
+        return (id)t;
+    }
     if (d.textureType == MTLTextureType2DMultisample && d.sampleCount == 4 &&
         d.width == 256 && d.height == 256 && d.depth == 1 && d.arrayLength == 1 &&
         d.mipmapLevelCount == 1 && d.pixelFormat == MTLPixelFormatBGRA8Unorm &&
@@ -426,6 +492,7 @@
         t.multisample = YES; // transient allocation belongs to the render submission
         t.format = d.pixelFormat;
         t.usage = d.usage;
+        [self charge:t size:t.z.length];
         return (id)t;
     }
     if ((d.pixelFormat == MTLPixelFormatDepth32Float || d.pixelFormat == MTLPixelFormatStencil8) && d.textureType == MTLTextureType2D && d.width == 256 &&
@@ -436,6 +503,7 @@
         t.z = [NSMutableData dataWithLength:d.pixelFormat == MTLPixelFormatStencil8 ? 65536 : 262144];
         t.format = d.pixelFormat;
         t.usage = d.usage;
+        [self charge:t size:t.z.length];
         return (id)t;
     }
     BOOL hdr = d.pixelFormat == MTLPixelFormatRGBA16Float;
@@ -450,6 +518,7 @@
     t.usage = d.usage;
     t.side = d.width;
     t.rgba = [NSMutableData dataWithLength:hdr ? (d.width == 64 ? 40960 : 524288) : d.width * d.height * 4];
+    [self charge:t size:t.rgba.length];
     return (id)t;
 }
 - (id<MTLCommandQueue>)newCommandQueue {
@@ -470,17 +539,12 @@
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)opts {
     if (!n || n > (1u << 24) || opts != MTLResourceStorageModeShared) return nil;
     size_t size = (n + 4095) & ~4095ull;
-    void *ptr = NULL;
-    if (posix_memalign(&ptr, 4096, size)) return nil;
-    memset(ptr, 0, size);
     XeMTLBuffer *b = [XeMTLBuffer new];
-    if (!b) {
-        free(ptr);
-        return nil;
-    }
-    b.pages = ptr;
+    b.pages = [b allocatePages:size];
+    if (!b.pages) return nil;
     b.capacity = size;
     b.requested = n;
+    [self charge:b size:size];
     return (id)b;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d

@@ -240,6 +240,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 #include "Wave15.inc"
 
 #include "Wave16.inc"
+#include "Wave17.inc"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -250,7 +251,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        NSArray *stages=@[@"offline",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
+        NSArray *stages=@[@"offline",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
                            @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"relay",@"mrt",@"slm",@"storage",@"sky"];
         CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
         BOOL live = strcmp(argv[2],"offline") != 0;
@@ -259,6 +260,10 @@ int main(int argc, char **argv) {
         id<MTLDevice> d = [(Class<XeDeviceFactory>)bundle.principalClass xeDeviceWithLiveTransport:live];
         CHECK(d);
         id<MTLCommandQueue> q = [d newCommandQueue];
+        if (!live || !strcmp(argv[2],"constants")) CHECK(!constants(d,q,nil,live));
+        if (!live || !strcmp(argv[2],"array")) CHECK(!layered(d,q,nil,live,NO));
+        if (!live || !strcmp(argv[2],"indirect")) CHECK(!layered(d,q,nil,live,YES));
+        if (!live || !strcmp(argv[2],"heap")) CHECK(!heapTest(d,q,live));
         CHECK(q && ![d newBufferWithLength:0 options:0]);
         id<MTLCommandBuffer> bad = [q commandBuffer];
         id<MTLComputeCommandEncoder> e = [bad computeCommandEncoder];

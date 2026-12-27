@@ -13,6 +13,8 @@
     NSUInteger _vo[2], _io[2];
     XeMTLDepthStencilState *_depthState;
     XeDraw _draw;
+    XeMTLBuffer *_indirect;
+    NSUInteger _argumentOffset;
     unsigned _passes, _ref;
 }
 - (instancetype)init {
@@ -95,7 +97,7 @@
         if (i == 3) _background = (XeMTLTexture *)t;
         else _sdf = (XeMTLTexture *)t;
     } else if ([self canEncode] && !_draw.count && !i && [t isMemberOfClass:XeMTLTexture.class] &&
-        ((XeMTLTexture *)t).rgba)
+        (((XeMTLTexture *)t).rgba || t.arrayLength==4))
         _source = (XeMTLTexture *)t;
     else
         self.cb.invalid = YES;
@@ -111,6 +113,13 @@
         _state = (XeMTLRenderPipelineState *)p;
     else
         self.cb.invalid = YES;
+}
+- (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o {
+    if (![b isMemberOfClass:XeMTLBuffer.class] || o%4 || o>b.length || b.length-o<16 ||
+        !_state || !_state->_array) { self.cb.invalid=YES; return; }
+    _indirect=(id)b;
+    _argumentOffset=o;
+    [self drawPrimitives:type vertexStart:0 vertexCount:4];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)first vertexCount:(NSUInteger)n {
     BOOL glass = _state && _state->_program && _state->_program->dual_texture;
@@ -145,11 +154,12 @@
     }
     if (![self canEncode] || !_state || !_state->_program || _state->_stencil || _state->_mrt || _second || _depthState ||
         _state->_format != _target.format || first ||
-        ((_state->_hdr || _state->_quartz) ?
+        (_state->_array != (_source.arrayLength==4)) ||
+        ((_state->_array || _state->_hdr || _state->_quartz) ?
           (type != MTLPrimitiveTypeTriangleStrip || n != 4 || _draw.width != 256 || _draw.height != 256) :
           (type != MTLPrimitiveTypeTriangle || n != 3)) ||
         (_source && (_source.width != (_state->_hdr ? 64 : _state->_quartz ? 256 : 128) ||
-                     _source.format != (_state->_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm))) ||
+                     _source.format != (_state->_array ? MTLPixelFormatBGRA8Unorm : _state->_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm))) ||
         _state->_hdr != _sampler.linearMip || _state->_quartz != !!_mip ||
         _state->_program->sampled != !!_source || (!!_source && !_state->_quartz) != !!_sampler || _state->_uniforms != !!_vertex ||
         !!_vertex != !!_clip || _state->_sky != !!_vb[0] || !!_vb[0] != !!_vb[1]) {
@@ -164,6 +174,11 @@
         d.stencil = self.stencil.z.mutableBytes;
         d.resolve = self->_state->_resolve;
         d.texture = (self->_background ?: self->_source).rgba.bytes;
+        if (self->_state->_array) {
+            d.array=true;
+            d.texture=self->_source.linear;
+            if (self->_indirect) d.indirect=(uint8_t *)self->_indirect.contents+self->_argumentOffset;
+        }
         d.sdf = self->_sdf.rgba.bytes;
         d.glassUniforms = self->_glassUniforms.bytes;
         d.opacity = self->_opacity.bytes;
@@ -179,7 +194,7 @@
                 d.draws[i].indices = (uint8_t *)self->_ib[i].contents + self->_io[i];
         }
         return transport->render &&
-               transport->render(self->_state->_program, IOSurfaceGetBaseAddress(self.target.iosurface),
+               transport->render(self->_state->_program, self.target.linear ?: IOSurfaceGetBaseAddress(self.target.iosurface),
                                  self.target.format == MTLPixelFormatRGB10A2Unorm, &d);
     };
 }

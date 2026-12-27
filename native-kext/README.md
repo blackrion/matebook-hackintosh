@@ -1,13 +1,71 @@
-# Stage 1.3o · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3p · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 42d2e2b）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（含 Stage 1.2q，基线 d510ba7）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3p · Wave 17 · 特化、数组、间接执行与共享堆
+
+[标准 API 测试](tests/Wave17.inc) 在本机 25G342 加载构建目录的 XeMTLDriver.bundle。
+设备仍由原型工厂创建，使用现役 IntelXe type 0 在 8086:7D55 上提交，每个 user fence
+限时 2 秒。未安装 bundle 或 Kext，未签收系统自动发现、独立 XeGraphics 启动或白果对照。
+
+| 本机提交 | 精确回读 |
+|---|---|
+| CCS0 specialize，false、2.0、无 bias、mask 341 | FP32 65536/65536，ISA SHA-256 `ffca9c5a67d3adffdc53721e0981c5f4470e3a19a0bf596046f27e2a5908bfef` |
+| CCS0 specialize，true、0.5、bias −7、mask 341 | FP32 65536/65536，ISA SHA-256 `7fb7ec0d685f11247914dcf556c12c13470bd5dcaec25450e1445dc7a9498c01` |
+| 4 × 128² BGRA8，CCS0 写入，RCS0 采样至 256² | 直接执行和间接执行均逐层 65536/65536、输出 65536/65536 |
+| 1 MiB MTLHeap 子分配 | 两组缓冲区特化和间接数组写入、采样、渲染目标各 65536/65536，释放后设备计费回到基线 |
+
+* [常量](XeMTLDriver/Constants.inc) 使用 25G342 Metal 私有读取选择器，按索引排序并立即复制
+  Bool、UInt、Int、Float 原始位。暂不支持按名传值和向量。计算交给 ABI 3 的
+  nm_isa_get_specialized，链接管线也散列特化值。两组均验证进程内热命中及跨进程磁盘恢复。
+* [传输](XeMTLDriver/XeTransport.c) 在两个 VM 中导入同一组共享数组页。间接参数在编码完成后填入，
+  提交时从非零偏移快照到批缓冲区，校验后由 GPU 加载寄存器。仅接收 4×128×4 组、
+  每组 32×1×1 和 TriangleStrip 的 (4,1,0,0)，未覆盖任意网格、零拷贝参数或 GPU 生成参数链。
+* [分配器](XeMTLDriver/Suballocate.inc) 只支持 Shared、Automatic、非跟踪堆，4 KiB 页，
+  堆上限 256 MiB，单缓冲区上限 16 MiB。纹理限定上述数组和 BGRA8 渲染目标。
+  [Mach 可清除对象](XeMTLDriver/Heap.inc) 覆盖整堆、独立共享缓冲区与上述独立纹理。
+  子资源单独切换时只保留逻辑状态，不能独立清除同一 VM 对象的部分页。
+  currentAllocatedSize 统计设备拥有的资源分配，堆只收一次，外部 IOSurface、NoCopy、
+  瞬时提交 BO 和编译器缓存不计入。未实测系统内存压力回收。
+
+### GuC 故障隔离与 AppleGVA 边界
+
+[恢复模型](XeGraphics/core/Recovery.hpp) 由调用方串行化。仅匹配当前调度 token 的超时
+可以封禁队首客户。移除其待发任务，活动引用等到停止确认才回收。复位失败保留暂停状态，
+重建上下文后按原顺序重放无辜任务，拒绝旧代完成通知。未受影响的引擎继续运行。
+[CT 测试](tests/sync.cpp) 注入真实模型的超时、重新注册 LRC、启用和完成回复。
+[并发测试](tests/counters.cpp) 在 ASan/UBSan 和 TSan 下各注入 2000 次故障，验证
+hang、reset、banned_clients 均为 2000。XeGraphics 的 XeCounters 扩为九项，
+XeFramebuffer 保留六项。未接入运行内核的故障中断，未对桌面或 WindowServer 注入故障。
+
+[静态元数据](XeGraphics/Info.plist) 中 XeAppleGVAProbe 仅记录 0x01080001 的 KE1 4/2
+候选分类。25G342 KDK 的 AppleIntelICLGraphics 使用字符串 IOGVACodec=Gen11，
+仅作为嵌套参考，未向顶层发布 ICL 身份。Stage 2a–2d 的静态过滤结果不能证明
+Meteor Lake 的编解码能力、VT 冷启动或 AppleGVA 自动发现。
+
+### 复验
+
+从仓库根目录先运行 `python3 -B native-kext/scripts/gpu_counters.py`。该脚本只读 sysctl
+和诊断报告，沿用仓库解析器，无需 sudo。仅在已确认历史粘滞位为 0x22 的本次启动中执行以下命令。
+
+```sh
+XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x22 native-kext/scripts/verify_abi_and_build.sh
+native-kext/scripts/stage_usb_package.sh
+```
+
+START=0 为默认模式。START=1 只生成隔离产物。两模式各 2868/2868 槽，零纯虚引用，
+XeGraphics 和 XeFramebuffer 的 KDK 导入分别为 714/398 与 731/410。
+离线跨进程恢复 14 个渲染管线、11 个计算内核。仓库单测 7/7。25 段真机回归中，
+stall、hang、missed_irq、dispatch_faults 保持 0、1、0、0x22。前两项来自本次开机
+诊断报告，粘滞位不变无法排除同位重触发。constants、heap、relay、stress 进程的
+leaks 均为 0。USB 预检目录仅供离线审查，签名及摘要不代表可引导。
 
 ## 1.3o · Wave 16 · 4x Resolve、simdgroup、Liquid Glass 与诊断计数器
 
