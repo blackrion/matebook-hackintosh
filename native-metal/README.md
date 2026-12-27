@@ -754,3 +754,53 @@ AIR64 的 `air.indirect_buffer` 记录为 24 B、8 B 对齐。解码器核对四
 [QuartzCore 测试](xe_submit/liquid_glass_live.c)核对系统原版片元入口 HASH 并编译其四个 helper，保留 AIR 字节码。测试顶点程序提供 sdf_uv 和 src_uv。纹理 3 映射到 BTI 1。缓冲 1 的 272 B 由 48 B SDF 参数和 224 B 玻璃参数组成，缓冲 6 的 EDR 比例为 1。矩形模式半宽高均为 2，全图在内部，恒等色矩阵、无位移。CPU 用源图通道重排逐像素核对。相同输入两次差异为 0，红通道从 64 改为 192 后 65536 个像素全部按预期变化。未覆盖边缘抗锯齿、动态折射或 WindowServer 集成。
 
 本次快速回归 19/19，引用与资产单测 7/7。严格编译、动态依赖、链接符号和加载映像审计通过。156 次计数器检查均通过，前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为零。粘滞位不能区分同一位重复置位。平台源码许可检查返回 MIT。
+
+## Stage 1.2s · 管线二进制归档、CoreImage 双分派与 MPS 解码
+
+在仓库根目录运行。先核对本次启动的故障位，默认要求零。本次已确认历史值为 `0x22`，仅在同样的基线下设置 `export NM_EXPECT_DISPATCH_FAULTS=0x22`。
+
+```sh
+python3 native-metal/tests/check_counters.py --sample
+bash native-metal/scripts/build_stage1_archive_ci_chain.sh
+bash native-metal/scripts/regress_stage1_fast.sh
+NM_MPS_LOG=/tmp/mps-after.log NM_MPS_BASELINE=/tmp/mps-before.log bash native-metal/scripts/build_stage1_mps.sh
+NM_MPS_RETRY=,2115,2117, bash native-metal/scripts/build_stage1_mps.sh
+```
+
+没有历史日志时省略 `NM_MPS_BASELINE`。复测用七库去重后的 CS 序号，从 1 开始，逗号包围，避免同名内核混淆。七库全扫独立于快速回归。
+
+### 固定布局的 MTLBinaryArchive 原型
+
+[归档层](compiler/binary_archive.c)使用私有小端格式。头部记录魔数、版本、PCI 8086:7D55、gfx 12.70 和 ISA ABI。按 SHA-256 键排序，键覆盖整份 metallib、入口名、管线类型、固定布局选项与按索引排列的 Function Constant 类型及有效分量。每条摘要覆盖版本、设备、键、长度、打包后的 Gen125 命令和绑定状态、CS 或 VS+FS 代码。临时文件写完后原子替换。仅加载本用户私有目录内可信构建产生的归档，摘要仅用于检错。这里没有实现系统 Objective-C 协议、苹果磁盘格式互通或任意地址重定位。
+
+[真机测试](xe_submit/archive_live.c)分为两个进程。创建器从 Xcode 生成的同一份 metallib 编译三条管线。加载器使用原文件算键，既不解析 AIR 也不链接 NIR 或 BRW。对相同输入的独立进程单次测量，冷编译连同绑定生成 10.423 ms，文件读取、校验及恢复 0.503 ms。均不计 Xcode 构建、公共键计算和 GPU 提交，未清空系统文件缓存。
+
+| 8086:7D55 rev 08 | ISA 字节 | 逐项精确匹配 |
+|---|---:|---|
+| CCS0 vec_add | 512 | 4096/4096，剩余 61440 项保护值不变 |
+| RCS0 tri_vs + tri_fs | 224 + 336 | 4096 个三角形内部像素及 61440 个外部像素全部匹配 |
+| CCS0 specialize | 304 | 65536/65536，掩码 341、缩放 0.5、偏移 −7 |
+
+[归档单测](tests/test_binary_archive.c)验证乱序输入生成相同文件、特化键分离、重复键拒绝及原文件保留。逐字节篡改、逐位置截断和尾随数据共 585 例均拒绝。Apple ASan 不提供 LeakSanitizer，本机另以 leaks --atExit 检测同一单测，泄漏 0 B。
+
+### CoreImage 原版双分派
+
+[CoreImage 测试](xe_submit/coreimage_live.c)核对 25G342 系统 default.metallib 两段 AIR 的 SHA-256。第一条 CCS0 命令运行 convert_rgb8_to_rgba8_buffer（2432 B），第二条运行 convert_rgb8_to_rgba8_texture（4192 B）。两次使用相同队列、VM 和 1024 B 行距的中间 UMA 缓冲区。第一条 fence 完成后只更新命令、代码及状态页。第二级将每行前 756 B 的 RGBA 字节流按 RGB 三字节重新分组，故 alpha 也进入后续颜色通道。这是跨内核数据依赖实验，未模拟高层滤镜语义。CPU 从原始坐标独立计算通道及保护区。BGRA8 IOSurface 有效区 63756/63756，保护区 1780/1780，位差为零。单次 EXEC 到 fence 分别为 827 和 887 µs，包含主机提交和等待，每次上限 2 秒。
+
+### MPS 七库离线验证
+
+基线 72a81da。前五类非超时首错中，339 个通用解码错误对应多翻译单元静态构造函数，11 个 record 8 和 8 个 record 6 涉及单元素向量，10 个为全局弱比较交换，7 个为私有到全局的 memcpy。前四类在首轮复扫中均不再作为首错出现。额外修复了 5 个 device fence。新增解码路径保留每个构造函数，显式特化在构造顺序不明时仍拒绝多构造函数。弱比较交换仅支持设备作用域 relaxed i32 和私有 expected 指针，按 Xcode 生成的 AIR 返回旧值并更新 expected。ISA 缓存 ABI 提升至 4。
+
+| 3378 个 CS，单次扫描 | AIR | 非超时失败 | 超时 | ISA | 扫描耗时 |
+|---|---:|---:|---:|---:|---:|
+| 72a81da，8 进程 | 3003 | 461 | 349 | 2568 | 152.41 s |
+| 修复后，10 进程 | 3360 | 254 | 431 | 2693 | 150.78 s |
+| 与快速回归并行复核，10 进程 | 3358 | 252 | 451 | 2675 | 157.93 s |
+
+全扫每条解码和编译各限 2 秒。前两轮耗时按新日志创建到最后写入计算，首轮修复后含构建和校验为 155.42 秒。三轮库导出均为 4445/4445。首轮新增 137 个 ISA，其中 135 个原为非超时错误。先前通过的 12 个入口转为超时，按原序号串行复测 12/12。并行复核包含 2 个解码超时。数字未合并复测结果，不同并发度会影响墙钟超时。剩余首错集中在内联预算、协作张量尺寸、ALLOCA、PHI、AGX edgecheck。
+
+OneSweep 采用离线 u8 步长回调、组合的设备与线程组内存屏障。轮询循环中的 AGX yield(0) 只在该离线模式下用设备内存屏障保持访问顺序，未验证调度让出或工作组间前进性。未向 GPU 提交 OneSweep。全扫后根据采样将包含 yield 声明的离线模块改用 BRW LICM，覆盖 helper 中的调用。单独复测预算为解码 2 秒、编译 18 秒。
+
+最终独立复测 onesweep_scatter 用时 14.470 秒（含进程启动及七库遍历），ISA 722352 B。并发负载下也观察到 18 秒超时。两轮中原先通过后超时的入口去重后共 30 个，与 onesweep_histogram（106176 B）串行复测，按序号和名称核对 31/31。未发现原通过项回退，进程表确认扫描无残留。LICM 调整后做了定向复测，表中全扫数字保留原始记录。
+
+快速回归 20/20，引用与资产单测 7/7。归档创建器在两个冷进程产生逐字节相同的文件。严格编译、依赖和符号审计通过。快速回归的 170 次计数器检查及整个任务首尾比较均通过。stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为 0，粘滞位无法识别同一位重复置位。全部为本机独立进程及离线结果，未做白果对照。

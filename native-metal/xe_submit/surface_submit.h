@@ -45,6 +45,7 @@ typedef struct {
     bool (*verify_stencil)(const uint8_t *);
     void (*init_target)(void *);
     const uint8_t *resolve_commands;
+    bool compute_resolve;
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -151,7 +152,7 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     };
     for (unsigned pass = 0; pass < (test->resolve_commands ? 2u : 1u); pass++) {
         if (pass) {
-            if (compute) {
+            if (compute && !test->compute_resolve) {
                 struct drm_xe_exec_queue_destroy destroy = {.exec_queue_id=q.exec_queue_id};
                 if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY,&destroy)) goto done;
                 q.exec_queue_id=0;

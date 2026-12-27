@@ -32,31 +32,40 @@ def check(path, baseline=None):
         previous, library = census(baseline)
         gains = Counter()
         expired = []
-        for before, after in zip(previous, kernels):
+        for index, (before, after) in enumerate(zip(previous, kernels), 1):
             if before[0] != after[0]:
                 sys.exit(f"Changed entry order {before} -> {after}")
             if any(a and not b for a, b in zip(before[1:4], after[1:4])):
                 if not after[4].startswith("timeout "):
                     sys.exit(f"MPS regression {before} -> {after}")
                 if before[3]:
-                    expired.append(after[0])
+                    expired.append(index)
             if after[3] and not before[3]:
                 gains[before[4]] += 1
         for before, after in zip(library, exports):
             if before[0] != after[0] or before[1] > after[1]:
                 sys.exit(f"MPS export regression or changed order {before} -> {after}")
-        print("Previously successful ISA now timed out", len(expired), "first five", expired[:5])
+        print("Previously successful ISA now timed out", len(expired))
+        if expired:
+            print("NM_MPS_RETRY=," + ",".join(map(str, expired)) + ",")
         print("New ISA by first failure", sum(gains.values()), gains.most_common(10))
     # BR subop is a basic-block number, not an opcode. Group visible
     # references by linkage contract rather than by each exported name.
     failures = Counter("MTL_VISIBLE_FN_REF" if ".MTL_VISIBLE_FN_REF" in reason else
                        reason.split(" subop=")[0]
-                       for _, _, _, size, reason in kernels if not size)
-    print("Remaining CS failures by category", failures.most_common(5))
+                       for _, _, _, size, reason in kernels if not size and not reason.startswith("timeout "))
+    print("Non-timeout CS failures", sum(failures.values()), failures.most_common(5))
+    for name in ("onesweep_scatter", "onesweep_histogram", "mps_gather_qmm_rhs_t_float_16"):
+        probe = next((row for row in kernels if row[0] == name), None)
+        if not probe or not probe[1]:
+            sys.exit(f"Missing MPS AIR for {name}")
+        if name.startswith("onesweep_") and not probe[3] and not probe[4].startswith("timeout compile "):
+            sys.exit(f"OneSweep lowering failed {probe}")
     if any("compiler signal" in row[4] for row in kernels):
         sys.exit("MPS compiler terminated by signal")
     required = {"generate_keypoint_list", "batchNormSimpleBufferCopy", "batchNormSimpleBufferFillFloat",
-                "equalize_bins_1x1_rgba_image", "ndArrayIdentityComplexF32", "canny_trace_edges"}
+                "equalize_bins_1x1_rgba_image", "ndArrayIdentityComplexF32", "canny_trace_edges",
+                "NDArrayGridSampleInputGradient", "single_pass_scan_float_float"}
     # Verify shared-pointer PHIs on a short kernel. Also track the large
     # convolution explicitly when it exhausts the per-entry budget.
     convolution = next(row for row in kernels if row[0] == "cnnConvArray_1xIn_8xOut_1_1")

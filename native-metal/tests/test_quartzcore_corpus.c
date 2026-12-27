@@ -57,7 +57,15 @@ static unsigned linked, linked_isa, exports, decoded_exports, unlinked, freezes;
 
 // Isolate both decoding and compilation. Each phase has a wall-clock
 // budget. Only a fully returned binary is counted. Preserve export order.
-enum { MPS_WORKERS = 8, MPS_TIMEOUT = 2 };
+enum { MPS_WORKERS = 10, MPS_TIMEOUT = 2, RETRY_TIMEOUT = 18 };
+static unsigned ordinal;
+static bool retry_entry(unsigned index) {
+    const char *list=getenv("NM_MPS_RETRY");
+    if (!list) return false;
+    char token[32];
+    snprintf(token,sizeof(token),",%u,",index);
+    return strstr(list,token)!=NULL;
+}
 static void timed_out(int sig) {
     (void)sig;
     _exit(124);
@@ -87,7 +95,9 @@ static bool collect(job jobs[MPS_WORKERS], unsigned *active) {
     close(done.fd);
     if (WIFEXITED(status) && WEXITSTATUS(status) == 124) {
         result->air = header == sizeof(decoded) && decoded;
-        snprintf(result->error,sizeof(result->error),"timeout %s %us",result->air ? "compile" : "decode",MPS_TIMEOUT);
+        unsigned seconds=result->air && getenv("NM_MPS_RETRY") ? RETRY_TIMEOUT : MPS_TIMEOUT;
+        snprintf(result->error,sizeof(result->error),"timeout %s %us",
+                 result->air ? "compile" : "decode",seconds);
         return true;
     }
     if (WIFSIGNALED(status)) {
@@ -116,6 +126,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
     job jobs[MPS_WORKERS];
     kernel_result *results = getenv("NM_MPS") ? calloc(lib.function_count,sizeof(*results)) : NULL;
     if (getenv("NM_MPS") && !results) return 1;
+    bool retry=results && getenv("NM_MPS_RETRY");
     for (size_t i = 0; i < lib.function_count; i++) {
         nm_metallib_fn_t *f = &lib.functions[i];
         // Several exported names may share the same bitcode slice.
@@ -123,6 +134,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         for (size_t j=0; j<i; j++)
             if (lib.functions[j].bitcode == f->bitcode) alias = true;
         if (alias && f->stage <= NM_AIR_STAGE_KERNEL) continue;
+        if (retry && f->stage!=NM_AIR_STAGE_KERNEL) continue;
         if (!alias) modules++;
         bool library = f->stage > NM_AIR_STAGE_KERNEL;
         bool tile = !library && memmem(f->bitcode,f->bitcode_size,"imageblock",10) != NULL;
@@ -132,10 +144,13 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         char err[768];
         nm_air_module_t m;
         if (results && f->stage == NM_AIR_STAGE_KERNEL) {
+            // One-based ordinal across all libraries, including duplicate names.
+            ordinal++;
+            if (retry && !retry_entry(ordinal)) continue;
             kernel_result *result = &results[kernels++];
             result->name = f->name;
             result->tile = tile;
-            if (active == MPS_WORKERS && !collect(jobs,&active)) return 1;
+            if (active == (retry ? 1u : MPS_WORKERS) && !collect(jobs,&active)) return 1;
             int fd[2];
             if (pipe(fd)) return 1;
             pid_t pid = fork();
@@ -152,7 +167,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
                     if (m.stage != f->stage) _exit(1);
                     m.strided_callbacks = true;
                     nm_intel_cs_binary_t cs;
-                    alarm(MPS_TIMEOUT);
+                    alarm(retry ? RETRY_TIMEOUT : MPS_TIMEOUT);
                     if (nm_compile_air_to_intel_cs(&m,32,&cs,result->error,sizeof(result->error)))
                         result->bytes = cs.binary_size;
                     alarm(0);
@@ -299,6 +314,8 @@ int main(int argc, char **argv) {
     if (exports) printf("library exports AIR=%u/%u (no independent stage)\n",decoded_exports,exports);
     if (linked) printf("%s visible linkage ISA=%u/%u\n",getenv("NM_DYNAMIC") ? "dynamic" : "monomorphic",linked_isa,linked);
     if (!audit_passed(audit_loaded_images())) return 1;
+    if (getenv("NM_MPS") && getenv("NM_MPS_RETRY"))
+        return !totals[2].count || totals[2].isa != totals[2].count;
     if (fixture || getenv("NM_CHECK_UNLINKED")) {
         if (totals[2].count != 360 || totals[2].air != 360 || totals[5].count != 1822 ||
             exports != 2887 || decoded_exports != exports) return 1;

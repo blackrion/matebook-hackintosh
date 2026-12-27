@@ -55,7 +55,8 @@ static nir_def *strided_callback(nir_builder *b, const char *name, const nm_bc_i
     bool complex_pair = !strcmp(suffix,"cf.MTL_VISIBLE_FN_REF");
     if (op->count != (role == 3 || accumulate ? 5u+complex_pair : 4u)) return NULL;
     unsigned lanes = complex_pair ? 2 : !strcmp(suffix,"4xf.MTL_VISIBLE_FN_REF") ? 4 : 1;
-    unsigned size = !strcmp(suffix,"u16.MTL_VISIBLE_FN_REF") ? 16 :
+    unsigned size = !strcmp(suffix,"u8.MTL_VISIBLE_FN_REF") ? 8 :
+                    !strcmp(suffix,"u16.MTL_VISIBLE_FN_REF") ? 16 :
                     (!strcmp(suffix,"i64.MTL_VISIBLE_FN_REF") ||
                      !strcmp(suffix,"u64.MTL_VISIBLE_FN_REF")) ? 64 : 32;
     if (lanes == 1 && size == 32 && strcmp(suffix,"f.MTL_VISIBLE_FN_REF") &&
@@ -425,6 +426,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     // globals from one Metal index. A straight-line constructor dominates
     // the entry. Its stores define SSA values, never external GPU addresses.
     if (!depth && root->specialization && root->static_init) {
+        // Multiple translation units require constructor ordering from global_ctors.
+        if (root->static_init_count != 1) return NULL;
         const nm_air_module_t *init = root->static_init;
         state->initialized = rzalloc_array(program->ctx,nir_def *,root->first_param_val_id);
         nm_bc_inst_t invoke = {.kind=NM_OP_CALL};
@@ -1053,6 +1056,10 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 res = nir_vote_ieq(b,1,a->bit_size == 1 ? nir_b2i32(b,a) : nir_u2u32(b,a));
                 break;
             }
+            if (cs && !strcmp(name,"air.get_simdgroup_size.i32") && !op->count) {
+                res = nir_load_subgroup_size(b);
+                break;
+            }
             if (cs && !strcmp(name,"air.get_simdgroup_size.i16") && !op->count) {
                 res = nir_u2u16(b,nir_load_subgroup_size(b));
                 break;
@@ -1135,11 +1142,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             }
             if (cs && op->count == 2 && !strcmp(name,"air.wg.barrier")) {
                 if (!m->values[op->op0].is_const || (m->values[op->op0].const_i64 != 0 &&
-                    m->values[op->op0].const_i64 != 1 && m->values[op->op0].const_i64 != 2 && m->values[op->op0].const_i64 != 8) ||
+                    m->values[op->op0].const_i64 != 1 && m->values[op->op0].const_i64 != 2 &&
+                    m->values[op->op0].const_i64 != 3 && m->values[op->op0].const_i64 != 8) ||
                     !m->values[op->op1].is_const || m->values[op->op1].const_i64 != 1) return NULL;
                 nir_barrier(b,.execution_scope=SCOPE_WORKGROUP,.memory_scope=SCOPE_WORKGROUP,
                             .memory_semantics=NIR_MEMORY_ACQ_REL,.memory_modes=nir_var_mem_shared |
-                                (m->values[op->op0].const_i64 == 1 ? nir_var_mem_global : 0));
+                                (m->values[op->op0].const_i64 & 1 ? nir_var_mem_global : 0));
                 continue;
             }
             if (cs && a && op->count == 1 && (!strcmp(name,"air.simd_sum.f32") || !strcmp(name,"air.simd_sum.v4f32") || !strcmp(name,"air.simd_sum.v3f32") || !strcmp(name,"air.simd_sum.v2f32"))) {
@@ -1174,6 +1182,42 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                     .dim=GLSL_SAMPLER_DIM_2D,.lod=nir_imm_int(b,0));
                 res = nir_ieq_imm(b,nir_channel(b,extent,0),0);
                 break;
+            }
+            // AGX scheduling hint in a polling loop. Keep memory operations
+            // ordered on Xe. No promise of inter-workgroup forward progress.
+            if (cs && root->strided_callbacks && !strcmp(name,"llvm.agx3.yield") &&
+                op->count==1 && !op->dst_val && m->values[op->op0].is_const &&
+                !m->values[op->op0].const_i64) {
+                nir_barrier(b,.execution_scope=SCOPE_NONE,.memory_scope=SCOPE_DEVICE,
+                    .memory_semantics=NIR_MEMORY_ACQ_REL,.memory_modes=nir_var_mem_global);
+                continue;
+            }
+            if (cs && op->count == 7 && !strcmp(name,"air.atomic.global.cmpxchg.weak.i32")) {
+                // AIR expected is an in/out private int*. A strong CAS is a
+                // legal implementation of weak CAS. Only relaxed device scope.
+                nir_variable *expected = mem[op->op1].temp;
+                if (!expected || !a || !r || !z || mem[op->op0].shared || mem[op->op0].temp ||
+                    a->bit_size!=64 || r->bit_size!=64 || z->bit_size!=32 ||
+                    a->num_components!=1 || r->num_components!=1 || z->num_components!=1 ||
+                    dst->kind!=NM_TY_INT || dst->bits!=32) return NULL;
+                for (unsigned j=3; j<=5; j++) {
+                    const nm_bc_value_t *arg = m->values+op->ids[j];
+                    if (!arg->is_const || arg->const_i64!=(j==5 ? 2 : 0)) return NULL;
+                }
+                nir_def *idx = nir_ushr_imm(b,nir_u2u32(b,r),2);
+                nir_def *compare = nir_load_array_var(b,expected,idx);
+                nir_def *old = nir_global_atomic_swap(b,32,a,compare,z,.atomic_op=nir_atomic_op_cmpxchg);
+                nir_store_array_var(b,expected,idx,old,1);
+                res = old; // AIR compares the returned old word with expected.
+                break;
+            }
+            if (cs && op->count == 3 && !strcmp(name,"air.atomic.fence") &&
+                m->values[op->op0].is_const && m->values[op->op0].const_i64==1 &&
+                m->values[op->op1].is_const && m->values[op->op1].const_i64==5 &&
+                m->values[op->op2].is_const && m->values[op->op2].const_i64==2) {
+                nir_barrier(b,.execution_scope=SCOPE_NONE,.memory_scope=SCOPE_DEVICE,
+                    .memory_semantics=NIR_MEMORY_ACQ_REL,.memory_modes=nir_var_mem_global);
+                continue;
             }
             if (cs && op->count >= 4 && a && !strncmp(name,"air.atomic.",11)) {
                 bool local_mem = !strncmp(name+11,"local.",6);

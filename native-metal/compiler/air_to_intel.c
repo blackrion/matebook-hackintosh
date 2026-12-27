@@ -83,6 +83,17 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
 
 
     struct brw_nir_compiler_opts nir_opts = {0};
+    // Explicit MPS polling loops produce large live sets under global code
+    // motion. Keep loop-invariant motion in both BRW optimization phases.
+    if (mod->strided_callbacks) {
+        // The declaration belongs to the module, calls can be in helpers.
+        for (unsigned i=0; i<mod->first_param_val_id; i++) {
+            if (!strcmp(mod->values[i].name,"llvm.agx3.yield")) {
+                nir_opts.code_motion=INTEL_CODE_MOTION_LICM;
+                break;
+            }
+        }
+    }
     brw_preprocess_nir(compiler, nir, &nir_opts);
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
@@ -91,6 +102,7 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
 
     struct brw_cs_prog_key key;
     memset(&key, 0, sizeof(key));
+    key.base.code_motion=nir_opts.code_motion;
 
     struct brw_cs_prog_data prog_data;
     memset(&prog_data, 0, sizeof(prog_data));

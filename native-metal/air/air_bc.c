@@ -674,7 +674,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
             in.kind = code == 27 ? NM_OP_INSERT_VALUE : NM_OP_EXTRACT_VALUE;
             if (code == 26) ty = field;
         } else {
-            if (type->kind != NM_TY_VECTOR || (type->bits > 256 || type->bits < 2)) return false;
+            if (type->kind != NM_TY_VECTOR || (type->bits > 256 || type->bits < 1)) return false;
             in.kind = code == 6 ? NM_OP_EXTRACT_ELEMENT :
                       code == 7 ? NM_OP_INSERT_ELEMENT : NM_OP_SHUFFLE;
             if (code == 8) {
@@ -1406,8 +1406,9 @@ static bool decode_helpers(decoder_t *d) {
             unsigned id = d->bodies[j];
             if (id >= root->first_param_val_id ||
                 strncmp(root->values[id].name,"_GLOBAL__sub_I_",15)) continue;
-            if (root->static_init || !decode_body(d,j)) return false;
-            root->static_init = &root->helpers[root->helper_count-1];
+            if (!decode_body(d,j)) return false;
+            if (!root->static_init) root->static_init = root->helpers;
+            root->static_init_count++;
             seen[j] = true;
         }
     }

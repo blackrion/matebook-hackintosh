@@ -4,6 +4,7 @@
 #include "image_audit.h"
 #include "../compiler/air_to_intel.h"
 #include <stdlib.h>
+#include <unistd.h>
 
 // MPSCore derives kMPSDeviceIsNonAppleDevice from bit 10 in static_init.
 // Check the whole kernel and BRW, without running MPS with synthetic caps.
@@ -93,11 +94,13 @@ int main(int argc, char **argv) {
             const nm_metallib_fn_t *fn=lib.functions+i;
             const char marker[]=".MTL_FC_INIT_";
             if (!memmem(fn->bitcode,fn->bitcode_size,marker,sizeof(marker)-1)) continue;
+            alarm(15);
             if (!check_module(fn,&entries)) return 1;
             if (!strcmp(fn->name,"reduce_add_int8_int32")) {
                 if (!check_mps(fn)) return 1;
                 examples++;
             }
+            alarm(0);
             modules++;
         }
         nm_metallib_dispose(&lib);

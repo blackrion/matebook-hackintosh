@@ -181,6 +181,7 @@ typedef struct nm_air_module {
     // Zero means unspecified, 1/2 encode false/true.
     const uint8_t *bool_constants;
     struct nm_air_module *static_init; // borrowed from helpers
+    unsigned static_init_count; // constructors occupy the first helper slots
     nm_fc_decl *constants;
     size_t constant_count;
     const nm_specialization *specialization; // borrowed, NULL for unspecialized corpus

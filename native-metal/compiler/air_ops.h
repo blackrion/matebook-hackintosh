@@ -141,7 +141,7 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
         return nir_bit_count(b,x);
     if (n == 2 && !strcmp(name,"air.min.s.i16")) return nir_imin(b,x,y);
     if (n == 2 && !strcmp(name,"air.max.s.i16")) return nir_imax(b,x,y);
-    if (n == 2 && !strcmp(name,"air.max.u.i32")) return nir_umax(b,x,y);
+    if (n == 2 && (!strcmp(name,"air.max.u.i32") || !strcmp(name,"air.max.u.v2i32"))) return nir_umax(b,x,y);
     if (n == 3 && !strcmp(name,"air.clamp.s.v4i32")) return nir_imin(b,nir_imax(b,x,y),z);
     if (n == 3 && !strcmp(name,"air.clamp.u.v4i32")) return nir_umin(b,nir_umax(b,x,y),z);
     if (n == 2 && !strcmp(name,"llvm.umin.i16")) return nir_umin(b,x,y);
@@ -160,9 +160,9 @@ static nir_def *math_call(nir_builder *b, const char *name, unsigned n,
     }
     if (n == 1 && !strcmp(name,"air.unpack.unorm4x8.v4f16")) return nir_f2f16(b,nir_unpack_unorm_4x8(b,x));
     if (n == 1 && !strcmp(name,"air.unpack.unorm4x8.v4f32")) return nir_unpack_unorm_4x8(b,x);
-    if (n == 2 && (!strcmp(name,"air.min.u.i32") || !strcmp(name,"air.min.u.v2i16"))) return nir_umin(b,x,y);
+    if (n == 2 && (!strcmp(name,"air.min.u.i32") || !strcmp(name,"air.min.u.v2i32") || !strcmp(name,"air.min.u.v2i16"))) return nir_umin(b,x,y);
     if (n == 3 && !strcmp(name,"air.clamp.s.v2i16")) return nir_imin(b,nir_imax(b,x,y),z);
-    if (n == 1 && !strcmp(name,"air.abs.s.i32")) return nir_iabs(b,x);
+    if (n == 1 && (!strcmp(name,"air.abs.s.i32") || !strcmp(name,"air.abs.s.v2i32"))) return nir_iabs(b,x);
     if (n == 2 && !strcmp(name,"llvm.umax.i16")) return nir_umax(b,x,y);
     if (n == 2 && !strcmp(name,"air.rotate.i32")) return nir_ior(b,nir_ishl(b,x,y),nir_ushr(b,x,nir_ineg(b,y)));
     if (n == 3 && !strcmp(name,"air.clamp.s.i32")) return nir_imin(b,nir_imax(b,x,y),z);
