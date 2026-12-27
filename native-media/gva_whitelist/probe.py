@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Read only the x86_64 AppleGVA __TEXT extracted from 25G342. Never dlopen."""
+"""Read x86_64 AppleGVA and VideoToolbox extracted from 25G342. Never dlopen."""
 import hashlib
 import struct
 import subprocess
@@ -75,3 +75,96 @@ for renderer in sorted(create):
     print(f"{renderer:08x}", *mapping(renderer))
 print("capability array +0x18, count +0x10, kinds",
       *(hex(word(pc)) for pc in (0x5c9a5b, 0x5c9a95, 0x5c9ad2, 0x5c9adb)))
+
+
+# Pin the reviewed instructions, excluding the extractor's rewritten load commands.
+vt_image = Path(sys.argv[2])
+vt_uuid = "4D2D150C-A1D1-32EC-A6A8-13644471BE15"
+if vt_uuid not in subprocess.check_output(["dwarfdump", "--uuid", vt_image], text=True):
+    sys.exit("Unsupported VideoToolbox UUID")
+vt = vt_image.read_bytes()
+for buf, size, digest in [
+    (data, 962560, "562be56335f4d1772d048da038f1b9597a7589c1e9b7c42f6cd5878ae211f398"),
+    (vt, 6770688, "aa32aa0714508f0dbddd2633fcc579d075510e289cb1a10d66236b8f82bb6af1"),
+]:
+    if hashlib.sha256(buf[4096:size]).hexdigest() != digest:
+        sys.exit("Unreviewed text image")
+
+
+def check_call(pc, dest):
+    if word(pc, "B") != 0xe8 or pc + 5 + word(pc + 1, "i") != dest:
+        sys.exit(f"Changed call at {pc:x}")
+
+
+for pc, dest in [
+    (0x598c25, 0x59f7a6), (0x59f7d7, 0x59f956), (0x59f978, 0x59fbac),
+    (0x59844f, 0x59fb3c), (0x59fb62, 0x59fbac), (0x5a0065, 0x59fbac),
+    (0x598992, 0x5a001c), (0x598b48, 0x5a001c), (0x59fe99, 0x5a10e0),
+    (0x5c974c, 0x5c98da), (0x5c976b, 0x5c9a24),
+    (0x5d1e02, 0x59b7e4), (0x62a987, 0x59b7e4), (0x5b096c, 0x59b7e4),
+]:
+    check_call(pc, dest)
+
+# RIP-relative LEA targets are in __DATA, not contiguous with __TEXT.
+for pc, name in [(0x59f6d6, b"AVD_CreateAVDAccelerator"), (0x59f6f0, b"AVD_DestroyAVDAccelerator")]:
+    address = 0x7ffa0c000000 + pc + 7 + word(pc + 3, "i")
+    offset = 991232 + address - 0x7ffa434163e0
+    if not data.startswith(name + b"\0", offset):
+        sys.exit("Unexpected factory resolver")
+
+
+def intel_set(base, mask, extra):
+    return {base + bit for bit in range(mask.bit_length()) if mask & (1 << bit)} | {extra}
+
+
+# AVDGetGPUAccelerators with EDX=0 uses unsigned (rid - base) <= 31.
+default = intel_set(-word(0x59fccd, "i"), word(0x59fca2), word(0x59fd09))
+for mask, extra in [(0x5a0141, 0x5a0151), (0x5a0449, 0x5a04ee), (0x5a1016, 0x5a1026)]:
+    if intel_set(0x1080000, word(mask, "Q"), word(extra)) != create & set(range(0x1080000, 0x1080081)):
+        sys.exit("Inconsistent multi/offline/destroy mask")
+if default != {x for x in create if x > 0x1080000}:
+    sys.exit("Unexpected default enumeration")
+print("renderer class connect default single multi(explicit match) offline destroy")
+for rid in (0x1080000, 0x1080001, 0x1080080):
+    _, family, generation = mapping(rid)
+    print(f"{rid:08x} {family}/{generation}", rid in connect, rid in default,
+          rid in default and rid in create, rid in create, rid in create, rid in create)
+print("ID predicates only. Device match requires +460=1, +458=key, +463!=0.")
+print("KE1 selector 0 writes +4/+8; +c/+10/+14 from +1a8, then indirect +80.")
+print("Create +438 @59f90e/5a01cd/5a0491; shared CreateContexts +18 @59b837")
+for pc, needle in [(0x5bc6a0, "profile_idc"), (0x5d6cdc, "BaselineProfile"),
+                   (0x616f74, "MaxFS"), (0x6122b1, "[HEVC]"), (0x59b8de, "createContexts")]:
+    msg = diagnostic(pc).strip()
+    if needle not in msg:
+        sys.exit(f"Changed diagnostic {pc:x}")
+    print(f"{pc:x}", msg)
+
+# VideoToolbox __TEXT starts at 0x7ff81525b000. Check hvc1/dvh1 call targets.
+for pc, codec in [(0x26389c, b"hvc1"), (0x2638ab, b"dvh1")]:
+    off = pc - 0x25b000
+    if (vt[off+1:off+5] != codec[::-1] or vt[off+7] != 0xe8 or
+            pc + 12 + struct.unpack_from("<i", vt, off+8)[0] != 0x609ca9):
+        sys.exit("Unexpected HEVC dictionary dispatch")
+print(vt_uuid, "VT HEVC hvc1/dvh1 -> 609ca9; VTGetGVADecoderAvailability -> indirect +30")
+print("AVC decode/encode, HEVC decode/encode, max dimensions and profiles: "
+      "no per-ID equivalence established by these routes")
+
+for pc, opcode in [(0x59f90e, "41ff942438040000"), (0x5a01cd, "41ff9638040000"),
+                   (0x5a0491, "41ff9538040000"), (0x59b837, "ff5018"),
+                   (0x5c97cd, "ff9280000000")]:
+    if not data.startswith(bytes.fromhex(opcode), pc-origin):
+        sys.exit(f"Unexpected indirect call at {pc:x}")
+if not vt.startswith(bytes.fromhex("ff5030"), 0x673b80-0x25b000):
+    sys.exit("VT GVA interface slot changed")
+symbols = subprocess.check_output(["nm", vt_image], text=True)
+for pc, symbol in [(0x27aacb, "_VTSelectAndCreateVideoDecoderInstance"),
+                   (0x48316d, None), (0x483182, None)]:
+    off = pc - 0x25b000
+    dest = pc + 5 + struct.unpack_from("<i", vt, off+1)[0]
+    if vt[off] != 0xe8 or (symbol and f"00007ff815{dest:06x} T {symbol}" not in symbols):
+        sys.exit(f"Unexpected VT dispatch at {pc:x}")
+    print(f"VT {pc:x} -> {dest:x}", symbol or "HEVC encoder frame-reordering query")
+for symbol in ("SupportedProfiles", "PerProfileSupport", "MaxDecodeLevel", "IsHardwareAccelerated"):
+    if not any(line.endswith("_" + symbol) and "Decoder" in line for line in symbols.splitlines()):
+        sys.exit("Missing decoder capability key " + symbol)
+    print("VT decoder capability key", symbol)

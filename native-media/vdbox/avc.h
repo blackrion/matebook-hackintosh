@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// Individual offline fixtures. No batch builder, MFX_WAIT, or submission API.
+// Offline fields shared by tests and the short-format fixture only.
 struct avc_fields {
     uint32_t mode[5], surface[6], buffers[65];
 };

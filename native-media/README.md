@@ -1,9 +1,9 @@
-# Stage 2b · 7D55 GT1 媒体通道
+# Stage 2c · 7D55 GT1 媒体通道
 
-**双队列 MI 写回通过。严格 dyld 零 Metal 门禁未通过。** 仅验证命令流、同步和进程内线性 NV12 映射。未执行 AVC 解码、视频增强或系统 VT 发现。新增源码采用 MIT。
+**Level A 离线短格式通过。双队列 MI 写回通过。严格 dyld 零 Metal 门禁未通过。** 仅验证命令流、同步和进程内线性 NV12 映射。未执行 AVC 解码、视频增强或系统 VT 发现。新增源码采用 MIT。
 
 在 25G342 x86_64、IntelXe 已运行的目标机上，从仓库根运行
-`native-media/scripts/build_stage2_media.sh`。需要 Xcode 工具、ipsw、Python 3。
+`native-media/scripts/build_stage2_media.sh`。需要 Xcode 工具、ipsw、Python 3 和本机 Mesa 源码（默认 /tmp/mesa-brw-src，MESA_SRC 可覆盖）。
 脚本在 `/tmp/native-media-proto/run.XXXXXXXX` 保留独立产物与审计日志。
 单运行产物 `media` 只枚举，`media --live` 才提交。脚本会主动运行后者。
 零退出表示所有检查通过。严格加载审计有命中时返回 2，见 media.hits、
@@ -22,18 +22,18 @@ control.hits 和 additional.hits。脚本不安装插件，不写注册表或系
 
 |队列|submit µs|gpu_wait µs|Y 首 DWORD|UV PostSync QWORD|user_fence|匹配字节|
 |---|---:|---:|---|---|---|---:|
-|VCS0|31.263|245.723|24365870|9182736455463728|7d55000012345678|8192/8192|
-|VECS0|29.160|75.448|24365871|9182736455463729|7d55000012345679|8192/8192|
+|VCS0|31.750|712.184|24365870|9182736455463728|7d55000012345678|8192/8192|
+|VECS0|29.145|33.757|24365871|9182736455463729|7d55000012345679|8192/8192|
 
 耗时分别为主机 EXEC、WAIT_USER_FENCE 调用耗时，包含调度开销。
 每队列一份 64×64 420v 双平面 IOSurface，写 4 + 8 字节，余下像素及分配尾部维持
 0xa5。CPU 在 IOSurfaceLock 只读锁内逐字节比较。GPU 地址分别为 0x200000、
 0x201000，独立 fence 位于批页 +128。每队列独立 VM，超时 2 秒，失败停止。
-三次 counters（脚本开始、提交前、提交后）均为 dispatch_faults=0x0、
+三次 counters（脚本开始、提交前、提交后）均为 dispatch_faults=0x2，提交差值为 0、
 missed_irq=0、hang=0/4、stall=0/7（后两者为本次启动/24h）。无新增。
 仓库 references 和 asset_hygiene 共 7 项通过。无白果对照。
 
-otool 直接依赖只有 IOKit、CoreFoundation、IOSurface、libSystem。无 Metal API、
+四个离线程序只链接 libSystem。真机程序 otool 直接依赖只有 IOKit、CoreFoundation、IOSurface、libSystem。无 Metal API、
 预热、编译器调用、FFmpeg、Vulkan、ANV 或 NVMTLDriver 依赖。
 DYLD_PRINT_LIBRARIES 记录到 Metal、MPS、MetalTools、libswiftMetal 以及
 GPUCompiler 的 libGPUCompilerUtils 和 libllvm-flatbuffers 等共 16 个匹配项。
@@ -49,21 +49,62 @@ coherent PAT 掩码 0x18，9149 起 userptrWire 固定任务页，9242 起映射
 4579–4654 附近处理视频 ring flush、用户栅栏与 GuC 调度。
 本实验用 MAP_USERPTR + PAT 3 直接绑定已写入的 IOSurface 页，无额外 BO 拷贝。
 没有走专用 V3 共享租约，也未验证跨进程所有权、隐式同步或 Tile4。
-Stage 2c 需将提交迁至 IOAccelerator VideoContext。
+尚未迁移至 IOAccelerator VideoContext。此次产物目录为 /tmp/native-media-proto/run.VxeXZZHH。
+严格审计返回 2。未让解码命令进入 live 程序。
 
-字段依据为本机 /tmp/mesa-brw-src 的 f01e9b07a91f7e7ab730edfbb383b083f146067b，
-仅查阅 src/intel/genxml 定义和 genX_cmd_video.c 765 起的字段赋值。
-gen125 继承 gen120 的 MI_STORE_DATA_IMM，MI_FLUSH_DW 取 gen125 的五字
-PPGTT 立即数形式。MFX_PIPE_MODE_SELECT 和 MFX_PIPE_BUF_ADDR_STATE
-取 gen110，MFX_SURFACE_STATE 取 gen90。测试检查完整零填充、地址高位、
-对齐、越界与 16×16 短格式 VLD 字段。avc.h 只由离线测试引用。
-尚未核实 Media 13.00 的完整唤醒与 MFX_WAIT 顺序、目标布局限制、
-MOCS/压缩属性、行缓冲、参考帧与 DMV、间接码流边界、BSP、AVC 图像、
-量化矩阵、slice/BSD 和错误状态回读。禁止拼接这些片段提交。
+### Level A 复现与适用范围
+
+本机 Mesa f01e9b07a91f7e7ab730edfbb383b083f146067b 的
+src/intel/vulkan/genX_cmd_video.c 734–1064 只实现 AVC 短格式解码。
+gen125.xml 导入 gen120.xml 和更早定义。脚本临时生成 video 引擎 gen125_pack.h。
+[reference.c](vdbox/reference.c) 用该头按字段独立打包，未链接 Mesa 驱动。
+[decode.c](vdbox/decode.c) 用纯 C11 生成固定样本，输入和输出均为文件流。
+[verify.py](vdbox/verify.py) 逐 DWORD 比较 299 个字，含保留位与地址高位。
+另对 Xe_LPM+ 布局样本检查 302 个字及命令边界，其共用字段沿用 gen125 预期，
+没有独立验证全部 Media 13.00 语义。两个样本都禁止提交。
+
+[frame.c](vdbox/frame.c) 生成 411 字节 Annex B。SPS/PPS 使用四字节起始码，
+IDR 使用三字节起始码。Baseline 66、level 10、POC type 0、帧号/POC 均 0，
+逐行 1×1 MB，CAVLC，I slice，mb_type 25，关闭去块。I_PCM 为平面
+Y=81 ×256、Cb=90 ×64、Cr=240 ×64，预期 NV12 的 UV 为 90/240 交错。
+独立解析器核对 Exp-Golomb、对齐、全部样本、尾位及无防竞争字节需求。
+逐字节翻转最低位的 411 个负例均被拒绝。未使用解码器做像素对照。
+
+|gen125 起始 DW|命令及长度（DWORD）|字段与条件|
+|---|---|---|
+|0、5|MI_FLUSH_DW 5、MI_FORCE_WAKEUP 2|invalidate=1，Mesa 覆盖长度为 2，分配 5 字，第五字为 0。MFX power well=1，mask=768|
+|7、8、13|MFX_WAIT 1、MFX_PIPE_MODE_SELECT 5、MFX_WAIT 1|两次 sync=1，AVC decode、短格式 VLD、post-deblock 输出|
+|14|MFX_SURFACE_STATE 6|16×16、pitch 64、UV 行 16、PLANAR_420_8、交错|
+|20|MFX_PIPE_BUF_ADDR_STATE 65|post、intra、deblock 分别为测试页 1、2、3，空参考表|
+|85、111|MFX_IND_OBJ_BASE_ADDR_STATE 26、MFX_BSP_BUF_BASE_ADDR_STATE 10|码流页 4，BSD/MPC、MPR 页 5、6|
+|121、148|MFD_AVC_DPB_STATE 27、MFD_AVC_PICID_STATE 10|空 DPB，16 个无效 ID 为 ffff|
+|158|MFX_AVC_IMG_STATE 21|FrameSize=1，宽高减一为 0，FrameMBOnly、Direct8x8、4:2:0、L0/L1 默认各 1、实际参考数 0|
+|179、197|MFX_QM_STATE 各 18|AVC 4×4 intra/inter 各 48 个 16，尾部清零，无 8×8 变换|
+|215|MFX_AVC_DIRECTMODE_STATE 71|DMV 写页 7，参考地址和 POC 为 0|
+|286|MFD_AVC_BSD_OBJECT 7|起点 21 指向 65h，长度 390，最后一片，含 Mesa 四项容错位。单片无 SLICEADDR|
+|293、298|MI_FLUSH_DW 5、MI_BATCH_BUFFER_END 1|离线样本的封尾，未声称 Mesa 解码函数自身发出这两条|
+
+测试页地址为 4 GiB + 页号 × 4096。anv_video.c 的 get_h264_video_mem_size
+与会话要求给出单 MB 行缓冲 64、256、128、128 字节，各按 4096 对齐。
+anv_video_get_image_mv_size 给出 128 字节 DMV，anv_image.c 的 add_video_buffers
+按 64 对齐。MTL_CONFIG 的 CPU WB coherent PAT 为 3。ANV_VID_ATTR 逐 BO 计算
+MOCS，样本统一填 2 只验证位域，不能推出真实缓存策略。
+
+### 停在 Level A 的依据
+
+另核对 Intel media-driver 8d86c52 的
+[命令定义](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_hwcmd_xe_lpm_plus.h)、
+[命令头](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_hwcmd_xe_lpm_plus.cpp)、
+[图片顺序](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus_base/codec/hal/dec/avc/packet/decode_avc_picture_packet_xe_lpm_plus_base.cpp)
+与[片级条件](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus_base/codec/hal/dec/avc/packet/decode_avc_slice_packet_xe_lpm_plus_base.cpp)。
+
+- Xe_LPM+ 的 PIPE_BUF_ADDR_STATE 为 70020042h，68 字，新增 DW65–67 slice-size streamout。gen125 为 7002003fh，65 字。对照样本关闭该输出，新增字清零。SURFACE DW3 低两位在 Xe_LPM+ 为 Tilemode，线性取 0，原样本 Y walk 的 1 会表示 64K。
+- 两侧均在模式选择前后等待。短格式由硬件解析 slice header。长格式省略 DPB_STATE，按片发 MFX_AVC_SLICE_STATE 再发 BSD。I 片通常省略 REF_IDX（10 字）与 WEIGHTOFFSET（98 字），dummy reference 路径可补 REF_IDX。非 I 片按参考和权重条件处理。Xe_LPM+ SLICE_STATE 为 71030009h、11 字，gen125 为 10 字。未生成长格式，未把 Mesa 编码器当解码依据。
+- 未证实 7D55 当前 stepping 对上述长度、tile、压缩、最小线性目标、DMV/dummy reference 和间接上界的全部要求。尚缺各 BO 的 MOCS/PAT 配对、GT1 唤醒及 WAIT/flush 完成语义、错误状态回读与恢复验证。禁止 Level B。8192 字节 MI 对照不代表解码像素。
 
 ## AppleGVA 静态只读探针
 
-从本机 dyld cache 提取 AppleGVA 到临时目录，校验映像 UUID 与五段机器码摘要。
+从本机 dyld cache 提取 AppleGVA 和 VideoToolbox 到临时目录，校验 UUID、代码摘要、调用目标和符号。
 地址省略 0x7ffa0c 前缀。探针读取两处掩码、比较立即数、相对跳表和诊断字符串，
 不加载或执行私有框架。PluginConnect 59f631–59f6c5 在解析工厂前过滤，
 59f844–59f8ca 在调用 +438 前再过滤，59f90e 为间接调用。两处均接受以下集合。
@@ -83,9 +124,43 @@ kind 200、400 取记录 +8 到输出 +c、+10。kind 100 且值 1 或 kind 80 �
 使 +14 为 2，仅 kind 80 值 4 命中时为 1，否则 0。未给这些私有字段臆定 codec 名。
 分类号不能证明驱动拥有特定解码能力。
 
-**决策** 该路径硬编码拒绝新 ID。01080080 明确指向 ICL。01080000 与 01080001
-显示通用 Intel 字样，但分类不同，未找到 Apple 授权 7D55 使用任一值的证据。
-保持真实 PCI 身份时，只有在独立确认通用 renderer 契约适用后，才有依据测试
-真实服务上的 IOGVACodec、IODVDBundleName、IOVARendererID 与可信插件自动发现。
-若要求独立新 ID，需系统侧支持。可在自有隔离测试程序直接调用自有 AVD 工厂
-验证 ABI，此途径不能证明系统自动发现。未改 ID、注入、安装或调用系统驱动。
+### 三个 Intel ID 的路由差异
+
+|25G342 静态谓词|01080000|01080001|01080080|
+|---|---|---|---|
+|KE1 输出 +4/+8|4/1|4/2|4/8|
+|PluginConnect、工厂本地 ID 检查|通过|通过|通过|
+|默认 Intel 候选与单实例入口|排除|候选|候选|
+|显式设备匹配后多实例的 ID 检查|通过|通过|通过|
+|离线工厂与销毁函数的 ID 检查|通过|通过|通过|
+|AVC 解码/编码、HEVC 解码/编码|默认路径受阻|未证明等价|ICL 分类，未实测|
+|最大尺寸、profile、level|未知|未知|未知|
+
+单实例 598c25 → 59f7a6 → 59f956 → 59fbac，59f976 清零 EDX。
+59fca9 先要求 +461=0、+463 非零，59fcc5 从 +428 读 ID。无符号差值
+ID−01080001h 必须小于 32 且命中掩码 8000808bh，另收 01080080h。
+因此 00 无法进入该 Intel 候选槽。后续还有板号与 flow 选择。59f6d6 的
+RIP 相对地址落在 __DATA 的 AVD_CreateAVDAccelerator，结果存到 +438。
+59f90e、5a01cd、5a0491 分别为单、多、离线工厂调用。销毁经 +440。
+
+计数 59844f → 59fb3c 和多实例 598992/598b48 → 5a001c 都调用 59fbac。
+EDX 非零时 59fbfe 检查 +460=1、+458 等于设备键、+463 非零，直接走
+59fe8f，不经默认掩码。该分支只说明可能入选。共享 CreateContexts 在
+59b7e4 取 +10 接口及 +18 实例，检查 +7b0 状态后在 59b837 调接口 +18。
+5b096c、5d1e02、62a987 等调用该入口。插件回调可另行拒绝。
+
+KE1 getParam 5c96ba 的 selector 0 将类别写给调用者，随后读取独立能力记录，
+5c97cd 调接口 +80，成功时写 +18 及后续数据。此段未见按输出代际再分流。
+仅凭分类无法断言 4/2 与 4/8 拥有相同能力，也未证实四种 codec 统一按代际禁用。
+
+|检查点|本机二进制证据|
+|---|---|
+|AVC 解码|5bc65c 比较 profile_idc 144，5bc693 检查 frame_mbs_only 与附加条件，错误分支 5bc6a0|
+|AVC 编码|5d6cdc 有 Baseline/CABAC 冲突，616f74、616f8f、61715f 检查 level 的 MaxFS 和尺寸边界|
+|HEVC 解码|6122b1 有位深变化限制。VT 26389c、2638ab 以 hvc1、dvh1 查询 609ca9，导出 SupportedProfiles、PerProfileSupport、MaxDecodeLevel、IsHardwareAccelerated 键|
+|HEVC 编码|VT 483135 的硬件帧重排查询经 48316d 和 483182 读取设备属性，不能据此推导完整编码支持|
+|系统发现|VT 地址省略 0x7ff815。673b18 动态解析 GVA 接口，673b80 调 +30。27aacb 带硬件要求调用 VTSelectAndCreateVideoDecoderInstance|
+
+**结论** 排除 00 作为默认发现的无损替代。01 与 ICL 通过所查 ID 谓词，仍缺真实
+插件返回的能力记录、VT 逐 profile/分辨率建会话和像素实测。未授权或采用任何
+替代 ID。未安装插件、伪装设备、调用私有工厂或修改系统配置。

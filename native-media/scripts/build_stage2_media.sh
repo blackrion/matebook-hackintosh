@@ -11,15 +11,29 @@ cc=(clang -std=c11 -arch x86_64 -O2 -Wall -Wextra -Werror)
 ./hacktion counters | tee "$out/before"
 "${cc[@]}" native-media/vdbox/test.c -o "$out/test"
 "$out/test"
+src=${MESA_SRC:-/tmp/mesa-brw-src}/src
+xml=$src/intel/genxml
+python3 "$xml/gen_pack_header.py" --engines video --pack "$xml/gen125.xml" > "$out/gen125_pack.h"
+for tool in frame decode; do
+    "${cc[@]}" "native-media/vdbox/$tool.c" -o "$out/$tool"
+done
+"${cc[@]}" -isystem "$out" -isystem "$src" -isystem "$xml" -isystem "$src/../include" \
+    native-media/vdbox/reference.c -o "$out/reference"
+"$out/frame" > "$out/frame.264"
+"$out/decode" < "$out/frame.264" > "$out/decode.bin"
+"$out/decode" --xe-lpm-plus < "$out/frame.264" > "$out/lpm.bin"
+"$out/reference" > "$out/reference.bin"
+python3 native-media/vdbox/verify.py "$out"
 "${cc[@]}" -Iintelxe-mtl/kernel/IntelXe/uapi native-media/xe_media/media_engines_live.c \
     -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/media"
-otool -L "$out/media" | tee "$out/deps"
-nm -u "$out/media" > "$out/imports"
+otool -L "$out"/{test,frame,decode,reference,media} | tee "$out/deps"
+nm -u "$out"/{test,frame,decode,reference,media} > "$out/imports"
 deny='libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCompiler'
 if grep -Ei "$deny|_MTL" "$out/deps" "$out/imports"; then exit 1; fi
 cache=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h
 ipsw dyld extract "$cache" AppleGVA --no-locals -o "$out"
-python3 native-media/gva_whitelist/probe.py "$out/AppleGVA" | tee "$out/gva"
+ipsw dyld extract "$cache" VideoToolbox --no-locals -o "$out"
+python3 native-media/gva_whitelist/probe.py "$out/AppleGVA" "$out/VideoToolbox" | tee "$out/gva"
 python3 -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 
 # Reproduce transitive loads with an empty program on the same OS.
@@ -43,7 +57,8 @@ for key in ("dispatch_faults", "missed_irq", "hang", "stall"):
         if not match:
             sys.exit("Missing " + key)
         values.append(match[1])
-    print(key, *values)
+    print(key, *values, "delta", int(values[-1], 0) - int(values[-2], 0)
+          if key == "dispatch_faults" else ("unchanged" if len(set(values)) == 1 else "changed"))
     if len(set(values)) != 1:
         sys.exit("Changed " + key)
 PY
