@@ -1,14 +1,14 @@
 # 资产与退出条件
 
-2026-12-26 工作树清单。仓内路径统一写相对链接。[资产测试](../tests/test_asset_hygiene.py) 在大仓根目录按工作树字节核对补丁、目录计数、13 对 IR 和链接，包含未忽略的新补丁，排除待提交的删除。
+2026-12-27 工作树清单。仓内路径统一写相对链接。[资产测试](../tests/test_asset_hygiene.py) 在大仓根目录按工作树字节核对补丁、目录计数、13 对 IR 和链接，包含未忽略的新补丁，排除待提交的删除。
 
 ## Patch Queue
 
-跟踪基线 110 份（已删除被 `-all` 取代的重复 FFmpeg B 帧补丁；Wave 2 裁剪上游非主线外围资产时移除了 `compute/*` 35 份与 `zink-gl/src` 1 份补丁）。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[路线图](../../intelxe-mtl/docs/ROADMAP.md) 和应用列表都选[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
+跟踪基线 111 份（已删除被 `-all` 取代的重复 FFmpeg B 帧补丁；Wave 2 裁剪上游非主线外围资产时移除了 `compute/*` 35 份与 `zink-gl/src` 1 份补丁）。按目录直接计数，库存不等于默认应用数。FFmpeg 的 AV1 CDEF 补丁与旧 OPTIONAL 副本 SHA-256 均为 `bb9b3e1b7367b4e3c0518bc657f4c07e0f85e61ea94c989cecec9baab0509994`。[应用脚本](../../intelxe-mtl/videotoolbox/ffmpeg/apply-patches.sh)选用[正式文件](../../intelxe-mtl/videotoolbox/ffmpeg/ffmpeg-vulkan-encode-av1-enable-cdef-under-rc.patch)，旧副本仅见于排除注释。保留一个权威文件，跨队列复用由消费端指向同一份。无重复豁免。
 
 | 目录 | 数量 | 消费入口或用途 |
 | --- | ---: | --- |
-| [Mesa 主队列](../../intelxe-mtl/mesa/patches) | 73 | [按基线选取并区分普通 diff 与邮件补丁](../../intelxe-mtl/mesa/README.md) |
+| [Mesa 主队列](../../intelxe-mtl/mesa/patches) | 74 | [按基线选取并区分普通 diff 与邮件补丁](../../intelxe-mtl/mesa/README.md) |
 | [Xe2 编码](../../intelxe-mtl/mesa/xe2-venc) | 18 | 同上，按指定顺序 git am |
 | [FFmpeg](../../intelxe-mtl/videotoolbox/ffmpeg) | 11 | [显式应用 11 份](../../intelxe-mtl/videotoolbox/ffmpeg/apply-patches.sh) |
 | [CTS](../../intelxe-mtl/tools/cts) | 1 | [重建 deqp-vk](../../intelxe-mtl/tools/cts/README.md) |
@@ -17,7 +17,7 @@
 | [输入](../drivers/integrations/input) | 3 | GPIO、I2C、HID，未发现按文件名调用的仓内脚本 |
 | [无线](../drivers/integrations/wireless) | 2 | [无线说明](../drivers/integrations/wireless/README.md)，含 `laobamac-upstream.patch` 与 `api83.patch`（均有 `Upstream-Status:`） |
 
-除上述无线双补丁与 [MTL 码控实验补丁](../../intelxe-mtl/mesa/patches/0111-anv-mtl-huc-brc.patch) 外，其余历史补丁尚未检出行首 `Upstream-Status:`，统一记 Unknown。新增或复核时记 Pending（待送审）、Submitted（附链接）、Backport（附上游提交）、Inappropriate（注明本地约束）或 Superseded（注明替代项）。升级基线后验证消费者、应用顺序及回归结果再删除，保留上游原文和归属。
+除上述无线双补丁、[按需初始化媒体队列补丁](../../intelxe-mtl/mesa/patches/0112-anv-mtl-defer-media-companions.patch)与 [MTL 码控实验补丁](../../intelxe-mtl/mesa/patches/0111-anv-mtl-huc-brc.patch) 外，其余历史补丁尚未检出行首 `Upstream-Status:`，统一记 Unknown。新增或复核时记 Pending（待送审）、Submitted（附链接）、Backport（附上游提交）、Inappropriate（注明本地约束）或 Superseded（注明替代项）。升级基线后验证消费者、应用顺序及回归结果再删除，保留上游原文和归属。
 
 ## LLVM IR 双份边界
 
@@ -125,5 +125,5 @@ Wave 4 原始快测的基线 BG P 核命中率为 99.4%，负载 UI 为 73.7%，
 | 同步 | 7D55 的提交、绑定、IRQ 保护已入源码。`0104` 与新码控补丁叠加应用通过 | 本机三个开关均为 0，累计 fallback 135、missed IRQ 0。新内核与用户栅栏的联合负载仍待验证 |
 | Metal | Wave 2 本机暂存驱动的 7 库冷索引中位数 4201→495 ms，索引未加载 LLVM，两轮像素各 21/21 | 首条管线仍可能加载 LLVM，须测日用进程冷首帧、预热覆盖和长期帧节奏 |
 | 电源 | CC6/7、启动 PC2、RC6/MC6 和 forcewake 已可观测。DMC 2.23 已加载，PSR2 就绪 | 本机 PSR、FBC 关闭，`DC_STATE_EN=0`，PC3–PC10 计数均为 0。按 [USB 顺序](../drivers/integrations/sleep-lab/README.md)逐档验证驻留、VRR 互斥、HWP 与睡醒 |
-| 媒体 | [Wave 2 实测摘要](mtl-media-baseline.json)显示七种解码 840/840 匹配，HEVC VBR 目标 8 Mbit/s 实出 41.869 Mbit/s，AV1 拒绝码控并仅输出 477/480。[0111](../../intelxe-mtl/mesa/README.md)已通过应用、对象编译及 CPU 侧契约测试，默认关闭 | 重建 ANV 后复测 8/10-bit 码率、AV1 独立解码、首帧元数据和 BMG。未签收硬件码控 |
+| 媒体 | [媒体实测摘要](mtl-media-baseline.json)区分了 Metal 先启动和直接启动。[0112](../../intelxe-mtl/mesa/patches/0112-anv-mtl-defer-media-companions.patch) 只在 7D55 纯媒体设备真正需要附带渲染命令时提交其初始化。 | 继续验证普通客户端的首次硬编发现、AVFoundation 异步追加、长时关闭延迟及 BMG 回归。详见[整机审计](native-audit-20261227.md)。 |
 | USB | [离线暂存工具](../tools/hacktion_lib/usb_train.py)已覆盖七档配置与回滚。实测 `run-51906082316` 32 项摘要匹配，`IntelXe.kext` 无签名，已阻断 | 需签名完整的产物、现场分区和原配置复核、启动 KC 核验及机主逐档手动启动。未写 EFI 或系统库 |

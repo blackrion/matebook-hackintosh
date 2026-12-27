@@ -49,11 +49,11 @@ python3 -B GrokMacProbe.py report grok-vm.json
 |---|---|
 | ipc | 双线程交互 QoS 管道往返 P99，跨架构路径不使用 Intel CPUID |
 | memory | 每数组 128 MiB 的读、写、复制、Triad 逻辑吞吐 |
-| gpu | Metal 向量和单轴卷积吞吐、IOSurface 往返 |
+| gpu | Metal 向量和单轴卷积吞吐、IOSurface 往返。验证输入规模、重复次数、完整标量和像素回读数量 |
 | pixel | 21 项 Metal、CoreImage、CARenderer 像素契约 |
 | video | [硬件 H.264 编解码](video-baseline.md)，新进程直接创建 VT 硬编会话，1080p NV12，首帧独立计时，随后 24 帧测吞吐 |
 | video_metal | 同一二进制另起进程，先创建默认 Metal 设备。保留初始化耗时，不能替代直接调用的结果 |
-| audio | 默认输出设备回调抖动、迟到和过载。显式选择，不改设备采样率和缓冲区 |
+| audio | 默认输出设备回调抖动、迟到和过载。核对时长和回调覆盖，快测 2 秒，完整 10 秒。显式选择，不改设备采样率和缓冲区 |
 | drag | 需显式传入 `--gui`，每轮打开 30 秒拖窗，统计主线程回调。实际翻页另看 [FrameTrace 证据](benchmarks.md) |
 
 ```sh

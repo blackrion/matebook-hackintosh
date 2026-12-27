@@ -5,6 +5,7 @@
 ```sh
 ./hacktion bench startup --gui
 ./hacktion trace --capture --summary
+./hacktion trace --capture --scene material --summary
 ./hacktion gate --live
 ./hacktion trace /tmp/hacktion-gate-示例 --summary
 ./hacktion trace /tmp/hacktion-gate-示例/frames.json
@@ -14,10 +15,12 @@
 退出码 0 表示已生成诊断报告，不代表门禁通过。文件不可读、结构损坏或帧键重复时返回 2 和 error。
 live 在 xctrace 检查后另存同目录的 frame_timeline.json，诊断结果不参与评分。
 
-前三条命令会显示测试窗口。仅测六轮急滚用 `trace --capture`，记录原始帧与内核快照，
+前四条命令会显示测试窗口。仅测六轮急滚用 `trace --capture`，记录原始帧与内核快照，
 不启动 Instruments，报告的 recording 给出临时目录。完整门禁用 `gate --live`。
 后两条命令回放任一录制目录，回放时不启动窗口。
-`--summary` 给出各阶段有效样本数、中位数和 P95。若有长间隔而 Instruments
+`--scene` 默认为 `desktop`。另有 `plain`、`text`、`scroll`、`material` 四种独立的 AppKit 背景。记录测试窗口的可见状态、实际移动量、持续时间和减弱透明度设置。该负载为脚本驱动，无法测量手指触碰到屏幕发光的总延迟。
+
+`--summary` 给出各阶段有效样本数、中位数、P95、P99 和最大值。若有长间隔而 Instruments
 未归属任何 hitch，`review_timing` 为真。两种统计口径应分别查看。
 `main_to_first_presented_ms` 记录探针新进程从 main 入口到首个有效预热画面呈现的耗时。
 初始画面被丢弃时才重试，最多提交 8 次，等待窗口为 1 秒，尝试次数单独报告。
@@ -45,6 +48,7 @@ presentedTime 是应用可见的呈现时间，不能证明面板实际扫描或
 
 - frames 按帧键排序。origin、presented 和 times_s 为秒。interval_ms 从本轮上一次有效呈现计起，
   previous_index 为 null 时从轮起点计起。每轮前三次有效呈现为 first，其余为 steady。
+  `interval_kind=start_to_first` 表示从本轮开始到首张画面的等待，单列至 `start_to_first_ms`。只有相邻有效呈现之间的 `cadence` 才进入间隔分布和漏帧估算。回放旧录制时按帧键重新归类。
 - long_frames 收录符合原门禁漏帧公式的完整记录。120 Hz 下间隔达到 12.5 ms 计为长间隔，
   missed 为按最近周期数估算的漏帧数。spans_gap 表示中间有丢弃、缺失或非法数据，不能把整个间隔归因于末帧。
 - stages_ms 仅列可计算的阶段。wake_late、wake_to_draw、next_drawable、encode_and_prepare、

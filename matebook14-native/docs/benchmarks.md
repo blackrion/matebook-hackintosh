@@ -6,6 +6,8 @@
 
 ## 本机
 
+在工作区根目录用 `./hacktion gate --live` 跑八组本机检查。它会显示测试窗口，在临时目录保留证据。单独用 `./hacktion gate --mode signoff` 核对整机条件。这两个入口不能合并。`--fast` 会跳过部分长测，`--quick` 缩短负载或输出，均不提供整机签收。
+
 在准备好的图形会话前台分别运行以下命令。拖窗默认 CADisplayLink，可用 --cv 选择 CVDisplayLink。--quick 只作冒烟。所有探针默认输出 JSON，stderr 单独保留。
 
 ```sh
@@ -22,6 +24,24 @@ python3 -B tools/perf-suite/scheduler_qos_bench.py --quick --json
 
 带宽按十进制 GB/s（逻辑读写字节）报告。GPU 测量包含提交与等待，9-tap 是单轴卷积。IOSurface 测量包含锁和 CPU 读回。像素 1–7 为 Metal clear，8–14 为 CI，15–21 为 CARenderer。后两组在黑色背景绘制不同边距的矩形，逐像素检查 BGRA8（RGB ±1、alpha 精确）。QoS 以 CPUID 0x1A 采样，管道记录往返 P99。后台 P 核比例乘 0.2 为惩罚，前台驻留减惩罚低于 0.95 时建议对照测试。CoreAudio 以输出回调间隔偏离设备周期的绝对值统计抖动，超过 1.5 周期计迟到，监听 overload。
 
+### 日用场景的独立证据
+
+- `./hacktion bench display --gui` 保留原始包并增加 `analysis`。请同时看 `callback_fps`、`scan_hz`、`flip_hz` 和 `R_flip`。计时从首次可见回调开始，后续每一拍检查 AppKit 遮挡状态，在窗口两端核对锁屏和显示器供电。部分可见也算可见。桌面翻页不能逐一归属到某个窗口。
+- `./hacktion bench msaa` 在 7D55 上核对当前 Mesa 的两组实际队列，用 `--icd /完整路径/libvulkan_intel.dylib` 可指定单独构建。需要 glslangValidator。每种设备组合实际写入并校对 8 轮多重采样内容，同时读取提交跟踪和加载路径。仅在显式请求时运行。
+- `./hacktion bench image` 以 Core Image 的软件渲染器为参照，把同一组包含渐变、透明度和 P3 输入的图像分别渲染到位图和 Metal 纹理。固定两种目标的行序，原图要求字节完全一致。其余图像的局部回归界限为每通道最大误差 4、P99.9 不超过 2，数值范围 0–255。此检查不验证面板校色。
+- `./hacktion bench surface` 用 Mach 端口把 IOSurface 传给另一个进程。每种布局跑 8 轮，接收端先用 GPU 验图，再检查 CPU 读回。即使内容正确，缺少缓存导入和写入标记仍返回 2。
+- `./hacktion bench webkit --gui` 使用非持久 WKWebView，只执行探针内置的绘图代码。分别验证 2D 画布、WebGL2 两次不同颜色的回读、上下文存活和错误状态。它不读取 Safari 数据。
+- `./hacktion bench audio --seconds 600` 向默认设备输出静音，核对录制跨度、实际周期数、迟到和 overload。最多允许 65,534 个回调，缓冲较小时请缩短观测。缺测返回 2。
+- `./hacktion bench lan --interfaces en0 en1 --mbps 60 --seconds 30` 仅在本机两块接口各有不同的同网段私有 IPv4 地址时工作。显式选用才发送流量，每方向 30 秒。端口只互连本机地址。验证接收接口、收发字节增量、序号及随机载荷。按目标速率计时，调度迟到时跳过过期批次。速率不足目标的 98% 或路径无法核实时返回 2，实测丢包或重复返回 1。接收时间采用 Darwin 的 [SCM_TIMESTAMP_MONOTONIC](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/ip_input.c)，分报发送到接收内核、接收内核到用户进程的延迟。全程包含无线、有线和局域网转发，不能单独归因于某一端。
+
+### 持续使用
+
+`./hacktion field --soak-minutes 60 --duration 55 --interval 60 --strict --out /tmp/field.jsonl` 每分钟测约 55 秒。每次使用新路径，JSONL 逐行追加。分别列出实测时间与经过时间。桌面超期比例的分母是有检查期限的提交，未知期限单列。跨重启、跨显示 epoch、锁屏或无可用计数的窗口无法证明桌面流畅。采样间隙新增的 GPU 封禁和丢中断也会记为故障。
+
+严格模式在任一窗口失败时返回 1，证据不全或开发进程干扰时返回 2，中断返回 130。即使所有窗口通过，亮屏长测也不能替代空闲、续航或睡眠专项测试。全局 SleepDisabled、当前配置的自动睡眠计时器和临时电源断言是三个不同条件。
+
+采集进程提前退出时，用 `./hacktion field --replay /tmp/field.jsonl --soak-minutes 60 --interval 60 --strict` 只读重算。可按时间顺序给出多份 JSONL。上一轮故障、文件末尾截断、重启和漏采区间都会保留。总时间跨度、有效计量时间和最长空档分别给出。没有明确预期时长的散落窗口不能证明一次完整长测。
+
 ## 外部证据与白果对照
 
 [门禁](../tools/perf-suite/ui_smoothness_6layer.py)的 --evidence 接收一个 JSON 对象。drag 数组为三个独立 30 秒原始包。将像素、调度、音频结果字段合并到顶层，补充同窗口 E1、DPT、SLPC、fence、合成缓存、IO 和电源实测。累计计数必须先取窗口差值，缺失项不可补零。具体键和反例见[测试](../tests/test_suite.py)，测试数据严禁作为实测。默认 diagnose 只报告可观测值，signoff 失败返回 1。
@@ -29,6 +49,8 @@ python3 -B tools/perf-suite/scheduler_qos_bench.py --quick --json
 顶层 `status` 和 `reason` 给出总判定，`checks.layers`、`checks.standards`、`checks.apple` 逐项给出相同结构。原布尔字段仅在对应项为 `PASS` 时为真。汇总优先报告已知失败（`FAIL`），其次是对照条件或格式无效（`INCOMPARABLE`），再其次是缺采样（`UNVERIFIED`）。例如 `gate --quick` 没采集音频周期时不能推断音频失败，已观测到 overload 则仍判失败。单项 baseline 不参与整机签收。
 
 ### apple 证据格式
+
+`contract_passed` 表示提交的字段一致并达到数值阈值。`signoff` 还要求逐层排除 `quick` 和 `synthetic`，两侧都提供 `model`、`build`、`kind` 和 `hypervisor=0`。两侧系统构建须相同，`native.kind` 为 `apple-physical`，`local.kind` 为 `matebook`。原始样本和物理来源仍需独立复核。下面的格式示例故意没有物理来源。
 
 `apple.source` 仅接受 `apple-physical`。评审人核验原始记录、物理机来源、机型、系统构建、单位及采样条件后才能填写 `source_verified: true`。程序无法认证声明，虚拟机和来源不明的数据不得填作白果。旧记录缺信息必须补采或核验后再提交。
 
@@ -82,7 +104,7 @@ python3 -B tools/perf-suite/scheduler_qos_bench.py --quick --json
 
 在工作区根目录执行 `./hacktion cts --quick --json` 和 `./hacktion coexist --quick --json`。
 两份 JSON 可单独传给六层门禁的 `--evidence`，也可将顶层 `system_cts`、`mixed_criticality` 合入已有证据。
-旧布尔字段保留原判据并标为 `declared_boolean`。新证据优先，`enumeration_only` 和未完成的 CTS-V 项均阻止签收。
+手填的布尔成功标记会被拒绝。结构化记录、枚举和真实功能验证分开处理，`enumeration_only` 和未完成的 CTS-V 项均阻止签收。
 `observed_auto` 只覆盖实际测量项。缺条件记为 `unverified`，校验失败记为 `failed`。
 
 CTS 测量 MPS 矩阵与模糊、Vision 矩形和重复特征推理。临时文件启用 F_NOCACHE，写入含 fsync，
