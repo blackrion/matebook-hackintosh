@@ -74,7 +74,22 @@ class Staging(unittest.TestCase):
     def test_missing_packages(self):
         ok, text = stack.audit(self.root)
         self.assertFalse(ok)
-        self.assertEqual(text.count("| 阻断 |"), 3)
+        self.assertEqual(text.count("| 阻断 |"), 4)
+
+    def test_disabled_gate(self):
+        review = self.root/"REVIEW.txt"
+        for header in ("START=1", "missing", "START=0 START=1"):
+            review.write_text(header)
+            with self.assertRaisesRegex(ValueError, "requires START=0"):
+                stack.gate(self.root, "kext")
+        review.write_text("FLMH_INPUT_ALLOW_START=0")
+        with patch.object(stack, "command", return_value="__ZN11IOPCIDevice9metaClassE"):
+            with self.assertRaisesRegex(ValueError, "active input"):
+                stack.gate(self.root, "input")
+        with patch.object(stack, "command", return_value=""):
+            self.assertEqual(stack.gate(self.root, "input"), 0)
+        with self.assertRaisesRegex(ValueError, "dual-mode"):
+            stack.gate(self.root, "platform")
 
     def test_unlisted_legacy(self):
         (self.root/"VoodooI2C.kext").mkdir()

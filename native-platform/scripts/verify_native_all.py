@@ -14,7 +14,7 @@ import sys
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from scripts.output import BASE, publish
-from usb_manifest.verify_stack_bundle import SOURCE_ONLY, directory, locate, manifest, require
+from usb_manifest.verify_stack_bundle import SOURCE_ONLY, directory, locate, inspect, require, GATES, default_start
 
 SCRIPTS = {
     "platform": ["run_platform_audit.sh", "verify_native_all.sh"],
@@ -35,9 +35,6 @@ def source(group, root):
         require("SPDX-License-Identifier: MIT" in script.read_text(), "missing MIT tag " + name)
         subprocess.run(["/bin/bash", "-n", script], check=True, timeout=5)
     license_path = folder/"LICENSE"
-    if group == "metal" and not license_path.exists():
-        require("SPDX-License-Identifier: MIT" in readme, "missing MIT declaration")
-        return "missing_LICENSE_spdx_only"
     license_text = " ".join(license_path.read_text().split())
     reference = " ".join((HERE/"LICENSE").read_text().splitlines()[4:]).split()
     require(license_text.split()[-len(reference):] == reference,
@@ -77,17 +74,21 @@ def stage(group, tmp):
     try:
         (tmp/f"native-{group}-usb-stage").lstat()
     except FileNotFoundError:
-        return dict(status="not_staged_in_tmp")
+        return dict(status="not_staged_in_tmp", hint=f"请先生成 {tmp}/native-{group}-usb-stage/")
     root = locate(group, tmp)
-    digest = metal_manifest(root) if group == "metal" else manifest(root, group)
-    report = dict(status="verified", path=str(root), manifest_sha256=digest)
-    if group == "platform":
-        review = (root/"REVIEW.txt").read_text()
-        require(review.startswith("OFFLINE ONLY | 25G342 x86_64 | FLMH_NATIVE_ALLOW_START=0\n"),
-                "platform review must declare START=0")
-        report["kdk_claim"] = "verified" if all(re.search(
-            rf"^START={mode} MH_KEXT_BUNDLE .* pure=0 KDK=25G342 verified$", review, re.M)
-            for mode in (0, 1)) else "unchecked"
+    report = dict(path=str(root))
+    if group in GATES:
+        report["default_start"] = default_start(group)
+    try:
+        digest = metal_manifest(root) if group == "metal" else inspect(root, group, set(), set(), report)
+    except (ValueError, subprocess.SubprocessError) as exc:
+        if group == "metal":
+            raise
+        report.update(status="failed", error=str(exc))
+    else:
+        report.update(status="verified", manifest_sha256=digest)
+        if group == "platform":
+            report["kdk_claim"] = "unchecked" if SOURCE_ONLY else "verified"
     return report
 
 
@@ -116,7 +117,7 @@ def module(group):
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result.update(source="failed", error=str(exc))
     try:
-        result["stage"] = stage(group, Path("/tmp"))
+        result["stage"] = (dict(status="not_applicable") if group == "metal" else stage(group, Path("/tmp")))
     except (OSError, ValueError, KeyError) as exc:
         result["stage"] = dict(status="failed", error=str(exc))
     return result
@@ -145,11 +146,16 @@ def main():
     incomplete |= any(m.get("license") != "MIT" or m.get("stage", {}).get("status") == "not_staged_in_tmp"
                      for m in modules.values())
     status = "failed" if failed else "incomplete" if incomplete else "passed"
-    report = dict(status=status, utc=datetime.now(timezone.utc).isoformat(), modules=modules, checks=checks)
+    report = dict(status=status, offline_ready=status == "passed", live_boot_verified=False,
+                  utc=datetime.now(timezone.utc).isoformat(), modules=modules, checks=checks)
     path = BASE/"FULL_NATIVE_STATUS.json"
     publish(path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    for group, result in modules.items():
+        package = result.get("stage", {})
+        print(group, result.get("license", result.get("error")), package.get("status"),
+              package.get("error", package.get("hint", "")))
     print(status, path)
-    return int(failed)
+    return int(status != "passed")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@
 from collections import Counter
 import json
 from pathlib import Path
-import re
 import sys
 
 HERE = Path(__file__).resolve().parents[1]
@@ -12,13 +11,8 @@ from acpi.verify_minimal_set import audit
 from scripts.ledger import rules
 from scripts.output import BASE, publish
 from scripts.verify_native_all import module, SCRIPTS
-from usb_manifest.verify_stack_bundle import LIMITS, locate, require
+from usb_manifest.verify_stack_bundle import LIMITS, GATES, default_start, require
 
-GATES = {
-    "platform": ("flmh-trim/FLMHPlatformNative.cpp", "FLMH_NATIVE_ALLOW_START"),
-    "input": ("kext/FLMHTouchpad.cpp", "FLMH_INPUT_ALLOW_START"),
-    "kext": ("abi/25G342/Gate.hpp", "XE_ALLOW_LIVE_HW_START"),
-}
 BOUNDARY = dict(LIMITS, platform="仅 EPP 提案，缺可信拓扑提供方、EC、传感器和键盘交接",
                 metal="编译器不注入 OpenCore，待原生 GPU 跨进程和图像验收")
 PAIRS = {
@@ -52,14 +46,8 @@ def gates(group):
     result = module(group)
     result.update(boot_allowed=False, boundary=BOUNDARY[group], default_start=None, staged_start=None)
     if group in GATES:
-        path, macro = GATES[group]
-        source = (HERE.parent/("native-"+group)/path).read_text()
-        values = re.findall(r"^#define\s+"+macro+r"\s+([01])\s*$", source, re.M)
-        result["default_start"] = int(values[0]) if len(values)==1 else "unknown"
-        if result["stage"]["status"] == "verified":
-            first = (locate(group)/"REVIEW.txt").read_text().splitlines()
-            match = re.search(r"START=([01])\b", first[0] if first else "")
-            result["staged_start"] = int(match[1]) if match else "unknown"
+        result["default_start"] = default_start(group)
+        result["staged_start"] = result["stage"].get("staged_start")
     return result
 
 
@@ -86,8 +74,8 @@ def render(p):
     for r in p["kexts"]:
         rows.append("|{bundle_id}|{group} {action}|{replacement}|{check}|".format(**r))
     rows += ["", "## 用户态", *[f"- {a} → {b}" for a,b in p["userspace"].items()],
-             "", "## 准入门禁", "START 依次为源码默认值和审阅包声明，未反汇编确认。"
-             "None 表示不适用或无包。verified 仅表示本地清单散列通过。"]
+             "", "## 准入门禁", "START 依次为源码默认值和审阅包声明，另查二进制门禁。"
+             "None 表示不适用或无包。verified 仅表示离线检查通过。"]
     for name,m in p["modules"].items():
         kdk = " · KDK 声明 "+m["stage"].get("kdk_claim", "unknown") if name == "platform" else ""
         rows.append(f'- native-{name} · source={m["source"]} · {m["stage"]["status"]} · '

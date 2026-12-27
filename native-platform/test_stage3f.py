@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
+import importlib.util
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +14,33 @@ from usb_manifest import boot_plan
 
 
 class Policy(unittest.TestCase):
+    def test_kdk_requires_both_export_and_kpi(self):
+        path = Path(__file__).parent/"flmh-trim/verify.py"
+        spec = importlib.util.spec_from_file_location("flmh_verify", path)
+        verify = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verify)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system = root/"System/Library"
+            (system/"CoreServices").mkdir(parents=True)
+            (system/"CoreServices/SystemVersion.plist").write_bytes(
+                plistlib.dumps(dict(ProductBuildVersion="25G342")))
+            providers = {}
+            for name in ("BSDKernel", "IOKit", "Mach", "Libkern"):
+                folder = system/"Extensions/System.kext/PlugIns"/(name+".kext")
+                folder.mkdir(parents=True)
+                providers[name] = "25"
+                (folder/"Info.plist").write_bytes(plistlib.dumps(
+                    dict(CFBundleIdentifier=name, CFBundleVersion="25")))
+            (root/"Info.plist").write_bytes(plistlib.dumps(dict(OSBundleLibraries=providers)))
+            def symbols(*args):
+                return "_both _kernel" if args[-1].name == "kernel" else "_both _kpi"
+            with patch.object(verify, "run", side_effect=symbols):
+                verify.kdk_check(root, {"_both"}, root/"MacOS/test")
+                for symbol in ("_kernel", "_kpi", "_unknown"):
+                    with self.assertRaisesRegex(SystemExit, "missing kernel/KPI"):
+                        verify.kdk_check(root, {symbol}, root/"MacOS/test")
+
     def test_host(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp)/"sim"
@@ -28,6 +57,19 @@ class Blockers(unittest.TestCase):
         with patch.object(subprocess, "check_output") as call:
             blockers.read("/usr/sbin/sysctl", "-n", "kern.sched")
             self.assertEqual(call.call_args.kwargs["env"]["PATH"], "/var/empty")
+
+    def test_live_context(self):
+        replies = {"assertions": b"pid 7(caffeinate): [a] 00:01 PreventSystemSleep named: tool\n"
+                                 b"pid 8(powerd): [b] 00:01 ExternalMedia named: disk",
+                   "batt": b"Now drawing from 'AC Power'",
+                   "custom": b"Battery Power:\n sleep 2\nAC Power:\n sleep 0\n"}
+        with patch.object(blockers, "read", side_effect=lambda tool, op, key: replies[key]) as read:
+            ctx = blockers.live()
+        self.assertEqual([c.args for c in read.call_args_list], [("/usr/bin/pmset", "-g", k) for k in replies])
+        self.assertEqual(ctx["caffeinate"], [dict(pid=7, kind="PreventSystemSleep")])
+        self.assertEqual(ctx["other_processes"][0]["process"], "powerd")
+        self.assertEqual(ctx["profiles"][ctx["power"]]["sleep"], 0)
+        self.assertIsNone(ctx["SleepDisabled"])
 
     def test_context(self):
         self.assertIsNone(blockers.historical(None)["caffeinate"])

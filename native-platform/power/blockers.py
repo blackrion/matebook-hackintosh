@@ -40,6 +40,29 @@ def assertions(text):
         r"pid\s+(\d+)\(caffeinate\):[^\n]*?\s(Prevent\w+|UserIsActive)\b", text)]
 
 
+def live():
+    text, batt, custom = (read("/usr/bin/pmset", "-g", key).decode()
+                          for key in ("assertions", "batt", "custom"))
+    profiles = {}
+    current = None
+    for line in custom.splitlines():
+        if line.endswith(":"):
+            current = profiles.setdefault(line.strip()[:-1], {})
+        elif current is not None:
+            pair = line.split()
+            if len(pair) == 2 and pair[1].isdigit():
+                current[pair[0]] = int(pair[1])
+    source = re.search(r"'([^']+)'", batt)
+    power = source[1] if source else None
+    other = [dict(pid=int(pid), process=name, kind=kind)
+             for pid, name, kind in re.findall(
+                 r"pid\s+(\d+)\(([^)]+)\):[^\n]*?\s(\w+)\s+named:", text)
+             if name != "caffeinate"]
+    return dict(source="live pmset", policy_date=datetime.now().astimezone().isoformat(),
+                caffeinate=assertions(text), other_processes=other, power=power,
+                profiles=profiles, SleepDisabled=profiles.get(power, {}).get("SleepDisabled"))
+
+
 def historical(folder):
     if not folder:
         return dict(source="unavailable", caffeinate=None, SleepDisabled=None, power=None)
@@ -130,7 +153,7 @@ def render(r):
     lines = ["# PC3–PC10 分层观察", r["timestamp"]+" · "+r["build"],
              f'{r["seconds"]:.3f} s Δticks {fmt(r["ticks"])}',
              "普通负载窗口。null 表示缺失或计数回退。断言影响系统睡眠，不能单独证明包驻留因果。",
-             "采集缺项 "+fmt(r["errors"]), "## A 人工断言与供电", fmt(r["A"]),
+             "采集缺项 "+fmt(r["errors"]), "## A caffeinate、其他进程断言与供电策略", fmt(r["A"]),
              "## B 显示请求与活动", fmt(r["B"]), "## C PCIe 与 USB",
              f'{len(c["pci"])} PCI，属性暴露数 {fmt(c["exposed"])}。未暴露不代表关闭，IOPM 不等于链路驻留。',
              "|设备|ASPM|L1SS|IOPM 当前/最大|","|---|---|---|---|"]
@@ -142,7 +165,7 @@ def render(r):
     for u in c["usb"]:
         lines.append(f'- {u["location"]} {u["name"]} 挂起属性 {u["suspend_keys"]}，选择性挂起未验证')
     lines.extend(["## D CPU 与系统策略", fmt(r["D"]), "起止功率 mW "+fmt([s["mw"] for s in r["samples"]]),
-                  "## 明早人工解阻验证顺序", *[f"{i}. {s}" for i,s in enumerate(r["order"],1)]])
+                  "## 人工解阻验证顺序", *[f"{i}. {s}" for i,s in enumerate(r["order"],1)]])
     return "\n".join(lines)+"\n"
 
 
@@ -150,12 +173,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     option = parser.add_mutually_exclusive_group()
     option.add_argument("--history", help="prior run.NAME in private audit directory")
-    option.add_argument("--live-assertions", action="store_true", help="requires permission for pmset reads")
+    option.add_argument("--live-assertions", action="store_true", help="read live pmset (default)")
     args = parser.parse_args()
-    ctx = historical(args.history)
-    if args.live_assertions:
-        ctx.update(source="live pmset", caffeinate=assertions(read("/usr/bin/pmset","-g","assertions").decode()),
-                   power=read("/usr/bin/pmset","-g","batt").decode().splitlines()[0])
+    ctx = historical(args.history) if args.history else live()
     report = collect(ctx)
     publish(BASE/"PC_BLOCKERS.json", json.dumps(report, default=encode, indent=2, ensure_ascii=False)+"\n")
     publish(BASE/"PC_BLOCKERS.md", render(report))

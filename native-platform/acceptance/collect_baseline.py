@@ -4,7 +4,6 @@ import argparse
 import ctypes as ct
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import platform
 import re
@@ -97,6 +96,17 @@ def wifi(report):
     return None
 
 
+def response_bench():
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        exe = Path(tmp)/"response"
+        subprocess.run(["/usr/bin/clang", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        Path(__file__).with_name("response.c"), "-o", exe], check=True, timeout=30)
+        data = json.loads(subprocess.check_output([exe], timeout=30))
+    data["scheduler"] = subprocess.check_output(
+        ["/usr/sbin/sysctl", "-n", "kern.sched"], text=True, timeout=5).strip()
+    return data
+
+
 class Probe:
     def __init__(self, root=ROOT):
         self.errors = []
@@ -121,13 +131,14 @@ class Probe:
     def counters(self):
         if not self.local:
             return None
-        # counters invokes optional privileged helpers by bare name. Allow only
-        # its two unprivileged programs, even on a passwordless host.
-        with tempfile.TemporaryDirectory() as tmp:
-            for binary in ("/usr/sbin/sysctl", "/usr/bin/pmset"):
-                (Path(tmp) / Path(binary).name).symlink_to(binary)
-            raw = self.run(sys.executable, "-B", "-Werror", "./hacktion", "counters", "--json",
-                           cwd=self.root, env=dict(os.environ, PATH=tmp))
+        # Run only the pure parser. The general collector also invokes privileged helpers.
+        raw = self.run(sys.executable, "-B", "-Werror", "-c", """
+from hacktion_lib import counters as c
+import json, subprocess
+keys = c._COUNTER_SYSCTL_KEYS
+raw = subprocess.check_output(["/usr/sbin/sysctl", "-i", *keys], text=True, timeout=5)
+print(json.dumps(c.parse_counters(c.parse_sysctl_batch_output(raw, keys))))
+""", cwd=self.root/"matebook14-native/tools")
         return raw or None
 
     def snapshot(self):
@@ -149,7 +160,7 @@ class Probe:
                 result[name] = data.get(group, {}).get(name)
         return result
 
-    def collect(self, workload):
+    def collect(self, workload, response=False):
         date = datetime.now(timezone.utc).isoformat()
         t0 = time.monotonic()
         start = self.snapshot()
@@ -176,9 +187,11 @@ class Probe:
         data = dict(schema_version=1, environment=env, start=start, errors=self.errors,
                     identity=dict(git_sha=sha, worktree_status=status, kexts=kexts(self.run("kextstat"))),
                     displays=displays(report), audio=audio or None, default_hal=default_hal(),
-                    power=dict(policy=self.run("pmset", "-g") or None, assertions=counts or None),
+                    power=dict(policy=self.run("pmset", "-g", "custom") or None, assertions=counts or None),
                     network=dict(interfaces=interfaces(self.run("ifconfig", "-a")),
                                  wifi_tx_mbps=wifi(self.report("SPAirPortDataType"))))
+        if response:
+            data["response_bench"] = response_bench()
         data["end"] = self.snapshot()
         env["duration_s"] = round(time.monotonic() - t0, 3)
         if not start["boot"] or start["boot"] != data["end"]["boot"]:
@@ -191,6 +204,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workload", default="inventory")
     parser.add_argument("--counters-only", action="store_true")
+    parser.add_argument("--response-bench", action="store_true")
     parser.add_argument("--audio-bench", type=Path)
     args = parser.parse_args()
     probe = Probe()
@@ -200,7 +214,7 @@ if __name__ == "__main__":
             sys.exit("local counters unavailable")
         print(raw)
     else:
-        result = probe.collect(args.workload)
+        result = probe.collect(args.workload, args.response_bench)
         if args.audio_bench:
             result["audio_bench"] = json.loads(args.audio_bench.read_text())
             validate(result)

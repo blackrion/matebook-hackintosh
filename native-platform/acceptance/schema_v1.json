@@ -14,6 +14,14 @@
         "stream_latency_frames": {"type": ["array", "null"], "items": {"$ref": "#/$defs/count"}}
       }
     },
+    "wake": {
+      "type": "object", "additionalProperties": false,
+      "required": ["p50_us", "p95_us", "roundtrips_s"],
+      "properties": {
+        "p50_us": {"type": "number"}, "p95_us": {"type": "number"},
+        "roundtrips_s": {"type": "number"}
+      }
+    },
     "audio_bench": {
       "type": "object", "additionalProperties": false,
       "required": ["window_s", "devices"],
@@ -145,6 +153,23 @@
           "sample_hz": {"$ref": "#/$defs/number"},
           "inputs": {"$ref": "#/$defs/count"},
           "outputs": {"$ref": "#/$defs/count"}
+        }
+      }
+    },
+    "response_bench": {
+      "type": "object", "additionalProperties": false,
+      "required": ["scheduler", "storage", "interactive", "background"],
+      "properties": {
+        "scheduler": {"type": "string"},
+        "interactive": {"$ref": "#/$defs/wake"},
+        "background": {"$ref": "#/$defs/wake"},
+        "storage": {
+          "type": "object", "additionalProperties": false,
+          "required": ["write_mib_s", "read_mib_s", "p50_us", "p95_us"],
+          "properties": {
+            "write_mib_s": {"type": "number"}, "read_mib_s": {"type": "number"},
+            "p50_us": {"type": "number"}, "p95_us": {"type": "number"}
+          }
         }
       }
     },

@@ -1,8 +1,8 @@
-# FLMH 整机只读审计 · Stage 3f / 4e / 5d / 6b
+# FLMH 整机只读审计 · Stage 3g / 4e / 5d / 6c
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
 
-## Stage 3f + 5d · 原生平台离线原型和隔离清单
+## Stage 3g + 6c · 原生平台离线原型和隔离清单
 
 本节命令从仓库根执行。只生成临时审阅材料。禁止据此引导或撤掉现役 FLMHPlatform。
 
@@ -12,30 +12,46 @@ python3 -B -Werror native-platform/power/blockers.py
 python3 -B -Werror native-platform/usb_manifest/boot_plan.py
 python3 -B -Werror -m unittest discover -s native-platform
 python3 -B -Werror -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
-FLMH_SOURCE_ONLY=1 native-platform/scripts/verify_native_all.sh
+native-platform/scripts/verify_native_all.sh
 ```
 
 ### 2026-12-27 本机 25G342 离线结果
 
 | FLMH_NATIVE_ALLOW_START | x86_64 MH_KEXT_BUNDLE 导入数 | 主类虚表重定位槽 / 纯虚引用 | 主机 ASan + UBSan / 独立 leaks | KDK 导出与 KPI |
 |---|---:|---:|---|---|
-| 0 默认拒绝 | 288 | 266 / 0 | 通过 / 0 字节 | 未核验 |
-| 1 隔离编译 | 289 | 266 / 0 | 通过 / 0 字节 | 未核验 |
+| 0 默认拒绝 | 288 | 266 / 0 | 通过 / 0 字节 | 288/288 |
+| 1 隔离编译 | 289 | 266 / 0 | 通过 / 0 字节 | 289/289 |
 
-Xcode SDK 内核头，双模式 `-Wall -Wextra -Werror`、临时签名严格校验通过。构建只将 0 包、REVIEW.txt、SHA256SUMS 放入 `/tmp/native-platform-usb-stage/`。1 包检查后随临时目录清除。虚表检查按当前链接器的 8 字节尾部对齐，逐槽检查重定位及全符号表纯虚引用，未证明运行时 ABI。受限环境禁止读系统 KDK。可在有独立副本时为构建指定 `FLMH_OFFLINE_KDK` 指向 25G342 .kdk 根目录，逐符号核对 kernel 导出和四组 KPI 及版本，缺失即失败。没有副本时明确记录 UNCHECKED。
+Xcode SDK 内核头，双模式 `-Wall -Wextra -Werror`、临时签名严格校验通过。构建只将 0 包、REVIEW.txt、SHA256SUMS 放入 `/tmp/native-platform-usb-stage/`。1 包检查后随临时目录清除。虚表检查按当前链接器的 8 字节尾部对齐，逐槽检查重定位及全符号表纯虚引用，未证明运行时 ABI。默认只读本机 `/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk`，也可用 `FLMH_OFFLINE_KDK` 指向同构副本。先核对系统构建号与四组 KPI 版本，再逐符号检查 kernel 导出和声明 KPI 集合的交集。缺失即中止打包。
 
 `FLMH0001` 是未接入的提供方契约。1 模式要求 FLMHP、FLMHE、FLMHThreads 为 4、8、16，FLMHHWP 为 1，FLMHProfile 为 0/1/2。无有效输入就拒绝启动，唤醒丢失能力时撤销提案。AC/电池采用既有 48/128，交互 32 是仿真假设。状态机支持单步回滚，睡醒后清空回滚记录。ProposedEPP 为 256 表示无效。主机替身覆盖 PM 注册失败、错误对象、拓扑溢出、能力丢失和 100 轮回调。未读取真实各核能力、接入供电切换或写 MSR，不改 dualq、空闲表、PL1 或 XCPM。未接管 EC、传感器和键盘。
 
 ### 深睡观察和隔离准入
 
-`PC_BLOCKERS.{json,md}` 和 `NATIVE_USB_BOOT_PLAN.{json,md}` 输出到 `/tmp/native-platform-audit/`。采集子进程使用绝对路径和空搜索目录。默认不调用 pmset。可追加 `--history run.N67cHjcr` 关联本机已有历史窗口，临时记录可能清理。只有允许 pmset 只读采集时才使用互斥选项 `--live-assertions` 查询 assertions 与 batt。本轮未执行。SleepDisabled 仅取历史策略。
+`PC_BLOCKERS.{json,md}` 和 `NATIVE_USB_BOOT_PLAN.{json,md}` 输出到 `/tmp/native-platform-audit/`。采集子进程使用绝对路径和空搜索目录。默认只读执行 `pmset -g assertions`、`-g batt` 和 `-g custom`，可用 `--history run.NAME` 单独读取历史策略与断言。历史模式的设备和计数器仍为当前窗口。
 
-- A · 22:07 历史记录为 AC、3 个 caffeinate PID 共 7 条断言，SleepDisabled=1。未确认当前仍有效。
-- B · 22:18 本机 PSR2 ready=1、active=0，PSR requested=0，DC requested=0、DC5 count=0，未暴露 DC6 计数，FBC=0。
-- C · 20 个 PCI 设备均暴露 IOPM，2 个暴露 ASPM 默认值，0 个暴露 L1SS。5 个 USB 设备无明确选择性挂起证据。3 条活动驱动断言唯一匹配网卡、接收器和 HIKSEMI。
-- D · 5.051 秒普通负载窗口 PC2/3/6/7/8/9/10 增量均为 0，IA 端点 19215/19383 mW，dualq、rescaled 增量 2020。不能从该窗口归因。按报告顺序另测去保活、同供电静置与息屏、外设逐件断开、原生显示和 HWP 对照。
+- A · 22:34 实测 AC，3 个 caffeinate PID 共 7 条断言。powerd、coreaudiod、WindowServer 分列。两种供电配置均为 sleep=0，custom 未报告 SleepDisabled，保留 null。
+- B · PSR2 ready=1、active=0，PSR requested=0、DC requested=0、DC5 count=0，未暴露 DC6 计数，FBC=0。
+- C · IORegistry 有 3 条活动 USB 驱动断言，不能据此判定具体设备阻止包深度驻留。
+- D · 约 5 秒普通负载窗口 PC2/3/6/7/8/9/10 增量均为 0。未移除断言、断开设备或改变系统策略，无法划分各因素贡献。
 
-四表独立编译闭合，排除 8 表，固件接口未验。27 项中 11 项接管后停用、9 项保留必要适配、7 项需独立对照。图形与输入源码默认 0，审阅包声明 1。用户态两条替换路径单列。五模块均未获引导准入。平台单测 42/42，仓库门禁 7/7。受限总检使用仓内 plist 对照依赖，另写 USB_SOURCE_ONLY.md，KDK 标记 skipped，整体 incomplete。Metal 缺独立 LICENSE 和临时包。未加载、部署、睡醒或进行白果对照。
+四表独立编译闭合，排除 8 表，固件接口未验。27 项中 11 项接管后停用、9 项保留必要适配、7 项需独立对照。平台单测 46/46，仓库门禁 7/7。
+
+## 可选存储和线程响应基准
+
+在 acceptance 目录执行 `python3 -B -Werror collect_baseline.py --response-bench --workload response > candidate.json`，需要 Clang。白果端用相同选项，按下文 mac 模式比较。旧报告可省略 response_bench，默认不跑负载。
+
+- F_NOCACHE 临时文件在 /tmp 创建后立即解除目录链接，写入 12 × 1 MiB，计入 fsync，再顺序读回，最后串行随机读 128 × 4 KiB。测量包含文件系统开销。用 df 的设备名与 IORegistry 控制器子树核对介质。
+- 两档 pthread QoS 分别核对请求值，统计 128 次 nanosleep 超出 1 ms 的时间，再跑 4096 次信号量往返。计时器合并、主线程和系统负载都会影响结果。未测 P/E 核落点。
+- 本机 25G342、AC、dualq、12 物理核 / 16 线程，两轮普通桌面样本如下。复测期间有离线检查并发。没有实体白果参照，不能据此给出性能达标结论。
+
+| 指标 | 首轮 | 复测 |
+|---|---:|---:|
+| SN740 顺序读 / 写 MiB/s | 3012.77 / 2697.58 | 2156.33 / 1415.15 |
+| 4 KiB 随机读 p50 / p95 µs | 58.42 / 99.24 | 99.74 / 195.85 |
+| User Interactive 超时 p50 / p95 µs | 285 / 514 | 480 / 672 |
+| Background 超时 p50 / p95 µs | 62378 / 63967 | 62291 / 69005 |
+| User Interactive / Background 往返每秒 | 200170 / 72082 | 75364 / 43373 |
 
 ## 静音时钟和 I/O 健康
 
@@ -48,12 +64,13 @@ Xcode SDK 内核头，双模式 `-Wall -Wextra -Werror`、临时签名严格校�
 
 从仓库根执行 `native-platform/scripts/verify_native_all.sh`。仅检查各模块 README、关键脚本 MIT 声明及 Bash 语法、MIT 许可正文和现有预检包，不执行其他模块构建或 MPS 扫描。每模块限 20 秒，平台单测与四表检查各限 45 秒，USB 总装限 90 秒。单测包含静音二进制的 CoreAudio 导入符号校验。总览原子写入 `/tmp/native-platform-audit/FULL_NATIVE_STATUS.json`。
 
-- `passed` 表示离线项齐备。`incomplete` 表示必需检查通过但有缺项，两者退出码为 0，完整性判断须读取 status。当前 Metal 目录仅在 README 和脚本声明 MIT，没有独立 LICENSE，记为 `missing_LICENSE_spdx_only`。无独立 Metal 临时包记为 `not_staged_in_tmp`。若存在则核验 SHA256SUMS 与目录内文件一一对应。
-- 必需检查失败、超时或已有包损坏时为 `failed`，退出码为 1。缺少 kext、input、media 任一包时仍标明缺包，USB 总装同时阻断。Stage 4d 触控板仅接受 FLMHLpss PCI 匹配和含 IOPCIFamily 的精确 KDK 依赖。隔离审阅包允许启动，禁止部署。
+- 只有五模块和四包全部通过且完成 KDK 检查才返回 0 并设置 `offline_ready=true`。受限模式 `FLMH_SOURCE_ONLY=1` 仅对照源码 plist，无法通过完整验收。缺包、损坏、超时和安全门禁失败均返回非零。始终记录 `live_boot_verified=false`。
+- 本轮五模块 MIT、README、关键脚本通过。Metal 无独立预检包，媒体为用户态包，无 START 门禁。四包签名和散列均通过，平台与输入为 0。图形源码默认 0，现有打包脚本选取 isolated 版并声明 START=1，故总检阻断。必须先由图形模块提供真正禁用启动的双 Kext 包。不得改写审阅声明冒充禁用版。
+- 平台包复查 0 版二进制和双模式构建记录。输入检查所有者导入，图形只接受两个 start 均为直接返回 false 的 x86_64 优化桩。上述静态检查无法证明实际加载行为。
 
 ## 只读窗口与离线总装
 
-完整入口还要求 iasl、25G342 x86_64 KDK 和三个已存在的本地预检包。缺包会阻断总装，脚本不负责生成或部署包。可从仓库根独立执行以下检查。
+完整入口还要求 iasl、25G342 x86_64 KDK 和四个已存在的本地预检包。缺包会阻断总装，脚本不负责生成或部署包。可从仓库根独立执行以下检查。
 
 ```sh
 python3 -B -Werror native-platform/power/idle_window.py --seconds 5
@@ -63,7 +80,7 @@ python3 -B -Werror native-platform/usb_manifest/verify_stack_bundle.py
 
 - 窗口默认 5 秒。独立运行写入私有目录 `/tmp/native-platform-audit/`，完整入口写入当次 run 目录。`idle_window.json` 严格遵循 schema v1，未采集项为 null。`idle_delta.json` 保存两端断言、热限制、风扇、温度、CPU 系统报告频率（非实时核心时钟）及增量。按单调时钟安排端点，采集有开销，短窗口以 elapsed_s 为准。约每秒读取有效 SMC 包功率，记录缓存年龄和算术均值，不能代表整机能耗。对比同启动的 PC2/3/6/7/8/9/10 与 idle_diag 同编号 CPU 的 CC6/7 原始计数，线程可能共享核心，禁止相加。计数倒退或缺失不作零处理。漏帧分母为零或分子超出分母时 ratio_valid 为假，不能据此推算实际 FPS。检查负载、策略与断言后再判断静置条件。
 - `minimal.json` 核验 BAT0、EC-USBX、PS2VIS、TPDX 的独立 AML、关键方法及删表后的外部引用。以板级重命名后的固件接口为前提，15 个外部符号逐名逐类型核对。缺编译器、未知声明、依赖退场表或关键方法丢失均阻断。没有加载真实 DSDT，未验证重命名是否生效。四表不提供背光设备。removed 给出八项影响与回退检查，回退以原先已验证的组合为准，不能一次启用全部实验表。
-- 总表固定写入 `/tmp/native-platform-audit/NATIVE_USB_READINESS.md`，完整入口另存当次副本。只检查 `/tmp/native-{kext,input}-usb-stage` 和 `/tmp/native-media-usb-stage/review.*` 中修改时间最新的一份，失败不回选旧包。严格文件集合与 SHA256SUMS 全覆盖，逐包检查签名、架构、标识、匹配字典、KDK 版本、动态依赖和符号。Metal 编译器含 Vulkan、IntelXe 文本常量，孤立字符串不作为旧驱动链接证据。同目录清单不提供来源认证。未加载驱动，未验证系统信任、引导或真实硬件功能。
+- 总表固定写入 `/tmp/native-platform-audit/NATIVE_USB_READINESS.md`，完整入口另存当次副本。只检查 `/tmp/native-{kext,input,platform}-usb-stage` 和 `/tmp/native-media-usb-stage/review.*` 中修改时间最新的一份，失败不回选旧包。严格文件集合与 SHA256SUMS 全覆盖，逐包检查签名、架构、标识、匹配字典、KDK 版本、动态依赖和符号。Metal 编译器含 Vulkan、IntelXe 文本常量，孤立字符串不作为旧驱动链接证据。同目录清单不提供来源认证。未加载驱动，未验证系统信任、引导或真实硬件功能。
 
 ## 可移植对照包
 
@@ -77,7 +94,7 @@ python3 -B -Werror compare_baselines.py old.json candidate.json
 python3 -B -Werror compare_baselines.py --mode mac physical-mac.json candidate.json
 ```
 
-- 写出前及读入时按 [schema_v1.json](acceptance/schema_v1.json) 校验版本、必填键、类型和未知字段。完整门禁在每次独立目录中生成 counters.json、ssdt.json、baseline.json、self-diff.json。收集两个同启动端点与原始 counters JSON。运行 hacktion 时 PATH 仅含 sysctl、pmset，禁用可选提权探针。独立包无仓库时 Git 和专用计数为 null，仍查启动会话、负载、系统显示报告、默认 HAL 属性、断言摘要和链路。无线报告可能耗时数十秒，命令超时或失败记入 errors。动态刷新率未公布时不猜测。HAL 只读默认端点，额外设备由系统报告列出。Wi-Fi 为当前发送链路速率，接口 media 为系统报告值，不代表吞吐。
+- 写出前及读入时按 [schema_v1.json](acceptance/schema_v1.json) 校验版本、必填键、类型和未知字段。完整门禁在每次独立目录中生成 counters.json、ssdt.json、baseline.json、self-diff.json。收集两个同启动端点与原始 counters JSON。仅调用仓库计数器的纯解析函数和非特权 sysctl。独立包无仓库时 Git 和专用计数为 null，仍查启动会话、负载、系统显示报告、默认 HAL 属性、断言摘要和链路。无线报告可能耗时数十秒，命令超时或失败记入 errors。动态刷新率未公布时不猜测。HAL 只读默认端点，额外设备由系统报告列出。Wi-Fi 为当前发送链路速率，接口 media 为系统报告值，不代表吞吐。
 - 缺失端点、重启、累计值倒退不计算相应增量。缺项列为 MISSING_REFERENCE 或 MISSING_CANDIDATE，双缺也保留前者。A/B 以窗口内漏帧比例、其他事件增量增加或新增已知旧图形 kext 为回归信号，退出 1。须控制负载和窗口时长，采集本身也产生负载。mac 模式报告差异及新增/移除清单，不据机型字符串推断实体身份。退出 0 不表示完整或对等，先核对 errors、missing、same_build、启动、供电和模式。设备数组按报告顺序比较，热插拔后需核对顺序。
 - 记录含启动 UUID、kext UUID、工作树路径和设备名，分享前脱敏。git_sha 与 worktree_status 标识采集时源码，不能证明已加载二进制对应源码。正式实验另附产物哈希、进程映射、亮度、失败轮次与退出/回退记录。尚无实体 Mac 实测或录制负载验收。
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Inspect signed thin images. Optionally consume an offline 25G342 KDK copy."""
+"""Inspect signed thin images. Require the matching 25G342 KDK."""
 import os
 from pathlib import Path
 import plistlib
@@ -52,11 +52,11 @@ def verify(binary, mode):
     reloc = {int(a, 16) for a in re.findall(
         r"^([0-9a-f]+) False .*? UNSIGND False", run("otool", "-rv", binary), re.M)}
     require(slots and slots <= reloc and end not in reloc, "missing vtable relocation")
-    kit = os.environ.get("FLMH_OFFLINE_KDK")
-    if kit:
-        kdk_check(Path(kit), imports, binary)
+    require(len(slots) == 266 and len(imports) == 288 + mode, "unexpected ABI counts")
+    kit = os.environ.get("FLMH_OFFLINE_KDK", "/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk")
+    kdk_check(Path(kit), imports, binary)
     print(f"START={mode} MH_KEXT_BUNDLE imports={len(imports)} slots={len(slots)} pure=0 "
-          f"KDK={'25G342 verified' if kit else 'UNCHECKED'}")
+          f"KDK=25G342 verified")
 
 
 if __name__ == "__main__":

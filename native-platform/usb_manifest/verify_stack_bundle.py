@@ -14,15 +14,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.output import BASE, publish
 
 KDK = Path("/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk/System/Library/Extensions")
-PACKAGES = {"kext": ("XeGraphics.kext", "XeFramebuffer.kext", "XeMTLDriver.bundle"),
+GATES = {
+    "platform": ("flmh-trim/FLMHPlatformNative.cpp", "FLMH_NATIVE_ALLOW_START"),
+    "input": ("kext/FLMHTouchpad.cpp", "FLMH_INPUT_ALLOW_START"),
+    "kext": ("abi/25G342/Gate.hpp", "XE_ALLOW_LIVE_HW_START"),
+}
+PACKAGES = {"platform": ("FLMHPlatformNative.kext",),
+            "kext": ("XeGraphics.kext", "XeFramebuffer.kext", "XeMTLDriver.bundle"),
             "input": ("FLMHTouchpad.kext",), "media": ("XeVADriver.bundle",)}
-LIMITS = {"kext": "未验证启动资源移交、显示恢复、120 Hz 与 Metal",
-          "input": "隔离包允许 LPSS 启动，禁止部署，未验证实际触控传输",
+LIMITS = {"platform": "未验证 FLMH0001 提供方及睡醒",
+          "kext": "未验证启动资源移交、显示恢复、120 Hz 与 Metal",
+          "input": "要求 LPSS 禁用，禁止部署，未验证实际触控传输",
           "media": "临时路径未获信任，未验证系统发现、硬件解码"}
 MEDIA = "build.log signature.txt exports.txt deps.txt imports.txt offline.txt".split()
 KPI = ["System.kext/PlugIns/"+n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
 GRAPHICS = KPI + ["IOGraphicsFamily", "IOPCIFamily"]
 PROVIDERS = {
+    "FLMHPlatformNative": KPI,
     "XeGraphics": GRAPHICS + ["IOAcceleratorFamily2", "IOSurface"],
     "XeFramebuffer": GRAPHICS + ["AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDeviceControl"],
     "FLMHTouchpad": KPI + ["IOHIDFamily", "IOPCIFamily"],
@@ -48,7 +56,7 @@ def locate(group, tmp=Path("/tmp")):
         return root
     # Never fall back silently to an older successful review.
     choices = list(root.glob("review.*"))
-    require(choices, "missing media review")
+    require(choices, "请先生成 native-media-usb-stage/review.*")
     return directory(max(choices, key=lambda p: (p.lstat().st_mtime_ns, p.name)))
 
 
@@ -56,7 +64,7 @@ def manifest(root, group):
     expected = {"REVIEW.txt"}
     if group == "media":
         expected.update(MEDIA)
-    for item in (("FLMHPlatformNative.kext",) if group == "platform" else PACKAGES[group]):
+    for item in PACKAGES[group]:
         expected.update(item+"/Contents/"+p for p in
                         ("Info.plist", "MacOS/"+Path(item).stem, "_CodeSignature/CodeResources"))
     dirs = {str(parent) for name in expected for parent in Path(name).parents}
@@ -91,6 +99,8 @@ def libraries(name):
     if SOURCE_ONLY and name in PROVIDERS:
         repo = Path(__file__).resolve().parents[2]
         folder = repo/"native-input/kext" if name == "FLMHTouchpad" else repo/"native-kext"/name
+        if name == "FLMHPlatformNative":
+            folder = repo/"native-platform/flmh-trim"
         return plistlib.loads((folder/"Info.plist").read_bytes())["OSBundleLibraries"]
     result = {}
     for provider in PROVIDERS.get(name, []):
@@ -116,7 +126,12 @@ def metadata(item, info, ids, matches):
     if name in PROVIDERS:
         expected[name] = dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7d558086")
     if name == "XeGraphics":
-        expected[name].update(IOMatchCategory="IOAccelerator", MetalPluginName="XeMTLDriver")
+        expected[name].update(IOMatchCategory="IOAccelerator", MetalPluginName="XeMTLDriver",
+                              XeAppleGVAProbe=dict(CandidateRendererID=0x01080001,
+                                                   ICLReference=dict(IOGVACodec="Gen11"),
+                                                   KE1Class=4, KE1Variant=2, Verified=False))
+    if name == "FLMHPlatformNative":
+        expected[name] = dict(IOProviderClass="IOACPIPlatformDevice", IONameMatch="FLMH0001")
     if name == "FLMHTouchpad":
         expected = dict(FLMHLpss=dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7e788086"))
     for cls, entry in expected.items():
@@ -132,7 +147,44 @@ def command(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=30).strip()
 
 
-def inspect(root, group, ids, matches):
+def default_start(group):
+    path, macro = GATES[group]
+    source = (Path(__file__).resolve().parents[2]/("native-"+group)/path).read_text()
+    values = re.findall(r"^#define\s+"+macro+r"\s+([01])\s*$", source, re.M)
+    return int(values[0]) if len(values) == 1 else None
+
+
+def gate(root, group, evidence=None):
+    if group not in GATES:
+        return None
+    review = (root/"REVIEW.txt").read_text()
+    modes = re.findall(r"START=([01])\b", review.partition("\n")[0])
+    if evidence is not None:
+        evidence["staged_start"] = int(modes[0]) if len(modes) == 1 else "unknown"
+    require(default_start(group) == 0, group+" source must default to START=0")
+    require(modes == ["0"], f"{group} requires START=0, found {modes}")
+    if group == "platform":
+        for mode in (0, 1):
+            require(f"START={mode} MH_KEXT_BUNDLE imports={288+mode} slots=266 pure=0 KDK=25G342 verified"
+                    in review.splitlines(), "missing dual-mode KDK evidence")
+        if not SOURCE_ONLY:
+            command(sys.executable, "-B", "-Werror", Path(__file__).resolve().parents[1]/"flmh-trim/verify.py",
+                    root/"FLMHPlatformNative.kext/Contents/MacOS/FLMHPlatformNative", "0")
+    elif group == "input":
+        imports = command("nm", "-ju", root/"FLMHTouchpad.kext/Contents/MacOS/FLMHTouchpad")
+        require(not re.search("IOPCIDevice9metaClass|IOWorkLoop8workLoop|IOTimerEventSource16timerEventSource|"
+                              "IOInterruptEventSource20interruptEventSource", imports), "active input imports")
+    else:
+        for name in ("XeGraphics", "XeFramebuffer"):
+            asm = command("otool", "-tvV", root/(name+".kext")/"Contents/MacOS"/name)
+            # Accept only the optimized x86_64 unconditional false stub.
+            label = f"__ZN{len(name)}{name}5startEP9IOService:"
+            require(re.search("^"+label+r"\n[0-9a-f]+\s+xorl\s+%eax, %eax\n[0-9a-f]+\s+retq$", asm, re.M),
+                    name+" start is not a disabled stub")
+    return 0
+
+
+def inspect(root, group, ids, matches, evidence=None):
     digest = manifest(root, group)
     require(command("sw_vers", "-buildVersion") == "25G342" and command("uname", "-m") == "x86_64",
             "requires 25G342 x86_64")
@@ -146,6 +198,9 @@ def inspect(root, group, ids, matches):
         deps = command("otool", "-L", binary).splitlines()[1:]
         require(not (item.endswith(".kext") and deps), "dynamic kext dependency")
         require(not LEGACY.search("\n".join(deps)+"\n"+command("nm", binary)), "legacy linkage "+item)
+    if evidence is not None:
+        evidence.update(manifest_sha256=digest, signatures_verified=True)
+    gate(root, group, evidence)
     return digest
 
 
@@ -166,7 +221,8 @@ def audit(tmp=Path("/tmp")):
         except (OSError, ValueError, KeyError, ExpatError, subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
             ok = False
             status = "阻断"
-            evidence.append(f"- {root or group} · {exc}")
+            hint = f"请先生成 /tmp/native-{group}-usb-stage/ 并核对最新包" if root is None else ""
+            evidence.append(f"- {root or group} · {exc} {hint}")
         rows.append(f"| {group} · {', '.join(items)} | {status} | {LIMITS[group]} |")
     rows.extend(["", "总装离线检查"+("通过" if ok else "阻断"), "",
                  "逐文件 SHA-256、严格签名、Bundle ID、匹配类别、KDK 依赖及旧栈链接检查。"
