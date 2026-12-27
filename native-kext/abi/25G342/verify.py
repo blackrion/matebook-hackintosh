@@ -343,7 +343,7 @@ def main():
             if name == "XeFramebuffer":
                 objects.append(build / "Bar0.o")
             run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, *objects, "-o", binary)
-        cores = (("Graphics", "AddressSpace", "PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport", "GuCPhysCT", "Bar0", "Forcewake") if name == "XeGraphics"
+        cores = (("Graphics", "AddressSpace", "PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport", "GuCPhysCT", "PowerMgmt", "Bar0", "Forcewake") if name == "XeGraphics"
                  else ("Transaction", "DisplayPipe", "DisplayPipeSync", "Panel"))
         defined = run("nm", "-gjU", binary)
         for core in cores:

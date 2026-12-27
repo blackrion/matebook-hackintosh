@@ -25,7 +25,9 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 cat >"$tmp/REVIEW.txt" <<'LIST'
 25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=1
-Stage 1.3l 仅供离线审查。当前禁止引导，未验证真实设备启动。
+Stage 1.3m 仅供离线审查。当前禁止引导，未验证真实设备启动。
+[ ] GT0 RC6、GT1 MC6、GuC SLPC 仅仿真。实机接入前核对双 GT 的 GGTT 页、CT 回复、forcewake 与挂起时 MMIO 软复位。
+[ ] HDR、Atomic、QuartzCore、CoreImage 和四队列验证使用现役 IntelXe 提交。待独立 XeGraphics 复测。
 [ ] XeReserveMTL7D55V1 仅隔离版。仍需可信 XeBootLeaseMTL7D55V1。核对 CSS、DMA、独占 GGTT、
     启动扫描面和 Family2 资源归属。停机前移交 PLANE_SURF 和 LIVE，复位失败保留映射。
 [ ] 核实 AGDC 0x925 / 0x941 与真机状态。未实现链路配置、色深及电源扩展查询。

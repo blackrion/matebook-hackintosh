@@ -35,13 +35,17 @@ static bool available(void) {
 
 #include "Draw.inc"
 
-static uint64_t address(unsigned i, bool mrt) { return BASE + RT + i * (mrt ? RT_BYTES : 1u << 24); }
+static uint64_t address(unsigned i, bool mrt, unsigned target) { return BASE + target + i * (mrt ? RT_BYTES : 1u << 24); }
 
 static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, unsigned groups,
                    const nm_render_program *render, bool tiled, const XeDraw *draw) {
     bool ok = false, mapped = false;
-    bool mrt = draw && draw->second, storage = cs && !cs->num_buffers;
-    unsigned imported = 0, count = mrt ? 2 : cs && !storage ? (cs->shared_bytes ? 2 : 3) : 1;
+    bool mrt = draw && draw->second, ci = cs && cs->num_buffers == 2;
+    bool storage = ci || (cs && !cs->num_buffers);
+    unsigned target = draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
+    unsigned imported = 0, count = mrt || ci ? 2 : 1;
+    // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
+    if (cs && !storage) count = bindings[2].pages ? 3 : 2;
     uint32_t bo = 0;
     uint8_t *mem = NULL;
     struct drm_xe_vm_create vm = {0};
@@ -52,31 +56,37 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     if (!connectGPU()) goto unlock;
     if (xe_ioctl(DRM_IOCTL_XE_VM_CREATE, &vm)) goto done;
     q.vm_id = vm.vm_id;
-    bo = xe_bo_create(RT);
-    if (!bo || !(mem = xe_bo_map(bo, RT)) || xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_MAP, bo, BASE, RT))
+    bo = xe_bo_create(target);
+    if (!bo || !(mem = xe_bo_map(bo, target)) || xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_MAP, bo, BASE, target))
         goto done;
     mapped = true;
-    memset(mem, 0, RT);
+    memset(mem, 0, target);
     size_t bytes;
     if (cs) {
         memcpy(mem + VS_OFFSET, cs->binary, cs->binary_size);
         if (storage && !bind_storage_2d(mem)) goto done;
         uint64_t va[3] = {};
-        if (!storage)
+        if (ci) {
+            const uint32_t params[] = {256, 768, 1024};
+            memcpy(mem + 32768, params, sizeof(params));
+            va[0] = BASE + 32768;
+            va[1] = address(1, false, target) + bindings[1].offset;
+        } else if (!storage)
             for (unsigned i = 0; i < count; i++)
-                va[cs->shared_bytes && i == 1 ? 2 : i] = address(i, false) + bindings[i].offset;
+                va[count == 2 && i == 1 ? 2 : i] = address(i, false, target) + bindings[i].offset;
         bytes = emit_compute_batch((uint32_t *)mem, cs, BASE + VS_OFFSET, va[0], va[1], va[2],
                                    BASE + SYNC + 8, groups, storage ? SIDE : 1, storage ? BASE + STATE : 0);
     } else {
         memcpy(mem + VS_OFFSET, render->vs_code, render->vs.base.base.program_size);
         memcpy(mem + FS_OFFSET, render->fs_code, render->fs.base.program_size);
-        if (draw->texture) memcpy(mem + TEX, draw->texture, TEX_SIDE * TEX_SIDE * 4);
+        if (draw->texture && !draw->hdr && !draw->quartz) memcpy(mem + TEX, draw->texture, TEX_SIDE * TEX_SIDE * 4);
         if (draw->vertex) memcpy(mem + NM_BUFFER_VA(0) - BASE, draw->vertex, draw->sky ? 96 : 32);
         if (draw->uniform) memcpy(mem + NM_BUFFER_VA(1) - BASE, draw->uniform, draw->sky ? 64 : 16);
-        bytes = encodeDraw(mem, render, tiled, draw);
+        bytes = draw->hdr ? xeHDR(mem, render, draw->texture) :
+                draw->quartz ? xeQuartz(mem, render, draw->texture) : encodeDraw(mem, render, tiled, draw);
     }
     if (!bytes || bytes > VS_OFFSET) goto done;
-    cpu_clflush_range(mem, RT);
+    cpu_clflush_range(mem, target);
     for (; imported < count; imported++) {
         XeBinding r = bindings[imported];
         if (!r.pages || ((uintptr_t)r.pages & 4095) || !r.length || (r.length & 4095) ||
@@ -85,7 +95,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
         struct drm_xe_vm_bind b = {.vm_id = vm.vm_id, .num_binds = 1};
         b.bind.op = DRM_XE_VM_BIND_OP_MAP_USERPTR;
         b.bind.userptr = (uintptr_t)r.pages;
-        b.bind.addr = address(imported, mrt);
+        b.bind.addr = address(imported, mrt, target);
         b.bind.range = r.length;
         b.bind.pat_index = 3;
         cpu_clflush_range(r.pages, r.length);
@@ -125,11 +135,11 @@ done:
     }
     while (imported) {
         --imported;
-        if (xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0, address(imported, mrt),
+        if (xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0, address(imported, mrt, target),
                           bindings[imported].length))
             ok = false;
     }
-    if (mapped && xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0, BASE, RT)) ok = false;
+    if (mapped && xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0, BASE, target)) ok = false;
     xe_bo_unmap(bo, mem);
     xe_bo_close(bo);
     if (vm.vm_id) {
@@ -143,10 +153,12 @@ unlock:
 }
 
 static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups) {
-    if (!groups || groups > 65536 || !c->binary_size || c->binary_size > 4096 ||
+    bool ci = c->num_buffers == 2;
+    if (!groups || groups > 65536 || !c->binary_size || c->binary_size > (ci ? STATE - VS_OFFSET : 4096) ||
+        (ci && groups != 2) ||
         c->prog_offset >= c->binary_size || !c->validated || c->scratch_bytes ||
-        (c->num_buffers ? (!c->uses_inline_data || c->num_buffers != 3) : groups != 8) || c->push_size ||
-        c->local_size[0] != (c->num_buffers ? 64u : 32u) || c->local_size[1] != 1 || c->local_size[2] != 1)
+        (c->num_buffers ? (!c->uses_inline_data || (!ci && c->num_buffers != 3)) : groups != 8) || c->push_size ||
+        c->local_size[0] != (c->num_buffers == 3 ? 64u : 32u) || c->local_size[1] != 1 || c->local_size[2] != 1)
         return false;
     return submit(c, b, groups, NULL, false, NULL);
 }
@@ -159,11 +171,11 @@ static bool render(const nm_render_program *p, void *pixels, bool tiled, const X
         p->vs.base.base.program_size > 4096 || p->fs.base.program_size > 4096 || !p->fs.dispatch_16 ||
         p->fs.prog_offset_16 >= p->fs.base.program_size || p->fs.prog_offset_16 % 64 ||
         p->fs.num_varying_inputs != (mrt || d->sky ? 1
-                                     : d->texture  ? 2
+                                     : d->texture && !d->hdr && !d->quartz ? 2
                                                    : 0) ||
         p->vs.base.base.total_scratch || p->fs.base.total_scratch)
         return false;
-    XeBinding target[] = {{pixels, RT_BYTES, 0}, {d->second, RT_BYTES, 0}};
+    XeBinding target[] = {{pixels, d->hdr ? 2*RT_BYTES : RT_BYTES, 0}, {d->second, RT_BYTES, 0}};
     return submit(NULL, target, 0, p, tiled, d);
 }
 

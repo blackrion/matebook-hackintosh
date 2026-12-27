@@ -25,12 +25,14 @@
 @property NSUInteger capacity;
 @property NSUInteger requested;
 @end
-@interface XeSampler : NSObject
+@interface XeMTLSamplerState : NSObject
+@property BOOL linearMip;
 @end
-@implementation XeSampler
+@implementation XeMTLSamplerState
 @end
 @interface XeMTLTexture : NSObject
 @property NSMutableData *rgba, *z;
+@property NSUInteger side;
 @property MTLTextureUsage usage;
 @property id backing;
 @property MTLPixelFormat format;
@@ -56,11 +58,13 @@
           mipmapLevel:(NSUInteger)level
             withBytes:(const void *)src
           bytesPerRow:(NSUInteger)stride {
-    if (!_rgba || !src || level || r.origin.x || r.origin.y || r.origin.z || r.size.depth != 1 ||
-        r.size.width != 128 || r.size.height != 128 || stride < 512 || stride > NSUIntegerMax / 128)
+    if (!_rgba || !src || level >= self.mipmapLevelCount) return;
+    NSUInteger n = _side >> level, row = n * (_format == MTLPixelFormatRGBA16Float ? 8 : 4);
+    if (r.origin.x || r.origin.y || r.origin.z || r.size.depth != 1 ||
+        r.size.width != n || r.size.height != n || stride < row || stride > NSUIntegerMax / n)
         return;
-    for (unsigned y = 0; y < 128; y++)
-        memcpy((uint8_t *)_rgba.mutableBytes + y * 512, (const uint8_t *)src + y * stride, 512);
+    for (unsigned y = 0; y < n; y++)
+        memcpy((uint8_t *)_rgba.mutableBytes + (level ? 32768 : 0) + y * row, (const uint8_t *)src + y * stride, row);
 }
 - (IOSurfaceRef)iosurface {
     return (__bridge IOSurfaceRef)_backing;
@@ -69,10 +73,10 @@
     return 0;
 }
 - (NSUInteger)width {
-    return _rgba ? 128 : 256;
+    return _rgba ? _side : 256;
 }
 - (NSUInteger)height {
-    return _rgba ? 128 : 256;
+    return _rgba ? _side : 256;
 }
 - (NSUInteger)depth {
     return 1;
@@ -81,7 +85,7 @@
     return 1;
 }
 - (NSUInteger)mipmapLevelCount {
-    return 1;
+    return _rgba && _format == MTLPixelFormatRGBA16Float ? 2 : 1;
 }
 - (NSUInteger)arrayLength {
     return 1;
@@ -173,15 +177,24 @@
     const nm_intel_cs_binary_t *k = _state ? _state->_kernel : NULL;
     if (![self canEncode] || !k || !g.width || g.width > 65536 || g.depth != 1 ||
         g.height != (_storage ? 256 : 1) || t.width != k->local_size[0] || t.height != 1 || t.depth != 1 ||
-        !!_storage != !k->num_buffers || (_storage && g.width != 8) ||
+        !!_storage != (!k->num_buffers || _state->_ci) || (_storage && g.width != (_state->_ci ? 2 : 8)) ||
         (_slm && (!k->shared_bytes || k->shared_bytes + _slm > 1024))) {
         self.cb.invalid = YES;
         return;
     }
+    if (_state->_ci) {
+        const uint32_t params[] = {256, 768, 1024};
+        if (_buffers[0].length - _offsets[0] < sizeof(params) ||
+            _buffers[1].length - _offsets[1] < 256*768 ||
+            memcmp((uint8_t *)_buffers[0].contents + _offsets[0], params, sizeof(params))) {
+            self.cb.invalid = YES;
+            return;
+        }
+    }
     if (!_storage)
         for (unsigned i = 0; i < 3; i++) {
-            if (k->shared_bytes && i == 1) continue;
-            NSUInteger required = g.width * (k->shared_bytes && i == 2 ? 4 : 256);
+            if ((k->shared_bytes || _state->_atomic) && i == 1) continue;
+            NSUInteger required = _state->_atomic && i == 2 ? 18 * 4 : g.width * (k->shared_bytes && i == 2 ? 4 : 256);
             if (_buffers[i].length - _offsets[i] < required) {
                 self.cb.invalid = YES;
                 return;
@@ -189,11 +202,13 @@
         }
     self.cb.operation = ^BOOL(const XeTransport *transport) {
         XeBinding bindings[3] = {};
-        if (self->_storage)
+        if (self->_storage) {
             bindings[0] = (XeBinding){IOSurfaceGetBaseAddress(self->_storage.iosurface), 262144, 0};
-        else
+            if (self->_state->_ci)
+                bindings[1] = (XeBinding){self->_buffers[1].contents, self->_buffers[1].capacity, self->_offsets[1]};
+        } else
             for (unsigned i = 0, j = 0; i < 3; i++) {
-                if (k->shared_bytes && i == 1) continue;
+                if ((k->shared_bytes || self->_state->_atomic) && i == 1) continue;
                 bindings[j++] =
                     (XeBinding){self->_buffers[i].contents, self->_buffers[i].capacity, self->_offsets[i]};
             }
@@ -334,13 +349,17 @@
     return (id)[XeMTLDepthStencilState new];
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
-    if (!d || !d.normalizedCoordinates || d.minFilter != MTLSamplerMinMagFilterNearest ||
-        d.magFilter != MTLSamplerMinMagFilterNearest || d.mipFilter != MTLSamplerMipFilterNotMipmapped ||
+    BOOL linear = d.minFilter == MTLSamplerMinMagFilterLinear && d.magFilter == MTLSamplerMinMagFilterLinear &&
+                  d.mipFilter == MTLSamplerMipFilterLinear;
+    if (!d || !d.normalizedCoordinates || d.lodMinClamp != 0 || (linear && !(d.lodMaxClamp >= 1)) || (!linear && (d.minFilter != MTLSamplerMinMagFilterNearest ||
+        d.magFilter != MTLSamplerMinMagFilterNearest || d.mipFilter != MTLSamplerMipFilterNotMipmapped)) ||
         d.sAddressMode != MTLSamplerAddressModeClampToEdge ||
         d.tAddressMode != MTLSamplerAddressModeClampToEdge || d.maxAnisotropy != 1 ||
         d.compareFunction != MTLCompareFunctionNever)
         return nil;
-    return (id)[XeSampler new];
+    XeMTLSamplerState *s = [XeMTLSamplerState new];
+    s.linearMip = linear;
+    return (id)s;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
     if (d.pixelFormat == MTLPixelFormatDepth32Float && d.textureType == MTLTextureType2D && d.width == 256 &&
@@ -353,15 +372,18 @@
         t.usage = d.usage;
         return (id)t;
     }
-    if (d.textureType != MTLTextureType2D || d.width != 128 || d.height != 128 || d.depth != 1 ||
-        d.pixelFormat != MTLPixelFormatRGBA8Unorm || d.usage != MTLTextureUsageShaderRead ||
-        d.storageMode != MTLStorageModeShared || d.mipmapLevelCount != 1 || d.sampleCount != 1 ||
+    BOOL hdr = d.pixelFormat == MTLPixelFormatRGBA16Float;
+    if (d.textureType != MTLTextureType2D || d.width != d.height || d.depth != 1 ||
+        (hdr ? d.width != 64 : (d.pixelFormat != MTLPixelFormatRGBA8Unorm || (d.width != 128 && d.width != 256))) ||
+        d.usage != MTLTextureUsageShaderRead ||
+        d.storageMode != MTLStorageModeShared || d.mipmapLevelCount != (hdr ? 2 : 1) || d.sampleCount != 1 ||
         d.arrayLength != 1)
         return nil;
     XeMTLTexture *t = [XeMTLTexture new];
     t.format = d.pixelFormat;
     t.usage = d.usage;
-    t.rgba = [NSMutableData dataWithLength:128 * 128 * 4];
+    t.side = d.width;
+    t.rgba = [NSMutableData dataWithLength:hdr ? 40960 : d.width * d.height * 4];
     return (id)t;
 }
 - (id<MTLCommandQueue>)newCommandQueue {
@@ -389,12 +411,14 @@
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
                                  iosurface:(IOSurfaceRef)s
                                      plane:(NSUInteger)plane {
+    BOOL hdr = d.pixelFormat == MTLPixelFormatRGBA16Float;
+    unsigned bpp = hdr ? 8 : 4;
     BOOL tile = d.pixelFormat == MTLPixelFormatRGB10A2Unorm;
-    if (!s || plane || IOSurfaceGetPlaneCount(s) || IOSurfaceGetWidth(s) != 256 ||
-        IOSurfaceGetHeight(s) != 256 || IOSurfaceGetBytesPerRow(s) != 1024 ||
-        IOSurfaceGetBytesPerElement(s) != 4 || IOSurfaceGetAllocSize(s) < 262144 ||
-        IOSurfaceGetPixelFormat(s) != (tile ? 0 : 0x42475241) ||
-        (!tile && d.pixelFormat != MTLPixelFormatBGRA8Unorm) || d.width != 256 || d.height != 256 ||
+    if (!s || plane || (hdr && d.usage != MTLTextureUsageRenderTarget) || IOSurfaceGetPlaneCount(s) || IOSurfaceGetWidth(s) != 256 ||
+        IOSurfaceGetHeight(s) != 256 || IOSurfaceGetBytesPerRow(s) != 256*bpp ||
+        IOSurfaceGetBytesPerElement(s) != bpp || IOSurfaceGetAllocSize(s) < 65536*bpp ||
+        IOSurfaceGetPixelFormat(s) != (hdr ? 'RGhA' : tile ? 0 : 0x42475241) ||
+        (!tile && !hdr && d.pixelFormat != MTLPixelFormatBGRA8Unorm) || d.width != 256 || d.height != 256 ||
         d.textureType != MTLTextureType2D || d.arrayLength != 1 || d.depth != 1 || d.mipmapLevelCount != 1 ||
         d.sampleCount != 1 ||
         (d.usage != MTLTextureUsageRenderTarget && d.usage != MTLTextureUsageShaderWrite) ||

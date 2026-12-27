@@ -5,8 +5,8 @@
 @implementation XeMTLRenderCommandEncoder {
     XeMTLRenderPipelineState *_state;
     XeMTLTexture *_source;
-    XeSampler *_sampler;
-    NSData *_vertex, *_clip;
+    XeMTLSamplerState *_sampler;
+    NSData *_vertex, *_clip, *_mip;
     XeMTLBuffer *_vb[2], *_ib[2];
     NSUInteger _vo[2], _io[2];
     XeMTLDepthStencilState *_depthState;
@@ -50,7 +50,7 @@
                 instanceCount:(NSUInteger)instances {
     unsigned width = type == MTLIndexTypeUInt16 ? 2 : 4;
     if (![self canEncode] || !_state || !_state->_program || !_state->_mrt || !_second || !_depthState ||
-        _source || _sampler || _vb[0] || _vb[1] || _vertex || _clip || _draw.count >= 2 ||
+        _source || _sampler || _vb[0] || _vb[1] || _vertex || _clip || _mip || _draw.count >= 2 ||
         t != MTLPrimitiveTypeTriangle || type > MTLIndexTypeUInt32 || !n || n > 4096 / width || !instances ||
         instances > 65536 || ![b isMemberOfClass:XeMTLBuffer.class] || o % width || o > b.length ||
         n * width > b.length - o) {
@@ -69,7 +69,9 @@
         self.cb.invalid = YES;
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {
-    if ([self canEncode] && !_draw.count && i == 1 && n == 16 && bytes)
+    if ([self canEncode] && !_draw.count && !i && n == 4 && bytes && !memcmp(bytes, &(uint32_t){0}, 4))
+        _mip = [NSData dataWithBytes:bytes length:n];
+    else if ([self canEncode] && !_draw.count && i == 1 && n == 16 && bytes)
         _clip = [NSData dataWithBytes:bytes length:n];
     else
         self.cb.invalid = YES;
@@ -82,8 +84,8 @@
         self.cb.invalid = YES;
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
-    if ([self canEncode] && !_draw.count && !i && [s isMemberOfClass:XeSampler.class])
-        _sampler = (XeSampler *)s;
+    if ([self canEncode] && !_draw.count && !i && [s isMemberOfClass:XeMTLSamplerState.class])
+        _sampler = (XeMTLSamplerState *)s;
     else
         self.cb.invalid = YES;
 }
@@ -95,8 +97,13 @@
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)first vertexCount:(NSUInteger)n {
     if (![self canEncode] || !_state || !_state->_program || _state->_mrt || _second || _depthState ||
-        _state->_format != _target.format || type != MTLPrimitiveTypeTriangle || first || n != 3 ||
-        _state->_program->sampled != !!_source || !!_source != !!_sampler || _state->_uniforms != !!_vertex ||
+        _state->_format != _target.format || first ||
+        ((_state->_hdr || _state->_quartz) ?
+          (type != MTLPrimitiveTypeTriangleStrip || n != 4 || _draw.width != 256 || _draw.height != 256) :
+          (type != MTLPrimitiveTypeTriangle || n != 3)) ||
+        (_source && _source.width != (_state->_hdr ? 64 : _state->_quartz ? 256 : 128)) ||
+        _state->_hdr != _sampler.linearMip || _state->_quartz != !!_mip ||
+        _state->_program->sampled != !!_source || (!!_source && !_state->_quartz) != !!_sampler || _state->_uniforms != !!_vertex ||
         !!_vertex != !!_clip || _state->_sky != !!_vb[0] || !!_vb[0] != !!_vb[1]) {
         self.cb.invalid = YES;
         return;
@@ -108,6 +115,8 @@
         XeDraw d = self->_draw;
         d.texture = self->_source.rgba.bytes;
         d.sky = self->_state->_sky;
+        d.hdr = self->_state->_hdr;
+        d.quartz = self->_state->_quartz;
         d.vertex = d.sky ? (uint8_t *)self->_vb[0].contents + self->_vo[0] : self->_vertex.bytes;
         d.uniform = d.sky ? (uint8_t *)self->_vb[1].contents + self->_vo[1] : self->_clip.bytes;
         if (d.count) {

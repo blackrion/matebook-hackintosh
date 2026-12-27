@@ -14,8 +14,12 @@ typedef struct {
     void *second, *depth;
     XeIndexed draws[2];
     unsigned count;
-    bool sky;
+    bool sky, hdr, quartz;
 } XeDraw;
+
+enum { XeHDRTarget = 0x60000, XeQuartzTarget = 0x50000 };
+size_t xeHDR(uint8_t *, const nm_render_program *, const void *);
+size_t xeQuartz(uint8_t *, const nm_render_program *, const void *);
 
 // Synchronous contract. Resources are retained by the caller until retirement.
 typedef struct {

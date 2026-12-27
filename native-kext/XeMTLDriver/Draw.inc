@@ -2,7 +2,7 @@
 // Reuse render_batch.h state setup. Replace its example draw tail with
 // caller-supplied index ranges, instance counts and inclusive HW scissor.
 static size_t encodeDraw(uint8_t *mem, const nm_render_program *p, bool tiled, const XeDraw *d) {
-    size_t bytes = build_batch(mem, p, tiled, d->second ? PRIMITIVES : d->sky ? SKYLIGHT : LOCAL, NULL);
+    size_t bytes = build_batch(mem, p, tiled, d->second ? PRIMITIVES : d->sky ? SKYLIGHT : LOCAL, NULL, NULL);
     if (!bytes || bytes + 128 > VS_OFFSET) return 0;
     unsigned tail = GFX125_PIPE_CONTROL_length + GFX125_MI_BATCH_BUFFER_END_length +
                     (d->second ? 2 * (GFX125_3DSTATE_INDEX_BUFFER_length + GFX125_3DPRIMITIVE_length)

@@ -1,13 +1,74 @@
-# Stage 1.3l · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3m · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 66041fa）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 3206041）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3m · Wave 14 · 双 GT 功耗仿真与原版系统着色器
+
+### 7D55 本机结果
+
+[验收程序](tests/Wave14.inc) 通过 NSBundle 加载构建目录中的 XeMTLDriver，
+由原型工厂取得设备。库、管线、资源、编码和提交使用 Metal API。
+底层走现役 IntelXe type 0，校验 PCI ID、用户栅栏和 GPU postsync。
+单独的 IOAccelerator 5/6/8 握手返回 NVIDIAAccelerator，opened=3、queried=2、kr=0。
+没有安装新 Kext，没有验证系统自动发现、WindowServer 接管或物理白果对照。
+
+| 25G342，8086:7D55 | 实测结果 |
+|---|---|
+| RGBA16Float，64² 和 32² 两层，双线性采样、半纹素偏移、LOD 0/1/0.5 | RGhA IOSurface 四通道逐位 65536/65536 |
+| CCS0 atomic_hist，64 组 × 64 线程，buffer 0 和 2 | 16/16 桶，最大值、总和及末尾哨兵正确 |
+| QuartzCore read_surf_vert + read_surf_frag，mip 0 | BGRA8 IOSurface 65536/65536 |
+| CoreImage convert_rgb8_to_rgba8_texture，RGB8 行距 768 | BGRA8 IOSurface 65536/65536，全部是有效像素 |
+| 四个 pthread 各建一条队列，每线程 20 轮独立建库、建管线、提交及回读 | 80/80，冷编译 1 次、内存命中 79 次，leaks 报告 0 字节 |
+
+两份原版 default.metallib 取自系统框架 Resources。整库 SHA-256 匹配后，
+[加载器](XeMTLDriver/XeMTLDevice.m) 从直接 AIR 切片选取表列入口。仅执行这些着色器，
+未运行完整 CoreImage 或 QuartzCore 框架。支持的 HDR 采样组合为共享二维纹理、
+整层上传、线性 min/mag/mip 和 clamp-to-edge。[Quad.c](XeMTLDriver/Quad.c)
+按 ISL 返回的偏移和行距写入每层。两种四边形使用四顶点三角带，目标均为 256²。
+并发测试使用不同输入和独立队列，ISA 缓存同步首次编译，原型传输锁仍串行保护共享连接，
+不能据此推断多条硬件队列并行执行。
+
+### XeGraphics 离线功耗控制
+
+[PowerMgmt](XeGraphics/hw/PowerMgmt.cpp) 每个 GT 一份，由所有者串行驱动。
+对照仓内 [pcStart、slpcParams、slpcMinSet](../intelxe-mtl/kernel/IntelXe/xe_core.cpp)
+和 [mediaPcStart、gpuSuspend](../intelxe-mtl/kernel/IntelXe/IntelXe.cpp)。
+GT0 和 GT1 分别读取 0x138000、0x138020 的 RPn/RP0，越界策略直接拒绝。
+在独立的 8 KiB GGTT 页上通过 CT 发送 SLPC RESET，最多等 1000 次 1 ms 进入 RUNNING。
+0x3003 的 PARAMETER_SET 使用 0x602，参数 7 和 6 管理上下限，GT0 在改下限前按 RPe 设置参数 28。
+仿真采用显式双 GT 下限策略，现役媒体 GT 默认可将下限留给 GuC。
+
+0x3004 选择固件管理 RC。空闲释放 forcewake，由所有者每毫秒检查 GT0 RC6
+和 GT1 MC6 累计寄存器 0x138108、0x138048，最多 1000 次。增量证明曾进入低功耗。
+提交先等 forcewake ACK，首个交互请求提升下限，最后一个交互请求退休后恢复下限。
+挂起要求队列已排空，通过 MMIO 发送 CLIENT_SOFT_RESET 0x5507。
+所有者重建 GuC 与 CT 后重新启动策略。[仿真](tests/power.cpp) 覆盖两种 GT、
+嵌套前后台请求、计数回绕、上下限、两类超时、逐次传输失败与挂起恢复。
+两版 Kext 均链接并检查该模块，尚未绑定真实电源回调，未写物理寄存器或测量节电效果。
+
+### 复验
+
+先核对本次启动的故障基线。以下命令采用本机已有的粘滞掩码。
+
+```sh
+./hacktion counters
+XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x22 native-kext/scripts/verify_abi_and_build.sh
+native-kext/scripts/stage_usb_package.sh
+```
+
+默认 START=0，隔离目录 START=1。两版各 2868/2868 槽、零纯虚引用，
+XeGraphics 与 XeFramebuffer 的导入分别为 714/398 和 728/407，全部匹配 25G342。
+ASan/UBSan 主机套件、仓库 7 项单测、跨进程恢复 8 个渲染管线和 5 个计算内核通过。
+16 段真机检查的 stall、hang、missed_irq、dispatch_faults 基线为 0、1、0、0x22，
+各段增量为零，无法排除同一粘滞位重复触发。该检查不评价 120 Hz 丢帧。
+USB 预检只生成本地审查目录，禁止引导。
 
 ## 1.3l · Wave 13 · eDP AUX 与 7D55 Metal 真机测试
 

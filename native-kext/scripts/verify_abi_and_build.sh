@@ -27,7 +27,7 @@ for mode in 0 1; do
 done
 xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -c XeMTLDriver/IOAccel.c -o build/test-io.o
-for suite in core sync hardware lifecycle connections callbacks bringup display aux; do
+for suite in core power sync hardware lifecycle connections callbacks bringup display aux; do
     xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
         -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp build/test-io.o -framework IOKit -o "build/$suite-tests"
     if [[ ( $suite == display || $suite == aux ) && -n ${XE_PANEL_EDID:-} ]]; then
@@ -64,6 +64,11 @@ source scripts/compiler.sh
 xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
     -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
 xcrun clang "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
+for layout in HDR Quartz; do
+    xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
+        "-DNM_$layout" -c XeMTLDriver/Quad.c -o "build/$layout.o"
+    objects+=("build/$layout.o")
+done
 objects+=(build/XeTransport.o build/IOAccel.o)
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
@@ -103,11 +108,11 @@ echo "Invalid arguments and wrong system build rejected"
 xcrun clang "${flags[@]}" -fobjc-arc tests/verify_metal_live.m \
     -framework Foundation -framework Metal -framework IOSurface -o build/verify_metal_live
 build/verify_metal_live "$bundle" offline | tee build/advanced-cold.log
-# A second process must restore the additional linked pairs and both walkers.
+# A second process must restore the additional linked pairs and all five walkers.
 build/verify_metal_live "$bundle" offline > build/advanced-hot.log
-[[ $(grep -c 'Render ISA source=compiled' build/advanced-cold.log) -ge 2 ]]
-[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 6 ]]
-[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 3 ]]
+[[ $(grep -c 'Render ISA source=compiled' build/advanced-cold.log) -ge 4 ]]
+[[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 8 ]]
+[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 5 ]]
 grep -q 'SkyLight PSO memory hit' build/advanced-hot.log
 
 # Only the explicitly requested hardware gate opens the prototype service.
@@ -127,10 +132,18 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci stress; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?
+        elif [[ $stage == stress ]]; then
+            (cd native-kext && XE_ISA_CACHE_DIR=$(mktemp -d "$XE_ISA_CACHE_DIR/stress.XXXXXXXX") \
+                leaks --atExit -- build/verify_metal_live "$bundle" stress) > "$out/stress.log" 2>&1 || status=$?
+            cat "$out/stress.log"
+            grep -q '0 leaks for 0 total leaked bytes.' "$out/stress.log" || status=1
+            [[ $(grep -c 'Compute ISA source=2' "$out/stress.log") == 79 ]] || status=1
+            [[ $(grep -c 'Compute ISA source=0' "$out/stress.log") == 1 ]] || status=1
+            [[ $(grep -c 'CCS0 atomic 4096 exact 16/16' "$out/stress.log") == 80 ]] || status=1
         else
             (cd native-kext && build/verify_metal_live "$bundle" "$stage") || status=$?
         fi

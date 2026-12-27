@@ -33,7 +33,7 @@ for src in air/metallib air/air_bc compiler/air_to_intel compiler/air_render com
     xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -c "../native-metal/$src.c" -o "$obj"
     objects+=("$obj")
 done
-for name in vec_add tri_render tex_blend compositor primitives slm_reduce write_2d; do
+for name in vec_add tri_render tex_blend compositor primitives slm_reduce write_2d hdr_mipmap atomic_hist; do
     xcrun -sdk macosx metal -c "../native-metal/tests/$name.metal" -o "build/$name.air"
     xcrun -sdk macosx metallib "build/$name.air" -o "build/$name.metallib"
 done
