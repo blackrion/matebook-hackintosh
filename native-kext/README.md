@@ -1,15 +1,93 @@
-# Stage 1.3j · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3k · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 e8cf988）及
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（基线 eaa57b4）及
 配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
 
-## 1.3j · Wave 11 · 7D55 启动与显示
+## 1.3k · Wave 12 · 7D55 预约、显示与 Metal
+
+**禁止引导。** 默认 START=0 的 start 直接失败。隔离产物只在 build/isolated 和离线预检目录。
+[ReservationOwner](XeGraphics/hw/Reserve.cpp) 和 [PCI 适配器](XeGraphics/hw/Provider.cpp)
+在内核中仅编入 START=1。先要求可信启动方通过 XeBootLeaseMTL7D55V1 交出已认证的
+CSS、独占 GGTT 范围、DMA 域、扫描面和 Family2 回调。普通 IOPCIDevice 没有这个项目私有接口，
+本包未实现机器启动端授权。空 PTE 仅用于拒绝冲突，不能证明独占。
+XeReserveMTL7D55V1 映射 BAR0、核对 BAR2、预检整个窗口并复制 CSS，
+XeAcquireMTL7D55V1 通过 KernelMemory 的物理连续 IOBufferMemoryDescriptor
+分配 ADS、RCS/CCS 上下文和环、DPT 与 stamp，HardwareOwner 接续 CSS、页表和 CTB。
+先停 DMA、交还扫描面，再逆序撤销映射。复位失败或扫描面仍被引用时保留整组资源，
+仿真可在重新取得独占权后重试，内核不会强制释放。
+
+[色彩编码与暗屏恢复](XeFramebuffer/core/ColorPipeline.cpp) 对照本仓 IntelXeFB.cpp
+的 stageCtm、loadGammaLocked、planeNoarm 和 IntelXeHdr.hpp 的 writeDegammaRegs，
+系数格式参考 [i915 ilk_csc_convert_ctm](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/display/intel_color.c)。
+Pipe A 使用 1024 项 RGB10、131 项 U3.24、3×3 Q16.16 输入和 6 个 CSC 系数寄存器。
+恒等 LUT 每个原生节点精确，P3 变换按硬件精度量化。没有宣称任意色域转换无损。
+
+[EDID 与电源](XeFramebuffer/core/EdidAndPower.cpp) 对照
+[DRM 详细时序](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_edid.c)、
+[DisplayID 校验](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_displayid.c)
+及本仓 IntelXeFB.cpp 的 powerApply 和 resume。EDID 1.4 基础 DTD 的时钟上限为
+655.35 MHz，目标时序取 DisplayID Type I/VII。只接受 EDO142 的 10-bit、3250×2048 总周期。
+DDC 只读提供方的 IODisplayEDID。已打开时 IOFramebuffer 调度电源工作，setAttribute
+执行状态迁移。未完成翻页时拒绝下电。保存模式和色彩、退出 PSR2、停翻页、暗屏、断链，
+唤醒时先训练，再恢复 LUT/CTM，新帧代次递增且锁存后才允许亮屏。
+XePanelStep7D55V1 需由受信任的面板所有者同步提供保存、暗屏、下电、训练、新帧锁存和亮屏操作。
+本包未提供实际 AUX 训练和背光控制，缺少这些操作时拒绝对应迁移。未测试物理睡醒。
+
+[Metal](XeMTLDriver/Commands.inc) 通过原型设备的标准 Metal 选择器提交。范围限定为
+128×128 RGBA8、归一化 nearest/clamp、源 Alpha 与 1−源 Alpha 同时作用于 RGB 和 Alpha，
+256×256 BGRA8 IOSurface。tex_blend 没有 UBO。另用 compositor 测试 VS buffer(0)
+的 32 字节仿射与染色参数和 FS buffer(1) 的 16 字节裁剪矩形。
+[缓存](XeMTLDriver/Cache.inc) 对计算调用 nm_isa_get，渲染另存链接后的 VS/FS 和批命令所需
+标量，按 AIR 摘要、入口、ABI 和描述符区分，禁止序列化指针。更改批命令布局需更新缓存版本。
+门禁使用独立私有目录，验证冷编译、跨进程磁盘命中和二次创建的内存命中。
+离线运行不打开设备。实机回归使用当前 IntelXe 提交服务，不安装或加载新 Kext。
+
+### 1.3k 验证记录
+
+在 25G342 上运行以下命令。XE_PANEL_EDID 指向只读采集的 256 字节二进制，XE_GUC_CSS
+指向与仓库 probe-guc.sha256 匹配的文件。省略两项可使用合成数据。固件和面板数据不入库。
+
+```sh
+./hacktion counters
+XE_GUC_CSS=/path/to/mtl_guc_70.bin XE_PANEL_EDID=/path/to/edo142.bin \
+  XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x22 native-kext/scripts/verify_abi_and_build.sh
+native-kext/scripts/stage_usb_package.sh
+```
+
+实读 EDO142 为 798720 kHz，10-bit，2880×1920 @ 120 Hz。GuC 70.53.0 共 320320 字节，
+模拟 DMA 319936 字节。23 个故障覆盖 2 个 BAR、CSS 版本、GGTT 占用、9 个分配、
+8 个启动故障及 2 个停机故障，最终 0 存活块。50 轮息屏、深睡与唤醒，每轮先拒绝一帧旧内容。
+ASan/UBSan 和系统 leaks 分开运行。新双 Kext 未启动，没有实体白果对照。
+
+2026-12-27 最终门禁通过。两种模式各 2868/2868 槽，零纯虚引用、零编译警告。
+XeGraphics / XeFramebuffer 导入默认 714 / 398，隔离 728 / 407，全部匹配 KDK。
+connections、bringup、display 均为 0 泄漏，仓库单测 7/7。USB 离线预检副本签名、
+8 / 7 项 KDK 依赖、10 项 SHA-256 及隔离 ABI 全通过，未写入物理 U 盘。
+
+本机 8086:7D55 原型提交实测如下。时间为一次进程内创建的样本，首列时间包含磁盘读取。
+另在全新目录冷编译后以第二进程重读，计算及三对渲染阶段的 7 个 SHA-256 全部一致。
+每次二次创建还直接比较 ISA 字节并要求小于 100 微秒。
+
+| 路径 | 首次创建 µs | 内存命中 µs | 结果 |
+|---|---:|---:|---|
+| vec_add CCS0 | 387.113 | 9.859 | 4096/4096 |
+| tri_render BGRA8 | 477.838 | 4.775 | 65536/65536 |
+| tri_render RGB10A2 Tile4 | 451.201 | 4.598 | 65536/65536 |
+| tex_blend RCS0 | 479.732 | 6.426 | 65536/65536，覆盖 4096 |
+| compositor UBO RCS0 | 423.957 | 5.594 | 65536/65536，裁剪后覆盖 3468 |
+
+跨进程 BGRA8 和 RGB10A2 Tile4 也分别为 65536/65536。现役 NVIDIAAccelerator 的
+5/6/8 握手 opened=3、queried=2、kr=0。七段 stall、hang、missed_irq、dispatch_faults
+从 0、1、0、0x22 起增量均为 0，不能排除粘滞位同位重触发。桌面 vbl_miss 从 826051 增至
+826058，未归因，未签收 120 Hz。
+
+## 1.3j · Wave 11 · 7D55 启动与显示（历史记录）
 
 **禁止引导。** 默认 `XE_ALLOW_LIVE_HW_START=0`。[PCI 提供者](XeGraphics/hw/Provider.cpp)
 仅编入隔离版。ABI 门禁检查两份二进制的 `XeAcquireMTL7D55V1` 符号是否按此隔离。

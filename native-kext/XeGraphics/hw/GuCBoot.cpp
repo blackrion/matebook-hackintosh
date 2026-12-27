@@ -4,7 +4,8 @@ namespace xe::mtl {
 bool GuCBoot::reserve(Slot s, unsigned bytes) {
     auto &b=blocks[s];
     b=memory.alloc(memory.ctx,bytes);
-    if (!b.ref || !b.cpu || (uintptr_t(b.cpu)&4095) || b.length<bytes) return false;
+    if (!b.ref || !b.cpu || (uintptr_t(b.cpu)&4095) || b.length<bytes ||
+        !pte(b.pa,3) || b.pa+bytes>(1ull<<48)) return false;
     b.length=bytes;
     __builtin_memset(b.cpu,0,bytes);
     return true;

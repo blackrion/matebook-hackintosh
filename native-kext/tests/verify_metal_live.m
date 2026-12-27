@@ -4,6 +4,8 @@
 #include "../../native-metal/tests/image_audit.h"
 #include <servers/bootstrap.h>
 #include <unistd.h>
+#include <time.h>
+static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
 static id<MTLLibrary> library(id<MTLDevice> d, NSString *name) {
@@ -15,8 +17,14 @@ static id<MTLLibrary> library(id<MTLDevice> d, NSString *name) {
 
 static int compute(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
     id<MTLFunction> fn = [library(d, @"vec_add") newFunctionWithName:@"vec_add"];
+    uint64_t start=now();
     id<MTLComputePipelineState> p = [d newComputePipelineStateWithFunction:fn error:NULL];
-    CHECK(p && p.threadExecutionWidth == 16);
+    uint64_t mid=now();
+    id<XeISA> hot=(id)[d newComputePipelineStateWithFunction:fn error:NULL];
+    uint64_t end=now();
+    printf("Compute first=%llu ns hot=%llu ns\n",mid-start,end-mid);
+    CHECK(p && p.threadExecutionWidth == 16 && end-mid < 100000);
+    CHECK([[hot xeCode:MTLFunctionTypeKernel] isEqual:[(id<XeISA>)p xeCode:MTLFunctionTypeKernel]]);
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     CHECK(e);
@@ -58,7 +66,20 @@ typedef struct {
     uint32_t identity;
 } SurfaceMessage;
 
-static int verifyPixels(IOSurfaceRef s, BOOL tiled) {
+// Independent RGBA gradients, alpha=1/3. Shader halves green before blending.
+static uint32_t sampleAt(unsigned u,unsigned v) {
+    return 0x55000000u | (u%85)*3 | ((v%32)*6<<8) | (((u/7 ^ v/11)&1 ? 192 : 12)<<16);
+}
+static uint32_t blendAt(unsigned x,unsigned y) {
+    uint32_t src=sampleAt(x-64,159-y), dst=0xff1854ba, result=0;
+    for (unsigned i=0;i<4;i++) {
+        unsigned shift=i==3?24:(2-i)*8;
+        unsigned c=((src>>(8*i))&255)/(i==1?2:1);
+        result |= ((c + 2*((dst>>shift)&255) + 1)/3)<<shift;
+    }
+    return result;
+}
+static int verifyPixels(IOSurfaceRef s, BOOL tiled, unsigned scene) {
     CHECK(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
     const uint32_t *pixels = IOSurfaceGetBaseAddress(s);
     CHECK(pixels);
@@ -72,6 +93,8 @@ static int verifyPixels(IOSurfaceRef s, BOOL tiled) {
             green = ((2*x + 1)*1023 + 256) / 512;
             expected = 0xe00003ffu | (green << 10);
         }
+        if (scene==2) hit=hit && x>=73 && y>=109;
+        if (scene) expected=hit ? blendAt(x,y) : 0xff1854ba;
         uint32_t actual = pixels[tiled ? tileIndex(x,y) : 256*y+x];
         if (actual != expected && matches == (unsigned)(256*y+x))
             fprintf(stderr, "(%d,%d) %08x expected %08x\n", x,y,actual,expected);
@@ -80,7 +103,7 @@ static int verifyPixels(IOSurfaceRef s, BOOL tiled) {
     }
     CHECK(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
     printf("Render %s IOSurface %u/65536 exact inside=%u\n", tiled ? "RGB10A2 Tile4" : "BGRA8", matches, inside);
-    CHECK(matches == 65536 && inside == 4096);
+    CHECK(matches == 65536 && (scene==2 ? inside>0 && inside<4096 : inside==4096));
     return 0;
 }
 
@@ -103,20 +126,33 @@ static int consume(char *service, BOOL tiled) {
           IOSurfaceGetBytesPerElement(s) == 4 && IOSurfaceGetAllocSize(s) >= 262144 &&
           IOSurfaceGetPixelFormat(s) == (tiled ? 0u : 0x42475241u));
     printf("Consumer pid=%d IOSurface=%u\n", getpid(), expectedID);
-    int status = verifyPixels(s, tiled);
+    int status = verifyPixels(s, tiled, 0);
     CFRelease(s);
     return status;
 }
 
-static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled, char *service) {
+static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled, char *service, unsigned scene) {
     MTLPixelFormat format = tiled ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
-    id<MTLLibrary> lib = library(d, @"tri_render");
+    id<MTLLibrary> lib = library(d, (@[@"tri_render",@"tex_blend",@"compositor"])[scene]);
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:@"tri_vs"];
-    pd.fragmentFunction = [lib newFunctionWithName:@"tri_fs"];
+    pd.vertexFunction = [lib newFunctionWithName:(@[@"tri_vs",@"tex_vs",@"composite_vs"])[scene]];
+    pd.fragmentFunction = [lib newFunctionWithName:(@[@"tri_fs",@"tex_fs",@"composite_fs"])[scene]];
     pd.colorAttachments[0].pixelFormat = format;
+    if (scene) {
+        MTLRenderPipelineColorAttachmentDescriptor *a=pd.colorAttachments[0];
+        a.blendingEnabled=YES;
+        CHECK(![d newRenderPipelineStateWithDescriptor:pd error:NULL]);
+        a.sourceRGBBlendFactor=a.sourceAlphaBlendFactor=MTLBlendFactorSourceAlpha;
+        a.destinationRGBBlendFactor=a.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+    }
+    uint64_t start=now();
     id<MTLRenderPipelineState> p = [d newRenderPipelineStateWithDescriptor:pd error:NULL];
-    CHECK(p);
+    uint64_t mid=now();
+    id<XeISA> hot=(id)[d newRenderPipelineStateWithDescriptor:pd error:NULL];
+    uint64_t end=now();
+    printf("Render scene=%u first=%llu ns hot=%llu ns\n",scene,mid-start,end-mid);
+    CHECK(p && hot && end-mid < 100000);
+    for (unsigned i=1;i<=2;i++) CHECK([[hot xeCode:i] isEqual:[(id<XeISA>)p xeCode:i]]);
     NSDictionary *props = @{(id)kIOSurfaceWidth:@256, (id)kIOSurfaceHeight:@256,
         (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@1024,
         (id)kIOSurfacePixelFormat:@(tiled ? 0 : 0x42475241)};
@@ -125,7 +161,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
     CHECK(s && !IOSurfaceLock(s, 0, NULL));
     uint32_t *pixels = IOSurfaceGetBaseAddress(s);
     CHECK(pixels);
-    for (int i = 0; i < 65536; i++) pixels[i] = 0xdeadbeef;
+    for (int i = 0; i < 65536; i++) pixels[i] = scene ? 0xff1854ba : 0xdeadbeef;
     CHECK(!IOSurfaceUnlock(s, 0, NULL));
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
         width:256 height:256 mipmapped:NO];
@@ -142,6 +178,29 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
     CHECK(e);
     [e setRenderPipelineState:p];
+    if (scene) {
+        MTLTextureDescriptor *src=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:128 height:128 mipmapped:NO];
+        src.storageMode=MTLStorageModeShared;
+        src.usage=MTLTextureUsageShaderRead;
+        id<MTLTexture> t=[d newTextureWithDescriptor:src];
+        uint32_t data[128*128];
+        for (unsigned i=0;i<128*128;i++) data[i]=sampleAt(i%128,i/128);
+        [t replaceRegion:MTLRegionMake2D(0,0,128,128) mipmapLevel:0 withBytes:data bytesPerRow:512];
+        MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];
+        id<MTLSamplerState> sampler=[d newSamplerStateWithDescriptor:sd];
+        CHECK(sampler && t);
+        sd.magFilter=MTLSamplerMinMagFilterLinear;
+        CHECK(![d newSamplerStateWithDescriptor:sd]);
+        [e setFragmentTexture:t atIndex:0];
+        [e setFragmentSamplerState:sampler atIndex:0];
+        if (scene==2) {
+            float layer[]={1,1,0,0,1,.5,1,1}, clip[]={73,109,256,256};
+            [e setVertexBytes:layer length:sizeof(layer) atIndex:0];
+            [e setFragmentBytes:clip length:sizeof(clip) atIndex:1];
+            memset(layer,0,sizeof(layer));
+        }
+    }
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
     [cb commit];
@@ -149,7 +208,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
     if (!live) { CHECK(cb.status == MTLCommandBufferStatusError && cb.error); return 0; }
     CHECK(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
     CHECK(IOSurfaceGetBaseAddress(s) == pixels);
-    if (!service) return verifyPixels(s, tiled);
+    if (!service) return verifyPixels(s, tiled, scene);
 
     mach_port_t remote = MACH_PORT_NULL;
     for (unsigned i = 0; i < 100; ++i) {
@@ -185,7 +244,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        CHECK((argc == 3 || service) && (!strcmp(argv[2],"offline") || !strcmp(argv[2],"compute") || !strcmp(argv[2],"render") || !strcmp(argv[2],"tile4")));
+        CHECK((argc == 3 || service) && (!strcmp(argv[2],"offline") || !strcmp(argv[2],"compute") || !strcmp(argv[2],"tex_blend") || !strcmp(argv[2],"ubo") || !strcmp(argv[2],"render") || !strcmp(argv[2],"tile4")));
         BOOL live = strcmp(argv[2],"offline") != 0;
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         CHECK([bundle load]);
@@ -208,8 +267,10 @@ int main(int argc, char **argv) {
         [unfinished waitUntilCompleted];
         CHECK(unfinished.status == MTLCommandBufferStatusError);
         if (!live || !strcmp(argv[2],"compute")) CHECK(!compute(d,q,live));
-        if (!live || !strcmp(argv[2],"render")) CHECK(!render(d,q,live,NO,service));
-        if (!live || !strcmp(argv[2],"tile4")) CHECK(!render(d,q,live,YES,service));
+        if (!live || !strcmp(argv[2],"render")) CHECK(!render(d,q,live,NO,service,0));
+        if (!live || !strcmp(argv[2],"tile4")) CHECK(!render(d,q,live,YES,service,0));
+        if (!live || !strcmp(argv[2],"tex_blend")) CHECK(!render(d,q,live,NO,NULL,1));
+        if (!live || !strcmp(argv[2],"ubo")) CHECK(!render(d,q,live,NO,NULL,2));
         CHECK(audit_passed(audit_loaded_images()));
     }
     puts("Metal object lifecycle passed");

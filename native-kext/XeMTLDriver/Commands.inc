@@ -19,7 +19,10 @@
 @property NSUInteger capacity;
 @property NSUInteger requested;
 @end
+@interface XeSampler : NSObject @end
+@implementation XeSampler @end
 @interface XeMTLTexture : NSObject
+@property NSMutableData *rgba;
 @property id backing;
 @property MTLPixelFormat format;
 @end
@@ -32,17 +35,23 @@
 @end
 
 @implementation XeMTLTexture
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)src bytesPerRow:(NSUInteger)stride {
+    if (!_rgba || !src || level || r.origin.x || r.origin.y || r.origin.z || r.size.depth != 1 ||
+        r.size.width != 128 || r.size.height != 128 || stride < 512 || stride > NSUIntegerMax/128) return;
+    for (unsigned y=0; y<128; y++)
+        memcpy((uint8_t *)_rgba.mutableBytes+y*512,(const uint8_t *)src+y*stride,512);
+}
 - (IOSurfaceRef)iosurface { return (__bridge IOSurfaceRef)_backing; }
 - (NSUInteger)iosurfacePlane { return 0; }
-- (NSUInteger)width { return 256; }
-- (NSUInteger)height { return 256; }
+- (NSUInteger)width { return _rgba ? 128 : 256; }
+- (NSUInteger)height { return _rgba ? 128 : 256; }
 - (NSUInteger)depth { return 1; }
 - (NSUInteger)sampleCount { return 1; }
 - (NSUInteger)mipmapLevelCount { return 1; }
 - (NSUInteger)arrayLength { return 1; }
 - (MTLTextureType)textureType { return MTLTextureType2D; }
 - (MTLPixelFormat)pixelFormat { return _format; }
-- (MTLTextureUsage)usage { return MTLTextureUsageRenderTarget; }
+- (MTLTextureUsage)usage { return _rgba ? MTLTextureUsageShaderRead : MTLTextureUsageRenderTarget; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
 @end
 
@@ -117,6 +126,26 @@
 @end
 @implementation XeMTLRenderCommandEncoder {
     XeMTLRenderPipelineState *_state;
+    XeMTLTexture *_source;
+    XeSampler *_sampler;
+    NSData *_vertex, *_clip;
+}
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {
+    if ([self canEncode] && !i && n==32 && bytes) _vertex=[NSData dataWithBytes:bytes length:n];
+    else self.cb.invalid=YES;
+}
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {
+    if ([self canEncode] && i==1 && n==16 && bytes) _clip=[NSData dataWithBytes:bytes length:n];
+    else self.cb.invalid=YES;
+}
+- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+    if ([self canEncode] && !i && [t isMemberOfClass:XeMTLTexture.class] && ((XeMTLTexture *)t).rgba)
+        _source=(XeMTLTexture *)t;
+    else self.cb.invalid=YES;
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
+    if ([self canEncode] && !i && [s isMemberOfClass:XeSampler.class]) _sampler=(XeSampler *)s;
+    else self.cb.invalid=YES;
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p {
     if ([self canEncode] && [p isMemberOfClass:XeMTLRenderPipelineState.class])
@@ -126,11 +155,15 @@
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)first vertexCount:(NSUInteger)n {
     if (![self canEncode] || !_state || !_state->_program || _state->_format != _target.format ||
         type != MTLPrimitiveTypeTriangle || first || n != 3) { self.cb.invalid = YES; return; }
-    XeMTLTexture *target = _target;
+    if (_state->_program->sampled != !!_source || !!_source != !!_sampler ||
+        _state->_uniforms != !!_vertex || !!_vertex != !!_clip) { self.cb.invalid=YES; return; }
+    XeMTLTexture *target = _target, *source = _source;
+    NSData *vertex = _vertex, *clip = _clip;
     XeMTLRenderPipelineState *state = _state;
     self.cb.operation = ^BOOL(const XeTransport *transport) {
         return transport->render && transport->render(state->_program, IOSurfaceGetBaseAddress(target.iosurface),
-                                                       target.format == MTLPixelFormatRGB10A2Unorm);
+                                                       target.format == MTLPixelFormatRGB10A2Unorm,
+                                                       source.rgba.bytes, vertex.bytes, clip.bytes);
     };
 }
 @end
@@ -152,7 +185,7 @@
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
-    if (![a.texture isMemberOfClass:XeMTLTexture.class] || a.loadAction != MTLLoadActionLoad ||
+    if (![a.texture isMemberOfClass:XeMTLTexture.class] || a.texture.usage != MTLTextureUsageRenderTarget || a.loadAction != MTLLoadActionLoad ||
         a.storeAction != MTLStoreActionStore || a.level || a.slice || a.depthPlane ||
         d.depthAttachment.texture || d.stencilAttachment.texture) { _invalid = YES; return nil; }
     for (unsigned i = 1; i < 8; i++)
@@ -183,6 +216,22 @@
 @end
 
 @implementation XePrototypeDevice
+- (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
+    if (!d || !d.normalizedCoordinates || d.minFilter != MTLSamplerMinMagFilterNearest ||
+        d.magFilter != MTLSamplerMinMagFilterNearest || d.mipFilter != MTLSamplerMipFilterNotMipmapped ||
+        d.sAddressMode != MTLSamplerAddressModeClampToEdge || d.tAddressMode != MTLSamplerAddressModeClampToEdge ||
+        d.maxAnisotropy != 1 || d.compareFunction != MTLCompareFunctionNever) return nil;
+    return (id)[XeSampler new];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+    if (d.textureType != MTLTextureType2D || d.width!=128 || d.height!=128 || d.depth!=1 ||
+        d.pixelFormat!=MTLPixelFormatRGBA8Unorm || d.usage!=MTLTextureUsageShaderRead ||
+        d.storageMode!=MTLStorageModeShared || d.mipmapLevelCount!=1 || d.sampleCount!=1 || d.arrayLength!=1) return nil;
+    XeMTLTexture *t=[XeMTLTexture new];
+    t.format=d.pixelFormat;
+    t.rgba=[NSMutableData dataWithLength:128*128*4];
+    return (id)t;
+}
 - (id<MTLCommandQueue>)newCommandQueue {
     XeMTLCommandQueue *q = [XeMTLCommandQueue new];
     q.owner = self;

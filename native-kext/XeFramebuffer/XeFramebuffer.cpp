@@ -118,6 +118,78 @@ public:
         Guard guard(lock);
         return vbl.enable(uintptr_t(id), state != 0) ? kIOReturnSuccess : kIOReturnBadArgument;
     }
+    // IOFramebuffer queues power work once open. Before open there is no
+    // controller to acknowledge it (IntelXeFB.cpp powerApply).
+    IOReturn setPowerState(unsigned long ordinal, IOService *device) override {
+        if (!XE_ALLOW_LIVE_HW_START || !lock || ordinal>2) return kIOReturnNotReady;
+        if (opened) return IOFramebuffer::setPowerState(ordinal,device);
+        return setAttribute(kIOPowerAttribute,ordinal);
+    }
+    IOReturn setAttribute(IOSelect attr, uintptr_t value) override {
+        if (attr!=kIOPowerAttribute && attr!=kIODriverPowerAttribute)
+            return IOFramebuffer::setAttribute(attr,value);
+        if (!XE_ALLOW_LIVE_HW_START || !lock || value>2) return kIOReturnBadArgument;
+        Guard guard(lock);
+        if (!pipe || !pipe->idle() || complete) return kIOReturnBusy;
+        using Power=xe::DisplayPower;
+        auto from=pipe->power.current();
+        bool ok=pipe->power.setPowerState(unsigned(value),{this,[](void *p,Power::Step step,xe::PowerImage &image) {
+            auto fb=static_cast<XeFramebuffer *>(p);
+            if (step==Power::ExitPSR) return fb->pipe->activity();
+            if (step==Power::StopFlips) return fb->pipe->idle();
+            if (step==Power::Restore) return image.color.restore(fb->registers,image.csc);
+            if (fb->opened) {
+                if (step==Power::Dark) fb->handleEvent(kIOFBNotifyWillPowerOff);
+                if (step==Power::Down) fb->handleEvent(kIOFBNotifyWillSleep,reinterpret_cast<void *>(1));
+                if (step==Power::FreshLatch) fb->handleEvent(kIOFBNotifyWillPowerOn);
+            }
+            auto provider=fb->getProvider();
+            if (!provider || provider->callPlatformFunction("XePanelStep7D55V1",false,fb,&step,&image,nullptr)
+                                !=kIOReturnSuccess) return false;
+            if (fb->opened && step==Power::Dark) fb->handleEvent(kIOFBNotifyDidPowerOff);
+            return true;
+        }});
+        if (ok && from==Power::Sleep && value!=Power::Sleep) {
+            source.rebase();
+            if (opened) handleEvent(kIOFBNotifyDidWake,reinterpret_cast<void *>(1));
+        }
+        if (ok && opened && value==Power::On && from!=Power::On) handleEvent(kIOFBNotifyDidPowerOn);
+        return ok ? kIOReturnSuccess : kIOReturnNotReady;
+    }
+    OSData *panelData() {
+        auto provider=getProvider();
+        if (!XE_ALLOW_LIVE_HW_START || !provider) return nullptr;
+        auto property=provider->copyProperty("IODisplayEDID");
+        auto data=OSDynamicCast(OSData,property);
+        if (property && !data) property->release();
+        xe::PanelEDID mode;
+        if (data && !mode.parse(static_cast<const uint8_t *>(data->getBytesNoCopy()),data->getLength())) {
+            data->release();
+            return nullptr;
+        }
+        return data;
+    }
+    bool hasDDCConnect(IOIndex index) override {
+        if (index) return false;
+        auto data=panelData();
+        if (!data) return false;
+        data->release();
+        return true;
+    }
+    IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits,
+                         UInt8 *dst, IOByteCount *length) override {
+        if (index || !block || type!=kIODDCBlockTypeEDID || !dst || !length || *length<128)
+            return kIOReturnBadArgument;
+        auto data=panelData();
+        if (!data) return kIOReturnNotReady;
+        bool ok=block<=data->getLength()/128;
+        if (ok) {
+            __builtin_memcpy(dst,static_cast<const uint8_t *>(data->getBytesNoCopy())+128*(block-1),128);
+            *length=128;
+        }
+        data->release();
+        return ok ? kIOReturnSuccess : kIOReturnBadArgument;
+    }
     IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override {
         if (id != 1 || depth) return kIOReturnUnsupported;
         return pipe ? kIOReturnSuccess : kIOReturnNotReady;
@@ -151,11 +223,11 @@ public:
     }
     bool requestIdle(const xe::IdleWindow &);
     IOReturn setCursorImage(void *image) override {
-        if (!pipe || !pipe->activity()) return kIOReturnNotReady;
+        if (!pipe || !pipe->power.running() || !pipe->activity()) return kIOReturnNotReady;
         return IOFramebuffer::setCursorImage(image);
     }
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
-        if (!pipe || !pipe->activity()) return kIOReturnNotReady;
+        if (!pipe || !pipe->power.running() || !pipe->activity()) return kIOReturnNotReady;
         return IOFramebuffer::setCursorState(x,y,visible);
     }
     bool produced(uint64_t fence, uint64_t ns);
@@ -217,7 +289,7 @@ OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,
                                       Completion callback, void *ctx, bool dpt) {
     Guard held(lock);
-    if (!pipe || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard, dpt)) return false;
+    if (!pipe || !pipe->power.running() || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard, dpt)) return false;
     complete = callback;
     completionContext = ctx;
     return true;
@@ -241,7 +313,9 @@ bool XeFramebuffer::connectDisplay(Family &ops) {
     return true;
 }
 bool XeFramebuffer::requestIdle(const xe::IdleWindow &window) {
-    return XE_ALLOW_LIVE_HW_START && pipe && pipe->requestIdle(window);
+    if (!XE_ALLOW_LIVE_HW_START || !lock) return false;
+    Guard guard(lock);
+    return pipe && pipe->power.running() && pipe->requestIdle(window);
 }
 bool XeFramebuffer::produced(uint64_t fence, uint64_t ns) {
     Guard guard(lock);
@@ -250,7 +324,7 @@ bool XeFramebuffer::produced(uint64_t fence, uint64_t ns) {
 xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool expired) {
     if (!lock) return xe::Panel::Result::Fault;
     Guard guard(lock);
-    if (!pipe) return xe::Panel::Result::Fault;
+    if (!pipe || !pipe->power.running()) return xe::Panel::Result::Fault;
     auto previous = source.count();
     auto result = source.handle(registers, *pipe, master, ns, expired);
     if (previous != source.count()) vbl.deliver();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Sim.hpp"
-#include "../XeGraphics/hw/GuCBoot.hpp"
+#include "../XeGraphics/hw/Reserve.hpp"
 #include "../XeGraphics/core/Resource.hpp"
 #include "../XeFramebuffer/core/Transaction.hpp"
 #include <cassert>
@@ -12,10 +12,12 @@ using namespace xe;
 using namespace xe::mtl;
 
 struct Board : Sim {
-    std::vector<uint64_t> gsm=std::vector<uint64_t>(offset[Count]/page);
-    Window w{gsm.data(),0x4000000,offset[Count]};
-    GuCBoot boot;
-    Block allocs[8]{};
+    std::vector<uint64_t> gsm=std::vector<uint64_t>((0x4000000+offset[Count])/page);
+    Window w{gsm.data()+0x4000000/page,0x4000000,offset[Count]};
+    ReservationOwner provider;
+    GuCBoot &boot=provider.boot;
+    unsigned maps=0, barFault=0;
+    Block allocs[9]{};
     unsigned calls=0,live=0,fail=0;
     bool power=false;
     unsigned shutdownFault=0, upload=136;
@@ -75,12 +77,12 @@ struct Board : Sim {
         },[](void *){},[](void *p,unsigned n)->Block {
             auto &s=*static_cast<Board *>(p);
             unsigned i=s.calls++;
-            assert(i<8);
+            assert(i<9);
             if (s.fail==i+1) return {};
             void *cpu=nullptr;
             assert(!posix_memalign(&cpu,page,n));
             ++s.live;
-            return s.allocs[i]={cpu,cpu,0x123400000000ull+i*0x2000000,n};
+            return s.allocs[(i+8)%9]={cpu,cpu,0x123400000000ull+((i+8)%9)*0x2000000,n};
         },[](void *p,Block b){
             auto &s=*static_cast<Board *>(p); assert(s.live); --s.live; free(b.ref);
         },[](void *p,Block b,uint32_t a){ return static_cast<Board *>(p)->boot.pin(b,a); },
@@ -108,8 +110,20 @@ struct Board : Sim {
         Boot image{};
         Block pixels{this,nullptr,0x200000000ull,pixelBytes};
         XeHardwareOwner owner;
-        bool ok=boot.acquire(mmio(),allocator(),w,pixels,path?data.data():reinterpret_cast<uint8_t *>(css),
-                             path?unsigned(data.size()):sizeof(css),8,image) && owner.acquire(allocator(),image);
+        Apertures bars{this,[](void *p,XeMMIO &io,volatile uint64_t *&base) {
+            auto &b=*static_cast<Board *>(p);
+            ++b.maps; io=b.mmio(); base=b.gsm.data();
+            return b.barFault!=1;
+        },[](void *p)->uint64_t {
+            auto &b=*static_cast<Board *>(p);
+            ++b.maps; return b.barFault==2?0:8u<<20;
+        },[](void *p){ static_cast<Board *>(p)->maps=0; }};
+        if (barFault==3) css[16]++;
+        if (barFault==4) w.gsm[42]=1;
+        bool ok=provider.XeReserveMTL7D55V1(bars,allocator(),0x7d558086,6,w.base,w.bytes,pixels,
+                    path?data.data():reinterpret_cast<uint8_t *>(css),path?unsigned(data.size()):sizeof(css)) &&
+                provider.XeAcquireMTL7D55V1(8,image) && owner.acquire(allocator(),image);
+        if (barFault==4) { assert(w.gsm[42]==1); w.gsm[42]=0; }
         if (ok) {
             Graphics gpu(mmio());
             ok=gpu.start(owner.boot);
@@ -121,16 +135,16 @@ struct Board : Sim {
                     else regs[0x701ac]=w.address(DPT);
                     assert(!gpu.stop() && boot.quarantined() && !boot.scanout());
                     owner.release();
-                    assert(live==8 && gsm[0] && !boot.release());
+                    assert(live==9 && w.gsm[0] && !boot.release());
                     fault=none;
                     regs[0x701ac]=0x100000;
                     assert(boot.retryStop());
                 } else assert(gpu.stop());
             }
         }
-        assert(ok==(!fail && fault==none));
+        assert(ok==(!fail && !barFault && fault==none));
         owner.release();
-        assert(boot.release() && !live && !regs[0xdfc] && !regs[0xd84]);
+        assert(provider.release() && !maps && !live && !regs[0xdfc] && !regs[0xd84]);
         for (auto entry:gsm) assert(!entry);
         power=false;
     }
@@ -146,7 +160,7 @@ struct Board : Sim {
         auto dpt=static_cast<uint64_t *>(allocs[3].cpu);
         assert(dpt[0]==0x20000200000001ull && !dpt[90] && dpt[128]==dpt[0]+90*page);
         assert(dpt[59*128+89]==dpt[0]+pixelBytes-page && !dpt[7679]);
-        assert(gsm[offset[DPT]/page]==pte(allocs[3].pa,3));
+        assert(w.gsm[offset[DPT]/page]==pte(allocs[3].pa,3));
         assert(as.open(5) && as.open(6) && as.open(8));
         Resource res;
         assert(res.prepare(as,this,0x100000,page,{this,[](void *,unsigned){return true;},
@@ -198,18 +212,19 @@ int main(int argc,char **argv) {
     assert(!tile4(storage,pix,11520));
     Board b;
     Block block{&b,nullptr,4096,8192};
-    b.gsm[1]=1;
-    assert(!b.w.change(CSS,block,true) && !b.gsm[0]);
-    b.gsm[1]=0;
+    b.w.gsm[1]=1;
+    assert(!b.w.change(CSS,block,true) && !b.w.gsm[0]);
+    b.w.gsm[1]=0;
     assert(b.w.change(CSS,block,true) && !b.w.change(CSS,block,true));
     block.pa+=page;
     assert(!b.w.change(CSS,block,false));
     block.pa-=page;
     assert(b.w.change(CSS,block,false));
-    for (unsigned i=1;i<=8;++i) { Board s; s.fail=i; s.run(); }
+    for (unsigned i=1;i<=4;++i) { Board s; s.barFault=i; s.run(); }
+    for (unsigned i=1;i<=9;++i) { Board s; s.fail=i; s.run(); }
     for (auto f:{Board::wake,Board::gt,Board::size,Board::base,Board::dma,
                  Board::ready,Board::klv,Board::enable}) { Board s; s.fault=f; s.run(); }
     for (unsigned i=1;i<=2;++i) { Board s; s.shutdownFault=i; s.run(); }
     b.run(argc>1?argv[1]:nullptr);
-    puts("7D55 simulated GT0/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 18 faults, 0 live blocks");
+    puts("7D55 simulated GT0/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 23 faults, 0 live blocks");
 }

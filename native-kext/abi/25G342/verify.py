@@ -349,6 +349,7 @@ def main():
         for core in cores:
             require("__ZN2xe" + tag(core) in defined, name + " missing " + core)
         if name == "XeGraphics":
+            require(("XeReserveMTL7D55V1" in defined) == (build != Path("build")), "reservation isolation")
             require(("XeAcquireMTL7D55V1" in defined) == (build != Path("build")),
                     "7D55 PCI provider isolation")
         result = Image(binary)
@@ -411,6 +412,10 @@ def main():
                 overrides.update({
                     0x90: "4freeEv",
                     0x6c0: "20callPlatformFunctionEPKcbPvS2_S2_S2_",
+                    0x7e8: "13setPowerStateEmP9IOService",
+                    0xa28: "12setAttributeEjm",
+                    0xac0: "13hasDDCConnectEi",
+                    0xac8: "11getDDCBlockEijjjPhPy",
                     0x9f8: "14setDisplayModeEii",
                     0xad0: "24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_",
                     0xad8: "19unregisterInterruptEPv",

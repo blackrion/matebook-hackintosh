@@ -171,7 +171,8 @@ static size_t emit_compute_batch(uint32_t *dw,
 static uint64_t address(unsigned i) { return BASE + RT + (i << 24); }
 
 static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, unsigned groups,
-                   const nm_render_program *render, bool tiled) {
+                   const nm_render_program *render, bool tiled, const void *texture,
+                   const void *vertex, const void *clip) {
     bool ok = false, mapped = false;
     unsigned imported = 0, count = cs ? 3 : 1;
     uint32_t bo = 0;
@@ -201,7 +202,10 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     } else {
         memcpy(mem + VS_OFFSET, render->vs_code, render->vs.base.base.program_size);
         memcpy(mem + FS_OFFSET, render->fs_code, render->fs.base.program_size);
-        bytes = build_batch(mem, render, tiled, false, false);
+        if (texture) memcpy(mem+TEX,texture,TEX_SIDE*TEX_SIDE*4);
+        if (vertex) memcpy(mem+NM_BUFFER_VA(0)-BASE,vertex,32);
+        if (clip) memcpy(mem+NM_BUFFER_VA(1)-BASE,clip,16);
+        bytes = build_batch(mem, render, tiled, false, false, NULL);
     }
     if (!bytes || bytes > VS_OFFSET) goto done;
     cpu_clflush_range(mem, RT);
@@ -266,18 +270,20 @@ static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigne
         c->prog_offset >= c->binary_size || !c->uses_inline_data || c->num_buffers != 3 ||
         c->push_size || c->local_size[0] != 64 || c->local_size[1] != 1 || c->local_size[2] != 1)
         return false;
-    return submit(c, b, groups, NULL, false);
+    return submit(c, b, groups, NULL, false, NULL, NULL, NULL);
 }
 
-static bool render(const nm_render_program *p, void *pixels, bool tiled) {
-    if (!p->vs.uses_vertexid || !p->vs.base.urb_read_length || p->sampled ||
+static bool render(const nm_render_program *p, void *pixels, bool tiled,
+                   const void *texture, const void *vertex, const void *clip) {
+    if (!p->vs.uses_vertexid || !p->vs.base.urb_read_length || p->sampled != !!texture ||
+        (texture && tiled) || (!!vertex != !!clip) ||
         !p->vs.base.base.program_size || p->vs.base.base.program_size > 4096 ||
         p->fs.base.program_size > 4096 || !p->fs.dispatch_16 ||
         p->fs.prog_offset_16 >= p->fs.base.program_size || p->fs.prog_offset_16 % 64 ||
-        p->fs.num_varying_inputs || p->vs.base.base.total_scratch || p->fs.base.total_scratch)
+        p->fs.num_varying_inputs != (texture ? 2 : 0) || p->vs.base.base.total_scratch || p->fs.base.total_scratch)
         return false;
     XeBinding target = {pixels, RT_BYTES, 0};
-    return submit(NULL, &target, 0, p, tiled);
+    return submit(NULL, &target, 0, p, tiled, texture, vertex, clip);
 }
 
 static bool offline(void) { return false; }

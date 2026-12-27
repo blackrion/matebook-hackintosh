@@ -28,7 +28,7 @@ libs=(
     "$b"/src/c11/impl/libmesa_util_c11.a -lc++ -lz
 )
 objects=()
-for src in air/metallib air/air_bc compiler/air_to_intel compiler/air_render; do
+for src in air/metallib air/air_bc compiler/air_to_intel compiler/air_render compiler/isa_cache; do
     obj=build/${src##*/}.o
     xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -c "../native-metal/$src.c" -o "$obj"
     objects+=("$obj")

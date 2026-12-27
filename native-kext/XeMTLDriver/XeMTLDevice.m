@@ -93,6 +93,7 @@ XE_METAL_CLASS(_MTLRenderPipelineState, _MTLAllocation, MTLRenderPipelineState, 
 @implementation XeMTLFunction {
 @public
     nm_air_module_t _air;
+    NSData *_bitcode, *_key;
 }
 - (void)dealloc { nm_air_module_dispose(&_air); }
 - (NSString *)name { return @(_air.kernel_name); }
@@ -117,6 +118,8 @@ static NSData *digest(NSData *data) {
     return [NSData dataWithBytes:bytes length:sizeof(bytes)];
 }
 
+#include "Cache.inc"
+
 @implementation XeMTLComputePipelineState {
 @public
     NSData *_code;
@@ -140,8 +143,12 @@ static NSData *digest(NSData *data) {
     NSUInteger _fsWidth;
     nm_render_program *_program;
     MTLPixelFormat _format;
+    NSData *_storage;
+    struct intel_device_info *_dev;
+    BOOL _uniforms;
 }
 - (void)dealloc {
+    free(_dev);
     if (_program) { nm_render_dispose(_program); free(_program); }
 }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 0; }
@@ -243,7 +250,11 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         ok = name.length && !entries[name] && f->stage <= NM_AIR_STAGE_KERNEL && fn &&
              nm_air_bc_decode(f->bitcode, f->bitcode_size, f->name, &fn->_air, msg, sizeof(msg)) &&
              fn->_air.stage == f->stage;
-        if (ok) entries[name] = fn;
+        if (ok) {
+            fn->_bitcode = [NSData dataWithBytes:f->bitcode length:f->bitcode_size];
+            fn->_key = digest(fn->_bitcode);
+            entries[name] = fn;
+        }
     }
     nm_metallib_dispose(&lib);
     if (!ok) return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure,
@@ -256,12 +267,20 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
 + (id<MTLComputePipelineState>)xeNewComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)error {
     nm_intel_cs_binary_t bin = {0};
     char msg[512] = "Expected Xe kernel";
-    if (![fn isMemberOfClass:XeMTLFunction.class] || fn.functionType != MTLFunctionTypeKernel ||
-        !nm_compile_air_to_intel_cs(&((XeMTLFunction *)fn)->_air, 64, &bin, msg, sizeof(msg))) {
+    initCache();
+    XeMTLFunction *kernel = (XeMTLFunction *)fn;
+    if (![fn isMemberOfClass:XeMTLFunction.class] || fn.functionType != MTLFunctionTypeKernel)
+        return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Expected Xe kernel");
+    nm_metallib_fn_t input = {.stage=NM_AIR_STAGE_KERNEL, .name=kernel->_air.kernel_name,
+        .bitcode=kernel->_bitcode.bytes, .bitcode_size=kernel->_bitcode.length};
+    nm_isa_source source;
+    if (!(computeCache ? nm_isa_get(computeCache,&input,64,&bin,&source,msg,sizeof(msg)) :
+          nm_compile_air_to_intel_cs(&kernel->_air,64,&bin,msg,sizeof(msg)))) {
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure,
                     [NSString stringWithUTF8String:msg] ?: @"Compute compilation failed");
     }
     XeMTLComputePipelineState *state = [XeMTLComputePipelineState new];
+    if (computeCache) printf("Compute ISA source=%d\n",source);
     state->_code = [NSData dataWithBytes:bin.binary length:bin.binary_size];
     state->_width = bin.simd_size;
     if ([fn.name isEqualToString:@"vec_add"] && (state->_kernel = malloc(sizeof(bin))))
@@ -273,25 +292,62 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
 + (id<MTLRenderPipelineState>)xeNewRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error {
     XeMTLFunction *vs = (XeMTLFunction *)desc.vertexFunction;
     XeMTLFunction *fs = (XeMTLFunction *)desc.fragmentFunction;
-    nm_render_program p = {0};
     if (![vs isMemberOfClass:XeMTLFunction.class] || ![fs isMemberOfClass:XeMTLFunction.class] ||
-        vs.functionType != MTLFunctionTypeVertex || fs.functionType != MTLFunctionTypeFragment ||
-        !nm_compile_render(&vs->_air, &fs->_air, &p) ||
+        vs.functionType != MTLFunctionTypeVertex || fs.functionType != MTLFunctionTypeFragment)
+        return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Expected vertex + fragment");
+    MTLRenderPipelineColorAttachmentDescriptor *a = desc.colorAttachments[0];
+    BOOL blend = a.blendingEnabled;
+    if (blend && (a.sourceRGBBlendFactor != MTLBlendFactorSourceAlpha ||
+        a.sourceAlphaBlendFactor != MTLBlendFactorSourceAlpha ||
+        a.destinationRGBBlendFactor != MTLBlendFactorOneMinusSourceAlpha ||
+        a.destinationAlphaBlendFactor != MTLBlendFactorOneMinusSourceAlpha ||
+        a.rgbBlendOperation != MTLBlendOperationAdd || a.alphaBlendOperation != MTLBlendOperationAdd))
+        return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Unsupported blend factors");
+    initCache();
+    NSArray *identity = @[@(NM_ISA_ABI), vs->_key, fs->_key, vs.name, fs.name, @(a.pixelFormat),
+                          @(blend), @(desc.rasterSampleCount), @(a.writeMask)];
+    XeMTLRenderPipelineState *state = [pipelines objectForKey:identity];
+    if (state) return state;
+    NSData *key = digest([NSPropertyListSerialization dataWithPropertyList:identity
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL]);
+    char hex[65];
+    for (unsigned i=0;i<32;i++) snprintf(hex+2*i,3,"%02x",((const uint8_t *)key.bytes)[i]);
+    NSString *path = [directory stringByAppendingPathComponent:[@(hex) stringByAppendingString:@".render"]];
+    state = [XeMTLRenderPipelineState new];
+    state->_dev = calloc(1,sizeof(*state->_dev));
+    nm_render_program p = {0};
+    BOOL disk = state->_dev && restore(path,key,&p,state->_dev,&state->_storage);
+    if ((!disk && !nm_compile_render(&vs->_air,&fs->_air,&p)) ||
         p.dev->pci_device_id != 0x7d55 || p.dev->platform != INTEL_PLATFORM_MTL_H ||
         p.vs.base.dispatch_mode != INTEL_DISPATCH_MODE_SIMD8 || !p.fs.dispatch_16) {
         nm_render_dispose(&p);
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Unsupported Xe render pair");
     }
-    XeMTLRenderPipelineState *state = [XeMTLRenderPipelineState new];
+    // The fixed SBE layout in render_batch.h reads exactly two vec4 slots.
+    if (!disk && p.sampled) {
+        for (unsigned i=0; i<2; i++) {
+            if (p.vs.base.vue_map.varying_to_slot[VARYING_SLOT_VAR0+i] != (int)i+2 ||
+                p.fs.urb_setup[VARYING_SLOT_VAR0+i] != (int)i || p.fs.flat_inputs ||
+                !p.fs.barycentric_interp_modes) {
+                nm_render_dispose(&p);
+                return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Unsupported VUE layout");
+            }
+        }
+    }
+    if (!disk) persist(path,key,&p);
+    printf("Render ISA source=%s\n", disk ? "disk" : "compiled");
     state->_vertex = [NSData dataWithBytes:p.vs_code length:p.vs.base.base.program_size];
     state->_fragment = [NSData dataWithBytes:p.fs_code length:p.fs.base.program_size];
     state->_fsWidth = 16;
-    state->_format = desc.colorAttachments[0].pixelFormat;
-    if ([vs.name isEqualToString:@"tri_vs"] && [fs.name isEqualToString:@"tri_fs"] &&
-        !desc.colorAttachments[0].blendingEnabled && desc.rasterSampleCount == 1 &&
-        desc.colorAttachments[0].writeMask == MTLColorWriteMaskAll &&
-        (state->_program = malloc(sizeof(p)))) *state->_program = p;
+    state->_format = a.pixelFormat;
+    state->_uniforms = [vs.name isEqual:@"composite_vs"] && [fs.name isEqual:@"composite_fs"];
+    BOOL textured = state->_uniforms || ([vs.name isEqual:@"tex_vs"] && [fs.name isEqual:@"tex_fs"]);
+    BOOL triangle = [vs.name isEqual:@"tri_vs"] && [fs.name isEqual:@"tri_fs"];
+    if (((triangle && !blend && !p.sampled) || (textured && blend && p.sampled &&
+          a.pixelFormat == MTLPixelFormatBGRA8Unorm)) && desc.rasterSampleCount == 1 &&
+        a.writeMask == MTLColorWriteMaskAll && (state->_program = malloc(sizeof(p)))) *state->_program = p;
     else nm_render_dispose(&p);
+    [pipelines setObject:state forKey:identity];
     return state;
 }
 @end

@@ -27,10 +27,14 @@ for mode in 0 1; do
 done
 xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -c XeMTLDriver/IOAccel.c -o build/test-io.o
-for suite in core sync hardware lifecycle connections callbacks bringup; do
+for suite in core sync hardware lifecycle connections callbacks bringup display; do
     xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
         -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp build/test-io.o -framework IOKit -o "build/$suite-tests"
-    if [[ $suite == bringup && -n ${XE_GUC_CSS:-} ]]; then
+    if [[ $suite == display && -n ${XE_PANEL_EDID:-} ]]; then
+        "build/$suite-tests" "$XE_PANEL_EDID"
+    elif [[ $suite == bringup && -n ${XE_GUC_CSS:-} ]]; then
+        expected=$(awk '/i915\/mtl_guc_70.bin/{print $1}' ../intelxe-mtl/firmware/probe-guc.sha256)
+        [[ $(shasum -a 256 "$XE_GUC_CSS" | cut -d' ' -f1) == "$expected" ]]
         "build/$suite-tests" "$XE_GUC_CSS"
     else
         "build/$suite-tests"
@@ -51,6 +55,10 @@ xcrun clang++ "${flags[@]}" -std=c++17 tests/bringup.cpp XeGraphics/{core,hw}/*.
 leaks --atExit -- build/bringup-leaks > build/bringup-leaks.log 2>&1 || { cat build/bringup-leaks.log; exit 1; }
 grep -F '0 leaks for 0 total leaked bytes.' build/bringup-leaks.log
 
+xcrun clang++ "${flags[@]}" -std=c++17 tests/display.cpp XeFramebuffer/core/{ColorPipeline,Display,EdidAndPower}.cpp -o build/display-leaks
+leaks --atExit -- build/display-leaks > build/display-leaks.log 2>&1 || { cat build/display-leaks.log; exit 1; }
+grep -F '0 leaks for 0 total leaked bytes.' build/display-leaks.log
+
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
 source scripts/compiler.sh
 xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
@@ -69,7 +77,19 @@ codesign --verify --strict "$bundle"
 source scripts/check_metal.sh
 xcrun clang "${flags[@]}" -fobjc-arc abi/25G342/verify_metal.m \
     -framework Foundation -framework Metal -o build/verify_metal
-build/verify_metal "$bundle" 25G342
+# Fresh private directory so first compilation and cross-process reuse
+# are both observable even on a machine that has run this gate before.
+export XE_ISA_CACHE_DIR
+XE_ISA_CACHE_DIR=$(mktemp -d "$PWD/build/cache.XXXXXXXX")
+trap 'rm -rf "$XE_ISA_CACHE_DIR"' EXIT
+build/verify_metal "$bundle" 25G342 | tee build/cold.log
+build/verify_metal "$bundle" 25G342 > build/disk.log
+grep -q 'Compute ISA source=0' build/cold.log
+grep -q 'Compute ISA source=1' build/disk.log
+[[ $(grep -c 'Render ISA source=compiled' build/cold.log) == 3 ]]
+[[ $(grep -c 'Render ISA source=disk' build/disk.log) == 3 ]]
+diff <(grep SHA256= build/cold.log) <(grep SHA256= build/disk.log)
+echo "Cross-process disk cache: compute + 3 linked pairs identical"
 expect_failure() {
     local expected=$1 status=0
     shift
@@ -101,7 +121,7 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?

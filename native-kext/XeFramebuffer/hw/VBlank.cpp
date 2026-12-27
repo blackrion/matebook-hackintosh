@@ -14,8 +14,9 @@ Panel::Result VBlank::handle(XeMMIO io, Transaction &pipe, uint32_t master, uint
     if (bits != ~0u && (bits&1)) {
         auto frame = io.read(0x70040);
         io.write(iir, 1);
-        uint32_t delta = sequence ? frame-last : 1;
+        uint32_t delta = reset ? 1 : frame-last;
         if (delta && delta < 0x80000000 && ns && sequence <= UINT64_MAX-delta) {
+            reset = false;
             last = frame;
             sequence += delta;
             result = pipe.vblank(sequence, ns, expired);

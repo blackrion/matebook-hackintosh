@@ -13,7 +13,7 @@ typedef struct {
 typedef struct {
     bool (*available)(void);
     bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding [3], unsigned groups);
-    bool (*render)(const nm_render_program *, void *pixels, bool tile4);
+    bool (*render)(const nm_render_program *, void *pixels, bool tile4, const void *texture, const void *vertex, const void *clip);
     kern_return_t (*handshake)(XeIdentity *);
     kern_return_t (*exchange)(const XePacket *);
 } XeTransport;

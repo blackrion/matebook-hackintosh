@@ -232,6 +232,11 @@ static void display() {
     state.cancel();
     assert(!state.signal(&event) && !state.completed);
     assert(tx.stats().latched == 1 && !tx.stats().missed && !tx.stats().lateFence);
+    irq.rebase();
+    r[0x44200]=0x80010000;
+    r[0x44408]=1;
+    r[0x70040]=0;
+    assert(irq.handle(mmio(),tx,0x10000,3*PanelMode::frameNs)==Panel::Result::Idle && irq.count()==3);
     puts("Pipe A: PSR2, DC6 cursor exit, DC5 flip exit, 10-bit FBC blocked, IRQ latch=1 missed=0 lateFence=0");
 }
 int main() { rings(); resources(); display(); }

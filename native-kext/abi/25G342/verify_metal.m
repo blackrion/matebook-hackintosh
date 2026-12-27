@@ -160,8 +160,8 @@ int main(int argc, const char **argv) {
             Protocol *protocol = NSProtocolFromString(api);
             CHECK(cls && protocol && [NSBundle bundleForClass:cls] == bundle);
             CHECK(class_conformsToProtocol(cls, protocol));
-            NSDictionary *extra = @{@"MTLLibrary": @8, @"MTLFunction": @(sizeof(nm_air_module_t)),
-                                    @"MTLComputePipelineState": @24, @"MTLRenderPipelineState": @40};
+            NSDictionary *extra = @{@"MTLLibrary": @8, @"MTLFunction": @(sizeof(nm_air_module_t)+16),
+                                    @"MTLComputePipelineState": @24, @"MTLRenderPipelineState": @64};
             CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue] + [extra[api] unsignedIntegerValue]);
             Class cursor = class_getSuperclass(cls);
             CHECK(class_getInstanceSize(cursor) == [chain[1] unsignedIntegerValue]);
@@ -176,7 +176,7 @@ int main(int argc, const char **argv) {
         }
         // Check the actual prototype selectors against Metal as well as the DSC probes above.
         NSDictionary *subset = @{
-            @"MTLDevice": @[@"newBufferWithLength:options:", @"newTextureWithDescriptor:iosurface:plane:",
+            @"MTLDevice": @[@"newSamplerStateWithDescriptor:", @"newTextureWithDescriptor:", @"newBufferWithLength:options:", @"newTextureWithDescriptor:iosurface:plane:",
                             @"newCommandQueue", @"newLibraryWithData:error:",
                             @"newComputePipelineStateWithFunction:error:", @"newRenderPipelineStateWithDescriptor:error:"],
             @"MTLCommandQueue": @[@"commandBuffer"],
@@ -186,7 +186,7 @@ int main(int argc, const char **argv) {
             @"MTLTexture": @[@"iosurface", @"pixelFormat", @"width", @"height"],
             @"MTLComputeCommandEncoder": @[@"setComputePipelineState:", @"setBuffer:offset:atIndex:",
                                             @"dispatchThreadgroups:threadsPerThreadgroup:"],
-            @"MTLRenderCommandEncoder": @[@"setRenderPipelineState:", @"drawPrimitives:vertexStart:vertexCount:"]
+            @"MTLRenderCommandEncoder": @[@"setVertexBytes:length:atIndex:", @"setFragmentBytes:length:atIndex:", @"setFragmentTexture:atIndex:", @"setFragmentSamplerState:atIndex:", @"setRenderPipelineState:", @"drawPrimitives:vertexStart:vertexCount:"]
         };
         for (NSString *api in subset) {
             Class cls = NSClassFromString([api isEqual:@"MTLDevice"] ? @"XePrototypeDevice" :

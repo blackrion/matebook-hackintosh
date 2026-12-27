@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "DisplayPipeSync.hpp"
+#include "EdidAndPower.hpp"
 #include "../hw/Panel.hpp"
 
 namespace xe {
@@ -14,6 +15,7 @@ class Transaction {
     void *context;
     void (*signalTransactionComplete)(void *, uint64_t);
 public:
+    DisplayPower power;
     Transaction(XeMMIO io, void *ctx, void (*done)(void *, uint64_t))
         : panel(io), context(ctx), signalTransactionComplete(done) {}
     bool requestIdle(const IdleWindow &w) { return !active && sequence && panel.idle(w); }
