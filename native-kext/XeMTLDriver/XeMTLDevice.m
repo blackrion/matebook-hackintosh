@@ -19,6 +19,7 @@
 
 @interface XeMTLDevice : MTLIOAccelDevice <XeCompiler, XeDeviceFactory>
 + (instancetype)deviceWithAcceleratorPort:(io_service_t)port;
++ (id<MTLRenderPipelineState>)render:(MTLRenderPipelineDescriptor *)desc device:(id)device strict:(BOOL)strict error:(NSError **)error;
 @end
 
 // XeABI classes are DSC layout probes only. Their private destructors require
@@ -151,7 +152,7 @@ static NSData *digest(NSData *data) {
     NSData *_code;
     NSUInteger _width;
     uint8_t _layers;
-    BOOL _arguments, _array, _atomic, _ci, _mps;
+    BOOL _arguments, _array, _atomic, _ciBuffer, _ci, _mps;
     nm_intel_cs_binary_t *_kernel;
 }
 - (void)dealloc {
@@ -171,7 +172,7 @@ static NSData *digest(NSData *data) {
     NSUInteger _fsWidth;
     nm_render_program *_program, *_resolve;
     MTLPixelFormat _format;
-    NSData *_storage;
+    NSData *_storage, *_archiveKey;
     struct intel_device_info *_dev;
     uint8_t _layers;
     BOOL _analytic, _array, _uniforms, _sky, _mrt, _stencil, _maskWrite, _hdr, _quartz;
@@ -219,9 +220,11 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     return nil;
 }
 
+#include "Archive.inc"
 #include "Commands.inc"
 
 @implementation XeMTLDevice
+#include "ArchiveDevice.inc"
 + (id<MTLDevice>)xeDeviceWithLiveTransport:(BOOL)live {
     const XeTransport *transport = live ? &XePrototype : &XeOffline;
     if (live && !transport->available()) return nil;
@@ -251,7 +254,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     return [XeMTLDevice xeNewComputePipelineStateWithFunction:fn error:error];
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error {
-    return [XeMTLDevice xeNewRenderPipelineStateWithDescriptor:desc error:error];
+    return [XeMTLDevice render:desc device:self strict:NO error:error];
 }
 
 + (id<MTLLibrary>)xeNewLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
@@ -299,7 +302,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         if (quartz && ![name isEqual:@"read_surf_vert"] && ![name isEqual:@"read_surf_frag"] &&
             ![name isEqual:@"glass_background_no_bleed_lph"] && ![name isEqual:@"glass_background_sdf_lph"]) continue;
         if (mps && ![name isEqual:@"batchNormSimpleBufferCopy"] && ![name isEqual:@"batchNormSimpleBufferFillFloat"]) continue;
-        if (ci && ![name isEqual:@"convert_rgb8_to_rgba8_texture"]) continue;
+        if (ci && ![name isEqual:@"convert_rgb8_to_rgba8_texture"] && ![name isEqual:@"convert_rgb8_to_rgba8_buffer"]) continue;
         XeMTLFunction *fn = [XeMTLFunction new];
         if (fn) fn->_system = quartz || ci || mps;
         ok = name.length && !entries[name] && f->stage <= NM_AIR_STAGE_KERNEL && fn &&
@@ -334,8 +337,9 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     BOOL fc=[fn.name isEqual:@"specialize"] && kernel->_air.specialization;
     BOOL storage=array || [fn.name isEqual:@"write_2d"], reduce=[fn.name isEqual:@"slm_reduce"];
     BOOL ci=kernel->_system && [fn.name isEqual:@"convert_rgb8_to_rgba8_texture"];
+    BOOL ciBuffer=kernel->_system && [fn.name isEqual:@"convert_rgb8_to_rgba8_buffer"];
     BOOL atomic=[fn.name isEqual:@"atomic_hist"];
-    unsigned width=(storage || ci || fc)?32:64;
+    unsigned width=(storage || ci || ciBuffer || fc)?32:64;
     nm_isa_source source;
     if (!(computeCache ? nm_isa_get_specialized(kernel->_air.specialization,computeCache,&input,width,&bin,&source,msg,sizeof(msg)) :
           nm_compile_air_to_intel_cs(&kernel->_air,width,&bin,msg,sizeof(msg)))) {
@@ -348,9 +352,9 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_width = bin.simd_size;
     state->_atomic = atomic;
     state->_array = array; state->_layers=layers; state->_arguments=arguments;
-    state->_ci = ci;
+    state->_ci = ci; state->_ciBuffer = ciBuffer;
     state->_mps = kernel->_system && ([fn.name isEqual:@"batchNormSimpleBufferCopy"] || [fn.name isEqual:@"batchNormSimpleBufferFillFloat"]);
-    if ((arguments || fc || [fn.name isEqual:@"simdgroup_ops"] || [fn.name isEqual:@"vec_add"] || reduce || storage || ci || atomic || state->_mps) &&
+    if ((arguments || fc || [fn.name isEqual:@"simdgroup_ops"] || [fn.name isEqual:@"vec_add"] || reduce || storage || ci || ciBuffer || atomic || state->_mps) &&
         (reduce ? bin.shared_bytes==256 && bin.uses_barrier && bin.threads_per_tg>=2 :
                   !bin.shared_bytes && !bin.uses_barrier) && bin.num_buffers==(storage?0u:ci?2u:(fc || arguments)?1u:3u) && (state->_kernel = malloc(sizeof(bin))))
         *state->_kernel = bin;
@@ -359,6 +363,9 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
 }
 
 + (id<MTLRenderPipelineState>)xeNewRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error {
+    return [self render:desc device:nil strict:NO error:error];
+}
++ (id<MTLRenderPipelineState>)render:(MTLRenderPipelineDescriptor *)desc device:(id)device strict:(BOOL)strict error:(NSError **)error {
     XeMTLFunction *vs = (XeMTLFunction *)desc.vertexFunction;
     XeMTLFunction *fs = (XeMTLFunction *)desc.fragmentFunction;
     if (![vs isMemberOfClass:XeMTLFunction.class] || ![fs isMemberOfClass:XeMTLFunction.class] ||
@@ -403,17 +410,22 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     initCache();
     NSArray *identity = @[@4, @(NM_ISA_ABI), @(mrt), @(sky), vs->_key, fs->_key, vs.name, fs.name, @(a.pixelFormat),
                           @(blend), @(desc.rasterSampleCount), @(a.writeMask)];
-    XeMTLRenderPipelineState *state = [pipelines objectForKey:identity];
+    BOOL search=device && desc.binaryArchives.count;
+    XeMTLRenderPipelineState *state = (search || strict) ? nil : [pipelines objectForKey:identity];
     if (state) return state;
     NSData *key = digest([NSPropertyListSerialization dataWithPropertyList:identity
         format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL]);
+    NSData *record=search && !edge ? lookupArchive(desc.binaryArchives,key,device) : nil;
+    if (strict && !record) return archiveMiss(error);
     char hex[65];
     for (unsigned i=0;i<32;i++) snprintf(hex+2*i,3,"%02x",((const uint8_t *)key.bytes)[i]);
     NSString *path = [directory stringByAppendingPathComponent:[@(hex) stringByAppendingString:@".render"]];
     state = [XeMTLRenderPipelineState new];
     state->_dev = calloc(1,sizeof(*state->_dev));
     nm_render_program p = {0};
-    BOOL disk = state->_dev && restore(path,key,&p,state->_dev,&state->_storage);
+    state->_archiveKey=key;
+    BOOL disk = state->_dev && restore(record ?: readRecord(path),key,&p,state->_dev,&state->_storage);
+    if (record && !disk) return archiveMiss(error);
     nm_air_module_t fragment = fs->_air;
     nm_air_arg_t args[7];
     if (glass) {
@@ -466,7 +478,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         }
     }
     if (!disk) persist(path,key,&p);
-    printf("Render ISA source=%s\n", disk ? "disk" : "compiled");
+    printf("Render ISA source=%s\n", record ? "archive" : disk ? "disk" : "compiled");
     state->_vertex = [NSData dataWithBytes:p.vs_code length:p.vs.base.base.program_size];
     state->_fragment = [NSData dataWithBytes:p.fs_code length:p.fs.base.program_size];
     state->_fsWidth = 16;
@@ -481,7 +493,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
           a.pixelFormat == MTLPixelFormatBGRA8Unorm)) &&
         (stencil || a.writeMask == MTLColorWriteMaskAll) && (state->_program = malloc(sizeof(p)))) *state->_program = p;
     else nm_render_dispose(&p);
-    [pipelines setObject:state forKey:identity];
+    if (!record) [pipelines setObject:state forKey:identity];
     return state;
 }
 @end

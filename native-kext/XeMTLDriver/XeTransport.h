@@ -43,6 +43,7 @@ typedef struct {
 typedef struct {
     bool (*blit)(XeBinding, XeBinding, unsigned rows, bool srcTile, bool dstTile);
     bool (*available)(void);
+    bool (*convert)(const nm_intel_cs_binary_t *, XeBinding, XeBinding, unsigned pitch);
     bool (*compute)(const nm_intel_cs_binary_t *, const XeBinding[3], unsigned groups, unsigned layers, const void *indirect);
     bool (*render)(const nm_render_program *, void *pixels, bool tile4, const XeDraw *);
     kern_return_t (*handshake)(XeIdentity *);

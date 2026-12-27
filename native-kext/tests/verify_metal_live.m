@@ -15,15 +15,28 @@ static id<MTLLibrary> library(id<MTLDevice> d, NSString *name) {
     return [d newLibraryWithData:blob error:NULL];
 }
 
+static id<MTLBinaryArchive> archive;
+static id<MTLComputePipelineState> computePSO(id<MTLDevice> d,id<MTLFunction> f) {
+    if (!archive) return [d newComputePipelineStateWithFunction:f error:NULL];
+    MTLComputePipelineDescriptor *desc=[MTLComputePipelineDescriptor new];
+    desc.computeFunction=f;
+    desc.binaryArchives=@[archive];
+    uint64_t start=now();
+    id<MTLComputePipelineState> p=[d newComputePipelineStateWithDescriptor:desc
+        options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:NULL error:NULL];
+    printf("Archive direct %s %llu ns\n",f.name.UTF8String,now()-start);
+    return p;
+}
+
 static int compute(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
     id<MTLFunction> fn = [library(d, @"vec_add") newFunctionWithName:@"vec_add"];
     uint64_t start=now();
-    id<MTLComputePipelineState> p = [d newComputePipelineStateWithFunction:fn error:NULL];
+    id<MTLComputePipelineState> p = computePSO(d,fn);
     uint64_t mid=now();
-    id<XeISA> hot=(id)[d newComputePipelineStateWithFunction:fn error:NULL];
+    id<XeISA> hot=(id)computePSO(d,fn);
     uint64_t end=now();
     printf("Compute first=%llu ns hot=%llu ns\n",mid-start,end-mid);
-    CHECK(p && p.threadExecutionWidth == 16 && end-mid < 100000);
+    CHECK(p && p.threadExecutionWidth == 16 && (archive || end-mid < 100000));
     CHECK([[hot xeCode:MTLFunctionTypeKernel] isEqual:[(id<XeISA>)p xeCode:MTLFunctionTypeKernel]]);
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -145,13 +158,16 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
         a.sourceRGBBlendFactor=a.sourceAlphaBlendFactor=MTLBlendFactorSourceAlpha;
         a.destinationRGBBlendFactor=a.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
     }
+    if (archive) pd.binaryArchives=@[archive];
     uint64_t start=now();
-    id<MTLRenderPipelineState> p = [d newRenderPipelineStateWithDescriptor:pd error:NULL];
+    id<MTLRenderPipelineState> p = archive ? [d newRenderPipelineStateWithDescriptor:pd
+        options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:NULL error:NULL] :
+        [d newRenderPipelineStateWithDescriptor:pd error:NULL];
     uint64_t mid=now();
     id<XeISA> hot=(id)[d newRenderPipelineStateWithDescriptor:pd error:NULL];
     uint64_t end=now();
     printf("Render scene=%u first=%llu ns hot=%llu ns\n",scene,mid-start,end-mid);
-    CHECK(p && hot && end-mid < 100000);
+    CHECK(p && hot && (archive || end-mid < 100000));
     for (unsigned i=1;i<=2;i++) CHECK([[hot xeCode:i] isEqual:[(id<XeISA>)p xeCode:i]]);
     NSDictionary *props = @{(id)kIOSurfaceWidth:@256, (id)kIOSurfaceHeight:@256,
         (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@1024,
@@ -242,6 +258,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 #include "Wave16.inc"
 #include "Wave17.inc"
 #include "Wave18.inc"
+#include "Wave19.inc"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -252,15 +269,17 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        NSArray *stages=@[@"offline",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
+        NSArray *stages=@[@"offline",@"archive-build",@"archive-check",@"archive",@"ci-chain",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
                            @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"relay",@"mrt",@"slm",@"storage",@"sky"];
         CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
-        BOOL live = strcmp(argv[2],"offline") != 0;
+        BOOL live = strcmp(argv[2],"offline") && strcmp(argv[2],"archive-build") && strcmp(argv[2],"archive-check");
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         CHECK([bundle load]);
         id<MTLDevice> d = [(Class<XeDeviceFactory>)bundle.principalClass xeDeviceWithLiveTransport:live];
         CHECK(d);
         id<MTLCommandQueue> q = [d newCommandQueue];
+        if (!strncmp(argv[2],"archive",7)) return archiveTest(d,q,!strcmp(argv[2],"archive-build"),live);
+        if (!live || !strcmp(argv[2],"ci-chain")) CHECK(!convertRGB(d,q,live,YES));
         if (!live || !strcmp(argv[2],"constants")) CHECK(!constants(d,q,nil,live));
         if (!live || !strcmp(argv[2],"volume")) CHECK(!volumeTest(d,q,live,NO));
         if (!live || !strcmp(argv[2],"cube")) CHECK(!volumeTest(d,q,live,YES));
@@ -291,7 +310,7 @@ int main(int argc, char **argv) {
         if (!live || !strcmp(argv[2],"hdr")) CHECK(!quad(d,q,live,YES));
         if (!live || !strcmp(argv[2],"atomic")) CHECK(!histogram(d,q,live,0));
         if (!live || !strcmp(argv[2],"quartz")) CHECK(!quad(d,q,live,NO));
-        if (!live || !strcmp(argv[2],"ci")) CHECK(!convertRGB(d,q,live));
+        if (!live || !strcmp(argv[2],"ci")) CHECK(!convertRGB(d,q,live,NO));
         if (!live || !strcmp(argv[2],"relay")) CHECK(!relay(d,live));
         if (!strcmp(argv[2],"stress")) CHECK(!stress(d,live));
         if (!live || !strcmp(argv[2],"mrt")) {

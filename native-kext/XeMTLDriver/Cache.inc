@@ -39,8 +39,8 @@ typedef struct {
     uint8_t key[32];
 } RenderHeader;
 
-static void persist(NSString *path, NSData *key, const nm_render_program *p) {
-    if (!path || p->vs.base.base.program_size > 4096 || p->fs.base.program_size > 64912) return;
+static NSData *renderRecord(NSData *key, const nm_render_program *p) {
+    if (p->vs.base.base.program_size > 4096 || p->fs.base.program_size > 64912) return nil;
     RenderHeader h = {0};
     unsigned j = 0;
 #define STORE(f) h.fields[j++] = p->f;
@@ -54,15 +54,17 @@ static void persist(NSString *path, NSData *key, const nm_render_program *p) {
     [record appendBytes:p->vs_code length:p->vs.base.base.program_size];
     [record appendBytes:p->fs_code length:p->fs.base.program_size];
     [record appendData:digest(record)];
+    return record;
+}
+
+static void persist(NSString *path, NSData *key, const nm_render_program *p) {
+    if (!path) return;
+    NSData *record=renderRecord(key,p);
     if ([record writeToFile:path atomically:YES]) chmod(path.fileSystemRepresentation,0600);
 }
 
-static BOOL restore(NSString *path, NSData *key, nm_render_program *out, struct intel_device_info *dev,
+static BOOL restore(NSData *record, NSData *key, nm_render_program *out, struct intel_device_info *dev,
                     NSData *__strong *storage) {
-    struct stat st;
-    if (!path || lstat(path.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) ||
-        st.st_uid != geteuid() || (st.st_mode & 0077) || st.st_size > (off_t)sizeof(RenderHeader)+4096+64912+32) return NO;
-    NSData *record = [NSData dataWithContentsOfFile:path];
     RenderHeader h;
     if (record.length < sizeof(h)+32) return NO;
     memcpy(&h,record.bytes,sizeof(h));
@@ -90,3 +92,10 @@ static BOOL restore(NSString *path, NSData *key, nm_render_program *out, struct 
     return YES;
 }
 #undef FIELDS
+
+static NSData *readRecord(NSString *path) {
+    struct stat st;
+    if (!path || lstat(path.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) || st.st_size > (off_t)sizeof(RenderHeader)+4096+64912+32) return nil;
+    return [NSData dataWithContentsOfFile:path];
+}

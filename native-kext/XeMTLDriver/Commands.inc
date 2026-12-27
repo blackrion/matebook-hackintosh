@@ -272,21 +272,35 @@
         };
         return;
     }
+    if (k && (_state->_ci || _state->_ciBuffer)) {
+        BOOL texture = _state->_ci;
+        uint32_t params[3] = {};
+        if (_buffers[0].length - _offsets[0] >= sizeof(params))
+            memcpy(params, (uint8_t *)_buffers[0].contents + _offsets[0], sizeof(params));
+        unsigned pitch = params[1];
+        if (![self canEncode] || _slm || g.width!=2 || g.height!=256 || g.depth!=1 ||
+            t.width!=32 || t.height!=1 || t.depth!=1 || params[0]!=256 || params[2]!=1024 ||
+            (pitch!=768 && !(texture && pitch==1024)) ||
+            _buffers[1].length-_offsets[1] < 256*pitch ||
+            (texture ? (!_storage.iosurface || _storage.layers || _storage.arrayLength==4) :
+             (_storage || _buffers[2]==_buffers[1] || _buffers[2].length-_offsets[2]<262144))) {
+            self.cb.invalid=YES;
+            return;
+        }
+        self.cb.operation=^BOOL(const XeTransport *transport) {
+            XeBinding dst=texture ? (XeBinding){IOSurfaceGetBaseAddress(self->_storage.iosurface),262144,0} :
+                (XeBinding){self->_buffers[2].contents,self->_buffers[2].capacity,self->_offsets[2]};
+            XeBinding src={self->_buffers[1].contents,self->_buffers[1].capacity,self->_offsets[1]};
+            return transport->convert && transport->convert(self->_state->_kernel,dst,src,pitch);
+        };
+        return;
+    }
     if (_storage.layers || _storage.arrayLength==4 || ![self canEncode] || !k || !g.width || g.width > 65536 || g.depth != 1 ||
         g.height != (_storage ? 256 : 1) || t.width != k->local_size[0] || t.height != 1 || t.depth != 1 ||
-        !!_storage != (!k->num_buffers || _state->_ci) || (_storage && g.width != (_state->_ci ? 2 : 8)) ||
+        !!_storage != (!k->num_buffers) || (_storage && g.width != 8) ||
         (_slm && (!k->shared_bytes || k->shared_bytes + _slm > 1024))) {
         self.cb.invalid = YES;
         return;
-    }
-    if (_state->_ci) {
-        const uint32_t params[] = {256, 768, 1024};
-        if (_buffers[0].length - _offsets[0] < sizeof(params) ||
-            _buffers[1].length - _offsets[1] < 256*768 ||
-            memcmp((uint8_t *)_buffers[0].contents + _offsets[0], params, sizeof(params))) {
-            self.cb.invalid = YES;
-            return;
-        }
     }
     if (_state->_mps && g.width > 1024) { self.cb.invalid = YES; return; }
     if (!_storage)
@@ -307,8 +321,6 @@
         XeBinding bindings[3] = {};
         if (self->_storage) {
             bindings[0] = (XeBinding){IOSurfaceGetBaseAddress(self->_storage.iosurface), 262144, 0};
-            if (self->_state->_ci)
-                bindings[1] = (XeBinding){self->_buffers[1].contents, self->_buffers[1].capacity, self->_offsets[1]};
         } else
             for (unsigned i = 0, j = 0; i < 3; i++) {
                 if ((k->shared_bytes || self->_state->_atomic) && i == 1) continue;
@@ -466,6 +478,7 @@
 
 #include "Suballocate.inc"
 @implementation XePrototypeDevice
+#include "ArchiveDevice.inc"
 #include "Memory.inc"
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count {
     return count == 1 || count == 4;
@@ -620,6 +633,6 @@
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
                                                              error:(NSError **)error {
-    return [XeMTLDevice xeNewRenderPipelineStateWithDescriptor:desc error:error];
+    return [XeMTLDevice render:desc device:self strict:NO error:error];
 }
 @end

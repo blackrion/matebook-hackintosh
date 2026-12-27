@@ -42,20 +42,21 @@ static uint64_t address(unsigned i, bool mrt, unsigned target) { return BASE + t
 typedef struct { unsigned rows; bool srcTile, dstTile; } XeCopy;
 
 static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, unsigned groups,
-                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect) {
+                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect, unsigned pitch) {
     bool array=cs && !cs->num_buffers && (groups==4 || layers);
     bool arguments=cs && cs->num_buffers==1 && cs->local_size[0]==64;
     bool sampleArray=draw && draw->array;
     bool ok = false, mapped = false;
-    bool mrt = draw && draw->second, ci = cs && cs->num_buffers == 2;
-    bool storage = ci || (cs && !cs->num_buffers);
+    bool mrt = draw && draw->second, ci = pitch != 0;
+    bool storage = (ci && cs->num_buffers == 2) || (cs && !cs->num_buffers);
     bool glass = draw && draw->glassUniforms;
     const nm_render_program *resolve = draw ? draw->resolve : NULL;
     unsigned syncOffset = glass ? XeGlassSync : SYNC;
     unsigned target = (array || sampleArray) ? TEX : glass ? XeGlassTarget : resolve ? XeMSAATarget : draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
     unsigned imported = 0, count = copy || mrt || ci || sampleArray ? 2 : 1;
     // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
-    if (arguments) count=3;
+    if (ci) count=2;
+    else if (arguments) count=3;
     else if (cs && !storage && cs->num_buffers!=1) count = bindings[2].pages ? 3 : 2;
     uint32_t bo = 0;
     uint8_t *mem = NULL;
@@ -87,9 +88,10 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
             memcpy(mem+32768,bindings[0].pages,24);
             va[0]=BASE+32768;
         } else if (ci) {
-            const uint32_t params[] = {256, 768, 1024};
+            const uint32_t params[] = {256, pitch, 1024};
             memcpy(mem + 32768, params, sizeof(params));
             va[0] = BASE + 32768;
+            if (!storage) va[2] = address(0,false,target) + bindings[0].offset;
             va[1] = address(1, false, target) + bindings[1].offset;
         } else if (!storage)
             for (unsigned i = 0; i < count; i++)
@@ -103,7 +105,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
             bytes=emit_compute_grid((uint32_t *)mem,cs,BASE+VS_OFFSET,0,0,0,
                 BASE+SYNC+8,groups,layers ? 64 : 128,BASE+STATE,layers ?: 4,indirect ? BASE+SYNC+64 : 0);
         } else bytes = emit_compute_batch((uint32_t *)mem, cs, BASE + VS_OFFSET, va[0], va[1], va[2],
-                                   BASE + SYNC + 8, groups, storage ? SIDE : 1, storage ? BASE + STATE : 0);
+                                   BASE + SYNC + 8, groups, (storage || ci) ? SIDE : 1, storage ? BASE + STATE : 0);
     } else {
         memcpy(mem + VS_OFFSET, render->vs_code, render->vs.base.base.program_size);
         memcpy(mem + FS_OFFSET, render->fs_code, render->fs.base.program_size);
@@ -213,6 +215,15 @@ unlock:
     return ok;
 }
 
+static bool convert(const nm_intel_cs_binary_t *c, XeBinding dst, XeBinding src, unsigned pitch) {
+    if (!c->validated || c->scratch_bytes || c->push_size || !c->uses_inline_data ||
+        (c->num_buffers!=2 && c->num_buffers!=3) || c->binary_size>STATE-VS_OFFSET ||
+        c->prog_offset>=c->binary_size || c->local_size[0]!=32 ||
+        c->local_size[1]!=1 || c->local_size[2]!=1) return false;
+    XeBinding pair[]={dst,src};
+    return submit(c,pair,2,NULL,false,NULL,NULL,0,NULL,pitch);
+}
+
 static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups, unsigned layers, const void *indirect) {
     bool ci = c->num_buffers == 2;
     if (!groups || groups > 65536 || !c->binary_size || c->binary_size > (ci ? STATE - VS_OFFSET : 4096) ||
@@ -221,7 +232,7 @@ static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigne
         (c->num_buffers ? (!c->uses_inline_data || (!ci && c->num_buffers != 3 && c->num_buffers != 1)) : (groups != 8 && groups != 4 && !(groups==2 && (layers==6 || layers==8)))) || c->push_size ||
         c->local_size[0] != (c->num_buffers == 3 || (c->num_buffers==1 && groups==64) ? 64u : 32u) || c->local_size[1] != 1 || c->local_size[2] != 1)
         return false;
-    return submit(c, b, groups, NULL, false, NULL, NULL, layers, indirect);
+    return submit(c, b, groups, NULL, false, NULL, NULL, layers, indirect,0);
 }
 
 static bool render(const nm_render_program *p, void *pixels, bool tiled, const XeDraw *d) {
@@ -241,7 +252,7 @@ static bool render(const nm_render_program *p, void *pixels, bool tiled, const X
         return false;
     XeBinding target[] = {{pixels, d->hdr ? 2*RT_BYTES : RT_BYTES, 0},
                           {d->array ? (void *)d->texture : d->second, d->layers ? 131072u : RT_BYTES, 0}};
-    return submit(NULL, target, 0, p, tiled, d, NULL,0,NULL);
+    return submit(NULL, target, 0, p, tiled, d, NULL,0,NULL,0);
 }
 
 static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
@@ -249,12 +260,12 @@ static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
         a.length<rows*1024 || b.length<rows*1024 || a.pages==b.pages) return false;
     XeBinding pair[] = {a,b};
     XeCopy layout = {rows,src,dst};
-    return submit(NULL,pair,0,NULL,false,NULL,&layout,0,NULL);
+    return submit(NULL,pair,0,NULL,false,NULL,&layout,0,NULL,0);
 }
 
 static bool offline(void) { return false; }
 const XeTransport XeOffline = {.available = offline};
-const XeTransport XePrototype = {.available = available, .blit = blit, .compute = compute, .render = render};
+const XeTransport XePrototype = {.available = available, .blit = blit, .convert = convert, .compute = compute, .render = render};
 
 static bool standardAvailable(void) {
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGraphics"));

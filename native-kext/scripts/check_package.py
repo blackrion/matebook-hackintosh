@@ -7,6 +7,7 @@ import sys
 
 ext = Path(sys.argv[1]) / "System/Library/Extensions"
 stage = Path(sys.argv[2])
+mode = {"0": False, "1": True}[sys.argv[3]]
 
 
 def info(directory):
@@ -52,8 +53,10 @@ for name, providers in {
                   if name == "XeGraphics" else
                   "vbl_miss steady_miss late_prod psr2_entries fbc_active bpc10_active")
         image = binary.read_bytes()
-        if any(field.encode() + b"\0" not in image for field in ["XeCounters", *fields.split()]):
+        if any(field.encode() + b"\0" not in image for field in fields.split()):
             sys.exit("Missing XeCounters dictionary fields in " + name)
-        if b"__ZN12OSSerializer9forTarget" not in subprocess.check_output(["nm", "-ju", binary]):
-            sys.exit("Missing XeCounters serializer in " + name)
+        # The registration code is compiled out of the guarded start path.
+        serializer = b"__ZN12OSSerializer9forTarget" in subprocess.check_output(["nm", "-ju", binary])
+        if serializer != mode or (b"XeCounters\0" in image) != mode:
+            sys.exit("XeCounters registration disagrees with START in " + name)
     print(name, "verified", len(expected), "exact KDK dependencies")

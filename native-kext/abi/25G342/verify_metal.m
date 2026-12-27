@@ -161,7 +161,7 @@ int main(int argc, const char **argv) {
             CHECK(cls && protocol && [NSBundle bundleForClass:cls] == bundle);
             CHECK(class_conformsToProtocol(cls, protocol));
             NSDictionary *extra = @{@"MTLLibrary": @8, @"MTLFunction": @(sizeof(nm_air_module_t)+32+sizeof(nm_specialization)),
-                                    @"MTLComputePipelineState": @32, @"MTLRenderPipelineState": @80};
+                                    @"MTLComputePipelineState": @32, @"MTLRenderPipelineState": @88};
             CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue] + [extra[api] unsignedIntegerValue]);
             Class cursor = class_getSuperclass(cls);
             CHECK(class_getInstanceSize(cursor) == [chain[1] unsignedIntegerValue]);

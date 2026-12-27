@@ -13,15 +13,17 @@ kernel_flags=( "${flags[@]}" -std=c++17 -mkernel -fapple-kext -fno-exceptions -f
         -DKERNEL -nostdinc -isystem "$sdk/System/Library/Frameworks/Kernel.framework/Headers" \
         -isystem "$(clang -print-resource-dir)/include" -Iabi/25G342)
 for mode in 0 1; do
+    # The platform gate requires the disabled x86_64 leaf to be xor/ret.
     out=build
-    if [[ $mode == 1 ]]; then out=build/isolated; fi
+    leaf=(-momit-leaf-frame-pointer)
+    if [[ $mode == 1 ]]; then out=build/isolated; leaf=(-mno-omit-leaf-frame-pointer); fi
     mkdir -p "$out"
     echo "XE_ALLOW_LIVE_HW_START=$mode"
     for n in XeGraphics XeFramebuffer; do
         for file in "$n"/{core,hw}/*.cpp; do
             xcrun clang++ "${kernel_flags[@]}" -DXE_ALLOW_LIVE_HW_START=$mode -c "$file" -o "$out/$(basename "$file" .cpp).o"
         done
-        xcrun clang++ "${kernel_flags[@]}" -DXE_ALLOW_LIVE_HW_START=$mode -S "$n/$n.cpp" -o "$out/$n.s"
+        xcrun clang++ "${kernel_flags[@]}" -DXE_ALLOW_LIVE_HW_START=$mode "${leaf[@]}" -S "$n/$n.cpp" -o "$out/$n.s"
     done
     python3 -B abi/25G342/verify.py "$K" "$out"
 done
@@ -73,6 +75,7 @@ leaks --atExit -- build/display-leaks > build/display-leaks.log 2>&1 || { cat bu
 grep -F '0 leaks for 0 total leaked bytes.' build/display-leaks.log
 
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
+source scripts/check_surfaces.sh
 source scripts/compiler.sh
 xxd -i < build/msaa4x.metallib > build/resolve.inc
 xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
@@ -126,8 +129,20 @@ build/verify_metal_live "$bundle" offline | tee build/advanced-cold.log
 build/verify_metal_live "$bundle" offline > build/advanced-hot.log
 [[ $(grep -c 'Render ISA source=compiled' build/advanced-cold.log) -ge 4 ]]
 [[ $(grep -c 'Render ISA source=disk' build/advanced-hot.log) == 17 ]]
-[[ $(grep -c 'Compute ISA source=1' build/advanced-hot.log) == 14 ]]
+test "$(grep -c 'Compute ISA source=1' build/advanced-hot.log)" -eq 16
 grep -q 'SkyLight PSO memory hit' build/advanced-hot.log
+
+# Separate processes and empty cache directories. Strict hits must never
+# consult the ordinary memory or disk pipeline caches.
+export XE_ARCHIVE_PATH="$XE_ISA_CACHE_DIR/pipelines.xe"
+mkdir -m 700 "$XE_ISA_CACHE_DIR"/{cold,strict}
+XE_ISA_CACHE_DIR="$XE_ISA_CACHE_DIR/cold" build/verify_metal_live "$bundle" archive-build | tee build/archive-cold.log
+test "$(grep -c 'Compute ISA source=0' build/archive-cold.log)" -eq 3
+grep -q 'Render ISA source=compiled' build/archive-cold.log
+XE_ISA_CACHE_DIR="$XE_ISA_CACHE_DIR/strict" build/verify_metal_live "$bundle" archive-check | tee build/archive-check.log
+grep -q 'Render ISA source=archive' build/archive-check.log
+if grep -E 'Compute ISA source=|Render ISA source=(disk|compiled)' build/archive-check.log; then exit 1; fi
+test -z "$(ls -A "$XE_ISA_CACHE_DIR/strict")"
 
 # Only the explicitly requested hardware gate opens the prototype service.
 if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
@@ -146,10 +161,15 @@ if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
         build/verify_metal_live "$bundle" "$1" "$service" || producer=$?
         wait "$consumer" && [[ $producer == 0 ]]
     )
-    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass constants array indirect heap volume cube arguments sdf; do
+    for stage in compute render tile4 ipc-render ipc-tile4 tex_blend ubo mrt slm storage sky hdr atomic quartz ci relay stress msaa simd16 simd32 glass constants array indirect heap volume cube arguments sdf archive ci-chain; do
         status=0
         if [[ $stage == ipc-* ]]; then
             cross_process "${stage#ipc-}" || status=$?
+        elif [[ $stage == archive ]]; then
+            (cd native-kext && XE_ISA_CACHE_DIR="$XE_ISA_CACHE_DIR/strict" build/verify_metal_live "$bundle" archive) > "$out/archive.log" 2>&1 || status=$?
+            cat "$out/archive.log"
+            if grep -E 'Compute ISA source=|Render ISA source=(disk|compiled)' "$out/archive.log"; then status=1; fi
+            test -z "$(ls -A "$XE_ISA_CACHE_DIR/strict")" || status=1
         elif [[ $stage == simd* ]]; then
             (cd native-kext && INTEL_SIMD_DEBUG="cs${stage#simd}" \
                 build/verify_metal_live "$bundle" "$stage") || status=$?

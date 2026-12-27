@@ -112,7 +112,7 @@ static int quad(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL hdr) {
     return 0;
 }
 
-static int convertRGB(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
+static int convertRGB(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL chain) {
     id<MTLLibrary> lib=library(d,@"/System/Library/Frameworks/CoreImage.framework/Resources/default.metallib");
     id<MTLFunction> f=[lib newFunctionWithName:@"convert_rgb8_to_rgba8_texture"];
     id<MTLComputePipelineState> p=[d newComputePipelineStateWithFunction:f error:NULL];
@@ -123,11 +123,28 @@ static int convertRGB(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
     uint8_t *bytes=rgb.contents;
     for (unsigned i=0;i<65536;i++) for (unsigned c=0;c<3;c++)
         bytes[3*i+c]=(i%256)*37+(i/256)*13+c*79+((i%256)^(i/256))*c;
+    id<MTLBuffer> intermediate=nil;
+    if (chain) {
+        id<MTLFunction> buffer=[lib newFunctionWithName:@"convert_rgb8_to_rgba8_buffer"];
+        id<MTLComputePipelineState> first=[d newComputePipelineStateWithFunction:buffer error:NULL];
+        intermediate=[d newBufferWithLength:262144 options:0];
+        CHECK(first && intermediate);
+        id<MTLCommandBuffer> pass=[q commandBuffer];
+        id<MTLComputeCommandEncoder> encoder=[pass computeCommandEncoder];
+        [encoder setComputePipelineState:first];
+        [encoder setBuffer:params offset:0 atIndex:0];
+        [encoder setBuffer:rgb offset:0 atIndex:1];
+        [encoder setBuffer:intermediate offset:0 atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake(2,256,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [encoder endEncoding];
+        CHECK(!finish(d,pass,live));
+        ((uint32_t *)params.contents)[1]=1024;
+    }
     id<MTLCommandBuffer> cb=[q commandBuffer];
     id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
     [e setComputePipelineState:p];
     [e setBuffer:params offset:0 atIndex:0];
-    [e setBuffer:rgb offset:0 atIndex:1];
+    [e setBuffer:intermediate ?: rgb offset:0 atIndex:1];
     [e setTexture:dst atIndex:0];
     [e dispatchThreadgroups:MTLSizeMake(2,256,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     [e endEncoding];
@@ -136,10 +153,17 @@ static int convertRGB(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
     CHECK(!IOSurfaceLock(dst.iosurface,kIOSurfaceLockReadOnly,NULL));
     const uint32_t *out=IOSurfaceGetBaseAddress(dst.iosurface);
     unsigned exact=0;
-    for (unsigned i=0;i<65536;i++)
-        exact+=out[i]==(0xff000000u | bytes[3*i]<<16 | bytes[3*i+1]<<8 | bytes[3*i+2]);
+    for (unsigned i=0;i<65536;i++) {
+        uint32_t expected=0xff000000u;
+        for (unsigned c=0;c<3;c++) {
+            unsigned j=3*(i%256)+c;
+            unsigned value=!chain ? bytes[3*i+c] : j%4==3 ? 255 : bytes[768*(i/256)+3*(j/4)+j%4];
+            expected |= value<<(16-8*c);
+        }
+        exact+=out[i]==expected;
+    }
     CHECK(!IOSurfaceUnlock(dst.iosurface,kIOSurfaceLockReadOnly,NULL));
-    printf("CoreImage RGB8 to BGRA8 exact %u/65536\n",exact);
+    printf("CoreImage RGB8 %sto BGRA8 exact %u/65536\n",chain?"via RGBA8 ":"",exact);
     CHECK(exact==65536);
     return 0;
 }

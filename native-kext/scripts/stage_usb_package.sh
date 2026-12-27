@@ -5,27 +5,32 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 K=/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk
-[[ $(sw_vers -buildVersion) == 25G342 && $(uname -m) == x86_64 ]]
-out=/tmp/native-kext-usb-stage
+[[ $(sw_vers -buildVersion) == 25G342 && $(uname -m) == x86_64 ]] || exit 1
+mode=${XE_STAGE_ALLOW_START-0}
+case "$mode" in
+    0) build=build; out=/tmp/native-kext-usb-stage ;;
+    1) build=build/isolated; out=/tmp/native-kext-usb-stage-isolated ;;
+    *) echo "XE_STAGE_ALLOW_START must be 0 or 1" >&2; exit 2 ;;
+esac
 tmp=$(mktemp -d /tmp/native-kext-usb-stage.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 for item in XeGraphics.kext XeFramebuffer.kext XeMTLDriver.bundle; do
-    src=build/isolated/$item
+    src="$build/$item"
     if [[ $item == *.bundle ]]; then src=build/$item; fi
-    [[ -d $src && ! -L $src && -z $(find "$src" -type l -print -quit) ]]
+    [[ -d $src && ! -L $src && -z $(find "$src" -type l -print -quit) ]] || exit 1
     cp -R "$src" "$tmp/"
     if [[ $item == *.kext ]]; then
         codesign --force --sign - "$tmp/$item"
     fi
     codesign -v --strict "$tmp/$item"
 done
-python3 -B scripts/check_package.py "$K" "$tmp"
-python3 -B abi/25G342/verify.py "$K" build/isolated "$tmp"
+python3 -B scripts/check_package.py "$K" "$tmp" "$mode"
+python3 -B abi/25G342/verify.py "$K" "$build" "$tmp"
 bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
-cat >"$tmp/REVIEW.txt" <<'LIST'
-25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=1
-Stage 1.3q 仅供离线审查。当前禁止引导，未验证真实设备启动。
+echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
+cat >>"$tmp/REVIEW.txt" <<'LIST'
+Stage 1.3r 仅供离线审查。当前禁止引导，未验证真实设备启动。
 [ ] 复测 3D/Cube、A64 ArgumentEncoder 与 QuartzCore SDF。核实 Pipe B HPD、EDID、断连时 Pipe A 帧节奏。
 [ ] 确认 10-bit 禁用 FBC、PSR2 选择更新与 FBC 互斥。8-bit 仅为仿真候选，不可直接启用。
 [ ] 独立 XeGraphics 复测特化、数组、间接提交及共享堆。验证 DMA 停止后回收、GuC 重建与无辜队列重放。

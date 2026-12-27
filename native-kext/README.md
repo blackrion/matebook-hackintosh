@@ -1,4 +1,4 @@
-# Stage 1.3q · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# Stage 1.3r · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
@@ -8,6 +8,54 @@ KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。�
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。
+
+## 1.3r · Wave 19 · 二进制归档、CoreImage 串联与共享资源回收
+
+2026-12-27 在 25G342、8086:7D55 上分段运行构建和测试。真机使用 XeMTLDriver 原型工厂、
+标准 Metal 描述符和现役 IntelXe type 0。每次提交的 fence 超时为 2 秒。复测命令如下。
+
+```sh
+# 仅适用于本次已核实的历史粘滞位。不要自动采纳未知故障位。
+XE_METAL_LIVE=1 NM_EXPECT_DISPATCH_FAULTS=0x22 native-kext/scripts/verify_abi_and_build.sh
+native-kext/scripts/stage_usb_package.sh
+native-platform/scripts/verify_native_all.sh
+```
+
+[归档测试](tests/Wave19.inc) 用新缓存冷编译，序列化后在另一进程用空缓存和
+`MTLPipelineOptionFailOnBinaryArchiveMiss` 创建管线。检查格式错配、特化缺项、损坏文件、
+普通缓存无写入和编译日志。下表是单次 add 与首次直载调用耗时，均不含创建描述符、
+序列化、归档打开（另计 0.328 ms）和 GPU 执行。非稳态基准。
+
+| 管线 | 冷编译 ms | 直载 ms | 真机逐位匹配 |
+|---|---:|---:|---:|
+| vec_add | 3.502 | 0.246 | 4096/4096 |
+| tri_vs + tri_fs，BGRA8 | 2.542 | 0.453 | 65536/65536 |
+| specialize 0 | 2.003 | 0.291 | 65536/65536 |
+| specialize 1 | 1.850 | 0.484 | 65536/65536 |
+
+[归档格式](XeMTLDriver/Archive.inc) 限本驱动、7D55、25G342 和当前 ISA ABI。仅使用可信的
+本用户私有文件。SHA-256 检查损坏，不认证来源。计算支持上表入口，渲染限已有单采样路径。
+不支持任意 Metal 库、系统归档互换、反射或多采样 resolve 归档。
+
+[CoreImage](tests/Wave14.inc) 校验系统 default.metallib 的完整散列。两个 CCS0 提交依次运行
+`convert_rgb8_to_rgba8_buffer` 与 `convert_rgb8_to_rgba8_texture`，第二次直接读取同一个
+MTLBuffer，按 1024 字节行距将 RGBA 字节流分成 RGB 三元组。独立 CPU 参考包含跨像素的
+alpha。BGRA8 IOSurface 65536/65536，位差 0。未覆盖 CIContext 全图执行。
+
+[共享资源仿真](XeGraphics/core/SurfaceSessions.hpp) 每连接导入一个已授权的 IOSurface ID。
+三客户端并发导入和读写竞争，共享读、互斥写。任一端点先关闭立即撤销该连接，保留在途引用到
+fence 退休。ASan + UBSan、TSan 各 1000 轮无报告，leaks 独立 1000 轮为 0 字节。
+只覆盖离线 Session 模型，尚未签收真实跨进程授权、崩溃后的 DMA 停止或独立 Kext 运行。
+
+两模式均为 MH_KEXT_BUNDLE，2868/2868 槽，零纯虚引用。XeGraphics / XeFramebuffer 的
+KDK 导入分别为 714 / 398 和 731 / 410。31 段真机回归通过，动态依赖白名单通过。
+stall / hang / missed_irq / dispatch_faults 保持 0 / 1 / 0 / 0x22，逐段增量全零。
+粘滞位不排除同位重触发。仓库单测 7/7。
+
+默认包 `/tmp/native-kext-usb-stage/` 的 REVIEW 首行标记 START=0，两个 start 均为
+`xorl %eax, %eax` 和 `retq`。仅显式 `XE_STAGE_ALLOW_START=1` 才从 build/isolated
+打包到 `/tmp/native-kext-usb-stage-isolated/`，不会覆盖默认包。两者均禁止引导。
+跨模块复核图形、平台、媒体包 verified，输入包因 FLMHKeyboard.kext 清单失败，总检未通过。
 
 ## 1.3q · Wave 18 · 体积纹理、立方体、A64 与解析 SDF
 
@@ -494,7 +542,7 @@ native-kext/scripts/verify_abi_and_build.sh
 native-kext/scripts/stage_usb_package.sh
 ```
 
-第二条只在 `/tmp` 暂存。读取 `build/isolated` 的两份 Kext 与 `build` 的插件。
+第二条只在 `/tmp` 暂存。默认读取 `build` 的两份禁用启动的 Kext 与插件。
 检查副本的 Bundle ID、KDK 各声明提供者的精确 CFBundleVersion、签名、启动分支、
 导入、全部虚表、禁用符号和动态依赖。输出 `/tmp/native-kext-usb-stage/` 下的三个包、
 `SHA256SUMS` 和 `REVIEW.txt`。重复运行会保留旧包。Kext 为 ad hoc 签名。

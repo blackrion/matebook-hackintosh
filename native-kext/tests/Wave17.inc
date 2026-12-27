@@ -26,10 +26,10 @@ static int constants(id<MTLDevice>d,id<MTLCommandQueue>q,id<MTLHeap>h,BOOL live)
     for (unsigned alt=0;alt<2;++alt) @autoreleasepool {
         id<MTLFunction> f=variant(lib,@"specialize",alt);
         CHECK(f);
-        id<MTLComputePipelineState> p=[d newComputePipelineStateWithFunction:f error:NULL];
+        id<MTLComputePipelineState> p=computePSO(d,f);
         CHECK(p);
         NSData *hash=[(id<XeISA>)p xeHash:MTLFunctionTypeKernel];
-        id<XeISA> hot=(id)[d newComputePipelineStateWithFunction:variant(lib,@"specialize",alt) error:NULL];
+        id<XeISA> hot=(id)computePSO(d,variant(lib,@"specialize",alt));
         CHECK(hash.length==32 && ![first isEqual:hash] && [[hot xeHash:MTLFunctionTypeKernel] isEqual:hash]);
         first=hash;
         printf("FC %u SHA256=",alt);
