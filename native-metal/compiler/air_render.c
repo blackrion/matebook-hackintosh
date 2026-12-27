@@ -1205,6 +1205,46 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             unsigned binding = textures[op->op0];
             nir_def *dynamic = !binding && a && a->bit_size == 64 && a->num_components == 1 &&
                 strstr(name,"texture_") ? nir_u2u32(b,a) : NULL;
+            bool cube_write = !strcmp(name,"air.write_texture_cube.v4f32");
+            if (cs && binding && r && z && op->count==5u+cube_write &&
+                (cube_write || !strcmp(name,"air.write_texture_3d.v4f32"))) {
+                nir_def *color=v[op->ids[2+cube_write]], *lod=v[op->ids[3+cube_write]];
+                if (!color || !lod || r->num_components!=(cube_write ? 2 : 3) || color->num_components!=4) return NULL;
+                nir_def *xyz=cube_write ? nir_vec3(b,nir_channel(b,r,0),nir_channel(b,r,1),z) : r;
+                nir_def *zero=nir_imm_int(b,0);
+                nir_image_store(b,nir_imm_int(b,binding),nir_pad_vector(b,xyz,4),zero,color,lod,
+                    .image_dim=cube_write ? GLSL_SAMPLER_DIM_2D : GLSL_SAMPLER_DIM_3D,
+                    .image_array=cube_write,.src_type=nir_type_float32);
+                continue;
+            }
+            bool cube_read = !strcmp(name,"air.read_texture_cube.v4f32");
+            if (!vs && binding && op->count==6 && z &&
+                (cube_read || !strcmp(name,"air.read_texture_3d.v4f32"))) {
+                nir_def *extra=v[op->ids[3]], *lod=v[op->ids[4]];
+                if (!extra || !lod || z->num_components!=(cube_read ? 2 : 3) ||
+                    extra->num_components!=(cube_read ? 1 : 3)) return NULL;
+                // Cube integer fetches use a second 2D-array view of the same six faces.
+                if (cube_read && (standalone || binding!=1 || program->dual_texture)) return NULL;
+                nir_def *xyz=cube_read ? nir_vec3(b,nir_channel(b,z,0),nir_channel(b,z,1),extra) : nir_iadd(b,z,extra);
+                agg[op->dst_val].field[0]=nir_build_tex(b,nir_texop_txf,.texture_index=binding+cube_read,
+                    .dim=cube_read ? GLSL_SAMPLER_DIM_2D : GLSL_SAMPLER_DIM_3D,.is_array=cube_read,
+                    .coord=xyz,.lod=lod,.dest_type=nir_type_float32);
+                program->sampled=true;
+                continue;
+            }
+            if (!vs && !strcmp(name,"air.sample_texture_cube.v4f32")) {
+                if (op->count!=7 || !binding || !samplers[op->op1] || samplers[op->op1]>16 ||
+                    !z || z->num_components!=3) return NULL;
+                for (unsigned j=3;j<7;j++) {
+                    const nm_bc_value_t *c=m->values+op->ids[j];
+                    if (!c->is_const || c->const_i64) return NULL;
+                }
+                agg[op->dst_val].field[0]=nir_build_tex(b,nir_texop_tex,.texture_index=binding,
+                    .sampler_index=samplers[op->op1]-1,.dim=GLSL_SAMPLER_DIM_CUBE,
+                    .coord=z,.dest_type=nir_type_float32);
+                program->sampled=true;
+                continue;
+            }
             bool gather_array = !strcmp(name,"air.gather_texture_2d_array.v4f32") ||
                 !strcmp(name,"air.gather_texture_2d_array.s.v4i32") || !strcmp(name,"air.gather_texture_2d_array.u.v4i32");
             if (cs && (binding || dynamic) && op->count == 7u+gather_array && z && r && r->bit_size == 64 &&
@@ -1302,7 +1342,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                                  !strcmp(name,"air.sample_texture_2d_array.u.v4i32"));
             bool array = standalone && !strcmp(name,"air.sample_texture_1d_array.v4f32");
             bool one = array || (standalone && !strcmp(name,"air.sample_texture_1d.v4f32"));
-            bool three = standalone && (!strcmp(name,"air.sample_texture_3d.v4f16") ||
+            bool three = !vs && (!strcmp(name,"air.sample_texture_3d.v4f16") ||
                                          !strcmp(name,"air.sample_texture_3d.v4f32"));
             if (!one && !three && !array2 && !(cs && (!strcmp(name,"air.sample_texture_2d.u.v4i32") || !strcmp(name,"air.sample_texture_2d.s.v4i32"))) && strcmp(name,"air.sample_texture_2d.v4f32") && strcmp(name,"air.sample_texture_2d.v4f16")) {
                 res = math_call(b,name,op->count,a,r,z);

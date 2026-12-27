@@ -1257,12 +1257,50 @@ arguments: ;
                                       md_is_str(d, name, "texture2d<half, write>") ||
                                       md_is_str(d, name, "texture2d<half, sample>") ||
                                       md_is_str(d, name, "texture1d_array<float, sample>") ||
+                                      md_is_str(d, name, "texture3d<float, write>") ||
+                                      md_is_str(d, name, "texture3d<float, read>") ||
+                                      md_is_str(d, name, "texturecube<float, write>") ||
+                                      md_is_str(d, name, "texturecube<float, read>") ||
+                                      md_is_str(d, name, "texturecube<float, sample>") ||
                                       md_is_str(d, name, "texture3d<half, sample>") ||
                                       md_is_str(d, name, "texture3d<float, sample>") ||
                                       md_is_str(d, name, "texture1d<float, sample>"))) ||
                                     (arg.kind == NM_ARG_SAMPLER && md_is_str(d, name, "sampler"));
                 } else if (md_is_str(d, tok, "air.buffer") || md_is_str(d,tok,"air.indirect_buffer")) {
                     arg.kind = NM_ARG_BUFFER;
+                    arg.indirect_buffer = md_is_str(d,tok,"air.indirect_buffer");
+                } else if (arg.indirect_buffer && j+1 < an->ref_count &&
+                           (md_is_str(d,tok,"air.struct_type_info") || md_is_str(d,tok,"air.buffer_size") ||
+                            md_is_str(d,tok,"air.arg_type_align_size"))) {
+                    uint32_t ref = d->md_refs[an->ref_start+j+1];
+                    int64_t value;
+                    if (md_is_str(d,tok,"air.struct_type_info")) {
+                        if (!ref || ref>d->md_count) return false;
+                        const md_node_t *fields = d->md+ref-1;
+                        // Reflect flat AIR64 argument records. Leave nested layouts opaque.
+                        if (fields->kind!=MD_NODE || fields->ref_count%7 || fields->ref_count>28) continue;
+                        for (unsigned k=0;k<fields->ref_count;k+=7) {
+                            const uint32_t *f=d->md_refs+fields->ref_start+k;
+                            int64_t off,size,id;
+                            if (!md_get_i64(d,f[0],&off) || !md_get_i64(d,f[1],&size) ||
+                                !md_is_str(d,f[5],"air.indirect_argument") || !f[6] || f[6]>d->md_count) break;
+                            const md_node_t *field=d->md+f[6]-1;
+                            const uint32_t *info=d->md_refs+field->ref_start;
+                            if (field->kind!=MD_NODE || field->ref_count<4 ||
+                                !md_is_str(d,info[2],"air.location_index") || !md_get_i64(d,info[3],&id) ||
+                                off<0 || off>UINT32_MAX || size<=0 || size>UINT32_MAX || id<0 || id>UINT32_MAX ||
+                                !(md_is_str(d,info[1],"air.buffer") || md_is_str(d,info[1],"air.indirect_constant"))) break;
+                            arg.fields[k/7].offset=off;
+                            arg.fields[k/7].size=size;
+                            arg.fields[k/7].id=id;
+                            arg.fields[k/7].pointer=md_is_str(d,info[1],"air.buffer");
+                            arg.field_count++;
+                        }
+                        if (arg.field_count!=fields->ref_count/7) arg.field_count=0;
+                    } else if (md_get_i64(d,ref,&value) && value>=0 && value<=UINT32_MAX) {
+                        if (md_is_str(d,tok,"air.buffer_size")) arg.buffer_size=value;
+                        if (md_is_str(d,tok,"air.arg_type_align_size")) arg.buffer_align=value;
+                    }
                 } else if (md_is_str(d,tok,"air.thread_index_in_quadgroup")) {
                     arg.kind = NM_ARG_QUAD_LANE;
                 } else if (md_is_str(d,tok,"air.quadgroup_index_in_threadgroup")) {

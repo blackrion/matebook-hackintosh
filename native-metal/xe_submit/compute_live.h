@@ -26,12 +26,17 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
     bool fill = argc == 3 && !strcmp(argv[1],"--mps-fill");
     bool mps = fill || (argc == 3 && !strcmp(argv[1],"--mps-copy"));
     bool stack = argc == 3 && !strcmp(argv[1],"--stack");
-    bool offline = argc == 3 && !strcmp(argv[1],(reduce || histogram) ? "--offline" : "--check-dispatch");
-    bool dispatch = (offline && !reduce && !histogram) || (argc == 3 && !strcmp(argv[1],"--dispatch"));
+#ifdef NM_ARGBUF
+    const bool argbuf = true;
+#else
+    const bool argbuf = false;
+#endif
+    bool offline = argc == 3 && !strcmp(argv[1],(argbuf || reduce || histogram) ? "--offline" : "--check-dispatch");
+    bool dispatch = (offline && !argbuf && !reduce && !histogram) || (argc == 3 && !strcmp(argv[1],"--dispatch"));
 #ifdef NM_SIMDGROUP
     const char *entry = "simdgroup_ops";
 #else
-    const char *entry = histogram ? "atomic_hist" : reduce ? "slm_reduce" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
+    const char *entry = argbuf ? "arg_scale" : histogram ? "atomic_hist" : reduce ? "slm_reduce" : fill ? "batchNormSimpleBufferFillFloat" : mps ? "batchNormSimpleBufferCopy" : dispatch ? "dispatch_visible" : stack ? "stack_switch" : "vec_add";
 #endif
     const char *path = (argc > 1) ? argv[argc-1] : "/tmp/native-metal-proto/vec_add.metallib";
     enum { N = 4096 };
@@ -44,9 +49,12 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
         VA_BATCH    = 0x00200000ull,
         VA_SYNC     = 0x00300000ull,
         VA_A        = 0x01000000ull,
-        VA_B        = 0x02000000ull,
-        VA_C        = 0x03000000ull,
     };
+    // Distinct high words make accidental A32 truncation observable.
+    const uint64_t VA_B = argbuf ? 0x102000000ull : 0x02000000ull;
+    const uint64_t VA_C = argbuf ? 0x203000000ull : 0x03000000ull;
+    struct args { uint64_t src, dst; uint32_t count; float scale; };
+    _Static_assert(sizeof(struct args)==24 && _Alignof(struct args)==8,"AIR64 Args");
 
     // 1. Load .metallib -> decode AIR -> compile NIR -> Intel Xe-LPG 12.70 ISA
     FILE *fp = fopen(path, "rb");
@@ -75,6 +83,18 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
     if (!nm_air_bc_decode(fn->bitcode, fn->bitcode_size, fn->name, &mod, err, sizeof(err))) {
         fprintf(stderr, "AIR decode failed: %s\n", err);
         nm_metallib_dispose(&lib); free(fbuf); return 1;
+    }
+    if (argbuf) {
+        const nm_air_arg_t *a=mod.args;
+        if (mod.arg_count!=2 || !a->indirect_buffer || a->buffer_index || a->writable ||
+            a->buffer_size!=sizeof(struct args) || a->buffer_align!=_Alignof(struct args) ||
+            a->field_count!=4 || mod.args[1].kind!=NM_ARG_THREAD_POSITION_IN_GRID) return 1;
+        const unsigned offsets[]={offsetof(struct args,src),offsetof(struct args,dst),
+                                  offsetof(struct args,count),offsetof(struct args,scale)};
+        for (unsigned i=0;i<4;i++)
+            if (a->fields[i].id!=i || a->fields[i].offset!=offsets[i] ||
+                a->fields[i].pointer!=(i<2) || a->fields[i].size!=(i<2 ? 8u : 4u)) return 1;
+        printf("AIR64 Args buffer(0) size=24 align=8 offsets=0,8,16,20 src=%llx dst=%llx\n",VA_B,VA_C);
     }
     if (mps && !mps_contract(&mod,fill)) return 1;
     nm_air_module_t targets[2] = {0};
@@ -105,7 +125,7 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
 
     for (unsigned i=0; i<mod.visible_count; i++) nm_air_module_dispose(targets+i);
     if (bin.scratch_bytes || bin.binary_size > 4096 || bin.prog_offset >= bin.binary_size ||
-        !bin.uses_inline_data || bin.num_buffers != 3 || bin.push_size != 0 ||
+        !bin.uses_inline_data || bin.num_buffers != (argbuf ? 1u : 3u) || bin.push_size != 0 ||
         bin.local_size[0] != LOCAL_X || bin.local_size[1] != 1 || bin.local_size[2] != 1) {
         fprintf(stderr, "compiled kernel does not fit the Stage 1.1 walker\n");
         return 1;
@@ -125,9 +145,9 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
     } else if (bin.shared_bytes || bin.uses_barrier) return 1;
 #endif
     if (offline) {
-        if (reduce || histogram) {
+        if (argbuf || reduce || histogram) {
             uint32_t batch[1024];
-            if (!emit_compute_batch(batch,&bin,VA_ISA,VA_A,VA_B,VA_C,VA_SYNC+8,GROUPS_X,1,0)) return 1;
+            if (!emit_compute_batch(batch,&bin,VA_ISA,VA_A,argbuf ? 0 : VA_B,argbuf ? 0 : VA_C,VA_SYNC+8,GROUPS_X,1,0)) return 1;
         } else printf("dispatch_visible: slot 1 mismatch rejected, valid table ISA=%uB\n",bin.binary_size);
         nm_intel_cs_binary_dispose(&bin);
         nm_air_module_dispose(&mod);
@@ -240,13 +260,18 @@ static int run_compute(int argc, char **argv, group_reference reduce, group_refe
             reference[i] = i < length ? p_b[fill ? 0 : i] : -99999.0f;
         }
     }
+    if (argbuf) {
+        const struct args args={VA_B,VA_C,N,-1.5f};
+        memcpy(p_a,&args,sizeof(args));
+        for (unsigned i=0;i<N;i++) reference[i]=p_b[i]*args.scale;
+    }
     memset(p_isa, 0, 4096);
     memcpy(p_isa, bin.binary, bin.binary_size);
     p_sync[0] = 0; // user fence slot at VA_SYNC + 0
     p_sync[1] = 0; // COMPUTE_WALKER PostSync slot at VA_SYNC + 8
 
     memset(p_batch, 0, 4096);
-    size_t batch_bytes = emit_compute_batch(p_batch, &bin, VA_ISA, mps ? VA_C : VA_A, VA_B, mps ? VA_A : VA_C,
+    size_t batch_bytes = emit_compute_batch(p_batch, &bin, VA_ISA, mps ? VA_C : VA_A, argbuf ? 0 : VA_B, argbuf ? 0 : mps ? VA_A : VA_C,
                                             VA_SYNC + 8, GROUPS_X, 1, 0);
 
     if (!batch_bytes || batch_bytes > 4096) return 1;

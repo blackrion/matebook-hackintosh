@@ -724,3 +724,33 @@ ISL 在同一 VM 的 GEM 中创建四层 128×128 BGRA8 线性纹理，pitch 512
 间接参数由 CPU 预填到 GPU 可读的 GEM，命令内直接尺寸和顶点数为零。按 Mesa f01e9b0 的 gen125_pack.h、genX_cmd_compute.c、genX_cmd_draw.c 和 common/mi_builder.h 核对。MI_LOAD_REGISTER_MEM 对 0x2000 至 0x3fff 的寄存器减去 0x2000 并设置 AddCSMMIOStartOffset。CCS0 依次加载 GPGPU_DISPATCHDIMX/Y/Z，RCS0 加载顶点数、实例数、起始顶点、起始实例和基顶点，分别启用 COMPUTE_WALKER 与 3DPRIMITIVE 的 IndirectParameterEnable。
 
 本机快速回归 18/18，引用与资产单测 7/7。补完 MPSCore 派生谓词、非法表和 AIR 类型检查后，单独重跑本节一键脚本通过。严格编译、otool、nm 和加载映像审计均通过。全程 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量为零，fallback 保持 907。粘滞位无法识别同位重复置位。
+
+## Stage 1.2r · 体积纹理、立方体贴图、Argument Buffer 和 QuartzCore SDF
+
+在仓库根目录运行。单项脚本支持 `--offline`。真机模式默认要求故障位为零。仅当已核实本次启动的历史值为 `0x22` 时，才设置 `export NM_EXPECT_DISPATCH_FAULTS=0x22`。计数器采集通过受限 PATH 运行，跳过提权探针。
+
+```sh
+python3 native-metal/tests/check_counters.py --sample
+./native-metal/scripts/build_stage1_3d_cube_argbuf.sh
+./native-metal/scripts/regress_stage1_fast.sh
+python3 -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
+```
+
+2026-12-27，25G342、8086:7D55 rev 08，独立进程离屏实测。下表时间为一次回归中从 EXEC 到 user fence 的主机耗时，包含提交和等待。每次等待上限 2 秒。
+
+| 路径 | SIMD16 ISA 字节 | 校验 | 耗时 |
+|---|---:|---|---|
+| 64×64×8 BGRA8 3D | CS 560，FS 960 | 65536/65536 | CCS0 3471 µs，RCS0 787 µs |
+| 64×64×6 BGRA8 Cube | CS 560，FS 3728 | 65536/65536 | CCS0 2253 µs，RCS0 1367 µs |
+| Args，FP32 乘 −1.5 | CS 848 | 4096/4096，最大误差 0 | CCS0 提交 20 µs，等待 142 µs |
+| QuartzCore `glass_background_sdf_lph` | VS 304，FS 64912 | 三次各 65536/65536 | RCS0 1352、606、1245 µs |
+
+[Metal 样例](tests/volume.metal)由 Xcode 生成真实 metallib。CCS0 用 typed image store 写入 XY 渐变和分层蓝色值，RCS0 直接读取同一 VM 的原纹理。256×256 BGRA8 IOSurface 上半部做最近邻采样，下半部做整数 texel fetch。两条路径均覆盖全部切片和六个面，Cube 的最后两格重复 ±X。CPU 只计算期望像素。ISL 线性行距 256 B。3D backing 的 array_len 为 1，视图的 array_len 必须为 8，才能让 RenderTargetViewExtent 覆盖全部深度。Cube 方向采样使用 CUBE 视图，整数读写使用同一分配的二维数组视图。此处限定 float、单 mip、纹理槽 0，Cube 整数读取预留 BTI 2。
+
+AIR64 的 `air.indirect_buffer` 记录为 24 B、8 B 对齐。解码器核对四个 `air.indirect_argument` 的 id、偏移、大小和指针类别。src、dst、count、scale 分别位于 0、8、16、20 B。COMPUTE_WALKER 只内联 buffer(0) 的地址，其余槽为零。既有 GEP 和 NIR global load/store 路径从结构中取出 0x102000000 和 0x203000000，两个地址高 32 位不同。该门禁只验证平坦结构的设备指针和标量，未验证资源数组或通用 MTLArgumentEncoder。
+
+对系统直接 AIR64 切片按 `air.indirect_buffer` 字符串筛选后解码。MPSRayIntersector 66 个入口中确认 14 个，MPSNDArray 366 个入口中命中 2 个，确认 1 个，另一个 `onesweep_scatter` 函数体解码失败。SkyLight 31 个、QuartzCore 180 个、CoreImage 60 个入口均未命中。未提交这些 MPS 内核。
+
+[QuartzCore 测试](xe_submit/liquid_glass_live.c)核对系统原版片元入口 HASH 并编译其四个 helper，保留 AIR 字节码。测试顶点程序提供 sdf_uv 和 src_uv。纹理 3 映射到 BTI 1。缓冲 1 的 272 B 由 48 B SDF 参数和 224 B 玻璃参数组成，缓冲 6 的 EDR 比例为 1。矩形模式半宽高均为 2，全图在内部，恒等色矩阵、无位移。CPU 用源图通道重排逐像素核对。相同输入两次差异为 0，红通道从 64 改为 192 后 65536 个像素全部按预期变化。未覆盖边缘抗锯齿、动态折射或 WindowServer 集成。
+
+本次快速回归 19/19，引用与资产单测 7/7。严格编译、动态依赖、链接符号和加载映像审计通过。156 次计数器检查均通过，前后 stall 0、hang 1、missed_irq 0、dispatch_faults 0x22，四项增量均为零。粘滞位不能区分同一位重复置位。平台源码许可检查返回 MIT。

@@ -50,6 +50,9 @@ typedef struct {
     char semantic[96];
     uint32_t location_global; // one-based SSA ID for a function-constant location
     bool array_ref;
+    bool indirect_buffer;
+    uint32_t buffer_size, buffer_align, field_count;
+    struct { uint32_t offset, size, id; bool pointer; } fields[4];
     bool linear;
     bool writable;          // air.read_write or air.write
     uint32_t type_id;       // LLVM type ID of parameter

@@ -92,12 +92,12 @@ audit_stage1() {
 run_stage1() {
     local exe=$1 library=$2 prefix=$3 status
     audit_stage1 "$exe" "$prefix"
-    ./hacktion counters | tee "$out/${prefix}before.txt"
+    python3 native-metal/tests/check_counters.py --sample | tee "$out/${prefix}before.txt"
     export NM_COUNTER_BASE="$out/${prefix}before.txt"
     python3 native-metal/tests/check_counters.py "$NM_COUNTER_BASE" "$NM_COUNTER_BASE"
     status=0
     "$exe" "${@:4}" "$library" || status=$?
-    ./hacktion counters | tee "$out/${prefix}after.txt"
+    python3 native-metal/tests/check_counters.py --sample | tee "$out/${prefix}after.txt"
     python3 native-metal/tests/check_counters.py "$NM_COUNTER_BASE" "$out/${prefix}after.txt"
     unset NM_COUNTER_BASE
     return "$status"

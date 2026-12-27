@@ -20,3 +20,9 @@ vertex GlassVertex glass_vs(uint i [[vertex_id]]) {
     float2 uv = float2(i & 1,i >> 1);
     return {float4(uv * float2(2,-2) + float2(-1,1), 0.5f, 1), uv, uv};
 }
+
+struct SDFVertex { float4 p [[position]]; float2 sdf_uv; float2 src_uv; };
+vertex SDFVertex sdf_vs(uint i [[vertex_id]]) {
+    float2 uv = float2(i & 1,i >> 1);
+    return {float4(uv * float2(2,-2) + float2(-1,1), 0.5f, 1), uv, uv};
+}

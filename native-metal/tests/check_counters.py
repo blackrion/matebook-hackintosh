@@ -19,10 +19,19 @@ def diagnostics(text):
     return values
 
 
+def sample_counters():
+    # Keep sysctl available while excluding /usr/bin/sudo from optional probes.
+    return subprocess.check_output([sys.executable, './hacktion', 'counters'], text=True,
+                                   env=dict(os.environ, PATH='/usr/sbin:/sbin:/bin'))
+
+
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--sample']:
+        print(sample_counters(), end='')
+        sys.exit(0)
     before = diagnostics(Path(sys.argv[1]).read_text())
     if len(sys.argv) == 2:
-        sample = subprocess.check_output(['./hacktion', 'counters'], text=True)
+        sample = sample_counters()
     else:
         sample = Path(sys.argv[2]).read_text()
     after = diagnostics(sample)

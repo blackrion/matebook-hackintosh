@@ -21,7 +21,9 @@ enum {
     TEX = 65536,
 #endif
     TEX_SIDE = NM_TEXTURE_SIDE, UPPER_TEX = TEX + TEX_SIDE * TEX_SIDE * 4,
-#if defined(NM_TEX_ARRAY)
+#if defined(NM_VOLUME)
+    RT = TEX + 8*TEX_SIDE*TEX_SIDE*4,
+#elif defined(NM_TEX_ARRAY)
     RT = TEX + 4*TEX_SIDE*TEX_SIDE*4,
 #elif defined(NM_MSAA)
     RT = 0x120000, // Tile64 MSS at BASE + 0x20000, four 256 KiB samples

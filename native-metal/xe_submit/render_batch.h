@@ -85,7 +85,29 @@ static inline bool array_surface(struct isl_device *dev, uint8_t *state, bool wr
     return true;
 }
 
-enum scene_kind { LOCAL, ARRAY_DIRECT, ARRAY_INDIRECT, EDGE, RESOLVE, GLASS, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, QC_FLOAT, QC_UINT };
+static inline bool volume_surface(struct isl_device *dev, uint8_t *state, bool cube, bool write) {
+    struct isl_surf surf;
+    struct isl_surf_init_info init = {
+        .dim=cube ? ISL_SURF_DIM_2D : ISL_SURF_DIM_3D,.format=ISL_FORMAT_B8G8R8A8_UNORM,
+        .width=TEX_SIDE,.height=TEX_SIDE,.depth=cube ? 1 : 8,.levels=1,.array_len=cube ? 6 : 1,.samples=1,
+        .usage=ISL_SURF_USAGE_STORAGE_BIT | ISL_SURF_USAGE_TEXTURE_BIT | (cube ? ISL_SURF_USAGE_CUBE_BIT : 0),
+        .row_pitch_B=TEX_SIDE*4,.tiling_flags=ISL_TILING_LINEAR_BIT};
+    if (!isl_surf_init_s(dev,&surf,&init) || surf.size_B>RT-TEX || (BASE+TEX)%surf.alignment_B) return false;
+    // For 3D typed writes ISL takes RenderTargetViewExtent from the view,
+    // even though the backing surface itself has only one array element.
+    struct isl_view view = {.usage=write ? ISL_SURF_USAGE_STORAGE_BIT : ISL_SURF_USAGE_TEXTURE_BIT,
+        .format=surf.format,.levels=1,.array_len=cube ? 6 : 8,.swizzle=ISL_SWIZZLE_IDENTITY};
+    if (cube && !write) {
+        *(uint32_t *)(state+TABLE+8)=SECOND_SURFACE;
+        isl_surf_fill_state(dev,state+SECOND_SURFACE,.surf=&surf,.view=&view,.address=BASE+TEX,.mocs=2);
+        view.usage |= ISL_SURF_USAGE_CUBE_BIT;
+    }
+    isl_surf_fill_state(dev,state+(write ? SURFACE : SOURCE),.surf=&surf,.view=&view,.address=BASE+TEX,.mocs=2);
+    printf("ISL %s pitch=%u size=%llu\n",cube?"cube":"3D",surf.row_pitch_B,surf.size_B);
+    return true;
+}
+
+enum scene_kind { LOCAL, VOLUME, CUBE, ARRAY_DIRECT, ARRAY_INDIRECT, EDGE, RESOLVE, GLASS, SKYLIGHT, PRIMITIVES, BLUR, VBUF, STENCIL, QC_FX, QC_AXIAL, QC_EDR, HDR_MIP, QC_FLOAT, QC_UINT };
 
 static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, enum scene_kind kind, const nm_render_program *upper, level_writer fill_level) {
     if ((kind == HDR_MIP) != (fill_level != NULL)) return 0;
@@ -95,7 +117,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     bool stencil = kind == STENCIL;
     bool ms = kind == EDGE, resolve = kind == RESOLVE, glass = kind == GLASS;
     bool array = kind==ARRAY_DIRECT || kind==ARRAY_INDIRECT;
-    bool quad = array || resolve || glass || kind >= QC_FX || blur || stencil, integer = kind == QC_UINT;
+    bool quad = kind==VOLUME || kind==CUBE || array || resolve || glass || kind >= QC_FX || blur || stencil, integer = kind == QC_UINT;
     uint32_t *dw = (uint32_t *)(mem + BATCH);
     uint8_t *state = mem + STATE;
     const unsigned mocs = 2; // MTL internal WB
@@ -119,7 +141,9 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
     }
     if (p->sampled) {
         *(uint32_t *)(state + TABLE + 4) = SOURCE;
-        if (array) {
+        if (kind==VOLUME || kind==CUBE) {
+            if (!volume_surface(&dev,state,kind==CUBE,false)) return 0;
+        } else if (array) {
             if (!array_surface(&dev,state+SOURCE,false)) return 0;
         } else if (resolve) {
             if (!multisample_surface(&dev,state,true,mocs)) return 0;
@@ -357,7 +381,7 @@ static size_t build_batch(uint8_t *mem, const nm_render_program *p, bool tiled, 
         EMIT(3DSTATE_WM, .BarycentricInterpolationMode = p->fs.barycentric_interp_modes,
              .ForceThreadDispatchEnable = ForceON);
         EMIT(3DSTATE_PS, .KernelStartPointer0 = (layer ? UPPER_FS : FS_OFFSET) - VS_OFFSET + p->fs.prog_offset_16,
-             ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled + mrt + glass,
+             ._16PixelDispatchEnable = true, .BindingTableEntryCount = 1 + p->sampled + mrt + glass + (kind==CUBE),
              .SamplerCount = p->sampled ? 1 : 0,
              .VectorMaskEnable = p->fs.uses_vmask, .MaximumNumberofThreadsPerPSD = p->ps_threads - 1,
              .DispatchGRFStartRegisterForConstantSetupData0 = p->fs.dispatch_grf_start_reg_16);
