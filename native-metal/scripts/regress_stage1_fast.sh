@@ -7,7 +7,7 @@ echo "Logs in $log"
 python3 native-metal/tests/check_counters.py --sample | tee "$log/before"
 python3 native-metal/tests/check_counters.py "$log/before" "$log/before"
 for name in oled_2880x1920 yuv_mps archive_ci_chain 3d_cube_argbuf fc_array_indirect msaa_glass bcs_stencil hdr_atomic vbuf_slm compute render textured skylight helper write_2d skylight_live \
-            skylight_blur_live quartzcore_live coreimage_live mps_live isa_cache 3d_primitives; do
+            skylight_blur_live quartzcore_live coreimage_live mps_live isa_cache 3d_primitives generic_encoder; do
     echo "Running $name"
     bash "native-metal/scripts/build_stage1_$name.sh" 2>&1 | tee "$log/$name.log"
 done

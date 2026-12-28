@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "air_bc.h"
+#include "../compiler/reflection.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1092,6 +1093,18 @@ static bool parse_air_entry_metadata(decoder_t *d) {
         uint32_t fn = d->md_refs[kn->ref_start];
         if (!fn || fn > d->md_count || d->md[fn - 1].kind != MD_VALUE ||
             d->md[fn - 1].val_id != d->mod->kernel_fn_val_id) return false;
+        for (unsigned i=3;i<kn->ref_count;i++) {
+            unsigned ref=d->md_refs[kn->ref_start+i];
+            if (md_is_str(d,ref,"early_fragment_tests")) d->mod->early_fragment_tests=true;
+            if (!ref || ref>d->md_count) continue;
+            const md_node_t *attr=d->md+ref-1;
+            if (attr->kind!=MD_NODE || !attr->ref_count ||
+                !md_is_str(d,d->md_refs[attr->ref_start],"air.max_work_group_size")) continue;
+            int64_t limit;
+            if (attr->ref_count!=2 || !md_get_i64(d,d->md_refs[attr->ref_start+1],&limit) ||
+                limit<1 || limit>UINT32_MAX) return false;
+            d->mod->max_work_group_size=limit;
+        }
         if (d->mod->stage != NM_AIR_STAGE_KERNEL) {
             uint32_t list = d->md_refs[kn->ref_start + 1];
             unsigned ret = d->mod->types[d->mod->kernel_fn_type_id].elem_type;
@@ -1213,6 +1226,13 @@ arguments: ;
                     uint32_t name = d->md_refs[an->ref_start + j + 1];
                     arg.array_ref = name && name <= d->md_count && d->md[name-1].kind == MD_STRING &&
                         !strncmp(d->md_strbuf + d->md[name-1].str_offset,"array_ref<",10);
+                    if (arg.kind == NM_ARG_TEXTURE && name && name <= d->md_count &&
+                        d->md[name-1].kind == MD_STRING) {
+                        const char *type = d->md_strbuf + d->md[name-1].str_offset;
+                        arg.dimension = strstr(type,"texture2d_array<") ? NM_ARRAY :
+                            strstr(type,"texture2d<") ? NM_2D : strstr(type,"texture3d<") ? NM_3D :
+                            strstr(type,"texturecube<") ? NM_CUBE : NM_UNKNOWN;
+                    }
                     resource_type = (arg.kind == NM_ARG_TEXTURE &&
                                      (md_is_str(d, name, "texture2d<float, sample>") ||
                                       md_is_str(d, name, "texture2d_ms<float, read>") ||
@@ -1270,8 +1290,9 @@ arguments: ;
                 } else if (md_is_str(d, tok, "air.buffer") || md_is_str(d,tok,"air.indirect_buffer")) {
                     arg.kind = NM_ARG_BUFFER;
                     arg.indirect_buffer = md_is_str(d,tok,"air.indirect_buffer");
-                } else if (arg.indirect_buffer && j+1 < an->ref_count &&
-                           (md_is_str(d,tok,"air.struct_type_info") || md_is_str(d,tok,"air.buffer_size") ||
+                } else if (arg.kind == NM_ARG_BUFFER && j+1 < an->ref_count &&
+                           ((arg.indirect_buffer && md_is_str(d,tok,"air.struct_type_info")) || md_is_str(d,tok,"air.buffer_size") ||
+                            md_is_str(d,tok,"air.arg_type_size") ||
                             md_is_str(d,tok,"air.arg_type_align_size"))) {
                     uint32_t ref = d->md_refs[an->ref_start+j+1];
                     int64_t value;
@@ -1299,7 +1320,8 @@ arguments: ;
                         }
                         if (arg.field_count!=fields->ref_count/7) arg.field_count=0;
                     } else if (md_get_i64(d,ref,&value) && value>=0 && value<=UINT32_MAX) {
-                        if (md_is_str(d,tok,"air.buffer_size")) arg.buffer_size=value;
+                        if (md_is_str(d,tok,"air.buffer_size") ||
+                            (!arg.buffer_size && md_is_str(d,tok,"air.arg_type_size"))) arg.buffer_size=value;
                         if (md_is_str(d,tok,"air.arg_type_align_size")) arg.buffer_align=value;
                     }
                 } else if (md_is_str(d,tok,"air.thread_index_in_quadgroup")) {
@@ -1328,8 +1350,11 @@ arguments: ;
                     arg.kind = NM_ARG_THREADGROUP_POSITION_IN_GRID;
                 } else if (md_is_str(d, tok, "air.thread_position_in_threadgroup")) {
                     arg.kind = NM_ARG_THREAD_POSITION_IN_THREADGROUP;
+                } else if (md_is_str(d,tok,"air.sample")) {
+                    arg.sampled = true;
                 } else if (md_is_str(d, tok, "air.read_write") || md_is_str(d, tok, "air.write")) {
                     arg.writable = true;
+                    arg.write_only = md_is_str(d,tok,"air.write");
                 } else if (md_is_str(d, tok, "air.location_index") && j + 1 < an->ref_count) {
                     int64_t loc = 0;
                     if (md_get_i64(d, d->md_refs[an->ref_start + j + 1], &loc)) {

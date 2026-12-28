@@ -5,7 +5,7 @@
 
 enum { NM_CS_TABLE = 64 };
 
-static size_t emit_compute_grid(uint32_t *dw,
+static size_t emit_compute_layout(uint32_t *dw,
                                  const nm_intel_cs_binary_t *bin,
                                  uint64_t isa_va,
                                  uint64_t a_va,
@@ -14,7 +14,7 @@ static size_t emit_compute_grid(uint32_t *dw,
                                  uint64_t postsync_va,
                                  uint32_t num_groups_x,
                                  uint32_t num_groups_y,
-                                 uint64_t state_va, uint32_t groups_z, uint64_t indirect_va) {
+                                 uint64_t state_va, uint32_t groups_z, uint64_t indirect_va, unsigned entries, unsigned samplers) {
     // Only the 1 KiB SLM allocation has been validated for this walker.
     if (bin->shared_bytes > 1024) return 0;
     uint32_t *start = dw;
@@ -46,7 +46,7 @@ static size_t emit_compute_grid(uint32_t *dw,
             .SurfaceStateBaseAddress = state_va,
             .DynamicStateBaseAddressModifyEnable = true,
             .DynamicStateMOCS = mocs_internal,
-            .DynamicStateBaseAddress = 0,
+            .DynamicStateBaseAddress = samplers ? state_va : 0,
             .IndirectObjectBaseAddressModifyEnable = true,
             .IndirectObjectMOCS = mocs_internal,
             .IndirectObjectBaseAddress = 0,
@@ -133,8 +133,9 @@ static size_t emit_compute_grid(uint32_t *dw,
                     .KernelStartPointer = bin->prog_offset,
                     .FloatingPointMode = IEEE754,
                     .DenormMode = Ftz,
-                    .SamplerCount = Nosamplersused,
-                    .BindingTableEntryCount = state_va ? 2 : 0,
+                    .SamplerCount = (samplers+3)/4,
+                    .SamplerStatePointer = samplers ? 512 : 0,
+                    .BindingTableEntryCount = state_va ? entries : 0,
                     .BindingTablePointer = state_va ? NM_CS_TABLE : 0,
                     .NumberofThreadsinGPGPUThreadGroup = bin->threads_per_tg,
                     .SharedLocalMemorySize = bin->shared_bytes ? Encodes1K : Encodes0K,
@@ -167,6 +168,12 @@ static size_t emit_compute_grid(uint32_t *dw,
         GFX125_MI_BATCH_BUFFER_END_header });
     dw += GFX125_MI_BATCH_BUFFER_END_length;
     return (size_t)(dw - start) * sizeof(uint32_t);
+}
+
+static inline size_t emit_compute_grid(uint32_t *dw, const nm_intel_cs_binary_t *bin,
+        uint64_t isa, uint64_t a, uint64_t b, uint64_t c, uint64_t post,
+        uint32_t x, uint32_t y, uint64_t state, uint32_t z, uint64_t indirect) {
+    return emit_compute_layout(dw,bin,isa,a,b,c,post,x,y,state,z,indirect,2,0);
 }
 
 static inline size_t emit_compute_batch(uint32_t *dw, const nm_intel_cs_binary_t *bin,

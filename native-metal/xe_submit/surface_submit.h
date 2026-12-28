@@ -48,6 +48,7 @@ typedef struct {
     bool compute_resolve;
     IOSurfaceRef input;
     IOSurfaceRef overlay;
+    bool tiled_second;
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -122,7 +123,7 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     cpu_clflush_range(mem, bo_size);
     pixels[0] = mem + RT;
     for (unsigned j = 0; bo_size == RT && j < targets; j++) {
-        bool opaque = copy ? j == 1 : tiled;
+        bool opaque = copy ? j == 1 : tiled || (j && test->tiled_second);
         io[j] = create_target(opaque);
         if (copy && io[j] && !opaque && IOSurfaceGetPixelFormat(io[j]) != 0x42475241) goto done;
         if (!io[j] || IOSurfaceGetWidth(io[j]) != SIDE || IOSurfaceGetHeight(io[j]) != RT_HEIGHT ||

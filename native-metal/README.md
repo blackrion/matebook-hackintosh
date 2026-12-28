@@ -915,3 +915,50 @@ bash native-metal/scripts/regress_stage1_fast.sh
 对原 A 中转为超时的 10 项另做串行复验，3 个 I4 宽向量 PHI、2 个多轴 min/max、NDArrayCostVolume 及 MPSCNNPoolingGradient_inStateTex_batch 共 7 项生成 ISA。ndArrayPooling_tgMem、ndArrayPooling_tgMem_tmpOutput 和 raytraceKernel 在 18 秒编译上限内仍未完成。合计原 205 项中有 21 项在全扫或复验中生成 ISA。未清零的缺口包括私有分配、聚合 PHI、SIMD 矩阵、入口元数据、可见函数链接和局部原子访问等。
 
 本轮快速回归 22/22 组通过，引用与资产卫生单测 7/7。调整计时诊断后另跑完整 OLED 脚本和上述 5 组压测。快速回归及最终独立验收的 stall、hang、missed_irq、dispatch_faults 增量均为 0。
+
+## Phase B2-Prep · 反射驱动的 CCS0 与 RCS0
+
+从仓库根目录运行 `./native-metal/scripts/build_stage1_generic_encoder.sh`。加
+`--offline` 只做构建、依赖审计、ASan + UBSan 和 leaks 检查。默认模式还会检查
+PCI 身份，使用现有 IntelXe UserClient 和私有 VM 提交，每次 fence 超时 2 秒。
+脚本在编译编码器之后随机改名本地 Metal 入口，再用 Xcode 生成 metallib。
+系统库取自本机 SkyLight 和 QuartzCore 的直接 AIR64 切片。只有测试调用方按名字选择函数和准备参考数据。
+
+### 调用契约
+
+[generic_encoder.h](xe_submit/generic_encoder.h) 提供两个链接入口。
+`nm_link_library` 接受库字节和函数序号，fragment 序号为 `SIZE_MAX` 表示计算。
+`nm_link` 接受已解码模块。顶点流的 buffer、offset、stride、浮点分量数以及深度和模板开关由管线创建者传入。
+链接时借用输入，成功后由 `nm_pipeline_free` 释放程序。编译与编码都不查入口白名单或库哈希。
+
+[反射结构](compiler/reflection.h) 按 AIR stage 保存独立资源表。每阶段支持 31 个缓冲、
+16 个纹理和 16 个显式采样器。缓冲使用 64 位地址表，VS 和 FS 可在同一索引绑定不同对象。
+AIR 提供访问方式、对齐、常量大小或设备指针元素大小。CS 的 BTI 0 保留，纹理 N 使用 1+N。
+图形阶段各有独立的表，FS 从 BTI 0 开始放颜色附件，纹理使用颜色附件数加 N。
+采样器索引保持不变。反射也记录工作组上限、实际 local size、SIMD、SLM、插值、
+early fragment tests 和 BRW 的 kill 标志。
+
+`nm_encode` 只生成命令。调用者提供零初始化的绑定描述、可写 arena 和已链接的管线。
+原型使用 [surface_layout.h](xe_submit/surface_layout.h) 的 `NM_GENERIC` 布局，基址为
+`0xfe0000`，arena 至少 `0xe0000` 字节，前 `0x6000` 字节保留，之后放输入和深度数据。
+输出从基址加 `0xe0000` 开始，由调用者映射 IOSurface，每张占 256 KiB。
+第二张输出在 1 MiB 边界上。仅在返回 `NM_OK` 且批长度非零时提交。
+编码器检查声明范围、对齐、ISL 布局、顶点读取范围和必选绑定。
+设备指针的元素大小无法证明任意动态下标安全，调用者仍须保证资源实际驻留、数组长度和着色器访问范围。
+
+### 7D55 / 25G342 实测
+
+| 测试 | 回读结果 |
+|---|---|
+| CCS0，buffer 2、7、13 和 8 字节常量结构 30 | 4096/4096，最大误差 0，其余 61440 个哨兵不变 |
+| CCS0，纹理 3、7 融合到纹理 12 | BGRA8 IOSurface 65536/65536 |
+| RCS0，两路顶点、VS/FS 各一份 UBO、两张纹理、Alpha 混合和裁剪 | BGRA8 65536/65536 |
+| RCS0，先近后远两个三角形、early tests、D32 LESS | BGRA8、Tile4 RGB10A2、Tile4 深度各 65536/65536 |
+| RCS0，SkyLight SimpleColor 与 QuartzCore read_surf | 两个系统管线各 65536/65536 |
+
+这组验证覆盖单采样、单 mip、二维纹理和两个颜色附件。数组、3D、Cube、VS 纹理、
+三至四附件和独立 S8 比较只具备描述或编码路径，本组未做真机签收。
+当前只接受连续颜色槽、FP32 顶点格式、最多两个活动 varying、SIMD16 像素着色器、
+每个图形阶段最多 4 KiB ISA、计算最多 8 KiB ISA、X×1×1 工作组和最多 1 KiB SLM。
+暂不支持 scratch、间接参数缓冲、同一纹理读写、内嵌采样器和深度模板同时启用。
+本轮没有修改系统 Metal 插件，已有按场景组织的原型仍用于回归。

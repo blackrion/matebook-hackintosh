@@ -1,0 +1,27 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+if (( $# )) && [[ $# != 1 || $1 != --offline ]]; then exit 2; fi
+NM_VALIDATE=1
+source "$(dirname "$0")/stage1_common.sh"
+exe="$out/generic"
+src=(native-metal/{air/{air_bc,metallib},compiler/{air_render,air_to_intel},xe_submit/generic_encoder,tests/generic_live}.c)
+link=("${libs[@]}" -framework IOKit -framework IOSurface -framework CoreFoundation)
+clang "${flags[@]}" "${includes[@]}" "${src[@]}" "${link[@]}" -o "$exe"
+lib="$exe.metallib"
+# Give each local entry a fresh name after the encoder has been built.
+export NM_TEST_TAG="nm_${RANDOM}_$$_"
+sed -E "s/ (weighted|channels|project|overlay|planes|split)\(/ ${NM_TEST_TAG}\1(/" \
+    native-metal/tests/generic.metal > "$exe.metal"
+xcrun -sdk macosx metal -Wall -Wextra -Werror -c "$exe.metal" -o "$exe.air"
+xcrun -sdk macosx metallib "$exe.air" -o "$lib"
+frameworks=(/System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib
+            /System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib)
+audit_stage1 "$exe" generic-
+clang "${flags[@]}" "${includes[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all \
+    "${src[@]}" "${link[@]}" -o "$exe-checked"
+"$exe-checked" --offline "${frameworks[@]}" "$lib"
+leaks --atExit -- "$exe" --offline "${frameworks[@]}" "$lib"
+if [[ ${1:-} != --offline ]]; then
+    run_stage1 "$exe" "$lib" generic- --live "${frameworks[@]}"
+fi

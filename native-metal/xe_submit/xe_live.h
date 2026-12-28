@@ -35,7 +35,7 @@ static inline double now_ms(void) {
 
 static io_connect_t g_conn = IO_OBJECT_NULL;
 
-static int xe_ioctl(unsigned long req, void *arg) {
+static inline int xe_ioctl(unsigned long req, void *arg) {
     uint64_t in[2] = { req, (uint64_t)(uintptr_t)arg };
     uint64_t out = 0;
     uint32_t n = 1;
@@ -48,7 +48,7 @@ static int xe_ioctl(unsigned long req, void *arg) {
     return out ? -1 : 0;
 }
 
-static uint32_t xe_bo_create(uint64_t size) {
+static inline uint32_t xe_bo_create(uint64_t size) {
     struct drm_xe_gem_create g;
     memset(&g, 0, sizeof(g));
     g.size = size;
@@ -62,7 +62,7 @@ static uint32_t xe_bo_create(uint64_t size) {
     return g.handle;
 }
 
-static void *xe_bo_map(uint32_t handle, uint64_t size) {
+static inline void *xe_bo_map(uint32_t handle, uint64_t size) {
     struct drm_xe_gem_mmap_offset m;
     memset(&m, 0, sizeof(m));
     m.handle = handle;
@@ -81,7 +81,7 @@ static void *xe_bo_map(uint32_t handle, uint64_t size) {
     return (void *)(uintptr_t)addr;
 }
 
-static void xe_bo_unmap(uint32_t handle, void *ptr) {
+static inline void xe_bo_unmap(uint32_t handle, void *ptr) {
     if (!ptr) return;
     struct drm_xe_gem_mmap_offset m;
     memset(&m, 0, sizeof(m));
@@ -92,7 +92,7 @@ static void xe_bo_unmap(uint32_t handle, void *ptr) {
     }
 }
 
-static void xe_bo_close(uint32_t handle) {
+static inline void xe_bo_close(uint32_t handle) {
     if (!handle) return;
     struct drm_gem_close c;
     memset(&c, 0, sizeof(c));
@@ -100,7 +100,7 @@ static void xe_bo_close(uint32_t handle) {
     xe_ioctl(DRM_IOCTL_GEM_CLOSE, &c);
 }
 
-static int xe_vm_bind_bo(uint32_t vm_id, uint32_t op, uint32_t handle,
+static inline int xe_vm_bind_bo(uint32_t vm_id, uint32_t op, uint32_t handle,
                          uint64_t gpu_va, uint64_t range) {
     struct drm_xe_vm_bind b;
     memset(&b, 0, sizeof(b));
@@ -115,7 +115,7 @@ static int xe_vm_bind_bo(uint32_t vm_id, uint32_t op, uint32_t handle,
     return xe_ioctl(DRM_IOCTL_XE_VM_BIND, &b);
 }
 
-static void cpu_clflush_range(const volatile void *p, size_t len) {
+static inline void cpu_clflush_range(const volatile void *p, size_t len) {
     const char *cp = (const char *)p;
     for (size_t o = 0; o < len; o += 64) {
         _mm_clflush(cp + o);

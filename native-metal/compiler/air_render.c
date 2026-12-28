@@ -215,7 +215,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 unsigned slot = arg->buffer_index;
                 if (slot >= 31) return NULL;
                 if (slot >= state->buffers) state->buffers = slot+1;
-                v[id] = slot < 4 ? nir_load_inline_data_intel(b,1,64,nir_imm_int(b,8*slot),.base=0) :
+                v[id] = m->pointer_table ? nir_load_global(b,1,64,
+                    nir_imm_int64(b,m->pointer_table+8*slot),.align_mul=8) : slot < 4 ? nir_load_inline_data_intel(b,1,64,nir_imm_int(b,8*slot),.base=0) :
                                    nir_imm_int64(b,NM_BUFFER_VA(slot));
             }
         } else if (cs && arg->kind != NM_ARG_TEXTURE && arg->kind != NM_ARG_SAMPLER) {
@@ -229,8 +230,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             case NM_ARG_LID: value = nir_load_local_invocation_index(b); break;
             case NM_ARG_SIZE: value = nir_load_workgroup_size(b); break;
             case NM_ARG_SIMD_WIDTH: value = nir_load_subgroup_size(b); break;
-            case NM_ARG_THREADS_GRID: value = nir_load_global(b,3,32,nir_imm_int64(b,NM_BUFFER_VA(31)+4112),.align_mul=4); break;
-            case NM_ARG_GRID: value = nir_load_global(b,3,32,nir_imm_int64(b,NM_BUFFER_VA(31)+4096),.align_mul=4); break;
+            case NM_ARG_THREADS_GRID: value = nir_load_global(b,3,32,nir_imm_int64(b,m->pointer_table ? m->pointer_table+272 : NM_BUFFER_VA(31)+4112),.align_mul=4); break;
+            case NM_ARG_GRID: value = nir_load_global(b,3,32,nir_imm_int64(b,m->pointer_table ? m->pointer_table+256 : NM_BUFFER_VA(31)+4096),.align_mul=4); break;
             case NM_ARG_SGID: value = nir_load_subgroup_id(b); break;
             case NM_ARG_SGCOUNT: value = nir_load_num_subgroups(b); break;
             case NM_ARG_LANE: value = nir_load_subgroup_invocation(b); break;
@@ -256,8 +257,10 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             v[id] = nir_trim_vector(b,nir_load_var(b,rt),width);
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if (arg->kind == NM_ARG_BUFFER && (standalone || !arg->writable) && t->kind == NM_TY_PTR &&
-            (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < (standalone ? 31u : 8u)) {
-            v[id] = nir_imm_int64(b, program->dual_texture ? NM_DUAL_BUFFER_VA(arg->buffer_index) : NM_BUFFER_VA(arg->buffer_index));
+            (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < ((standalone || m->pointer_table) ? 31u : 8u)) {
+            v[id] = m->pointer_table ? nir_load_global(b,1,64,
+                nir_imm_int64(b,m->pointer_table+8*arg->buffer_index),.align_mul=8) :
+                nir_imm_int64(b, program->dual_texture ? NM_DUAL_BUFFER_VA(arg->buffer_index) : NM_BUFFER_VA(arg->buffer_index));
         } else if (!standalone && !program->vertex_fetch && vs && arg->kind == NM_ARG_ATTRIBUTE) {
             // Pull float attributes from two 16-byte slots per vertex in buffer 0.
             if (arg->buffer_index > 1 || t->kind != NM_TY_VECTOR ||
@@ -312,12 +315,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             nir_variable *in = nir_variable_create(b->shader, nir_var_shader_in,
                                                     glsl_vec_type(t->bits), arg->semantic);
             in->data.location = VARYING_SLOT_VAR0 + slot;
-            in->data.interpolation = INTERP_MODE_SMOOTH;
+            in->data.interpolation = arg->linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
             if (m->types[t->elem_type].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
-        } else if (!vs && (standalone || !arg->buffer_index || (program->dual_texture && arg->kind == NM_ARG_TEXTURE && arg->buffer_index == 1)) && t->kind == NM_TY_PTR && (!arg->writable || standalone)) {
+        } else if ((!vs || m->pointer_table) && (standalone || m->pointer_table || !arg->buffer_index || (program->dual_texture && arg->kind == NM_ARG_TEXTURE && arg->buffer_index == 1)) && t->kind == NM_TY_PTR && (!arg->writable || standalone)) {
             if (arg->kind == NM_ARG_TEXTURE && t->addr_space == 1 && (arg->buffer_index < 128 || (cs && arg->location_global && arg->buffer_index < 239))) {
-                textures[id] = 1 + arg->buffer_index;
+                textures[id] = (m->texture_base ? m->texture_base : 1) + arg->buffer_index;
                 v[id] = nir_imm_int64(b,textures[id]);
             }
             else if (arg->kind == NM_ARG_SAMPLER && t->addr_space == 2 && arg->buffer_index < 16) {
@@ -353,6 +356,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             unsigned init = source->initializer;
             if (global < root->first_param_val_id && init && init <= m->value_count &&
                 m->values[init-1].is_const) {
+                // The generic ABI requires explicit runtime sampler descriptors.
+                if (root->pointer_table && strstr(source->name,"__air_sampler_state")) return NULL;
                 if (!state->global_sampler[global] && state->next_sampler < 16)
                     state->global_sampler[global] = ++state->next_sampler;
                 samplers[i] = state->global_sampler[global];
@@ -1321,9 +1326,9 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (!extra || !lod || z->num_components!=(cube_read ? 2 : 3) ||
                     extra->num_components!=(cube_read ? 1 : 3)) return NULL;
                 // Cube integer fetches use a second 2D-array view of the same six faces.
-                if (cube_read && (standalone || binding!=1 || program->dual_texture)) return NULL;
+                if (cube_read && !root->pointer_table && (standalone || binding!=1 || program->dual_texture)) return NULL;
                 nir_def *xyz=cube_read ? nir_vec3(b,nir_channel(b,z,0),nir_channel(b,z,1),extra) : nir_iadd(b,z,extra);
-                agg[op->dst_val].field[0]=nir_build_tex(b,nir_texop_txf,.texture_index=binding+cube_read,
+                agg[op->dst_val].field[0]=nir_build_tex(b,nir_texop_txf,.texture_index=binding+(cube_read && !root->pointer_table),
                     .dim=cube_read ? GLSL_SAMPLER_DIM_2D : GLSL_SAMPLER_DIM_3D,.is_array=cube_read,
                     .coord=xyz,.lod=lod,.dest_type=nir_type_float32);
                 program->sampled=true;
@@ -1451,7 +1456,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             unsigned sampler = samplers[op->op1];
             nir_def *sampler_offset = !sampler && r && r->bit_size == 64 && r->num_components == 1 ?
                 nir_u2u32(b,r) : NULL;
-            if (vs || op->count != 9u + array + array2 || (!binding && !dynamic) || !z || z->num_components != (one ? 1 : three ? 3 : 2) ||
+            if ((vs && !m->pointer_table) || op->count != 9u + array + array2 || (!binding && !dynamic) || !z || z->num_components != (one ? 1 : three ? 3 : 2) ||
                 (!sampler && !sampler_offset) || sampler > 16) return NULL;
             const nm_bc_type_t *fn = m->types + m->values[op->subop].type_id;
             for (unsigned j = 0; j < op->count; j++) {
@@ -1477,6 +1482,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 m->values[op->ids[5+array2]].const_i64 == -1 ? v[op->ids[6+array2]] : NULL;
             const nm_bc_value_t *level = m->values+op->ids[6+array2];
             nir_def *bias = !lod && (!level->is_const || level->const_i64) ? v[op->ids[6+array2]] : NULL;
+            if (vs && !lod) return NULL;
             nir_def *sample = nir_build_tex(b, lod ? nir_texop_txl : bias ? nir_texop_txb : nir_texop_tex, .coord = z,
                 .lod = lod, .is_array = array || array2,
                 .texture_index=binding,.texture_offset=dynamic, .sampler_index=sampler ? sampler-1 : 0, .sampler_offset=sampler_offset,
@@ -1653,7 +1659,10 @@ static const unsigned *compile_stage(const struct brw_compiler *compiler,
     // Resolve them before BRW divergence analysis requires a single exit.
     nir_lower_returns(b.shader);
     // Metal position.xy is sampled at pixel centers. BRW lowers to integer pixel coordinates.
-    if (!vs) nir_lower_wpos_center(b.shader);
+    if (!vs) {
+        b.shader->info.fs.early_fragment_tests=m->early_fragment_tests;
+        nir_lower_wpos_center(b.shader);
+    }
     nir_validate_shader(b.shader, "AIR graphics");
     p->validated = true;
     snprintf(p->error, sizeof(p->error), "brw_compile");
@@ -1690,8 +1699,9 @@ bool nm_compile_render_options(const nm_air_module_t *vs, const nm_air_module_t 
                        bool vertex_fetch, bool multisample, bool dual_texture, nm_render_program *p) {
     *p = (nm_render_program){.multisample=multisample,.dual_texture=dual_texture};
     if (vs->stage != NM_AIR_STAGE_VERTEX || fs->stage != NM_AIR_STAGE_FRAGMENT) return false;
-    if (!fs->color_count || fs->color_count > 2 || fs->color_slot[0] ||
-        (fs->color_count == 2 && fs->color_slot[1] != 1)) return false;
+    if (!fs->color_count || fs->color_count > (fs->pointer_table ? 4u : 2u)) return false;
+    for (unsigned i=0;i<fs->color_count;i++)
+        if (fs->color_slot[i]!=i) return false;
     process_intel_debug_variable();
     glsl_type_singleton_init_or_ref();
     p->ctx = ralloc_context(NULL);
@@ -1706,7 +1716,7 @@ bool nm_compile_render_options(const nm_air_module_t *vs, const nm_air_module_t 
     p->vs_code = compile_stage(compiler, vs, p, vs);
     if (!p->vs_code) goto fail;
     p->fs_code = compile_stage(compiler, fs, p, vs);
-    if (!p->fs_code || (fs->color_count == 2 && p->sampled)) goto fail;
+    if (!p->fs_code || (fs->color_count == 2 && p->sampled && !fs->pointer_table)) goto fail;
     p->vs_threads = dev->max_vs_threads;
     p->ps_threads = dev->max_threads_per_psd;
     p->push_kb = dev->max_constant_urb_size_kb;

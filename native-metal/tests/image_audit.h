@@ -10,7 +10,7 @@ typedef struct {
     bool vulkan, llvm, nvmtl, spirv, avcodec;
 } image_audit_t;
 
-static image_audit_t audit_loaded_images(void) {
+static inline image_audit_t audit_loaded_images(void) {
     image_audit_t result = {0};
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; ++i) {
@@ -34,6 +34,6 @@ static image_audit_t audit_loaded_images(void) {
     return result;
 }
 
-static bool audit_passed(image_audit_t a) {
+static inline bool audit_passed(image_audit_t a) {
     return !a.vulkan && !a.llvm && !a.nvmtl && !a.spirv && !a.avcodec;
 }

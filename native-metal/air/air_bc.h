@@ -54,6 +54,8 @@ typedef struct {
     uint32_t buffer_size, buffer_align, field_count;
     struct { uint32_t offset, size, id; bool pointer; } fields[4];
     bool linear;
+    unsigned dimension;
+    bool write_only, sampled;
     bool writable;          // air.read_write or air.write
     uint32_t type_id;       // LLVM type ID of parameter
 } nm_air_arg_t;
@@ -144,6 +146,9 @@ static inline bool nm_valid_specialization(const nm_specialization *s) {
 
 typedef struct nm_air_module {
     nm_air_stage_t stage;
+    uint64_t pointer_table; // optional linked GPU buffer-address table
+    unsigned texture_base, max_work_group_size;
+    bool early_fragment_tests;
     char kernel_name[128];
     nm_bc_type_t *types;
     uint32_t type_count;
