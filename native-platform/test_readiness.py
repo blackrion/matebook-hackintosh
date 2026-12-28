@@ -205,3 +205,48 @@ class Staging(unittest.TestCase):
         info["IOKitPersonalities"]["FLMHTouchpad"] = dict(IONameMatch="PNP0C50")
         with self.assertRaisesRegex(ValueError, "unexpected PCI"):
             stack.metadata("FLMHTouchpad.kext", info, set(), set())
+
+
+class FullAudit(unittest.TestCase):
+    def test_tier2e_policy(self):
+        from scripts.verify_native_all import check_2e
+        rows = [dict(Enabled=True, BundlePath=n+".kext") for n in ("IntelHybridCores", "S0ixStandby")]
+        config = dict(Kernel=dict(Add=rows))
+        check_2e(config)
+        for name in ("CpuTscSync", "CPUFriend", "CPUFriendDataProvider", "NVMeFix"):
+            rows.append(dict(Enabled=True, BundlePath=name+".kext"))
+            with self.assertRaisesRegex(ValueError, "retired"):
+                check_2e(config)
+            rows[-1]["Enabled"] = False
+            check_2e(config)
+        rows[0]["Enabled"] = False
+        with self.assertRaisesRegex(ValueError, "missing"):
+            check_2e(config)
+
+    def test_config_simulation(self):
+        from scripts.verify_native_all import simulate_oc
+        import test_oc_config
+        for tier in (1, 2, 3):
+            fixture = test_oc_config.Config()
+            self.addCleanup(fixture.doCleanups)
+            fixture.fixture(tier)
+            before = test_oc_config.snapshot(fixture.root)
+            result = simulate_oc(tier, fixture.stage)
+            self.assertEqual(result["status"], "passed", result)
+            self.assertFalse(result["live_boot_verified"])
+            self.assertEqual(before, test_oc_config.snapshot(fixture.root))
+            (fixture.stage/"unlisted").touch()
+            self.assertEqual(simulate_oc(tier, fixture.stage)["status"], "failed")
+
+    def test_tool_results(self):
+        from scripts import verify_native_all as audit
+        with patch.object(audit, "step") as step:
+            step.return_value = dict(status="passed", output='{"warnings":0,"results":[]}')
+            result = audit.check_command("analyzer", ["sa"], 10)
+            self.assertEqual(result["metrics"], {"warnings": 0})
+            step.return_value = dict(status="passed", output="bad")
+            self.assertEqual(audit.check_command("ast", [], 1)["status"], "failed")
+            step.return_value = dict(status="passed", output="197 compile commands (168 native)\n")
+            self.assertEqual(audit.check_command("cdb", [], 1)["metrics"], dict(commands=197, native=168))
+            step.return_value = dict(status="timeout", limit_s=1)
+            self.assertEqual(audit.check_command("cdb", [], 1)["status"], "timeout")

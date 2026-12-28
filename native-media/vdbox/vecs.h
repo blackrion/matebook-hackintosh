@@ -23,3 +23,21 @@ typedef struct {
 } ve_packet;
 bool vecs_pack(ve_packet *out, const ve_job *job);
 bool vecs_verify(const ve_packet *packet, const ve_job *job);
+
+// CPU-only decoder -> VECS/SFC handoff, not a hardware command buffer.
+typedef enum { VE_AVC, VE_HEVC_MAIN10, VE_AV1_MAIN10 } ve_codec;
+typedef struct {
+    ve_job frame; // coded source dimensions, allocation sizes in bytes
+    ve_codec codec;
+    uint32_t decoded_uv_row; // decoder plane offset in source pitch units
+    uint32_t x, y, width, height; // visible 4:2:0 crop
+    uint32_t dst_width, dst_height, fps;
+    uint64_t budget; // one decoded surface + RGB surface + IECP page
+} ve_playback;
+typedef struct {
+    uint32_t x, y, uv_row, step_x_q16, step_y_q16;
+    uint64_t y_base, uv_base, rgb_base;
+    uint64_t allocation, bytes_per_second;
+    uint32_t indirect[VE_IECP];
+} ve_scale;
+bool vecs_plan(ve_scale *out, const ve_playback *job);

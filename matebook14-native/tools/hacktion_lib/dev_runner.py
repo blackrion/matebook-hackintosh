@@ -61,6 +61,8 @@ def add_run_subparser(subparsers: argparse._SubParsersAction) -> argparse.Argume
     # The workspace launcher registers native before the extension commands.
     native = subparsers.choices.get("native")
     if native is not None:
+        native.add_argument("--gate", action="store_true", help="Check CDB, AST, changed modules and affected Clang SA")
+        native.add_argument("--json", action="store_true", help="Emit --gate results as JSON")
         native.add_argument("--profile", action="store_true", help="Time offline native checks and report cache health")
         native.add_argument("--all-tests", action="store_true", help="Run parallel repository unit tests")
         native.add_argument("--changed", action="store_true", help="Check native modules changed since HEAD")

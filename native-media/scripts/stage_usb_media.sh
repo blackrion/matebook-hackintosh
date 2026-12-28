@@ -67,6 +67,7 @@ Phase C5 普通发现 4×200 轮，独立回放 8×200 轮，构建日志含 ASa
 私有 GT1 实例参数不扩充 Apple 能力表。VCS0、VCS1、VECS0 真机仅允许 MI 标记测试。
 encode.bin 为 AVC/Main/Main10 各 IDR、P 一组，共 1511 DWORD，仅离线验证，VCS0 编码首帧未签收。
 pipeline.txt 记录四路并发合成地址回放、取消与错包恢复。仅验证命令和引用，不验证像素或硬件。
+vecs.txt 另记录 1080p、2880×1920、4K60 解码表面与缩放预算模拟，未提交 VCS0/VECS0。
 vecs.bin 为四组离线 CSC 样本，禁止提交。DW51 bit 0 仍为 Level A。
 此目录未安装到系统或写入 USB。签名为 ad-hoc。请在本目录执行 shasum -a 256 -c SHA256SUMS。
 核对 exports.txt、deps.txt、signature.txt 和 offline.txt。信任函数在临时 Mach-O 路径返回 0，

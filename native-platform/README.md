@@ -172,7 +172,11 @@ native-platform/scripts/verify_native_all.sh
 
 ## 五模块离线总检
 
-从仓库根执行 `native-platform/scripts/verify_native_all.sh`。仅检查各模块 README、关键脚本 MIT 声明及 Bash 语法、MIT 许可正文和现有预检包，不执行其他模块构建或 MPS 扫描。每模块限 20 秒，平台单测与四表检查各限 45 秒，USB 总装限 90 秒。单测包含静音二进制的 CoreAudio 导入符号校验。总览原子写入 `/tmp/native-platform-audit/FULL_NATIVE_STATUS.json`。
+先用 `python3 -B scripts/gen_native_cdb.py` 生成本工作树的编译数据库。备齐默认包和隔离包后，用 `native-platform/scripts/stage_all_tiers.sh --assemble-only --tier all` 在 /tmp 组装三档审查包，再执行 `native-platform/scripts/verify_native_all.sh`。
+
+总检并行检查五模块源码和许可、默认包、平台单测、四表、总装、蓝图、CDB 新鲜度、严格 AST lint 和 Clang SA。它还按三档清单在临时目录模拟 OpenCore 配置，核对文件摘要和加载顺序。保留的驱动用占位文件模拟，Tier 2E 额外核对 IntelHybridCores、S0ixStandby 保留，CPUFriend、其数据提供者、NVMeFix 和 CpuTscSync 退场。结果原子写入 `/tmp/native-platform-audit/FULL_NATIVE_STATUS.json`。模拟不访问真实 EFI，也不证明启动或时钟稳定性。
+
+提交前可用 `./hacktion native --gate`，加 `--json` 后标准输出只含结构化结果。依次检查 CDB、严格 AST、变更模块的编译和测试，最后对受 C 系列源码或头文件变动影响的模块执行严格静态分析。干净工作树跳过编译与静态分析。数据库过期时门禁直接失败。默认严格分析覆盖内核、ObjC、VDBOX 和调度器。门禁遇到 Metal 源码变更时额外指定 `--module native-metal`，扫描该模块的 C 文件。
 
 - 只有五模块和四包全部通过且完成 KDK 检查才返回 0 并设置 `offline_ready=true`。受限模式 `FLMH_SOURCE_ONLY=1` 仅对照源码 plist，无法通过完整验收。缺包、损坏、超时和安全门禁失败均返回非零。始终记录 `live_boot_verified=false`。
 - Stage 3h 本机总检通过。Metal 为源码模块，媒体为用户态包。图形、输入和平台共五个 Kext 均默认拒绝启动。临时签名与同目录 SHA256SUMS 只能证明离线一致性。
@@ -180,7 +184,7 @@ native-platform/scripts/verify_native_all.sh
 
 ### Stage 3h 独立 U 盘蓝图
 
-总检包含限时 90 秒的蓝图检查。也可单独运行 `python3 -B -Werror native-platform/usb_manifest/oc_patch_plan.py`。输出为 `/tmp/native-platform-audit/OC_NATIVE_USB_DIFF.json` 与同名 Markdown。只读取仓内清单、预检包和校验所需的系统及 KDK 元数据，不探测 EFI，不生成 config.plist。
+总检包含限时 180 秒的蓝图检查。也可单独运行 `python3 -B -Werror native-platform/usb_manifest/oc_patch_plan.py`。输出为 `/tmp/native-platform-audit/OC_NATIVE_USB_DIFF.json` 与同名 Markdown。只读取仓内清单、预检包和校验所需的系统及 KDK 元数据，不探测 EFI，不生成 config.plist。
 
 四张保留表按提供方优先排序，八张 C 类表列为停用候选。11 个 A 类旧 ID 须待对应功能接管后再停用。保留 B 类 FLMHPlatform 的板级职责。五个 Kext 的声明依赖均来自 Apple，独立项依次为 XeGraphics、XeFramebuffer、FLMHTouchpad、FLMHKeyboard、FLMHPlatformNative。重复 ID、循环、未解析依赖、缺件或散列不符均阻断。XeMTLDriver、XeVADriver 仅供用户态复核。默认包全部禁止启动。两份蓝图均按以下顺序审阅。
 

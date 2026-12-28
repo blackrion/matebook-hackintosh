@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MIT
 """Bounded offline checks. Do not execute staged code or sibling builds."""
+from concurrent.futures import ThreadPoolExecutor
+import plistlib
+import shutil
+import tempfile
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,7 +18,7 @@ import sys
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from scripts.output import BASE, publish
-from usb_manifest.audit_oc_config import review
+from usb_manifest import audit_oc_config as oc
 from usb_manifest.verify_stack_bundle import SOURCE_ONLY, directory, locate, inspect, require, GATES, default_start
 
 SCRIPTS = {
@@ -124,32 +128,92 @@ def module(group):
     return result
 
 
-def main():
-    modules = {}
-    for group in SCRIPTS:
-        check = step(PYTHON + [__file__, group], 20)
-        modules[group] = json.loads(check["output"]) if check["status"] == "passed" else check
-    checks = {}
-    for name, args, limit in (
-        ("tests", ["-m", "unittest", "discover", "-s", str(HERE)], 45),
-        ("four_ssdt", [HERE/"acpi/verify_minimal_set.py"], 45),
-        ("usb_stack", [HERE/"usb_manifest/verify_stack_bundle.py"], 90),
-        ("oc_patch_plan", [HERE/"usb_manifest/oc_patch_plan.py"], 90),
-    ):
-        result = step(PYTHON + args, limit)
-        result.pop("output", None)
-        checks[name] = result
-    # Default packages remain mandatory. Audit any separately assembled review tree too.
-    for tier in (1, 2, 3):
-        path = Path(f"/tmp/native-tier{tier}-usb-stage")
-        if os.path.lexists(path):
+def simulate_oc(tier, path):
+    """Audit a disposable config against the assembled delta. Never load its drivers."""
+    try:
+        digest = complete_manifest(directory(path))
+        plan, sums = oc.review(path, tier)
+        rows = list(plan["kernel_enable"].values())
+        checks = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in ("ACPI", "Kexts"):
+                shutil.copytree(path/folder, root/folder, symlinks=True)
+            # Stand-ins for retained drivers that are absent from the delta.
+            keep = dict(oc.KEEP) if tier == 1 else {}
+            if tier == 2:
+                keep.update({k: oc.KEEP[k] for k in ("IntelXe", "IntelXeFB")})
+                keep.update(IntelHybridCores="mock.IntelHybridCores", S0ixStandby="mock.S0ixStandby")
+            for name, ident in keep.items():
+                contents = root/"Kexts"/(name+".kext")/"Contents"
+                (contents/"MacOS").mkdir(parents=True)
+                (contents/"MacOS"/name).write_bytes(b"simulation")
+                (contents/"Info.plist").write_bytes(plistlib.dumps(dict(
+                    CFBundleIdentifier=ident, CFBundleExecutable=name)))
+                rows.append(dict(Enabled=True, BundlePath=name+".kext", Arch="x86_64",
+                                 PlistPath="Contents/Info.plist", ExecutablePath="Contents/MacOS/"+name))
+            config = root/"config.plist"
+            tables = [dict(Enabled=True, Path=k) for k in plan["acpi_enable"]]
+            data = dict(ACPI=dict(Add=tables), Kernel=dict(Add=rows))
+            config.write_bytes(plistlib.dumps(data))
+            oc.audit(tier, config, root, path, checks)
+            if tier == 2:
+                check_2e(data)
+            require(all(ok for ok, _ in checks), " | ".join(msg for ok, msg in checks if not ok))
+        return dict(status="passed", simulated=True, files=len(sums), manifest_sha256=digest,
+                    drivers=list(plan["kernel_enable"]), retained_stubs=list(keep),
+                    checks=len(checks), live_boot_verified=False)
+    except oc.ERRORS as exc:
+        return dict(status="failed", error=str(exc), simulated=True, live_boot_verified=False)
+
+
+def check_2e(data):
+    enabled = {Path(name).stem.casefold() for name in oc.enabled(data, "Kernel", "BundlePath")}
+    require({"intelhybridcores", "s0ixstandby"} <= enabled, "Tier 2E missing retained driver")
+    require(not enabled.intersection({"cpufriend", "cpufrienddataprovider", "nvmefix", "cputscsync"}),
+            "Tier 2E retired driver enabled")
+
+
+def check_command(name, args, limit):
+    result = step(PYTHON + args, limit)
+    output = result.pop("output", "")
+    if result["status"] == "passed":
+        if name in ("ast", "analyzer"):
             try:
-                digest = complete_manifest(directory(path))
-                plan, sums = review(path, tier)
-                checks[f"tier{tier}"] = dict(status="passed", files=len(sums), manifest_sha256=digest,
-                    drivers=list(plan["kernel_enable"]), live_boot_verified=False)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-                checks[f"tier{tier}"] = dict(status="failed", error=str(exc))
+                metrics = json.loads(output)
+                metrics.pop("results", None)
+                result["metrics"] = metrics
+            except (ValueError, AttributeError, TypeError) as exc:
+                return dict(status="failed", error=str(exc))
+        elif name == "cdb":
+            match = re.fullmatch(r"(\d+) compile commands \((\d+) native\)", output.strip())
+            if not match:
+                return dict(status="failed", error="unexpected CDB summary")
+            result["metrics"] = dict(commands=int(match[1]), native=int(match[2]))
+    return result
+
+
+def main():
+    tools = HERE.parent/"scripts"
+    jobs = {
+        "tests": (["-m", "unittest", "discover", "-s", str(HERE)], 90),
+        "four_ssdt": ([HERE/"acpi/verify_minimal_set.py"], 45),
+        "usb_stack": ([HERE/"usb_manifest/verify_stack_bundle.py"], 180),
+        "oc_patch_plan": ([HERE/"usb_manifest/oc_patch_plan.py"], 180),
+        "cdb": ([tools/"gen_native_cdb.py", "--check"], 30),
+        "ast": ([tools/"run_native_ast_lint.py", "--strict", "--json"], 30),
+        "analyzer": ([tools/"run_native_analyzer.py", "--strict", "--json"], 180),
+    }
+    modules = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pending = {name: pool.submit(check_command, name, *args) for name, args in jobs.items()}
+        for tier, label in enumerate(("tier1", "tier2e", "tier3"), 1):
+            pending[label] = pool.submit(simulate_oc, tier, Path(f"/tmp/native-tier{tier}-usb-stage"))
+        sources = {group: pool.submit(step, PYTHON + [__file__, group], 90) for group in SCRIPTS}
+        for group, future in sources.items():
+            check = future.result()
+            modules[group] = json.loads(check["output"]) if check["status"] == "passed" else check
+        checks = {name: future.result() for name, future in pending.items()}
     failed = any(c["status"] != "passed" for c in checks.values()) or any(
         m.get("source") != "checked" or m.get("stage", {}).get("status") == "failed"
         for m in modules.values())
@@ -167,6 +231,9 @@ def main():
         package = result.get("stage", {})
         print(group, result.get("license", result.get("error")), package.get("status"),
               package.get("error", package.get("hint", "")))
+    for name, result in checks.items():
+        if result["status"] != "passed":
+            print(name, result["status"], result.get("error", result.get("reason", "")))
     print(status, path)
     return int(status != "passed")
 

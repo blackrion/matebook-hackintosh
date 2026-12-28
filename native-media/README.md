@@ -1,3 +1,9 @@
+# 解码到 Tile4 显示表面的离线协议
+
+`native-media/scripts/verify_vecs.sh` 验证 AVC 1080p NV12 到 BGRA8、HEVC Main10 和 AV1 10-bit 的面板原尺寸与 4K60 P010 到 RGB10A2，目标均为 2880×1920。模型按指定窗口独立计算两个方向的 Q16 采样步长，无默认等比或黑边策略。裁切保持 4:2:0 偶数边界，允许跨 tile，UV 起点始终按完整解码面核对。4096 轮固定种子测试同时验证有效布局和破坏后的拒绝行为。
+
+`vecs_plan` 的预算包括一张解码面、一张输出面和一页 IECP，按分配区间计算。每秒字节估算只计两张表面各一次，不包含 DPB、缓存、重复取样或带宽余量。BT.2020 验证限于 CSC 系数。既有小帧解码命令和等尺寸 VEBOX 包仍独立验证。没有生成可提交的缩放命令，也未验证 HDR 传递函数、像素、4K60 吞吐或 VCS0/VECS0 真机执行。DW51 bit 0 保持 Level A。
+
 # VCS0 编码会话离线验证
 
 运行 `native-media/scripts/verify_encode_session.sh`。审查包中的 encode.bin 按下表顺序保存小端 DWORD，

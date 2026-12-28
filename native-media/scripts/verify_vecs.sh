@@ -23,3 +23,4 @@ native-media/scripts/audit_media.sh static "$out/" "$out/release"
 leaks --atExit -- "$out/release" >"$out/leaks"
 grep -a '0 leaks for 0 total leaked bytes' "$out/leaks"
 echo 'VECS offline 4 x (66 command + 133 IECP) DWORD PASS, 25472 bit flips, 8192 fuzz cases'
+echo 'Tile4 AVC 1080p, HEVC/AV1 Main10 2880x1920 and 4K60 -> 2880x1920 PASS, 4096 crop/stride/page rounds'

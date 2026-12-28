@@ -91,6 +91,69 @@ class NativeChanges(unittest.TestCase):
             self.assertEqual(native.changed_modules(), {"native-input", "native-platform", "native-media"})
 
 
+class NativeGate(unittest.TestCase):
+    def setUp(self):
+        import runpy
+        self.parser = runpy.run_path(str(ROOT/"hacktion"))["build_parser"]()
+
+    def invoke(self, paths, failure=None):
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from unittest.mock import patch
+        args = self.parser.parse_args(["native", "--gate", "--json"])
+        output = StringIO()
+        calls = []
+
+        def command(*args):
+            calls.append(args[2:])
+            if failure:
+                raise failure
+
+        def verify(args, modules, analyze):
+            self.assertFalse(analyze)
+            calls.append(modules)
+
+        with patch.object(native, "changed_paths", return_value=paths), \
+             patch.object(native, "run", side_effect=command), \
+             patch.object(native, "verify_modules", side_effect=verify), \
+             redirect_stdout(output), redirect_stderr(StringIO()):
+            code = args.func(args)
+        result = json.loads(output.getvalue())
+        self.assertEqual(code, int(result["status"] == "failed"))
+        return calls, result
+
+    def test_clean_and_python_only(self):
+        for paths in ([], ["native-platform/test_platform.py"]):
+            calls, report = self.invoke(paths)
+            self.assertEqual(calls[:2], [("scripts/gen_native_cdb.py", "--check"),
+                                         ("scripts/run_native_ast_lint.py", "--strict")])
+            self.assertEqual(len(calls), 2+bool(paths))
+            self.assertEqual(report["checks"]["analyzer"]["status"], "skipped")
+
+    def test_analyzer_scope_and_order(self):
+        calls, report = self.invoke(["native-platform/test_platform.py", "native-media/vdbox/vecs.h",
+                                     "native-kext/XeMTLDriver/XeMTLDevice.m"])
+        self.assertEqual(calls[2], {"native-platform", "native-media", "native-kext"})
+        self.assertEqual(calls[3], ("scripts/run_native_analyzer.py", "--strict",
+                                    "--module", "native-kext", "--module", "native-media"))
+        self.assertEqual(report["status"], "passed")
+
+    def test_metal_c_is_not_silently_skipped(self):
+        calls, report = self.invoke(["native-metal/air/air_bc.c"])
+        self.assertEqual(calls[-1], ("scripts/run_native_analyzer.py", "--strict", "--module", "native-metal"))
+        self.assertEqual(report["analyzed"], ["native-metal"])
+
+    def test_fail_fast_and_conflicts(self):
+        calls, result = self.invoke([], subprocess.CalledProcessError(1, "cdb"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["checks"]["cdb"]["status"], "failed")
+        for flag in ("--changed", "--fast", "--codeql", "--profile", "--all-tests"):
+            with self.assertRaises(SystemExit):
+                native.run_native(self.parser.parse_args(["native", "--gate", flag]))
+        with self.assertRaises(SystemExit):
+            native.run_native(self.parser.parse_args(["native", "--json"]))
+
+
 class NativeCommands(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

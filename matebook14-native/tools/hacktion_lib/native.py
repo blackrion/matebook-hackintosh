@@ -2,6 +2,8 @@
 """Offline native-* checks. Build into a disposable directory, never stage or load drivers."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+import json
 import os
 import plistlib
 from pathlib import Path
@@ -9,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT/"scripts"))
@@ -19,7 +22,9 @@ PY = [sys.executable, "-B"]
 
 
 def run(*cmd, cwd=ROOT, quiet=False):
-    subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.DEVNULL if quiet else None)
+    # Propagate the JSON gate's redirected progress stream to child processes.
+    stream = sys.stderr if sys.stdout is sys.stderr else None
+    subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.DEVNULL if quiet else stream)
 
 
 def affected_modules(paths):
@@ -47,11 +52,15 @@ def affected_modules(paths):
     return selected
 
 
-def changed_modules():
+def changed_paths():
     # --no-renames reports both old and new modules, including staged moves.
     raw = subprocess.check_output(["git", "status", "--porcelain=v1", "-z",
                                    "--no-renames", "--untracked-files=all"], cwd=ROOT)
-    return affected_modules(os.fsdecode(row[3:]) for row in raw.split(b"\0") if row)
+    return [os.fsdecode(row[3:]) for row in raw.split(b"\0") if row]
+
+
+def changed_modules():
+    return affected_modules(changed_paths())
 
 
 def check_sources(modules):
@@ -96,7 +105,7 @@ def host_tests(out, db, fast, compile_one, module, compiler):
         test(name, files, ["CoreFoundation", "IOKit"] if name == "mt2" else [])
     test("binding", ["native-kext/tests/binding.cpp"])
     test("ioaccel", ["native-kext/tests/ioaccel.c", "native-kext/XeMTLDriver/IOAccel.c"], ["IOKit"])
-    groups = ["test", "test_dpb dpb", "test_c1 xe_lpm", "test_hcp hevc_hcp",
+    groups = ["test", "test_vecs vecs", "test_dpb dpb", "test_c1 xe_lpm", "test_hcp hevc_hcp",
               "test_encode encode_pak", "test_encode_session encode_session encode_pak", "test_avp_vebox av1_avp vebox",
               "test_pipeline xe_lpm hevc_hcp av1_avp vecs encode_session encode_pak"]
     for group in groups[:1] if fast else groups:
@@ -178,9 +187,71 @@ def xe_abi(out, db, objects):
     run(*PY, ROOT/"native-kext/abi/25G342/verify.py", KDK, build, cwd=xe)
 
 
+def gate(args):
+    start = time.monotonic()
+    checks = {}
+    modules = set()
+    analyzed = set()
+
+    def check(name, action):
+        before = time.monotonic()
+        try:
+            action()
+        except (Exception, SystemExit) as exc:
+            checks[name] = dict(status="failed", error=str(exc))
+        else:
+            checks[name] = dict(status="passed")
+        checks[name]["seconds"] = round(time.monotonic()-before, 3)
+        return checks[name]["status"] == "passed"
+
+    def changed():
+        paths = changed_paths()
+        modules.update(affected_modules(paths))
+        if not modules:
+            print("No native changes")
+            return
+        verify_modules(args, modules, analyze=False)
+        suffixes = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hh", ".hpp", ".hxx", ".inc"}
+        changed_sources = (p for p in paths if Path(p).suffix.lower() in suffixes)
+        analyzed.update(affected_modules(changed_sources))
+
+    with redirect_stdout(sys.stderr if args.json else sys.stdout):
+        passed = (check("cdb", lambda: run(*PY, "scripts/gen_native_cdb.py", "--check")) and
+                  check("ast", lambda: run(*PY, "scripts/run_native_ast_lint.py", "--strict")) and
+                  check("changed", changed))
+        if passed:
+            if analyzed:
+                check("analyzer", lambda: analyze_modules(analyzed))
+            else:
+                checks["analyzer"] = dict(status="skipped", reason="no affected C-family sources")
+    failed = any(c["status"] == "failed" for c in checks.values())
+    for name, result in checks.items():
+        if "error" in result:
+            print(name, result["error"], file=sys.stderr)
+    status = "failed" if failed else "passed"
+    seconds = round(time.monotonic()-start, 3)
+    if args.json:
+        print(json.dumps(dict(status=status, seconds=seconds, modules=sorted(modules),
+                              analyzed=sorted(analyzed), checks=checks)))
+    else:
+        print(f"Native gate {status} ({seconds}s)")
+    return int(failed)
+
+
+def analyze_modules(modules):
+    run(*PY, "scripts/run_native_analyzer.py", "--strict",
+        *(arg for m in sorted(modules) for arg in ("--module", m)))
+
+
 def run_native(args):
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["PATH"] += os.pathsep + str(Path.home()/".local/bin")
+    if getattr(args, "gate", False):
+        if args.changed or args.fast or args.codeql or args.profile or args.all_tests:
+            raise SystemExit("--gate must be used alone or with --json")
+        return gate(args)
+    if getattr(args, "json", False):
+        raise SystemExit("--json requires --gate")
     if getattr(args, "profile", False):
         if args.changed or args.fast or args.codeql or args.all_tests:
             raise SystemExit("--profile must be used alone")
@@ -200,12 +271,17 @@ def run_native(args):
         print("Changed:", *sorted(modules), flush=True)
     if not args.codeql:
         run(*PY, "scripts/run_native_ast_lint.py", "--strict")
+    verify_modules(args, modules)
+
+
+def verify_modules(args, modules, analyze=True):
     cache = None if args.codeql else shutil.which("ccache")
     print("native compiler cache:", cache or "disabled", flush=True)
     db = {Path(e["file"]): e["arguments"] for e in generate(fast=args.fast, modules=modules)
           if Path(e["file"]).parts[0] in modules}
     if args.changed:
         generate(check=True)
+    eligible = {p.parts[0] for p in db if kernel(p) or protocol_c(p) or p.suffix in (".m", ".mm")}
     with tempfile.TemporaryDirectory(prefix="hacktion-native-") as tmp:
         out = Path(tmp)
 
@@ -252,10 +328,8 @@ def run_native(args):
                 if not args.fast:
                     if "native-platform" in modules:
                         jobs.append(pool.submit(platform_tests))
-                    analyzed = sorted({p.parts[0] for p in db if kernel(p) or protocol_c(p) or p.suffix in (".m", ".mm")})
-                    if analyzed:
-                        jobs.append(pool.submit(run, *PY, "scripts/run_native_analyzer.py", "--strict",
-                                                *(arg for m in analyzed for arg in ("--module", m))))
+                    if analyze and eligible:
+                        jobs.append(pool.submit(analyze_modules, eligible))
                     if linked and modules.intersection(("native-kext", "native-media")):
                         for module in ("native-kext", "native-media", "matebook14-native"):
                             (out/module).mkdir()

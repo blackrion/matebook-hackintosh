@@ -31,13 +31,18 @@ def analyze(entry):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--module", choices=MODULES, action="append")
+    parser.add_argument("--module", choices=MODULES, action="append",
+                        help="restrict analysis to modules; explicit strict native-metal includes its C sources")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--objc", action="store_true", help="also analyze Objective-C with default checkers")
     parser.add_argument("--strict", action="store_true", help="include Objective-C, VDBOX and scheduler C, and fail on findings or analysis errors")
     args = parser.parse_args()
 
     def selected_unit(p):
+        # Pure C Metal has no kernel, ObjC or media protocol units. An explicit
+        # request must analyze it instead of reporting an empty selection.
+        if args.strict and args.module and p.parts[0] == "native-metal":
+            return p.suffix == ".c" or kernel(p) or p.suffix in (".m", ".mm")
         return (kernel(p) or ((args.objc or args.strict) and p.suffix in (".m", ".mm")) or
                 (args.strict and protocol_c(p)))
 
