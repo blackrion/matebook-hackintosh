@@ -1,0 +1,27 @@
+# XeTier3 首启诊断
+
+此目录仅提供模板。LaunchDaemon 以 root 运行一次，脚本位置由 plist 的
+`ProgramArguments` 指定。脚本及父目录须由 root 控制。模板未安装，也没有安装命令。
+采集目录为实验系统的 `/Users/Shared/tier3-diag`，首次创建为 root:admin 0750。
+已有目录权限不符、符号链接或同一启动 UUID 重复执行时会拒绝写入。
+
+脚本按 kern.boottime 计算第 15 秒和第 45 秒。启动过晚时立即补采，
+每轮的 captured.txt 记录实际 Unix 时间。每个探针独立写入 .txt、.err、.status，
+状态 124 表示 5 秒超时。每轮结束调用 sync。若系统在 launchd 启动前崩溃、
+磁盘不可写或内核停滞，无法保证有快照。服务退出时优先检查 GFX0 的留存字典。
+BAR0 来源是 assigned-addresses，地址分配不能证明 MMIO 读写成功。
+计数器以原始 IORegistry 和 sysctl 输出为准。
+
+在主系统仓库根目录，以有权读取实验 Data 卷和崩溃报告的账号执行。
+将下列预检文件名替换成与本次启动包对应的 preflight_tier3_volume.py 输出。
+
+```sh
+python3 -B native-kext/scripts/parse_tier3_diag.py --preflight B14.json
+python3 -B native-kext/scripts/parse_tier3_diag.py --preflight B14.json --json
+```
+
+默认读取 `/Volumes/XeTier3 - Data/Users/Shared/tier3-diag`，可用位置参数指定其他采集根目录。
+默认从同一 Data 卷推导 `Library/Logs/DiagnosticReports`，可用 `--reports` 覆盖。
+省略预检文件会显示 UUID 未核验。JSON 包含两个时点的字段、来源、缺项和加载 UUID。
+中文结论以最后可用快照为准，最后阶段只表示最后一次发布的位置。
+崩溃报告按文件修改时间筛选，需核对报告中的时间和启动标识。无启动时间时列出全部候选。

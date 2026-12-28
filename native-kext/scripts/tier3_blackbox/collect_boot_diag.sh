@@ -1,0 +1,81 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Run once as a LaunchDaemon. Keep partial output even if a probe times out.
+set -u
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+umask 077
+
+# macOS has no stock timeout(1). Give each probe (including pipelines) a
+# private process group. Never wait for an uninterruptible child after expiry.
+bounded() {
+    /usr/bin/perl -MPOSIX -e '
+        my $pid = fork();
+        defined $pid or die "fork: $!";
+        if (!$pid) {
+            POSIX::setpgid(0,0) or die "setpgid: $!";
+            exec @ARGV or die "exec: $!";
+        }
+        $SIG{ALRM} = sub { kill 9, -$pid, $pid; POSIX::_exit(124) };
+        alarm 5;
+        waitpid($pid,0);
+        alarm 0;
+        exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);
+    ' -- "$@"
+}
+
+capture() {
+    local name=$1
+    shift
+    bounded "$@" >"$out/$name.txt" 2>"$out/$name.err"
+    echo "$?" >"$out/$name.status"
+}
+
+collect() {
+    local out=$root/$uuid/t${1}s
+    bounded mkdir "$out" || return 1
+    printf '%s\n' "$uuid" >"$out/bootsessionuuid.txt"
+    printf '%s\n' "$boot" >"$out/boottime.txt"
+    bounded date +%s >"$out/captured.txt"
+    capture XeGraphics ioreg -lw0 -r -c XeGraphics &
+    capture XeFramebuffer ioreg -lw0 -r -c XeFramebuffer &
+    capture GFX0 ioreg -lw0 -r -n GFX0 &
+    capture sw_vers sw_vers &
+    capture disk diskutil info / &
+    capture kmutil bash -c 'kmutil showloaded | grep -Ei "XeGraphics|XeFramebuffer|IntelXe|NMXAccel|FLMH"; exit ${PIPESTATUS[0]}' &
+    capture counters bash -c 'sysctl -a | grep -Ei "XeCounters|XeQueueCounters|XeFbCounters"; exit ${PIPESTATUS[0]}' &
+    capture log log show --last 3m --style compact --predicate \
+        'eventMessage CONTAINS[c] "XeGraphics" OR eventMessage CONTAINS[c] "XeFramebuffer" OR ((process == "WindowServer" OR eventMessage CONTAINS[c] "WindowServer") AND (messageType == error OR messageType == fault))' &
+    capture dmesg bash -o pipefail -c 'dmesg | tail -n 300' &
+    wait
+    bounded sync
+}
+
+main() {
+    local root=/Users/Shared/tier3-diag uuid boot now delay target
+    uuid=$(bounded sysctl -n kern.bootsessionuuid) || return 1
+    [[ $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || return 1
+    boot=$(bounded sysctl -n kern.boottime) || return 1
+    [[ $boot =~ sec[[:space:]]*=[[:space:]]*([0-9]+) ]] || return 1
+    boot=${BASH_REMATCH[1]}
+    # Shared is world writable. Refuse pre-planted paths or an earlier session.
+    if [[ ! -d $root ]]; then
+        bounded mkdir "$root" || return 1
+        bounded chgrp admin "$root" && bounded chmod 750 "$root" || return 1
+    fi
+    [[ ! -L $root && $(bounded stat -f '%u:%Sg:%Lp' "$root") == 0:admin:750 ]] || return 1
+    # Darwin inherits the parent directory's group. Allow offline admin reads.
+    umask 027
+    bounded mkdir "$root/$uuid" || return 1
+    for target in 15 45; do
+        now=$(bounded date +%s) || return 1
+        delay=$((boot + target - now))
+        (( delay <= target )) || delay=$target
+        while (( delay > 0 )); do
+            local chunk=$((delay > 4 ? 4 : delay))
+            bounded sleep "$chunk" || break
+            delay=$((delay - chunk))
+        done
+        collect "$target"
+    done
+}
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main; fi
