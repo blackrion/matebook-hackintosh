@@ -48,10 +48,43 @@ class Image:
         self.asm = re.sub(r"(?m)^([0-9a-f]+)\s+movl\s+\$__[^,]+, %(ecx|edi)[^\n]*",
                           self.immediate, self.asm)
         # All inspected kext bundles have identity-mapped __DATA.
-        data = run("otool", "-l", path).split("segname __DATA\n", 1)[1]
+        self.commands = run("otool", "-l", path)
+        data = self.commands.split("segname __DATA\n", 1)[1]
         vm = int(re.search(r"vmaddr (\S+)", data)[1], 0)
         off = int(re.search(r"fileoff (\d+)", data)[1])
         require(vm == off, path)
+
+    def section(self, segment, name):
+        match = re.search(rf"sectname {name}\s+segname {segment}\s+addr (\S+)\s+size (\S+)\s+offset (\d+)",
+                          self.commands)
+        require(match, f"{self.path}: missing {segment},{name}")
+        addr, size, offset = (int(value, 0) for value in match.groups())
+        require(offset == addr and size and offset + size <= len(self.data), f"{self.path}: invalid {segment},{name}")
+        return addr, addr + size
+
+    def check_module(self, info):
+        text, end = self.section("__TEXT", "__text")
+        data, limit = self.section("__DATA", "__data")
+        module = self.symbols.get("_kmod_info", 0)
+        # SDK mach/kmod.h packs kmod_info_64_v1_t on 4-byte boundaries.
+        entries = module + 0xb4
+        require(data <= module and entries + 16 <= limit, f"{self.path}: invalid _kmod_info")
+        for index, field in enumerate(("start", "stop")):
+            slot = entries + index * 8
+            target, = struct.unpack_from("<Q", self.data, slot)
+            symbol = "__ZL" + tag("kmod" + field.title()) + "P9kmod_infoPv"
+            require(slot not in self.external and target and text <= target < end
+                    and target == self.symbols.get(symbol),
+                    f"{self.path}: _kmod_info.{field}={target:#x}, expected {symbol} in __TEXT,__text")
+        init, finish = self.section("__DATA", "__mod_init_func")
+        require((finish - init) % 8 == 0, f"{self.path}: malformed __mod_init_func")
+        version = info["CFBundleVersion"]
+        for key, expected in (("CFBundleInfoDictionaryVersion", "6.0"),
+                              ("CFBundleShortVersionString", version),
+                              ("OSBundleCompatibleVersion", version),
+                              ("OSBundleRequired", "Root")):
+            require(info.get(key) == expected, f"{self.path}: expected {key}={expected}")
+        print(f"{self.path.name}: _kmod_info start/stop, __mod_init_func and plist verified")
 
     def immediate(self, m):
         addr = int(m[1], 16)
@@ -355,6 +388,7 @@ def main():
             require(("XeAcquireMTL7D55V1" in defined) == (build != Path("build")),
                     "7D55 PCI provider isolation")
         result = Image(binary)
+        result.check_module(plistlib.loads((bundle / "Info.plist").read_bytes()))
         if name == "XeGraphics":
             for (parent, off), label in forward.items():
                 pc = result.symbols[label]

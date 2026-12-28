@@ -375,5 +375,8 @@ bool XeFBClientControl::start(IOService *p) {
 }
 
 extern "C" {
-KMOD_EXPLICIT_DECL(org.hacktion.XeFramebuffer, "0.1.0", nullptr, nullptr)
+// Module loading is independent of the IOService hardware start guard.
+static kern_return_t kmodStart(kmod_info_t *, void *) { return KERN_SUCCESS; }
+static kern_return_t kmodStop(kmod_info_t *, void *) { return KERN_SUCCESS; }
+KMOD_EXPLICIT_DECL(org.hacktion.XeFramebuffer, "0.1.0", kmodStart, kmodStop)
 }
