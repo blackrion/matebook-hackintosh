@@ -149,3 +149,25 @@ class Retirement(unittest.TestCase):
                 self.assertEqual(self.run_stage("2d")["status"], "FAIL")
         self.acpi["IORegistryEntryChildren"].append(node("device", IORegistryEntryName="TPDX"))
         self.assertFalse(self.run_stage("2d")["checks"]["c_ssdt_retirement"]["ok"])
+
+    def test_2e_retirement(self):
+        self.prepare_2d()
+        self.data.update(tsc_monotonic=dict(threads=16, samples=320000, regressions=0,
+                                            kernel_tsc_lines=1, kernel_errors=[]))
+        self.assertEqual(self.run_stage("2e")["status"], "FAIL")
+        self.loaded = self.loaded.replace("test.CpuTscSync (1)\n", "")
+        report = self.run_stage("2e")
+        self.assertEqual((report["status"], len(report["checks"])), ("PASS", 24))
+        self.assertEqual(self.run_stage("2d")["status"], "FAIL")
+        for driver in ("CPUFriend", "CPUFriendDataProvider", "NVMeFix"):
+            with patch.object(self, "loaded", self.loaded+"test."+driver+" (1)\n"):
+                self.assertEqual(self.run_stage("2e")["status"], "FAIL")
+        for obj, key, value in ((self.disk, "smart_status", "Failing"), (self.data, "bootargs", ""),
+                                (self.touch, "name", b"wrong"), (self.data, "stock", profile(b"changed")),
+                                (self.data, "tsc_monotonic", None)):
+            with patch.dict(obj, {key: value}):
+                self.assertEqual(self.run_stage("2e")["status"], "FAIL")
+        for key, value in (("threads", 1), ("samples", 0), ("regressions", 1),
+                           ("kernel_errors", ["TSC drift"]), ("kernel_tsc_lines", 0)):
+            with patch.dict(self.data["tsc_monotonic"], {key: value}):
+                self.assertFalse(self.run_stage("2e")["checks"]["tsc_monotonic"]["ok"])

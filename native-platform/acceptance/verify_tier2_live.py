@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Read-only Tier 2 checks. 2a observes retirement, 2b through 2d enforce stage-specific gates."""
+"""Read-only Tier 2 checks. 2a observes retirement, 2b through 2e enforce stage-specific gates."""
 import argparse
 import hashlib
 import json
@@ -13,6 +13,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance import verify_tier1_live as base
+from power import tsc_probe
 
 
 def bounded(value, low, high):
@@ -102,11 +103,13 @@ def collect_deep(stage="2a"):
         return value if key == "kern.sched" else int(value)
 
     extra = {}
-    if stage == "2d":
+    if stage in ("2d", "2e"):
         extra["bootargs"] = sample("kern.bootargs", lambda: base.run(
             "/usr/sbin/sysctl", "-n", "kern.bootargs").decode())
         extra["nvme"] = sample("SPNVMeDataType", lambda: json.loads(base.run(
             "/usr/sbin/system_profiler", "SPNVMeDataType", "-json")))
+    if stage == "2e":
+        extra["tsc_monotonic"] = sample("tsc_monotonic", tsc_probe.sample)
     return dict(**extra, stock=sample("stock", lambda: plistlib.loads(STOCK.read_bytes())),
                 acpi=sample("IOACPIPlane", lambda: plistlib.loads(
                     base.run("/usr/sbin/ioreg", "-alp", "IOACPIPlane"))),
@@ -174,14 +177,14 @@ def retirement(probes, nodes, acpi, stage):
     tpdx = "TPDX" in names if devices else None
     supplies = {k: usb.get(k) for k in ("kUSBSleepPowerSupply", "kUSBWakePowerSupply",
                                         "kUSBSleepPortCurrentLimit", "kUSBWakePortCurrentLimit")}
-    if stage == "2d":
+    if stage in ("2d", "2e"):
         # FTSCOFF clears TPLT on Darwin. Verify the observable effect only.
         touch = unique(devices, "IORegistryEntryName", "TPL1")
         hid = touch.get("name")
         check(probes, "ftsc_off_retirement", hid in (b"FTSC1000\0", "FTSC1000"),
               "需见唯一 TPL1/FTSC1000，缺失时无法确认屏蔽解除。",
               TPL1="TPL1" in names, evidence="enumeration_only")
-    ok = (direct and gpio and tpdx is False and (stage == "2d" or "TPL1" not in names)
+    ok = (direct and gpio and tpdx is False and (stage in ("2d", "2e") or "TPL1" not in names)
           and "EC" in names and
           bounded(temp, 2331, 3731) and all(type(v) is bool for v in clamshell.values()) and
           all(v == 0x6e for v in wake.values()) and bounded(power, 1, 1) and
@@ -219,7 +222,7 @@ def tier2d(probes, nodes, evidence, drivers):
 def evaluate(loaded, root, before, after, stage="2a", evidence=None,
              expect_backlight=None, wake_after=None):
     checks, bundles = common(loaded, root, before, after)
-    if stage not in ("2a", "2b", "2c", "2d"):
+    if stage not in ("2a", "2b", "2c", "2d", "2e"):
         raise ValueError("未知验收阶段")
     if expect_backlight is not None or wake_after is not None:
         diag = checks["FLMHPlatformDiag"]["snapshot"] or {}
@@ -245,13 +248,17 @@ def evaluate(loaded, root, before, after, stage="2a", evidence=None,
     topology = stats == EXPECTED and checks["cpuid"]["ok"]
     independent = topology and not drivers["IntelHybridCores"] and probes["xcpm_native_vectors"]["ok"]
     check(probes, "hybrid_sched_status", topology and drivers["IntelHybridCores"] == (stage != "2c")
-          and drivers["CpuTscSync"] and drivers["S0ixStandby"]
-          and drivers["NVMeFix"] == (stage != "2d"),
+          and drivers["CpuTscSync"] == (stage != "2e") and drivers["S0ixStandby"]
+          and drivers["NVMeFix"] == (stage not in ("2d", "2e")),
           "核对双队列、4P+8E、XCPM 及本阶段保留驱动。", sysctl=stats, loaded=drivers,
           native_dualq_candidate=independent)
     retirement(probes, nodes, evidence["acpi"], stage)
-    if stage == "2d":
+    if stage in ("2d", "2e"):
         tier2d(probes, nodes, evidence, drivers)
+    if stage == "2e":
+        result = evidence.get("tsc_monotonic")
+        check(probes, "tsc_monotonic", tsc_probe.passed(result),
+              "核对跨线程时钟倒退及内核 TSC 日志。", **(result or {}))
     if stage != "2a":
         checks.update(probes)
     report = finish(checks)
@@ -263,7 +270,7 @@ def evaluate(loaded, root, before, after, stage="2a", evidence=None,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("2a", "2b", "2c", "2d"), default="2a")
+    parser.add_argument("--stage", choices=("2a", "2b", "2c", "2d", "2e"), default="2a")
     parser.add_argument("--expect-backlight", type=int, choices=range(3), help="仅读取已发布的档位")
     parser.add_argument("--wake-after", type=int, help="同一次启动中，要求 wake_count 大于睡前值")
     args = parser.parse_args()
