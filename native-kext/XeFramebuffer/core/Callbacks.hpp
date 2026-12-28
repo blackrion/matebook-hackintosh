@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <stdint.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
+#include "Modes.hpp"
 namespace xe {
 // Serialized by the framebuffer's recursive lock. Never recycle a cookie.
 template<class Target> class VBlankCallback {
@@ -34,12 +36,42 @@ public:
 };
 
 class Control {
-    bool online = false;
+    bool online = false, connected = true;
+    unsigned timingID=0;
 public:
     enum Result { Success, Offline, Invalid, Unsupported };
+    void setTiming(unsigned id) { __atomic_store_n(&timingID,id,__ATOMIC_RELEASE); }
+    void setConnected(bool value) { __atomic_store_n(&connected,value,__ATOMIC_RELEASE); }
     void setOnline(bool state) { __atomic_store_n(&online, state, __ATOMIC_RELEASE); }
     Result query(unsigned selector, unsigned long inputBytes, void *output, unsigned long *size, const void *input = nullptr) const {
         if (!__atomic_load_n(&online, __ATOMIC_ACQUIRE)) return Offline;
+        if (selector==0x921) {
+            // ICL GetLinkConfig (0x801f8): zero-based framebuffer, one-based port.
+            // 0x805d4..0x806ea copies detailed V2 from +12, omitting reservedA.
+            if (!input || inputBytes<4) return Invalid;
+            uint32_t index;
+            __builtin_memcpy(&index,input,4);
+            if (index) return Unsupported;
+            if (!output || !size || *size<0xb0) return Invalid;
+            Scanout mode{__atomic_load_n(&timingID,__ATOMIC_ACQUIRE),0};
+            if (!mode.valid() || !__atomic_load_n(&connected,__ATOMIC_ACQUIRE)) return Offline;
+            IODetailedTimingInformationV2 timing{};
+            static_assert(sizeof(timing)==0xa0 && __builtin_offsetof(IODetailedTimingInformationV2,
+                          horizontalScaledInset)==12);
+            mode.timing(timing);
+            timing.numLinks=1;
+            timing.pixelEncoding=kIOPixelEncodingRGB444;
+            timing.bitsPerColorComponent=kIOBitsPerColorComponent10;
+            timing.colorimetry=kIOColorimetryNativeRGB;
+            timing.dynamicRange=kIODynamicRangeSDR;
+            uint8_t *out=static_cast<uint8_t *>(output);
+            const uint32_t header[]={0,~0u,9,0}, address[]={1,0,1};
+            __builtin_memcpy(out,header,sizeof(header));
+            __builtin_memcpy(out+16,reinterpret_cast<const uint8_t *>(&timing)+12,0x94);
+            __builtin_memcpy(out+0xa4,address,sizeof(address));
+            *size=0xb0;
+            return Success;
+        }
         // ICL 0xa6c20[5] -> 0xa67e8 -> GetPortStatus 0x810b0.
         // Only the one-based internal port is exposed. Read before writing (in-place allowed).
         // 0xa6c44[1] -> 0xa6aea -> GetPortCapability 0x822a0.
@@ -50,7 +82,7 @@ public:
             uint32_t port;
             __builtin_memcpy(&port,input,4);
             if (port != 1) return Unsupported;
-            const uint32_t status[4] = {port,0,selector==0x925 ? 1u : 0x0101001au,13};
+            const uint32_t status[4] = {port,0,selector==0x925 ? unsigned(__atomic_load_n(&connected,__ATOMIC_ACQUIRE)) : 0x0101001au,13};
             __builtin_memcpy(output,status,n);
             *size = n;
             return Success;

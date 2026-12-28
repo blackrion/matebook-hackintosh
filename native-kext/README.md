@@ -1,6 +1,6 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
-## Phase B4 Tier 3 准备 · 25G342 加载边界与面板协商
+## Phase B5 Tier 3 准备 · 25G342 加载边界与面板协商
 
 **尚不可冷启签收。** 两个新模块都直接引用 SystemKC 符号，不能按仅有 BootKC 的条件预链接。
 去掉 `OSBundleRequired=Root` 只纠正启动声明，不能把图形族移到 BootKC，也不能证明
@@ -12,11 +12,25 @@ OpenCore 能注入这两个模块。下面是本机 x86_64 的静态解析结果
 | IntelXeFB 0.1.8 | 369 | 86 | 5 | 460 | 无 |
 | XeGraphics START=0 | 344 | 377 | 0 | 721 | 无 |
 | XeGraphics START=1 | 358 | 386 | 0 | 744 | 无 |
-| XeFramebuffer START=0 | 300 | 95 | 0 | 395 | 无 |
-| XeFramebuffer START=1 | 313 | 97 | 0 | 410 | 无 |
+| XeFramebuffer START=0 | 304 | 92 | 0 | 396 | 无 |
+| XeFramebuffer START=1 | 313 | 94 | 0 | 407 | 无 |
 
-备份只有 IntelXe。IntelXeFB 取自本机扩展目录。两者 UUID 经 `dwarfdump --uuid` 与
-`kmutil showloaded` 核对一致。可在 native-kext 目录执行只读对照，输出每个符号的归属。
+2026-12-28 实测，备份 Kernel/Add 只启用这对中的 IntelXe。用
+`kmutil inspect -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc --show-kext-uuids`
+确认 IntelXeFB 来自 /Library/Extensions，AuxKC 和运行实例的 UUID 都是
+`01ABBC6F-BCF4-39A4-A9D5-D73676B754F1`。其 86 个 SystemKC 导入全部属于
+IOGraphicsFamily。加载序号为 IntelXe 81、IOGraphicsFamily 124、AGDC 134、
+IntelXeFB 140、IOAcceleratorFamily2 157。序号仅描述本次启动。
+
+备份和临时替换为 XeFramebuffer、XeGraphics 的配置均通过 ocvalidate 1.0.8。
+此检查只验证配置语法，未鉴定正在运行的引导器版本。旧 FB 匹配 IntelXeReady，
+新 FB 直接匹配同一 7D55 PCI 节点的 IOFramebuffer 类别，发布 XeFramebufferReady
+后才匹配 IOAccelerator 类别。两者都须先有相应 KC 符号。该顺序不能证明
+Kernel/Add 在预链接时可解析 SystemKC。VA 发现依据
+[Discovery.md](../native-media/abi/25G342/Discovery.md)，仅在 XeAppleGVAProbe
+记录 IODVDBundleName 和 IOVARendererID 的类型，包检查拒绝在顶层发布占位值。
+
+可在 native-kext 目录执行只读对照，输出每个符号的归属。
 
 ```sh
 python3 -B scripts/check_reference_kc.py \
@@ -32,7 +46,7 @@ python3 -B scripts/check_reference_kc.py \
   共用 SystemKC 的 IOGraphicsFamily 600。两个构建均无 bsd 导入，已删除声明。
   XeGraphics 另用 BootKC 的 IOSurface 393.5.11 和 SystemKC 的 IOAcceleratorFamily2
   487.4.4，后者提供 377 / 385 个符号。START=1 还直接引用 IOGraphicsFamily 的
-  `IOFramebuffer::metaClass`。XeFramebuffer 由 IOGraphicsFamily 提供 80 / 81 个符号，
+  `IOFramebuffer::metaClass`。XeFramebuffer 由 IOGraphicsFamily 提供 77 / 78 个符号，
   由 SystemKC 的 AppleGraphicsDeviceControl 8.1.12 提供 15 / 16 个符号。
 - 审查包内两份 `*.imports.tsv` 按符号列出集合、提供者与版本，纳入 SHA-256。
   [打包门禁](scripts/check_package.py) 核对 nm 与 kmutil，拒绝漏项、重复归属、
@@ -54,11 +68,24 @@ KDK 的 AppleIntelFramebuffer 覆盖 enableController、时序、属性和 Gamma
 深度 0 为 BGRA8，深度 1 为低位红的 RGB10A2。XeFramebufferDiag 的 mode_id、
 depth_index、refresh_hz、pixel_format（BGRA 或 RG10 数字标签）与 bpc 描述扫描面，
 链路仍要求 10-bit。启动时只接受 120 Hz 线性 GOP，并检查 GGTT、平面与 LIVE 一致性。
-setDisplayMode 仅在硬件已经锁存目标后更新状态，未实现主动改写 VTOTAL、转换 GOP
-或为 8-bit / 60 Hz 提交 Tile4。当前只允许 120 Hz RGB10 提交。Gamma 仅在 Blank
-暂存 3×1024 个 16-bit 样本，恢复时连同色彩状态写入，唤醒首帧回读不符则拒绝点亮。
-面板电源回调、AGDC 扩展、WindowServer 实际切换和真机中断仍需验证。
 
+[主动切换](XeFramebuffer/hw/Modeset.hpp) 仅操作原始线性 GOP，要求 GGTT 仍在、
+SURF 与 LIVE 一致、无在途提交，拒绝 VRR、PSR、FBC、异步翻页及 FIFO underrun。
+setDetailedTimings 只接受与两项静态时序完全相同的 V2 数据。setDisplayMode 在新帧
+前半段依次写 VBLANK、VSYNC、VTOTAL 和 STRIDE、CTL、SURF，再跨帧回读。
+每次等候最多 40 次 1 ms 睡眠。尚未以实机证明时序与平面同时锁存、无撕裂或色彩正确。
+不转换旧像素，需生产者重绘。Tile4 提交仍限 120 Hz RGB10，已翻到 Tile4 后拒绝改模式。
+
+XeFramebufferDiag 的 mode_switch_count 只计成功变更，mode_switch_ns 计最近一次尝试。
+mode_error 为 0 成功、2 前提不符、3 写前超时、4 迟到后恢复 GOP、5 回读失败后恢复
+GOP、6 无法证明回滚成功。最后一种清空模式并阻断提交。背光使用 SDK 连接属性
+`'bklt'`（0–1024），只对已启用 AUX 亮度模式的面板发布 IODisplayHasBacklight。
+DPCD 写后回读，失败尝试恢复，brightness_1024 为 0xffffffff 表示未知。
+睡醒依赖 XePanelStep7D55V1 完成链路训练和新帧交接，恢复亮度后才能进入 Light。
+此回调的真实所有者、AppleBacklightDisplay 滑块和 WindowServer 冷启均未签收。
+
+[故障仿真](tests/ActiveModes.hpp) 覆盖四种组合、时序和平面写丢失、帧停滞、
+回滚失败、唤醒时 AUX 超时与重试、AGDC 端口和链路快照。
 [联合测试](tests/Modes.hpp) 使用 SDK 时序结构及模拟寄存器，覆盖四种组合、错误格式、
 重复中断、120 次回调、Gamma 与唤醒后帧号重置。ASan/UBSan、TSan 和 leaks 分开执行。
 本次现役 waitlat_stats 未提供 mtl_dispatch faults，真机脚本在握手前拒绝缺失的计数器。
@@ -774,11 +801,13 @@ Wave 11 的外部启动资源要求已由 B2 接管流程替代，当前边界�
 
 | 选择器 | KDK 分派及字段依据 | 返回 |
 |---|---|---|
-| 0x925 | 0xa5e50、0xa6c20[5]、0xa681e、0x810c1–0x810eb | 12 字节，+8 为状态，当前取在线内屏模型值 1 |
+| 0x925 | 0xa5e50、0xa6c20[5]、0xa681e、0x810c1–0x810eb | 12 字节，+8 为状态，随 HPD 后回读、供电与回滚状态刷新 |
 | 0x941 | 0xa625e、0xa6c44[1]、0xa6b20、0x822d6、0x8234a | 16 字节，+8 为 0x0101001a，+12 为 13，未声明可选能力 |
 
-0x921 在 0xa67c6 调用 GetLinkConfig，依赖真实链路状态。链路、独立电源及色深查询仍返回
-Unsupported。未采集 WindowServer 调用频次，也未验证 ICL 基础能力位在 7D55 上的实际表现。
+0x921 在 0xa67c6 调用 GetLinkConfig。0x805d4 起读取详细时序 +12，
+0x8066a 起写输出 +16，0x806f5 写 +0xac。只提供 FB 0 的 0xb0 字节只读快照，
+含已记录时序、端口 1、流 0、固定 RGB444 10-bit SDR。标志位 0x9 是候选值。
+独立 GetStreamConfig、写操作和扩展电源查询仍不支持。未采集 WindowServer 调用频次，也未验证 ICL 基础能力位在 7D55 上的实际表现。
 
 ### 2026-12-27 验证记录
 

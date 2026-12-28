@@ -191,6 +191,11 @@ def main():
             fb.data.startswith(bytes.fromhex("49 c7 45 00 dc 00 00 00"), 0xa6015) and
             fb.data.startswith(bytes.fromhex("49 c7 45 00 2c 00 00 00"), 0xa6731),
             "AGDC selectors and output lengths")
+    require(fb.data.startswith(bytes.fromhex("e8 2d 9a fd ff"), 0xa67c6) and
+            fb.data.startswith(bytes.fromhex("48 8b 48 0c"), 0x805d4) and
+            fb.data.startswith(bytes.fromhex("48 89 4b 10"), 0x8066a) and
+            fb.data.startswith(bytes.fromhex("c7 83 ac 00 00 00 01 00 00 00"), 0x806f5),
+            "ICL GetLinkConfig timing and active state offsets")
     event, fast, task = "IOAccelEventMachine2", "IOAccelEventMachineFast2", "IOAccelTask"
     family.check(event, "OSObject", 0xf0, 0x11eb9)
     family.check(fast, event, 0xd30, 0x2ff2d)
@@ -340,7 +345,7 @@ def main():
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x2c0)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x310)],
     }.items():
         if staged:
             bundle = staged / (name + ".kext/Contents")
@@ -373,6 +378,9 @@ def main():
                 require(match["IOPropertyMatch"] == {"XeFramebufferReady": True} and
                         match["IOMatchCategory"] == "IOAccelerator" and
                         match["MetalPluginName"] == "XeMTLDriver", "Metal matching")
+            else:
+                require(match["IOMatchCategory"] == "IOFramebuffer" and
+                        "IOPropertyMatch" not in match, "framebuffer must match before accelerator")
             (bundle / "Info.plist").write_bytes(info)
             objects = [build / src.with_suffix(".o").name for folder in ("core", "hw")
                        for src in sorted((Path(name) / folder).glob("*.cpp"))]
@@ -455,7 +463,10 @@ def main():
                     0xa20: "13setGammaTableEjjjPv",
                     0xa30: "12getAttributeEjPm",
                     0xa38: "27getTimingInfoForDisplayModeEiP19IOTimingInformation",
+                    0xa48: "18setDetailedTimingsEP7OSArray",
                     0xa50: "18getConnectionCountEv",
+                    0xa58: "25setAttributeForConnectionEijm",
+                    0xa60: "25getAttributeForConnectionEijPm",
                     0xa28: "12setAttributeEjm",
                     0xac0: "13hasDDCConnectEi",
                     0xac8: "11getDDCBlockEijjjPhPy",

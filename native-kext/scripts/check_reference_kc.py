@@ -5,6 +5,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import tempfile
 
 
 def run(*args):
@@ -40,6 +41,46 @@ def audit(bundle, name, uuid, counts, libraries, required, missing):
 if __name__ == "__main__":
     if len(sys.argv) != 3 or run("sw_vers", "-buildVersion").strip() != "25G342":
         sys.exit("Requires 25G342 and paths to IntelXe.kext and IntelXeFB.kext")
+    # Identify actual boot sources separately from the symbol provider KC.
+    oc = Path(sys.argv[1]).resolve().parents[1]
+    config = plistlib.loads((oc / "config.plist").read_bytes())
+    entries = config["Kernel"]["Add"]
+    enabled = [e["BundlePath"] for e in entries if e["Enabled"]]
+    if "IntelXe.kext" not in enabled or any("IntelXeFB.kext" in path for path in enabled):
+        sys.exit("Unexpected OpenCore Kernel/Add baseline")
+    # Schema only. Never stage a boot configuration with the review artifacts.
+    slot = next(i for i, e in enumerate(entries) if e["Enabled"] and e["BundlePath"] == "IntelXe.kext")
+    entries[slot:slot+1] = [
+        dict(entries[slot], BundlePath=f"{name}.kext", ExecutablePath=f"Contents/MacOS/{name}",
+             Comment=name) for name in ("XeFramebuffer", "XeGraphics")]
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / "config.plist"
+        probe.write_bytes(plistlib.dumps(config, sort_keys=False))
+        for file in (oc / "config.plist", probe):
+            report = run("ocvalidate", file)
+            if "OpenCore version 1.0.8!" not in report or "No issues found" not in report:
+                sys.exit("Requires OpenCore 1.0.8 schema validation")
+    print("ocvalidate 1.0.8: baseline + temporary FB-first pair passed (syntax only)")
+    bundle = Path(sys.argv[2]).resolve()
+    data = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+    mtl = data["IOKitPersonalities"]["IntelXeFB-MTL"]
+    if (mtl.get("IOPCIMatch") != "0x7d558086" or mtl.get("IOMatchCategory") != "IOFramebuffer"
+            or mtl.get("IOPropertyMatch") != {"IntelXeReady": True}):
+        sys.exit("Unexpected 7D55 reference personality")
+    aux = run("kmutil", "inspect", "-A", "/Library/KernelCollections/AuxiliaryKernelExtensions.kc",
+              "--show-kext-uuids")
+    loaded = run("kmutil", "showloaded")
+    for path in (Path(sys.argv[1]), bundle):
+        info = plistlib.loads((path / "Contents/Info.plist").read_bytes())
+        binary = path / "Contents/MacOS" / info["CFBundleExecutable"]
+        uuid = run("dwarfdump", "--uuid", binary).split()[1]
+        identifier = info["CFBundleIdentifier"]
+        if not any(identifier + " " in row and uuid in row for row in loaded.splitlines()):
+            sys.exit(f"{identifier}: loaded UUID mismatch")
+        if path == bundle and not any(identifier in row and str(bundle) in row and uuid in row
+                                      for row in aux.splitlines()):
+            sys.exit("Missing matching AuxKC framebuffer")
+    print("OC Kernel/Add: IntelXe only of the pair; IntelXeFB: AuxKC, both loaded UUIDs match")
     common = {"com.apple.kpi." + k: "10.0.0" for k in ("bsd", "iokit", "libkern", "mach")}
     common["com.apple.iokit.IOPCIFamily"] = "1.1"
     slots = {"__ZN9IOService19_RESERVEDIOService0Ev", "__ZN9IOService19_RESERVEDIOService1Ev"}

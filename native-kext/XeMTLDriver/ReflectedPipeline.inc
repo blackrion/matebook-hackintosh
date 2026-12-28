@@ -25,7 +25,7 @@ static id reflectedRender(MTLRenderPipelineDescriptor *d,XeMTLFunction *vs,
         if (layout.stepFunction!=MTLVertexStepFunctionPerVertex || layout.stepRate!=1 ||
             layout.stride>2048) return nil;
         attrs[i]=(nm_vertex_layout){(unsigned)attr.bufferIndex,(unsigned)attr.offset,
-            (unsigned)layout.stride,(unsigned)(attr.format-MTLVertexFormatFloat+1)};
+            (unsigned)layout.stride,(unsigned)(attr.format-MTLVertexFormatFloat+1),NM_FLOAT};
     }
     XeMTLRenderPipelineState *state=[XeMTLRenderPipelineState new];
     nm_pipeline *p=state->_generic=calloc(1,sizeof(*p));

@@ -141,6 +141,37 @@ AuxBacklight::Result AuxBacklight::brightness(int percent, unsigned ms) {
     saved = percent;
     return Ok;
 }
+AuxBacklight::Result AuxBacklight::slider(unsigned &index, bool set) {
+    if (set && index>1024) return Invalid;
+    Power session(io);
+    if (session.initial & busy) return Busy;
+    uint8_t cap[3], mode, bits=8, data[2];
+    Result r=read(0x700,cap,3);
+    if (r!=Ok) return r;
+    if (cap[0]>5 || !(cap[1]&1) || !(cap[2]&2)) return Invalid;
+    if ((r=read(0x721,&mode,1))!=Ok) return r;
+    if ((mode&3)!=2) return Invalid;
+    unsigned size=(cap[2]&4)?2:1;
+    if (size==2 && (r=read(0x724,&bits,1))!=Ok) return r;
+    bits&=31;
+    if (!bits || bits>16) return Invalid;
+    unsigned max=(1u<<bits)-1;
+    if ((r=read(0x722,data,size))!=Ok) return r;
+    unsigned old=size==2 ? 256u*data[0]+data[1] : data[0];
+    if (old>max) return Protocol;
+    if (!set) {
+        index=(old*1024+max/2)/max;
+        return Ok;
+    }
+    unsigned target=(index*max+512)/1024;
+    if (index && !target) target=1;
+    uint8_t level[]={uint8_t(target>>8),uint8_t(target)}, check[2];
+    if ((r=write(0x722,level+2-size,size))!=Ok) return r;
+    if ((r=read(0x722,check,size))==Ok && !__builtin_memcmp(check,level+2-size,size)) return Ok;
+    write(0x722,data,size);
+    return r==Ok ? Protocol : r;
+}
+
 AuxBacklight::Result AuxBacklight::resume() { return saved < 0 ? Invalid : brightness(saved, 0); }
 AuxBacklight::Result AuxBacklight::check(unsigned n) {
     if (!validLanes(n)) return Invalid;

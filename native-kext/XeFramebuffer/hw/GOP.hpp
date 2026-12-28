@@ -53,9 +53,9 @@ struct GOP {
         return true;
     }
     // Only flat linear GGTT can be exposed through the CPU aperture.
-    bool linear(uint64_t length) const {
+    bool linear(uint64_t length, unsigned id=1) const {
         constexpr unsigned bytes = PanelMode::width * 4 * PanelMode::height;
-        return startup() && !(ctl & ((7u<<10)|(1u<<9))) &&
+        return (native({id,0}) || native({id,1})) && !(ctl & ((7u<<10)|(1u<<9))) &&
                stride == PanelMode::width*4/64 && uint64_t(surface)+bytes <= length;
     }
 };

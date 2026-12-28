@@ -48,6 +48,12 @@
 				<dict>
 					<key>IOGVACodec</key><string>Gen11</string>
 				</dict>
+				<!-- Discovery.md: names and types only. No loadable VA bundle yet. -->
+				<key>DiscoveryTypes</key>
+				<dict>
+					<key>IODVDBundleName</key><string>OSString</string>
+					<key>IOVARendererID</key><string>OSNumber</string>
+				</dict>
 				<key>Verified</key><false/>
 			</dict>
 			<key>MetalPluginName</key>

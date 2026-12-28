@@ -3,7 +3,9 @@
 #include "Gate.hpp"
 #include "core/FbCounters.hpp"
 #include "hw/VBlank.hpp"
-#include "hw/GOP.hpp"
+#include "hw/Modeset.hpp"
+#include "hw/AuxBacklight.hpp"
+#include <libkern/c++/OSArray.h>
 #include "../XeGraphics/hw/Diag.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -18,6 +20,8 @@ class XeFBClientControl final : public AppleGraphicsDeviceControl {
     OSDeclareDefaultStructors(XeFBClientControl)
     xe::Control state;
 public:
+    void timing(unsigned id) { state.setTiming(id); }
+    void connected(bool value) { state.setConnected(value); }
     bool start(IOService *p) override;
     void stop(IOService *p) override { state.setOnline(false); if (XE_ALLOW_LIVE_HW_START) AppleGraphicsDeviceControl::stop(p); }
     IOReturn vendor_doDeviceAttribute(unsigned int, unsigned long *, unsigned long,
@@ -39,6 +43,14 @@ class XeFramebuffer final : public IOFramebuffer {
     OSDeclareDefaultStructors(XeFramebuffer)
     xe::Bar0 bar;
     xe::FrameDiag diag{};
+    xe::Modeset modes{};
+    bool adjust(unsigned value) {
+        if (value>1024 || !pipe->activity()) return false;
+        xe::AuxBacklight aux(registers);
+        if (aux.slider(value,true)!=xe::AuxBacklight::Ok) return false;
+        diag.brightness=value;
+        return true;
+    }
     xe::PCIState initial{};
     bool ready=false;
     using D=xe::Diagnostic;
@@ -60,6 +72,7 @@ class XeFramebuffer final : public IOFramebuffer {
     using Mode = xe::PanelMode;
     using Scanout = xe::Scanout;
     void record(Scanout mode) {
+        if (control) control->timing(mode.id);
         diag.mode=mode.id;
         diag.depth=mode.depth;
         diag.format=mode.format();
@@ -120,6 +133,7 @@ public:
         xe::GOP gop{};
         if (!xe::GOP::probe(xe::DisplayRead::from(io),gop) ||
             !gop.linear(aperture->getLength())) return failed();
+        modes.boot=gop;
         diag.base=gop.surface;
         diag.width=Mode::width;
         diag.height=Mode::height;
@@ -132,11 +146,17 @@ public:
         diag.mark(D::FamilyStart);
         report();
         registers = io;
+        unsigned level=0;
+        if (xe::AuxBacklight(io).slider(level,false)==xe::AuxBacklight::Ok) {
+            diag.brightness=level;
+            setProperty(kIODisplayHasBacklightKey,true);
+        } else removeProperty(kIODisplayHasBacklightKey);
         pipe = new xe::Transaction(io, this, [](void *ctx, uint64_t fence) {
             static_cast<XeFramebuffer *>(ctx)->signalTransactionComplete(fence);
         });
         control = new XeFBClientControl;
         if (pipe && control && control->init() && IOFramebuffer::start(p)) {
+            control->timing(diag.mode);
             if (control->attach(this)) {
                 if (control->start(this)) {
                     // Both personalities match the same PCI nub. Never block its
@@ -212,6 +232,15 @@ public:
         return setAttribute(kIOPowerAttribute,ordinal);
     }
     IOReturn setAttribute(IOSelect attr, uintptr_t value) override {
+        if (attr=='bklt') {
+            if (value>1024) return kIOReturnBadArgument;
+            if (!lock) return kIOReturnNotReady;
+            Guard guard(lock);
+            if (!ready || !pipe || !diag.active || !pipe->power.running()) return kIOReturnNotReady;
+            if (!adjust(unsigned(value))) return kIOReturnIOError;
+            report();
+            return kIOReturnSuccess;
+        }
         if (attr!=kIOPowerAttribute && attr!=kIODriverPowerAttribute)
             return IOFramebuffer::setAttribute(attr,value);
         if (!XE_ALLOW_LIVE_HW_START || !lock || value>2) return kIOReturnBadArgument;
@@ -232,7 +261,12 @@ public:
             auto provider=fb->getProvider();
             if (!provider || provider->callPlatformFunction("XePanelStep7D55V1",false,fb,&step,&image,nullptr)
                                 !=kIOReturnSuccess) return false;
-            if (step==Power::FreshLatch && !fb->latched({fb->diag.mode,fb->diag.depth})) return false;
+            if (step==Power::FreshLatch) {
+                Scanout target{fb->diag.mode,fb->diag.depth};
+                if (!fb->latched(target) && fb->modes.change(fb->registers,fb->modes.startup(),
+                    target,[] { IOSleep(1); })!=xe::Modeset::Applied) return false;
+                if (fb->diag.brightness!=~0u && !fb->adjust(fb->diag.brightness)) return false;
+            }
             if (fb->opened && step==Power::Dark) fb->handleEvent(kIOFBNotifyDidPowerOff);
             return true;
         }});
@@ -244,6 +278,7 @@ public:
         diag.mark(value==Power::Sleep ? D::Sleep:D::Resume);
         if (!ok) diag.fail();
         else diag.active=value==Power::On;
+        if (control) control->connected(ok && diag.active);
         report();
         return ok ? kIOReturnSuccess : kIOReturnNotReady;
     }
@@ -281,18 +316,51 @@ public:
         data->release();
         return ok ? kIOReturnSuccess : kIOReturnBadArgument;
     }
+    IOReturn setDetailedTimings(OSArray *array) override {
+        // Only aliases of the permanent immutable EDO142 modes are accepted.
+        if (!array) return kIOReturnSuccess;
+        if (array->getCount()>Scanout::count) return kIOReturnUnsupportedMode;
+        for (unsigned i=0;i<array->getCount();++i) {
+            auto data=OSDynamicCast(OSData,array->getObject(i));
+            if (!data || data->getLength()!=sizeof(IODetailedTimingInformationV2))
+                return kIOReturnBadArgument;
+            bool found=false;
+            for (unsigned id=1;id<=Scanout::count;++id) {
+                IODetailedTimingInformationV2 t{};
+                Scanout{id,0}.timing(t);
+                if (!memcmp(&t,data->getBytesNoCopy(),sizeof(t))) found=true;
+            }
+            if (!found) return kIOReturnUnsupportedMode;
+        }
+        return kIOReturnSuccess;
+    }
     IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override {
         Scanout next{unsigned(id),unsigned(depth)};
         if (!next.valid()) return kIOReturnUnsupportedMode;
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        if (!pipe || !pipe->power.running()) return kIOReturnNotReady;
+        if (!pipe || !diag.active || !pipe->power.running()) return kIOReturnNotReady;
         if (!pipe->idle() || complete) return kIOReturnBusy;
-        // Never reinterpret a live GOP surface or claim an unlatched timing.
-        if (!latched(next)) return kIOReturnNotReady;
-        record(next);
+        using M=xe::Modeset;
+        auto start=nowNS();
+        bool same=diag.mode==next.id && diag.depth==next.depth;
+        auto result=same && latched(next) ? M::Unchanged :
+            pipe->activity() && modes.boot.present(bar.gsm()) ?
+            modes.change(registers,{diag.mode,diag.depth},next,[] { IOSleep(1); }) : M::Unsafe;
+        diag.elapsed=nowNS()-start;
+        bool ok=result==M::Applied || result==M::Unchanged;
+        diag.error=ok ? 0 : unsigned(result);
+        if (result==M::Applied) ++diag.changes;
+        if (ok) record(next);
+        if (ok || result==M::Readback || result==M::Late) control->connected(true);
+        if (result==M::Readback || result==M::Late) record(modes.startup());
+        if (result==M::Lost) {
+            diag.active=false;
+            diag.mode=diag.refresh=diag.bpc=diag.format=diag.depth=0;
+            control->connected(false);
+        }
         report();
-        return kIOReturnSuccess;
+        return ok ? kIOReturnSuccess : result==M::Timeout ? kIOReturnTimeout : kIOReturnNotReady;
     }
     xe::Transaction *transactions() const { return pipe; }
     // Serialized by the display owner with producer and IRQ callbacks.
@@ -364,11 +432,32 @@ public:
         xe::GOP gop{};
         auto view = xe::DisplayRead::from(registers);
         if (!mem || !xe::validRange(mem->getPhysicalAddress(),mem->getLength(),true) ||
-            !xe::GOP::probe(view,gop) || !gop.linear(mem->getLength()) || !gop.present(bar.gsm()))
+            !xe::GOP::probe(view,gop) || !gop.linear(mem->getLength(),diag.mode) || !gop.present(bar.gsm()))
             return nullptr;
         return IODeviceMemory::withSubRange(mem,gop.surface,Mode::width*4*Mode::height);
     }
     IOItemCount getConnectionCount() override { return 1; }
+    IOReturn setAttributeForConnection(IOIndex index,IOSelect attr,uintptr_t value) override {
+        if (!index && attr=='bklt') return setAttribute(attr,value);
+        return IOFramebuffer::setAttributeForConnection(index,attr,value);
+    }
+    IOReturn getAttributeForConnection(IOIndex index,IOSelect attr,uintptr_t *value) override {
+        if (index || !value) return kIOReturnBadArgument;
+        if (attr=='bklt') return getAttribute(attr,value);
+        if (attr==kConnectionFlags) { *value=kIOConnectionBuiltIn; return kIOReturnSuccess; }
+        if (attr==kConnectionEnable || attr==kConnectionCheckEnable ||
+            attr==kConnectionControllerColorDepth || attr==kConnectionColorDepthsSupported) {
+            if (!lock) return kIOReturnNotReady;
+            Guard guard(lock);
+            if (!pipe) return kIOReturnNotReady;
+            if (attr==kConnectionControllerColorDepth) *value=kIODisplayRGBColorComponentBits10;
+            else if (attr==kConnectionColorDepthsSupported)
+                *value=kIODisplayRGBColorComponentBits8 | kIODisplayRGBColorComponentBits10;
+            else *value=diag.active;
+            return kIOReturnSuccess;
+        }
+        return IOFramebuffer::getAttributeForConnection(index,attr,value);
+    }
     IOReturn enableController() override {
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
@@ -376,6 +465,13 @@ public:
     }
     IOReturn getAttribute(IOSelect attr, uintptr_t *value) override {
         if (!value) return kIOReturnBadArgument;
+        if (attr=='bklt') {
+            if (!lock) return kIOReturnNotReady;
+            Guard guard(lock);
+            if (!pipe || diag.brightness==~0u) return kIOReturnNotReady;
+            *value=diag.brightness;
+            return kIOReturnSuccess;
+        }
         if (attr!=kIOPowerAttribute && attr!=kIODriverPowerAttribute)
             return IOFramebuffer::getAttribute(attr,value);
         if (!lock) return kIOReturnNotReady;
@@ -443,22 +539,25 @@ public:
     }
     IOReturn getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth) override {
         if (!id || !depth) return kIOReturnBadArgument;
+        if (!lock) return kIOReturnNotReady;
+        Guard guard(lock);
+        if (!pipe) return kIOReturnNotReady;
         *id=1;
-        *depth=1;
+        *depth=IOIndex(modes.startup().depth);
         return kIOReturnSuccess;
     }
     IOReturn getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth) override {
         if (!id || !depth) return kIOReturnBadArgument;
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        if (!pipe) return kIOReturnNotReady;
+        if (!pipe || !diag.mode) return kIOReturnNotReady;
         *id=IODisplayModeID(diag.mode);
         *depth=IOIndex(diag.depth);
         return kIOReturnSuccess;
     }
 };
 static_assert(sizeof(IOFramebuffer) == 0x1d0);
-static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 184 + sizeof(xe::FrameDiag) + 8);
+static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 184 + sizeof(xe::FrameDiag) + sizeof(xe::Modeset) + 8);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,
@@ -503,7 +602,10 @@ xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool e
     auto changes=source.connections();
     auto previous = source.count();
     auto result = source.handle(registers, *pipe, master, ns, expired);
-    if (changes!=source.connections()) hpd.deliver();
+    if (changes!=source.connections()) {
+        control->connected(diag.active && latched({diag.mode,diag.depth}));
+        hpd.deliver();
+    }
     if (previous != source.count()) vbl.deliver();
     if (result == xe::Panel::Result::Restored) signalTransactionComplete(0);
     return result;

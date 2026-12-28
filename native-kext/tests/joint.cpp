@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Continuous.hpp"
 #include "Modes.hpp"
+#include "ActiveModes.hpp"
 #include "AuxSim.hpp"
 #include "../XeGraphics/core/Recovery.hpp"
 #include "../XeGraphics/core/SurfaceSessions.hpp"
@@ -156,6 +157,7 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
 
 int main(int argc,char **argv) {
     modes();
+    active_test::run();
     Board board;
     board.run(argc==2 ? argv[1] : nullptr,scenario);
     auto xe=graphicsCounters.snapshot();

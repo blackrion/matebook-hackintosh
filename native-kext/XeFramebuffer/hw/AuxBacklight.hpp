@@ -15,6 +15,8 @@ class AuxBacklight {
     Result write(uint32_t address, const uint8_t *, unsigned);
     Result edid(uint8_t *block, unsigned blockIndex = 0);
     Result brightness(int percent, unsigned milliseconds);
+    // Read or change an already AUX-controlled panel. Never switch PWM ownership.
+    Result slider(unsigned &index, bool set);
     Result resume();
     Result check(unsigned lanes);
     Result retrain(unsigned lanes, Source, void *);

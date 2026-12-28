@@ -81,7 +81,8 @@ for name, providers in {
         probe = personality["XeAppleGVAProbe"]
         icl = info(ext / "AppleIntelICLGraphics.kext")["IOKitPersonalities"]
         generations = {entry.get("IOGVACodec") for entry in icl.values()}
-        if ("IOGVACodec" in personality or probe["Verified"] is not False
+        if ({"IODVDBundleName", "IOVARendererID", "IOGVACodec"} & personality.keys()
+                or probe["DiscoveryTypes"] != {"IODVDBundleName": "OSString", "IOVARendererID": "OSNumber"} or probe["Verified"] is not False
                 or probe["CandidateRendererID"] != 0x01080001
                 or (probe["KE1Class"], probe["KE1Variant"]) != (4, 2)
                 or probe["ICLReference"]["IOGVACodec"] not in generations):
