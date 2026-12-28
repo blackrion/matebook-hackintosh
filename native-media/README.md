@@ -1,3 +1,50 @@
+# Phase C1 · 7D55 AVC 单宏块与 1080p MI
+
+**Level A。未提交 MFX。** 25G342 的 VT 软件参考解码 411 B Baseline I_PCM，
+Y 256/256、Cb 64/64、Cr 64/64。没有 VCS0 解码像素或解码耗时。
+
+[离线模型](vdbox/test_c1.c) 仅链接图片打包器，输出到标准输出。
+[独立对照](vdbox/intel_c1.cpp) 直接调用 Intel MFX 和 MI 构造器，按命名位域赋值。
+长格式、外存行缓冲、无历史参考，两个 WAIT、MODE、SURFACE、PIPE、IND、BSP、
+PICID、IMG、四组 MFX_QM_STATE、DIRECTMODE、SLICE、BSD、FLUSH（含填充）和 BBE
+共 315/315 DWORD 一致，含保留位和高地址。两端均通过 ASan/UBSan。
+地址为合成值，重建用页 9、10，与页 2–8 的其他资源分离。没有 GT1 VM 映射、
+平台唤醒和状态报告，不能执行。字段相等只验证指定输入的编码。
+
+## 证据与门禁
+
+在 [Stage 2f](../docs/native-bringup/stage2-media13-vdbox-truth.md) 的固定版本上补查以下路径。
+
+|对象|已核实|仍缺的实机证据|
+|---|---|---|
+|逐资源控制字|外存 scratch、DMV 读写、码流索引 9 写入 [6:1] 得 0x12。当前 IDR 用输出填 16 槽，若 legacy 回退 9 且输出补丁索引 3，PIPE DW3=0x07、DW18=0x06、DW51=0x09。|首要阻断为 DW51[6:0]。缺该设备最终补丁捕获，不能用历史参考索引 8 左移替代。DW3 bit0 和 DW18[6:1] 也需同批复核。|
+|GT1 MOCS|本仓 programPatMocs 与表 16/16 核对。输出、历史参考、码流和内部读写分别为 3、8、9、9，GLOBAL/L3 分别为 10c/90、100/50、10c/50、10c/50（十六进制）。|没有当前 GT1 寄存器回读。|
+|重建 NV12|PIPE DW1[31:6] 基址最低 64 B 对齐，测试取 4 KiB。关闭 DW3[10:9] 压缩和外存行缓存选择位 bit12。Tile4 为 128 B × 32 行。假设资源尺寸 16×16、pitch 128、U/V 共用偏移 4096、render Y=0，SURFACE DW3=0x480003fb、DW4/5=32。|DDI 可将高度对齐到 32。需实取资源尺寸、pitch、U/V 独立偏移、MMC/CCS 和 BO 范围，不能从可见尺寸推定。|
+
+- [GMM 平台选择](https://github.com/intel/gmmlib/blob/9bb7b2c24ce5b1fce3c92c6f8de7e8cf8d8ae9a1/Source/GmmLib/GlobalInfo/GmmInfo.cpp#L1110-L1113)
+  将 MTL 分派给 Xe_LPG。[NV12 计算](https://github.com/intel/gmmlib/blob/9bb7b2c24ce5b1fce3c92c6f8de7e8cf8d8ae9a1/Source/GmmLib/Texture/GmmGen12Texture.cpp#L708-L749)
+  取两平面、色度高度向上取半，不能单独推出分配 pitch。
+- [资源策略](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/common/os/mos_os.cpp#L861-L900)
+  读取资源缓存值，DDI 转换路径另查 usage。
+  [Linux 补丁](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/linux/common/os/mos_gpucontext_specific_next.cpp#L779-L803)
+  仅在 HM 分支传递 forceDwordOffset。普通路径的共享偏移不会重定向 InitMocsParams 指针。
+  外存 deblock 后参考补丁仍指向 DW18，循环结束才直接赋 DW51。
+- 25G342 AppleGVA 静态探针通过。AppleIntelICLGraphicsVADriver 的 x86_64 UUID 为
+  0BF8E2A8-8F93-30DA-8366-3071828F257A，含 G11 ICL NV12 转换符号。两者均不能证明 MTL 布局。
+
+## 复验
+
+指定 MESA_SRC（f01e9b07）、INTEL_MEDIA_SRC（8d86c52）、INTEL_GMM_SRC（9bb7b2c）
+运行 `native-media/scripts/verify_stage2l.sh`，含 2k 和临时 USB 打包。省略 Intel 源码时
+仅检查固定摘要。严格 dyld 实测仍返回 2，媒体和 IOKit 对照各命中 16 项，差集为空。
+
+`--live` 在并发测试后运行 [1080p MI](avd_driver/large_mi.c)。每种格式复用同一个
+IOSurface，按真实 UV 地址写入，三引擎依次直映 USERPTR，每次只写 Y 4 B 和 UV 8 B，
+CPU 校验所有字节含尾部填充。NV12 每次 3,112,960 B，P010 每次 6,221,824 B，六次全通过。
+按 VCS0、VECS0、VCS1 顺序，fence 等待分别为 NV12 208.537、268.179、398.211 µs，
+P010 306.532、386.405、391.864 µs。无特权计数前后 stall 0/2、hang 0/1（启动/24h）、
+missed_irq 0、dispatch_faults 0x0，四项 Δ=0。未测像素处理吞吐。
+
 # Stage 2l · GT1 在途观测、跨进程 IOSurface 与离线 DPB
 
 **本机三路同时在途和双进程回读通过。真实 HEVC I/P 序列仍缺，严格 dyld 门禁仍返回 2。**

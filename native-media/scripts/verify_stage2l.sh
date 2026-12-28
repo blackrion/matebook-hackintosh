@@ -27,10 +27,12 @@ for variant in sanitize thread release; do
     "$dir/dpb"
     "$dir/gop" | tee "$dir/result"
 done
-"${cc[@]}" -O2 -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi \
-    -framework CoreFoundation -framework IOSurface -framework IOKit \
-    "$a"/{overlap,transport}.c -o "$dir/overlap"
-otool -L "$dir"/{gop,dpb,overlap} | tee "$out/deps"
+for tool in overlap large_mi; do
+    "${cc[@]}" -O2 -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi \
+        -framework CoreFoundation -framework IOSurface -framework IOKit \
+        "$a/$tool.c" "$a/transport.c" -o "$dir/$tool"
+done
+otool -L "$dir"/{gop,dpb,overlap,large_mi} | tee "$out/deps"
 if grep -Ei 'libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCompiler' "$out/deps"; then exit 1; fi
 for tool in dpb gop; do
     leaks --atExit -- "$dir/$tool" >"$out/$tool.leaks"
@@ -40,6 +42,9 @@ if [[ $mode == --live ]]; then
     python3 native-media/scripts/counters.py >"$out/pre-live"
     status=0
     leaks --atExit -- "$dir/overlap" --live | tee "$out/overlap.log" || status=$?
+    if (( status == 0 )); then
+        "$dir/large_mi" --live | tee "$out/large.log" || status=$?
+    fi
     python3 native-media/scripts/counters.py >"$out/after"
     python3 - "$out" <<'PY'
 import re, sys

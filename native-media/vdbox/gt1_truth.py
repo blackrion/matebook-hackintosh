@@ -59,11 +59,17 @@ if len(sys.argv) >= 2:
                         ("AVC_IP_ROWSTORE", 512), ("AVC_VLF_ROWSTORE", 768)):
         if not re.search(rf"#define\s+{name}_BASEADDRESS\s+{value}\b", common + shared):
             sys.exit(f"Unexpected Intel cache base {name}")
+    surface = mfx.split("struct MFX_SURFACE_STATE_CMD", 1)[1].split("dwSize", 1)[0]
+    for name, lo, hi in (("Tilemode", 0, 1), ("SurfacePitch", 3, 19),
+                         ("YOffsetForUCb", 0, 14), ("YOffsetForVCr", 0, 15)):
+        field(surface, name, lo, hi)
+    field(mfx, "PreDeblockingDestinationAddress", 6, 31)
+    field(mfx, "PreDeblockingMemoryCompressionEnable", 9, 9)
     field(mi, "MfxSyncControlFlag", 8, 8)
     flush = mi.split("struct MI_FLUSH_DW_CMD", 1)[1].split("dwSize", 1)[0]
     field(flush, "VideoPipelineCacheInvalidate", 7, 7)
     field(flush, "PostSyncOperation", 14, 15)
-    print("Xe_LPM+ field positions PASS 19/19, cache bases 4/4")
+    print("Xe_LPM+ field positions PASS 25/25, cache bases 4/4")
 if len(sys.argv) == 3:
     from avc_policy import check
     check(sys.argv[1], sys.argv[2], global_words, packed)

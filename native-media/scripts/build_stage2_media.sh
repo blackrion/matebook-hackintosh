@@ -23,11 +23,23 @@ vdbox=native-media/vdbox
 "$out/test_avp_vebox" > "$out/layout.bin"
 "${cc[@]}" "$vdbox"/{test_encode,encode_pak}.c -o "$out/test_encode"
 "$out/test_encode" > "$out/encode.bin"
+san=(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
+"${cc[@]}" "${san[@]}" "$vdbox"/{test_c1,xe_lpm}.c -o "$out/test_c1"
+"$out/test_c1" > "$out/c1.bin"
+# Offline Intel field oracle at 8d86c52. No live parameters or executable mapping.
+echo "b1516d4d6cf40472a6f093e43827e6b15559b8babfd264705bb8be1e955757d0  $out/c1.bin" | shasum -a 256 -c -
 if [[ -n ${INTEL_MEDIA_SRC:-} ]]; then
     agnostic=$INTEL_MEDIA_SRC/media_softlet/agnostic
     hw=$agnostic/Xe_M_plus/Xe_LPM_plus/hw
     # MFX .cpp only uses MOS_ZeroMemory, supplied in the test translation unit.
     touch "$out/mos_utilities.h"
+    clang++ -std=c++17 -arch x86_64 -Wall -Wextra -Werror "${san[@]}" \
+        -isystem "$agnostic/common/hw" -isystem "$agnostic/common/shared/classtrace" \
+        -isystem "$hw/vdbox" -isystem "$agnostic/Xe_M_plus/Xe_LPM_plus_base/hw" -I"$out" \
+        "$vdbox/intel_c1.cpp" -o "$out/intel_c1"
+    "$out/intel_c1" > "$out/intel_c1.bin"
+    cmp "$out/intel_c1.bin" "$out/c1.bin"
+    echo 'Level A conditional AVC Tile4 model 315/315 DWORD PASS (no submission)'
     clang++ -std=c++17 -Wall -Wextra -Werror -isystem "$agnostic/common/hw" \
         -isystem "$agnostic/common/shared/classtrace" -isystem "$hw/vdbox" -I"$out" \
         "$vdbox/intel_encode.cpp" -o "$out/intel_encode"

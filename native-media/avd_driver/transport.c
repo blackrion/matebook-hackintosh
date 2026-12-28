@@ -136,7 +136,15 @@ xe_job *xe_prepare(xe_device *d, unsigned index, uint32_t signature, IOSurfaceRe
     // Encode replay maps input pages but targets only a separate raw page.
     // No caller-provided commands or addresses enter the executable batch.
     uint64_t store = output ? OUTPUT : IMAGE;
-    uint64_t post = output ? OUTPUT + 8 : IMAGE + IOSurfaceGetBytesPerRowOfPlane(s, 0)*64;
+    uint64_t post = OUTPUT + 8;
+    if (!output) {
+        if (IOSurfaceGetPlaneCount(s) != 2) goto fail;
+        uintptr_t uv_base = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, 1);
+        size_t offset = uv_base - (uintptr_t)base;
+        size_t bytes = IOSurfaceGetAllocSize(s);
+        if (offset < 4 || bytes < 12 || offset > bytes - 8 || (bytes & 4095)) goto fail;
+        post = IMAGE + offset;
+    }
     if (!media_batch(page, store, post, y, uv) ||
         (output && !bind_pages(client, vm.vm_id, output, OUTPUT, 4096)) ||
         !bind_pages(client, vm.vm_id, page, BATCH, 4096) ||

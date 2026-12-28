@@ -14,6 +14,11 @@ def check(media, gmm, global_words, packed):
     policy = lib / "CachePolicy/GmmXe_LPGCachePolicy"
     header = policy.with_suffix(".h").read_text()
     impl = policy.with_suffix(".cpp").read_text()
+    info = (lib / "GlobalInfo/GmmInfo.cpp").read_text()
+    require("new GmmLib::GmmXe_LPGCachePolicy(" in
+            info.split("else if((ProductFamily == IGFX_METEORLAKE)", 1)[1].split("}", 1)[0]
+            and "for(j = 1; j <= CurrentMaxMocsIndex; j++)" in impl
+            and "MemoryObjectOverride.XE_LPG.Index = CPTblIdx;" in impl, "MTL policy selection")
     # GMM selects the first matching nonzero index. 8 and 15 alias.
     table = {}
     for row in re.findall(r"GMM_DEFINE_MOCS\(\s*(\d+\s*,[^)]+)\)", impl):
@@ -77,6 +82,28 @@ def check(media, gmm, global_words, packed):
             "address and patch-list MOCS updates")
     require("*data = value | (memObjCtrlStateValue << bitFieldLow);" in util and
             "value = value & mask;" in util, "MOCS patch")
+    # The patch takes the resource's cached value, with a distinct DDI
+    # conversion path. A usage-table lookup alone cannot prove the final word.
+    params = (common / "hw/mhw_utilities_next.h").read_text()
+    gpu = (src / "linux/common/os/mos_gpucontext_specific_next.cpp").read_text()
+    require("hwResourceParam.mocsParams.mocsTableIndex = addr;" in params
+            and "streamState->osCpInterface->IsHMEnabled()" in gpu
+            and gpu.count("params->forceDwordOffset") == 1
+            and "PatchEntryParams.forceDwordOffset = pParams->dwSharedMocsOffset;" in util,
+            "shared offset vs MOCS pointer")
+    os = (common / "os/mos_os.cpp").read_text()
+    require("memObjCtrlState = resource->memObjCtrlState;" in os and
+            "resource->bConvertedFromDDIResource" in os and
+            "osInterface->pfnGetResourceCachePolicyMemoryObject(osInterface, resource)" in util,
+            "resource policy origin")
+    mv = (avc / "features/decode_avc_mv_buffers.cpp").read_text()
+    mfx = (common / "hw/vdbox/mhw_vdbox_mfx_impl.h").read_text()
+    require('"AvcMvBuffer", resourceInternalReadWriteCache' in mv, "DMV usage")
+    for obj in ("DirectMvBufferForWrite", "DirectMvBuffer", "MfxIndirectBitstreamObject"):
+        require(f"InitMocsParams(resourceParams, &cmd.{obj}Attributes.DW0.Value, 1, 6);" in mfx,
+                obj + " attribute patch")
+    require("resourceParams.dwSharedMocsOffset = 33 - resourceParams.dwLocationInCmd;" in mfx,
+            "DMV read attribute")
     fallback = indices["INTERNAL_READ_WRITE_NOCACHE"]
     output = indices["OUTPUT_PICTURE"] << 1
     print("Xe-LPG source MOCS", indices)
@@ -95,4 +122,8 @@ def check(media, gmm, global_words, packed):
     require(re.search(r"SET_TILE_MODE_INFO\(TILE4,\s*128,\s*32,", platform)
             and "params.psSurface->dwPitch - 1" in picture
             and "UPlaneOffset.iSurfaceOffset" in picture, "Tile4 geometry")
+    texture = (lib / "Texture/GmmGen12Texture.cpp").read_text()
+    require("VHeight = GFX_CEIL_DIV(YHeight, 2)" in texture and
+            "VPlaneOffset.iSurfaceOffset" in picture and "RenderOffset.YUV.V.YOffset" in picture,
+            "NV12 DDI/plane offsets")
     print("Tile4 geometry 128 B x 32 rows; actual pitch and UV offsets require allocation metadata")
