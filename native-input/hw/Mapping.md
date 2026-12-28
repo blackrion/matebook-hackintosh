@@ -9,7 +9,9 @@
 
 ## 依据公开寄存器定义推导
 
-[PCI 设备表](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss-pci.c.html#492) 将 7e78 指向 bxt_i2c_info（133 MHz）。[LPSS](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss.c.html#44) 的 private 区为 BAR0+0x200，长 0x100。0x204 为 RESETS，0x240/244 为 REMAP_ADDR，**0x800 是 iDMA 起点**。0x2fc CAPS[7:4] 为 0 表示 I2C。上游对 I2C 跳过可编程分频器，未证明 0x208 GENERAL 的机型语义。PIO 不写 0x200 时钟参数、0x208、REMAP 或 iDMA。每次唤醒检查 PCI_COMMAND.Memory 和 PMCSR.D0，保留 Bus Master 原值。0x200 为零不单独判错，固定输入时钟仍需实测。
+[PCI 设备表](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss-pci.c.html#492) 将 7e78 指向 bxt_i2c_info（133 MHz）。[LPSS](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss.c.html#44) 的 private 区为 BAR0+0x200，长 0x100。0x204 为 RESETS，0x240/244 为 REMAP_ADDR，**0x800 是 iDMA 起点**。0x2fc CAPS[7:4] 为 0 表示 I2C。上游对 I2C 跳过可编程分频器，未证明 0x208 GENERAL 的机型语义。PIO 不写 0x200 时钟参数、0x208、REMAP 或 iDMA。[Linux 初始化](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss.c.html#267) 复位后将 BAR 地址写入 REMAP，[恢复](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss.c.html#519) 时释放复位并恢复私有上下文。该流程不能证明复位会清空 0x200，也未证明本机 PIO 需要改写 REMAP。0x200 为零不单独判错，固定输入时钟仍需实测。
+
+冷启动、睡醒及重试均从 PCI PM 能力定位 PMCSR。按 [PCI PM 1.2 表 3-7](https://lekensteyn.nl/files/docs/PCI_Power_Management_12.pdf#page=28)，非 D0 时写 PowerState=0，PME_Status 写 0 以保留待处理事件，等待 10 ms 后重新启用 Memory，回读 PCI_COMMAND 和 PMCSR。两者有效且已开启内存解码、进入 D0 才访问 BAR。保留 Bus Master 原值。退出时恢复接管前的 Memory 位并关闭设备，由 PCI 提供者管理后续电源状态。
 
 [DesignWare](https://codebrowser.dev/linux/linux/drivers/i2c/busses/i2c-designware-core.h.html) 的 COMP_TYPE 在 0xfc，应为 0x44570140。先验 BAR 与 CAPS，再保留高位并置位 RESETS[1:0]，刷新写入并等待 10 µs，读回成功后才查 COMP_TYPE。配置和错误恢复阶段另执行一次低两位复位脉冲，保留 DMA 位，释放后等 10 µs。禁用并等 ENABLE_STATUS，屏蔽和清除中断，写 CON=0x65、TAR=0x5d、FS 高低计数及 SDA_HOLD，启用并等确认。PIO 用重复起始、最终 STOP、单个在途读及有界等待。400 kHz 是目标配置，未测 SCL 波形。665 B 数据加 ACK 理论约 15 ms，轮询预算为 100000 次，其他事务 30000 次，每轮等待 1 µs，另有 MMIO 开销。
 
@@ -30,6 +32,6 @@
 在服务存续期间用 `ioreg -r -n FLMHLpss -lw0` 读取 `FLMHDiag`。工作循环在 waiting_reset、streaming、retry、fault 发布新字典。保留最后一次快照，计数截至快照时刻，普通输入不刷新，不跨卸载或重启保存。
 
 - `failure`、`retries`、`hid_wake_step` 标记失败位置和退避进度。power_state 从 0 起依次为 off、resetting、streaming、fault，hid_state 为 cold、resetting、streaming、asleep、fault。
-- `pci_command`、`pci_pmcsr` 和 `i2c_*` 记录探测、配置与传输。i2c_abort_src 保留本次唤醒最近一次清除前的中止源。i2c_last_result 从 0 起为 ok、invalid、nack、arbitration、abort、timeout、offline。探测未完成时未读的探测字段为零，不访问不可用的内核寄存器。
+- `pci_pmcsr_before` 记录当前尝试开始时的值，`pci_command`、`pci_pmcsr` 记录回读值（Boot #3 对应的预期变化为 11 → 8）。`i2c_*` 记录探测、配置与传输。i2c_abort_src 保留本次唤醒最近一次清除前的中止源。i2c_last_result 从 0 起为 ok、invalid、nack、arbitration、abort、timeout、offline。探测未完成时未读的探测字段为零，不访问不可用的内核寄存器。
 - `gpio_*` 记录社区、锁、所有权、使能和状态。dw0_after 为准备阶段的回读，hostsw_before、int_en_before 保留接管前状态。故障清理后当前值可能已恢复。不能安全解析 pad 时省略对应读数。
 - `hid_desc_words` 为按小端解出的 15 个十六进制字，未读到完整描述符时全零。hid_desc_ok 表示头部契约通过，reset_done 表示已收到零长度响应。irq_total、irq_claimed、irq_spurious 统计在线回调、实际认领和未认领次数，包含共享中断。

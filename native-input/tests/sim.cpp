@@ -290,8 +290,31 @@ static void lifecycle() {
 
 #include "wave10.inc"
 #include "start.inc"
+static void pciFault(unsigned initial) {
+    IOPCIDevice pci;
+    pci.pmcsr=initial;
+    pci.stuck=true;
+    FLMHLpss owner;
+    controllerIO={};
+    padIO={}; // any premature MMIO must fail this test
+    assert(owner.start(&pci));
+    assert(!owner.setPowerState(1,&owner));
+    auto *timer=IOTimerEventSource::source;
+    for (unsigned n=0;n<3;n++) timer->fire();
+    assert(!timer->armed && !IOInterruptEventSource::source->enabled);
+    assert(owner.diag.at("step")=="fault" && owner.diag.at("failure")=="PCI memory/D0");
+    assert(owner.diag.at("pci_pmcsr_before")==std::to_string(initial));
+    assert(owner.diag.at("pci_pmcsr")==std::to_string(initial));
+    assert(pci.writes==(initial==0xffff ? 0u : 4u));
+    owner.stop(&pci);
+    assert(!pci.owner && !pci.enabled && OSObject::live==2);
+}
+
 int main() {
     startup();
+    pciFault(0x000b);
+    pciFault(0xffff);
+    assert(!OSObject::live);
     controller();
     reports();
     lifecycle();

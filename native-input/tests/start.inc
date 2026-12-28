@@ -153,11 +153,8 @@ static void startup() {
         }
         IOWorkLoop::failAt=-1;
         FLMHLpss owner;
+        pci.pmcsr=0x000b;
         assert(owner.start(&pci) && pci.enabled && owner.IOService::pm);
-        pci.pmcsr=3;
-        assert(!owner.setPowerState(1,&owner) && owner.diag.at("failure")=="PCI memory/D0");
-        assert(!owner.setPowerState(0,&owner));
-        pci.pmcsr=0;
         auto fire=[&]{
             clockNs+=1000000;
             g[0x208]|=512;
@@ -187,7 +184,12 @@ static void startup() {
                 {5,0,51,3,6,0,5,0,3,3,0},{5,0,53,3,6,0,5,0,5,3,0}}));
         };
         for (unsigned cycle=0;cycle<200;cycle++) {
+            if (cycle==1) pci.pmcsr=0x810b; // resume with PME enabled and pending
             boot(false);
+            assert(pci.enabled && pci.writes==(cycle ? 2u : 1u));
+            assert(pci.pmcsr==(cycle ? 0x8108u : 8u));
+            assert(owner.diag.at("pci_pmcsr_before")==std::to_string(cycle>1 ? 0x8108 : cycle ? 0x810b : 11));
+            assert(owner.diag.at("pci_pmcsr")==std::to_string(pci.pmcsr));
             auto snapshots=owner.snapshots;
             for (unsigned n=1;n<=5;n++) {
                 for (unsigned step=0;step<4;step++) {

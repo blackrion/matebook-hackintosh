@@ -18,6 +18,7 @@ enum { kIOReturnSuccess=0, IOPMAckImplied=0, kIOReturnNoMemory=1, kIOReturnBadAr
        kIODirectionNone,kIOHIDReportTypeInput,kIOServiceSynchronous,kIOPMPowerOn,kIOPMDeviceUsable };
 struct IOPMPowerState { unsigned fields[12]; };
 static uint64_t clockNs;
+inline void IOSleep(unsigned ms){assert(ms==10);clockNs+=ms*1000000ull;}
 static uint64_t mach_absolute_time() {return clockNs;}
 struct OSObject {
     inline static int live=0;
@@ -114,12 +115,24 @@ struct IOService : OSObject {
 };
 struct IOPCIDevice : IOService {
     bool enabled=false;
-    unsigned pmcsr=0;
-    unsigned configRead16(uint8_t off){assert(off==4 || off==0x84); return off==4 ? enabled*2 : pmcsr;}
+    bool stuck=false;
+    unsigned pmcsr=0,writes=0;
+    uint64_t readyAt=0;
+    unsigned configRead16(uint8_t off){
+        assert(clockNs>=readyAt && (off==4 || off==0x84));
+        return off==4 ? enabled*2 : pmcsr;
+    }
+    void configWrite16(uint8_t off,uint16_t value){
+        assert(off==0x84 && pmcsr!=0xffff && (pmcsr&3) && value==(pmcsr&~0x8003u));
+        ++writes;
+        enabled=false; // model loss of memory decoding during transition
+        if (!stuck) pmcsr=value|(pmcsr&0x8000);
+        readyAt=clockNs+10000000;
+    }
     unsigned findPCICapability(uint8_t id,uint8_t *off){assert(id==1);*off=0x80;return 1;}
     unsigned getDeviceNumber(){return 0x15;}
     unsigned getFunctionNumber(){return 0;}
-    bool setMemoryEnable(bool v){bool old=enabled;enabled=v;return old;}
+    bool setMemoryEnable(bool v){assert(clockNs>=readyAt);bool old=enabled;enabled=v;return old;}
     IOMemoryMap *mapDeviceMemoryWithRegister(unsigned n){
         assert(owner && enabled && n==16);
         return new IOMemoryMap(controllerIO,0x4019290000,4096);

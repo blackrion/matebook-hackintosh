@@ -107,6 +107,8 @@ owner = {'__ZN11IOPCIDevice9metaClassE', '__ZN10IOWorkLoop8workLoopEv',
 if keyboard:
     owner.remove('__ZN11IOPCIDevice9metaClassE')
     owner.add('_mach_absolute_time')
+else:
+    owner.add('_IOSleep')
 require((undefined & owner) == (owner if start else set()), 'wrong START owner imports')
 print(f'START={start} {binary.name} import gate checked')
 missing = undefined.copy()

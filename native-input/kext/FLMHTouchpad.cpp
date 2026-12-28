@@ -75,10 +75,20 @@ class FLMHLpss : public IOService {
         controllerReady=pinReady=attempted=false;
         probe={};
         uint8_t offset=0;
+        const bool hasPM=pci->findPCICapability(1,&offset) && offset>=0x40 && offset<=0xf8;
+        const auto reg=uint8_t(offset+4);
+        pmcsrBefore=hasPM ? pci->configRead16(reg) : 0xffff;
+        if (pmcsrBefore!=0xffff) {
+            if (pmcsrBefore&3) {
+                // PME_Status is W1C. Preserve PME_Enable and the other controls.
+                pci->configWrite16(reg,uint16_t(pmcsrBefore&~0x8003u));
+                IOSleep(10); // PCI PM D3hot recovery before any further access
+            }
+            pci->setMemoryEnable(true);
+        }
         pciCommand=pci->configRead16(uint8_t(4));
-        pmcsr=pci->findPCICapability(1,&offset) && offset>=0x40 && offset<=0xf8 ?
-              pci->configRead16(uint8_t(offset+4)) : 0xffff;
-        if (pciCommand==0xffff || !(pciCommand&2) || (pmcsr&3))
+        pmcsr=pmcsrBefore!=0xffff ? pci->configRead16(reg) : 0xffff;
+        if (pciCommand==0xffff || !(pciCommand&2) || pmcsr==0xffff || (pmcsr&3))
             return fail("PCI memory/D0");
         if (child) child->features.reset();
         auto &pin=resolved;

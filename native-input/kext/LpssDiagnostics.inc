@@ -2,7 +2,7 @@
 // Included in FLMHLpss. Build an immutable snapshot only on the work loop,
 // never for a steady-state report. Skip MMIO until its window is accessible.
     flmh::MeteorLake::Probe probe{};
-    unsigned pciCommand=0,pmcsr=0,irqTotal=0,dwBefore=0;
+    unsigned pciCommand=0,pmcsrBefore=0,pmcsr=0,irqTotal=0,dwBefore=0;
     unsigned hostBefore=0,enableBefore=0;
     bool controllerReady=false,pinReady=false,attempted=false;
     flmh::Community73 resolved{};
@@ -26,6 +26,7 @@
         string("failure",failure);
         number("retries",retries);
         number("pci_command",pciCommand);
+        number("pci_pmcsr_before",pmcsrBefore);
         number("pci_pmcsr",pmcsr);
         number("i2c_reset_before",probe.before);
         number("i2c_reset_after",probe.after);
