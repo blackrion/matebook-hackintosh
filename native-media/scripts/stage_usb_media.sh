@@ -13,6 +13,9 @@ native-media/scripts/build_stage2_avd.sh --offline | tee "$stage/build.log"
 native-media/scripts/verify_vecs.sh | tee "$stage/vecs.txt"
 vecs=$(awk '/^VECS evidence / {print $3; exit}' "$stage/vecs.txt")
 cp "$vecs/release.bin" "$stage/vecs.bin"
+native-media/scripts/verify_encode_session.sh 2>&1 | tee "$stage/encode.txt"
+encode=$(awk '/^Encode evidence / {print $3; exit}' "$stage/encode.txt")
+cp "$encode/release.bin" "$stage/encode.bin"
 release=$(awk '/^Evidence / {print $2; exit}' "$stage/build.log")/release
 abi=$PWD/native-media/abi/25G342
 repo=$PWD
@@ -61,6 +64,7 @@ XeVADriver.bundle · 8086:7D55 · Tahoe 25G342 · 仅供机主离线审阅
 Phase C5 普通发现 4×200 轮，独立回放 8×200 轮，构建日志含 ASan/UBSan、TSan 与 release。
 跨进程 ID 查找仅用于合成图案。三队列在途采样和多帧 DPB 宿主不随 bundle 安装。
 私有 GT1 实例参数不扩充 Apple 能力表。VCS0、VCS1、VECS0 真机仅允许 MI 标记测试。
+encode.bin 为 AVC/Main/Main10 各 IDR、P 一组，共 1511 DWORD，仅离线验证，VCS0 编码首帧未签收。
 vecs.bin 为四组离线 CSC 样本，禁止提交。DW51 bit 0 仍为 Level A。
 此目录未安装到系统或写入 USB。签名为 ad-hoc。请在本目录执行 shasum -a 256 -c SHA256SUMS。
 核对 exports.txt、deps.txt、signature.txt 和 offline.txt。信任函数在临时 Mach-O 路径返回 0，
@@ -71,6 +75,6 @@ TXT
 find "$bundle" -type f | LC_ALL=C sort | while IFS= read -r file; do
     shasum -a 256 "$file"
 done >SHA256SUMS
-shasum -a 256 vecs.txt vecs.bin Discovery.md discovery.txt REVIEW.txt build.log signature.txt exports.txt deps.txt imports.txt offline.txt factory.txt contract.txt >>SHA256SUMS
+shasum -a 256 encode.txt encode.bin vecs.txt vecs.bin Discovery.md discovery.txt REVIEW.txt build.log signature.txt exports.txt deps.txt imports.txt offline.txt factory.txt contract.txt >>SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 echo "Offline preflight PASS $stage"

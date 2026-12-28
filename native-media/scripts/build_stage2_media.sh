@@ -32,6 +32,7 @@ native_queue "${cc[@]}" "$vdbox"/{mfx_cli,xe_lpm}.c -o "$out/xe_lpm"
 native_queue "${cc[@]}" "$vdbox"/{test_hcp,hevc_hcp}.c -o "$out/test_hcp"
 native_queue "${cc[@]}" "$vdbox"/{test_avp_vebox,av1_avp,vebox}.c -o "$out/test_avp_vebox"
 native_queue "${cc[@]}" "$vdbox"/{test_encode,encode_pak}.c -o "$out/test_encode"
+native_queue "${cc[@]}" "$vdbox"/{test_encode_session,encode_session,encode_pak}.c -o "$out/test_encode_session"
 san=(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all)
 native_queue "${cc[@]}" "${san[@]}" "$vdbox"/{test_c1,xe_lpm}.c -o "$out/test_c1"
 native_wait
@@ -39,6 +40,7 @@ native_wait
 "$out/test_hcp" > "$out/hcp.bin"
 "$out/test_avp_vebox" > "$out/layout.bin"
 "$out/test_encode" > "$out/encode.bin"
+"$out/test_encode_session" > "$out/session.bin"
 "$out/test_c1" > "$out/c1.bin"
 # Offline Intel field oracle at 8d86c52. No live parameters or executable mapping.
 echo "b1516d4d6cf40472a6f093e43827e6b15559b8babfd264705bb8be1e955757d0  $out/c1.bin" | shasum -a 256 -c -
@@ -66,6 +68,9 @@ if [[ -n ${INTEL_MEDIA_SRC:-} ]]; then
     echo 'Level A conditional AVC Tile4 model 315/315 DWORD PASS (no submission)'
     "$out/intel_encode" > "$out/intel_encode.bin"
     cmp "$out/intel_encode.bin" "$out/encode.bin"
+    "$out/intel_encode" session > "$out/intel_session.bin"
+    cmp "$out/intel_session.bin" "$out/session.bin"
+    echo 'Intel Xe_LPM_plus AVC/Main/Main10 IDR+P 1511/1511 DWORD PASS'
     echo 'Intel Xe_LPM_plus AVC PAK 84/84 HEVC Main 122/122 Main10 122/122 DWORD PASS'
     "$out/intel_layout" > "$out/intel_layout.bin"
     "$out/intel_layout" color > "$out/intel_color.bin"
@@ -118,7 +123,7 @@ python3 "$vdbox/verify_encode.py" "$out"
 "$out/vt_reference" hevc < "$out/pak-frame.265" | tee "$out/pak-hevc.log"
 "$out/vt_reference" main10 < "$out/pak-main10.265" | tee "$out/pak-main10.log"
 native-media/scripts/audit_media.sh static "$out/" \
-    "$out"/{test,test_c1,test_encode,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,vt_encode_reference,media}
+    "$out"/{test,test_c1,test_encode,test_encode_session,test_hcp,test_avp_vebox,frame,decode,reference,xe_lpm,vt_reference,vt_encode_reference,media}
 cache=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h
 ipsw dyld extract "$cache" AppleGVA --no-locals -o "$out"
 ipsw dyld extract "$cache" AppleVPA --no-locals -o "$out"

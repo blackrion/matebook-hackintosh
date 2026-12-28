@@ -10,17 +10,16 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from gen_native_cdb import DB, ROOT, MODULES, kernel, missing_dependency, sources
+from gen_native_cdb import DB, ROOT, MODULES, kernel, missing_dependency, protocol_c, sources
 
 CHECKERS = "osx.OSObjectRetainCount,optin.osx.OSObjectCStyleCast"
 
 
 def analyze(entry):
     file = entry["file"]
-    objc = file.endswith((".m", ".mm"))
-    cmd = ["xcrun", "clang" if file.endswith(".m") else "clang++", "--analyze",
+    cmd = ["xcrun", "clang" if file.endswith((".m", ".c")) else "clang++", "--analyze",
            "-Xanalyzer", "-analyzer-output=text"]
-    if not objc:
+    if kernel(Path(file)):
         cmd += ["-Xanalyzer", "-analyzer-checker=" + CHECKERS]
     args = entry["arguments"][1:]
     result = subprocess.run(cmd + [a for a in args if a != "-c"], cwd=ROOT,
@@ -35,9 +34,14 @@ def main():
     parser.add_argument("--module", choices=MODULES, action="append")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--objc", action="store_true", help="also analyze Objective-C with default checkers")
-    parser.add_argument("--strict", action="store_true", help="include Objective-C and fail on findings or analysis errors")
+    parser.add_argument("--strict", action="store_true", help="include Objective-C, VDBOX and scheduler C, and fail on findings or analysis errors")
     args = parser.parse_args()
-    files = {str(p) for p in sources() if (kernel(p) or ((args.objc or args.strict) and p.suffix in (".m", ".mm")))
+
+    def selected_unit(p):
+        return (kernel(p) or ((args.objc or args.strict) and p.suffix in (".m", ".mm")) or
+                (args.strict and protocol_c(p)))
+
+    files = {str(p) for p in sources() if selected_unit(p)
              and (not args.module or p.parts[0] in args.module)}
     if not DB.exists():
         parser.error("run scripts/gen_native_cdb.py first")
@@ -47,7 +51,7 @@ def main():
             for e in selected):
         parser.error("incomplete or stale database, run scripts/gen_native_cdb.py")
     skipped = {e["file"]: missing_dependency(Path(e["file"]), e["arguments"]) for e in selected
-               if e["file"].endswith((".m", ".mm"))}
+               if not kernel(Path(e["file"]))}
     skipped = {k: v for k, v in skipped.items() if v}
     selected = [e for e in selected if e["file"] not in skipped]
     with ThreadPoolExecutor(max_workers=4) as pool:

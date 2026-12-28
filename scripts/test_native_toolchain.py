@@ -17,6 +17,18 @@ from hacktion_lib import native
 
 
 class NativeChanges(unittest.TestCase):
+    def test_all_tests_entry(self):
+        from unittest.mock import patch
+        import runpy
+        parser = runpy.run_path(str(ROOT/"hacktion"))["build_parser"]()
+        with patch.object(native, "run") as run:
+            args = parser.parse_args(["native", "--all-tests"])
+            args.func(args)
+            run.assert_called_once_with(*native.PY, "scripts/run_repo_tests_fast.py")
+            for flag in ("--fast", "--changed", "--codeql"):
+                with self.assertRaises(SystemExit):
+                    native.run_native(parser.parse_args(["native", "--all-tests", flag]))
+
     def test_module_paths(self):
         for module in MODULES:
             self.assertEqual(native.affected_modules([module+"/a b.c"]), {module})
@@ -78,6 +90,12 @@ class NativeCommands(unittest.TestCase):
             includes = [args[i+1] for i, a in enumerate(args) if a == "-isystem"]
             self.assertTrue(includes[0].endswith("Kernel.framework/Headers"))
             self.assertTrue((Path(includes[1])/"stddef.h").is_file())
+
+    def test_offline_probes(self):
+        for name in ("native-media/vdbox/encode_session.c", "native-media/vdbox/test_encode_session.c",
+                     "native-platform/scheduler/qos_placement.c"):
+            self.assertIn("-std=c11", self.commands[name])
+        self.assertIn("-pthread", self.commands["native-platform/scheduler/qos_placement.c"])
 
     def test_user_profiles(self):
         for name, args in self.commands.items():

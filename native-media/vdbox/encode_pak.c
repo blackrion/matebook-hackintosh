@@ -72,9 +72,26 @@ static void hevc(nal *b, unsigned w, unsigned h, unsigned ten, unsigned delta) {
     put(b, 2, 2); ue(b, 0); ue(b, 2); ue(b, delta); align_one(b);
 }
 
-size_t encode_pak(uint32_t *out, size_t capacity, pak_codec codec,
-                  unsigned width, unsigned height, unsigned qp) {
-    if (!out || (unsigned)codec > PAK_MAIN10 || !width || !height ||
+static void predicted(nal *b, unsigned hcp, unsigned pos, unsigned delta) {
+    if (!hcp) {
+        put(b, 24, 1); put(b, 8, 0x41);
+        ue(b, 0); ue(b, 0); ue(b, 0); // first MB, P, PPS
+        put(b, 4, pos); put(b, 4, (2*pos)&15);
+        put(b, 3, 0); // default L0, no reordering, sliding window
+        ue(b, delta); ue(b, 1);
+    } else {
+        put(b, 32, 1); put(b, 16, 0x0201); // TRAIL_R
+        put(b, 1, 1); ue(b, 0); ue(b, 1); put(b, 4, pos);
+        put(b, 1, 0); // explicit short-term RPS
+        ue(b, 1); ue(b, 0); ue(b, 0); put(b, 1, 1); // POC -1, used
+        put(b, 1, 0); ue(b, 0); // default L0, five merge candidates
+        ue(b, delta); align_one(b);
+    }
+}
+
+size_t encode_picture(uint32_t *out, size_t capacity, pak_codec codec,
+                  unsigned width, unsigned height, unsigned qp, unsigned pos) {
+    if (pos > 15 || !out || (unsigned)codec > PAK_MAIN10 || !width || !height ||
         width > 7680 || height > 4320 || qp > 51) return 0;
     const unsigned hcp = codec != PAK_AVC, ten = codec == PAK_MAIN10;
     unsigned w = width/16, h = height/16;
@@ -88,7 +105,7 @@ size_t encode_pak(uint32_t *out, size_t capacity, pak_codec codec,
         p[0] = 0x70000003; p[1] = 2 | (1<<4); p += 5;
         p[0] = 0x71000013; p[1] = w*h; p[2] = (w-1) | ((h-1)<<16);
         p[4] = (1<<2) | (1<<4) | (1<<10); p[5] = 0x30000000;
-        p[13] = 26; p[14] = 1<<15; p += 21;
+        p[13] = 26 | (pos ? 1<<8 : 0); p[15] = pos<<16; p[14] = 1<<15; p += 21;
     } else {
         hevc(units, width, height, ten, delta);
         p[0] = 0x73800005; p[1] = 1; p += 7;
@@ -100,16 +117,24 @@ size_t encode_pak(uint32_t *out, size_t capacity, pak_codec codec,
     // Flat intra 4x4 reciprocal 65536/16, AVC Y/Cb/Cr or HCP Y.
     p[0] = hcp ? 0x73850020 : 0x70080020;
     for (unsigned i = 0; i < (hcp ? 8u : 24u); i++) p[2+i] = 0x10001000;
+    p[1] = pos != 0; // inter 4x4 for P pictures
     p += 34;
+    if (pos) {
+        p[0] = hcp ? 0x73920010 : 0x71040008; // L0[0], slot zero
+        if (hcp) p[2] = 0x8001; // current POC - reference POC = 1
+        p += hcp ? 18 : 10;
+        memset(units, 0, sizeof units);
+        predicted(units+2+hcp, hcp, pos, delta);
+    }
     if (!hcp) {
-        p[0] = 0x71030009; p[1] = 2; p[3] = (qp<<16) | (1<<27);
+        p[0] = 0x71030009; p[1] = pos ? 0 : 2; p[2] = pos ? 1<<16 : 0; p[3] = (qp<<16) | (1<<27);
         p[5] = h<<16; p[6] = 0xba000; p += 11;
     } else {
-        p[0] = 0x7394000b; p[3] = 0x03000006 | (qp<<6);
+        p[0] = 0x7394000b; p[3] = (pos ? 0x03000005 : 0x03000006) | (qp<<6);
         p[4] = 1 | (4<<23); p[6] = 0x10400000; p[7] = 0x704; p += 13;
     }
     _Static_assert(95 + 4*(2+sizeof units[0].data/4) <= PAK_MAX_WORDS, "fragment capacity");
-    for (unsigned i = 0; i < 3+hcp; i++) {
+    for (unsigned i = pos ? 2+hcp : 0; i < 3+hcp; i++) {
         unsigned bits = units[i].bits, n = (bits+31)/32;
         if (!bits || bits >= sizeof units[i].data*8) return 0;
         unsigned last = i == 2+hcp;
@@ -124,4 +149,9 @@ size_t encode_pak(uint32_t *out, size_t capacity, pak_codec codec,
     if (count > capacity) return 0;
     memcpy(out, words, count*4);
     return count;
+}
+
+size_t encode_pak(uint32_t *out, size_t capacity, pak_codec codec,
+                  unsigned width, unsigned height, unsigned qp) {
+    return encode_picture(out, capacity, codec, width, height, qp, 0);
 }

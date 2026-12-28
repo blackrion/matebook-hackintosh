@@ -32,6 +32,11 @@ def sources():
         yield from files
 
 
+def protocol_c(p):
+    return p.suffix == ".c" and p.parts[:2] in (
+        ("native-media", "vdbox"), ("native-platform", "scheduler"))
+
+
 def kernel(p):
     module, folder = p.parts[:2]
     return p.suffix in CPP and (
@@ -133,6 +138,8 @@ def flags(p, sdk, resource, src, includes):
             args += ["-Inative-kext/build", "-I" + str(CACHE)]
     if module == "native-metal" and folder != "air":
         args += [*includes, *system(UAPI)]
+    if module == "native-platform" and folder == "scheduler":
+        args += ["-pthread"]
     if module == "native-platform" and p.stem == "display_metal":
         args += ["-Wno-deprecated-declarations"]
     if module == "native-media":

@@ -1,3 +1,26 @@
+# VCS0 编码会话离线验证
+
+运行 `native-media/scripts/verify_encode_session.sh`。审查包中的 encode.bin 按下表顺序保存小端 DWORD，
+每行先 IDR 后 P。独立测试对每个 DWORD 翻转一位，另做 4096 轮错参拒绝和 QP 0–51 边界检查。
+设置下文的 INTEL_MEDIA_SRC 和 MESA_SRC 后，`build_stage2_media.sh --offline` 还会用
+[intel_encode.cpp](vdbox/intel_encode.cpp) 的 Intel 构造器、具名字段及固定 NAL 向量逐字比较。
+
+|输入|IDR|P|
+|---|---:|---:|
+|AVC Baseline NV12 16×16|190|191|
+|HEVC Main NV12 64×64|282|283|
+|HEVC Main10 P010 64×64|282|283|
+
+[会话模型](vdbox/encode_session.h) 接收从强制 IDR 起的连续帧号，GOP 1–16，单前向参考，
+两个重建面交替。AVC 宽高按 16 对齐，HEVC 按 32 对齐，无裁剪。仅建模无压缩 Tile4，
+三面共用 pitch 和 UV 行偏移，末平面按 64 行补齐。Main10 源为 P010，重建及参考为 P010VARIANT。
+输出区使用独立整页范围和排他上界。CBR 要求目标等于峰值，VBR 要求目标不超过峰值，
+仅检查请求及 QP 边界，无码率反馈控制。IDR 插入 Annex B 参数集和切片头，防竞争字节由 INSERT 标志描述。
+P 仅插入切片头。独立 VTCompressionSession 仍只跑 Apple 软件路径。
+
+**仅离线片段，禁止提交。** 合成地址、零缓存策略占位、缺少宏块或 CU 数据及执行尾，
+不验证实际码流容量、硬件码率、系统自动发现或回调。VCS0 编码首帧和 DW51 bit 0 仍待真机签收。
+
 # Phase C5 · 普通 AVD 工厂与 B6 离线复验
 
 ## VECS0 离线色彩转换
