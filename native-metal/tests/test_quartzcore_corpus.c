@@ -73,7 +73,7 @@ static void timed_out(int sig) {
 typedef struct {
     const char *name;
     bool tile, air, valid;
-    unsigned bytes;
+    unsigned bytes, index;
     char error[768];
 } kernel_result;
 
@@ -148,6 +148,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             ordinal++;
             if (retry && !retry_entry(ordinal)) continue;
             kernel_result *result = &results[kernels++];
+            result->index = ordinal;
             result->name = f->name;
             result->tile = tile;
             if (active == (retry ? 1u : MPS_WORKERS) && !collect(jobs,&active)) return 1;
@@ -254,6 +255,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
     while (active) if (!collect(jobs,&active)) return 1;
     for (unsigned i=0; i<kernels; i++) {
         kernel_result *r = results+i;
+        if (retry) printf("retry ordinal %u\n",r->index);
         printf("CS %s%s AIR=%d NIR=%d ISA=%uB %s\n",r->name,r->tile ? " [imageblock]" : "",
                r->air,r->valid,r->bytes,r->error);
         if (r->bytes && !r->valid) return 1;

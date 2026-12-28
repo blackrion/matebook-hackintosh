@@ -683,3 +683,56 @@ for j in range(160):
         f"  store i32 %prod{j}, i32 addrspace(1)* %ptr{159-j}, align 4",
     ])
 emit("spill-pressure", "", "\n".join(loads + stores))
+
+# Gen9. A loop-carried value, conditionally executed loads and live values
+# crossing multiple joins. The load must stay guarded by the divergent edge.
+body = [
+    "  %base = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*",
+    "  br label %loop",
+    "loop:",
+    "  %iter = phi i32 [ 0, %0 ], [ %next, %join95 ]",
+    "  %acc = phi i32 [ %id, %0 ], [ %sum95, %join95 ]",
+]
+for j in range(96):
+    prev = f"%sum{j-1}" if j else "%acc"
+    pred = f"%join{j-1}" if j else "%loop"
+    body.extend([
+        f"  %mask{j} = and i32 {prev}, {1 << (j % 16)}",
+        f"  %cond{j} = icmp ne i32 %mask{j}, 0",
+        f"  br i1 %cond{j}, label %load{j}, label %join{j}",
+        f"load{j}:",
+        f"  %idx{j} = add i32 %iter, {j * 32}",
+        f"  %ptr{j} = getelementptr i32, i32 addrspace(1)* %base, i32 %idx{j}",
+        f"  %val{j} = load i32, i32 addrspace(1)* %ptr{j}, align 4",
+        f"  %add{j} = add i32 {prev}, %val{j}",
+        f"  br label %join{j}",
+        f"join{j}:",
+        f"  %sum{j} = phi i32 [ {prev}, {pred} ], [ %add{j}, %load{j} ]",
+    ])
+body.extend([
+    "  %next = add i32 %iter, 1",
+    "  %again = icmp ult i32 %next, 32",
+    "  br i1 %again, label %loop, label %done",
+    "done:",
+    "  store i32 %sum95, i32 addrspace(1)* %base, align 4",
+])
+emit("guarded-loop", "", "\n".join(body))
+
+# Shared and default destinations must each supply a single PHI edge.
+emit("switch-joins", "", """
+  switch i32 %id, label %fallback [
+    i32 1, label %shared
+    i32 2, label %second
+    i32 3, label %shared
+    i32 4, label %fallback
+  ]
+shared:
+  br label %end
+second:
+  br label %end
+fallback:
+  br label %end
+end:
+  %value = phi i8 [ 11, %shared ], [ 22, %second ], [ 33, %fallback ]
+  store i8 %value, i8 addrspace(1)* %p
+""")

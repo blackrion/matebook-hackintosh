@@ -7,9 +7,19 @@ import sys
 from check_mps import category, census
 
 
-def summarize(log, trace):
-    rows, _ = census(log)
-    pending = {i for i, row in enumerate(rows, 1) if category(row) == "timeout"}
+def summarize(log, trace, subset=False):
+    rows, _ = census(log, partial=subset)
+    if subset:
+        indices = [int(line.split()[-1]) for line in Path(log).read_text().splitlines()
+                   if line.startswith("retry ordinal ")]
+        if not indices or indices != sorted(set(indices)) or len(indices) != len(rows):
+            sys.exit("Expected ordered subset log with retry ordinals")
+        pending = set(indices)
+        results = dict(zip(indices, rows))
+        print("ordinal  result    last      lower     pre    opts   total (CPU s)")
+    else:
+        pending = {i for i, row in enumerate(rows, 1) if category(row) == "timeout"}
+    per_entry = {}
     active = {}
     stages, passes, stops = Counter(), Counter(), Counter()
     for line in Path(trace).read_text().splitlines():
@@ -22,6 +32,7 @@ def summarize(log, trace):
             index = int(event[6:])
             if index in pending:
                 active[pid] = (index, now, ["other"])
+                per_entry[index] = Counter()
             continue
         if pid not in active or event.startswith("scratch:"):
             continue
@@ -29,9 +40,16 @@ def summarize(log, trace):
         if event.startswith("pass:"):
             passes[event[5:]] += now
             continue
-        stages[stack[-1]] += max(0, now-last)
+        elapsed = max(0, now-last)
+        stages[stack[-1]] += elapsed
+        per_entry[index][stack[-1]] += elapsed
         if event == "end":
             stops[stack[-1]] += 1
+            if subset:
+                sample = per_entry[index]
+                print(f"{index:7}  {category(results[index]):9} {stack[-1]:8} "
+                      f"{sample['lower']/1e6:6.3f} {sample['pre']/1e6:7.3f} "
+                      f"{sample['opts']/1e6:7.3f} {sum(sample.values())/1e6:7.3f}")
             pending.remove(index)
             del active[pid]
             continue
@@ -53,4 +71,7 @@ def summarize(log, trace):
 
 
 if __name__ == "__main__":
-    summarize(*sys.argv[1:])
+    if len(sys.argv) == 4 and sys.argv[1] == "--subset":
+        summarize(*sys.argv[2:], subset=True)
+    else:
+        summarize(*sys.argv[1:])

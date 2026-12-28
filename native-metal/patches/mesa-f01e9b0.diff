@@ -56,123 +56,98 @@ diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
  }
 
  float
-diff --git a/src/intel/compiler/brw/brw_reg_allocate.cpp b/src/intel/compiler/brw/brw_reg_allocate.cpp
---- a/src/intel/compiler/brw/brw_reg_allocate.cpp
-+++ b/src/intel/compiler/brw/brw_reg_allocate.cpp
-@@ -449,6 +449,15 @@
-    unsigned spill_scratch_base;
-    std::vector<spill_scratch_assignment> spill_scratch;
-
-+   /* Original instructions stay in place. Spill messages reference only
-+    * fresh temporaries, never another original VGRF. */
-+   struct reference { bblock_t *block; brw_inst *inst; int ip; };
-+   std::vector<std::vector<reference>> references;
-+
-+   /* Bounds over consecutive groups preserve original edge order. */
-+   static constexpr unsigned group_size = 32;
-+   std::vector<brw_range> bounds;
-+
-    unsigned next_regs[ARRAY_SIZE(xe3_grf_region_offsets) - 1];
+diff --git a/src/intel/compiler/brw/brw_analysis.h b/src/intel/compiler/brw/brw_analysis.h
+--- a/src/intel/compiler/brw/brw_analysis.h
++++ b/src/intel/compiler/brw/brw_analysis.h
+@@ -407,4 +407,18 @@
  };
 
-@@ -508,16 +517,14 @@
-     * node's.  We only need to look at nodes below this one as the reflexivity
-     * of interference will take care of the rest.
-     */
--   for (unsigned n2 = first_vgrf_node;
--        n2 <= (unsigned)last_vgrf_node && n2 < node; n2++) {
--      unsigned vgrf = n2 - first_vgrf_node;
--
--      /* Clip the ranges so the end of a live range can overlap with
--       * the start of another live range.  See details in vgrfs_interfere().
--       */
--      if (overlaps(clip_end(live.vgrf_range[vgrf], 1),
--                   clipped_ip_range))
--         ra_add_node_interference(g, node, n2);
-+   const unsigned limit = MIN2(node, first_spill_node) - first_vgrf_node;
-+   for (unsigned base = 0; base < limit; base += group_size) {
-+      if (!overlaps(bounds[base / group_size], clipped_ip_range))
-+         continue;
-+      for (unsigned v = base; v < MIN2(base + group_size, limit); v++) {
-+         if (overlaps(clip_end(live.vgrf_range[v], 1), clipped_ip_range))
-+            ra_add_node_interference(g, node, first_vgrf_node + v);
-+      }
-    }
- }
++// Predecessor closure only changes when the CFG changes. Keep it
++// independent of the much shorter lifetime of register live ranges.
++struct brw_reachability {
++   explicit brw_reachability(const brw_shader *s);
++   ~brw_reachability() { ralloc_free(rows); }
++   bool validate(const brw_shader *s) const;
++   brw_analysis_dependency_class dependency_class() const {
++      return BRW_DEPENDENCY_BLOCKS;
++   }
++   int n;
++   BITSET_WORD **rows;
++   int *edges;
++};
++
+ class brw_live_variables {
+ public:
+@@ -430,5 +444,6 @@
 
-@@ -877,6 +884,16 @@
-       ra_set_node_class(g, first_vgrf_node + i, reg_set->classes[size - 1]);
-    }
-
-+   for (unsigned v = 0; v < fs->alloc.count; v++) {
-+      const brw_range r = clip_end(live.vgrf_range[v], 1);
-+      if (v % group_size == 0)
-+         bounds.push_back(r);
-+      else {
-+         bounds.back().start = MIN2(bounds.back().start, r.start);
-+         bounds.back().end = MAX2(bounds.back().end, r.end);
-+      }
+       /**
+-       * Variables such that the entry point of the block may be reached from any
++       * In sparse mode, predecessor blocks with a path to this block. Otherwise,
++       * variables such that the entry point of the block may be reached from any
+        * of their definitions.
+        */
+@@ -459,5 +474,13 @@
+       return (BRW_DEPENDENCY_INSTRUCTION_IDENTITY |
+               BRW_DEPENDENCY_INSTRUCTION_DATA_FLOW |
+-              BRW_DEPENDENCY_VARIABLES);
++              BRW_DEPENDENCY_VARIABLES | BRW_DEPENDENCY_BLOCKS);
 +   }
 +
-    /* Add interference based on the live range of the register */
-    for (unsigned i = 0; i < fs->alloc.count; i++)
-       setup_live_interference(first_vgrf_node + i, live.vgrf_range[i]);
-@@ -1396,8 +1413,28 @@
-     * virtual grf of the same size.  For most instructions, though, we
-     * could just spill/unspill the GRF being accessed.
-     */
--   int ip = 0;
--   foreach_block_and_inst (block, brw_inst, inst, fs->cfg) {
-+   if (references.empty()) {
-+      references.resize(fs->alloc.count);
-+      int ip = 0;
-+      foreach_block_and_inst(block, brw_inst, inst, fs->cfg) {
-+         auto record = [&](const brw_reg &reg) {
-+            if (reg.file != VGRF)
-+               return;
-+            auto &refs = references[reg.nr];
-+            if (refs.empty() || refs.back().ip != ip)
-+               refs.push_back({block, inst, ip});
-+         };
-+         record(inst->dst);
-+         for (unsigned i = 0; i < inst->sources; i++)
-+            record(inst->src[i]);
-+         ip++;
-+      }
-+      assert(ip == live_instr_count);
-+   }
-+   for (const auto &ref : references[spill_reg]) {
-+      bblock_t *block = ref.block;
-+      brw_inst *inst = ref.inst;
-+      const int ip = ref.ip;
-       const brw_builder ibld = brw_builder(inst);
-       brw_exec_node *before = inst->prev;
-       brw_exec_node *after = inst->next;
-@@ -1540,18 +1577,7 @@
-       for (brw_inst *inst = (brw_inst *)before->next;
-            inst != after; inst = (brw_inst *)inst->next)
-          setup_inst_interference(inst);
--
--      /* We don't advance the ip for scratch read/write instructions
--       * because we consider them to have the same ip as instruction we're
--       * spilling around for the purposes of interference.  Also, we're
--       * inserting spill instructions without re-running liveness analysis
--       * and we don't want to mess up our IPs.
--       */
--      if (!_mesa_set_search(spill_insts, inst))
--         ip++;
--   }
--
--   assert(ip == live_instr_count);
-+   }
- }
++   bool reaches(int block, int var, bool at_exit = false) const;
++   bool sparse() const { return writers != nullptr; }
++   template<typename F>
++   void for_each_writer(int var, F visit) const {
++      for (site *w = writers[var]; w; w = w->next)
++         visit(w->block);
+    }
 
- bool
+@@ -504,4 +527,9 @@
+ protected:
+    void setup_def_use();
++   void compute_sparse();
++   struct site { int block; bool full; site *next; };
++   site **writers = nullptr, **uses = nullptr;
++   linear_ctx *sites = nullptr;
++   BITSET_WORD *live_storage = nullptr;
+    void setup_one_read(struct block_data *bd, int ip, int var);
+    void setup_one_write(struct block_data *bd, brw_inst *inst, int ip, int var);
 diff --git a/src/intel/compiler/brw/brw_analysis_liveness.cpp b/src/intel/compiler/brw/brw_analysis_liveness.cpp
 --- a/src/intel/compiler/brw/brw_analysis_liveness.cpp
 +++ b/src/intel/compiler/brw/brw_analysis_liveness.cpp
-@@ -121,73 +121,73 @@
- void
+@@ -37,4 +37,15 @@
+    vars_range[var] = merge(vars_range[var], ip);
+
++   if (writers) {
++      int i = bd - block_data;
++      if ((!writers[var] || writers[var]->block != i || !writers[var]->full) &&
++          (!uses[var] || uses[var]->block != i)) {
++         site *u = linear_alloc(sites, site);
++         *u = {i, false, uses[var]};
++         uses[var] = u;
++      }
++      return;
++   }
++
+    /* The use[] bitset marks when the block makes use of a variable (VGRF
+     * channel) without having completely defined that variable within the
+@@ -52,4 +63,16 @@
+
+    vars_range[var] = merge(vars_range[var], ip);
++
++   if (writers) {
++      int i = bd - block_data;
++      if (!writers[var] || writers[var]->block != i) {
++         site *w = linear_alloc(sites, site);
++         *w = {i, false, writers[var]};
++         writers[var] = w;
++      }
++      if (!inst->is_partial_write() && (!uses[var] || uses[var]->block != i))
++         writers[var]->full = true;
++      return;
++   }
+
+    /* The def[] bitset marks when an initialization in a block completely
+@@ -122,71 +145,71 @@
  brw_live_variables::compute_live_variables()
  {
 -   bool cont = true;
@@ -304,4 +279,747 @@ diff --git a/src/intel/compiler/brw/brw_analysis_liveness.cpp b/src/intel/compil
 +   ralloc_free(dirty);
  }
 
- /**
+@@ -208,4 +231,139 @@
+          vars_range[i] = merge(vars_range[i], bd->ip_range.last());
+    }
++}
++
++// For large shaders the six dense block x component matrices dominate
++// allocation and memory traffic. A definition reaches a block exactly
++// when its writer has a nonempty path to it (including loop backedges).
++bool
++brw_live_variables::reaches(int block, int var, bool at_exit) const
++{
++   if (!writers)
++      return BITSET_TEST(at_exit ? block_data[block].defout : block_data[block].defin, var);
++
++   for (site *w = writers[var]; w; w = w->next) {
++      if ((at_exit && block == w->block) || BITSET_TEST(block_data[block].defin, w->block))
++         return true;
++   }
++   return false;
++}
++
++brw_reachability::brw_reachability(const brw_shader *s)
++{
++   const cfg_t *cfg = s->cfg;
++   n = cfg->num_blocks;
++   const int words = BITSET_WORDS(n);
++   rows = ralloc_array(NULL, BITSET_WORD *, n);
++   BITSET_WORD *storage = rzalloc_array(rows, BITSET_WORD, size_t(n) * words);
++   for (int i = 0; i < n; i++)
++      rows[i] = storage + size_t(i) * words;
++#ifndef NDEBUG
++   size_t count = n;
++   foreach_block(block, cfg) {
++      brw_foreach_list_typed(bblock_link, edge, link, &block->children)
++         count++;
++   }
++   edges = ralloc_array(rows, int, count);
++   int *p = edges;
++   foreach_block(block, cfg) {
++      brw_foreach_list_typed(bblock_link, edge, link, &block->children)
++         *p++ = edge->block->num;
++      *p++ = -1;
++   }
++#endif
++   bool again;
++   do {
++      again = false;
++      foreach_block(block, cfg) {
++         const auto *in = rows[block->num];
++         brw_foreach_list_typed(bblock_link, edge, link, &block->children) {
++            auto *out = rows[edge->block->num];
++            BITSET_WORD changed = !BITSET_TEST(out, block->num);
++            BITSET_SET(out, block->num);
++            for (int i = 0; i < words; i++) {
++               changed |= in[i] & ~out[i];
++               out[i] |= in[i];
++            }
++            again |= changed && edge->block->num <= block->num;
++         }
++      }
++   } while (again);
++}
++
++bool
++brw_reachability::validate(const brw_shader *s) const
++{
++#ifndef NDEBUG
++   if (n != s->cfg->num_blocks)
++      return false;
++   const int *p = edges;
++   foreach_block(block, s->cfg) {
++      brw_foreach_list_typed(bblock_link, edge, link, &block->children) {
++         if (*p++ != edge->block->num)
++            return false;
++      }
++      if (*p++ != -1)
++         return false;
++   }
++#endif
++   return true;
++}
++
++void
++brw_live_variables::compute_sparse()
++{
++   const int n = cfg->num_blocks;
++   bool again;
++   // Walk backwards from upward-exposed uses. A full definition kills
++   // the incoming value. Partial writes only contribute to reachability.
++   int *stack = ralloc_array(mem_ctx, int, n);
++   int *kill = rzalloc_array(mem_ctx, int, n);
++   int *write = rzalloc_array(mem_ctx, int, n);
++   for (int var = 0; var < num_vars; var++) {
++      if (!uses[var] || !writers[var])
++         continue;
++      for (site *w = writers[var]; w; w = w->next) {
++         write[w->block] = var + 1;
++         if (w->full)
++            kill[w->block] = var + 1;
++      }
++      int top = 0;
++      auto enqueue = [&](int i) {
++         auto &bd = block_data[i];
++         if (!BITSET_TEST(bd.livein, var) && reaches(i, var)) {
++            BITSET_SET(bd.livein, var);
++            vars_range[var] = merge(vars_range[var], bd.ip_range.start);
++            stack[top++] = i;
++         }
++      };
++      for (site *u = uses[var]; u; u = u->next)
++         enqueue(u->block);
++      while (top) {
++         bblock_t *block = cfg->blocks[stack[--top]];
++         brw_foreach_list_typed(bblock_link, edge, link, &block->parents) {
++            int i = edge->block->num;
++            auto &bd = block_data[i];
++            if (BITSET_TEST(bd.liveout, var))
++               continue;
++            if (write[i] != var + 1 && !reaches(i, var))
++               continue;
++            BITSET_SET(bd.liveout, var);
++            vars_range[var] = merge(vars_range[var], bd.ip_range.last());
++            if (kill[i] != var + 1)
++               enqueue(i);
++         }
++      }
++   }
++   do {
++      again = false;
++      foreach_block_reverse(block, cfg) {
++         auto &bd = block_data[block->num];
++         brw_foreach_list_typed(bblock_link, edge, link, &block->children)
++            bd.flag_liveout[0] |= block_data[edge->block->num].flag_livein[0];
++         BITSET_WORD flags = bd.flag_use[0] | (bd.flag_liveout[0] & ~bd.flag_def[0]);
++         again |= flags != bd.flag_livein[0];
++         bd.flag_livein[0] = flags;
++      }
++   } while (again);
+ }
+
+@@ -239,12 +397,31 @@
+
+    bitset_words = BITSET_WORDS(num_vars);
++   if (cfg->num_blocks >= 32 && num_vars > cfg->num_blocks &&
++       size_t(bitset_words) * cfg->num_blocks >= 16384) {
++      live_storage = (BITSET_WORD *)calloc(size_t(2) * bitset_words * cfg->num_blocks,
++                                           sizeof(BITSET_WORD));
++   }
++   BITSET_WORD **rows = nullptr;
++   if (live_storage) {
++      rows = s->reachability.require().rows;
++      sites = lin_ctx;
++      writers = linear_zalloc_array(lin_ctx, site *, num_vars);
++      uses = linear_zalloc_array(lin_ctx, site *, num_vars);
++   }
+    for (int i = 0; i < cfg->num_blocks; i++) {
+-      block_data[i].def = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
+-      block_data[i].use = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
+-      block_data[i].livein = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
+-      block_data[i].liveout = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
+-      block_data[i].defin = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
+-      block_data[i].defout = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
+-
++      auto &bd = block_data[i];
++      if (writers) {
++         bd.def = bd.use = bd.defout = nullptr;
++         bd.livein = live_storage + size_t(2) * i * bitset_words;
++         bd.liveout = bd.livein + bitset_words;
++         bd.defin = rows[i];
++      } else {
++         block_data[i].def = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
++         block_data[i].use = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
++         block_data[i].livein = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
++         block_data[i].liveout = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
++         block_data[i].defin = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
++         block_data[i].defout = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
++      }
+       block_data[i].flag_def[0] = 0;
+       block_data[i].flag_use[0] = 0;
+@@ -258,6 +435,10 @@
+
+    setup_def_use();
+-   compute_live_variables();
+-   compute_start_end();
++   if (writers) {
++      compute_sparse();
++   } else {
++      compute_live_variables();
++      compute_start_end();
++   }
+
+    /* Merge the per-component live ranges to whole VGRF live ranges. */
+@@ -270,4 +451,5 @@
+ brw_live_variables::~brw_live_variables()
+ {
++   free(live_storage);
+    ralloc_free(mem_ctx);
+ }
+diff --git a/src/intel/compiler/brw/brw_opt_copy_propagation.cpp b/src/intel/compiler/brw/brw_opt_copy_propagation.cpp
+--- a/src/intel/compiler/brw/brw_opt_copy_propagation.cpp
++++ b/src/intel/compiler/brw/brw_opt_copy_propagation.cpp
+@@ -412,4 +412,36 @@
+    }
+
++   // Propagate definitions for copy destinations in parallel, one bit
++   // per ACP entry. Any written component makes the destination defined.
++   if (live.sparse()) {
++      for (int i = 0; i < num_acp; i++) {
++         for (unsigned off = 0; off < acp[i]->size_written; off += REG_SIZE) {
++            int var = live.var_from_reg(byte_offset(acp[i]->dst, off));
++            live.for_each_writer(var, [&](int b) { BITSET_SET(bd[b].undef, i); });
++         }
++      }
++      bool again;
++      do {
++         again = false;
++         foreach_block(block, cfg) {
++            brw_foreach_list_typed(bblock_link, edge, link, &block->children) {
++               auto *out = bd[edge->block->num].undef;
++               auto *in = bd[block->num].undef;
++               BITSET_WORD changed = 0;
++               for (int i = 0; i < bitset_words; i++) {
++                  changed |= in[i] & ~out[i];
++                  out[i] |= in[i];
++               }
++               again |= changed && edge->block->num <= block->num;
++            }
++         }
++      } while (again);
++      foreach_block(block, cfg) {
++         for (int i = 0; i < bitset_words; i++)
++            bd[block->num].undef[i] = ~bd[block->num].undef[i];
++      }
++      return;
++   }
++
+    /* Initialize the undef set. */
+    foreach_block (block, cfg) {
+@@ -417,7 +449,8 @@
+          BITSET_SET(bd[block->num].undef, i);
+          for (unsigned off = 0; off < acp[i]->size_written; off += REG_SIZE) {
+-            if (BITSET_TEST(live.block_data[block->num].defout,
+-                            live.var_from_reg(byte_offset(acp[i]->dst, off))))
++            if (live.reaches(block->num, live.var_from_reg(byte_offset(acp[i]->dst, off)), true)) {
+                BITSET_CLEAR(bd[block->num].undef, i);
++               break;
++            }
+          }
+       }
+@@ -1563,12 +1596,28 @@
+     * provided by the dataflow analysis available at the start of a block.
+     */
++   // The local pass queries an incoming copy only by an instruction
++   // source. Index candidates by destination, preserving the original
++   // order among equal keys. A successful substitution stops the lookup.
++   int *head = linear_zalloc_array(lin_ctx, int, s.alloc.count);
++   int *next = linear_alloc_array(lin_ctx, int, dataflow.num_acp);
++   int *seen = linear_zalloc_array(lin_ctx, int, s.alloc.count);
++   for (int i = dataflow.num_acp - 1; i >= 0; i--) {
++      unsigned nr = dataflow.acp[i]->dst.nr;
++      next[i] = head[nr];
++      head[nr] = i + 1;
++   }
+    foreach_block (block, s.cfg) {
+       struct acp in_acp;
+-
+-      for (int i = 0; i < dataflow.num_acp; i++) {
+-         if (BITSET_TEST(dataflow.bd[block->num].livein, i) &&
+-             !BITSET_TEST(dataflow.bd[block->num].exec_mismatch, i)) {
+-            struct acp_entry *entry = dataflow.acp[i];
+-            in_acp.add(entry);
++      const auto &bd = dataflow.bd[block->num];
++      foreach_inst_in_block(brw_inst, inst, block) {
++         for (unsigned j = 0; j < inst->sources; j++) {
++            const brw_reg &src = inst->src[j];
++            if (src.file != VGRF || seen[src.nr] == block->num + 1)
++               continue;
++            seen[src.nr] = block->num + 1;
++            for (int i = head[src.nr] - 1; i >= 0; i = next[i] - 1) {
++               if (BITSET_TEST(bd.livein, i) && !BITSET_TEST(bd.exec_mismatch, i))
++                  in_acp.add(dataflow.acp[i]);
++            }
+          }
+       }
+diff --git a/src/intel/compiler/brw/brw_reg_allocate.cpp b/src/intel/compiler/brw/brw_reg_allocate.cpp
+--- a/src/intel/compiler/brw/brw_reg_allocate.cpp
++++ b/src/intel/compiler/brw/brw_reg_allocate.cpp
+@@ -288,6 +288,4 @@
+       first_spill_node = 0;
+
+-      spill_vgrf_ip = NULL;
+-      spill_vgrf_ip_alloc = 0;
+       spill_node_count = 0;
+       debug_limit_registers =
+@@ -435,6 +433,5 @@
+    int first_spill_node;
+
+-   int *spill_vgrf_ip;
+-   int spill_vgrf_ip_alloc;
++   std::vector<std::vector<int>> spills_at_ip;
+    int spill_node_count;
+    bool debug_limit_registers;
+@@ -449,4 +446,13 @@
+    unsigned spill_scratch_base;
+    std::vector<spill_scratch_assignment> spill_scratch;
++
++   /* Original instructions stay in place. Spill messages reference only
++    * fresh temporaries, never another original VGRF. */
++   struct reference { bblock_t *block; brw_inst *inst; int ip; };
++   std::vector<std::vector<reference>> references;
++
++   /* Bounds over consecutive groups preserve original edge order. */
++   static constexpr unsigned group_size = 32;
++   std::vector<brw_range> bounds;
+
+    unsigned next_regs[ARRAY_SIZE(xe3_grf_region_offsets) - 1];
+@@ -509,14 +515,12 @@
+     * of interference will take care of the rest.
+     */
+-   for (unsigned n2 = first_vgrf_node;
+-        n2 <= (unsigned)last_vgrf_node && n2 < node; n2++) {
+-      unsigned vgrf = n2 - first_vgrf_node;
+-
+-      /* Clip the ranges so the end of a live range can overlap with
+-       * the start of another live range.  See details in vgrfs_interfere().
+-       */
+-      if (overlaps(clip_end(live.vgrf_range[vgrf], 1),
+-                   clipped_ip_range))
+-         ra_add_node_interference(g, node, n2);
++   const unsigned limit = MIN2(node, first_spill_node) - first_vgrf_node;
++   for (unsigned base = 0; base < limit; base += group_size) {
++      if (!overlaps(bounds[base / group_size], clipped_ip_range))
++         continue;
++      for (unsigned v = base; v < MIN2(base + group_size, limit); v++) {
++         if (overlaps(clip_end(live.vgrf_range[v], 1), clipped_ip_range))
++            ra_add_node_interference(g, node, first_vgrf_node + v);
++      }
+    }
+ }
+@@ -878,4 +882,14 @@
+    }
+
++   for (unsigned v = 0; v < fs->alloc.count; v++) {
++      const brw_range r = clip_end(live.vgrf_range[v], 1);
++      if (v % group_size == 0)
++         bounds.push_back(r);
++      else {
++         bounds.back().start = MIN2(bounds.back().start, r.start);
++         bounds.back().end = MAX2(bounds.back().end, r.end);
++      }
++   }
++
+    /* Add interference based on the live range of the register */
+    for (unsigned i = 0; i < fs->alloc.count; i++)
+@@ -1265,19 +1279,11 @@
+     * the same instruction.
+     */
+-   for (int s = 0; s < spill_node_count; s++) {
+-      if (spill_vgrf_ip[s] == ip)
+-         ra_add_node_interference(g, n, first_spill_node + s);
+-   }
+-
+-   /* Add this spill node to the list for next time */
+-   if (spill_node_count >= spill_vgrf_ip_alloc) {
+-      if (spill_vgrf_ip_alloc == 0)
+-         spill_vgrf_ip_alloc = 16;
+-      else
+-         spill_vgrf_ip_alloc *= 2;
+-      spill_vgrf_ip = reralloc(mem_ctx, spill_vgrf_ip, int,
+-                               spill_vgrf_ip_alloc);
+-   }
+-   spill_vgrf_ip[spill_node_count++] = ip;
++   if (spills_at_ip.empty())
++      spills_at_ip.resize(live_instr_count);
++   assert(ip >= 0 && ip < live_instr_count);
++   for (int previous : spills_at_ip[ip])
++      ra_add_node_interference(g, n, previous);
++   spills_at_ip[ip].push_back(n);
++   spill_node_count++;
+
+    return brw_vgrf(vgrf, BRW_TYPE_F);
+@@ -1397,6 +1403,26 @@
+     * could just spill/unspill the GRF being accessed.
+     */
+-   int ip = 0;
+-   foreach_block_and_inst (block, brw_inst, inst, fs->cfg) {
++   if (references.empty()) {
++      references.resize(fs->alloc.count);
++      int ip = 0;
++      foreach_block_and_inst(block, brw_inst, inst, fs->cfg) {
++         auto record = [&](const brw_reg &reg) {
++            if (reg.file != VGRF)
++               return;
++            auto &refs = references[reg.nr];
++            if (refs.empty() || refs.back().ip != ip)
++               refs.push_back({block, inst, ip});
++         };
++         record(inst->dst);
++         for (unsigned i = 0; i < inst->sources; i++)
++            record(inst->src[i]);
++         ip++;
++      }
++      assert(ip == live_instr_count);
++   }
++   for (const auto &ref : references[spill_reg]) {
++      bblock_t *block = ref.block;
++      brw_inst *inst = ref.inst;
++      const int ip = ref.ip;
+       const brw_builder ibld = brw_builder(inst);
+       brw_exec_node *before = inst->prev;
+@@ -1406,10 +1432,9 @@
+          cur_block = block;
+
+-         const BITSET_WORD *defin = live.block_data[block->num].defin;
+          const unsigned first_var = live.var_from_vgrf[spill_reg];
+
+          defined_regs = 0;
+          for (unsigned i = 0; i < vgrf_size; i++) {
+-            if (BITSET_TEST(defin, first_var + i))
++            if (live.reaches(block->num, first_var + i))
+                defined_regs |= (uint64_t)1 << i;
+          }
+@@ -1541,16 +1566,5 @@
+            inst != after; inst = (brw_inst *)inst->next)
+          setup_inst_interference(inst);
+-
+-      /* We don't advance the ip for scratch read/write instructions
+-       * because we consider them to have the same ip as instruction we're
+-       * spilling around for the purposes of interference.  Also, we're
+-       * inserting spill instructions without re-running liveness analysis
+-       * and we don't want to mess up our IPs.
+-       */
+-      if (!_mesa_set_search(spill_insts, inst))
+-         ip++;
+-   }
+-
+-   assert(ip == live_instr_count);
++   }
+ }
+
+diff --git a/src/intel/compiler/brw/brw_schedule_instructions.cpp b/src/intel/compiler/brw/brw_schedule_instructions.cpp
+--- a/src/intel/compiler/brw/brw_schedule_instructions.cpp
++++ b/src/intel/compiler/brw/brw_schedule_instructions.cpp
+@@ -848,16 +848,14 @@
+     */
+    for (int block = 0; block < cfg->num_blocks; block++) {
+-      for (int i = 0; i < live.num_vars; i++) {
+-         if (BITSET_TEST(live.block_data[block].livein, i)) {
+-            int vgrf = live.vgrf_from_var[i];
+-            if (!BITSET_TEST(livein[block], vgrf)) {
+-               reg_pressure_in[block] += s->alloc.sizes[vgrf];
+-               BITSET_SET(livein[block], vgrf);
+-            }
+-         }
+-
+-         if (BITSET_TEST(live.block_data[block].liveout, i))
+-            BITSET_SET(liveout[block], live.vgrf_from_var[i]);
+-      }
++      unsigned i;
++      BITSET_FOREACH_SET(i, live.block_data[block].livein, (unsigned)live.num_vars) {
++         int vgrf = live.vgrf_from_var[i];
++         if (!BITSET_TEST(livein[block], vgrf)) {
++            reg_pressure_in[block] += s->alloc.sizes[vgrf];
++            BITSET_SET(livein[block], vgrf);
++         }
++      }
++      BITSET_FOREACH_SET(i, live.block_data[block].liveout, (unsigned)live.num_vars)
++         BITSET_SET(liveout[block], live.vgrf_from_var[i]);
+    }
+
+@@ -866,18 +864,22 @@
+     * does to account for force_writemask_all and incompatible exec_mask's.
+     */
+-   for (int block = 0; block < cfg->num_blocks - 1; block++) {
+-      for (int i = 0; i < grf_count; i++) {
+-         const int block_end = ips.range(cfg->blocks[block]).last();
+-         const brw_range vgrf_range = live.vgrf_range[i];
+-
+-         if (vgrf_range.contains(block_end) &&
+-             vgrf_range.contains(block_end + 1)) {
+-            if (!BITSET_TEST(livein[block + 1], i)) {
+-                reg_pressure_in[block + 1] += s->alloc.sizes[i];
+-                BITSET_SET(livein[block + 1], i);
+-            }
+-
+-            BITSET_SET(liveout[block], i);
+-         }
++   for (int i = 0; i < grf_count; i++) {
++      const brw_range range = live.vgrf_range[i];
++      int lo = 0, hi = cfg->num_blocks - 1;
++      while (lo < hi) {
++         int mid = (lo + hi) / 2;
++         if (ips.range(cfg->blocks[mid]).last() < range.start)
++            lo = mid + 1;
++         else
++            hi = mid;
++      }
++      for (int block = lo; block < cfg->num_blocks - 1; block++) {
++         if (ips.range(cfg->blocks[block]).last() + 1 >= range.end)
++            break;
++         if (!BITSET_TEST(livein[block + 1], i)) {
++            reg_pressure_in[block + 1] += s->alloc.sizes[i];
++            BITSET_SET(livein[block + 1], i);
++         }
++         BITSET_SET(liveout[block], i);
+       }
+    }
+diff --git a/src/compiler/nir/nir_dominance.c b/src/compiler/nir/nir_dominance.c
+--- a/src/compiler/nir/nir_dominance.c
++++ b/src/compiler/nir/nir_dominance.c
+@@ -122,14 +122,16 @@
+
+ static void
+-calc_dom_children(nir_function_impl *impl)
++calc_dom_children(nir_function_impl *impl, nir_block **blocks)
+ {
+    void *mem_ctx = ralloc_parent(impl);
+
+-   nir_foreach_block_unstructured(block, impl) {
++   for (unsigned i = 0; i < impl->num_blocks; i++) {
++      nir_block *block = blocks[i];
+       if (block->imm_dom)
+          block->imm_dom->num_dom_children++;
+    }
+
+-   nir_foreach_block_unstructured(block, impl) {
++   for (unsigned i = 0; i < impl->num_blocks; i++) {
++      nir_block *block = blocks[i];
+       if (!block->num_dom_children) {
+          block->dom_children = NULL;
+@@ -146,5 +148,6 @@
+    }
+
+-   nir_foreach_block_unstructured(block, impl) {
++   for (unsigned i = 0; i < impl->num_blocks; i++) {
++      nir_block *block = blocks[i];
+       if (block->imm_dom) {
+          block->imm_dom->dom_children[block->imm_dom->num_dom_children++] = block;
+@@ -175,5 +178,15 @@
+    nir_metadata_require(impl, nir_metadata_block_index);
+
++   /* Dominance, frontier and all three child sweeps use the same
++    * source order. Traverse the CF tree once, including on validation
++    * recomputations. Never retain pointers across CFG changes.
++    */
++   nir_block *local[64];
++   nir_block **blocks = impl->num_blocks <= ARRAY_SIZE(local) ? local :
++      ralloc_array(impl, nir_block *, impl->num_blocks);
++   unsigned count = 0;
+    nir_foreach_block_unstructured(block, impl) {
++      assert(count < impl->num_blocks);
++      blocks[count++] = block;
+       init_block(block, impl);
+    }
+@@ -182,18 +195,18 @@
+    while (progress) {
+       progress = false;
+-      nir_foreach_block_unstructured(block, impl) {
+-         if (block != nir_start_block(impl))
+-            progress |= calc_dominance(block);
+-      }
+-   }
+-
+-   nir_foreach_block_unstructured(block, impl) {
+-      calc_dom_frontier(block);
+-   }
++      for (unsigned i = 1; i < count; i++)
++         progress |= calc_dominance(blocks[i]);
++   }
++
++   assert(count == impl->num_blocks && blocks[0] == nir_start_block(impl));
++   for (unsigned i = 0; i < count; i++)
++      calc_dom_frontier(blocks[i]);
+
+    nir_block *start_block = nir_start_block(impl);
+    start_block->imm_dom = NULL;
+
+-   calc_dom_children(impl);
++   calc_dom_children(impl, blocks);
++   if (blocks != local)
++      ralloc_free(blocks);
+
+    uint32_t dfs_index = 1;
+diff --git a/src/intel/compiler/brw/brw_opt_mac.cpp b/src/intel/compiler/brw/brw_opt_mac.cpp
+--- a/src/intel/compiler/brw/brw_opt_mac.cpp
++++ b/src/intel/compiler/brw/brw_opt_mac.cpp
+@@ -374,5 +374,5 @@
+ static void
+ preprocess_block(brw_shader &s, const brw_def_analysis &defs, bblock_t *b,
+-                 unsigned acc_available, bool *flags)
++                 unsigned acc_available, unsigned *flags)
+ {
+    assert(acc_available != 0);
+@@ -747,5 +747,5 @@
+
+          if (!accumulator_access_between(s, src_inst, inst, acc_to_write)) {
+-            flags[nr] = true;
++            flags[nr] = b->num + 1;
+          }
+       }
+@@ -848,19 +848,4 @@
+ };
+
+-static path *
+-get_path_for_inst(path *all_paths, unsigned num_paths, const brw_inst *inst)
+-{
+-   if (num_paths == 0)
+-      return nullptr;
+-
+-   unsigned i = num_paths;
+-   do {
+-      i--;
+-      if (all_paths[i].inst == inst)
+-         return &all_paths[i];
+-   } while (i != 0);
+-
+-   return nullptr;
+-}
+
+ static int
+@@ -915,5 +900,5 @@
+ static path *
+ find_optimal_path(brw_shader &s, const brw_def_analysis &defs, bblock_t *b,
+-                  unsigned acc_to_write, bool *flags, path *all_paths)
++                  unsigned acc_to_write, unsigned *flags, path *all_paths, path **by_def)
+ {
+    path *best = nullptr;
+@@ -933,7 +918,8 @@
+             continue;
+
+-         path *src_path = get_path_for_inst(all_paths, idx, src_inst);
+-
+-         if (src_path != nullptr) {
++         // A BRW def has exactly one writer. Check identity and the
++         // initialized prefix before following a path in this block.
++         path *src_path = by_def[inst->src[i].nr];
++         if (src_path && src_path < all_paths + idx && src_path->inst == src_inst) {
+             int cmp = heuristic(src_path, best_inst);
+
+@@ -946,4 +932,6 @@
+
+       all_paths[idx].init(inst, best_inst, best_src);
++      if (defs.get(inst->dst) == inst)
++         by_def[inst->dst.nr] = &all_paths[idx];
+
+       /* If this instruction can write the accumulator, update
+@@ -951,5 +939,5 @@
+        * eliminated, update num_mad_immediates.
+        */
+-      if (defs.get(inst->dst) && flags[inst->dst.nr] &&
++      if (defs.get(inst->dst) && flags[inst->dst.nr] == unsigned(b->num + 1) &&
+           /* 3-source instructions can only write accumulator via AccWrEn. It
+            * is not possible to split a SIMD32 instruction that uses AccWrEn.
+@@ -1346,12 +1334,15 @@
+
+       const brw_def_analysis &defs = s.def_analysis.require();
+-      bool *flags = NULL;
++      unsigned *flags = NULL;
+       path *all_paths = NULL;
+
+-      flags = new bool[defs.count()];
++      flags = new unsigned[defs.count()]();
+       if (flags == NULL)
+          return false;
+
+-      all_paths = new path[s.cfg->total_instructions];
++      unsigned longest = 0;
++      foreach_block(block, s.cfg)
++         longest = MAX2(longest, block->num_instructions);
++      all_paths = new path[longest];
+       if (all_paths == NULL) {
+          delete [] flags;
+@@ -1359,8 +1350,8 @@
+       }
+
++      // Each path::init writes every field. Tag flags by block so
++      // neither array needs a whole-shader clear for each block.
++      path **by_def = new path *[defs.count()]();
+       foreach_block(block, s.cfg) {
+-         memset(flags, 0, sizeof(*flags) * defs.count());
+-         memset(all_paths, 0, sizeof(*all_paths) * s.cfg->total_instructions);
+-
+          /* The preprocess pass determines which instructions could be allowed to
+           * write the accumulator.
+@@ -1370,5 +1361,5 @@
+          /* A second pass to find all the possible
+           */
+-         path *best = find_optimal_path(s, defs, block, acc, flags, all_paths);
++         path *best = find_optimal_path(s, defs, block, acc, flags, all_paths, by_def);
+          if (best != nullptr) {
+             munge_types(best);
+@@ -1379,4 +1370,5 @@
+
+       delete [] flags;
++      delete [] by_def;
+       delete [] all_paths;
+
+diff --git a/src/intel/compiler/brw/brw_opt_register_coalesce.cpp b/src/intel/compiler/brw/brw_opt_register_coalesce.cpp
+--- a/src/intel/compiler/brw/brw_opt_register_coalesce.cpp
++++ b/src/intel/compiler/brw/brw_opt_register_coalesce.cpp
+@@ -388,7 +388,16 @@
+       assert(!rewrite_range.is_empty());
+
+-      foreach_block(block, s.cfg) {
+-         if (ips.range(block).last() < rewrite_range.start)
+-            continue;
++      // Coalescing rewrites in place. IP ranges stay ordered until
++      // the final NOP removal, so seek directly to the first overlap.
++      int lo = 0, hi = s.cfg->num_blocks;
++      while (lo < hi) {
++         const int mid = (lo + hi) / 2;
++         if (ips.range(s.cfg->blocks[mid]).last() < rewrite_range.start)
++            lo = mid + 1;
++         else
++            hi = mid;
++      }
++      for (int k = lo; k < s.cfg->num_blocks; k++) {
++         bblock_t *block = s.cfg->blocks[k];
+          if (ips.range(block).start > rewrite_range.last())
+             break;
+diff --git a/src/intel/compiler/brw/brw_shader.h b/src/intel/compiler/brw/brw_shader.h
+--- a/src/intel/compiler/brw/brw_shader.h
++++ b/src/intel/compiler/brw/brw_shader.h
+@@ -125,4 +125,5 @@
+
+    struct brw_stage_prog_data *prog_data;
++   brw_analysis<brw_reachability, brw_shader> reachability;
+    brw_analysis<brw_live_variables, brw_shader> live_analysis;
+    brw_analysis<brw_register_pressure, brw_shader> regpressure_analysis;
+diff --git a/src/intel/compiler/brw/brw_shader.cpp b/src/intel/compiler/brw/brw_shader.cpp
+--- a/src/intel/compiler/brw/brw_shader.cpp
++++ b/src/intel/compiler/brw/brw_shader.cpp
+@@ -159,4 +159,5 @@
+      key(params->key),
+      prog_data(params->prog_data),
++     reachability(this),
+      live_analysis(this),
+      regpressure_analysis(this),
+@@ -578,4 +579,5 @@
+ {
+    live_analysis.invalidate(c);
++   reachability.invalidate(c);
+    regpressure_analysis.invalidate(c);
+    performance_analysis.invalidate(c);

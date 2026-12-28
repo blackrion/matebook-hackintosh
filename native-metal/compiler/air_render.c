@@ -642,6 +642,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     unsigned *order = rzalloc_array(scratch,unsigned,n);
     bool *seen = rzalloc_array(scratch,bool,n);
     nir_block ***edges = rzalloc_array(scratch,nir_block **,n);
+    unsigned *case_head = NULL;
     if (!start || !order || !seen || !edges) return NULL;
     unsigned ends = 0;
     for (unsigned i=0; i<m->inst_count; i++) {
@@ -691,22 +692,32 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         if (dst->kind == NM_TY_VECTOR && dst->elem_type < m->type_count) dst = m->types + dst->elem_type;
         nir_def *z = v[op->op2];
         switch (op->kind) {
-        case NM_OP_SWITCH:
+        case NM_OP_SWITCH: {
             if (!a || a->num_components != 1) return NULL;
             edges[block] = rzalloc_array(scratch,nir_block *,n);
-            if (!edges[block]) return NULL;
+            if (!case_head) case_head = rzalloc_array(scratch,unsigned,n);
+            if (!edges[block] || !case_head) return NULL;
+            // Link equal destinations in AIR order. Emit one predecessor
+            // per distinct target without rescanning the suffix for each.
+            // Zero terminates each chain, so encode operand positions + 1.
+            unsigned next_case[ARRAY_SIZE(op->ids)/2];
+            for (unsigned end=op->count; end; end-=2) {
+                unsigned to = op->ids[end-1];
+                if (to == op->subop) continue;
+                next_case[end/2-1] = case_head[to];
+                case_head[to] = end-1;
+            }
             for (unsigned j=0; j<op->count; j+=2) {
                 unsigned to = op->ids[j+1];
-                if (to == op->subop || edges[block][to]) continue;
+                if (!case_head[to]) continue;
                 nir_def *test = NULL;
-                for (unsigned k=j; k<op->count; k+=2) {
-                    if (op->ids[k+1] != to) continue;
+                for (unsigned pos=case_head[to]; pos; pos=next_case[(pos-1)/2]) {
+                    unsigned k = pos-1;
                     nir_def *match = nir_ieq_imm(b,a,m->values[op->ids[k]].const_i64);
                     test = test ? nir_ior(b,test,match) : match;
                 }
-                nir_block *other = nir_block_create(b->impl);
-                other->cf_node.parent = &b->impl->cf_node;
-                exec_list_push_tail(&b->impl->body,&other->cf_node.node);
+                case_head[to] = 0;
+                nir_block *other = append_block(b);
                 edges[block][to] = nir_cursor_current_block(b->cursor);
                 nir_goto_if(b,blocks[to],test,other);
                 b->cursor = nir_after_block(other);
@@ -714,6 +725,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             edges[block][op->subop] = nir_cursor_current_block(b->cursor);
             nir_goto(b,blocks[op->subop]);
             continue;
+        }
         case NM_OP_BR:
             if (op->count == 3 && (!a || a->bit_size != 1 || a->num_components != 1)) return NULL;
             exits[block] = nir_cursor_current_block(b->cursor);
@@ -2253,6 +2265,22 @@ nir_shader *nm_lower_cs(const nm_air_module_t *m, const struct brw_compiler *com
     nir_opt_dead_cf(b.shader);
     nir_opt_dce(b.shader);
     nir_opt_cse(b.shader);
+    // Structurization turns short AIR joins into diamonds. Collapse them
+    // before indirect lowering can duplicate the control flow. Only clean
+    // up again if the select or phi pass actually rewrote a definition.
+    if (b.impl->ssa_alloc > 1500) {
+        const nir_opt_peephole_select_options opts = {
+            .limit = 8, .indirect_load_ok = true, .expensive_alu_ok = true,
+        };
+        bool changed = nir_opt_peephole_select(b.shader,&opts);
+        changed |= nir_opt_remove_phis(b.shader);
+        if (changed) {
+            nir_opt_copy_prop(b.shader);
+            nir_opt_constant_folding(b.shader);
+            nir_opt_dead_cf(b.shader);
+            nir_opt_dce(b.shader);
+        }
+    }
     // Promote directly addressed locals before assigning scratch offsets.
     // This can expose constant indices through a store/load pair. Drop
     // write-only temporaries while derefs still identify their owners.

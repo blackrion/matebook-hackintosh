@@ -11,7 +11,7 @@ build=("${flags[@]}" "${includes[@]}" native-metal/{air/{air_bc,metallib},compil
 stage_build "${build[@]}" -o "$dir/test"
 audit_stage1 "$dir/test" lowering-
 if [[ ${1:-} == --fast ]]; then
-    "$dir/test" "$dir"/{mask,freeze,unbounded,tensor-slice,fixed-textures,nested-targets}.bc
+    "$dir/test" "$dir"/{mask,freeze,unbounded,tensor-slice,fixed-textures,nested-targets,guarded-loop,switch-joins}.bc
     exit
 fi
 stage_build "${build[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -o "$dir/checked"
