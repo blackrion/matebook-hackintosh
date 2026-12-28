@@ -42,7 +42,7 @@ static bool prepare_vm(nm_bindings *b,nm_va *vm) {
     for (unsigned i=0;i<count;i++) {
         nm_range rt;
         if (nm_va_alloc(vm,RT_BYTES,4096,&rt)) return false;
-        b->color_attachments[i]=(nm_image){rt,256,256,1024,NM_BGRA8,false,0};
+        b->color_attachments[i]=(nm_image){rt,256,256,1024,NM_BGRA8,false,0,false};
     }
     return true;
 }
@@ -85,7 +85,7 @@ static void prepare_v2(uint8_t *mem,nm_bindings *b) {
         f->samplers[0]=NM_NEAREST;
         for (unsigned j=0;j<3;j++) {
             unsigned layers=j==2 ? 6 : 4,offset=0x10000+j*0x20000;
-            f->textures[j]=(nm_image){{BASE+offset,16384*layers},64,64,256,NM_RGBA8,false,layers};
+            f->textures[j]=(nm_image){{BASE+offset,16384*layers},64,64,256,NM_RGBA8,false,layers,false};
             for (unsigned i=0;i<4096*layers;i++)
                 ((uint32_t *)(mem+offset))[i]=(1+i/4096)<<(8*j);
         }

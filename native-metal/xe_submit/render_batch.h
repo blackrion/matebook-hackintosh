@@ -107,11 +107,7 @@ enum scene_kind { LOCAL, VOLUME, CUBE, ARRAY_DIRECT, ARRAY_INDIRECT, EDGE, RESOL
 
 // Both planes share one USERPTR mapping immediately after the destination.
 // Deliberately pad the pitches differently and leave a page between planes.
-static unsigned yuv_pitch(bool ten, unsigned plane) {
-    return VIDEO_W * (ten ? 2 : 1) + 64 * (plane+1);
-}
-
-static unsigned chroma_offset(bool ten) { return ((VIDEO_H*yuv_pitch(ten,0)+4095)&~4095u)+4096; }
+#include "yuv_layout.h"
 
 static bool two_inputs(enum scene_kind kind) {
     return kind==YUV8 || kind==YUV10 || kind==OLED_LAYERS;

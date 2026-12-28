@@ -982,8 +982,79 @@ stall、hang、missed_irq 均未增加。无法从这些计数单独归因。快
 `archive_ci_chain` 中止，停止后续 GPU 提交。最终代码拒绝索引与间接参数组合，
 移除了试验命令，收紧 VM 和绑定检查。最终版本只做了离线验证，尚待干净启动后串行复测。
 
-当前支持单采样、单 mip、连续颜色槽、FP32 顶点格式和连续的 VUE 输入。
+Gen2 支持单采样、单 mip、连续颜色槽、FP32 顶点格式和连续的 VUE 输入。
 每个图形阶段 ISA 上限 4 KiB，计算 8 KiB，工作组 X×1×1。
 间接参数需由调用者保证范围，并提供匹配的 `groups` 或 `vertices`，base instance 为零。
 索引内容和间接参数在 GPU 内存中，编码器仅验证声明区间。暂不支持 scratch、
 同一纹理读写、内嵌采样器、顶点属性与系统 ID 同时输入。未修改系统 Metal 插件，未做白果对照。
+
+### B2 Gen3 通用桌面编码器
+
+从仓库根目录运行 `./native-metal/scripts/build_stage1_generic_v3.sh --offline`。
+脚本随机化 Metal 入口名，桌面与 OLED 两个程序都经过依赖审计、ASan/UBSan 和
+`leaks --atExit` 离线检查后，真机模式才会提交。默认要求故障位为零。
+以下命令仅适用于本次启动已核实的粘滞基线，两个脚本串行运行。
+
+```sh
+export NM_EXPECT_DISPATCH_FAULTS=0x20
+./native-metal/scripts/build_stage1_generic_v3.sh &&
+    ./native-metal/scripts/regress_stage1_fast.sh
+```
+
+`nm_image` 的 pitch 以字节为单位，按 ISL 格式位宽、实际分配区间和对齐检查。
+`nm_link_msaa4` 创建 4× 颜色管线，附件设 `msaa4=true`，要求 Tile64 和
+ARRAY 布局，关闭 ForceMultisampling。第二遍由单采样管线通过
+`texture2d_ms<float>` 读取四个样本并求平均。暂未覆盖多采样深度和模板。
+NV12 和 P010 各只映射一次 IOSurface，分别用 R8/RG8 和 R16/RG16 UNORM 视图。
+两平面使用不同 pitch，逐面核对地址和尺寸，P010 从高十位取码值。
+
+#### Indexed Indirect Draw 仍拒绝
+
+Gen2 的 U32 覆盖缺失和故障位变化没有可归因的单次轨迹。恢复稿把普通间接绘制也换成了
+扩展包，并修改了通用 VS 的 vertex ID 计算。这些改动均未迁入。
+固定 Mesa `f01e9b0` 的 `gen125_pack.h` 中，普通 `3DPRIMITIVE` 为 7 DWORD，
+扩展包为 10 DWORD，DW0 位 10 和 11 分别控制间接参数和扩展参数，DW1 位 8 选择随机索引。
+`MI_LOAD_REGISTER_MEM` 为 4 DWORD，DW0 位 19 启用 CS 相对偏移，
+DW1 位 2–22 放寄存器偏移，DW2–3 放四字节对齐的地址。
+恢复稿的 42 DWORD 比较覆盖索引缓冲、六次加载、一次立即数写入和扩展绘制包。
+它不能证明 GPU 中的 firstIndex、indexCount 和有符号 baseVertex 组合落在有效范围内，
+也不能证明 SGVS 的 XP0 和 BRW 顶点 ID 在非零偏移时只应用一次偏置。
+因此未运行该试验，未将重启归因于它。Gen2 的 U16/U32 负测要求
+`NM_UNSUPPORTED` 且输出长度为零。直接索引与非索引间接绘制保留原路径。
+
+#### Gen3 独立脚本实测，2026-12-28，8086:7D55 rev 08，25G342
+
+| RCS0 路径 | 回读 |
+|---|---|
+| BGRA8Unorm_sRGB 写入再采样，改为线性视图采样作对照 | 各 65,536/65,536，分别为 `ff2040ff` 和 `ff6389ff` |
+| RG11B10Float、RGBA16Float、R32Float、RG32Float 写入再采样到 BGRA8 | 各 65,536/65,536 精确匹配 |
+| NV12、P010 双平面直采到 BGRA8 | 各 65,536/65,536 在 ±1 内，精确匹配 65,159 和 65,153 |
+| MSAA 4× Resolve | 65,536/65,536 精确匹配，25% / 50% / 75% 覆盖各 48 / 64 / 48 像素 |
+| 2880×1920 两层 RGB10A2 合成到 Tile4 IOSurface | 连续 60 帧，末帧 5,529,600/5,529,600 精确匹配 |
+
+颜色测试的 shader 无显式 gamma 运算，两个 sRGB 用例只改变采样视图。
+首次输入红色 0.5 时回读 127，预期 128，编码值约 187.516 接近舍入边界。
+表中改用 (0.125, 0.25, 1)，未放宽逐像素断言。该测试未覆盖整个转换曲线或浮点动态范围。
+
+`nm_va_alloc` 在 4 GiB 以上分配，arena 基址 `0x1000e0000`，输出 `0x100300000`，
+两张线性输入 `0x101900000` 和 `0x102f00000`。提交、USERPTR、fence、时间戳和解绑定使用相同地址。
+GT 参考时钟 19.2 MHz，GPU p50 / p95 / max 为 3.566094 / 3.768542 / 3.820833 ms，
+超过 8.33 ms 的帧数为 0/60。首尾 GPU 跨度 250.124 ms，主机 250.498 ms，
+有一次主机单帧读数短于 GPU，统计保留全部样本。每帧检查 fence、PostSync 和时间戳，
+复用相同输入和命令，最后读回一次。该预算只含 GPU 合成，未测 WindowServer 呈现和物理扫描输出。
+
+#### 安全门禁未通过
+
+Gen3 独立真机测试前后 stall、hang、missed_irq 和 dispatch_faults 均 Δ=0。
+随后串行快速回归通过 22/24 组，在第 23 组 `generic_v2` 的 fixture 7
+（`fetch8`，U32 **直接**索引、双实例、8 个 varying、四个 RT、D32/S8）
+提交前后检测到 `dispatch_faults=0x20 → 0x22`，其余三项 Δ=0。
+该次 EXEC 到 fence 为 428.729 ms，fence 与 PostSync 到达，计数检查先于像素校验失败。
+第 24 组未执行。未更换门禁基线，未继续提交。
+
+仓库驱动定义新增位为 `kXeDispatchReset`。事后 `debug.intelxe.stats` 显示本次启动累计
+GuC context resets 1、GT resets 0、CAT errors 0、page faults 0。全局计数无法单独证明因果。
+用该轮 metallib 离线复建 fixture 7，与 `7d13b5a4` 的 1,966,080 字节 arena
+仅偏移 392–395 的 4× 样本位置不同。最终版只在多采样时写这些位置，
+单采样 fixture 7 已逐字节相同（SHA-256 `7e2eabfe9078118dcab22fac4e929cdde86aba4d3cac3401f31f7686a6d2e1db`）。
+这项隔离没有证明重置原因。上表实测在隔离前取得，最终版仅做离线验证。

@@ -1233,7 +1233,8 @@ arguments: ;
                         const char *type = d->md_strbuf + d->md[name-1].str_offset;
                         arg.dimension = strstr(type,"texture2d_array<") ? NM_ARRAY :
                             strstr(type,"texture2d<") ? NM_2D : strstr(type,"texture3d<") ? NM_3D :
-                            strstr(type,"texturecube<") ? NM_CUBE : NM_UNKNOWN;
+                            strstr(type,"texturecube<") ? NM_CUBE :
+                            strstr(type,"texture2d_ms<") ? NM_2D_MS : NM_UNKNOWN;
                     }
                     resource_type = (arg.kind == NM_ARG_TEXTURE &&
                                      (md_is_str(d, name, "texture2d<float, sample>") ||

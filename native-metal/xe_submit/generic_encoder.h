@@ -19,13 +19,15 @@ nm_status nm_va_alloc(nm_va *, uint64_t bytes, uint64_t alignment, nm_range *);
 nm_status nm_va_free(nm_va *, nm_range);
 void nm_va_destroy(nm_va *);
 
-typedef enum { NM_BGRA8, NM_RGBA8, NM_RGB10A2 } nm_format;
+typedef enum { NM_BGRA8, NM_RGBA8, NM_RGB10A2, NM_BGRA8_SRGB, NM_RG11B10F,
+               NM_RGBA16F, NM_R32F, NM_RG32F, NM_R8, NM_RG8, NM_R16, NM_RG16 } nm_format;
 typedef struct {
     nm_range memory;
     unsigned width, height, pitch;
     nm_format format;
     bool tile4;
     unsigned layers; // depth or array length, zero for 2D
+    bool msaa4; // Tile64 ARRAY, mutually exclusive with tile4
 } nm_image;
 typedef struct {
     nm_range buffers[31];
@@ -64,6 +66,8 @@ nm_status nm_link(nm_pipeline *, const nm_air_module_t *, const nm_air_module_t 
 nm_status nm_link_at(nm_pipeline *, const nm_air_module_t *, const nm_air_module_t *,
                      const nm_vertex_layout attributes[16], bool depth, bool stencil, unsigned local_x,
                      const nm_va *vm);
+nm_status nm_link_msaa4(nm_pipeline *, const nm_air_module_t *, const nm_air_module_t *,
+                        const nm_vertex_layout attributes[16], const nm_va *);
 // Ordinals address the direct AIR64 slice. SIZE_MAX fragment selects compute.
 nm_status nm_link_library(nm_pipeline *, const uint8_t *data, size_t length,
                           size_t first, size_t fragment, const nm_vertex_layout attributes[16],

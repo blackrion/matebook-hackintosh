@@ -23,11 +23,11 @@ static IOSurfaceRef create_target(bool tiled) {
     return surface;
 }
 
-static int bind_surface(uint32_t vm, void *ptr, unsigned target) {
+static int bind_surface(uint32_t vm, void *ptr, uint64_t address) {
     struct drm_xe_vm_bind b = {.vm_id = vm, .num_binds = 1};
     b.bind.op = DRM_XE_VM_BIND_OP_MAP_USERPTR;
     b.bind.userptr = (uintptr_t)ptr;
-    b.bind.addr = BASE + RT + target * RT_BYTES;
+    b.bind.addr = address;
     b.bind.range = RT_BYTES;
     b.bind.pat_index = 3; // MTL coherent WB
     return xe_ioctl(DRM_IOCTL_XE_VM_BIND, &b);
@@ -46,6 +46,7 @@ typedef struct {
     void (*init_target)(void *);
     const uint8_t *resolve_commands;
     bool compute_resolve;
+    uint64_t arena_va, surface_va[4]; // zero selects the fixed fixture layout
     IOSurfaceRef input;
     IOSurfaceRef overlay;
     bool tiled_second;
@@ -86,6 +87,10 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     }
 
 
+    const uint64_t arena=test->arena_va ? test->arena_va : BASE;
+    uint64_t address[4];
+    for (unsigned j=0;j<4;j++)
+        address[j]=test->surface_va[j] ? test->surface_va[j] : arena+RT+j*RT_BYTES;
     bool copy = test->copy_source != NULL;
     printf("device %04llx:%04llx rev 0x%02llx %s\n", pci[0], pci[1], pci[2], copy ? "BCS0" : compute ? "CCS0" : "RCS0");
     int status = 1;
@@ -94,7 +99,7 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     bool bound = false;
     unsigned imported = 0, targets = test->verify_four ? 4 : copy ? 3 : test->verify_mrt ? 2 : 1;
     // The IOSurface occupies the entire RT range. No shadow GEM backing.
-    const unsigned bo_size = textured && (!tiled || test->uniforms || test->input) ? RT : BYTES;
+    const unsigned bo_size = textured && (test->surface_va[0] || !tiled || test->uniforms || test->input) ? RT : BYTES;
     IOSurfaceRef io[4] = {0};
     void *pixels[4] = {0};
     if ((test->verify_four && (copy || compute || bo_size != RT || test->input || test->overlay)) ||
@@ -117,7 +122,7 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     q.vm_id = vm.vm_id;
     bo = xe_bo_create(bo_size);
     if (!bo || !(mem = xe_bo_map(bo, bo_size))) goto done;
-    if (xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_MAP, bo, BASE, bo_size)) {
+    if (xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_MAP, bo, arena, bo_size)) {
         perror("VM_BIND"); goto done;
     }
     bound = true;
@@ -140,7 +145,7 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
             cpu_clflush_range(pixels[j], RT_BYTES);
         }
         if (IOSurfaceUnlock(io[j], 0, NULL) || !pixels[j] || ((uintptr_t)pixels[j] & 4095)) goto done;
-        if (bind_surface(vm.vm_id, pixels[j], j)) { perror("MAP_USERPTR"); goto done; }
+        if (bind_surface(vm.vm_id, pixels[j], address[j])) { perror("MAP_USERPTR"); goto done; }
         imported++;
         printf("IOSurface id=%u pitch=%zu MAP_USERPTR\n", IOSurfaceGetID(io[j]),
                IOSurfaceGetBytesPerRow(io[j]));
@@ -148,24 +153,24 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     if (test->input) {
         void *base = IOSurfaceGetBaseAddress(test->input);
         if (imported != 1 || !base || ((uintptr_t)base & 4095) ||
-            IOSurfaceGetAllocSize(test->input) < RT_BYTES || bind_surface(vm.vm_id,base,1)) goto done;
+            IOSurfaceGetAllocSize(test->input) < RT_BYTES || bind_surface(vm.vm_id,base,address[1])) goto done;
         imported++;
     }
     if (test->overlay) {
         void *base = IOSurfaceGetBaseAddress(test->overlay);
         if (imported != 2 || !base || ((uintptr_t)base & 4095) ||
-            IOSurfaceGetAllocSize(test->overlay) < RT_BYTES || bind_surface(vm.vm_id,base,2)) goto done;
+            IOSurfaceGetAllocSize(test->overlay) < RT_BYTES || bind_surface(vm.vm_id,base,address[2])) goto done;
         imported++;
     }
     if (xe_ioctl(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q)) { perror("EXEC_QUEUE_CREATE"); goto done; }
     volatile uint64_t *sync = (volatile uint64_t *)(mem + SYNC);
     struct drm_xe_sync uf = {
         .type = DRM_XE_SYNC_TYPE_USER_FENCE, .flags = DRM_XE_SYNC_FLAG_SIGNAL,
-        .addr = BASE + SYNC, .timeline_value = 0x55aa0002,
+        .addr = arena + SYNC, .timeline_value = 0x55aa0002,
     };
     struct drm_xe_exec ex = {
         .exec_queue_id = q.exec_queue_id, .num_syncs = 1, .syncs = (uintptr_t)&uf,
-        .address = BASE + BATCH, .num_batch_buffer = 1,
+        .address = arena + BATCH, .num_batch_buffer = 1,
     };
     struct drm_xe_wait_user_fence wait = {
         .addr = (uintptr_t)sync, .op = DRM_XE_UFENCE_WAIT_OP_EQ,
@@ -229,8 +234,8 @@ done:
     }
     for (unsigned j = 0; j < imported; j++)
         if (xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0,
-                                  BASE + RT + j * RT_BYTES, RT_BYTES)) status = 1;
-    if (bound && xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0, BASE, bo_size)) status = 1;
+                                  address[j], RT_BYTES)) status = 1;
+    if (bound && xe_vm_bind_bo(vm.vm_id, DRM_XE_VM_BIND_OP_UNMAP, 0, arena, bo_size)) status = 1;
     xe_bo_unmap(bo, mem);
     xe_bo_close(bo);
     if (vm.vm_id) {

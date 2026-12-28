@@ -4,7 +4,7 @@
 
 // Per-stage immutable AIR layout. Buffer addresses live in a GPU pointer
 // table, not in BTIs. Entries are indexed by the original Metal location.
-enum nm_dimension { NM_UNKNOWN, NM_2D, NM_ARRAY, NM_3D, NM_CUBE };
+enum nm_dimension { NM_UNKNOWN, NM_2D, NM_ARRAY, NM_3D, NM_CUBE, NM_2D_MS };
 enum nm_access { NM_NONE, NM_READ, NM_WRITE, NM_RW, NM_CONSTANT };
 typedef struct {
     unsigned access, size, alignment;

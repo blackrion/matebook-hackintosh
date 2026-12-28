@@ -47,7 +47,7 @@ static bool verify_second(const uint32_t *pixels, const float *z) {
 }
 
 static nm_image image(unsigned offset, nm_format format, bool tile) {
-    return (nm_image){{BASE+offset,RT_BYTES},256,256,1024,format,tile,0};
+    return (nm_image){{BASE+offset,RT_BYTES},256,256,1024,format,tile,0,false};
 }
 
 #include "generic_v2.h"
