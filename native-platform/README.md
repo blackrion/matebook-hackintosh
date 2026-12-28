@@ -1,6 +1,36 @@
-# FLMH 整机审计与 Phase D4 隔离实验 · Stage 3h / 4f / 5d / 6d
+# FLMH 整机审计与 Phase D5 隔离实验 · Stage 3h / 4f / 5d / 6d
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
+
+## Phase D5 · 重建审查包与核对独立测试盘
+
+在仓库根运行，需 25G342 x86_64、匹配 KDK、Xcode 和 iasl。重启后按需选一条。
+
+```sh
+native-platform/scripts/stage_all_tiers.sh --tier 1
+native-platform/scripts/stage_all_tiers.sh --tier 2
+native-platform/scripts/stage_all_tiers.sh --tier 3
+native-platform/scripts/stage_all_tiers.sh --tier all
+```
+
+数字仅总装所选档，`all` 共享各模块构建并依次总装三档。Tier 1 重建输入，Tier 2 增加平台，Tier 3 再构建图形及离线媒体，关闭 XE_METAL_LIVE。输入、平台和图形的默认包保持 START=0，START=1 仅进入独立的 `-isolated` 目录。总装输出到 `/tmp/native-tierN-usb-stage/`。命令失败即停止，旧包可能仍在。仅在成功后按对应审查单手动核对测试盘。脚本不提权、不查找或挂载卷、不写 EFI。
+
+手动编辑后显式指定同一测试盘的配置和 OC 目录。下例的路径须换成实际路径。
+
+```sh
+oc=/path/to/EFI/OC
+python3 -B -Werror native-platform/usb_manifest/audit_oc_config.py \
+  --tier 2 --config "$oc/config.plist" --efi-root "$oc" \
+  --stage-dir /tmp/native-tier2-usb-stage
+```
+
+标准输出为 JSON，标准错误为逐项清单（终端红绿显示）。退出码 0 表示离线检查通过，1 表示拒绝，2 表示参数错误。审计器只读，核对审查包 SHA256SUMS、四表、八张停用表、启用项路径和 BundleID、嵌套冲突、非 Apple 依赖先后顺序，以及原生 Kext 的清单顺序、Info.plist 与可执行文件散列。目标和保留驱动须适用 Darwin 25.6.0 x86_64。
+
+- Tier 1 停用 VoodooI2C、VoodooInput、VoodooPS2 系列，保留 FLMHPlatform、IntelXe、IntelXeFB。
+- Tier 2 保留现役双图形，停用旧 FLMHPlatform，按开机验收规则同时排除 VoodooGPIO。
+- Tier 3 再排除 IntelXe、IntelXeFB、NMX 和 NVRM 系列。即使通过也会提示未签收。
+
+同目录散列只证明一致性。仍须使用同版 ocvalidate，核实固件重命名、设备所有权、备份和救援盘。审计不验证系统信任、实际加载、显示或睡醒。
 
 ## Phase D4 · 三档实测导航
 
