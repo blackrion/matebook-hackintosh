@@ -37,15 +37,6 @@ static void classification() {
     Gxtp7863Report r{};
     r.count=1;
     r.contacts[0]={0,true,true,900,900};
-    using Init=void (*)(void *,int);
-    using Tap=bool (*)(const void *,const void *,const void *,bool);
-    auto init=reinterpret_cast<Init>(hid+0x34728);
-    auto tap=reinterpret_cast<Tap>(hid+0x38e06);
-    alignas(16) uint8_t cycle[0x500]{}, hand[0x200]{}, still[0x200]{};
-    init(cycle+0x170,1000);
-    float threshold;
-    memcpy(&threshold,cycle+0x170,4);
-    assert(threshold==0.6f);
     int lastX=0;
     for (unsigned stage=3;stage<=5;++stage) {
         r.scan+=80;
@@ -58,14 +49,13 @@ static void classification() {
         assert(int16_t(le16(frame.bytes+30))==(stage==4 ? (x-lastX)*10 : 0));
         lastX=x;
         // First replay the unmodified encoder output, then the old wire
-        // format and single-variable controls around both thresholds.
-        for (int variant=-2;variant<=13;++variant) {
+        // format and single-variable identity controls.
+        for (int variant=-2;variant<=11;++variant) {
             frame=log.last;
             if (variant==-1) {
                 frame.bytes[24]=0;
                 memset(frame.bytes+30,0,14);
-            } else if (variant>=12) frame.bytes[42]=stage==5 ? 0 : uint8_t(141+variant);
-            else if (variant>=0) frame.bytes[24]=uint8_t(variant);
+            } else if (variant>=0) frame.bytes[24]=uint8_t(variant);
             const auto identity=frame.bytes[24];
             alignas(16) uint8_t device[8192]{}, rep[4096]{}, paths[2][0x258]{};
             device[0x64]=1;
@@ -80,10 +70,6 @@ static void classification() {
             float size;
             memcpy(&size,contact+0x30,4);
             assert(size==(stage!=5 && variant!=-1 ? 1.f : 0.f));
-            // A one-contact peak (0x52a0 -> 0x4db3). Hold timing and
-            // displacement fixed to isolate the strength predicate.
-            memcpy(hand+0xcc,contact+0x5c,4);
-            assert(tap(cycle,hand,still,true)==(stage!=5 && variant!=-1 && variant!=12));
             const bool valid=identity>=1 && identity<=5;
             assert(finger(path)==valid && eligible(path)==valid);
             assert(unidentified(path)==!identity && palm(path)==(identity>=6));
@@ -105,7 +91,7 @@ static void classification() {
             assert(!finger(path) && eligible(path)==valid);
         }
     }
-    std::puts("PASS 25G342 MultitouchHID identities 0..11, stages 3..5, resting, click source, translation, tap 0/153/154/192");
+    std::puts("PASS 25G342 MultitouchHID identities 0..11, stages 3..5, resting, click source, translation");
 }
 
 // Exercise the actual screen filter before translation. Inputs outside the

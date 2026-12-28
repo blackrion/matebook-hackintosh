@@ -159,7 +159,7 @@ tests/Classification.hpp 使用 117 × 69 mm、每毫米 10 个测试像素。�
 
 慢滑前五次移动被插件滞回吸收，起动后无缺帧。步长 36 清速度或身份后 X=0，清 size 后为 77.49。0xf2e5 和 0xf314 调用指尖补偿，0xf3af 量化半径，0xf67e 处理不稳定位移。单变量试验将慢滑椭圆设为 9 × 7、size 分别设为 3 或 6、或密度退回 154，均得到 X=43.51。测试未开启额外指尖补偿，不能外推所有偏好。保留未知轴长和角度为零、size=1。身份和 resting 的直接判定见 0xd518。密度 192/256 为二值代理，153 被拒，154 和 192 均通过，未证实旧值导致漏点。
 
-tests/Gestures.hpp 用真实解析、转换、0x39b2a 判定触点状态。预设手部统计、点击绑定和队列观察器，0x379d0 经虚表调用 0x38e06，0x37ce9 或 0x37d4b 经 MTGesture::dispatchEvents 派发。0x38e06 要求峰值 >0.6，当前时间与 +0x50 的差 <250 ms，+0x50 与 +0x48 差 <125 ms。+0x190 开启时还要求前者 >20 ms。另有近期操作、手指数、组合和运动检查。+0xf4 上限为 80，未证明该量等于毫米半径。0x38d28 另用计数阈值 10，多指减半。拖拽绑定 0x41 可走 0x3a142 等待分支，本回放采用立即点击 0x43。
+已移除的 Boot #5 测试用真实解析、转换、0x39b2a 判定触点状态。预设手部统计、点击绑定和队列观察器，0x379d0 经虚表调用 0x38e06，0x37ce9 或 0x37d4b 经 MTGesture::dispatchEvents 派发。0x38e06 要求峰值 >0.6，当前时间与 +0x50 的差 <250 ms，+0x50 与 +0x48 差 <125 ms。+0x190 开启时还要求前者 >20 ms。另有近期操作、手指数、组合和运动检查。+0xf4 上限为 80，未证明该量等于毫米半径。0x38d28 另用计数阈值 10，多指减半。拖拽绑定 0x41 可走 0x3a142 等待分支，该历史回放采用立即点击 0x43。
 
 单指和双指的 30、80、150 ms 各收到一次动作。30 ms 仅 3→5，无额外空帧。10、250 ms 和运动量 81 的反例均无动作。独立调用 0x1fc1a，以双指 Y 平移为输入，关闭滚动无事件，开启产生一个 Scroll。0x1fb4e 的按钮 0/1/1/0/2/2/0 产生四次 Pointer 边沿。观察器只接收本进程事件。未验证系统自动选取手势、WindowServer 派发、实际右键及应用滚动。
 
@@ -168,3 +168,45 @@ tests/Gestures.hpp 用真实解析、转换、0x39b2a 判定触点状态。预�
 KDK AppleTopCaseHIDEventDriver 的 Trackpad 子类 0x6320–0x632f 对 ID 2 要求至少 8 B 才进专用分支，设备存在时 0x6359–0x636f 取前 8 B 调用提取函数，状态允许时 0x642d–0x6442 转交位移和按钮，恰好 8 B 在 0x649b 返回。V2 基类 0xfcb0 位图不接收 ID 2。框架 0x227a60 另可解析 +1。保留原有独立报告和发送顺序，未在 0x44 合成按钮。开关仅给二值，不能调机械动作力。
 
 旧边缘策略可完全吞掉静止轻点，100 ms 静默可人为中断拖拽。已移除边缘等待，保留置信度和打字保护。角落按下微移、500 ms 静止后续滑仍为阶段 4，松键一次。2.5 秒为丢失终止帧的试验上限，超过仍可能断触。休眠、总线故障和显式抬起立即清理。上述机制可复现，未证实机主停顿期间硬件实际停报。
+
+## Boot #6 顶层回放
+
+### 可重复的漏点条件
+
+本机 25G342 x86_64，合成 GXTP 样本，使用同一触点 ID。两组共用适配器、编码器和插件配置。旧组仅去掉新增的空尾帧并恢复连续帧序号。没有写入手部统计、峰值、点击绑定或手势动作。第二个框架订阅者只读观察阶段 7。点击按最外层 Pointer（17）按钮掩码 1→0 成对计数。
+
+|输入|Boot #6|补空尾帧|
+|---|---|---|
+|先移动 30 帧，抬起后等 800 ms，再点 30/80/150 ms|有移动，点击 0/3，阶段 7 共 0 次|有移动，点击 3/3，阶段 7 共 4 次|
+|从干净状态连点 4 次，每次 80 ms，间隔 88/800/88 ms|仅首击有效，1/4|4/4|
+|干净状态下直接 3→5，间隔 30 ms|第 5 阶段当帧已出按下和松开|无需插入阶段 4|
+
+框架的 mt_ForwardBinaryContacts 先更新本帧已有 ID，再由 mt_CleanupOldPaths（映像偏移 0x16ce0，比较在 0x16d0f）处理本帧缺席的旧路径。非零且非 7 的旧阶段转 7，7 转 0。若 5 之后同 ID 直接重现，旧路径没有一次缺席。首击可以在 5 提交，但下次动作没有完整的退出边界。延长帧间隔不能代替这个状态变化。硬件计数只说明有效触点和提交结果，无法证明每次抬起后有空报告，也没有记录用户每次轻点的原始时序。该机制可解释实机症状，尚未在运行中的 WindowServer 上归因或签收。
+
+MtAdapter 仅在 MT2 最后一批路径全部抬起且主报告交付成功后，立即提交 22 B、count=0 的 0x44。沿用相同 scan 和主机时间，由编码器排至下一毫秒，序号独立递增，不累加虚构的传感器时间。尾帧保留按钮电平，无新增 ID 2。若发送失败，已确认的 BreakTouch 不重放，由下一次 update、expire 或 release 先重试尾帧。部分抬起、静止和已经为空的样本不触发补帧。
+
+### 调用链与边界
+
+以下偏移分别相对各自加载映像，UUID 由 tests/Parser.hpp 和 tests/Classification.hpp 校验。框架旧文档中的 0x22xxxx 地址需减去 0x216000。插件取自本机匹配 KDK。
+
+* MultitouchSupport 的 mt_ProcessMultitouchFrame（0xc4f3）直接接收 ID 2 和 0x44。后者经 MTParse_BinaryPathOrImage（0x1122f）、mtalg_ProcessPathFrame（0x9d59）、mt_ForwardBinaryContacts（0x172fc）、mt_FillMTContactDirectFromBinary（0x16ed0）、清理旧路径、MTAlg_IssueContactFrameCallbacks（0x12ff3）和 MTGetPathFrame（0x130d4）。框架实调 MTRegisterContactFrameCallbackWithRefcon（0x12f6e）。
+* MultitouchHID 的注册点 0x24fc9–0x24fd6 绑定 forwardContactFrame（0x25064），进入 handleContactFrameEntry（0x29aa2）、MTTrackpadHIDManager::handleContactFrame（0x2c418）和 MTParser::handleContactFrame（0x5874）。0x5b30 解包路径，0x5b4c 计算手部统计，0x5bec 处理运动，0x5c13 创建集合，0x5c57 虚调用处理手势。轻点经 handleChordLiftoff（0x38b76）、handleChordTaps（0x379d0）、强度与计时判断（0x38e06）和 MTDragManagerEventQueue::dispatch（0x12cf4）。延迟动作另走 MTTapDragManager 和 0x2cd7e 定时回调。MTParser::clear（0x5796）记录实际时间，0x38ebb 读取当前时间，配置后等待 300 ms 再开始回放。
+* MTSimpleHIDManager::dispatchEvent（0x2576e）进入 MTTrackpadEventDispatcher::handleEvent（0x1e9e8），经 dispatchPointingEvent（0x1fb4e）或 dispatchScrollEvent（0x1fc1a）等输出。只在最终 dispatchEvent 槽收集 IOHIDEvent，不把集合内的同一指针子事件重复计数。ID 2 经 MTParse_HIDMouseReport、forwardRelativePointerData（0x2ab2e）进入 0x2aad2。0x44 头解析在 0x111a2 清零寄存器并在 0x1120a 写 parsed+0x34，未从 h[8..11] 或 h[18..21] 合成机械按钮。updateFingerStats（0x1f6ee）和 updateClickState（0x1f952）结合触点数与底角掩码判断辅助点按。
+* tests/Gestures.hpp 使用进程内 CF 设备存储、路径生命周期初始化、管理器与分发器外壳。按 IORegistry 设置 11760 × 6959、内建、Force/Actuation、type 1000、options 39，通过插件创建解析器并从偏好字典生成手势表。服务属性发布、硬件查询、在线重新配置、系统输出与统计服务未接入。无实际设备打开或输入注入，未测固件压力、触觉、真实 IRQ 延迟、WindowServer 加速、合成、应用行为和实际睡醒。
+
+### 操作矩阵
+
+|测试输入|观察到的苹果事件或状态|
+|---|---|
+|单击、双击、关闭 Clicking|30/80/150 ms 均产生主键边沿，连击逐对输出，关闭后无点击。应用双击次数未测|
+|双指轻点和双击|RightClick 开启时等待定时器后掩码 2→0，双击有类型 22。实机快照 RightClick 关闭|
+|机械点击与拖拽|单指按住移动有掩码 1 的非零位移，双指设置开启时为 2。底角值 1 对左下产生 2、右下产生 1，值 2 对右下产生 2|
+|轻点拖拽、三指拖移|分别开启 Dragging、TrackpadThreeFingerDrag 后均有按住位移和定时释放。实机快照两者关闭|
+|慢、中、快移动与急停|每 8 ms 增量 8/36/64，落指记 0，首次非零整数位移在 7/2/2。静止无新增位移，停 500 ms 后续滑有效。慢移起动仍受插件过滤|
+|双指滚动|横、纵各有对应轴非零 Scroll（6），抬手后运行主队列仍有非零动量增量|
+|双指捏合、张开、旋转|双向有类型 7，旋转轨迹有类型 5|
+|三、四指水平及垂直双向轻扫|类型 23 的字段 +1 分别为 1、2。三指垂直另启用值 2，实机快照为 0|
+|四、五指捏合与张开|两方向均有类型 23、字段 +1 为 3，未核验系统执行的桌面动作|
+|打字、清态|窗口内新增触点被抑制，250 ms 边界可点击。按住后 release 清键，3 秒后可再点。另有 START=1 电源仿真 200 轮|
+
+附加单变量离线实验保持其他字节不变。分别把轴长改为 9/7 并设角度、p[3] 改为 1、抬起保留 size/density、头长改为 24 或 25、记录步长改为 30（扩展置零），每组两次 80 ms 轻点均成功。原始零椭圆、22/22 布局、抬起清零也通过。密度 153/256 得到 0/2，154/256 和当前 192/256 均为 2/2。各组慢滑首个整数位移均在第 7 次移动。未发现必须补造压力、椭圆或扩大报告的依据。GXTP ID 4 没有这些测量通道。

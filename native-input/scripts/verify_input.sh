@@ -45,6 +45,7 @@ for test in keyboard mt2 sim; do
     sources=("tests/$test.cpp")
     if [[ $test != keyboard ]]; then sources+=(core/*.cpp); fi
     sources+=(keyboard/Set1.cpp)
+    if [[ $test == mt2 ]]; then sources+=(-framework CoreFoundation -framework IOKit); fi
     for sanitizer in address,undefined thread; do
         echo "$test $sanitizer"
         xcrun clang++ "${flags[@]}" -fsanitize="$sanitizer" -fno-sanitize-recover=all \

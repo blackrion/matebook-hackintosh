@@ -55,7 +55,10 @@ static void parseMouse(const uint8_t *wire) {
 struct Capture {
     Mt2Report last{};
     bool accept=true;
-    unsigned frames=0;
+    // Keep the main report visible to per-sample assertions. Parse and
+    // validate every extra wire report independently, including sequence.
+    unsigned frames=0, tails=0;
+    bool needsTail=false;
     void (*checkContact)(const uint8_t *)=nullptr;
     static bool emit(void *ctx,const Mt2Report &r) {
         auto &self=*static_cast<Capture *>(ctx);
@@ -66,7 +69,7 @@ struct Capture {
         alignas(16) uint8_t device[8192]{}, rep[4096]{};
         device[0x64]=1;
         const auto *h=r.bytes;
-        assert(h[0]==0x44 && h[1]==uint8_t(self.frames) && h[2]==22 && h[3]==2);
+        assert(h[0]==0x44 && h[1]==uint8_t(self.frames+self.tails) && h[2]==22 && h[3]==2);
         assert(h[16]<=10 && h[17]==22 && r.size==22+22u*h[16]);
         assert(parse(h,r.size,rep,device));
         assert(rep[8]==0x44 && rep[0x10]==h[1] && rep[0x48]==h[16]);
@@ -96,6 +99,14 @@ struct Capture {
             assert(xy[1]==(int16_t(le16(wire+6))+174)/10130.f);
         }
         if (r.buttonChanged) parseMouse(r.mouse);
+        if (self.needsTail) {
+            assert(!h[16] && !r.buttonChanged && r.mouse[1]==self.last.mouse[1]);
+            assert(read32(h+4)==uint32_t(read32(self.last.bytes+4)+1));
+            self.needsTail=false;
+            ++self.tails;
+            return true;
+        }
+        self.needsTail=h[16] && h[23]==5;
         self.last=r;
         ++self.frames;
         return true;

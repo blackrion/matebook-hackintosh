@@ -7,7 +7,21 @@ static int fixed(unsigned value, unsigned maximum) {
     return int((value*65536u+maximum/2)/maximum);
 }
 
+// On 25G342 a subsequent frame without the lifted paths lets
+// mt_CleanupOldPaths advance BreakTouch to OutOfRange. GXTP can go
+// silent after lift and reuse the same ID on the very next interrupt.
+bool MtAdapter::finishLift() {
+    if (!tailPending) return true;
+    Collection tail{};
+    tail.scan=lastScan;
+    tail.nowUs=lastUs;
+    tail.button=button;
+    tailPending=!sink.emit(sink.context,tail);
+    return !tailPending;
+}
+
 bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
+    if (!finishLift()) return false;
     Collection frame{};
     frame.scan=r.scan;
     frame.nowUs=nowUs;
@@ -53,14 +67,20 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
     for (unsigned i=0; i<touches; ++i)
         previous[frame.children[i].index-1]=frame.children[i];
     if (suppress && r.active && !next) ++typingOnlyFrames;
+    // Commit the accepted break before attempting the independent tail.
+    // A retry must never send a second break or repeat a button edge.
+    tailPending=sink.mode==EventSink::Mode::mt2 && active && !next;
     active=next;
     button=r.click;
-    return true;
+    lastScan=r.scan;
+    lastUs=nowUs;
+    return finishLift();
 }
 
 bool MtAdapter::release() {
     // Power-on precedes HID publication. Only flush outstanding state,
     // including a partially delivered mouse/path pair.
+    if (!finishLift()) return false;
     if (!active && !button && !deliveryFailed) return true;
     Gxtp7863Report empty{};
     empty.scan=lastScan;
@@ -70,6 +90,7 @@ bool MtAdapter::release() {
 bool MtAdapter::expire(uint64_t nowUs) {
     // Silence alone is normal during a hold. Bound stuck state if the
     // final IRQ is lost. Explicit up, power loss and bus faults flush now.
+    if (!finishLift()) return false;
     if ((!active && !button) || nowUs-lastUs<2500000) return true;
     Gxtp7863Report empty{};
     empty.scan=lastScan;
@@ -89,9 +110,6 @@ bool MtAdapter::update(const Gxtp7863Report &r, uint64_t nowUs) {
     }
     if (!expire(nowUs)) return false;
     if ((active || button) && uint16_t(r.scan-lastScan)>=0x8000) return false;
-    if (!send(r,nowUs)) return false;
-    lastScan=r.scan;
-    lastUs=nowUs;
-    return true;
+    return send(r,nowUs);
 }
 }

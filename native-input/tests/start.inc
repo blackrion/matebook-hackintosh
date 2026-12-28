@@ -45,9 +45,9 @@ static void receive(const Bytes &b) {
     wire.size=unsigned(b.size());
     memcpy(wire.bytes,b.data(),wire.size);
     const auto previous=consumer->last.mouse[1];
+    wire.buttonChanged=previous!=button;
+    wire.mouse[1]=button;
     assert(Capture::emit(consumer,wire));
-    consumer->last.buttonChanged=previous!=button;
-    consumer->last.mouse[1]=button;
 }
 
 struct Pads {
@@ -272,6 +272,7 @@ static void startup() {
             fire();
             assert(button && log.last.bytes[23]==4);
             assert(!owner.setPowerState(0,&owner));
+            assert(!log.needsTail && log.tails>=6);
             assert(!button && log.last.bytes[16]==2 && log.last.bytes[23]==5 && log.last.bytes[45]==5);
             assert(s.writes.back()==Bytes({5,0,1,8}) && !s.read(0x9c));
             assert(g[0x218]==1 && g[0x960]==0x40000000 && s.source.empty());
@@ -343,5 +344,5 @@ static void startup() {
     }
     consumer=nullptr;
     assert(!OSObject::live && log.frames==5409 && edges==2402 && paths==11000);
-    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 5409 frames, 2402 mouse edges, 11000 baseline paths, 200 cycles + V2 Feature handshake, storm/NACK/partial/busy/stale IRQ, live mock objects=0");
+    std::printf("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 5409 samples + %u tails, 2402 mouse edges, 11000 baseline paths, 200 cycles + V2 Feature handshake, storm/NACK/partial/busy/stale IRQ, live mock objects=0\n",log.tails);
 }

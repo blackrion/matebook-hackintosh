@@ -34,6 +34,8 @@ class MtAdapter {
     bool button=false, deliveryFailed=false;
     uint64_t lastUs=0;
     uint16_t lastScan=0;
+    bool tailPending=false;
+    bool finishLift();
     bool send(const Gxtp7863Report &,uint64_t nowUs);
 public:
     // Read on the same serialized work loop as update/expire.

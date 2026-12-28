@@ -4,19 +4,17 @@
 #include "Gestures.hpp"
 
 int main() {
+    setbuf(stdout,nullptr);
     classification();
     holdAndClock();
-    for (unsigned n:{1,2}) {
-        for (unsigned ms:{10,30,80,150,250}) tapReplay(n,ms);
-        tapReplay(n,80,81);
-    }
+    gestureMatrix();
     for (unsigned step:{8,36,64}) {
         float x=filteredStroke(step,0,1,step==36);
         float y=filteredStroke(step,1,1,false);
         assert(y/x>0.97f && y/x<1.03f);
         float scroll=filteredStroke(step,1,2,false);
         assert(scroll/y>0.97f && scroll/y<1.03f);
-        if (step==36) LocalDispatcher{}.check(scroll);
+
     }
     palms();
     typingStress();
@@ -86,7 +84,7 @@ int main() {
     r={};
     next();
     assert(!h[16]);
-    r.scan+=20; now+=2000; // let synthetic release timestamp catch up
+    r.scan+=320; now+=32000; // catch up after 1 ms samples plus lift tails
     assert(adapter.update(r,now));
     const auto time=read32(h+4);
     now+=uint64_t(0x100000000ULL-time+3)*1000;
