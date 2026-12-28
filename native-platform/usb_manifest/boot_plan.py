@@ -20,7 +20,7 @@ TIERS = [
     "仅在测试盘用隔离 START=1 的 FLMHTouchpad / FLMHKeyboard 替换 VoodooI2C / VoodooPS2，避免双驱。"
     "Stage 4g 已内建 i8042，Phase A1 已支持 MT2 0x44。验证按键释放、多指、原生 HID 绑定、睡醒与回退。",
     "Tier 2 · 平台对照。保留现役 FLMHPlatform 的 EC、风扇、键盘背光职责，禁止整包删除。"
-    "先隔离现役 EPP 写入方，再对比 FLMHPlatformNative 隔离包的逐核读回、AC/电池、温度差值及睡醒恢复。"
+    "先隔离现役 EPP 与键盘背光写入方，再对比 FLMHPlatformNative 隔离包的逐核读回、AC/电池、温度差值及睡醒恢复。"
     "不能隔离写入方或恢复失败则停止，退回基线。",
     "Tier 3 · 图形与媒体待闭环。验证双 Kext 资源交接、AGDC、120 Hz 10-bit 翻页与睡醒、"
     "跨进程 IOSurface 同步、原生 Metal 像素与负载、沙盒 VideoToolbox 冷启自动发现和硬解长稳。",

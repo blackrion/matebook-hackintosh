@@ -11,14 +11,25 @@ static_assert(FLMH_NATIVE_ALLOW_START == 0 || FLMH_NATIVE_ALLOW_START == 1);
 #include <libkern/c++/OSString.h>
 #if FLMH_NATIVE_ALLOW_START
 #include "Intel.hpp"
+#include "Acpi.hpp"
 #endif
 #else
 #include "SimService.hpp"
 #endif
 
+#include "Board.hpp"
+
 class FLMHPlatformNative final : public IOService {
     OSDeclareDefaultStructors(FLMHPlatformNative)
 #if FLMH_NATIVE_ALLOW_START
+    flmh::Board<Acpi> sensors;
+    void publishBoard() {
+        setProperty("BatteryDeciKelvin",sensors.temperature,32);
+        setProperty("Fan0RPM",sensors.rpm[0],32);
+        setProperty("Fan1RPM",sensors.rpm[1],32);
+        setProperty("KeyboardBacklightLevel",sensors.level,32);
+        setProperty("BacklightRestoreFailed",sensors.restoreFailed);
+    }
     Intel backend;
     flmh::Hardware<Intel> hw{backend};
     IORecursiveLock *lock=nullptr;
@@ -50,6 +61,25 @@ class FLMHPlatformNative final : public IOService {
         setProperty("RestorePending",applied==Policy::invalid && hw.pending());
     }
 public:
+#ifdef KERNEL
+    IOReturn setProperties(OSObject *props) override {
+        if (IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)
+            !=kIOReturnSuccess) return kIOReturnNotPrivileged;
+        auto dict=OSDynamicCast(OSDictionary,props);
+        auto n=dict && dict->getCount()==1 ?
+            OSDynamicCast(OSNumber,dict->getObject("KeyboardBacklightLevel")) : nullptr;
+        if (!n || n->unsigned64BitValue()>2) return kIOReturnBadArgument;
+        return setLevel(n->unsigned32BitValue());
+    }
+#endif
+    IOReturn setLevel(unsigned level) {
+        if (!lock || level>2) return kIOReturnBadArgument;
+        IORecursiveLockLock(lock);
+        bool ok=running && awake && sensors.set(level);
+        publishBoard();
+        IORecursiveLockUnlock(lock);
+        return ok ? kIOReturnSuccess : kIOReturnError;
+    }
     bool start(IOService *p) override {
         if (!p || !matches(p,"Manufacturer","HUAWEI") || !matches(p,"DeviceName","FLMH-BAT") ||
             !(lock=IORecursiveLockAlloc()) || !IOService::start(p)) return false;
@@ -66,6 +96,10 @@ public:
         running=!shuttingDown;
         refresh(p,true);
         bool ok=applied!=flmh::Policy::invalid;
+        if (ok) {
+            sensors.wake();
+            publishBoard();
+        }
         IORecursiveLockUnlock(lock);
         if (!ok) stop(p);
         return ok;
@@ -74,6 +108,8 @@ public:
         IORecursiveLockLock(lock);
         shuttingDown=true;
         running=awake=false;
+        sensors.reset();
+        publishBoard();
         refresh(nullptr,true);
         if (hw.pending()) refresh(nullptr,true);
         if (hw.pending()) IOLog("FLMHPlatformNative: incomplete EPP restore\n");
@@ -96,7 +132,11 @@ public:
         if (!lock || source!=getProvider() || (type!=kIOPMMessageBatteryStatusHasChanged &&
             type!=kIOMessageServicePropertyChange)) return IOService::message(type,source,arg);
         IORecursiveLockLock(lock);
-        if (running && awake) refresh(source,false);
+        if (running && awake) {
+            refresh(source,false);
+            sensors.sample();
+            publishBoard();
+        }
         IORecursiveLockUnlock(lock);
         return kIOReturnSuccess;
     }
@@ -104,7 +144,12 @@ public:
         if (device!=this || state>1) return kIOReturnBadArgument;
         IORecursiveLockLock(lock);
         awake=state!=0;
-        if (running) refresh(getProvider(),true);
+        if (running) {
+            if (!awake) sensors.sleep();
+            refresh(getProvider(),true);
+            if (awake) sensors.wake();
+            publishBoard();
+        }
         IORecursiveLockUnlock(lock);
         return IOPMAckImplied;
     }

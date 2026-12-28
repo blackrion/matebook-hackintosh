@@ -18,7 +18,7 @@ report = "".join((work/f"{mode}.txt").read_text() for mode in (0, 1))
 (root/"REVIEW.txt").write_text(
     f"OFFLINE ONLY | 25G342 x86_64 | FLMH_NATIVE_ALLOW_START={mode}\n"
     "DO NOT INSTALL. Ad hoc signature. No boot or hardware acceptance.\n" +
-    ("ISOLATED USB EXPERIMENT ONLY. Per-CPU HWP EPP writes. No concurrent EPP owner.\n"
+    ("ISOLATED USB EXPERIMENT ONLY. Per-CPU HWP EPP writes. ACPI snapshots and keyboard restore. Isolate both EPP and backlight writers.\n"
      if mode == "1" else "Only START=0 included. No MSR writes or scheduler hooks.\n")+report)
 lines = [hashlib.sha256(p.read_bytes()).hexdigest()+"  "+str(p.relative_to(root))
          for p in sorted(root.rglob("*")) if p.is_file()]

@@ -38,6 +38,52 @@ void simulateService() {
     FLMHPlatformNative service;
     assert(!service.start(nullptr));
 #if FLMH_NATIVE_ALLOW_START
+    Board<Acpi> b;
+    constexpr auto invalid=Board<Acpi>::unknown;
+    assert(!b.set(1));
+    b.wake();
+    assert(b.temperature==2981 && b.rpm[0]==0 && b.rpm[1]==0x1234 && b.level==1);
+    assert(!b.set(3) && !b.set(invalid) && !b.io.writes);
+    for (unsigned i=0;i<100;++i) {
+        unsigned wanted=1+i%2;
+        assert(b.set(wanted));
+        b.sleep();
+        b.sleep();
+        assert(!b.set(0) && b.temperature==invalid && b.level==invalid);
+        b.io.percent=0;
+        b.wake();
+        assert(b.level==wanted && !b.restoreFailed);
+        b.io.dk=i%2 ? 2330 : 3732;
+        b.io.fail=8;
+        b.sample();
+        assert(b.temperature==invalid && b.rpm[0]==invalid && b.rpm[1]==invalid);
+        b.io.fail=6;
+        unsigned before=b.io.writes;
+        assert(!b.set(0) && b.level==invalid);
+        b.sleep();
+        b.io.fail=0;
+        b.io.percent=0;
+        b.wake();
+        assert(!b.level && b.io.writes==before);
+        b.io.percent=99;
+        assert(!b.set(2) && b.io.writes==before);
+        b.io.percent=0;
+        b.io.mismatch=true;
+        assert(!b.set(1) && !b.level);
+        b.io.mismatch=false;
+        b.io.status=true;
+        assert(!b.set(1) && b.level==invalid);
+        b.io.status=false;
+        b.sleep();
+        b.io.percent=100;
+        b.io.fail=7;
+        b.wake();
+        assert(b.restoreFailed && b.level==invalid);
+        b.io.fail=0;
+        b.wake();
+        b.sample();
+        assert(b.level==2 && b.io.writes==before+1);
+    }
     board.battery.value="wrong";
     assert(!service.start(&board));
     board.battery.value="FLMH-BAT";
@@ -47,6 +93,7 @@ void simulateService() {
     failed.free();
     assert(service.start(&board) && service.valid && service.appliedValue==48);
     assert(service.thermalDelta==25);
+    assert(service.setLevel(2)==0 && service.setLevel(3)==kIOReturnBadArgument);
     assert(service.setPowerState(2,&service)==kIOReturnBadArgument);
     assert(service.setPowerState(0,&board)==kIOReturnBadArgument);
     auto update=[&]{ service.message(kIOPMMessageBatteryStatusHasChanged,&board,nullptr); };
@@ -64,6 +111,7 @@ void simulateService() {
     assert(service.appliedValue==48);
     for (unsigned i=0;i<100;++i) {
         assert(service.setPowerState(0,&service)==0 && !service.valid);
+        assert(service.setLevel(1)!=0);
         board.ac.value=i%2;
         update();
         assert(!service.valid);

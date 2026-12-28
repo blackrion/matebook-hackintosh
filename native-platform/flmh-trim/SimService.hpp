@@ -63,11 +63,11 @@ struct IOService {
     void setProperty(const char *key, unsigned value, unsigned bits) {
         assert(bits==32);
         if (!std::strcmp(key,"AppliedEPP")) appliedValue=value;
-        else thermalDelta=value;
+        else if (!std::strcmp(key,"PackageThermalDelta")) thermalDelta=value;
     }
     void setProperty(const char *key, bool value) {
         if (!std::strcmp(key,"PolicyValid")) valid=value;
-        else pending=value;
+        else if (!std::strcmp(key,"RestorePending")) pending=value;
     }
     void PMinit() { assert(!pm); pm=true; }
     void PMstop() { assert(pm); pm=false; }
@@ -122,6 +122,27 @@ struct Intel {
         if (current==fault) { fault=99; return false; }
         values[current]=v;
         if (current==badWrite) { values[current]^=1ULL<<24; badWrite=99; }
+        return true;
+    }
+};
+
+constexpr int kIOReturnError=-2;
+struct Acpi {
+    unsigned dk=2981, percent=50, fail=0, writes=0;
+    bool mismatch=false, status=false;
+    unsigned battery() { return dk; }
+    bool wmaa(unsigned op, unsigned arg, unsigned char *out, unsigned size) {
+        if (op==fail) return false;
+        out[0]=status;
+        if (op==7) {
+            assert(size==1 && !(arg%2) && arg<=4);
+            ++writes;
+            if (!mismatch && !status) percent=25*arg;
+        } else {
+            assert(size==3 && (op==6 || op==8));
+            if (op==6) { assert(!arg); out[2]=percent; }
+            else { assert(arg<2); out[1]=arg ? 0x34 : 0; out[2]=arg ? 0x12 : 0; }
+        }
         return true;
     }
 };

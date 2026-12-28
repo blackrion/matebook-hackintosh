@@ -30,10 +30,41 @@ def kdk_check(root, imports, binary, mode=0):
         info = plistlib.loads((folder/"Info.plist").read_bytes())
         providers[info["CFBundleIdentifier"]] = info["CFBundleVersion"]
         allowed.update(run("nm", "-arch", "x86_64", "-ju", folder/kpi).split())
+    resolved = exported & allowed
+    if mode:
+        acpi = system/"Extensions/IOACPIFamily.kext/Contents"
+        info = plistlib.loads((acpi/"Info.plist").read_bytes())
+        providers[info["CFBundleIdentifier"]] = info["CFBundleVersion"]
+        resolved.update(run("nm", "-arch", "x86_64", "-gjU", acpi/"MacOS/IOACPIFamily").split())
+        require("__ZN20IOACPIPlatformDevice9metaClassE" in imports, "missing ACPI backend")
     declared = plistlib.loads((binary.parents[1]/"Info.plist").read_bytes())
     require(declared["OSBundleLibraries"] == providers, "KPI version mismatch")
-    missing = imports - (exported & allowed)
+    missing = imports - resolved
     require(not missing, f"missing kernel/KPI symbols {sorted(missing)}")
+
+
+def compare_slots(kernel, binary, cls, begin, defined):
+    # Resolve kernel virtual addresses and the kext's external/local relocations separately.
+    by_address = {}
+    for addr, name in re.findall(r"^([0-9a-f]{16}) . (\S+)$", run("nm", "-n", kernel), re.M):
+        by_address.setdefault(int(addr, 16), set()).add(name)
+    base = next(addr for addr, names in by_address.items() if "__ZTV9IOService" in names)
+    vm, fileoff = re.search(r"segname __DATA_CONST\s+vmaddr (\S+)\s+vmsize \S+\s+fileoff (\d+)",
+                            run("otool", "-l", kernel)).groups()
+    ptrs = struct.unpack_from("<266Q", kernel.read_bytes(), base - int(vm, 16) + int(fileoff) + 16)
+    external = {int(a, 16): n for a, n in re.findall(
+        r"^([0-9a-f]+) .*?True\s+UNSIGND\s+False\s+(\S+)$", run("otool", "-rv", binary), re.M)}
+    image = binary.read_bytes()
+    for index, ptr in enumerate(ptrs):
+        addr = begin + index*8
+        expected = by_address[ptr]
+        if addr in external:
+            require(external[addr] in expected, f"wrong inherited slot {index}")
+            continue
+        target, = struct.unpack_from("<Q", image, addr)
+        overrides = {re.sub(r"^__ZN(K?)(9IOService|8OSObject|15IORegistryEntry)", r"__ZN\g<1>"+cls, n)
+                     .replace("PS_", "P9IOService") for n in expected}
+        require(target and any(defined.get(n) == target for n in overrides), f"wrong override slot {index}: {expected} {target}")
 
 
 def verify(binary, mode):
@@ -52,7 +83,7 @@ def verify(binary, mode):
     reloc = {int(a, 16) for a in re.findall(
         r"^([0-9a-f]+) False .*? UNSIGND False", run("otool", "-rv", binary), re.M)}
     require(slots and slots <= reloc and end not in reloc, "missing vtable relocation")
-    require(len(slots) == 266 and len(imports) == (288, 299)[mode], f"unexpected ABI counts {len(imports)} {len(slots)}")
+    require(len(slots) == 266 and len(imports) == (288, 309)[mode], f"unexpected ABI counts {len(imports)} {len(slots)}")
     kit = os.environ.get("FLMH_OFFLINE_KDK", "/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk")
     asm = run("otool", "-tvV", binary)
     require(bool(re.search(r"\bwrmsr\b", asm)) == bool(mode), "MSR gate mismatch")
@@ -62,6 +93,7 @@ def verify(binary, mode):
                 == ["pushq %rbp", "movq %rsp, %rbp", "xorl %eax, %eax", "popq %rbp", "retq"],
                 "START=0 stub mismatch")
     kdk_check(Path(kit), imports, binary, mode)
+    compare_slots(Path(kit)/"System/Library/Kernels/kernel", binary, cls, begin, defined)
     print(f"START={mode} MH_KEXT_BUNDLE imports={len(imports)} slots={len(slots)} pure=0 "
           f"KDK=25G342 verified")
 

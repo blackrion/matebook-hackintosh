@@ -205,7 +205,7 @@ def gate(root, group, evidence=None):
     require(modes == ["0"], f"{group} requires START=0, found {modes}")
     if group == "platform":
         for mode in (0, 1):
-            require(f"START={mode} MH_KEXT_BUNDLE imports={(288, 299)[mode]} slots=266 pure=0 KDK=25G342 verified"
+            require(f"START={mode} MH_KEXT_BUNDLE imports={(288, 309)[mode]} slots=266 pure=0 KDK=25G342 verified"
                     in review.splitlines(), "missing dual-mode KDK evidence")
         if not SOURCE_ONLY:
             command(sys.executable, "-B", "-Werror", Path(__file__).resolve().parents[1]/"flmh-trim/verify.py",

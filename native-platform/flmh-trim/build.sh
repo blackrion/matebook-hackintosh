@@ -22,6 +22,7 @@ for mode in 0 1; do
     mkdir -p "$(dirname "$bin")"
     cp Info.plist "$bundle/Contents/"
     if [[ $mode == 1 ]]; then
+        /usr/libexec/PlistBuddy -c 'Add :OSBundleLibraries:com.apple.iokit.IOACPIFamily string 1.4' "$bundle/Contents/Info.plist"
         /usr/libexec/PlistBuddy -c 'Add :OSBundleLibraries:com.apple.kpi.unsupported string 25.6.0' "$bundle/Contents/Info.plist"
     fi
     clang++ "${flags[@]}" -mkernel -fapple-kext -fno-exceptions -fno-rtti -DKERNEL -nostdinc \

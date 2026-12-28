@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Static namespace audit for the FLMH ASL subset, without loading AML."""
 from collections import Counter, defaultdict
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -89,7 +90,10 @@ def compile_table(compiler, path):
     with tempfile.TemporaryDirectory() as tmp:
         result = subprocess.run([compiler, "-p", "table", str(path.resolve())], cwd=tmp, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=30, text=True)
-        return dict(status="FAIL" if result.returncode or not (Path(tmp)/"table.aml").is_file() else "PASS", log=result.stdout)
+        aml = Path(tmp)/"table.aml"
+        if result.returncode or not aml.is_file():
+            return dict(status="FAIL", log=result.stdout)
+        return dict(status="PASS", log=result.stdout, sha256=hashlib.sha256(aml.read_bytes()).hexdigest())
 
 
 def audit():
