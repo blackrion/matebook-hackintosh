@@ -1,8 +1,10 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
-## XeTier3 Boot #3 → Boot #4
+## XeTier3 Boot #4 冷启阻塞排查
 
-Boot #3 的 XeFramebuffer 已亮屏，XeGraphics 停在 GGTT。详见
+Boot #3 的 XeFramebuffer 已亮屏，XeGraphics 停在 GGTT。Boot #4 启动约四秒后停止写盘，
+没有最后一个驱动步骤或栈。隔离版增加 XeFB / XeGFX 单行检查点，限制 GSM 扫描和固件忙等，
+按页映射扫描面，延后加速器匹配与 MSI 使能。详见
 [实机证据、冷启接管规则和逐项复测表](docs/TIER3_COLD_BOOT_25G342.md)。
 新接管路径仅完成离线验证。硬件 VBlank、GuC、亮度、Family2 和系统 Metal 需分别验收。
 
@@ -330,7 +332,8 @@ XeTier3 首轮取证和 25G342 静态核对见[冷启审计](docs/TIER3_COLD_BOO
 
 隔离版用 PCI 节点上的 `XeFramebufferReady` 作为 XeGraphics 的 `IOPropertyMatch` 条件。
 XeFramebuffer 在 D0 和 Memory Space 回读、BAR 校验、GOP 与逐页 GGTT 检查、
-IOFramebuffer 和 AGDC 启动完成后发布条件并异步重匹配，停止时撤销。
+IOFramebuffer 和 AGDC 启动完成后注册 IOSurfaceRoot 匹配通知。该服务可用时才发布条件并异步重匹配，
+停止时先移除通知再撤销属性。
 XeGraphics 仍需独占打开同一 PCI 设备并当场复核快照，之后才允许启用 Bus Master。
 从非 D0 返回时，PMCSR 写入值的第 15 位固定为零，等待 10 ms 再回读。
 Forcewake 首次超时仅在请求撤销并确认 ACK 清零后重试一次。
@@ -385,14 +388,15 @@ IOKit 家族启动、硬件接管和 WindowServer 仍待实机验证。
    CPU 通过 BAR2 + DPA 访问。GuC 窗口上限 0xfee00000 只约束新增分配。
    BAR0 + 0x800000 的 8 MiB GSM 中，启动区只读。候选窗口内任一合法 Present PTE 都会否决接管。
    只接受统一的非 GOP scratch、全零，或保留高位非零项严格过半的未初始化内容。
-   从 4 MiB 起选 64 KiB 对齐的连续窗口，预检每个槽，停机只清除自身写入的 PTE。
+   从 0xf6c00000 向下按 64 MiB 间隔检查互不重叠的候选，采样预算为三个完整窗口。
+   预算不足时拒绝接管。预留前重验整窗，停机只清除自身写入的 PTE。
    PCI open 是软件独占前提，不能证明固件、其他服务和 IOMMU 均已交接。
 2. CSS 经仓库清单 SHA-256 校验，仅隔离版嵌入 GuC 70.53.0 原始 320320 字节。
    [GuCBoot](XeGraphics/hw/GuCBoot.cpp) 保留片上 WOPCM 锁，建立两组 ADS 和 CT、
    RCS0 / CCS0 LRC、DPT、stamp 与两块 8 KiB SLPC 页。
    [Domains](XeGraphics/hw/Domains.cpp) 以 50 ms 为每次 Forcewake ACK 上限，
    从频率能力寄存器读取范围，GT1 使用 0x380000 GSI 偏移和独立邮箱。
-   SLPC 请求在设备锁下同步检查回复和 fence。RC6 / MC6 观察驻留增量。
+   冷启在进入 Family2 前同步核验 SLPC 回复和 fence。RC6 / MC6 观察驻留增量。
    媒体 GT 仅用于电源管理，未注册视频引擎。未实测 WOPCM、认证和功耗。
 3. [Routes](XeGraphics/hw/Routes.hpp) 保存并恢复所改的中断位。MSI-X / MSI 工作循环
    处理 0x190010、两个 GT 的 GuC 身份和 RCS 用户中断。GT0 处理调度 ACK，
@@ -419,7 +423,7 @@ IOKit 家族启动、硬件接管和 WindowServer 仍待实机验证。
 
 两版均为 x86_64 MH_KEXT_BUNDLE。[Board](tests/Board.hpp) 使用完整大小的虚拟 GSM、
 真实 CSS 和模拟寄存器、DMA、CT、IRQ，验证 5400 页、双 GT、30 次睡醒、
-29 项启动或停机故障、IRQ 超时、回收后已接管窗口清零且窗口外 GSM 不变。[联合测试](tests/joint.cpp)
+30 项启动或停机故障、IRQ 超时、回收后已接管窗口清零且窗口外 GSM 不变。[联合测试](tests/joint.cpp)
 覆盖 120 帧、HPD、CCS 故障与重放、AUX 恢复。主机测试共享硬件核心代码，
 未执行内核 IOKit 匹配、Family2 私有方法或真实固件。PCI / DMA / MSI 接口另有
 [替身测试](tests/binding.cpp)。ASan + UBSan、TSan 和系统 leaks 分开运行。
@@ -912,7 +916,7 @@ SkyLight 两次进程内热命中样本为 21591 ns 和 4178 ns。离线 USB 预
 [ReservationOwner](XeGraphics/hw/Reserve.cpp) 和 [PCI 适配器](XeGraphics/hw/Provider.cpp)
 在内核中仅编入 START=1。B2 已将 CSS、GGTT 窗口和 Family2 回调收归 PCI 提供者。
 XeReserveMTL7D55V1 映射 BAR0、核对 BAR2、预检整个窗口并复制 CSS，
-XeAcquireMTL7D55V1 通过 KernelMemory 的物理连续 IOBufferMemoryDescriptor
+XeAcquireMTL7D55V1 通过支持分段 DMA 的 IOBufferMemoryDescriptor
 分配 ADS、RCS/CCS 上下文和环、DPT 与 stamp，HardwareOwner 接续 CSS、页表和 CTB。
 先停 DMA、交还扫描面，再逆序撤销映射。复位失败或扫描面仍被引用时保留整组资源，
 仿真可在重新取得独占权后重试，内核不会强制释放。

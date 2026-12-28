@@ -15,7 +15,7 @@ bool GuCBoot::addSurface(Block pixels) {
     Block table=blocks[DPT];
     table.cpu=static_cast<uint8_t *>(table.cpu)+surfaces*65536;
     table.length=dptBytes;
-    if (!tile4(table,pixels,11520)) return false;
+    if (!tile4(table,pixels,11520,window.pageOf)) return false;
     ++surfaces;
     return true;
 }

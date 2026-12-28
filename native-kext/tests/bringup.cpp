@@ -27,11 +27,12 @@ static void coldGsm() {
     p[n-1]=1ull<<55;
     p[15]=0x3000003;
     assert(!safe() && scan.validPresent==1 && scan.invalidHigh>n/2);
-    scan.advance(p.data());
-    GsmScan fresh;
-    fresh.sample(p.data()+16,0x410000);
-    assert(scan.base==fresh.base && scan.invalidHigh==fresh.invalidHigh &&
-           scan.validPresent==fresh.validPresent && scan.changes==fresh.changes);
+    unsigned budget=n;
+    assert(!scan.sample(p.data(),0x400000,&budget) && budget==n-16 && scan.validPresent==1);
+    p[15]=0;
+    assert(!scan.sample(p.data(),0x400000,&budget) && !budget); // never accept partial evidence
+    budget=n;
+    assert(scan.sample(p.data(),0x400000,&budget) && !budget && scan.acceptable(p[0],gop));
 }
 static void dirtyIRQ() {
     Sim sim;
@@ -55,6 +56,10 @@ static void dirtyIRQ() {
     assert(!routes.enabled());
     assert(r[0x190008]==0x80000000 && !r[0x1900e8] && !r[0x44404]);
     r[0x190008]=0;
+    assert(routes.prepare(sim.io()));
+    r[0x44200]=1u<<20;
+    assert(!routes.enable(sim.io()) && !routes.enabled() && !r[0x190008] && routes.last.reg==0x44200);
+    r[0x44200]=0;
     r[0x190018]=1;
     r[0x190060]=0;
     assert(!routes.prepare(sim.io()) && r[0x190018]==1 && !r[0x190008]);
@@ -64,9 +69,55 @@ static void dirtyIRQ() {
     assert(routes.last.reg==0x190060 && routes.last.value==0x80020001);
 }
 
+static void foreignIRQ() {
+    Sim sim;
+    auto &r=sim.regs;
+    Graphics gpu(sim.io());
+    AddressSpace space(0x100000);
+    Events events{};
+    events.display=[](void *,uint32_t) {}; // framebuffer is parked
+    for (unsigned master:{4u,0x10000u}) {
+        Routes routes;
+        r.clear();
+        assert(routes.enable(sim.io()));
+        unsigned calls=0;
+        auto dispatch=[&] { ++calls; return interrupt(sim.io(),gpu,space,events); };
+        routes.dispatch(sim.io(),dispatch); // spurious MSI with no pending tile
+        assert(routes.enabled() && calls==1);
+        r[0x190008]=1;
+        r[0x190010]=master;
+        r[0x44200]=0x80010000;
+        r[0x44408]=1;
+        routes.dispatch(sim.io(),dispatch);
+        routes.dispatch(sim.io(),dispatch);
+        assert(!routes.enabled() && !r[0x190008] && calls==2);
+        assert(r[0x44408]==1 && r[0x190010]==(master&4));
+    }
+    r[0x190008]=2;
+    assert(!interrupt(sim.io(),gpu,space,events) && r[0x190008]==2);
+}
+static void scatteredPages() {
+    auto pageOf=[](Block b,unsigned i)->uint64_t { return b.pa+2ull*i*page; };
+    std::vector<uint64_t> dpt(dptBytes/8);
+    Block table{&dpt,dpt.data(),4096,dptBytes},pixels{&dpt,nullptr,0x200000,pixelBytes};
+    assert(tile4(table,pixels,11520,pageOf));
+    assert(dpt[89]==pte(pageOf(pixels,89),2) && !dpt[90] && dpt[128]==pte(pageOf(pixels,90),2));
+    assert(!tile4(table,pixels,11520,[](Block,unsigned i)->uint64_t {
+        return i==5399 ? 1ull<<46 : (i+1)*page;
+    }));
+    Board board;
+    board.w.pageOf=pageOf;
+    assert(board.w.change(CSS,table,true) && board.w.gsm[1]==pte(3*page,3));
+    assert(board.w.change(CSS,table,false));
+    board.w.pageOf=[](Block,unsigned i)->uint64_t { return i==3 ? 0 : (i+1)*page; };
+    assert(!board.w.change(CSS,table,true) && !board.w.gsm[0]);
+}
+
 int main(int argc,char **argv) {
     coldGsm();
     dirtyIRQ();
+    foreignIRQ();
+    scatteredPages();
     layouts();
     poolLimits();
     if (getenv("XE_BATCH_FIXTURES")) { Board batchBoard; batchBoard.run(nullptr,encoded); }
@@ -126,7 +177,7 @@ int main(int argc,char **argv) {
     for (unsigned i=1;i<=4;++i) { Board s; s.barFault=i; s.run(); }
     for (unsigned i=1;i<=12;++i) { Board s; s.fail=i; s.run(); }
     for (auto f:{Board::wake,Board::gt,Board::size,Board::base,Board::dma,
-                 Board::ready,Board::klv,Board::enable,Board::mediaWake,Board::mediaDMA,Board::mediaReply}) { Board s; s.fault=f; s.run(); }
+                 Board::ready,Board::klv,Board::enable,Board::primaryTimeout,Board::mediaWake,Board::mediaDMA,Board::mediaReply}) { Board s; s.fault=f; s.run(); }
     for (unsigned i=1;i<=2;++i) { Board s; s.shutdownFault=i; s.run(); }
     Board isolated;
     isolated.run(nullptr,[](Board &board,Graphics &gpu,XeHardwareOwner &owner) {
@@ -179,5 +230,5 @@ int main(int argc,char **argv) {
     });
     puts("Huawei Boot #2 GOP8 + Boot #3 cold GSM simulation, BIOS-locked 8 MiB GT0/GT1: stride 0x3a7400b4 -> 180, 5400 pages at 0xfea00000 -> 0x4000800000, fixed RR, BGRA8 Tile4 latch + handback");
     b.run(argc>1?argv[1]:nullptr);
-    puts("7D55 simulated GOP/GT0+GT1/SLPC/IRQ/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 30 reboots of GuC, 29 startup/stop faults + IRQ timeout, 0 live blocks");
+    puts("7D55 simulated GOP/GT0+GT1/SLPC/IRQ/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 30 reboots of GuC, 30 startup/stop faults + IRQ timeout, 0 live blocks");
 }

@@ -20,14 +20,15 @@ static bool msix;
 using UInt64 = uint64_t;
 using UInt32 = uint32_t;
 constexpr int kernel_task=0, kIODirectionInOut=3, kIOMemoryPhysicallyContiguous=16,
-    kIOMemoryHostPhysicallyContiguous=128, kIODMACommandOutputHost64=1,
-    kIOPCIConfigCommand=4, kIOPCIConfigBaseAddress2=24, kIOMapInhibitCache=1,
+    kIODMACommandOutputHost64=1,
+    kIOPCIConfigCommand=4, kIOPCIConfigBaseAddress2=24, kIOMapInhibitCache=256,
     kIOInterruptTypePCIMessagedX=0x20000, kIOInterruptTypePCIMessaged=0x10000,
     kIOReturnSuccess=0;
 struct IOBufferMemoryDescriptor {
     void *data;
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,int flags,unsigned n,uint64_t mask) {
-        assert(flags==147 && mask==0x3ffffffff000ULL);
+        assert(mask==0x3ffffffff000ULL);
+        assert(flags==(kIODirectionInOut|(n>4096 ? kIOMapInhibitCache:kIOMemoryPhysicallyContiguous)));
         if (fail==Buffer) return nullptr;
         ++alive;
         return new IOBufferMemoryDescriptor{aligned_alloc(4096,n)};
@@ -37,18 +38,25 @@ struct IOBufferMemoryDescriptor {
 };
 struct IODMACommand {
     enum { kMapped };
+    bool scattered;
     struct Segment64 { UInt64 fIOVMAddr, fLength; };
     static IODMACommand *withSpecification(int,int bits,unsigned n,int,unsigned limit,int align) {
         assert(bits==46 && n==limit && align==4096);
         if (fail==Command) return nullptr;
         ++alive;
-        return new IODMACommand;
+        return new IODMACommand{n>4096};
     }
     int setMemoryDescriptor(IOBufferMemoryDescriptor *) { if (fail==Bind) return 1; ++bound; return 0; }
     int gen64IOVMSegments(UInt64 *off,Segment64 *s,UInt32 *n) {
-        assert(*n==1 && !*off);
+        assert(*n==1);
+        if (*off) {
+            assert(*off==4096);
+            *off+=8192;
+            *s={fail==Overflow?1ull<<46:0x800000ull,8192};
+            return 0;
+        }
         *off=fail==Split?2048:4096;
-        *s={fail==Overflow?1ull<<46:0x400000ull,*off};
+        *s={fail==Overflow && !scattered?1ull<<46:0x400000ull,*off};
         return fail==Segment;
     }
     void clearMemoryDescriptor() { --bound; }
@@ -216,6 +224,21 @@ struct Nub {
     void flush() { assert(queued); queued=false; match(); }
 };
 static void ordering() {
+    struct Root { bool inactive; bool isInactive() { return inactive; } } root{true};
+    Nub delayed;
+    delayed.loadGraphics();
+    assert(!xe::DisplayMatch::surface(&delayed,&root,8) && !delayed.queued);
+    root.inactive=false;
+    assert(xe::DisplayMatch::surface(&delayed,&root,8) && !delayed.starts);
+    struct Watch {
+        Nub *nub;
+        bool removed=false;
+        void remove() { assert(nub->ready); removed=true; }
+    } watch{&delayed};
+    auto observer=&watch;
+    xe::DisplayMatch::stop(&delayed,observer);
+    delayed.flush();
+    assert(!observer && watch.removed && !delayed.ready && !delayed.starts);
     for (bool graphicsFirst:{false,true}) {
         Nub nub;
         if (graphicsFirst) nub.loadGraphics();
@@ -276,6 +299,19 @@ static void coexistence() {
     puts("XeTier3 GFX0 high BARs, controller identity, shared display + sole PCI/DMA owner passed");
 }
 int main() {
+    for (auto f:{OK,Split,Overflow}) {
+        fail=f;
+        using S=xe::DMAStorage;
+        auto b=S::allocate(12288,true,true);
+        assert(bool(b.ref)==(f==OK));
+        if (b.ref) {
+            assert(S::page(b,0)==0x400000 && S::page(b,1)==0x800000 &&
+                   S::page(b,2)==0x801000 && !S::page(b,3));
+            delete static_cast<S *>(b.ref);
+        }
+        assert(!alive && !bound);
+    }
+    fail=OK;
     coexistence();
     ordering();
     for (int i=0;i<=Unstable;++i) {

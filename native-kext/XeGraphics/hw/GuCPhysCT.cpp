@@ -81,6 +81,7 @@ CTB::Result GuCPhysCT::get(uint32_t *msg, unsigned capacity, unsigned &n, uint16
 bool GuCPhysCT::command(const uint32_t *msg,unsigned n) {
     if (!++sequence) ++sequence;
     if (put(msg,n,sequence)!=CTB::ok) return false;
+    WaitBudget wait{100000};
     for (unsigned i=0;i<10000;++i) {
         uint32_t reply[4]{};
         unsigned count=0;
@@ -89,7 +90,7 @@ bool GuCPhysCT::command(const uint32_t *msg,unsigned n) {
         if (r==CTB::ok && clients && clients->late(reply,count)) continue;
         if (r!=CTB::empty)
             return r==CTB::ok && fence==sequence && count && reply[0]>>28==15;
-        io.delayUS(10);
+        if (!wait.next(io,10)) break;
     }
     return false;
 }

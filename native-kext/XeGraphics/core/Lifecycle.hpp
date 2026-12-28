@@ -72,6 +72,7 @@ public:
     }
     Recovery::Stats recoveryStats() const { return recovery.stats; }
     bool attachPower(const PowerLease &);
+    bool awaitPrimary();
     bool activate();
     // IRQ retirement shares our gate. Consume only verified stamps while draining.
     template<class Retire,class Wait> bool drain(Retire retire,Wait wait) {

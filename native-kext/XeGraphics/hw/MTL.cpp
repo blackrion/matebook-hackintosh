@@ -22,22 +22,30 @@ bool Window::change(Slot s, Block b, bool install) const {
         b.pa+b.length > (1ull<<48)) return false;
     auto entries = gsm+offset[s]/page;
     const unsigned pat=uncached(s)?2:3;
+    auto entry=[&](unsigned i) { return pte(pageOf?pageOf(b,i):b.pa+i*page,pat); };
     // Preflight the entire span before changing a single PTE.
+    for (unsigned i=0; i<b.length/page; ++i) {
+        auto expected=entry(i);
+        if (!expected || entries[i] != (install ? 0 : expected)) return false;
+    }
     for (unsigned i=0; i<b.length/page; ++i)
-        if (entries[i] != (install ? 0 : pte(b.pa+i*page,pat))) return false;
-    for (unsigned i=0; i<b.length/page; ++i)
-        entries[i] = install ? pte(b.pa+i*page,pat) : 0;
+        entries[i] = install ? entry(i) : 0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return true;
 }
-bool tile4(Block table, Block pixels, unsigned pitch) {
+bool tile4(Block table, Block pixels, unsigned pitch, Window::Page pageOf) {
     if (!table.cpu || (uintptr_t(table.cpu)&7) || table.length<dptBytes ||
         !pte(pixels.pa,2) || pitch<11520 || (pitch&127) ||
-        uint64_t(pitch)*1920>pixels.length || pixels.pa+uint64_t(pitch)*1920>(1ull<<46)) return false;
+        uint64_t(pitch)*1920>pixels.length || (!pageOf && pixels.pa+uint64_t(pitch)*1920>(1ull<<46))) return false;
     auto out = static_cast<uint64_t *>(table.cpu);
     for (unsigned row=0; row<60; ++row)
-        for (unsigned x=0; x<128; ++x)
-            *out++ = x<90 ? pte(pixels.pa+uint64_t(row)*32*pitch+x*page,2) : 0;
+        for (unsigned x=0; x<128; ++x) {
+            if (x>=90) { *out++=0; continue; }
+            unsigned i=row*(pitch/128)+x;
+            auto pa=pageOf?pageOf(pixels,i):pixels.pa+uint64_t(i)*page;
+            if (pa>=(1ull<<46) || !pte(pa,2)) return false;
+            *out++=pte(pa,2);
+        }
     return true;
 }
 // xe_probe.cpp setOffsets, lrc.h xeLrcRoot, xe_regs.h. PPHWSP precedes the register image.

@@ -20,13 +20,15 @@ constexpr uint64_t ggttTop=0xfee00000ull;
 struct Window {
     volatile uint64_t *gsm;
     uint32_t base, bytes;
+    using Page=uint64_t (*)(Block,unsigned);
+    Page pageOf=nullptr;
     uint32_t address(Slot s) const { return base + offset[s]; }
     bool valid() const;
     bool change(Slot, Block, bool install) const;
 };
 bool pciReady(uint32_t id, uint16_t command, uint64_t bar2Bytes);
 uint64_t pte(uint64_t pa, unsigned pat);
-bool tile4(Block table, Block pixels, unsigned pitch);
+bool tile4(Block table, Block pixels, unsigned pitch, Window::Page pageOf=nullptr);
 bool lrc(Block storage, uint32_t ring, uint64_t root, unsigned engine,
          uint32_t head, uint32_t tail, uint32_t &descriptor);
 

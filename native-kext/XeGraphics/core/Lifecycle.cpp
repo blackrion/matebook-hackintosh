@@ -16,7 +16,20 @@ bool Graphics::attachPower(const PowerLease &p) {
     return true;
 }
 
-// Called under the same serialization gate as IRQ retirement, after GuC ACK.
+// No MSI dependency while matching or restoring. Consume the actual
+// MODE_DONE from the shared CT before entering the Family2 accelerator lock.
+bool Graphics::awaitPrimary() {
+    WaitBudget wait{1000000};
+    while (guc.state()==GuCTransport::enabling) {
+        if (guc.receive()) break;
+        if (guc.state()!=GuCTransport::enabling || !wait.next(io,10)) {
+            guc.expire(1000000);
+            return false;
+        }
+    }
+    return guc.state()==GuCTransport::ready;
+}
+
 bool Graphics::activate() {
     if (ready()) return true;
     if (!awake || !bootWake || !lease.onOrdinal || guc.state()!=GuCTransport::ready) return false;
@@ -100,9 +113,10 @@ bool Graphics::start(const Boot &b, GraphicsDiag *diag) {
         auto enable=[&](GuCTransport &transport,uint16_t id,uint32_t address,unsigned engine) {
             transport.attach(physical);
             if (!transport.registerLRC(id,address,engine) || !transport.enable(1000000)) return false;
-            for (unsigned i=0;i<10000 && transport.state()==GuCTransport::enabling;i++) {
+            WaitBudget wait{100000};
+            while (transport.state()==GuCTransport::enabling) {
                 if (transport.receive()) return true;
-                io.delayUS(10);
+                if (!wait.next(io,10)) break;
             }
             return false;
         };

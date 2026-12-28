@@ -14,7 +14,69 @@ XeGraphics 通过 PCI、GOP 和显示握手，`pci_command=7, pci_pmcsr=8`，
 可在宿主复现拒载。本轮没有 Boot #3 的 GSM 转储，不能确定当次属于哪种分布。
 驱动未完成启动足以解释绑定和 VBlank 缺失。鼠标、合成帧时间和 CPU 占用仍需实测。
 
-## Boot #4 离线修改与硬件核对
+## Boot #4 现场边界和修复依据
+
+交接记录显示，456512e0 在 08:50:57 启动 logd，08:51:00 启动 logd_helper，
+08:51:01 后无后续写盘，未见 tier3-diag 目录、syslogd、displaypolicyd 或 WindowServer。
+最后可见的 Wi-Fi 日志只标记控制台进度。没有 panic、线程栈、MSI 计数或本次 GGTT
+选窗结果，无法确认是否进入 XeGraphics，也无法把某个风险认定为本次唯一根因。
+
+### 25G342 KDK 调用点
+
+- Family2 的 IOGraphicsAccelerator2::start 从 0x3a752 开始。0x3a9a8 取 this+0x88，
+  0x3a9b2 执行 IOLockLock。0x3aa28 同步调用 +0x9c0 configureDevice，
+  0x3ace4 调 +0x9b0 populateAccelConfig。0x3af3d 取 IOSurfaceRoot，
+  0x3af4e 清零第二参数，0x3af50 调 waitForService。XNU 0xffffff80009c0eb1
+  将空超时转为 UINT64_MAX，0xffffff80009c0ebd 进入 waitForMatchingServiceWithToken。
+  加速器锁在成功路径 0x3b821 释放。未见 start 直接获取 PCI 锁或关闭工作循环 gate。
+- 0x3b098 的 +0x880 createEventMachine 经 0x3e83b 调 +0x888 newEventMachine。
+  0x3b159 调 +0xa00 newDisplayMachine，0x3b1a1 初始化它。显示机另在发现 framebuffer
+  时经 0xe04f → 0x3f26b 调 newDisplayPipe。0x3b2c7 创建 Family2 工作循环，
+  0x3b2cc 存入 this+0xf0，0x3bd2d 调 +0x9d0 createKernelGPUTask。start 本体未见
+  直接调用 +0x688 getWorkLoop、+0x860 tmpTotalVRAM、+0x868 totalTextureMemory
+  或 +0x5b0 registerService。0x3ba81 是 +0x9b8 calcMaxGPUPhysicalMemoryBytes。
+- AppleIntelICLGraphics 的 IntelAccelerator::start 在 0x2009e 进入，
+  0x20279 连接 framebuffer controller，0x202f1 调父类，0x2032a 加锁，
+  0x205a8 初始化中断桥，0x207c6 启动图形引擎，0x20883 解锁，0x209ff 发布服务。
+  旧 Xe 路径允许 IRQ 工作循环先取设备锁，再进入显示锁和系统回调。Family2 持锁进入
+  configureDevice 后又会取设备锁并同步启动 GT1 和 SLPC。存在交叉等待窗口，尚无证据
+  证明控制器锁实际成环。新路径在无 IRQ 工作循环时消费 MODE_DONE 并完成双 GT 激活。
+  configureDevice 只核验就绪条件。父类成功后才建立 IRQ 和定时器、复查挂起源、开启 tile。
+  此后出现错误时配对调用父类 stop。编译产物的调用点顺序由 ABI 门禁检查。
+
+### 有界工作和资源归属
+
+- 窗口为 9731 页。沿用 Boot #2 的 SURF=0xfea00000 并假设没有可接管窗口，
+  旧算法检查 64512 个起点，候选 PTE 读取为 9731 + 64511 × 64 + 64512 = 4202947 次。
+  新算法按 xe_probe.cpp:346 首选 0xf6c00000。遇合法 Present 即跳过该候选，
+  扫描最多 29193 次，另有至多三次首项复读。未计独立 GOP 验页和预留复验。
+  预算耗尽会拒绝接管，即便别处可能有可用窗口。物理 UC 延迟和实际耗时未测。
+- 原三块扫描面各 22118400 字节，均请求 5400 个连续主机页。KDK 的
+  IOBufferMemoryDescriptor::initWithPhysicalMask 在 0xffffff80009eaaeb 检查 0x90，
+  0xffffff80009ead5f 调 IOKernelAllocateWithPhysicalRestrict。内核 dSYM 可见
+  kmem_alloc_contig_guard 的回调在 0xffffff8000333019 转入 cpm_allocate。
+  0xffffff80009ea980 也可能等待系统 mapper。这些分支表明存在阻塞风险，未测得当次规整。
+  扫描面和 Reserve 分配的对象使用 46 位物理掩码及 kMapped 的实际分段地址。
+  逐段检查长度、前进、对齐和上限，按页填 GGTT 和 DPT。Owner 的 CSS、页表池与主 CT
+  仍要求单一 IOVM 段，取消 HostPhysicallyContiguous。没有绕过系统 mapper。
+- 对照 IntelXe.cpp:2095、2699、2994、3280–3350、3357–3418 和 xe_core.cpp:2467。
+  保留 GT0 全复位 5 s、GT1 GuC 复位 5 ms、DMA 100 ms、READY 3 s、
+  MMIO 首响应 50 ms、BUSY 2 s 的超时预算。长等待先短轮询至多 100 µs，随后
+  睡眠让出 CPU，GuC 终止错误立即失败。SLPC 的毫秒级等待也改用睡眠。
+  每个超时独立计时，不能据此推断完整启动耗时。AUX 冷启使用 slider(level,false)，
+  探测在 IOFramebuffer::start 前，失败不阻断显示。没有设置亮度或切换 HDR 模式。
+- 对照 IntelXe.cpp:4604–4663 和 IntelXeFB.cpp:5068 起的确认顺序。只清理已识别的
+  GT 身份和显示源，写回实际 identity。Pipe IIR 最多消费两次 VBlank，其他位保留。
+  遇未知 tile、master、混合向量或仍挂起的显示源保持关闭，已入队的空回调不能再次使能。
+
+### 冷启控制台
+
+隔离版只在两端 start、PCI 获取、configureDevice 和 teardownDevice 打印。
+先看 XeFB 的 GOP、bklt 和 online，再看 XeGFX 的 gmd、ggtt_base、扫描面 DMA、
+预留、GT0、GT1、Family2、IRQ 和 register。teardown 保留复位前的双 GuC 状态与路由读回。
+未到达采样点的零值不代表寄存器读数。IOLog 在实际 verbose 控制台的可见性仍待确认。
+
+## 硬件核对
 
 以下核对使用只读的 `intelxe-mtl/kernel/IntelXe/` 中 xe_probe.cpp、xe_probe_checks.h、
 IntelXe.cpp、xe_regs.h、xe_m1a.h、xe_m4.h 和 xe_core.cpp。背光对照
@@ -22,29 +84,46 @@ IntelXe.cpp、xe_regs.h、xe_m1a.h、xe_m4.h 和 xe_core.cpp。背光对照
 
 | 环节 | 核对结果与下一次真机观察项 |
 | --- | --- |
-| GGTT | 独占 PCI 并核实 GOP 后，从 4 MiB 起按 64 KiB 对齐选窗，窗口末端不超过 0xfee00000，避开整个 GOP。任何合法 Present 都拒绝，包括整窗重复映射。统一值必须不指向 GOP 的 DPA，排除全一读数。非统一值要求 bits 63:54 非零项严格过半。预留阶段重读 SURF、LIVE、GOP 首项和整个窗口，清零后执行屏障和全窗读回。安装要求全零，卸载逐项比对 PA 与 PAT 后回零。 |
+| GGTT | 独占 PCI 并核实 GOP 后，从 0xf6c00000 起按 64 MiB 间隔向下选窗，窗口末端不超过 0xfee00000，避开整个 GOP。任何合法 Present 都拒绝，包括整窗重复映射。统一值必须不指向 GOP 的 DPA，排除全一读数。非统一值要求 bits 63:54 非零项严格过半。预留阶段重读 SURF、LIVE、GOP 首项和整个窗口，清零后执行屏障和全窗读回。安装要求全零，卸载逐项比对 PA 与 PAT 后回零。 |
 | Forcewake | GT 请求和应答为 0xa188 / 0xdfc，GT0 同时使用 Render 0xa278 / 0xd84。GT1 的低位 GSI 加 0x380000。保留超时、撤销和重试。GT0 使用完整复位，GT1 只写 GDRST 的 GRDOM_GUC，确认 MIA 复位。 |
 | WOPCM | 0xc050 LOCKED 与 0xc340 VALID 必须一致。已锁布局在 8 MiB 内验证并保留，未锁仅用 4 MiB，保留 36 KiB 上下文和 24 KiB GuC 开销。GT1 未锁时按本机 HuC 8.5.4 镜像 561152 字节向上对齐并加 16 KiB 保护区，GuC 基址 0x90000，回读 agent 位。未执行 HuC DMA 或认证。 |
 | GuC 70.53.0 | 双 GT 在复位后写 MTL PAT、Global MOCS 和 L3 表。补全 ADS 两个 WA KLV，控制标志 GT0 为 0x400800，GT1 为 0x400000。保留 FEATURE 20、禁用日志、设备参数 0x7d550008、SHIM 0x8602。核对 CSS DMA 319936 字节、RSA 指针 0xc200、0xc300–0xc314、WOPCM 目的偏移 0x2000 及 GUC_STATUS 的 READY 字节 0xf0。 |
 | CT | 六个 SELF_CFG KLV、CONTROL_CTB、4 KiB H2G 与 128 KiB G2H 匹配。GT0 和 GT1 的 VF 标志分别为 0x190240 / 0x190310，通知为 0x1901f0 / 0x190304，均使用绝对地址。通知写 0 沿用完整驱动的 mmioSend 与 ctSend。保持每个上下文独立核对 MODE_DONE。 |
 | Media 与 SLPC | Wa_22016122933 要求 Media 13.00 的 ADS、CT 和 SLPC 共享页使用 CPU 无缓存及 GGTT PAT 2。GT1 的 8 KiB SLPC 紧随 CT，GT0 和上下文保持 PAT 3。核对 0x13816c、0x138000、0x138020、0x13800c、RESET 和 RUNNING=3。原生路径要求同步 CT 回复，参考驱动部分电源命令使用 FAST_REQUEST。GT1 最低频率参数和同步回复须实测。仅启动电源 GuC，未开放媒体队列。 |
 | IRQ | Tile / master 为 0x190008 / 0x190010，GuC 共享使能和双掩码为 0x190038 / 0x1900e8。保留 RCS0、BCS0、CCS0 用户中断以及 0x44200 和 Pipe A 的 0x44404/08/0c。未知身份拒绝清除。优先 MSI-X，再选 MSI。参考驱动也要求消息中断，只有共享 INTx 时拒绝启用。 |
-| Family2 | KDK 的 IOGraphicsAccelerator2::start 入口 0x3a752。保留锁外父类启动，configureDevice 等待 ACK 并激活双 GT，成功后再 registerService。XeGraphics 仍为 0x1070，XeFramebuffer 为 0x350。虚表验证不能证明 IOKit 回调或系统 Metal 可用。 |
+| Family2 | KDK 的 IOGraphicsAccelerator2::start 入口 0x3a752。双 GT 激活后调用父类，路由启用后再 registerService。XeGraphics 仍为 0x1070，XeFramebuffer 增加通知指针后为 0x358。虚表验证不能证明 IOKit 回调或系统 Metal 可用。 |
 | EDO142 | 优先 0x340–343 能力、0x344 bit 4 和 0x354 小端 nits，缺能力时回退 VESA 0x700–724。Intel 使用参考默认 400 nits，活动读值更大时扩到该读值。未启用或零读值按参考返回 1024，不能据此推断实测亮度。探测不写面板。显式设置先写亮度，再按位切换模式，Intel 写四字节。滑块零保持最低亮起，最多五步逐步读回，失败尝试还原。 |
 
 ### 新黑匣子读法
 
 - 先核对加载 UUID。优先读取服务，失败时检查 GFX0 上的 39 项 XeGraphicsDiag。
-  `ggtt_base` 是选中或最后检查的候选，`ggtt_valid_present` 与 `ggtt_invalid_high` 是清零前页数。
+  `ggtt_base` 是选中或最后检查的候选。扫描早退时两个计数只覆盖已读部分，
+  完成预留时 `ggtt_valid_present` 与 `ggtt_invalid_high` 才是清零前整窗页数。
   `ggtt_ok=1` 只表示预留和全窗读回完成。
 - 两组 `wopcm_size / wopcm_offset / guc_status` 保留锁位和状态位，GT1 加 `media_`。
   结合 `fw_gt0_ok / fw_gt1_ok / guc_stage` 判断是否已采样。未到达时零值不代表硬件返回零。
   `irq_reg / irq_value` 保留路由准备或使能末次读数。复位、恢复掩码和服务退出不会覆盖失败读数。
 - 实机签收需双端 Online、无失败、`guc_stage=4`、有效消息中断、`graphics_bound=1`、
   `vbl_enabled=1`、有效背光和真实亮度变化，再核对 VBlank 计数、帧节奏与指针响应。
-  当前证据仅有 Boot #3 交接记录和新代码的离线验证。
+  Boot #4 没有可用于确认实际阶段的驱动快照。
 
-### 25G342 离线复核
+### Boot #4 后离线复核
+
+双 START 零警告，均通过 2868/2868 槽、模块入口、纯虚引用和导入检查。
+隔离产物与审查包的 XeGraphics UUID 为 `7CD6E24F-F1DC-32B2-B663-4AB2A3519845`，
+XeFramebuffer UUID 为 `C0E5FB40-74CA-3AF3-A085-6E8C69D9912B`。
+
+| START | XeGraphics BootKC / SystemKC | XeFramebuffer BootKC / SystemKC |
+| --- | --- | --- |
+| 0 | 361 / 377 | 305 / 92 |
+| 1 | 381 / 386 | 318 / 94 |
+
+ASan、UBSan、TSan 通过，9 次 leaks 均为零，Metal Validation 三项 stderr 均为空。
+严格 Clang SA 35 个单元无告警、失败或跳过，AST 124 个文件无违规，黑匣子 13 项通过。
+仓库快速测试 335 项通过、4 项跳过。两个审查包各 12 项摘要、签名和 AuxKC 导入预检通过。
+未创建 AuxKC，未安装或引导。构建门禁和独立打包共用 build/bundle.symbols，需串行运行。
+
+### 456512e0 历史离线复核
 
 - 使用同一张模拟的 8 MiB GSM，对照 9a5eafe8。随机保留高位和统一非 GOP scratch
   分别从拒绝变为可选。重复合法 Present 及指向 GOP 的重复非 Present 仍拒绝。
@@ -126,9 +205,8 @@ GOP、GGTT、Ready、FamilyStart、Online、首帧与扫描面交还。
   固件模式、PM 回调顺序、VBlank 或 WindowServer 首帧，不能据此保证亮屏。
 - IRQ 在独立工作循环处理。计时器发布、路由使能和中断处理共享递归锁，
   路由未使能时忽略回调。添加和移除事件源、父类 start 及服务注册留在锁外。
-  GuC ACK 可以在 Family2 启动过程中到达。configureDevice 每次等待前释放锁，
-  最多等待 1000 轮，每轮 1 ms。Family2 在 0x3af50 自行等待 IOSurfaceRoot，
-  仍依赖系统服务可用。离线线程测试未执行真实 IOKit 工作循环。
+  XeFramebuffer 注册 IOSurfaceRoot 的首次匹配通知，已有服务也会回调。停机先同步移除通知，
+  再撤销 Ready 属性。离线线程测试未执行真实 IOKit 工作循环。
 
 ## 加速器和插件
 

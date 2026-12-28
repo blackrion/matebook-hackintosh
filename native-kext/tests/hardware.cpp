@@ -8,7 +8,17 @@
 using namespace xe;
 
 #include "Sim.hpp"
+static unsigned spins,sleeps,elapsed;
 static void wake() {
+    Sim stuck;
+    auto slow=stuck.io();
+    slow.delayUS=[](unsigned us) {
+        elapsed+=us;
+        if (us==1) ++spins;
+        else ++sleeps;
+    };
+    assert(!slow.poll(0x941c,1,1,5000000));
+    assert(spins==100 && sleeps==5000 && elapsed==5000000);
     Sim s;
     Forcewake f(s.io());
     assert(!f.acquire(2) && !f.release(0));
@@ -64,6 +74,16 @@ static void firmware() {
     s.regs[0xc340] = 16385;
     assert(uploadGuC(s.io(),raw,sizeof(d),0x800000));
     assert(s.regs[0xc200] == 0x800088 && s.regs[0xc310] == 136 && s.regs[0xc314] == 0x100000);
+    for (auto status:{0x7400u,0xf000u|(0x13u<<1),~0u}) {
+        auto bus=s.io();
+        s.regs[0xc000]=status;
+        bus.store=[](void *p,uint32_t r,uint32_t v) {
+            auto &regs=static_cast<Sim *>(p)->regs;
+            regs[r]=r==0xc314 ? v&~1u : v;
+        };
+        bus.delayUS=[](unsigned) { assert(false); };
+        assert(!uploadGuC(bus,raw,sizeof(d),0x800000));
+    }
     s.stuck = 0xc314;
     assert(!uploadGuC(s.io(),raw,sizeof(d),0x800000) && s.regs[0xc314] == 0x100000);
 }

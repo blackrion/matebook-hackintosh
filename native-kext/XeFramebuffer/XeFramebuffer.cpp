@@ -11,6 +11,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "core/Stream.hpp"
 #include <IOKit/IOLocks.h>
+#include <IOKit/IONotifier.h>
 #include "../XeGraphics/hw/DisplayLink.hpp"
 #include <kern/clock.h>
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -93,6 +94,7 @@ class XeFramebuffer final : public IOFramebuffer {
     xe::XeMMIO registers{};
     xe::Transaction *pipe = nullptr;
     XeFBClientControl *control = nullptr;
+    IONotifier *surfaceMatch=nullptr;
     using Completion = void (*)(void *, uint64_t);
     Completion complete = nullptr;
     void *completionContext = nullptr;
@@ -130,6 +132,7 @@ class XeFramebuffer final : public IOFramebuffer {
 public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || pipe) return false;
+        IOLog("XeFB: start\n");
         diag={};
         modes={};
         stream={};
@@ -144,6 +147,7 @@ public:
             bar.detach();
             if (changed&2) pci->setMemoryEnable(false);
             diag.fail();
+            IOLog("XeFB: failed step=%u reject=%u\n",diag.step,unsigned(diag.gopReject));
             report();
             return false;
         };
@@ -171,6 +175,7 @@ public:
         if (diag.gopReject!=xe::GOPMemory::Reject::None) return failed();
         modes.bootColor=io.read(xe::Modeset::color);
         if (modes.bootColor==~0u) return failed();
+        IOLog("XeFB: GOP=0x%x AUX\n",gop.surface);
         uint8_t blocks[256];
         xe::AuxBacklight aux(io);
         xe::PanelEDID parsed;
@@ -194,6 +199,7 @@ public:
         auto edid=panelData();
         diag.edidBlocks=edid ? edid->getLength()/128 : 0;
         if (edid) edid->release();
+        IOLog("XeFB: bklt=0x%x EDID=%u family\n",diag.brightness,diag.edidBlocks);
         control = new XeFBClientControl;
         if (pipe && control && control->init() && IOFramebuffer::start(p)) {
             control->link(gop.link());
@@ -208,7 +214,22 @@ public:
                         diag.mark(D::Online);
                         report();
                     }
-                    if (xe::DisplayMatch::publish(p,kIOServiceAsynchronous)) return true;
+                    // Family2 0x3af50 waits indefinitely for IOSurfaceRoot.
+                    // Let IOKit sequence both dependencies without parking
+                    // this nub's matching thread or holding our lock.
+                    auto match=IOService::nameMatching("IOSurfaceRoot");
+                    if (match) {
+                        surfaceMatch=IOService::addMatchingNotification(gIOFirstMatchNotification,match,
+                            [](void *target,void *,IOService *root,IONotifier *) {
+                                return xe::DisplayMatch::surface(static_cast<IOService *>(target),root,
+                                                                 kIOServiceAsynchronous);
+                            },p);
+                        match->release();
+                    }
+                    if (surfaceMatch) {
+                        IOLog("XeFB: online\n");
+                        return true;
+                    }
                     {
                         Guard guard(lock);
                         ready=false;
@@ -225,7 +246,7 @@ public:
     }
     void stop(IOService *p) override {
         if (!pipe) return;
-        xe::DisplayMatch::withdraw(p);
+        xe::DisplayMatch::stop(p,surfaceMatch);
         {
             Guard guard(lock);
             ready=false;
@@ -667,7 +688,7 @@ public:
     }
 };
 static_assert(sizeof(IOFramebuffer) == 0x1d0);
-static_assert(sizeof(XeFramebuffer) == 0x350);
+static_assert(sizeof(XeFramebuffer) == 0x358);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(xe::Flip f, Family::Transfer &transfer,

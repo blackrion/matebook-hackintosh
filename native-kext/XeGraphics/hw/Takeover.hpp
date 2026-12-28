@@ -9,32 +9,29 @@ namespace xe::mtl {
 struct GsmScan {
     static constexpr unsigned pages=offset[Count]/page;
     uint32_t base=0, validPresent=0, invalidHigh=0, changes=0;
-    void count(uint64_t p, unsigned delta) {
-        if ((p&1) && !(p&0xffcfc00000000ffcull)) validPresent+=delta;
-        if (p&0xffc0000000000000ull) invalidHigh+=delta;
-    }
-    void sample(volatile uint64_t *p, uint32_t address) {
+    static constexpr uint32_t stride=64u<<20, preferred=0xfec00000-2*stride;
+    static_assert(offset[Count]<=stride);
+    static bool present(uint64_t p) { return (p&1) && !(p&0xffcfc00000000ffcull); }
+    // Search has a fixed UC read budget. Reservation (no budget) always
+    // recounts the entire span immediately before clearing it.
+    bool sample(volatile uint64_t *p, uint32_t address, unsigned *budget=nullptr) {
         *this={address};
         uint64_t previous=0;
         for (unsigned i=0;i<pages;++i) {
+            if (budget) {
+                if (!*budget) return false;
+                --*budget;
+            }
             auto value=p[i];
-            count(value,1);
+            if (present(value)) {
+                ++validPresent;
+                if (budget) return false;
+            }
+            invalidHigh+=bool(value&0xffc0000000000000ull);
             changes+=i && value!=previous;
             previous=value;
         }
-    }
-    // Slide by 64 KiB without rescanning a ~40 MiB window for every candidate.
-    // The final reservation always performs a fresh full scan.
-    static constexpr unsigned step=65536;
-    void advance(volatile uint64_t *p) {
-        for (unsigned i=0;i<step/page;++i) {
-            auto old=p[i], next=p[i+pages];
-            count(old,-1u);
-            count(next,1);
-            changes-=old!=p[i+1];
-            changes+=next!=p[i+pages-1];
-        }
-        base+=step;
+        return true;
     }
     bool acceptable(uint64_t firstPte,uint64_t gopDpa) const {
         // Even repeated *valid* mappings are not evidence of a scratch page.
@@ -55,20 +52,19 @@ struct Takeover {
         if (!memory.present(g,entry,io)) return false;
         first=g.surface;
         end=first+GOP::bytes;
-        uint64_t a=0x400000;
-        while (a+offset[Count]<=ggttTop) {
-            if (a<end && first<a+offset[Count]) {
-                a=(end+GsmScan::step-1)&~uint64_t(GsmScan::step-1);
-                continue;
+        // xe_probe.cpp windowInit. Prefer the high guarded slot, then
+        // disjoint lower slots. Never slide over the same occupied pages.
+        unsigned budget=3*GsmScan::pages;
+        for (uint64_t a=GsmScan::preferred; a>=0x400000 && budget;) {
+            if (a+offset[Count]<=ggttTop && (a>=end || first>=a+offset[Count])) {
+                auto p=memory.gsm+a/page;
+                if (scan.sample(p,uint32_t(a),&budget) && scan.acceptable(*p,entry&GOPMemory::mask)) {
+                    window={p,uint32_t(a),offset[Count]};
+                    return true;
+                }
             }
-            auto p=memory.gsm+a/page;
-            if (scan.base && scan.base+GsmScan::step==a) scan.advance(p-GsmScan::step/page);
-            else scan.sample(p,uint32_t(a));
-            if (scan.acceptable(*p,entry&GOPMemory::mask)) {
-                window={p,uint32_t(a),offset[Count]};
-                return true;
-            }
-            a+=GsmScan::step;
+            if (a<GsmScan::stride) break;
+            a-=GsmScan::stride;
         }
         return false;
     }

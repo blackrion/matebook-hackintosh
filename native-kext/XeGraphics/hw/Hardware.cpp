@@ -108,6 +108,19 @@ bool uploadGuC(XeMMIO io, const uint8_t *d, uint32_t bytes, uint32_t ggtt) {
     io.write(0xc314, 0x110011);
     bool done = io.poll(0xc314, 1, 0, 100000);
     io.write(0xc314, 0x100000);
-    return done && io.poll(0xc000, 0xff00, 0xf000, 3000000);
+    if (!done) return false;
+    // IntelXe::gucLoad: boot ROM and ukernel terminal errors outrank READY.
+    WaitBudget wait{3000000};
+    do {
+        auto status=io.read(0xc000);
+        unsigned uk=(status>>8)&255, rom=(status>>1)&127;
+        if (status==~0u) return false;
+        constexpr unsigned badUK[]={2,3,4,7,8,0x60,0x70,0x71,0x73,0x74,0x75,0x76};
+        constexpr unsigned badROM[]={0x13,0x50,0x73,0x74,0x75,0x77,0x79,0x7a,0x7e,0x2b};
+        for (auto e:badUK) if (uk==e) return false;
+        for (auto e:badROM) if (rom==e) return false;
+        if (uk==0xf0) return true;
+    } while (wait.next(io));
+    return false;
 }
 }

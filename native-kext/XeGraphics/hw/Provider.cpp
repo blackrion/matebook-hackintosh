@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #if defined(KERNEL) && XE_ALLOW_LIVE_HW_START
 #include "Private.hpp"
+#include <IOKit/IOLib.h>
 #include "Platform.hpp"
 #include "Reserve.hpp"
 #include "Binding.hpp"
@@ -67,8 +68,11 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     if (!(diag.pci.before&3)) diag.pci.before=out.display.initialPMCSR;
     diag.mark(Diagnostic::GGTT);
     GOPMemory memory{hw.bar.gsm(),hw.bar2->getPhysicalAddress(),hw.bar2->getLength()};
+    IOLog("XeGFX: gmd=0x%x GOP=0x%x scan\n",diag.gmd,snapshot.surface);
     bool chosen=layout.choose(snapshot,memory,hw.io);
     diag.record(layout.scan);
+    IOLog("XeGFX: ggtt_base=0x%x present=%u invalid=%u ok=%u\n",
+          diag.ggttBase,diag.validPresent,diag.invalidHigh,unsigned(chosen));
     if (!chosen || (layout.entry&GOPMemory::mask)!=out.display.gopDpa) {
         delete p; return false;
     }
@@ -76,10 +80,11 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     p->fb=out.display.fb;
     p->gpu=OSDynamicCast(IOGraphicsAccelerator2,client);
     for (auto &b:p->pixels) {
-        b=DMAStorage::allocate(mtl::pixelBytes);
+        b=DMAStorage::allocate(mtl::pixelBytes,false,true);
         if (!p->gpu || !b.ref) { delete p; return false; }
         __builtin_memset(b.cpu,0,mtl::pixelBytes);
     }
+    IOLog("XeGFX: scanout DMA ready\n");
     for (unsigned i=0;i<2;++i) {
         auto r=IORangeAllocator::withRange(0,4096,16,IORangeAllocator::kLocking);
         if (!r) { delete p; return false; }
@@ -105,7 +110,11 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     },[](void *ctx)->uint64_t {
         return static_cast<PCIBinding *>(ctx)->bar2->getLength();
     },[](void *) { /* PCIBinding outlives ReservationOwner. */ }};
-    if (!p->owner.XeReserveMTL7D55V1(bars,p->memory.allocator(),pci->configRead32(kIOPCIConfigVendorID),
+    layout.window.pageOf=DMAStorage::page;
+    auto storage=p->memory.allocator();
+    storage.alloc=[](void *,unsigned bytes,bool uc) { return DMAStorage::allocate(bytes,uc,true); };
+    IOLog("XeGFX: reserve GGTT + ADS\n");
+    if (!p->owner.XeReserveMTL7D55V1(bars,storage,pci->configRead32(kIOPCIConfigVendorID),
             command,layout,p->pixels[0],css,sizeof(css)) ||
         !p->owner.XeAcquireMTL7D55V1(pci->configRead8(8),out.image) ||
         !p->owner.boot.addSurface(p->pixels[1]) || !p->owner.boot.addSurface(p->pixels[2]) ||

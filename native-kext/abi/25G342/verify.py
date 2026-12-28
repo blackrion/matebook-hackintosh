@@ -240,7 +240,13 @@ def main():
     family.expect(event, 0x130, "19setStampBaseAddressEPVj")
     require(family.symbols["__ZN22IOGraphicsAccelerator218createEventMachineEv"] == 0x3e82e,
             "createEventMachine")
-    for pc, op in [(0xddaf, "ff 91 d8 08 00 00"), (0xe04f, "ff 90 08 09 00 00"),
+    # 25G342 locks the accelerator before configuration and waits for
+    # IOSurfaceRoot with a null timeout. Pin the dispatch and argument sites.
+    for pc, op in [(0x3a9a8, "49 8b 86 88 00 00 00 48 89 c7 e8"),
+                   (0x3aa28, "ff 91 c0 09 00 00"), (0x3ace4, "ff 90 b0 09 00 00"),
+                   (0x3af4e, "31 f6 e8"), (0x3b098, "ff 90 80 08 00 00"),
+                   (0x3b159, "ff 90 00 0a 00 00"), (0x3f26b, "ff 90 48 0a 00 00"),
+                   (0xddaf, "ff 91 d8 08 00 00"), (0xe04f, "ff 90 08 09 00 00"),
                    (0x3bd2d, "ff 90 d0 09 00 00"), (0x3e83b, "ff 90 88 08 00 00"), (0x3e873, "ff 90 18 01 00 00")]:
         require(family.data.startswith(bytes.fromhex(op), pc), f"factory dispatch {pc:#x}")
     for base, extent, pure in [(event, 0x2a8, {0x120, 0x258, 0x260, 0x270, 0x278} |
@@ -382,7 +388,7 @@ def main():
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x350)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x358)],
     }.items():
         if staged:
             bundle = staged / (name + ".kext/Contents")
@@ -477,8 +483,20 @@ def main():
                     before, parent, after = plain.partition("callq\t*0x5d0(")
                     require(parent and "callq\t*0x5d0(" not in after, cls + " family start")
                     if cls == "XeGraphics":
-                        require("callq\t*0x5b0(" in after, "publish accelerator after Family2 start")
+                        def site(body, call):
+                            found = re.search(r"(?m)^([0-9a-f]+)\s+callq\s+" + re.escape(call), body)
+                            require(found, "cold start call " + call)
+                            return int(found[1], 16)
+                        require(site(start, "__ZN2xe8Graphics12awaitPrimaryEv") <
+                                site(start, "__ZN2xe8Graphics8activateEv") <
+                                site(plain, "*0x5d0(") <
+                                site(start, "__ZN2xe6Routes6enableE") <
+                                site(plain, "*0x5b0("), "GuC -> Family2 -> MSI -> publish")
+                        require(b"XeGFX: guc0_status=" in result.data and
+                                b"XeGFX: ggtt_base=" in result.data, "cold GPU diagnostics")
                     else:
+                        require("addMatchingNotification" in start and b"IOSurfaceRoot\0" in result.data
+                                and b"XeFB: bklt=" in result.data, "nonblocking surface match and FB diagnostics")
                         keys = (b"IOFBDependentID\0", b"IOFBDependentIndex\0")
                         require("getRegistryEntryID" in start and before.count("callq\t*0x280(") >= 2
                                 and all(key in result.data for key in keys),

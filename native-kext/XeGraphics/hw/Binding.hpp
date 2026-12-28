@@ -14,19 +14,27 @@ struct DMAStorage {
     IOBufferMemoryDescriptor *buffer = nullptr;
     IODMACommand *command = nullptr;
     bool bound = false;
+    uint64_t *pages=nullptr;
+    static uint64_t page(Block b,unsigned i) {
+        auto s=static_cast<DMAStorage *>(b.ref);
+        if (!s || i>=b.length/4096) return 0;
+        return s->pages ? s->pages[i] : b.pa+uint64_t(i)*4096;
+    }
     ~DMAStorage() {
+        delete[] pages;
         if (bound) command->clearMemoryDescriptor();
         if (command) command->release();
         if (buffer) buffer->release();
     }
-    static Block allocate(unsigned bytes,bool uncached=false) {
+    static Block allocate(unsigned bytes,bool uncached=false,bool scattered=false) {
         if (!bytes || (bytes & 4095)) return {};
         auto s = new DMAStorage;
         if (!s) return {};
-        s->buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-            kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous |
-            (uncached ? kIOMapInhibitCache : 0),
-            bytes, 0x3ffffffff000ULL);
+        // GGTT/DPT supply contiguity. Only linear consumers (notably
+        // AddressSpace's table pool) need a single IOVM segment.
+        unsigned flags=kIODirectionInOut | (uncached ? kIOMapInhibitCache : 0);
+        if (!scattered) flags|=kIOMemoryPhysicallyContiguous;
+        s->buffer=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,flags,bytes,0x3ffffffff000ULL);
         if (!s->buffer) { delete s; return {}; }
         auto cpu = s->buffer->getBytesNoCopy();
         s->command = IODMACommand::withSpecification(kIODMACommandOutputHost64, 46, bytes,
@@ -37,16 +45,27 @@ struct DMAStorage {
             return {};
         }
         s->bound = true;
-        UInt64 off = 0;
-        UInt32 count = 1;
-        IODMACommand::Segment64 seg{};
-        if (s->command->gen64IOVMSegments(&off, &seg, &count) != kIOReturnSuccess ||
-            count != 1 || off != bytes || seg.fLength != bytes || !seg.fIOVMAddr ||
-            (seg.fIOVMAddr & 4095) || seg.fIOVMAddr > (1ull<<46)-bytes) {
-            delete s;
-            return {};
+        if (scattered) {
+            s->pages=new uint64_t[bytes/4096];
+            if (!s->pages) { delete s; return {}; }
         }
-        return {s, cpu, seg.fIOVMAddr, bytes};
+        UInt64 off=0, first=0;
+        do {
+            UInt64 start=off;
+            UInt32 count=1;
+            IODMACommand::Segment64 seg{};
+            if (s->command->gen64IOVMSegments(&off,&seg,&count)!=kIOReturnSuccess ||
+                count!=1 || off<=start || off>bytes || seg.fLength!=off-start ||
+                !seg.fIOVMAddr || ((seg.fIOVMAddr|off)&4095) ||
+                seg.fIOVMAddr>(1ull<<46)-seg.fLength || (!scattered && off!=bytes)) {
+                delete s;
+                return {};
+            }
+            if (!start) first=seg.fIOVMAddr;
+            if (scattered) for (auto pos=start;pos<off;pos+=4096)
+                s->pages[pos/4096]=seg.fIOVMAddr+(pos-start);
+        } while (off<bytes);
+        return {s,cpu,first,bytes};
     }
 };
 

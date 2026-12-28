@@ -9,7 +9,7 @@ bool ReservationOwner::XeReserveMTL7D55V1(Apertures a, Allocator m, uint32_t pci
     if (bars.close || !a.map || !a.map2 || !a.close || !m.alloc || !m.drop ||
         pci!=0x7d558086 || command==0xffff || (command&6)!=6 || !css || n<512 || n>offset[CT] ||
         !surface.ref || !pte(surface.pa,2) || surface.length<pixelBytes ||
-        surface.pa+pixelBytes>(1ull<<46) || !w.valid() || w.bytes!=offset[Count] ||
+        (w.pageOf ? surface.pa>=(1ull<<46) : surface.pa+pixelBytes>(1ull<<46)) || !w.valid() || w.bytes!=offset[Count] ||
         layout.first>(1ull<<32)-GOP::bytes || layout.end!=layout.first+GOP::bytes ||
         (layout.first&4095) || (layout.entry&3)!=3 ||
         (w.base<layout.end && layout.first<uint64_t(w.base)+w.bytes)) return false;

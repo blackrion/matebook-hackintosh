@@ -275,21 +275,17 @@ public:
         });
         if (!timer) return false;
         if (device.source.loop->addEventSource(timer)!=kIOReturnSuccess) { timer->release(); return false; }
-        // listen() may already have queued a workloop action. Publish its
-        // readiness predicate and arm the routes under the IRQ's own gate.
-        // Keep add/removeEventSource outside this gate (workloop lock order).
+        // add/removeEventSource take the work loop gate. Publish the
+        // timer separately, with the hardware master still masked.
         xe::Locked guard(device.gate);
         platform->timer=timer;
         diag.irq=device.source.mode;
-        bool enabled=platform->routes.enable(device.owner.io);
-        diag.route=platform->routes.last;
-        if (!enabled) return false;
-        diag.mark(D::FamilyStart);
-        displayStatus(true,true);
-        report();
         return true;
     }
-    bool accepting() const { return platform && !platform->restoring && platform->timer && engine && engine->ready(); }
+    bool accepting() const {
+        return platform && !platform->restoring && platform->timer && platform->routes.enabled() &&
+               engine && engine->ready();
+    }
     void disconnect() {
         IOTimerEventSource *timer=nullptr;
         {
@@ -328,6 +324,7 @@ public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || engine || platform || !p || !xe::Bar0::matches(p)) return false;
         diag={};
+        IOLog("XeGFX: start\n");
         report();
 #if XE_ALLOW_LIVE_HW_START
 #if XE_VA_VERIFIED
@@ -346,52 +343,74 @@ public:
         if (!xe::XeAcquireMTL7D55V1(p,this,*lease)) {
             if (lease->display.fb) lease->display.fb->release();
             delete lease;
+            IOLog("XeGFX: acquire failed step=%u\n",diag.step);
             return failed();
         }
 #endif
         platform = lease;
-        if (!lease->valid() || !prepareBoot(lease->image, lease->family, lease->events,
-                                            lease->pin, lease->unpin)) {
-            teardownDevice(nullptr);
+        auto rollback=[&] {
+            if (platform) teardownDevice(nullptr);
             return failed();
-        }
-        device.memory.provider = p;
-        auto &owner = device.owner;
+        };
+        if (!lease->valid() || !prepareBoot(lease->image,lease->family,lease->events,
+                                            lease->pin,lease->unpin)) return rollback();
+        device.memory.provider=p;
+        auto &owner=device.owner;
         report();
-        if (owner.acquire(device.memory.allocator(), lease->image)) {
-            diag.guc=2;
-            report();
-            engine = new xe::Graphics(owner.io);
-            if (engine && engine->attachPower(lease->power) && engine->start(owner.boot,&diag)) {
-                diag.mark(D::IRQ);
+        IOLog("XeGFX: owner + GT0 reset\n");
+        if (!owner.acquire(device.memory.allocator(),lease->image)) return rollback();
+        diag.guc=2;
+        report();
+        IOLog("XeGFX: GT0 upload + CT\n");
+        engine=new xe::Graphics(owner.io);
+        if (!engine || !engine->attachPower(lease->power) || !engine->start(owner.boot,&diag) ||
+            !engine->awaitPrimary()) return rollback();
+        IOLog("XeGFX: guc0_status=0x%x GT1 + SLPC\n",diag.gt[0].status);
+        if (!engine->activate()) return rollback();
+        diag.guc=4;
+        diag.mark(D::IRQ);
+        report();
+        IOLog("XeGFX: guc1_status=0x%x IRQ prepare\n",diag.gt[1].status);
+        bool prepared=lease->routes.prepare(owner.io);
+        diag.route=lease->routes.last;
+        if (!prepared) return rollback();
+        diag.mark(D::FamilyStart);
+        report();
+        IOLog("XeGFX: Family2 start IRQ masked\n");
+        if (!IOGraphicsAccelerator2::start(p)) return rollback();
+        IOLog("XeGFX: Family2 ready IRQ arm\n");
+        diag.mark(D::IRQ);
+        bool listening=device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
+                auto g=static_cast<XeGraphics *>(obj);
+                auto &d=g->device;
+                xe::Locked guard(d.gate);
+                if (!g->platform || !g->platform->timer || !g->engine || !g->engine->active()) return;
+                g->platform->routes.dispatch(d.owner.io,[&] {
+                    return xe::interrupt(d.owner.io,*g->engine,*d.owner.space,d.events);
+                });
+            }) && watchQueue();
+
+        bool enabled;
+        {
+            xe::Locked guard(device.gate);
+            enabled=listening && lease->routes.enable(owner.io);
+            diag.route=lease->routes.last;
+            if (enabled) {
+                displayStatus(true,true);
+                diag.mark(D::Online);
                 report();
-                bool prepared=lease->routes.prepare(owner.io);
-                diag.route=lease->routes.last;
-                if (prepared && device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
-                        auto g = static_cast<XeGraphics *>(obj);
-                        auto &d = g->device;
-                        xe::Locked guard(d.gate);
-                        if (!g->platform || !g->platform->routes.enabled() ||
-                            !g->platform->timer || !g->engine || !g->engine->active()) return;
-                        xe::interrupt(d.owner.io, *g->engine, *d.owner.space, d.events);
-                    }) && watchQueue()) {
-                    if (IOGraphicsAccelerator2::start(p)) {
-                        {
-                            xe::Locked guard(device.gate);
-                            diag.mark(D::Online);
-                            report();
-                        }
-                        // Like IntelAccelerator::start (25G342, 0x209ff).
-                        // Family2 sets IOAccelRevision but leaves publication
-                        // to the concrete driver. Matching can open us now.
-                        registerService();
-                        return true;
-                    }
-                }
             }
         }
-        teardownDevice(nullptr);
-        return failed();
+        if (!enabled) {
+            // A completed superclass start needs its matching stop.
+            disconnect();
+            IOGraphicsAccelerator2::stop(p);
+            return rollback();
+        }
+        IOLog("XeGFX: register route_reg=0x%x val=0x%x\n",diag.route.reg,diag.route.value);
+        registerService();
+        IOLog("XeGFX: online\n");
+        return true;
     }
     IOReturn setPowerState(unsigned long ordinal, IOService *target) override {
         if (!XE_ALLOW_LIVE_HW_START || target!=this || !device.gate) return kIOReturnNotReady;
@@ -422,12 +441,7 @@ public:
             if (!platform->transition || !platform->transition(platform->family.ctx,platform->pm,diag.pci,true) ||
                 platform->display.fb->setAttribute(kIOPowerAttribute,1)!=kIOReturnSuccess) return error();
             if (!owner.space->renew() || !engine->resume(owner.boot,owner.space->root())) return error();
-            // IRQ handler shares the gate. Consume the new enable ACK here.
-            for (unsigned i=0;i<1000 && engine->guc.state()==xe::GuCTransport::enabling;i++) {
-                if (engine->guc.receive()) break;
-                IOSleep(1);
-            }
-            if (!engine->activate()) { engine->stop(); return error(); }
+            if (!engine->awaitPrimary() || !engine->activate()) { engine->stop(); return error(); }
             diag.guc=4;
             diag.mark(D::IRQ);
             bool enabled=platform->routes.enable(owner.io);
@@ -568,33 +582,17 @@ bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events ev
     return true;
 }
 bool XeGraphics::configureDevice(IOPCIDevice *) {
-    // The firmware can reply between CT registration and MSI enable.
-    // Consume an already-published reply once, then leave RX to the workloop.
-    {
-        xe::Locked guard(device.gate);
-        if (!engine) return false;
-        diag.mark(D::GuC);
-        if (engine->guc.state() == xe::GuCTransport::enabling) engine->guc.receive();
-    }
-    for (unsigned i = 0; i < 1000; ++i) {
-        {
-            xe::Locked guard(device.gate);
-            if (!engine || engine->guc.state() == xe::GuCTransport::idle) return false;
-            if (engine->guc.state()==xe::GuCTransport::ready) {
-                if (!engine->activate()) return false;
-                diag.guc=4;
-                diag.mark(D::FamilyStart);
-                report();
-                return true;
-            }
-        }
-        IOSleep(1);
-    }
-    xe::Locked guard(device.gate);
-    if (engine) engine->guc.expire(1000000);
-    return false;
+    // 25G342 0x3aa28 holds the accelerator lock. No work loop
+    // dependencies, firmware waits or hardware programming under it.
+    bool ok=XE_ALLOW_LIVE_HW_START && engine && engine->ready() && platform &&
+            !platform->timer && !platform->routes.enabled();
+    if (XE_ALLOW_LIVE_HW_START) IOLog("XeGFX: configure ready=%u\n",unsigned(ok));
+    return ok;
 }
 void XeGraphics::teardownDevice(IOPCIDevice *) {
+    if (XE_ALLOW_LIVE_HW_START && platform)
+        IOLog("XeGFX: teardown step=%u guc0_status=0x%x guc1_status=0x%x route_reg=0x%x val=0x%x\n",
+              diag.step,diag.gt[0].status,diag.gt[1].status,diag.route.reg,diag.route.value);
     disconnect();
     xe::Locked guard(device.gate);
     if (engine) engine->stop();
@@ -616,7 +614,10 @@ void XeGraphics::teardownDevice(IOPCIDevice *) {
     platform = nullptr;
     if (lease && lease->display.fb) lease->display.fb->release();
     if (lease && lease->release) lease->release(lease->events.ctx);
-    delete lease;
+    if (lease) {
+        delete lease;
+        if (XE_ALLOW_LIVE_HW_START) IOLog("XeGFX: teardown done\n");
+    }
 }
 XeAccelDevice *XeGraphics::newDevice() { return new XeAccelDevice; }
 XeAccelSharedUserClient *XeGraphics::newSharedUserClient() {

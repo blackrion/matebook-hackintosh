@@ -57,7 +57,12 @@ bool GuCBoot::power(PowerLease &out) {
         *v=static_cast<GuCBoot *>(p)->io.read(reg);
         return *v!=~0u;
     },[](void *,volatile uint32_t *,unsigned) { __atomic_thread_fence(__ATOMIC_SEQ_CST); },
-    [](void *p,unsigned us) { static_cast<GuCBoot *>(p)->io.delayUS(us); }};
+    [](void *p,unsigned us) {
+#ifdef KERNEL
+        if (us==1000) { IOSleep(1); return; }
+#endif
+        static_cast<GuCBoot *>(p)->io.delayUS(us);
+    }};
     for (unsigned gt=0;gt<2;++gt) {
         auto caps=io.read(gt?0x138020:0x138000);
         auto mhz=[](uint32_t x){return ((x&511)*50+1)/3;};

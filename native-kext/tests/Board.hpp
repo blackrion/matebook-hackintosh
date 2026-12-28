@@ -33,7 +33,7 @@ struct Board : Sim {
     unsigned calls=0,live=0,fail=0;
     bool power=false;
     unsigned shutdownFault=0, upload=136;
-    enum Fault { none, wake, gt, size, base, dma, ready, klv, enable, mediaWake, mediaReply, mediaDMA } fault=none;
+    enum Fault { none, wake, gt, size, base, dma, ready, klv, enable, primaryTimeout, mediaWake, mediaReply, mediaDMA } fault=none;
     XeMMIO mmio() {
         return {this,[](void *p,uint32_t r) {
             auto &s=*static_cast<Board *>(p);
@@ -143,7 +143,7 @@ struct Board : Sim {
             auto base=w.address(msg[2]==1 ? Render:Compute)+(msg[2]==3 ? copyOffset:0);
             assert(msg[10]==((base+ringBytes)|0x119));
         } else if (*msg==0x20001001) {
-            if (fault!=enable) reply({3,0x90001002,id,msg[2]});
+            if (fault!=enable && !(id==1 && fault==primaryTimeout)) reply({3,0x90001002,id,msg[2]});
         } else {
             assert(*msg==0x20001000 && id>=1 && id<=3);
             if (id==2 && hangCompute) { ct.tx.head=ct.tx.tail; return; }
@@ -355,13 +355,19 @@ struct Board : Sim {
             regs[0xc050]=0x7f3001; regs[0xc340]=0x4001;
             regs[0x38c050]=0x6f7001; regs[0x38c340]=0x100003;
             // Cold GSM, with the GOP and an unrelated Present mapping left intact.
-            for (unsigned i=0;i<0x400000/page+GsmScan::pages*2;++i)
+            for (unsigned i=0;i<g.surface/page;++i)
                 gsm[i]=(1ull<<63)|(uint64_t(i)<<12)|(i&1);
         }
         gsm[0x1800000/page]=0x12345001; // unrelated firmware mapping
+        if (huawei) {
+            for (unsigned i=0;i<3;++i) gsm[(GsmScan::preferred-i*GsmScan::stride)/page+GsmScan::pages-1]=1;
+            assert(!layout.choose(g,mapping,mmio()) && !layout.window.gsm);
+            for (unsigned i=1;i<3;++i) gsm[(GsmScan::preferred-i*GsmScan::stride)/page+GsmScan::pages-1]=1ull<<63;
+        }
         auto initial=gsm;
         assert(layout.choose(g,mapping,mmio()) && layout.end==uint64_t(g.surface)+pixelBytes);
         w=layout.window;
+        assert(w.base==GsmScan::preferred-(huawei?GsmScan::stride:0));
         assert(w.base>0x1800000 && uint64_t(w.base)+w.bytes<=ggttTop);
         assert(huawei ? layout.end==0xfff18000 && w.base+w.bytes<=layout.first : w.base>=layout.end);
         if (huawei) {
@@ -397,14 +403,15 @@ struct Board : Sim {
             bool cycles=!shutdownFault && (fault==none || fault>=mediaWake);
             if (cycles) assert(boot.power(domains) && gpu.attachPower(domains));
             ok=gpu.start(owner.boot,&diag);
+            if (ok && !gpu.awaitPrimary()) {
+                assert(fault==primaryTimeout && gpu.guc.state()==GuCTransport::idle);
+                assert(gpu.stop());
+                ok=false;
+            }
             if (ok) {
                 Routes routes;
-                assert(routes.enable(mmio()) && (regs[0x4440c]&1) && (regs[0x4441c]&1));
-                regs[0x190008]|=1;
-                regs[0x190010]=regs[0x190018]=1;
-                regs[0x190060]=0x80048000;
-                assert(interrupt(mmio(),gpu,*owner.space,{}));
-                assert(gpu.compute.state()==GuCTransport::ready && gpu.guc.state()==GuCTransport::ready);
+                assert(!regs[0x190008] && gpu.compute.state()==GuCTransport::ready &&
+                       gpu.guc.state()==GuCTransport::ready);
                 if (fault>=mediaWake) {
                     assert(!gpu.activate() && !gpu.ready());
                     routes.disable(mmio());
@@ -413,6 +420,13 @@ struct Board : Sim {
                     ok=false;
                 } else {
                     if (cycles) assert(gpu.activate());
+                    assert(gpu.ready() && routes.prepare(mmio()) && !routes.enabled() && !regs[0x190008]);
+                    // An edge arrived while Family2 was creating its private loop.
+                    regs[0x190008]|=1;
+                    regs[0x190010]=regs[0x190018]=1;
+                    regs[0x190060]=0x80048000;
+                    assert(routes.enable(mmio()) && (regs[0x4440c]&1) && (regs[0x4441c]&1));
+                    assert(regs[0x190008]==0x80000000 && !regs[0x190010] && !regs[0x190018]);
                     if (scenario) scenario(*this,gpu,owner);
                     else execute(gpu,*owner.space,1);
                     if (cycles && !scenario) for (unsigned i=0;i<30;i++) {

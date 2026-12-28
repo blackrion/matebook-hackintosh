@@ -38,7 +38,7 @@ class Routes {
                 if (id==~0u || !(id&valid) ||
                     !(((cls==0 || cls==3 || cls==5) && !instance && (id&0xffff)==1) ||
                       (cls==4 && (!instance || instance==16) && (id&0xffff)==0x8000))) return false;
-                io.write(0x190060+off,valid);
+                io.write(0x190060+off,id);
                 io.write(0x190018+off,bit);
                 pending&=~bit;
             }
@@ -54,6 +54,9 @@ class Routes {
             }
             if (sample(io,r)) return false;
         }
+        // No handler owns PCH, PORT, MISC or other pipe sources here.
+        // Acknowledge only events we can service, never hide a foreign leaf.
+        if (sample(io,0x44200)&~(n==12 ? 0x30000u : 0x10000u)) return false;
         auto master=sample(io,0x190010);
         if (master&~0x10003u) return false;
         if (master) io.write(0x190010,master);
@@ -63,6 +66,13 @@ class Routes {
 public:
     struct Readback { uint32_t reg=0, value=0; } last;
     bool enabled() const { return armed; }
+    // A second action can already be queued when the first detects a
+    // stuck source. Do not let an empty follow-up re-enable the master.
+    template<class Action> void dispatch(XeMMIO io,Action action) {
+        if (!armed || action()) return;
+        auto tile=sample(io,0x190008);
+        if (tile==~0u || !(tile>>31)) armed=false;
+    }
     bool prepare(XeMMIO io) {
         if (count) return false;
         auto tile=sample(io,0x190008);
@@ -88,6 +98,9 @@ public:
     }
     bool enable(XeMMIO io) {
         if (armed || (!count && !prepare(io))) return false;
+        // Matching may have spent time inside Family2 with MSI masked.
+        // Revalidate pending leaves before exposing them to the work loop.
+        if (!drain(io,count)) { restore(io); return false; }
         for (unsigned i=0;i<count;++i) {
             auto &f=fields[i];
             auto v=sample(io,f.reg);
@@ -95,9 +108,14 @@ public:
             io.write(f.reg,(v&~f.bits)|f.value);
             if ((sample(io,f.reg)&f.bits)!=f.value) { restore(io); return false; }
         }
+        if ((sample(io,0x44200)&~(count==12 ? 0x80030000u : 0x80010000u)) ||
+            (sample(io,0x190010)&~0x10003u) || (sample(io,0x190008)&~1u)) {
+            restore(io);
+            return false;
+        }
         io.write(0x190008,1u<<31);
         auto t=sample(io,0x190008);
-        if (t==~0u || !(t>>31)) { restore(io); return false; }
+        if ((t&~1u)!=(1u<<31)) { restore(io); return false; }
         armed=true;
         return true;
     }

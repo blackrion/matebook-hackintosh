@@ -13,6 +13,18 @@ struct DisplayMatch {
         nub->registerService(async);
         return true;
     }
+    // addMatchingNotification delivers existing matches synchronously.
+    // Removal must drain callbacks before the nub loses the ready property.
+    template<class Nub,class Root>
+    static bool surface(Nub *nub,Root *root,unsigned async) {
+        return root && !root->isInactive() && publish(nub,async);
+    }
+    template<class Nub,class Notifier>
+    static void stop(Nub *nub,Notifier *&notification) {
+        if (notification) notification->remove();
+        notification=nullptr;
+        withdraw(nub);
+    }
     template<class Nub> static void withdraw(Nub *nub) { nub->removeProperty(key); }
 };
 struct PCIState {

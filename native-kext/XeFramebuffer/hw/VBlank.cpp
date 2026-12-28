@@ -9,9 +9,16 @@ Panel::Result VBlank::handle(XeMMIO io, Transaction &pipe, uint32_t master, uint
     auto status = io.read(ctl);
     if (status == ~0u || !(status & (pipeA|(1u<<17)|(1u<<21)))) return R::Idle;
     io.write(ctl, 0);
+    // Two edges may be latched before the work loop runs. Consume the
+    // second VBlank, never unrelated bits. FRMCOUNT accounts for both.
+    auto acknowledge=[&](uint32_t reg) {
+        io.write(reg,1);
+        auto queued=io.read(reg);
+        if (queued!=~0u && (queued&1)) io.write(reg,1);
+    };
     if (status&(1u<<17)) {
         auto b=io.read(0x44418);
-        if (b!=~0u && (b&1)) { io.write(0x44418,1); ++pipeB; }
+        if (b!=~0u && (b&1)) { acknowledge(0x44418); ++pipeB; }
     }
     if (status&(1u<<21)) {
         auto h=io.read(0x44478);
@@ -20,8 +27,8 @@ Panel::Result VBlank::handle(XeMMIO io, Transaction &pipe, uint32_t master, uint
     auto bits = (status&pipeA)?io.read(iir):0;
     auto result = R::Idle;
     if (bits != ~0u && (bits&1)) {
+        acknowledge(iir);
         auto frame = io.read(0x70040);
-        io.write(iir, 1);
         uint32_t delta = reset ? 1 : frame-last;
         if (delta && delta < 0x80000000 && ns && sequence <= UINT64_MAX-delta) {
             reset = false;

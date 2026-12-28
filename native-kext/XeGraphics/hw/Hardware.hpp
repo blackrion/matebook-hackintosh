@@ -2,6 +2,8 @@
 #pragma once
 #include <stdint.h>
 #ifdef KERNEL
+#include <IOKit/IOLib.h>
+#include <kern/clock.h>
 class IOService;
 class IOMemoryMap;
 #endif
@@ -16,13 +18,42 @@ struct XeMMIO {
     void write(uint32_t r, uint32_t v) const { store(ctx, r, v); }
     bool poll(uint32_t reg, uint32_t mask, uint32_t target, unsigned us) const;
 };
+// Thread-context GT waits. Keep the quick ACK path and short identity
+// handshake precise, then yield instead of burning seconds on UC loads.
+struct WaitBudget {
+    unsigned remaining;
+    unsigned spin=100;
+#ifdef KERNEL
+    unsigned limit=remaining;
+    uint64_t start=mach_absolute_time();
+#endif
+    bool next(XeMMIO io, unsigned quantum=1) {
+        if (!remaining) return false;
+        if (spin>=quantum && remaining>=quantum) {
+            spin-=quantum;
+            remaining-=quantum;
+            io.delayUS(quantum);
+            return true;
+        }
+#ifdef KERNEL
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+        if (ns/1000>=limit) return false;
+        IOSleep(1);
+#else
+        io.delayUS(remaining<1000 ? remaining:1000);
+#endif
+        remaining=remaining>1000 ? remaining-1000 : 0;
+        return true;
+    }
+};
 inline bool XeMMIO::poll(uint32_t r, uint32_t mask, uint32_t target, unsigned us) const {
+    WaitBudget wait{us};
     for (;;) {
         uint32_t v = read(r);
         if (v == ~0u) return false;
         if ((v & mask) == target) return true;
-        if (!us--) return false;
-        delayUS(1);
+        if (!wait.next(*this)) return false;
     }
 }
 

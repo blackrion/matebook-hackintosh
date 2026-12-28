@@ -104,6 +104,19 @@ static void resources() {
     css[16] = 0x463500;
     Boot b{reinterpret_cast<uint8_t *>(css),sizeof(css),0x800000,0x900000,
            0xa00000,&ct,[](void *) { ++stopped; }};
+    // Delayed completion without an interrupt source or a Family2 lock.
+    auto delayed=mmio();
+    delayed.delayUS=[](unsigned us) {
+        if (us!=1000) return;
+        ct.g2h[0]=3;
+        ct.g2h[1]=0x90001002;
+        ct.g2h[2]=ct.g2h[3]=1;
+        ct.rx.tail=4;
+    };
+    Graphics cold(delayed);
+    assert(cold.start(b) && cold.awaitPrimary() && cold.ready() && ct.rx.head==4);
+    assert(cold.stop() && stopped==1);
+    stopped=0;
     Memory memory{sim};
     XeHardwareOwner owner;
     Boot image = b;
@@ -249,6 +262,16 @@ static void display() {
     r[0x44408]=1;
     r[0x70040]=0;
     assert(irq.handle(mmio(),tx,0x10000,3*PanelMode::frameNs)==Panel::Result::Idle && irq.count()==3);
+    // A coalesced second VBlank must not look like a stuck level source.
+    auto queued=mmio();
+    queued.store=[](void *ctx,uint32_t reg,uint32_t value) {
+        Sim::write(ctx,reg,value);
+        if (reg==0x44408 && !sim.regs[0x70040]++) sim.regs[reg]|=1;
+    };
+    r[0x44200]=0x80010000;
+    r[0x44408]=5; // an unrelated bit must survive
+    irq.handle(queued,tx,0x10000,4*PanelMode::frameNs);
+    assert(r[0x44408]==4 && r[0x70040]==2);
     puts("Pipe A: PSR2, DC6 cursor exit, DC5 flip exit, 10-bit FBC blocked, IRQ latch=1 missed=0 lateFence=0");
 }
 int main() { rings(); resources(); display(); }
