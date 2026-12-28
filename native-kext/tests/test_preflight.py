@@ -45,6 +45,9 @@ class Preflight(unittest.TestCase):
         self.assertFalse(report["boot_ready"])
         caps = report["capabilities"]
         self.assertEqual(caps["max_resources"], 32)
+        self.assertEqual(caps["tile4_slots"], 3)
+        self.assertEqual(len(caps["offline_profiles"]), 3)
+        self.assertTrue(caps["program_requires_immutable_state"])
         self.assertFalse(caps["general_draw_dispatch"])
         self.assertFalse(caps["physical_handoff_verified"])
         self.assertEqual(report["contexts"], dict(observed=False, ready=False))

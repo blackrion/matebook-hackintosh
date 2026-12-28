@@ -175,6 +175,18 @@ bool AddressSpace::importPages(uint64_t address, uint32_t bytes, void *d,
     return true;
 }
 
+bool AddressSpace::importProgram(profile::Program kind,void *image,
+                                 uint64_t (*page)(void *,unsigned),uint32_t &id) {
+    id=0;
+    if (kind!=profile::Triangle && kind!=profile::VecAdd) return false;
+    unsigned bytes=kind==profile::Triangle ? 12288:4096;
+    if (!importPages(0xfe1000,bytes,image,page,id)) return false;
+    auto mapping=find(id);
+    mapping->program=kind;
+    pt.protectProgram(mapping->va,bytes);
+    return true;
+}
+
 bool AddressSpace::unbind(Mapping &m) {
     auto &va=m.va;
     auto &size=m.size;
@@ -185,6 +197,7 @@ bool AddressSpace::unbind(Mapping &m) {
         size -= chunk;
     }
     va = handle = 0;
+    m.program=profile::Data;
     return true;
 }
 
@@ -313,11 +326,13 @@ bool AddressSpace::dispatchBatch(Graphics &gpu,const Resident *list,unsigned cou
     }
     Batch batch;
     batch.primary=list[0].descriptor;
-    if (!batch.scan(data,bytes,[&](uint64_t va,bool write) {
+    if (!batch.scan(data,bytes,[&](uint64_t va,unsigned span,bool write,profile::Program program) {
         for (unsigned i=0;i<count;++i) {
             auto &m=*ranges[i];
-            if (va<m.va || va-m.va>m.size-4) continue;
-            if ((pt.entry(va)&3)!=3) return false;
+            if (va<m.va || span>m.size || va-m.va>m.size-span) continue;
+            if (m.program!=program) return false;
+            for (uint64_t page=va&~4095ull;page<va+span;page+=4096)
+                if ((pt.entry(page)&3)!=(program==profile::Data ? 3u:1u)) return false;
             if (write && i==0) batch.writes=true;
             batch.access[i]=list[i].descriptor;
             return true;

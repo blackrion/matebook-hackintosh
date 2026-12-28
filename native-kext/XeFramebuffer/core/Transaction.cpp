@@ -12,6 +12,17 @@ bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_
     return true;
 }
 
+bool Transaction::submitSurface(DptPool &dpt,DptPool::Key key,uint64_t fence,uint64_t guard) {
+    auto target=dpt.queue(key,fence);
+    if (!target) return false;
+    if (!submitTransaction(fence,target,guard,true)) {
+        dpt.cancel(fence);
+        return false;
+    }
+    pool=&dpt;
+    return true;
+}
+
 bool Transaction::produced(uint64_t fence, uint64_t ns) {
     if (!active || active != fence || programmed || ns < stamp) return false;
     auto next = sync;
@@ -31,6 +42,8 @@ Panel::Result Transaction::vblank(uint64_t seq, uint64_t ns, bool expired) {
     if (result == R::Latched) { displayed=address; programmed=false; }
     if (result == R::Restored) {
         // The old plane is live again. Never signal the failed frame.
+        if (pool && !pool->cancel(active)) return R::Fault;
+        pool=nullptr;
         sync.cancel();
         pipe = {};
         active = 0;
@@ -41,6 +54,8 @@ Panel::Result Transaction::vblank(uint64_t seq, uint64_t ns, bool expired) {
     if (!done) return active ? R::Pending : R::Idle;
     if (pipe.vblank(seq) != done || done != active) return R::Fault;
     active = 0;
+    if (pool && !pool->retire(done,displayed)) return R::Fault;
+    pool=nullptr;
     signalTransactionComplete(context, done);
     return R::Latched;
 }

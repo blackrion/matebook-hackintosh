@@ -15,6 +15,7 @@ public:
         uint32_t tail=0, last=0;
         const void *access[XeMaxResources]{};
         unsigned waitingOn=capacity;
+        bool primaryWrite=false;
         Kind kind=Render;
         State state=Free;
     };

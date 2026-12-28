@@ -2,6 +2,7 @@
 #include "Board.hpp"
 #include "Contexts.inc"
 #include "Batch.inc"
+#include "Dpt.inc"
 static void dirtyIRQ() {
     Sim sim;
     auto &r=sim.regs;
@@ -32,6 +33,8 @@ static void dirtyIRQ() {
 int main(int argc,char **argv) {
     dirtyIRQ();
     layouts();
+    poolLimits();
+    if (getenv("XE_BATCH_FIXTURES")) { Board batchBoard; batchBoard.run(nullptr,encoded); }
     Board admissionBoard; admissionBoard.run(nullptr,batches);
     Board sharedBoard; sharedBoard.run(nullptr,handoff);
     Board flips; flips.run(nullptr,isolatedFlips);

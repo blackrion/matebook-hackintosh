@@ -61,7 +61,6 @@ done
 export XE_GUC_CSS
 expected=$(awk '/i915\/mtl_guc_70.bin/{print $1}' ../intelxe-mtl/firmware/probe-guc.sha256)
 [[ $(shasum -a 256 "$XE_GUC_CSS" | cut -d' ' -f1) == "$expected" ]]
-host_tests "$mode_host"
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
 source scripts/compiler.sh
 xxd -i < build/msaa4x.metallib > build/resolve.inc
@@ -75,6 +74,8 @@ for layout in HDR Quartz MSAA GLASS VOLUME GRAPH; do
 done
 spawn "${compile_c[@]}" "${flags[@]}" -fobjc-arc "${includes[@]}" -Ibuild -c XeMTLDriver/XeMTLDevice.m -o build/XeMTLDevice.o
 drain
+source scripts/encode_batches.sh
+XE_BATCH_FIXTURES=1 host_tests "$mode_host"
 objects+=(build/XeTransport.o build/IOAccel.o)
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"

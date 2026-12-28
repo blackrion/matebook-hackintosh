@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "../XeMTLDriver/Surface.h"
+#include "../XeGraphics/core/SurfaceExchange.hpp"
 
 static void layouts() {
     for (unsigned f:{XeBGRA8,XeRGB10A2,XeNV12,XeP010}) {
@@ -81,15 +81,14 @@ static void handoff(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
     auto &ws=*owner.clientSpace(0), &app=*owner.clientSpace(1), &bad=*owner.clientSpace(2);
     ws.display=true;
     Continuous d(b,gpu,ws);
-    SharedTile tiles[3]{};
+    SharedTile tiles[200]{};
     assert(app.open(5) && app.open(6) && bad.open(5) && bad.open(6));
-    for (unsigned i=0;i<3;++i) {
-        auto &t=tiles[i];
-        t.pa=0x200000000ull+i*0x2000000;
-        assert(ws.remove(d.block.group[0].ids[i]));
-        assert(app.root()!=ws.root() && t.writer.prepare(app,&t,0x10000000+i*0x2000000,pixelBytes,t.pages()) &&
-            t.reader.prepare(ws,&t,(i+1)*0x2000000,pixelBytes,t.pages()));
-    }
+    for (unsigned i=0;i<3;++i) assert(ws.remove(d.block.group[0].ids[i]));
+    auto pool=b.boot.leaseSurfaces();
+    assert(pool && !b.boot.scanout());
+    SurfaceExchange exchange(*pool,gpu);
+    XeSurfaceLayout layout{XeRGB10A2,1,1,2880,1920,pixelBytes,{{2880,1920,4,11520,0}}};
+    for (unsigned i=0;i<200;++i) tiles[i].pa=0x300000000ull+uint64_t(i)*0x2000000;
     Resident hang{0,&bad};
     assert(bad.bind(0x400000,0x800000,65536,hang.id));
     XeInlineBatch compute{XeInlineMI,36,XeMICompute,0,{XeMIStore,0x400000,0,7,XeMIEnd}};
@@ -106,26 +105,36 @@ static void handoff(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
             assert(gpu.sleep() && gpu.resume(owner.boot,owner.space->root()) && gpu.guc.receive() && gpu.activate());
             d.vbl.rebase();
         }
-        unsigned i=(n-1)%3;
+        unsigned i=(n-1)%200;
         auto &t=tiles[i];
-        uint32_t va=0x10000000+i*0x2000000;
+        uint32_t va=0x10000000;
+        assert(!t.refs && app.root()!=ws.root() && t.writer.prepare(app,&t,va,pixelBytes,t.pages()));
         Resident producer{t.writer.handle(&t),&t};
-        Resident consumer[]={{t.reader.handle(&t),&t},{d.block.group[0].ids[3],&d}};
+
         XeInlineBatch write{XeInlineMI,36,XeMIRender,0,{XeMIStore,va,0,n,XeMIEnd}};
-        XeInlineBatch read{XeInlineMI,40,XeMIRender,0,{XeMIMove,0x400000,0,(i+1)*0x2000000,0,XeMIEnd}};
+        XeInlineBatch read{XeInlineMI,40,XeMIRender,0,{XeMIMove,0x400000,0,0x2000000,0,XeMIEnd}};
         assert(app.dispatchBatch(gpu,&producer,1,&write,write.bytes,nullptr,stageBatch));
+        DptPool::Key key{i+1,app.inFlight()};
+        auto target=exchange.publish(app,key,layout,t.pages());
+        assert(target && !exchange.publish(app,key,layout,t.pages()));
+        assert(!exchange.import(ws,key,&bad,0x2000000,t.reader));
+        assert(!exchange.import(ws,{key.id,key.fence+1},&t,0x2000000,t.reader));
+        assert(exchange.import(ws,key,&t,0x2000000,t.reader));
+        Resident consumer[]={{t.reader.handle(&t),&t},{d.block.group[0].ids[3],&d}};
         write.words[3]=~0u;
         assert(ws.dispatchBatch(gpu,consumer,2,&read,read.bytes,nullptr,stageBatch));
         auto fence=ws.inFlight();
         assert(gpu.clients->slots[ws.lane].waitingOn==unsigned(app.lane));
-        auto target=b.boot.scanout(i);
-        assert(target && d.pipe.submitTransaction(fence,target,500,true));
-        if (n>1197) assert(t.writer.complete(&t) && t.reader.complete(&t));
-        assert(t.refs==2 && !ws.complete(gpu,fence));
+        assert(!exchange.flip(ws,{key.id,key.fence+1},d.pipe,500));
+        assert(exchange.flip(ws,key,d.pipe,500));
+        assert(!pool->retire(fence+1,target) && !pool->retire(fence,target+65536));
+        assert(t.writer.complete(&t) && t.reader.complete(&t));
+        assert(pool->release(key) && pool->release(key) && !pool->release(key));
+        assert(t.refs==3 && !ws.complete(gpu,fence));
         auto store=ring(app.lane,64), wait=ring(ws.lane,96);
-        auto dpt=static_cast<uint64_t *>(b.allocs[3].cpu)+i*8192;
+        auto dpt=static_cast<uint64_t *>(b.allocs[3].cpu)+(target-b.w.address(DPT))/8;
         assert(store[0]==XeMIStore && store[1]==va && store[3]==n &&
-            app.entry(va)==ws.entry((i+1)*0x2000000) && (dpt[0]&((1ull<<46)-page))==t.pa);
+            app.entry(va)==ws.entry(0x2000000) && (dpt[0]&((1ull<<46)-page))==t.pa);
         assert(wait[0]==0x0e40c003 && wait[1]==app.inFlight() &&
             wait[2]==b.w.address(StampPage)+Contexts::stamp(app.lane) && !wait[3] && !wait[4]);
         auto &observed=d.words[(wait[2]-b.w.address(StampPage))/4];
@@ -137,10 +146,10 @@ static void handoff(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
         assert(app.complete(gpu,app.inFlight()));
         assert(!gpu.clients->available(unsigned(app.lane)));
         t.writer.reap();
-        assert(t.refs==(n>1197 ? 1u:2u));
+        assert(t.refs==2);
         // Virtual GPU consumes the semaphore and executes the following stamp.
         auto move=wait+5;
-        assert(move[0]==XeMIMove && move[1]==0x400000 && ws.entry(move[3])==ws.entry((i+1)*0x2000000));
+        assert(move[0]==XeMIMove && move[1]==0x400000 && ws.entry(move[3])==ws.entry(0x2000000));
         auto stamp=ring(ws.lane,32);
         d.words[(stamp[2]-b.w.address(StampPage))/4]=stamp[4];
         auto &r=b.regs;
@@ -148,13 +157,122 @@ static void handoff(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
         assert(interrupt(b.mmio(),gpu,ws,d.events) && d.retired==fence && r[0x7019c]==target);
         assert(gpu.clients->available(unsigned(app.lane)));
         t.reader.reap();
-        assert(t.refs==(n>1197 ? 0u:2u));
+        assert(t.refs==1);
         r[0x701ac]=target;
         d.blank();
-        assert(d.done==fence && d.pipe.scanout()==target);
+        assert(d.done==fence && d.pipe.scanout()==target && t.refs==1 && pool->count()==1);
+        assert(!tiles[(i+199)%200].refs);
     }
     auto stats=d.pipe.stats();
     assert(stats.latched==1200 && !stats.missed && !stats.lateFence && !stats.skipped && !stats.phaseErrorNs);
     assert(b.boot.handBack() && bad.close(gpu) && app.close(gpu) && ws.close(gpu));
-    puts("1200/1200 simulated Tile4 handoffs, 120 Hz, 0 missed/late/skipped, CCS hang isolated, sleep/resume, 0 pins");
+    assert(!pool->count());
+    for (auto &t:tiles) assert(!t.refs && t.pixel);
+    for (unsigned i=0;i<3*8192;++i) assert(!static_cast<uint64_t *>(b.allocs[3].cpu)[i]);
+    puts("200 surfaces / 3 DPT slots: 1200/1200 simulated Tile4 handoffs, 120 Hz, 0 missed/late/skipped, CCS hang isolated, sleep/resume, 0 pins");
+}
+
+static void encoded(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
+    unsigned rejected=0;
+    Resident resources[3][5]{};
+    std::vector<uint8_t> images[3];
+    uint64_t sync[3]{},programs[3]{};
+    auto phys=[](void *p,unsigned off) { return *static_cast<uint64_t *>(p)+off; };
+    auto &foreign=*owner.clientSpace(4);
+    uint32_t id=0;
+    assert(foreign.open(5) && foreign.open(6) && foreign.bind(0x4000000,0x7000000,0x40000,id));
+    b.deferWrites=true;
+    for (unsigned engine:{XeMIRender,XeMICompute,XeMICopy}) {
+        auto &as=*owner.clientSpace(engine+1);
+        assert(as.open(5) && as.open(6));
+        auto r=resources[engine];
+        unsigned base=0x1000000*(engine+1);
+        for (unsigned i=0;i<3;++i) {
+            r[i].descriptor=r+i;
+            assert(as.bind(0x1100000+i*0x1000000,base+i*0x40000,0x40000,r[i].id));
+        }
+        sync[engine]=base+0x100000;
+        programs[engine]=base+0x200000;
+        r[3].descriptor=sync+engine;
+        assert(as.importPages(0xfe4000,page,sync+engine,phys,r[3].id));
+        const char *paths[]={"build/triangle.dw","build/vector.dw","build/copy.dw"};
+        std::ifstream input(paths[engine],std::ios::binary);
+        XeInlineBatch cmd{XeInlineMI,0,engine,0,{}};
+        input.read(reinterpret_cast<char *>(cmd.words),sizeof(cmd.words));
+        assert(input.eof() && input.gcount()>4 && input.gcount()%4==0);
+        unsigned n=unsigned(input.gcount())/4;
+        cmd.bytes=16+4*n;
+        auto &image=images[engine];
+        unsigned bindings=engine==XeMICopy ? 4:5;
+        if (engine!=XeMICopy) {
+            bool render=engine==XeMIRender;
+            std::ifstream state(render ? "build/triangle.state":"build/vector.state",std::ios::binary);
+            image.resize(render ? 3*page:page);
+            assert(state.read(reinterpret_cast<char *>(image.data()),image.size()));
+            if (render) {
+                uint64_t target=0;
+                memcpy(&target,image.data()+2*page+128+32,sizeof(target));
+                assert(target==0x1100000);
+            }
+            r[4].descriptor=image.data();
+            assert(as.importProgram(render ? profile::Triangle:profile::VecAdd,
+                                    programs+engine,phys,r[4].id));
+            assert((as.entry(0xfe1000)&3)==1);
+        }
+        auto submit=[&](unsigned count) {
+            return as.dispatchBatch(gpu,r,count,&cmd,cmd.bytes,nullptr,stageBatch);
+        };
+        auto prior=as.lane;
+        auto registrations=b.registrations.size();
+        auto deny=[&](unsigned count=0) {
+            assert(!submit(count ? count:bindings) && !as.inFlight() && as.lane==prior && b.registrations.size()==registrations);
+            ++rejected;
+        };
+        auto good=cmd;
+        for (unsigned i=0;i<n;++i) {
+            cmd.words[i]^=1;
+            deny();
+            cmd=good;
+        }
+        for (unsigned i=2;i<n;++i) {
+            cmd.bytes=16+4*i;
+            cmd.words[i-1]=XeMIEnd;
+            deny();
+            cmd=good;
+        }
+        cmd.words[0]=0x11000001; deny();
+        cmd=good; cmd.engine=engine==XeMICopy ? XeMIRender:XeMICopy; deny();
+        if (engine==XeMIRender) { cmd.engine=XeMICompute; deny(); }
+        cmd=good; deny(3);
+        if (engine!=XeMICopy) {
+            deny(4);
+            cmd={XeInlineMI,36,XeMIRender,0,{XeMIStore,0xfe1000,0,7,XeMIEnd}};
+            deny();
+            cmd=good;
+        }
+        if (engine!=XeMIRender) {
+            unsigned index=engine==XeMICopy ? 9:60;
+            cmd.words[index]=0x4000000; deny();
+            cmd.words[index]=0x113f000; deny();
+            cmd=good;
+        }
+        assert(submit(bindings));
+        auto &slot=gpu.clients->slots[as.lane];
+        auto ring=static_cast<uint32_t *>(b.allocs[11].cpu)+page+as.lane*Contexts::stride/4;
+        unsigned size=((n-1+7)&~7u)*4;
+        auto start=(slot.tail+ringBytes-size-32)%ringBytes;
+        assert(!memcmp(ring+start/4,good.words,(n-1)*4));
+        assert(!as.complete(gpu,as.inFlight()));
+    }
+    assert(b.registrations.size()==3);
+    for (unsigned engine:{XeMICopy,XeMICompute,XeMIRender}) {
+        auto &as=*owner.clientSpace(engine+1);
+        auto fence=as.inFlight();
+        static_cast<uint32_t *>(b.boot.stamps().cpu)[Contexts::stamp(as.lane)/4]=uint32_t(fence);
+        assert(as.complete(gpu,fence));
+        if (engine!=XeMICopy) assert(as.remove(resources[engine][4].id) && !as.entry(0xfe1000));
+        assert(as.close(gpu) && as.tables()==1);
+    }
+    assert(foreign.close(gpu) && foreign.tables()==1);
+    printf("XeMTLDriver -> GuC 3/3, %u/%u invalid packets rejected before publication\n",rejected,rejected);
 }

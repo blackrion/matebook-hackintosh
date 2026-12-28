@@ -2,6 +2,7 @@
 #pragma once
 #include "MTL.hpp"
 #include "Diag.hpp"
+#include "../../XeFramebuffer/core/DptPool.hpp"
 #include "../../XeFramebuffer/hw/GOP.hpp"
 namespace xe::mtl {
 // Serialized exclusive lease. The caller retains the scanout until a different
@@ -12,6 +13,8 @@ class GuCBoot {
     XeMMIO io{};
     Allocator memory{};
     Block blocks[Count]{};
+    DptPool dynamic;
+    bool leased=false;
     unsigned surfaces=0;
     uint32_t priv=0, upload=0, tails[3]{};
     uint64_t root=0;
@@ -59,8 +62,17 @@ public:
     }
     bool quarantined() const { return unsafe; }
     bool addSurface(Block pixels);
+    // Exclusive conversion after the boot scanout has been handed back.
+    // The owner has drained all static users before calling this method.
+    DptPool *leaseSurfaces() {
+        if (unsafe || leased || !active || surfaces!=DptPool::capacity || !original.stride ||
+            !handBack() || !dynamic.attach(blocks[DPT].cpu,unsigned(blocks[DPT].length),
+                                          window.address(DPT))) return nullptr;
+        leased=true;
+        return &dynamic;
+    }
     uint32_t scanout(unsigned index=0) const {
-        return active && !unsafe && index<surfaces ? window.address(DPT)+index*65536 : 0;
+        return active && !unsafe && !leased && index<surfaces ? window.address(DPT)+index*65536 : 0;
     }
     Block stamps() const { return blocks[StampPage]; }
     uint64_t stage(uint64_t pml4,uint64_t token,Recovery::Engine engine=Recovery::RCS0);

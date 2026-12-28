@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "../../XeMTLDriver/Segment.h"
+#include "Profiles.hpp"
 
 namespace xe {
 // Device gate held throughout admission and publication. Never execute a
@@ -21,6 +21,9 @@ class Batch {
         length=unsigned(bytes/4)-5;
         auto w=packet.words;
         if (w[length]!=XeMIEnd) return false;
+        if (length && w[0]!=XeMIStore && w[0]!=XeMIMove && w[0])
+            return profile::scan(packet,length,resolve);
+        if (length>=XeMaxMIWords) return false;
         for (unsigned i=0;i<length;) {
             auto op=w[i];
             if (!op) { ++i; continue; }
@@ -29,7 +32,7 @@ class Batch {
             if (!n || n>length-i) return false;
             for (unsigned j=1;j<n-1;j+=2) {
                 uint64_t va=w[i+j] | (uint64_t(w[i+j+1])<<32);
-                if ((va&3) || !resolve(va,j==1)) return false;
+                if ((va&3) || !resolve(va,4,j==1,profile::Data)) return false;
             }
             i+=n;
         }

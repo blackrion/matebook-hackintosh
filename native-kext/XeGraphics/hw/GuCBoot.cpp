@@ -11,7 +11,7 @@ bool GuCBoot::reserve(Slot s, unsigned bytes) {
     return true;
 }
 bool GuCBoot::addSurface(Block pixels) {
-    if (active || unsafe || surfaces>=3 || !blocks[DPT].cpu) return false;
+    if (active || unsafe || leased || surfaces>=3 || !blocks[DPT].cpu) return false;
     Block table=blocks[DPT];
     table.cpu=static_cast<uint8_t *>(table.cpu)+surfaces*65536;
     table.length=dptBytes;
@@ -138,7 +138,8 @@ bool GuCBoot::protect(const GOP &g) {
 bool GuCBoot::handBack() {
     if (!original.stride) return true;
     auto target=io.read(0x7019c), live=io.read(0x701ac);
-    if (target==original.surface && live==target) return true;
+    if (target==original.surface && live==target)
+        return !leased || dynamic.handBack(target,live);
     bool ours=false,known=live==original.surface;
     for (unsigned i=0;i<surfaces;i++) {
         ours|=target==window.address(DPT)+i*65536;
@@ -154,7 +155,8 @@ bool GuCBoot::handBack() {
     io.write(0x701cc,color);
     io.write(0x70180,original.ctl);
     io.write(0x7019c,original.surface);
-    return io.read(0x7019c)==original.surface && io.poll(0x701ac,~0u,original.surface,50000);
+    return io.read(0x7019c)==original.surface && io.poll(0x701ac,~0u,original.surface,50000) &&
+           (!leased || dynamic.handBack(original.surface,original.surface));
 }
 bool GuCBoot::stop() {
     if (unsafe || !active) return !unsafe;
@@ -178,7 +180,8 @@ bool GuCBoot::stop() {
     return !unsafe;
 }
 bool GuCBoot::release() {
-    if (unsafe || active || blocks[CSS].ref || blocks[CT].ref) return false;
+    if (unsafe || active || blocks[CSS].ref || blocks[CT].ref || !dynamic.detach()) return false;
+    leased=false;
     for (unsigned i=Count;i>ADS;--i) {
         auto &b=blocks[i-1];
         if (b.ref) memory.drop(memory.ctx,b);

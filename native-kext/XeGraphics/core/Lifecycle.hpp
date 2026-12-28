@@ -95,7 +95,7 @@ class AddressSpace {
     PPGTT pt;
     Session session;
     Scheduler scheduler{admission};
-    struct Mapping { uint64_t va, handle; uint32_t size; } mappings[32]{};
+    struct Mapping { uint64_t va, handle; uint32_t size; profile::Program program; } mappings[32]{};
     uint64_t pending = 0, token = 0;
     Mapping *find(uint64_t id) {
         for (auto &m:mappings) if (m.handle==id) return &m;
@@ -115,6 +115,9 @@ public:
     bool open(unsigned type) { return pt.tables() && session.open(type); }
     bool bind(uint64_t address, uint64_t backing, uint32_t bytes, uint32_t &id);
     bool importPages(uint64_t address, uint32_t bytes, void *, uint64_t (*)(void *, unsigned), uint32_t &);
+    // Provider-only. The caller owns a private validated image without any
+    // writable aliases until unmap. Never infer trust from a submission list.
+    bool importProgram(profile::Program,void *,uint64_t (*)(void *,unsigned),uint32_t &);
     bool remove(uint32_t id);
     bool createShmem(uint32_t bytes);
     bool notify();

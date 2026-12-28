@@ -47,6 +47,16 @@ bool PPGTT::map(uint64_t va, uint64_t pa, unsigned bytes) {
     return true;
 }
 
+// Only for newly imported 4 KiB leaves before the first publication.
+void PPGTT::protectProgram(uint64_t va,unsigned bytes) {
+    for (unsigned i=0;i<bytes;i+=page) {
+        unsigned table=0;
+        for (unsigned level=3;level;--level)
+            table=child(pool[table].slot[index(va+i,level)]);
+        pool[table].slot[index(va+i,0)]&=~2ull;
+    }
+}
+
 bool PPGTT::unmap(uint64_t va, unsigned bytes) {
     if (!used || !valid(va, bytes)) return false;
     unsigned path[4] = {};

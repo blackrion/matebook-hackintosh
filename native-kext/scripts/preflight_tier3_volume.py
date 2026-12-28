@@ -147,10 +147,12 @@ def audit(stage, minimum):
         check("va", lambda: discovery(stage))
     capabilities = dict(evidence="offline model and ABI checks only",
                         engines=["RCS0", "CCS0", "BCS0"], max_resources=32,
-                        inline_mi_max_dwords=128, command_snapshot=True,
+                        inline_mi_max_dwords=128, inline_profile_max_dwords=256, command_snapshot=True,
+                        offline_profiles=["RCS0 triangle", "CCS0/RCS0 vec_add", "BCS0 XY_BLOCK_COPY_BLT"],
+                        program_requires_immutable_state=True, tile4_slots=3, tile4_max=[2880, 1920],
                         allowed=["MI_NOOP", "MI_STORE_DATA_IMM", "MI_COPY_MEM_MEM", "MI_BATCH_BUFFER_END"],
                         general_draw_dispatch=False, surface_layouts=["BGRA8", "RGB10A2", "NV12", "P010"],
-                        tile4_handoff="shared descriptor, GPU wait, provider-owned DPT only",
+                        tile4_handoff="offline IOSurfaceID + authorized descriptor, GPU wait, dynamic DPT retirement",
                         physical_handoff_verified=False)
     return dict(contexts=context_status(), capabilities=capabilities, dry_run=True, offline_ok=not errors, boot_ready=False, minimum_bytes=minimum,
                 stage=str(stage), checks=results, errors=errors, auxkc_pending=AUX,

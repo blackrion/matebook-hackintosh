@@ -19,6 +19,8 @@ public:
 private:
     // MTL PAT index 3 (WB 1-way coherent), present, writable. PS64
     // is a hint on all 16 adjacent leaves, never a large PDE.
+    friend class AddressSpace;
+    void protectProgram(uint64_t,unsigned);
     static constexpr uint64_t flags = (3ULL << 3) | 3, ps64 = 1ULL << 8;
     struct Table { uint64_t slot[512]; };
     static_assert(sizeof(Table) == page);

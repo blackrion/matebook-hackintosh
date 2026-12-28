@@ -105,6 +105,7 @@ bool Contexts::submit(unsigned i,uint64_t owner,uint64_t token,const Batch *batc
         }
         __builtin_memcpy(dst,batch->packet.words,batch->length*4);
         s.tail=(s.tail+bytes)%mtl::ringBytes;
+        s.primaryWrite=batch->writes;
         __builtin_memcpy(s.access,batch->access,sizeof(s.access));
     }
     uint32_t packet[]={0x04000001,0x10400002,pageVA+stamp(i),0,uint32_t(token),0x01000000,0x02800000,0};
@@ -126,6 +127,7 @@ bool Contexts::retire(unsigned i,uint64_t owner,uint64_t token) {
     if (s.owner!=owner || s.state!=Running || token!=s.last ||
         __atomic_load_n(word(i),__ATOMIC_ACQUIRE)!=token) return false;
     s.state=Ready;
+    s.primaryWrite=false;
     __builtin_memset(s.access,0,sizeof(s.access));
     s.waitingOn=capacity;
     return true;
@@ -146,6 +148,7 @@ bool Contexts::revoke(unsigned i,uint64_t owner,bool fault) {
     if (!fault) { s={}; return true; }
     graphicsCounters.add(Counters::reset);
     if (s.kind!=Display) graphicsCounters.add(Counters::banned_clients);
+    s.primaryWrite=false;
     __builtin_memset(s.access,0,sizeof(s.access));
     s.waitingOn=capacity;
     ++s.resets;
