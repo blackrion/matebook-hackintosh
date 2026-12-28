@@ -68,6 +68,8 @@ if [[ -n ${INTEL_MEDIA_SRC:-} ]]; then
     cmp "$out/intel_encode.bin" "$out/encode.bin"
     echo 'Intel Xe_LPM_plus AVC PAK 84/84 HEVC Main 122/122 Main10 122/122 DWORD PASS'
     "$out/intel_layout" > "$out/intel_layout.bin"
+    "$out/intel_layout" color > "$out/intel_color.bin"
+    echo "0c8adcf6e5627462c400bd8c05f5ab2df687728f8976006c6f439ab34b8c344e  $out/intel_color.bin" | shasum -a 256 -c -
     cmp "$out/intel_layout.bin" "$out/layout.bin"
     echo 'Intel Xe_LPM_plus AVP 325/325 x2 VEBOX 44/44 x6 DWORD PASS'
     "$out/intel_hcp" > "$out/intel.bin"

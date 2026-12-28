@@ -1,5 +1,11 @@
 # Phase C5 · 普通 AVD 工厂与 B6 离线复验
 
+## VECS0 离线色彩转换
+
+`native-media/scripts/verify_vecs.sh` 离线验证两组 Tile4 输入输出。NV12 → BGRA8 和 P010 → RGB10A2 均可选 BT.709、BT.2020 有限范围转全范围。基址对齐 4 KiB，行距对齐 128 字节，Y、UV 分别向上补齐 32 行。只支持无压缩、不重叠的合成地址。格式表仅供组包测试，不向系统发布能力。
+
+每组含 21 字 VEBOX_STATE、两个 9 字 SURFACE_STATE 和 27 字 VEB_DI_IECP。另有 133 字 IECP 页镜像，DW73–84 是 CSC，未启用的块置零。同格式 TILING_CONVERT 沿用原测试。审查包的 vecs.bin 依次保存 NV12、P010，每组先 709 再 2020。指定 INTEL_MEDIA_SRC 执行全套离线入口，可用 Intel 结构重建固定摘要。逐位拒绝测试验证包完整性，独立结构对照验证位域布局。矩阵参数、通道顺序、硬件缓存策略及像素结果仍待真机签收。禁止提交这些片段，DW51 bit 0 保持 Level A。
+
 `native-media/scripts/build_stage2_media.sh --fast` 只做媒体宿主静态审计和 AVD 的 ASan/UBSan 离线验证。全套离线入口为 `native-media/scripts/verify_stage2l.sh --offline`，用 `MESA_SRC` 指定 Mesa 源码。
 
 下文返回 2 的记录对应旧版门禁。当前 `audit_media.sh` 独立检查直接链接和未定义符号，离线用 `--audit-load` 在打开设备前退出，对比空 IOKit 进程与媒体宿主的启动映像。真机另查运行时映像。仅新增映像写入 `additional.hits` 并触发退出码 2。系统传递映射仍记录在两份 hits 中。运行 `native-media/scripts/test_audit_media.sh` 检查正反例。缺少 `dispatch_faults` 仍阻断真机验证。

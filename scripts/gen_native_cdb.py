@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DB = ROOT / "compile_commands.json"
+DB = Path(os.getenv("HACKTION_NATIVE_CDB", ROOT / "compile_commands.json"))
 MODULES = ("native-input", "native-platform", "native-kext", "native-metal", "native-media")
 CPP = (".cpp", ".cc", ".cxx", ".C")
 UAPI = "intelxe-mtl/kernel/IntelXe/uapi"
@@ -206,7 +206,7 @@ def generate(check=False, fast=False, modules=MODULES):
         if not DB.exists() or DB.read_text() != data:
             raise SystemExit("stale compile_commands.json: run scripts/gen_native_cdb.py")
     elif not DB.exists() or DB.read_text() != data:
-        with tempfile.NamedTemporaryFile("w", dir=ROOT, delete=False) as f:
+        with tempfile.NamedTemporaryFile("w", dir=DB.parent, delete=False) as f:
             f.write(data)
         os.replace(f.name, DB)
     print(f"{len(entries)} compile commands ({sum(1 for _ in sources())} native)")

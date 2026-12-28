@@ -134,5 +134,33 @@ class NativeAstLint(unittest.TestCase):
             self.assertIn("ast-grep", report["reason"])
 
 
+class ParallelDiscovery(unittest.TestCase):
+    def test_isolation_counts_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run():
+                return subprocess.run([sys.executable, "-B", str(ROOT/"scripts/run_repo_tests_fast.py"),
+                                       "-s", tmp, "-j", "2"], capture_output=True, text=True)
+            root = Path(tmp)
+            self.assertNotEqual(run().returncode, 0)
+            for name in ("a", "b"):
+                (root/f"test_{name}.py").write_text("""import unittest
+class Example(unittest.TestCase):
+    def test_ok(self): pass
+    def test_skip(self): self.skipTest('skip')
+""")
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("discovered=4 total=4 passed=2 skipped=2", result.stdout)
+            with (root/"test_a.py").open("a") as f:
+                f.write("    def test_fail(self): self.fail('diagnostic')\n")
+            result = run()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("failed=1", result.stdout)
+            self.assertIn("diagnostic", result.stderr)
+            (root/"test_a.py").write_text("raise ImportError('broken')")
+            self.assertNotEqual(run().returncode, 0)
+            self.assertFalse((root/"__pycache__").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

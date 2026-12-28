@@ -28,7 +28,7 @@ LIMITS = {"platform": "未验证逐核 HWP、供电通知及睡醒，保留 EC�
           "input": "要求 LPSS 禁用，禁止部署，已内建 i8042 和 MT2 0x44 输出，未验证触控及键盘传输",
           "media": "临时路径未获信任，未验证系统发现、硬件解码"}
 IMPORT_MAPS = ("XeGraphics.imports.tsv", "XeFramebuffer.imports.tsv")
-MEDIA = "Discovery.md discovery.txt build.log signature.txt exports.txt deps.txt imports.txt offline.txt factory.txt contract.txt".split()
+MEDIA = "Discovery.md discovery.txt build.log signature.txt exports.txt deps.txt imports.txt offline.txt factory.txt contract.txt vecs.bin vecs.txt".split()
 KPI = ["System.kext/PlugIns/"+n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
 GRAPHICS = [provider for provider in KPI if not provider.endswith("/BSDKernel")] + ["IOGraphicsFamily", "IOPCIFamily"]
 PROVIDERS = {

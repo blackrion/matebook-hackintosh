@@ -2,6 +2,7 @@
 // Test only. Build against intel/media-driver 8d86c52. Static storage zeros
 // reserved arrays that the generated constructors leave untouched.
 #include <cstdio>
+#include <cstddef>
 #include <initializer_list>
 #include <cstdlib>
 #include <cstring>
@@ -18,7 +19,54 @@ template<class Packet> static void emit(const Packet &p) {
     if (std::fwrite(&p, sizeof p, 1, stdout) != 1) std::exit(1);
 }
 
-int main() {
+// Compare command constructors and the CSC substate against Intel field layouts.
+// Inactive IECP blocks are zero in this offline model.
+static int color() {
+    for (unsigned ten : {0u,1u}) for (unsigned wide : {0u,1u}) {
+        E::VEBOX_STATE_CMD state{};
+        state.DW1.SinglePipeEnable = state.DW1.GlobalIecpEnable = 1;
+        state.DW4.IecpStatePointerLow = 3;
+        state.DW5.IecpStatePointerHigh = 3;
+        emit(state);
+        for (unsigned i : {0u,1u}) {
+            E::VEBOX_SURFACE_STATE_CMD s{};
+            s.DW1.SurfaceIdentification = i;
+            s.DW2.Width = 1919;
+            s.DW2.Height = 1079;
+            s.DW3.TileMode = s.TILE_MODE_TILEF;
+            s.DW3.SurfaceFormat = i ? (ten ? s.SURFACE_FORMAT_R10G10B10A2UNORMR10G10B10A2UNORMSRGB :
+                                        s.SURFACE_FORMAT_B8G8R8A8UNORM) :
+                                      (ten ? s.SURFACE_FORMAT_PLANAR42016 : s.SURFACE_FORMAT_PLANAR4208);
+            s.DW3.InterleaveChroma = !i;
+            s.DW3.SurfacePitch = s.DW7.DerivedSurfacePitch = i ? 7679 : (ten ? 3839 : 1919);
+            s.DW4.YOffsetForU = i ? 0 : 1088;
+            emit(s);
+        }
+        E::VEB_DI_IECP_CMD di{};
+        di.DW1.EndingX = di.DW24.OutputEndingX = 1919;
+        di.DW26.EndingY = 1079;
+        di.DW2.CurrentFrameInputAddress = di.DW3.CurrentFrameInputAddressHigh = 1;
+        di.DW12.CurrentFrameOutputAddress = di.DW13.CurrentFrameOutputAddressHigh = 2;
+        emit(di);
+        E::VEBOX_CSC_STATE_CMD c{};
+        c.DW0.TransformEnable = 1;
+        c.DW0.C0 = c.DW3.C3 = c.DW6.C6 = wide ? 76607 : 76309;
+        c.DW2.C2 = wide ? 110443 : 117489;
+        c.DW4.C4 = (wide ? -12325 : -13975) & 0x7ffff;
+        c.DW5.C5 = (wide ? -42793 : -34925) & 0x7ffff;
+        c.DW7.C7 = wide ? 140911 : 138438;
+        c.DW8.C8 = 0;
+        c.DW9.OffsetIn1 = 0xf800;
+        c.DW10.OffsetIn2 = c.DW11.OffsetIn3 = 0xc000;
+        uint32_t page[E::VEBOX_IECP_STATE_CMD::dwSize] = {};
+        std::memcpy(reinterpret_cast<char *>(page)+offsetof(E::VEBOX_IECP_STATE_CMD,CscState),&c,sizeof c);
+        if (std::fwrite(page,sizeof page,1,stdout) != 1) return 1;
+    }
+    return std::fflush(stdout) != 0;
+}
+
+int main(int argc, char **) {
+    if (argc == 2) return color();
     constexpr uint64_t page = 0x100000;
     static A::AVP_PIPE_MODE_SELECT_CMD mode;
     static A::AVP_SURFACE_STATE_CMD surface;

@@ -80,7 +80,7 @@ class Stage(unittest.TestCase):
 
     def test_media_factory_evidence_is_required_and_hashed(self):
         manifest(self.media, "media")
-        for name in ("factory.txt", "contract.txt"):
+        for name in ("factory.txt", "contract.txt", "vecs.bin", "vecs.txt"):
             path = self.media/name
             original = path.read_bytes()
             path.write_bytes(b"changed")
