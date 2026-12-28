@@ -61,7 +61,8 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
         frame.changes|=3;
     }
     const bool emit=sink.mode==EventSink::Mode::mt2 || frame.count || frame.changes || button;
-    if (emit && !sink.emit(sink.context,frame))
+    deliveryFailed=emit && !sink.emit(sink.context,frame);
+    if (deliveryFailed)
         return false; // keep last delivered state for a retry
     for (unsigned i=0; i<touches; ++i)
         previous[frame.children[i].index-1]=frame.children[i];
@@ -73,6 +74,9 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
 }
 
 bool MtAdapter::release() {
+    // Power-on precedes HID publication. Only flush outstanding state,
+    // including a partially delivered mouse/path pair.
+    if (!active && !button && !pending && !deliveryFailed) return true;
     Gxtp7863Report empty{};
     empty.scan=lastScan;
     return send(empty,lastUs);

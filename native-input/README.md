@@ -1,8 +1,8 @@
-# FLMHTouchpad + FLMHKeyboard · Stage 4g
+# FLMHTouchpad + FLMHKeyboard · Phase A1
 
 MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链接依赖。**原始 PTP 自动接管未成立**。现役设备依靠转换层，不能据此卸载现有驱动。
 
-[LPSS / GPIO 映射与证据分层](hw/Mapping.md) 记录 BAR0、Community、组内位、所有权门禁与公开规格来源。默认 `FLMH_INPUT_ALLOW_START=0` 直接拒绝启动。隔离的 1 产物仅供审查，禁止部署。
+[LPSS / GPIO 映射与证据分层](hw/Mapping.md) 记录 BAR0、Community、组内位、所有权门禁与公开规格来源。默认 `FLMH_INPUT_ALLOW_START=0` 直接拒绝启动。START=1 仅供机主审查后在独立 U 盘实验。
 
 [键盘、热键、背光、UVC 与环境光接管盘点](hw/Peripherals.md) 区分现役绑定和待验证功能。
 
@@ -24,7 +24,7 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链
 
 成功上报非修饰键首次按下后，键盘仅向 FLMHLpss 发送单调微秒时间，不传键值。触控板用原子最大值防止乱序覆盖。MtAdapter::bindTyping 默认窗口 250 ms，可传 0 禁用。窗口内忽略新触点，原有触点仍可移动、释放，物理按键独立传递。到期后仍在板上的触点重新走常规边缘判定。窗口可能延迟刻意的新落指，尚未真机调参。
 
-[联合仿真](tests/i8042.inc) 用虚拟端口和 IRQ 1 执行 START=1 提供者与 HID 子设备，覆盖 Shift、右 Ctrl、E0、媒体键、LED 期间穿插的断码、ACK/RESEND、输入忙、输出持续满、无应答、风暴、退避耗尽和 200 轮睡醒。模拟服务查找后，实际 FLMHLpss::message 接收打字时间戳。虚拟 GXTP7863 从两指增加到五指，经触控板 HID ID 4 和本机 MT2 解析器核对窗口内两指、窗口后五指及释放。
+[联合仿真](tests/i8042.inc) 用虚拟端口和 IRQ 1 执行 START=1 提供者与 HID 子设备，覆盖 Shift、右 Ctrl、E0、媒体键、LED 期间穿插的断码、ACK/RESEND、输入忙、输出持续满、无应答、风暴、退避耗尽和 200 轮睡醒。模拟服务查找后，实际 FLMHLpss::message 接收打字时间戳。虚拟 GXTP7863 从两指增加到五指，经内核输出 0x44 和本机 MT2 解析器核对窗口内两指、窗口后五指及释放。
 
 [打字回归](tests/stress.inc) 通过同一 Set1 和 Typing 在主机模拟跨设备通知，200 组共 6,000 帧，经下述真实解析器检查拖动、滚动、三枚新触点、边缘位移、按键 ID 2、抬指及窗口到期前后 1 µs。未实测内核服务发现、消息时延或实际手势识别。
 
@@ -67,13 +67,22 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链
 
 FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。单独查找 INTC1083，拒绝已有客户端，打开后映射资源 0。IOInterruptEventSource 订阅 GPI0 的 index 0。IOWorkLoop 串行执行中断、50 ms 定时器及 PM 回调。PMinit、joinPMtree 和 registerPowerDriver 由 PCI 所有者负责。上电回调重新校验窗口、控制器类型和 pad 权限。PM 应答只表示回调完成，RESET 确认仍异步等待，1 秒超时。KDK 的 IOService::setPowerState 位于虚表第 253 槽（从 0 计）。GPIO 73 两次采样间隔 1 µs，固定 10 ms 窗内最多处理 16 次本引脚状态，含毛刺。超限时屏蔽并释放，其他引脚不计入。总线活动期间不发首条命令。风暴、NACK、部分读中断、忙超时或初次唤醒失败后，定时器按 50/100/200 ms 退避，每次上电最多重试三次。重新核验所有权、复位并重发 Feature 3/5。耗尽后停用事件源，断电取消待执行重试。时间和频率阈值待硬件校准。
 
-仅在 RESET、描述符和 Feature 写入成功后创建 IOHIDDevice 子设备。保留 GXTP7863 身份，复制已验证的 665 B 描述符。过滤疑似掌压后把有效触点、扫描时间、机械按键重组为 ID 4，抬起用触点消失表示，调用 handleReport。休眠屏蔽 GPIO、释放触点、发送 SLEEP、禁用控制器。停止时释放事件源、子设备、会话和映射，恢复 PCI 内存解码。上机仍需验证内核匹配、真实按键和抬起行为、PM 并发、共享中断和异常退出。
+仅在 RESET、描述符和 Feature 写入成功后创建 IOHIDDevice 子设备。总线仍逐字节验证 665 B 描述符并解码 GXTP ID 4。对外由 [HID 描述符](core/Mt2Hid.hpp) 声明 Apple 641 所需集合。下表基于 25G342 的现役 ioreg 与本项目主机仿真，新驱动尚未加载。
+
+|层级|现役观察|A1 策略|
+|---|---|---|
+|IOHIDInterface|I2C，1452:641，VersionNumber 2052，LocationID 339738624，ReportInterval 8000|由 IOHIDDevice 返回相同数值，产品名 FLMH GXTP7863，不沿用模拟器序列号|
+|PrimaryUsagePage / PrimaryUsage 和 DeviceUsagePairs|主用途 1/2，另有 1/1、13/5、65280/12|由描述符生成，主机检查集合顺序和报告位数|
+|输入容量（含 ID）|2 为 8 B，0x3f 为 17 B，0x44 为 1388 B|保留 0x3f 集合，不合成其数据。MT2 只发有效长度 22–242 B|
+|AppleMultitouchDevice|Multitouch ID 339738624，Sensor Surface Width/Height 11760/6959，30 列 22 行，ActuationSupported 为真|下游属性留待系统生成并在 U 盘核对。未仿造力反馈或验证特性握手|
+
+MtAdapter 在内核过滤新触点、掌压和边缘误触后直接进入 Mt2Encoder。机械按键边沿先送 ID 2，再送 0x44。两次 handleReport 独立，记录已交付的按键状态，若后续路径失败，故障清理会补发松键并沿用未提交的帧序号。首次上电且无待释放状态时跳过空释放，避免在 HID 发布前发包。休眠屏蔽 GPIO、释放触点、发送 SLEEP、禁用控制器。停止时释放事件源、子设备、会话和映射，恢复 PCI 内存解码。上机仍需验证内核匹配、真实按键和抬起行为、PM 并发、共享中断和异常退出。
 
 ## 端到端仿真
 
 [启动测试](tests/start.inc) 用单线程 IOKit 替身执行同一份 START=1 所有者代码。模拟 PCI、MMIO、PM、IRQ 和 handleReport，验证资源冲突、事件源注册失败回收、锁与所有权拒绝。模拟总线检查 30 B / 665 B 读取、SET_POWER、RESET、两个 Feature 的精确字节。连续 200 轮睡醒，每轮注入滞留回调，电平风暴、连续 NACK、部分读、持续忙各 50 轮。另测初始 NACK、取消退避和重试耗尽。检查 0–5 指、点击、疑似掌压、释放，以及停止后模拟对象归零。
 
-仅主机端把 handleReport 收到的 ID 4 再解码为 MT2，调用本机 UUID 锁定的 MultitouchSupport 解析器和 MTContact 转换函数。每帧 0x44 头长 22 B，每条路径 22 B，点击另走 ID 2。启动仿真含 8 帧联合测试，另有 4,000 帧、11,000 条路径逐条比对 ID、阶段和坐标。测试坐标为合成的边界及中点，不能证明真机轨迹精度或 Apple 手势接管。内核不向 GXTP7863 描述符发送 0x44。
+模拟 handleReport 捕获的字节直接交给本机 UUID 锁定的 MultitouchSupport 路径、鼠标解析器及 MTContact 转换函数，测试端不再二次编码。5,409 帧含 4,000 帧基线（11,000 条路径）、800 帧零指风暴、600 帧带按键拖拽及睡眠释放、1 帧拒收恢复和 8 帧键盘联测。另核对 2,402 个 ID 2 边沿。每帧头长 22 B，每条路径 22 B。真实驱动接管、坐标标定、手势识别和点击路由仍待实机验证。
 
 [确定性压测](tests/stress.inc) 从 I2C 长度头、ID 4 到 MT2 + ID 2，种子 0x7863。12,000 帧、33,345 条路径覆盖单指移动和按下拖拽、双指滚动和缩放、三指拖拽、四指滑动、五指交错进出、乱序与整组换 ID。按原始轨迹独立核对坐标、阶段、时间、按钮与 ID 集合，再由本机解析结果逐字节核对。另 12,000 个截断、越界、全零、异常数量、重复 ID 或保留位错误的包在进入 Apple 解析器前拒绝。另测 32 位毫秒回绕。系统私有框架本身未插桩。
 
@@ -84,9 +93,11 @@ FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。单独
 ```sh
 native-input/scripts/verify_input.sh
 native-input/scripts/stage_usb_input.sh
+FLMH_STAGE_ALLOW_START=1 native-input/scripts/stage_usb_input.sh
+native-platform/scripts/verify_native_all.sh
 python3 -B -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 ```
 
 SDK 缺少 IOHIDPrivateKeys.h，用空头补齐 include。双模式均用 C++17、-Wall -Wextra -Werror。核对 MH_KEXT_BUNDLE、纯虚引用、KDK 导出和 328 个 IOHIDDevice、266 个 IOService 虚表槽。ASan/UBSan 主机测试覆盖 FIFO、帧边界、触点生命周期、集合分配失败、共享中断、200 次所有者睡醒、100 次核心状态机睡醒和 9 个传输故障位置。另行构建普通分配器版本，用 leaks --atExit 检查主机进程。
 
-打包脚本无参数，自动重跑双模式、ASan/UBSan、独立 TSan 和 leaks。MT2 仿真在本机进程内调用 UUID 固定的 25G342 框架解析合成数据，覆盖 0–5 指、平移、按键、拒收重试、抬起与回绕。主机仿真不触碰输入设备。脚本仅对 START=0 临时副本做 ad hoc 签名，并在签名后复核 KDK 依赖版本、导入、虚表和纯虚引用。结果位于 `/tmp/native-input-usb-stage/`，含 FLMHTouchpad.kext、FLMHKeyboard.kext、REVIEW.txt 和 SHA256SUMS。重复运行会保留上一版临时目录。仅供离线审查，无安装、挂载或重启操作。
+打包脚本无参数，自动重跑双模式、ASan/UBSan、独立 TSan 和 leaks。MT2 仿真在本机进程内调用 UUID 固定的 25G342 框架解析合成数据，覆盖 0–5 指、平移、按键、拒收重试、抬起与回绕。主机仿真不触碰输入设备。默认或显式 0 只向 `/tmp/native-input-usb-stage/` 发布 START=0。仅显式 1 向 `/tmp/native-input-usb-stage-isolated/` 发布 START=1，其他值拒绝。两处均对副本做 ad hoc 签名，复核签名、KDK 依赖、导入、虚表和纯虚引用，用 SHA256SUMS 覆盖双包与 REVIEW.txt。实验目录的 REVIEW.txt 包含单测、联测、冲突清单和回退步骤。重复运行保留上一版目录。脚本不会挂载、安装或重启，全栈检查只读取默认包。

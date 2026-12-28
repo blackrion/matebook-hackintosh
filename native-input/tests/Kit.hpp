@@ -24,7 +24,10 @@ struct OSObject {
     unsigned refs=1;
     void release(){if (!--refs) delete this;}
 };
-struct OSNumber {static OSNumber *withNumber(int,int){return nullptr;}};
+struct OSNumber : OSObject {
+    int value;
+    static OSNumber *withNumber(int v,int){auto *n=new OSNumber; n->value=v; return n;}
+};
 struct OSString {static OSString *withCString(const char *){return nullptr;}};
 struct IOMemoryMap : OSObject {
     flmh::Registers hooks;
@@ -100,11 +103,23 @@ struct IOHIDDevice : IOService {
     virtual int setReport(IOMemoryDescriptor *,int,unsigned){return 1;}
     virtual OSNumber *newVendorIDNumber() const{return nullptr;}
     virtual OSNumber *newProductIDNumber() const{return nullptr;}
+    virtual OSNumber *newVersionNumber() const{return nullptr;}
+    virtual OSNumber *newLocationIDNumber() const{return nullptr;}
+    virtual OSNumber *newReportIntervalNumber() const{return nullptr;}
+    virtual OSString *newProductString() const{return nullptr;}
     virtual int newReportDescriptor(IOMemoryDescriptor **) const=0;
     bool start(IOService *) override {
         IOMemoryDescriptor *b=nullptr;
         assert(!newReportDescriptor(&b));
-        if (b->bytes.size()==665) assert(b->bytes==Bytes(descriptor,descriptor+665));
+        if (b->bytes.at(3)==2) {
+            auto check=[](OSNumber *n,int v){assert(n && n->value==v); n->release();};
+            check(newVendorIDNumber(),1452);
+            check(newProductIDNumber(),641);
+            check(newVersionNumber(),2052);
+            check(newLocationIDNumber(),339738624);
+            check(newReportIntervalNumber(),8000);
+            checkDescriptor(b->bytes);
+        }
         else {
             assert(b->bytes.at(1)==1 && b->bytes.at(3)==6);
             keyboard=this;
@@ -112,8 +127,10 @@ struct IOHIDDevice : IOService {
         b->release();
         return true;
     }
+    inline static int rejectID=-1;
     int handleReport(IOMemoryDescriptor *b,int kind){
         assert(kind==kIOHIDReportTypeInput);
+        if (b->bytes.at(0)==rejectID) {rejectID=-1; return 1;}
         receive(b->bytes);
         return 0;
     }

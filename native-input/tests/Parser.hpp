@@ -37,6 +37,17 @@ static uint32_t read32(const uint8_t *p) {
     return le16(p)|(uint32_t(le16(p+2))<<16);
 }
 
+static void parseMouse(const uint8_t *wire) {
+    static auto *base=framework();
+    using Parser=bool (*)(const uint8_t *,int,void *,void *);
+    auto mouse=reinterpret_cast<Parser>(base+0x11a3e);
+    alignas(16) uint8_t device[8192]{};
+    device[0x64]=1;
+    uint8_t parsed[6]{};
+    assert(mouse(wire,8,parsed,device));
+    assert(!memcmp(wire,parsed,6) && parsed[0]==2 && parsed[1]<=1);
+}
+
 struct Capture {
     Mt2Report last{};
     bool accept=true;
@@ -71,10 +82,7 @@ struct Capture {
             assert(xy[0]==(int16_t(le16(wire+4))+7356)/15225.f);
             assert(xy[1]==(int16_t(le16(wire+6))+174)/10130.f);
         }
-        auto mouse=reinterpret_cast<Parser>(base+0x11a3e);
-        uint8_t parsed[6]{};
-        assert(mouse(r.mouse,sizeof r.mouse,parsed,device));
-        assert(!memcmp(r.mouse,parsed,6) && parsed[0]==2 && parsed[1]<=1);
+        if (r.buttonChanged) parseMouse(r.mouse);
         self.last=r;
         ++self.frames;
         return true;

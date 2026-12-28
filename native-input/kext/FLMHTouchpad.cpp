@@ -15,6 +15,9 @@
 #include "../tests/Kit.hpp"
 #endif
 
+#include "../core/Mt2Report.hpp"
+#include "../core/Mt2Hid.hpp"
+
 #ifndef FLMH_INPUT_ALLOW_START
 #define FLMH_INPUT_ALLOW_START 0
 #endif
@@ -29,14 +32,17 @@ public:
     bool start(IOService *provider) override {
         return FLMH_INPUT_ALLOW_START && verified && IOHIDDevice::start(provider);
     }
-    uint8_t descriptor[665]{};
     bool verified=false;
     OSString *newTransportString() const override { return OSString::withCString("I2C"); }
-    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(10182,32); }
-    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(480,32); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(1452,32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(641,32); }
+    OSNumber *newVersionNumber() const override { return OSNumber::withNumber(2052,32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(339738624,32); }
+    OSNumber *newReportIntervalNumber() const override { return OSNumber::withNumber(8000,32); }
+    OSString *newProductString() const override { return OSString::withCString("FLMH GXTP7863"); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out || !verified) return kIOReturnBadArgument;
-        *out=IOBufferMemoryDescriptor::withBytes(descriptor,665,kIODirectionNone);
+        *out=IOBufferMemoryDescriptor::withBytes(flmh::mt2Descriptor,sizeof flmh::mt2Descriptor,kIODirectionNone);
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
     }
 };
@@ -71,28 +77,26 @@ class FLMHLpss : public IOService {
             [](void *){ IODelay(1); }};
 #endif
     }
-    static bool report(void *ctx,const flmh::Collection &frame) {
-        auto *self=static_cast<FLMHLpss *>(ctx);
-        if (!self->child) return false;
-        uint8_t data[30]={4};
-        data[26]=uint8_t(frame.scan);
-        data[27]=uint8_t(frame.scan>>8);
-        data[29]=frame.button;
-        for (unsigned i=0;i<frame.count;i++) {
-            const auto &f=frame.children[i];
-            if (!f.touch) continue;
-            auto *p=data+1+5*data[28]++;
-            p[0]=uint8_t((f.index-1)*16+3);
-            unsigned x=(unsigned(f.x)*3684+32768)>>16, y=(unsigned(f.y)*2176+32768)>>16;
-            p[1]=uint8_t(x); p[2]=uint8_t(x>>8);
-            p[3]=uint8_t(y); p[4]=uint8_t(y>>8);
-        }
-        auto *buf=IOBufferMemoryDescriptor::withBytes(data,sizeof data,kIODirectionNone);
+    bool deliveredButton=false;
+    bool submit(const uint8_t *data,unsigned size) {
+        auto *buf=IOBufferMemoryDescriptor::withBytes(data,size,kIODirectionNone);
         if (!buf) return false;
-        auto result=self->child->handleReport(buf,kIOHIDReportTypeInput);
+        auto result=child->handleReport(buf,kIOHIDReportTypeInput);
         buf->release();
         return result==kIOReturnSuccess;
     }
+    static bool report(void *ctx,const flmh::Mt2Report &frame) {
+        auto *self=static_cast<FLMHLpss *>(ctx);
+        if (!self->child) return false;
+        // Two HID calls cannot commit atomically. Track a delivered edge even
+        // if the path fails, so fault cleanup can undo it without replay.
+        if (self->deliveredButton!=frame.mouse[1]) {
+            if (!self->submit(frame.mouse,sizeof frame.mouse)) return false;
+            self->deliveredButton=frame.mouse[1];
+        }
+        return self->submit(frame.bytes,frame.size);
+    }
+    flmh::Mt2Encoder encoder{{this,report}};
     bool publish() {
         auto *device=new FLMHTouchpad;
         if (!device) return false;
@@ -100,7 +104,6 @@ class FLMHLpss : public IOService {
             device->release();
             return false;
         }
-        memcpy(device->descriptor,session->hid.descriptor(),sizeof device->descriptor);
         device->verified=true;
         if (!device->start(this)) {
             device->detach(this);
@@ -117,7 +120,7 @@ class FLMHLpss : public IOService {
         if (!flmh::MeteorLake::controller(io,bar->getPhysicalAddress(),bar->getLength()) ||
             !flmh::MeteorLake::resolve(regs(community),community->getPhysicalAddress(),
                                        community->getLength(),pin)) return false;
-        if (!session) session=new flmh::InputSession(pin,io,{this,report});
+        if (!session) session=new flmh::InputSession(pin,io,encoder.sink());
         else session->gpio=flmh::GpioInt73(pin);
         if (!session) return false;
         session->events.bindTyping(typing);

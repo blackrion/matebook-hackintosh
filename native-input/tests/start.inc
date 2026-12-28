@@ -1,17 +1,52 @@
 // SPDX-License-Identifier: MIT
 #include "Parser.hpp"
+// Decode the HID short items independently of the device implementation.
+static void checkDescriptor(const Bytes &b) {
+    unsigned page=0,usage=0,size=0,count=0,id=0,bits[256]{};
+    std::vector<unsigned> pairs;
+    for (size_t i=0;i<b.size();) {
+        unsigned tag=b.at(i++), n=tag&3, value=0;
+        assert(n<=2);
+        for (unsigned j=0;j<n;j++) value|=unsigned(b.at(i++))<<(8*j);
+        switch (tag&0xfc) {
+            case 0x04: page=value; break;
+            case 0x08: usage=value; break;
+            case 0xa0: pairs.push_back(page<<16|usage); break;
+            case 0x74: size=value; break;
+            case 0x94: count=value; break;
+            case 0x84: id=value; assert(id==2 || id==63 || id==68); break;
+            case 0x80: bits[id]+=size*count; break;
+        }
+    }
+    assert(pairs==std::vector<unsigned>({0x10002,0x10001,0xd0005,0xff00000c}));
+    assert(bits[2]==56 && bits[63]==128 && bits[68]==1387*8 && !bits[0]);
+}
 #define FLMH_INPUT_ALLOW_START 1
 #include "../kext/FLMHTouchpad.cpp"
 
 #include "i8042.inc"
 
-// Only the host consumes published ID 4 through the experimental MT2 adapter.
-static MtAdapter *consumer;
+static Capture *consumer;
+static unsigned edges;
+static uint8_t button;
 static void receive(const Bytes &b) {
     if (b.at(0)==1) {assert(b.size()==30);bitmap=b;return;}
-    if (b.at(0)==2) {assert(b.size()==3);media=b;return;}
-    Gxtp7863Report r{};
-    assert(r.decode(b.data(),b.size()) && consumer->update(r,clockNs/1000));
+    if (b.at(0)==2 && b.size()==3) {media=b;return;}
+    if (b.at(0)==2) {
+        assert(b.size()==8 && b[1]!=button && b==Bytes({2,b[1],0,0,0,0,0,0}));
+        parseMouse(b.data());
+        button=b[1];
+        ++edges;
+        return;
+    }
+    Mt2Report wire{};
+    assert(b.at(0)==0x44 && b.size()<=sizeof wire.bytes);
+    wire.size=unsigned(b.size());
+    memcpy(wire.bytes,b.data(),wire.size);
+    const auto previous=consumer->last.mouse[1];
+    assert(Capture::emit(consumer,wire));
+    consumer->last.buttonChanged=previous!=button;
+    consumer->last.mouse[1]=button;
 }
 
 struct Pads {
@@ -54,9 +89,7 @@ static void startup() {
     assert(!MeteorLake::controller(controllerIO,4096,4096));
     s.regs[0x2fc/4]=0;
     Capture log;
-    Mt2Encoder encoder({&log,Capture::emit});
-    MtAdapter adapter(encoder.sink());
-    consumer=&adapter;
+    consumer=&log;
     unsigned paths=0;
     {
         IOPCIDevice pci;
@@ -128,14 +161,16 @@ static void startup() {
             auto *tick=IOTimerEventSource::source;
             auto *irq=IOInterruptEventSource::source;
             if (cycle%4==0) {
-                // A stuck level with invalid input cannot monopolize the work loop.
+                // A stuck level with zero-contact reports cannot monopolize the work loop.
                 clockNs+=10000000;
                 auto before=s.executed;
+                auto frames=log.frames;
                 for (unsigned i=0;i<17;i++) {
                     if (i<16) s.feed(packet(0));
                     g[0x208]|=512;
                     irq->fire();
                 }
+                assert(log.frames==frames+16 && !log.last.bytes[16]);
                 assert(s.executed==before+16*32 && !irq->enabled && g[0x218]==1);
                 assert(tick->armed && tick->delay==50);
                 boot(true);
@@ -164,7 +199,18 @@ static void startup() {
                 s.busy=false;
                 boot(true);
             }
+            auto down=packet(2);
+            down[31]=1;
+            s.feed(down);
+            fire();
+            assert(button && log.last.bytes[23]==3);
+            down[28]=10;
+            down[4]+=40;
+            s.feed(down);
+            fire();
+            assert(button && log.last.bytes[23]==4);
             assert(!owner.setPowerState(0,&owner));
+            assert(!button && log.last.bytes[16]==2 && log.last.bytes[23]==5 && log.last.bytes[45]==5);
             assert(s.writes.back()==Bytes({5,0,1,8}) && !s.read(0x9c));
             assert(g[0x218]==1 && g[0x960]==0x40000000 && s.source.empty());
             assert(!tick->armed && !irq->enabled);
@@ -175,6 +221,15 @@ static void startup() {
             assert(s.executed==before && !irq->enabled && !tick->armed);
         }
         boot(false);
+        // Reject the path after accepting a click. Cleanup must release the
+        // physical button and reuse the uncommitted sequence number.
+        auto click=packet(1);
+        click[31]=1;
+        IOHIDDevice::rejectID=0x44;
+        s.feed(click);
+        fire();
+        assert(!button && edges==2402 && !log.last.bytes[16]);
+        boot(true);
         typingHardware(owner,[&](IOInterruptEventSource *padIRQ,unsigned n,unsigned expected){
             clockNs+=1000000;
             auto b=packet(n);
@@ -209,6 +264,6 @@ static void startup() {
         assert(!pci.enabled && !pci.owner && !owner.IOService::pm);
     }
     consumer=nullptr;
-    assert(!OSObject::live && log.frames==4008 && paths==11000);
-    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 4008 frames, 11000 baseline paths, 200 cycles, storm/NACK/partial/busy/stale IRQ, live mock objects=0");
+    assert(!OSObject::live && log.frames==5409 && edges==2402 && paths==11000);
+    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 5409 frames, 2402 mouse edges, 11000 baseline paths, 200 cycles, storm/NACK/partial/busy/stale IRQ, live mock objects=0");
 }
