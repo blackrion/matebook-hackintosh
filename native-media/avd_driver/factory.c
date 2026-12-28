@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Discovery only. No transport, replay ABI, or codec routes in this image.
 #include "avd_abi_25g342.h"
+#include "presentation.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct instance {
     avd_table table;
+    xe_presentation presentation;
     struct instance *next;
     // Zero engines and zero routes. The remaining capability layout is unknown.
     uint32_t empty_caps[5];
@@ -50,7 +52,8 @@ int32_t AVD_CreateAVDAccelerator(avd_table **out, const avd_input *in, avd_info 
         memcmp(in->reserved14, zero.reserved14, sizeof in->reserved14)) return 5;
     instance *s = calloc(1, sizeof *s);
     if (!s) return 7;
-    s->table = (avd_table){.private_data=s, .create_driver=reject_driver,
+    s->presentation = xe_avd_presentation;
+    s->table = (avd_table){.private_data=&s->presentation, .create_driver=reject_driver,
         .create_contexts=reject_contexts, .schedule=reject_schedule, .query_status=reject_query};
     info->renderer = 0x01080001;
     info->capabilities = s->empty_caps;

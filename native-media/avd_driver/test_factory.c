@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "avd_abi_25g342.h"
+#include "presentation.h"
 #include <assert.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+
+void test_presentation(const xe_presentation *);
+void test_stream(const xe_presentation *, unsigned, unsigned);
 
 static int32_t (*create)(avd_table **, const avd_input *, avd_info *);
 static int32_t (*destroy)(avd_table *);
@@ -32,6 +36,17 @@ static void *worker(void *unused) {
         assert(a->create_driver(&driver, &args) == 4 && !driver);
         args.selector = 32;
         assert(a->create_driver(&driver, &args) == 5 && !driver);
+        const xe_presentation *api = a->private_data;
+        assert(api->count == 12);
+        xe_route route = api->caps[i % api->count].route;
+        assert(api->query(&route, 2880, 1920));
+        route.profile = UINT32_MAX;
+        assert(!api->query(&route, 2880, 1920));
+        test_stream(api, 120, 32);
+        input.mask = 0;
+        avd_table *bad = a;
+        assert(create(&bad, &input, &info) == 5 && !bad && !info.capabilities);
+        input.mask = 1;
         assert(!destroy(a));
     }
     return NULL;
@@ -46,9 +61,9 @@ static void *race_destroy(void *unused) {
 }
 
 static void parallel(void *(*run)(void *)) {
-    pthread_t threads[4];
-    for (unsigned i=0; i<4; i++) assert(!pthread_create(&threads[i], NULL, run, NULL));
-    for (unsigned i=0; i<4; i++) assert(!pthread_join(threads[i], NULL));
+    pthread_t threads[8];
+    for (unsigned i=0; i<8; i++) assert(!pthread_create(&threads[i], NULL, run, NULL));
+    for (unsigned i=0; i<8; i++) assert(!pthread_join(threads[i], NULL));
 }
 
 int main(int argc, char **argv) {
@@ -83,10 +98,11 @@ int main(int argc, char **argv) {
     assert(create(&a, &input, &info) == 5 && !a);
     input.reserved14[sizeof input.reserved14 - 1] = 0;
     assert(!create(&shared, &input, &info));
+    test_presentation(shared->private_data);
     parallel(worker);
     // No new allocations while racing repeated destruction of a raw ABI pointer.
     parallel(race_destroy);
     assert(atomic_load(&retired) == 1 && destroy(shared) == 5);
     assert(!dlclose(h));
-    puts("25G342 ordinary factory 4x200 + contested destroy PASS");
+    puts("25G342 ordinary factory 8x200 + contested destroy PASS");
 }

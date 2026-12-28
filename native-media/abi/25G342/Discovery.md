@@ -94,6 +94,10 @@ int32_t AVD_DestroyAVDAccelerator(avd_table *table);
 创建驱动返回 4，乱序调用返回 5，未知原型槽保持空。销毁后不得再解引用表或能力指针。
 注册表拒绝未登记的地址，裸指针 ABI 无法区别地址复用后的旧指针与新实例。
 
+C8 在普通工厂的 private_data 提供实例内只读 xe_presentation 视图。
+仅限已确认来自本 bundle 的表。声明上限和时间戳操作不映射到未知 Apple 参数槽，
+不改变 info.capabilities 的零引擎、零路由前缀。销毁前须结束所有查询。
+
 BNDL 的 Info.plist 保持 B6 固定的 1 / 0.1 元数据，不添加 IORegistry 或 CM 属性。
 审查脚本在临时目录中运行未修改的 B6 验证器，摘要来自待审文件，仅用于复验流程。
 实际发布仍需独立批准摘要和显式启用。系统自动选择、真实服务参数、沙箱冷启动、

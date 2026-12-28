@@ -1,3 +1,18 @@
+# C8 能力声明与显示顺序
+
+普通工厂的 `private_data` 可按 [xe_presentation](avd_driver/presentation.h) 只读访问。
+`caps` 列出项目目标，`query` 精确匹配整条声明和非零偶数尺寸，最大 4096×2160，覆盖 2880×1920。
+解码支持 H.264 High L5.2、HEVC Main/Main10 L5.1 和 AV1 Main 8/10-bit L5.1。
+编码声明 H.264 High、HEVC Main 的 NV12 及 Main10 的 P010。VECS 声明 Tile4 NV12 → BGRA8、
+P010 → RGB10A2，各含 BT.709 和 BT.2020。零字段表示不适用或未声明，不作通配。
+未验证的 Apple 能力布局仍只返回全零前缀，创建硬件驱动返回 4。
+
+每流单线程持有一个清零的 16 槽队列，按严格递增 DTS 入队。调用者依据码流重排深度决定何时
+`pop` 最小 PTS，流末排空。满队列先弹一帧再重试，IDR 先排空旧帧再重试，均返回 `XE_DRAIN`。
+已输出时间戳、IDR 下界、重复 PTS 或超出窗口的迟到帧触发拒绝，失败不消费输入。
+`seek` 丢弃待输出帧并重置时间轴。每秒 120000 tick，按相邻 PTS 精确校验 24/30/60/120 fps。
+`scripts/build_stage2_avd.sh --offline` 在每档验证 10000 帧的顺序、标识与原 DTS，未测实际播放速度。
+
 # 解码到 Tile4 显示表面的离线协议
 
 `native-media/scripts/verify_vecs.sh` 验证 AVC 1080p NV12 到 BGRA8、HEVC Main10 和 AV1 10-bit 的面板原尺寸与 4K60 P010 到 RGB10A2，目标均为 2880×1920。模型按指定窗口独立计算两个方向的 Q16 采样步长，无默认等比或黑边策略。裁切保持 4:2:0 偶数边界，允许跨 tile，UV 起点始终按完整解码面核对。4096 轮固定种子测试同时验证有效布局和破坏后的拒绝行为。
@@ -46,7 +61,7 @@ P 仅插入切片头。独立 VTCompressionSession 仍只跑 Apple 软件路径�
 [普通工厂](avd_driver/factory.c) 只链接 libSystem，未链接私有回放、设备传输或编解码器。
 [发现契约](abi/25G342/Discovery.md) 说明能力和生命周期边界。
 
-- 普通宿主动态加载已签名 bundle，4 线程各创建销毁 200 个实例，另竞争销毁一个共享实例。
+- 普通宿主动态加载已签名 bundle，8 线程各创建销毁 200 个实例，另竞争销毁一个共享实例。
 - 独立回放宿主在共享和独立驱动上进行 8×200 轮 AVC、HEVC Main/Main10、AV1、
   VEBOX 离线调度，每类 320 轮。片段字数与事件完成只适用于测试镜像。
 - 两组均运行 ASan+UBSan、TSan 和 release leaks。完整 DPB、VT 与逐字对照沿用

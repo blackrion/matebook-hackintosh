@@ -33,8 +33,8 @@ for mode in "${modes[@]}"; do
     replay=$dir/replay
     factory=(native_binary "$native_cc" -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
              -Imatebook14-native/tools/native-bringup/gva-abi "${opts[@]}")
-    native_queue "${factory[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" "$src/factory.c" -o "$bin"
-    native_queue "${factory[@]}" "$src/test_factory.c" -framework IOKit -o "$dir/factory"
+    native_queue "${factory[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" "$src/factory.c" "$src/presentation.c" -o "$bin"
+    native_queue "${factory[@]}" "$src/test_factory.c" "$src/test_presentation.c" -framework IOKit -o "$dir/factory"
     native_queue "${cc[@]}" "${opts[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" \
         "$src/driver.c" "$src/transport.c" "${pack[@]}" -o "$replay"
     native_queue "${cc[@]}" "${opts[@]}" "$src/test_avd_host.c" "${pack[@]}" -o "$dir/host"
