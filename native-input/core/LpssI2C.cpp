@@ -28,6 +28,8 @@ bool LpssI2C::configure() {
     get(LpssReset);
     io.waitMicrosecond(io.context);
     put(LpssReset, reset | 3);
+    get(LpssReset);
+    for (unsigned i=0;i<10;++i) io.waitMicrosecond(io.context);
     if ((get(LpssReset)&3)!=3 || !enable(false)) return false;
     put(Mask, 0);
     get(Clear);
@@ -46,16 +48,22 @@ Result LpssI2C::recover(Result cause) {
 }
 
 Result LpssI2C::transfer(const uint8_t *tx, size_t n, uint8_t *rx, size_t m) {
+    return result=transact(tx,n,rx,m);
+}
+
+Result LpssI2C::transact(const uint8_t *tx,size_t n,uint8_t *rx,size_t m) {
     if (!ready) return Result::offline;
     if ((!n && !m) || (n && !tx) || (m && !rx) || n>32 || m>665)
         return Result::invalid;
     size_t sent=0, received=0;
     bool stopped=false;
     // One outstanding read also works on shallow RX FIFOs.
-    for (unsigned tick=0; tick<30000; ++tick) {
+    const unsigned budget=m==665 ? 100000 : 30000;
+    for (unsigned tick=0; tick<budget; ++tick) {
         const auto raw=get(Raw);
         if (raw & Aborted) {
             const auto why=get(Source);
+            source=why; // IC_CLR_TX_ABRT destroys the evidence
             get(ClearAbort);
             return recover((why & (1<<12)) ? Result::arbitration :
                            (why & 0xf) ? Result::nack : Result::abort);

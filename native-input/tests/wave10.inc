@@ -171,10 +171,11 @@ static void powerCycles() {
     assert(pin.prepare());
     pin.arm();
     g.status|=g.bit;
-    assert(pin.claim(8) && g.enable==1 && g.status==1);
+    assert(pin.claim(8) && g.enable==1 && g.status==(1|g.bit));
     g.status|=g.bit;
     assert(!pin.claim(8));
-    pin.arm();
+    assert(pin.arm() && g.status==1);
+    g.status|=g.bit;
     assert(pin.claim(8));
     pin.quiet();
 
@@ -218,6 +219,7 @@ static void powerCycles() {
     for (unsigned at:{1,33,37,41,73,740,751,762,794}) {
         Rig broken;
         broken.s.abortAt=at;
+        if (at==41) broken.s.reason=4096;
         bool ok=broken.wake(0);
         broken.s.feed(packet(2));
         assert(!(ok && broken.irq(2) && broken.pm.setPowerState(false,3)));

@@ -29,8 +29,7 @@ bool TouchpadPower::setPowerState(bool on,uint64_t nowUs) {
     phase=State::resetting;
     resetStart=windowStart=nowUs;
     claims=0;
-    gpio.arm(); // keep any pending RESET completion
-    return true;
+    return gpio.arm() || fault();
 }
 
 bool TouchpadPower::timer(uint64_t nowUs) {
@@ -52,14 +51,14 @@ bool TouchpadPower::interrupt(unsigned irq,uint64_t nowUs) {
     }
     if (++claims>16) return fault();
     if (!gpio.claim(irq)) return false;
+    ++claimed;
     if (!hid.interrupt()) {
         if (hid.state()==HidOverI2C::State::fault || !mt.release()) return fault();
-        gpio.arm();
+        if (!gpio.arm()) return fault();
         return false;
     }
     if (phase==State::resetting) phase=State::streaming;
     else if (!mt.update(hid.last(),nowUs)) return fault();
-    gpio.arm();
-    return true;
+    return gpio.arm() || fault();
 }
 }

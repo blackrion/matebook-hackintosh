@@ -7,6 +7,13 @@ namespace flmh {
 class HidOverI2C {
 public:
     enum class State { cold, resetting, streaming, asleep, fault };
+    struct Descriptor {
+        uint16_t words[15]{};
+        bool valid=false, resetDone=false;
+        const char *step="cold";
+    };
+    void clearDiagnostics() { desc={}; }
+    const Descriptor &diagnostics() const { return desc; }
     explicit HidOverI2C(LpssI2C &controller) : bus(controller) {}
     bool wake();
     bool interrupt(); // called by the owner on GPIO 73
@@ -18,6 +25,8 @@ public:
     const uint8_t *descriptor() const { return phase==State::streaming ? bytes : nullptr; }
     static bool frame(const uint8_t *p, size_t available, size_t &payload);
 private:
+    Descriptor desc{};
+    bool command(uint8_t value,uint8_t opcode);
     LpssI2C &bus;
     State phase=State::cold;
     Gxtp7863Report report{};

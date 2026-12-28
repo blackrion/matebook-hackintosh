@@ -8,23 +8,31 @@ namespace flmh {
 struct MeteorLake {
     static constexpr unsigned community=0xe0d10000, size=0x10000;
     static constexpr unsigned bit=1u<<9, status=0x208, enable=0x218;
-    static bool controller(Registers io,uint64_t physical,uint64_t length) {
+    struct Probe {
+        unsigned caps=0, clock=0, before=0, after=0, type=0;
+    };
+    static bool controller(Registers io,uint64_t physical,uint64_t length,Probe &probe) {
         if (!physical || (physical&4095) || length!=4096) return false;
-        unsigned caps=io.read(io.context,0x2fc), type=io.read(io.context,0xfc);
-        FLMH_LOG("FLMHTouchpad: I2C0 0x2fc=%08x 0xfc=%08x\n",caps,type);
-        return !(caps&0xf0) && type==0x44570140;
+        auto get=[&](unsigned reg){return io.read(io.context,reg);};
+        probe.caps=get(0x2fc);
+        probe.clock=get(0x200);
+        probe.before=get(0x204);
+        if ((probe.caps&0xf0) || probe.before==~0u) return false;
+        io.write(io.context,0x204,probe.before|3u);
+        get(0x204); // flush posted write before the settling delay
+        for (unsigned i=0;i<10;++i) io.waitMicrosecond(io.context);
+        probe.after=get(0x204);
+        if ((probe.after&3)!=3 || probe.after==~0u) return false;
+        probe.type=get(0xfc);
+        return probe.type==0x44570140;
     }
     static bool resolve(Registers io,uint64_t physical,uint64_t length,Community73 &out) {
         if (physical!=community || length!=size) return false;
         auto get=[&](unsigned reg){return io.read(io.context,reg);};
         unsigned rev=get(0)>>16, base=get(12);
-        unsigned owner=get(0xc4),host=get(0x148),lock=get(0x120),tx=get(0x124),irq=get(enable);
-        FLMH_LOG("FLMHTouchpad: GPIO rev=%x base=%x 0xc4=%x 0x148=%x 0x120=%x 0x124=%x 0x218=%x\n",
-                 rev,base,owner,host,lock,tx,irq);
         if (rev<0x94 || rev==0xffff || base<0x220 || (base&15) ||
-            base>size-39*16 || (owner&0xf0) || !(host&bit) ||
-            ((lock|tx|irq)&bit)) return false;
-        out={io,73,8,base+38*16,status,enable,9,true,true,nullptr};
+            base>size-39*16 || (get(0xc4)&0xf0)) return false;
+        out={io,73,8,base+38*16,status,enable,9,true,!(get(0x120)&bit),nullptr,0x148};
         return true;
     }
 };

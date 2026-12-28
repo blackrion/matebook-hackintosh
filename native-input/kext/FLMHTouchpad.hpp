@@ -9,6 +9,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
 #include "../hw/MeteorLake.hpp"
 #include <mach/mach_time.h>

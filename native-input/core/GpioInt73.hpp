@@ -9,13 +9,16 @@ struct Community73 {
     Registers io;
     unsigned pin, irq, padCfg0, status, enable, bit;
     bool hostOwned, unlocked;
-    // Logical asserted level after PADCFG inversion, sampled from the live pad.
+    // Optional simulation hook. Hardware dispatch uses enabled status only.
     bool (*asserted)(void *);
+    unsigned hostsw=0;
 };
 
 class GpioInt73 {
     Community73 map;
-    unsigned saved=0;
+    unsigned saved=0, readback=0;
+    bool prepared=false;
+    bool savedEnable=false, savedHost=false;
     bool configured=false, busy=false;
     unsigned mask() const { return 1u<<map.bit; }
     unsigned read(unsigned r) { return map.io.read(map.io.context,r); }
@@ -23,8 +26,10 @@ class GpioInt73 {
     void enable(bool on);
 public:
     explicit GpioInt73(Community73 regs) : map(regs) {}
+    unsigned padReadback() const { return readback; }
+    bool wasPrepared() const { return prepared; }
     bool prepare();
-    void arm();
+    bool arm();
     bool pending(unsigned irq);
     bool claim(unsigned irq);
     void quiet();

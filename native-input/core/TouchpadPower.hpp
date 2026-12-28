@@ -14,6 +14,7 @@ public:
     State state() const { return phase; }
     bool setPowerState(bool on,uint64_t nowUs);
     bool interrupt(unsigned irq,uint64_t nowUs);
+    unsigned irqClaimed() const { return claimed; }
     bool timer(uint64_t nowUs);
 private:
     GpioInt73 &gpio;
@@ -21,7 +22,7 @@ private:
     MtAdapter &mt;
     State phase=State::off;
     uint64_t resetStart=0, windowStart=0;
-    unsigned claims=0;
+    unsigned claims=0, claimed=0;
     bool fault();
 };
 }

@@ -15,6 +15,7 @@ constexpr uint8_t descriptor[]={
 // Independent register offsets and expected bytes make wire regressions visible.
 struct Sim {
     unsigned regs[1024]{}, ticks=0, resets=0, abortAt=0, reason=1, executed=0;
+    unsigned period=3, released=0, type=0x44570140;
     bool busy=false, stall=false, stuckEnable=false, dropStop=false;
     std::deque<unsigned> tx, rx;
     std::deque<uint8_t> source;
@@ -32,7 +33,7 @@ struct Sim {
     void feed(const Bytes &b) { source.insert(source.end(),b.begin(),b.end()); }
     unsigned read(unsigned r) {
         switch (r) {
-        case 0xfc: return 0x44570140;
+        case 0xfc: assert((regs[0x204/4]&3)==3 && ticks-released>=10); return type;
         case 0x10: {
             assert(!rx.empty());
             auto v=rx.front();
@@ -48,6 +49,7 @@ struct Sim {
         }
     }
     void write(unsigned r,unsigned v) {
+        if (r==0x204 && (v&3)==3) released=ticks;
         if (r==0x204 && !(v&3)) {
             ++resets;
             tx.clear();
@@ -67,7 +69,7 @@ struct Sim {
         regs[r/4]=v;
     }
     void tick() {
-        if (++ticks%3 || stall || tx.empty()) return;
+        if (++ticks%period || stall || tx.empty()) return;
         auto cmd=tx.front();
         tx.pop_front();
         if (++executed==abortAt) {
@@ -119,6 +121,13 @@ static void controller() {
                                                reason==64?Result::abort:Result::nack));
         assert(s.resets==before+1 && bus.transfer(data,4,nullptr,0)==Result::ok);
     }
+    s.period=50;
+    Bytes report(665);
+    s.feed(Bytes(descriptor,descriptor+665));
+    auto start=s.ticks;
+    assert(bus.transfer(data,2,report.data(),665)==Result::ok && s.ticks-start>30000);
+    assert(report==Bytes(descriptor,descriptor+665));
+    s.period=3;
     s.stall=true;
     assert(bus.transfer(data,4,nullptr,0)==Result::timeout);
     s.stall=false;
@@ -173,11 +182,12 @@ static void reports() {
         bad[i]=i==8?0xf3:255;
         assert(!r.decode(bad.data()+2,30) && r.active==2);
     }
+    b.resize(65);
     size_t payload=0;
-    for (size_t available=0; available<=33; ++available) {
-        for (unsigned length=0; length<=33; ++length) {
+    for (size_t available=0; available<=65; ++available) {
+        for (unsigned length=0; length<=65; ++length) {
             b[0]=uint8_t(length);
-            const bool ok=available<=32 && length>=3 && length<=available;
+            const bool ok=available<=64 && length>=3 && length<=available;
             assert(HidOverI2C::frame(b.data(),available,payload)==ok);
             assert(payload==(ok?length-2:0));
         }
@@ -226,12 +236,33 @@ static void lifecycle() {
         assert(!pad.last().active && !pad.interrupt() && !pad.descriptor());
         assert(s.writes.back()==Bytes({5,0,1,8}));
     }
-    for (size_t i=0; i<26; ++i) {
+    for (unsigned i:{0,1,2,3,4,5,6,8,10,11,16,18,20,21,22,23}) {
         auto bad=hid;
-        bad[i]^=1;
+        bad[i]=(i==6 || i==8 || i==16 || i==18) ? 0 : i==10 ? 65 : bad[i]^1;
         s.feed(bad);
-        assert(!pad.wake() && pad.state()==State::fault);
+        assert(!pad.wake() && pad.state()==State::fault && !pad.diagnostics().valid);
+        assert(pad.diagnostics().words[i/2]==le16(&bad[i&~1u]));
     }
+    auto variant=hid;
+    variant[7]=1; variant[9]=2; variant[10]=64;
+    variant[17]=3; variant[19]=4; variant[24]++; variant[29]=255;
+    s.writes.clear();
+    s.feed(variant);
+    auto start=s.ticks;
+    assert(pad.wake() && s.ticks-start>=1500 && pad.diagnostics().valid);
+    for (unsigned i=0;i<15;++i) assert(pad.diagnostics().words[i]==le16(&variant[2*i]));
+    s.abortAt=s.executed+1;
+    s.feed(Bytes(64));
+    s.feed(Bytes(descriptor,descriptor+665));
+    assert(pad.interrupt() && pad.diagnostics().resetDone && bus.abortSource()==1);
+    assert(s.writes[1]==Bytes({5,3,0,8}) && s.writes[2]==Bytes({5,3,0,1}));
+    assert(s.writes[3].empty() && s.writes[4]==Bytes({2,1}));
+    assert(s.writes[5]==Bytes({5,3,51,3,6,4,5,0,3,3,0}));
+    auto padded=packet(2);
+    padded.resize(64);
+    s.feed(padded);
+    assert(pad.interrupt() && pad.last().active==3 && s.lengths.back()==64);
+    assert(pad.sleep() && s.writes.back()==Bytes({5,3,1,8}));
     s.feed(hid);
     assert(pad.wake());
     s.feed(packet(1));
@@ -247,6 +278,7 @@ static void lifecycle() {
         LpssI2C controller(fault.hooks());
         HidOverI2C device(controller);
         fault.abortAt=at;
+        if (at==41) fault.reason=4096;
         fault.feed(hid);
         fault.feed(Bytes(32));
         fault.feed(Bytes(descriptor,descriptor+665));

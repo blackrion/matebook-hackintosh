@@ -69,19 +69,40 @@ class FLMHLpss : public IOService {
         FLMH_LOG("FLMHTouchpad: streaming, HID registered\n");
         return true;
     }
+#include "LpssDiagnostics.inc"
     bool wake() {
+        failure="";
+        controllerReady=pinReady=attempted=false;
+        probe={};
+        uint8_t offset=0;
+        pciCommand=pci->configRead16(uint8_t(4));
+        pmcsr=pci->findPCICapability(1,&offset) && offset>=0x40 && offset<=0xf8 ?
+              pci->configRead16(uint8_t(offset+4)) : 0xffff;
+        if (pciCommand==0xffff || !(pciCommand&2) || (pmcsr&3))
+            return fail("PCI memory/D0");
         if (child) child->features.reset();
-        flmh::Community73 pin{};
+        auto &pin=resolved;
         auto io=regs(bar);
-        if (!flmh::MeteorLake::controller(io,bar->getPhysicalAddress(),bar->getLength()))
+        if (!flmh::MeteorLake::controller(io,bar->getPhysicalAddress(),bar->getLength(),probe))
             return fail("I2C0 controller");
+        controllerReady=true;
         if (!flmh::MeteorLake::resolve(regs(community),community->getPhysicalAddress(),
                                        community->getLength(),pin)) return fail("GPIO73 resolve");
+        pinReady=true;
+        dwBefore=pin.io.read(pin.io.context,pin.padCfg0);
+        hostBefore=pin.io.read(pin.io.context,pin.hostsw);
+        enableBefore=pin.io.read(pin.io.context,pin.enable);
         if (!session) session=new flmh::InputSession(pin,io,encoder.sink());
         else session->gpio=flmh::GpioInt73(pin);
         if (!session) return fail("allocate session");
         session->events.bindTyping(typing);
-        if (!session->power.setPowerState(true,now())) return fail("GPIO prepare/HID wake");
+        session->hid.clearDiagnostics();
+        session->bus.clearDiagnostics();
+        attempted=true;
+        if (!session->power.setPowerState(true,now()))
+            return fail(!session->gpio.wasPrepared() ? "GPIO prepare" :
+                        session->hid.state()==flmh::HidOverI2C::State::resetting ? "GPIO arm" : "HID wake");
+        snapshot("waiting_reset");
         FLMH_LOG("FLMHTouchpad: waiting for RESET IRQ\n");
         irq->enable();
         timer->setTimeoutMS(50);
@@ -100,16 +121,25 @@ class FLMHLpss : public IOService {
         recovering=retries<3;
         if (recovering) timer->setTimeoutMS(50u<<retries++);
         else timer->cancelTimeout();
+        snapshot(recovering ? "retry" : "fault");
     }
     static void interrupted(OSObject *target,IOInterruptEventSource *,int) {
         auto *self=static_cast<FLMHLpss *>(target);
         if (!self->online || !self->session) return;
         auto &power=self->session->power;
-        if (power.interrupt(8,now()) && power.state()==State::streaming &&
-            !self->child && !self->publish()) {
-            self->online=false;
-            self->sleepPad();
-        } else if (power.state()==State::fault) self->retryLater();
+        ++self->irqTotal;
+        const auto before=power.state();
+        power.interrupt(8,now());
+        if (power.state()==State::fault) {
+            self->failure="IRQ";
+            self->retryLater();
+        } else if (before==State::resetting && power.state()==State::streaming) {
+            if (!self->child && !self->publish()) {
+                self->online=false;
+                self->snapshot("fault");
+                self->sleepPad();
+            } else self->snapshot("streaming");
+        }
     }
     static void tick(OSObject *target,IOTimerEventSource *) {
         auto *self=static_cast<FLMHLpss *>(target);
@@ -118,13 +148,17 @@ class FLMHLpss : public IOService {
             self->online=self->wake();
             if (!self->online) self->retryLater();
         } else if (self->online && self->session) {
-            if (!self->session->power.timer(now())) self->retryLater();
-            else self->timer->setTimeoutMS(50);
+            auto &power=self->session->power;
+            const bool waiting=power.state()==State::resetting;
+            if (!power.timer(now())) {
+                self->failure=waiting ? "RESET timeout" : "report expiry";
+                self->retryLater();
+            } else self->timer->setTimeoutMS(50);
         }
     }
-    static bool fail(const char *step) {
+    bool fail(const char *step) {
         FLMH_LOG("FLMHTouchpad: failed %s\n",step);
-        (void)step;
+        failure=step;
         return false;
     }
     bool acquire() {

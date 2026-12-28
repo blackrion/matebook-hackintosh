@@ -50,7 +50,7 @@ FLMHUnknownScans 第 0 项为累计数，其余 32 项循环覆盖，跨睡醒�
 
 ## 报告与初始化
 
-按描述符解析。I2C 帧前两字节是含头的小端总长，复位完成为 0。普通输入接受声明长度 3–32 且不超过实收长度，忽略传输填充。只有完整 ID 4 可更新多指状态。IORegistry 的 MaxInputReportSize 65 含供应商集合，不可直接当作总线读取长度。
+按描述符解析。I2C 帧前两字节是含头的小端总长，复位完成为 0。普通输入接受声明长度 3–64 且不超过实收长度，忽略传输填充。只有完整 ID 4 可更新多指状态。IORegistry 的 MaxInputReportSize 65 含供应商集合，不可直接当作总线读取长度。
 
 |HID 载荷偏移（去掉 I2C 头）|定义|
 |---|---|
@@ -63,7 +63,7 @@ FLMHUnknownScans 第 0 项为累计数，其余 32 项循环覆盖，跨睡醒�
 
 以 117.60 × 69.60 mm 映射坐标。新触点落在 2 mm 边缘带时，按 ID 暂存原点，位移达到 1 mm 才下发。已跟踪的拖拽可进入边缘。低置信度或已知面积 ≥300 mm² 时释放对应 ID，机械按键独立保留。阈值为离线假设，可能过滤边缘轻点。665 B 描述符没有面积或压力字段，解码后 areaMm2 恒为 0（未知），面积分支仅用合成值测试。
 
-`wake()` 重配 LPSS、读取并核对 HID 描述符、SET_POWER ON、RESET。调用方需串行处理 GPIO 73 和复位超时，分别调用 `interrupt()`、`resetTimedOut()`。收到零长度确认后重读并逐字节验证报告描述符。SET_REPORT Feature 3 发送 `03 03 00`（Input Mode 3，第二字节字段置零），Feature 5 发送 `05 03 00`（Surface 与 Button）。这两组是依据描述符和 PTP 语义构造的命令，未抓取真机总线回执。休眠发 SET_POWER SLEEP 并清空触点。异常复位或传输错误进入 fault，需重新 wake。畸形普通包丢弃且不改上一帧。
+`wake()` 重配 LPSS、读取并核对 HID 描述符、SET_POWER ON、等待 1.5 ms、RESET。描述符指定报告、输入、命令和数据寄存器。按 [HID-over-I2C §6.1](https://doczz.net/doc/8011254/hid-over-i-2-c-protocol-specification) 和 [上游输入读取](https://codebrowser.dev/linux/linux/drivers/hid/i2c-hid/i2c-hid-core.c.html#533)，中断直接读取默认输入寄存器，长度取 wMaxInputLength（32–64 B），不发送寄存器前缀。RESET 输入首次 NACK 时等待 1.5 ms 再读一次。调用方需串行处理 GPIO 73 和复位超时，分别调用 `interrupt()`、`resetTimedOut()`。收到零长度确认后重读并逐字节验证报告描述符。SET_REPORT Feature 3 发送 `03 03 00`（Input Mode 3，第二字节字段置零），Feature 5 发送 `05 03 00`（Surface 与 Button）。这两组是依据描述符和 PTP 语义构造的命令，未抓取真机总线回执。休眠发 SET_POWER SLEEP 并清空触点。异常复位或传输错误进入 fault，需重新 wake。畸形普通包丢弃且不改上一帧。
 
 ## Apple 接口和离线边界
 
@@ -73,7 +73,7 @@ FLMHUnknownScans 第 0 项为累计数，其余 32 项循环覆盖，跨睡醒�
 
 ## 隔离启动路径
 
-FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。最多等待 5 秒查找 INTC1083，拒绝已有客户端，打开后映射资源 0。IOInterruptEventSource 订阅 GPI0 的 index 0。IOWorkLoop 串行执行中断、50 ms 定时器及 PM 回调。PMinit、joinPMtree 和 registerPowerDriver 由 PCI 所有者负责。上电回调重新校验窗口、控制器类型和 pad 权限。PM 应答只表示回调完成，RESET 确认仍异步等待，1 秒超时。KDK 的 IOService::setPowerState 位于虚表第 253 槽（从 0 计）。GPIO 73 两次采样间隔 1 µs，固定 10 ms 窗内最多处理 16 次本引脚状态，含毛刺。超限时屏蔽并释放，其他引脚不计入。总线活动期间不发首条命令。风暴、NACK、部分读中断、忙超时或初次唤醒失败后，定时器按 50/100/200 ms 退避，每次上电最多重试三次。重新核验所有权、复位并重发 Feature 3/5。耗尽后停用事件源，断电取消待执行重试。时间和频率阈值待硬件校准。
+FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。最多等待 5 秒查找 INTC1083，拒绝已有客户端，打开后映射资源 0。IOInterruptEventSource 订阅 GPI0 的 index 0。IOWorkLoop 串行执行中断、50 ms 定时器及 PM 回调。PMinit、joinPMtree 和 registerPowerDriver 由 PCI 所有者负责。上电回调重新校验窗口、控制器类型和 pad 权限。PM 应答只表示回调完成，RESET 确认仍异步等待，1 秒超时。KDK 的 IOService::setPowerState 位于虚表第 253 槽（从 0 计）。GPIO 73 以使能和状态位共同认领，读设备后再清状态，固定 10 ms 窗内最多处理 16 次本引脚状态，含毛刺。超限时屏蔽并释放，其他引脚不计入。总线活动期间不发首条命令。风暴、NACK、部分读中断、忙超时或初次唤醒失败后，定时器按 50/100/200 ms 退避，每次上电最多重试三次。重新核验所有权、复位并重发 Feature 3/5。耗尽后停用事件源，断电取消待执行重试。时间和频率阈值待硬件校准。
 
 仅在 RESET、描述符和 Feature 写入成功后创建 IOHIDDevice 子设备。总线仍逐字节验证 665 B 描述符并解码 GXTP ID 4。对外由 [HID 描述符](core/Mt2Hid.hpp) 声明 Apple 641 所需集合。下表基于 25G342 的现役 ioreg 与本项目主机仿真，新驱动尚未加载。
 
@@ -105,7 +105,7 @@ MtAdapter 在内核过滤新触点、掌压和边缘误触后直接进入 Mt2Enc
 
 ## 端到端仿真
 
-[启动测试](tests/start.inc) 用单线程 IOKit 替身执行同一份 START=1 所有者代码。模拟 PCI、MMIO、PM、IRQ 和 handleReport，验证资源冲突、事件源注册失败回收、锁与所有权拒绝。模拟总线检查 30 B / 665 B 读取、SET_POWER、RESET、两个 Feature 的精确字节。连续 200 轮睡醒，每轮注入滞留回调，电平风暴、连续 NACK、部分读、持续忙各 50 轮。另测初始 NACK、取消退避和重试耗尽。检查 0–5 指、点击、疑似掌压、释放，以及停止后模拟对象归零。
+[启动测试](tests/start.inc) 用单线程 IOKit 替身执行同一份 START=1 所有者代码。模拟 PCI、MMIO、PM、IRQ 和 handleReport，验证资源冲突、事件源注册失败回收、配置锁复用、所有权恢复和 FLMHDiag 快照。模拟总线检查 30 B / 665 B 读取、SET_POWER、RESET、两个 Feature 的精确字节。连续 200 轮睡醒，每轮注入滞留回调，电平风暴、连续 NACK、部分读、持续忙各 50 轮。另测初始 NACK、取消退避和重试耗尽。检查 0–5 指、点击、疑似掌压、释放，以及停止后模拟对象归零。
 
 模拟 handleReport 捕获的字节直接交给本机 UUID 锁定的 MultitouchSupport 路径、鼠标解析器及 MTContact 转换函数，测试端不再二次编码。5,409 帧含 4,000 帧基线（11,000 条路径）、800 帧零指风暴、600 帧带按键拖拽及睡眠释放、1 帧拒收恢复和 8 帧键盘联测。另核对 2,402 个 ID 2 边沿。每帧头长 22 B，每条路径 22 B。真实驱动接管、坐标标定、手势识别和点击路由仍待实机验证。
 

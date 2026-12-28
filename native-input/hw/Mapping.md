@@ -9,18 +9,27 @@
 
 ## 依据公开寄存器定义推导
 
-[PCI 设备表](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss-pci.c.html#492) 将 7e78 指向 bxt_i2c_info（133 MHz）。[LPSS](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss.c.html#44) 的 private 区为 BAR0+0x200，长 0x100。0x204 为 RESETS，0x240/244 为 REMAP_ADDR，**0x800 是 iDMA 起点**。0x2fc CAPS[7:4] 为 0 表示 I2C。上游对 I2C 跳过可编程分频器，未证明 0x208 GENERAL 的机型语义。PIO 不写 0x200 时钟参数、0x208、REMAP 或 iDMA。以 PCI 内存解码、PM 供电及固定输入时钟可用为前提。
+[PCI 设备表](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss-pci.c.html#492) 将 7e78 指向 bxt_i2c_info（133 MHz）。[LPSS](https://codebrowser.dev/linux/linux/drivers/mfd/intel-lpss.c.html#44) 的 private 区为 BAR0+0x200，长 0x100。0x204 为 RESETS，0x240/244 为 REMAP_ADDR，**0x800 是 iDMA 起点**。0x2fc CAPS[7:4] 为 0 表示 I2C。上游对 I2C 跳过可编程分频器，未证明 0x208 GENERAL 的机型语义。PIO 不写 0x200 时钟参数、0x208、REMAP 或 iDMA。每次唤醒检查 PCI_COMMAND.Memory 和 PMCSR.D0，保留 Bus Master 原值。0x200 为零不单独判错，固定输入时钟仍需实测。
 
-[DesignWare](https://codebrowser.dev/linux/linux/drivers/i2c/busses/i2c-designware-core.h.html) 的 COMP_TYPE 在 0xfc，应为 0x44570140。要求上电时已能读取。复位低两位拉低、读回、等 1 µs、释放，保留 DMA 位。禁用并等 ENABLE_STATUS，屏蔽和清除中断，写 CON=0x65、TAR=0x5d、FS 高低计数及 SDA_HOLD，启用并等确认。PIO 用重复起始、最终 STOP、单个在途读及有界等待。400 kHz 是目标配置，未测 SCL 波形。
+[DesignWare](https://codebrowser.dev/linux/linux/drivers/i2c/busses/i2c-designware-core.h.html) 的 COMP_TYPE 在 0xfc，应为 0x44570140。先验 BAR 与 CAPS，再保留高位并置位 RESETS[1:0]，刷新写入并等待 10 µs，读回成功后才查 COMP_TYPE。配置和错误恢复阶段另执行一次低两位复位脉冲，保留 DMA 位，释放后等 10 µs。禁用并等 ENABLE_STATUS，屏蔽和清除中断，写 CON=0x65、TAR=0x5d、FS 高低计数及 SDA_HOLD，启用并等确认。PIO 用重复起始、最终 STOP、单个在途读及有界等待。400 kHz 是目标配置，未测 SCL 波形。665 B 数据加 ACK 理论约 15 ms，轮询预算为 100000 次，其他事务 30000 次，每轮等待 1 µs，另有 MMIO 开销。
 
 [MTL-P 表](https://codebrowser.dev/linux/linux/drivers/pinctrl/intel/pinctrl-meteorlake.c.html#343) 的 INTC1083 指向 Community 0，CPU/V/C 分别含 5/24/24 个 pad。GPP_C 的 ACPI 基号为 64，硬件起号 29。因此 73 → 组 2、位 9、pad 38。按 [Intel 公共寄存器算法](https://codebrowser.dev/linux/linux/drivers/pinctrl/intel/pinctrl-intel.c.html#201) 计算，以下均相对 0xe0d10000。
 
 |寄存器|偏移|启动检查或操作|
 |---|---|---|
 |PAD_OWN|0xb0 + (1+3+1)×4 = 0xc4|前两组分别用 1、3 个字，C9 在第二个字 [7:4]，要求 0|
-|PADCFGLOCK / TX|0x120 / 0x124|位 9 均为 0|
-|HOSTSW_OWN|0x148|位 9 为 1，禁止强夺 ACPI 所有权|
-|GPI_INT_STS / EN|0x208 / 0x218|位 9，状态 W1C，使能读改写，已启用则拒绝|
+|PADCFGLOCK / TX|0x120 / 0x124|配置锁置位时只复用兼容 DW0，绝不改锁或 TXSTATE|
+|HOSTSW_OWN|0x148|独占且 PAD_OWN 通过后，屏蔽中断，再置位 9 并回读，退出还原|
+|GPI_INT_STS / EN|0x208 / 0x218|位 9，状态 W1C，使能读改写，退出恢复原位|
 |PADCFG_DW0|read32(0x0c) + 0x260|要求 REVID[31:16] ≥ 0x94，按 16 B 步长检查窗口边界|
 
-仅使用聚合 GPI0 路径。配置 GPIO 输入、TX 禁用、RXINV=1、RXEVCFG=0，清直接路由。模拟假定 RXSTATE 在反相后置位，退出恢复原 DW0。**未实机读取** REVID、PADBAR、所有权、锁、GPI 路由或 RXSTATE。测试的 PADBAR=0x700 仅为夹具。还需验证其他组中断共存、睡眠唤醒路由、固件恢复及电源时序。没有直接访问物理内存或更改运行中的设备。
+仅使用聚合 GPI0 路径。配置 GPIO 输入、TX 禁用、RXINV=1、RXEVCFG=0，清直接路由。分发依据 [Intel pinctrl 的状态与使能交集](https://codebrowser.dev/linux/linux/drivers/pinctrl/intel/pinctrl-intel.c.html#1300)，无须判断 RXSTATE 位于反相前或后。首次使能保留 RESET 期间产生的状态。认领后屏蔽本位，读设备，W1C 本位并重开。锁定时要求输入、反相、触发和路由字段全部匹配，使能须可回读。[Intel 锁说明](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/gpio-configuration-best-practices.html) 未给出本机完整 EDS，锁定时的实际中断投递、固件对 HOSTSW 的使用和 RXSTATE 采样点均待实测。PADBAR=0x700 仅为夹具。
+
+## Boot #2 后的诊断
+
+在服务存续期间用 `ioreg -r -n FLMHLpss -lw0` 读取 `FLMHDiag`。工作循环在 waiting_reset、streaming、retry、fault 发布新字典。保留最后一次快照，计数截至快照时刻，普通输入不刷新，不跨卸载或重启保存。
+
+- `failure`、`retries`、`hid_wake_step` 标记失败位置和退避进度。power_state 从 0 起依次为 off、resetting、streaming、fault，hid_state 为 cold、resetting、streaming、asleep、fault。
+- `pci_command`、`pci_pmcsr` 和 `i2c_*` 记录探测、配置与传输。i2c_abort_src 保留本次唤醒最近一次清除前的中止源。i2c_last_result 从 0 起为 ok、invalid、nack、arbitration、abort、timeout、offline。探测未完成时未读的探测字段为零，不访问不可用的内核寄存器。
+- `gpio_*` 记录社区、锁、所有权、使能和状态。dw0_after 为准备阶段的回读，hostsw_before、int_en_before 保留接管前状态。故障清理后当前值可能已恢复。不能安全解析 pad 时省略对应读数。
+- `hid_desc_words` 为按小端解出的 15 个十六进制字，未读到完整描述符时全零。hid_desc_ok 表示头部契约通过，reset_done 表示已收到零长度响应。irq_total、irq_claimed、irq_spurious 统计在线回调、实际认领和未认领次数，包含共享中断。

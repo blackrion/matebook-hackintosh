@@ -51,6 +51,9 @@ static void receive(const Bytes &b) {
 }
 
 struct Pads {
+    Sim *bus=nullptr;
+    unsigned expectedReads=0;
+    bool locked=false,denyHost=false;
     unsigned words[0x10000/4]{};
     unsigned &operator[](unsigned offset) {
         assert(offset<sizeof words && !(offset&3));
@@ -60,7 +63,16 @@ struct Pads {
         return {this,[](void *p,unsigned r){return (*static_cast<Pads *>(p))[r];},
             [](void *p,unsigned r,unsigned v){
                 auto &g=*static_cast<Pads *>(p);
-                if (r==0x208) {assert(v==512);g[r]&=~v;}
+                if (r==0x208) {
+                    assert(v==512 && !(g[0x218]&512));
+                    if (g.expectedReads) {
+                        assert(g.bus->lengths.size()>=g.expectedReads);
+                        g.expectedReads=0;
+                    }
+                    g[r]&=~v;
+                }
+                else if (r==0x148) {if (!g.denyHost) g[r]=v;}
+                else if (r==0x960 && g.locked) assert(false);
                 else {assert(r==0x218 || r==0x960);g[r]=v;}
             },[](void *){}};
     }
@@ -69,6 +81,7 @@ struct Pads {
 static void startup() {
     Sim s;
     Pads g;
+    g.bus=&s;
     controllerIO=s.hooks();
     padIO=g.hooks();
     g[0]=0x940000;
@@ -79,16 +92,48 @@ static void startup() {
     Community73 pin{};
     auto valid=[&]{return MeteorLake::resolve(padIO,0xe0d10000,65536,pin);};
     assert(valid() && pin.padCfg0==0x960 && pin.bit==9);
-    for (unsigned reg:{0xc4,0x148,0x120,0x124,0x218,0,12}) {
+    for (unsigned reg:{0xc4,0,12}) {
         unsigned old=g[reg];
         g[reg]=reg==0xc4 ? 16 : reg==0x148 || !reg ? 0 : reg==12 ? 0xfffffff0 : 512;
         assert(!valid());
         g[reg]=old;
     }
-    assert(!MeteorLake::controller(controllerIO,4096,4095));
+    g[0x148]=1;
+    g[0x218]=513;
+    g[0x124]=512;
+    assert(valid());
+    GpioInt73 bios(pin);
+    g.denyHost=true;
+    assert(!bios.prepare() && g[0x218]==513);
+    g.denyHost=false;
+    assert(bios.prepare() && g[0x148]==513 && g[0x218]==1);
+    g[0x208]|=512;
+    assert(bios.arm() && bios.pending(8));
+    bios.quiet();
+    assert(g[0x148]==1 && g[0x218]==513 && g[0x960]==0x40000000);
+    g.locked=true;
+    g[0x120]=512;
+    assert(valid() && !GpioInt73(pin).prepare());
+    g[0x960]=0x40800100;
+    GpioInt73 locked(pin);
+    assert(locked.prepare() && locked.arm());
+    locked.quiet();
+    g.locked=false;
+    g[0x960]=0x40000000;
+    g[0x120]=g[0x124]=0;
+    g[0x148]=512;
+    g[0x218]=1;
+    MeteorLake::Probe probe{};
+    assert(!MeteorLake::controller(controllerIO,4096,4095,probe));
     s.regs[0x2fc/4]=16;
-    assert(!MeteorLake::controller(controllerIO,4096,4096));
+    assert(!MeteorLake::controller(controllerIO,4096,4096,probe) && !s.ticks);
     s.regs[0x2fc/4]=0;
+    s.regs[0x204/4]=4;
+    assert(MeteorLake::controller(controllerIO,4096,4096,probe));
+    assert(probe.before==4 && probe.after==7 && probe.clock==0);
+    s.type=0;
+    assert(!MeteorLake::controller(controllerIO,4096,4096,probe));
+    s.type=0x44570140;
     Capture log;
     consumer=&log;
     unsigned paths=0;
@@ -109,10 +154,14 @@ static void startup() {
         IOWorkLoop::failAt=-1;
         FLMHLpss owner;
         assert(owner.start(&pci) && pci.enabled && owner.IOService::pm);
+        pci.pmcsr=3;
+        assert(!owner.setPowerState(1,&owner) && owner.diag.at("failure")=="PCI memory/D0");
+        assert(!owner.setPowerState(0,&owner));
+        pci.pmcsr=0;
         auto fire=[&]{
             clockNs+=1000000;
             g[0x208]|=512;
-            g[0x960]|=2;
+            g[0x960]&=~2u;
             IOInterruptEventSource::source->fire();
             assert(g[0x208]==1);
         };
@@ -127,7 +176,11 @@ static void startup() {
             assert(s.read(0)==0x65 && s.read(4)==93 && s.read(0x1c)==100 &&
                    s.read(0x20)==200 && s.read(0x7c)==65542 && s.read(0x9c)==1);
             assert(g[0x218]==513 && g[0x960]==0x40800100);
+            assert(owner.diag.at("step")=="waiting_reset" && owner.diag.at("hid_desc_ok")=="1");
+            assert(owner.diag.at("hid_desc_words")=="001e 0100 0299 0002 0003 0020 0004 0000 0005 0006 27c6 01e0 8606 0000 0000");
+            g.expectedReads=4;
             fire();
+            assert(!g.expectedReads && owner.diag.at("step")=="streaming" && owner.diag.at("reset_done")=="1");
             handshake(IOHIDDevice::trackpad);
             assert(s.lengths==std::vector<size_t>({30,0,0,32,665,0,0}));
             assert(s.writes==std::vector<Bytes>({{1,0},{5,0,0,8},{5,0,0,1},{},{2,0},
@@ -135,6 +188,7 @@ static void startup() {
         };
         for (unsigned cycle=0;cycle<200;cycle++) {
             boot(false);
+            auto snapshots=owner.snapshots;
             for (unsigned n=1;n<=5;n++) {
                 for (unsigned step=0;step<4;step++) {
                     auto b=packet(step==3 ? 0 : n);
@@ -163,6 +217,7 @@ static void startup() {
                     }
                 }
             }
+            assert(owner.snapshots==snapshots);
             auto *tick=IOTimerEventSource::source;
             auto *irq=IOInterruptEventSource::source;
             if (cycle%4==0) {
@@ -241,7 +296,7 @@ static void startup() {
             b[28]=uint8_t(log.frames);
             s.feed(b);
             g[0x208]|=512;
-            g[0x960]|=2;
+            g[0x960]&=~2u;
             unsigned before=log.frames;
             padIRQ->fire();
             assert(log.frames==before+1 && log.last.bytes[16]==expected);
@@ -259,12 +314,27 @@ static void startup() {
                 s.abortAt=s.executed+1;
                 tick->fire();
             }
+            assert(owner.diag.at("step")== (attempts ? "fault" : "retry"));
+            assert(owner.diag.at("i2c_abort_src")=="1" && owner.diag.at("i2c_last_result")=="2");
             assert(tick->armed==(attempts==0) && !irq->enabled);
             assert(!owner.setPowerState(0,&owner));
             auto before=s.executed;
             tick->action(tick->target,tick);
             assert(!tick->armed && !irq->enabled && before==s.executed);
         }
+        g[0x120]=512;
+        g[0x960]=0x40800100;
+        g.locked=true;
+        s.feed(hid);
+        assert(!owner.setPowerState(1,&owner));
+        assert(owner.diag.at("gpio_locked_reuse")=="1");
+        auto spurious=std::stoul(owner.diag.at("irq_spurious"));
+        irq->fire();
+        clockNs+=1000000000;
+        tick->fire();
+        assert(owner.diag.at("failure")=="RESET timeout");
+        assert(std::stoul(owner.diag.at("irq_spurious"))==spurious+1);
+        assert(!owner.setPowerState(0,&owner));
         owner.stop(&pci);
         assert(!pci.enabled && !pci.owner && !owner.IOService::pm);
     }

@@ -2,6 +2,8 @@
 // Single-threaded IOKit boundary for the owner. No kernel calls or live devices.
 #pragma once
 #include "../hw/MeteorLake.hpp"
+#include <map>
+#include <string>
 #define OSDeclareDefaultStructors(...)
 #define OSDefineMetaClassAndStructors(...)
 #define KMOD_EXPLICIT_DECL(...)
@@ -40,6 +42,12 @@ struct OSString : OSObject {
     const char *value;
     static OSString *withCString(const char *s){auto *v=new OSString;v->value=s;return v;}
 };
+struct OSDictionary : OSObject {
+    std::map<std::string,std::string> values;
+    static OSDictionary *withCapacity(unsigned){return new OSDictionary;}
+    void setObject(const char *k,OSNumber *n){values[k]=std::to_string(n->value);}
+    void setObject(const char *k,OSString *s){values[k]=s->value;}
+};
 struct IOMemoryMap : OSObject {
     flmh::Registers hooks;
     uint64_t address,size;
@@ -50,6 +58,14 @@ struct IOMemoryMap : OSObject {
 static flmh::Registers controllerIO,padIO;
 static bool occupied;
 struct IOService : OSObject {
+    std::map<std::string,std::string> diag;
+    unsigned snapshots=0;
+    bool setProperty(const char *name,OSDictionary *d){
+        assert(!strcmp(name,"FLMHDiag"));
+        diag=d->values;
+        ++snapshots;
+        return true;
+    }
     OSArray *historyProperty=nullptr;
     bool setProperty(const char *name,OSArray *a){
         assert(!strcmp(name,"FLMHUnknownScans"));
@@ -98,6 +114,9 @@ struct IOService : OSObject {
 };
 struct IOPCIDevice : IOService {
     bool enabled=false;
+    unsigned pmcsr=0;
+    unsigned configRead16(uint8_t off){assert(off==4 || off==0x84); return off==4 ? enabled*2 : pmcsr;}
+    unsigned findPCICapability(uint8_t id,uint8_t *off){assert(id==1);*off=0x80;return 1;}
     unsigned getDeviceNumber(){return 0x15;}
     unsigned getFunctionNumber(){return 0;}
     bool setMemoryEnable(bool v){bool old=enabled;enabled=v;return old;}
