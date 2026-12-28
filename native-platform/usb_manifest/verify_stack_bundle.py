@@ -23,9 +23,9 @@ GATES = {
 PACKAGES = {"platform": ("FLMHPlatformNative.kext",),
             "kext": ("XeGraphics.kext", "XeFramebuffer.kext", "XeMTLDriver.bundle"),
             "input": ("FLMHTouchpad.kext", "FLMHKeyboard.kext"), "media": ("XeVADriver.bundle",)}
-LIMITS = {"platform": "未验证 FLMH0001 提供方及睡醒",
+LIMITS = {"platform": "未验证逐核 HWP、供电通知及睡醒，保留 EC、风扇和键盘背光",
           "kext": "未验证启动资源移交、显示恢复、120 Hz 与 Metal",
-          "input": "要求 LPSS 禁用，禁止部署，缺 FLMHSet1Provider，未验证触控及键盘传输",
+          "input": "要求 LPSS 禁用，禁止部署，已内建 i8042 和 MT2 0x44 输出，未验证触控及键盘传输",
           "media": "临时路径未获信任，未验证系统发现、硬件解码"}
 MEDIA = "build.log signature.txt exports.txt deps.txt imports.txt offline.txt".split()
 KPI = ["System.kext/PlugIns/"+n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
@@ -135,7 +135,7 @@ def metadata(item, info, ids, matches):
                                                    ICLReference=dict(IOGVACodec="Gen11"),
                                                    KE1Class=4, KE1Variant=2, Verified=False))
     if name == "FLMHPlatformNative":
-        expected[name] = dict(IOProviderClass="IOACPIPlatformDevice", IONameMatch="FLMH0001")
+        expected[name] = dict(IOProviderClass="IOPMPowerSource", IOMatchCategory=name)
     if name == "FLMHTouchpad":
         expected = dict(FLMHLpss=dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7e788086"))
     if name == "FLMHKeyboard":
@@ -205,7 +205,7 @@ def gate(root, group, evidence=None):
     require(modes == ["0"], f"{group} requires START=0, found {modes}")
     if group == "platform":
         for mode in (0, 1):
-            require(f"START={mode} MH_KEXT_BUNDLE imports={288+mode} slots=266 pure=0 KDK=25G342 verified"
+            require(f"START={mode} MH_KEXT_BUNDLE imports={(288, 299)[mode]} slots=266 pure=0 KDK=25G342 verified"
                     in review.splitlines(), "missing dual-mode KDK evidence")
         if not SOURCE_ONLY:
             command(sys.executable, "-B", "-Werror", Path(__file__).resolve().parents[1]/"flmh-trim/verify.py",

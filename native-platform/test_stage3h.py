@@ -6,10 +6,23 @@ import unittest
 
 from acceptance.baseline import SCHEMA, validate
 from acceptance.collect_baseline import battery, topology
-from usb_manifest import oc_patch_plan as oc
+from usb_manifest import boot_plan, oc_patch_plan as oc
+from unittest.mock import patch
 
 
 class Blueprint(unittest.TestCase):
+    def test_staged_review(self):
+        mock_rows = [dict(item=name+".kext", id=name, libraries={}) for name in oc.ORDER]
+        with patch.object(oc, "packages", return_value=mock_rows), patch.object(oc, "SOURCE_ONLY", False), \
+                patch.object(boot_plan, "SCRIPTS", {}):
+            for module in (boot_plan, oc):
+                plan = module.plan()
+                self.assertFalse(plan["boot_allowed"])
+                self.assertEqual(len(plan["tiers"]), 3)
+                text = module.render(plan)
+                for term in ("Tier 1", "i8042", "0x44", "Tier 2", "键盘背光", "Tier 3", "VideoToolbox"):
+                    self.assertIn(term, text)
+
     def test_dependencies(self):
         a = dict(id="a", item="a.kext", libraries={"b": "1"})
         b = dict(id="b", item="b.kext", libraries={"com.apple.kpi.bsd": "1"})

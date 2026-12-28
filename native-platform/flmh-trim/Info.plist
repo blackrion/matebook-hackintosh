@@ -21,10 +21,10 @@
 			<string>org.hacktion.FLMHPlatformNative</string>
 			<key>IOClass</key>
 			<string>FLMHPlatformNative</string>
-			<key>IONameMatch</key>
-			<string>FLMH0001</string>
+			<key>IOMatchCategory</key>
+			<string>FLMHPlatformNative</string>
 			<key>IOProviderClass</key>
-			<string>IOACPIPlatformDevice</string>
+			<string>IOPMPowerSource</string>
 		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>

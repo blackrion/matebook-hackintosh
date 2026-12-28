@@ -7,7 +7,7 @@ struct Topology {
     bool valid() const { return p == 4 && e == 8 && threads == 16; }
 };
 
-// Proposed EPP only. Never take ownership of XCPM or program a register.
+// Pure selection logic. Register access lives in Hardware.hpp.
 class Policy {
     Profile current = Profile::AC, previous = Profile::AC;
     bool awake = false, undo = false;

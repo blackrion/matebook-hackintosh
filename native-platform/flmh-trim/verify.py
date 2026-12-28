@@ -18,14 +18,14 @@ def require(ok, reason):
         raise SystemExit(reason)
 
 
-def kdk_check(root, imports, binary):
+def kdk_check(root, imports, binary, mode=0):
     system = root/"System/Library"
     version = plistlib.loads((system/"CoreServices/SystemVersion.plist").read_bytes())
     require(version["ProductBuildVersion"] == "25G342", "wrong KDK build")
     exported = set(run("nm", "-arch", "x86_64", "-gjU", system/"Kernels/kernel").split())
     allowed = set()
     providers = {}
-    for kpi in ("BSDKernel", "IOKit", "Mach", "Libkern"):
+    for kpi in ("BSDKernel", "IOKit", "Mach", "Libkern") + (("Unsupported",) if mode else ()):
         folder = system/"Extensions/System.kext/PlugIns"/(kpi+".kext")
         info = plistlib.loads((folder/"Info.plist").read_bytes())
         providers[info["CFBundleIdentifier"]] = info["CFBundleVersion"]
@@ -52,9 +52,16 @@ def verify(binary, mode):
     reloc = {int(a, 16) for a in re.findall(
         r"^([0-9a-f]+) False .*? UNSIGND False", run("otool", "-rv", binary), re.M)}
     require(slots and slots <= reloc and end not in reloc, "missing vtable relocation")
-    require(len(slots) == 266 and len(imports) == 288 + mode, "unexpected ABI counts")
+    require(len(slots) == 266 and len(imports) == (288, 299)[mode], f"unexpected ABI counts {len(imports)} {len(slots)}")
     kit = os.environ.get("FLMH_OFFLINE_KDK", "/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk")
-    kdk_check(Path(kit), imports, binary)
+    asm = run("otool", "-tvV", binary)
+    require(bool(re.search(r"\bwrmsr\b", asm)) == bool(mode), "MSR gate mismatch")
+    if not mode:
+        stub = asm.split("__ZN"+cls+"5startEP9IOService:\n")
+        require(len(stub)==2 and [" ".join(row.split()[1:]) for row in stub[1].splitlines()[:5]]
+                == ["pushq %rbp", "movq %rsp, %rbp", "xorl %eax, %eax", "popq %rbp", "retq"],
+                "START=0 stub mismatch")
+    kdk_check(Path(kit), imports, binary, mode)
     print(f"START={mode} MH_KEXT_BUNDLE imports={len(imports)} slots={len(slots)} pure=0 "
           f"KDK=25G342 verified")
 

@@ -1,59 +1,127 @@
 // SPDX-License-Identifier: MIT
-// Host-only test doubles for the IOService calls used by this prototype.
 #pragma once
 #include <cassert>
 #include <cstring>
+#include <mutex>
+#include "Hardware.hpp"
 #define OSDeclareDefaultStructors(name)
 #define OSDefineMetaClassAndStructors(name, base)
 #define KMOD_EXPLICIT_DECL(id, version, start, stop)
 #define OSDynamicCast(type, obj) dynamic_cast<type *>(obj)
 using IOReturn = int;
-constexpr int kIOReturnSuccess = 0, kIOReturnBadArgument = -1, IOPMAckImplied = 0;
-constexpr unsigned kIOPMPowerOn = 1, kIOPMDeviceUsable = 2;
+using UInt32 = unsigned;
+using IOOptionBits = unsigned;
+using IORecursiveLock = std::recursive_mutex;
+inline IORecursiveLock *IORecursiveLockAlloc() { return new IORecursiveLock; }
+inline void IORecursiveLockFree(IORecursiveLock *p) { delete p; }
+inline void IORecursiveLockLock(IORecursiveLock *p) { p->lock(); }
+inline void IORecursiveLockUnlock(IORecursiveLock *p) { p->unlock(); }
+inline void IOLog(const char *) {}
+constexpr int kIOReturnSuccess=0, kIOReturnBadArgument=-1, IOPMAckImplied=0;
+constexpr unsigned kIOPMPowerOn=1, kIOPMDeviceUsable=2;
+constexpr unsigned kIOPMMessageBatteryStatusHasChanged=3, kIOMessageServicePropertyChange=4;
 struct IOPMPowerState { unsigned a,b,c,d,e,f,g,h,i,j,k,l; };
 struct OSObject {
-    virtual ~OSObject() = default;
-    int references = 0;
-    void release() { assert(references > 0); --references; }
+    virtual ~OSObject() { assert(!references); }
+    int references=0;
+    void release() { assert(references>0); --references; }
 };
-struct OSNumber : OSObject {
-    unsigned long long value = 0;
-    auto unsigned64BitValue() const { return value; }
-    unsigned unsigned32BitValue() const { return static_cast<unsigned>(value); }
+struct OSString : OSObject {
+    const char *value;
+    explicit OSString(const char *s):value(s) {}
+    bool isEqualTo(const char *s) const { return !std::strcmp(value,s); }
 };
+struct OSBoolean : OSObject {
+    bool value=true;
+    bool isTrue() const { return value; }
+};
+inline OSBoolean yes;
+inline auto kOSBooleanTrue=&yes;
 struct IOService {
-    OSNumber numbers[5];
-    IOService *provider = nullptr;
-    bool valid = false, pm = false, failPM = false;
-    unsigned proposed = 0;
+    OSString maker{"HUAWEI"}, battery{"FLMH-BAT"};
+    OSBoolean ac;
+    IOService *provider=nullptr;
+    bool valid=false, pm=false, failPM=false, known=true, interactive=false, pending=false;
+    unsigned appliedValue=256, thermalDelta=256;
     virtual ~IOService() = default;
-    virtual bool start(IOService *p) { provider = p; return true; }
-    virtual void stop(IOService *) { provider = nullptr; }
+    virtual bool start(IOService *p) { provider=p; return true; }
+    virtual void stop(IOService *) { provider=nullptr; }
+    virtual void free() {}
+    virtual void systemWillShutdown(IOOptionBits) {}
+    virtual IOReturn message(UInt32,IOService *,void *) { return -1; }
     virtual IOReturn setPowerState(unsigned long, IOService *) { return -1; }
     IOService *getProvider() { return provider; }
+    OSObject *getProperty(const char *) { return interactive ? kOSBooleanTrue : nullptr; }
     OSObject *copyProperty(const char *key) {
-        const char *keys[] = {"FLMHP","FLMHE","FLMHThreads","FLMHHWP","FLMHProfile"};
-        for (unsigned i=0; i<5; ++i) {
-            if (!std::strcmp(key,keys[i])) {
-                ++numbers[i].references;
-                return &numbers[i];
-            }
-        }
-        return nullptr;
+        OSObject *obj=nullptr;
+        if (!std::strcmp(key,"ExternalConnected") && known) obj=&ac;
+        if (!std::strcmp(key,"Manufacturer")) obj=&maker;
+        if (!std::strcmp(key,"DeviceName")) obj=&battery;
+        if (obj) ++obj->references;
+        return obj;
     }
     void setProperty(const char *key, unsigned value, unsigned bits) {
-        assert(!std::strcmp(key,"ProposedEPP") && bits==32);
-        proposed = value;
+        assert(bits==32);
+        if (!std::strcmp(key,"AppliedEPP")) appliedValue=value;
+        else thermalDelta=value;
     }
     void setProperty(const char *key, bool value) {
-        assert(!std::strcmp(key,"PolicyValid"));
-        valid = value;
+        if (!std::strcmp(key,"PolicyValid")) valid=value;
+        else pending=value;
     }
-    void PMinit() { assert(!pm); pm = true; }
-    void PMstop() { assert(pm); pm = false; }
+    void PMinit() { assert(!pm); pm=true; }
+    void PMstop() { assert(pm); pm=false; }
     void joinPMtree(IOService *device) { assert(device->provider==this && device->pm); }
     int registerPowerDriver(IOService *device, IOPMPowerState *, unsigned count) {
         assert(device==this && pm && count==2);
         return failPM ? -1 : 0;
+    }
+};
+
+struct Intel {
+    using Word=flmh::Word;
+    unsigned current=0, count=16, writes=0, fault=99, disabled=99, duplicate=99;
+    unsigned badLeaf=0xdead, failRead=0, badCpu=7, badWrite=99;
+    Word values[17]{}, caps=0x040d2039, status=0x00190000;
+    static Word initial(unsigned i) { return 0x1000000000002d04ULL | (Word(i+80)<<24); }
+    Intel() { for (unsigned i=0;i<17;++i) values[i]=initial(i); }
+    unsigned index() const { return current; }
+    void each(void (*fn)(void *), void *arg) {
+        for (current=0;current<count;++current) fn(arg);
+    }
+    flmh::Leaf cpuid(unsigned leaf) const {
+        if (leaf==badLeaf && current==badCpu) return {};
+        switch (leaf) {
+            case 0: return {0x23,0x756e6547,0x6c65746e,0x49656e69};
+            case 1: return {0xa06a4,0,0,32};
+            case 6: return {0xdf8ff7,0,0,0};
+            case 7: return {0,0,0,0x8000};
+            case 0x1a: return {current<8 ? 0x40000000u : 0x20000000u,0,0,0};
+            case 0x1f: return {1,current<8 ? 2u : 1u,256,
+                               current==duplicate ? 0u : current<8 ? current : 2*current};
+            case 0x80000000: return {0x80000004,0,0,0};
+            case 0x80000002: return {0x65746e49,0x2952286c,0x726f4320,0x4d542865};
+            case 0x80000003: return {0x6c552029,0x20617274,0x32312035,0x4835};
+            default: return {};
+        }
+    }
+    bool read(unsigned reg, Word &value) {
+        if (reg==failRead && current==badCpu) return false;
+        switch (reg) {
+            case flmh::enable: value=current!=disabled; break;
+            case flmh::capabilities: value=caps; break;
+            case flmh::request: value=values[current]; break;
+            case flmh::thermal: value=status; break;
+            default: assert(false);
+        }
+        return true;
+    }
+    bool writeRequest(Word v) {
+        assert(!((v^values[current])&~flmh::mask));
+        ++writes;
+        if (current==fault) { fault=99; return false; }
+        values[current]=v;
+        if (current==badWrite) { values[current]^=1ULL<<24; badWrite=99; }
+        return true;
     }
 };

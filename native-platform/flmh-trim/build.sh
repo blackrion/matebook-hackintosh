@@ -11,6 +11,8 @@ sdk=$(xcrun --show-sdk-path)
 for mode in 0 1; do
     clang++ -DFLMH_NATIVE_ALLOW_START="$mode" "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer sim.cpp -o "$work/sim"
     "$work/sim"
+    clang++ -DFLMH_NATIVE_ALLOW_START="$mode" "${flags[@]}" -fsanitize=thread sim.cpp -o "$work/tsan"
+    TSAN_OPTIONS=halt_on_error=1 "$work/tsan"
     clang++ -DFLMH_NATIVE_ALLOW_START="$mode" "${flags[@]}" sim.cpp -o "$work/plain"
     leaks --atExit -- "$work/plain" >"$work/leaks.log" 2>&1 || { cat "$work/leaks.log"; exit 1; }
     grep '0 leaks for 0 total leaked bytes' "$work/leaks.log"
@@ -19,6 +21,9 @@ for mode in 0 1; do
     bin="$bundle/Contents/MacOS/$name"
     mkdir -p "$(dirname "$bin")"
     cp Info.plist "$bundle/Contents/"
+    if [[ $mode == 1 ]]; then
+        /usr/libexec/PlistBuddy -c 'Add :OSBundleLibraries:com.apple.kpi.unsupported string 25.6.0' "$bundle/Contents/Info.plist"
+    fi
     clang++ "${flags[@]}" -mkernel -fapple-kext -fno-exceptions -fno-rtti -DKERNEL -nostdinc \
         -isystem "$sdk/System/Library/Frameworks/Kernel.framework/Headers" \
         -isystem "$(clang -print-resource-dir)/include" -DFLMH_NATIVE_ALLOW_START="$mode" \

@@ -1,13 +1,14 @@
-# FLMH 整机只读审计 · Stage 3h / 4f / 5d / 6d
+# FLMH 整机审计与 Phase D1 隔离实验 · Stage 3h / 4f / 5d / 6d
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
 
-## Stage 3g + 6c · 原生平台离线原型和隔离清单
+## Phase D1 · 原生平台与分阶段隔离清单
 
 本节命令从仓库根执行。只生成临时审阅材料。禁止据此引导或撤掉现役 FLMHPlatform。
 
 ```sh
 native-platform/flmh-trim/build.sh
+FLMH_STAGE_ALLOW_START=1 native-platform/flmh-trim/build.sh
 python3 -B -Werror native-platform/power/blockers.py
 python3 -B -Werror native-platform/usb_manifest/boot_plan.py
 python3 -B -Werror -m unittest discover -s native-platform
@@ -15,16 +16,21 @@ python3 -B -Werror -m unittest matebook14-native/tests/test_references.py matebo
 native-platform/scripts/verify_native_all.sh
 ```
 
-### 2026-12-27 本机 25G342 离线结果
+### 2026-12-28 本机 25G342 离线结果
 
-| FLMH_NATIVE_ALLOW_START | x86_64 MH_KEXT_BUNDLE 导入数 | 主类虚表重定位槽 / 纯虚引用 | 主机 ASan + UBSan / 独立 leaks | KDK 导出与 KPI |
+| FLMH_NATIVE_ALLOW_START | x86_64 MH_KEXT_BUNDLE 导入匹配 | 主类虚表重定位槽 / 纯虚引用 | ASan + UBSan、独立 TSan | leaks |
 |---|---:|---:|---|---|
-| 0 默认拒绝 | 288 | 266 / 0 | 通过 / 0 字节 | 288/288 |
-| 1 隔离编译 | 289 | 266 / 0 | 通过 / 0 字节 | 289/289 |
+| 0 默认拒绝 | 288/288 | 266 / 0 | 通过 | 0 字节 |
+| 1 隔离实验 | 299/299 | 266 / 0 | 通过 | 0 字节 |
 
-Xcode SDK 内核头，双模式 `-Wall -Wextra -Werror`、临时签名严格校验通过。构建只将 0 包、REVIEW.txt、SHA256SUMS 放入 `/tmp/native-platform-usb-stage/`。1 包检查后随临时目录清除。虚表检查按当前链接器的 8 字节尾部对齐，逐槽检查重定位及全符号表纯虚引用，未证明运行时 ABI。默认只读本机 `/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk`，也可用 `FLMH_OFFLINE_KDK` 指向同构副本。先核对系统构建号与四组 KPI 版本，再逐符号检查 kernel 导出和声明 KPI 集合的交集。缺失即中止打包。
+每次用 Xcode SDK 内核头及 `-Wall -Wextra -Werror` 构建、临时签名并严格验证两个模式。默认只发布到 `/tmp/native-platform-usb-stage/`。显式指定 `FLMH_STAGE_ALLOW_START=1` 只更新 `/tmp/native-platform-usb-stage-isolated/`。各自含 REVIEW.txt 和 SHA256SUMS，既有目录留存备份。总检只接收默认包，复查拒绝启动桩和无 WRMSR。禁止据此部署。
 
-`FLMH0001` 是未接入的提供方契约。1 模式要求 FLMHP、FLMHE、FLMHThreads 为 4、8、16，FLMHHWP 为 1，FLMHProfile 为 0/1/2。无有效输入就拒绝启动，唤醒丢失能力时撤销提案。AC/电池采用既有 48/128，交互 32 是仿真假设。状态机支持单步回滚，睡醒后清空回滚记录。ProposedEPP 为 256 表示无效。主机替身覆盖 PM 注册失败、错误对象、拓扑溢出、能力丢失和 100 轮回调。未读取真实各核能力、接入供电切换或写 MSR，不改 dualq、空闲表、PL1 或 XCPM。未接管 EC、传感器和键盘。
+默认 KDK 为 `/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk`，可用 `FLMH_OFFLINE_KDK` 指向同构副本。逐符号要求同时存在于 kernel 导出和声明的 KPI 集合，核对版本、虚表重定位与纯虚引用。实验包额外依赖 `com.apple.kpi.unsupported` 的 cpu_number、mp_rendezvous_no_intrs 和 rdmsr_carefully。离线检查不能证明系统信任或运行时 ABI。
+
+- 独立匹配类别绑定 IOPMPowerSource，要求 Manufacturer=HUAWEI、DeviceName=FLMH-BAT。只读采样确认本机这两个字段和 ExternalConnected，原始 CPUID 单核样本签名为 0xA06A4。逐核要求 GenuineIntel、06_AA、125H 品牌、混合核心及 HWP/EPP 特性。用 1AH 核类型与 1FH SMT 层、x2APIC ID 校验 4 对 P 线程和 8 个单线程 E 类核。0x20 本身无法区分 LP-E，仍需实机核对固件拓扑。
+- 启动、供电切换、唤醒时逐核检查 0x770、0x771 与 0x774。包控制且本地 EPP 无效时拒绝。仅改 0x774[31:24]，AC 48，电池 128。实验 personality 可选布尔属性 FLMHInteractive，仅在 AC 下选 32，撤销属性后下次供电通知或唤醒回到正常策略。默认包和隔离包均未开启该属性。无轮询，不改 XCPM、dualq、空闲表或 PL1。
+- 首次写入保存每核原值。睡眠、供电未知、失败、停止与关机重启时按最新非 EPP 位合并原 EPP，写后读回。不可达或 HWP 关闭时保留待恢复状态，重试前禁止新策略。RestorePending 为真或停机日志报告失败时停止实验。AppliedEPP 是最近一次成功值，PackageThermalDelta 是 [Intel SDM 第 16 章](https://cdrdv2-public.intel.com/858456/253669-088-sdm-vol-3b.pdf) 定义的 0x1B1[22:16] 距封装 TCC 激活温度的摄氏度差值。256 表示无效。
+- 主机替身验证错误平台、供电未知、100 轮睡醒、并发通知、逐核写失败和读回异常、恢复重试及非 EPP 位保留。未加载 Kext，未写真实 MSR。KPI 未提供 wrmsr_carefully，隔离包使用固定地址 WRMSR，无法捕获硬件写异常。全核同步延迟、睡醒时在线核集合、系统后续覆盖、恢复可靠性及长期功耗均待实测。
 
 ### 深睡观察和隔离准入
 
@@ -72,7 +78,11 @@ Xcode SDK 内核头，双模式 `-Wall -Wextra -Werror`、临时签名严格校�
 
 总检包含限时 90 秒的蓝图检查。也可单独运行 `python3 -B -Werror native-platform/usb_manifest/oc_patch_plan.py`。输出为 `/tmp/native-platform-audit/OC_NATIVE_USB_DIFF.json` 与同名 Markdown。只读取仓内清单、预检包和校验所需的系统及 KDK 元数据，不探测 EFI，不生成 config.plist。
 
-四张保留表按提供方优先排序，八张 C 类表列为停用候选。11 个 A 类旧 ID 须待对应功能接管后再停用。保留 B 类 FLMHPlatform 的板级职责。五个 Kext 的声明依赖均来自 Apple，独立项依次为 XeGraphics、XeFramebuffer、FLMHTouchpad、FLMHKeyboard、FLMHPlatformNative。重复 ID、循环、未解析依赖、缺件或散列不符均阻断。XeMTLDriver、XeVADriver 仅供用户态复核。缺 FLMHSet1Provider，固件接口与 FLMH0001 未签收，禁止据此引导。
+四张保留表按提供方优先排序，八张 C 类表列为停用候选。11 个 A 类旧 ID 须待对应功能接管后再停用。保留 B 类 FLMHPlatform 的板级职责。五个 Kext 的声明依赖均来自 Apple，独立项依次为 XeGraphics、XeFramebuffer、FLMHTouchpad、FLMHKeyboard、FLMHPlatformNative。重复 ID、循环、未解析依赖、缺件或散列不符均阻断。XeMTLDriver、XeVADriver 仅供用户态复核。默认包全部禁止启动。两份蓝图均按以下顺序审阅。
+
+1. Tier 1 输入可独立试测。核验四张 SSDT、LPSS 所有权及回退输入后，用隔离 FLMHTouchpad 和 FLMHKeyboard 替换 VoodooI2C 与 VoodooPS2。Stage 4g 已内建 i8042 提供层，Phase A1 已支持 MT2 0x44。验证 HID 绑定、多指、键盘释放与睡醒。
+2. Tier 2 平台对照。保留现役 FLMHPlatform 的 EC、风扇和键盘背光职责，先隔离旧 EPP 写入方。不能隔离时暂停此层。
+3. Tier 3 图形与媒体。待验证资源移交、AGDC、120 Hz 真 10-bit、睡醒、跨进程 IOSurface、Metal 像素和沙盒 VideoToolbox 冷启动硬解及长稳。
 
 ### Stage 6d 静音对照
 

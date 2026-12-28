@@ -100,6 +100,12 @@ class Staging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dual-mode"):
             stack.gate(self.root, "platform")
 
+    def test_isolated_platform_never_passes_default_gate(self):
+        (self.root/"REVIEW.txt").write_text(
+            "OFFLINE ONLY | 25G342 x86_64 | FLMH_NATIVE_ALLOW_START=1\n")
+        with self.assertRaisesRegex(ValueError, "requires START=0"):
+            stack.gate(self.root, "platform")
+
     def test_unlisted_legacy(self):
         (self.root/"VoodooI2C.kext").mkdir()
         with self.assertRaises(ValueError):

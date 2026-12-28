@@ -13,13 +13,23 @@ from scripts.output import BASE, publish
 from scripts.verify_native_all import module, SCRIPTS
 from usb_manifest.verify_stack_bundle import LIMITS, GATES, default_start, require
 
-BOUNDARY = dict(LIMITS, platform="仅 EPP 提案，缺可信拓扑提供方、EC、传感器和键盘交接",
+BOUNDARY = dict(LIMITS,
                 metal="编译器不注入 OpenCore，待原生 GPU 跨进程和图像验收")
+TIERS = [
+    "Tier 1 · 输入可独立试测。核对四张 SSDT、固件重命名及 LPSS 所有权，备好外接输入与回退盘。"
+    "仅在测试盘用隔离 START=1 的 FLMHTouchpad / FLMHKeyboard 替换 VoodooI2C / VoodooPS2，避免双驱。"
+    "Stage 4g 已内建 i8042，Phase A1 已支持 MT2 0x44。验证按键释放、多指、原生 HID 绑定、睡醒与回退。",
+    "Tier 2 · 平台对照。保留现役 FLMHPlatform 的 EC、风扇、键盘背光职责，禁止整包删除。"
+    "先隔离现役 EPP 写入方，再对比 FLMHPlatformNative 隔离包的逐核读回、AC/电池、温度差值及睡醒恢复。"
+    "不能隔离写入方或恢复失败则停止，退回基线。",
+    "Tier 3 · 图形与媒体待闭环。验证双 Kext 资源交接、AGDC、120 Hz 10-bit 翻页与睡醒、"
+    "跨进程 IOSurface 同步、原生 Metal 像素与负载、沙盒 VideoToolbox 冷启自动发现和硬解长稳。",
+]
 PAIRS = {
     "IntelXe": "XeGraphics.kext", "NMXAccel": "XeGraphics.kext",
     "NMXAGDC": "XeFramebuffer.kext (AGDC)", "IntelXeFB": "XeFramebuffer.kext",
     "FLMHPlatform": "FLMHPlatformNative.kext 只覆盖部分策略，禁止整包撤除",
-    "PS2Controller": "FLMHKeyboard.kext 缺 FLMHSet1Provider", "PS2Keyboard": "FLMHKeyboard.kext 待验证键盘与背光",
+    "PS2Controller": "FLMHKeyboard.kext 内建 i8042 / FLMHSet1Provider", "PS2Keyboard": "FLMHKeyboard.kext 待验证键盘与背光",
     "VoodooInput": "AppleMultitouchTrackpadHIDEventDriver 待绑定",
     **{name: "FLMHTouchpad.kext 待硬件验证" for name in
        ("VoodooGPIO", "VoodooI2C", "VoodooI2CServices", "VoodooI2CHID")},
@@ -55,7 +65,7 @@ def plan():
     tables = audit()
     require(tables["valid"], str(tables["errors"]))
     return dict(target="FLMH-XX-PCB 125H 8086:7D55 25G342", boot_allowed=False,
-                owner_review=["只用独立测试 U 盘，确认回退介质和输入可用，禁止按本清单直接引导。",
+                tiers=TIERS, owner_review=["只用独立测试 U 盘，确认回退介质和输入可用，禁止按本清单直接引导。",
                               "核实固件重命名、背光、匹配顺序与依赖，逐项签收后由机主决定。",
                               "用户态包单独审查签名、信任与自动发现，不加入 Kernel/Add。"],
                 acpi=dict(add=["SSDT-"+k+".aml" for k in tables["kept"]],
@@ -68,7 +78,7 @@ def plan():
 
 def render(p):
     rows = ["# OpenCore 隔离审阅 · "+p["target"], "", "**禁止引导，全部模块实机未签收。**",
-            *p["owner_review"], "", "## ACPI/Add · 源码闭合，固件未验证",
+            *p["owner_review"], "", "## 分阶段独立 U 盘实验", *p["tiers"], "", "## ACPI/Add · 源码闭合，固件未验证",
             "候选 "+", ".join(p["acpi"]["add"]), "排除 "+", ".join(p["acpi"]["exclude"]),
             "", "## Kernel/Add · 退场顺序与前提", "|旧 ID|处置|候选|验收|", "|---|---|---|---|"]
     for r in p["kexts"]:

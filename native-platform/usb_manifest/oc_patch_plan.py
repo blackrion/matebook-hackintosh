@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acpi.verify_minimal_set import audit
 from scripts.ledger import rules
 from scripts.output import BASE, publish
-from usb_manifest.boot_plan import ledger, USERSPACE
+from usb_manifest.boot_plan import ledger, USERSPACE, TIERS
 from usb_manifest.verify_stack_bundle import PACKAGES, SOURCE_ONLY, inspect, locate, manifest, require
 
 # Stable review priority for independent providers, not invented linkage.
@@ -19,7 +19,7 @@ REVIEW = [
     "只审阅独立测试 U 盘方案，确认回退介质和独立输入可用。禁止直接引导。",
     "复核固件重命名、四表外部符号、背光及八表停用风险。",
     "重新核验包摘要、签名和系统信任。用户态 Bundle 单独审查自动发现。",
-    "五个 START=0 均拒绝启动。核实 FLMH0001 与缺失的 FLMHSet1Provider，保留现役平台职责。",
+    "五个 START=0 均拒绝启动。实验包必须单独复核，保留现役平台职责。",
     "逐项验证显示、输入、供电和睡醒交接后再决定旧栈退场。"
 ]
 
@@ -75,12 +75,12 @@ def plan(tmp=Path("/tmp")):
                 firmware_required=tables["firmware_required"], firmware_verified=False,
                 disable_after_handoff=[r for r in ledger(rules()) if r["group"] == "A"],
                 kernel_order=kernel, userspace=[r for r in rows if r["item"].endswith(".bundle")],
-                userspace_mapping=USERSPACE, owner_review=REVIEW)
+                userspace_mapping=USERSPACE, owner_review=REVIEW, tiers=TIERS)
 
 
 def render(data):
     lines = ["# 独立 U 盘离线蓝图 · "+data["target"], "**禁止引导 · live_boot_verified=false**",
-             "## ACPI/Add", "保留 "+", ".join(data["acpi_keep"]), "",
+             "## 分阶段独立 U 盘实验", *data["tiers"], "## ACPI/Add", "保留 "+", ".join(data["acpi_keep"]), "",
              "停用 C 类 "+", ".join(data["acpi_disable"]), "## 接管验收后停用"]
     for row in data["disable_after_handoff"]:
         lines.append("- {bundle_id} → {replacement} · {check}".format(**row))
