@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Build diagnostic objects separately so profiling never changes the scan binary."""
+"""Prepare diagnostic sources and flags separately so profiling never changes the scan binary."""
 import json
 from pathlib import Path
 import shlex
-import subprocess
 import sys
 
 build, out = map(Path, sys.argv[1:])
@@ -70,7 +69,9 @@ for e in json.loads((build/'compile_commands.json').read_text()):
     if src.name in ('brw_nir.c','brw_shader.cpp','brw_compile_cs.cpp'):
         instrument(src, src.name)
         cmd = shlex.split(e['command'])
-        subprocess.run(cmd[:cmd.index('-MD')] + ['-c',out/src.name,'-o',out/(src.name+'.o')], cwd=build, check=True)
+        # Keep Mesa's per-file flags but use the same compiler wrappers as stage 1.
+        first = next(i for i, arg in enumerate(cmd) if arg.startswith('-'))
+        (out/(src.name+'.rsp')).write_text(shlex.join(cmd[first:cmd.index('-MD')]))
 for path in ('compiler/air_to_intel.c','tests/test_quartzcore_corpus.c'):
     src = Path('native-metal')/path
     instrument(src, src.name)

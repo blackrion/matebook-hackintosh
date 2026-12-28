@@ -1,9 +1,43 @@
 # SPDX-License-Identifier: MIT
-"""Assemble original, single-entry AIR probes. No framework files required."""
-from pathlib import Path
-import subprocess
-import sys
+"""Scan system MPS kernels or assemble independent, synthetic AIR probes."""
+import argparse
+import os
+import re
 import struct
+import subprocess
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description="Scan 25G342 MPS kernels or assemble synthetic AIR probes")
+parser.add_argument("directory", nargs="?", type=Path, help="assemble all synthetic probes here instead of scanning MPS")
+group = parser.add_mutually_exclusive_group()
+group.add_argument("--subset", help="one-based MPS ordinals separated by commas, or a file of ordinals (first TSV column)")
+group.add_argument("--fast", action="store_true", help="scan a small Gen8 sample")
+cli = parser.parse_args()
+if cli.directory is None:
+    os.environ.pop("NM_MPS_RETRY", None)
+    selection = "1,128,1024,2246,3378" if cli.fast else cli.subset
+    if selection is not None:
+        if not re.fullmatch(r"[0-9]+(,[0-9]+)*", selection):
+            try:
+                lines = Path(selection).read_text().splitlines()
+                if lines and lines[0].startswith("ordinal\t"):
+                    lines.pop(0)
+            except OSError as exc:
+                parser.error(str(exc))
+            selection = ",".join(line.split("\t")[0].strip() for line in lines
+                                 if line.strip() and not line.lstrip().startswith("#"))
+        if not re.fullmatch(r"[0-9]+(,[0-9]+)*", selection):
+            parser.error("expected ordinals or a file with one ordinal per line")
+        indices = sorted(set(map(int, selection.split(","))))
+        if indices[0] < 1 or indices[-1] > 3378:
+            parser.error("MPS ordinals must be in 1..3378")
+        os.environ["NM_MPS_RETRY"] = "," + ",".join(map(str, indices)) + ","
+    script = Path(__file__).resolve().parents[1] / "scripts/build_stage1_mps.sh"
+    os.execvp("bash", ["bash", str(script)])
+if cli.fast or cli.subset is not None:
+    parser.error("MPS selectors cannot be combined with a synthetic probe directory")
+assembler = subprocess.check_output(["xcrun", "-f", "air-as"], text=True).strip()
+
 
 def emit(name, declarations, body, *, texture=False, texture_array=None):
     ir = f'''target triple = "air64-apple-macosx26.0.0"
@@ -28,10 +62,10 @@ define void @probe(i8 addrspace(1)* %p, i32 %id) {{
     if texture:
         ir = ir.replace('!"air.buffer"', '!"air.texture"').replace(
             '!"air.address_space", i32 1', '!"air.arg_type_name", !"texture2d<float, read_write>"')
-    subprocess.run(["xcrun", "air-as", "-o", Path(sys.argv[1])/(name+".bc"), "-"],
+    subprocess.run([assembler, "-o", cli.directory/(name+".bc"), "-"],
                    input=ir, text=True, check=True)
 
-    path = Path(sys.argv[1])/(name+".bc")
+    path = cli.directory/(name+".bc")
     data = path.read_bytes()
     if data[:4] == bytes.fromhex("dec0170b"):
         offset, size = struct.unpack_from("<II", data, 8)

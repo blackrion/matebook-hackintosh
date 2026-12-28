@@ -8,7 +8,7 @@ fi
 NM_VALIDATE=1
 source "$(dirname "$0")/stage1_common.sh"
 lib=/System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib
-clang "${flags[@]}" "${includes[@]}" native-metal/compiler/air_render.c native-metal/xe_submit/skylight_blur_live.c \
+stage_build "${flags[@]}" "${includes[@]}" native-metal/compiler/air_render.c native-metal/xe_submit/skylight_blur_live.c \
     "${objs[@]}" "${libs[@]}" -framework IOKit -framework IOSurface -framework CoreFoundation -o "$out/skylight_blur_live"
 if [[ ${1:-} == --offline ]]; then
     audit_stage1 "$out/skylight_blur_live" skylight_blur-

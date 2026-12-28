@@ -7,7 +7,7 @@ if (( $# )) && [[ $# != 1 || $1 != --offline ]]; then
 fi
 NM_VALIDATE=1
 source "$(dirname "$0")/stage1_common.sh"
-clang "${flags[@]}" "${includes[@]}" -c native-metal/compiler/air_render.c -o "$out/wave15.o"
+"${cc[@]}" "${flags[@]}" "${includes[@]}" -c native-metal/compiler/air_render.c -o "$out/wave15.o"
 for name in msaa4x liquid_glass simdgroup; do
     lib="$out/msaa4x.metallib"
     if [[ $name != liquid_glass ]]; then
@@ -18,7 +18,7 @@ for name in msaa4x liquid_glass simdgroup; do
     extra=(-framework IOSurface -framework CoreFoundation)
     if [[ $name == simdgroup ]]; then extra=(native-metal/compiler/air_to_intel.c); fi
     exe="$out/${name}_live"
-    clang "${flags[@]}" "${includes[@]}" "native-metal/xe_submit/${name}_live.c" "${extra[@]}" \
+    stage_build "${flags[@]}" "${includes[@]}" "native-metal/xe_submit/${name}_live.c" "${extra[@]}" \
         "$out/wave15.o" "${objs[@]}" "${libs[@]}" -framework IOKit -o "$exe"
     widths=(0)
     if [[ $name == simdgroup ]]; then widths=(16 32); fi

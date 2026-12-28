@@ -16,6 +16,7 @@
 #include "intel/dev/intel_debug.h"
 #include "intel/dev/intel_device_info.h"
 #include "util/ralloc.h"
+#include "dump.h"
 
 static double now_ms(void) {
     struct timespec ts;
@@ -103,7 +104,9 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
         compiler->spilling_rate=4;
         compiler->register_pressure_threshold=64;
     }
+    dump_nir(nir, "before.nir");
     brw_preprocess_nir(compiler, nir, &nir_opts);
+    dump_nir(nir, "after.nir");
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
     nir_lower_compute_system_values_options csv_opts = {0};
@@ -125,7 +128,10 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
     params.key = &key.base;
     params.prog_data = &prog_data.base;
 
+    dump_begin(&params);
     const unsigned *assembly = brw_compile(compiler, &params);
+    dump_end(&params);
+    dump_eu(&devinfo, assembly, params.prog_data);
     if (!assembly || prog_data.base.program_size == 0) {
         if (err && err_cap) {
             snprintf(err, err_cap, "brw_compile failed: %s",

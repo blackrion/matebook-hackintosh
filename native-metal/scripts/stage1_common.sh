@@ -1,7 +1,20 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 set -euo pipefail
+# A fast-suite subshell inherits the already prepared validation build.
+if declare -F stage_build >/dev/null; then return; fi
 cd "$(dirname "$0")/../.."
+export PATH="$HOME/.local/bin:$PATH"
+jobs=${JOBS:-$(sysctl -n hw.ncpu)}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo "Invalid JOBS" >&2; exit 2; }
+cc=("$(xcrun -f clang)")
+cxx=("$(xcrun -f clang++)")
+if [[ ${HACKTION_NO_CCACHE:-0} == 1 ]]; then
+    export CCACHE_DISABLE=1
+elif command -v ccache >/dev/null; then
+    cc=(ccache "${cc[@]}")
+    cxx=(ccache "${cxx[@]}")
+fi
 out=/tmp/native-metal-proto
 rev=f01e9b07a91f7e7ab730edfbb383b083f146067b
 patch=native-metal/patches/mesa-f01e9b0.diff
@@ -52,27 +65,91 @@ targets=(
     src/util/{libxmlconfig,libmesa_util,blake3/libblake3}.a
     src/c11/impl/libmesa_util_c11.a
 )
-ninja -C "$b" -j "${JOBS:-6}" src/intel/genxml/gen125_pack.h "${targets[@]}"
+ninja -C "$b" -j "$jobs" src/intel/genxml/gen125_pack.h "${targets[@]}"
+out=${NM_STAGE_DIR:-$out}
+mkdir -p "$out"
 libs=()
 for target in "${targets[@]}"; do libs+=("$b/$target"); done
 libs+=(-lc++ -lz)
 
 # Match Mesa preprocessor ABI, including NDEBUG and HAVE_*.
-python3 - "$b" > "$out/defines.rsp" <<'PY'
-import json, shlex, sys
+python3 - "$b" "$out/defines.rsp" <<'PY'
+import json, os, shlex, sys, tempfile
 db = json.load(open(sys.argv[1] + '/compile_commands.json'))
 cmd = next(e['command'] for e in db if e['file'].endswith('/nir_builder.c'))
-print(shlex.join([a for a in shlex.split(cmd) if a.startswith('-D')]))
+with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(sys.argv[2]), delete=False) as rsp:
+    print(shlex.join([a for a in shlex.split(cmd) if a.startswith('-D')]), file=rsp)
+os.replace(rsp.name, sys.argv[2])
 PY
-flags=(-std=c11 -O2 -Wall -Wextra -Werror)
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+flags=(-isysroot "$sdk" -std=c11 -O2 -Wall -Wextra -Werror)
 includes=("@$out/defines.rsp" -isystem "$s/include" -isystem intelxe-mtl/kernel/IntelXe/uapi)
 for dir in src src/compiler src/compiler/nir src/intel src/intel/compiler src/intel/compiler/gen src/intel/compiler/brw src/intel/genxml; do
     includes+=(-isystem "$b/$dir" -isystem "$s/$dir")
 done
-for name in metallib air_bc; do
-    clang "${flags[@]}" -c native-metal/air/$name.c -o "$out/$name.o"
-done
-objs=("$out/metallib.o" "$out/air_bc.o")
+# Bash 3.2 lacks wait -n. Drain each bounded batch before linking or cleanup.
+wait_stage_jobs() {
+    local pid failed=0
+    if (( ${#pids[@]} )); then
+        for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+        pids=()
+    fi
+    return "$failed"
+}
+
+# Each batch owner declares its own pids array.
+queue_stage_job() {
+    "$@" &
+    pids+=("$!")
+    if (( ${#pids[@]} == jobs )); then wait_stage_jobs; fi
+}
+
+# Stage scripts pass C sources, compiler options, libraries and a final -o.
+# Give every invocation a private object directory, also for sanitizer builds.
+stage_build() (
+    local arg operand=0
+    local -a sources=() options=() link=()
+    stage_tmp=$(mktemp -d "$out/objects.XXXXXX")
+    trap 'rm -rf "$stage_tmp"' EXIT
+    for arg in "$@"; do
+        if (( operand )); then
+            link+=("$arg")
+            operand=0
+            continue
+        fi
+        case $arg in
+            *.c) sources+=("$arg") ;;
+            -framework|-o) link+=("$arg"); operand=1 ;;
+            *.o|*.a|-l*) link+=("$arg") ;;
+            -fsanitize=*) options+=("$arg"); link+=("$arg") ;;
+            *) options+=("$arg") ;;
+        esac
+    done
+    local -a objs=()
+    compile_batch "$stage_tmp" "${sources[@]}"
+    clang "${objs[@]}" "${link[@]}"
+)
+
+compile_objects() {
+    local -a options=("${flags[@]}" "${includes[@]}")
+    compile_batch "$@"
+}
+
+# Caller supplies options and receives the object paths in link order.
+compile_batch() {
+    local dest=$1 src obj
+    local -a pids=()
+    shift
+    for src in "$@"; do
+        obj="${src##*/}"
+        obj="$dest/${#objs[@]}-${obj%.*}.o"
+        objs+=("$obj")
+        queue_stage_job "${cc[@]}" "${options[@]}" -c "$src" -o "$obj"
+    done
+    wait_stage_jobs
+}
+objs=()
+compile_objects "$out" native-metal/air/{metallib,air_bc}.c
 
 audit_stage1() {
     local exe=$1 prefix=$2

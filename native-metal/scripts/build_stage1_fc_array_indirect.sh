@@ -9,11 +9,8 @@ NM_VALIDATE=1
 source "$(dirname "$0")/stage1_common.sh"
 dir=$(mktemp -d "$out/fc-array.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
-for src in air_render air_to_intel isa_cache; do
-    clang "${flags[@]}" "${includes[@]}" -c "native-metal/compiler/$src.c" -o "$dir/$src.o"
-    objs+=("$dir/$src.o")
-done
-clang "${flags[@]}" "${includes[@]}" native-metal/tests/test_fc_corpus.c \
+compile_objects "$dir" native-metal/compiler/{air_render,air_to_intel,isa_cache}.c
+stage_build "${flags[@]}" "${includes[@]}" native-metal/tests/test_fc_corpus.c \
     "${objs[@]}" "${libs[@]}" -o "$dir/fc_corpus"
 audit_stage1 "$dir/fc_corpus" fc-corpus-
 "$dir/fc_corpus" /System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib \
@@ -29,7 +26,7 @@ for name in func_const tex_array; do
     else
         sources+=(native-metal/xe_submit/indirect_live.c)
     fi
-    clang "${flags[@]}" "${includes[@]}" \
+    stage_build "${flags[@]}" "${includes[@]}" \
         "${sources[@]}" "${objs[@]}" "${libs[@]}" \
         -framework IOKit -framework IOSurface -framework CoreFoundation -o "$dir/$name"
     if [[ ${1:-} == --offline ]]; then

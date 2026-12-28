@@ -4,6 +4,49 @@ SPDX-License-Identifier: MIT
 
 Stage 1.1 在 MateBook 14 2024 的 Meteor Lake UMA 核显上验证一个一维 FP32 向量加法内核。目标为 `8086:7D55`、gfx 12.70、macOS 26.7.3 Tahoe（25G342）。[整机路线图](../docs/native-macos-roadmap.md)中的系统 Metal 插件与标准 IOAccelerator 接入仍待完成。
 
+## 离线内循环与三层差分
+
+从仓库根目录运行。首次构建会准备固定版本 Mesa。默认并发数取自 `hw.ncpu`，
+可用 `JOBS=4` 限制。C/C++ 编译自动使用 PATH 中的 ccache，含 `~/.local/bin`。
+`HACKTION_NO_CCACHE=1` 可关闭缓存。链接与 Apple Metal 工具直接运行。
+
+```sh
+bash native-metal/scripts/verify_metal_fast.sh
+python3 native-metal/tests/mps_air.py --fast
+python3 native-metal/tests/mps_air.py --subset 1,128,1024
+python3 native-metal/tests/mps_air.py --subset native-metal/tests/mps_gen7_failures.tsv
+```
+
+快速脚本使用验证版 Mesa，覆盖 compute 解析、编译与 dispatch 检查、6 个合成
+lowering 探针、Gen2/3/4 离线 DWORD 与反射，以及 5 个真实 MPS 内核。
+子集按七库全局序号（1–3378）去重排序。文件每行一个序号，支持 TSV 首列、
+`ordinal` 表头与 `#` 注释。子集沿用串行复验规则，任一内核未生成 ISA 就返回失败。
+无参 `mps_air.py` 执行完整七库扫描，传目录时保留生成全部合成探针的用法。
+最终签收仍需运行以下完整检查及下文 Gen5–8 清单复验。
+
+```sh
+bash native-metal/scripts/build_stage1_mps_lowering.sh
+for gen in 2 3 4; do
+    bash "native-metal/scripts/build_stage1_generic_v$gen.sh" --offline || exit 1
+done
+python3 native-metal/tests/mps_air.py
+```
+
+`dump_3layer.sh` 接受一个输入并输出文本，或接受两个输入并输出统一差分。
+支持 `.metal`、`.air` 和 `.metallib`。可用 `--entry` 选择入口。计算使用 32 线程工作组，
+图形按独立阶段编译。诊断信息写入 stderr，临时文件在退出时删除。
+
+```sh
+bash native-metal/scripts/dump_3layer.sh native-metal/tests/vec_add.metal
+bash native-metal/scripts/dump_3layer.sh --entry tri_fs native-metal/tests/tri_render.metal
+bash native-metal/scripts/dump_3layer.sh old.air new.metallib
+bash native-metal/tests/test_dump_3layer.sh
+```
+
+第一层由 `air-opt -S` 读取入口的原始 bitcode。第二层在 `brw_preprocess_nir` 前后
+调用 `nir_print_shader`。第三层保留每个 SIMD 宽度最后一次 `brw_print_instructions`
+优化快照，并用 `gen_print` 解码最终 EU 机器码。只有诊断程序启用这些输出。
+
 ## Stage 1.1 计算构建与真机自检
 
 从仓库根目录执行。当前脚本为向量加法、Stage 1.2f 栈样例和 Stage 1.2h 动态分派各提交一次 CCS0 任务。加 `--offline` 可只编译和审计。

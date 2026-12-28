@@ -4,14 +4,14 @@ set -euo pipefail
 NM_VALIDATE=1
 source "$(dirname "$0")/stage1_common.sh"
 library=/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSMatrix.framework/Resources/default.metallib
-clang "${flags[@]}" "${includes[@]}" native-metal/compiler/{air_render,air_to_intel}.c \
+stage_build "${flags[@]}" "${includes[@]}" native-metal/compiler/{air_render,air_to_intel}.c \
     native-metal/xe_submit/vec_add_live.c "${objs[@]}" "${libs[@]}" -framework IOKit -o "$out/mps_update"
 run_stage1 "$out/mps_update" "$library" mps-update- --mps-update
 for mode in oled yuv; do
     opts=(-DNM_OLED -DP010=1)
     if [[ $mode == oled ]]; then opts+=(-DNM_COMPOSE); fi
     exe="$out/oled-$mode"
-    clang "${flags[@]}" "${includes[@]}" "${opts[@]}" native-metal/compiler/air_render.c \
+    stage_build "${flags[@]}" "${includes[@]}" "${opts[@]}" native-metal/compiler/air_render.c \
         "native-metal/xe_submit/${mode}_live.c" "${objs[@]}" "${libs[@]}" \
         -framework IOKit -framework IOSurface -framework CoreFoundation -o "$exe"
     xcrun -sdk macosx metal -Wall -Wextra -Werror "${opts[@]}" -c native-metal/tests/yuv.metal -o "$exe.air"

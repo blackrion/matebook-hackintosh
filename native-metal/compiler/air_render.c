@@ -7,6 +7,7 @@
 #include "intel/dev/intel_debug.h"
 #include "intel/dev/intel_device_info.h"
 #include "util/ralloc.h"
+#include "dump.h"
 
 #include "air_ops.h"
 #include "air_matrix.h"
@@ -2313,7 +2314,9 @@ static const unsigned *compile_stage(const struct brw_compiler *compiler,
     p->validated = true;
     snprintf(p->error, sizeof(p->error), "brw_compile");
     struct brw_nir_compiler_opts opts = {0};
+    dump_nir(b.shader, "before.nir");
     brw_preprocess_nir(compiler, b.shader, &opts);
+    dump_nir(b.shader, "after.nir");
     nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
     struct brw_vs_prog_key vk = {.max_payload_percent = 90};
     struct brw_fs_prog_key fk = {.multisample_fbo = p->multisample ? INTEL_ALWAYS : INTEL_NEVER};
@@ -2331,7 +2334,10 @@ static const unsigned *compile_stage(const struct brw_compiler *compiler,
         params.fs.max_polygons = 1;
     }
     // Public dispatcher selects brw_compile_vs / brw_compile_fs by NIR stage.
+    dump_begin(&params);
     const unsigned *code = brw_compile(compiler, &params);
+    dump_end(&params);
+    dump_eu(p->dev, code, params.prog_data);
     if (!code) fprintf(stderr, "%s: %s\n", m->kernel_name, params.error_str ? params.error_str : "compile failed");
     return code;
 }

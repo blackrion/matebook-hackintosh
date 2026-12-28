@@ -9,14 +9,14 @@ NM_VALIDATE=1
 source "$(dirname "$0")/stage1_common.sh"
 xcrun -sdk macosx metal -Wall -Wextra -Werror -c native-metal/tests/stencil_mask.metal -o "$out/stencil.air"
 xcrun -sdk macosx metallib "$out/stencil.air" -o "$out/stencil.metallib"
-clang "${flags[@]}" "${includes[@]}" -c native-metal/compiler/air_render.c -o "$out/wave14.o"
+"${cc[@]}" "${flags[@]}" "${includes[@]}" -c native-metal/compiler/air_render.c -o "$out/wave14.o"
 for name in bcs_blit stencil quartzcore_glass; do
     lib="$out/stencil.metallib"
     if [[ $name == quartzcore_glass ]]; then
         lib=/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib
     fi
     exe="$out/${name}_live"
-    clang "${flags[@]}" "${includes[@]}" "native-metal/xe_submit/${name}_live.c" \
+    stage_build "${flags[@]}" "${includes[@]}" "native-metal/xe_submit/${name}_live.c" \
         "$out/wave14.o" "${objs[@]}" "${libs[@]}" -framework IOKit -framework IOSurface -framework CoreFoundation -o "$exe"
     if [[ ${1:-} == --offline ]]; then
         audit_stage1 "$exe" "$name-"

@@ -6,10 +6,7 @@ NM_VALIDATE=1
 source "$(dirname "$0")/stage1_common.sh"
 dir=$(mktemp -d "$out/volume.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
-for src in air_render air_to_intel; do
-    clang "${flags[@]}" "${includes[@]}" -c "native-metal/compiler/$src.c" -o "$dir/$src.o"
-    objs+=("$dir/$src.o")
-done
+compile_objects "$dir" native-metal/compiler/{air_render,air_to_intel}.c
 for name in volume argbuf glass_sdf; do
     src=volume
     if [[ $name == glass_sdf ]]; then src=msaa4x; fi
@@ -20,7 +17,7 @@ for name in volume argbuf glass_sdf; do
     live=$name
     args=()
     if [[ $name == glass_sdf ]]; then live=liquid_glass; args+=(--sdf); fi
-    clang "${flags[@]}" "${includes[@]}" "native-metal/xe_submit/${live}_live.c" \
+    stage_build "${flags[@]}" "${includes[@]}" "native-metal/xe_submit/${live}_live.c" \
         "${objs[@]}" "${libs[@]}" -framework IOKit -framework IOSurface -framework CoreFoundation -o "$dir/$name"
     if [[ ${1:-} == --offline ]]; then
         audit_stage1 "$dir/$name" "$name-"
