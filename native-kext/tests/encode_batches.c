@@ -2,21 +2,29 @@
 // Exercise the transport's actual packers before optional MMIO timing instrumentation.
 // No device discovery, queue creation or GPU submission.
 #include "../XeMTLDriver/XeTransport.c"
-#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #expr); \
+        exit(1); \
+    } \
+} while (0)
 
 static nm_air_module_t load(const char *path,const char *name) {
     static unsigned char data[2][65536];
     unsigned i=!strcmp(name,"vec_add");
     FILE *f=fopen(path,"rb");
-    assert(f);
+    CHECK(f);
     size_t n=fread(data[i],1,sizeof(data[i]),f);
-    assert(feof(f) && !fclose(f));
+    CHECK(feof(f) && !fclose(f));
     nm_metallib_t lib={0};
     nm_air_module_t m={0};
     char err[256]={0};
-    assert(nm_metallib_parse(data[i],n,&lib,err,sizeof(err)));
+    CHECK(nm_metallib_parse(data[i],n,&lib,err,sizeof(err)));
     const nm_metallib_fn_t *fn=nm_metallib_find(&lib,name);
-    assert(fn && nm_air_bc_decode(fn->bitcode,fn->bitcode_size,fn->name,&m,err,sizeof(err)));
+    CHECK(fn && nm_air_bc_decode(fn->bitcode,fn->bitcode_size,fn->name,&m,err,sizeof(err)));
     nm_metallib_dispose(&lib);
     return m;
 }
@@ -25,11 +33,11 @@ static uint8_t image[BYTES];
 static void save(const char *path,size_t bytes,const char *program,unsigned span) {
     if (program) {
         FILE *out=fopen(program,"wb");
-        assert(out && fwrite(image+VS_OFFSET,1,span,out)==span && !fclose(out));
+        CHECK(out && fwrite(image+VS_OFFSET,1,span,out)==span && !fclose(out));
     }
     FILE *f=fopen(path,"wb");
-    assert(f && bytes && bytes<=VS_OFFSET && !(bytes%4));
-    assert(fwrite(image,1,bytes,f)==bytes && !fclose(f));
+    CHECK(f && bytes && bytes<=VS_OFFSET && !(bytes%4));
+    CHECK(fwrite(image,1,bytes,f)==bytes && !fclose(f));
     memset(image,0,sizeof(image));
 }
 
@@ -40,19 +48,19 @@ static void extended(unsigned fixture) {
     nm_air_module_t f={0};
     if (!compute) f=load("build/msaa4x.metallib","edge_fs");
     nm_va vm={0};
-    nm_range inputs,out;
-    assert(!nm_va_init(&vm,XeBase,XeRT+4*XePlane));
-    assert(!nm_va_alloc(&vm,(ms ? XeDepth+4*XePlane:XeRT)-XeData,4096,&inputs));
+    nm_range inputs = {0}, out = {0};
+    CHECK(!nm_va_init(&vm,XeBase,XeRT+4*XePlane));
+    CHECK(!nm_va_alloc(&vm,(ms ? XeDepth+4*XePlane:XeRT)-XeData,4096,&inputs));
     if (ms) out=(nm_range){XeBase+XeDepth,4*XePlane};
-    else assert(!nm_va_alloc(&vm,4*XePlane,4096,&out));
+    else CHECK(!nm_va_alloc(&vm,4*XePlane,4096,&out));
     nm_pipeline pipe={0};
     nm_bindings b={.vm=&vm,.groups={64,1,1},.vertices=3,.viewport={0,0,256,256},.scissor={0,0,256,256}};
     if (compute) {
-        assert(!nm_link_at(&pipe,&a,NULL,NULL,false,false,64,&vm) && pipe.cs.shared_bytes);
+        CHECK(!nm_link_at(&pipe,&a,NULL,NULL,false,false,64,&vm) && pipe.cs.shared_bytes);
         b.stages[2].buffers[0]=inputs;
         b.stages[2].buffers[2]=out;
     } else {
-        assert(!(ms ? nm_link_msaa4(&pipe,&a,&f,NULL,&vm) :
+        CHECK(!(ms ? nm_link_msaa4(&pipe,&a,&f,NULL,&vm) :
                       nm_link_at(&pipe,&a,&f,NULL,false,false,0,&vm)));
         b.color_attachments[0]=(nm_image){.memory=out,.width=256,.height=256,
             .pitch=1024,.format=NM_BGRA8,.msaa4=ms};
@@ -64,11 +72,11 @@ static void extended(unsigned fixture) {
     size_t bytes=0;
     nm_status result=nm_encode(&pipe,&b,image,sizeof(image),&bytes);
     if (result) fprintf(stderr,"fixture %u: nm_encode status %d, target %#llx\n",fixture,result,out.va);
-    assert(!result && bytes && bytes<=4096);
+    CHECK(!result && bytes && bytes<=4096);
     char path[64];
     snprintf(path,sizeof(path),"build/reflected%u.bin",fixture);
     FILE *file=fopen(path,"wb");
-    assert(file && fwrite(image,1,XeRT,file)==XeRT && !fclose(file));
+    CHECK(file && fwrite(image,1,XeRT,file)==XeRT && !fclose(file));
     nm_pipeline_free(&pipe);
     nm_va_destroy(&vm);
     nm_air_module_dispose(&a);
@@ -82,10 +90,10 @@ int main(void) {
     nm_render_program r={0};
     nm_intel_cs_binary_t cs={0};
     char err[256]={0};
-    assert(nm_compile_render(&v,&p,&r) && r.validated && !r.sampled);
-    assert(nm_compile_air_to_intel_cs(&k,32,&cs,err,sizeof(err)) && cs.validated);
+    CHECK(nm_compile_render(&v,&p,&r) && r.validated && !r.sampled);
+    CHECK(nm_compile_air_to_intel_cs(&k,32,&cs,err,sizeof(err)) && cs.validated);
     XeDraw draw={.width=SIDE,.height=SIDE};
-    assert(r.vs.base.base.program_size<=4096 && r.fs.base.program_size<=4096 && cs.binary_size<=4096);
+    CHECK(r.vs.base.base.program_size<=4096 && r.fs.base.program_size<=4096 && cs.binary_size<=4096);
     memcpy(image+VS_OFFSET,r.vs_code,r.vs.base.base.program_size);
     memcpy(image+FS_OFFSET,r.fs_code,r.fs.base.program_size);
     save("build/triangle.dw",encodeDraw(image,&r,false,&draw),"build/triangle.state",3*4096);
