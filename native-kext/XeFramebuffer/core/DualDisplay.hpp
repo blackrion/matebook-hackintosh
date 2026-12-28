@@ -31,10 +31,16 @@ public:
 class InternalPipe {
     DisplayPipe pipe;
     FbCounters &bank;
+    PanelMode mode{};
     uint64_t lastNs=0, lastSequence=0, peak=0;
 public:
     explicit InternalPipe(FbCounters &c) : bank(c) {}
-    bool queueFlip(uint64_t id,uint64_t target) { return pipe.enqueueFlip(PanelMode{},id,target); }
+    bool setRefresh(unsigned hz) {
+        if (pipe.pending() || (hz!=120 && hz!=60)) return false;
+        mode.hz=hz;
+        return true;
+    }
+    bool queueFlip(uint64_t id,uint64_t target) { return pipe.enqueueFlip(mode,id,target); }
     bool produced(uint64_t id) { return pipe.produced(id); }
     uint64_t vblank(uint64_t sequence,uint64_t ns);
     uint64_t peakJitterNs() const { return peak; }

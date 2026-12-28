@@ -12,8 +12,19 @@
 using P=DisplayPower;
 using R=Recovery;
 struct Screen {
-    AuxSim sink;
-    A aux{{&sink,AuxSim::load,AuxSim::store,[](unsigned){}}};
+    struct Sink : AuxSim {
+        bool interruptRamp=false, sleepRequested=false;
+        static void store(void *ctx,uint32_t reg,uint32_t value) {
+            auto &s=*static_cast<Sink *>(ctx);
+            AuxSim::store(&s,reg,value);
+            if (s.interruptRamp && s.steps==2) {
+                s.sleepRequested=true;
+                s.interruptRamp=false;
+                s.nackAt=s.calls+1; // sink drops the next readback
+            }
+        }
+    } sink;
+    A aux{{&sink,AuxSim::load,Sink::store,[](unsigned){}}};
     uint64_t latched=0;
     bool dark=false;
     static bool step(void *ctx,P::Step step,PowerImage &image) {
@@ -75,10 +86,37 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
     board.hangCompute=true;
     assert(board.boot.stage(as.root(),guilty,R::CCS0));
     assert(scheduler.next(job) && job.remaining==1 && gpu.compute.schedule(job.token,30*PanelMode::frameNs));
-    for (unsigned i=1;i<=121;i++) {
+    using M=Modeset;
+    M modeset;
+    auto io=board.mmio();
+    assert(GOP::probe(DisplayRead::from(io),modeset.boot));
+    board.regs[M::blank]=board.regs[M::vt];
+    board.regs[M::sync]=M::pulse;
+    static thread_local Continuous *panel;
+    panel=&display;
+    auto tick=[] { panel->blank(); };
+    Scanout mode{1,1};
+    uint64_t now=0;
+    for (unsigned i=1;i<=6001;i++) {
+        if (i>1 && (i-1)%120==0) {
+            // Hand back the live Tile4 plane before changing pixel depth.
+            auto pinned=display.pipe.scanout();
+            Scanout linear{3-mode.id,0};
+            assert(display.pipe.idle() && pinned && modeset.matches(io,mode,pinned));
+            assert(modeset.change(io,mode,linear,tick,pinned)==M::Applied);
+            assert(modeset.matches(io,linear) && io.read(0x701ac)==modeset.boot.surface);
+            display.pipe.releaseScanout();
+            mode={linear.id,1};
+            assert(modeset.change(io,linear,mode,tick)==M::Applied && modeset.matches(io,mode));
+            display.pipe.setRefresh(mode.hz());
+            display.period=PanelMode::frameNs*mode.id;
+            assert(internal.setRefresh(mode.hz()));
+            // Four idle IRQs per transition, no frame counter reset.
+            assert(display.vbl.count()==i+4*((i-1)/120));
+        }
         unsigned slot=(i-1)%3;
         auto producer=writers[slot],ws=readers[slot];
-        uint64_t now=i*PanelMode::frameNs;
+        now+=display.period;
         if (i==5) external.hpd(ExternalPipe::DP,true,now);
         if (i==12) assert(external.settle(now,edid,sizeof(edid),true));
         if (i==30) {
@@ -107,7 +145,15 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
             assert(!external.complete(epoch,i) && !external.resources());
         }
         if (i==72) assert(external.settle(now,nullptr,0,false));
-        if (i==121) {
+        if (i==6001) {
+            // Sleep requested between the second ramp step and its readback.
+            // The serialized AUX operation rolls back before DPMS takes over.
+            unsigned target=900;
+            screen.sink.steps=0;
+            screen.sink.interruptRamp=true;
+            assert(screen.aux.slider(target,true)==A::Nack);
+            assert(screen.sink.sleepRequested && screen.sink.steps==3 && screen.sink.ramp[1]>screen.sink.ramp[0] &&
+                   screen.sink.ramp[2]==2048 && d[0x722]==8 && !d[0x723]);
             assert(as.close(gpu) && as.tables()==1);
             assert(power.setPowerState(P::Blank,link) && screen.dark && !internal.pending());
             assert(power.setPowerState(P::Sleep,link) && gpu.sleep() && !board.boot.scanout());
@@ -126,7 +172,11 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         if (i==1) assert(scheduler.next(job) && job.token==guilty && !job.remaining);
         auto write=surfaces.submit(producer,true);
         assert(write && !surfaces.submit(ws,false));
+        if (i>=30 && i<=33)
+            assert(!screen.dark && screen.latched==i-1 && io.read(0x701ac)==display.pipe.scanout() &&
+                   modeset.matches(io,mode,display.pipe.scanout()) && d[0x722]==8);
         auto stamp=display.frame(i);
+        assert(modeset.matches(io,mode,board.boot.scanout(slot)));
         assert(display.words[80]==transfer && gpu.copy.retire(display.words[80]));
         assert(recovery.retire(R::BCS0,recovery.head(R::BCS0)));
         display.signal(2);
@@ -144,13 +194,13 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         screen.latched=internal.vblank(i,now);
         reader.join();
         assert(screen.latched==i && surfaces.retire(ws,read));
-        if (i==121) assert(power.setPowerState(P::On,link) && power.running() && !screen.dark);
+        if (i==6001) assert(power.setPowerState(P::On,link) && power.running() && !screen.dark);
     }
     assert(!internal.pending() && !external.resources() && external.status()==ExternalPipe::Detached);
     assert(!scheduler.next(job) && admission.snapshot().value[Admission::preemptions]==1);
     for (unsigned i=0;i<3;i++)
         assert(surfaces.close(writers[i],6) && surfaces.close(readers[i],8) && !surfaces.refs(board.boot.scanout(i)));
-    assert(display.sequence[0]==121 && display.sequence[1]==1 && display.sequence[2]==121);
+    assert(display.sequence[0]==6001 && display.sequence[1]==1 && display.sequence[2]==6001);
     assert(as.close(gpu) && recovery.close(copy));
     assert(recovery.close(bad) && recovery.close(good) && as.tables()==1);
 }
@@ -165,11 +215,11 @@ int main(int argc,char **argv) {
         unsigned expect=i==Counters::hang || i==Counters::reset || i==Counters::banned_clients ? 1 :
                         i==Counters::rc6_transitions || i==Counters::mc6_transitions ? 2 : 0;
         assert(xe.value[i]==expect);
-        assert(fb.value[i]==(i==FbCounters::intervals ? 120u : i==FbCounters::bpc10_active ? 121u : 0u));
+        assert(fb.value[i]==(i==FbCounters::intervals ? 6000u : i==FbCounters::bpc10_active ? 6001u : 0u));
     }
     active_test::run();
     auto after=fbCounters.snapshot();
     for (unsigned i=0;i<9;i++)
         assert(after.value[i]==fb.value[i]+unsigned(i==FbCounters::bpc10_active));
-    puts("Joint 7D55: 120 triple-buffer frames + 1 wake, 16 resources, HPD, CCS timeout/replay, RCS IRQ + BCS CT stamp, AUX wake, 18 counters clean");
+    puts("Joint 7D55: 50 x 120 triple-buffer frames, Tile4/linear 120/60 Hz + 1 wake, 16 resources, HPD, CCS timeout/replay, RCS IRQ + BCS CT stamp, AUX wake, 18 counters clean");
 }

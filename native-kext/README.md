@@ -1,9 +1,10 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
-## Phase B6 Tier 3 · 25G342 加载边界与面板协商
+## Phase B7 Tier 3 · 25G342 AuxKC 与联合仿真
 
-[AuxKC 离线预检与回滚](docs/TIER3_AUXKC_PLAN_25G342.md) 记录临时根的创建失败。
-双模式导入、签名和哈希通过，尚无有效 AuxKC。
+[AuxKC 离线预检与回滚](docs/TIER3_AUXKC_PLAN_25G342.md) 记录了临时卷 KDK 布局和逐包拒绝日志。
+本机 kmutil 因所有权不符拒绝两份 Kext，集合 UUID 匹配 0/2。
+联合仿真完成 50 × 120 帧、GuC 超时重放和背光回滚后的唤醒首帧。实屏尚未验证。
 
 **尚不可冷启签收。** 两个新模块都直接引用 SystemKC 符号，不能按仅有 BootKC 的条件预链接。
 去掉 `OSBundleRequired=Root` 只纠正启动声明，不能把图形族移到 BootKC，也不能证明

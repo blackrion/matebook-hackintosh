@@ -80,9 +80,10 @@ struct Continuous {
         word=++sequence[lane];
         assert(bank.advance(lane,word) && !bank.advance(lane,word) && !bank.advance(lane,word-1));
     }
+    uint64_t period=PanelMode::frameNs;
     void blank() {
         auto &r=board.regs;
-        ++r[0x70040]; time+=PanelMode::frameNs;
+        ++r[0x70040]; time+=period;
         r[0x190008]|=1; r[0x190010]=0x10000;
         r[0x44200]=0x80010000; r[0x44408]=1;
         assert(interrupt(board.mmio(),gpu,space,events));
@@ -105,7 +106,7 @@ struct Continuous {
         r[0x701ac]=target;
         blank();
         auto stats=pipe.stats();
-        assert(done==n && stats.latched==n && !stats.missed && !stats.skipped && !stats.lateFence);
+        assert(done==n && stats.latched==n && !stats.missed && !stats.skipped && !stats.lateFence && !stats.phaseErrorNs);
         return done;
     }
 };

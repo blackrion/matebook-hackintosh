@@ -264,13 +264,73 @@ int main() {
     std::map<std::string,uint64_t> fields;
     auto capture=[&](const char *key,uint64_t v){ assert(fields.emplace(key,v).second); };
     diag.fields(capture);
-    assert(fields.size()==12 && fields.at("failure")==2 &&
-           fields.at("pci_pmcsr_before")==0x8103 && fields.at("pci_pmcsr")==0x8103);
+    using Snapshot=std::map<std::string,uint64_t>;
+    assert(std::string(diag.name)=="XeGraphicsDiag");
+    const Snapshot failedPCI{
+        {"step",2},{"failure",2},{"pci_command",0xffff},{"pci_pmcsr_before",0x8103},
+        {"pci_pmcsr",0x8103},{"gmd_id",0},{"fw_gt0_ok",0},{"fw_gt1_ok",0},
+        {"guc_stage",0},{"ggtt_ok",0},{"irq_mode",0},{"wake_count",0}};
+    assert(fields==failedPCI);
+    // Serializer contract. Use distinct nonzero values for the populated fields.
+    fields.clear();
+    diag.mark(xe::Diagnostic::Online);
+    diag.pci={0x8103,0x8100,7};
+    diag.gmd=0x12345678;
+    diag.fw[0]=diag.fw[1]=diag.ggtt=true;
+    diag.guc=3;
+    diag.irq=2;
+    diag.wakes=5;
+    diag.fields(capture);
+    const Snapshot online{
+        {"step",9},{"failure",0},{"pci_command",7},{"pci_pmcsr_before",0x8103},
+        {"pci_pmcsr",0x8100},{"gmd_id",0x12345678},{"fw_gt0_ok",1},{"fw_gt1_ok",1},
+        {"guc_stage",3},{"ggtt_ok",1},{"irq_mode",2},{"wake_count",5}};
+    assert(fields==online);
     fields.clear();
     xe::FrameDiag fb;
+    assert(std::string(fb.name)=="XeFramebufferDiag");
     fb.mark(xe::Diagnostic::Online);
+    fb.bound=fb.vbl=fb.active=fb.streamConfigured=true;
+    fb.base=0x100000;
+    fb.width=2880;
+    fb.height=1920;
+    fb.stride=11520;
+    fb.bpc=10;
+    fb.mode=2;
+    fb.depth=1;
+    fb.format=0x52473130;
+    fb.refresh=60;
+    fb.tileBase=0x4000000;
+    fb.edidBlocks=2;
+    fb.lastSelector=0x989;
+    fb.changes=1ull<<33;
+    fb.elapsed=123456;
+    fb.brightness=731;
     fb.fields(capture);
-    assert(fields.size()==27 && fields.at("step")==9 && !fields.at("graphics_bound"));
+    Snapshot expected{
+        {"step",9},{"failure",0},{"graphics_bound",1},{"gop_base_hi",0},
+        {"gop_base_lo",0x100000},{"gop_width",2880},{"gop_height",1920},{"gop_stride",11520},
+        {"bpc",10},{"mode_id",2},{"depth_index",1},{"pixel_format",0x52473130},
+        {"refresh_hz",60},{"tile4_base",0x4000000},{"edid_blocks",2},{"agdc_selector",0x989},
+        {"agdc_result",0},{"agdc_stream_configured",1},{"agdc_port",1},{"link_bpc",10},
+        {"rgb444",1},{"mode_switch_count",8589934592ull},{"mode_switch_ns",123456},
+        {"mode_error",0},{"brightness_1024",731},{"vbl_enabled",1},{"pipe_active",1}};
+    assert(fields==expected);
+    fields.clear();
+    fb.mark(xe::Diagnostic::Resume);
+    fb.fail();
+    fb.active=fb.streamConfigured=false;
+    fb.tileBase=0;
+    fb.error=5;
+    fb.streamResult=7;
+    fb.fields(capture);
+    expected.at("step")=expected.at("failure")=11;
+    for (auto key:{"pipe_active","rgb444","link_bpc","agdc_stream_configured","tile4_base"})
+        expected.at(key)=0;
+    expected.at("mode_error")=5;
+    expected.at("agdc_result")=7;
+    assert(fields==expected);
+    puts("Diagnostic serializers: 12/12 graphics + 27/27 framebuffer, online and failure");
     assert(xe::validBAR(0x1000000,4096,1<<24,false));
     assert(!xe::validBAR(0x1000000,0,1<<24,false));
     assert(!xe::validBAR(0x1000000,4096,1<<23,false));

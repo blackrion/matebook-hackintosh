@@ -80,6 +80,16 @@ struct Board : Sim {
         assert(length>=2 && head+1+length<=1024 && ((head+1+length)&1023)==ct.tx.tail);
         auto msg=ct.h2g+head+1;
         auto id=msg[1];
+        auto reply=[&](std::initializer_list<uint32_t> words) {
+            auto tail=ct.rx.tail;
+            for (auto word:words) {
+                assert(tail<32768);
+                ct.g2h[tail]=word;
+                tail=(tail+1)&32767;
+                assert(tail!=ct.rx.head);
+            }
+            ct.rx.tail=tail;
+        };
         if (*msg==0x3003 || *msg==0x3004) {
             assert(regs[media?0x380dfc:0xdfc]);
             if (*msg==0x3003 && id==2) {
@@ -87,21 +97,16 @@ struct Board : Sim {
                 auto page=static_cast<uint32_t *>(allocs[11].cpu)+media*2048;
                 assert(page[0]==8192); page[1]=3;
             }
-            auto out=ct.g2h+ct.rx.tail;
-            out[0]=(msg[-1]&0xffff0000)|1; out[1]=0xf0000000;
-            if (media && fault==mediaReply) out[0]^=1u<<16;
-            ct.rx.tail+=2;
+            auto header=(msg[-1]&0xffff0000)|1;
+            if (media && fault==mediaReply) header^=1u<<16;
+            reply({header,0xf0000000});
         } else if (*msg==0x20004502) {
             assert(msg[2]>=1 && msg[2]<=3);
             assert(msg[3]==(msg[2]==3 ? 3 : msg[2]==2 ? 4 : 0));
             auto base=w.address(msg[2]==1 ? Render:Compute)+(msg[2]==3 ? copyOffset:0);
             assert(msg[10]==((base+ringBytes)|0x119));
         } else if (*msg==0x20001001) {
-            if (fault!=enable) {
-                auto out=ct.g2h+ct.rx.tail;
-                out[0]=3; out[1]=0x90001002; out[2]=id; out[3]=1;
-                ct.rx.tail+=4;
-            }
+            if (fault!=enable) reply({3,0x90001002,id,1});
         } else {
             assert(*msg==0x20001000 && id>=1 && id<=3);
             if (id==2 && hangCompute) { ct.tx.head=ct.tx.tail; return; }

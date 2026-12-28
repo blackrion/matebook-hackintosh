@@ -56,7 +56,8 @@ uint64_t InternalPipe::vblank(uint64_t sequence,uint64_t ns) {
     if (sequence<=lastSequence || (lastSequence && ns<=lastNs)) return 0;
     if (lastSequence) {
         uint64_t interval=(ns-lastNs)/(sequence-lastSequence);
-        uint64_t jitter=interval>PanelMode::frameNs ? interval-PanelMode::frameNs : PanelMode::frameNs-interval;
+        const auto period=PanelMode::frameNs*(120/mode.hz);
+        uint64_t jitter=interval>period ? interval-period : period-interval;
         if (jitter>peak) peak=jitter;
         bank.add(FbCounters::intervals);
         bank.add(FbCounters::jitter_ns,jitter);

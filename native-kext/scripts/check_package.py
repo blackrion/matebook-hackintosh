@@ -118,7 +118,7 @@ for name, providers in {
                     "guc_stage ggtt_ok irq_mode wake_count" if name == "XeGraphics" else
                     "graphics_bound gop_base_hi gop_base_lo gop_width gop_height gop_stride "
                     "bpc mode_id depth_index pixel_format refresh_hz vbl_enabled pipe_active "
-                    "brightness_1024 tile4_base edid_blocks agdc_selector agdc_result "
+                    "mode_switch_count mode_switch_ns mode_error brightness_1024 tile4_base edid_blocks agdc_selector agdc_result "
                     "agdc_stream_configured agdc_port link_bpc rgb444")
             for key in [name + "Diag", "step", "failure", *diag.split()]:
                 if key.encode() + b"\0" not in image:
