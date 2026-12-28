@@ -225,3 +225,203 @@ emit("gep", """
   %dst = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*
   store i32 %x, i32 addrspace(1)* %dst
 """)
+
+# Gen6: indirect scratch with a private pointer round-tripped through a field.
+emit("private", "%slot = type { i32, i32* }", """
+  %buf = alloca [8192 x i32], align 4
+  %s = alloca %slot, align 8
+  %slotptr = getelementptr %slot, %slot* %s, i64 0, i32 1
+  %ptr = getelementptr [8192 x i32], [8192 x i32]* %buf, i64 0, i64 0
+  store i32* %ptr, i32** %slotptr
+  %idx = and i32 %id, 8191
+  %dst = getelementptr i32, i32* %ptr, i32 %idx
+  store i32 %id, i32* %dst
+  %base = load i32*, i32** %slotptr
+  %other = load i8, i8 addrspace(1)* %p
+  %j = zext i8 %other to i64
+  %src = getelementptr i32, i32* %base, i64 %j
+  store i32 7, i32* %src
+  %v = load i32, i32* %dst
+  %q = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*
+  store i32 %v, i32 addrspace(1)* %q
+""")
+
+emit("nested-phi", "%pair = type { [2 x i32], i32 }", """
+  %a = insertvalue %pair poison, i32 %id, 0, 0
+  %b = insertvalue %pair %a, i32 3, 0, 1
+  %c = insertvalue %pair %b, i32 7, 1
+  %cond = icmp eq i32 %id, 4
+  br i1 %cond, label %left, label %right
+left:
+  %x = insertvalue %pair %c, i32 17, 0, 0
+  br label %end
+right:
+  %y = insertvalue %pair %c, i32 19, 1
+  br label %end
+end:
+  %s = phi %pair [ %x, %left ], [ %y, %right ]
+  %v = extractvalue %pair %s, 0, 0
+  %w = extractvalue %pair %s, 1
+  %sum = add i32 %v, %w
+  %q = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*
+  store i32 %sum, i32 addrspace(1)* %q
+""")
+
+emit("fragment8", """
+declare <64 x float> @air.simdgroup_matrix_8x8_load.v64f32.p1f32(float addrspace(1)*,<2 x i64>,<2 x i64>,<2 x i64>)
+declare <64 x float> @air.simdgroup_matrix_8x8_init_diag.v64f32.f32(float)
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float>,<64 x float>,<64 x float>)
+declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>,float addrspace(1)*,<2 x i64>,<2 x i64>,<2 x i64>)
+""", """
+  %q = bitcast i8 addrspace(1)* %p to float addrspace(1)*
+  %x = call <64 x float> @air.simdgroup_matrix_8x8_load.v64f32.p1f32(float addrspace(1)* %q,<2 x i64> <i64 8,i64 8>,<2 x i64> <i64 1,i64 8>,<2 x i64> zeroinitializer)
+  %d = call <64 x float> @air.simdgroup_matrix_8x8_init_diag.v64f32.f32(float 1.0)
+  %r = call <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %x,<64 x float> %x,<64 x float> %d)
+  call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %r,float addrspace(1)* %q,<2 x i64> <i64 8,i64 8>,<2 x i64> <i64 1,i64 8>,<2 x i64> zeroinitializer)
+""")
+
+emit("tile-copy", """
+@tile = internal addrspace(3) global [64 x i32] undef, align 4
+declare i8* @air.simdgroup_async_copy_2d.p3i8.p1i8(i64,i64,i8 addrspace(3)*,i64,i64,<2 x i64>,i8 addrspace(1)*,i64,i64,<2 x i64>,<2 x i64>,i32)
+declare void @air.wait_simdgroup_events(i32,i8**)
+""", """
+  %slot = alloca i8*
+  %dst = bitcast [64 x i32] addrspace(3)* @tile to i8 addrspace(3)*
+  %event = call i8* @air.simdgroup_async_copy_2d.p3i8.p1i8(i64 4,i64 4,i8 addrspace(3)* %dst,i64 8,i64 1,<2 x i64> <i64 8,i64 8>,i8 addrspace(1)* %p,i64 8,i64 1,<2 x i64> <i64 7,i64 8>,<2 x i64> zeroinitializer,i32 0)
+  store i8* %event, i8** %slot
+  call void @air.wait_simdgroup_events(i32 1,i8** %slot)
+  %index = and i32 %id, 63
+  %src = getelementptr [64 x i32], [64 x i32] addrspace(3)* @tile, i64 0, i32 %index
+  %v = load i32, i32 addrspace(3)* %src
+  %q = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*
+  store i32 %v, i32 addrspace(1)* %q
+""")
+
+coop = "__tensorops_impl_matmul2d_op_cooperative_tensor_"
+sig = "i32,i32,i32,i32,i8,i8,i8,i32"
+args = "i32 2,i32 16,i32 16,i32 16,i8 0,i8 0,i8 0,i32 1"
+types = "i32 268435488,i32 268435488,i32 268435488"
+emit("cooperative", f"""
+declare i64 @{coop}data_size({sig},i32,i32,i32,i32)
+declare void @{coop}init({sig},i8*,i32,i32,i32,i32)
+declare i8* @{coop}get_element_pointer({sig},i8*,i16,i32,i32,i32)
+declare void @{coop}get_coordinate({sig},i8*,i16,i8*,i32,i32,i32,i32,i32)
+declare void @air.init_strided_private_tensor.i32.global(i8*,i16,i8 addrspace(1)*,i8*,i8*,i8)
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_f32_dv_f32_f32(i8*,i8*,i32,i8*,i32,i8*,i32)
+""", f"""
+  %n = call i64 @{coop}data_size({args},{types},i32 32)
+  %c = alloca i8, i64 %n, align 4
+  %a = alloca i8, i64 24, align 8
+  %shape = alloca <2 x i32>
+  %stride = alloca <2 x i32>
+  %xy = alloca <2 x i32>
+  store <2 x i32> <i32 16,i32 16>, <2 x i32>* %shape
+  store <2 x i32> <i32 1,i32 16>, <2 x i32>* %stride
+  %s = bitcast <2 x i32>* %shape to i8*
+  %t = bitcast <2 x i32>* %stride to i8*
+  %u = bitcast <2 x i32>* %xy to i8*
+  call void @air.init_strided_private_tensor.i32.global(i8* %a,i16 2,i8 addrspace(1)* %p,i8* %s,i8* %t,i8 0)
+  call void @{coop}init({args},i8* %c,{types},i32 32)
+  %buf = call i8* @{coop}get_element_pointer({args},i8* %c,i16 -1,{types})
+  call void @__tensorops_impl_matmul2d_op_run_cooperative_dv_f32_dv_f32_f32(i8* null,i8* %a,i32 2,i8* %a,i32 2,i8* %buf,i32 32)
+  call void @{coop}get_coordinate({args},i8* %c,i16 0,i8* %u,i32 536870944,i32 32,{types})
+  %coord = load <2 x i32>, <2 x i32>* %xy
+  %x = extractelement <2 x i32> %coord, i32 0
+  %y = extractelement <2 x i32> %coord, i32 1
+  %base = mul i32 %y, 16
+  %idx = add i32 %base, %x
+  %ptr = bitcast i8* %buf to float*
+  %v = load float, float* %ptr
+  %out = bitcast i8 addrspace(1)* %p to float addrspace(1)*
+  %dst = getelementptr float, float addrspace(1)* %out, i32 %idx
+  store float %v, float addrspace(1)* %dst
+""")
+
+# Dense FP32 integer-valued reference for the 8x8 and packed RHS routes.
+def row8(lane):
+    return ((lane >> 1) & 3) | ((lane >> 2) & 4)
+
+
+def pair8(lane):
+    return (lane & 1) | ((lane >> 2) & 2)
+
+
+def entry(row, col):
+    return 11 * row - 7 * col + 3
+
+
+for lane in range(32):
+    for j in range(2):
+        row, col = row8(lane), 2 * pair8(lane) + j
+        actual = int(row == col)
+        for k in range(8):
+            left = (lane & 22) | ((k & 4) << 1) | ((k & 2) >> 1)
+            right = (lane & 9) | ((k & 4) << 2) | ((k & 3) << 1)
+            actual += entry(row8(left), 2 * pair8(left) + k % 2) * entry(row8(right), 2 * pair8(right) + j)
+        assert actual == int(row == col) + sum(entry(row, k) * entry(k, col) for k in range(8))
+
+for rows, cols, threads in [(16, 16, 32), (32, 32, 32), (16, 64, 64), (64, 64, 128)]:
+    outputs = set()
+    for thread in range(threads):
+        for i in range(rows * cols // threads):
+            tile = i // 4 * (threads // 32) + thread // 32
+            col = tile % (cols // 16) * 16 + 4 * pair8(thread) + i % 4
+            row = tile // (cols // 16) * 8 + row8(thread)
+            outputs.add((row, col))
+    assert outputs == {(r, c) for r in range(rows) for c in range(cols)}
+
+for rows, cols in [(16, 32), (32, 16), (32, 32)]:
+    packed = {}
+    for lane in range(32):
+        for i in range(rows * cols // 32):
+            x = i // 8 // (rows // 16) * 16 + 4 * pair8(lane) + i % 4
+            y = i // 8 % (rows // 16) * 16 + row8(lane) + (i // 4 % 2) * 8
+            packed[lane, i] = entry(y, x)
+    for x in range(cols):
+        for y in range(rows):
+            owner = (y & 3) << 1 | (y & 4) << 2 | (x >> 2 & 1) | (x & 8)
+            index = (x // 16 * (rows // 16) + y // 16) * 8 + x % 4 + (y & 8) // 2
+            assert packed[owner, index] == entry(y, x)
+print("CPU 8x8 MMA, four cooperative shapes and three packed RHS layouts matched")
+
+# A nonconstant public input is not a bound for an AIR stack allocation.
+emit("unbounded", "", """
+  %stack = alloca i8, i32 %id
+  store i8 7, i8* %stack
+  %v = load i8, i8* %stack
+  store i8 %v, i8 addrspace(1)* %p
+""")
+
+# Exercise the private, transposed RHS path independently of strided SLM.
+rhs = args.replace("i32 2,", "i32 1,", 1).replace("i8 0,i8 0,i8 0", "i8 0,i8 1,i8 0")
+acc = args.replace("i8 0,i8 0,i8 0", "i8 0,i8 1,i8 0")
+emit("packed", f"""
+declare void @{coop}init({sig},i8*,i32,i32,i32,i32)
+declare i8* @{coop}get_element_pointer({sig},i8*,i16,i32,i32,i32)
+declare void @air.init_strided_private_tensor.i32.global(i8*,i16,i8 addrspace(1)*,i8*,i8*,i8)
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_f32_f32_f32(i8*,i8*,i32,i8*,i8*,i32)
+""", f"""
+  %c = alloca i8, i64 32, align 4
+  %b = alloca i8, i64 32, align 4
+  %a = alloca i8, i64 24, align 8
+  %shape = alloca <2 x i32>
+  %stride = alloca <2 x i32>
+  store <2 x i32> <i32 16,i32 16>, <2 x i32>* %shape
+  store <2 x i32> <i32 1,i32 16>, <2 x i32>* %stride
+  %s = bitcast <2 x i32>* %shape to i8*
+  %t = bitcast <2 x i32>* %stride to i8*
+  call void @air.init_strided_private_tensor.i32.global(i8* %a,i16 2,i8 addrspace(1)* %p,i8* %s,i8* %t,i8 0)
+  call void @{coop}init({acc},i8* %c,{types},i32 32)
+  call void @{coop}init({rhs},i8* %b,{types},i32 32)
+  %data = bitcast i8 addrspace(1)* %p to <8 x float> addrspace(1)*
+  %src = getelementptr <8 x float>, <8 x float> addrspace(1)* %data, i32 %id
+  %v = load <8 x float>, <8 x float> addrspace(1)* %src
+  %dst = bitcast i8* %b to <8 x float>*
+  store <8 x float> %v, <8 x float>* %dst
+  %buf = call i8* @{coop}get_element_pointer({acc},i8* %c,i16 -1,{types})
+  %right = call i8* @{coop}get_element_pointer({rhs},i8* %b,i16 -1,{types})
+  call void @__tensorops_impl_matmul2d_op_run_cooperative_dv_f32_f32_f32(i8* null,i8* %a,i32 2,i8* %right,i8* %buf,i32 32)
+  %ptr = bitcast i8* %buf to <8 x float>*
+  %r = load <8 x float>, <8 x float>* %ptr
+  store <8 x float> %r, <8 x float> addrspace(1)* %src
+""")

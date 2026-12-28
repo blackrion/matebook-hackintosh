@@ -101,3 +101,46 @@ static nir_def *matrix_mad(nir_builder *b, const nm_air_module_t *m, const nm_bc
     }
     return nir_vec(b,out,8);
 }
+
+#define MATRIX8 "air.simdgroup_matrix_8x8_"
+
+// AIR 8x8 matrices reserve 64 components but only components 0 and 1
+// are thread elements. Lane bits 4,2,1 select row, bits 3,0 select pair.
+static nir_def *matrix8(nir_builder *b, const char *fn, unsigned n,
+                        nir_def *a, nir_def *d, nir_def *acc, unsigned bits) {
+    if (!a || b->shader->info.workgroup_size[0]%32 || (bits!=16 && bits!=32)) return NULL;
+    b->shader->info.min_subgroup_size=b->shader->info.max_subgroup_size=32;
+    nir_def *lane=nir_load_subgroup_invocation(b);
+    nir_def *rowbits=nir_iand_imm(b,lane,22), *pairbits=nir_iand_imm(b,lane,9);
+    if (n==1 && (!strcmp(fn,"init_diag.v64f32.f32") || !strcmp(fn,"init_diag.v64f16.f16") ||
+                 !strcmp(fn,"init_diag.v64bf16.bf16"))) {
+        if (a->num_components!=1 || a->bit_size!=bits) return NULL;
+        nir_def *row=nir_ior(b,nir_iand_imm(b,nir_ushr_imm(b,lane,1),3),
+                            nir_iand_imm(b,nir_ushr_imm(b,lane,2),4));
+        nir_def *col=nir_ior(b,nir_iand_imm(b,nir_ishl_imm(b,lane,1),2),
+                            nir_iand_imm(b,nir_ushr_imm(b,lane,1),4));
+        nir_def *zero=nir_imm_zero(b,1,bits);
+        return nir_vec2(b,nir_bcsel(b,nir_ieq(b,row,col),a,zero),
+                        nir_bcsel(b,nir_ieq(b,row,nir_iadd_imm(b,col,1)),a,zero));
+    }
+    char out[9],left[9],right[9],add[9];
+    int end=0;
+    if (n!=3 || !d || !acc || a->num_components!=2 || d->num_components!=2 ||
+        acc->num_components!=2 ||
+        sscanf(fn,"multiply_accumulate.v64%8[^.].v64%8[^.].v64%8[^.].v64%8s%n",
+               out,left,right,add,&end)!=4 || !end || fn[end]) return NULL;
+    if ((bits==32 && strcmp(out,"f32")) ||
+        (bits==16 && strcmp(out,"f16") && strcmp(out,"bf16"))) return NULL;
+    a=matrix_operand(b,a,left);
+    d=matrix_operand(b,d,right);
+    acc=matrix_operand(b,acc,add);
+    if (!a || !d || !acc) return NULL;
+    for (unsigned k=0;k<8;k++) {
+        nir_def *x=nir_shuffle(b,nir_channel(b,a,k&1),
+            nir_ior_imm(b,rowbits,((k&4)<<1)|((k&2)>>1)));
+        nir_def *y=nir_shuffle(b,d,nir_ior_imm(b,pairbits,((k&4)<<2)|((k&3)<<1)));
+        acc=nir_ffma(b,x,y,acc);
+    }
+    if (!strcmp(out,"bf16")) return pack_bfloat(b,acc);
+    return bits==16 ? nir_f2f16(b,acc) : acc;
+}

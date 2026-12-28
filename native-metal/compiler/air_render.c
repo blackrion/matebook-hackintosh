@@ -14,9 +14,16 @@
 
 typedef struct { nir_def *field[17], **nested[17]; unsigned texture[17], sampler[17]; } aggregate;
 
+typedef struct pointer_slot {
+    nir_variable *owner, *target;
+    unsigned offset;
+    struct pointer_slot *next;
+} pointer_slot;
+
 typedef struct {
+    pointer_slot *slots;
     unsigned remaining, next_sampler, buffers;
-    bool wrote_image;
+    bool wrote_image, tensors, fragments;
     unsigned *global_sampler;
     nir_def **initialized;
     nir_variable *rt[8];
@@ -25,6 +32,8 @@ typedef struct {
 typedef struct {
     nir_variable *temp;
     bool shared, table, visible;
+    unsigned short rows, cols, depth;
+    bool transpose;
     unsigned stack_offset; // UINT32_MAX when dynamic
 } storage;
 
@@ -83,6 +92,8 @@ static nir_def *masked_access(nir_builder *b, nir_def *addr, nir_def *mask, nir_
     }
     return store ? NULL : nir_vec(b,values,width);
 }
+
+#include "air_tensor.h"
 
 // Explicit offline linkage for MPS's named tensor callbacks. The host
 // supplies one base and five signed byte strides per role. This specialization
@@ -190,6 +201,16 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     }
     state->remaining -= m->inst_count;
     if (m->kernel_param_count != (call ? call->count : m->arg_count)) return NULL;
+    // The intrinsic declarations belong to the module, including when
+    // the fragment operations occur exclusively inside inlined helpers.
+    if (!depth) {
+        for (unsigned i=0;i<root->first_param_val_id;i++) {
+            const char *name=root->values[i].name;
+            if (!strncmp(name,COOP,sizeof(COOP)-1)) state->tensors=true;
+            if (!strncmp(name,MATRIX8,sizeof(MATRIX8)-1)) state->fragments=true;
+        }
+    }
+    bool tensors=state->tensors, fragments=state->fragments;
     // Helper-local SSA maps can be released immediately after inlining.
     // Nested field arrays and the NIR itself retain shader lifetime.
     void *scratch = ralloc_context(program->ctx);
@@ -406,6 +427,11 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (global >= m->value_count) return NULL;
             const nm_bc_value_t *source = m->values + global;
             // A constant bitcast of a threadgroup global retains its SLM offset.
+            if (tensors && standalone && source->initializer && source->type_id<m->type_count &&
+                m->types[source->type_id].kind==NM_TY_STRUCT && v[global]) {
+                v[i]=v[global];
+                continue;
+            }
             if ((cs && mem[global].shared) || (standalone && source->gep_base)) {
                 v[i]=v[global];
                 mem[i]=mem[global];
@@ -440,7 +466,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         if (standalone && value->initializer && i < root->first_param_val_id &&
             value->type_id < m->type_count) {
             if (cs && value->global_as == 3) {
-                unsigned align, bytes = layout(m,value->type_id,0,&align,UINT32_MAX);
+                unsigned align, bytes = layout(m,value->type_id,0,&align,UINT32_MAX,false);
                 if (!bytes || !align || bytes > 32768) return NULL;
                 unsigned off = (b->shader->info.shared_size + align - 1) & ~(align - 1);
                 if (off > 32768-bytes) return NULL;
@@ -466,7 +492,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (!v[base]) v[base] = nir_imm_int64(b,UINT64_C(0x10000000)+65536ull*base);
                 nm_bc_inst_t expr = {.op0=base,.dst_type=value->gep_type,.count=value->num_indices};
                 memcpy(expr.ids,value->indices,sizeof(value->indices));
-                v[i] = gep(b,m,&expr,v,NULL);
+                v[i] = gep(b,m,&expr,v,NULL,false);
                 mem[i] = mem[base];
             }
         }
@@ -477,16 +503,17 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             v[i] = nir_imm_int64(b,0);
             mem[i].shared = t->addr_space == 3;
         }
-        if (t->kind == NM_TY_VECTOR && (t->bits <= 4 || t->bits == 8 || t->bits == 16) && t->elem_type < m->type_count) {
+        if (t->kind == NM_TY_VECTOR && (t->bits <= 4 || t->bits == 8 || t->bits == 16 || (fragments && t->bits==64)) && t->elem_type < m->type_count) {
             nir_def *lanes[16];
             unsigned bits = m->types[t->elem_type].bits;
             if (!t->bits || (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64)) {
                 snprintf(program->error,sizeof(program->error),"unsupported vector element type %u",t->elem_type);
                 return NULL;
             }
-            for (unsigned j = 0; j < t->bits; j++)
+            unsigned components=t->bits==64 ? 2 : t->bits;
+            for (unsigned j = 0; j < components; j++)
                 lanes[j] = nir_imm_intN_t(b, value->lanes[j], bits);
-            v[i] = nir_vec(b, lanes, t->bits);
+            v[i] = nir_vec(b, lanes, components);
         } else if (t->kind == NM_TY_STRUCT && t->param_count <= 17) {
             // Zero aggregate or an undef aggregate used as an insertvalue base.
             for (unsigned j = 0; j < t->param_count; j++) {
@@ -591,6 +618,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         if (block >= n || op->dst_type >= m->type_count) return NULL;
         const nm_bc_type_t *dst = m->types + op->dst_type;
         unsigned width = dst->kind == NM_TY_VECTOR ? dst->bits : 1;
+        if (fragments && width==64) width=2;
         if (dst->kind == NM_TY_VECTOR && dst->elem_type < m->type_count) dst = m->types + dst->elem_type;
         nir_def *z = v[op->op2];
         switch (op->kind) {
@@ -624,36 +652,37 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             else nir_goto(b,blocks[op->subop]);
             continue;
         case NM_OP_PHI: {
-            // Texture calls return {vec4, status}. Only the color field is
-            // materialized. A use of the unimplemented status still fails.
-            bool color = dst->kind == NM_TY_STRUCT;
-            if (color) {
-                if (dst->param_count != 2) return NULL;
-                unsigned ty = m->func_params[dst->param_start];
-                // A pair of scalars (e.g. complex values) has two live fields.
-                if (ty<m->type_count && m->types[ty].kind==NM_TY_FLOAT &&
-                    m->func_params[dst->param_start+1]==ty) {
-                    if (!block) return NULL;
-                    for (unsigned f=0;f<2;f++) {
-                        nir_phi_instr *part=nir_phi_instr_create(b->shader);
-                        nir_def_init(&part->instr,&part->def,1,32);
-                        agg[op->dst_val].field[f]=&part->def;
-                    }
-                    continue;
+            // Mirror the materialized fields of a dominating predecessor.
+            // Deferred wiring below checks every incoming edge, including
+            // loop backedges. Texture status is never synthesized.
+            if (dst->kind==NM_TY_STRUCT || dst->kind==NM_TY_ARRAY) {
+                if (!block) return NULL;
+                aggregate *out=&agg[op->dst_val], *seed=NULL;
+                for (unsigned j=0;j<op->count;j+=2) {
+                    if (op->ids[j]>=m->value_count) return NULL;
+                    aggregate *src=&agg[op->ids[j]];
+                    if (src->field[0] || src->nested[0]) { seed=src; break; }
                 }
-                if (ty >= m->type_count || m->types[ty].kind != NM_TY_VECTOR ||
-                    m->types[ty].bits != 4 || m->types[ty].elem_type >= m->type_count) return NULL;
-                width = 4;
-                dst = m->types + m->types[ty].elem_type;
-                if (dst->bits != 16 && dst->bits != 32) return NULL;
+                if (!seed) return NULL;
+                for (unsigned f=0;f<17;f++) {
+                    if (seed->nested[f]) {
+                        out->nested[f]=rzalloc_array(program->ctx,nir_def *,16);
+                        if (!out->nested[f]) return NULL;
+                    }
+                    for (unsigned k=0;k<=(seed->nested[f] ? 16u : 0u);k++) {
+                        nir_def *value=k ? seed->nested[f][k-1] : seed->field[f];
+                        if (!value) continue;
+                        nir_phi_instr *part=nir_phi_instr_create(b->shader);
+                        nir_def_init(&part->instr,&part->def,value->num_components,value->bit_size);
+                        if (k) out->nested[f][k-1]=&part->def;
+                        else out->field[f]=&part->def;
+                    }
+                }
+                continue;
             }
             if (!block || !width || (width > 4 && width != 8 && width != 16) || !dst->bits) return NULL;
             nir_phi_instr *phi = nir_phi_instr_create(b->shader);
             nir_def_init(&phi->instr,&phi->def,width,dst->bits);
-            if (color) {
-                agg[op->dst_val].field[0] = &phi->def;
-                continue;
-            }
             // Shared pointers are byte offsets, including on loop backedges.
             mem[op->dst_val].shared = dst->kind == NM_TY_PTR && dst->addr_space == 3;
             // A private loop induction pointer can only move within one
@@ -690,18 +719,17 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             break;
         case NM_OP_NEG: if (a && !op->subop) res = nir_fneg(b,a); break;
         case NM_OP_ALLOCA: {
-            unsigned align, size = layout(m,op->dst_type,0,&align,UINT32_MAX);
-            const nm_bc_value_t *count = m->values+op->op0;
-            if (!count->is_const) {
+            unsigned align, size = layout(m,op->dst_type,0,&align,UINT32_MAX,fragments);
+            uint64_t count;
+            if (!scalar_uint(a,&count)) {
                 snprintf(program->error,sizeof(program->error),"dynamic alloca requires a size bound");
                 return NULL;
             }
-            if (!size || (uint64_t)count->const_i64 > 16384/size || size > 16384) {
-                snprintf(program->error,sizeof(program->error),"ALLOCA operands=%u x %lld",size,(long long)count->const_i64);
+            if (!size || size>262144 || count>262144/size) {
+                snprintf(program->error,sizeof(program->error),"ALLOCA operands=%u x %llu",size,(unsigned long long)count);
                 return NULL;
             }
-            // Even zero-sized objects need a distinct stack binding.
-            if (count->const_i64) size *= count->const_i64;
+            if (count) size *= count;
             mem[op->dst_val].stack_offset = 0;
             mem[op->dst_val].temp = nir_local_variable_create(b->impl,
                 glsl_array_type(glsl_uint_type(),(size+3)/4,0),"stack");
@@ -710,7 +738,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         case NM_OP_GEP:
             mem[op->dst_val] = mem[op->op0];
-            res = gep(b,m,op,v,mem[op->op0].temp ? &mem[op->dst_val].stack_offset : NULL);
+            res = gep(b,m,op,v,mem[op->op0].temp ? &mem[op->dst_val].stack_offset : NULL,fragments);
             break;
         case NM_OP_STORE: {
             if (m==root->static_init && root->specialization) {
@@ -722,6 +750,20 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (!a || !r || a->bit_size != 64 || r->bit_size < 8) return NULL;
             storage ptr = mem[op->op0];
             if (ptr.temp) {
+                // A private pointer stored in a struct carries an allocation
+                // identity as well as its SSA byte offset. Reject ambiguous slots.
+                if (mem[op->op1].temp) {
+                    if (ptr.stack_offset==UINT32_MAX || r->bit_size!=64 || r->num_components!=1) return NULL;
+                    pointer_slot *slot=state->slots;
+                    while (slot && (slot->owner!=ptr.temp || slot->offset!=ptr.stack_offset)) slot=slot->next;
+                    if (slot && slot->target!=mem[op->op1].temp) return NULL;
+                    if (!slot) {
+                        slot=ralloc(program->ctx,pointer_slot);
+                        if (!slot) return NULL;
+                        *slot=(pointer_slot){ptr.temp,mem[op->op1].temp,ptr.stack_offset,state->slots};
+                        state->slots=slot;
+                    }
+                }
                 if (r->bit_size == 64) {
                     if (r->num_components > 8 || r->num_components == 3) return NULL;
                     r = nir_bitcast_vector(b,r,32);
@@ -785,6 +827,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             // The pointee address space is independent of the pointer slot's storage.
             if (dst->kind==NM_TY_PTR) mem[op->dst_val].shared=dst->addr_space==3;
             if (mem[op->op0].temp) {
+                if (dst->kind==NM_TY_PTR && !dst->addr_space)
+                    for (pointer_slot *s=state->slots;s;s=s->next)
+                        if (s->owner==mem[op->op0].temp && s->offset==mem[op->op0].stack_offset) {
+                            mem[op->dst_val].temp=s->target;
+                            mem[op->dst_val].stack_offset=UINT32_MAX;
+                        }
                 if (dst->bits == 64) {
                     if (width > 8 || width == 3) return NULL;
                     nir_def *words[16];
@@ -811,6 +859,11 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         case NM_OP_CAST:
             if (!a || (dst->bits != 1 && dst->bits != 8 && dst->bits != 16 &&
                        dst->bits != 32 && dst->bits != 64)) return NULL;
+            uint64_t constant;
+            if (tensors && op->subop<=1 && width==1 && dst->bits>1 && scalar_uint(a,&constant)) {
+                res=nir_imm_intN_t(b,constant,dst->bits);
+                break;
+            }
             switch (op->subop) {
             case 0:
                 res = dst->bits == 1 ? nir_ine_imm(b,nir_iand_imm(b,a,1),0) : nir_u2uN(b,a,dst->bits);
@@ -879,7 +932,13 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             case 5: res = nir_umod(b,a,r); break;
             case 3: res = nir_udiv(b,a,r); break;
             case 9: res = nir_ishr(b,a,nir_u2u32(b,r)); break;
-            case 7: res = nir_ishl(b, a, nir_u2u32(b,r)); break;
+            case 7: {
+                uint64_t x,y;
+                if (tensors && a->bit_size==32 && scalar_uint(a,&x) && scalar_uint(r,&y) && y<32)
+                    res=nir_imm_int(b,(uint32_t)x<<y);
+                else res=nir_ishl(b,a,nir_u2u32(b,r));
+                break;
+            }
             case 8: res = nir_ushr(b,a,nir_u2u32(b,r)); break;
             case 11: res = nir_ior(b,a,r); break;
             case 10: res = nir_iand(b, a, r); break;
@@ -914,6 +973,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             for (unsigned j = 0; j < width; j++) {
                 unsigned k = mask->lanes[j];
                 unsigned len = a->num_components;
+                unsigned ty=m->values[op->op0].type_id;
+                if (fragments && ty<m->type_count && m->types[ty].kind==NM_TY_VECTOR &&
+                    m->types[ty].bits==64 && len==2) {
+                    if (k%64>=2 || k>=128) return NULL;
+                    k=k%64+(k/64)*2;
+                }
                 if (k >= 2*len) return NULL;
                 lanes[j] = nir_channel(b, k < len ? a : r, k % len);
             }
@@ -946,6 +1011,75 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (root->helpers[j].kernel_fn_val_id == op->subop)
                     helper = &root->helpers[j];
             for (unsigned k=0; k<op->count; k++) if (op->ids[k] >= m->value_count) return NULL;
+            if (op->count==2 && a && r && a->bit_size==16 && r->bit_size==16 &&
+                !strcmp(name,"llvm.smax.i16")) {
+                res=nir_imax(b,a,r);
+                break;
+            }
+            if (cs && !op->count && !strcmp(name,"air.get_null_simdgroup_event")) {
+                res=nir_imm_int64(b,0);
+                break;
+            }
+            if (cs && op->count==1 && a && a->bit_size==64 && !strcmp(name,"air.is_null_simdgroup_event")) {
+                res=nir_ieq_imm(b,a,0);
+                break;
+            }
+            if (cs && op->count==2 && !strcmp(name,"air.wait_simdgroup_events")) {
+                nir_barrier(b,.execution_scope=SCOPE_SUBGROUP,.memory_scope=SCOPE_SUBGROUP,
+                            .memory_semantics=NIR_MEMORY_ACQ_REL,.memory_modes=nir_var_mem_shared);
+                continue;
+            }
+            if (cs && !strcmp(name,"air.simdgroup_async_copy_2d.p3i8.p1i8")) {
+                res=copy_tile(b,op,&local);
+                break;
+            }
+            if (cs && op->count==3 && (!strcmp(name,"llvm.agx2.f32matmad8x8.v2f32") ||
+                                          !strcmp(name,"llvm.agx2.f16matmad8x8.v2f16"))) {
+                res=matrix8(b,dst->bits==32 ? "multiply_accumulate.v64f32.v64f32.v64f32.v64f32" :
+                            "multiply_accumulate.v64f16.v64f16.v64f16.v64f16",3,a,r,z,dst->bits);
+                break;
+            }
+            if (cs && fragments && !strncmp(name,MATRIX8 "load.",sizeof(MATRIX8 "load.")-1)) {
+                res=matrix8_access(b,op,&local,false,dst->bits);
+                break;
+            }
+            if (cs && fragments && !strncmp(name,MATRIX8 "store.",sizeof(MATRIX8 "store.")-1)) {
+                if (!a || !matrix8_access(b,op,&local,true,a->bit_size)) return NULL;
+                continue;
+            }
+            if (cs && fragments && width==2 && !strncmp(name,MATRIX8,sizeof(MATRIX8)-1)) {
+                res=matrix8(b,name+sizeof(MATRIX8)-1,op->count,a,r,z,dst->bits);
+                break;
+            }
+            if (cs && op->count==2 && a && r && r->num_components==1 &&
+                (!strcmp(name,"air.quad_broadcast.f16") || !strcmp(name,"air.quad_broadcast.f32") ||
+                 !strcmp(name,"air.quad_broadcast.u.i16") || !strcmp(name,"air.quad_broadcast.v2f16") ||
+                 !strcmp(name,"air.quad_broadcast.v2f32") || !strcmp(name,"air.quad_broadcast.u.v2i16"))) {
+                nir_def *base=nir_iand_imm(b,nir_load_subgroup_invocation(b),~3u);
+                res=nir_shuffle(b,a,nir_ior(b,base,nir_iand_imm(b,nir_u2u32(b,r),3)));
+                break;
+            }
+            if (cs && (!strcmp(name,"air.init_strided_private_tensor.i32.global") ||
+                       !strcmp(name,"air.init_strided_private_tensor.i32.local"))) {
+                if (!init_tensor(b,op,&local)) return NULL;
+                continue;
+            }
+            if (cs && !strncmp(name,RUN_COOP,sizeof(RUN_COOP)-1)) {
+                if (!run_tensor(b,op,name+sizeof(RUN_COOP)-1,&local)) return NULL;
+                continue;
+            }
+            if (cs && !strncmp(name,COOP,sizeof(COOP)-1)) {
+                if (!cooperative(b,op,name+sizeof(COOP)-1,&local,&res)) return NULL;
+                if (!op->dst_val && !res) continue;
+                break;
+            }
+            if (cs && !strcmp(name,"air.get_descriptor_size_tensor")) {
+                uint64_t rank, stride;
+                if (op->count!=2 || !scalar_uint(a,&rank) || rank!=2 ||
+                    !scalar_uint(r,&stride) || stride!=4) return NULL;
+                res=nir_imm_intN_t(b,24,16);
+                break;
+            }
             if (op->count==1 && a && a->bit_size==8 && a->num_components==8 &&
                 (!strcmp(name,"air.convert.f.v8f16.f.v8f8e5m2") ||
                  !strcmp(name,"air.convert.f.v8f16.f.v8f8e4m3") ||
@@ -1171,13 +1305,16 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (op->count == 4 && !strcmp(name,"llvm.memcpy.p0i8.p0i8.i64")) {
                 const nm_bc_value_t *len = m->values+op->op2, *vol = m->values+op->ids[3];
                 nir_variable *to = mem[op->op0].temp, *from = mem[op->op1].temp;
-                if (!a || !r || !to || !from || !len->is_const || len->const_i64 % 4 ||
+                unsigned global=m->values[op->op1].cast_source;
+                bool constant=tensors && global && global<=m->value_count && m->values[global-1].initializer;
+                if (!a || !r || !to || (!from && !constant) || !len->is_const || len->const_i64 % 4 ||
                     (uint64_t)len->const_i64 > 16384 || !vol->is_const || vol->const_i64) return NULL;
                 nir_def *di = nir_ushr_imm(b,nir_u2u32(b,a),2);
                 nir_def *si = nir_ushr_imm(b,nir_u2u32(b,r),2);
                 for (int j=0; j<len->const_i64/4; j++)
                     nir_store_array_var(b,to,nir_iadd_imm(b,di,j),
-                        nir_load_array_var(b,from,nir_iadd_imm(b,si,j)),1);
+                        from ? nir_load_array_var(b,from,nir_iadd_imm(b,si,j)) :
+                               nir_load_global(b,1,32,nir_iadd_imm(b,r,j*4),.align_mul=1),1);
                 continue;
             }
             if (op->count == 2 && (!strcmp(name,"llvm.lifetime.start.p0i8") ||
@@ -1291,7 +1428,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 break;
             }
             if (cs && !strcmp(name,"air.get_simdgroup_size.i32") && !op->count) {
-                res = nir_load_subgroup_size(b);
+                if (tensors) b->shader->info.min_subgroup_size=b->shader->info.max_subgroup_size=32;
+                res = tensors ? nir_imm_int(b,32) : nir_load_subgroup_size(b);
                 break;
             }
             if (cs && !strcmp(name,"air.get_simdgroup_size.i16") && !op->count) {
@@ -1762,14 +1900,20 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         const nm_bc_inst_t *in = &m->insts[k];
         if (in->kind == NM_OP_BR || in->kind == NM_OP_SWITCH || in->kind == NM_OP_UNREACHABLE || in->kind == NM_OP_RET) dest++;
         if (in->kind != NM_OP_PHI) continue;
-        bool color = m->types[in->dst_type].kind == NM_TY_STRUCT;
-        unsigned fields=color && agg[in->dst_val].field[1] ? 2 : 1;
-        for (unsigned field=0;field<fields;field++) {
-            nir_phi_instr *phi = nir_def_as_phi(color ? agg[in->dst_val].field[field] : v[in->dst_val]);
+        bool composite=m->types[in->dst_type].kind==NM_TY_STRUCT || m->types[in->dst_type].kind==NM_TY_ARRAY;
+        aggregate *out=&agg[in->dst_val];
+        for (unsigned field=0;field<(composite ? 17u : 1u);field++)
+        for (unsigned part=0;part<=(out->nested[field] ? 16u : 0u);part++) {
+            nir_def *def=!composite ? v[in->dst_val] :
+                part ? out->nested[field][part-1] : out->field[field];
+            if (!def) continue;
+            nir_phi_instr *phi=nir_def_as_phi(def);
             for (unsigned j = 0; j < in->count; j += 2) {
                 unsigned id = in->ids[j], from = in->ids[j+1];
                 if (from >= n || dest >= n || id >= m->value_count) return NULL;
-                nir_def *incoming = color ? agg[id].field[field] : v[id];
+                if (part && !agg[id].nested[field]) return NULL;
+                nir_def *incoming=!composite ? v[id] :
+                    part ? agg[id].nested[field][part-1] : agg[id].field[field];
                 if (!incoming || mem[id].temp != mem[in->dst_val].temp ||
                     mem[id].shared != mem[in->dst_val].shared ||
                     incoming->bit_size != phi->def.bit_size ||
@@ -1857,6 +2001,10 @@ nir_shader *nm_lower_cs(const nm_air_module_t *m, const struct brw_compiler *com
     // Structurization can introduce early returns at unreachable exits.
     // Resolve them before BRW divergence analysis requires a single exit.
     nir_lower_returns(b.shader);
+    // Preserve the small-array SSA path. Large, indirectly indexed private
+    // arrays use per-invocation scratch, never device or threadgroup memory.
+    nir_lower_vars_to_scratch(b.shader,16384,glsl_get_natural_size_align_bytes,
+                              glsl_get_natural_size_align_bytes);
     nir_lower_indirect_derefs_to_if_else_trees(b.shader,nir_var_function_temp,32);
     nir_validate_shader(b.shader,"AIR compute");
     return b.shader;

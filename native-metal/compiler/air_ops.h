@@ -5,26 +5,30 @@
 // AIR64 allocation size and alignment. Packed structures have no inter-field
 // padding. A three-lane vector occupies the allocation of a four-lane vector.
 static unsigned layout(const nm_air_module_t *m, unsigned ty, unsigned depth,
-                       unsigned *align, unsigned field) {
+                       unsigned *align, unsigned field, bool fragments) {
     if (ty >= m->type_count || depth > 16) return 0;
     const nm_bc_type_t *t = m->types + ty;
     if (t->kind == NM_TY_STRUCT) {
         unsigned size = 0, max = 1;
         for (unsigned i = 0; i < t->param_count; i++) {
-            unsigned a, n = layout(m, m->func_params[t->param_start+i], depth+1, &a, UINT32_MAX);
+            unsigned a, n = layout(m, m->func_params[t->param_start+i], depth+1, &a, UINT32_MAX,fragments);
             if (!n) return 0;
             if (t->bits) a = 1;
             if (a > max) max = a;
+            if (size>UINT32_MAX-(a-1)) return 0;
             size = (size + a-1) & ~(a-1);
             if (i == field) return size;
+            if (size>UINT32_MAX-n) return 0;
             size += n;
         }
+        if (size>UINT32_MAX-(max-1)) return 0;
         *align = max;
         return (size + max-1) & ~(max-1);
     }
     if (t->kind == NM_TY_ARRAY || t->kind == NM_TY_VECTOR) {
-        unsigned n = layout(m, t->elem_type, depth+1, align, UINT32_MAX);
+        unsigned n = layout(m, t->elem_type, depth+1, align, UINT32_MAX,fragments);
         if (!n || !t->bits || t->bits > UINT32_MAX / n) return 0;
+        if (fragments && t->kind==NM_TY_VECTOR && t->bits==64) return *align=n*2;
         if (t->kind == NM_TY_VECTOR) return *align = n * (t->bits == 3 ? 4 : t->bits);
         return n * t->bits;
     }
@@ -32,7 +36,8 @@ static unsigned layout(const nm_air_module_t *m, unsigned ty, unsigned depth,
 }
 
 static nir_def *gep(nir_builder *b, const nm_air_module_t *m, const nm_bc_inst_t *op,
-                    nir_def **v, unsigned *known_offset) {
+                    nir_def **v, unsigned *known_offset, bool fragments) {
+    fragments = fragments && known_offset;
     nir_def *ptr = v[op->op0];
     unsigned ty = op->dst_type;
     if (!ptr || ptr->bit_size != 64) return NULL;
@@ -44,7 +49,7 @@ static nir_def *gep(nir_builder *b, const nm_air_module_t *m, const nm_bc_inst_t
             const nm_bc_value_t *c = m->values + id;
             if (!c->is_const || (uint64_t)c->const_i64 >= t->param_count) return NULL;
             unsigned field = c->const_i64;
-            unsigned offset = layout(m, ty, 0, &align, field);
+            unsigned offset = layout(m, ty, 0, &align, field,fragments);
             if (field && !offset) return NULL;
             if (known_offset && *known_offset!=UINT32_MAX)
                 *known_offset=offset>UINT32_MAX-*known_offset ? UINT32_MAX : *known_offset+offset;
@@ -53,7 +58,7 @@ static nir_def *gep(nir_builder *b, const nm_air_module_t *m, const nm_bc_inst_t
         } else {
             if (i && t->kind != NM_TY_ARRAY && t->kind != NM_TY_VECTOR) return NULL;
             if (i) ty = t->elem_type;
-            unsigned stride = layout(m, ty, 0, &align, UINT32_MAX);
+            unsigned stride = layout(m, ty, 0, &align, UINT32_MAX,fragments);
             if (!stride || !v[id]) return NULL;
             if (known_offset && *known_offset!=UINT32_MAX) {
                 const nm_bc_value_t *idx=m->values+id;

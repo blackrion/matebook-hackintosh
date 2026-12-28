@@ -18,12 +18,21 @@ static int check(const char *path) {
     int status=1;
     if (!nm_air_bc_decode(bytes,n,"probe",&m,error,sizeof(error))) goto done;
     m.strided_callbacks=true;
+    if (strstr(path,"/unbounded.")) {
+        if (nm_compile_air_to_intel_cs(&m,32,&first,error,sizeof(error)) ||
+            first.binary || !strstr(error,"dynamic alloca requires a size bound")) goto done;
+        printf("%s rejected unbounded dynamic alloca\n",path);
+        status=0;
+        goto done;
+    }
     if (!nm_compile_air_to_intel_cs(&m,32,&first,error,sizeof(error)) ||
         !nm_compile_air_to_intel_cs(&m,32,&second,error,sizeof(error))) goto done;
     if (!first.validated || !second.validated || !first.binary || !second.binary ||
         first.binary_size<16 || first.binary_size%8 || first.prog_offset>=first.binary_size ||
         first.binary_size!=second.binary_size || first.simd_size!=second.simd_size ||
-        (strstr(path,"/mma-") && first.simd_size!=32) ||
+        ((strstr(path,"/mma-") || strstr(path,"/fragment8.") || strstr(path,"/cooperative.") ||
+          strstr(path,"/tile-copy.") || strstr(path,"/packed.")) && first.simd_size!=32) ||
+        (strstr(path,"/private.") && (!first.scratch_bytes || first.scratch_bytes!=second.scratch_bytes)) ||
         memcmp(first.binary,second.binary,first.binary_size)) goto done;
     // A partial subgroup cannot supply the other half of a 16x16 tile.
     if (strstr(path,"/mma-")) {
