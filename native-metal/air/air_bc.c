@@ -502,10 +502,12 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         return push_inst(d,&in);
     }
     if (code == 58) {
-        // FREEZE has one relative value operand (backward reference).
-        if (nops != 1 || !ops[0] || ops[0] > cur) return false;
+        // Forward references carry their type and a modulo-2^32 delta.
+        if (!nops || !ops[0] || ops[0]>UINT32_MAX) return false;
+        bool forward = ops[0]>cur;
+        if (nops!=(forward ? 2u : 1u) || (forward && ops[1]>=d->mod->type_count)) return false;
         nm_bc_inst_t in = {.kind=NM_OP_FREEZE,.op0=cur-ops[0]};
-        in.dst_type = d->mod->values[in.op0].type_id;
+        in.dst_type = forward ? ops[1] : d->mod->values[in.op0].type_id;
         in.dst_val = push_value(d,in.dst_type,false,0);
         return push_inst(d,&in);
     }
@@ -962,9 +964,9 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                 push_value(d, d->const_cur_type, true, sv);
             } else if (code == 6 && nops == 1) {
                 push_value(d, d->const_cur_type, true, (uint32_t)d->ops[0]);
-            } else if (code == 20) {
-                // Inbounds constant GEP. Preserve its SSA slot as unresolved
-                // until a global address is supplied by the host.
+            } else if (code == 12 || code == 20) {
+                // Plain and inbounds constant GEP share the typed operand layout.
+                // Preserve the base and resolve the address during lowering.
                 if (nops < 3 || !(nops & 1)) { ok = false; break; }
                 unsigned id = push_value(d,d->const_cur_type,false,0);
                 if (d->ops[2] < id && nops <= 35) {
