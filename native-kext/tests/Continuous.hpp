@@ -15,6 +15,7 @@ struct Continuous {
     XeBatchBlock block{};
     XeSubmitArgs args{0,1,{7,8,{}}};
     XeKernelCommand cmd{2,sizeof(cmd),0};
+    DisplayEdges edges;
     Events events;
     StampBank bank;
     unsigned *words;
@@ -23,10 +24,7 @@ struct Continuous {
         pipe(b.mmio(),this,[](void *p,uint64_t n){static_cast<Continuous *>(p)->done=n;}),
         events{this,[](void *p)->uint64_t{return static_cast<Continuous *>(p)->token();},
           [](void *p,uint64_t n){static_cast<Continuous *>(p)->retired=n;},
-          [](void *p,uint32_t master) {
-              auto &f=*static_cast<Continuous *>(p);
-              f.vbl.handle(f.board.mmio(),f.pipe,master,f.time);
-          },this,[](void *p,uint64_t n) {
+          &edges,this,[](void *p,uint64_t n) {
               auto &f=*static_cast<Continuous *>(p);
               assert(f.pipe.produced(n,f.time+100));
           }},words(static_cast<unsigned *>(b.boot.stamps().cpu)) {
@@ -91,6 +89,7 @@ struct Continuous {
         r[0x190008]|=1; r[0x190010]=0x10000;
         r[0x44200]=0x80010000; r[0x44408]=1;
         assert(interrupt(board.mmio(),gpu,space,events));
+        vbl.handle(edges,pipe,time);
     }
     uint64_t frame(unsigned n,unsigned prior=0) {
         unsigned index=(n-1)%3;

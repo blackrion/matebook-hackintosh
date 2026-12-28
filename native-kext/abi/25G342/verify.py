@@ -232,6 +232,12 @@ def main():
     family.check(fast, event, 0xd30, 0x2ff2d)
     family.check(task, "OSObject", 0x258, 0x38c51)
     family.expect(acc, 0x908, "17createDisplayPipeEP13IOFramebufferj")
+    for display in ("IOAccelDisplayMachine", "IOAccelDisplayPipe"):
+        require(family.slot(display, 0x5c0) == "__ZN9IOService5startEPS_" and
+                family.slot(display, 0x5c8) == "__ZN9IOService4stopEPS_", display + " IOService lifecycle")
+    family.expect("IOAccelSharedUserClient2", 0x990, "11sharedStartEv")
+    family.expect("IOAccelDisplayMachine", 0x850, "4initEP22IOGraphicsAccelerator2")
+    family.expect("IOAccelDisplayMachine", 0x860, "4stopEv")
     family.expect("IOAccelDisplayMachine", 0x858, "5startEP11IOPCIDevice")
     family.expect("IOAccelDisplayMachine", 0x8d8, "17found_framebufferEP13IOFramebuffer")
     family.expect(acc, 0x880, "18createEventMachineEv")
@@ -287,7 +293,22 @@ def main():
     family.expect("IOAccelDisplayPipe", 0x988, "22framebuffer_terminatedEv")
     for base in ("IOAccelDevice2", "IOAccelSharedUserClient2", "IOAccelCommandQueue"):
         family.expect(base, 0x850, "14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv")
-    for site, code in [(0x3f26b, "ff 90 48 0a 00 00"), (0x3f290, "ff 90 50 08 00 00 84 c0"),
+    require(icl.data.startswith(bytes.fromhex("48 8d 05 2d 4c 06 00 48 89 03"), 0x23f7b)
+            and icl.data.startswith(b"IntelAccelerator\0", 0x88baf), "ICL accelName at config+0")
+    require(family.data.startswith(b"%s: accelName must not NULL", 0x667d0)
+            and re.search(r"(?m)^0*d1ca\s+callq\s+___strncpy_chk", family.asm), "get_name string copy")
+    require(family.symbols["__ZN22IOGraphicsAccelerator225getMaxSingleSysMemorySizeEv"] == 0x40158,
+            "Family2 wired texture budget")
+    for site, code in [(0x3acd4, "4d 8d a6 88 0c 00 00"), (0x3a370, "48 89 87 88 0c 00 00"),
+                       (0xd1b4, "48 8b b0 88 0c 00 00 ba 40 00 00 00"),
+                       (0x3ba87, "49 89 86 48 03 00 00"), (0x4015c, "48 8b 87 48 03 00 00"),
+                       (0x3b1a1, "ff 91 50 08 00 00"), (0x3d7f7, "ff 90 58 08 00 00"),
+                       (0x3cb11, "ff 90 60 08 00 00"), (0x2b15c, "ff 90 90 09 00 00"),
+                       (0x2d789, "48 89 83 00 01 00 00"), (0x2bca8, "48 8b b3 00 01 00 00"),
+                       (0x3e22a, "ff 90 18 0a 00 00"), (0x3e304, "ff 90 e0 0a 00 00"),
+                       (0x3e35d, "ff 90 10 0a 00 00"), (0x3e461, "ff 90 c0 05 00 00 84 c0"),
+                       (0xd684, "ff 90 78 08 00 00"), (0xd111, "ff 90 68 08 00 00 48 89"),
+                       (0x3f26b, "ff 90 48 0a 00 00"), (0x3f290, "ff 90 50 08 00 00 84 c0"),
                        (0x26e28, "48 89 43 40"), (0x26e37, "4c 89 63 70"),
                        (0x54ae7, "4c 89 a0 d0 00 00 00"), (0x4a56a, "48 89 8b c8 00 00 00"),
                        (0x4a59e, "ff 90 58 08 00 00 48 85 c0"), (0x4d115, "ff 90 b8 08 00 00"),
@@ -332,6 +353,8 @@ def main():
         require(table + delta == entry and
                 family.data[entry:entry + 12] == bytes.fromhex("49 8b 07 4c 89 ff ff 90") + struct.pack("<I", slot),
                 f"newUserClient type {kind} -> {slot:#x}")
+    for entry, address in ((0x6fbb0, 0xd080), (0x6fbe0, 0xd1a4)):
+        require(struct.unpack_from("<Q", family.data, entry + 8)[0] == address, "Device config/name target")
     # Device/Shared legacy methods and Shared/Queue dispatch descriptors.
     for base, expected in ((0x6fbb0, (2, 0, 64)), (0x6fbe0, (2, 0, 64)),
                            (0x77cb0, (3, 0xffffffff, 0xffffffff)), (0x77ce0, (0, 1, 0)),
@@ -379,7 +402,7 @@ def main():
             (family, fast, "XeEventMachine", 0x300, 0xd50),
             (family, task, "XeTask", 0x1a0, 0x258),
             (family, "IOAccelDisplayMachine", "XeDisplayMachine", 0x8e8, 0x1d0),
-            (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3d0),
+            (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3d8),
             (family, "IOAccelSysMemory", "XeSysMemory", 0x218, 0x198),
             (family, "IOAccelMemoryMap", "XeMemoryMap", 0x1d0, 0x120),
             (family, resource, "XeAccelResource", 0x280, 0x198),
@@ -388,7 +411,7 @@ def main():
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x358)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x380)],
     }.items():
         if staged:
             bundle = staged / (name + ".kext/Contents")
@@ -522,6 +545,15 @@ def main():
             }
             if cls in ("XeEventMachine", "XeDisplayPipe", "XeAccelResource"):
                 overrides[0x90] = "4freeEv"
+            if cls == "XeGraphics" and build != Path("build"):
+                # The signed image must actually store the static driver name.
+                pc = result.symbols["__ZN10XeGraphics19populateAccelConfigEP13IOAccelConfig"]
+                body = result.data[pc:pc+48]
+                addr = body.find(bytes.fromhex("48 8d 05"))
+                require(addr >= 0 and body[addr+7:addr+10] == bytes.fromhex("48 89 06"),
+                        "populateAccelConfig accelName store")
+                name_pc = pc + addr + 7 + struct.unpack_from("<i", body, addr+3)[0]
+                require(result.data.startswith(b"XeGraphics\0", name_pc), "static accelerator name")
             if cls == "XeGraphics":
                 overrides.update({0x688: "11getWorkLoopEv", 0x778: client, 0x7e8: "13setPowerStateEmP9IOService"})
             elif cls.startswith("XeAccel"):

@@ -48,6 +48,7 @@ if mode in ("full", "fast"):
         test(suite, core, live + asan + ["-fno-omit-frame-pointer"], "tests", args, io=True)
     test("ioaccel", [], asan, "tests", io=True)
 if mode == "full":
+    test("callbacks", [], tsan, "tsan")
     test("counters", ["XeGraphics/core/Counters.cpp", "XeFramebuffer/core/FbCounters.cpp"], tsan, "tsan")
     test("dual", dual, asan, "address,undefined")
     test("dual", dual, tsan + ["-fno-sanitize-recover=all"], "thread")

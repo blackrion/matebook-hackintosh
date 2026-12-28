@@ -4,6 +4,25 @@
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include "Modes.hpp"
 namespace xe {
+// A single serialized workloop is the producer. The owner lock protects
+// admission and sleep/wakeup, never the invocation or the final release.
+// A callback may unregister itself or synchronously stop its owner.
+class CallbackFlight {
+    void *owner=nullptr;
+public:
+    bool busy() const { return owner!=nullptr; }
+    template<class Lock> void drain(Lock &lock) {
+        while (owner && owner!=lock.thread()) lock.sleep(this);
+    }
+    template<class Lock, class Action> void run(Lock &lock, Action action) {
+        owner=lock.thread();
+        lock.unlock();
+        action();
+        lock.lock();
+        owner=nullptr;
+        lock.wake(this);
+    }
+};
 // Serialized by the framebuffer's recursive lock. Never recycle a cookie.
 template<class Target> class VBlankCallback {
     using Proc = void (*)(Target *, void *);
@@ -32,7 +51,19 @@ public:
         return true;
     }
     void clear() { proc = nullptr; target = nullptr; ref = nullptr; enabled = false; }
-    void deliver() { if (enabled && proc) proc(target, ref); }
+    CallbackFlight flight;
+    uintptr_t cookie() const { return enabled && proc ? generation : 0; }
+    template<class Lock> void deliver(Lock &lock, uintptr_t expected) {
+        if (!expected || cookie()!=expected || flight.busy()) return;
+        auto call=proc;
+        auto object=target;
+        auto arg=ref;
+        if (object) object->retain();
+        flight.run(lock,[&] {
+            call(object,arg);
+            if (object) object->release();
+        });
+    }
 };
 
 class Control {

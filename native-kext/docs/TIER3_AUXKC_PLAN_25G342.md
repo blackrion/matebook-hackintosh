@@ -26,7 +26,7 @@ python3 -B scripts/check_auxkc.py --isolated
 | XeGraphics | 同上及 IOSurface | IOGraphicsFamily、IOAcceleratorFamily2 | 359 / 377 | 378 / 386 |
 
 两者没有直接符号依赖。服务顺序为 PCI → XeFramebuffer → AGDC 子服务 →
-XeFramebufferReady → 同一 PCI 节点的 XeGraphics → XeConnectDisplayV2。
+XeFramebufferReady → 同一 PCI 节点的 XeGraphics → XeConnectDisplayV3。
 匹配条件与 KC 符号解析分别验收。两个 plist 都不声明 OSBundleRequired。
 
 ## B8 一次性沙盒链接
@@ -169,7 +169,7 @@ Boot #3 已读到旧版快照。新增字段、实屏无黑帧和睡醒仍待新
 - [ ] 先用 START=0 整对验证收录、拒绝接管与 GOP 救援显示。保持 bundle 和其他变量不变，
   换成 START=1 整对重新核验，再由机主手动一次性选择实验卷。启动后首先复核根卷 UUID、
   kmutil showloaded、IORegistry 父链与日志。任何不符都停止进一步负载。
-- [ ] 检查 XeFramebuffer → AGDC → XeFramebufferReady → XeGraphics → XeConnectDisplayV2。
+- [ ] 检查 XeFramebuffer → AGDC → XeFramebufferReady → XeGraphics → XeConnectDisplayV3。
   使用 `ioreg -lw0 -r -c XeGraphics` 和 `ioreg -lw0 -r -c XeFramebuffer` 保存快照。
   XeGraphicsDiag 39 项检查 step/failure、PCI D0、双 GT、GuC、GGTT、IRQ 和 wake_count。
   XeFramebufferDiag 51 项检查 step/failure、graphics_bound、GOP 地址/尺寸/步幅和拒绝原因、EDID、

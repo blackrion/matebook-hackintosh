@@ -5,6 +5,7 @@ namespace xe {
 // RCS0, BCS0 and CCS0 user interrupts. Leave unrelated identities for their owner.
 bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
     constexpr uint32_t tile = 0x190008, master = 0x190010, enable = 1u<<31;
+    if (events.display) *events.display={};
     io.write(tile, 0);
     auto t = io.read(tile);
     if (t & ~1u) return false;
@@ -41,7 +42,7 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
                 render|=cls==0;
             }
             else continue;
-            io.write(0x190060+off, id);
+            acknowledgeIdentity(io,off,id);
             ack |= 1u<<bit;
         }
         if (ack) io.write(0x190018+off, ack);
@@ -59,16 +60,7 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
             events.wake(events.ctx, token);
         }
     }
-    if (m&0x10000) {
-        if (events.display) events.display(events.receiver,m);
-        // A callback may return early (offline framebuffer), or an
-        // unsupported leaf may keep the display master asserted.
-        auto ctl=io.read(0x44200);
-        if (!events.display || (ctl&~0x80230000u) ||
-            ((ctl&0x10000) && io.read(0x44408)) ||
-            ((ctl&0x20000) && io.read(0x44418)) ||
-            ((ctl&0x200000) && io.read(0x44478))) stalled=true;
-    }
+    if ((m&0x10000) && (!events.display || !events.display->capture(io,m))) stalled=true;
     // Never re-arm an unacknowledged level source in a tight MSI loop.
     if (!stalled) io.write(tile, enable);
     return !stalled && (ct || media || engine || ((m&0x10000) && events.display));

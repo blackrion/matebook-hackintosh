@@ -48,6 +48,7 @@ static void dirtyIRQ() {
     Routes routes;
     assert(!routes.enabled() && routes.prepare(sim.io()) && !routes.enabled());
     assert(!r[0x190008] && !r[0x190010] && !r[0x190018] && !r[0x19001c]);
+    assert(!r[0x190060] && !r[0x190064]); // W1C must include the selected vector
     assert(!r[0x44408] && !r[0x44418] && (r[0x44404]&1) && (r[0x44414]&1));
     assert((r[0x1900e8]&0x80008000)==0x80008000 && (r[0x190090]&0x10000));
     assert(routes.enable(sim.io()) && routes.enabled() && !routes.enable(sim.io()));
@@ -75,7 +76,7 @@ static void foreignIRQ() {
     Graphics gpu(sim.io());
     AddressSpace space(0x100000);
     Events events{};
-    events.display=[](void *,uint32_t) {}; // framebuffer is parked
+    // No display consumer (parked framebuffer).
     for (unsigned master:{4u,0x10000u}) {
         Routes routes;
         r.clear();
@@ -93,6 +94,31 @@ static void foreignIRQ() {
         assert(!routes.enabled() && !r[0x190008] && calls==2);
         assert(r[0x44408]==1 && r[0x190010]==(master&4));
     }
+    // DE_CTL loses summary bits while masked in this model. The leaf
+    // readback must still block re-arm, including queued workloop entries.
+    for (unsigned bits:{5u,~0u,1u}) {
+        r.clear();
+        Routes routes;
+        auto io=sim.io();
+        assert(routes.enable(io));
+        if (bits==1) io.store=[](void *ctx,uint32_t reg,uint32_t value) {
+            if (reg!=0x44408) Sim::write(ctx,reg,value);
+        };
+        DisplayEdges edges;
+        events.display=&edges;
+        r[0x190008]|=1;
+        r[0x190010]=1u<<16;
+        r[0x44200]=0x80010000;
+        r[0x44408]=bits;
+        unsigned calls=0;
+        auto dispatch=[&] { ++calls; return interrupt(io,gpu,space,events); };
+        routes.dispatch(io,dispatch);
+        routes.dispatch(io,dispatch);
+        assert(calls==1 && !routes.enabled() && !r[0x190008]);
+        assert(r[0x44408]==(bits==5 ? 4u:bits));
+        assert(edges.primary==(bits!=~0u));
+    }
+    events.display=nullptr;
     r[0x190008]=2;
     assert(!interrupt(sim.io(),gpu,space,events) && r[0x190008]==2);
 }

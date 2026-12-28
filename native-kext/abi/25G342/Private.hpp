@@ -12,6 +12,7 @@ class IOGraphicsAccelerator2 : public IOAccelerator {
 public:
     bool start(IOService *) override;
     void stop(IOService *) override;
+    UInt64 getMaxSingleSysMemorySize(); // exported, direct nonvirtual call
     using IOService::newUserClient;
     IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) override;
 };

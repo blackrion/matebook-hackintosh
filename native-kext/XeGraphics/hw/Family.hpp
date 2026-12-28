@@ -37,8 +37,8 @@ struct Family {
     IOAccelSysMemory *(*framebuffer)(void *, IOFramebuffer *, IOAccelResource2 *);
     void (*destroy)(void *, IOFramebuffer *, IOAccelResource2 *);
     bool (*decode)(void *, IOAccelDisplayPipeTransaction2 *, void *, xe::Flip &,Transfer &);
-    bool (*submit)(void *, IOFramebuffer *, xe::Flip, Transfer &, void *, void (*)(void *, uint64_t));
-    void (*cancel)(void *, IOFramebuffer *, void *);
+    bool (*submit)(void *, IOFramebuffer *, xe::Flip, Transfer &, OSObject *, void (*)(OSObject *, uint64_t));
+    void (*cancel)(void *, IOFramebuffer *, OSObject *);
     void (*mode)(void *, bool);
     void *hardware = nullptr;
     uint32_t (*scanout)(void *) = nullptr;

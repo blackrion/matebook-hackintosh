@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "DisplayEdges.hpp"
 #include "../core/Transaction.hpp"
 namespace xe {
 class VBlank {
@@ -13,6 +14,11 @@ public:
     uint32_t externalCount() const { return pipeB; }
     uint32_t connections() const { return hotplug; }
     uint64_t count() const { return sequence; }
-    Panel::Result handle(XeMMIO, Transaction &, uint32_t master, uint64_t ns, bool expired = false);
+    Panel::Result handle(DisplayEdges, Transaction &, uint64_t ns, bool expired = false);
+    Panel::Result handle(XeMMIO io, Transaction &pipe, uint32_t master, uint64_t ns, bool expired = false) {
+        DisplayEdges edges;
+        edges.capture(io, master);
+        return handle(edges, pipe, ns, expired);
+    }
 };
 }

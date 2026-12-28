@@ -39,7 +39,7 @@ class Blackbox(unittest.TestCase):
                               gop_height=1920, brightness_1024=512, edid_blocks=2)
         self.boot = self.root / BOOT
         self.last = self.boot / "t45s"
-        for path in (self.boot / "t15s", self.last):
+        for path in (self.boot / "t0s", self.boot / "t15s", self.last):
             path.mkdir(parents=True)
             for probe in "XeGraphics XeFramebuffer GFX0 sw_vers disk kmutil counters log dmesg".split():
                 (path / (probe + ".status")).write_text("0\n")
@@ -163,6 +163,52 @@ class Blackbox(unittest.TestCase):
         self.assertIn("GuC", result["samples"]["t15s"]["issues"][0])
         self.assertFalse(result["issues"])
 
+    def test_immediate_only(self):
+        for name in ("t15s", "t45s"):
+            (self.boot / name).rename(self.root / name)
+        early = self.boot / "t0s"
+        (early / "dmesg.txt").write_text("kernel: XeGFX: irq begin\nnoise\nkernel: XeFB: VBL register\n")
+        result = self.report()
+        self.assertEqual(result["boot_time"], 1000)
+        self.assertEqual(list(result["samples"]), ["t0s"])
+        first = result["samples"]["t0s"]
+        self.assertEqual(first["breadcrumbs"], ["XeGFX: irq begin", "XeFB: VBL register"])
+        self.assertTrue(first["drivers"][G]["uuid_match"])
+        self.assertIn("t15s", result["summary"])
+        self.assertIn("t45s", result["summary"])
+
+    def test_missing_middle_and_partial_first(self):
+        (self.boot / "t15s").rename(self.root / "later")
+        (self.boot / "t0s/log.status").unlink()
+        result = self.report()
+        self.assertEqual(list(result["samples"]), ["t0s", "t45s"])
+        self.assertIn("t15s", result["summary"])
+        self.assertIn("t0s", result["summary"])
+
+    def test_schedule(self):
+        # Run the collector with fake probes and a clock already past both deadlines.
+        trace = subprocess.check_output(["bash", "-c", r"""
+            source "$1"
+            root=$2
+            uuid=$3
+            boot=1000
+            bounded() {
+                case $1 in
+                    date) echo 1050 ;;
+                    sync) echo sync ;;
+                    mkdir) command mkdir "$2" ;;
+                    *) exit 9 ;;
+                esac
+            }
+            capture() { echo "${out##*/} $1"; }
+            schedule
+        """, "test", TOOLS / "collect_boot_diag.sh", self.root, EXPECTED[G + ".kext"]], text=True)
+        rounds = trace.strip().split("sync")
+        self.assertEqual(len(rounds), 4)
+        for name, block in zip(("t0s", "t15s", "t45s"), rounds):
+            self.assertEqual(set(block.split()), {name, G, F, "GFX0", "kmutil", "dmesg",
+                                                  "disk", "log", "counters", "sw_vers"})
+
     def test_panic_before_daemon(self):
         self.boot.rename(self.root / "incomplete")
         (self.reports / "early.panic").touch()
@@ -183,6 +229,21 @@ class Blackbox(unittest.TestCase):
         """, "test", TOOLS / "collect_boot_diag.sh", self.last], check=True, timeout=8)
         for suffix, content in (("txt", "before"), ("err", "reason"), ("status", "7")):
             self.assertEqual((self.last / ("partial." + suffix)).read_text().strip(), content)
+
+    def test_early_trace_sync(self):
+        subprocess.run(["bash", "-c", r"""
+            source "$1"
+            out=$2
+            bounded() {
+                if [[ $1 == sync ]]; then
+                    [[ -s $out/dmesg.status && -s $out/dmesg.txt ]] && echo synced >"$out/flushed"
+                else
+                    echo "XeGFX: irq begin"
+                fi
+            }
+            capture dmesg dmesg
+        """, "test", TOOLS / "collect_boot_diag.sh", self.boot / "t0s"], check=True)
+        self.assertEqual((self.boot / "t0s/flushed").read_text().strip(), "synced")
 
     def test_templates(self):
         plist = TOOLS / "org.hacktion.tier3diag.plist"

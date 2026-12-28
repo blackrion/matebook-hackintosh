@@ -15,24 +15,31 @@ OSDefineMetaClassAndStructors(XeDisplayMachine, IOAccelDisplayMachine)
 class XeDisplayPipe final : public IOAccelDisplayPipe {
     OSDeclareDefaultStructors(XeDisplayPipe)
     IOFramebuffer *fb = nullptr;
+    // Family2 queries and the IRQ workloop are different serialization
+    // domains. Keep this lock local to the small transaction state.
+    IORecursiveLock *stateLock=nullptr;
     xe::Pipe state{};
     IOAccelResource2 *resources[3]{};
     void detachResource() {
-        if (state.transaction) ops.cancel(ops.ctx, fb, this);
+        if (fb && state.resource) ops.cancel(ops.ctx, fb, this);
         for (auto &r:resources) if (r) {
             ops.destroy(ops.ctx,fb,r);
             r=nullptr;
         }
+        xe::Locked guard(stateLock);
         state = {};
+        fb=nullptr;
     }
-    static void done(void *ctx, uint64_t fence) {
+    static void done(OSObject *ctx, uint64_t fence) {
+        XE_FIRST("XeGFX: pipe done\n");
         auto &p = *static_cast<XeDisplayPipe *>(ctx);
-        if (!fence) {
-            if (p.state.retireCancelled()) p.signal_event_interrupt();
-            return;
+        bool notify;
+        {
+            xe::Locked guard(p.stateLock);
+            notify=fence ? p.state.latch(fence) && p.state.signal(p.state.pending.event)
+                         : p.state.retireCancelled();
         }
-        if (p.state.latch(fence))
-            p.signalTransactionComplete(static_cast<IOAccelEvent *>(p.state.pending.event));
+        if (notify) p.signal_event_interrupt();
     }
 public:
     Family ops{};
@@ -43,7 +50,12 @@ public:
         detachResource();
         if (XE_ALLOW_LIVE_HW_START) IOService::stop(p);
     }
-    void free() override { detachResource(); IOAccelDisplayPipe::free(); }
+    void free() override {
+        detachResource();
+        if (stateLock) IORecursiveLockFree(stateLock);
+        stateLock=nullptr;
+        IOAccelDisplayPipe::free();
+    }
     IOAccelSysMemory *initFramebufferResource(unsigned, IOAccelResource2 *);
     void destroyFramebufferResource(unsigned, IOAccelResource2 *);
     bool isTransactionComplete(IOAccelDisplayPipeTransaction2 *);
@@ -54,16 +66,19 @@ public:
 OSDefineMetaClassAndStructors(XeDisplayPipe, IOAccelDisplayPipe)
 bool XeDisplayPipe::init(IOGraphicsAccelerator2 *gpu, IOAccelDisplayMachine *machine,
                          IOFramebuffer *framebuffer, unsigned index) {
+    XE_FIRST("XeGFX: pipe init index=%u\n",index);
     if (!XE_ALLOW_LIVE_HW_START || index || fb || !gpu || !machine || !framebuffer ||
         !ops.framebuffer || !ops.destroy || !ops.submit || !ops.cancel || !ops.decode)
         return false;
+    if (!stateLock) stateLock=IORecursiveLockAlloc();
+    if (!stateLock) return false;
     fb = framebuffer;
     if (IOAccelDisplayPipe::init(gpu, machine, fb, index)) return true;
     detachResource();
-    fb = nullptr;
     return false;
 }
 IOAccelSysMemory *XeDisplayPipe::initFramebufferResource(unsigned index, IOAccelResource2 *r) {
+    XE_FIRST("XeGFX: pipe resource index=%u\n",index);
     if (!fb || !r || index>=3 || resources[index]) return nullptr;
     for (auto entry:resources) if (entry==r) return nullptr;
     auto memory=ops.framebuffer(ops.ctx,fb,r);
@@ -73,40 +88,59 @@ IOAccelSysMemory *XeDisplayPipe::initFramebufferResource(unsigned index, IOAccel
 void XeDisplayPipe::destroyFramebufferResource(unsigned index, IOAccelResource2 *r) {
     if (index>=3 || !r || resources[index]!=r) return;
     if (state.resource==r) {
-        if (state.transaction) ops.cancel(ops.ctx,fb,this);
+        ops.cancel(ops.ctx,fb,this);
+        xe::Locked guard(stateLock);
         state={};
     }
     ops.destroy(ops.ctx,fb,r);
     resources[index]=nullptr;
 }
 bool XeDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *t) {
+    xe::Locked guard(stateLock);
     return t && state.completed == t;
 }
 IOReturn XeDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *t) {
     // Family2 retries deferred work at 4ca2a. Never submit a second flip.
-    if (t && (state.transaction == t || state.completed == t)) return kIOReturnSuccess;
+    {
+        xe::Locked guard(stateLock);
+        if (t && (state.transaction == t || state.completed == t)) return kIOReturnSuccess;
+    }
     return submitTransaction(t);
 }
 IOReturn XeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *t) {
+    XE_FIRST("XeGFX: pipe submit\n");
     xe::Flip flip{};
-    if (!t || state.transaction) return kIOReturnBadArgument;
-    state.resource=nullptr;
+    {
+        xe::Locked guard(stateLock);
+        if (!fb || !t || state.transaction) return kIOReturnBadArgument;
+    }
+    void *resource=nullptr;
     Family::Transfer transfer{};
     for (auto r:resources) if (r && ops.decode(ops.ctx,t,r,flip,transfer)) {
-        state.resource=r;
+        resource=r;
         break;
     }
-    if (!state.resource && ops.decode(ops.ctx,t,nullptr,flip,transfer)) state.resource=this;
-    if (!state.resource) return kIOReturnNotReady;
+    if (!resource && ops.decode(ops.ctx,t,nullptr,flip,transfer)) resource=this;
+    if (!resource) return kIOReturnNotReady;
     flip.dpt=true;
     // Both Family2 completion paths pass the embedded event, never a
     // pointer decoded from a client submission (4cba2, 4d43d).
     flip.event = reinterpret_cast<uint8_t *>(t) + 0xa0;
-    if (!(transfer.acquire ? state.begin(t,flip):state.submit(t,flip))) return kIOReturnBadArgument;
+    {
+        xe::Locked guard(stateLock);
+        if (!fb || state.transaction) return kIOReturnNotReady;
+        state.resource=resource;
+        if (!(transfer.acquire ? state.begin(t,flip):state.submit(t,flip))) return kIOReturnBadArgument;
+    }
     if (ops.submit(ops.ctx, fb, flip, transfer, this, done)) return kIOReturnSuccess;
+    xe::Locked guard(stateLock);
     state.cancel();
     return kIOReturnNotReady;
 }
 void XeDisplayPipe::signalTransactionComplete(IOAccelEvent *event) {
-    if (state.signal(event)) signal_event_interrupt();
+    {
+        xe::Locked guard(stateLock);
+        if (!state.signal(event)) return;
+    }
+    signal_event_interrupt();
 }

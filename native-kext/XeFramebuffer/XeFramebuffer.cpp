@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "Private.hpp"
 #include "Gate.hpp"
+#include "../XeGraphics/core/Breadcrumb.hpp"
+#include <kern/thread.h>
 #include "core/FbCounters.hpp"
 #include "hw/VBlank.hpp"
 #include "hw/Modeset.hpp"
@@ -88,16 +90,45 @@ class XeFramebuffer final : public IOFramebuffer {
     struct Guard {
         IORecursiveLock *gate;
         explicit Guard(IORecursiveLock *l) : gate(l) { IORecursiveLockLock(l); }
-        ~Guard() { IORecursiveLockUnlock(gate); }
+        void lock() { IORecursiveLockLock(gate); }
+        void unlock() { IORecursiveLockUnlock(gate); }
+        void *thread() { return current_thread(); }
+        void sleep(void *event) { IORecursiveLockSleep(gate,event,THREAD_UNINT); }
+        void wake(void *event) { IORecursiveLockWakeup(gate,event,false); }
+        ~Guard() { unlock(); }
     };
     xe::VBlank source;
     xe::XeMMIO registers{};
     xe::Transaction *pipe = nullptr;
     XeFBClientControl *control = nullptr;
     IONotifier *surfaceMatch=nullptr;
-    using Completion = void (*)(void *, uint64_t);
+    using Completion = void (*)(OSObject *, uint64_t);
     Completion complete = nullptr;
-    void *completionContext = nullptr;
+    OSObject *completionContext = nullptr;
+    xe::CallbackFlight completing;
+    uint64_t completedFence=0;
+    bool completed=false, stopping=false;
+    void finish(Guard &guard) {
+        if (!completed || !complete) return;
+        auto callback=complete;
+        auto ctx=completionContext;
+        auto fence=completedFence;
+        complete=nullptr;
+        completionContext=nullptr;
+        completed=false;
+        completing.run(guard,[&] {
+            callback(ctx,fence);
+            ctx->release();
+        });
+    }
+    void closeCallbacks(Guard &guard) {
+        stopping=true;
+        vbl.clear();
+        hpd.clear();
+        vbl.flight.drain(guard);
+        hpd.flight.drain(guard);
+        completing.drain(guard);
+    }
     using Mode = xe::PanelMode;
     using Scanout = xe::Scanout;
     void record(Scanout mode) {
@@ -115,10 +146,9 @@ class XeFramebuffer final : public IOFramebuffer {
     }
     void unwind() {
         Guard guard(lock);
-        vbl.clear();
-        hpd.clear();
+        closeCallbacks(guard);
         if (pipe) pipe->activity();
-        if (complete) signalTransactionComplete(0);
+        if (complete) { recordCompletion(0); finish(guard); }
         source = {};
         registers = {};
         complete = nullptr;
@@ -133,6 +163,7 @@ public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || pipe) return false;
         IOLog("XeFB: start\n");
+        stopping=false;
         diag={};
         modes={};
         stream={};
@@ -194,7 +225,7 @@ public:
             setProperty(kIODisplayHasBacklightKey,true);
         } else removeProperty(kIODisplayHasBacklightKey);
         pipe = new xe::Transaction(io, this, [](void *ctx, uint64_t fence) {
-            static_cast<XeFramebuffer *>(ctx)->signalTransactionComplete(fence);
+            static_cast<XeFramebuffer *>(ctx)->recordCompletion(fence);
         },gop.link());
         auto edid=panelData();
         diag.edidBlocks=edid ? edid->getLength()/128 : 0;
@@ -250,6 +281,7 @@ public:
         {
             Guard guard(lock);
             ready=false;
+            closeCallbacks(guard);
             diag.mark(D::Stop);
             diag.bound=diag.vbl=false;
             report();
@@ -269,8 +301,9 @@ public:
         if (!fn || !id) return kIOReturnBadArgument;
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        if (!pipe) return kIOReturnNotReady;
+        if (!pipe || stopping) return kIOReturnNotReady;
         bool connection=type==kIOFBConnectInterruptType;
+        if (!connection) XE_FIRST("XeFB: VBL register\n");
         auto token = (connection?hpd:vbl).install(fn, target, ref);
         if (!token) return kIOReturnBusy;
         *id = reinterpret_cast<void *>((token<<1)|connection);
@@ -279,7 +312,10 @@ public:
     IOReturn unregisterInterrupt(void *id) override {
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        return ((uintptr_t(id)&1)?hpd:vbl).remove(uintptr_t(id)>>1) ? kIOReturnSuccess : kIOReturnBadArgument;
+        auto &slot=(uintptr_t(id)&1)?hpd:vbl;
+        if (!slot.remove(uintptr_t(id)>>1)) return kIOReturnBadArgument;
+        slot.flight.drain(guard);
+        return kIOReturnSuccess;
     }
     IOReturn setInterruptState(void *id, UInt32 state) override {
         if (!lock) return kIOReturnNotReady;
@@ -289,6 +325,7 @@ public:
     // IOFramebuffer queues power work once open. Before open there is no
     // controller to acknowledge it (IntelXeFB.cpp powerApply).
     IOReturn setPowerState(unsigned long ordinal, IOService *device) override {
+        XE_FIRST("XeFB: power %lu\n",ordinal);
         if (!XE_ALLOW_LIVE_HW_START || !lock || ordinal>2) return kIOReturnNotReady;
         if (opened) return IOFramebuffer::setPowerState(ordinal,device);
         return setAttribute(kIOPowerAttribute,ordinal);
@@ -333,7 +370,7 @@ public:
                         fb->modes.handBack(fb->registers,displayed,armed,[] { IOSleep(1); });
                 })) return false;
                 fb->diag.tileBase=0;
-                return !fb->complete;
+                return !fb->complete || fb->completed;
             }
             if (step==Power::Restore) return fb->pipe->activity() && fb->pipe->power.restore(fb->registers);
             if (fb->opened) {
@@ -369,6 +406,7 @@ public:
         if (!ok || !diag.active) { stream={}; diag.streamConfigured=false; }
         if (control) control->connected(ok && diag.active);
         report();
+        finish(guard);
         return ok ? kIOReturnSuccess : kIOReturnNotReady;
     }
     OSData *panelData() {
@@ -478,11 +516,11 @@ public:
     }
     xe::Transaction *transactions() const { return pipe; }
     // Serialized by the display owner with producer and IRQ callbacks.
-    bool submitTransaction(xe::Flip, Family::Transfer &, Completion, void *);
+    bool submitTransaction(xe::Flip, Family::Transfer &, Completion, OSObject *);
     bool connectDisplay(Family &);
     using IOFramebuffer::callPlatformFunction;
     IOReturn callPlatformFunction(const char *name, bool wait, void *a, void *b, void *c, void *d) override {
-        if (!name || strcmp(name, "XeConnectDisplayV2"))
+        if (!name || strcmp(name, "XeConnectDisplayV3"))
             return IOService::callPlatformFunction(name, wait, a, b, c, d);
         if (!XE_ALLOW_LIVE_HW_START || !a || !b || !c || !d || !lock) return kIOReturnBadArgument;
         auto gpu = static_cast<IOService *>(a);
@@ -497,8 +535,8 @@ public:
             !connectDisplay(*static_cast<Family *>(b))) return kIOReturnNotReady;
         setProperty("XeGOPProbeV1",&shared,sizeof(shared));
         *static_cast<DisplayLink *>(c) = {this,
-            [](IOFramebuffer *fb, uint32_t master) {
-                static_cast<XeFramebuffer *>(fb)->displayIRQ(master, nowNS(), false);
+            [](IOFramebuffer *fb, xe::DisplayEdges edges) {
+                static_cast<XeFramebuffer *>(fb)->displayIRQ(edges, nowNS(), false);
             },
             [](IOFramebuffer *fb, uint64_t token) {
                 static_cast<XeFramebuffer *>(fb)->produced(token, nowNS());
@@ -527,13 +565,12 @@ public:
         return IOFramebuffer::setCursorState(x,y,visible);
     }
     bool produced(uint64_t fence, uint64_t ns);
-    xe::Panel::Result displayIRQ(uint32_t master, uint64_t ns, bool expired);
-    void signalTransactionComplete(uint64_t fence) {
-        auto callback = complete;
-        auto ctx = completionContext;
-        complete = nullptr;
-        completionContext = nullptr;
-        if (callback) callback(ctx, fence);
+    xe::Panel::Result displayIRQ(xe::DisplayEdges edges, uint64_t ns, bool expired);
+    // Transaction::vblank and drain call this synchronously under lock.
+    // Publish only after the surrounding state change has completed.
+    void recordCompletion(uint64_t fence) {
+        completed=complete!=nullptr;
+        completedFence=fence;
     }
     IODeviceMemory *apertureMemory() {
 #pragma clang diagnostic push
@@ -688,13 +725,14 @@ public:
     }
 };
 static_assert(sizeof(IOFramebuffer) == 0x1d0);
-static_assert(sizeof(XeFramebuffer) == 0x358);
+static_assert(sizeof(XeFramebuffer) == 0x380);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(xe::Flip f, Family::Transfer &transfer,
-                                      Completion callback, void *ctx) {
+                                      Completion callback, OSObject *ctx) {
     Guard held(lock);
-    if (!diag.active || !pipe || !pipe->power.running() || !callback || complete || !pipe->idle()) return false;
+    if (stopping || !diag.active || !pipe || !pipe->power.running() || !callback || !ctx ||
+        complete || completing.busy() || !pipe->idle()) return false;
     // Only Family2 framebuffer allocations follow the boot BGRA8 mode.
     // The cross-process Tile4 import contract is exclusively RGB10A2.
     if (diag.depth!=1 && (modes.boot.link()!=8 || diag.mode!=1 || transfer.acquire || !f.dpt))
@@ -704,6 +742,7 @@ bool XeFramebuffer::submitTransaction(xe::Flip f, Family::Transfer &transfer,
         auto &o=transfer.offer;
         if (!pool || !pipe->importSurface(*pool,o.key,o.layout,transfer.pages,f.fence,f.guard)) return false;
     } else if (!pipe->submitTransaction(f.fence,f.ggtt,f.guard,f.dpt)) return false;
+    ctx->retain();
     complete = callback;
     completionContext = ctx;
     return true;
@@ -712,17 +751,24 @@ bool XeFramebuffer::submitTransaction(xe::Flip f, Family::Transfer &transfer,
 // producer/IRQ callbacks before destruction. No cross-kext vtable casts.
 bool XeFramebuffer::connectDisplay(Family &ops) {
     if (!XE_ALLOW_LIVE_HW_START || !pipe) return false;
-    ops.submit = [](void *, IOFramebuffer *fb, xe::Flip f, Family::Transfer &transfer, void *p, Completion done) {
+    ops.submit = [](void *, IOFramebuffer *fb, xe::Flip f, Family::Transfer &transfer, OSObject *p, Completion done) {
         auto target = OSDynamicCast(XeFramebuffer, fb);
         return target && target->submitTransaction(f,transfer,done,p);
     };
-    ops.cancel = [](void *, IOFramebuffer *fb, void *p) {
+    ops.cancel = [](void *, IOFramebuffer *fb, OSObject *p) {
         auto target = OSDynamicCast(XeFramebuffer, fb);
         if (!target || !target->lock) return;
-        Guard guard(target->lock);
-        if (target->completionContext != p) return;
-        target->complete = nullptr;
-        target->completionContext = nullptr;
+        OSObject *held;
+        {
+            Guard guard(target->lock);
+            target->completing.drain(guard);
+            if (target->completionContext != p) return;
+            target->complete = nullptr;
+            target->completed = false;
+            held=target->completionContext;
+            target->completionContext = nullptr;
+        }
+        held->release();
     };
     return true;
 }
@@ -735,14 +781,14 @@ bool XeFramebuffer::produced(uint64_t fence, uint64_t ns) {
     Guard guard(lock);
     return pipe && pipe->produced(fence, ns);
 }
-xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool expired) {
+xe::Panel::Result XeFramebuffer::displayIRQ(xe::DisplayEdges edges, uint64_t ns, bool expired) {
     if (!lock) return xe::Panel::Result::Fault;
     Guard guard(lock);
-    if (!pipe || !pipe->power.running()) return xe::Panel::Result::Fault;
+    if (stopping || !ready || !pipe || !pipe->power.running()) return xe::Panel::Result::Fault;
     auto changes=source.connections();
     auto previous = source.count();
     bool first=pipe->awaitingFrame;
-    auto result = source.handle(registers, *pipe, master, ns, expired);
+    auto result = source.handle(edges, *pipe, ns, expired);
     if (result==xe::Panel::Result::Latched) {
         diag.tileBase=pipe->scanout();
         if (first) report();
@@ -751,12 +797,20 @@ xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool e
         stream={};
         diag.streamConfigured=false;
         control->connected(diag.active && latched({diag.mode,diag.depth}));
-        hpd.deliver();
     }
-    if (previous != source.count()) vbl.deliver();
     if (result == xe::Panel::Result::Restored) {
-        signalTransactionComplete(0);
+        recordCompletion(0);
         report();
+    }
+    auto connection=changes!=source.connections() ? hpd.cookie() : 0;
+    auto blank=previous!=source.count() ? vbl.cookie() : 0;
+    finish(guard);
+    // Completion or HPD may unregister, re-register or stop the service.
+    if (connection) hpd.deliver(guard,connection);
+    if (blank) {
+        XE_FIRST("XeFB: VBL deliver\n");
+        vbl.deliver(guard,blank);
+        XE_FIRST("XeFB: VBL returned\n");
     }
     return result;
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Memory.hpp"
 #include "../XeGraphics/core/Backing.hpp"
+#include "../XeGraphics/core/AccelConfig.hpp"
 #include "../XeGraphics/hw/Interrupt.hpp"
 #include "../XeFramebuffer/hw/VBlank.hpp"
 #include "../XeGraphics/core/Lifecycle.hpp"
@@ -53,7 +54,13 @@ static kern_return_t call(mach_port_t port, uint32_t sel, const uint64_t *in, ui
     case Method::Name:
         assert(*capacity == 64);
         memset(reply, 0, 64);
-        if (sel) memcpy(reply, "XeGraphics", 10);
+        if (sel) {
+            struct { const char *name; uint64_t defaults; } config{nullptr,0xa55a};
+            xe::populateConfig(&config);
+            assert(config.name && config.defaults==0xa55a);
+            strncpy(static_cast<char *>(reply),config.name,64);
+            static_cast<char *>(reply)[63]=0;
+        }
         else *static_cast<uint8_t *>(reply) = 0x86;
         break;
     case Method::NewResource:
@@ -133,9 +140,10 @@ static uint64_t stamp, woken, now;
 static bool expire;
 static unsigned retired;
 static Panel::Result result;
+static DisplayEdges edges;
 static Events events{nullptr, [](void *) { return stamp; },
     [](void *, uint64_t token) { assert(!woken); woken = token; },
-    [](void *, uint32_t m) { result = source.handle(sim.io(), display, m, now, expire); },
+    &edges,
     &retired, [](void *p, uint64_t token) {
         assert(token == 1 && !woken);
         ++*static_cast<unsigned *>(p);
@@ -158,6 +166,7 @@ static Panel::Result blank(uint32_t seq, uint64_t ns, bool expired = false) {
     result = Panel::Result::Fault;
     assert(interrupt(sim.io(), gpu, space(), events));
     assert(!r[0x44408] && !r[0x190010] && r[0x190008] == 0x80000000);
+    result = source.handle(edges, display, now, expire);
     return result;
 }
 

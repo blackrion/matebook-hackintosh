@@ -5,7 +5,7 @@
 采集目录为实验系统的 `/Users/Shared/tier3-diag`，首次创建为 root:admin 0750。
 已有目录权限不符、符号链接或同一启动 UUID 重复执行时会拒绝写入。
 
-脚本按 kern.boottime 计算第 15 秒和第 45 秒。启动过晚时立即补采，
+创建启动 UUID 目录后立即采集 t0s 并 sync。t0s 指守护进程首轮采集时间。随后按 kern.boottime 计算第 15 秒和第 45 秒。启动过晚时立即补采，
 每轮的 captured.txt 记录实际 Unix 时间。每个探针独立写入 .txt、.err、.status，
 状态 124 表示 5 秒超时。每轮结束调用 sync。若系统在 launchd 启动前崩溃、
 磁盘不可写或内核停滞，无法保证有快照。服务退出时优先检查 GFX0 的留存字典。
@@ -22,7 +22,7 @@ python3 -B native-kext/scripts/parse_tier3_diag.py --preflight B14.json --json
 
 默认读取 `/Volumes/XeTier3 - Data/Users/Shared/tier3-diag`，可用位置参数指定其他采集根目录。
 默认从同一 Data 卷推导 `Library/Logs/DiagnosticReports`，可用 `--reports` 覆盖。
-省略预检文件会显示 UUID 未核验。JSON 包含两个时点的字段、来源、缺项和加载 UUID。
+省略预检文件会显示 UUID 未核验。JSON 包含三个时点的 XeGFX / XeFB 日志、字段、来源、缺项和加载 UUID。
 中文结论以最后可用快照为准，最后阶段只表示最后一次发布的位置。
 XeFramebufferDiag 的 `gop_stride_raw` 为 PLANE_STRIDE 原值，线性模式下
 `gop_stride` 为字节数。首组寄存器和候选 `gop_dpa` 也在失败时保留。

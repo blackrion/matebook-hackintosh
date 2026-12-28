@@ -29,6 +29,7 @@ FIELDS = {
         wake_first_frames flip_pending color_commits color_readback_failures color_rollbacks
         psr2_exit_timeouts fbc_blocks psr2_requested""".split(),
 }
+TIMES = ("t0s", "t15s", "t45s")
 PROBES = "XeGraphics XeFramebuffer GFX0 sw_vers disk kmutil counters log dmesg".split()
 ACTIONS = {
     "Start": "核对 START、匹配属性与依赖",
@@ -140,7 +141,17 @@ def snapshot(directory, expected):
     failed = {p: status or "缺失" for p, status in statuses.items() if status != "0"}
     if failed:
         issues.append("采集异常，检查 .err 和 .status 文件 " + ", ".join(sorted(failed)))
-    return dict(loaded=loaded, legacy=legacy, drivers=drivers, pci_d0=d0, bar0=address,
+    crumbs = []
+    for probe in ("dmesg", "log"):
+        for line in read(directory / (probe + ".txt")).splitlines():
+            match = re.search(r"Xe(?:GFX|FB):.{1,240}", line)
+            if match and match[0] not in crumbs:
+                crumbs.append(match[0])
+                if len(crumbs) == 64:
+                    break
+        if len(crumbs) == 64:
+            break
+    return dict(breadcrumbs=crumbs, loaded=loaded, legacy=legacy, drivers=drivers, pci_d0=d0, bar0=address,
                 captured=number(directory / "captured.txt"), probe_errors=failed, issues=issues)
 
 
@@ -148,7 +159,7 @@ def diagnose(root, reports, preflight):
     sessions = [p for p in root.iterdir() if p.is_dir() and re.fullmatch(UUID, p.name)] if root.is_dir() else []
 
     def boot_time(p):
-        return number(p / "t15s/boottime.txt") or number(p / "t45s/boottime.txt")
+        return next((n for t in TIMES if (n := number(p / t / "boottime.txt"))), None)
 
     session = max(sessions, key=lambda p: boot_time(p) or p.stat().st_mtime, default=None)
     expected = {}
@@ -158,7 +169,7 @@ def diagnose(root, reports, preflight):
         expected = {d + ".kext": expected[d + ".kext"].upper() for d in FIELDS}
         if not all(re.fullmatch(UUID, v) for v in expected.values()):
             raise ValueError("预检 UUID 无效")
-    samples = {t: snapshot(session / t, expected) for t in ("t15s", "t45s") if session and (session / t).is_dir()}
+    samples = {t: snapshot(session / t, expected) for t in TIMES if session and (session / t).is_dir()}
     issues = []
     crashes = []
     start = boot_time(session) if session else None
@@ -177,10 +188,12 @@ def diagnose(root, reports, preflight):
         issues.append("缺启动时间，崩溃报告归属待核对")
     if samples:
         issues.extend(list(samples.values())[-1]["issues"])
-    if len(samples) == 2 and samples["t15s"]["probe_errors"]:
-        issues.append("首轮采集异常，请检查 t15s 的探针状态")
-    if len(samples) != 2:
-        issues.append("采样不完整，检查提前重启或 LaunchDaemon 中断")
+    for t in list(samples)[:-1]:
+        if samples[t]["probe_errors"]:
+            issues.append(f"{t} 采集异常，请检查探针状态")
+    missing = [t for t in TIMES if t not in samples]
+    if missing:
+        issues.append("采样不完整，缺少 " + ", ".join(missing) + "，检查提前重启或 LaunchDaemon 中断")
     if not expected:
         issues.append("UUID 未核验，请用 --preflight 指定 B14 预检 JSON")
     return dict(boot_uuid=session.name if session else None, boot_time=start, samples=samples, crashes=sorted(crashes),
@@ -211,6 +224,8 @@ def main():
               f"GOP={f.get('gop_width')}×{f.get('gop_height')} GGTT={g.get('ggtt_ok')}",
               f"GuC={g.get('guc_stage')} IRQ={g.get('irq_mode')} EDID={f.get('edid_blocks')}",
               f"背光={f.get('brightness_1024')} 绑定={f.get('graphics_bound')} 唤醒={g.get('wake_count')}")
+        for crumb in sample["breadcrumbs"]:
+            print("  " + crumb)
         if any(k in g for k in GPU_FIELDS):
             print("  " + " ".join(f"{k}={g[k]:#x}" for k in GPU_FIELDS if k in g))
         if any(k in f for k in GOP_FIELDS):

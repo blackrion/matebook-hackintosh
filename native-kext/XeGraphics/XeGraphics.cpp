@@ -4,6 +4,8 @@
 #include "core/SurfaceGrant.hpp"
 #include <kern/task_ref.h>
 #include "Gate.hpp"
+#include "core/Breadcrumb.hpp"
+#include "core/AccelConfig.hpp"
 #include "core/Counters.hpp"
 #include "../XeMTLDriver/Segment.h"
 #include "../XeMTLDriver/Surface.h"
@@ -37,7 +39,10 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
             args->scalarInputCount, args->structureInputDescriptor ? 1 : args->structureInputSize, \
             args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize, \
             args->asyncWakePort != nullptr)) return kIOReturnBadArgument; \
-        return parent::externalMethod(selector, args, dispatch, target, ref); \
+        if (type==5 && selector==1) XE_FIRST("XeGFX: device get_name\n"); \
+        auto result=parent::externalMethod(selector, args, dispatch, target, ref); \
+        if (type==5 && selector==1) XE_FIRST("XeGFX: get_name result=0x%x\n",result); \
+        return result; \
     }
 
 class XeAccelDevice final : public IOAccelDevice2 {
@@ -123,13 +128,15 @@ public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || !gate || !slot || !space || !gpu ||
             !IOAccelSharedUserClient2::start(p)) return false;
-        xe::Locked guard(gate);
-        // SharedUserClient2::new_resource 2ba42, 2bca8.
-        __builtin_memcpy(&shared, reinterpret_cast<const uint8_t *>(this)+0x100, sizeof(shared));
-        if (!*slot && shared && space->renew() && space->open(5) && space->open(6)) {
-            space->display=false;
-            *slot=this;
-            return true;
+        {
+            xe::Locked guard(gate);
+            // SharedUserClient2::new_resource 2ba42, 2bca8.
+            __builtin_memcpy(&shared, reinterpret_cast<const uint8_t *>(this)+0x100, sizeof(shared));
+            if (!*slot && shared && space->renew() && space->open(5) && space->open(6)) {
+                space->display=false;
+                *slot=this;
+                return true;
+            }
         }
         IOAccelSharedUserClient2::stop(p);
         return false;
@@ -236,6 +243,43 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
     }
     xe::Platform *platform = nullptr;
     XeEventMachine *machine = nullptr;
+    struct Retirement {
+        XeGraphics *graphics;
+        XeEventMachine::Pending stamps{};
+    };
+    void serviceIRQ() {
+        XE_FIRST("XeGFX: irq begin\n");
+        DisplayLink link{};
+        xe::DisplayEdges edges;
+        Retirement batch{this};
+        {
+            xe::Locked guard(device.gate);
+            if (!platform || !platform->timer || !engine || !engine->active()) return;
+            auto events=device.events;
+            events.receiver=&batch;
+            events.display=&edges;
+            platform->routes.dispatch(device.owner.io,[&] {
+                return xe::interrupt(device.owner.io,*engine,*device.owner.space,events);
+            });
+            if (!platform->routes.enabled()) {
+                auto last=platform->routes.last;
+                XE_FIRST("XeGFX: irq masked reg=0x%x value=0x%x\n",last.reg,last.value);
+            }
+            if (edges.any()) {
+                link=platform->display;
+                link.fb->retain();
+            }
+        }
+        // disconnect removes this event source outside device.gate and
+        // waits for the workloop. Reentrant stop can invalidate platform.
+        if (link.fb) {
+            XE_FIRST("XeGFX: display IRQ\n");
+            link.interrupt(link.fb,edges);
+            link.fb->release();
+            XE_FIRST("XeGFX: display returned\n");
+        }
+        XE_FIRST("XeGFX: irq ack returned\n");
+    }
     xe::Graphics *engine = nullptr;
     Family ops{};
 
@@ -283,7 +327,7 @@ public:
         return true;
     }
     bool accepting() const {
-        return platform && !platform->restoring && platform->timer && platform->routes.enabled() &&
+        return platform && !platform->changingPower && !platform->restoring && platform->timer && platform->routes.enabled() &&
                engine && engine->ready();
     }
     void disconnect() {
@@ -381,13 +425,7 @@ public:
         IOLog("XeGFX: Family2 ready IRQ arm\n");
         diag.mark(D::IRQ);
         bool listening=device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
-                auto g=static_cast<XeGraphics *>(obj);
-                auto &d=g->device;
-                xe::Locked guard(d.gate);
-                if (!g->platform || !g->platform->timer || !g->engine || !g->engine->active()) return;
-                g->platform->routes.dispatch(d.owner.io,[&] {
-                    return xe::interrupt(d.owner.io,*g->engine,*d.owner.space,d.events);
-                });
+                static_cast<XeGraphics *>(obj)->serviceIRQ();
             }) && watchQueue();
 
         bool enabled;
@@ -413,21 +451,39 @@ public:
         return true;
     }
     IOReturn setPowerState(unsigned long ordinal, IOService *target) override {
+        XE_FIRST("XeGFX: power %lu\n",ordinal);
         if (!XE_ALLOW_LIVE_HW_START || target!=this || !device.gate) return kIOReturnNotReady;
+        Retirement batch{this};
         xe::Locked guard(device.gate);
         if (!engine || !platform || ordinal>platform->power.onOrdinal) return kIOReturnBadArgument;
+        if (platform->changingPower) return kIOReturnBusy;
+        // StopFlips can complete a cancelled Family2 transaction. Keep a
+        // service reference across the unlocked call and recheck teardown.
+        auto panelPower=[&](unsigned value) {
+            auto lease=platform;
+            auto fb=lease->display.fb;
+            lease->changingPower=true;
+            fb->retain();
+            IORecursiveLockUnlock(device.gate);
+            auto status=fb->setAttribute(kIOPowerAttribute,value);
+            fb->release();
+            IORecursiveLockLock(device.gate);
+            if (platform!=lease || !engine) return false;
+            lease->changingPower=false;
+            return status==kIOReturnSuccess;
+        };
         auto &owner=device.owner;
         auto error=[&]() { failed(); return kIOReturnIOError; };
         if (ordinal<platform->power.onOrdinal) {
             if (engine->suspended()) return diag.failure ? kIOReturnIOError : IOPMAckImplied;
             diag.mark(D::Sleep);
             if (!engine->drain([&] {
-                    if (device.events.clients) device.events.clients(device.events.receiver);
+                    if (device.events.clients) device.events.clients(&batch);
                 },[](unsigned ms){ IOSleep(ms); })) {
                 platform->pm.error=xe::SleepPCI::Drain;
                 return error();
             }
-            if (!platform->transition || platform->display.fb->setAttribute(kIOPowerAttribute,0)!=kIOReturnSuccess)
+            if (!platform->transition || !panelPower(0))
                 return error();
             displayStatus(true,false);
             platform->routes.disable(owner.io);
@@ -439,7 +495,7 @@ public:
             diag.mark(D::Resume);
             report();
             if (!platform->transition || !platform->transition(platform->family.ctx,platform->pm,diag.pci,true) ||
-                platform->display.fb->setAttribute(kIOPowerAttribute,1)!=kIOReturnSuccess) return error();
+                !panelPower(1)) return error();
             if (!owner.space->renew() || !engine->resume(owner.boot,owner.space->root())) return error();
             if (!engine->awaitPrimary() || !engine->activate()) { engine->stop(); return error(); }
             diag.guc=4;
@@ -454,7 +510,7 @@ public:
             return kIOReturnNotReady;
         }
         if (ordinal==platform->power.onOrdinal && platform->restoring) {
-            if (!engine->ready() || platform->display.fb->setAttribute(kIOPowerAttribute,2)!=kIOReturnSuccess)
+            if (!engine->ready() || !panelPower(2))
                 return error();
             ++diag.wakes;
             platform->restoring=false;
@@ -476,6 +532,9 @@ public:
         *outClient = nullptr;
         if (type != 5 && type != 6 && type != 8) return kIOReturnUnsupported;
         if (!XE_ALLOW_LIVE_HW_START) return kIOReturnNotReady;
+        if (type==5) XE_FIRST("XeGFX: open type=5\n");
+        if (type==6) XE_FIRST("XeGFX: open type=6\n");
+        if (type==8) XE_FIRST("XeGFX: open type=8\n");
         bool privileged=false;
         if (type==6) {
             auto value=IOUserClient::copyClientEntitlement(task,"com.apple.private.iomfb.set-block-client-profile");
@@ -486,7 +545,7 @@ public:
         xe::Platform *lease=nullptr;
         {
             xe::Locked guard(device.gate);
-            if (!platform || !engine || !engine->ready()) return kIOReturnNotReady;
+            if (!platform || platform->changingPower || !engine || !engine->ready()) return kIOReturnNotReady;
             lease=platform;
             if (type==6) {
                 // Reserve an address space as well as a GuC ID. Account for
@@ -512,6 +571,9 @@ public:
                     }
             }
         }
+        if (type==5) XE_FIRST("XeGFX: opened type=5 result=0x%x\n",result);
+        if (type==6) XE_FIRST("XeGFX: opened type=6 result=0x%x ws=%u\n",result,unsigned(privileged));
+        if (type==8) XE_FIRST("XeGFX: opened type=8 result=0x%x\n",result);
         return result;
     }
     UInt32 tmpTotalVRAM();
@@ -538,44 +600,48 @@ public:
     void *newResource();
     void *newMemoryMap();
 };
+// UMA has no dedicated VRAM. Family2 0x40158 computes page-aligned
+// 3/4 of its wired memory budget, matching ICL 0x24658's texture ratio.
 UInt32 XeGraphics::tmpTotalVRAM() { return 0; }
-UInt64 XeGraphics::totalTextureMemory() { return 0; }
+UInt64 XeGraphics::totalTextureMemory() {
+    return XE_ALLOW_LIVE_HW_START ? IOGraphicsAccelerator2::getMaxSingleSysMemorySize() : 0;
+}
 void *XeGraphics::getStampMemory(unsigned int *offset) {
     if (!offset || !platform) return nullptr;
     *offset = 0;
     return platform->stamps;
 }
-void XeGraphics::populateAccelConfig(IOAccelConfig *) {}
+void XeGraphics::populateAccelConfig(IOAccelConfig *config) {
+    if (XE_ALLOW_LIVE_HW_START) xe::populateConfig(config);
+}
 bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events events,
                              decltype(xe::KernelMemory::pin) pin, decltype(xe::KernelMemory::unpin) unpin) {
     if (!XE_ALLOW_LIVE_HW_START || engine || device.events.ctx || !image.css || !image.ctGGTT || !image.quiesce ||
         !family.stage || !family.mode || !family.resolve) return false;
     if (!pin || !unpin || !events.stamp || !events.wake) return false;
     device.events = events;
-    device.events.receiver = this;
-    device.events.display = [](void *ctx, uint32_t master) {
-        auto &link = static_cast<XeGraphics *>(ctx)->platform->display;
-        link.interrupt(link.fb, master);
-    };
     device.events.retired = [](void *ctx, uint64_t token) {
-        auto &link = static_cast<XeGraphics *>(ctx)->platform->display;
+        auto &batch=*static_cast<Retirement *>(ctx);
+        auto g=batch.graphics;
+        // produced only programs the pending plane. It never enters Family2.
+        auto &link=g->platform->display;
         link.produced(link.fb, token);
-        auto m = static_cast<XeGraphics *>(ctx)->machine;
-        if (m) m->retire();
+        if (g->machine) g->machine->retire(batch.stamps);
     };
     device.memory.context = events.ctx;
     device.memory.pin = pin;
     device.memory.unpin = unpin;
     device.events.clients=[](void *ctx) {
-        auto g=static_cast<XeGraphics *>(ctx);
+        auto &batch=*static_cast<Retirement *>(ctx);
+        auto g=batch.graphics;
         for (auto c:g->device.clients) if (c) {
             auto token=c->space->inFlight();
             if (!token || !c->space->complete(*g->engine,token)) continue;
             c->reap();
             if (c->space->display) {
-                g->device.events.retired(g,token);
+                g->device.events.retired(ctx,token);
                 g->device.events.wake(g->device.events.ctx,token);
-            } else if (g->machine) g->machine->retire();
+            } else if (g->machine) g->machine->retire(batch.stamps);
         }
     };
     ops = family;

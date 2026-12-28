@@ -1,6 +1,69 @@
 <!-- SPDX-License-Identifier: MIT -->
 # XeTier3 冷启审计 · MateBook 14 2024 · 7D55 · Tahoe 25G342
 
+## Boot #5 上线后停滞 · 4c8ca82a
+
+交接照片和磁盘时间线显示，GT0 和 GT1 均报告 `0x8002f034`，加速器注册后打印
+`XeGFX: online`。启动会话 `DFDE2507-985F-4A8F-8C24-04AD49A81136` 已建目录，
+未见 t15s。最后可见的屏幕锁状态、文件落盘时刻都不能确定内核停止的精确秒数。
+没有该次 IRQ、客户端选择器或阻塞线程的栈，以下为离线确认的缺陷和风险。
+
+### 首连配置
+
+25G342 IOAcceleratorFamily2 的地址均为 x86_64 映像偏移。AppleIntelICLGraphics 简称 ICL。
+
+- Family2 在 0x3a370 清空 this+0xc88，0x3acd4 取这个地址作为 IOAccelConfig，
+  0x3ace4 调 +0x9b0。0x3a4c2 检查首指针，0x667d0 明示 accelName 必须非空。
+  ICL 0x23f7b 至 0x23f82 把静态名称写入 config+0。旧 Xe 实现未写。
+  type 5 的表项 0x6fbe0 将 selector 1 指向 0xd1a4。0xd1b4 直接把 this->accelerator+0xc88
+  中的指针作为源，0xd1ca 调 __strncpy_chk，长度 64。Xe 已允许这个请求。
+  新实现只写入静态 XeGraphics 名称，保留其他默认值。ABI 门禁验证实际产物的存储指令和目标字符串。
+- Family2 0x434aa 读取 +0xca8 的低 32 位，0x40195 显式允许独显内存为零。
+  保留 UMA 的 tmpTotalVRAM=0。0xd103 与 0xd111 分别读取该字段与纹理预算并写回配置。
+  ICL 0x24658 返回其预算的 3/4，按页向下取整。Xe 直接调用 Family2 导出的
+  getMaxSingleSysMemorySize（0x40158），沿用 Family2 在 0x3ba87 保存的预算和相同比例。
+  该数值不能证明任意大小的单块映射已受支持。上述路径未见以零 VRAM 作除数。
+- ICL 0x23376 返回描述符并设偏移 0。Family2 0xd684 取 getStampMemory，0xd691 检空。
+  Xe 使用已验证的页。0x3e863 取 +0xca0 的通道数，0x3e873 进入事件机 init，默认一个通道。
+  IOAccelEventMachineFast2 大小 0xd30，IOAccelTask 大小 0x258，任务 init 槽 +0x118。
+- 0x3e22a、0x3e35d、0x3e304 分别调用 type 5、6、8 工厂，0x3e461 调客户端 start。
+  sharedStart 槽 +0x990 在 0x2b15c 调用，0x2d789 写 +0x100，0x2ba42 和 0x2bca8 读取。
+  队列 0x4785e、0x4787a、0x4786c 读取 +0x570、+0x578、+0x5b0，0x45c88 写 +0x610 的
+  32 位错误值。资源 map 在 0x26e28 和 0x26e37 写 +0x40、+0x70，系统内存 0x54ae7 写 +0xd0。
+  本机 WindowServer 签名含 com.apple.private.iomfb.set-block-client-profile=windowserver。
+  entitlement 查询和父类 open 均在 gate 外，shared 启动失败的父类 stop 也移至锁外。
+
+### 显示与中断
+
+- IOAccelDisplayMachine / IOAccelDisplayPipe 基类大小分别为 0x178 / 0x318。
+  两者 +0x5c0 与 +0x5c8 均指向 IOService。显示机专用的 init、start(IOPCIDevice*)、stop()
+  分别由 0x3b1a1、requestProbe 的 0x3d7f7、0x3cb11 调度。无需再次启动。
+  Pipe 在 0x3f290 经 +0x850 初始化，Xe 调用父类 0x49358。0x4a59e 调资源工厂，
+  0x4a5a7 有空值分支。0x4ca2a、0x4cbf3、0x4d115 分别调 perform、isComplete、submit。
+  0x4cba2 与 0x4d43d 均取事务内嵌事件 +0xa0。0x4d588 为事件通知入口。
+- IntelXe.cpp 4514–4517、4647 与本地匹配。0x190070 选择 identity，0x190060 回写
+  已识别的完整 id，再清 0x190018 对应位。未识别或超时的源保持屏蔽。IntelXeFB.cpp
+  135–141、5073–5124 对应 0x44200 的 bit31、Pipe A/B 的 bit16/17、HPD 的 bit21。
+  只清 0x44408 / 0x44418 的 VBlank 位和 0x44478 的 HPD。最多消费两层 IIR，
+  在恢复 CTL 前读回叶寄存器，避免摘要消失掩盖粘滞位。外来位、全一读值或未清源阻止 tile 重开。
+- XeConnectDisplayV3 在 gate 内完成应答并捕获帧号，保留 framebuffer 后释放 gate，
+  再交给显示端。Transaction 只登记完成结果。回调前释放显示锁，注销和停止等待异线程在途回调，
+  同线程重入跳过自等待。VBL、HPD 重新核对注册代次，事务持有 Pipe 到取消或通知返回。
+  Pipe 仅在局部状态锁下核验 fence 和更新状态，释放后再通知 Family2。事件戳也在 gate 外通知。
+  这些路径通过离线检查，无法据此排除实机控制器或其他工作循环间的锁等待。
+
+### 观测边界
+
+隔离版按调用点原子限一次。优先核对 t0s 的 dmesg、载入 UUID、irq begin / display returned、
+VBL deliver / returned、open / opened、device get_name / result 和 pipe 阶段。
+t0s 在守护进程建会话目录后启动，内核日志完成后先 sync，一轮结束再 sync。
+只有 t0s 或探针缺失均标记不完整。脚本未安装，极早停机仍可能没有任何记录。
+
+25G342 本机 Metal 共享缓存的 MTLIOAccelService 在 0x7ff80f64d5eb 检查初始化结果，
+nil 时 0x7ff80f64d5ee 跳至 0x7ff80f64d4de，跳过 0x7ff80f64d61c 的 MTLAddDevice。
+离线 bundle 测试验证 alloc、空端口、失效端口和有效 Mach 发送权均无法得到 XeMTLDevice。
+该实验没有连接 GPU。尚无证据说明 WindowServer 会黑屏、重试或挂起。
+
 ## Boot #3 真机记录
 
 交接的黑匣子启动 UUID 为 `80ADDB3B-341F-4CBE-B6A1-DBC55CA3A50A`。

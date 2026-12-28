@@ -28,6 +28,9 @@ capture() {
     shift
     bounded "$@" >"$out/$name.txt" 2>"$out/$name.err"
     echo "$?" >"$out/$name.status"
+    # A blocked registry query or log show can consume all five seconds.
+    # Flush the initial kernel trace independently of the final round sync.
+    if [[ $name == dmesg && $out == */t0s ]]; then bounded sync; fi
 }
 
 collect() {
@@ -39,19 +42,19 @@ collect() {
     capture XeGraphics ioreg -lw0 -r -c XeGraphics &
     capture XeFramebuffer ioreg -lw0 -r -c XeFramebuffer &
     capture GFX0 ioreg -lw0 -r -n GFX0 &
+    capture dmesg dmesg &
     capture sw_vers sw_vers &
     capture disk diskutil info / &
     capture kmutil bash -c 'kmutil showloaded | grep -Ei "XeGraphics|XeFramebuffer|IntelXe|NMXAccel|FLMH"; exit ${PIPESTATUS[0]}' &
     capture counters bash -c 'sysctl -a | grep -Ei "XeCounters|XeQueueCounters|XeFbCounters"; exit ${PIPESTATUS[0]}' &
     capture log log show --last 3m --style compact --predicate \
-        'eventMessage CONTAINS[c] "XeGraphics" OR eventMessage CONTAINS[c] "XeFramebuffer" OR ((process == "WindowServer" OR eventMessage CONTAINS[c] "WindowServer") AND (messageType == error OR messageType == fault))' &
-    capture dmesg bash -o pipefail -c 'dmesg | tail -n 300' &
+        'eventMessage CONTAINS[c] "XeGFX:" OR eventMessage CONTAINS[c] "XeFB:" OR eventMessage CONTAINS[c] "XeGraphics" OR eventMessage CONTAINS[c] "XeFramebuffer" OR ((process == "WindowServer" OR eventMessage CONTAINS[c] "WindowServer") AND (messageType == error OR messageType == fault))' &
     wait
     bounded sync
 }
 
 main() {
-    local root=/Users/Shared/tier3-diag uuid boot now delay target
+    local root=/Users/Shared/tier3-diag uuid boot
     uuid=$(bounded sysctl -n kern.bootsessionuuid) || return 1
     [[ $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || return 1
     boot=$(bounded sysctl -n kern.boottime) || return 1
@@ -65,7 +68,13 @@ main() {
     [[ ! -L $root && $(bounded stat -f '%u:%Sg:%Lp' "$root") == 0:admin:750 ]] || return 1
     # Darwin inherits the parent directory's group. Allow offline admin reads.
     umask 027
+    schedule
+}
+
+schedule() {
+    local now delay target
     bounded mkdir "$root/$uuid" || return 1
+    collect 0
     for target in 15 45; do
         now=$(bounded date +%s) || return 1
         delay=$((boot + target - now))

@@ -1,11 +1,69 @@
 // SPDX-License-Identifier: MIT
 #include "../XeGraphics/core/Stamp.hpp"
 #include "../XeFramebuffer/core/Callbacks.hpp"
+#include "CallbackHarness.hpp"
+#include "../XeGraphics/core/Breadcrumb.hpp"
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 
+static void reentrantCallbacks() {
+    struct State {
+        CallbackLock gate;
+        xe::VBlankCallback<CallbackTarget> slot;
+        CallbackTarget target;
+        uintptr_t id=0;
+        bool entered=false, removed=false, returned=false;
+    } s;
+    s.id=s.slot.install([](CallbackTarget *target,void *p) {
+        auto &state=*static_cast<State *>(p);
+        std::lock_guard<CallbackLock> lock(state.gate);
+        assert(target->refs==2 && state.slot.flight.busy());
+        assert(state.slot.remove(state.id));
+        state.slot.flight.drain(state.gate); // never sleep on our own delivery
+        ++target->calls;
+    },&s.target,&s);
+    {
+        std::lock_guard<CallbackLock> lock(s.gate);
+        s.slot.deliver(s.gate,s.id);
+        assert(s.target.refs==1 && s.target.calls==1 && !s.slot.flight.busy());
+    }
+    s.id=s.slot.install([](CallbackTarget *target,void *p) {
+        auto &state=*static_cast<State *>(p);
+        std::lock_guard<CallbackLock> lock(state.gate);
+        state.entered=true;
+        state.gate.wake(nullptr);
+        while (!state.removed) state.gate.sleep(nullptr);
+        assert(target->refs==2);
+        state.returned=true;
+    },&s.target,&s);
+    std::thread irq([&] {
+        std::lock_guard<CallbackLock> lock(s.gate);
+        s.slot.deliver(s.gate,s.id);
+    });
+    {
+        std::lock_guard<CallbackLock> lock(s.gate);
+        while (!s.entered) s.gate.sleep(nullptr);
+        s.slot.clear();
+        s.removed=true;
+        s.gate.wake(nullptr);
+        s.slot.flight.drain(s.gate);
+        assert(s.returned && s.target.refs==1 && !s.slot.flight.busy());
+    }
+    irq.join();
+
+    xe::FirstTouch once;
+    std::atomic<unsigned> logs{0};
+    auto touch=[&] { for (unsigned i=0;i<10000;++i) if (once.take()) ++logs; };
+    std::thread other(touch);
+    touch();
+    other.join();
+    assert(logs==1);
+}
+
 int main() {
+    reentrantCallbacks();
     xe::Stamp stamp;
     assert(!stamp.advance(1));
     stamp.start(0xfffffffe);
@@ -14,22 +72,27 @@ int main() {
     stamp.stop();
     assert(!stamp.advance(1));
 
-    xe::VBlankCallback<unsigned> cb;
-    unsigned count = 0, step = 2;
-    auto proc = [](unsigned *p, void *r) { *p += *static_cast<unsigned *>(r); };
-    assert(!cb.install(nullptr, &count, &step));
-    auto id = cb.install(proc, &count, &step);
-    assert(id && !cb.install(proc, &count, &step));
-    cb.deliver();
+    CallbackLock gate;
+    std::lock_guard<CallbackLock> guard(gate);
+    xe::VBlankCallback<CallbackTarget> cb;
+    CallbackTarget target;
+    auto &count=target.calls;
+    unsigned step = 2;
+    auto proc = [](CallbackTarget *p, void *r) { p->calls += *static_cast<unsigned *>(r); };
+    assert(!cb.install(nullptr, &target, &step));
+    auto id = cb.install(proc, &target, &step);
+    assert(id && !cb.install(proc, &target, &step));
+    cb.deliver(gate,id);
     assert(cb.enable(id, false));
-    cb.deliver();
+    cb.deliver(gate,id);
     assert(count == 2 && cb.enable(id, true));
-    cb.deliver();
+    cb.deliver(gate,id);
     assert(cb.remove(id) && !cb.remove(id));
-    cb.deliver();
-    assert(count == 4 && cb.install(proc, &count, &step) != id && !cb.enable(id, false));
+    cb.deliver(gate,id);
+    assert(count == 4 && cb.install(proc, &target, &step) != id && !cb.enable(id, false));
+    cb.deliver(gate,id); // stale snapshot after replacement
     cb.clear();
-    cb.deliver();
+    cb.deliver(gate,id);
     assert(count == 4);
 
     xe::Control ctrl;

@@ -522,13 +522,11 @@ struct Board : Sim {
                 static_cast<Frame *>(p)->done=n;
             },b->firmware.link()) {}
         } frame(this);
+        DisplayEdges edges;
         Events events{&frame,[](void *p)->uint64_t{
             return static_cast<uint32_t *>(static_cast<Frame *>(p)->board->boot.stamps().cpu)[16];
         },[](void *p,uint64_t n){static_cast<Frame *>(p)->retired=n;},
-        [](void *p,uint32_t m){
-            auto &f=*static_cast<Frame *>(p);
-            f.vbl.handle(f.board->mmio(),f.tx,m,f.ns);
-        },&frame,[](void *p,uint64_t n){
+        &edges,&frame,[](void *p,uint64_t n){
             auto &f=*static_cast<Frame *>(p);
             assert(f.tx.produced(n,f.ns+100));
         },[](void *p){return static_cast<Frame *>(p)->board->boot.mediaIRQ();}};
@@ -537,6 +535,7 @@ struct Board : Sim {
             regs[0x190008]|=1; regs[0x190010]=0x10000;
             regs[0x44200]=0x80230000; regs[0x44408]=regs[0x44418]=regs[0x44478]=1;
             assert(interrupt(mmio(),gpu,as,events));
+            frame.vbl.handle(edges,frame.tx,frame.ns);
             assert(!regs[0x44408] && !regs[0x44418] && !regs[0x44478]);
         };
         vblank();

@@ -143,6 +143,9 @@ int main(int argc, const char **argv) {
         CHECK([(Class<XeOfflineInit>)xe deviceWithAcceleratorPort:MACH_PORT_NULL] == nil);
         CHECK([(Class<XeOfflineInit>)xe deviceWithAcceleratorPort:MACH_PORT_DEAD] == nil);
         CHECK([xe alloc] == nil);
+        // Syntactically valid send right. The offline factory must refuse
+        // allocation before attempting any transport or superclass init.
+        CHECK([(Class<XeOfflineInit>)xe deviceWithAcceleratorPort:mach_task_self()] == nil);
         NSDictionary *chains = @{
             @"MTLCommandQueue": @[@"MTLIOAccelCommandQueue", @712, @"_MTLCommandQueue", @"_MTLObjectWithLabel"],
             @"MTLCommandBuffer": @[@"MTLIOAccelCommandBuffer", @768, @"_MTLCommandBuffer", @"_MTLObjectWithLabel"],

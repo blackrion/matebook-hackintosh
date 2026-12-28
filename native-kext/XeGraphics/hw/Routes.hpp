@@ -38,7 +38,7 @@ class Routes {
                 if (id==~0u || !(id&valid) ||
                     !(((cls==0 || cls==3 || cls==5) && !instance && (id&0xffff)==1) ||
                       (cls==4 && (!instance || instance==16) && (id&0xffff)==0x8000))) return false;
-                io.write(0x190060+off,id);
+                acknowledgeIdentity(io,off,id);
                 io.write(0x190018+off,bit);
                 pending&=~bit;
             }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Board.hpp"
+#include "CallbackHarness.hpp"
 #include "../XeFramebuffer/core/Callbacks.hpp"
 #include <IOKit/graphics/IOGraphicsTypes.h>
 
@@ -36,9 +37,10 @@ static void modes() {
     Sim hw;
     Transaction tx(hw.io(),nullptr,nullptr);
     VBlank irq;
-    VBlankCallback<unsigned> callback;
-    unsigned calls=0;
-    auto token=callback.install([](unsigned *n,void *) { ++*n; },&calls,nullptr);
+    VBlankCallback<CallbackTarget> callback;
+    CallbackLock gate;
+    CallbackTarget target;
+    auto token=callback.install([](CallbackTarget *n,void *) { ++n->calls; },&target,nullptr);
     assert(token);
     auto pulse=[&](unsigned frame,uint64_t ns) {
         hw.regs[0x44200]=1<<16;
@@ -46,11 +48,11 @@ static void modes() {
         hw.regs[0x70040]=frame;
         auto before=irq.count();
         assert(irq.handle(hw.io(),tx,1<<16,ns)==Panel::Result::Idle);
-        if (irq.count()!=before) callback.deliver();
+        if (irq.count()!=before) { std::lock_guard<CallbackLock> guard(gate); callback.deliver(gate,token); }
     };
     for (unsigned i=1;i<=120;i++) pulse(i,i*1000000000ull/120);
     pulse(120,1000000001);
-    assert(calls==120 && irq.count()==120);
+    assert(target.calls==120 && irq.count()==120);
     using Power=DisplayPower;
     Power::Link link{&g,[](void *ctx,Power::Step step,PowerImage &image) {
         if (step==Power::Save) image.generation=1;
@@ -71,6 +73,6 @@ static void modes() {
     assert(tx.power.setPowerState(Power::On,link) && tx.power.running());
     irq.rebase();
     pulse(0,2000000000);
-    assert(calls==121 && callback.remove(token));
+    assert(target.calls==121 && callback.remove(token));
     puts("EDO142: 2 timings x 2 depths, 120 IRQ callbacks, gamma and wake readback passed");
 }

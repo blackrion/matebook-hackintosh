@@ -120,6 +120,11 @@ for name, providers in {
         if any(field.encode() + b"\0" not in image for field in fields.split()):
             sys.exit("Missing XeCounters dictionary fields in " + name)
         if mode:
+            first = (("XeGFX: irq begin", "XeGFX: device get_name", "XeGFX: pipe submit", "XeGFX: open type=6")
+                     if name == "XeGraphics" else ("XeFB: VBL register", "XeFB: VBL deliver", "XeFB: power"))
+            for key in ("XeConnectDisplayV3", *first):
+                if key.encode() not in image:
+                    sys.exit(f"{name} missing display contract or first-touch marker {key}")
             diag = ("compositor_faults compositor_recoveries compositor_rebuilds pci_command pci_pmcsr_before pci_pmcsr gmd_id fw_gt0_ok fw_gt1_ok "
                     "context_capacity contexts_active compositor_guc_id contexts_quarantined contexts_banned "
                     "contexts_restored contexts_refused context_submissions context_doorbells context_timeouts "

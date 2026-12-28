@@ -21,7 +21,7 @@ struct Platform {
     uint64_t timeouts=0;
     Routes routes;
     SleepPCI pm{};
-    bool restoring=false;
+    bool restoring=false, changingPower=false;
     bool (*transition)(void *,SleepPCI &,PCIState &,bool)=nullptr;
     IOTimerEventSource *timer=nullptr;
     unsigned opening[2]{};
@@ -35,7 +35,7 @@ struct Platform {
             auto fb = OSDynamicCast(IOFramebuffer, obj);
             if (!fb || !fb->metaCast("XeFramebuffer") || fb->isInactive()) continue;
             IOService *service = fb;
-            if (service->callPlatformFunction("XeConnectDisplayV2", false, accelerator, &family,
+            if (service->callPlatformFunction("XeConnectDisplayV3", false, accelerator, &family,
                                               &display, &view) == kIOReturnSuccess &&
                 display.fb == fb && display.interrupt && display.produced && display.status) {
                 fb->retain();

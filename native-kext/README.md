@@ -1,5 +1,12 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## XeTier3 Boot #5 上线后停滞
+
+交接照片记录两端 Online，两个 GuC 状态均为 `0x8002f034`。本次修复 Family2 设备名称空指针，
+拆分中断应答与显示通知，增加启动首轮采集。双 Kext 同步改为 `XeConnectDisplayV3`，需配套审查。
+[25G342 调用点和复测边界](docs/TIER3_COLD_BOOT_25G342.md) 与
+[黑匣子模板](scripts/tier3_blackbox/README.md) 记录了可验证的下一步。未部署，尚无修复后启动证据。
+
 ## XeTier3 Boot #4 冷启阻塞排查
 
 Boot #3 的 XeFramebuffer 已亮屏，XeGraphics 停在 GGTT。Boot #4 启动约四秒后停止写盘，
@@ -381,7 +388,7 @@ IOKit 家族启动、硬件接管和 WindowServer 仍待实机验证。
 ### 接管范围
 
 1. [PCIBinding](XeGraphics/hw/Binding.hpp) 独占打开 8086:7D55，映射 BAR0 和 BAR2。
-   已附着的 XeFramebuffer 通过 XeConnectDisplayV2 校验同一设备的 Pipe A 快照。
+   已附着的 XeFramebuffer 通过 XeConnectDisplayV3 校验同一设备的 Pipe A 快照。
    [Takeover](XeGraphics/hw/Takeover.hpp) 只接受匹配 EDO142 时序的 2880×1920
    BGRA8 或 RGB10 线性 GOP。GGTT 区间为 [SURF, SURF + 11520 × 1920)。
    逐页验证 5400 个 PTE 的 Present、DM、连续性和属性，排除 GSM、WOPCM 和 GSC PSMI。

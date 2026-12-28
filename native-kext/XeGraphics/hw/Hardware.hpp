@@ -18,6 +18,11 @@ struct XeMMIO {
     void write(uint32_t r, uint32_t v) const { store(ctx, r, v); }
     bool poll(uint32_t reg, uint32_t mask, uint32_t target, unsigned us) const;
 };
+// 7D55 IntelXe.cpp:4647 echoes the selected valid identity, including
+// its vector, before the bank W1C. Only call for a classified owned source.
+inline void acknowledgeIdentity(XeMMIO io,unsigned off,uint32_t identity) {
+    io.write(0x190060+off,identity);
+}
 // Thread-context GT waits. Keep the quick ACK path and short identity
 // handshake precise, then yield instead of burning seconds on UC loads.
 struct WaitBudget {

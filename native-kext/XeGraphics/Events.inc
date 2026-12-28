@@ -17,12 +17,28 @@ public:
     void writeBarrierElement(vendevtBarrierRec *, int, unsigned);
     bool completeBarrier(vendevtBarrierRec *);
     bool ready() const { return sequence.ready(); }
-    void retire() {
+    // Snapshot under device.gate. A single IRQ can retire several clients.
+    // Coalesce each channel to its newest monotonic stamp and notify only
+    // after releasing the gate, including the PM drain path.
+    struct Pending {
+        XeEventMachine *owner=nullptr;
+        unsigned mask=0, values[xe::StampBank::limit]{};
+        ~Pending() {
+            if (!owner) return;
+            for (unsigned i=0;i<xe::StampBank::limit;++i)
+                if (mask&(1u<<i)) owner->signalStamp(int(i),values[i]);
+            owner->release();
+        }
+    };
+    void retire(Pending &pending) {
         if (!ready()) return;
         auto word = static_cast<unsigned *>(page->getBytesNoCopy());
         for (unsigned i=0;i<sequence.size();i++) {
             auto value=__atomic_load_n(word+xe::StampBank::offset(i)/4,__ATOMIC_ACQUIRE);
-            if (sequence.advance(i,value)) signalStamp(int(i),value);
+            if (!sequence.advance(i,value)) continue;
+            if (!pending.owner) { retain(); pending.owner=this; }
+            pending.mask|=1u<<i;
+            pending.values[i]=value;
         }
     }
     void free() override {
