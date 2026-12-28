@@ -2,7 +2,7 @@
 // Included in FLMHLpss. Build an immutable snapshot only on the work loop,
 // never for a steady-state report. Skip MMIO until its window is accessible.
     flmh::MeteorLake::Probe probe{};
-    unsigned pciCommand=0,pmcsrBefore=0,pmcsr=0,irqTotal=0,dwBefore=0;
+    unsigned pciCommand=0,pmcsrBefore=0,pmcsr=0,irqTotal=0,resetChecks=0,dwBefore=0;
     unsigned hostBefore=0,enableBefore=0;
     bool controllerReady=false,pinReady=false,attempted=false;
     flmh::Community73 resolved{};
@@ -58,8 +58,9 @@
         }
         const auto claimed=session ? session->power.irqClaimed() : 0;
         number("irq_total",irqTotal);
+        number("reset_pending_checks",resetChecks);
         number("irq_claimed",claimed);
-        number("irq_spurious",irqTotal-claimed);
+        number("irq_spurious",irqTotal+resetChecks-claimed);
         number("power_state",session ? unsigned(session->power.state()) : 0);
         number("hid_state",attempted ? unsigned(session->hid.state()) : 0);
         number("i2c_abort_src",attempted ? session->bus.abortSource() : 0);

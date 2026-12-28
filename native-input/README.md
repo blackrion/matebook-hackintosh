@@ -12,7 +12,7 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链
 
 [Set1](keyboard/Set1.cpp) 接收已翻译的字节，区分 make/break、E0、Print Screen 假 Shift 和 E1 Pause。键盘 ID 1 是 Page 7 的 232 位位图，包含八个修饰键。锁定状态由系统处理。ID 1 的输出报告含 Num、Caps、Scroll 三位，工作循环合并最新状态后用 0xED 更新 LED。重复 make/break 去重。Consumer ID 2 是 Page 0x0C 单选择器，多键同时按下时取槽号最高者。媒体、静音、音量、屏幕亮度和键盘背光 Usage 见 [Fn](keyboard/Set1.hpp)。华为专有码全部为 `unverified_ec_scancode`，默认空表。构造时可传入生命周期覆盖解码器的最多 16 项 EcBinding，测试用编号纯属合成。
 
-[FLMHKeyboard](keyboard/FLMHKeyboard.hpp) 继承 IOHIDDevice。包内的 [FLMHSet1Provider](keyboard/Provider.inc) 继承 IOService。默认 `FLMH_KBD_ALLOW_START=0`，两类均拒绝启动，沿用全栈离线清单的禁用匹配表，不含端口操作。仅 [构建脚本](scripts/verify_input.sh) 的 START=1 审查副本匹配 IOACPIPlatformDevice / PNP0303。所有者检查 PS2K、两个单字节资源、IRQ 1 及占用情况，打开节点后创建 HID 子设备。两个模式分别核对匹配表和虚表。平台侧旧提示仍写着缺少提供者，未改动跨模块脚本。
+[FLMHKeyboard](keyboard/FLMHKeyboard.hpp) 继承 IOHIDDevice。包内的 [FLMHSet1Provider](keyboard/Provider.inc) 继承 IOService。默认 `FLMH_KBD_ALLOW_START=0`，两类均拒绝启动，沿用全栈离线清单的禁用匹配表，不含端口操作。仅 [构建脚本](scripts/verify_input.sh) 的 START=1 审查副本匹配 IOACPIPlatformDevice / PNP0303。所有者检查 PS2K、两个单字节资源、IRQ 1 及占用情况，打开节点后创建 HID 子设备。两个模式分别核对匹配表和虚表。PS/2 子设备使用本地标识 0x464c:0x4d48（FLMH），不声明 USB 厂商分配。25G342 的厂商名、产品名、VID、PID 虚表槽依次为 270–273。平台侧旧提示仍写着缺少提供者，未改动跨模块脚本。
 
 [i8042](keyboard/I8042.hpp) 在同一工作循环处理 IRQ、PM 和 LED。唤醒时两次核对控制字，保留第二通道设置，开启翻译，停扫前有界清除残留扫描码和 AUX 字节。恢复默认值、选择扫描集 2、更新 LED 失败时记录日志并继续。IRQ 1 和翻译位写回后必须通过回读校验，停扫与启扫必须获得 ACK。睡眠和故障时屏蔽事件源，尝试恢复原控制字，释放键盘和消费键。状态轮询间隔 10 µs，输入忙上限 200 次，单字节响应上限 2,000 次，RESEND 每字节最多重发两次。每次最多排空 64 字节，每 25 ms 允许 64 次中断，故障按 50/100/200/400 ms 退避。只在命令事务中等待响应，常态由中断读键。未验证固件时序、实际输出报告格式、IRQ 竞争及睡醒恢复。
 
@@ -63,7 +63,7 @@ FLMHUnknownScans 第 0 项为累计数，其余 32 项循环覆盖，跨睡醒�
 
 以 117.60 × 69.60 mm 映射坐标。新触点落在 2 mm 边缘带时，按 ID 暂存原点，位移达到 1 mm 才下发。已跟踪的拖拽可进入边缘。低置信度或已知面积 ≥300 mm² 时释放对应 ID，机械按键独立保留。阈值为离线假设，可能过滤边缘轻点。665 B 描述符没有面积或压力字段，解码后 areaMm2 恒为 0（未知），面积分支仅用合成值测试。
 
-`wake()` 重配 LPSS、读取并核对 HID 描述符、SET_POWER ON、等待 1.5 ms、RESET。描述符指定报告、输入、命令和数据寄存器。按 [HID-over-I2C §6.1](https://doczz.net/doc/8011254/hid-over-i-2-c-protocol-specification) 和 [上游输入读取](https://codebrowser.dev/linux/linux/drivers/hid/i2c-hid/i2c-hid-core.c.html#533)，中断直接读取默认输入寄存器，长度取 wMaxInputLength（32–64 B），不发送寄存器前缀。RESET 输入首次 NACK 时等待 1.5 ms 再读一次。调用方需串行处理 GPIO 73 和复位超时，分别调用 `interrupt()`、`resetTimedOut()`。收到零长度确认后重读并逐字节验证报告描述符。SET_REPORT Feature 3 发送 `03 03 00`（Input Mode 3，第二字节字段置零），Feature 5 发送 `05 03 00`（Surface 与 Button）。这两组是依据描述符和 PTP 语义构造的命令，未抓取真机总线回执。休眠发 SET_POWER SLEEP 并清空触点。异常复位或传输错误进入 fault，需重新 wake。畸形普通包丢弃且不改上一帧。
+`wake()` 重配 LPSS、读取并核对 HID 描述符、SET_POWER ON、等待 60 ms、RESET。描述符指定报告、输入、命令和数据寄存器。按 [HID-over-I2C §6.1](https://doczz.net/doc/8011254/hid-over-i-2-c-protocol-specification) 和 [上游输入读取](https://codebrowser.dev/linux/linux/drivers/hid/i2c-hid/i2c-hid-core.c.html#533)，中断直接读取默认输入寄存器，长度取 wMaxInputLength（32–64 B），不发送寄存器前缀。RESET 输入首次 NACK 时等待 1.5 ms 再读一次。调用方需串行处理 GPIO 73 和复位超时，分别调用 `interrupt()`、`resetTimedOut()`。收到零长度确认后重读并逐字节验证报告描述符。SET_REPORT Feature 3 发送 `03 03 00`（Input Mode 3，第二字节字段置零），Feature 5 发送 `05 03 00`（Surface 与 Button）。这两组是依据描述符和 PTP 语义构造的命令，未抓取真机总线回执。休眠发 SET_POWER SLEEP 并清空触点。RESET 前积压的非零帧在等待期间丢弃并重开电平中断。运行中收到零长帧按设备主动复位处理，重新校验描述符、重写两项 Feature 并释放旧触点。短鼠标帧和畸形普通包不进入多指解码结果，所有者释放旧触点。传输失败进入 fault。
 
 ## Apple 接口和离线边界
 
@@ -73,7 +73,7 @@ FLMHUnknownScans 第 0 项为累计数，其余 32 项循环覆盖，跨睡醒�
 
 ## 隔离启动路径
 
-FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。最多等待 5 秒查找 INTC1083，拒绝已有客户端，打开后映射资源 0。IOInterruptEventSource 订阅 GPI0 的 index 0。IOWorkLoop 串行执行中断、50 ms 定时器及 PM 回调。PMinit、joinPMtree 和 registerPowerDriver 由 PCI 所有者负责。上电回调重新校验窗口、控制器类型和 pad 权限。PM 应答只表示回调完成，RESET 确认仍异步等待，1 秒超时。KDK 的 IOService::setPowerState 位于虚表第 253 槽（从 0 计）。GPIO 73 以使能和状态位共同认领，读设备后再清状态，固定 10 ms 窗内最多处理 16 次本引脚状态，含毛刺。超限时屏蔽并释放，其他引脚不计入。总线活动期间不发首条命令。风暴、NACK、部分读中断、忙超时或初次唤醒失败后，定时器按 50/100/200 ms 退避，每次上电最多重试三次。重新核验所有权、复位并重发 Feature 3/5。耗尽后停用事件源，断电取消待执行重试。时间和频率阈值待硬件校准。
+FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。最多等待 5 秒查找 INTC1083，拒绝已有客户端，打开后映射资源 0。IOInterruptEventSource 订阅 GPI0 的 index 0。IOWorkLoop 串行执行中断、50 ms 定时器及 PM 回调。PMinit、joinPMtree 和 registerPowerDriver 由 PCI 所有者负责。上电回调重新校验窗口、控制器类型和 pad 权限。PM 应答只表示回调完成，RESET 确认仍异步等待，从发完 RESET 起 5 秒超时。等待期每次定时器回调也核对 GPIO 73 的使能和挂起位，处理父中断启用前已到达的请求。KDK 的 IOService::setPowerState 位于虚表第 253 槽（从 0 计）。GPIO 73 以使能和状态位共同认领，读设备后再清状态，固定 10 ms 窗内最多处理 16 次本引脚状态，含毛刺。超限时屏蔽并释放，其他引脚不计入。总线活动期间不发首条命令。风暴、NACK、部分读中断、忙超时或初次唤醒失败后，定时器按 50/100/200 ms 退避，每次上电最多重试三次。重新核验所有权、复位并重发 Feature 3/5。耗尽后停用事件源，断电取消待执行重试。时间和频率阈值待硬件校准。
 
 仅在 RESET、描述符和 Feature 写入成功后创建 IOHIDDevice 子设备。总线仍逐字节验证 665 B 描述符并解码 GXTP ID 4。对外由 [HID 描述符](core/Mt2Hid.hpp) 声明 Apple 641 所需集合。下表基于 25G342 的现役 ioreg 与本项目主机仿真，新驱动尚未加载。
 
@@ -132,4 +132,4 @@ SDK 缺少 IOHIDPrivateKeys.h，用空头补齐 include。双模式均用 C++17�
 
 两套模式均保留非空模块入口，START=0 仍在所有者的 start 拒绝启动。每个包的 HID 和所有者分别编译元类定义，避免 Clang 合并两个构造入口。核验脚本按 SDK 的 4 字节对齐检查 kmod_info 偏移 180 / 188，并检查入口与初始化指针的本地重定位、目标函数及包元数据。
 
-START=1 同时执行 kmutil libraries。该机将 BootKernelExtensions.kc 文件直接传给 --repository 时可能报无法打开并返回 0，因此再以 /System/Library/Extensions 目录调用，逐项核对导入符号的实际 BootKC 来源。签名后重复检查。以上均为离线证据，实机仍需核验 FLMHKeyboard 和 FLMHTouchpad 日志中的 IRQ、RESET 和 HID 上线状态。
+START=1 同时执行 kmutil libraries。该机将 BootKernelExtensions.kc 文件直接传给 --repository 时可能报无法打开并返回 0，因此直接以 /System/Library/Extensions 目录调用，逐项核对导入符号的实际 BootKC 来源。签名后重复检查。以上均为离线证据，实机仍需核验 FLMHKeyboard 和 FLMHTouchpad 日志中的 IRQ、RESET 和 HID 上线状态。

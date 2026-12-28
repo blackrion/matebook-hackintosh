@@ -62,7 +62,7 @@ struct IOService : OSObject {
     std::map<std::string,std::string> diag;
     unsigned snapshots=0;
     bool setProperty(const char *name,OSDictionary *d){
-        assert(!strcmp(name,"FLMHDiag"));
+        assert(!strcmp(name,"FLMHDiag") || !strcmp(name,"FLMHStats"));
         diag=d->values;
         ++snapshots;
         return true;
@@ -187,6 +187,11 @@ struct IOHIDDevice : IOService {
         }
         else {
             assert(b->bytes.at(1)==1 && b->bytes.at(3)==6);
+            auto *vendor=newVendorIDNumber(),*product=newProductIDNumber();
+            auto *label=newProductString(),*maker=newManufacturerString();
+            assert(vendor->value==0x464c && product->value==0x4d48);
+            assert(!strcmp(label->value,"FLMH Built-in Keyboard") && !strcmp(maker->value,"Hacktion"));
+            vendor->release(); product->release(); label->release(); maker->release();
             keyboard=this;
         }
         b->release();

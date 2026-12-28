@@ -97,6 +97,11 @@ public:
 #endif
     }
     OSString *newTransportString() const override { return OSString::withCString("PS/2"); }
+    // Local PS/2 identity, independent of the Apple trackpad personality.
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x464c,32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x4d48,32); }
+    OSString *newProductString() const override { return OSString::withCString("FLMH Built-in Keyboard"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Hacktion"); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out) return kIOReturnBadArgument;
         static const uint8_t descriptor[]={

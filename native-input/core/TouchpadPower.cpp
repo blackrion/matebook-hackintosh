@@ -33,7 +33,7 @@ bool TouchpadPower::setPowerState(bool on,uint64_t nowUs) {
 }
 
 bool TouchpadPower::timer(uint64_t nowUs) {
-    if (phase==State::resetting && nowUs-resetStart>=1000000) {
+    if (phase==State::resetting && nowUs-resetStart>=5000000) {
         hid.resetTimedOut();
         return fault();
     }

@@ -32,12 +32,16 @@ class FLMHLpss : public IOService {
 #endif
     }
     bool deliveredButton=false;
+    unsigned statsTicks=0;
+    bool inputChanged=false;
     bool submit(const uint8_t *data,unsigned size) {
         auto *buf=IOBufferMemoryDescriptor::withBytes(data,size,kIODirectionNone);
-        if (!buf) return false;
-        auto result=child->handleReport(buf,kIOHIDReportTypeInput);
-        buf->release();
-        return result==kIOReturnSuccess;
+        const bool ok=buf && child->handleReport(buf,kIOHIDReportTypeInput)==kIOReturnSuccess;
+        if (buf) buf->release();
+        inputChanged=true;
+        if (ok) ++child->sent;
+        else ++child->failed;
+        return ok;
     }
     static bool report(void *ctx,const flmh::Mt2Report &frame) {
         auto *self=static_cast<FLMHLpss *>(ctx);
@@ -65,6 +69,7 @@ class FLMHLpss : public IOService {
             return fail("HID start");
         }
         child=device;
+        child->stats(true);
         child->registerService();
         FLMH_LOG("FLMHTouchpad: streaming, HID registered\n");
         return true;
@@ -112,6 +117,7 @@ class FLMHLpss : public IOService {
         if (!session->power.setPowerState(true,now()))
             return fail(!session->gpio.wasPrepared() ? "GPIO prepare" :
                         session->hid.state()==flmh::HidOverI2C::State::resetting ? "GPIO arm" : "HID wake");
+        session->power.resetIssued(now());
         snapshot("waiting_reset");
         FLMH_LOG("FLMHTouchpad: waiting for RESET IRQ\n");
         irq->enable();
@@ -122,6 +128,7 @@ class FLMHLpss : public IOService {
         irq->disable();
         timer->cancelTimeout();
         if (session) session->power.setPowerState(false,now());
+        if (child) child->stats(true);
     }
     void retryLater() {
         irq->disable();
@@ -131,24 +138,28 @@ class FLMHLpss : public IOService {
         recovering=retries<3;
         if (recovering) timer->setTimeoutMS(50u<<retries++);
         else timer->cancelTimeout();
+        if (child) child->stats(true);
         snapshot(recovering ? "retry" : "fault");
     }
     static void interrupted(OSObject *target,IOInterruptEventSource *,int) {
         auto *self=static_cast<FLMHLpss *>(target);
         if (!self->online || !self->session) return;
-        auto &power=self->session->power;
         ++self->irqTotal;
+        self->servicePad();
+    }
+    void servicePad() {
+        auto &power=session->power;
         const auto before=power.state();
         power.interrupt(8,now());
         if (power.state()==State::fault) {
-            self->failure="IRQ";
-            self->retryLater();
+            failure="IRQ";
+            retryLater();
         } else if (before==State::resetting && power.state()==State::streaming) {
-            if (!self->child && !self->publish()) {
-                self->online=false;
-                self->snapshot("fault");
-                self->sleepPad();
-            } else self->snapshot("streaming");
+            if (!child && !publish()) {
+                online=false;
+                snapshot("fault");
+                sleepPad();
+            } else snapshot("streaming");
         }
     }
     static void tick(OSObject *target,IOTimerEventSource *) {
@@ -160,6 +171,21 @@ class FLMHLpss : public IOService {
         } else if (self->online && self->session) {
             auto &power=self->session->power;
             const bool waiting=power.state()==State::resetting;
+            // An already-latched level may predate parent IRQ enable. Service
+            // only our enabled pin, through the same serialized claim path.
+            if (waiting && self->session->gpio.pending(8)) {
+                ++self->resetChecks;
+                self->servicePad();
+                if (!self->online) return;
+            }
+            if (self->child) {
+                const bool due=++self->statsTicks>=20;
+                self->child->stats(due && self->inputChanged);
+                if (due) {
+                    self->statsTicks=0;
+                    self->inputChanged=false;
+                }
+            }
             if (!power.timer(now())) {
                 self->failure=waiting ? "RESET timeout" : "report expiry";
                 self->retryLater();

@@ -129,7 +129,6 @@ if start:
     kc = '/System/Library/KernelCollections/BootKernelExtensions.kc'
     bundle = binary.parents[2].resolve()
     # kmutil accepts a file here with exit 0 even when it cannot enumerate it.
-    run('kmutil', 'libraries', '--repository', kc, '--bundle-path', bundle)
     report = run('kmutil', 'libraries', '--repository', '/System/Library/Extensions',
                  '--bundle-path', bundle)
     found = set(re.findall(r'^\s*(\S+) in ' + re.escape(kc) + ':', report, re.M))
@@ -171,6 +170,12 @@ for i, (old, new) in enumerate(zip(base, derived)):
         return {re.sub(r'^__ZN(K?)(?:11IOHIDDevice|12FLMHTouchpad|12FLMHKeyboard|9IOService|8OSObject)', r'\1', n)
                 for n in names}
     require(methods(old) & methods(new), f'slot {i}: {old} -> {new}')
+if keyboard:
+    for method in ('newVendorIDNumber', 'newProductIDNumber', 'newManufacturerString', 'newProductString'):
+        symbol = f'__ZNK12FLMHKeyboard{len(method)}{method}Ev'
+        slots = [i for i, names in enumerate(derived) if symbol in names]
+        require(len(slots) == 1, f'missing keyboard override {method}')
+        print(method, 'slot', slots[0])
 print(len(base), 'IOHIDDevice slots checked')
 
 if keyboard:
@@ -229,6 +234,9 @@ matches = Counter()
 for path in ext.rglob('*.kext/Contents/Info.plist'):
     personalities = plistlib.loads(path.read_bytes()).get('IOKitPersonalities', {})
     for entry in personalities.values():
+        if isinstance(entry, dict) and entry.get('VendorID') == 0x464c:
+            require(entry.get('ProductID') != 0x4d48 and 0x4d48 not in entry.get('ProductIDArray', []),
+                    f'local PS/2 identity collision in {path}')
         if isinstance(entry, dict) and entry.get('IOClass') == match['IOClass']:
             matches[entry.get('VendorID'), entry.get('Transport')] += 1
 require(matches == {(None, 'FIFO'): 32, (1452, None): 18, (76, None): 2},

@@ -13,6 +13,8 @@ public:
         : gpio(pin),hid(device),mt(events) {}
     State state() const { return phase; }
     bool setPowerState(bool on,uint64_t nowUs);
+    // The synchronous descriptor and ON delay precede RESET on real hardware.
+    void resetIssued(uint64_t nowUs) { resetStart=windowStart=nowUs; }
     bool interrupt(unsigned irq,uint64_t nowUs);
     unsigned irqClaimed() const { return claimed; }
     bool timer(uint64_t nowUs);

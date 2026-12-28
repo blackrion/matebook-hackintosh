@@ -17,6 +17,7 @@ class LpssI2C {
     Result result=Result::offline;
     unsigned source=0;
     Result transact(const uint8_t *tx,size_t n,uint8_t *rx,size_t m);
+    unsigned window=2;
     bool ready = false;
     uint32_t get(unsigned r) { return io.read(io.context, r); }
     void put(unsigned r, uint32_t v) { io.write(io.context, r, v); }
@@ -29,6 +30,7 @@ public:
     unsigned abortSource() const { return source; }
     void settle() { for (unsigned i=0;i<1500;++i) io.waitMicrosecond(io.context); }
     bool configure();
+    void powerDelay();
     bool quiet() { ready=false; return enable(false); }
     Result transfer(const uint8_t *tx, size_t n, uint8_t *rx, size_t m);
 };

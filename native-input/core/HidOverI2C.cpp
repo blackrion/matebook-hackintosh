@@ -39,8 +39,13 @@ bool HidOverI2C::wake() {
         return fail();
     desc.valid=true;
     desc.step="power_on";
-    if (!command(0,8)) return fail();
-    bus.settle();
+    if (!command(0,8)) {
+        // Retry only an address NACK. Never replay a partial RESET or report.
+        if (bus.lastResult()!=Result::nack || bus.abortSource()!=1) return fail();
+        bus.settle();
+        if (!command(0,8)) return fail();
+    }
+    bus.powerDelay();
     desc.step="reset";
     if (!command(0,1)) return fail();
     phase=State::resetting;
@@ -70,31 +75,37 @@ bool HidOverI2C::interrupt() {
     // would change the HID-over-I2C input transaction into a combined write/read.
     uint8_t buf[64];
     const auto length=desc.words[5];
+    if (phase==State::resetting) desc.step="reset_sentinel";
     auto result=bus.transfer(nullptr,0,buf,length);
     if (phase==State::resetting && result==Result::nack) {
         bus.settle();
         result=bus.transfer(nullptr,0,buf,length);
     }
     if (result!=Result::ok) return fail();
-    if (phase==State::resetting) {
-        if (le16(buf)!=0) return fail();
+    // A pre-RESET report can still hold INT low. Drop it and re-arm the
+    // level without extending the deadline or publishing a device.
+    if (phase==State::resetting && le16(buf)) return false;
+    if (!le16(buf)) {
+        // Device-initiated reset uses the same sentinel. Re-establish PTP.
+        const bool unsolicited=phase==State::streaming;
+        report={};
         desc.resetDone=true;
-        desc.step="report_descriptor";
+        desc.step="report_desc_read";
         const auto address=desc.words[3];
         const uint8_t reg[]={uint8_t(address),uint8_t(address>>8)};
         if (bus.transfer(reg,2,bytes,sizeof bytes)!=Result::ok) return fail();
+        desc.step="report_desc_mismatch";
         for (size_t i=0; i<sizeof bytes; ++i)
             if (bytes[i]!=expected[i]) return fail();
-        desc.step="feature_3";
+        desc.step="feature3";
         if (!feature(3)) return fail();
-        desc.step="feature_5";
+        desc.step="feature5";
         if (!feature(5)) return fail();
         desc.step="streaming";
         phase=State::streaming;
-        return true;
+        return !unsolicited; // owner releases pre-reset contacts
     }
     size_t payload;
-    if (!le16(buf)) return fail(); // unexpected device reset
     return frame(buf,length,payload) && report.decode(buf+2,payload);
 }
 

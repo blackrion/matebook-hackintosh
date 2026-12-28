@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "LpssI2C.hpp"
+#if defined(KERNEL) && FLMH_INPUT_ALLOW_START
+#include <IOKit/IOLib.h>
+#endif
 
 namespace flmh {
 namespace {
@@ -9,6 +12,14 @@ enum : unsigned {
     Status=0x70, Hold=0x7c, Source=0x80, Enabled=0x9c, LpssReset=0x204,
     Read=0x100, Stop=0x200, Restart=0x400, Aborted=1<<6, Stopped=1<<9
 };
+}
+
+void LpssI2C::powerDelay() {
+#if defined(KERNEL) && FLMH_INPUT_ALLOW_START
+    IOSleep(60);
+#else
+    for (unsigned i=0;i<40;++i) settle();
+#endif
 }
 
 bool LpssI2C::enable(bool on) {
@@ -22,15 +33,21 @@ bool LpssI2C::enable(bool on) {
 
 bool LpssI2C::configure() {
     ready = false;
-    // LPSS functional and APB resets, preserve the separate DMA reset.
-    const auto reset = get(LpssReset);
-    put(LpssReset, reset & ~3u);
-    get(LpssReset);
-    io.waitMicrosecond(io.context);
-    put(LpssReset, reset | 3);
-    get(LpssReset);
-    for (unsigned i=0;i<10;++i) io.waitMicrosecond(io.context);
-    if ((get(LpssReset)&3)!=3 || !enable(false)) return false;
+    // MeteorLake::controller already released the functional resets.
+    const auto reset=get(LpssReset);
+    if (reset==~0u) return false;
+    if ((reset&3)!=3) {
+        put(LpssReset,reset|3);
+        get(LpssReset);
+        for (unsigned i=0;i<10;++i) io.waitMicrosecond(io.context);
+        if ((get(LpssReset)&3)!=3) return false;
+    }
+    if (!enable(false)) return false;
+    // COMP_PARAM_1 RX_BUFFER_DEPTH is depth minus one. A hidden
+    // parameter register reads zero. TFNF independently limits TX.
+    const unsigned params=get(0xf4);
+    const unsigned depth=1+((params>>8)&255);
+    window=(depth<2 || params==~0u) ? 2 : depth>8 ? 8 : depth;
     put(Mask, 0);
     get(Clear);
     put(Control, 0x65); // master, Fast, restart, slave disabled
@@ -43,6 +60,12 @@ bool LpssI2C::configure() {
 }
 
 Result LpssI2C::recover(Result cause) {
+    const auto reset=get(LpssReset);
+    ready=false;
+    if (reset==~0u) return cause;
+    put(LpssReset,reset&~3u);
+    get(LpssReset);
+    io.waitMicrosecond(io.context);
     configure(); // Never replay a partially issued command.
     return cause;
 }
@@ -57,7 +80,15 @@ Result LpssI2C::transact(const uint8_t *tx,size_t n,uint8_t *rx,size_t m) {
         return Result::invalid;
     size_t sent=0, received=0;
     bool stopped=false;
-    // One outstanding read also works on shallow RX FIFOs.
+    // Clear only at the idle transaction boundary. Never clear a live abort
+    // before capturing its source, or discard STOP while draining RX.
+    for (unsigned i=0;get(Status)&1;++i) {
+        if (i>=30000) return recover(Result::timeout);
+        io.waitMicrosecond(io.context);
+    }
+    get(Clear);
+    get(ClearStop);
+    get(ClearAbort);
     const unsigned budget=m==665 ? 100000 : 30000;
     for (unsigned tick=0; tick<budget; ++tick) {
         const auto raw=get(Raw);
@@ -73,24 +104,21 @@ Result LpssI2C::transact(const uint8_t *tx,size_t n,uint8_t *rx,size_t m) {
             stopped=true;
             if (sent!=n+m) return recover(Result::abort);
         }
-        const auto status=get(Status);
-        // Never enqueue the first command while IC_STATUS.ACTIVITY is set.
-        // Repeated starts in this transfer must still be allowed.
-        if (!sent && (status&1)) {
-            io.waitMicrosecond(io.context);
-            continue;
-        }
-        if (status & 8) {
+        auto status=get(Status);
+        while (status & 8) {
             if (received>=m || sent<=n+received) return recover(Result::abort);
             rx[received++]=uint8_t(get(Data));
+            status=get(Status);
         }
         if (stopped && received==m && (status&4) && !(status&1))
             return Result::ok;
-        if (sent<n+m && (status&2) && sent<=n+received) {
+        // Reserve one RX slot per issued read, including bytes still on the bus.
+        while (sent<n+m && (status&2) && sent<n+received+window) {
             unsigned cmd=sent<n ? tx[sent] : Read;
             if (sent==n && n) cmd|=Restart;
             if (++sent==n+m) cmd|=Stop;
             put(Data, cmd);
+            status=get(Status);
         }
         io.waitMicrosecond(io.context);
     }

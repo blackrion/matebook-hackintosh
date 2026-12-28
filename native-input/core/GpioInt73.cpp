@@ -14,6 +14,8 @@ bool GpioInt73::prepare() {
         ((map.padCfg0|map.status|map.enable)&3) || map.status==map.enable ||
         map.padCfg0==map.status || map.padCfg0==map.enable) return false;
     // GPIO input, inverted level, no direct IOxAPIC/SCI/SMI/NMI route.
+    // Intel PADCFG0 PMODE[13:10], RX/TX disable, routes[20:17],
+    // RXINV and RXEVCFG. Ignore changing RXSTATE and unrelated bits.
     constexpr unsigned fields=(15u<<10)|(3u<<8)|(15u<<17)|(1u<<23)|(3u<<25);
     constexpr unsigned input=(1u<<8)|(1u<<23);
     prepared=false;

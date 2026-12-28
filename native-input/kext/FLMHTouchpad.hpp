@@ -38,6 +38,33 @@ public:
     bool verified=false;
 #if FLMH_INPUT_ALLOW_START
     flmh::MtFeatures features;
+    // Feature calls can arrive outside the LPSS work loop. Publish immutable
+    // snapshots on the timer, never allocate registry objects per report.
+    unsigned sets=0,gets=0,lastID=0,sent=0,failed=0;
+    bool dirty=false;
+    void featureDone(unsigned &counter,uint8_t id) {
+        __atomic_add_fetch(&counter,1,__ATOMIC_RELAXED);
+        __atomic_store_n(&lastID,unsigned(id),__ATOMIC_RELAXED);
+        __atomic_store_n(&dirty,true,__ATOMIC_RELEASE);
+    }
+    void stats(bool force=false) {
+        if (!__atomic_exchange_n(&dirty,false,__ATOMIC_ACQUIRE) && !force) return;
+        auto *d=OSDictionary::withCapacity(5);
+        if (!d) return;
+        auto add=[&](const char *key,unsigned value) {
+            if (auto *n=OSNumber::withNumber(value,32)) {
+                d->setObject(key,n);
+                n->release();
+            }
+        };
+        add("feature_set_count",__atomic_load_n(&sets,__ATOMIC_RELAXED));
+        add("feature_get_count",__atomic_load_n(&gets,__ATOMIC_RELAXED));
+        add("last_feature_id",__atomic_load_n(&lastID,__ATOMIC_RELAXED));
+        add("input_frames_sent",sent);
+        add("input_frames_failed",failed);
+        setProperty("FLMHStats",d);
+        d->release();
+    }
     using IOHIDDevice::getReport;
     using IOHIDDevice::setReport;
     IOReturn getReport(IOMemoryDescriptor *buf,IOHIDReportType type,IOOptionBits options) override {
@@ -49,6 +76,7 @@ public:
         if (!buffer && buf->getLength()!=reply.size) return kIOReturnBadArgument;
         if (buf->writeBytes(0,reply.bytes,reply.size)!=reply.size) return kIOReturnError;
         if (buffer) buffer->setLength(reply.size);
+        featureDone(gets,uint8_t(options));
         return kIOReturnSuccess;
     }
     IOReturn setReport(IOMemoryDescriptor *buf,IOHIDReportType type,IOOptionBits options) override {
@@ -56,7 +84,9 @@ public:
         uint8_t query[2];
         if (!buf || buf->getLength()!=2 || buf->readBytes(0,query,2)!=2 || query[0]!=1)
             return kIOReturnBadArgument;
-        return features.select(query[1]) ? kIOReturnSuccess : kIOReturnUnsupported;
+        if (!features.select(query[1])) return kIOReturnUnsupported;
+        featureDone(sets,query[1]);
+        return kIOReturnSuccess;
     }
 #endif
     OSString *newTransportString() const override { return OSString::withCString("I2C"); }

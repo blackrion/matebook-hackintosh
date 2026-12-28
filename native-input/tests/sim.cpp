@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <deque>
 #include <vector>
+#include <string>
 
 using namespace flmh;
 using Bytes=std::vector<uint8_t>;
@@ -16,6 +17,9 @@ constexpr uint8_t descriptor[]={
 struct Sim {
     unsigned regs[1024]{}, ticks=0, resets=0, abortAt=0, reason=1, executed=0;
     unsigned period=3, released=0, type=0x44570140;
+    bool strict=false;
+    unsigned earlyStops=0;
+    unsigned *resetStatus=nullptr;
     bool busy=false, stall=false, stuckEnable=false, dropStop=false;
     std::deque<unsigned> tx, rx;
     std::deque<uint8_t> source;
@@ -33,6 +37,7 @@ struct Sim {
     void feed(const Bytes &b) { source.insert(source.end(),b.begin(),b.end()); }
     unsigned read(unsigned r) {
         switch (r) {
+        case 0xf4: return 0x010180; // encoded two-entry TX and RX
         case 0xfc: assert((regs[0x204/4]&3)==3 && ticks-released>=10); return type;
         case 0x10: {
             assert(!rx.empty());
@@ -58,6 +63,7 @@ struct Sim {
             pending.clear();
             for (auto &value:regs) value=0;
         } else if (r==0x6c) {
+            if (strict && v) regs[0x34/4]|=576; // stale STOP + TX_ABRT after enable
             if (!stuckEnable) regs[0x9c/4]=v;
         } else if (r==0x10) {
             assert(!busy && regs[0x9c/4] && tx.size()<2);
@@ -87,7 +93,12 @@ struct Sim {
             assert(!(cmd&1024) && !reads);
             pending.push_back(uint8_t(cmd));
         }
+        if (strict && tx.empty() && !(cmd&512)) {
+            ++earlyStops;
+            regs[0x34/4]|=512;
+        }
         if (cmd&512) {
+            if (resetStatus && pending==Bytes({5,0,0,1})) *resetStatus|=512;
             if (!dropStop) regs[0x34/4]|=512;
             writes.push_back(pending);
             lengths.push_back(reads);
@@ -249,7 +260,7 @@ static void lifecycle() {
     s.writes.clear();
     s.feed(variant);
     auto start=s.ticks;
-    assert(pad.wake() && s.ticks-start>=1500 && pad.diagnostics().valid);
+    assert(pad.wake() && s.ticks-start>=60000 && pad.diagnostics().valid);
     for (unsigned i=0;i<15;++i) assert(pad.diagnostics().words[i]==le16(&variant[2*i]));
     s.abortAt=s.executed+1;
     s.feed(Bytes(64));
@@ -266,30 +277,122 @@ static void lifecycle() {
     s.feed(hid);
     assert(pad.wake());
     s.feed(packet(1));
-    assert(!pad.interrupt() && pad.state()==State::fault);
+    assert(!pad.interrupt() && pad.state()==State::resetting);
+    pad.resetTimedOut();
     s.feed(hid);
     assert(pad.wake());
     s.feed(Bytes(32));
     s.feed(Bytes(665));
     assert(!pad.interrupt() && !pad.descriptor());
+    assert(std::string(pad.diagnostics().step)=="report_desc_mismatch");
     // Abort within each phase, including both feature writes and sleep.
     for (unsigned at:{1,33,37,41,73,740,751,762,794}) {
         Sim fault;
         LpssI2C controller(fault.hooks());
         HidOverI2C device(controller);
         fault.abortAt=at;
-        if (at==41) fault.reason=4096;
+        if (at==41 || at==33) fault.reason=4096;
         fault.feed(hid);
         fault.feed(Bytes(32));
         fault.feed(Bytes(descriptor,descriptor+665));
         fault.feed(packet(2));
         assert(!(device.wake() && device.interrupt() && device.interrupt() && device.sleep()));
+        if (at>=41 && at<=751)
+            assert(std::string(device.diagnostics().step)==(at==41?"reset_sentinel":
+                   at==73?"report_desc_read":at==740?"feature3":"feature5"));
         assert(device.state()==State::fault && !device.descriptor() && !device.last().active);
     }
 }
 
 #include "wave10.inc"
 #include "start.inc"
+static void coldBoot() {
+    // Derive the two feature lengths from HID short items including padding.
+    unsigned bits[256]{},size=0,count=0,id=0;
+    for (size_t i=0;i<sizeof descriptor;) {
+        unsigned tag=descriptor[i++],n=tag&3,value=0;
+        if (n==3) n=4;
+        assert(i+n<=sizeof descriptor);
+        for (unsigned j=0;j<n;++j) value|=unsigned(descriptor[i++])<<(8*j);
+        switch (tag&0xfc) {
+            case 0x74: size=value; break;
+            case 0x94: count=value; break;
+            case 0x84: id=value; assert(id<256); break;
+            case 0xb0: bits[id]+=size*count; break;
+        }
+    }
+    assert(bits[3]==16 && bits[5]==16);
+    Sim s;
+    Pads g;
+    g.bus=&s;
+    g[0]=0x940000;
+    g[12]=0x700;
+    g[0x208]=g[0x218]=513;
+    g[0x960]=0x40002000; // PMODE bit 13
+    s.strict=true;
+    s.abortAt=33; // first SET_POWER address NACK
+    s.regs[0x34/4]=576;
+    controllerIO=s.hooks();
+    padIO=g.hooks();
+    IOPCIDevice pci;
+    pci.pmcsr=11;
+    FLMHLpss owner;
+    Capture log;
+    consumer=&log;
+    assert(!pci.enabled && owner.start(&pci));
+    s.feed(hid);
+    s.feed(packet(1)); // unread pre-reset input
+    s.feed(Bytes(32));
+    s.feed(Bytes(descriptor,descriptor+665));
+    assert(!owner.setPowerState(1,&owner) && pci.pmcsr==8 && pci.enabled);
+    assert(s.resets==1 && g[0x148]==512 && g[0x960]==0x40800100);
+    auto *irq=IOInterruptEventSource::source;
+    auto *timer=IOTimerEventSource::source;
+    auto before=s.executed;
+    for (unsigned i=0;i<5;++i) irq->fire();
+    assert(s.executed==before && g[0x208]==1);
+    g[0x208]|=512;
+    irq->fire();
+    assert(s.executed==before+32 && !log.frames && g[0x218]==513);
+    g[0x208]|=512; // level re-latches without a second parent callback
+    timer->fire();
+    assert(owner.diag.at("step")=="streaming" && owner.diag.at("irq_spurious")=="5");
+    assert(!s.earlyStops && s.source.empty() && s.lengths[5]==665);
+    for (unsigned f:{3,5}) {
+        auto len=uint8_t(3+bits[f]/8);
+        assert(s.writes.at(f==3?6:7)==Bytes({5,0,uint8_t(48+f),3,6,0,len,0,uint8_t(f),3,0}));
+    }
+    auto *pad=IOHIDDevice::trackpad;
+    handshake(pad);
+    auto input=[&](const Bytes &b) {s.feed(b);g[0x208]|=512;irq->fire();};
+    Bytes mouse(32);
+    mouse[0]=7; mouse[2]=1;
+    input(mouse);
+    assert(irq->enabled && !log.frames);
+    input(packet(5));
+    assert(log.frames==1 && log.last.bytes[16]==5);
+    timer->fire();
+    assert(pad->diag.at("feature_set_count")=="6" && pad->diag.at("feature_get_count")=="18");
+    assert(pad->diag.at("last_feature_id")=="127" && pad->diag.at("input_frames_sent")=="1");
+    s.feed(Bytes(32));
+    s.feed(Bytes(descriptor,descriptor+665));
+    input({});
+    assert(irq->enabled && s.source.empty() && log.frames==2);
+    assert(!owner.setPowerState(0,&owner));
+    // RESET arrives before arm and no parent callback is delivered.
+    s.resetStatus=&g[0x208];
+    s.feed(hid);
+    s.feed(Bytes(32));
+    s.feed(Bytes(descriptor,descriptor+665));
+    assert(!owner.setPowerState(1,&owner) && g[0x208]==513);
+    timer->fire();
+    assert(owner.diag.at("step")=="streaming" && !s.earlyStops && s.resets==1);
+    owner.stop(&pci);
+    assert(!pci.enabled && !g[0x148] && g[0x218]==513);
+    consumer=nullptr;
+    std::puts("PASS D3hot strict FIFO, stale STOP/ABRT, cold NACK, shared IRQ, early RESET, Features, MT2");
+}
+
 static void pciFault(unsigned initial) {
     IOPCIDevice pci;
     pci.pmcsr=initial;
@@ -311,6 +414,7 @@ static void pciFault(unsigned initial) {
 }
 
 int main() {
+    coldBoot();
     startup();
     pciFault(0x000b);
     pciFault(0xffff);

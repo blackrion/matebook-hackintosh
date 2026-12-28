@@ -290,6 +290,7 @@ static void startup() {
         IOHIDDevice::rejectID=0x44;
         s.feed(click);
         fire();
+        assert(IOHIDDevice::trackpad->diag.at("input_frames_failed")=="1");
         assert(!button && edges==2402 && !log.last.bytes[16]);
         boot(true);
         typingHardware(owner,[&](IOInterruptEventSource *padIRQ,unsigned n,unsigned expected){
@@ -332,7 +333,7 @@ static void startup() {
         assert(owner.diag.at("gpio_locked_reuse")=="1");
         auto spurious=std::stoul(owner.diag.at("irq_spurious"));
         irq->fire();
-        clockNs+=1000000000;
+        clockNs+=5000000000ull;
         tick->fire();
         assert(owner.diag.at("failure")=="RESET timeout");
         assert(std::stoul(owner.diag.at("irq_spurious"))==spurious+1);
