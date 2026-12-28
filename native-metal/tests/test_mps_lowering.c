@@ -35,7 +35,7 @@ static int check(const char *path) {
         first.binary_size!=second.binary_size || first.simd_size!=second.simd_size ||
         ((strstr(path,"/mma-") || strstr(path,"/fragment8.") || strstr(path,"/cooperative.") ||
           strstr(path,"/tile-copy.") || strstr(path,"/packed.")) && first.simd_size!=32) ||
-        (strstr(path,"/private.") && (!first.scratch_bytes || first.scratch_bytes!=second.scratch_bytes)) ||
+        ((strstr(path,"/private.") || strstr(path,"/spill-pressure.")) && (!first.scratch_bytes || first.scratch_bytes!=second.scratch_bytes)) ||
         memcmp(first.binary,second.binary,first.binary_size)) goto done;
     // A partial subgroup cannot supply the other half of a 16x16 tile.
     if (strstr(path,"/mma-")) {

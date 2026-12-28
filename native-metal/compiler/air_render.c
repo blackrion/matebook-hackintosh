@@ -36,7 +36,9 @@ typedef struct {
 
 typedef struct {
     nir_variable *temp;
-    bool shared, table, visible, function;
+    bool shared, table, visible;
+    // Closed set of possible module helpers, indexed by helper_index - 1.
+    uint64_t *targets;
     unsigned short rows, cols, depth;
     bool transpose;
     unsigned stack_offset; // UINT32_MAX when dynamic
@@ -304,6 +306,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         for (unsigned i = 0; i < call->count; i++) {
             unsigned id = m->first_param_val_id + i, src = call->ids[i];
+            // Helper IDs are local to their defining AIR module.
+            if (external && caller->mem[src].targets) return NULL;
             mem[id] = caller->mem[src];
             v[id] = caller->v[src];
             agg[id] = caller->agg[src];
@@ -779,22 +783,28 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 dst->elem_type<m->type_count && m->types[dst->elem_type].kind==NM_TY_FUNC))) {
                 unsigned type=dst->kind==NM_TY_FUNC ? op->dst_type : dst->elem_type;
                 nir_def *choices[2]={a,r};
+                unsigned words = root->helper_count / 64 + 1;
+                uint64_t *targets = rzalloc_array(program->ctx, uint64_t, words);
+                if (!targets) return NULL;
                 for (unsigned j=0;j<2;j++) {
                     unsigned id=j ? op->op1 : op->op0;
                     const nm_bc_value_t *value=m->values+id;
                     if (value->type_id>=m->type_count) return NULL;
                     const nm_bc_type_t *t=m->types+value->type_id;
-                    if (mem[id].function) {
+                    if (mem[id].targets) {
+                        for (unsigned k=0; k<words; k++) targets[k] |= mem[id].targets[k];
                         if ((t->kind==NM_TY_FUNC ? value->type_id : t->elem_type)!=type) return NULL;
                     } else if (t->kind==NM_TY_FUNC) {
                         if (value->type_id!=type || id>=root->first_param_val_id) return NULL;
-                        if (!root->values[id].helper_index) return NULL;
+                        unsigned h = root->values[id].helper_index;
+                        if (!h || h > root->helper_count) return NULL;
+                        targets[(h-1)/64] |= UINT64_C(1) << ((h-1)%64);
                         choices[j]=nir_imm_int64(b,id+1);
                     } else if (t->kind!=NM_TY_PTR || t->elem_type!=type ||
-                               (!mem[id].function && (!value->is_const || value->const_i64))) return NULL;
+                               (!value->is_const || value->const_i64)) return NULL;
                 }
                 if (!choices[0] || !choices[1] || !z || z->bit_size!=1 || z->num_components!=1) return NULL;
-                mem[op->dst_val].function=true;
+                mem[op->dst_val].targets=targets;
                 res=nir_bcsel(b,z,choices[0],choices[1]);
                 break;
             }
@@ -1403,7 +1413,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 }
                 break;
             }
-            if (mem[op->subop].function) {
+            if (mem[op->subop].targets) {
                 if (op->dst_val || !v[op->subop]) return NULL;
                 unsigned type=m->values[op->subop].type_id;
                 if (type>=m->type_count) return NULL;
@@ -1411,7 +1421,9 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 nir_block *join=append_block(b);
                 for (unsigned j=0;j<root->helper_count;j++) {
                     const nm_air_module_t *target=root->helpers+j;
-                    if (target->kernel_fn_type_id!=type) continue;
+                    // Same signature alone does not make a function reachable.
+                    if (!(mem[op->subop].targets[j/64] & (UINT64_C(1) << (j%64)))) continue;
+                    if (target->kernel_fn_type_id!=type) return NULL;
                     nir_block *body=append_block(b), *next_case=append_block(b);
                     nir_goto_if(b,body,nir_ieq_imm(b,v[op->subop],target->kernel_fn_val_id+1),next_case);
                     b->cursor=nir_after_block(body);
@@ -2213,6 +2225,9 @@ nir_shader *nm_lower_cs(const nm_air_module_t *m, const struct brw_compiler *com
         &compiler->nir_options[MESA_SHADER_COMPUTE],"%s",m->kernel_name);
     ralloc_steal(ctx,b.shader);
     b.impl->structured = false;
+    // Fold literal-only ALU chains as they are built, before structurization
+    // and the first full traversal of a potentially large compute CFG.
+    b.constant_fold_alu = true;
     b.shader->info.workgroup_size[0] = size;
     b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
     inline_state state = {.remaining=m->strided_callbacks ? 400000 : 100000};
@@ -2234,8 +2249,20 @@ nir_shader *nm_lower_cs(const nm_air_module_t *m, const struct brw_compiler *com
     // a constant subscript into a branch tree needlessly multiplies the CFG.
     nir_opt_copy_prop(b.shader);
     nir_opt_constant_folding(b.shader);
+    nir_opt_dead_cf(b.shader);
     nir_opt_dce(b.shader);
     nir_opt_cse(b.shader);
+    // Promote directly addressed locals before assigning scratch offsets.
+    // This can expose constant indices through a store/load pair. Drop
+    // write-only temporaries while derefs still identify their owners.
+    if (!exec_list_is_empty(&b.impl->locals)) {
+        if (nir_lower_vars_to_ssa(b.shader)) {
+            nir_opt_copy_prop(b.shader);
+            nir_opt_constant_folding(b.shader);
+            nir_opt_dce(b.shader);
+        }
+        nir_remove_dead_variables(b.shader,nir_var_function_temp,NULL);
+    }
     // Preserve the small-array SSA path. Large, indirectly indexed private
     // arrays use per-invocation scratch, never device or threadgroup memory.
     nir_lower_vars_to_scratch(b.shader,32,glsl_get_natural_size_align_bytes,

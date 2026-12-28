@@ -25,3 +25,283 @@ diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_
 +      if (alu->op == nir_op_ishl && src0.def->bit_size != src1.def->bit_size)
 +         return false;
        return nir_is_op_nuw(shader, range_ht, alu->op, src0, src1);
+diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
+--- a/src/util/register_allocate.c
++++ b/src/util/register_allocate.c
+@@ -1058,23 +1058,11 @@
+ static float
+ ra_get_spill_benefit(struct ra_graph *g, unsigned int n)
+ {
+-   float benefit = 0;
+-   int n_class = g->nodes[n].class;
+-
+-   /* Define the benefit of eliminating an interference between n, n2
+-    * through spilling as q(C, B) / p(C).  This is similar to the
+-    * "count number of edges" approach of traditional graph coloring,
+-    * but takes classes into account.
++   /* Edge insertion and removal already maintain this exact integer
++    * numerator. Divide once instead of walking every edge per candidate.
++    * This also removes accumulation-order noise in spill priorities.
+     */
+-   struct ra_list *adj = &g->nodes[n].adjacency;
+-   for (unsigned i = 0; i < adj->size; i++) {
+-      unsigned int n2 = adj->elems[i];
+-      unsigned int n2_class = g->nodes[n2].class;
+-      benefit += ((float)g->regs->classes[n_class]->q[n2_class] /
+-                  g->regs->classes[n_class]->p);
+-   }
+-
+-   return benefit;
++   return (float)g->nodes[n].q_total / g->regs->classes[g->nodes[n].class]->p;
+ }
+
+ float
+diff --git a/src/intel/compiler/brw/brw_reg_allocate.cpp b/src/intel/compiler/brw/brw_reg_allocate.cpp
+--- a/src/intel/compiler/brw/brw_reg_allocate.cpp
++++ b/src/intel/compiler/brw/brw_reg_allocate.cpp
+@@ -449,6 +449,15 @@
+    unsigned spill_scratch_base;
+    std::vector<spill_scratch_assignment> spill_scratch;
+
++   /* Original instructions stay in place. Spill messages reference only
++    * fresh temporaries, never another original VGRF. */
++   struct reference { bblock_t *block; brw_inst *inst; int ip; };
++   std::vector<std::vector<reference>> references;
++
++   /* Bounds over consecutive groups preserve original edge order. */
++   static constexpr unsigned group_size = 32;
++   std::vector<brw_range> bounds;
++
+    unsigned next_regs[ARRAY_SIZE(xe3_grf_region_offsets) - 1];
+ };
+
+@@ -508,16 +517,14 @@
+     * node's.  We only need to look at nodes below this one as the reflexivity
+     * of interference will take care of the rest.
+     */
+-   for (unsigned n2 = first_vgrf_node;
+-        n2 <= (unsigned)last_vgrf_node && n2 < node; n2++) {
+-      unsigned vgrf = n2 - first_vgrf_node;
+-
+-      /* Clip the ranges so the end of a live range can overlap with
+-       * the start of another live range.  See details in vgrfs_interfere().
+-       */
+-      if (overlaps(clip_end(live.vgrf_range[vgrf], 1),
+-                   clipped_ip_range))
+-         ra_add_node_interference(g, node, n2);
++   const unsigned limit = MIN2(node, first_spill_node) - first_vgrf_node;
++   for (unsigned base = 0; base < limit; base += group_size) {
++      if (!overlaps(bounds[base / group_size], clipped_ip_range))
++         continue;
++      for (unsigned v = base; v < MIN2(base + group_size, limit); v++) {
++         if (overlaps(clip_end(live.vgrf_range[v], 1), clipped_ip_range))
++            ra_add_node_interference(g, node, first_vgrf_node + v);
++      }
+    }
+ }
+
+@@ -877,6 +884,16 @@
+       ra_set_node_class(g, first_vgrf_node + i, reg_set->classes[size - 1]);
+    }
+
++   for (unsigned v = 0; v < fs->alloc.count; v++) {
++      const brw_range r = clip_end(live.vgrf_range[v], 1);
++      if (v % group_size == 0)
++         bounds.push_back(r);
++      else {
++         bounds.back().start = MIN2(bounds.back().start, r.start);
++         bounds.back().end = MAX2(bounds.back().end, r.end);
++      }
++   }
++
+    /* Add interference based on the live range of the register */
+    for (unsigned i = 0; i < fs->alloc.count; i++)
+       setup_live_interference(first_vgrf_node + i, live.vgrf_range[i]);
+@@ -1396,8 +1413,28 @@
+     * virtual grf of the same size.  For most instructions, though, we
+     * could just spill/unspill the GRF being accessed.
+     */
+-   int ip = 0;
+-   foreach_block_and_inst (block, brw_inst, inst, fs->cfg) {
++   if (references.empty()) {
++      references.resize(fs->alloc.count);
++      int ip = 0;
++      foreach_block_and_inst(block, brw_inst, inst, fs->cfg) {
++         auto record = [&](const brw_reg &reg) {
++            if (reg.file != VGRF)
++               return;
++            auto &refs = references[reg.nr];
++            if (refs.empty() || refs.back().ip != ip)
++               refs.push_back({block, inst, ip});
++         };
++         record(inst->dst);
++         for (unsigned i = 0; i < inst->sources; i++)
++            record(inst->src[i]);
++         ip++;
++      }
++      assert(ip == live_instr_count);
++   }
++   for (const auto &ref : references[spill_reg]) {
++      bblock_t *block = ref.block;
++      brw_inst *inst = ref.inst;
++      const int ip = ref.ip;
+       const brw_builder ibld = brw_builder(inst);
+       brw_exec_node *before = inst->prev;
+       brw_exec_node *after = inst->next;
+@@ -1540,18 +1577,7 @@
+       for (brw_inst *inst = (brw_inst *)before->next;
+            inst != after; inst = (brw_inst *)inst->next)
+          setup_inst_interference(inst);
+-
+-      /* We don't advance the ip for scratch read/write instructions
+-       * because we consider them to have the same ip as instruction we're
+-       * spilling around for the purposes of interference.  Also, we're
+-       * inserting spill instructions without re-running liveness analysis
+-       * and we don't want to mess up our IPs.
+-       */
+-      if (!_mesa_set_search(spill_insts, inst))
+-         ip++;
+-   }
+-
+-   assert(ip == live_instr_count);
++   }
+ }
+
+ bool
+diff --git a/src/intel/compiler/brw/brw_analysis_liveness.cpp b/src/intel/compiler/brw/brw_analysis_liveness.cpp
+--- a/src/intel/compiler/brw/brw_analysis_liveness.cpp
++++ b/src/intel/compiler/brw/brw_analysis_liveness.cpp
+@@ -121,73 +121,73 @@
+ void
+ brw_live_variables::compute_live_variables()
+ {
+-   bool cont = true;
+-
+-   /* Propagate defin and defout down the CFG to calculate the union of live
+-    * variables potentially defined along any possible control flow path.
+-    */
++   /* Monotone data flow. Visit every block once, then revisit only
++    * consumers whose input changed. A back edge (including a self edge)
++    * can dirty a block already processed in this sweep. */
++   bool *dirty = ralloc_array(mem_ctx, bool, cfg->num_blocks);
++   bool again;
++   memset(dirty, 1, cfg->num_blocks * sizeof(*dirty));
+    do {
+-      cont = false;
+-
++      again = false;
+       foreach_block (block, cfg) {
+-         const struct block_data *bd = &block_data[block->num];
+-
+-         brw_foreach_list_typed(bblock_link, child_link, link, &block->children) {
+-            struct block_data *child_bd = &block_data[child_link->block->num];
+-
++         if (!dirty[block->num])
++            continue;
++         dirty[block->num] = false;
++         const auto &bd = block_data[block->num];
++         brw_foreach_list_typed(bblock_link, edge, link, &block->children) {
++            const int next = edge->block->num;
++            auto &child = block_data[next];
++            BITSET_WORD changed = 0;
+             for (int i = 0; i < bitset_words; i++) {
+-               const BITSET_WORD new_def = bd->defout[i] & ~child_bd->defin[i];
+-               child_bd->defin[i] |= new_def;
+-               child_bd->defout[i] |= new_def;
+-               cont |= new_def;
++               const BITSET_WORD bits = bd.defout[i];
++               child.defin[i] |= bits;
++               changed |= bits & ~child.defout[i];
++               child.defout[i] |= bits;
+             }
+-         }
+-      }
+-   } while (cont);
+-
++            if (changed) {
++               dirty[next] = true;
++               again |= next <= block->num;
++            }
++         }
++      }
++   } while (again);
++
++   memset(dirty, 1, cfg->num_blocks * sizeof(*dirty));
+    do {
+-      cont = false;
+-
++      again = false;
+       foreach_block_reverse (block, cfg) {
+-         struct block_data *bd = &block_data[block->num];
+-
+-         /* Update liveout */
+-         brw_foreach_list_typed(bblock_link, child_link, link, &block->children) {
+-            struct block_data *child_bd = &block_data[child_link->block->num];
+-
+-            for (int i = 0; i < bitset_words; i++) {
+-               BITSET_WORD new_liveout = (child_bd->livein[i] &
+-                                          ~bd->liveout[i]);
+-               new_liveout &= bd->defout[i]; /* Screen off uses with no reaching def */
+-               if (new_liveout)
+-                  bd->liveout[i] |= new_liveout;
++         if (!dirty[block->num])
++            continue;
++         dirty[block->num] = false;
++         auto &bd = block_data[block->num];
++         brw_foreach_list_typed(bblock_link, edge, link, &block->children) {
++            const auto &child = block_data[edge->block->num];
++            for (int i = 0; i < bitset_words; i++)
++               bd.liveout[i] |= child.livein[i] & bd.defout[i];
++            bd.flag_liveout[0] |= child.flag_livein[0];
++         }
++
++         BITSET_WORD changed = 0;
++         for (int i = 0; i < bitset_words; i++) {
++            const BITSET_WORD bits =
++               (bd.use[i] | (bd.liveout[i] & ~bd.def[i])) & bd.defin[i];
++            changed |= bits & ~bd.livein[i];
++            bd.livein[i] |= bits;
++         }
++         const BITSET_WORD flags = bd.flag_use[0] |
++            (bd.flag_liveout[0] & ~bd.flag_def[0]);
++         changed |= flags & ~bd.flag_livein[0];
++         bd.flag_livein[0] |= flags;
++         if (changed) {
++            brw_foreach_list_typed(bblock_link, edge, link, &block->parents) {
++               const int prev = edge->block->num;
++               dirty[prev] = true;
++               again |= prev >= block->num;
+             }
+-            BITSET_WORD new_liveout = (child_bd->flag_livein[0] &
+-                                       ~bd->flag_liveout[0]);
+-            if (new_liveout)
+-               bd->flag_liveout[0] |= new_liveout;
+-         }
+-
+-         /* Update livein */
+-         for (int i = 0; i < bitset_words; i++) {
+-            BITSET_WORD new_livein = (bd->use[i] |
+-                                      (bd->liveout[i] &
+-                                       ~bd->def[i]));
+-            new_livein &= bd->defin[i]; /* Screen off uses with no reaching def */
+-            if (new_livein & ~bd->livein[i]) {
+-               bd->livein[i] |= new_livein;
+-               cont = true;
+-            }
+-         }
+-         BITSET_WORD new_livein = (bd->flag_use[0] |
+-                                   (bd->flag_liveout[0] &
+-                                    ~bd->flag_def[0]));
+-         if (new_livein & ~bd->flag_livein[0]) {
+-            bd->flag_livein[0] |= new_livein;
+-            cont = true;
+-         }
+-      }
+-   } while (cont);
++         }
++      }
++   } while (again);
++   ralloc_free(dirty);
+ }
+
+ /**

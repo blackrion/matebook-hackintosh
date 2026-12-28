@@ -1,0 +1,10 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+NM_VALIDATE=1
+source "$(dirname "$0")/stage1_common.sh"
+p="$out/profile"
+python3 native-metal/scripts/profile_mps.py "$b" "$p"
+clang "${flags[@]}" "${includes[@]}" -Inative-metal/{tests,compiler} native-metal/compiler/air_render.c \
+    "$p"/{air_to_intel,test_quartzcore_corpus}.c "$p"/*.o "${objs[@]}" "${libs[@]}" -o "$p/mps"
+NM_MPS=1 "$p/mps" /System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/*.framework/Resources/*.metallib

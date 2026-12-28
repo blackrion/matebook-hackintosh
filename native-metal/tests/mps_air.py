@@ -605,3 +605,47 @@ emit("fixed-textures", "", "", texture_array=(
     "[8 x i8 addrspace(1)*]*", "array<texture2d<half, sample>, 8>", 8, "sample"))
 emit("ref-textures", "", "", texture_array=(
     "i8 addrspace(1)**", "array_ref<texture2d<half, read>>", 1, "read"))
+
+# Gen8: propagation through a nested select and a helper parameter. The
+# same-signature wrapper cannot be a target of its own indirect dispatch.
+emit("nested-targets", """
+define internal void @left(i8 addrspace(1)* %a) {
+  store i8 1, i8 addrspace(1)* %a
+  ret void
+}
+define internal void @right(i8 addrspace(1)* %a) {
+  store i8 2, i8 addrspace(1)* %a
+  ret void
+}
+define internal void @invoke(i8 addrspace(1)* %a, void (i8 addrspace(1)*)* %fn) {
+  call void %fn(i8 addrspace(1)* %a)
+  ret void
+}
+define internal void @wrapper(i8 addrspace(1)* %a) {
+  %x = load i8, i8 addrspace(1)* %a
+  %cond = icmp eq i8 %x, 0
+  %alt = icmp eq i8 %x, 1
+  %one = select i1 %cond, void (i8 addrspace(1)*)* @left, void (i8 addrspace(1)*)* @right
+  %two = select i1 %alt, void (i8 addrspace(1)*)* @left, void (i8 addrspace(1)*)* %one
+  call void @invoke(i8 addrspace(1)* %a, void (i8 addrspace(1)*)* %two)
+  ret void
+}
+""", """
+  call void @wrapper(i8 addrspace(1)* %p)
+""")
+
+# Simultaneously live divergent values across an aliasing store. Exercise
+# spill selection, repeated operands and reloads, without a private array.
+loads = ["  %base = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*"]
+stores = []
+for j in range(160):
+    loads.extend([
+        f"  %idx{j} = add i32 %id, {j*64}",
+        f"  %ptr{j} = getelementptr i32, i32 addrspace(1)* %base, i32 %idx{j}",
+        f"  %val{j} = load i32, i32 addrspace(1)* %ptr{j}, align 4",
+    ])
+    stores.extend([
+        f"  %prod{j} = mul i32 %val{j}, %val{j}",
+        f"  store i32 %prod{j}, i32 addrspace(1)* %ptr{159-j}, align 4",
+    ])
+emit("spill-pressure", "", "\n".join(loads + stores))
