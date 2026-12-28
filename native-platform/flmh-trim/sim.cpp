@@ -21,13 +21,19 @@ void simulateService() {
     assert(b.temperature==2981 && b.rpm[0]==0 && b.rpm[1]==0x1234 && b.level==1);
     assert(!b.set(3) && !b.set(invalid) && !b.io.writes);
     for (unsigned i=0;i<100;++i) {
-        unsigned wanted=1+i%2;
+        unsigned wanted=i%3;
+        unsigned initial=b.io.writes;
+        unsigned old=b.level;
+        assert(b.set(wanted) && b.io.percent==50*wanted);
+        assert(b.io.writes==initial+(old!=wanted));
         assert(b.set(wanted));
         b.sleep();
         b.sleep();
         assert(!b.set(0) && b.temperature==invalid && b.level==invalid);
-        b.io.percent=0;
+        b.io.percent=50*((wanted+1)%3);
+        unsigned asleep=b.io.writes;
         b.wake();
+        assert(b.io.writes==asleep+1 && b.io.percent==50*wanted);
         assert(b.level==wanted && !b.restoreFailed);
         b.io.dk=i%2 ? 2330 : 3732;
         b.io.fail=8;
@@ -145,7 +151,16 @@ void simulateService() {
     failed.free();
     assert(service.start(&board) && service.valid && service.observedValue==80);
     assert(service.thermalDelta==25);
-    assert(service.setLevel(2)==0 && service.setLevel(3)==kIOReturnBadArgument);
+    auto &keyboard=static_cast<IOService &>(service).diag;
+    for (unsigned level:{0u,1u,2u}) {
+        assert(service.setLevel(level)==kIOReturnSuccess);
+        assert(keyboard.at("kbd_bl_level")==level && keyboard.at("acpi_kbd_bl_ok")==1);
+        service.setPowerState(0,&service);
+        assert(service.setLevel(0)==kIOReturnError);
+        service.setPowerState(1,&service);
+        assert(keyboard.at("kbd_bl_level")==level && !keyboard.at("failure"));
+    }
+    assert(service.setLevel(3)==kIOReturnBadArgument);
     assert(service.setPowerState(2,&service)==kIOReturnBadArgument);
     assert(service.setPowerState(0,&board)==kIOReturnBadArgument);
     auto update=[&]{ service.message(kIOPMMessageBatteryStatusHasChanged,&board,nullptr); };
