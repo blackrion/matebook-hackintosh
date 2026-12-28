@@ -169,10 +169,19 @@ class Staging(unittest.TestCase):
     def test_collision_and_version(self, _libraries):
         ident = "org.hacktion.XeFramebuffer"
         match = dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7d558086",
-                     CFBundleIdentifier=ident, IOClass="XeFramebuffer")
+                     CFBundleIdentifier=ident, IOClass="XeFramebuffer", IOMatchCategory="IOFramebuffer")
         info = dict(CFBundleIdentifier=ident, CFBundleExecutable="XeFramebuffer",
                     CFBundlePackageType="KEXT", IOKitPersonalities={"XeFramebuffer": match},
                     OSBundleLibraries={"com.apple.kpi.bsd": "25.6.0"})
+        for category in (None, "IOAccelerator"):
+            wrong = dict(match)
+            if category is None:
+                del wrong["IOMatchCategory"]
+            else:
+                wrong["IOMatchCategory"] = category
+            with self.assertRaisesRegex(ValueError, "unexpected PCI/ACPI match"):
+                stack.metadata("XeFramebuffer.kext", dict(info, IOKitPersonalities={"XeFramebuffer": wrong}),
+                               set(), set())
         matches = {("IOPCIDevice", "0x7d558086", "IOAccelerator")}
         stack.metadata("XeFramebuffer.kext", info, set(), matches)
         with self.assertRaisesRegex(ValueError, "duplicate match"):

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source native-platform/scripts/native_build.sh
 export PYTHONDONTWRITEBYTECODE=1
 mode=${1:---offline}
 [[ $# -le 1 && ( $mode == --offline || $mode == --live ) ]] || exit 64
@@ -10,7 +11,7 @@ mkdir -p "$root"
 out=$(mktemp -d "$root/gop.XXXXXXXX")
 echo "Evidence $out"
 python3 native-media/scripts/counters.py "$mode" >"$out/before"
-cc=(clang -arch x86_64 -std=c11 -g -Wall -Wextra -Werror)
+cc=(native_binary "$native_cc" -arch x86_64 -std=c11 -g -Wall -Wextra -Werror)
 v=native-media/vdbox
 a=native-media/avd_driver
 for variant in sanitize thread release; do
@@ -21,19 +22,23 @@ for variant in sanitize thread release; do
     esac
     dir="$out/$variant"
     mkdir "$dir"
-    "${cc[@]}" "${opts[@]}" "$v"/{dpb,test_dpb}.c -o "$dir/dpb"
-    "${cc[@]}" "${opts[@]}" "$v"/{dpb,gop,xe_lpm,hevc_hcp}.c \
+    native_queue "${cc[@]}" "${opts[@]}" "$v"/{dpb,test_dpb}.c -o "$dir/dpb"
+    native_queue "${cc[@]}" "${opts[@]}" "$v"/{dpb,gop,xe_lpm,hevc_hcp}.c \
         -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o "$dir/gop"
+done
+native_wait
+for variant in sanitize thread release; do
+    dir="$out/$variant"
     "$dir/dpb"
     "$dir/gop" | tee "$dir/result"
 done
 for tool in overlap large_mi; do
-    "${cc[@]}" -O2 -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi \
+    native_queue "${cc[@]}" -O2 -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi \
         -framework CoreFoundation -framework IOSurface -framework IOKit \
         "$a/$tool.c" "$a/transport.c" -o "$dir/$tool"
 done
-otool -L "$dir"/{gop,dpb,overlap,large_mi} | tee "$out/deps"
-if grep -Ei 'libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCompiler' "$out/deps"; then exit 1; fi
+native_wait
+native-media/scripts/audit_media.sh static "$out/" "$dir"/{gop,dpb,overlap,large_mi}
 for tool in dpb gop; do
     leaks --atExit -- "$dir/$tool" >"$out/$tool.leaks"
     grep '0 leaks for 0 total leaked bytes' "$out/$tool.leaks"

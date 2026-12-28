@@ -4,6 +4,7 @@
 set -euo pipefail
 [[ $# == 0 ]] || exit 2
 cd "$(dirname "$0")/.."
+export PATH="$PATH:$HOME/.local/bin"
 umask 077
 K=/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk/System/Library
 start=${FLMH_STAGE_ALLOW_START-0}

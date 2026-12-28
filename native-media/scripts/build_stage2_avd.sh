@@ -2,7 +2,14 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-if (( $# > 1 )) || [[ ${1:-} != "" && $1 != --offline ]]; then exit 64; fi
+source native-platform/scripts/native_build.sh
+modes=(sanitize thread release)
+(( $# <= 1 )) || exit 64
+case ${1:-} in
+    --fast) modes=(sanitize); set -- --offline ;;
+    --offline|"") ;;
+    *) exit 64 ;;
+esac
 root=/tmp/native-media-proto
 mkdir -p "$root"
 out=$(mktemp -d "$root/avd.XXXXXXXX")
@@ -10,11 +17,11 @@ echo "Evidence $out"
 python3 -B native-media/scripts/counters.py "${1:---live}" | tee "$out/before"
 src=native-media/avd_driver
 pack=(native-media/vdbox/{encode_pak,hevc_hcp,xe_lpm,av1_avp,vebox}.c)
-cc=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
+cc=(native_binary "$native_cc" -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
     -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi
     -framework CoreFoundation -framework IOSurface -framework IOKit)
 printf '%s\n' _AVD_CreateAVDAccelerator _AVD_DestroyAVDAccelerator > "$out/exports"
-for mode in sanitize thread release; do
+for mode in "${modes[@]}"; do
     echo "AVD build and test $mode"
     dir=$out/$mode
     bundle=$dir/XeVADriver.bundle
@@ -24,15 +31,16 @@ for mode in sanitize thread release; do
     if [[ $mode == sanitize ]]; then opts=(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer); fi
     if [[ $mode == thread ]]; then opts=(-O1 -fsanitize=thread -fno-omit-frame-pointer); fi
     replay=$dir/replay
-    factory=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
+    factory=(native_binary "$native_cc" -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
              -Imatebook14-native/tools/native-bringup/gva-abi "${opts[@]}")
-    "${factory[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" "$src/factory.c" -o "$bin"
-    "${factory[@]}" "$src/test_factory.c" -framework IOKit -o "$dir/factory"
-    "${cc[@]}" "${opts[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" \
+    native_queue "${factory[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" "$src/factory.c" -o "$bin"
+    native_queue "${factory[@]}" "$src/test_factory.c" -framework IOKit -o "$dir/factory"
+    native_queue "${cc[@]}" "${opts[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" \
         "$src/driver.c" "$src/transport.c" "${pack[@]}" -o "$replay"
+    native_queue "${cc[@]}" "${opts[@]}" "$src/test_avd_host.c" "${pack[@]}" -o "$dir/host"
+    native_wait
     codesign -s - "$replay"
     codesign --verify --strict "$replay"
-    "${cc[@]}" "${opts[@]}" "$src/test_avd_host.c" "${pack[@]}" -o "$dir/host"
     cp "$src/Info.plist" "$bundle/Contents/Info.plist"
     python3 -B native-media/abi/25G342/discovery.py "$bundle"
     plutil -lint "$bundle/Contents/Info.plist"
@@ -42,18 +50,16 @@ for mode in sanitize thread release; do
     nm -gjU "$bin" | LC_ALL=C sort > "$dir/exports"
     diff -u "$out/exports" "$dir/exports"
     nm -gjU "$replay" | LC_ALL=C sort | diff -u "$out/exports" -
+    native-media/scripts/audit_media.sh static "$dir/replay." "$replay"
+    native-media/scripts/audit_media.sh static "$dir/" "$bin"
     if [[ $mode == release ]]; then
-        otool -L "$replay" > "$dir/replay.deps"
-        nm -u "$replay" > "$dir/replay.imports"
-        otool -L "$bin" | tee "$dir/deps"
-        nm -u "$bin" > "$dir/imports"
         if tail -n +2 "$dir/deps" | grep -Ev '^[[:space:]]+/usr/lib/libSystem.B.dylib '; then exit 1; fi
         if tail -n +2 "$dir/replay.deps" | grep -Ev '^[[:space:]]+(/usr/lib/libSystem.B.dylib|/System/Library/Frameworks/(CoreFoundation|IOSurface|IOKit)\.framework/)'; then exit 1; fi
-        if grep -Ei 'libav(codec|util)|ffmpeg|vulkan|libanv|Metal|_MTL|LLVM|GPUCompiler' "$dir/imports" "$dir/replay.imports"; then exit 1; fi
     fi
     "$dir/factory" "$bin" | tee "$dir/discovery"
     "$dir/host" "$replay" | tee "$dir/offline"
 done
+if [[ $mode == sanitize ]]; then exit 0; fi
 leaks --atExit -- "$dir/factory" "$bin" > "$out/factory.leaks"
 grep '0 leaks for 0 total leaked bytes' "$out/factory.leaks"
 leaks --atExit -- "$dir/host" "$replay" > "$out/leaks"

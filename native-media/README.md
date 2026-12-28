@@ -1,5 +1,11 @@
 # Phase C5 · 普通 AVD 工厂与 B6 离线复验
 
+`native-media/scripts/build_stage2_media.sh --fast` 只做媒体宿主静态审计和 AVD 的 ASan/UBSan 离线验证。全套离线入口为 `native-media/scripts/verify_stage2l.sh --offline`，用 `MESA_SRC` 指定 Mesa 源码。
+
+下文返回 2 的记录对应旧版门禁。当前 `audit_media.sh` 独立检查直接链接和未定义符号，真机再对比空 IOKit 进程与媒体宿主的禁用映像。仅新增映像写入 `additional.hits` 并触发退出码 2。系统传递映射仍记录在两份 hits 中。运行 `native-media/scripts/test_audit_media.sh` 检查正反例。缺少 `dispatch_faults` 仍阻断真机验证。
+
+编译默认使用可用的 ccache，设置 `HACKTION_NO_CCACHE=1` 可关闭。并行度默认取活跃逻辑核数，最多 8 项，可用 `HACKTION_JOBS` 调低。
+
 运行 `native-media/scripts/stage_usb_media.sh`。脚本检查 [Info.plist](avd_driver/Info.plist)、
 签名、依赖、双导出和 B6 的普通输入，输出临时审查目录及 SHA256SUMS。
 [普通工厂](avd_driver/factory.c) 只链接 libSystem，未链接私有回放、设备传输或编解码器。

@@ -30,12 +30,11 @@ codesign -dv "$bundle" 2>signature.txt
 grep -Fx 'Signature=adhoc' signature.txt
 nm -gjU "$bin" | LC_ALL=C sort >exports.txt
 printf '%s\n' _AVD_CreateAVDAccelerator _AVD_DestroyAVDAccelerator | diff -u - exports.txt
-otool -L "$bin" | tee deps.txt
+"$repo/native-media/scripts/audit_media.sh" static ./ "$bin"
+mv deps deps.txt
+mv imports imports.txt
+rm audit
 diff -u <(tail -n +2 "$release/deps") <(tail -n +2 deps.txt)
-nm -u "$bin" >imports.txt
-if grep -Ei 'libav(codec|util|format)|ffmpeg|vulkan|libanv|Metal|_MTL|LLVM|GPUCompiler' deps.txt imports.txt; then
-    exit 1
-fi
 # B6 builds its probe at a relative path. Keep that output outside the checkout.
 probe=$(mktemp -d /tmp/va-contract.XXXXXXXX)
 mkdir -p "$probe/kext/build"

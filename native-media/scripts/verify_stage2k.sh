@@ -14,5 +14,5 @@ if [[ $mode == --offline ]]; then
     exec native-media/scripts/build_stage2_media.sh --offline
 fi
 native-media/scripts/build_stage2_avd.sh
-# Propagate the strict audit status, including an OS-only match.
+# Propagate the strict audit status, including additional forbidden mappings.
 exec native-media/scripts/build_stage2_media.sh

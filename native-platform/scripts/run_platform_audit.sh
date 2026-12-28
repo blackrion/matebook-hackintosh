@@ -22,7 +22,8 @@ audit_python native-platform/usb_manifest/verify_stack_bundle.py > "$out/NATIVE_
 audit_python native-platform/power/idle_window.py --run-dir "$out"
 audit_python native-platform/power/power_audit.py > "$out/power.json"
 audit_python native-platform/peripherals/hw_inventory.py > "$out/hardware.json"
-xcrun clang -std=c11 -Wall -Wextra -Werror native-platform/audio/audio_bench.c \
+source native-platform/scripts/native_build.sh
+native_binary "$native_cc" -std=c11 -Wall -Wextra -Werror native-platform/audio/audio_bench.c \
     -framework CoreAudio -framework CoreFoundation -o "$out/audio_bench"
 "$out/audio_bench" > "$out/audio_bench.json"
 audit_python native-platform/io/io_probe.py > "$out/io.json"

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source native-platform/scripts/native_build.sh
 mode=${1:---offline}
 [[ $# -le 1 && ( $mode == --offline || $mode == --bind ) ]] || exit 64
 export PYTHONDONTWRITEBYTECODE=1
@@ -9,11 +10,12 @@ mkdir -p /tmp/native-media-proto
 out=$(mktemp -d /tmp/native-media-proto/c2.XXXXXXXX)
 echo "Evidence $out"
 python3 native-media/scripts/counters.py "$mode" >"$out/before"
-cc=(clang -arch x86_64 -std=c11 -g -Wall -Wextra -Werror)
+cc=(native_binary "$native_cc" -arch x86_64 -std=c11 -g -Wall -Wextra -Werror)
 v=native-media/vdbox
 a=native-media/avd_driver
-"${cc[@]}" "$v"/{test_c1,xe_lpm}.c -o "$out/c1"
-"${cc[@]}" "$v/frame.c" -o "$out/frame"
+native_queue "${cc[@]}" "$v"/{test_c1,xe_lpm}.c -o "$out/c1"
+native_queue "${cc[@]}" "$v/frame.c" -o "$out/frame"
+native_wait
 "$out/c1" >"$out/c1.bin"
 "$out/frame" >"$out/frame.264"
 shasum -a 256 -c - <<HASH
@@ -23,9 +25,10 @@ HASH
 cc+=(-DXE_C2_BIND_ONLY -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi
     -framework CoreFoundation -framework IOKit "$a"/{c2,transport}.c)
 args=("$out/c1.bin" "$out/frame.264")
-"${cc[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -o "$out/sanitize"
+native_queue "${cc[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -o "$out/sanitize"
+native_queue "${cc[@]}" -O2 -o "$out/check"
+native_wait
 "$out/sanitize" --offline "${args[@]}"
-"${cc[@]}" -O2 -o "$out/check"
 leaks --atExit -- "$out/check" --offline "${args[@]}" >"$out/leaks"
 grep '0 leaks for 0 total leaked bytes' "$out/leaks"
 if [[ $mode == --bind ]]; then

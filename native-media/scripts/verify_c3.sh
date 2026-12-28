@@ -3,6 +3,7 @@
 # Offline packer differential only. No device access or submission.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source native-platform/scripts/native_build.sh
 export PYTHONDONTWRITEBYTECODE=1
 mesa=${MESA_SRC:-/tmp/mesa-brw-src}
 gen=$mesa/src/intel/genxml
@@ -15,13 +16,14 @@ python3 "$gen/gen_pack_header.py" --engines video --pack \
     --include-symbols MFX_PIPE_BUF_ADDR_STATE,MEMORYADDRESSATTRIBUTES,HEVC_ARBITRATION_PRIORITY \
     "$gen/gen125.xml" >"$out/pack.h"
 san=(-arch x86_64 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
-clang "${san[@]}" -std=c11 -I"$out" -I"$mesa/src" -I"$mesa/include" -I"$gen" \
+native_queue native_binary "$native_cc" "${san[@]}" -std=c11 -I"$out" -I"$mesa/src" -I"$mesa/include" -I"$gen" \
     native-media/vdbox/mesa_dw51.c -o "$out/mesa"
 touch "$out/mos_utilities.h"
-clang++ "${san[@]}" -std=c++17 -I"$out" -isystem "$agnostic/common/hw" \
+native_queue native_binary "$native_cxx" "${san[@]}" -std=c++17 -I"$out" -isystem "$agnostic/common/hw" \
     -isystem "$agnostic/common/shared/classtrace" \
     -isystem "$agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox" \
     native-media/vdbox/intel_dw51.cpp -o "$out/intel"
+native_wait
 "$out/mesa" >"$out/mesa.words"
 "$out/intel" >"$out/intel.words"
 cmp "$out/mesa.words" "$out/intel.words"

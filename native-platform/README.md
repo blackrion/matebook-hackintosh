@@ -1,5 +1,9 @@
 # FLMH 整机审计与 Phase D6 隔离实验 · Stage 3h / 4f / 5d / 6d
 
+`native-platform/flmh-trim/build.sh --fast` 只验证 START=1、ASan/UBSan、签名和 KDK ABI，不发布审查包。无参构建保留双模式、TSan、leaks 和 SHA-256 校验。
+
+编译默认使用可用的 ccache，设置 `HACKTION_NO_CCACHE=1` 可关闭。并行度默认取活跃逻辑核数，最多 8 项，可用 `HACKTION_JOBS` 调低。
+
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
 
 [25G342 原生电源与调度实证](docs/NATIVE_POWER_SCHED_25G342.md) 记录 KDK、实机观测、历史基线和未证实项。

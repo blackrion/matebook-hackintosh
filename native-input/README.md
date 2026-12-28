@@ -113,6 +113,10 @@ MtAdapter 在内核过滤打字时新增的触点和低置信度接触后直接�
 
 ## 复验
 
+`native-input/scripts/verify_input.sh --fast` 只构建 START=1，保留 KDK ABI、虚表和三组 ASan/UBSan 测试。打包始终运行全套验证。
+
+编译默认使用可用的 ccache，设置 `HACKTION_NO_CCACHE=1` 可关闭。并行度默认取活跃逻辑核数，最多 8 项，可用 `HACKTION_JOBS` 调低。
+
 从仓库根目录运行。产物分别位于 native-input/build/start-0 和 start-1。
 
 ```sh

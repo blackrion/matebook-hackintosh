@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from usb_manifest import stage_tier3_usb as stage
-from usb_manifest.verify_stack_bundle import MEDIA
+from usb_manifest.verify_stack_bundle import MEDIA, manifest
 
 tier1, tier2 = stage.tier1, stage.tier2
 
@@ -77,6 +77,19 @@ class Stage(unittest.TestCase):
             mock = patch.object(obj, key, value)
             mock.start()
             self.addCleanup(mock.stop)
+
+    def test_media_factory_evidence_is_required_and_hashed(self):
+        manifest(self.media, "media")
+        for name in ("factory.txt", "contract.txt"):
+            path = self.media/name
+            original = path.read_bytes()
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                manifest(self.media, "media")
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing package files"):
+                manifest(self.media, "media")
+            path.write_bytes(original)
 
     def change(self, name, **updates):
         path = self.graphics/(name+".kext")/"Contents/Info.plist"
