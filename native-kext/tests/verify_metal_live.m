@@ -272,6 +272,38 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 #include "Wave21.inc"
 #include "Reflected.inc"
 
+// Isolate deliberate misuse from the normal Metal lifecycle. The prototype
+// must reject both overlapping encoders and a commit with an open encoder.
+static int rejectionTests(id<MTLCommandQueue> q) {
+    id<MTLCommandBuffer> bad = [q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [bad computeCommandEncoder];
+    [e setBuffer:nil offset:NSUIntegerMax atIndex:3];
+    [e endEncoding];
+    [bad commit];
+    CHECK(bad.status == MTLCommandBufferStatusError);
+    CHECK(![bad computeCommandEncoder]);
+    id<MTLCommandBuffer> unfinished = [q commandBuffer];
+    id<MTLComputeCommandEncoder> active = [unfinished computeCommandEncoder];
+    CHECK(active && ![unfinished computeCommandEncoder]);
+    [active endEncoding];
+    [unfinished commit];
+    [unfinished waitUntilCompleted];
+    CHECK(unfinished.status == MTLCommandBufferStatusError);
+
+    id<MTLCommandBuffer> open = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [open blitCommandEncoder];
+    CHECK(blit && open.status == MTLCommandBufferStatusNotEnqueued);
+    __block unsigned calls = 0;
+    [open addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; calls++; }];
+    [open commit];
+    CHECK(open.status == MTLCommandBufferStatusError && open.error);
+    [blit endEncoding];
+    [open commit];
+    [open waitUntilCompleted];
+    CHECK(calls == 1 && open.status == MTLCommandBufferStatusError);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4 && !strcmp(argv[1], "consume")) {
@@ -281,15 +313,17 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        NSArray *stages=@[@"reflected",@"nv12",@"p010",@"column",@"visible",@"graph",@"async",@"offline",@"archive-build",@"archive-check",@"archive",@"ci-chain",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
+        NSArray *stages=@[@"reject",@"reflected",@"nv12",@"p010",@"column",@"visible",@"graph",@"async",@"offline",@"archive-build",@"archive-check",@"archive",@"ci-chain",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
                            @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"relay",@"mrt",@"slm",@"storage",@"sky"];
         CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
-        BOOL live = strcmp(argv[2],"offline") && strcmp(argv[2],"archive-build") && strcmp(argv[2],"archive-check");
+        BOOL live = strcmp(argv[2],"reject") && strcmp(argv[2],"offline") && strcmp(argv[2],"archive-build") && strcmp(argv[2],"archive-check");
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         CHECK([bundle load]);
         id<MTLDevice> d = [(Class<XeDeviceFactory>)bundle.principalClass xeDeviceWithLiveTransport:live];
         CHECK(d);
         id<MTLCommandQueue> q = [d newCommandQueue];
+        CHECK(q);
+        if (!strcmp(argv[2],"reject")) return rejectionTests(q);
         if (!strcmp(argv[2],"reflected")) {
             CHECK(getenv("XE_REFLECT_TAG"));
             for (unsigned n=0;n<6;n++) @autoreleasepool {
@@ -316,20 +350,7 @@ int main(int argc, char **argv) {
         if (!live || !strcmp(argv[2],"indirect")) CHECK(!layered(d,q,nil,live,YES));
         if (!live || !strcmp(argv[2],"heap")) CHECK(!heapTest(d,q,live));
         CHECK(q && ![d newBufferWithLength:0 options:0]);
-        id<MTLCommandBuffer> bad = [q commandBuffer];
-        id<MTLComputeCommandEncoder> e = [bad computeCommandEncoder];
-        [e setBuffer:nil offset:NSUIntegerMax atIndex:3];
-        [e endEncoding];
-        [bad commit];
-        CHECK(bad.status == MTLCommandBufferStatusError);
-        CHECK(![bad computeCommandEncoder]);
-        id<MTLCommandBuffer> unfinished = [q commandBuffer];
-        id<MTLComputeCommandEncoder> active = [unfinished computeCommandEncoder];
-        CHECK(active && ![unfinished computeCommandEncoder]);
-        [unfinished commit];
-        [active endEncoding];
-        [unfinished waitUntilCompleted];
-        CHECK(unfinished.status == MTLCommandBufferStatusError);
+        if (live) CHECK(!rejectionTests(q));
         if (!live || !strcmp(argv[2],"msaa")) CHECK(!edgeGlass(d,q,live,NO,NO));
         if (!live || !strcmp(argv[2],"glass")) CHECK(!edgeGlass(d,q,live,YES,NO));
         if (!live || !strcmp(argv[2],"simd16")) CHECK(!simdgroup(d,q,live,16));

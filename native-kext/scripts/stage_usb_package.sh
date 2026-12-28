@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Offline only. No device enumeration, installation or boot configuration.
 set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
 umask 077
 cd "$(dirname "$0")/.."
 K=/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk
@@ -12,7 +13,9 @@ case "$mode" in
     1) build=build/isolated; out=/tmp/native-kext-usb-stage-isolated ;;
     *) echo "XE_STAGE_ALLOW_START must be 0 or 1" >&2; exit 2 ;;
 esac
-tmp=$(mktemp -d /tmp/native-kext-usb-stage.XXXXXXXX)
+# The main gate audits disposable copies without publishing over standalone packages.
+if [[ -n ${XE_REVIEW_DIR:-} ]]; then out="$XE_REVIEW_DIR/review-$mode"; fi
+tmp=$(mktemp -d "${XE_REVIEW_DIR:-/tmp}/native-kext-usb-stage.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 for item in XeGraphics.kext XeFramebuffer.kext XeMTLDriver.bundle; do
     src="$build/$item"

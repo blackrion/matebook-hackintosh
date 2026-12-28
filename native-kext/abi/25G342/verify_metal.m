@@ -181,6 +181,14 @@ int main(int argc, const char **argv) {
             printf("%s: DSC hierarchy, size and required instance selectors verified\n", class_getName(cls));
         }
         // Check the actual prototype selectors against Metal as well as the DSC probes above.
+        Protocol *textureImpl = NSProtocolFromString(@"MTLTextureImplementation");
+        Class texture = NSClassFromString(@"XeMTLTexture");
+        CHECK(textureImpl && texture && class_conformsToProtocol(texture, textureImpl));
+        SEL formatted = NSSelectorFromString(@"formattedDescription:");
+        Method description = class_getInstanceMethod(texture, formatted);
+        struct objc_method_description spec = protocol_getMethodDescription(textureImpl, formatted, YES, YES);
+        CHECK(description && spec.types && !strcmp(spec.types, "@24@0:8Q16") &&
+              !strcmp(spec.types, method_getTypeEncoding(description)));
         NSDictionary *subset = @{
             @"MTLDevice": @[@"supportsTextureSampleCount:", @"newSamplerStateWithDescriptor:", @"newTextureWithDescriptor:", @"newBufferWithLength:options:", @"newTextureWithDescriptor:iosurface:plane:",
                             @"newCommandQueue", @"newLibraryWithData:error:", @"newFence",
@@ -188,7 +196,7 @@ int main(int argc, const char **argv) {
                             @"newRenderPipelineStateWithDescriptor:completionHandler:",
                             @"newComputePipelineStateWithFunction:error:", @"newRenderPipelineStateWithDescriptor:error:"],
             @"MTLCommandQueue": @[@"commandBuffer"],
-            @"MTLCommandBuffer": @[@"computeCommandEncoder", @"renderCommandEncoderWithDescriptor:",
+            @"MTLCommandBuffer": @[@"blitCommandEncoder", @"computeCommandEncoder", @"renderCommandEncoderWithDescriptor:",
                                    @"commit", @"waitUntilCompleted", @"status", @"error"],
             @"MTLArgumentEncoder": @[@"setArgumentBuffer:offset:", @"setBuffer:offset:atIndex:", @"constantDataAtIndex:", @"encodedLength", @"alignment"],
             @"MTLBuffer": @[@"contents", @"length"],

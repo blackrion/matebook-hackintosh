@@ -50,7 +50,12 @@
 @end
 @implementation XeMTLSamplerState
 @end
-@interface XeMTLTexture : XeAllocation
+// 25G342 render-pass attachments require this implementation protocol.
+// Its directly declared selector has encoding @24@0:8Q16 in the DSC.
+@protocol MTLTextureImplementation
+- (NSString *)formattedDescription:(NSUInteger)indent;
+@end
+@interface XeMTLTexture : XeAllocation <MTLTextureImplementation>
 @property void *linear;
 @property NSMutableData *rgba, *z;
 @property NSUInteger side, plane, pitch, planeOffset;
@@ -79,6 +84,11 @@
 
 #include "Arguments.inc"
 @implementation XeMTLTexture
+- (NSString *)formattedDescription:(NSUInteger)indent {
+    return [NSString stringWithFormat:@"%*s<XeMTLTexture %lux%lux%lu format=%lu samples=%lu>",
+            (int)MIN(indent, 128u), "", self.width, self.height, self.depth,
+            self.pixelFormat, self.sampleCount];
+}
 
 - (void)transfer:(void *)ptr row:(NSUInteger)stride region:(MTLRegion)r level:(NSUInteger)level
            slice:(NSUInteger)slice image:(NSUInteger)image write:(BOOL)write {
@@ -548,6 +558,11 @@
 }
 - (void)commit {
     @synchronized(self) {
+        // Offline objects do not pass through Apple's debug queue proxy.
+        // Diagnose API ordering separately from expected transport errors.
+        if ((_active || _result) && getenv("XE_CHECK_COMMAND_ORDER"))
+            NSLog(@"XeMTL: commit with %@, status=%lu", _active ? @"open encoder" : @"prior submission",
+                  (unsigned long)_result);
         if (_result) return;
         BOOL (^operation)(const XeTransport *) = _operation;
         _operation = nil;
@@ -579,6 +594,14 @@
 - (CFTimeInterval)GPUStartTime { return self.timing.gpuStart; }
 - (CFTimeInterval)GPUEndTime { return self.timing.gpuEnd; }
 - (void)waitUntilCompleted {
+    // Pair with commit's lock so a waiter cannot observe the status before
+    // dispatch_group_async has enrolled the completion handlers.
+    @synchronized(self) {
+        if (_result == MTLCommandBufferStatusNotEnqueued) {
+            if (getenv("XE_CHECK_COMMAND_ORDER")) NSLog(@"XeMTL: wait before submission");
+            return;
+        }
+    }
     dispatch_group_wait(_completion, DISPATCH_TIME_FOREVER);
 }
 - (MTLCommandBufferStatus)status {

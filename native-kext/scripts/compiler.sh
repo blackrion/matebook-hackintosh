@@ -57,7 +57,7 @@ if ! mesa_ready; then
         -Dperfetto=false -Dbuild-tests=false -Dxmlconfig=disabled -Dexpat=disabled \
         -Dspirv-tools=disabled -Dzstd=disabled -Dzlib=enabled
     fi
-    ninja -C "$b" -j "${JOBS:-6}" src/intel/genxml/gen125_pack.h "${targets[@]}"
+    ninja -C "$b" -j "$jobs_limit" src/intel/genxml/gen125_pack.h "${targets[@]}"
 fi
 echo "Mesa BRW: $b"
 python3 - "$b" > build/mesa.rsp <<'PY'
@@ -83,21 +83,24 @@ objects=()
 compiler_sources=(air/metallib air/air_bc compiler/air_to_intel compiler/air_render compiler/isa_cache xe_submit/generic_encoder)
 for src in "${compiler_sources[@]}"; do
     obj=build/${src##*/}.o
-    xcrun clang "${flags[@]}" -std=c11 -isystem ../intelxe-mtl/kernel/IntelXe/uapi "${includes[@]}" -c "../native-metal/$src.c" -o "$obj"
+    spawn "${compile_c[@]}" "${flags[@]}" -std=c11 -isystem ../intelxe-mtl/kernel/IntelXe/uapi "${includes[@]}" -c "../native-metal/$src.c" -o "$obj"
     objects+=("$obj")
 done
-for name in vec_add tri_render tex_blend compositor primitives slm_reduce write_2d hdr_mipmap atomic_hist stencil_mask msaa4x simdgroup_ops func_const tex_array volume dispatch; do
-    xcrun -sdk macosx metal -c "../native-metal/tests/$name.metal" -o "build/$name.air"
+shader() {
+    local name=$1 path=$2
+    shift 2
+    xcrun -sdk macosx metal "$@" -c "$path" -o "build/$name.air"
     xcrun -sdk macosx metallib "build/$name.air" -o "build/$name.metallib"
+}
+for name in vec_add tri_render tex_blend compositor primitives slm_reduce write_2d hdr_mipmap atomic_hist stencil_mask msaa4x simdgroup_ops func_const tex_array volume dispatch; do
+    spawn shader "$name" "../native-metal/tests/$name.metal"
 done
-xcrun -sdk macosx metal -Wall -Wextra -Werror -c tests/graph.metal -o build/graph.air
-xcrun -sdk macosx metallib build/graph.air -o build/graph.metallib
+spawn shader graph tests/graph.metal -Wall -Wextra -Werror
 for ten in 0 1; do
-    xcrun -sdk macosx metal -Wall -Wextra -Werror -DP010=$ten -c ../native-metal/tests/yuv.metal -o build/yuv$ten.air
-    xcrun -sdk macosx metallib build/yuv$ten.air -o build/yuv$ten.metallib
+    spawn shader "yuv$ten" ../native-metal/tests/yuv.metal -Wall -Wextra -Werror -DP010=$ten
 done
 export XE_REFLECT_TAG="xe_${RANDOM}_$$_"
 sed -E "s/ (weighted|channels|project|overlay|planes|split)\(/ ${XE_REFLECT_TAG}\1(/" \
     ../native-metal/tests/generic.metal > build/generic.metal
-xcrun -sdk macosx metal -Wall -Wextra -Werror -c build/generic.metal -o build/generic.air
-xcrun -sdk macosx metallib build/generic.air -o build/generic.metallib
+spawn shader generic build/generic.metal -Wall -Wextra -Werror
+drain

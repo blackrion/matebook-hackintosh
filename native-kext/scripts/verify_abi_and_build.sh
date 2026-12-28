@@ -2,6 +2,16 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/build_common.sh
+mode_host=full
+case "$#:${1:-}" in
+    0:) ;;
+    1:--fast)
+        [[ ${XE_METAL_LIVE:-0} == 0 ]] || { echo "--fast is offline only" >&2; exit 2; }
+        mode_host=fast
+        echo "FAST offline subset only, ineligible for signoff" ;;
+    *) echo "usage: $0 [--fast]" >&2; exit 2 ;;
+esac
 K=/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk
 [[ $(sw_vers -buildVersion) == 25G342 && $(uname -m) == x86_64 &&
    $(plutil -extract ProductBuildVersion raw "$K/System/Library/CoreServices/SystemVersion.plist") == 25G342 ]] ||
@@ -24,11 +34,11 @@ if len(data) != 320320 or hashlib.sha256(data).hexdigest() != expected:
 pathlib.Path("build/mtl_css.inc").write_text("\n".join(
     ",".join(map(str, data[i:i+32])) + "," for i in range(0,len(data),32)))
 END
-sdk=$(xcrun --show-sdk-path)
+sdk=$SDKROOT
 flags=(-arch x86_64 -Wall -Wextra -Werror -O2)
 kernel_flags=( "${flags[@]}" -std=c++17 -mkernel -fapple-kext -fno-exceptions -fno-rtti \
         -DKERNEL -nostdinc -isystem "$sdk/System/Library/Frameworks/Kernel.framework/Headers" \
-        -isystem "$(clang -print-resource-dir)/include" -Iabi/25G342)
+        -isystem "$("$cc" -print-resource-dir)/include" -Iabi/25G342)
 python3 -B tests/va_contract.py
 va=$(python3 -B scripts/va_contract.py)
 for mode in 0 1; do
@@ -40,96 +50,50 @@ for mode in 0 1; do
     echo "XE_ALLOW_LIVE_HW_START=$mode"
     for n in XeGraphics XeFramebuffer; do
         for file in "$n"/{core,hw}/*.cpp; do
-            xcrun clang++ "${kernel_flags[@]}" -DXE_ALLOW_LIVE_HW_START=$mode -c "$file" -o "$out/$(basename "$file" .cpp).o"
+            spawn "${compile_cpp[@]}" "${kernel_flags[@]}" -DXE_ALLOW_LIVE_HW_START=$mode -c "$file" -o "$out/$(basename "$file" .cpp).o"
         done
-        xcrun clang++ "${kernel_flags[@]}" -DXE_ALLOW_LIVE_HW_START=$mode "${leaf[@]}" -S "$n/$n.cpp" -o "$out/$n.s"
+        spawn "$cxx" "${kernel_flags[@]}" -DXE_ALLOW_LIVE_HW_START=$mode "${leaf[@]}" -S "$n/$n.cpp" -o "$out/$n.s"
     done
+    drain
     python3 -B abi/25G342/verify.py "$K" "$out"
 done
-xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -c XeMTLDriver/IOAccel.c -o build/test-io.o
-for suite in counters core power sync hardware lifecycle connections callbacks bringup display aux; do
-    xcrun clang++ "${flags[@]}" -std=c++17 -DXE_ALLOW_LIVE_HW_START=1 -fsanitize=address,undefined -fno-sanitize-recover=all \
-        -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp build/test-io.o -framework IOKit -o "build/$suite-tests"
-    if [[ ( $suite == display || $suite == aux ) && -n ${XE_PANEL_EDID:-} ]]; then
-        "build/$suite-tests" "$XE_PANEL_EDID"
-    elif [[ $suite == bringup && -n ${XE_GUC_CSS:-} ]]; then
-        expected=$(awk '/i915\/mtl_guc_70.bin/{print $1}' ../intelxe-mtl/firmware/probe-guc.sha256)
-        [[ $(shasum -a 256 "$XE_GUC_CSS" | cut -d' ' -f1) == "$expected" ]]
-        "build/$suite-tests" "$XE_GUC_CSS"
-    else
-        "build/$suite-tests"
-    fi
-done
-xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
-    tests/ioaccel.c XeMTLDriver/IOAccel.c -framework IOKit -o build/ioaccel-tests
-build/ioaccel-tests
-# ASan and TSan require separate executables.
-xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=thread tests/counters.cpp \
-    XeGraphics/core/Counters.cpp XeFramebuffer/core/FbCounters.cpp -o build/counters-tsan
-build/counters-tsan
-
-dual=(tests/dual.cpp XeFramebuffer/core/{Display,DualDisplay,FbCounters}.cpp)
-for san in address,undefined thread; do
-    xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize="$san" -fno-sanitize-recover=all "${dual[@]}" -o "build/dual-$san"
-    "build/dual-$san"
-done
-xcrun clang++ "${flags[@]}" -std=c++17 "${dual[@]}" -o build/dual-leaks
-leaks --atExit -- build/dual-leaks > build/dual-leaks.log 2>&1 || { cat build/dual-leaks.log; exit 1; }
-grep -F '0 leaks for 0 total leaked bytes.' build/dual-leaks.log
-
-# Apple's ASan runtime lacks LeakSanitizer. Check the same fixture with
-# the system allocator, without ASan interposition.
-xcrun clang++ "${flags[@]}" -std=c++17 tests/connections.cpp XeGraphics/{core,hw}/*.cpp \
-    XeFramebuffer/{core,hw}/*.cpp -o build/connections-leaks
-leaks --atExit -- build/connections-leaks > build/leaks.log 2>&1 || { cat build/leaks.log; exit 1; }
-grep -F '0 leaks for 0 total leaked bytes.' build/leaks.log
-xcrun clang++ "${flags[@]}" -std=c++17 -DXE_ALLOW_LIVE_HW_START=1 tests/bringup.cpp XeGraphics/{core,hw}/*.cpp \
-    XeFramebuffer/{core,hw}/*.cpp -o build/bringup-leaks
-xcrun clang++ "${flags[@]}" -std=c++17 -DXE_ALLOW_LIVE_HW_START=1 -fsanitize=thread tests/bringup.cpp XeGraphics/{core,hw}/*.cpp \
-    XeFramebuffer/{core,hw}/*.cpp -o build/bringup-tsan
-build/bringup-tsan "$XE_GUC_CSS"
-leaks --atExit -- build/bringup-leaks "$XE_GUC_CSS" > build/bringup-leaks.log 2>&1 || { cat build/bringup-leaks.log; exit 1; }
-grep -F '0 leaks for 0 total leaked bytes.' build/bringup-leaks.log
-
-xcrun clang++ "${flags[@]}" -std=c++17 tests/display.cpp XeFramebuffer/core/{ColorPipeline,Display,EdidAndPower}.cpp -o build/display-leaks
-leaks --atExit -- build/display-leaks > build/display-leaks.log 2>&1 || { cat build/display-leaks.log; exit 1; }
-grep -F '0 leaks for 0 total leaked bytes.' build/display-leaks.log
-
+export XE_GUC_CSS
+expected=$(awk '/i915\/mtl_guc_70.bin/{print $1}' ../intelxe-mtl/firmware/probe-guc.sha256)
+[[ $(shasum -a 256 "$XE_GUC_CSS" | cut -d' ' -f1) == "$expected" ]]
+host_tests "$mode_host"
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
-source scripts/check_surfaces.sh
-source scripts/check_scheduler.sh
-bash scripts/check_binding.sh
-source scripts/check_joint.sh
 source scripts/compiler.sh
 xxd -i < build/msaa4x.metallib > build/resolve.inc
-xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
+spawn "${compile_c[@]}" "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
     -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
-xcrun clang "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
+spawn "${compile_c[@]}" "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
 for layout in HDR Quartz MSAA GLASS VOLUME GRAPH; do
-    xcrun clang "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
+    spawn "${compile_c[@]}" "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
         "-DNM_$layout" -c XeMTLDriver/Quad.c -o "build/$layout.o"
     objects+=("build/$layout.o")
 done
+spawn "${compile_c[@]}" "${flags[@]}" -fobjc-arc "${includes[@]}" -Ibuild -c XeMTLDriver/XeMTLDevice.m -o build/XeMTLDevice.o
+drain
 objects+=(build/XeTransport.o build/IOAccel.o)
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
 mkdir -p "$(dirname "$bin")"
 cp XeMTLDriver/Info.plist "$bundle/Contents/"
-xcrun clang "${flags[@]}" -fobjc-arc -bundle "${includes[@]}" -Ibuild XeMTLDriver/XeMTLDevice.m "${objects[@]}" "${libs[@]}" -Wl,-dead_strip \
+"$cc" "${flags[@]}" -fobjc-arc -bundle build/XeMTLDevice.o "${objects[@]}" "${libs[@]}" -Wl,-dead_strip \
     -framework Metal -framework Foundation -framework IOSurface -framework IOKit -o "$bin"
 codesign --force --sign - "$bundle"
 codesign -dv "$bundle"
 codesign --verify --strict "$bundle"
 source scripts/check_metal.sh
-source scripts/check_gen4.sh
-xcrun clang "${flags[@]}" -fobjc-arc abi/25G342/verify_metal.m \
+if [[ $mode_host == full ]]; then source scripts/check_gen4.sh; fi
+"${compile_c[@]}" "${flags[@]}" -fobjc-arc -c abi/25G342/verify_metal.m -o build/verify_metal.o
+"$cc" "${flags[@]}" -fobjc-arc build/verify_metal.o \
     -framework Foundation -framework Metal -o build/verify_metal
 # Fresh private directory so first compilation and cross-process reuse
 # are both observable even on a machine that has run this gate before.
 export XE_ISA_CACHE_DIR
 XE_ISA_CACHE_DIR=$(mktemp -d "$PWD/build/cache.XXXXXXXX")
-trap 'rm -rf "$XE_ISA_CACHE_DIR"' EXIT
+trap 'cleanup_jobs; rm -rf "$XE_ISA_CACHE_DIR"' EXIT
 build/verify_metal "$bundle" 25G342 | tee build/cold.log
 build/verify_metal "$bundle" 25G342 > build/disk.log
 grep -q 'Compute ISA source=0' build/cold.log
@@ -148,8 +112,10 @@ expect_failure 64
 expect_failure 64 "" 25G342
 expect_failure 65 "$bundle" 25G341
 echo "Invalid arguments and wrong system build rejected"
-xcrun clang "${flags[@]}" -fobjc-arc tests/verify_metal_live.m \
+"${compile_c[@]}" "${flags[@]}" -fobjc-arc -c tests/verify_metal_live.m -o build/verify_metal_live.o
+"$cc" "${flags[@]}" -fobjc-arc build/verify_metal_live.o \
     -framework Foundation -framework Metal -framework IOSurface -o build/verify_metal_live
+build/verify_metal_live "$bundle" reject
 build/verify_metal_live "$bundle" offline | tee build/advanced-cold.log
 # A second process must restore the additional linked pairs and all walkers.
 build/verify_metal_live "$bundle" offline > build/advanced-hot.log
@@ -170,9 +136,17 @@ grep -q 'Render ISA source=archive' build/archive-check.log
 if grep -E 'Compute ISA source=|Render ISA source=(disk|compiled)' build/archive-check.log; then exit 1; fi
 test -z "$(ls -A "$XE_ISA_CACHE_DIR/strict")"
 
+source scripts/check_validation.sh
+if [[ $mode_host == full ]]; then
+    for stage_mode in 0 1; do
+        XE_STAGE_ALLOW_START=$stage_mode XE_REVIEW_DIR="$job_dir" bash scripts/stage_usb_package.sh
+    done
+fi
+
 # Only the explicitly requested hardware gate opens the prototype service.
 if [[ ${XE_METAL_LIVE:-0} == 1 ]]; then
-    xcrun clang "${flags[@]}" "${includes[@]}" tests/handshake.c -framework IOKit -o build/handshake
+    "${compile_c[@]}" "${flags[@]}" "${includes[@]}" -c tests/handshake.c -o build/handshake.o
+    "$cc" "${flags[@]}" build/handshake.o -framework IOKit -o build/handshake
     cd ..
     out="$PWD/native-kext/build"
     python3 -B native-kext/scripts/gpu_counters.py | tee "$out/before"

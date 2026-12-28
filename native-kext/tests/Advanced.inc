@@ -14,7 +14,7 @@ static int finish(id<MTLDevice> d, id<MTLCommandBuffer> cb, BOOL live) {
                   event.signaledValue == (live ? 9 : 3) && !NSThread.isMainThread;
     }];
     [cb commit];
-    [cb commit]; // repeated commit must never replay a signal or handler
+    if (live) [cb commit]; // live replay guard, offline misuse is tested separately
     [cb waitUntilCompleted];
     CHECK(calls == 1 && success && [event waitUntilSignaledValue:9 timeoutMS:0] == live);
     printf("async completion=%u event=%llu\n", calls, event.signaledValue);

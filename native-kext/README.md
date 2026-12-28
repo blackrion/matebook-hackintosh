@@ -1,5 +1,21 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## 离线构建
+
+在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。默认执行完整离线门禁，
+包括两种 START、三种消毒器、leaks、Metal API Validation 和两个临时 USB 审查包的签名、
+KC 与 SHA-256 核验。临时包退出时清理，保留审查包仍用下方独立打包命令。
+
+`--fast` 仅供离线迭代。保留双 START ABI、核心 ASan/UBSan、生产 bundle、缓存、归档与
+Metal 离线生命周期检查。跳过扩展主机矩阵、TSan、leaks、Gen4 和打包，拒绝与
+`XE_METAL_LIVE=1` 合用。默认并行度为逻辑核数与 8 的较小值，可用 `JOBS=4` 降低。
+自动检测 ccache，设置 `HACKTION_NO_CCACHE=1` 可直接调用 Xcode 编译器。
+
+验证进程使用 `MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog`，
+日志在 `native-kext/build/validation-*.{out,err}`。离线队列直接创建原型对象，
+因此额外用 `XE_CHECK_COMMAND_ORDER=1` 检查未结束编码、重复提交和提交前等待。
+故意违规的拒绝测试单独运行。离线检查不证明系统设备的实机提交成功。
+
 ## Phase B8 Tier 3 · 25G342 AuxKC 与反射编码
 
 [AuxKC 离线预检与回滚](docs/TIER3_AUXKC_PLAN_25G342.md) 记录了临时卷 KDK 布局和独立 APFS 卷组检查表。
