@@ -75,4 +75,4 @@ if len(sys.argv) == 3:
     check(sys.argv[1], sys.argv[2], global_words, packed)
 else:
     print("Stage 2f policy source checks SKIPPED (need media-driver and gmmlib)")
-print("Level B BLOCKED: missing final patch words and reconstruction allocation evidence")
+print("Level B BLOCKED: DW51 hardware interpretation unverified (raw legacy index vs packed MOCS)")

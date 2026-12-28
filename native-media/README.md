@@ -1,3 +1,58 @@
+# Phase C2 · 7D55 AVC 单宏块全资源绑定
+
+**Level A 真机绑定通过，未执行 MFX。** 仅余的放行问题是 PIPE DW51[6:0] 的硬件解释。
+以下结果取代 C1 的两页重建假设。C1 保留为固定的 315 DWORD 对照输入。
+
+## DW51 的源码结果和硬件边界
+
+固定 media-driver 8d86c52、gmmlib 9bb7b2c。运行带两份源码的
+[策略检查](vdbox/avc_policy.py)，本仓 GT1 MOCS 表 16/16 通过，未回读寄存器。
+
+- GmmCachePolicyExt.h 的 XE_LPG.Index 和 mhw_utilities_next.h 的 Gen12_7.Index
+  都占 [6:1]。Mhw_SetMocsTableIndex 先右移 1 取 6 位，再写目标 [6:1]，
+  保留 bit 0。外存 intra、BSD MPC、MPR、DMV 读写和码流索引 9 得 0x12。
+- [Xe_LPM+ 实现](https://github.com/intel/media-driver/blob/8d86c52ce485cf134c6a6da919743273d1e34cdb/media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/mhw_vdbox_mfx_impl_xe_lpm_plus.h#L212-L258)
+  在引用循环结束后才设置 DW51 指针并直接赋 Index。common MFX 初始化选
+  REFERENCE_PICTURE_CODEC，经 Mos_Specific_CachePolicyGetMemoryObject 和
+  MosInterface 映射，Xe_LPG 未初始化该 legacy 项，默认 DECODE_INTERNAL_READ_WRITE_NOCACHE
+  返回 0x12。取 Index 得 **DW51 = 0x00000009**，没有再左移。历史参考索引 8 不参与。
+- codechal_decode_avc 的旧路径和 softlet FixMfxPipeBufAddrParams 都优先使用可用 dummy。
+  本例无 dummy、无历史帧，16 槽复用重建基址，16 个 DMV 读槽指向独立默认页。
+  普通非 HM 补丁若使用输出索引 3，DW3 为 0x07，引用循环沿用外存 deblock 的补丁指针，
+  DW18 从 0x12 变成 0x06。旧 Gen12 AddMfxPipeBufAddrCmd 直接写完整 Value，不能套用。
+- **未闭合**。DW51 的生成头仅标注整个 [6:0]。若按通用打包格式解读 0x09，
+  硬件将取索引 4、bit 0 为 1。Mesa f01e9b07 的 genX_cmd_video.c 经 ANV_VID_ATTR
+  打包 DW51，isl.c 的 MTL 策略左移索引。两条路径不能互证。需 7D55 对应位定义或
+  同条件已知成功的最终命令捕获，确认 DW51 的 bit 0 和索引位置，同时核对 DW3、DW18。
+  未把源码赋值等同于硬件认可。
+
+## NV12 和映射复验
+
+MTL DDI 的普通解码分配将高度对齐到 32，MOS 取 GetBaseHeight 和 GetRenderPitch。
+选无 MMC/CCS 的 Tile4，128 B × 32 行，Tilemode 3，PIPE DW3[10:9] 和 DW61 为零。
+Linear 有枚举值，未找到 7D55 AVC 重建支持证据。按
+[Xe_LPG 平面公式](https://github.com/intel/gmmlib/blob/9bb7b2c24ce5b1fce3c92c6f8de7e8cf8d8ae9a1/Source/GmmLib/Texture/GmmXe_LPGTexture.cpp#L392-L443)
+和 media_sysinfo_mtl.cpp 的 WaAlignYUVResourceToLCU，交错 UV 起点按 tile 对齐，
+最后一平面单独向上补到 64 行。下表是单 tile 宽的自有分配，未测 Linux DDI BO。
+
+|可见像素|资源高度|pitch B|UV 行 / 字节|总字节|
+|---|---:|---:|---:|---:|
+|16×16|32|128|32 / 4096|12288|
+|64×64|64|128|64 / 8192|16384|
+
+[独立验证](scripts/verify_c2.sh) 默认离线，校验 C1 与 411 B 码流摘要。C2 调整
+SURFACE DW2 高度，DW3=0x480003fb，DW4/5=32，将末尾无写回 FLUSH 和填充改为
+QWord PostSync。固定长格式关闭状态流出，不使用额外状态 VA。校验 BSD [21,411)、
+码流独占上界、所有活动地址的高低位、目标角色和所需跨度。拒绝缺页、重叠、错误槽位、
+错位 fence 和仅两页的重建区。ASan/UBSan 通过，release 的 leaks 为 0。
+
+运行 `native-media/scripts/verify_c2.sh --bind` 复验。8086:7D55 GT1 VCS0 队列下
+USERPTR PAT3 绑定 11/11，13 页共 53248 B。自 0x100001000 起依次为批、intra、
+deblock、码流、MPC、MPR、当前 DMV、默认 DMV、三页 NV12、PostSync 和独立 fence。
+队列与 VM 均销毁成功。绑定前后 stall 0/2、hang 0/1、missed_irq 0、dispatch_faults 0，
+四项 Δ=0。此构建排除 EXEC 路径，未测 GPU 访问、解平铺、解码像素或等待时间。
+VT 软件参考 Y 256/256、Cb 64/64、Cr 64/64。2l 含 2k 离线通过，严格 dyld 门禁保持原样。
+
 # Phase C1 · 7D55 AVC 单宏块与 1080p MI
 
 **Level A。未提交 MFX。** 25G342 的 VT 软件参考解码 411 B Baseline I_PCM，

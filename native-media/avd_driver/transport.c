@@ -108,6 +108,7 @@ static bool bind_pages(io_connect_t client, uint32_t vm, void *cpu, uint64_t gpu
     return request(client, DRM_IOCTL_XE_VM_BIND, &b);
 }
 
+#ifndef XE_C2_BIND_ONLY
 xe_job *xe_prepare(xe_device *d, unsigned index, uint32_t signature, IOSurfaceRef s, void *output) {
     if (index > 2 || (output && index) || d->failed) return NULL;
     xe_job *j = calloc(1, sizeof(*j));
@@ -206,3 +207,34 @@ bool xe_finish(xe_job *j) {
     free(j);
     return ok;
 }
+
+#else
+#include "c2.h"
+
+bool c2_bind(const struct c2_region *r, size_t count) {
+    xe_device *d = xe_open();
+    if (!d) return false;
+    struct drm_xe_vm_create vm = {0};
+    bool ok = request(d->client, DRM_IOCTL_XE_VM_CREATE, &vm);
+    if (ok) {
+        struct drm_xe_exec_queue_create q = {.vm_id = vm.vm_id, .width = 1,
+            .num_placements = 1, .instances = (uintptr_t)&d->targets[0]};
+        ok = request(d->client, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q);
+        if (ok) {
+            for (size_t i = 0; i < count; ++i) {
+                if (!bind_pages(d->client, vm.vm_id, r[i].cpu, r[i].va, r[i].bytes)) {
+                    ok = false;
+                    break;
+                }
+                printf("GT1 VCS0 PAT3 %-10s %#llx +%zu\n", r[i].name, r[i].va, r[i].bytes);
+            }
+            struct drm_xe_exec_queue_destroy dq = {.exec_queue_id = q.exec_queue_id};
+            if (!request(d->client, DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &dq)) ok = false;
+        }
+        struct drm_xe_vm_destroy dv = {.vm_id = vm.vm_id};
+        if (!request(d->client, DRM_IOCTL_XE_VM_DESTROY, &dv)) ok = false;
+    }
+    xe_close(d);
+    return ok;
+}
+#endif

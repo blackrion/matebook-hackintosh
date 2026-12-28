@@ -104,7 +104,23 @@ def check(media, gmm, global_words, packed):
                 obj + " attribute patch")
     require("resourceParams.dwSharedMocsOffset = 33 - resourceParams.dwLocationInCmd;" in mfx,
             "DMV read attribute")
-    fallback = indices["INTERNAL_READ_WRITE_NOCACHE"]
+    # The legacy selector returns a packed GMM DWORD. Extraction loses
+    # bit 0, and the final assignment to the seven-bit field is unshifted.
+    ext = (lib / "inc/External/Common/GmmCachePolicyExt.h").read_text()
+    linux = (Path(media) / "media_driver/linux/common/os/mos_os_specific.c").read_text()
+    require(re.search(r"EncryptedData\s*:\s*1;\s*uint32_t Index\s*:\s*6;[^}]+} Gen9,[^;]+XE_LPG", ext)
+            and re.search(r"uint32_t\s*:\s*1;\s*uint32_t\s+Index\s*:\s*6;[^}]+} Gen9,[^;]+Gen12_7", params)
+            and "indexBitFieldLow      = 1;" in util and "indexMask             = 0x3F;" in util,
+            "GMM and MHW index [6:1]")
+    require(re.search(r"m_referncePictureMemoryObjectControlStateCtrl.Value\s*=\s*"
+                      r"m_osItf->pfnCachePolicyGetMemoryObject\(\s*MOS_CODEC_RESOURCE_USAGE_REFERENCE_PICTURE_CODEC,", mfx)
+            and "MosInterface::GetCachePolicyMemoryObject(pGmmClientContext, MosUsage)" in linux
+            and "usage = GmmResourceUsage[mosUsage]" in mos
+            and "GetCachePolicyElement(gmmUsage).Initialized" in mos
+            and pipe.count("cmd.DW51.") == 2, "DW51 legacy selector and last write")
+    legacy_word = indices["INTERNAL_READ_WRITE_NOCACHE"] << 1
+    fallback = (legacy_word >> 1) & 63
+    require(fallback == 9, "DW51 source value")
     output = indices["OUTPUT_PICTURE"] << 1
     print("Xe-LPG source MOCS", indices)
     print(f"Conditional Linux model: pre/post low7={fallback & 1 | output:#04x}, "
@@ -122,8 +138,20 @@ def check(media, gmm, global_words, packed):
     require(re.search(r"SET_TILE_MODE_INFO\(TILE4,\s*128,\s*32,", platform)
             and "params.psSurface->dwPitch - 1" in picture
             and "UPlaneOffset.iSurfaceOffset" in picture, "Tile4 geometry")
-    texture = (lib / "Texture/GmmGen12Texture.cpp").read_text()
+    texture = (lib / "Texture/GmmXe_LPGTexture.cpp").read_text()
+    util = (lib / "Utility/GmmUtility.cpp").read_text()
+    const = (lib / "inc/External/Common/GmmConst.h").read_text()
     require("VHeight = GFX_CEIL_DIV(YHeight, 2)" in texture and
-            "VPlaneOffset.iSurfaceOffset" in picture and "RenderOffset.YUV.V.YOffset" in picture,
+            "VPlaneOffset.iSurfaceOffset" in picture and "RenderOffset.YUV.V.YOffset" in picture
+            and "*pUOffsetY = *pVOffsetY = YHeight;" in texture
+            and "*pVOffsetY = UVPacked ?" in texture
+            and "gmmParams.BaseHeight        = params.alignedHeight;" in ddi
+            and "details.dwHeight        = gmmResourceInfo->GetBaseHeight();" in mos,
             "NV12 DDI/plane offsets")
-    print("Tile4 geometry 128 B x 32 rows; actual pitch and UV offsets require allocation metadata")
+    require("waTable->WaAlignYUVResourceToLCU = 1;" in sku
+            and "case GMM_FORMAT_NV12:" in util.split("bool GMM_STDCALL GmmIsYUVFormatLCUAligned", 1)[1].split("default:", 1)[0]
+            and re.search(r"#define GMM_MAX_LCU_SIZE\s+64\b", const)
+            and "AdjustedVHeight = GFX_ALIGN(VHeight, GMM_SCANLINES(GMM_MAX_LCU_SIZE));" in texture
+            and "GFX_ALIGN(YHeight, TileHeight) + (UVPacked ? GFX_ALIGN(AdjustedVHeight, TileHeight)" in texture,
+            "MTL last-plane padding")
+    print("MTL non-CCS Tile4 at pitch 128: 16x16 UV=4096 span=12288, 64x64 UV=8192 span=16384")
