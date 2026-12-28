@@ -10,17 +10,17 @@ namespace xe::mtl {
 struct Takeover {
     uint64_t first=0, end=0;
     Window window{};
-    bool choose(const GOP &g, volatile uint64_t *gsm, uint64_t aperture) {
-        if (!gsm || window.gsm || !g.startup() || g.live!=g.surface ||
-            (g.surface&4095) || (g.ctl&((7u<<10)|(1u<<9))) ||
-            g.stride<PanelMode::width/16 || g.stride>4095) return false;
+    uint64_t entry=0;
+    bool choose(const GOP &g, const GOPMemory &memory, const XeMMIO &io) {
+        if (window.gsm || !g.startup() || !GOP::fixedRefresh(io)) return false;
+        entry=memory.first(g);
+        if (!memory.present(g,entry,io)) return false;
+        auto gsm=memory.gsm;
         first=g.surface;
-        end=(first+uint64_t(g.stride)*64*PanelMode::height+page-1)&~uint64_t(page-1);
-        if (end>aperture || end>(1ull<<32)) return false;
-        if (!g.present(gsm)) return false;
+        end=first+GOP::bytes;
         // Keep the GuC mappings below GUC_GGTT_TOP (0xfee00000).
         constexpr unsigned step=65536;
-        for (uint64_t a=0x400000;a+offset[Count]<=0xfee00000ull;) {
+        for (uint64_t a=0x400000;a+offset[Count]<=ggttTop;) {
             if (a<end && first<a+offset[Count]) { a=(end+step-1)&~uint64_t(step-1); continue; }
             unsigned i=0;
             while (i<offset[Count]/page && !gsm[a/page+i]) ++i;

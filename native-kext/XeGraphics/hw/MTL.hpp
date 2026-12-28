@@ -12,6 +12,7 @@ constexpr unsigned copyOffset=ringBytes+contextBytes, copyBytes=ringBytes+2*page
 constexpr unsigned dptBytes = 128*60*8, pixelBytes = 90*60*page;
 constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2593000, 0x2597000+Contexts::capacity*Contexts::stride};
 static_assert(copyOffset+copyBytes<=offset[DPT]-offset[Compute]);
+constexpr uint64_t ggttTop=0xfee00000ull;
 struct Window {
     volatile uint64_t *gsm;
     uint32_t base, bytes;

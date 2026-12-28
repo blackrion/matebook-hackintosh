@@ -202,6 +202,14 @@ static void run() {
         assert(t.bitsPerColorComponent==kIOBitsPerColorComponent10);
         assert(length==0xb0 && config[0xa4]==1 && config[0xac]==1 && config[0xb0]==0x5a);
     }
+    Control cold;
+    cold.setLink(8);
+    cold.setTiming(1);
+    cold.setOnline(true);
+    assert(cold.query(0x921,4,config,&length,config)==Control::Success);
+    IODetailedTimingInformationV2 coldTiming{};
+    memcpy(reinterpret_cast<uint8_t *>(&coldTiming)+12,config+16,0x94);
+    assert(coldTiming.bitsPerColorComponent==kIOBitsPerColorComponent8);
     assert(change(boot,fast)==M::Applied);
     using Power=DisplayPower;
     struct Sleep {

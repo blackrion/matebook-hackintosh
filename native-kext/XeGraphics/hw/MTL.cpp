@@ -14,7 +14,7 @@ uint64_t pte(uint64_t pa, unsigned pat) {
 }
 bool Window::valid() const {
     return gsm && !(uintptr_t(gsm)&7) && base >= 4*1024*1024 && !(base&65535) &&
-        bytes >= offset[Count] && uint64_t(base)+bytes <= (1ull<<32);
+        bytes >= offset[Count] && uint64_t(base)+bytes <= ggttTop;
 }
 bool Window::change(Slot s, Block b, bool install) const {
     if (!valid() || s>=Count || !b.length || (b.length&4095) ||

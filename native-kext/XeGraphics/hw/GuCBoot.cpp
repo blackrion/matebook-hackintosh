@@ -75,7 +75,8 @@ bool GuCBoot::prepare(uint64_t pml4) {
     if (original.stride) {
         GOP current{};
         if (!GOP::probe(DisplayRead::from(io),current) ||
-            __builtin_memcmp(&current,&original,sizeof(current))) return false;
+            __builtin_memcmp(&current,&original,sizeof(current)) ||
+            !backing.present(original,originalPte,io)) return false;
     }
     uint32_t render=0,compute=0,copy=0;
     Block blit=blocks[Compute];
@@ -128,11 +129,15 @@ uint64_t GuCBoot::stage(uint64_t pml4,uint64_t token,Recovery::Engine engine) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return 1000000;
 }
-bool GuCBoot::protect(const GOP &g) {
-    if (!memory.alloc || active || !g.startup() || !g.stride || g.surface!=g.live) return false;
+bool GuCBoot::protect(const GOP &g, GOPMemory mapping, uint64_t entry) {
+    if (!memory.alloc || active || !g.startup() ||
+        (window.base<uint64_t(g.surface)+GOP::bytes && g.surface<uint64_t(window.base)+window.bytes) ||
+        !mapping.present(g,entry,io)) return false;
     color=io.read(0x701cc);
     if (color==~0u) return false;
     original=g;
+    backing=mapping;
+    originalPte=entry;
     return true;
 }
 bool GuCBoot::handBack() {
@@ -145,7 +150,7 @@ bool GuCBoot::handBack() {
         ours|=target==window.address(DPT)+i*65536;
         known|=live==window.address(DPT)+i*65536;
     }
-    if (!ours || !known ||
+    if (!ours || !known || !backing.present(original,originalPte,io) ||
         io.read(0x60000)!=original.h || io.read(0x6000c)!=original.v ||
         io.read(0x70008)!=original.conf || io.read(0x60400)!=original.ddi) return false;
     io.write(0x70188,original.stride);
@@ -190,6 +195,9 @@ bool GuCBoot::release() {
     clients={};
     memory={};
     window={};
+    original={};
+    backing={};
+    originalPte=0;
     for (auto &tail:tails) tail=0;
     return true;
 }

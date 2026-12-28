@@ -244,7 +244,9 @@ KDK 的 AppleIntelFramebuffer 覆盖 enableController、时序、属性和 Gamma
 模式 2 将垂直总行数增至 4096 得到 60 Hz，后者是推导候选，EDID 未单独给出该时序。
 深度 0 为 BGRA8，深度 1 为低位红的 RGB10A2。XeFramebufferDiag 的 mode_id、
 depth_index、refresh_hz、pixel_format（BGRA 或 RG10 数字标签）与 bpc 描述扫描面，
-链路仍要求 10-bit。启动时只接受 120 Hz 线性 GOP，并检查 GGTT、平面与 LIVE 一致性。
+link_bpc 单独描述启动链路。只接管 120 Hz 线性 GOP。8-bpc 四通道 SST 限定
+BGRA8、120 Hz 和 Family2 的自有表面，保留固件固定刷新 TG，不改链路色深。
+10-bpc SST 可使用 BGRA8 或 RGB10A2，跨进程 Tile4 翻页仍要求 RGB10A2。
 
 [主动切换](XeFramebuffer/hw/Modeset.hpp) 支持线性 GOP 和由当前事务锁存的 Tile4，要求 GOP 的 GGTT 仍在、
 SURF 与 LIVE 一致、无在途提交，拒绝 VRR、PSR、FBC、异步翻页及 FIFO underrun。
@@ -338,7 +340,9 @@ Forcewake 首次超时仅在请求撤销并确认 ACK 清零后重试一次。
   GT0 复位准备、GT0 上传准备、GT1 上传准备、双域激活。`irq_mode` 的 0/1/2 对应未建立、MSI、MSI-X。
   `wake_count` 只计完成的恢复。另记录 `gmd_id` 和 `ggtt_ok`。
 - `XeFramebufferDiag` 的 `gop_base_hi/lo` 是 32 位 GGTT 偏移的高低字，高字为零。
-  宽高按像素、行距按字节，色深来自已通过校验的模式。另记录加速器绑定、VBlank 路由和管线状态。
+  首次双采样即保留第一组 12 个寄存器和首项 PTE 解出的候选偏移 `gop_dpa`。
+  `gop_stride_raw` 为寄存器原值，`gop_stride` 为线性行距字节数。阶段 3 或 4
+  失败时仍可查看这些值。候选偏移不能证明整个映射有效。
 - 审查包通过 `kmutil libraries --boot-path` 分别报告 BootKC 和 SystemKC 解析量。
   仿真覆盖两种服务到达顺序，不能证明真实 IOKit 匹配、固件状态或首次引导显示正常。
 
@@ -347,7 +351,9 @@ Forcewake 首次超时仅在请求撤销并确认 ACK 清零后重试一次。
 1. [PCIBinding](XeGraphics/hw/Binding.hpp) 独占打开 8086:7D55，映射 BAR0 和 BAR2。
    已附着的 XeFramebuffer 通过 XeConnectDisplayV2 校验同一设备的 Pipe A 快照。
    [Takeover](XeGraphics/hw/Takeover.hpp) 只接受匹配 EDO142 时序的 2880×1920
-   RGB10 线性 GOP。按 SURF 到 SURF + STRIDE × 64 × 1920 向上页对齐，包含行尾填充。
+   BGRA8 或 RGB10 线性 GOP。GGTT 区间为 [SURF, SURF + 11520 × 1920)。
+   逐页验证 5400 个 PTE 的 Present、DM、连续性和属性，排除 GSM、WOPCM 和 GSC PSMI。
+   CPU 通过 BAR2 + DPA 访问。GuC 窗口上限 0xfee00000 只约束新增分配。
    BAR0 + 0x800000 的 8 MiB GSM 中，启动区只读，其他非零 PTE 一律避开。
    从 4 MiB 起选 64 KiB 对齐的连续窗口，预检每个槽，停机只清除自身写入的 PTE。
    PCI open 是软件独占前提，不能证明固件、其他服务和 IOMMU 均已交接。
@@ -993,7 +999,7 @@ Wave 11 的外部启动资源要求已由 B2 接管流程替代，当前边界�
 
 0x921 在 0xa67c6 调用 GetLinkConfig。0x805d4 起读取详细时序 +12，
 0x8066a 起写输出 +16，0x806f5 写 +0xac。只提供 FB 0 的 0xb0 字节只读快照，
-含已记录时序、端口 1、流 0、固定 RGB444 10-bit SDR。标志位 0x9 是候选值。
+含已记录时序、端口 1、流 0、RGB444 SDR 与启动链路色深。标志位 0x9 是候选值。
 [流配置](XeFramebuffer/core/Stream.hpp) 对应 0xa6c58 跳转表第 8、9 项。
 0x988 按零基块号取校验过的 EDID，12 字节头后写入 128 字节，数据来自 AUX 或 PCI 提供者。
 0x989 输入 36 字节，无输出为设置，有输出为读取。端口 1、流 0，按 0x80ebe、

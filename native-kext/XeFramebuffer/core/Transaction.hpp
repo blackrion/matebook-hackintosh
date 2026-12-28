@@ -41,8 +41,11 @@ public:
         }
         return true;
     }
-    Transaction(XeMMIO io, void *ctx, void (*done)(void *, uint64_t))
-        : panel(io), context(ctx), signalTransactionComplete(done) {}
+    Transaction(XeMMIO io, void *ctx, void (*done)(void *, uint64_t), unsigned linkBpc=10)
+        : panel(io), context(ctx), signalTransactionComplete(done) {
+        mode.bpc=linkBpc;
+        mode.rgb10a2=linkBpc==10;
+    }
     bool requestIdle(const IdleWindow &w) { return !active && sequence && panel.idle(w); }
     const Panel &status() const { return panel; }
     bool activity() { return panel.activity(); }

@@ -24,6 +24,8 @@ class GuCBoot {
     Forcewake powerWake{io};
     bool mediaActive=false;
     GOP original{};
+    GOPMemory backing{};
+    uint64_t originalPte=0;
     uint32_t color=0;
     XeMMIO mediaIO();
     bool loadMedia();
@@ -47,7 +49,7 @@ public:
     GuCBoot(const GuCBoot &)=delete;
     bool acquire(XeMMIO, Allocator, Window, Block pixels, const uint8_t *, unsigned, uint8_t, Boot &);
     bool power(PowerLease &);
-    bool protect(const GOP &);
+    bool protect(const GOP &, GOPMemory, uint64_t);
     bool handBack();
     bool mediaIRQ() const { return mediaActive && mediaCT.drained(); }
     bool pin(Block, uint32_t);

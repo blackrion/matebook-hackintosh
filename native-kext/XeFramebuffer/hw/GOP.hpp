@@ -25,38 +25,103 @@ struct GOP {
                 r.read(0x701a4),r.read(0x60000),r.read(0x6000c),r.read(0x70030)};
     }
     static bool probe(DisplayRead r, GOP &out) {
-        auto a = sample(r), b = sample(r);
+        out=sample(r); // Preserve the first raw sample even on unstable or dead MMIO.
+        const auto &a=out;
+        auto b=sample(r);
         if (__builtin_memcmp(&a,&b,sizeof(a)) || a.conf == ~0u ||
             (a.conf & 0xc0000000) != 0xc0000000 || a.ddi == ~0u || !(a.ddi >> 31) ||
             a.ctl == ~0u || !(a.ctl >> 31) || (a.surface & 4095) || a.surface != a.live ||
             !a.stride || a.stride > 4095 || a.size == ~0u || a.h == ~0u || a.v == ~0u)
             return false;
-        out = a;
         return true;
+    }
+    // Display 14.00 DDI A, DP SST, four lanes. Link depth and plane
+    // packing are independent (an 8-bit plane can use a 10-bit link).
+    static unsigned link(uint32_t ddi, uint32_t misc) {
+        switch (ddi & 0xff70000e) {
+            case 0x8a000006: return (misc & 0xfc)==0 ? 8 : 0;
+            case 0x8a100006: return (misc & 0xfc)==0x20 ? 10 : 0;
+            default: return 0;
+        }
+    }
+    unsigned link() const { return link(ddi,misc); }
+    // Display 14.00 fixed-RR TG: VMIN == VMAX == FLIPLINE == VTOTAL-1.
+    static bool fixedRefresh(const XeMMIO &io) {
+        auto ctl=io.read(0x60420);
+        constexpr unsigned last=PanelMode::vTotal-1;
+        return ctl!=~0u && (!(ctl>>31) || (io.read(0x60434)==last && io.read(0x60424)==last &&
+               io.read(0x60438)==last && io.read(0x60a70)!=~0u));
     }
     bool native(Scanout mode={1,1}) const {
         using M = PanelMode;
         return h == ((M::hTotal-1)<<16 | (M::width-1)) &&
                mode.matches(v,ctl) &&
                size == ((M::height-1)<<16 | (M::width-1)) && !pos && !offset &&
-               (ddi & 0xff70000e) == 0x8a100006 && (misc & 0xfc) == 0x20;
+               link()>=mode.bits();
     }
-    // Both layouts use four bytes per pixel on the same 10-bit SST link.
-    bool startup() const { return native() || native({1,0}); }
-    bool present(volatile uint64_t *gsm) const {
-        const auto end=uint64_t(surface)+uint64_t(stride)*64*PanelMode::height;
-        if (!gsm || !stride || end>(1ull<<32)) return false;
-        for (uint64_t addr=surface;addr<end;addr+=4096) {
-            auto entry=gsm[addr/4096];
-            if (!(entry&1) || entry==UINT64_MAX) return false;
-        }
+    static constexpr uint64_t bytes=uint64_t(PanelMode::width)*4*PanelMode::height;
+    bool linear(unsigned id=1) const {
+        return (native({id,0}) || native({id,1})) && !(ctl & ((7u<<10)|(1u<<9))) &&
+               stride==PanelMode::width*4/64 && surface==live && !(surface&4095) &&
+               uint64_t(surface)+bytes<=(1ull<<32);
+    }
+    bool startup() const { return linear(); }
+};
+
+// Xe-LPG: BAR0 mirrors the 8 MiB GSM. A GGTT PTE with DM set names
+// a byte offset from GSMBASE in BAR2, not a CPU PA or a GGTT address.
+struct GOPMemory {
+    volatile uint64_t *gsm;
+    uint64_t bar, length;
+    static constexpr uint64_t mask=0x000ffffffffff000ull, start=8ull<<20;
+    uint64_t first(const GOP &g) const {
+        return gsm && !(uintptr_t(gsm)&7) ? gsm[g.surface>>12] : 0;
+    }
+    // detect_lmembar_integrated, Wa_14019821291. Exclude WOPCM and
+    // the GSC PSMI reservation from the top of stolen memory.
+    uint64_t limit(const XeMMIO &io) const {
+        auto read64=[&](unsigned r) {
+            return (uint64_t(io.read(r+4))<<32)|io.read(r);
+        };
+        auto ggc=io.read(0x108040);
+        auto reserved=read64(0x1082c0), psmi=read64(0x38880c);
+        if (!bar || length>UINT64_MAX-bar || length<start || (ggc&0xc0)!=0xc0 ||
+            ggc==~0u || reserved==UINT64_MAX || psmi==UINT64_MAX) return 0;
+        unsigned gms=(ggc>>8)&255, code=(reserved>>7)&7;
+        unsigned mb=gms<=4 ? gms*32 : gms>=0xf0 && gms<=0xfe ? (gms-0xef)*4 : 0;
+        unsigned wopcm=code<=3 ? 1u<<code : code==5 || code==6 ? 1u<<(code-1) : 0;
+        if (!wopcm || mb<=wopcm) return 0;
+        uint64_t end=start+(uint64_t(mb-wopcm)<<20);
+        psmi&=~63ull;
+        if (psmi>=bar+start && psmi-bar<end) end=psmi-bar;
+        return end<=length ? end : 0;
+    }
+    bool present(const GOP &g, uint64_t entry, const XeMMIO &io) const {
+        if (!gsm || (uintptr_t(gsm)&7) || (g.surface&4095) ||
+            uint64_t(g.surface)+GOP::bytes>(1ull<<32) || (entry&3)!=3) return false;
+        uint64_t dpa=entry&mask, end=limit(io);
+        if (dpa<start || dpa>end || GOP::bytes>end-dpa) return false;
+        // Compare all attributes too, including DM, Present and PAT.
+        for (uint64_t off=0;off<GOP::bytes;off+=4096)
+            if (gsm[(g.surface+off)>>12]!=entry+off) return false;
         return true;
     }
-    // Only flat linear GGTT can be exposed through the CPU aperture.
-    bool linear(uint64_t length, unsigned id=1) const {
-        constexpr unsigned bytes = PanelMode::width * 4 * PanelMode::height;
-        return (native({id,0}) || native({id,1})) && !(ctl & ((7u<<10)|(1u<<9))) &&
-               stride == PanelMode::width*4/64 && uint64_t(surface)+bytes <= length;
+    template<class Report>
+    bool adopt(const XeMMIO &io, GOP &g, uint64_t &entry, Report report) const {
+        bool stable=GOP::probe(DisplayRead::from(io),g);
+        entry=first(g);
+        report(false);
+        if (!stable || !g.linear() || !GOP::fixedRefresh(io)) return false;
+        report(true);
+        return present(g,entry,io) && io.read(0x7019c)==g.surface && io.read(0x701ac)==g.live;
+    }
+    template<class Memory>
+    Memory *range(Memory *mem, const XeMMIO &io, const GOP &boot, uint64_t entry, unsigned id) const {
+        GOP g{};
+        if (!mem || !GOP::probe(DisplayRead::from(io),g) || !g.linear(id) ||
+            g.surface!=boot.surface || g.link()!=boot.link() || !present(g,entry,io) ||
+            io.read(0x7019c)!=g.surface || io.read(0x701ac)!=g.live) return nullptr;
+        return Memory::withSubRange(mem,entry&mask,GOP::bytes);
     }
 };
 }

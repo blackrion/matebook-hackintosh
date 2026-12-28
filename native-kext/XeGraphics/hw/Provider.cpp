@@ -66,7 +66,8 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     if (!out.connect(pci,client,hw.io)) { delete p; return false; }
     if (!(diag.pci.before&3)) diag.pci.before=out.display.initialPMCSR;
     diag.mark(Diagnostic::GGTT);
-    if (!layout.choose(snapshot,hw.bar.gsm(),hw.bar2->getLength())) {
+    GOPMemory memory{hw.bar.gsm(),hw.bar2->getPhysicalAddress(),hw.bar2->getLength()};
+    if (!layout.choose(snapshot,memory,hw.io) || (layout.entry&GOPMemory::mask)!=out.display.gopDpa) {
         delete p; return false;
     }
     diag.ggtt=true;
@@ -89,7 +90,7 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     if (!GOP::probe(DisplayRead::from(hw.io),check) ||
         __builtin_memcmp(&check,&snapshot,sizeof(check))) { delete p; return false; }
     diag.mark(Diagnostic::GGTT);
-    if (!check.present(hw.bar.gsm())) { diag.ggtt=false; delete p; return false; }
+    if (!memory.present(check,layout.entry,hw.io)) { diag.ggtt=false; delete p; return false; }
     diag.mark(Diagnostic::PCI);
     bool enabled=hw.enableDMA();
     auto command=diag.pci.command=pci->configRead16(kIOPCIConfigCommand);
@@ -107,7 +108,7 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
             command,layout.window.base,layout.window.bytes,p->pixels[0],css,sizeof(css)) ||
         !p->owner.XeAcquireMTL7D55V1(pci->configRead8(8),out.image) ||
         !p->owner.boot.addSurface(p->pixels[1]) || !p->owner.boot.addSurface(p->pixels[2]) ||
-        !p->owner.boot.protect(snapshot) || !p->owner.boot.power(out.power)) { delete p; return false; }
+        !p->owner.boot.protect(snapshot,memory,layout.entry) || !p->owner.boot.power(out.power)) { delete p; return false; }
     auto &family=out.family;
     family.ctx=p;
     family.hardware=p;

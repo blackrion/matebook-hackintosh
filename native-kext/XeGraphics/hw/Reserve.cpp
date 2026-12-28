@@ -9,7 +9,7 @@ bool ReservationOwner::XeReserveMTL7D55V1(Apertures a, Allocator m, uint32_t pci
         pci!=0x7d558086 || command==0xffff || (command&6)!=6 || !css || n<512 || n>offset[CT] ||
         !surface.ref || !pte(surface.pa,2) || surface.length<pixelBytes ||
         surface.pa+pixelBytes>(1ull<<46) || base<0x400000 || (base&65535) ||
-        length<offset[Count] || uint64_t(base)+length>(1ull<<32)) return false;
+        length<offset[Count] || uint64_t(base)+length>ggttTop) return false;
     bars=a;
     memory=m;
     volatile uint64_t *gsm=nullptr;

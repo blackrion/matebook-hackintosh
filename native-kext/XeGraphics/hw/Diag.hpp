@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Cold.hpp"
+#include "../../XeFramebuffer/hw/GOP.hpp"
 #ifdef KERNEL
 #include <IOKit/IORegistryEntry.h>
 #include <libkern/c++/OSDictionary.h>
@@ -72,27 +73,38 @@ struct FrameDiag : Diagnostic {
     bool streamConfigured=false;
     uint32_t error=0, brightness=~0u;
     uint32_t mode=0,depth=0,format=0,refresh=0;
-    uint32_t base=0,width=0,height=0,stride=0,bpc=0;
+    uint64_t firstPte=0;
+    uint32_t bpc=0;
     template<class Emit> void fields(Emit emit) const {
         emit("step",step); emit("failure",failure); emit("graphics_bound",bound);
-        emit("gop_base_hi",0); emit("gop_base_lo",base); emit("gop_width",width);
-        emit("gop_height",height); emit("gop_stride",stride); emit("bpc",bpc);
+        emit("bpc",bpc);
         emit("mode_id",mode); emit("depth_index",depth); emit("pixel_format",format);
         emit("refresh_hz",refresh);
         emit("tile4_base",tileBase); emit("edid_blocks",edidBlocks);
         emit("agdc_selector",lastSelector); emit("agdc_result",streamResult);
         emit("agdc_stream_configured",streamConfigured);
-        emit("agdc_port",1); emit("link_bpc",active?10:0); emit("rgb444",active);
+        emit("agdc_port",1); emit("rgb444",active);
         emit("mode_switch_count",changes); emit("mode_switch_ns",elapsed);
         emit("mode_error",error); emit("brightness_1024",brightness);
         emit("vbl_enabled",vbl); emit("pipe_active",active);
     }
 };
 struct FrameSnapshot : FrameDiag {
+    GOP raw{};
     unsigned drains=0, cancelled=0, firstFrames=0, pending=0;
     uint64_t commits=0, failures=0, rollbacks=0, timeouts=0, blocks=0, requested=0;
     template<class Emit> void fields(Emit emit) const {
         FrameDiag::fields(emit);
+        emit("link_bpc",active?raw.link():0);
+        emit("gop_base_hi",0); emit("gop_base_lo",raw.surface);
+        emit("gop_width",raw.size ? (raw.size&65535)+1 : 0);
+        emit("gop_height",raw.size ? (raw.size>>16)+1 : 0);
+        emit("gop_stride",uint64_t(raw.stride&4095)*64);
+        emit("gop_conf",raw.conf); emit("gop_ddi",raw.ddi); emit("gop_ctl",raw.ctl);
+        emit("gop_misc",raw.misc); emit("gop_h",raw.h); emit("gop_v",raw.v);
+        emit("gop_surf",raw.surface); emit("gop_live",raw.live); emit("gop_stride_raw",raw.stride);
+        emit("gop_size",raw.size); emit("gop_pos",raw.pos); emit("gop_offset",raw.offset);
+        emit("gop_dpa",firstPte&GOPMemory::mask);
         emit("flip_drains",drains); emit("flip_cancellations",cancelled);
         emit("wake_first_frames",firstFrames); emit("flip_pending",pending);
         emit("color_commits",commits); emit("color_readback_failures",failures);

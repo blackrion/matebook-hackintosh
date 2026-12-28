@@ -24,6 +24,8 @@ struct Board : Sim {
     GuCBoot &boot=provider.boot;
     GraphicsDiag diag{};
     unsigned maps=0, barFault=0;
+    bool huawei=false;
+    GOP firmware{};
     bool hangCompute=false, deferWrites=false;
     unsigned stalledID=0, lostAck=0;
     std::vector<unsigned> registrations, deregistrations;
@@ -41,7 +43,7 @@ struct Board : Sim {
             auto &s=*static_cast<Board *>(p);
             assert(s.power);
             Sim::write(p,r,v);
-            if (r==0x7019c && v==0x100000) s.regs[0x701ac]=v;
+            if (r==0x7019c && v==s.firmware.surface) s.regs[0x701ac]=v;
             if (r==0xa188 && s.fault==wake) s.regs[0xdfc]=0;
             if (r==0x941c && s.fault!=gt) {
                 assert(s.regs[0xdfc] && s.regs[0xd84]);
@@ -165,6 +167,85 @@ struct Board : Sim {
         },[](void *p,Block b,uint32_t a){ return static_cast<Board *>(p)->boot.pin(b,a); },
           [](void *p,Block b,uint32_t a){ static_cast<Board *>(p)->boot.unpin(b,a); }};
     }
+    void coldBoot(GOPMemory memory) {
+        assert(validRange(gfx0::bar0,gfx0::mmioBytes,false) && validRange(memory.bar,memory.length,true));
+        struct Aperture {
+            uint64_t address=0,bytes=0;
+            static Aperture *withSubRange(Aperture *mem,uint64_t offset,uint64_t size) {
+                mem->address=gfx0::bar2+offset;
+                mem->bytes=size;
+                return mem;
+            }
+        } aperture;
+        auto &g=firmware;
+        auto entry=memory.first(g);
+        auto range=[&] { return memory.range(&aperture,mmio(),g,entry,1); };
+        auto reject=[&] {
+            GOP bad{};
+            Takeover t;
+            uint64_t first=0;
+            bool sampled=false;
+            assert(!memory.adopt(mmio(),bad,first,[&](bool pages) {
+                if (!pages) sampled=true;
+                assert(bad.surface==regs[0x7019c] && bad.ctl==regs[0x70180] && first==memory.first(bad));
+            }) && sampled);
+            assert(!range() && (!GOP::probe(DisplayRead::from(mmio()),bad) || !t.choose(bad,memory,mmio())));
+        };
+        auto p=gsm.data()+g.surface/page;
+        for (auto index:{0,2700,5399}) {
+            for (auto bit:{1ull,2ull,4096ull,1ull<<52}) {
+                p[index]^=bit;
+                reject();
+                p[index]^=bit;
+            }
+        }
+        for (auto dpa:{0x7ff000ull,0x3000000ull,0xff00000ull,0x4000800000ull}) {
+            auto saved=entry;
+            entry=dpa|3;
+            for (unsigned i=0;i<5400;++i) p[i]=entry+i*page;
+            reject();
+            entry=saved;
+        }
+        for (unsigned i=0;i<5400;++i) p[i]=entry+i*page;
+        for (auto r:{0x7019c,0x701ac,0x70188,0x60000,0x6000c,0x70190,0x7018c,0x701a4}) {
+            regs[r]^=1;
+            reject();
+            regs[r]^=1;
+        }
+        for (auto bits:{5u<<10,1u<<9,1u<<20,1u<<24}) {
+            regs[0x70180]^=bits;
+            reject();
+            regs[0x70180]^=bits;
+        }
+        regs[0x70030]^=0x20;
+        reject();
+        regs[0x70030]^=0x20;
+        regs[0x38880c]=0x800000+pixelBytes-64;
+        regs[0x388810]=0x40;
+        reject();
+        regs[0x38880c]+=64;
+        assert(range());
+        regs[0x38880c]=regs[0x388810]=0;
+        regs[0x60434]--;
+        assert(!memory.adopt(mmio(),g,entry,[](bool){}) && !Takeover{}.choose(g,memory,mmio()));
+        regs[0x60434]++;
+        unsigned reports=0;
+        assert(memory.adopt(mmio(),g,entry,[&](bool pages) {
+            assert(reports++==unsigned(pages) && g.surface==0xfea00000 && entry==0x800003);
+        }) && reports==2);
+        assert(g.linear() && g.link()==8 && !g.native() && memory.present(g,entry,mmio()));
+        assert(range()==&aperture && aperture.address==0x4000800000ull && aperture.bytes==5400*4096);
+        struct Nub {
+            bool ready=false, matched=false;
+            bool setProperty(const char *key,bool value) {
+                return ready=value && !strcmp(key,"XeFramebufferReady");
+            }
+            void registerService(unsigned flags) { matched=ready && flags==8; }
+        } nub;
+        assert(DisplayMatch::publish(&nub,8) && nub.matched);
+        GOP sibling{};
+        assert(GOP::probe(DisplayRead::from(mmio()),sibling) && !memcmp(&sibling,&g,sizeof(g)));
+    }
     using Scenario=void (*)(Board &,Graphics &,XeHardwareOwner &);
     void run(const char *path=nullptr,Scenario scenario=nullptr) {
         boot.diag=&diag;
@@ -192,19 +273,38 @@ struct Board : Sim {
             {0x70008,0xc0000000},{0x60400,0x8a100006},{0x60410,0x41},{0x70030,0x01000020},
             {0x70180,0x82100008},{0x7019c,0x100000},{0x701ac,0x100000},
             {0x70190,(1919u<<16)|2879},{0x70188,180},{0x71008,0xc0000000}});
-        GOP g{};
-        assert(GOP::probe(DisplayRead::from(mmio()),g) && g.native());
+        // GGC: 8 MiB GSM + 64 MiB DSM. Model WOPCM=8 MiB, no PSMI.
+        regs[0x108040]=0x2c0;
+        regs[0x1082c0]=3<<7;
+        if (huawei) {
+            regs[0x7019c]=regs[0x701ac]=0xfea00000;
+            regs[0x70180]=0x84000008;
+            regs[0x60400]=0x8a000006;
+            regs[0x60410]=0x21;
+            regs[0x70030]=0x01000000;
+            regs[0x60420]=1u<<31;
+            regs[0x60424]=regs[0x60434]=regs[0x60438]=2047;
+        }
+        GOP &g=firmware;
+        assert(GOP::probe(DisplayRead::from(mmio()),g) && g.native({1,unsigned(!huawei)}));
+        static_assert(pixelBytes==GOP::bytes && pixelBytes/page==5400);
+        auto ptes=gsm.data()+g.surface/page;
+        for (unsigned i=0;i<pixelBytes/page;++i) ptes[i]=0x800003+i*page;
+        GOPMemory mapping{gsm.data(),gfx0::bar2,gfx0::apertureBytes};
         Takeover layout;
-        for (unsigned i=0;i<pixelBytes/page;++i) gsm[256+i]=pte(0x50000000+i*page,2);
-        assert(!layout.choose(g,gsm.data(),g.surface+pixelBytes-1));
-        gsm[256]=0;
-        assert(!layout.choose(g,gsm.data(),128u<<20));
-        gsm[256]=pte(0x50000000,2);
+        auto shortBar=mapping;
+        shortBar.length=0x800000+pixelBytes-1;
+        assert(!layout.choose(g,shortBar,mmio()));
+        ptes[0]=0;
+        assert(!layout.choose(g,mapping,mmio()));
+        ptes[0]=0x800003;
+        if (huawei) coldBoot(mapping);
         gsm[0x1800000/page]=0x12345001; // unrelated firmware mapping
         auto initial=gsm;
-        assert(layout.choose(g,gsm.data(),gfx0::apertureBytes) && layout.end==0x100000+pixelBytes);
+        assert(layout.choose(g,mapping,mmio()) && layout.end==uint64_t(g.surface)+pixelBytes);
         w=layout.window;
-        assert(w.base>=layout.end && w.base>0x1800000);
+        assert(w.base>0x1800000 && uint64_t(w.base)+w.bytes<=ggttTop);
+        assert(huawei ? layout.end==0xfff18000 && w.base+w.bytes<=layout.first : w.base>=layout.end);
         Boot image{};
         Block pixels{this,nullptr,0x200000000ull,pixelBytes};
         XeHardwareOwner owner;
@@ -223,7 +323,7 @@ struct Board : Sim {
                 provider.XeAcquireMTL7D55V1(gfx0::revision,image) &&
                 boot.addSurface({this,nullptr,0x202000000ull,pixelBytes}) &&
                 boot.addSurface({this,nullptr,0x204000000ull,pixelBytes}) &&
-                boot.protect(g) && owner.acquire(allocator(),image);
+                boot.protect(g,mapping,layout.entry) && owner.acquire(allocator(),image);
         if (barFault==4) { assert(w.gsm[42]==1); w.gsm[42]=0; }
         if (ok) {
             Graphics gpu(mmio());
@@ -266,7 +366,7 @@ struct Board : Sim {
                         owner.release();
                         assert(live==12 && w.gsm[0] && !boot.release());
                         fault=none;
-                        regs[0x701ac]=0x100000;
+                        regs[0x701ac]=firmware.surface;
                         assert(boot.retryStop());
                     } else assert(gpu.stop());
                 }
@@ -335,7 +435,7 @@ struct Board : Sim {
             Transaction tx;
             explicit Frame(Board *b):board(b),tx(b->mmio(),this,[](void *p,uint64_t n) {
                 static_cast<Frame *>(p)->done=n;
-            }) {}
+            },b->firmware.link()) {}
         } frame(this);
         Events events{&frame,[](void *p)->uint64_t{
             return static_cast<uint32_t *>(static_cast<Frame *>(p)->board->boot.stamps().cpu)[16];
@@ -365,11 +465,12 @@ struct Board : Sim {
         assert(interrupt(mmio(),gpu,as,events) && frame.retired==token && res.complete(this));
         assert(res.close(as,gpu));
         assert(regs[0x70188]==90 && regs[0x7019c]==w.address(DPT) && !frame.done);
+        assert(regs[0x70180]==(firmware.ctl|(5u<<10)));
         regs[0x701ac]=regs[0x7019c];
         frame.ns*=2;
         vblank();
         assert(frame.done==token && !frame.tx.stats().missed && !frame.tx.stats().skipped && boot.handBack() && regs[0x70188]==180 &&
-               regs[0x701ac]==0x100000 && regs[0x70180]==0x82100008);
+               regs[0x701ac]==firmware.surface && regs[0x70180]==firmware.ctl);
         return frame.done;
     }
 };

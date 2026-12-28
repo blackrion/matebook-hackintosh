@@ -24,4 +24,7 @@ python3 -B native-kext/scripts/parse_tier3_diag.py --preflight B14.json --json
 默认从同一 Data 卷推导 `Library/Logs/DiagnosticReports`，可用 `--reports` 覆盖。
 省略预检文件会显示 UUID 未核验。JSON 包含两个时点的字段、来源、缺项和加载 UUID。
 中文结论以最后可用快照为准，最后阶段只表示最后一次发布的位置。
+XeFramebufferDiag 的 `gop_stride_raw` 为 PLANE_STRIDE 原值，线性模式下
+`gop_stride` 为字节数。首组寄存器和候选 `gop_dpa` 也在失败时保留。
+阶段 3 检查快照、时序、格式和固定刷新，阶段 4 检查整段 PTE 与 BAR2 窗口。
 崩溃报告按文件修改时间筛选，需核对报告中的时间和启动标识。无启动时间时列出全部候选。

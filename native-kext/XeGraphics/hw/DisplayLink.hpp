@@ -8,5 +8,6 @@ struct DisplayLink {
     void (*interrupt)(IOFramebuffer *, uint32_t) = nullptr;
     void (*produced)(IOFramebuffer *, uint64_t) = nullptr;
     uint16_t initialPMCSR = 0xffff;
+    uint32_t gopDpa = 0;
     void (*status)(IOFramebuffer *,bool,bool) = nullptr;
 };

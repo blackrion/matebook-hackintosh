@@ -4,7 +4,7 @@
 
 namespace xe {
 // Pipe A only. The link owner supplies the measured pixel clock, an
-// established 10-bit SST mode, watermarks and a pinned Tile4 mapping.
+// established SST mode, watermarks and a pinned Tile4 mapping.
 struct IdleWindow {
     // Revalidate on each idle window after link training/modeset/resume.
     bool psr2Ready, sinkConfigured, fencesDone, clean, auxIdle, fixedRefresh;
@@ -33,7 +33,7 @@ public:
     FBC compression();
     // Caller has verified a different, pinned plane through SURFLIVE.
     void disarm() { pending=restoring=false; }
-    bool arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz, unsigned hz=120);
+    bool arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz, unsigned hz=120, unsigned bpc=10);
     Result vblank(bool expired);
 };
 }

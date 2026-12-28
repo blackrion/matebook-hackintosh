@@ -126,6 +126,13 @@ int main(int argc,char **argv) {
         assert(!as.timeout(gpu,2) && as.timeout(gpu,1) && !gpu.ready());
         assert(!as.complete(gpu,1) && as.close(gpu) && as.tables()==1);
     });
+    Board huawei;
+    huawei.huawei=true;
+    huawei.run(argc>1?argv[1]:nullptr,[](Board &board,Graphics &gpu,XeHardwareOwner &owner) {
+        assert(board.execute(gpu,*owner.space,1)==1);
+        assert(board.regs[0x60420]==1u<<31 && board.regs[0x60400]==0x8a000006);
+    });
+    puts("Huawei GOP8 simulation: 5400 pages at 0xfea00000 -> 0x4000800000, fixed RR, BGRA8 Tile4 latch + handback");
     b.run(argc>1?argv[1]:nullptr);
     puts("7D55 simulated GOP/GT0+GT1/SLPC/IRQ/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 30 reboots of GuC, 29 startup/stop faults + IRQ timeout, 0 live blocks");
 }

@@ -28,7 +28,7 @@ static void modes() {
             g.v=((2048*id-1)<<16)|1919;
             g.ctl=0x80000000u|(depth?0x02100000u:0x04000000u);
             g.stride=180;
-            assert(g.linear(1<<28)==(id==1));
+            assert(g.linear()==(id==1));
             assert(g.native(mode) && !g.native({id,1-depth}) && !g.native({3-id,depth}));
         }
     }

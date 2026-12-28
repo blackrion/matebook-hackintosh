@@ -20,6 +20,7 @@ class XeFBClientControl final : public AppleGraphicsDeviceControl {
     OSDeclareDefaultStructors(XeFBClientControl)
     xe::Control state;
 public:
+    void link(unsigned bits) { state.setLink(bits); }
     void timing(unsigned id) { state.setTiming(id); }
     void connected(bool value) { state.setConnected(value); }
     bool start(IOService *p) override;
@@ -66,7 +67,7 @@ class XeFramebuffer final : public IOFramebuffer {
     bool ready=false;
     using D=xe::Diagnostic;
     void report() {
-        xe::FrameSnapshot snapshot{diag};
+        xe::FrameSnapshot snapshot{diag,modes.boot};
         if (pipe) {
             snapshot.drains=pipe->drains;
             snapshot.cancelled=pipe->cancelled;
@@ -130,6 +131,7 @@ public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || pipe) return false;
         diag={};
+        modes={};
         stream={};
         removeProperty(kIODisplayParametersKey);
         removeProperty("IODisplayEDID");
@@ -161,10 +163,11 @@ public:
             return failed();
         diag.mark(D::GOPProbe);
         report();
-        xe::GOP gop{};
-        if (!xe::GOP::probe(xe::DisplayRead::from(io),gop) ||
-            !gop.linear(aperture->getLength())) return failed();
-        modes.boot=gop;
+        auto &gop=modes.boot;
+        if (!backing(aperture).adopt(io,gop,diag.firstPte,[&](bool checkingPages) {
+            if (checkingPages) diag.mark(D::GGTT);
+            report();
+        })) return failed();
         modes.bootColor=io.read(xe::Modeset::color);
         if (modes.bootColor==~0u) return failed();
         uint8_t blocks[256];
@@ -173,15 +176,8 @@ public:
         if (aux.edid(blocks)==xe::AuxBacklight::Ok && blocks[126]==1 &&
             aux.edid(blocks+128,1)==xe::AuxBacklight::Ok && parsed.parse(blocks,sizeof(blocks)))
             setProperty("IODisplayEDID",blocks,sizeof(blocks));
-        diag.base=gop.surface;
-        diag.width=Mode::width;
-        diag.height=Mode::height;
-        diag.stride=gop.stride*64;
         record({1,unsigned(gop.native())});
         diag.active=true;
-        diag.mark(D::GGTT);
-        auto gsm=bar.gsm();
-        if (!gsm || !gop.present(gsm)) return failed();
         diag.mark(D::FamilyStart);
         report();
         registers = io;
@@ -193,12 +189,13 @@ public:
         } else removeProperty(kIODisplayHasBacklightKey);
         pipe = new xe::Transaction(io, this, [](void *ctx, uint64_t fence) {
             static_cast<XeFramebuffer *>(ctx)->signalTransactionComplete(fence);
-        });
+        },gop.link());
         auto edid=panelData();
         diag.edidBlocks=edid ? edid->getLength()/128 : 0;
         if (edid) edid->release();
         control = new XeFBClientControl;
         if (pipe && control && control->init() && IOFramebuffer::start(p)) {
+            control->link(gop.link());
             control->timing(diag.mode);
             if (control->attach(this)) {
                 if (control->start(this)) {
@@ -310,7 +307,7 @@ public:
             if (step==Power::ExitPSR) return fb->pipe->activity();
             if (step==Power::StopFlips) {
                 if (!fb->pipe->drain([&](unsigned displayed,unsigned armed) {
-                    return fb->modes.boot.present(fb->bar.gsm()) &&
+                    return fb->bootPresent() &&
                         fb->modes.handBack(fb->registers,displayed,armed,[] { IOSleep(1); });
                 })) return false;
                 fb->diag.tileBase=0;
@@ -406,13 +403,13 @@ public:
     IOReturn setDetailedTimings(OSArray *array) override {
         // Only aliases of the permanent immutable EDO142 modes are accepted.
         if (!array) return kIOReturnSuccess;
-        if (array->getCount()>Scanout::count) return kIOReturnUnsupportedMode;
+        if (array->getCount()>getDisplayModeCount()) return kIOReturnUnsupportedMode;
         for (unsigned i=0;i<array->getCount();++i) {
             auto data=OSDynamicCast(OSData,array->getObject(i));
             if (!data || data->getLength()!=sizeof(IODetailedTimingInformationV2))
                 return kIOReturnBadArgument;
             bool found=false;
-            for (unsigned id=1;id<=Scanout::count;++id) {
+            for (unsigned id=1;id<=getDisplayModeCount();++id) {
                 IODetailedTimingInformationV2 t{};
                 Scanout{id,0}.timing(t);
                 if (!memcmp(&t,data->getBytesNoCopy(),sizeof(t))) found=true;
@@ -427,13 +424,14 @@ public:
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
         if (!pipe || !diag.active || !pipe->power.running()) return kIOReturnNotReady;
+        if (!supports(next)) return kIOReturnUnsupportedMode;
         if (!pipe->idle() || complete) return kIOReturnBusy;
         using M=xe::Modeset;
         auto start=nowNS();
         unsigned pinned=pipe->scanout();
         bool same=diag.mode==next.id && diag.depth==next.depth;
         auto result=same && modes.matches(registers,next,pinned) ? M::Unchanged :
-            pipe->activity() && modes.boot.present(bar.gsm()) ?
+            pipe->activity() && bootPresent() ?
             modes.change(registers,{diag.mode,diag.depth},next,[] { IOSleep(1); },pinned) : M::Unsafe;
         diag.elapsed=nowNS()-start;
         bool ok=result==M::Applied || result==M::Unchanged;
@@ -472,7 +470,8 @@ public:
         xe::GOP shared{}, local{};
         if (!xe::GOP::probe(*static_cast<const xe::DisplayRead *>(d),shared) ||
             !xe::GOP::probe(xe::DisplayRead::from(registers),local) ||
-            !shared.startup() || __builtin_memcmp(&shared,&local,sizeof(local)) ||
+            !shared.startup() || shared.surface!=modes.boot.surface || shared.link()!=modes.boot.link() ||
+            __builtin_memcmp(&shared,&local,sizeof(local)) || !bootPresent() ||
             !connectDisplay(*static_cast<Family *>(b))) return kIOReturnNotReady;
         setProperty("XeGOPProbeV1",&shared,sizeof(shared));
         *static_cast<DisplayLink *>(c) = {this,
@@ -481,7 +480,7 @@ public:
             },
             [](IOFramebuffer *fb, uint64_t token) {
                 static_cast<XeFramebuffer *>(fb)->produced(token, nowNS());
-            },initial.before,[](IOFramebuffer *fb,bool bound,bool vbl) {
+            },initial.before,uint32_t(diag.firstPte&xe::GOPMemory::mask),[](IOFramebuffer *fb,bool bound,bool vbl) {
                 auto target=static_cast<XeFramebuffer *>(fb);
                 Guard guard(target->lock);
                 if (!target->ready) return;
@@ -514,21 +513,26 @@ public:
         completionContext = nullptr;
         if (callback) callback(ctx, fence);
     }
+    IODeviceMemory *apertureMemory() {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        auto pci=OSDynamicCast(IOPCIDevice,getProvider());
+        auto mem=pci ? pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2) : nullptr;
+#pragma clang diagnostic pop
+        return mem && xe::validRange(mem->getPhysicalAddress(),mem->getLength(),true) ? mem : nullptr;
+    }
+    xe::GOPMemory backing(IODeviceMemory *mem) const {
+        return {bar.gsm(),mem->getPhysicalAddress(),mem->getLength()};
+    }
+    bool bootPresent() {
+        auto mem=apertureMemory();
+        return mem && backing(mem).present(modes.boot,diag.firstPte,registers);
+    }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
         if (!XE_ALLOW_LIVE_HW_START || aperture != kIOFBSystemAperture || !lock) return nullptr;
         Guard guard(lock);
-        if (!pipe) return nullptr;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        auto pci = OSDynamicCast(IOPCIDevice,getProvider());
-        auto mem = pci ? pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2) : nullptr;
-#pragma clang diagnostic pop
-        xe::GOP gop{};
-        auto view = xe::DisplayRead::from(registers);
-        if (!mem || !xe::validRange(mem->getPhysicalAddress(),mem->getLength(),true) ||
-            !xe::GOP::probe(view,gop) || !gop.linear(mem->getLength(),diag.mode) || !gop.present(bar.gsm()))
-            return nullptr;
-        return IODeviceMemory::withSubRange(mem,gop.surface,Mode::width*4*Mode::height);
+        auto mem=pipe ? apertureMemory() : nullptr;
+        return mem ? backing(mem).range(mem,registers,modes.boot,diag.firstPte,diag.mode) : nullptr;
     }
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn setAttributeForConnection(IOIndex index,IOSelect attr,uintptr_t value) override {
@@ -550,9 +554,11 @@ public:
             if (!lock) return kIOReturnNotReady;
             Guard guard(lock);
             if (!pipe) return kIOReturnNotReady;
-            if (attr==kConnectionControllerColorDepth) *value=kIODisplayRGBColorComponentBits10;
+            if (attr==kConnectionControllerColorDepth)
+                *value=modes.boot.link()==8 ? kIODisplayRGBColorComponentBits8 : kIODisplayRGBColorComponentBits10;
             else if (attr==kConnectionColorDepthsSupported)
-                *value=kIODisplayRGBColorComponentBits8 | kIODisplayRGBColorComponentBits10;
+                *value=kIODisplayRGBColorComponentBits8 |
+                    (modes.boot.link()==8 ? 0 : kIODisplayRGBColorComponentBits10);
             else *value=diag.active;
             return kIOReturnSuccess;
         }
@@ -589,28 +595,31 @@ public:
         return pipe->power.updateGamma(data,count,bits) ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     const char *getPixelFormats() override { return Scanout::formats; }
-    IOItemCount getDisplayModeCount() override { return Scanout::count; }
+    bool supports(Scanout mode) const {
+        return mode.valid() && (modes.boot.link()!=8 || (mode.id==1 && !mode.depth));
+    }
+    IOItemCount getDisplayModeCount() override { return modes.boot.link()==8 ? 1 : Scanout::count; }
     IOReturn getDisplayModes(IODisplayModeID *out) override {
         if (!out) return kIOReturnBadArgument;
-        for (unsigned i=0;i<Scanout::count;++i) out[i]=IODisplayModeID(i+1);
+        for (unsigned i=0;i<getDisplayModeCount();++i) out[i]=IODisplayModeID(i+1);
         return kIOReturnSuccess;
     }
     IOReturn getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *out) override {
         Scanout mode{unsigned(id),0};
-        if (!out || !mode.valid()) return kIOReturnBadArgument;
+        if (!out || !supports(mode)) return kIOReturnBadArgument;
         *out={};
         out->flags=kDisplayModeValidFlag | (id==1 ? kDisplayModeDefaultFlag|kDisplayModeSafeFlag : 0);
         out->nominalWidth=Mode::width;
         out->nominalHeight=Mode::height;
         out->imageWidth=300;
         out->imageHeight=200;
-        out->maxDepthIndex=1;
+        out->maxDepthIndex=modes.boot.link()==8 ? 0 : 1;
         out->refreshRate=mode.hz()<<16;
         return kIOReturnSuccess;
     }
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *out) override {
         Scanout mode{unsigned(id),0};
-        if (!out || !mode.valid()) return kIOReturnBadArgument;
+        if (!out || !supports(mode)) return kIOReturnBadArgument;
         *out={};
         out->appleTimingID=kIOTimingIDInvalid;
         out->flags=kIODetailedTimingValid;
@@ -618,12 +627,12 @@ public:
         return kIOReturnSuccess;
     }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID id, IOIndex depth) override {
-        return Scanout{unsigned(id),unsigned(depth)}.valid() ? 1ull<<depth : 0;
+        return supports({unsigned(id),unsigned(depth)}) ? 1ull<<depth : 0;
     }
     IOReturn getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *out) override {
         Scanout mode{unsigned(id),unsigned(depth)};
-        if (!out || !mode.valid() || aperture!=kIOFBSystemAperture) return kIOReturnBadArgument;
+        if (!out || !supports(mode) || aperture!=kIOFBSystemAperture) return kIOReturnBadArgument;
         *out={};
         out->activeWidth=Mode::width;
         out->activeHeight=Mode::height;
@@ -663,7 +672,11 @@ OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 bool XeFramebuffer::submitTransaction(xe::Flip f, Family::Transfer &transfer,
                                       Completion callback, void *ctx) {
     Guard held(lock);
-    if (!diag.active || diag.depth!=1 || !pipe || !pipe->power.running() || !callback || complete || !pipe->idle()) return false;
+    if (!diag.active || !pipe || !pipe->power.running() || !callback || complete || !pipe->idle()) return false;
+    // Only Family2 framebuffer allocations follow the boot BGRA8 mode.
+    // The cross-process Tile4 import contract is exclusively RGB10A2.
+    if (diag.depth!=1 && (modes.boot.link()!=8 || diag.mode!=1 || transfer.acquire || !f.dpt))
+        return false;
     if (transfer.acquire) {
         auto pool=transfer.acquire(transfer.provider);
         auto &o=transfer.offer;

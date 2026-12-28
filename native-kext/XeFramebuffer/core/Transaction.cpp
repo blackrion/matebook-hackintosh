@@ -14,6 +14,7 @@ bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_
 }
 
 bool Transaction::submitSurface(DptPool &dpt,DptPool::Key key,uint64_t fence,uint64_t guard) {
+    if (!mode.rgb10a2) return false; // Imported scanout slots are RGB10A2 only.
     auto target=dpt.queue(key,fence);
     if (!target) return false;
     if (!submitTransaction(fence,target,guard,true)) {
@@ -28,7 +29,7 @@ bool Transaction::produced(uint64_t fence, uint64_t ns) {
     if (!active || active != fence || programmed || ns < stamp) return false;
     auto next = sync;
     if (!next.signal(fence, ns) ||
-        !panel.arm(address, mode.pitch, tiledDpt, (PanelMode::clockHz+500)/1000, mode.hz)) return false;
+        !panel.arm(address, mode.pitch, tiledDpt, (PanelMode::clockHz+500)/1000, mode.hz, mode.bpc)) return false;
     sync = next;
     programmed = pipe.produced(fence);
     return programmed;

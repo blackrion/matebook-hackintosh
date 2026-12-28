@@ -14,6 +14,20 @@ CGXMappedDisplayStart 的 IOServiceOpen 失败（`0xe00002c7`）。
 PID 162 的崩溃报告显示 CoreDisplay 在 CGXMappedDisplayStart+12992 断言并 SIGABRT。
 这两处错误码不同，现场没有新驱动的调用栈或 Pipe A 寄存器。
 
+## E94AD33D 启动记录与离线复现
+
+本轮交接记录显示 XeFramebuffer 已从 AuxKC 加载，在 GOPProbe 留下
+`step=3, failure=3`。该快照没有保存寄存器，无法反推是哪一个条件最先失败。
+同机既有冷启日志给出的 GGTT 为 `0xfea00000`，DPA 为 `0x800000`，
+物理地址为 `0x4000800000`。旧检查会用 256 MiB 限制 32 位 GGTT，
+并拒绝 DDI 和 PIPE_MISC 共同表明的 8-bpc。两条路径在主机夹具中可分别复现。
+
+[Board 夹具](../tests/Board.hpp) 按该日志构造 5400 页，末端为
+`0xfff18000`（不含）。8-bpc 模拟值按掩码取 DDI `0x8a000006`、
+PIPE_MISC `0`、XRGB8888 格式 `8 << 23`。GGC、WOPCM、PSMI、VRR 和
+其余寄存器均为仿真输入。没有采到该次失败的逐位读数。实际引导仍须核对
+GOP、GGTT、Ready、FamilyStart、Online、首帧与扫描面交还。
+
 ## 匹配与接管
 
 - IONDRVFramebuffer 以名称 display、类别 IOFramebuffer、得分 20000 匹配。
@@ -44,7 +58,7 @@ PID 162 的崩溃报告显示 CoreDisplay 在 CGXMappedDisplayStart+12992 断言
   不把整个 BAR2 暴露给用户态。模式数量、列表、信息、时序、像素、启动和当前
   模式、切换、单连接属性及 DDC 均在 XeFramebuffer 实现并核验槽位。
   EDID 缺失时 hasDDCConnect 为假，getDDCBlock 返回未就绪。AUX 读取失败
-  本身不拒绝 start。图像仍需通过 2880×1920、120 Hz、10-bit 链路、
+  本身不拒绝 start。图像仍需通过 2880×1920、120 Hz、8 或 10-bpc 链路、
   线性步幅 11520、LIVE 一致、有效 GGTT、颜色寄存器读取及 AGDC 启动检查。
   Tile4 接管后不提供伪线性 CPU 映射。
 - 初始电源为 On，同态 On 不请求 XePanelStep7D55V1。缺少提供者时，
