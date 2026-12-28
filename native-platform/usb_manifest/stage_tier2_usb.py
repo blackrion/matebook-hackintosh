@@ -61,7 +61,7 @@ def render(plan):
 
 ```sh
 kmutil showloaded | grep -E 'FLMH|Voodoo|IntelXe'
-python3 -B -Werror native-platform/acceptance/verify_tier1_live.py
+python3 -B -Werror native-platform/acceptance/verify_tier2_live.py
 ioreg -r -c FLMHPlatformNative -lw0 | grep -E 'BatteryDeciKelvin|PackageThermalDelta|Fan[01]RPM|KeyboardBacklightLevel|BacklightRestoreFailed|AppliedEPP|PolicyValid|RestorePending'
 ```
 
@@ -79,7 +79,7 @@ AppliedEPP 交流 48、电池 128，256 无效。属性不能独立证明每核�
 """
 
 
-def assemble(root):
+def prepare(root):
     plan = tier1.prepare(root)
     with tempfile.TemporaryDirectory(dir=root) as work:
         folder = Path(work)/"platform"
@@ -91,6 +91,11 @@ def assemble(root):
                 kernel_disable=tier1.DISABLE + ["FLMHPlatform.kext"], unchanged=["IntelXe", "IntelXeFB"])
     plan["kernel_enable"][BUNDLE] = dict(BundlePath=BUNDLE, Enabled=True, Arch="x86_64",
                                          PlistPath="Contents/Info.plist", ExecutablePath="Contents/MacOS/FLMHPlatformNative")
+    return plan
+
+
+def assemble(root):
+    plan = prepare(root)
     tier1.finalize(root, plan, render(plan))
 
 

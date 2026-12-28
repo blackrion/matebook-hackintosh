@@ -97,7 +97,7 @@ class Hardware {
         for (auto &c:cpu) if (!c.ok) return false;
         return !overflow;
     }
-    bool topology() const {
+    bool topology() {
         unsigned p=0, e=0;
         for (auto &c:cpu) {
             unsigned siblings=0;
@@ -110,9 +110,11 @@ class Hardware {
             else if (c.kind==0x20 && !siblings) ++e;
             else return false;
         }
-        return Topology{p/2,e,p+e}.valid();
+        measured={p/2,e,p+e};
+        return measured.valid();
     }
 public:
+    Topology measured{};
     unsigned delta=Policy::invalid; // digital readout below package TCC activation, not absolute Celsius
     explicit Hardware(Backend &backend):io(backend) {}
     bool pending() const {
@@ -120,6 +122,7 @@ public:
         return false;
     }
     bool restore() {
+        measured={};
         delta=Policy::invalid;
         if (pending()) run(Pass::Restore);
         target=Policy::invalid;

@@ -168,7 +168,7 @@ void simulateService() {
     io.failRead=thermal;
     assert(h.apply(Profile::AC) && h.delta==Policy::invalid);
     io.failRead=0;
-    assert(h.apply(Profile::Battery) && h.delta==25);
+    assert(h.apply(Profile::Battery) && h.delta==25 && h.measured.valid());
     for (unsigned i=0;i<16;++i) assert((io.values[i]&mask)==(128ULL<<24));
     io.disabled=5;
     assert(!h.apply(Profile::AC) && h.pending());

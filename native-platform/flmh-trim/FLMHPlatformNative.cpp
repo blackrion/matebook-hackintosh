@@ -55,6 +55,11 @@ class FLMHPlatformNative final : public IOService {
         if (!force && known && applied==Policy::target(profile)) return;
         if (!known) hw.restore();
         applied=known && hw.apply(profile) ? Policy::target(profile) : Policy::invalid;
+        setProperty("CPUIDPCores",hw.measured.p,32);
+        setProperty("CPUIDECores",hw.measured.e,32);
+        setProperty("CPUIDThreads",hw.measured.threads,32);
+        setProperty("HWPVerified",applied!=Policy::invalid);
+        setProperty("ExternalConnected",known && profile!=Profile::Battery);
         setProperty("AppliedEPP",applied,32);
         setProperty("PackageThermalDelta",hw.delta,32);
         setProperty("PolicyValid",applied!=Policy::invalid);

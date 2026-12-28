@@ -1,14 +1,14 @@
-# FLMH 整机审计与 Phase D3 隔离实验 · Stage 3h / 4f / 5d / 6d
+# FLMH 整机审计与 Phase D4 隔离实验 · Stage 3h / 4f / 5d / 6d
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
 
-## Phase D3 · 三档实测导航
+## Phase D4 · 三档实测导航
 
 | 档位 | 仓库根入口 | 验收边界 |
 |---|---|---|
 | Tier 1 输入 | `python3 -B -Werror native-platform/usb_manifest/stage_tier1_usb.py` | 同四表先验原输入，再替换双输入。保留现役平台与图形。开机后运行下方只读验收，另测手势、松键和睡醒。 |
 | Tier 2 平台 | `python3 -B -Werror native-platform/usb_manifest/stage_tier2_usb.py` | Tier 1 通过后独立替换 FLMHPlatform，复测输入、图形与板级读数。 |
-| Tier 3 图形与媒体 | `native-platform/scripts/verify_native_all.sh` | 当前只做离线审查。资源移交、真 10-bit 120 Hz、跨进程 IOSurface、Metal 像素、沙盒 VideoToolbox 冷启与长稳均待实机验证。 |
+| Tier 3 图形与媒体 | `python3 -B -Werror native-platform/usb_manifest/stage_tier3_usb.py` | 仅独立测试盘离线审查。资源移交、真 10-bit 120 Hz、跨进程 IOSurface、Metal 像素、沙盒 VideoToolbox 冷启与长稳均待实机验证。 |
 
 Tier 1 开机进桌面后在仓库根执行下列命令。无需提权，终端报告走 stderr，JSON 走 stdout，可由调用方重定向。脚本不保存原始注册表。
 
@@ -20,6 +20,27 @@ python3 -B -Werror native-platform/acceptance/verify_tier1_live.py
 - 逐个按下、松开 Fn 组合后重跑，附操作顺序回传 FLMHUnknownScans。累计数后是最近 32 项，按时间还原，保留 E0 和断码。已映射键和独立 EC 事件不会入环。未知码本身不判失败。
 - 电池、USB、内屏、音频节点只能证明枚举，不能确认加载了哪四张表。图形要求现役双包与服务同时在线。比较至少 2 秒内的故障、复位、看门狗计数与分发掩码，缺失或变化均失败。不能排除采样前的故障或同一掩码位重复触发。
 - Tier 2 只读使用 `/tmp/native-platform-usb-stage-isolated/`。缺包时另行运行 `FLMH_STAGE_ALLOW_START=1 native-platform/flmh-trim/build.sh`。总装器复用四表及双输入核验，另查平台签名、匹配表、START=1 指令与 KDK ABI。审阅 `/tmp/native-tier2-usb-stage/` 下的 TIER2_MANIFEST.json、TIER2_OPENCORE_CHANGES.md 和 SHA256SUMS。按审查单核对旧平台停用、BTMP 缺失、双风扇、背光和 EPP。默认 START=0 包保持独立。
+
+## Tier 2 / Tier 3 开机只读验收
+
+在仓库根按本次启动档位选一条。无需 sudo，不调用 counters，不切换背光或供电。沿用 Tier 1 的 JSON、stderr 和退出码，旧驱动残留优先返回 2。
+
+```sh
+python3 -B -Werror native-platform/acceptance/verify_tier2_live.py
+python3 -B -Werror native-platform/acceptance/verify_tier3_live.py
+```
+
+- Tier 2 复查 Tier 1 输入、核心设备与现役图形，禁止旧平台及 VoodooGPIO 并存。隔离版新发布 CPUIDPCores、CPUIDECores、CPUIDThreads、HWPVerified、ExternalConnected。核对 4P+8E/16T、供电提供者与 EPP（交流 48、交流交互 32、电池 128）。这是驱动最近一次逐核探测与应用结果，不能区分 E 与 LP-E。PackageThermalDelta 是距 TCC 的温差。四表无 BTMP 时电池温度缺失或 0xffffffff 标为 `expected_absent_without_btmp`。分别在背光 0/1/2、插拔电源、睡醒后重跑，单次快照只检查当前档。
+- Tier 3 沿用输入和平台检查，要求旧图形退场。两个服务都发布 XeCounters，报告中帧缓冲组标为 FbCounters。检查各九项齐全及累计故障为零。只读探针用 clang 在临时目录编译，核对内屏挂接、CoreGraphics 2880×1920、120±0.1 Hz、RGB/BGR 10-bit 编码及默认 Metal 设备 registryID 与 XeGraphics 一致。不提交工作负载。快照不能证明物理链路色深、计数器事件覆盖、Metal 渲染或 VideoToolbox 硬解。
+- 在仓库根运行 `python3 -B -Werror -m unittest discover -s native-platform`。总装夹具替代签名、ABI 和编译步骤，只验证组装流程与拒绝条件。
+
+## Tier 3 离线总装
+
+**未签收，严禁用于主系统 EFI。XeGraphics / XeFramebuffer 未实机冷启签收，WebKit GPUProcess 沙盒与 VDBOX DW51 仍待验证。**
+
+只读校验 `/tmp/native-{input,platform,kext}-usb-stage-isolated/` 和 `/tmp/native-media-usb-stage/` 最新的 `review.*`。缺包、散列错误、START 不符、重复 Bundle ID、未闭合或循环依赖均阻断发布。平台默认包用 `native-platform/flmh-trim/build.sh` 刷新，隔离包加 `FLMH_STAGE_ALLOW_START=1`。默认 START=0 总检与独立实验分开。
+
+固定输出 `/tmp/native-tier3-usb-stage/`。核对 TIER3_OPENCORE_CHANGES.md、TIER3_MANIFEST.json 和 SHA256SUMS。ACPI/ 含四表，Kexts/ 含五个 START=1 驱动，Bundles/ 含 XeMTLDriver 和 XeVADriver，仅供离线审阅。不会生成完整 EFI、安装插件或写入启动盘。重新总装失败时既有目录仍为旧包。
 
 ## Tier 1 离线总装
 

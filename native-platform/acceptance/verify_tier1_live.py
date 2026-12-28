@@ -105,20 +105,20 @@ def evaluate(loaded, root, before, after):
     return dict(status="LEGACY_BOOT_DETECTED" if legacy else status, checks=checks)
 
 
-def collect():
+def collect(evaluator=evaluate):
     loaded = run("/usr/bin/kmutil", "showloaded").decode()
     before = gpu_sample()
     start = time.monotonic()
     root = plistlib.loads(run("/usr/sbin/ioreg", "-a", "-l", "-p", "IOService"))
     time.sleep(max(0, 2 - (time.monotonic()-start)))
-    report = evaluate(loaded, root, before, gpu_sample())
+    report = evaluator(loaded, root, before, gpu_sample())
     report["sample_seconds"] = round(time.monotonic()-start, 2)
     return report
 
 
-def main():
+def main(collector=collect):
     try:
-        report = collect()
+        report = collector()
     except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException, ExpatError) as exc:
         report = dict(status="FAIL", error=str(exc), checks={})
     print(json.dumps(report, ensure_ascii=False, indent=2))
