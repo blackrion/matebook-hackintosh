@@ -125,13 +125,13 @@ static void multitouch() {
     for (auto &c:r.contacts) c.id+=10;
     assert(mt.update(r,++t) && log.frames.back().count==10);
     r.contacts[0].id=16;
-    assert(!mt.update(r,++t));
-    assert(mt.expire(t+99998) && log.frames.back().touch);
+    assert(!mt.update(r,t+1));
+    assert(mt.expire(t+2499999) && log.frames.back().touch);
     log.fail=true;
-    assert(!mt.expire(t+100000));
+    assert(!mt.expire(t+2500000));
     log.fail=false;
-    assert(mt.expire(t+100001) && !log.frames.back().touch);
-    assert(log.frames.back().count==5);
+    assert(mt.expire(t+2500001) && !log.frames.back().touch);
+    assert(log.frames.back().count==5 && mt.timeoutReleases==1);
 }
 
 struct Rig {
@@ -201,7 +201,7 @@ static void powerCycles() {
         assert(!r.irq(t+4) && !r.log.frames.back().touch);
         r.s.feed(packet(1));
         assert(r.irq(t+5));
-        assert(r.pm.timer(t+100005) && !r.log.frames.back().touch);
+        assert(r.pm.timer(t+100005) && r.log.frames.back().touch);
         r.s.feed(packet(3));
         assert(r.irq(t+100006));
         assert(r.pm.setPowerState(false,t+100007) && r.pm.state()==State::off);

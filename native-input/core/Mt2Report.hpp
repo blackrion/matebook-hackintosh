@@ -17,9 +17,9 @@ struct Mt2Sink {
 };
 class Mt2Encoder {
     Mt2Sink output;
-    uint32_t milliseconds=0;
+    uint64_t elapsedUs=0, milliseconds=0;
     uint16_t scan=0;
-    uint8_t sequence=0, fraction=0;
+    uint8_t sequence=0;
     uint64_t lastUs=0;
     struct Path { int16_t x,y; uint8_t identity; };
     Path previous[17]{}; // GXTP path ID + 1, committed after delivery

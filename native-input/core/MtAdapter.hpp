@@ -30,13 +30,14 @@ class MtAdapter {
     const Typing *typing=nullptr;
     uint64_t window=250000;
     Finger previous[16]{};
-    struct Origin { uint16_t x,y; } origin[16]{};
-    uint16_t active=0, pending=0;
+    uint16_t active=0;
     bool button=false, deliveryFailed=false;
     uint64_t lastUs=0;
     uint16_t lastScan=0;
     bool send(const Gxtp7863Report &,uint64_t nowUs);
 public:
+    // Read on the same serialized work loop as update/expire.
+    unsigned typingOnlyFrames=0, timeoutReleases=0;
     explicit MtAdapter(EventSink output) : sink(output) {}
     void bindTyping(const Typing &clock,uint64_t windowUs=250000) {
         typing=&clock;

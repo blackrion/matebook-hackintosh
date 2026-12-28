@@ -43,6 +43,7 @@ public:
     unsigned sets=0,gets=0,lastID=0,sent=0,failed=0;
     unsigned nonempty=0,lastMeta=0;
     const flmh::HidOverI2C::InputStats *input=nullptr;
+    const flmh::MtAdapter *adapter=nullptr;
     bool dirty=false;
     void featureDone(unsigned &counter,uint8_t id) {
         __atomic_add_fetch(&counter,1,__ATOMIC_RELAXED);
@@ -51,7 +52,7 @@ public:
     }
     void stats(bool force=false) {
         if (!__atomic_exchange_n(&dirty,false,__ATOMIC_ACQUIRE) && !force) return;
-        auto *d=OSDictionary::withCapacity(11);
+        auto *d=OSDictionary::withCapacity(13);
         if (!d) return;
         auto add=[&](const char *key,unsigned value) {
             if (auto *n=OSNumber::withNumber(value,32)) {
@@ -66,6 +67,10 @@ public:
         add("input_frames_failed",failed);
         add("nonempty_frames",__atomic_load_n(&nonempty,__ATOMIC_RELAXED));
         add("last_mt2_meta",__atomic_load_n(&lastMeta,__ATOMIC_RELAXED));
+        if (adapter) {
+            add("typing_suppressed_frames",adapter->typingOnlyFrames);
+            add("timeout_releases",adapter->timeoutReleases);
+        }
         if (input) {
             add("decode_fail_frames",__atomic_load_n(&input->decodeFailures,__ATOMIC_RELAXED));
             add("raw_active_frames",__atomic_load_n(&input->rawActive,__ATOMIC_RELAXED));

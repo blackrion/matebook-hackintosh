@@ -15,12 +15,13 @@ static void palms() {
     };
     for (unsigned i=0;i<50;i++) {
         r.contacts[0].x=10+i%8;
-        send(0);
+        send(1);
+        assert(log.last.bytes[23]==(i ? 4 : 3));
     }
     r.contacts[0].x=45;
     r.contacts[1].areaMm2=299;
     send(2);
-    assert(log.last.bytes[23]==3 && log.last.bytes[45]==3);
+    assert(log.last.bytes[23]==4 && log.last.bytes[45]==3);
     r.contacts[0].x=0;
     r.contacts[1].areaMm2=400;
     send(2);
@@ -31,8 +32,8 @@ static void palms() {
     assert(log.last.bytes[23]==5 && log.last.mouse[1]);
     r.contacts[0].confident=true;
     r.click=false;
-    send(0);
-    assert(!log.last.mouse[1]);
+    send(1);
+    assert(log.last.bytes[23]==3 && !log.last.mouse[1]);
 }
 
 static void stress() {

@@ -12,11 +12,15 @@ static int position(int fixed,int low,int high) {
     return low+int((unsigned(fixed)*unsigned(high-low)+32768u)>>16);
 }
 
-// Signed eighths of mm/s from hundredths of mm and 100 us scan ticks.
-static uint16_t velocity(int delta,uint64_t ticks) {
-    if (!ticks || ticks>=1000) return 0;
-    int v=delta*800/int(ticks);
-    return uint16_t(v>32767 ? 32767 : v< -32768 ? -32768 : v);
+// 25G342 divides by 8, then normalizes against the same D9 span as
+// position. Round in microseconds, retaining direction below one LSB.
+static uint16_t velocity(int delta,uint64_t us) {
+    if (!delta) return 0;
+    const unsigned magnitude=unsigned(delta<0 ? -delta : delta);
+    uint64_t v=(magnitude*80000ull+us/2)/us;
+    if (!v) v=1;
+    if (delta<0) return uint16_t(v>32768 ? -32768 : -int(v));
+    return uint16_t(v>32767 ? 32767 : v);
 }
 
 bool Mt2Encoder::encode(const Collection &f) {
@@ -37,13 +41,16 @@ bool Mt2Encoder::encode(const Collection &f) {
     }
     Mt2Report report{};
     auto *h=report.bytes;
-    // Preserve 100 us fractions. After a long gap the 16-bit scan epoch is ambiguous.
-    uint64_t ticks=uint16_t(f.scan-scan);
-    if (!initialized) ticks=f.scan;
-    else if (f.nowUs-lastUs>=100000 || ticks>=0x8000)
-        ticks=(f.nowUs-lastUs)/100;
-    const uint64_t elapsed=ticks+fraction;
-    const uint32_t time=milliseconds+uint32_t(elapsed/10);
+    // Prefer the sensor clock over IRQ scheduling jitter. Duplicate,
+    // discontinuous or stale scans use monotonic host time instead.
+    const uint64_t host=f.nowUs-lastUs;
+    const unsigned ticks=uint16_t(f.scan-scan);
+    const uint64_t dt=ticks && ticks<1000 && host<100000 ? ticks*100u : host;
+    const uint64_t elapsed=initialized ? elapsedUs+dt : f.scan*100u;
+    // Keep sub-ms bursts ordered without permanently adding the rounding
+    // error. The on-wire low word wraps naturally after ~49.7 days.
+    uint64_t time=elapsed/1000;
+    if (initialized && time<=milliseconds) time=milliseconds+1;
     h[0]=0x44;
     h[1]=sequence;
     h[2]=Mt2Report::header;
@@ -79,20 +86,20 @@ bool Mt2Encoder::encode(const Collection &f) {
         put16(p+4,uint16_t(path.x));
         put16(p+6,uint16_t(path.y));
         if (p[1]==4 && old.identity) {
-            put16(p+8,velocity(path.x-old.x,ticks));
-            put16(p+10,velocity(path.y-old.y,ticks));
+            put16(p+8,velocity(path.x-old.x,dt ? dt : 1000));
+            put16(p+10,velocity(path.y-old.y,dt ? dt : 1000));
         }
-        // Binary contact proxy, not measured pressure. 154/256 is the
-        // smallest Q8.8 value above the 25G342 tap strength threshold.
+        // Binary proxies only. ID 4 has no ellipse or pressure channels.
+        // Leave margin above the strict 0.60 tap threshold.
         if (finger.touch) {
             put16(p+18,256); // binary size 1.0 supplies the in-range transition
-            put16(p+20,154);
+            put16(p+20,192);
         }
     }
     if (!output.emit(output.context,report)) return false;
     for (unsigned id=1;id<=16;++id) previous[id]=next[id];
     milliseconds=time;
-    fraction=uint8_t(elapsed%10);
+    elapsedUs=elapsed;
     scan=f.scan;
     lastUs=f.nowUs;
     initialized=true;

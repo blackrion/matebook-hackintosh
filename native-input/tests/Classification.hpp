@@ -59,12 +59,12 @@ static void classification() {
         lastX=x;
         // First replay the unmodified encoder output, then the old wire
         // format and single-variable controls around both thresholds.
-        for (int variant=-2;variant<=12;++variant) {
+        for (int variant=-2;variant<=13;++variant) {
             frame=log.last;
             if (variant==-1) {
                 frame.bytes[24]=0;
                 memset(frame.bytes+30,0,14);
-            } else if (variant==12) frame.bytes[42]=153;
+            } else if (variant>=12) frame.bytes[42]=stage==5 ? 0 : uint8_t(141+variant);
             else if (variant>=0) frame.bytes[24]=uint8_t(variant);
             const auto identity=frame.bytes[24];
             alignas(16) uint8_t device[8192]{}, rep[4096]{}, paths[2][0x258]{};
@@ -105,12 +105,12 @@ static void classification() {
             assert(!finger(path) && eligible(path)==valid);
         }
     }
-    std::puts("PASS 25G342 MultitouchHID identities 0..11, stages 3..5, resting, click source, translation, tap 0/153/154");
+    std::puts("PASS 25G342 MultitouchHID identities 0..11, stages 3..5, resting, click source, translation, tap 0/153/154/192");
 }
 
 // Exercise the actual screen filter before translation. Inputs outside the
 // report are controlled fixtures, including the candidate path and geometry.
-static void filteredStroke() {
+static float filteredStroke(unsigned step=36,unsigned axis=0,unsigned fingers=1,bool controls=true) {
     auto *mt=framework(), *hid=plugin();
     using Init=void (*)(void *,int,int,bool,const void *,unsigned);
     using Construct=void (*)(void *,int,int,void *);
@@ -123,31 +123,39 @@ static void filteredStroke() {
     using Convert=void (*)(const int16_t *,void *,const void *,uint64_t,unsigned,double);
     const int16_t edges[]={7869,-7356,9956,-174};
     // MTSurfaceDimensions +0x08 origin, +0x10 mm, +0x18 test pixels.
-    alignas(16) float surface[16]={0,0,-73.56f,-1.74f,152.25f,101.30f,1522.5f,1013};
+    alignas(16) float surface[16]={0,0,0,0,117,69,1170,690};
     alignas(16) uint8_t params[256]{}, zones[256]{}, tip[256]{};
     reinterpret_cast<Init>(hid+0x34326)(params,1000,0x27,false,surface,5);
     enum Stroke { legacy, noIdentity, noSize, noVelocity, current };
     const char *names[]={"legacy","no identity","no size","no velocity","current"};
-    for (int variant=legacy;variant<=current;++variant) {
+    float result=0;
+    for (int variant=controls ? legacy : current;variant<=current;++variant) {
         Capture log;
         Mt2Encoder encoder({&log,Capture::emit});
         MtAdapter pad(encoder.sink());
         Gxtp7863Report r{};
-        r.count=1;
-        r.contacts[0]={0,true,true,900,900};
-        alignas(16) uint8_t paths[2][0x258]{}, states[0x300]{}, motion[0x200]{};
-        auto *path=paths[1], *start=paths[0];
+        r.count=fingers;
+        r.contacts[0]={0,true,true,800,400};
+        r.contacts[1]={1,true,true,1600,400};
+        alignas(16) uint8_t paths[3][0x258]{}, states[0x300]{}, motion[0x200]{};
+        auto *start=paths[0];
         auto *dimensions=surface;
         memcpy(states+0x118,&start,sizeof start);
         memcpy(states+0x28,&dimensions,sizeof dimensions);
-        motion[0xc]=1;
-        reinterpret_cast<Construct>(hid+0xc8d8)(path,1000,0x27,nullptr);
+        for (unsigned j=1;j<=fingers;++j) {
+            motion[8+4*j]=uint8_t(j);
+            reinterpret_cast<Construct>(hid+0xc8d8)(paths[j],1000,0x27,nullptr);
+        }
         float total=0;
-        unsigned moved=0;
-        for (unsigned i=0;i<24;++i) {
-            r.scan=10000+i*80;
-            r.contacts[0].x+=36;
-            assert(pad.update(r,r.scan*100ull));
+        unsigned moved=0, translated=0;
+        for (unsigned i=0;i<=24;++i) {
+            if (!i) r.scan=10000;
+            else if (i!=12) r.scan+=80; // repeated scan during motion
+            if (i<24) for (unsigned j=0;j<fingers;++j) {
+                auto &c=r.contacts[j];
+                (axis ? c.y : c.x)+=step;
+            }
+            assert(pad.update(r,1000000+i*8000ull));
             auto frame=log.last;
             if (variant==legacy) {
                 frame.bytes[24]=0;
@@ -161,22 +169,45 @@ static void filteredStroke() {
             double time=read32(rep)/1000.;
             memcpy(states+16,states+8,8);
             memcpy(states+8,&time,8);
-            reinterpret_cast<Convert>(mt+0x16ed0)(edges,contact,rep+0x74,i,0,time);
-            reinterpret_cast<Update>(hid+0xcbb4)(path,contact,time,surface,zones);
-            reinterpret_cast<Filter>(hid+0xf2ac)(path,states,surface,params,tip);
-            auto mask=reinterpret_cast<Mask>(hid+0xd82a)(path);
-            if (!i) assert((mask&3)==(variant==legacy || variant==noSize ? 2u : 3u));
-            moved+=bool(mask&4);
+            for (unsigned j=1;j<=fingers;++j) {
+                auto *path=paths[j];
+                reinterpret_cast<Convert>(mt+0x16ed0)(edges,contact,rep+0x74+30*(j-1),i,0,time);
+                reinterpret_cast<Update>(hid+0xcbb4)(path,contact,time,surface,zones);
+                reinterpret_cast<Filter>(hid+0xf2ac)(path,states,surface,params,tip);
+                auto mask=reinterpret_cast<Mask>(hid+0xd82a)(path);
+                if (!i) assert((mask&3)==(variant==legacy || variant==noSize ? 2u : 3u));
+                if (i<24) moved+=bool(mask&4);
+                if (variant==current && i && i<24) {
+                    float v;
+                    memcpy(&v,contact+0x28+axis*4,4);
+                    float expected=step*125.f/(axis ? -2176 : 3684);
+                    assert(v/expected>0.96f && v/expected<1.04f);
+                }
+            }
             reinterpret_cast<Extract>(hid+0x360e)(motion,states);
             float dx;
-            memcpy(&dx,motion+0xc0,4);
+            memcpy(&dx,motion+0xc0+4*axis,4);
+            if (variant==current) {
+                // Default screen hysteresis absorbs the beginning of a slow
+                // stroke. Once moving, even the duplicate scan must translate.
+                if (!i || i==24) assert(dx==0);
+                else {
+                    if (translated || step>=36 || i>=6) assert(dx>0);
+                    translated+=dx>0;
+                }
+            }
             total+=dx;
         }
-        reinterpret_cast<Destroy>(hid+0xcb28)(path);
+        for (unsigned j=1;j<=fingers;++j) reinterpret_cast<Destroy>(hid+0xcb28)(paths[j]);
         if (variant==legacy || variant==noIdentity || variant==noVelocity) assert(total==0);
         if (variant==noIdentity) assert(moved==23);
         if (variant==noVelocity) assert(!moved);
-        if (variant==current) assert(total>0 && moved==23);
-        std::printf("PASS filtered stroke %s, %u move masks, dx %.2f\n",names[variant],moved,total);
+        if (variant==current) {
+            assert(total>0 && translated==(step==8 ? 18u : 23u));
+            result=total;
+        }
+        std::printf("PASS %u-finger %c step %u %s, %u move masks, delta %.2f\n",
+                    fingers,axis ? 'Y' : 'X',step,names[variant],moved,total);
     }
+    return result;
 }

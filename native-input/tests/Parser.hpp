@@ -86,7 +86,7 @@ struct Capture {
             float density,velocity[2];
             memcpy(&density,contact+0x5c,4);
             memcpy(velocity,contact+0x4c,8);
-            assert(density==(wire[1]==5 ? 0.f : 154.f/256));
+            assert(density==(wire[1]==5 ? 0.f : 192.f/256));
             assert(velocity[0]==int16_t(le16(wire+8))/8.f);
             assert(velocity[1]==int16_t(le16(wire+10))/8.f);
             if (self.checkContact) self.checkContact(contact);

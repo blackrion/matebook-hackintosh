@@ -78,6 +78,7 @@ class FLMHLpss : public IOService {
         }
         child=device;
         child->input=&session->hid.input;
+        child->adapter=&session->events;
         child->stats(true);
         child->registerService();
         FLMH_LOG("FLMHTouchpad: streaming, HID registered\n");

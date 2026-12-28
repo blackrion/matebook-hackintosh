@@ -13,29 +13,15 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
     frame.nowUs=nowUs;
     frame.button=r.click;
     frame.changes=button!=r.click ? 0x80 : 0;
-    uint16_t next=0, held=0;
-    Origin anchors[16]{};
+    uint16_t next=0;
     unsigned touches=0;
     const bool suppress=typing && typing->recent(nowUs,window);
     for (unsigned i=0; i<r.count; ++i) {
         const auto &c=r.contacts[i];
         if (!c.tip || !c.confident || c.areaMm2>=300) continue;
-        // Hundredths of a mm. Hold new contacts in a 2 mm rim until
-        // deliberate 1 mm displacement. Keep tracking drags into the rim.
-        const unsigned bit=1u<<c.id;
-        if (!(active&bit)) {
-            if (suppress) continue;
-            const unsigned x=c.x*11760u/3684, y=c.y*6960u/2176;
-            if ((pending&bit) || x<200 || y<200 || x>11560 || y>6760) {
-                auto &a=anchors[c.id];
-                a=(pending&bit) ? origin[c.id] : Origin{uint16_t(x),uint16_t(y)};
-                const int dx=int(x)-a.x, dy=int(y)-a.y;
-                if (dx*dx+dy*dy<10000) {
-                    held|=bit;
-                    continue;
-                }
-            }
-        }
+        // GXTP already supplies confidence. A stationary edge contact can
+        // be a tap. Suppress new paths during typing, never the button.
+        if (suppress && !(active&(1u<<c.id))) continue;
         next|=1u<<c.id;
         auto &f=frame.children[frame.count++];
         f={unsigned(c.id)+1,fixed(c.x,3684),fixed(c.y,2176),true,0};
@@ -66,8 +52,7 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
         return false; // keep last delivered state for a retry
     for (unsigned i=0; i<touches; ++i)
         previous[frame.children[i].index-1]=frame.children[i];
-    for (unsigned i=0;i<16;i++) if (held&(1u<<i)) origin[i]=anchors[i];
-    pending=held;
+    if (suppress && r.active && !next) ++typingOnlyFrames;
     active=next;
     button=r.click;
     return true;
@@ -76,14 +61,21 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
 bool MtAdapter::release() {
     // Power-on precedes HID publication. Only flush outstanding state,
     // including a partially delivered mouse/path pair.
-    if (!active && !button && !pending && !deliveryFailed) return true;
+    if (!active && !button && !deliveryFailed) return true;
     Gxtp7863Report empty{};
     empty.scan=lastScan;
     return send(empty,lastUs);
 }
 
 bool MtAdapter::expire(uint64_t nowUs) {
-    return (!active && !button && !pending) || nowUs-lastUs<100000 || release();
+    // Silence alone is normal during a hold. Bound stuck state if the
+    // final IRQ is lost. Explicit up, power loss and bus faults flush now.
+    if ((!active && !button) || nowUs-lastUs<2500000) return true;
+    Gxtp7863Report empty{};
+    empty.scan=lastScan;
+    if (!send(empty,nowUs)) return false;
+    ++timeoutReleases;
+    return true;
 }
 
 bool MtAdapter::update(const Gxtp7863Report &r, uint64_t nowUs) {
@@ -96,7 +88,7 @@ bool MtAdapter::update(const Gxtp7863Report &r, uint64_t nowUs) {
         seen|=1u<<c.id;
     }
     if (!expire(nowUs)) return false;
-    if ((active || pending || button) && uint16_t(r.scan-lastScan)>=0x8000) return false;
+    if ((active || button) && uint16_t(r.scan-lastScan)>=0x8000) return false;
     if (!send(r,nowUs)) return false;
     lastScan=r.scan;
     lastUs=nowUs;
