@@ -138,3 +138,27 @@ kern_return_t xeEncodeBatch(const XeChannel *channel,const uint32_t *handles,uns
     *out=args;
     return KERN_SUCCESS;
 }
+
+kern_return_t xeEncodeInline(const XeChannel *ch,const uint32_t *ids,unsigned count,XeSubmitArgs *out,
+                             unsigned engine,const uint32_t *words,unsigned n) {
+    if (!ch || !out || !words || !n || n>XeMaxWords || words[n-1]!=XeMIEnd || engine>XeMICopy)
+        return kIOReturnBadArgument;
+    XeInlineBatch batch={.opcode=XeInlineMI,.bytes=16+4*n,.engine=engine};
+    __builtin_memcpy(batch.words,words,n*4);
+    XeBatchBlock block;
+    XeChannel local=*ch;
+    XeKernelCommand cmd;
+    local.memory.address=(uintptr_t)&cmd;
+    local.second.address=(uintptr_t)&block;
+    XeSubmitArgs args;
+    if (xeEncodeBatch(&local,ids,count,&args)) return kIOReturnBadArgument;
+    size_t size=offsetof(XeBatchBlock,group)+block.groups*sizeof(XeResourceGroup);
+    uintptr_t a=ch->memory.address,b=ch->second.address;
+    if (!a || !b || ch->memory.bytes<batch.bytes || a>UINTPTR_MAX-batch.bytes ||
+        b>UINTPTR_MAX-size || (a<b+size && b<a+batch.bytes)) return kIOReturnBadArgument;
+    block.end=batch.bytes;
+    __builtin_memcpy((void *)a,&batch,batch.bytes);
+    __builtin_memcpy((void *)b,&block,size);
+    *out=args;
+    return KERN_SUCCESS;
+}

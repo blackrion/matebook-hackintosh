@@ -44,7 +44,7 @@ bool Contexts::ack(unsigned i,unsigned mode) {
 bool Contexts::start(unsigned i) {
     auto &s=slots[i];
     s.state=Quarantined;
-    uint32_t desc=0, engine=s.kind==Compute ? 4:0, id=first+i;
+    uint32_t desc=0, engine=s.kind==Compute ? 4:s.kind==Copy ? 3:0, id=first+i;
     if (!mtl::lrc({nullptr,arena+i*stride,0,stride},base+i*stride,s.root,engine,0,0,desc)) return false;
     s.tail=0;
     __atomic_store_n(word(i),0,__ATOMIC_RELEASE);
@@ -57,11 +57,11 @@ bool Contexts::start(unsigned i) {
     return true;
 }
 int Contexts::open(uint64_t owner,Kind kind,uint64_t root) {
-    if (!ct || !owner || kind>Compute || !mtl::pte(root,0)) return -1;
+    if (!ct || !owner || kind>Copy || !mtl::pte(root,0)) return -1;
     for (auto &s:slots) if (s.owner==owner && s.kind==kind) return -1;
     for (unsigned i=0;i<capacity;++i) {
         auto &s=slots[i];
-        if ((i==0)!=(kind==Display) || s.state!=Free) continue;
+        if ((i==0)!=(kind==Display) || s.state!=Free || !available(i)) continue;
         s.owner=owner;
         s.root=root;
         s.kind=kind;
@@ -70,11 +70,43 @@ int Contexts::open(uint64_t owner,Kind kind,uint64_t root) {
     ++refused;
     return -1;
 }
-bool Contexts::submit(unsigned i,uint64_t owner,uint64_t token) {
-    if (!ct || i>=capacity || token>UINT32_MAX) return false;
+bool Contexts::submit(unsigned i,uint64_t owner,uint64_t token,const Batch *batch) {
+    if (!ct || i>=capacity || !available(i) || token>UINT32_MAX) return false;
     auto &s=slots[i];
     if (s.owner!=owner || s.state!=Ready || token<=s.last) return false;
     auto ring=reinterpret_cast<uint32_t *>(arena+i*stride);
+    if (batch) {
+        unsigned wait=capacity;
+        for (unsigned j=0;j<capacity;++j) {
+            auto &other=slots[j];
+            if (!other.access[0]) continue;
+            for (auto ptr:batch->access) if (ptr)
+                for (auto prev:other.access) if (ptr==prev && ptr!=batch->primary) return false;
+            for (unsigned k=1;k<XeMaxResources;++k)
+                if (other.access[k]==batch->primary) return false;
+            if (other.access[0]!=batch->primary) continue;
+            if (other.state!=Running || s.kind!=Display || batch->writes ||
+                other.kind==Display || wait!=capacity) return false;
+            wait=j;
+        }
+        // Pad before wrapping so a command never straddles the ring end.
+        unsigned bytes=((batch->length+(wait<capacity ? 5:0)+7)&~7u)*4;
+        if (s.tail+bytes>mtl::ringBytes) {
+            __builtin_memset(ring+s.tail/4,0,mtl::ringBytes-s.tail);
+            s.tail=0;
+        }
+        auto dst=ring+s.tail/4;
+        __builtin_memset(dst,0,bytes);
+        if (wait<capacity) {
+            // Gen12.5 MI_SEMAPHORE_WAIT, GGTT, equal, GPU polling.
+            dst[0]=0x0e40c003; dst[1]=slots[wait].last;
+            dst[2]=pageVA+stamp(wait); dst+=5;
+            s.waitingOn=wait;
+        }
+        __builtin_memcpy(dst,batch->packet.words,batch->length*4);
+        s.tail=(s.tail+bytes)%mtl::ringBytes;
+        __builtin_memcpy(s.access,batch->access,sizeof(s.access));
+    }
     uint32_t packet[]={0x04000001,0x10400002,pageVA+stamp(i),0,uint32_t(token),0x01000000,0x02800000,0};
     __builtin_memcpy(ring+s.tail/4,packet,sizeof(packet));
     s.tail=(s.tail+sizeof(packet))%mtl::ringBytes;
@@ -94,6 +126,8 @@ bool Contexts::retire(unsigned i,uint64_t owner,uint64_t token) {
     if (s.owner!=owner || s.state!=Running || token!=s.last ||
         __atomic_load_n(word(i),__ATOMIC_ACQUIRE)!=token) return false;
     s.state=Ready;
+    __builtin_memset(s.access,0,sizeof(s.access));
+    s.waitingOn=capacity;
     return true;
 }
 bool Contexts::revoke(unsigned i,uint64_t owner,bool fault) {
@@ -112,6 +146,8 @@ bool Contexts::revoke(unsigned i,uint64_t owner,bool fault) {
     if (!fault) { s={}; return true; }
     graphicsCounters.add(Counters::reset);
     if (s.kind!=Display) graphicsCounters.add(Counters::banned_clients);
+    __builtin_memset(s.access,0,sizeof(s.access));
+    s.waitingOn=capacity;
     ++s.resets;
     s.state=Banned;
     return s.kind!=Display || start(i);

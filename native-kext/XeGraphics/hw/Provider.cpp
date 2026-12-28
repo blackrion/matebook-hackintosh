@@ -102,7 +102,7 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     family.ctx=p;
     family.hardware=p;
     family.scanout=[](void *b){ return Provider::get(b).owner.boot.scanout(); };
-    family.stage=[](void *b,IOMemoryDescriptor *backing,uint64_t root,uint64_t token){
+    family.stage=[](void *b,const IOMemoryDescriptor *backing,uint64_t root,uint64_t token){
         auto &p=Provider::get(b);
         if (!root || !token) return uint64_t(0);
         // A timestamp for an unrelated compute buffer never authorizes a flip.

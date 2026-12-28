@@ -842,7 +842,13 @@ static BOOL addressMode(MTLSamplerAddressMode m,enum nm_address *out) {
         size_t side=256u>>plane, bpp=(ten ? 2u : 1u)<<plane;
         size_t pitch=IOSurfaceGetBytesPerRowOfPlane(s,plane), size=IOSurfaceGetAllocSize(s);
         uintptr_t base=(uintptr_t)IOSurfaceGetBaseAddress(s);
-        size_t off=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(s,plane)-base;
+        XeSurfaceLayout layout={ten ? XeP010:XeNV12,2,0,256,256,size,{}};
+        for (unsigned i=0;i<2;++i)
+            layout.plane[i]=(XePlaneLayout){IOSurfaceGetWidthOfPlane(s,i),IOSurfaceGetHeightOfPlane(s,i),
+                IOSurfaceGetBytesPerElementOfPlane(s,i),IOSurfaceGetBytesPerRowOfPlane(s,i),
+                (uintptr_t)IOSurfaceGetBaseAddressOfPlane(s,i)-base};
+        if (!xeValidSurface(&layout)) return nil;
+        size_t off=layout.plane[plane].offset;
         if (!base || base%4096 || !size || size%4096 || size>(1u<<24) || off>=size || off%64 ||
             pitch<side*bpp || pitch%64 || pitch>(size-off)/side || pitch>262144 ||
             d.width!=side || d.height!=side || d.pixelFormat!=expected ||
@@ -870,6 +876,11 @@ static BOOL addressMode(MTLSamplerAddressMode m,enum nm_address *out) {
          (tile || d.usage!=(MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead))) ||
         d.storageMode != MTLStorageModeShared)
         return nil;
+    if (!hdr) {
+        XeSurfaceLayout layout={opaque || !tile ? XeBGRA8:XeRGB10A2,1,tile,256,256,
+            IOSurfaceGetAllocSize(s),{{256,256,4,IOSurfaceGetBytesPerRow(s),0}}};
+        if (!xeValidSurface(&layout)) return nil;
+    }
     XeMTLTexture *t = [XeMTLTexture new];
     t.backing = (__bridge id)s;
     t.format = d.pixelFormat;

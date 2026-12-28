@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "Display.hpp"
+#include "../../XeMTLDriver/Surface.h"
 
 namespace xe {
 bool PanelMode::valid() const {
-    return w == width && h == height && (hz == 120 || hz == 60) && bpc == 10 && rgb10a2 &&
+    XeSurfaceLayout layout{XeRGB10A2,1,tile4,w,h,uint64_t(pitch)*h,{{w,h,4,pitch,0}}};
+    return xeValidSurface(&layout) && w == width && h == height && (hz == 120 || hz == 60) && bpc == 10 && rgb10a2 &&
            tile4 && pitch >= width * 4 && !(pitch % 128);
 }
 

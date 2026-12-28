@@ -43,6 +43,10 @@ class Preflight(unittest.TestCase):
         report = self.audit()
         self.assertTrue(report["offline_ok"])
         self.assertFalse(report["boot_ready"])
+        caps = report["capabilities"]
+        self.assertEqual(caps["max_resources"], 32)
+        self.assertFalse(caps["general_draw_dispatch"])
+        self.assertFalse(caps["physical_handoff_verified"])
         self.assertEqual(report["contexts"], dict(observed=False, ready=False))
 
     def test_contexts(self):

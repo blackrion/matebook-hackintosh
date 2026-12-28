@@ -103,6 +103,7 @@ class AddressSpace {
     }
     bool notification = false;
     unsigned shmem = 0;
+    bool publish(Graphics &,uint32_t,void *,Stage,const Batch *);
     bool schedule(Graphics &,uint32_t,uint64_t);
     bool unbind(Mapping &);
 public:
@@ -121,6 +122,8 @@ public:
     bool submitPages(Graphics &, const void *, unsigned, SubmissionPage commands,
                      SubmissionPage segments, uint64_t deadline, void *ctx=nullptr, Stage stage=nullptr);
     bool submit(Graphics &, const void *, unsigned, uint64_t deadline);
+    struct Resident { uint32_t id; const void *descriptor; };
+    bool dispatchBatch(Graphics &,const Resident *,unsigned,const void *,uintptr_t,void *,Stage);
     bool dispatch(Graphics &,uint32_t,const void *,uintptr_t,void *,Stage);
     bool timeout(Graphics &,uint64_t token);
     bool restart(Graphics &,const Boot &);

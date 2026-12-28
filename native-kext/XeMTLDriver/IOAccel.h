@@ -49,3 +49,5 @@ kern_return_t xeExchange(const XePacket *);
 kern_return_t xeEncodeSegment(uint32_t, XeSegment *);
 kern_return_t xeEncodeSubmit(const XeChannel *, const XeSegment *, XeSubmitArgs *);
 kern_return_t xeEncodeBatch(const XeChannel *, const uint32_t *, unsigned, XeSubmitArgs *);
+kern_return_t xeEncodeInline(const XeChannel *, const uint32_t *, unsigned, XeSubmitArgs *,
+                             unsigned, const uint32_t *, unsigned);

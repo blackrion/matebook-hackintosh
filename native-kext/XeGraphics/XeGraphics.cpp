@@ -4,6 +4,7 @@
 #include "Gate.hpp"
 #include "core/Counters.hpp"
 #include "../XeMTLDriver/Segment.h"
+#include "../XeMTLDriver/Surface.h"
 #include "hw/Device.hpp"
 #include "hw/Family.hpp"
 #include "Display.inc"
@@ -50,8 +51,11 @@ class XeAccelSharedUserClient final : public IOAccelSharedUserClient2 {
     OSDeclareDefaultStructors(XeAccelSharedUserClient)
     struct Slot {
         xe::Resource mapping;
-        IOMemoryDescriptor *backing=nullptr;
+        // Before pinning, the input descriptor is borrowed. Once pinned,
+        // IODMACommand owns the descriptor and this word owns the surface.
+        union { IOMemoryDescriptor *input=nullptr; OSObject *surface; };
         IODMACommand *dma=nullptr;
+        const IOMemoryDescriptor *backing() const { return dma ? dma->getMemoryDescriptor():nullptr; }
     } slots[32];
     Slot *find(IOAccelResource2 *r) {
         for (auto &s:slots) if (s.mapping.handle(r)) return &s;
@@ -84,11 +88,30 @@ public:
         }
         // Only the compositor primary can authorize a scanout fence.
         auto &first=*find(items[0]);
-        struct StageContext { Family &ops; IOMemoryDescriptor *backing; } ctx{ops,first.backing};
-        return first.mapping.submit(*gpu,items[0],a,b,&ctx,[](void *p,uint64_t root,uint64_t token) {
+        struct StageContext { Family &ops; const IOMemoryDescriptor *backing; } ctx{ops,first.backing()};
+        auto stage=[](void *p,uint64_t root,uint64_t token) {
             auto &c=*static_cast<StageContext *>(p);
             return c.ops.stage(c.ops.hardware,c.backing,root,token);
-        });
+        };
+        if (uintptr_t(b)<uintptr_t(a)) return false;
+        auto bytes=uintptr_t(b)-uintptr_t(a);
+        XeInlineBatch barrier{};
+        if (bytes==sizeof(XeKernelCommand)) {
+            if (!space->display) return first.mapping.submit(*gpu,items[0],a,b,&ctx,stage);
+            // A legacy display timestamp must also wait for a shared writer.
+            if (!xe::admission.command(a,bytes)) return false;
+            barrier.opcode=XeInlineMI;
+            barrier.bytes=20;
+            barrier.words[0]=XeMIEnd;
+            a=&barrier;
+            bytes=barrier.bytes;
+        }
+        xe::AddressSpace::Resident list[XeMaxResources];
+        for (unsigned i=0;i<count;++i) {
+            auto &s=*find(items[i]);
+            list[i]={s.mapping.handle(items[i]),s.backing()};
+        }
+        return space->dispatchBatch(*gpu,list,count,a,bytes,&ctx,stage);
     }
     void reap() { for (auto &s:slots) s.mapping.reap(); }
     bool start(IOService *p) override {
@@ -604,6 +627,47 @@ void *XeGraphics::newVidMemory() { return nullptr; }
 class IOSurface {
 public:
     IOMemoryDescriptor *getMemoryDescriptor() const;
+    unsigned getPixelFormat() const;
+    unsigned getPlaneCount() const;
+    uint64_t getWidth() const;
+    uint64_t getHeight() const;
+    uint64_t getBytesPerRow() const;
+    unsigned getBytesPerElement() const;
+    uint64_t getAllocSize() const;
+    uint64_t getAllocOffset() const;
+    uint64_t getPlaneWidth(unsigned) const;
+    uint64_t getPlaneHeight(unsigned) const;
+    uint64_t getPlaneBytesPerRow(unsigned) const;
+    unsigned getPlaneBytesPerElement(unsigned) const;
+    uint64_t getPlaneOffset(unsigned) const;
+    bool validLayout(uint64_t bytes) const {
+        if (getAllocOffset() || getAllocSize()!=bytes) return false;
+        XeSurfaceLayout layout{};
+        layout.width=getWidth();
+        layout.height=getHeight();
+        layout.bytes=bytes;
+        layout.planes=getPlaneCount();
+        switch (getPixelFormat()) {
+            // XeMTL opaque four-byte tiles. Geometry does not grant scanout.
+            case 0: layout.format=XeRGB10A2; layout.tile4=1; break;
+            case 0x42475241: layout.format=XeBGRA8; break; // BGRA
+            case 0x6c313072: layout.format=XeRGB10A2; break; // l10r
+            case 0x34323076: layout.format=XeNV12; break; // 420v
+            case 0x78343230: layout.format=XeP010; break; // x420
+            default: return false;
+        }
+        if (layout.format>=XeNV12) {
+            if (layout.planes!=2) return false;
+            for (unsigned i=0;i<2;++i)
+                layout.plane[i]={getPlaneWidth(i),getPlaneHeight(i),getPlaneBytesPerElement(i),
+                                 getPlaneBytesPerRow(i),getPlaneOffset(i)};
+        } else {
+            if (layout.planes) return false;
+            layout.planes=1;
+            layout.plane[0]={layout.width,layout.height,getBytesPerElement(),getBytesPerRow(),0};
+        }
+        return xeValidSurface(&layout);
+    }
 };
 class XeAccelResource final : public IOAccelResource2 {
     OSDeclareDefaultStructors(XeAccelResource)
@@ -618,7 +682,7 @@ public:
     XeGraphics *graphics = nullptr;
     IOAccelShared2 *key = nullptr;
     unsigned depth = 0;
-    bool initialized = false;
+    bool initialized = false, surfaceChild = false;
     unsigned rebuildPagingBuffer();
     unsigned getLevelOffset(unsigned char, unsigned char, int *);
     unsigned getBackingLevelOffset(unsigned char, unsigned char, int *);
@@ -632,6 +696,7 @@ bool XeAccelResource::init(IOGraphicsAccelerator2 *g, IOAccelShared2 *k, unsigne
     if (!XE_ALLOW_LIVE_HW_START || !g || !IOAccelResource2::init(g, k, type)) return false;
     graphics = OSDynamicCast(XeGraphics, g);
     key = k;
+    surfaceChild=type==0x82;
     return graphics != nullptr;
 }
 bool XeAccelResource::allocMemory(IOAccelShared2 *k) {
@@ -673,20 +738,39 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
         (range.surface && range.descriptor)) return false;
     auto d = range.surface ? range.surface->getMemoryDescriptor() : range.descriptor;
     if (!d) return false;
+    auto resource=OSDynamicCast(XeAccelResource,r);
+    if (!resource) return false;
+    OSObject *surfaceOwner=nullptr;
+    if (resource->surfaceChild) {
+        // KDK 25G342 newResourceWithIOSurface (22a27,22a3e,22acc) and
+        // newResourceWithIOSurfaceDeviceCache (22790,2285e). Only follow
+        // the family-owned parent/cache pair for this resource type.
+        auto parent=OSDynamicCast(XeAccelResource,queueField<OSObject *>(r,0xe0));
+        if (!parent || parent->key || parent->graphics!=resource->graphics) return false;
+        auto cache=queueField<OSObject *>(parent,0xe0);
+        if (!cache || !cache->metaCast("IOSurfaceDeviceCache") ||
+            queueField<IOAccelResource2 *>(cache,0x20)!=parent) return false;
+        auto obj=queueField<OSObject *>(cache,0x10);
+        if (!obj || !obj->metaCast("IOSurface")) return false;
+        auto surface=reinterpret_cast<const IOSurface *>(obj);
+        if (surface->getMemoryDescriptor()!=d || !surface->validLayout(range.bytes)) return false;
+        surfaceOwner=obj;
+    }
     Slot *entry=find(r);
     if (!entry) for (auto &s:slots) if (!s.dma) { entry=&s; break; }
-    if (!entry || (entry->dma && entry->backing!=d)) return false;
-    entry->backing=d;
+    if (!entry || (entry->dma && (entry->backing()!=d || entry->surface!=surfaceOwner))) return false;
+    if (!entry->dma) entry->input=d;
     // IOMemoryDescriptor physical segments need not equal device addresses.
     // Keep one DMA command pinned through the last outstanding GPU reference.
-    return entry->mapping.prepare(*space,r,range.va,range.bytes,{entry,
+    bool prepared=entry->mapping.prepare(*space,r,range.va,range.bytes,{entry,
         [](void *ptr,unsigned bytes) {
             auto &c=*static_cast<Slot *>(ptr);
-            if (c.dma || c.backing->getLength()!=bytes) return false;
+            if (c.dma || c.input->getLength()!=bytes) return false;
             auto cmd=IODMACommand::withSpecification(kIODMACommandOutputHost64,46,4096,
                                                       IODMACommand::kMapped,bytes,4096);
             if (!cmd) return false;
-            if (cmd->setMemoryDescriptor(c.backing)!=kIOReturnSuccess) { cmd->release(); return false; }
+            if (cmd->setMemoryDescriptor(c.input)!=kIOReturnSuccess) { cmd->release(); return false; }
+            c.surface=nullptr;
             c.dma=cmd;
             return true;
         },[](void *ptr,unsigned offset)->uint64_t {
@@ -703,8 +787,14 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
             c.dma->clearMemoryDescriptor();
             c.dma->release();
             c.dma=nullptr;
-            c.backing=nullptr;
+            if (c.surface) c.surface->release();
+            c.input=nullptr;
         }});
+    if (prepared && surfaceOwner && !entry->surface) {
+        surfaceOwner->retain();
+        entry->surface=surfaceOwner;
+    }
+    return prepared;
 }
 // Family2 45c34..45c62 brackets slot a00 with list prepare/complete.
 // 33c30..33c50 walks a kernel-owned array of prepared resource pointers.

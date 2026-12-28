@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Board.hpp"
 #include "Contexts.inc"
+#include "Batch.inc"
 static void dirtyIRQ() {
     Sim sim;
     auto &r=sim.regs;
@@ -30,6 +31,9 @@ static void dirtyIRQ() {
 
 int main(int argc,char **argv) {
     dirtyIRQ();
+    layouts();
+    Board admissionBoard; admissionBoard.run(nullptr,batches);
+    Board sharedBoard; sharedBoard.run(nullptr,handoff);
     Board flips; flips.run(nullptr,isolatedFlips);
     Board multiBoard; multiBoard.run(nullptr,multi);
     Sim transient;

@@ -2,6 +2,7 @@
 #import "Offline.h"
 #import <IOSurface/IOSurface.h>
 #include "XeTransport.h"
+#include "Surface.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <IOKit/IOKitLib.h>
 

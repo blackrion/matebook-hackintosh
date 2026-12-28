@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "../hw/GuCPhysCT.hpp"
+#include "Batch.hpp"
 namespace xe {
 // All operations run on the device gate. Hardware owns each published tail
 // until stamp retirement or DISABLE_DONE followed by DEREGISTER_DONE.
 class Contexts {
 public:
     static constexpr unsigned capacity=6, first=4, stride=18*4096;
-    enum Kind { Display, Render, Compute };
+    enum Kind { Display, Render, Compute, Copy };
     enum State { Free, Parked, Ready, Running, Quarantined, Banned };
     struct Slot {
         uint64_t owner=0, root=0, bells=0, submissions=0, resets=0;
         uint32_t tail=0, last=0;
+        const void *access[XeMaxResources]{};
+        unsigned waitingOn=capacity;
         Kind kind=Render;
         State state=Free;
     };
@@ -24,7 +27,11 @@ public:
     bool busy() const;
     bool late(const uint32_t *,unsigned) const;
     int open(uint64_t,Kind,uint64_t);
-    bool submit(unsigned,uint64_t,uint64_t);
+    bool submit(unsigned,uint64_t,uint64_t,const Batch * = nullptr);
+    bool available(unsigned i) const {
+        for (auto &s:slots) if (s.waitingOn==i) return false;
+        return true;
+    }
     bool retire(unsigned,uint64_t,uint64_t);
     bool revoke(unsigned,uint64_t,bool fault);
 private:

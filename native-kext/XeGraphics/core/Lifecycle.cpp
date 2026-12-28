@@ -296,6 +296,39 @@ bool AddressSpace::restart(Graphics &gpu,const Boot &boot) {
 }
 
 bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stage stage) {
+    return publish(device,id,ctx,stage,nullptr);
+}
+
+bool AddressSpace::dispatchBatch(Graphics &gpu,const Resident *list,unsigned count,const void *data,
+                                 uintptr_t bytes,void *ctx,Stage stage) {
+    if (!dedicated || !list || !count || count>XeMaxResources || pending || !gpu.clients)
+        return admission.reject(Admission::bounds);
+    Mapping *ranges[XeMaxResources];
+    for (unsigned i=0;i<count;++i) {
+        if (!list[i].descriptor || !list[i].id || !(ranges[i]=find(list[i].id)))
+            return admission.reject(Admission::malformed);
+        for (unsigned j=0;j<i;++j)
+            if (ranges[j]==ranges[i] || list[j].descriptor==list[i].descriptor)
+                return admission.reject(Admission::malformed);
+    }
+    Batch batch;
+    batch.primary=list[0].descriptor;
+    if (!batch.scan(data,bytes,[&](uint64_t va,bool write) {
+        for (unsigned i=0;i<count;++i) {
+            auto &m=*ranges[i];
+            if (va<m.va || va-m.va>m.size-4) continue;
+            if ((pt.entry(va)&3)!=3) return false;
+            if (write && i==0) batch.writes=true;
+            batch.access[i]=list[i].descriptor;
+            return true;
+        }
+        return false;
+    }) || (display && batch.packet.engine!=XeMIRender)) return admission.reject(Admission::malformed);
+    batch.access[0]=batch.primary;
+    return publish(gpu,list[0].id,ctx,stage,&batch);
+}
+
+bool AddressSpace::publish(Graphics &device,uint32_t id,void *ctx,Stage stage,const Batch *batch) {
     if (pending) return admission.reject(Admission::excess);
     if (!stage || !device.ready() || !device.nextToken || !id || !find(id) ||
         (!session.isOpen(8) && !session.open(8)) ||
@@ -303,8 +336,18 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
     token = device.nextToken++;
     if (dedicated) {
         if (device.clients && device.beginJob()) {
-            if (lane<0) lane=device.clients->open(root(),display ? Contexts::Display:Contexts::Render,root());
-            if (lane>=0 && device.clients->submit(unsigned(lane),root(),token)) {
+            auto &bank=*device.clients;
+            auto kind=display ? Contexts::Display :
+                batch && batch->packet.engine==XeMICompute ? Contexts::Compute :
+                batch && batch->packet.engine==XeMICopy ? Contexts::Copy : Contexts::Render;
+            bool eligible=true;
+            if (lane>=0 && bank.slots[lane].kind!=kind) {
+                eligible=bank.slots[lane].state==Contexts::Ready && bank.available(unsigned(lane)) &&
+                         bank.revoke(unsigned(lane),root(),false);
+                if (eligible) lane=-1;
+            }
+            if (lane<0) lane=bank.open(root(),kind,root());
+            if (eligible && lane>=0 && bank.submit(unsigned(lane),root(),token,batch)) {
                 if (display) stage(ctx,pt.root(),token);
                 return true;
             }

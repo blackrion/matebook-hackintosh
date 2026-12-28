@@ -145,9 +145,17 @@ def audit(stage, minimum):
                                            KDK, stage, "1", "--read-only").decode().splitlines())
         check("auxkc", lambda: aux_inputs(stage))
         check("va", lambda: discovery(stage))
-    return dict(contexts=context_status(), dry_run=True, offline_ok=not errors, boot_ready=False, minimum_bytes=minimum,
+    capabilities = dict(evidence="offline model and ABI checks only",
+                        engines=["RCS0", "CCS0", "BCS0"], max_resources=32,
+                        inline_mi_max_dwords=128, command_snapshot=True,
+                        allowed=["MI_NOOP", "MI_STORE_DATA_IMM", "MI_COPY_MEM_MEM", "MI_BATCH_BUFFER_END"],
+                        general_draw_dispatch=False, surface_layouts=["BGRA8", "RGB10A2", "NV12", "P010"],
+                        tile4_handoff="shared descriptor, GPU wait, provider-owned DPT only",
+                        physical_handoff_verified=False)
+    return dict(contexts=context_status(), capabilities=capabilities, dry_run=True, offline_ok=not errors, boot_ready=False, minimum_bytes=minimum,
                 stage=str(stage), checks=results, errors=errors, auxkc_pending=AUX,
                 blockers=["AuxKC UUID and load approval unverified", "VA runtime discovery unverified",
+                          "Family2 inline segment delivery and IOSurface import/scanout unverified",
                           "Physical compositor identity, concurrent progress and slot recovery unverified"],
                 install=INSTALL, rollback=ROLLBACK)
 

@@ -2,7 +2,7 @@
 #include "Interrupt.hpp"
 namespace xe {
 // 7D55 IntelXe/IntelXe.cpp:4514,4604-4663. Consume both GuCs and
-// RCS0 user interrupts. Leave unrelated identities for their owner.
+// RCS0, BCS0 and CCS0 user interrupts. Leave unrelated identities for their owner.
 bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
     constexpr uint32_t tile = 0x190008, master = 0x190010, enable = 1u<<31;
     io.write(tile, 0);
@@ -12,7 +12,7 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
     io.write(tile, 1);
     auto m = io.read(master);
     if (m == ~0u) return false;
-    bool ct = false, media = false, render = false, stalled = false;
+    bool ct = false, media = false, engine = false, render = false, stalled = false;
     io.write(master, m & 0x10003);
     for (unsigned bank = 0; bank < 2; ++bank) {
         if (!(m & (1u<<bank))) continue;
@@ -35,7 +35,10 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
             if (cls==4 && instance==16 && (id&0x8000) && events.media) media=true;
             else if (instance) continue;
             else if (cls == 4 && (id&0x8000)) ct = true;
-            else if (!cls && (id&1)) render = true;
+            else if ((cls==0 || cls==3 || cls==5) && (id&0xffff)==1) {
+                engine=true;
+                render|=cls==0;
+            }
             else continue;
             io.write(0x190060+off, id);
             ack |= 1u<<bit;
@@ -44,7 +47,7 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
         if (ack!=dw) stalled=true;
     }
     if (ct && gpu.guc.state()==GuCTransport::enabling) gpu.guc.receive();
-    if (render && events.clients) events.clients(events.receiver);
+    if (engine && events.clients) events.clients(events.receiver);
     if (media && !events.media(events.ctx)) stalled=true;
     // A scheduling acknowledgement is not retirement. Read the GPU-written
     // stamp only on an engine event and wake after the exact token retires.
@@ -58,6 +61,6 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
     if ((m&0x10000) && events.display) events.display(events.receiver, m);
     // Never re-arm an unacknowledged level source in a tight MSI loop.
     if (!stalled) io.write(tile, enable);
-    return ct || media || render || ((m&0x10000) && events.display);
+    return ct || media || engine || ((m&0x10000) && events.display);
 }
 }

@@ -9,7 +9,7 @@ class IOAccelSysMemory;
 // No userspace handles, virtual addresses or raw PAs are trusted here.
 struct Family {
     void *ctx;
-    uint64_t (*stage)(void *,IOMemoryDescriptor *,uint64_t,uint64_t);
+    uint64_t (*stage)(void *,const IOMemoryDescriptor *,uint64_t,uint64_t);
     struct Range {
         const IOSurface *surface;
         IOMemoryDescriptor *descriptor;

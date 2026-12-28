@@ -87,6 +87,14 @@ static void batches(void) {
         assert(copy.count==i && !memcmp(ids,copy.ids,i*sizeof(*ids)));
     }
     assert(xeEncodeBatch(&ch,ids,33,&args)==kIOReturnBadArgument);
+    XeInlineBatch batch;
+    XeChannel inlineChannel=ch;
+    inlineChannel.memory=(XeShmem){(uintptr_t)&batch,sizeof(batch),5};
+    uint32_t stream[]={XeMIStore,0x400000,0,77,XeMIEnd};
+    assert(!xeEncodeInline(&inlineChannel,ids,32,&args,XeMICompute,stream,5));
+    assert(batch.engine==XeMICompute && block.end==36 && !memcmp(batch.words,stream,sizeof(stream)));
+    assert(xeEncodeInline(&ch,ids,32,&args,XeMICopy,stream,5)==kIOReturnBadArgument);
+    assert(!xeEncodeBatch(&ch,ids,32,&args));
     ids[15]=ids[0];
     assert(xeEncodeBatch(&ch,ids,16,&args)==kIOReturnBadArgument && block.resources==32);
     ch.second.bytes--;

@@ -23,7 +23,7 @@ struct Board : Sim {
     GuCBoot &boot=provider.boot;
     GraphicsDiag diag{};
     unsigned maps=0, barFault=0;
-    bool hangCompute=false;
+    bool hangCompute=false, deferWrites=false;
     unsigned stalledID=0, lostAck=0;
     std::vector<unsigned> registrations, deregistrations;
     Block allocs[12]{};
@@ -104,7 +104,8 @@ struct Board : Sim {
             reply({header,0xf0000000});
         } else if (*msg==0x20004502 && msg[2]>=Contexts::first) {
             unsigned i=msg[2]-Contexts::first;
-            assert(i<Contexts::capacity && msg[3]==(boot.clients.slots[i].kind==Contexts::Compute ? 4u:0u));
+            assert(i<Contexts::capacity && msg[3]==(boot.clients.slots[i].kind==Contexts::Compute ? 4u:
+                boot.clients.slots[i].kind==Contexts::Copy ? 3u:0u));
             auto base=w.address(PowerPages)+4*page+i*Contexts::stride;
             assert(msg[10]==((base+ringBytes)|0x119));
             registrations.push_back(msg[2]);
@@ -122,7 +123,8 @@ struct Board : Sim {
             assert(tail<ringBytes && !(tail%32));
             auto packet=ring+((tail+ringBytes-32)%ringBytes)/4;
             assert(packet[2]==w.address(StampPage)+Contexts::stamp(i) && packet[5]==0x01000000);
-            if (id!=stalledID) static_cast<uint32_t *>(boot.stamps().cpu)[Contexts::stamp(i)/4]=packet[4];
+            if (id!=stalledID && !deferWrites && boot.clients.slots[i].waitingOn==Contexts::capacity)
+                static_cast<uint32_t *>(boot.stamps().cpu)[Contexts::stamp(i)/4]=packet[4];
         } else if (*msg==0x20004502) {
             assert(msg[2]>=1 && msg[2]<=3);
             assert(msg[3]==(msg[2]==3 ? 3 : msg[2]==2 ? 4 : 0));
