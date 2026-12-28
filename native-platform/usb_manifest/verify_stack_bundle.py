@@ -156,6 +156,8 @@ def metadata(item, info, ids, matches):
         expected[name].update(IOPropertyMatch=dict(XeFramebufferReady=True),
                               IOMatchCategory="IOAccelerator", MetalPluginName="XeMTLDriver",
                               XeAppleGVAProbe=dict(CandidateRendererID=0x01080001,
+                                                   DiscoveryTypes=dict(IODVDBundleName="OSString",
+                                                                       IOVARendererID="OSNumber"),
                                                    ICLReference=dict(IOGVACodec="Gen11"),
                                                    KE1Class=4, KE1Variant=2, Verified=False))
     if name == "FLMHPlatformNative":

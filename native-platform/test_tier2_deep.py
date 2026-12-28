@@ -100,3 +100,52 @@ class Retirement(unittest.TestCase):
         self.assertEqual(self.run_stage(wake_after=100)["status"], "FAIL")
         self.f.platform.update(BacklightRestoreFailed=True)
         self.assertEqual(self.run_stage(expect_backlight=2)["status"], "FAIL")
+
+    def prepare_2d(self):
+        self.loaded = self.loaded.replace("test.NVMeFix", "test.IntelHybridCores")
+        self.touch = dict(IOObjectClass="IOACPIPlatformDevice", IORegistryEntryName="TPL1", name=b"FTSC1000\0")
+        self.acpi["IORegistryEntryChildren"].append(self.touch)
+        self.disk = dict(device_model="WD PC SN740 SDDPNQD-1T00-1127", smart_status="Verified",
+                         spnvme_linkspeed="16.0 GT/s", spnvme_linkwidth="x4")
+        self.f.root["IORegistryEntryChildren"].append(
+            node("IONVMeController", **{"Model Number": self.disk["device_model"]}))
+        self.data.update(bootargs="-v hcpower=2,2 hcboost=0", nvme={"SPNVMeDataType": [{"_items": [self.disk]}]})
+
+    def test_2d_pass(self):
+        self.prepare_2d()
+        report = self.run_stage("2d")
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["checks"]["hcpower"]["value"], "2,2")
+        self.assertFalse(self.run_stage("2b")["checks"]["c_ssdt_retirement"]["ok"])
+
+    def test_2d_drivers(self):
+        self.prepare_2d()
+        for loaded in (self.loaded+"test.NVMeFix (1)\n", self.loaded.replace("IntelHybridCores", "other")):
+            with patch.object(self, "loaded", loaded):
+                self.assertEqual(self.run_stage("2d")["status"], "FAIL")
+        self.data["stats"]["hw.nperflevels"] = 1
+        self.assertFalse(self.run_stage("2d")["checks"]["hybrid_sched_status"]["ok"])
+
+    def test_2d_storage(self):
+        self.prepare_2d()
+        for key, value in (("smart_status", "Failing"), ("smart_status", None), ("spnvme_linkwidth", "x2"),
+                           ("spnvme_linkspeed", "8.0 GT/s"), ("device_model", "WD PC SN740 other")):
+            with self.subTest(key=key), patch.dict(self.disk, {key: value}):
+                self.assertFalse(self.run_stage("2d")["checks"]["nvme_retirement"]["ok"])
+        self.data["nvme"] = None
+        self.assertEqual(self.run_stage("2d")["status"], "FAIL")
+
+    def test_2d_bootargs(self):
+        self.prepare_2d()
+        for args in (None, "", "xhcpower=2,2", "hcpower=4,4", "hcpower=2,2 hcpower=2,2", "hcpower=2,20"):
+            self.data["bootargs"] = args
+            self.assertFalse(self.run_stage("2d")["checks"]["hcpower"]["ok"])
+
+    def test_2d_acpi_and_vectors(self):
+        self.prepare_2d()
+        for obj, key, value in ((self.touch, "name", b"wrong"), (self.touch, "IORegistryEntryName", "TPDX"),
+                                (self.data, "stock", profile(b"other"))):
+            with patch.dict(obj, {key: value}):
+                self.assertEqual(self.run_stage("2d")["status"], "FAIL")
+        self.acpi["IORegistryEntryChildren"].append(node("device", IORegistryEntryName="TPDX"))
+        self.assertFalse(self.run_stage("2d")["checks"]["c_ssdt_retirement"]["ok"])

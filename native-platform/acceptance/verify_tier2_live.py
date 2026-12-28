@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Read-only Tier 2 checks. 2a observes retirement, 2b and 2c enforce it."""
+"""Read-only Tier 2 checks. 2a observes retirement, 2b through 2d enforce stage-specific gates."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import plistlib
 import subprocess
@@ -84,7 +85,7 @@ EXPECTED = {"kern.sched": "dualq", "hw.nperflevels": 2, "hw.perflevel0.physicalc
 PLIST_ERRORS = (ValueError, plistlib.InvalidFileException, ExpatError)
 
 
-def collect_deep():
+def collect_deep(stage="2a"):
     errors = {}
 
     def sample(key, read):
@@ -96,9 +97,17 @@ def collect_deep():
 
     def sysctl(key):
         value = base.run("/usr/sbin/sysctl", "-n", key).decode().strip()
+        if not value:
+            return None  # single-level boots expose no perflevel1 counts
         return value if key == "kern.sched" else int(value)
 
-    return dict(stock=sample("stock", lambda: plistlib.loads(STOCK.read_bytes())),
+    extra = {}
+    if stage == "2d":
+        extra["bootargs"] = sample("kern.bootargs", lambda: base.run(
+            "/usr/sbin/sysctl", "-n", "kern.bootargs").decode())
+        extra["nvme"] = sample("SPNVMeDataType", lambda: json.loads(base.run(
+            "/usr/sbin/system_profiler", "SPNVMeDataType", "-json")))
+    return dict(**extra, stock=sample("stock", lambda: plistlib.loads(STOCK.read_bytes())),
                 acpi=sample("IOACPIPlane", lambda: plistlib.loads(
                     base.run("/usr/sbin/ioreg", "-alp", "IOACPIPlane"))),
                 stats={key: sample(key, lambda: sysctl(key)) for key in EXPECTED}, errors=errors)
@@ -144,7 +153,7 @@ def vectors(probes, nodes, stock, drivers):
           stock_path=str(STOCK), retired=retired)
 
 
-def retirement(probes, nodes, acpi):
+def retirement(probes, nodes, acpi, stage):
     devices = [p[-1] for p in base.walk(acpi)] if isinstance(acpi, dict) else []
     names = {n.get("IORegistryEntryName") for n in devices}
     lid = unique(devices, "IORegistryEntryName", "LID")
@@ -165,7 +174,15 @@ def retirement(probes, nodes, acpi):
     tpdx = "TPDX" in names if devices else None
     supplies = {k: usb.get(k) for k in ("kUSBSleepPowerSupply", "kUSBWakePowerSupply",
                                         "kUSBSleepPortCurrentLimit", "kUSBWakePortCurrentLimit")}
-    ok = (direct and gpio and tpdx is False and "TPL1" not in names and "EC" in names and
+    if stage == "2d":
+        # FTSCOFF clears TPLT on Darwin. Verify the observable effect only.
+        touch = unique(devices, "IORegistryEntryName", "TPL1")
+        hid = touch.get("name")
+        check(probes, "ftsc_off_retirement", hid in (b"FTSC1000\0", "FTSC1000"),
+              "需见唯一 TPL1/FTSC1000，缺失时无法确认屏蔽解除。",
+              TPL1="TPL1" in names, evidence="enumeration_only")
+    ok = (direct and gpio and tpdx is False and (stage == "2d" or "TPL1" not in names)
+          and "EC" in names and
           bounded(temp, 2331, 3731) and all(type(v) is bool for v in clamshell.values()) and
           all(v == 0x6e for v in wake.values()) and bounded(power, 1, 1) and
           list(supplies.values()) == [5100, 5100, 2100, 2100])
@@ -175,10 +192,34 @@ def retirement(probes, nodes, acpi):
           **clamshell)
 
 
+def tier2d(probes, nodes, evidence, drivers):
+    args = (evidence.get("bootargs") or "").split()
+    values = [arg.partition("=")[2] for arg in args if arg.partition("=")[0] == "hcpower"]
+    check(probes, "hcpower", values == ["2,2"], "核对唯一 hcpower=2,2。",
+          value=values[0] if len(values) == 1 else None, occurrences=len(values))
+
+    controllers = [n for n in nodes if n.get("IOObjectClass") == "IONVMeController"]
+    profile = evidence.get("nvme")
+    groups = profile.get("SPNVMeDataType") if isinstance(profile, dict) else None
+    disks = [disk for group in (groups if isinstance(groups, list) else [])
+             if isinstance(group, dict) and isinstance(group.get("_items"), list)
+             for disk in group["_items"] if isinstance(disk, dict)
+             and re.match(r"^WD PC SN740(?: |$)", str(disk.get("device_model")))]
+    disk = disks[0] if len(disks) == 1 else {}
+    model = disk.get("device_model")
+    controller = unique(controllers, "Model Number", model) if model else {}
+    smart, speed, width = (disk.get(k) for k in ("smart_status", "spnvme_linkspeed", "spnvme_linkwidth"))
+    ok = (not drivers["NVMeFix"] and controller and smart == "Verified"
+          and speed in ("16 GT/s", "16.0 GT/s") and width == "x4")
+    check(probes, "nvme_retirement", ok, "检查 NVMeFix 退场、SN740 原生控制器、SMART 和 Gen4 x4。",
+          NVMeFix=drivers["NVMeFix"], IONVMeController=bool(controller), model=model,
+          smart=smart, speed=speed, width=width)
+
+
 def evaluate(loaded, root, before, after, stage="2a", evidence=None,
              expect_backlight=None, wake_after=None):
     checks, bundles = common(loaded, root, before, after)
-    if stage not in ("2a", "2b", "2c"):
+    if stage not in ("2a", "2b", "2c", "2d"):
         raise ValueError("未知验收阶段")
     if expect_backlight is not None or wake_after is not None:
         diag = checks["FLMHPlatformDiag"]["snapshot"] or {}
@@ -204,10 +245,13 @@ def evaluate(loaded, root, before, after, stage="2a", evidence=None,
     topology = stats == EXPECTED and checks["cpuid"]["ok"]
     independent = topology and not drivers["IntelHybridCores"] and probes["xcpm_native_vectors"]["ok"]
     check(probes, "hybrid_sched_status", topology and drivers["IntelHybridCores"] == (stage != "2c")
-          and all(drivers[k] for k in ("CpuTscSync", "NVMeFix", "S0ixStandby")),
+          and drivers["CpuTscSync"] and drivers["S0ixStandby"]
+          and drivers["NVMeFix"] == (stage != "2d"),
           "核对双队列、4P+8E、XCPM 及本阶段保留驱动。", sysctl=stats, loaded=drivers,
           native_dualq_candidate=independent)
-    retirement(probes, nodes, evidence["acpi"])
+    retirement(probes, nodes, evidence["acpi"], stage)
+    if stage == "2d":
+        tier2d(probes, nodes, evidence, drivers)
     if stage != "2a":
         checks.update(probes)
     report = finish(checks)
@@ -219,10 +263,10 @@ def evaluate(loaded, root, before, after, stage="2a", evidence=None,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("2a", "2b", "2c"), default="2a")
+    parser.add_argument("--stage", choices=("2a", "2b", "2c", "2d"), default="2a")
     parser.add_argument("--expect-backlight", type=int, choices=range(3), help="仅读取已发布的档位")
     parser.add_argument("--wake-after", type=int, help="同一次启动中，要求 wake_count 大于睡前值")
     args = parser.parse_args()
     sys.exit(base.main(lambda: base.collect(
-        lambda *snapshot: evaluate(*snapshot, stage=args.stage, evidence=collect_deep(),
+        lambda *snapshot: evaluate(*snapshot, stage=args.stage, evidence=collect_deep(args.stage),
                                    expect_backlight=args.expect_backlight, wake_after=args.wake_after))))

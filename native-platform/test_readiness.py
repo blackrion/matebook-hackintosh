@@ -146,6 +146,9 @@ class Staging(unittest.TestCase):
             stack.metadata("XeGraphics.kext", info, set(), set())
             with self.assertRaisesRegex(ValueError, "SystemKC"):
                 stack.metadata("XeGraphics.kext", dict(info, OSBundleRequired="Root"), set(), set())
+            discovery = info["IOKitPersonalities"]["XeGraphics"]["XeAppleGVAProbe"]["DiscoveryTypes"]
+            with patch.dict(discovery, IOVARendererID="OSString"), self.assertRaisesRegex(ValueError, "match"):
+                stack.metadata("XeGraphics.kext", info, set(), set())
             info["IOKitPersonalities"]["XeGraphics"].pop("IOPropertyMatch")
             with self.assertRaisesRegex(ValueError, "match"):
                 stack.metadata("XeGraphics.kext", info, set(), set())
