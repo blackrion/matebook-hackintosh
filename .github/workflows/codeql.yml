@@ -5,6 +5,14 @@ on:
     branches:
       - main
     paths:
+      - "native-platform/**"
+      - "native-input/**"
+      - "native-media/**"
+      - "native-kext/**"
+      - "native-metal/**"
+      - "scripts/**"
+      - "hacktion"
+      - "matebook14-native/tools/hacktion_lib/native.py"
       - "intelxe-mtl/kernel/**"
       - "intelxe-mtl/nullmoth/kexts/**"
       - "matebook14-native/drivers/**"
@@ -12,6 +20,14 @@ on:
       - ".github/actions/setup-sdks/action.yml"
   pull_request:
     paths:
+      - "native-platform/**"
+      - "native-input/**"
+      - "native-media/**"
+      - "native-kext/**"
+      - "native-metal/**"
+      - "scripts/**"
+      - "hacktion"
+      - "matebook14-native/tools/hacktion_lib/native.py"
       - "intelxe-mtl/kernel/**"
       - "intelxe-mtl/nullmoth/kexts/**"
       - "matebook14-native/drivers/**"
@@ -68,6 +84,11 @@ jobs:
           MKSDK="$KSDK" \
           VSMC_SDK="$PWD/.devtools/ci-sdks/vsmc" \
             bash matebook14-native/drivers/FLMHPlatform/build.sh
+
+      # This manual C/C++ extraction excludes .m/.mm. The native CI job
+      # runs Clang Static Analyzer for Objective-C and IOKit ownership.
+      - name: Compile native C and C++ translation units without ccache
+        run: ./hacktion native --codeql
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4

@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Run Apple Clang Static Analyzer on native IOKit translation units."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+from gen_native_cdb import DB, ROOT, kernel, missing_dependency, sources
+
+CHECKERS = "osx.OSObjectRetainCount,optin.osx.OSObjectCStyleCast"
+
+
+def analyze(entry):
+    file = entry["file"]
+    objc = file.endswith((".m", ".mm"))
+    cmd = ["xcrun", "clang" if file.endswith(".m") else "clang++", "--analyze",
+           "-Xanalyzer", "-analyzer-output=text"]
+    if not objc:
+        cmd += ["-Xanalyzer", "-analyzer-checker=" + CHECKERS]
+    args = entry["arguments"][1:]
+    result = subprocess.run(cmd + [a for a in args if a != "-c"], cwd=ROOT,
+                            capture_output=True, text=True)
+    diagnostics = result.stdout + result.stderr
+    warnings = [line for line in diagnostics.splitlines() if re.search(r"\bwarning: ", line)]
+    return dict(file=file, exit_code=result.returncode, warnings=warnings, diagnostics=diagnostics)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--module", choices=("native-input", "native-platform", "native-kext"))
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--objc", action="store_true", help="also analyze Objective-C with default checkers")
+    parser.add_argument("--strict", action="store_true", help="fail on findings as well as analysis errors")
+    args = parser.parse_args()
+    files = {str(p) for p in sources() if (kernel(p) or (args.objc and p.suffix in (".m", ".mm")))
+             and (not args.module or p.parts[0] == args.module)}
+    if not DB.exists():
+        parser.error("run scripts/gen_native_cdb.py first")
+    selected = [e for e in json.loads(DB.read_text()) if e["file"] in files]
+    if not files or {e["file"] for e in selected} != files or any(
+            e["directory"] != str(ROOT) or ("-mkernel" in e["arguments"]) != kernel(Path(e["file"]))
+            for e in selected):
+        parser.error("incomplete or stale database, run scripts/gen_native_cdb.py")
+    skipped = {e["file"]: missing_dependency(Path(e["file"]), e["arguments"]) for e in selected
+               if e["file"].endswith((".m", ".mm"))}
+    skipped = {k: v for k, v in skipped.items() if v}
+    selected = [e for e in selected if e["file"] not in skipped]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(analyze, selected))
+    errors = sum(r["exit_code"] != 0 for r in results)
+    warnings = sum(len(r["warnings"]) for r in results)
+    if args.json:
+        print(json.dumps(dict(units=len(results), errors=errors, warnings=warnings, skipped=skipped, results=results), indent=2))
+    else:
+        for name, reason in skipped.items():
+            print(f"SKIP {name}: {reason}")
+        for r in results:
+            if r["diagnostics"] or r["exit_code"]:
+                print(r["file"], r["diagnostics"], sep="\n")
+        print(f"Clang SA: {len(results)} units, {warnings} warnings, {errors} failed")
+    return int(bool(errors or (args.strict and warnings)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

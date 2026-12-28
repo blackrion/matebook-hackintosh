@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       drivers: ${{ steps.filter.outputs.drivers }}
+      native: ${{ steps.filter.outputs.native }}
     steps:
       - name: Classify changed paths
         id: filter
@@ -34,12 +35,18 @@ jobs:
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "drivers=true" >> "$GITHUB_OUTPUT"
+            echo "native=true" >> "$GITHUB_OUTPUT"
             echo "Non-PR event (${{ github.event_name }}): running full driver matrix"
             exit 0
           fi
           FILES=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')
           echo "Changed files:"
           echo "$FILES"
+          if printf '%s\n' "$FILES" | grep -Eq '^(native-(platform|input|media|kext|metal)/|scripts/|hacktion$|matebook14-native/|intelxe-mtl/(firmware|kernel/IntelXe/uapi)/|\.github/(actions|workflows)/)'; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
           DRIVER_FILES=$(printf '%s\n' "$FILES" | grep -Ev '^intelxe-mtl/(docs/|site/|windows/|app/|efi/|data/|\.github/|README[^/]*\.md$|LICENSE$|NOTICE$|SECURITY\.md$|\.gitignore$)' || true)
           if printf '%s\n' "$DRIVER_FILES" | grep -Eq '^(intelxe-mtl/|matebook14-native/drivers/FLMHPlatform/|\.github/(workflows/(ci|release)\.yml|actions/)|fastbuild$)'; then
             echo "drivers=true" >> "$GITHUB_OUTPUT"
@@ -48,6 +55,30 @@ jobs:
             echo "drivers=false" >> "$GITHUB_OUTPUT"
             echo "No driver/kext/metal changes -> skipping driver-full-matrix"
           fi
+
+  native-offline:
+    name: Native input, platform, kext, Metal and media offline checks
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-sdks
+        with:
+          firmware: "true"
+      - name: Prepare ACPI compiler
+        run: command -v iasl || brew install acpica
+      - name: Host tests, Python, SDK compilation and Clang Static Analyzer
+        run: |
+          set -euo pipefail
+          if [[ ! -d /Library/Developer/KDKs/KDK_26.7.3_25G342.kdk || $(sw_vers -buildVersion) != 25G342 ]]; then
+            echo "::warning::Missing matched 25G342 host/KDK. Linked ABI and VA validation skipped."
+            echo "SDK and host coverage only. No 25G342 ABI signoff." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          ./hacktion native
+          scripts/gen_native_cdb.py --check
+          python3 -B scripts/test_native_toolchain.py
 
   verify-and-host-asan:
     name: Native, ACPI, Probes & ASAN Host Tests

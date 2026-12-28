@@ -51,6 +51,11 @@ EXTENSIONS = {
 }
 
 
+def cmd_native(args):
+    from hacktion_lib.native import run_native
+    return run_native(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Hacktion Whole-System Native Mac Parity Orchestrator")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -83,6 +88,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_ck = sub.add_parser("check", help="Run offline repo verifiers, doc checks, and host unit tests in parallel")
     s_ck.add_argument("--scope", choices=("all", "xe", "native"), default="all", help="Limit check scope for fast iteration")
     s_ck.set_defaults(func=cmd_check)
+
+    native = sub.add_parser("native", help="Offline native-* host tests, ABI checks and Clang analysis")
+    mode = native.add_mutually_exclusive_group()
+    mode.add_argument("--fast", action="store_true", help="Source checks and small host smoke tests")
+    mode.add_argument("--codeql", action="store_true", help="Uncached C/C++ object builds only")
+    native.set_defaults(func=cmd_native)
 
     s_bn = sub.add_parser("bench", help="Run live benchmarks, including cross-process IOSurface handoff")
     s_bn.add_argument(
