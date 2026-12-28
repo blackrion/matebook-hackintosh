@@ -3,6 +3,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <map>
+#include <string>
+#include "../XeGraphics/hw/Diag.hpp"
+static unsigned elapsed=0;
+static void IOSleep(unsigned ms) { assert(ms==10); elapsed+=ms; }
 #include "../XeGraphics/hw/Owner.hpp"
 #include "../XeFramebuffer/hw/GOP.hpp"
 
@@ -57,7 +62,8 @@ struct IOService {
     }
 };
 struct IOMemoryMap {
-    unsigned getVirtualAddress() { return 1; }
+    unsigned getVirtualAddress() { return 4096; }
+    unsigned getPhysicalAddress() { return 0x80000000; }
     unsigned getLength() { return 1<<28; }
     void release() { --alive; delete this; }
 };
@@ -66,7 +72,22 @@ struct IOPCIDevice : IOService {
     unsigned cmd=0;
     bool open(IOService *) { return opened=fail!=Busy; }
     void close(IOService *) { assert(opened); opened=false; }
-    unsigned configRead16(int) { return cmd; }
+    unsigned pm=0, writes=0;
+    bool stuck=false;
+    unsigned findPCICapability(unsigned id,uint8_t *cap) {
+        assert(id==1);
+        *cap=0x80;
+        return 1;
+    }
+    unsigned configRead16(int off) {
+        if (off==4) return cmd;
+        assert(off==0x84 && (!writes || elapsed>=10));
+        return pm;
+    }
+    void configWrite16(int off,unsigned val) {
+        assert(off==0x84 && val==(pm&0x7ffc) && !writes++);
+        if (!stuck) pm=val|(pm&0x8000);
+    }
     void setMemoryEnable(bool v) { if (fail!=Memory) cmd=(cmd&~2u)|(v?2:0); }
     void setBusLeadEnable(bool v) { if (fail!=Master) cmd=(cmd&~4u)|(v?4:0); }
     IOMemoryMap *mapDeviceMemoryWithRegister(int,int) {
@@ -136,7 +157,9 @@ struct Bar0 {
 static bool start(IOPCIDevice &pci) {
     IOService client;
     xe::PCIBinding hw;
-    if (!hw.probe(&pci,&client)) return false;
+    xe::GraphicsDiag diag;
+    if (!hw.probe(&pci,&client,diag.pci)) return false;
+    assert(!(diag.pci.pmcsr&3) && (diag.pci.command&2));
     xe::GOP g{};
     auto view=xe::DisplayRead::from(hw.io);
     assert(view.read(0x180000)==~0u && view.read(0x3fffc)==~0u && view.read(0x70009)==~0u);
@@ -160,6 +183,7 @@ static bool start(IOPCIDevice &pci) {
     xe::IRQSource irq;
     bool ok=irq.listen(&pci,&client,[]{ ++calls; });
     if (ok) {
+        assert(irq.mode==(msix?2u:1u));
         std::thread worker([&]{ assert(irq.irq->enabled); irq.irq->callback(); });
         worker.join();
     }
@@ -168,7 +192,45 @@ static bool start(IOPCIDevice &pci) {
     delete static_cast<xe::DMAStorage *>(b.ref);
     return ok;
 }
+// Model IOPropertyMatch and asynchronous re-registration on the same nub.
+struct Nub {
+    bool ready=false, installed=false, queued=false, reject=false;
+    unsigned starts=0;
+    bool setProperty(const char *key,bool value) {
+        assert(std::string(key)=="XeFramebufferReady" && value);
+        ready=!reject;
+        return ready;
+    }
+    void removeProperty(const char *key) {
+        assert(std::string(key)=="XeFramebufferReady");
+        ready=false;
+    }
+    void registerService(unsigned options) { assert(options==8); queued=true; }
+    void match() { if (installed && ready && !starts) ++starts; }
+    void loadGraphics() { installed=true; match(); }
+    void flush() { assert(queued); queued=false; match(); }
+};
+static void ordering() {
+    for (bool graphicsFirst:{false,true}) {
+        Nub nub;
+        if (graphicsFirst) nub.loadGraphics();
+        assert(!nub.starts && xe::DisplayMatch::publish(&nub,8));
+        nub.flush();
+        if (!graphicsFirst) nub.loadGraphics();
+        assert(nub.starts==1);
+        xe::DisplayMatch::withdraw(&nub);
+        assert(!nub.ready);
+    }
+    Nub stopped;
+    stopped.loadGraphics();
+    assert(xe::DisplayMatch::publish(&stopped,8));
+    xe::DisplayMatch::withdraw(&stopped);
+    stopped.flush();
+    stopped.reject=true;
+    assert(!xe::DisplayMatch::publish(&stopped,8) && !stopped.queued && !stopped.starts);
+}
 int main() {
+    ordering();
     for (int i=0;i<=Unstable;++i) {
         fail=Failure(i);
         reads=0;
@@ -181,5 +243,39 @@ int main() {
     pci.cmd=7;
     msix=true;
     assert(start(pci) && pci.cmd==7 && !pci.opened && !alive && !bound && calls==2);
-    puts("PCI/GOP/DMA/IRQ: 2 starts, 18 injected failures, all resources returned");
+    for (unsigned state=1;state<=3;state++) {
+        IOPCIDevice cold;
+        cold.pm=0x8100|state;
+        elapsed=0;
+        assert(start(cold) && elapsed==10 && cold.writes==1 && cold.pm==0x8100);
+        assert(!cold.opened && !cold.cmd && !alive && !bound);
+    }
+    IOPCIDevice stuck;
+    stuck.pm=0x8103;
+    stuck.stuck=true;
+    elapsed=0;
+    xe::GraphicsDiag diag;
+    IOService client;
+    xe::PCIBinding binding;
+    diag.mark(xe::Diagnostic::PCI);
+    assert(!binding.probe(&stuck,&client,diag.pci) && elapsed==10);
+    assert(!stuck.opened && !stuck.cmd && !alive);
+    diag.fail();
+    std::map<std::string,uint64_t> fields;
+    auto capture=[&](const char *key,uint64_t v){ assert(fields.emplace(key,v).second); };
+    diag.fields(capture);
+    assert(fields.size()==12 && fields.at("failure")==2 &&
+           fields.at("pci_pmcsr_before")==0x8103 && fields.at("pci_pmcsr")==0x8103);
+    fields.clear();
+    xe::FrameDiag fb;
+    fb.mark(xe::Diagnostic::Online);
+    fb.fields(capture);
+    assert(fields.size()==11 && fields.at("step")==9 && !fields.at("graphics_bound"));
+    assert(xe::validBAR(0x1000000,4096,1<<24,false));
+    assert(!xe::validBAR(0x1000000,0,1<<24,false));
+    assert(!xe::validBAR(0x1000000,4096,1<<23,false));
+    assert(!xe::validBAR(0x10001000,4096,1<<28,true));
+    assert(!xe::validBAR(0x10000000,4097,1<<28,true));
+    assert(!xe::validBAR(0x10000000,4096,1<<24,true));
+    puts("PCI D1/D2/D3hot W1C + stuck D3, BARs, GOP/DMA/MSI-X/MSI and diagnostic fields passed");
 }

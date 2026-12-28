@@ -1,6 +1,44 @@
 // SPDX-License-Identifier: MIT
 #include "Board.hpp"
+static void dirtyIRQ() {
+    Sim sim;
+    auto &r=sim.regs;
+    r[0x71008]=0xc0000000;
+    r[0x190008]=0x80000001;
+    r[0x190010]=0x10003;
+    r[0x190018]=1;
+    r[0x19001c]=2;
+    r[0x190060]=0x80048000;
+    r[0x190064]=0x81048000;
+    r[0x44408]=r[0x44418]=1;
+    Routes routes;
+    assert(routes.prepare(sim.io()));
+    assert(!r[0x190008] && !r[0x190010] && !r[0x190018] && !r[0x19001c]);
+    assert(!r[0x44408] && !r[0x44418] && (r[0x44404]&1) && (r[0x44414]&1));
+    assert((r[0x1900e8]&0x80008000)==0x80008000 && (r[0x190090]&0x10000));
+    assert(routes.enable(sim.io()) && !routes.enable(sim.io()));
+    routes.disable(sim.io());
+    assert(r[0x190008]==0x80000000 && !r[0x1900e8] && !r[0x44404]);
+    r[0x190008]=0;
+    r[0x190018]=1;
+    r[0x190060]=0;
+    assert(!routes.prepare(sim.io()) && r[0x190018]==1 && !r[0x190008]);
+    r[0x190060]=0x80020001; // foreign engine must remain untouched
+    assert(!routes.prepare(sim.io()) && r[0x190060]==0x80020001 && r[0x190018]==1);
+}
+
 int main(int argc,char **argv) {
+    dirtyIRQ();
+    Sim transient;
+    auto io=transient.io();
+    io.store=[](void *p,uint32_t reg,uint32_t value) {
+        auto &s=*static_cast<Sim *>(p);
+        Sim::write(p,reg,value);
+        if (s.writes.size()==1) s.regs[0xdfc]=0;
+    };
+    Forcewake wake(io);
+    assert(wake.acquire(0) && wake.release(0));
+    assert(transient.writes==std::vector<uint32_t>({0xa188,0xa278,0xa188,0xa188,0xa278,0xa278,0xa188}));
     assert(pte((1ull<<48)-4096,3)==0x30fffffffff001ull);
     assert(!pte(1ull<<48,0) && !pte(1,1) && !pte(4096,4));
     uint32_t desc=0;

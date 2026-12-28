@@ -327,7 +327,7 @@ def main():
             private.setdefault(child, {})[off] = label
     for name, tables in {
         "XeGraphics": [
-            (family, acc, "XeGraphics", 0xaf8, 0x1040),
+            (family, acc, "XeGraphics", 0xaf8, 0x1070),
             (family, fast, "XeEventMachine", 0x300, 0xd50),
             (family, task, "XeTask", 0x1a0, 0x258),
             (family, "IOAccelDisplayMachine", "XeDisplayMachine", 0x8e8, 0x1d0),
@@ -340,7 +340,7 @@ def main():
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x288)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x2b0)],
     }.items():
         if staged:
             bundle = staged / (name + ".kext/Contents")
@@ -370,7 +370,8 @@ def main():
                     match["IOProviderClass"] == "IOPCIDevice" and
                     match["IOPCIPrimaryMatch"] == "0x7d558086", name + " PCI match")
             if name == "XeGraphics":
-                require(match["IOMatchCategory"] == "IOAccelerator" and
+                require(match["IOPropertyMatch"] == {"XeFramebufferReady": True} and
+                        match["IOMatchCategory"] == "IOAccelerator" and
                         match["MetalPluginName"] == "XeMTLDriver", "Metal matching")
             (bundle / "Info.plist").write_bytes(info)
             objects = [build / src.with_suffix(".o").name for folder in ("core", "hw")

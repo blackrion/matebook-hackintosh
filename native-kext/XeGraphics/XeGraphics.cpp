@@ -162,6 +162,14 @@ void XeAccelCommandQueue::pauseSubmitCommandBuffer() { if (XE_ALLOW_LIVE_HW_STAR
 class XeGraphics final : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(XeGraphics)
     xe::Device device;
+    using D=xe::Diagnostic;
+    xe::GraphicsDiag diag{};
+    void report() { D::publish(diag,this,getProvider()); }
+    bool failed() { diag.fail(); report(); return false; }
+    void displayStatus(bool bound,bool vbl) {
+        if (platform && platform->display.status)
+            platform->display.status(platform->display.fb,bound,vbl);
+    }
     xe::Platform *platform = nullptr;
     XeEventMachine *machine = nullptr;
     xe::Graphics *engine = nullptr;
@@ -230,69 +238,102 @@ public:
     IOWorkLoop *getWorkLoop() const override { return IOService::getWorkLoop(); }
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || engine || platform || !p || !xe::Bar0::matches(p)) return false;
+        diag={};
+        report();
 #if XE_ALLOW_LIVE_HW_START
         static const char *names[]={"oversized","bounds","malformed","excess","preemptions"};
         if (!xe::graphicsCounters.publish(this, xe::Counters::names) ||
-            !xe::admission.publish(this,names,"XeQueueCounters")) return false;
+            !xe::admission.publish(this,names,"XeQueueCounters")) return failed();
 #endif
         if (!device.gate) device.gate = IORecursiveLockAlloc();
-        if (!device.gate) return false;
+        if (!device.gate) return failed();
         auto lease = new xe::Platform;
-        if (!lease) return false;
+        if (!lease) return failed();
+        lease->diag=&diag;
 #if XE_ALLOW_LIVE_HW_START
         if (!xe::XeAcquireMTL7D55V1(p,this,*lease)) {
             if (lease->display.fb) lease->display.fb->release();
             delete lease;
-            return false;
+            return failed();
         }
 #endif
         platform = lease;
         if (!lease->valid() || !prepareBoot(lease->image, lease->family, lease->events,
                                             lease->pin, lease->unpin)) {
             teardownDevice(nullptr);
-            return false;
+            return failed();
         }
         device.memory.provider = p;
         auto &owner = device.owner;
+        report();
         if (owner.acquire(device.memory.allocator(), boot)) {
+            diag.guc=2;
+            report();
             engine = new xe::Graphics(owner.io);
-            if (engine && engine->attachPower(lease->power) && engine->start(owner.boot) &&
-                device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
-                    auto g = static_cast<XeGraphics *>(obj);
-                    auto &d = g->device;
-                    xe::Locked guard(d.gate);
-                    if (!g->platform || !g->platform->timer || !g->engine || !g->engine->active()) return;
-                    xe::interrupt(d.owner.io, *g->engine, *d.owner.space, d.events);
-                    if (g->client) g->client->reap();
-                }) && watchQueue() && lease->routes.enable(owner.io) && IOGraphicsAccelerator2::start(p)) return true;
+            if (engine && engine->attachPower(lease->power) && engine->start(owner.boot)) {
+                diag.mark(D::IRQ);
+                report();
+                if (lease->routes.prepare(owner.io) && device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
+                        auto g = static_cast<XeGraphics *>(obj);
+                        auto &d = g->device;
+                        xe::Locked guard(d.gate);
+                        if (!g->platform || !g->platform->timer || !g->engine || !g->engine->active()) return;
+                        xe::interrupt(d.owner.io, *g->engine, *d.owner.space, d.events);
+                        if (g->client) g->client->reap();
+                    }) && watchQueue() && lease->routes.enable(owner.io)) {
+                    diag.irq=device.source.mode;
+                    diag.mark(D::FamilyStart);
+                    displayStatus(true,true);
+                    report();
+                    if (IOGraphicsAccelerator2::start(p)) {
+                        diag.mark(D::Online);
+                        report();
+                        return true;
+                    }
+                }
+            }
         }
         teardownDevice(nullptr);
-        return false;
+        return failed();
     }
     IOReturn setPowerState(unsigned long ordinal, IOService *target) override {
         if (!XE_ALLOW_LIVE_HW_START || target!=this || !device.gate) return kIOReturnNotReady;
         xe::Locked guard(device.gate);
         if (!engine || !platform || ordinal>platform->power.onOrdinal) return kIOReturnBadArgument;
         auto &owner=device.owner;
+        auto error=[&]() { failed(); return kIOReturnIOError; };
         if (ordinal<platform->power.onOrdinal) {
+            diag.mark(D::Sleep);
+            displayStatus(true,false);
             platform->routes.disable(owner.io);
-            if (!engine->sleep()) return kIOReturnIOError;
+            if (!engine->sleep()) return error();
             if (client) client->shutdown();
         } else if (engine->suspended()) {
-            if (!owner.space->renew() || !engine->resume(owner.boot,owner.space->root())) return kIOReturnIOError;
+            diag.mark(D::Resume);
+            report();
+            if (!owner.space->renew() || !engine->resume(owner.boot,owner.space->root())) return error();
             // IRQ handler shares the gate. Consume the new enable ACK here.
             for (unsigned i=0;i<1000 && engine->guc.state()==xe::GuCTransport::enabling;i++) {
                 if (engine->guc.receive()) break;
                 IOSleep(1);
             }
-            if (!engine->activate() || !platform->routes.enable(owner.io)) { engine->stop(); return kIOReturnIOError; }
+            if (!engine->activate()) { engine->stop(); return error(); }
+            diag.guc=4;
+            diag.mark(D::IRQ);
+            if (!platform->routes.enable(owner.io)) { engine->stop(); return error(); }
+            ++diag.wakes;
+            diag.mark(D::Resume);
+            displayStatus(true,true);
         } else if (!engine->active()) {
             // A failed park/reset must never be acknowledged as a wake.
             return kIOReturnNotReady;
         }
+        report();
         return IOPMAckImplied;
     }
     void stop(IOService *p) override {
+        diag.mark(D::Stop);
+        report();
         disconnect();
         if (engine) IOGraphicsAccelerator2::stop(p);
         teardownDevice(nullptr);
@@ -371,13 +412,20 @@ bool XeGraphics::configureDevice(IOPCIDevice *) {
     {
         xe::Locked guard(device.gate);
         if (!engine) return false;
+        diag.mark(D::GuC);
         if (engine->guc.state() == xe::GuCTransport::enabling) engine->guc.receive();
     }
     for (unsigned i = 0; i < 1000; ++i) {
         {
             xe::Locked guard(device.gate);
             if (!engine || engine->guc.state() == xe::GuCTransport::idle) return false;
-            if (engine->guc.state()==xe::GuCTransport::ready) return engine->activate();
+            if (engine->guc.state()==xe::GuCTransport::ready) {
+                if (!engine->activate()) return false;
+                diag.guc=4;
+                diag.mark(D::FamilyStart);
+                report();
+                return true;
+            }
         }
         IOSleep(1);
     }
@@ -402,6 +450,7 @@ void XeGraphics::teardownDevice(IOPCIDevice *) {
     device.memory.unpin = nullptr;
     if (machine) machine->release();
     machine = nullptr;
+    displayStatus(false,false);
     auto lease = platform;
     platform = nullptr;
     if (lease && lease->display.fb) lease->display.fb->release();
@@ -630,7 +679,7 @@ void *XeGraphics::newMemoryMap() {
     if (map) map->graphics = this;
     return map;
 }
-static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + sizeof(xe::Boot) + sizeof(Family) + 32);
+static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + sizeof(xe::GraphicsDiag) + sizeof(xe::Boot) + sizeof(Family) + 32);
 OSDefineMetaClassAndStructors(XeGraphics, IOGraphicsAccelerator2)
 extern "C" {
 // Module loading is independent of the IOService hardware start guard.

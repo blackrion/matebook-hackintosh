@@ -42,6 +42,15 @@ struct GOP {
                (ddi & 0xff70000e) == 0x8a100006 && (misc & 0xfc) == 0x20 &&
                (ctl & ((31u<<23)|(1u<<20))) == ((2u<<24)|(1u<<20));
     }
+    bool present(volatile uint64_t *gsm) const {
+        const auto end=uint64_t(surface)+uint64_t(stride)*64*PanelMode::height;
+        if (!gsm || !stride || end>(1ull<<32)) return false;
+        for (uint64_t addr=surface;addr<end;addr+=4096) {
+            auto entry=gsm[addr/4096];
+            if (!(entry&1) || entry==UINT64_MAX) return false;
+        }
+        return true;
+    }
     // Only flat linear GGTT can be exposed through the CPU aperture.
     bool linear(uint64_t length) const {
         constexpr unsigned bytes = PanelMode::width * 4 * PanelMode::height;

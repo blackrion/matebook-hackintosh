@@ -84,7 +84,11 @@ bool GuCBoot::prepare(uint64_t pml4) {
         !lrc(blocks[Compute],window.address(Compute),pml4,4,0,0,compute) ||
         !lrc(blit,window.address(Compute)+copyOffset,pml4,3,0,0,copy)) return false;
     Forcewake wake(io);
+    if (diag) { diag->fw[0]=false; diag->fw[1]=false; diag->guc=0; }
+    checkpoint(Diagnostic::Force);
     if (!wake.acquire(0)) return false;
+    if (diag) { diag->fw[0]=true; diag->guc=1; }
+    checkpoint(Diagnostic::GuC);
     bool ok=reset(io);
     unsigned i=CSS;
     while (ok && i<Count) {

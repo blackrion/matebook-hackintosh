@@ -39,6 +39,31 @@ START=1 的 [Provider](XeGraphics/hw/Provider.cpp) 在仓内建立启动和电�
 不再向 IOPCIDevice 请求外部 Boot / Power Lease。当前证据覆盖 KDK 静态检查、
 主机仿真和现役驱动上的 Metal 回归。新 Kext 未加载。
 
+### 冷启顺序与诊断
+
+隔离版用 PCI 节点上的 `XeFramebufferReady` 作为 XeGraphics 的 `IOPropertyMatch` 条件。
+XeFramebuffer 在 D0 和 Memory Space 回读、BAR 校验、GOP 与逐页 GGTT 检查、
+IOFramebuffer 和 AGDC 启动完成后发布条件并异步重匹配，停止时撤销。
+XeGraphics 仍需独占打开同一 PCI 设备并当场复核快照，之后才允许启用 Bus Master。
+从非 D0 返回时，PMCSR 写入值的第 15 位固定为零，等待 10 ms 再回读。
+Forcewake 首次超时仅在请求撤销并确认 ACK 清零后重试一次。
+注册 MSI-X / MSI 前关闭 tile 总开关并屏蔽自有源，按身份、叶状态、主状态顺序清理。
+遇到未知身份、读回异常或无法清空的挂起位时放弃启动。
+
+[诊断字典](XeGraphics/hw/Diag.hpp) 仅在生命周期节点生成。服务和 PCI 节点各保留最新快照，
+服务启动失败后可在 PCI 节点查看。没有跨重启持久化，也不在 IRQ 或逐帧路径分配。
+`step` 依次为 1 启动、2 PCI、3 GOP、4 GGTT、5 Forcewake、6 GuC、7 IRQ、
+8 系统服务启动、9 在线、10 挂起、11 恢复、12 停止。`failure` 为失败阶段，零表示未报告失败。
+
+- `XeGraphicsDiag` 的 PMCSR 与命令位是采样值，0xffff 表示未取得有效值。
+  `fw_gt0_ok`、`fw_gt1_ok` 记录本次启动域握手。`guc_stage` 的 0–4 依次表示未开始、
+  GT0 复位准备、GT0 上传准备、GT1 上传准备、双域激活。`irq_mode` 的 0/1/2 对应未建立、MSI、MSI-X。
+  `wake_count` 只计完成的恢复。另记录 `gmd_id` 和 `ggtt_ok`。
+- `XeFramebufferDiag` 的 `gop_base_hi/lo` 是 32 位 GGTT 偏移的高低字，高字为零。
+  宽高按像素、行距按字节，色深来自已通过校验的模式。另记录加速器绑定、VBlank 路由和管线状态。
+- 审查包通过 `kmutil libraries --boot-path` 分别报告 BootKC 和 SystemKC 解析量。
+  仿真覆盖两种服务到达顺序，不能证明真实 IOKit 匹配、固件状态或首次引导显示正常。
+
 ### 接管范围
 
 1. [PCIBinding](XeGraphics/hw/Binding.hpp) 独占打开 8086:7D55，映射 BAR0 和 BAR2。

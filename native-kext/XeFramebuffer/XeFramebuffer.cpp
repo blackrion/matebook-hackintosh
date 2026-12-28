@@ -4,6 +4,8 @@
 #include "core/FbCounters.hpp"
 #include "hw/VBlank.hpp"
 #include "hw/GOP.hpp"
+#include "../XeGraphics/hw/Diag.hpp"
+#include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "core/Callbacks.hpp"
 #include <IOKit/IOLocks.h>
@@ -36,6 +38,11 @@ OSDefineMetaClassAndStructors(XeFBClientControl, AppleGraphicsDeviceControl)
 class XeFramebuffer final : public IOFramebuffer {
     OSDeclareDefaultStructors(XeFramebuffer)
     xe::Bar0 bar;
+    xe::FrameDiag diag{};
+    xe::PCIState initial{};
+    bool ready=false;
+    using D=xe::Diagnostic;
+    void report() { D::publish(diag,this,getProvider()); }
     xe::VBlankCallback<OSObject> vbl, hpd;
     IORecursiveLock *lock = nullptr;
     struct Guard {
@@ -70,18 +77,48 @@ class XeFramebuffer final : public IOFramebuffer {
 public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || pipe) return false;
+        diag={};
+        report();
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        auto pci=OSDynamicCast(IOPCIDevice,p);
+        uint16_t changed=0;
+        auto failed=[&]() {
+            bar.detach();
+            if (changed&2) pci->setMemoryEnable(false);
+            diag.fail();
+            report();
+            return false;
+        };
 #if XE_ALLOW_LIVE_HW_START
-        if (!xe::fbCounters.publish(this, xe::FbCounters::names)) return false;
+        if (!xe::fbCounters.publish(this, xe::FbCounters::names)) return failed();
 #endif
         if (!lock) lock = IORecursiveLockAlloc();
-        if (!lock) return false;
+        if (!lock || !xe::Bar0::matches(p)) return failed();
+        diag.mark(D::PCI);
         xe::XeMMIO io{};
-        if (!bar.attach(p, io)) return false;
+        if (!initial.prepare(pci,changed,[](unsigned ms){ IOSleep(ms); }) ||
+            !bar.attach(p,io)) return failed();
+        auto aperture=pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+#pragma clang diagnostic pop
+        if (!aperture || !xe::validRange(aperture->getPhysicalAddress(),aperture->getLength(),true))
+            return failed();
+        diag.mark(D::GOPProbe);
+        report();
         xe::GOP gop{};
-        if (!xe::GOP::probe(xe::DisplayRead::from(io),gop) || !gop.native()) {
-            bar.detach();
-            return false;
-        }
+        if (!xe::GOP::probe(xe::DisplayRead::from(io),gop) ||
+            !gop.linear(aperture->getLength())) return failed();
+        diag.base=gop.surface;
+        diag.width=Mode::width;
+        diag.height=Mode::height;
+        diag.stride=gop.stride*64;
+        diag.bpc=10;
+        diag.active=true;
+        diag.mark(D::GGTT);
+        auto gsm=bar.gsm();
+        if (!gsm || !gop.present(gsm)) return failed();
+        diag.mark(D::FamilyStart);
+        report();
         registers = io;
         pipe = new xe::Transaction(io, this, [](void *ctx, uint64_t fence) {
             static_cast<XeFramebuffer *>(ctx)->signalTransactionComplete(fence);
@@ -89,16 +126,40 @@ public:
         control = new XeFBClientControl;
         if (pipe && control && control->init() && IOFramebuffer::start(p)) {
             if (control->attach(this)) {
-                if (control->start(this)) return true;
+                if (control->start(this)) {
+                    // Both personalities match the same PCI nub. Never block its
+                    // matching thread waiting for a sibling in another category.
+                    {
+                        Guard guard(lock);
+                        ready=true;
+                        diag.mark(D::Online);
+                        report();
+                    }
+                    if (xe::DisplayMatch::publish(p,kIOServiceAsynchronous)) return true;
+                    {
+                        Guard guard(lock);
+                        ready=false;
+                        diag.mark(D::FamilyStart);
+                    }
+                    control->stop(this);
+                }
                 control->detach(this);
             }
             IOFramebuffer::stop(p);
         }
         unwind();
-        return false;
+        return failed();
     }
     void stop(IOService *p) override {
         if (!pipe) return;
+        xe::DisplayMatch::withdraw(p);
+        {
+            Guard guard(lock);
+            ready=false;
+            diag.mark(D::Stop);
+            diag.bound=diag.vbl=false;
+            report();
+        }
         control->stop(this);
         control->detach(this);
         IOFramebuffer::stop(p);
@@ -167,6 +228,10 @@ public:
             if (opened) handleEvent(kIOFBNotifyDidWake,reinterpret_cast<void *>(1));
         }
         if (ok && opened && value==Power::On && from!=Power::On) handleEvent(kIOFBNotifyDidPowerOn);
+        diag.mark(value==Power::Sleep ? D::Sleep:D::Resume);
+        if (!ok) diag.fail();
+        else diag.active=value==Power::On;
+        report();
         return ok ? kIOReturnSuccess : kIOReturnNotReady;
     }
     OSData *panelData() {
@@ -219,7 +284,7 @@ public:
         auto gpu = static_cast<IOService *>(a);
         Guard guard(lock);
         if (!gpu->metaCast("XeGraphics") || gpu->getProvider() != getProvider() ||
-            isInactive() || !pipe) return kIOReturnNotReady;
+            isInactive() || !ready || !pipe) return kIOReturnNotReady;
         xe::GOP shared{}, local{};
         if (!xe::GOP::probe(*static_cast<const xe::DisplayRead *>(d),shared) ||
             !xe::GOP::probe(xe::DisplayRead::from(registers),local) ||
@@ -232,6 +297,13 @@ public:
             },
             [](IOFramebuffer *fb, uint64_t token) {
                 static_cast<XeFramebuffer *>(fb)->produced(token, nowNS());
+            },initial.before,[](IOFramebuffer *fb,bool bound,bool vbl) {
+                auto target=static_cast<XeFramebuffer *>(fb);
+                Guard guard(target->lock);
+                if (!target->ready) return;
+                target->diag.bound=bound;
+                target->diag.vbl=vbl;
+                target->report();
             }};
         return kIOReturnSuccess;
     }
@@ -269,7 +341,9 @@ public:
 #pragma clang diagnostic pop
         xe::GOP gop{};
         auto view = xe::DisplayRead::from(registers);
-        if (!mem || !xe::GOP::probe(view,gop) || !gop.linear(mem->getLength())) return nullptr;
+        if (!mem || !xe::validRange(mem->getPhysicalAddress(),mem->getLength(),true) ||
+            !xe::GOP::probe(view,gop) || !gop.linear(mem->getLength()) || !gop.present(bar.gsm()))
+            return nullptr;
         return IODeviceMemory::withSubRange(mem,gop.surface,Mode::width*4*Mode::height);
     }
     const char *getPixelFormats() override { return "--BBBBBBBBBBGGGGGGGGGGRRRRRRRRRR\0"; }
@@ -315,7 +389,7 @@ public:
     }
 };
 static_assert(sizeof(IOFramebuffer) == 0x1d0);
-static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 184);
+static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 184 + sizeof(xe::FrameDiag) + 8);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,

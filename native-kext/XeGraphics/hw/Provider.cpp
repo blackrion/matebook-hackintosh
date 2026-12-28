@@ -29,23 +29,37 @@ struct Provider {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     auto pci=OSDynamicCast(IOPCIDevice,service);
-    if (!pci || !Bar0::matches(service) || out.release) return false;
+    if (!pci || !out.diag || !Bar0::matches(service) || out.release) return false;
     auto p=new Provider;
     if (!p) return false;
     static const uint8_t css[]={
 #include "../../build/mtl_css.inc"
     };
     static_assert(sizeof(css)==320320);
+    p->owner.boot.diag=out.diag;
+    p->owner.boot.service=client;
+    p->owner.boot.nub=pci;
     auto &hw=p->binding;
     GOP snapshot{};
-    if (!hw.probe(pci,client) || !GOP::probe(DisplayRead::from(hw.io),snapshot)) {
+    auto &diag=*out.diag;
+    diag.mark(Diagnostic::PCI);
+    if (!hw.probe(pci,client,diag.pci)) { delete p; return false; }
+    diag.gmd=hw.io.read(0xd8c);
+    Diagnostic::publish(diag,client,pci);
+    if (diag.gmd==~0u) { delete p; return false; }
+    diag.mark(Diagnostic::GOPProbe);
+    if (!GOP::probe(DisplayRead::from(hw.io),snapshot)) {
         delete p;
         return false;
     }
     mtl::Takeover layout;
-    if (!out.connect(pci,client,hw.io) || !layout.choose(snapshot,hw.bar.gsm(),hw.bar2->getLength())) {
+    if (!out.connect(pci,client,hw.io)) { delete p; return false; }
+    if (!(diag.pci.before&3)) diag.pci.before=out.display.initialPMCSR;
+    diag.mark(Diagnostic::GGTT);
+    if (!layout.choose(snapshot,hw.bar.gsm(),hw.bar2->getLength())) {
         delete p; return false;
     }
+    diag.ggtt=true;
     p->memory.provider=pci;
     p->fb=out.display.fb;
     p->gpu=OSDynamicCast(IOGraphicsAccelerator2,client);
@@ -60,11 +74,17 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         p->ranges[i]=r;
         r->deallocate(i?0x80000000:0x10000,i?0x70000000:0x7fff0000);
     }
+    diag.mark(Diagnostic::GOPProbe);
     GOP check{};
     if (!GOP::probe(DisplayRead::from(hw.io),check) ||
         __builtin_memcmp(&check,&snapshot,sizeof(check))) { delete p; return false; }
-    if (!hw.enableDMA()) { delete p; return false; }
-    auto command=pci->configRead16(kIOPCIConfigCommand);
+    diag.mark(Diagnostic::GGTT);
+    if (!check.present(hw.bar.gsm())) { diag.ggtt=false; delete p; return false; }
+    diag.mark(Diagnostic::PCI);
+    bool enabled=hw.enableDMA();
+    auto command=diag.pci.command=pci->configRead16(kIOPCIConfigCommand);
+    if (!enabled || command==0xffff || (command&6)!=6) { delete p; return false; }
+    diag.mark(Diagnostic::GGTT);
     mtl::Apertures bars{&hw,[](void *ctx,XeMMIO &io,volatile uint64_t *&gsm) {
         auto &b=*static_cast<PCIBinding *>(ctx);
         io=b.io;
@@ -151,7 +171,10 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     out.unpin=[](void *ctx,Block b,uint32_t a){ static_cast<Provider *>(ctx)->owner.boot.unpin(b,a); };
     out.release=[](void *ctx){
         auto provider=static_cast<Provider *>(ctx);
-        if (!provider->owner.boot.quarantined()) delete provider;
+        auto &boot=provider->owner.boot;
+        boot.diag=nullptr;
+        boot.service=boot.nub=nullptr;
+        if (!boot.quarantined()) delete provider;
     };
     return true;
 }

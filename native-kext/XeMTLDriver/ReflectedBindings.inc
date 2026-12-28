@@ -68,12 +68,12 @@ static nm_range packInput(NSMutableData *arena,NSUInteger *cursor,const void *sr
             if (l->textures[i].access==NM_READ) {
                 if (!t.rgba || t.format!=MTLPixelFormatRGBA8Unorm) return NO;
                 nm_range range=packInput(arena,&cursor,t.rgba.bytes,t.rgba.length);
-                res->textures[i]=(nm_image){range,side,side,side*4,NM_RGBA8,false,0};
+                res->textures[i]=(nm_image){range,side,side,side*4,NM_RGBA8,false,0,false};
             } else {
                 if (count || !r->compute || !t.iosurface || !(t.usage&MTLTextureUsageShaderWrite) ||
                     t.format!=MTLPixelFormatBGRA8Unorm) return NO;
                 out[count++]=(XeBinding){IOSurfaceGetBaseAddress(t.iosurface),XePlane,0};
-                res->textures[i]=(nm_image){{XeBase+XeRT,XePlane},256,256,1024,NM_BGRA8,false,0};
+                res->textures[i]=(nm_image){{XeBase+XeRT,XePlane},256,256,1024,NM_BGRA8,false,0,false};
             }
         }
     }
@@ -81,7 +81,7 @@ static nm_range packInput(NSMutableData *arena,NSUInteger *cursor,const void *sr
         if (i>=2 || !color[i].iosurface) return NO;
         out[count++]=(XeBinding){IOSurfaceGetBaseAddress(color[i].iosurface),XePlane,0};
         bindings.color_attachments[i]=(nm_image){{XeBase+XeRT+i*XePlane,XePlane},
-            256,256,1024,i ? NM_RGB10A2 : NM_BGRA8,i!=0,0};
+            256,256,1024,i ? NM_RGB10A2 : NM_BGRA8,i!=0,0,false};
     }
     // Describe exactly the command BO data region and the imported USERPTRs.
     // The VM is borrowed by nm_encode only for this synchronous submission.

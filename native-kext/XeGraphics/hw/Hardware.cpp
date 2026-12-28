@@ -31,15 +31,18 @@ bool Forcewake::acquire(unsigned gt) {
     if (gt > 1 || failed[gt] || refs[gt] == ~0u) return false;
     if (refs[gt]) { ++refs[gt]; return true; }
     uint32_t base = gt ? media : 0;
-    io.write(base + gtReq, 0x10001);
-    bool ok = io.poll(base + gtAck, 1, 1, 50000);
-    if (ok && !gt) {
-        io.write(renderReq, 0x10001);
-        ok = io.poll(renderAck, 1, 1, 50000);
+    for (unsigned attempt=0;attempt<2;++attempt) {
+        io.write(base + gtReq, 0x10001);
+        bool ok=io.poll(base + gtAck,1,1,50000);
+        if (ok && !gt) {
+            io.write(renderReq,0x10001);
+            ok=io.poll(renderAck,1,1,50000);
+        }
+        if (ok) { refs[gt]=1; return true; }
+        // A second request is safe only after both ACKs have deasserted.
+        if (!drop(gt)) break;
     }
-    if (!ok) { drop(gt); return false; }
-    refs[gt] = 1;
-    return true;
+    return false;
 }
 bool Forcewake::release(unsigned gt) {
     return gt < 2 && refs[gt] && (--refs[gt] || drop(gt));

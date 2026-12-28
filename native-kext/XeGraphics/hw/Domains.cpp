@@ -11,7 +11,11 @@ XeMMIO GuCBoot::mediaIO() {
     },io.delayUS};
 }
 bool GuCBoot::loadMedia() {
-    if (!active || unsafe || mediaActive || !primary || !powerWake.acquire(1)) return false;
+    if (!active || unsafe || mediaActive || !primary) return false;
+    checkpoint(Diagnostic::Force);
+    if (!powerWake.acquire(1)) return false;
+    if (diag) { diag->fw[1]=true; diag->guc=3; }
+    checkpoint(Diagnostic::GuC);
     auto m=mediaIO();
     mediaActive=true; // Any partial DMA attempt requires reset before unpin.
     bool ok=reset(m) && parameters(m,upload,window.address(MediaADS),revision,

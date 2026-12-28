@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "MTL.hpp"
+#include "Diag.hpp"
 #include "../../XeFramebuffer/hw/GOP.hpp"
 namespace xe::mtl {
 // Serialized exclusive lease. The caller retains the scanout until a different
@@ -27,6 +28,17 @@ class GuCBoot {
     bool reserve(Slot, unsigned);
     bool prepare(uint64_t);
 public:
+    GraphicsDiag *diag=nullptr;
+#ifdef KERNEL
+    IORegistryEntry *service=nullptr, *nub=nullptr;
+#endif
+    void checkpoint(Diagnostic::Step step) {
+        if (!diag) return;
+        diag->mark(step);
+#ifdef KERNEL
+        if (service) Diagnostic::publish(*diag,service,nub);
+#endif
+    }
     GuCBoot() = default;
     GuCBoot(const GuCBoot &)=delete;
     bool acquire(XeMMIO, Allocator, Window, Block pixels, const uint8_t *, unsigned, uint8_t, Boot &);

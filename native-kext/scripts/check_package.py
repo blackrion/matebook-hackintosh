@@ -3,6 +3,7 @@
 from pathlib import Path
 import hashlib
 import plistlib
+import re
 import subprocess
 import sys
 
@@ -16,6 +17,23 @@ def info(directory):
     if not path.exists():
         path = directory / "Info.plist"
     return plistlib.loads(path.read_bytes())
+
+
+def verify_collections(bundle, binary):
+    root = Path("/System/Library/KernelCollections")
+    boot = root / "BootKernelExtensions.kc"
+    system = root / "SystemKernelExtensions.kc"
+    report = subprocess.check_output(
+        ["kmutil", "libraries", "--boot-path", boot, "--bundle-path", bundle.resolve(),
+         "--unsupported"], text=True)
+    imports = set(subprocess.check_output(["nm", "-ju", binary], text=True).split())
+    resolved = [set(re.findall(r"^\s*(\S+) in " + re.escape(str(path)) + ":", report, re.M))
+                for path in (boot, system)]
+    missing = imports - resolved[0] - resolved[1]
+    if missing or not (imports & resolved[0]):
+        sys.exit(f"{binary.name} incomplete kernel collection resolution: {sorted(missing)}")
+    print(f"{binary.name} BootKC={len(imports & resolved[0])} "
+          f"SystemKC={len(imports - resolved[0])} total={len(imports)}")
 
 
 shared = ["IOGraphicsFamily", "IOPCIFamily"] + [
@@ -66,6 +84,15 @@ for name, providers in {
                 sys.exit("GuC 70.53.0 CSS digest or START isolation mismatch")
         if any(field.encode() + b"\0" not in image for field in fields.split()):
             sys.exit("Missing XeCounters dictionary fields in " + name)
+        if mode:
+            diag = ("pci_command pci_pmcsr_before pci_pmcsr gmd_id fw_gt0_ok fw_gt1_ok "
+                    "guc_stage ggtt_ok irq_mode wake_count" if name == "XeGraphics" else
+                    "graphics_bound gop_base_hi gop_base_lo gop_width gop_height gop_stride "
+                    "bpc vbl_enabled pipe_active")
+            for key in [name + "Diag", "step", "failure", *diag.split()]:
+                if key.encode() + b"\0" not in image:
+                    sys.exit(f"{name} missing diagnostic {key}")
+        verify_collections(bundle, binary)
         # The registration code is compiled out of the guarded start path.
         serializer = b"__ZN12OSSerializer9forTarget" in subprocess.check_output(["nm", "-ju", binary])
         if serializer != mode or (b"XeCounters\0" in image) != mode:

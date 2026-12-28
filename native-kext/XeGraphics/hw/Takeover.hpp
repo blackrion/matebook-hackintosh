@@ -17,8 +17,7 @@ struct Takeover {
         first=g.surface;
         end=(first+uint64_t(g.stride)*64*PanelMode::height+page-1)&~uint64_t(page-1);
         if (end>aperture || end>(1ull<<32)) return false;
-        for (auto p=first/page;p<end/page;++p)
-            if (!(gsm[p]&1) || gsm[p]==UINT64_MAX) return false;
+        if (!g.present(gsm)) return false;
         // Keep the GuC mappings below GUC_GGTT_TOP (0xfee00000).
         constexpr unsigned step=65536;
         for (uint64_t a=0x400000;a+offset[Count]<=0xfee00000ull;) {

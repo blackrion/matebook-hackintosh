@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Device.hpp"
+#include "Diag.hpp"
 #include "Routes.hpp"
 #include <IOKit/IOTimerEventSource.h>
 #include "DisplayLink.hpp"
@@ -14,6 +15,7 @@ namespace xe {
 // ADS, pinned LRC and stamp storage until release. On error it unwinds
 // internally. No registry data is interpreted as pointers.
 struct Platform {
+    GraphicsDiag *diag=nullptr;
     Routes routes;
     IOTimerEventSource *timer=nullptr;
     uint64_t deadline=0, watched=0;
@@ -29,7 +31,7 @@ struct Platform {
             IOService *service = fb;
             if (service->callPlatformFunction("XeConnectDisplayV2", false, accelerator, &family,
                                               &display, &view) == kIOReturnSuccess &&
-                display.fb == fb && display.interrupt && display.produced) {
+                display.fb == fb && display.interrupt && display.produced && display.status) {
                 fb->retain();
                 clients->release();
                 return true;

@@ -12,28 +12,83 @@ class Routes {
         {0x4441c,1,1,0},{0x44414,1,0,0}};
     unsigned count=0;
     uint32_t previous=0;
+    bool armed=false;
+    static bool drain(XeMMIO io,unsigned n) {
+        constexpr uint32_t valid=1u<<31;
+        for (unsigned off=0;off<=4;off+=4) {
+            auto pending=io.read(0x190018+off);
+            if (pending==~0u) return false;
+            while (pending) {
+                uint32_t bit=pending&-pending;
+                io.write(0x190070+off,bit);
+                if (!io.poll(0x190060+off,valid,valid,100)) return false;
+                auto id=io.read(0x190060+off);
+                auto cls=(id>>16)&7, instance=(id>>20)&63;
+                // Only RCS0 user and the two GuC identities belong to us.
+                if (id==~0u || !(id&valid) ||
+                    !((cls==0 && !instance && (id&0xffff)==1) ||
+                      (cls==4 && (!instance || instance==16) && (id&0xffff)==0x8000))) return false;
+                io.write(0x190060+off,valid);
+                io.write(0x190018+off,bit);
+                pending&=~bit;
+            }
+            if (io.read(0x190018+off)) return false;
+        }
+        for (unsigned r=0x44408;r<=(n==9?0x44418u:0x44408u);r+=16) {
+            // Display IIR queues two edges. Never acknowledge unrelated bits.
+            for (unsigned i=0;i<2;++i) {
+                auto pending=io.read(r);
+                if (pending&~1u) return false;
+                if (!pending) break;
+                io.write(r,1);
+            }
+            if (io.read(r)) return false;
+        }
+        auto master=io.read(0x190010);
+        if (master&~0x10003u) return false;
+        if (master) io.write(0x190010,master);
+        if (io.read(0x190008)&1) io.write(0x190008,1);
+        return !io.read(0x190010) && !io.read(0x190008);
+    }
 public:
-    bool enable(XeMMIO io) {
+    bool prepare(XeMMIO io) {
         if (count) return false;
         auto tile=io.read(0x190008), conf=io.read(0x71008);
-        if (tile==~0u) return false;
+        if (tile==~0u || conf==~0u) return false;
         previous=tile&(1u<<31);
         io.write(0x190008,0);
-        auto n=conf!=~0u && (conf>>30)==3?9u:7u;
+        if (io.read(0x190008)>>31) return false;
+        auto n=(conf>>30)==3?9u:7u;
         while (count<n) {
             auto &f=fields[count];
             auto v=io.read(f.reg);
-            // IMR with all interrupts masked is a valid reset state.
             if (v==~0u && f.value) { restore(io); return false; }
             f.saved=v&f.bits;
             ++count;
+            const auto masked=f.bits^f.value;
+            io.write(f.reg,(v&~f.bits)|masked);
+            if ((io.read(f.reg)&f.bits)!=masked) { restore(io); return false; }
+        }
+        if (!drain(io,n)) { restore(io); return false; }
+        return true;
+    }
+    bool enable(XeMMIO io) {
+        if (armed || (!count && !prepare(io))) return false;
+        for (unsigned i=0;i<count;++i) {
+            auto &f=fields[i];
+            auto v=io.read(f.reg);
+            if (v==~0u && f.value) { restore(io); return false; }
             io.write(f.reg,(v&~f.bits)|f.value);
             if ((io.read(f.reg)&f.bits)!=f.value) { restore(io); return false; }
         }
         io.write(0x190008,1u<<31);
+        auto t=io.read(0x190008);
+        if (t==~0u || !(t>>31)) { restore(io); return false; }
+        armed=true;
         return true;
     }
     void restore(XeMMIO io) {
+        armed=false;
         io.write(0x190008,0);
         while (count) {
             auto &f=fields[--count];

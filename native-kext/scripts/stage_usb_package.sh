@@ -40,7 +40,7 @@ Phase B3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=
 [ ] 核实 IOPCIDevice 独占打开、原 PCI 命令位恢复、BAR0 和 BAR2、DMA 映射域与 MSI-X/MSI 路由。
 [ ] 确认 XeFramebuffer 先附着，两端经 XeConnectDisplayV2 读取同一 Pipe A 快照。
     XeGOPProbeV1 仅证明寄存器读数一致。实测 EDO142 像素时钟、线性 aperture、VBlank 和 GOP 无闪屏。
-    非目标格式、平铺或越界不能作为线性 CPU 映射。尚无服务逆序重试。
+    非目标格式、平铺或越界不能作为线性 CPU 映射。实测 XeFramebufferReady 发布后的 PCI 重匹配。
 [ ] 在独立 XeGraphics 复测 420v/x420 双平面、MPSMatrixLUColumnScale、GPU 时间戳及异常输入回收。
 [ ] 验证共享 CT 下 CCS0 超时隔离、RCS0 翻页连续性和唤醒首帧。联合生命周期仅离线模拟。
 [ ] 独立 XeGraphics 复测可见函数表、RCS0 双 Pass GPU fence 与异步编译。现役 IntelXe 仅验证原型提交。
@@ -49,6 +49,7 @@ Phase B3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=
 [ ] 确认 10-bit 禁用 FBC、PSR2 选择更新与 FBC 互斥。8-bit 仅为仿真候选，不可直接启用。
 [ ] 独立 XeGraphics 复测特化、数组、间接提交及共享堆。验证 DMA 停止后回收、GuC 重建与无辜队列重放。
 [ ] XeAppleGVAProbe 仅静态候选 0x01080001。IOGVACodec 未签收，禁止据此宣称硬解发现。
+[ ] 对照 PCI 节点的 XeGraphicsDiag 和 XeFramebufferDiag，核对 D0、命令位、GOP、双 GT、GuC 与中断。
 [ ] 核对两个服务的 XeCounters 字典各九项、事件来源与快照一致性。零值需独立确认采集路径。
 [ ] 在独立 XeGraphics 复测 Tile64 ARRAY 4x Resolve、CCS0 SIMD16/32 和 QuartzCore Glass BGRA8。
 [ ] XeGraphics setPowerState 仅仿真。核对内置电源域、Family2 电源档位、GT1 GuC 恢复、

@@ -26,6 +26,11 @@
 			<string>XeGraphics</string>
 			<key>IOMatchCategory</key>
 			<string>IOAccelerator</string>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>XeFramebufferReady</key>
+				<true/>
+			</dict>
 			<key>IOPCIPrimaryMatch</key>
 			<string>0x7d558086</string>
 			<key>IOProviderClass</key>

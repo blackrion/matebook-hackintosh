@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "Cold.hpp"
 #ifdef KERNEL
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -70,20 +71,17 @@ struct PCIBinding {
         pci->close(client);
         pci = nullptr;
     }
-    bool probe(IOPCIDevice *dev, IOService *sender) {
+    bool probe(IOPCIDevice *dev, IOService *sender, PCIState &state) {
         if (pci || !sender || !dev || !Bar0::matches(dev) || !dev->open(sender)) return false;
         pci = dev;
         client = sender;
-        auto cmd = pci->configRead16(kIOPCIConfigCommand);
-        if (cmd == 0xffff) { close(); return false; }
-        if (!(cmd & 2)) { changed |= 2; pci->setMemoryEnable(true); }
-        cmd = pci->configRead16(kIOPCIConfigCommand);
-        if (cmd == 0xffff || !(cmd & 2) || !bar.attach(pci, io) || !bar.gsm()) {
+        if (!state.prepare(pci,changed,[](unsigned ms){ IOSleep(ms); }) ||
+            !bar.attach(pci, io) || !bar.gsm()) {
             close();
             return false;
         }
         bar2 = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2, kIOMapInhibitCache);
-        if (!bar2 || !bar2->getVirtualAddress() || bar2->getLength() < (8u<<20)) {
+        if (!bar2 || !validBAR(bar2->getPhysicalAddress(),bar2->getVirtualAddress(),bar2->getLength(),true)) {
             close();
             return false;
         }

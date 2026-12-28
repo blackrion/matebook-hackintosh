@@ -21,6 +21,7 @@ struct Board : Sim {
     Window w{gsm.data()+0x4000000/page,0x4000000,offset[Count]};
     ReservationOwner provider;
     GuCBoot &boot=provider.boot;
+    GraphicsDiag diag{};
     unsigned maps=0, barFault=0;
     bool hangCompute=false;
     Block allocs[12]{};
@@ -135,6 +136,7 @@ struct Board : Sim {
     }
     using Scenario=void (*)(Board &,Graphics &,XeHardwareOwner &);
     void run(const char *path=nullptr,Scenario scenario=nullptr) {
+        boot.diag=&diag;
         assert(!pciReady(0x7d558086,0,8u<<20));
         assert(!pciReady(0x7d558086,2,8u<<20));
         assert(!pciReady(0x7d558086,6,4096));
@@ -243,6 +245,13 @@ struct Board : Sim {
         owner.release();
         assert(provider.release() && !maps && !live && !regs[0xdfc] && !regs[0xd84]);
         assert(gsm==initial && !regs[0x380dfc]);
+        if (fault!=none) {
+            assert(regs[0x7019c]==g.surface && regs[0x701ac]==g.live && regs[0x70180]==g.ctl);
+            if (fault==wake || fault==mediaWake)
+                assert(diag.step==Diagnostic::Force && !diag.fw[fault==mediaWake]);
+            else assert(diag.step==Diagnostic::GuC && diag.fw[0]);
+            if (fault==mediaDMA || fault==mediaReply) assert(diag.guc==3 && diag.fw[1]);
+        }
         power=false;
     }
     uint64_t execute(Graphics &gpu, AddressSpace &as, unsigned expected) {

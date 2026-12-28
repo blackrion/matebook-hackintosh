@@ -3,12 +3,14 @@
 namespace xe {
 struct IRQSource {
     IOInterruptEventSource *irq = nullptr;
+    unsigned mode=0;
     IOWorkLoop *loop = nullptr;
     bool listen(IOService *provider, IOService *sender, IOInterruptEventSource::Action action) {
         if (irq || !provider || !sender || !action) return false;
         int index = -1;
+        mode=0;
         for (int i = 0, type = 0; i < 2048 && provider->getInterruptType(i, &type) == kIOReturnSuccess; ++i) {
-            if (type & kIOInterruptTypePCIMessagedX) { index = i; break; }
+            if (type & kIOInterruptTypePCIMessagedX) { index = i; mode=2; break; }
             if (index < 0 && (type & kIOInterruptTypePCIMessaged)) index = i;
         }
         if (index < 0) return false;
@@ -22,6 +24,7 @@ struct IRQSource {
             irq = nullptr;
             return false;
         }
+        if (!mode) mode=1;
         irq->enable();
         return true;
     }
