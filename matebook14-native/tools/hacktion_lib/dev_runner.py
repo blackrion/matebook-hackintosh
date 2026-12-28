@@ -58,6 +58,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def add_run_subparser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    # The workspace launcher registers native before the extension commands.
+    native = subparsers.choices.get("native")
+    if native is not None:
+        native.add_argument("--changed", action="store_true", help="Check native modules changed since HEAD")
     return _plugin_run.add_run_subparser(subparsers, handler=cmd_run)
 
 

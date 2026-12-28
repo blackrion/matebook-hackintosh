@@ -106,6 +106,7 @@ native_queue "${cc[@]}" "$vdbox/vt_encode_reference.c" -framework VideoToolbox -
 native_wait
 "$out/vt_encode_reference" | tee "$out/vt-encode.log"
 "$out/vt_reference" < "$out/frame.264" | tee "$out/vt.log"
+"$out/vt_reference" av1-ten | tee "$out/av1-ten.log"
 "$out/vt_reference" av1 | tee "$out/av1.log"
 python3 "$vdbox/hevc_frame.py" > "$out/frame.265"
 "$out/vt_reference" hevc < "$out/frame.265" | tee "$out/hevc.log"
@@ -123,15 +124,16 @@ ipsw dyld extract "$cache" VideoToolbox --no-locals -o "$out"
 python3 native-media/gva_whitelist/probe.py "$out/AppleGVA" "$out/VideoToolbox" "$out/AppleVPA" | tee "$out/gva"
 python3 -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 
-if [[ ${1:-} == --offline ]]; then
-    echo "Offline commands, VT references and GVA predicates PASS (live dyld audit not run)"
-    exit 0
-fi
-
 # Reproduce transitive loads with an empty program on the same OS.
 echo 'int main(void) { return 0; }' > "$out/control.c"
 "${cc[@]}" "$out/control.c" -framework IOKit -o "$out/control"
 DYLD_PRINT_LIBRARIES=1 "$out/control" 2>"$out/control.dyld"
+if [[ ${1:-} == --offline ]]; then
+    DYLD_PRINT_LIBRARIES=1 "$out/media" --audit-load 2>"$out/media.dyld"
+    native-media/scripts/audit_media.sh dyld "$out"
+    echo "Offline commands, VT references, GVA predicates and startup dyld audit PASS"
+    exit 0
+fi
 python3 -B native-media/scripts/counters.py > "$out/pre-live"
 status=0
 DYLD_PRINT_LIBRARIES=1 "$out/media" --live 2>"$out/media.dyld" | tee "$out/live" || status=$?

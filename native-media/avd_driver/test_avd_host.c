@@ -9,6 +9,7 @@
 
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "%d: %s failed\n", __LINE__, #c); exit(1); } } while (0)
 #include "../vdbox/av1_avp.h"
+#include "../vdbox/av1_frame.h"
 #include "../vdbox/vebox.h"
 #include "../vdbox/hevc_hcp.h"
 #include "../vdbox/xe_lpm.h"
@@ -26,7 +27,8 @@ static void check_batch(avd_table *a, void *d, void *ctx, unsigned k, bool ten) 
     if (k == 1 || k == 2 || k == 4)
         n = encode_pak(words, MFX_SHORT_WORDS, k != 4 ? PAK_AVC : ten ? PAK_MAIN10 : PAK_MAIN,
                        64, 64, k == 1 ? 0 : k == 2 ? 51 : 26);
-    else if (k == 5) n = av1_avp(words, MFX_SHORT_WORDS, 1ull << 32, ten ? 10 : 8);
+    else if (k == 5) n = ten ? av1_ten_picture(words, MFX_SHORT_WORDS, 1ull << 32, av1_ten_obu, sizeof av1_ten_obu) :
+                              av1_avp(words, MFX_SHORT_WORDS, 1ull << 32, 8);
     else if (k == 6) n = vebox(words, MFX_SHORT_WORDS, 1ull << 32, ten ? VE_P010 : VE_NV12, false);
     else n = k == 3 ? hevc_hcp(words, MFX_LONG_WORDS, (hcp_picture){
         1ull << 32, ten ? 10u : 8u, ten ? MAIN10_BYTES : MAIN_BYTES}) :

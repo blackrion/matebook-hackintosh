@@ -12,6 +12,45 @@ import unittest
 from gen_native_cdb import DB, ROOT, MODULES, sources
 
 
+sys.path.insert(0, str(ROOT/"matebook14-native/tools"))
+from hacktion_lib import native
+
+
+class NativeChanges(unittest.TestCase):
+    def test_module_paths(self):
+        for module in MODULES:
+            self.assertEqual(native.affected_modules([module+"/a b.c"]), {module})
+        self.assertFalse(native.affected_modules(["README.md", "native-media-old/foo"]))
+        self.assertFalse(native.affected_modules([]))
+
+    def test_shared_paths(self):
+        for path in ("scripts/gen_native_cdb.py", "hacktion", "matebook14-native/tools/hacktion_lib/native.py"):
+            self.assertEqual(native.affected_modules([path]), set(MODULES))
+        self.assertEqual(native.affected_modules(["native-metal/air/air_bc.h"]), {"native-metal", "native-kext"})
+        self.assertEqual(native.affected_modules(["native-platform/scripts/native_build.sh"]), set(MODULES))
+        self.assertEqual(native.affected_modules(["intelxe-mtl/kernel/IntelXe/uapi/xe.h"]),
+                         {"native-metal", "native-media", "native-kext"})
+
+    def test_git_changes(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native, "ROOT", Path(tmp)):
+            def git(*args):
+                subprocess.run(["git", *args], check=True, cwd=tmp, capture_output=True)
+            git("init")
+            for module in MODULES:
+                (Path(tmp)/module).mkdir()
+            old = Path(tmp)/"native-platform/sample"
+            old.write_text("first")
+            git("add", ".")
+            git("-c", "user.email=test@example.invalid", "-c", "user.name=test", "commit", "-m", "base")
+            self.assertFalse(native.changed_modules())
+            old.write_text("modified")
+            self.assertEqual(native.changed_modules(), {"native-platform"})
+            git("mv", "native-platform/sample", "native-media/new name")
+            (Path(tmp)/"native-input/untracked\nfile").touch()
+            self.assertEqual(native.changed_modules(), {"native-input", "native-platform", "native-media"})
+
+
 class NativeCommands(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Offline, multi-slice 64x64 GOP fixture. No transport, no executable batch.
 #include "dpb.h"
+#include "av1_frame.h"
+#include "av1_avp.h"
+#include <pthread.h>
+#include <stdlib.h>
 #include "xe_lpm.h"
 #include "hevc_hcp.h"
 #include <VideoToolbox/VideoToolbox.h>
@@ -120,6 +124,87 @@ static size_t pack(uint32_t *w, size_t capacity, bool hevc, slice v, const dpb *
     return count;
 }
 
+// Replay real AVC VCL extents and fixed Main10/AV1 key pictures in private
+// host sessions. A flush drains pending packets but keeps references.
+typedef struct {
+    uint8_t avc[FRAMES][LIMIT], main10[MAIN10_BYTES];
+    size_t size[FRAMES];
+} corpus;
+
+typedef struct {
+    dpb refs;
+    unsigned pending;
+    uint32_t words[16][MFX_SHORT_WORDS];
+} session;
+
+static bool decode_avc(session *s, const uint8_t *bytes, size_t size, unsigned poc) {
+    slice slices[16];
+    unsigned count;
+    dpb next = s->refs;
+    dpb_lists r;
+    if (s->pending || !inspect(bytes,size,false,slices,&count) || count < 2 ||
+        !dpb_insert(&next,poc ? DPB_P : DPB_IDR,poc,true,&r)) return false;
+    for (unsigned j = 0; j < count; ++j) {
+        uint32_t *w = s->words[j];
+        if (!pack(w,MFX_SHORT_WORDS,false,slices[j],&next,r,poc)) return false;
+        assert(w[318] == 0x71280005 && w[319] == slices[j].bytes && w[320] == slices[j].offset);
+    }
+    s->pending = count;
+    s->refs = next;
+    return true;
+}
+
+static void flush(session *s) {
+    assert(s->pending);
+    s->pending = 0;
+}
+
+static void *stress(void *arg) {
+    const corpus *data = arg;
+    for (unsigned round = 0; round < 200; ++round) {
+        session *s = calloc(1,sizeof(*s));
+        assert(s);
+        for (unsigned i = 0; i < FRAMES; ++i) {
+            dpb saved = s->refs;
+            assert(!decode_avc(s,data->avc[i],data->size[i]-1,i));
+            if (i > 1) assert(!decode_avc(s,data->avc[i],data->size[i],i-1));
+            assert(!s->pending && !memcmp(&saved,&s->refs,sizeof saved));
+            assert(decode_avc(s,data->avc[i],data->size[i],i));
+            flush(s);
+        }
+        for (unsigned av1 = 0; av1 < 2; ++av1) {
+            s->refs = (dpb){0};
+            dpb_lists r;
+            assert(!dpb_insert(&s->refs,DPB_P,1,true,&r));
+            uint32_t *w = s->words[0];
+            size_t n;
+            if (av1) {
+                uint8_t damaged[sizeof av1_ten_obu];
+                memcpy(damaged,av1_ten_obu,sizeof damaged);
+                damaged[14]++;
+                assert(!av1_ten_picture(w,MFX_SHORT_WORDS,arena(0),damaged,sizeof damaged));
+                assert(!av1_ten_picture(w,MFX_SHORT_WORDS,arena(0),av1_ten_obu,sizeof damaged-1));
+                n = av1_ten_picture(w,MFX_SHORT_WORDS,arena(0),av1_ten_obu,sizeof damaged);
+                assert(n == AVP_WORDS && w[n-5] == 0x71a00001 && w[n-3] == 18 &&
+                       w[n-4] == sizeof damaged-18 && (w[235] & 8));
+            } else {
+                assert(data->main10[0] == 0x26 && data->main10[1] == 1);
+                hcp_picture pic = {arena(0),10,sizeof data->main10-1};
+                assert(!hevc_hcp(w,MFX_SHORT_WORDS,pic));
+                ++pic.nal_bytes;
+                n = hevc_hcp(w,MFX_SHORT_WORDS,pic);
+                assert(n == HCP_WORDS && w[n-5] == 0x73a00001 && w[n-4] == sizeof data->main10 && !w[n-3]);
+            }
+            assert(w[8] == 127 && w[9] == ((13u<<27)|64) && w[n-2] == 0x77800000);
+            assert(dpb_insert(&s->refs,DPB_IDR,0,true,&r) && !r.slot && !r.n0);
+            s->pending = 1;
+            flush(s);
+        }
+        free(s);
+    }
+    return NULL;
+}
+
 static void encoded(void *ctx, void *ref, OSStatus rc, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
     (void)ctx;
     CMSampleBufferRef *dst = ref;
@@ -155,7 +240,7 @@ static CFDictionaryRef dict(const void **keys, const void **values, unsigned cou
     return result;
 }
 
-static void run(bool hevc) {
+static void run(bool hevc, corpus *data) {
     const void *keys[] = {kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
                           kVTVideoEncoderSpecification_EncoderID};
     const void *values[] = {kCFBooleanFalse, hevc ?
@@ -222,6 +307,11 @@ static void run(bool hevc) {
         slice slices[16], bad[16];
         unsigned count, ignored;
         assert(inspect(bytes,size,hevc,slices,&count));
+        if (!hevc) {
+            assert(count >= 2);
+            memcpy(data->avc[i],bytes,size);
+            data->size[i] = size;
+        }
         slice last = slices[count-1];
         assert(!inspect(bytes,last.offset+last.bytes-1,hevc,bad,&ignored));
         CMBlockBufferRef block;
@@ -304,7 +394,16 @@ static void run(bool hevc) {
 }
 int main(void) {
     setbuf(stdout, NULL);
-    run(false);
-    run(true);
+    corpus data;
+    uint8_t headers[74];
+    assert(fread(headers,1,sizeof headers,stdin) == sizeof headers);
+    assert(fread(data.main10,1,sizeof data.main10,stdin) == sizeof data.main10);
+    assert(getchar() == EOF && !ferror(stdin));
+    run(false,&data);
+    run(true,&data);
+    pthread_t threads[8];
+    for (unsigned i = 0; i < 8; ++i) assert(!pthread_create(&threads[i],NULL,stress,&data));
+    for (unsigned i = 0; i < 8; ++i) assert(!pthread_join(threads[i],NULL));
+    puts("8x200 host sessions: AVC multi-slice GOP + HEVC P010 + AV1 10-bit flush/reset PASS");
     puts("AVC+HEVC 2x8 98304 active bytes PASS");
 }

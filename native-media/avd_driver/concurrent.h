@@ -54,7 +54,7 @@ static void *run_lane(void *arg) {
         avd_pointer_list inputs = {.count=1, .items=&ptr}, contexts = {.count=1, .items=&ctx};
         xe_init init = {&inputs, &ctx};
         REQUIRE(!a->create_contexts(d, &init));
-        unsigned tag = 0x100 + 8 * round + 2 * lane;
+        unsigned tag = 0x100 + 16 * round + 2 * lane;
         xe_transfer t = {.magic=XE_REPLAY, .engine=(g->live ? lane == 2 : route == 4) ? XE_VEBOX : XE_MFX,
                          .instance=2, .signature=tag, .surface=s};
         avd_command cmd = {.kind=1, .variant=variant, .context=ctx, .discriminator=XE_REPLAY, .payload=&t};
@@ -131,14 +131,14 @@ static void concurrent(bool live) {
     uint32_t service = live ? XE_LIVE : XE_OFFLINE, magic = XE_REPLAY;
     avd_input input = {.services=&service, .mask=1};
     memcpy(input.reserved0, &magic, sizeof magic);
-    group g = {.live=live, .lanes=live ? 3u : 4u, .mutex=PTHREAD_MUTEX_INITIALIZER,
+    group g = {.live=live, .lanes=live ? 3u : 8u, .mutex=PTHREAD_MUTEX_INITIALIZER,
                .changed=PTHREAD_COND_INITIALIZER};
     avd_info info;
     REQUIRE(!create(&g.a, &input, &info));
     avd_driver_create args = {.accelerator=g.a};
     if (!live) REQUIRE(!g.a->create_driver(&g.shared, &args));
-    pthread_t threads[4];
-    worker workers[4];
+    pthread_t threads[8];
+    worker workers[8];
     for (unsigned i = 0; i < g.lanes; i++) {
         workers[i] = (worker){&g, i};
         REQUIRE(!pthread_create(&threads[i], NULL, run_lane, &workers[i]));
@@ -146,5 +146,5 @@ static void concurrent(bool live) {
     for (unsigned i = 0; i < g.lanes; i++) REQUIRE(!pthread_join(threads[i], NULL));
     REQUIRE(!destroy(g.a) && destroy(g.a) == 5);
     REQUIRE(!pthread_cond_destroy(&g.changed) && !pthread_mutex_destroy(&g.mutex));
-    puts(live ? "GT1 concurrent 3x10 PASS" : "offline concurrent 4x200 shared/private AVC Main Main10 AV1 VEBOX PASS");
+    puts(live ? "GT1 concurrent 3x10 PASS" : "offline concurrent 8x200 shared/private AVC Main Main10 AV1 VEBOX PASS");
 }

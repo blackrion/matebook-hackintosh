@@ -63,13 +63,13 @@ def mesa():
     return candidates[0][0], []
 
 
-def prepare(common, src):
+def prepare(common, src, modules):
     """Materialize real generated headers outside read-only module trees."""
     CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
     firmware = Path(os.getenv("XE_GUC_CSS", ROOT/"intelxe-mtl/firmware/mtl_guc_70.bin"))
     if not firmware.exists() and "XE_GUC_CSS" not in os.environ:
         firmware = common/"intelxe-mtl/firmware/mtl_guc_70.bin"
-    if firmware.exists():
+    if "native-kext" in modules and firmware.exists():
         data = firmware.read_bytes()
         manifest = (ROOT/"intelxe-mtl/firmware/probe-guc.sha256").read_text()
         expected, = [l.split()[0] for l in manifest.splitlines() if "i915/mtl_guc_70.bin" in l]
@@ -78,12 +78,15 @@ def prepare(common, src):
         (CACHE/"XeGraphics/hw").mkdir(parents=True, exist_ok=True)
         (CACHE/"build").mkdir(exist_ok=True)
         (CACHE/"build/mtl_css.inc").write_text("\n".join(",".join(map(str, data[i:i+32])) + "," for i in range(0,len(data),32)))
-    (CACHE/"mos_utilities.h").touch()
+    if "native-media" in modules:
+        (CACHE/"mos_utilities.h").touch()
     xml = src/"src/intel/genxml"
-    if (xml/"gen_pack_header.py").exists():
+    if "native-media" in modules and (xml/"gen_pack_header.py").exists():
         for name, extra in (("gen125_pack.h", []), ("pack.h", ["--include-symbols", "MFX_PIPE_BUF_ADDR_STATE,MEMORYADDRESSATTRIBUTES,HEVC_ARBITRATION_PRIORITY"])):
             data = subprocess.check_output(["python3", "-B", xml/"gen_pack_header.py", "--engines", "video", "--pack", *extra, xml/"gen125.xml"])
             (CACHE/name).write_bytes(data)
+    if "native-kext" not in modules:
+        return
     if subprocess.run(["xcrun", "-sdk", "macosx", "metal", "--version"], capture_output=True).returncode == 0:
         subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", ROOT/"native-metal/tests/msaa4x.metal", "-o", CACHE/"resolve.air"], check=True)
         subprocess.run(["xcrun", "-sdk", "macosx", "metallib", CACHE/"resolve.air", "-o", CACHE/"resolve.metallib"], check=True)
@@ -167,13 +170,13 @@ def missing_dependency(p, args):
         return "Metal toolchain (resolve.inc)"
     if (p.parent.name == "xe_submit" or p.stem in (
             "XeTransport", "Quad", "XeMTLDevice", "gen4", "handshake", "air_render", "air_to_intel",
-            "generic_live", "generic_v3", "generic_v4", "test_fc_corpus", "test_quartzcore_corpus",
+            "dump_3layer", "generic_live", "generic_v3", "generic_v4", "test_fc_corpus", "test_quartzcore_corpus",
             "test_skylight_corpus", "test_helper_live")) and not any(a.endswith("/src/intel/genxml") for a in args):
         return "Mesa BRW/NIR headers"
     return None
 
 
-def generate(check=False, fast=False):
+def generate(check=False, fast=False, modules=MODULES):
     common = Path(output("git", "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
     old = DB if DB.exists() else common/DB.name
     entries = []
@@ -193,7 +196,7 @@ def generate(check=False, fast=False):
     src, includes = mesa()
     src = Path(os.getenv("MESA_SRC", src))
     if not check and not fast:
-        prepare(common, src)
+        prepare(common, src, modules)
     for p in sources():
         cc = "clang++" if p.suffix in (*CPP, ".mm") else "clang"
         args = flags(p, sdk, resource, src, includes)

@@ -2,7 +2,7 @@
 
 `native-media/scripts/build_stage2_media.sh --fast` 只做媒体宿主静态审计和 AVD 的 ASan/UBSan 离线验证。全套离线入口为 `native-media/scripts/verify_stage2l.sh --offline`，用 `MESA_SRC` 指定 Mesa 源码。
 
-下文返回 2 的记录对应旧版门禁。当前 `audit_media.sh` 独立检查直接链接和未定义符号，真机再对比空 IOKit 进程与媒体宿主的禁用映像。仅新增映像写入 `additional.hits` 并触发退出码 2。系统传递映射仍记录在两份 hits 中。运行 `native-media/scripts/test_audit_media.sh` 检查正反例。缺少 `dispatch_faults` 仍阻断真机验证。
+下文返回 2 的记录对应旧版门禁。当前 `audit_media.sh` 独立检查直接链接和未定义符号，离线用 `--audit-load` 在打开设备前退出，对比空 IOKit 进程与媒体宿主的启动映像。真机另查运行时映像。仅新增映像写入 `additional.hits` 并触发退出码 2。系统传递映射仍记录在两份 hits 中。运行 `native-media/scripts/test_audit_media.sh` 检查正反例。缺少 `dispatch_faults` 仍阻断真机验证。
 
 编译默认使用可用的 ccache，设置 `HACKTION_NO_CCACHE=1` 可关闭。并行度默认取活跃逻辑核数，最多 8 项，可用 `HACKTION_JOBS` 调低。
 
@@ -12,10 +12,12 @@
 [发现契约](abi/25G342/Discovery.md) 说明能力和生命周期边界。
 
 - 普通宿主动态加载已签名 bundle，4 线程各创建销毁 200 个实例，另竞争销毁一个共享实例。
-- 独立回放宿主在共享和独立驱动上进行 4×200 轮 AVC、HEVC Main/Main10、AV1、
-  VEBOX 离线调度，每类 160 轮。片段字数与事件完成只适用于测试镜像。
+- 独立回放宿主在共享和独立驱动上进行 8×200 轮 AVC、HEVC Main/Main10、AV1、
+  VEBOX 离线调度，每类 320 轮。片段字数与事件完成只适用于测试镜像。
 - 两组均运行 ASan+UBSan、TSan 和 release leaks。完整 DPB、VT 与逐字对照沿用
   `verify_stage2l.sh --offline`，按下文设置三个源码路径。未验证系统自动加载或硬件输出。
+
+离线 GOP 宿主使用 8 个线程各 200 轮。每轮检查 AVC 8 帧多 slice、HEVC Main10 IDR 和 AV1 10-bit 静态帧的包范围、截断拒绝与 DPB 重置。AV1 的 AVP 模板仍保留 Intel 逐字对照，回放时另绑定 23 字节固定 OBU 的 5 字节 tile。软件 VT 单独核对 64×64 x420 全部 6144 个样本。并发测试只组包和回放，不调用硬件解码。DW51 bit 0 保持 Level A，未签收硬件首帧。
 
 # Phase C4 · 25G342 系统发现与 PIPE 布局
 

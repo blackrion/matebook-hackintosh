@@ -14,6 +14,7 @@ python3 native-media/scripts/counters.py "$mode" >"$out/before"
 cc=(native_binary "$native_cc" -arch x86_64 -std=c11 -g -Wall -Wextra -Werror)
 v=native-media/vdbox
 a=native-media/avd_driver
+python3 "$v/hevc_frame.py" main10 > "$out/main10.265"
 for variant in sanitize thread release; do
     opts=(-O2)
     case "$variant" in
@@ -23,14 +24,14 @@ for variant in sanitize thread release; do
     dir="$out/$variant"
     mkdir "$dir"
     native_queue "${cc[@]}" "${opts[@]}" "$v"/{dpb,test_dpb}.c -o "$dir/dpb"
-    native_queue "${cc[@]}" "${opts[@]}" "$v"/{dpb,gop,xe_lpm,hevc_hcp}.c \
+    native_queue "${cc[@]}" "${opts[@]}" "$v"/{dpb,gop,xe_lpm,hevc_hcp,av1_avp}.c \
         -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o "$dir/gop"
 done
 native_wait
 for variant in sanitize thread release; do
     dir="$out/$variant"
     "$dir/dpb"
-    "$dir/gop" | tee "$dir/result"
+    "$dir/gop" < "$out/main10.265" | tee "$dir/result"
 done
 for tool in overlap large_mi; do
     native_queue "${cc[@]}" -O2 -Imatebook14-native/tools/native-bringup/gva-abi -Iintelxe-mtl/kernel/IntelXe/uapi \
@@ -40,7 +41,7 @@ done
 native_wait
 native-media/scripts/audit_media.sh static "$out/" "$dir"/{gop,dpb,overlap,large_mi}
 for tool in dpb gop; do
-    leaks --atExit -- "$dir/$tool" >"$out/$tool.leaks"
+    leaks --atExit -- "$dir/$tool" < "$out/main10.265" >"$out/$tool.leaks"
     grep '0 leaks for 0 total leaked bytes' "$out/$tool.leaks"
 done
 if [[ $mode == --live ]]; then

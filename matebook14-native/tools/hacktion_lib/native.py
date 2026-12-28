@@ -22,8 +22,40 @@ def run(*cmd, cwd=ROOT, quiet=False):
     subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.DEVNULL if quiet else None)
 
 
-def check_sources():
-    for mod in MODULES:
+def affected_modules(paths):
+    selected = set()
+    for path in paths:
+        path = os.fspath(path)
+        parts = Path(path).parts
+        if not parts:
+            continue
+        if path == "native-platform/scripts/native_build.sh":
+            return set(MODULES)
+        if path.startswith("native-metal/") and path.endswith((".h", ".hpp", ".inc", ".metal")):
+            selected.add("native-kext")
+        if parts[0] in MODULES:
+            selected.add(parts[0])
+        elif (parts[0] in ("hacktion", "scripts") or
+              parts[:3] == ("matebook14-native", "tools", "hacktion_lib")):
+            return set(MODULES)
+        elif path.startswith("intelxe-mtl/firmware/"):
+            selected.add("native-kext")
+        elif path.startswith("intelxe-mtl/kernel/IntelXe/uapi/"):
+            selected.update(("native-media", "native-metal", "native-kext"))
+        elif path.startswith("matebook14-native/tools/native-bringup/gva-abi/"):
+            selected.update(("native-media", "native-kext"))
+    return selected
+
+
+def changed_modules():
+    # --no-renames reports both old and new modules, including staged moves.
+    raw = subprocess.check_output(["git", "status", "--porcelain=v1", "-z",
+                                   "--no-renames", "--untracked-files=all"], cwd=ROOT)
+    return affected_modules(os.fsdecode(row[3:]) for row in raw.split(b"\0") if row)
+
+
+def check_sources(modules):
+    for mod in modules:
         for p in (ROOT/mod).rglob("*"):
             if any(part.startswith((".", "build")) for part in p.relative_to(ROOT).parts[:-1]):
                 continue
@@ -31,11 +63,11 @@ def check_sources():
                 compile(p.read_bytes(), str(p), "exec")
             elif p.suffix == ".sh":
                 run("bash", "-n", p)
-    run(*PY, "-c", "from scripts.verify_native_all import source, SCRIPTS, HERE\n"
-        "for group in SCRIPTS: source(group, HERE.parent)", cwd=ROOT/"native-platform")
+    run(*PY, "-c", "from scripts.verify_native_all import source, HERE\n"
+        f"for group in {[m[7:] for m in modules]}: source(group, HERE.parent)", cwd=ROOT/"native-platform")
 
 
-def host_tests(out, db, fast, compile_one):
+def host_tests(out, db, fast, compile_one, module, compiler):
     objects = {}
 
     def host(p):
@@ -46,9 +78,10 @@ def host_tests(out, db, fast, compile_one):
 
     def test(name, files, frameworks=(), params=()):
         paths = list(map(Path, files))
+        if paths[0].parts[0] != module:
+            return
         pending = [p for p in paths if p not in objects]
-        with ThreadPoolExecutor(4) as pool:
-            objects.update(zip(pending, pool.map(host, pending)))
+        objects.update(zip(pending, compiler.map(host, pending)))
         exe = out/name
         run("clang++", "-arch", "x86_64", *(objects[p] for p in paths),
             *(a for f in frameworks for a in ("-framework", f)), "-o", exe)
@@ -67,10 +100,23 @@ def host_tests(out, db, fast, compile_one):
               "test_encode encode_pak", "test_avp_vebox av1_avp vebox"]
     for group in groups[:1] if fast else groups:
         test(group.split()[0], ["native-media/vdbox/"+n+".c" for n in group.split()])
-    if fast:
+    if module == "native-metal" and fast:
         host(Path("native-metal/air/metallib.c"))
         print("PASS native-metal AIR compile")
         return
+    if fast:
+        return
+    if module == "native-metal":
+        metal_tests(out, test)
+    if module != "native-kext":
+        return
+    core = [p for p in db if p.parts[0] == "native-kext" and kernel(p) and p.parent.name in ("core", "hw")]
+    for p in db:
+        if p.parts[:2] == ("native-kext", "tests") and p.suffix == ".cpp" and p.stem != "binding":
+            test(p.stem, [p, *core, "native-kext/XeMTLDriver/IOAccel.c"], ["IOKit"])
+
+
+def metal_tests(out, test):
     if subprocess.run(["xcrun", "-sdk", "macosx", "metal", "--version"], capture_output=True).returncode == 0:
         run("xcrun", "-sdk", "macosx", "metal", "-c", "native-metal/tests/vec_add.metal", "-o", out/"vec.air")
         run("xcrun", "-sdk", "macosx", "metallib", out/"vec.air", "-o", out/"vec.metallib")
@@ -78,13 +124,9 @@ def host_tests(out, db, fast, compile_one):
                           "native-metal/air/air_bc.c"], params=[out/"vec.metallib"])
     else:
         print("SKIP vec_add metallib fixture (Metal toolchain missing)")
-    core = [p for p in db if p.parts[0] == "native-kext" and kernel(p) and p.parent.name in ("core", "hw")]
-    for p in db:
-        if p.parts[:2] == ("native-kext", "tests") and p.suffix == ".cpp" and p.stem != "binding":
-            test(p.stem, [p, *core, "native-kext/XeMTLDriver/IOAccel.c"], ["IOKit"])
 
 
-def abi(out, db, objects):
+def input_abi(out, db, objects):
     # The upstream input verifier uses a relative build/ path. Isolate it.
     (out/"build").mkdir()
     for name, folder in (("FLMHTouchpad", "kext"), ("FLMHKeyboard", "keyboard")):
@@ -101,6 +143,9 @@ def abi(out, db, objects):
                   and (p.parts[1] == "keyboard") == (folder == "keyboard")]
         run("clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", *inputs, "-o", binary)
         run(*PY, ROOT/"native-input/abi/25G342/verify.py", KDK/"System/Library", binary, "1", cwd=out)
+
+
+def platform_abi(out, db, objects):
     platform = ROOT/"native-platform/flmh-trim"
     # stage.py publishes outside the checkout. Only verify the temporary bundle.
     name = "FLMHPlatformNative"
@@ -114,6 +159,9 @@ def abi(out, db, objects):
         objects[Path("native-platform/flmh-trim/FLMHPlatformNative.cpp")], "-o", binary)
     run("codesign", "--force", "--sign", "-", bundle)
     run(*PY, platform/"verify.py", binary, "1")
+
+
+def xe_abi(out, db, objects):
     xe = out/"native-kext"
     xe.mkdir(exist_ok=True)
     enabled = "-DXE_ALLOW_LIVE_HW_START=1" in db[Path("native-kext/XeGraphics/XeGraphics.cpp")]
@@ -132,12 +180,23 @@ def abi(out, db, objects):
 def run_native(args):
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["PATH"] += os.pathsep + str(Path.home()/".local/bin")
+    modules = set(MODULES)
+    if args.changed:
+        if args.fast or args.codeql:
+            raise SystemExit("--changed cannot be combined with --fast or --codeql")
+        modules = changed_modules()
+        if not modules:
+            print("No native changes")
+            return
+        print("Changed:", *sorted(modules), flush=True)
     if not args.codeql:
-        run(*PY, "scripts/run_native_ast_lint.py")
+        run(*PY, "scripts/run_native_ast_lint.py", "--strict")
     cache = None if args.codeql else shutil.which("ccache")
     print("native compiler cache:", cache or "disabled", flush=True)
-    db = {Path(e["file"]): e["arguments"] for e in generate(fast=args.fast)
-          if Path(e["file"]).parts[0] in MODULES}
+    db = {Path(e["file"]): e["arguments"] for e in generate(fast=args.fast, modules=modules)
+          if Path(e["file"]).parts[0] in modules}
+    if args.changed:
+        generate(check=True)
     with tempfile.TemporaryDirectory(prefix="hacktion-native-") as tmp:
         out = Path(tmp)
 
@@ -146,42 +205,60 @@ def run_native(args):
             run(*([cache] if cache else []), *command, "-o", obj)
             return obj
 
-        if not args.codeql:
-            check_sources()
-            host_tests(out, db, args.fast, compile_one)
-            if args.fast:
-                return
+        def platform_tests():
             run(*PY, "-m", "unittest", "discover", "-s", "native-platform")
             run(*PY, "native-platform/acpi/verify_minimal_set.py", quiet=True)
-        skipped = Counter()
-        units = []
-        for p, command in db.items():
-            if args.codeql and p.suffix in (".m", ".mm"):
-                continue
-            reason = missing_dependency(p, command)
-            if reason:
-                skipped[reason] += 1
-            else:
-                units.append(p)
-        for reason, count in skipped.items():
-            print(f"::warning::SKIP {count} units requiring {reason}", flush=True)
-        if "-DXE_ALLOW_LIVE_HW_START=0" in db[Path("native-kext/XeGraphics/XeGraphics.cpp")]:
-            print("::warning::GuC CSS unavailable, checking disabled Xe startup configuration")
-        with ThreadPoolExecutor(4) as pool:
-            objects = dict(zip(units, pool.map(lambda p: compile_one(p, db[p]), units)))
-        print(f"Compiled {len(objects)} native units", flush=True)
-        if args.codeql:
-            return
-        if KDK.is_dir() and subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip() == "25G342":
-            for module in ("native-kext", "native-media", "matebook14-native"):
-                (out/module).mkdir()
-            for sub in ("scripts", "tests"):
-                (out/"native-kext"/sub).symlink_to(ROOT/"native-kext"/sub)
-            (out/"native-kext/build").mkdir()
-            (out/"native-media/abi").symlink_to(ROOT/"native-media/abi")
-            (out/"matebook14-native/tools").symlink_to(ROOT/"matebook14-native/tools")
-            run(*PY, "tests/va_contract.py", cwd=out/"native-kext")
-            abi(out, db, objects)
-        else:
-            print("::warning::SKIP 25G342 KDK linked ABI and VA checks (input, platform, Xe, media). SDK builds still ran.", flush=True)
-        run(*PY, "scripts/run_native_analyzer.py", "--objc")
+
+        def compile_module(module):
+            units = []
+            skipped = Counter()
+            for p, command in db.items():
+                if p.parts[0] != module or (args.codeql and p.suffix in (".m", ".mm")):
+                    continue
+                reason = missing_dependency(p, command)
+                if reason:
+                    skipped[reason] += 1
+                else:
+                    units.append(p)
+            for reason, count in skipped.items():
+                print(f"::warning::SKIP {count} units requiring {reason}", flush=True)
+            if module == "native-kext" and "-DXE_ALLOW_LIVE_HW_START=0" in db[Path("native-kext/XeGraphics/XeGraphics.cpp")]:
+                print("::warning::GuC CSS unavailable, checking disabled Xe startup configuration")
+            pending = [compiler.submit(compile_one, p, db[p]) for p in units]
+            objects = {p: job.result() for p, job in zip(units, pending)}
+            print(f"Compiled {len(objects)} {module} units", flush=True)
+            if linked and module in abi_checks:
+                abi_checks[module](out, db, objects)
+
+        abi_checks = {"native-input": input_abi, "native-platform": platform_abi, "native-kext": xe_abi}
+        linked = (not args.fast and not args.codeql and KDK.is_dir() and
+                  subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip() == "25G342")
+        # Keep compiler concurrency bounded across all modules. Coordinators
+        # may wait for compile jobs, so they must never occupy compiler slots.
+        with ThreadPoolExecutor(8) as compiler, ThreadPoolExecutor(2*len(modules)+4) as pool:
+            jobs = []
+            if not args.codeql:
+                jobs.append(pool.submit(check_sources, modules))
+                jobs.extend(pool.submit(host_tests, out, db, args.fast, compile_one, m, compiler) for m in modules)
+                if not args.fast:
+                    if "native-platform" in modules:
+                        jobs.append(pool.submit(platform_tests))
+                    analyzed = sorted({p.parts[0] for p in db if kernel(p) or p.suffix in (".m", ".mm")})
+                    if analyzed:
+                        jobs.append(pool.submit(run, *PY, "scripts/run_native_analyzer.py", "--strict",
+                                                *(arg for m in analyzed for arg in ("--module", m))))
+                    if linked and modules.intersection(("native-kext", "native-media")):
+                        for module in ("native-kext", "native-media", "matebook14-native"):
+                            (out/module).mkdir()
+                        for sub in ("scripts", "tests"):
+                            (out/"native-kext"/sub).symlink_to(ROOT/"native-kext"/sub)
+                        (out/"native-kext/build").mkdir()
+                        (out/"native-media/abi").symlink_to(ROOT/"native-media/abi")
+                        (out/"matebook14-native/tools").symlink_to(ROOT/"matebook14-native/tools")
+                        jobs.append(pool.submit(run, *PY, "tests/va_contract.py", cwd=out/"native-kext"))
+                    if not linked:
+                        print("::warning::SKIP 25G342 KDK linked ABI and VA checks")
+            if not args.fast:
+                jobs.extend(pool.submit(compile_module, m) for m in MODULES if m in modules)
+            for job in jobs:
+                job.result()

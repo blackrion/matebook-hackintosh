@@ -40,3 +40,38 @@ class SleepProbe(unittest.TestCase):
         self.assertNotIn("private", str(result))
         self.assertEqual(result["s0ix"]["Sleep count"], 0)
         self.assertIsNone(result["s0ix"]["Total residency us"])
+
+    def test_power_diff(self):
+        policy = dict(SleepDisabled=1, caffeinate=[dict(pid=42, kind="PreventSystemSleep")])
+        panel = dict(PSR2=0, FBC=0, DC5=dict(count=2, allowed=0, reason="blocked"))
+        a = dict(boot="a", power=probe.power_snapshot(policy, panel, "pc3=5 pc10=2"))
+        b = dict(boot="a", power=probe.power_snapshot(
+            dict(SleepDisabled=0, caffeinate=[]),
+            dict(PSR2=1, FBC=1, DC5=dict(count=7, allowed=1)), "pc3=7 pc10=1"))
+        diff = probe.power_diff(a, b)
+        for name in ("SleepDisabled", "caffeinate", "PSR2", "FBC", "DC5"):
+            self.assertTrue(diff[name]["changed"])
+        for name in ("SleepDisabled", "caffeinate"):
+            self.assertTrue(diff[name]["before_blocked"])
+            self.assertFalse(diff[name]["after_blocked"])
+        self.assertEqual(diff["DC5"]["delta"], 5)
+        self.assertEqual(diff["package"]["deep"], "observed")
+        self.assertIsNone(diff["package"]["delta"]["pc10"])
+        self.assertEqual(diff["package"]["delta"]["pc3"], 2)
+
+    def test_reboot_or_missing(self):
+        a = dict(boot="a", power=dict(ticks={"pc3": 0}, DC5=dict(count=1)))
+        b = dict(boot="b", power=dict(ticks={"pc3": 4}, DC5=dict(count=9)))
+        for before in (a, {}):
+            diff = probe.power_diff(before, b)
+            self.assertIsNone(diff["DC5"]["delta"])
+            self.assertIsNone(diff["caffeinate"]["changed"])
+            self.assertEqual(diff["package"]["deep"], "unknown")
+
+
+    def test_display_assertion_is_not_system_sleep(self):
+        sample = dict(power=dict(caffeinate=[dict(pid=4, kind="PreventUserIdleDisplaySleep")]))
+        report = probe.power_diff({}, sample)
+        self.assertIsNone(report["caffeinate"]["before_blocked"])
+        self.assertFalse(report["caffeinate"]["after_blocked"])
+        self.assertIsNone(report["SleepDisabled"]["after_blocked"])

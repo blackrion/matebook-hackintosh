@@ -14,7 +14,7 @@ from xml.parsers.expat import ExpatError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance import verify_tier1_live as base
-from power import tsc_probe
+from power import blockers, sleep_probe, tsc_probe
 
 
 def last_cycle(log):
@@ -70,15 +70,19 @@ def collect():
     gpu = base.gpu_sample()
     panel = display()
     cycle = last_cycle(base.run("/usr/bin/pmset", "-g", "log").decode(errors="replace"))
-    return dict(boot=boot, started=start, finished=time.time(), last_cycle=cycle,
+    raw = blockers.read("/usr/sbin/sysctl", "-in", "debug.flmhpm.cstate_info").decode()
+    power = sleep_probe.power_snapshot(blockers.live(), panel, raw)
+    return dict(power=power, mach_ticks=tsc_probe.absolute_clock()(), boot=boot,
+                started=start, finished=time.time(), last_cycle=cycle,
                 CpuTscSync=bool(re.search(r"\.CpuTscSync\s+\(", loaded)), tsc_monotonic=clock,
                 platform=dict(wake_count=diag["wake_count"], pkg_temp_c=diag["pkg_temp_c"],
                               **{k: platform[k] for k in ("Fan0RPM", "Fan1RPM", "BatteryDeciKelvin",
                                                          "BacklightRestoreFailed", "HWPVerified")}),
-                touchpad=dict(step=touch["step"], retries=touch["retries"],
+                touchpad=dict(wake_count=stats.get("wake_count"), step=touch["step"], retries=touch["retries"],
                               input_frames_failed=stats["input_frames_failed"],
                               decode_fail_frames=stats["decode_fail_frames"]),
-                keyboard={k: keyboard[k] for k in ("recoveries", "unknown_scans")},
+                keyboard=dict(wake_count=keyboard.get("wake_count"), recoveries=keyboard["recoveries"],
+                              unknown_scans=keyboard["unknown_scans"]),
                 gpu={k: gpu[k] for k in sorted(base.REQUIRED_COUNTERS)}, display=panel)
 
 
@@ -112,6 +116,20 @@ def compare(before, after):
                                         for k in ("input_frames_failed", "decode_fail_frames")))
         checks[label+"_tsc_monotonic"] = (sample["CpuTscSync"] is False
                                          and tsc_probe.passed(sample["tsc_monotonic"]))
+    if "mach_ticks" in before or "mach_ticks" in after:
+        x, y = before.get("mach_ticks"), after.get("mach_ticks")
+        checks["clock_order"] = type(x) is int and type(y) is int and 0 <= x < y
+    wake = {}
+    for group in ("platform", "touchpad", "keyboard"):
+        x, y = before[group].get("wake_count"), after[group].get("wake_count")
+        available = x is not None and y is not None
+        change = delta(group, ("wake_count",))["wake_count"] if available else None
+        passed = change > 0 if available and observed and checks["same_boot"] else None
+        wake[group] = dict(delta=change, passed=passed)
+        if passed is not None:
+            checks[group+"_woke"] = passed
+    wake["backlight"] = dict(restored=after["platform"]["BacklightRestoreFailed"] is False
+                             if observed and checks["same_boot"] else None)
     status = "FAIL"
     if all(checks.values()):
         if not observed:
@@ -119,7 +137,8 @@ def compare(before, after):
         elif changes["platform"]["wake_count"] > 0:
             status = "PASS"
     return dict(status=status, system_sleep_observed=observed, checks=checks,
-                delta=changes, before=before, after=after)
+                delta=changes, wake=wake, power_diff=sleep_probe.power_diff(before, after),
+                before=before, after=after)
 
 
 def main():

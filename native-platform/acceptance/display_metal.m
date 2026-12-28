@@ -11,8 +11,9 @@ int main(void) {
         NSMutableDictionary *result = [NSMutableDictionary dictionary];
         for (uint32_t i = 0; i < count; ++i) {
             if (!CGDisplayIsBuiltin(ids[i])) continue;
+            if (result[@"width"]) return 1;
             CGDisplayModeRef mode = CGDisplayCopyDisplayMode(ids[i]);
-            if (!mode || result[@"width"]) return 1;
+            if (!mode) return 1;
             result[@"width"] = @(CGDisplayModeGetPixelWidth(mode));
             result[@"height"] = @(CGDisplayModeGetPixelHeight(mode));
             result[@"hz"] = @(CGDisplayModeGetRefreshRate(mode));

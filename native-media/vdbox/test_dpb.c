@@ -27,7 +27,13 @@ int main(void) {
         assert(r.slot == i && r.n0 == i && !r.n1);
         for (int j = 0; j < i; j++) assert(r.l0[j] == i-1-j);
     }
+    saved = d;
     assert(!dpb_insert(&d, DPB_P, 16, true, &r));
+    assert(!memcmp(&saved,&d,sizeof d));
+    // Explicitly retire the oldest reference only after the caller is done.
+    assert(dpb_release(&d,0) && dpb_insert(&d,DPB_P,16,true,&r));
+    assert(!r.slot && r.n0 == 15 && r.l0[0] == 15 && r.l0[14] == 1);
+    d = saved;
     assert(dpb_release(&d, 15) && !dpb_release(&d, 15));
     assert(dpb_insert(&d, DPB_P, 16, true, &r) && r.slot == 15);
     assert(dpb_insert(&d, DPB_IDR, 0, true, &r) && d.used == 1 && !r.n0);

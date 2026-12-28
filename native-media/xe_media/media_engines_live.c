@@ -110,6 +110,7 @@ static void run(struct drm_xe_engine_class_instance e, unsigned index) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--audit-load")) return 0;
     REQUIRE(argc == 1 || (argc == 2 && !strcmp(argv[1], "--live")));
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXe"));
     REQUIRE(service);

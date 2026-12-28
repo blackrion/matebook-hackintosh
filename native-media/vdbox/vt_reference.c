@@ -8,7 +8,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "Failed: %s\n", #x); exit(1); } } while (0)
 #define VT_OK(x) do { OSStatus err = (x); if (err) { fprintf(stderr, "%s: %d\n", #x, (int)err); exit(1); } } while (0)
 
-static bool ten;
+static bool ten, av1_ten;
 static unsigned width = 16, luma = 81, cb_value = 90;
 
 static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flags,
@@ -31,7 +31,10 @@ static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flag
         for (size_t y = 0; y < n; y++)
             for (size_t x = 0; x < width; x++) {
                 unsigned sample = ten ? ((const uint16_t *)(base+y*stride))[x] : base[y*stride+x];
-                if (sample != (p ? (x & 1 ? 240 : cb_value) : luma)*(ten ? 256 : 1)) {
+                // Full-range gray 512 maps to limited Y=round(64+876*512/1023).
+                unsigned expected = av1_ten ? (p ? 512u : 502u)*64 :
+                    (p ? (x & 1 ? 240 : cb_value) : luma)*(ten ? 256 : 1);
+                if (sample != expected) {
                     fprintf(stderr, "plane %zu (%zu,%zu) got %u\n", p, x, y, sample);
                     exit(1);
                 }
@@ -42,12 +45,13 @@ static void output(void *ctx, void *ref, OSStatus status, VTDecodeInfoFlags flag
 }
 
 int main(int argc, char **argv) {
-    bool av1 = argc == 2 && !strcmp(argv[1], "av1");
-    ten = argc == 2 && !strcmp(argv[1], "main10");
+    av1_ten = argc == 2 && !strcmp(argv[1], "av1-ten");
+    bool av1 = av1_ten || (argc == 2 && !strcmp(argv[1], "av1"));
+    ten = av1_ten || (argc == 2 && !strcmp(argv[1], "main10"));
     CHECK(ten || av1 || argc == 1 || (argc == 2 && !strcmp(argv[1], "hevc")));
     uint8_t bytes[7768];
-    size_t n = av1 ? sizeof av1_obu : fread(bytes, 1, sizeof bytes, stdin);
-    if (av1) memcpy(bytes, av1_obu, n);
+    size_t n = av1 ? (ten ? sizeof av1_ten_obu : sizeof av1_obu) : fread(bytes, 1, sizeof bytes, stdin);
+    if (av1) memcpy(bytes, ten ? av1_ten_obu : av1_obu, n);
     else CHECK(feof(stdin) && !ferror(stdin));
     CMVideoFormatDescriptionRef fmt;
     size_t offset;
@@ -56,7 +60,7 @@ int main(int argc, char **argv) {
         offset = 0;
         luma = 82;
         cb_value = 91;
-        const uint8_t config[] = {0x81, 0, 0x0c, 0};
+        const uint8_t config[] = {0x81, 0, ten ? 0x4c : 0x0c, 0};
         CFDataRef data = CFDataCreate(NULL, config, sizeof config);
         const void *key = CFSTR("av1C"), *value = data;
         CFDictionaryRef atoms = CFDictionaryCreate(NULL, &key, &value, 1,
@@ -121,7 +125,7 @@ int main(int argc, char **argv) {
         // A truncated access unit with a length exceeding the whole sample.
         // Use a separate block so the valid sample remains immutable.
         uint8_t bad[] = {0, 0, 24, 13, 38, 1};
-        if (av1) memcpy(bad, av1_obu, sizeof bad);
+        if (av1) memcpy(bad, bytes, sizeof bad);
         CMBlockBufferRef truncated;
         CMSampleBufferRef damaged;
         VT_OK(CMBlockBufferCreateWithMemoryBlock(NULL, bad, sizeof bad, kCFAllocatorNull,
@@ -142,7 +146,8 @@ int main(int argc, char **argv) {
     VT_OK(VTDecompressionSessionWaitForAsynchronousFrames(session));
     VTDecompressionSessionInvalidate(session);
     CHECK(count == 1);
-    if (av1) puts("VT AV1 Main 64x64 420v Y=82 Cb=91 Cr=240 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
+    if (av1_ten) puts("VT AV1 Main 10-bit x420 6144/6144 samples PASS");
+    else if (av1) puts("VT AV1 Main 64x64 420v Y=82 Cb=91 Cr=240 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
     else if (ten) puts("VT HEVC Main10 x420 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
     else if (width == 64) puts("VT HEVC Main 64x64 Y 4096/4096 Cb 1024/1024 Cr 1024/1024 PASS");
     else puts("VT reference 411B -> 420v 16x16 Y 256/256 Cb 64/64 Cr 64/64 PASS");

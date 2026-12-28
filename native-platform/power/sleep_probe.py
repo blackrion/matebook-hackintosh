@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Read-only 25G342 power evidence. Missing telemetry stays unknown."""
+import argparse
 import json
 from pathlib import Path
 import plistlib
@@ -61,6 +62,37 @@ def policy(context, assertions, log):
                 usb_assertions=re.findall(r"=USB\b.*?owner=([^\n]+)", assertions))
 
 
+def power_snapshot(context, display, raw):
+    return dict(SleepDisabled=context.get("SleepDisabled"), caffeinate=context.get("caffeinate"),
+                PSR2=display.get("PSR2"), FBC=display.get("FBC"), DC5=display.get("DC5"),
+                ticks={k: int(v) for k, v in re.findall(r"\b(pc\d+)=(\d+)\b", raw)})
+
+
+def power_diff(before, after):
+    # Sleep policy, panel features and package residency are separate evidence.
+    a, b = before.get("power", {}), after.get("power", {})
+    same_boot = bool(before.get("boot") and before["boot"] == after.get("boot"))
+    ticks = delta(a.get("ticks", {}) if same_boot else {}, b.get("ticks", {}))
+    result = dict(package=dict(delta=ticks, deep=blockers.deep_progress(ticks)))
+    for key in ("SleepDisabled", "caffeinate", "PSR2", "FBC", "DC5"):
+        old, new = a.get(key), b.get(key)
+        result[key] = dict(before=old, after=new,
+                           changed=old != new if old is not None and new is not None else None)
+    # Only system/idle sleep assertions are policy blockers. Keep display-only
+    # assertions in the raw evidence without attributing package residency.
+    for label, snapshot in (("before", a), ("after", b)):
+        assertions = snapshot.get("caffeinate")
+        result["SleepDisabled"][label+"_blocked"] = (
+            snapshot["SleepDisabled"] == 1 if snapshot.get("SleepDisabled") in (0, 1) else None)
+        result["caffeinate"][label+"_blocked"] = (any(
+            item["kind"] in ("PreventSystemSleep", "PreventUserIdleSystemSleep")
+            for item in assertions) if assertions is not None else None)
+    old, new = (p.get("DC5") or {} for p in (a, b))
+    x, y = old.get("count"), new.get("count")
+    result["DC5"]["delta"] = y-x if same_boot and type(x) is int and type(y) is int and 0 <= x <= y else None
+    return result
+
+
 def collect():
     def read(*args):
         return blockers.read(*args).decode(errors="replace")
@@ -87,9 +119,25 @@ def collect():
     first = counters()
     if first.strip():
         time.sleep(2)
-    result["package"] = package(first, counters())
+    last = counters()
+    result["package"] = package(first, last)
+    result["boot"] = read("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").strip()
+    panel, dmc = (result["display"][k] for k in ("panel_snapshot", "dmc_stats"))
+    def number(fields, key):
+        value = fields.get(key, "")
+        return int(value) if value.isdecimal() else None
+    status = dict(PSR2=number(panel, "psr2"), FBC=number(panel, "fbc"),
+                  DC5=dict(count=number(dmc, "dc5_count"), allowed=number(dmc, "dc_allowed"),
+                           reason=dmc.get("dc_reason")))
+    result["power"] = power_snapshot(context, status, last)
     return result
 
 
 if __name__ == "__main__":
-    print(json.dumps(collect(), default=encode, indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--diff", type=Path, help="Compare with a saved sleep_probe JSON snapshot")
+    args = parser.parse_args()
+    result = collect()
+    if args.diff:
+        result["power_diff"] = power_diff(json.loads(args.diff.read_text()), result)
+    print(json.dumps(result, default=encode, indent=2))

@@ -46,11 +46,16 @@ def inspect_log(raw):
                 deadline_timer=any("TSC Deadline Timer supported and enabled" in s for s in lines))
 
 
-def sample():
+def absolute_clock():
+    # Darwin Python 3.9 monotonic_ns() subtracts a process-local origin.
     clock = ctypes.CDLL(None).mach_absolute_time
     clock.restype = ctypes.c_uint64
     clock.argtypes = []
-    regressions = stress(clock)
+    return clock
+
+
+def sample():
+    regressions = stress(absolute_clock())
     raw = base.run("/usr/bin/log", "show", "--last", "boot", "--style", "compact",
                    "--predicate", 'process == "kernel" AND eventMessage CONTAINS[c] "TSC"')
     return dict(threads=THREADS, samples=THREADS * ROUNDS, regressions=regressions,

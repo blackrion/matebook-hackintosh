@@ -321,3 +321,10 @@ python3 -B -Werror native-platform/power/sleep_cycle_bench.py --diff /tmp/flmh-b
 2E 继承 2D 的平台、向量、拓扑、ACPI 和存储检查，要求 CpuTscSync 已退场。两种工具均用 16 个并发线程各读取 20,000 次 `mach_absolute_time`，与读取前已发布的最大值比较，并检查本次启动可见的内核 TSC 日志。线程由 XNU 调度，不保证覆盖每个物理核。单次检查仅覆盖当前唤醒窗口，不能证明睡眠期间的时钟连续性。
 
 `--diff` 将 JSON 写到标准输出，摘要写到标准错误。退出码 0 要求同次启动、采样间出现完整 Sleep/Wake 记录、平台 wake_count 增长且各项检查通过。退出码 1 表示检查失败或证据读取异常。退出码 2 表示 `no_system_sleep_observed`，包括仅息屏的情况。快照中的 last_cycle 可能来自历史日志。时长按带时区的 Sleep 和 Wake 时间戳计算。触控板重试、键盘恢复与未知码增量、PSR2、FBC 和 DC5 为观测项，DC5 记录 DMC 允许状态与累计次数。
+
+`sleep_probe.py` 默认输出只读 JSON，可用 `--diff <前次快照>` 比较两次采样。
+它与 `sleep_cycle_bench.py` 共用 `power_diff`，分别记录 SleepDisabled、caffeinate、PSR2、FBC、
+DC5 和同次启动内的包驻留增量。缺失或回退的计数为 null。断言和显示状态不能单独确定 PC3–PC10 的阻断原因。
+睡醒报告中的 `wake` 区分平台唤醒、触控板和键盘可选唤醒计数、背光恢复标志。
+设备未发布 wake_count 时标记为 null，不用 retries 或 recoveries 替代。
+跨进程时钟比较使用同次启动的 mach_absolute_time 原始刻度，不能据此推算休眠时长。

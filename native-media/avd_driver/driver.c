@@ -2,6 +2,7 @@
 #include "transport.h"
 #include "../vdbox/encode_pak.h"
 #include "../vdbox/av1_avp.h"
+#include "../vdbox/av1_frame.h"
 #include "../vdbox/vebox.h"
 #include "../vdbox/hevc_hcp.h"
 #include "../vdbox/xe_lpm.h"
@@ -235,7 +236,9 @@ static int execute(context *c, const avd_command *cmd, void **out) {
         // Synthetic CPU-only fragments. Never exposed to the live transport.
         const unsigned depth = IOSurfaceGetPixelFormat(t->surface) == XE_P010 ? 10 : 8;
         if (c->desc.variant == XE_AV1_LAYOUT)
-            c->words = av1_avp(c->offline, MFX_SHORT_WORDS, 1ull << 32, depth);
+            c->words = depth == 10 ? av1_ten_picture(c->offline, MFX_SHORT_WORDS, 1ull << 32,
+                                                    av1_ten_obu, sizeof av1_ten_obu) :
+                                    av1_avp(c->offline, MFX_SHORT_WORDS, 1ull << 32, depth);
         else if (c->desc.variant == XE_VEBOX_LAYOUT)
             c->words = vebox(c->offline, MFX_SHORT_WORDS, 1ull << 32, depth == 10 ? VE_P010 : VE_NV12, false);
         else c->words = c->desc.variant == 0x200 ?

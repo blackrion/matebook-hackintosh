@@ -49,13 +49,13 @@ echo "$digest  $bin" >>contract.txt
 grep -Fx "gpu_bundle_is_path_trusted=0 $stage/$bin" factory.txt
 grep -Fx "25G342 ordinary factory 4x200 + contested destroy PASS" factory.txt
 cp "$release/offline" offline.txt
-grep -Fx "offline concurrent 4x200 shared/private AVC Main Main10 AV1 VEBOX PASS" offline.txt
+grep -Fx "offline concurrent 8x200 shared/private AVC Main Main10 AV1 VEBOX PASS" offline.txt
 for route in "AVC ENC 84/84" "AVC PAK 84/84" "HEVC Encode Main 122/122" "HEVC Encode Main10 122/122"; do
     grep -Fx "offline AVD $route DWORD PASS" offline.txt
 done
 cat >REVIEW.txt <<'TXT'
 XeVADriver.bundle · 8086:7D55 · Tahoe 25G342 · 仅供机主离线审阅
-Phase C5 普通发现与独立回放测试各 4×200 轮，构建日志含 ASan/UBSan、TSan 与 release。
+Phase C5 普通发现 4×200 轮，独立回放 8×200 轮，构建日志含 ASan/UBSan、TSan 与 release。
 跨进程 ID 查找仅用于合成图案。三队列在途采样和多帧 DPB 宿主不随 bundle 安装。
 私有 GT1 实例参数不扩充 Apple 能力表。VCS0、VCS1、VECS0 真机仅允许 MI 标记测试。
 此目录未安装到系统或写入 USB。签名为 ad-hoc。请在本目录执行 shasum -a 256 -c SHA256SUMS。

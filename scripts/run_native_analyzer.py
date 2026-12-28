@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from gen_native_cdb import DB, ROOT, kernel, missing_dependency, sources
+from gen_native_cdb import DB, ROOT, MODULES, kernel, missing_dependency, sources
 
 CHECKERS = "osx.OSObjectRetainCount,optin.osx.OSObjectCStyleCast"
 
@@ -32,13 +32,13 @@ def analyze(entry):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--module", choices=("native-input", "native-platform", "native-kext"))
+    parser.add_argument("--module", choices=MODULES, action="append")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--objc", action="store_true", help="also analyze Objective-C with default checkers")
-    parser.add_argument("--strict", action="store_true", help="fail on findings as well as analysis errors")
+    parser.add_argument("--strict", action="store_true", help="include Objective-C and fail on findings or analysis errors")
     args = parser.parse_args()
-    files = {str(p) for p in sources() if (kernel(p) or (args.objc and p.suffix in (".m", ".mm")))
-             and (not args.module or p.parts[0] == args.module)}
+    files = {str(p) for p in sources() if (kernel(p) or ((args.objc or args.strict) and p.suffix in (".m", ".mm")))
+             and (not args.module or p.parts[0] in args.module)}
     if not DB.exists():
         parser.error("run scripts/gen_native_cdb.py first")
     selected = [e for e in json.loads(DB.read_text()) if e["file"] in files]

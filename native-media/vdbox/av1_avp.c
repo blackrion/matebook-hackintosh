@@ -58,3 +58,14 @@ size_t av1_avp(uint32_t *out, size_t capacity, uint64_t base, unsigned depth) {
     flush[1] = (1 << 21) | (1 << 6) | (1 << 4);
     return AVP_WORDS;
 }
+
+size_t av1_ten_picture(uint32_t *out, size_t capacity, uint64_t base,
+                       const uint8_t *obu, size_t bytes) {
+    if (!obu || bytes != sizeof av1_ten_obu || memcmp(obu, av1_ten_obu, bytes)) return 0;
+    size_t n = av1_avp(out, capacity, base, 10);
+    if (!n) return 0;
+    // Keep the Intel layout oracle above independent of this stream.
+    out[n-4] = (uint32_t)bytes - 18;
+    out[n-3] = 18;
+    return n;
+}

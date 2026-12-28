@@ -36,7 +36,7 @@ class Cycle(unittest.TestCase):
                            keyboard=dict(recoveries=0, unknown_scans=1),
                            gpu=dict.fromkeys(bench.base.REQUIRED_COUNTERS, 0))
         self.after = deepcopy(self.before)
-        self.after.update(started=cycle["wake_at"]+1, last_cycle=cycle)
+        self.after.update(started=cycle["wake_at"]+1, last_cycle=cycle, display={})
         self.after["platform"]["wake_count"] += 1
 
     def report(self):
@@ -83,3 +83,49 @@ class Cycle(unittest.TestCase):
             for sample in (self.before, self.after):
                 with patch.dict(sample["gpu"], {key: 1}):
                     self.assertEqual(self.report()["status"], "FAIL")
+
+    def test_wake_evidence_unknown(self):
+        result = self.report()
+        self.assertTrue(result["wake"]["platform"]["passed"])
+        self.assertTrue(result["wake"]["backlight"]["restored"])
+        for group in ("touchpad", "keyboard"):
+            self.assertIsNone(result["wake"][group]["passed"])
+
+    def test_device_wake_counters(self):
+        for group in ("touchpad", "keyboard"):
+            with patch.dict(self.before[group], wake_count=5):
+                for count in (4, 5, 6):
+                    with patch.dict(self.after[group], wake_count=count):
+                        result = self.report()
+                        self.assertEqual(result["status"], "PASS" if count == 6 else "FAIL")
+                        self.assertEqual(result["wake"][group]["delta"], count-5)
+
+    def test_cross_window_clock(self):
+        self.before["mach_ticks"] = 99
+        for tick in (98, 99, None, 100):
+            self.after["mach_ticks"] = tick
+            self.assertEqual(self.report()["status"], "PASS" if tick == 100 else "FAIL")
+
+    def test_no_cycle_has_no_restore_evidence(self):
+        self.after["last_cycle"] = None
+        self.assertIsNone(self.report()["wake"]["backlight"]["restored"])
+
+    def test_cli_exit_codes(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        import io
+        import json
+        for field, change, expected in (
+                (None, {}, 0), (None, {"last_cycle": None}, 2),
+                ("tsc_monotonic", {"regressions": 1}, 1),
+                ("platform", {"BacklightRestoreFailed": True}, 1),
+                ("gpu", {next(iter(self.after["gpu"])): 1}, 1)):
+            out = io.StringIO()
+            target = self.after[field] if field else self.after
+            with self.subTest(change=change), patch.dict(target, change), \
+                    patch.object(bench.sys, "argv", ["bench", "--diff", "before.json"]), \
+                    patch.object(bench.Path, "read_text", return_value=json.dumps(self.before)), \
+                    patch.object(bench, "collect", return_value=self.after), \
+                    redirect_stdout(out), redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.main(), expected)
+                self.assertEqual(json.loads(out.getvalue())["status"],
+                                 ("PASS", "FAIL", "no_system_sleep_observed")[expected])
