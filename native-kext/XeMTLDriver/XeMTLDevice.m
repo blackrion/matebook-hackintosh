@@ -225,8 +225,8 @@ static XeMTLComputePipelineState *linkVisible(XeMTLFunction *entry, XeMTLFunctio
     NSData *_vertex, *_fragment;
     NSUInteger _fsWidth;
     nm_pipeline *_generic;
-    BOOL _blend;
-    MTLPixelFormat _secondFormat;
+    nm_blend _targets[4];
+    MTLPixelFormat _formats[4];
     nm_render_program *_program, *_resolve;
     MTLPixelFormat _format;
     NSData *_storage, *_archiveKey;
@@ -453,7 +453,7 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         f->arg_count==4 && argAt(f,2,NM_ARG_TEXTURE,0) && argAt(f,3,NM_ARG_SAMPLER,0);
     BOOL stencil=desc.stencilAttachmentPixelFormat==MTLPixelFormatStencil8;
     BOOL mrt=f->color_count==2 && argAt(v,1,NM_ARG_INSTANCE_ID,0);
-    if (attributes || !(pair || uniforms || triangle || video || hdr || quartz || array ||
+    if (attributes || (f->color_count>1 && (!mrt || blend || desc.colorAttachments[1].blendingEnabled)) || !(pair || uniforms || triangle || video || hdr || quartz || array ||
                         edge || glass || sky || stencil || mrt)) {
         if (strict || desc.binaryArchives.count) return archiveMiss(error);
         return reflectedRender(desc,vs,fs,error);

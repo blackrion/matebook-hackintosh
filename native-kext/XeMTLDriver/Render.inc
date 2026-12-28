@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 @interface XeMTLRenderCommandEncoder : XeEncoder
 @property BOOL multisample;
-@property XeMTLTexture *target, *second, *depth, *stencil;
+@property XeMTLTexture *target, *second, *third, *fourth, *depth, *stencil;
 @end
 @implementation XeMTLRenderCommandEncoder {
     XeMTLRenderPipelineState *_state;
@@ -145,7 +145,8 @@
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
     if (_bound) return [self bindSampler:s slot:i stage:1];
-    if ([self canEncode] && !_draw.count && !i && [s isMemberOfClass:XeMTLSamplerState.class])
+    if ([self canEncode] && !_draw.count && !i && [s isMemberOfClass:XeMTLSamplerState.class] &&
+        !((XeMTLSamplerState *)s).reflectedOnly)
         _sampler = (XeMTLSamplerState *)s;
     else
         self.cb.invalid = YES;
@@ -154,6 +155,7 @@
     if ([self canEncode] && !_draw.count && [p isMemberOfClass:XeMTLRenderPipelineState.class])
         {
         _state = (XeMTLRenderPipelineState *)p;
+        if (!_state->_generic && (_third || !!_second!=!!_depth)) self.cb.invalid=YES;
         _bound = _state->_generic ? [XeReflectedBindings new] : nil;
     }
     else
@@ -169,17 +171,20 @@
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)first vertexCount:(NSUInteger)n {
     if (_bound) {
         if (![self canEncode] || first || n<3 || n>UINT32_MAX || _multisample || _stencil ||
-            _draw.winding || _state->_format!=_target.format || _state->_secondFormat!=_second.format ||
+            _draw.winding || _state->_format!=_target.format || _state->_formats[1]!=_second.format ||
+            _state->_formats[2]!=_third.format || _state->_formats[3]!=_fourth.format ||
             _state->_generic->reflection.depth!=!!_depth || !!_depth!=!!_depthState || _depthState.stencil ||
             (type!=MTLPrimitiveTypeTriangle && type!=MTLPrimitiveTypeTriangleStrip)) {
             self.cb.invalid=YES; return;
         }
         _bound->color[0]=_target; _bound->color[1]=_second; _bound->depth=_depth;
+        _bound->color[2]=_third; _bound->color[3]=_fourth;
         nm_bindings *b=&_bound->bindings;
         b->viewport=(nm_rect){0,0,256,256};
         b->scissor=(nm_rect){_draw.x,_draw.y,_draw.width,_draw.height};
         b->vertices=(unsigned)n; b->strip=type==MTLPrimitiveTypeTriangleStrip;
-        b->blend=_state->_blend; b->cull=_draw.cull;
+        b->independent_blend=true;
+        memcpy(b->targets,_state->_targets,sizeof(b->targets)); b->cull=_draw.cull;
         self.cb.operation=^BOOL(const XeTransport *tr) {
             return [self->_bound execute:self->_state->_generic transport:tr];
         };

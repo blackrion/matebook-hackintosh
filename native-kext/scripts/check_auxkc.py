@@ -37,7 +37,8 @@ def create(root, bundles, diagnostic=False):
     args = ["kmutil", "create", "--new", "aux", "--arch", "x86_64", "--build", "25G342",
             "--volume-root", root, "--boot-path", boot.relative_to(root), "--system-path", system.relative_to(root),
             "--auxiliary-path", aux.name, "--kdk", KDK]
-    args.extend(["--explicit-only", "--authentication"])
+    args.extend(["--explicit-only", "--authentication",
+                 "-b", "org.hacktion.XeGraphics", "-b", "org.hacktion.XeFramebuffer"])
     if diagnostic:
         args.append("--allow-missing-kdk")
     for bundle in bundles:
@@ -88,28 +89,51 @@ parser.add_argument("--isolated", action="store_true")
 probes = parser.add_mutually_exclusive_group()
 probes.add_argument("--create", action="store_true")
 probes.add_argument("--diagnose-missing-kdk", action="store_true")
+parser.add_argument("--root-stage", type=Path, help="private 0:0 review directory directly under /tmp (create only)")
 opt = parser.parse_args()
-if os.geteuid()==0 or run("sw_vers", "-buildVersion", capture_output=True).stdout.strip()!="25G342":
-    sys.exit("Requires unprivileged 25G342 host")
+creating = opt.create or opt.diagnose_missing_kdk
+notice = ("Owner only: create requires root and a private 0:0 review copy in a disposable /tmp sandbox. "
+          "Never install or write to /Library or the running system.")
+if creating and (os.geteuid() or not opt.root_stage):
+    sys.exit(notice)
+if not creating and (not os.geteuid() or opt.root_stage):
+    sys.exit("Preflight requires an unprivileged user and no --root-stage")
+if run("sw_vers", "-buildVersion", capture_output=True).stdout.strip() != "25G342":
+    sys.exit("Requires 25G342 host")
 os.chdir(Path(__file__).resolve().parents[1])
 help_text = run("kmutil", "create", "--help", capture_output=True).stdout
 for flag in ("--new", "--volume-root", "--boot-path", "--system-path", "--auxiliary-path",
-             "--allow-missing-kdk", "--bundle-path", "--kdk"):
+             "--allow-missing-kdk", "--bundle-path", "--bundle-identifier", "--explicit-only", "--authentication", "--kdk"):
     if flag not in help_text:
         sys.exit("kmutil option missing: "+flag)
 stage = Path("/tmp/native-kext-usb-stage" + ("-isolated" if opt.isolated else ""))
-if stage.is_symlink() or stage.stat().st_uid!=os.getuid() or any(p.is_symlink() for p in stage.rglob("*")):
+if creating:
+    stage = opt.root_stage
+    if stage.parent.resolve() != Path("/tmp").resolve() or stage.name in ("", ".", "..") or stage.stat().st_mode & 0o077:
+        sys.exit(notice)
+if not stage.is_dir() or stage.is_symlink() or stage.stat().st_uid != os.geteuid():
     sys.exit("Invalid review package")
+for path in (stage, *stage.rglob("*")):
+    st = path.lstat()
+    if path.is_symlink() or not (path.is_file() or path.is_dir()):
+        sys.exit("Invalid review package entry")
+    if creating and (st.st_uid or st.st_gid or st.st_mode & 0o022):
+        sys.exit(notice)
 with tempfile.TemporaryDirectory(prefix="xe-auxkc-", dir="/tmp") as temp:
     root = Path(temp).resolve()
     copy = root / "review"
     shutil.copytree(stage, copy)
+    if creating:
+        # copytree creates new inodes. Only adjust the private sandbox copy.
+        for path in (copy, *copy.rglob("*")):
+            os.chown(path, 0, 0)
     run("shasum", "-a", "256", "-c", "SHA256SUMS", cwd=copy)
     bundles = [copy / (n+".kext") for n in ("XeFramebuffer","XeGraphics")]
-    for bundle in bundles:
+    for bundle in [*bundles, copy / "XeMTLDriver.bundle"]:
         run("codesign", "--verify", "--strict", bundle)
     run(sys.executable, "-B", "scripts/check_package.py", KDK, copy, str(int(opt.isolated)))
     run("shasum", "-a", "256", "-c", "SHA256SUMS", cwd=copy, stdout=subprocess.DEVNULL)
     print("Import preflight PASS. --allow-missing-kdk available.", flush=True)
-    if opt.create or opt.diagnose_missing_kdk:
+    print(notice, flush=True)
+    if creating:
         create(root, bundles, opt.diagnose_missing_kdk)

@@ -122,6 +122,7 @@ codesign --force --sign - "$bundle"
 codesign -dv "$bundle"
 codesign --verify --strict "$bundle"
 source scripts/check_metal.sh
+source scripts/check_gen4.sh
 xcrun clang "${flags[@]}" -fobjc-arc abi/25G342/verify_metal.m \
     -framework Foundation -framework Metal -o build/verify_metal
 # Fresh private directory so first compilation and cross-process reuse

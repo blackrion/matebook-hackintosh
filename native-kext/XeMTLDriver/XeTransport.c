@@ -66,7 +66,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     unsigned target = (array || sampleArray) ? TEX : glass ? XeGlassTarget : resolve ? XeMSAATarget : draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
     unsigned imported = 0, count = video || copy || mrt || ci || sampleArray || graph ? 2 : 1;
     bool computeEngine = job ? job->pipeline->reflection.compute : cs!=NULL;
-    if (job) { target=XeRT; count=job->count; mrt=count==2; }
+    if (job) { target=XeRT; count=job->count; mrt=count>1; }
     // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
     uint32_t columnParams[3];
     if (lu) {
@@ -162,7 +162,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     }
     if (!instrument(mem,bytes,syncOffset,computeEngine)) goto done;
     cpu_clflush_range(mem, target);
-    uint64_t va[3];
+    uint64_t va[4];
     for (unsigned i=0;i<count;++i)
         va[i]=graph ? BASE+(i ? XeGraphInput : XeGraphOutput) : arguments && i ? argumentVA(i-1) : sampleArray ? BASE+(i ? TEX : draw->layers ? 0x30000 : RT) : address(i,mrt || video,target);
     if (arguments) imported=1;
@@ -356,7 +356,7 @@ static bool offline(void) { return false; }
 const XeTransport XeOffline = {.available = offline};
 static bool generic(const nm_pipeline *p,const nm_bindings *b,const void *arena,
                     const XeBinding *out,unsigned count,void *depth) {
-    if (!p || !b || !arena || !out || !count || count>2) return false;
+    if (!p || !b || !arena || !out || !count || count>4) return false;
     GenericJob job={p,b,arena,depth,count};
     return submit(NULL,out,0,NULL,false,NULL,NULL,0,NULL,0,false,&job);
 }

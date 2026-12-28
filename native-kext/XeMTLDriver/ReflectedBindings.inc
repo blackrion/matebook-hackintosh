@@ -4,7 +4,7 @@
 @interface XeReflectedBindings : NSObject {
 @public
     nm_bindings bindings;
-    XeMTLTexture *color[2], *depth;
+    XeMTLTexture *color[4], *depth;
     XeMTLBuffer *buffers[3][31];
     NSData *constants[3][31];
     NSUInteger offsets[3][31];
@@ -27,7 +27,7 @@ static nm_range packInput(NSMutableData *arena,NSUInteger *cursor,const void *sr
     if (!transport->generic) return NO;
     NSMutableData *arena=[NSMutableData dataWithLength:XeRT];
     NSUInteger cursor=XeData;
-    XeBinding out[2]={0};
+    XeBinding out[4]={0};
     unsigned count=0;
     const nm_pipeline_reflection *r=&p->reflection;
     if (r->depth) {
@@ -60,15 +60,20 @@ static nm_range packInput(NSMutableData *arena,NSUInteger *cursor,const void *sr
             }
         }
         for (unsigned i=0;i<16;i++) {
-            if (samplers[s][i]) res->samplers[i]=samplers[s][i].linearMip ? NM_LINEAR : NM_NEAREST;
+            XeMTLSamplerState *sampler=samplers[s][i];
+            if (sampler) {
+                res->samplers[i]=sampler.linear ? NM_LINEAR : NM_NEAREST;
+                res->sampler_state[i]=sampler.descriptor;
+            }
             if (!l->textures[i].access) continue;
             XeMTLTexture *t=textures[s][i];
             if (!t || t.layers || t.multisample || t.video) return NO;
             unsigned side=(unsigned)t.side;
             if (l->textures[i].access==NM_READ) {
-                if (!t.rgba || t.format!=MTLPixelFormatRGBA8Unorm) return NO;
+                BOOL shadow=t.format==MTLPixelFormatDepth32Float;
+                if (!t.rgba || (!shadow && t.format!=MTLPixelFormatRGBA8Unorm)) return NO;
                 nm_range range=packInput(arena,&cursor,t.rgba.bytes,t.rgba.length);
-                res->textures[i]=(nm_image){range,side,side,side*4,NM_RGBA8,false,0,false};
+                res->textures[i]=(nm_image){range,side,side,side*4,shadow ? NM_R32F : NM_RGBA8,false,0,false};
             } else {
                 if (count || !r->compute || !t.iosurface || !(t.usage&MTLTextureUsageShaderWrite) ||
                     t.format!=MTLPixelFormatBGRA8Unorm) return NO;
@@ -78,10 +83,11 @@ static nm_range packInput(NSMutableData *arena,NSUInteger *cursor,const void *sr
         }
     }
     for (unsigned i=0;i<r->colors;i++) {
-        if (i>=2 || !color[i].iosurface) return NO;
+        if (count>=4 || !color[i].iosurface) return NO;
         out[count++]=(XeBinding){IOSurfaceGetBaseAddress(color[i].iosurface),XePlane,0};
+        BOOL ten=color[i].format==MTLPixelFormatRGB10A2Unorm;
         bindings.color_attachments[i]=(nm_image){{XeBase+XeRT+i*XePlane,XePlane},
-            256,256,1024,i ? NM_RGB10A2 : NM_BGRA8,i!=0,0,false};
+            256,256,1024,ten ? NM_RGB10A2 : NM_BGRA8,ten,0,false};
     }
     // Describe exactly the command BO data region and the imported USERPTRs.
     // The VM is borrowed by nm_encode only for this synchronous submission.

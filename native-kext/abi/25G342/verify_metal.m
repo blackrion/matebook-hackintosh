@@ -161,7 +161,13 @@ int main(int argc, const char **argv) {
             CHECK(cls && protocol && [NSBundle bundleForClass:cls] == bundle);
             CHECK(class_conformsToProtocol(cls, protocol));
             NSDictionary *extra = @{@"MTLLibrary": @32, @"MTLFunction": @(sizeof(nm_air_module_t)+24+sizeof(nm_specialization)),
-                                    @"MTLComputePipelineState": @56, @"MTLRenderPipelineState": @112};
+                                    @"MTLComputePipelineState": @56, @"MTLRenderPipelineState": @192};
+            if ([api isEqual:@"MTLRenderPipelineState"]) {
+                // Four 16-byte blend records followed by four 64-bit pixel formats.
+                Ivar targets=class_getInstanceVariable(cls,"_targets");
+                Ivar formats=class_getInstanceVariable(cls,"_formats");
+                CHECK(targets && formats && ivar_getOffset(targets)==360 && ivar_getOffset(formats)==424);
+            }
             CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue] + [extra[api] unsignedIntegerValue]);
             Class cursor = class_getSuperclass(cls);
             CHECK(class_getInstanceSize(cursor) == [chain[1] unsignedIntegerValue]);

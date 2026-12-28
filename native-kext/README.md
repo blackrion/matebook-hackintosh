@@ -1,10 +1,20 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
-## Phase B7 Tier 3 · 25G342 AuxKC 与联合仿真
+## Phase B8 Tier 3 · 25G342 AuxKC 与反射编码
 
-[AuxKC 离线预检与回滚](docs/TIER3_AUXKC_PLAN_25G342.md) 记录了临时卷 KDK 布局和逐包拒绝日志。
-本机 kmutil 因所有权不符拒绝两份 Kext，集合 UUID 匹配 0/2。
+[AuxKC 离线预检与回滚](docs/TIER3_AUXKC_PLAN_25G342.md) 记录了临时卷 KDK 布局和独立 APFS 卷组检查表。
+协调者在 0:0 临时副本上显式指定两个 Bundle ID，生成 816 KB AuxKC，UUID 匹配 2/2。
+这次链接不代替新包逐次验收，当前审查包禁止引导。
 联合仿真完成 50 × 120 帧、GuC 超时重放和背光回滚后的唤醒首帧。实屏尚未验证。
+
+编译、磁盘缓存与归档均使用 [native-metal 的 NM_ISA_ABI](../native-metal/compiler/isa_cache.h)。
+基线 e06b27e5 已升至 10，早期 ABI 8 归档不可复用。运行 `bash scripts/verify_abi_and_build.sh`
+时，[离线测试](tests/gen4.m) 用每轮随机前缀编译 generic_v4.metal，加载真实 bundle 并在队列末端
+捕获提交。按 AIR 反射和 Metal 描述符检查八路 Float2、UChar4Normalized、Half2、Half4、Int4、
+UInt4、Float3、Float4，四个 BGRA8 目标独立混合，Repeat、MirrorRepeat、ClampToBorderColor、
+Depth32Float 线性比较采样。核对 nm_encode 的命令长度、结束指令、顶点格式、边框颜色、
+比较和混合 DWORD，并拒绝缺失采样器。每个目标的 RGB 和 alpha 必须使用相同因子与操作。
+该用例不打开 GPU，尚待具有 dispatch_faults 的环境补做逐像素验收。
 
 **尚不可冷启签收。** 两个新模块都直接引用 SystemKC 符号，不能按仅有 BootKC 的条件预链接。
 去掉 `OSBundleRequired=Root` 只纠正启动声明，不能把图形族移到 BootKC，也不能证明
@@ -430,7 +440,7 @@ ASan+UBSan、TSan 分开运行，系统分配器 leaks 为零。
 | 1 MiB MTLHeap 子分配 | 两组缓冲区特化和间接数组写入、采样、渲染目标各 65536/65536，释放后设备计费回到基线 |
 
 * [常量](XeMTLDriver/Constants.inc) 使用 25G342 Metal 私有读取选择器，按索引排序并立即复制
-  Bool、UInt、Int、Float 原始位。暂不支持按名传值和向量。计算交给 ABI 3 的
+  Bool、UInt、Int、Float 原始位。暂不支持按名传值和向量。计算交给当前 ISA ABI 的
   nm_isa_get_specialized，链接管线也散列特化值。两组均验证进程内热命中及跨进程磁盘恢复。
 * [传输](XeMTLDriver/XeTransport.c) 在两个 VM 中导入同一组共享数组页。间接参数在编码完成后填入，
   提交时从非零偏移快照到批缓冲区，校验后由 GPU 加载寄存器。仅接收 4×128×4 组、

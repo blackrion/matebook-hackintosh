@@ -80,7 +80,8 @@ libs=()
 for target in "${targets[@]}"; do libs+=("$b/$target"); done
 libs+=(-lc++ -lz)
 objects=()
-for src in air/metallib air/air_bc compiler/air_to_intel compiler/air_render compiler/isa_cache xe_submit/generic_encoder; do
+compiler_sources=(air/metallib air/air_bc compiler/air_to_intel compiler/air_render compiler/isa_cache xe_submit/generic_encoder)
+for src in "${compiler_sources[@]}"; do
     obj=build/${src##*/}.o
     xcrun clang "${flags[@]}" -std=c11 -isystem ../intelxe-mtl/kernel/IntelXe/uapi "${includes[@]}" -c "../native-metal/$src.c" -o "$obj"
     objects+=("$obj")

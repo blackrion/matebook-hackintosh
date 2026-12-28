@@ -45,7 +45,8 @@
 @property NSUInteger argOffset;
 @end
 @interface XeMTLSamplerState : NSObject
-@property BOOL linearMip;
+@property BOOL linearMip, linear, reflectedOnly;
+@property nm_sampler descriptor;
 @end
 @implementation XeMTLSamplerState
 @end
@@ -491,29 +492,33 @@
     }
     MTLRenderPassColorAttachmentDescriptor *b = d.colorAttachments[1];
     MTLRenderPassDepthAttachmentDescriptor *z = d.depthAttachment;
-    if (!!b.texture != !!z.texture ||
-        (b.texture &&
-         (![b.texture isMemberOfClass:XeMTLTexture.class] ||
-          ![z.texture isMemberOfClass:XeMTLTexture.class] ||
-          a.texture.pixelFormat != MTLPixelFormatBGRA8Unorm ||
-          !b.texture.iosurface || b.resolveTexture || (b.texture.pixelFormat != a.texture.pixelFormat && b.texture.pixelFormat!=MTLPixelFormatRGB10A2Unorm) || b.texture.iosurface == a.texture.iosurface ||
-          b.texture.usage != MTLTextureUsageRenderTarget || b.loadAction != MTLLoadActionLoad ||
-          b.storeAction != MTLStoreActionStore || b.level || b.slice || b.depthPlane ||
-          z.texture.pixelFormat != MTLPixelFormatDepth32Float || z.loadAction != MTLLoadActionClear ||
-          z.clearDepth != 1.0 || z.storeAction != MTLStoreActionStore || z.level || z.slice ||
-          z.depthPlane))) {
-        _invalid = YES;
-        return nil;
+    if (z.texture && (![z.texture isMemberOfClass:XeMTLTexture.class] ||
+        z.texture.pixelFormat!=MTLPixelFormatDepth32Float || z.texture.usage!=MTLTextureUsageRenderTarget ||
+        z.loadAction!=MTLLoadActionClear || z.clearDepth!=1 || z.storeAction!=MTLStoreActionStore ||
+        z.level || z.slice || z.depthPlane || z.resolveTexture || ms)) {
+        _invalid=YES; return nil;
     }
-    for (unsigned i = 2; i < 8; i++)
-        if (d.colorAttachments[i].texture) {
-            _invalid = YES;
-            return nil;
+    for (unsigned i=1;i<8;i++) {
+        MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
+        if (!c.texture) continue;
+        if (i>=4 || !d.colorAttachments[i-1].texture || ms || s.texture ||
+            ![c.texture isMemberOfClass:XeMTLTexture.class] || !c.texture.iosurface ||
+            a.texture.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
+            (c.texture.pixelFormat!=MTLPixelFormatBGRA8Unorm && c.texture.pixelFormat!=MTLPixelFormatRGB10A2Unorm) ||
+            c.texture.usage!=MTLTextureUsageRenderTarget || c.loadAction!=MTLLoadActionLoad ||
+            c.storeAction!=MTLStoreActionStore || c.resolveTexture || c.level || c.slice || c.depthPlane) {
+            _invalid=YES; return nil;
         }
+        for (unsigned j=0;j<i;j++) if (d.colorAttachments[j].texture.iosurface==c.texture.iosurface) {
+            _invalid=YES; return nil;
+        }
+    }
     if (![self begin]) return nil;
     XeMTLRenderCommandEncoder *e = [XeMTLRenderCommandEncoder new];
     e.cb = self;
     e.stencil = (XeMTLTexture *)s.texture;
+    e.third=(id)d.colorAttachments[2].texture;
+    e.fourth=(id)d.colorAttachments[3].texture;
     e.second = (XeMTLTexture *)b.texture;
     e.depth = (XeMTLTexture *)z.texture;
     e.multisample = ms;
@@ -627,17 +632,40 @@
     }
     return (id)[XeMTLDepthStencilState new];
 }
+static BOOL addressMode(MTLSamplerAddressMode m,enum nm_address *out) {
+    switch (m) {
+    case MTLSamplerAddressModeClampToEdge: *out=NM_CLAMP; break;
+    case MTLSamplerAddressModeRepeat: *out=NM_REPEAT; break;
+    case MTLSamplerAddressModeMirrorRepeat: *out=NM_MIRROR_REPEAT; break;
+    case MTLSamplerAddressModeClampToBorderColor: *out=NM_BORDER; break;
+    default: return NO;
+    }
+    return YES;
+}
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
-    BOOL linear = d.minFilter == MTLSamplerMinMagFilterLinear && d.magFilter == MTLSamplerMinMagFilterLinear &&
-                  d.mipFilter == MTLSamplerMipFilterLinear;
-    if (!d || !d.normalizedCoordinates || d.lodMinClamp != 0 || (linear && !(d.lodMaxClamp >= 1)) || (!linear && (d.minFilter != MTLSamplerMinMagFilterNearest ||
-        d.magFilter != MTLSamplerMinMagFilterNearest || d.mipFilter != MTLSamplerMipFilterNotMipmapped)) ||
-        d.sAddressMode != MTLSamplerAddressModeClampToEdge ||
-        d.tAddressMode != MTLSamplerAddressModeClampToEdge || d.maxAnisotropy != 1 ||
-        d.compareFunction != MTLCompareFunctionNever)
-        return nil;
-    XeMTLSamplerState *s = [XeMTLSamplerState new];
-    s.linearMip = linear;
+    nm_sampler desc={0};
+    BOOL linear=d.minFilter==MTLSamplerMinMagFilterLinear;
+    BOOL mip=d.mipFilter==MTLSamplerMipFilterLinear;
+    if (!d || !d.normalizedCoordinates || d.lodMinClamp!=0 || d.maxAnisotropy!=1 ||
+        d.minFilter!=d.magFilter || d.minFilter>MTLSamplerMinMagFilterLinear ||
+        (mip ? (!linear || !(d.lodMaxClamp>=1)) : d.mipFilter!=MTLSamplerMipFilterNotMipmapped) ||
+        d.compareFunction>MTLCompareFunctionAlways ||
+        !addressMode(d.sAddressMode,&desc.x) || !addressMode(d.tAddressMode,&desc.y) ||
+        !addressMode(d.rAddressMode,&desc.z)) return nil;
+    desc.compare=(unsigned)d.compareFunction;
+    switch (d.borderColor) {
+    case MTLSamplerBorderColorOpaqueWhite: desc.border[0]=desc.border[1]=desc.border[2]=desc.border[3]=1; break;
+    case MTLSamplerBorderColorOpaqueBlack: desc.border[3]=1; break;
+    case MTLSamplerBorderColorTransparentBlack: break;
+    default: return nil;
+    }
+    BOOL extended=desc.x || desc.y || desc.z || desc.compare;
+    if (mip && extended) return nil;
+    XeMTLSamplerState *s=[XeMTLSamplerState new];
+    s.descriptor=desc;
+    s.linear=linear;
+    s.linearMip=mip;
+    s.reflectedOnly=extended || (linear && !mip);
     return (id)s;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
@@ -676,7 +704,7 @@
     }
     BOOL hdr = d.pixelFormat == MTLPixelFormatRGBA16Float;
     if (d.textureType != MTLTextureType2D || d.width != d.height || d.depth != 1 ||
-        (hdr ? (d.width != 64 && d.width != 256) : (d.pixelFormat != MTLPixelFormatRGBA8Unorm || (d.width != 128 && d.width != 256))) ||
+        (hdr ? (d.width != 64 && d.width != 256) : ((d.pixelFormat != MTLPixelFormatRGBA8Unorm && d.pixelFormat != MTLPixelFormatDepth32Float) || (d.width != 128 && d.width != 256))) ||
         d.usage != MTLTextureUsageShaderRead ||
         d.storageMode != MTLStorageModeShared || d.mipmapLevelCount != (hdr && d.width == 64 ? 2 : 1) || d.sampleCount != 1 ||
         d.arrayLength != 1)
