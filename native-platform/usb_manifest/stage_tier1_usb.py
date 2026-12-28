@@ -110,13 +110,15 @@ def render(plan):
 - [ ] `ioreg -r -n FLMHLpss -lw0` 核对 FLMHTouchpad、IOHIDInterface、AppleMultitouchTrackpadHIDEventDriver、AppleMultitouchDevice。
 - [ ] 单指方向、边缘、点击拖拽、双指滚动缩放、三至五指手势与掌压正常。
 - [ ] `ioreg -r -n FLMHSet1Provider -lw0` 核对 PS2K/PNP0303、FLMHKeyboard、HID。测试修饰键、方向、Caps LED、按下与松开。
+- [ ] 在仓库根执行 `python3 -B -Werror native-platform/acceptance/verify_tier1_live.py`。
+  逐个按下并松开未映射 Fn 组合后重跑，回传 FLMHUnknownScans 和按键顺序。仅保留最近 32 条，独立 EC 事件不会入环。
 - [ ] 持续双指时打字，250 ms 内抑制新增触点，窗口后恢复。确认无误点、拖拽中断。
 - [ ] 按住键与触点睡醒，复查服务、松键、点击和手势，无粘键、重复枚举或丢失。
 - [ ] 有异常立即停止，关机拔实验盘，选原盘或救援盘，保存日志，离线恢复测试盘完整备份并复验。
 """
 
 
-def assemble(root):
+def prepare(root):
     kexts = root/"Kexts"
     source_hash = copy_inputs(INPUT, kexts)
     evidence = verify_inputs(kexts)
@@ -130,36 +132,46 @@ def assemble(root):
                 input_checks=evidence, acpi_enable=hashes, firmware_required=firmware, firmware_verified=False,
                 acpi_disable=["SSDT-"+n+".aml" for n in ROLLBACK], kernel_disable=DISABLE,
                 kernel_enable=entries, unchanged=KEEP)
-    (root/"TIER1_MANIFEST.json").write_text(json.dumps(plan, indent=2, ensure_ascii=False)+"\n")
-    (root/"TIER1_OPENCORE_CHANGES.md").write_text(render(plan))
+    return plan
+
+
+def finalize(root, plan, instructions):
+    prefix = f'TIER{plan["tier"]}'
+    (root/(prefix+"_MANIFEST.json")).write_text(json.dumps(plan, indent=2, ensure_ascii=False)+"\n")
+    (root/(prefix+"_OPENCORE_CHANGES.md")).write_text(instructions)
     lines = [digest(p)+"  "+str(p.relative_to(root)) for p in sorted(root.rglob("*")) if p.is_file()]
     (root/"SHA256SUMS").write_text("\n".join(lines)+"\n")
     subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=root, check=True)
 
 
-def main():
+def assemble(root):
+    plan = prepare(root)
+    finalize(root, plan, render(plan))
+
+
+def publish(output, build):
     require(len(sys.argv) == 1, "no destination arguments allowed")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir="/tmp") as work:
         stage = Path(work)/"stage"
         stage.mkdir()
-        assemble(stage)
+        build(stage)
         backup = None
-        if OUTPUT.exists() or OUTPUT.is_symlink():
-            directory(OUTPUT)
-            backup = Path(tempfile.mkdtemp(dir="/tmp", prefix=OUTPUT.name+".previous."))/"stage"
-            OUTPUT.rename(backup)
+        if output.exists() or output.is_symlink():
+            directory(output)
+            backup = Path(tempfile.mkdtemp(dir="/tmp", prefix=output.name+".previous."))/"stage"
+            output.rename(backup)
         try:
-            stage.rename(OUTPUT)
+            stage.rename(output)
         except OSError:
             if backup:
-                backup.rename(OUTPUT)
+                backup.rename(output)
             raise
-    print(OUTPUT)
+    print(output)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        publish(OUTPUT, assemble)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))

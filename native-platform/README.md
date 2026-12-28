@@ -1,8 +1,27 @@
-# FLMH 整机审计与 Phase D2 隔离实验 · Stage 3h / 4f / 5d / 6d
+# FLMH 整机审计与 Phase D3 隔离实验 · Stage 3h / 4f / 5d / 6d
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
 
-## Phase D2 · Tier 1 离线总装
+## Phase D3 · 三档实测导航
+
+| 档位 | 仓库根入口 | 验收边界 |
+|---|---|---|
+| Tier 1 输入 | `python3 -B -Werror native-platform/usb_manifest/stage_tier1_usb.py` | 同四表先验原输入，再替换双输入。保留现役平台与图形。开机后运行下方只读验收，另测手势、松键和睡醒。 |
+| Tier 2 平台 | `python3 -B -Werror native-platform/usb_manifest/stage_tier2_usb.py` | Tier 1 通过后独立替换 FLMHPlatform，复测输入、图形与板级读数。 |
+| Tier 3 图形与媒体 | `native-platform/scripts/verify_native_all.sh` | 当前只做离线审查。资源移交、真 10-bit 120 Hz、跨进程 IOSurface、Metal 像素、沙盒 VideoToolbox 冷启与长稳均待实机验证。 |
+
+Tier 1 开机进桌面后在仓库根执行下列命令。无需提权，终端报告走 stderr，JSON 走 stdout，可由调用方重定向。脚本不保存原始注册表。
+
+```sh
+python3 -B -Werror native-platform/acceptance/verify_tier1_live.py
+```
+
+- `PASS` 返回 0，`FAIL` 返回 1，检出旧输入包优先返回 `LEGACY_BOOT_DETECTED` 和 2。双驱也算残留。检查同一 LPSS 链的 1452:641、Apple 接管、11760×6959、Feature 描述符和错误字段。下游属性不能证明每笔总线事务成功。
+- 逐个按下、松开 Fn 组合后重跑，附操作顺序回传 FLMHUnknownScans。累计数后是最近 32 项，按时间还原，保留 E0 和断码。已映射键和独立 EC 事件不会入环。未知码本身不判失败。
+- 电池、USB、内屏、音频节点只能证明枚举，不能确认加载了哪四张表。图形要求现役双包与服务同时在线。比较至少 2 秒内的故障、复位、看门狗计数与分发掩码，缺失或变化均失败。不能排除采样前的故障或同一掩码位重复触发。
+- Tier 2 只读使用 `/tmp/native-platform-usb-stage-isolated/`。缺包时另行运行 `FLMH_STAGE_ALLOW_START=1 native-platform/flmh-trim/build.sh`。总装器复用四表及双输入核验，另查平台签名、匹配表、START=1 指令与 KDK ABI。审阅 `/tmp/native-tier2-usb-stage/` 下的 TIER2_MANIFEST.json、TIER2_OPENCORE_CHANGES.md 和 SHA256SUMS。按审查单核对旧平台停用、BTMP 缺失、双风扇、背光和 EPP。默认 START=0 包保持独立。
+
+## Tier 1 离线总装
 
 在仓库根执行 `python3 -B -Werror native-platform/usb_manifest/stage_tier1_usb.py`。固定输出到 `/tmp/native-tier1-usb-stage/`，不接收目标路径。缺少隔离输入包时先执行 `FLMH_STAGE_ALLOW_START=1 native-input/scripts/stage_usb_input.sh`。既有审查目录在成功复核新包后移入同级私有备份目录。
 
@@ -97,7 +116,7 @@ native-platform/scripts/verify_native_all.sh
 四张保留表按提供方优先排序，八张 C 类表列为停用候选。11 个 A 类旧 ID 须待对应功能接管后再停用。保留 B 类 FLMHPlatform 的板级职责。五个 Kext 的声明依赖均来自 Apple，独立项依次为 XeGraphics、XeFramebuffer、FLMHTouchpad、FLMHKeyboard、FLMHPlatformNative。重复 ID、循环、未解析依赖、缺件或散列不符均阻断。XeMTLDriver、XeVADriver 仅供用户态复核。默认包全部禁止启动。两份蓝图均按以下顺序审阅。
 
 1. Tier 1 输入可独立试测。核验四张 SSDT、LPSS 所有权及回退输入后，用隔离 FLMHTouchpad 和 FLMHKeyboard 替换 VoodooI2C 与 VoodooPS2。Stage 4g 已内建 i8042 提供层，Phase A1 已支持 MT2 0x44。验证 HID 绑定、多指、键盘释放与睡醒。
-2. Tier 2 平台对照。保留现役 FLMHPlatform 的 EC、风扇和键盘背光职责，先隔离旧 EPP 与背光写入方。不能隔离时暂停此层。
+2. Tier 2 平台对照。默认蓝图保留现役平台。独立替代实验须停用 FLMHPlatform 并隔离其他 EPP 与背光写入方。不能隔离时暂停此层。
 3. Tier 3 图形与媒体。待验证资源移交、AGDC、120 Hz 真 10-bit、睡醒、跨进程 IOSurface、Metal 像素和沙盒 VideoToolbox 冷启动硬解及长稳。
 
 ### Stage 6d 静音对照
