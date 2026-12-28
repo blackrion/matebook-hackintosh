@@ -65,7 +65,18 @@ class XeFramebuffer final : public IOFramebuffer {
     xe::PCIState initial{};
     bool ready=false;
     using D=xe::Diagnostic;
-    void report() { D::publish(diag,this,getProvider()); }
+    void report() {
+        xe::FrameSnapshot snapshot{diag};
+        if (pipe) {
+            snapshot.commits=pipe->power.commits;
+            snapshot.failures=pipe->power.failures;
+            snapshot.rollbacks=pipe->power.rollbacks;
+            snapshot.timeouts=pipe->status().exitTimeouts;
+            snapshot.blocks=pipe->status().compressionBlocks;
+            snapshot.requested=pipe->status().psrRequested();
+        }
+        D::publish(snapshot,this,getProvider());
+    }
     xe::VBlankCallback<OSObject> vbl, hpd;
     IORecursiveLock *lock = nullptr;
     struct Guard {
@@ -279,7 +290,7 @@ public:
             auto fb=static_cast<XeFramebuffer *>(p);
             if (step==Power::ExitPSR) return fb->pipe->activity();
             if (step==Power::StopFlips) return fb->pipe->idle();
-            if (step==Power::Restore) return image.color.restore(fb->registers,image.csc);
+            if (step==Power::Restore) return fb->pipe->activity() && fb->pipe->power.restore(fb->registers);
             if (fb->opened) {
                 if (step==Power::Dark) fb->handleEvent(kIOFBNotifyWillPowerOff);
                 if (step==Power::Down) fb->handleEvent(kIOFBNotifyWillSleep,reinterpret_cast<void *>(1));
@@ -543,12 +554,12 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn setGammaTable(UInt32 channels, UInt32 count, UInt32 bits, void *data) override {
-        if (!data || channels!=3 || count!=1024 || bits!=16) return kIOReturnBadArgument;
+        if (!data || channels!=3 || count!=1024 || (bits!=16 && bits!=10)) return kIOReturnBadArgument;
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
         if (!pipe || !pipe->idle() || pipe->power.current()!=xe::DisplayPower::Blank)
             return kIOReturnNotReady;
-        return pipe->power.updateGamma(data) ? kIOReturnSuccess : kIOReturnUnsupported;
+        return pipe->power.updateGamma(data,count,bits) ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     const char *getPixelFormats() override { return Scanout::formats; }
     IOItemCount getDisplayModeCount() override { return Scanout::count; }

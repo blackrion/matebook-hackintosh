@@ -8,6 +8,7 @@
 #include <IOKit/pci/IOPCIFamilyDefinitions.h>
 
 #include "IRQSource.hpp"
+class XeAccelSharedUserClient;
 namespace xe {
 // Workloop actions run in thread context. Family2 resource preparation,
 // cancellation and stamp retirement must share the same mapping lifetime.
@@ -22,6 +23,7 @@ struct Device {
     IORecursiveLock *gate = nullptr;
     KernelMemory memory{};
     XeHardwareOwner owner;
+    ::XeAccelSharedUserClient *clients[Contexts::capacity]{};
     Events events{};
     IRQSource source;
     bool listen(IOService *sender, IOInterruptEventSource::Action action) {

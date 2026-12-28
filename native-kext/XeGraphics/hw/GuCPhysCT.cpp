@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "GuCPhysCT.hpp"
+#include "../core/Contexts.hpp"
 namespace xe {
 
 static uint32_t load(const uint32_t &p) { return __atomic_load_n(&p, __ATOMIC_ACQUIRE); }
@@ -85,6 +86,7 @@ bool GuCPhysCT::command(const uint32_t *msg,unsigned n) {
         unsigned count=0;
         uint16_t fence=0;
         auto r=get(reply,4,count,fence);
+        if (r==CTB::ok && clients && clients->late(reply,count)) continue;
         if (r!=CTB::empty)
             return r==CTB::ok && fence==sequence && count && reply[0]>>28==15;
         io.delayUS(10);

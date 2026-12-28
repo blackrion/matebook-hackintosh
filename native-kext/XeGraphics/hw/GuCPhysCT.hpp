@@ -20,7 +20,10 @@ struct CTMemory {
 static_assert(sizeof(CTMemory) == 0x22000 && __builtin_offsetof(CTMemory, rx) == 2048 &&
               __builtin_offsetof(CTMemory, h2g) == 4096 && __builtin_offsetof(CTMemory, g2h) == 8192);
 
+class Contexts;
 class GuCPhysCT {
+    friend class Contexts;
+    const Contexts *clients=nullptr;
     XeMMIO io{};
     CTMemory *mem = nullptr;
     uint32_t notify=0x1901f0, flag=0x190240;
@@ -33,7 +36,7 @@ public:
     bool command(const uint32_t *,unsigned);
     bool drained() const;
     // Invalidate CPU access only. The owner must stop DMA before reuse.
-    void invalidate() { mem = nullptr; }
+    void invalidate() { mem = nullptr; clients=nullptr; }
     CTB::Result put(const uint32_t *, unsigned, uint16_t);
     CTB::Result get(uint32_t *, unsigned, unsigned &, uint16_t &);
 };

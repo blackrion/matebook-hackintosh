@@ -54,7 +54,14 @@ bool DisplayPower::setPowerState(unsigned to, Link link) {
     if (to==state && !blocked) return true;
     auto step=[&](Step s){ return link.step(link.ctx,s,image); };
     if (state==On) {
-        if (!step(Save) || !image.mode.valid() || !step(ExitPSR)) return false;
+        image.coefficients=0;
+        if (!step(Save) || !image.mode.valid()) return false;
+        previous=image.color;
+        if ((image.coefficients && !image.color.stageCTM(image.ctm,image.coefficients)) ||
+            !step(ExitPSR)) {
+            image.color=previous;
+            return false;
+        }
         blocked=true;
         if (!step(StopFlips) || !step(Dark)) return false;
         state=Blank;

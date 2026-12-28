@@ -91,6 +91,30 @@ def discovery(stage):
                 runtime_verified=False)
 
 
+def context_status():
+    # Optional live evidence only. An absent driver must never turn a package
+    # audit into a claim about the booted kernel.
+    try:
+        rows = plistlib.loads(run("ioreg", "-a", "-r", "-c", "XeGraphics", "-d", "1"))
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return dict(observed=False, ready=False)
+        diag = rows[0]["XeGraphicsDiag"]
+        keys = ("step", "failure", "context_capacity", "contexts_active", "compositor_guc_id",
+                "contexts_quarantined", "contexts_banned", "contexts_restored", "contexts_refused",
+                "context_submissions", "context_doorbells", "context_timeouts")
+        values = {key: diag[key] for key in keys}
+        if any(type(v) is not int or v < 0 for v in values.values()):
+            raise ValueError("invalid counters")
+        ready = (values["step"] in (9, 11) and not values["failure"] and
+                 values["context_capacity"] == 6 and 2 <= values["contexts_active"] <= 6 and
+                 values["compositor_guc_id"] == 4 and not values["contexts_quarantined"] and
+                 values["context_doorbells"] >= values["context_submissions"] >= 2)
+        return dict(observed=True, ready=ready, snapshot=values)
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, KeyError,
+            TypeError, ValueError):
+        return dict(observed=False, ready=False)
+
+
 def audit(stage, minimum):
     errors = {}
     results = {}
@@ -121,10 +145,10 @@ def audit(stage, minimum):
                                            KDK, stage, "1", "--read-only").decode().splitlines())
         check("auxkc", lambda: aux_inputs(stage))
         check("va", lambda: discovery(stage))
-    return dict(dry_run=True, offline_ok=not errors, boot_ready=False, minimum_bytes=minimum,
+    return dict(contexts=context_status(), dry_run=True, offline_ok=not errors, boot_ready=False, minimum_bytes=minimum,
                 stage=str(stage), checks=results, errors=errors, auxkc_pending=AUX,
                 blockers=["AuxKC UUID and load approval unverified", "VA runtime discovery unverified",
-                          "Physical compositor identity and recovery unverified"],
+                          "Physical compositor identity, concurrent progress and slot recovery unverified"],
                 install=INSTALL, rollback=ROLLBACK)
 
 

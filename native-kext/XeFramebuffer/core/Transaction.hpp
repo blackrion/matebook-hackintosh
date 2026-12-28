@@ -20,6 +20,7 @@ public:
     Transaction(XeMMIO io, void *ctx, void (*done)(void *, uint64_t))
         : panel(io), context(ctx), signalTransactionComplete(done) {}
     bool requestIdle(const IdleWindow &w) { return !active && sequence && panel.idle(w); }
+    const Panel &status() const { return panel; }
     bool activity() { return panel.activity(); }
     bool submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard, bool dpt = false);
     bool produced(uint64_t fence, uint64_t ns);

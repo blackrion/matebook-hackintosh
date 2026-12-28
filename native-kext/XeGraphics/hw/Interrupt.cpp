@@ -43,7 +43,8 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
         if (ack) io.write(0x190018+off, ack);
         if (ack!=dw) stalled=true;
     }
-    if (ct) gpu.guc.receive();
+    if (ct && gpu.guc.state()==GuCTransport::enabling) gpu.guc.receive();
+    if (render && events.clients) events.clients(events.receiver);
     if (media && !events.media(events.ctx)) stalled=true;
     // A scheduling acknowledgement is not retirement. Read the GPU-written
     // stamp only on an engine event and wake after the exact token retires.

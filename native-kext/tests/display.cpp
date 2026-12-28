@@ -110,7 +110,40 @@ struct Link {
         }};
     }
 };
+static void colorTransaction() {
+    struct Fixture { Sim hw; DisplayPower power; } f;
+    auto &hw=f.hw;
+    auto &power=f.power;
+    hw.regs={{0x70030,0x20},{0x60400,0x8a100006},{0x60410,0x41}};
+    P::Link link{&f,[](void *ctx,P::Step step,PowerImage &image) {
+        auto &x=*static_cast<Fixture *>(ctx);
+        if (step==P::Save) { image.generation=1; image.color.encode(nullptr,nullptr,nullptr,0); }
+        if (step==P::Restore) return x.power.restore(x.hw.io());
+        if (step==P::FreshLatch) ++image.generation;
+        return true;
+    }};
+    int32_t q[]={32768,-16384,0,0,65536,0,0,0,65536};
+    uint16_t rgb[3][1024]{};
+    for (unsigned i=0;i<1024;i++) rgb[0][i]=uint16_t(i);
+    assert(!power.updateCTM(q,9) && power.setPowerState(P::Blank,link));
+    assert(power.updateCTM(q,9) && power.updateGamma(rgb,1024,10));
+    q[0]=0; q[8]=INT32_MIN;
+    rgb[0][100]=42; rgb[2][1023]=1024;
+    assert(!power.updateCTM(q,9) && !power.updateCTM(q,8));
+    assert(!power.updateGamma(rgb,1024,10) && !power.updateGamma(rgb,1023,10) &&
+           !power.updateGamma(rgb,1024,12) && hw.writes.empty());
+    assert(power.setPowerState(P::Sleep,link));
+    hw.corrupt=100;
+    assert(!power.setPowerState(P::On,link) && !power.running());
+    assert(power.failures==1 && power.rollbacks==1 && !power.commits);
+    assert(hw.lut[100]==100*0x100401 && hw.regs[0x49010]==0x78000000);
+    assert(power.setPowerState(P::On,link) && power.running() && power.commits==1);
+    assert(hw.lut[100]==100u<<20 && hw.regs[0x49010]==
+           ((uint32_t(ColorPipeline::coefficient(32768))<<16)|ColorPipeline::coefficient(-16384)));
+    puts("CTM + RGB10 staged, malformed tables rejected, sleep reload, readback rollback and retry passed");
+}
 int main(int argc,char **argv) {
+    colorTransaction();
     color();
     edid(argc>1?argv[1]:nullptr);
     Link f;

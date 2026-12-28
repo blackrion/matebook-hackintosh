@@ -2,16 +2,6 @@
 #include "Hardware.hpp"
 
 namespace xe {
-bool XeMMIO::poll(uint32_t r, uint32_t mask, uint32_t target, unsigned us) const {
-    for (;;) {
-        uint32_t v = read(r);
-        if (v == ~0u) return false;
-        if ((v & mask) == target) return true;
-        if (!us--) return false;
-        delayUS(1);
-    }
-}
-
 // IntelXe/xe_regs.h, xe_probe.cpp::forcewake, xe_force_wake.c.
 // MTL uses ACK_GT_MTL on both GTs, with the media GSI relocation.
 static constexpr uint32_t media = 0x380000, gtReq = 0xa188, gtAck = 0xdfc;

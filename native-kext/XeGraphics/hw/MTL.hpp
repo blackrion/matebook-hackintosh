@@ -10,7 +10,7 @@ constexpr unsigned page = 4096, contextBytes = 14*page, ringBytes = 4*page;
 // reserved 128 KiB slot. The two ring heads and tails are independent.
 constexpr unsigned copyOffset=ringBytes+contextBytes, copyBytes=ringBytes+2*page;
 constexpr unsigned dptBytes = 128*60*8, pixelBytes = 90*60*page;
-constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2593000, 0x2597000};
+constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2593000, 0x2597000+Contexts::capacity*Contexts::stride};
 static_assert(copyOffset+copyBytes<=offset[DPT]-offset[Compute]);
 struct Window {
     volatile uint64_t *gsm;

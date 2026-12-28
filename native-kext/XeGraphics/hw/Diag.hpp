@@ -43,11 +43,18 @@ struct alignas(8) GraphicsDiag : Diagnostic {
 // Stack snapshot keeps the accelerator's audited class size unchanged.
 struct GraphicsSnapshot : GraphicsDiag {
     uint64_t faults=0, recovered=0, rebuilt=0;
+    uint64_t capacity=0, active=0, displayID=0, quarantined=0, banned=0;
+    uint64_t restored=0, rejected=0, submissions=0, bells=0, timeouts=0;
     template<class Emit> void fields(Emit emit) const {
         emit("step",step); emit("failure",failure); emit("pci_command",pci.command);
         emit("pci_pmcsr_before",pci.before); emit("pci_pmcsr",pci.pmcsr);
         emit("compositor_faults",faults); emit("compositor_recoveries",recovered);
         emit("compositor_rebuilds",rebuilt);
+        emit("context_capacity",capacity); emit("contexts_active",active);
+        emit("compositor_guc_id",displayID); emit("contexts_quarantined",quarantined);
+        emit("contexts_banned",banned); emit("contexts_restored",restored);
+        emit("contexts_refused",rejected); emit("context_submissions",submissions);
+        emit("context_doorbells",bells); emit("context_timeouts",timeouts);
         emit("gmd_id",gmd); emit("fw_gt0_ok",fw[0]); emit("fw_gt1_ok",fw[1]);
         emit("guc_stage",guc); emit("ggtt_ok",ggtt); emit("irq_mode",irq); emit("wake_count",wakes);
     }
@@ -77,6 +84,15 @@ struct FrameDiag : Diagnostic {
         emit("mode_switch_count",changes); emit("mode_switch_ns",elapsed);
         emit("mode_error",error); emit("brightness_1024",brightness);
         emit("vbl_enabled",vbl); emit("pipe_active",active);
+    }
+};
+struct FrameSnapshot : FrameDiag {
+    uint64_t commits=0, failures=0, rollbacks=0, timeouts=0, blocks=0, requested=0;
+    template<class Emit> void fields(Emit emit) const {
+        FrameDiag::fields(emit);
+        emit("color_commits",commits); emit("color_readback_failures",failures);
+        emit("color_rollbacks",rollbacks); emit("psr2_exit_timeouts",timeouts);
+        emit("fbc_blocks",blocks); emit("psr2_requested",requested);
     }
 };
 }

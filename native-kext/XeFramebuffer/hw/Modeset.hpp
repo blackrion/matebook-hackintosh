@@ -31,7 +31,7 @@ struct Modeset {
         // VRR, PSR, PSR2, FBC, underrun, DC5/6 and asynchronous flips.
         return !((io.read(0x60420)|io.read(0x60800)|io.read(0x60900)|
                   io.read(0x43208)|io.read(0x44408))>>31) &&
-               !(io.read(0x45504)&3) && !(io.read(ctl)&(1u<<9));
+               !(io.read(0x60940)>>28) && !(io.read(0x45504)&3) && !(io.read(ctl)&(1u<<9));
     }
     static bool boundary(const XeMMIO &io, unsigned before, void (*pause)()) {
         for (unsigned i=0;i<40;++i) {

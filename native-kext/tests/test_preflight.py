@@ -13,6 +13,8 @@ import preflight_tier3_volume as pf
 class Preflight(unittest.TestCase):
     def audit(self, free=100, build=pf.BUILD, unsigned=None, stale=False):
         def command(*args):
+            if args[0] == "ioreg":
+                return plistlib.dumps([])
             if args[0] == "diskutil":
                 if args[1:] == ("info", "-plist", "/"):
                     return plistlib.dumps(dict(APFSContainerReference="disk2"))
@@ -41,6 +43,22 @@ class Preflight(unittest.TestCase):
         report = self.audit()
         self.assertTrue(report["offline_ok"])
         self.assertFalse(report["boot_ready"])
+        self.assertEqual(report["contexts"], dict(observed=False, ready=False))
+
+    def test_contexts(self):
+        d = dict(step=9, failure=0, context_capacity=6, contexts_active=3,
+                 compositor_guc_id=4, contexts_quarantined=0, contexts_banned=1,
+                 contexts_restored=3, contexts_refused=0, context_submissions=12,
+                 context_doorbells=21, context_timeouts=1)
+        def status(**changes):
+            data = plistlib.dumps([dict(XeGraphicsDiag=dict(d, **changes))])
+            with patch.object(pf, "run", return_value=data):
+                return pf.context_status()["ready"]
+        self.assertTrue(status())
+        self.assertFalse(status(step=10))
+        self.assertFalse(status(contexts_active=1))
+        self.assertFalse(status(contexts_quarantined=1))
+        self.assertFalse(status(compositor_guc_id=0))
 
     def test_wrong_container_has_space(self):
         self.assertIn("apfs", self.audit(free=79)["errors"])

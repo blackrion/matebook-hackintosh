@@ -8,6 +8,8 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
 #include <new>
 #endif
 namespace xe {
+static constexpr unsigned spaceBytes=(sizeof(AddressSpace)+4095)&~4095u;
+
 static bool valid(Block b, unsigned bytes) {
     return b.ref && b.cpu && !(uintptr_t(b.cpu)&4095) && b.pa && !(b.pa&4095) &&
            b.pa <= PPGTT::limit-bytes && b.length >= bytes;
@@ -35,20 +37,24 @@ bool XeHardwareOwner::acquire(Allocator a, Boot image) {
     mapped = true;
     fw = a.alloc(a.ctx, bytes);
     if (valid(fw, bytes)) {
-        pool = a.alloc(a.ctx, sizeof(AddressSpace));
-        if (valid(pool, sizeof(AddressSpace)) &&
-            (fw.pa+bytes <= pool.pa || pool.pa+sizeof(AddressSpace) <= fw.pa)) {
+        unsigned poolBytes=spaceBytes*(image.clients ? 1+Contexts::capacity:1);
+        pool = a.alloc(a.ctx, poolBytes);
+        if (valid(pool, poolBytes) &&
+            (fw.pa+bytes <= pool.pa || pool.pa+poolBytes <= fw.pa)) {
             __builtin_memset(fw.cpu, 0, bytes);
             __builtin_memcpy(fw.cpu, image.css, image.bytes);
             space = new(pool.cpu) AddressSpace(pool.pa);
-            boot = image;
+            boot=image;
+            if (image.clients) for (unsigned i=0;i<Contexts::capacity;i++)
+                new(clientSpace(i)) AddressSpace(pool.pa+(i+1)*spaceBytes,true);
+
             boot.css = static_cast<const uint8_t *>(fw.cpu);
             if (space->tables() && a.pin(a.ctx, fw, image.firmwareGGTT)) {
                 pinned = true;
                 if (!image.ctGGTT) return true;
                 ct = a.alloc(a.ctx, sizeof(CTMemory));
                 if (valid(ct, sizeof(CTMemory)) &&
-                    (ct.pa+sizeof(CTMemory) <= pool.pa || pool.pa+sizeof(AddressSpace) <= ct.pa) &&
+                    (ct.pa+sizeof(CTMemory) <= pool.pa || pool.pa+poolBytes <= ct.pa) &&
                     (ct.pa+sizeof(CTMemory) <= fw.pa || fw.pa+bytes <= ct.pa) &&
                     a.pin(a.ctx, ct, image.ctGGTT)) {
                     ctPinned = true;
@@ -61,13 +67,21 @@ bool XeHardwareOwner::acquire(Allocator a, Boot image) {
     release();
     return false;
 }
+AddressSpace *XeHardwareOwner::clientSpace(unsigned i) {
+    if (!mapped || !boot.clients || i>=Contexts::capacity) return nullptr;
+    auto offset=(i+1)*spaceBytes;
+    return reinterpret_cast<AddressSpace *>(static_cast<uint8_t *>(pool.cpu)+offset);
+}
 void XeHardwareOwner::release() {
     // Quarantine the complete allocation set if DMA or scanout still owns it.
     if (boot.safeToFree && !boot.safeToFree(boot.context)) return;
     if (ctPinned) ops.unpin(ops.ctx, ct, boot.ctGGTT);
     ctPinned = false;
     if (pinned) ops.unpin(ops.ctx, fw, boot.firmwareGGTT);
-    if (space) space->~AddressSpace();
+    if (space) {
+        if (boot.clients) for (unsigned i=0;i<Contexts::capacity;i++) clientSpace(i)->~AddressSpace();
+        space->~AddressSpace();
+    }
     if (ct.ref) ops.drop(ops.ctx, ct);
     if (pool.ref) ops.drop(ops.ctx, pool);
     if (fw.ref) ops.drop(ops.ctx, fw);

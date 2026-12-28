@@ -24,6 +24,8 @@ struct Board : Sim {
     GraphicsDiag diag{};
     unsigned maps=0, barFault=0;
     bool hangCompute=false;
+    unsigned stalledID=0, lostAck=0;
+    std::vector<unsigned> registrations, deregistrations;
     Block allocs[12]{};
     unsigned calls=0,live=0,fail=0;
     bool power=false;
@@ -100,13 +102,34 @@ struct Board : Sim {
             auto header=(msg[-1]&0xffff0000)|1;
             if (media && fault==mediaReply) header^=1u<<16;
             reply({header,0xf0000000});
+        } else if (*msg==0x20004502 && msg[2]>=Contexts::first) {
+            unsigned i=msg[2]-Contexts::first;
+            assert(i<Contexts::capacity && msg[3]==(boot.clients.slots[i].kind==Contexts::Compute ? 4u:0u));
+            auto base=w.address(PowerPages)+4*page+i*Contexts::stride;
+            assert(msg[10]==((base+ringBytes)|0x119));
+            registrations.push_back(msg[2]);
+        } else if (*msg==0x2000100b) {
+            if (length==4) assert(msg[2]==0x20020001 && msg[3]==1);
+            else assert(length==8 && msg[2]==0x20030001 && msg[3]==(id==Contexts::first?1u:2u));
+        } else if (*msg==0x20004503) {
+            deregistrations.push_back(id);
+            if (lostAck!=id) reply({2,0x90004600,id});
+        } else if (*msg==0x20001000 && id>=Contexts::first) {
+            unsigned i=id-Contexts::first;
+            assert(i<Contexts::capacity);
+            auto ring=static_cast<uint32_t *>(allocs[11].cpu)+page+i*Contexts::stride/4;
+            unsigned tail=ring[(ringBytes+page)/4+7];
+            assert(tail<ringBytes && !(tail%32));
+            auto packet=ring+((tail+ringBytes-32)%ringBytes)/4;
+            assert(packet[2]==w.address(StampPage)+Contexts::stamp(i) && packet[5]==0x01000000);
+            if (id!=stalledID) static_cast<uint32_t *>(boot.stamps().cpu)[Contexts::stamp(i)/4]=packet[4];
         } else if (*msg==0x20004502) {
             assert(msg[2]>=1 && msg[2]<=3);
             assert(msg[3]==(msg[2]==3 ? 3 : msg[2]==2 ? 4 : 0));
             auto base=w.address(msg[2]==1 ? Render:Compute)+(msg[2]==3 ? copyOffset:0);
             assert(msg[10]==((base+ringBytes)|0x119));
         } else if (*msg==0x20001001) {
-            if (fault!=enable) reply({3,0x90001002,id,1});
+            if (fault!=enable) reply({3,0x90001002,id,msg[2]});
         } else {
             assert(*msg==0x20001000 && id>=1 && id<=3);
             if (id==2 && hangCompute) { ct.tx.head=ct.tx.tail; return; }

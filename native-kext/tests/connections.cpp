@@ -216,7 +216,11 @@ static void display() {
     assert(tx.requestIdle(w) && r[0x45504] == 0x102);
     assert(!tx.activity() && r[0x45504] == 0x100 && r[0x60900] == 0x40000010);
     r[0x60940] = 0;
-    assert(tx.activity()); // cursor invalidation
+    assert(tx.status().exitTimeouts==1 && tx.status().psrRequested());
+    assert(tx.activity() && !tx.status().psrRequested()); // cursor invalidation
+    r[0x43208]=1u<<31;
+    assert(!tx.activity() && tx.status().compressionBlocks>=1 && r[0x43208]==1u<<31);
+    r[0x43208]=0;
     w.dc = 5;
     assert(tx.requestIdle(w));
     r[0x60940] = 3u<<28;

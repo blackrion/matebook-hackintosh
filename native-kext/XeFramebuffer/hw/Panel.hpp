@@ -21,6 +21,7 @@ class Panel {
     bool requested = false, entered = false;
     unsigned dcRequest = 0;
 public:
+    unsigned exitTimeouts=0, compressionBlocks=0;
     enum class Result { Idle, Pending, Latched, Restoring, Restored, Fault };
     explicit Panel(XeMMIO mmio) : io(mmio) {}
     Panel(const Panel &) = delete;

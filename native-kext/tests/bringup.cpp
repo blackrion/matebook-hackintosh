@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Board.hpp"
+#include "Contexts.inc"
 static void dirtyIRQ() {
     Sim sim;
     auto &r=sim.regs;
@@ -29,6 +30,8 @@ static void dirtyIRQ() {
 
 int main(int argc,char **argv) {
     dirtyIRQ();
+    Board flips; flips.run(nullptr,isolatedFlips);
+    Board multiBoard; multiBoard.run(nullptr,multi);
     Sim transient;
     auto io=transient.io();
     io.store=[](void *p,uint32_t reg,uint32_t value) {

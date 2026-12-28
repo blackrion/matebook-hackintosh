@@ -21,7 +21,7 @@ struct Continuous {
     unsigned sequence[3]{};
     Continuous(Board &b,Graphics &g,AddressSpace &s):board(b),gpu(g),space(s),
         pipe(b.mmio(),this,[](void *p,uint64_t n){static_cast<Continuous *>(p)->done=n;}),
-        events{this,[](void *p)->uint64_t{return static_cast<Continuous *>(p)->words[16];},
+        events{this,[](void *p)->uint64_t{return static_cast<Continuous *>(p)->token();},
           [](void *p,uint64_t n){static_cast<Continuous *>(p)->retired=n;},
           [](void *p,uint32_t master) {
               auto &f=*static_cast<Continuous *>(p);
@@ -33,6 +33,9 @@ struct Continuous {
         assert(bank.start(words,3));
         bind();
         blank();
+    }
+    unsigned token() const {
+        return words[space.lane<0 ? 16:Contexts::stamp(unsigned(space.lane))/4];
     }
     void bind() {
         assert(space.open(5) && space.open(6) && space.createShmem(page) && space.createShmem(page));
@@ -70,8 +73,9 @@ struct Continuous {
     }
     bool submit(unsigned bytes) {
         return space.submitPages(gpu,&args,sizeof(args),{7,&cmd,sizeof(cmd)},{8,&block,bytes},0,
-            &board.boot,[](void *p,uint64_t root,uint64_t token) {
-                return static_cast<GuCBoot *>(p)->stage(root,token);
+            this,[](void *p,uint64_t root,uint64_t token) {
+                auto &d=*static_cast<Continuous *>(p);
+                return d.space.lane<0 ? d.board.boot.stage(root,token):uint64_t(1);
             });
     }
     void signal(unsigned lane) {
@@ -88,7 +92,7 @@ struct Continuous {
         r[0x44200]=0x80010000; r[0x44408]=1;
         assert(interrupt(board.mmio(),gpu,space,events));
     }
-    uint64_t frame(unsigned n) {
+    uint64_t frame(unsigned n,unsigned prior=0) {
         unsigned index=(n-1)%3;
         auto target=board.boot.scanout(index);
         auto &r=board.regs;
@@ -98,15 +102,15 @@ struct Continuous {
         assert(target && target!=old && pipe.idle() && submit(sizeof(block)));
         std::swap(ids[0],ids[index]);
         assert(!space.remove(block.group[2].ids[3]));
-        assert(words[16]==n && pipe.submitTransaction(n,target,500,true));
+        assert(token()==n && pipe.submitTransaction(n,target,500,true));
         r[0x190008]|=1; r[0x190010]=r[0x190018]=1; r[0x190060]=0x80000001;
         assert(interrupt(board.mmio(),gpu,space,events) && retired==n);
         signal(0);
-        assert(done==n-1 && r[0x701ac]==old && r[0x7019c]==target && r[0x70188]==90);
+        assert(done==(n==prior+1 ? 0:n-1) && r[0x701ac]==old && r[0x7019c]==target && r[0x70188]==90);
         r[0x701ac]=target;
         blank();
         auto stats=pipe.stats();
-        assert(done==n && stats.latched==n && !stats.missed && !stats.skipped && !stats.lateFence && !stats.phaseErrorNs);
+        assert(done==n && stats.latched==n-prior && !stats.missed && !stats.skipped && !stats.lateFence && !stats.phaseErrorNs);
         return done;
     }
 };

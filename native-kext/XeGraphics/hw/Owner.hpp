@@ -30,6 +30,7 @@ public:
     XeHardwareOwner() = default;
     XeHardwareOwner(const XeHardwareOwner &) = delete;
     ~XeHardwareOwner() { release(); }
+    AddressSpace *clientSpace(unsigned);
     bool acquire(Allocator, Boot);
     void release();
 };

@@ -270,6 +270,9 @@ int main() {
         {"step",2},{"failure",2},{"pci_command",0xffff},{"pci_pmcsr_before",0x8103},
         {"pci_pmcsr",0x8103},{"gmd_id",0},{"fw_gt0_ok",0},{"fw_gt1_ok",0},
         {"compositor_faults",0},{"compositor_recoveries",0},{"compositor_rebuilds",0},
+        {"context_capacity",0},{"contexts_active",0},{"compositor_guc_id",0},{"contexts_quarantined",0},
+        {"contexts_banned",0},{"contexts_restored",0},{"contexts_refused",0},{"context_submissions",0},
+        {"context_doorbells",0},{"context_timeouts",0},
         {"guc_stage",0},{"ggtt_ok",0},{"irq_mode",0},{"wake_count",0}};
     assert(fields==failedPCI);
     // Serializer contract. Use distinct nonzero values for the populated fields.
@@ -281,16 +284,22 @@ int main() {
     diag.guc=3;
     diag.irq=2;
     diag.wakes=5;
+    diag.capacity=6; diag.active=3; diag.displayID=4; diag.quarantined=1; diag.banned=2;
+    diag.restored=5; diag.rejected=7; diag.submissions=8000; diag.bells=9000; diag.timeouts=9;
     diag.faults=6; diag.recovered=4; diag.rebuilt=1;
     diag.fields(capture);
     const Snapshot online{
         {"step",9},{"failure",0},{"pci_command",7},{"pci_pmcsr_before",0x8103},
         {"pci_pmcsr",0x8100},{"gmd_id",0x12345678},{"fw_gt0_ok",1},{"fw_gt1_ok",1},
         {"compositor_faults",6},{"compositor_recoveries",4},{"compositor_rebuilds",1},
+        {"context_capacity",6},{"contexts_active",3},{"compositor_guc_id",4},{"contexts_quarantined",1},
+        {"contexts_banned",2},{"contexts_restored",5},{"contexts_refused",7},{"context_submissions",8000},
+        {"context_doorbells",9000},{"context_timeouts",9},
         {"guc_stage",3},{"ggtt_ok",1},{"irq_mode",2},{"wake_count",5}};
     assert(fields==online);
     fields.clear();
-    xe::FrameDiag fb;
+    xe::FrameSnapshot fb;
+    fb.commits=3; fb.failures=2; fb.rollbacks=1; fb.timeouts=4; fb.blocks=5; fb.requested=1;
     assert(std::string(fb.name)=="XeFramebufferDiag");
     fb.mark(xe::Diagnostic::Online);
     fb.bound=fb.vbl=fb.active=fb.streamConfigured=true;
@@ -317,6 +326,8 @@ int main() {
         {"refresh_hz",60},{"tile4_base",0x4000000},{"edid_blocks",2},{"agdc_selector",0x989},
         {"agdc_result",0},{"agdc_stream_configured",1},{"agdc_port",1},{"link_bpc",10},
         {"rgb444",1},{"mode_switch_count",8589934592ull},{"mode_switch_ns",123456},
+        {"color_commits",3},{"color_readback_failures",2},{"color_rollbacks",1},
+        {"psr2_exit_timeouts",4},{"fbc_blocks",5},{"psr2_requested",1},
         {"mode_error",0},{"brightness_1024",731},{"vbl_enabled",1},{"pipe_active",1}};
     assert(fields==expected);
     fields.clear();
@@ -333,7 +344,7 @@ int main() {
     expected.at("mode_error")=5;
     expected.at("agdc_result")=7;
     assert(fields==expected);
-    puts("Diagnostic serializers: 15/15 graphics + 27/27 framebuffer, online and failure");
+    puts("Diagnostic serializers: 25/25 graphics + 33/33 framebuffer, online and failure");
     assert(xe::validBAR(0x1000000,4096,1<<24,false));
     assert(!xe::validBAR(0x1000000,0,1<<24,false));
     assert(!xe::validBAR(0x1000000,4096,1<<23,false));

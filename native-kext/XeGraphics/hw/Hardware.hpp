@@ -16,6 +16,16 @@ struct XeMMIO {
     void write(uint32_t r, uint32_t v) const { store(ctx, r, v); }
     bool poll(uint32_t reg, uint32_t mask, uint32_t target, unsigned us) const;
 };
+inline bool XeMMIO::poll(uint32_t r, uint32_t mask, uint32_t target, unsigned us) const {
+    for (;;) {
+        uint32_t v = read(r);
+        if (v == ~0u) return false;
+        if ((v & mask) == target) return true;
+        if (!us--) return false;
+        delayUS(1);
+    }
+}
+
 #ifdef KERNEL
 class Bar0 {
     IOMemoryMap *map = nullptr;

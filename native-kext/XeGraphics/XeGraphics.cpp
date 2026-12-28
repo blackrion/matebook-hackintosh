@@ -82,8 +82,7 @@ public:
             if (!items[i] || !find(items[i])) return false;
             for (unsigned j=0;j<i;j++) if (items[j]==items[i]) return false;
         }
-        // The primary is the only possible scanout producer. All slots in
-        // this address space remain pinned until the common IRQ retires.
+        // Only the compositor primary can authorize a scanout fence.
         auto &first=*find(items[0]);
         struct StageContext { Family &ops; IOMemoryDescriptor *backing; } ctx{ops,first.backing};
         return first.mapping.submit(*gpu,items[0],a,b,&ctx,[](void *p,uint64_t root,uint64_t token) {
@@ -98,7 +97,11 @@ public:
         xe::Locked guard(gate);
         // SharedUserClient2::new_resource 2ba42, 2bca8.
         __builtin_memcpy(&shared, reinterpret_cast<const uint8_t *>(this)+0x100, sizeof(shared));
-        if (!*slot && shared && gpu->connect(xe::Recovery::Application) && space->renew() && space->open(5) && space->open(6)) { *slot = this; return true; }
+        if (!*slot && shared && space->renew() && space->open(5) && space->open(6)) {
+            space->display=false;
+            *slot=this;
+            return true;
+        }
         IOAccelSharedUserClient2::stop(p);
         return false;
     }
@@ -168,10 +171,27 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
     void report() {
         xe::GraphicsSnapshot snapshot{diag};
         if (engine) {
-            auto stats=engine->recoveryStats();
+            auto stats=compositor;
             snapshot.faults=stats.faults;
             snapshot.recovered=stats.recovered;
             snapshot.rebuilt=stats.rebuilt;
+            snapshot.timeouts=timeouts;
+            using C=xe::Contexts;
+            if (auto bank=engine->clients) {
+                snapshot.capacity=C::capacity;
+                snapshot.restored=bank->restored;
+                snapshot.rejected=bank->refused;
+                for (auto &s:bank->slots) {
+                    if (s.state==C::Ready || s.state==C::Running) {
+                        ++snapshot.active;
+                        if (s.kind==C::Display) snapshot.displayID=C::first;
+                    }
+                    snapshot.quarantined+=s.state==C::Quarantined;
+                    snapshot.banned+=s.state==C::Banned;
+                    snapshot.submissions+=s.submissions;
+                    snapshot.bells+=s.bells;
+                }
+            }
         }
         D::publish(snapshot,this,getProvider());
     }
@@ -183,35 +203,43 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
     xe::Platform *platform = nullptr;
     XeEventMachine *machine = nullptr;
     xe::Graphics *engine = nullptr;
-    xe::Boot boot{};
+    xe::Recovery::Stats compositor{};
+    uint64_t timeouts=0;
     Family ops{};
-    XeAccelSharedUserClient *client = nullptr;
+
 public:
+    void contextChanged() { report(); }
     static uint64_t now() {
         uint64_t ns;
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
         return ns;
     }
-    void recoverQueue() {
-        auto &owner=device.owner;
-        platform->routes.disable(owner.io);
-        auto token=platform->watched;
-        platform->watched=0;
-        if (!owner.space->timeout(*engine,token) || !owner.space->restart(*engine,owner.boot) ||
-            !platform->routes.enable(owner.io)) {
-            engine->stop();
-            diag.fail();
-        } else if (client) client->reap();
-        report();
+    void watchSubmission(bool failedTimer=false) {
+        auto t=now();
+        uint64_t next=0;
+        for (auto c:device.clients) if (c && c->space->inFlight()) {
+            auto &as=*c->space;
+            if (!as.watchdogNS) continue; // already quarantined, no second teardown
+            if (failedTimer || t>=as.watchdogNS) {
+                as.watchdogNS=0;
+                ++timeouts;
+                if (as.display) ++compositor.faults;
+                if (as.timeout(*engine,as.inFlight())) {
+                    if (as.display) { ++compositor.recovered; ++compositor.rebuilt; }
+                    c->reap();
+                } else diag.fail();
+                report();
+            } else if (!next || as.watchdogNS<next) next=as.watchdogNS;
+        }
+        if (next && platform->timer->setTimeoutMS(unsigned((next-t+999999)/1000000))!=kIOReturnSuccess)
+            watchSubmission(true);
     }
     bool watchQueue() {
         auto timer=IOTimerEventSource::timerEventSource(this,[](OSObject *obj,IOTimerEventSource *) {
             auto g=static_cast<XeGraphics *>(obj);
             xe::Locked guard(g->gate());
             auto p=g->platform;
-            if (!p || !p->watched || !g->engine || now()<p->deadline) return;
-            if (g->engine->guc.runningToken()!=p->watched) return;
-            g->recoverQueue();
+            if (p && p->timer && g->engine) g->watchSubmission();
         });
         if (!timer) return false;
         if (device.source.loop->addEventSource(timer)!=kIOReturnSuccess) { timer->release(); return false; }
@@ -219,13 +247,6 @@ public:
         return true;
     }
     bool accepting() const { return platform && platform->timer && engine && engine->ready(); }
-    void watchSubmission() {
-        platform->watched=engine->guc.runningToken();
-        platform->deadline=now()+1000000000ull;
-        if (platform->timer->setTimeoutMS(1000)!=kIOReturnSuccess) {
-            recoverQueue();
-        }
-    }
     void disconnect() {
         IOTimerEventSource *timer=nullptr;
         {
@@ -233,7 +254,6 @@ public:
             if (platform) {
                 timer=platform->timer;
                 platform->timer=nullptr;
-                platform->watched=0;
                 platform->routes.disable(device.owner.io);
             }
         }
@@ -248,13 +268,16 @@ public:
     }
     bool prepareBoot(const xe::Boot &, Family, xe::Events,
                      decltype(xe::KernelMemory::pin), decltype(xe::KernelMemory::unpin));
-    XeAccelSharedUserClient *owner(IOAccelShared2 *key) {
-        return client && client->owns(key) ? client : nullptr;
+    // Borrowed only while the device gate excludes shutdown.
+    XeAccelSharedUserClient *owner(IOAccelShared2 *key) __attribute__((os_returns_not_retained)) {
+        for (auto c:device.clients) if (c && c->owns(key)) return c;
+        return nullptr;
     }
     IORecursiveLock *gate() const { return device.gate; }
     bool mapped(IOAccelMemoryMap *map) {
         xe::Locked guard(device.gate);
-        return client && client->mapped(map, map->getGPUVirtualAddress());
+        for (auto c:device.clients) if (c && c->mapped(map,map->getGPUVirtualAddress())) return true;
+        return false;
     }
     IOWorkLoop *getWorkLoop() const override { return IOService::getWorkLoop(); }
     bool start(IOService *p) override {
@@ -290,7 +313,7 @@ public:
         device.memory.provider = p;
         auto &owner = device.owner;
         report();
-        if (owner.acquire(device.memory.allocator(), boot)) {
+        if (owner.acquire(device.memory.allocator(), lease->image)) {
             diag.guc=2;
             report();
             engine = new xe::Graphics(owner.io);
@@ -303,7 +326,6 @@ public:
                         xe::Locked guard(d.gate);
                         if (!g->platform || !g->platform->timer || !g->engine || !g->engine->active()) return;
                         xe::interrupt(d.owner.io, *g->engine, *d.owner.space, d.events);
-                        if (g->client) g->client->reap();
                     }) && watchQueue() && lease->routes.enable(owner.io)) {
                     diag.irq=device.source.mode;
                     diag.mark(D::FamilyStart);
@@ -327,11 +349,12 @@ public:
         auto &owner=device.owner;
         auto error=[&]() { failed(); return kIOReturnIOError; };
         if (ordinal<platform->power.onOrdinal) {
+            if (engine->clients && engine->clients->busy()) return kIOReturnBusy;
             diag.mark(D::Sleep);
             displayStatus(true,false);
             platform->routes.disable(owner.io);
             if (!engine->sleep()) return error();
-            if (client) client->shutdown();
+
         } else if (engine->suspended()) {
             diag.mark(D::Resume);
             report();
@@ -367,21 +390,36 @@ public:
         if (!outClient) return kIOReturnBadArgument;
         *outClient = nullptr;
         if (type != 5 && type != 6 && type != 8) return kIOReturnUnsupported;
-        {
-            xe::Locked guard(device.gate);
-            if (!XE_ALLOW_LIVE_HW_START || !engine || !engine->ready()) return kIOReturnNotReady;
-        }
-        auto result=IOGraphicsAccelerator2::newUserClient(task, security, type, outClient);
-        if (result==kIOReturnSuccess && type==6 && *outClient) {
-            // Signed WindowServer profile observed on 25G342. Never trust
-            // a PID, executable name or a priority supplied by a segment.
+        if (!XE_ALLOW_LIVE_HW_START) return kIOReturnNotReady;
+        bool privileged=false;
+        if (type==6) {
             auto value=IOUserClient::copyClientEntitlement(task,"com.apple.private.iomfb.set-block-client-profile");
             auto profile=OSDynamicCast(OSString,value);
-            bool compositor=profile && profile->isEqualTo("windowserver");
+            privileged=profile && profile->isEqualTo("windowserver");
             if (value) value->release();
+        }
+        xe::Platform *lease=nullptr;
+        {
             xe::Locked guard(device.gate);
-            if (compositor && client && client==*outClient && engine)
-                engine->connect(xe::Recovery::Compositor);
+            if (!platform || !engine || !engine->ready()) return kIOReturnNotReady;
+            lease=platform;
+            if (type==6) {
+                // Reserve an address space as well as a GuC ID. Account for
+                // overlapping superclass opens before dropping the gate.
+                unsigned used=lease->opening[privileged];
+                for (auto c:device.clients) if (c && c->space->display==privileged) ++used;
+                if (used>=(privileged ? 1u:xe::Contexts::capacity-1)) return kIOReturnNoResources;
+                ++lease->opening[privileged];
+            }
+        }
+        auto result=IOGraphicsAccelerator2::newUserClient(task, security, type, outClient);
+        if (type==6) {
+            xe::Locked guard(device.gate);
+            if (platform==lease) {
+                --lease->opening[privileged];
+                if (result==kIOReturnSuccess && *outClient)
+                    for (auto c:device.clients) if (c && c==*outClient) c->space->display=privileged;
+            }
         }
         return result;
     }
@@ -419,7 +457,7 @@ void *XeGraphics::getStampMemory(unsigned int *offset) {
 void XeGraphics::populateAccelConfig(IOAccelConfig *) {}
 bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events events,
                              decltype(xe::KernelMemory::pin) pin, decltype(xe::KernelMemory::unpin) unpin) {
-    if (!XE_ALLOW_LIVE_HW_START || engine || boot.css || !image.css || !image.ctGGTT || !image.quiesce ||
+    if (!XE_ALLOW_LIVE_HW_START || engine || device.events.ctx || !image.css || !image.ctGGTT || !image.quiesce ||
         !family.stage || !family.mode || !family.resolve) return false;
     if (!pin || !unpin || !events.stamp || !events.wake) return false;
     device.events = events;
@@ -430,7 +468,6 @@ bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events ev
     };
     device.events.retired = [](void *ctx, uint64_t token) {
         auto &link = static_cast<XeGraphics *>(ctx)->platform->display;
-        static_cast<XeGraphics *>(ctx)->platform->watched=0;
         link.produced(link.fb, token);
         auto m = static_cast<XeGraphics *>(ctx)->machine;
         if (m) m->retire();
@@ -438,7 +475,18 @@ bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events ev
     device.memory.context = events.ctx;
     device.memory.pin = pin;
     device.memory.unpin = unpin;
-    boot = image;
+    device.events.clients=[](void *ctx) {
+        auto g=static_cast<XeGraphics *>(ctx);
+        for (auto c:g->device.clients) if (c) {
+            auto token=c->space->inFlight();
+            if (!token || !c->space->complete(*g->engine,token)) continue;
+            c->reap();
+            if (c->space->display) {
+                g->device.events.retired(g,token);
+                g->device.events.wake(g->device.events.ctx,token);
+            } else if (g->machine) g->machine->retire();
+        }
+    };
     ops = family;
     return true;
 }
@@ -472,11 +520,11 @@ bool XeGraphics::configureDevice(IOPCIDevice *) {
 void XeGraphics::teardownDevice(IOPCIDevice *) {
     disconnect();
     xe::Locked guard(device.gate);
-    if (client) client->shutdown();
     if (engine) engine->stop();
+    for (auto c:device.clients) if (c) c->shutdown();
     delete engine;
     engine = nullptr;
-    boot = {};
+
     ops = {};
     device.owner.release();
     device.events = {};
@@ -496,10 +544,19 @@ void XeGraphics::teardownDevice(IOPCIDevice *) {
 XeAccelDevice *XeGraphics::newDevice() { return new XeAccelDevice; }
 XeAccelSharedUserClient *XeGraphics::newSharedUserClient() {
     xe::Locked guard(device.gate);
-    if (!XE_ALLOW_LIVE_HW_START || !engine || !engine->ready() || client) return nullptr;
-    auto c = new XeAccelSharedUserClient;
-    if (c) { c->gate = device.gate; c->space = device.owner.space; c->gpu = engine; c->slot = &client; c->ops = ops; }
-    return c;
+    if (!XE_ALLOW_LIVE_HW_START || !engine || !engine->ready()) return nullptr;
+    for (unsigned i=0;i<xe::Contexts::capacity;++i) if (!device.clients[i]) {
+        auto c=new XeAccelSharedUserClient;
+        if (c) {
+            c->gate=device.gate;
+            c->space=device.owner.clientSpace(i);
+            c->gpu=engine;
+            c->slot=&device.clients[i];
+            c->ops=ops;
+        }
+        return c;
+    }
+    return nullptr;
 }
 XeAccelCommandQueue *XeGraphics::newCommandQueue() { return new XeAccelCommandQueue; }
 void *XeGraphics::newEventMachine() {
@@ -661,7 +718,12 @@ void XeAccelCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceLis
         if (r && r->graphics && r->depth) {
             xe::Locked guard(r->graphics->gate());
             auto c = r->graphics->owner(r->key);
-            if (c && r->graphics->accepting() && c->submit(items,count,a,b)) {
+            bool first=c && c->space->lane<0;
+            bool submitted=c && r->graphics->accepting() && c->submit(items,count,a,b);
+            if (first || (c && !submitted && c->space->lane>=0 && !c->space->inFlight()))
+                r->graphics->contextChanged();
+            if (submitted) {
+                c->space->watchdogNS=XeGraphics::now()+1000000000ull;
                 r->graphics->watchSubmission();
                 return;
             }
@@ -715,7 +777,7 @@ void *XeGraphics::newMemoryMap() {
     if (map) map->graphics = this;
     return map;
 }
-static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + sizeof(xe::GraphicsDiag) + sizeof(xe::Boot) + sizeof(Family) + 32);
+static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + sizeof(xe::GraphicsDiag) + sizeof(Family) + 56);
 OSDefineMetaClassAndStructors(XeGraphics, IOGraphicsAccelerator2)
 extern "C" {
 // Module loading is independent of the IOService hardware start guard.

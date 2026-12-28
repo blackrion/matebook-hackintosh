@@ -104,13 +104,13 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     family.scanout=[](void *b){ return Provider::get(b).owner.boot.scanout(); };
     family.stage=[](void *b,IOMemoryDescriptor *backing,uint64_t root,uint64_t token){
         auto &p=Provider::get(b);
-        auto deadline=p.owner.boot.stage(root,token);
+        if (!root || !token) return uint64_t(0);
         // A timestamp for an unrelated compute buffer never authorizes a flip.
         unsigned i=0;
         while (i<3 && static_cast<DMAStorage *>(p.pixels[i].ref)->buffer!=backing) ++i;
         __atomic_store_n(&p.target,i,__ATOMIC_RELEASE);
-        __atomic_store_n(&p.staged,deadline && i<3 ? token:0,__ATOMIC_RELEASE);
-        return deadline;
+        __atomic_store_n(&p.staged,i<3 ? token:0,__ATOMIC_RELEASE);
+        return uint64_t(1);
     };
     // 25G342 Resource2::map publishes the selected IOAccelMemory at +0x70.
     // Only accept an entire descriptor owned by our SysMemory subclass.

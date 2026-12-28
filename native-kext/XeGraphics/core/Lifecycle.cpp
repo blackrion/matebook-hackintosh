@@ -25,18 +25,22 @@ bool Graphics::activate() {
         auto &g=lease.gt[i];
         if (!power[i].start(g.io,i,g.page,g.ggtt,g.floor,g.ceiling,g.boost)) return false;
     }
+    if (clients && !clients->resume(physical)) return false;
     sleeping = false;
     online = true;
     return true;
 }
 bool Graphics::beginJob() {
     if (!lease.onOrdinal) return true;
+    if (online && boosted) { ++jobs; return true; }
     if (!online || boosted || !power[0].submit(true)) { online=false; return false; }
+    jobs=1;
     boosted=true;
     return true;
 }
 bool Graphics::endJob() {
     if (!boosted) return true;
+    if (jobs && --jobs) return true;
     boosted=false;
     if (power[0].retire(true)) return true;
     online=false;
@@ -44,6 +48,7 @@ bool Graphics::endJob() {
 }
 bool Graphics::park() {
     online=false;
+    jobs=0;
     bool ok=endJob();
     // Observe real residency before CLIENT_SOFT_RESET, never infer it from
     // idle queues. Bound both GT waits even if a residency counter freezes.
@@ -62,6 +67,7 @@ bool Graphics::park() {
 bool Graphics::sleep() {
     if (sleeping) return true;
     if (!awake || !lease.onOrdinal || !online) return false;
+    if (clients && clients->busy()) return false;
     sleeping=stop();
     return sleeping;
 }
@@ -78,6 +84,7 @@ bool Graphics::start(const Boot &b) {
         !parseFirmware(b.css, b.bytes, false, fw) || fw.version != 0x463500 ||
         !wake.acquire(0)) return false;
     awake = bootWake = true;
+    clients=b.clients;
     safe = b.safeToFree;
     quiesce = b.quiesce;
     context = b.context;
@@ -233,7 +240,7 @@ bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, ui
 
 bool AddressSpace::schedule(Graphics &device,uint32_t handle,uint64_t deadline) {
     if (pending) return admission.reject(Admission::excess);
-    if (!device.ready() || !device.nextToken || !notification || shmem != 2 || !deadline ||
+    if (dedicated || !device.ready() || !device.nextToken || !notification || shmem != 2 || !deadline ||
         !session.externalMethod(8, 1, handle, pending)) return false;
     token = device.nextToken++;
     if (device.beginJob() && device.guc.schedule(token, deadline)) return true;
@@ -247,16 +254,21 @@ bool AddressSpace::schedule(Graphics &device,uint32_t handle,uint64_t deadline) 
 bool AddressSpace::dispatch(Graphics &gpu,uint32_t id,const void *cmd,uintptr_t bytes,void *ctx,Stage stage) {
     Scheduler::Job job{};
     if (pending) return admission.reject(Admission::excess);
-    return scheduler.submitJob(gpu.role==Recovery::Compositor ? Scheduler::High : Scheduler::Normal,{gpu.nextToken,1},cmd,bytes) &&
+    return scheduler.submitJob((display || gpu.role==Recovery::Compositor) ? Scheduler::High : Scheduler::Normal,{gpu.nextToken,1},cmd,bytes) &&
            scheduler.next(job) && !job.remaining && job.token==gpu.nextToken &&
            submitPrepared(gpu,id,ctx,stage);
 }
 
 bool AddressSpace::timeout(Graphics &gpu,uint64_t expected) {
+    if (lane>=0) {
+        if (!pending || expected!=token || !gpu.clients->revoke(unsigned(lane),root(),true) ||
+            !session.cancel(pending)) return false;
+        pending=0;
+        return gpu.endJob();
+    }
     if (!pending || expected!=token || !gpu.recovery.timeout(Recovery::RCS0,gpu.guc,UINT64_MAX))
         return false;
-    // Only one hardware client. Keep the mapping pinned until both GTs
-    // have actually reset. The banned session is never silently reopened.
+    // Bootstrap self-test uses the original GT lease, never a Family2 slot.
     if (!gpu.stop()) return false;
     return gpu.recovery.acknowledge(Recovery::RCS0,Recovery::Quiescing,true) &&
            gpu.recovery.acknowledge(Recovery::RCS0,Recovery::Resetting,true);
@@ -289,6 +301,19 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
         (!session.isOpen(8) && !session.open(8)) ||
         !session.externalMethod(8, 1, id, pending)) return false;
     token = device.nextToken++;
+    if (dedicated) {
+        if (device.clients && device.beginJob()) {
+            if (lane<0) lane=device.clients->open(root(),display ? Contexts::Display:Contexts::Render,root());
+            if (lane>=0 && device.clients->submit(unsigned(lane),root(),token)) {
+                if (display) stage(ctx,pt.root(),token);
+                return true;
+            }
+            device.endJob();
+        }
+        session.cancel(pending);
+        pending=0;
+        return false;
+    }
     if (!device.recovery.track(Recovery::RCS0,device.client,token)) {
         session.cancel(pending);
         pending=0;
@@ -307,6 +332,12 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
 }
 
 bool AddressSpace::complete(Graphics &device, uint64_t fence) {
+    if (lane>=0) {
+        if (!pending || fence!=token || !device.clients->retire(unsigned(lane),root(),token) ||
+            !session.complete(pending)) return false;
+        pending=0;
+        return device.endJob();
+    }
     if (!pending || fence != token || !device.guc.retire(fence) || !session.complete(pending))
         return false;
     auto ticket=device.recovery.head(Recovery::RCS0);
@@ -316,6 +347,12 @@ bool AddressSpace::complete(Graphics &device, uint64_t fence) {
 }
 
 bool AddressSpace::close(Graphics &device) {
+    if (lane>=0) {
+        if (!device.clients->revoke(unsigned(lane),root(),false)) return false;
+        lane=-1;
+        if (pending) device.endJob();
+        pending=0;
+    }
     if (pending) {
         if (device.quiesce) {
             if (!device.stop()) return false;

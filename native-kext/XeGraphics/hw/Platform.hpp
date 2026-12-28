@@ -18,7 +18,7 @@ struct Platform {
     GraphicsDiag *diag=nullptr;
     Routes routes;
     IOTimerEventSource *timer=nullptr;
-    uint64_t deadline=0, watched=0;
+    unsigned opening[2]{};
     PowerLease power{};
     DisplayLink display{};
     bool connect(IOService *pci, IOService *accelerator, const XeMMIO &displayIO) {

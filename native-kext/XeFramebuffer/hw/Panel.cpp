@@ -36,10 +36,16 @@ bool Panel::activity() {
         auto v = io.read(psr2);
         if (v == ~0u) return false;
         if (v & enable) io.write(psr2, v & ~enable);
-        if ((io.read(psr2) & enable) || io.read(status2)>>28) return false;
+        if (io.read(psr2)!=(v&~enable)) return false;
+        // Keep ownership across a timeout. A retry must prove idle before
+        // another plane, modeset or power transaction can touch the pipe.
+        if (!io.poll(status2,0xf0000000,0,100)) { ++exitTimeouts; return false; }
         requested = entered = false;
     }
-    return true;
+    // FBC is incompatible with this RGB10 mode. Do not toggle a foreign
+    // compression buffer or restore stale ALPM/DC eligibility on wake.
+    if (io.read(fbc)&enable) { ++compressionBlocks; return false; }
+    return !((io.read(psr)|io.read(psr2))&enable) && !(io.read(status2)>>28);
 }
 bool Panel::idle(const IdleWindow &w) {
     if (pending || !w.psr2Ready || !w.sinkConfigured || !w.fencesDone || !w.clean ||

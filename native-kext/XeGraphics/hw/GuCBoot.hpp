@@ -28,6 +28,7 @@ class GuCBoot {
     bool reserve(Slot, unsigned);
     bool prepare(uint64_t);
 public:
+    Contexts clients;
     GraphicsDiag *diag=nullptr;
 #ifdef KERNEL
     IORegistryEntry *service=nullptr, *nub=nullptr;

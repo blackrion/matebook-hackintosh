@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+#include "Contexts.hpp"
+#include "Counters.hpp"
+#include "../hw/MTL.hpp"
+namespace xe {
+static_assert(Contexts::stride==mtl::ringBytes+mtl::contextBytes);
+static_assert(Contexts::stamp(Contexts::capacity)<=mtl::page);
+void Contexts::bind(XeMMIO m,void *a,uint32_t va,void *p,uint32_t stamps) {
+    io=m;
+    arena=static_cast<uint8_t *>(a);
+    base=va;
+    tokens=static_cast<uint8_t *>(p);
+    pageVA=stamps;
+}
+bool Contexts::send(unsigned i,const uint32_t *msg,unsigned n) {
+    if (!ct || ct->put(msg,n,++sequence)!=CTB::ok) return false;
+    ++slots[i].bells;
+    return true;
+}
+bool Contexts::late(const uint32_t *msg,unsigned n) const {
+    return ((n==2 && msg[0]==0x90004600) || (n==3 && msg[0]==0x90001002)) &&
+        msg[1]>=first && msg[1]<first+capacity && slots[msg[1]-first].state==Quarantined;
+}
+bool Contexts::ack(unsigned i,unsigned mode) {
+    // Only one administrative command outstanding on GT0. Never invalidate
+    // the shared CT on a missing or stale context acknowledgement.
+    for (unsigned retry=0;retry<100;++retry) {
+        uint32_t msg[3]{};
+        unsigned n=0;
+        uint16_t fence=0;
+        auto r=ct->get(msg,3,n,fence);
+        if (r==CTB::empty) { io.delayUS(1); continue; }
+        if (r!=CTB::ok) return false;
+        if (msg[1]!=first+i) {
+            // A late DONE cannot unquarantine or poison another slot.
+            if (late(msg,n)) continue;
+            return false;
+        }
+        return mode==2 ? n==2 && msg[0]==0x90004600 :
+            n==3 && msg[0]==0x90001002 && msg[2]==mode;
+    }
+    return false;
+}
+bool Contexts::start(unsigned i) {
+    auto &s=slots[i];
+    s.state=Quarantined;
+    uint32_t desc=0, engine=s.kind==Compute ? 4:0, id=first+i;
+    if (!mtl::lrc({nullptr,arena+i*stride,0,stride},base+i*stride,s.root,engine,0,0,desc)) return false;
+    s.tail=0;
+    __atomic_store_n(word(i),0,__ATOMIC_RELEASE);
+    uint32_t reg[]={0x20004502,1,id,engine,1,0,0,0,0,0,desc,0};
+    uint32_t policy[]={0x2000100b,id,0x20030001,s.kind==Display?1u:2u,
+                       0x20010001,1000,0x20020001,640000};
+    uint32_t enable[]={0x20001001,id,1};
+    if (!send(i,reg,12) || !send(i,policy,8) || !send(i,enable,3) || !ack(i,1)) return false;
+    s.state=Ready;
+    return true;
+}
+int Contexts::open(uint64_t owner,Kind kind,uint64_t root) {
+    if (!ct || !owner || kind>Compute || !mtl::pte(root,0)) return -1;
+    for (auto &s:slots) if (s.owner==owner && s.kind==kind) return -1;
+    for (unsigned i=0;i<capacity;++i) {
+        auto &s=slots[i];
+        if ((i==0)!=(kind==Display) || s.state!=Free) continue;
+        s.owner=owner;
+        s.root=root;
+        s.kind=kind;
+        return start(i) ? int(i):-1;
+    }
+    ++refused;
+    return -1;
+}
+bool Contexts::submit(unsigned i,uint64_t owner,uint64_t token) {
+    if (!ct || i>=capacity || token>UINT32_MAX) return false;
+    auto &s=slots[i];
+    if (s.owner!=owner || s.state!=Ready || token<=s.last) return false;
+    auto ring=reinterpret_cast<uint32_t *>(arena+i*stride);
+    uint32_t packet[]={0x04000001,0x10400002,pageVA+stamp(i),0,uint32_t(token),0x01000000,0x02800000,0};
+    __builtin_memcpy(ring+s.tail/4,packet,sizeof(packet));
+    s.tail=(s.tail+sizeof(packet))%mtl::ringBytes;
+    __atomic_store_n(ring+(mtl::ringBytes+mtl::page)/4+7,s.tail,__ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t schedule[]={0x20001000,first+i};
+    s.state=Quarantined;
+    if (!send(i,schedule,2)) return false;
+    s.last=uint32_t(token);
+    ++s.submissions;
+    s.state=Running;
+    return true;
+}
+bool Contexts::retire(unsigned i,uint64_t owner,uint64_t token) {
+    if (!ct || i>=capacity) return false;
+    auto &s=slots[i];
+    if (s.owner!=owner || s.state!=Running || token!=s.last ||
+        __atomic_load_n(word(i),__ATOMIC_ACQUIRE)!=token) return false;
+    s.state=Ready;
+    return true;
+}
+bool Contexts::revoke(unsigned i,uint64_t owner,bool fault) {
+    if (i>=capacity || !owner || slots[i].owner!=owner) return false;
+    auto &s=slots[i];
+    if (s.state==Quarantined || (fault && s.state!=Running)) return false;
+    if (fault) graphicsCounters.add(Counters::hang);
+    if (s.state!=Banned && s.state!=Parked) {
+        s.state=Quarantined;
+        // GuC 70 immediate preemption on the guilty context only.
+        uint32_t immediate[]={0x2000100b,first+i,0x20020001,1};
+        if (fault && !send(i,immediate,4)) return false;
+        uint32_t disable[]={0x20001001,first+i,0}, drop[]={0x20004503,first+i};
+        if (!send(i,disable,3) || !ack(i,0) || !send(i,drop,2) || !ack(i,2)) return false;
+    }
+    if (!fault) { s={}; return true; }
+    graphicsCounters.add(Counters::reset);
+    if (s.kind!=Display) graphicsCounters.add(Counters::banned_clients);
+    ++s.resets;
+    s.state=Banned;
+    return s.kind!=Display || start(i);
+}
+bool Contexts::busy() const {
+    for (auto &s:slots) if (s.state==Running || s.state==Quarantined) return true;
+    return false;
+}
+void Contexts::park() {
+    ct=nullptr; // only after verified GT reset
+    for (auto &s:slots) {
+        if (s.state==Ready) s.state=Parked;
+        else if (s.state==Running || s.state==Quarantined) s.state=Banned;
+    }
+}
+bool Contexts::resume(GuCPhysCT &bus) {
+    if (ct || !arena || !tokens) return false;
+    ct=&bus;
+    ct->clients=this;
+    for (unsigned i=0;i<capacity;++i) if (slots[i].state==Parked) {
+        if (!start(i)) return false;
+        ++restored;
+    }
+    return true;
+}
+}

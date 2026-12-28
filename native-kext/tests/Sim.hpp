@@ -6,11 +6,21 @@
 struct Sim {
     std::unordered_map<uint32_t,uint32_t> regs;
     std::vector<uint32_t> writes;
+    uint32_t lut[1024]{};
+    unsigned cursor=0, corrupt=~0u;
     unsigned stuck = 0;
-    static uint32_t read(void *ctx, uint32_t r) { return static_cast<Sim *>(ctx)->regs[r]; }
+    static uint32_t read(void *ctx, uint32_t r) { auto &s=*static_cast<Sim *>(ctx);
+        if (r==0x4a404) {
+            auto v=s.lut[s.cursor&1023];
+            if (s.corrupt==s.cursor) { s.corrupt=~0u; return v^1; }
+            return v;
+        }
+        return s.regs[r]; }
     static void write(void *ctx, uint32_t r, uint32_t v) {
         auto &s = *static_cast<Sim *>(ctx);
         s.writes.push_back(r);
+        if (r==0x4a400) s.cursor=v&1023;
+        if (r==0x4a404) s.lut[s.cursor++&1023]=v;
         // Tile enable is R/W, pending tile and leaf identities are W1C.
         if (r == 0x190008) {
             s.regs[r] = (s.regs[r] & ~v & 0x7fffffff) | (v & 0x80000000);

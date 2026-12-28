@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Clients.hpp"
+#include "Contexts.hpp"
 #include "Recovery.hpp"
 #include "Scheduler.hpp"
 #include "../hw/PowerMgmt.hpp"
@@ -23,6 +24,7 @@ struct Boot {
     bool (*safeToFree)(void *) = nullptr;
     GuCPhysCT **primary=nullptr;
     uint32_t copyGGTT=0;
+    Contexts *clients=nullptr;
 };
 // Supplied by the trusted PCI owner. Pages and CT callbacks live until
 // the boot lease is dropped. Media GuC is outside the GT0 CT namespace.
@@ -53,12 +55,14 @@ class Graphics {
     bool (*safe)(void *) = nullptr;
     bool awake = false;
     uint64_t nextToken = 1;
+    unsigned jobs=0;
     friend class AddressSpace;
 public:
+    Contexts *clients=nullptr;
     GuCTransport guc, compute, copy;
     explicit Graphics(XeMMIO m,Recovery::Role r=Recovery::Application)
         : client(recovery.open(r)), role(r), io(m), wake(m) {}
-    // Called exactly once for each newly admitted Family2 shared owner.
+    // Standalone bootstrap transport. Family2 uses dedicated address spaces.
     bool connect(Recovery::Role r) {
         if (!ready() || !recovery.close(client)) return false;
         role=r;
@@ -77,7 +81,7 @@ public:
     bool ready() const { return awake && (!lease.onOrdinal || online) && guc.state() == GuCTransport::ready; }
 };
 
-// One shared owner, one registered context, one pending buffer.
+// One pending buffer per independent address space.
 // Physical backing and completion events belong to the device adapter.
 struct SubmissionPage {
     uint32_t id;
@@ -102,7 +106,11 @@ class AddressSpace {
     bool schedule(Graphics &,uint32_t,uint64_t);
     bool unbind(Mapping &);
 public:
-    explicit AddressSpace(uint64_t root) : pt(root) {}
+    int lane=-1;
+    bool display=false, dedicated=false;
+    uint64_t watchdogNS=0;
+    uint64_t inFlight() const { return pending ? token:0; }
+    explicit AddressSpace(uint64_t root,bool isolated=false) : pt(root),dedicated(isolated) {}
     bool open(unsigned type) { return pt.tables() && session.open(type); }
     bool bind(uint64_t address, uint64_t backing, uint32_t bytes, uint32_t &id);
     bool importPages(uint64_t address, uint32_t bytes, void *, uint64_t (*)(void *, unsigned), uint32_t &);
