@@ -11,6 +11,14 @@
 	<string>FLMHPlatformNative</string>
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>OSBundleCompatibleVersion</key>
+	<string>0.1.0</string>
+	<key>OSBundleRequired</key>
+	<string>Root</string>
 	<key>CFBundleVersion</key>
 	<string>0.1.0</string>
 	<key>IOKitPersonalities</key>

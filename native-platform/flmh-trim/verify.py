@@ -67,6 +67,36 @@ def compare_slots(kernel, binary, cls, begin, defined):
         require(target and any(defined.get(n) == target for n in overrides), f"wrong override slot {index}: {expected} {target}")
 
 
+def check_module(binary, defined, reloc):
+    sections = {(seg, name): (int(addr, 16), int(size, 16), int(offset))
+                for name, seg, addr, size, offset in re.findall(
+                    r"sectname (\S+)\s+segname (\S+)\s+addr (\S+)\s+size (\S+)\s+offset (\d+)",
+                    run("otool", "-l", binary))}
+    image = binary.read_bytes()
+    text, length, code_offset = sections["__TEXT", "__text"]
+    require(code_offset + length <= len(image), "truncated __text")
+    _, size, offset = sections.get(("__DATA", "__mod_init_func"), (0, 0, 0))
+    require(size >= 8 and size % 8 == 0 and offset + size <= len(image),
+            "missing or invalid __DATA,__mod_init_func")
+    data, size, offset = sections["__DATA", "__data"]
+    info = defined.get("_kmod_info")
+    # mach/kmod.h kmod_info_64_v1_t is packed to 4 bytes, including its pointer fields.
+    require(info is not None and data <= info and info + 196 <= data + size, "invalid _kmod_info")
+    for field, delta in (("kmodStart", 180), ("kmodStop", 188)):
+        addr = info + delta
+        target, = struct.unpack_from("<Q", image, offset + addr - data)
+        require(target and text <= target < text + length and target == defined.get("_" + field)
+                and addr in reloc, f"invalid _kmod_info entry {field}")
+
+    plist = plistlib.loads((binary.parents[1]/"Info.plist").read_bytes())
+    version = plist.get("CFBundleVersion")
+    require(isinstance(version, str) and version, "invalid CFBundleVersion")
+    for key, expected in (("CFBundleInfoDictionaryVersion", "6.0"),
+                          ("CFBundleShortVersionString", version),
+                          ("OSBundleCompatibleVersion", version), ("OSBundleRequired", "Root")):
+        require(plist.get(key) == expected, f"invalid {key}")
+
+
 def verify(binary, mode):
     header = struct.unpack_from("<4I", binary.read_bytes())
     require(header[:2] == (0xfeedfacf, 0x1000007) and header[3] == 11, "wrong Mach-O")
@@ -82,6 +112,7 @@ def verify(binary, mode):
     slots = set(range(begin, end, 8))
     reloc = {int(a, 16) for a in re.findall(
         r"^([0-9a-f]+) False .*? UNSIGND False", run("otool", "-rv", binary), re.M)}
+    check_module(binary, defined, reloc)
     require(slots and slots <= reloc and end not in reloc, "missing vtable relocation")
     require(len(slots) == 266 and len(imports) == (288, 309)[mode], f"unexpected ABI counts {len(imports)} {len(slots)}")
     kit = os.environ.get("FLMH_OFFLINE_KDK", "/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk")
@@ -94,6 +125,14 @@ def verify(binary, mode):
                 "START=0 stub mismatch")
     kdk_check(Path(kit), imports, binary, mode)
     compare_slots(Path(kit)/"System/Library/Kernels/kernel", binary, cls, begin, defined)
+    if mode:
+        kc = "/System/Library/KernelCollections/BootKernelExtensions.kc"
+        bundle = binary.parents[2].resolve()
+        # --repository expects a directory and can return 0 without reading a KC file.
+        # Use --boot-path to require actual symbol resolution from this collection.
+        report = run("kmutil", "libraries", "--boot-path", kc, "--bundle-path", bundle, "--unsupported")
+        resolved = set(re.findall(r"^\s*(\S+) in " + re.escape(kc) + ":", report, re.M))
+        require(imports <= resolved, f"missing BootKC symbols {sorted(imports - resolved)}")
     print(f"START={mode} MH_KEXT_BUNDLE imports={len(imports)} slots={len(slots)} pure=0 "
           f"KDK=25G342 verified")
 

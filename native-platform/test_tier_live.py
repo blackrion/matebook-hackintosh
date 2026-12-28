@@ -86,6 +86,28 @@ class TierLive(unittest.TestCase):
         self.root["IORegistryEntryChildren"].pop()
         self.assertFalse(self.report()["checks"]["ssdt_health"]["ok"])
 
+    def test_gpu_without_dispatch_mask(self):
+        counters = b"page faults 0 GT resets 0 GuC context resets 0 watchdog 0 CAT errors 0"
+        with patch.object(live, "run", return_value=counters):
+            self.gpu = live.gpu_sample()
+        self.assertEqual(self.gpu, dict.fromkeys(
+            ("page_faults", "gt_resets", "context_resets", "watchdog", "cat_errors"), 0))
+        report = self.report()
+        self.assertEqual(report["status"], "PASS")
+        self.assertNotIn("dispatch_mask", report["checks"]["gpu_faults"]["after"])
+        self.assertEqual(self.report(dispatch_mask=0)["status"], "FAIL")
+        for key in self.gpu:
+            missing = self.gpu.copy()
+            del missing[key]
+            with self.subTest(key=key):
+                self.assertEqual(live.evaluate(self.loaded, self.root, missing, missing)["status"], "FAIL")
+
+    def test_gpu_dispatch_mask_must_stay_readable_and_stable(self):
+        self.assertEqual(self.report(dispatch_mask=1)["status"], "FAIL")
+        after = self.gpu.copy()
+        del after["dispatch_mask"]
+        self.assertEqual(live.evaluate(self.loaded, self.root, self.gpu, after)["status"], "FAIL")
+
     def test_gpu_delta_or_unreadable(self):
         self.assertEqual(self.report(page_faults=1)["status"], "FAIL")
         self.gpu.clear()

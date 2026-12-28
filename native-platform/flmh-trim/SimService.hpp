@@ -6,7 +6,6 @@
 #include "Hardware.hpp"
 #define OSDeclareDefaultStructors(name)
 #define OSDefineMetaClassAndStructors(name, base)
-#define KMOD_EXPLICIT_DECL(id, version, start, stop)
 #define OSDynamicCast(type, obj) dynamic_cast<type *>(obj)
 using IOReturn = int;
 using UInt32 = unsigned;

@@ -5,6 +5,7 @@
 static_assert(FLMH_NATIVE_ALLOW_START == 0 || FLMH_NATIVE_ALLOW_START == 1);
 #ifdef KERNEL
 #include <IOKit/IOService.h>
+#include <mach/kmod.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <libkern/c++/OSBoolean.h>
@@ -164,6 +165,10 @@ public:
 #endif
 };
 OSDefineMetaClassAndStructors(FLMHPlatformNative, IOService)
+#ifdef KERNEL
 extern "C" {
-KMOD_EXPLICIT_DECL(org.hacktion.FLMHPlatformNative, "0.1.0", nullptr, nullptr)
+__attribute__((visibility("hidden"))) kern_return_t kmodStart(kmod_info_t *, void *) { return KERN_SUCCESS; }
+__attribute__((visibility("hidden"))) kern_return_t kmodStop(kmod_info_t *, void *) { return KERN_SUCCESS; }
+KMOD_EXPLICIT_DECL(org.hacktion.FLMHPlatformNative, "0.1.0", kmodStart, kmodStop)
 }
+#endif

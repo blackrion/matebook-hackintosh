@@ -15,7 +15,8 @@ CORE = {"AppleSmartBattery", "AppleUSBXHCIPCI", "AppleBacklightDisplay",
 LEGACY = re.compile(r"(?:^|\.)(?:VoodooI2C\w*|VoodooInput|VoodooPS2\w*|voodoo\.driver\.PS2\w*)(?:\.|$)", re.I)
 COUNTERS = {"page_faults": r"page faults (\d+)", "gt_resets": r"GT resets (\d+)",
             "context_resets": r"GuC context resets (\d+)", "watchdog": r"watchdog (\d+)",
-            "cat_errors": r"CAT errors (\d+)", "dispatch_mask": r"mtl_dispatch 1 faults (0x[\da-fA-F]+)"}
+            "cat_errors": r"CAT errors (\d+)", "dispatch_mask": r"mtl_dispatch 1 faults (0x[\da-fA-F]+)\b"}
+REQUIRED_COUNTERS = COUNTERS.keys() - {"dispatch_mask"}
 
 
 # Published MT2 Feature responses on 25G342 (D3, D0, A1, D9, 7F).
@@ -32,8 +33,10 @@ def run(*args):
 
 def gpu_sample():
     try:
-        raw = run("/usr/sbin/sysctl", "-n", "debug.intelxe.stats", "debug.intelxe.waitlat_stats").decode()
+        raw = run("/usr/sbin/sysctl", "-i", "-n", "debug.intelxe.stats", "debug.intelxe.waitlat_stats").decode()
     except (OSError, subprocess.SubprocessError):
+        return {}
+    if "mtl_dispatch 1 faults" in raw and not re.search(COUNTERS["dispatch_mask"], raw):
         return {}
     return {name: int(match[1], 0) for name, pattern in COUNTERS.items()
             if (match := re.search(pattern, raw))}
@@ -99,7 +102,7 @@ def evaluate(loaded, root, before, after):
     missing = sorted({"io.github.yusufklncc.IntelXe", "io.github.yusufklncc.IntelXeFB"} - bundles)
     services = sorted({"IntelXe", "IntelXeFramebuffer"} - classes)
     check("graphics", not missing and not services, "恢复现役图形驱动和依赖。", missing=missing, services_missing=services)
-    check("gpu_faults", before.keys() == COUNTERS.keys() and before == after,
+    check("gpu_faults", REQUIRED_COUNTERS <= before.keys() and before == after,
           "检查 IntelXe 计数器是否可读、重置或新增故障，异常时回原盘。", before=before, after=after)
     status = "PASS" if all(c["ok"] for c in checks.values()) else "FAIL"
     return dict(status="LEGACY_BOOT_DETECTED" if legacy else status, checks=checks)
