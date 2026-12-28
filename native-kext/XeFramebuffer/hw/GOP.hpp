@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "../core/Display.hpp"
+#include "../core/Modes.hpp"
 #include "../../XeGraphics/hw/Hardware.hpp"
 namespace xe {
 // Pipe A, primary plane. See Panel.cpp and IntelXeFB/IntelXeFB.cpp.
@@ -34,14 +34,15 @@ struct GOP {
         out = a;
         return true;
     }
-    bool native() const {
+    bool native(Scanout mode={1,1}) const {
         using M = PanelMode;
         return h == ((M::hTotal-1)<<16 | (M::width-1)) &&
-               v == ((M::vTotal-1)<<16 | (M::height-1)) &&
+               mode.matches(v,ctl) &&
                size == ((M::height-1)<<16 | (M::width-1)) && !pos && !offset &&
-               (ddi & 0xff70000e) == 0x8a100006 && (misc & 0xfc) == 0x20 &&
-               (ctl & ((31u<<23)|(1u<<20))) == ((2u<<24)|(1u<<20));
+               (ddi & 0xff70000e) == 0x8a100006 && (misc & 0xfc) == 0x20;
     }
+    // Both layouts use four bytes per pixel on the same 10-bit SST link.
+    bool startup() const { return native() || native({1,0}); }
     bool present(volatile uint64_t *gsm) const {
         const auto end=uint64_t(surface)+uint64_t(stride)*64*PanelMode::height;
         if (!gsm || !stride || end>(1ull<<32)) return false;
@@ -54,7 +55,7 @@ struct GOP {
     // Only flat linear GGTT can be exposed through the CPU aperture.
     bool linear(uint64_t length) const {
         constexpr unsigned bytes = PanelMode::width * 4 * PanelMode::height;
-        return native() && !(ctl & ((7u<<10)|(1u<<9))) &&
+        return startup() && !(ctl & ((7u<<10)|(1u<<9))) &&
                stride == PanelMode::width*4/64 && uint64_t(surface)+bytes <= length;
     }
 };

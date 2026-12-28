@@ -82,7 +82,7 @@ class Image:
         for key, expected in (("CFBundleInfoDictionaryVersion", "6.0"),
                               ("CFBundleShortVersionString", version),
                               ("OSBundleCompatibleVersion", version),
-                              ("OSBundleRequired", "Root")):
+                              ("OSBundleRequired", None)):
             require(info.get(key) == expected, f"{self.path}: expected {key}={expected}")
         print(f"{self.path.name}: _kmod_info start/stop, __mod_init_func and plist verified")
 
@@ -340,7 +340,7 @@ def main():
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x2b0)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x2c0)],
     }.items():
         if staged:
             bundle = staged / (name + ".kext/Contents")
@@ -450,6 +450,12 @@ def main():
                     0x90: "4freeEv",
                     0x6c0: "20callPlatformFunctionEPKcbPvS2_S2_S2_",
                     0x7e8: "13setPowerStateEmP9IOService",
+                    0x9b8: "16enableControllerEv",
+                    0xa10: "21getStartupDisplayModeEPiS0_",
+                    0xa20: "13setGammaTableEjjjPv",
+                    0xa30: "12getAttributeEjPm",
+                    0xa38: "27getTimingInfoForDisplayModeEiP19IOTimingInformation",
+                    0xa50: "18getConnectionCountEv",
                     0xa28: "12setAttributeEjm",
                     0xac0: "13hasDDCConnectEi",
                     0xac8: "11getDDCBlockEijjjPhPy",

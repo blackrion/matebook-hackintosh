@@ -30,7 +30,8 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
 cat >>"$tmp/REVIEW.txt" <<'LIST'
-Phase B3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
+Phase B4 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
+[x] 两个 Kext 均依赖 SystemKC，逐符号见 *.imports.tsv。禁止按 BootKC-only 注入。
 [x] 包检查核对 START 隔离、KDK 符号和虚表。仅隔离版内嵌已核对 SHA-256 的 70.53.0 CSS。
 [x] 接管代码已移除两项外部 Lease 请求。仿真验证启动 GOP 保护、双 GT Forcewake、SLPC、
     CT、16 资源时间戳批提交、三路事件戳、120 帧三缓冲锁存、HPD、CCS 隔离与重放。
@@ -66,6 +67,8 @@ Phase B3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=
     不改内置引导、Windows EFI、NVRAM、系统封印或安全策略。
 [ ] 手动测试时先核实加载的两个 Kext 与插件身份，再核实类型 5/6/8、事件退休与回收。
 [ ] 核对内屏 2880×1920、标称 120 Hz、10-bit、VBlank、AGDC、跨进程 Tile4。
+[ ] 60 Hz 为推导候选。切换只校验已锁存的时序和格式，未实现主动变更 VTOTAL 或转换 GOP。
+    仅 120 Hz RGB10 接受新 Tile4 提交。Gamma 仅在 Blank 暂存，实际应用依赖面板恢复。
 [ ] 核对 EDO142 EDID、XePanelStep7D55V1 链路所有者、PSR2 退出、暗屏恢复 LUT/CTM、
     新帧锁存与背光顺序。AUX、CR/EQ 和 50 轮睡醒仅仿真。现役服务的 Metal/握手结果不能签收新驱动。
 [ ] 记录故障计数、真实锁存和唤醒恢复。黑屏、超时、故障增加或回滚失败即停止测试。

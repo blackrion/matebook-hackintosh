@@ -27,17 +27,45 @@ def verify_collections(bundle, binary):
         ["kmutil", "libraries", "--boot-path", boot, "--bundle-path", bundle.resolve(),
          "--unsupported"], text=True)
     imports = set(subprocess.check_output(["nm", "-ju", binary], text=True).split())
-    resolved = [set(re.findall(r"^\s*(\S+) in " + re.escape(str(path)) + ":", report, re.M))
-                for path in (boot, system)]
-    missing = imports - resolved[0] - resolved[1]
-    if missing or not (imports & resolved[0]):
+    libraries = info(bundle)["OSBundleLibraries"]
+    owners = {
+        "com.apple.iokit.IOPCIFamily": boot,
+        "com.apple.iokit.IOSurface": boot,
+        "com.apple.kpi.iokit": boot,
+        "com.apple.kpi.libkern": boot,
+        "com.apple.kpi.mach": boot,
+        "com.apple.iokit.IOGraphicsFamily": system,
+        "com.apple.iokit.IOAcceleratorFamily2": system,
+        "com.apple.AppleGraphicsDeviceControl": system,
+    }
+    resolved = {}
+    for symbol, path, provider, version in re.findall(
+            r"^\s*(\S+) in (\S+): (\S+) \(([^)]+)\)", report, re.M):
+        if symbol not in imports:
+            continue
+        if (symbol in resolved or owners.get(provider) != Path(path)
+                or libraries.get(provider) != version):
+            sys.exit(f"{binary.name} ambiguous or unexpected import: {symbol} {path} {provider} {version}")
+        resolved[symbol] = ("BootKC" if Path(path) == boot else "SystemKC", provider, version)
+    missing = imports - resolved.keys()
+    if missing:
         sys.exit(f"{binary.name} incomplete kernel collection resolution: {sorted(missing)}")
-    print(f"{binary.name} BootKC={len(imports & resolved[0])} "
-          f"SystemKC={len(imports - resolved[0])} total={len(imports)}")
+    required = ({"com.apple.iokit.IOAcceleratorFamily2", "com.apple.iokit.IOSurface"}
+                if binary.name == "XeGraphics" else
+                {"com.apple.iokit.IOGraphicsFamily", "com.apple.AppleGraphicsDeviceControl"})
+    required.add("com.apple.iokit.IOPCIFamily")
+    if not required.issubset({v[1] for v in resolved.values()}) or "OSBundleRequired" in info(bundle):
+        sys.exit(f"{binary.name} invalid 25G342 provider set or early boot declaration")
+    rows = ["collection\tprovider\tversion\tsymbol"]
+    rows.extend("\t".join((*resolved[key], key)) for key in sorted(resolved))
+    (stage / (binary.name + ".imports.tsv")).write_text("\n".join(rows) + "\n")
+    early = sum(v[0] == "BootKC" for v in resolved.values())
+    print(f"{binary.name} BootKC={early} SystemKC={len(imports)-early} total={len(imports)} "
+          "BootKC-only=NO")
 
 
 shared = ["IOGraphicsFamily", "IOPCIFamily"] + [
-    "System.kext/PlugIns/" + n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
+    "System.kext/PlugIns/" + n for n in ("Mach", "IOKit", "Libkern")]
 for name, providers in {
     "XeGraphics": shared + ["IOAcceleratorFamily2", "IOSurface"],
     "XeFramebuffer": shared + ["AppleGraphicsControl.kext/Contents/PlugIns/AppleGraphicsDeviceControl"],
@@ -76,10 +104,10 @@ for name, providers in {
             if any(key in image for key in (b"XeBootLeaseMTL7D55V1", b"XePowerLeaseMTL7D55V1")):
                 sys.exit("Unexpected external boot or power handoff")
             manifest = Path("../intelxe-mtl/firmware/probe-guc.sha256").read_text()
-            expected, = [line.split()[0] for line in manifest.splitlines() if "i915/mtl_guc_70.bin" in line]
+            css_digest, = [line.split()[0] for line in manifest.splitlines() if "i915/mtl_guc_70.bin" in line]
             header = bytes.fromhex("06000000e1000000")
             locations = (i for i in range(len(image)) if image.startswith(header, i))
-            copies = sum(hashlib.sha256(image[i:i+320320]).hexdigest() == expected for i in locations)
+            copies = sum(hashlib.sha256(image[i:i+320320]).hexdigest() == css_digest for i in locations)
             if copies != int(mode):
                 sys.exit("GuC 70.53.0 CSS digest or START isolation mismatch")
         if any(field.encode() + b"\0" not in image for field in fields.split()):
@@ -88,7 +116,7 @@ for name, providers in {
             diag = ("pci_command pci_pmcsr_before pci_pmcsr gmd_id fw_gt0_ok fw_gt1_ok "
                     "guc_stage ggtt_ok irq_mode wake_count" if name == "XeGraphics" else
                     "graphics_bound gop_base_hi gop_base_lo gop_width gop_height gop_stride "
-                    "bpc vbl_enabled pipe_active")
+                    "bpc mode_id depth_index pixel_format refresh_hz vbl_enabled pipe_active")
             for key in [name + "Diag", "step", "failure", *diag.split()]:
                 if key.encode() + b"\0" not in image:
                     sys.exit(f"{name} missing diagnostic {key}")

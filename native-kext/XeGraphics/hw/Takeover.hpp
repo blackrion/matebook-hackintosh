@@ -11,7 +11,7 @@ struct Takeover {
     uint64_t first=0, end=0;
     Window window{};
     bool choose(const GOP &g, volatile uint64_t *gsm, uint64_t aperture) {
-        if (!gsm || window.gsm || !g.native() || g.live!=g.surface ||
+        if (!gsm || window.gsm || !g.startup() || g.live!=g.surface ||
             (g.surface&4095) || (g.ctl&((7u<<10)|(1u<<9))) ||
             g.stride<PanelMode::width/16 || g.stride>4095) return false;
         first=g.surface;

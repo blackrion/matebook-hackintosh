@@ -17,7 +17,7 @@ struct Diagnostic {
 #ifdef KERNEL
     template<class Record>
     static void publish(const Record &record, IORegistryEntry *owner, IORegistryEntry *pci) {
-        OSDictionary *d=OSDictionary::withCapacity(14);
+        OSDictionary *d=OSDictionary::withCapacity(16);
         if (!d) return;
         bool ok=true;
         record.fields([&](const char *key,uint64_t value) {
@@ -48,11 +48,14 @@ struct alignas(8) GraphicsDiag : Diagnostic {
 struct FrameDiag : Diagnostic {
     static constexpr auto name="XeFramebufferDiag";
     bool bound=false, vbl=false, active=false;
+    uint32_t mode=0,depth=0,format=0,refresh=0;
     uint32_t base=0,width=0,height=0,stride=0,bpc=0;
     template<class Emit> void fields(Emit emit) const {
         emit("step",step); emit("failure",failure); emit("graphics_bound",bound);
         emit("gop_base_hi",0); emit("gop_base_lo",base); emit("gop_width",width);
         emit("gop_height",height); emit("gop_stride",stride); emit("bpc",bpc);
+        emit("mode_id",mode); emit("depth_index",depth); emit("pixel_format",format);
+        emit("refresh_hz",refresh);
         emit("vbl_enabled",vbl); emit("pipe_active",active);
     }
 };

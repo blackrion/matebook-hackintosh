@@ -270,7 +270,7 @@ int main() {
     xe::FrameDiag fb;
     fb.mark(xe::Diagnostic::Online);
     fb.fields(capture);
-    assert(fields.size()==11 && fields.at("step")==9 && !fields.at("graphics_bound"));
+    assert(fields.size()==15 && fields.at("step")==9 && !fields.at("graphics_bound"));
     assert(xe::validBAR(0x1000000,4096,1<<24,false));
     assert(!xe::validBAR(0x1000000,0,1<<24,false));
     assert(!xe::validBAR(0x1000000,4096,1<<23,false));

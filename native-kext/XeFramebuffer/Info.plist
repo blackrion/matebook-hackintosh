@@ -32,8 +32,6 @@
 	</dict>
 	<key>OSBundleCompatibleVersion</key>
 	<string>0.1.0</string>
-	<key>OSBundleRequired</key>
-	<string>Root</string>
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.AppleGraphicsDeviceControl</key>
@@ -42,8 +40,6 @@
 		<string>2.9</string>
 		<key>com.apple.iokit.IOGraphicsFamily</key>
 		<string>600</string>
-		<key>com.apple.kpi.bsd</key>
-		<string>25.6.0</string>
 		<key>com.apple.kpi.iokit</key>
 		<string>25.6.0</string>
 		<key>com.apple.kpi.libkern</key>

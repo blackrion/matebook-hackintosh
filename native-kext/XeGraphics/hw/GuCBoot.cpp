@@ -126,7 +126,7 @@ uint64_t GuCBoot::stage(uint64_t pml4,uint64_t token,Recovery::Engine engine) {
     return 1000000;
 }
 bool GuCBoot::protect(const GOP &g) {
-    if (!memory.alloc || active || !g.native() || !g.stride || g.surface!=g.live) return false;
+    if (!memory.alloc || active || !g.startup() || !g.stride || g.surface!=g.live) return false;
     color=io.read(0x701cc);
     if (color==~0u) return false;
     original=g;

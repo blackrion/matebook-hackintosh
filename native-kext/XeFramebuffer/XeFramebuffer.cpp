@@ -58,6 +58,18 @@ class XeFramebuffer final : public IOFramebuffer {
     Completion complete = nullptr;
     void *completionContext = nullptr;
     using Mode = xe::PanelMode;
+    using Scanout = xe::Scanout;
+    void record(Scanout mode) {
+        diag.mode=mode.id;
+        diag.depth=mode.depth;
+        diag.format=mode.format();
+        diag.refresh=mode.hz();
+        diag.bpc=mode.bits();
+    }
+    bool latched(Scanout mode) const {
+        xe::GOP g{};
+        return xe::GOP::probe(xe::DisplayRead::from(registers),g) && g.native(mode);
+    }
     void unwind() {
         Guard guard(lock);
         vbl.clear();
@@ -112,7 +124,7 @@ public:
         diag.width=Mode::width;
         diag.height=Mode::height;
         diag.stride=gop.stride*64;
-        diag.bpc=10;
+        record({1,unsigned(gop.native())});
         diag.active=true;
         diag.mark(D::GGTT);
         auto gsm=bar.gsm();
@@ -220,6 +232,7 @@ public:
             auto provider=fb->getProvider();
             if (!provider || provider->callPlatformFunction("XePanelStep7D55V1",false,fb,&step,&image,nullptr)
                                 !=kIOReturnSuccess) return false;
+            if (step==Power::FreshLatch && !fb->latched({fb->diag.mode,fb->diag.depth})) return false;
             if (fb->opened && step==Power::Dark) fb->handleEvent(kIOFBNotifyDidPowerOff);
             return true;
         }});
@@ -269,8 +282,17 @@ public:
         return ok ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override {
-        if (id != 1 || depth) return kIOReturnUnsupported;
-        return pipe ? kIOReturnSuccess : kIOReturnNotReady;
+        Scanout next{unsigned(id),unsigned(depth)};
+        if (!next.valid()) return kIOReturnUnsupportedMode;
+        if (!lock) return kIOReturnNotReady;
+        Guard guard(lock);
+        if (!pipe || !pipe->power.running()) return kIOReturnNotReady;
+        if (!pipe->idle() || complete) return kIOReturnBusy;
+        // Never reinterpret a live GOP surface or claim an unlatched timing.
+        if (!latched(next)) return kIOReturnNotReady;
+        record(next);
+        report();
+        return kIOReturnSuccess;
     }
     xe::Transaction *transactions() const { return pipe; }
     // Serialized by the display owner with producer and IRQ callbacks.
@@ -288,7 +310,7 @@ public:
         xe::GOP shared{}, local{};
         if (!xe::GOP::probe(*static_cast<const xe::DisplayRead *>(d),shared) ||
             !xe::GOP::probe(xe::DisplayRead::from(registers),local) ||
-            !shared.native() || __builtin_memcmp(&shared,&local,sizeof(local)) ||
+            !shared.startup() || __builtin_memcmp(&shared,&local,sizeof(local)) ||
             !connectDisplay(*static_cast<Family *>(b))) return kIOReturnNotReady;
         setProperty("XeGOPProbeV1",&shared,sizeof(shared));
         *static_cast<DisplayLink *>(c) = {this,
@@ -346,45 +368,92 @@ public:
             return nullptr;
         return IODeviceMemory::withSubRange(mem,gop.surface,Mode::width*4*Mode::height);
     }
-    const char *getPixelFormats() override { return "--BBBBBBBBBBGGGGGGGGGGRRRRRRRRRR\0"; }
-    IOItemCount getDisplayModeCount() override { return 1; }
+    IOItemCount getConnectionCount() override { return 1; }
+    IOReturn enableController() override {
+        if (!lock) return kIOReturnNotReady;
+        Guard guard(lock);
+        return pipe && latched({diag.mode,diag.depth}) ? kIOReturnSuccess : kIOReturnNotReady;
+    }
+    IOReturn getAttribute(IOSelect attr, uintptr_t *value) override {
+        if (!value) return kIOReturnBadArgument;
+        if (attr!=kIOPowerAttribute && attr!=kIODriverPowerAttribute)
+            return IOFramebuffer::getAttribute(attr,value);
+        if (!lock) return kIOReturnNotReady;
+        Guard guard(lock);
+        if (!pipe) return kIOReturnNotReady;
+        *value=pipe->power.current();
+        return kIOReturnSuccess;
+    }
+    IOReturn setGammaTable(UInt32 channels, UInt32 count, UInt32 bits, void *data) override {
+        if (!data || channels!=3 || count!=1024 || bits!=16) return kIOReturnBadArgument;
+        if (!lock) return kIOReturnNotReady;
+        Guard guard(lock);
+        if (!pipe || !pipe->idle() || pipe->power.current()!=xe::DisplayPower::Blank)
+            return kIOReturnNotReady;
+        return pipe->power.updateGamma(data) ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    const char *getPixelFormats() override { return Scanout::formats; }
+    IOItemCount getDisplayModeCount() override { return Scanout::count; }
     IOReturn getDisplayModes(IODisplayModeID *out) override {
         if (!out) return kIOReturnBadArgument;
-        out[0] = 1;
+        for (unsigned i=0;i<Scanout::count;++i) out[i]=IODisplayModeID(i+1);
         return kIOReturnSuccess;
     }
     IOReturn getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *out) override {
-        if (!out || id != 1) return kIOReturnBadArgument;
-        *out = {};
-        out->flags = kDisplayModeValidFlag | kDisplayModeDefaultFlag;
-        out->nominalWidth = Mode::width;
-        out->nominalHeight = Mode::height;
-        out->refreshRate = (Mode::clockHz << 16) / (Mode::hTotal * Mode::vTotal);
+        Scanout mode{unsigned(id),0};
+        if (!out || !mode.valid()) return kIOReturnBadArgument;
+        *out={};
+        out->flags=kDisplayModeValidFlag | (id==1 ? kDisplayModeDefaultFlag|kDisplayModeSafeFlag : 0);
+        out->nominalWidth=Mode::width;
+        out->nominalHeight=Mode::height;
+        out->imageWidth=300;
+        out->imageHeight=200;
+        out->maxDepthIndex=1;
+        out->refreshRate=mode.hz()<<16;
+        return kIOReturnSuccess;
+    }
+    IOReturn getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *out) override {
+        Scanout mode{unsigned(id),0};
+        if (!out || !mode.valid()) return kIOReturnBadArgument;
+        *out={};
+        out->appleTimingID=kIOTimingIDInvalid;
+        out->flags=kIODetailedTimingValid;
+        mode.timing(out->detailedInfo.v2);
         return kIOReturnSuccess;
     }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID id, IOIndex depth) override {
-        return id == 1 && !depth ? 1 : 0;
+        return Scanout{unsigned(id),unsigned(depth)}.valid() ? 1ull<<depth : 0;
     }
     IOReturn getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *out) override {
-        if (!out || id != 1 || depth || aperture != kIOFBSystemAperture) return kIOReturnBadArgument;
-        *out = {};
-        out->activeWidth = Mode::width;
-        out->activeHeight = Mode::height;
-        out->bytesPerRow = Mode{}.pitch;
-        out->bytesPerPlane = out->bytesPerRow * Mode::height;
-        out->pixelType = kIORGBDirectPixels;
-        out->bitsPerPixel = 32;
-        out->componentCount = 3;
-        out->bitsPerComponent = 10;
-        for (unsigned i = 0; i < 3; ++i) out->componentMasks[i] = 1023u << (10*i);
-        __builtin_memcpy(out->pixelFormat, getPixelFormats(), 33);
+        Scanout mode{unsigned(id),unsigned(depth)};
+        if (!out || !mode.valid() || aperture!=kIOFBSystemAperture) return kIOReturnBadArgument;
+        *out={};
+        out->activeWidth=Mode::width;
+        out->activeHeight=Mode::height;
+        out->bytesPerRow=Mode{}.pitch;
+        out->bytesPerPlane=out->bytesPerRow*Mode::height;
+        out->pixelType=kIORGBDirectPixels;
+        out->bitsPerPixel=32;
+        out->componentCount=3;
+        out->bitsPerComponent=mode.bits();
+        for (unsigned i=0;i<3;++i) out->componentMasks[i]=mode.mask(i);
+        __builtin_memcpy(out->pixelFormat,Scanout::formats+33*depth,33);
+        return kIOReturnSuccess;
+    }
+    IOReturn getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth) override {
+        if (!id || !depth) return kIOReturnBadArgument;
+        *id=1;
+        *depth=1;
         return kIOReturnSuccess;
     }
     IOReturn getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth) override {
-        if (!id || !depth || !pipe) return kIOReturnNotReady;
-        *id = 1;
-        *depth = 0;
+        if (!id || !depth) return kIOReturnBadArgument;
+        if (!lock) return kIOReturnNotReady;
+        Guard guard(lock);
+        if (!pipe) return kIOReturnNotReady;
+        *id=IODisplayModeID(diag.mode);
+        *depth=IOIndex(diag.depth);
         return kIOReturnSuccess;
     }
 };
@@ -395,7 +464,7 @@ OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,
                                       Completion callback, void *ctx, bool dpt) {
     Guard held(lock);
-    if (!pipe || !pipe->power.running() || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard, dpt)) return false;
+    if (diag.mode!=1 || diag.depth!=1 || !pipe || !pipe->power.running() || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard, dpt)) return false;
     complete = callback;
     completionContext = ctx;
     return true;

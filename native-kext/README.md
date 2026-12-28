@@ -1,5 +1,69 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## Phase B4 Tier 3 准备 · 25G342 加载边界与面板协商
+
+**尚不可冷启签收。** 两个新模块都直接引用 SystemKC 符号，不能按仅有 BootKC 的条件预链接。
+去掉 `OSBundleRequired=Root` 只纠正启动声明，不能把图形族移到 BootKC，也不能证明
+OpenCore 能注入这两个模块。下面是本机 x86_64 的静态解析结果，未加载新模块。
+
+| 模块 | BootKC | SystemKC | kmutil 未列出 | nm 导入总数 | OSBundleRequired |
+| --- | ---: | ---: | ---: | ---: | --- |
+| IntelXe 0.1.8 | 462 | 0 | 2 | 464 | Root |
+| IntelXeFB 0.1.8 | 369 | 86 | 5 | 460 | 无 |
+| XeGraphics START=0 | 344 | 377 | 0 | 721 | 无 |
+| XeGraphics START=1 | 358 | 386 | 0 | 744 | 无 |
+| XeFramebuffer START=0 | 300 | 95 | 0 | 395 | 无 |
+| XeFramebuffer START=1 | 313 | 97 | 0 | 410 | 无 |
+
+备份只有 IntelXe。IntelXeFB 取自本机扩展目录。两者 UUID 经 `dwarfdump --uuid` 与
+`kmutil showloaded` 核对一致。可在 native-kext 目录执行只读对照，输出每个符号的归属。
+
+```sh
+python3 -B scripts/check_reference_kc.py \
+  ~/efi-backup-usb-disk4s1-20261228-pre-tier1/Kexts/IntelXe.kext \
+  /Library/Extensions/IntelXeFB.kext
+```
+
+- 现役两者声明 IOPCIFamily 1.1 与 bsd、iokit、libkern、mach KPI 10.0.0。
+  IntelXe 另声明 unsupported 10.0.0，IntelXeFB 另声明 IOGraphicsFamily 1.0.0。
+  两者均有 IOService 保留槽 0、1 未在 kmutil 报告出现，后者还缺 IOFramebuffer
+  保留槽 1、2 和 `_kauth_cred_issuser`。不推断这些符号的归属，不给新模块同类豁免。
+- 新模块共用 BootKC 的 IOPCIFamily 2.9 和 iokit、mach、libkern KPI 25.6.0，
+  共用 SystemKC 的 IOGraphicsFamily 600。两个构建均无 bsd 导入，已删除声明。
+  XeGraphics 另用 BootKC 的 IOSurface 393.5.11 和 SystemKC 的 IOAcceleratorFamily2
+  487.4.4，后者提供 377 / 385 个符号。START=1 还直接引用 IOGraphicsFamily 的
+  `IOFramebuffer::metaClass`。XeFramebuffer 由 IOGraphicsFamily 提供 80 / 81 个符号，
+  由 SystemKC 的 AppleGraphicsDeviceControl 8.1.12 提供 15 / 16 个符号。
+- 审查包内两份 `*.imports.tsv` 按符号列出集合、提供者与版本，纳入 SHA-256。
+  [打包门禁](scripts/check_package.py) 核对 nm 与 kmutil，拒绝漏项、重复归属、
+  错误集合、未声明的提供者和版本漂移。临时签名与 KDK 虚表验证不覆盖启动策略或服务匹配顺序。
+
+### EDO142 内屏
+
+本机 IntelXeFramebuffer 的 AppleBacklightDisplay 子节点提供 256 字节 EDID。
+DisplayID Type VII 给出 798720 kHz，水平 2880+370，垂直 1920+128，同步偏移和宽度
+分别为 156/32、24/6。IOFBCurrentPixelClock 为 798718757 Hz，像素总数 6656000，
+IOFBConfig 模式 1 为 119.9998 Hz、最大深度索引 1。IOFBTimingRange 报告 24–120 Hz，
+IOFBDependentID 为 4770781160257224705。它们是现役快照，不复制到新驱动。
+现役 AGDC 服务独立发布 AppleGraphicsDeviceControlClient 与 FBValidateData。
+KDK 的 AppleIntelFramebuffer 覆盖 enableController、时序、属性和 Gamma，
+启动模式及连接数沿用 IOFramebuffer。新实现显式给出单连接和首选深度。
+
+[模式表](XeFramebuffer/core/Modes.hpp) 使用 EDID 标称时钟。模式 1 为 120 Hz，
+模式 2 将垂直总行数增至 4096 得到 60 Hz，后者是推导候选，EDID 未单独给出该时序。
+深度 0 为 BGRA8，深度 1 为低位红的 RGB10A2。XeFramebufferDiag 的 mode_id、
+depth_index、refresh_hz、pixel_format（BGRA 或 RG10 数字标签）与 bpc 描述扫描面，
+链路仍要求 10-bit。启动时只接受 120 Hz 线性 GOP，并检查 GGTT、平面与 LIVE 一致性。
+setDisplayMode 仅在硬件已经锁存目标后更新状态，未实现主动改写 VTOTAL、转换 GOP
+或为 8-bit / 60 Hz 提交 Tile4。当前只允许 120 Hz RGB10 提交。Gamma 仅在 Blank
+暂存 3×1024 个 16-bit 样本，恢复时连同色彩状态写入，唤醒首帧回读不符则拒绝点亮。
+面板电源回调、AGDC 扩展、WindowServer 实际切换和真机中断仍需验证。
+
+[联合测试](tests/Modes.hpp) 使用 SDK 时序结构及模拟寄存器，覆盖四种组合、错误格式、
+重复中断、120 次回调、Gamma 与唤醒后帧号重置。ASan/UBSan、TSan 和 leaks 分开执行。
+本次现役 waitlat_stats 未提供 mtl_dispatch faults，真机脚本在握手前拒绝缺失的计数器。
+未执行 38 段 GPU 提交，不能沿用历史回归结果。
+
 ## Phase B3 · AIR 反射、批提交与连续换面
 
 [库加载器](XeMTLDriver/XeMTLDevice.m) 为直接 AIR64 切片建立索引，在调用
