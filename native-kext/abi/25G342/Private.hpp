@@ -119,6 +119,10 @@ class IOAccelEventMachineFast2 : public IOAccelEventMachine2 {
     OSDeclareAbstractStructors(IOAccelEventMachineFast2)
     unsigned char storage[0xd30 - sizeof(IOAccelEventMachine2)];
 public:
+    unsigned getStamp(int);
+    void incrementStamp(int);
+    void setEventStamp(int,IOAccelEvent *);
+    void logCommandSubmission(int);
     using OSObject::init;
     void free() override;
     bool init(IOGraphicsAccelerator2 *, unsigned, int);

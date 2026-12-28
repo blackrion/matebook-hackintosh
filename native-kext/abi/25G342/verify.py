@@ -250,6 +250,37 @@ def main():
                    (0x524de, "ff 90 78 01 00 00"), (0x527fc, "ff 90 70 01 00 00")]:
         require(family.data.startswith(bytes.fromhex(op), pc), f"display ABI {pc:#x}")
     require(re.search(r"(?m)^0*5760f\s+callq\s+_panic", family.asm), "mode failure panic")
+    # 25G342 M1: client resource layout, map owner, task pairing,
+    # sparse segment slots, scheduled/completed cookies and event timeline.
+    for pc, op in [
+        (0x2b81d, "48 83 f9 68"),
+        (0x2b837, "8b 8f e8 0c 00 00 48 83 c1 58"),
+        (0x2b84d, "0f b6 46 20 83 f8 06 74 09 83 f8 01"),
+        (0x21f50, "4c 89 a3 80 00 00 00"),
+        (0x2206e, "48 89 83 c8 00 00 00"),
+        (0x2c115, "e8 38 aa ff ff"),
+        (0x26bba, "48 89 43 40"),
+        (0x26bc9, "4c 89 73 70"),
+        (0x21335, "89 81 00 01 00 00"),
+        (0x2c312, "48 89 41 50 48 8d 71 10 48 8d 51 18"),
+        (0x2a2c2, "49 89 04 24 49 8b"),
+        (0x44cc4, "49 8b be 00 01 00 00 48 89 bb b8 05 00 00"),
+        (0x33acc, "42 8d 04 f5 00 00 00 00 41 89 44 24 0c"),
+        (0x33b44, "45 0f b7 6c 07 56"),
+        (0x33bc2, "48 c7 04 c1 00 00 00"),
+        (0x45301, "4c 89 65 d0 49 89 cc"),
+        (0x45394, "4c 8d bb c8 05 00 00"),
+        (0x453e6, "48 8b 55 d0 31 c9"),
+        (0x45426, "ff 90 b8 01 00 00"),
+        (0x4544b, "ff 90 b0 01 00 00"),
+        (0x1d88d, "4d 89 b7 c8 00 00 00 49 89 9f d0 00 00 00"),
+        (0x1d9a0, "b9 07 00 00 00"),
+        (0x300e7, "46 89 bc 33 fc 00 00 00"),
+        (0x301c3, "8b 84 c7 fc 00 00 00"),
+        (0x31242, "48 8b 0c c2 39 ce"),
+    ]:
+        require(family.data.startswith(bytes.fromhex(op), pc), f"M1 Family2 {pc:#x}")
+    require(icl.data.startswith(bytes.fromhex("4c 8d 9b c8 05 00 00"), 0x2b0cd), "ICL queue event")
     # Pin both sides of the synchronous registration. A correct vtable
     # alone doesn't establish which events reach the machine.
     require(family.data.startswith(bytes.fromhex("c7 04 24 4f 18 00 00"), 0x494fd),

@@ -104,3 +104,10 @@ sed -E "s/ (weighted|channels|project|overlay|planes|split)\(/ ${XE_REFLECT_TAG}
     ../native-metal/tests/generic.metal > build/generic.metal
 spawn shader generic build/generic.metal -Wall -Wextra -Werror
 drain
+{
+    echo 'static const unsigned char m1_vector[]={'
+    xxd -i <build/vec_add.metallib
+    echo '}; static const unsigned char m1_triangle[]={'
+    xxd -i <build/tri_render.metallib
+    echo '};'
+} >build/m1_air.inc

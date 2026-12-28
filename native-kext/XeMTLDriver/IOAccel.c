@@ -84,7 +84,7 @@ kern_return_t xeTransaction(const XeIO *io, io_service_t service, XeIdentity *id
 static kern_return_t run(XeIdentity *id, const XePacket *p) {
     static const XeIO io = {IOServiceOpen, IOConnectCallMethod, IOServiceClose, IOConnectCallAsyncScalarMethod};
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
-        IOServiceMatching(p ? "XeGraphics" : "IOAccelerator"));
+        IOServiceMatching("XeGraphics"));
     if (!service) return kIOReturnNotFound;
     kern_return_t kr = IOObjectConformsTo(service, "IOAccelerator")
         ? xeTransaction(&io, service, id, p) : kIOReturnUnsupported;

@@ -67,7 +67,7 @@ struct Output {
     }
     void power(unsigned state) {
         using P=DisplayPower;
-        assert(pipe.power.setPowerState(state,{this,[](void *ctx,P::Step step,PowerImage &image) {
+        auto ok=pipe.power.setPowerState(state,{this,[](void *ctx,P::Step step,PowerImage &image) {
             auto &o=*static_cast<Output *>(ctx);
             if (step==P::Save) {
                 image.generation=o.time;
@@ -78,7 +78,8 @@ struct Output {
             if (step==P::Restore) return o.pipe.power.restore(o.hw.io());
             if (step==P::FreshLatch) ++image.generation;
             return true;
-        }}));
+        }});
+        assert(ok);
         if (state==P::On) {
             hw.regs[Modeset::frame]=0;
             source.rebase();

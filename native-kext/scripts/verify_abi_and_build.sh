@@ -43,6 +43,21 @@ python3 -B tests/va_contract.py
 python3 -B tests/test_preflight.py
 python3 -B tests/test_tier3_blackbox.py
 va=$(python3 -B scripts/va_contract.py)
+source scripts/compiler.sh
+xxd -i < build/msaa4x.metallib > build/resolve.inc
+spawn "${compile_c[@]}" "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
+    -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
+spawn "${compile_c[@]}" "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
+spawn "${compile_c[@]}" "${flags[@]}" -std=c11 -c XeMTLDriver/Native.c -o build/Native.o
+for layout in HDR Quartz MSAA GLASS VOLUME GRAPH; do
+    spawn "${compile_c[@]}" "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
+        "-DNM_$layout" -c XeMTLDriver/Quad.c -o "build/$layout.o"
+    objects+=("build/$layout.o")
+done
+spawn "${compile_c[@]}" "${flags[@]}" -fobjc-arc "${includes[@]}" -Ibuild -c XeMTLDriver/XeMTLDevice.m -o build/XeMTLDevice.o
+drain
+source scripts/encode_batches.sh
+python3 -B scripts/sealed_profiles.py
 for mode in 0 1; do
     # The platform gate requires the disabled x86_64 leaf to be xor/ret.
     out=build
@@ -63,20 +78,11 @@ export XE_GUC_CSS
 expected=$(awk '/i915\/mtl_guc_70.bin/{print $1}' ../intelxe-mtl/firmware/probe-guc.sha256)
 [[ $(shasum -a 256 "$XE_GUC_CSS" | cut -d' ' -f1) == "$expected" ]]
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
-source scripts/compiler.sh
-xxd -i < build/msaa4x.metallib > build/resolve.inc
-spawn "${compile_c[@]}" "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
-    -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
-spawn "${compile_c[@]}" "${flags[@]}" -std=c11 -c XeMTLDriver/IOAccel.c -o build/IOAccel.o
-for layout in HDR Quartz MSAA GLASS VOLUME GRAPH; do
-    spawn "${compile_c[@]}" "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
-        "-DNM_$layout" -c XeMTLDriver/Quad.c -o "build/$layout.o"
-    objects+=("build/$layout.o")
-done
-spawn "${compile_c[@]}" "${flags[@]}" -fobjc-arc "${includes[@]}" -Ibuild -c XeMTLDriver/XeMTLDevice.m -o build/XeMTLDevice.o
-drain
-source scripts/encode_batches.sh
-objects+=(build/XeTransport.o build/IOAccel.o)
+objects+=(build/XeTransport.o build/IOAccel.o build/Native.o)
+"$cc" "${flags[@]}" -std=c11 tools/xe_m1_live_probe.c build/Native.o build/IOAccel.o \
+    -framework IOKit -framework CoreFoundation -o build/xe_m1_live_probe
+codesign --force --sign - build/xe_m1_live_probe
+codesign --verify --strict build/xe_m1_live_probe
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
 mkdir -p "$(dirname "$bin")"
@@ -87,6 +93,8 @@ codesign --force --sign - "$bundle"
 codesign -dv "$bundle"
 codesign --verify --strict "$bundle"
 source scripts/check_metal.sh
+"$cc" "${flags[@]}" -std=c11 tests/m1_compile.c -o build/m1_compile
+build/m1_compile "$bin"
 if [[ $mode_host == full ]]; then
     source scripts/check_gen4.sh
     export XE_REFLECTED_FIXTURES=1

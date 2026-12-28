@@ -79,7 +79,8 @@ bool lrc(Block b, uint32_t ring, uint64_t root, unsigned engine,
     regs[9]=ring;
     regs[11]=(ringBytes-page)|1;
     regs[0x31]=root>>32;
-    regs[0x33]=uint32_t(root);
+    // xe_m1a.h xePde and lrc.h xeLrcRoot: present, RW, WB PAT 3.
+    regs[0x33]=uint32_t(root)|0x1b;
     descriptor=(ring+ringBytes)|0x119;
     return true;
 }

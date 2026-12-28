@@ -27,9 +27,14 @@ public:
     }
     // Takes one pin even on failure. The descriptor can be discontiguous.
     bool import(AddressSpace &space, uint64_t va, unsigned bytes, void *d,
-                uint64_t (*page)(void *, unsigned), void (*complete)(void *), uint32_t &out) {
+                uint64_t (*page)(void *, unsigned), void (*complete)(void *), uint32_t &out,
+                profile::Program kind=profile::Data) {
         out = 0;
-        if (descriptor || !space.importPages(va, bytes, d, page, id)) { complete(d); return false; }
+        bool ok=!descriptor && (kind==profile::Data ? space.importPages(va,bytes,d,page,id) :
+            kind==profile::State ? bytes==4096 && space.importState(va,d,page,id) :
+            va==profile::code && bytes==(kind==profile::Triangle ? 12288u:kind==profile::VecAdd ? 4096u:8192u) &&
+            space.importProgram(kind,d,page,id));
+        if (!ok) { complete(d); return false; }
         owner = &space;
         descriptor = d;
         finish = complete;

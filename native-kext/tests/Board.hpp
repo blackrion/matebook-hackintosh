@@ -100,7 +100,7 @@ struct Board : Sim {
         assert(head<1024 && head!=ct.tx.tail);
         if (!ct.h2g[head]) {
             assert(head>ct.tx.tail);
-            while (head<1024) assert(!ct.h2g[head++]);
+            while (head<1024) { assert(!ct.h2g[head]); ++head; }
             head=0;
         }
         auto length=ct.h2g[head]&255;
@@ -148,9 +148,28 @@ struct Board : Sim {
             unsigned tail=ring[(ringBytes+page)/4+7];
             assert(tail<ringBytes && !(tail%32));
             auto packet=ring+((tail+ringBytes-32)%ringBytes)/4;
-            assert(packet[2]==w.address(StampPage)+Contexts::stamp(i) && packet[5]==0x01000000);
-            if (id!=stalledID && !deferWrites && boot.clients.slots[i].waitingOn==Contexts::capacity)
-                static_cast<uint32_t *>(boot.stamps().cpu)[Contexts::stamp(i)/4]=packet[4];
+            auto stamps=static_cast<uint32_t *>(boot.stamps().cpu);
+            if (boot.clients.slots[i].family) {
+                assert(packet[0]==0x10400002 && packet[1]==w.address(StampPage) && packet[4]==0x01000000);
+                auto lane=ring+((tail+ringBytes-64)%ringBytes)/4;
+                bool copy=boot.clients.slots[i].kind==Contexts::Copy;
+                assert(lane[copy]==(copy ? 0x13004002u:0x10400002u));
+                assert(lane[1+copy]==w.address(StampPage)+Contexts::stamp(i)+(copy ? 4:0));
+                if (id!=stalledID && !deferWrites) {
+                    stamps[Contexts::stamp(i)/4]=lane[3+copy];
+                    if (boot.clients.slots[i].timestamp) {
+                        auto time=ring+((tail+ringBytes-128)%ringBytes)/4;
+                        assert(time[0]==0x12480002 && time[1]==0x3a8 &&
+                               time[2]==w.address(StampPage)+Contexts::stamp(i)+16 && !time[3]);
+                        stamps[Contexts::stamp(i)/4+4]=42;
+                    }
+                    stamps[0]=packet[3];
+                }
+            } else {
+                assert(packet[2]==w.address(StampPage)+Contexts::stamp(i) && packet[5]==0x01000000);
+                if (id!=stalledID && !deferWrites && boot.clients.slots[i].waitingOn==Contexts::capacity)
+                    stamps[Contexts::stamp(i)/4]=packet[4];
+            }
         } else if (*msg==0x20004502) {
             assert(msg[2]>=1 && msg[2]<=3);
             assert(msg[3]==(msg[2]==3 ? 3 : msg[2]==2 ? 4 : 0));
@@ -211,10 +230,11 @@ struct Board : Sim {
             Takeover t;
             uint64_t first=0;
             bool sampled=false;
-            assert(memory.adopt(mmio(),bad,first,[&](bool pages) {
+            auto result=memory.adopt(mmio(),bad,first,[&](bool pages) {
                 if (!pages) sampled=true;
                 assert(bad.surface==regs[0x7019c] && bad.ctl==regs[0x70180] && first==memory.first(bad));
-            })==reason && sampled);
+            });
+            assert(result==reason && sampled);
             assert(!range() && (!GOP::probe(DisplayRead::from(mmio()),bad) || !t.choose(bad,memory,mmio())));
         };
         auto p=gsm.data()+g.surface/page;
@@ -274,9 +294,10 @@ struct Board : Sim {
             regs[reg]=saved;
         }
         for (auto reg:{0x7019c,0x701ac}) {
-            assert(memory.adopt(mmio(),g,entry,[&](bool pages) {
+            auto result=memory.adopt(mmio(),g,entry,[&](bool pages) {
                 if (pages) regs[reg]^=4096;
-            })==Reject::Drift);
+            });
+            assert(result==Reject::Drift);
             regs[reg]^=4096;
         }
         assert(memory.limit(mmio())==64ull<<20);
@@ -286,9 +307,11 @@ struct Board : Sim {
         regs[0x108040]&=0xffff;
         regs[0x1082c0]&=0xffff;
         unsigned reports=0;
-        assert(memory.adopt(mmio(),g,entry,[&](bool pages) {
-            assert(reports++==unsigned(pages) && g.surface==0xfea00000 && entry==0x800003);
-        })==Reject::None && reports==2);
+        auto result=memory.adopt(mmio(),g,entry,[&](bool pages) {
+            assert(reports==unsigned(pages) && g.surface==0xfea00000 && entry==0x800003);
+            ++reports;
+        });
+        assert(result==Reject::None && reports==2);
         assert(g.stride==0x3a7400b4 && g.strideBlocks()==180);
         assert(g.linear() && g.link()==8 && !g.native() && memory.present(g,entry,mmio()));
         assert(range()==&aperture && aperture.address==0x4000800000ull && aperture.bytes==5400*4096);
@@ -492,7 +515,7 @@ struct Board : Sim {
         for (unsigned i=1;i<=2;++i) {
             auto regs=static_cast<uint32_t *>(allocs[i].cpu)+(ringBytes+page)/4;
             assert(regs[2]==(i==1?0x2244:0x1a244) && regs[0x31]==0x1234 &&
-                   regs[0x33]==0xc000000 && regs[11]==0x3001);
+                   regs[0x33]==0xc00001b && regs[11]==0x3001);
         }
         auto dpt=static_cast<uint64_t *>(allocs[3].cpu);
         assert(dpt[0]==0x20000200000001ull && !dpt[90] && dpt[128]==dpt[0]+90*page);

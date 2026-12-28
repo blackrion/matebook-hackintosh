@@ -52,6 +52,7 @@ typedef struct {
 
 static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, unsigned groups,
                    const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect, unsigned pitch, bool lu, const GenericJob *job) {
+    if ((pitch && !cs) || (!cs && !copy && !job && (!draw || !render))) return false;
     bool array=cs && !cs->num_buffers && (groups==4 || layers);
     bool arguments=cs && cs->num_buffers==1 && cs->local_size[0]==64;
     bool video=draw && draw->video;
@@ -374,3 +375,7 @@ static bool standardAvailable(void) {
 // to undocumented IOAccelNewResourceArgs or CommandQueueSubmitArgs.
 const XeTransport XeIOAccelerator = {
     .available = standardAvailable, .handshake = xeHandshake, .exchange = xeExchange};
+
+#ifndef XE_ENCODER_FIXTURES
+#include "NativeCompile.inc"
+#endif

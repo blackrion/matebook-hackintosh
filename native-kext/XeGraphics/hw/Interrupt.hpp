@@ -12,7 +12,7 @@ struct Events {
     void *receiver = nullptr;
     void (*retired)(void *, uint64_t) = nullptr;
     bool (*media)(void *) = nullptr;
-    void (*clients)(void *) = nullptr;
+    void (*clients)(void *,unsigned) = nullptr;
 };
 bool interrupt(XeMMIO, Graphics &, AddressSpace &, Events);
 }

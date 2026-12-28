@@ -6,6 +6,8 @@
 #include "Gate.hpp"
 #include "core/Breadcrumb.hpp"
 #include "core/AccelConfig.hpp"
+#include "core/FamilyList.hpp"
+#include "core/Sealed.hpp"
 #include "core/Counters.hpp"
 #include "../XeMTLDriver/Segment.h"
 #include "../XeMTLDriver/Surface.h"
@@ -117,7 +119,7 @@ public:
         xe::AddressSpace::Resident list[XeMaxResources];
         for (unsigned i=0;i<count;++i) {
             auto &s=*find(items[i]);
-            list[i]={s.mapping.handle(items[i]),s.backing()};
+            list[i]={s.mapping.handle(items[i]),s.backing(),s.mapping.profileMask()};
         }
         if (!space->dispatchBatch(*gpu,list,count,a,bytes,&ctx,stage)) return false;
         if (!space->display && unsigned(space->lane)<xe::Contexts::capacity)
@@ -203,6 +205,7 @@ void XeAccelCommandQueue::pauseSubmitCommandBuffer() { if (XE_ALLOW_LIVE_HW_STAR
 // These are x86_64 slot adapters, installed by verify.py. They are not
 // declarations of Apple's private C++ return types. Only KDK-pinned
 // layouts are accessed, with provider callbacks for task-specific state.
+static xe::CounterBank<4> m1Counters;
 class XeGraphics final : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(XeGraphics)
     xe::Device device;
@@ -300,6 +303,7 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
 
 public:
     void contextChanged() { report(); }
+    XeEventMachine *timeline() const { return machine && machine->ready() ? machine:nullptr; }
     static uint64_t now() {
         uint64_t ns;
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
@@ -402,7 +406,9 @@ public:
         if (!xe::publishVA(*this,true)) return failed();
 #endif
         static const char *names[]={"oversized","bounds","malformed","excess","preemptions"};
-        if (!xe::graphicsCounters.publish(this, xe::Counters::names) ||
+        static const char *m1Names[]={"scheduled","rcs0_irq","ccs0_irq","bcs0_irq"};
+        if (!m1Counters.publish(this,m1Names,"XeM1Counters") ||
+            !xe::graphicsCounters.publish(this, xe::Counters::names) ||
             !xe::admission.publish(this,names,"XeQueueCounters")) return failed();
 #endif
         if (!device.gate) device.gate = IORecursiveLockAlloc();
@@ -505,7 +511,7 @@ public:
             if (engine->suspended()) return diag.failure ? kIOReturnIOError : IOPMAckImplied;
             diag.mark(D::Sleep);
             if (!engine->drain([&] {
-                    if (device.events.clients) device.events.clients(&batch);
+                    if (device.events.clients) device.events.clients(&batch,0);
                 },[](unsigned ms){ IOSleep(ms); })) {
                 platform->pm.error=xe::SleepPCI::Drain;
                 return error();
@@ -670,12 +676,21 @@ bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events ev
     device.memory.context = events.ctx;
     device.memory.pin = pin;
     device.memory.unpin = unpin;
-    device.events.clients=[](void *ctx) {
+    device.events.clients=[](void *ctx,unsigned mask) {
         auto &batch=*static_cast<Retirement *>(ctx);
         auto g=batch.graphics;
         for (auto c:g->device.clients) if (c) {
             auto token=c->space->inFlight();
-            if (!token || !c->space->complete(*g->engine,token)) continue;
+            int lane=c->space->lane;
+            if (!token || unsigned(lane)>=xe::Contexts::capacity || !g->engine->clients) continue;
+            auto &slot=g->engine->clients->slots[lane];
+            auto event=slot.family;
+            if (mask && !(mask&xe::Contexts::irqMask(slot.kind))) continue;
+            if (!c->space->complete(*g->engine,token)) continue;
+            if (mask && event) {
+                m1Counters.add(unsigned(slot.kind));
+                XE_FIRST("XeGFX: user IRQ retired lane=%d token=%u stamp=%u\n",lane,unsigned(token),event);
+            }
             c->reap();
             if (c->space->display) {
                 g->device.events.retired(ctx,token);
@@ -908,13 +923,18 @@ bool XeAccelResource::initialize(IOAccelNewResourceArgs *args, unsigned long lon
 }
 bool XeAccelResource::prepare() {
     if (!graphics || (key && !initialized) || depth == ~0u) return false;
-    xe::Locked guard(graphics->gate());
-    auto c = graphics->owner(key);
-    if (key && (!c || !c->prepare(key, this))) return false;
+    // The Family2 accelerator lock is outermost. Its prepare can reenter
+    // XeMemoryMap::commitIntoGPUPageTable. Never carry device.gate across it.
+    if (key) {
+        xe::Locked guard(graphics->gate());
+        auto c=graphics->owner(key);
+        if (!c || !c->prepare(key,this)) return false;
+    }
     bool prepared=IOAccelResource2::prepare();
+    xe::Locked guard(graphics->gate());
     if (framebuffer) XE_FIRST("XeGFX: framebuffer prepare ok=%u\n",unsigned(prepared));
     if (!prepared) {
-        if (c) c->complete(this);
+        if (auto c=graphics->owner(key)) c->complete(this);
         return false;
     }
     ++depth;
@@ -923,10 +943,12 @@ bool XeAccelResource::prepare() {
 }
 void XeAccelResource::complete() {
     if (!depth) return;
-    xe::Locked guard(graphics->gate());
-    --depth;
-    if (framebuffer && !depth) graphics->scanoutPrepared(this,false);
-    if (auto c = graphics->owner(key)) c->complete(this);
+    {
+        xe::Locked guard(graphics->gate());
+        --depth;
+        if (framebuffer && !depth) graphics->scanoutPrepared(this,false);
+        if (auto c=graphics->owner(key)) c->complete(this);
+    }
     IOAccelResource2::complete();
 }
 void XeAccelResource::free() {
@@ -967,7 +989,19 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
     Slot *entry=find(r);
     if (!entry) for (auto &s:slots) if (!s.dma) { entry=&s; break; }
     if (!entry || (entry->dma && (entry->backing()!=d || entry->surface!=surfaceOwner))) return false;
-    if (!entry->dma) entry->input=d;
+    IOBufferMemoryDescriptor *copy=nullptr;
+    xe::sealed::Proof proof{};
+    if (!entry->dma && !space->display && xe::sealed::reserved(range.va)) {
+        if (surfaceOwner || range.bytes>12288) return false;
+        copy=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,kIODirectionInOut,
+                                                              range.bytes,0x3ffffffff000ULL);
+        if (!copy) return false;
+        auto dst=copy->getBytesNoCopy();
+        if (dst && d->readBytes(0,dst,range.bytes)==range.bytes)
+            proof=xe::sealed::verify(range.va,dst,range.bytes);
+        if (!proof.mask) { copy->release(); return false; }
+    }
+    if (!entry->dma) entry->input=copy ? copy:d;
     // IOMemoryDescriptor physical segments need not equal device addresses.
     // Keep one DMA command pinned through the last outstanding GPU reference.
     bool prepared=entry->mapping.prepare(*space,r,range.va,range.bytes,{entry,
@@ -997,7 +1031,10 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
             c.dma=nullptr;
             if (c.surface) c.surface->release();
             c.input=nullptr;
-        }});
+        }},proof.kind,proof.mask);
+    if (copy) copy->release(); // DMA command now owns the private validated image
+    XE_FIRST("XeGFX: user prepare program=%u size=%u ok=%u\n",unsigned(proof.kind),range.bytes,unsigned(prepared));
+    if (proof.mask) XE_FIRST("XeGFX: sealed program=%u size=%u ok=%u\n",unsigned(proof.kind),range.bytes,unsigned(prepared));
     if (prepared && surfaceOwner && !entry->surface) {
         surfaceOwner->retain();
         entry->surface=surfaceOwner;
@@ -1009,15 +1046,34 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
 void XeAccelCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *list,
         const IOAccelKernelCommand *a, const IOAccelKernelCommand *b) {
     if (!XE_ALLOW_LIVE_HW_START) return;
-    unsigned count=list ? queueField<uint32_t>(list,0xc) : 0;
-    if (count && count<=32 && canSubmitCommandBuffer()) {
-        auto items = queueField<IOAccelResource2 **>(list, 0x10);
-        auto r = items ? OSDynamicCast(XeAccelResource, *items) : nullptr;
+    IOAccelResource2 *items[XeMaxResources]{};
+    unsigned count=list ? xe::unpackFamilyList(queueField<IOAccelResource2 **>(list,0x10),
+                                                 queueField<uint32_t>(list,0xc),items):0;
+    if (count && canSubmitCommandBuffer()) {
+        auto r=OSDynamicCast(XeAccelResource,items[0]);
         if (r && r->graphics && r->depth) {
             xe::Locked guard(r->graphics->gate());
             auto c = r->graphics->owner(r->key);
             bool first=c && c->space->lane<0;
-            bool submitted=c && r->graphics->accepting() && c->submit(items,count,a,b);
+            auto timeline=r->graphics->timeline();
+            bool user=c && !c->space->display;
+            unsigned stamp=user && timeline ? timeline->getStamp(0)+1:0;
+            if (c) c->space->familyStamp=stamp;
+            bool submitted=c && r->graphics->accepting() && (!user || stamp) &&
+                c->space->ownerTask==getOwningTask() && r->key==queueField<IOAccelShared2 *>(this,0x5b8) &&
+                c->submit(items,count,a,b);
+            if (c) c->space->familyStamp=0;
+            if (submitted && user) {
+                // 45394/45426/4544b: Family2 copies this queue event to
+                // BlockFence+0x68 after process_command_buffer returns.
+                m1Counters.add(0);
+                timeline->incrementStamp(0);
+                timeline->setEventStamp(0,reinterpret_cast<IOAccelEvent *>(reinterpret_cast<uint8_t *>(this)+0x5c8));
+                timeline->logCommandSubmission(0);
+            }
+            XE_FIRST("XeGFX: segment count=%u bytes=%u engine=%u submitted=%u lane=%d\n",count,
+                unsigned(uintptr_t(b)-uintptr_t(a)),submitted ? unsigned(c->gpu->clients->slots[c->space->lane].kind):~0u,
+                unsigned(submitted),c ? c->space->lane:-1);
             if (first || (c && !submitted && c->space->lane>=0 && !c->space->inFlight()))
                 r->graphics->contextChanged();
             if (submitted) {

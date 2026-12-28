@@ -15,11 +15,15 @@ public:
         uint32_t tail=0, last=0;
         const void *access[XeMaxResources]{};
         unsigned waitingOn=capacity;
-        bool primaryWrite=false;
+        uint32_t family=0;
+        bool primaryWrite=false, faulted=false, timestamp=false;
         const void *surface=nullptr; // borrowed from the pinned Family2 resource
         Kind kind=Render;
         State state=Free;
     };
+    static unsigned irqMask(Kind kind) {
+        return 1u<<(kind==Compute ? 5:kind==Copy ? 3:0);
+    }
     Slot slots[capacity]{};
     unsigned refused=0, restored=0;
     static constexpr unsigned stamp(unsigned i) { return 512+64*i; }
@@ -27,9 +31,10 @@ public:
     bool resume(GuCPhysCT &);
     void park();
     bool busy() const;
+    bool fault(const uint32_t *,unsigned);
     bool late(const uint32_t *,unsigned) const;
     int open(uint64_t,Kind,uint64_t);
-    bool submit(unsigned,uint64_t,uint64_t,const Batch * = nullptr);
+    bool submit(unsigned,uint64_t,uint64_t,const Batch * = nullptr,uint32_t event=0);
     bool available(unsigned i) const {
         for (auto &s:slots) if (s.waitingOn==i) return false;
         return true;

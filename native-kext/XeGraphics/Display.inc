@@ -122,11 +122,12 @@ IOReturn XeDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *t) {
     xe::DisplayArgs args(t);
     xe::Flip flip{};
     auto result=perform(t,args,flip);
-    auto path=flip.display ? (flip.ggtt ? "linear":"vbl") : flip.dpt ? "tile4":"reject";
     XE_FIRST("XeGFX: pipe performTransaction id=%u planes=%u dirty=0x%llx options=0x%x plane=0x%x surface=%u path=%s result=0x%x\n",
-             args.id,args.planes,args.dirty,args.options,args.planeOptions,unsigned(args.surface!=nullptr),path,result);
+             args.id,args.planes,args.dirty,args.options,args.planeOptions,unsigned(args.surface!=nullptr),
+             flip.display ? (flip.ggtt ? "linear":"vbl") : flip.dpt ? "tile4":"reject",result);
     if (result) XE_FIRST("XeGFX: pipe reject id=%u planes=%u dirty=0x%llx options=0x%x surface=%u path=%s result=0x%x\n",
-                         args.id,args.planes,args.dirty,args.options,unsigned(args.surface!=nullptr),path,result);
+                         args.id,args.planes,args.dirty,args.options,unsigned(args.surface!=nullptr),
+             flip.display ? (flip.ggtt ? "linear":"vbl") : flip.dpt ? "tile4":"reject",result);
     else if (flip.display && flip.ggtt) XE_FIRST("XeGFX: pipe linear id=%u\n",args.id);
     else if (flip.dpt) XE_FIRST("XeGFX: pipe Tile4 id=%u\n",args.id);
     return result;

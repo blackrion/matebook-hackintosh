@@ -1,6 +1,110 @@
 <!-- SPDX-License-Identifier: MIT -->
 # XeTier3 冷启审计 · MateBook 14 2024 · 7D55 · Tahoe 25G342
 
+## Boot #10 候选 · Phase M1 原生用户队列
+
+状态为离线通过，待隔离卷实机签收。Boot #9 交接基线为 `34f2dde9`，会话
+`C4AFBDC6-72E1-4BC2-ABE2-250A0680E204`。该次桌面、双 GT GuC 和显示退休成功，
+尚未证明用户 GPU 上下文可执行。M1 保持 `XeMTLDevice +allocWithZone:` 返回 `nil`。
+只有显式调用 `xeNativeAccel()` 的探针使用这条编译和提交路径。它只打开 `XeGraphics`，
+不会调用旧 `XePrototype` 的 IntelXe 或 DRM 接口。bundle 仍保留已有的独立原型入口。
+
+### 25G342 x86_64 KDK 逐址核查
+
+以下为 `nm`、`ipsw` 和 `llvm-objdump` 对本机 KDK 的静态证据。地址均为十六进制，
+内核用未滑动虚址，驱动用各自 Mach-O 内地址。Family2 UUID 为
+`6C4A16B1-66DC-3A8B-9F0B-D3E027B16EB1`，AppleIntelICLGraphics 为
+`AF499EF4-E2D8-346C-B5B0-C77CDC2E9140`。`abi/25G342/verify.py` 对关键操作数做字节校验。
+未使用的保留位均置零，未据此推断其他系统版本或任意资源类型的兼容性。
+
+| 入口 | KDK 地址及 M1 采用的布局 |
+| --- | --- |
+| Device 5 | `6fbb0` 分派。`d080` get_config、`d1a4..d1cf` get_name 各返回 64 B。后者取 accelerator `+c88` 并限长，核对 `XeGraphics` 含末尾 NUL。仅开放这两个 selector。 |
+| Shared 6/0 | `2da22 → 2d871/2d8a4 → 2b806`。`2b81d` 输入至少 `0x68`，`2b837..844` 输出至少 `0x58 + accelerator[+ce8]`。M1 无私有尾部，严格检查返回长度。`2b84d..859` 要求 `+20` 字节为 1 或 6，取 1。`+00` type 0，经 `2b867/2ba94` 和 `2c45c` 跳表至 `2bd52`。`+04` options 受 `2bb7f` 掩码限制。`+24` flags 中 `0x800` 关联 `+60` parent，`0x2000` 改变分配分支，`+26` bit 0 另有处理。均不启用。 |
+| 分配 | `2be87..2bee2 → 21d60`。`+28` client 地址置零，普通分配使用 `0x10063`。`+30/+38` 为显式 VA/跨度，`+40/+48` 依资源变体解释，M1 置零。`+50/+58` 逻辑与分配大小相同，按 4 KiB 对齐。`21f50` 保存系统内存至 resource `+80`，`21fb7..21fd2` 取 sys `+d0` 描述符映射至客户任务。`2206e/22075` 保存长度，`220df..221fe` 返回 CPU 地址。 |
+| 返回数据 | `2c269 → 2dc12` 写 `+00` 用户 GPUVA，`+08` 为 CPU 映射。`2c312` 写 `+50` 可用跨度。`2c316..324 → 23baa → 29300` 写 `+10/+18` 客户共享 RO/RW，`2933c` 确认 RO 顺序。`21297..21335` 将命名空间 ID 写入 RO `+100`，`23bbc` 读同一位置。`+28` 已驻留大小，`+30` 全局身份，`+38/+40` 系统/视频内存大小，`+48` 保护信息。删除只允许用任务资源 ID，见 `2c470/2c4f0`。 |
+| 普通 map | `2c0a7/2c0c2` 调用 initialize/allocMemory。`2c0f6..115 → 26b52` 显式映射，`26b84/26b90` 先查 `+88` 再查 `+80`，`26bba/26bc9` 写 `+40` map 和 `+70` 所选内存。`52252` 写 map `+18`，`52666` 赋 VA。`26f8d..270a3` prepare 再取 map 和 memory。M1 交叉核对 map、所选 XeSysMemory、普通 type 0 的 `+80`、sys `+d0` 和 resource `+c8` 长度。缺 map 拒绝。内部 `0x40` 帧缓冲使用另一条已核对路径，不能把 `+88` 当描述符。ICL initialize 对照 `65ed6`。 |
+| Shared 6/7、6/8 | `2cde2/2ce4d → 2a23e`，`2a2c2/2a2d3/2a2de` 分别写 64 位 CPU 地址、32 位长度、32 位 ID。分配两个 4096 B 对象。`2cea2` 销毁，先关队列，再逆序释放 shmem、资源及连接。 |
+| Queue 8/0 | `IOConnectAddClient(queue,shared)` 在 `44b66` 核对任务与 accelerator，`44cc4..44cf2` 从 shared client `+100` 取得 `IOAccelShared2`，写 queue `+5b8` 和 GPU task `+5b0`。`44190 → 44d84/44e2b` 绑定通知对象 `+580`，`1d4ba..1d4ed` 保存三个引用。`44fa7..fbf` 要求通知和共享对象都存在。 |
+| Queue 8/1 | `441aa/44210/44292 → 44eac`。`XeSubmitArgs` 共 32 B，`+04` count=1。`451a5..451bb` 取 24 B item，`+08/+0c` 为命令和段表 shmem ID，`+10/+18` 为调度和完成 cookie。`46fb1/46fc3` 按当前 shared 查找。`47165/472dd/4738c → 45e9a` 取单块形式。第二页 `+08` count=1、`+0c` block=0、`+10` 为列表。`45fe2/45ffd/460c9..4610d` 用列表 `+08/+0c` 表示首页内起止偏移，`+10/+14` 是资源数、组数。`4614d..4616b` 形成 `[a,b)`。 |
+| 资源组及调用 | `33a68/33aae/33acc` 中每组占 `0x58` B，ID 从组首开始，`33b44` 从 `+56` 读取最多 6 个。`33b74` 按任务查 ID，`33bc2` 补空至 8 槽。内核 list `+0c` 是组数乘 8 的容量，`+10` 指向指针数组。跳过空位，拒绝越界、重复和异主资源。`33bee/33c26` 校验并准备，`45c34/45c4e/45c62` 依次 prepare、调用虚槽 `a00`、complete，`45c88` 错误落 queue `+610`。ICL `2acc8/2b080/2b0cd` 同样用 queue `+5c8`。 |
+
+Family2 在 `2b9dd/44eed` 等处已进入 accelerator 临界区。锁序为 Family2 在外，
+`device.gate` 在内。普通资源先核对映射并固定 DMA，离开 gate 后调用父类 prepare。
+complete 在 gate 内减深度，离开后调用父类。IRQ 只在 gate 内采样，`Pending` 保留事件机，
+释放 gate 后才调用 `signalStamp`。这消除了上述反向取锁路径，实机并发和退出仍须观测。
+
+`Fast2` 的 `301b8/300ac/3123c/3015a` 分别取当前戳、递增、写入队列事件并记录提交。
+`45394` 取 queue `+5c8`，`453ef` 先发调度通知。`45426/4544b/45469` 合并并复制事件至
+BlockFence `+68` 后加 fence。`4533f/1d88d` 保存完成 cookie，`1d8fa..1d9a5` 返回七个
+64 位参数，最后一个为错误。`128be..1292f/12ffa` 对应戳基址、偏移及 signalStamp。
+XNU `_sendAsyncResult64` 在 `ffffff8000a1f269` 写消息 ID 53，`...f324/f332/f396/f3b0`
+确定 64 位布局、载荷长度、结果和紧随的参数。接收端核对 ID、长度、类型、refcon、
+两个 cookie 的次序、返回值和错误位。只收到调度通知时必须超时失败。
+
+### 封印与 7D55 用户上下文
+
+- `scripts/sealed_profiles.py` 固定 vector、triangle 与 4 个反射样本的摘要。构建只接受已审核字节。
+  普通数据保持 RW。对 `0xfe1000` 的 ISA、`0xfe3000/0xfe5000` 的反射状态，先复制到
+  kernel task 私有 DMA 缓冲区，再核对副本。禁止把可写源页改标为程序页。程序及状态 PTE
+  低两位须为 1，数据为 3。`overlaps` 双向拒绝同一地址空间的 DMA 别名。反射样本的
+  ISA、状态和已快照的包必须共同匹配同一个样本。用户不能指定物理地址或写 GGTT。
+- `GuCBoot` 在 GT0 固定 CT、戳页和独立 ring/LRC，GT1 仅负责电源。`Hardware` 对照
+  WOPCM、固件 DMA `c300..c314` 和 `c000` 状态，`MTL::lrc` 对照 `lrc.h`、`xe_m1a.h`
+  及 `xe_core.cpp` 的 `4184/4286`。HWSP 位于 ring 之后，寄存器镜像再偏一页。
+  DWORD `3/5/7/9/11` 分别为 `0x90009`、head、tail、base、`(ringBytes-4096)|1`，
+  PDP0 `0x31/0x33` 为根地址高位和低位或 `0x1b`。不启用 ASID。descriptor 为 HWSP 或 `0x119`。
+- 对照 `xe_core.cpp` 的 `2686..2718/4527..4633`，GuC 类 RCS/BCS/CCS 为 `0/3/4`。
+  H2G 依次为 `20004502` 注册、`2000100b` 策略、`20001001` 使能，核对 ID 与 mode ACK。
+  发布尾指针后 `20001000` 调度，CT tail 发布后写 `1901f0`。预取停用期间先做 TLB 失效，
+  收尾时按引擎使用 PIPE_CONTROL 或 MI_FLUSH_DW。MI 级另读相对寄存器 `3a8`，
+  RING_CTX_TIMESTAMP 写至槽内 `+16`，未覆盖哨兵时拒绝退休。戳页 `512+64*i` 为槽 token，
+  `+0` 为 Family2 通道 0，最后发 MI_USER_INTERRUPT。M1 同时只允许一个用户挂起事件。
+- 对照 `IntelXe.cpp` 的 `4514/4604..4663`，`190030/190048` 使能，`190090/1900a0/190100`
+  解掩码。`190018/190070/190060` 读 bank、选位和 identity，IRQ 类为 `0/3/5`，instance 0，
+  vector 1。只有对应引擎、槽 token 和 Family2 戳都吻合才计一次用户 IRQ。PM drain 不计入。
+  G2H `90001008` 和带或不带类型的 `90006000` 标记故障槽，禁止伪退休。1 秒 watchdog
+  请求单槽抢占、disable 和 deregister，确认后 ban。缺 ACK 时隔离并保留 DMA，禁止复用。
+  这会损失可用槽，不能据离线结果保证实体 GT 挂死后桌面一定可恢复。
+
+### Boot #10 手动签收与离线结果
+
+隔离版 XeGraphics UUID `96D2E340-0FD6-315B-8E0C-88A5853B6167`，XeFramebuffer UUID
+`DD98D4C9-295B-3EEF-B769-90D42889026B`。核对实际加载 UUID 和 bundle 身份后，
+在隔离系统普通用户终端逐级运行。每级成功才继续，`--stage=all` 可按相同顺序自动止错。
+
+```sh
+./xe_m1_live_probe --stage=handshake
+./xe_m1_live_probe --stage=mi
+./xe_m1_live_probe --stage=copy
+./xe_m1_live_probe --stage=compute
+./xe_m1_live_probe --stage=render
+```
+
+握手只开关 5/6/8 并读取配置和名称。MI 必须有真实 RCS0 时间戳及中断退休。
+BCS0 核对 262144 字节。后两级从 `/Library/GPUBundles/XeMTLDriver.bundle` 编译 AIR，
+CCS0 逐项核对 4096 个 float，RCS0 核对 256×256 BGRA8 的 4096 个三角形像素和
+61440 个背景像素。每级打印耗时、`XeGraphicsDiag`、`XeCounters` 和 `XeM1Counters` 差分。
+前者是槽快照，不能当作跨关闭累加值。握手要求 M1 增量全零，其他每级要求 scheduled 和
+对应 IRQ 各增一。Mach 等待总计 2 秒，阶段上限依次为 6、6、6、30、30 秒。出现故障、
+超时、错色或缺通知即停止。进程超时保护无法强制中断卡在内核的线程。
+
+本次离线验收使用 `XE_METAL_LIVE=0`。两种 START 均零编译警告、2868/2868 虚槽、
+类大小断言、`_kmod_info` 和零纯虚引用通过。BootKC + SystemKC 逐符号解析，
+START=0 为 XeGraphics 361+378、XeFramebuffer 308+91，START=1 为 381+388、321+93。
+ASan、UBSan、TSan 通过，11 组门禁 leaks 以及单独的 M1 bundle 编译检查均为 0 字节。
+Metal Validation 的 abi、offline、gen4 stderr 均为 0 字节。Clang SA 严格入口 35 个单元，
+扩展至 native-kext 编译库全部 63 个单元亦为零警告零错误。AST 340 文件零违规。
+黑匣子 20/20，仓库快测用锁定哈希的 VirtualSMC 1.3.8 源码通过 339/339，零跳过。
+两份 `/tmp/native-kext-usb-stage{,-isolated}` 审查包各 17 项 SHA-256 和四件签名通过，
+隔离 AuxKC 仅做导入预检。未创建、安装或引导。
+
+`tests/m1_compile.c` 实际加载构建出的 bundle，逐字节核对重编的指令和状态。
+`tests/m1.cpp` 用替身模拟 IOKit 和 Family2，经过真实打包、资源映射、提交、CT 及 IRQ 处理代码，
+用软件生成数据效果，并通过本机 Mach 端口回放通知。覆盖可写别名、复制后篡改、坏戳、
+错误通知、G2H 故障及四种反射样本。未加载 Kext，未向 GPU 提交。真实 DMA 一致性、
+GuC 调度、MSI、Family2 通知、读回和桌面稳定性均待 Boot #10，未做白果对照。
+
 ## Boot #8 · ab8cf525 · WindowServer 队首未推进
 
 ### 实机事实与推断边界

@@ -27,6 +27,8 @@ for item in XeGraphics.kext XeFramebuffer.kext XeMTLDriver.bundle; do
     fi
     codesign -v --strict "$tmp/$item"
 done
+cp build/xe_m1_live_probe "$tmp/"
+codesign --verify --strict "$tmp/xe_m1_live_probe"
 python3 -B scripts/check_package.py "$K" "$tmp" "$mode"
 python3 -B abi/25G342/verify.py "$K" "$build" "$tmp"
 bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
@@ -36,7 +38,7 @@ mkdir "$tmp/tier3_blackbox"
 cp scripts/tier3_blackbox/{README.md,collect_boot_diag.sh,org.hacktion.tier3diag.plist} "$tmp/tier3_blackbox/"
 cp scripts/parse_tier3_diag.py "$tmp/"
 cat >>"$tmp/REVIEW.txt" <<'LIST'
-Phase B14 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
+Phase M1 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
 [x] 比对 25G342 ICL 双类别分数 80000 / 1000 与 Metal 插件标识。隔离版核对控制器属性和加速器发布调用。
 [x] 离线仿真冷启 GSM、双 GT 的 8 MiB WOPCM 锁、Intel HDR 与 VESA 背光读回及回滚。
 [x] 核对 25G342 模式通知跳表、Machine 两槽返回 AL、双 VBL 注册点和内部帧缓冲 prepare 调用。
@@ -47,7 +49,8 @@ Phase B14 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动�
 [ ] 记录 XeGFX / XeFB IRQ 2/16/120、VBL、任意首次 type、背光、get_name 和显示事务入口与返回。
 [ ] 核对 irq_reg、irq_value、irq_mode、graphics_bound、vbl_enabled 与 brightness_1024，实测滑块与帧节奏。
 [x] 离线模拟 8-bpc 高 GGTT，5400 页映射至 BAR2 + 0x800000，检查 BGRA8 翻页和交还。
-[ ] Metal 仅验证离线插件。设备分配门禁仍关闭，原生队列不可用，不能据此签收系统自动发现。
+[ ] Boot #10 仅手动运行 xe_m1_live_probe，依次 handshake / mi / copy / compute / render。
+    先核对隔离驱动与插件身份，任一级错误或超时即停止。系统设备分配门禁仍关闭。
 [x] 两个 Kext 均依赖 SystemKC，逐符号见 *.imports.tsv。禁止按 BootKC-only 注入。
 [x] 包检查核对 START 隔离、KDK 符号和虚表。仅隔离版内嵌已核对 SHA-256 的 70.53.0 CSS。
 [x] 接管代码已移除两项外部 Lease 请求。仿真验证启动 GOP 保护、双 GT Forcewake、SLPC、

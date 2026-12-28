@@ -54,7 +54,7 @@ static void batches(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
         unsigned events=0;
         Events irq{};
         irq.receiver=&events;
-        irq.clients=[](void *p){ ++*static_cast<unsigned *>(p); };
+        irq.clients=[](void *p,unsigned){ ++*static_cast<unsigned *>(p); };
         b.regs[0x190008]|=1; b.regs[0x190010]=b.regs[0x190018]=1;
         b.regs[0x190060]=0x80000001 | ((engine==XeMICopy ? 3:engine==XeMICompute ? 5:0)<<16);
         assert(interrupt(b.mmio(),gpu,as,irq) && events==1 && as.complete(gpu,as.inFlight()));
@@ -73,7 +73,7 @@ struct SharedTile {
             ++static_cast<SharedTile *>(p)->refs;
             return true;
         },[](void *p,unsigned off){ return static_cast<SharedTile *>(p)->pa+off; },
-        [](void *p){ assert(static_cast<SharedTile *>(p)->refs--); }};
+        [](void *p){ auto &n=static_cast<SharedTile *>(p)->refs; assert(n); --n; }};
     }
 };
 

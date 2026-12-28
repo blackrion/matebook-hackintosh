@@ -154,10 +154,16 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         auto bytes=reinterpret_cast<const uint8_t *>(r);
         IOAccelMemoryMap *map=nullptr;
         __builtin_memcpy(&map,bytes+0x40,sizeof(map));
+        // Type 0 explicit VA must already have a mapping (Family2 2c115).
+        if (!map && !bytes[0x14]) return false;
         if (!map && r->map()) __builtin_memcpy(&map,bytes+0x40,sizeof(map));
         IOAccelMemory *memory=nullptr;
         __builtin_memcpy(&memory,bytes+0x70,sizeof(memory));
         if (!map || !memory || !memory->metaCast("XeSysMemory")) return false;
+        IOAccelMemory *selected=nullptr,*owner=nullptr;
+        __builtin_memcpy(&selected,reinterpret_cast<const uint8_t *>(map)+0x18,sizeof(selected));
+        __builtin_memcpy(&owner,bytes+0x80,sizeof(owner));
+        if (selected!=memory || (!bytes[0x14] && owner!=memory)) return false;
         IOMemoryDescriptor *d=nullptr;
         __builtin_memcpy(&d,reinterpret_cast<const uint8_t *>(memory)+0xd0,sizeof(d));
         uint64_t n=0;

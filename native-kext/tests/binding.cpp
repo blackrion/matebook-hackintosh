@@ -114,7 +114,8 @@ struct IOPCIDevice : IOService {
         return pm;
     }
     void configWrite16(int off,unsigned val) {
-        assert(off==0x84 && val==(pm&0x7ffc) && !writes++);
+        assert(off==0x84 && val==(pm&0x7ffc) && !writes);
+        ++writes;
         if (!stuck) pm=val|(pm&0x8000);
     }
     void setMemoryEnable(bool v) { if (fail!=Memory) cmd=(cmd&~2u)|(v?2:0); }
@@ -317,7 +318,7 @@ static void coexistence() {
 static void scanoutCost() {
     using namespace xe::mtl;
     using Storage=xe::DMAStorage;
-    uint64_t table[dptBytes/8];
+    uint64_t table[dptBytes/8]{};
     xe::Block surfaces[3]{};
     auto start=std::chrono::steady_clock::now();
     for (auto &pixels:surfaces) {

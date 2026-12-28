@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Exercise the transport's actual packers before optional MMIO timing instrumentation.
 // No device discovery, queue creation or GPU submission.
+#define XE_ENCODER_FIXTURES
 #include "../XeMTLDriver/XeTransport.c"
 #include <stdio.h>
 #include <stdlib.h>

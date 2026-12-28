@@ -130,6 +130,7 @@ public:
     int lane=-1;
     bool display=false, dedicated=false;
     uint64_t watchdogNS=0;
+    uint32_t familyStamp=0; // next Family2 stamp, only while publishing
     uint64_t inFlight() const { return pending ? token:0; }
     explicit AddressSpace(uint64_t root,bool isolated=false) : pt(root),dedicated(isolated) {}
     bool open(unsigned type) { return pt.tables() && session.open(type); }
@@ -146,7 +147,7 @@ public:
     bool submitPages(Graphics &, const void *, unsigned, SubmissionPage commands,
                      SubmissionPage segments, uint64_t deadline, void *ctx=nullptr, Stage stage=nullptr);
     bool submit(Graphics &, const void *, unsigned, uint64_t deadline);
-    struct Resident { uint32_t id; const void *descriptor; };
+    struct Resident { uint32_t id; const void *descriptor; unsigned proof=0; };
     bool dispatchBatch(Graphics &,const Resident *,unsigned,const void *,uintptr_t,void *,Stage);
     bool dispatch(Graphics &,uint32_t,const void *,uintptr_t,void *,Stage);
     bool timeout(Graphics &,uint64_t token);

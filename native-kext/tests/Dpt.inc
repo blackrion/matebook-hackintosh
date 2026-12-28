@@ -10,7 +10,7 @@ static void poolLimits() {
             return {this,[](void *p,unsigned) { ++static_cast<Backing *>(p)->refs; return true; },
                 [](void *p,unsigned off)->uint64_t {
                     return static_cast<Backing *>(p)->invalid && off==4096 ? 7:0x20000000+off*2;
-                },[](void *p) { assert(static_cast<Backing *>(p)->refs--); }};
+                },[](void *p) { auto &n=static_cast<Backing *>(p)->refs; assert(n); --n; }};
         }
     } blocks[4];
     for (unsigned f:{XeBGRA8,XeRGB10A2,XeNV12,XeP010}) {
@@ -63,7 +63,7 @@ static void providerHandoff(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
             ++refs;
             return &tile;
         };
-        auto drop=[&](SharedTile *t){ assert(t==&tile && refs--); };
+        auto drop=[&](SharedTile *t){ assert(t==&tile && refs); --refs; };
         assert(!authorizedSurface(2,i+1,&tile,lookup,drop));
         assert(!authorizedSurface(1,i+1,tiles+(1-i),lookup,drop));
         assert(authorizedSurface(1,i+1,&tile,lookup,drop) && !refs);

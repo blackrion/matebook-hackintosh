@@ -32,10 +32,14 @@ def obj(src, opts):
 
 def test(name, sources, opts, suffix, args=(), leak=None, io=False):
     c = name == "ioaccel"
+    if name=="m1":
+        sources=[*sources,"XeMTLDriver/Native.c","XeMTLDriver/IOAccel.c"]
     paths = [obj("tests/"+name+(".c" if c else ".cpp"), opts)]
     paths.extend(obj(src, opts) for src in sources)
     if io:
         paths.extend([obj("XeMTLDriver/IOAccel.c", asan), "-framework", "IOKit"])
+    if name=="m1":
+        paths.extend(["-framework","IOKit"])
     binary = f"build/{name}-{suffix}"
     link = [cc if c else cxx, *flags, *opts, *paths, "-o", binary]
     tests.append((link, [binary, *args], leak))
@@ -47,7 +51,11 @@ if mode in ("full", "fast"):
         args = firmware if suite == "bringup" else panel if suite in ("display", "aux") else []
         test(suite, core, live + asan + ["-fno-omit-frame-pointer"], "tests", args, io=True)
     test("ioaccel", [], asan, "tests", io=True)
+if mode in ("full","fast","m1"):
+    test("m1", core, live + asan + ["-fno-omit-frame-pointer"], "tests")
 if mode == "full":
+    test("m1", core, live + tsan, "tsan")
+    test("m1", core, live, "leaks", leak="m1-leaks.log")
     test("transactions", core, live + tsan, "tsan")
     test("transactions", core, live, "leaks", leak="transactions-leaks.log")
     test("callbacks", [], tsan, "tsan")

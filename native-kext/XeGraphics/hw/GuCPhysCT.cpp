@@ -70,7 +70,7 @@ CTB::Result GuCPhysCT::get(uint32_t *msg, unsigned capacity, unsigned &n, uint16
     if (!msg || len > capacity) return CTB::invalid;
     for (unsigned i = 0; i < len; ++i) msg[i] = mem->g2h[(consumed+i+1)&32767];
     // Never consume an unexpected firmware event or steal a sync reply.
-    if (lateOnly && (!clients || !clients->late(msg,len))) return CTB::invalid;
+    if (lateOnly && (!clients || (!clients->late(msg,len) && !clients->fault(msg,len)))) return CTB::invalid;
     n = len;
     fence = header >> 16;
     consumed = (consumed+len+1)&32767;
@@ -89,7 +89,7 @@ bool GuCPhysCT::command(const uint32_t *msg,unsigned n) {
         unsigned count=0;
         uint16_t fence=0;
         auto r=get(reply,4,count,fence);
-        if (r==CTB::ok && clients && clients->late(reply,count)) continue;
+        if (r==CTB::ok && clients && (clients->late(reply,count) || clients->fault(reply,count))) continue;
         if (r!=CTB::empty)
             return r==CTB::ok && fence==sequence && count && reply[0]>>28==15;
         if (!wait.next(io,10)) break;

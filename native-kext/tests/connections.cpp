@@ -94,7 +94,7 @@ struct Import {
             return true;
         }, [](void *d, unsigned off) -> uint64_t {
             return int(off/4096) == static_cast<Import *>(d)->fail ? 0 : 0x20000000+off*2;
-        }, [](void *d) { assert(--static_cast<Import *>(d)->refs == 0); }};
+        }, [](void *d) { auto &n=static_cast<Import *>(d)->refs; --n; assert(!n); }};
     }
 };
 static void resources() {

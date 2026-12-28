@@ -53,7 +53,7 @@ static kern_return_t call(mach_port_t port, uint32_t sel, const uint64_t *in, ui
     switch (route(port, sel)) {
     case Method::Config:
     case Method::Name:
-        assert(*capacity == 64);
+        assert(capacity && *capacity == 64);
         memset(reply, 0, 64);
         if (sel) {
             struct { const char *name; unsigned char defaults[0x48]; } config{};
@@ -70,18 +70,20 @@ static kern_return_t call(mach_port_t port, uint32_t sel, const uint64_t *in, ui
         }
         else *static_cast<uint8_t *>(reply) = 0x86;
         break;
-    case Method::NewResource:
-        assert(length == 4 && *static_cast<const uint32_t *>(data) == bytes && *capacity == 4);
-        assert(resource.bind(space(), surface, bytes, &refs, [](void *d, unsigned n) -> uint64_t {
+    case Method::NewResource: {
+        assert(capacity && length == 4 && *static_cast<const uint32_t *>(data) == bytes && *capacity == 4);
+        auto bound=resource.bind(space(), surface, bytes, &refs, [](void *d, unsigned n) -> uint64_t {
             assert(n == bytes);
             ++*static_cast<unsigned *>(d);
             return backing;
-        }, [](void *d) { --*static_cast<unsigned *>(d); }, *static_cast<uint32_t *>(reply)));
+        }, [](void *d) { --*static_cast<unsigned *>(d); }, *static_cast<uint32_t *>(reply));
+        assert(bound);
         for (unsigned i = 0; i < bytes; i += 4096)
             assert(space().entry(surface+i) == ((backing+i) | (i < bytes / 65536 * 65536 ? 0x11b : 0x1b)));
         break;
+    }
     case Method::CreateShmem:
-        assert(count == 1 && *capacity == 16 && space().createShmem(*in));
+        assert(capacity && count == 1 && *capacity == 16 && space().createShmem(*in));
         *static_cast<XeShmem *>(reply) = {uintptr_t(page[pages]), sizeof(page[0]), 77+pages};
         ++pages;
         break;

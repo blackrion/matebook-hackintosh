@@ -2,6 +2,7 @@
 #include "Lifecycle.hpp"
 #include "../hw/Diag.hpp"
 #include "Counters.hpp"
+#include "Sealed.hpp"
 #include "Scheduler.hpp"
 
 namespace xe {
@@ -370,6 +371,8 @@ bool AddressSpace::dispatchBatch(Graphics &gpu,const Resident *list,unsigned cou
             if (ranges[j]==ranges[i] || list[j].descriptor==list[i].descriptor)
                 return admission.reject(Admission::malformed);
     }
+    unsigned proof=~0u;
+    for (unsigned i=0;i<count;++i) if (list[i].proof) proof&=list[i].proof;
     Batch batch;
     batch.primary=list[0].descriptor;
     if (!batch.scan(data,bytes,[&](uint64_t va,unsigned span,bool write,profile::Program program) {
@@ -384,7 +387,8 @@ bool AddressSpace::dispatchBatch(Graphics &gpu,const Resident *list,unsigned cou
             return true;
         }
         return false;
-    }) || (display && batch.packet.engine!=XeMIRender)) return admission.reject(Admission::malformed);
+    }) || (proof!=~0u && !sealed::matches(proof,batch.packet)) ||
+        (display && batch.packet.engine!=XeMIRender)) return admission.reject(Admission::malformed);
     batch.access[0]=batch.primary;
     return publish(gpu,list[0].id,ctx,stage,&batch);
 }
@@ -408,7 +412,7 @@ bool AddressSpace::publish(Graphics &device,uint32_t id,void *ctx,Stage stage,co
                 if (eligible) lane=-1;
             }
             if (lane<0) lane=bank.open(root(),kind,root());
-            if (eligible && lane>=0 && bank.submit(unsigned(lane),root(),token,batch)) {
+            if (eligible && lane>=0 && bank.submit(unsigned(lane),root(),token,batch,familyStamp)) {
                 if (display) stage(ctx,pt.root(),token);
                 return true;
             }

@@ -23,7 +23,7 @@ static_assert(sizeof(CTMemory) == 0x22000 && __builtin_offsetof(CTMemory, rx) ==
 class Contexts;
 class GuCPhysCT {
     friend class Contexts;
-    const Contexts *clients=nullptr;
+    Contexts *clients=nullptr;
     XeMMIO io{};
     CTMemory *mem = nullptr;
     uint32_t notify=0x1901f0, flag=0x190240;

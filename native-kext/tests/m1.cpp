@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MIT
+#include "Board.hpp"
+#include "../XeGraphics/core/FamilyList.hpp"
+#include "../XeGraphics/core/Sealed.hpp"
+#include "../XeGraphics/core/Stamp.hpp"
+extern "C" {
+#include "../XeMTLDriver/Native.h"
+}
+#include <mach/mach.h>
+#include <IOKit/OSMessageNotification.h>
+
+namespace {
+struct Allocation {
+    XeNewResource arg{};
+    uint32_t ro[66]{};
+    void *data=nullptr;
+    std::vector<uint8_t> image;
+    Resource resource;
+    uint64_t dma=0;
+    bool pinned=false;
+    Pages pages() {
+        return {this,[](void *ctx,unsigned) { return static_cast<Allocation *>(ctx)->pinned=true; },
+                [](void *ctx,unsigned off) { return static_cast<Allocation *>(ctx)->dma+off; },
+                [](void *ctx) { static_cast<Allocation *>(ctx)->pinned=false; }};
+    }
+};
+struct Driver {
+    Board &board;
+    Graphics &gpu;
+    AddressSpace &space;
+    XeStage stage;
+    Allocation buffers[5]{};
+    alignas(8) uint8_t pages[2][4096]{};
+    unsigned created=0,shmem=0,opened=0,wakes=0;
+    bool linked=false,notified=false,corrupt=false;
+    StampBank bank{};
+    uint32_t *stamps() { return static_cast<uint32_t *>(board.boot.stamps().cpu); }
+    static uint64_t stageJob(void *,uint64_t root,uint64_t token) { return root && token; }
+    bool submit(const void *args,size_t size) {
+        assert(linked && notified && xeValidSubmit(args,size,51,52));
+        auto block=reinterpret_cast<XeBatchBlock *>(pages[1]);
+        assert(block->count==1 && block->groups==1 && block->resources==created);
+        auto &group=block->group[0];
+        Allocation *slots[8]{},*list[XeMaxResources]{};
+        assert(group.used==created);
+        for (unsigned i=0;i<created;++i) {
+            assert(group.ids[i]==i+11);
+            slots[i]=buffers+i;
+        }
+        assert(unpackFamilyList(slots,8,list)==created);
+        slots[7]=slots[0];
+        assert(!unpackFamilyList(slots,8,list));
+        AddressSpace::Resident resident[5]{};
+        for (unsigned i=0;i<created;++i) {
+            auto &b=*list[i];
+            auto va=b.arg.va;
+            sealed::Proof proof{};
+            b.dma=0x4000000ull+i*0x200000;
+            if (sealed::reserved(va)) {
+                auto src=static_cast<uint8_t *>(b.data);
+                b.image.assign(src,src+b.arg.size);
+                if (corrupt) b.image.back()^=1;
+                proof=sealed::verify(va,b.image.data(),unsigned(b.image.size()));
+                if (!proof.mask) { assert(corrupt); return false; }
+                src[0]^=1;
+                assert(!sealed::verify(va,src,unsigned(b.arg.size)).mask);
+                assert(sealed::verify(va,b.image.data(),unsigned(b.arg.size)).mask==proof.mask);
+                b.dma+=0x100000;
+            }
+            assert(b.resource.prepare(space,&b,va,unsigned(b.arg.size),b.pages(),proof.kind,proof.mask));
+            assert((space.entry(va)&3)==(proof.mask ? 1u:3u));
+            if (proof.mask) {
+                uint32_t alias=0;
+                assert(!space.importPages(0x9000000,page,&b,b.pages().page,alias));
+            }
+            resident[i]={b.resource.handle(&b),&b,b.resource.profileMask()};
+        }
+        space.familyStamp=stamps()[0]+1;
+        bool ok=stage==XeTimestamp ?
+            space.dispatch(gpu,resident[0].id,pages[0],block->end,nullptr,stageJob):
+            space.dispatchBatch(gpu,resident,created,pages[0],block->end,nullptr,stageJob);
+        assert(ok && space.inFlight());
+        auto &slot=gpu.clients->slots[space.lane];
+        assert(slot.kind==(stage==XeComputeStage ? Contexts::Compute:stage==XeCopyStage ? Contexts::Copy:Contexts::Render));
+        auto ring=static_cast<uint32_t *>(board.allocs[11].cpu)+page/2+space.lane*Contexts::stride/4;
+        assert(ring[0]==0x02800101 && slot.family);
+        if (stage!=XeTimestamp) {
+            assert(!memcmp(ring+8,pages[0]+16,block->end-20));
+            memset(pages[0],0,block->end);
+            assert(ring[8]);
+        }
+        for (unsigned i=0;i<created;++i) assert(buffers[i].resource.complete(buffers+i) && buffers[i].pinned);
+        return true;
+    }
+    void retire() {
+        assert(!wakes && space.complete(gpu,space.inFlight()));
+        assert(bank.advance(0,stamps()[0]) && !bank.advance(0,stamps()[0]));
+        for (unsigned i=0;i<created;++i) {
+            buffers[i].resource.reap();
+            assert(!buffers[i].pinned);
+        }
+        ++wakes;
+    }
+    void execute() {
+        // Software oracle for data effects, not a GPU ISA emulator.
+        auto data=[&](unsigned i){return buffers[i].data;};
+        if (stage==XeCopyStage) memcpy(data(2),data(1),262144);
+        if (stage==XeComputeStage) for (unsigned i=0;i<4096;++i)
+            static_cast<float *>(data(3))[i]=static_cast<float *>(data(1))[i]+static_cast<float *>(data(2))[i];
+        if (stage==XeRenderStage) for (int y=96;y<160;++y) for (int x=64;x<64+2*(y-96)+1;++x)
+            static_cast<uint32_t *>(data(1))[y*256+x]=0xffff0080u|(unsigned((x+.5)*255/256+.5)<<8);
+        if (stage!=XeTimestamp) static_cast<uint64_t *>(data(0))[1]=0xc0ffee123456789aull;
+        if (stage==XeTimestamp) {
+            auto &time=stamps()[Contexts::stamp(space.lane)/4+4];
+            assert(time==42);
+            time=UINT32_MAX;
+            assert(!space.complete(gpu,space.inFlight()));
+            time=42;
+        }
+        auto &reg=board.regs;
+        reg[0x190008]|=1; reg[0x190010]=reg[0x190018]=1;
+        reg[0x190060]=0x80000001|((stage==XeCopyStage ? 3:stage==XeComputeStage ? 5:0)<<16);
+        Events events{};
+        events.receiver=this;
+        events.clients=[](void *p,unsigned mask){
+            auto d=static_cast<Driver *>(p);
+            auto &slot=d->gpu.clients->slots[d->space.lane];
+            assert(mask==Contexts::irqMask(slot.kind));
+            auto &stamp=d->stamps()[0];
+            assert(stamp==slot.family);
+            --stamp;
+            assert(!d->space.complete(d->gpu,d->space.inFlight()));
+            ++stamp;
+            d->retire();
+        };
+        assert(interrupt(board.mmio(),gpu,space,events) && wakes==1);
+    }
+};
+static Driver *driver;
+static mach_port_t wakePort;
+static void message(unsigned cookie,unsigned status=0) {
+    alignas(8) unsigned char bytes[160]{};
+    auto h=reinterpret_cast<mach_msg_header_t *>(bytes);
+    h->msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND,0);
+    h->msgh_remote_port=wakePort;
+    h->msgh_size=sizeof(bytes);
+    h->msgh_id=kOSNotificationMessageID;
+    OSNotificationHeader64 header{};
+    header.size=60;
+    header.type=kIOAsyncCompletionNotificationType;
+    header.reference[2]=0x58454d31;
+    memcpy(bytes+sizeof(*h),&header,sizeof(header));
+    uint64_t args[]={cookie,0,0,0,0,0,status};
+    memcpy(bytes+sizeof(*h)+sizeof(header)+4,args,sizeof(args));
+    assert(!mach_msg(h,MACH_SEND_MSG|MACH_SEND_TIMEOUT,sizeof(bytes),0,MACH_PORT_NULL,100,MACH_PORT_NULL));
+}
+static kern_return_t openPort(io_service_t s,task_port_t task,uint32_t type,io_connect_t *port) {
+    assert(s==9 && task==mach_task_self() && unsigned("568"[driver->opened]-'0')==type);
+    if (type!=8) assert(driver->space.open(type));
+    ++driver->opened;
+    *port=type;
+    return 0;
+}
+static kern_return_t closePort(io_connect_t port) {
+    auto &d=*driver;
+    assert(d.opened);
+    --d.opened;
+    assert(unsigned("568"[d.opened]-'0')==port);
+    if (port==6) {
+        assert(!d.created && !d.shmem && d.space.close(d.gpu));
+        for (auto &b:d.buffers) { assert(b.resource.close(d.space,d.gpu) && !b.pinned); free(b.data); }
+    }
+    return 0;
+}
+static kern_return_t method(mach_port_t port,uint32_t sel,const uint64_t *in,uint32_t n,
+    const void *data,size_t size,uint64_t *,uint32_t *,void *out,size_t *bytes) {
+    auto &d=*driver;
+    assert(implemented(port,sel) && accepts(route(port,sel),n,unsigned(size),bytes ? unsigned(*bytes):0,false));
+    if (port==5) {
+        if (sel) memcpy(out,"XeGraphics",11);
+    } else if (port==8) {
+        if (!d.submit(data,size)) return kIOReturnBadArgument;
+    } else if (!sel) {
+        assert(bytes && size==104 && *bytes==88 && d.created<5);
+        auto &b=d.buffers[d.created++];
+        b.arg=*static_cast<const XeNewResource *>(data);
+        assert(!b.arg.type && b.arg.kind==1 && b.arg.size==b.arg.span && b.arg.allocation==b.arg.span);
+        assert(!posix_memalign(&b.data,4096,b.arg.size));
+        b.ro[64]=10+d.created;
+        auto &r=*static_cast<XeResourceReply *>(out);
+        r.cpu=uintptr_t(b.data); r.ro=uintptr_t(b.ro); r.va=b.arg.va; r.span=b.arg.span;
+    } else if (sel==1) {
+        assert(*in==10+d.created && d.opened==2);
+        --d.created;
+    } else if (sel==7) {
+        assert(d.shmem<2 && *in==4096);
+        *static_cast<XeShmem *>(out)={uintptr_t(d.pages[d.shmem]),4096,51+d.shmem};
+        ++d.shmem;
+    } else {
+        assert(sel==8 && *in==50+d.shmem);
+        --d.shmem;
+    }
+    return 0;
+}
+static kern_return_t notify(mach_port_t q,uint32_t sel,mach_port_t wake,uint64_t *refs,uint32_t n,
+                             const uint64_t *,uint32_t,uint64_t *,uint32_t *) {
+    assert(q==8 && !sel && wake==wakePort && n==3 && refs[2] && driver->linked);
+    driver->notified=true;
+    return 0;
+}
+static void verifyLinked() {
+    for (unsigned i=0;i<4;++i) {
+        auto src=sealed::linked[i];
+        auto isa=sealed::verify(profile::code,src+4096,8192);
+        auto table=sealed::verify(0xfe3000,src+12288,4096);
+        auto pointers=sealed::verify(0xfe5000,src+16384,4096);
+        unsigned mask=isa.mask & table.mask & pointers.mask;
+        assert((mask&(4u<<i)) && table.kind==profile::State && pointers.kind==profile::State);
+        XeInlineBatch packet{};
+        packet.engine=i ? XeMIRender:XeMICompute;
+        memcpy(packet.words,src,sizeof(packet.words));
+        unsigned n=0;
+        while (n<XeMaxWords && packet.words[n]!=XeMIEnd) ++n;
+        assert(n<XeMaxWords);
+        packet.bytes=20+n*4;
+        assert(sealed::matches(mask,packet));
+        packet.words[n-1]^=1;
+        assert(!sealed::matches(mask,packet));
+    }
+}
+static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
+    XeNativeIO io={{openPort,method,closePort,notify},
+        [](mach_port_t q,mach_port_t s)->kern_return_t { assert(q==8 && s==6); driver->linked=true; return 0; },
+        [](mach_port_t wake,unsigned ms)->kern_return_t {
+            assert(wake==wakePort && ms==2000);
+            message(XeScheduled);
+            driver->execute();
+            assert(driver->wakes==1);
+            message(XeCompleted);
+            return xeNativeWait(wake,ms);
+        }};
+    auto &as=*owner.clientSpace(1);
+    for (unsigned i=0;i<6;++i) {
+        XeStage stage=XeStage(i==5 ? 3:i);
+        Driver d{board,gpu,as,stage};
+        driver=&d;
+        assert(d.bank.start(d.stamps(),1));
+        d.corrupt=i==5;
+        XeWork w{};
+        if (stage>=XeComputeStage) {
+            bool render=stage==XeRenderStage;
+            std::ifstream cmd(render?"build/triangle.dw":"build/vector.dw",std::ios::binary);
+            cmd.read(reinterpret_cast<char *>(w.words),sizeof(w.words));
+            w.count=unsigned(cmd.gcount())/4;
+            std::ifstream image(render?"build/triangle.state":"build/vector.state",std::ios::binary);
+            assert(image.read(reinterpret_cast<char *>(w.code),render ? 12288:4096));
+        }
+        XeResult result{};
+        auto kr=xeNativeTransaction(&io,9,stage,&w,&result,wakePort);
+        assert(kr==(d.corrupt ? kIOReturnBadArgument:0) && result.checked==result.expected);
+        assert(d.wakes==(stage && !d.corrupt ? 1u:0u) && !d.opened && !as.inFlight() && as.tables()==1);
+        assert(as.renew());
+    }
+    assert(board.registrations.size()==4 && board.deregistrations.size()==4);
+    auto &bank=*gpu.clients;
+    for (unsigned j=0;j<3;++j) {
+        unsigned code=j ? 0x90006000u:0x90001008u;
+        auto lane=bank.open(as.root(),Contexts::Compute,as.root());
+        assert(lane>0 && bank.submit(lane,as.root(),1,nullptr,66));
+        auto &ct=*static_cast<CTMemory *>(board.allocs[7].cpu);
+        auto put=[&](uint32_t word) {
+            ct.g2h[ct.rx.tail]=word;
+            ct.rx.tail=(ct.rx.tail+1)&32767;
+        };
+        put(j==2 ? 3:2);
+        put(code);
+        put(Contexts::first+lane);
+        if (j==2) put(1);
+        assert(gpu.primaryIRQ() && bank.slots[lane].faulted && !bank.slots[0].faulted);
+        assert(!bank.retire(lane,as.root(),1) && bank.revoke(lane,as.root(),true));
+        assert(bank.slots[lane].state==Contexts::Banned && bank.revoke(lane,as.root(),false));
+    }
+    puts("M1 5/6/8 -> MI BCS0 CCS0 RCS0 -> IRQ -> wake, sealed copy, mutation and alias rejection passed");
+}
+}
+int main() {
+    assert(!IOCreateReceivePort(kOSAsyncCompleteMessageID,&wakePort));
+    message(XeScheduled);
+    assert(xeNativeWait(wakePort,5)!=KERN_SUCCESS);
+    message(XeScheduled);
+    message(XeCompleted,1);
+    assert(xeNativeWait(wakePort,100)==kIOReturnIOError);
+    verifyLinked();
+    Board board;
+    board.run(nullptr,scenario);
+    assert(!mach_port_mod_refs(mach_task_self(),wakePort,MACH_PORT_RIGHT_RECEIVE,-1));
+}

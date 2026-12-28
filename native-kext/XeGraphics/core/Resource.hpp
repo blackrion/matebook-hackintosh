@@ -19,20 +19,23 @@ class Resource {
     unsigned depth = 0;
     uint32_t id = 0;
     uint64_t address = 0;
-    unsigned length = 0;
+    unsigned length = 0, proof = 0;
     void *descriptor = nullptr;
 public:
-    bool prepare(AddressSpace &as, void *key, uint64_t va, unsigned bytes, Pages pages) {
+    unsigned profileMask() const { return proof; }
+    bool prepare(AddressSpace &as, void *key, uint64_t va, unsigned bytes, Pages pages,
+                 profile::Program kind=profile::Data,unsigned mask=0) {
         if (!key || (object && (!depth || key != object || space != &as ||
             address != va || length != bytes || pages.descriptor != descriptor)) || depth == ~0u) return false;
         if (!object) {
             if (!pages.pin || !pages.page || !pages.drop || !pages.descriptor ||
                 !pages.pin(pages.descriptor, bytes)) return false;
-            if (!binding.import(as, va, bytes, pages.descriptor, pages.page, pages.drop, id))
+            if (!binding.import(as, va, bytes, pages.descriptor, pages.page, pages.drop, id, kind))
                 return false;
             object = key;
             address = va;
             length = bytes;
+            proof = mask;
             descriptor = pages.descriptor;
             space = &as;
         }
@@ -60,6 +63,6 @@ public:
         return true;
     }
 private:
-    void clear() { depth = id = length = 0; address = 0; descriptor = object = nullptr; space = nullptr; }
+    void clear() { depth = id = length = proof = 0; address = 0; descriptor = object = nullptr; space = nullptr; }
 };
 }

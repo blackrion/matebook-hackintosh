@@ -37,7 +37,8 @@ static inline uint32_t xeParseSegment(const void *data, size_t length) {
 }
 
 // 25G342 DSC and Family2 44210/44292/451a5..451bb/46fb1/46fc3.
-// Single-entry subset. Leave opaque words zero until their contract is known.
+// 4533f/453e6: scheduled and completed block-fence cookies respectively.
+enum { XeScheduled=0x584501, XeCompleted=0x584502 };
 typedef struct {
     uint32_t first, second;
     uint64_t opaque[2];
@@ -51,7 +52,8 @@ static inline int xeValidSubmit(const void *ptr, size_t len, uint32_t a, uint32_
     if (!ptr || len != sizeof(args)) return 0;
     __builtin_memcpy(&args, ptr, sizeof(args));
     return !args.reserved && args.count == 1 && args.item.first && args.item.second &&
-        args.item.first != args.item.second && !args.item.opaque[0] && !args.item.opaque[1] &&
+        args.item.first != args.item.second && ((!args.item.opaque[0] && !args.item.opaque[1]) ||
+        (args.item.opaque[0]==XeScheduled && args.item.opaque[1]==XeCompleted)) &&
         (!a || a == args.item.first) && (!b || b == args.item.second);
 }
 

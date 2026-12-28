@@ -14,7 +14,8 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
     io.write(tile, 1);
     auto m = io.read(master);
     if (m == ~0u) return false;
-    bool ct = false, media = false, engine = false, render = false;
+    bool ct = false, media = false, render = false;
+    unsigned engine=0;
     bool stalled=m & ~0x10003u;
     io.write(master, m & 0x10003);
     for (unsigned bank = 0; bank < 2; ++bank) {
@@ -39,7 +40,7 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
             else if (instance) continue;
             else if (cls == 4 && (id&0xffff)==0x8000) ct = true;
             else if ((cls==0 || cls==3 || cls==5) && (id&0xffff)==1) {
-                engine=true;
+                engine|=1u<<cls;
                 render|=cls==0;
             }
             else continue;
@@ -63,7 +64,7 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
 #endif
         stalled=true;
     }
-    if (engine && events.clients) events.clients(events.receiver);
+    if (engine && events.clients) events.clients(events.receiver,engine);
     // A scheduling acknowledgement is not retirement. Read the GPU-written
     // stamp only on an engine event and wake after the exact token retires.
     if (render && events.stamp && events.wake) {
