@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define NM_GENERIC
+#include "../air/read_file.h"
 #include "../xe_submit/generic_encoder.h"
 #include "../xe_submit/surface_submit.h"
 #include "../air/direct.h"
@@ -126,14 +127,10 @@ static void inputs(uint8_t *mem, nm_bindings *b, nm_vertex_layout *attrs) {
 }
 
 static int run(const char *path, const char *first, const char *second, bool offline) {
-    FILE *file=fopen(path,"rb");
-    if (!file) return 1;
-    fseek(file,0,SEEK_END);
-    long len=ftell(file);
-    rewind(file);
-    uint8_t *data=len>0 ? malloc(len) : NULL,*mem=calloc(1,RT);
-    bool ok=data && fread(data,1,len,file)==(size_t)len;
-    fclose(file);
+    size_t len;
+    uint8_t *data = nm_read_file(path, SIZE_MAX, &len);
+    if (!data) return 1;
+    uint8_t *mem = calloc(1,RT);
     nm_metallib_t lib={0};
     nm_air_module_t m[2]={0};
     nm_pipeline p={0};
@@ -146,7 +143,7 @@ static int run(const char *path, const char *first, const char *second, bool off
     const char *tag=test!=SKY && test!=QUARTZ ? getenv("NM_TEST_TAG") : "";
     if (!tag) tag="";
     printf("fixture %u %s%s\n",test,tag,first);
-    if (!ok || !mem || !direct(data,len,&lib)) goto done;
+    if (!mem || !direct(data,len,&lib)) goto done;
     size_t index[2]={SIZE_MAX,SIZE_MAX};
     for (unsigned i=0;i<1u+!!second;i++) {
         char entry[128];

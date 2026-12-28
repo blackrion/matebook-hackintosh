@@ -105,7 +105,7 @@ bool nm_archive_read(const char *path,nm_archive *out) {
     FILE *f=fopen(path,"rb");
     if (!f) return false;
     long len=fseek(f,0,SEEK_END) ? -1 : ftell(f);
-    rewind(f);
+    if (fseek(f,0,SEEK_SET)) { fclose(f); return false; }
     nm_archive a={0};
     if (len>=(long)sizeof(format)+4 && len<=MAX_FILE) a.storage=malloc(len);
     bool ok=a.storage && fread(a.storage,len,1,f) && fgetc(f)==EOF && !ferror(f);

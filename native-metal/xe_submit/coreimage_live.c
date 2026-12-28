@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define NM_TEXTURE_SIDE 384
+#include "../air/read_file.h"
 #include "storage_2d.h"
 #include "../compiler/isa_cache.h"
 #include "../air/direct.h"
@@ -73,13 +74,9 @@ int main(int argc, char **argv) {
     chain = !strcmp(argv[1],"chain");
     bool texture = chain || !strcmp(argv[1],"texture");
     if (!texture && strcmp(argv[1],"buffer")) return 1;
-    FILE *fp = fopen(argv[3],"rb");
-    if (!fp || fseek(fp,0,SEEK_END)) return 1;
-    long length = ftell(fp);
-    rewind(fp);
-    uint8_t *data = length>0 && length<=16*1024*1024 ? malloc(length) : NULL;
-    bool read_ok = data && fread(data,length,1,fp)==1;
-    fclose(fp);
+    size_t length;
+    uint8_t *data = nm_read_file(argv[3], 16*1024*1024, &length);
+    if (!data) return 1;
     nm_metallib_t lib = {0};
     nm_intel_cs_binary_t bin = {0}, first = {0};
     uint8_t *next = NULL;
@@ -88,7 +85,7 @@ int main(int argc, char **argv) {
     char err[256] = {0};
     int status = 1;
     uint8_t *image = calloc(1,BYTES);
-    if (!cache || !image || !read_ok || !direct(data,length,&lib)) goto done;
+    if (!cache || !image || !direct(data,length,&lib)) goto done;
     const nm_metallib_fn_t *fn = nm_metallib_find(&lib,texture ?
         "convert_rgb8_to_rgba8_texture" : "convert_rgb8_to_rgba8_buffer");
     alarm(5);

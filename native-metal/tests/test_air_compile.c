@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../air/read_file.h"
 #include "../air/metallib.h"
 #include "../air/air_bc.h"
 #include "../compiler/air_to_intel.h"
@@ -12,20 +13,13 @@ int main(int argc, char **argv) {
     const char *path = (argc > 1) ? argv[1] : "/tmp/native-metal-proto/vec_add.metallib";
     const char *entry = (argc > 2) ? argv[2] : "vec_add";
 
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { perror("fopen"); return 1; }
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-    if (!buf || fread(buf, 1, (size_t)sz, fp) != (size_t)sz) {
-        fclose(fp); free(buf); return 1;
-    }
-    fclose(fp);
+    size_t sz;
+    uint8_t *buf = nm_read_file(path, SIZE_MAX, &sz);
+    if (!buf) { fprintf(stderr, "cannot read %s\n", path); return 1; }
 
     char err[256] = {0};
     nm_metallib_t lib;
-    if (!nm_metallib_parse(buf, (size_t)sz, &lib, err, sizeof(err))) {
+    if (!nm_metallib_parse(buf, sz, &lib, err, sizeof(err))) {
         fprintf(stderr, "metallib parse failed: %s\n", err);
         free(buf); return 1;
     }
@@ -51,7 +45,12 @@ int main(int argc, char **argv) {
             selects += op->kind == NM_OP_SELECT && mod.types[mod.values[op->op2].type_id].kind == NM_TY_VECTOR;
         }
         printf("ALLOCA=%u SWITCH=%u VSELECT=%u SHUFFLEVECTOR=%u\n",allocas,switches,selects,shuffles);
-        if (!allocas || !switches || !selects || !shuffles) return 1;
+        if (!allocas || !switches || !selects || !shuffles) {
+            nm_air_module_dispose(&mod);
+            nm_metallib_dispose(&lib);
+            free(buf);
+            return 1;
+        }
     }
     nm_intel_cs_binary_t bin;
     if (!nm_compile_air_to_intel_cs(&mod, 64, &bin, err, sizeof(err))) {

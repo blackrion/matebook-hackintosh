@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../air/read_file.h"
 #include "../air/direct.h"
 #include "../compiler/func_const.h"
 #include "image_audit.h"
@@ -82,22 +83,19 @@ static bool check_module(const nm_metallib_fn_t *fn, unsigned *entries) {
 int main(int argc, char **argv) {
     unsigned modules=0, entries=0, examples=0;
     for (int k=1; k<argc; k++) {
-        FILE *fp=fopen(argv[k],"rb");
-        if (!fp || fseek(fp,0,SEEK_END)) return 1;
-        long size=ftell(fp);
-        rewind(fp);
-        uint8_t *data=size>0 ? malloc(size) : NULL;
+        size_t size;
+        uint8_t *data = nm_read_file(argv[k], SIZE_MAX, &size);
+        if (!data) return 1;
         nm_metallib_t lib={0};
-        if (!data || fread(data,1,size,fp)!=(size_t)size || !direct(data,size,&lib)) return 1;
-        fclose(fp);
-        for (size_t i=0; i<lib.function_count; i++) {
+        bool ok = direct(data,size,&lib);
+        for (size_t i=0; ok && i<lib.function_count; i++) {
             const nm_metallib_fn_t *fn=lib.functions+i;
             const char marker[]=".MTL_FC_INIT_";
             if (!memmem(fn->bitcode,fn->bitcode_size,marker,sizeof(marker)-1)) continue;
             alarm(15);
-            if (!check_module(fn,&entries)) return 1;
-            if (!strcmp(fn->name,"reduce_add_int8_int32")) {
-                if (!check_mps(fn)) return 1;
+            ok = check_module(fn,&entries);
+            if (ok && !strcmp(fn->name,"reduce_add_int8_int32")) {
+                ok = check_mps(fn);
                 examples++;
             }
             alarm(0);
@@ -105,6 +103,7 @@ int main(int argc, char **argv) {
         }
         nm_metallib_dispose(&lib);
         free(data);
+        if (!ok) return 1;
     }
     printf("25G342 FC metadata -> NIR immediates: %u modules, %u constants\n",modules,entries);
     return examples!=1 || modules!=2136 || entries!=8662 || !audit_passed(audit_loaded_images());

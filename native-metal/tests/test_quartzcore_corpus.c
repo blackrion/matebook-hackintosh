@@ -3,6 +3,7 @@
 #include "../compiler/air_render.h"
 #include "../compiler/air_to_intel.h"
 #include "image_audit.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <signal.h>
@@ -112,20 +113,31 @@ static bool collect(job jobs[MPS_WORKERS], unsigned *active) {
 static int scan(const char *path, stats totals[6], failure **failures, unsigned *count) {
     FILE *fp = fopen(path,"rb");
     struct stat st;
-    if (!fp || fstat(fileno(fp),&st) || st.st_size <= 0) return 1;
+    if (!fp) return 1;
+    if (fstat(fileno(fp),&st) || st.st_size <= 0) {
+        fclose(fp);
+        return 1;
+    }
     uint8_t *data = mmap(NULL,st.st_size,PROT_READ,MAP_PRIVATE,fileno(fp),0);
     fclose(fp);
-    nm_metallib_t lib = {0};
-    if (data == MAP_FAILED || !direct(data,st.st_size,&lib)) return 1;
-    size_t capacity = *count + lib.function_count;
-    failure *list = realloc(*failures,capacity*sizeof(*list));
-    if (!list) return 1;
-    memset(list+*count,0,lib.function_count*sizeof(*list));
-    *failures = list;
+    if (data == MAP_FAILED) return 1;
+
+    int status = 1;
     unsigned modules = 0, active = 0, kernels = 0;
     job jobs[MPS_WORKERS];
-    kernel_result *results = getenv("NM_MPS") ? calloc(lib.function_count,sizeof(*results)) : NULL;
-    if (getenv("NM_MPS") && !results) return 1;
+    kernel_result *results = NULL;
+    nm_metallib_t lib = {0};
+    nm_air_module_t m = {0};
+    if (!direct(data,st.st_size,&lib)) goto done;
+    size_t capacity = *count + lib.function_count;
+    failure *list = realloc(*failures,capacity*sizeof(*list));
+    if (!list) goto done;
+    memset(list+*count,0,lib.function_count*sizeof(*list));
+    *failures = list;
+    if (getenv("NM_MPS")) {
+        results = calloc(lib.function_count,sizeof(*results));
+        if (!results) goto done;
+    }
     bool retry=results && getenv("NM_MPS_RETRY");
     for (size_t i = 0; i < lib.function_count; i++) {
         nm_metallib_fn_t *f = &lib.functions[i];
@@ -142,7 +154,6 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             printf("%s %s%s ",label[library ? 5 : f->stage],f->name,tile ? " [imageblock]" : "");
         fflush(stdout);
         char err[768];
-        nm_air_module_t m;
         if (results && f->stage == NM_AIR_STAGE_KERNEL) {
             // One-based ordinal across all libraries, including duplicate names.
             ordinal++;
@@ -151,11 +162,15 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             result->index = ordinal;
             result->name = f->name;
             result->tile = tile;
-            if (active == (retry ? 1u : MPS_WORKERS) && !collect(jobs,&active)) return 1;
+            if (active == (retry ? 1u : MPS_WORKERS) && !collect(jobs,&active)) goto done;
             int fd[2];
-            if (pipe(fd)) return 1;
+            if (pipe(fd)) goto done;
             pid_t pid = fork();
-            if (pid < 0) return 1;
+            if (pid < 0) {
+                close(fd[0]);
+                close(fd[1]);
+                goto done;
+            }
             if (!pid) {
                 close(fd[0]);
                 if (signal(SIGALRM,timed_out) == SIG_ERR) _exit(1);
@@ -185,13 +200,15 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         bool large = f->stage == NM_AIR_STAGE_FRAGMENT && !strncmp(f->name,"fixed_frag_",11);
         alarm(large ? 300 : 15);
         bool ok = nm_air_bc_decode(f->bitcode,f->bitcode_size,f->name,&m,err,sizeof(err));
-        if (ok && (library ? m.stage != NM_AIR_STAGE_UNKNOWN : m.stage != f->stage)) return 1;
+        if (ok && (library ? m.stage != NM_AIR_STAGE_UNKNOWN : m.stage != f->stage)) goto done;
         if (library) {
             if (!exports) {
                 nm_air_module_t absent;
                 char why[128];
-                if (nm_air_bc_decode(f->bitcode,f->bitcode_size,"__missing_export__",&absent,why,sizeof(why)))
-                    return 1;
+                if (nm_air_bc_decode(f->bitcode,f->bitcode_size,"__missing_export__",&absent,why,sizeof(why))) {
+                    nm_air_module_dispose(&absent);
+                    goto done;
+                }
             }
             exports++;
             decoded_exports += ok;
@@ -221,9 +238,9 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
                         bad.kernel_fn_type_id = bad.types[bad.kernel_fn_type_id].elem_type;
                         m.visible = &bad;
                         nm_intel_cs_binary_t rejected;
-                        if (nm_compile_air_to_intel_cs(&m,32,&rejected,err,sizeof(err)) ||
-                            !strstr(err,"visible signature mismatch")) return 1;
+                        bool accepted = nm_compile_air_to_intel_cs(&m,32,&rejected,err,sizeof(err));
                         nm_intel_cs_binary_dispose(&rejected);
+                        if (accepted || !strstr(err,"visible signature mismatch")) goto done;
                     }
                     m.visible = visible;
                     m.visible_count = visible[1].inst_count ? 2 : 0;
@@ -239,7 +256,7 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             if (!bytes && !strcmp(err,"unlinked visible function table")) unlinked++;
         } else if (ok) bytes = nm_compile_stage(&m,&valid,err,sizeof(err));
         printf("AIR=%d NIR=%d ISA=%uB %s\n",ok,valid,bytes,err);
-        if (bytes && !valid) return 1;
+        if (bytes && !valid) goto done;
         if (!bytes && (!tile || getenv("NM_MPS")))
             record(list,count,err);
         for (unsigned j = 0; j < 6; j++) {
@@ -252,13 +269,13 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
         nm_air_module_dispose(&m);
         alarm(0);
     }
-    while (active) if (!collect(jobs,&active)) return 1;
+    while (active) if (!collect(jobs,&active)) goto done;
     for (unsigned i=0; i<kernels; i++) {
         kernel_result *r = results+i;
         if (retry) printf("retry ordinal %u\n",r->index);
         printf("CS %s%s AIR=%d NIR=%d ISA=%uB %s\n",r->name,r->tile ? " [imageblock]" : "",
                r->air,r->valid,r->bytes,r->error);
-        if (r->bytes && !r->valid) return 1;
+        if (r->bytes && !r->valid) goto done;
         if (!r->bytes) record(list,count,r->error);
         for (unsigned j=2; j <= (r->tile ? 4u : 3u); j++) {
             totals[j].count++;
@@ -267,11 +284,20 @@ static int scan(const char *path, stats totals[6], failure **failures, unsigned 
             totals[j].isa += r->bytes != 0;
         }
     }
-    free(results);
     printf("%s exports=%zu modules=%u\n",path,lib.function_count,modules);
+    status = 0;
+done:
+    alarm(0);
+    while (active) {
+        job pending = jobs[--active];
+        close(pending.fd);
+        while (waitpid(pending.pid,NULL,0) < 0 && errno == EINTR) {}
+    }
+    nm_air_module_dispose(&m);
+    free(results);
     nm_metallib_dispose(&lib);
     munmap(data,st.st_size);
-    return 0;
+    return status;
 }
 
 int main(int argc, char **argv) {
@@ -298,11 +324,16 @@ int main(int argc, char **argv) {
     stats totals[6] = {0};
     failure *failures = NULL;
     unsigned count = 0;
-    if (argc == 1) {
-        if (scan("/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib",
-                 totals,&failures,&count)) return 1;
-    } else for (int i=1; i<argc; i++)
-        if (scan(argv[i],totals,&failures,&count)) return 1;
+    const char *quartz = "/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib";
+    int npaths = argc == 1 ? 1 : argc - 1;
+    for (int i = 0; i < npaths; i++) {
+        if (scan(argc == 1 ? quartz : argv[i+1],totals,&failures,&count)) {
+            free(failures);
+            nm_air_module_dispose(visible);
+            nm_air_module_dispose(visible+1);
+            return 1;
+        }
+    }
     if (count) qsort(failures,count,sizeof(*failures),ranked);
     for (unsigned i=0; i<count && i<5; i++)
         printf("%s %u %s\n",getenv("NM_MPS") ? "MPS" : "non-imageblock",failures[i].count,failures[i].reason);

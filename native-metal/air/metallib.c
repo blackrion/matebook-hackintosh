@@ -113,7 +113,6 @@ bool nm_metallib_parse(const uint8_t *buf, size_t len, nm_metallib_t *out, char 
 
         while (p + 4 <= e_end) {
             if (memcmp(buf + p, "ENDT", 4) == 0) {
-                p += 4;
                 break;
             }
             if (p + 6 > e_end) {

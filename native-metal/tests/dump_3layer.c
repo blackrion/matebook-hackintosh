@@ -35,7 +35,7 @@ int main(int argc, char **argv) {
     int status = 1;
     if (fseek(fp, 0, SEEK_END)) goto done;
     long size = ftell(fp);
-    rewind(fp);
+    if (fseek(fp, 0, SEEK_SET)) goto done;
     if (size <= 0 || !(data = malloc(size)) || fread(data, 1, size, fp) != (size_t)size ||
         !nm_metallib_parse(data, size, &lib, error, sizeof(error))) goto done;
     unsigned count = 0;

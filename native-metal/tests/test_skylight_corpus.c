@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../air/read_file.h"
 #include "../compiler/air_render.h"
 #ifdef NDEBUG
 #error SkyLight requires Mesa validation
@@ -10,17 +11,14 @@
 int main(int argc, char **argv) {
     bool fixture = argc == 3 && !strcmp(argv[2],"--fixture");
     if (argc != 2 && !fixture) return 1;
-    FILE *fp = fopen(argv[1], "rb");
-    if (!fp || fseek(fp, 0, SEEK_END)) return 1;
-    long size = ftell(fp);
-    rewind(fp);
-    uint8_t *data = size > 0 ? malloc(size) : NULL;
-    if (!data || fread(data, 1, size, fp) != (size_t)size) return 1;
-    fclose(fp);
+    size_t size;
+    uint8_t *data = nm_read_file(argv[1], SIZE_MAX, &size);
+    if (!data) return 1;
     nm_metallib_t lib = {0};
     char err[768];
     if (!nm_metallib_parse(data, size, &lib, err, sizeof(err))) {
         fprintf(stderr, "%s\n", err);
+        free(data);
         return 1;
     }
     unsigned air = 0, nir = 0, isa = 0, vs = 0, vs_isa = 0, fs = 0;

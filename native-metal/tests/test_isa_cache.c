@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../air/read_file.h"
 #include "../compiler/isa_cache.h"
 #include "../air/direct.h"
 #include "image_audit.h"
@@ -68,13 +69,9 @@ static void file_digest(const char *path, unsigned char hash[32]) {
 int main(int argc, char **argv) {
     CHECK(argc==3 || argc==4);
     const char *dir = argv[1];
-    FILE *fp = fopen(argv[2],"rb");
-    CHECK(fp && !fseek(fp,0,SEEK_END));
-    long size = ftell(fp);
-    rewind(fp);
-    uint8_t *data = malloc(size);
-    CHECK(data && fread(data,size,1,fp)==1);
-    fclose(fp);
+    size_t size;
+    uint8_t *data = nm_read_file(argv[2], SIZE_MAX, &size);
+    CHECK(data);
     nm_metallib_t lib = {0};
     CHECK(direct(data,size,&lib));
     const nm_metallib_fn_t *fn = nm_metallib_find(&lib,argc==4 ? "slm_reduce" : "convert_rgb8_to_rgba8_buffer");
@@ -114,7 +111,7 @@ int main(int argc, char **argv) {
     unsigned char original[32], rebuilt_hash[32];
     file_digest(path,original);
     for (int i=0;i<3;i++) {
-        fp = fopen(path,"r+b");
+        FILE *fp = fopen(path,"r+b");
         CHECK(fp);
         long offset = i==0 ? -1 : i==1 ? 4 : 16;
         CHECK(!fseek(fp,offset,i==0 ? SEEK_END : SEEK_SET));
