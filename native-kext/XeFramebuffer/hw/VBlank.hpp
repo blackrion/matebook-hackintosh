@@ -5,10 +5,13 @@ namespace xe {
 class VBlank {
     uint64_t sequence = 0;
     uint32_t last = 0;
+    uint32_t pipeB=0, hotplug=0;
     bool reset = true;
 public:
     // Display power loss may reset FRMCOUNT. Keep the software timeline.
     void rebase() { reset=true; }
+    uint32_t externalCount() const { return pipeB; }
+    uint32_t connections() const { return hotplug; }
     uint64_t count() const { return sequence; }
     Panel::Result handle(XeMMIO, Transaction &, uint32_t master, uint64_t ns, bool expired = false);
 };

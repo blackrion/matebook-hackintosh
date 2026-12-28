@@ -23,10 +23,15 @@ static_assert(sizeof(CTMemory) == 0x22000 && __builtin_offsetof(CTMemory, rx) ==
 class GuCPhysCT {
     XeMMIO io{};
     CTMemory *mem = nullptr;
+    uint32_t notify=0x1901f0, flag=0x190240;
+    uint16_t sequence=0;
     uint32_t sent = 0, consumed = 0;
     bool request(uint32_t action, uint32_t arg, uint32_t value);
 public:
-    bool enable(XeMMIO, CTMemory *, uint32_t ggtt);
+    bool enable(XeMMIO, CTMemory *, uint32_t ggtt, bool media=false);
+    bool softReset() { return mem && request(0x5507,0,0); }
+    bool command(const uint32_t *,unsigned);
+    bool drained() const;
     // Invalidate CPU access only. The owner must stop DMA before reuse.
     void invalidate() { mem = nullptr; }
     CTB::Result put(const uint32_t *, unsigned, uint16_t);

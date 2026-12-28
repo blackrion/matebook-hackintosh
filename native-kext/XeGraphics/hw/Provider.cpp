@@ -4,15 +4,24 @@
 #include "Platform.hpp"
 #include "Reserve.hpp"
 #include "Binding.hpp"
+#include "Takeover.hpp"
 namespace xe {
 struct Provider {
-    Reservation grant{};
+    Block pixels{};
+    IOAccelResource2 *displayResource=nullptr;
+    IOFramebuffer *fb=nullptr;
+    IOGraphicsAccelerator2 *gpu=nullptr;
+    IORangeAllocator *ranges[2]{};
+    bool enabled=true;
+    uint64_t staged=0, retired=0;
+    static Provider &get(void *p) { return *static_cast<Provider *>(p); }
     KernelMemory memory{};
     mtl::ReservationOwner owner;
     PCIBinding binding;
     ~Provider() {
         owner.release();
-        if (grant.drop) grant.drop(grant.family.ctx);
+        for (auto r:ranges) if (r) r->release();
+        delete static_cast<DMAStorage *>(pixels.ref);
     }
 };
 #pragma clang diagnostic push
@@ -22,30 +31,35 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     if (!pci || !Bar0::matches(service) || out.release) return false;
     auto p=new Provider;
     if (!p) return false;
-    auto &g=p->grant;
+    static const uint8_t css[]={
+#include "../../build/mtl_css.inc"
+    };
+    static_assert(sizeof(css)==320320);
     auto &hw=p->binding;
     GOP snapshot{};
     if (!hw.probe(pci,client) || !GOP::probe(DisplayRead::from(hw.io),snapshot)) {
         delete p;
         return false;
     }
-    // Validate a real DMA mapping without publishing a single GGTT entry.
-    auto test=DMAStorage::allocate(4096);
-    if (!test.ref) { delete p; return false; }
-    delete static_cast<DMAStorage *>(test.ref);
-    // Both views must agree before requesting any destructive ownership.
-    if (!out.connect(pci,client,hw.io)) { delete p; return false; }
-    // Firmware, GGTT ownership and Family2 callbacks are a separate contract.
-    if (pci->callPlatformFunction("XeBootLeaseMTL7D55V1",false,&g,nullptr,nullptr,nullptr)
-        != kIOReturnSuccess) { p->grant={}; delete p; return false; }
-    if (pci->callPlatformFunction("XePowerLeaseMTL7D55V1",false,&out.power,nullptr,nullptr,nullptr)
-        != kIOReturnSuccess) { delete p; return false; }
-
+    mtl::Takeover layout;
+    if (!out.connect(pci,client,hw.io) || !layout.choose(snapshot,hw.bar.gsm(),hw.bar2->getLength())) {
+        delete p; return false;
+    }
     p->memory.provider=pci;
-
-    if (!g.drop || !g.wake || !g.ranges[0] || !g.ranges[1] || !g.pixels.ref ||
-        !g.family.resolve || !g.family.framebuffer || !g.family.destroy || !g.family.decode ||
-        !g.family.signal || !g.family.mode || g.bytes!=320320) { delete p; return false; }
+    p->fb=out.display.fb;
+    p->gpu=OSDynamicCast(IOGraphicsAccelerator2,client);
+    p->pixels=DMAStorage::allocate(mtl::pixelBytes);
+    if (!p->gpu || !p->pixels.ref) { delete p; return false; }
+    __builtin_memset(p->pixels.cpu,0,mtl::pixelBytes);
+    for (unsigned i=0;i<2;++i) {
+        auto r=IORangeAllocator::withRange(0,4096,16,IORangeAllocator::kLocking);
+        if (!r) { delete p; return false; }
+        p->ranges[i]=r;
+        r->deallocate(i?0x80000000:0x10000,i?0x70000000:0x7fff0000);
+    }
+    GOP check{};
+    if (!GOP::probe(DisplayRead::from(hw.io),check) ||
+        __builtin_memcmp(&check,&snapshot,sizeof(check))) { delete p; return false; }
     if (!hw.enableDMA()) { delete p; return false; }
     auto command=pci->configRead16(kIOPCIConfigCommand);
     mtl::Apertures bars{&hw,[](void *ctx,XeMMIO &io,volatile uint64_t *&gsm) {
@@ -57,26 +71,69 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         return static_cast<PCIBinding *>(ctx)->bar2->getLength();
     },[](void *) { /* PCIBinding outlives ReservationOwner. */ }};
     if (!p->owner.XeReserveMTL7D55V1(bars,p->memory.allocator(),pci->configRead32(kIOPCIConfigVendorID),
-            command,g.base,g.length,g.pixels,g.css,g.bytes) ||
-        !p->owner.XeAcquireMTL7D55V1(pci->configRead8(8),out.image)) { delete p; return false; }
-    g.family.submit=out.family.submit;
-    g.family.cancel=out.family.cancel;
-    out.family=g.family;
-    out.family.hardware=&p->owner.boot;
-    out.family.scanout=[](void *b){ return static_cast<mtl::GuCBoot *>(b)->scanout(); };
-    out.family.stage=[](void *b,uint64_t root,uint64_t token){
-        return static_cast<mtl::GuCBoot *>(b)->stage(root,token);
+            command,layout.window.base,layout.window.bytes,p->pixels,css,sizeof(css)) ||
+        !p->owner.XeAcquireMTL7D55V1(pci->configRead8(8),out.image) ||
+        !p->owner.boot.protect(snapshot) || !p->owner.boot.power(out.power)) { delete p; return false; }
+    auto &family=out.family;
+    family.ctx=p;
+    family.hardware=p;
+    family.scanout=[](void *b){ return Provider::get(b).owner.boot.scanout(); };
+    family.stage=[](void *b,IOMemoryDescriptor *backing,uint64_t root,uint64_t token){
+        auto &p=Provider::get(b);
+        auto deadline=p.owner.boot.stage(root,token);
+        // A timestamp for an unrelated compute buffer never authorizes a flip.
+        auto pixels=static_cast<DMAStorage *>(p.pixels.ref)->buffer;
+        __atomic_store_n(&p.staged,deadline && backing==pixels?token:0,__ATOMIC_RELEASE);
+        return deadline;
     };
-    out.ranges[0]=g.ranges[0];
-    out.ranges[1]=g.ranges[1];
+    // 25G342 Resource2::map publishes the selected IOAccelMemory at +0x70.
+    // Only accept an entire descriptor owned by our SysMemory subclass.
+    family.resolve=[](void *,IOAccelShared2 *shared,IOAccelResource2 *r,Family::Range &range) {
+        if (!shared || !r) return false;
+        auto bytes=reinterpret_cast<const uint8_t *>(r);
+        IOAccelMemoryMap *map=nullptr;
+        __builtin_memcpy(&map,bytes+0x40,sizeof(map));
+        if (!map && r->map()) __builtin_memcpy(&map,bytes+0x40,sizeof(map));
+        IOAccelMemory *memory=nullptr;
+        __builtin_memcpy(&memory,bytes+0x70,sizeof(memory));
+        if (!map || !memory || !memory->metaCast("XeSysMemory")) return false;
+        IOMemoryDescriptor *d=nullptr;
+        __builtin_memcpy(&d,reinterpret_cast<const uint8_t *>(memory)+0xd0,sizeof(d));
+        uint64_t n=0;
+        __builtin_memcpy(&n,bytes+0xc8,sizeof(n));
+        if (!d || !n || n>32*1024*1024 || (n&4095) || d->getLength()!=n) return false;
+        range={nullptr,d,map->getGPUVirtualAddress(),unsigned(n)};
+        return range.va!=0;
+    };
+    family.framebuffer=[](void *ctx,IOFramebuffer *fb,IOAccelResource2 *r)->IOAccelSysMemory * {
+        auto &p=Provider::get(ctx);
+        if (!r || fb!=p.fb || p.displayResource) return nullptr;
+        auto buffer=static_cast<DMAStorage *>(p.pixels.ref)->buffer;
+        auto sys=IOAccelSysMemory::withMemoryDescriptor(p.gpu,r,buffer);
+        if (sys) p.displayResource=r;
+        return sys;
+    };
+    family.destroy=[](void *ctx,IOFramebuffer *fb,IOAccelResource2 *r){
+        auto &p=Provider::get(ctx);
+        if (p.fb==fb && p.displayResource==r) p.displayResource=nullptr;
+    };
+    family.mode=[](void *ctx,bool on){ __atomic_store_n(&Provider::get(ctx).enabled,on,__ATOMIC_RELEASE); };
+    family.decode=[](void *ctx,IOAccelDisplayPipeTransaction2 *t,void *r,Flip &f){
+        auto &p=Provider::get(ctx);
+        if (!t || !r || p.displayResource!=r || !__atomic_load_n(&p.enabled,__ATOMIC_ACQUIRE)) return false;
+        f.fence=__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE);
+        return f.fence && f.fence>__atomic_load_n(&p.retired,__ATOMIC_ACQUIRE);
+    };
+    out.ranges[0]=p->ranges[0];
+    out.ranges[1]=p->ranges[1];
     out.stamps=static_cast<DMAStorage *>(p->owner.boot.stamps().ref)->buffer;
     out.events={p,[](void *ctx)->uint64_t {
         auto b=static_cast<Provider *>(ctx)->owner.boot.stamps();
         return __atomic_load_n(static_cast<uint32_t *>(b.cpu)+16,__ATOMIC_ACQUIRE);
     },[](void *ctx,uint64_t token) {
-        auto &r=static_cast<Provider *>(ctx)->grant;
-        r.wake(r.family.ctx,token);
+        __atomic_store_n(&Provider::get(ctx).retired,token,__ATOMIC_RELEASE);
     },nullptr};
+    out.events.media=[](void *ctx){ return Provider::get(ctx).owner.boot.mediaIRQ(); };
     out.pin=[](void *ctx,Block b,uint32_t a){ return static_cast<Provider *>(ctx)->owner.boot.pin(b,a); };
     out.unpin=[](void *ctx,Block b,uint32_t a){ static_cast<Provider *>(ctx)->owner.boot.unpin(b,a); };
     out.release=[](void *ctx){

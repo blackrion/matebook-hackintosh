@@ -101,7 +101,7 @@ bool reset(XeMMIO io) {
     if (!(io.read(0xc000)&1)) io.write(0x941c,8);
     return io.poll(0x941c,8,0,5000) && io.poll(0xc000,1,1,5000);
 }
-bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t hwsp) {
+bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t hwsp, bool media) {
     Partition p{};
     auto size=io.read(0xc050), base=io.read(0xc340);
     if (!addr || !hwsp || ((addr|hwsp)&4095) || hwsp>0xffffe000 ||
@@ -112,15 +112,15 @@ bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t
         io.write(0xc340,p.base);
         if ((io.read(0xc340)&0xffffc001)!=(p.base|1)) return false;
     }
-    for (unsigned i=0;i<2;++i) {
+    if (!media) for (unsigned i=0;i<2;++i) {
         unsigned engine=i?0x1a000:0x2000;
         io.write(engine+0x98,~0u);
         io.write(engine+0x80,hwsp+i*page);
         io.write(engine+0x29c,0x80008);
     }
-    io.write(0x14800,0x10001);
+    if (!media) io.write(0x14800,0x10001);
     io.write(0xcee8,1);
-    uint32_t params[15]={0,0,0,16,64,addr>>11,0x7d550000u|rev};
+    uint32_t params[15]={0,0,0,20,64,addr>>11,0x7d550000u|rev};
     for (unsigned i=0;i<15;++i) io.write(0xc180+4*i,params[i]);
     io.write(0xc064,0x8602);
     io.write(0x13816c,1);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Device.hpp"
+#include "Routes.hpp"
+#include <IOKit/IOTimerEventSource.h>
 #include "DisplayLink.hpp"
 #include "../../XeFramebuffer/hw/GOP.hpp"
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -11,18 +13,10 @@ namespace xe {
 // Kernel-only handoff. On success the platform owns reset, locked WOPCM,
 // ADS, pinned LRC and stamp storage until release. On error it unwinds
 // internally. No registry data is interpreted as pointers.
-// Trusted boot integration supplies signed CSS, exclusive DMA-visible ranges
-// and the Family2 resource owner. No registry or userspace pointer decoding.
-struct Reservation {
-    const uint8_t *css;
-    unsigned bytes, base, length;
-    Block pixels;
-    Family family;
-    IORangeAllocator *ranges[2];
-    void (*wake)(void *,uint64_t);
-    void (*drop)(void *);
-};
 struct Platform {
+    Routes routes;
+    IOTimerEventSource *timer=nullptr;
+    uint64_t deadline=0, watched=0;
     PowerLease power{};
     DisplayLink display{};
     bool connect(IOService *pci, IOService *accelerator, const XeMMIO &displayIO) {
@@ -57,7 +51,7 @@ struct Platform {
         return release && ranges[0] && ranges[1] && stamps && stamps->getLength() >= 4096 &&
             stamps->getBytesNoCopy() && !(uintptr_t(stamps->getBytesNoCopy()) & 3) &&
             family.framebuffer && family.destroy && family.decode && family.submit &&
-            family.cancel && family.signal;
+            family.cancel && family.mode;
     }
 };
 }

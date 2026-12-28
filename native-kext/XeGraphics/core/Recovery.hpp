@@ -4,7 +4,7 @@
 #include "GuCTransport.hpp"
 
 namespace xe {
-// Offline model. Caller serializes transitions on the device command gate.
+// Caller serializes transitions on the device command gate.
 // Tickets survive replay, GuC completions must match the new context epoch.
 class Recovery {
 public:
@@ -47,6 +47,14 @@ public:
         q.jobs[q.count++] = {id,nextFence};
         return nextFence++;
     }
+    // Single-flight hardware queue. Tokens also survive sleep/rebind and
+    // may have gaps following a failed stage or a different submission path.
+    bool track(Engine e, uint64_t id, uint64_t token) {
+        if (e>=Engines || queues[e].count || !token || token<nextFence || token==UINT64_MAX)
+            return false;
+        nextFence=token;
+        return submit(e,id)==token;
+    }
     Ticket head(Engine e) const {
         if (e>=Engines) return {};
         const auto &q = queues[e];
@@ -66,7 +74,7 @@ public:
         bank.add(Counters::hang);
         bank.add(Counters::banned_clients);
         // Quiesce any engine running this client. Never free an active DMA
-        // reference until the simulated stop acknowledgement has arrived.
+        // reference until the stop acknowledgement has arrived.
         for (auto &r : queues) {
             if (r.count && r.jobs[0].client==c->id && r.phase==Ready) r.phase=Quiescing;
             unsigned kept=0;

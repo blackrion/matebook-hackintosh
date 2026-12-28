@@ -4,10 +4,10 @@
 namespace xe::mtl {
 // Exclusive, initially empty GSM window supplied by the boot owner.
 // Offsets relative to that reservation, never absolute GPU addresses.
-enum Slot : unsigned { CSS, CT, ADS, Render, Compute, DPT, StampPage, Count };
+enum Slot : unsigned { CSS, CT, ADS, Render, Compute, DPT, StampPage, MediaADS, MediaCT, PowerPages, Count };
 constexpr unsigned page = 4096, contextBytes = 14*page, ringBytes = 4*page;
 constexpr unsigned dptBytes = 128*60*8, pixelBytes = 90*60*page;
-constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1550000, 0x1551000};
+constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1550000, 0x1551000, 0x2551000, 0x2573000, 0x2577000};
 struct Window {
     volatile uint64_t *gsm;
     uint32_t base, bytes;
@@ -40,5 +40,5 @@ static_assert(sizeof(guc_ads)==4572 && sizeof(guc_policies)==96 && sizeof(guc_gt
 constexpr unsigned privateOffset = (sizeof(AdsBlob)+4095)&~4095u;
 bool ads(Block, uint32_t address, unsigned privateBytes, uint32_t golden);
 bool reset(XeMMIO);
-bool parameters(XeMMIO, unsigned upload, uint32_t ads, uint8_t revision, uint32_t hwsp);
+bool parameters(XeMMIO, unsigned upload, uint32_t ads, uint8_t revision, uint32_t hwsp, bool media=false);
 }

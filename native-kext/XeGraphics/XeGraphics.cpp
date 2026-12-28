@@ -9,7 +9,9 @@
 #include "hw/Platform.hpp"
 #include "Events.inc"
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
 #include <mach/kmod.h>
+#include <kern/clock.h>
 #include <IOKit/IOLib.h>
 
 inline void *operator new(size_t, void *p) noexcept { return p; }
@@ -46,6 +48,8 @@ OSDefineMetaClassAndStructors(XeAccelDevice, IOAccelDevice2)
 class XeAccelSharedUserClient final : public IOAccelSharedUserClient2 {
     OSDeclareDefaultStructors(XeAccelSharedUserClient)
     xe::Resource mapping;
+    IOMemoryDescriptor *backing=nullptr;
+    IODMACommand *dma=nullptr;
     IOAccelShared2 *shared = nullptr;
 public:
     IORecursiveLock *gate = nullptr;
@@ -65,7 +69,10 @@ public:
     bool prepare(IOAccelShared2 *, IOAccelResource2 *);
     void complete(IOAccelResource2 *r) { mapping.complete(r); }
     bool submit(IOAccelResource2 *r, const void *a, const void *b) {
-        return mapping.submit(*gpu, r, a, b, ops.hardware, ops.stage);
+        return mapping.submit(*gpu,r,a,b,this,[](void *p,uint64_t root,uint64_t token) {
+            auto &c=*static_cast<XeAccelSharedUserClient *>(p);
+            return c.ops.stage(c.ops.hardware,c.backing,root,token);
+        });
     }
     void reap() { mapping.reap(); }
     bool start(IOService *p) override {
@@ -74,7 +81,7 @@ public:
         xe::Locked guard(gate);
         // SharedUserClient2::new_resource 2ba42, 2bca8.
         __builtin_memcpy(&shared, reinterpret_cast<const uint8_t *>(this)+0x100, sizeof(shared));
-        if (!*slot && shared && gpu->ready() && space->open(5) && space->open(6)) { *slot = this; return true; }
+        if (!*slot && shared && gpu->ready() && space->renew() && space->open(5) && space->open(6)) { *slot = this; return true; }
         IOAccelSharedUserClient2::stop(p);
         return false;
     }
@@ -146,6 +153,54 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
     Family ops{};
     XeAccelSharedUserClient *client = nullptr;
 public:
+    static uint64_t now() {
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+        return ns;
+    }
+    bool watchQueue() {
+        auto timer=IOTimerEventSource::timerEventSource(this,[](OSObject *obj,IOTimerEventSource *) {
+            auto g=static_cast<XeGraphics *>(obj);
+            xe::Locked guard(g->gate());
+            auto p=g->platform;
+            if (!p || !p->watched || !g->engine || now()<p->deadline) return;
+            if (g->engine->guc.runningToken()!=p->watched) return;
+            p->routes.disable(g->device.owner.io);
+            g->device.owner.space->timeout(*g->engine,p->watched);
+            p->watched=0;
+        });
+        if (!timer) return false;
+        if (device.source.loop->addEventSource(timer)!=kIOReturnSuccess) { timer->release(); return false; }
+        platform->timer=timer;
+        return true;
+    }
+    bool accepting() const { return platform && platform->timer && engine && engine->ready(); }
+    void watchSubmission() {
+        platform->watched=engine->guc.runningToken();
+        platform->deadline=now()+1000000000ull;
+        if (platform->timer->setTimeoutMS(1000)!=kIOReturnSuccess) {
+            platform->routes.disable(device.owner.io);
+            device.owner.space->timeout(*engine,platform->watched);
+        }
+    }
+    void disconnect() {
+        IOTimerEventSource *timer=nullptr;
+        {
+            xe::Locked guard(device.gate);
+            if (platform) {
+                timer=platform->timer;
+                platform->timer=nullptr;
+                platform->watched=0;
+                platform->routes.disable(device.owner.io);
+            }
+        }
+        if (timer) {
+            timer->cancelTimeout();
+            device.source.loop->removeEventSource(timer);
+            timer->release();
+        }
+        device.disconnect();
+    }
     bool prepareBoot(const xe::Boot &, Family, xe::Events,
                      decltype(xe::KernelMemory::pin), decltype(xe::KernelMemory::unpin));
     XeAccelSharedUserClient *owner(IOAccelShared2 *key) {
@@ -190,10 +245,10 @@ public:
                     auto g = static_cast<XeGraphics *>(obj);
                     auto &d = g->device;
                     xe::Locked guard(d.gate);
-                    if (!g->engine || !g->engine->active()) return;
+                    if (!g->platform || !g->platform->timer || !g->engine || !g->engine->active()) return;
                     xe::interrupt(d.owner.io, *g->engine, *d.owner.space, d.events);
                     if (g->client) g->client->reap();
-                }) && IOGraphicsAccelerator2::start(p)) return true;
+                }) && watchQueue() && lease->routes.enable(owner.io) && IOGraphicsAccelerator2::start(p)) return true;
         }
         teardownDevice(nullptr);
         return false;
@@ -204,6 +259,7 @@ public:
         if (!engine || !platform || ordinal>platform->power.onOrdinal) return kIOReturnBadArgument;
         auto &owner=device.owner;
         if (ordinal<platform->power.onOrdinal) {
+            platform->routes.disable(owner.io);
             if (!engine->sleep()) return kIOReturnIOError;
             if (client) client->shutdown();
         } else if (engine->suspended()) {
@@ -213,7 +269,7 @@ public:
                 if (engine->guc.receive()) break;
                 IOSleep(1);
             }
-            if (!engine->activate()) { engine->stop(); return kIOReturnIOError; }
+            if (!engine->activate() || !platform->routes.enable(owner.io)) { engine->stop(); return kIOReturnIOError; }
         } else if (!engine->active()) {
             // A failed park/reset must never be acknowledged as a wake.
             return kIOReturnNotReady;
@@ -221,7 +277,7 @@ public:
         return IOPMAckImplied;
     }
     void stop(IOService *p) override {
-        device.disconnect();
+        disconnect();
         if (engine) IOGraphicsAccelerator2::stop(p);
         teardownDevice(nullptr);
     }
@@ -281,6 +337,7 @@ bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events ev
     };
     device.events.retired = [](void *ctx, uint64_t token) {
         auto &link = static_cast<XeGraphics *>(ctx)->platform->display;
+        static_cast<XeGraphics *>(ctx)->platform->watched=0;
         link.produced(link.fb, token);
         auto m = static_cast<XeGraphics *>(ctx)->machine;
         if (m) m->retire();
@@ -313,7 +370,7 @@ bool XeGraphics::configureDevice(IOPCIDevice *) {
     return false;
 }
 void XeGraphics::teardownDevice(IOPCIDevice *) {
-    device.disconnect();
+    disconnect();
     xe::Locked guard(device.gate);
     if (client) client->shutdown();
     if (engine) engine->stop();
@@ -457,20 +514,35 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
     if (!owns(k) || !ops.resolve(ops.ctx, k, r, range) || !range.bytes ||
         (range.surface && range.descriptor)) return false;
     auto d = range.surface ? range.surface->getMemoryDescriptor() : range.descriptor;
-    return mapping.prepare(*space, r, range.va, range.bytes, {d,
-        [](void *ptr, unsigned bytes) {
-            auto desc = static_cast<IOMemoryDescriptor *>(ptr);
-            if (desc->getLength() < bytes || desc->prepare() != kIOReturnSuccess) return false;
-            desc->retain();
+    if (!d || (dma && d!=backing)) return false;
+    if (!dma) backing=d;
+    // IOMemoryDescriptor physical segments need not equal device addresses.
+    // Keep one DMA command pinned through the last outstanding GPU reference.
+    return mapping.prepare(*space,r,range.va,range.bytes,{this,
+        [](void *ptr,unsigned bytes) {
+            auto &c=*static_cast<XeAccelSharedUserClient *>(ptr);
+            if (c.dma || c.backing->getLength()!=bytes) return false;
+            auto cmd=IODMACommand::withSpecification(kIODMACommandOutputHost64,46,4096,
+                                                      IODMACommand::kMapped,bytes,4096);
+            if (!cmd) return false;
+            if (cmd->setMemoryDescriptor(c.backing)!=kIOReturnSuccess) { cmd->release(); return false; }
+            c.dma=cmd;
             return true;
-        }, [](void *ptr, unsigned offset) -> uint64_t {
-            IOByteCount span = 0;
-            auto pa = static_cast<IOMemoryDescriptor *>(ptr)->getPhysicalSegment(offset, &span);
-            return span >= xe::PPGTT::page ? pa : 0;
-        }, [](void *ptr) {
-            auto desc = static_cast<IOMemoryDescriptor *>(ptr);
-            desc->complete();
-            desc->release();
+        },[](void *ptr,unsigned offset)->uint64_t {
+            auto &c=*static_cast<XeAccelSharedUserClient *>(ptr);
+            UInt64 pos=offset;
+            UInt32 count=1;
+            IODMACommand::Segment64 seg{};
+            if (c.dma->gen64IOVMSegments(&pos,&seg,&count)!=kIOReturnSuccess ||
+                count!=1 || pos!=offset+4096 || seg.fLength!=4096 ||
+                seg.fIOVMAddr>=(1ull<<46) || (seg.fIOVMAddr&4095)) return 0;
+            return seg.fIOVMAddr;
+        },[](void *ptr) {
+            auto &c=*static_cast<XeAccelSharedUserClient *>(ptr);
+            c.dma->clearMemoryDescriptor();
+            c.dma->release();
+            c.dma=nullptr;
+            c.backing=nullptr;
         }});
 }
 // Family2 45c34..45c62 brackets slot a00 with list prepare/complete.
@@ -484,7 +556,10 @@ void XeAccelCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceLis
         if (r && r->graphics && r->depth) {
             xe::Locked guard(r->graphics->gate());
             auto c = r->graphics->owner(r->key);
-            if (c && c->submit(r, a, b)) return;
+            if (c && r->graphics->accepting() && c->submit(r, a, b)) {
+                r->graphics->watchSubmission();
+                return;
+            }
         }
     }
     // Family2 45c88 reports a failed resource prepare through this field.

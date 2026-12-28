@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Clients.hpp"
+#include "Recovery.hpp"
+#include "Scheduler.hpp"
 #include "../hw/PowerMgmt.hpp"
 #include "PPGTT.hpp"
 #include "../hw/GuCPhysCT.hpp"
@@ -19,6 +21,7 @@ struct Boot {
     uint32_t computeGGTT = 0;
     bool (*prepare)(void *, uint64_t root) = nullptr;
     bool (*safeToFree)(void *) = nullptr;
+    GuCPhysCT **primary=nullptr;
 };
 // Supplied by the trusted PCI owner. Pages and CT callbacks live until
 // the boot lease is dropped. Media GuC is outside the GT0 CT namespace.
@@ -32,6 +35,8 @@ struct PowerLease {
     unsigned onOrdinal;
 };
 class Graphics {
+    Recovery recovery;
+    uint64_t client=recovery.open();
     PowerLease lease{};
     PowerMgmt power[2];
     bool online = false, sleeping = false, boosted = false, bootWake = false;
@@ -74,6 +79,7 @@ using Stage = uint64_t (*)(void *, uint64_t root, uint64_t token);
 class AddressSpace {
     PPGTT pt;
     Session session;
+    Scheduler scheduler{admission};
     uint64_t va = 0, handle = 0, pending = 0, token = 0;
     uint32_t size = 0;
     bool notification = false;
@@ -91,6 +97,8 @@ public:
     bool submitPages(Graphics &, const void *, unsigned, SubmissionPage commands,
                      SubmissionPage segments, uint64_t deadline);
     bool submit(Graphics &, const void *, unsigned, uint64_t deadline);
+    bool dispatch(Graphics &,uint32_t,const void *,uintptr_t,void *,Stage);
+    bool timeout(Graphics &,uint64_t token);
     bool submitPrepared(Graphics &, uint32_t id, void *, Stage);
     bool complete(Graphics &, uint64_t fence);
     bool close(Graphics &);

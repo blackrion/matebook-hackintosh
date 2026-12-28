@@ -213,6 +213,8 @@ def main():
     for base in ("IOAccelDevice2", "IOAccelSharedUserClient2", "IOAccelCommandQueue"):
         family.expect(base, 0x850, "14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv")
     for site, code in [(0x3f26b, "ff 90 48 0a 00 00"), (0x3f290, "ff 90 50 08 00 00 84 c0"),
+                       (0x26e28, "48 89 43 40"), (0x26e37, "4c 89 63 70"),
+                       (0x54ae7, "4c 89 a0 d0 00 00 00"), (0x4a56a, "48 89 8b c8 00 00 00"),
                        (0x4a59e, "ff 90 58 08 00 00 48 85 c0"), (0x4d115, "ff 90 b8 08 00 00"),
                        (0x2ba42, "48 8b b3 00 01 00 00"), (0x2c0a7, "ff 90 40 01 00 00 84 c0"),
                        (0x4ecad, "b9 b8 01 00 00"), (0x4cba2, "49 81 c5 a0 00 00 00"),
@@ -292,20 +294,20 @@ def main():
             private.setdefault(child, {})[off] = label
     for name, tables in {
         "XeGraphics": [
-            (family, acc, "XeGraphics", 0xaf8, 0x1020),
+            (family, acc, "XeGraphics", 0xaf8, 0x1030),
             (family, fast, "XeEventMachine", 0x300, 0xd40),
             (family, task, "XeTask", 0x1a0, 0x258),
-            (family, "IOAccelDisplayMachine", "XeDisplayMachine", 0x8e8, 0x1d8),
-            (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3c0),
+            (family, "IOAccelDisplayMachine", "XeDisplayMachine", 0x8e8, 0x1d0),
+            (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3b8),
             (family, "IOAccelSysMemory", "XeSysMemory", 0x218, 0x198),
             (family, "IOAccelMemoryMap", "XeMemoryMap", 0x1d0, 0x120),
             (family, resource, "XeAccelResource", 0x280, 0x198),
             (family, "IOAccelDevice2", "XeAccelDevice", 0x9b0, 0x188),
-            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x240),
+            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x248),
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x258)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x288)],
     }.items():
         if staged:
             bundle = staged / (name + ".kext/Contents")

@@ -206,7 +206,21 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
         double origin=(anchor.cpu_timestamp+anchor.cpu_delta/2)*1e-9;
         double first=origin+(uint32_t)(ticks[0]-anchor.engine_cycles)/(double)hz;
         double last=origin+(uint32_t)(ticks[1]-anchor.engine_cycles)/(double)hz;
-        if (first<start || last<=first || last>clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9) {
+        const double observed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9;
+        // A preempted clock query can give a poor midpoint. Re-anchor both
+        // samples from the other side of the fence, preserving the original
+        // CPU bounds and GPU duration. Never clamp timestamps to fit.
+        if (first>=start && last>first && last>observed) {
+            struct drm_xe_query_engine_cycles after={0};
+            unsigned rate;
+            if (!queryClock(engine,&after,&rate) || rate!=hz ||
+                after.engine_cycles<anchor.engine_cycles ||
+                after.engine_cycles-anchor.engine_cycles>UINT32_MAX) goto done;
+            double end=(after.cpu_timestamp+after.cpu_delta/2)*1e-9;
+            first=end-(uint32_t)(after.engine_cycles-ticks[0])/(double)hz;
+            last=end-(uint32_t)(after.engine_cycles-ticks[1])/(double)hz;
+        }
+        if (first<start || last<=first || last>observed) {
             fprintf(stderr,"Invalid GPU interval %x..%x @%u anchor=%llx relative=%g..%g\n",
                     ticks[0],ticks[1],hz,anchor.engine_cycles,first-start,last-start);
             goto done;

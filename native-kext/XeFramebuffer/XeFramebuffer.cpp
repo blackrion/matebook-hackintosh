@@ -36,7 +36,7 @@ OSDefineMetaClassAndStructors(XeFBClientControl, AppleGraphicsDeviceControl)
 class XeFramebuffer final : public IOFramebuffer {
     OSDeclareDefaultStructors(XeFramebuffer)
     xe::Bar0 bar;
-    xe::VBlankCallback<OSObject> vbl;
+    xe::VBlankCallback<OSObject> vbl, hpd;
     IORecursiveLock *lock = nullptr;
     struct Guard {
         IORecursiveLock *gate;
@@ -54,6 +54,7 @@ class XeFramebuffer final : public IOFramebuffer {
     void unwind() {
         Guard guard(lock);
         vbl.clear();
+        hpd.clear();
         if (pipe) pipe->activity();
         if (complete) signalTransactionComplete(0);
         source = {};
@@ -109,25 +110,26 @@ public:
     }
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc fn, OSObject *target,
                                       void *ref, void **id) override {
-        if (type != kIOFBVBLInterruptType) return kIOReturnUnsupported;
+        if (type != kIOFBVBLInterruptType && type != kIOFBConnectInterruptType) return kIOReturnUnsupported;
         if (!fn || !id) return kIOReturnBadArgument;
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
         if (!pipe) return kIOReturnNotReady;
-        auto token = vbl.install(fn, target, ref);
+        bool connection=type==kIOFBConnectInterruptType;
+        auto token = (connection?hpd:vbl).install(fn, target, ref);
         if (!token) return kIOReturnBusy;
-        *id = reinterpret_cast<void *>(token);
+        *id = reinterpret_cast<void *>((token<<1)|connection);
         return kIOReturnSuccess;
     }
     IOReturn unregisterInterrupt(void *id) override {
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        return vbl.remove(uintptr_t(id)) ? kIOReturnSuccess : kIOReturnBadArgument;
+        return ((uintptr_t(id)&1)?hpd:vbl).remove(uintptr_t(id)>>1) ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     IOReturn setInterruptState(void *id, UInt32 state) override {
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        return vbl.enable(uintptr_t(id), state != 0) ? kIOReturnSuccess : kIOReturnBadArgument;
+        return ((uintptr_t(id)&1)?hpd:vbl).enable(uintptr_t(id)>>1, state != 0) ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     // IOFramebuffer queues power work once open. Before open there is no
     // controller to acknowledge it (IntelXeFB.cpp powerApply).
@@ -313,7 +315,7 @@ public:
     }
 };
 static_assert(sizeof(IOFramebuffer) == 0x1d0);
-static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 136);
+static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 184);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,
@@ -355,8 +357,10 @@ xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool e
     if (!lock) return xe::Panel::Result::Fault;
     Guard guard(lock);
     if (!pipe || !pipe->power.running()) return xe::Panel::Result::Fault;
+    auto changes=source.connections();
     auto previous = source.count();
     auto result = source.handle(registers, *pipe, master, ns, expired);
+    if (changes!=source.connections()) hpd.deliver();
     if (previous != source.count()) vbl.deliver();
     if (result == xe::Panel::Result::Restored) signalTransactionComplete(0);
     return result;

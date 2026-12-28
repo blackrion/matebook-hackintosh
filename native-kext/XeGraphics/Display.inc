@@ -37,7 +37,7 @@ public:
         if (XE_ALLOW_LIVE_HW_START) IOService::stop(p);
     }
     void free() override { detachResource(); IOAccelDisplayPipe::free(); }
-    IOAccelVidMemory *initFramebufferResource(unsigned, IOAccelResource2 *);
+    IOAccelSysMemory *initFramebufferResource(unsigned, IOAccelResource2 *);
     void destroyFramebufferResource(unsigned, IOAccelResource2 *);
     bool isTransactionComplete(IOAccelDisplayPipeTransaction2 *);
     IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *);
@@ -48,7 +48,7 @@ OSDefineMetaClassAndStructors(XeDisplayPipe, IOAccelDisplayPipe)
 bool XeDisplayPipe::init(IOGraphicsAccelerator2 *gpu, IOAccelDisplayMachine *machine,
                          IOFramebuffer *framebuffer, unsigned index) {
     if (!XE_ALLOW_LIVE_HW_START || index || fb || !gpu || !machine || !framebuffer ||
-        !ops.framebuffer || !ops.destroy || !ops.submit || !ops.cancel || !ops.decode || !ops.signal)
+        !ops.framebuffer || !ops.destroy || !ops.submit || !ops.cancel || !ops.decode)
         return false;
     fb = framebuffer;
     if (IOAccelDisplayPipe::init(gpu, machine, fb, index)) return true;
@@ -56,7 +56,7 @@ bool XeDisplayPipe::init(IOGraphicsAccelerator2 *gpu, IOAccelDisplayMachine *mac
     fb = nullptr;
     return false;
 }
-IOAccelVidMemory *XeDisplayPipe::initFramebufferResource(unsigned index, IOAccelResource2 *r) {
+IOAccelSysMemory *XeDisplayPipe::initFramebufferResource(unsigned index, IOAccelResource2 *r) {
     if (!fb || index || !state.bind(r)) return nullptr;
     auto memory = ops.framebuffer(ops.ctx, fb, r);
     if (!memory) state = {};
@@ -88,5 +88,5 @@ IOReturn XeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *t) {
     return kIOReturnNotReady;
 }
 void XeDisplayPipe::signalTransactionComplete(IOAccelEvent *event) {
-    if (state.signal(event)) ops.signal(ops.ctx, event);
+    if (state.signal(event)) signal_event_interrupt();
 }

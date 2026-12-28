@@ -7,6 +7,23 @@ K=/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk
    $(plutil -extract ProductBuildVersion raw "$K/System/Library/CoreServices/SystemVersion.plist") == 25G342 ]] ||
     { echo "Requires x86_64 Tahoe 25G342 and matching KDK" >&2; exit 1; }
 mkdir -p build
+if [[ -z ${XE_GUC_CSS:-} ]]; then
+    XE_GUC_CSS=../intelxe-mtl/firmware/mtl_guc_70.bin
+    if [[ ! -f $XE_GUC_CSS ]] && common=$(git rev-parse --path-format=absolute --git-common-dir); then
+        XE_GUC_CSS="$(dirname "$common")/intelxe-mtl/firmware/mtl_guc_70.bin"
+    fi
+fi
+# Only the isolated binary carries firmware. Generate from the verified bytes.
+python3 - "$XE_GUC_CSS" <<'END'
+import hashlib, pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+manifest = pathlib.Path("../intelxe-mtl/firmware/probe-guc.sha256").read_text()
+expected, = [line.split()[0] for line in manifest.splitlines() if "i915/mtl_guc_70.bin" in line]
+if len(data) != 320320 or hashlib.sha256(data).hexdigest() != expected:
+    sys.exit("Invalid 70.53.0 CSS")
+pathlib.Path("build/mtl_css.inc").write_text("\n".join(
+    ",".join(map(str, data[i:i+32])) + "," for i in range(0,len(data),32)))
+END
 sdk=$(xcrun --show-sdk-path)
 flags=(-arch x86_64 -Wall -Wextra -Werror -O2)
 kernel_flags=( "${flags[@]}" -std=c++17 -mkernel -fapple-kext -fno-exceptions -fno-rtti \
@@ -30,7 +47,7 @@ done
 xcrun clang "${flags[@]}" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
     -c XeMTLDriver/IOAccel.c -o build/test-io.o
 for suite in counters core power sync hardware lifecycle connections callbacks bringup display aux; do
-    xcrun clang++ "${flags[@]}" -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    xcrun clang++ "${flags[@]}" -std=c++17 -DXE_ALLOW_LIVE_HW_START=1 -fsanitize=address,undefined -fno-sanitize-recover=all \
         -fno-omit-frame-pointer "tests/$suite.cpp" XeGraphics/{core,hw}/*.cpp XeFramebuffer/{core,hw}/*.cpp build/test-io.o -framework IOKit -o "build/$suite-tests"
     if [[ ( $suite == display || $suite == aux ) && -n ${XE_PANEL_EDID:-} ]]; then
         "build/$suite-tests" "$XE_PANEL_EDID"
@@ -65,9 +82,12 @@ xcrun clang++ "${flags[@]}" -std=c++17 tests/connections.cpp XeGraphics/{core,hw
     XeFramebuffer/{core,hw}/*.cpp -o build/connections-leaks
 leaks --atExit -- build/connections-leaks > build/leaks.log 2>&1 || { cat build/leaks.log; exit 1; }
 grep -F '0 leaks for 0 total leaked bytes.' build/leaks.log
-xcrun clang++ "${flags[@]}" -std=c++17 tests/bringup.cpp XeGraphics/{core,hw}/*.cpp \
+xcrun clang++ "${flags[@]}" -std=c++17 -DXE_ALLOW_LIVE_HW_START=1 tests/bringup.cpp XeGraphics/{core,hw}/*.cpp \
     XeFramebuffer/{core,hw}/*.cpp -o build/bringup-leaks
-leaks --atExit -- build/bringup-leaks > build/bringup-leaks.log 2>&1 || { cat build/bringup-leaks.log; exit 1; }
+xcrun clang++ "${flags[@]}" -std=c++17 -DXE_ALLOW_LIVE_HW_START=1 -fsanitize=thread tests/bringup.cpp XeGraphics/{core,hw}/*.cpp \
+    XeFramebuffer/{core,hw}/*.cpp -o build/bringup-tsan
+build/bringup-tsan "$XE_GUC_CSS"
+leaks --atExit -- build/bringup-leaks "$XE_GUC_CSS" > build/bringup-leaks.log 2>&1 || { cat build/bringup-leaks.log; exit 1; }
 grep -F '0 leaks for 0 total leaked bytes.' build/bringup-leaks.log
 
 xcrun clang++ "${flags[@]}" -std=c++17 tests/display.cpp XeFramebuffer/core/{ColorPipeline,Display,EdidAndPower}.cpp -o build/display-leaks

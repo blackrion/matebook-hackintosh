@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Sim.hpp"
-#include "PowerSim.hpp"
+#include "../XeGraphics/hw/Takeover.hpp"
+#include "../XeGraphics/hw/Routes.hpp"
+#include "../XeGraphics/hw/Interrupt.hpp"
+#include "../XeFramebuffer/hw/VBlank.hpp"
 #include "../XeGraphics/hw/Reserve.hpp"
 #include "../XeGraphics/core/Resource.hpp"
 #include "../XeFramebuffer/core/Transaction.hpp"
@@ -14,21 +17,26 @@ using namespace xe;
 using namespace xe::mtl;
 
 struct Board : Sim {
-    std::vector<uint64_t> gsm=std::vector<uint64_t>((0x4000000+offset[Count])/page);
+    std::vector<uint64_t> gsm=std::vector<uint64_t>(1u<<20);
     Window w{gsm.data()+0x4000000/page,0x4000000,offset[Count]};
     ReservationOwner provider;
     GuCBoot &boot=provider.boot;
     unsigned maps=0, barFault=0;
-    Block allocs[9]{};
+    Block allocs[12]{};
     unsigned calls=0,live=0,fail=0;
     bool power=false;
     unsigned shutdownFault=0, upload=136;
-    enum Fault { none, wake, gt, size, base, dma, ready, klv, enable } fault=none;
+    enum Fault { none, wake, gt, size, base, dma, ready, klv, enable, mediaWake, mediaReply, mediaDMA } fault=none;
     XeMMIO mmio() {
-        return {this,Sim::read,[](void *p,uint32_t r,uint32_t v){
+        return {this,[](void *p,uint32_t r) {
+            auto &s=*static_cast<Board *>(p);
+            if (r==0x138048 || r==0x138108) ++s.regs[r];
+            return s.regs[r];
+        },[](void *p,uint32_t r,uint32_t v){
             auto &s=*static_cast<Board *>(p);
             assert(s.power);
             Sim::write(p,r,v);
+            if (r==0x7019c && v==0x100000) s.regs[0x701ac]=v;
             if (r==0xa188 && s.fault==wake) s.regs[0xdfc]=0;
             if (r==0x941c && s.fault!=gt) {
                 assert(s.regs[0xdfc] && s.regs[0xd84]);
@@ -42,18 +50,46 @@ struct Board : Sim {
                 if (s.fault==dma) s.regs[r]=1;
                 if (s.fault==ready) s.regs[0xc000]=0;
             }
-            if (r!=0x1901f0 || s.fault==klv) return;
-            auto &flag=s.regs[0x190240];
+            if (r==0x38a188 && s.fault==mediaWake) s.regs[0x380dfc]=0;
+            if (r==0x38941c) { assert(s.regs[0x380dfc]); s.regs[r]=0; s.regs[0x38c000]=1; }
+            if (r==0x38c050 || r==0x38c340) s.regs[r]|=1;
+            if (r==0x38c314 && (v&1)) {
+                assert(s.regs[0x38c300]==s.w.address(CSS) && s.regs[0x38c194]==s.w.address(MediaADS)>>11);
+                s.regs[r]=0; s.regs[0x38c000]=s.fault==mediaDMA?0:0xf000;
+            }
+            if ((r!=0x1901f0 && r!=0x190304) || s.fault==klv) return;
+            bool media=r==0x190304;
+            auto &flag=s.regs[media?0x190310:0x190240];
             if (flag==0x508) flag=0xf0000001;
-            else if (flag==0x4509) flag=0xf0000000;
-            else s.consume();
+            else if (flag==0x4509 || flag==0x5507) flag=0xf0000000;
+            else s.consume(media);
         },[](unsigned){}};
     }
-    void consume() {
-        auto &ct=*static_cast<CTMemory *>(allocs[7].cpu);
-        auto msg=ct.h2g+ct.tx.head+1;
+    void consume(bool media) {
+        auto &ct=*static_cast<CTMemory *>(allocs[media?10:7].cpu);
+        auto head=ct.tx.head;
+        assert(head<1024 && head!=ct.tx.tail);
+        if (!ct.h2g[head]) {
+            assert(head>ct.tx.tail);
+            while (head<1024) assert(!ct.h2g[head++]);
+            head=0;
+        }
+        auto length=ct.h2g[head]&255;
+        assert(length>=2 && head+1+length<=1024 && ((head+1+length)&1023)==ct.tx.tail);
+        auto msg=ct.h2g+head+1;
         auto id=msg[1];
-        if (*msg==0x20004502) {
+        if (*msg==0x3003 || *msg==0x3004) {
+            assert(regs[media?0x380dfc:0xdfc]);
+            if (*msg==0x3003 && id==2) {
+                assert(msg[2]==w.address(PowerPages)+media*8192);
+                auto page=static_cast<uint32_t *>(allocs[11].cpu)+media*2048;
+                assert(page[0]==8192); page[1]=3;
+            }
+            auto out=ct.g2h+ct.rx.tail;
+            out[0]=(msg[-1]&0xffff0000)|1; out[1]=0xf0000000;
+            if (media && fault==mediaReply) out[0]^=1u<<16;
+            ct.rx.tail+=2;
+        } else if (*msg==0x20004502) {
             assert(msg[2]==1 || msg[2]==2);
             bool compute=msg[2]==2;
             assert(msg[3]==(compute?4:0));
@@ -82,12 +118,13 @@ struct Board : Sim {
         },[](void *){},[](void *p,unsigned n)->Block {
             auto &s=*static_cast<Board *>(p);
             unsigned i=s.calls++;
-            assert(i<9);
+            assert(i<12);
+            constexpr unsigned slots[]={8,0,1,2,3,4,9,10,11,5,6,7};
             if (s.fail==i+1) return {};
             void *cpu=nullptr;
             assert(!posix_memalign(&cpu,page,n));
             ++s.live;
-            return s.allocs[(i+8)%9]={cpu,cpu,0x123400000000ull+((i+8)%9)*0x2000000,n};
+            return s.allocs[slots[i]]={cpu,cpu,0x123400000000ull+(slots[i])*0x2000000,n};
         },[](void *p,Block b){
             auto &s=*static_cast<Board *>(p); assert(s.live); --s.live; free(b.ref);
         },[](void *p,Block b,uint32_t a){ return static_cast<Board *>(p)->boot.pin(b,a); },
@@ -113,6 +150,25 @@ struct Board : Sim {
             upload=fw.upload;
             printf("GuC CSS 70.53.0: %zu bytes, DMA %u bytes (simulated)\n",data.size(),upload);
         }
+        regs[0x138000]=regs[0x138020]=(24u<<16)|108;
+        regs[0x13800c]=48;
+        regs.insert({{0x60000,(3249u<<16)|2879},{0x6000c,(2047u<<16)|1919},
+            {0x70008,0xc0000000},{0x60400,0x8a100006},{0x60410,0x41},{0x70030,0x01000020},
+            {0x70180,0x82100008},{0x7019c,0x100000},{0x701ac,0x100000},
+            {0x70190,(1919u<<16)|2879},{0x70188,180},{0x71008,0xc0000000}});
+        GOP g{};
+        assert(GOP::probe(DisplayRead::from(mmio()),g) && g.native());
+        Takeover layout;
+        for (unsigned i=0;i<pixelBytes/page;++i) gsm[256+i]=pte(0x50000000+i*page,2);
+        assert(!layout.choose(g,gsm.data(),g.surface+pixelBytes-1));
+        gsm[256]=0;
+        assert(!layout.choose(g,gsm.data(),128u<<20));
+        gsm[256]=pte(0x50000000,2);
+        gsm[0x1800000/page]=0x12345001; // unrelated firmware mapping
+        auto initial=gsm;
+        assert(layout.choose(g,gsm.data(),128u<<20) && layout.end==0x100000+pixelBytes);
+        w=layout.window;
+        assert(w.base>=layout.end && w.base>0x1800000);
         Boot image{};
         Block pixels{this,nullptr,0x200000000ull,pixelBytes};
         XeHardwareOwner owner;
@@ -122,49 +178,65 @@ struct Board : Sim {
             return b.barFault!=1;
         },[](void *p)->uint64_t {
             auto &b=*static_cast<Board *>(p);
-            ++b.maps; return b.barFault==2?0:8u<<20;
+            ++b.maps; return b.barFault==2?0:128u<<20;
         },[](void *p){ static_cast<Board *>(p)->maps=0; }};
         if (barFault==3) css[16]++;
         if (barFault==4) w.gsm[42]=1;
         bool ok=provider.XeReserveMTL7D55V1(bars,allocator(),0x7d558086,6,w.base,w.bytes,pixels,
                     path?data.data():reinterpret_cast<uint8_t *>(css),path?unsigned(data.size()):sizeof(css)) &&
-                provider.XeAcquireMTL7D55V1(8,image) && owner.acquire(allocator(),image);
+                provider.XeAcquireMTL7D55V1(8,image) && boot.protect(g) && owner.acquire(allocator(),image);
         if (barFault==4) { assert(w.gsm[42]==1); w.gsm[42]=0; }
         if (ok) {
             Graphics gpu(mmio());
-            DualGT domains;
-            bool cycles=!shutdownFault && fault==none;
-            if (cycles) assert(gpu.attachPower(domains.lease));
+            PowerLease domains{};
+            bool cycles=!shutdownFault && (fault==none || fault>=mediaWake);
+            if (cycles) assert(boot.power(domains) && gpu.attachPower(domains));
             ok=gpu.start(owner.boot);
             if (ok) {
-                assert(gpu.compute.state()==GuCTransport::ready && gpu.guc.receive());
-                if (cycles) assert(gpu.activate());
-                if (scenario) scenario(*this,gpu,owner);
-                else execute(gpu,*owner.space,1);
-                if (cycles && !scenario) for (unsigned i=0;i<30;i++) {
-                    assert(gpu.sleep() && !boot.scanout() && !w.gsm[0]);
-                    assert(owner.space->renew() && gpu.resume(owner.boot,owner.space->root()));
-                    assert(!static_cast<uint32_t *>(boot.stamps().cpu)[16]);
-                    assert(gpu.compute.state()==GuCTransport::ready && gpu.guc.receive() && gpu.activate());
-                    regs[0x70040]=0;
-                    execute(gpu,*owner.space,i+2);
+                Routes routes;
+                assert(routes.enable(mmio()) && (regs[0x4440c]&1) && (regs[0x4441c]&1));
+                regs[0x190008]|=1;
+                regs[0x190010]=regs[0x190018]=1;
+                regs[0x190060]=0x80048000;
+                assert(interrupt(mmio(),gpu,*owner.space,{}));
+                assert(gpu.compute.state()==GuCTransport::ready && gpu.guc.state()==GuCTransport::ready);
+                if (fault>=mediaWake) {
+                    assert(!gpu.activate() && !gpu.ready());
+                    routes.disable(mmio());
+                    gpu.stop();
+                    assert(!boot.quarantined());
+                    ok=false;
+                } else {
+                    if (cycles) assert(gpu.activate());
+                    if (scenario) scenario(*this,gpu,owner);
+                    else execute(gpu,*owner.space,1);
+                    if (cycles && !scenario) for (unsigned i=0;i<30;i++) {
+                        assert(gpu.sleep() && !boot.scanout() && !w.gsm[0]);
+                        assert(owner.space->renew() && gpu.resume(owner.boot,owner.space->root()));
+                        assert(!static_cast<uint32_t *>(boot.stamps().cpu)[16]);
+                        assert(gpu.compute.state()==GuCTransport::ready && gpu.guc.receive() && gpu.activate());
+                        regs[0x70040]=0;
+                        execute(gpu,*owner.space,i+2);
+                    }
+                    routes.disable(mmio());
+                    assert(!regs[0x4440c] && !regs[0x4441c] && !regs[0x190008]);
+                    if (shutdownFault) {
+                        if (shutdownFault==1) fault=gt;
+                        else regs[0x701ac]=w.address(DPT);
+                        assert(!gpu.stop() && boot.quarantined() && !boot.scanout());
+                        owner.release();
+                        assert(live==12 && w.gsm[0] && !boot.release());
+                        fault=none;
+                        regs[0x701ac]=0x100000;
+                        assert(boot.retryStop());
+                    } else assert(gpu.stop());
                 }
-                if (shutdownFault) {
-                    if (shutdownFault==1) fault=gt;
-                    else regs[0x701ac]=w.address(DPT);
-                    assert(!gpu.stop() && boot.quarantined() && !boot.scanout());
-                    owner.release();
-                    assert(live==9 && w.gsm[0] && !boot.release());
-                    fault=none;
-                    regs[0x701ac]=0x100000;
-                    assert(boot.retryStop());
-                } else assert(gpu.stop());
             }
         }
         assert(ok==(!fail && !barFault && fault==none));
         owner.release();
         assert(provider.release() && !maps && !live && !regs[0xdfc] && !regs[0xd84]);
-        for (auto entry:gsm) assert(!entry);
+        assert(gsm==initial && !regs[0x380dfc]);
         power=false;
     }
     uint64_t execute(Graphics &gpu, AddressSpace &as, unsigned expected) {
@@ -198,23 +270,60 @@ struct Board : Sim {
         auto stage=[](void *p,uint64_t root,uint64_t token){
             return static_cast<GuCBoot *>(p)->stage(root,token);
         };
-        assert(res.submit(gpu,this,&cmd,&cmd+1,&boot,stage));
+        XeSubmitArgs args{0,1,{11,12,{}}};
+        XeSegmentBlock segments{};
+        segments.count=segments.list.resources=segments.list.groups=segments.list.used=1;
+        segments.list.ids[0]=res.handle(this);
+        segments.list.end=sizeof(cmd);
+        XeSegment snapshot{};
+        assert(!xeSnapshotSubmit(&args,sizeof(args),12,11,&cmd,sizeof(cmd),&segments,sizeof(segments),&snapshot));
+        assert(xeSnapshotSubmit(&args,sizeof(args),11,12,&cmd,sizeof(cmd),&segments,sizeof(segments),&snapshot));
+        assert(xeParseSegment(&snapshot,sizeof(snapshot))==res.handle(this));
+        assert(res.submit(gpu,this,&snapshot.command,&snapshot.command+1,&boot,stage));
         auto token=static_cast<uint32_t *>(boot.stamps().cpu)[16];
-        assert(token==expected && as.complete(gpu,token) && res.complete(this));
+        assert(token==expected);
+        struct Frame {
+            Board *board;
+            uint64_t done=0, retired=0, ns=PanelMode::frameNs;
+            VBlank vbl{};
+            Transaction tx;
+            explicit Frame(Board *b):board(b),tx(b->mmio(),this,[](void *p,uint64_t n) {
+                static_cast<Frame *>(p)->done=n;
+            }) {}
+        } frame(this);
+        Events events{&frame,[](void *p)->uint64_t{
+            return static_cast<uint32_t *>(static_cast<Frame *>(p)->board->boot.stamps().cpu)[16];
+        },[](void *p,uint64_t n){static_cast<Frame *>(p)->retired=n;},
+        [](void *p,uint32_t m){
+            auto &f=*static_cast<Frame *>(p);
+            f.vbl.handle(f.board->mmio(),f.tx,m,f.ns);
+        },&frame,[](void *p,uint64_t n){
+            auto &f=*static_cast<Frame *>(p);
+            assert(f.tx.produced(n,f.ns+100));
+        },[](void *p){return static_cast<Frame *>(p)->board->boot.mediaIRQ();}};
+        auto vblank=[&] {
+            ++regs[0x70040];
+            regs[0x190008]|=1; regs[0x190010]=0x10000;
+            regs[0x44200]=0x80230000; regs[0x44408]=regs[0x44418]=regs[0x44478]=1;
+            assert(interrupt(mmio(),gpu,as,events));
+            assert(!regs[0x44408] && !regs[0x44418] && !regs[0x44478]);
+        };
+        vblank();
+        assert(frame.vbl.count()==1 && frame.vbl.externalCount()==1 && frame.vbl.connections()==1);
+        assert(frame.tx.submitTransaction(token,boot.scanout(),500,true));
+        if (!shutdownFault) {
+            regs[0x190008]|=1; regs[0x190010]=2; regs[0x19001c]=1; regs[0x190064]=0x81048000;
+            assert(interrupt(mmio(),gpu,as,events) && !regs[0x19001c] && !frame.retired);
+        }
+        regs[0x190008]|=1; regs[0x190010]=regs[0x190018]=1; regs[0x190060]=0x80000001;
+        assert(interrupt(mmio(),gpu,as,events) && frame.retired==token && res.complete(this));
         assert(res.close(as,gpu));
-        regs.insert({{0x60000,(3249u<<16)|2879},{0x6000c,(2047u<<16)|1919},
-            {0x70008,0xc0000000},{0x60400,0x8a100006},{0x60410,0x41},{0x70030,0x01000020},
-            {0x70180,0x84000008},{0x7019c,0x100000},{0x701ac,0x100000}});
-        uint64_t done=0;
-        Transaction tx(mmio(),&done,[](void *p,uint64_t n){*static_cast<uint64_t *>(p)=n;});
-        assert(tx.vblank(1,PanelMode::frameNs)==Panel::Result::Idle);
-        assert(tx.submitTransaction(token,boot.scanout(),500,true));
-        assert(tx.produced(token,PanelMode::frameNs+100));
-        assert(regs[0x70188]==90 && regs[0x7019c]==w.address(DPT) && !done);
-        regs[0x701ac]=regs[0x7019c]; regs[0x70040]=2;
-        assert(tx.vblank(2,2*PanelMode::frameNs)==Panel::Result::Latched && done==token);
-        // Simulated hand-back to the boot surface before releasing display pages.
-        regs[0x701ac]=regs[0x7019c]=0x100000;
-        return done;
+        assert(regs[0x70188]==90 && regs[0x7019c]==w.address(DPT) && !frame.done);
+        regs[0x701ac]=regs[0x7019c];
+        frame.ns*=2;
+        vblank();
+        assert(frame.done==token && !frame.tx.stats().missed && !frame.tx.stats().skipped && boot.handBack() && regs[0x70188]==180 &&
+               regs[0x701ac]==0x100000 && regs[0x70180]==0x82100008);
+        return frame.done;
     }
 };

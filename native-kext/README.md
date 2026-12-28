@@ -1,45 +1,72 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
-## Phase B1 · 25G342 硬件资源与 GOP 探测
+## Phase B2 · 7D55 双 Kext 接管与中断
 
-**两个包都禁止引导。** 默认 START=0 的两个 start 直接返回 false。START=1 能在请求
-启动授权前执行以下探测。只做了离线验收，未加载新 Kext。
+**两个预检包都禁止引导。** 默认 START=0 的两个 start 仍直接返回 false。
+START=1 的 [Provider](XeGraphics/hw/Provider.cpp) 在仓内建立启动和电源资源，
+不再向 IOPCIDevice 请求外部 Boot / Power Lease。当前证据覆盖 KDK 静态检查、
+主机仿真和现役驱动上的 Metal 回归。新 Kext 未加载。
 
-1. [PCIBinding](XeGraphics/hw/Binding.hpp) 核对 8086:7D55、打开 PCI 服务、按需打开
-   Memory Space，映射至少 16 MiB 的 BAR0 和 BAR2 aperture。失败时释放映射，撤销本次
-   改变的命令位并关闭 PCI。Bus Master 只在取得移交后按需打开。
-2. [DMAStorage](XeGraphics/hw/Binding.hpp) 在探测阶段试分配一页。所有 KernelMemory
-   分配使用物理连续 IOBufferMemoryDescriptor，IODMACommand 必须返回单个完整的
-   46 位以内、4 KiB 对齐的设备地址段。映射与缓冲区同寿命。IOVA 不保证等于 CPU 物理地址。
-   完整接管后复用现有 GuCBoot、HardwareOwner、CT、ADS、双 LRC、DPT 和页表分配路径。
-   WOPCM 是片上资源，不能用主机缓冲区替代。
-3. [GOP](XeFramebuffer/hw/GOP.hpp) 对 Pipe A 做两次只读快照，要求 SURF 与 LIVE 一致。
-   XeGraphics 通过同一 PCI 设备的客户端查找已附着的 XeFramebuffer，XeConnectDisplayV2
-   同步借用 0x40000–0x17ffff 读取接口。两端一致后 FB 发布 XeGOPProbeV1。
-   当前仅接受匹配 EDO142 表的 2880×1920 RGB10 模式。120 Hz 来自表内标称时钟，
-   未测实际像素时钟或面板身份。仅对线性、固定行距、完整落在 BAR2 内的帧返回子范围。
-   其他 GOP 不做强制模式切换。VBlank 沿用原有 IOFramebuffer 回调。
-4. [IRQSource](XeGraphics/hw/IRQSource.hpp) 在引擎启动后优先选择 MSI-X，其次 MSI。
-   工作循环串行分发至 Interrupt.cpp、GuC CT 与显示回调，停机先禁用并移除事件源。
+### 接管范围
 
-**接管阻断项**　XeReserveMTL7D55V1 已在仓内实现。标准 IOPCIDevice 未提供
-XeBootLeaseMTL7D55V1 和 XePowerLeaseMTL7D55V1。缺少可信 CSS、独占 GGTT 区间、
-启动扫描面、Family2 回调或双 GT 电源移交时，XeGraphics 仍会回滚并返回 false。
-不得从空 PTE 推断所有权。还需验证服务逆序启动、DMA 映射域、MSI 实际路由、
-WOPCM 锁定、无闪屏移交、VBlank、复位停机和睡醒。未签收独立 USB 引导。
+1. [PCIBinding](XeGraphics/hw/Binding.hpp) 独占打开 8086:7D55，映射 BAR0 和 BAR2。
+   已附着的 XeFramebuffer 通过 XeConnectDisplayV2 校验同一设备的 Pipe A 快照。
+   [Takeover](XeGraphics/hw/Takeover.hpp) 只接受匹配 EDO142 时序的 2880×1920
+   RGB10 线性 GOP。按 SURF 到 SURF + STRIDE × 64 × 1920 向上页对齐，包含行尾填充。
+   BAR0 + 0x800000 的 8 MiB GSM 中，启动区只读，其他非零 PTE 一律避开。
+   从 4 MiB 起选 64 KiB 对齐的连续窗口，预检每个槽，停机只清除自身写入的 PTE。
+   PCI open 是软件独占前提，不能证明固件、其他服务和 IOMMU 均已交接。
+2. CSS 经仓库清单 SHA-256 校验，仅隔离版嵌入 GuC 70.53.0 原始 320320 字节。
+   [GuCBoot](XeGraphics/hw/GuCBoot.cpp) 保留片上 WOPCM 锁，建立两组 ADS 和 CT、
+   RCS0 / CCS0 LRC、DPT、stamp 与两块 8 KiB SLPC 页。
+   [Domains](XeGraphics/hw/Domains.cpp) 以 50 ms 为每次 Forcewake ACK 上限，
+   从频率能力寄存器读取范围，GT1 使用 0x380000 GSI 偏移和独立邮箱。
+   SLPC 请求在设备锁下同步检查回复和 fence。RC6 / MC6 观察驻留增量。
+   媒体 GT 仅用于电源管理，未注册视频引擎。未实测 WOPCM、认证和功耗。
+3. [Routes](XeGraphics/hw/Routes.hpp) 保存并恢复所改的中断位。MSI-X / MSI 工作循环
+   处理 0x190010、两个 GT 的 GuC 身份和 RCS 用户中断。GT0 处理调度 ACK，
+   GT1 检查同步 CT 是否已排空，未识别的媒体消息不能当成成功回复。
+   [VBlank](XeFramebuffer/hw/VBlank.cpp) 从 A 的帧号驱动系统 VBL 回调与锁存，
+   B 单独计数，DE HPD 触发连接重探。未主动配置物理端口和 PCH 热插拔。
+   仅为已绑定的扫描面描述符提交 Tile4 DPT，SURF 最后写入。
+   回交时恢复线性 GOP 并等待 LIVE，失败保留映射。尚未签收无闪屏或连续换面。
+4. Family2 继续负责 Type 5 / 6 / 8 分派与共享内存。依据 25G342 的 Resource2::map
+   和 SysMemory::withMemoryDescriptor，核对本驱动创建的完整描述符，逐页用
+   IODMACommand 的设备地址建立 PPGTT。单客户端、单资源、单条时间戳命令经
+   SubmitArgs 校验、Scheduler 普通优先级、GuC CT、RCS stamp 和 IRQ 退休。
+   超时依靠一次性工作循环定时器及 Recovery 隔离，复位未确认时禁止提前释放。
+   仍需核实真实任务 VA、Family2 独立事件戳、跨队列关联、扫描面生产者和复位重放。
+   该路径不能执行任意 Metal 渲染批次。面板睡醒仍需要 XePanelStep7D55V1，
+   开机电源档位暂取 2，服务逆序启动和面板链路未签收。
+
+### 25G342 验证
 
 | START | XeGraphics 导入 | XeFramebuffer 导入 | 虚表槽 | 纯虚引用 |
 |---|---:|---:|---:|---:|
-| 0 | 717/717 | 398/398 | 2868/2868 | 0 |
-| 1 | 734/734 | 411/411 | 2868/2868 | 0 |
+| 0 | 718/718 | 398/398 | 2868/2868 | 0 |
+| 1 | 742/742 | 411/411 | 2868/2868 | 0 |
 
-两版均为 x86_64 MH_KEXT_BUNDLE。运行 `bash native-kext/scripts/check_binding.sh`
-可独立检查 PCI、DMA、IRQ 替身和 GOP 读数。2 次正常启停、18 次故障注入通过
-ASan + UBSan、TSan 和系统 leaks（0 字节）。替身覆盖资源生命周期，未执行内核服务匹配。
-联合仿真使用校验过的 70.53.0 CSS。现役 IntelXe 上 XeMTLDriver 的 37 段回归通过，
-本次开机 stall、hang、missed_irq、dispatch_faults 起止均为 0。仓库单测 7/7。
-默认包用 `native-kext/scripts/stage_usb_package.sh`，隔离包在相同命令前加
-`XE_STAGE_ALLOW_START=1`。总检 offline_ready=true，live_boot_verified=false。
+两版均为 x86_64 MH_KEXT_BUNDLE。[Board](tests/Board.hpp) 使用完整大小的虚拟 GSM、
+真实 CSS 和模拟寄存器、DMA、CT、IRQ，验证 5400 页、双 GT、30 次睡醒、
+29 项启动或停机故障、IRQ 超时与回收后整张 GSM 不变。[联合测试](tests/joint.cpp)
+覆盖 120 帧、HPD、CCS 故障与重放、AUX 恢复。主机测试共享硬件核心代码，
+未执行内核 IOKit 匹配、Family2 私有方法或真实固件。PCI / DMA / MSI 接口另有
+[替身测试](tests/binding.cpp)。ASan + UBSan、TSan 和系统 leaks 分开运行。
+
+现役 IntelXe 上 XeMTLDriver 37 段回归中，首次 stress 触发时间戳越界。
+[XeTransport](XeMTLDriver/XeTransport.c) 在预测结束时间越界时，使用 Fence 后的
+独立时钟样本反算起止，保留原始 CPU 区间与 GPU tick 差值。复测 37 段通过，
+本次开机 stall、hang、missed_irq、dispatch_faults 增量均为 0。仓库单测 7/7。
+旧驱动的这些结果不能签收新驱动或整机 120 Hz。
+
+从仓库根目录运行以下命令。构建默认查找当前或主工作树的本地固件，
+可显式设置 XE_GUC_CSS。固件与生成的数组均不入库。最后两步仅刷新 /tmp 预检包。
+
+```sh
+XE_METAL_LIVE=1 bash native-kext/scripts/verify_abi_and_build.sh
+bash native-kext/scripts/stage_usb_package.sh
+XE_STAGE_ALLOW_START=1 bash native-kext/scripts/stage_usb_package.sh
+```
 
 ## 构建依赖与历史验收
 
@@ -356,10 +383,7 @@ MPS 均有原版着色器经 bundle 运行的证据，范围不包括四个框�
 ### 双 GT 电源与显示联动（离线）
 
 [XeGraphics](XeGraphics/XeGraphics.cpp) 覆盖 25G342 的 setPowerState 槽 0x7e8。
-[Lifecycle](XeGraphics/core/Lifecycle.cpp) 与 IRQ 共用设备锁。启动提供者须在既有
-XeBootLeaseMTL7D55V1 外实现 XePowerLeaseMTL7D55V1，提供 Family2 开机档位、双 GT
-各自独占的 8 KiB GGTT 页、Forcewake、同步 CT 回复、寄存器访问、媒体 GuC 恢复及 SLPC
-频率策略。资源有效期覆盖整个启动租约。缺少提供者则隔离版拒绝启动。本仓未提供该外部服务，
+[Lifecycle](XeGraphics/core/Lifecycle.cpp) 与 IRQ 共用设备锁。B2 已在仓内实现双 GT 资源分配与电源回调。
 未测真实 S3/S0ix、驻留时间、功耗、面板移交或系统电源回调顺序。默认 START=0。
 
 低于开机档位时停止接收提交，退 boost，核对 RC6/MC6 驻留计数增量后执行软复位。
@@ -510,9 +534,7 @@ SkyLight 两次进程内热命中样本为 21591 ns 和 4178 ns。离线 USB 预
 
 **禁止引导。** 默认 START=0 的 start 直接失败。隔离产物只在 build/isolated 和离线预检目录。
 [ReservationOwner](XeGraphics/hw/Reserve.cpp) 和 [PCI 适配器](XeGraphics/hw/Provider.cpp)
-在内核中仅编入 START=1。先要求可信启动方通过 XeBootLeaseMTL7D55V1 交出已认证的
-CSS、独占 GGTT 范围、DMA 域、扫描面和 Family2 回调。普通 IOPCIDevice 没有这个项目私有接口，
-本包未实现机器启动端授权。空 PTE 仅用于拒绝冲突，不能证明独占。
+在内核中仅编入 START=1。B2 已将 CSS、GGTT 窗口和 Family2 回调收归 PCI 提供者。
 XeReserveMTL7D55V1 映射 BAR0、核对 BAR2、预检整个窗口并复制 CSS，
 XeAcquireMTL7D55V1 通过 KernelMemory 的物理连续 IOBufferMemoryDescriptor
 分配 ADS、RCS/CCS 上下文和环、DPT 与 stamp，HardwareOwner 接续 CSS、页表和 CTB。
@@ -588,15 +610,7 @@ connections、bringup、display 均为 0 泄漏，仓库单测 7/7。USB 离线�
 
 **禁止引导。** 默认 `XE_ALLOW_LIVE_HW_START=0`。[PCI 提供者](XeGraphics/hw/Provider.cpp)
 仅编入隔离版。ABI 门禁检查两份二进制的 `XeAcquireMTL7D55V1` 符号是否按此隔离。
-新入口仍需通过项目私有的 `XeReserveMTL7D55V1` 取得可信启动资源。
-当前没有该预约接口的实现，普通 IOPCIDevice 不提供它。缺少授权时在映射 BAR 前拒绝启动。
-不得把扫描到的空 PTE 当作所有权凭证。
-
-[Reservation](XeGraphics/hw/Platform.hpp) 需要启动端持有 GuC CSS、支持直接 DMA 地址的
-独占 GGTT 窗口、连续的 2880×1920 RGB10A2 Tile4 扫描面、两个任务分配器、Family2 资源和
-事件回调。PCI 需已上电并开启内存解码和总线主控。当前实现检查状态，不修改 PCI 电源策略。
-启动端还必须保证 decode 只接纳对应的扫描面。尚缺真实扫描面移交、DMA 地址域验证、
-Family2 事件写入和 MSI-X 实机验证。`getApertureRange` 仍返回空。
+Wave 11 的外部启动资源要求已由 B2 接管流程替代，当前边界见文首。
 
 ### 7D55 真值与范围
 

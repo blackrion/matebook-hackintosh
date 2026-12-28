@@ -10,6 +10,7 @@ struct Events {
     void (*display)(void *, uint32_t);
     void *receiver = nullptr;
     void (*retired)(void *, uint64_t) = nullptr;
+    bool (*media)(void *) = nullptr;
 };
 bool interrupt(XeMMIO, Graphics &, AddressSpace &, Events);
 }

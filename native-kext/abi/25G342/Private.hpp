@@ -56,6 +56,7 @@ class IOAccelResource2 : public OSObject {
 public:
     using OSObject::init;
     bool init(IOGraphicsAccelerator2 *, IOAccelShared2 *, unsigned);
+    bool map();
     bool allocMemory(IOAccelShared2 *);
     bool initialize(IOAccelNewResourceArgs *, unsigned long long);
     bool prepare();
@@ -76,6 +77,7 @@ class IOAccelDisplayPipe : public IOService {
     unsigned char opaque[0x318 - sizeof(IOService)];
 public:
     using IOService::init;
+    void signal_event_interrupt();
     bool init(IOGraphicsAccelerator2 *, IOAccelDisplayMachine *, IOFramebuffer *, unsigned);
     void free() override;
 };
@@ -88,6 +90,8 @@ class IOAccelMemory : public OSObject {
 class IOAccelSysMemory : public IOAccelMemory {
     OSDeclareAbstractStructors(IOAccelSysMemory)
     unsigned char opaque[0x198 - sizeof(IOAccelMemory)];
+public:
+    static IOAccelSysMemory *withMemoryDescriptor(IOGraphicsAccelerator2 *,IOAccelResource2 *,IOMemoryDescriptor *);
 };
 class IOAccelMemoryMap : public OSObject {
     OSDeclareAbstractStructors(IOAccelMemoryMap)

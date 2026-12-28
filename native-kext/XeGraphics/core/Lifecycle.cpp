@@ -81,6 +81,7 @@ bool Graphics::start(const Boot &b) {
     safe = b.safeToFree;
     quiesce = b.quiesce;
     context = b.context;
+    if (b.primary) *b.primary=&physical;
     if (b.ct) guc.attach(physical);
     if (uploadGuC(io, b.css, b.bytes, b.firmwareGGTT) &&
         (!b.ct || (quiesce && physical.enable(io, b.ct, b.ctGGTT))) &&
@@ -217,15 +218,39 @@ bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, ui
     return false;
 }
 
+bool AddressSpace::dispatch(Graphics &gpu,uint32_t id,const void *cmd,uintptr_t bytes,void *ctx,Stage stage) {
+    Scheduler::Job job{};
+    if (pending) return admission.reject(Admission::excess);
+    return scheduler.submitJob(Scheduler::Normal,{gpu.nextToken,1},cmd,bytes) &&
+           scheduler.next(job) && !job.remaining && job.token==gpu.nextToken &&
+           submitPrepared(gpu,id,ctx,stage);
+}
+
+bool AddressSpace::timeout(Graphics &gpu,uint64_t expected) {
+    if (!pending || expected!=token || !gpu.recovery.timeout(Recovery::RCS0,gpu.guc,UINT64_MAX))
+        return false;
+    // Only one hardware client. Keep the mapping pinned until both GTs
+    // have actually reset. The banned session is never silently reopened.
+    if (!gpu.stop()) return false;
+    return gpu.recovery.acknowledge(Recovery::RCS0,Recovery::Quiescing,true) &&
+           gpu.recovery.acknowledge(Recovery::RCS0,Recovery::Resetting,true);
+}
+
 bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stage stage) {
     if (pending) return admission.reject(Admission::excess);
     if (!stage || !device.ready() || !device.nextToken || !id || id != handle ||
         (!session.isOpen(8) && !session.open(8)) ||
         !session.externalMethod(8, 1, id, pending)) return false;
     token = device.nextToken++;
+    if (!device.recovery.track(Recovery::RCS0,device.client,token)) {
+        session.complete(pending);
+        pending=0;
+        return false;
+    }
     auto deadline = device.beginJob() ? stage(ctx, pt.root(), token) : 0;
     if (deadline && device.guc.schedule(token, deadline)) return true;
     graphicsCounters.add(Counters::dispatch_faults);
+    device.recovery.retire(Recovery::RCS0,device.recovery.head(Recovery::RCS0));
     // A staged LRC tail must not be consumed after its pages are unpinned.
     if (deadline) device.stop();
     else device.endJob();
@@ -237,6 +262,8 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
 bool AddressSpace::complete(Graphics &device, uint64_t fence) {
     if (!pending || fence != token || !device.guc.retire(fence) || !session.complete(pending))
         return false;
+    auto ticket=device.recovery.head(Recovery::RCS0);
+    if (ticket.fence && !device.recovery.retire(Recovery::RCS0,ticket)) return false;
     pending = 0;
     return device.endJob();
 }
@@ -246,6 +273,8 @@ bool AddressSpace::close(Graphics &device) {
         if (device.quiesce) {
             if (!device.stop()) return false;
         } else device.guc.reset();
+        auto ticket=device.recovery.head(Recovery::RCS0);
+        if (ticket.fence) device.recovery.retire(Recovery::RCS0,ticket);
     }
     session.close();
     pending = 0;

@@ -41,6 +41,7 @@ class Forcewake {
 public:
     explicit Forcewake(XeMMIO mmio) : io(mmio) {}
     Forcewake(const Forcewake &) = delete;
+    void bind(XeMMIO m) { io=m; }
     bool acquire(unsigned gt);
     bool release(unsigned gt);
 };

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Validate identifiers and exact dependencies of the copied artifacts."""
 from pathlib import Path
+import hashlib
 import plistlib
 import subprocess
 import sys
@@ -53,6 +54,16 @@ for name, providers in {
                   if name == "XeGraphics" else
                   "vbl_miss steady_miss late_prod psr2_entries fbc_active bpc10_active")
         image = binary.read_bytes()
+        if name == "XeGraphics":
+            if any(key in image for key in (b"XeBootLeaseMTL7D55V1", b"XePowerLeaseMTL7D55V1")):
+                sys.exit("Unexpected external boot or power handoff")
+            manifest = Path("../intelxe-mtl/firmware/probe-guc.sha256").read_text()
+            expected, = [line.split()[0] for line in manifest.splitlines() if "i915/mtl_guc_70.bin" in line]
+            header = bytes.fromhex("06000000e1000000")
+            locations = (i for i in range(len(image)) if image.startswith(header, i))
+            copies = sum(hashlib.sha256(image[i:i+320320]).hexdigest() == expected for i in locations)
+            if copies != int(mode):
+                sys.exit("GuC 70.53.0 CSS digest or START isolation mismatch")
         if any(field.encode() + b"\0" not in image for field in fields.split()):
             sys.exit("Missing XeCounters dictionary fields in " + name)
         # The registration code is compiled out of the guarded start path.

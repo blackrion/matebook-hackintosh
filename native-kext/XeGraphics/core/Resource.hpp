@@ -43,8 +43,7 @@ public:
     uint32_t handle(void *key) const { return key == object && depth ? id : 0; }
     bool submit(Graphics &gpu, void *key, const void *begin, const void *end, void *ctx, Stage stage) {
         if (!handle(key) || uintptr_t(end)<uintptr_t(begin)) return admission.reject(Admission::bounds);
-        return admission.command(begin,uintptr_t(end)-uintptr_t(begin)) &&
-               space->submitPrepared(gpu, id, ctx, stage);
+        return space->dispatch(gpu,id,begin,uintptr_t(end)-uintptr_t(begin),ctx,stage);
     }
     bool complete(void *key) {
         if (!depth || object != key) return false;

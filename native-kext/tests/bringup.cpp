@@ -31,10 +31,26 @@ int main(int argc,char **argv) {
     block.pa-=page;
     assert(b.w.change(CSS,block,false));
     for (unsigned i=1;i<=4;++i) { Board s; s.barFault=i; s.run(); }
-    for (unsigned i=1;i<=9;++i) { Board s; s.fail=i; s.run(); }
+    for (unsigned i=1;i<=12;++i) { Board s; s.fail=i; s.run(); }
     for (auto f:{Board::wake,Board::gt,Board::size,Board::base,Board::dma,
-                 Board::ready,Board::klv,Board::enable}) { Board s; s.fault=f; s.run(); }
+                 Board::ready,Board::klv,Board::enable,Board::mediaWake,Board::mediaDMA,Board::mediaReply}) { Board s; s.fault=f; s.run(); }
     for (unsigned i=1;i<=2;++i) { Board s; s.shutdownFault=i; s.run(); }
+    Board lost;
+    lost.run(nullptr,[](Board &board,Graphics &gpu,XeHardwareOwner &owner) {
+        auto &as=*owner.space;
+        uint32_t handle=0;
+        assert(as.open(5) && as.open(6) && as.bind(0x400000,0x800000,65536,handle));
+        XeKernelCommand cmd{2,sizeof(cmd),0};
+        assert(as.dispatch(gpu,handle,&cmd,sizeof(cmd),&board.boot,[](void *p,uint64_t root,uint64_t token){
+            return static_cast<GuCBoot *>(p)->stage(root,token);
+        }));
+        board.regs[0x190008]|=1;
+        board.regs[0x190010]=board.regs[0x190018]=1;
+        board.regs[0x190060]=0; // identity never becomes valid
+        assert(!interrupt(board.mmio(),gpu,as,{}) && !board.regs[0x190008]);
+        assert(!as.timeout(gpu,2) && as.timeout(gpu,1) && !gpu.ready());
+        assert(!as.complete(gpu,1) && as.close(gpu) && as.tables()==1);
+    });
     b.run(argc>1?argv[1]:nullptr);
-    puts("7D55 simulated GT0/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 30 reboots of GuC, 23 faults, 0 live blocks");
+    puts("7D55 simulated GOP/GT0+GT1/SLPC/IRQ/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 30 reboots of GuC, 29 startup/stop faults + IRQ timeout, 0 live blocks");
 }

@@ -30,7 +30,13 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
 cat >>"$tmp/REVIEW.txt" <<'LIST'
-Phase B1 仅供离线审查。禁止引导。START=0 拒绝启动，START=1 仍缺接管授权。
+Phase B2 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
+[x] 包检查核对 START 隔离、KDK 符号和虚表。仅隔离版内嵌已核对 SHA-256 的 70.53.0 CSS。
+[x] 接管代码已移除两项外部 Lease 请求。仿真验证启动 GOP 保护、双 GT Forcewake、SLPC、
+    CT、单资源时间戳提交、RCS 退休、Pipe A 锁存、Pipe B 和 HPD 分发、交还和复位隔离。
+[ ] 仿真没有加载 Kext。确认真实 PCI 独占、启动服务顺序、GT1 固件认证和供电档位。
+[ ] 验证 Family2 描述符、任务 VA、事件戳及目标表面身份。当前没有通用渲染命令提交。
+    GT1 仅电源 CT，异步媒体事件未签收。故障队列停止后尚无真机无辜队列重放验收。
 [ ] 核实 IOPCIDevice 独占打开、原 PCI 命令位恢复、BAR0 和 BAR2、DMA 映射域与 MSI-X/MSI 路由。
 [ ] 确认 XeFramebuffer 先附着，两端经 XeConnectDisplayV2 读取同一 Pipe A 快照。
     XeGOPProbeV1 仅证明寄存器读数一致。实测 EDO142 像素时钟、线性 aperture、VBlank 和 GOP 无闪屏。
@@ -45,11 +51,11 @@ Phase B1 仅供离线审查。禁止引导。START=0 拒绝启动，START=1 仍�
 [ ] XeAppleGVAProbe 仅静态候选 0x01080001。IOGVACodec 未签收，禁止据此宣称硬解发现。
 [ ] 核对两个服务的 XeCounters 字典各九项、事件来源与快照一致性。零值需独立确认采集路径。
 [ ] 在独立 XeGraphics 复测 Tile64 ARRAY 4x Resolve、CCS0 SIMD16/32 和 QuartzCore Glass BGRA8。
-[ ] XeGraphics setPowerState 仅仿真。核对 XePowerLeaseMTL7D55V1、Family2 电源档位、GT1 GuC 恢复、
+[ ] XeGraphics setPowerState 仅仿真。核对内置电源域、Family2 电源档位、GT1 GuC 恢复、
     双 GT SLPC 独占 GGTT 页、CT 回复、Forcewake、RC6/MC6 驻留、MMIO 软复位及睡醒首帧。
 [ ] BCS0 双向 Tile4、RCS0 S8 和 MPS 双内核接力使用现役 IntelXe。待独立 XeGraphics 复测。
 [ ] HDR、Atomic、QuartzCore、CoreImage 和四队列验证使用现役 IntelXe 提交。待独立 XeGraphics 复测。
-[ ] XeReserveMTL7D55V1 仅隔离版。仍需可信 XeBootLeaseMTL7D55V1。核对 CSS、DMA、独占 GGTT、
+[ ] XeReserveMTL7D55V1 仅隔离版。核对 CSS、DMA、独占 GGTT、
     启动扫描面和 Family2 资源归属。停机前移交 PLANE_SURF 和 LIVE，复位失败保留映射。
 [ ] 核实 AGDC 0x925 / 0x941 与真机状态。未实现链路配置、色深及电源扩展查询。
 [ ] 核对 SHA256SUMS、签名、KDK 匹配、启动集合链接与 KPI 策略。临时签名不能证明可加载。

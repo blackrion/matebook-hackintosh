@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "MTL.hpp"
+#include "../../XeFramebuffer/hw/GOP.hpp"
 namespace xe::mtl {
 // Serialized exclusive lease. The caller retains the scanout until a different
 // surface is live. Owner drops CSS/CT before release of the remaining slots.
@@ -14,12 +15,24 @@ class GuCBoot {
     uint64_t root=0;
     uint8_t revision=0;
     bool active=false, unsafe=false;
+    GuCPhysCT mediaCT, *primary=nullptr;
+    Forcewake powerWake{io};
+    bool mediaActive=false;
+    GOP original{};
+    uint32_t color=0;
+    XeMMIO mediaIO();
+    bool loadMedia();
+    bool stopMedia();
     bool reserve(Slot, unsigned);
     bool prepare(uint64_t);
 public:
     GuCBoot() = default;
     GuCBoot(const GuCBoot &)=delete;
     bool acquire(XeMMIO, Allocator, Window, Block pixels, const uint8_t *, unsigned, uint8_t, Boot &);
+    bool power(PowerLease &);
+    bool protect(const GOP &);
+    bool handBack();
+    bool mediaIRQ() const { return mediaActive && mediaCT.drained(); }
     bool pin(Block, uint32_t);
     void unpin(Block, uint32_t);
     bool stop();

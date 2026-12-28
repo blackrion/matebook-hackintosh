@@ -20,21 +20,30 @@ bool GuCBoot::acquire(XeMMIO mmio, Allocator allocator, Window w, Block pixels,
     unsigned size=privateOffset+((priv+4095)&~4095u)+contextBytes+2*page;
     if (size>offset[Render]-offset[ADS]) return false;
     io=mmio;
+    powerWake.bind(io);
     memory=allocator;
     window=w;
     revision=rev;
     upload=fw.upload;
     if (!reserve(ADS,size) || !reserve(Render,ringBytes+contextBytes) ||
         !reserve(Compute,ringBytes+contextBytes) || !reserve(DPT,dptBytes) ||
-        !reserve(StampPage,page) || !tile4(blocks[DPT],pixels,11520) ||
+        !reserve(StampPage,page) || !reserve(MediaADS,size) ||
+        !reserve(MediaCT,sizeof(CTMemory)) || !reserve(PowerPages,4*page) || !tile4(blocks[DPT],pixels,11520) ||
+        !ads(blocks[MediaADS],w.address(MediaADS),priv,w.address(MediaADS)+size-contextBytes-2*page) ||
         !ads(blocks[ADS],w.address(ADS),priv,w.address(ADS)+size-contextBytes-2*page)) {
         release();
         return false;
     }
+    // GT1 only serves GuC power management. Do not advertise render/compute LRCs.
+    auto &media=*static_cast<AdsBlob *>(blocks[MediaADS].cpu);
+    __builtin_memset(media.info.map,32,sizeof(media.info.map));
+    __builtin_memset(media.info.masks,0,sizeof(media.info.masks));
+    __builtin_memset(media.header.golden,0,sizeof(media.header.golden));
+    __builtin_memset(media.header.engineSize,0,sizeof(media.header.engineSize));
     out={css,bytes,w.address(CSS),w.address(Render)+ringBytes,w.address(CT),nullptr,
          [](void *p){ static_cast<GuCBoot *>(p)->stop(); },this,w.address(Compute)+ringBytes,
          [](void *p,uint64_t r){ return static_cast<GuCBoot *>(p)->prepare(r); },
-         [](void *p){ return static_cast<GuCBoot *>(p)->stop(); }};
+         [](void *p){ return static_cast<GuCBoot *>(p)->stop(); },&primary};
     return true;
 }
 bool GuCBoot::pin(Block b, uint32_t a) {
@@ -50,6 +59,11 @@ void GuCBoot::unpin(Block b, uint32_t a) {
     blocks[s]={};
 }
 bool GuCBoot::prepare(uint64_t pml4) {
+    if (original.stride) {
+        GOP current{};
+        if (!GOP::probe(DisplayRead::from(io),current) ||
+            __builtin_memcmp(&current,&original,sizeof(current))) return false;
+    }
     uint32_t render=0,compute=0;
     if (active || unsafe || !blocks[CSS].ref || !blocks[CT].ref ||
         !lrc(blocks[Render],window.address(Render),pml4,0,0,0,render) ||
@@ -89,14 +103,39 @@ uint64_t GuCBoot::stage(uint64_t pml4, uint64_t token) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return 1000000;
 }
+bool GuCBoot::protect(const GOP &g) {
+    if (!memory.alloc || active || !g.native() || !g.stride || g.surface!=g.live) return false;
+    color=io.read(0x701cc);
+    if (color==~0u) return false;
+    original=g;
+    return true;
+}
+bool GuCBoot::handBack() {
+    if (!original.stride) return true;
+    auto target=io.read(0x7019c), live=io.read(0x701ac);
+    if (target==original.surface && live==target) return true;
+    if (target!=window.address(DPT) || (live!=target && live!=original.surface) ||
+        io.read(0x60000)!=original.h || io.read(0x6000c)!=original.v ||
+        io.read(0x70008)!=original.conf || io.read(0x60400)!=original.ddi) return false;
+    io.write(0x70188,original.stride);
+    io.write(0x70190,original.size);
+    io.write(0x7018c,original.pos);
+    io.write(0x701a4,original.offset);
+    io.write(0x701cc,color);
+    io.write(0x70180,original.ctl);
+    io.write(0x7019c,original.surface);
+    return io.read(0x7019c)==original.surface && io.poll(0x701ac,~0u,original.surface,50000);
+}
 bool GuCBoot::stop() {
     if (unsafe || !active) return !unsafe;
+    if (!stopMedia()) { unsafe=true; return false; }
     // Do not unpin DMA targets or the live plane on a failed reset.
     Forcewake wake(io);
     if (!wake.acquire(0)) { unsafe=true; return false; }
+    bool restored=handBack();
     const auto live=io.read(0x701ac);
     const auto surface=io.read(0x7019c);
-    unsafe=!reset(io) || live==window.address(DPT) || live==~0u ||
+    unsafe=!reset(io) || !restored || live==window.address(DPT) || live==~0u ||
            surface==window.address(DPT) || surface==~0u;
     if (unsafe) { wake.release(0); return false; }
     for (unsigned i=Count;i>CSS;--i)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "GuCPhysCT.hpp"
 namespace xe {
-static constexpr uint32_t notify = 0x1901f0, flag = 0x190240;
+
 static uint32_t load(const uint32_t &p) { return __atomic_load_n(&p, __ATOMIC_ACQUIRE); }
 static void publish(uint32_t &p, uint32_t value) {
     __atomic_store_n(&p, value, __ATOMIC_RELEASE);
@@ -24,10 +24,12 @@ bool GuCPhysCT::request(uint32_t action, uint32_t arg, uint32_t value) {
     }
     return reply != ~0u && reply >> 28 == 15 && (action != 0x508 || (reply & 0xfffffff) == 1);
 }
-bool GuCPhysCT::enable(XeMMIO mmio, CTMemory *buffer, uint32_t addr) {
+bool GuCPhysCT::enable(XeMMIO mmio, CTMemory *buffer, uint32_t addr, bool media) {
     if (mem || !buffer || (uintptr_t(buffer)&4095) || !addr || (addr&4095) ||
         uint64_t(addr)+sizeof(CTMemory) > (1ull<<32)) return false;
     io = mmio;
+    notify=media?0x190304:0x1901f0;
+    flag=media?0x190310:0x190240;
     __builtin_memset(buffer, 0, sizeof(*buffer));
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     const uint32_t config[][2] = {{0x09030002,addr}, {0x09020002,addr+4096},
@@ -71,5 +73,25 @@ CTB::Result GuCPhysCT::get(uint32_t *msg, unsigned capacity, unsigned &n, uint16
     consumed = (consumed+len+1)&32767;
     publish(rx.head, consumed);
     return CTB::ok;
+}
+
+// The device gate serializes these requests after both context-enable ACKs.
+// A mismatched reply fails the domain. Never count an event as a reply.
+bool GuCPhysCT::command(const uint32_t *msg,unsigned n) {
+    if (!++sequence) ++sequence;
+    if (put(msg,n,sequence)!=CTB::ok) return false;
+    for (unsigned i=0;i<10000;++i) {
+        uint32_t reply[4]{};
+        unsigned count=0;
+        uint16_t fence=0;
+        auto r=get(reply,4,count,fence);
+        if (r!=CTB::empty)
+            return r==CTB::ok && fence==sequence && count && reply[0]>>28==15;
+        io.delayUS(10);
+    }
+    return false;
+}
+bool GuCPhysCT::drained() const {
+    return mem && !load(mem->rx.status) && load(mem->rx.tail)==consumed;
 }
 }
