@@ -252,9 +252,12 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
         DisplayLink link{};
         xe::DisplayEdges edges;
         Retirement batch{this};
+        unsigned action=0, primary=0, rc6=0, mc6=0;
         {
             xe::Locked guard(device.gate);
             if (!platform || !platform->timer || !engine || !engine->active()) return;
+            if (platform->irqActions<120) action=++platform->irqActions;
+            if (action==2) XE_FIRST("XeGFX: irq 2 begin\n");
             auto events=device.events;
             events.receiver=&batch;
             events.display=&edges;
@@ -264,6 +267,14 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
             if (!platform->routes.enabled()) {
                 auto last=platform->routes.last;
                 XE_FIRST("XeGFX: irq masked reg=0x%x value=0x%x\n",last.reg,last.value);
+            }
+            if (action) {
+                platform->primaryEdges+=edges.primary;
+                primary=platform->primaryEdges;
+                if ((action==16 || action==120) && platform->routes.enabled()) {
+                    rc6=device.owner.io.read(0x138108);
+                    mc6=device.owner.io.read(0x138048);
+                }
             }
             if (edges.any()) {
                 link=platform->display;
@@ -279,6 +290,10 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
             XE_FIRST("XeGFX: display returned\n");
         }
         XE_FIRST("XeGFX: irq ack returned\n");
+        // Count completed workloop actions, not raw MSI or assumed VBlanks.
+        if (action==2) XE_FIRST("XeGFX: irq 2 returned primary=%u\n",primary);
+        if (action==16) XE_FIRST("XeGFX: irq 16 primary=%u frame=0x%x rc6=0x%x mc6=0x%x\n",primary,edges.frame,rc6,mc6);
+        if (action==120) XE_FIRST("XeGFX: irq 120 primary=%u frame=0x%x rc6=0x%x mc6=0x%x\n",primary,edges.frame,rc6,mc6);
     }
     xe::Graphics *engine = nullptr;
     Family ops{};
@@ -528,9 +543,13 @@ public:
     }
     using IOGraphicsAccelerator2::newUserClient;
     IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **outClient) override {
+        XE_FIRST("XeGFX: newUserClient type=%u\n",type);
         if (!outClient) return kIOReturnBadArgument;
         *outClient = nullptr;
-        if (type != 5 && type != 6 && type != 8) return kIOReturnUnsupported;
+        if (type != 5 && type != 6 && type != 8) {
+            XE_FIRST("XeGFX: unsupported open type=%u\n",type);
+            return kIOReturnUnsupported;
+        }
         if (!XE_ALLOW_LIVE_HW_START) return kIOReturnNotReady;
         if (type==5) XE_FIRST("XeGFX: open type=5\n");
         if (type==6) XE_FIRST("XeGFX: open type=6\n");
@@ -721,12 +740,14 @@ void *XeGraphics::createUserGPUTask() {
 }
 void *XeGraphics::createKernelGPUTask() { return createUserGPUTask(); }
 void *XeGraphics::newDisplayMachine() {
+    XE_FIRST("XeGFX: newDisplayMachine\n");
     if (!XE_ALLOW_LIVE_HW_START || !ops.mode) return nullptr;
     auto displayMachine = new XeDisplayMachine;
     if (displayMachine) displayMachine->ops = ops;
     return displayMachine;
 }
 void *XeGraphics::newDisplayPipe() {
+    XE_FIRST("XeGFX: newDisplayPipe\n");
     if (!XE_ALLOW_LIVE_HW_START || !engine) return nullptr;
     auto pipe = new XeDisplayPipe;
     if (pipe) pipe->ops = ops;
@@ -846,10 +867,14 @@ public:
 };
 OSDefineMetaClassAndStructors(XeAccelResource, IOAccelResource2)
 bool XeAccelResource::init(IOGraphicsAccelerator2 *g, IOAccelShared2 *k, unsigned type) {
+    // 25G342 IOAccelDisplayPipe::init (0x494ba) requests this internal
+    // resource before registering notifications. Its shared key is null.
+    if (!k && type==0x40) XE_FIRST("XeGFX: internal resource init\n");
     if (!XE_ALLOW_LIVE_HW_START || !g || !IOAccelResource2::init(g, k, type)) return false;
     graphics = OSDynamicCast(XeGraphics, g);
     key = k;
     surfaceChild=type==0x82;
+    if (!k && type==0x40) XE_FIRST("XeGFX: internal resource returned ok=%u\n",unsigned(graphics!=nullptr));
     return graphics != nullptr;
 }
 bool XeAccelResource::allocMemory(IOAccelShared2 *k) {

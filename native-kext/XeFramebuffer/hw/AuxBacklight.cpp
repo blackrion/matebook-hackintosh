@@ -128,8 +128,11 @@ AuxBacklight::Result AuxBacklight::adjust(unsigned &value, bool set, unsigned sc
     // four (zero transition time). VESA wide brightness is big endian.
     uint8_t cap[4]{}, mode=0, data[2]{};
     Result r=read(0x340,cap,4);
-    bool intel=r==Ok && cap[0] && cap[0]!=255 && (cap[1]&16) && (cap[2]&1) &&
-        read(0x344,&mode,1)==Ok && read(0x354,data,2)==Ok;
+    // Never switch control protocols on a transient AUX failure. In
+    // particular, an HDR mode/level NACK must not write VESA registers.
+    if (r!=Ok) return r;
+    bool intel=cap[0] && cap[0]!=255 && (cap[1]&16) && (cap[2]&1);
+    if (intel && ((r=read(0x344,&mode,1))!=Ok || (r=read(0x354,data,2))!=Ok)) return r;
     unsigned size=2, maximum=400, raw=data[0]+256u*data[1];
     if (intel) {
         if ((mode&16) && raw>maximum) maximum=raw;

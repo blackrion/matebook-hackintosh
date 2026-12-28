@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Interrupt.hpp"
+#include "../core/Breadcrumb.hpp"
 namespace xe {
 // 7D55 IntelXe/IntelXe.cpp:4514,4604-4663. Consume both GuCs and
 // RCS0, BCS0 and CCS0 user interrupts. Leave unrelated identities for their owner.
@@ -48,9 +49,21 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
         if (ack) io.write(0x190018+off, ack);
         if (ack!=dw) stalled=true;
     }
-    if (ct && gpu.guc.state()==GuCTransport::enabling) gpu.guc.receive();
+    // Retire the display leaf before any client callback can wait on CT.
+    if ((m&0x10000) && (!events.display || !events.display->capture(io,m))) stalled=true;
+    if (ct && !gpu.primaryIRQ()) {
+#ifdef KERNEL
+        XE_FIRST("XeGFX: primary CT pending\n");
+#endif
+        stalled=true;
+    }
+    if (media && !events.media(events.ctx)) {
+#ifdef KERNEL
+        XE_FIRST("XeGFX: media CT pending\n");
+#endif
+        stalled=true;
+    }
     if (engine && events.clients) events.clients(events.receiver);
-    if (media && !events.media(events.ctx)) stalled=true;
     // A scheduling acknowledgement is not retirement. Read the GPU-written
     // stamp only on an engine event and wake after the exact token retires.
     if (render && events.stamp && events.wake) {
@@ -60,7 +73,6 @@ bool interrupt(XeMMIO io, Graphics &gpu, AddressSpace &space, Events events) {
             events.wake(events.ctx, token);
         }
     }
-    if ((m&0x10000) && (!events.display || !events.display->capture(io,m))) stalled=true;
     // Never re-arm an unacknowledged level source in a tight MSI loop.
     if (!stalled) io.write(tile, enable);
     return !stalled && (ct || media || engine || ((m&0x10000) && events.display));

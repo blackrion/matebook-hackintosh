@@ -22,7 +22,7 @@ bool ReservationOwner::XeReserveMTL7D55V1(Apertures a, Allocator m, uint32_t pci
         return false;
     }
     unsigned capacity=(n+page-1)&~(page-1);
-    copy=m.alloc(m.ctx,capacity,false);
+    copy=m.alloc(m.ctx,capacity,CacheMode::Default);
     if (!copy.ref || !copy.cpu || copy.length<capacity) { release(); return false; }
     __builtin_memcpy(copy.cpu,css,n);
     Firmware fw{};
@@ -40,7 +40,10 @@ bool ReservationOwner::XeReserveMTL7D55V1(Apertures a, Allocator m, uint32_t pci
     if (boot.diag) boot.diag->record(scan);
     if (!scan.acceptable(*w.gsm,layout.entry&GOPMemory::mask)) { release(); return false; }
     window=w;
-    for (unsigned i=0;i<GsmScan::pages;++i) window.gsm[i]=0;
+    // Keep the complete preflight and post-write readback. An already
+    // empty range needs no stores, but must pass the same second scan.
+    if (scan.changes || *window.gsm)
+        for (unsigned i=0;i<GsmScan::pages;++i) window.gsm[i]=0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     // Drain posted BAR writes and verify every slot, including unused padding.
     for (unsigned i=0;i<GsmScan::pages;++i)

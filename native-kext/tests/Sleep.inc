@@ -27,7 +27,7 @@ static void sleepTest() {
         assert(!gpu.ready() && !gpu.activate());
         assert(gpu.guc.g2h.put(ack,3,2,false)==CTB::ok && gpu.guc.receive());
         assert(!gpu.ready() && gpu.activate() && gpu.ready() && !mmio.regs[0xdfc]);
-        for (auto &g:gt) assert(g.mhz==400 && g.ceiling==1800 && !g.held);
+        for (auto &g:gt) assert(g.mhz==(g.gt?0u:400u) && g.ceiling==1800 && !g.held);
     };
     activate();
     using P=DisplayPower;
@@ -61,7 +61,7 @@ static void sleepTest() {
         assert(gpu.sleep() && gpu.sleep() && !gpu.ready() && !prepared);
         assert(!space.complete(gpu,old) && !space.submitPrepared(gpu,id,&token,stage));
         assert(space.close(gpu) && space.tables()==1);
-        for (auto &g:gt) assert(g.reset && !g.held && g.mhz==400 && g.ticks==i+1);
+        for (auto &g:gt) assert(g.reset && !g.held && g.mhz==(g.gt?0u:400u) && g.ticks==i+1);
         assert(space.renew() && gpu.resume(b,space.root()) && prepared);
         activate();
         bind();

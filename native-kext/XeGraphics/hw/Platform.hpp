@@ -19,6 +19,7 @@ struct Platform {
     // Keep runtime counters in the lease to leave XeGraphics at 0x1070.
     Recovery::Stats compositor{};
     uint64_t timeouts=0;
+    unsigned irqActions=0, primaryEdges=0;
     Routes routes;
     SleepPCI pm{};
     bool restoring=false, changingPower=false;

@@ -27,7 +27,7 @@ bool PowerMgmt::start(PowerIO bus, unsigned gt, volatile uint32_t *page, uint32_
                       uint32_t min, uint32_t max, uint32_t boost) {
     if ((phase != Cold && phase != Suspended) || gt > 1 || !page || !ggtt ||
         (ggtt & 4095) || ggtt > 0xffffe000u || !min || min > boost || boost > max ||
-        !bus.ct || !bus.mmioSend || !bus.read || !bus.sync || !bus.forcewake || !bus.delayUs)
+        !bus.ct || !bus.mmioSend || !bus.read || !bus.sync || !bus.forcewake || !bus.delayUs || !bus.gateIdle)
         return false;
     io = bus;
     id = gt;
@@ -51,7 +51,11 @@ bool PowerMgmt::start(PowerIO bus, unsigned gt, volatile uint32_t *page, uint32_
     for (unsigned i=0;i<1000;i++) {
         io.sync(io.ctx,page,64);
         if (page[1]==3) {
-            if (!param(7,max) || !setFloor(low) || !io.ct(io.ctx,id,rc,2)) return fault();
+            // 7D55 leaves media MIN to firmware. The host sets PG before
+            // GuC RC on media, after it on render. Neither writes RC_CONTROL.
+            if (!param(7,max) || (!id && !setFloor(low)) || !param(26,1) ||
+                (id && !io.gateIdle(io.ctx,id)) || !io.ct(io.ctx,id,rc,2) ||
+                (!id && !io.gateIdle(io.ctx,id))) return fault();
             return idle();
         }
         io.delayUs(io.ctx,1000);

@@ -62,6 +62,13 @@ bool GuCBoot::power(PowerLease &out) {
         if (us==1000) { IOSleep(1); return; }
 #endif
         static_cast<GuCBoot *>(p)->io.delayUS(us);
+    },[](void *p,unsigned gt) {
+        auto &b=*static_cast<GuCBoot *>(p);
+        auto regs=gt ? b.mediaIO() : b.io;
+        // POWERGATE_ENABLE. Media 13.00 must leave VDN gating off.
+        const unsigned pg=gt ? 2u : 1u;
+        regs.write(0xa210,pg);
+        return regs.read(0xa210)==pg;
     }};
     for (unsigned gt=0;gt<2;++gt) {
         auto caps=io.read(gt?0x138020:0x138000);

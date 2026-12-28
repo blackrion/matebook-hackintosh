@@ -30,7 +30,7 @@ capture() {
     echo "$?" >"$out/$name.status"
     # A blocked registry query or log show can consume all five seconds.
     # Flush the initial kernel trace independently of the final round sync.
-    if [[ $name == dmesg && $out == */t0s ]]; then bounded sync; fi
+    if [[ $name == dmesg && ( $out == */t0s || $out == */t3s ) ]]; then bounded sync; fi
 }
 
 collect() {
@@ -43,9 +43,14 @@ collect() {
     capture XeFramebuffer ioreg -lw0 -r -c XeFramebuffer &
     capture GFX0 ioreg -lw0 -r -n GFX0 &
     capture dmesg dmesg &
+    capture kmutil bash -c 'kmutil showloaded | grep -Ei "XeGraphics|XeFramebuffer|IntelXe|NMXAccel|FLMH"; exit ${PIPESTATUS[0]}' &
+    if [[ $1 == 3 ]]; then
+        wait
+        bounded sync
+        return
+    fi
     capture sw_vers sw_vers &
     capture disk diskutil info / &
-    capture kmutil bash -c 'kmutil showloaded | grep -Ei "XeGraphics|XeFramebuffer|IntelXe|NMXAccel|FLMH"; exit ${PIPESTATUS[0]}' &
     capture counters bash -c 'sysctl -a | grep -Ei "XeCounters|XeQueueCounters|XeFbCounters"; exit ${PIPESTATUS[0]}' &
     capture log log show --last 3m --style compact --predicate \
         'eventMessage CONTAINS[c] "XeGFX:" OR eventMessage CONTAINS[c] "XeFB:" OR eventMessage CONTAINS[c] "XeGraphics" OR eventMessage CONTAINS[c] "XeFramebuffer" OR ((process == "WindowServer" OR eventMessage CONTAINS[c] "WindowServer") AND (messageType == error OR messageType == fault))' &
@@ -74,7 +79,12 @@ main() {
 schedule() {
     local now delay target
     bounded mkdir "$root/$uuid" || return 1
-    collect 0
+    # Isolate each round's wait. A stalled t0s probe has a 5 s budget,
+    # longer than the entire interval we are trying to observe.
+    ( collect 0; exit "$?" ) &
+    local initial=$!
+    ( bounded sleep 3 && collect 3 )
+    wait "$initial"
     for target in 15 45; do
         now=$(bounded date +%s) || return 1
         delay=$((boot + target - now))

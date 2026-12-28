@@ -51,7 +51,19 @@ struct Board : Sim {
                 s.regs[0xc000]=1;
             }
             if ((r==0xc050 && s.fault!=size)||(r==0xc340 && s.fault!=base)) s.regs[r]|=1;
+            if (r==0xa210 || r==0x38a210) {
+                bool media=r==0x38a210;
+                assert(s.regs[media?0x380dfc:0xdfc] && v==(media?2u:1u));
+            }
+            assert(r!=0xa090 && r!=0x38a090);
             if (r==0xc314 && (v&1)) {
+                assert((s.regs[0x8718]&(1u<<23)) && (s.regs[0xcf30]&8));
+                assert(s.regs[0xe49c]==0x2000200 && s.regs[0xe5f0]==0x80008 &&
+                       s.regs[0xe4f4]==0x20002 && s.regs[0xe18c]==0x10001);
+                for (unsigned base:{0x2000,0x22000,0x1a000}) {
+                    assert(s.regs[base+0xc4]==0x3f7e0912);
+                    assert(!s.regs.count(base+0x23c));
+                }
                 assert(s.regs[0xc300]==s.w.address(CSS) && s.regs[0xc310]==s.upload);
                 assert(s.regs[0xc194]==s.w.address(ADS)>>11 && s.regs[0xc198]==0x7d550008);
                 assert(s.regs[0xc188]==0x400800 && s.regs[0xc18c]==20 && s.regs[0xc190]==64);
@@ -64,6 +76,7 @@ struct Board : Sim {
             if (r==0x38941c) { assert(v==8 && s.regs[0x380dfc]); s.regs[r]=0; s.regs[0x38c000]=1; }
             if (r==0x38c050 || r==0x38c340) s.regs[r]|=1;
             if (r==0x38c314 && (v&1)) {
+                assert(s.regs[0x388718]&(1u<<23));
                 assert(s.regs[0x38c300]==s.w.address(CSS) && s.regs[0x38c194]==s.w.address(MediaADS)>>11);
                 if (!s.huawei) assert(s.regs[0x38c050]==0x367001 && s.regs[0x38c340]==0x90003);
                 assert(s.regs[0x38c188]==0x400000 && s.regs[0x38c198]==0x7d550008);
@@ -106,6 +119,7 @@ struct Board : Sim {
         };
         if (*msg==0x3003 || *msg==0x3004) {
             assert(regs[media?0x380dfc:0xdfc]);
+            if (*msg==0x3004 && media) assert(regs[0x38a210]==2);
             if (*msg==0x3003 && id==2) {
                 assert(msg[2]==(media ? w.address(MediaCT)+sizeof(CTMemory) : w.address(PowerPages)));
                 auto page=static_cast<uint32_t *>(allocs[media?10:11].cpu)+(media?sizeof(CTMemory)/4:0);
@@ -161,12 +175,13 @@ struct Board : Sim {
     Allocator allocator() {
         return {this,[](void *p,XeMMIO &io){
             auto &s=*static_cast<Board *>(p); io=s.mmio(); return s.power;
-        },[](void *){},[](void *p,unsigned n,bool uc)->Block {
+        },[](void *){},[](void *p,unsigned n,CacheMode cache)->Block {
             auto &s=*static_cast<Board *>(p);
             unsigned i=s.calls++;
             assert(i<12);
             constexpr unsigned slots[]={8,0,1,2,3,4,9,10,11,5,6,7};
-            assert(uc==(slots[i]==9 || slots[i]==10));
+            assert(cache==(slots[i]==9 ? CacheMode::WriteCombine :
+                           slots[i]==10 ? CacheMode::Inhibit : CacheMode::Default));
             if (s.fail==i+1) return {};
             void *cpu=nullptr;
             assert(!posix_memalign(&cpu,page,n));
@@ -419,7 +434,7 @@ struct Board : Sim {
                     assert(!boot.quarantined());
                     ok=false;
                 } else {
-                    if (cycles) assert(gpu.activate());
+                    if (cycles) assert(gpu.activate() && regs[0xa210]==1 && regs[0x38a210]==2);
                     assert(gpu.ready() && routes.prepare(mmio()) && !routes.enabled() && !regs[0x190008]);
                     // An edge arrived while Family2 was creating its private loop.
                     regs[0x190008]|=1;

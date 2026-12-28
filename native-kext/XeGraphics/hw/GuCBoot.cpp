@@ -3,11 +3,17 @@
 namespace xe::mtl {
 bool GuCBoot::reserve(Slot s, unsigned bytes) {
     auto &b=blocks[s];
-    b=memory.alloc(memory.ctx,bytes,uncached(s));
+    // Media 13.00 Wa_22016122933: both GPU mappings stay PAT2.
+    // The CPU only initializes ADS before GuC DMA. Stream it through
+    // one non-caching WC mapping. CT/SLPC are bidirectional and stay UC.
+    auto cache=s==MediaADS ? CacheMode::WriteCombine :
+               s==MediaCT ? CacheMode::Inhibit : CacheMode::Default;
+    b=memory.alloc(memory.ctx,bytes,cache);
     if (!b.ref || !b.cpu || (uintptr_t(b.cpu)&4095) || b.length<bytes ||
         !pte(b.pa,3) || b.pa+bytes>(1ull<<48)) return false;
     b.length=bytes;
-    __builtin_memset(b.cpu,0,bytes);
+    // ads() clears the entire allocation, including the golden context.
+    if (s!=ADS && s!=MediaADS) __builtin_memset(b.cpu,0,bytes);
     return true;
 }
 bool GuCBoot::addSurface(Block pixels) {
@@ -50,6 +56,8 @@ bool GuCBoot::acquire(XeMMIO mmio, Allocator allocator, Window w, Block pixels,
     __builtin_memset(media.info.masks,0,sizeof(media.info.masks));
     __builtin_memset(media.header.golden,0,sizeof(media.header.golden));
     __builtin_memset(media.header.engineSize,0,sizeof(media.header.engineSize));
+    // Drain write-combining buffers before publishing the image.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     out={css,bytes,w.address(CSS),w.address(Render)+ringBytes,w.address(CT),nullptr,
          [](void *p){ static_cast<GuCBoot *>(p)->stop(); },this,w.address(Compute)+ringBytes,
          [](void *p,uint64_t r){ return static_cast<GuCBoot *>(p)->prepare(r); },

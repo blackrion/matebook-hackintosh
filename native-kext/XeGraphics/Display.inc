@@ -3,13 +3,30 @@ class XeDisplayMachine final : public IOAccelDisplayMachine {
     OSDeclareDefaultStructors(XeDisplayMachine)
 public:
     Family ops{};
-    bool start(IOService *p) override { return XE_ALLOW_LIVE_HW_START && IOService::start(p); }
+    bool start(IOService *p) override {
+        XE_FIRST("XeGFX: machine service start\n");
+        return XE_ALLOW_LIVE_HW_START && IOService::start(p);
+    }
+    bool start(IOPCIDevice *);
     void stop(IOService *p) override { if (XE_ALLOW_LIVE_HW_START) IOService::stop(p); }
     void displayModeWillChange();
     void displayModeDidChange();
 };
-void XeDisplayMachine::displayModeWillChange() { ops.mode(ops.ctx, false); }
-void XeDisplayMachine::displayModeDidChange() { ops.mode(ops.ctx, true); }
+// Family2 calls the private +0x858 slot, independently of IOService.
+bool XeDisplayMachine::start(IOPCIDevice *p) {
+    XE_FIRST("XeGFX: machine start\n");
+    bool ok=XE_ALLOW_LIVE_HW_START && p && IOAccelDisplayMachine::start(p);
+    XE_FIRST("XeGFX: machine returned ok=%u\n",unsigned(ok));
+    return ok;
+}
+void XeDisplayMachine::displayModeWillChange() {
+    XE_FIRST("XeGFX: machine mode will change\n");
+    ops.mode(ops.ctx, false);
+}
+void XeDisplayMachine::displayModeDidChange() {
+    XE_FIRST("XeGFX: machine mode changed\n");
+    ops.mode(ops.ctx, true);
+}
 OSDefineMetaClassAndStructors(XeDisplayMachine, IOAccelDisplayMachine)
 
 class XeDisplayPipe final : public IOAccelDisplayPipe {
@@ -45,7 +62,10 @@ public:
     Family ops{};
     using IOAccelDisplayPipe::init;
     bool init(IOGraphicsAccelerator2 *, IOAccelDisplayMachine *, IOFramebuffer *, unsigned);
-    bool start(IOService *p) override { return XE_ALLOW_LIVE_HW_START && fb && IOService::start(p); }
+    bool start(IOService *p) override {
+        XE_FIRST("XeGFX: pipe start\n");
+        return XE_ALLOW_LIVE_HW_START && fb && IOService::start(p);
+    }
     void stop(IOService *p) override {
         detachResource();
         if (XE_ALLOW_LIVE_HW_START) IOService::stop(p);
@@ -73,7 +93,9 @@ bool XeDisplayPipe::init(IOGraphicsAccelerator2 *gpu, IOAccelDisplayMachine *mac
     if (!stateLock) stateLock=IORecursiveLockAlloc();
     if (!stateLock) return false;
     fb = framebuffer;
-    if (IOAccelDisplayPipe::init(gpu, machine, fb, index)) return true;
+    bool ok=IOAccelDisplayPipe::init(gpu, machine, fb, index);
+    XE_FIRST("XeGFX: pipe init returned ok=%u\n",unsigned(ok));
+    if (ok) return true;
     detachResource();
     return false;
 }
@@ -86,6 +108,7 @@ IOAccelSysMemory *XeDisplayPipe::initFramebufferResource(unsigned index, IOAccel
     return memory;
 }
 void XeDisplayPipe::destroyFramebufferResource(unsigned index, IOAccelResource2 *r) {
+    XE_FIRST("XeGFX: pipe destroy resource\n");
     if (index>=3 || !r || resources[index]!=r) return;
     if (state.resource==r) {
         ops.cancel(ops.ctx,fb,this);
@@ -96,10 +119,12 @@ void XeDisplayPipe::destroyFramebufferResource(unsigned index, IOAccelResource2 
     resources[index]=nullptr;
 }
 bool XeDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *t) {
+    XE_FIRST("XeGFX: pipe isTransactionComplete\n");
     xe::Locked guard(stateLock);
     return t && state.completed == t;
 }
 IOReturn XeDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *t) {
+    XE_FIRST("XeGFX: pipe performTransaction\n");
     // Family2 retries deferred work at 4ca2a. Never submit a second flip.
     {
         xe::Locked guard(stateLock);
@@ -138,6 +163,7 @@ IOReturn XeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *t) {
     return kIOReturnNotReady;
 }
 void XeDisplayPipe::signalTransactionComplete(IOAccelEvent *event) {
+    XE_FIRST("XeGFX: pipe signalTransactionComplete\n");
     {
         xe::Locked guard(stateLock);
         if (!state.signal(event)) return;

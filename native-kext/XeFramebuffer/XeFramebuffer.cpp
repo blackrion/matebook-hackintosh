@@ -40,7 +40,7 @@ class XeFramebuffer final : public IOFramebuffer {
     xe::FrameDiag diag{};
     xe::Modeset modes{};
     xe::Stream stream{};
-    void publishBrightness() {
+    void publishBrightness(unsigned level) {
         auto params=OSDictionary::withCapacity(1);
         auto brightness=OSDictionary::withCapacity(3);
         if (params && brightness) {
@@ -51,7 +51,7 @@ class XeFramebuffer final : public IOFramebuffer {
                 return ok;
             };
             if (add(kIODisplayMinValueKey,0) && add(kIODisplayMaxValueKey,1024) &&
-                add(kIODisplayValueKey,diag.brightness) &&
+                add(kIODisplayValueKey,level) &&
                 params->setObject(kIODisplayBrightnessKey,brightness))
                 setProperty(kIODisplayParametersKey,params);
         }
@@ -63,7 +63,6 @@ class XeFramebuffer final : public IOFramebuffer {
         xe::AuxBacklight aux(registers);
         if (aux.slider(value,true)!=xe::AuxBacklight::Ok) return false;
         diag.brightness=value;
-        publishBrightness();
         return true;
     }
     xe::PCIState initial{};
@@ -107,7 +106,7 @@ class XeFramebuffer final : public IOFramebuffer {
     OSObject *completionContext = nullptr;
     xe::CallbackFlight completing;
     uint64_t completedFence=0;
-    bool completed=false, stopping=false;
+    bool completed=false, stopping=false, publishingBrightness=false;
     void finish(Guard &guard) {
         if (!completed || !complete) return;
         auto callback=complete;
@@ -221,7 +220,7 @@ public:
         unsigned level=0;
         if (xe::AuxBacklight(io).slider(level,false)==xe::AuxBacklight::Ok) {
             diag.brightness=level;
-            publishBrightness();
+            publishBrightness(level);
             setProperty(kIODisplayHasBacklightKey,true);
         } else removeProperty(kIODisplayHasBacklightKey);
         pipe = new xe::Transaction(io, this, [](void *ctx, uint64_t fence) {
@@ -310,6 +309,7 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn unregisterInterrupt(void *id) override {
+        XE_FIRST("XeFB: unregisterInterrupt\n");
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
         auto &slot=(uintptr_t(id)&1)?hpd:vbl;
@@ -318,6 +318,7 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn setInterruptState(void *id, UInt32 state) override {
+        XE_FIRST("XeFB: setInterruptState state=%u\n",state);
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
         return ((uintptr_t(id)&1)?hpd:vbl).enable(uintptr_t(id)>>1, state != 0) ? kIOReturnSuccess : kIOReturnBadArgument;
@@ -330,18 +331,41 @@ public:
         if (opened) return IOFramebuffer::setPowerState(ordinal,device);
         return setAttribute(kIOPowerAttribute,ordinal);
     }
+    using IOFramebuffer::newUserClient;
+    IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
+        XE_FIRST("XeFB: newUserClient type=%u\n",type);
+        auto result=IOFramebuffer::newUserClient(task,security,type,client);
+        XE_FIRST("XeFB: newUserClient returned result=0x%x\n",result);
+        return result;
+    }
     IOReturn setAttribute(IOSelect attr, uintptr_t value) override {
+        XE_FIRST("XeFB: setAttribute attr=0x%x\n",attr);
         if (attr=='bklt') {
+            XE_FIRST("XeFB: bklt set value=%lu\n",static_cast<unsigned long>(value));
             if (value>1024) return kIOReturnBadArgument;
             if (!lock) return kIOReturnNotReady;
             Guard guard(lock);
-            if (!ready || !pipe || !diag.active || !pipe->power.running()) return kIOReturnNotReady;
+            if (stopping || !ready || !pipe || !diag.active || !pipe->power.running()) return kIOReturnNotReady;
             if (!adjust(unsigned(value))) return kIOReturnIOError;
+            XE_FIRST("XeFB: bklt AUX returned\n");
             report();
+            // Serialize AUX under the panel lock. One publisher snapshots
+            // the newest value after concurrent or reentrant registry calls.
+            if (publishingBrightness) return kIOReturnSuccess;
+            publishingBrightness=true;
+            do {
+                value=diag.brightness;
+                guard.unlock();
+                publishBrightness(unsigned(value));
+                guard.lock();
+            } while (!stopping && ready && value!=diag.brightness);
+            publishingBrightness=false;
+            XE_FIRST("XeFB: bklt published\n");
             return kIOReturnSuccess;
         }
         if (attr!=kIOPowerAttribute && attr!=kIODriverPowerAttribute)
             return IOFramebuffer::setAttribute(attr,value);
+        XE_FIRST("XeFB: power attribute=%lu\n",static_cast<unsigned long>(value));
         if (!XE_ALLOW_LIVE_HW_START || !lock || value>2) return kIOReturnBadArgument;
         Guard guard(lock);
         if (!pipe) return kIOReturnNotReady;
@@ -479,6 +503,7 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override {
+        XE_FIRST("XeFB: setDisplayMode id=%u depth=%u\n",unsigned(id),unsigned(depth));
         Scanout next{unsigned(id),unsigned(depth)};
         if (!next.valid()) return kIOReturnUnsupportedMode;
         if (!lock) return kIOReturnNotReady;
@@ -556,12 +581,19 @@ public:
         return ns;
     }
     bool requestIdle(const xe::IdleWindow &);
+    bool cursorReady() {
+        if (!lock) return false;
+        Guard guard(lock);
+        return !stopping && ready && pipe && pipe->power.running() && pipe->activity();
+    }
     IOReturn setCursorImage(void *image) override {
-        if (!pipe || !pipe->power.running() || !pipe->activity()) return kIOReturnNotReady;
+        XE_FIRST("XeFB: setCursorImage\n");
+        if (!cursorReady()) return kIOReturnNotReady;
         return IOFramebuffer::setCursorImage(image);
     }
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
-        if (!pipe || !pipe->power.running() || !pipe->activity()) return kIOReturnNotReady;
+        XE_FIRST("XeFB: setCursorState\n");
+        if (!cursorReady()) return kIOReturnNotReady;
         return IOFramebuffer::setCursorState(x,y,visible);
     }
     bool produced(uint64_t fence, uint64_t ns);
@@ -588,6 +620,7 @@ public:
         return mem && backing(mem).present(modes.boot,diag.firstPte,registers);
     }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
+        XE_FIRST("XeFB: getApertureRange aperture=%u\n",unsigned(aperture));
         if (!XE_ALLOW_LIVE_HW_START || aperture != kIOFBSystemAperture || !lock) return nullptr;
         Guard guard(lock);
         auto mem=pipe ? apertureMemory() : nullptr;
@@ -595,6 +628,7 @@ public:
     }
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn setAttributeForConnection(IOIndex index,IOSelect attr,uintptr_t value) override {
+        XE_FIRST("XeFB: setAttributeForConnection attr=0x%x\n",attr);
         if (index) return kIOReturnBadArgument;
         if (attr=='bklt') return setAttribute(attr,value);
         // AppleBacklight commits each slider step synchronously via bklt.
@@ -605,8 +639,12 @@ public:
         return IOFramebuffer::setAttributeForConnection(index,attr,value);
     }
     IOReturn getAttributeForConnection(IOIndex index,IOSelect attr,uintptr_t *value) override {
+        XE_FIRST("XeFB: getAttributeForConnection attr=0x%x\n",attr);
         if (index || !value) return kIOReturnBadArgument;
-        if (attr=='bklt') return getAttribute(attr,value);
+        if (attr=='bklt') {
+            XE_FIRST("XeFB: bklt get\n");
+            return getAttribute(attr,value);
+        }
         if (attr==kConnectionFlags) { *value=kIOConnectionBuiltIn; return kIOReturnSuccess; }
         if (attr==kConnectionEnable || attr==kConnectionCheckEnable ||
             attr==kConnectionControllerColorDepth || attr==kConnectionColorDepthsSupported) {
@@ -624,11 +662,13 @@ public:
         return IOFramebuffer::getAttributeForConnection(index,attr,value);
     }
     IOReturn enableController() override {
+        XE_FIRST("XeFB: enableController\n");
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
         return pipe && latched({diag.mode,diag.depth}) ? kIOReturnSuccess : kIOReturnNotReady;
     }
     IOReturn getAttribute(IOSelect attr, uintptr_t *value) override {
+        XE_FIRST("XeFB: getAttribute attr=0x%x\n",attr);
         if (!value) return kIOReturnBadArgument;
         if (attr=='bklt') {
             if (!lock) return kIOReturnNotReady;
@@ -817,6 +857,7 @@ xe::Panel::Result XeFramebuffer::displayIRQ(xe::DisplayEdges edges, uint64_t ns,
 
 IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int selector, unsigned long *input, unsigned long bytes,
                                                      unsigned long *out, unsigned long *size, IOExternalMethodArguments *) {
+    XE_FIRST("XeFB: vendor_doDeviceAttribute selector=0x%x\n",selector);
     xe::Control::Result result;
     if (selector==0x988 || selector==0x989) {
         auto fb=OSDynamicCast(XeFramebuffer,getProvider());
@@ -831,6 +872,7 @@ IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int selector, unsi
     }
 }
 bool XeFBClientControl::start(IOService *p) {
+    XE_FIRST("XeFB: control start\n");
     if (!XE_ALLOW_LIVE_HW_START) return false;
     auto fb = OSDynamicCast(XeFramebuffer, p);
     if (!fb || !fb->transactions() || !AppleGraphicsDeviceControl::start(p)) return false;

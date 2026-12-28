@@ -39,9 +39,11 @@ class Blackbox(unittest.TestCase):
                               gop_height=1920, brightness_1024=512, edid_blocks=2)
         self.boot = self.root / BOOT
         self.last = self.boot / "t45s"
-        for path in (self.boot / "t0s", self.boot / "t15s", self.last):
+        for path in (self.boot / "t0s", self.boot / "t3s", self.boot / "t15s", self.last):
             path.mkdir(parents=True)
             for probe in "XeGraphics XeFramebuffer GFX0 sw_vers disk kmutil counters log dmesg".split():
+                if path.name == "t3s" and probe in ("disk", "sw_vers", "log", "counters"):
+                    continue
                 (path / (probe + ".status")).write_text("0\n")
             (path / "boottime.txt").write_text("1000")
             (path / "kmutil.txt").write_text("".join(
@@ -164,7 +166,7 @@ class Blackbox(unittest.TestCase):
         self.assertFalse(result["issues"])
 
     def test_immediate_only(self):
-        for name in ("t15s", "t45s"):
+        for name in ("t3s", "t15s", "t45s"):
             (self.boot / name).rename(self.root / name)
         early = self.boot / "t0s"
         (early / "dmesg.txt").write_text("kernel: XeGFX: irq begin\nnoise\nkernel: XeFB: VBL register\n")
@@ -181,9 +183,19 @@ class Blackbox(unittest.TestCase):
         (self.boot / "t15s").rename(self.root / "later")
         (self.boot / "t0s/log.status").unlink()
         result = self.report()
-        self.assertEqual(list(result["samples"]), ["t0s", "t45s"])
+        self.assertEqual(list(result["samples"]), ["t0s", "t3s", "t45s"])
         self.assertIn("t15s", result["summary"])
         self.assertIn("t0s", result["summary"])
+
+    def test_early_milestone(self):
+        for name in ("t15s", "t45s"):
+            (self.boot / name).rename(self.root / name)
+        early = self.boot / "t3s"
+        (early / "dmesg.txt").write_text("kernel: XeGFX: irq 16 primary=16 frame=0x81\n")
+        (early / "kmutil.status").unlink()
+        result = self.report()["samples"]["t3s"]
+        self.assertEqual(result["probe_errors"], {"kmutil": "缺失"})
+        self.assertEqual(result["breadcrumbs"], ["XeGFX: irq 16 primary=16 frame=0x81"])
 
     def test_schedule(self):
         # Run the collector with fake probes and a clock already past both deadlines.
@@ -195,19 +207,36 @@ class Blackbox(unittest.TestCase):
             bounded() {
                 case $1 in
                     date) echo 1050 ;;
-                    sync) echo sync ;;
+                    sleep) [[ $2 == 3 ]] && echo sleep3 ;;
+                    sync) echo "sync ${out##*/}" ;;
                     mkdir) command mkdir "$2" ;;
                     *) exit 9 ;;
                 esac
             }
-            capture() { echo "${out##*/} $1"; }
+            capture() {
+                # Keep the slow probe pending until t3s has actually started.
+                if [[ $out == */t0s && $1 == log ]]; then
+                    for ((i=0; i<200; i++)); do
+                        [[ -f $root/$uuid/t3s/traced ]] && break
+                        /bin/sleep 0.01
+                    done
+                fi
+                echo "${out##*/} $1"
+                if [[ $out == */t3s && $1 == dmesg ]]; then touch "$out/traced"; fi
+            }
             schedule
         """, "test", TOOLS / "collect_boot_diag.sh", self.root, EXPECTED[G + ".kext"]], text=True)
-        rounds = trace.strip().split("sync")
-        self.assertEqual(len(rounds), 4)
-        for name, block in zip(("t0s", "t15s", "t45s"), rounds):
-            self.assertEqual(set(block.split()), {name, G, F, "GFX0", "kmutil", "dmesg",
-                                                  "disk", "log", "counters", "sw_vers"})
+        lines = trace.splitlines()
+        self.assertEqual(lines.count("sleep3"), 1)
+        for name in ("t0s", "t3s", "t15s", "t45s"):
+            probes = {G, F, "GFX0", "kmutil", "dmesg"}
+            if name != "t3s":
+                probes.update(("disk", "log", "counters", "sw_vers"))
+            self.assertEqual({line for line in lines if line.startswith(name + " ")},
+                             {name + " " + probe for probe in probes})
+            self.assertEqual(lines.count("sync " + name), 1)
+        self.assertLess(lines.index("sleep3"), lines.index("t3s dmesg"))
+        self.assertLess(lines.index("t3s dmesg"), lines.index("t0s log"))
 
     def test_panic_before_daemon(self):
         self.boot.rename(self.root / "incomplete")
@@ -242,8 +271,11 @@ class Blackbox(unittest.TestCase):
                 fi
             }
             capture dmesg dmesg
-        """, "test", TOOLS / "collect_boot_diag.sh", self.boot / "t0s"], check=True)
-        self.assertEqual((self.boot / "t0s/flushed").read_text().strip(), "synced")
+            out=$3
+            capture dmesg dmesg
+        """, "test", TOOLS / "collect_boot_diag.sh", self.boot / "t0s", self.boot / "t3s"], check=True)
+        for name in ("t0s", "t3s"):
+            self.assertEqual((self.boot / name / "flushed").read_text().strip(), "synced")
 
     def test_templates(self):
         plist = TOOLS / "org.hacktion.tier3diag.plist"

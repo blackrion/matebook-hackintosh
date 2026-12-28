@@ -39,8 +39,8 @@ cat >>"$tmp/REVIEW.txt" <<'LIST'
 Phase B14 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
 [x] 比对 25G342 ICL 双类别分数 80000 / 1000 与 Metal 插件标识。隔离版核对控制器属性和加速器发布调用。
 [x] 离线仿真冷启 GSM、双 GT 的 8 MiB WOPCM 锁、Intel HDR 与 VESA 背光读回及回滚。
-[ ] Boot #5 后复测请核对双端 XeConnectDisplayV3。黑匣子模板未安装，t0s / t15s / t45s 均须核验。
-[ ] 记录 XeGFX / XeFB 最后一次 IRQ、VBL、type 5/6/8、get_name 和显示事务入口与返回。
+[ ] Boot #6 后复测请核对双端 XeConnectDisplayV3。黑匣子模板未安装，t0s / t3s / t15s / t45s 均须核验。
+[ ] 记录 XeGFX / XeFB IRQ 2/16/120、VBL、任意首次 type、背光、get_name 和显示事务入口与返回。
 [ ] 核对 irq_reg、irq_value、irq_mode、graphics_bound、vbl_enabled 与 brightness_1024，实测滑块与帧节奏。
 [x] 离线模拟 8-bpc 高 GGTT，5400 页映射至 BAR2 + 0x800000，检查 BGRA8 翻页和交还。
 [ ] Metal 仅验证离线插件。设备分配门禁仍关闭，原生队列不可用，不能据此签收系统自动发现。

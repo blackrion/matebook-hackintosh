@@ -58,7 +58,7 @@ CTB::Result GuCPhysCT::put(const uint32_t *msg, unsigned n, uint16_t fence) {
     io.write(notify, 0);
     return CTB::ok;
 }
-CTB::Result GuCPhysCT::get(uint32_t *msg, unsigned capacity, unsigned &n, uint16_t &fence) {
+CTB::Result GuCPhysCT::get(uint32_t *msg, unsigned capacity, unsigned &n, uint16_t &fence, bool lateOnly) {
     if (!mem) return CTB::broken;
     auto &rx = mem->rx;
     auto tail = load(rx.tail);
@@ -69,6 +69,8 @@ CTB::Result GuCPhysCT::get(uint32_t *msg, unsigned capacity, unsigned &n, uint16
     if (!len || (header & 0xff00) || len+1 > ((tail+32768-consumed)&32767)) return CTB::broken;
     if (!msg || len > capacity) return CTB::invalid;
     for (unsigned i = 0; i < len; ++i) msg[i] = mem->g2h[(consumed+i+1)&32767];
+    // Never consume an unexpected firmware event or steal a sync reply.
+    if (lateOnly && (!clients || !clients->late(msg,len))) return CTB::invalid;
     n = len;
     fence = header >> 16;
     consumed = (consumed+len+1)&32767;
@@ -94,7 +96,19 @@ bool GuCPhysCT::command(const uint32_t *msg,unsigned n) {
     }
     return false;
 }
+bool GuCPhysCT::drainLate() {
+    // At most one mode and one deregistration ACK per quarantined slot.
+    for (unsigned i=0;i<2*Contexts::capacity;++i) {
+        uint32_t msg[3];
+        unsigned n;
+        uint16_t fence;
+        auto result=get(msg,3,n,fence,true);
+        if (result==CTB::empty) return true;
+        if (result!=CTB::ok) return false;
+    }
+    return drained();
+}
 bool GuCPhysCT::drained() const {
-    return mem && !load(mem->rx.status) && load(mem->rx.tail)==consumed;
+    return mem && !load(mem->rx.status) && load(mem->rx.head)==consumed && load(mem->rx.tail)==consumed;
 }
 }

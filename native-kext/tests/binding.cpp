@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <chrono>
+#include "../XeGraphics/hw/MTL.hpp"
 #include <map>
 #include <string>
 #include "GFX0.hpp"
@@ -17,18 +19,20 @@ enum Failure { OK, WrongID, Busy, Memory, Map, Short, Aperture, Master, Buffer, 
 static Failure fail;
 static int alive, bound, calls, reads;
 static bool msix;
+static unsigned segments;
 using UInt64 = uint64_t;
 using UInt32 = uint32_t;
 constexpr int kernel_task=0, kIODirectionInOut=3, kIOMemoryPhysicallyContiguous=16,
     kIODMACommandOutputHost64=1,
-    kIOPCIConfigCommand=4, kIOPCIConfigBaseAddress2=24, kIOMapInhibitCache=256,
+    kIOPCIConfigCommand=4, kIOPCIConfigBaseAddress2=24, kIOMapInhibitCache=256, kIOMapWriteCombineCache=512,
     kIOInterruptTypePCIMessagedX=0x20000, kIOInterruptTypePCIMessaged=0x10000,
     kIOReturnSuccess=0;
 struct IOBufferMemoryDescriptor {
     void *data;
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,int flags,unsigned n,uint64_t mask) {
         assert(mask==0x3ffffffff000ULL);
-        assert(flags==(kIODirectionInOut|(n>4096 ? kIOMapInhibitCache:kIOMemoryPhysicallyContiguous)));
+        assert(flags==(kIODirectionInOut|(n==xe::mtl::pixelBytes ? 0 :
+               n==8192 ? kIOMapWriteCombineCache : n>4096 ? kIOMapInhibitCache:kIOMemoryPhysicallyContiguous)));
         if (fail==Buffer) return nullptr;
         ++alive;
         return new IOBufferMemoryDescriptor{aligned_alloc(4096,n)};
@@ -38,17 +42,29 @@ struct IOBufferMemoryDescriptor {
 };
 struct IODMACommand {
     enum { kMapped };
-    bool scattered;
+    unsigned bytes;
     struct Segment64 { UInt64 fIOVMAddr, fLength; };
     static IODMACommand *withSpecification(int,int bits,unsigned n,int,unsigned limit,int align) {
         assert(bits==46 && n==limit && align==4096);
         if (fail==Command) return nullptr;
         ++alive;
-        return new IODMACommand{n>4096};
+        return new IODMACommand{n};
     }
     int setMemoryDescriptor(IOBufferMemoryDescriptor *) { if (fail==Bind) return 1; ++bound; return 0; }
     int gen64IOVMSegments(UInt64 *off,Segment64 *s,UInt32 *n) {
-        assert(*n==1);
+        bool scattered=bytes>4096;
+        assert(*n==(scattered?16u:1u));
+        if (bytes==xe::mtl::pixelBytes || bytes==8192) {
+            if (bytes!=8192) ++segments;
+            UInt32 copied=0;
+            while (copied<*n && *off<bytes) {
+                s[copied++]={0x400000ull+2*(*off),4096};
+                *off+=4096;
+            }
+            *n=copied;
+            return 0;
+        }
+        *n=1;
         if (*off) {
             assert(*off==4096);
             *off+=8192;
@@ -298,11 +314,34 @@ static void coexistence() {
     assert(!alive);
     puts("XeTier3 GFX0 high BARs, controller identity, shared display + sole PCI/DMA owner passed");
 }
+static void scanoutCost() {
+    using namespace xe::mtl;
+    using Storage=xe::DMAStorage;
+    uint64_t table[dptBytes/8];
+    xe::Block surfaces[3]{};
+    auto start=std::chrono::steady_clock::now();
+    for (auto &pixels:surfaces) {
+        pixels=Storage::allocate(pixelBytes,xe::CacheMode::Default,true);
+        assert(pixels.ref);
+        auto calls=segments;
+        assert(tile4({nullptr,table,0,dptBytes},pixels,11520,Storage::page));
+        assert(segments==calls && table[59*128+89]==pte(0x400000ull+5399*8192,2));
+    }
+    auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+    assert(segments==3*((5400+15)/16) && us<100000);
+    printf("3 x 5400 scattered pages + DPT: %lld us, %u DMA batches\n",static_cast<long long>(us),segments);
+    for (auto b:surfaces) delete static_cast<Storage *>(b.ref);
+    assert(!alive && !bound);
+}
 int main() {
+    scanoutCost();
+    auto ads=xe::DMAStorage::allocate(8192,xe::CacheMode::WriteCombine,true);
+    assert(ads.ref && xe::DMAStorage::page(ads,1)==0x402000);
+    delete static_cast<xe::DMAStorage *>(ads.ref);
     for (auto f:{OK,Split,Overflow}) {
         fail=f;
         using S=xe::DMAStorage;
-        auto b=S::allocate(12288,true,true);
+        auto b=S::allocate(12288,xe::CacheMode::Inhibit,true);
         assert(bool(b.ref)==(f==OK));
         if (b.ref) {
             assert(S::page(b,0)==0x400000 && S::page(b,1)==0x800000 &&

@@ -61,7 +61,7 @@ if mode == "full":
 
 for name, sources, log in (("surfaces", ["XeGraphics/core/Clients.cpp"], "surfaces-leaks.log"),
                            ("scheduler", ["XeGraphics/core/Scheduler.cpp"], "scheduler.log"),
-                           ("binding", [], "binding-leaks.log"), ("joint", core, "joint.log")):
+                           ("binding", ["XeGraphics/hw/MTL.cpp", "XeGraphics/hw/Hardware.cpp"], "binding-leaks.log"), ("joint", core, "joint.log")):
     if mode not in ("full", name):
         continue
     for san in ("address,undefined", "thread", "none"):

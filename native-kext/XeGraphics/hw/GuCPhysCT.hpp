@@ -35,9 +35,10 @@ public:
     bool softReset() { return mem && request(0x5507,0,0); }
     bool command(const uint32_t *,unsigned);
     bool drained() const;
+    bool drainLate();
     // Invalidate CPU access only. The owner must stop DMA before reuse.
     void invalidate() { mem = nullptr; clients=nullptr; }
     CTB::Result put(const uint32_t *, unsigned, uint16_t);
-    CTB::Result get(uint32_t *, unsigned, unsigned &, uint16_t &);
+    CTB::Result get(uint32_t *, unsigned, unsigned &, uint16_t &, bool lateOnly=false);
 };
 }

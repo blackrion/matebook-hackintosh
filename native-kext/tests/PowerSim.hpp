@@ -6,7 +6,7 @@ struct PowerSim {
     unsigned gt, failAt, step=0, ticks=0, mhz=0, ceiling=0;
     alignas(4096) uint32_t page[2048]{};
     uint32_t counter=~0u;
-    bool ticking=false;
+    bool ticking=false, gated=false, rc=false, strategy=false;
     bool held=false, ready=true, reset=false, ignore=false;
     bool ok() { return ++step != failAt; }
     xe::PowerIO bus() {
@@ -17,14 +17,20 @@ struct PowerSim {
         }, [](void *p,unsigned gt,const uint32_t *m,unsigned n) {
             auto &s=*(PowerSim*)p; assert(s.held && gt==s.gt);
             if (!s.ok()) return false;
-            if (m[0]==0x3004) { assert(n==2 && m[1]==1); return true; }
+            if (m[0]==0x3004) {
+                assert(n==2 && m[1]==1 && s.strategy && s.gated==bool(gt));
+                return s.rc=true;
+            }
             assert(m[0]==0x3003 && n==4);
             if (m[1]==2) {
                 assert(m[2]==0x2000 && !m[3] && s.page[0]==8192 && !s.page[1]);
+                s.gated=s.rc=s.strategy=false;
+                s.mhz=0;
                 if (s.ready) s.page[1]=3;
             } else {
                 assert(m[1]==0x602 && s.page[1]==3);
                 if (m[2]==7) s.ceiling=m[3];
+                else if (m[2]==26) { assert(m[3]==1); s.strategy=true; }
                 else if (m[2]==28) { assert(!gt && m[3]<=1); s.ignore=m[3]; }
                 else {
                     assert(m[2]==6 && m[3]<=s.ceiling);
@@ -47,6 +53,10 @@ struct PowerSim {
             return s.ok();
         }, [](void*,volatile uint32_t*,unsigned){}, [](void *p,unsigned us){
             assert(us==1000); auto &s=*(PowerSim*)p; ++s.ticks; if (s.ticking) ++s.counter;
+        }, [](void *p,unsigned gt){
+            auto &s=*(PowerSim*)p;
+            assert(s.held && s.gt==gt && s.rc==!gt && !s.gated);
+            return s.gated=s.ok();
         }};
     }
 };

@@ -80,7 +80,7 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     p->fb=out.display.fb;
     p->gpu=OSDynamicCast(IOGraphicsAccelerator2,client);
     for (auto &b:p->pixels) {
-        b=DMAStorage::allocate(mtl::pixelBytes,false,true);
+        b=DMAStorage::allocate(mtl::pixelBytes,CacheMode::Default,true);
         if (!p->gpu || !b.ref) { delete p; return false; }
         __builtin_memset(b.cpu,0,mtl::pixelBytes);
     }
@@ -112,13 +112,22 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     },[](void *) { /* PCIBinding outlives ReservationOwner. */ }};
     layout.window.pageOf=DMAStorage::page;
     auto storage=p->memory.allocator();
-    storage.alloc=[](void *,unsigned bytes,bool uc) { return DMAStorage::allocate(bytes,uc,true); };
+    storage.alloc=[](void *,unsigned bytes,CacheMode cache) { return DMAStorage::allocate(bytes,cache,true); };
+    auto start=mach_absolute_time();
+    auto elapsed=[&] {
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+        return unsigned(ns/1000);
+    };
     IOLog("XeGFX: reserve GGTT + ADS\n");
     if (!p->owner.XeReserveMTL7D55V1(bars,storage,pci->configRead32(kIOPCIConfigVendorID),
-            command,layout,p->pixels[0],css,sizeof(css)) ||
-        !p->owner.XeAcquireMTL7D55V1(pci->configRead8(8),out.image) ||
-        !p->owner.boot.addSurface(p->pixels[1]) || !p->owner.boot.addSurface(p->pixels[2]) ||
+            command,layout,p->pixels[0],css,sizeof(css))) { delete p; return false; }
+    IOLog("XeGFX: GGTT verified us=%u\n",elapsed());
+    if (!p->owner.XeAcquireMTL7D55V1(pci->configRead8(8),out.image)) { delete p; return false; }
+    IOLog("XeGFX: ADS ready us=%u\n",elapsed());
+    if (!p->owner.boot.addSurface(p->pixels[1]) || !p->owner.boot.addSurface(p->pixels[2]) ||
         !p->owner.boot.protect(snapshot,memory,layout.entry) || !p->owner.boot.power(out.power)) { delete p; return false; }
+    IOLog("XeGFX: DPT ready us=%u\n",elapsed());
     auto &family=out.family;
     family.ctx=p;
     family.hardware=p;

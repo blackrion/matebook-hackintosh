@@ -17,7 +17,7 @@ int main() {
             auto prior=graphicsCounters.snapshot().value[field];
             auto start=[&]{return m.start(s.bus(),gt,s.page,0x2000,400,1800,1400);};
             assert(!m.start(s.bus(),gt,s.page,1,400,1800,1400) && !m.submit(true));
-            bool ok=start() && s.mhz==400 && !s.held && m.pollIdle() &&
+            bool ok=start() && s.mhz==(gt?0u:400u) && s.gated && s.rc && !s.held && m.pollIdle() &&
                 (++s.counter,m.pollIdle()) && m.state()==PowerMgmt::Resident &&
                 m.submit(false) && m.submit(true) && m.submit(true) && s.held && s.mhz==1400 &&
                 !m.suspend() && m.retire(true) && s.mhz==1400 && m.retire(true) &&

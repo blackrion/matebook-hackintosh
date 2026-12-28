@@ -1,6 +1,92 @@
 <!-- SPDX-License-Identifier: MIT -->
 # XeTier3 冷启审计 · MateBook 14 2024 · 7D55 · Tahoe 25G342
 
+## Boot #6 · 6ee89613 · 2026-12-29
+
+会话 `1387FC1C-5634-40A2-8C81-6164F2D29AC6` 只有 t0s。dmesg 在 33.466608 s
+出现 XeFB start，33.518024 s 已上线，亮度 666/1024，EDID 两块。XeGFX 从 33.526456 s
+到 33.548375 s 选中 0xf2c00000，present=0，invalid=9703。33.572456 s 扫描面已就绪。
+33.576052 s 进入 reserve，末条内核消息为 36.257631 s。两者相隔 2.681579 s，缺少结束时间。
+t0s 的 XeGraphicsDiag 仍为 PCI，XeFramebufferDiag 为 online、8 bpc、标称 120 Hz，尚未绑定加速器。
+这些字段可能早于最后一条日志。disk、kmutil、log 有缺失的退出状态，无法据此定位冻结毫秒。
+
+交接照片随后显示双 GuC、Family2、online、pipe init 及首轮 IRQ 返回，之后还有屏幕锁状态和网络日志。
+之前缺少 pipe init 返回、其他客户端类型及第二次 IRQ 的观测点。Boot #3 到 #5/#6 同时改变了加速器、
+显示管线和背光发布，缺少阻塞栈、panic 与单变量对照，不能从这些变化确定冻结原因。
+
+### 预留耗时
+
+- 旧版 Binding 已在分配时向前枚举 DMA 段。三块扫描面在 reserve 之前完成映射，
+  tile4 和 Window::change 均按下标取页，后者安装发生在后续 reset 阶段。没有逐页重扫 O(N²) 的证据。
+  现每批最多 16 段，校验段长度、地址、对齐、偏移与总范围。三块各 5,400 个单页段共 1,014 批，
+  DPT 填充不再调用 DMA API。宿主测试使用模拟 DMA，不能量化实机映射或 UC 总线时延。
+- GuC 70.53.0 镜像 320,320 字节，CSS+120 的私有区为 8,392,704 字节。
+  reserve 和 ads 原来重复清零，GT1 经 CPU UC 映射写两遍。现每个 ADS 只初始化一次，覆盖尾部和 golden。
+  GT1 ADS 仅在提交前由 CPU 写入，改用 WC 并在发布前执行全栅栏。MediaCT 和它承载的 SLPC 页仍为 UC，
+  两块媒体映射 GPU PAT2 保持不变。WC 的实机耗时、GuC 接管和恢复需复测。
+- GGTT 保留完整的即时预检和逐项写后读回。仅全零范围省略清零写入，Boot #6 的高位杂值仍须清除。
+  比较 GGTT verified、ADS ready、DPT ready 三项累计微秒值。第二项含分配与首张 DPT，
+  第三项增量含剩余两张 DPT、保护检查和电源描述符准备。
+
+### A · GT 电源
+
+按 intelxe-mtl/kernel/IntelXe/ 下 xe_core.cpp 2467–2501 及 IntelXe.cpp 4230–4251、
+4349–4390 核对。两个 GT 都设置 SLPC MAX 参数 7 和策略 26=1。GT0 设置 28/6，
+先发 GuC RC {0x3004,1}，再写 POWERGATE_ENABLE 0xa210=1。GT1 启动时 MIN 交给固件，
+先写 0x38a210=2，再发 RC，media 13.00 保持 VDN gating 关闭。两处均在 forcewake 内读回。
+默认 gRc6Ctl=-1，不覆盖 RC_CONTROL 0xa090。GT、render 和 media 的 ACK 分别为 0xdfc、
+0xd84 和 0x380dfc。pollIdle 的 1,000 次上限属于 park 路径，未发现上线一秒自动触发的对应调用。
+
+对照 IntelXe.cpp 3798–3850、4214–4224，xe_m1b.h 54–64 和 xe_platform.cpp 131，
+补齐 GT0 0xcf30[3]、双 GT 0x8718[23]、GT0 掩码写 0xe49c[9]、0xe5f0[3]、
+0xe4f4[1]、0xe18c[0] 和三引擎 RING_CMD_CCTL 0x3f7e0912（UC MOCS 9）。
+RING_IDLEDLY 的 Xe2 和 media 13.01 条件不匹配本机 12.74 / 13.00。以上差异可从源码确认，
+仍缺冻结时的 RC6/MC6 驻留、forcewake 和 PCIe 状态。
+
+### B · IRQ 归属和重入
+
+对照 IntelXe.cpp 4604–4681 和 IntelXeFB/IntelXeFB.cpp 5073–5124。
+
+| 寄存器 | 本实现与旧驱动的边界 |
+| --- | --- |
+| 0x190008 | 先写零屏蔽，仅读回并 W1C tile 0，收尾成功才恢复 bit 31。旧实现回写整个状态。 |
+| 0x190010 | W1C 仅含 bank 0/1 和 display bit 16，即 0x10003。保留无归属来源并停止重开。 |
+| 0x190018/70/60 加 bank × 4 | 逐位选择、等 bit 31，确认 class 4 instance 0/16 vector 0x8000 或 class 0/3/5 instance 0 vector 1 后才清对应位。 |
+| 0x44200 | 屏蔽并恢复原 bit 31，处理 A/B bit 16/17 和 HPD bit 21。旧驱动还处理 C/D、PCH 23、MISC 22、PORT 20 等来源。 |
+| 0x44408/18、0x44478 | A/B 仅 W1C VBlank bit 0，最多清两次再读回。HPD 取相应叶子。其他 pipe 位或粘滞位禁止重开。 |
+
+本次将显示叶子处理提前至客户端退休前。此前 GT0 ready 后忽略 CT，现只取有隔离记录的迟到 ACK，
+有界处理，未知消息保留在队首并记录 pending。GT1 检查是否已排空。异常会屏蔽整条路由，可能中断显示进度，
+需保留 irq masked 及其前一条 CT 日志。Routes 已阻止排队中的空回调重新开闸。释放设备锁后再通知 FB。
+240 帧模拟覆盖双 GuC 与 VBlank 同时到达和空回调，不能证明物理 MSI 频率或调度公平性。
+
+### C · 25G342 x86_64 KDK
+
+- IOAcceleratorFamily2 的 machine start(IOPCIDevice*) 为 +0x858 / 0xdc52。
+  found_framebuffer 在 0xe04f 调 +0x908，0x3f26b 和 0x3f290 分别调用 newDisplayPipe 和 init。
+  此路径不要求出现 IOService::start。0x494ba 调 +0x8d0 createResource(nullptr,0x40)，
+  0x3eb1f 调 +0xa70 的 Xe 工厂，再经 +0x138 初始化，Xe 允许空 shared。
+  0x494c7 直接改返回对象标志，分配失败有空指针风险。0xe05b 保存工厂返回值，0xe06f 增加计数。
+  未发现本次固定返回空的路径。0x4951d 注册 FB 通知，模式回调为 +0x868/870。
+  初始资源、pipe init 和后续 framebuffer resource 分开记录。
+- IOGraphicsFamily 的 IOFramebuffer::newUserClient 在 0x100eb 等控制器，0x1024f 调 open，
+  0x19f7b 调 enableController，0x1a165 附近注册中断，0x166db 取 +0x9a8 aperture。
+  光标基类 0x20942/0x2094e 返回 Unsupported。现在先在面板锁内检查活动状态，再交回基类。
+- AppleBacklight 的 AppleIntelPanelA::doIntegerSet 在 0x1d69、0x1f15、0x2159 经 +0xa58
+  发送连接 0 的 bklt。对照 IntelXeFB.cpp 651–684 和 IntelXeBacklight.h 229，保留锁内退出 PSR
+  和 AUX 串行读写。Intel HDR 0x344/0x354 读取失败立即返回，避免误写 VESA。
+  亮度参数字典由单一发布者在释放面板锁后更新，重入或并发改值时重读最新值。
+  诊断快照仍沿用原有发布路径。未取得 WindowServer 或 corebrightnessd 的锁等待栈。
+
+### 后续判读
+
+t0s 启动后独立等三秒抓 t3s，避免等待首轮五秒探针。两轮 dmesg 各自尽早 sync。
+按 captured.txt 核对实际采集时间。若冻结更早，仍可能缺 t3s。检查 pipe init 返回和内部资源、
+任意类型 newUserClient、控制器、连接、背光、模式、光标和 AGDC 的首次记录。
+IRQ 2 区分进入和返回，16/120 记录 primary 累计、当次帧号及 RC6/MC6 原始计数。
+这些序号统计工作循环动作，不能直接换算 VBlank 频率。对照时间、帧号和实际加载 UUID 后再判定。
+本次未安装、未引导，不能签收启动速度、稳定性或桌面。
+
 ## Boot #5 上线后停滞 · 4c8ca82a
 
 交接照片和磁盘时间线显示，GT0 和 GT1 均报告 `0x8002f034`，加速器注册后打印

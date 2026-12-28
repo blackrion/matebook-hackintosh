@@ -11,7 +11,7 @@ bool Graphics::attachPower(const PowerLease &p) {
     for (auto &g : p.gt)
         if (!g.page || (uintptr_t(g.page)&4095) || !g.ggtt || (g.ggtt&4095) ||
             !g.io.forcewake || !g.io.ct || !g.io.mmioSend || !g.io.read || !g.io.sync ||
-            !g.io.delayUs || !g.floor || g.floor>g.boost || g.boost>g.ceiling) return false;
+            !g.io.delayUs || !g.io.gateIdle || !g.floor || g.floor>g.boost || g.boost>g.ceiling) return false;
     lease = p;
     return true;
 }

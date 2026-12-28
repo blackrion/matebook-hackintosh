@@ -122,6 +122,45 @@ static void foreignIRQ() {
     r[0x190008]=2;
     assert(!interrupt(sim.io(),gpu,space,events) && r[0x190008]==2);
 }
+static void repeatedIRQ(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
+    auto io=board.mmio();
+    auto &r=board.regs;
+    DisplayEdges edges;
+    Events events{};
+    events.display=&edges;
+    events.ctx=&board;
+    events.media=[](void *p){ return static_cast<Board *>(p)->boot.mediaIRQ(); };
+    auto handle=[&] { return interrupt(io,gpu,*owner.space,events); };
+    for (unsigned frame=1;frame<=240;++frame) {
+        r[0x190008]|=1;
+        r[0x190010]=0x10000;
+        if (frame%16==0 || frame==2) {
+            r[0x190010]|=3;
+            r[0x190018]=r[0x19001c]=1;
+            r[0x190060]=0x80048000;
+            r[0x190064]=0x81048000;
+        }
+        r[0x44200]=0x80010000;
+        r[0x44408]=1;
+        r[0x70040]=frame;
+        assert(handle() && edges.primary && edges.frame==frame);
+        assert(r[0x190008]==0x80000000 && !r[0x190010] && !r[0x190018] &&
+               !r[0x19001c] && !r[0x44408] && r[0x44200]==0x80000000);
+        assert(!handle() && !edges.any() && r[0x190008]==0x80000000);
+    }
+    // An unexpected event must stay visible and cannot retrigger the MSI.
+    auto &ct=*owner.boot.ct;
+    auto head=ct.rx.head;
+    assert(ct.rx.tail==head);
+    ct.g2h[head]=1;
+    ct.g2h[(head+1)&32767]=0x90008005;
+    ct.rx.tail=(head+2)&32767;
+    r[0x190008]|=1;
+    r[0x190010]=r[0x190018]=1;
+    r[0x190060]=0x80048000;
+    assert(!handle() && ct.rx.head==head && !r[0x190008]);
+    ct.rx.tail=head;
+}
 static void scatteredPages() {
     auto pageOf=[](Block b,unsigned i)->uint64_t { return b.pa+2ull*i*page; };
     std::vector<uint64_t> dpt(dptBytes/8);
@@ -144,6 +183,8 @@ int main(int argc,char **argv) {
     dirtyIRQ();
     foreignIRQ();
     scatteredPages();
+    Board irq;
+    irq.run(nullptr,repeatedIRQ);
     layouts();
     poolLimits();
     if (getenv("XE_BATCH_FIXTURES")) { Board batchBoard; batchBoard.run(nullptr,encoded); }

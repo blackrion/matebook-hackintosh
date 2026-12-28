@@ -29,8 +29,9 @@ FIELDS = {
         wake_first_frames flip_pending color_commits color_readback_failures color_rollbacks
         psr2_exit_timeouts fbc_blocks psr2_requested""".split(),
 }
-TIMES = ("t0s", "t15s", "t45s")
-PROBES = "XeGraphics XeFramebuffer GFX0 sw_vers disk kmutil counters log dmesg".split()
+TIMES = ("t0s", "t3s", "t15s", "t45s")
+EARLY_PROBES = "XeGraphics XeFramebuffer GFX0 kmutil dmesg".split()
+PROBES = EARLY_PROBES + "sw_vers disk counters log".split()
 ACTIONS = {
     "Start": "核对 START、匹配属性与依赖",
     "PCI": "检查 PMCSR D0、内存解码和 BAR0 地址分配",
@@ -137,7 +138,8 @@ def snapshot(directory, expected):
             issues.append("检查 graphics_bound 和显示管线激活状态")
         if not f.get("edid_blocks") or f.get("brightness_1024", 0xffffffff) > 1024:
             issues.append("检查面板 EDID 和背光读回")
-    statuses = {p: read(directory / (p + ".status")) for p in PROBES}
+    probes = EARLY_PROBES if directory.name == "t3s" else PROBES
+    statuses = {p: read(directory / (p + ".status")) for p in probes}
     failed = {p: status or "缺失" for p, status in statuses.items() if status != "0"}
     if failed:
         issues.append("采集异常，检查 .err 和 .status 文件 " + ", ".join(sorted(failed)))
@@ -147,9 +149,9 @@ def snapshot(directory, expected):
             match = re.search(r"Xe(?:GFX|FB):.{1,240}", line)
             if match and match[0] not in crumbs:
                 crumbs.append(match[0])
-                if len(crumbs) == 64:
+                if len(crumbs) == 128:
                     break
-        if len(crumbs) == 64:
+        if len(crumbs) == 128:
             break
     return dict(breadcrumbs=crumbs, loaded=loaded, legacy=legacy, drivers=drivers, pci_d0=d0, bar0=address,
                 captured=number(directory / "captured.txt"), probe_errors=failed, issues=issues)

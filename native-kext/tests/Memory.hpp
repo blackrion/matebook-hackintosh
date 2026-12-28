@@ -18,8 +18,8 @@ struct Memory {
             auto &m = *static_cast<Memory *>(ctx);
             assert(m.mapped && !m.live && !m.pinned);
             m.mapped = false;
-        }, [](void *ctx, unsigned size, bool uc) -> xe::Block {
-            assert(!uc);
+        }, [](void *ctx, unsigned size, xe::CacheMode cache) -> xe::Block {
+            assert(cache==xe::CacheMode::Default);
             auto &m = *static_cast<Memory *>(ctx);
             unsigned fault = m.live == 2 ? 11 : 2+4*m.live;
             if (m.fail == fault) return {};

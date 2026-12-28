@@ -49,6 +49,11 @@ static void multi(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         ct.g2h[ct.rx.tail]=word;
         ct.rx.tail=(ct.rx.tail+1)&32767;
     }
+    auto &r=board.regs;
+    r[0x190008]|=1;
+    r[0x190010]=r[0x190018]=1;
+    r[0x190060]=0x80048000;
+    assert(interrupt(board.mmio(),gpu,*owner.space,{}) && ct.rx.head==ct.rx.tail);
     assert(bank.revoke(1,1,false) && bank.open(9,Contexts::Compute,root(1))==1);
     assert(bank.slots[2].state==Contexts::Quarantined);
     assert(bank.submit(0,7,2051) && bank.revoke(0,7,true));

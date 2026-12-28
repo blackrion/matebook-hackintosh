@@ -69,6 +69,9 @@ static_assert(sizeof(IOAccelResource2) == 0x180);
 class IOAccelDisplayMachine : public IOService {
     OSDeclareAbstractStructors(IOAccelDisplayMachine)
     unsigned char opaque[0x178 - sizeof(IOService)];
+public:
+    using IOService::start;
+    bool start(IOPCIDevice *);
 };
 class IOFramebuffer;
 class IOAccelDisplayPipeTransaction2;

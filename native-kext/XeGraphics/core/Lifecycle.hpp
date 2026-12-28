@@ -73,6 +73,10 @@ public:
     Recovery::Stats recoveryStats() const { return recovery.stats; }
     bool attachPower(const PowerLease &);
     bool awaitPrimary();
+    bool primaryIRQ() {
+        if (guc.state()==GuCTransport::enabling) return guc.receive();
+        return !clients || physical.drainLate();
+    }
     bool activate();
     // IRQ retirement shares our gate. Consume only verified stamps while draining.
     template<class Retire,class Wait> bool drain(Retire retire,Wait wait) {

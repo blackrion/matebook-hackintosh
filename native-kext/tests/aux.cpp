@@ -12,6 +12,11 @@ static void slider() {
     d[0x701]=1; d[0x702]=2; d[0x721]=0x44; d[0x722]=123;
     assert(aux.slider(value,false)==A::Ok && value==1024 && !s.steps && d[0x344]==0x41);
     value=768;
+    for (unsigned step=1;step<=3;++step) {
+        s.nackAt=s.calls+step;
+        assert(aux.slider(value,true)==A::Nack && !s.steps);
+        assert(d[0x344]==0x41 && !d[0x354] && d[0x721]==0x44 && d[0x722]==123);
+    }
     s.corruptAt=s.calls+6; // mode readback after level + mode writes
     assert(aux.slider(value,true)==A::Protocol && d[0x344]==0x41 && !d[0x354] && !d[0x355]);
     s.steps=0;

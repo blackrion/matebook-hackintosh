@@ -35,10 +35,10 @@ bool XeHardwareOwner::acquire(Allocator a, Boot image) {
     ops = a;
     if (!ops.map(a.ctx, io)) return false;
     mapped = true;
-    fw = a.alloc(a.ctx, bytes,false);
+    fw = a.alloc(a.ctx, bytes,CacheMode::Default);
     if (valid(fw, bytes)) {
         unsigned poolBytes=spaceBytes*(image.clients ? 1+Contexts::capacity:1);
-        pool = a.alloc(a.ctx, poolBytes,false);
+        pool = a.alloc(a.ctx, poolBytes,CacheMode::Default);
         if (valid(pool, poolBytes) &&
             (fw.pa+bytes <= pool.pa || pool.pa+poolBytes <= fw.pa)) {
             __builtin_memset(fw.cpu, 0, bytes);
@@ -52,7 +52,7 @@ bool XeHardwareOwner::acquire(Allocator a, Boot image) {
             if (space->tables() && a.pin(a.ctx, fw, image.firmwareGGTT)) {
                 pinned = true;
                 if (!image.ctGGTT) return true;
-                ct = a.alloc(a.ctx, sizeof(CTMemory),false);
+                ct = a.alloc(a.ctx, sizeof(CTMemory),CacheMode::Default);
                 if (valid(ct, sizeof(CTMemory)) &&
                     (ct.pa+sizeof(CTMemory) <= pool.pa || pool.pa+poolBytes <= ct.pa) &&
                     (ct.pa+sizeof(CTMemory) <= fw.pa || fw.pa+bytes <= ct.pa) &&
@@ -99,9 +99,9 @@ Allocator KernelMemory::allocator() {
         auto &m = *static_cast<KernelMemory *>(p);
         return m.bar.attach(m.provider, io);
     }, [](void *p) { static_cast<KernelMemory *>(p)->bar.detach(); },
-    [](void *, unsigned size, bool uncached) -> Block {
+    [](void *, unsigned size, CacheMode cache) -> Block {
         if (!size || size > ~0u-4095) return {};
-        return DMAStorage::allocate((size+4095)&~4095u,uncached);
+        return DMAStorage::allocate((size+4095)&~4095u,cache);
     }, [](void *, Block b) { delete static_cast<DMAStorage *>(b.ref); },
     [](void *p, Block b, uint32_t addr) {
         auto &m = *static_cast<KernelMemory *>(p);

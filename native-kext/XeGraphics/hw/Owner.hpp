@@ -9,11 +9,12 @@ struct Block {
 };
 // Pin reserves the exact backing. With Boot::prepare, publish all PTEs
 // together after reset. Otherwise pin must establish visibility itself.
+enum class CacheMode { Default, Inhibit, WriteCombine };
 struct Allocator {
     void *ctx;
     bool (*map)(void *, XeMMIO &);
     void (*unmap)(void *);
-    Block (*alloc)(void *, unsigned, bool uncached);
+    Block (*alloc)(void *, unsigned, CacheMode);
     void (*drop)(void *, Block);
     bool (*pin)(void *, Block, uint32_t);
     void (*unpin)(void *, Block, uint32_t);

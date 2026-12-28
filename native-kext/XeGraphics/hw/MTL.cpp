@@ -87,7 +87,7 @@ bool ads(Block b, uint32_t addr, unsigned priv, uint32_t golden) {
     if (!b.cpu || (uintptr_t(b.cpu)&3) || !addr || !golden || ((addr|golden)&4095) ||
         b.length<privateOffset+uint64_t(priv) || uint64_t(addr)+privateOffset+priv>UINT32_MAX ||
         uint64_t(golden)+contextBytes>(1ull<<32)) return false;
-    __builtin_memset(b.cpu,0,privateOffset+priv);
+    __builtin_memset(b.cpu,0,b.length);
     auto &a=*static_cast<AdsBlob *>(b.cpu);
     a.policy.promote=500000;
     a.policy.valid=1;
@@ -144,13 +144,31 @@ bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t
         io.write(0xc340,p.base|agent);
         if ((io.read(0xc340)&(0xffffc001|agent))!=(p.base|agent|1)) return false;
     }
+    // MTL 12.74 / media 13.00, IntelXe/xe_m1b.h and mediaBringUp.
+    // Run under the matching forcewake after reset, before either upload.
+    auto setBits=[&](unsigned reg,uint32_t bits) {
+        auto before=io.read(reg);
+        if (before==~0u) return false;
+        io.write(reg,before|bits);
+        auto after=io.read(reg);
+        return after!=~0u && (after&bits)==bits;
+    };
+    if (!setBits(0x8718,1u<<23)) return false; // Wa_22016670082 ENFORCE_RAR
     if (!media) for (unsigned i=0;i<3;++i) {
         unsigned engine=i==2?0x22000:i?0x1a000:0x2000;
+        io.write(engine+0xc4,0x3f7e0912); // RING_CMD_CCTL, MTL UC MOCS index 9
         io.write(engine+0x98,~0u);
         io.write(engine+0x80,hwsp+i*page);
         io.write(engine+0x29c,0x80008);
     }
-    if (!media) io.write(0x14800,0x10001);
+    if (!media) {
+        io.write(0x14800,0x10001);
+        if (!setBits(0xcf30,1u<<3)) return false; // Wa_14018575942
+        io.write(0xe49c,0x02000200); // Wa_14017856879
+        io.write(0xe5f0,0x00080008); // Wa_14015150844
+        io.write(0xe4f4,0x00020002); // Wa_14020495402
+        io.write(0xe18c,0x00010001); // sampler indirect state base
+    }
     io.write(0xcee8,1);
     // SCRATCH0 precedes the 14 control dwords. Dual queue is GT0-only.
     const uint32_t wa=(1u<<22)|(media ? 0 : 1u<<11);

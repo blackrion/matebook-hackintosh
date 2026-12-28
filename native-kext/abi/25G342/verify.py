@@ -231,6 +231,9 @@ def main():
     family.check(event, "OSObject", 0xf0, 0x11eb9)
     family.check(fast, event, 0xd30, 0x2ff2d)
     family.check(task, "OSObject", 0x258, 0x38c51)
+    family.expect(acc, 0x8d0, "14createResourceEP14IOAccelShared2j")
+    require(family.data.startswith(bytes.fromhex("31 f6 ba 40 00 00 00 ff 90 d0 08 00 00"), 0x494b3),
+            "display pipe internal resource (null shared, type 0x40)")
     family.expect(acc, 0x908, "17createDisplayPipeEP13IOFramebufferj")
     for display in ("IOAccelDisplayMachine", "IOAccelDisplayPipe"):
         require(family.slot(display, 0x5c0) == "__ZN9IOService5startEPS_" and
@@ -376,6 +379,9 @@ def main():
     private["XeAccelResource"].update(adapters(family, resource, "XeAccelResource", RESOURCE_LIFE))
     private["XeDisplayPipe"] = adapters(icl, "IGAccelDisplayPipe", "XeDisplayPipe", PIPE)
     private["XeDisplayMachine"] = adapters(icl, "IGAccelDisplayMachine", "XeDisplayMachine", MACHINE)
+    machine_start = family.slot("IOAccelDisplayMachine", 0x858)
+    require(machine_start in allowed and family.symbols[machine_start] == 0xdc52, "Family2 PCI start")
+    private["XeDisplayMachine"][0x858] = "__ZN16XeDisplayMachine5startEP11IOPCIDevice"
     verified = 0
     private["XeMemoryMap"] = adapters(icl, "IGAccelMemoryMap", "XeMemoryMap", MEMORY_MAP)
     # Inherited local text is callable only through the exported base table.
@@ -515,11 +521,19 @@ def main():
                                 site(plain, "*0x5d0(") <
                                 site(start, "__ZN2xe6Routes6enableE") <
                                 site(plain, "*0x5b0("), "GuC -> Family2 -> MSI -> publish")
-                        require(b"XeGFX: guc0_status=" in result.data and
-                                b"XeGFX: ggtt_base=" in result.data, "cold GPU diagnostics")
+                        require(all(b"XeGFX: " + text in result.data for text in
+                                    (b"guc0_status=", b"ggtt_base=", b"GGTT verified us=", b"ADS ready us=",
+                                     b"machine start", b"pipe init returned", b"pipe performTransaction",
+                                     b"internal resource init", b"internal resource returned",
+                                     b"irq 2 begin", b"irq 16 primary=", b"irq 120 primary=", b"unsupported open")),
+                                "cold GPU and post-online diagnostics")
                     else:
                         require("addMatchingNotification" in start and b"IOSurfaceRoot\0" in result.data
                                 and b"XeFB: bklt=" in result.data, "nonblocking surface match and FB diagnostics")
+                        require(all(b"XeFB: " + text in result.data for text in
+                                    (b"newUserClient", b"enableController", b"getApertureRange", b"setDisplayMode",
+                                     b"bklt set", b"bklt published", b"setCursorImage", b"setCursorState",
+                                     b"vendor_doDeviceAttribute")), "post-online framebuffer diagnostics")
                         keys = (b"IOFBDependentID\0", b"IOFBDependentIndex\0")
                         require("getRegistryEntryID" in start and before.count("callq\t*0x280(") >= 2
                                 and all(key in result.data for key in keys),
@@ -561,6 +575,7 @@ def main():
             elif cls == "XeFramebuffer":
                 overrides.update({
                     0x90: "4freeEv",
+                    0x778: client,
                     0x6c0: "20callPlatformFunctionEPKcbPvS2_S2_S2_",
                     0x7e8: "13setPowerStateEmP9IOService",
                     0x9b8: "16enableControllerEv",

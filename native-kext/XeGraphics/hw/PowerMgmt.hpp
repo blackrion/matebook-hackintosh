@@ -13,6 +13,7 @@ struct PowerIO {
     bool (*read)(void *, uint32_t, uint32_t *);
     void (*sync)(void *, volatile uint32_t *, unsigned);
     void (*delayUs)(void *, unsigned);
+    bool (*gateIdle)(void *, unsigned);
 };
 class PowerMgmt {
 public:
