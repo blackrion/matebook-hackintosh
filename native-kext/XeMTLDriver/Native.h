@@ -30,6 +30,14 @@ typedef struct {
     kern_return_t (*run)(io_service_t,enum XeStage,const XeWork *,XeResult *);
 } XeNativeAPI;
 const XeNativeAPI *xeNativeAccel(void);
+// Separate diagnostics keep the v1 result and function table ABI intact.
+typedef struct {
+    const char *step;
+    unsigned index, id;
+    uint64_t va, returnedVA;
+    size_t replyLength;
+} XeNativeTrace;
+const XeNativeTrace *xeNativeLastTrace(void);
 kern_return_t xeNativeWait(mach_port_t,unsigned);
 kern_return_t xeNativeRun(io_service_t,enum XeStage,const XeWork *,XeResult *);
 kern_return_t xeNativeTransaction(const XeNativeIO *,io_service_t,enum XeStage,const XeWork *,XeResult *,mach_port_t);

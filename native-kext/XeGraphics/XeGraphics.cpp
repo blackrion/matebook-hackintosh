@@ -5,6 +5,7 @@
 #include <kern/task_ref.h>
 #include "Gate.hpp"
 #include "core/Breadcrumb.hpp"
+#include "core/TaskRanges.hpp"
 #include "core/AccelConfig.hpp"
 #include "core/FamilyList.hpp"
 #include "core/Sealed.hpp"
@@ -26,9 +27,17 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
 
 // Keep the Family2 wire ABI, task checks, asynchronous wake port and
 // close/death handling in the owning superclass. Never accept a user PA.
+#define XE_TRACE_METHOD(type, event, ...) do { \
+    if (type==6 && selector==0) XE_FIRST("XeGFX: type=6 selector=0 " event "\n", ##__VA_ARGS__); \
+    if (type==6 && selector==7) XE_FIRST("XeGFX: type=6 selector=7 " event "\n", ##__VA_ARGS__); \
+    if (type==8 && selector==0) XE_FIRST("XeGFX: type=8 selector=0 " event "\n", ##__VA_ARGS__); \
+    if (type==8 && selector==1) XE_FIRST("XeGFX: type=8 selector=1 " event "\n", ##__VA_ARGS__); \
+} while (0)
 #define XE_EXTERNAL(parent, type) \
     IOReturn externalMethod(UInt32 selector, IOExternalMethodArguments *args, \
                             IOExternalMethodDispatch *dispatch, OSObject *target, void *ref) override { \
+        XE_TRACE_METHOD(type,"enter"); \
+        auto invoke=[&]() -> IOReturn { \
         if (!xe::implemented(type, selector)) return kIOReturnUnsupported; \
         if (!XE_ALLOW_LIVE_HW_START || isInactive()) return kIOReturnNotReady; \
         if (type == 8 && selector == 1 && (!args || args->structureInputDescriptor || \
@@ -42,7 +51,10 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
             args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize, \
             args->asyncWakePort != nullptr)) return kIOReturnBadArgument; \
         if (type==5 && selector==1) XE_FIRST("XeGFX: device get_name\n"); \
-        auto result=parent::externalMethod(selector, args, dispatch, target, ref); \
+        return parent::externalMethod(selector, args, dispatch, target, ref); \
+        }; \
+        auto result=invoke(); \
+        XE_TRACE_METHOD(type,"result=0x%x",result); \
         if (type==5 && selector==1) XE_FIRST("XeGFX: get_name result=0x%x\n",result); \
         return result; \
     }
@@ -182,6 +194,7 @@ public:
     void pauseSubmitCommandBuffer();
 };
 #undef XE_EXTERNAL
+#undef XE_TRACE_METHOD
 static_assert(sizeof(XeAccelCommandQueue) == sizeof(IOAccelCommandQueue));
 OSDefineMetaClassAndStructors(XeAccelCommandQueue, IOAccelCommandQueue)
 // Family2 25G342 0x4785a..0x478a1. Read only the three pinned fields.
@@ -770,10 +783,16 @@ void *XeGraphics::newEventMachine() {
 }
 void *XeGraphics::createUserGPUTask() {
     xe::Locked guard(device.gate);
+    if (!XE_ALLOW_LIVE_HW_START || !platform || !machine || !machine->ready()) return nullptr;
+    return xe::newUserTask<IORangeAllocator>([this](IORangeAllocator **ranges) {
+        return XeTask::create(this,ranges);
+    });
+}
+void *XeGraphics::createKernelGPUTask() {
+    xe::Locked guard(device.gate);
     return XE_ALLOW_LIVE_HW_START && platform && machine && machine->ready()
         ? XeTask::create(this, platform->ranges) : nullptr;
 }
-void *XeGraphics::createKernelGPUTask() { return createUserGPUTask(); }
 void *XeGraphics::newDisplayMachine() {
     XE_FIRST("XeGFX: newDisplayMachine\n");
     if (!XE_ALLOW_LIVE_HW_START || !ops.mode) return nullptr;
@@ -914,12 +933,15 @@ bool XeAccelResource::init(IOGraphicsAccelerator2 *g, IOAccelShared2 *k, unsigne
     return graphics != nullptr;
 }
 bool XeAccelResource::allocMemory(IOAccelShared2 *k) {
-    return graphics && k == key && IOAccelResource2::allocMemory(k);
+    bool ok=graphics && k==key && IOAccelResource2::allocMemory(k);
+    if (key) XE_FIRST("XeGFX: user allocMemory ok=%u\n",unsigned(ok));
+    return ok;
 }
 bool XeAccelResource::initialize(IOAccelNewResourceArgs *args, unsigned long long bytes) {
-    if (!graphics || initialized || !IOAccelResource2::initialize(args, bytes)) return false;
-    initialized = true;
-    return true;
+    bool ok=graphics && !initialized && IOAccelResource2::initialize(args,bytes);
+    if (key) XE_FIRST("XeGFX: user initialize bytes=%llu ok=%u\n",bytes,unsigned(ok));
+    if (ok) initialized=true;
+    return ok;
 }
 bool XeAccelResource::prepare() {
     if (!graphics || (key && !initialized) || depth == ~0u) return false;
@@ -1118,7 +1140,12 @@ public:
 };
 OSDefineMetaClassAndStructors(XeMemoryMap, IOAccelMemoryMap)
 bool XeMemoryMap::commitIntoGPUPageTable() {
-    return XE_ALLOW_LIVE_HW_START && graphics && graphics->changeMapping(this,false);
+    if (!XE_ALLOW_LIVE_HW_START || !graphics) return false;
+    bool kernel=queueField<IOAccelTask *>(this,0x90)==queueField<IOAccelTask *>(graphics,0x150);
+    bool ok=graphics->changeMapping(this,false);
+    if (kernel) XE_FIRST("XeGFX: commitIntoGPUPageTable task=kernel ok=%u\n",unsigned(ok));
+    else XE_FIRST("XeGFX: commitIntoGPUPageTable task=user ok=%u\n",unsigned(ok));
+    return ok;
 }
 bool XeMemoryMap::updateGPUPageTable() { return commitIntoGPUPageTable(); }
 bool XeMemoryMap::releaseFromGPUPageTable() {

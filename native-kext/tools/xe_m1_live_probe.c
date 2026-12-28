@@ -43,20 +43,29 @@ static int runStage(io_service_t service,enum XeStage stage) {
         fprintf(stderr,"Unsafe baseline %s=%lld\n",keys[i],before.values[i]); return 1;
     }
     kern_return_t kr;
+    const XeNativeTrace *(*lastTrace)(void)=xeNativeLastTrace;
     if (stage>=XeComputeStage) {
         void *module=dlopen("/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver",RTLD_NOW|RTLD_LOCAL);
         if (!module) { fprintf(stderr,"%s\n",dlerror()); return 1; }
         const XeNativeAPI *(*factory)(void)=dlsym(module,"xeNativeAccel");
         const XeNativeAPI *api=factory ? factory():NULL;
-        if (!api || api->version!=1 || !api->compile(stage,&work)) {
+        lastTrace=dlsym(module,"xeNativeLastTrace");
+        if (!lastTrace || !api || api->version!=1 || !api->compile(stage,&work)) {
             fputs("Xe native AIR compilation failed\n",stderr); return 1;
         }
         kr=api->run(service,stage,&work,&out);
     } else kr=xeNativeRun(service,stage,NULL,&out);
-    if (!readSnapshot(service,&after)) return 1;
+    const XeNativeTrace *t=lastTrace();
     printf("stage=%s %.3fms opened=%u queried=%u name=%.64s kr=0x%x ",names[stage],
            (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1e6,out.identity.opened,out.identity.queried,
            out.identity.name,kr);
+    printf("step=%s",t->step);
+    if (!strcmp(t->step,"alloc") || !strcmp(t->step,"shmem")) printf(":%u",t->index);
+    if (!strcmp(t->step,"open") || !strcmp(t->step,"query")) printf(" index=%u",t->index);
+    if (t->va) printf(" va=0x%llx",t->va);
+    if (!strcmp(t->step,"alloc")) printf(" reply_va=0x%llx",t->returnedVA);
+    printf(" id=%u reply_len=%zu ",t->id,t->replyLength);
+    if (!readSnapshot(service,&after)) { puts("missing counters"); return 1; }
     if (out.expected) printf("readback=%u/%u ",out.checked,out.expected);
     if (stage && !kr) printf("async=scheduled+completed ");
     int failed=kr!=0;

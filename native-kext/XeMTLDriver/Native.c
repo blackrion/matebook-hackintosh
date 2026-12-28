@@ -45,12 +45,18 @@ kern_return_t xeNativeWait(mach_port_t wake,unsigned ms) {
     return KERN_SUCCESS;
 }
 
+// Per calling thread and per image (probe or loaded Metal bundle).
+static __thread XeNativeTrace trace;
+const XeNativeTrace *xeNativeLastTrace(void) { return &trace; }
+
 static kern_return_t allocate(const XeIO *io,io_connect_t shared,uint64_t va,unsigned size,
                               uint32_t *id,void **ptr) {
     XeNewResource args={.kind=1,.va=va,.span=size,.size=size,.allocation=size};
     XeResourceReply reply={0};
     size_t n=sizeof(reply);
     kern_return_t kr=io->call(shared,0,NULL,0,&args,sizeof(args),NULL,NULL,&reply,&n);
+    trace.returnedVA=reply.va;
+    trace.replyLength=n;
     if (kr) return kr;
     if (n!=sizeof(reply) || reply.va!=va || reply.span!=size || !reply.cpu ||
         (reply.cpu&4095) || reply.cpu>UINTPTR_MAX-size || !reply.ro ||
@@ -58,6 +64,7 @@ static kern_return_t allocate(const XeIO *io,io_connect_t shared,uint64_t va,uns
     // 21335 writes the task namespace ID to clientSharedRO+0x100.
     // reply+0x30 is the global object identity, never a deletion handle.
     memcpy(id,(const void *)(uintptr_t)(reply.ro+0x100),sizeof(*id));
+    trace.id=*id;
     *ptr=(void *)(uintptr_t)reply.cpu;
     return *id ? KERN_SUCCESS:kIOReturnBadArgument;
 }
@@ -100,9 +107,12 @@ static kern_return_t check(enum XeStage stage,void **p,XeResult *out) {
     }
     return out->expected==out->checked ? KERN_SUCCESS:kIOReturnIOError;
 }
-static void record(kern_return_t *status,kern_return_t err) { if (!*status) *status=err; }
+static void record(kern_return_t *status,kern_return_t err) {
+    if (!*status && err) { trace.step="cleanup"; *status=err; }
+}
 kern_return_t xeNativeTransaction(const XeNativeIO *native,io_service_t service,enum XeStage stage,
                                   const XeWork *work,XeResult *out,mach_port_t wake) {
+    trace=(XeNativeTrace){.step="open"};
     if (!native || !out || !service || (unsigned)stage>XeRenderStage ||
         (stage && !MACH_PORT_VALID(wake)) || (stage>=XeComputeStage && !work)) return kIOReturnBadArgument;
     const XeIO *io=&native->io;
@@ -118,33 +128,45 @@ kern_return_t xeNativeTransaction(const XeNativeIO *native,io_service_t service,
                       stage==XeRenderStage ? 12288:stage==XeComputeStage ? Vector:Plane,Vector,4096};
     kern_return_t kr=0;
     for (unsigned i=0;i<3 && !kr;++i) {
+        trace.index=types[i];
         kr=io->open(service,mach_task_self(),types[i],port+i);
         if (!kr && !MACH_PORT_VALID(port[i])) kr=kIOReturnNotOpen;
         if (!kr) ++out->identity.opened;
     }
     for (unsigned i=0;i<2 && !kr;++i) {
+        trace=(XeNativeTrace){.step="query",.index=i};
         size_t n=64;
         kr=io->call(port[0],i,NULL,0,NULL,0,NULL,NULL,i ? out->identity.name:out->identity.config,&n);
+        trace.replyLength=n;
         if (!kr && n!=64) kr=kIOReturnUnderrun;
         if (!kr) ++out->identity.queried;
     }
     if (!kr && memcmp(out->identity.name,"XeGraphics",11)) kr=kIOReturnUnsupported;
     if (!stage || kr) goto done;
+    trace=(XeNativeTrace){.step="attach"};
     kr=native->attach(port[2],port[1]);
-    for (unsigned j=0;j<count && !kr;++j) kr=allocate(io,port[1],va[j],bytes[j],ids+j,p+j);
+    for (unsigned j=0;j<count && !kr;++j) {
+        trace=(XeNativeTrace){.step="alloc",.index=j,.va=va[j]};
+        kr=allocate(io,port[1],va[j],bytes[j],ids+j,p+j);
+    }
     for (unsigned j=0;j<2 && !kr;++j) {
+        trace=(XeNativeTrace){.step="shmem",.index=j};
         uint64_t page=4096;
         XeShmem *m=j ? &ch.second:&ch.memory;
         size_t n=sizeof(*m);
         kr=io->call(port[1],7,&page,1,NULL,0,NULL,NULL,m,&n);
+        trace.replyLength=n;
+        trace.id=m->id;
         if (!kr && (n!=sizeof(*m) || !m->address || m->bytes!=4096 || !m->id)) kr=kIOReturnBadArgument;
     }
     if (!kr) {
+        trace=(XeNativeTrace){.step="notify"};
         uint64_t ref[kIOAsyncCalloutCount]={0,0,Ref};
         kr=io->notify(port[2],0,wake,ref,kIOAsyncCalloutCount,NULL,0,NULL,NULL);
     }
     XeSubmitArgs submit;
     if (!kr) {
+        trace=(XeNativeTrace){.step="encode",.va=va[0],.id=ids[0]};
         fill(stage,p,work);
         if (stage==XeTimestamp) {
             XeSegment segment;
@@ -157,13 +179,15 @@ kern_return_t xeNativeTransaction(const XeNativeIO *native,io_service_t service,
         }
     }
     if (!kr) {
+        trace.step="submit";
         submit.item.opaque[0]=XeScheduled;
         submit.item.opaque[1]=XeCompleted;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         kr=io->call(port[2],1,NULL,0,&submit,sizeof(submit),NULL,NULL,NULL,NULL);
     }
-    if (!kr) kr=native->wait(wake,2000);
+    if (!kr) { trace.step="wait"; kr=native->wait(wake,2000); }
     if (!kr) {
+        trace.step="check";
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         kr=check(stage,p,out);
     }
@@ -186,6 +210,7 @@ done:
 kern_return_t xeNativeRun(io_service_t service,enum XeStage stage,const XeWork *work,XeResult *out) {
     static const XeNativeIO native={{IOServiceOpen,IOConnectCallMethod,IOServiceClose,
         IOConnectCallAsyncScalarMethod},IOConnectAddClient,xeNativeWait};
+    trace=(XeNativeTrace){.step="open"};
     if (!service || !IOObjectConformsTo(service,"XeGraphics")) return kIOReturnUnsupported;
     mach_port_t wake=MACH_PORT_NULL;
     kern_return_t kr=stage ? IOCreateReceivePort(kOSAsyncCompleteMessageID,&wake):0;

@@ -3,6 +3,7 @@
 #include "Private.hpp"
 #include <IOKit/IOLib.h>
 #include "Platform.hpp"
+#include "../core/TaskRanges.hpp"
 #include "Reserve.hpp"
 #include "Binding.hpp"
 #include "Takeover.hpp"
@@ -87,10 +88,8 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     }
     IOLog("XeGFX: scanout DMA ready\n");
     for (unsigned i=0;i<2;++i) {
-        auto r=IORangeAllocator::withRange(0,4096,16,IORangeAllocator::kLocking);
-        if (!r) { delete p; return false; }
-        p->ranges[i]=r;
-        r->deallocate(i?0x80000000:0x10000,i?0x70000000:0x7fff0000);
+        p->ranges[i]=newTaskRange<IORangeAllocator>(i);
+        if (!p->ranges[i]) { delete p; return false; }
     }
     diag.mark(Diagnostic::GOPProbe);
     GOP check{};

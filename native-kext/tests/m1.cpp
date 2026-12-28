@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Board.hpp"
+#include "../XeGraphics/core/TaskRanges.hpp"
 #include "../XeGraphics/core/FamilyList.hpp"
 #include "../XeGraphics/core/Sealed.hpp"
 #include "../XeGraphics/core/Stamp.hpp"
@@ -10,6 +11,40 @@ extern "C" {
 #include <IOKit/OSMessageNotification.h>
 
 namespace {
+// Minimal IORangeAllocator model. Task::init retains both objects, it
+// never clones the free list. A reservation alone cannot publish a PTE.
+struct Range {
+    enum { kLocking=1 };
+    unsigned refs=1;
+    uint64_t base=0, length=0;
+    struct Span { uint64_t va, bytes; };
+    std::vector<Span> used;
+    static Range *withRange(unsigned end,unsigned align,unsigned capacity,unsigned flags) {
+        assert(!end && align==4096 && capacity==16 && flags==kLocking);
+        return new Range;
+    }
+    void release() { if (!--refs) delete this; }
+    void deallocate(unsigned start,unsigned bytes) { base=start; length=bytes; }
+    uint64_t getFreeCount() const {
+        auto n=length;
+        for (auto s:used) n-=s.bytes;
+        return n;
+    }
+    bool reserve(uint64_t va,uint64_t bytes) {
+        if (!bytes || va<base || bytes>length || va-base>length-bytes) return false;
+        for (auto s:used) if (va<s.va+s.bytes && s.va<va+bytes) return false;
+        used.push_back({va,bytes});
+        return true;
+    }
+};
+struct Task {
+    Range *ranges[2]{};
+    Task *init(Range **source) {
+        for (unsigned i=0;i<2;++i) { ranges[i]=source[i]; ++ranges[i]->refs; }
+        return this;
+    }
+    ~Task() { for (auto r:ranges) if (r) r->release(); }
+};
 struct Allocation {
     XeNewResource arg{};
     uint32_t ro[66]{};
@@ -29,6 +64,8 @@ struct Driver {
     Graphics &gpu;
     AddressSpace &space;
     XeStage stage;
+    Task task{};
+    Range **legacyRanges=nullptr;
     Allocation buffers[5]{};
     alignas(8) uint8_t pages[2][4096]{};
     unsigned created=0,shmem=0,opened=0,wakes=0;
@@ -54,6 +91,7 @@ struct Driver {
         for (unsigned i=0;i<created;++i) {
             auto &b=*list[i];
             auto va=b.arg.va;
+            assert(!b.pinned && !space.entry(va) && !b.resource.prepared(va));
             sealed::Proof proof{};
             b.dma=0x4000000ull+i*0x200000;
             if (sealed::reserved(va)) {
@@ -68,6 +106,8 @@ struct Driver {
                 b.dma+=0x100000;
             }
             assert(b.resource.prepare(space,&b,va,unsigned(b.arg.size),b.pages(),proof.kind,proof.mask));
+            // Resource::prepare pins before the parent's commit_pte (527fc).
+            assert(b.pinned && b.resource.prepared(va)==&b);
             assert((space.entry(va)&3)==(proof.mask ? 1u:3u));
             if (proof.mask) {
                 uint32_t alias=0;
@@ -157,6 +197,10 @@ static void message(unsigned cookie,unsigned status=0) {
 static kern_return_t openPort(io_service_t s,task_port_t task,uint32_t type,io_connect_t *port) {
     assert(s==9 && task==mach_task_self() && unsigned("568"[driver->opened]-'0')==type);
     if (type!=8) assert(driver->space.open(type));
+    if (type==6) {
+        if (driver->legacyRanges) driver->task.init(driver->legacyRanges);
+        else assert(newUserTask<Range>([](Range **r){ return driver->task.init(r); }));
+    }
     ++driver->opened;
     *port=type;
     return 0;
@@ -182,9 +226,18 @@ static kern_return_t method(mach_port_t port,uint32_t sel,const uint64_t *in,uin
         if (!d.submit(data,size)) return kIOReturnBadArgument;
     } else if (!sel) {
         assert(bytes && size==104 && *bytes==88 && d.created<5);
-        auto &b=d.buffers[d.created++];
+        assert(d.linked && !d.shmem && !d.notified);
+        auto &b=d.buffers[d.created];
         b.arg=*static_cast<const XeNewResource *>(data);
         assert(!b.arg.type && b.arg.kind==1 && b.arg.size==b.arg.span && b.arg.allocation==b.arg.span);
+        assert(!b.arg.flags && !b.arg.options && !b.arg.client && !b.arg.parent);
+        assert(!b.pinned && !d.space.entry(b.arg.va));
+        // 2c115 -> 26bac -> 2446 -> 525dd -> 3933d. On failure the
+        // family discards the object and returns 2c1e9 without a handle.
+        auto range=d.task.ranges[0];
+        if (!range->reserve(b.arg.va,b.arg.span)) return kIOReturnError;
+        assert(!range->reserve(b.arg.va,4096));
+        ++d.created;
         assert(!posix_memalign(&b.data,4096,b.arg.size));
         b.ro[64]=10+d.created;
         auto &r=*static_cast<XeResourceReply *>(out);
@@ -193,7 +246,7 @@ static kern_return_t method(mach_port_t port,uint32_t sel,const uint64_t *in,uin
         assert(*in==10+d.created && d.opened==2);
         --d.created;
     } else if (sel==7) {
-        assert(d.shmem<2 && *in==4096);
+        assert(d.linked && d.created && !d.notified && d.shmem<2 && *in==4096 && n==1 && *bytes==16);
         *static_cast<XeShmem *>(out)={uintptr_t(d.pages[d.shmem]),4096,51+d.shmem};
         ++d.shmem;
     } else {
@@ -205,6 +258,7 @@ static kern_return_t method(mach_port_t port,uint32_t sel,const uint64_t *in,uin
 static kern_return_t notify(mach_port_t q,uint32_t sel,mach_port_t wake,uint64_t *refs,uint32_t n,
                              const uint64_t *,uint32_t,uint64_t *,uint32_t *) {
     assert(q==8 && !sel && wake==wakePort && n==3 && refs[2] && driver->linked);
+    assert(driver->shmem==2 && !driver->notified && !refs[0] && !refs[1]);
     driver->notified=true;
     return 0;
 }
@@ -240,6 +294,24 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
             return xeNativeWait(wake,ms);
         }};
     auto &as=*owner.clientSpace(1);
+    // Keep a competing framebuffer-sized allocation alive across all five
+    // stages. Boot #11 logged the conflict, not the identity of its owner.
+    Task display;
+    assert(newUserTask<Range>([&](Range **r){ return display.init(r); }));
+    assert(display.ranges[0]->reserve(0x10000,2880*1920*4));
+    assert(display.ranges[1]->reserve(0x80000000,4096));
+    {
+        Driver old{board,gpu,as,XeTimestamp};
+        driver=&old;
+        old.legacyRanges=display.ranges;
+        XeResult result{};
+        assert(xeNativeTransaction(&io,9,XeTimestamp,nullptr,&result,wakePort)==kIOReturnError);
+        auto t=xeNativeLastTrace();
+        assert(!strcmp(t->step,"alloc") && !t->index && !t->id && t->va==0xfe4000 && !t->returnedVA);
+        assert(result.identity.opened==3 && result.identity.queried==2 && old.linked);
+        assert(!old.created && !old.shmem && !old.notified && !old.wakes && !old.opened);
+        assert(!as.inFlight() && as.tables()==1 && as.renew());
+    }
     for (unsigned i=0;i<6;++i) {
         XeStage stage=XeStage(i==5 ? 3:i);
         Driver d{board,gpu,as,stage};
@@ -257,6 +329,8 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         }
         XeResult result{};
         auto kr=xeNativeTransaction(&io,9,stage,&w,&result,wakePort);
+        assert(!strcmp(xeNativeLastTrace()->step,d.corrupt ? "submit":stage ? "check":"query"));
+        assert(d.task.ranges[1]->reserve(0x80000000,4096));
         assert(kr==(d.corrupt ? kIOReturnBadArgument:0) && result.checked==result.expected);
         assert(d.wakes==(stage && !d.corrupt ? 1u:0u) && !d.opened && !as.inFlight() && as.tables()==1);
         assert(as.renew());
