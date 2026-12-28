@@ -2,7 +2,13 @@
 static int argumentsTest(id<MTLDevice>d,id<MTLCommandQueue>q,BOOL live) {
     id<MTLFunction> f=[library(d,@"volume") newFunctionWithName:@"arg_scale"];
     id<MTLArgumentEncoder> e=[f newArgumentEncoderWithBufferIndex:0];
-    CHECK(e && e.encodedLength==24 && e.alignment==8 && ![f newArgumentEncoderWithBufferIndex:1]);
+    CHECK(e && e.encodedLength==24 && e.alignment==8);
+    @try {
+        [f newArgumentEncoderWithBufferIndex:1];
+        CHECK(NO);
+    } @catch (NSException *exception) {
+        CHECK([exception.name isEqual:NSInvalidArgumentException]);
+    }
     id<MTLComputePipelineState> p=[d newComputePipelineStateWithFunction:f error:NULL];
     id<MTLBuffer> args=[d newBufferWithLength:32 options:0];
     id<MTLBuffer> src=[d newBufferWithLength:16388 options:0];

@@ -16,6 +16,26 @@ Metal 离线生命周期检查。跳过扩展主机矩阵、TSan、leaks、Gen4 
 因此额外用 `XE_CHECK_COMMAND_ORDER=1` 检查未结束编码、重复提交和提交前等待。
 故意违规的拒绝测试单独运行。离线检查不证明系统设备的实机提交成功。
 
+### 命令缓冲追踪与抓帧探针
+
+在 Instruments 的 os_signpost 中把 `org.hacktion.XeMTLDriver` 加入 Dynamic Subsystems。
+每个 `Created` 事件和对应的 `CommandBuffer` 区间共用一个进程内递增 ID。区间从首次
+提交持续到状态更新，包含排队和依赖等待，结束时的 `ok` 标明结果。未提交的缓冲只有创建事件。
+默认关闭时不分配序号。使用 xctrace 的 Logging 模板时可单独为被测进程启用记录。
+构建后在 `native-kext/` 下运行
+
+```sh
+xcrun xctrace record --template Logging --instrument os_signpost \
+  --env XE_TRACE_COMMANDS=1 --output "$PWD/build/commands-$$.trace" \
+  --launch -- "$PWD/build/verify_metal_live" "$PWD/build/XeMTLDriver.bundle" offline
+```
+
+独立运行 `scripts/check_capture.sh` 检查程序化抓帧。脚本启用 `MTL_CAPTURE_ENABLED=1`，
+以 `XeMTLDevice` 工厂返回的离线对象为目标，检查退出状态、leaks 和非空的临时
+`.gputrace`，退出时删除临时目录。25G342 上捕获层拒绝 `XePrototypeDevice`
+（`MTLCaptureErrorInvalidDescriptor`），探针会失败。系统枚举仅初始化捕获层，
+不向其他 GPU 提交命令。离线构建通过不代表已抓到可回放的帧。
+
 ## Phase B8 Tier 3 · 25G342 AuxKC 与反射编码
 
 [AuxKC 离线预检与回滚](docs/TIER3_AUXKC_PLAN_25G342.md) 记录了临时卷 KDK 布局和独立 APFS 卷组检查表。

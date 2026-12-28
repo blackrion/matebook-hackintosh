@@ -29,13 +29,16 @@ struct IRQSource {
         return true;
     }
     void disconnect() {
-        if (!irq) return;
-        irq->disable();
-        loop->removeEventSource(irq);
-        irq->release();
-        irq = nullptr;
-        loop->release();
-        loop = nullptr;
+        if (irq) {
+            irq->disable();
+            if (loop) loop->removeEventSource(irq);
+            irq->release();
+            irq = nullptr;
+        }
+        if (loop) {
+            loop->release();
+            loop = nullptr;
+        }
     }
 };
 }

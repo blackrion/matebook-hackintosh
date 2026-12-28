@@ -2,6 +2,11 @@
 // Included after the pipeline implementations. The prototype has no Apple
 // accelerator port, so keep device ownership independent of _MTLDevice.
 #include "Events.inc"
+#import <os/signpost.h>
+#include <stdatomic.h>
+
+static os_log_t commandLog;
+static atomic_uint_fast64_t nextCommand = 1;
 @interface XePrototypeDevice : NSObject
 @property const XeTransport *transport;
 @property NSUInteger resident;
@@ -19,7 +24,10 @@
 @implementation XeFence
 @end
 @class XeMTLRenderCommandEncoder;
-@interface XeMTLCommandBuffer : NSObject
+@interface XeMTLCommandBuffer : NSObject {
+@public
+    os_signpost_id_t _traceID;
+}
 @property XeFence *fence;
 @property XeMTLRenderCommandEncoder *producer;
 @property XeMTLCommandQueue *queue;
@@ -166,11 +174,24 @@
 @end
 
 @implementation XeMTLCommandQueue
++ (void)initialize {
+    if (self != XeMTLCommandQueue.class) return;
+    // xctrace's stock Logging template has an empty Dynamic Subsystems list.
+    // Allow explicit recording with --env without changing global log settings.
+    const char *trace = getenv("XE_TRACE_COMMANDS");
+    commandLog = trace && !strcmp(trace, "1")
+        ? os_log_create("org.hacktion.XeMTLDriver", "Commands")
+        : os_log_create("org.hacktion.XeMTLDriver", OS_LOG_CATEGORY_DYNAMIC_TRACING);
+}
 - (id<MTLCommandBuffer>)commandBuffer {
     XeMTLCommandBuffer *cb = [XeMTLCommandBuffer new];
     cb.queue = self;
     cb.handlers = [NSMutableArray array];
     cb.completion = dispatch_group_create();
+    if (os_signpost_enabled(commandLog)) {
+        cb->_traceID = atomic_fetch_add_explicit(&nextCommand, 1, memory_order_relaxed);
+        os_signpost_event_emit(commandLog, cb->_traceID, "Created", "cb=%{public}llu", cb->_traceID);
+    }
     return (id)cb;
 }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
@@ -568,6 +589,8 @@
         _operation = nil;
         BOOL valid = !_producer && _queue.owner.transport && !_active && !_invalid && operation;
         _result = valid ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusError;
+        if (_traceID)
+            os_signpost_interval_begin(commandLog, _traceID, "CommandBuffer", "cb=%{public}llu", _traceID);
         dispatch_group_async(_completion, _queue.worker, ^{
             BOOL ok = valid && (!self.dependency ||
                 [self.dependency waitUntilSignaledValue:self.threshold timeoutMS:5000]);
@@ -583,6 +606,9 @@
                 self.result = ok ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError;
                 if (ok) self.event.signaledValue = self.signal;
             }
+            if (self->_traceID)
+                os_signpost_interval_end(commandLog, self->_traceID, "CommandBuffer",
+                                         "cb=%{public}llu ok=%{public}d", self->_traceID, ok);
             for (MTLCommandBufferHandler handler in self.handlers)
                 handler((id)self);
             [self.handlers removeAllObjects];

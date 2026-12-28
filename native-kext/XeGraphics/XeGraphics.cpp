@@ -221,7 +221,9 @@ public:
         }
         if (timer) {
             timer->cancelTimeout();
-            device.source.loop->removeEventSource(timer);
+            // stop() and teardownDevice() both disconnect. The first pass
+            // detaches the timer before IRQSource releases its work loop.
+            if (auto loop = device.source.loop) loop->removeEventSource(timer);
             timer->release();
         }
         device.disconnect();

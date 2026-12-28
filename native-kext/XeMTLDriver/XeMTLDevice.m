@@ -102,7 +102,10 @@ static BOOL argumentLayout(const nm_air_module_t *m) {
     nm_specialization _spec;
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)i {
-    return !i && argumentLayout(&_air) ? makeEncoder() : nil;
+    if (i || !argumentLayout(&_air))
+        [NSException raise:NSInvalidArgumentException
+                    format:@"No supported argument buffer at index %lu", (unsigned long)i];
+    return makeEncoder();
 }
 - (void)dealloc { nm_air_module_dispose(&_air); }
 - (NSString *)name { return @(_air.kernel_name); }
@@ -394,14 +397,15 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return state;
     }
     unsigned width=(storage || ci || ciBuffer || fc)?32:64;
-    nm_isa_source source;
-    if (!(computeCache ? nm_isa_get_specialized(kernel->_air.specialization,computeCache,&input,width,&bin,&source,msg,sizeof(msg)) :
+    nm_isa_cache *cache = computeCache;
+    nm_isa_source source = NM_COMPILED;
+    if (!(cache ? nm_isa_get_specialized(kernel->_air.specialization,cache,&input,width,&bin,&source,msg,sizeof(msg)) :
           nm_compile_air_to_intel_cs(&kernel->_air,width,&bin,msg,sizeof(msg)))) {
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure,
                     [NSString stringWithUTF8String:msg] ?: @"Compute compilation failed");
     }
     XeMTLComputePipelineState *state = [XeMTLComputePipelineState new];
-    if (computeCache) printf("Compute ISA source=%d\n",source);
+    if (cache) printf("Compute ISA source=%d\n",source);
     state->_code = [NSData dataWithBytes:bin.binary length:bin.binary_size];
     state->_width = bin.simd_size;
     state->_atomic = atomic;

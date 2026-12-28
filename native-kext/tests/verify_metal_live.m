@@ -134,7 +134,9 @@ static int consume(char *service, BOOL tiled) {
     CHECK(m->header.msgh_id == 42 && m->header.msgh_size == sizeof(*m) &&
           (m->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) && m->body.msgh_descriptor_count == 1 &&
           m->surface.type == MACH_MSG_PORT_DESCRIPTOR && m->surface.disposition == MACH_MSG_TYPE_PORT_SEND);
-    IOSurfaceRef s = IOSurfaceLookupFromMachPort(m->surface.name);
+    __attribute__((objc_precise_lifetime)) id owner =
+        CFBridgingRelease(IOSurfaceLookupFromMachPort(m->surface.name));
+    IOSurfaceRef s = (__bridge IOSurfaceRef)owner;
     uint32_t expectedID = m->identity;
     mach_msg_destroy(&m->header);
     mach_port_mod_refs(mach_task_self(), receiver, MACH_PORT_RIGHT_RECEIVE, -1);
@@ -143,9 +145,7 @@ static int consume(char *service, BOOL tiled) {
           IOSurfaceGetBytesPerElement(s) == 4 && IOSurfaceGetAllocSize(s) >= 262144 &&
           IOSurfaceGetPixelFormat(s) == (tiled ? 0u : 0x42475241u));
     printf("Consumer pid=%d IOSurface=%u\n", getpid(), expectedID);
-    int status = verifyPixels(s, tiled, 0);
-    CFRelease(s);
-    return status;
+    return verifyPixels(s, tiled, 0);
 }
 
 static int runRender(id<MTLDevice> d,id<MTLCommandQueue> q,BOOL live,id<MTLRenderPipelineState> p, BOOL tiled, char *service, unsigned scene) {
