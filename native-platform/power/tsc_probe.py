@@ -2,10 +2,10 @@
 """Concurrent Darwin monotonic clock checks, without CPU affinity assumptions."""
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import json
 import re
+import subprocess
 import threading
-
-from acceptance import verify_tier1_live as base
 
 THREADS = 16
 ROUNDS = 20000
@@ -56,15 +56,37 @@ def absolute_clock():
 
 def sample():
     regressions = stress(absolute_clock())
-    raw = base.run("/usr/bin/log", "show", "--last", "boot", "--style", "compact",
-                   "--predicate", 'process == "kernel" AND eventMessage CONTAINS[c] "TSC"')
-    return dict(threads=THREADS, samples=THREADS * ROUNDS, regressions=regressions,
-                scope=SCOPE, **inspect_log(raw.decode()))
+    result = dict(threads=THREADS, samples=THREADS * ROUNDS, regressions=regressions,
+                  scope=SCOPE, log_window="15m", log_truncated=True, log_timeout=False)
+    try:
+        raw = subprocess.check_output(
+            ["/usr/bin/log", "show", "--last", result["log_window"], "--style", "compact",
+             "--predicate", 'process == "kernel" AND eventMessage CONTAINS[c] "TSC"'],
+            stderr=subprocess.PIPE, timeout=5)
+        result.update(inspect_log(raw.decode(errors="replace")))
+    except (OSError, subprocess.SubprocessError) as exc:
+        result.update(log_timeout=isinstance(exc, subprocess.TimeoutExpired),
+                      log_error=str(exc), kernel_tsc_lines=None, kernel_errors=None,
+                      deadline_timer=None)
+    return result
 
 
-def passed(result):
+def monotonic_passed(result):
     return (isinstance(result, dict) and result.get("threads") == THREADS
             and result.get("samples") == THREADS * ROUNDS
             and type(result.get("regressions")) is int and result["regressions"] == 0
+            and (result.get("kernel_errors") == [] or
+                 (bool(result.get("log_error")) and result.get("kernel_errors") is None)))
+
+
+def passed(result):
+    # Tier 2 acceptance still requires positive kernel evidence.
+    return (monotonic_passed(result)
             and type(result.get("kernel_tsc_lines")) is int and result["kernel_tsc_lines"] > 0
             and result.get("kernel_errors") == [])
+
+
+if __name__ == "__main__":
+    snapshot = sample()
+    print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+    raise SystemExit(0 if monotonic_passed(snapshot) else 1)

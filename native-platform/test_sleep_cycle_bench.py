@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: MIT
 from copy import deepcopy
+import json
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +21,40 @@ class Clock(unittest.TestCase):
                                                          deadline_timer=True))
         for issue in ("TSC drift", "TSC out of sync", "unstable TSC", "TSC skew"):
             self.assertEqual(tsc_probe.inspect_log(log+"\n"+issue)["kernel_errors"], [issue])
+
+    def test_direct_script_isolated(self):
+        # No repository import path, Darwin clock or live log required.
+        code = """
+import ctypes, runpy, subprocess, sys
+from unittest.mock import patch
+class Clock:
+    def __call__(self):
+        return 42
+class Library:
+    mach_absolute_time = Clock()
+with patch.object(ctypes, 'CDLL', return_value=Library()), patch.object(
+        subprocess, 'check_output', return_value=b'kernel TSC drift'):
+    runpy.run_path(sys.argv[1], run_name='__main__')
+"""
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", code, tsc_probe.__file__],
+                              capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["kernel_errors"], ["kernel TSC drift"])
+
+    def test_bounded_log_timeout(self):
+        with patch.object(tsc_probe, "absolute_clock", return_value=lambda: 1), \
+                patch.object(subprocess, "check_output", side_effect=subprocess.TimeoutExpired("log", 5)) as log:
+            result = tsc_probe.sample()
+        args = log.call_args.args[0]
+        self.assertEqual(args[args.index("--last")+1], "15m")
+        self.assertEqual(log.call_args.kwargs["timeout"], 5)
+        self.assertTrue(result["log_timeout"] and result["log_truncated"])
+        self.assertIsNone(result["kernel_errors"])
+        self.assertEqual(result["samples"], 320000)
+        self.assertTrue(tsc_probe.monotonic_passed(result))
+        self.assertFalse(tsc_probe.passed(result))
+        result["regressions"] = 1
+        self.assertFalse(tsc_probe.monotonic_passed(result))
 
     def test_regression(self):
         with patch.object(tsc_probe, "THREADS", 1), patch.object(tsc_probe, "ROUNDS", 4):
@@ -76,6 +113,15 @@ class Cycle(unittest.TestCase):
             with patch.dict(self.after, {key: value}):
                 self.assertEqual(self.report()["status"], "FAIL")
         self.after["tsc_monotonic"]["regressions"] = 1
+        self.assertEqual(self.report()["status"], "FAIL")
+
+    def test_cycle_with_limited_log(self):
+        clock = self.after["tsc_monotonic"]
+        clock.update(kernel_tsc_lines=0, log_truncated=True)
+        self.assertEqual(self.report()["status"], "PASS")
+        clock.update(kernel_errors=None, kernel_tsc_lines=None, log_timeout=True, log_error="timeout")
+        self.assertEqual(self.report()["status"], "PASS")
+        clock.update(kernel_errors=["TSC skew"])
         self.assertEqual(self.report()["status"], "FAIL")
 
     def test_gpu(self):

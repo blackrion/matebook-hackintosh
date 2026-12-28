@@ -56,6 +56,9 @@ def collect():
     root = plistlib.loads(base.run("/usr/sbin/ioreg", "-alp", "IOService"))
     nodes = [p[-1] for p in base.walk(root)]
 
+    standby = next((n for n in nodes if n.get("IOObjectClass") == "S0ixStandby"), {})
+    s0ix = {"Sleep count": standby.get("Sleep count"), **sleep_probe.last_sleep(standby)}
+
     def owner(key):
         matches = [n for n in nodes if key in n]
         if len(matches) != 1:
@@ -72,7 +75,7 @@ def collect():
     cycle = last_cycle(base.run("/usr/bin/pmset", "-g", "log").decode(errors="replace"))
     raw = blockers.read("/usr/sbin/sysctl", "-in", "debug.flmhpm.cstate_info").decode()
     power = sleep_probe.power_snapshot(blockers.live(), panel, raw)
-    return dict(power=power, mach_ticks=tsc_probe.absolute_clock()(), boot=boot,
+    return dict(s0ix=s0ix, power=power, mach_ticks=tsc_probe.absolute_clock()(), boot=boot,
                 started=start, finished=time.time(), last_cycle=cycle,
                 CpuTscSync=bool(re.search(r"\.CpuTscSync\s+\(", loaded)), tsc_monotonic=clock,
                 platform=dict(wake_count=diag["wake_count"], pkg_temp_c=diag["pkg_temp_c"],
@@ -81,7 +84,7 @@ def collect():
                 touchpad=dict(wake_count=stats.get("wake_count"), step=touch["step"], retries=touch["retries"],
                               input_frames_failed=stats["input_frames_failed"],
                               decode_fail_frames=stats["decode_fail_frames"]),
-                keyboard=dict(wake_count=keyboard.get("wake_count"), recoveries=keyboard["recoveries"],
+                keyboard=dict(led_syncs=keyboard.get("led_syncs"), wake_count=keyboard.get("wake_count"), recoveries=keyboard["recoveries"],
                               unknown_scans=keyboard["unknown_scans"]),
                 gpu={k: gpu[k] for k in sorted(base.REQUIRED_COUNTERS)}, display=panel)
 
@@ -115,7 +118,7 @@ def compare(before, after):
                                     all(type(touch[k]) is int and touch[k] == 0
                                         for k in ("input_frames_failed", "decode_fail_frames")))
         checks[label+"_tsc_monotonic"] = (sample["CpuTscSync"] is False
-                                         and tsc_probe.passed(sample["tsc_monotonic"]))
+                                         and tsc_probe.monotonic_passed(sample["tsc_monotonic"]))
     if "mach_ticks" in before or "mach_ticks" in after:
         x, y = before.get("mach_ticks"), after.get("mach_ticks")
         checks["clock_order"] = type(x) is int and type(y) is int and 0 <= x < y

@@ -1,6 +1,32 @@
 <!-- SPDX-License-Identifier: MIT -->
 # MateBook 14 2024 深度空闲与合盖睡眠
 
+## Tier 2E 首次 Deep Idle 实测（2026-12-28，25G342）
+
+**本次平台与输入恢复正常，显示恢复失败，深度包驻留未达标。** 无 CpuTscSync。交流电下 21:08:50 +0800 进入 Software Sleep，21:10:29 由 RTC/Alarm 从 Deep Idle 唤醒，历时 99 秒。S0ixStandby 的 Sleep count 和 PCI generation 均为 1。这是一次定时唤醒，合盖和开盖尚待验证。无白果对照。
+
+- 三个 MIT 驱动本轮均正常（3/3）。FLMHPlatformNative 的 wake_count 从 0 增至 1，背光恢复未报错，HWPVerified 为真。FLMHTouchpad 回到 streaming，重试增量为 0，输入和解码失败均为 0。FLMHKeyboard 的 led_syncs=2，recoveries 与 unknown_scans 增量均为 0。两个输入驱动未发布独立 wake_count。
+- 现役 IntelXeFB 显示路径在唤醒后约 35 秒发生 WindowServer watchdog 超时，进程崩溃重启。21:11:03 的崩溃报告记载 DisplayID 0x23c001d8 未就绪，Active SurfaceID: 15，On Glass SurfaceIDs: 15。此次 GPU 故障计数无增量，无法凭这些计数排除显示恢复故障或定位具体驱动函数。
+- 同次启动的睡前快照与醒后实测差分为 PASS。两端各 320,000 次 mach_absolute_time 采样均无倒退，跨窗口顺序正常。PASS 仅覆盖脚本检查项，显示恢复、深度驻留和全程内核日志另行判断。TSC 日志仅查最近 15 分钟（log_truncated=true），超出 5 秒标 log_timeout=true，日志读数为 null。Tier 2 独立验收仍要求内核 TSC 正证据。
+
+### S0ixStandby 上一次睡眠硬件记录
+
+Last C-state percent 显示 PC2=98%，PC6、PC8、PC9、PC10 均为 0%。Last halt C-state percent 中启动核 CC7=98%，PC2=98%。本次未发布 PC3、PC7，不能补零。Last IOE-P diagnostics 的 sleep 和 wake 两个 ungated 列表均含 TCSS。
+
+|设备|PCI 地址|设备 ID|Last PCI D-states|
+|---|---|---|---|
+|GPU|00:02.0|7d55|D0 → D0|
+|Wi-Fi|00:14.3|7e40|D0 → D0|
+|VPU|00:0b.0|7d1d|D0 → D0|
+|HECI|00:16.0|7e70|D0 → D0|
+|XHCI|00:14.0|7e7d|D3hot → D3hot|
+|TXHC|00:0d.0|7ec0|D3hot → D3hot|
+|HDA|00:1f.3|7e28|D3hot → D3hot|
+
+七个已记录设备中，前四个是本轮 D0 阻断排查对象。两个采样点均为 D0，与深度驻留为零同时出现。各设备的独立因果贡献还需逐项隔离验证。探针将最近一次硬件记录放在 `s0ix`，差分见 `after.s0ix`。缺少记录时 `d0_blockers` 为 `unknown`，清醒期 sysctl 差分单独报告。
+
+## 早前清醒基线（以下为 Tier 2D 时段）
+
 2026-12-28 14:37–14:42 +0800，FLMH，Tahoe 25G342，接交流电、开盖、亮屏、外接 HIKSEMI。仅观察。**本次启动禁止系统睡眠，未发生睡眠转换。当前包 C 状态缺测，无法复证历史 PC3–10 零增量，更无法归因到某个 PCI 设备。** 无白果对照。
 
 从仓库根执行，JSON 仅输出选取的属性，不保存完整注册表或启动参数。
@@ -11,7 +37,7 @@ python3 -B native-platform/power/sleep_probe.py
 python3 -B native-platform/acceptance/verify_tier2_live.py --stage 2d
 ```
 
-## 已实测确证
+## 早前清醒期实测
 
 ### 系统策略与睡眠路径
 

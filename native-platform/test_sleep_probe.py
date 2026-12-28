@@ -41,6 +41,31 @@ class SleepProbe(unittest.TestCase):
         self.assertEqual(result["s0ix"]["Sleep count"], 0)
         self.assertIsNone(result["s0ix"]["Total residency us"])
 
+    def test_last_sleep_hardware(self):
+        props = {"Sleep count": 1, "Last C-state percent": {"PC2": 98, "PC10": 0},
+                 "Last halt C-state percent": {"CC7 (boot core)": 98},
+                 "Last IOE-P diagnostics": {"sleep": {"ungated": ["TCSS"], "live": b"raw"}},
+                 "Last PCI D-states": {"generation": 1, "GPU 00:02.0": "7d55 D0 -> D0",
+                                       "Wi-Fi 00:14.3": "7e40 D0 -> D0", "VPU 00:0b.0": "7d1d D0 -> D0",
+                                       "HECI 00:16.0": "7e70 D0 -> D0", "HDA 00:1f.3": "7e28 D3hot -> D3hot",
+                                       "other": "aaaa D0 -> D3hot"}}
+        result = probe.inventory([node("S0ixStandby", **props)], [])["s0ix"]
+        self.assertEqual(result["d0_blockers"], ["GPU 00:02.0", "HECI 00:16.0", "VPU 00:0b.0", "Wi-Fi 00:14.3"])
+        self.assertEqual(result["Last PCI D-states"]["HDA 00:1f.3"],
+                         dict(device_id="7e28", before="D3hot", after="D3hot"))
+        self.assertTrue(result["pci_complete"])
+        self.assertEqual(result["pci_generation"], 1)
+        for key in ("Last C-state percent", "Last halt C-state percent"):
+            self.assertEqual(result[key], props[key])
+        self.assertEqual(result["Last IOE-P diagnostics"]["sleep"], ["TCSS"])
+
+    def test_missing_or_partial_standby(self):
+        for nodes in ([], [node("S0ixStandby", **{"Last PCI D-states": {"generation": 1, "GPU": "?"}})]):
+            result = probe.inventory(nodes, [])["s0ix"]
+            for key in ("d0_blockers", "Last PCI D-states", "Last C-state percent", "Last halt C-state percent"):
+                self.assertEqual(result[key], "unknown")
+        self.assertEqual(probe.last_sleep({"Last PCI D-states": {"GPU": "7d55 D3hot -> D0"}})["d0_blockers"], [])
+
     def test_power_diff(self):
         policy = dict(SleepDisabled=1, caffeinate=[dict(pid=42, kind="PreventSystemSleep")])
         panel = dict(PSR2=0, FBC=0, DC5=dict(count=2, allowed=0, reason="blocked"))

@@ -25,9 +25,42 @@ def select(node, keys):
     return {key: node.get(key) for key in keys}
 
 
+def last_sleep(node):
+    def mapping(value):
+        return value if isinstance(value, dict) else {}
+
+    result = {}
+    for key in ("Last C-state percent", "Last halt C-state percent"):
+        result[key] = {k: v for k, v in mapping(node.get(key)).items()
+                       if re.fullmatch(r"[PC]C\d+(?: \(boot core\))?", k)
+                       and type(v) is int and 0 <= v <= 100} or "unknown"
+    pci = mapping(node.get("Last PCI D-states"))
+    states = {}
+    incomplete = False
+    for device, value in sorted(pci.items()):
+        if device == "generation":
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{4}) (D[0123](?:hot|cold)?) -> (D[0123](?:hot|cold)?)",
+                             str(value))
+        if not match:
+            incomplete = True
+            continue
+        did, start, end = match.groups()
+        states[device] = dict(device_id=did, before=start, after=end)
+    result["Last PCI D-states"] = states or "unknown"
+    result["pci_generation"] = pci.get("generation")
+    blocked = [name for name, state in states.items() if state["before"] == state["after"] == "D0"]
+    result["d0_blockers"] = blocked if blocked or (states and not incomplete) else "unknown"
+    result["pci_complete"] = bool(states) and not incomplete
+    diag = mapping(node.get("Last IOE-P diagnostics"))
+    result["Last IOE-P diagnostics"] = {
+        phase: mapping(diag.get(phase)).get("ungated", "unknown") for phase in ("sleep", "wake")}
+    return result
+
+
 def inventory(services, acpi):
     pci, usb = devices(services)
-    out = dict(pci=pci, usb=usb, wake={}, root={}, s0ix={}, nvme=[])
+    out = dict(pci=pci, usb=usb, wake={}, root={}, s0ix=last_sleep({}), nvme=[])
     for n, path in walk(acpi):
         if re.fullmatch(r"LID0?|PWRB|XHCI?|TXHC|RP\w+|I2C0|GPI0", n.get("IORegistryEntryName", "")):
             out["wake"]["/".join(path)] = select(n, WAKE)
@@ -36,7 +69,7 @@ def inventory(services, acpi):
         if cls == "IOPMrootDomain":
             out["root"] = select(n, ROOT)
         elif cls == "S0ixStandby":
-            out["s0ix"] = select(n, S0IX)
+            out["s0ix"] = {**select(n, S0IX), **last_sleep(n)}
         elif cls == "IONVMeController":
             out["nvme"].append(select(n, ("Model Number", "apst", "IOPowerManagement")))
     return out
