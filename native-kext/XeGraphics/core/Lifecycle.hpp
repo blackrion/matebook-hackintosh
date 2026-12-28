@@ -72,6 +72,16 @@ public:
     Recovery::Stats recoveryStats() const { return recovery.stats; }
     bool attachPower(const PowerLease &);
     bool activate();
+    // IRQ retirement shares our gate. Consume only verified stamps while draining.
+    template<class Retire,class Wait> bool drain(Retire retire,Wait wait) {
+        for (unsigned i=0;clients && clients->busy();++i) {
+            retire();
+            if (!clients->busy()) break;
+            if (i==50) return false;
+            wait(1);
+        }
+        return true;
+    }
     bool sleep();
     bool resume(const Boot &, uint64_t root);
     bool suspended() const { return sleeping; }

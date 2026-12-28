@@ -42,6 +42,14 @@ struct Pipe {
         cancel();
         return true;
     }
+    // Terminal cancellation after confirmed handback. Wake Family2 waiters
+    // without setting latched or signalling a successful producer fence.
+    bool retireCancelled() {
+        if (!transaction) return false;
+        completed=transaction;
+        cancel();
+        return true;
+    }
     void cancel() { pending = {}; transaction = nullptr; latched = false; }
 };
 }

@@ -27,7 +27,10 @@ class XeDisplayPipe final : public IOAccelDisplayPipe {
     }
     static void done(void *ctx, uint64_t fence) {
         auto &p = *static_cast<XeDisplayPipe *>(ctx);
-        if (!fence) { p.state.cancel(); return; }
+        if (!fence) {
+            if (p.state.retireCancelled()) p.signal_event_interrupt();
+            return;
+        }
         if (p.state.latch(fence))
             p.signalTransactionComplete(static_cast<IOAccelEvent *>(p.state.pending.event));
     }

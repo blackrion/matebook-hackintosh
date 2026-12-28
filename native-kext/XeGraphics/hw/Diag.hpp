@@ -42,12 +42,14 @@ struct alignas(8) GraphicsDiag : Diagnostic {
 };
 // Stack snapshot keeps the accelerator's audited class size unchanged.
 struct GraphicsSnapshot : GraphicsDiag {
+    SleepPCI pm{};
     uint64_t faults=0, recovered=0, rebuilt=0;
     uint64_t capacity=0, active=0, displayID=0, quarantined=0, banned=0;
     uint64_t restored=0, rejected=0, submissions=0, bells=0, timeouts=0;
     template<class Emit> void fields(Emit emit) const {
         emit("step",step); emit("failure",failure); emit("pci_command",pci.command);
         emit("pci_pmcsr_before",pci.before); emit("pci_pmcsr",pci.pmcsr);
+        emit("sleep_d3hot_count",pm.sleeps); emit("wake_d0_count",pm.wakes); emit("pm_error",pm.error);
         emit("compositor_faults",faults); emit("compositor_recoveries",recovered);
         emit("compositor_rebuilds",rebuilt);
         emit("context_capacity",capacity); emit("contexts_active",active);
@@ -87,9 +89,12 @@ struct FrameDiag : Diagnostic {
     }
 };
 struct FrameSnapshot : FrameDiag {
+    unsigned drains=0, cancelled=0, firstFrames=0, pending=0;
     uint64_t commits=0, failures=0, rollbacks=0, timeouts=0, blocks=0, requested=0;
     template<class Emit> void fields(Emit emit) const {
         FrameDiag::fields(emit);
+        emit("flip_drains",drains); emit("flip_cancellations",cancelled);
+        emit("wake_first_frames",firstFrames); emit("flip_pending",pending);
         emit("color_commits",commits); emit("color_readback_failures",failures);
         emit("color_rollbacks",rollbacks); emit("psr2_exit_timeouts",timeouts);
         emit("fbc_blocks",blocks); emit("psr2_requested",requested);

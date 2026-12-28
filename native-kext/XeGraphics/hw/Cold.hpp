@@ -26,7 +26,7 @@ struct PCIState {
             pci->configWrite16(cap+4,before&0x7ffc);
             sleepMS(10);
             pmcsr=pci->configRead16(cap+4);
-            if (pmcsr&3) return false;
+            if ((pmcsr&3) || ((pmcsr^before)&0x100)) return false;
         }
         command=pci->configRead16(4);
         if (command==0xffff) return false;
@@ -36,6 +36,56 @@ struct PCIState {
             command=pci->configRead16(4);
         }
         return command!=0xffff && (command&2);
+    }
+};
+// Only the PCI owner calls this, under the same gate as IRQ retirement.
+// The engine is already parked. No MMIO is allowed until D0 + DMA read back.
+struct SleepPCI {
+    enum Error { OK, Capability, State, Timeout, Decode, Recovery, Drain };
+    unsigned sleeps=0, wakes=0, error=OK;
+    bool entered=false;
+    template<class PCI,class Wait>
+    bool restore(PCI *pci,PCIState &state,Wait wait) {
+        PCIState now;
+        uint16_t changed=0;
+        bool ok=now.prepare(pci,changed,wait);
+        state.pmcsr=now.pmcsr;
+        state.command=now.command;
+        if (!ok) return false;
+        if (!(now.command&4)) pci->setBusLeadEnable(true);
+        state.command=pci->configRead16(4);
+        return state.command!=0xffff && (state.command&6)==6;
+    }
+    template<class PCI,class Wait>
+    bool park(PCI *pci,PCIState &state,Wait wait) {
+        uint8_t cap=0;
+        if (!pci || !pci->findPCICapability(1,&cap) || cap<0x40 || cap>0xf8 || (cap&3)) {
+            error=Capability;
+            return false;
+        }
+        auto old=state.pmcsr=pci->configRead16(cap+4);
+        if (old&3) { error=State; return false; }
+        pci->configWrite16(cap+4,(old&0x7ffc)|3);
+        for (unsigned i=0;i<10;++i) {
+            wait(1);
+            auto v=state.pmcsr=pci->configRead16(cap+4);
+            if (v!=0xffff && (v&0x103)==((old&0x100)|3)) {
+                entered=true;
+                ++sleeps;
+                error=OK;
+                return true;
+            }
+        }
+        // Keep the engine suspended even on a verified D0 fallback.
+        error=Timeout;
+        if (!restore(pci,state,wait)) { error=Recovery; return false; }
+        return true;
+    }
+    template<class PCI,class Wait>
+    bool wake(PCI *pci,PCIState &state,Wait wait) {
+        if (!restore(pci,state,wait)) { error=Decode; return false; }
+        if (entered) { ++wakes; entered=false; }
+        return true;
     }
 };
 inline bool validRange(uint64_t pa,uint64_t length,bool aperture) {

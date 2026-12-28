@@ -8,8 +8,7 @@
 ## 在 native-kext 目录离线复现
 
 ```sh
-../hacktion counters
-bash scripts/verify_abi_and_build.sh
+XE_METAL_LIVE=0 bash scripts/verify_abi_and_build.sh
 bash scripts/stage_usb_package.sh
 XE_STAGE_ALLOW_START=1 bash scripts/stage_usb_package.sh
 python3 -B scripts/check_auxkc.py
@@ -24,7 +23,7 @@ python3 -B scripts/check_auxkc.py --isolated
 | 导入方 | BootKC 提供者 | SystemKC 提供者 | START=0 数量（Boot / System） | START=1 数量（Boot / System） |
 |---|---|---|---|---|
 | XeFramebuffer | IOPCIFamily、iokit/libkern/mach KPI | IOGraphicsFamily、AppleGraphicsDeviceControl | 304 / 92 | 313 / 94 |
-| XeGraphics | 同上及 IOSurface | IOGraphicsFamily、IOAcceleratorFamily2 | 344 / 377 | 358 / 386 |
+| XeGraphics | 同上及 IOSurface | IOGraphicsFamily、IOAcceleratorFamily2 | 359 / 377 | 378 / 386 |
 
 两者没有直接符号依赖。服务顺序为 PCI → XeFramebuffer → AGDC 子服务 →
 XeFramebufferReady → 同一 PCI 节点的 XeGraphics → XeConnectDisplayV2。
@@ -89,8 +88,67 @@ B7 普通用户副本 501:0 被拒，create 返回 31、输出 0 字节，inspec
 第 4093 帧覆盖模拟 GuC 回复环 32768 dword 回绕。第 6000 帧后在亮度渐变第二步请求休眠，
 读回 NACK 后回滚到 2048/4095，串行执行熄屏和休眠，拒绝旧帧唤醒，待新帧锁存后恢复背光。
 
-binding 测试逐键核对 XeGraphicsDiag 12 项与 XeFramebufferDiag 27 项正常及失败快照。
+binding 测试逐键核对 XeGraphicsDiag 28 项与 XeFramebufferDiag 37 项正常及失败快照。
 属于主机序列化与故障注入证据，尚无内核 IORegistry 发布、实屏无黑帧或真机睡醒证据。
+
+## D3hot 与首帧验收
+
+完整离线门禁中的 `tests/DeepIdle.inc` 在每轮保留两条独立模拟管道，各自最多一笔
+在途事务。一条已经写入 PLANE_SURF，一条尚未收到生产者信号，同时有第三方 CCS0 任务。
+重复 50 轮，逐轮检查实际 stamp、两个 GuC 槽按序重绑、两侧 DPT 计数及页面引用归零、
+旧 fence 拒绝、FRMCOUNT 复位和首个 VBlank 锁存。额外注入卡住的 PMCSR、解码失败、
+计算超时、GOP 交还失败和首帧生产者失联。仿真不表示本机有两块内屏。
+
+| 阶段 | 必查证据 | 不通过时的处理 |
+|---|---|---|
+| 睡前 | 保存两侧 IORegistry 快照、PCI 节点、驱动 UUID、显示 ID、亮度、色彩和翻页计数。确认受信任的 `XePanelStep7D55V1` 已提供链路服务 | 缺所有者就停止，禁止用固定成功值替代 Train 或 FreshLatch |
+| 排空 | 最多等 50 ms 收取计算 stamp。关闭翻页入口，等待 GOP 的 SURF 和 SURFLIVE 一致，再取消在途事件。核对 `flip_drains` 增长和 `flip_pending=0` | 回读失败保留 DMA 引用。禁止强制释放或继续切 D3 |
+| 入睡 | 双 GT 休眠、GuC 停止、Forcewake 释放后检查 PMCSR 低两位为 3。示例 0x0008 → 0x000B。PME_Status 写 0，保留 PME_Enable | 10 次 1 ms 回读失败后验证回退 D0。保留错误，不能把回退算作深睡 |
+| 唤醒 | D3hot → D0 等 10 ms，读回 Memory Decode 与 Bus Master。训练、Forcewake、GuC、槽位、IRQ、CTM、Gamma、新帧与背光全部恢复 | 拒绝旧帧和旧 stamp。未编程的首帧缺生产者信号时在第二个 VBlank 取消。已编程的面必须先确认硬件恢复 |
+| 合成 | 同一轮 `sleep_d3hot_count`、`wake_d0_count`、`wake_count`、`wake_first_frames` 各增 1。检查 120 Hz、10-bit、首帧 SURFLIVE、旧 SurfaceID 退休和 WindowServer 日志 | 任一漏翻、黑屏、Display not ready、WATCHDOG 或残余引用立即回滚。单独量测 PC3–PC10，不能从 D3hot 推算驻留率 |
+
+`pm_error` 的 0 表示正常，1 为能力链异常，2 为初态异常，3 为入睡超时，
+4 为唤醒或解码失败，5 为回退失败，6 为计算或 DPT 未排空。`flip_cancellations`
+统计取消次数，不计入成功锁存。诊断是发布时的快照，需同一启动周期前后对照。
+`sleep_wake.ready` 仅表示两侧所读计数符合预期。单份快照无法证明真实时间、设备身份、
+链路质量或系统稳定性，`boot_ready` 固定为 false。
+
+## 创建独立 APFS 测试卷前的只读检查
+
+以下命令仅查询。不要复制旧磁盘编号。包生成与签名在上面的离线构建阶段完成。
+若需保留供预检的两份审查包，按 README 的 `XE_REVIEW_DIR="$PWD/build"` 方式生成。
+
+1. 在原系统记录版本、根卷、System/Data 卷组、物理存储和默认启动路径。核对备份能恢复，
+   一次性救援菜单可选原卷。无救援介质、无解锁凭据或卷身份不清时停止。
+
+   ```sh
+   sw_vers -buildVersion
+   diskutil info /
+   diskutil list external physical
+   diskutil apfs list
+   diskutil apfs listVolumeGroups
+   python3 -B scripts/preflight_tier3_volume.py --stage build/review-1
+   ```
+
+2. 在磁盘工具中打开“显示所有设备”，逐层核对外置盘序列号、Physical Store、容器 UUID、
+   卷名和可用空间。默认预检仅报告根容器容量。把下面的 diskN 换成当次确认的外置 APFS
+   **容器**，再运行创建前检查。默认 80 GiB 是规划阈值，另须满足安装器和快照空间要求。
+
+   ```sh
+   diskutil info diskN
+   python3 -B scripts/preflight_tier3_volume.py --stage build/review-1 --container diskN
+   ```
+
+3. 检查 `dry_run=true`、`offline_ok=true`、`errors={}` 与 `checks.apfs` 的容器、容量及物理盘。
+   同盘分区、重复卷名、标识不唯一、空间不足均停止。脚本只检查物理盘是否重叠，外置属性、
+   加密解锁、安装器版本及备份须单独核对。未提供目标时不能据此认定可创建。
+4. **写入边界**。只有机主另行授权后，才由机主在确认的容器上选择“添加 APFS 卷”，命名
+   XeTier3，使用 APFS。禁止抹盘或重新分区。确认摘要仅增加一个卷，内容不符即取消。
+   添加后重新查询 `diskutil apfs list` 和 `diskutil info /Volumes/XeTier3`，确认新 UUID、
+   名称、挂载点、空间和原卷身份。创建前检查会拒绝已存在的 XeTier3，勿重复创建。
+5. 安装前核对完整安装器为 25G342，显示所有目标，只选新卷。安装后重新查询卷组和两个
+   卷的 UUID，核对新 System/Data 成对、与原卷无共享、具备恢复入口。未确认前不得部署。
+   后续首启及回滚沿用下列清单。只读脚本不会执行添加、安装、挂载、修改引导或重启。
 
 ## Tier 3 独立 APFS 卷组首启清单
 
@@ -113,8 +171,8 @@ binding 测试逐键核对 XeGraphicsDiag 12 项与 XeFramebufferDiag 27 项正�
   kmutil showloaded、IORegistry 父链与日志。任何不符都停止进一步负载。
 - [ ] 检查 XeFramebuffer → AGDC → XeFramebufferReady → XeGraphics → XeConnectDisplayV2。
   使用 `ioreg -lw0 -r -c XeGraphics` 和 `ioreg -lw0 -r -c XeFramebuffer` 保存快照。
-  XeGraphicsDiag 12 项检查 step/failure、PCI D0、双 GT、GuC、GGTT、IRQ 和 wake_count。
-  XeFramebufferDiag 27 项检查 step/failure、graphics_bound、GOP 地址/尺寸/步幅、EDID、
+  XeGraphicsDiag 28 项检查 step/failure、PCI D0、双 GT、GuC、GGTT、IRQ 和 wake_count。
+  XeFramebufferDiag 37 项检查 step/failure、graphics_bound、GOP 地址/尺寸/步幅、EDID、
   pipe_active、vbl_enabled、mode_error、AGDC、link_bpc、rgb444。失败或缺键不签收。
 - [ ] 检查 2880×1920、120 Hz、10-bit 链路和扫描面，实测色阶、亮度分档及恢复读数。
   记录 50×120 帧前后 XeCounters，要求零新增漏翻、迟到、未处理色彩、轮询回退及 IRQ 丢失。

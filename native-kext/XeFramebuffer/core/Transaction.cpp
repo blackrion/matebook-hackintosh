@@ -6,6 +6,7 @@ bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_
     if (!activity() || !signalTransactionComplete || active || !sequence || sequence == UINT64_MAX || !pinnedGGTT ||
         (pinnedGGTT & 4095) || uint64_t(pinnedGGTT)+mode.pitch*mode.h > (1ull<<32) ||
         !sync.arm(fence, guard) || !pipe.enqueueFlip(mode, fence, sequence+1)) return false;
+    submittedAt = sequence;
     active = fence;
     tiledDpt = dpt;
     address = pinnedGGTT;
@@ -38,10 +39,18 @@ Panel::Result Transaction::vblank(uint64_t seq, uint64_t ns, bool expired) {
     if (seq <= sequence || ns <= stamp) return R::Fault;
     sequence = seq;
     stamp = ns;
-    auto result = panel.vblank(expired);
+    // A lost producer after resume cannot keep the Family2 event forever.
+    // Two real VBlanks bound the wait. An armed plane still requires hardware
+    // restoration before cancellation, even on timeout.
+    auto age=seq-submittedAt;
+    bool overdue=awaitingFrame && active && age>=2;
+    auto result = panel.vblank(expired || overdue);
+    if (overdue && !programmed && displayed!=address && result==R::Idle) result=R::Restored;
     if (result == R::Latched) { displayed=address; programmed=false; }
     if (result == R::Restored) {
         // The old plane is live again. Never signal the failed frame.
+        awaitingFrame=false;
+        ++cancelled;
         if (pool && !pool->cancel(active)) return R::Fault;
         pool=nullptr;
         sync.cancel();
@@ -56,6 +65,8 @@ Panel::Result Transaction::vblank(uint64_t seq, uint64_t ns, bool expired) {
     active = 0;
     if (pool && !pool->retire(done,displayed)) return R::Fault;
     pool=nullptr;
+    if (awaitingFrame && age==1) ++firstFrames;
+    awaitingFrame=false;
     signalTransactionComplete(context, done);
     return R::Latched;
 }

@@ -69,8 +69,12 @@ bool DisplayPower::setPowerState(unsigned to, Link link) {
     if (to==Sleep) {
         if (!step(Down)) return false;
         state=Sleep;
+        trainedBlank=false;
     } else if (state==Sleep || to==On) {
-        if (!step(Train)) return false;
+        // XeGraphics requests Sleep -> Blank to recover GOP before GuC boot.
+        // Keep that trained link for the immediate Blank -> On transition.
+        if (!trainedBlank && !step(Train)) return false;
+        trainedBlank=to==Blank;
         state=Blank;
         if (to==On) {
             auto old=image.generation;

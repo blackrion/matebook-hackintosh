@@ -68,7 +68,7 @@ bool Graphics::sleep() {
     if (sleeping) return true;
     if (!awake || !lease.onOrdinal || !online) return false;
     if (clients && clients->busy()) return false;
-    sleeping=stop();
+    sleeping=stop() && wake.released();
     return sleeping;
 }
 bool Graphics::resume(const Boot &b, uint64_t root) {

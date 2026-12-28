@@ -241,6 +241,8 @@ static void display() {
     assert(state.submit(&tx,flip) && !state.completed);
     state.cancel();
     assert(!state.signal(&event) && !state.completed);
+    assert(state.submit(&tx,flip) && state.retireCancelled() && state.completed==&tx);
+    assert(!state.transaction && !state.latched && !state.signal(&event) && !state.retireCancelled());
     assert(tx.stats().latched == 1 && !tx.stats().missed && !tx.stats().lateFence);
     irq.rebase();
     r[0x44200]=0x80010000;

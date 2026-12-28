@@ -30,7 +30,7 @@ private:
     PowerImage image{};
     ColorPipeline scratch{}, previous{};
     State state=On;
-    bool blocked=false;
+    bool blocked=false, trainedBlank=false;
     bool staging() const { return state==Blank && !blocked && image.generation; }
 public:
     uint64_t commits=0, failures=0, rollbacks=0;

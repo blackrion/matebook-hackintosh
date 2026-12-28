@@ -17,6 +17,9 @@ namespace xe {
 struct Platform {
     GraphicsDiag *diag=nullptr;
     Routes routes;
+    SleepPCI pm{};
+    bool restoring=false;
+    bool (*transition)(void *,SleepPCI &,PCIState &,bool)=nullptr;
     IOTimerEventSource *timer=nullptr;
     unsigned opening[2]{};
     PowerLease power{};

@@ -68,6 +68,10 @@ class XeFramebuffer final : public IOFramebuffer {
     void report() {
         xe::FrameSnapshot snapshot{diag};
         if (pipe) {
+            snapshot.drains=pipe->drains;
+            snapshot.cancelled=pipe->cancelled;
+            snapshot.firstFrames=pipe->firstFrames;
+            snapshot.pending=!pipe->idle() || complete;
             snapshot.commits=pipe->power.commits;
             snapshot.failures=pipe->power.failures;
             snapshot.rollbacks=pipe->power.rollbacks;
@@ -283,13 +287,34 @@ public:
             return IOFramebuffer::setAttribute(attr,value);
         if (!XE_ALLOW_LIVE_HW_START || !lock || value>2) return kIOReturnBadArgument;
         Guard guard(lock);
-        if (!pipe || !pipe->idle() || complete) return kIOReturnBusy;
+        if (!pipe) return kIOReturnNotReady;
         using Power=xe::DisplayPower;
         auto from=pipe->power.current();
+        // The PCI owner trains into Blank after D0 and enables IRQ before On.
+        // An independently delivered IOFB wake must not access sleeping BARs.
+        if (diag.bound && !diag.vbl && value!=Power::Sleep) {
+            if (value==Power::On) return kIOReturnNotReady;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            auto pci=OSDynamicCast(IOPCIDevice,getProvider());
+            uint8_t cap=0;
+            if (!pci || !pci->findPCICapability(1,&cap) || cap<0x40 || cap>0xf8 || (cap&3) ||
+                (pci->configRead16(cap+4)&3)) return kIOReturnNotReady;
+            auto command=pci->configRead16(4);
+            if (command==0xffff || (command&6)!=6) return kIOReturnNotReady;
+#pragma clang diagnostic pop
+        }
         bool ok=pipe->power.setPowerState(unsigned(value),{this,[](void *p,Power::Step step,xe::PowerImage &image) {
             auto fb=static_cast<XeFramebuffer *>(p);
             if (step==Power::ExitPSR) return fb->pipe->activity();
-            if (step==Power::StopFlips) return fb->pipe->idle();
+            if (step==Power::StopFlips) {
+                if (!fb->pipe->drain([&](unsigned displayed,unsigned armed) {
+                    return fb->modes.boot.present(fb->bar.gsm()) &&
+                        fb->modes.handBack(fb->registers,displayed,armed,[] { IOSleep(1); });
+                })) return false;
+                fb->diag.tileBase=0;
+                return !fb->complete;
+            }
             if (step==Power::Restore) return fb->pipe->activity() && fb->pipe->power.restore(fb->registers);
             if (fb->opened) {
                 if (step==Power::Dark) fb->handleEvent(kIOFBNotifyWillPowerOff);
@@ -314,6 +339,7 @@ public:
         }});
         if (ok && from==Power::Sleep && value!=Power::Sleep) {
             source.rebase();
+            pipe->awaitingFrame=true;
             if (opened) handleEvent(kIOFBNotifyDidWake,reinterpret_cast<void *>(1));
         }
         if (ok && opened && value==Power::On && from!=Power::On) handleEvent(kIOFBNotifyDidPowerOn);
@@ -679,8 +705,12 @@ xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool e
     if (!pipe || !pipe->power.running()) return xe::Panel::Result::Fault;
     auto changes=source.connections();
     auto previous = source.count();
+    bool first=pipe->awaitingFrame;
     auto result = source.handle(registers, *pipe, master, ns, expired);
-    if (result==xe::Panel::Result::Latched) diag.tileBase=pipe->scanout();
+    if (result==xe::Panel::Result::Latched) {
+        diag.tileBase=pipe->scanout();
+        if (first) report();
+    }
     if (changes!=source.connections()) {
         stream={};
         diag.streamConfigured=false;
@@ -688,7 +718,10 @@ xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool e
         hpd.deliver();
     }
     if (previous != source.count()) vbl.deliver();
-    if (result == xe::Panel::Result::Restored) signalTransactionComplete(0);
+    if (result == xe::Panel::Result::Restored) {
+        signalTransactionComplete(0);
+        report();
+    }
     return result;
 }
 

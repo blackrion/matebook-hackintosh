@@ -83,6 +83,8 @@ Phase B13 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动�
     120 与 60 Hz RGB10 接受新 Tile4 提交。Gamma 仅在 Blank 暂存，实际应用依赖面板恢复。
 [ ] 核对 EDO142 EDID、XePanelStep7D55V1 链路所有者、PSR2 退出、暗屏恢复 LUT/CTM、
     新帧锁存与背光顺序。AUX、CR/EQ 和 50 轮睡醒仅仿真。现役服务的 Metal/握手结果不能签收新驱动。
+[ ] 同一轮 sleep_d3hot_count、wake_d0_count、wake_count 和 wake_first_frames 各增一。
+    检查 pm_error=0、flip_pending=0、DPT 引用归零和首个 VBlank 真锁存。PC3–PC10 单独测量。
 [ ] 记录故障计数、真实锁存和唤醒恢复。黑屏、超时、故障增加或回滚失败即停止测试。
 LIST
 (

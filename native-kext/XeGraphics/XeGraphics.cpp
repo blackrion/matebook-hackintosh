@@ -203,6 +203,7 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
     xe::GraphicsDiag diag{};
     void report() {
         xe::GraphicsSnapshot snapshot{diag};
+        if (platform) snapshot.pm=platform->pm;
         if (engine) {
             auto stats=compositor;
             snapshot.faults=stats.faults;
@@ -279,7 +280,7 @@ public:
         platform->timer=timer;
         return true;
     }
-    bool accepting() const { return platform && platform->timer && engine && engine->ready(); }
+    bool accepting() const { return platform && !platform->restoring && platform->timer && engine && engine->ready(); }
     void disconnect() {
         IOTimerEventSource *timer=nullptr;
         {
@@ -382,15 +383,27 @@ public:
         auto &owner=device.owner;
         auto error=[&]() { failed(); return kIOReturnIOError; };
         if (ordinal<platform->power.onOrdinal) {
-            if (engine->clients && engine->clients->busy()) return kIOReturnBusy;
+            if (engine->suspended()) return diag.failure ? kIOReturnIOError : IOPMAckImplied;
             diag.mark(D::Sleep);
+            if (!engine->drain([&] {
+                    if (device.events.clients) device.events.clients(device.events.receiver);
+                },[](unsigned ms){ IOSleep(ms); })) {
+                platform->pm.error=xe::SleepPCI::Drain;
+                return error();
+            }
+            if (!platform->transition || platform->display.fb->setAttribute(kIOPowerAttribute,0)!=kIOReturnSuccess)
+                return error();
             displayStatus(true,false);
             platform->routes.disable(owner.io);
-            if (!engine->sleep()) return error();
+            if (!engine->sleep() || !platform->transition(platform->family.ctx,platform->pm,diag.pci,false))
+                return error();
 
         } else if (engine->suspended()) {
+            platform->restoring=true;
             diag.mark(D::Resume);
             report();
+            if (!platform->transition || !platform->transition(platform->family.ctx,platform->pm,diag.pci,true) ||
+                platform->display.fb->setAttribute(kIOPowerAttribute,1)!=kIOReturnSuccess) return error();
             if (!owner.space->renew() || !engine->resume(owner.boot,owner.space->root())) return error();
             // IRQ handler shares the gate. Consume the new enable ACK here.
             for (unsigned i=0;i<1000 && engine->guc.state()==xe::GuCTransport::enabling;i++) {
@@ -401,12 +414,18 @@ public:
             diag.guc=4;
             diag.mark(D::IRQ);
             if (!platform->routes.enable(owner.io)) { engine->stop(); return error(); }
-            ++diag.wakes;
             diag.mark(D::Resume);
             displayStatus(true,true);
         } else if (!engine->active()) {
             // A failed park/reset must never be acknowledged as a wake.
             return kIOReturnNotReady;
+        }
+        if (ordinal==platform->power.onOrdinal && platform->restoring) {
+            if (!engine->ready() || platform->display.fb->setAttribute(kIOPowerAttribute,2)!=kIOReturnSuccess)
+                return error();
+            ++diag.wakes;
+            platform->restoring=false;
+            diag.mark(D::Resume);
         }
         report();
         return IOPMAckImplied;

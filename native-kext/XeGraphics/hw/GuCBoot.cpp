@@ -174,7 +174,7 @@ bool GuCBoot::stop() {
     for (unsigned i=Count;i>CSS;--i)
         if (!window.change(Slot(i-1),blocks[i-1],false)) unsafe=true;
     io.write(0xcee8,1);
-    if (!wake.release(0)) unsafe=true;
+    if (!wake.release(0) || !wake.released() || !powerWake.released()) unsafe=true;
     clients.park();
     active=false;
     return !unsafe;

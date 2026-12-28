@@ -31,6 +31,8 @@ public:
     unsigned dcRequested() const { return dcRequest; }
     enum class FBC { Active, Blocked10Bit, NeedsValidation };
     FBC compression();
+    // Caller has verified a different, pinned plane through SURFLIVE.
+    void disarm() { pending=restoring=false; }
     bool arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz, unsigned hz=120);
     Result vblank(bool expired);
 };

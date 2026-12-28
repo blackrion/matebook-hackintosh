@@ -56,6 +56,18 @@ struct Modeset {
         if (io.read(frame)!=epoch || !boundary(io,epoch,pause)) return Late;
         return matches(io,mode,pinned) && (!restoreColor || io.read(color)==bootColor) && safe(io) ? Applied : Readback;
     }
+    bool handBack(const XeMMIO &io,unsigned displayed,unsigned armed,void (*pause)()) const {
+        auto known=[&](unsigned value) {
+            return value!=~0u && (value==boot.surface || (displayed && value==displayed) ||
+                                  (armed && value==armed));
+        };
+        if (!boot.linear(1ull<<32) || !safe(io) || !known(io.read(surf)) || !known(io.read(0x701ac)))
+            return false;
+        if (!armed && matches(io,startup())) return true;
+        if (!boundary(io,io.read(frame),pause) || !known(io.read(surf)) || !known(io.read(0x701ac)))
+            return false;
+        return program(io,startup(),pause,0,true)==Applied;
+    }
     Result change(const XeMMIO &io, Scanout from, Scanout to, void (*pause)(), unsigned pinned=0) const {
         if (!to.valid() || !boot.linear(1ull<<32) || !matches(io,from,pinned)) return Unsafe;
         if (from.id==to.id && from.depth==to.depth) return Unchanged;

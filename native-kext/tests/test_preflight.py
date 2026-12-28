@@ -70,6 +70,44 @@ class Preflight(unittest.TestCase):
         self.assertFalse(status(contexts_quarantined=1))
         self.assertFalse(status(compositor_guc_id=0))
 
+    def test_creation_target(self):
+        def container(n, store):
+            return dict(ContainerReference=n, APFSContainerUUID="uuid-"+n, CapacityFree=100, Volumes=[],
+                        PhysicalStores=[dict(DeviceIdentifier=store)])
+        root = dict(APFSContainerReference="disk2", APFSVolumeGroupID="boot-group")
+        target = container("disk4", "disk3s2")
+        def inspect(name):
+            listing = dict(Containers=[container("disk2", "disk0s2"), target])
+            with patch.object(pf, "run", side_effect=[plistlib.dumps(root), plistlib.dumps(listing)]):
+                return pf.space(name)
+        self.assertEqual(inspect("disk4")[:2], ("disk4", 100))
+        for name in ("disk2", "absent", ""):
+            with self.assertRaises(ValueError):
+                inspect(name)
+        target["Volumes"] = [dict(Name="XeTier3")]
+        with self.assertRaises(ValueError):
+            inspect("disk4")
+        target = container("disk4", "disk0s3")
+        with self.assertRaises(ValueError):
+            inspect("disk4")
+
+    def test_sleep_evidence(self):
+        g = dict(failure=0, sleep_d3hot_count=50, wake_d0_count=50, pm_error=0,
+                 pci_pmcsr=8, pci_command=6, wake_count=50)
+        f = dict(failure=0, flip_drains=50, flip_cancellations=50, flip_pending=0,
+                 wake_first_frames=50, pipe_active=1, vbl_enabled=1, refresh_hz=120, bpc=10, mode_error=0)
+        def check(**changes):
+            rows = [plistlib.dumps([{name+"Diag": dict(d, **changes)}])
+                    for name, d in (("XeGraphics", g), ("XeFramebuffer", f))]
+            with patch.object(pf, "run", side_effect=rows):
+                return pf.sleep_status()["ready"]
+        self.assertTrue(check())
+        for key, v in (("pm_error", 3), ("pci_pmcsr", 11), ("wake_d0_count", 49),
+                       ("flip_pending", 1), ("wake_first_frames", 49), ("pci_command", 65535),
+                       ("pipe_active", True), ("mode_error", 1)):
+            self.assertFalse(check(**{key: v}))
+        self.assertFalse(self.audit()["sleep_wake"]["ready"])
+
     def test_wrong_container_has_space(self):
         self.assertIn("apfs", self.audit(free=79)["errors"])
 

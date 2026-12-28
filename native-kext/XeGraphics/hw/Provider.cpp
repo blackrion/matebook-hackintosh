@@ -183,6 +183,15 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         return f.ggtt && f.fence && f.fence>__atomic_load_n(&p.retired,__ATOMIC_ACQUIRE) &&
                f.fence==__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE);
     };
+    out.transition=[](void *ctx,SleepPCI &pm,PCIState &state,bool on) {
+        auto &p=Provider::get(ctx);
+        auto wait=[](unsigned ms){ IOSleep(ms); };
+        if (on) return pm.wake(p.binding.pci,state,wait);
+        ScanoutPin::drop(__atomic_exchange_n(&p.pending,nullptr,__ATOMIC_ACQ_REL));
+        __atomic_store_n(&p.staged,0,__ATOMIC_RELEASE);
+        if (p.pool && p.pool->count()) { pm.error=SleepPCI::Drain; return false; }
+        return pm.park(p.binding.pci,state,wait);
+    };
     out.ranges[0]=p->ranges[0];
     out.ranges[1]=p->ranges[1];
     out.stamps=static_cast<DMAStorage *>(p->owner.boot.stamps().ref)->buffer;

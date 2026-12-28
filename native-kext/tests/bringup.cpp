@@ -3,6 +3,7 @@
 #include "Contexts.inc"
 #include "Batch.inc"
 #include "Dpt.inc"
+#include "DeepIdle.inc"
 static void dirtyIRQ() {
     Sim sim;
     auto &r=sim.regs;
@@ -37,6 +38,7 @@ int main(int argc,char **argv) {
     if (getenv("XE_BATCH_FIXTURES")) { Board batchBoard; batchBoard.run(nullptr,encoded); }
     if (getenv("XE_REFLECTED_FIXTURES")) { Board reflected; reflected.run(nullptr,reflectedBatches); }
     Board admissionBoard; admissionBoard.run(nullptr,batches);
+    Board idle; idle.run(nullptr,deep_idle::run);
     Board provider; provider.run(nullptr,providerHandoff);
     Board sharedBoard; sharedBoard.run(nullptr,handoff);
     Board flips; flips.run(nullptr,isolatedFlips);

@@ -11,7 +11,7 @@ class Transaction {
     Panel panel;
     DisplayPipe pipe;
     DisplayPipeSync sync;
-    uint64_t active = 0, sequence = 0, stamp = 0;
+    uint64_t active = 0, sequence = 0, stamp = 0, submittedAt = 0;
     PanelMode mode{};
     uint32_t address = 0, displayed = 0;
     bool programmed = false, tiledDpt = false;
@@ -19,6 +19,28 @@ class Transaction {
     void (*signalTransactionComplete)(void *, uint64_t);
 public:
     DisplayPower power;
+    unsigned drains=0, cancelled=0, firstFrames=0;
+    bool awaitingFrame=false;
+    // StopFlips runs with admission closed. Never unpin an armed surface
+    // until the owner has positively identified the replacement scanout.
+    template<class Restore> bool drain(Restore restore) {
+        if (!restore(displayed,programmed ? address:0)) return false;
+        if (pool && !pool->cancel(active)) return false;
+        pool=nullptr;
+        panel.disarm();
+        displayed=address=0;
+        programmed=false;
+        pipe={};
+        sync.cancel();
+        awaitingFrame=false;
+        ++drains;
+        if (active) {
+            active=0;
+            ++cancelled;
+            signalTransactionComplete(context,0);
+        }
+        return true;
+    }
     Transaction(XeMMIO io, void *ctx, void (*done)(void *, uint64_t))
         : panel(io), context(ctx), signalTransactionComplete(done) {}
     bool requestIdle(const IdleWindow &w) { return !active && sequence && panel.idle(w); }

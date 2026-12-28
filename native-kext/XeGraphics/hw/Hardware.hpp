@@ -52,6 +52,7 @@ public:
     explicit Forcewake(XeMMIO mmio) : io(mmio) {}
     Forcewake(const Forcewake &) = delete;
     void bind(XeMMIO m) { io=m; }
+    bool released() const { return !refs[0] && !refs[1] && !failed[0] && !failed[1]; }
     bool acquire(unsigned gt);
     bool release(unsigned gt);
 };

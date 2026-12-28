@@ -269,6 +269,7 @@ int main() {
     const Snapshot failedPCI{
         {"step",2},{"failure",2},{"pci_command",0xffff},{"pci_pmcsr_before",0x8103},
         {"pci_pmcsr",0x8103},{"gmd_id",0},{"fw_gt0_ok",0},{"fw_gt1_ok",0},
+        {"sleep_d3hot_count",0},{"wake_d0_count",0},{"pm_error",0},
         {"compositor_faults",0},{"compositor_recoveries",0},{"compositor_rebuilds",0},
         {"context_capacity",0},{"contexts_active",0},{"compositor_guc_id",0},{"contexts_quarantined",0},
         {"contexts_banned",0},{"contexts_restored",0},{"contexts_refused",0},{"context_submissions",0},
@@ -291,6 +292,7 @@ int main() {
     const Snapshot online{
         {"step",9},{"failure",0},{"pci_command",7},{"pci_pmcsr_before",0x8103},
         {"pci_pmcsr",0x8100},{"gmd_id",0x12345678},{"fw_gt0_ok",1},{"fw_gt1_ok",1},
+        {"sleep_d3hot_count",0},{"wake_d0_count",0},{"pm_error",0},
         {"compositor_faults",6},{"compositor_recoveries",4},{"compositor_rebuilds",1},
         {"context_capacity",6},{"contexts_active",3},{"compositor_guc_id",4},{"contexts_quarantined",1},
         {"contexts_banned",2},{"contexts_restored",5},{"contexts_refused",7},{"context_submissions",8000},
@@ -326,6 +328,7 @@ int main() {
         {"refresh_hz",60},{"tile4_base",0x4000000},{"edid_blocks",2},{"agdc_selector",0x989},
         {"agdc_result",0},{"agdc_stream_configured",1},{"agdc_port",1},{"link_bpc",10},
         {"rgb444",1},{"mode_switch_count",8589934592ull},{"mode_switch_ns",123456},
+        {"flip_drains",0},{"flip_cancellations",0},{"wake_first_frames",0},{"flip_pending",0},
         {"color_commits",3},{"color_readback_failures",2},{"color_rollbacks",1},
         {"psr2_exit_timeouts",4},{"fbc_blocks",5},{"psr2_requested",1},
         {"mode_error",0},{"brightness_1024",731},{"vbl_enabled",1},{"pipe_active",1}};
@@ -344,7 +347,7 @@ int main() {
     expected.at("mode_error")=5;
     expected.at("agdc_result")=7;
     assert(fields==expected);
-    puts("Diagnostic serializers: 25/25 graphics + 33/33 framebuffer, online and failure");
+    puts("Diagnostic serializers: 28/28 graphics + 37/37 framebuffer, online and failure");
     assert(xe::validBAR(0x1000000,4096,1<<24,false));
     assert(!xe::validBAR(0x1000000,0,1<<24,false));
     assert(!xe::validBAR(0x1000000,4096,1<<23,false));
