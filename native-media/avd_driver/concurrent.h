@@ -36,28 +36,32 @@ static void *run_lane(void *arg) {
     xe_delete remove = (xe_delete)a->delete_driver;
     void *d = NULL;
     if (g->live) REQUIRE(!a->create_driver(&d, &args));
-    for (unsigned round = 0; round < (g->live ? 10u : 100u); round++) {
+    for (unsigned round = 0; round < (g->live ? 10u : 200u); round++) {
         bool shared = !g->live && round % 2;
         if (shared) d = g->shared;
         else if (!g->live) REQUIRE(!a->create_driver(&d, &args));
-        bool ten = (lane + round) % 2;
+        unsigned route = g->live ? 1 : (lane + round) % 5;
+        bool ten = g->live ? (lane + round) % 2 : route == 2 || (route >= 3 && round % 2);
+        unsigned side = route ? 64 : 16;
+        uint64_t variant = route == 0 ? 0x200 : route == 3 ? XE_AV1_LAYOUT :
+                           route == 4 ? XE_VEBOX_LAYOUT : 0x800;
         IOSurfaceRef s = bi_planar(ten ? 2 : 1);
         CFIndex refs = CFGetRetainCount(s);
         xe_texture tex = {lane + 1, s};
         REQUIRE(!((xe_import)a->allocate_resources)(d, &tex));
-        avd_context_prefix desc = {.kind=1, .variant=0x800, .width=64, .height=64};
+        avd_context_prefix desc = {.kind=1, .variant=variant, .width=side, .height=side};
         void *ptr = &desc, *ctx = NULL;
         avd_pointer_list inputs = {.count=1, .items=&ptr}, contexts = {.count=1, .items=&ctx};
         xe_init init = {&inputs, &ctx};
         REQUIRE(!a->create_contexts(d, &init));
         unsigned tag = 0x100 + 8 * round + 2 * lane;
-        xe_transfer t = {.magic=XE_REPLAY, .engine=lane == 2 ? XE_VEBOX : XE_MFX,
+        xe_transfer t = {.magic=XE_REPLAY, .engine=(g->live ? lane == 2 : route == 4) ? XE_VEBOX : XE_MFX,
                          .instance=2, .signature=tag, .surface=s};
-        avd_command cmd = {.kind=1, .variant=0x800, .context=ctx, .discriminator=XE_REPLAY, .payload=&t};
+        avd_command cmd = {.kind=1, .variant=variant, .context=ctx, .discriminator=XE_REPLAY, .payload=&t};
         void *head = &cmd, *event = NULL;
         avd_pointer_list commands = {.count=1, .items=&head}, outputs = {.count=1, .items=&event};
         REQUIRE(a->schedule(d, &commands, &outputs) == 5 && !event);
-        t.instance = lane == 1;
+        t.instance = lane == 1 && t.engine == XE_MFX;
         size_t size = IOSurfaceGetAllocSize(s);
         uint8_t expected[XE_P010_BYTES];
         REQUIRE(!IOSurfaceLock(s, 0, NULL));
@@ -68,6 +72,12 @@ static void *run_lane(void *arg) {
         rendezvous(g);
         REQUIRE(!a->schedule(d, &commands, &outputs) && event);
         rendezvous(g);
+        if (!g->live) {
+            xe_param count = {.context=ctx, .key=XE_WORD_COUNT};
+            REQUIRE(!((xe_parameter)a->get_context)(d, &count));
+            const unsigned expected_words[] = {314, 221, 221, 325, 44};
+            REQUIRE(count.value == expected_words[route]);
+        }
         avd_status_entry entry = {.event=event, .engine=t.engine, .wait=1};
         avd_status_list list = {.count=1, .items=&entry};
         bool early = !g->live && round % 10 == 0;
@@ -136,5 +146,5 @@ static void concurrent(bool live) {
     for (unsigned i = 0; i < g.lanes; i++) REQUIRE(!pthread_join(threads[i], NULL));
     REQUIRE(!destroy(g.a) && destroy(g.a) == 5);
     REQUIRE(!pthread_cond_destroy(&g.changed) && !pthread_mutex_destroy(&g.mutex));
-    puts(live ? "GT1 concurrent 3x10 PASS" : "offline concurrent 4x100 shared/private PASS");
+    puts(live ? "GT1 concurrent 3x10 PASS" : "offline concurrent 4x200 shared/private AVC Main Main10 AV1 VEBOX PASS");
 }

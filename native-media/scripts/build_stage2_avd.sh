@@ -15,6 +15,7 @@ cc=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
     -framework CoreFoundation -framework IOSurface -framework IOKit)
 printf '%s\n' _AVD_CreateAVDAccelerator _AVD_DestroyAVDAccelerator > "$out/exports"
 for mode in sanitize thread release; do
+    echo "AVD build and test $mode"
     dir=$out/$mode
     bundle=$dir/XeVADriver.bundle
     bin=$bundle/Contents/MacOS/XeVADriver
@@ -22,42 +23,45 @@ for mode in sanitize thread release; do
     opts=(-O2)
     if [[ $mode == sanitize ]]; then opts=(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer); fi
     if [[ $mode == thread ]]; then opts=(-O1 -fsanitize=thread -fno-omit-frame-pointer); fi
+    replay=$dir/replay
+    factory=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
+             -Imatebook14-native/tools/native-bringup/gva-abi "${opts[@]}")
+    "${factory[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" "$src/factory.c" -o "$bin"
+    "${factory[@]}" "$src/test_factory.c" -framework IOKit -o "$dir/factory"
     "${cc[@]}" "${opts[@]}" -bundle -Wl,-exported_symbols_list,"$out/exports" \
-        "$src/driver.c" "$src/transport.c" "${pack[@]}" -o "$bin"
+        "$src/driver.c" "$src/transport.c" "${pack[@]}" -o "$replay"
+    codesign -s - "$replay"
+    codesign --verify --strict "$replay"
     "${cc[@]}" "${opts[@]}" "$src/test_avd_host.c" "${pack[@]}" -o "$dir/host"
-    cat > "$bundle/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>org.hacktion.XeVADriver</string>
-<key>CFBundleName</key><string>XeVADriver</string>
-<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
-<key>CFBundleExecutable</key><string>XeVADriver</string>
-<key>CFBundlePackageType</key><string>BNDL</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
-</dict></plist>
-PLIST
+    cp "$src/Info.plist" "$bundle/Contents/Info.plist"
+    python3 -B native-media/abi/25G342/discovery.py "$bundle"
     plutil -lint "$bundle/Contents/Info.plist"
     if [[ -d $bin.dSYM ]]; then mv "$bin.dSYM" "$dir/"; fi
     codesign -s - "$bundle"
     codesign --verify --strict "$bundle"
     nm -gjU "$bin" | LC_ALL=C sort > "$dir/exports"
     diff -u "$out/exports" "$dir/exports"
+    nm -gjU "$replay" | LC_ALL=C sort | diff -u "$out/exports" -
     if [[ $mode == release ]]; then
+        otool -L "$replay" > "$dir/replay.deps"
+        nm -u "$replay" > "$dir/replay.imports"
         otool -L "$bin" | tee "$dir/deps"
         nm -u "$bin" > "$dir/imports"
-        if tail -n +2 "$dir/deps" | grep -Ev '^[[:space:]]+(/usr/lib/libSystem.B.dylib|/System/Library/Frameworks/(CoreFoundation|IOSurface|IOKit)\.framework/)'; then exit 1; fi
-        if grep -Ei 'libav(codec|util)|ffmpeg|vulkan|libanv|Metal|_MTL|LLVM|GPUCompiler' "$dir/imports"; then exit 1; fi
+        if tail -n +2 "$dir/deps" | grep -Ev '^[[:space:]]+/usr/lib/libSystem.B.dylib '; then exit 1; fi
+        if tail -n +2 "$dir/replay.deps" | grep -Ev '^[[:space:]]+(/usr/lib/libSystem.B.dylib|/System/Library/Frameworks/(CoreFoundation|IOSurface|IOKit)\.framework/)'; then exit 1; fi
+        if grep -Ei 'libav(codec|util)|ffmpeg|vulkan|libanv|Metal|_MTL|LLVM|GPUCompiler' "$dir/imports" "$dir/replay.imports"; then exit 1; fi
     fi
-    "$dir/host" "$bin" | tee "$dir/offline"
+    "$dir/factory" "$bin" | tee "$dir/discovery"
+    "$dir/host" "$replay" | tee "$dir/offline"
 done
-leaks --atExit -- "$dir/host" "$bin" > "$out/leaks"
+leaks --atExit -- "$dir/factory" "$bin" > "$out/factory.leaks"
+grep '0 leaks for 0 total leaked bytes' "$out/factory.leaks"
+leaks --atExit -- "$dir/host" "$replay" > "$out/leaks"
 grep '0 leaks for 0 total leaked bytes' "$out/leaks"
 if [[ ${1:-} == --offline ]]; then exit 0; fi
 python3 -B native-media/scripts/counters.py > "$out/pre-live"
 status=0
-leaks --atExit -- "$dir/host" "$bin" --live | tee "$out/live" || status=$?
+leaks --atExit -- "$dir/host" "$replay" --live | tee "$out/live" || status=$?
 python3 -B native-media/scripts/counters.py | tee "$out/after"
 python3 - "$out" <<'PY'
 import re, sys

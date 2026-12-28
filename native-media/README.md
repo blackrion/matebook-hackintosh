@@ -1,3 +1,16 @@
+# Phase C5 · 普通 AVD 工厂与 B6 离线复验
+
+运行 `native-media/scripts/stage_usb_media.sh`。脚本检查 [Info.plist](avd_driver/Info.plist)、
+签名、依赖、双导出和 B6 的普通输入，输出临时审查目录及 SHA256SUMS。
+[普通工厂](avd_driver/factory.c) 只链接 libSystem，未链接私有回放、设备传输或编解码器。
+[发现契约](abi/25G342/Discovery.md) 说明能力和生命周期边界。
+
+- 普通宿主动态加载已签名 bundle，4 线程各创建销毁 200 个实例，另竞争销毁一个共享实例。
+- 独立回放宿主在共享和独立驱动上进行 4×200 轮 AVC、HEVC Main/Main10、AV1、
+  VEBOX 离线调度，每类 160 轮。片段字数与事件完成只适用于测试镜像。
+- 两组均运行 ASan+UBSan、TSan 和 release leaks。完整 DPB、VT 与逐字对照沿用
+  `verify_stage2l.sh --offline`，按下文设置三个源码路径。未验证系统自动加载或硬件输出。
+
 # Phase C4 · 25G342 系统发现与 PIPE 布局
 
 **Level A，未提交 MFX，Xe 未获系统自动加载验证。** 见

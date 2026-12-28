@@ -3,7 +3,7 @@
 
 **只证实系统的查找逻辑和 ICL 配置。Xe 未被自动加载。** 本机
 `ioreg -r -c IOAccelerator -l -d 1` 返回 NMXAccel，未见 IODVDBundleName、
-IOVARendererID 或 IOGVA 能力。隔离宿主显式加载临时文件，仅证明回放 ABI。
+IOVARendererID 或 IOGVA 能力。隔离宿主显式加载临时文件，只验证发现与工厂生命周期。
 不改系统、不伪装 ICL、不把私有回放标记交给系统。
 
 ## 重现
@@ -88,6 +88,13 @@ int32_t AVD_DestroyAVDAccelerator(avd_table *table);
 |68 / 70 / 78 / 80|设置、读取上下文参数，设置、读取驱动参数|
 
 [ABI 声明与偏移断言](../../../matebook14-native/tools/native-bringup/gva-abi/avd_abi_25g342.h)
-保留未知原型。Xe 仍要求 XE_REPLAY，普通输入返回 5。Xe 的 BNDL 名称与可执行文件
-一致，ID 独立。未把 IORegistry、CM 或 kext 字段塞入 VA plist。后续仍需原生
-accelerator 的真实属性、可接受的 renderer、系统工厂输入及普通进程冷启证据。
+保留未知原型。普通工厂支持 B6 的零保留字段、非空 services 指针和非零 mask。
+不读取服务数组，不取得端口所有权。返回 XeGraphics 的 0x01080001、名称 XeVADriver
+和实例内全零能力前缀。此 ID 是项目约定，尚未证实系统选择该 ID。无已验证的服务绑定，
+创建驱动返回 4，乱序调用返回 5，未知原型槽保持空。销毁后不得再解引用表或能力指针。
+注册表拒绝未登记的地址，裸指针 ABI 无法区别地址复用后的旧指针与新实例。
+
+BNDL 的 Info.plist 保持 B6 固定的 1 / 0.1 元数据，不添加 IORegistry 或 CM 属性。
+审查脚本在临时目录中运行未修改的 B6 验证器，摘要来自待审文件，仅用于复验流程。
+实际发布仍需独立批准摘要和显式启用。系统自动选择、真实服务参数、沙箱冷启动、
+硬件编解码和转换均未验证。独立 replay 测试镜像不进入包内。
