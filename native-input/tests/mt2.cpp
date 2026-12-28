@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
-#include "Parser.hpp"
+#include "Classification.hpp"
 #include "stress.inc"
 
 int main() {
+    classification();
+    filteredStroke();
     palms();
     typingStress();
     stress();

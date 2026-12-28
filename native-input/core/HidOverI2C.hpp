@@ -12,6 +12,9 @@ public:
         bool valid=false, resetDone=false;
         const char *step="cold";
     };
+    struct InputStats {
+        unsigned decodeFailures=0,rawFlags=0,contactXY=0,rawActive=0;
+    } input{};
     void clearDiagnostics() { desc={}; }
     const Descriptor &diagnostics() const { return desc; }
     explicit HidOverI2C(LpssI2C &controller) : bus(controller) {}

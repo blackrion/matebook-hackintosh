@@ -106,7 +106,23 @@ bool HidOverI2C::interrupt() {
         return !unsolicited; // owner releases pre-reset contacts
     }
     size_t payload;
-    return frame(buf,length,payload) && report.decode(buf+2,payload);
+    const bool framed=frame(buf,length,payload);
+    const auto *raw=buf+2;
+    if (framed && raw[0]==4 && payload==30)
+        __atomic_store_n(&input.rawFlags,unsigned(raw[1])|(unsigned(raw[28])<<8)|
+                         (unsigned(raw[29])<<16),__ATOMIC_RELAXED);
+    if (!framed || !report.decode(raw,payload)) {
+        __atomic_add_fetch(&input.decodeFailures,1,__ATOMIC_RELAXED);
+        return false;
+    }
+    for (unsigned i=0;i<report.count;++i) {
+        const auto &c=report.contacts[i];
+        if (!c.tip || !c.confident) continue;
+        __atomic_add_fetch(&input.rawActive,1,__ATOMIC_RELAXED);
+        __atomic_store_n(&input.contactXY,unsigned(c.x)|(unsigned(c.y)<<16),__ATOMIC_RELAXED);
+        break;
+    }
+    return true;
 }
 
 bool HidOverI2C::sleep() {

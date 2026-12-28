@@ -52,7 +52,15 @@ class FLMHLpss : public IOService {
             if (!self->submit(frame.mouse,sizeof frame.mouse)) return false;
             self->deliveredButton=frame.mouse[1];
         }
-        return self->submit(frame.bytes,frame.size);
+        if (!self->submit(frame.bytes,frame.size)) return false;
+        const auto *h=frame.bytes;
+        if (h[16] && (h[23]==3 || h[23]==4)) { // adapter emits touches before lifts
+            __atomic_add_fetch(&self->child->nonempty,1,__ATOMIC_RELAXED);
+            const unsigned meta=unsigned(h[16])|(unsigned(h[22])<<8)|
+                                (unsigned(h[23])<<16)|(unsigned(h[24])<<24);
+            __atomic_store_n(&self->child->lastMeta,meta,__ATOMIC_RELAXED);
+        }
+        return true;
     }
     flmh::Mt2Encoder encoder{{this,report}};
     bool publish() {
@@ -69,6 +77,7 @@ class FLMHLpss : public IOService {
             return fail("HID start");
         }
         child=device;
+        child->input=&session->hid.input;
         child->stats(true);
         child->registerService();
         FLMH_LOG("FLMHTouchpad: streaming, HID registered\n");
@@ -151,6 +160,7 @@ class FLMHLpss : public IOService {
         auto &power=session->power;
         const auto before=power.state();
         power.interrupt(8,now());
+        if (before==State::streaming) inputChanged=true; // include decode failures
         if (power.state()==State::fault) {
             failure="IRQ";
             retryLater();

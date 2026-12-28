@@ -163,7 +163,9 @@ static Bytes packet(unsigned fingers) {
     return b;
 }
 
+#include "Descriptor.inc"
 static void reports() {
+    descriptorLayout();
     Gxtp7863Report r{};
     for (unsigned n=0; n<=5; ++n) {
         auto b=packet(n);
@@ -374,6 +376,10 @@ static void coldBoot() {
     timer->fire();
     assert(pad->diag.at("feature_set_count")=="6" && pad->diag.at("feature_get_count")=="18");
     assert(pad->diag.at("last_feature_id")=="127" && pad->diag.at("input_frames_sent")=="1");
+    assert(pad->diag.at("decode_fail_frames")=="1" && pad->diag.at("nonempty_frames")=="1");
+    assert(pad->diag.at("raw_active_frames")=="1" && pad->diag.at("last_raw_flags")=="1283");
+    assert(pad->diag.at("last_contact_xy")==std::to_string(110u|(120u<<16)));
+    assert(pad->diag.at("last_mt2_meta")==std::to_string(0x02030105));
     s.feed(Bytes(32));
     s.feed(Bytes(descriptor,descriptor+665));
     input({});

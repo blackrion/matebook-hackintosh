@@ -73,13 +73,65 @@ otool -tvV build/MultitouchSupport | less
 |记录偏移|用途和证据|
 |---|---|
 |0、1|0x22cf0f–0x22cf41 对应 ID、阶段。0x22d438–0x22d455 按 1–31 选槽，用 GXTP ID+1。MTGetPathStageName (0x229433) 本机查询 0–7 依次为 NotTracking、StartInRange、HoverInRange、MakeTouch、Touching、BreakTouch、LingerInRange、OutOfRange。选择 3→4→5，随后移除。GXTP 无独立悬停测量。|
-|2、3|0x22cf44–0x22cf51 为 u8、i8，语义未核实。|
+|2、3|0x22cf44–0x22cf51 分别写入 MTContact +0x18 的 u8 身份和 +0x1c 的 i8 手别，见下节。|
 |4–7|0x227319–0x227342 读两个 16 位量，0x22d047–0x22d0aa 有符号扩展、裁剪、除 100 得 mm，并按边界归一化。|
 |8–11|0x22cfb0–0x22d00c 处理有符号速度对。|
 |12–15|0x22d02e–0x22d043 无符号双轴除 100。0x228e9b 读取长轴。|
 |16–17|0x22d011–0x22d029 有符号角度乘 π/32768，0x228e3c 转角度。|
-|18–21|+18 在 0x22cf65–0x22cf79 除 256 写 MTContact+0x30，0x229188 用其判活。+20 为密度通道 (0x2273d6–0x227415)。未证实独立压力标定，不能把 Confidence 当压力。|
+|18–21|+18 在 0x22cf65–0x22cf79 除 256 写 MTContact+0x30，0x229188 将它作为判活的充分条件之一。+20 为密度通道 (0x2273d6–0x227415)。未证实独立压力标定，不能把 Confidence 当压力。|
 
-传感器描述符在 0x218c2a–0x218ca8 读取，0x21a44c–0x21a464、0x21f97d–0x21f9ab 传入初始化。0x21fa5b–0x21fa6f 用 pshuflw 0x72 把末尾四个 i16 重排为右、左、上、下。现役范围 X −7356…7869、Y −174…9956，和物理尺寸分开。项目选择 GXTP X 正向、Y 翻转并四舍五入到这个范围，未核实真机轴向。未测量的触点字段均零。没有合成手势位。
+传感器描述符在 0x218c2a–0x218ca8 读取，0x21a44c–0x21a464、0x21f97d–0x21f9ab 传入初始化。0x21fa5b–0x21fa6f 用 pshuflw 0x72 把末尾四个 i16 重排为右、左、上、下。现役范围 X −7356…7869、Y −174…9956，和物理尺寸分开。项目选择 GXTP X 正向、Y 翻转并四舍五入到这个范围，未核实真机轴向。Boot #4 的未测量字段均为零。Boot #5 的二值代理与速度见下节。没有合成手势位。
 
 tests/mt2.cpp 按加载映像 UUID 和导出符号偏移锁定地址，仅对进程内合成缓冲调用上述路径、触点和鼠标解析函数。比对头、所有记录、阶段和归一化坐标。无设备句柄、注入或驱动调用。该测试不能证明特性握手、连续手势、物理压力或真实加载成功。
+
+## Boot #5 · 身份、运动过滤和轻点强度
+
+以下均为本机 25G342 x86_64。框架地址仍加 0x7ff815000000，插件与 KDK 内核地址均为各自映像偏移。旧驱动在本轮只读快照中已累计 2163 次成功、0 次失败。它没有历史触点记录，不能由 2033 次或 2163 次 handleReport 成功推导出任一非空帧。可复现的是旧编码对**非空移动帧**的系统库行为。
+
+### GXTP7863 原始报告
+
+tests/Descriptor.inc 读取 665 B descriptor.inc 的 HID 短项，按 Usage Page、Usage、Report Size/Count 和 Input 属性展开，再按描述符写位并交给生产解码器。去掉 I²C 两字节长度后，ID 4 占字节 0。五个槽的起始位 B = 8 + 40 × i（i = 0..4）。
+
+|含 ID 的位偏移|宽度|Usage 与意义|
+|---|---:|---|
+|B、B+1|各 1|0x0d:47 Confidence、0x0d:42 Tip Switch|
+|B+2、B+4|2、4|常量填充、0x0d:51 Contact Identifier 0..15|
+|B+8、B+24|各 16|0x01:30 X 0..3684、0x01:31 Y 0..2176，小端|
+|208|16|0x0d:56 Scan Time，字节 26..27，100 µs|
+|224|8|0x0d:54 Contact Count，字节 28，逻辑上限 127，本报告实际仅五槽|
+|232、233|1、7|0x09:01 Button 1、常量填充，字节 29|
+
+Gxtp7863Report::decode 的位序与上述布局一致。count 是报告槽数，不能直接当成有效接触数。MtAdapter 要求 tip 且 confident，过滤面积 ≥300 mm²（本描述符没有面积字段，默认 0），新触点还受 250 ms 打字窗口和边缘 2 mm 内移动不足 1 mm 的限制。MT2 模式允许空帧，发送成功计数还包括鼠标边沿。未改动这些策略。
+
+### 从报告到插件
+
+* 复核 KDK AppleMultitouchDriver 的 0xfcb0–0xfcf5，0x44−0x28 命中 0x100010038000203 位图的 bit 28。0x34d2 进入 enqueueData，0x956e 经队列虚表 +0x130 转发。没有在这条内核转发分支发现按手指身份筛选。
+* 框架解析头的字段见上表。0x22282e–0x22283b 对时间倒退重置算法，相等可通过。0x2271f4–0x227206 复制 +8..11 到解析对象 +0x49..4c，按 +10 低两位选择 6/8/12/16，另提取 bit 2/3/7。+11 bit 1 置位会跳过 0x22d064 的裁剪。当前头除 ID、序号、长度、版本、时间、数量和步长外保持 0。0x22d392 空帧跳到清理，0x22d3a9、0x22d3e4 区分精确记录，普通路径在 0x22d421–0x22d455 检查算法状态并选槽。0x22d531 清旧路径，0x22d54e 转 MTAlg_IssueContactFrameCallbacks。
+* 0x22901d–0x22909b 要求设备非空、+0x1b0 启用，MTGetPathFrame 返回正数或设备 +0x778 为正才遍历非空回调。0x229112–0x229127 的内联收集允许 size > 0 或阶段 1..7，独立 MTContact_isActive 在 0x229184–0x2291a2 允许 size > 0 或阶段 1..6。两者均放行旧 3/4/5。
+* 对 MTDeviceCreateList 中 ID 339738624 只读查询得到 parser type 1000、options 0x27、MTAlg_AlwaysNeedsVelocityCalculated=false（0x228cd6 读设备 +0x82）。插件 0x1750–0x179b、0x1830–0x183e 选 1000 的 MTTrackpadHIDManager，1001 才用 embedded。0x24fc9–0x24fd6 注册 forwardContactFrame，0x25064、0x29aa2 经虚表 +0xe0、+0xe8 进入处理。0x2c435–0x2c478 丢弃时间和帧号同时重复的帧，manager +0x89 非零也返回。0x2c4e9–0x2c51d 要求 +0x160 parser 存在且 +0xe8 为零。
+* MTParser::handleContactFrame 在 0x5b30、0x5b4c、0x5bec、0x5c13 依次解包、统计、计算运动、建事件集合。0x3f0f6–0x3f142 要求非负 ID 小于路径数组长度，路径步长 0x258。0xcbc7–0xcc31 保存上帧到路径 +0x78，复制当前 96 B 到 +0x18。0x515b–0x51c6、0x5359–0x5367 只统计 ID 与槽号相符的 1..31 且阶段 >0，3/4 算接触。未通过 isFingerOrRestingContact 且非 stylus（0xd4dc 检查路径 +0x6d bit 4）进入 0x5330–0x534f 的非手指分支。
+
+### 可分离的拒绝条件
+
+1. **身份为零**。0x227300–0x22730e 和 0x22cf44–0x22cf51 将记录 +2/+3 分别送入 MTContact +0x18/+0x1c，落到路径 +0x30/+0x34。0xd494 与 0xd518 用无符号 identity−1 < 5 判手指，阶段 7 改读上一帧 +0x90。isFingerContact 还要求 +0x245 为零。0xd606 把 0 判为 unidentified，0xd4f8 判 1 为拇指，0xd548 判 6..11 为掌，0xd56c 判 6/7 为掌根。+3 在 0x885f–0x886b 按 −1/+1 分手统计，0xd892 比较手别变化。未知手别保持 0。GXTP 无解剖标签，按 2、3、4、5、1 分配，先保留存续 ID，再复用释放的标签。抬起保留原标签，提交失败不更新映射和位置。第五指作为拇指只是策略。
+2. **零速度**。0x22d497–0x22d4ba 仅当解析对象 +0xa 非零或设备要求时调用 0x22cda6 重算。0x22cfb0–0x22d00c 将有符号 +8/+10 除以 8 写 +0x4c/+0x50，再按边界换算为 +0x28/+0x2c 的归一化速度。0x34352 初始化的参数 +0x50 在 type 1000 为 1。filterContactForScreenUI 在 0xf3b4–0xf43f 检查路径 +0x40/+0x44 双零，命中则跳到 0xf6eb，在 0xf796–0xf799 清 +0x1c0 位移。正常差分在 0xfb55–0xfb72。编码器用已交付坐标差 ×800 / 100 µs tick 差，饱和到 i16，Y 已翻转。首次、抬起、零间隔和 ≥100 ms 置零。
+3. **size 与范围变化**。0xd838–0xd881 对路径 +0x48 和上帧 +0xa8 的零与正值转换设置掩码 1。0xd8fb–0xd954 按阶段变化设置 2，0xd958–0xd990 要求 +0x170 或 +0x171 有效且量化位置改变才设置 4。computeZSignalInstability 在 0xdbd4–0xdbeb、0xdc59–0xdc9e 对两帧 size 最大值 ≤0 返回 1.0。采用 +18 原始值 256/0 表示接触/抬起。+12/+14 半轴、+16 角度没有测量，保持零。0x228df3–0x228e31 的偏心率函数有小半轴保护。未证实这些字段有统一正值要求。
+4. **点击与轻点**。0xd68a–0xd6fc 的 isValidClickSource 对 1..5 或 14 要求阶段 3/4，12/13 另受路径 +0x118 的边缘位约束，0 失败。机械边沿沿用 ID 2。0x22cf7e–0x22cfac 将 +20 除 256 写 MTContact +0x5c。0x526e、0x52a0、0x52e5 将路径 +0x74 的值送给手指统计，0x4cc8–0x4cd0、0x4dad–0x4dbc 对非静置接触更新 +0xcc 峰值。0x389ae–0x389b8、0x3472c–0x34734 从 0x49d40 初始化阈值。tapHasValidTimingAndStrength 的 0x38e06–0x38e15 要求峰值 **>0.6**。+20 采用最小通过值 154，抬起为 0。二值 size 和 density 都是接触代理，不是力测量。0x22cf54 将扩展记录 +26 写入 +0x34，本 22 B 格式不提供，未确认 zTotal 命名或 Force Touch 标定。
+5. **事件生成**。0x364f–0x3675 对候选路径要求 3/4 且 isFingerContact，0x36db–0x373b 加权汇总位移与速度。0x6013–0x6066 对双零位移跳过 Translation 子事件，0x60b0 创建 Velocity，0x64de 创建带质量字段的 Finger 事件。0x2c55b、0x2c57b 经虚表提交非空结果。dispatchPointingEvent 在 0x1fb5b–0x1fb93 对位移和附加参数全零且对应按钮状态未变时返回，否则 0x1fbe5 创建 RelativePointer，非空才在 0x1fbfd 派发。
+6. **手势另有状态条件**。0x38b34 无匹配组合不选择轻点。0x38e29–0x38f6e 还检查时间、历史手指计数、已有组合和运动上限，0x38d28–0x38d64 可因运动过量取消。0x38adf–0x38b12 结束旧滑动组合，存在新组合才开始积分。0x39813–0x39833 按活动组合继续积分。0x338d–0x33a6 的中央指缩放旋转分支要求手指且计数至少 3。0x1fc3e–0x1fca0 要求 dispatcher +0x22c 启用，额外分支还要求 +0x224，按滚动阶段及三轴是否全零查表，0x1fdea 创建 Scroll 事件。以上是已定位分支，未穷举偏好设置、所有组合及动量状态。
+
+### 离线对照与下一次启动的观测
+
+tests/Classification.hpp 对两个加载映像均校验 UUID 和锚点。使用真实二进制解析、转换、插件构造器、updateCurPrevContactsWith、位置过滤、事件掩码和 extractFastestFingerTranslation。固定 type 1000、options 0x27、测试平面 1522.5 × 1013、单候选槽、无额外分区和指尖补偿。24 帧，每 8 ms 向右 36 个 GXTP 单位。以下为过滤后累计 X，单位为测试平面像素。
+
+|编码|移动掩码次数|累计 X|
+|---|---:|---:|
+|旧编码|0|0|
+|仅清身份|23|0|
+|仅清速度|0|0|
+|仅清 size|23|156.20|
+|新编码|23|333.53|
+
+单独固定轻点计时与位移，将转换后的单触点密度作为峰值，真实强度函数拒绝 0、153，通过 154。另有 12000 帧 33345 条路径逐条通过真实 isFingerContact，含释放身份检查。测试未连接 WindowServer，未派发系统输入，不证明 Boot #4 原始帧非空、唯一故障或 Boot #5 实机体验。
+
+FLMHStats 的新计数在热路径仅用原子整数。raw_active_frames 计成功解码且有 Confidence 和 Tip 同时为真的报告，decode_fail_frames 含非 ID 4 和无效传输长度，不含 RESET 或总线错误。nonempty_frames 计成功送出且至少一个 3/4 的 0x44，不计纯释放或鼠标边沿。按低字节到高字节，last_raw_flags 为最近完整 ID 4 的首槽标志、count、按钮字节；last_mt2_meta 为最近有效输出的路径总数（含释放）、首路径 ID、阶段、身份。last_contact_xy 的低/高 16 位为最近有效原始触点 X/Y。快照各自更新，不能当成同一帧。若 raw_active_frames 增长而 nonempty_frames 不增长，检查打字抑制、边缘等待、面积和投递失败；两者都不增长时先查原始标志和解码失败。

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#pragma once
 #include "../core/Mt2Report.hpp"
 #include <cassert>
 #include <cstdio>
@@ -9,18 +10,12 @@
 using namespace flmh;
 
 // Local parser only. No device creation, callbacks, IOService or frame injection.
-static uint8_t *framework() {
-    void *lib=dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport",
-                     RTLD_LOCAL|RTLD_NOW);
-    assert(lib);
+static uint8_t *imageBase(void *anchor,unsigned offset,const uint8_t (&uuid)[16]) {
     Dl_info info{};
-    auto *anchor=dlsym(lib,"MTGetPathStageName");
     assert(anchor && dladdr(anchor,&info));
     auto *base=static_cast<uint8_t *>(info.dli_fbase);
     const auto *header=reinterpret_cast<const mach_header_64 *>(base);
-    assert(header->magic==MH_MAGIC_64 && anchor==base+0x13433);
-    const uint8_t uuid[]={0x08,0x88,0xd0,0xf6,0x4d,0x57,0x3d,0x4a,
-                          0x90,0xbf,0x32,0x76,0x62,0xe6,0x32,0xea};
+    assert(header->magic==MH_MAGIC_64 && anchor==base+offset);
     auto *p=base+sizeof(*header);
     for (unsigned i=0;i<header->ncmds;i++) {
         const auto *cmd=reinterpret_cast<const load_command *>(p);
@@ -31,6 +26,15 @@ static uint8_t *framework() {
         p+=cmd->cmdsize;
     }
     assert(false);
+}
+
+static uint8_t *framework() {
+    void *lib=dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport",
+                     RTLD_LOCAL|RTLD_NOW);
+    assert(lib);
+    const uint8_t uuid[]={0x08,0x88,0xd0,0xf6,0x4d,0x57,0x3d,0x4a,
+                          0x90,0xbf,0x32,0x76,0x62,0xe6,0x32,0xea};
+    return imageBase(dlsym(lib,"MTGetPathStageName"),0x13433,uuid);
 }
 
 static uint32_t read32(const uint8_t *p) {
@@ -52,6 +56,7 @@ struct Capture {
     Mt2Report last{};
     bool accept=true;
     unsigned frames=0;
+    void (*checkContact)(const uint8_t *)=nullptr;
     static bool emit(void *ctx,const Mt2Report &r) {
         auto &self=*static_cast<Capture *>(ctx);
         if (!self.accept) return false;
@@ -77,6 +82,14 @@ struct Capture {
             alignas(16) uint8_t contact[96]{};
             convert(edges,contact,record,123,0,0.5);
             assert(read32(contact+16)==wire[0] && read32(contact+20)==wire[1]);
+            assert(read32(contact+24)==wire[2] && wire[2]>=1 && wire[2]<=5);
+            float density,velocity[2];
+            memcpy(&density,contact+0x5c,4);
+            memcpy(velocity,contact+0x4c,8);
+            assert(density==(wire[1]==5 ? 0.f : 154.f/256));
+            assert(velocity[0]==int16_t(le16(wire+8))/8.f);
+            assert(velocity[1]==int16_t(le16(wire+10))/8.f);
+            if (self.checkContact) self.checkContact(contact);
             float xy[2];
             memcpy(xy,contact+32,sizeof xy);
             assert(xy[0]==(int16_t(le16(wire+4))+7356)/15225.f);

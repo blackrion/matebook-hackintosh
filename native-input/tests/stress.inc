@@ -39,6 +39,8 @@ static void stress() {
     Capture log;
     Mt2Encoder encoder({&log,Capture::emit});
     MtAdapter adapter(encoder.sink());
+    log.checkContact=checkFinger;
+    uint8_t labels[16]{};
     unsigned seed=0x7863;
     auto random=[&] { seed=1664525u*seed+1013904223u; return seed; };
     auto put=[](uint8_t *p,unsigned v) {p[0]=uint8_t(v);p[1]=uint8_t(v>>8);};
@@ -86,6 +88,7 @@ static void stress() {
         assert(f.mouse[1]==click && f.buttonChanged==(click!=button));
         button=click;
         assert(read32(f.bytes+4)==6550+8*k);
+        unsigned used=0;
         bool seen[16]{};
         for (unsigned i=0;i<f.bytes[16];i++) {
             auto *p=f.bytes+22+22*i;
@@ -95,6 +98,12 @@ static void stress() {
             auto pos=expected[id].down ? expected[id] : prior[id];
             assert(pos.down && p[1]==(expected[id].down ? prior[id].down ? 4 : 3 : 5));
             assert(int16_t(le16(p+4))==pos.x && int16_t(le16(p+6))==pos.y);
+            if (prior[id].down) assert(labels[id]==p[2]);
+            if (expected[id].down) {
+                assert(!(used&(1u<<p[2])));
+                used|=1u<<p[2];
+                labels[id]=p[2];
+            }
             ++paths;
         }
         for (unsigned i=0;i<16;i++) {
@@ -115,7 +124,7 @@ static void stress() {
         assert(!decode(r,b,size) && r.scan==before.scan && r.active==before.active &&
                r.count==before.count && r.click==before.click && log.frames==k+1);
     }
-    std::printf("PASS Apple MT2 + ID2 12000/12000 frames, %u paths, 12000 malformed rejected\n",paths);
+    std::printf("PASS Apple MT2 + ID2 12000/12000 frames, %u paths passed MultitouchHID isFingerContact, 12000 malformed rejected\n",paths);
 }
 
 #include "../keyboard/Set1.hpp"

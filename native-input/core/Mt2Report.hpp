@@ -21,6 +21,8 @@ class Mt2Encoder {
     uint16_t scan=0;
     uint8_t sequence=0, fraction=0;
     uint64_t lastUs=0;
+    struct Path { int16_t x,y; uint8_t identity; };
+    Path previous[17]{}; // GXTP path ID + 1, committed after delivery
     bool initialized=false;
     bool encode(const Collection &);
 public:
