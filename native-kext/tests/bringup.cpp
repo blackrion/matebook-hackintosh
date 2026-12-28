@@ -4,6 +4,35 @@
 #include "Batch.inc"
 #include "Dpt.inc"
 #include "DeepIdle.inc"
+static void coldGsm() {
+    constexpr unsigned n=GsmScan::pages;
+    constexpr uint64_t gop=0x800000;
+    std::vector<uint64_t> p(n+16);
+    GsmScan scan;
+    auto safe=[&] {
+        scan.sample(p.data(),0x400000);
+        return scan.acceptable(p[0],gop);
+    };
+    assert(safe());
+    for (auto &v:p) v=0x5000002;
+    assert(safe());
+    for (auto &v:p) v=gop+GOP::bytes-page+2;
+    assert(!safe());
+    for (auto &v:p) v=pte(0x3000000,3);
+    assert(!safe() && scan.validPresent==n);
+    for (unsigned i=0;i<n;++i) p[i]=i<n/2 ? 1ull<<54 : 0;
+    assert(!safe() && scan.invalidHigh==n/2);
+    p[n/2]=1ull<<63;
+    assert(safe());
+    p[n-1]=1ull<<55;
+    p[15]=0x3000003;
+    assert(!safe() && scan.validPresent==1 && scan.invalidHigh>n/2);
+    scan.advance(p.data());
+    GsmScan fresh;
+    fresh.sample(p.data()+16,0x410000);
+    assert(scan.base==fresh.base && scan.invalidHigh==fresh.invalidHigh &&
+           scan.validPresent==fresh.validPresent && scan.changes==fresh.changes);
+}
 static void dirtyIRQ() {
     Sim sim;
     auto &r=sim.regs;
@@ -21,6 +50,7 @@ static void dirtyIRQ() {
     assert(!r[0x44408] && !r[0x44418] && (r[0x44404]&1) && (r[0x44414]&1));
     assert((r[0x1900e8]&0x80008000)==0x80008000 && (r[0x190090]&0x10000));
     assert(routes.enable(sim.io()) && routes.enabled() && !routes.enable(sim.io()));
+    assert(routes.last.reg==0x190008 && routes.last.value==0x80000000);
     routes.disable(sim.io());
     assert(!routes.enabled());
     assert(r[0x190008]==0x80000000 && !r[0x1900e8] && !r[0x44404]);
@@ -28,11 +58,14 @@ static void dirtyIRQ() {
     r[0x190018]=1;
     r[0x190060]=0;
     assert(!routes.prepare(sim.io()) && r[0x190018]==1 && !r[0x190008]);
+    assert(routes.last.reg==0x190060 && !routes.last.value);
     r[0x190060]=0x80020001; // foreign engine must remain untouched
     assert(!routes.prepare(sim.io()) && r[0x190060]==0x80020001 && r[0x190018]==1);
+    assert(routes.last.reg==0x190060 && routes.last.value==0x80020001);
 }
 
 int main(int argc,char **argv) {
+    coldGsm();
     dirtyIRQ();
     layouts();
     poolLimits();
@@ -75,6 +108,13 @@ int main(int argc,char **argv) {
     assert(!tile4(storage,pix,11520));
     Board b;
     Block block{&b,nullptr,4096,8192};
+    assert(b.w.change(MediaCT,block,true));
+    auto media=b.w.gsm+offset[MediaCT]/page;
+    assert(media[0]==pte(block.pa,2));
+    media[1]=pte(block.pa+page,3);
+    assert(!b.w.change(MediaCT,block,false) && media[0]==pte(block.pa,2));
+    media[1]=pte(block.pa+page,2);
+    assert(b.w.change(MediaCT,block,false) && !media[0] && !media[1]);
     b.w.gsm[1]=1;
     assert(!b.w.change(CSS,block,true) && !b.w.gsm[0]);
     b.w.gsm[1]=0;
@@ -130,10 +170,14 @@ int main(int argc,char **argv) {
     huawei.huawei=true;
     huawei.run(argc>1?argv[1]:nullptr,[](Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         assert(gpu.ready() && board.firmware.stride==0x3a7400b4);
+        assert(board.diag.ggtt && board.diag.ggttBase==board.w.base && board.diag.invalidHigh==GsmScan::pages);
+        assert(board.diag.gt[0].size==0x7f3001 && board.diag.gt[1].offset==0x100003);
+        assert(board.diag.gt[0].status==0xf000 && board.diag.gt[1].status==0xf000);
+        for (auto r:board.writes) assert(r!=0xc050 && r!=0xc340 && r!=0x38c050 && r!=0x38c340);
         assert(board.execute(gpu,*owner.space,1)==1);
         assert(board.regs[0x60420]==1u<<31 && board.regs[0x60400]==0x8a000006);
     });
-    puts("Huawei Boot #2 GOP8 simulation: stride 0x3a7400b4 -> 180, 5400 pages at 0xfea00000 -> 0x4000800000, fixed RR, BGRA8 Tile4 latch + handback");
+    puts("Huawei Boot #2 GOP8 + Boot #3 cold GSM simulation, BIOS-locked 8 MiB GT0/GT1: stride 0x3a7400b4 -> 180, 5400 pages at 0xfea00000 -> 0x4000800000, fixed RR, BGRA8 Tile4 latch + handback");
     b.run(argc>1?argv[1]:nullptr);
     puts("7D55 simulated GOP/GT0+GT1/SLPC/IRQ/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 30 reboots of GuC, 29 startup/stop faults + IRQ timeout, 0 live blocks");
 }

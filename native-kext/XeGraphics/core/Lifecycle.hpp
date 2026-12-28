@@ -37,6 +37,7 @@ struct PowerLease {
     bool (*restoreMedia)(void *);
     unsigned onOrdinal;
 };
+struct GraphicsDiag;
 class Graphics {
     Recovery recovery;
     uint64_t client;
@@ -86,7 +87,7 @@ public:
     bool resume(const Boot &, uint64_t root);
     bool suspended() const { return sleeping; }
     bool active() const { return awake; }
-    bool start(const Boot &);
+    bool start(const Boot &, GraphicsDiag *diag=nullptr);
     bool stop();
     bool ready() const { return awake && (!lease.onOrdinal || online) && guc.state() == GuCTransport::ready; }
 };

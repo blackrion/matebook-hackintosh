@@ -19,12 +19,13 @@ struct DMAStorage {
         if (command) command->release();
         if (buffer) buffer->release();
     }
-    static Block allocate(unsigned bytes) {
+    static Block allocate(unsigned bytes,bool uncached=false) {
         if (!bytes || (bytes & 4095)) return {};
         auto s = new DMAStorage;
         if (!s) return {};
         s->buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-            kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous |
+            (uncached ? kIOMapInhibitCache : 0),
             bytes, 0x3ffffffff000ULL);
         if (!s->buffer) { delete s; return {}; }
         auto cpu = s->buffer->getBytesNoCopy();

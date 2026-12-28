@@ -14,16 +14,25 @@ class Routes {
     unsigned count=0;
     uint32_t previous=0;
     bool armed=false;
-    static bool drain(XeMMIO io,unsigned n) {
+    // Keep the last startup read across rollback. A foreign identity or a
+    // failed mask readback must stay visible after restoring firmware state.
+    uint32_t sample(XeMMIO io,uint32_t reg) {
+        last={reg,io.read(reg)};
+        return last.value;
+    }
+    bool drain(XeMMIO io,unsigned n) {
         constexpr uint32_t valid=1u<<31;
         for (unsigned off=0;off<=4;off+=4) {
-            auto pending=io.read(0x190018+off);
+            auto pending=sample(io,0x190018+off);
             if (pending==~0u) return false;
             while (pending) {
                 uint32_t bit=pending&-pending;
                 io.write(0x190070+off,bit);
-                if (!io.poll(0x190060+off,valid,valid,100)) return false;
-                auto id=io.read(0x190060+off);
+                if (!io.poll(0x190060+off,valid,valid,100)) {
+                    sample(io,0x190060+off);
+                    return false;
+                }
+                auto id=sample(io,0x190060+off);
                 auto cls=(id>>16)&7, instance=(id>>20)&63;
                 // Only RCS0/BCS0/CCS0 user and the two GuC identities belong to us.
                 if (id==~0u || !(id&valid) ||
@@ -33,43 +42,46 @@ class Routes {
                 io.write(0x190018+off,bit);
                 pending&=~bit;
             }
-            if (io.read(0x190018+off)) return false;
+            if (sample(io,0x190018+off)) return false;
         }
         for (unsigned r=0x44408;r<=(n==12?0x44418u:0x44408u);r+=16) {
             // Display IIR queues two edges. Never acknowledge unrelated bits.
             for (unsigned i=0;i<2;++i) {
-                auto pending=io.read(r);
+                auto pending=sample(io,r);
                 if (pending&~1u) return false;
                 if (!pending) break;
                 io.write(r,1);
             }
-            if (io.read(r)) return false;
+            if (sample(io,r)) return false;
         }
-        auto master=io.read(0x190010);
+        auto master=sample(io,0x190010);
         if (master&~0x10003u) return false;
         if (master) io.write(0x190010,master);
-        if (io.read(0x190008)&1) io.write(0x190008,1);
-        return !io.read(0x190010) && !io.read(0x190008);
+        if (sample(io,0x190008)&1) io.write(0x190008,1);
+        return !sample(io,0x190010) && !sample(io,0x190008);
     }
 public:
+    struct Readback { uint32_t reg=0, value=0; } last;
     bool enabled() const { return armed; }
     bool prepare(XeMMIO io) {
         if (count) return false;
-        auto tile=io.read(0x190008), conf=io.read(0x71008);
-        if (tile==~0u || conf==~0u) return false;
+        auto tile=sample(io,0x190008);
+        if (tile==~0u) return false;
+        auto conf=sample(io,0x71008);
+        if (conf==~0u) return false;
         previous=tile&(1u<<31);
         io.write(0x190008,0);
-        if (io.read(0x190008)>>31) return false;
+        if (sample(io,0x190008)>>31) return false;
         auto n=(conf>>30)==3?12u:10u;
         while (count<n) {
             auto &f=fields[count];
-            auto v=io.read(f.reg);
+            auto v=sample(io,f.reg);
             if (v==~0u && f.value) { restore(io); return false; }
             f.saved=v&f.bits;
             ++count;
             const auto masked=f.bits^f.value;
             io.write(f.reg,(v&~f.bits)|masked);
-            if ((io.read(f.reg)&f.bits)!=masked) { restore(io); return false; }
+            if ((sample(io,f.reg)&f.bits)!=masked) { restore(io); return false; }
         }
         if (!drain(io,n)) { restore(io); return false; }
         return true;
@@ -78,13 +90,13 @@ public:
         if (armed || (!count && !prepare(io))) return false;
         for (unsigned i=0;i<count;++i) {
             auto &f=fields[i];
-            auto v=io.read(f.reg);
+            auto v=sample(io,f.reg);
             if (v==~0u && f.value) { restore(io); return false; }
             io.write(f.reg,(v&~f.bits)|f.value);
-            if ((io.read(f.reg)&f.bits)!=f.value) { restore(io); return false; }
+            if ((sample(io,f.reg)&f.bits)!=f.value) { restore(io); return false; }
         }
         io.write(0x190008,1u<<31);
-        auto t=io.read(0x190008);
+        auto t=sample(io,0x190008);
         if (t==~0u || !(t>>31)) { restore(io); return false; }
         armed=true;
         return true;

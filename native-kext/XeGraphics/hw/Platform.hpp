@@ -16,6 +16,9 @@ namespace xe {
 // internally. No registry data is interpreted as pointers.
 struct Platform {
     GraphicsDiag *diag=nullptr;
+    // Keep runtime counters in the lease to leave XeGraphics at 0x1070.
+    Recovery::Stats compositor{};
+    uint64_t timeouts=0;
     Routes routes;
     SleepPCI pm{};
     bool restoring=false;

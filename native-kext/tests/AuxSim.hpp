@@ -11,7 +11,7 @@ struct AuxSim {
     uint8_t edid[256] = {};
     unsigned ramp[5] = {}, steps = 0;
     uint8_t dp[2048] = {}, offset = 0;
-    unsigned nackAt = 0, stops = 0, defer = 0, reply = 0, calls = 0, phase = 0, cr = 0, eq = 0;
+    unsigned corruptAt = 0, nackAt = 0, stops = 0, defer = 0, reply = 0, calls = 0, phase = 0, cr = 0, eq = 0;
     bool stuck = false, timeout = false, shortRead = false, fail = false;
     static uint32_t load(void *p, uint32_t reg) {
         auto &s = *static_cast<AuxSim *>(p);
@@ -61,7 +61,11 @@ struct AuxSim {
             assert(a + n <= sizeof(s.dp));
             if (op == 8) {
                 memcpy(s.dp + a, tx + 4, n);
-                if (a == 0x722 && s.steps < 5) s.ramp[s.steps++] = 256u * tx[4] + tx[5];
+                if (a == 0x722 && s.steps < 5) s.ramp[s.steps++] = n==1 ? tx[4] : 256u * tx[4] + tx[5];
+                if (a == 0x354) {
+                    assert(n==4 && !tx[6] && !tx[7]);
+                    if (s.steps<5) s.ramp[s.steps++]=tx[4]+256u*tx[5];
+                }
             } else {
                 assert(op == 9);
                 if (a == 0x202 && s.phase) {
@@ -73,6 +77,7 @@ struct AuxSim {
                 }
                 if (!s.shortRead) {
                     memcpy(rx + 1, s.dp + a, n);
+                    if (s.calls==s.corruptAt) rx[1]^=1;
                     count += n;
                 }
             }

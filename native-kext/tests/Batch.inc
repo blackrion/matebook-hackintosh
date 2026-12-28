@@ -95,7 +95,7 @@ static void handoff(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
     b.stalledID=Contexts::first+1;
     assert(bad.dispatchBatch(gpu,&hang,1,&compute,compute.bytes,nullptr,stageBatch));
     auto ring=[&](unsigned lane,unsigned back) {
-        auto base=static_cast<uint32_t *>(b.allocs[11].cpu)+page+lane*Contexts::stride/4;
+        auto base=static_cast<uint32_t *>(b.allocs[11].cpu)+page/2+lane*Contexts::stride/4;
         return base+((gpu.clients->slots[lane].tail+ringBytes-back)%ringBytes)/4;
     };
     b.deferWrites=true;
@@ -258,7 +258,7 @@ static void encoded(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
         }
         assert(submit(bindings));
         auto &slot=gpu.clients->slots[as.lane];
-        auto ring=static_cast<uint32_t *>(b.allocs[11].cpu)+page+as.lane*Contexts::stride/4;
+        auto ring=static_cast<uint32_t *>(b.allocs[11].cpu)+page/2+as.lane*Contexts::stride/4;
         unsigned size=((n-1+7)&~7u)*4;
         auto start=(slot.tail+ringBytes-size-32)%ringBytes;
         assert(!memcmp(ring+start/4,good.words,(n-1)*4));
@@ -393,7 +393,7 @@ static void reflectedBatches(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
         }
         assert(submit());
         auto &slot=gpu.clients->slots[as.lane];
-        auto ring=static_cast<uint32_t *>(b.allocs[11].cpu)+page+as.lane*Contexts::stride/4;
+        auto ring=static_cast<uint32_t *>(b.allocs[11].cpu)+page/2+as.lane*Contexts::stride/4;
         unsigned start=(slot.tail+ringBytes-((n+7)&~7u)*4-32)%ringBytes;
         assert(!memcmp(ring+start/4,good.words,n*4));
         auto fence=as.inFlight();

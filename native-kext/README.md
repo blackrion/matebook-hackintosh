@@ -1,5 +1,11 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## XeTier3 Boot #3 → Boot #4
+
+Boot #3 的 XeFramebuffer 已亮屏，XeGraphics 停在 GGTT。详见
+[实机证据、冷启接管规则和逐项复测表](docs/TIER3_COLD_BOOT_25G342.md)。
+新接管路径仅完成离线验证。硬件 VBlank、GuC、亮度、Family2 和系统 Metal 需分别验收。
+
 ## Phase B13 · 反射批、只读程序页与动态 DPT（离线）
 
 完整门禁在离线设备上拦截 XeMTLDriver 的 generic 传输，调用同一 bundle 的
@@ -261,11 +267,12 @@ GOP（180 个 64 字节单位），恢复启动 COLOR，需生产者重绘，不
 XeFramebufferDiag 的 mode_switch_count 只计成功变更，mode_switch_ns 计最近一次尝试。
 mode_error 为 0 成功、2 前提不符、3 写前超时、4 迟到后恢复 GOP、5 回读失败后恢复
 GOP、6 无法证明回滚成功。最后一种清空模式并阻断提交。背光使用 SDK 连接属性
-`'bklt'`（0–1024），只对已启用 AUX 亮度模式的面板发布 IODisplayHasBacklight。
+`'bklt'`（0–1024），读出 Intel HDR 或 VESA 能力和亮度寄存器后发布 IODisplayHasBacklight。
 KDK AppleBacklight 在 0x1409 / 0x1d64 以连接 0 调 IOFramebuffer 槽 0xa60 / 0xa58。
 本机 AppleBacklightDisplay 的 IODisplayParameters.brightness 快照为 min 0、max 1024、
 value 780，未见独立 commit 字段。新 FB 发布亮度字典，每次 bklt 同步提交，
-最多五步渐变，逐步回读 DPCD 0x722，失败尝试恢复，不推进已确认值。
+最多五步渐变，逐步回读 Intel HDR 0x354 或 VESA 0x722，失败尝试恢复模式和原始值。
+未启用 AUX 时只读探测按面板参考值返回满量程，首次显式设置才切换亮度模式。
 滑块零对应物理最小非零步，熄屏由电源路径管理。brightness_1024 为 0xffffffff 表示未知。
 睡醒依赖 XePanelStep7D55V1 完成链路训练和新帧交接，恢复亮度后才能进入 Light。
 此回调的真实所有者、AppleBacklightDisplay 滑块和 WindowServer 冷启均未签收。
@@ -339,6 +346,9 @@ Forcewake 首次超时仅在请求撤销并确认 ACK 清零后重试一次。
   `fw_gt0_ok`、`fw_gt1_ok` 记录本次启动域握手。`guc_stage` 的 0–4 依次表示未开始、
   GT0 复位准备、GT0 上传准备、GT1 上传准备、双域激活。`irq_mode` 的 0/1/2 对应未建立、MSI、MSI-X。
   `wake_count` 只计完成的恢复。另记录 `gmd_id` 和 `ggtt_ok`。
+  `ggtt_base`、`ggtt_valid_present`、`ggtt_invalid_high` 保留清零前的窗口统计。
+  双 GT 的 `wopcm_size`、`wopcm_offset`、`guc_status` 是寄存器原值，GT1 带 `media_` 前缀。
+  `irq_reg`、`irq_value` 是中断路由准备或使能期间的末次读回，回滚不会覆盖。
 - `XeFramebufferDiag` 的 `gop_base_hi/lo` 是 32 位 GGTT 偏移的高低字，高字为零。
   首次双采样即保留第一组 12 个寄存器和首项 PTE 解出的候选偏移 `gop_dpa`。
   `gop_stride_raw` 为寄存器原值，`gop_stride` 为线性行距字节数。阶段 3 或 4
@@ -373,7 +383,8 @@ IOKit 家族启动、硬件接管和 WindowServer 仍待实机验证。
    BGRA8 或 RGB10 线性 GOP。GGTT 区间为 [SURF, SURF + 11520 × 1920)。
    逐页验证 5400 个 PTE 的 Present、DM、连续性和属性，排除 GSM、WOPCM 和 GSC PSMI。
    CPU 通过 BAR2 + DPA 访问。GuC 窗口上限 0xfee00000 只约束新增分配。
-   BAR0 + 0x800000 的 8 MiB GSM 中，启动区只读，其他非零 PTE 一律避开。
+   BAR0 + 0x800000 的 8 MiB GSM 中，启动区只读。候选窗口内任一合法 Present PTE 都会否决接管。
+   只接受统一的非 GOP scratch、全零，或保留高位非零项严格过半的未初始化内容。
    从 4 MiB 起选 64 KiB 对齐的连续窗口，预检每个槽，停机只清除自身写入的 PTE。
    PCI open 是软件独占前提，不能证明固件、其他服务和 IOMMU 均已交接。
 2. CSS 经仓库清单 SHA-256 校验，仅隔离版嵌入 GuC 70.53.0 原始 320320 字节。
@@ -403,12 +414,12 @@ IOKit 家族启动、硬件接管和 WindowServer 仍待实机验证。
 
 | START | XeGraphics 导入 | XeFramebuffer 导入 | 虚表槽 | 纯虚引用 |
 |---|---:|---:|---:|---:|
-| 0 | 718/718 | 398/398 | 2868/2868 | 0 |
-| 1 | 742/742 | 411/411 | 2868/2868 | 0 |
+| 0 | 735/735 | 397/397 | 2868/2868 | 0 |
+| 1 | 764/764 | 408/408 | 2868/2868 | 0 |
 
 两版均为 x86_64 MH_KEXT_BUNDLE。[Board](tests/Board.hpp) 使用完整大小的虚拟 GSM、
 真实 CSS 和模拟寄存器、DMA、CT、IRQ，验证 5400 页、双 GT、30 次睡醒、
-29 项启动或停机故障、IRQ 超时与回收后整张 GSM 不变。[联合测试](tests/joint.cpp)
+29 项启动或停机故障、IRQ 超时、回收后已接管窗口清零且窗口外 GSM 不变。[联合测试](tests/joint.cpp)
 覆盖 120 帧、HPD、CCS 故障与重放、AUX 恢复。主机测试共享硬件核心代码，
 未执行内核 IOKit 匹配、Family2 私有方法或真实固件。PCI / DMA / MSI 接口另有
 [替身测试](tests/binding.cpp)。ASan + UBSan、TSan 和系统 leaks 分开运行。
@@ -983,13 +994,13 @@ Wave 11 的外部启动资源要求已由 B2 接管流程替代，当前边界�
   [Linux Xe 的 xelpg_ggtt_pte_flags](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/xe/xe_ggtt.c)、
   本仓 IntelXe/xe_probe.cpp 的 GSM 初始化与 IntelXeFB/IntelXeUma.h 的 fillDptTiled。
   通过 BAR0 + 8 MiB 写 GSM，另校验 BAR2 映射。每项 8 字节，4 KiB 页，地址上限 48 位，
-  PAT 在 53:52，位 0 为有效位。GSM 使用 PAT3，像素受 46 位 DMA 限制并使用 PAT2。
+  PAT 在 53:52，位 0 为有效位。GT0 使用 PAT3，GT1 共享页使用 PAT2，像素受 46 位 DMA 限制并使用 PAT2。
   60 行各取 90 个有效 Tile4 页，DPT 每行填至 128 项，PLANE_STRIDE 仍为 90。
   Pipe A 0x7026c 位 19 禁用 DPT 时拒绝提交。窗口偏移是本项目布局，按租约基址重定位。
 - [启动状态机](XeGraphics/hw/GuCBoot.cpp) 依据 IntelXe/IntelXe.cpp 的 do_gt_reset、
   xe_probe.cpp 阶段 3、xe_regs.h、guc_abi.h。先取得 GT 和 Render Forcewake，
   再写 GDRST 0x941c，检查 MIA 复位位，发布 GGTT。WOPCM 0xc050 和 0xc340
-  保留固件锁，未锁时写后校验。锁定不可逆，回滚不尝试解锁。
+  保留 8 MiB 内的固件锁，未锁时按 4 MiB 布局写后校验。锁定不可逆，回滚不尝试解锁。
   ADS 头 4572 字节，策略 96 字节，系统信息 640 字节，私有区从 0x6000 开始。
   MMIO 保存列表与 golden context 按最小探针清零，不支持故障重放。
   DMA 和 READY 轮询沿用 [Hardware.cpp](XeGraphics/hw/Hardware.cpp)。

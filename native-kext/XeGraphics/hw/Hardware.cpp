@@ -77,7 +77,8 @@ bool parseFirmware(const uint8_t *d, uint32_t n, bool huc, Firmware &out) {
 // xe_platform.cpp MTL_WOPCM_SIZE, xe_probe_checks.h and xe_m4.h.
 // Keep BIOS locks intact. 16K HuC guard, 36K context, 24K GuC overhead.
 bool partition(uint32_t guc, uint32_t huc, uint32_t rs, uint32_t ro, Partition &out) {
-    constexpr uint32_t top = (4u<<20) - (36u<<10);
+    // Firmware may have locked an 8 MiB layout. Never program beyond 4 MiB ourselves.
+    const uint32_t top = ((rs&1 ? 8u : 4u)<<20) - (36u<<10);
     if (!guc || ((rs ^ ro) & 1) || huc > top-16384) return false;
     uint32_t minBase = (huc + 16384 + 16383) & ~16383u;
     uint32_t base = rs & 1 ? ro & ~16383u : minBase;

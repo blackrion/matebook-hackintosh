@@ -67,10 +67,11 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     if (!(diag.pci.before&3)) diag.pci.before=out.display.initialPMCSR;
     diag.mark(Diagnostic::GGTT);
     GOPMemory memory{hw.bar.gsm(),hw.bar2->getPhysicalAddress(),hw.bar2->getLength()};
-    if (!layout.choose(snapshot,memory,hw.io) || (layout.entry&GOPMemory::mask)!=out.display.gopDpa) {
+    bool chosen=layout.choose(snapshot,memory,hw.io);
+    diag.record(layout.scan);
+    if (!chosen || (layout.entry&GOPMemory::mask)!=out.display.gopDpa) {
         delete p; return false;
     }
-    diag.ggtt=true;
     p->memory.provider=pci;
     p->fb=out.display.fb;
     p->gpu=OSDynamicCast(IOGraphicsAccelerator2,client);
@@ -105,7 +106,7 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         return static_cast<PCIBinding *>(ctx)->bar2->getLength();
     },[](void *) { /* PCIBinding outlives ReservationOwner. */ }};
     if (!p->owner.XeReserveMTL7D55V1(bars,p->memory.allocator(),pci->configRead32(kIOPCIConfigVendorID),
-            command,layout.window.base,layout.window.bytes,p->pixels[0],css,sizeof(css)) ||
+            command,layout,p->pixels[0],css,sizeof(css)) ||
         !p->owner.XeAcquireMTL7D55V1(pci->configRead8(8),out.image) ||
         !p->owner.boot.addSurface(p->pixels[1]) || !p->owner.boot.addSurface(p->pixels[2]) ||
         !p->owner.boot.protect(snapshot,memory,layout.entry) || !p->owner.boot.power(out.power)) { delete p; return false; }

@@ -35,7 +35,9 @@ echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVI
 cat >>"$tmp/REVIEW.txt" <<'LIST'
 Phase B14 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
 [x] 比对 25G342 ICL 双类别分数 80000 / 1000 与 Metal 插件标识。隔离版核对控制器属性和加速器发布调用。
-[ ] XeTier3 Boot #2 的步幅 0x3a7400b4 已离线复现。复测 gop_reject_reason、DPA、WindowServer 和面板电源。
+[x] 离线仿真冷启 GSM、双 GT 的 8 MiB WOPCM 锁、Intel HDR 与 VESA 背光读回及回滚。
+[ ] Boot #4 复核 ggtt_base、ggtt_valid_present、ggtt_invalid_high、双 GT 的 WOPCM 和 GuC 状态。
+[ ] 核对 irq_reg、irq_value、irq_mode、graphics_bound、vbl_enabled 与 brightness_1024，实测滑块与帧节奏。
 [x] 离线模拟 8-bpc 高 GGTT，5400 页映射至 BAR2 + 0x800000，检查 BGRA8 翻页和交还。
 [ ] Metal 仅验证离线插件。设备分配门禁仍关闭，原生队列不可用，不能据此签收系统自动发现。
 [x] 两个 Kext 均依赖 SystemKC，逐符号见 *.imports.tsv。禁止按 BootKC-only 注入。

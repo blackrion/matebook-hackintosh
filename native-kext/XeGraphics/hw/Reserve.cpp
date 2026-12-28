@@ -3,13 +3,16 @@
 #if !defined(KERNEL) || XE_ALLOW_LIVE_HW_START
 namespace xe::mtl {
 bool ReservationOwner::XeReserveMTL7D55V1(Apertures a, Allocator m, uint32_t pci, uint16_t command,
-                                         uint32_t base, uint32_t length, Block surface,
+                                         const Takeover &layout, Block surface,
                                          const uint8_t *css, unsigned n) {
+    const auto &w=layout.window;
     if (bars.close || !a.map || !a.map2 || !a.close || !m.alloc || !m.drop ||
         pci!=0x7d558086 || command==0xffff || (command&6)!=6 || !css || n<512 || n>offset[CT] ||
         !surface.ref || !pte(surface.pa,2) || surface.length<pixelBytes ||
-        surface.pa+pixelBytes>(1ull<<46) || base<0x400000 || (base&65535) ||
-        length<offset[Count] || uint64_t(base)+length>ggttTop) return false;
+        surface.pa+pixelBytes>(1ull<<46) || !w.valid() || w.bytes!=offset[Count] ||
+        layout.first>(1ull<<32)-GOP::bytes || layout.end!=layout.first+GOP::bytes ||
+        (layout.first&4095) || (layout.entry&3)!=3 ||
+        (w.base<layout.end && layout.first<uint64_t(w.base)+w.bytes)) return false;
     bars=a;
     memory=m;
     volatile uint64_t *gsm=nullptr;
@@ -18,12 +21,8 @@ bool ReservationOwner::XeReserveMTL7D55V1(Apertures a, Allocator m, uint32_t pci
         release();
         return false;
     }
-    window={gsm+base/page,base,length};
-    for (unsigned i=0;i<offset[Count]/page;i++) {
-        if (window.gsm[i]) { release(); return false; }
-    }
     unsigned capacity=(n+page-1)&~(page-1);
-    copy=m.alloc(m.ctx,capacity);
+    copy=m.alloc(m.ctx,capacity,false);
     if (!copy.ref || !copy.cpu || copy.length<capacity) { release(); return false; }
     __builtin_memcpy(copy.cpu,css,n);
     Firmware fw{};
@@ -31,6 +30,23 @@ bool ReservationOwner::XeReserveMTL7D55V1(Apertures a, Allocator m, uint32_t pci
         release();
         return false;
     }
+    if (gsm+w.base/page!=w.gsm || !io.load || io.read(0x7019c)!=layout.first ||
+        io.read(0x701ac)!=layout.first || gsm[layout.first/page]!=layout.entry) {
+        release();
+        return false;
+    }
+    GsmScan scan;
+    scan.sample(w.gsm,w.base);
+    if (boot.diag) boot.diag->record(scan);
+    if (!scan.acceptable(*w.gsm,layout.entry&GOPMemory::mask)) { release(); return false; }
+    window=w;
+    for (unsigned i=0;i<GsmScan::pages;++i) window.gsm[i]=0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    // Drain posted BAR writes and verify every slot, including unused padding.
+    for (unsigned i=0;i<GsmScan::pages;++i)
+        if (window.gsm[i]) { release(); return false; }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (boot.diag) boot.diag->ggtt=true;
     bytes=n;
     pixels=surface;
     return true;

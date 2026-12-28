@@ -52,6 +52,10 @@ static void firmware() {
     assert(!parseFirmware(image,sizeof(cpd),true,fw));
     Partition p;
     assert(partition(136,136,0,0,p) && p.base == 32768 && p.base+p.size == 4157440);
+    constexpr unsigned locked=(8u<<20)-(36u<<10)-32768+1;
+    assert(partition(136,136,locked,32769,p) && p.base==32768 && p.size==locked-1);
+    assert(!partition(136,136,locked+4096,32769,p) && !partition(136,136,locked,32768,p));
+    assert(!partition(4u<<20,0,0,0,p) && !partition(136,0,~0u,~0u,p));
     assert(!partition(136,136,1,0,p) && !partition(~0u,0,0,0,p));
     assert(!partition(136,~0u,0,0,p) && !partition(136,136,65537,16385,p));
     Sim s;

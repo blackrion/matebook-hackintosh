@@ -321,6 +321,9 @@ int main() {
         {"context_capacity",0},{"contexts_active",0},{"compositor_guc_id",0},{"contexts_quarantined",0},
         {"contexts_banned",0},{"contexts_restored",0},{"contexts_refused",0},{"context_submissions",0},
         {"context_doorbells",0},{"context_timeouts",0},
+        {"irq_reg",0},{"irq_value",0},{"ggtt_base",0},{"ggtt_valid_present",0},{"ggtt_invalid_high",0},
+        {"wopcm_size",0},{"wopcm_offset",0},{"guc_status",0},
+        {"media_wopcm_size",0},{"media_wopcm_offset",0},{"media_guc_status",0},
         {"guc_stage",0},{"ggtt_ok",0},{"irq_mode",0},{"wake_count",0}};
     assert(fields==failedPCI);
     // Serializer contract. Use distinct nonzero values for the populated fields.
@@ -329,8 +332,11 @@ int main() {
     diag.pci={0x8103,0x8100,7};
     diag.gmd=0x12345678;
     diag.fw[0]=diag.fw[1]=diag.ggtt=true;
+    diag.ggttBase=0x400000; diag.invalidHigh=9211;
+    diag.gt[0]={0x7f3001,0x4001,0xf000};
+    diag.gt[1]={0x6f7001,0x100003,0x1234};
     diag.guc=3;
-    diag.irq=2;
+    diag.irq=2; diag.route={0x190008,0x80000000};
     diag.wakes=5;
     diag.capacity=6; diag.active=3; diag.displayID=4; diag.quarantined=1; diag.banned=2;
     diag.restored=5; diag.rejected=7; diag.submissions=8000; diag.bells=9000; diag.timeouts=9;
@@ -344,6 +350,10 @@ int main() {
         {"context_capacity",6},{"contexts_active",3},{"compositor_guc_id",4},{"contexts_quarantined",1},
         {"contexts_banned",2},{"contexts_restored",5},{"contexts_refused",7},{"context_submissions",8000},
         {"context_doorbells",9000},{"context_timeouts",9},
+        {"irq_reg",0x190008},{"irq_value",0x80000000},
+        {"ggtt_base",0x400000},{"ggtt_valid_present",0},{"ggtt_invalid_high",9211},
+        {"wopcm_size",0x7f3001},{"wopcm_offset",0x4001},{"guc_status",0xf000},
+        {"media_wopcm_size",0x6f7001},{"media_wopcm_offset",0x100003},{"media_guc_status",0x1234},
         {"guc_stage",3},{"ggtt_ok",1},{"irq_mode",2},{"wake_count",5}};
     assert(fields==online);
     fields.clear();

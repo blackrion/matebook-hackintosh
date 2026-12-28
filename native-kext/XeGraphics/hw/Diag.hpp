@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Cold.hpp"
+#include "Routes.hpp"
 #include "../../XeFramebuffer/hw/GOP.hpp"
 #ifdef KERNEL
 #include <IOKit/IORegistryEntry.h>
@@ -37,10 +38,28 @@ struct Diagnostic {
 struct alignas(8) GraphicsDiag : Diagnostic {
     static constexpr auto name="XeGraphicsDiag";
     PCIState pci{};
-    uint32_t gmd=0, guc=0, irq=0, wakes=0;
+    uint8_t guc=0, irq=0;
+    uint32_t gmd=0, wakes=0;
+    Routes::Readback route{};
     bool fw[2]{}, ggtt=false;
+    uint32_t ggttBase=0, validPresent=0, invalidHigh=0;
+    struct Registers {
+        uint32_t size=0, offset=0, status=0;
+        // Sample under Forcewake, before any error path resets the GuC.
+        void capture(XeMMIO io) {
+            size=io.read(0xc050);
+            offset=io.read(0xc340);
+            status=io.read(0xc000);
+        }
+    } gt[2]{};
+    template<class Scan> void record(const Scan &scan) {
+        ggttBase=scan.base;
+        validPresent=scan.validPresent;
+        invalidHigh=scan.invalidHigh;
+    }
     template<class Emit> void fields(Emit emit) const;
 };
+static_assert(sizeof(GraphicsDiag)==72);
 // Stack snapshot keeps the accelerator's audited class size unchanged.
 struct GraphicsSnapshot : GraphicsDiag {
     SleepPCI pm{};
@@ -59,6 +78,10 @@ struct GraphicsSnapshot : GraphicsDiag {
         emit("contexts_refused",rejected); emit("context_submissions",submissions);
         emit("context_doorbells",bells); emit("context_timeouts",timeouts);
         emit("gmd_id",gmd); emit("fw_gt0_ok",fw[0]); emit("fw_gt1_ok",fw[1]);
+        emit("irq_reg",route.reg); emit("irq_value",route.value);
+        emit("ggtt_base",ggttBase); emit("ggtt_valid_present",validPresent); emit("ggtt_invalid_high",invalidHigh);
+        emit("wopcm_size",gt[0].size); emit("wopcm_offset",gt[0].offset); emit("guc_status",gt[0].status);
+        emit("media_wopcm_size",gt[1].size); emit("media_wopcm_offset",gt[1].offset); emit("media_guc_status",gt[1].status);
         emit("guc_stage",guc); emit("ggtt_ok",ggtt); emit("irq_mode",irq); emit("wake_count",wakes);
     }
 };

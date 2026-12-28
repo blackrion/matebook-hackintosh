@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "GuCBoot.hpp"
+#include "Takeover.hpp"
 #if !defined(KERNEL) || XE_ALLOW_LIVE_HW_START
 namespace xe::mtl {
 // The trusted platform lease must outlive both this object and HardwareOwner.
@@ -25,7 +26,7 @@ public:
     ReservationOwner() = default;
     ReservationOwner(const ReservationOwner &)=delete;
     bool XeReserveMTL7D55V1(Apertures, Allocator, uint32_t pci, uint16_t command,
-                           uint32_t base, uint32_t length, Block, const uint8_t *, unsigned);
+                           const Takeover &, Block, const uint8_t *, unsigned);
     bool XeAcquireMTL7D55V1(uint8_t revision, Boot &);
     bool release();
 };

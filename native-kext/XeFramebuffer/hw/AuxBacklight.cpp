@@ -112,74 +112,86 @@ AuxBacklight::Result AuxBacklight::edid(uint8_t *p, unsigned block) {
 }
 AuxBacklight::Result AuxBacklight::brightness(int percent, unsigned ms) {
     if (ms > 1000) return Invalid;
-    Power session(io);
-    if (session.initial & busy) return Busy;
-    uint8_t cap[3], control[2], bits = 8, level[2];
-    Result r = read(0x700, cap, 3);
-    if (r != Ok) return r;
-    if (cap[0] > 5 || !(cap[1] & 1) || !(cap[2] & 2)) return Invalid;
-    unsigned size = (cap[2] & 4) ? 2 : 1;
-    if (size == 2 && (r = read(0x724, &bits, 1)) != Ok) return r;
-    bits &= 31;
-    if (!bits || bits > 16) return Invalid;
-    if ((r = read(0x720, control, 2)) != Ok || (r = read(0x722, level, size)) != Ok) return r;
-    unsigned maximum = (1u << bits) - 1, start = size == 2 ? 256u * level[0] + level[1] : level[0];
-    if (start > maximum) return Invalid;
-    percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-    unsigned target = (maximum * unsigned(percent) + 50) / 100;
-    if ((control[1] & 3) != 2) {
-        uint8_t mode = (control[1] & ~3) | 2;
-        if ((r = write(0x721, &mode, 1)) != Ok) return r;
-    }
-    unsigned steps = ms ? ms : 1;
-    for (unsigned i = 1; i <= steps; ++i) {
-        if (ms) io.delayUS(1000);
-        unsigned value = (start * (steps - i) + target * i + steps / 2) / steps;
-        uint8_t data[] = {uint8_t(value >> 8), uint8_t(value)};
-        if ((r = write(0x722, data + 2 - size, size)) != Ok) return r;
-    }
-    saved = percent;
-    return Ok;
+    unsigned value=percent<0 ? 0 : percent>100 ? 100 : unsigned(percent);
+    Result r=adjust(value,true,100,ms);
+    if (r==Ok) saved=int(value);
+    return r;
 }
 AuxBacklight::Result AuxBacklight::slider(unsigned &index, bool set) {
     if (set && index>1024) return Invalid;
+    return adjust(index,set,1024,0);
+}
+AuxBacklight::Result AuxBacklight::adjust(unsigned &value, bool set, unsigned scale, unsigned ms) {
     Power session(io);
     if (session.initial & busy) return Busy;
-    uint8_t cap[3], mode, bits=8, data[2];
-    Result r=read(0x700,cap,3);
-    if (r!=Ok) return r;
-    if (cap[0]>5 || !(cap[1]&1) || !(cap[2]&2)) return Invalid;
-    if ((r=read(0x721,&mode,1))!=Ok) return r;
-    if ((mode&3)!=2) return Invalid;
-    unsigned size=(cap[2]&4)?2:1;
-    if (size==2 && (r=read(0x724,&bits,1))!=Ok) return r;
-    bits&=31;
-    if (!bits || bits>16) return Invalid;
-    unsigned max=(1u<<bits)-1;
-    if ((r=read(0x722,data,size))!=Ok) return r;
-    unsigned old=size==2 ? 256u*data[0]+data[1] : data[0];
-    if (old>max) return Protocol;
+    // EDO142 Intel HDR: nits are little endian. Read two bytes, write
+    // four (zero transition time). VESA wide brightness is big endian.
+    uint8_t cap[4]{}, mode=0, data[2]{};
+    Result r=read(0x340,cap,4);
+    bool intel=r==Ok && cap[0] && cap[0]!=255 && (cap[1]&16) && (cap[2]&1) &&
+        read(0x344,&mode,1)==Ok && read(0x354,data,2)==Ok;
+    unsigned size=2, maximum=400, raw=data[0]+256u*data[1];
+    if (intel) {
+        if ((mode&16) && raw>maximum) maximum=raw;
+    } else {
+        if ((r=read(0x700,cap,3))!=Ok) return r;
+        if (cap[0]>5 || !(cap[1]&1) || !(cap[2]&2)) return Invalid;
+        if ((r=read(0x721,&mode,1))!=Ok) return r;
+        size=(cap[2]&4)?2:1;
+        uint8_t bits=8;
+        if (size==2 && (r=read(0x724,&bits,1))!=Ok) return r;
+        bits&=31;
+        if (!bits || bits>16) return Invalid;
+        maximum=(1u<<bits)-1;
+        if ((r=read(0x722,data,size))!=Ok) return r;
+        raw=size==2 ? 256u*data[0]+data[1] : data[0];
+    }
+    const unsigned levelReg=intel?0x354:0x722, modeReg=intel?0x344:0x721;
+    const uint8_t nextMode=intel ? mode|16 : (mode&~3)|2;
+    const bool active=mode==nextMode;
+    if (active && raw>maximum) return Protocol;
+    // An inactive AUX register is not a measurement of the PWM output.
+    // Match the board reference's full-scale initial slider in that case.
+    unsigned old=active && raw ? raw : maximum;
     if (!set) {
-        index=(old*1024+max/2)/max;
+        value=(old*scale+maximum/2)/maximum;
         return Ok;
     }
-    unsigned target=(index*max+512)/1024;
-    // Logical zero is the minimum lit step. DPMS owns panel blanking.
-    if (!target) target=1;
-    if (target==old) return Ok;
-    const unsigned delta=target>old ? target-old : old-target;
-    const unsigned steps=delta<5 ? delta : 5;
+    unsigned target=(value*maximum+scale/2)/scale;
+    if (scale==1024 && !target) target=1; // DPMS owns blanking.
+    if (active && target==raw) return Ok;
+    if (scale==100 && raw<=maximum) old=raw;
+    unsigned delta=target>old ? target-old : old-target;
+    unsigned steps=scale==100 ? ms : delta<5 ? delta : 5;
+    if (!steps) steps=1; // also enable the mode when starting at full scale
+    auto level=[&](unsigned n) {
+        uint8_t lo=uint8_t(n), hi=uint8_t(n>>8);
+        uint8_t bytes[]={intel || size==1 ? lo : hi,intel ? hi : lo,0,0};
+        return write(levelReg,bytes,intel ? 4 : size);
+    };
     for (unsigned i=1;i<=steps;++i) {
-        unsigned next=(old*(steps-i)+target*i+steps/2)/steps;
-        uint8_t level[]={uint8_t(next>>8),uint8_t(next)}, check[2];
-        r=write(0x722,level+2-size,size);
-        if (r==Ok) r=read(0x722,check,size);
-        if (r!=Ok || __builtin_memcmp(check,level+2-size,size)) {
-            // A timeout can occur after the sink accepted the write.
-            if (old) write(0x722,data,size);
-            return r==Ok ? Protocol : r;
+        if (ms || i>1) io.delayUS(1000);
+        unsigned n=(old*(steps-i)+target*i+steps/2)/steps;
+        r=level(n);
+        if (r==Ok && i==1 && !active) {
+            // Stage a lit level before enabling AUX. Leave panel power alone.
+            uint8_t check=0;
+            r=write(modeReg,&nextMode,1);
+            if (r==Ok) r=read(modeReg,&check,1);
+            if (r==Ok && check!=nextMode) r=Protocol;
         }
-        if (i<steps) io.delayUS(1000);
+        if (r==Ok) r=read(levelReg,data,size);
+        if (r==Ok) {
+            unsigned check=intel ? data[0]+256u*data[1] : size==2 ? 256u*data[0]+data[1] : data[0];
+            if (check!=n) r=Protocol;
+        }
+        if (r!=Ok) {
+            // A timeout can occur after acceptance. Restore ownership before
+            // restoring an inactive (possibly zero) register.
+            if (!active && write(modeReg,&mode,1)!=Ok) return Protocol;
+            if (level(raw)!=Ok) return Protocol;
+            return r;
+        }
     }
     return Ok;
 }

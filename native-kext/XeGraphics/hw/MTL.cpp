@@ -21,11 +21,12 @@ bool Window::change(Slot s, Block b, bool install) const {
         b.length>offset[s+1]-offset[s] || !pte(b.pa,3) ||
         b.pa+b.length > (1ull<<48)) return false;
     auto entries = gsm+offset[s]/page;
+    const unsigned pat=uncached(s)?2:3;
     // Preflight the entire span before changing a single PTE.
     for (unsigned i=0; i<b.length/page; ++i)
-        if (entries[i] != (install ? 0 : pte(b.pa+i*page,3))) return false;
+        if (entries[i] != (install ? 0 : pte(b.pa+i*page,pat))) return false;
     for (unsigned i=0; i<b.length/page; ++i)
-        entries[i] = install ? pte(b.pa+i*page,3) : 0;
+        entries[i] = install ? pte(b.pa+i*page,pat) : 0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return true;
 }
@@ -94,6 +95,13 @@ bool ads(Block b, uint32_t addr, unsigned priv, uint32_t golden) {
     a.header.policies=addr+__builtin_offsetof(AdsBlob,policy);
     a.header.system=addr+__builtin_offsetof(AdsBlob,info);
     a.header.priv=addr+privateOffset;
+    // xe_m4.h xeGucWa: MTL GT0 and media 13.00 use the same two KLVs.
+    constexpr unsigned waOffset=(sizeof(AdsBlob)+63)&~63u;
+    constexpr uint32_t wa[]={0x90020000,0x900b0000};
+    static_assert(waOffset+sizeof(wa)<=privateOffset);
+    __builtin_memcpy(static_cast<uint8_t *>(b.cpu)+waOffset,wa,sizeof(wa));
+    a.header.wa[0]=addr+waOffset;
+    a.header.wa[2]=sizeof(wa);
     return true;
 }
 // IntelXe.cpp do_gt_reset and xe_probe.cpp stages 3/4. Caller holds GT/render wake.
@@ -106,13 +114,27 @@ bool reset(XeMMIO io) {
 bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t hwsp, bool media) {
     Partition p{};
     auto size=io.read(0xc050), base=io.read(0xc340);
+    // Do not lock a GuC-only layout over GT1's HuC region. 8.5.4 GSC
+    // image (561152 bytes), rounded to 16 KiB. No HuC DMA in this driver.
+    constexpr unsigned mediaReserve=0x8c000;
+    unsigned huc=media && !(size&1) ? mediaReserve : 0;
     if (!addr || !hwsp || ((addr|hwsp)&4095) || hwsp>0xffffd000 ||
-        !partition(upload,0,size,base,p)) return false;
+        !partition(upload,huc,size,base,p)) return false;
+    // IntelXe::programPatMocs, xe_m1a.h. A GT reset invalidates the
+    // cache policy assumed by the GGTT. Media uses the relocated GSI.
+    constexpr uint32_t pat[]={0,4,12,2,3};
+    constexpr uint32_t global[]={0,0x100,0x100,0x10c,0x100,0x10c,0x100,0x10c,
+                                 0x100,0x10c,0x100,0x100,0x100,0x100,0x104,0x100};
+    constexpr uint32_t l3[]={0xb000b0,0x900090,0xd000d0,0x100010,0x500050,0xb000b0,0xb000b0,0x5000b0};
+    for (unsigned i=0;i<5;++i) io.write(0x4800+4*i,pat[i]);
+    for (unsigned i=0;i<16;++i) io.write(0x4000+4*i,global[i]);
+    for (unsigned i=0;i<8;++i) io.write(0xb020+4*i,l3[i]);
     if (!(size&1)) {
         io.write(0xc050,p.size);
         if ((io.read(0xc050)&0xfffff001)!=(p.size|1)) return false;
-        io.write(0xc340,p.base);
-        if ((io.read(0xc340)&0xffffc001)!=(p.base|1)) return false;
+        const unsigned agent=media ? 2u : 0u;
+        io.write(0xc340,p.base|agent);
+        if ((io.read(0xc340)&(0xffffc001|agent))!=(p.base|agent|1)) return false;
     }
     if (!media) for (unsigned i=0;i<3;++i) {
         unsigned engine=i==2?0x22000:i?0x1a000:0x2000;
@@ -122,7 +144,9 @@ bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t
     }
     if (!media) io.write(0x14800,0x10001);
     io.write(0xcee8,1);
-    uint32_t params[15]={0,0,0,20,64,addr>>11,0x7d550000u|rev};
+    // SCRATCH0 precedes the 14 control dwords. Dual queue is GT0-only.
+    const uint32_t wa=(1u<<22)|(media ? 0 : 1u<<11);
+    uint32_t params[15]={0,0,wa,20,64,addr>>11,0x7d550000u|rev};
     for (unsigned i=0;i<15;++i) io.write(0xc180+4*i,params[i]);
     io.write(0xc064,0x8602);
     io.write(0x13816c,1);

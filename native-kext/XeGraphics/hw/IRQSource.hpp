@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <stdint.h>
 namespace xe {
 struct IRQSource {
     IOInterruptEventSource *irq = nullptr;
-    unsigned mode=0;
+    uint8_t mode=0;
     IOWorkLoop *loop = nullptr;
     bool listen(IOService *provider, IOService *sender, IOInterruptEventSource::Action action) {
         if (irq || !provider || !sender || !action) return false;

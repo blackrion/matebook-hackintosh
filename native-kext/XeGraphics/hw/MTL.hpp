@@ -10,7 +10,11 @@ constexpr unsigned page = 4096, contextBytes = 14*page, ringBytes = 4*page;
 // reserved 128 KiB slot. The two ring heads and tails are independent.
 constexpr unsigned copyOffset=ringBytes+contextBytes, copyBytes=ringBytes+2*page;
 constexpr unsigned dptBytes = 128*60*8, pixelBytes = 90*60*page;
-constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2593000, 0x2597000+Contexts::capacity*Contexts::stride};
+constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2595000, 0x2597000+Contexts::capacity*Contexts::stride};
+// Wa_22016122933: the 13.00 media GuC shares uncached ADS, CT and SLPC
+// pages. Append its 8 KiB SLPC page to CT, keeping GT0 clients at +0x2597000.
+constexpr bool uncached(Slot s) { return s==MediaADS || s==MediaCT; }
+static_assert(offset[PowerPages]-offset[MediaCT]==sizeof(CTMemory)+2*page);
 static_assert(copyOffset+copyBytes<=offset[DPT]-offset[Compute]);
 constexpr uint64_t ggttTop=0xfee00000ull;
 struct Window {

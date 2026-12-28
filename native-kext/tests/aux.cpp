@@ -1,7 +1,44 @@
 // SPDX-License-Identifier: MIT
 #include "AuxSim.hpp"
+#include <initializer_list>
+static void slider() {
+    AuxSim s;
+    auto d=s.dp;
+    A aux({&s,AuxSim::load,AuxSim::store,[](unsigned){}});
+    unsigned value=1025;
+    assert(aux.slider(value,true)==A::Invalid && !s.calls && aux.brightness(50,1001)==A::Invalid);
+    // Both capabilities present. An inactive HDR path wins and probe is read-only.
+    d[0x340]=1; d[0x341]=16; d[0x342]=1; d[0x344]=0x41;
+    d[0x701]=1; d[0x702]=2; d[0x721]=0x44; d[0x722]=123;
+    assert(aux.slider(value,false)==A::Ok && value==1024 && !s.steps && d[0x344]==0x41);
+    value=768;
+    s.corruptAt=s.calls+6; // mode readback after level + mode writes
+    assert(aux.slider(value,true)==A::Protocol && d[0x344]==0x41 && !d[0x354] && !d[0x355]);
+    s.steps=0;
+    assert(aux.slider(value,true)==A::Ok && d[0x344]==0x51 && d[0x354]==44 && d[0x355]==1);
+    assert(s.steps==5 && s.ramp[0]==380 && s.ramp[4]==300 && d[0x721]==0x44 && d[0x722]==123);
+    assert(aux.slider(value,false)==A::Ok && value==768);
+    value=0;
+    s.corruptAt=s.calls+7;
+    assert(aux.slider(value,true)==A::Protocol && d[0x354]==44 && d[0x355]==1);
+    assert(aux.slider(value,true)==A::Ok && d[0x354]==1 && !d[0x355]);
+    d[0x340]=255; // fall back to VESA narrow, retain upper mode bits
+    value=512;
+    s.nackAt=s.calls+8;
+    assert(aux.slider(value,true)==A::Nack && d[0x721]==0x44 && d[0x722]==123);
+    assert(aux.slider(value,true)==A::Ok && d[0x721]==0x46 && d[0x722]==128);
+    assert(aux.slider(value,false)==A::Ok && value==514);
+    d[0x702]=6;
+    for (auto bits : {0,17,31}) {
+        d[0x724]=bits;
+        assert(aux.slider(value,false)==A::Invalid);
+    }
+    d[0x724]=12; d[0x722]=16;
+    assert(aux.slider(value,false)==A::Protocol);
+}
 static unsigned ticks;
 int main(int argc, char **argv) {
+    slider();
     AuxSim s;
     for (unsigned i=0; i<256; ++i) s.edid[i]=uint8_t(i);
     A a({&s, AuxSim::load, AuxSim::store, [](unsigned us) { ticks += (us == 1000); }});

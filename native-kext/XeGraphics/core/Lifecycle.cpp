@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Lifecycle.hpp"
+#include "../hw/Diag.hpp"
 #include "Counters.hpp"
 #include "Scheduler.hpp"
 
@@ -78,7 +79,7 @@ bool Graphics::resume(const Boot &b, uint64_t root) {
     return false;
 }
 
-bool Graphics::start(const Boot &b) {
+bool Graphics::start(const Boot &b, GraphicsDiag *diag) {
     Firmware fw;
     if (awake || !b.lrcGGTT || (b.lrcGGTT & 4095) ||
         !parseFirmware(b.css, b.bytes, false, fw) || fw.version != 0x463500 ||
@@ -90,7 +91,9 @@ bool Graphics::start(const Boot &b) {
     context = b.context;
     if (b.primary) *b.primary=&physical;
     if (b.ct) guc.attach(physical);
-    if (uploadGuC(io, b.css, b.bytes, b.firmwareGGTT) &&
+    bool uploaded=uploadGuC(io,b.css,b.bytes,b.firmwareGGTT);
+    if (diag) diag->gt[0].capture(io);
+    if (uploaded &&
         (!b.ct || (quiesce && physical.enable(io, b.ct, b.ctGGTT))) &&
         (!b.computeGGTT || (b.ct && b.computeGGTT != b.lrcGGTT))) {
         // One physical CT. Consume each MODE_DONE before enabling the next context.

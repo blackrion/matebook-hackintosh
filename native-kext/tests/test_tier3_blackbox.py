@@ -73,11 +73,26 @@ class Blackbox(unittest.TestCase):
         for sample in result["samples"].values():
             self.assertTrue(sample["pci_d0"])
             self.assertEqual(sample["bar0"], "0x4018000000")
-            for d, count in ((G, 28), (F, 51)):
+            for d, count in ((G, 39), (F, 51)):
                 driver = sample["drivers"][d]
                 self.assertTrue(driver["uuid_match"])
                 self.assertEqual(len(driver["fields"]), count)
                 self.assertEqual(driver["fields"], self.fields[d])
+
+    def test_failed_guc_registers_on_provider(self):
+        regs = dict(ggtt_base=0x1810000, ggtt_valid_present=0, ggtt_invalid_high=9401,
+                    wopcm_size=0x7f3001, wopcm_offset=0x4001, guc_status=0xf000,
+                    media_wopcm_size=0x6f7001, media_wopcm_offset=0x100003, media_guc_status=0x8123,
+                    irq_reg=0x190008, irq_value=0x80000000)
+        (self.last / (G + ".txt")).unlink()
+        with (self.last / "GFX0.txt").open("a") as fp:
+            fp.write(self.render(G, step=6, failure=6, guc_stage=3, **regs))
+        sample = self.report()["samples"]["t45s"]["drivers"][G]
+        self.assertEqual((sample["source"], sample["failure"], sample["missing"]), ("GFX0", "GuC", []))
+        output = self.run_cli()
+        for key, value in regs.items():
+            self.assertEqual(sample["fields"][key], value)
+            self.assertIn(f"{key}={value:#x}", output)
 
     def test_legacy(self):
         with (self.last / "kmutil.txt").open("a") as fp:

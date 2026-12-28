@@ -11,11 +11,13 @@ ROOT = Path("/Volumes/XeTier3 - Data/Users/Shared/tier3-diag")
 UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 # Diagnostic::Step and the two snapshot contracts in XeGraphics/hw/Diag.hpp.
 STEPS = "Unknown Start PCI GOPProbe GGTT Force GuC IRQ FamilyStart Online Sleep Resume Stop".split()
+GPU_FIELDS = """ggtt_base ggtt_valid_present ggtt_invalid_high wopcm_size wopcm_offset guc_status
+    media_wopcm_size media_wopcm_offset media_guc_status irq_reg irq_value""".split()
 GOP_FIELDS = "gop_conf gop_ddi gop_ctl gop_misc gop_h gop_v gop_surf gop_live gop_stride gop_size gop_pos gop_offset gop_dpa gop_stride_raw gop_reject_reason".split()
 GOP_REJECTIONS = {1: "probe_unstable/bad", 2: "linear", 3: "fixedRefresh",
                   4: "present_pte/limit", 5: "live_drift"}
 FIELDS = {
-    "XeGraphics": """step failure pci_command pci_pmcsr_before pci_pmcsr sleep_d3hot_count
+    "XeGraphics": GPU_FIELDS + """step failure pci_command pci_pmcsr_before pci_pmcsr sleep_d3hot_count
         wake_d0_count pm_error compositor_faults compositor_recoveries compositor_rebuilds
         context_capacity contexts_active compositor_guc_id contexts_quarantined contexts_banned
         contexts_restored contexts_refused context_submissions context_doorbells context_timeouts
@@ -35,7 +37,7 @@ ACTIONS = {
     "GGTT": "核对 GGTT 映射和 GOP 页表",
     "Force": "检查 GT forcewake 应答",
     "GuC": "核对双 GT 固件、guc_stage 与 CT 应答日志",
-    "IRQ": "检查 MSI/MSI-X 路由和 irq_mode",
+    "IRQ": "检查 MSI/MSI-X、irq_mode 和回滚前的 irq_reg / irq_value",
     "FamilyStart": "核对系统图形族启动日志和服务绑定",
     "Sleep": "检查休眠与 D3hot 计数",
     "Resume": "检查唤醒 D0 和首帧恢复",
@@ -209,6 +211,8 @@ def main():
               f"GOP={f.get('gop_width')}×{f.get('gop_height')} GGTT={g.get('ggtt_ok')}",
               f"GuC={g.get('guc_stage')} IRQ={g.get('irq_mode')} EDID={f.get('edid_blocks')}",
               f"背光={f.get('brightness_1024')} 绑定={f.get('graphics_bound')} 唤醒={g.get('wake_count')}")
+        if any(k in g for k in GPU_FIELDS):
+            print("  " + " ".join(f"{k}={g[k]:#x}" for k in GPU_FIELDS if k in g))
         if any(k in f for k in GOP_FIELDS):
             print("  " + " ".join(f"{k}={f[k]:#x}" for k in GOP_FIELDS if k in f))
 

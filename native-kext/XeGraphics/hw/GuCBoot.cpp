@@ -3,7 +3,7 @@
 namespace xe::mtl {
 bool GuCBoot::reserve(Slot s, unsigned bytes) {
     auto &b=blocks[s];
-    b=memory.alloc(memory.ctx,bytes);
+    b=memory.alloc(memory.ctx,bytes,uncached(s));
     if (!b.ref || !b.cpu || (uintptr_t(b.cpu)&4095) || b.length<bytes ||
         !pte(b.pa,3) || b.pa+bytes>(1ull<<48)) return false;
     b.length=bytes;
@@ -38,7 +38,7 @@ bool GuCBoot::acquire(XeMMIO mmio, Allocator allocator, Window w, Block pixels,
     if (!reserve(ADS,size) || !reserve(Render,ringBytes+contextBytes) ||
         !reserve(Compute,copyOffset+copyBytes) || !reserve(DPT,3*65536) ||
         !reserve(StampPage,page) || !reserve(MediaADS,size) ||
-        !reserve(MediaCT,sizeof(CTMemory)) || !reserve(PowerPages,offset[Count]-offset[PowerPages]) || !addSurface(pixels) ||
+        !reserve(MediaCT,sizeof(CTMemory)+2*page) || !reserve(PowerPages,offset[Count]-offset[PowerPages]) || !addSurface(pixels) ||
         !ads(blocks[MediaADS],w.address(MediaADS),priv,w.address(MediaADS)+size-contextBytes-3*page) ||
         !ads(blocks[ADS],w.address(ADS),priv,w.address(ADS)+size-contextBytes-3*page)) {
         release();
@@ -54,8 +54,8 @@ bool GuCBoot::acquire(XeMMIO mmio, Allocator allocator, Window w, Block pixels,
          [](void *p){ static_cast<GuCBoot *>(p)->stop(); },this,w.address(Compute)+ringBytes,
          [](void *p,uint64_t r){ return static_cast<GuCBoot *>(p)->prepare(r); },
          [](void *p){ return static_cast<GuCBoot *>(p)->stop(); },&primary,w.address(Compute)+copyOffset+ringBytes};
-    clients.bind(io,static_cast<uint8_t *>(blocks[PowerPages].cpu)+4*page,
-                 w.address(PowerPages)+4*page,blocks[StampPage].cpu,w.address(StampPage));
+    clients.bind(io,static_cast<uint8_t *>(blocks[PowerPages].cpu)+2*page,
+                 w.address(PowerPages)+2*page,blocks[StampPage].cpu,w.address(StampPage));
     out.clients=&clients;
     return true;
 }
@@ -101,6 +101,7 @@ bool GuCBoot::prepare(uint64_t pml4) {
     }
     if (ok) ok=parameters(io,upload,window.address(ADS),revision,
                           window.address(ADS)+uint32_t(blocks[ADS].length)-3*page);
+    if (diag) diag->gt[0].capture(io);
     if (!ok) {
         while (i>CSS) { --i; if (!window.change(Slot(i),blocks[i],false)) unsafe=true; }
         io.write(0xcee8,1);

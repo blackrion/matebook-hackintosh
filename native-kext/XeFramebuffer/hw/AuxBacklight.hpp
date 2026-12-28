@@ -15,7 +15,7 @@ class AuxBacklight {
     Result write(uint32_t address, const uint8_t *, unsigned);
     Result edid(uint8_t *block, unsigned blockIndex = 0);
     Result brightness(int percent, unsigned milliseconds);
-    // Read or change an already AUX-controlled panel. Never switch PWM ownership.
+    // Probe without writes. Only an explicit set may enable AUX brightness.
     Result slider(unsigned &index, bool set);
     Result resume();
     Result check(unsigned lanes);
@@ -24,6 +24,7 @@ class AuxBacklight {
   private:
     XeMMIO io;
     int saved = -1;
+    Result adjust(unsigned &, bool set, unsigned scale, unsigned ms);
     Result transfer(unsigned, uint32_t, const uint8_t *, uint8_t *, unsigned);
 };
 } // namespace xe

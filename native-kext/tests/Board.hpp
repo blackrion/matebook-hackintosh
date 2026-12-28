@@ -54,14 +54,23 @@ struct Board : Sim {
             if (r==0xc314 && (v&1)) {
                 assert(s.regs[0xc300]==s.w.address(CSS) && s.regs[0xc310]==s.upload);
                 assert(s.regs[0xc194]==s.w.address(ADS)>>11 && s.regs[0xc198]==0x7d550008);
+                assert(s.regs[0xc188]==0x400800 && s.regs[0xc18c]==20 && s.regs[0xc190]==64);
+                assert(s.regs[0x480c]==2 && s.regs[0x4024]==0x10c && s.regs[0xb020]==0xb000b0);
+                assert(s.w.gsm[offset[CT]/page]==pte(s.allocs[7].pa,3));
                 if (s.fault==dma) s.regs[r]=1;
                 if (s.fault==ready) s.regs[0xc000]=0;
             }
             if (r==0x38a188 && s.fault==mediaWake) s.regs[0x380dfc]=0;
-            if (r==0x38941c) { assert(s.regs[0x380dfc]); s.regs[r]=0; s.regs[0x38c000]=1; }
+            if (r==0x38941c) { assert(v==8 && s.regs[0x380dfc]); s.regs[r]=0; s.regs[0x38c000]=1; }
             if (r==0x38c050 || r==0x38c340) s.regs[r]|=1;
             if (r==0x38c314 && (v&1)) {
                 assert(s.regs[0x38c300]==s.w.address(CSS) && s.regs[0x38c194]==s.w.address(MediaADS)>>11);
+                if (!s.huawei) assert(s.regs[0x38c050]==0x367001 && s.regs[0x38c340]==0x90003);
+                assert(s.regs[0x38c188]==0x400000 && s.regs[0x38c198]==0x7d550008);
+                assert(s.regs[0x384808]==12 && s.regs[0x384024]==0x10c && s.regs[0x38b020]==0xb000b0);
+                assert(s.w.gsm[offset[MediaADS]/page]==pte(s.allocs[9].pa,2));
+                assert(s.w.gsm[offset[MediaCT]/page]==pte(s.allocs[10].pa,2));
+                assert(s.w.gsm[offset[PowerPages]/page-1]==pte(s.allocs[10].pa+sizeof(CTMemory)+page,2));
                 s.regs[r]=0; s.regs[0x38c000]=s.fault==mediaDMA?0:0xf000;
             }
             if ((r!=0x1901f0 && r!=0x190304) || s.fault==klv) return;
@@ -98,8 +107,8 @@ struct Board : Sim {
         if (*msg==0x3003 || *msg==0x3004) {
             assert(regs[media?0x380dfc:0xdfc]);
             if (*msg==0x3003 && id==2) {
-                assert(msg[2]==w.address(PowerPages)+media*8192);
-                auto page=static_cast<uint32_t *>(allocs[11].cpu)+media*2048;
+                assert(msg[2]==(media ? w.address(MediaCT)+sizeof(CTMemory) : w.address(PowerPages)));
+                auto page=static_cast<uint32_t *>(allocs[media?10:11].cpu)+(media?sizeof(CTMemory)/4:0);
                 assert(page[0]==8192); page[1]=3;
             }
             auto header=(msg[-1]&0xffff0000)|1;
@@ -109,7 +118,7 @@ struct Board : Sim {
             unsigned i=msg[2]-Contexts::first;
             assert(i<Contexts::capacity && msg[3]==(boot.clients.slots[i].kind==Contexts::Compute ? 4u:
                 boot.clients.slots[i].kind==Contexts::Copy ? 3u:0u));
-            auto base=w.address(PowerPages)+4*page+i*Contexts::stride;
+            auto base=w.address(PowerPages)+2*page+i*Contexts::stride;
             assert(msg[10]==((base+ringBytes)|0x119));
             registrations.push_back(msg[2]);
         } else if (*msg==0x2000100b) {
@@ -121,7 +130,7 @@ struct Board : Sim {
         } else if (*msg==0x20001000 && id>=Contexts::first) {
             unsigned i=id-Contexts::first;
             assert(i<Contexts::capacity);
-            auto ring=static_cast<uint32_t *>(allocs[11].cpu)+page+i*Contexts::stride/4;
+            auto ring=static_cast<uint32_t *>(allocs[11].cpu)+page/2+i*Contexts::stride/4;
             unsigned tail=ring[(ringBytes+page)/4+7];
             assert(tail<ringBytes && !(tail%32));
             auto packet=ring+((tail+ringBytes-32)%ringBytes)/4;
@@ -152,11 +161,12 @@ struct Board : Sim {
     Allocator allocator() {
         return {this,[](void *p,XeMMIO &io){
             auto &s=*static_cast<Board *>(p); io=s.mmio(); return s.power;
-        },[](void *){},[](void *p,unsigned n)->Block {
+        },[](void *){},[](void *p,unsigned n,bool uc)->Block {
             auto &s=*static_cast<Board *>(p);
             unsigned i=s.calls++;
             assert(i<12);
             constexpr unsigned slots[]={8,0,1,2,3,4,9,10,11,5,6,7};
+            assert(uc==(slots[i]==9 || slots[i]==10));
             if (s.fail==i+1) return {};
             void *cpu=nullptr;
             assert(!posix_memalign(&cpu,page,n));
@@ -340,13 +350,24 @@ struct Board : Sim {
         ptes[0]=0;
         assert(!layout.choose(g,mapping,mmio()));
         ptes[0]=0x800003;
-        if (huawei) coldBoot(mapping);
+        if (huawei) {
+            coldBoot(mapping);
+            regs[0xc050]=0x7f3001; regs[0xc340]=0x4001;
+            regs[0x38c050]=0x6f7001; regs[0x38c340]=0x100003;
+            // Cold GSM, with the GOP and an unrelated Present mapping left intact.
+            for (unsigned i=0;i<0x400000/page+GsmScan::pages*2;++i)
+                gsm[i]=(1ull<<63)|(uint64_t(i)<<12)|(i&1);
+        }
         gsm[0x1800000/page]=0x12345001; // unrelated firmware mapping
         auto initial=gsm;
         assert(layout.choose(g,mapping,mmio()) && layout.end==uint64_t(g.surface)+pixelBytes);
         w=layout.window;
         assert(w.base>0x1800000 && uint64_t(w.base)+w.bytes<=ggttTop);
         assert(huawei ? layout.end==0xfff18000 && w.base+w.bytes<=layout.first : w.base>=layout.end);
+        if (huawei) {
+            assert(layout.scan.invalidHigh==GsmScan::pages && !layout.scan.validPresent);
+            for (unsigned i=0;i<GsmScan::pages;++i) initial[w.base/page+i]=0;
+        }
         Boot image{};
         Block pixels{this,nullptr,0x200000000ull,pixelBytes};
         XeHardwareOwner owner;
@@ -360,19 +381,22 @@ struct Board : Sim {
         },[](void *p){ static_cast<Board *>(p)->maps=0; }};
         if (barFault==3) css[16]++;
         if (barFault==4) w.gsm[42]=1;
-        bool ok=provider.XeReserveMTL7D55V1(bars,allocator(),gfx0::primary,6,w.base,w.bytes,pixels,
+        bool ok=provider.XeReserveMTL7D55V1(bars,allocator(),gfx0::primary,6,layout,pixels,
                     path?data.data():reinterpret_cast<uint8_t *>(css),path?unsigned(data.size()):sizeof(css)) &&
                 provider.XeAcquireMTL7D55V1(gfx0::revision,image) &&
                 boot.addSurface({this,nullptr,0x202000000ull,pixelBytes}) &&
                 boot.addSurface({this,nullptr,0x204000000ull,pixelBytes}) &&
                 boot.protect(g,mapping,layout.entry) && owner.acquire(allocator(),image);
-        if (barFault==4) { assert(w.gsm[42]==1); w.gsm[42]=0; }
+        if (barFault==4) {
+            assert(!diag.ggtt && diag.validPresent==1 && w.gsm[42]==1);
+            w.gsm[42]=0;
+        }
         if (ok) {
             Graphics gpu(mmio());
             PowerLease domains{};
             bool cycles=!shutdownFault && (fault==none || fault>=mediaWake);
             if (cycles) assert(boot.power(domains) && gpu.attachPower(domains));
-            ok=gpu.start(owner.boot);
+            ok=gpu.start(owner.boot,&diag);
             if (ok) {
                 Routes routes;
                 assert(routes.enable(mmio()) && (regs[0x4440c]&1) && (regs[0x4441c]&1));
@@ -423,6 +447,8 @@ struct Board : Sim {
             if (fault==wake || fault==mediaWake)
                 assert(diag.step==Diagnostic::Force && !diag.fw[fault==mediaWake]);
             else assert(diag.step==Diagnostic::GuC && diag.fw[0]);
+            if (fault==ready || fault==dma) assert(diag.gt[0].status==(fault==ready?0u:0xf000u));
+            if (fault==mediaDMA) assert(!diag.gt[1].status && diag.gt[0].status==0xf000);
             if (fault==mediaDMA || fault==mediaReply) assert(diag.guc==3 && diag.fw[1]);
         }
         power=false;
@@ -430,6 +456,9 @@ struct Board : Sim {
     uint64_t execute(Graphics &gpu, AddressSpace &as, unsigned expected) {
         auto &a=*static_cast<AdsBlob *>(allocs[0].cpu);
         assert(a.header.priv==w.address(ADS)+0x6000 && a.header.policies==w.address(ADS)+4572);
+        assert(a.header.wa[2]==8 && !a.header.wa[1]);
+        auto wa=static_cast<uint32_t *>(allocs[0].cpu)+(a.header.wa[0]-w.address(ADS))/4;
+        assert(wa[0]==0x90020000 && wa[1]==0x900b0000);
         assert(a.policy.valid && a.info.map[4][0]==0 && a.info.map[4][1]==32 && a.info.masks[0]==1);
         for (unsigned i=1;i<=2;++i) {
             auto regs=static_cast<uint32_t *>(allocs[i].cpu)+(ringBytes+page)/4;

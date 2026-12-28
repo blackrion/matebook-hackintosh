@@ -123,7 +123,8 @@ for name, providers in {
             diag = ("compositor_faults compositor_recoveries compositor_rebuilds pci_command pci_pmcsr_before pci_pmcsr gmd_id fw_gt0_ok fw_gt1_ok "
                     "context_capacity contexts_active compositor_guc_id contexts_quarantined contexts_banned "
                     "contexts_restored contexts_refused context_submissions context_doorbells context_timeouts "
-                    "guc_stage ggtt_ok irq_mode wake_count" if name == "XeGraphics" else
+                    "ggtt_base ggtt_valid_present ggtt_invalid_high wopcm_size wopcm_offset guc_status "
+                    "media_wopcm_size media_wopcm_offset media_guc_status irq_reg irq_value guc_stage ggtt_ok irq_mode wake_count" if name == "XeGraphics" else
                     "color_commits color_readback_failures color_rollbacks psr2_exit_timeouts fbc_blocks psr2_requested "
                     "graphics_bound gop_base_hi gop_base_lo gop_width gop_height gop_conf gop_ddi gop_ctl gop_misc gop_h gop_v gop_surf gop_live gop_stride gop_size gop_pos gop_offset gop_dpa gop_stride_raw gop_reject_reason "
                     "bpc mode_id depth_index pixel_format refresh_hz vbl_enabled pipe_active "

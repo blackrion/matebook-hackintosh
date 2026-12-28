@@ -205,11 +205,11 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
         xe::GraphicsSnapshot snapshot{diag};
         if (platform) snapshot.pm=platform->pm;
         if (engine) {
-            auto stats=compositor;
+            auto stats=platform->compositor;
             snapshot.faults=stats.faults;
             snapshot.recovered=stats.recovered;
             snapshot.rebuilt=stats.rebuilt;
-            snapshot.timeouts=timeouts;
+            snapshot.timeouts=platform->timeouts;
             using C=xe::Contexts;
             if (auto bank=engine->clients) {
                 snapshot.capacity=C::capacity;
@@ -237,8 +237,6 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
     xe::Platform *platform = nullptr;
     XeEventMachine *machine = nullptr;
     xe::Graphics *engine = nullptr;
-    xe::Recovery::Stats compositor{};
-    uint64_t timeouts=0;
     Family ops{};
 
 public:
@@ -256,10 +254,10 @@ public:
             if (!as.watchdogNS) continue; // already quarantined, no second teardown
             if (failedTimer || t>=as.watchdogNS) {
                 as.watchdogNS=0;
-                ++timeouts;
-                if (as.display) ++compositor.faults;
+                ++platform->timeouts;
+                if (as.display) ++platform->compositor.faults;
                 if (as.timeout(*engine,as.inFlight())) {
-                    if (as.display) { ++compositor.recovered; ++compositor.rebuilt; }
+                    if (as.display) { ++platform->compositor.recovered; ++platform->compositor.rebuilt; }
                     c->reap();
                 } else diag.fail();
                 report();
@@ -282,8 +280,10 @@ public:
         // Keep add/removeEventSource outside this gate (workloop lock order).
         xe::Locked guard(device.gate);
         platform->timer=timer;
-        if (!platform->routes.enable(device.owner.io)) return false;
         diag.irq=device.source.mode;
+        bool enabled=platform->routes.enable(device.owner.io);
+        diag.route=platform->routes.last;
+        if (!enabled) return false;
         diag.mark(D::FamilyStart);
         displayStatus(true,true);
         report();
@@ -362,10 +362,12 @@ public:
             diag.guc=2;
             report();
             engine = new xe::Graphics(owner.io);
-            if (engine && engine->attachPower(lease->power) && engine->start(owner.boot)) {
+            if (engine && engine->attachPower(lease->power) && engine->start(owner.boot,&diag)) {
                 diag.mark(D::IRQ);
                 report();
-                if (lease->routes.prepare(owner.io) && device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
+                bool prepared=lease->routes.prepare(owner.io);
+                diag.route=lease->routes.last;
+                if (prepared && device.listen(this, [](OSObject *obj, IOInterruptEventSource *, int) {
                         auto g = static_cast<XeGraphics *>(obj);
                         auto &d = g->device;
                         xe::Locked guard(d.gate);
@@ -428,7 +430,9 @@ public:
             if (!engine->activate()) { engine->stop(); return error(); }
             diag.guc=4;
             diag.mark(D::IRQ);
-            if (!platform->routes.enable(owner.io)) { engine->stop(); return error(); }
+            bool enabled=platform->routes.enable(owner.io);
+            diag.route=platform->routes.last;
+            if (!enabled) { engine->stop(); return error(); }
             diag.mark(D::Resume);
             displayStatus(true,true);
         } else if (!engine->active()) {
@@ -954,7 +958,7 @@ void *XeGraphics::newMemoryMap() {
     if (map) map->graphics = this;
     return map;
 }
-static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + sizeof(xe::GraphicsDiag) + sizeof(Family) + 56);
+static_assert(sizeof(XeGraphics) == sizeof(IOGraphicsAccelerator2) + sizeof(xe::Device) + sizeof(xe::GraphicsDiag) + sizeof(Family) + 24);
 OSDefineMetaClassAndStructors(XeGraphics, IOGraphicsAccelerator2)
 extern "C" {
 // Module loading is independent of the IOService hardware start guard.

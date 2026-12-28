@@ -159,7 +159,7 @@ static void run() {
     A aux({&sink,AuxSim::load,AuxSim::store,[](unsigned){}});
     unsigned level=0;
     sink.dp[0x701]=1; sink.dp[0x702]=6; sink.dp[0x724]=12;
-    assert(aux.slider(level,false)==A::Invalid);
+    assert(aux.slider(level,false)==A::Ok && level==1024 && !sink.dp[0x721] && !sink.steps);
     sink.dp[0x721]=2;
     sink.dp[0x722]=8;
     assert(aux.slider(level,false)==A::Ok && level==512);

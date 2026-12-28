@@ -13,7 +13,7 @@ struct Allocator {
     void *ctx;
     bool (*map)(void *, XeMMIO &);
     void (*unmap)(void *);
-    Block (*alloc)(void *, unsigned);
+    Block (*alloc)(void *, unsigned, bool uncached);
     void (*drop)(void *, Block);
     bool (*pin)(void *, Block, uint32_t);
     void (*unpin)(void *, Block, uint32_t);
