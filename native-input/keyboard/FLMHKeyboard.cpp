@@ -10,6 +10,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSData.h>
 #include "Ports.hpp"
 #else
@@ -29,7 +30,32 @@ class FLMHKeyboard : public IOHIDDevice {
     OSDeclareDefaultStructors(FLMHKeyboard)
 #if FLMH_KBD_ALLOW_START
     uint8_t requested=0;
+    static constexpr unsigned capacity=32;
+    OSArray *history=nullptr;
+    OSNumber *slots[capacity+1]{};
+    uint64_t total=0;
+    bool publishHistory() {
+        history=OSArray::withCapacity(capacity+1);
+        if (!history) return false;
+        for (auto &slot:slots) {
+            slot=OSNumber::withNumber(0ULL,64);
+            if (!slot) return false;
+            bool ok=history->setObject(slot);
+            slot->release(); // history owns every published number
+            if (!ok) return false;
+        }
+        return setProperty("FLMHUnknownScans",history);
+    }
 public:
+    void free() override {
+        OSSafeReleaseNULL(history);
+        IOHIDDevice::free();
+    }
+    // One work-loop writer. Index zero is the count, followed by raw codes.
+    void recordUnknown(uint32_t raw) {
+        slots[1+total%capacity]->setValue(raw);
+        slots[0]->setValue(++total);
+    }
     static bool report(void *ctx,const uint8_t *data,unsigned size) {
         auto *buf=IOBufferMemoryDescriptor::withBytes(data,size,kIODirectionNone);
         if (!buf) return false;
@@ -62,7 +88,12 @@ public:
 #endif
 public:
     bool start(IOService *provider) override {
-        return FLMH_KBD_ALLOW_START && IOHIDDevice::start(provider);
+#if FLMH_KBD_ALLOW_START
+        return publishHistory() && IOHIDDevice::start(provider);
+#else
+        (void)provider;
+        return false;
+#endif
     }
     OSString *newTransportString() const override { return OSString::withCString("PS/2"); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {

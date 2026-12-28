@@ -25,6 +25,7 @@ static void checkDescriptor(const Bytes &b) {
 #include "../kext/FLMHTouchpad.cpp"
 
 #include "i8042.inc"
+#include "features.inc"
 
 static Capture *consumer;
 static unsigned edges;
@@ -124,6 +125,7 @@ static void startup() {
                    s.read(0x20)==200 && s.read(0x7c)==65542 && s.read(0x9c)==1);
             assert(g[0x218]==513 && g[0x960]==0x40800100);
             fire();
+            handshake(IOHIDDevice::trackpad);
             assert(s.lengths==std::vector<size_t>({30,0,0,32,665,0,0}));
             assert(s.writes==std::vector<Bytes>({{1,0},{5,0,0,8},{5,0,0,1},{},{2,0},
                 {5,0,51,3,6,0,5,0,3,3,0},{5,0,53,3,6,0,5,0,5,3,0}}));
@@ -265,5 +267,5 @@ static void startup() {
     }
     consumer=nullptr;
     assert(!OSObject::live && log.frames==5409 && edges==2402 && paths==11000);
-    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 5409 frames, 2402 mouse edges, 11000 baseline paths, 200 cycles, storm/NACK/partial/busy/stale IRQ, live mock objects=0");
+    std::puts("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 5409 frames, 2402 mouse edges, 11000 baseline paths, 200 cycles + V2 Feature handshake, storm/NACK/partial/busy/stale IRQ, live mock objects=0");
 }

@@ -1,4 +1,4 @@
-# FLMHTouchpad + FLMHKeyboard · Phase A1
+# FLMHTouchpad + FLMHKeyboard · Phase A2
 
 MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链接依赖。**原始 PTP 自动接管未成立**。现役设备依靠转换层，不能据此卸载现有驱动。
 
@@ -17,6 +17,14 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链
 [i8042](keyboard/I8042.hpp) 在同一工作循环处理 IRQ、PM 和 LED。唤醒时两次核对控制字，保留第二通道设置，开启翻译，停扫并恢复默认值，选择扫描集 2，恢复 LED 后开启 IRQ 1 和扫描。睡眠和故障时屏蔽事件源，尝试恢复原控制字，释放键盘和消费键。状态轮询间隔 10 µs，输入忙上限 200 次，单字节响应上限 2,000 次，RESEND 每字节最多重发两次。每次最多排空 64 字节，每 25 ms 允许 64 次中断，故障按 50/100/200/400 ms 退避。只在命令事务中等待响应，常态由中断读键。未验证固件时序、实际输出报告格式、IRQ 竞争及睡醒恢复。
 
 批量输入上限 64 B，溢出、未知码、前缀中断超时 50 ms 或单键 30 s 未刷新均清键。发送失败在下一次调用重试双报告释放。超时是离线假设，长按不重复的修饰键可能被提前释放。
+
+START=1 下，按顺序各按一次 Fn 组合键，松键后读取最近 32 条未映射码。下面一条命令按时间顺序输出十六进制。超过 32 条时分批读取。
+
+```sh
+ioreg -r -c FLMHKeyboard -a | python3 -c 'import plistlib,sys; n,*r=plistlib.loads(sys.stdin.buffer.read())[0]["FLMHUnknownScans"]; print(n,*(f"{r[i%32]:04x}" for i in range(max(0,n-32),n)))'
+```
+
+FLMHUnknownScans 第 0 项为累计数，其余 32 项循环覆盖，跨睡醒保留。启动时预建数组和数字，工作循环只更新槽值与计数，无按键日志或写入接口。读取与更新可能交错。普通未知码保留原字节，E0 保留两字节，含断码高位。测试 EC 入口以 0x10000 / 0x20000 标记按下 / 松开。现有提供者只接 PS/2，独立 EC、ACPI 事件和已有映射不会入环。正常键、假 Shift 和 Pause 不记录。
 
 [键盘仿真](tests/keyboard.cpp) 驱动同一解码器和报告生成器，检查 200 轮睡醒、截断 E0、丢断码、溢出、12,800 个连续坏字节、接收失败和并发时间戳更新。未加载键盘 kext，未验证系统枚举、真实 PM 通知和热键响应。
 
@@ -69,14 +77,31 @@ FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。单独
 
 仅在 RESET、描述符和 Feature 写入成功后创建 IOHIDDevice 子设备。总线仍逐字节验证 665 B 描述符并解码 GXTP ID 4。对外由 [HID 描述符](core/Mt2Hid.hpp) 声明 Apple 641 所需集合。下表基于 25G342 的现役 ioreg 与本项目主机仿真，新驱动尚未加载。
 
-|层级|现役观察|A1 策略|
+|层级|现役观察|A2 策略|
 |---|---|---|
-|IOHIDInterface|I2C，1452:641，VersionNumber 2052，LocationID 339738624，ReportInterval 8000|由 IOHIDDevice 返回相同数值，产品名 FLMH GXTP7863，不沿用模拟器序列号|
+|IOHIDInterface|I2C，1452:641，VersionNumber 2052，LocationID 339738624，ReportInterval 8000|由 IOHIDDevice 返回相同数值，Product 为 Magic Trackpad 2，Manufacturer 为 Apple Inc.，不沿用模拟器序列号|
 |PrimaryUsagePage / PrimaryUsage 和 DeviceUsagePairs|主用途 1/2，另有 1/1、13/5、65280/12|由描述符生成，主机检查集合顺序和报告位数|
 |输入容量（含 ID）|2 为 8 B，0x3f 为 17 B，0x44 为 1388 B|保留 0x3f 集合，不合成其数据。MT2 只发有效长度 22–242 B|
-|AppleMultitouchDevice|Multitouch ID 339738624，Sensor Surface Width/Height 11760/6959，30 列 22 行，ActuationSupported 为真|下游属性留待系统生成并在 U 盘核对。未仿造力反馈或验证特性握手|
+|AppleMultitouchDevice|Multitouch ID 339738624，Sensor Surface Width/Height 11760/6959，30 列 22 行，ActuationSupported 为真|通过 LocationID、Feature 和系统 641 默认属性生成，待 U 盘核对|
 
 MtAdapter 在内核过滤新触点、掌压和边缘误触后直接进入 Mt2Encoder。机械按键边沿先送 ID 2，再送 0x44。两次 handleReport 独立，记录已交付的按键状态，若后续路径失败，故障清理会补发松键并沿用未提交的帧序号。首次上电且无待释放状态时跳过空释放，避免在 HID 发布前发包。休眠屏蔽 GPIO、释放触点、发送 SLEEP、禁用控制器。停止时释放事件源、子设备、会话和映射，恢复 PCI 内存解码。上机仍需验证内核匹配、真实按键和抬起行为、PM 并发、共享中断和异常退出。
+
+### 25G342 的 Feature 握手
+
+只读 `ioreg -r -n VoodooInputSimulatorDevice -lw0` 显示现役 HID 的 MaxFeatureReportSize 为 1，描述符只有输入集合。保留这种布局。641 的 DefaultMultitouchProperties 已含 MT Built-In、ForceSupported 和 ActuationSupported 三个真值。它们属于系统下游默认值，不能证明 GXTP 有压感或振动硬件。上游未见独立 Built-In 键。AppleTopCaseHIDEventDriver 的 Trackpad::start 在 0x5bb9 调父类，V2::newMultitouchProperties 在 AppleMultitouchDriver 0x10691、0x10830 读取默认字典和 LocationID。
+
+[应答表](core/MtFeatures.hpp) 由本机 KDK x86_64 解码逻辑与现役 AppleMultitouchDevice 属性推导，未抓取现役驱动的动态 Feature 事务。IOHIDFamily 的 IOHIDInterface 在 0x1fb32、0x1fb60 把 ID 放在 options 低字节。V2 在 0x100e7、0x10452 使用 Feature 类型 2，0xffd8、0x10018–0x10022 为 ID 加一字节再剥离。GET 缩短 IOBufferMemoryDescriptor 到实际长度。短缓冲拒绝且不写入。
+
+|请求 ID|实现与依据|
+|---|---|
+|01 SET / GET|0x10591–0x1063b 写入 01、目标 ID，读取 01、目标 ID、00、负载长度 LE16。0x23b6、0x26ed 要求状态 0 和非零长度。睡醒或重试清除选择，未选择时拒绝查询。|
+|D1 / D3 GET|0x52f5、0x5322–0x5441 解出 Family ID 129、小端 1、22 行 30 列、BCD 0x0395、最大包 1378。D3 取 12 字节负载，未解释的偏移 5–7 置零。|
+|D0 / A1 GET|0x51a7、0x522e 对应 Sensor Region Descriptor 和 Param，按现役属性返回 15、6 字节。|
+|D9 GET|0x528b–0x52ea 读取 16 字节 Surface Descriptor，含宽高和四个有符号边界。|
+|7F GET|0x5450 接受 2 或 4 字节，选 2 字节表示虚拟设备无 Critical Errors。|
+|DB 及其他未知请求|0x4f39–0x4f41 批量查询失败后转 0x5089 分项读取，列表见 0x4aa4。返回 kIOReturnUnsupported。无证据的模式、电池、电源写入同样拒绝。0x2cc0 检查电源回调。底层 GXTP 的 Feature 3/5 仍由独立唤醒序列处理。|
+
+[握手仿真](tests/features.inc) 在每次模拟启动与故障恢复后经过 HID 虚方法核对数据、长度、错误码和选择重置。真实 Apple 驱动调用顺序、接管及睡醒需独立 U 盘确认。
 
 ## 端到端仿真
 

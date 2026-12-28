@@ -117,6 +117,15 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
         assert(!irq->enabled && !timer->armed);
     }
     power(true);
+    auto &ring=IOService::keyboard->historyProperty->values;
+    assert(ring.size()==33 && !ring[0]->value); // 200 cycles of mapped keys
+    scan({0xe0,0x7b,0xe0,0xfb,0x59,0xd9});
+    assert(ring[0]->value==4 && ring[1]->value==0xe07b && ring[2]->value==0xe0fb);
+    assert(ring[3]->value==0x59 && ring[4]->value==0xd9);
+    for (unsigned i=0;i<40;i++) scan({0xe0,uint8_t(i%2 ? 0xf9 : 0x79)});
+    assert(ring[0]->value==44);
+    for (unsigned i=1;i<=32;i++) assert(ring[i]->value==(i%2 ? 0xe079u : 0xe0f9u));
+    timer->fire();
     for (unsigned i=0;i<64;i++) irq->fire();
     assert(irq->enabled);
     irq->fire();

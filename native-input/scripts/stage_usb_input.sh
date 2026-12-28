@@ -41,7 +41,8 @@ ISOLATED USB EXPERIMENT | 25G342 x86_64 | FLMH_INPUT_ALLOW_START=1 | FLMH_KBD_AL
    核实 Multitouch ID、尺寸、点击和握手。检查单指方向、边缘、机械拖拽、双指滚动缩放、
    三至五指手势和掌压。留意 GPIO 73 风暴、卡顿、丢触和异常唤醒。
    ioreg -r -n FLMHSet1Provider -lw0 检查 PS2K / PNP0303、FLMHKeyboard、HID；
-   核对修饰键、方向键、Caps LED、音量和松键。专用 EC Fn 码未验证。
+   核对修饰键、方向键、Caps LED、音量和松键。专用 EC Fn 码未验证。松键后执行
+   ioreg -r -c FLMHKeyboard -lw0 | grep FLMHUnknownScans 读取计数及 32 槽未知码。
    联测持续双指，打字后 250 ms 内新增触点应受抑制，窗口后恢复。按住键和触点睡醒，
    检查无粘键、残留点击、失联或重复服务。解析通过不能证明系统手势或 PM 成功。
 5. 失去输入、卡死、panic 或任何异常即停止。关机拔掉实验盘，选择原盘或救援盘。

@@ -89,6 +89,7 @@ bool Set1::ec(uint16_t code,bool down,uint64_t now) {
         last=now;
         return change(256+i,consumer|uint16_t(bindings[i].action),down,now);
     }
+    if (sink.unknown) sink.unknown(sink.context,(down ? 0x10000u : 0x20000u)|code);
     return false;
 }
 
@@ -108,7 +109,11 @@ bool Set1::byte(uint8_t b,uint64_t now) {
     prefix=0;
     if (slot==0xaa || slot==0xb6) return true; // E0 fake shifts
     auto usage=key(slot);
-    if (!usage) { releaseAllKeys(); return false; }
+    if (!usage) {
+        if (sink.unknown) sink.unknown(sink.context,(slot>=128 ? 0xe000u : 0u)|b);
+        releaseAllKeys();
+        return false;
+    }
     return change(slot,usage,!(b&128),now);
 }
 

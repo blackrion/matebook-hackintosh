@@ -17,6 +17,7 @@
 
 #include "../core/Mt2Report.hpp"
 #include "../core/Mt2Hid.hpp"
+#include "../core/MtFeatures.hpp"
 
 #ifndef FLMH_INPUT_ALLOW_START
 #define FLMH_INPUT_ALLOW_START 0
@@ -33,13 +34,37 @@ public:
         return FLMH_INPUT_ALLOW_START && verified && IOHIDDevice::start(provider);
     }
     bool verified=false;
+#if FLMH_INPUT_ALLOW_START
+    flmh::MtFeatures features;
+    using IOHIDDevice::getReport;
+    using IOHIDDevice::setReport;
+    IOReturn getReport(IOMemoryDescriptor *buf,IOHIDReportType type,IOOptionBits options) override {
+        if (type!=kIOHIDReportTypeFeature) return kIOReturnUnsupported;
+        auto reply=features.get(uint8_t(options));
+        if (!reply.size) return kIOReturnUnsupported;
+        if (!buf || buf->getLength()<reply.size) return kIOReturnBadArgument;
+        auto *buffer=OSDynamicCast(IOBufferMemoryDescriptor,buf);
+        if (!buffer && buf->getLength()!=reply.size) return kIOReturnBadArgument;
+        if (buf->writeBytes(0,reply.bytes,reply.size)!=reply.size) return kIOReturnError;
+        if (buffer) buffer->setLength(reply.size);
+        return kIOReturnSuccess;
+    }
+    IOReturn setReport(IOMemoryDescriptor *buf,IOHIDReportType type,IOOptionBits options) override {
+        if (type!=kIOHIDReportTypeFeature || uint8_t(options)!=1) return kIOReturnUnsupported;
+        uint8_t query[2];
+        if (!buf || buf->getLength()!=2 || buf->readBytes(0,query,2)!=2 || query[0]!=1)
+            return kIOReturnBadArgument;
+        return features.select(query[1]) ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+#endif
     OSString *newTransportString() const override { return OSString::withCString("I2C"); }
     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(1452,32); }
     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(641,32); }
     OSNumber *newVersionNumber() const override { return OSNumber::withNumber(2052,32); }
     OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(339738624,32); }
     OSNumber *newReportIntervalNumber() const override { return OSNumber::withNumber(8000,32); }
-    OSString *newProductString() const override { return OSString::withCString("FLMH GXTP7863"); }
+    OSString *newProductString() const override { return OSString::withCString("Magic Trackpad 2"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out || !verified) return kIOReturnBadArgument;
         *out=IOBufferMemoryDescriptor::withBytes(flmh::mt2Descriptor,sizeof flmh::mt2Descriptor,kIODirectionNone);
@@ -115,6 +140,7 @@ class FLMHLpss : public IOService {
         return true;
     }
     bool wake() {
+        if (child) child->features.reset();
         flmh::Community73 pin{};
         auto io=regs(bar);
         if (!flmh::MeteorLake::controller(io,bar->getPhysicalAddress(),bar->getLength()) ||

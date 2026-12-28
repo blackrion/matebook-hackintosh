@@ -11,7 +11,7 @@ using IOReturn=int;
 using UInt32=unsigned;
 using IOOptionBits=unsigned;
 using IOHIDReportType=int;
-constexpr int kIOHIDReportTypeOutput=42;
+constexpr int kIOHIDReportTypeOutput=42,kIOHIDReportTypeFeature=43,kIOReturnUnsupported=44,kIOReturnError=45;
 enum { kIOReturnSuccess=0, IOPMAckImplied=0, kIOReturnNoMemory=1, kIOReturnBadArgument,
        kIODirectionNone,kIOHIDReportTypeInput,kIOServiceSynchronous,kIOPMPowerOn,kIOPMDeviceUsable };
 struct IOPMPowerState { unsigned fields[12]; };
@@ -22,13 +22,24 @@ struct OSObject {
     OSObject(){++live;}
     virtual ~OSObject(){--live;}
     unsigned refs=1;
-    void release(){if (!--refs) delete this;}
+    virtual void free(){}
+    void release(){if (!--refs) {free();delete this;}}
 };
 struct OSNumber : OSObject {
-    int value;
-    static OSNumber *withNumber(int v,int){auto *n=new OSNumber; n->value=v; return n;}
+    uint64_t value;
+    void setValue(uint64_t v){value=v;}
+    static OSNumber *withNumber(uint64_t v,int){auto *n=new OSNumber; n->value=v; return n;}
 };
-struct OSString {static OSString *withCString(const char *){return nullptr;}};
+struct OSArray : OSObject {
+    std::vector<OSNumber *> values;
+    static OSArray *withCapacity(unsigned){return new OSArray;}
+    bool setObject(OSNumber *n){++n->refs;values.push_back(n);return true;}
+    ~OSArray(){for (auto *n:values) n->release();}
+};
+struct OSString : OSObject {
+    const char *value;
+    static OSString *withCString(const char *s){auto *v=new OSString;v->value=s;return v;}
+};
 struct IOMemoryMap : OSObject {
     flmh::Registers hooks;
     uint64_t address,size;
@@ -39,6 +50,12 @@ struct IOMemoryMap : OSObject {
 static flmh::Registers controllerIO,padIO;
 static bool occupied;
 struct IOService : OSObject {
+    OSArray *historyProperty=nullptr;
+    bool setProperty(const char *name,OSArray *a){
+        assert(!strcmp(name,"FLMHUnknownScans"));
+        historyProperty=a;
+        return true;
+    }
     IOService *owner=nullptr;
     bool pm=false,ps2=false;
     inline static IOService *pad=nullptr;
@@ -87,6 +104,10 @@ struct IOPCIDevice : IOService {
 struct IOBufferMemoryDescriptor : OSObject {
     Bytes bytes;
     size_t getLength(){return bytes.size();}
+    void setLength(unsigned n){bytes.resize(n);}
+    size_t writeBytes(unsigned i,const void *p,unsigned n){
+        assert(i+n<=bytes.size()); memcpy(bytes.data()+i,p,n); return n;
+    }
     size_t readBytes(unsigned i,void *p,unsigned n){
         assert(i+n<=bytes.size()); memcpy(p,bytes.data()+i,n); return n;
     }
@@ -100,6 +121,9 @@ using IOMemoryDescriptor=IOBufferMemoryDescriptor;
 static void receive(const Bytes &);
 struct IOHIDDevice : IOService {
     virtual OSString *newTransportString() const=0;
+    inline static IOHIDDevice *trackpad=nullptr;
+    virtual int getReport(IOMemoryDescriptor *,int,unsigned){return 1;}
+    virtual OSString *newManufacturerString() const{return nullptr;}
     virtual int setReport(IOMemoryDescriptor *,int,unsigned){return 1;}
     virtual OSNumber *newVendorIDNumber() const{return nullptr;}
     virtual OSNumber *newProductIDNumber() const{return nullptr;}
@@ -112,13 +136,17 @@ struct IOHIDDevice : IOService {
         IOMemoryDescriptor *b=nullptr;
         assert(!newReportDescriptor(&b));
         if (b->bytes.at(3)==2) {
-            auto check=[](OSNumber *n,int v){assert(n && n->value==v); n->release();};
+            auto check=[](OSNumber *n,uint64_t v){assert(n && n->value==v); n->release();};
             check(newVendorIDNumber(),1452);
             check(newProductIDNumber(),641);
             check(newVersionNumber(),2052);
             check(newLocationIDNumber(),339738624);
             check(newReportIntervalNumber(),8000);
             checkDescriptor(b->bytes);
+            trackpad=this;
+            auto *product=newProductString(),*maker=newManufacturerString();
+            assert(!strcmp(product->value,"Magic Trackpad 2") && !strcmp(maker->value,"Apple Inc."));
+            product->release(); maker->release();
         }
         else {
             assert(b->bytes.at(1)==1 && b->bytes.at(3)==6);

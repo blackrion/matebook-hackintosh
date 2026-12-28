@@ -9,7 +9,7 @@ using namespace flmh;
 struct Host {
     Typing clock;
     uint8_t keys[29]{};
-    unsigned media=0,reports=0;
+    unsigned media=0,reports=0,unknown=0;
     bool accept=true;
     bool held(unsigned usage) const { return keys[usage/8]&(1u<<(usage%8)); }
     void empty() const {
@@ -35,7 +35,9 @@ struct Host {
 int main() {
     Host h;
     constexpr EcBinding fixture[]={{0x1234,Fn::keyboardBrighter},{0x2345,Fn::dimmer}};
-    Set1 k({&h,Host::report,Host::press},fixture,2);
+    Set1 k({&h,Host::report,Host::press,[](void *ctx,uint32_t raw){
+        static_cast<Host *>(ctx)->unknown=raw;
+    }},fixture,2);
     assert(k.byte(0x2a,1) && h.held(225) && !h.clock.recent(1,1));
     assert(k.byte(0x3a,2) && h.held(57) && h.clock.recent(2,1));
     assert(k.byte(0x3a,3) && h.reports==2 && !h.clock.recent(3,1));
@@ -44,6 +46,8 @@ int main() {
                        0xe1,0x1d,0x45,0xe1,0x9d,0xc5};
     assert(k.receive(special,sizeof special,6) && h.reports==8);
     h.empty();
+    assert(!h.unknown && !k.ec(0xabcd,true,7) && h.unknown==0x1abcd);
+    assert(!k.ec(0xabcd,false,7) && h.unknown==0x2abcd);
     assert(!k.ec(0,true,7) && k.ec(0x1234,true,8) && h.media==0x79);
     assert(k.ec(0x1234,false,9) && k.ec(0x2345,true,10) && h.media==0x70);
     assert(k.ec(0x2345,false,11) && !h.clock.recent(11,5));

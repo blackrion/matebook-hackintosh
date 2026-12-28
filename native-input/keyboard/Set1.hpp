@@ -13,6 +13,7 @@ struct KeyboardSink {
     void *context;
     bool (*report)(void *,const uint8_t *,unsigned);
     void (*press)(void *,uint64_t);
+    void (*unknown)(void *,uint32_t)=nullptr;
 };
 
 // One serialized provider. IDs 1 and 2 are independent HID input reports.

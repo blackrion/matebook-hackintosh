@@ -9,11 +9,14 @@ class FLMHSet1Provider : public IOService {
     bool irqAdded=false,timerAdded=false,pm=false,online=false;
     unsigned retries=0;
     uint8_t applied=0;
-    flmh::Set1 keys{{this,report,press}};
+    flmh::Set1 keys{{this,report,press,unknown}};
     flmh::I8042<KeyboardPorts> controller{keys};
 
     static bool report(void *ctx,const uint8_t *bytes,unsigned size) {
         return FLMHKeyboard::report(static_cast<FLMHSet1Provider *>(ctx)->child,bytes,size);
+    }
+    static void unknown(void *ctx,uint32_t raw) {
+        static_cast<FLMHSet1Provider *>(ctx)->child->recordUnknown(raw);
     }
     static void press(void *ctx,uint64_t us) {
         FLMHKeyboard::press(static_cast<FLMHSet1Provider *>(ctx)->child,us);
