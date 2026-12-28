@@ -18,7 +18,7 @@ import sys
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from scripts.output import BASE, publish
-from usb_manifest import audit_oc_config as oc
+from usb_manifest import audit_oc_config as oc, verify_stack_bundle as stack
 from usb_manifest.verify_stack_bundle import SOURCE_ONLY, directory, locate, inspect, require, GATES, default_start
 
 SCRIPTS = {
@@ -128,11 +128,39 @@ def module(group):
     return result
 
 
-def simulate_oc(tier, path):
+def check_sources(tier, plan, sums, tmp):
+    """Bind the assembled files to the current isolated packages and newest media review."""
+    sources = {}
+    expected = {}
+    groups = oc.GROUPS[:tier] + (("media",) if tier == 3 else ())
+    for group in groups:
+        root = locate(group, tmp) if group == "media" else tmp/f"native-{group}-usb-stage-isolated"
+        digest = stack.manifest(root, group)
+        require(plan.get(group+"_manifest_sha256") == digest, "stale tier source "+group)
+        sources[group] = digest
+        for line in (root/"SHA256SUMS").read_text().splitlines():
+            sha, name = line.split("  ", 1)
+            name = name.removeprefix("./")
+            if name in (*stack.IMPORT_MAPS, "Discovery.md", "discovery.txt"):
+                folder = "Evidence"
+            elif "/" in name:
+                folder = "Kexts" if name.split("/")[0].endswith(".kext") else "Bundles"
+            else:
+                continue
+            expected[folder+"/"+name] = sha
+        require(hashlib.sha256((root/"SHA256SUMS").read_bytes()).hexdigest() == digest,
+                "source changed during audit "+group)
+    actual = {k: v for k, v in sums.items() if k.startswith(("Kexts/", "Bundles/", "Evidence/"))}
+    require(actual == expected, "tier payload differs from source SHA256SUMS")
+    return sources
+
+
+def simulate_oc(tier, path, source_root=None):
     """Audit a disposable config against the assembled delta. Never load its drivers."""
     try:
         digest = complete_manifest(directory(path))
         plan, sums = oc.review(path, tier)
+        sources = check_sources(tier, plan, sums, source_root) if source_root else {}
         rows = list(plan["kernel_enable"].values())
         checks = []
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,7 +188,7 @@ def simulate_oc(tier, path):
             if tier == 2:
                 check_2e(data)
             require(all(ok for ok, _ in checks), " | ".join(msg for ok, msg in checks if not ok))
-        return dict(status="passed", simulated=True, files=len(sums), manifest_sha256=digest,
+        return dict(status="passed", simulated=True, sources=sources, files=len(sums), manifest_sha256=digest,
                     drivers=list(plan["kernel_enable"]), retained_stubs=list(keep),
                     checks=len(checks), live_boot_verified=False)
     except oc.ERRORS as exc:
@@ -208,7 +236,7 @@ def main():
     with ThreadPoolExecutor(max_workers=8) as pool:
         pending = {name: pool.submit(check_command, name, *args) for name, args in jobs.items()}
         for tier, label in enumerate(("tier1", "tier2e", "tier3"), 1):
-            pending[label] = pool.submit(simulate_oc, tier, Path(f"/tmp/native-tier{tier}-usb-stage"))
+            pending[label] = pool.submit(simulate_oc, tier, Path(f"/tmp/native-tier{tier}-usb-stage"), Path("/tmp"))
         sources = {group: pool.submit(step, PYTHON + [__file__, group], 90) for group in SCRIPTS}
         for group, future in sources.items():
             check = future.result()
@@ -224,7 +252,7 @@ def main():
                      for m in modules.values())
     status = "failed" if failed else "incomplete" if incomplete else "passed"
     report = dict(status=status, offline_ready=status == "passed", live_boot_verified=False,
-                  utc=datetime.now(timezone.utc).isoformat(), modules=modules, checks=checks)
+                  checkout=str(HERE.parent), utc=datetime.now(timezone.utc).isoformat(), modules=modules, checks=checks)
     path = BASE/"FULL_NATIVE_STATUS.json"
     publish(path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     for group, result in modules.items():

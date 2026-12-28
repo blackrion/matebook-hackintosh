@@ -2,6 +2,14 @@
 
 在仓库根运行 `native-platform/acceptance/verify_six_pillars_live.py` 查看六项静默快照，加 `--json` 读取详细观测、采集异常和待验证范围。只读默认 CoreAudio 端点，不启流。CPU 用现有 16 线程 mach_absolute_time 抽样检查当前唤醒窗口。Wi-Fi 速率来自 CoreWLAN。媒体审查仅验证最新临时包，另列注册表公布状态。ok 表示本轮观测符合检查条件，check 包含退化或缺失。退出码表示快照程序是否成功运行，未作白果签收。
 
+将两次静默快照分别保存为 JSON，执行
+`python3 -B native-platform/acceptance/compare_six_pillars.py before.json after.json --json`。
+退出码 0 表示没有新增告警，1 表示退化、配置漂移、数据丢失或计数器重置，2 表示输入无效。
+`pending` 保留当前仍为 check 的标尺。跨启动时变化的累计计数不计算增量。
+温度和风扇上升、Wi-Fi 链路降速都按单次变化提示，需要同负载复测。
+CoreWLAN 的 PHY 6 表示 802.11ax。CoreAudio 默认输入与输出分别列出采样率、缓冲帧数、安全偏移和设备延迟，缺失值为 null。
+`scripts/bench_toolchain.py --summary` 实跑门禁，另列当前工作树最近一次全检报告中的 Clang SA 状态与时间。工作树有改动时门禁会按影响范围构建。
+
 `native-platform/flmh-trim/build.sh --fast` 只验证 START=1、ASan/UBSan、签名和 KDK ABI，不发布审查包。无参构建保留双模式、TSan、leaks 和 SHA-256 校验。
 
 编译默认使用可用的 ccache，设置 `HACKTION_NO_CCACHE=1` 可关闭。并行度默认取活跃逻辑核数，最多 8 项，可用 `HACKTION_JOBS` 调低。
@@ -21,7 +29,7 @@ native-platform/scripts/stage_all_tiers.sh --tier 3
 native-platform/scripts/stage_all_tiers.sh --tier all
 ```
 
-已完成各模块构建时可用 `stage_all_tiers.sh --assemble-only --tier all` 复用现有隔离包，保留签名、ABI、诊断键和 SHA-256 检查。该模式不保证包与当前源码同版。总检同时复核已发布的 Tier 树，旧包不一致会失败。Tier 2/3 配置审计拒绝 Apple NVRAM Add 里残留的 -flmhpm、flmhpmepp、flmhpmeppbat，无法据此判断实际启动参数。
+已完成各模块构建时可用 `stage_all_tiers.sh --assemble-only --tier all` 复用现有隔离包，保留签名、ABI、诊断键和 SHA-256 检查。该模式不保证包与当前源码同版。总检逐档比对隔离包清单摘要与实际复制文件的 SHA-256，Tier 3 还核对最新媒体包。旧包不一致会失败。Tier 2/3 配置审计拒绝 Apple NVRAM Add 里残留的 -flmhpm、flmhpmepp、flmhpmeppbat，无法据此判断实际启动参数。
 
 数字仅总装所选档，`all` 共享各模块构建并依次总装三档。Tier 1 重建输入，Tier 2 增加平台，Tier 3 再构建图形及离线媒体，关闭 XE_METAL_LIVE。输入、平台和图形的默认包保持 START=0，START=1 仅进入独立的 `-isolated` 目录。总装输出到 `/tmp/native-tierN-usb-stage/`。命令失败即停止，旧包可能仍在。仅在成功后按对应审查单手动核对测试盘。脚本不提权、不查找或挂载卷、不写 EFI。
 

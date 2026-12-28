@@ -128,9 +128,9 @@ def flags(p, sdk, resource, src, includes):
     if module == "native-kext":
         if p.suffix in CPP and p.stem not in ("binding", "scheduler", "surfaces", "dual"):
             args += ["-DXE_ALLOW_LIVE_HW_START=1"]
-        if p.stem in ("XeTransport", "Quad", "XeMTLDevice", "handshake", "gen4"):
+        if p.stem in ("XeTransport", "encode_batches", "Quad", "XeMTLDevice", "handshake", "gen4"):
             args += ["-Inative-metal", *includes]
-        if p.stem in ("XeTransport", "Quad"):
+        if p.stem in ("XeTransport", "encode_batches", "Quad"):
             args += system(UAPI)
         if p.stem == "Quad":
             args += ["-DNM_HDR"]
@@ -176,7 +176,7 @@ def missing_dependency(p, args):
     if p.name == "XeMTLDevice.m" and not any((d/"resolve.inc").exists() for d in (CACHE, ROOT/"native-kext/build")):
         return "Metal toolchain (resolve.inc)"
     if (p.parent.name == "xe_submit" or p.stem in (
-            "XeTransport", "Quad", "XeMTLDevice", "gen4", "handshake", "air_render", "air_to_intel",
+            "XeTransport", "encode_batches", "Quad", "XeMTLDevice", "gen4", "handshake", "air_render", "air_to_intel",
             "dump_3layer", "generic_live", "generic_v3", "generic_v4", "test_fc_corpus", "test_quartzcore_corpus",
             "test_skylight_corpus", "test_helper_live")) and not any(a.endswith("/src/intel/genxml") for a in args):
         return "Mesa BRW/NIR headers"

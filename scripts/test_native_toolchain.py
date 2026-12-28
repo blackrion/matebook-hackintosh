@@ -31,6 +31,33 @@ class NativeProfile(unittest.TestCase):
         self.assertFalse(worktrees(record*15)["warning"])
         self.assertTrue(worktrees(record*16)["warning"])
 
+    def test_summary(self):
+        from bench_toolchain import summary, last_analysis
+        from contextlib import redirect_stdout
+        from io import StringIO
+        entries = [dict(file=m+"/unit.c") for m in MODULES]
+        gate = dict(status="passed", checks=dict(analyzer=dict(status="skipped")))
+        args = (dict(count=4, warning=""), dict(hit_pct=0), {"ms": 11, "exit": 0, "violations": 0},
+                {"ms": 1200, "exit": 0}, gate)
+        out = StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(summary(entries, *args), 0)
+            self.assertEqual(summary(entries[:-1], *args), 1)
+            gate["status"] = "failed"
+            self.assertEqual(summary(entries, *args), 1)
+        for text in ["--gate passed", "--gate failed", "Clang SA gate skipped", "0.00%", "violations=0",
+                     *(m+"=1" for m in MODULES)]:
+            self.assertIn(text, out.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"report"
+            report = dict(checkout="other", utc="yesterday", checks=dict(analyzer=dict(
+                status="passed", metrics=dict(warnings=0))))
+            path.write_text(json.dumps(report))
+            self.assertEqual(last_analysis(path), "unknown")
+            report["checkout"] = str(ROOT)
+            path.write_text(json.dumps(report))
+            self.assertIn("passed @ yesterday warnings=0", last_analysis(path))
+
     def test_profile_entry(self):
         from unittest.mock import patch
         import runpy
@@ -181,6 +208,12 @@ class NativeCommands(unittest.TestCase):
             includes = [args[i+1] for i, a in enumerate(args) if a == "-isystem"]
             self.assertTrue(includes[0].endswith("Kernel.framework/Headers"))
             self.assertTrue((Path(includes[1])/"stddef.h").is_file())
+
+    def test_transport_fixture(self):
+        # This fixture includes XeTransport.c directly and needs its full header search path.
+        flags = self.commands["native-kext/tests/encode_batches.c"][:-2]
+        self.assertIn("-Inative-metal", flags)
+        self.assertEqual(flags, self.commands["native-kext/XeMTLDriver/XeTransport.c"][:-2])
 
     def test_offline_probes(self):
         for name in ("native-media/vdbox/encode_session.c", "native-media/vdbox/test_encode_session.c",

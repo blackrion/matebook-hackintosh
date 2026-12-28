@@ -52,6 +52,7 @@ def collect():
     wlan = read("CoreWLAN", lambda: json.loads(command("/usr/bin/osascript", "-l", "JavaScript", "-e",
                 'ObjC.import("CoreWLAN"); let nic=$.CWWiFiClient.sharedWiFiClient.interface;'
                 'JSON.stringify({interface:ObjC.unwrap(nic.interfaceName),'
+                'phy_mode:Number(nic.activePHYMode),'
                 'tx_mbps:Number(nic.transmitRate),power:Boolean(nic.powerOn)})')), {})
     loaded = read("kexts", lambda: command("/usr/bin/kmutil", "showloaded", "--list-only"), "")
     drivers = {name: bool(re.search(r"\."+name+r"\b", loaded)) for name in ("CPUFriend", "CPUFriendDataProvider")}
@@ -61,6 +62,7 @@ def collect():
     return dict(nodes=nodes, wlan=wlan, report=report, audio=read("audio", baseline.default_hal, None),
                 review=read("review", lambda: stage("media", Path("/tmp")), {"status": "failed"}),
                 panel=sysctl("debug.intelxefb_panel_snapshot"), gpu=sysctl("debug.intelxe.stats"),
+                boot=sysctl("kern.bootsessionuuid"), vbl=sysctl("debug.nmxaccel_vbl_miss"),
                 unhandled=sysctl("debug.nmxaccel_color_unhandled"),
                 vectors=probes["xcpm_native_vectors"] if loaded else {}, stats=stats,
                 regressions=read("clock", lambda: tsc_probe.stress(tsc_probe.absolute_clock())),
@@ -91,11 +93,13 @@ def evaluate(data):
     panel = pick(dict(re.findall(r"(\w+)=(\S+)", data["panel"])), "bpc bpc10_active psr2 fbc dmc_ver")
     bans = re.search(r"bans \d+ \(watchdog (\d+)\)", data["gpu"])
     wd = int(bans[1]) if bans else None
-    row("display", screen.get("pixels") == "2880 x 1920" and screen.get("refresh_hz") == 120
+    miss = data.get("vbl", "")
+    row("display", miss == "0" and screen.get("pixels") == "2880 x 1920" and screen.get("refresh_hz") == 120
         and screen.get("depth") == "CGSThirtyBitColor" and panel["bpc"] == "10"
         and all(panel[k] == "1" for k in ("bpc10_active", "psr2", "fbc"))
         and panel["dmc_ver"] not in (None, "0", "0.0") and data["unhandled"] == "0" and wd == 0,
-        **screen, **panel, unhandled=data["unhandled"] or None, wd_ban=wd)
+        **screen, **panel, unhandled=data["unhandled"] or None, wd_ban=wd,
+        vbl_miss=int(miss) if miss.isdecimal() else None)
 
     metal = gpu.get("spdisplays_mtlgpufamilysupport")
     va = any(n.get("IODVDBundleName") == "XeVADriver" and n.get("IOMatchCategory") == "IOAccelerator"
@@ -111,23 +115,28 @@ def evaluate(data):
     row("cpu", topology == [4,8,16] and all(stats.get(k) == str(v) for k,v in tier.EXPECTED.items())
         and vectors.get("ok") and data["regressions"] == 0, P_E_T=topology,
         scheduler=stats.get("kern.sched"), xcpm=stats.get("machdep.xcpm.mode"),
-        vectors=vectors.get("state"), retired=vectors.get("retired"),
+        vectors=vectors.get("state"), vector_sha256=vectors.get("live_sha256"), retired=vectors.get("retired"),
         mach_absolute_time_regressions=data["regressions"], samples=tsc_probe.THREADS*tsc_probe.ROUNDS)
 
     diag = pick(device("FLMHLpss").get("FLMHDiag"), "step i2c_last_result")
     pad = pick(device("FLMHTouchpad").get("FLMHStats"), "input_frames_sent input_frames_failed decode_fail_frames")
     keyboard = pick(device("FLMHKeyboard").get("FLMHKeyboardStats"), "keyboard_frames unknown_scans recoveries")
-    rates = {a["direction"]: a.get("sample_hz") for a in data["audio"] or []}
+    endpoints = {a["direction"]: a for a in data["audio"] or []}
+    audio = {k: pick(endpoints.get(k, {}), "sample_hz buffer_frames safety_frames latency_frames")
+             for k in ("input", "output")}
+    rates = {k: a["sample_hz"] for k, a in audio.items()}
     row("input", diag.get("step") == "streaming" and diag.get("i2c_last_result") == 0
         and pad.get("input_frames_failed") == pad.get("decode_fail_frames") == keyboard.get("unknown_scans") == 0
-        and all((rates.get(k) or 0) > 0 for k in ("input","output")),
-        FLMHDiag=diag, FLMHStats=pad, FLMHKeyboardStats=keyboard, CoreAudio_Hz=rates)
+        and all((a["sample_hz"] or 0) > 0 and (a["buffer_frames"] or 0) > 0
+                and a["safety_frames"] is not None and a["safety_frames"] >= 0 for a in audio.values()),
+        FLMHDiag=diag, FLMHStats=pad, FLMHKeyboardStats=keyboard, CoreAudio_Hz=rates, CoreAudio=audio)
 
     io = inventory(data["roots"], report)
     disks = [dict(controller=bool(d["controller"]), **pick(d, "speed width smart_status"))
              for d in io["nvme"]["drives"]]
-    wifi = data["wlan"]
-    row("io", disks and all(d["controller"] and d["smart_status"] == "Verified"
+    wifi = dict(data["wlan"])
+    # CoreWLANTypes.h: kCWPHYMode11ax = 6. Link speed alone cannot identify the PHY.
+    row("io", wifi.get("phy_mode") == 6 and disks and all(d["controller"] and d["smart_status"] == "Verified"
         and d["speed"] == "16.0 GT/s" and d["width"] == "x4" for d in disks)
         and wifi.get("power") and (wifi.get("tx_mbps") or 0) > 0
         and wifi.get("interface") in {n["interface"] for n in io["wifi"] if n["interface"]}, nvme=disks, wifi=wifi)
@@ -137,25 +146,28 @@ def evaluate(data):
     count = len(re.findall(r"\bpid\s+\d+\(caffeinate\)", data["assertions"])) if data["assertions"] else None
     therm = pick(platform.get("FLMHPlatformDiag"), "pkg_temp_c failure acpi_error")
     fans = [platform.get(f"Fan{i}RPM") for i in range(2)]
+    fans = [f if tier.bounded(f, 0, 12000) else None for f in fans]
     battery = platform.get("BatteryDeciKelvin")
     backlight = platform.get("KeyboardBacklightLevel")
     row("power", disabled == count == therm.get("failure") == therm.get("acpi_error") == 0
         and tier.bounded(therm.get("pkg_temp_c"), 0, 110) and all(tier.bounded(f,0,12000) for f in fans)
         and tier.bounded(battery, 2331, 3531) and tier.bounded(backlight,0,2),
-        **therm, fans_rpm=fans, battery_C=round(battery/10-273.15,2) if type(battery) is int else None,
+        **therm, fans_rpm=fans, battery_C=round(battery/10-273.15,2) if tier.bounded(battery, 2331, 3531) else None,
         keyboard_backlight=backlight, SleepDisabled=disabled, caffeinate=count)
-    return dict(pillars=result, errors=data["errors"], apple_reference="未对照")
+    return dict(boot=data.get("boot") or None, pillars=result, errors=data["errors"], apple_reference="未对照")
 
 
 def compact(name, obs):
     if name == "input":
+        hal = " ".join(f"{k}={a['sample_hz']}/{a['buffer_frames']}/{a['safety_frames']}"
+                       for k, a in obs["CoreAudio"].items())
         return (f"pad={obs['FLMHDiag'].get('step')} frames={obs['FLMHStats'].get('input_frames_sent')} "
                 f"keyboard={obs['FLMHKeyboardStats'].get('keyboard_frames')} "
-                f"HAL Hz={list(obs['CoreAudio_Hz'].values())}")
+                f"HAL Hz/buffer/safety {hal}")
     if name == "io":
         disks = [f"{d['smart_status']} {d['speed']} {d['width']}" for d in obs["nvme"]]
-        return f"NVMe={disks} Wi-Fi={obs['wifi'].get('interface')} {obs['wifi'].get('tx_mbps')} Mb/s"
-    fields = {"display": "pixels refresh_hz bpc unhandled psr2 fbc dmc_ver wd_ban",
+        return f"NVMe={disks} Wi-Fi PHY={obs['wifi'].get('phy_mode')} {obs['wifi'].get('interface')} {obs['wifi'].get('tx_mbps')} Mb/s"
+    fields = {"display": "pixels refresh_hz bpc unhandled psr2 fbc dmc_ver vbl_miss wd_ban",
               "media": "metal offline_review XeVADriver_advertised",
               "cpu": "P_E_T scheduler vectors mach_absolute_time_regressions",
               "power": "pkg_temp_c fans_rpm battery_C keyboard_backlight SleepDisabled caffeinate"}

@@ -82,6 +82,23 @@ class Staging(unittest.TestCase):
         self.sums.write_text("".join(lines))
         stack.manifest(self.root, "input")
 
+    def test_current_tier_source(self):
+        from scripts.verify_native_all import check_sources
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/"native-input-usb-stage-isolated"
+            shutil.copytree(self.root, root)
+            digest = stack.manifest(root, "input")
+            plan = dict(input_manifest_sha256=digest)
+            sums = {"Kexts/"+line[68:]: line[:64] for line in self.sums.read_text().splitlines()
+                    if ".kext/" in line}
+            self.assertEqual(check_sources(1, plan, sums, root.parent), {"input": digest})
+            with self.assertRaisesRegex(ValueError, "stale"):
+                check_sources(1, {}, sums, root.parent)
+            sums[next(iter(sums))] = "0"*64
+            with self.assertRaisesRegex(ValueError, "payload"):
+                check_sources(1, plan, sums, root.parent)
+
     def test_missing_packages(self):
         ok, text = stack.audit(self.root)
         self.assertFalse(ok)

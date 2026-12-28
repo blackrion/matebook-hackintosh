@@ -29,11 +29,11 @@ class SixPillars(unittest.TestCase):
                              "spdisplays_mtlgpufamilysupport": "spdisplays_metal3", "spdisplays_ndrvs": [self.screen]}],
                              SPNVMeDataType=[{"_items": [self.disk]}]),
                          panel="bpc=10 bpc10_active=1 psr2=1 fbc=1 dmc_ver=2.23",
-                         unhandled="0", gpu="bans 0 (watchdog 0)", review=dict(status="verified"),
+                         boot="same", vbl="0", unhandled="0", gpu="bans 0 (watchdog 0)", review=dict(status="verified"),
                          stats={k: str(v) for k,v in live.tier.EXPECTED.items()}, regressions=0,
                          vectors=dict(ok=True, state="native_apple_stock", retired=True),
-                         audio=[dict(direction=k,sample_hz=44100) for k in ("input","output")],
-                         wlan=dict(interface="en0", power=True, tx_mbps=2401),
+                         audio=[dict(direction=k, sample_hz=44100, buffer_frames=256, safety_frames=0) for k in ("input","output")],
+                         wlan=dict(interface="en0", power=True, phy_mode=6, tx_mbps=2401),
                          settings="SleepDisabled 0", assertions="No assertions")
 
     def test_observed_and_pending(self):
@@ -77,3 +77,39 @@ class SixPillars(unittest.TestCase):
         self.assertIn("ioreg", report["errors"])
         for row in report["pillars"].values():
             self.assertEqual(row["status"], "check")
+
+    def test_diff(self):
+        from acceptance.compare_six_pillars import compare
+        before = live.evaluate(self.data)
+        self.assertEqual(compare(before, before)["changes"], [])
+        for obj, delta, path in [
+            (self.data, dict(vbl="10"), "display.vbl_miss"),
+            (self.data, dict(gpu="bans 1 (watchdog 1)"), "display.wd_ban"),
+            (self.disk, dict(smart_status="Failing"), "io.nvme[0].smart_status"),
+            (self.data["wlan"], dict(phy_mode=5), "io.wifi.phy_mode"),
+            (self.data["wlan"], dict(tx_mbps=866), "io.wifi.tx_mbps"),
+            (self.nodes[2]["FLMHStats"], dict(decode_fail_frames=2), "input.FLMHStats.decode_fail_frames"),
+            (self.data["vectors"], dict(state="nonstock_unknown", ok=False), "cpu.vectors"),
+            (self.nodes[0], dict(Fan1RPM=1900), "power.fans_rpm[1]"),
+            (self.nodes[0]["FLMHPlatformDiag"], dict(pkg_temp_c=67), "power.pkg_temp_c"),
+            (self.data["audio"][1], dict(safety_frames=48), "input.CoreAudio.output.safety_frames"),
+            (self.data["audio"][0], dict(buffer_frames=512), "input.CoreAudio.input.buffer_frames")]:
+            with self.subTest(path=path), patch.dict(obj, delta):
+                diff = compare(before, live.evaluate(self.data))
+                self.assertGreater(diff["alerts"], 0)
+                self.assertIn(path, [c["path"] for c in diff["changes"] if c["kind"] == "regression"])
+
+    def test_unknown_reset_and_activity(self):
+        from acceptance.compare_six_pillars import compare
+        before = live.evaluate(self.data)
+        self.nodes[2]["FLMHStats"]["input_frames_sent"] += 1
+        self.assertFalse(compare(before, live.evaluate(self.data))["alerts"])
+        self.data["audio"][0].pop("safety_frames")
+        self.data.update(boot="new", vbl="3")
+        after = live.evaluate(self.data)
+        self.assertEqual(after["pillars"]["input"]["status"], "check")
+        kinds = {c["path"]: c["kind"] for c in compare(before, after)["changes"]}
+        self.assertEqual(kinds["input.CoreAudio.input.safety_frames"], "lost")
+        self.assertEqual(kinds["display.vbl_miss"], "reset")
+        with self.assertRaises(KeyError):
+            compare(before, {})
