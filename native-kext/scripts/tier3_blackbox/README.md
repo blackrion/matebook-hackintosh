@@ -12,6 +12,12 @@
 BAR0 来源是 assigned-addresses，地址分配不能证明 MMIO 读写成功。
 计数器以原始 IORegistry 和 sysctl 输出为准。
 
+Boot #7 后以 XeFramebuffer.txt 中的 `"XeFBServerOpened" = Yes` 确认本次加载至少
+一次成功返回 type 0 客户端。早期快照可尚未打开，旧版驱动没有这个属性。
+它不说明客户端仍然存活。结合后续快照检查 `framebuffer prepare ok=1`、两个 VBL
+注册和实际帧计数。若出现 `open type=4`，检查同轮的 `opened type=4 result=0x0`。
+这些日志每个位置只记录第一次，缺行可能是日志丢失。无目录时无法从本工具判断最后执行地址。
+
 在主系统仓库根目录，以有权读取实验 Data 卷和崩溃报告的账号执行。
 将下列预检文件名替换成与本次启动包对应的 preflight_tier3_volume.py 输出。
 

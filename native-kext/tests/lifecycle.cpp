@@ -2,6 +2,7 @@
 #include "Memory.hpp"
 #include "../XeGraphics/core/Backing.hpp"
 #include "../XeGraphics/core/AccelConfig.hpp"
+#include "../XeGraphics/core/KernelScanout.hpp"
 #include "../XeGraphics/hw/Interrupt.hpp"
 #include "../XeFramebuffer/hw/VBlank.hpp"
 #include "../XeGraphics/core/Lifecycle.hpp"
@@ -55,9 +56,15 @@ static kern_return_t call(mach_port_t port, uint32_t sel, const uint64_t *in, ui
         assert(*capacity == 64);
         memset(reply, 0, 64);
         if (sel) {
-            struct { const char *name; uint64_t defaults; } config{nullptr,0xa55a};
+            struct { const char *name; unsigned char defaults[0x48]; } config{};
+            memset(config.defaults,0xa5,sizeof(config.defaults));
             xe::populateConfig(&config);
-            assert(config.name && config.defaults==0xa55a);
+            assert(config.name);
+            for (unsigned i=0;i<sizeof(config.defaults);++i)
+                assert(config.defaults[i]==(i==0x47-sizeof(config.name) ? 1:0xa5));
+            assert(!xe::allowClient(4,false) && xe::allowClient(4,true));
+            for (unsigned i=0;i<10;++i) if (i!=4)
+                assert(xe::allowClient(i,true)==(i==5 || i==6 || i==8));
             strncpy(static_cast<char *>(reply),config.name,64);
             static_cast<char *>(reply)[63]=0;
         }
@@ -205,7 +212,38 @@ static kern_return_t closePort(io_connect_t port) {
     return 0;
 }
 
+static void kernelScanout() {
+    static AddressSpace root(0x100000),user(0x200000,true),other(0x300000);
+    KernelScanout scan;
+    int map,foreign;
+    constexpr uint64_t va=0x10000;
+    auto dma=[](unsigned i) { return 0x4000000ull+i*8192; };
+    assert(!scan.commit(user,&map,va,bytes,dma));
+    assert(!scan.commit(root,&map,va+1,bytes,dma));
+    assert(!scan.commit(root,&map,va,bytes,[&](unsigned i){ return i==3500 ? 0:dma(i); }));
+    assert(root.tables()==1 && !scan.active());
+    assert(scan.commit(root,&map,va,bytes,dma) && scan.owns(&map));
+    scan.setPrepared(&foreign,true);
+    assert(!scan.ready());
+    scan.setPrepared(&map,true);
+    assert(scan.ready());
+    scan.setPrepared(&map,false);
+    assert(scan.active() && !scan.ready());
+    scan.setPrepared(&map,true);
+    for (unsigned i=0;i<bytes/4096;++i) assert((root.entry(va+i*4096)&~4095ull)==dma(i));
+    assert(!scan.commit(root,&foreign,va,bytes,dma));
+    assert(!scan.commit(root,&map,va,bytes,[&](unsigned i){ return dma(i+(i==5399)); }));
+    assert(!scan.release(other,&map) && !scan.resume(other) && !scan.release(root,&foreign));
+    assert(scan.resume(root) && scan.commit(root,&map,va,bytes,dma));
+    assert(scan.release(root,&map) && root.tables()==1 && !root.entry(va));
+    assert(!scan.active() && !scan.ready() && !scan.release(root,&map) && scan.resume(root));
+    assert(scan.commit(root,&foreign,va,bytes,dma) && !scan.ready());
+    assert(scan.release(root,&foreign));
+    puts("Family2 kernel scanout: 5400 scattered DMA pages, rollback, update, resume and release passed");
+}
+
 int main() {
+    kernelScanout();
     assert(!accepts(route(5, 0), 0, 0, 63, false));
     assert(!accepts(route(6, 7), 1, 0, 8, false));
     assert(!accepts(route(8, 0), 0, 0, 0, false));

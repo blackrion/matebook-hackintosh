@@ -165,6 +165,31 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         range={nullptr,d,map->getGPUVirtualAddress(),unsigned(n)};
         return range.va!=0;
     };
+    // Called from the actual Family2 PTE commit, after resource->map
+    // (0x26e28) and VA assignment (0x52666). Never infer ownership from VA.
+    out.commitScanout=[](void *ctx,KernelScanout &scan,AddressSpace &space,IOAccelMemoryMap *map,uint64_t va) {
+        auto &p=Provider::get(ctx);
+        for (unsigned i=0;i<3;++i) {
+            auto r=p.displayResource[i];
+            if (!r) continue;
+            auto read=[](const void *object,unsigned offset) {
+                void *ptr;
+                __builtin_memcpy(&ptr,static_cast<const uint8_t *>(object)+offset,sizeof(ptr));
+                return ptr;
+            };
+            if (read(r,0x40)!=map) continue;
+            auto sys=read(r,0x88);
+            auto &pixels=p.pixels[i];
+            auto storage=static_cast<DMAStorage *>(pixels.ref);
+            uint64_t bytes;
+            __builtin_memcpy(&bytes,reinterpret_cast<const uint8_t *>(r)+0xc8,sizeof(bytes));
+            if (!sys || sys!=read(r,0x70) || sys!=read(map,0x18) ||
+                read(sys,0xd0)!=storage->buffer || bytes!=pixels.length || bytes!=mtl::pixelBytes)
+                return false;
+            return scan.commit(space,map,va,unsigned(bytes),[&](unsigned n){ return DMAStorage::page(pixels,n); });
+        }
+        return false;
+    };
     family.framebuffer=[](void *ctx,IOFramebuffer *fb,IOAccelResource2 *r)->IOAccelSysMemory * {
         auto &p=Provider::get(ctx);
         if (!r || fb!=p.fb || p.pool) return nullptr;

@@ -234,6 +234,33 @@ def main():
     family.expect(acc, 0x8d0, "14createResourceEP14IOAccelShared2j")
     require(family.data.startswith(bytes.fromhex("31 f6 ba 40 00 00 00 ff 90 d0 08 00 00"), 0x494b3),
             "display pipe internal resource (null shared, type 0x40)")
+    family.expect(acc, 0x728, "12requestProbeEj")
+    family.expect(acc, 0x850, "18acceleratorDidLockEPKci")
+    family.expect(acc, 0x858, "21acceleratorWillUnlockEPKci")
+    # Machine 0x868/870 return bool. The same offsets on Pipe return void.
+    # A name-only vtable check cannot distinguish these ABIs.
+    for pc, op in [(0xe201, "ff 90 68 08 00 00 41 89 c6 84 c0"),
+                   (0xe2f9, "ff 90 70 08 00 00 4d 8b be 28 01 00 00 84 c0 0f 84 a4 00 00 00"),
+                   (0xe3b2, "41 f6 87 91 0c 00 00 20 0f 84 9b 00 00 00"),
+                   (0xe45e, "e8 81 91 04 00"),
+                   (0x4a727, "ff 90 d0 0a 00 00 85 c0"), (0x4a73a, "31 d2 ff 90 e0 0a 00 00"),
+                   (0x4a59e, "ff 90 58 08 00 00 48 85 c0"), (0x4a60b, "ff 90 70 01 00 00 84 c0"),
+                   (0x3bd33, "49 89 86 50 01 00 00"), (0x52240, "4c 89 ab 90 00 00 00"),
+                   (0x52252, "4c 89 7b 18"), (0x52666, "4d 89 be 98 00 00 00"),
+                   (0x524de, "ff 90 78 01 00 00"), (0x527fc, "ff 90 70 01 00 00")]:
+        require(family.data.startswith(bytes.fromhex(op), pc), f"display ABI {pc:#x}")
+    require(re.search(r"(?m)^0*5760f\s+callq\s+_panic", family.asm), "mode failure panic")
+    # Pin both sides of the synchronous registration. A correct vtable
+    # alone doesn't establish which events reach the machine.
+    require(family.data.startswith(bytes.fromhex("c7 04 24 4f 18 00 00"), 0x494fd),
+            "display notification mask")
+    for binary, base, targets in [(graphics, 0xa498, (0xa2e1, 0xa2e1)),
+                                  (family, 0x49a40, (0x49795, 0x498fa))]:
+        for index, pc in enumerate(targets):
+            require(base + struct.unpack_from("<i", binary.data, base+4*index)[0] == pc,
+                    f"mode notification {index+1} at {base:#x}")
+    require(graphics.data.startswith(bytes.fromhex("ff 90 d0 0a 00 00"), 0x1a165) and
+            graphics.data.startswith(bytes.fromhex("e8 c2 b0 ff ff"), 0x1a7bd), "VBL before did-change")
     family.expect(acc, 0x908, "17createDisplayPipeEP13IOFramebufferj")
     for display in ("IOAccelDisplayMachine", "IOAccelDisplayPipe"):
         require(family.slot(display, 0x5c0) == "__ZN9IOService5startEPS_" and
@@ -351,6 +378,9 @@ def main():
     family.expect(acc, 0x778, client)
     # newUserClient: relative jump table at RIP(0x3e15b) + 0x561.
     table = 0x3e6bc
+    require(table + struct.unpack_from("<i", family.data, table+16)[0] == 0x3e254 and
+            family.data.startswith(bytes.fromhex("41 80 bf cf 0c 00 00 00"), 0x3e254) and
+            icl.data.startswith(bytes.fromhex("c6 43 47 01"), 0x240a6), "type 4 display client config")
     for kind, entry, slot in [(5, 0x3e224, 0xa18), (6, 0x3e357, 0xa10), (8, 0x3e2fe, 0xae0)]:
         delta, = struct.unpack_from("<i", family.data, table + 4 * kind)
         require(table + delta == entry and
@@ -417,7 +447,7 @@ def main():
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x380)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x3b0)],
     }.items():
         if staged:
             bundle = staged / (name + ".kext/Contents")
@@ -524,14 +554,14 @@ def main():
                         require(all(b"XeGFX: " + text in result.data for text in
                                     (b"guc0_status=", b"ggtt_base=", b"GGTT verified us=", b"ADS ready us=",
                                      b"machine start", b"pipe init returned", b"pipe performTransaction",
-                                     b"internal resource init", b"internal resource returned",
+                                     b"internal resource init", b"internal resource returned", b"framebuffer prepare ok=", b"opened type=4",
                                      b"irq 2 begin", b"irq 16 primary=", b"irq 120 primary=", b"unsupported open")),
                                 "cold GPU and post-online diagnostics")
                     else:
                         require("addMatchingNotification" in start and b"IOSurfaceRoot\0" in result.data
                                 and b"XeFB: bklt=" in result.data, "nonblocking surface match and FB diagnostics")
-                        require(all(b"XeFB: " + text in result.data for text in
-                                    (b"newUserClient", b"enableController", b"getApertureRange", b"setDisplayMode",
+                        require(b"XeFBServerOpened\0" in result.data and all(b"XeFB: " + text in result.data for text in
+                                    (b"newUserClient type=0 returned", b"pipe VBL register", b"enableController", b"getApertureRange", b"setDisplayMode",
                                      b"bklt set", b"bklt published", b"setCursorImage", b"setCursorState",
                                      b"vendor_doDeviceAttribute")), "post-online framebuffer diagnostics")
                         keys = (b"IOFBDependentID\0", b"IOFBDependentIndex\0")
@@ -559,6 +589,13 @@ def main():
             }
             if cls in ("XeEventMachine", "XeDisplayPipe", "XeAccelResource"):
                 overrides[0x90] = "4freeEv"
+            if cls == "XeDisplayMachine" and build != Path("build"):
+                for off in (0x868, 0x870):
+                    pc = result.symbols[result.slot(cls, off)]
+                    # Indirect call through Family::mode followed by AL=true
+                    # and the epilogue. An untyped tail jump fails this check.
+                    require(bytes.fromhex("ff 93 b8 01 00 00 b0 01 48 83 c4 08 5b 5d c3")
+                            in result.data[pc:pc+0x50], f"mode bool return {off:#x}")
             if cls == "XeGraphics" and build != Path("build"):
                 # The signed image must actually store the static driver name.
                 pc = result.symbols["__ZN10XeGraphics19populateAccelConfigEP13IOAccelConfig"]
@@ -566,6 +603,8 @@ def main():
                 addr = body.find(bytes.fromhex("48 8d 05"))
                 require(addr >= 0 and body[addr+7:addr+10] == bytes.fromhex("48 89 06"),
                         "populateAccelConfig accelName store")
+                require(body[addr+10:addr+14] == bytes.fromhex("c6 46 47 01"),
+                        "type 4 display client enabled")
                 name_pc = pc + addr + 7 + struct.unpack_from("<i", body, addr+3)[0]
                 require(result.data.startswith(b"XeGraphics\0", name_pc), "static accelerator name")
             if cls == "XeGraphics":

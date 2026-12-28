@@ -84,7 +84,8 @@ class XeFramebuffer final : public IOFramebuffer {
         }
         D::publish(snapshot,this,getProvider());
     }
-    xe::VBlankCallback<OSObject> vbl, hpd;
+    using Interrupts=xe::DisplayInterrupts<OSObject>;
+    Interrupts interrupts;
     IORecursiveLock *lock = nullptr;
     struct Guard {
         IORecursiveLock *gate;
@@ -122,10 +123,7 @@ class XeFramebuffer final : public IOFramebuffer {
     }
     void closeCallbacks(Guard &guard) {
         stopping=true;
-        vbl.clear();
-        hpd.clear();
-        vbl.flight.drain(guard);
-        hpd.flight.drain(guard);
+        interrupts.close(guard);
         completing.drain(guard);
     }
     using Mode = xe::PanelMode;
@@ -302,26 +300,26 @@ public:
         Guard guard(lock);
         if (!pipe || stopping) return kIOReturnNotReady;
         bool connection=type==kIOFBConnectInterruptType;
-        if (!connection) XE_FIRST("XeFB: VBL register\n");
-        auto token = (connection?hpd:vbl).install(fn, target, ref);
+        auto channel=connection ? Interrupts::Connect :
+                     target==this ? Interrupts::Frame : Interrupts::Pipe;
+        auto token=interrupts.install(channel,fn,target,ref);
         if (!token) return kIOReturnBusy;
-        *id = reinterpret_cast<void *>((token<<1)|connection);
+        if (channel==Interrupts::Frame) XE_FIRST("XeFB: VBL register\n");
+        if (channel==Interrupts::Pipe) XE_FIRST("XeFB: pipe VBL register\n");
+        *id = reinterpret_cast<void *>(token);
         return kIOReturnSuccess;
     }
     IOReturn unregisterInterrupt(void *id) override {
         XE_FIRST("XeFB: unregisterInterrupt\n");
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        auto &slot=(uintptr_t(id)&1)?hpd:vbl;
-        if (!slot.remove(uintptr_t(id)>>1)) return kIOReturnBadArgument;
-        slot.flight.drain(guard);
-        return kIOReturnSuccess;
+        return interrupts.remove(guard,uintptr_t(id)) ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     IOReturn setInterruptState(void *id, UInt32 state) override {
         XE_FIRST("XeFB: setInterruptState state=%u\n",state);
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        return ((uintptr_t(id)&1)?hpd:vbl).enable(uintptr_t(id)>>1, state != 0) ? kIOReturnSuccess : kIOReturnBadArgument;
+        return interrupts.enable(uintptr_t(id),state!=0) ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     // IOFramebuffer queues power work once open. Before open there is no
     // controller to acknowledge it (IntelXeFB.cpp powerApply).
@@ -333,9 +331,13 @@ public:
     }
     using IOFramebuffer::newUserClient;
     IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
-        XE_FIRST("XeFB: newUserClient type=%u\n",type);
+        if (!type) XE_FIRST("XeFB: newUserClient type=0\n");
         auto result=IOFramebuffer::newUserClient(task,security,type,client);
-        XE_FIRST("XeFB: newUserClient returned result=0x%x\n",result);
+        if (!type) {
+            XE_FIRST("XeFB: newUserClient type=0 returned result=0x%x\n",result);
+            // A later duplicate open must not erase the first successful handoff.
+            if (!result && client && *client) setProperty("XeFBServerOpened",true);
+        }
         return result;
     }
     IOReturn setAttribute(IOSelect attr, uintptr_t value) override {
@@ -765,7 +767,7 @@ public:
     }
 };
 static_assert(sizeof(IOFramebuffer) == 0x1d0);
-static_assert(sizeof(XeFramebuffer) == 0x380);
+static_assert(sizeof(XeFramebuffer) == 0x3b0);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(xe::Flip f, Family::Transfer &transfer,
@@ -842,16 +844,11 @@ xe::Panel::Result XeFramebuffer::displayIRQ(xe::DisplayEdges edges, uint64_t ns,
         recordCompletion(0);
         report();
     }
-    auto connection=changes!=source.connections() ? hpd.cookie() : 0;
-    auto blank=previous!=source.count() ? vbl.cookie() : 0;
+    auto sample=interrupts.snapshot(previous!=source.count(),changes!=source.connections());
     finish(guard);
-    // Completion or HPD may unregister, re-register or stop the service.
-    if (connection) hpd.deliver(guard,connection);
-    if (blank) {
-        XE_FIRST("XeFB: VBL deliver\n");
-        vbl.deliver(guard,blank);
-        XE_FIRST("XeFB: VBL returned\n");
-    }
+    if (sample.frame || sample.pipe) XE_FIRST("XeFB: VBL deliver\n");
+    interrupts.deliver(guard,sample);
+    if (sample.frame || sample.pipe) XE_FIRST("XeFB: VBL returned\n");
     return result;
 }
 

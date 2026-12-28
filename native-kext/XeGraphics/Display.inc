@@ -1,33 +1,5 @@
 // SPDX-License-Identifier: MIT
-class XeDisplayMachine final : public IOAccelDisplayMachine {
-    OSDeclareDefaultStructors(XeDisplayMachine)
-public:
-    Family ops{};
-    bool start(IOService *p) override {
-        XE_FIRST("XeGFX: machine service start\n");
-        return XE_ALLOW_LIVE_HW_START && IOService::start(p);
-    }
-    bool start(IOPCIDevice *);
-    void stop(IOService *p) override { if (XE_ALLOW_LIVE_HW_START) IOService::stop(p); }
-    void displayModeWillChange();
-    void displayModeDidChange();
-};
-// Family2 calls the private +0x858 slot, independently of IOService.
-bool XeDisplayMachine::start(IOPCIDevice *p) {
-    XE_FIRST("XeGFX: machine start\n");
-    bool ok=XE_ALLOW_LIVE_HW_START && p && IOAccelDisplayMachine::start(p);
-    XE_FIRST("XeGFX: machine returned ok=%u\n",unsigned(ok));
-    return ok;
-}
-void XeDisplayMachine::displayModeWillChange() {
-    XE_FIRST("XeGFX: machine mode will change\n");
-    ops.mode(ops.ctx, false);
-}
-void XeDisplayMachine::displayModeDidChange() {
-    XE_FIRST("XeGFX: machine mode changed\n");
-    ops.mode(ops.ctx, true);
-}
-OSDefineMetaClassAndStructors(XeDisplayMachine, IOAccelDisplayMachine)
+#include "DisplayMachine.inc"
 
 class XeDisplayPipe final : public IOAccelDisplayPipe {
     OSDeclareDefaultStructors(XeDisplayPipe)

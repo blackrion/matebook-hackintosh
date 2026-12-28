@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include "FamilyOpen.hpp"
 
 static void reentrantCallbacks() {
     struct State {
@@ -63,6 +64,7 @@ static void reentrantCallbacks() {
 }
 
 int main() {
+    family_open::Open{}.run();
     reentrantCallbacks();
     xe::Stamp stamp;
     assert(!stamp.advance(1));

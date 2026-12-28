@@ -153,7 +153,14 @@ def snapshot(directory, expected):
                     break
         if len(crumbs) == 128:
             break
-    return dict(breadcrumbs=crumbs, loaded=loaded, legacy=legacy, drivers=drivers, pci_d0=d0, bar0=address,
+    opened = bool(re.search(r'"XeFBServerOpened"\s*=\s*Yes\b', read(directory / "XeFramebuffer.txt")))
+    if not opened:
+        issues.append("缺 XeFBServerOpened，尚无 type=0 成功返回证据")
+    if any("XeGFX: framebuffer prepare ok=0" in line for line in crumbs):
+        issues.append("Family2 内部帧缓冲 prepare 失败，检查内核映射")
+    if any(re.search(r"XeGFX: opened type=4 result=0x[1-9a-fA-F]", line) for line in crumbs):
+        issues.append("Family2 显示客户端 type=4 打开失败")
+    return dict(server_opened=opened, breadcrumbs=crumbs, loaded=loaded, legacy=legacy, drivers=drivers, pci_d0=d0, bar0=address,
                 captured=number(directory / "captured.txt"), probe_errors=failed, issues=issues)
 
 

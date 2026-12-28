@@ -1,5 +1,11 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## XeTier3 Boot #7 首次打开显示服务
+
+修正 Family2 模式回调的布尔返回值，分离帧缓冲和显示管线的 VBL 注册，
+补齐内部扫描面映射与 WindowServer 显示客户端入口。离线验证可以重现旧 ABI 缺陷。
+现场缺少停机栈，尚未验证冷启恢复。详见[逐地址证据与复测条件](docs/TIER3_COLD_BOOT_25G342.md)。
+
 ## XeTier3 Boot #6 冷启计时与首轮 IRQ 之后的诊断
 
 首轮黑匣子在 GGTT 预留标记后仍记录了 2.682 秒内核消息，照片显示两端随后上线且首轮 IRQ 返回。

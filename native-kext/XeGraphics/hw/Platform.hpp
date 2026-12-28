@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Device.hpp"
+#include "../core/KernelScanout.hpp"
 #include "Diag.hpp"
 #include "Routes.hpp"
 #include <IOKit/IOTimerEventSource.h>
@@ -28,6 +29,8 @@ struct Platform {
     unsigned opening[2]{};
     PowerLease power{};
     DisplayLink display{};
+    KernelScanout scanout;
+    bool (*commitScanout)(void *,KernelScanout &,AddressSpace &,IOAccelMemoryMap *,uint64_t)=nullptr;
     bool connect(IOService *pci, IOService *accelerator, const XeMMIO &displayIO) {
         auto view = DisplayRead::from(displayIO);
         OSIterator *clients = pci->getClientIterator();
@@ -59,7 +62,7 @@ struct Platform {
     bool valid() const {
         return release && ranges[0] && ranges[1] && stamps && stamps->getLength() >= 4096 &&
             stamps->getBytesNoCopy() && !(uintptr_t(stamps->getBytesNoCopy()) & 3) &&
-            family.framebuffer && family.destroy && family.decode && family.submit &&
+            commitScanout && family.framebuffer && family.destroy && family.decode && family.submit &&
             family.cancel && family.mode;
     }
 };

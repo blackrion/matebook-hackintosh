@@ -372,10 +372,22 @@ public:
         return nullptr;
     }
     IORecursiveLock *gate() const { return device.gate; }
-    bool mapped(IOAccelMemoryMap *map) {
+    void scanoutPrepared(IOAccelResource2 *resource,bool prepared) {
+        if (platform) platform->scanout.setPrepared(queueField<void *>(resource,0x40),prepared);
+    }
+    bool changeMapping(IOAccelMemoryMap *map,bool release) {
         xe::Locked guard(device.gate);
-        for (auto c:device.clients) if (c && c->mapped(map,map->getGPUVirtualAddress())) return true;
-        return false;
+        // Null-shared resources use accelerator+0x150, never a client lane.
+        // Do not walk user mappings or trust an arbitrary kernel descriptor.
+        auto task=queueField<IOAccelTask *>(this,0x150);
+        if (task && queueField<IOAccelTask *>(map,0x90)==task) {
+            if (!platform || !device.owner.space) return false;
+            auto &scan=platform->scanout;
+            if (release) return !scan.owns(map) || scan.release(*device.owner.space,map);
+            return platform->commitScanout(ops.ctx,scan,*device.owner.space,map,map->getGPUVirtualAddress());
+        }
+        for (auto c:device.clients) if (c && c->mapped(map,map->getGPUVirtualAddress())) return !release;
+        return release;
     }
     // verify.py forwards this non-exported method through the Family2
     // vtable. IOService's provider loop is not the accelerator's loop.
@@ -511,7 +523,7 @@ public:
             report();
             if (!platform->transition || !platform->transition(platform->family.ctx,platform->pm,diag.pci,true) ||
                 !panelPower(1)) return error();
-            if (!owner.space->renew() || !engine->resume(owner.boot,owner.space->root())) return error();
+            if (!platform->scanout.resume(*owner.space) || !engine->resume(owner.boot,owner.space->root())) return error();
             if (!engine->awaitPrimary() || !engine->activate()) { engine->stop(); return error(); }
             diag.guc=4;
             diag.mark(D::IRQ);
@@ -544,28 +556,36 @@ public:
     using IOGraphicsAccelerator2::newUserClient;
     IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **outClient) override {
         XE_FIRST("XeGFX: newUserClient type=%u\n",type);
+        if (type==4) XE_FIRST("XeGFX: open type=4\n");
+        auto result=openClient(task,security,type,outClient);
+        if (type==4) XE_FIRST("XeGFX: opened type=4 result=0x%x\n",result);
+        return result;
+    }
+    IOReturn openClient(task_t task,void *security,UInt32 type,IOUserClient **outClient) {
         if (!outClient) return kIOReturnBadArgument;
         *outClient = nullptr;
-        if (type != 5 && type != 6 && type != 8) {
-            XE_FIRST("XeGFX: unsupported open type=%u\n",type);
-            return kIOReturnUnsupported;
-        }
         if (!XE_ALLOW_LIVE_HW_START) return kIOReturnNotReady;
         if (type==5) XE_FIRST("XeGFX: open type=5\n");
         if (type==6) XE_FIRST("XeGFX: open type=6\n");
         if (type==8) XE_FIRST("XeGFX: open type=8\n");
         bool privileged=false;
-        if (type==6) {
+        if (type==4 || type==6) {
+            if (!task) return kIOReturnBadArgument;
             auto value=IOUserClient::copyClientEntitlement(task,"com.apple.private.iomfb.set-block-client-profile");
             auto profile=OSDynamicCast(OSString,value);
             privileged=profile && profile->isEqualTo("windowserver");
             if (value) value->release();
+        }
+        if (!xe::allowClient(type,privileged)) {
+            XE_FIRST("XeGFX: unsupported open type=%u\n",type);
+            return type==4 ? kIOReturnNotPrivileged : kIOReturnUnsupported;
         }
         xe::Platform *lease=nullptr;
         {
             xe::Locked guard(device.gate);
             if (!platform || platform->changingPower || !engine || !engine->ready()) return kIOReturnNotReady;
             lease=platform;
+            if (type==4 && !lease->scanout.ready()) return kIOReturnNotReady;
             if (type==6) {
                 // Reserve an address space as well as a GuC ID. Account for
                 // overlapping superclass opens before dropping the gate.
@@ -856,7 +876,7 @@ public:
     XeGraphics *graphics = nullptr;
     IOAccelShared2 *key = nullptr;
     unsigned depth = 0;
-    bool initialized = false, surfaceChild = false;
+    bool initialized = false, surfaceChild = false, framebuffer = false;
     unsigned rebuildPagingBuffer();
     unsigned getLevelOffset(unsigned char, unsigned char, int *);
     unsigned getBackingLevelOffset(unsigned char, unsigned char, int *);
@@ -874,6 +894,7 @@ bool XeAccelResource::init(IOGraphicsAccelerator2 *g, IOAccelShared2 *k, unsigne
     graphics = OSDynamicCast(XeGraphics, g);
     key = k;
     surfaceChild=type==0x82;
+    framebuffer=!k && type==0x40;
     if (!k && type==0x40) XE_FIRST("XeGFX: internal resource returned ok=%u\n",unsigned(graphics!=nullptr));
     return graphics != nullptr;
 }
@@ -890,17 +911,21 @@ bool XeAccelResource::prepare() {
     xe::Locked guard(graphics->gate());
     auto c = graphics->owner(key);
     if (key && (!c || !c->prepare(key, this))) return false;
-    if (!IOAccelResource2::prepare()) {
+    bool prepared=IOAccelResource2::prepare();
+    if (framebuffer) XE_FIRST("XeGFX: framebuffer prepare ok=%u\n",unsigned(prepared));
+    if (!prepared) {
         if (c) c->complete(this);
         return false;
     }
     ++depth;
+    if (framebuffer && depth==1) graphics->scanoutPrepared(this,true);
     return true;
 }
 void XeAccelResource::complete() {
     if (!depth) return;
     xe::Locked guard(graphics->gate());
     --depth;
+    if (framebuffer && !depth) graphics->scanoutPrepared(this,false);
     if (auto c = graphics->owner(key)) c->complete(this);
     IOAccelResource2::complete();
 }
@@ -1037,12 +1062,12 @@ public:
 };
 OSDefineMetaClassAndStructors(XeMemoryMap, IOAccelMemoryMap)
 bool XeMemoryMap::commitIntoGPUPageTable() {
-    return XE_ALLOW_LIVE_HW_START && graphics && graphics->mapped(this);
+    return XE_ALLOW_LIVE_HW_START && graphics && graphics->changeMapping(this,false);
 }
 bool XeMemoryMap::updateGPUPageTable() { return commitIntoGPUPageTable(); }
 bool XeMemoryMap::releaseFromGPUPageTable() {
     // Resource::complete owns unmap. A queued GPU reference defers it to IRQ.
-    return XE_ALLOW_LIVE_HW_START && graphics && !graphics->mapped(this);
+    return XE_ALLOW_LIVE_HW_START && graphics && graphics->changeMapping(this,true);
 }
 void *XeGraphics::newMemoryMap() {
     if (!XE_ALLOW_LIVE_HW_START) return nullptr;

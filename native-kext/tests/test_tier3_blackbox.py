@@ -55,7 +55,8 @@ class Blackbox(unittest.TestCase):
 
     def render(self, driver, **changes):
         pairs = ",".join(f'"{k}"={v:#x}' for k, v in dict(self.fields[driver], **changes).items())
-        return f'  |   "{driver}Diag" = {{{pairs}}}\n'
+        opened = '  |   "XeFBServerOpened" = Yes\n' if driver == F else ""
+        return opened + f'  |   "{driver}Diag" = {{{pairs}}}\n'
 
     def run_cli(self, *args):
         return subprocess.check_output([sys.executable, "-B", BASE / "scripts/parse_tier3_diag.py",
@@ -80,6 +81,17 @@ class Blackbox(unittest.TestCase):
                 self.assertTrue(driver["uuid_match"])
                 self.assertEqual(len(driver["fields"]), count)
                 self.assertEqual(driver["fields"], self.fields[d])
+
+    def test_online_is_not_server_open(self):
+        path = self.last / "XeFramebuffer.txt"
+        path.write_text(path.read_text().replace("= Yes", "= No"))
+        (self.last / "dmesg.txt").write_text(
+            "XeFB: newUserClient type=0\nXeGFX: framebuffer prepare ok=0\n"
+            "XeGFX: opened type=4 result=0xe00002c7\n")
+        result = self.report()
+        self.assertFalse(result["samples"]["t45s"]["server_opened"])
+        for text in ("XeFBServerOpened", "prepare", "type=4"):
+            self.assertIn(text, result["summary"])
 
     def test_failed_guc_registers_on_provider(self):
         regs = dict(ggtt_base=0x1810000, ggtt_valid_present=0, ggtt_invalid_high=9401,

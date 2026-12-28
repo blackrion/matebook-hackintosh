@@ -33,7 +33,7 @@ template<class Target> class VBlankCallback {
     bool enabled = false;
 public:
     uintptr_t install(Proc fn, Target *t, void *r) {
-        if (proc || !fn || generation == UINTPTR_MAX) return 0;
+        if (proc || !fn || generation == (UINTPTR_MAX >> 2)) return 0;
         proc = fn;
         target = t;
         ref = r;
@@ -63,6 +63,46 @@ public:
             call(object,arg);
             if (object) object->release();
         });
+    }
+};
+
+// 25G342 registers two independent VBL consumers on the same physical
+// source. IOFramebuffer throttles its own callback. Family2 starts disabled
+// and arms its own cookie for transactions. Snapshot both before any upcall.
+template<class Target> class DisplayInterrupts {
+    VBlankCallback<Target> slots[3];
+public:
+    enum Channel : unsigned { Frame, Pipe, Connect };
+    using Proc = void (*)(Target *, void *);
+    uintptr_t install(Channel channel,Proc fn,Target *target,void *ref) {
+        auto token=slots[channel].install(fn,target,ref);
+        // Do not expose an edge between registration and 0x4a73c.
+        if (channel==Pipe && token) slots[Pipe].enable(token,false);
+        return token ? (token<<2)|channel : 0;
+    }
+    bool enable(uintptr_t token,bool state) {
+        return (token&3)<3 && slots[token&3].enable(token>>2,state);
+    }
+    template<class Lock> bool remove(Lock &lock,uintptr_t token) {
+        if ((token&3)==3) return false;
+        auto &slot=slots[token&3];
+        if (!slot.remove(token>>2)) return false;
+        slot.flight.drain(lock);
+        return true;
+    }
+    template<class Lock> void close(Lock &lock) {
+        for (auto &slot:slots) slot.clear();
+        for (auto &slot:slots) slot.flight.drain(lock);
+    }
+    struct Snapshot { uintptr_t frame,pipe,connection; };
+    Snapshot snapshot(bool blank,bool connection) const {
+        return {blank ? slots[Frame].cookie():0, blank ? slots[Pipe].cookie():0,
+                connection ? slots[Connect].cookie():0};
+    }
+    template<class Lock> void deliver(Lock &lock,Snapshot sample) {
+        slots[Connect].deliver(lock,sample.connection);
+        slots[Frame].deliver(lock,sample.frame);
+        slots[Pipe].deliver(lock,sample.pipe);
     }
 };
 

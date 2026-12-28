@@ -108,6 +108,7 @@ struct SubmissionPage {
 // owner must install the root and invalidate stale translations first.
 using Stage = uint64_t (*)(void *, uint64_t root, uint64_t token);
 class AddressSpace {
+    friend class KernelScanout;
     PPGTT pt;
     Session session;
     Scheduler scheduler{admission};
