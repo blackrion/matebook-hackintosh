@@ -28,8 +28,8 @@ REQUIRED = {
 ROLLBACK = {
     "FTSC-OFF": "触屏恢复枚举可能争用总线。复核原 FTSC 屏蔽条件。",
     "DEEPIDLE": "空闲声明改变。恢复原待机实验组合并复测恢复。",
-    "LID-PRW0": "开盖源可能改变。仅恢复原 PRW0 变体，排除 LIDWAKE。",
-    "LIDWAKE": "开盖唤醒路径改变。仅恢复原 LIDWAKE，排除 LID-PRW0。",
+    "LID-PRW0": "开盖源可能改变。恢复原 PRW0，保持 LIDWAKE 基线不变。",
+    "LIDWAKE": "开盖唤醒路径改变。恢复原 LIDWAKE，保持 LID-PRW0 基线不变。",
     "PWRB-PRW0": "按键唤醒源改变。恢复原 PWRB 唤醒配置。",
     "BTMP": "电池温度可能缺失。先确认 BAT0，再恢复 BTMP。",
     "PLUG-ALT": "XCPM 绑定可能改变。复核原处理器插件声明及拓扑。",

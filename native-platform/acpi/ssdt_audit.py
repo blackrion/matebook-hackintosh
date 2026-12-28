@@ -29,7 +29,7 @@ def resolve(scope, name):
     return ".".join(filter(None, [scope] + [s.upper().ljust(4, "_") for s in name.split(".") if s]))
 
 
-def parse(source):
+def parse(source, *, integers=None):
     tokens = [t for t in TOKEN.findall(source) if not t.startswith("/")]
     stack = [("", "")]
     pending = None
@@ -44,6 +44,9 @@ def parse(source):
         elif token in DECL and tokens[i+1] == "(":
             name = tokens[i+2]
             symbol = resolve(scope, name)
+            if (integers is not None and token == "Name" and tokens[i+3] == ","
+                    and tokens[i+5] == ")" and re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9]+", tokens[i+4])):
+                integers[symbol] = int(tokens[i+4], 0)
             if token == "External":
                 external[symbol] = tokens[i+4]
             elif token == "Scope":

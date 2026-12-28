@@ -97,7 +97,8 @@ def host_tests(out, db, fast, compile_one, module, compiler):
     test("binding", ["native-kext/tests/binding.cpp"])
     test("ioaccel", ["native-kext/tests/ioaccel.c", "native-kext/XeMTLDriver/IOAccel.c"], ["IOKit"])
     groups = ["test", "test_dpb dpb", "test_c1 xe_lpm", "test_hcp hevc_hcp",
-              "test_encode encode_pak", "test_encode_session encode_session encode_pak", "test_avp_vebox av1_avp vebox"]
+              "test_encode encode_pak", "test_encode_session encode_session encode_pak", "test_avp_vebox av1_avp vebox",
+              "test_pipeline xe_lpm hevc_hcp av1_avp vecs encode_session encode_pak"]
     for group in groups[:1] if fast else groups:
         test(group.split()[0], ["native-media/vdbox/"+n+".c" for n in group.split()])
     if module == "native-metal" and fast:
@@ -180,6 +181,10 @@ def xe_abi(out, db, objects):
 def run_native(args):
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["PATH"] += os.pathsep + str(Path.home()/".local/bin")
+    if getattr(args, "profile", False):
+        if args.changed or args.fast or args.codeql or args.all_tests:
+            raise SystemExit("--profile must be used alone")
+        return run(*PY, "scripts/bench_toolchain.py")
     if getattr(args, "all_tests", False):
         if args.changed or args.fast or args.codeql:
             raise SystemExit("--all-tests must be used alone")

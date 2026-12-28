@@ -712,3 +712,13 @@ KE1 getParam 5c96ba 的 selector 0 将类别写给调用者，随后读取独立
 **结论** 排除 00 作为默认发现的无损替代。01 与 ICL 通过所查 ID 谓词，仍缺真实
 插件返回的能力记录、VT 逐 profile/分辨率建会话和像素实测。未授权或采用任何
 替代 ID。未安装插件、伪装设备、调用私有工厂或修改系统配置。
+
+### 四路 Tile4 离线交接
+
+运行 `native-media/scripts/verify_pipeline.sh`，或由临时审查包脚本生成 pipeline.txt。
+四个独立线程在首帧同时持有解码表面，分别回放 AVC、HEVC Main10、AV1 8/10 位命令。
+解码完成后释放 scratch，补足 PAK 末平面填充。CSC 和编码分别持有同一 YUV 地址，
+显示端持有独立 BGRA8 或 RGB10A2 表面。按代号拒绝过期释放、重复释放和提前复用。
+每路 200 轮包含 flush、reset、CSC 和编码错包各一次，下一帧从 IDR 恢复。
+这些是 CPU 命令和所有权测试，未验证真实像素、IOSurface 映射、硬件栅栏或 VCS0/VECS0 提交。
+DW51 bit 0 仍限 Level A。

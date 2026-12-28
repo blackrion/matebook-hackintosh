@@ -16,6 +16,34 @@ sys.path.insert(0, str(ROOT/"matebook14-native/tools"))
 from hacktion_lib import native
 
 
+class NativeProfile(unittest.TestCase):
+    def test_rates(self):
+        from bench_toolchain import cache_rates
+        stats = "direct_cache_hit 6\npreprocessed_cache_hit 2\ncache_miss 2\nlocal_storage_hit 99"
+        rates = cache_rates(stats)
+        self.assertEqual((rates["hit_pct"], rates["direct_pct"], rates["direct_share_of_hits_pct"]),
+                         (80, 60, 75))
+        self.assertIsNone(cache_rates("direct_cache_hit 0\npreprocessed_cache_hit 0\ncache_miss 0")["hit_pct"])
+
+    def test_worktree_limit(self):
+        from bench_toolchain import worktrees
+        record = b"worktree /tmp/a b\0HEAD abc\0detached\0\0"
+        self.assertFalse(worktrees(record*15)["warning"])
+        self.assertTrue(worktrees(record*16)["warning"])
+
+    def test_profile_entry(self):
+        from unittest.mock import patch
+        import runpy
+        parser = runpy.run_path(str(ROOT/"hacktion"))["build_parser"]()
+        with patch.object(native, "run") as run:
+            args = parser.parse_args(["native", "--profile"])
+            args.func(args)
+            run.assert_called_once_with(*native.PY, "scripts/bench_toolchain.py")
+            for flag in ("--fast", "--changed", "--codeql", "--all-tests"):
+                with self.assertRaises(SystemExit):
+                    native.run_native(parser.parse_args(["native", "--profile", flag]))
+
+
 class NativeChanges(unittest.TestCase):
     def test_all_tests_entry(self):
         from unittest.mock import patch
