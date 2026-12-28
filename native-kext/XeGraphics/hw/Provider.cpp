@@ -224,7 +224,9 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     family.mode=[](void *ctx,bool on){ __atomic_store_n(&Provider::get(ctx).enabled,on,__ATOMIC_RELEASE); };
     family.decode=[](void *ctx,const DisplayArgs &args,Flip &f,Family::Transfer &transfer){
         auto &p=Provider::get(ctx);
-        return decodeDisplay<ScanoutPin>(p,args,f,transfer);
+        if (!decodeDisplay<ScanoutPin>(p,args,f,transfer)) return false;
+        auto scan=static_cast<ScanoutPin *>(transfer.pages.descriptor);
+        return !scan || scan->prepare();
     };
     out.transition=[](void *ctx,SleepPCI &pm,PCIState &state,bool on) {
         auto &p=Provider::get(ctx);

@@ -18,7 +18,7 @@
 #include "hw/Platform.hpp"
 #include "Events.inc"
 #include <IOKit/IOBufferMemoryDescriptor.h>
-#include <IOKit/IODMACommand.h>
+#include "hw/WiredDMA.hpp"
 #include <mach/kmod.h>
 #include <kern/clock.h>
 #include <IOKit/IOLib.h>
@@ -72,9 +72,7 @@ class XeAccelSharedUserClient final : public IOAccelSharedUserClient2 {
     OSDeclareDefaultStructors(XeAccelSharedUserClient)
     struct Slot {
         xe::Resource mapping;
-        // Before pinning, the input descriptor is borrowed. Once pinned,
-        // IODMACommand owns the descriptor and this word owns the surface.
-        union { IOMemoryDescriptor *input=nullptr; OSObject *surface; };
+        OSObject *surface=nullptr;
         IODMACommand *dma=nullptr;
         const IOMemoryDescriptor *backing() const { return dma ? dma->getMemoryDescriptor():nullptr; }
     } slots[32];
@@ -91,6 +89,7 @@ public:
     XeAccelSharedUserClient **slot = nullptr;
     XE_EXTERNAL(IOAccelSharedUserClient2, 6)
     bool mapped(IOAccelMemoryMap *map, uint64_t address) const {
+        if (!shared) return false;
         void *r=nullptr;
         for (auto &s:slots) if ((r=s.mapping.prepared(address))) break;
         if (!r) return false;
@@ -157,16 +156,26 @@ public:
     }
     void shutdown() {
         xe::Locked guard(gate);
-        if (slot && *slot == this) {
-            *slot = nullptr;
+        bool retry=slot && *slot==this && !shared;
+        shared=nullptr;
+        if (slot && *slot==this) {
+            // A failed GuC revoke leaves the lane quarantined. Keep the
+            // client and all pins reachable until teardown retries after GT
+            // reset. A null shared key prevents new submissions or map walks.
+            for (auto &s:slots) if (!s.mapping.close(*space,*gpu)) {
+                if (!retry) retain();
+                XE_FIRST("XeGFX: client DMA quarantined until reset\n");
+                return;
+            }
+            *slot=nullptr;
             if (space->ownerTask) {
                 task_deallocate(static_cast<task_t>(space->ownerTask));
                 space->ownerTask=nullptr;
             }
-            for (auto &s:slots) if (!s.mapping.close(*space,*gpu)) break;
         }
-        shared = nullptr;
-        slot = nullptr;
+        slot=nullptr;
+        guard.unlock();
+        if (retry) release();
     }
     void stop(IOService *p) override {
         shutdown();
@@ -731,6 +740,8 @@ void XeGraphics::teardownDevice(IOPCIDevice *) {
     xe::Locked guard(device.gate);
     if (engine) engine->stop();
     for (auto c:device.clients) if (c) c->shutdown();
+    // No confirmed DMA stop. Preserve the backing address spaces and pins.
+    for (auto c:device.clients) if (c) { diag.fail(); return; }
     delete engine;
     engine = nullptr;
 
@@ -957,10 +968,16 @@ bool XeAccelResource::prepare() {
     // The Family2 accelerator lock is outermost. Its prepare can reenter
     // XeMemoryMap::commitIntoGPUPageTable. Never carry device.gate across it.
     if (key) {
-        xe::Locked guard(graphics->gate());
-        auto c=graphics->owner(key);
-        if (!c) return fail("owner");
-        if (!c->prepare(key,this)) return fail("shared");
+        XeAccelSharedUserClient *c;
+        {
+            xe::Locked guard(graphics->gate());
+            c=graphics->owner(key);
+            if (!c) return fail("owner");
+            c->retain();
+        }
+        bool ready=c->prepare(key,this);
+        c->release();
+        if (!ready) return fail("shared");
     }
     bool prepared=IOAccelResource2::prepare();
     xe::Locked guard(graphics->gate());
@@ -991,11 +1008,24 @@ void XeAccelResource::free() {
 // interpret IOAccelVidMemory (+0x88) as an IOMemoryDescriptor.
 bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
     Family::Range range{};
-    XE_FIRST("XeGFX: shared prepare enter owns=%u\n",unsigned(owns(k)));
     auto fail=[](const char *why) {
         XE_FIRST("XeGFX: shared prepare failed=%s\n",why);
         return false;
     };
+    // Family2 serializes the resource. Retain everything needed across VM
+    // faults independently of the client slot, which shutdown can revoke.
+    struct Pending {
+        IOMemoryDescriptor *source=nullptr;
+        OSObject *surface=nullptr;
+        IODMACommand *dma=nullptr;
+        ~Pending() {
+            xe::WiredDMA::drop(dma);
+            if (surface) surface->release();
+            if (source) source->release();
+        }
+    } pending;
+    xe::Locked lookup(gate);
+    XE_FIRST("XeGFX: shared prepare enter owns=%u\n",unsigned(owns(k)));
     if (!owns(k)) return fail("owner");
     if (!ops.resolve || !ops.resolve(ops.ctx,k,r,range)) return fail("resolve");
     if (!range.bytes || (range.surface && range.descriptor)) return fail("range");
@@ -1024,36 +1054,44 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
                 [](OSObject *held){ held->release(); })) return fail("authorization");
         surfaceOwner=obj;
     }
-    Slot *entry=find(r);
-    if (!entry) for (auto &s:slots) if (!s.dma) { entry=&s; break; }
-    if (!entry) return fail("slots");
-    if (entry->dma && (entry->backing()!=d || entry->surface!=surfaceOwner)) return fail("backing");
-    IOBufferMemoryDescriptor *copy=nullptr;
+    if (auto entry=find(r)) {
+        if (entry->backing()!=d || entry->surface!=surfaceOwner) return fail("backing");
+        return entry->mapping.prepare(*space,r,range.va,range.bytes,{entry,nullptr,nullptr,nullptr});
+    }
+    bool sealed=!space->display && xe::sealed::reserved(range.va);
+    if (sealed && (surfaceOwner || range.bytes>12288)) return fail("sealed-range");
+    if (d->getLength()!=range.bytes) return fail("length");
+    d->retain();
+    pending.source=d;
+    if (surfaceOwner) surfaceOwner->retain();
+    pending.surface=surfaceOwner;
+    lookup.unlock();
+
+    // Never fault in user pages or auto-prepare DMA under device.gate.
     xe::sealed::Proof proof{};
-    if (!entry->dma && !space->display && xe::sealed::reserved(range.va)) {
-        if (surfaceOwner || range.bytes>12288) return fail("sealed-range");
-        copy=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,kIODirectionInOut,
-                                                              range.bytes,0x3ffffffff000ULL);
+    if (sealed) {
+        IOBufferMemoryDescriptor *copy=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,kIODirectionInOut,
+                                                                  range.bytes,0x3ffffffff000ULL);
         if (!copy) return fail("sealed-copy");
         auto dst=copy->getBytesNoCopy();
-        if (dst && d->readBytes(0,dst,range.bytes)==range.bytes)
+        if (xe::WiredDMA::snapshot(pending.source,dst,range.bytes))
             proof=xe::sealed::verify(range.va,dst,range.bytes);
-        if (!proof.mask) { copy->release(); return fail("sealed-proof"); }
-    }
-    if (!entry->dma) entry->input=copy ? copy:d;
-    // IOMemoryDescriptor physical segments need not equal device addresses.
-    // Keep one DMA command pinned through the last outstanding GPU reference.
+        if (proof.mask) pending.dma=xe::WiredDMA::bind(copy,range.bytes);
+        copy->release();
+        if (!proof.mask) return fail("sealed-proof");
+    } else pending.dma=xe::WiredDMA::bind(pending.source,range.bytes);
+    if (!pending.dma) return fail("dma");
+
+    xe::Locked guard(gate);
+    if (!owns(k) || find(r)) return fail("owner-changed");
+    Slot *entry=nullptr;
+    for (auto &s:slots) if (!s.dma) { entry=&s; break; }
+    if (!entry) return fail("slots");
+    entry->dma=pending.dma;
+    pending.dma=nullptr;
     bool prepared=entry->mapping.prepare(*space,r,range.va,range.bytes,{entry,
         [](void *ptr,unsigned bytes) {
-            auto &c=*static_cast<Slot *>(ptr);
-            if (c.dma || c.input->getLength()!=bytes) return false;
-            auto cmd=IODMACommand::withSpecification(kIODMACommandOutputHost64,46,4096,
-                                                      IODMACommand::kMapped,bytes,4096);
-            if (!cmd) return false;
-            if (cmd->setMemoryDescriptor(c.input)!=kIOReturnSuccess) { cmd->release(); return false; }
-            c.surface=nullptr;
-            c.dma=cmd;
-            return true;
+            return static_cast<Slot *>(ptr)->backing()->getLength()==bytes;
         },[](void *ptr,unsigned offset)->uint64_t {
             auto &c=*static_cast<Slot *>(ptr);
             UInt64 pos=offset;
@@ -1065,21 +1103,22 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
             return seg.fIOVMAddr;
         },[](void *ptr) {
             auto &c=*static_cast<Slot *>(ptr);
-            c.dma->clearMemoryDescriptor();
-            c.dma->release();
-            c.dma=nullptr;
+            xe::WiredDMA::drop(c.dma);
             if (c.surface) c.surface->release();
-            c.input=nullptr;
+            c.surface=nullptr;
         }},proof.kind,proof.mask);
-    if (copy) copy->release(); // DMA command now owns the private validated image
     XE_FIRST("XeGFX: user prepare program=%u size=%u ok=%u\n",unsigned(proof.kind),range.bytes,unsigned(prepared));
     if (proof.mask) XE_FIRST("XeGFX: sealed program=%u size=%u ok=%u\n",unsigned(proof.kind),range.bytes,unsigned(prepared));
-    if (!prepared) return fail("mapping");
-    if (surfaceOwner && !entry->surface) {
-        surfaceOwner->retain();
-        entry->surface=surfaceOwner;
+    if (!prepared) {
+        // Backing::import consumes the pin even on failure. Earlier errors
+        // leave it here for Pending to unwind outside the gate.
+        pending.dma=entry->dma;
+        entry->dma=nullptr;
+        return fail("mapping");
     }
-    return prepared;
+    entry->surface=pending.surface;
+    pending.surface=nullptr;
+    return true;
 }
 // Family2 +0xa30 (45e7a) delegates to +0x9f0 (45e72), which returns null.
 // Like ICL 2ab80, pass the actual list shmem to the three-argument initializer.

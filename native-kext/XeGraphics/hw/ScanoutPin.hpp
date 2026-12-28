@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include <IOKit/IODMACommand.h>
+#include "WiredDMA.hpp"
 #include "Family.hpp"
 
 namespace xe {
@@ -11,26 +11,29 @@ struct ScanoutPin {
     uint64_t fence;
     IODMACommand *dma=nullptr;
     unsigned refs=1;
-    ScanoutPin(const Family::Offer &o,uint64_t f):offer(o),fence(f) { offer.owner->retain(); }
+    ScanoutPin(const Family::Offer &o,uint64_t f):offer(o),fence(f) {
+        offer.owner->retain();
+        offer.memory->retain();
+    }
     ~ScanoutPin() {
-        if (dma) { dma->clearMemoryDescriptor(); dma->release(); }
+        WiredDMA::drop(dma);
+        offer.memory->release();
         offer.owner->release();
     }
     static void drop(void *ptr) {
         auto s=static_cast<ScanoutPin *>(ptr);
         if (s && !__atomic_sub_fetch(&s->refs,1,__ATOMIC_ACQ_REL)) delete s;
     }
+    // Called by the display transaction before taking the framebuffer lock.
+    bool prepare() {
+        auto bytes=offer.layout.bytes;
+        if (dma || !bytes || bytes>UINT32_MAX || offer.memory->getLength()!=bytes) return false;
+        dma=WiredDMA::bind(offer.memory,unsigned(bytes));
+        return dma!=nullptr;
+    }
     static bool pin(void *ptr,unsigned bytes) {
         auto s=static_cast<ScanoutPin *>(ptr);
-        if (s->dma || s->offer.memory->getLength()!=bytes) return false;
-        IODMACommand *cmd=IODMACommand::withSpecification(kIODMACommandOutputHost64,46,4096,
-                                                IODMACommand::kMapped,bytes,4096);
-        if (!cmd) return false;
-        if (cmd->setMemoryDescriptor(s->offer.memory)!=kIOReturnSuccess) {
-            cmd->release();
-            return false;
-        }
-        s->dma=cmd;
+        if (!s->dma || s->offer.layout.bytes!=bytes) return false;
         __atomic_add_fetch(&s->refs,1,__ATOMIC_RELAXED);
         return true;
     }

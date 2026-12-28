@@ -7,13 +7,13 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
+#include "WiredDMA.hpp"
 // Shared with the fault-injection fixture. Keep the descriptor and mapping
 // together until both the GPU and the display have relinquished the pages.
 namespace xe {
 struct DMAStorage {
     IOBufferMemoryDescriptor *buffer = nullptr;
     IODMACommand *command = nullptr;
-    bool bound = false;
     uint64_t *pages=nullptr;
     static uint64_t page(Block b,unsigned i) {
         auto s=static_cast<DMAStorage *>(b.ref);
@@ -22,8 +22,7 @@ struct DMAStorage {
     }
     ~DMAStorage() {
         delete[] pages;
-        if (bound) command->clearMemoryDescriptor();
-        if (command) command->release();
+        WiredDMA::drop(command);
         if (buffer) buffer->release();
     }
     static Block allocate(unsigned bytes,CacheMode cache=CacheMode::Default,bool scattered=false) {
@@ -39,14 +38,11 @@ struct DMAStorage {
         s->buffer=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,flags,bytes,0x3ffffffff000ULL);
         if (!s->buffer) { delete s; return {}; }
         auto cpu = s->buffer->getBytesNoCopy();
-        s->command = IODMACommand::withSpecification(kIODMACommandOutputHost64, 46, bytes,
-                                                    IODMACommand::kMapped, bytes, 4096);
-        if (!cpu || (uintptr_t(cpu)&4095) || !s->command ||
-            s->command->setMemoryDescriptor(s->buffer) != kIOReturnSuccess) {
+        if (!cpu || (uintptr_t(cpu)&4095) ||
+            !(s->command=WiredDMA::bind(s->buffer,bytes,bytes))) {
             delete s;
             return {};
         }
-        s->bound = true;
         if (scattered) {
             s->pages=new uint64_t[bytes/4096];
             if (!s->pages) { delete s; return {}; }

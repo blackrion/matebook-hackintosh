@@ -14,7 +14,7 @@ static void IOSleep(unsigned ms) { assert(ms==10); elapsed+=ms; }
 #include "../XeGraphics/hw/Owner.hpp"
 #include "../XeFramebuffer/hw/GOP.hpp"
 
-enum Failure { OK, WrongID, Busy, Memory, Map, Short, Aperture, Master, Buffer, Command,
+enum Failure { OK, WrongID, Busy, Memory, Map, Short, Aperture, Master, Buffer, Wire, Command,
                Bind, Segment, Split, Overflow, NoIRQ, Source, Loop, Add, Unstable };
 static Failure fail;
 static int alive, bound, calls, reads;
@@ -38,8 +38,31 @@ struct IOBufferMemoryDescriptor {
         return new IOBufferMemoryDescriptor{aligned_alloc(4096,n)};
     }
     void *getBytesNoCopy() { return data; }
-    void release() { --alive; free(data); delete this; }
+    unsigned refs=1, wires=0, bindings=0;
+    int prepare(int direction) {
+        assert(direction==kIODirectionInOut && !wires);
+        if (fail==Wire) return 1;
+        ++wires;
+        return 0;
+    }
+    void complete(int direction) {
+        assert(direction==kIODirectionInOut && wires==1 && !bindings);
+        --wires;
+    }
+    unsigned readBytes(unsigned offset,void *dst,unsigned n) {
+        assert(wires);
+        __builtin_memcpy(dst,static_cast<char *>(data)+offset,n);
+        return n;
+    }
+    void retain() { ++refs; }
+    void release() {
+        assert(refs);
+        if (--refs) return;
+        assert(!wires && !bindings);
+        --alive; free(data); delete this;
+    }
 };
+using IOMemoryDescriptor=IOBufferMemoryDescriptor;
 struct IODMACommand {
     enum { kMapped };
     unsigned bytes;
@@ -50,7 +73,16 @@ struct IODMACommand {
         ++alive;
         return new IODMACommand{n};
     }
-    int setMemoryDescriptor(IOBufferMemoryDescriptor *) { if (fail==Bind) return 1; ++bound; return 0; }
+    IOMemoryDescriptor *memory=nullptr;
+    const IOMemoryDescriptor *getMemoryDescriptor() const { return memory; }
+    int setMemoryDescriptor(IOBufferMemoryDescriptor *d) {
+        assert(d->wires && !memory);
+        memory=d;
+        d->retain();
+        ++d->bindings;
+        ++bound;
+        return fail==Bind;
+    }
     int gen64IOVMSegments(UInt64 *off,Segment64 *s,UInt32 *n) {
         bool scattered=bytes>4096;
         assert(*n==(scattered?16u:1u));
@@ -75,8 +107,14 @@ struct IODMACommand {
         *s={fail==Overflow && !scattered?1ull<<46:0x400000ull,*off};
         return fail==Segment;
     }
-    void clearMemoryDescriptor() { --bound; }
-    void release() { --alive; delete this; }
+    void clearMemoryDescriptor() {
+        assert(memory && memory->wires && memory->bindings);
+        --memory->bindings;
+        memory->release();
+        memory=nullptr;
+        --bound;
+    }
+    void release() { assert(!memory); --alive; delete this; }
 };
 struct IOService {
     int getInterruptType(int i,int *type) {

@@ -1,6 +1,60 @@
 <!-- SPDX-License-Identifier: MIT -->
 # XeTier3 冷启审计 · MateBook 14 2024 · 7D55 · Tahoe 25G342
 
+## Boot #13 · `02_mi` 在首次 DMA 绑定时 panic
+
+**实机交接证据**来自 `F22E84B0-46C8-4D0C-8B87-6B6A08C4DBFE/m1_probe` 和
+`Kernel-2026-12-29-055233.panic`，基线 `b1f5fff2`，XeGraphics UUID
+`2AD9A138-BECF-3682-B995-4E895D2AA244`。本轮未访问实验卷或重新采集 panic。
+`01_handshake.out` 为 0.679 ms，`opened=3 queried=2 name=XeGraphics kr=0x0`。
+`xe_m1_live_probe`（PID 473）已通过列表创建，进入 `processSegment → IOAccelSegmentResourceList::prepare`
+和 Xe 资源准备。`setMemoryDescriptor → prepare → walkAll → genIOVMSegments` 触发
+`IOGMD: not wired for the IODMACommand @IOMemoryDescriptor.cpp:3537`。尚未证明 MI 已提交给 GuC。
+
+### 25G342 x86_64 接线与所有权
+
+- KDK `IOAccelResource2::prepare` 在 `0x26f8d` 取 `resource+0x40` 的映射，`0x26ffd` 调用
+  `+0x138` 的 `IOAccelMemoryMap::prepare`（`0x52754`）。首次提交走 `0x57a32`，
+  `0x57a4c` 对 `map+0x18` 调用 `+0x148`，即 SysMemory 继承的 `IOAccelMemory::prepare`
+  （`0x258e`）。它经 `+0x1b0` 进入 `IOAccelSysMemory::wire`（`0x54edc`），
+  `0x55066` 调用描述符 `+0x1f0`。随后 `0x57a59 → 0x527d0 → 0x527fc` 才回调 Xe 提交 PTE。
+  Xe 必须提前发布页表，首次 DMA 绑定发生在这次 Family2 接线之前。
+- XNU 的 `IOGeneralMemoryDescriptor::prepare` 在 `0xffffff80009f6f3e` 调用 `wireVirtual`，
+  成功后递增 `+0x88`。`complete` 在 `0xffffff80009f7162` 递减，普通路径在最后一次才解除接线。
+  `dmaCommandOperation` 在 `0xffffff80009f6877` 发现计数为零就跳到 `0xffffff80009f6a64`，
+  行号 `0xdd1`，panic 返回地址正是函数 `+0x86e`。`IODMACommand::setMemoryDescriptor`
+  在 `0xffffff80009ec149` 持有描述符，`0xffffff80009ec187` 自动准备 DMA 命令。
+  `clearMemoryDescriptor`（`0xffffff80009ec1e0`）完成命令并释放引用，空绑定可安全清理。
+- Xe 在 `device.gate` 内核对归属并保留客户端、源描述符和相关 IOSurface，在锁外执行
+  `prepare(kIODirectionInOut)` 和 DMA 自动准备，重新加锁后复查归属再发布。密封 ISA 或状态页
+  仅在源已接线时 `readBytes`，短读也配对完成。验证通过的私有副本独立接线、绑定并随 GPU 引用退休。
+  内核 DMAStorage（含 GuC、LRC、CT、戳页和启动扫描面）和动态 DPT 使用相同规则。
+  动态扫描面在显示事务取得帧缓冲锁前绑定，自持至最后一个邮箱或 DPT 引用释放。
+- 绑定失败先 clear，成功绑定在释放时临时持有描述符，再 clear、complete、release。
+  prepare 失败不调用 complete。分段失败和父类拒绝会撤销映射，已提交的映射等 IRQ 退休或
+  GuC 确认撤销。撤销丢失确认时保留客户端与页表，等确认 GT 复位后重试。若始终无法确认 DMA 停止，
+  保持隔离，禁止释放仍可能被硬件访问的页。
+
+### Boot #14 离线候选
+
+| 隔离产物 | x86_64 UUID |
+| --- | --- |
+| XeGraphics | `03EBEA3B-2C33-31C3-8663-1DBA7FF771B9` |
+| XeFramebuffer | `DD98D4C9-295B-3EEF-B769-90D42889026B` |
+| XeMTLDriver | `039553C6-6AFC-3245-944D-960C34986313` |
+| xe_m1_live_probe | `B2D00595-4FFB-3593-A949-22A1124481E8` |
+
+主机替身验证未接线读写保护、短读、绑定失败、第二页失败、嵌套准备、父类拒绝、密封副本、
+在途关闭和丢失撤销确认。M1 以模拟 GuC 和真实 Mach 端口覆盖时间戳、复制、计算、渲染。
+`processSegmentKernelCommands` 的时间戳走 `dispatch`，批命令走 `dispatchBatch`，均经 `publish`
+注册上下文并提交。环先写 lane token，再写通道 0 事件戳并触发 `MI_USER_INTERRUPT`。
+`serviceIRQ` 核对两种戳，时间戳任务还要有有效寄存器回写。退出设备锁后才 `signalStamp`。
+`xeNativeWait` 依次检查 scheduled、completed 两条通知及错误字段。
+
+本轮未加载候选。隔离启动仍须按 `handshake → mi → copy → compute → render` 逐级验证，
+检查用户 PTE 提交、GuC 注册和门铃、对应 RCS0/BCS0/CCS0/RCS0 的退休计数、通知和结果数据。
+超时、异常计数增长或数据不符即停止。`XeMTLDevice +allocWithZone:` 保持返回 `nil`。
+
 ## Boot #12 · M1 在 `step=wait` 立即失败
 
 **实机交接证据**来自会话 `3BBC8DE2-C6E8-423D-AE30-A97F19301BF2/m1_probe`，

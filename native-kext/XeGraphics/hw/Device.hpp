@@ -16,7 +16,8 @@ class Locked {
     IORecursiveLock *lock;
 public:
     explicit Locked(IORecursiveLock *l) : lock(l) { if (lock) IORecursiveLockLock(lock); }
-    ~Locked() { if (lock) IORecursiveLockUnlock(lock); }
+    void unlock() { if (lock) IORecursiveLockUnlock(lock); lock=nullptr; }
+    ~Locked() { unlock(); }
     Locked(const Locked &) = delete;
 };
 struct Device {

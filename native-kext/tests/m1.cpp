@@ -10,6 +10,57 @@ extern "C" {
 #include <mach/mach.h>
 #include <IOKit/OSMessageNotification.h>
 
+// Exercise the kext's actual wire/clear ordering, including retained partial
+// binds. The initial reference belongs to the fixture, never to the command.
+constexpr unsigned kIODMACommandOutputHost64=1, kIODirectionInOut=3;
+struct IOMemoryDescriptor {
+    unsigned refs=1, wires=0, bound=0;
+    bool failWire=false, shortRead=false, failBind=false;
+    void *data=nullptr;
+    void retain() { ++refs; }
+    void release() { assert(refs>1); --refs; }
+    int prepare(unsigned dir) {
+        assert(dir==kIODirectionInOut);
+        if (failWire) return 1;
+        ++wires;
+        return 0;
+    }
+    unsigned readBytes(unsigned off,void *dst,unsigned n) {
+        assert(wires && !off && n);
+        memcpy(dst,data,n);
+        return n-shortRead;
+    }
+    void complete(unsigned dir) {
+        assert(dir==kIODirectionInOut && wires>bound);
+        --wires;
+    }
+    bool balanced() const { return refs==1 && !wires && !bound; }
+};
+struct IODMACommand {
+    enum { kMapped };
+    IOMemoryDescriptor *memory=nullptr;
+    static IODMACommand *withSpecification(unsigned,unsigned,unsigned segment,int,unsigned,unsigned) {
+        assert(segment==4096);
+        return new IODMACommand;
+    }
+    int setMemoryDescriptor(IOMemoryDescriptor *d) {
+        assert(!memory && d->wires>d->bound);
+        memory=d;
+        d->retain();
+        ++d->bound;
+        return d->failBind;
+    }
+    const IOMemoryDescriptor *getMemoryDescriptor() const { return memory; }
+    void clearMemoryDescriptor() {
+        assert(memory && memory->wires && memory->bound);
+        --memory->bound;
+        memory->release();
+        memory=nullptr;
+    }
+    void release() { assert(!memory); delete this; }
+};
+#include "../XeGraphics/hw/WiredDMA.hpp"
+
 namespace {
 // Minimal IORangeAllocator model. Task::init retains both objects, it
 // never clones the free list. A reservation alone cannot publish a PTE.
@@ -52,11 +103,22 @@ struct Allocation {
     std::vector<uint8_t> image;
     Resource resource;
     uint64_t dma=0;
-    bool pinned=false;
+    IOMemoryDescriptor user{}, copy{};
+    IODMACommand *pinned=nullptr;
     Pages pages() {
-        return {this,[](void *ctx,unsigned) { return static_cast<Allocation *>(ctx)->pinned=true; },
-                [](void *ctx,unsigned off) { return static_cast<Allocation *>(ctx)->dma+off; },
-                [](void *ctx) { static_cast<Allocation *>(ctx)->pinned=false; }};
+        return {this,[](void *ctx,unsigned bytes) {
+                    auto &b=*static_cast<Allocation *>(ctx);
+                    b.pinned=WiredDMA::bind(b.image.empty() ? &b.user:&b.copy,bytes);
+                    return b.pinned!=nullptr;
+                },[](void *ctx,unsigned off) {
+                    auto &b=*static_cast<Allocation *>(ctx);
+                    assert(b.pinned && b.pinned->memory->wires);
+                    return b.dma+off;
+                },[](void *ctx) {
+                    auto &b=*static_cast<Allocation *>(ctx);
+                    WiredDMA::drop(b.pinned);
+                    assert(b.user.balanced() && b.copy.balanced());
+                }};
     }
 };
 struct Driver {
@@ -116,7 +178,10 @@ struct Driver {
             b.dma=0x4000000ull+i*0x200000;
             if (sealed::reserved(va)) {
                 auto src=static_cast<uint8_t *>(b.data);
-                b.image.assign(src,src+b.arg.size);
+                b.user.data=src;
+                b.image.resize(b.arg.size);
+                b.copy.data=b.image.data();
+                assert(WiredDMA::snapshot(&b.user,b.copy.data,unsigned(b.arg.size)) && b.user.balanced());
                 if (corrupt) b.image.back()^=1;
                 proof=sealed::verify(va,b.image.data(),unsigned(b.image.size()));
                 if (!proof.mask) { assert(corrupt); return false; }
@@ -128,6 +193,8 @@ struct Driver {
             assert(b.resource.prepare(space,&b,va,unsigned(b.arg.size),b.pages(),proof.kind,proof.mask));
             // Resource::prepare pins before the parent's commit_pte (527fc).
             assert(b.pinned && b.resource.prepared(va)==&b);
+            assert(b.pinned->memory==(proof.mask ? &b.copy:&b.user));
+            assert(b.pinned->memory->wires==1 && (!proof.mask || b.user.balanced()));
             assert((space.entry(va)&3)==(proof.mask ? 1u:3u));
             if (proof.mask) {
                 uint32_t alias=0;
@@ -242,7 +309,11 @@ static kern_return_t closePort(io_connect_t port) {
     assert(unsigned("568"[d.opened]-'0')==port);
     if (port==6) {
         assert(!d.created && !d.shmem && d.space.close(d.gpu));
-        for (auto &b:d.buffers) { assert(b.resource.close(d.space,d.gpu) && !b.pinned); free(b.data); }
+        for (auto &b:d.buffers) {
+            assert(b.resource.close(d.space,d.gpu) && !b.pinned);
+            assert(b.user.balanced() && b.copy.balanced());
+            free(b.data);
+        }
     }
     return 0;
 }
@@ -400,10 +471,62 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         assert(!bank.retire(lane,as.root(),1) && bank.revoke(lane,as.root(),true));
         assert(bank.slots[lane].state==Contexts::Banned && bank.revoke(lane,as.root(),false));
     }
+    // Fail the second page, then model superclass rejection after successful
+    // import. Both paths must unwind even if the caller never submits.
+    constexpr uint64_t va=0xfe4000;
+    Allocation b;
+    b.dma=0x4000000;
+    auto bad=b.pages();
+    bad.page=[](void *p,unsigned off)->uint64_t { return off ? 0:static_cast<Allocation *>(p)->dma; };
+    assert(as.open(5) && as.open(6));
+    assert(!b.resource.prepare(as,&b,va,8192,bad) && !as.entry(va) && b.user.balanced());
+    assert(b.resource.prepare(as,&b,va,4096,b.pages()));
+    assert(b.resource.prepare(as,&b,va,4096,b.pages()) && b.user.wires==1);
+    assert(b.resource.complete(&b) && b.user.wires==1);
+    assert(b.resource.complete(&b) && !as.entry(va) && b.user.balanced());
+    for (bool loseAck:{false,true}) {
+        assert(b.resource.prepare(as,&b,va,4096,b.pages()));
+        board.deferWrites=true;
+        as.familyStamp=0;
+        assert(as.submitPrepared(gpu,b.resource.handle(&b),nullptr,Driver::stageJob));
+        assert(b.resource.complete(&b) && b.user.wires==1 && as.inFlight());
+        if (loseAck) {
+            board.lostAck=Contexts::first+as.lane;
+            assert(!b.resource.close(as,gpu) && b.user.wires==1 && as.entry(va));
+            assert(gpu.stop()); // verified GT reset parks the quarantined lane
+        }
+        assert(b.resource.close(as,gpu) && b.user.balanced() && !as.entry(va));
+        if (!loseAck) assert(as.renew() && as.open(5) && as.open(6));
+    }
     puts("M1 5/6/8 -> MI BCS0 CCS0 RCS0 -> IRQ -> wake, sealed copy, mutation and alias rejection passed");
 }
 }
+static void wireFailures() {
+    IOMemoryDescriptor user{}, copy{};
+    unsigned src=42, dst=0;
+    user.data=&src;
+    user.failWire=true;
+    assert(!WiredDMA::snapshot(&user,&dst,sizeof(dst)) && user.balanced());
+    user.failWire=false;
+    user.shortRead=true;
+    assert(!WiredDMA::snapshot(&user,&dst,sizeof(dst)) && user.balanced());
+    for (auto d:{&user,&copy}) {
+        d->failWire=true;
+        assert(!WiredDMA::bind(d,4096) && d->balanced());
+        d->failWire=false;
+        d->failBind=true;
+        assert(!WiredDMA::bind(d,4096) && d->balanced());
+        d->failBind=false;
+        auto a=WiredDMA::bind(d,4096), b=WiredDMA::bind(d,4096);
+        assert(a && b && d->wires==2);
+        WiredDMA::drop(a);
+        assert(d->wires==1 && d->bound==1);
+        WiredDMA::drop(b);
+        assert(d->balanced());
+    }
+}
 int main() {
+    wireFailures();
     assert(!IOCreateReceivePort(kOSAsyncCompleteMessageID,&wakePort));
     message(XeScheduled);
     assert(xeNativeWait(wakePort,5)!=KERN_SUCCESS);
