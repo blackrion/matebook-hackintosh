@@ -27,7 +27,7 @@ bool Bar0::attach(IOService *provider, XeMMIO &io) {
 #pragma clang diagnostic pop
     if (map || !matches(provider)) return false;
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
-    if (!map || !map->getVirtualAddress() || map->getLength() < 0x390000) { detach(); return false; }
+    if (!map || !map->getVirtualAddress() || map->getLength() < 0x1000000) { detach(); return false; }
     io = {reinterpret_cast<void *>(map->getVirtualAddress()),
           [](void *p, uint32_t r) -> uint32_t {
               if ((r & 3) || r >= 0x390000) return ~0u;

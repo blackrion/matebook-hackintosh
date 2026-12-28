@@ -7,6 +7,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/pci/IOPCIFamilyDefinitions.h>
 
+#include "IRQSource.hpp"
 namespace xe {
 // Workloop actions run in thread context. Family2 resource preparation,
 // cancellation and stamp retirement must share the same mapping lifetime.
@@ -22,37 +23,11 @@ struct Device {
     KernelMemory memory{};
     XeHardwareOwner owner;
     Events events{};
-    IOInterruptEventSource *irq = nullptr;
-    IOWorkLoop *loop = nullptr;
+    IRQSource source;
     bool listen(IOService *sender, IOInterruptEventSource::Action action) {
-        if (irq) return false;
-        int type = 0;
-        for (int i = 0; i < 2048 && memory.provider->getInterruptType(i, &type) == kIOReturnSuccess; ++i) {
-            if (!(type & kIOInterruptTypePCIMessagedX)) continue;
-            irq = IOInterruptEventSource::interruptEventSource(sender, action, memory.provider, i);
-            if (!irq) return false;
-            loop = IOWorkLoop::workLoop();
-            if (!loop || loop->addEventSource(irq) != kIOReturnSuccess) {
-                if (loop) loop->release();
-                loop = nullptr;
-                irq->release();
-                irq = nullptr;
-                return false;
-            }
-            irq->enable();
-            return true;
-        }
-        return false;
+        return source.listen(memory.provider, sender, action);
     }
+    void disconnect() { source.disconnect(); }
     ~Device() { disconnect(); if (gate) IORecursiveLockFree(gate); }
-    void disconnect() {
-        if (!irq) return;
-        irq->disable();
-        loop->removeEventSource(irq);
-        irq->release();
-        irq = nullptr;
-        loop->release();
-        loop = nullptr;
-    }
 };
 }

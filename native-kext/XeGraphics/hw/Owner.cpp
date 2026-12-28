@@ -2,6 +2,7 @@
 #include "Owner.hpp"
 #ifdef KERNEL
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include "Binding.hpp"
 inline void *operator new(size_t, void *p) noexcept { return p; }
 #else
 #include <new>
@@ -85,13 +86,9 @@ Allocator KernelMemory::allocator() {
         return m.bar.attach(m.provider, io);
     }, [](void *p) { static_cast<KernelMemory *>(p)->bar.detach(); },
     [](void *, unsigned size) -> Block {
-        auto d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-            kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0xfffffffff000ULL);
-        if (!d) return {};
-        IOByteCount length = 0;
-        auto pa = d->getPhysicalSegment(0, &length);
-        return {d, d->getBytesNoCopy(), pa, length};
-    }, [](void *, Block b) { static_cast<IOBufferMemoryDescriptor *>(b.ref)->release(); },
+        if (!size || size > ~0u-4095) return {};
+        return DMAStorage::allocate((size+4095)&~4095u);
+    }, [](void *, Block b) { delete static_cast<DMAStorage *>(b.ref); },
     [](void *p, Block b, uint32_t addr) {
         auto &m = *static_cast<KernelMemory *>(p);
         return m.pin && m.unpin && m.pin(m.context, b, addr);

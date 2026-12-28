@@ -3,6 +3,8 @@
 #include "Gate.hpp"
 #include "core/FbCounters.hpp"
 #include "hw/VBlank.hpp"
+#include "hw/GOP.hpp"
+#include <IOKit/pci/IOPCIDevice.h>
 #include "core/Callbacks.hpp"
 #include <IOKit/IOLocks.h>
 #include "../XeGraphics/hw/DisplayLink.hpp"
@@ -74,6 +76,11 @@ public:
         if (!lock) return false;
         xe::XeMMIO io{};
         if (!bar.attach(p, io)) return false;
+        xe::GOP gop{};
+        if (!xe::GOP::probe(xe::DisplayRead::from(io),gop) || !gop.native()) {
+            bar.detach();
+            return false;
+        }
         registers = io;
         pipe = new xe::Transaction(io, this, [](void *ctx, uint64_t fence) {
             static_cast<XeFramebuffer *>(ctx)->signalTransactionComplete(fence);
@@ -204,13 +211,19 @@ public:
     bool connectDisplay(Family &);
     using IOFramebuffer::callPlatformFunction;
     IOReturn callPlatformFunction(const char *name, bool wait, void *a, void *b, void *c, void *d) override {
-        if (!name || strcmp(name, "XeConnectDisplayV1"))
+        if (!name || strcmp(name, "XeConnectDisplayV2"))
             return IOService::callPlatformFunction(name, wait, a, b, c, d);
-        if (!XE_ALLOW_LIVE_HW_START || !a || !b || !c || !lock) return kIOReturnBadArgument;
+        if (!XE_ALLOW_LIVE_HW_START || !a || !b || !c || !d || !lock) return kIOReturnBadArgument;
         auto gpu = static_cast<IOService *>(a);
         Guard guard(lock);
         if (!gpu->metaCast("XeGraphics") || gpu->getProvider() != getProvider() ||
-            isInactive() || !connectDisplay(*static_cast<Family *>(b))) return kIOReturnNotReady;
+            isInactive() || !pipe) return kIOReturnNotReady;
+        xe::GOP shared{}, local{};
+        if (!xe::GOP::probe(*static_cast<const xe::DisplayRead *>(d),shared) ||
+            !xe::GOP::probe(xe::DisplayRead::from(registers),local) ||
+            !shared.native() || __builtin_memcmp(&shared,&local,sizeof(local)) ||
+            !connectDisplay(*static_cast<Family *>(b))) return kIOReturnNotReady;
+        setProperty("XeGOPProbeV1",&shared,sizeof(shared));
         *static_cast<DisplayLink *>(c) = {this,
             [](IOFramebuffer *fb, uint32_t master) {
                 static_cast<XeFramebuffer *>(fb)->displayIRQ(master, nowNS(), false);
@@ -243,7 +256,20 @@ public:
         completionContext = nullptr;
         if (callback) callback(ctx, fence);
     }
-    IODeviceMemory *getApertureRange(IOPixelAperture) override { return nullptr; }
+    IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
+        if (!XE_ALLOW_LIVE_HW_START || aperture != kIOFBSystemAperture || !lock) return nullptr;
+        Guard guard(lock);
+        if (!pipe) return nullptr;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        auto pci = OSDynamicCast(IOPCIDevice,getProvider());
+        auto mem = pci ? pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2) : nullptr;
+#pragma clang diagnostic pop
+        xe::GOP gop{};
+        auto view = xe::DisplayRead::from(registers);
+        if (!mem || !xe::GOP::probe(view,gop) || !gop.linear(mem->getLength())) return nullptr;
+        return IODeviceMemory::withSubRange(mem,gop.surface,Mode::width*4*Mode::height);
+    }
     const char *getPixelFormats() override { return "--BBBBBBBBBBGGGGGGGGGGRRRRRRRRRR\0"; }
     IOItemCount getDisplayModeCount() override { return 1; }
     IOReturn getDisplayModes(IODisplayModeID *out) override {

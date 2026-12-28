@@ -169,10 +169,14 @@ public:
         auto lease = new xe::Platform;
         if (!lease) return false;
 #if XE_ALLOW_LIVE_HW_START
-        if (!xe::XeAcquireMTL7D55V1(p,*lease)) { delete lease; return false; }
+        if (!xe::XeAcquireMTL7D55V1(p,this,*lease)) {
+            if (lease->display.fb) lease->display.fb->release();
+            delete lease;
+            return false;
+        }
 #endif
         platform = lease;
-        if (!lease->connect(p, this) || !lease->valid() || !prepareBoot(lease->image, lease->family, lease->events,
+        if (!lease->valid() || !prepareBoot(lease->image, lease->family, lease->events,
                                             lease->pin, lease->unpin)) {
             teardownDevice(nullptr);
             return false;

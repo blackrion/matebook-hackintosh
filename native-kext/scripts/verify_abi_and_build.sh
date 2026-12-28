@@ -77,6 +77,7 @@ grep -F '0 leaks for 0 total leaked bytes.' build/display-leaks.log
 (cd ../matebook14-native/tests && python3 -B -m unittest test_references test_asset_hygiene)
 source scripts/check_surfaces.sh
 source scripts/check_scheduler.sh
+bash scripts/check_binding.sh
 source scripts/check_joint.sh
 source scripts/compiler.sh
 xxd -i < build/msaa4x.metallib > build/resolve.inc

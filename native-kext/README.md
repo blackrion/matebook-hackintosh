@@ -1,5 +1,49 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## Phase B1 · 25G342 硬件资源与 GOP 探测
+
+**两个包都禁止引导。** 默认 START=0 的两个 start 直接返回 false。START=1 能在请求
+启动授权前执行以下探测。只做了离线验收，未加载新 Kext。
+
+1. [PCIBinding](XeGraphics/hw/Binding.hpp) 核对 8086:7D55、打开 PCI 服务、按需打开
+   Memory Space，映射至少 16 MiB 的 BAR0 和 BAR2 aperture。失败时释放映射，撤销本次
+   改变的命令位并关闭 PCI。Bus Master 只在取得移交后按需打开。
+2. [DMAStorage](XeGraphics/hw/Binding.hpp) 在探测阶段试分配一页。所有 KernelMemory
+   分配使用物理连续 IOBufferMemoryDescriptor，IODMACommand 必须返回单个完整的
+   46 位以内、4 KiB 对齐的设备地址段。映射与缓冲区同寿命。IOVA 不保证等于 CPU 物理地址。
+   完整接管后复用现有 GuCBoot、HardwareOwner、CT、ADS、双 LRC、DPT 和页表分配路径。
+   WOPCM 是片上资源，不能用主机缓冲区替代。
+3. [GOP](XeFramebuffer/hw/GOP.hpp) 对 Pipe A 做两次只读快照，要求 SURF 与 LIVE 一致。
+   XeGraphics 通过同一 PCI 设备的客户端查找已附着的 XeFramebuffer，XeConnectDisplayV2
+   同步借用 0x40000–0x17ffff 读取接口。两端一致后 FB 发布 XeGOPProbeV1。
+   当前仅接受匹配 EDO142 表的 2880×1920 RGB10 模式。120 Hz 来自表内标称时钟，
+   未测实际像素时钟或面板身份。仅对线性、固定行距、完整落在 BAR2 内的帧返回子范围。
+   其他 GOP 不做强制模式切换。VBlank 沿用原有 IOFramebuffer 回调。
+4. [IRQSource](XeGraphics/hw/IRQSource.hpp) 在引擎启动后优先选择 MSI-X，其次 MSI。
+   工作循环串行分发至 Interrupt.cpp、GuC CT 与显示回调，停机先禁用并移除事件源。
+
+**接管阻断项**　XeReserveMTL7D55V1 已在仓内实现。标准 IOPCIDevice 未提供
+XeBootLeaseMTL7D55V1 和 XePowerLeaseMTL7D55V1。缺少可信 CSS、独占 GGTT 区间、
+启动扫描面、Family2 回调或双 GT 电源移交时，XeGraphics 仍会回滚并返回 false。
+不得从空 PTE 推断所有权。还需验证服务逆序启动、DMA 映射域、MSI 实际路由、
+WOPCM 锁定、无闪屏移交、VBlank、复位停机和睡醒。未签收独立 USB 引导。
+
+| START | XeGraphics 导入 | XeFramebuffer 导入 | 虚表槽 | 纯虚引用 |
+|---|---:|---:|---:|---:|
+| 0 | 717/717 | 398/398 | 2868/2868 | 0 |
+| 1 | 734/734 | 411/411 | 2868/2868 | 0 |
+
+两版均为 x86_64 MH_KEXT_BUNDLE。运行 `bash native-kext/scripts/check_binding.sh`
+可独立检查 PCI、DMA、IRQ 替身和 GOP 读数。2 次正常启停、18 次故障注入通过
+ASan + UBSan、TSan 和系统 leaks（0 字节）。替身覆盖资源生命周期，未执行内核服务匹配。
+联合仿真使用校验过的 70.53.0 CSS。现役 IntelXe 上 XeMTLDriver 的 37 段回归通过，
+本次开机 stall、hang、missed_irq、dispatch_faults 起止均为 0。仓库单测 7/7。
+默认包用 `native-kext/scripts/stage_usb_package.sh`，隔离包在相同命令前加
+`XE_STAGE_ALLOW_START=1`。总检 offline_ready=true，live_boot_verified=false。
+
+## 构建依赖与历史验收
+
+
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
@@ -462,7 +506,7 @@ SkyLight 两次进程内热命中样本为 21591 ns 和 4178 ns。离线 USB 预
 `/tmp/native-kext-usb-stage` 通过签名、KDK 依赖、ABI 与 10 项 SHA-256 校验，
 其中 bundle 可执行文件与实测产物逐字节相同。未写入 U 盘或引导分区。
 
-## 1.3k · Wave 12 · 7D55 预约、显示与 Metal
+## 1.3k · Wave 12 · 7D55 预约、显示与 Metal（历史记录）
 
 **禁止引导。** 默认 START=0 的 start 直接失败。隔离产物只在 build/isolated 和离线预检目录。
 [ReservationOwner](XeGraphics/hw/Reserve.cpp) 和 [PCI 适配器](XeGraphics/hw/Provider.cpp)

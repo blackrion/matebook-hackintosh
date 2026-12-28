@@ -30,7 +30,11 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
 cat >>"$tmp/REVIEW.txt" <<'LIST'
-Stage 1.3t 仅供离线审查。当前禁止引导，未验证真实设备启动。
+Phase B1 仅供离线审查。禁止引导。START=0 拒绝启动，START=1 仍缺接管授权。
+[ ] 核实 IOPCIDevice 独占打开、原 PCI 命令位恢复、BAR0 和 BAR2、DMA 映射域与 MSI-X/MSI 路由。
+[ ] 确认 XeFramebuffer 先附着，两端经 XeConnectDisplayV2 读取同一 Pipe A 快照。
+    XeGOPProbeV1 仅证明寄存器读数一致。实测 EDO142 像素时钟、线性 aperture、VBlank 和 GOP 无闪屏。
+    非目标格式、平铺或越界不能作为线性 CPU 映射。尚无服务逆序重试。
 [ ] 在独立 XeGraphics 复测 420v/x420 双平面、MPSMatrixLUColumnScale、GPU 时间戳及异常输入回收。
 [ ] 验证共享 CT 下 CCS0 超时隔离、RCS0 翻页连续性和唤醒首帧。联合生命周期仅离线模拟。
 [ ] 独立 XeGraphics 复测可见函数表、RCS0 双 Pass GPU fence 与异步编译。现役 IntelXe 仅验证原型提交。
@@ -49,7 +53,7 @@ Stage 1.3t 仅供离线审查。当前禁止引导，未验证真实设备启动
     启动扫描面和 Family2 资源归属。停机前移交 PLANE_SURF 和 LIVE，复位失败保留映射。
 [ ] 核实 AGDC 0x925 / 0x941 与真机状态。未实现链路配置、色深及电源扩展查询。
 [ ] 核对 SHA256SUMS、签名、KDK 匹配、启动集合链接与 KPI 策略。临时签名不能证明可加载。
-[ ] 核对 XeAcquireMTL7D55V1 提供者、复位、ADS、锁定的 WOPCM、GuC 70.53.0、
+[ ] 核对内置 XeAcquireMTL7D55V1、复位、ADS、锁定的 WOPCM、GuC 70.53.0、
     GGTT、LRC、stamp 页、MSI-X、显示管线注册、DMA 停止和失败回滚。缺一即停止。
 [ ] 机主单独授权后才可规划独立测试 U 盘，保留已验证的恢复引导，隔离旧驱动。
     不改内置引导、Windows EFI、NVRAM、系统封印或安全策略。

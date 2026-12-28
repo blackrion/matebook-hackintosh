@@ -2,6 +2,7 @@
 #pragma once
 #include "Device.hpp"
 #include "DisplayLink.hpp"
+#include "../../XeFramebuffer/hw/GOP.hpp"
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IORangeAllocator.h>
@@ -24,15 +25,16 @@ struct Reservation {
 struct Platform {
     PowerLease power{};
     DisplayLink display{};
-    bool connect(IOService *pci, IOService *accelerator) {
+    bool connect(IOService *pci, IOService *accelerator, const XeMMIO &displayIO) {
+        auto view = DisplayRead::from(displayIO);
         OSIterator *clients = pci->getClientIterator();
         if (!clients) return false;
         while (auto obj = clients->getNextObject()) {
             auto fb = OSDynamicCast(IOFramebuffer, obj);
             if (!fb || !fb->metaCast("XeFramebuffer") || fb->isInactive()) continue;
             IOService *service = fb;
-            if (service->callPlatformFunction("XeConnectDisplayV1", false, accelerator, &family,
-                                              &display, nullptr) == kIOReturnSuccess &&
+            if (service->callPlatformFunction("XeConnectDisplayV2", false, accelerator, &family,
+                                              &display, &view) == kIOReturnSuccess &&
                 display.fb == fb && display.interrupt && display.produced) {
                 fb->retain();
                 clients->release();
@@ -60,5 +62,5 @@ struct Platform {
 };
 }
 #if XE_ALLOW_LIVE_HW_START
-namespace xe { bool XeAcquireMTL7D55V1(IOService *, Platform &); }
+namespace xe { bool XeAcquireMTL7D55V1(IOService *, IOService *, Platform &); }
 #endif
