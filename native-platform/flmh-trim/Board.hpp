@@ -17,6 +17,7 @@ template<class Transport> struct Board {
     }
     void sample() {
         if (!active) return;
+        io.error=0;
         auto dk=io.battery();
         temperature=dk>=2331 && dk<=3731 ? unsigned(dk) : unknown;
         for (unsigned i=0;i<2;++i) {
@@ -25,33 +26,36 @@ template<class Transport> struct Board {
         }
         level=query();
     }
-    bool set(unsigned value) {
+    bool set(unsigned value) { return set(value,[]{ return true; }); }
+    template<class Current> bool set(unsigned value,Current current) {
         if (!active || value>2) return false;
         level=query();
         if (level==unknown) return false;
         if (level!=value) {
             unsigned char status=0;
             level=unknown;
-            if (!io.wmaa(7,2*value,&status,1) || status) return false;
+            if (!current() || !io.wmaa(7,2*value,&status,1) || status) return false;
             level=query();
         }
         return level==value;
     }
     void sleep() {
         if (!active) return;
-        saved=query();
+        saved=level; // PM must never wait for AML.
         reset();
     }
     void reset() {
         active=false;
+        io.error=0;
         temperature=rpm[0]=rpm[1]=level=unknown;
     }
-    void wake() {
+    void wake() { wake([]{ return true; }); }
+    template<class Current> void wake(Current current) {
         if (active) return;
         active=true;
         sample();
         // Never replay an unconfirmed request or retry on later notifications.
-        restoreFailed=saved!=unknown && (level==unknown || (level!=saved && !set(saved)));
+        restoreFailed=saved!=unknown && (level==unknown || (level!=saved && !set(saved,current)));
         saved=unknown;
     }
 };

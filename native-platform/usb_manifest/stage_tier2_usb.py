@@ -62,14 +62,14 @@ def render(plan):
 ```sh
 kmutil showloaded | grep -E 'FLMH|Voodoo|IntelXe'
 python3 -B -Werror native-platform/acceptance/verify_tier2_live.py
-ioreg -r -c FLMHPlatformNative -lw0 | grep -E 'BatteryDeciKelvin|PackageThermalDelta|Fan[01]RPM|KeyboardBacklightLevel|BacklightRestoreFailed|AppliedEPP|PolicyValid|RestorePending'
+ioreg -r -n FLMHPlatformNative -lw0
 ```
 
 确认只加载新平台。冷启、插拔电源、唤醒后分别重复采样。四表排除 BTMP，BatteryDeciKelvin
 预期无效（4294967295），不能折算温度。PackageThermalDelta 是温差。双风扇分别记录 RPM，
 0 可为停转，4294967295 无效。逐档人工观察背光 0/1/2 与刷新后的读数，BacklightRestoreFailed
 应为否。命令只读快照，未能切档或刷新则记未验证。PolicyValid 应为真、RestorePending 为否，
-AppliedEPP 交流 48、电池 128，256 无效。属性不能独立证明每核寄存器或物理亮度。
+AppliedEPP 交流 48、电池 128，256 无效。隔离包只读核验 EPP。FLMHPlatformDiag.failure 低四位为 3 时有核偏离目标，禁止签收。
 
 ## 一分钟回滚操作
 

@@ -4,7 +4,7 @@
 
 namespace flmh {
 using Word = unsigned long long;
-constexpr unsigned enable = 0x770, capabilities = 0x771, request = 0x774, thermal = 0x1b1;
+constexpr unsigned enable = 0x770, capabilities = 0x771, request = 0x774, thermal = 0x1b1, tempTarget = 0x1a2;
 constexpr Word mask = 0xffULL << 24;
 struct Leaf { unsigned a, b, c, d; };
 
@@ -13,9 +13,10 @@ class Hardware {
     struct Cpu {
         unsigned apic = 0, kind = 0;
         Word original = 0;
-        bool saved = false, ok = false;
+        bool saved = false, ok = false, enabled = false;
+        unsigned observed=Policy::invalid;
     } cpu[16]{};
-    enum class Pass { Probe, Apply, Restore } pass{};
+    enum class Pass { Identify, Probe, Apply, Restore } pass{};
     unsigned target = Policy::invalid;
     unsigned overflow = 0;
     Backend &io;
@@ -25,6 +26,7 @@ class Hardware {
         if (id.a < 0x1f || id.b != 0x756e6547 || id.d != 0x49656e69 || id.c != 0x6c65746e)
             return false;
         auto signature = io.cpuid(1);
+        if (!io.index()) model=((signature.a>>12)&0xf0)|((signature.a>>4)&15);
         constexpr unsigned features = (1u<<6)|(1u<<7)|(1u<<10); // package thermal, HWP, EPP
         if ((signature.a & 0x0fff0ff0) != 0xa06a0 || !(signature.d & 32) ||
             (signature.c >> 31) || !(io.cpuid(7).d & (1u<<15)) ||
@@ -35,8 +37,8 @@ class Hardware {
             auto part = io.cpuid(0x80000002+i);
             __builtin_memcpy(brand+16*i,&part,16);
         }
-        constexpr char model[] = "Intel(R) Core(TM) Ultra 5 125H";
-        if (__builtin_memcmp(brand,model,sizeof(model))) return false;
+        constexpr char expectedBrand[] = "Intel(R) Core(TM) Ultra 5 125H";
+        if (__builtin_memcmp(brand,expectedBrand,sizeof(expectedBrand))) return false;
         auto level = io.cpuid(0x1f);
         unsigned kind = io.cpuid(0x1a).a >> 24;
         if (((level.c>>8)&255)!=1 || (level.a&31)!=1 ||
@@ -49,21 +51,28 @@ class Hardware {
 
     bool visit(Cpu &c, unsigned index) {
         if (pass==Pass::Restore && !c.saved) return true;
-        if (pass==Pass::Probe ? !identify(c) : io.cpuid(0x1f).d!=c.apic) return false;
+        if (pass==Pass::Identify) return identify(c);
+        if (io.cpuid(0x1f).d!=c.apic) return false;
         Word pm, value;
-        if (!io.read(enable,pm) || !(pm&1)) return false;
+        if (!io.read(enable,pm) || pm!=1) return false;
+        c.enabled=true;
         if (pass==Pass::Probe) {
             Word caps;
-            if (!io.read(capabilities,caps) || !(caps&255) || (caps&255)<((caps>>24)&255))
+            if (!io.read(capabilities,caps) || caps==~0ULL || (caps&0xffffffff)==0xffffffff || !(caps&255) || (caps&255)<((caps>>24)&255))
                 return false;
             if (!index) {
-                Word status;
-                // Package status has no core DTS validity prerequisite.
-                if (io.read(thermal,status))
-                    delta = (status>>16)&127;
+                Word status, tj;
+                if (io.read(thermal,status) && status && status!=~0ULL && !(status>>32)) {
+                    delta=(status>>16)&127;
+                    if (io.read(tempTarget,tj) && !(tj>>32)) {
+                        unsigned limit=(tj>>16)&255;
+                        if (limit>=60 && limit<=125 && delta<=limit) temp=limit-delta;
+                    }
+                }
             }
         }
-        if (!io.read(request,value)) return false;
+        if (!io.read(request,value) || !value || value==~0ULL) return false;
+        c.observed=(value>>24)&255;
         // Package-owned EPP cannot be overridden without changing a validity bit.
         if (pass!=Pass::Restore && (value&(1ULL<<42)) && !(value&(1ULL<<60))) return false;
         if (pass==Pass::Probe) return true;
@@ -75,6 +84,7 @@ class Hardware {
         Word next = (value&~mask) | epp;
         if (next!=value && (!io.writeRequest(next) || !io.read(request,value) || value!=next))
             return false;
+        c.observed=(value>>24)&255;
         if (pass==Pass::Restore) c.saved=false;
         return true;
     }
@@ -115,6 +125,10 @@ class Hardware {
     }
 public:
     Topology measured{};
+    unsigned model=0, temp=Policy::invalid, before=Policy::invalid, after=Policy::invalid;
+    bool enabled=false;
+    enum Fault : unsigned { None, Identity, Probe, ReadOnly, Write, Restore };
+    Fault fault=None;
     unsigned delta=Policy::invalid; // digital readout below package TCC activation, not absolute Celsius
     explicit Hardware(Backend &backend):io(backend) {}
     bool pending() const {
@@ -122,18 +136,47 @@ public:
         return false;
     }
     bool restore() {
-        measured={};
-        delta=Policy::invalid;
-        if (pending()) run(Pass::Restore);
+        if (pending()) {
+            for (auto &c:cpu) c.observed=Policy::invalid;
+            run(Pass::Restore);
+            after=cpu[0].observed;
+        }
         target=Policy::invalid;
+        if (pending()) fault=Restore;
         return !pending();
     }
     bool apply(Profile profile) {
-        delta=Policy::invalid;
-        if ((target!=Policy::invalid || restore()) && Policy::target(profile)!=Policy::invalid &&
-            run(Pass::Probe) && topology()) {
-            target=Policy::target(profile);
-            if (run(Pass::Apply)) return true;
+        if (target==Policy::invalid && !restore()) return false;
+        measured={};
+        model=0;
+        before=after=temp=delta=Policy::invalid;
+        enabled=false;
+        fault=Identity;
+        for (auto &c:cpu) {
+            c.enabled=false;
+            c.observed=Policy::invalid;
+        }
+        if (Policy::target(profile)!=Policy::invalid && run(Pass::Identify) && topology()) {
+            fault=Probe;
+            bool ready=run(Pass::Probe);
+            enabled=true;
+            for (auto &c:cpu) enabled &= c.enabled;
+            before=after=cpu[0].observed;
+            if (ready) {
+                target=Policy::target(profile);
+                if (!io.writable) {
+                    fault=ReadOnly;
+                    for (auto &c:cpu) if (c.observed!=target) return false;
+                    fault=None;
+                    return true;
+                }
+                fault=Write;
+                if (run(Pass::Apply)) {
+                    after=cpu[0].observed;
+                    fault=None;
+                    return true;
+                }
+            }
         }
         restore();
         return false;

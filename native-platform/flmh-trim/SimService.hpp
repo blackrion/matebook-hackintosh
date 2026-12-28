@@ -3,6 +3,21 @@
 #include <cassert>
 #include <cstring>
 #include <mutex>
+#include <atomic>
+#include <thread>
+#include <map>
+#include <string>
+struct OSNumber {
+    unsigned value;
+    static OSNumber *withNumber(unsigned n,unsigned) { return new OSNumber{n}; }
+    void release() { delete this; }
+};
+struct OSDictionary {
+    std::map<std::string,unsigned> fields;
+    static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
+    bool setObject(const char *key, OSNumber *n) { fields[key]=n->value; return true; }
+    void release() { delete this; }
+};
 #include "Hardware.hpp"
 #define OSDeclareDefaultStructors(name)
 #define OSDefineMetaClassAndStructors(name, base)
@@ -37,6 +52,14 @@ struct OSBoolean : OSObject {
 inline OSBoolean yes;
 inline auto kOSBooleanTrue=&yes;
 struct IOService {
+    std::map<std::string,unsigned> diag;
+    unsigned publications=0;
+    bool setProperty(const char *name, OSDictionary *d) {
+        assert(!std::strcmp(name,"FLMHPlatformDiag"));
+        diag=d->fields;
+        ++publications;
+        return true;
+    }
     OSString maker{"HUAWEI"}, battery{"FLMH-BAT"};
     OSBoolean ac;
     IOService *provider=nullptr;
@@ -79,6 +102,7 @@ struct IOService {
 
 struct Intel {
     using Word=flmh::Word;
+    bool writable=true;
     unsigned current=0, count=16, writes=0, fault=99, disabled=99, duplicate=99;
     unsigned badLeaf=0xdead, failRead=0, badCpu=7, badWrite=99;
     Word values[17]{}, caps=0x040d2039, status=0x00190000;
@@ -110,6 +134,7 @@ struct Intel {
             case flmh::enable: value=current!=disabled; break;
             case flmh::capabilities: value=caps; break;
             case flmh::request: value=values[current]; break;
+            case flmh::tempTarget: value=110u<<16; break;
             case flmh::thermal: value=status; break;
             default: assert(false);
         }
@@ -125,12 +150,31 @@ struct Intel {
     }
 };
 
+#include "SimAcpi.hpp"
 constexpr int kIOReturnError=-2;
 struct Acpi {
+    unsigned error=0;
     unsigned dk=2981, percent=50, fail=0, writes=0;
     bool mismatch=false, status=false;
-    unsigned battery() { return dk; }
+    static inline std::atomic<bool> waiting{false}, hold{false};
+    firmware::Acpi transport;
+    unsigned battery() {
+        if (hold.load()) {
+            waiting=true;
+            while (hold.load()) std::this_thread::yield();
+        }
+        if (firmware::fault==firmware::Normal) return dk;
+        transport.error=0;
+        auto result=transport.battery();
+        error=transport.error;
+        return unsigned(result);
+    }
     bool wmaa(unsigned op, unsigned arg, unsigned char *out, unsigned size) {
+        if (firmware::fault!=firmware::Normal) {
+            bool ok=transport.wmaa(op,arg,out,size);
+            error=transport.error;
+            return ok;
+        }
         if (op==fail) return false;
         out[0]=status;
         if (op==7) {

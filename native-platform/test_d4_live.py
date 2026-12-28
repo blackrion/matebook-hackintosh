@@ -55,6 +55,18 @@ class Live(unittest.TestCase):
             self.platform.update(KeyboardBacklightLevel=level)
             self.assertEqual(self.tier2()["status"], "PASS")
 
+    def test_platform_diag(self):
+        diag = dict(step=4, failure=32, wake_count=100, ac_power=1, interactive=0,
+                    cpuid_model=0xaa, core_topology=0x040810, hwp_enabled=1,
+                    epp_before=48, epp_after=48, pkg_temp_c=86, acpi_temp_ok=0,
+                    acpi_fan_ok=1, acpi_kbd_bl_ok=1, kbd_bl_level=1, acpi_error=1, last_failure=32)
+        self.platform.update(FLMHPlatformDiag=diag)
+        self.assertEqual(self.tier2()["status"], "PASS")
+        for bad in (None, {}, dict(diag, failure=35), dict(diag, epp_after=128),
+                    dict(diag, acpi_error=4), dict(diag, ac_power=True), dict(diag, kbd_bl_level=0)):
+            self.platform.update(FLMHPlatformDiag=bad)
+            self.assertEqual(self.tier2()["status"], "FAIL")
+
     def test_bad_platform(self):
         for key, bad in dict(CPUIDPCores=6, CPUIDThreads=14, HWPVerified=False, RestorePending=True,
                              PackageThermalDelta=256, Fan1RPM=0xffffffff, Fan0RPM=True,

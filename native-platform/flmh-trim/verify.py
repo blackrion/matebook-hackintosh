@@ -114,10 +114,10 @@ def verify(binary, mode):
         r"^([0-9a-f]+) False .*? UNSIGND False", run("otool", "-rv", binary), re.M)}
     check_module(binary, defined, reloc)
     require(slots and slots <= reloc and end not in reloc, "missing vtable relocation")
-    require(len(slots) == 266 and len(imports) == (288, 309)[mode], f"unexpected ABI counts {len(imports)} {len(slots)}")
+    require(len(slots) == 266 and len(imports) == (288, 315)[mode], f"unexpected ABI counts {len(imports)} {len(slots)}")
     kit = os.environ.get("FLMH_OFFLINE_KDK", "/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk")
     asm = run("otool", "-tvV", binary)
-    require(bool(re.search(r"\bwrmsr\b", asm)) == bool(mode), "MSR gate mismatch")
+    require(not re.search(r"\b(?:wrmsr|rdmsr)\b", asm) and ("_rdmsr_carefully" in imports)==bool(mode), "MSR gate mismatch")
     if not mode:
         stub = asm.split("__ZN"+cls+"5startEP9IOService:\n")
         require(len(stub)==2 and [" ".join(row.split()[1:]) for row in stub[1].splitlines()[:5]]

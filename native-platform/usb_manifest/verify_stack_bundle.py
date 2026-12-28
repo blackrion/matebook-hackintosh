@@ -17,7 +17,7 @@ from scripts.output import BASE, publish
 KDK = Path("/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk/System/Library/Extensions")
 GATES = {
     "platform": ("flmh-trim/FLMHPlatformNative.cpp", "FLMH_NATIVE_ALLOW_START"),
-    "input": ("kext/FLMHTouchpad.cpp", "FLMH_INPUT_ALLOW_START"),
+    "input": ("kext/FLMHTouchpad.hpp", "FLMH_INPUT_ALLOW_START"),
     "kext": ("abi/25G342/Gate.hpp", "XE_ALLOW_LIVE_HW_START"),
 }
 PACKAGES = {"platform": ("FLMHPlatformNative.kext",),
@@ -156,7 +156,7 @@ def command(*args):
 def default_start(group):
     path, macro = GATES[group]
     value = macro_default(group, path, macro)
-    if group == "input" and macro_default(group, "keyboard/FLMHKeyboard.cpp", "FLMH_KBD_ALLOW_START") != value:
+    if group == "input" and macro_default(group, "keyboard/FLMHKeyboard.hpp", "FLMH_KBD_ALLOW_START") != value:
         return None
     return value
 
@@ -205,7 +205,7 @@ def gate(root, group, evidence=None):
     require(modes == ["0"], f"{group} requires START=0, found {modes}")
     if group == "platform":
         for mode in (0, 1):
-            require(f"START={mode} MH_KEXT_BUNDLE imports={(288, 309)[mode]} slots=266 pure=0 KDK=25G342 verified"
+            require(f"START={mode} MH_KEXT_BUNDLE imports={(288, 315)[mode]} slots=266 pure=0 KDK=25G342 verified"
                     in review.splitlines(), "missing dual-mode KDK evidence")
         if not SOURCE_ONLY:
             command(sys.executable, "-B", "-Werror", Path(__file__).resolve().parents[1]/"flmh-trim/verify.py",

@@ -19,10 +19,7 @@ struct Intel {
         value=(flmh::Word(hi)<<32)|lo;
         return true;
     }
-    // No general-purpose write API. Only reached after this CPU's guarded reads.
-    bool writeRequest(flmh::Word value) const {
-        asm volatile("wrmsr" :: "c"(flmh::request),"a"(unsigned(value)),
-                     "d"(unsigned(value>>32)) : "memory");
-        return true;
-    }
+    // 25G342 exports no fault-contained MSR writer to this kext.
+    static constexpr bool writable=false;
+    bool writeRequest(flmh::Word) const { return false; }
 };
