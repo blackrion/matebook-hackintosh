@@ -462,6 +462,7 @@ int main() {
         {"refresh_hz",60},{"tile4_base",0x4000000},{"edid_blocks",2},{"agdc_selector",0x989},
         {"agdc_result",0},{"agdc_stream_configured",1},{"agdc_port",1},{"link_bpc",10},
         {"rgb444",1},{"mode_switch_count",8589934592ull},{"mode_switch_ns",123456},
+        {"display_queued",0},{"display_retired",0},{"linear_retired",0},
         {"flip_drains",0},{"flip_cancellations",0},{"wake_first_frames",0},{"flip_pending",0},
         {"color_commits",3},{"color_readback_failures",2},{"color_rollbacks",1},
         {"psr2_exit_timeouts",4},{"fbc_blocks",5},{"psr2_requested",1},
@@ -481,7 +482,7 @@ int main() {
     expected.at("mode_error")=5;
     expected.at("agdc_result")=7;
     assert(fields==expected);
-    puts("Diagnostic serializers: 28/28 graphics + 51/51 framebuffer, online and failure");
+    puts("Diagnostic serializers: 28/28 graphics + 54/54 framebuffer, online and failure");
     assert(xe::validBAR(0x1000000,4096,1<<24,false));
     assert(!xe::validBAR(0x1000000,0,1<<24,false));
     assert(!xe::validBAR(0x1000000,4096,1<<23,false));

@@ -81,6 +81,8 @@ class IOAccelDisplayPipe : public IOService {
     unsigned char opaque[0x318 - sizeof(IOService)];
 public:
     using IOService::init;
+    IOReturn submitTransaction(IOAccelDisplayPipeTransaction2 *);
+    void signalTransactionInterrupt(void *);
     void signal_event_interrupt();
     bool init(IOGraphicsAccelerator2 *, IOAccelDisplayMachine *, IOFramebuffer *, unsigned);
     void free() override;

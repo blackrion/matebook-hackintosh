@@ -20,10 +20,11 @@ struct Modeset {
     static constexpr unsigned formatMask=(31u<<23)|(1u<<20);
     static constexpr unsigned pulse=((PanelMode::vSyncEnd-1)<<16)|(PanelMode::vSyncStart-1);
     Scanout startup() const { return {1,unsigned(boot.native())}; }
-    bool matches(const XeMMIO &io, Scanout mode, unsigned pinned=0) const {
+    bool matches(const XeMMIO &io, Scanout mode, unsigned pinned=0, bool linear=false) const {
         GOP g{};
         return GOP::probe(DisplayRead::from(io),g) && g.native(mode) && g.link()==boot.link() &&
-            (pinned ? ((mode.depth || boot.link()==8) && tiled(g,pinned) && io.read(color)==(1u<<13)) :
+            (linear ? (pinned && !mode.depth && boot.link()==8 && g.surface==pinned && g.linear(mode.id)) :
+             pinned ? ((mode.depth || boot.link()==8) && tiled(g,pinned) && io.read(color)==(1u<<13)) :
              (g.surface==boot.surface && g.strideBlocks()==boot.strideBlocks())) &&
             !((g.ctl^boot.ctl)&~(formatMask|(pinned?layout:0))) && io.read(blank)==g.v && io.read(sync)==pulse;
     }

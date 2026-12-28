@@ -26,7 +26,7 @@ bool Window::change(Slot s, Block b, bool install) const {
     // Preflight the entire span before changing a single PTE.
     for (unsigned i=0; i<b.length/page; ++i) {
         auto expected=entry(i);
-        if (!expected || entries[i] != (install ? 0 : expected)) return false;
+        if (!expected || (s==Linear && (expected&0xc00000000000ull)) || entries[i] != (install ? 0 : expected)) return false;
     }
     for (unsigned i=0; i<b.length/page; ++i)
         entries[i] = install ? entry(i) : 0;

@@ -141,6 +141,28 @@ bool Panel::arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz, u
     return true;
 }
 
+// Direct linear GGTT is distinct from a Tile4 DPT base. Restrict this
+// transition to the verified 8-bit fixed-refresh boot mode.
+bool Panel::linear(uint32_t address,unsigned hz,bool &armed) {
+    GOP g{};
+    if (!address || (address&65535) || uint64_t(address)+GOP::bytes>(1ull<<32) ||
+        pending || hz!=120 || !GOP::probe(DisplayRead::from(io),g) ||
+        !g.native({1,0}) || g.link()!=8 || !GOP::fixedRefresh(io) ||
+        (!g.linear() && ((g.ctl&((7u<<10)|(1u<<9)))!=(5u<<10) || g.strideBlocks()!=90)) ||
+        (io.read(msa)&0xee)!=0x20 || (io.read(iir)&enable) || (io.read(dc)&(otherDC|3)))
+        return false;
+    armed=g.surface!=address;
+    if (!armed) return g.linear();
+    saved={g.ctl,g.stride,g.size,g.pos,g.offset,io.read(color),g.surface};
+    if (saved.color==~0u || g.surface!=g.live || g.surface!=io.read(surf)) return false;
+    frame=io.read(count);
+    target=address;
+    pending=true;
+    restoring=false;
+    program({g.ctl&~((7u<<10)|(1u<<9)),PanelMode::width*4/64,g.size,0,0,saved.color,address});
+    return true;
+}
+
 Panel::Result Panel::vblank(bool expired) {
     if (!pending) return Result::Idle;
     uint32_t now = io.read(count);

@@ -9,7 +9,11 @@ struct Flip {
     uint64_t fence, guard;
     uint32_t ggtt;
     bool dpt = false;
+    // V4: no invented producer token. A nonzero address selects a pinned
+    // linear scanout, zero leaves the current plane untouched.
+    bool display = false;
 };
+static_assert(sizeof(Flip)==32);
 struct Pipe {
     void *resource = nullptr, *transaction = nullptr;
     void *completed = nullptr;
@@ -26,11 +30,17 @@ struct Pipe {
     }
     // A dynamic slot is allocated under the framebuffer lock after begin.
     bool begin(void *t, Flip flip) {
-        if (!resource || transaction || !t || !flip.event || !flip.fence) return false;
+        if (!resource || transaction || !t || !flip.event) return false;
+        if (flip.display ? (flip.fence || flip.guard || flip.dpt || (flip.ggtt&4095)) : !flip.fence)
+            return false;
         completed = nullptr;
         transaction = t;
         pending = flip;
         return true;
+    }
+    bool finish(uint64_t fence,bool display) {
+        if (!fence && !display) return retireCancelled();
+        return pending.display==display && latch(fence) && signal(pending.event);
     }
     bool latch(uint64_t fence) {
         if (!transaction || latched || pending.fence != fence) return false;

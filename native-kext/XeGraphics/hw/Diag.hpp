@@ -116,6 +116,7 @@ struct FrameDiag : Diagnostic {
 };
 struct FrameSnapshot : FrameDiag {
     GOP raw{};
+    uint64_t displayQueued=0,displayRetired=0,linearRetired=0;
     unsigned drains=0, cancelled=0, firstFrames=0, pending=0;
     uint64_t commits=0, failures=0, rollbacks=0, timeouts=0, blocks=0, requested=0;
     template<class Emit> void fields(Emit emit) const {
@@ -130,6 +131,8 @@ struct FrameSnapshot : FrameDiag {
         emit("gop_surf",raw.surface); emit("gop_live",raw.live); emit("gop_stride_raw",raw.stride);
         emit("gop_size",raw.size); emit("gop_pos",raw.pos); emit("gop_offset",raw.offset);
         emit("gop_dpa",firstPte&GOPMemory::mask);
+        emit("display_queued",displayQueued); emit("display_retired",displayRetired);
+        emit("linear_retired",linearRetired);
         emit("flip_drains",drains); emit("flip_cancellations",cancelled);
         emit("wake_first_frames",firstFrames); emit("flip_pending",pending);
         emit("color_commits",commits); emit("color_readback_failures",failures);

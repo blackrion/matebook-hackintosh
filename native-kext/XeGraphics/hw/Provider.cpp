@@ -7,6 +7,7 @@
 #include "Binding.hpp"
 #include "Takeover.hpp"
 #include "ScanoutPin.hpp"
+#include "DisplayDecode.hpp"
 namespace xe {
 struct Provider {
     Block pixels[3]{};
@@ -206,27 +207,9 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         if (p.fb==fb) for (auto &item:p.displayResource) if (item==r) item=nullptr;
     };
     family.mode=[](void *ctx,bool on){ __atomic_store_n(&Provider::get(ctx).enabled,on,__ATOMIC_RELEASE); };
-    family.decode=[](void *ctx,IOAccelDisplayPipeTransaction2 *t,void *r,Flip &f,Family::Transfer &transfer){
+    family.decode=[](void *ctx,const DisplayArgs &args,Flip &f,Family::Transfer &transfer){
         auto &p=Provider::get(ctx);
-        if (!t || !__atomic_load_n(&p.enabled,__ATOMIC_ACQUIRE)) return false;
-        f.fence=__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE);
-        auto i=__atomic_load_n(&p.target,__ATOMIC_ACQUIRE);
-        if (!r) {
-            if (i!=3 || !f.fence || f.fence<=__atomic_load_n(&p.retired,__ATOMIC_ACQUIRE)) return false;
-            for (auto item:p.displayResource) if (item) return false;
-            auto scan=__atomic_exchange_n(&p.pending,nullptr,__ATOMIC_ACQ_REL);
-            if (!scan) return false;
-            transfer.pages={scan,ScanoutPin::pin,ScanoutPin::page,ScanoutPin::drop};
-            if (scan->fence!=f.fence || f.fence!=__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE)) return false;
-            transfer.offer=scan->offer;
-            transfer.provider=ctx;
-            transfer.acquire=Provider::acquire;
-            return true;
-        }
-        if (i>=3 || p.displayResource[i]!=r) return false;
-        f.ggtt=p.owner.boot.scanout(i);
-        return f.ggtt && f.fence && f.fence>__atomic_load_n(&p.retired,__ATOMIC_ACQUIRE) &&
-               f.fence==__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE);
+        return decodeDisplay<ScanoutPin>(p,args,f,transfer);
     };
     out.transition=[](void *ctx,SleepPCI &pm,PCIState &state,bool on) {
         auto &p=Provider::get(ctx);

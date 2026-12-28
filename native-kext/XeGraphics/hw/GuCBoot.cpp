@@ -44,12 +44,17 @@ bool GuCBoot::acquire(XeMMIO mmio, Allocator allocator, Window w, Block pixels,
     if (!reserve(ADS,size) || !reserve(Render,ringBytes+contextBytes) ||
         !reserve(Compute,copyOffset+copyBytes) || !reserve(DPT,3*65536) ||
         !reserve(StampPage,page) || !reserve(MediaADS,size) ||
-        !reserve(MediaCT,sizeof(CTMemory)+2*page) || !reserve(PowerPages,offset[Count]-offset[PowerPages]) || !addSurface(pixels) ||
+        !reserve(MediaCT,sizeof(CTMemory)+2*page) ||
+        !reserve(PowerPages,2*page+Contexts::capacity*Contexts::stride) || !addSurface(pixels) ||
         !ads(blocks[MediaADS],w.address(MediaADS),priv,w.address(MediaADS)+size-contextBytes-3*page) ||
         !ads(blocks[ADS],w.address(ADS),priv,w.address(ADS)+size-contextBytes-3*page)) {
         release();
         return false;
     }
+    // Family2 index zero is a linear framebuffer when written by the CPU.
+    // Alias its existing pinned pages, never the padded Tile4 page table.
+    blocks[Linear]=pixels;
+    blocks[Linear].length=pixelBytes;
     // GT1 only serves GuC power management. Do not advertise render/compute LRCs.
     auto &media=*static_cast<AdsBlob *>(blocks[MediaADS].cpu);
     __builtin_memset(media.info.map,32,sizeof(media.info.map));
@@ -154,7 +159,7 @@ bool GuCBoot::handBack() {
     auto target=io.read(0x7019c), live=io.read(0x701ac);
     if (target==original.surface && live==target)
         return !leased || dynamic.handBack(target,live);
-    bool ours=false,known=live==original.surface;
+    bool ours=target==window.address(Linear),known=live==original.surface || live==window.address(Linear);
     for (unsigned i=0;i<surfaces;i++) {
         ours|=target==window.address(DPT)+i*65536;
         known|=live==window.address(DPT)+i*65536;
@@ -182,6 +187,7 @@ bool GuCBoot::stop() {
     const auto live=io.read(0x701ac);
     const auto surface=io.read(0x7019c);
     unsafe=!reset(io) || !restored || live==~0u || surface==~0u;
+    unsafe|=surface==window.address(Linear) || live==window.address(Linear);
     for (unsigned i=0;i<surfaces;i++)
         unsafe|=live==window.address(DPT)+i*65536 || surface==window.address(DPT)+i*65536;
     if (unsafe) { wake.release(0); return false; }
@@ -196,7 +202,8 @@ bool GuCBoot::stop() {
 bool GuCBoot::release() {
     if (unsafe || active || blocks[CSS].ref || blocks[CT].ref || !dynamic.detach()) return false;
     leased=false;
-    for (unsigned i=Count;i>ADS;--i) {
+    blocks[Linear]={}; // borrowed, lifetime belongs to Provider
+    for (unsigned i=Linear;i>ADS;--i) {
         auto &b=blocks[i-1];
         if (b.ref) memory.drop(memory.ctx,b);
         b={};

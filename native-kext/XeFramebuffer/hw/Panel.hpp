@@ -34,6 +34,8 @@ public:
     // Caller has verified a different, pinned plane through SURFLIVE.
     void disarm() { pending=restoring=false; }
     bool arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz, unsigned hz=120, unsigned bpc=10);
+    uint32_t frameCount() const { return io.read(0x70040); }
+    bool linear(uint32_t address, unsigned hz, bool &armed);
     Result vblank(bool expired);
 };
 }

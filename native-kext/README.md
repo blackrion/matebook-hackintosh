@@ -1,5 +1,13 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## XeTier3 Boot #8 显示事务队列
+
+WindowServer 的 12/12 个主线程样本均在等 Family2 四槽队列。Boot #9 候选将提交与
+执行分开，无 GPU fence 的显示更新在真实 Pipe A VBlank 退休。内部线性扫描只开放
+已准备的全屏 BGRA8 主面。双端须配套使用 XeConnectDisplayV4。
+[反汇编、离线回放与实机待验项](docs/TIER3_COLD_BOOT_25G342.md)。
+尚无 Boot #9 桌面像素或持续刷新证据。
+
 ## XeTier3 Boot #7 首次打开显示服务
 
 修正 Family2 模式回调的布尔返回值，分离帧缓冲和显示管线的 VBL 注册，
@@ -401,7 +409,7 @@ IOKit 家族启动、硬件接管和 WindowServer 仍待实机验证。
 ### 接管范围
 
 1. [PCIBinding](XeGraphics/hw/Binding.hpp) 独占打开 8086:7D55，映射 BAR0 和 BAR2。
-   已附着的 XeFramebuffer 通过 XeConnectDisplayV3 校验同一设备的 Pipe A 快照。
+   已附着的 XeFramebuffer 通过 XeConnectDisplayV4 校验同一设备的 Pipe A 快照。
    [Takeover](XeGraphics/hw/Takeover.hpp) 只接受匹配 EDO142 时序的 2880×1920
    BGRA8 或 RGB10 线性 GOP。GGTT 区间为 [SURF, SURF + 11520 × 1920)。
    逐页验证 5400 个 PTE 的 Present、DM、连续性和属性，排除 GSM、WOPCM 和 GSC PSMI。
@@ -1150,10 +1158,10 @@ XeTask 为 0x258 字节、51 槽。默认两个 Kext 分别匹配 713 和 398 �
   token。资源引用可跨越 complete，直到硬件 stamp 退休。客户端 stop 在未退休时先
   调用同步 quiesce，再撤销页表、complete 并释放描述符。关闭后需要重建会话。
 - [显示对象](XeGraphics/Display.inc) 核对 Family2 0x3f26b 工厂和 0x3f290 init。
-  IOAccelDisplayPipe 为 0x318 字节，XeDisplayPipe 为 0x3b0。0x858 返回显存对象，
+  IOAccelDisplayPipe 为 0x318 字节，XeDisplayPipe 为 0x3d8。0x858 返回显存对象，
   0x8b8 提交，0x8a8 处理延迟执行，0x8b0 查询完成。事件位置取自 0x4cba2 和
-  0x4d43d 的 transaction +0xa0。经 XeFramebuffer 的 connectDisplay、生产者 fence、
-  Pipe A VBlank 及 SURFLIVE 命中后才能调用 0x8e0 对应实现。重复或过期完成不再发信号。
+  0x4d43d 的 transaction +0xa0。Tile4 须核验生产者 fence，换面还须核验
+  Pipe A VBlank 和 SURFLIVE。Family2 成功或失败均可调 0x8e0，不能据此判断锁存。
 - [Panel](XeFramebuffer/hw/Panel.cpp) 依据 [Stage 3a](../docs/native-bringup/stage3-power-display-input-audit.md)
   区分 PSR2 能力、请求和硬件状态。空闲窗口要求链路及 sink 已配置、固定刷新、
   无脏区、fence 和 AUX 排空且有唤醒预算。只在 PSR2 状态为 3、7 或 8，DMC 已加载、

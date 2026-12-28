@@ -71,6 +71,9 @@ class XeFramebuffer final : public IOFramebuffer {
     void report() {
         xe::FrameSnapshot snapshot{diag,modes.boot};
         if (pipe) {
+            snapshot.displayQueued=pipe->displayQueued;
+            snapshot.displayRetired=pipe->displayRetired;
+            snapshot.linearRetired=pipe->linearRetired;
             snapshot.drains=pipe->drains;
             snapshot.cancelled=pipe->cancelled;
             snapshot.firstFrames=pipe->firstFrames;
@@ -102,13 +105,13 @@ class XeFramebuffer final : public IOFramebuffer {
     xe::Transaction *pipe = nullptr;
     XeFBClientControl *control = nullptr;
     IONotifier *surfaceMatch=nullptr;
-    using Completion = void (*)(OSObject *, uint64_t);
+    using Completion = Family::Completion;
     Completion complete = nullptr;
     OSObject *completionContext = nullptr;
     xe::CallbackFlight completing;
     uint64_t completedFence=0;
     bool completed=false, stopping=false, publishingBrightness=false;
-    void finish(Guard &guard) {
+    void finish(Guard &guard,bool display=false,bool pipeVBL=false) {
         if (!completed || !complete) return;
         auto callback=complete;
         auto ctx=completionContext;
@@ -117,7 +120,7 @@ class XeFramebuffer final : public IOFramebuffer {
         completionContext=nullptr;
         completed=false;
         completing.run(guard,[&] {
-            callback(ctx,fence);
+            callback(ctx,fence,display,pipeVBL);
             ctx->release();
         });
     }
@@ -210,6 +213,11 @@ public:
         if (aux.edid(blocks)==xe::AuxBacklight::Ok && blocks[126]==1 &&
             aux.edid(blocks+128,1)==xe::AuxBacklight::Ok && parsed.parse(blocks,sizeof(blocks)))
             setProperty("IODisplayEDID",blocks,sizeof(blocks));
+        // IOFramebuffer::extGetAttribute(gsl*) reads these OSNumbers.
+        // Initialize the same 16.16 unity as its connection parameters.
+        const char *scales[]={"IOFBRedGammaScale","IOFBGreenGammaScale","IOFBBlueGammaScale"};
+        for (auto key:scales)
+            if (!getProperty(key)) setProperty(key,0x10000u,32);
         record({1,unsigned(gop.native())});
         diag.active=true;
         diag.mark(D::FamilyStart);
@@ -319,7 +327,9 @@ public:
         XE_FIRST("XeFB: setInterruptState state=%u\n",state);
         if (!lock) return kIOReturnNotReady;
         Guard guard(lock);
-        return interrupts.enable(uintptr_t(id),state!=0) ? kIOReturnSuccess : kIOReturnBadArgument;
+        if (!interrupts.enable(uintptr_t(id),state!=0)) return kIOReturnBadArgument;
+        if ((uintptr_t(id)&3)==Interrupts::Pipe && state) XE_FIRST("XeFB: pipe VBL enabled\n");
+        return kIOReturnSuccess;
     }
     // IOFramebuffer queues power work once open. Before open there is no
     // controller to acknowledge it (IntelXeFB.cpp powerApply).
@@ -517,7 +527,7 @@ public:
         auto start=nowNS();
         unsigned pinned=pipe->scanout();
         bool same=diag.mode==next.id && diag.depth==next.depth;
-        auto result=same && modes.matches(registers,next,pinned) ? M::Unchanged :
+        auto result=same && modes.matches(registers,next,pinned,pipe->linear()) ? M::Unchanged :
             pipe->activity() && bootPresent() ?
             modes.change(registers,{diag.mode,diag.depth},next,[] { IOSleep(1); },pinned) : M::Unsafe;
         diag.elapsed=nowNS()-start;
@@ -547,7 +557,7 @@ public:
     bool connectDisplay(Family &);
     using IOFramebuffer::callPlatformFunction;
     IOReturn callPlatformFunction(const char *name, bool wait, void *a, void *b, void *c, void *d) override {
-        if (!name || strcmp(name, "XeConnectDisplayV3"))
+        if (!name || strcmp(name, "XeConnectDisplayV4"))
             return IOService::callPlatformFunction(name, wait, a, b, c, d);
         if (!XE_ALLOW_LIVE_HW_START || !a || !b || !c || !d || !lock) return kIOReturnBadArgument;
         auto gpu = static_cast<IOService *>(a);
@@ -773,13 +783,18 @@ OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 bool XeFramebuffer::submitTransaction(xe::Flip f, Family::Transfer &transfer,
                                       Completion callback, OSObject *ctx) {
     Guard held(lock);
+    completing.drain(held); // Family2 can run the next head before done returns.
     if (stopping || !diag.active || !pipe || !pipe->power.running() || !callback || !ctx ||
         complete || completing.busy() || !pipe->idle()) return false;
     // Only Family2 framebuffer allocations follow the boot BGRA8 mode.
     // The cross-process Tile4 import contract is exclusively RGB10A2.
-    if (diag.depth!=1 && (modes.boot.link()!=8 || diag.mode!=1 || transfer.acquire || !f.dpt))
+    if (f.display) {
+        if (f.fence || f.guard || f.dpt || transfer.acquire ||
+            (f.ggtt && (diag.depth || diag.mode!=1 || modes.boot.link()!=8)) ||
+            !pipe->submitDisplay(f.ggtt)) return false;
+    } else if (diag.depth!=1 && (modes.boot.link()!=8 || diag.mode!=1 || transfer.acquire || !f.dpt))
         return false;
-    if (transfer.acquire) {
+    else if (transfer.acquire) {
         auto pool=transfer.acquire(transfer.provider);
         auto &o=transfer.offer;
         if (!pool || !pipe->importSurface(*pool,o.key,o.layout,transfer.pages,f.fence,f.guard)) return false;
@@ -830,6 +845,7 @@ xe::Panel::Result XeFramebuffer::displayIRQ(xe::DisplayEdges edges, uint64_t ns,
     auto changes=source.connections();
     auto previous = source.count();
     bool first=pipe->awaitingFrame;
+    auto retired=pipe->displayRetired;
     auto result = source.handle(edges, *pipe, ns, expired);
     if (result==xe::Panel::Result::Latched) {
         diag.tileBase=pipe->scanout();
@@ -844,8 +860,15 @@ xe::Panel::Result XeFramebuffer::displayIRQ(xe::DisplayEdges edges, uint64_t ns,
         recordCompletion(0);
         report();
     }
+    bool display=retired!=pipe->displayRetired;
+    if (display) {
+        if (pipe->linear()) diag.tileBase=0;
+        recordCompletion(0);
+    }
     auto sample=interrupts.snapshot(previous!=source.count(),changes!=source.connections());
-    finish(guard);
+    finish(guard,display,sample.pipe!=0);
+    if (display && (retired==0 || retired==15)) report();
+    if (sample.pipe) XE_FIRST("XeFB: pipe VBL deliver\n");
     if (sample.frame || sample.pipe) XE_FIRST("XeFB: VBL deliver\n");
     interrupts.deliver(guard,sample);
     if (sample.frame || sample.pipe) XE_FIRST("XeFB: VBL returned\n");

@@ -26,7 +26,7 @@ FIELDS = {
         bpc mode_id depth_index pixel_format refresh_hz tile4_base edid_blocks
         agdc_selector agdc_result agdc_stream_configured agdc_port link_bpc rgb444 mode_switch_count
         mode_switch_ns mode_error brightness_1024 vbl_enabled pipe_active flip_drains flip_cancellations
-        wake_first_frames flip_pending color_commits color_readback_failures color_rollbacks
+        wake_first_frames flip_pending display_queued display_retired linear_retired color_commits color_readback_failures color_rollbacks
         psr2_exit_timeouts fbc_blocks psr2_requested""".split(),
 }
 TIMES = ("t0s", "t3s", "t15s", "t45s")
@@ -160,6 +160,8 @@ def snapshot(directory, expected):
         issues.append("Family2 内部帧缓冲 prepare 失败，检查内核映射")
     if any(re.search(r"XeGFX: opened type=4 result=0x[1-9a-fA-F]", line) for line in crumbs):
         issues.append("Family2 显示客户端 type=4 打开失败")
+    if any("XeGFX: pipe reject " in line or "XeGFX: pipe submit prepare error=" in line for line in crumbs):
+        issues.append("显示事务被拒绝，核对 plane、资源来源和返回码")
     return dict(server_opened=opened, breadcrumbs=crumbs, loaded=loaded, legacy=legacy, drivers=drivers, pci_d0=d0, bar0=address,
                 captured=number(directory / "captured.txt"), probe_errors=failed, issues=issues)
 

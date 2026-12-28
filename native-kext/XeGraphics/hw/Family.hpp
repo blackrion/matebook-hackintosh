@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "../core/Pipe.hpp"
+#include "../core/DisplayArgs.hpp"
 #include "../../XeFramebuffer/core/DptPool.hpp"
 #include "../core/Resource.hpp"
 class IOSurface;
@@ -36,8 +37,11 @@ struct Family {
     bool (*resolve)(void *, IOAccelShared2 *, IOAccelResource2 *, Range &);
     IOAccelSysMemory *(*framebuffer)(void *, IOFramebuffer *, IOAccelResource2 *);
     void (*destroy)(void *, IOFramebuffer *, IOAccelResource2 *);
-    bool (*decode)(void *, IOAccelDisplayPipeTransaction2 *, void *, xe::Flip &,Transfer &);
-    bool (*submit)(void *, IOFramebuffer *, xe::Flip, Transfer &, OSObject *, void (*)(OSObject *, uint64_t));
+    bool (*decode)(void *, const xe::DisplayArgs &, xe::Flip &,Transfer &);
+    // V4 distinguishes a real display-only retirement from cancellation
+    // (both have token zero), and avoids a second IRQ on enabled VBL.
+    using Completion=void (*)(OSObject *,uint64_t fence,bool display,bool pipeVBL);
+    bool (*submit)(void *, IOFramebuffer *, xe::Flip, Transfer &, OSObject *, Completion);
     void (*cancel)(void *, IOFramebuffer *, OSObject *);
     void (*mode)(void *, bool);
     void *hardware = nullptr;

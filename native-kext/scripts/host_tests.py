@@ -42,12 +42,14 @@ def test(name, sources, opts, suffix, args=(), leak=None, io=False):
 
 
 if mode in ("full", "fast"):
-    suites = "counters core power sync hardware lifecycle connections callbacks bringup display aux"
+    suites = "counters core power sync hardware lifecycle connections transactions callbacks bringup display aux"
     for suite in suites.split():
         args = firmware if suite == "bringup" else panel if suite in ("display", "aux") else []
         test(suite, core, live + asan + ["-fno-omit-frame-pointer"], "tests", args, io=True)
     test("ioaccel", [], asan, "tests", io=True)
 if mode == "full":
+    test("transactions", core, live + tsan, "tsan")
+    test("transactions", core, live, "leaks", leak="transactions-leaks.log")
     test("callbacks", [], tsan, "tsan")
     test("counters", ["XeGraphics/core/Counters.cpp", "XeFramebuffer/core/FbCounters.cpp"], tsan, "tsan")
     test("dual", dual, asan, "address,undefined")

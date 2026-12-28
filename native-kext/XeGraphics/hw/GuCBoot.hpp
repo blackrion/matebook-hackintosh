@@ -73,6 +73,7 @@ public:
         leased=true;
         return &dynamic;
     }
+    uint32_t linearScanout() const { return scanout() ? window.address(Linear) : 0; }
     uint32_t scanout(unsigned index=0) const {
         return active && !unsafe && !leased && index<surfaces ? window.address(DPT)+index*65536 : 0;
     }

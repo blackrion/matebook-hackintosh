@@ -40,7 +40,8 @@ Phase B14 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动�
 [x] 比对 25G342 ICL 双类别分数 80000 / 1000 与 Metal 插件标识。隔离版核对控制器属性和加速器发布调用。
 [x] 离线仿真冷启 GSM、双 GT 的 8 MiB WOPCM 锁、Intel HDR 与 VESA 背光读回及回滚。
 [x] 核对 25G342 模式通知跳表、Machine 两槽返回 AL、双 VBL 注册点和内部帧缓冲 prepare 调用。
-[ ] Boot #7 后核对双端 XeConnectDisplayV3、XeFBServerOpened=Yes、framebuffer prepare ok=1。
+[ ] Boot #9 核对双端 XeConnectDisplayV4、XeFBServerOpened=Yes、framebuffer prepare ok=1。
+    核对 pipe submit/performTransaction 路径、pipe done、isTransactionComplete 和屏幕实际像素。
     区分 VBL register 和 pipe VBL register。若请求 type=4，核对 opened type=4 result=0x0。
     黑匣子模板未安装，核验同一次启动的 t0s / t3s / t15s / t45s 与真实首帧。
 [ ] 记录 XeGFX / XeFB IRQ 2/16/120、VBL、任意首次 type、背光、get_name 和显示事务入口与返回。
@@ -59,7 +60,7 @@ Phase B14 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动�
 [ ] 验证 Family2 描述符、任务 VA、事件戳及目标表面身份。通用着色器提交仍关闭。
     GT1 仅电源 CT，异步媒体事件未签收。故障队列停止后尚无真机无辜队列重放验收。
 [ ] 核实 IOPCIDevice 独占打开、原 PCI 命令位恢复、BAR0 和 BAR2、DMA 映射域与 MSI-X/MSI 路由。
-[ ] 确认 XeFramebuffer 先附着，两端经 XeConnectDisplayV3 读取同一 Pipe A 快照。
+[ ] 确认 XeFramebuffer 先附着，两端经 XeConnectDisplayV4 读取同一 Pipe A 快照。
     XeGOPProbeV1 仅证明寄存器读数一致。实测 EDO142 像素时钟、线性 aperture、VBlank 和 GOP 无闪屏。
     非目标格式、平铺或越界不能作为线性 CPU 映射。实测 XeFramebufferReady 发布后的 PCI 重匹配。
 [ ] 在独立 XeGraphics 复测 420v/x420 双平面、MPSMatrixLUColumnScale、GPU 时间戳及异常输入回收。

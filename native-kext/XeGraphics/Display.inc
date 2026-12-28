@@ -19,17 +19,22 @@ class XeDisplayPipe final : public IOAccelDisplayPipe {
         state = {};
         fb=nullptr;
     }
-    static void done(OSObject *ctx, uint64_t fence) {
-        XE_FIRST("XeGFX: pipe done\n");
+    static void done(OSObject *ctx, uint64_t fence, bool display, bool pipeVBL) {
         auto &p = *static_cast<XeDisplayPipe *>(ctx);
         bool notify;
         {
             xe::Locked guard(p.stateLock);
-            notify=fence ? p.state.latch(fence) && p.state.signal(p.state.pending.event)
-                         : p.state.retireCancelled();
+            notify=p.state.finish(fence,display);
         }
-        if (notify) p.signal_event_interrupt();
+        XE_FIRST("XeGFX: pipe done display=%u fence=%llu vbl=%u notify=%u\n",
+                 unsigned(display),fence,unsigned(pipeVBL),unsigned(notify));
+        if (!notify) return;
+        // +0xc0 wakes barrier waiters only. +0xd0 is the transaction
+        // interrupt. Normal VBL delivery also drives it via +0x281.
+        p.signal_event_interrupt();
+        if (!pipeVBL) p.signalTransactionInterrupt(nullptr);
     }
+    IOReturn perform(IOAccelDisplayPipeTransaction2 *,const xe::DisplayArgs &,xe::Flip &);
 public:
     Family ops{};
     using IOAccelDisplayPipe::init;
@@ -91,54 +96,66 @@ void XeDisplayPipe::destroyFramebufferResource(unsigned index, IOAccelResource2 
     resources[index]=nullptr;
 }
 bool XeDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *t) {
-    XE_FIRST("XeGFX: pipe isTransactionComplete\n");
-    xe::Locked guard(stateLock);
-    return t && state.completed == t;
-}
-IOReturn XeDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *t) {
-    XE_FIRST("XeGFX: pipe performTransaction\n");
-    // Family2 retries deferred work at 4ca2a. Never submit a second flip.
+    bool ok;
     {
         xe::Locked guard(stateLock);
-        if (t && (state.transaction == t || state.completed == t)) return kIOReturnSuccess;
+        ok=t && state.completed==t;
     }
-    return submitTransaction(t);
+    XE_FIRST("XeGFX: pipe isTransactionComplete result=%u\n",unsigned(ok));
+    if (ok) XE_FIRST("XeGFX: pipe isTransactionComplete retired\n");
+    return ok;
 }
 IOReturn XeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *t) {
-    XE_FIRST("XeGFX: pipe submit\n");
+    if (!t) return kIOReturnBadArgument;
+    // 0x4d18c preserves prepare errors, otherwise returns 0xe0014042.
+    // Family2 owns the four queue slots and resolves the barrier before
+    // performing the head. Do not consume a fence on speculative enqueue.
+    auto result=IOAccelDisplayPipe::submitTransaction(t);
+    if (result==IOReturn(0xe0014042)) {
+        xe::DisplayArgs a(t);
+        XE_FIRST("XeGFX: pipe submit id=%u planes=%u dirty=0x%llx options=0x%x defer=0x%x\n",
+                 a.id,a.planes,a.dirty,a.options,result);
+    } else XE_FIRST("XeGFX: pipe submit prepare error=0x%x\n",result);
+    return result;
+}
+IOReturn XeDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *t) {
+    xe::DisplayArgs args(t);
     xe::Flip flip{};
+    auto result=perform(t,args,flip);
+    auto path=flip.display ? (flip.ggtt ? "linear":"vbl") : flip.dpt ? "tile4":"reject";
+    XE_FIRST("XeGFX: pipe performTransaction id=%u planes=%u dirty=0x%llx options=0x%x plane=0x%x surface=%u path=%s result=0x%x\n",
+             args.id,args.planes,args.dirty,args.options,args.planeOptions,unsigned(args.surface!=nullptr),path,result);
+    if (result) XE_FIRST("XeGFX: pipe reject id=%u planes=%u dirty=0x%llx options=0x%x surface=%u path=%s result=0x%x\n",
+                         args.id,args.planes,args.dirty,args.options,unsigned(args.surface!=nullptr),path,result);
+    else if (flip.display && flip.ggtt) XE_FIRST("XeGFX: pipe linear id=%u\n",args.id);
+    else if (flip.dpt) XE_FIRST("XeGFX: pipe Tile4 id=%u\n",args.id);
+    return result;
+}
+IOReturn XeDisplayPipe::perform(IOAccelDisplayPipeTransaction2 *t,const xe::DisplayArgs &args,xe::Flip &flip) {
+    if (!t || !args.valid) return kIOReturnBadArgument;
     {
         xe::Locked guard(stateLock);
-        if (!fb || !t || state.transaction) return kIOReturnBadArgument;
+        if (!fb || state.transaction) return kIOReturnBusy;
     }
-    void *resource=nullptr;
     Family::Transfer transfer{};
-    for (auto r:resources) if (r && ops.decode(ops.ctx,t,r,flip,transfer)) {
-        resource=r;
-        break;
-    }
-    if (!resource && ops.decode(ops.ctx,t,nullptr,flip,transfer)) resource=this;
-    if (!resource) return kIOReturnNotReady;
-    flip.dpt=true;
-    // Both Family2 completion paths pass the embedded event, never a
-    // pointer decoded from a client submission (4cba2, 4d43d).
-    flip.event = reinterpret_cast<uint8_t *>(t) + 0xa0;
+    if (!ops.decode(ops.ctx,args,flip,transfer)) return kIOReturnUnsupported;
+    flip.event=args.event(t);
     {
         xe::Locked guard(stateLock);
-        if (!fb || state.transaction) return kIOReturnNotReady;
-        state.resource=resource;
-        if (!(transfer.acquire ? state.begin(t,flip):state.submit(t,flip))) return kIOReturnBadArgument;
+        if (!fb || state.transaction) return kIOReturnBusy;
+        state.resource=args.resource ? args.resource : this;
+        if (!(transfer.acquire || flip.display ? state.begin(t,flip):state.submit(t,flip)))
+            return kIOReturnBadArgument;
     }
-    if (ops.submit(ops.ctx, fb, flip, transfer, this, done)) return kIOReturnSuccess;
+    if (ops.submit(ops.ctx,fb,flip,transfer,this,done)) return kIOReturnSuccess;
     xe::Locked guard(stateLock);
     state.cancel();
-    return kIOReturnNotReady;
+    // NotReady leaves the head in place (0x4cc8a). Without an armed
+    // producer there is no retry source. Report a terminal error instead.
+    return kIOReturnNoResources;
 }
 void XeDisplayPipe::signalTransactionComplete(IOAccelEvent *event) {
-    XE_FIRST("XeGFX: pipe signalTransactionComplete\n");
-    {
-        xe::Locked guard(stateLock);
-        if (!state.signal(event)) return;
-    }
-    signal_event_interrupt();
+    // Family2 invokes this after completion AND terminal errors. It is
+    // not proof of a latch. No Intel vendor stamp was issued by begin.
+    XE_FIRST("XeGFX: pipe signalTransactionComplete event=%u\n",unsigned(event!=nullptr));
 }

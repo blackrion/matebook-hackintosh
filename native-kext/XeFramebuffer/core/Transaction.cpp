@@ -2,8 +2,21 @@
 #include "Transaction.hpp"
 
 namespace xe {
+bool Transaction::submitDisplay(uint32_t linear) {
+    if (!signalTransactionComplete || !idle() || !activity() || sequence==UINT64_MAX) return false;
+    bool armed=false;
+    if (linear && (mode.bpc!=8 || !panel.linear(linear,mode.hz,armed))) return false;
+    submittedFrame=panel.frameCount();
+    submittedAt=sequence;
+    address=linear;
+    programmed=armed;
+    displayPending=true;
+    ++displayQueued;
+    return true;
+}
+
 bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard, bool dpt) {
-    if (!activity() || !signalTransactionComplete || active || !sequence || sequence == UINT64_MAX || !pinnedGGTT ||
+    if (!activity() || !signalTransactionComplete || !idle() || !sequence || sequence == UINT64_MAX || !pinnedGGTT ||
         (pinnedGGTT & 4095) || uint64_t(pinnedGGTT)+mode.pitch*mode.h > (1ull<<32) ||
         !sync.arm(fence, guard) || !pipe.enqueueFlip(mode, fence, sequence+1)) return false;
     submittedAt = sequence;
@@ -44,10 +57,29 @@ Panel::Result Transaction::vblank(uint64_t seq, uint64_t ns, bool expired) {
     // Two real VBlanks bound the wait. An armed plane still requires hardware
     // restoration before cancellation, even on timeout.
     auto age=seq-submittedAt;
+    if (displayPending) {
+        sync.vblank(seq,ns,true); // keep the next fenced target on the same timeline
+        // An MSI captured before admission can still be in flight.
+        auto delta=panel.frameCount()-submittedFrame;
+        if (!delta || delta>=0x80000000u) return R::Pending;
+        if (programmed) {
+            auto status=panel.vblank(expired || age>=2);
+            if (status==R::Restored) {
+                displayPending=programmed=false;
+                ++cancelled;
+                return status;
+            }
+            if (status!=R::Latched) return status;
+        }
+        if (address) { displayed=address; linearLive=true; ++linearRetired; }
+        displayPending=programmed=false;
+        ++displayRetired;
+        return R::Idle;
+    }
     bool overdue=awaitingFrame && active && age>=2;
     auto result = panel.vblank(expired || overdue);
     if (overdue && !programmed && displayed!=address && result==R::Idle) result=R::Restored;
-    if (result == R::Latched) { displayed=address; programmed=false; }
+    if (result == R::Latched) { linearLive=false; displayed=address; programmed=false; }
     if (result == R::Restored) {
         // The old plane is live again. Never signal the failed frame.
         awaitingFrame=false;

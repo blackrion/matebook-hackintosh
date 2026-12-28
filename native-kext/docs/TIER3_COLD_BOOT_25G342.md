@@ -1,6 +1,169 @@
 <!-- SPDX-License-Identifier: MIT -->
 # XeTier3 冷启审计 · MateBook 14 2024 · 7D55 · Tahoe 25G342
 
+## Boot #8 · ab8cf525 · WindowServer 队首未推进
+
+### 实机事实与推断边界
+
+隔离卷 XeTier3，session `42D6F6C6-81C0-4E0C-B961-BAEF4DDB1553`。
+`XeTier3 - Data/Users/Shared/tier3-diag/<session>` 的 t0s、t3s、t15s、t45s 均在。
+t3s 的 IRQ 16 到 120，FRMCOUNT 从 0x12b0 到 0x1318，RC6、MC6 均增长。
+t45s 两端 step=9、failure=0，XeFBServerOpened=Yes，IOFB index=0，
+2880×1920、120 Hz、depth=0、link_bpc=8。启动期有 VBlank 的证据，
+不能由 IRQ 120 推出 37.577 秒以后每一帧的投递情况。
+
+- 37.414013 注册管线 VBL，随后 state=0。index 0 资源 prepare 成功。
+  37.424611 开始第二次模式切换，销毁资源，setDisplayMode(1,0)，
+  37.432157..37.432201 收到 did-change。旧日志每处只打一次，无法数出实际重建次数。
+- 37.448221 type=2 被拒绝，37.577262 type=4 成功。37.577460 submit，
+  37.577468 perform，未见 done、isTransactionComplete 或 signalTransactionComplete。
+  t45s 有一张 22,118,400 字节的纹理，contexts_active、context_submissions、
+  flip_pending、tile4_base 均为 0。这是快照，无法据此还原某一笔事务。
+- 11:01:08.061 SkyLight 报 transaction 3 timed out。
+  `WindowServer-2026-12-28-110219.ips` 记录 watchdog 终止。
+  `WindowServer_2026-12-28-110220_MacBook-Pro.userspace_watchdog_timeout.spin`
+  记录主线程 40 秒不响应，12/12 样本经过 Family2 +332655、+315855。
+  UUID `6C4A16B1-66DC-3A8B-9F0B-D3E027B16EB1` 与本机 KDK 完全相同。
+
+旧实现只认新 GPU token。给定 staged=0，submit 和 perform 都返回
+`0xe00002d8`，与该栈及缺失回调吻合。旧版本未记录返回值、staged 或事务内存，
+不能确定首笔是清空、颜色更新、内部帧还是外部 IOSurface。XeMTLDevice 为 nil
+也不限定 WindowServer 会选哪一种。未取得从 CPU 写像素到面板的实机证据。
+
+### 25G342 x86_64 事务协议
+
+以下均为各 Mach-O 的映像内地址。Family2 的 transactionEnd 从 0x5122e 开始，
+0x5136a 调 0x4b162，返回地址 0x5136f。wait_for_queue_slot_gated 从
+0x4d1a0 开始，0x4d1c9 睡眠，返回地址 0x4d1cf。根据反汇编简化为以下伪 C。
+
+```c
+while (tail_23c - head_238 == 4) sleep(pipe);      // 4d1a0
+t->status_58 = submitTransaction(t);             // 4d0e0, 4d115
+ring[tail_23c % 4] = {t->barrier_60, t};        // +118, stride 48 hex
+sfence(); ++tail_23c; signal(eventSource_c0);
+if (current_248 || head_238 == tail_23c) return; // event_interrupt_gated 4c896
+if (status == 0xe0014042 && !barrierReady()) { enableEvent(); return; }
+current_248 = t;
+if (status == 0xe0014042 || status == 0xe00002d8)
+    status = performTransaction(t);              // 4ca2a, slot 8a8
+if (status == 0xe00002d8) { current_248 = 0; return; } // 4cc8a
+if (status != 0) { failAndAdvance(t); return; }  // 4cb4b..4cbbf
+++head_238;                                     // 4cbd7
+if (isTransactionComplete(t)) completeTransaction(t); // 4cbf3
+```
+
+- 0x4b560 transaction_end，0x4b5f2 beginTransaction，0x4b602 解参数，
+  0x4b619 prepare，0x4b66e 合入资源事件，0x4b6a3 调 0x4b1aa 入队。Family2 submit 0x4d18c
+  保留已有错误，否则返回 0xe0014042 以等待屏障。基类 perform 0x4dda0 返回
+  unsupported。submit 直接返回 0 会跳过 perform。perform 返回 NotReady 留在队首，
+  即使 VBL 重试，无 token 时结果也不变。普通错误在 t+0x160 记录结果，推进并以通知 8 结束。
+- 0x4a6e2 注册 signalVBLInterrupt 并在 0x4a73c 禁用。首次入队在 0x4d106 调 +0x888
+  enableTransactionInterrupt（0x4d634），它调 +0x878 enableVBLInterrupt
+  （0x4d5c0），引用计数从 0 增至 1 时在 0x4d5f6 设 state=1，置 +0x281。
+  0x4d20c 是独立的 enable_vbl_interrupt。0x4d654 和 0x4d5fe 负责反向关闭，
+  没有单独的 set_vbl_enable 符号。XeFB 按 cookie 分开 Frame 和 Pipe，
+  MSI 确认 Pipe A 新帧后，在锁外依次投递回调。旧 state=0 首次打印不证明一直关闭。
+- 0x4a886 的 signalVBLInterrupt 在 0x4a8a7 转调 signalTransactionInterrupt
+  0x4ad20（+0x2a4 开启时唤起 +0xd0）。0x4cdfe transaction_interrupt_gated
+  在 0x4ce3a 查询完成，另有 accelerator+0xdc8 非零的强制分支，随后回到
+  event_interrupt_gated。0x4ccb4 vbl_interrupt_gated 单独处理 VBL 通知。
+  0x4d588 signal_event_interrupt 只在 +0x29c 且队列非空时触发 +0xc0，
+  单独调用不能退休 current。0x4d326 completeTransaction 发通知 1，将 current 转为 live
+  (+0x250)，0x4d43d 和失败路径 0x4cba2 都传 &t->event_a0 到 +0x8e0。
+  该回调不证明像素已锁存。Family2 基类 begin/signal（0x4d674/0x4d67a）均为空，
+  getStampIndex（0x4e5f0）返回 -1。
+
+### 事务布局与 ICL 对照
+
+0x4ecad 给出对象大小 0x1b8。0x4ada0 初始化，0x4b714 解析。下表列出能从
+读写点确认的字段，未给保留区或厂商选项编造名称。
+
+| 位置（十六进制） | 作用与证据 |
+| --- | --- |
+| t+10/18、20/28/30、38 | 队列链、加速器/管线/客户端、状态块指针 |
+| t+40、48、50、54、58 | timestamp、64 位 dirty、32 位 options、ID、提交状态。0x4f0b0，0x4d56a..0x4d587 |
+| t+60、a0 | 屏障及完成 IOAccelEvent。0x4adca、0x4ade2、0x4b0da。0x4b659..0x4b66e 合并 resource+38 所指事件数组中由 byte[16] 选出的 0x40 字节项 |
+| t+128/130、138、140 | dirty bit 16 的两个参数、事务中断时刻、prepared 位。0x4c104、0x4ce1d、0x4b07d |
+| t+150/158、160/164、168/170/178、198、1b0 | 通知对象和引用、执行状态和通知 ID、时序记录、通知类型、跟踪值。0x4d478、0x4ca1a、0x4cc26、0x4b8f9 |
+| s=*(t+38)，p=s+i×70 | 固定 i=0,1，每面 j=0,1。没有可直接读取的活动面计数。0x4af8a、0x4b648..0x4b697、0x4f1ce |
+| p+10/20/30 + j×8 | IOSurfaceDeviceCache、IOSurface、IOAccelResource2。0x4b89f..0x4b8ad、0x4c5aa、0x4f044 |
+| p+40、48、58、68、78 | plane gamma、源/目标/脏矩形（各四个 float）、plane options。0x4f05c..0x4f0e3 |
+| s+0/8、f0、108/138、150、158/160 | 前后 gamma、scaler、颜色矩阵与参数、旋转、前后 CSC 表。0x4f0e4..0x4f1cd、0x4bf4a |
+
+dirty 低两位分别更新两个面。输入 args+0x18+i×0x40 的类型 0 在 0x4bac2 清资源，
+1 在 0x4b84d 查 IOSurface 及设备缓存，2 在 0x4ba4d 查另一资源对象。
+未标脏的面在 0x4b999 继承当前状态。0x4ae20 内部 flip 设置 dirty=3、
+resource 和原尺寸矩形。dirty bits 2/3 更新面 gamma，4 更新 scaler，5/6 更新前后 gamma，8 为时间戳，9/10 为 CSC。没有证据能把某个 options 位直接解释为全屏 blank
+或把清资源等同于关闭 eDP。0x4f5ec 复制 16+16×count 字节的 gamma 数据。
+
+AppleIntelICLGraphics 的 IGAccelDisplayPipe 无独立 start 符号。0x76ae6 init
+先调用基类。0x77096 initFramebufferResource 读取显示模式、像素与 aperture，
+0x76e7a 初始化资源，0x77406 destroy。0x789e6 submit 经基类表 +0x8c8
+（含 16 字节表头）转给 +0x8b8。0x78a52 perform 在 0x78b0b 调 0x783da
+DecodeTransaction，再处理 gamma（0x79050）、PQ（0x791fa）和 FB 回调。
+0x78fe6..0x79015 对 NotReady 保存重试状态。0x792a0 isTransactionComplete
+调 FB +0x6b8 并比较输出是否为 -1。0x78988 signalTransactionComplete
+经事件机 +0x1e8 和 0x266f2 更新 Intel 显示 stamp。Xe 未签发该厂商 stamp。
+
+### 服务发现、2D 与颜色
+
+- Machine::start 0xdc52，found_framebuffer 0xdffa，在 0xe04f 调 createDisplayPipe
+  0x3f254，保存在 machine+0x88+8×index。0x3f26b/0x3f290 为工厂与 init。
+  Family2 管线没有独立 start 实现。0x49358 init 在 0x49532..0x495da 写入
+  IOCFPlugInTypes、IOAccelTypes、IOAccelIndex、IOAccelRevision。四项在 t45s 均存在。
+  setPipeIndex 0x50930 用 0x509dd → 0xdfea 取管线。未发现需要额外
+  registerService 的证据。三次 CoreDisplay 查找失败的具体上层原因仍未确定。
+- newUserClient 0x3deae，跳表 0x3e6bc。0 为 Surface，1/3/7 走 newContext，
+  2 在 0x3e29e 调 +0xa38 new2DContext（ICL 0x248a2），0x3e2be 初始化
+  IOAccelContext2。4 为 DisplayPipeUserClient2，5/6/8 为 Device2/Shared/Queue，
+  9 为 GLDrawable，0x20/21 为 SurfaceMTL/MemoryInfo。系统 IOAccelerator2D.plugin
+  的 x86_64 代码 0x86b/0x870 调 IOServiceOpen(type=2)，ACCF0000 与 IOFB 匹配。
+  插件错误与此一致，日志的 private 对象无法反证或唯一归因。没有 2D 命令实现，继续拒绝。
+- IOGraphicsFamily 0x206ba 对 rgsc/ggsc/bgsc 读连接参数，0x20919 返回范围
+  0..0x10000，0x184fd..0x18517 初始化为 1.0。ICLLP FB 的 0x36f9e、
+  0x3720a、0x372a3 属于 setAttributeForConnection。另一路 extGetAttribute
+  0x1dd4b..0x1dd72、0x1dfb1..0x1dfe4 对 gslb/gslg/gslr 查 IOFB*GammaScale
+  OSNumber，缺失返回 0xe00002ce。XeFB 只在缺失时发布 16.16 单位值，保留系统写入。
+  未证实该查询触发 watchdog。
+
+### Boot #9 候选范围
+
+V4 双端必须配套。Family2 管四槽，Xe 只在 perform 接受当前一笔。无换面或清资源
+在新 Pipe A VBlank 退休，不写扫描面、不伪造 GPU token。内部 index 0 的原生全屏
+BGRA8 可直接扫描同一份固定 DMA 页。在原有 GGTT 预留尾部追加一个 64 KiB 对齐的
+线性别名（+0x2610000..+0x3b28000，右端不含，5400 页），沿用先验整段检查、
+46 位限制和停机交还。保留三套 Tile4 DPT。切换时必须看到 SURFLIVE 命中，
+重复线性帧也等下一帧。没有核验的外部 CPU IOSurface、叠加面、第二资源或缩放
+请求不允许当作内部页面，返回终止错误。无换面颜色事务只验证排队和退休，
+未实现新的厂商 gamma/PQ、物理消隐或软件合成器。
+
+done 先在锁内按事务和 token 确认完成，再在锁外通知事件源。已开启 Pipe VBL
+时由注册回调发事务中断，未开启或睡眠取消时直接通知事务中断。取消需要先确认交还。
+黑匣子观察 pipe submit / performTransaction / done / isTransactionComplete /
+signalTransactionComplete、pipe VBL enabled / deliver 和拒绝码。display_queued、
+display_retired、linear_retired 随快照发布，附加发布仅在第 1、16 笔无 fence 退休，
+非逐帧实时遥测。Boot #9 须同时验收实际 Setup Assistant 或桌面像素、持续刷新、
+无超时和无 watchdog。还需实测扩大后的 GGTT 候选区、实际 plane 来源与睡醒。
+
+### 离线验收与隔离审查包
+
+- START=0/1 构建均零警告，各 2868/2868 个虚槽通过，_kmod_info 存在，无纯虚引用。
+  XeFramebuffer 0x3b0、XeAccelCommandQueue 0x6a8、XeDisplayPipe 0x3d8 不变。
+- BootKC + SystemKC 导入全部解析。START=0 的 XeGraphics 为 361+378，
+  XeFramebuffer 为 308+91。START=1 分别为 381+388、321+93。
+- 主机回放模拟 Family2 队列及 IOFB/寄存器，调用实际 XeDisplayPipe、解码和退休代码。
+  4 轮各 4 笔先排满再处理，16 笔均等下一帧，含 4 笔线性帧。另测有 fence 的
+  Tile4、错误资源、延迟锁存、取消与恢复。模拟器无法证明真实 MSI 或真实用户态内容。
+  ASan、UBSan、TSan 通过，10 组 leaks 均 0 字节。Metal Validation 的 abi、
+  offline、gen4 三份 stderr 均 0 字节。Clang SA 35 个单元零警告零跳过，
+  AST 133 个文件零违规。黑匣子测试 20/20。
+- 仓库快测首次因缺 VirtualSMC 源码跳过 4 项。按依赖锁核验 1.3.8 源码归档的
+  SHA-256 后，在临时目录指定 BATTERY_SDK，重跑 339/339，零跳过。
+- `/tmp/native-kext-usb-stage` 与 `/tmp/native-kext-usb-stage-isolated`
+  各 16 项 SHA-256 及各三件代码签名通过。隔离 AuxKC 只做导入预检，未创建或安装。
+  隔离 XeGraphics UUID `C84B4F2E-CD25-3E14-9F37-8A89EBFBD130`，
+  XeFramebuffer UUID `DD98D4C9-295B-3EEF-B769-90D42889026B`。
+
 ## Boot #7 · e7dea6cf · 首次打开显示服务
 
 照片最后一行是 02:27:27 的 `XeFB: newUserClient type=0`。Boot #3 没有

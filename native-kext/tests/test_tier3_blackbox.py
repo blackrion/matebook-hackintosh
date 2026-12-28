@@ -76,11 +76,26 @@ class Blackbox(unittest.TestCase):
         for sample in result["samples"].values():
             self.assertTrue(sample["pci_d0"])
             self.assertEqual(sample["bar0"], "0x4018000000")
-            for d, count in ((G, 39), (F, 51)):
+            for d, count in ((G, 39), (F, 54)):
                 driver = sample["drivers"][d]
                 self.assertTrue(driver["uuid_match"])
                 self.assertEqual(len(driver["fields"]), count)
                 self.assertEqual(driver["fields"], self.fields[d])
+
+    def test_display_retirement(self):
+        (self.last / "XeFramebuffer.txt").write_text(self.render(
+            F, display_queued=16, display_retired=16, linear_retired=4))
+        (self.last / "dmesg.txt").write_text(
+            "XeGFX: pipe performTransaction id=3 planes=0 path=vbl result=0x0\n"
+            "XeGFX: pipe done display=1 fence=0 vbl=1 notify=1\n"
+            "XeGFX: pipe isTransactionComplete retired\n")
+        sample = self.report()["samples"]["t45s"]
+        fields = sample["drivers"][F]["fields"]
+        self.assertEqual((fields["display_queued"], fields["display_retired"], fields["linear_retired"]),
+                         (16, 16, 4))
+        self.assertEqual(len(sample["breadcrumbs"]), 3)
+        (self.last / "dmesg.txt").write_text("XeGFX: pipe reject id=4 path=reject result=0xe00002c7")
+        self.assertIn("显示事务被拒绝", self.report()["summary"])
 
     def test_online_is_not_server_open(self):
         path = self.last / "XeFramebuffer.txt"
@@ -168,7 +183,7 @@ class Blackbox(unittest.TestCase):
         (self.last / "log.status").write_text("124")
         result = self.report()
         self.assertIn("XeGraphics UUID 不匹配", result["summary"])
-        self.assertIn("缺 51 项", result["summary"])
+        self.assertIn("缺 54 项", result["summary"])
         self.assertEqual(result["samples"]["t45s"]["probe_errors"]["log"], "124")
 
     def test_recovered(self):

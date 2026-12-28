@@ -15,10 +15,13 @@ class Transaction {
     PanelMode mode{};
     uint32_t address = 0, displayed = 0;
     bool programmed = false, tiledDpt = false;
+    bool displayPending=false,linearLive=false;
+    uint32_t submittedFrame=0;
     void *context;
     void (*signalTransactionComplete)(void *, uint64_t);
 public:
     DisplayPower power;
+    uint64_t displayQueued=0,displayRetired=0,linearRetired=0;
     unsigned drains=0, cancelled=0, firstFrames=0;
     bool awaitingFrame=false;
     // StopFlips runs with admission closed. Never unpin an armed surface
@@ -34,7 +37,9 @@ public:
         sync.cancel();
         awaitingFrame=false;
         ++drains;
-        if (active) {
+        linearLive=false;
+        if (!idle()) {
+            displayPending=false;
             active=0;
             ++cancelled;
             signalTransactionComplete(context,0);
@@ -46,9 +51,10 @@ public:
         mode.bpc=linkBpc;
         mode.rgb10a2=linkBpc==10;
     }
-    bool requestIdle(const IdleWindow &w) { return !active && sequence && panel.idle(w); }
+    bool requestIdle(const IdleWindow &w) { return idle() && sequence && panel.idle(w); }
     const Panel &status() const { return panel; }
     bool activity() { return panel.activity(); }
+    bool submitDisplay(uint32_t linear);
     bool submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard, bool dpt = false);
     bool importSurface(DptPool &dpt,DptPool::Key key,const XeSurfaceLayout &layout,
                        DptPool::Pages pages,uint64_t fence,uint64_t guard) {
@@ -62,12 +68,13 @@ public:
     Panel::Result vblank(uint64_t seq, uint64_t ns, bool expired = false);
     const DisplayPipeSync::Stats &stats() const { return sync.stats(); }
     void setRefresh(unsigned hz) {
-        if (active || (hz!=60 && hz!=120)) return;
+        if (!idle() || (hz!=60 && hz!=120)) return;
         mode.hz=hz;
         sync.setPeriod(PanelMode::frameNs*(120/hz));
     }
     uint32_t scanout() const { return displayed; }
-    void releaseScanout() { displayed=0; }
-    bool idle() const { return !active; }
+    bool linear() const { return linearLive; }
+    void releaseScanout() { displayed=0; linearLive=false; }
+    bool idle() const { return !active && !displayPending; }
 };
 }

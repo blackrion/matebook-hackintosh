@@ -498,6 +498,9 @@ struct Board : Sim {
         assert(dpt[0]==0x20000200000001ull && !dpt[90] && dpt[128]==dpt[0]+90*page);
         assert(dpt[59*128+89]==dpt[0]+pixelBytes-page && !dpt[7679]);
         assert(w.gsm[offset[DPT]/page]==pte(allocs[3].pa,3));
+        assert(boot.linearScanout()==w.address(Linear));
+        for (unsigned i=0;i<pixelBytes/page;++i)
+            assert(w.gsm[offset[Linear]/page+i]==pte(0x200000000ull+i*page,2));
         assert(as.open(5) && as.open(6) && as.open(8));
         Resource res;
         // The display DPT has 38 padding entries per row. Import the
@@ -570,6 +573,15 @@ struct Board : Sim {
         vblank();
         assert(frame.done==token && !frame.tx.stats().missed && !frame.tx.stats().skipped && boot.handBack() && regs[0x70188]==180 &&
                regs[0x701ac]==firmware.surface && regs[0x70180]==firmware.ctl);
+        if (huawei) {
+            assert(frame.tx.submitDisplay(boot.linearScanout()));
+            assert(regs[0x70188]==180 && regs[0x7019c]==w.address(Linear));
+            regs[0x701ac]=regs[0x7019c];
+            frame.ns+=PanelMode::frameNs;
+            vblank();
+            assert(frame.tx.linearRetired==1 && frame.tx.linear() && frame.tx.idle());
+            assert(boot.handBack() && regs[0x701ac]==firmware.surface && regs[0x70180]==firmware.ctl);
+        }
         return frame.done;
     }
 };

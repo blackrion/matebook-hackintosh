@@ -39,7 +39,7 @@ struct Platform {
             auto fb = OSDynamicCast(IOFramebuffer, obj);
             if (!fb || !fb->metaCast("XeFramebuffer") || fb->isInactive()) continue;
             IOService *service = fb;
-            if (service->callPlatformFunction("XeConnectDisplayV3", false, accelerator, &family,
+            if (service->callPlatformFunction("XeConnectDisplayV4", false, accelerator, &family,
                                               &display, &view) == kIOReturnSuccess &&
                 display.fb == fb && display.interrupt && display.produced && display.status) {
                 fb->retain();

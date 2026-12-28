@@ -343,6 +343,16 @@ def main():
                        (0x54ae7, "4c 89 a0 d0 00 00 00"), (0x4a56a, "48 89 8b c8 00 00 00"),
                        (0x4a59e, "ff 90 58 08 00 00 48 85 c0"), (0x4d115, "ff 90 b8 08 00 00"),
                        (0x2ba42, "48 8b b3 00 01 00 00"), (0x2c0a7, "ff 90 40 01 00 00 84 c0"),
+                       # 25G342 plane stride/offsets, defer and IRQ dispatch used by Display.inc.
+                       (0x4d56e, "8b 47 54"), (0x4d578, "48 8b 47 48"), (0x4d582, "8b 47 50"),
+                       (0x4c5b0, "48 6b c0 70 48 03 47 38 89 d1 48 8b 44 c8 20"),
+                       (0x4f04a, "48 6b c0 70 48 03 47 38 89 d1 48 8b 44 c8 30"),
+                       (0x4f060, "48 8b 47 38 89 f1 48 6b c9 70 f2 0f 10 44 08 48 f2 0f 10 4c 08 50"),
+                       (0x4f07c, "48 8b 47 38 89 f1 48 6b c9 70 f2 0f 10 44 08 58 f2 0f 10 4c 08 60"),
+                       (0x4d190, "8b 4e 58 85 c9 b8 42 40 01 e0 0f 45 c1"),
+                       (0x4ca2a, "ff 90 a8 08 00 00"), (0x4cc8a, "48 c7 83 48 02 00 00 00 00 00 00"),
+                       (0x4a89b, "80 bb 81 02 00 00 00 74 08 48 89 df e8 74 04 00 00"),
+                       (0x4ad26, "83 bf a4 02 00 00 00"), (0x4ce3a, "ff 90 b0 08 00 00"),
                        (0x4ecad, "b9 b8 01 00 00"), (0x4cba2, "49 81 c5 a0 00 00 00"),
                        (0x4d43d, "49 81 c6 a0 00 00 00"), (0x4cbf3, "ff 90 b0 08 00 00 84 c0"),
                        (0x3eb3c, "ff 90 38 01 00 00 84 c0"), (0x26f8d, "48 8b 7b 40"),
@@ -554,6 +564,7 @@ def main():
                         require(all(b"XeGFX: " + text in result.data for text in
                                     (b"guc0_status=", b"ggtt_base=", b"GGTT verified us=", b"ADS ready us=",
                                      b"machine start", b"pipe init returned", b"pipe performTransaction",
+                                     b"pipe done display=", b"pipe isTransactionComplete", b"pipe submit id=",
                                      b"internal resource init", b"internal resource returned", b"framebuffer prepare ok=", b"opened type=4",
                                      b"irq 2 begin", b"irq 16 primary=", b"irq 120 primary=", b"unsupported open")),
                                 "cold GPU and post-online diagnostics")

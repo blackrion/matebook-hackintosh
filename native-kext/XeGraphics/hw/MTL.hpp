@@ -4,16 +4,17 @@
 namespace xe::mtl {
 // Exclusive, initially empty GSM window supplied by the boot owner.
 // Offsets relative to that reservation, never absolute GPU addresses.
-enum Slot : unsigned { CSS, CT, ADS, Render, Compute, DPT, StampPage, MediaADS, MediaCT, PowerPages, Count };
+enum Slot : unsigned { CSS, CT, ADS, Render, Compute, DPT, StampPage, MediaADS, MediaCT, PowerPages, Linear, Count };
 constexpr unsigned page = 4096, contextBytes = 14*page, ringBytes = 4*page;
 // BCS0 uses a two-page context behind the CCS0 allocation in the
 // reserved 128 KiB slot. The two ring heads and tails are independent.
 constexpr unsigned copyOffset=ringBytes+contextBytes, copyBytes=ringBytes+2*page;
 constexpr unsigned dptBytes = 128*60*8, pixelBytes = 90*60*page;
-constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2595000, 0x2597000+Contexts::capacity*Contexts::stride};
+constexpr unsigned linearBase=(0x2597000+Contexts::capacity*Contexts::stride+65535)&~65535u;
+constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2595000, linearBase, linearBase+pixelBytes};
 // Wa_22016122933: the 13.00 media GuC shares uncached ADS, CT and SLPC
 // pages. Append its 8 KiB SLPC page to CT, keeping GT0 clients at +0x2597000.
-constexpr bool uncached(Slot s) { return s==MediaADS || s==MediaCT; }
+constexpr bool uncached(Slot s) { return s==MediaADS || s==MediaCT || s==Linear; }
 static_assert(offset[PowerPages]-offset[MediaCT]==sizeof(CTMemory)+2*page);
 static_assert(copyOffset+copyBytes<=offset[DPT]-offset[Compute]);
 constexpr uint64_t ggttTop=0xfee00000ull;
