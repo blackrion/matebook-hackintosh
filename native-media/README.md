@@ -1,6 +1,54 @@
+# Phase C3 · 7D55 AVC 的 DW51 打包复核
+
+**止步 Level A。** 两套生成代码都将输入原样放入 DW51[6:0]。它们选择的输入不同，
+也没有给出该字段内部 bit 0 的独立硬件定义。没有取得 7D55 上经过全部补丁且成功解码的命令捕获。
+
+| 路径与前提 | DW51 完整值 | PIPE 头与长度 |
+|---|---|---|
+| Intel Xe_LPM+，C2 的 legacy 回退，普通非 HM 路径 | `0x00000009` | `0x70020042`，68 DWORD |
+| Mesa MTL，零参考槽、usage=0 | `0x00000002` | `0x7002003f`，65 DWORD |
+
+**Intel media-driver 8d86c52**。以下 Xe_LPM+ 文件位于
+`media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/vdbox/`。
+
+- `mhw_vdbox_mfx_hwcmd_xe_lpm_plus.h:8820–8830` 的 union 只有低七位
+  `ReferncePictureMemoryObjectControlState`、优先级 [8:7]、保留位 [31:9] 和整字别名
+  `Value`。这里没有嵌套的 `MEMORYOBJECTCONTROLSTATE_CMD` 或 `IndexToMocsTables`。
+  同名 cpp 第 1187、1250 行分别初始化命令头和清零 DW51。
+- `mhw_vdbox_mfx_impl_xe_lpm_plus.h:224–256` 先完成引用循环。254 行将
+  `&cmd.DW51.Value` 交给 InitMocsParams，256 行直接把 `Gen12_7.Index` 赋给低七位。
+  `common/hw/mhw_utilities_next.h:602–605` 的**来源**索引占 [6:1]。
+  在 C2 条件下从 0x12 取出 9，赋值目标从 bit 0 开始，所以没有第二次左移。
+- `media_driver/agnostic/common/codec/hal/codechal_decode_avc.cpp:1670` 仅调用旧接口。
+  `Xe_LPM_plus_base/codec/hal/dec/avc/packet/decode_avc_picture_packet_xe_lpm_plus_base.cpp:60`
+  经 SETPAR_AND_ADDCMD 构造命令。两处均不能证明 VCS0 最终收到的整数。
+  Intel 的 DW65–67 为 slice size streamout（生成头 8989–9018 行）。
+
+**Mesa 27.0.0-devel**。本机 `/tmp/mesa-brw-src/src/intel/` 下所列文件与 f01e9b07 快照逐文件相同。
+
+- `genxml/gen125.xml:3` 经 `gen120.xml:3` 继承 `gen110.xml:2101–2123` 的
+  Reference Picture - Attributes。DW51 的类型为 MEMORYADDRESSATTRIBUTES，
+  `gen125.xml:220–222` 定义 MOCS 为 [6:0]，优先级为 [8:7]。Gen20 对应
+  `xe2.xml:3`，它反向继承 gen125，不能独立佐证 MTL。
+- AVC 写入点在 `vulkan/genX_cmd_video.c:797–855`。零槽时 ref_bo 保持 NULL，
+  16 个地址不会像 Intel 模型那样回填。该路径还选择 post-deblock 输出。
+  `vulkan/anv_private.h:7156–7159,3094–3099` 将 usage=0、external=false 传给
+  `isl/isl.c:272–312`，取第 128–134 行的 internal，即 1 左移一位。
+  若仅对索引 9 套用该编码规则会得到 0x12，但本例 Mesa 实际策略选择索引 1。
+
+**复验**。设置 `INTEL_MEDIA_SRC`、`INTEL_GMM_SRC` 指向 C2 两份源码，可用 `MESA_SRC` 指定 Mesa 根目录。
+运行 [verify_c3.sh](scripts/verify_c3.sh) 生成视频打包器，并用 ASan/UBSan 编译两侧探针。
+仅变化引用属性，逐个比较非零输入 1–127 的完整 DW51，127/127 相同。
+该测试只验证序列化，表中策略依据上述调用链。不同长度和引用布局不能互相替代作整批认证。
+
+本次 2l（含 2k）离线通过，Intel 条件模型 315/315 DWORD 一致。C2 --bind 实测 GT1 VCS0
+PAT3 共 11 块、13 页，绑定前后 stall、hang、missed_irq、dispatch_faults 增量均为零。
+没有执行 MFX，首帧、负对照和 GPU wait 均无数据。严格 dyld 脚本未改，本轮未运行 live 模式。
+放行仍需 7D55 专属字段说明或同配置成功命令捕获，并复核 DW3、DW18、DW51 和完整批次。
+
 # Phase C2 · 7D55 AVC 单宏块全资源绑定
 
-**Level A 真机绑定通过，未执行 MFX。** 仅余的放行问题是 PIPE DW51[6:0] 的硬件解释。
+**Level A 真机绑定通过，未执行 MFX。** DW51 和整包复核见上方 C3。
 以下结果取代 C1 的两页重建假设。C1 保留为固定的 315 DWORD 对照输入。
 
 ## DW51 的源码结果和硬件边界
