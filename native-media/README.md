@@ -1,3 +1,12 @@
+# Phase C4 · 25G342 系统发现与 PIPE 布局
+
+**Level A，未提交 MFX，Xe 未获系统自动加载验证。** 见
+[系统发现实证](abi/25G342/Discovery.md) 与 [DW0–67 对照](vdbox/PIPE.md)。
+Intel Gen11 已有 68 字。DW51 目标 Index 仍缺硬件定义。此次 11 区域、13 页仅离线核对。
+本机 debug.intelxe.waitlat_stats 缺 dispatch_faults，--bind 和 --live 在执行前退出。
+下文旧轮次的 PAT3、三引擎 MI 和计数差值不代表本轮结果。
+显式 --offline 记录缺项并继续，真机仍要求四项完整。USB 审查包只写临时目录。
+
 # Phase C3 · 7D55 AVC 的 DW51 打包复核
 
 **止步 Level A。** 两套生成代码都将输入原样放入 DW51[6:0]。它们选择的输入不同，

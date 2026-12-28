@@ -6,6 +6,7 @@ cd "$(dirname "$0")/../.."
 export PYTHONDONTWRITEBYTECODE=1
 mesa=${MESA_SRC:-/tmp/mesa-brw-src}
 gen=$mesa/src/intel/genxml
+python3 native-media/vdbox/pipe_layout.py "${INTEL_MEDIA_SRC:?set INTEL_MEDIA_SRC}" "$gen"
 agnostic=${INTEL_MEDIA_SRC:?set INTEL_MEDIA_SRC}/media_softlet/agnostic
 python3 native-media/vdbox/gt1_truth.py "$INTEL_MEDIA_SRC" "${INTEL_GMM_SRC:?set INTEL_GMM_SRC}"
 out=$(mktemp -d /tmp/native-media-c3.XXXXXXXX)

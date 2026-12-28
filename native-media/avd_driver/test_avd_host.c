@@ -164,6 +164,22 @@ static void exercise(bool live, bool early, bool ten) {
     avd_command cmd = {.kind=1, .variant=512, .context=ctx[0], .payload=&transfer, .discriminator=XE_REPLAY};
     void *head = &cmd, *token = NULL;
     avd_pointer_list commands = {.count=1, .items=&head}, outputs = {.count=1, .items=&token};
+    if (!live) {
+        // Matching format and allocation size do not confer import ownership.
+        IOSurfaceRef other = bi_planar(ten ? 2 : 1);
+        CFIndex before = CFGetRetainCount(other);
+        transfer.surface = other;
+        cmd.context = ctx[3];
+        cmd.kind = desc[3].kind;
+        cmd.variant = desc[3].variant;
+        REQUIRE(a->schedule(d, &commands, &outputs) == 5 && !token);
+        REQUIRE(CFGetRetainCount(other) == before && CFGetRetainCount(s) == refs + 1);
+        transfer.surface = s;
+        cmd.context = ctx[0];
+        cmd.kind = desc[0].kind;
+        cmd.variant = desc[0].variant;
+        CFRelease(other);
+    }
     REQUIRE(a->schedule(d, NULL, &outputs) == 5);
     cmd.next = &cmd;
     REQUIRE(a->schedule(d, &commands, &outputs) == 5);

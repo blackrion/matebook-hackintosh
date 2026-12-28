@@ -31,5 +31,15 @@ int main(void) {
     assert(dpb_release(&d, 15) && !dpb_release(&d, 15));
     assert(dpb_insert(&d, DPB_P, 16, true, &r) && r.slot == 15);
     assert(dpb_insert(&d, DPB_IDR, 0, true, &r) && d.used == 1 && !r.n0);
+    assert(dpb_insert(&d, DPB_LOW_DELAY_B, 2, true, &r));
+    assert(r.n0 == 1 && r.n1 == 1 && r.l0[0] == 0 && r.l1[0] == 0);
+    saved = d;
+    dpb_lists last = r;
+    assert(!dpb_insert(&d, DPB_LOW_DELAY_B, 4, false, &r));
+    assert(!memcmp(&d, &saved, sizeof d) && !memcmp(&r, &last, sizeof r));
+    assert(dpb_insert(&d, DPB_LOW_DELAY_B, 4, true, &r));
+    assert(r.n0 == 2 && r.n1 == 2 && r.l0[0] == 1 && r.l0[1] == 0 &&
+           !memcmp(r.l0, r.l1, 2));
+    assert(dpb_release(&d, 1) && dpb_release(&d, 2));
     assert(dpb_release(&d, 0) && !dpb_insert(&d, DPB_P, 1, true, &r));
 }

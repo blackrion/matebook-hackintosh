@@ -8,7 +8,7 @@ export PYTHONDONTWRITEBYTECODE=1
 mkdir -p /tmp/native-media-proto
 out=$(mktemp -d /tmp/native-media-proto/c2.XXXXXXXX)
 echo "Evidence $out"
-python3 native-media/scripts/counters.py >"$out/before"
+python3 native-media/scripts/counters.py "$mode" >"$out/before"
 cc=(clang -arch x86_64 -std=c11 -g -Wall -Wextra -Werror)
 v=native-media/vdbox
 a=native-media/avd_driver

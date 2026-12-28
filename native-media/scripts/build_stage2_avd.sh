@@ -7,7 +7,7 @@ root=/tmp/native-media-proto
 mkdir -p "$root"
 out=$(mktemp -d "$root/avd.XXXXXXXX")
 echo "Evidence $out"
-python3 -B native-media/scripts/counters.py | tee "$out/before"
+python3 -B native-media/scripts/counters.py "${1:---live}" | tee "$out/before"
 src=native-media/avd_driver
 pack=(native-media/vdbox/{encode_pak,hevc_hcp,xe_lpm,av1_avp,vebox}.c)
 cc=(clang -arch x86_64 -std=c11 -Wall -Wextra -Werror -g
@@ -29,6 +29,9 @@ for mode in sanitize thread release; do
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>org.hacktion.XeVADriver</string>
+<key>CFBundleName</key><string>XeVADriver</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
 <key>CFBundleExecutable</key><string>XeVADriver</string>
 <key>CFBundlePackageType</key><string>BNDL</string>
 <key>CFBundleVersion</key><string>1</string>

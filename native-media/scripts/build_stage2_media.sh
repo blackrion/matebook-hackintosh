@@ -9,7 +9,7 @@ mkdir -p "$root"
 out=$(mktemp -d "$root/run.XXXXXXXX")
 echo "Evidence $out"
 cc=(clang -std=c11 -arch x86_64 -O2 -Wall -Wextra -Werror)
-python3 -B native-media/scripts/counters.py | tee "$out/before"
+python3 -B native-media/scripts/counters.py "${1:---live}" | tee "$out/before"
 "${cc[@]}" native-media/vdbox/test.c -o "$out/test"
 "$out/test"
 src=${MESA_SRC:-/tmp/mesa-brw-src}/src
@@ -105,8 +105,9 @@ deny='libav(codec|util|format)|ffmpeg|vulkan|libanv|NVMTLDriver|Metal|LLVM|GPUCo
 if grep -Ei "$deny|_MTL" "$out/deps" "$out/imports"; then exit 1; fi
 cache=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h
 ipsw dyld extract "$cache" AppleGVA --no-locals -o "$out"
+ipsw dyld extract "$cache" AppleVPA --no-locals -o "$out"
 ipsw dyld extract "$cache" VideoToolbox --no-locals -o "$out"
-python3 native-media/gva_whitelist/probe.py "$out/AppleGVA" "$out/VideoToolbox" | tee "$out/gva"
+python3 native-media/gva_whitelist/probe.py "$out/AppleGVA" "$out/VideoToolbox" "$out/AppleVPA" | tee "$out/gva"
 python3 -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 
 if [[ ${1:-} == --offline ]]; then

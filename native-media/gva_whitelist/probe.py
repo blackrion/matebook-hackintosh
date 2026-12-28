@@ -14,6 +14,8 @@ data = image.read_bytes()
 # VM address = 0x7ffa0c000000 + suffix. __TEXT fileoff is zero.
 origin = 0x57c000
 regions = [
+    (0x59f533, 0x59f631, "b249216629167c38dd2c9e5fe225f8a290e122e64e73280b1360a5f5f8bf5211"),
+    (0x5a0a84, 0x5a0d63, "6893b9494d27716089e5e10b78755bfa7c840ecafc03ac9b2ce5ce739c62bcad"),
     (0x59f631, 0x59f710, "41d0d744f8c048000ef2773709491db2b26d23848d8f1d02756e1f87cdfddb73"),
     (0x59f844, 0x59f916, "e0872ef631cd58e2b8bf7909ba7d7bb910c39b3e34fa39bdfbe5944c0d1a41ac"),
     (0x59f9dd, 0x59fb3c, "5704d812196410ad9e1d21d7acce388ffe1a0f561a77923d08def3ae787cb061"),
@@ -205,3 +207,33 @@ print("4/2 vs 4/8: selector 0 returns class separately from +1a8 records and +80
 print("AVC: SPS chroma != 1, profile 144 or conditional field rejection; MaxFS is level data.")
 print("HEVC: SPS dimensions vs context +32c/+330; 420v rejects nonzero depth-minus-8.")
 print("No renderer-specific maxima, Main10 or profile support inferred from these checks.")
+
+# Decode the two relative path entries and the CFString payloads referenced by
+# LoadAllGPUAccelerators. Offsets apply only to this --no-locals cache extract.
+paths = 0x59f57e + word(0x59f57a, "i")
+for i, prefix in enumerate((b"/Library/GPUBundles/", b"/System/Library/Extensions/")):
+    if not data.startswith(prefix + b"\0", target(paths, i) - origin):
+        sys.exit("Changed PluginConnect search order")
+for pc, key in [(0x5a0a84, b"IODVDBundleName"), (0x5a0c24, b"IOVARendererID"),
+                (0x5a0d0b, b"IOGVACodec")]:
+    cf = 0xc000000 + pc + 7 + word(pc + 3, "i")
+    ptr, length = struct.unpack_from("<QQ", data, 962560 + cf - 0x413a5b80 + 16)
+    if length != len(key) or not data.startswith(key + b"\0", (ptr & 0xffffffff) - 0xc57c000):
+        sys.exit(f"Changed IORegistry key at {pc:x}")
+if diagnostic(0x5a0b34) != "%s%s%s" or diagnostic(0x5a0b3e) != ".bundle/Contents/MacOS/":
+    sys.exit("Changed VA path construction")
+print("25G342 AppleGVA registry keys, relative executable and both search roots PASS")
+
+if len(sys.argv) == 4:
+    vpa = Path(sys.argv[3])
+    if "8634C819-36D7-3FB1-95C7-2DE87F15E99F" not in subprocess.check_output(
+            ["dwarfdump", "--uuid", vpa], text=True):
+        sys.exit("Unsupported AppleVPA UUID")
+    buf = vpa.read_bytes()
+    if hashlib.sha256(buf[4096:249856]).hexdigest() != "73c782e06d2400fc53cb70f2587c72a9896e844d3980139241f7a7cc5d6452bd":
+        sys.exit("Unreviewed AppleVPA text")
+    for literal in (b"IODVDBundleName", b"IOVARendererID", b"IOGVACodec",
+                    b"%s.bundle/Contents/MacOS/%s", b"AVD_CreateAVDAccelerator"):
+        if literal + b"\0" not in buf:
+            sys.exit(f"Missing AppleVPA literal {literal!r}")
+    print("25G342 AppleVPA image and VA literals PASS")

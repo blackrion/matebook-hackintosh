@@ -11,9 +11,12 @@ stage=$(mktemp -d "$root/review.XXXXXXXX")
 echo "Staging $stage"
 native-media/scripts/build_stage2_avd.sh --offline | tee "$stage/build.log"
 release=$(awk '/^Evidence / {print $2; exit}' "$stage/build.log")/release
+abi=$PWD/native-media/abi/25G342
 cd "$stage"
 bundle=XeVADriver.bundle
 ditto "$release/$bundle" "$bundle"
+python3 -B "$abi/discovery.py" "$bundle" | tee discovery.txt
+cp "$abi/Discovery.md" .
 plist=$bundle/Contents/Info.plist
 bin=$bundle/Contents/MacOS/XeVADriver
 [[ ! -e $bin.dSYM ]]
@@ -40,7 +43,7 @@ for route in "AVC ENC 84/84" "AVC PAK 84/84" "HEVC Encode Main 122/122" "HEVC En
 done
 cat >REVIEW.txt <<'TXT'
 XeVADriver.bundle · 8086:7D55 · Tahoe 25G342 · 仅供机主离线审阅
-Stage 2l 离线复核共享和独立会话 4×100 轮，构建日志含 ASan/UBSan、TSan 与 release。
+Phase C4 离线复核共享和独立会话 4×100 轮，构建日志含 ASan/UBSan、TSan 与 release。
 跨进程 ID 查找仅用于合成图案。三队列在途采样和多帧 DPB 宿主不随 bundle 安装。
 私有 GT1 实例参数不扩充 Apple 能力表。VCS0、VCS1、VECS0 真机仅允许 MI 标记测试。
 此目录未安装到系统或写入 USB。签名为 ad-hoc。请在本目录执行 shasum -a 256 -c SHA256SUMS。
@@ -51,6 +54,6 @@ TXT
 find "$bundle" -type f | LC_ALL=C sort | while IFS= read -r file; do
     shasum -a 256 "$file"
 done >SHA256SUMS
-shasum -a 256 REVIEW.txt build.log signature.txt exports.txt deps.txt imports.txt offline.txt >>SHA256SUMS
+shasum -a 256 Discovery.md discovery.txt REVIEW.txt build.log signature.txt exports.txt deps.txt imports.txt offline.txt >>SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 echo "Offline preflight PASS $stage"
