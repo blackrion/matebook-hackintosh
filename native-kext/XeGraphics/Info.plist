@@ -26,6 +26,10 @@
 			<string>XeGraphics</string>
 			<key>IOMatchCategory</key>
 			<string>IOAccelerator</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
 			<key>IOPropertyMatch</key>
 			<dict>
 				<key>XeFramebufferReady</key>
@@ -58,6 +62,8 @@
 			</dict>
 			<key>MetalPluginName</key>
 			<string>XeMTLDriver</string>
+			<key>MetalPluginClassName</key>
+			<string>XeMTLDevice</string>
 		</dict>
 	</dict>
 	<key>OSBundleCompatibleVersion</key>

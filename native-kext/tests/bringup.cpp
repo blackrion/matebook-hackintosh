@@ -16,12 +16,13 @@ static void dirtyIRQ() {
     r[0x190064]=0x81048000;
     r[0x44408]=r[0x44418]=1;
     Routes routes;
-    assert(routes.prepare(sim.io()));
+    assert(!routes.enabled() && routes.prepare(sim.io()) && !routes.enabled());
     assert(!r[0x190008] && !r[0x190010] && !r[0x190018] && !r[0x19001c]);
     assert(!r[0x44408] && !r[0x44418] && (r[0x44404]&1) && (r[0x44414]&1));
     assert((r[0x1900e8]&0x80008000)==0x80008000 && (r[0x190090]&0x10000));
-    assert(routes.enable(sim.io()) && !routes.enable(sim.io()));
+    assert(routes.enable(sim.io()) && routes.enabled() && !routes.enable(sim.io()));
     routes.disable(sim.io());
+    assert(!routes.enabled());
     assert(r[0x190008]==0x80000000 && !r[0x1900e8] && !r[0x44404]);
     r[0x190008]=0;
     r[0x190018]=1;

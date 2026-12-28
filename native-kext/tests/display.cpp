@@ -148,6 +148,15 @@ int main(int argc,char **argv) {
     edid(argc>1?argv[1]:nullptr);
     Link f;
     P power;
+    unsigned attempts=0;
+    P::Link missing{&attempts,[](void *ctx,P::Step step,PowerImage &) {
+        assert(step==P::Save);
+        ++*static_cast<unsigned *>(ctx);
+        return false;
+    }};
+    assert(power.setPowerState(P::On,missing) && !attempts);
+    assert(!power.setPowerState(P::Sleep,missing) && attempts==1 && power.running());
+    assert(power.setPowerState(P::On,missing) && attempts==1);
     assert(!power.setPowerState(3,f.ops()));
     for (unsigned i=0;i<50;i++) {
         assert(power.setPowerState(P::Blank,f.ops()) && f.dark && !power.running());

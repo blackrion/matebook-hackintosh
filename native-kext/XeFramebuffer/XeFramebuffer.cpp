@@ -149,11 +149,12 @@ public:
         if (!xe::fbCounters.publish(this, xe::FbCounters::names)) return failed();
 #endif
         if (!lock) lock = IORecursiveLockAlloc();
-        if (!lock || !xe::Bar0::matches(p)) return failed();
+        if (!lock || !pci || !xe::Bar0::matches(p) ||
+            !xe::identifyDisplay(this,p->getRegistryEntryID())) return failed();
         diag.mark(D::PCI);
         xe::XeMMIO io{};
-        if (!initial.prepare(pci,changed,[](unsigned ms){ IOSleep(ms); }) ||
-            !bar.attach(p,io)) return failed();
+        if (!xe::prepareDisplay(pci,initial,changed,bar,io,[](unsigned ms){ IOSleep(ms); }))
+            return failed();
         auto aperture=pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
 #pragma clang diagnostic pop
         if (!aperture || !xe::validRange(aperture->getPhysicalAddress(),aperture->getLength(),true))

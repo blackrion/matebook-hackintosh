@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Sim.hpp"
+#include "GFX0.hpp"
 #include "../XeGraphics/hw/Takeover.hpp"
 #include "../XeGraphics/hw/Routes.hpp"
 #include "../XeGraphics/hw/Interrupt.hpp"
@@ -201,7 +202,7 @@ struct Board : Sim {
         gsm[256]=pte(0x50000000,2);
         gsm[0x1800000/page]=0x12345001; // unrelated firmware mapping
         auto initial=gsm;
-        assert(layout.choose(g,gsm.data(),128u<<20) && layout.end==0x100000+pixelBytes);
+        assert(layout.choose(g,gsm.data(),gfx0::apertureBytes) && layout.end==0x100000+pixelBytes);
         w=layout.window;
         assert(w.base>=layout.end && w.base>0x1800000);
         Boot image{};
@@ -213,13 +214,13 @@ struct Board : Sim {
             return b.barFault!=1;
         },[](void *p)->uint64_t {
             auto &b=*static_cast<Board *>(p);
-            ++b.maps; return b.barFault==2?0:128u<<20;
+            ++b.maps; return b.barFault==2?0:gfx0::apertureBytes;
         },[](void *p){ static_cast<Board *>(p)->maps=0; }};
         if (barFault==3) css[16]++;
         if (barFault==4) w.gsm[42]=1;
-        bool ok=provider.XeReserveMTL7D55V1(bars,allocator(),0x7d558086,6,w.base,w.bytes,pixels,
+        bool ok=provider.XeReserveMTL7D55V1(bars,allocator(),gfx0::primary,6,w.base,w.bytes,pixels,
                     path?data.data():reinterpret_cast<uint8_t *>(css),path?unsigned(data.size()):sizeof(css)) &&
-                provider.XeAcquireMTL7D55V1(8,image) &&
+                provider.XeAcquireMTL7D55V1(gfx0::revision,image) &&
                 boot.addSurface({this,nullptr,0x202000000ull,pixelBytes}) &&
                 boot.addSurface({this,nullptr,0x204000000ull,pixelBytes}) &&
                 boot.protect(g) && owner.acquire(allocator(),image);

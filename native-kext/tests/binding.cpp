@@ -5,6 +5,7 @@
 #include <thread>
 #include <map>
 #include <string>
+#include "GFX0.hpp"
 #include "../XeGraphics/hw/Diag.hpp"
 static unsigned elapsed=0;
 static void IOSleep(unsigned ms) { assert(ms==10); elapsed+=ms; }
@@ -63,15 +64,19 @@ struct IOService {
 };
 struct IOMemoryMap {
     unsigned getVirtualAddress() { return 4096; }
-    unsigned getPhysicalAddress() { return 0x80000000; }
-    unsigned getLength() { return 1<<28; }
+    uint64_t getPhysicalAddress() { return gfx0::bar2; }
+    uint64_t getLength() { return gfx0::apertureBytes; }
     void release() { --alive; delete this; }
 };
 struct IOPCIDevice : IOService {
-    bool opened=false;
+    IOService *opened=nullptr;
     unsigned cmd=0;
-    bool open(IOService *) { return opened=fail!=Busy; }
-    void close(IOService *) { assert(opened); opened=false; }
+    bool open(IOService *client) {
+        if (opened || fail==Busy) return false;
+        opened=client;
+        return true;
+    }
+    void close(IOService *client) { assert(opened==client); opened=nullptr; }
     unsigned pm=0, writes=0;
     bool stuck=false;
     unsigned findPCICapability(unsigned id,uint8_t *cap) {
@@ -123,9 +128,9 @@ struct IOWorkLoop {
 namespace xe {
 struct Bar0 {
     bool held=false;
-    static bool matches(IOPCIDevice *) { return fail!=WrongID; }
+    static bool matches(IOPCIDevice *) { return matchesPCI(fail==WrongID ? 0xffffffff : gfx0::primary); }
     bool attach(IOPCIDevice *,XeMMIO &io) {
-        if (fail==Map) return false;
+        if (fail==Map || !validBAR(gfx0::bar0,4096,gfx0::mmioBytes,false)) return false;
         held=true;
         ++alive;
         io.load=[](void *,uint32_t r)->uint32_t {
@@ -229,7 +234,49 @@ static void ordering() {
     stopped.reject=true;
     assert(!xe::DisplayMatch::publish(&stopped,8) && !stopped.queued && !stopped.starts);
 }
+static void coexistence() {
+    struct Framebuffer : IOService {
+        unsigned calls=0, reject=0;
+        bool setProperty(const char *key,uint64_t value,unsigned bits) {
+            if (!calls) assert(std::string(key)=="IOFBDependentID" && value==gfx0::registryID && bits==64);
+            else assert(std::string(key)=="IOFBDependentIndex" && !value && bits==32);
+            return ++calls!=reject;
+        }
+    } fb;
+    for (unsigned failure:{1u,2u}) {
+        Framebuffer broken;
+        broken.reject=failure;
+        assert(!xe::identifyDisplay(&broken,gfx0::registryID) && broken.calls==failure);
+    }
+    assert(!xe::identifyDisplay(&fb,0) && !fb.calls);
+    assert(xe::identifyDisplay(&fb,gfx0::registryID) && fb.calls==2);
+    assert(!xe::matchesPCI(uint32_t(gfx0::subsystem)<<16 | gfx0::subvendor));
+    assert(!xe::validRange(uint32_t(gfx0::bar2),gfx0::apertureBytes,true));
+    assert(xe::validRange(gfx0::bar2,gfx0::apertureBytes,true));
+    IOPCIDevice pci;
+    xe::PCIState initial, state;
+    xe::Bar0 display;
+    xe::XeMMIO io{};
+    uint16_t changed=0;
+    assert(xe::prepareDisplay(&pci,initial,changed,display,io,IOSleep));
+    assert(changed==2 && pci.cmd==2 && !pci.opened && alive==1);
+    xe::GOP boot{}, sibling{};
+    assert(xe::GOP::probe(xe::DisplayRead::from(io),boot) && boot.linear(gfx0::apertureBytes));
+    IOService gpu;
+    xe::PCIBinding hw, rival;
+    assert(hw.probe(&pci,&gpu,state) && pci.opened==&gpu && alive==3);
+    assert(!rival.probe(&pci,&fb,state) && pci.opened==&gpu);
+    assert(xe::GOP::probe(xe::DisplayRead::from(hw.io),sibling) &&
+           !__builtin_memcmp(&boot,&sibling,sizeof(boot)));
+    assert(pci.cmd==2 && hw.enableDMA() && pci.cmd==6);
+    hw.close();
+    assert(!pci.opened && pci.cmd==2 && alive==1 && display.held);
+    display.detach();
+    assert(!alive);
+    puts("XeTier3 GFX0 high BARs, controller identity, shared display + sole PCI/DMA owner passed");
+}
 int main() {
+    coexistence();
     ordering();
     for (int i=0;i<=Unstable;++i) {
         fail=Failure(i);

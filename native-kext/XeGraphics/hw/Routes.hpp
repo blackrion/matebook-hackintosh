@@ -52,6 +52,7 @@ class Routes {
         return !io.read(0x190010) && !io.read(0x190008);
     }
 public:
+    bool enabled() const { return armed; }
     bool prepare(XeMMIO io) {
         if (count) return false;
         auto tile=io.read(0x190008), conf=io.read(0x71008);

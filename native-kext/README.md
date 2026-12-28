@@ -316,6 +316,9 @@ START=1 的 [Provider](XeGraphics/hw/Provider.cpp) 在仓内建立启动和电�
 
 ### 冷启顺序与诊断
 
+XeTier3 首轮取证和 25G342 静态核对见[冷启审计](docs/TIER3_COLD_BOOT_25G342.md)。
+该次启动没有加载新双 Kext。现有离线门禁不能签收 WindowServer 或系统 Metal 设备。
+
 隔离版用 PCI 节点上的 `XeFramebufferReady` 作为 XeGraphics 的 `IOPropertyMatch` 条件。
 XeFramebuffer 在 D0 和 Memory Space 回读、BAR 校验、GOP 与逐页 GGTT 检查、
 IOFramebuffer 和 AGDC 启动完成后发布条件并异步重匹配，停止时撤销。
@@ -1415,8 +1418,8 @@ Family2 的 newUserClient（0x3deae）在 0x3e154 取相对跳转表 0x3e6bc。
 MH_KEXT_BUNDLE 都必须没有 pure virtual 引用。nm -ju 逐项对照 kernel、
 IOGraphicsFamily、IOAcceleratorFamily2、AppleGraphicsDeviceControl 的 nm -gjU。双 Kext 另校验 IOPCIFamily 2.9 导出。
 
-只匹配 8086:7D55。XeGraphics 声明 MetalPluginName 为 XeMTLDriver，未发布 GVA。
-默认构建拒绝启动。未提供模块启动流程。
+只匹配 8086:7D55。XeGraphics 声明 MetalPluginName 为 XeMTLDriver，
+MetalPluginClassName 为 XeMTLDevice，未发布 GVA。两模块有独立的 kmod 入口，默认构建拒绝硬件启动。
 离线未执行内核对象构造、启动集合链接、KPI 策略验证、硬件访问或显示测试。
 
 ## Metal 离线验证

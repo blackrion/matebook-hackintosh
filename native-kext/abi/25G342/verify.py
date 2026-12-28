@@ -26,6 +26,22 @@ def meta(name):
     return f"__ZN{tag(name)}10gMetaClassE"
 
 
+def check_cold_match(ext, name, match, driver):
+    framebuffer = name == "XeFramebuffer"
+    reference = "AppleIntelICLLPGraphicsFramebuffer" if framebuffer else "AppleIntelICLGraphics"
+    plist = ext / (reference + ".kext/Contents/Info.plist")
+    apple, = plistlib.loads(plist.read_bytes())["IOKitPersonalities"].values()
+    for key in ("IOProviderClass", "IOPCIClassMatch", "IOMatchCategory", "IOProbeScore"):
+        require(match.get(key) == apple[key], f"{name} {key} vs {reference}")
+    if framebuffer:
+        # XeTier3 boot 1: IONDRVFramebuffer matched GFX0 as "display".
+        require(match["IOProbeScore"] > 20000, "must outrank IONDRVFramebuffer")
+    else:
+        require(match.get("MetalPluginClassName") == driver["NSPrincipalClass"] == "XeMTLDevice"
+                and match["MetalPluginName"] == driver["CFBundleExecutable"] == "XeMTLDriver"
+                and driver["CFBundlePackageType"] == "BNDL", "Metal plugin identity")
+
+
 class Image:
     def __init__(self, path):
         self.path = path
@@ -334,7 +350,13 @@ def main():
     verified = 0
     private["XeMemoryMap"] = adapters(icl, "IGAccelMemoryMap", "XeMemoryMap", MEMORY_MAP)
     # Inherited local text is callable only through the exported base table.
-    forward = {}
+    loop = family.slot(acc, 0x688)
+    require(loop == "__ZNK22IOGraphicsAccelerator211getWorkLoopEv" and
+            family.symbols[loop] == 0x4349c and loop not in allowed, "Family2 workloop dispatch")
+    require(icl.slot("IntelAccelerator", 0x5b0) == "__ZN9IOService15registerServiceEj" and
+            icl.data.startswith(bytes.fromhex("ff 90 b0 05 00 00"), 0x209ff),
+            "IntelAccelerator service publication")
+    forward = {(acc, 0x688): "__ZNK10XeGraphics11getWorkLoopEv"}
     for parent, child, offsets in (
             (fast, "XeEventMachine", (0x230,)),
             (resource, "XeAccelResource", (0x18, 0x1b0, 0x1b8, 0x1c0, 0x1c8, 0x1d8)),
@@ -402,6 +424,9 @@ def main():
             if name == "XeFramebuffer":
                 objects.append(build / "Bar0.o")
             run("xcrun", "clang", "-arch", "x86_64", "-nostdlib", "-Wl,-kext", output, *objects, "-o", binary)
+        driver = staged / "XeMTLDriver.bundle/Contents" if staged else Path("XeMTLDriver")
+        check_cold_match(ext, name, plistlib.loads(info)["IOKitPersonalities"][name],
+                         plistlib.loads((driver / "Info.plist").read_bytes()))
         cores = (("Graphics", "AddressSpace", "PPGTT", "Session", "XeAccelCommandQueue", "GuCTransport", "GuCPhysCT", "PowerMgmt", "Bar0", "Forcewake") if name == "XeGraphics"
                  else ("Transaction", "DisplayPipe", "DisplayPipeSync", "Panel"))
         defined = run("nm", "-gjU", binary)
@@ -443,6 +468,21 @@ def main():
                 if build != Path("build") and cls in ("XeGraphics", "XeFramebuffer"):
                     method = "7matches" if cls == "XeGraphics" else "6attach"
                     require("callq\t__ZN2xe4Bar0" + method in start, cls + " START=1")
+                    # The superclass call uses the vtable symbol (+16).
+                    # Calls via the object's address point use unadjusted slots.
+                    # -V also symbolizes numeric displacements that coincide
+                    # with unrelated text addresses. Read these slots with -v.
+                    plain = run("otool", "-tv", binary).split(f"__ZN{tag(cls)}5startEP9IOService:", 1)[1]
+                    plain = re.split(r"(?m)^\S+:$", plain, maxsplit=1)[0]
+                    before, parent, after = plain.partition("callq\t*0x5d0(")
+                    require(parent and "callq\t*0x5d0(" not in after, cls + " family start")
+                    if cls == "XeGraphics":
+                        require("callq\t*0x5b0(" in after, "publish accelerator after Family2 start")
+                    else:
+                        keys = (b"IOFBDependentID\0", b"IOFBDependentIndex\0")
+                        require("getRegistryEntryID" in start and before.count("callq\t*0x280(") >= 2
+                                and all(key in result.data for key in keys),
+                                "controller identity before framebuffer start")
                 if build == Path("build"):
                     require("xorl\t%eax, %eax" in start and "callq" not in start and "jmp" not in start,
                             cls + " default start guard")

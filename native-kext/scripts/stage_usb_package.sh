@@ -33,7 +33,10 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
 cat >>"$tmp/REVIEW.txt" <<'LIST'
-Phase B13 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
+Phase B14 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
+[x] 比对 25G342 ICL 双类别分数 80000 / 1000 与 Metal 插件标识。隔离版核对控制器属性和加速器发布调用。
+[ ] XeTier3 首次采集只看到 IONDRVFramebuffer。尚无新驱动下的 GOP、WindowServer 或面板电源验收。
+[ ] Metal 仅验证离线插件。设备分配门禁仍关闭，原生队列不可用，不能据此签收系统自动发现。
 [x] 两个 Kext 均依赖 SystemKC，逐符号见 *.imports.tsv。禁止按 BootKC-only 注入。
 [x] 包检查核对 START 隔离、KDK 符号和虚表。仅隔离版内嵌已核对 SHA-256 的 70.53.0 CSS。
 [x] 接管代码已移除两项外部 Lease 请求。仿真验证启动 GOP 保护、双 GT Forcewake、SLPC、

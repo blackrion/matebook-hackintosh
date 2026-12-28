@@ -277,7 +277,16 @@ public:
         });
         if (!timer) return false;
         if (device.source.loop->addEventSource(timer)!=kIOReturnSuccess) { timer->release(); return false; }
+        // listen() may already have queued a workloop action. Publish its
+        // readiness predicate and arm the routes under the IRQ's own gate.
+        // Keep add/removeEventSource outside this gate (workloop lock order).
+        xe::Locked guard(device.gate);
         platform->timer=timer;
+        if (!platform->routes.enable(device.owner.io)) return false;
+        diag.irq=device.source.mode;
+        diag.mark(D::FamilyStart);
+        displayStatus(true,true);
+        report();
         return true;
     }
     bool accepting() const { return platform && !platform->restoring && platform->timer && engine && engine->ready(); }
@@ -313,7 +322,9 @@ public:
         for (auto c:device.clients) if (c && c->mapped(map,map->getGPUVirtualAddress())) return true;
         return false;
     }
-    IOWorkLoop *getWorkLoop() const override { return IOService::getWorkLoop(); }
+    // verify.py forwards this non-exported method through the Family2
+    // vtable. IOService's provider loop is not the accelerator's loop.
+    IOWorkLoop *getWorkLoop() const override;
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || engine || platform || !p || !xe::Bar0::matches(p)) return false;
         diag={};
@@ -358,16 +369,20 @@ public:
                         auto g = static_cast<XeGraphics *>(obj);
                         auto &d = g->device;
                         xe::Locked guard(d.gate);
-                        if (!g->platform || !g->platform->timer || !g->engine || !g->engine->active()) return;
+                        if (!g->platform || !g->platform->routes.enabled() ||
+                            !g->platform->timer || !g->engine || !g->engine->active()) return;
                         xe::interrupt(d.owner.io, *g->engine, *d.owner.space, d.events);
-                    }) && watchQueue() && lease->routes.enable(owner.io)) {
-                    diag.irq=device.source.mode;
-                    diag.mark(D::FamilyStart);
-                    displayStatus(true,true);
-                    report();
+                    }) && watchQueue()) {
                     if (IOGraphicsAccelerator2::start(p)) {
-                        diag.mark(D::Online);
-                        report();
+                        {
+                            xe::Locked guard(device.gate);
+                            diag.mark(D::Online);
+                            report();
+                        }
+                        // Like IntelAccelerator::start (25G342, 0x209ff).
+                        // Family2 sets IOAccelRevision but leaves publication
+                        // to the concrete driver. Matching can open us now.
+                        registerService();
                         return true;
                     }
                 }

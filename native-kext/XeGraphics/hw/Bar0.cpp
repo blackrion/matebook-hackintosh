@@ -21,7 +21,7 @@ volatile uint64_t *Bar0::gsm() const {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 bool Bar0::matches(IOService *provider) {
     auto pci = OSDynamicCast(IOPCIDevice, provider);
-    return pci && pci->configRead32(kIOPCIConfigVendorID) == 0x7d558086;
+    return pci && matchesPCI(pci->configRead32(kIOPCIConfigVendorID));
 }
 bool Bar0::attach(IOService *provider, XeMMIO &io) {
     auto pci = OSDynamicCast(IOPCIDevice, provider);

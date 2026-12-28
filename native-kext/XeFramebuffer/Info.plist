@@ -26,6 +26,10 @@
 			<string>XeFramebuffer</string>
 			<key>IOMatchCategory</key>
 			<string>IOFramebuffer</string>
+			<key>IOProbeScore</key>
+			<integer>80000</integer>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
 			<key>IOPCIPrimaryMatch</key>
 			<string>0x7d558086</string>
 			<key>IOProviderClass</key>

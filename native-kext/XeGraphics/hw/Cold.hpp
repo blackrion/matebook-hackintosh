@@ -2,6 +2,8 @@
 #pragma once
 #include <stdint.h>
 namespace xe {
+inline bool matchesPCI(uint32_t primary) { return primary==0x7d558086; }
+
 // IOPropertyMatch defers accelerator matching without sleeping in the PCI
 // matching thread. The ready flag is private to the framebuffer's lock.
 struct DisplayMatch {
@@ -95,5 +97,18 @@ inline bool validRange(uint64_t pa,uint64_t length,bool aperture) {
 }
 inline bool validBAR(uint64_t pa,uint64_t va,uint64_t length,bool aperture) {
     return validRange(pa,length,aperture) && va && !(va&4095) && length<=UINT64_MAX-va;
+}
+// The display shares BAR0 and borrows BAR2. Only PCIBinding opens the nub
+// and owns bus mastering. Keep the pre-family path testable on one PCI nub.
+template<class PCI,class Bar,class IO,class Wait>
+bool prepareDisplay(PCI *pci,PCIState &state,uint16_t &changed,Bar &bar,IO &io,Wait wait) {
+    return state.prepare(pci,changed,wait) && bar.attach(pci,io);
+}
+// 25G342 IOFramebuffer::start calls copyController(1) before open.
+// The first power callback expects the controller to exist already.
+template<class FB>
+bool identifyDisplay(FB *fb,uint64_t registryID) {
+    return registryID && fb->setProperty("IOFBDependentID",registryID,64) &&
+           fb->setProperty("IOFBDependentIndex",0ull,32);
 }
 }
