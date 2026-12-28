@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Bounded package counter window. No policy writes or implicit privilege escalation."""
 import argparse
+import ctypes
 from datetime import datetime
 import json
 from pathlib import Path
@@ -43,6 +44,7 @@ def assertions(text):
 def live():
     text, batt, custom = (read("/usr/bin/pmset", "-g", key).decode()
                           for key in ("assertions", "batt", "custom"))
+    system = re.search(rb"(?m)^\s*SleepDisabled\s+(\d+)\s*$", read("/usr/bin/pmset", "-g"))
     profiles = {}
     current = None
     for line in custom.splitlines():
@@ -60,7 +62,7 @@ def live():
              if name != "caffeinate"]
     return dict(source="live pmset", policy_date=datetime.now().astimezone().isoformat(),
                 caffeinate=assertions(text), other_processes=other, power=power,
-                profiles=profiles, SleepDisabled=profiles.get(power, {}).get("SleepDisabled"))
+                profiles=profiles, SleepDisabled=int(system[1]) if system else None)
 
 
 def historical(folder):
@@ -106,6 +108,41 @@ def inventory(roots):
                 exposed={k: sum(r[k] is not None for r in pci) for k in ("ASPM","L1SS","pm")})
 
 
+class UsageV0(ctypes.Structure):
+    _fields_ = [("uuid", ctypes.c_ubyte * 16)] + [
+        (key, ctypes.c_uint64) for key in
+        "user system pkg_idle interrupt pageins wired resident footprint start exit".split()]
+
+
+def process_wakeups():
+    # Darwin SDK sys/resource.h rusage_info_v0, counters keyed by process lifetime.
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+    lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(UsageV0)]
+    rows = {}
+    for pid in read("/bin/ps", "-axo", "pid=").split():
+        usage = UsageV0()
+        if lib.proc_pid_rusage(int(pid), 0, ctypes.byref(usage)) == 0:
+            rows[int(pid), usage.start] = (usage.pkg_idle, usage.interrupt)
+    return rows
+
+
+def wake_rates(first, last, seconds):
+    common = [k for k in first.keys() & last.keys()
+              if all(a <= b for a, b in zip(first[k], last[k]))]
+    result = dict(matched=len(common), start_readable=len(first), end_readable=len(last))
+    for i, name in enumerate(("pkg_idle", "interrupt")):
+        result[name+"_per_s"] = (round(sum(last[k][i]-first[k][i] for k in common)/seconds, 2)
+                                 if common and seconds > 0 else None)
+    return result
+
+
+def deep_progress(ticks):
+    deep = [ticks.get("pc"+str(n)) for n in (3, 6, 7, 8, 9, 10)]
+    if any(value is not None and value > 0 for value in deep):
+        return "observed"
+    return "unknown" if None in deep else "no_progress"
+
+
 def collect(context):
     errors = []
     def sysctl(key):
@@ -119,6 +156,15 @@ def collect(context):
         counts = {k: int(v) for k,v in re.findall(r"\b(pc\d+)=(\d+)", raw)}
         return dict(counts=counts, smc=sysctl("debug.flmhpm.smc"),
                     rescaled=fields("n="+sysctl("debug.flmhpm.rescaled"), "n")["n"])
+    try:
+        loaded = read("/usr/bin/kmutil", "showloaded").decode()
+        names = re.findall(r"([\w.-]+\.[\w.-]+)\s+\(", loaded)
+        drivers = sorted(n for n in names if re.search(
+            r"voodoo|FLMH|X86PlatformPlugin|IntelHybridCores|CPUFriend|CpuTscSync", n, re.I)) if names else None
+    except (OSError, subprocess.SubprocessError):
+        drivers = None
+    if drivers is None:
+        errors.append("kmutil showloaded")
     roots = plistlib.loads(read("/usr/sbin/ioreg", "-alw0"))
     links = inventory(roots if isinstance(roots,list) else [roots])
     display = dict(psr=fields(sysctl("debug.intelxefb_psr_stats"),
@@ -126,10 +172,21 @@ def collect(context):
                    dc=fields(sysctl("debug.intelxefb_dmc_stats"),
                              "dc_requested dc_allowed dc5_count dc6_count"),
                    panel=fields(sysctl("debug.intelxefb_panel_snapshot"), "fbc bpc"))
+    def wakes():
+        try:
+            return process_wakeups()
+        except (AttributeError, OSError, subprocess.SubprocessError):
+            errors.append("proc_pid_rusage")
+            return {}
+    xcpm = {k: fields("n="+sysctl("machdep.xcpm."+k), "n")["n"]
+            for k in ("mode", "pcps_mode", "vectors_loaded_count", "deep_idle_count",
+                      "io_cst_control_enabled", "io_epp_boost_enabled", "epp_override")}
     start = time.monotonic()
+    w0 = wakes()
     first = sample()
     time.sleep(5)
     last = sample()
+    w1 = wakes()
     elapsed = time.monotonic()-start
     a, b = first["rescaled"], last["rescaled"]
     for point in (first, last):
@@ -137,12 +194,14 @@ def collect(context):
         point["mw"] = {k:v if k+"_state=valid" in raw else None
                        for k,v in fields(raw,"p_ia p_pkg p_gt").items()}
     context = context.copy()
-    cpu = dict(scheduler=sysctl("kern.sched"), epp=sysctl("debug.flmhpm.epp"),
+    cpu = dict(loaded=drivers, xcpm=xcpm, process_wakeups=wake_rates(w0, w1, elapsed),
+               scheduler=sysctl("kern.sched"), epp=sysctl("debug.flmhpm.epp"),
                epp_bat=sysctl("debug.flmhpm.epp_bat"), SleepDisabled=context.pop("SleepDisabled"),
                policy_source=context["source"] if "policy_date" in context else "unavailable", policy_date=context.get("policy_date"),
                rescaled_delta=b-a if None not in (a,b) and b>=a else None)
+    ticks = delta(first["counts"], last["counts"])
     return dict(timestamp=datetime.now().astimezone().isoformat(), build=sysctl("kern.osversion"),
-                seconds=elapsed, samples=[first,last], ticks=delta(first["counts"],last["counts"]),
+                seconds=elapsed, samples=[first,last], ticks=ticks, deep_progress=deep_progress(ticks),
                 A=context, B=display, C=links, D=cpu, errors=errors, order=ORDER)
 
 
@@ -151,8 +210,8 @@ def render(r):
         return json.dumps(obj, default=encode, ensure_ascii=False)
     c = r["C"]
     lines = ["# PC3–PC10 分层观察", r["timestamp"]+" · "+r["build"],
-             f'{r["seconds"]:.3f} s Δticks {fmt(r["ticks"])}',
-             "普通负载窗口。null 表示缺失或计数回退。断言影响系统睡眠，不能单独证明包驻留因果。",
+             f'{r["seconds"]:.3f} s Δticks {fmt(r["ticks"])} · {r["deep_progress"]}',
+             "普通负载窗口。唤醒率仅统计两端可读的同一进程，不是全机 IRQ 速率。null 表示缺失或计数回退。断言影响系统睡眠，不能单独证明包驻留因果。",
              "采集缺项 "+fmt(r["errors"]), "## A caffeinate、其他进程断言与供电策略", fmt(r["A"]),
              "## B 显示请求与活动", fmt(r["B"]), "## C PCIe 与 USB",
              f'{len(c["pci"])} PCI，属性暴露数 {fmt(c["exposed"])}。未暴露不代表关闭，IOPM 不等于链路驻留。',
@@ -163,7 +222,9 @@ def render(r):
                      f'{pm.get("CurrentPowerState","?")}/{pm.get("MaxPowerState","?")}|')
     lines.extend(["", "活动 USB 驱动断言 "+fmt(c["active_usb"])])
     for u in c["usb"]:
-        lines.append(f'- {u["location"]} {u["name"]} 挂起属性 {u["suspend_keys"]}，选择性挂起未验证')
+        pm = u["pm"] or {}
+        lines.append(f'- {u["location"]} {u["name"]} PM {pm.get("CurrentPowerState","?")}/'
+                     f'{pm.get("MaxPowerState","?")} 挂起属性 {u["suspend_keys"]}，选择性挂起未验证')
     lines.extend(["## D CPU 与系统策略", fmt(r["D"]), "起止功率 mW "+fmt([s["mw"] for s in r["samples"]]),
                   "## 人工解阻验证顺序", *[f"{i}. {s}" for i,s in enumerate(r["order"],1)]])
     return "\n".join(lines)+"\n"

@@ -12,12 +12,10 @@ template<class Backend>
 class Hardware {
     struct Cpu {
         unsigned apic = 0, kind = 0;
-        Word original = 0;
-        bool saved = false, ok = false, enabled = false;
-        unsigned observed=Policy::invalid;
+        bool delegated=false, ok = false, enabled = false;
+        unsigned observed=invalidEpp;
     } cpu[16]{};
-    enum class Pass { Identify, Probe, Apply, Restore } pass{};
-    unsigned target = Policy::invalid;
+    enum class Pass { Identify, Probe } pass{};
     unsigned overflow = 0;
     Backend &io;
 
@@ -42,21 +40,19 @@ class Hardware {
         auto level = io.cpuid(0x1f);
         unsigned kind = io.cpuid(0x1a).a >> 24;
         if (((level.c>>8)&255)!=1 || (level.a&31)!=1 ||
-            (kind!=0x40 && kind!=0x20) || (level.b&65535)!=(kind==0x40 ? 2u : 1u) ||
-            (c.saved && (c.apic!=level.d || c.kind!=kind))) return false;
+            (kind!=0x40 && kind!=0x20) || (level.b&65535)!=(kind==0x40 ? 2u : 1u)) return false;
         c.apic=level.d;
         c.kind=kind;
         return true;
     }
 
     bool visit(Cpu &c, unsigned index) {
-        if (pass==Pass::Restore && !c.saved) return true;
         if (pass==Pass::Identify) return identify(c);
         if (io.cpuid(0x1f).d!=c.apic) return false;
         Word pm, value;
         if (!io.read(enable,pm) || pm!=1) return false;
         c.enabled=true;
-        if (pass==Pass::Probe) {
+        {
             Word caps;
             if (!io.read(capabilities,caps) || caps==~0ULL || (caps&0xffffffff)==0xffffffff || !(caps&255) || (caps&255)<((caps>>24)&255))
                 return false;
@@ -73,19 +69,8 @@ class Hardware {
         }
         if (!io.read(request,value) || !value || value==~0ULL) return false;
         c.observed=(value>>24)&255;
-        // Package-owned EPP cannot be overridden without changing a validity bit.
-        if (pass!=Pass::Restore && (value&(1ULL<<42)) && !(value&(1ULL<<60))) return false;
-        if (pass==Pass::Probe) return true;
-        if (!c.saved) {
-            c.original=value;
-            c.saved=true;
-        }
-        Word epp = pass==Pass::Restore ? c.original&mask : Word(target)<<24;
-        Word next = (value&~mask) | epp;
-        if (next!=value && (!io.writeRequest(next) || !io.read(request,value) || value!=next))
-            return false;
-        c.observed=(value>>24)&255;
-        if (pass==Pass::Restore) c.saved=false;
+        // Local EPP is not authoritative when delegated to the package.
+        c.delegated=(value&(1ULL<<42)) && !(value&(1ULL<<60));
         return true;
     }
     static void action(void *arg) {
@@ -125,61 +110,32 @@ class Hardware {
     }
 public:
     Topology measured{};
-    unsigned model=0, temp=Policy::invalid, before=Policy::invalid, after=Policy::invalid;
+    unsigned model=0, temp=invalidEpp, before=invalidEpp, after=invalidEpp;
     bool enabled=false;
-    enum Fault : unsigned { None, Identity, Probe, ReadOnly, Write, Restore };
+    enum Fault : unsigned { None, Identity, Probe };
     Fault fault=None;
-    unsigned delta=Policy::invalid; // digital readout below package TCC activation, not absolute Celsius
+    unsigned delta=invalidEpp; // digital readout below package TCC activation, not absolute Celsius
     explicit Hardware(Backend &backend):io(backend) {}
-    bool pending() const {
-        for (auto &c:cpu) if (c.saved) return true;
-        return false;
-    }
-    bool restore() {
-        if (pending()) {
-            for (auto &c:cpu) c.observed=Policy::invalid;
-            run(Pass::Restore);
-            after=cpu[0].observed;
-        }
-        target=Policy::invalid;
-        if (pending()) fault=Restore;
-        return !pending();
-    }
-    bool apply(Profile profile) {
-        if (target==Policy::invalid && !restore()) return false;
+    unsigned delegatedMask=0;
+    bool sample() {
         measured={};
-        model=0;
-        before=after=temp=delta=Policy::invalid;
+        model=delegatedMask=0;
+        before=after=temp=delta=invalidEpp;
         enabled=false;
         fault=Identity;
-        for (auto &c:cpu) {
-            c.enabled=false;
-            c.observed=Policy::invalid;
+        for (auto &c:cpu) c={};
+        if (!run(Pass::Identify) || !topology()) return false;
+        fault=Probe;
+        bool ready=run(Pass::Probe);
+        enabled=true;
+        for (unsigned i=0;i<16;++i) {
+            enabled &= cpu[i].enabled;
+            if (cpu[i].delegated) delegatedMask|=1u<<i;
         }
-        if (Policy::target(profile)!=Policy::invalid && run(Pass::Identify) && topology()) {
-            fault=Probe;
-            bool ready=run(Pass::Probe);
-            enabled=true;
-            for (auto &c:cpu) enabled &= c.enabled;
-            before=after=cpu[0].observed;
-            if (ready) {
-                target=Policy::target(profile);
-                if (!io.writable) {
-                    fault=ReadOnly;
-                    for (auto &c:cpu) if (c.observed!=target) return false;
-                    fault=None;
-                    return true;
-                }
-                fault=Write;
-                if (run(Pass::Apply)) {
-                    after=cpu[0].observed;
-                    fault=None;
-                    return true;
-                }
-            }
-        }
-        restore();
-        return false;
+        if (!ready) return false;
+        before=after=cpu[0].observed;
+        fault=None;
+        return true;
     }
 };
 }

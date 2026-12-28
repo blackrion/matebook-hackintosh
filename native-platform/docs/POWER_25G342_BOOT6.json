@@ -1,0 +1,368 @@
+{
+  "license": "MIT",
+  "build": "25G342",
+  "timestamp": "2026-12-28T12:27:41.661908+08:00",
+  "boot_local": "2026-12-28T12:08:51+08:00",
+  "workload": "active desktop, uncontrolled",
+  "seconds": 5.148772325,
+  "samples": [
+    {
+      "counts": {
+        "pc2": 2360441772,
+        "pc3": 0,
+        "pc6": 0,
+        "pc7": 0,
+        "pc8": 0,
+        "pc9": 0,
+        "pc10": 0
+      },
+      "rescaled": 1164014,
+      "mw": {
+        "p_ia": 23032,
+        "p_pkg": 28466,
+        "p_gt": 44
+      }
+    },
+    {
+      "counts": {
+        "pc2": 2360441772,
+        "pc3": 0,
+        "pc6": 0,
+        "pc7": 0,
+        "pc8": 0,
+        "pc9": 0,
+        "pc10": 0
+      },
+      "rescaled": 1175780,
+      "mw": {
+        "p_ia": 11511,
+        "p_pkg": 16454,
+        "p_gt": 54
+      }
+    }
+  ],
+  "ticks": {
+    "pc2": 0,
+    "pc3": 0,
+    "pc6": 0,
+    "pc7": 0,
+    "pc8": 0,
+    "pc9": 0,
+    "pc10": 0
+  },
+  "deep_progress": "no_progress",
+  "cpu": {
+    "loaded": [
+      "com.apple.driver.X86PlatformPlugin",
+      "com.flmh.FLMHPlatform",
+      "io.github.rodgod-rr.IntelHybridCores",
+      "org.acidanthera.driver.CPUFriend",
+      "org.hacktion.FLMHKeyboard",
+      "org.hacktion.FLMHTouchpad",
+      "org.lvs1974.driver.CpuTscSync"
+    ],
+    "xcpm": {
+      "mode": 1,
+      "pcps_mode": 2,
+      "vectors_loaded_count": 1,
+      "deep_idle_count": 0,
+      "io_cst_control_enabled": 1,
+      "io_epp_boost_enabled": 1,
+      "epp_override": 0
+    },
+    "process_wakeups": {
+      "matched": 360,
+      "start_readable": 364,
+      "end_readable": 360,
+      "pkg_idle_per_s": 0.0,
+      "interrupt_per_s": 2006.11
+    },
+    "scheduler": "dualq",
+    "epp": "48",
+    "epp_bat": "128",
+    "SleepDisabled": 1,
+    "policy_source": "live pmset",
+    "policy_date": "2026-12-28T12:27:35.268185+08:00",
+    "rescaled_delta": 11766
+  },
+  "display": {
+    "psr": {
+      "enabled": 0,
+      "requested": 0,
+      "psr2_ready": 1,
+      "psr2_active": 0
+    },
+    "dc": {
+      "dc_requested": 0,
+      "dc_allowed": 0,
+      "dc5_count": 0,
+      "dc6_count": null
+    },
+    "panel": {
+      "fbc": 0,
+      "bpc": 10
+    }
+  },
+  "policy": {
+    "Battery Power": {
+      "lidwake": 1,
+      "lowpowermode": 0,
+      "standbydelayhigh": 86400,
+      "proximitywake": 0,
+      "standby": 0,
+      "standbydelaylow": 10800,
+      "ttyskeepawake": 1,
+      "hibernatemode": 0,
+      "powernap": 0,
+      "highstandbythreshold": 50,
+      "displaysleep": 2,
+      "sleep": 0,
+      "tcpkeepalive": 1,
+      "halfdim": 1,
+      "lessbright": 1,
+      "disksleep": 10
+    },
+    "AC Power": {
+      "lidwake": 1,
+      "lowpowermode": 0,
+      "standbydelayhigh": 86400,
+      "standbydelaylow": 10800,
+      "standby": 0,
+      "proximitywake": 1,
+      "ttyskeepawake": 1,
+      "hibernatemode": 0,
+      "powernap": 0,
+      "highstandbythreshold": 50,
+      "displaysleep": 180,
+      "womp": 1,
+      "networkoversleep": 0,
+      "sleep": 0,
+      "tcpkeepalive": 1,
+      "halfdim": 1,
+      "disksleep": 10
+    }
+  },
+  "source": "AC Power",
+  "assertions": [
+    {
+      "process": "caffeinate",
+      "kind": "PreventUserIdleSystemSleep"
+    },
+    {
+      "process": "caffeinate",
+      "kind": "PreventUserIdleSystemSleep"
+    },
+    {
+      "process": "WindowServer",
+      "kind": "UserIsActive"
+    }
+  ],
+  "pci_exposed": {
+    "ASPM": 2,
+    "L1SS": 0,
+    "pm": 20
+  },
+  "pci": [
+    {
+      "device": "MC@0",
+      "vid_did": "8086:7d14",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "GFX0@2",
+      "vid_did": "8086:7d55",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "TCPU@4",
+      "vid_did": "8086:7d03",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "RP10@6",
+      "vid_did": "8086:7eca",
+      "aspm": {
+        "pci-aspm-default": 2
+      },
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "PXSX@0",
+      "vid_did": "15b7:5017",
+      "aspm": {
+        "pci-aspm-default": 2
+      },
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "pci8086,7d0d@A",
+      "vid_did": "8086:7d0d",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "VPU0@B",
+      "vid_did": "8086:7d1d",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "TXHC@D",
+      "vid_did": "8086:7ec0",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "XHCI@14",
+      "vid_did": "8086:7e7d",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "pci8086,7e7f@14,2",
+      "vid_did": "8086:7e7f",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "CNVW@14,3",
+      "vid_did": "8086:7e40",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "I2C0@15",
+      "vid_did": "8086:7e78",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "I2C1@15,1",
+      "vid_did": "8086:7e79",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "HECI@16",
+      "vid_did": "8086:7e70",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "UA00@1E",
+      "vid_did": "8086:7e25",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "SPI0@1E,2",
+      "vid_did": "8086:7e27",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "LPCB@1F",
+      "vid_did": "8086:7e02",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "HDEF@1F,3",
+      "vid_did": "8086:7f50",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "SBUS@1F,4",
+      "vid_did": "8086:7e22",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    },
+    {
+      "device": "pci8086,7e23@1F,5",
+      "vid_did": "8086:7e23",
+      "aspm": null,
+      "l1ss": null,
+      "current": 2,
+      "maximum": 3
+    }
+  ],
+  "usb": [
+    {
+      "name": "FHD Camera",
+      "location": "14500000",
+      "pm": {
+        "CapabilityFlags": 32768,
+        "CurrentPowerState": 2,
+        "DevicePowerState": 2,
+        "DriverPowerState": 0,
+        "MaxPowerState": 2,
+        "PowerOverrideOn": true
+      },
+      "exposed": {},
+      "selective_suspend": "unknown",
+      "suspend_keys": [],
+      "port": "HS09@14500000"
+    },
+    {
+      "name": "Bluetooth USB Host Controller",
+      "location": "14600000",
+      "pm": {
+        "CapabilityFlags": 32768,
+        "ChildrenPowerState": 1,
+        "CurrentPowerState": 2,
+        "DevicePowerState": 2,
+        "DriverPowerState": 0,
+        "MaxPowerState": 2,
+        "PowerOverrideOn": true
+      },
+      "exposed": {},
+      "selective_suspend": "unknown",
+      "suspend_keys": [],
+      "port": "HS10@14600000"
+    }
+  ],
+  "active_usb": [],
+  "errors": []
+}

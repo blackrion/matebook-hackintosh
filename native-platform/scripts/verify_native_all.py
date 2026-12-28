@@ -14,6 +14,7 @@ import sys
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from scripts.output import BASE, publish
+from usb_manifest.audit_oc_config import review
 from usb_manifest.verify_stack_bundle import SOURCE_ONLY, directory, locate, inspect, require, GATES, default_start
 
 SCRIPTS = {
@@ -45,8 +46,8 @@ def source(group, root):
     return "MIT"
 
 
-def metal_manifest(root):
-    # No package layout is defined here for the standalone compiler.
+def complete_manifest(root):
+    # Reject unlisted files and duplicate entries before inspecting the tier plan.
     files = {}
     for folder, dirs, names in os.walk(root, onerror=lambda exc: require(False, str(exc))):
         for d in dirs:
@@ -80,7 +81,7 @@ def stage(group, tmp):
     if group in GATES:
         report["default_start"] = default_start(group)
     try:
-        digest = metal_manifest(root) if group == "metal" else inspect(root, group, set(), set(), report)
+        digest = complete_manifest(root) if group == "metal" else inspect(root, group, set(), set(), report)
     except (ValueError, subprocess.SubprocessError) as exc:
         if group == "metal":
             raise
@@ -138,6 +139,17 @@ def main():
         result = step(PYTHON + args, limit)
         result.pop("output", None)
         checks[name] = result
+    # Default packages remain mandatory. Audit any separately assembled review tree too.
+    for tier in (1, 2, 3):
+        path = Path(f"/tmp/native-tier{tier}-usb-stage")
+        if os.path.lexists(path):
+            try:
+                digest = complete_manifest(directory(path))
+                plan, sums = review(path, tier)
+                checks[f"tier{tier}"] = dict(status="passed", files=len(sums), manifest_sha256=digest,
+                    drivers=list(plan["kernel_enable"]), live_boot_verified=False)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                checks[f"tier{tier}"] = dict(status="failed", error=str(exc))
     failed = any(c["status"] != "passed" for c in checks.values()) or any(
         m.get("source") != "checked" or m.get("stage", {}).get("status") == "failed"
         for m in modules.values())

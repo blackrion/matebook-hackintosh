@@ -49,8 +49,6 @@ struct OSBoolean : OSObject {
     bool value=true;
     bool isTrue() const { return value; }
 };
-inline OSBoolean yes;
-inline auto kOSBooleanTrue=&yes;
 struct IOService {
     std::map<std::string,unsigned> diag;
     unsigned publications=0;
@@ -63,8 +61,8 @@ struct IOService {
     OSString maker{"HUAWEI"}, battery{"FLMH-BAT"};
     OSBoolean ac;
     IOService *provider=nullptr;
-    bool valid=false, pm=false, failPM=false, known=true, interactive=false, pending=false;
-    unsigned appliedValue=256, thermalDelta=256;
+    bool valid=false, pm=false, failPM=false, known=true;
+    unsigned observedValue=256, thermalDelta=256;
     virtual ~IOService() = default;
     virtual bool start(IOService *p) { provider=p; return true; }
     virtual void stop(IOService *) { provider=nullptr; }
@@ -73,7 +71,6 @@ struct IOService {
     virtual IOReturn message(UInt32,IOService *,void *) { return -1; }
     virtual IOReturn setPowerState(unsigned long, IOService *) { return -1; }
     IOService *getProvider() { return provider; }
-    OSObject *getProperty(const char *) { return interactive ? kOSBooleanTrue : nullptr; }
     OSObject *copyProperty(const char *key) {
         OSObject *obj=nullptr;
         if (!std::strcmp(key,"ExternalConnected") && known) obj=&ac;
@@ -84,12 +81,11 @@ struct IOService {
     }
     void setProperty(const char *key, unsigned value, unsigned bits) {
         assert(bits==32);
-        if (!std::strcmp(key,"AppliedEPP")) appliedValue=value;
+        if (!std::strcmp(key,"ObservedEPP")) observedValue=value;
         else if (!std::strcmp(key,"PackageThermalDelta")) thermalDelta=value;
     }
     void setProperty(const char *key, bool value) {
-        if (!std::strcmp(key,"PolicyValid")) valid=value;
-        else if (!std::strcmp(key,"RestorePending")) pending=value;
+        if (!std::strcmp(key,"HWPVerified")) valid=value;
     }
     void PMinit() { assert(!pm); pm=true; }
     void PMstop() { assert(pm); pm=false; }
@@ -102,9 +98,8 @@ struct IOService {
 
 struct Intel {
     using Word=flmh::Word;
-    bool writable=true;
-    unsigned current=0, count=16, writes=0, fault=99, disabled=99, duplicate=99;
-    unsigned badLeaf=0xdead, failRead=0, badCpu=7, badWrite=99;
+    unsigned current=0, count=16, disabled=99, duplicate=99;
+    unsigned badLeaf=0xdead, failRead=0, badCpu=7;
     Word values[17]{}, caps=0x040d2039, status=0x00190000;
     static Word initial(unsigned i) { return 0x1000000000002d04ULL | (Word(i+80)<<24); }
     Intel() { for (unsigned i=0;i<17;++i) values[i]=initial(i); }
@@ -138,14 +133,6 @@ struct Intel {
             case flmh::thermal: value=status; break;
             default: assert(false);
         }
-        return true;
-    }
-    bool writeRequest(Word v) {
-        assert(!((v^values[current])&~flmh::mask));
-        ++writes;
-        if (current==fault) { fault=99; return false; }
-        values[current]=v;
-        if (current==badWrite) { values[current]^=1ULL<<24; badWrite=99; }
         return true;
     }
 };

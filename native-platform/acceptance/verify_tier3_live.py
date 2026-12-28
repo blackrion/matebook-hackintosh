@@ -20,6 +20,28 @@ OTHER = {"XeGraphics": "tlb_rt_us rc6_transitions mc6_transitions",
          "XeFramebuffer": "psr2_entries fbc_active bpc10_active intervals jitter_ns"}
 
 
+def diagnostic(name, record):
+    if not isinstance(record, dict):
+        return False
+    keys = ("pci_command pci_pmcsr_before pci_pmcsr gmd_id fw_gt0_ok fw_gt1_ok guc_stage "
+            "ggtt_ok irq_mode wake_count" if name == "XeGraphics" else
+            "graphics_bound gop_base_hi gop_base_lo gop_width gop_height gop_stride bpc vbl_enabled pipe_active mode_id depth_index pixel_format refresh_hz")
+    if not all(tier2.bounded(record.get(k), 0, 0xffffffff) for k in ("step failure "+keys).split()):
+        return False
+    d = record
+    if d["step"] not in (9, 11) or d["failure"]:
+        return False
+    if name == "XeGraphics":
+        return (max(d["pci_command"], d["pci_pmcsr_before"], d["pci_pmcsr"]) < 0xffff and
+                d["pci_command"] & 6 == 6 and d["pci_pmcsr"] & 3 == 0 and
+                0 < d["gmd_id"] < 0xffffffff and d["guc_stage"] == 4 and
+                d["fw_gt0_ok"] == d["fw_gt1_ok"] == d["ggtt_ok"] == 1 and d["irq_mode"] in (1, 2))
+    return (d["graphics_bound"] == d["vbl_enabled"] == d["pipe_active"] == 1 and
+            d["mode_id"] == d["depth_index"] == 1 and d["refresh_hz"] == 120 and
+            d["pixel_format"] == 0x52473130 and d["gop_base_hi"] == 0 and d["gop_width"] == 2880 and d["gop_height"] == 1920 and
+            d["gop_stride"] >= 2880*4 and d["gop_stride"] % 64 == 0 and d["bpc"] == 10)
+
+
 def probe():
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp)/"probe"
@@ -38,6 +60,9 @@ def evaluate(loaded, root, display):
         service = services[name] = nodes[0] if len(nodes) == 1 else {}
         check(checks, name, "org.hacktion."+name in bundles and service,
               "检查 Kext 加载及唯一服务。", services=len(nodes))
+        diag = service.get(name+"Diag")
+        check(checks, name+"Diag", diagnostic(name, diag),
+              "核对服务的启动或恢复快照，不能用 PCI 上残留的副本代替。", snapshot=diag)
         bank = service.get("XeCounters", {})
         if not isinstance(bank, dict):
             bank = {}

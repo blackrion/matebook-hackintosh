@@ -63,13 +63,20 @@ class Blockers(unittest.TestCase):
                                  b"pid 8(powerd): [b] 00:01 ExternalMedia named: disk",
                    "batt": b"Now drawing from 'AC Power'",
                    "custom": b"Battery Power:\n sleep 2\nAC Power:\n sleep 0\n"}
-        with patch.object(blockers, "read", side_effect=lambda tool, op, key: replies[key]) as read:
+        with patch.object(blockers, "read", side_effect=lambda tool, op, key=None: replies[key] if key else b" SleepDisabled 1\n") as read:
             ctx = blockers.live()
-        self.assertEqual([c.args for c in read.call_args_list], [("/usr/bin/pmset", "-g", k) for k in replies])
+        self.assertEqual([c.args for c in read.call_args_list], [("/usr/bin/pmset", "-g", k) for k in replies]+[("/usr/bin/pmset", "-g")])
         self.assertEqual(ctx["caffeinate"], [dict(pid=7, kind="PreventSystemSleep")])
         self.assertEqual(ctx["other_processes"][0]["process"], "powerd")
         self.assertEqual(ctx["profiles"][ctx["power"]]["sleep"], 0)
-        self.assertIsNone(ctx["SleepDisabled"])
+        self.assertEqual(ctx["SleepDisabled"], 1)
+
+    def test_process_wakeups(self):
+        a = {(1, 10): (2, 7), (2, 20): (0, 0), (3, 30): (7, 9)}
+        b = {(1, 10): (3, 12), (2, 21): (999, 999), (3, 30): (0, 1)}
+        rates = blockers.wake_rates(a, b, 2)
+        self.assertEqual((rates["matched"], rates["interrupt_per_s"], rates["pkg_idle_per_s"]), (1, 2.5, 0.5))
+        self.assertIsNone(blockers.wake_rates({}, b, 2)["interrupt_per_s"])
 
     def test_context(self):
         self.assertIsNone(blockers.historical(None)["caffeinate"])
@@ -83,6 +90,12 @@ class Blockers(unittest.TestCase):
     def test_absent_not_zero(self):
         self.assertEqual(blockers.fields("dc_requested=0 p_ia=317mW", "requested dc_requested p_ia"),
                          dict(requested=None, dc_requested=0, p_ia=317))
+
+    def test_package_progress(self):
+        deep = dict.fromkeys("pc3 pc6 pc7 pc8 pc9 pc10".split(), 0)
+        self.assertEqual(blockers.deep_progress(dict(deep, pc2=1)), "no_progress")
+        self.assertEqual(blockers.deep_progress(dict(deep, pc7=None)), "unknown")
+        self.assertEqual(blockers.deep_progress(dict(deep, pc7=None, pc10=1)), "observed")
 
     def test_inventory(self):
         owner = dict(Owner="com.apple.usb.externaldevice.14100000", Level=255)

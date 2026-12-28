@@ -39,7 +39,7 @@ class FLMHPlatformNative final : public IOService {
     flmh::Hardware<Intel> hw{backend};
     IORecursiveLock *lock=nullptr;
     bool running=false, awake=true, shuttingDown=false;
-    unsigned applied=flmh::Policy::invalid;
+    bool healthy=false;
 
     using Diag=PlatformDiag;
     Diag diag{}, published{};
@@ -88,7 +88,7 @@ class FLMHPlatformNative final : public IOService {
         diag.failure=extra|unsigned(hw.fault);
         if (running && awake) {
             if (diag.ac_power>1) diag.failure|=Diag::UnknownPower;
-            if (diag.ac_power<=1 && hw.temp==flmh::Policy::invalid) diag.failure|=Diag::Thermal;
+            if (diag.ac_power<=1 && hw.temp==flmh::invalidEpp) diag.failure|=Diag::Thermal;
             if (!sensors.active) diag.failure|=Diag::Pending;
             else {
                 if (!diag.acpi_temp_ok) diag.failure|=Diag::Temperature;
@@ -159,32 +159,19 @@ class FLMHPlatformNative final : public IOService {
         if (!identified && source && awake && running) identified=identity(source)==1;
         auto obj=identified && awake && running && source ? source->copyProperty("ExternalConnected") : nullptr;
         auto ac=OSDynamicCast(OSBoolean,obj);
-        Profile profile=ac && ac->isTrue() ? Profile::AC : Profile::Battery;
-        if (profile==Profile::AC && getProperty("FLMHInteractive")==kOSBooleanTrue)
-            profile=Profile::Interactive;
         bool known=ac!=nullptr;
+        diag.ac_power=known ? unsigned(ac->isTrue()) : 2;
         if (obj) obj->release();
-        diag.ac_power=known ? unsigned(profile!=Profile::Battery) : 2;
-        diag.interactive=profile==Profile::Interactive;
-        if (!force && known && applied==Policy::target(profile)) return;
-        auto previous=hw.measured;
-        auto oldDelta=hw.delta;
-        auto oldApplied=applied;
-        bool oldPending=hw.pending();
-        if (!known) hw.restore();
-        applied=known && hw.apply(profile) ? Policy::target(profile) : Policy::invalid;
-        if (!force && diag.ac_power==published.ac_power && oldApplied==applied &&
-            oldPending==hw.pending() && previous.p==hw.measured.p && previous.e==hw.measured.e &&
-            previous.threads==hw.measured.threads && oldDelta==hw.delta) return;
+        if (!force && healthy && hw.temp!=invalidEpp && diag.ac_power==published.ac_power) return;
+        healthy=known && hw.sample();
+        diag.package_epp_mask=hw.delegatedMask;
         setProperty("CPUIDPCores",hw.measured.p,32);
         setProperty("CPUIDECores",hw.measured.e,32);
         setProperty("CPUIDThreads",hw.measured.threads,32);
-        setProperty("HWPVerified",applied!=Policy::invalid);
-        setProperty("ExternalConnected",known && profile!=Profile::Battery);
-        setProperty("AppliedEPP",applied,32);
+        setProperty("HWPVerified",healthy);
+        setProperty("ExternalConnected",diag.ac_power==1);
+        setProperty("ObservedEPP",healthy ? hw.after : invalidEpp,32);
         setProperty("PackageThermalDelta",hw.delta,32);
-        setProperty("PolicyValid",applied!=Policy::invalid);
-        setProperty("RestorePending",applied==Policy::invalid && hw.pending());
     }
 public:
 #ifdef KERNEL
@@ -278,7 +265,6 @@ public:
         sensors.reset();
         publishBoard();
         refresh(nullptr,true);
-        if (hw.pending()) refresh(nullptr,true);
         diag.step=Diag::Stop;
         snapshot();
         IORecursiveLockUnlock(lock);

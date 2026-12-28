@@ -27,9 +27,10 @@ LIMITS = {"platform": "未验证逐核 HWP、供电通知及睡醒，保留 EC�
           "kext": "未验证启动资源移交、显示恢复、120 Hz 与 Metal",
           "input": "要求 LPSS 禁用，禁止部署，已内建 i8042 和 MT2 0x44 输出，未验证触控及键盘传输",
           "media": "临时路径未获信任，未验证系统发现、硬件解码"}
-MEDIA = "build.log signature.txt exports.txt deps.txt imports.txt offline.txt".split()
+IMPORT_MAPS = ("XeGraphics.imports.tsv", "XeFramebuffer.imports.tsv")
+MEDIA = "Discovery.md discovery.txt build.log signature.txt exports.txt deps.txt imports.txt offline.txt".split()
 KPI = ["System.kext/PlugIns/"+n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
-GRAPHICS = KPI + ["IOGraphicsFamily", "IOPCIFamily"]
+GRAPHICS = [provider for provider in KPI if not provider.endswith("/BSDKernel")] + ["IOGraphicsFamily", "IOPCIFamily"]
 PROVIDERS = {
     "FLMHPlatformNative": KPI,
     "XeGraphics": GRAPHICS + ["IOAcceleratorFamily2", "IOSurface"],
@@ -38,6 +39,24 @@ PROVIDERS = {
     "FLMHTouchpad": KPI + ["IOHIDFamily", "IOPCIFamily"],
 }
 LEGACY = re.compile(r"IntelXe|NMXAccel|NMXAGDC|NVRM|NVMTL|VoodooI2C|Vulkan|FFmpeg|libav(codec|util|format)|libanv|_anv_|_vk[A-Z]|_avcodec_", re.I)
+
+
+# Check only isolated START=1 images. START=0 may dead-strip these paths.
+DIAGNOSTICS = {
+    "FLMHTouchpad": ("FLMHDiag", "FLMHStats", "typing_suppressed_frames", "timeout_releases"),
+    "FLMHPlatformNative": ("FLMHPlatformDiag", "ObservedEPP", "package_epp_mask"),
+    "XeGraphics": ("XeGraphicsDiag", "guc_stage", "irq_mode"),
+    "XeFramebuffer": ("XeFramebufferDiag", "vbl_enabled", "pipe_active", "mode_id", "depth_index", "pixel_format", "refresh_hz"),
+}
+
+
+def diagnostic_keys(exe):
+    keys = DIAGNOSTICS.get(exe.name, ())
+    if keys:
+        data = exe.read_bytes()
+        for key in keys:
+            require(key.encode()+b"\0" in data, f"{exe.name} missing diagnostic key {key}")
+    return keys
 
 
 def require(ok, message):
@@ -66,6 +85,8 @@ def manifest(root, group):
     expected = {"REVIEW.txt"}
     if group == "media":
         expected.update(MEDIA)
+    elif group == "kext":
+        expected.update(IMPORT_MAPS)
     for item in PACKAGES[group]:
         expected.update(item+"/Contents/"+p for p in
                         ("Info.plist", "MacOS/"+Path(item).stem, "_CodeSignature/CodeResources"))
@@ -129,8 +150,11 @@ def metadata(item, info, ids, matches):
     expected = {}
     if name in PROVIDERS:
         expected[name] = dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7d558086")
+    if name in ("XeGraphics", "XeFramebuffer"):
+        require("OSBundleRequired" not in info, "SystemKC dependency precludes early boot "+name)
     if name == "XeGraphics":
-        expected[name].update(IOMatchCategory="IOAccelerator", MetalPluginName="XeMTLDriver",
+        expected[name].update(IOPropertyMatch=dict(XeFramebufferReady=True),
+                              IOMatchCategory="IOAccelerator", MetalPluginName="XeMTLDriver",
                               XeAppleGVAProbe=dict(CandidateRendererID=0x01080001,
                                                    ICLReference=dict(IOGVACodec="Gen11"),
                                                    KE1Class=4, KE1Variant=2, Verified=False))
@@ -205,7 +229,7 @@ def gate(root, group, evidence=None):
     require(modes == ["0"], f"{group} requires START=0, found {modes}")
     if group == "platform":
         for mode in (0, 1):
-            require(f"START={mode} MH_KEXT_BUNDLE imports={(288, 315)[mode]} slots=266 pure=0 KDK=25G342 verified"
+            require(f"START={mode} MH_KEXT_BUNDLE imports={(288, 314)[mode]} slots=266 pure=0 KDK=25G342 verified"
                     in review.splitlines(), "missing dual-mode KDK evidence")
         if not SOURCE_ONLY:
             command(sys.executable, "-B", "-Werror", Path(__file__).resolve().parents[1]/"flmh-trim/verify.py",
@@ -238,6 +262,12 @@ def inspect(root, group, ids, matches, evidence=None):
         require(not LEGACY.search("\n".join(deps)+"\n"+command("nm", binary)), "legacy linkage "+item)
     if evidence is not None:
         evidence.update(manifest_sha256=digest, signatures_verified=True)
+    if group == "media" and not SOURCE_ONLY:
+        abi = Path(__file__).resolve().parents[2]/"native-media/abi/25G342"
+        require((root/"Discovery.md").read_bytes() == (abi/"Discovery.md").read_bytes(),
+                "stale discovery contract")
+        result = command(sys.executable, "-B", "-Werror", abi/"discovery.py", root/"XeVADriver.bundle")
+        require(result == (root/"discovery.txt").read_text().strip(), "discovery report mismatch")
     gate(root, group, evidence)
     return digest
 

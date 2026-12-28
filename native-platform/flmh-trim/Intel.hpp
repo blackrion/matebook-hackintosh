@@ -19,7 +19,4 @@ struct Intel {
         value=(flmh::Word(hi)<<32)|lo;
         return true;
     }
-    // 25G342 exports no fault-contained MSR writer to this kext.
-    static constexpr bool writable=false;
-    bool writeRequest(flmh::Word) const { return false; }
 };

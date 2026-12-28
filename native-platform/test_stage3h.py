@@ -7,6 +7,7 @@ import unittest
 from acceptance.baseline import SCHEMA, validate
 from acceptance.collect_baseline import battery, topology
 from usb_manifest import boot_plan, oc_patch_plan as oc
+from usb_manifest.verify_stack_bundle import IMPORT_MAPS
 from unittest.mock import patch
 
 
@@ -40,7 +41,7 @@ class Blueprint(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)/"native-kext-usb-stage"
             root.mkdir()
-            names = ["REVIEW.txt"]
+            names = ["REVIEW.txt", *IMPORT_MAPS]
             for item in oc.PACKAGES["kext"]:
                 names.extend(item+"/Contents/"+part for part in
                              ("Info.plist", "MacOS/"+Path(item).stem, "_CodeSignature/CodeResources"))

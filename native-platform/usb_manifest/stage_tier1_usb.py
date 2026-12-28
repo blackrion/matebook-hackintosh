@@ -14,7 +14,7 @@ import tempfile
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from acpi.verify_minimal_set import ACPI, REQUIRED, ROLLBACK, audit
-from usb_manifest.verify_stack_bundle import KDK, PACKAGES, command, directory, manifest, require
+from usb_manifest.verify_stack_bundle import KDK, diagnostic_keys, PACKAGES, command, directory, manifest, require
 
 INPUT = Path("/tmp/native-input-usb-stage-isolated")
 OUTPUT = Path("/tmp/native-tier1-usb-stage")
@@ -60,7 +60,7 @@ def verify_inputs(root):
             (Path(work)/"build").mkdir()
             log = subprocess.check_output([sys.executable, "-B", "-Werror", verifier, KDK.parent, exe, "1"],
                                           cwd=work, text=True, timeout=60)
-        evidence[item] = dict(start=1, signature_verified=True, sha256=digest(exe), abi=log.splitlines())
+        evidence[item] = dict(start=1, signature_verified=True, sha256=digest(exe), diagnostic_keys=diagnostic_keys(exe), abi=log.splitlines())
     return evidence
 
 
@@ -110,6 +110,7 @@ def render(plan):
 - [ ] `ioreg -r -n FLMHLpss -lw0` 核对 FLMHTouchpad、IOHIDInterface、AppleMultitouchTrackpadHIDEventDriver、AppleMultitouchDevice。
 - [ ] 单指方向、边缘、点击拖拽、双指滚动缩放、三至五指手势与掌压正常。
 - [ ] `ioreg -r -n FLMHSet1Provider -lw0` 核对 PS2K/PNP0303、FLMHKeyboard、HID。测试修饰键、方向、Caps LED、按下与松开。
+- [ ] FLMHLpss 的 FLMHDiag 已 streaming，FLMHTouchpad 的 FLMHStats 含打字抑制与超时释放统计，无解码和投递失败。
 - [ ] 在仓库根执行 `python3 -B -Werror native-platform/acceptance/verify_tier1_live.py`。
   逐个按下并松开未映射 Fn 组合后重跑，回传 FLMHUnknownScans 和按键顺序。仅保留最近 32 条，独立 EC 事件不会入环。
 - [ ] 持续双指时打字，250 ms 内抑制新增触点，窗口后恢复。确认无误点、拖拽中断。

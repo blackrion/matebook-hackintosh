@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from usb_manifest import stage_tier1_usb as tier1
-from usb_manifest.verify_stack_bundle import KDK, command, manifest, require
+from usb_manifest.verify_stack_bundle import KDK, diagnostic_keys, command, manifest, require
 
 SOURCE = Path("/tmp/native-platform-usb-stage-isolated")
 OUTPUT = Path("/tmp/native-tier2-usb-stage")
@@ -41,7 +41,7 @@ def verify_platform(folder):
     log = subprocess.check_output([sys.executable, "-B", "-Werror", src/"verify.py", exe, "1"],
                                   env=dict(os.environ, FLMH_OFFLINE_KDK=str(KDK.parents[2])),
                                   text=True, timeout=60)
-    return dict(start=1, signature_verified=True, sha256=tier1.digest(exe), abi=log.splitlines())
+    return dict(start=1, signature_verified=True, sha256=tier1.digest(exe), diagnostic_keys=diagnostic_keys(exe), abi=log.splitlines())
 
 
 def render(plan):
@@ -68,8 +68,8 @@ ioreg -r -n FLMHPlatformNative -lw0
 确认只加载新平台。冷启、插拔电源、唤醒后分别重复采样。四表排除 BTMP，BatteryDeciKelvin
 预期无效（4294967295），不能折算温度。PackageThermalDelta 是温差。双风扇分别记录 RPM，
 0 可为停转，4294967295 无效。逐档人工观察背光 0/1/2 与刷新后的读数，BacklightRestoreFailed
-应为否。命令只读快照，未能切档或刷新则记未验证。PolicyValid 应为真、RestorePending 为否，
-AppliedEPP 交流 48、电池 128，256 无效。隔离包只读核验 EPP。FLMHPlatformDiag.failure 低四位为 3 时有核偏离目标，禁止签收。
+应为否。命令只读快照，未能切档或刷新则记未验证。HWPVerified 应为真，
+ObservedEPP 为 CPU0 请求字段，256 无效。必须核对 FLMHPlatformDiag.package_epp_mask，委托包控制的核不能据此推断有效 EPP。
 
 ## 一分钟回滚操作
 

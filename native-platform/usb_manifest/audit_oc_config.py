@@ -15,7 +15,7 @@ if __name__ == "__main__":
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acpi.verify_minimal_set import REQUIRED, ROLLBACK
 from usb_manifest.stage_tier3_usb import WARNING
-from usb_manifest.verify_stack_bundle import PACKAGES, require
+from usb_manifest.verify_stack_bundle import PACKAGES, diagnostic_keys, require
 
 KEEP = {"IntelXe": "io.github.yusufklncc.IntelXe", "IntelXeFB": "io.github.yusufklncc.IntelXeFB",
         "FLMHPlatform": "com.flmh.FLMHPlatform"}
@@ -59,6 +59,10 @@ def review(stage, tier):
     require(plan["tier"] == tier and set(plan["kernel_enable"]) == expected and
             set(plan["acpi_enable"]) == TABLES and set(plan["acpi_disable"]) == OFF,
             "分档清单不一致")
+    for item in expected:
+        name = f"Kexts/{item}/Contents/MacOS/{Path(item).stem}"
+        require(name in sums, "未校验 "+name)
+        diagnostic_keys(stage/name)
     return plan, sums
 
 
@@ -132,6 +136,15 @@ def audit(tier, config, root, stage, checks):
     checks.append((True, f"Tier {tier} 审查包 SHA-256"))
     require(config.is_file(), f"缺少文件 {config}")
     oc = plistlib.loads(config.read_bytes())
+    if tier >= 2:
+        apple = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+        for guid, values in oc.get("NVRAM", {}).get("Add", {}).items():
+            if guid.upper() == apple:
+                args = values.get("boot-args", "")
+                require(isinstance(args, str), "boot-args 格式错误")
+                conflicts = [arg for arg in args.split() if arg.split("=")[0].lower()
+                             in ("-flmhpm", "flmhpmepp", "flmhpmeppbat")]
+                checks.append((not conflicts, "旧平台 boot-args " + " ".join(conflicts)))
     acpi = enabled(oc, "ACPI", "Path")
     for name in sorted(TABLES):
         try:

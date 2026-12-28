@@ -5,30 +5,6 @@ using namespace flmh;
 void simulateService();
 int main() {
     simulateService();
-    Policy p;
-    constexpr Topology board{4,8,16};
-    assert(!p.select(Profile::AC,0,255) && !p.rollback());
-    assert(!p.wake({5,8,16},true) && !p.wake({4,7,16},true));
-    assert(!p.wake({4,8,15},true) && !p.wake(board,false));
-    assert(p.wake(board,true) && p.epp()==48);
-    assert(p.select(Profile::Battery,128,128) && p.epp()==128);
-    assert(!p.select(Profile::Interactive,33,255));
-    assert(!p.select(Profile::AC,0,256));
-    assert(!p.select(Profile::AC,50,20));
-    assert(!p.select(static_cast<Profile>(99),0,255) && p.epp()==128);
-    assert(p.rollback() && p.epp()==48 && !p.rollback());
-    for (int i=0; i<100; ++i) {
-        assert(p.select(Profile::Interactive,0,255) && p.epp()==32);
-        assert(p.select(Profile::Battery,0,255));
-        assert(p.rollback() && p.epp()==32);
-        assert(p.select(Profile::AC,0,255));
-        p.sleep();
-        p.sleep();
-        assert(p.epp()==Policy::invalid && !p.rollback());
-        assert(!p.select(Profile::Battery,0,255));
-        assert(!p.wake(board,false) && p.epp()==Policy::invalid);
-        assert(p.wake(board,true) && p.epp()==48 && !p.rollback());
-    }
 }
 
 #include "FLMHPlatformNative.cpp"
@@ -96,7 +72,6 @@ void simulateService() {
     FLMHPlatformNative cold;
     auto &d=static_cast<IOService &>(cold).diag;
     auto notify=[&]{ cold.message(kIOMessageServicePropertyChange,&board,nullptr); };
-    cold.backend.writable=false; // Actual 25G342 KPI constraints.
     board.known=false;
     cold.delay=true;
     assert(cold.start(&board) && !cold.valid && cold.busy);
@@ -111,7 +86,7 @@ void simulateService() {
     for (unsigned reg:{enable,capabilities,request}) {
         cold.backend.failRead=reg;
         notify();
-        assert(!cold.valid && d.at("epp_after")==256 && !cold.backend.writes);
+        assert(!cold.valid && d.at("epp_after")==256);
     }
     cold.backend.failRead=0;
     cold.backend.caps=~0ULL;
@@ -124,15 +99,16 @@ void simulateService() {
     cold.backend.values[0]=Intel::initial(0);
     cold.backend.status=~0ULL;
     notify();
-    assert(d.at("pkg_temp_c")==256 && (d.at("failure")&15)==Hardware<Intel>::ReadOnly);
+    assert(d.at("pkg_temp_c")==256 && (d.at("failure")&PlatformDiag::Thermal));
     cold.backend.status=0x00190000;
+    board.ac.value=!board.ac.value;
     cold.drain();
     cold.delay=false;
     notify();
     assert(d.at("pkg_temp_c")==85 && d.at("epp_before")==80 && d.at("epp_after")==80);
     unsigned count=cold.publications;
     for (int i=0;i<100;++i) notify();
-    assert(count==cold.publications && !cold.backend.writes);
+    assert(count==cold.publications);
     for (unsigned i=0;i<100;++i) {
         cold.setPowerState(0,&cold);
         cold.setPowerState(0,&cold);
@@ -154,7 +130,7 @@ void simulateService() {
     assert(d.at("failure")==PlatformDiag::BacklightRestore);
     cold.setPowerState(0,&cold);
     cold.setPowerState(1,&cold);
-    assert(cold.valid && !d.at("failure") && !cold.backend.writes);
+    assert(cold.valid && !d.at("failure"));
     cold.delay=true;
     notify();
     Acpi::hold=true;
@@ -167,7 +143,7 @@ void simulateService() {
     assert(!cold.busy && d.at("step")==PlatformDiag::Stop && !d.at("acpi_fan_ok"));
     cold.free();
     failed.free();
-    assert(service.start(&board) && service.valid && service.appliedValue==48);
+    assert(service.start(&board) && service.valid && service.observedValue==80);
     assert(service.thermalDelta==25);
     assert(service.setLevel(2)==0 && service.setLevel(3)==kIOReturnBadArgument);
     assert(service.setPowerState(2,&service)==kIOReturnBadArgument);
@@ -175,16 +151,13 @@ void simulateService() {
     auto update=[&]{ service.message(kIOPMMessageBatteryStatusHasChanged,&board,nullptr); };
     board.ac.value=false;
     update();
-    assert(service.appliedValue==128);
+    assert(service.observedValue==80);
     board.known=false;
     update();
-    assert(!service.valid && !service.pending);
-    board.known=board.ac.value=service.interactive=true;
+    assert(!service.valid);
+    board.known=board.ac.value=true;
     update();
-    assert(service.appliedValue==32);
-    service.interactive=false;
-    update();
-    assert(service.appliedValue==48);
+    assert(service.observedValue==80);
     for (unsigned i=0;i<100;++i) {
         assert(service.setPowerState(0,&service)==0 && !service.valid);
         assert(service.setLevel(1)!=0);
@@ -192,68 +165,55 @@ void simulateService() {
         update();
         assert(!service.valid);
         assert(service.setPowerState(1,&service)==0 && service.valid);
-        assert(service.appliedValue==(i%2 ? 48u : 128u));
+        assert(service.observedValue==80);
     }
     std::thread notifications([&]{ for (int i=0;i<100;++i) update(); });
     for (int i=0;i<100;++i) service.setPowerState(i%2,&service);
     notifications.join();
     service.systemWillShutdown(0);
     update();
-    assert(!service.valid && !service.pending);
+    assert(!service.valid);
     service.stop(&board);
     service.free();
     Intel io;
     Hardware<Intel> h(io);
     for (unsigned leaf:{0u,1u,6u,7u,26u,31u,0x80000003u}) {
         io.badLeaf=leaf;
-        assert(!h.apply(Profile::AC) && !io.writes);
+        assert(!h.sample());
     }
     io.badLeaf=99;
     for (unsigned n:{15u,17u}) {
         io.count=n;
-        assert(!h.apply(Profile::AC) && !io.writes);
+        assert(!h.sample());
     }
     io.count=16;
     io.duplicate=2;
-    assert(!h.apply(Profile::AC) && !io.writes);
+    assert(!h.sample());
     io.duplicate=99;
     for (unsigned reg:{enable,capabilities,request}) {
         io.failRead=reg;
-        assert(!h.apply(Profile::AC) && !io.writes);
+        assert(!h.sample());
     }
     io.failRead=0;
     io.disabled=4;
-    assert(!h.apply(Profile::AC) && !io.writes);
+    assert(!h.sample());
     io.disabled=99;
     io.values[5]=1ULL<<42;
-    assert(!h.apply(Profile::AC) && !io.writes);
+    assert(h.sample() && h.delegatedMask==32);
     io.values[5]=Intel::initial(5);
-    auto restored=[&]{
-        assert(!h.pending());
-        for (unsigned i=0;i<16;++i) assert(io.values[i]==Intel::initial(i));
-    };
     for (unsigned i=0;i<16;++i) {
-        io.fault=i;
-        assert(!h.apply(Profile::AC));
-        restored();
-        io.badWrite=i;
-        assert(!h.apply(Profile::Battery));
-        restored();
+        io.badCpu=i;
+        io.failRead=request;
+        assert(!h.sample() && h.after==invalidEpp);
+        io.failRead=0;
+        assert(h.sample() && h.after==80 && h.before==h.after);
+        assert(io.values[i]==Intel::initial(i));
     }
     io.badCpu=0;
     io.failRead=thermal;
-    assert(h.apply(Profile::AC) && h.delta==Policy::invalid);
+    assert(h.sample() && h.delta==invalidEpp);
     io.failRead=0;
-    assert(h.apply(Profile::Battery) && h.delta==25 && h.measured.valid());
-    for (unsigned i=0;i<16;++i) assert((io.values[i]&mask)==(128ULL<<24));
-    io.disabled=5;
-    assert(!h.apply(Profile::AC) && h.pending());
-    io.disabled=99;
-    assert(h.restore());
-    restored();
-    assert(h.apply(Profile::Interactive));
-    io.values[2]^=8;
-    assert(h.restore() && io.values[2]==(Intel::initial(2)^8));
+    assert(h.sample() && h.delta==25 && h.measured.valid());
 #else
     assert(!service.start(&board));
 #endif

@@ -1,8 +1,10 @@
-# FLMH 整机审计与 Phase D5 隔离实验 · Stage 3h / 4f / 5d / 6d
+# FLMH 整机审计与 Phase D6 隔离实验 · Stage 3h / 4f / 5d / 6d
 
 在仓库根执行 `native-platform/scripts/run_platform_audit.sh`。依赖本机 Python 3、Xcode 命令行工具及 FLMH 只读 sysctl。每次打印私有目录 `/tmp/native-platform-audit/run.XXXXXXXX`。先取 counters，再跑遗留资产门禁和离线测试，随后生成 power.json、hardware.json、ledger.json。两次 IORegistry 枚举有时间差，热插拔时重采。原始注册表不落盘。报告含本机设备和阻睡进程名，分享前脱敏。无需提权，不触发睡眠、不启停音频流、不部署。MIT 许可。
 
-## Phase D5 · 重建审查包与核对独立测试盘
+[25G342 原生电源与调度实证](docs/NATIVE_POWER_SCHED_25G342.md) 记录 KDK、实机观测、历史基线和未证实项。
+
+## Phase D6 · 重建审查包与核对独立测试盘
 
 在仓库根运行，需 25G342 x86_64、匹配 KDK、Xcode 和 iasl。重启后按需选一条。
 
@@ -12,6 +14,8 @@ native-platform/scripts/stage_all_tiers.sh --tier 2
 native-platform/scripts/stage_all_tiers.sh --tier 3
 native-platform/scripts/stage_all_tiers.sh --tier all
 ```
+
+已完成各模块构建时可用 `stage_all_tiers.sh --assemble-only --tier all` 复用现有隔离包，保留签名、ABI、诊断键和 SHA-256 检查。该模式不保证包与当前源码同版。总检同时复核已发布的 Tier 树，旧包不一致会失败。Tier 2/3 配置审计拒绝 Apple NVRAM Add 里残留的 -flmhpm、flmhpmepp、flmhpmeppbat，无法据此判断实际启动参数。
 
 数字仅总装所选档，`all` 共享各模块构建并依次总装三档。Tier 1 重建输入，Tier 2 增加平台，Tier 3 再构建图形及离线媒体，关闭 XE_METAL_LIVE。输入、平台和图形的默认包保持 START=0，START=1 仅进入独立的 `-isolated` 目录。总装输出到 `/tmp/native-tierN-usb-stage/`。命令失败即停止，旧包可能仍在。仅在成功后按对应审查单手动核对测试盘。脚本不提权、不查找或挂载卷、不写 EFI。
 
@@ -46,7 +50,7 @@ Tier 1 开机进桌面后在仓库根执行下列命令。无需提权，终端�
 python3 -B -Werror native-platform/acceptance/verify_tier1_live.py
 ```
 
-- `PASS` 返回 0，`FAIL` 返回 1，检出旧输入包优先返回 `LEGACY_BOOT_DETECTED` 和 2。双驱也算残留。检查同一 LPSS 链的 1452:641、Apple 接管、11760×6959、Feature 描述符和错误字段。下游属性不能证明每笔总线事务成功。
+- `PASS` 返回 0，`FAIL` 返回 1，检出旧输入包优先返回 `LEGACY_BOOT_DETECTED` 和 2。双驱也算残留。要求同一链的 FLMHDiag 已 streaming，FLMHStats 有 Feature 协商、打字抑制与超时计数，无解码和投递失败。检查同一 LPSS 链的 1452:641、Apple 接管、11760×6959、Feature 描述符和错误字段。下游属性不能证明每笔总线事务成功。
 - 逐个按下、松开 Fn 组合后重跑，附操作顺序回传 FLMHUnknownScans。累计数后是最近 32 项，按时间还原，保留 E0 和断码。已映射键和独立 EC 事件不会入环。未知码本身不判失败。
 - 电池、USB、内屏、音频节点只能证明枚举，不能确认加载了哪四张表。图形要求现役双包与服务同时在线。比较至少 2 秒内的故障、复位、看门狗计数与分发掩码，缺失或变化均失败。不能排除采样前的故障或同一掩码位重复触发。
 - Tier 2 只读使用 `/tmp/native-platform-usb-stage-isolated/`。缺包时另行运行 `FLMH_STAGE_ALLOW_START=1 native-platform/flmh-trim/build.sh`。总装器复用四表及双输入核验，另查平台签名、匹配表、START=1 指令与 KDK ABI。审阅 `/tmp/native-tier2-usb-stage/` 下的 TIER2_MANIFEST.json、TIER2_OPENCORE_CHANGES.md 和 SHA256SUMS。按审查单核对旧平台停用、BTMP 缺失、双风扇、背光和 EPP。默认 START=0 包保持独立。
@@ -60,8 +64,8 @@ python3 -B -Werror native-platform/acceptance/verify_tier2_live.py
 python3 -B -Werror native-platform/acceptance/verify_tier3_live.py
 ```
 
-- Tier 2 复查 Tier 1 输入、核心设备与现役图形，禁止旧平台及 VoodooGPIO 并存。隔离版新发布 CPUIDPCores、CPUIDECores、CPUIDThreads、HWPVerified、ExternalConnected。核对 4P+8E/16T、供电提供者与 EPP（交流 48、交流交互 32、电池 128）。这是驱动最近一次逐核读回和目标比对结果，不能区分 E 与 LP-E。PackageThermalDelta 是距 TCC 的温差。四表无 BTMP 时电池温度缺失或 0xffffffff 标为 `expected_absent_without_btmp`。分别在背光 0/1/2、插拔电源、睡醒后重跑，单次快照只检查当前档。
-- Tier 3 沿用输入和平台检查，要求旧图形退场。两个服务都发布 XeCounters，报告中帧缓冲组标为 FbCounters。检查各九项齐全及累计故障为零。只读探针用 clang 在临时目录编译，核对内屏挂接、CoreGraphics 2880×1920、120±0.1 Hz、RGB/BGR 10-bit 编码及默认 Metal 设备 registryID 与 XeGraphics 一致。不提交工作负载。快照不能证明物理链路色深、计数器事件覆盖、Metal 渲染或 VideoToolbox 硬解。
+- Tier 2 复查 Tier 1 输入、核心设备与现役图形，禁止旧平台及 VoodooGPIO 并存。隔离版新发布 CPUIDPCores、CPUIDECores、CPUIDThreads、HWPVerified、ExternalConnected。核对 4P+8E/16T、供电提供者、ObservedEPP 和必需的 FLMHPlatformDiag。只读探测全核 HWP，不能区分 E 与 LP-E。PackageThermalDelta 是距 TCC 的温差。四表无 BTMP 时电池温度缺失或 0xffffffff 标为 `expected_absent_without_btmp`。分别在背光 0/1/2、插拔电源、睡醒后重跑，单次快照只检查当前档。
+- Tier 3 沿用输入和平台检查，要求旧图形退场。要求服务自身的 XeGraphicsDiag 与 XeFramebufferDiag 处于在线或成功恢复状态，核对双域握手、IRQ、GOP、绑定与 VBL。两个服务都发布 XeCounters，报告中帧缓冲组标为 FbCounters。检查各九项齐全及累计故障为零。只读探针用 clang 在临时目录编译，核对内屏挂接、CoreGraphics 2880×1920、120±0.1 Hz、RGB/BGR 10-bit 编码及默认 Metal 设备 registryID 与 XeGraphics 一致。不提交工作负载。快照不能证明物理链路色深、计数器事件覆盖、Metal 渲染或 VideoToolbox 硬解。
 - 在仓库根运行 `python3 -B -Werror -m unittest discover -s native-platform`。总装夹具替代签名、ABI 和编译步骤，只验证组装流程与拒绝条件。
 
 ## Tier 3 离线总装
@@ -107,24 +111,24 @@ native-platform/scripts/verify_native_all.sh
 | FLMH_NATIVE_ALLOW_START | x86_64 MH_KEXT_BUNDLE 导入匹配 | 主类虚表重定位槽 / 纯虚引用 | ASan + UBSan、独立 TSan | leaks |
 |---|---:|---:|---|---|
 | 0 默认拒绝 | 288/288 | 266 / 0 | 通过 | 0 字节 |
-| 1 隔离实验 | 315/315 | 266 / 0 | 通过 | 0 字节 |
+| 1 隔离实验 | 314/314 | 266 / 0 | 通过 | 0 字节 |
 
 每次用 Xcode SDK 内核头及 `-Wall -Wextra -Werror` 构建、临时签名并严格验证两个模式。默认只发布到 `/tmp/native-platform-usb-stage/`。显式指定 `FLMH_STAGE_ALLOW_START=1` 只更新 `/tmp/native-platform-usb-stage-isolated/`。各自含 REVIEW.txt 和 SHA256SUMS，既有目录留存备份。总检只接收默认包，复查拒绝启动桩和无 WRMSR。禁止据此部署。
 
 默认 KDK 为 `/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk`，可用 `FLMH_OFFLINE_KDK` 指向同构副本。内核符号须同时属于 kernel 导出与声明的 KPI 集合，ACPI 符号另查 IOACPIFamily 1.4 导出。逐槽比对 KDK IOService 方法、派生类覆盖和重定位，检查纯虚引用。实验包额外依赖 `com.apple.kpi.unsupported` 的 cpu_number、mp_rendezvous_no_intrs 和 rdmsr_carefully。离线检查不能证明系统信任或运行时 ABI。
 
 - 独立匹配类别绑定 IOPMPowerSource，要求 Manufacturer=HUAWEI、DeviceName=FLMH-BAT。只读采样确认本机这两个字段和 ExternalConnected，原始 CPUID 单核样本签名为 0xA06A4。逐核要求 GenuineIntel、06_AA、125H 品牌、混合核心及 HWP/EPP 特性。用 1AH 核类型与 1FH SMT 层、x2APIC ID 校验 4 对 P 线程和 8 个单线程 E 类核。0x20 本身无法区分 LP-E，仍需实机核对固件拓扑。
-- 启动、供电切换、唤醒时逐核检查 0x770、0x771 与 0x774。25G342 的 kernel 含 wrmsr_carefully，但 KPI 和 BootKC 未向此驱动提供该写接口。两个产物都禁止裸 RDMSR/WRMSR，隔离包只用 rdmsr_carefully。只有全部逻辑核读回目标值才置 PolicyValid。AppliedEPP 目标为交流 48、交流交互 32、电池 128，256 无效。偏离目标时无法自动写回，Tier 2 应判失败。写入、非 EPP 位保留及回滚只在主机替身中演练。
+- 启动、供电切换、唤醒时逐核检查 0x770、0x771 与 0x774。25G342 的 kernel 含 wrmsr_carefully，但 KPI 和 BootKC 未向此驱动提供该写接口。两个产物都禁止裸 RDMSR/WRMSR，隔离包只用 rdmsr_carefully。HWPVerified 表示拓扑和逐核读取成功。ObservedEPP 为逻辑 CPU 0 的请求字段，256 无效。驱动和模拟后端都不提供 MSR 写接口。
 - 供电或设备标识晚到时等待通知重新检查，不阻塞匹配。独立线程合并采样，睡眠与停止使旧结果失效。线程退出时释放服务引用。系统同步 AML 接口没有可取消的超时参数，返回超时后本批停止求值。若固件永不返回，线程及其服务引用仍会保留。背光请求与采样互斥。
 
 ### Tier 2 冷启诊断
 
 运行 `ioreg -r -n FLMHPlatformNative -lw0`。在服务存续期间，`FLMHPlatformDiag` 整体替换，内容相同时复用。服务匹配失败或卸载后该节点不可见。供电、睡醒和键盘操作后读取，采样未完成时稍后复核。
 
-- `step` 依次为 1 启动、2 供电通知、3 睡眠、4 唤醒、5 背光、6 停止、7 启动失败。`wake_count` 只计睡到醒。`ac_power` 取 0 电池、1 交流、2 未知。`interactive` 是当前生效的交互目标。
-- `cpuid_model` 为 0xaa，`core_topology` 从高至低按字节打包 P、E、线程数，预期 0x040810。`hwp_enabled` 要求全核 PM_ENABLE 确认。`epp_before/after` 取逻辑 CPU 0，逐核结论见 HWPVerified。`pkg_temp_c` 取 0x1a2[23:16] 减 0x1b1[22:16]，仅为寄存器估算，EPP 和温度未知为 256。睡眠或供电未知时保留最近探测值。
+- `step` 依次为 1 启动、2 供电通知、3 睡眠、4 唤醒、5 背光、6 停止、7 启动失败。`wake_count` 只计睡到醒。`ac_power` 取 0 电池、1 交流、2 未知。`package_epp_mask` 的位 i 表示 CPU i 委托包控制 EPP。
+- `cpuid_model` 为 0xaa，`core_topology` 从高至低按字节打包 P、E、线程数，预期 0x040810。`hwp_enabled` 要求全核 PM_ENABLE 确认。`epp_before/after` 来自逻辑 CPU 0 同一次读取，逐核结论见 HWPVerified。`pkg_temp_c` 取 0x1a2[23:16] 减 0x1b1[22:16]，仅为寄存器估算，EPP 和温度未知为 256。睡眠或供电未知时保留最近探测值。
 - `acpi_temp_ok/acpi_fan_ok/acpi_kbd_bl_ok` 分别表示电池温度、双风扇和背光读数有效。`kbd_bl_level` 未知为 0xffffffff。`acpi_error` 按位记录缺设备或方法 1、响应类型或长度错误 2、超时 4、传输失败 8。
-- `failure` 低四位为 0 正常、1 身份或拓扑、2 HWP 探测、3 只读且目标不符、4 写失败、5 恢复失败。附加位为 16 供电未知、32 电池温度缺失、64 风扇异常、128 背光异常、256 背光恢复失败、512 启动失败、1024 等待首次采样、2048 包温度无效。`last_failure` 保存最近非等待故障。四表缺 BTMP 可接受单独的 32，错类型和超时仍阻断验收。
+- `failure` 低四位为 0 正常、1 身份或拓扑、2 HWP 探测。附加位为 16 供电未知、32 电池温度缺失、64 风扇异常、128 背光异常、256 背光恢复失败、512 启动失败、1024 等待首次采样、2048 包温度无效。`last_failure` 保存最近非等待故障。四表缺 BTMP 可接受单独的 32，错类型和超时仍阻断验收。
 
 ### 深睡观察和隔离准入
 

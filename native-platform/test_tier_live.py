@@ -27,7 +27,23 @@ class TierLive(unittest.TestCase):
                          IORegistryEntryName="PS2K", compatible=b"PNP0303\0")
         self.root = node("root", node("FLMHLpss", self.pad), self.port, node("IntelXe"),
                          node("IntelXeFramebuffer"), *(node(k) for k in sorted(live.CORE)))
+        self.diag = dict(step="streaming", failure="", hid_state=2, reset_done=1,
+                         hid_desc_ok=1, power_state=2, i2c_last_result=0)
+        self.root["IORegistryEntryChildren"][0]["FLMHDiag"] = self.diag
+        self.pad["FLMHStats"] = dict(feature_set_count=1, feature_get_count=2, input_frames_sent=0,
+                                     input_frames_failed=0, raw_active_frames=0, nonempty_frames=0,
+                                     decode_fail_frames=0, typing_suppressed_frames=0, timeout_releases=0)
         self.gpu = dict.fromkeys(live.COUNTERS, 0)
+
+    def test_input_snapshots(self):
+        for key, bad in (("step", "retry"), ("failure", "timeout"), ("reset_done", True)):
+            with patch.dict(self.diag, {key: bad}):
+                self.assertFalse(self.report()["checks"]["FLMHDiag"]["ok"])
+        for key, bad in (("input_frames_failed", 1), ("decode_fail_frames", 1), ("timeout_releases", -1)):
+            with patch.dict(self.pad["FLMHStats"], {key: bad}):
+                self.assertFalse(self.report()["checks"]["FLMHStats"]["ok"])
+        self.pad.pop("FLMHStats")
+        self.assertEqual(self.report()["status"], "FAIL")
 
     def report(self, **changes):
         return live.evaluate(self.loaded, self.root, self.gpu, dict(self.gpu, **changes))

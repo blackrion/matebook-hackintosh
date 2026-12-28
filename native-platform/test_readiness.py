@@ -55,6 +55,15 @@ class Minimal(unittest.TestCase):
 
 
 class Staging(unittest.TestCase):
+    def test_isolated_diagnostic_keys(self):
+        for image, keys in stack.DIAGNOSTICS.items():
+            exe = self.root/image
+            exe.write_bytes(b"\0".join(k.encode() for k in keys))
+            with self.assertRaisesRegex(ValueError, keys[-1]):
+                stack.diagnostic_keys(exe)
+            exe.write_bytes(exe.read_bytes()+b"\0")
+            self.assertEqual(stack.diagnostic_keys(exe), keys)
+
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
@@ -129,6 +138,17 @@ class Staging(unittest.TestCase):
         path.symlink_to(self.sums)
         with self.assertRaises(ValueError):
             stack.manifest(self.root, "input")
+
+    def test_xe_graphics_match_and_boot_scope(self):
+        import plistlib
+        info = plistlib.loads((Path(__file__).resolve().parents[1]/"native-kext/XeGraphics/Info.plist").read_bytes())
+        with patch.object(stack, "libraries", return_value=info["OSBundleLibraries"]):
+            stack.metadata("XeGraphics.kext", info, set(), set())
+            with self.assertRaisesRegex(ValueError, "SystemKC"):
+                stack.metadata("XeGraphics.kext", dict(info, OSBundleRequired="Root"), set(), set())
+            info["IOKitPersonalities"]["XeGraphics"].pop("IOPropertyMatch")
+            with self.assertRaisesRegex(ValueError, "match"):
+                stack.metadata("XeGraphics.kext", info, set(), set())
 
     def test_identity_legacy_and_matching(self):
         info = dict(CFBundleIdentifier="org.hacktion.XeVADriver", CFBundleExecutable="XeVADriver",

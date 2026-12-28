@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from usb_manifest import audit_oc_config as oc
+from usb_manifest.verify_stack_bundle import DIAGNOSTICS
 
 BASE = Path(__file__).resolve().parent
 
@@ -23,7 +24,7 @@ def bundle(root, name, ident, deps=()):
     stem = Path(name).stem
     path = root/"Kexts"/name/"Contents"
     (path/"MacOS").mkdir(parents=True)
-    (path/"MacOS"/stem).write_bytes(stem.encode())
+    (path/"MacOS"/stem).write_bytes(stem.encode()+b"".join(k.encode()+b"\0" for k in DIAGNOSTICS.get(stem, ())))
     (path/"Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier=ident,
         CFBundleExecutable=stem, OSBundleLibraries=dict.fromkeys(deps, "1.0"))))
     return dict(Enabled=True, BundlePath=name, Arch="x86_64", PlistPath="Contents/Info.plist",
@@ -60,9 +61,10 @@ class Config(unittest.TestCase):
         self.tables.append(dict(Path="SSDT-BTMP.aml", Enabled=False))
         self.rows.append(dict(BundlePath="VoodooI2C.kext", Enabled=False))
 
-    def check(self, error=None):
+    def check(self, error=None, args=""):
         config = self.efi/"config.plist"
-        config.write_bytes(plistlib.dumps(dict(ACPI=dict(Add=self.tables), Kernel=dict(Add=self.rows)),
+        config.write_bytes(plistlib.dumps(dict(ACPI=dict(Add=self.tables), Kernel=dict(Add=self.rows),
+            NVRAM=dict(Add={"7C436110-AB2A-4BBB-A880-FE41995C9F82": {"boot-args": args}})),
                                           fmt=plistlib.FMT_BINARY if self.tier == 2 else plistlib.FMT_XML))
         before = snapshot(self.root)
         result = subprocess.run([sys.executable, "-B", "-Werror", oc.__file__, "--tier", str(self.tier),
@@ -83,6 +85,13 @@ class Config(unittest.TestCase):
             with self.subTest(tier=tier):
                 self.fixture(tier)
                 self.check()
+
+    def test_old_epp_args(self):
+        self.fixture(1)
+        self.check(args="-flmhpm flmhpmepp=48")
+        for tier in (2, 3):
+            self.fixture(tier)
+            self.check("旧平台 boot-args", "debug=0x100 flmhpmeppbat=128")
 
     def test_conflicts(self):
         for tier, name in [(1, "VoodooI2C"), (1, "Foo.kext/Contents/PlugIns/VoodooInput"),
@@ -166,6 +175,9 @@ class Stage(unittest.TestCase):
             (root/"native-platform/usb_manifest").mkdir()
             for n in (1, 2, 3):
                 (root/f"native-platform/usb_manifest/stage_tier{n}_usb.py").write_text(f"print({n})")
+            assembled = subprocess.run(["bash", script, "--assemble-only", "--tier", "all"],
+                                       capture_output=True, text=True, check=True)
+            self.assertEqual(assembled.stdout.splitlines(), ["1", "2", "3"])
             inputs = ["stage_usb_input.sh 0::", "stage_usb_input.sh 1::"]
             platform = ["build.sh 0::", "build.sh 1::"]
             graphics = ["verify_abi_and_build.sh ::0", "stage_usb_package.sh :0:",

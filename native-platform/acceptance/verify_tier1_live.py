@@ -68,12 +68,14 @@ def evaluate(loaded, root, before, after):
     legacy = sorted(b for b in bundles if LEGACY.search(b))
     classes = set()
     surfaces = []
+    inputs = []
     keyboards = []
     for path in walk(root):
         names = tuple(n.get("IOObjectClass") for n in path)
         classes.add(names[-1])
         if names[-5:] == ("FLMHLpss", "FLMHTouchpad", "IOHIDInterface",
                           "AppleMultitouchTrackpadHIDEventDriver", "AppleMultitouchDevice"):
+            inputs.append((path[-5].get("FLMHDiag"), path[-4].get("FLMHStats")))
             interface, _, device = path[-3:]
             surfaces.append(dict(vendor=interface.get("VendorID"), product=interface.get("ProductID"),
                                  width=device.get("Sensor Surface Width"), height=device.get("Sensor Surface Height"),
@@ -95,6 +97,21 @@ def evaluate(loaded, root, before, after):
                                                 multitouch_id=339738624, feature_mismatch=[])],
           "检查 LPSS/GPIO 独占、RESET、Feature 3/5 和 Apple MT2 接管链。", loaded=pad,
           surfaces=surfaces, feature_evidence="下游枚举及传感器属性，仅间接证据")
+    diag, stats = inputs[0] if len(inputs) == 1 else (None, None)
+    def counters(record, keys):
+        return isinstance(record, dict) and all(type(record.get(k)) is int and
+                                                0 <= record[k] < 2**64 for k in keys.split())
+    check("FLMHDiag", counters(diag, "hid_state reset_done hid_desc_ok i2c_last_result power_state") and
+          diag.get("step") == "streaming" and diag.get("failure") == "" and
+          diag["hid_state"] == diag["power_state"] == 2 and diag["i2c_last_result"] == 0 and
+          diag["reset_done"] == diag["hid_desc_ok"] == 1,
+          "检查 LPSS 启动、描述符和 RESET。", snapshot=diag)
+    check("FLMHStats", counters(stats, "feature_set_count feature_get_count input_frames_sent "
+          "input_frames_failed raw_active_frames nonempty_frames decode_fail_frames "
+          "typing_suppressed_frames timeout_releases") and
+          min(stats["feature_set_count"], stats["feature_get_count"]) > 0 and
+          stats["input_frames_failed"] == stats["decode_fail_frames"] == 0,
+          "检查 Feature 协商、解码和投递。", snapshot=stats)
     keyboard = "org.hacktion.FLMHKeyboard" in bundles
     check("keyboard", keyboard and ring is not None, "检查 PS2VIS、PS2K/PNP0303、Set1 提供者及诊断环。",
           loaded=keyboard, bound=len(keyboards), FLMHUnknownScans=ring)

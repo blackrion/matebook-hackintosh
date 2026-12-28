@@ -12,7 +12,7 @@ from xml.parsers.expat import ExpatError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from usb_manifest import stage_tier1_usb as tier1, stage_tier2_usb as tier2
-from usb_manifest.verify_stack_bundle import KDK, PACKAGES, command, inspect, locate, manifest, require
+from usb_manifest.verify_stack_bundle import IMPORT_MAPS, KDK, diagnostic_keys, PACKAGES, command, inspect, locate, manifest, require
 
 OUTPUT = Path("/tmp/native-tier3-usb-stage")
 GRAPHICS = Path("/tmp/native-kext-usb-stage-isolated")
@@ -29,6 +29,7 @@ def verify_graphics(folder):
         bundle = folder/item
         command("codesign", "--verify", "--strict", bundle)
         exe = bundle/"Contents/MacOS"/bundle.stem
+        diagnostic_keys(exe)
         require(command("lipo", "-archs", exe) == "x86_64", "wrong architecture "+item)
 
 
@@ -64,6 +65,8 @@ def render(plan):
   按 JSON kernel_enable 依次审查 {", ".join(plan["kernel_enable"])}。核实 XeFramebuffer 先附着。
   加载顺序不能保证服务启动顺序。用同版 ocvalidate 检查。不得降低安全策略。
 - Bundles 仅供用户态离线审阅，不放入 Kernel/Add，不安装。未验证系统发现、权限或硬解。
+- Evidence 下的两份导入表含 SystemKC 依赖，禁止按 BootKC-only 注入。Discovery 仅是离线证据。
+- 检查 XeGraphicsDiag 和 XeFramebufferDiag 的启动或恢复状态、双 GT、IRQ、GOP 和 VBL。缺失不签收。
 - 获单独授权后由机主手动选盘。开机运行 `python3 -B -Werror native-platform/acceptance/verify_tier3_live.py`。
   黑屏、输入异常、故障计数或卡死立即停止，关机拔实验盘，手动选原盘，离线恢复测试盘备份。
 """
@@ -74,6 +77,7 @@ def assemble(root):
     media = locate("media")
     plan = tier2.prepare(root)
     (root/"Bundles").mkdir()
+    (root/"Evidence").mkdir()
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         for group, source in (("kext", GRAPHICS), ("media", media)):
             digest = manifest(source, group)
@@ -87,6 +91,8 @@ def assemble(root):
                 inspect(folder, group, set(), set())
             require(manifest(folder, group) == digest, "changed during verification "+group)
             plan[group+"_manifest_sha256"] = digest
+            for file in (IMPORT_MAPS if group == "kext" else ("Discovery.md", "discovery.txt")):
+                (folder/file).rename(root/"Evidence"/file)
             for item in PACKAGES[group]:
                 if item.endswith(".kext"):
                     dest = root/"Kexts"

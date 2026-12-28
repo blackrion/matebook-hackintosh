@@ -22,6 +22,9 @@ def seal(folder):
 def fixture(folder, group, header):
     folder.mkdir(parents=True)
     (folder/"REVIEW.txt").write_text(header+"\n")
+    if group == "kext":
+        for name in stage.IMPORT_MAPS:
+            (folder/name).write_text("fixture")
     if group == "media":
         for name in MEDIA:
             (folder/name).write_text("fixture")
@@ -86,6 +89,8 @@ class Stage(unittest.TestCase):
         stage.assemble(self.out)
         plan = json.loads((self.out/"TIER3_MANIFEST.json").read_text())
         self.assertEqual(len(plan["bundle_ids"]), 7)
+        self.assertEqual({p.name for p in (self.out/"Evidence").iterdir()},
+                         {*stage.IMPORT_MAPS, "Discovery.md", "discovery.txt"})
         self.assertEqual(len(plan["kernel_enable"]), 5)
         self.assertEqual(len(plan["acpi_enable"]), 4)
         self.assertFalse(plan["live_boot_verified"])
