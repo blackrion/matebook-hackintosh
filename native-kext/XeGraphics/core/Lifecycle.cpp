@@ -128,13 +128,26 @@ bool Graphics::stop() {
     return (!safe || safe(context)) && ok;
 }
 
+// A read-only PTE alone does not prevent writes through a second VA.
+// Compare IOVAs in both registration orders, including unlisted mappings.
+bool AddressSpace::overlaps(uint64_t base,unsigned bytes,bool sealing) const {
+    for (auto &m:mappings) {
+        if (!m.size || (!sealing && m.program==profile::Data)) continue;
+        for (unsigned off=0;off<m.size;off+=PPGTT::page) {
+            auto pa=pt.entry(m.va+off)&~4095ull;
+            if (pa>=base && pa-base<bytes) return true;
+        }
+    }
+    return false;
+}
+
 bool AddressSpace::bind(uint64_t address, uint64_t backing, uint32_t bytes, uint32_t &id) {
     id = 0;
     auto m=find(0);
     if (pending || !m || !address || !backing || !bytes || bytes % PPGTT::page ||
         address % PPGTT::large || backing % PPGTT::large ||
         bytes > 32u*1024*1024 || address > PPGTT::limit-bytes ||
-        backing > PPGTT::limit-bytes) return false;
+        backing > PPGTT::limit-bytes || overlaps(backing,bytes,false)) return false;
     auto &va=m->va;
     auto &size=m->size;
     auto &handle=m->handle;
@@ -157,6 +170,11 @@ bool AddressSpace::bind(uint64_t address, uint64_t backing, uint32_t bytes, uint
 
 bool AddressSpace::importPages(uint64_t address, uint32_t bytes, void *d,
                                uint64_t (*page)(void *, unsigned), uint32_t &id) {
+    return mapPages(address,bytes,d,page,id,profile::Data);
+}
+
+bool AddressSpace::mapPages(uint64_t address,uint32_t bytes,void *d,
+                            uint64_t (*page)(void *,unsigned),uint32_t &id,profile::Program kind) {
     id = 0;
     auto m=find(0);
     if (pending || !m || !d || !page || !address || !bytes || bytes > 32u*1024*1024 ||
@@ -167,10 +185,15 @@ bool AddressSpace::importPages(uint64_t address, uint32_t bytes, void *d,
     va = address;
     while (size < bytes) {
         auto pa = page(d, size);
-        if (!pa || !pt.map(va+size, pa, PPGTT::page)) { unbind(*m); return false; }
+        if (!pa || overlaps(pa,PPGTT::page,kind!=profile::Data) || !pt.map(va+size,pa,PPGTT::page)) {
+            unbind(*m);
+            return false;
+        }
         size += PPGTT::page;
     }
     if (!session.externalMethod(6, 0, 0, handle)) { unbind(*m); return false; }
+    m->program=kind;
+    if (kind!=profile::Data) pt.protectProgram(address,bytes);
     id = uint32_t(handle);
     return true;
 }
@@ -178,13 +201,19 @@ bool AddressSpace::importPages(uint64_t address, uint32_t bytes, void *d,
 bool AddressSpace::importProgram(profile::Program kind,void *image,
                                  uint64_t (*page)(void *,unsigned),uint32_t &id) {
     id=0;
-    if (kind!=profile::Triangle && kind!=profile::VecAdd) return false;
-    unsigned bytes=kind==profile::Triangle ? 12288:4096;
-    if (!importPages(0xfe1000,bytes,image,page,id)) return false;
-    auto mapping=find(id);
-    mapping->program=kind;
-    pt.protectProgram(mapping->va,bytes);
-    return true;
+    unsigned bytes=0;
+    switch (kind) {
+    case profile::Triangle: bytes=12288; break;
+    case profile::VecAdd: bytes=4096; break;
+    case profile::RenderISA: case profile::ComputeISA: bytes=8192; break;
+    default: return false;
+    }
+    return mapPages(profile::code,bytes,image,page,id,kind);
+}
+
+bool AddressSpace::importState(uint64_t va,void *image,uint64_t (*page)(void *,unsigned),uint32_t &id) {
+    id=0;
+    return (va==0xfe3000 || va==0xfe5000) && mapPages(va,4096,image,page,id,profile::State);
 }
 
 bool AddressSpace::unbind(Mapping &m) {

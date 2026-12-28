@@ -88,17 +88,19 @@ IOReturn XeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *t) {
     xe::Flip flip{};
     if (!t || state.transaction) return kIOReturnBadArgument;
     state.resource=nullptr;
-    for (auto r:resources) if (r && ops.decode(ops.ctx,t,r,flip)) {
+    Family::Transfer transfer{};
+    for (auto r:resources) if (r && ops.decode(ops.ctx,t,r,flip,transfer)) {
         state.resource=r;
         break;
     }
-    if (!state.resource || !flip.ggtt) return kIOReturnNotReady;
+    if (!state.resource && ops.decode(ops.ctx,t,nullptr,flip,transfer)) state.resource=this;
+    if (!state.resource) return kIOReturnNotReady;
     flip.dpt=true;
     // Both Family2 completion paths pass the embedded event, never a
     // pointer decoded from a client submission (4cba2, 4d43d).
     flip.event = reinterpret_cast<uint8_t *>(t) + 0xa0;
-    if (!state.submit(t, flip)) return kIOReturnBadArgument;
-    if (ops.submit(ops.ctx, fb, flip, this, done)) return kIOReturnSuccess;
+    if (!(transfer.acquire ? state.begin(t,flip):state.submit(t,flip))) return kIOReturnBadArgument;
+    if (ops.submit(ops.ctx, fb, flip, transfer, this, done)) return kIOReturnSuccess;
     state.cancel();
     return kIOReturnNotReady;
 }

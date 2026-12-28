@@ -33,6 +33,48 @@ static void save(const char *path,size_t bytes,const char *program,unsigned span
     memset(image,0,sizeof(image));
 }
 
+static void extended(unsigned fixture) {
+    bool compute=fixture==7, ms=fixture==8;
+    nm_air_module_t a=compute ? load("build/slm_reduce.metallib","slm_reduce") :
+        load("build/msaa4x.metallib","edge_vs");
+    nm_air_module_t f={0};
+    if (!compute) f=load("build/msaa4x.metallib","edge_fs");
+    nm_va vm={0};
+    nm_range inputs,out;
+    assert(!nm_va_init(&vm,XeBase,XeRT+4*XePlane));
+    assert(!nm_va_alloc(&vm,(ms ? XeDepth+4*XePlane:XeRT)-XeData,4096,&inputs));
+    if (ms) out=(nm_range){XeBase+XeDepth,4*XePlane};
+    else assert(!nm_va_alloc(&vm,4*XePlane,4096,&out));
+    nm_pipeline pipe={0};
+    nm_bindings b={.vm=&vm,.groups={64,1,1},.vertices=3,.viewport={0,0,256,256},.scissor={0,0,256,256}};
+    if (compute) {
+        assert(!nm_link_at(&pipe,&a,NULL,NULL,false,false,64,&vm) && pipe.cs.shared_bytes);
+        b.stages[2].buffers[0]=inputs;
+        b.stages[2].buffers[2]=out;
+    } else {
+        assert(!(ms ? nm_link_msaa4(&pipe,&a,&f,NULL,&vm) :
+                      nm_link_at(&pipe,&a,&f,NULL,false,false,0,&vm)));
+        b.color_attachments[0]=(nm_image){.memory=out,.width=256,.height=256,
+            .pitch=1024,.format=NM_BGRA8,.msaa4=ms};
+        if (!ms) {
+            b.index_type=fixture==9 ? NM_U16:NM_U32;
+            b.indices=inputs;
+        }
+    }
+    size_t bytes=0;
+    nm_status result=nm_encode(&pipe,&b,image,sizeof(image),&bytes);
+    if (result) fprintf(stderr,"fixture %u: nm_encode status %d, target %#llx\n",fixture,result,out.va);
+    assert(!result && bytes && bytes<=4096);
+    char path[64];
+    snprintf(path,sizeof(path),"build/reflected%u.bin",fixture);
+    FILE *file=fopen(path,"wb");
+    assert(file && fwrite(image,1,XeRT,file)==XeRT && !fclose(file));
+    nm_pipeline_free(&pipe);
+    nm_va_destroy(&vm);
+    nm_air_module_dispose(&a);
+    if (!compute) nm_air_module_dispose(&f);
+}
+
 int main(void) {
     nm_air_module_t v=load("build/tri_render.metallib","tri_vs");
     nm_air_module_t p=load("build/tri_render.metallib","tri_fs");
@@ -51,6 +93,10 @@ int main(void) {
     save("build/vector.dw",emit_compute_batch((uint32_t *)image,&cs,BASE+VS_OFFSET,
         address(0,false,RT),address(1,false,RT),address(2,false,RT),BASE+SYNC+8,128,1,0),"build/vector.state",4096);
     save("build/copy.dw",encodeCopy(image,SIDE,false,true),NULL,0);
+    save("build/linear.dw",encodeCopy(image,32,true,false),NULL,0);
+    save("build/tiled.dw",encodeCopy(image,128,true,true),NULL,0);
+    save("build/plain.dw",encodeCopy(image,1,false,false),NULL,0);
+    for (unsigned i=7;i<=10;++i) extended(i);
     nm_render_dispose(&r);
     nm_intel_cs_binary_dispose(&cs);
     nm_air_module_dispose(&v);

@@ -21,8 +21,12 @@ struct Pipe {
         return true;
     }
     bool submit(void *t, Flip flip) {
-        if (!resource || transaction || !t || !flip.event || !flip.fence ||
-            !flip.ggtt || (flip.ggtt&4095)) return false;
+        if (!flip.ggtt || (flip.ggtt&4095)) return false;
+        return begin(t,flip);
+    }
+    // A dynamic slot is allocated under the framebuffer lock after begin.
+    bool begin(void *t, Flip flip) {
+        if (!resource || transaction || !t || !flip.event || !flip.fence) return false;
         completed = nullptr;
         transaction = t;
         pending = flip;

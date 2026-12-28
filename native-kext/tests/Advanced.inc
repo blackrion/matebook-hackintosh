@@ -21,30 +21,7 @@ static int finish(id<MTLDevice> d, id<MTLCommandBuffer> cb, BOOL live) {
     return 0;
 }
 
-static id<MTLTexture> surfaceTarget(id<MTLDevice> d, MTLTextureUsage usage) {
-    NSDictionary *props = @{
-        (id)kIOSurfaceWidth : @256,
-        (id)kIOSurfaceHeight : @256,
-        (id)kIOSurfaceBytesPerElement : @4,
-        (id)kIOSurfaceBytesPerRow : @1024,
-        (id)kIOSurfacePixelFormat : @0x42475241
-    };
-    id owner = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)props));
-    IOSurfaceRef s = (__bridge IOSurfaceRef)owner;
-    if (!s || IOSurfaceLock(s, 0, NULL)) return nil;
-    uint32_t *pixels = IOSurfaceGetBaseAddress(s);
-    for (unsigned i = 0; i < 65536; i++)
-        pixels[i] = 0xdeadbeef;
-    if (IOSurfaceUnlock(s, 0, NULL)) return nil;
-    MTLTextureDescriptor *desc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                           width:256
-                                                          height:256
-                                                       mipmapped:NO];
-    desc.storageMode = MTLStorageModeShared;
-    desc.usage = usage;
-    return [d newTextureWithDescriptor:desc iosurface:s plane:0];
-}
+
 
 static int advancedCompute(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL image) {
     NSString *name = image ? @"write_2d" : @"slm_reduce";

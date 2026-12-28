@@ -35,7 +35,9 @@ int main(int argc,char **argv) {
     layouts();
     poolLimits();
     if (getenv("XE_BATCH_FIXTURES")) { Board batchBoard; batchBoard.run(nullptr,encoded); }
+    if (getenv("XE_REFLECTED_FIXTURES")) { Board reflected; reflected.run(nullptr,reflectedBatches); }
     Board admissionBoard; admissionBoard.run(nullptr,batches);
+    Board provider; provider.run(nullptr,providerHandoff);
     Board sharedBoard; sharedBoard.run(nullptr,handoff);
     Board flips; flips.run(nullptr,isolatedFlips);
     Board multiBoard; multiBoard.run(nullptr,multi);

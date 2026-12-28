@@ -431,7 +431,7 @@ public:
     }
     xe::Transaction *transactions() const { return pipe; }
     // Serialized by the display owner with producer and IRQ callbacks.
-    bool submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard, Completion, void *, bool);
+    bool submitTransaction(xe::Flip, Family::Transfer &, Completion, void *);
     bool connectDisplay(Family &);
     using IOFramebuffer::callPlatformFunction;
     IOReturn callPlatformFunction(const char *name, bool wait, void *a, void *b, void *c, void *d) override {
@@ -633,10 +633,15 @@ static_assert(sizeof(IOFramebuffer) == 0x1d0);
 static_assert(sizeof(XeFramebuffer) == 0x350);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
-bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,
-                                      Completion callback, void *ctx, bool dpt) {
+bool XeFramebuffer::submitTransaction(xe::Flip f, Family::Transfer &transfer,
+                                      Completion callback, void *ctx) {
     Guard held(lock);
-    if (!diag.active || diag.depth!=1 || !pipe || !pipe->power.running() || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard, dpt)) return false;
+    if (!diag.active || diag.depth!=1 || !pipe || !pipe->power.running() || !callback || complete || !pipe->idle()) return false;
+    if (transfer.acquire) {
+        auto pool=transfer.acquire(transfer.provider);
+        auto &o=transfer.offer;
+        if (!pool || !pipe->importSurface(*pool,o.key,o.layout,transfer.pages,f.fence,f.guard)) return false;
+    } else if (!pipe->submitTransaction(f.fence,f.ggtt,f.guard,f.dpt)) return false;
     complete = callback;
     completionContext = ctx;
     return true;
@@ -645,9 +650,9 @@ bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t gu
 // producer/IRQ callbacks before destruction. No cross-kext vtable casts.
 bool XeFramebuffer::connectDisplay(Family &ops) {
     if (!XE_ALLOW_LIVE_HW_START || !pipe) return false;
-    ops.submit = [](void *, IOFramebuffer *fb, xe::Flip f, void *p, Completion done) {
+    ops.submit = [](void *, IOFramebuffer *fb, xe::Flip f, Family::Transfer &transfer, void *p, Completion done) {
         auto target = OSDynamicCast(XeFramebuffer, fb);
-        return target && target->submitTransaction(f.fence, f.ggtt, f.guard, done, p, f.dpt);
+        return target && target->submitTransaction(f,transfer,done,p);
     };
     ops.cancel = [](void *, IOFramebuffer *fb, void *p) {
         auto target = OSDynamicCast(XeFramebuffer, fb);

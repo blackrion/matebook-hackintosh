@@ -106,7 +106,10 @@ class AddressSpace {
     bool publish(Graphics &,uint32_t,void *,Stage,const Batch *);
     bool schedule(Graphics &,uint32_t,uint64_t);
     bool unbind(Mapping &);
+    bool overlaps(uint64_t,unsigned,bool) const;
+    bool mapPages(uint64_t,uint32_t,void *,uint64_t (*)(void *,unsigned),uint32_t &,profile::Program);
 public:
+    void *ownerTask=nullptr; // retained by the Family2 shared client
     int lane=-1;
     bool display=false, dedicated=false;
     uint64_t watchdogNS=0;
@@ -118,6 +121,7 @@ public:
     // Provider-only. The caller owns a private validated image without any
     // writable aliases until unmap. Never infer trust from a submission list.
     bool importProgram(profile::Program,void *,uint64_t (*)(void *,unsigned),uint32_t &);
+    bool importState(uint64_t,void *,uint64_t (*)(void *,unsigned),uint32_t &);
     bool remove(uint32_t id);
     bool createShmem(uint32_t bytes);
     bool notify();

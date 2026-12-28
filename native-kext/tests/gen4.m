@@ -12,8 +12,30 @@
 static __typeof__(nm_encode) *encode;
 static unsigned calls;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr,"gen4:%d %s\n",__LINE__,#x); abort(); } } while (0)
+#define CHECK(x) REQUIRE(x)
+#include "FixtureObjects.inc"
+static int finish(id<MTLDevice> device,id<MTLCommandBuffer> cb,BOOL live) {
+    (void)device; (void)live;
+    [cb commit];
+    [cb waitUntilCompleted];
+    return cb.status!=MTLCommandBufferStatusCompleted;
+}
+#include "Reflected.inc"
+
+static unsigned fixture;
+static void saveArena(const void *bytes) {
+    NSString *path=[NSString stringWithFormat:@"build/reflected%u.bin",fixture];
+    REQUIRE([[NSData dataWithBytes:bytes length:XeRT] writeToFile:path atomically:YES]);
+}
 static bool inspect(const nm_pipeline *p,const nm_bindings *b,const void *arena,
                     const XeBinding *out,unsigned count,void *depth) {
+    if (fixture) {
+        NSMutableData *mem=[NSMutableData dataWithBytes:arena length:XeRT];
+        size_t size=0;
+        REQUIRE(encode(p,b,mem.mutableBytes,XeRT,&size)==NM_OK && size && size<=4096);
+        saveArena(mem.bytes);
+        return true;
+    }
     REQUIRE(count==4 && !depth && p->reflection.colors==4 && p->reflection.attribute_mask==255);
     REQUIRE(p->reflection.stages[1].sampler_mask==15 && b->stages[1].textures[1].format==NM_R32F);
     REQUIRE(b->independent_blend && b->vertices==4 && b->strip);
@@ -39,6 +61,7 @@ static bool inspect(const nm_pipeline *p,const nm_bindings *b,const void *arena,
     const unsigned formats[]={133,199,208,132,1,2,64,0};
     for (unsigned i=0;i<8;i++)
         REQUIRE(dw[j+1+2*i]==((i<<26)|(1<<25)|(formats[i]<<16)));
+    saveArena(dw);
     nm_bindings missing=*b;
     missing.stages[1].samplers[3]=NM_UNBOUND;
     REQUIRE(encode(p,&missing,copy.mutableBytes,XeRT,&bytes)==NM_MISSING && !bytes);
@@ -122,6 +145,10 @@ int main(int argc,char **argv) {
         [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
         REQUIRE(cb.status==MTLCommandBufferStatusCompleted && calls==1);
         printf("ISA ABI %d %s reflection, 8 streams, 4 MRT, PCF and sampler DWORDs passed\n",NM_ISA_ABI,tag.UTF8String);
+        for (unsigned n=0;n<6;n++) @autoreleasepool {
+            fixture=n+1;
+            REQUIRE(!reflectedCase(d,[d newCommandQueue],n,tag,YES));
+        }
         dlclose(handle);
     }
     return 0;

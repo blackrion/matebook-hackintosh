@@ -130,7 +130,7 @@ static inline int xeSnapshotBatch(const void *args,size_t bytes,uint32_t a,uint3
 // Xe-specific inline segment, decoded only by the Xe queue override.
 // No caller-provided physical addresses, context IDs or semaphore values.
 enum { XeInlineMI=0x58454d49, XeMIRender=0, XeMICompute=1, XeMICopy=2,
-       XeMIEnd=0x05000000, XeMIStore=0x10000002, XeMIMove=0x17000003, XeMaxMIWords=128, XeMaxWords=256 };
+       XeMIEnd=0x05000000, XeMIStore=0x10000002, XeMIMove=0x17000003, XeMaxMIWords=128, XeMaxWords=384 };
 typedef struct {
     uint32_t opcode, bytes, engine, reserved;
     uint32_t words[XeMaxWords];

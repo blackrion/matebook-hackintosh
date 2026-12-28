@@ -43,3 +43,41 @@ static void poolLimits() {
     }
     assert(pool.detach());
 }
+
+#include "../XeGraphics/core/SurfaceGrant.hpp"
+static void providerHandoff(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
+    auto &display=*owner.clientSpace(0);
+    display.display=true;
+    Continuous d(b,gpu,display);
+    for (unsigned i=0;i<3;i++) assert(display.remove(d.block.group[0].ids[i]));
+    auto pool=b.boot.leaseSurfaces();
+    assert(pool && !b.boot.leaseSurfaces() && !b.boot.scanout());
+    XeSurfaceLayout layout{XeRGB10A2,1,1,2880,1920,pixelBytes,{{2880,1920,4,11520,0}}};
+    SharedTile tiles[2]{};
+    unsigned refs=0;
+    for (unsigned i=0;i<2;i++) {
+        auto &tile=tiles[i];
+        tile.pa=0x300000000ull+i*0x2000000;
+        auto lookup=[&](unsigned id,unsigned task)->SharedTile * {
+            if (task!=1 || id!=i+1) return nullptr;
+            ++refs;
+            return &tile;
+        };
+        auto drop=[&](SharedTile *t){ assert(t==&tile && refs--); };
+        assert(!authorizedSurface(2,i+1,&tile,lookup,drop));
+        assert(!authorizedSurface(1,i+1,tiles+(1-i),lookup,drop));
+        assert(authorizedSurface(1,i+1,&tile,lookup,drop) && !refs);
+        auto pages=tile.pages();
+        DptPool::Pages pin{pages.descriptor,pages.pin,pages.page,pages.drop};
+        uint64_t token=2*i+2;
+        DptPool::Key k{i+1,token-1};
+        assert(!d.pipe.importSurface(*pool,k,layout,pin,k.fence,500) && !tile.refs);
+        assert(d.pipe.importSurface(*pool,k,layout,pin,token,500) && tile.refs==1);
+        assert(d.pipe.produced(token,d.time+100));
+        b.regs[0x701ac]=b.regs[0x7019c];
+        d.blank();
+        assert(d.done==token && pool->count()==1 && tile.refs==1 && !tiles[1-i].refs);
+    }
+    assert(b.boot.handBack() && !pool->count() && !tiles[1].refs && display.close(gpu));
+    puts("task-scoped surface lookup: foreign/recycled denied, 2 provider flips, 0 pins");
+}

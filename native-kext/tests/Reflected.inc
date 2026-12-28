@@ -17,7 +17,7 @@ static id<MTLTexture> reflectedSource(id<MTLDevice> d,unsigned fixture,unsigned 
     return t;
 }
 
-static int reflectedCase(id<MTLDevice> d,id<MTLCommandQueue> q,unsigned n,NSString *tag) {
+static int reflectedCase(id<MTLDevice> d,id<MTLCommandQueue> q,unsigned n,NSString *tag,BOOL captureOnly) {
     NSString *path=n==4 ? @"/System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib" :
         n==5 ? @"/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib" : @"generic";
     id<MTLLibrary> lib=library(d,path);
@@ -50,6 +50,7 @@ static int reflectedCase(id<MTLDevice> d,id<MTLCommandQueue> q,unsigned n,NSStri
             [e setBytes:factors length:8 atIndex:30];
             [e dispatchThreadgroups:MTLSizeMake(128,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             [e endEncoding]; CHECK(!finish(d,cb,YES));
+            if (captureOnly) return 0;
             for (unsigned i=0;i<4096;i++) CHECK(((float *)out.contents)[i]==5*i+7);
             CHECK(((uint32_t *)out.contents)[4096]==0xdeadbeef);
             puts("CCS0 4096/4096 max_err=0"); return 0;
@@ -137,6 +138,7 @@ static int reflectedCase(id<MTLDevice> d,id<MTLCommandQueue> q,unsigned n,NSStri
         [e endEncoding];
     }
     CHECK(!finish(d,cb,YES));
+    if (captureOnly) return 0;
     CHECK(!IOSurfaceLock(target.iosurface,kIOSurfaceLockReadOnly,NULL));
     uint32_t *pixels=IOSurfaceGetBaseAddress(target.iosurface);
     for (unsigned i=0;i<65536;i++) {

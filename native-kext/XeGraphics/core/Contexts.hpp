@@ -16,6 +16,7 @@ public:
         const void *access[XeMaxResources]{};
         unsigned waitingOn=capacity;
         bool primaryWrite=false;
+        const void *surface=nullptr; // borrowed from the pinned Family2 resource
         Kind kind=Render;
         State state=Free;
     };

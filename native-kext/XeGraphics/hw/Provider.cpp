@@ -5,11 +5,20 @@
 #include "Reserve.hpp"
 #include "Binding.hpp"
 #include "Takeover.hpp"
+#include "ScanoutPin.hpp"
 namespace xe {
 struct Provider {
     Block pixels[3]{};
     IOAccelResource2 *displayResource[3]{};
     unsigned target=3;
+    ScanoutPin *pending=nullptr;
+    DptPool *pool=nullptr;
+    static DptPool *acquire(void *ctx) {
+        auto &p=get(ctx);
+        for (auto r:p.displayResource) if (r) return nullptr;
+        if (!p.pool) p.pool=p.owner.boot.leaseSurfaces();
+        return p.pool;
+    }
     IOFramebuffer *fb=nullptr;
     IOGraphicsAccelerator2 *gpu=nullptr;
     IORangeAllocator *ranges[2]{};
@@ -20,6 +29,7 @@ struct Provider {
     mtl::ReservationOwner owner;
     PCIBinding binding;
     ~Provider() {
+        ScanoutPin::drop(pending);
         owner.release();
         for (auto r:ranges) if (r) r->release();
         for (auto &b:pixels) delete static_cast<DMAStorage *>(b.ref);
@@ -102,14 +112,18 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     family.ctx=p;
     family.hardware=p;
     family.scanout=[](void *b){ return Provider::get(b).owner.boot.scanout(); };
-    family.stage=[](void *b,const IOMemoryDescriptor *backing,uint64_t root,uint64_t token){
+    family.stage=[](void *b,const IOMemoryDescriptor *backing,uint64_t root,uint64_t token,const Family::Offer &offer){
         auto &p=Provider::get(b);
         if (!root || !token) return uint64_t(0);
         // A timestamp for an unrelated compute buffer never authorizes a flip.
         unsigned i=0;
         while (i<3 && static_cast<DMAStorage *>(p.pixels[i].ref)->buffer!=backing) ++i;
+        ScanoutPin *next=nullptr;
+        if (i==3 && offer.key.id && offer.key.fence && offer.owner && offer.memory==backing)
+            next=new ScanoutPin(offer,token);
+        ScanoutPin::drop(__atomic_exchange_n(&p.pending,next,__ATOMIC_ACQ_REL));
         __atomic_store_n(&p.target,i,__ATOMIC_RELEASE);
-        __atomic_store_n(&p.staged,i<3 ? token:0,__ATOMIC_RELEASE);
+        __atomic_store_n(&p.staged,(i<3 || next) ? token:0,__ATOMIC_RELEASE);
         return uint64_t(1);
     };
     // 25G342 Resource2::map publishes the selected IOAccelMemory at +0x70.
@@ -133,7 +147,7 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     };
     family.framebuffer=[](void *ctx,IOFramebuffer *fb,IOAccelResource2 *r)->IOAccelSysMemory * {
         auto &p=Provider::get(ctx);
-        if (!r || fb!=p.fb) return nullptr;
+        if (!r || fb!=p.fb || p.pool) return nullptr;
         unsigned i=0;
         while (i<3 && p.displayResource[i]) ++i;
         if (i==3) return nullptr;
@@ -147,11 +161,23 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         if (p.fb==fb) for (auto &item:p.displayResource) if (item==r) item=nullptr;
     };
     family.mode=[](void *ctx,bool on){ __atomic_store_n(&Provider::get(ctx).enabled,on,__ATOMIC_RELEASE); };
-    family.decode=[](void *ctx,IOAccelDisplayPipeTransaction2 *t,void *r,Flip &f){
+    family.decode=[](void *ctx,IOAccelDisplayPipeTransaction2 *t,void *r,Flip &f,Family::Transfer &transfer){
         auto &p=Provider::get(ctx);
-        if (!t || !r || !__atomic_load_n(&p.enabled,__ATOMIC_ACQUIRE)) return false;
+        if (!t || !__atomic_load_n(&p.enabled,__ATOMIC_ACQUIRE)) return false;
         f.fence=__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE);
         auto i=__atomic_load_n(&p.target,__ATOMIC_ACQUIRE);
+        if (!r) {
+            if (i!=3 || !f.fence || f.fence<=__atomic_load_n(&p.retired,__ATOMIC_ACQUIRE)) return false;
+            for (auto item:p.displayResource) if (item) return false;
+            auto scan=__atomic_exchange_n(&p.pending,nullptr,__ATOMIC_ACQ_REL);
+            if (!scan) return false;
+            transfer.pages={scan,ScanoutPin::pin,ScanoutPin::page,ScanoutPin::drop};
+            if (scan->fence!=f.fence || f.fence!=__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE)) return false;
+            transfer.offer=scan->offer;
+            transfer.provider=ctx;
+            transfer.acquire=Provider::acquire;
+            return true;
+        }
         if (i>=3 || p.displayResource[i]!=r) return false;
         f.ggtt=p.owner.boot.scanout(i);
         return f.ggtt && f.fence && f.fence>__atomic_load_n(&p.retired,__ATOMIC_ACQUIRE) &&

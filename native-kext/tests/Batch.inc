@@ -276,3 +276,130 @@ static void encoded(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
     assert(foreign.close(gpu) && foreign.tables()==1);
     printf("XeMTLDriver -> GuC 3/3, %u/%u invalid packets rejected before publication\n",rejected,rejected);
 }
+
+static void reflectedBatches(Board &b,Graphics &gpu,XeHardwareOwner &owner) {
+    unsigned denied=0,passed[3]{};
+    auto phys=[](void *p,unsigned off) { return *static_cast<uint64_t *>(p)+off; };
+    b.deferWrites=true;
+    for (unsigned i=0;i<14;++i) {
+        bool blt=i>=11,cs=i==1 || i==2 || i==7;
+        unsigned engine=blt ? XeMICopy:cs ? XeMICompute:XeMIRender;
+        auto &as=*owner.clientSpace(1+i%3);
+        assert(as.renew() && as.open(5) && as.open(6));
+        const char *copies[]={"linear","tiled","plain"};
+        char path[64];
+        if (blt) snprintf(path,sizeof(path),"build/%s.dw",copies[i-11]);
+        else snprintf(path,sizeof(path),"build/reflected%u.bin",i);
+        std::ifstream input(path,std::ios::binary);
+        XeInlineBatch cmd{XeInlineMI,0,engine,0,{}};
+        input.read(reinterpret_cast<char *>(cmd.words),sizeof(cmd.words));
+        unsigned n=0;
+        while (n<XeMaxWords && cmd.words[n]!=XeMIEnd) ++n;
+        assert(n<XeMaxWords && unsigned(input.gcount())>=4*(n+1));
+        cmd.bytes=20+n*4;
+        std::vector<uint8_t> arena;
+        if (!blt) {
+            arena.resize(0x1e0000);
+            input.seekg(0);
+            assert(input.read(reinterpret_cast<char *>(arena.data()),0xe0000));
+            assert(!memcmp(cmd.words,arena.data(),4*(n+1)));
+        }
+        Resident r[5]{};
+        uint64_t pa[]={0x10000000,0x11000000,0x12000000,0x13000000,0x14000000};
+        for (unsigned j=0;j<5;j++) r[j].descriptor=pa+j;
+        assert(as.importPages(0xfe4000,page,pa+1,phys,r[1].id));
+        if (blt) {
+            assert(as.bind(0x2100000,pa[0],262144,r[0].id));
+            assert(as.bind(0x1100000,pa[2],262144,r[2].id));
+        } else {
+            r[0].descriptor=arena.data()+0x6000;
+            r[1].descriptor=arena.data()+0x4000;
+            r[2].descriptor=arena.data()+0x3000;
+            r[3].descriptor=arena.data()+0x5000;
+            r[4].descriptor=arena.data()+0x1000;
+            assert(as.importPages(profile::heap,0x1da000,pa,phys,r[0].id));
+            assert(as.importState(0xfe3000,pa+2,phys,r[2].id));
+            assert(as.importState(0xfe5000,pa+3,phys,r[3].id));
+        }
+        auto submit=[&] { return as.dispatchBatch(gpu,r,blt ? 3:5,&cmd,cmd.bytes,nullptr,stageBatch); };
+        auto registrations=b.registrations.size();
+        auto deny=[&] {
+            assert(!submit() && !as.inFlight() && as.lane<0 && b.registrations.size()==registrations);
+            ++denied;
+        };
+        if (!blt) {
+            assert(as.importPages(profile::code,8192,pa+4,phys,r[4].id));
+            deny();
+            assert(as.remove(r[4].id));
+            auto kind=cs ? profile::ComputeISA:profile::RenderISA;
+            deny(); // stale handle, no ISA mapping
+            assert(!as.importProgram(kind,pa,phys,r[4].id) && !r[4].id && !as.entry(profile::code));
+            assert(as.importProgram(kind,pa+4,phys,r[4].id));
+            uint32_t alias=0;
+            assert(!as.bind(0x2000000,pa[4],65536,alias) && !alias);
+            uint64_t second=pa[4]+page;
+            assert(!as.importPages(0x2000000,page,&second,phys,alias) && !alias);
+            assert(!as.entry(0x2000000));
+            for (unsigned j:{1u,2u,3u,5u}) assert((as.entry(0xfe0000+j*page)&3)==1);
+        }
+        auto good=cmd;
+        if (cs) {
+            cmd.engine=XeMIRender;
+            // A truncated walker must also fail on RCS.
+            cmd.bytes-=4;
+            deny();
+            cmd=good;
+        }
+        cmd.engine=blt ? XeMIRender:cs ? XeMICopy:XeMICompute;
+        deny();
+        cmd=good;
+        for (unsigned j=0;j<n;) {
+            auto h=cmd.words[j];
+            cmd.words[j]=0x11000001;
+            deny();
+            cmd=good;
+            cmd.words[j]^=1;
+            deny();
+            cmd=good;
+            if (h==0x7b000005) {
+                cmd.words[j+2]=65537;
+                deny();
+                cmd=good;
+            }
+            if ((h>>16)==0x7808) {
+                cmd.words[j+4]=1;
+                deny();
+                cmd=good;
+            }
+            if (h==0x72080025) {
+                cmd.words[j+7]=0;
+                deny();
+                cmd=good;
+            }
+            unsigned offset=0;
+            switch (h>>16) {
+                case 0x6101: offset=10; break;
+                case 0x7810: case 0x7811: case 0x7820: offset=1; break;
+                case 0x7208: offset=18; break;
+                case 0x7808: case 0x780a: offset=2; break;
+                case 0x5050: offset=4; break;
+            }
+            if (offset) for (unsigned bad:{0x3000u,0x5000u,0xffffffc0u}) {
+                cmd.words[j+offset]=bad;
+                deny();
+                cmd=good;
+            }
+            j+=h>>16==0x6904 ? 1:2+(h&255);
+        }
+        assert(submit());
+        auto &slot=gpu.clients->slots[as.lane];
+        auto ring=static_cast<uint32_t *>(b.allocs[11].cpu)+page+as.lane*Contexts::stride/4;
+        unsigned start=(slot.tail+ringBytes-((n+7)&~7u)*4-32)%ringBytes;
+        assert(!memcmp(ring+start/4,good.words,n*4));
+        auto fence=as.inFlight();
+        static_cast<uint32_t *>(b.boot.stamps().cpu)[Contexts::stamp(as.lane)/4]=uint32_t(fence);
+        assert(as.complete(gpu,fence) && as.close(gpu) && as.tables()==1);
+        ++passed[engine];
+    }
+    printf("Reflected GuC RCS=%u CCS=%u BCS=%u rejected=%u\n",passed[0],passed[1],passed[2],denied);
+}

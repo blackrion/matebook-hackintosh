@@ -1,6 +1,39 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
-## Phase B12 · Xe-LPG 限定批提交与动态 Tile4 交接（离线）
+## Phase B13 · 反射批、只读程序页与动态 DPT（离线）
+
+完整门禁在离线设备上拦截 XeMTLDriver 的 generic 传输，调用同一 bundle 的
+`nm_encode`。六个反射用例包括两个系统库，另有 Gen4 八路混合顶点、四 MRT 与 PCF。
+另用同版编译器编码 SLM、4× MSAA、16/32 位索引和三种拷贝。连同 B12 三路并发基线，
+17 份批在仿真 GuC 环逐字比对并退休，RCS 9、CCS 4、BCS 4。1,829 次拒绝按输入计，
+不重复累计不同 sanitizer 的运行结果。没有执行 EU 指令或验证像素。
+
+- MI 仍限 128 DWORD。结构化批最多 384 DWORD，其中 Gen4 实测 318 DWORD。
+  校验按包消费状态设置、可选采样器、深度、变长顶点流、索引及直接绘制或 walker。
+  BCS 校验 1–256 行的 Linear / Tile4 布局、跨度及 PPGTT 完成写。
+- 反射路径采用 XeBase 固定布局，保守要求从 +0x6000 至 +0x1e0000 的完整数据区驻留。
+  +0x1000、+0x2000 为带阶段类型的只读 ISA，+0x3000、+0x5000 为只读状态，
+  +0x4000 是可写同步页。执行权限由校验器按映射类型判定。逐页检查 PTE，
+  拒绝本地址空间内同一设备页的可写别名。跨地址空间别名隔离和间接状态内容仍需可信提供者保证。
+  只支持编码器发出的关闭 GS 状态。用户 MMIO、间接调度及任意用户 ISA 均未开放。
+- 25G342 的 IOSurfaceRoot::lookupSurface 在 0x1666a 调用 tryRetain。
+  共享客户端以打开任务查询并比较缓存对象身份，释放查找引用。仅当显示上下文实际等待
+  同一表面及描述符的生产者时，才可交接全屏 RGB10A2 Tile4。静态资源排空且 GOP
+  交还成功后独占三个 DPT 槽，独立 DMA 引用保留至下一帧锁存或确认交还 GOP。
+- 仿真覆盖未授权任务、ID 复用、失败回滚、两次提供者直翻和原有 1,200 帧循环。
+  内核 Family2 的真实任务权限、静态资源排空、DMA 一致性、可信程序来源及硬件首启均未签收。
+  `boot_ready=false`。所有检查均在 `XE_METAL_LIVE=0` 下执行。
+
+完整脚本检查临时双包。保留审查副本时，在本目录执行以下命令。
+
+```sh
+for mode in 0 1; do
+    XE_REVIEW_DIR="$PWD/build" XE_STAGE_ALLOW_START=$mode bash scripts/stage_usb_package.sh || exit 1
+done
+python3 -B scripts/preflight_tier3_volume.py > build/preflight-b13.json
+```
+
+## Phase B12 · Xe-LPG 限定批提交与动态 Tile4 交接（历史基线）
 
 完整验证脚本用本次编译的 tri_render 和 vec_add 调用 XeMTLDriver 的实际打包函数。
 在插入可选 MMIO 计时指令前取出三种批。三角形、向量加法和 Linear → Tile4

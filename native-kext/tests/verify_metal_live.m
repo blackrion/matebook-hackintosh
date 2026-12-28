@@ -8,12 +8,7 @@
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
-static id<MTLLibrary> library(id<MTLDevice> d, NSString *name) {
-    NSData *data = [NSData dataWithContentsOfFile:name.isAbsolutePath?name:[NSString stringWithFormat:@"build/%@.metallib", name]];
-    if (!data.length) return nil;
-    dispatch_data_t blob = dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    return [d newLibraryWithData:blob error:NULL];
-}
+#include "FixtureObjects.inc"
 
 static id<MTLBinaryArchive> archive;
 static id<MTLComputePipelineState> computePSO(id<MTLDevice> d,id<MTLFunction> f) {
@@ -66,14 +61,6 @@ static int compute(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live) {
     CHECK(p && p.threadExecutionWidth == 16 && (archive || end-mid < 100000));
     CHECK([[hot xeCode:MTLFunctionTypeKernel] isEqual:[(id<XeISA>)p xeCode:MTLFunctionTypeKernel]]);
     return runCompute(d,q,live,p);
-}
-
-// Tile4 is stored as opaque 128-byte x 32-row tiles in the IOSurface.
-static unsigned tileIndex(unsigned x, unsigned y) {
-    unsigned tile = (y / 32) * 8 + x / 32;
-    unsigned block = (y % 32 / 8) * 2 + x % 32 / 16;
-    unsigned line = (y % 8 / 4) * 4 + x % 16 / 4;
-    return tile * 1024 + block * 128 + line * 16 + (y % 4) * 4 + x % 4;
 }
 
 typedef struct {
@@ -329,7 +316,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2],"reflected")) {
             CHECK(getenv("XE_REFLECT_TAG"));
             for (unsigned n=0;n<6;n++) @autoreleasepool {
-                CHECK(!reflectedCase(d,q,n,@(getenv("XE_REFLECT_TAG"))));
+                CHECK(!reflectedCase(d,q,n,@(getenv("XE_REFLECT_TAG")),NO));
             }
         }
         if (!strcmp(argv[2],"column")) CHECK(!columnTest(d,q));

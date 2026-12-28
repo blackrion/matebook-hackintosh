@@ -75,7 +75,6 @@ done
 spawn "${compile_c[@]}" "${flags[@]}" -fobjc-arc "${includes[@]}" -Ibuild -c XeMTLDriver/XeMTLDevice.m -o build/XeMTLDevice.o
 drain
 source scripts/encode_batches.sh
-XE_BATCH_FIXTURES=1 host_tests "$mode_host"
 objects+=(build/XeTransport.o build/IOAccel.o)
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
@@ -87,7 +86,11 @@ codesign --force --sign - "$bundle"
 codesign -dv "$bundle"
 codesign --verify --strict "$bundle"
 source scripts/check_metal.sh
-if [[ $mode_host == full ]]; then source scripts/check_gen4.sh; fi
+if [[ $mode_host == full ]]; then
+    source scripts/check_gen4.sh
+    export XE_REFLECTED_FIXTURES=1
+fi
+XE_BATCH_FIXTURES=1 host_tests "$mode_host"
 "${compile_c[@]}" "${flags[@]}" -fobjc-arc -c abi/25G342/verify_metal.m -o build/verify_metal.o
 "$cc" "${flags[@]}" -fobjc-arc build/verify_metal.o \
     -framework Foundation -framework Metal -o build/verify_metal

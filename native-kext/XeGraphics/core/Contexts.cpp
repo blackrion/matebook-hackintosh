@@ -128,6 +128,7 @@ bool Contexts::retire(unsigned i,uint64_t owner,uint64_t token) {
         __atomic_load_n(word(i),__ATOMIC_ACQUIRE)!=token) return false;
     s.state=Ready;
     s.primaryWrite=false;
+    s.surface=nullptr;
     __builtin_memset(s.access,0,sizeof(s.access));
     s.waitingOn=capacity;
     return true;
@@ -149,6 +150,7 @@ bool Contexts::revoke(unsigned i,uint64_t owner,bool fault) {
     graphicsCounters.add(Counters::reset);
     if (s.kind!=Display) graphicsCounters.add(Counters::banned_clients);
     s.primaryWrite=false;
+    s.surface=nullptr;
     __builtin_memset(s.access,0,sizeof(s.access));
     s.waitingOn=capacity;
     ++s.resets;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "Private.hpp"
 #include "core/Discovery.hpp"
+#include "core/SurfaceGrant.hpp"
+#include <kern/task_ref.h>
 #include "Gate.hpp"
 #include "core/Counters.hpp"
 #include "../XeMTLDriver/Segment.h"
@@ -80,6 +82,7 @@ public:
     bool owns(IOAccelShared2 *key) const { return shared && shared == key; }
     bool prepare(IOAccelShared2 *, IOAccelResource2 *);
     void complete(IOAccelResource2 *r) { if (auto s=find(r)) s->mapping.complete(r); }
+    uint64_t stage(Slot &,uint64_t,uint64_t);
     bool submit(IOAccelResource2 **items,unsigned count,const void *a,const void *b) {
         if (!count || count>32) return false;
         for (unsigned i=0;i<count;i++) {
@@ -88,10 +91,10 @@ public:
         }
         // Only the compositor primary can authorize a scanout fence.
         auto &first=*find(items[0]);
-        struct StageContext { Family &ops; const IOMemoryDescriptor *backing; } ctx{ops,first.backing()};
+        struct StageContext { XeAccelSharedUserClient &client; Slot &first; } ctx{*this,first};
         auto stage=[](void *p,uint64_t root,uint64_t token) {
             auto &c=*static_cast<StageContext *>(p);
-            return c.ops.stage(c.ops.hardware,c.backing,root,token);
+            return c.client.stage(c.first,root,token);
         };
         if (uintptr_t(b)<uintptr_t(a)) return false;
         auto bytes=uintptr_t(b)-uintptr_t(a);
@@ -111,7 +114,10 @@ public:
             auto &s=*find(items[i]);
             list[i]={s.mapping.handle(items[i]),s.backing()};
         }
-        return space->dispatchBatch(*gpu,list,count,a,bytes,&ctx,stage);
+        if (!space->dispatchBatch(*gpu,list,count,a,bytes,&ctx,stage)) return false;
+        if (!space->display && unsigned(space->lane)<xe::Contexts::capacity)
+            gpu->clients->slots[space->lane].surface=first.surface;
+        return true;
     }
     void reap() { for (auto &s:slots) s.mapping.reap(); }
     bool start(IOService *p) override {
@@ -132,6 +138,10 @@ public:
         xe::Locked guard(gate);
         if (slot && *slot == this) {
             *slot = nullptr;
+            if (space->ownerTask) {
+                task_deallocate(static_cast<task_t>(space->ownerTask));
+                space->ownerTask=nullptr;
+            }
             for (auto &s:slots) if (!s.mapping.close(*space,*gpu)) break;
         }
         shared = nullptr;
@@ -441,7 +451,13 @@ public:
             if (platform==lease) {
                 --lease->opening[privileged];
                 if (result==kIOReturnSuccess && *outClient)
-                    for (auto c:device.clients) if (c && c==*outClient) c->space->display=privileged;
+                    for (auto c:device.clients) if (c && c==*outClient) {
+                        if (!c->space->ownerTask && task) {
+                            task_reference(task);
+                            c->space->ownerTask=task;
+                        }
+                        c->space->display=privileged;
+                    }
             }
         }
         return result;
@@ -624,8 +640,14 @@ void *XeGraphics::newSysMemory() { return XE_ALLOW_LIVE_HW_START ? new XeSysMemo
 void *XeGraphics::newVidMemory() { return nullptr; }
 // ICL 25G342 slot adapters only. Unsupported paging/aperture operations
 // must never publish a mapping. Pair each Family2 prepare with complete.
+class IOSurfaceRoot {
+public:
+    OSObject *lookupSurface(unsigned,task_t);
+};
 class IOSurface {
 public:
+    IOSurfaceRoot *getIOSurfaceRoot() const;
+    unsigned getSurfaceID() const;
     IOMemoryDescriptor *getMemoryDescriptor() const;
     unsigned getPixelFormat() const;
     unsigned getPlaneCount() const;
@@ -640,7 +662,7 @@ public:
     uint64_t getPlaneBytesPerRow(unsigned) const;
     unsigned getPlaneBytesPerElement(unsigned) const;
     uint64_t getPlaneOffset(unsigned) const;
-    bool validLayout(uint64_t bytes) const {
+    bool validLayout(uint64_t bytes,XeSurfaceLayout *out=nullptr) const {
         if (getAllocOffset() || getAllocSize()!=bytes) return false;
         XeSurfaceLayout layout{};
         layout.width=getWidth();
@@ -666,9 +688,35 @@ public:
             layout.planes=1;
             layout.plane[0]={layout.width,layout.height,getBytesPerElement(),getBytesPerRow(),0};
         }
-        return xeValidSurface(&layout);
+        if (!xeValidSurface(&layout)) return false;
+        if (out) *out=layout;
+        return true;
     }
 };
+uint64_t XeAccelSharedUserClient::stage(Slot &first,uint64_t root,uint64_t token) {
+    Family::Offer offer{};
+    if (first.surface && space->display && gpu->clients && unsigned(space->lane)<xe::Contexts::capacity) {
+        auto &bank=*gpu->clients;
+        auto &reader=bank.slots[space->lane];
+        auto surface=reinterpret_cast<const IOSurface *>(first.surface);
+        if (reader.kind==xe::Contexts::Display && reader.owner==root && reader.last==token &&
+            reader.waitingOn<xe::Contexts::capacity && reader.access[0]==first.backing()) {
+            auto &writer=bank.slots[reader.waitingOn];
+            if (writer.state==xe::Contexts::Running && writer.primaryWrite &&
+                writer.access[0]==reader.access[0] && writer.surface==first.surface && writer.last<token &&
+                surface->validLayout(first.backing()->getLength(),&offer.layout) &&
+                offer.layout.tile4 && offer.layout.format==XeRGB10A2 &&
+                offer.layout.width==2880 && offer.layout.height==1920 &&
+                offer.layout.plane[0].pitch==11520) {
+                offer.key={surface->getSurfaceID(),writer.last};
+                offer.memory=surface->getMemoryDescriptor();
+                offer.owner=first.surface;
+            }
+        }
+    }
+    return ops.stage(ops.hardware,first.backing(),root,token,offer);
+}
+
 class XeAccelResource final : public IOAccelResource2 {
     OSDeclareDefaultStructors(XeAccelResource)
 public:
@@ -754,6 +802,11 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
         if (!obj || !obj->metaCast("IOSurface")) return false;
         auto surface=reinterpret_cast<const IOSurface *>(obj);
         if (surface->getMemoryDescriptor()!=d || !surface->validLayout(range.bytes)) return false;
+        auto root=surface->getIOSurfaceRoot();
+        if (!root || !xe::authorizedSurface(static_cast<task_t>(space->ownerTask),
+                surface->getSurfaceID(),obj,
+                [root](unsigned id,task_t task){ return root->lookupSurface(id,task); },
+                [](OSObject *held){ held->release(); })) return false;
         surfaceOwner=obj;
     }
     Slot *entry=find(r);

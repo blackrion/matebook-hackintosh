@@ -72,7 +72,8 @@ constexpr uint32_t copy[]={
     0x50500014,0x824000ff,0,0x1000100,0x2100000,0,0x80000000,0,0x24003ff,0x1100000,0,0x80000000,0,0,0,0,0x203fc0ff,0,0xb,0x203fc0ff,0,0xb,
     0x13004003,0xfe4008,0,0x3456789a,0xc0ffee12,
 };
-enum Program : unsigned { Data, Triangle, VecAdd };
+enum Program : unsigned { Data, Triangle, VecAdd, RenderISA, ComputeISA, State };
+#include "Reflected.hpp"
 template<unsigned N,class Reloc>
 bool matches(const uint32_t *words,unsigned length,const uint32_t (&expected)[N],Reloc reloc) {
     if (length!=N) return false;
@@ -95,12 +96,24 @@ bool scan(const XeInlineBatch &packet,unsigned length,Resolve resolve) {
     auto w=packet.words;
     auto va=[&](unsigned i) { return uint64_t(w[i]) | (uint64_t(w[i+1])<<32); };
     if (packet.engine==XeMICopy) {
-        if (!matches(w,length,copy,[](unsigned i){ return i==4 || i==5 || i==9 || i==10; })) return false;
+        if (length!=sizeof(copy)/4) return false;
+        unsigned rows=w[3]>>16;
+        if (!rows || rows>256 || (w[3]&65535)!=256 ||
+            w[16]!=0x203fc000+rows-1 || w[19]!=w[16]) return false;
+        for (unsigned i=1;i<=8;i+=7)
+            if (w[i]!=0x824000ff && w[i]!=0x24003ff) return false;
+        if (!matches(w,length,copy,[](unsigned i){
+            return i==1 || (i>=3 && i<=5) || (i>=8 && i<=10) || i==16 || i==19;
+        })) return false;
         auto src=va(9),dst=va(4);
-        return !(src&4095) && !(dst&0xfffff) &&
+        return !(src&(w[8]>>31 ? 0xfffff:4095)) && !(dst&(w[1]>>31 ? 0xfffff:4095)) &&
                (src>dst ? src-dst:dst-src)>=plane &&
                resolve(src,plane,false,Data) && resolve(dst,plane,true,Data) &&
                resolve(sync,8,true,Data);
+    }
+    if (length!=sizeof(triangle)/4 && length!=sizeof(vector)/4) {
+        bool compute=w[0]==0x69040302;
+        return (compute || packet.engine==XeMIRender) && reflected({w,length},compute,resolve);
     }
     if (packet.engine==XeMIRender && matches(w,length,triangle,[](unsigned){ return false; }))
         return resolve(isa,3*4096,false,Triangle) && resolve(rt,plane,true,Data) &&

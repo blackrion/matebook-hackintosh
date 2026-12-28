@@ -25,6 +25,13 @@ public:
     const Panel &status() const { return panel; }
     bool activity() { return panel.activity(); }
     bool submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard, bool dpt = false);
+    bool importSurface(DptPool &dpt,DptPool::Key key,const XeSurfaceLayout &layout,
+                       DptPool::Pages pages,uint64_t fence,uint64_t guard) {
+        if (!idle() || !dpt.insert(key,layout,pages)) return false;
+        bool ok=submitSurface(dpt,key,fence,guard);
+        dpt.release(key); // only the pending/live plane may retain the pin
+        return ok;
+    }
     bool submitSurface(DptPool &dpt,DptPool::Key key,uint64_t fence,uint64_t guard);
     bool produced(uint64_t fence, uint64_t ns);
     Panel::Result vblank(uint64_t seq, uint64_t ns, bool expired = false);
