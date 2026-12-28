@@ -1232,12 +1232,13 @@ arguments: ;
                         d->md[name-1].kind == MD_STRING) {
                         const char *type = d->md_strbuf + d->md[name-1].str_offset;
                         arg.dimension = strstr(type,"texture2d_array<") ? NM_ARRAY :
-                            strstr(type,"texture2d<") ? NM_2D : strstr(type,"texture3d<") ? NM_3D :
+                            (strstr(type,"texture2d<") || strstr(type,"depth2d<")) ? NM_2D : strstr(type,"texture3d<") ? NM_3D :
                             strstr(type,"texturecube<") ? NM_CUBE :
                             strstr(type,"texture2d_ms<") ? NM_2D_MS : NM_UNKNOWN;
                     }
                     resource_type = (arg.kind == NM_ARG_TEXTURE &&
-                                     (md_is_str(d, name, "texture2d<float, sample>") ||
+                                     (md_is_str(d, name, "depth2d<float, sample>") ||
+                                      md_is_str(d, name, "texture2d<float, sample>") ||
                                       md_is_str(d, name, "texture2d_ms<float, read>") ||
                                       md_is_str(d, name, "array_ref<texture2d_array<ushort, write>>") ||
                                       md_is_str(d, name, "array_ref<texture2d_array<ushort, sample>>") ||

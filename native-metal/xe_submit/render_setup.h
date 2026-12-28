@@ -8,7 +8,7 @@
     dw += GFX125_##cmd##_length; \
 } while (0)
 
-static inline uint32_t *render_setup_at(uint32_t *dw, const nm_render_program *p, bool upper, uint64_t base) {
+static inline uint32_t *render_setup_at(uint32_t *dw, const nm_render_program *p, bool upper, uint64_t base, unsigned dynamic_pages) {
     const unsigned mocs = 2;
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
          .DepthCacheFlushEnable = true, .DCFlushEnable = true);
@@ -28,7 +28,7 @@ static inline uint32_t *render_setup_at(uint32_t *dw, const nm_render_program *p
          .InstructionBaseAddressModifyEnable = true, .InstructionMOCS = mocs,
          .InstructionBaseAddress = base + VS_OFFSET,
          .GeneralStateBufferSizeModifyEnable = true, .GeneralStateBufferSize = 0xfffff,
-         .DynamicStateBufferSizeModifyEnable = true, .DynamicStateBufferSize = 1,
+         .DynamicStateBufferSizeModifyEnable = true, .DynamicStateBufferSize = dynamic_pages,
          .IndirectObjectBufferSizeModifyEnable = true, .IndirectObjectBufferSize = 1,
          .InstructionBuffersizeModifyEnable = true, .InstructionBufferSize = upper ? (UPPER_FS + 4096 - VS_OFFSET)/4096 : (STATE - VS_OFFSET)/4096,
          .BindlessSurfaceStateMOCS = mocs, .BindlessSamplerStateMOCS = mocs);
@@ -72,5 +72,5 @@ static inline uint32_t *render_setup_at(uint32_t *dw, const nm_render_program *p
 }
 
 static inline uint32_t *render_setup(uint32_t *dw, const nm_render_program *p, bool upper) {
-    return render_setup_at(dw,p,upper,BASE);
+    return render_setup_at(dw,p,upper,BASE,1);
 }

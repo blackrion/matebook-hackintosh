@@ -32,7 +32,7 @@ static unsigned layout(const nm_air_module_t *m, unsigned ty, unsigned depth,
 }
 
 static nir_def *gep(nir_builder *b, const nm_air_module_t *m, const nm_bc_inst_t *op,
-                    nir_def **v) {
+                    nir_def **v, unsigned *known_offset) {
     nir_def *ptr = v[op->op0];
     unsigned ty = op->dst_type;
     if (!ptr || ptr->bit_size != 64) return NULL;
@@ -46,6 +46,8 @@ static nir_def *gep(nir_builder *b, const nm_air_module_t *m, const nm_bc_inst_t
             unsigned field = c->const_i64;
             unsigned offset = layout(m, ty, 0, &align, field);
             if (field && !offset) return NULL;
+            if (known_offset && *known_offset!=UINT32_MAX)
+                *known_offset=offset>UINT32_MAX-*known_offset ? UINT32_MAX : *known_offset+offset;
             ptr = nir_iadd_imm(b, ptr, offset);
             ty = m->func_params[t->param_start+field];
         } else {
@@ -53,6 +55,12 @@ static nir_def *gep(nir_builder *b, const nm_air_module_t *m, const nm_bc_inst_t
             if (i) ty = t->elem_type;
             unsigned stride = layout(m, ty, 0, &align, UINT32_MAX);
             if (!stride || !v[id]) return NULL;
+            if (known_offset && *known_offset!=UINT32_MAX) {
+                const nm_bc_value_t *idx=m->values+id;
+                if (!idx->is_const || (uint64_t)idx->const_i64>(UINT32_MAX-*known_offset)/stride)
+                    *known_offset=UINT32_MAX;
+                else *known_offset+=stride*idx->const_i64;
+            }
             ptr = nir_iadd(b, ptr, nir_imul_imm(b, nir_i2i64(b, v[id]), stride));
         }
     }

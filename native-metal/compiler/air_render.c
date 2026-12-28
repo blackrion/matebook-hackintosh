@@ -23,7 +23,8 @@ typedef struct {
 
 typedef struct {
     nir_variable *temp;
-    bool shared, table, visible, stack_base;
+    bool shared, table, visible;
+    unsigned stack_offset; // UINT32_MAX when dynamic
 } storage;
 
 typedef struct {
@@ -155,6 +156,21 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     unsigned *samplers = rzalloc_array(program->ctx, unsigned, m->value_count);
     if (!textures || !samplers) return NULL;
     bool cs = m->stage == NM_AIR_STAGE_KERNEL;
+    // Explicit imageblocks use a 32x32 tile after the ordinary SLM region.
+    // Determine the element stride before lowering any imageblock_data calls.
+    unsigned tile_stride=0;
+    if (cs) for (unsigned j=0;j<m->inst_count;j++) {
+        const nm_bc_inst_t *inst=m->insts+j;
+        if (inst->kind!=NM_OP_CALL || inst->subop>=m->value_count) continue;
+        const char *fn=m->values[inst->subop].name;
+        unsigned stride=!strcmp(fn,"air.write_imageblock_slice_to_texture_2d.i16.f32") ? 4 :
+            !strcmp(fn,"air.write_imageblock_slice_to_texture_2d.i16.v4f32") ? 16 :
+            !strcmp(fn,"air.write_imageblock_slice_to_texture_2d.i16.v4f16") ? 8 : 0;
+        if (!stride) continue;
+        if (tile_stride && stride!=tile_stride) return NULL;
+        tile_stride=stride;
+    }
+    if (!tile_stride) tile_stride=8;
     storage *mem = rzalloc_array(program->ctx, storage, m->value_count);
     if (!mem) return NULL;
     frame local = {mem,v,agg,textures,samplers};
@@ -273,10 +289,11 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                    (standalone && !vs && arg->kind == NM_ARG_VARYING)) {
             unsigned width = t->kind == NM_TY_VECTOR ? t->bits : 1;
             unsigned elem = t->kind == NM_TY_VECTOR ? t->elem_type : arg->type_id;
-            if (elem >= m->type_count || (m->types[elem].kind != NM_TY_FLOAT && m->types[elem].kind != NM_TY_HALF) ||
+            bool integer = vs && elem < m->type_count && m->types[elem].kind == NM_TY_INT && m->types[elem].bits == 32;
+            if (elem >= m->type_count || (!integer && m->types[elem].kind != NM_TY_FLOAT && m->types[elem].kind != NM_TY_HALF) ||
                 width < 1 || width > 4 || varying >= 16 || arg->buffer_index >= 16) return NULL;
             nir_variable *in = nir_variable_create(b->shader, nir_var_shader_in,
-                glsl_vec_type(width), arg->semantic);
+                integer ? glsl_ivec_type(width) : glsl_vec_type(width), arg->semantic);
             in->data.location = vs ? VERT_ATTRIB_GENERIC0 + arg->buffer_index : VARYING_SLOT_VAR0 + varying++;
             if (!vs) in->data.interpolation = arg->flat ? INTERP_MODE_FLAT : arg->linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
@@ -339,6 +356,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             unsigned global = value->cast_source - 1;
             if (global >= m->value_count) return NULL;
             const nm_bc_value_t *source = m->values + global;
+            // A constant bitcast of a threadgroup global retains its SLM offset.
+            if (cs && mem[global].shared) {
+                v[i]=v[global];
+                mem[i]=mem[global];
+                continue;
+            }
             if (!standalone && strcmp(source->name,"__air_sampler_state")) {
                 // AIR uniquifies constexpr samplers with a decimal suffix.
                 const char prefix[] = "__air_sampler_state.";
@@ -390,7 +413,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (!v[base]) v[base] = nir_imm_int64(b,UINT64_C(0x10000000)+65536ull*base);
                 nm_bc_inst_t expr = {.op0=base,.dst_type=value->gep_type,.count=value->num_indices};
                 memcpy(expr.ids,value->indices,sizeof(value->indices));
-                v[i] = gep(b,m,&expr,v);
+                v[i] = gep(b,m,&expr,v,NULL);
                 mem[i] = mem[base];
             }
         }
@@ -542,6 +565,17 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (color) {
                 if (dst->param_count != 2) return NULL;
                 unsigned ty = m->func_params[dst->param_start];
+                // A pair of scalars (e.g. complex values) has two live fields.
+                if (ty<m->type_count && m->types[ty].kind==NM_TY_FLOAT &&
+                    m->func_params[dst->param_start+1]==ty) {
+                    if (!block) return NULL;
+                    for (unsigned f=0;f<2;f++) {
+                        nir_phi_instr *part=nir_phi_instr_create(b->shader);
+                        nir_def_init(&part->instr,&part->def,1,32);
+                        agg[op->dst_val].field[f]=&part->def;
+                    }
+                    continue;
+                }
                 if (ty >= m->type_count || m->types[ty].kind != NM_TY_VECTOR ||
                     m->types[ty].bits != 4 || m->types[ty].elem_type >= m->type_count) return NULL;
                 width = 4;
@@ -560,6 +594,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             // A private loop induction pointer can only move within one
             // allocation. Seed from the preheader, then verify every edge.
             if (dst->kind == NM_TY_PTR && !dst->addr_space) {
+                mem[op->dst_val].stack_offset=UINT32_MAX;
                 for (unsigned j=0; j<op->count; j+=2) {
                     if (op->ids[j] >= m->value_count) return NULL;
                     if (mem[op->ids[j]].temp) mem[op->dst_val].temp = mem[op->ids[j]].temp;
@@ -575,7 +610,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (mem[op->op0].temp != mem[op->op1].temp ||
                 mem[op->op0].shared != mem[op->op1].shared) return NULL;
             mem[op->dst_val] = mem[op->op0];
-            mem[op->dst_val].stack_base &= mem[op->op1].stack_base;
+            if (mem[op->op0].stack_offset!=mem[op->op1].stack_offset)
+                mem[op->dst_val].stack_offset=UINT32_MAX;
             res = nir_bcsel(b,z,a,r);
             break;
         case NM_OP_FREEZE:
@@ -601,7 +637,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             }
             // Even zero-sized objects need a distinct stack binding.
             if (count->const_i64) size *= count->const_i64;
-            mem[op->dst_val].stack_base = true;
+            mem[op->dst_val].stack_offset = 0;
             mem[op->dst_val].temp = nir_local_variable_create(b->impl,
                 glsl_array_type(glsl_uint_type(),(size+3)/4,0),"stack");
             res = nir_imm_int64(b,0);
@@ -609,8 +645,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         case NM_OP_GEP:
             mem[op->dst_val] = mem[op->op0];
-            mem[op->dst_val].stack_base = false;
-            res = gep(b,m,op,v);
+            res = gep(b,m,op,v,mem[op->op0].temp ? &mem[op->dst_val].stack_offset : NULL);
             break;
         case NM_OP_STORE: {
             if (m==root->static_init && root->specialization) {
@@ -682,6 +717,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 i, op->op0, m->values[op->op0].initializer, dst->bits);
             if (!a || a->bit_size != 64 || !width || (width > 4 && width != 8 && width != 16) ||
                 (dst->bits != 8 && dst->bits != 16 && dst->bits != 32 && dst->bits != 64)) return NULL;
+            // The pointee address space is independent of the pointer slot's storage.
+            if (dst->kind==NM_TY_PTR) mem[op->dst_val].shared=dst->addr_space==3;
             if (mem[op->op0].temp) {
                 if (dst->bits == 64) {
                     if (width > 8 || width == 3) return NULL;
@@ -736,9 +773,11 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 else res = nir_f2fN(b,a,dst->bits);
                 break;
             }
-            case 9: case 10: // inttoptr and ptrtoint on AIR64
-                if (a->num_components != 1 || width != 1 || mem[op->op0].temp || mem[op->op0].shared ||
-                    (op->subop == 9 && (dst->kind != NM_TY_PTR || dst->addr_space == 3))) return NULL;
+            case 9: case 10: // LLVM ptrtoint, inttoptr respectively
+                if (a->num_components != 1 || width != 1 || mem[op->op0].temp ||
+                    (op->subop==9 ? dst->kind!=NM_TY_INT : dst->kind!=NM_TY_PTR || !dst->addr_space))
+                    return NULL;
+                mem[op->dst_val].shared=op->subop==10 && dst->addr_space==3;
                 res = nir_u2uN(b,a,dst->bits);
                 break;
             case 11:
@@ -948,10 +987,11 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (op->count == 4 && !strcmp(name,"llvm.memset.p0i8.i64")) {
                 const nm_bc_value_t *len = m->values+op->op2, *vol = m->values+op->ids[3];
                 nir_variable *to = mem[op->op0].temp;
-                if (!a || !to || !mem[op->op0].stack_base ||
+                unsigned offset=mem[op->op0].stack_offset;
+                if (!a || !to || offset%4 ||
                     !r || r->bit_size != 8 || r->num_components != 1 ||
                     !len->is_const || (uint64_t)len->const_i64 > 16384 || len->const_i64 % 4 ||
-                    (uint64_t)len->const_i64/4 > glsl_get_length(to->type) ||
+                    (uint64_t)len->const_i64/4 + offset/4 > glsl_get_length(to->type) ||
                     !vol->is_const || vol->const_i64) return NULL;
                 nir_def *word = nir_imul_imm(b,nir_u2u32(b,r),0x01010101);
                 nir_def *index = nir_ushr_imm(b,nir_u2u32(b,a),2);
@@ -1170,28 +1210,33 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (cs && op->count == 3 && !strcmp(name,"air.imageblock_data") && a &&
                 a->num_components == 2 && m->values[op->op1].is_const && !m->values[op->op1].const_i64 &&
                 m->values[op->op2].is_const && !m->values[op->op2].const_i64) {
-                if (b->shader->info.shared_size > 40960) return NULL;
-                b->shader->info.shared_size = 40960;
+                unsigned end=32768+1024*tile_stride;
+                if (b->shader->info.shared_size>end) return NULL;
+                b->shader->info.shared_size=end;
                 nir_def *xy = nir_u2u32(b,a);
                 nir_def *index = nir_iadd(b,nir_channel(b,xy,0),nir_imul_imm(b,nir_channel(b,xy,1),32));
-                res = nir_u2u64(b,nir_iadd_imm(b,nir_imul_imm(b,index,8),32768));
+                res = nir_u2u64(b,nir_iadd_imm(b,nir_imul_imm(b,index,tile_stride),32768));
                 mem[op->dst_val].shared = true;
                 break;
             }
-            if (cs && op->count == 9 && !strcmp(name,"air.write_imageblock_slice_to_texture_2d.i16.v4f16") &&
+            if (cs && op->count == 9 && (!strcmp(name,"air.write_imageblock_slice_to_texture_2d.i16.v4f16") ||
+                !strcmp(name,"air.write_imageblock_slice_to_texture_2d.i16.v4f32") ||
+                !strcmp(name,"air.write_imageblock_slice_to_texture_2d.i16.f32")) &&
                 textures[op->op0] && r && mem[op->op1].shared) {
                 nir_def *src = v[op->ids[4]], *dest = v[op->ids[5]], *lod = v[op->ids[6]];
                 const nm_bc_value_t *slice = m->values+op->ids[3];
                 if (!src || !dest || !lod || src->num_components != 2 || dest->num_components != 2 ||
-                    !m->values[op->ids[2]].is_const || m->values[op->ids[2]].const_i64 != -1 ||
+                    !m->values[op->ids[2]].is_const || m->values[op->ids[2]].const_i64 != (tile_stride==8 ? -1 : 0) ||
                     !slice->is_const || slice->lanes[0] || slice->lanes[1] ||
                     !m->values[op->ids[7]].is_const || m->values[op->ids[7]].const_i64 ||
                     !m->values[op->ids[8]].is_const || m->values[op->ids[8]].const_i64 != 2) return NULL;
                 nir_def *xy = nir_trim_vector(b,nir_load_local_invocation_id(b),2);
                 nir_def *pos = nir_iadd(b,xy,nir_u2u32(b,src));
                 nir_def *index = nir_iadd(b,nir_channel(b,pos,0),nir_imul_imm(b,nir_channel(b,pos,1),32));
-                nir_def *off = nir_iadd(b,nir_u2u32(b,r),nir_imul_imm(b,index,8));
-                nir_def *rgba = nir_load_shared(b,4,16,off,.align_mul=2);
+                nir_def *off = nir_iadd(b,nir_u2u32(b,r),nir_imul_imm(b,index,tile_stride));
+                unsigned bits=tile_stride==8 ? 16 : 32;
+                nir_def *rgba=nir_load_shared(b,tile_stride==4 ? 1 : 4,bits,off,.align_mul=bits/8);
+                if (tile_stride==4) rgba=nir_pad_vector(b,rgba,4);
                 nir_image_store(b,nir_imm_int(b,textures[op->op0]),
                     nir_pad_vector(b,nir_iadd(b,xy,nir_u2u32(b,dest)),4),nir_imm_int(b,0),
                     nir_f2f32(b,rgba),nir_u2u32(b,lod),.image_dim=GLSL_SAMPLER_DIM_2D,.src_type=nir_type_float32);
@@ -1288,6 +1333,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                     m->values[op->ids[k+1]].const_i64 != (local_mem ? 1 : 2)) return NULL;
                 nir_atomic_op atomic;
                 if (load || !strcmp(operation,"add.u.i32") || !strcmp(operation,"add.s.i32")) atomic = nir_atomic_op_iadd;
+                else if (!local_mem && !strcmp(operation,"add.f32")) atomic = nir_atomic_op_fadd;
                 else if (!strcmp(operation,"or.u.i32")) atomic = nir_atomic_op_ior;
                 else if (!strcmp(operation,"store.i32")) atomic = nir_atomic_op_xchg;
                 else if (!strcmp(operation,"min.u.i32")) atomic = nir_atomic_op_umin;
@@ -1440,6 +1486,25 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                     strstr(name,"v4i16") ? nir_u2u16(b,read) : read;
                 continue;
             }
+            if (!vs && !cs && !strcmp(name,"air.sample_compare_depth_2d.f32")) {
+                unsigned slot=samplers[op->op1];
+                if (op->count!=11 || !binding || !slot || slot>16 ||
+                    !m->values[op->op2].is_const || m->values[op->op2].const_i64!=1) return NULL;
+                nir_def *coord=v[op->ids[3]], *ref=v[op->ids[4]];
+                if (!coord || coord->num_components!=2 || coord->bit_size!=32) return NULL;
+                if (!ref || ref->bit_size!=32 || ref->num_components!=1) return NULL;
+                // Normalized coordinates, implicit LOD, no bias or offset.
+                for (unsigned j=5;j<11;j++) {
+                    const nm_bc_value_t *c=m->values+op->ids[j];
+                    if (!c->is_const || c->const_i64!=(j==5 ? -1 : 0) || c->lanes[0] || c->lanes[1])
+                        return NULL;
+                }
+                agg[op->dst_val].field[0]=nir_build_tex(b,nir_texop_tex,.coord=coord,.comparator=ref,
+                    .texture_index=binding,.sampler_index=slot-1,.dim=GLSL_SAMPLER_DIM_2D,
+                    .dest_type=nir_type_float32);
+                program->sampled=true;
+                continue;
+            }
             bool array2 = (!vs || m->pointer_table) && (!strcmp(name,"air.sample_texture_2d_array.v4f32") ||
                                  !strcmp(name,"air.sample_texture_2d_array.v4f16") ||
                                  !strcmp(name,"air.sample_texture_2d_array.s.v4i32") ||
@@ -1531,28 +1596,31 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         if (in->kind == NM_OP_BR || in->kind == NM_OP_SWITCH || in->kind == NM_OP_UNREACHABLE || in->kind == NM_OP_RET) dest++;
         if (in->kind != NM_OP_PHI) continue;
         bool color = m->types[in->dst_type].kind == NM_TY_STRUCT;
-        nir_phi_instr *phi = nir_def_as_phi(color ? agg[in->dst_val].field[0] : v[in->dst_val]);
-        for (unsigned j = 0; j < in->count; j += 2) {
-            unsigned id = in->ids[j], from = in->ids[j+1];
-            if (from >= n || dest >= n || id >= m->value_count) return NULL;
-            nir_def *incoming = color ? agg[id].field[0] : v[id];
-            if (!incoming || mem[id].temp != mem[in->dst_val].temp ||
-                mem[id].shared != mem[in->dst_val].shared ||
-                incoming->bit_size != phi->def.bit_size ||
-                incoming->num_components != phi->def.num_components) {
-                snprintf(program->error,sizeof(program->error),"#%u PHI incompatible storage or type",k);
-                return NULL;
+        unsigned fields=color && agg[in->dst_val].field[1] ? 2 : 1;
+        for (unsigned field=0;field<fields;field++) {
+            nir_phi_instr *phi = nir_def_as_phi(color ? agg[in->dst_val].field[field] : v[in->dst_val]);
+            for (unsigned j = 0; j < in->count; j += 2) {
+                unsigned id = in->ids[j], from = in->ids[j+1];
+                if (from >= n || dest >= n || id >= m->value_count) return NULL;
+                nir_def *incoming = color ? agg[id].field[field] : v[id];
+                if (!incoming || mem[id].temp != mem[in->dst_val].temp ||
+                    mem[id].shared != mem[in->dst_val].shared ||
+                    incoming->bit_size != phi->def.bit_size ||
+                    incoming->num_components != phi->def.num_components) {
+                    snprintf(program->error,sizeof(program->error),"#%u PHI incompatible storage or type",k);
+                    return NULL;
+                }
+                nir_block *pred = edges[from] ? edges[from][dest] : exits[from];
+                if (!pred) return NULL;
+                bool duplicate = false;
+                for (unsigned l=0; l<j; l+=2) if (in->ids[l+1] == from) {
+                    if (in->ids[l] != id) return NULL;
+                    duplicate = true;
+                }
+                if (!duplicate) nir_phi_instr_add_src(phi,pred,incoming);
             }
-            nir_block *pred = edges[from] ? edges[from][dest] : exits[from];
-            if (!pred) return NULL;
-            bool duplicate = false;
-            for (unsigned l=0; l<j; l+=2) if (in->ids[l+1] == from) {
-                if (in->ids[l] != id) return NULL;
-                duplicate = true;
-            }
-            if (!duplicate) nir_phi_instr_add_src(phi,pred,incoming);
+            nir_instr_insert(nir_before_block(blocks[dest]),&phi->instr);
         }
-        nir_instr_insert(nir_before_block(blocks[dest]),&phi->instr);
     }
     if (call) {
         if (!call->dst_val) return nir_imm_true(b);

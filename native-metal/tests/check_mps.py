@@ -98,7 +98,9 @@ def check(path, baseline=None, retry=None):
         sys.exit("MPS compiler terminated by signal")
     required = {"generate_keypoint_list", "batchNormSimpleBufferCopy", "batchNormSimpleBufferFillFloat",
                 "equalize_bins_1x1_rgba_image", "ndArrayIdentityComplexF32", "canny_trace_edges",
-                "NDArrayGridSampleInputGradient", "single_pass_scan_float_float",
+                "lanczosHorizontalScale", "lanczosVerticalScale", "MatrixSumRemainder_half",
+                "MatrixSumRemainder_float", "findBestSplitKernel32", "findBestSplitKernel64",
+                "DilateFilter4", "ErodeFilter4", "NDArrayGridSampleInputGradient", "single_pass_scan_float_float",
                 "MPSMatrixLUColumnScale", "MPSMatrixLUUpdate", "gradientNormalize_lines", "generateDistances",
                 "gradientCombine_lines", "mergeLines_parallel", "new_distance_transform_refRight",
                 "dequant_mx_fp6_e2m3_fp8_e8m0_32", "encodeNode0Kernel", "ndArrayMathUnary",

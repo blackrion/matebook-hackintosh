@@ -1058,3 +1058,48 @@ GuC context resets 1、GT resets 0、CAT errors 0、page faults 0。全局计数
 仅偏移 392–395 的 4× 样本位置不同。最终版只在多采样时写这些位置，
 单采样 fixture 7 已逐字节相同（SHA-256 `7e2eabfe9078118dcab22fac4e929cdde86aba4d3cac3401f31f7686a6d2e1db`）。
 这项隔离没有证明重置原因。上表实测在隔离前取得，最终版仅做离线验证。
+
+### B2 Gen4 通用状态与索引间接绘制（离线）
+
+从仓库根目录执行 `./native-metal/scripts/build_stage1_generic_v4.sh --offline`。
+测试随机化两个入口名，编译并检查同一条管线中的 8 路顶点输入和 4 路 BGRA8 输出。
+顶点格式覆盖 Float2/3/4、UChar4Normalized、Half2/4、Int4/UInt4。每个 RT 可独立选择
+开关、源和目标因子及运算，同一 RT 的 RGB 和 alpha 共用配置。
+四个输出分别检查 Repeat + 源 alpha、MirrorRepeat + 加法、自定义边框 + 覆写、
+线性深度比较 + MAX。PCF 使用单层 R32Float，中心四个深度值中三个通过 LESS，
+预期 0.75。当前比较采样限片元阶段的归一化 2D 坐标、隐式 LOD、无偏移和 bias。
+
+Gen125 硬件字段按固定版本的 genxml 和公开寄存器定义核对。普通 7 DWORD
+`3DPRIMITIVE` 无 XP 参数，DW0 的 bit 11 保持零。索引间接绘制的 DW0 为
+`0x7b000405`，三角形列表 DW1 为 `0x104`。5 DWORD 索引缓冲后是五次
+4 DWORD 的 CS 相对加载，依次写入 `0x434/438/430/43c/440`，参数字节偏移
+为 0、4、8、16、12。U16 和 U32 直接绘制各 12/12 DWORD 匹配，间接各
+32/32 匹配。测试的 firstIndex 为 1，baseVertex 和 baseInstance 为 0。
+索引间接仅开放给硬件顶点属性输入，保留 Gen2 系统 ID 路径的拒绝测试。
+编码器检查 VM、字节长度和对齐，调用方必须保证 GPU 参数和索引内容在绑定范围内。
+
+**未通过硬件验收。** 25G342 本次启动的 IntelXe 0.1.8 未在
+`debug.intelxe.waitlat_stats` 提供 `dispatch_faults`，快速回归在首组前报
+`Incomplete counters`。没有 GPU 提交或像素回读。不得把未提供的位图当作零。
+保留每次提交前后四项计数检查和 2 秒 fence 上限。
+
+#### MPS 七库离线复测
+
+按 1.2t 的命令运行两次独立进程组扫描，单项解码与编译各限 2 秒。缓存 ABI 升至 7。
+
+| 25G342 | A | B | 非超时失败 | 超时 | ISA / 3378 | 耗时 |
+|---|---:|---:|---:|---:|---:|---:|
+| 同机基线 | 87 | 94 | 181 | 413 | 2784 | 142.53 s |
+| Gen4 | 74 | 92 | 166 | 438 | 2774 | 148.05 s |
+
+原非超时失败中，10 项在全扫生成 ISA。线程组全局变量的常量 bitcast 保留 SLM
+地址，解除 4 个局部原子阻断。修正 ptrtoint 与 inttoptr 方向、跟踪私有数组
+常量 GEP 偏移以校验 memset、按显式 imageblock 元素宽度计算共享内存步长，
+各新增 2 项。另有 5 项由失败转为超时，未计入新增 ISA。原超时项中 5 项生成 ISA。
+原通过项 2759 个直接通过，25 个超时项按序号与名称串行复验 25/25 通过。
+两次导出均为 4445/4445。协作张量尺寸 30、超限私有分配 29、AGX edgecheck
+26 和 wide.edgecheck 13 仍阻断。以上是编译覆盖，未验证 MPS 数值。
+
+单独复验这 5 个新增超时项，`gatherNDGradient_base` 生成 117888 B ISA，
+4 个 `ndArrayFFTRadixCombined` 变体在 18 秒上限内仍未完成，复验返回失败。
+双浮点字段 PHI 已不再是它们的首错。复验结果不并入全扫，结束后扫描进程数为 0。

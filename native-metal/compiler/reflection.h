@@ -14,7 +14,8 @@ typedef struct {
     bool sampled;
 } nm_texture_info;
 typedef struct {
-    unsigned buffer, offset, stride, components; // float32
+    unsigned buffer, offset, stride, components;
+    enum { NM_FLOAT, NM_UNORM8, NM_HALF, NM_INT4, NM_UINT4 } format;
 } nm_vertex_layout;
 typedef struct {
     nm_buffer_info buffers[31];

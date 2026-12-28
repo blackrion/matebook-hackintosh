@@ -58,6 +58,16 @@ nm_status nm_va_free(nm_va *vm, nm_range range) {
     return NM_RANGE;
 }
 
+static unsigned attribute_size(nm_vertex_layout a) {
+    switch (a.format) {
+    case NM_FLOAT: return a.components*4;
+    case NM_UNORM8: return a.components==4 ? 4 : 0;
+    case NM_HALF: return a.components==2 || a.components==4 ? a.components*2 : 0;
+    case NM_INT4: case NM_UINT4: return a.components==4 ? 16 : 0;
+    default: return 0;
+    }
+}
+
 static nm_status reflect(uint64_t base, nm_pipeline_reflection *r, nm_air_module_t *m,
                          const nm_vertex_layout *attrs) {
     nm_stage_layout *l = r->stages + m->stage;
@@ -94,8 +104,14 @@ static nm_status reflect(uint64_t base, nm_pipeline_reflection *r, nm_air_module
             if (attrs[n].buffer>=31) return NM_SLOT;
             if (!attrs[n].stride || attrs[n].stride>2048 || attrs[n].offset>2047 ||
                 attrs[n].components<1 || attrs[n].components>4 ||
-                attrs[n].offset+4*attrs[n].components>attrs[n].stride ||
+                !attribute_size(attrs[n]) || attrs[n].offset+attribute_size(attrs[n])>attrs[n].stride ||
                 attrs[n].components!=(t->kind==NM_TY_VECTOR ? t->bits : 1)) return NM_LAYOUT;
+            unsigned elem=t->kind==NM_TY_VECTOR ? t->elem_type : a->type_id;
+            if (elem>=m->type_count) return NM_LAYOUT;
+            const nm_bc_type_t *scalar=m->types+elem;
+            if (attrs[n].format==NM_INT4 || attrs[n].format==NM_UINT4) {
+                if (scalar->kind!=NM_TY_INT || scalar->bits!=32) return NM_LAYOUT;
+            } else if (scalar->kind!=NM_TY_FLOAT && scalar->kind!=NM_TY_HALF) return NM_LAYOUT;
             r->attributes[n]=attrs[n];
             r->attribute_mask |= 1u<<n;
             break;
@@ -281,12 +297,27 @@ static nm_status bind_stage(struct isl_device *dev, uint8_t *mem, const nm_stage
         if (!b->samplers[i]) return NM_MISSING;
         if ((unsigned)b->samplers[i]>NM_LINEAR) return NM_UNSUPPORTED;
         bool linear=b->samplers[i]==NM_LINEAR;
+        const nm_sampler *s=b->sampler_state+i;
+        static const unsigned address[]={TCM_CLAMP,TCM_WRAP,TCM_MIRROR,TCM_CLAMP_BORDER};
+        // Intel prefilter encodes the reject condition with operands reversed.
+        static const unsigned shadow[]={PREFILTEROP_ALWAYS,PREFILTEROP_LEQUAL,PREFILTEROP_NOTEQUAL,
+            PREFILTEROP_LESS,PREFILTEROP_GEQUAL,PREFILTEROP_EQUAL,PREFILTEROP_GREATER,PREFILTEROP_NEVER};
+        if ((unsigned)s->x>NM_BORDER || (unsigned)s->y>NM_BORDER ||
+            (unsigned)s->z>NM_BORDER || (unsigned)s->compare>NM_ALWAYS) return NM_INVALID;
+        unsigned border=0;
+        if (s->x==NM_BORDER || s->y==NM_BORDER || s->z==NM_BORDER) {
+            // Two banks after the pointer tables. Compute and fragment are exclusive.
+            border=0x5400-STATE+64*(i+16*!!stage);
+            memcpy(state+border,s->border,sizeof(s->border));
+        }
         GFX125_SAMPLER_STATE_pack(NULL,state+(stage ? SAMPLER : VS_SAMPLERS)+16*i,&(struct GFX125_SAMPLER_STATE){
             .MinModeFilter=linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
             .MagModeFilter=linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST,
             .UAddressMinFilterRoundingEnable=linear,.UAddressMagFilterRoundingEnable=linear,
             .VAddressMinFilterRoundingEnable=linear,.VAddressMagFilterRoundingEnable=linear,
-            .TCXAddressControlMode=TCM_CLAMP,.TCYAddressControlMode=TCM_CLAMP,.TCZAddressControlMode=TCM_CLAMP});
+            .ShadowFunction=shadow[s->compare],.BorderColorPointer=border,
+            .TCXAddressControlMode=address[s->x],.TCYAddressControlMode=address[s->y],
+            .TCZAddressControlMode=address[s->z]});
     }
     return NM_OK;
 }
@@ -316,7 +347,15 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
     for (unsigned i=0;i<p->fs.num_varying_inputs;i++)
         if (p->vs.base.vue_map.varying_to_slot[VARYING_SLOT_VAR0+i]!=(int)i+2 ||
             p->fs.urb_setup[VARYING_SLOT_VAR0+i]!=(int)i) return NM_LAYOUT;
+    static const unsigned factors[]={BLENDFACTOR_ZERO,BLENDFACTOR_ONE,BLENDFACTOR_SRC_ALPHA,
+        BLENDFACTOR_INV_SRC_ALPHA,BLENDFACTOR_DST_ALPHA,BLENDFACTOR_INV_DST_ALPHA,
+        BLENDFACTOR_SRC_COLOR,BLENDFACTOR_INV_SRC_COLOR,BLENDFACTOR_DST_COLOR,BLENDFACTOR_INV_DST_COLOR};
+    nm_blend primary={b->blend,NM_SRC_ALPHA,NM_INV_SRC_ALPHA,NM_ADD};
     for (unsigned i=0;i<r->colors;i++) {
+        nm_blend blend=b->independent_blend ? b->targets[i] : primary;
+        if ((unsigned)blend.src>NM_INV_DST_COLOR || (unsigned)blend.dst>NM_INV_DST_COLOR ||
+            (unsigned)blend.op>NM_MAX) return NM_INVALID;
+        if (!i) primary=blend;
         const nm_image *im=b->color_attachments+i;
         if (!im->memory.va) return NM_MISSING;
         for (unsigned j=0;j<i;j++)
@@ -328,10 +367,10 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
         if (s) return s;
         if (im->width!=w || im->height!=h) return NM_LAYOUT;
         GFX125_BLEND_STATE_ENTRY_pack(NULL,state+BLEND+4+8*i,&(struct GFX125_BLEND_STATE_ENTRY){
-            .ColorBufferBlendEnable=b->blend,.ColorClampRange=COLORCLAMP_RTFORMAT,
+            .ColorBufferBlendEnable=blend.enable,.ColorBlendFunction=blend.op,.AlphaBlendFunction=blend.op,.ColorClampRange=COLORCLAMP_RTFORMAT,
             .PreBlendColorClampEnable=true,.PostBlendColorClampEnable=true,
-            .SourceBlendFactor=BLENDFACTOR_SRC_ALPHA,.DestinationBlendFactor=BLENDFACTOR_INV_SRC_ALPHA,
-            .SourceAlphaBlendFactor=BLENDFACTOR_SRC_ALPHA,.DestinationAlphaBlendFactor=BLENDFACTOR_INV_SRC_ALPHA});
+            .SourceBlendFactor=factors[blend.src],.DestinationBlendFactor=factors[blend.dst],
+            .SourceAlphaBlendFactor=factors[blend.src],.DestinationAlphaBlendFactor=factors[blend.dst]});
     }
     nm_rect v=b->viewport,c=b->scissor;
     if (!rect_ok(v,w,h) || !rect_ok(c,w,h) || (unsigned)b->cull>NM_BACK ||
@@ -348,7 +387,14 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
         .ScissorRectangleXMax=c.x+c.width-1,.ScissorRectangleYMax=c.y+c.height-1});
     memcpy(mem+VS_OFFSET,p->vs_code,p->vs.base.base.program_size);
     memcpy(mem+FS_OFFSET,p->fs_code,p->fs.base.program_size);
-    uint32_t *dw=render_setup_at((uint32_t *)mem,p,false,pipeline->base);
+    unsigned pages=1;
+    for (unsigned stage=0;stage<2;stage++) {
+        for (unsigned i=0;i<r->stages[stage].sampler_count;i++) {
+            const nm_sampler *s=b->stages[stage].sampler_state+i;
+            if (s->x==NM_BORDER || s->y==NM_BORDER || s->z==NM_BORDER) pages=3;
+        }
+    }
+    uint32_t *dw=render_setup_at((uint32_t *)mem,p,false,pipeline->base,pages);
     const nm_stage_layout *vs=r->stages;
     if (vs->table_count>r->colors) EMIT(3DSTATE_BINDING_TABLE_POINTERS_VS,.PointertoVSBindingTable=VS_TABLE);
     if (vs->sampler_count) EMIT(3DSTATE_SAMPLER_STATE_POINTERS_VS,.PointertoVSSamplerState=VS_SAMPLERS);
@@ -413,7 +459,7 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
             nm_vertex_layout a=r->attributes[i];
             if (a.buffer>=31 || a.components<1 || a.components>4) return NM_SLOT;
             nm_range buf=b->stages[0].buffers[a.buffer];
-            nm_status s=check(buf,b->vm,(uint64_t)(b->vertices-1)*a.stride+a.offset+4*a.components,4);
+            nm_status s=check(buf,b->vm,(uint64_t)(b->vertices-1)*a.stride+a.offset+attribute_size(a),a.format==NM_HALF ? 2 : a.format==NM_UNORM8 ? 1 : 4);
             if (s) return s;
             if (buf.bytes>UINT32_MAX) return NM_RANGE;
             GFX125_VERTEX_BUFFER_STATE_pack(NULL,dw,&(struct GFX125_VERTEX_BUFFER_STATE){
@@ -431,7 +477,11 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
             nm_vertex_layout a=r->attributes[i];
             GFX125_VERTEX_ELEMENT_STATE_pack(NULL,dw,&(struct GFX125_VERTEX_ELEMENT_STATE){
                 .Valid=true,.VertexBufferIndex=index++,.SourceElementOffset=a.offset,
-                .SourceElementFormat=formats[a.components-1],.Component0Control=VFCOMP_STORE_SRC,
+                .SourceElementFormat=a.format==NM_UNORM8 ? ISL_FORMAT_R8G8B8A8_UNORM :
+                    a.format==NM_INT4 ? ISL_FORMAT_R32G32B32A32_SINT :
+                    a.format==NM_UINT4 ? ISL_FORMAT_R32G32B32A32_UINT :
+                    a.format==NM_HALF ? (a.components==2 ? ISL_FORMAT_R16G16_FLOAT : ISL_FORMAT_R16G16B16A16_FLOAT) :
+                    formats[a.components-1],.Component0Control=VFCOMP_STORE_SRC,
                 .Component1Control=a.components>=2 ? VFCOMP_STORE_SRC : VFCOMP_STORE_0,
                 .Component2Control=a.components>=3 ? VFCOMP_STORE_SRC : VFCOMP_STORE_0,
                 .Component3Control=a.components>=4 ? VFCOMP_STORE_SRC : VFCOMP_STORE_1_FP});
@@ -508,30 +558,35 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
          .PixelShaderUsesSourceW = p->fs.uses_src_w,
          .PixelShaderRequiresSourceDepthandorWPlaneCoefficients = p->fs.uses_depth_w_coefficients,
          .PixelShaderKillsPixel = p->fs.uses_kill);
-    EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = b->blend,
-         .SourceBlendFactor = BLENDFACTOR_SRC_ALPHA,
-         .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
-         .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,
-         .DestinationAlphaBlendFactor = BLENDFACTOR_INV_SRC_ALPHA);
+    EMIT(3DSTATE_PS_BLEND, .HasWriteableRT = true, .ColorBufferBlendEnable = primary.enable,
+         .SourceBlendFactor = factors[primary.src],
+         .DestinationBlendFactor = factors[primary.dst],
+         .SourceAlphaBlendFactor = factors[primary.src],
+         .DestinationAlphaBlendFactor = factors[primary.dst]);
     if ((unsigned)b->index_type>NM_U32) return NM_INVALID;
     bool indexed=b->index_type!=NM_DIRECT;
     if (indexed) {
         unsigned width=b->index_type==NM_U16 ? 2 : 4;
         nm_status err=check(b->indices,b->vm,(uint64_t)b->vertices*width,width);
         if (err) return err;
+        if (b->indices.bytes>UINT32_MAX || b->indices.bytes%width) return NM_RANGE;
         EMIT(3DSTATE_INDEX_BUFFER,.MOCS=mocs,.IndexFormat=width==2 ? INDEX_WORD : INDEX_DWORD,
-             .BufferStartingAddress=b->indices.va,.BufferSize=b->vertices*width);
+             .BufferStartingAddress=b->indices.va,.BufferSize=b->indirect.va ? b->indices.bytes : b->vertices*width);
     }
     if (b->indirect.va) {
-        // Indexed indirect failed coverage on 7D55. Never submit this combination.
-        if (indexed) return NM_UNSUPPORTED;
-        nm_status err=check(b->indirect,b->vm,16,4);
+        nm_status err=check(b->indirect,b->vm,indexed ? 20 : 16,4);
         if (err) return err;
+        // Indexed draws use VF attributes only. SGVS base-vertex semantics
+        // still need separate validation for vertex_id / instance_id shaders.
+        if (indexed && !r->attribute_mask) return NM_UNSUPPORTED;
         const unsigned regs[]={0x2434,0x2438,0x2430,0x243c};
-        for (unsigned i=0;i<4;i++) load_cs_register(&dw,regs[i],b->indirect.va+4*i);
-        load_cs_register(&dw,0x2440,pipeline->base+SYNC+64); // zero base vertex
+        for (unsigned i=0;i<4;i++) {
+            unsigned field=indexed && i==3 ? 4 : i;
+            load_cs_register(&dw,regs[i],b->indirect.va+4*field);
+        }
+        load_cs_register(&dw,0x2440,indexed ? b->indirect.va+12 : pipeline->base+SYNC+64);
         EMIT(3DPRIMITIVE,.PrimitiveTopologyType=b->strip ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
-             .IndirectParameterEnable=true);
+             .VertexAccessType=indexed ? RANDOM : SEQUENTIAL,.IndirectParameterEnable=true);
     } else {
         EMIT(3DPRIMITIVE,.PrimitiveTopologyType=b->strip ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
              .VertexAccessType=indexed ? RANDOM : SEQUENTIAL,

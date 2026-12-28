@@ -30,9 +30,22 @@ typedef struct {
     bool msaa4; // Tile64 ARRAY, mutually exclusive with tile4
 } nm_image;
 typedef struct {
+    enum nm_address { NM_CLAMP, NM_REPEAT, NM_MIRROR_REPEAT, NM_BORDER } x,y,z;
+    enum { NM_NEVER, NM_LESS, NM_EQUAL, NM_LEQUAL, NM_GREATER, NM_NOT_EQUAL,
+           NM_GEQUAL, NM_ALWAYS } compare;
+    float border[4];
+} nm_sampler;
+typedef struct {
+    bool enable;
+    enum nm_factor { NM_ZERO, NM_ONE, NM_SRC_ALPHA, NM_INV_SRC_ALPHA, NM_DST_ALPHA,
+        NM_INV_DST_ALPHA, NM_SRC_COLOR, NM_INV_SRC_COLOR, NM_DST_COLOR, NM_INV_DST_COLOR } src,dst;
+    enum { NM_ADD, NM_SUBTRACT, NM_REVERSE_SUBTRACT, NM_MIN, NM_MAX } op;
+} nm_blend;
+typedef struct {
     nm_range buffers[31];
     nm_image textures[16];
     enum { NM_UNBOUND, NM_NEAREST, NM_LINEAR } samplers[16];
+    nm_sampler sampler_state[16];
 } nm_resources;
 typedef struct {
     unsigned x,y,width,height;
@@ -47,9 +60,13 @@ typedef struct {
     enum { NM_DIRECT, NM_U16, NM_U32 } index_type;
     nm_range indices;
     // GPU arguments: group counts, or Metal draw arguments. Base instance zero.
+    // Indexed indirect is limited to attribute fetch. Producer guarantees
+    // firstIndex + count fits indices and index + baseVertex fits each stream.
     nm_range indirect;
     const nm_va *vm; // required, with the same base as the linked pipeline
     bool strip, blend;
+    bool independent_blend;
+    nm_blend targets[4];
     enum { NM_NO_CULL, NM_FRONT, NM_BACK } cull;
 } nm_bindings;
 typedef struct {

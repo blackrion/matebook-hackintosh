@@ -93,8 +93,8 @@ static void inputs(uint8_t *mem, nm_bindings *b, nm_vertex_layout *attrs) {
         for (unsigned i=0;i<65536;i++) ((float *)(mem+Z_OFFSET))[i]=1;
     } else {
         bool sky=test==SKY;
-        attrs[0]=(nm_vertex_layout){4,0,16,4};
-        attrs[1]=(nm_vertex_layout){8,0,8,2};
+        attrs[0]=(nm_vertex_layout){4,0,16,4,NM_FLOAT};
+        attrs[1]=(nm_vertex_layout){8,0,8,2,NM_FLOAT};
         v->buffers[4]=(nm_range){BASE+0x10000,64};
         v->buffers[8]=(nm_range){BASE+0x11000,32};
         for (unsigned i=0;i<4;i++) {
@@ -197,7 +197,9 @@ static int run(const char *path, const char *first, const char *second, bool off
         p.graphics.fs.num_varying_inputs!=(test==WIDE ? 6 : 8))) goto done;
     if (wide) {
         nm_bindings bad=b;
-        bad.indirect=(nm_range){BASE+0x6000,20};
+        bad.indirect=(nm_range){BASE+0x6000,16};
+        if (nm_encode(&p,&bad,mem,RT,&bytes)!=NM_RANGE || bytes) goto done;
+        bad.indirect.bytes=20;
         if (nm_encode(&p,&bad,mem,RT,&bytes)!=NM_UNSUPPORTED || bytes) goto done;
         bad=b;bad.indices.bytes=4;
         if (nm_encode(&p,&bad,mem,RT,&bytes)!=NM_RANGE || bytes) goto done;
