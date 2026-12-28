@@ -175,7 +175,6 @@ public:
 };
 OSDefineMetaClassAndStructors(XeAccelSharedUserClient, IOAccelSharedUserClient2)
 
-class IOAccelSegmentResourceList;
 class IOAccelKernelCommand;
 class XeAccelCommandQueue final : public IOAccelCommandQueue {
     OSDeclareDefaultStructors(XeAccelCommandQueue)
@@ -183,6 +182,8 @@ public:
     XE_EXTERNAL(IOAccelCommandQueue, 8)
     bool start(IOService *p) override { return XE_ALLOW_LIVE_HW_START && IOAccelCommandQueue::start(p); }
     void stop(IOService *p) override { if (XE_ALLOW_LIVE_HW_START) IOAccelCommandQueue::stop(p); }
+    IOAccelSegmentResourceList *parseSegmentList(IOAccelShared2 *, const IOAccelSegmentResourceListHeader *,
+                                                 IOAccelDeviceShmem *);
     void processSegmentKernelCommands(IOAccelSegmentResourceList *, const IOAccelKernelCommand *,
                                       const IOAccelKernelCommand *);
     void *getOwningTask() const;
@@ -944,20 +945,29 @@ bool XeAccelResource::initialize(IOAccelNewResourceArgs *args, unsigned long lon
     return ok;
 }
 bool XeAccelResource::prepare() {
-    if (!graphics || (key && !initialized) || depth == ~0u) return false;
+    if (key) XE_FIRST("XeGFX: resource prepare enter graphics=%u initialized=%u depth=%u\n",
+                      unsigned(graphics!=nullptr),unsigned(initialized),depth);
+    auto fail=[this](const char *why) {
+        if (key) XE_FIRST("XeGFX: resource prepare failed=%s\n",why);
+        return false;
+    };
+    if (!graphics) return fail("graphics");
+    if (key && !initialized) return fail("initialize");
+    if (depth == ~0u) return fail("depth");
     // The Family2 accelerator lock is outermost. Its prepare can reenter
     // XeMemoryMap::commitIntoGPUPageTable. Never carry device.gate across it.
     if (key) {
         xe::Locked guard(graphics->gate());
         auto c=graphics->owner(key);
-        if (!c || !c->prepare(key,this)) return false;
+        if (!c) return fail("owner");
+        if (!c->prepare(key,this)) return fail("shared");
     }
     bool prepared=IOAccelResource2::prepare();
     xe::Locked guard(graphics->gate());
     if (framebuffer) XE_FIRST("XeGFX: framebuffer prepare ok=%u\n",unsigned(prepared));
     if (!prepared) {
         if (auto c=graphics->owner(key)) c->complete(this);
-        return false;
+        return fail("family");
     }
     ++depth;
     if (framebuffer && depth==1) graphics->scanoutPrepared(this,true);
@@ -981,47 +991,54 @@ void XeAccelResource::free() {
 // interpret IOAccelVidMemory (+0x88) as an IOMemoryDescriptor.
 bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
     Family::Range range{};
-    if (!owns(k) || !ops.resolve(ops.ctx, k, r, range) || !range.bytes ||
-        (range.surface && range.descriptor)) return false;
+    XE_FIRST("XeGFX: shared prepare enter owns=%u\n",unsigned(owns(k)));
+    auto fail=[](const char *why) {
+        XE_FIRST("XeGFX: shared prepare failed=%s\n",why);
+        return false;
+    };
+    if (!owns(k)) return fail("owner");
+    if (!ops.resolve || !ops.resolve(ops.ctx,k,r,range)) return fail("resolve");
+    if (!range.bytes || (range.surface && range.descriptor)) return fail("range");
     auto d = range.surface ? range.surface->getMemoryDescriptor() : range.descriptor;
-    if (!d) return false;
+    if (!d) return fail("descriptor");
     auto resource=OSDynamicCast(XeAccelResource,r);
-    if (!resource) return false;
+    if (!resource) return fail("class");
     OSObject *surfaceOwner=nullptr;
     if (resource->surfaceChild) {
         // KDK 25G342 newResourceWithIOSurface (22a27,22a3e,22acc) and
         // newResourceWithIOSurfaceDeviceCache (22790,2285e). Only follow
         // the family-owned parent/cache pair for this resource type.
         auto parent=OSDynamicCast(XeAccelResource,queueField<OSObject *>(r,0xe0));
-        if (!parent || parent->key || parent->graphics!=resource->graphics) return false;
+        if (!parent || parent->key || parent->graphics!=resource->graphics) return fail("parent");
         auto cache=queueField<OSObject *>(parent,0xe0);
         if (!cache || !cache->metaCast("IOSurfaceDeviceCache") ||
-            queueField<IOAccelResource2 *>(cache,0x20)!=parent) return false;
+            queueField<IOAccelResource2 *>(cache,0x20)!=parent) return fail("cache");
         auto obj=queueField<OSObject *>(cache,0x10);
-        if (!obj || !obj->metaCast("IOSurface")) return false;
+        if (!obj || !obj->metaCast("IOSurface")) return fail("surface");
         auto surface=reinterpret_cast<const IOSurface *>(obj);
-        if (surface->getMemoryDescriptor()!=d || !surface->validLayout(range.bytes)) return false;
+        if (surface->getMemoryDescriptor()!=d || !surface->validLayout(range.bytes)) return fail("layout");
         auto root=surface->getIOSurfaceRoot();
         if (!root || !xe::authorizedSurface(static_cast<task_t>(space->ownerTask),
                 surface->getSurfaceID(),obj,
                 [root](unsigned id,task_t task){ return root->lookupSurface(id,task); },
-                [](OSObject *held){ held->release(); })) return false;
+                [](OSObject *held){ held->release(); })) return fail("authorization");
         surfaceOwner=obj;
     }
     Slot *entry=find(r);
     if (!entry) for (auto &s:slots) if (!s.dma) { entry=&s; break; }
-    if (!entry || (entry->dma && (entry->backing()!=d || entry->surface!=surfaceOwner))) return false;
+    if (!entry) return fail("slots");
+    if (entry->dma && (entry->backing()!=d || entry->surface!=surfaceOwner)) return fail("backing");
     IOBufferMemoryDescriptor *copy=nullptr;
     xe::sealed::Proof proof{};
     if (!entry->dma && !space->display && xe::sealed::reserved(range.va)) {
-        if (surfaceOwner || range.bytes>12288) return false;
+        if (surfaceOwner || range.bytes>12288) return fail("sealed-range");
         copy=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,kIODirectionInOut,
                                                               range.bytes,0x3ffffffff000ULL);
-        if (!copy) return false;
+        if (!copy) return fail("sealed-copy");
         auto dst=copy->getBytesNoCopy();
         if (dst && d->readBytes(0,dst,range.bytes)==range.bytes)
             proof=xe::sealed::verify(range.va,dst,range.bytes);
-        if (!proof.mask) { copy->release(); return false; }
+        if (!proof.mask) { copy->release(); return fail("sealed-proof"); }
     }
     if (!entry->dma) entry->input=copy ? copy:d;
     // IOMemoryDescriptor physical segments need not equal device addresses.
@@ -1057,11 +1074,21 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
     if (copy) copy->release(); // DMA command now owns the private validated image
     XE_FIRST("XeGFX: user prepare program=%u size=%u ok=%u\n",unsigned(proof.kind),range.bytes,unsigned(prepared));
     if (proof.mask) XE_FIRST("XeGFX: sealed program=%u size=%u ok=%u\n",unsigned(proof.kind),range.bytes,unsigned(prepared));
-    if (prepared && surfaceOwner && !entry->surface) {
+    if (!prepared) return fail("mapping");
+    if (surfaceOwner && !entry->surface) {
         surfaceOwner->retain();
         entry->surface=surfaceOwner;
     }
     return prepared;
+}
+// Family2 +0xa30 (45e7a) delegates to +0x9f0 (45e72), which returns null.
+// Like ICL 2ab80, pass the actual list shmem to the three-argument initializer.
+IOAccelSegmentResourceList *XeAccelCommandQueue::parseSegmentList(IOAccelShared2 *shared,
+        const IOAccelSegmentResourceListHeader *header,IOAccelDeviceShmem *shmem) {
+    if (!XE_ALLOW_LIVE_HW_START || shared!=queueField<IOAccelShared2 *>(this,0x5b8)) return nullptr;
+    auto list=xe::parseFamilyList<IOAccelSegmentResourceList>(shared,header,shmem);
+    XE_FIRST("XeGFX: parseSegmentList ok=%u\n",unsigned(list!=nullptr));
+    return list;
 }
 // Family2 45c34..45c62 brackets slot a00 with list prepare/complete.
 // 33c30..33c50 walks a kernel-owned array of prepared resource pointers.
@@ -1071,19 +1098,23 @@ void XeAccelCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceLis
     IOAccelResource2 *items[XeMaxResources]{};
     unsigned count=list ? xe::unpackFamilyList(queueField<IOAccelResource2 **>(list,0x10),
                                                  queueField<uint32_t>(list,0xc),items):0;
-    if (count && canSubmitCommandBuffer()) {
-        auto r=OSDynamicCast(XeAccelResource,items[0]);
-        if (r && r->graphics && r->depth) {
-            xe::Locked guard(r->graphics->gate());
-            auto c = r->graphics->owner(r->key);
+    auto r=count ? OSDynamicCast(XeAccelResource,items[0]):nullptr;
+    bool canSubmit=canSubmitCommandBuffer();
+    {
+        xe::Locked guard(r && r->graphics ? r->graphics->gate():nullptr);
+        auto c=r && r->graphics ? r->graphics->owner(r->key):nullptr;
+        bool ownerMatch=c && c->space->ownerTask==getOwningTask();
+        bool sharedMatch=r && r->key && r->key==queueField<IOAccelShared2 *>(this,0x5b8);
+        XE_FIRST("XeGFX: segment enter count=%u canSubmit=%u depth=%u ownerTask=%u shared=%u\n",
+                 count,unsigned(canSubmit),r ? r->depth:0,unsigned(ownerMatch),unsigned(sharedMatch));
+        if (canSubmit && r && r->graphics && r->depth) {
             bool first=c && c->space->lane<0;
             auto timeline=r->graphics->timeline();
             bool user=c && !c->space->display;
             unsigned stamp=user && timeline ? timeline->getStamp(0)+1:0;
             if (c) c->space->familyStamp=stamp;
             bool submitted=c && r->graphics->accepting() && (!user || stamp) &&
-                c->space->ownerTask==getOwningTask() && r->key==queueField<IOAccelShared2 *>(this,0x5b8) &&
-                c->submit(items,count,a,b);
+                ownerMatch && sharedMatch && c->submit(items,count,a,b);
             if (c) c->space->familyStamp=0;
             if (submitted && user) {
                 // 45394/45426/4544b: Family2 copies this queue event to

@@ -17,9 +17,18 @@ static const uint32_t linear[]={
     0x13004003,0xfe4008,0,0x3456789a,0xc0ffee12,XeMIEnd
 };
 
+// Per calling thread and per image. A new probe must not read past an old bundle's trace.
+static __thread XeNativeTrace trace;
+const XeNativeTrace *xeNativeLastTrace(void) { return &trace; }
+const XeNativeTrace *xeNativeLastTraceV2(void) { return &trace; }
+
+_Static_assert(sizeof(mach_msg_header_t)==24 && sizeof(struct OSNotificationHeader64)==72 &&
+               kIOAsyncCalloutRefconIndex==2 && sizeof(IOReturn)==4,"25G342 x86_64 async ABI");
 kern_return_t xeNativeWait(mach_port_t wake,unsigned ms) {
     uint64_t end=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+ms*1000000ull;
     for (unsigned i=0;i<2;++i) {
+        trace.wait=(XeWaitTrace){.index=i};
+        XeWaitTrace *w=&trace.wait;
         union { mach_msg_header_t h; unsigned char data[512]; } msg={0};
         uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (now>=end) return kIOReturnTimeout;
@@ -29,25 +38,28 @@ kern_return_t xeNativeWait(mach_port_t wake,unsigned ms) {
         size_t off=sizeof(msg.h)+sizeof(struct OSNotificationHeader64);
         struct OSNotificationHeader64 header;
         uint64_t args[7];
-        IOReturn result;
-        // 25G342 _sendAsyncResult64 +0x79/+0x134: ID 53, 64-bit
-        // reference array, packed result and arguments, tail alignment.
-        size_t payload=sizeof(result)+sizeof(args);
-        if (msg.h.msgh_id!=kOSNotificationMessageID || (msg.h.msgh_bits&MACH_MSGH_BITS_COMPLEX) ||
-            (msg.h.msgh_size!=off+payload && msg.h.msgh_size!=off+payload+4)) return kIOReturnBadMessageID;
+        // XNU _sendAsyncResult64 +0x134: 8 bytes of kernel port expansion
+        // disappear on copyout. User offsets are 24, 96, 100 (packed args).
+        size_t payload=sizeof(w->result)+sizeof(args);
+        w->messageID=msg.h.msgh_id;
+        w->messageSize=msg.h.msgh_size;
+        if ((msg.h.msgh_bits&MACH_MSGH_BITS_COMPLEX) || w->messageSize<off) return kIOReturnBadMessageID;
         memcpy(&header,msg.data+sizeof(msg.h),sizeof(header));
-        memcpy(&result,msg.data+off,sizeof(result));
-        memcpy(args,msg.data+off+sizeof(result),sizeof(args));
-        if (header.size!=payload || (header.type&kIOKitNoticationTypeMask)!=kIOAsyncCompletionNotificationType ||
-            header.reference[kIOAsyncCalloutRefconIndex]!=Ref || result || args[6] ||
-            args[0]!=(i ? XeCompleted:XeScheduled) || args[1]) return kIOReturnIOError;
+        w->headerSize=header.size;
+        w->headerType=header.type;
+        w->ref=header.reference[kIOAsyncCalloutRefconIndex];
+        if (w->messageSize<off+payload) return kIOReturnBadMessageID;
+        memcpy(&w->result,msg.data+off,sizeof(w->result));
+        memcpy(args,msg.data+off+sizeof(w->result),sizeof(args));
+        w->arg0=args[0]; w->arg1=args[1]; w->arg6=args[6];
+        if (w->messageID!=kOSNotificationMessageID ||
+            (w->messageSize!=off+payload && w->messageSize!=off+payload+4)) return kIOReturnBadMessageID;
+        if (w->headerSize!=payload || (w->headerType&kIOKitNoticationTypeMask)!=kIOAsyncCompletionNotificationType ||
+            w->ref!=Ref || w->result || w->arg6 || w->arg0!=(i ? XeCompleted:XeScheduled) || w->arg1)
+            return kIOReturnIOError;
     }
     return KERN_SUCCESS;
 }
-
-// Per calling thread and per image (probe or loaded Metal bundle).
-static __thread XeNativeTrace trace;
-const XeNativeTrace *xeNativeLastTrace(void) { return &trace; }
 
 static kern_return_t allocate(const XeIO *io,io_connect_t shared,uint64_t va,unsigned size,
                               uint32_t *id,void **ptr) {
@@ -161,7 +173,7 @@ kern_return_t xeNativeTransaction(const XeNativeIO *native,io_service_t service,
     }
     if (!kr) {
         trace=(XeNativeTrace){.step="notify"};
-        uint64_t ref[kIOAsyncCalloutCount]={0,0,Ref};
+        uint64_t ref[kIOAsyncCalloutCount]={[kIOAsyncCalloutRefconIndex]=Ref};
         kr=io->notify(port[2],0,wake,ref,kIOAsyncCalloutCount,NULL,0,NULL,NULL);
     }
     XeSubmitArgs submit;

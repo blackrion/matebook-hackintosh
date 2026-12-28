@@ -49,7 +49,7 @@ static int runStage(io_service_t service,enum XeStage stage) {
         if (!module) { fprintf(stderr,"%s\n",dlerror()); return 1; }
         const XeNativeAPI *(*factory)(void)=dlsym(module,"xeNativeAccel");
         const XeNativeAPI *api=factory ? factory():NULL;
-        lastTrace=dlsym(module,"xeNativeLastTrace");
+        lastTrace=dlsym(module,"xeNativeLastTraceV2");
         if (!lastTrace || !api || api->version!=1 || !api->compile(stage,&work)) {
             fputs("Xe native AIR compilation failed\n",stderr); return 1;
         }
@@ -65,6 +65,12 @@ static int runStage(io_service_t service,enum XeStage stage) {
     if (t->va) printf(" va=0x%llx",t->va);
     if (!strcmp(t->step,"alloc")) printf(" reply_va=0x%llx",t->returnedVA);
     printf(" id=%u reply_len=%zu ",t->id,t->replyLength);
+    if (kr && !strcmp(t->step,"wait")) {
+        const XeWaitTrace *w=&t->wait;
+        printf("wait_idx=%u msgh_id=%d msgh_size=%u hdr_size=%u hdr_type=%u ref=0x%llx "
+               "notif_res=0x%x arg0=0x%llx arg1=0x%llx arg6=0x%llx ",w->index,w->messageID,
+               w->messageSize,w->headerSize,w->headerType,w->ref,w->result,w->arg0,w->arg1,w->arg6);
+    }
     if (!readSnapshot(service,&after)) { puts("missing counters"); return 1; }
     if (out.expected) printf("readback=%u/%u ",out.checked,out.expected);
     if (stage && !kr) printf("async=scheduled+completed ");

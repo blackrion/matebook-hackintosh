@@ -2,6 +2,19 @@
 #pragma once
 #include "../../XeMTLDriver/Segment.h"
 namespace xe {
+// Match ICL 0x65aaa. The queue releases a successful list at 0x461a0.
+// Family2 owns namespace lookup, group validation and prepare/complete.
+template<class List,class Shared,class Header,class Shmem>
+List *parseFamilyList(Shared *shared,const Header *header,Shmem *shmem) {
+    if (!shared || !header || !shmem) return nullptr;
+    auto list=new List;
+    if (list && !list->initWithSharedResourceList(shared,header,shmem)) {
+        list->release();
+        return nullptr;
+    }
+    return list;
+}
+
 // 25G342 33acc/33b5d/33bc2: capacity is eight pointers per group,
 // not the submitted resource count. Never dereference padding.
 template<class T>

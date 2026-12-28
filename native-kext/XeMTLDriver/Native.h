@@ -32,11 +32,21 @@ typedef struct {
 const XeNativeAPI *xeNativeAccel(void);
 // Separate diagnostics keep the v1 result and function table ABI intact.
 typedef struct {
+    unsigned index;
+    mach_msg_id_t messageID;
+    mach_msg_size_t messageSize, headerSize;
+    uint32_t headerType;
+    IOReturn result;
+    uint64_t ref, arg0, arg1, arg6;
+} XeWaitTrace;
+typedef struct {
     const char *step;
     unsigned index, id;
     uint64_t va, returnedVA;
     size_t replyLength;
+    XeWaitTrace wait;
 } XeNativeTrace;
+const XeNativeTrace *xeNativeLastTraceV2(void);
 const XeNativeTrace *xeNativeLastTrace(void);
 kern_return_t xeNativeWait(mach_port_t,unsigned);
 kern_return_t xeNativeRun(io_service_t,enum XeStage,const XeWork *,XeResult *);

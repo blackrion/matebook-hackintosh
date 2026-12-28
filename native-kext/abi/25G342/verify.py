@@ -325,6 +325,13 @@ def main():
     family.check("IOAccelSharedUserClient2", "IOUserClient", 0x168, 0x2aea1)
     family.check("IOAccelSubmitter2", "IOUserClient", 0x568, 0x183a7, 2)
     family.check("IOAccelCommandQueue", "IOAccelSubmitter2", 0x6a8, 0x44377)
+    family.check("IOAccelSegmentResourceList", "OSObject", 0x58, 0x3389b)
+    # Boot #12: inheriting both overloads passes a generic vtable comparison
+    # but always returns null before the first resource can be prepared.
+    require(0xa30 in QUEUE and family.symbols[family.slot("IOAccelCommandQueue", 0x9f0)] == 0x45e72
+            and family.symbols[family.slot("IOAccelSegmentResourceList", 0x130)] == 0x33a68
+            and icl.symbols[icl.slot("IGAccelCommandQueue", 0xa30)] == 0x2ab80,
+            "25G342 requires the shmem-aware queue parser")
     family.check("IOAccelResource2", "OSObject", 0x180, 0x2108f, 2)
     family.check("IOAccelDisplayPipe", "IOService", 0x318, 0x491a3)
     family.check("IOAccelDisplayMachine", "IOService", 0x178, 0xdaff)
@@ -370,6 +377,9 @@ def main():
                        (0x3e35d, "ff 90 10 0a 00 00"), (0x3e461, "ff 90 c0 05 00 00 84 c0"),
                        (0xd684, "ff 90 78 08 00 00"), (0xd111, "ff 90 68 08 00 00 48 89"),
                        (0x3f26b, "ff 90 48 0a 00 00"), (0x3f290, "ff 90 50 08 00 00 84 c0"),
+                       (0x45e76, "31 c0 5d c3"), (0x45e8f, "48 8b 80 f0 09 00 00 5d ff e0"),
+                       (0x4612d, "ff 90 30 0a 00 00 48 85 c0 0f 84 8f 02 00 00"),
+                       (0x463cb, "41 bc 09 00 00 00"), (0x45c88, "41 c7 84 24 10 06 00 00 bd 02 00 e0"),
                        (0x26e28, "48 89 43 40"), (0x26e37, "4c 89 63 70"),
                        (0x54ae7, "4c 89 a0 d0 00 00 00"), (0x4a56a, "48 89 8b c8 00 00 00"),
                        (0x4a59e, "ff 90 58 08 00 00 48 85 c0"), (0x4d115, "ff 90 b8 08 00 00"),

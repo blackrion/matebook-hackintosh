@@ -36,6 +36,7 @@ QUEUE = {
     0x978: (0x47882, "23affectedByHardwareResetEbj"),
     0x988: (0x47888, "27shouldHardwareCommandNoopedEv"),
     0xa00: (0x45b1a, "28processSegmentKernelCommandsEP26IOAccelSegmentResourceListPK20IOAccelKernelCommandS4_"),
+    0xa30: (0x45e7a, "16parseSegmentListEP14IOAccelShared2PK32IOAccelSegmentResourceListHeaderP18IOAccelDeviceShmem"),
     0xa78: (0x47890, "22canSubmitCommandBufferEv"),
     0xa80: (0x47898, "24pauseSubmitCommandBufferEv"),
 }

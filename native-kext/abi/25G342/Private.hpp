@@ -50,6 +50,16 @@ XE_OPAQUE(IOAccelCommandQueue, IOAccelSubmitter2, 0x6a8);
 #undef XE_OPAQUE
 
 class IOAccelShared2;
+class IOAccelSegmentResourceListHeader;
+class IOAccelDeviceShmem;
+class IOAccelSegmentResourceList : public OSObject {
+    OSDeclareDefaultStructors(IOAccelSegmentResourceList)
+    unsigned char opaque[0x58 - sizeof(OSObject)];
+public:
+    bool initWithSharedResourceList(IOAccelShared2 *, const IOAccelSegmentResourceListHeader *,
+                                    IOAccelDeviceShmem *);
+};
+static_assert(sizeof(IOAccelSegmentResourceList)==0x58); // Family2 0x3389b
 class IOAccelNewResourceArgs;
 class IOAccelResource2 : public OSObject {
     OSDeclareAbstractStructors(IOAccelResource2)

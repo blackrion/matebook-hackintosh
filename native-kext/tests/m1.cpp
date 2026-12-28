@@ -71,22 +71,42 @@ struct Driver {
     unsigned created=0,shmem=0,opened=0,wakes=0;
     bool linked=false,notified=false,corrupt=false;
     StampBank bank{};
+    bool inheritedParser=false;
+    unsigned queueError=0, listReleases=0;
+    struct List {
+        Driver *owner=nullptr;
+        Allocation *slots[8]{};
+        bool initWithSharedResourceList(Driver *shared,const XeSegmentResourceList *header,uint8_t *shmem) {
+            owner=shared;
+            assert(shmem==owner->pages[1] && reinterpret_cast<const uint8_t *>(header)==shmem+16);
+            if (header->groups!=1 || header->resources!=header->used || header->used>6) return false;
+            for (unsigned i=0;i<header->used;++i) {
+                unsigned index=header->ids[i]-11;
+                if (index>=owner->created) return false;
+                slots[i]=owner->buffers+index;
+            }
+            return true;
+        }
+        void release() { ++owner->listReleases; delete this; }
+    };
     uint32_t *stamps() { return static_cast<uint32_t *>(board.boot.stamps().cpu); }
     static uint64_t stageJob(void *,uint64_t root,uint64_t token) { return root && token; }
     bool submit(const void *args,size_t size) {
         assert(linked && notified && xeValidSubmit(args,size,51,52));
         auto block=reinterpret_cast<XeBatchBlock *>(pages[1]);
         assert(block->count==1 && block->groups==1 && block->resources==created);
-        auto &group=block->group[0];
-        Allocation *slots[8]{},*list[XeMaxResources]{};
-        assert(group.used==created);
-        for (unsigned i=0;i<created;++i) {
-            assert(group.ids[i]==i+11);
-            slots[i]=buffers+i;
-        }
-        assert(unpackFamilyList(slots,8,list)==created);
-        slots[7]=slots[0];
-        assert(!unpackFamilyList(slots,8,list));
+        // Boot #12 inherited 45e7a -> 45e72. A null list sets queue+610
+        // at 463cb/463e6 while selector 1 still reports success.
+        auto header=reinterpret_cast<XeSegmentResourceList *>(pages[1]+16);
+        auto parsed=inheritedParser ? nullptr:parseFamilyList<List>(this,header,pages[1]);
+        if (!parsed) { queueError=9; return true; }
+        Allocation *list[XeMaxResources]{};
+        assert(unpackFamilyList(parsed->slots,8,list)==created);
+        for (unsigned i=0;i<created;++i) assert(list[i]==buffers+i);
+        parsed->slots[7]=parsed->slots[0];
+        assert(!unpackFamilyList(parsed->slots,8,list));
+        parsed->release();
+        assert(listReleases==1);
         AddressSpace::Resident resident[5]{};
         for (unsigned i=0;i<created;++i) {
             auto &b=*list[i];
@@ -178,21 +198,31 @@ struct Driver {
 };
 static Driver *driver;
 static mach_port_t wakePort;
-static void message(unsigned cookie,unsigned status=0) {
+struct Notification {
+    unsigned cookie,status=0;
+    uint64_t ref=0x58454d31,arg1=0;
+    IOReturn result=0;
+    unsigned size=160,headerSize=60,type=150;
+    int id=53;
+};
+static void sendNotification(Notification n) {
     alignas(8) unsigned char bytes[160]{};
     auto h=reinterpret_cast<mach_msg_header_t *>(bytes);
     h->msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND,0);
     h->msgh_remote_port=wakePort;
-    h->msgh_size=sizeof(bytes);
-    h->msgh_id=kOSNotificationMessageID;
-    OSNotificationHeader64 header{};
-    header.size=60;
-    header.type=kIOAsyncCompletionNotificationType;
-    header.reference[2]=0x58454d31;
-    memcpy(bytes+sizeof(*h),&header,sizeof(header));
-    uint64_t args[]={cookie,0,0,0,0,0,status};
-    memcpy(bytes+sizeof(*h)+sizeof(header)+4,args,sizeof(args));
-    assert(!mach_msg(h,MACH_SEND_MSG|MACH_SEND_TIMEOUT,sizeof(bytes),0,MACH_PORT_NULL,100,MACH_PORT_NULL));
+    h->msgh_size=n.size;
+    h->msgh_id=n.id;
+    // Independent wire offsets from XNU. Nonzero timing words catch a shifted decoder.
+    memcpy(bytes+24,&n.headerSize,4);
+    memcpy(bytes+28,&n.type,4);
+    memcpy(bytes+48,&n.ref,8);
+    memcpy(bytes+96,&n.result,4);
+    uint64_t args[]={n.cookie,n.arg1,0x100000002,1,0x300000004,3,n.status};
+    memcpy(bytes+100,args,sizeof(args));
+    assert(!mach_msg(h,MACH_SEND_MSG|MACH_SEND_TIMEOUT,n.size,0,MACH_PORT_NULL,100,MACH_PORT_NULL));
+}
+static void message(unsigned cookie,unsigned status=0) {
+    sendNotification({cookie,status});
 }
 static kern_return_t openPort(io_service_t s,task_port_t task,uint32_t type,io_connect_t *port) {
     assert(s==9 && task==mach_task_self() && unsigned("568"[driver->opened]-'0')==type);
@@ -287,7 +317,8 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         [](mach_port_t q,mach_port_t s)->kern_return_t { assert(q==8 && s==6); driver->linked=true; return 0; },
         [](mach_port_t wake,unsigned ms)->kern_return_t {
             assert(wake==wakePort && ms==2000);
-            message(XeScheduled);
+            message(XeScheduled,driver->queueError);
+            if (driver->queueError) return xeNativeWait(wake,ms);
             driver->execute();
             assert(driver->wakes==1);
             message(XeCompleted);
@@ -311,6 +342,21 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         assert(result.identity.opened==3 && result.identity.queried==2 && old.linked);
         assert(!old.created && !old.shmem && !old.notified && !old.wakes && !old.opened);
         assert(!as.inFlight() && as.tables()==1 && as.renew());
+    }
+    {
+        Driver old{board,gpu,as,XeTimestamp};
+        driver=&old;
+        old.inheritedParser=true;
+        XeResult result{};
+        assert(xeNativeTransaction(&io,9,XeTimestamp,nullptr,&result,wakePort)==kIOReturnIOError);
+        auto t=xeNativeLastTraceV2();
+        assert(!strcmp(t->step,"wait") && t->va==0xfe4000 && t->id==11 && !t->replyLength);
+        auto &w=t->wait;
+        assert(!w.index && w.messageID==53 && w.messageSize==160 && w.headerSize==60 && w.headerType==150);
+        assert(w.ref==0x58454d31 && !w.result && w.arg0==XeScheduled && !w.arg1 && w.arg6==9);
+        assert(!old.opened && !old.wakes && !old.listReleases && !as.inFlight() && as.renew());
+        auto header=reinterpret_cast<XeSegmentResourceList *>(old.pages[1]+16);
+        assert(!parseFamilyList<Driver::List>(&old,header,old.pages[1]) && old.listReleases==1);
     }
     for (unsigned i=0;i<6;++i) {
         XeStage stage=XeStage(i==5 ? 3:i);
@@ -361,9 +407,28 @@ int main() {
     assert(!IOCreateReceivePort(kOSAsyncCompleteMessageID,&wakePort));
     message(XeScheduled);
     assert(xeNativeWait(wakePort,5)!=KERN_SUCCESS);
+    auto &w=xeNativeLastTrace()->wait;
+    assert(w.index==1 && !w.messageSize && !w.arg0);
     message(XeScheduled);
-    message(XeCompleted,1);
+    message(XeCompleted,0xe00002bd);
     assert(xeNativeWait(wakePort,100)==kIOReturnIOError);
+    assert(w.index==1 && w.arg0==XeCompleted && w.arg6==0xe00002bd && !w.result);
+    for (unsigned i=0;i<8;++i) {
+        Notification n{XeScheduled};
+        if (i==0) n.ref=0x10058454d31;
+        if (i==1) n.arg1=1ull<<32;
+        if (i==2) n.result=kIOReturnBadArgument;
+        if (i==3) n.cookie=XeCompleted;
+        if (i==4) n.headerSize=64;
+        if (i==5) n.type=151;
+        if (i==6) n.id=54;
+        if (i==7) n.size=96;
+        sendNotification(n);
+        assert(xeNativeWait(wakePort,100)==(i>=6 ? kIOReturnBadMessageID:kIOReturnIOError));
+        assert(!w.index && w.messageID==n.id && w.messageSize==n.size && w.ref==n.ref);
+        assert(w.headerSize==n.headerSize && w.headerType==n.type && w.result==n.result);
+        assert(w.arg0==(i==7 ? 0:n.cookie) && w.arg1==n.arg1 && !w.arg6);
+    }
     verifyLinked();
     Board board;
     board.run(nullptr,scenario);

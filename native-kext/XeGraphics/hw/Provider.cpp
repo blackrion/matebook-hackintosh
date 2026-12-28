@@ -4,6 +4,7 @@
 #include <IOKit/IOLib.h>
 #include "Platform.hpp"
 #include "../core/TaskRanges.hpp"
+#include "../core/Breadcrumb.hpp"
 #include "Reserve.hpp"
 #include "Binding.hpp"
 #include "Takeover.hpp"
@@ -149,27 +150,36 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     // 25G342 Resource2::map publishes the selected IOAccelMemory at +0x70.
     // Only accept an entire descriptor owned by our SysMemory subclass.
     family.resolve=[](void *,IOAccelShared2 *shared,IOAccelResource2 *r,Family::Range &range) {
-        if (!shared || !r) return false;
+        auto fail=[](const char *why) {
+            XE_FIRST("XeGFX: resolve failed=%s\n",why);
+            return false;
+        };
+        if (!shared || !r) return fail("input");
         auto bytes=reinterpret_cast<const uint8_t *>(r);
         IOAccelMemoryMap *map=nullptr;
         __builtin_memcpy(&map,bytes+0x40,sizeof(map));
         // Type 0 explicit VA must already have a mapping (Family2 2c115).
-        if (!map && !bytes[0x14]) return false;
+        if (!map && !bytes[0x14]) return fail("explicit-map");
         if (!map && r->map()) __builtin_memcpy(&map,bytes+0x40,sizeof(map));
         IOAccelMemory *memory=nullptr;
         __builtin_memcpy(&memory,bytes+0x70,sizeof(memory));
-        if (!map || !memory || !memory->metaCast("XeSysMemory")) return false;
+        if (!map) return fail("map");
+        if (!memory) return fail("memory");
+        if (!memory->metaCast("XeSysMemory")) return fail("class");
         IOAccelMemory *selected=nullptr,*owner=nullptr;
         __builtin_memcpy(&selected,reinterpret_cast<const uint8_t *>(map)+0x18,sizeof(selected));
         __builtin_memcpy(&owner,bytes+0x80,sizeof(owner));
-        if (selected!=memory || (!bytes[0x14] && owner!=memory)) return false;
+        if (selected!=memory) return fail("selection");
+        if (!bytes[0x14] && owner!=memory) return fail("owner");
         IOMemoryDescriptor *d=nullptr;
         __builtin_memcpy(&d,reinterpret_cast<const uint8_t *>(memory)+0xd0,sizeof(d));
         uint64_t n=0;
         __builtin_memcpy(&n,bytes+0xc8,sizeof(n));
-        if (!d || !n || n>32*1024*1024 || (n&4095) || d->getLength()!=n) return false;
+        if (!d) return fail("descriptor");
+        if (!n || n>32*1024*1024 || (n&4095)) return fail("size");
+        if (d->getLength()!=n) return fail("length");
         range={nullptr,d,map->getGPUVirtualAddress(),unsigned(n)};
-        return range.va!=0;
+        return range.va!=0 || fail("va");
     };
     // Called from the actual Family2 PTE commit, after resource->map
     // (0x26e28) and VA assignment (0x52666). Never infer ownership from VA.

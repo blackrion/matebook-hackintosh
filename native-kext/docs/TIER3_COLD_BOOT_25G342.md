@@ -1,6 +1,67 @@
 <!-- SPDX-License-Identifier: MIT -->
 # XeTier3 冷启审计 · MateBook 14 2024 · 7D55 · Tahoe 25G342
 
+## Boot #12 · M1 在 `step=wait` 立即失败
+
+**实机交接证据**来自会话 `3BBC8DE2-C6E8-423D-AE30-A97F19301BF2/m1_probe`，
+基线 `e0c96492`，XeGraphics UUID `6B2B5004-AD85-3D0E-BDC3-FC2F58303B63`。
+本轮未访问实验卷。`01_handshake.out` 为 0.683 ms、`opened=3 queried=2`、`XeGraphics`、`kr=0`。
+`02_mi.dmesg.txt` 与 `90_log.txt` 显示 5/6/8、设备查询、绑定、104 B initialize、allocMemory、
+两次 shmem、通知注册和提交均成功。8/1 耗时 25 µs，提交计数增 1，纹理分配增 4096 B。
+`02_mi.out` 在 0.679 ms 报 `kr=0xe00002ca step=wait va=0xfe4000 id=1 reply_len=0`。
+未见 user prepare、用户 PTE commit 或 segment，`scheduled` 和 `rcs0_irq` 增量均为 0，
+无 panic 或崩溃。原探针未记录通知内容，无法从该日志反推出唯一的 `arg6`。
+
+### 已确认的分派缺口
+
+25G342 Family2 `0x4612d` 调用队列 `+0xa30` 三参数 `parseSegmentList`。旧 Xe 继承了
+`0x45e7a`，它把 shmem 写入 shared `+0x108`，再跳到 `+0x9f0`。后者 `0x45e72` 恒返回空。
+即使两页和资源都有效，`0x46136 → 0x463cb → 0x463e6` 也会把 **9** 写入 queue `+0x610`，
+跳过 prepare 和 `+0xa00`。这条分支可完整解释现象，9 是静态推导和离线复现值。
+`0x453ef` 仍发送 scheduled，随后 `0x45405` 把队列错误复制到 fence `+0xc0`。8/1 可以返回成功。
+
+ICL `0x2ab80 → 0x65aaa` 实现了 `+0xa30`，调用列表 `+0x130` 并释放初始化失败的对象。
+Xe 现在在该槽创建 Family2 自有的 `0x58` B 列表（`0x3389b`），用原 shared、header 和第二页
+调用 `0x33a68`。成功由队列 `0x461a0` 释放，失败就地释放。保留 `+0x9f0` 和 `+0xa00` 的职责。
+`0x33b74 → 0x29de0 → 0x3e84` 用 shared `+0x20` 命名空间按 ID 直接索引，
+与 `0x21297/0x21335` 的 RO `+0x100` 一致。reply `+0x30` 是 `0x2c380/0x2c387` 写入的全局身份。
+
+### 失败位置与下一次判读
+
+以下值为 `queue+0x610` 的十六进制值，先看首条失败通知的 `arg6`，再结合首次内核日志。
+
+| 值 | 25G342 分支 |
+| --- | --- |
+| `0x4` / `0x6` | `0x44fd3/0x4512e` 加速器未就绪或队列已标记，`0x452b6` 优先级权限检查失败且策略为 3。`0x454ac` 可直接发两条错误通知。 |
+| `0x8` | `0x45312/0x45346 → 0x45495` 新建或初始化 fence 失败（`0x3eb5e/0x1d856`），`0x47454` 取页指针失败，或 `0x46351` 临时列表分配或页访问失败。 |
+| `0x9` | `0x4743b` shmem 查找失败、第二页已占用或长度符号位异常，`0x46276` 再查失败或递归深度超过 2，`0x463cb` 列表为空。 |
+| `0xa` | `0x47237/0x4724c/0x472ec` 块类型、长度或对齐错误，`0x4736b` peer 锁失败，`0x46023..0x4610d` 列表头、组大小乘法或命令范围无效。 |
+| `0xe00002bd` | `0x45c88` 或合并路径 `0x45e65` 准备失败。`0x33c26/0x33c50` 遍历非空指针并调资源 `+0x170`，中途失败逆序 complete。 |
+| `0xe00002d8` | Xe 的 `+0xa00` 拒绝提交（`kIOReturnNotReady`）。检查 `segment enter` 的 count、canSubmit、depth、ownerTask、shared 和后续 submitted。 |
+
+M1 的 `block=0` 经 `0x47165/0x472dd/0x47316`，`0x20714` 设置第二页起点 0 和整页长度。
+`0x45fe2` 读取段数 1，`0x45ffd` 跳过 16 B 块头。24 B 列表头后跟一组 88 B，命令区间为 `[0,16)`。
+`list+0xc/+0x10` 为 8 槽容量和指针数组，只有第一项非空。普通 type 0 由 `0x21216` 写入 `r+0x14`，
+`0x2392b` 跳过帧缓冲分配。下表的普通 map 契约保持不变。`resolve failed` 区分映射、所选内存、
+所有者、描述符、长度和 VA。`resource prepare` 与 `shared prepare` 区分所有者、映射和父类失败。
+`0x4785a/0x47868` 读取 queue `+0x570/+0x5b0`，另核对 `+0x5b8`。`0x301b8` 读取通道 0 戳，
+仅接受提交后才递增并写 `+0x5c8`。普通 MI 不授权翻页，stage 仍要求非零 root 和 token。
+
+`0x1d4ba` 传递引用 0/1/2，XNU `0xffffff8000a2522c..5257` 处理端口和 64 位标志，
+`0xffffff8000a1de20` 保留函数与 refcon 在 1/2。`0x1ee9a` 和 `0x1d8fa` 都发结果 0 和七个 64 位参数。
+`_sendAsyncResult64`（`0xffffff8000a1f1f0`）的 64 位分支 `+0x134` 产生用户消息 ID 53、
+长度 160 B（解码也接受去掉尾部填充的 156 B）。偏移 24 为通知头，size=60、type=150，偏移 48 为
+`reference[2]=0x58454d31`，96 为 32 位 result，100 起为 cookie、0、两个时间值各自的全值和高半部、错误。
+`wait_idx=0/1` 分别期待 `0x584501/0x584502`。接收失败时当前项清零，避免沿用上一条通知。
+新探针在 compute/render 要求同包 `xeNativeLastTraceV2`，保留 v1 运行接口。
+
+**离线候选**的隔离 XeGraphics UUID 为 `2AD9A138-BECF-3682-B995-4E895D2AA244`，
+XeFramebuffer `DD98D4C9-295B-3EEF-B769-90D42889026B`，XeMTLDriver `039553C6-6AFC-3245-944D-960C34986313`，
+探针 `B2D00595-4FFB-3593-A949-22A1124481E8`。两个配置均通过 2868 槽比对、17 项摘要和 4 件签名，
+隔离版仅完成导入预检。`tests/m1.cpp` 用本机 Mach 端口和模拟队列复现空列表、失败释放、通知错误及正常退休。
+尚未加载此版本。下次隔离启动须核对上述身份、两条通知、`scheduled=+1 rcs0_irq=+1` 和异常计数无增长，
+失败即停止。普通应用及 WindowServer 的设备分配门禁继续关闭。
+
 ## Boot #10 候选 · Phase M1 原生用户队列
 
 状态为离线通过，待隔离卷实机签收。Boot #9 交接基线为 `34f2dde9`，会话
