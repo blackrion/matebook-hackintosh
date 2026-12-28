@@ -12,7 +12,15 @@ static bool scalar_uint(nir_def *d, uint64_t *value) {
 
 // Four adjacent columns per lane, eight rows per subgroup tile.
 // Metal's 8x8 lane permutation is shared with the packed RHS loader.
-static nir_def *tensor_coord(nir_builder *b,nir_def *idx,unsigned cols,unsigned threads) {
+static nir_def *tensor_coord(nir_builder *b,nir_def *idx,unsigned cols,unsigned rows,unsigned threads) {
+    // When the accumulator holds fewer than four scalars per thread
+    // (or a partial tile group), use a dense, bijective thread-major
+    // assignment. Both the dot product and coordinate query use it.
+    if (cols*rows%(threads*4)) {
+        nir_def *thread=nir_iand_imm(b,nir_load_local_invocation_index(b),threads-1);
+        nir_def *linear=nir_iadd(b,nir_imul_imm(b,idx,threads),thread);
+        return nir_vec2(b,nir_umod_imm(b,linear,cols),nir_udiv_imm(b,linear,cols));
+    }
     nir_def *lane=nir_load_subgroup_invocation(b);
     nir_def *tile=nir_iadd(b,nir_imul_imm(b,nir_ushr_imm(b,idx,2),threads/32),
         nir_iand_imm(b,nir_ushr_imm(b,nir_load_local_invocation_index(b),5),threads/32-1));
@@ -34,7 +42,7 @@ static bool cooperative(nir_builder *b, const nm_bc_inst_t *op, const char *fn,
     for (unsigned i=0;i<8;i++)
         if (!scalar_uint(v[op->ids[i]],&p[i])) return false;
     if (p[0]>2 || p[4] || p[5]>1 || p[6] || p[7]!=1) return false;
-    for (unsigned i=1;i<=3;i++) if (!p[i] || p[i]>512 || p[i]%16) return false;
+    for (unsigned i=1;i<=3;i++) if (!p[i] || p[i]>512 || p[i]%(i==1 && p[0]==2 ? 8 : 16)) return false;
     bool size=!strcmp(fn,"data_size"), coord=!strcmp(fn,"get_coordinate");
     bool elements=!strcmp(fn,"num_elements"), init=!strcmp(fn,"init");
     unsigned type_index=(size ? 8 : coord ? 13 : (elements || init) ? 9 : 10)+p[0];
@@ -56,7 +64,7 @@ static bool cooperative(nir_builder *b, const nm_bc_inst_t *op, const char *fn,
     if (strcmp(fn,"get_element_pointer") &&
         (!scalar_uint(v[op->ids[coord ? 12 : op->count-1]],&threads) ||
          (threads!=32 && threads!=64 && threads!=128))) return false;
-    if (cols*rows%(threads*4)) return false;
+    if (cols*rows%threads || (p[0]!=2 && cols*rows%(threads*4))) return false;
     unsigned count=cols*rows/threads;
     b->shader->info.min_subgroup_size=b->shader->info.max_subgroup_size=32;
     if (size && op->count==12) {
@@ -101,7 +109,7 @@ static bool cooperative(nir_builder *b, const nm_bc_inst_t *op, const char *fn,
     unsigned out=op->ids[10];
     if (!mem[out].temp || !v[out] || v[out]->bit_size!=64 || v[out]->num_components!=1 ||
         glsl_get_length(mem[out].temp->type)<2) return false;
-    nir_def *xy=tensor_coord(b,idx,cols,threads);
+    nir_def *xy=tensor_coord(b,idx,cols,rows,threads);
     nir_def *base=nir_ushr_imm(b,nir_u2u32(b,v[out]),2);
     nir_store_array_var(b,mem[out].temp,base,nir_channel(b,xy,0),1);
     nir_store_array_var(b,mem[out].temp,nir_iadd_imm(b,base,1),nir_channel(b,xy,1),1);
@@ -128,6 +136,39 @@ static bool init_tensor(nir_builder *b,const nm_bc_inst_t *op,frame *f) {
         nir_def *v=nir_load_array_var(b,f->mem[src].temp,nir_iadd_imm(b,idx,j&1));
         nir_store_array_var(b,to,nir_imm_int(b,2+j),v,1);
     }
+    if (glsl_get_length(to->type)>=8)
+        for (unsigned j=6;j<8;j++) nir_store_array_var(b,to,nir_imm_int(b,j),nir_imm_int(b,0),1);
+    return true;
+}
+
+// Store the slice displacement in elements until matmul supplies the
+// element format. The optional origin and shape are consumed immediately.
+static bool slice_tensor(nir_builder *b,const nm_bc_inst_t *op,frame *f) {
+    uint64_t rank;
+    if (op->count!=5 || !scalar_uint(f->v[op->ids[2]],&rank) || rank!=2) return false;
+    storage to=f->mem[op->ids[0]], from=f->mem[op->ids[1]];
+    if (!to.temp || !from.temp || to.stack_offset || from.stack_offset ||
+        glsl_get_length(to.temp->type)<8 || glsl_get_length(from.temp->type)<6) return false;
+    nir_def *d[8];
+    for (unsigned j=0;j<8;j++)
+        d[j]=j<glsl_get_length(from.temp->type) ?
+            nir_load_array_var(b,from.temp,nir_imm_int(b,j)) : nir_imm_int(b,0);
+    nir_def *delta=nir_pack_64_2x32_split(b,d[6],d[7]);
+    for (unsigned i=3;i<=4;i++) {
+        unsigned id=op->ids[i];
+        storage arg=f->mem[id];
+        uint64_t ptr;
+        if (!arg.temp && scalar_uint(f->v[id],&ptr) && !ptr) continue;
+        if (!arg.temp || arg.stack_offset || glsl_get_length(arg.temp->type)<2) return false;
+        for (unsigned j=0;j<2;j++) {
+            nir_def *v=nir_load_array_var(b,arg.temp,nir_imm_int(b,j));
+            if (i==3) delta=nir_iadd(b,delta,nir_imul(b,nir_i2i64(b,v),nir_i2i64(b,d[4+j])));
+            else d[2+j]=v;
+        }
+    }
+    d[6]=nir_unpack_64_2x32_split_x(b,delta);
+    d[7]=nir_unpack_64_2x32_split_y(b,delta);
+    for (unsigned j=0;j<8;j++) nir_store_array_var(b,to.temp,nir_imm_int(b,j),d[j],1);
     return true;
 }
 
@@ -141,6 +182,9 @@ static nir_def *tensor_load(nir_builder *b,nir_variable *var,bool slm,const char
     nir_def *base=nir_pack_64_2x32_split(b,d[0],d[1]);
     nir_def *off=nir_iadd(b,nir_imul(b,nir_u2u64(b,x),nir_i2i64(b,d[4])),
                             nir_imul(b,nir_u2u64(b,y),nir_i2i64(b,d[5])));
+    if (glsl_get_length(var->type)>=8)
+        off=nir_iadd(b,off,nir_pack_64_2x32_split(b,nir_load_array_var(b,var,nir_imm_int(b,6)),
+                                                     nir_load_array_var(b,var,nir_imm_int(b,7))));
     nir_def *addr=nir_iadd(b,base,nir_imul_imm(b,off,bits/8));
     nir_def *value=masked_access(b,addr,nir_b2i16(b,valid),NULL,slm,1,bits);
     return matrix_operand(b,value,type);
@@ -198,7 +242,7 @@ static bool run_tensor(nir_builder *b,const nm_bc_inst_t *op,const char *fn,fram
     nir_goto(b,body);
     b->cursor=nir_after_block(body);
     nir_def *idx=nir_udiv_imm(b,&it->def,c.depth), *k=nir_umod_imm(b,&it->def,c.depth);
-    nir_def *xy=tensor_coord(b,idx,c.cols,threads);
+    nir_def *xy=tensor_coord(b,idx,c.cols,c.rows,threads);
     nir_def *col=nir_channel(b,xy,0), *row=nir_channel(b,xy,1);
     nir_def *x=tensor_load(b,a.temp,!strcmp(left,"tg"),format,k,row);
     nir_def *u=c.transpose ? k : col, *v=c.transpose ? col : k;

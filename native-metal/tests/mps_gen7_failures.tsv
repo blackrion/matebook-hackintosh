@@ -1,0 +1,28 @@
+ordinal	class	entry	Gen6 first error	Gen7 first result	Gen7 verified ISA
+1401	A	reduce_statistics_intermediate	#58 CALL subop=8 color_conversion.MTL_VISIBLE_FN_REF	color_conversion.MTL_VISIBLE_FN_REF	no
+2071	A	scan_add	inline depth or instruction limit	inline budget depth=3 remaining=121 requested=184	no
+2072	A	scan_mul	inline depth or instruction limit	inline budget depth=4 remaining=69 requested=78	no
+2073	A	scan_max	inline depth or instruction limit	inline budget depth=2 remaining=136 requested=757	no
+2074	A	scan_min	inline depth or instruction limit	inline budget depth=4 remaining=15 requested=74	no
+2106	A	ndArrayFusedDepthwisePointwiseConvolution	#36 SELECT subop=0	middlefixPrimary_f.MTL_VISIBLE_FN_REF	no
+2107	A	ndArrayFusedDepthwisePointwiseConvolutionTILEC	#36 SELECT subop=0	middlefixPrimary_f.MTL_VISIBLE_FN_REF	no
+2108	A	ndArrayFusedDepthwisePointwiseConvolutionTILECTILEO	#33 SELECT subop=0	middlefixPrimary_f.MTL_VISIBLE_FN_REF	no
+2119	A	NDArrayVectorMatrixMultiply_1_4	block=12 record=11 operands=3 inst=373	timeout compile 2s	no
+2129	A	MPSNDArrayI4Quantized::NDArrayVectorMatrixMultiplyI4KContiguous_half	invalid AIR entry metadata	timeout compile 2s	no
+2130	A	MPSNDArrayI4Quantized::NDArrayVectorMatrixMultiplyI4KContiguous_bfloat	invalid AIR entry metadata	timeout compile 2s	no
+2131	A	MPSNDArrayI4Quantized::NDArrayVectorMatrixMultiplyI4KContiguous_float	invalid AIR entry metadata	timeout compile 2s	no
+2236	A	gemm_a18	#5 CALL subop=211 air.convert.f.f16.f.f8e5m2	timeout compile 2s	no
+2246	A	MPSNDArrayASTCQuantized::NDArrayMatrixVectorMultiplyNT_ASTC_ushort	invalid AIR entry metadata	ISA	direct
+2247	A	MPSNDArrayASTCQuantized::NDArrayMatrixVectorMultiplyNT_ASTC_uint	invalid AIR entry metadata	ISA	direct
+2287	A	reduce_multiple_passes_axes_min_propagate_NaN	#132 INSERTVAL subop=0	timeout compile 2s	retry
+2288	A	reduce_multiple_passes_axes_max_propagate_NaN	#132 INSERTVAL subop=0	timeout compile 2s	retry
+2322	A	reduce_stitched	#240 CALL subop=36 reductionStitched::invariantValue_fn.MTL_VISIBLE_FN_REF	reductionStitched::invariantValue_fn.MTL_VISIBLE_FN_REF	no
+2339	A	ndArrayHammingDistance_tgMem	block=12 record=11 operands=3 inst=3311	timeout compile 2s	no
+2386	A	ndArrayConvolution2D_PreG13	#522 LOAD subop=0	timeout compile 2s	no
+2541	B	cnnConvWinograd_2x2_3x3_16x16_128	#924 CALL subop=86 llvm.agx2.f32matmad4x4.v2f32	timeout compile 2s	retry
+2542	B	cnnConvWinograd_2x2_3x3_32x32_256	#920 CALL subop=86 llvm.agx2.f32matmad4x4.v2f32	timeout compile 2s	retry
+2543	B	cnnConvWinograd_2x2_3x3_32x16_256	#926 CALL subop=86 llvm.agx2.f32matmad4x4.v2f32	timeout compile 2s	retry
+2544	B	cnnConvWinograd_2x2_3x3_16x32_256	#926 CALL subop=87 llvm.agx2.f32matmad4x4.v2f32	timeout compile 2s	retry
+2545	B	cnnConvWinograd_2x2_3x3_32x32_256_linear	#1269 CALL subop=83 llvm.agx2.f32matmad4x4.v2f32	timeout compile 2s	retry
+2546	B	cnnConvWinograd_2x2_3x3_32x16_256_linear	#1275 CALL subop=82 llvm.agx2.f32matmad4x4.v2f32	timeout compile 2s	retry
+2549	A	cnnConvArrayGeneralA14	block=23 record=1 operands=0 inst=2133	inline budget depth=1 remaining=696 requested=1554	no

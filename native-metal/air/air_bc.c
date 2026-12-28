@@ -257,7 +257,7 @@ static uint32_t push_value(decoder_t *d, uint32_t type_id, bool is_const, int64_
         d->val_cap = ncap;
     }
     uint32_t id = d->mod->value_count++;
-    d->mod->values[id] = (nm_bc_value_t){0};
+    d->mod->values[id] = (nm_bc_value_t){.name=""};
     d->mod->values[id].type_id = type_id;
     d->mod->values[id].is_const = is_const;
     d->mod->values[id].const_i64 = cval;
@@ -533,7 +533,9 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
     }
     if (code == 11) {
         if (nops != 1 && nops != 3) return false;
-        if (nops == 3 && (!ops[2] || ops[2] > UINT32_MAX)) return false;
+        // A zero relative ID refers to the next definition in serialization
+        // order. Check the absolute ID once all blocks have been decoded.
+        if (nops == 3 && ops[2] > UINT32_MAX) return false;
         nm_bc_inst_t in = {.kind = NM_OP_BR, .count = nops, .subop = ops[0],
             .flags = nops == 3 ? ops[1] : 0, .op0 = nops == 3 ? cur - ops[2] : 0};
         return push_inst(d, &in);
@@ -642,7 +644,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
             ops=normalized;
             nops--;
         }
-        bool deep = code == 27 && nops == 5;
+        bool deep = (code == 27 && nops == 5) || (code == 26 && nops == 4);
         if (deep) nops--;
         bool nested = (code == 26 && nops == 3) || (code == 27 && nops == 4);
         if (nested) nops--;
@@ -739,7 +741,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         uint32_t load_ty = (uint32_t)ops[1];
         uint32_t dst = push_value(d, load_ty, false, 0);
         nm_bc_inst_t in = {
-            .kind = NM_OP_LOAD, .dst_val = dst, .dst_type = load_ty, .op0 = ptr
+            .kind = NM_OP_LOAD, .dst_val = dst, .dst_type = load_ty, .op0 = ptr, .flags = ops[2]
         };
         return push_inst(d, &in);
     }
@@ -765,7 +767,7 @@ static bool handle_function_inst(decoder_t *d, uint32_t code, const uint64_t *op
         uint32_t ptr = cur - (uint32_t)ops[0];
         uint32_t val = cur - (uint32_t)ops[1];
         nm_bc_inst_t in = {
-            .kind = NM_OP_STORE, .op0 = ptr, .op1 = val
+            .kind = NM_OP_STORE, .op0 = ptr, .op1 = val, .flags = ops[2]
         };
         return push_inst(d, &in);
     }
@@ -949,8 +951,12 @@ static bool walk_block(decoder_t *d, bitreader_t *br, unsigned abbrev_w, int blo
                 nm_bc_value_t *v = &d->mod->values[j];
                 if (!v->name_size || (d->constants_only && v->global_as!=2)) continue;
                 if (v->name_offset > blob_len || v->name_size > blob_len - v->name_offset ||
-                    v->name_size >= sizeof(v->name)) { ok = false; break; }
-                memcpy(v->name, blob + v->name_offset, v->name_size);
+                    v->name[0] || memchr(blob+v->name_offset,0,v->name_size)) { ok = false; break; }
+                char *name = malloc((size_t)v->name_size+1);
+                if (!name) { ok=false; break; }
+                memcpy(name,blob+v->name_offset,v->name_size);
+                name[v->name_size]=0;
+                v->name=name;
             }
         } else if (block_id == BC_BLK_CONSTANTS) {
             if (code == 1 && nops >= 1) {
@@ -1081,6 +1087,18 @@ static bool parse_constants(decoder_t *d) {
                   md_is_str(d,ref[1],"uchar4") ? NM_FC_UCHAR4 : 0;
     }
     return true;
+}
+
+// Fixed texture arrays carry their count in both the spelling and
+// the by-value pointer's pointee. Require the two representations to agree.
+static bool fixed_half_textures(const nm_air_module_t *m, unsigned type, const char *name) {
+    if (type>=m->type_count || m->types[type].kind!=NM_TY_PTR) return false;
+    unsigned array=m->types[type].elem_type;
+    if (array>=m->type_count || m->types[array].kind!=NM_TY_ARRAY ||
+        !m->types[array].bits || m->types[array].bits>128) return false;
+    char expected[64];
+    snprintf(expected,sizeof(expected),"array<texture2d<half, sample>, %u>",m->types[array].bits);
+    return !strcmp(name,expected);
 }
 
 static bool parse_air_entry_metadata(decoder_t *d) {
@@ -1229,7 +1247,8 @@ arguments: ;
                 } else if (md_is_str(d, tok, "air.arg_type_name") && j + 1 < an->ref_count) {
                     uint32_t name = d->md_refs[an->ref_start + j + 1];
                     arg.array_ref = name && name <= d->md_count && d->md[name-1].kind == MD_STRING &&
-                        !strncmp(d->md_strbuf + d->md[name-1].str_offset,"array_ref<",10);
+                        (!strncmp(d->md_strbuf + d->md[name-1].str_offset,"array_ref<",10) ||
+                         !strncmp(d->md_strbuf + d->md[name-1].str_offset,"array<",6));
                     if (arg.kind == NM_ARG_TEXTURE && name && name <= d->md_count &&
                         d->md[name-1].kind == MD_STRING) {
                         const char *type = d->md_strbuf + d->md[name-1].str_offset;
@@ -1258,6 +1277,9 @@ arguments: ;
                                       md_is_str(d, name, "array_ref<texture2d_array<uint, write>>") ||
                                       md_is_str(d, name, "array_ref<texture2d<float, write>>") ||
                                       md_is_str(d, name, "array_ref<texture2d<half, sample>>") ||
+                                      md_is_str(d, name, "array_ref<texture2d<half, read>>") ||
+                                      (arg.array_ref && fixed_half_textures(d->mod,arg.type_id,
+                                          d->md_strbuf+d->md[name-1].str_offset)) ||
                                       md_is_str(d, name, "array_ref<texture2d<half, write>>") ||
                                       md_is_str(d, name, "array_ref<texture2d_array<float, sample>>") ||
                                       md_is_str(d, name, "array_ref<texture2d_array<float, write>>") ||
@@ -1400,6 +1422,7 @@ arguments: ;
 static bool decode_body(decoder_t *d, unsigned j) {
     nm_air_module_t *root = d->mod;
     nm_air_module_t *h = &root->helpers[root->helper_count++];
+    root->values[d->bodies[j]].helper_index=root->helper_count;
     h->types = root->types;
     h->type_count = root->type_count;
     h->func_params = root->func_params;
@@ -1432,7 +1455,11 @@ static bool decode_helpers(decoder_t *d) {
     if (d->body_count <= 1) return true;
     root->helpers = calloc(d->body_count, sizeof(*root->helpers));
     if (!root->helpers) return false;
-    bool seen[MAX_BODIES] = {0};
+    for (unsigned j=0;j<d->body_count;j++) {
+        unsigned id=d->bodies[j];
+        if (id>=root->first_param_val_id) return false;
+        root->values[id].body_index=j+1;
+    }
     if (root->constant_count) {
         for (unsigned j=0; j<d->body_count; j++) {
             unsigned id = d->bodies[j];
@@ -1441,21 +1468,22 @@ static bool decode_helpers(decoder_t *d) {
             if (!decode_body(d,j)) return false;
             if (!root->static_init) root->static_init = root->helpers;
             root->static_init_count++;
-            seen[j] = true;
         }
     }
     for (unsigned k = 0; k <= root->helper_count; k++) {
         const nm_air_module_t *caller = k ? &root->helpers[k-1] : root;
         for (unsigned i = 0; i < caller->inst_count; i++) {
             const nm_bc_inst_t *call = &caller->insts[i];
-            if (call->kind != NM_OP_CALL) continue;
-            unsigned j = 0;
-            while (j < d->body_count && d->bodies[j] != call->subop) j++;
-            if (j == d->body_count || seen[j]) continue;
-            if (call->subop == root->kernel_fn_val_id || call->subop >= root->first_param_val_id)
-                return false;
-            seen[j] = true;
-            if (!decode_body(d,j)) return false;
+            // A function can escape through a select without a direct call.
+            bool select=call->kind==NM_OP_SELECT;
+            if (!select && call->kind!=NM_OP_CALL) continue;
+            for (unsigned alt=0;alt<(select ? 2u : 1u);alt++) {
+                unsigned id=select ? (alt ? call->op1 : call->op0) : call->subop;
+                if (id>=root->first_param_val_id) continue;
+                const nm_bc_value_t *fn=root->values+id;
+                if (!fn->body_index || fn->helper_index) continue;
+                if (id==root->kernel_fn_val_id || !decode_body(d,fn->body_index-1)) return false;
+            }
         }
     }
     return true;
@@ -1570,6 +1598,8 @@ void nm_air_module_dispose(nm_air_module_t *mod) {
     free(mod->types);
     free(mod->func_params);
     free(mod->args);
+    for (unsigned i=0; i<mod->value_count; i++)
+        if (mod->values[i].name[0]) free((void *)mod->values[i].name);
     free(mod->values);
     free(mod->insts);
     memset(mod, 0, sizeof(*mod));

@@ -5,7 +5,7 @@ import subprocess
 import sys
 import struct
 
-def emit(name, declarations, body, *, texture=False):
+def emit(name, declarations, body, *, texture=False, texture_array=None):
     ir = f'''target triple = "air64-apple-macosx26.0.0"
 {declarations}
 define void @probe(i8 addrspace(1)* %p, i32 %id) {{
@@ -19,6 +19,12 @@ define void @probe(i8 addrspace(1)* %p, i32 %id) {{
 !3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}}
 !4 = !{{i32 1, !"air.thread_position_in_grid"}}
 '''
+    if texture_array:
+        pointer, spelling, size, access = texture_array
+        ir = ir.replace("i8 addrspace(1)*", pointer)
+        ir = ir.replace('!"air.buffer"', '!"air.texture"').replace(
+            'i32 1, !"air.read_write", !"air.address_space", i32 1',
+            f'i32 {size}, !"air.{access}", !"air.arg_type_name", !"{spelling}"')
     if texture:
         ir = ir.replace('!"air.buffer"', '!"air.texture"').replace(
             '!"air.address_space", i32 1', '!"air.arg_type_name", !"texture2d<float, read_write>"')
@@ -425,3 +431,177 @@ declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_f32_f32_f32(i8*,i8
   %r = load <8 x float>, <8 x float>* %ptr
   store <8 x float> %r, <8 x float> addrspace(1)* %src
 """)
+
+# Gen7: each group of eight lanes owns a different tile. Compare the
+# shuffle mapping with dense multiplication, including both output columns.
+for lane in range(32):
+    group, local = divmod(lane, 8)
+    row, pair = divmod(local, 2)
+    for component in range(2):
+        col = 2*pair + component
+        def data(which, l, c):
+            return (l//8)*31 + (l%8//2)*7 + (2*(l%2)+c)*which - 10
+        got = sum(data(1, (lane & ~1) | (k >> 1), k & 1) *
+                  data(3, (lane & ~6) | (k << 1), component) for k in range(4))
+        ref = sum((group*31+row*7+k-10)*(group*31+k*7+3*col-10) for k in range(4))
+        assert got == ref
+
+for bits, ty in [(16, "half"), (32, "float")]:
+    op = f"llvm.agx2.f{bits}matmad4x4.v2f{bits}"
+    v = f"<2 x {ty}>"
+    emit(f"tile4-f{bits}", f"declare {v} @{op}({v},{v},{v})", f"""
+  %ptr = bitcast i8 addrspace(1)* %p to {v} addrspace(1)*
+  %src = getelementptr {v}, {v} addrspace(1)* %ptr, i32 %id
+  %a = load {v}, {v} addrspace(1)* %src
+  %v = call {v} @{op}({v} %a,{v} %a,{v} %a)
+  store {v} %v, {v} addrspace(1)* %src
+""")
+
+emit("fp8-scalar", """
+declare half @air.convert.f.f16.f.f8e5m2(i8)
+declare <4 x half> @air.convert.f.v4f16.f.v4f8e4m3fn(<4 x i8>)
+""", """
+  %i = trunc i32 %id to i8
+  %s = call half @air.convert.f.f16.f.f8e5m2(i8 %i)
+  %v = insertelement <4 x i8> zeroinitializer, i8 %i, i32 1
+  %h = call <4 x half> @air.convert.f.v4f16.f.v4f8e4m3fn(<4 x i8> %v)
+  %r = insertelement <4 x half> %h, half %s, i32 2
+  %q = bitcast i8 addrspace(1)* %p to <4 x half> addrspace(1)*
+  store <4 x half> %r, <4 x half> addrspace(1)* %q
+""")
+
+emit("forward-branch", "", """
+entry:
+  br label %producer
+consumer:
+  br i1 %test, label %write, label %end
+producer:
+  %test = icmp eq i32 %id, 0
+  br label %consumer
+write:
+  store i8 1, i8 addrspace(1)* %p
+  br label %end
+end:
+""")
+
+emit("private-edges", "declare void @llvm.memset.p0i8.i64(i8*,i8,i64,i1)", """
+  %word = alloca i32, align 4
+  store i32 %id, i32* %word
+  %base = bitcast i32* %word to i8*
+  %at = getelementptr i8, i8* %base, i32 1
+  call void @llvm.memset.p0i8.i64(i8* %at,i8 85,i64 2,i1 false)
+  %v = load i32, i32* %word
+  %out = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*
+  store i32 %v, i32 addrspace(1)* %out
+""")
+
+emit("deep-copy", """
+%pair = type {i32, i32}
+%outer = type {[2 x %pair]}
+define internal %outer @make(i32 %x) {
+  %a = insertvalue %outer undef, i32 %x, 0, 1, 0
+  %b = insertvalue %outer %a, i32 7, 0, 1, 1
+  ret %outer %b
+}""", """
+  %a = call %outer @make(i32 %id)
+  %b = insertvalue %outer %a, i32 1, 0, 1, 0
+  %arr = extractvalue %outer %a, 0
+  %x = extractvalue [2 x %pair] %arr, 1, 0
+  %y = extractvalue %outer %b, 0, 1, 0
+  %v = add i32 %x, %y
+  %q = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*
+  store i32 %v, i32 addrspace(1)* %q
+""")
+
+long_name = "helper_" + "a"*520
+emit("select-internal", f"""
+define internal void @{long_name}(i8 addrspace(1)* %a) {{
+  store i8 1, i8 addrspace(1)* %a
+  ret void
+}}
+define internal void @second(i8 addrspace(1)* %a) {{
+  store i8 2, i8 addrspace(1)* %a
+  ret void
+}}""", f"""
+  %cond = icmp eq i32 %id, 0
+  %fn = select i1 %cond, void (i8 addrspace(1)*)* @{long_name}, void (i8 addrspace(1)*)* @second
+  call void %fn(i8 addrspace(1)* %p)
+""")
+
+emit("i1-byte", "", """
+  %q = bitcast i8 addrspace(1)* %p to i1 addrspace(1)*
+  %b = load i1, i1 addrspace(1)* %q, align 1
+  %v = zext i1 %b to i8
+  store i8 %v, i8 addrspace(1)* %p
+""")
+
+emit("wide-phi", "", """
+  %q = bitcast i8 addrspace(1)* %p to <32 x half> addrspace(1)*
+  %stack = alloca <32 x half>, align 64
+  %i = and i32 %id, 31
+  %cond = icmp ult i32 %id, 16
+  br i1 %cond, label %a, label %b
+a:
+  %src = load <32 x half>, <32 x half> addrspace(1)* %q, align 64
+  br label %join
+b:
+  %alt = insertelement <32 x half> zeroinitializer, half 1.0, i32 17
+  br label %join
+join:
+  %v = phi <32 x half> [%src, %a], [%alt, %b]
+  %r = insertelement <32 x half> %v, half 2.0, i32 %i
+  store <32 x half> %r, <32 x half>* %stack, align 64
+  %copy = load <32 x half>, <32 x half>* %stack, align 64
+  %j = xor i32 %i, 16
+  %s = extractelement <32 x half> %copy, i32 %j
+  %o = bitcast i8 addrspace(1)* %p to half addrspace(1)*
+  store half %s, half addrspace(1)* %o
+""")
+
+emit("tensor-slice", f"""
+declare void @air.init_strided_private_tensor.i32.global(i8*,i16,i8 addrspace(1)*,i8*,i8*,i8)
+declare void @air.slice_private_tensor_private_tensor.s.i32(i8*,i8*,i16,i8*,i8*)
+declare i32 @air.get_extent_private_tensor.i32(i8*,i16,i16)
+declare i64 @{coop}data_size({sig},i32,i32,i32,i32)
+""", f"""
+  %d = alloca i8, i64 32, align 8
+  %s = alloca i8, i64 32, align 8
+  %shape = alloca <2 x i32>
+  %stride = alloca <2 x i32>
+  %pos = alloca <2 x i32>
+  store <2 x i32> <i32 16,i32 16>, <2 x i32>* %shape
+  store <2 x i32> <i32 1,i32 16>, <2 x i32>* %stride
+  store <2 x i32> <i32 0,i32 8>, <2 x i32>* %pos
+  %a = bitcast <2 x i32>* %shape to i8*
+  %b = bitcast <2 x i32>* %stride to i8*
+  %c = bitcast <2 x i32>* %pos to i8*
+  call void @air.init_strided_private_tensor.i32.global(i8* %s,i16 2,i8 addrspace(1)* %p,i8* %a,i8* %b,i8 0)
+  store <2 x i32> <i32 16,i32 8>, <2 x i32>* %shape
+  call void @air.slice_private_tensor_private_tensor.s.i32(i8* %d,i8* %s,i16 2,i8* %c,i8* %a)
+  %n = call i32 @air.get_extent_private_tensor.i32(i8* %d,i16 2,i16 1)
+  %bytes = call i64 @{coop}data_size(i32 2,i32 8,i32 16,i32 16,i8 0,i8 0,i8 0,i32 1,{types},i32 128)
+  %k = trunc i64 %bytes to i32
+  %result = add i32 %n, %k
+  %q = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*
+  store i32 %result, i32 addrspace(1)* %q
+""")
+
+# Cross-check tail-word masking against literal byte replacement.
+for start in range(8):
+    for end in range(start, 9):
+        words = [0x67452301, 0xefcdab89]
+        expected = bytearray(struct.pack("<II", *words))
+        expected[start:end] = bytes([85])*(end-start)
+        pos = start
+        while pos < end:
+            n = min(4-pos%4, end-pos)
+            mask = ((1 << (8*n))-1) << (8*(pos%4))
+            words[pos//4] = (words[pos//4] & ~mask) | (0x55555555 & mask)
+            pos += n
+        assert struct.pack("<II", *words) == expected
+print("Gen7: four independent 4x4 tiles and 45 byte ranges matched")
+
+emit("fixed-textures", "", "", texture_array=(
+    "[8 x i8 addrspace(1)*]*", "array<texture2d<half, sample>, 8>", 8, "sample"))
+emit("ref-textures", "", "", texture_array=(
+    "i8 addrspace(1)**", "array_ref<texture2d<half, read>>", 1, "read"))

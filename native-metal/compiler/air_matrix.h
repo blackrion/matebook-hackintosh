@@ -144,3 +144,24 @@ static nir_def *matrix8(nir_builder *b, const char *fn, unsigned n,
     if (!strcmp(out,"bf16")) return pack_bfloat(b,acc);
     return bits==16 ? nir_f2f16(b,acc) : acc;
 }
+
+// Each eight-lane group owns one 4x4 tile. Lane bits 2:1 select a
+// row and bit 0 selects a column pair. Keep the upper lane bits intact.
+static nir_def *matrix4(nir_builder *b, nir_def *a, nir_def *d, nir_def *acc, unsigned bits) {
+    if (!a || !d || !acc || a->num_components!=2 || d->num_components!=2 ||
+        acc->num_components!=2 || a->bit_size!=bits || d->bit_size!=bits ||
+        acc->bit_size!=bits || b->shader->info.workgroup_size[0]%8) return NULL;
+    nir_def *lane=nir_load_subgroup_invocation(b);
+    nir_def *row=nir_iand_imm(b,lane,~1u), *pair=nir_iand_imm(b,lane,~6u);
+    if (bits==16) {
+        a=nir_f2f32(b,a);
+        d=nir_f2f32(b,d);
+        acc=nir_f2f32(b,acc);
+    }
+    for (unsigned k=0;k<4;k++) {
+        nir_def *x=nir_shuffle(b,nir_channel(b,a,k&1),nir_ior_imm(b,row,k>>1));
+        nir_def *y=nir_shuffle(b,d,nir_ior_imm(b,pair,k<<1));
+        acc=nir_ffma(b,x,y,acc);
+    }
+    return bits==16 ? nir_f2f16(b,acc) : acc;
+}

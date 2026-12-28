@@ -82,15 +82,16 @@ typedef struct {
     uint32_t op1;           // Value ID (index / rhs / store val)
     uint32_t op2;
     uint32_t count, ids[256]; // GEP indices, call arguments or PHI (value, block) pairs
-    uint32_t flags;         // Fast-math flags or inbounds
+    uint32_t flags;         // Fast-math flags, inbounds or encoded load/store alignment
 } nm_bc_inst_t;
 
 typedef struct {
     uint32_t name_offset, name_size;
-    char name[512];
+    const char *name; // Owned by the root module, borrowed by helper SSA maps.
     uint32_t global_as;
     uint32_t initializer, cast_source; // one-based global initializer / bitcast source
     unsigned gep_base, gep_type, num_indices, indices[16];
+    uint16_t body_index, helper_index; // One-based, on root function declarations only.
     bool is_const;
     uint32_t type_id;
     int64_t const_i64;

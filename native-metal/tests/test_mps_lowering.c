@@ -17,6 +17,9 @@ static int check(const char *path) {
     nm_intel_cs_binary_t first={0},second={0};
     int status=1;
     if (!nm_air_bc_decode(bytes,n,"probe",&m,error,sizeof(error))) goto done;
+    if ((strstr(path,"/fixed-textures.") || strstr(path,"/ref-textures.")) &&
+        (m.arg_count!=2 || m.args[0].kind!=NM_ARG_TEXTURE || !m.args[0].array_ref ||
+         m.args[0].sampled!=(strstr(path,"/fixed-textures.")!=NULL))) goto done;
     m.strided_callbacks=true;
     if (strstr(path,"/unbounded.")) {
         if (nm_compile_air_to_intel_cs(&m,32,&first,error,sizeof(error)) ||

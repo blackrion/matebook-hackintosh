@@ -12,7 +12,12 @@
 #include "air_matrix.h"
 #include "func_const.h"
 
-typedef struct { nir_def *field[17], **nested[17]; unsigned texture[17], sampler[17]; } aggregate;
+typedef struct aggregate {
+    nir_def *field[17], **nested[17];
+    unsigned texture[17], sampler[17];
+    struct aggregate **child;
+    unsigned chunks;
+} aggregate;
 
 typedef struct pointer_slot {
     nir_variable *owner, *target;
@@ -31,7 +36,7 @@ typedef struct {
 
 typedef struct {
     nir_variable *temp;
-    bool shared, table, visible;
+    bool shared, table, visible, function;
     unsigned short rows, cols, depth;
     bool transpose;
     unsigned stack_offset; // UINT32_MAX when dynamic
@@ -43,6 +48,50 @@ typedef struct {
     aggregate *agg;
     unsigned *textures, *samplers;
 } frame;
+
+// Ordinary wide AIR vectors are unrelated to subgroup matrix fragments.
+// Chunk them into NIR vec16 values, including one PHI per chunk.
+static unsigned wide_chunks(unsigned width) {
+    return width==32 || width==64 || width==128 ? width/16 : 0;
+}
+
+static bool wide_memory(nir_builder *b, aggregate *vec, storage ptr, nir_def *address,
+                        unsigned bits, unsigned align_code, bool store) {
+    if (!address || address->bit_size!=64 || (bits!=16 && bits!=32)) return false;
+    for (unsigned j=0;j<vec->chunks;j++) {
+        nir_def *base=nir_iadd_imm(b,address,j*16*(bits/8));
+        nir_def *value=vec->field[j];
+        if (store && (!value || value->num_components!=16 || value->bit_size!=bits)) return false;
+        if (ptr.temp) {
+            // LLVM encodes alignment as log2(bytes)+1. A dynamic GEP
+            // is safe for word access only with a sufficient guarantee.
+            if (ptr.stack_offset==UINT32_MAX ? align_code<3 : ptr.stack_offset%4) return false;
+            nir_def *index=nir_ushr_imm(b,nir_u2u32(b,base),2);
+            nir_def *words[16];
+            if (store && bits==16) value=nir_bitcast_vector(b,value,32);
+            for (unsigned k=0;k<bits/2;k++) {
+                nir_def *at=nir_iadd_imm(b,index,k);
+                if (store) nir_store_array_var(b,ptr.temp,at,nir_channel(b,value,k),1);
+                else words[k]=nir_load_array_var(b,ptr.temp,at);
+            }
+            if (!store) {
+                value=nir_vec(b,words,bits/2);
+                vec->field[j]=bits==16 ? nir_bitcast_vector(b,value,16) : value;
+            }
+        } else if (!store) {
+            nir_def *parts[4];
+            for (unsigned k=0;k<4;k++) {
+                nir_def *at=nir_iadd_imm(b,base,k*4*(bits/8));
+                parts[k]=ptr.shared ? nir_load_shared(b,4,bits,nir_u2u32(b,at),.align_mul=bits/8) :
+                    nir_load_global(b,4,bits,at,.align_mul=bits/8);
+            }
+            nir_def *lanes[16];
+            for (unsigned k=0;k<16;k++) lanes[k]=nir_channel(b,parts[k/4],k%4);
+            vec->field[j]=nir_vec(b,lanes,16);
+        } else return false;
+    }
+    return true;
+}
 
 static nir_block *append_block(nir_builder *b) {
     nir_block *block = nir_block_create(b->impl);
@@ -196,7 +245,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
     }
     if (depth >= 16 || state->remaining < m->inst_count) {
-        snprintf(program->error,sizeof(program->error),"inline depth or instruction limit");
+        snprintf(program->error,sizeof(program->error),"inline budget depth=%u remaining=%u requested=%u",depth,state->remaining,m->inst_count);
         return NULL;
     }
     state->remaining -= m->inst_count;
@@ -503,6 +552,21 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             v[i] = nir_imm_int64(b,0);
             mem[i].shared = t->addr_space == 3;
         }
+        if (t->kind==NM_TY_VECTOR && wide_chunks(t->bits) && !(fragments && t->bits==64)) {
+            if (t->elem_type>=m->type_count) return NULL;
+            unsigned bits=m->types[t->elem_type].bits;
+            if (bits!=16 && bits!=32) continue;
+            agg[i].chunks=wide_chunks(t->bits);
+            for (unsigned j=0;j<agg[i].chunks;j++) {
+                nir_def *lanes[16];
+                for (unsigned k=0;k<16;k++) {
+                    unsigned idx=j*16+k;
+                    lanes[k]=nir_imm_intN_t(b,idx<64 ? value->lanes[idx] : 0,bits);
+                }
+                agg[i].field[j]=nir_vec(b,lanes,16);
+            }
+            continue;
+        }
         if (t->kind == NM_TY_VECTOR && (t->bits <= 4 || t->bits == 8 || t->bits == 16 || (fragments && t->bits==64)) && t->elem_type < m->type_count) {
             nir_def *lanes[16];
             unsigned bits = m->types[t->elem_type].bits;
@@ -652,6 +716,16 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             else nir_goto(b,blocks[op->subop]);
             continue;
         case NM_OP_PHI: {
+            if (wide_chunks(width) && (dst->bits==16 || dst->bits==32)) {
+                aggregate *out=&agg[op->dst_val];
+                out->chunks=wide_chunks(width);
+                for (unsigned j=0;j<out->chunks;j++) {
+                    nir_phi_instr *phi=nir_phi_instr_create(b->shader);
+                    nir_def_init(&phi->instr,&phi->def,16,dst->bits);
+                    out->field[j]=&phi->def;
+                }
+                continue;
+            }
             // Mirror the materialized fields of a dominating predecessor.
             // Deferred wiring below checks every incoming edge, including
             // loop backedges. Texture status is never synthesized.
@@ -699,6 +773,31 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         case NM_OP_CMP: res = compare(b,op->subop,a,r); break;
         case NM_OP_SELECT:
+            // A closed set of internal functions uses module IDs plus one.
+            // Zero is reserved for the null function pointer.
+            if (cs && (dst->kind==NM_TY_FUNC || (dst->kind==NM_TY_PTR &&
+                dst->elem_type<m->type_count && m->types[dst->elem_type].kind==NM_TY_FUNC))) {
+                unsigned type=dst->kind==NM_TY_FUNC ? op->dst_type : dst->elem_type;
+                nir_def *choices[2]={a,r};
+                for (unsigned j=0;j<2;j++) {
+                    unsigned id=j ? op->op1 : op->op0;
+                    const nm_bc_value_t *value=m->values+id;
+                    if (value->type_id>=m->type_count) return NULL;
+                    const nm_bc_type_t *t=m->types+value->type_id;
+                    if (mem[id].function) {
+                        if ((t->kind==NM_TY_FUNC ? value->type_id : t->elem_type)!=type) return NULL;
+                    } else if (t->kind==NM_TY_FUNC) {
+                        if (value->type_id!=type || id>=root->first_param_val_id) return NULL;
+                        if (!root->values[id].helper_index) return NULL;
+                        choices[j]=nir_imm_int64(b,id+1);
+                    } else if (t->kind!=NM_TY_PTR || t->elem_type!=type ||
+                               (!mem[id].function && (!value->is_const || value->const_i64))) return NULL;
+                }
+                if (!choices[0] || !choices[1] || !z || z->bit_size!=1 || z->num_components!=1) return NULL;
+                mem[op->dst_val].function=true;
+                res=nir_bcsel(b,z,choices[0],choices[1]);
+                break;
+            }
             if (!a || !r || !z || z->bit_size != 1 || a->bit_size != r->bit_size || a->num_components != r->num_components ||
                 (z->num_components != 1 && z->num_components != a->num_components)) return NULL;
             if (mem[op->op0].temp != mem[op->op1].temp ||
@@ -741,6 +840,11 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             res = gep(b,m,op,v,mem[op->op0].temp ? &mem[op->dst_val].stack_offset : NULL,fragments);
             break;
         case NM_OP_STORE: {
+            if (agg[op->op1].chunks) {
+                aggregate *vec=&agg[op->op1];
+                if (!vec->field[0] || !wide_memory(b,vec,mem[op->op0],a,vec->field[0]->bit_size,op->flags,true)) return NULL;
+                continue;
+            }
             if (m==root->static_init && root->specialization) {
                 if (!r || op->op0>=root->first_param_val_id || m->values[op->op0].global_as!=2 ||
                     !state->initialized) return NULL;
@@ -787,6 +891,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             continue;
         }
         case NM_OP_LOAD: {
+            if (wide_chunks(width)) {
+                aggregate *vec=&agg[op->dst_val];
+                vec->chunks=wide_chunks(width);
+                if (!wide_memory(b,vec,mem[op->op0],a,dst->bits,op->flags,false)) return NULL;
+                continue;
+            }
             if (state->initialized && op->op0<root->first_param_val_id && state->initialized[op->op0]) {
                 res=state->initialized[op->op0];
                 if (res->num_components!=width || res->bit_size!=dst->bits) return NULL;
@@ -822,6 +932,13 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             if (!a) snprintf(program->error, sizeof(program->error),
                 "#%u LOAD unresolved pointer %%%u (global initializer=%u, bits=%u)",
                 i, op->op0, m->values[op->op0].initializer, dst->bits);
+            if (a && a->bit_size==64 && width==1 && dst->kind==NM_TY_INT && dst->bits==1 &&
+                !mem[op->op0].temp && !mem[op->op0].shared) {
+                // AIR stores i1 in a byte. Padding bits are not part of the value.
+                nir_def *byte=nir_load_global(b,1,8,a,.align_mul=1);
+                res=nir_ine_imm(b,nir_iand_imm(b,byte,1),0);
+                break;
+            }
             if (!a || a->bit_size != 64 || !width || (width > 4 && width != 8 && width != 16) ||
                 (dst->bits != 8 && dst->bits != 16 && dst->bits != 32 && dst->bits != 64)) return NULL;
             // The pointee address space is independent of the pointer slot's storage.
@@ -950,6 +1067,29 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         case NM_OP_EXTRACT_ELEMENT: {
             bool insert = op->kind == NM_OP_INSERT_ELEMENT;
             const nm_bc_value_t *idx = &m->values[insert ? op->op2 : op->op1];
+            if (agg[op->op0].chunks) {
+                aggregate *src=&agg[op->op0], *out=&agg[op->dst_val];
+                nir_def *index=insert ? z : r;
+                if (!index || index->num_components!=1 || (insert && (!r || r->num_components!=1))) return NULL;
+                if (insert) *out=*src;
+                if (idx->is_const) {
+                    if ((uint64_t)idx->const_i64>=16*src->chunks) return NULL;
+                    unsigned j=idx->const_i64/16, k=idx->const_i64%16;
+                    if (insert) out->field[j]=nir_vector_insert_imm(b,src->field[j],r,k);
+                    else res=nir_channel(b,src->field[j],k);
+                } else {
+                    index=nir_u2u32(b,index);
+                    nir_def *chunk=nir_ushr_imm(b,index,4), *lane=nir_iand_imm(b,index,15);
+                    for (unsigned j=0;j<src->chunks;j++) {
+                        nir_def *match=nir_ieq_imm(b,chunk,j), *part=src->field[j];
+                        if (insert) out->field[j]=nir_bcsel(b,match,nir_vector_insert(b,part,r,lane),part);
+                        else res=j ? nir_bcsel(b,match,part,res) : part;
+                    }
+                    if (!insert) res=nir_vector_extract(b,res,lane);
+                }
+                if (insert) continue;
+                break;
+            }
             if (insert && a && r && z && !idx->is_const && r->num_components == 1 && z->num_components == 1) {
                 res = nir_vector_insert(b,a,r,nir_u2u32(b,z));
                 break;
@@ -986,7 +1126,28 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             break;
         }
         case NM_OP_INSERT_VALUE:
-            if (!r || op->subop >= 17 || op->count) return NULL;
+            if (!r || op->subop >= 17 || op->count>1) return NULL;
+            if (op->count) {
+                // Copy only the modified path. Older SSA aggregates can
+                // remain live across a helper return.
+                if (!op->flags || op->flags>16 || op->ids[0]>=16) return NULL;
+                aggregate *base=&agg[op->op0], *out=&agg[op->dst_val];
+                *out=*base;
+                aggregate *child=rzalloc(program->ctx,aggregate);
+                if (!child) return NULL;
+                if (base->child && base->child[op->subop]) *child=*base->child[op->subop];
+                out->child=rzalloc_array(program->ctx,aggregate *,17);
+                if (!out->child) return NULL;
+                if (base->child) memcpy(out->child,base->child,17*sizeof(*out->child));
+                out->child[op->subop]=child;
+                nir_def **fields=rzalloc_array(program->ctx,nir_def *,16);
+                if (!fields) return NULL;
+                unsigned j=op->flags-1;
+                if (child->nested[j]) memcpy(fields,child->nested[j],16*sizeof(*fields));
+                child->nested[j]=fields;
+                fields[op->ids[0]]=r;
+                continue;
+            }
             if (op->flags) {
                 // Keep nested fields separate from the outer stage outputs.
                 if (op->flags > 16) return NULL;
@@ -1006,10 +1167,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             continue;
         case NM_OP_CALL: {
             const char *name = m->values[op->subop].name;
-            const nm_air_module_t *helper = NULL;
-            for (unsigned j = 0; j < root->helper_count; j++)
-                if (root->helpers[j].kernel_fn_val_id == op->subop)
-                    helper = &root->helpers[j];
+            unsigned h=op->subop<root->first_param_val_id ? root->values[op->subop].helper_index : 0;
+            const nm_air_module_t *helper=h ? root->helpers+h-1 : NULL;
             for (unsigned k=0; k<op->count; k++) if (op->ids[k] >= m->value_count) return NULL;
             if (op->count==2 && a && r && a->bit_size==16 && r->bit_size==16 &&
                 !strcmp(name,"llvm.smax.i16")) {
@@ -1031,6 +1190,12 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             }
             if (cs && !strcmp(name,"air.simdgroup_async_copy_2d.p3i8.p1i8")) {
                 res=copy_tile(b,op,&local);
+                break;
+            }
+            if (cs && op->count==3 && width==2 &&
+                ((dst->kind==NM_TY_FLOAT && !strcmp(name,"llvm.agx2.f32matmad4x4.v2f32")) ||
+                 (dst->kind==NM_TY_HALF && !strcmp(name,"llvm.agx2.f16matmad4x4.v2f16")))) {
+                res=matrix4(b,a,r,z,dst->bits);
                 break;
             }
             if (cs && op->count==3 && (!strcmp(name,"llvm.agx2.f32matmad8x8.v2f32") ||
@@ -1073,20 +1238,41 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (!op->dst_val && !res) continue;
                 break;
             }
+            if (cs && !strcmp(name,"air.slice_private_tensor_private_tensor.s.i32")) {
+                if (!slice_tensor(b,op,&local)) return NULL;
+                continue;
+            }
+            if (cs && !strcmp(name,"air.get_extent_private_tensor.i32")) {
+                uint64_t rank,dim;
+                storage from=mem[op->op0];
+                if (op->count!=3 || !scalar_uint(r,&rank) || rank!=2 || !scalar_uint(z,&dim) ||
+                    dim>=2 || !from.temp || from.stack_offset || glsl_get_length(from.temp->type)<6) return NULL;
+                res=nir_load_array_var(b,from.temp,nir_imm_int(b,2+dim));
+                break;
+            }
             if (cs && !strcmp(name,"air.get_descriptor_size_tensor")) {
                 uint64_t rank, stride;
                 if (op->count!=2 || !scalar_uint(a,&rank) || rank!=2 ||
                     !scalar_uint(r,&stride) || stride!=4) return NULL;
-                res=nir_imm_intN_t(b,24,16);
+                res=nir_imm_intN_t(b,32,16);
                 break;
             }
-            if (op->count==1 && a && a->bit_size==8 && a->num_components==8 &&
-                (!strcmp(name,"air.convert.f.v8f16.f.v8f8e5m2") ||
-                 !strcmp(name,"air.convert.f.v8f16.f.v8f8e4m3") ||
-                 !strcmp(name,"air.convert.f.v8f16.f.v8f8e4m3fn"))) {
-                const char *type=name+strlen("air.convert.f.v8f16.f.v8");
-                res = nir_f2f16(b,matrix_operand(b,a,type));
-                break;
+            if (op->count==1 && a && a->bit_size==8 && a->num_components==width &&
+                dst->kind==NM_TY_HALF && !strncmp(name,"air.convert.f.",14)) {
+                const char *prefix=width==1 ? "air.convert.f.f16.f." :
+                    width==4 ? "air.convert.f.v4f16.f.v4" :
+                    width==8 ? "air.convert.f.v8f16.f.v8" : NULL;
+                if (prefix && !strncmp(name,prefix,strlen(prefix))) {
+                    const char *type=name+strlen(prefix);
+                    if (!strcmp(type,"f8e5m2")) {
+                        res=nir_ishl_imm(b,nir_u2u16(b,a),8);
+                        break;
+                    }
+                    if (!strcmp(type,"f8e4m3") || !strcmp(type,"f8e4m3fn")) {
+                        res=nir_f2f16(b,matrix_operand(b,a,type));
+                        break;
+                    }
+                }
             }
             if (op->count==1 && a && a->bit_size==8 && a->num_components==1 &&
                 !strcmp(name,"air.convert.f.f32.f.f8e5m2")) {
@@ -1217,11 +1403,33 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 }
                 break;
             }
+            if (mem[op->subop].function) {
+                if (op->dst_val || !v[op->subop]) return NULL;
+                unsigned type=m->values[op->subop].type_id;
+                if (type>=m->type_count) return NULL;
+                if (m->types[type].kind==NM_TY_PTR) type=m->types[type].elem_type;
+                nir_block *join=append_block(b);
+                for (unsigned j=0;j<root->helper_count;j++) {
+                    const nm_air_module_t *target=root->helpers+j;
+                    if (target->kernel_fn_type_id!=type) continue;
+                    nir_block *body=append_block(b), *next_case=append_block(b);
+                    nir_goto_if(b,body,nir_ieq_imm(b,v[op->subop],target->kernel_fn_val_id+1),next_case);
+                    b->cursor=nir_after_block(body);
+                    if (!lower(b,root,target,&local,op,depth+1,state,vertex,program)) return NULL;
+                    nir_goto(b,join);
+                    b->cursor=nir_after_block(next_case);
+                }
+                // Calling null is undefined in AIR. Do not execute any helper.
+                nir_jump(b,nir_jump_halt);
+                b->cursor=nir_after_block(join);
+                continue;
+            }
             if (helper) {
                 if (helper->kernel_param_count != op->count) return NULL;
                 res = lower(b,root,helper,&local,op,depth+1,state,vertex,program);
                 if (!op->dst_val && res) continue;
-                if (res && dst->kind == NM_TY_STRUCT && agg[op->dst_val].field[0]) continue;
+                if (res && (dst->kind==NM_TY_STRUCT || dst->kind==NM_TY_ARRAY) &&
+                    (agg[op->dst_val].field[0] || agg[op->dst_val].child || agg[op->dst_val].nested[0])) continue;
                 break;
             }
             if (root->specialization && op->count==1 && a && a->bit_size==8 &&
@@ -1251,15 +1459,25 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 const nm_bc_value_t *len = m->values+op->op2, *vol = m->values+op->ids[3];
                 nir_variable *to = mem[op->op0].temp;
                 unsigned offset=mem[op->op0].stack_offset;
-                if (!a || !to || offset%4 ||
+                if (!a || !to || offset==UINT32_MAX ||
                     !r || r->bit_size != 8 || r->num_components != 1 ||
-                    !len->is_const || (uint64_t)len->const_i64 > 16384 || len->const_i64 % 4 ||
-                    (uint64_t)len->const_i64/4 + offset/4 > glsl_get_length(to->type) ||
+                    !len->is_const || (uint64_t)len->const_i64 > 16384 ||
+                    (uint64_t)len->const_i64 + offset > 4ull*glsl_get_length(to->type) ||
                     !vol->is_const || vol->const_i64) return NULL;
                 nir_def *word = nir_imul_imm(b,nir_u2u32(b,r),0x01010101);
-                nir_def *index = nir_ushr_imm(b,nir_u2u32(b,a),2);
-                for (int j=0; j<len->const_i64/4; j++)
-                    nir_store_array_var(b,to,nir_iadd_imm(b,index,j),word,1);
+                // Preserve bytes outside the half-open range in edge words.
+                unsigned end=offset+len->const_i64;
+                for (unsigned pos=offset; pos<end;) {
+                    unsigned bytes=MIN2(4-pos%4,end-pos);
+                    nir_def *index=nir_imm_int(b,pos/4), *value=word;
+                    if (bytes!=4) {
+                        uint32_t mask=((1u<<(8*bytes))-1)<<(8*(pos%4));
+                        nir_def *old=nir_load_array_var(b,to,index);
+                        value=nir_ior(b,nir_iand_imm(b,old,~mask),nir_iand_imm(b,word,mask));
+                    }
+                    nir_store_array_var(b,to,index,value,1);
+                    pos+=bytes;
+                }
                 continue;
             }
             if (op->count == 4 && !strcmp(name,"llvm.memcpy.p1i8.p1i8.i64")) {
@@ -1862,7 +2080,18 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         }
         case NM_OP_EXTRACT_VALUE:
             if (op->subop >= 17) return NULL;
-            if (op->flags > 16 || (op->flags && !agg[op->op0].nested[op->subop])) return NULL;
+            aggregate *src=&agg[op->op0];
+            if (op->count) {
+                if (op->count!=1 || !op->flags || op->flags>16 || op->ids[0]>=16 ||
+                    !src->child || !src->child[op->subop] || !src->child[op->subop]->nested[op->flags-1]) return NULL;
+                res=src->child[op->subop]->nested[op->flags-1][op->ids[0]];
+                break;
+            }
+            if (!op->flags && src->child && src->child[op->subop]) {
+                agg[op->dst_val]=*src->child[op->subop];
+                continue;
+            }
+            if (op->flags > 16 || (op->flags && !src->nested[op->subop])) return NULL;
             if (!op->flags) {
                 // Extracting a complete nested array preserves its fields for
                 // a subsequent extractvalue in the helper's SSA namespace.
@@ -1900,7 +2129,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         const nm_bc_inst_t *in = &m->insts[k];
         if (in->kind == NM_OP_BR || in->kind == NM_OP_SWITCH || in->kind == NM_OP_UNREACHABLE || in->kind == NM_OP_RET) dest++;
         if (in->kind != NM_OP_PHI) continue;
-        bool composite=m->types[in->dst_type].kind==NM_TY_STRUCT || m->types[in->dst_type].kind==NM_TY_ARRAY;
+        bool composite=agg[in->dst_val].chunks || m->types[in->dst_type].kind==NM_TY_STRUCT || m->types[in->dst_type].kind==NM_TY_ARRAY;
         aggregate *out=&agg[in->dst_val];
         for (unsigned field=0;field<(composite ? 17u : 1u);field++)
         for (unsigned part=0;part<=(out->nested[field] ? 16u : 0u);part++) {
@@ -1935,9 +2164,9 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
     }
     if (call) {
         if (!call->dst_val) a=nir_imm_true(b);
-        else if (!a && agg[return_id].field[0]) {
+        else if (!a && (agg[return_id].field[0] || agg[return_id].child || agg[return_id].nested[0])) {
             caller->agg[call->dst_val] = agg[return_id];
-            a=agg[return_id].field[0];
+            a=agg[return_id].field[0] ? agg[return_id].field[0] : nir_imm_true(b);
         }
         ralloc_free(scratch);
         return a;
@@ -2001,11 +2230,17 @@ nir_shader *nm_lower_cs(const nm_air_module_t *m, const struct brw_compiler *com
     // Structurization can introduce early returns at unreachable exits.
     // Resolve them before BRW divergence analysis requires a single exit.
     nir_lower_returns(b.shader);
+    // Fold byte offsets before classifying indirect stack accesses. Expanding
+    // a constant subscript into a branch tree needlessly multiplies the CFG.
+    nir_opt_copy_prop(b.shader);
+    nir_opt_constant_folding(b.shader);
+    nir_opt_dce(b.shader);
+    nir_opt_cse(b.shader);
     // Preserve the small-array SSA path. Large, indirectly indexed private
     // arrays use per-invocation scratch, never device or threadgroup memory.
-    nir_lower_vars_to_scratch(b.shader,16384,glsl_get_natural_size_align_bytes,
+    nir_lower_vars_to_scratch(b.shader,32,glsl_get_natural_size_align_bytes,
                               glsl_get_natural_size_align_bytes);
-    nir_lower_indirect_derefs_to_if_else_trees(b.shader,nir_var_function_temp,32);
+    nir_lower_indirect_derefs_to_if_else_trees(b.shader,nir_var_function_temp,8);
     nir_validate_shader(b.shader,"AIR compute");
     return b.shader;
 }

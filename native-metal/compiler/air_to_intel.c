@@ -94,6 +94,15 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
             }
         }
     }
+    // Large bodies already have thousands of SSA definitions. Avoid
+    // duplicating loops, and batch spills so each failed graph coloring
+    // relieves more than one live range. Required SIMD widths still win.
+    if (nir_shader_get_entrypoint(nir)->ssa_alloc > 1500) {
+        compiler->nir_options[MESA_SHADER_COMPUTE].max_unroll_iterations=0;
+        nir_opts.code_motion=INTEL_CODE_MOTION_LICM;
+        compiler->spilling_rate=4;
+        compiler->register_pressure_threshold=64;
+    }
     brw_preprocess_nir(compiler, nir, &nir_opts);
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
