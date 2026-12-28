@@ -1,0 +1,51 @@
+# Expanded once per grammar by run_native_ast_lint.py.
+id: legacy-stack-LANG
+language: LANG
+message: Legacy graphics or media identifier
+rule:
+  any:
+    - kind: identifier
+    - kind: type_identifier
+    - kind: field_identifier
+    - kind: namespace_identifier  # Cpp only
+  regex: '^(NMXAccel|NVRM|anv_|vkCreate|vkCmd|avcodec_|avformat_)'
+---
+id: kernel-wrmsr-LANG
+language: LANG
+message: Inline WRMSR is forbidden
+rule:
+  kind: gnu_asm_expression
+  has:
+    field: assembly_code
+    regex: '(?i)(?:\b|\\[nrt])wrmsr\b'
+---
+id: kernel-osobject-cast-LANG
+language: LANG
+message: Avoid a raw OSObject pointer cast
+rule:
+  kind: cast_expression
+  has:
+    field: type
+    kind: type_descriptor
+    regex: '\bOSObject\b.*\*'
+---
+id: kernel-log-format-LANG
+language: LANG
+message: Use a literal format for kernel logging
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        regex: '^(::)?(IOLog|kprintf)$'
+    - has:
+        field: arguments
+        has:
+          nthChild:
+            position: 1
+            ofRule:
+              not: {kind: comment}
+          not:
+            any:
+              - kind: string_literal
+              - kind: concatenated_string

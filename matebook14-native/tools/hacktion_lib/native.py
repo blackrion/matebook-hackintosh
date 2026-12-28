@@ -132,6 +132,8 @@ def abi(out, db, objects):
 def run_native(args):
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["PATH"] += os.pathsep + str(Path.home()/".local/bin")
+    if not args.codeql:
+        run(*PY, "scripts/run_native_ast_lint.py")
     cache = None if args.codeql else shutil.which("ccache")
     print("native compiler cache:", cache or "disabled", flush=True)
     db = {Path(e["file"]): e["arguments"] for e in generate(fast=args.fast)

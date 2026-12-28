@@ -54,16 +54,28 @@ def main():
         results = list(pool.map(analyze, selected))
     errors = sum(r["exit_code"] != 0 for r in results)
     warnings = sum(len(r["warnings"]) for r in results)
+    modules = {}
+    for module in sorted({Path(f).parts[0] for f in files}):
+        units = [r for r in results if Path(r["file"]).parts[0] == module]
+        modules[module] = dict(units=len(units), warnings=sum(len(r["warnings"]) for r in units),
+                               errors=sum(r["exit_code"] != 0 for r in units),
+                               skipped=sum(Path(f).parts[0] == module for f in skipped))
+    failed = bool(errors or (args.strict and warnings))
     if args.json:
-        print(json.dumps(dict(units=len(results), errors=errors, warnings=warnings, skipped=skipped, results=results), indent=2))
+        print(json.dumps(dict(units=len(results), errors=errors, warnings=warnings, skipped=skipped,
+                              strict=args.strict, failed=failed, modules=modules, results=results), indent=2))
     else:
         for name, reason in skipped.items():
             print(f"SKIP {name}: {reason}")
         for r in results:
             if r["diagnostics"] or r["exit_code"]:
                 print(r["file"], r["diagnostics"], sep="\n")
-        print(f"Clang SA: {len(results)} units, {warnings} warnings, {errors} failed")
-    return int(bool(errors or (args.strict and warnings)))
+        for name, stats in modules.items():
+            print(name, "{units} units, {warnings} warnings, {errors} failed, {skipped} skipped".format(**stats))
+        mode = "strict" if args.strict else "default"
+        print(f"Clang SA ({mode}): {'FAIL' if failed else 'PASS'}, {len(results)} units, "
+              f"{warnings} warnings, {errors} failed, {len(skipped)} skipped")
+    return int(failed)
 
 
 if __name__ == "__main__":

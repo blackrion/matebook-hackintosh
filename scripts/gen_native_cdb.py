@@ -179,6 +179,10 @@ def generate(check=False, fast=False):
     entries = []
     if old.exists():
         for e in json.loads(old.read_text()):
+            # Relative native entries are regenerated here even when their
+            # directory still points at the primary checkout.
+            if Path(e["file"]).parts[0] in MODULES:
+                continue
             if old != DB:
                 e = json.loads(json.dumps(e).replace(str(common)+"/", str(ROOT)+"/"))
             file = (ROOT/e["directory"]/e["file"]).resolve()
