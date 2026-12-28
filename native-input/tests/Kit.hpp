@@ -72,6 +72,11 @@ struct IOService : OSObject {
     void close(IOService *p){assert(isOpen(p));owner=nullptr;}
     IOService *getClient(){return occupied ? this : nullptr;}
     static OSObject *nameMatching(const char *n){assert(!strcmp(n,"INTC1083"));return new OSObject;}
+    inline static bool gpioTimeout=false;
+    static IOService *waitForMatchingService(OSObject *match,uint64_t timeout) {
+        assert(match && timeout==5000000000ULL);
+        return gpioTimeout ? nullptr : new IOService;
+    }
     static IOService *copyMatchingService(OSObject *){
         if (!pad) return new IOService;
         ++pad->refs;

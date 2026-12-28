@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../abi/25G342/Diagnostics.hpp"
 class FLMHSet1Provider : public IOService {
     OSDeclareDefaultStructors(FLMHSet1Provider)
 #if FLMH_KBD_ALLOW_START
@@ -52,7 +53,11 @@ class FLMHSet1Provider : public IOService {
         if (!controller.wake(applied)) return recover();
         online=true;
         irq->enable();
-        if (!controller.interrupt(0)) return recover();
+        if (!controller.interrupt(0)) {
+            fail("initial IRQ drain");
+            return recover();
+        }
+        FLMH_LOG("FLMHKeyboard: IRQ1 online\n");
         timer->setTimeoutMS(25);
     }
     static void interrupted(OSObject *target,IOInterruptEventSource *,int count) {
@@ -66,7 +71,8 @@ class FLMHSet1Provider : public IOService {
         self->controller.tick();
         auto desired=self->child->leds();
         if (desired!=self->applied) {
-            if (!self->controller.leds(desired)) return self->recover();
+            if (!self->controller.leds(desired))
+                FLMH_LOG("FLMHKeyboard: LED update failed, scanning retained\n");
             self->applied=desired;
         }
         self->retries=0;
@@ -83,24 +89,29 @@ class FLMHSet1Provider : public IOService {
         }
         return IOPMAckImplied;
     }
+    static bool fail(const char *step) {
+        FLMH_LOG("FLMHKeyboard: failed %s\n",step);
+        (void)step;
+        return false;
+    }
     bool acquire(IOService *port) {
         loop=IOWorkLoop::workLoop();
         irq=IOInterruptEventSource::interruptEventSource(this,interrupted,port,0);
         timer=IOTimerEventSource::timerEventSource(this,tick);
-        if (!loop || !irq || !timer || loop->addEventSource(irq)) return false;
+        if (!loop || !irq || !timer || loop->addEventSource(irq)) return fail("workloop/IRQ source");
         irqAdded=true;
-        if (loop->addEventSource(timer)) return false;
+        if (loop->addEventSource(timer)) return fail("timer source");
         timerAdded=true;
         auto *device=new FLMHKeyboard;
-        if (!device) return false;
+        if (!device) return fail("allocate HID");
         if (!device->init() || !device->attach(this)) {
             device->release();
-            return false;
+            return fail("HID init/attach");
         }
         if (!device->start(this)) {
             device->detach(this);
             device->release();
-            return false;
+            return fail("HID start");
         }
         child=device;
         child->registerService();
@@ -110,7 +121,7 @@ class FLMHSet1Provider : public IOService {
         static IOPMPowerState states[]={
             {1,0,0,0,0,0,0,0,0,0,0,0},
             {1,kIOPMPowerOn|kIOPMDeviceUsable,kIOPMPowerOn,kIOPMPowerOn,0,0,0,0,0,0,0,0}};
-        return registerPowerDriver(this,states,2)==kIOReturnSuccess;
+        return registerPowerDriver(this,states,2)==kIOReturnSuccess || fail("registerPowerDriver");
     }
     void shutdown(IOService *port) {
         if (pm) {
@@ -130,9 +141,14 @@ class FLMHSet1Provider : public IOService {
     }
 public:
     bool start(IOService *port) override {
-        if (!IOService::start(port)) return false;
-        if (resources(port) && (!port->getClient() || port->getClient()==this) &&
-            port->open(this) && acquire(port)) return true;
+        if (!IOService::start(port)) return fail("IOService start");
+        if (!resources(port)) fail("PS2K ports/IRQ1");
+        else if (port->getClient() && port->getClient()!=this) fail("PS2K occupied");
+        else if (!port->open(this)) fail("PS2K open");
+        else if (acquire(port)) {
+            FLMH_LOG("FLMHKeyboard: PS2K HID registered, PM ready\n");
+            return true;
+        }
         shutdown(port);
         IOService::stop(port);
         return false;

@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 struct KeyboardPorts {
     inline static std::deque<uint8_t> fifo;
     inline static Bytes writes;
     inline static uint8_t config=0x24;
     inline static bool configuring=false,busy=false,full=false,silent=false;
+    inline static bool debris=false,aux=false,ignoreIRQ=false;
+    inline static int nack=-1;
     inline static unsigned resend=0,delays=0,reads=0;
     static uint64_t now(){return clockNs/1000;}
     static void delay(){++delays;clockNs+=10000;}
     static uint8_t read(uint16_t port) {
-        if (port==0x64) return (busy ? 2 : 0)|(full || !fifo.empty());
+        if (port==0x64) return (aux ? 32 : 0)|(busy ? 2 : 0)|(full || !fifo.empty());
         assert(port==0x60);
+        aux=false;
         ++reads;
         if (full) return 0x1e;
         assert(!fifo.empty());
@@ -27,12 +31,18 @@ struct KeyboardPorts {
         }
         assert(port==0x60);
         if (configuring) {
-            config=value;
+            config=ignoreIRQ ? value&~1 : value;
             configuring=false;
             return;
         }
         writes.push_back(value);
         if (silent) return;
+        if (value==0xf5 && debris) {
+            aux=true;
+            fifo.push_back(0xfa); // channel two cannot acknowledge F5
+            fifo.push_back(0x1e);
+        }
+        if (value==nack) {fifo.push_back(0xfe);return;}
         if (resend) {--resend;fifo.push_back(0xfe);}
         else fifo.push_back(0xfa);
     }
@@ -133,6 +143,38 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
     timer->fire();
     assert(irq->enabled);
     power(false);
+    P::debris=P::aux=true;
+    P::fifo={0x08,0x30};
+    power(true);
+    assert(irq->enabled && P::fifo.empty() && !held(4) && !held(5));
+    P::debris=false;
+    power(false);
+    for (int optional:{0xf6,0xf0,2,0xed}) {
+        P::writes.clear();
+        P::nack=optional;
+        power(true);
+        assert(irq->enabled && timer->armed && P::config==0x65 && P::writes.back()==0xf4);
+        assert(std::count(P::writes.begin(),P::writes.end(),optional)==3);
+        scan({0x1e});
+        assert(held(4));
+        scan({0x9e});
+        assert(!held(4));
+        if (optional==0xed) {
+            output(1);
+            assert(irq->enabled && timer->delay==25);
+        }
+        power(false);
+    }
+    P::nack=0xf4;
+    power(true);
+    assert(!irq->enabled && timer->delay==50 && P::config==0x24);
+    power(false);
+    P::nack=-1;
+    P::ignoreIRQ=true;
+    power(true);
+    assert(!irq->enabled && timer->delay==50 && P::config==0x24);
+    power(false);
+    P::ignoreIRQ=false;
     P::busy=true;
     P::delays=0;
     power(true);
@@ -158,5 +200,5 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
     IOService::pad=IOService::keyboard=nullptr;
     IOInterruptEventSource::source=padIRQ;
     IOTimerEventSource::source=padTimer;
-    std::puts("PASS START=1 i8042 IRQ1 -> HID -> FLMHLpss -> MT2 2/5 fingers, LED ACK/RESEND, IBF/OBF, storm, 200 PM cycles");
+    std::puts("PASS START=1 i8042 IRQ1 -> HID -> FLMHLpss -> MT2 2/5 fingers, boot AUX/scans, optional NACK, IRQ readback, LED ACK/RESEND, IBF/OBF, storm, 200 PM cycles");
 }

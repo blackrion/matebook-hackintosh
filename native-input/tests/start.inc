@@ -94,8 +94,11 @@ static void startup() {
     unsigned paths=0;
     {
         IOPCIDevice pci;
-        occupied=true;
         FLMHLpss denied;
+        IOService::gpioTimeout=true;
+        assert(!denied.start(&pci) && !pci.enabled && !pci.owner && OSObject::live==2);
+        IOService::gpioTimeout=false;
+        occupied=true;
         assert(!denied.start(&pci) && !pci.enabled && !pci.owner && OSObject::live==2);
         occupied=false;
         for (int fail:{0,1}) {

@@ -12,9 +12,9 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链
 
 [Set1](keyboard/Set1.cpp) 接收已翻译的字节，区分 make/break、E0、Print Screen 假 Shift 和 E1 Pause。键盘 ID 1 是 Page 7 的 232 位位图，包含八个修饰键。锁定状态由系统处理。ID 1 的输出报告含 Num、Caps、Scroll 三位，工作循环合并最新状态后用 0xED 更新 LED。重复 make/break 去重。Consumer ID 2 是 Page 0x0C 单选择器，多键同时按下时取槽号最高者。媒体、静音、音量、屏幕亮度和键盘背光 Usage 见 [Fn](keyboard/Set1.hpp)。华为专有码全部为 `unverified_ec_scancode`，默认空表。构造时可传入生命周期覆盖解码器的最多 16 项 EcBinding，测试用编号纯属合成。
 
-[FLMHKeyboard](keyboard/FLMHKeyboard.cpp) 继承 IOHIDDevice。包内的 [FLMHSet1Provider](keyboard/Provider.inc) 继承 IOService。默认 `FLMH_KBD_ALLOW_START=0`，两类均拒绝启动，沿用全栈离线清单的禁用匹配表，不含端口操作。仅 [构建脚本](scripts/verify_input.sh) 的 START=1 审查副本匹配 IOACPIPlatformDevice / PNP0303。所有者检查 PS2K、两个单字节资源、IRQ 1 及占用情况，打开节点后创建 HID 子设备。两个模式分别核对匹配表和虚表。平台侧旧提示仍写着缺少提供者，未改动跨模块脚本。
+[FLMHKeyboard](keyboard/FLMHKeyboard.hpp) 继承 IOHIDDevice。包内的 [FLMHSet1Provider](keyboard/Provider.inc) 继承 IOService。默认 `FLMH_KBD_ALLOW_START=0`，两类均拒绝启动，沿用全栈离线清单的禁用匹配表，不含端口操作。仅 [构建脚本](scripts/verify_input.sh) 的 START=1 审查副本匹配 IOACPIPlatformDevice / PNP0303。所有者检查 PS2K、两个单字节资源、IRQ 1 及占用情况，打开节点后创建 HID 子设备。两个模式分别核对匹配表和虚表。平台侧旧提示仍写着缺少提供者，未改动跨模块脚本。
 
-[i8042](keyboard/I8042.hpp) 在同一工作循环处理 IRQ、PM 和 LED。唤醒时两次核对控制字，保留第二通道设置，开启翻译，停扫并恢复默认值，选择扫描集 2，恢复 LED 后开启 IRQ 1 和扫描。睡眠和故障时屏蔽事件源，尝试恢复原控制字，释放键盘和消费键。状态轮询间隔 10 µs，输入忙上限 200 次，单字节响应上限 2,000 次，RESEND 每字节最多重发两次。每次最多排空 64 字节，每 25 ms 允许 64 次中断，故障按 50/100/200/400 ms 退避。只在命令事务中等待响应，常态由中断读键。未验证固件时序、实际输出报告格式、IRQ 竞争及睡醒恢复。
+[i8042](keyboard/I8042.hpp) 在同一工作循环处理 IRQ、PM 和 LED。唤醒时两次核对控制字，保留第二通道设置，开启翻译，停扫前有界清除残留扫描码和 AUX 字节。恢复默认值、选择扫描集 2、更新 LED 失败时记录日志并继续。IRQ 1 和翻译位写回后必须通过回读校验，停扫与启扫必须获得 ACK。睡眠和故障时屏蔽事件源，尝试恢复原控制字，释放键盘和消费键。状态轮询间隔 10 µs，输入忙上限 200 次，单字节响应上限 2,000 次，RESEND 每字节最多重发两次。每次最多排空 64 字节，每 25 ms 允许 64 次中断，故障按 50/100/200/400 ms 退避。只在命令事务中等待响应，常态由中断读键。未验证固件时序、实际输出报告格式、IRQ 竞争及睡醒恢复。
 
 批量输入上限 64 B，溢出、未知码、前缀中断超时 50 ms 或单键 30 s 未刷新均清键。发送失败在下一次调用重试双报告释放。超时是离线假设，长按不重复的修饰键可能被提前释放。
 
@@ -73,7 +73,7 @@ FLMHUnknownScans 第 0 项为累计数，其余 32 项循环覆盖，跨睡醒�
 
 ## 隔离启动路径
 
-FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。单独查找 INTC1083，拒绝已有客户端，打开后映射资源 0。IOInterruptEventSource 订阅 GPI0 的 index 0。IOWorkLoop 串行执行中断、50 ms 定时器及 PM 回调。PMinit、joinPMtree 和 registerPowerDriver 由 PCI 所有者负责。上电回调重新校验窗口、控制器类型和 pad 权限。PM 应答只表示回调完成，RESET 确认仍异步等待，1 秒超时。KDK 的 IOService::setPowerState 位于虚表第 253 槽（从 0 计）。GPIO 73 两次采样间隔 1 µs，固定 10 ms 窗内最多处理 16 次本引脚状态，含毛刺。超限时屏蔽并释放，其他引脚不计入。总线活动期间不发首条命令。风暴、NACK、部分读中断、忙超时或初次唤醒失败后，定时器按 50/100/200 ms 退避，每次上电最多重试三次。重新核验所有权、复位并重发 Feature 3/5。耗尽后停用事件源，断电取消待执行重试。时间和频率阈值待硬件校准。
+FLMHLpss 独占打开 PCI 15.0，保存内存解码状态，映射 BAR0。最多等待 5 秒查找 INTC1083，拒绝已有客户端，打开后映射资源 0。IOInterruptEventSource 订阅 GPI0 的 index 0。IOWorkLoop 串行执行中断、50 ms 定时器及 PM 回调。PMinit、joinPMtree 和 registerPowerDriver 由 PCI 所有者负责。上电回调重新校验窗口、控制器类型和 pad 权限。PM 应答只表示回调完成，RESET 确认仍异步等待，1 秒超时。KDK 的 IOService::setPowerState 位于虚表第 253 槽（从 0 计）。GPIO 73 两次采样间隔 1 µs，固定 10 ms 窗内最多处理 16 次本引脚状态，含毛刺。超限时屏蔽并释放，其他引脚不计入。总线活动期间不发首条命令。风暴、NACK、部分读中断、忙超时或初次唤醒失败后，定时器按 50/100/200 ms 退避，每次上电最多重试三次。重新核验所有权、复位并重发 Feature 3/5。耗尽后停用事件源，断电取消待执行重试。时间和频率阈值待硬件校准。
 
 仅在 RESET、描述符和 Feature 写入成功后创建 IOHIDDevice 子设备。总线仍逐字节验证 665 B 描述符并解码 GXTP ID 4。对外由 [HID 描述符](core/Mt2Hid.hpp) 声明 Apple 641 所需集合。下表基于 25G342 的现役 ioreg 与本项目主机仿真，新驱动尚未加载。
 
@@ -117,8 +117,8 @@ MtAdapter 在内核过滤新触点、掌压和边缘误触后直接进入 Mt2Enc
 
 ```sh
 native-input/scripts/verify_input.sh
-native-input/scripts/stage_usb_input.sh
-FLMH_STAGE_ALLOW_START=1 native-input/scripts/stage_usb_input.sh
+native-input/scripts/stage_usb.sh
+FLMH_STAGE_ALLOW_START=1 native-input/scripts/stage_usb.sh
 native-platform/scripts/verify_native_all.sh
 python3 -B -m unittest matebook14-native/tests/test_references.py matebook14-native/tests/test_asset_hygiene.py
 ```
@@ -126,3 +126,10 @@ python3 -B -m unittest matebook14-native/tests/test_references.py matebook14-nat
 SDK 缺少 IOHIDPrivateKeys.h，用空头补齐 include。双模式均用 C++17、-Wall -Wextra -Werror。核对 MH_KEXT_BUNDLE、纯虚引用、KDK 导出和 328 个 IOHIDDevice、266 个 IOService 虚表槽。ASan/UBSan 主机测试覆盖 FIFO、帧边界、触点生命周期、集合分配失败、共享中断、200 次所有者睡醒、100 次核心状态机睡醒和 9 个传输故障位置。另行构建普通分配器版本，用 leaks --atExit 检查主机进程。
 
 打包脚本无参数，自动重跑双模式、ASan/UBSan、独立 TSan 和 leaks。MT2 仿真在本机进程内调用 UUID 固定的 25G342 框架解析合成数据，覆盖 0–5 指、平移、按键、拒收重试、抬起与回绕。主机仿真不触碰输入设备。默认或显式 0 只向 `/tmp/native-input-usb-stage/` 发布 START=0。仅显式 1 向 `/tmp/native-input-usb-stage-isolated/` 发布 START=1，其他值拒绝。两处均对副本做 ad hoc 签名，复核签名、KDK 依赖、导入、虚表和纯虚引用，用 SHA256SUMS 覆盖双包与 REVIEW.txt。实验目录的 REVIEW.txt 包含单测、联测、冲突清单和回退步骤。重复运行保留上一版目录。脚本不会挂载、安装或重启，全栈检查只读取默认包。
+
+
+### 25G342 启动门禁
+
+两套模式均保留非空模块入口，START=0 仍在所有者的 start 拒绝启动。每个包的 HID 和所有者分别编译元类定义，避免 Clang 合并两个构造入口。核验脚本按 SDK 的 4 字节对齐检查 kmod_info 偏移 180 / 188，并检查入口与初始化指针的本地重定位、目标函数及包元数据。
+
+START=1 同时执行 kmutil libraries。该机将 BootKernelExtensions.kc 文件直接传给 --repository 时可能报无法打开并返回 0，因此再以 /System/Library/Extensions 目录调用，逐项核对导入符号的实际 BootKC 来源。签名后重复检查。以上均为离线证据，实机仍需核验 FLMHKeyboard 和 FLMHTouchpad 日志中的 IRQ、RESET 和 HID 上线状态。

@@ -1,77 +1,6 @@
 // SPDX-License-Identifier: MIT
-#ifdef KERNEL
-#include <IOKit/IOBufferMemoryDescriptor.h>
-#include <IOKit/hid/IOHIDDevice.h>
-#include <IOKit/pci/IOPCIDevice.h>
-#include <IOKit/IOInterruptEventSource.h>
-#include <IOKit/IOTimerEventSource.h>
-#include <IOKit/IOWorkLoop.h>
-#include <IOKit/IOLib.h>
-#include <libkern/c++/OSNumber.h>
-#include <libkern/c++/OSString.h>
-#include "../hw/MeteorLake.hpp"
-#include <mach/mach_time.h>
-#else
-#include "../tests/Kit.hpp"
-#endif
-
-#include "../core/Mt2Report.hpp"
-#include "../core/Mt2Hid.hpp"
-#include "../core/MtFeatures.hpp"
-
-#ifndef FLMH_INPUT_ALLOW_START
-#define FLMH_INPUT_ALLOW_START 0
-#endif
-static_assert(FLMH_INPUT_ALLOW_START==0 || FLMH_INPUT_ALLOW_START==1);
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-class FLMHTouchpad : public IOHIDDevice {
-#pragma clang diagnostic pop
-    OSDeclareDefaultStructors(FLMHTouchpad)
-public:
-    bool start(IOService *provider) override {
-        return FLMH_INPUT_ALLOW_START && verified && IOHIDDevice::start(provider);
-    }
-    bool verified=false;
-#if FLMH_INPUT_ALLOW_START
-    flmh::MtFeatures features;
-    using IOHIDDevice::getReport;
-    using IOHIDDevice::setReport;
-    IOReturn getReport(IOMemoryDescriptor *buf,IOHIDReportType type,IOOptionBits options) override {
-        if (type!=kIOHIDReportTypeFeature) return kIOReturnUnsupported;
-        auto reply=features.get(uint8_t(options));
-        if (!reply.size) return kIOReturnUnsupported;
-        if (!buf || buf->getLength()<reply.size) return kIOReturnBadArgument;
-        auto *buffer=OSDynamicCast(IOBufferMemoryDescriptor,buf);
-        if (!buffer && buf->getLength()!=reply.size) return kIOReturnBadArgument;
-        if (buf->writeBytes(0,reply.bytes,reply.size)!=reply.size) return kIOReturnError;
-        if (buffer) buffer->setLength(reply.size);
-        return kIOReturnSuccess;
-    }
-    IOReturn setReport(IOMemoryDescriptor *buf,IOHIDReportType type,IOOptionBits options) override {
-        if (type!=kIOHIDReportTypeFeature || uint8_t(options)!=1) return kIOReturnUnsupported;
-        uint8_t query[2];
-        if (!buf || buf->getLength()!=2 || buf->readBytes(0,query,2)!=2 || query[0]!=1)
-            return kIOReturnBadArgument;
-        return features.select(query[1]) ? kIOReturnSuccess : kIOReturnUnsupported;
-    }
-#endif
-    OSString *newTransportString() const override { return OSString::withCString("I2C"); }
-    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(1452,32); }
-    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(641,32); }
-    OSNumber *newVersionNumber() const override { return OSNumber::withNumber(2052,32); }
-    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(339738624,32); }
-    OSNumber *newReportIntervalNumber() const override { return OSNumber::withNumber(8000,32); }
-    OSString *newProductString() const override { return OSString::withCString("Magic Trackpad 2"); }
-    OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
-    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
-        if (!out || !verified) return kIOReturnBadArgument;
-        *out=IOBufferMemoryDescriptor::withBytes(flmh::mt2Descriptor,sizeof flmh::mt2Descriptor,kIODirectionNone);
-        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
-    }
-};
-OSDefineMetaClassAndStructors(FLMHTouchpad, IOHIDDevice)
+#include "../abi/25G342/Diagnostics.hpp"
+#include "FLMHTouchpad.hpp"
 
 class FLMHLpss : public IOService {
     OSDeclareDefaultStructors(FLMHLpss)
@@ -124,33 +53,36 @@ class FLMHLpss : public IOService {
     flmh::Mt2Encoder encoder{{this,report}};
     bool publish() {
         auto *device=new FLMHTouchpad;
-        if (!device) return false;
+        if (!device) return fail("allocate HID");
         if (!device->init() || !device->attach(this)) {
             device->release();
-            return false;
+            return fail("HID init/attach");
         }
         device->verified=true;
         if (!device->start(this)) {
             device->detach(this);
             device->release();
-            return false;
+            return fail("HID start");
         }
         child=device;
         child->registerService();
+        FLMH_LOG("FLMHTouchpad: streaming, HID registered\n");
         return true;
     }
     bool wake() {
         if (child) child->features.reset();
         flmh::Community73 pin{};
         auto io=regs(bar);
-        if (!flmh::MeteorLake::controller(io,bar->getPhysicalAddress(),bar->getLength()) ||
-            !flmh::MeteorLake::resolve(regs(community),community->getPhysicalAddress(),
-                                       community->getLength(),pin)) return false;
+        if (!flmh::MeteorLake::controller(io,bar->getPhysicalAddress(),bar->getLength()))
+            return fail("I2C0 controller");
+        if (!flmh::MeteorLake::resolve(regs(community),community->getPhysicalAddress(),
+                                       community->getLength(),pin)) return fail("GPIO73 resolve");
         if (!session) session=new flmh::InputSession(pin,io,encoder.sink());
         else session->gpio=flmh::GpioInt73(pin);
-        if (!session) return false;
+        if (!session) return fail("allocate session");
         session->events.bindTyping(typing);
-        if (!session->power.setPowerState(true,now())) return false;
+        if (!session->power.setPowerState(true,now())) return fail("GPIO prepare/HID wake");
+        FLMH_LOG("FLMHTouchpad: waiting for RESET IRQ\n");
         irq->enable();
         timer->setTimeoutMS(50);
         return true;
@@ -163,6 +95,8 @@ class FLMHLpss : public IOService {
     void retryLater() {
         irq->disable();
         online=false;
+        FLMH_LOG("FLMHTouchpad: recovery attempt=%u state=%u\n",retries,
+                 session ? unsigned(session->power.state()) : 0);
         recovering=retries<3;
         if (recovering) timer->setTimeoutMS(50u<<retries++);
         else timer->cancelTimeout();
@@ -188,26 +122,32 @@ class FLMHLpss : public IOService {
             else self->timer->setTimeoutMS(50);
         }
     }
+    static bool fail(const char *step) {
+        FLMH_LOG("FLMHTouchpad: failed %s\n",step);
+        (void)step;
+        return false;
+    }
     bool acquire() {
         if (!pci || pci->getDeviceNumber()!=0x15 || pci->getFunctionNumber()!=0 ||
-            !pci->open(this)) return false;
+            !pci->open(this)) return fail("PCI 15.0/open");
         memory=pci->setMemoryEnable(true);
         bar=pci->mapDeviceMemoryWithRegister(0x10);
+        if (!bar || bar->getLength()!=4096) return fail("I2C0 BAR0 mapping");
         auto *match=nameMatching("INTC1083");
-        if (!match) return false;
-        port=copyMatchingService(match);
+        if (!match) return fail("INTC1083 matching");
+        port=waitForMatchingService(match,5ULL * 1000000000ULL);
         match->release();
-        if (!bar || bar->getLength()!=4096 || !port || port->getClient() ||
-            !port->open(this)) return false;
+        if (!port) return fail("INTC1083 timeout 5s");
+        if (port->getClient() || !port->open(this)) return fail("INTC1083 occupied/open");
         community=port->mapDeviceMemoryWithIndex(0);
         if (!community || community->getPhysicalAddress()!=flmh::MeteorLake::community ||
-            community->getLength()!=flmh::MeteorLake::size) return false;
+            community->getLength()!=flmh::MeteorLake::size) return fail("GPIO window");
         loop=IOWorkLoop::workLoop();
         irq=IOInterruptEventSource::interruptEventSource(this,interrupted,port,0);
         timer=IOTimerEventSource::timerEventSource(this,tick);
-        if (!loop || !irq || !timer || loop->addEventSource(irq)) return false;
+        if (!loop || !irq || !timer || loop->addEventSource(irq)) return fail("workloop/IRQ source");
         irqAdded=true;
-        if (loop->addEventSource(timer)) return false;
+        if (loop->addEventSource(timer)) return fail("timer source");
         timerAdded=true;
         PMinit();
         pm=true;
@@ -215,7 +155,7 @@ class FLMHLpss : public IOService {
         static IOPMPowerState states[]={
             {1,0,0,0,0,0,0,0,0,0,0,0},
             {1,kIOPMPowerOn|kIOPMDeviceUsable,kIOPMPowerOn,kIOPMPowerOn,0,0,0,0,0,0,0,0}};
-        return registerPowerDriver(this,states,2)==kIOReturnSuccess;
+        return registerPowerDriver(this,states,2)==kIOReturnSuccess || fail("registerPowerDriver");
     }
     void shutdownPad() {
         if (pm) {
@@ -244,13 +184,14 @@ class FLMHLpss : public IOService {
     }
 public:
     bool start(IOService *provider) override {
-        if (!IOService::start(provider)) return false;
+        if (!IOService::start(provider)) return fail("IOService start");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         pci=OSDynamicCast(IOPCIDevice,provider);
 #pragma clang diagnostic pop
         if (acquire()) {
             registerService();
+            FLMH_LOG("FLMHTouchpad: PCI 15.0 + INTC1083 acquired, PM ready\n");
             return true;
         }
         shutdownPad();
@@ -289,6 +230,9 @@ public:
 #endif
 };
 OSDefineMetaClassAndStructors(FLMHLpss, IOService)
+#ifdef KERNEL
+#include "../abi/25G342/Module.hpp"
 extern "C" {
-KMOD_EXPLICIT_DECL(org.hacktion.FLMHTouchpad, "0.1.0", nullptr, nullptr)
+KMOD_EXPLICIT_DECL(org.hacktion.FLMHTouchpad, "0.1.0", moduleStart, moduleStop)
 }
+#endif

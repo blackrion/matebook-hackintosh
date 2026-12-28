@@ -23,6 +23,49 @@ def exports(path):
     return set(run('nm', '-arch', 'x86_64', '-gjU', path).split())
 
 
+def check_boot(path, keyboard):
+    data = path.read_bytes()
+    require(struct.unpack_from('<4I', data)[:2] == (0xfeedfacf, 0x1000007)
+            and struct.unpack_from('<I', data, 12)[0] == 11, 'expected x86_64 MH_KEXT_BUNDLE')
+    symbols = {s: int(a, 16) for a, s in re.findall(
+        r'^([0-9a-f]{16}) . (\S+)$', run('nm', '-n', path), re.M)}
+    sections = {(seg, sect): (int(vm, 16), int(size, 16), int(offset))
+                for sect, seg, vm, size, offset in re.findall(
+                    r'sectname (\S+)\s+segname (\S+)\s+addr (0x\w+)\s+size (0x\w+)\s+offset (\d+)',
+                    run('otool', '-l', path))}
+    # x86_64 local, absolute, eight-byte UNSIGNED relocations to __text.
+    reloc = {int(a, 16) for a in re.findall(
+        r'^([0-9a-f]+)\s+False\s+(?:\?\(\s*3\)|quad)\s+False\s+UNSIGND\s+False\s+\d+ \(__TEXT,__text\)$',
+        run('otool', '-rv', path), re.M)}
+    text, length, _ = sections['__TEXT', '__text']
+
+    def target(section, addr, label):
+        vm, size, off = sections['__DATA', section]
+        require(vm <= addr <= vm + size - 8, label + ' outside ' + section)
+        ptr, = struct.unpack_from('<Q', data, off + addr - vm)
+        require(ptr and text <= ptr < text + length and addr in reloc,
+                f'{label}: invalid pointer/relocation {ptr:#x}')
+        return ptr
+
+    require('_kmod_info' in symbols, 'missing _kmod_info')
+    entries = []
+    # SDK pack(4), also asserted in Module.hpp.
+    for offset, name in ((180, 'moduleStart'), (188, 'moduleStop')):
+        ptr = target('__data', symbols['_kmod_info'] + offset, name)
+        require(ptr == symbols.get(f'__ZL{len(name)}{name}P9kmod_infoPv'), name + ' target')
+        entries.append(hex(ptr))
+    classes = ['12' + path.name, '16FLMHSet1Provider' if keyboard else '8FLMHLpss']
+    for cls in classes:
+        require('__ZN' + cls + '10gMetaClassE' in symbols, 'missing metaclass ' + cls)
+    vm, size, _ = sections.get(('__DATA', '__mod_init_func'), (0, 0, 0))
+    require(size >= 8 * len(classes) and size % 8 == 0, 'missing metaclass initializers')
+    init = {target('__mod_init_func', a, 'initializer') for a in range(vm, vm + size, 8)}
+    for unit in (path.name, 'Hid'):
+        require(symbols.get('__GLOBAL__sub_I_' + unit + '.cpp') in init, unit + ' initializer')
+    require(len(init) >= len(classes), 'duplicate initializers')
+    print(path.name, 'kmod start/stop', *entries, 'relocated __text, initializers', len(init))
+
+
 def table(path, name):
     # Both thin kexts map __DATA at the corresponding file offset.
     data = path.read_bytes()
@@ -53,6 +96,7 @@ providers = {'kernel': root / 'Kernels/kernel'}
 providers['IOHIDFamily'] = ext / 'IOHIDFamily.kext/Contents/MacOS/IOHIDFamily'
 providers['IOPCIFamily'] = ext / 'IOPCIFamily.kext/Contents/MacOS/IOPCIFamily'
 keyboard = binary.name == 'FLMHKeyboard'
+check_boot(binary, keyboard)
 if keyboard:
     del providers['IOPCIFamily']
 undefined = set(run('nm', '-ju', binary).split())
@@ -76,6 +120,19 @@ print(f'MH_KEXT_BUNDLE {len(undefined)}/{len(undefined)} resolved, pure virtual=
 # Check the actual bundle, including the signed staging copy. KPI interface
 # Mach-Os list their kernel-facing symbols as undefined, not as definitions.
 info = plistlib.loads((binary.parent.parent / 'Info.plist').read_bytes())
+for key, value in dict(CFBundleInfoDictionaryVersion='6.0', CFBundleShortVersionString='0.1.0',
+                       OSBundleCompatibleVersion='0.1.0', OSBundleRequired='Root').items():
+    require(info.get(key) == value, 'invalid ' + key)
+if start:
+    kc = '/System/Library/KernelCollections/BootKernelExtensions.kc'
+    bundle = binary.parents[2].resolve()
+    # kmutil accepts a file here with exit 0 even when it cannot enumerate it.
+    run('kmutil', 'libraries', '--repository', kc, '--bundle-path', bundle)
+    report = run('kmutil', 'libraries', '--repository', '/System/Library/Extensions',
+                 '--bundle-path', bundle)
+    found = set(re.findall(r'^\s*(\S+) in ' + re.escape(kc) + ':', report, re.M))
+    require(undefined <= found, f'kmutil missing BootKC imports: {sorted(undefined - found)}')
+    print(binary.name, 'kmutil libraries BootKC resolved', len(found), 'imports')
 libraries = {}
 allowed = set()
 for name in ('IOHIDFamily', 'IOPCIFamily', 'BSDKernel', 'IOKit', 'Libkern', 'Mach'):
