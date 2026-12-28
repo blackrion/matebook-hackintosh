@@ -20,6 +20,7 @@ template<class Ports> class I8042 {
         return false;
     }
     unsigned quota=64;
+    uint64_t ledSyncs=0;
 
     bool write(uint16_t port,uint8_t value) {
         for (unsigned i=0;i<200;i++) {
@@ -82,9 +83,12 @@ template<class Ports> class I8042 {
     }
 public:
     explicit I8042(Set1 &k):keys(k) {}
+    uint64_t ledCount() const { return ledSyncs; }
     bool leds(uint8_t hid,bool scanning=true) {
         // HID Num/Caps/Scroll -> PS/2 Scroll/Num/Caps.
-        return send(0xed,scanning) && send(uint8_t(((hid&3)<<1)|((hid&4)>>2)),scanning);
+        if (!send(0xed,scanning) || !send(uint8_t(((hid&3)<<1)|((hid&4)>>2)),scanning)) return false;
+        ++ledSyncs;
+        return true;
     }
     bool wake(uint8_t hid) {
         quota=64;

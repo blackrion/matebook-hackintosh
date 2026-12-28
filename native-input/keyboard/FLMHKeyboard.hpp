@@ -11,6 +11,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSData.h>
 #include "Ports.hpp"
@@ -57,12 +58,36 @@ public:
         slots[1+total%capacity]->setValue(raw);
         slots[0]->setValue(++total);
     }
+    // One work-loop writer. Publish immutable snapshots outside the IRQ path.
+    uint64_t keyboardFrames=0,consumerFrames=0,irqCount=0,recoveries=0;
+    bool dirty=true;
+    void snapshot(uint16_t lastE0,uint64_t ledSyncs) {
+        if (!dirty) return;
+        auto *d=OSDictionary::withCapacity(7);
+        if (!d) return;
+        auto add=[&](const char *name,uint64_t value) {
+            auto *n=OSNumber::withNumber(value,64);
+            if (!n) return false;
+            bool ok=d->setObject(name,n);
+            n->release();
+            return ok;
+        };
+        if (add("keyboard_frames",keyboardFrames) && add("consumer_frames",consumerFrames) &&
+            add("unknown_scans",total) && add("last_e0",lastE0) && add("led_syncs",ledSyncs) &&
+            add("irq1",irqCount) && add("recoveries",recoveries) &&
+            setProperty("FLMHKeyboardStats",d)) dirty=false;
+        d->release();
+    }
     static bool report(void *ctx,const uint8_t *data,unsigned size) {
         auto *buf=IOBufferMemoryDescriptor::withBytes(data,size,kIODirectionNone);
         if (!buf) return false;
-        auto status=static_cast<FLMHKeyboard *>(ctx)->handleReport(buf,kIOHIDReportTypeInput);
+        auto *self=static_cast<FLMHKeyboard *>(ctx);
+        auto status=self->handleReport(buf,kIOHIDReportTypeInput);
         buf->release();
-        return status==kIOReturnSuccess;
+        if (status!=kIOReturnSuccess) return false;
+        ++(data[0]==1 ? self->keyboardFrames : self->consumerFrames);
+        self->dirty=true;
+        return true;
     }
     static void press(void *ctx,uint64_t us) {
         auto *match=serviceMatching("FLMHLpss");

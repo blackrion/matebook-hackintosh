@@ -8,7 +8,7 @@ MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链
 
 ## 键盘和 Fn 桥接
 
-本轮只读 `ioreg -r -n PS2K -d1 -l` 可见 MSFT0001、PNP0303、端口 0x60/0x64 和 IRQ 1。现役 PS/2 驱动仍绑定，不能据此确认控制器翻译模式或华为 Fn 码。参考 [Set-1 表](https://wiki.osdev.org/PS/2_Keyboard#Scan_Code_Set_1) 与本机 SDK 的 IOHIDUsageTables.h。未读写端口、采集真实按键或控制背光。
+25G342 实机只读复核见 [Fn、媒体与背光](hw/Hotkeys.md)。运行 `python3 native-input/scripts/keyboard_snapshot.py` 可从仓库根目录检查 HID 元素、未知码和新版统计。已运行的旧包没有统计属性。
 
 [Set1](keyboard/Set1.cpp) 接收已翻译的字节，区分 make/break、E0、Print Screen 假 Shift 和 E1 Pause。键盘 ID 1 是 Page 7 的 232 位位图，包含八个修饰键。锁定状态由系统处理。ID 1 的输出报告含 Num、Caps、Scroll 三位，工作循环合并最新状态后用 0xED 更新 LED。重复 make/break 去重。Consumer ID 2 是 Page 0x0C 单选择器，多键同时按下时取槽号最高者。媒体、静音、音量、屏幕亮度和键盘背光 Usage 见 [Fn](keyboard/Set1.hpp)。华为专有码全部为 `unverified_ec_scancode`，默认空表。构造时可传入生命周期覆盖解码器的最多 16 项 EcBinding，测试用编号纯属合成。
 

@@ -32,7 +32,35 @@ struct Host {
     static void press(void *ctx,uint64_t now) { static_cast<Host *>(ctx)->clock.press(now); }
 };
 
+static void hotkeys() {
+    Host h;
+    constexpr EcBinding synthetic[]={{1,Fn::brighter},{2,Fn::dimmer},
+                                     {3,Fn::keyboardBrighter},{4,Fn::keyboardDimmer}};
+    Set1 k({&h,Host::report,Host::press},synthetic,4);
+    for (unsigned i=0;i<12;i++) {
+        uint8_t code=i<10 ? 0x3b+i : 0x57+i-10;
+        assert(k.byte(code,1) && h.held(58+i) && !h.media);
+        assert(k.byte(code|128,2));
+        h.empty();
+    }
+    constexpr uint8_t scans[]={0x10,0x19,0x20,0x22,0x24,0x2e,0x30,0x66};
+    constexpr unsigned usages[]={0xb6,0xb5,0xe2,0xcd,0xb7,0xea,0xe9,0x22a};
+    for (unsigned i=0;i<sizeof scans;i++) {
+        assert(k.byte(0xe0,3) && k.byte(scans[i],4) && h.media==usages[i]);
+        assert(k.byte(0xe0,5) && k.byte(scans[i]|128,6));
+        h.empty();
+    }
+    constexpr unsigned brightness[]={0x6f,0x70,0x79,0x7a};
+    for (unsigned i=0;i<4;i++) {
+        assert(k.ec(i+1,true,7) && h.media==brightness[i]);
+        assert(k.ec(i+1,false,8));
+        h.empty();
+    }
+    std::puts("PASS F1-F12, E0 media + selector ceiling, synthetic display/keyboard brightness");
+}
+
 int main() {
+    hotkeys();
     Host h;
     constexpr EcBinding fixture[]={{0x1234,Fn::keyboardBrighter},{0x2345,Fn::dimmer}};
     Set1 k({&h,Host::report,Host::press,[](void *ctx,uint32_t raw){

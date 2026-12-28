@@ -71,6 +71,13 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
     }
     IOWorkLoop::failAt=-1;
     assert(keyboard.start(&port));
+    IOMemoryDescriptor *descriptor=nullptr;
+    assert(!static_cast<IOHIDDevice *>(IOService::keyboard)->newReportDescriptor(&descriptor));
+    const Bytes consumer={5,12,9,1,0xa1,1,0x85,2,0x19,0,0x2a,0x2a,2,
+                          0x15,0,0x26,0x2a,2,0x75,16,0x95,1,0x81,0,0xc0};
+    assert(descriptor->bytes.size()>=consumer.size() &&
+           std::equal(consumer.rbegin(),consumer.rend(),descriptor->bytes.rbegin()));
+    descriptor->release();
     IOService::pad=&pad;
     auto *irq=IOInterruptEventSource::source;
     auto *timer=IOTimerEventSource::source;
@@ -129,11 +136,27 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
     power(true);
     auto &ring=IOService::keyboard->historyProperty->values;
     assert(ring.size()==33 && !ring[0]->value); // 200 cycles of mapped keys
+    auto stat=[](const char *key){return std::stoull(IOService::keyboard->diag.at(key));};
+    auto refresh=[&]{for (unsigned i=0;i<40;i++) timer->fire();};
+    assert(stat("led_syncs")==203 && stat("last_e0")==0xe030);
+    auto frames=stat("keyboard_frames"),selectors=stat("consumer_frames"),interrupts=stat("irq1");
+    scan({0xe0,0x77,0xe0,0xf7});
+    assert(ring[0]->value==2 && ring[1]->value==0xe077 && ring[2]->value==0xe0f7);
+    assert(media==Bytes({2,0,0}));
+    refresh();
+    assert(stat("unknown_scans")==2 && stat("last_e0")==0xe0f7 && stat("irq1")==interrupts+1);
+    assert(stat("keyboard_frames")==frames+2 && stat("consumer_frames")==selectors+2);
+    IOHIDDevice::rejectID=2;
+    scan({0xe0,0x30});
+    irq->action(irq->target,irq,3);
+    refresh();
+    assert(stat("consumer_frames")==selectors+3 && stat("irq1")==interrupts+5);
+    assert(stat("last_e0")==0xe030 && stat("recoveries")==0);
     scan({0xe0,0x7b,0xe0,0xfb,0x59,0xd9});
-    assert(ring[0]->value==4 && ring[1]->value==0xe07b && ring[2]->value==0xe0fb);
-    assert(ring[3]->value==0x59 && ring[4]->value==0xd9);
+    assert(ring[0]->value==6 && ring[3]->value==0xe07b && ring[4]->value==0xe0fb);
+    assert(ring[5]->value==0x59 && ring[6]->value==0xd9);
     for (unsigned i=0;i<40;i++) scan({0xe0,uint8_t(i%2 ? 0xf9 : 0x79)});
-    assert(ring[0]->value==44);
+    assert(ring[0]->value==46);
     for (unsigned i=1;i<=32;i++) assert(ring[i]->value==(i%2 ? 0xe079u : 0xe0f9u));
     timer->fire();
     for (unsigned i=0;i<64;i++) irq->fire();
@@ -141,7 +164,7 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
     irq->fire();
     assert(!irq->enabled && timer->delay==50);
     timer->fire();
-    assert(irq->enabled);
+    assert(irq->enabled && stat("recoveries")==1);
     power(false);
     P::debris=P::aux=true;
     P::fifo={0x08,0x30};

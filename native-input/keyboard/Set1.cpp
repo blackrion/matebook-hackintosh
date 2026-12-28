@@ -105,6 +105,7 @@ bool Set1::byte(uint8_t b,uint64_t now) {
     }
     if (!prefix && b==0xe1) { pause=1; return true; }
     if (!prefix && b==0xe0) { prefix=128; return true; }
+    if (prefix) lastExtended=0xe000u|b;
     unsigned slot=prefix|(b&127);
     prefix=0;
     if (slot==0xaa || slot==0xb6) return true; // E0 fake shifts

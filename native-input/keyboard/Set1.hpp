@@ -27,12 +27,14 @@ class Set1 {
     uint8_t prefix=0,pause=0;
     uint64_t last=0;
     bool retry=false;
+    uint16_t lastExtended=0;
     static uint16_t key(unsigned code);
     bool publish(bool consumer);
     bool change(unsigned slot,uint16_t usage,bool down,uint64_t now);
 public:
     explicit Set1(KeyboardSink out,const EcBinding *ec=nullptr,unsigned n=0)
         : sink(out),bindings(ec),count(ec && n<=16 ? n : 0) {}
+    uint16_t lastE0() const { return lastExtended; }
     bool releaseAllKeys();
     bool byte(uint8_t b,uint64_t now);
     bool ec(uint16_t code,bool down,uint64_t now);

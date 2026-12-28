@@ -46,7 +46,7 @@ struct OSString : OSObject {
 struct OSDictionary : OSObject {
     std::map<std::string,std::string> values;
     static OSDictionary *withCapacity(unsigned){return new OSDictionary;}
-    void setObject(const char *k,OSNumber *n){values[k]=std::to_string(n->value);}
+    bool setObject(const char *k,OSNumber *n){values[k]=std::to_string(n->value);return true;}
     void setObject(const char *k,OSString *s){values[k]=s->value;}
 };
 struct IOMemoryMap : OSObject {
@@ -62,7 +62,7 @@ struct IOService : OSObject {
     std::map<std::string,std::string> diag;
     unsigned snapshots=0;
     bool setProperty(const char *name,OSDictionary *d){
-        assert(!strcmp(name,"FLMHDiag") || !strcmp(name,"FLMHStats"));
+        assert(!strcmp(name,"FLMHKeyboardStats") || !strcmp(name,"FLMHDiag") || !strcmp(name,"FLMHStats"));
         diag=d->values;
         ++snapshots;
         return true;

@@ -8,7 +8,8 @@ class FLMHSet1Provider : public IOService {
     IOInterruptEventSource *irq=nullptr;
     IOTimerEventSource *timer=nullptr;
     bool irqAdded=false,timerAdded=false,pm=false,online=false;
-    unsigned retries=0;
+    unsigned retries=0,ticks=0;
+    void snapshot() { child->snapshot(keys.lastE0(),controller.ledCount()); }
     uint8_t applied=0;
     flmh::Set1 keys{{this,report,press,unknown}};
     flmh::I8042<KeyboardPorts> controller{keys};
@@ -45,10 +46,13 @@ class FLMHSet1Provider : public IOService {
         controller.sleep();
     }
     void recover() {
+        ++child->recoveries;
+        child->dirty=true;
         suspend();
         if (retries<4) timer->setTimeoutMS(50u<<retries++);
     }
     void resume() {
+        child->dirty=true;
         applied=child->leds();
         if (!controller.wake(applied)) return recover();
         online=true;
@@ -62,18 +66,30 @@ class FLMHSet1Provider : public IOService {
     }
     static void interrupted(OSObject *target,IOInterruptEventSource *,int count) {
         auto *self=static_cast<FLMHSet1Provider *>(target);
-        if (self->online && (count<=0 || !self->controller.interrupt(unsigned(count)))) self->recover();
+        if (!self->online) return;
+        self->child->dirty=true;
+        if (count>0) self->child->irqCount+=unsigned(count);
+        if (count<=0 || !self->controller.interrupt(unsigned(count))) self->recover();
     }
     static void tick(OSObject *target,IOTimerEventSource *) {
         auto *self=static_cast<FLMHSet1Provider *>(target);
         if (!self->powered) return;
-        if (!self->online) return self->resume();
+        if (!self->online) {
+            self->resume();
+            self->snapshot();
+            return;
+        }
         self->controller.tick();
         auto desired=self->child->leds();
         if (desired!=self->applied) {
             if (!self->controller.leds(desired))
                 FLMH_LOG("FLMHKeyboard: LED update failed, scanning retained\n");
             self->applied=desired;
+            self->child->dirty=true;
+        }
+        if (++self->ticks==40) {
+            self->ticks=0;
+            self->snapshot();
         }
         self->retries=0;
         self->timer->setTimeoutMS(25);
@@ -87,6 +103,7 @@ class FLMHSet1Provider : public IOService {
             self->retries=0;
             self->resume();
         }
+        self->snapshot();
         return IOPMAckImplied;
     }
     static bool fail(const char *step) {
@@ -114,6 +131,7 @@ class FLMHSet1Provider : public IOService {
             return fail("HID start");
         }
         child=device;
+        snapshot();
         child->registerService();
         PMinit();
         pm=true;
