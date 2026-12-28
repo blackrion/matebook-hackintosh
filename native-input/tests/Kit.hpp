@@ -118,8 +118,13 @@ struct IOPCIDevice : IOService {
     bool stuck=false;
     unsigned pmcsr=0,writes=0;
     uint64_t readyAt=0;
+    unsigned d3Reads=0;
     unsigned configRead16(uint8_t off){
         assert(clockNs>=readyAt && (off==4 || off==0x84));
+        if (off==0x84 && d3Reads && !(pmcsr&3)) {
+            --d3Reads;
+            return pmcsr|3;
+        }
         return off==4 ? enabled*2 : pmcsr;
     }
     void configWrite16(uint8_t off,uint16_t value){
@@ -139,6 +144,7 @@ struct IOPCIDevice : IOService {
     }
 };
 struct IOBufferMemoryDescriptor : OSObject {
+    inline static unsigned allocations=0;
     Bytes bytes;
     size_t getLength(){return bytes.size();}
     void setLength(unsigned n){bytes.resize(n);}
@@ -149,6 +155,7 @@ struct IOBufferMemoryDescriptor : OSObject {
         assert(i+n<=bytes.size()); memcpy(p,bytes.data()+i,n); return n;
     }
     static IOBufferMemoryDescriptor *withBytes(const uint8_t *p,unsigned n,int){
+        ++allocations;
         auto *b=new IOBufferMemoryDescriptor;
         b->bytes.assign(p,p+n);
         return b;

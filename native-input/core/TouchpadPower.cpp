@@ -14,7 +14,10 @@ bool TouchpadPower::setPowerState(bool on,uint64_t nowUs) {
     if (!on) {
         if (phase==State::off) return true;
         gpio.quiet();
+        // There may be no further timer tick before D3. Retry only the
+        // uncommitted part of the break / OutOfRange pair.
         bool released=mt.release();
+        if (!released) released=mt.release();
         bool slept=phase==State::fault || hid.sleep();
         bool disabled=hid.quiet();
         phase=released && slept && disabled ? State::off : State::fault;

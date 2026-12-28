@@ -17,6 +17,8 @@ constexpr uint8_t descriptor[]={
 struct Sim {
     unsigned regs[1024]{}, ticks=0, resets=0, abortAt=0, reason=1, executed=0;
     unsigned period=3, released=0, type=0x44570140;
+    unsigned cutAt=0;
+    bool offline=false;
     bool strict=false;
     unsigned earlyStops=0;
     unsigned *resetStatus=nullptr;
@@ -36,6 +38,7 @@ struct Sim {
     }
     void feed(const Bytes &b) { source.insert(source.end(),b.begin(),b.end()); }
     unsigned read(unsigned r) {
+        if (offline) return ~0u;
         switch (r) {
         case 0xf4: return 0x010180; // encoded two-entry TX and RX
         case 0xfc: assert((regs[0x204/4]&3)==3 && ticks-released>=10); return type;
@@ -54,6 +57,7 @@ struct Sim {
         }
     }
     void write(unsigned r,unsigned v) {
+        assert(!offline);
         if (r==0x204 && (v&3)==3) released=ticks;
         if (r==0x204 && !(v&3)) {
             ++resets;
@@ -78,7 +82,12 @@ struct Sim {
         if (++ticks%period || stall || tx.empty()) return;
         auto cmd=tx.front();
         tx.pop_front();
-        if (++executed==abortAt) {
+        if (++executed==cutAt) {
+            write(0x204,0);
+            offline=true;
+            return;
+        }
+        if (executed==abortAt) {
             regs[0x34/4]|=64;
             regs[0x80/4]=reason;
             return;

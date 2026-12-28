@@ -94,6 +94,7 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
         timer->fire();
     };
     auto power=[&](bool on){assert(!keyboard.setPowerState(on,&port));};
+    const auto allocated=IOBufferMemoryDescriptor::allocations;
     for (unsigned i=0;i<200;i++) {
         P::writes.clear();
         power(true);
@@ -124,11 +125,14 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
         }
         scan({0xe0,0x48,0xe0,0x30});
         assert(held(82) && media==Bytes({2,0xe9,0}));
+        scan(i%2 ? Bytes{0xe1,0x1d} : Bytes{0xe0});
+        IOHIDDevice::rejectID=i%2 ? 1 : 2; // fail first break, no further IRQ before sleep
         power(false);
         assert(P::config==0x24 && !irq->enabled && !timer->armed);
         Bytes empty(30);
         empty[0]=1;
         assert(bitmap==empty && media==Bytes({2,0,0}));
+        assert(IOHIDDevice::rejectID==-1 && IOBufferMemoryDescriptor::allocations==allocated);
         irq->action(irq->target,irq,1);
         timer->action(timer->target,timer);
         assert(!irq->enabled && !timer->armed);
@@ -183,7 +187,16 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
         scan({0x9e});
         assert(!held(4));
         if (optional==0xed) {
+            P::nack=-1;
+            P::writes.clear();
+            timer->fire();
+            assert(P::writes==Bytes({0xed,6})); // unchanged desired state after wake NACK
+            P::nack=0xed;
             output(1);
+            P::nack=-1;
+            P::writes.clear();
+            for (int i=0;i<3;i++) timer->fire();
+            assert(P::writes==Bytes({0xed,2}));
             assert(irq->enabled && timer->delay==25);
         }
         power(false);
@@ -223,5 +236,5 @@ template<class Touch> static void typingHardware(FLMHLpss &pad,Touch touch) {
     IOService::pad=IOService::keyboard=nullptr;
     IOInterruptEventSource::source=padIRQ;
     IOTimerEventSource::source=padTimer;
-    std::puts("PASS START=1 i8042 IRQ1 -> HID -> FLMHLpss -> MT2 2/5 fingers, boot AUX/scans, optional NACK, IRQ readback, LED ACK/RESEND, IBF/OBF, storm, 200 PM cycles");
+    std::puts("PASS START=1 i8042 IRQ1 -> HID -> FLMHLpss -> MT2 2/5 fingers, boot AUX/scans, optional NACK, IRQ readback, LED ACK/RESEND + NACK resync, IBF/OBF, storm, 200 held-key PM cycles with rejected breaks");
 }

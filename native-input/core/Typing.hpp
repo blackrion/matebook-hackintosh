@@ -16,6 +16,7 @@ constexpr unsigned typingMessage=0x4b44;
 class Typing {
     alignas(8) uint64_t stamp=0;
 public:
+    void clear() { __atomic_store_n(&stamp,0,__ATOMIC_RELAXED); }
     void press(uint64_t us) {
         auto old=__atomic_load_n(&stamp,__ATOMIC_RELAXED);
         while (old<us && !__atomic_compare_exchange_n(&stamp,&old,us,false,

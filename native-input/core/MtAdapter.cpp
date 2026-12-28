@@ -17,6 +17,7 @@ bool MtAdapter::finishLift() {
     tail.nowUs=lastUs;
     tail.button=button;
     tailPending=!sink.emit(sink.context,tail);
+    if (!tailPending) ++liftTails;
     return !tailPending;
 }
 
@@ -27,16 +28,22 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
     frame.nowUs=nowUs;
     frame.button=r.click;
     frame.changes=button!=r.click ? 0x80 : 0;
-    uint16_t next=0;
+    uint16_t next=0, edges=0;
     unsigned touches=0;
     const bool suppress=typing && typing->recent(nowUs,window);
     for (unsigned i=0; i<r.count; ++i) {
         const auto &c=r.contacts[i];
-        if (!c.tip || !c.confident || c.areaMm2>=300) continue;
-        // GXTP already supplies confidence. A stationary edge contact can
-        // be a tap. Suppress new paths during typing, never the button.
-        if (suppress && !(active&(1u<<c.id))) continue;
-        next|=1u<<c.id;
+        if (!c.tip) continue;
+        // Keep a typing contact in the outer 1% suppressed until it lifts
+        // or moves inward. Fresh edge taps and physical clicks stay native.
+        const unsigned bit=1u<<c.id;
+        const bool edge=c.x<=36 || c.x>=3648 || c.y<=21 || c.y>=2155;
+        if (!(active&bit) && (suppress || (edge && (edgeHeld&bit)))) {
+            if (edge) edges|=bit;
+            continue;
+        }
+        if (!c.confident || c.areaMm2>=300) continue;
+        next|=bit;
         auto &f=frame.children[frame.count++];
         f={unsigned(c.id)+1,fixed(c.x,3684),fixed(c.y,2176),true,0};
         const auto &old=previous[c.id];
@@ -70,6 +77,7 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
     // Commit the accepted break before attempting the independent tail.
     // A retry must never send a second break or repeat a button edge.
     tailPending=sink.mode==EventSink::Mode::mt2 && active && !next;
+    edgeHeld=edges;
     active=next;
     button=r.click;
     lastScan=r.scan;
@@ -78,6 +86,7 @@ bool MtAdapter::send(const Gxtp7863Report &r,uint64_t nowUs) {
 }
 
 bool MtAdapter::release() {
+    edgeHeld=0;
     // Power-on precedes HID publication. Only flush outstanding state,
     // including a partially delivered mouse/path pair.
     if (!finishLift()) return false;

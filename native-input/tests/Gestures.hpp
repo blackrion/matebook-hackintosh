@@ -213,6 +213,7 @@ struct Replay {
         auto process=reinterpret_cast<Process>(r.mt+0xc4f3);
         if (wire.buttonChanged) process(r.dev,wire.mouse,8);
         if (!wire.bytes[16]) {
+            assert(wire.size==22);
             ++r.tails;
             if (r.omitTail) return true;
         }
@@ -273,7 +274,47 @@ static void tailRetry() {
     assert(pad.release() && sink.capture.tails==1);
 }
 
+static void typingRecovery() {
+    for (int kind=0;kind<4;++kind) {
+        Replay r;
+        Typing keys;
+        r.pad.bindTyping(keys);
+        keys.press(r.ms*1000);
+        for (int i=0;i<31;++i,r.ms+=8) r.sample(1,8+i%4,1100+i*15);
+        r.sample(0);
+        assert(r.pad.typingOnlyFrames==31 && !r.events.down[1] && !r.events.down[2] &&
+               !r.events.drags && !r.events.mask && !r.events.moves);
+        r.ms+=2; // first new contact exactly 250 ms after make
+        if (kind<2) {
+            for (int i=0;i<=kind;++i) r.tap(1,80);
+            assert(r.events.down[1]==unsigned(kind+1) && r.events.up==unsigned(kind+1));
+        } else {
+            for (int i=0;i<36;++i,r.ms+=8)
+                r.sample(2,1800,kind==2 ? 1100+i*25 : 1100,false,kind==2 ? 280 : 280+i*26);
+            r.sample(0);
+            assert(kind==2 ? r.events.scroll[1] : r.events.pinch);
+        }
+    }
+    Replay r;
+    Typing keys;
+    r.pad.bindTyping(keys);
+    keys.press(r.ms*1000);
+    r.sample(1,5);
+    r.ms+=251;
+    r.sample(1,6);
+    r.ms+=8;
+    r.sample(0);
+    assert(!r.events.up && !r.events.moves && !r.outOfRange);
+    for (int i=0;i<50;++i,r.ms+=8) r.sample(1,800+i*30);
+    assert(r.events.moves && r.pad.release() && r.outOfRange==1 && !r.events.mask);
+    r.ms+=8;
+    r.tap(1,80);
+    assert(r.events.down[1]==1 && r.events.up==1 && r.outOfRange==2);
+    std::puts("PASS 25G342 typing edge 0 clicks/drags, 250 ms tap/double/scroll/pinch 4/4, held path sleep tail + first tap 1/1");
+}
+
 static void gestureMatrix() {
+    typingRecovery();
     tailRetry();
     for (bool old:{true,false}) {
         Replay r;

@@ -2,6 +2,8 @@
 #include "../abi/25G342/Diagnostics.hpp"
 #include "FLMHTouchpad.hpp"
 
+#include "../core/InputBuffer.hpp"
+
 class FLMHLpss : public IOService {
     OSDeclareDefaultStructors(FLMHLpss)
 #if FLMH_INPUT_ALLOW_START
@@ -31,13 +33,12 @@ class FLMHLpss : public IOService {
             [](void *){ IODelay(1); }};
 #endif
     }
+    flmh::InputBuffer<sizeof(flmh::Mt2Report::bytes)> buffer;
     bool deliveredButton=false;
     unsigned statsTicks=0;
     bool inputChanged=false;
     bool submit(const uint8_t *data,unsigned size) {
-        auto *buf=IOBufferMemoryDescriptor::withBytes(data,size,kIODirectionNone);
-        const bool ok=buf && child->handleReport(buf,kIOHIDReportTypeInput)==kIOReturnSuccess;
-        if (buf) buf->release();
+        const bool ok=buffer.submit(child,data,size);
         inputChanged=true;
         if (ok) ++child->sent;
         else ++child->failed;
@@ -64,6 +65,7 @@ class FLMHLpss : public IOService {
     }
     flmh::Mt2Encoder encoder{{this,report}};
     bool publish() {
+        if (!buffer.prepare()) return fail("input buffer");
         auto *device=new FLMHTouchpad;
         if (!device) return fail("allocate HID");
         if (!device->init() || !device->attach(this)) {
@@ -97,7 +99,17 @@ class FLMHLpss : public IOService {
             if (pmcsrBefore&3) {
                 // PME_Status is W1C. Preserve PME_Enable and the other controls.
                 pci->configWrite16(reg,uint16_t(pmcsrBefore&~0x8003u));
-                IOSleep(10); // PCI PM D3hot recovery before any further access
+                // Wait for observed D0 before enabling memory decode. Longer
+                // transitions fall back to the bounded work-loop retry.
+                for (unsigned i=0;i<4;++i) {
+                    IOSleep(10);
+                    pmcsr=pci->configRead16(reg);
+                    if (!(pmcsr&3) || pmcsr==0xffff) break;
+                }
+                if (pmcsr&3) {
+                    pciCommand=pci->configRead16(uint8_t(4));
+                    return fail("PCI memory/D0");
+                }
             }
             pci->setMemoryEnable(true);
         }
@@ -137,7 +149,12 @@ class FLMHLpss : public IOService {
     void sleepPad() {
         irq->disable();
         timer->cancelTimeout();
-        if (session) session->power.setPowerState(false,now());
+        typing.clear();
+        if (session) {
+            session->power.setPowerState(false,now());
+            if (session->bus.lastResult()==flmh::Result::offline) controllerReady=false;
+            snapshot(session->power.state()==State::off ? "off" : "sleep_fault");
+        }
         if (child) child->stats(true);
     }
     void retryLater() {
@@ -163,6 +180,7 @@ class FLMHLpss : public IOService {
         power.interrupt(8,now());
         if (before==State::streaming) inputChanged=true; // include decode failures
         if (power.state()==State::fault) {
+            if (session->bus.lastResult()==flmh::Result::offline) controllerReady=false;
             failure="IRQ";
             retryLater();
         } else if (before==State::resetting && power.state()==State::streaming) {
@@ -252,6 +270,7 @@ class FLMHLpss : public IOService {
             child->terminate(kIOServiceSynchronous);
             OSSafeReleaseNULL(child);
         }
+        buffer.clear();
         delete session;
         session=nullptr;
         OSSafeReleaseNULL(community);

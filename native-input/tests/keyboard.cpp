@@ -101,6 +101,13 @@ int main() {
         assert(k.receive(chord,sizeof chord,t+4) && !k.byte(0x7f,t+5));
         h.empty();
         for (unsigned j=0;j<64;j++) assert(!k.byte(j&1 ? 0 : 0xff,t+6+j));
+        for (uint8_t bad:{0xe0,0xe1,0xff,0x00}) {
+            assert(k.receive(chord,sizeof chord,t+75));
+            assert(k.byte(0xe0,t+76) && !k.byte(bad,t+77));
+            h.empty();
+            assert(k.byte(0xe1,t+78) && k.byte(0x1d,t+79) && !k.byte(bad,t+80));
+            h.empty();
+        }
         assert(k.byte(0x1e,t+100));
         h.accept=false;
         assert(!k.byte(0x9e,t+101));

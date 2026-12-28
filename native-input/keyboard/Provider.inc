@@ -10,7 +10,7 @@ class FLMHSet1Provider : public IOService {
     bool irqAdded=false,timerAdded=false,pm=false,online=false;
     unsigned retries=0,ticks=0;
     void snapshot() { child->snapshot(keys.lastE0(),controller.ledCount()); }
-    uint8_t applied=0;
+    uint8_t applied=0,ledAttempts=0,ledDelay=0;
     flmh::Set1 keys{{this,report,press,unknown}};
     flmh::I8042<KeyboardPorts> controller{keys};
 
@@ -53,8 +53,12 @@ class FLMHSet1Provider : public IOService {
     }
     void resume() {
         child->dirty=true;
+        child->refreshPad();
+        ledAttempts=ledDelay=0;
+        const auto syncs=controller.ledCount();
         applied=child->leds();
         if (!controller.wake(applied)) return recover();
+        if (controller.ledCount()==syncs) applied=0xff;
         online=true;
         irq->enable();
         if (!controller.interrupt(0)) {
@@ -81,14 +85,23 @@ class FLMHSet1Provider : public IOService {
         }
         self->controller.tick();
         auto desired=self->child->leds();
-        if (desired!=self->applied) {
-            if (!self->controller.leds(desired))
-                FLMH_LOG("FLMHKeyboard: LED update failed, scanning retained\n");
-            self->applied=desired;
+        if (desired!=self->applied && self->ledDelay) --self->ledDelay;
+        else if (desired!=self->applied) {
+            if (self->controller.leds(desired)) {
+                self->applied=desired;
+                self->ledAttempts=0;
+            } else {
+                // A missing ACK leaves the physical state unknown. Back off
+                // without disabling IRQ1 on ECs lacking LED support.
+                self->applied=0xff;
+                if (self->ledAttempts<6) ++self->ledAttempts;
+                self->ledDelay=uint8_t(1u<<self->ledAttempts);
+            }
             self->child->dirty=true;
         }
         if (++self->ticks==40) {
             self->ticks=0;
+            self->child->refreshPad();
             self->snapshot();
         }
         self->retries=0;

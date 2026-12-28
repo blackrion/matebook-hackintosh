@@ -31,7 +31,7 @@ public:
     void settle() { for (unsigned i=0;i<1500;++i) io.waitMicrosecond(io.context); }
     bool configure();
     void powerDelay();
-    bool quiet() { ready=false; return enable(false); }
+    bool quiet();
     Result transfer(const uint8_t *tx, size_t n, uint8_t *rx, size_t m);
 };
 }

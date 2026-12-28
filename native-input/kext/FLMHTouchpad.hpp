@@ -52,7 +52,7 @@ public:
     }
     void stats(bool force=false) {
         if (!__atomic_exchange_n(&dirty,false,__ATOMIC_ACQUIRE) && !force) return;
-        auto *d=OSDictionary::withCapacity(13);
+        auto *d=OSDictionary::withCapacity(14);
         if (!d) return;
         auto add=[&](const char *key,unsigned value) {
             if (auto *n=OSNumber::withNumber(value,32)) {
@@ -69,6 +69,7 @@ public:
         add("last_mt2_meta",__atomic_load_n(&lastMeta,__ATOMIC_RELAXED));
         if (adapter) {
             add("typing_suppressed_frames",adapter->typingOnlyFrames);
+            add("lift_tails",adapter->liftTails);
             add("timeout_releases",adapter->timeoutReleases);
         }
         if (input) {

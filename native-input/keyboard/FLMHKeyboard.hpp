@@ -19,6 +19,7 @@
 #include "../tests/Kit.hpp"
 #endif
 #include "I8042.hpp"
+#include "../core/InputBuffer.hpp"
 
 #ifndef FLMH_KBD_ALLOW_START
 #define FLMH_KBD_ALLOW_START 0
@@ -31,6 +32,8 @@ class FLMHKeyboard : public IOHIDDevice {
 #pragma clang diagnostic pop
     OSDeclareDefaultStructors(FLMHKeyboard)
 #if FLMH_KBD_ALLOW_START
+    flmh::InputBuffer<30> buffer;
+    IOService *padTarget=nullptr;
     uint8_t requested=0;
     static constexpr unsigned capacity=32;
     OSArray *history=nullptr;
@@ -50,6 +53,8 @@ class FLMHKeyboard : public IOHIDDevice {
     }
 public:
     void free() override {
+        buffer.clear();
+        OSSafeReleaseNULL(padTarget);
         OSSafeReleaseNULL(history);
         IOHIDDevice::free();
     }
@@ -79,26 +84,26 @@ public:
         d->release();
     }
     static bool report(void *ctx,const uint8_t *data,unsigned size) {
-        auto *buf=IOBufferMemoryDescriptor::withBytes(data,size,kIODirectionNone);
-        if (!buf) return false;
         auto *self=static_cast<FLMHKeyboard *>(ctx);
-        auto status=self->handleReport(buf,kIOHIDReportTypeInput);
-        buf->release();
-        if (status!=kIOReturnSuccess) return false;
+        if (!self->buffer.submit(self,data,size)) return false;
         ++(data[0]==1 ? self->keyboardFrames : self->consumerFrames);
         self->dirty=true;
         return true;
     }
-    static void press(void *ctx,uint64_t us) {
+    // Match outside IRQ1, including late publication after keyboard startup.
+    void refreshPad() {
         auto *match=serviceMatching("FLMHLpss");
         if (!match) return;
-        auto *pad=copyMatchingService(match);
+        auto *next=copyMatchingService(match);
         match->release();
-        if (pad) {
-            pad->message(flmh::typingMessage,static_cast<FLMHKeyboard *>(ctx),
-                         reinterpret_cast<void *>(uintptr_t(us)));
-            pad->release();
-        }
+        OSSafeReleaseNULL(padTarget);
+        padTarget=next;
+    }
+    static void press(void *ctx,uint64_t us) {
+        auto *self=static_cast<FLMHKeyboard *>(ctx);
+        if (self->padTarget)
+            self->padTarget->message(flmh::typingMessage,self,
+                                     reinterpret_cast<void *>(uintptr_t(us)));
     }
     uint8_t leds() const { return __atomic_load_n(&requested,__ATOMIC_RELAXED); }
     using IOHIDDevice::setReport;
@@ -115,7 +120,7 @@ public:
 public:
     bool start(IOService *provider) override {
 #if FLMH_KBD_ALLOW_START
-        return publishHistory() && IOHIDDevice::start(provider);
+        return buffer.prepare() && publishHistory() && IOHIDDevice::start(provider);
 #else
         (void)provider;
         return false;

@@ -306,10 +306,77 @@ static void startup() {
             assert(log.frames==before+1 && log.last.bytes[16]==expected);
         });
         assert(!owner.setPowerState(0,&owner));
-        // Initial power-on can NACK too. Sleep cancels a queued retry, and
-        // sustained failure leaves both sources disabled after three retries.
         auto *tick=IOTimerEventSource::source;
         auto *irq=IOInterruptEventSource::source;
+        assert(log.frames==5409 && edges==2402 && paths==11000);
+        const auto live=OSObject::live;
+        const auto buffers=IOBufferMemoryDescriptor::allocations;
+        const auto initialTails=log.tails;
+        for (unsigned cycle=0;cycle<500;++cycle) {
+            const unsigned fault=cycle%5;
+            const auto start=clockNs;
+            g[0x208]|=512; // stale level before every resume
+            if (fault==0) {
+                pci.pmcsr=0x810b;
+                pci.d3Reads=2;
+                boot(false);
+                assert(!pci.d3Reads && pci.pmcsr==0x8108 && clockNs-start>=30000000);
+            } else if (fault==1) {
+                // Descriptor NACKs until 250 ms. The next deadline is 350 ms.
+                const auto ready=start+250000000;
+                for (unsigned i=0;i<3;++i) {
+                    assert(clockNs+(i ? tick->delay*1000000ull : 0)<ready);
+                    s.abortAt=s.executed+1;
+                    if (!i) assert(!owner.setPowerState(1,&owner));
+                    else tick->fire();
+                    assert(!irq->enabled && tick->delay==int(50u<<i));
+                    assert(owner.diag.at("i2c_abort_src")=="1" && owner.diag.at("step")=="retry");
+                }
+                assert(clockNs+tick->delay*1000000ull>=ready);
+                boot(true);
+                assert(clockNs-start>=350000000 && owner.diag.at("retries")=="3");
+            } else if (fault==2) {
+                s.feed(hid);
+                assert(!owner.setPowerState(1,&owner));
+                for (unsigned i=0;i<17;++i) {
+                    g[0x208]|=512;
+                    if (i<16) s.feed(packet(1)); // pending pre-RESET input
+                    irq->fire();
+                }
+                assert(!irq->enabled && g[0x218]==1 && tick->delay==50);
+                assert(owner.diag.at("failure")=="IRQ" && s.source.empty());
+                boot(true);
+            } else {
+                boot(false);
+                s.feed(Bytes(7));
+                if (fault==3) s.cutAt=s.executed+8;
+                else s.abortAt=s.executed+8;
+                auto frames=log.frames;
+                fire();
+                assert(!irq->enabled && tick->armed && log.frames==frames && s.source.empty());
+                assert(owner.diag.at("i2c_last_result")== (fault==3 ? "6" : "2"));
+                assert(owner.diag.at("i2c_abort_src")== (fault==3 ? "0" : "1"));
+                s.offline=false;
+                boot(true);
+            }
+            assert(irq->enabled && tick->armed && owner.diag.at("step")=="streaming");
+            auto held=packet(1);
+            held[31]=1;
+            s.feed(held);
+            fire();
+            assert(button && log.last.bytes[23]==3);
+            if (cycle%2) IOHIDDevice::rejectID=0x44;
+            assert(!owner.setPowerState(0,&owner));
+            assert(!button && !log.needsTail && log.tails==initialTails+cycle+1);
+            assert(!tick->armed && !irq->enabled && g[0x218]==1 && !s.read(0x9c));
+            assert(owner.diag.at("step")=="off" && owner.diag.at("power_state")=="0");
+            auto &stats=IOHIDDevice::trackpad->diag;
+            assert(stats.at("lift_tails")==std::to_string(log.tails));
+            assert(stats.at("input_frames_failed")==std::to_string(1+(cycle+1)/2));
+            assert(OSObject::live==live && IOBufferMemoryDescriptor::allocations==buffers);
+        }
+        std::puts("PASS A3 500/500 streaming, D3hot 30ms, GXTP ready 250ms, RESET storm, mid-read power cut/TX_ABRT, 500 tails, no buffer allocations");
+        // Sleep cancels a queued retry. Sustained failure stops both sources.
         for (unsigned attempts:{0,3}) {
             s.abortAt=s.executed+1;
             assert(!owner.setPowerState(1,&owner) && !irq->enabled && tick->armed);
@@ -343,6 +410,6 @@ static void startup() {
         assert(!pci.enabled && !pci.owner && !owner.IOService::pm);
     }
     consumer=nullptr;
-    assert(!OSObject::live && log.frames==5409 && edges==2402 && paths==11000);
-    std::printf("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 5409 samples + %u tails, 2402 mouse edges, 11000 baseline paths, 200 cycles + V2 Feature handshake, storm/NACK/partial/busy/stale IRQ, live mock objects=0\n",log.tails);
+    assert(!OSObject::live && log.frames==6409 && edges==3402 && paths==11000);
+    std::printf("PASS START=1 simulated PCI/PM/GPI0/handleReport -> MT2 25G342 parser 6409 samples + %u tails, 3402 mouse edges, 11000 baseline paths, 200 cycles + V2 Feature handshake, storm/NACK/partial/busy/stale IRQ, live mock objects=0\n",log.tails);
 }

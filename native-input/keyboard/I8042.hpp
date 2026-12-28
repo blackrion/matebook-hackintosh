@@ -121,13 +121,15 @@ public:
         return true;
     }
     void sleep() {
+        // Both all-up reports are idempotent. Retry a transient rejection
+        // before touching the controller, while the HID child is still live.
+        if (!keys.releaseAllKeys()) keys.releaseAllKeys();
         if (saved) {
             config((original|0x10)&~1);
             flush();
             config(original);
             saved=false;
         }
-        keys.releaseAllKeys();
     }
     void tick() {
         quota=64;

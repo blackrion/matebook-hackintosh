@@ -31,6 +31,11 @@ bool LpssI2C::enable(bool on) {
     return false;
 }
 
+bool LpssI2C::quiet() {
+    ready=false;
+    return get(LpssReset)!=~0u && enable(false);
+}
+
 bool LpssI2C::configure() {
     ready = false;
     // MeteorLake::controller already released the functional resets.
@@ -92,6 +97,12 @@ Result LpssI2C::transact(const uint8_t *tx,size_t n,uint8_t *rx,size_t m) {
     const unsigned budget=m==665 ? 100000 : 30000;
     for (unsigned tick=0; tick<budget; ++tick) {
         const auto raw=get(Raw);
+        // An inaccessible BAR reads all ones. It is neither a NACK nor
+        // permission to clear interrupts or reset a powered-down controller.
+        if (raw==~0u) {
+            ready=false;
+            return Result::offline;
+        }
         if (raw & Aborted) {
             const auto why=get(Source);
             source=why; // IC_CLR_TX_ABRT destroys the evidence
