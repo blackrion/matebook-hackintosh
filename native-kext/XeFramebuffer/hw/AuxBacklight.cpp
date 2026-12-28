@@ -164,12 +164,24 @@ AuxBacklight::Result AuxBacklight::slider(unsigned &index, bool set) {
         return Ok;
     }
     unsigned target=(index*max+512)/1024;
-    if (index && !target) target=1;
-    uint8_t level[]={uint8_t(target>>8),uint8_t(target)}, check[2];
-    if ((r=write(0x722,level+2-size,size))!=Ok) return r;
-    if ((r=read(0x722,check,size))==Ok && !__builtin_memcmp(check,level+2-size,size)) return Ok;
-    write(0x722,data,size);
-    return r==Ok ? Protocol : r;
+    // Logical zero is the minimum lit step. DPMS owns panel blanking.
+    if (!target) target=1;
+    if (target==old) return Ok;
+    const unsigned delta=target>old ? target-old : old-target;
+    const unsigned steps=delta<5 ? delta : 5;
+    for (unsigned i=1;i<=steps;++i) {
+        unsigned next=(old*(steps-i)+target*i+steps/2)/steps;
+        uint8_t level[]={uint8_t(next>>8),uint8_t(next)}, check[2];
+        r=write(0x722,level+2-size,size);
+        if (r==Ok) r=read(0x722,check,size);
+        if (r!=Ok || __builtin_memcmp(check,level+2-size,size)) {
+            // A timeout can occur after the sink accepted the write.
+            if (old) write(0x722,data,size);
+            return r==Ok ? Protocol : r;
+        }
+        if (i<steps) io.delayUS(1000);
+    }
+    return Ok;
 }
 
 AuxBacklight::Result AuxBacklight::resume() { return saved < 0 ? Invalid : brightness(saved, 0); }

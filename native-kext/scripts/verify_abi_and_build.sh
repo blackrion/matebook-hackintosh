@@ -29,11 +29,13 @@ flags=(-arch x86_64 -Wall -Wextra -Werror -O2)
 kernel_flags=( "${flags[@]}" -std=c++17 -mkernel -fapple-kext -fno-exceptions -fno-rtti \
         -DKERNEL -nostdinc -isystem "$sdk/System/Library/Frameworks/Kernel.framework/Headers" \
         -isystem "$(clang -print-resource-dir)/include" -Iabi/25G342)
+python3 -B tests/va_contract.py
+va=$(python3 -B scripts/va_contract.py)
 for mode in 0 1; do
     # The platform gate requires the disabled x86_64 leaf to be xor/ret.
     out=build
     leaf=(-momit-leaf-frame-pointer)
-    if [[ $mode == 1 ]]; then out=build/isolated; leaf=(-mno-omit-leaf-frame-pointer); fi
+    if [[ $mode == 1 ]]; then out=build/isolated; leaf=(-mno-omit-leaf-frame-pointer -DXE_VA_VERIFIED="$va"); fi
     mkdir -p "$out"
     echo "XE_ALLOW_LIVE_HW_START=$mode"
     for n in XeGraphics XeFramebuffer; do

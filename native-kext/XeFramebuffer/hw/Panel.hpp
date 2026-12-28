@@ -30,7 +30,7 @@ public:
     unsigned dcRequested() const { return dcRequest; }
     enum class FBC { Active, Blocked10Bit, NeedsValidation };
     FBC compression();
-    bool arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz);
+    bool arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz, unsigned hz=120);
     Result vblank(bool expired);
 };
 }

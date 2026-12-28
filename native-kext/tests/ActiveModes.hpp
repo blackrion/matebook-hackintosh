@@ -3,7 +3,9 @@
 #include "Sim.hpp"
 #include "AuxSim.hpp"
 #include "../XeFramebuffer/hw/Modeset.hpp"
-#include "../XeFramebuffer/core/Callbacks.hpp"
+#include "../XeFramebuffer/core/Stream.hpp"
+#include "../XeFramebuffer/core/Transaction.hpp"
+#include "../XeGraphics/core/Discovery.hpp"
 
 namespace active_test {
 using namespace xe;
@@ -39,6 +41,11 @@ struct PanelSim : Sim {
     static void stage(void *ctx,unsigned reg,unsigned value) {
         auto &s=*static_cast<PanelSim *>(ctx);
         constexpr unsigned order[]={M::blank,M::sync,M::vt,M::stride,M::ctl,M::surf};
+        if (reg==M::color) {
+            assert(s.writes.size()%6==3);
+            s.pending[reg]=value;
+            return;
+        }
         assert(reg==order[s.writes.size()%6]);
         s.writes.push_back(reg);
         if (reg==s.drop) { s.drop=0; return; }
@@ -68,6 +75,86 @@ static void run() {
     assert(change(fast,slow)==M::Readback && m.matches(io,boot) && hw.writes.size()==42);
     hw.drop=M::ctl;
     assert(change(boot,fast)==M::Readback && m.matches(io,boot));
+    constexpr unsigned tile=0x4000000;
+    auto flip=[&] {
+        hw.regs[M::surf]=hw.regs[0x701ac]=tile;
+        hw.regs[M::ctl]=0x82100000|M::tile4;
+        hw.regs[M::stride]=90;
+        hw.regs[M::color]=1u<<13;
+    };
+    flip();
+    auto tiled=[&](Scanout from,Scanout to) { return m.change(io,from,to,PanelSim::tick,tile); };
+    assert(change(fast,slow)==M::Unsafe);
+    hw.regs[M::stride]=180;
+    assert(tiled(fast,slow)==M::Unsafe);
+    flip();
+    assert(tiled(fast,slow)==M::Applied && m.matches(io,slow,tile));
+    // Flip a second producer-owned surface while the 60 Hz mode is live.
+    Sim producer;
+    producer.regs=hw.regs;
+    producer.regs[0x60410]=0x41;
+    uint64_t completed=0;
+    Transaction tx(producer.io(),&completed,[](void *ctx,uint64_t id) {
+        *static_cast<uint64_t *>(ctx)=id;
+    });
+    tx.setRefresh(60);
+    auto period=2*PanelMode::frameNs;
+    assert(tx.vblank(1,period)==Panel::Result::Idle);
+    assert(tx.submitTransaction(10,tile*2,0) && tx.produced(10,period+1));
+    assert(!tx.scanout() && !completed && producer.writes.back()==M::surf);
+    producer.regs[0x701ac]=tile*2;
+    ++producer.regs[M::frame];
+    assert(tx.vblank(2,period*2)==Panel::Result::Latched);
+    assert(tx.scanout()==tile*2 && completed==10 && !tx.stats().phaseErrorNs);
+    assert(m.matches(producer.io(),slow,tx.scanout()));
+    assert(tiled(slow,fast)==M::Applied && m.matches(io,fast,tile));
+    hw.drop=M::vt;
+    assert(tiled(fast,slow)==M::Readback && m.matches(io,boot));
+    flip();
+    hw.drop=M::surf;
+    assert(tiled(fast,low)==M::Readback && m.matches(io,boot));
+    flip();
+    assert(tiled(fast,low)==M::Applied && m.matches(io,low));
+    assert(change(low,boot)==M::Applied);
+    Stream stream;
+    auto read=[](unsigned block,uint8_t *dst) {
+        if (block>1) return false;
+        memset(dst,block+7,128);
+        return true;
+    };
+    uint8_t message[141]={1};
+    message[8]=1;
+    message[140]=42;
+    unsigned long bytes=139;
+    assert(stream.query(0x988,message,12,message,&bytes,read)==Control::Invalid);
+    bytes=141;
+    assert(stream.query(0x988,message,12,message,&bytes,read)==Control::Success);
+    assert(bytes==140 && message[12]==8 && message[139]==8 && message[140]==42);
+    message[8]=8;
+    assert(stream.query(0x988,message,12,message,&bytes,read)==Control::Invalid);
+    message[10]=1;
+    assert(stream.query(0x989,message,36,nullptr,nullptr,read)==Control::Success);
+    message[10]=0;
+    assert(stream.query(0x989,message,36,message,&bytes,read)==Control::Success);
+    assert(bytes==36 && message[10]==1);
+    message[19]=0;
+    assert(stream.query(0x989,message,36,nullptr,nullptr,read)==Control::Success);
+    assert(stream.query(0x989,message,36,message,&bytes,read)==Control::Offline);
+    struct Registry {
+        bool id=false, name=false, reject=false;
+        bool setProperty(const char *key,unsigned value,unsigned bits) {
+            return id=!strcmp(key,"IOVARendererID") && value==0x01080001 && bits==32;
+        }
+        bool setProperty(const char *key,const char *value) {
+            return name=!reject && !strcmp(key,"IODVDBundleName") && !strcmp(value,"XeVADriver");
+        }
+        void removeProperty(const char *key) { assert(!strcmp(key,"IOVARendererID")); id=false; }
+    } service;
+    assert(publishVA(service,false) && !service.id && !service.name);
+    service.reject=true;
+    assert(!publishVA(service,true) && !service.id && !service.name);
+    service.reject=false;
+    assert(publishVA(service,true) && service.id && service.name);
     AuxSim sink;
     A aux({&sink,AuxSim::load,AuxSim::store,[](unsigned){}});
     unsigned level=0;
@@ -76,7 +163,20 @@ static void run() {
     sink.dp[0x721]=2;
     sink.dp[0x722]=8;
     assert(aux.slider(level,false)==A::Ok && level==512);
+    for (unsigned target:{0u,1024u,512u}) {
+        sink.steps=0;
+        level=target;
+        assert(aux.slider(level,true)==A::Ok && sink.steps==5);
+        for (unsigned i=1;i<5;++i)
+            assert(target==1024 ? sink.ramp[i]>sink.ramp[i-1] : sink.ramp[i]<sink.ramp[i-1]);
+        assert(sink.ramp[4]==(target==0 ? 1u : target==1024 ? 4095u : 2048u));
+    }
+    sink.reply=0x10;
     level=731;
+    assert(aux.slider(level,true)==A::Nack);
+    sink.reply=0;
+    sink.nackAt=sink.calls+8;
+    assert(aux.slider(level,true)==A::Nack && sink.dp[0x722]==8 && !sink.dp[0x723]);
     assert(aux.slider(level,true)==A::Ok);
     auto hi=sink.dp[0x722],lo=sink.dp[0x723];
     Control agdc;

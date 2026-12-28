@@ -169,7 +169,16 @@ def main():
     def kext(name, root=ext):
         return Image(root / (name + ".kext") / "Contents/MacOS" / name)
 
+    backlight = build / "AppleBacklight.x86_64"
+    run("lipo", ext / "AppleBacklight.kext/Contents/MacOS/AppleBacklight",
+        "-thin", "x86_64", "-output", backlight)
+    image = backlight.read_bytes()
+    for pc, offset in ((0x1409, 0xa60), (0x1d64, 0xa58)):
+        require(image.startswith(bytes.fromhex("ba 74 6c 6b 62 ff 90") + struct.pack("<I", offset), pc),
+                "AppleBacklight bklt dispatch")
     graphics = Image(gfx)
+    graphics.expect("IOFramebuffer", 0xa58, "25setAttributeForConnectionEijm")
+    graphics.expect("IOFramebuffer", 0xa60, "25getAttributeForConnectionEijPm")
     family = kext("IOAcceleratorFamily2")
     control = kext("AppleGraphicsDeviceControl", ext / "AppleGraphicsControl.kext/Contents/PlugIns")
     icl = kext("AppleIntelICLGraphics")
@@ -191,6 +200,12 @@ def main():
             fb.data.startswith(bytes.fromhex("49 c7 45 00 dc 00 00 00"), 0xa6015) and
             fb.data.startswith(bytes.fromhex("49 c7 45 00 2c 00 00 00"), 0xa6731),
             "AGDC selectors and output lengths")
+    for index, target in ((8, 0xa6a3d), (9, 0xa6896)):
+        require(0xa6c58 + struct.unpack_from("<i", fb.data, 0xa6c58 + 4*index)[0] == target,
+                "AGDC stream selector")
+    for call, target in ((0xa6a33, 0x80970), (0xa6a8e, 0x80e8e), (0xa6bd7, 0x81026)):
+        require(fb.data[call] == 0xe8 and call+5+struct.unpack_from("<i", fb.data, call+1)[0] == target,
+                "AGDC stream method")
     require(fb.data.startswith(bytes.fromhex("e8 2d 9a fd ff"), 0xa67c6) and
             fb.data.startswith(bytes.fromhex("48 8b 48 0c"), 0x805d4) and
             fb.data.startswith(bytes.fromhex("48 89 4b 10"), 0x8066a) and
@@ -345,7 +360,7 @@ def main():
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),
-            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x310)],
+            (graphics, "IOFramebuffer", "XeFramebuffer", 0xaf8, 0x350)],
     }.items():
         if staged:
             bundle = staged / (name + ".kext/Contents")

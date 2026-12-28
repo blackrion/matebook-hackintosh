@@ -4,7 +4,7 @@
 
 namespace xe {
 bool DisplayPipeSync::arm(uint64_t fence, uint64_t guardNs) {
-    if (!seq || target || !fence || fence <= lastTarget || guardNs >= PanelMode::frameNs) return false;
+    if (!seq || target || !fence || fence <= lastTarget || guardNs >= period) return false;
     lastTarget = target = fence;
     // Already signaled when armed. Use the latest observed signal conservatively.
     if (watermark >= fence) readyAt = signaledAt;
@@ -25,8 +25,8 @@ uint64_t DisplayPipeSync::vblank(uint64_t sequence, uint64_t ns, bool hardwareRe
     if (sequence <= seq || ns <= stamp || ns < signaledAt) return 0;
     uint64_t gap = sequence - seq;
     if (seq) {
-        if (gap > INT64_MAX / PanelMode::frameNs || ns - stamp > INT64_MAX) return 0;
-        counters.phaseErrorNs = int64_t(ns - stamp) - int64_t(gap * PanelMode::frameNs);
+        if (gap > INT64_MAX / period || ns - stamp > INT64_MAX) return 0;
+        counters.phaseErrorNs = int64_t(ns - stamp) - int64_t(gap * period);
         counters.skipped += gap - 1;
     }
     seq = sequence;

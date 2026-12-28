@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Private.hpp"
+#include "core/Discovery.hpp"
 #include "Gate.hpp"
 #include "core/Counters.hpp"
 #include "../XeMTLDriver/Segment.h"
@@ -241,6 +242,9 @@ public:
         diag={};
         report();
 #if XE_ALLOW_LIVE_HW_START
+#if XE_VA_VERIFIED
+        if (!xe::publishVA(*this,true)) return failed();
+#endif
         static const char *names[]={"oversized","bounds","malformed","excess","preemptions"};
         if (!xe::graphicsCounters.publish(this, xe::Counters::names) ||
             !xe::admission.publish(this,names,"XeQueueCounters")) return failed();

@@ -3,7 +3,7 @@
 
 namespace xe {
 bool PanelMode::valid() const {
-    return w == width && h == height && hz == 120 && bpc == 10 && rgb10a2 &&
+    return w == width && h == height && (hz == 120 || hz == 60) && bpc == 10 && rgb10a2 &&
            tile4 && pitch >= width * 4 && !(pitch % 128);
 }
 

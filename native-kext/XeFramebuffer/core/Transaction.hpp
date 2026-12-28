@@ -10,7 +10,8 @@ class Transaction {
     DisplayPipe pipe;
     DisplayPipeSync sync;
     uint64_t active = 0, sequence = 0, stamp = 0;
-    uint32_t address = 0;
+    PanelMode mode{};
+    uint32_t address = 0, displayed = 0;
     bool programmed = false, tiledDpt = false;
     void *context;
     void (*signalTransactionComplete)(void *, uint64_t);
@@ -24,6 +25,13 @@ public:
     bool produced(uint64_t fence, uint64_t ns);
     Panel::Result vblank(uint64_t seq, uint64_t ns, bool expired = false);
     const DisplayPipeSync::Stats &stats() const { return sync.stats(); }
+    void setRefresh(unsigned hz) {
+        if (active || (hz!=60 && hz!=120)) return;
+        mode.hz=hz;
+        sync.setPeriod(PanelMode::frameNs*(120/hz));
+    }
+    uint32_t scanout() const { return displayed; }
+    void releaseScanout() { displayed=0; }
     bool idle() const { return !active; }
 };
 }

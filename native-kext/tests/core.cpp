@@ -106,6 +106,8 @@ static void panel() {
     PanelMode p;
     assert(p.valid() && p.frameNs == 8333346 && p.pitch == 11520);
     p.hz = 60;
+    assert(p.valid());
+    p.hz = 59;
     assert(!p.valid());
     p = {}; p.bpc = 8;
     assert(!p.valid());

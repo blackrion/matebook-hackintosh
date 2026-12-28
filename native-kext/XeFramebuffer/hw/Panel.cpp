@@ -88,7 +88,7 @@ void Panel::program(State s) {
     io.write(surf, s.surface); // last write arms the double buffer
 }
 
-bool Panel::arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz) {
+bool Panel::arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz, unsigned hz) {
     if (!activity() || pending || !address || (address & 4095) || (pitch & 127) ||
         pitch < 2880*4 || pitch/128 > 4095) return false;
     // IntelXeFB.cpp packed path, PLANE_CHICKEN bit 19 disables DPT.
@@ -99,7 +99,8 @@ bool Panel::arm(uint32_t address, uint32_t pitch, bool dpt, uint32_t pixelKHz) {
     uint64_t rate = uint64_t(pixelKHz)*1000000/total;
     uint32_t conf = io.read(trans);
     if ((h & 65535) != 2879 || (v & 65535) != 1919 || (h>>16) < 2880 ||
-        (v>>16) < 1920 || rate < 119500 || rate > 120500 ||
+        (hz!=120 && hz!=60) || (v>>16)+1!=(hz==120 ? 2048u : 4096u) ||
+        rate < hz*1000-500 || rate > hz*1000+500 ||
         conf == ~0u || (conf & 0xc0000000) != 0xc0000000 ||
         (io.read(ddi) & 0xff70000e) != 0x8a100006 ||
         (io.read(msa) & 0xee) != 0x40 || (io.read(misc) & 0xfc) != 0x20 ||

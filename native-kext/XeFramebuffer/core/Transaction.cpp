@@ -3,7 +3,6 @@
 
 namespace xe {
 bool Transaction::submitTransaction(uint64_t fence, uint32_t pinnedGGTT, uint64_t guard, bool dpt) {
-    PanelMode mode;
     if (!activity() || !signalTransactionComplete || active || !sequence || sequence == UINT64_MAX || !pinnedGGTT ||
         (pinnedGGTT & 4095) || uint64_t(pinnedGGTT)+mode.pitch*mode.h > (1ull<<32) ||
         !sync.arm(fence, guard) || !pipe.enqueueFlip(mode, fence, sequence+1)) return false;
@@ -17,7 +16,7 @@ bool Transaction::produced(uint64_t fence, uint64_t ns) {
     if (!active || active != fence || programmed || ns < stamp) return false;
     auto next = sync;
     if (!next.signal(fence, ns) ||
-        !panel.arm(address, PanelMode{}.pitch, tiledDpt, (PanelMode::clockHz+500)/1000)) return false;
+        !panel.arm(address, mode.pitch, tiledDpt, (PanelMode::clockHz+500)/1000, mode.hz)) return false;
     sync = next;
     programmed = pipe.produced(fence);
     return programmed;
@@ -29,7 +28,7 @@ Panel::Result Transaction::vblank(uint64_t seq, uint64_t ns, bool expired) {
     sequence = seq;
     stamp = ns;
     auto result = panel.vblank(expired);
-    if (result == R::Latched) programmed = false;
+    if (result == R::Latched) { displayed=address; programmed=false; }
     if (result == R::Restored) {
         // The old plane is live again. Never signal the failed frame.
         sync.cancel();

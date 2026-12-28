@@ -157,7 +157,6 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
 
 int main(int argc,char **argv) {
     modes();
-    active_test::run();
     Board board;
     board.run(argc==2 ? argv[1] : nullptr,scenario);
     auto xe=graphicsCounters.snapshot();
@@ -168,5 +167,9 @@ int main(int argc,char **argv) {
         assert(xe.value[i]==expect);
         assert(fb.value[i]==(i==FbCounters::intervals ? 120u : i==FbCounters::bpc10_active ? 121u : 0u));
     }
+    active_test::run();
+    auto after=fbCounters.snapshot();
+    for (unsigned i=0;i<9;i++)
+        assert(after.value[i]==fb.value[i]+unsigned(i==FbCounters::bpc10_active));
     puts("Joint 7D55: 120 triple-buffer frames + 1 wake, 16 resources, HPD, CCS timeout/replay, RCS IRQ + BCS CT stamp, AUX wake, 18 counters clean");
 }

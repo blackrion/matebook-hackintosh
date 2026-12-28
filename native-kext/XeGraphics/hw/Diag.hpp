@@ -49,6 +49,8 @@ struct FrameDiag : Diagnostic {
     static constexpr auto name="XeFramebufferDiag";
     bool bound=false, vbl=false, active=false;
     uint64_t changes=0, elapsed=0;
+    uint32_t tileBase=0, edidBlocks=0, lastSelector=0, streamResult=0;
+    bool streamConfigured=false;
     uint32_t error=0, brightness=~0u;
     uint32_t mode=0,depth=0,format=0,refresh=0;
     uint32_t base=0,width=0,height=0,stride=0,bpc=0;
@@ -58,6 +60,10 @@ struct FrameDiag : Diagnostic {
         emit("gop_height",height); emit("gop_stride",stride); emit("bpc",bpc);
         emit("mode_id",mode); emit("depth_index",depth); emit("pixel_format",format);
         emit("refresh_hz",refresh);
+        emit("tile4_base",tileBase); emit("edid_blocks",edidBlocks);
+        emit("agdc_selector",lastSelector); emit("agdc_result",streamResult);
+        emit("agdc_stream_configured",streamConfigured);
+        emit("agdc_port",1); emit("link_bpc",active?10:0); emit("rgb444",active);
         emit("mode_switch_count",changes); emit("mode_switch_ns",elapsed);
         emit("mode_error",error); emit("brightness_1024",brightness);
         emit("vbl_enabled",vbl); emit("pipe_active",active);

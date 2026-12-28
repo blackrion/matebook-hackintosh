@@ -11,7 +11,7 @@ struct AuxSim {
     uint8_t edid[256] = {};
     unsigned ramp[5] = {}, steps = 0;
     uint8_t dp[2048] = {}, offset = 0;
-    unsigned stops = 0, defer = 0, reply = 0, calls = 0, phase = 0, cr = 0, eq = 0;
+    unsigned nackAt = 0, stops = 0, defer = 0, reply = 0, calls = 0, phase = 0, cr = 0, eq = 0;
     bool stuck = false, timeout = false, shortRead = false, fail = false;
     static uint32_t load(void *p, uint32_t reg) {
         auto &s = *static_cast<AuxSim *>(p);
@@ -44,7 +44,8 @@ struct AuxSim {
             ++s.stops;
         } else assert(n <= 16 && ((value >> 20) & 31) == 4 + ((op & 1) ? 0 : n));
         unsigned count = 1;
-        if (s.defer) {
+        if (s.calls==s.nackAt) rx[0]=0x10;
+        else if (s.defer) {
             --s.defer;
             rx[0] = op < 8 ? 0x80 : 0x20;
         } else if (s.reply)

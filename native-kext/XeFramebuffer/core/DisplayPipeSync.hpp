@@ -14,10 +14,12 @@ public:
     bool arm(uint64_t fence, uint64_t guardNs);
     bool signal(uint64_t fence, uint64_t ns);
     uint64_t vblank(uint64_t sequence, uint64_t ns, bool hardwareReady = true);
+    void setPeriod(uint64_t ns) { period=ns; }
     void cancel() { target = readyAt = 0; }
     const Stats &stats() const { return counters; }
 private:
     Stats counters{};
+    uint64_t period=PanelMode::frameNs;
     uint64_t seq = 0, stamp = 0, target = 0, guard = 0;
     uint64_t lastTarget = 0, watermark = 0, signaledAt = 0, readyAt = 0;
     bool missed = false;

@@ -1,6 +1,9 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
-## Phase B5 Tier 3 准备 · 25G342 加载边界与面板协商
+## Phase B6 Tier 3 · 25G342 加载边界与面板协商
+
+[AuxKC 离线预检与回滚](docs/TIER3_AUXKC_PLAN_25G342.md) 记录临时根的创建失败。
+双模式导入、签名和哈希通过，尚无有效 AuxKC。
 
 **尚不可冷启签收。** 两个新模块都直接引用 SystemKC 符号，不能按仅有 BootKC 的条件预链接。
 去掉 `OSBundleRequired=Root` 只纠正启动声明，不能把图形族移到 BootKC，也不能证明
@@ -29,6 +32,13 @@ IntelXeFB 140、IOAcceleratorFamily2 157。序号仅描述本次启动。
 Kernel/Add 在预链接时可解析 SystemKC。VA 发现依据
 [Discovery.md](../native-media/abi/25G342/Discovery.md)，仅在 XeAppleGVAProbe
 记录 IODVDBundleName 和 IOVARendererID 的类型，包检查拒绝在顶层发布占位值。
+
+只有隔离构建显式指定 XE_ENABLE_VA=1、XE_VA_BUNDLE 及单独审核的
+XE_VA_APPROVED_SHA256（可执行文件摘要）才会尝试 VA 验证。脚本检查签名、架构、
+元数据和两个导出，再以无回放标记、无真实服务句柄的工厂输入检查返回的名称、
+能力指针与候选 renderer 0x01080001。通过后才编入 XeVADriver 字符串和 32 位 ID。
+现有回放插件不满足条件。成功样本仅为临时测试夹具，不能证明系统接受该 ID 或自动发现。
+两个默认审查包均未启用 VA，未声明 IOGVACodec。
 
 可在 native-kext 目录执行只读对照，输出每个符号的归属。
 
@@ -69,18 +79,25 @@ KDK 的 AppleIntelFramebuffer 覆盖 enableController、时序、属性和 Gamma
 depth_index、refresh_hz、pixel_format（BGRA 或 RG10 数字标签）与 bpc 描述扫描面，
 链路仍要求 10-bit。启动时只接受 120 Hz 线性 GOP，并检查 GGTT、平面与 LIVE 一致性。
 
-[主动切换](XeFramebuffer/hw/Modeset.hpp) 仅操作原始线性 GOP，要求 GGTT 仍在、
+[主动切换](XeFramebuffer/hw/Modeset.hpp) 支持线性 GOP 和由当前事务锁存的 Tile4，要求 GOP 的 GGTT 仍在、
 SURF 与 LIVE 一致、无在途提交，拒绝 VRR、PSR、FBC、异步翻页及 FIFO underrun。
 setDetailedTimings 只接受与两项静态时序完全相同的 V2 数据。setDisplayMode 在新帧
 前半段依次写 VBLANK、VSYNC、VTOTAL 和 STRIDE、CTL、SURF，再跨帧回读。
 每次等候最多 40 次 1 ms 睡眠。尚未以实机证明时序与平面同时锁存、无撕裂或色彩正确。
-不转换旧像素，需生产者重绘。Tile4 提交仍限 120 Hz RGB10，已翻到 Tile4 后拒绝改模式。
+Tile4 的 CTL[12:10] 为 5，STRIDE 为 90 个 128 字节单位，SURF 对齐 4096。
+120/60 Hz 切换保持同一 RGB10 表面，两档均可翻页。切换 BGRA8 前切回独立线性
+GOP（180 个 64 字节单位），恢复启动 COLOR，需生产者重绘，不承诺跨格式像素转换。
+锁存前超时不写，锁存后回读异常则按启动时序恢复 GOP，恢复失败阻断后续提交。
 
 XeFramebufferDiag 的 mode_switch_count 只计成功变更，mode_switch_ns 计最近一次尝试。
 mode_error 为 0 成功、2 前提不符、3 写前超时、4 迟到后恢复 GOP、5 回读失败后恢复
 GOP、6 无法证明回滚成功。最后一种清空模式并阻断提交。背光使用 SDK 连接属性
 `'bklt'`（0–1024），只对已启用 AUX 亮度模式的面板发布 IODisplayHasBacklight。
-DPCD 写后回读，失败尝试恢复，brightness_1024 为 0xffffffff 表示未知。
+KDK AppleBacklight 在 0x1409 / 0x1d64 以连接 0 调 IOFramebuffer 槽 0xa60 / 0xa58。
+本机 AppleBacklightDisplay 的 IODisplayParameters.brightness 快照为 min 0、max 1024、
+value 780，未见独立 commit 字段。新 FB 发布亮度字典，每次 bklt 同步提交，
+最多五步渐变，逐步回读 DPCD 0x722，失败尝试恢复，不推进已确认值。
+滑块零对应物理最小非零步，熄屏由电源路径管理。brightness_1024 为 0xffffffff 表示未知。
 睡醒依赖 XePanelStep7D55V1 完成链路训练和新帧交接，恢复亮度后才能进入 Light。
 此回调的真实所有者、AppleBacklightDisplay 滑块和 WindowServer 冷启均未签收。
 
@@ -793,7 +810,7 @@ Wave 11 的外部启动资源要求已由 B2 接管流程替代，当前边界�
   内核路径不自动重试。可用 `XE_GUC_CSS=/path/to/mtl_guc_70.bin` 提供本机文件。
   未提供时使用合成 CSS。两者均由模型回应 DMA、认证状态、CT 和 VBlank。
 
-### AGDC 只读查询
+### AGDC 单内屏查询与流配置
 
 本机 25G342 KDK，AppleIntelICLLPGraphicsFramebuffer 的 IntelFBClientControl::doAttribute。
 [查询实现](XeFramebuffer/core/Callbacks.hpp) 和 [边界测试](tests/callbacks.cpp)
@@ -807,7 +824,14 @@ Wave 11 的外部启动资源要求已由 B2 接管流程替代，当前边界�
 0x921 在 0xa67c6 调用 GetLinkConfig。0x805d4 起读取详细时序 +12，
 0x8066a 起写输出 +16，0x806f5 写 +0xac。只提供 FB 0 的 0xb0 字节只读快照，
 含已记录时序、端口 1、流 0、固定 RGB444 10-bit SDR。标志位 0x9 是候选值。
-独立 GetStreamConfig、写操作和扩展电源查询仍不支持。未采集 WindowServer 调用频次，也未验证 ICL 基础能力位在 7D55 上的实际表现。
+[流配置](XeFramebuffer/core/Stream.hpp) 对应 0xa6c58 跳转表第 8、9 项。
+0x988 按零基块号取校验过的 EDID，12 字节头后写入 128 字节，数据来自 AUX 或 PCI 提供者。
+0x989 输入 36 字节，无输出为设置，有输出为读取。端口 1、流 0，按 0x80ebe、
+0x80ed0 检查 +10/+19，保存 28 字节不透明负载，切模式、HPD 和离线时失效。
+这条路径只保存协商状态，未将未知字段写入硬件，不支持扩展电源接口。
+XeFramebufferDiag 导出 tile4_base、edid_blocks、agdc_port、agdc_selector、
+agdc_result、agdc_stream_configured、link_bpc 和 rgb444。选择器与结果只记录流请求。
+未采集 WindowServer 调用频次，也未验证 ICL 基础能力位在 7D55 上的实际表现。
 
 ### 2026-12-27 验证记录
 

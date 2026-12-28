@@ -40,6 +40,9 @@ class Control {
     unsigned timingID=0;
 public:
     enum Result { Success, Offline, Invalid, Unsupported };
+    bool available() const {
+        return __atomic_load_n(&online,__ATOMIC_ACQUIRE) && __atomic_load_n(&connected,__ATOMIC_ACQUIRE);
+    }
     void setTiming(unsigned id) { __atomic_store_n(&timingID,id,__ATOMIC_RELEASE); }
     void setConnected(bool value) { __atomic_store_n(&connected,value,__ATOMIC_RELEASE); }
     void setOnline(bool state) { __atomic_store_n(&online, state, __ATOMIC_RELEASE); }

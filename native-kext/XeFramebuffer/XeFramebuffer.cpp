@@ -9,7 +9,7 @@
 #include "../XeGraphics/hw/Diag.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include "core/Callbacks.hpp"
+#include "core/Stream.hpp"
 #include <IOKit/IOLocks.h>
 #include "../XeGraphics/hw/DisplayLink.hpp"
 #include <kern/clock.h>
@@ -27,15 +27,6 @@ public:
     IOReturn vendor_doDeviceAttribute(unsigned int, unsigned long *, unsigned long,
                                       unsigned long *, unsigned long *, IOExternalMethodArguments *);
 };
-IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int selector, unsigned long *input, unsigned long bytes,
-                                                     unsigned long *out, unsigned long *size, IOExternalMethodArguments *) {
-    switch (state.query(selector, bytes, out, size, input)) {
-        case xe::Control::Success: return kIOReturnSuccess;
-        case xe::Control::Invalid: return kIOReturnBadArgument;
-        case xe::Control::Offline: return kIOReturnNotReady;
-        default: return kIOReturnUnsupported;
-    }
-}
 static_assert(sizeof(XeFBClientControl) == 0x118);
 OSDefineMetaClassAndStructors(XeFBClientControl, AppleGraphicsDeviceControl)
 
@@ -44,11 +35,31 @@ class XeFramebuffer final : public IOFramebuffer {
     xe::Bar0 bar;
     xe::FrameDiag diag{};
     xe::Modeset modes{};
+    xe::Stream stream{};
+    void publishBrightness() {
+        auto params=OSDictionary::withCapacity(1);
+        auto brightness=OSDictionary::withCapacity(3);
+        if (params && brightness) {
+            auto add=[&](const char *key,unsigned value) {
+                auto n=OSNumber::withNumber(value,32);
+                bool ok=n && brightness->setObject(key,n);
+                if (n) n->release();
+                return ok;
+            };
+            if (add(kIODisplayMinValueKey,0) && add(kIODisplayMaxValueKey,1024) &&
+                add(kIODisplayValueKey,diag.brightness) &&
+                params->setObject(kIODisplayBrightnessKey,brightness))
+                setProperty(kIODisplayParametersKey,params);
+        }
+        if (brightness) brightness->release();
+        if (params) params->release();
+    }
     bool adjust(unsigned value) {
-        if (value>1024 || !pipe->activity()) return false;
+        if (diag.brightness==~0u || value>1024 || !pipe->activity()) return false;
         xe::AuxBacklight aux(registers);
         if (aux.slider(value,true)!=xe::AuxBacklight::Ok) return false;
         diag.brightness=value;
+        publishBrightness();
         return true;
     }
     xe::PCIState initial{};
@@ -77,6 +88,7 @@ class XeFramebuffer final : public IOFramebuffer {
         diag.depth=mode.depth;
         diag.format=mode.format();
         diag.refresh=mode.hz();
+        if (pipe) pipe->setRefresh(diag.refresh);
         diag.bpc=mode.bits();
     }
     bool latched(Scanout mode) const {
@@ -103,6 +115,9 @@ public:
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || pipe) return false;
         diag={};
+        stream={};
+        removeProperty(kIODisplayParametersKey);
+        removeProperty("IODisplayEDID");
         report();
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -134,6 +149,14 @@ public:
         if (!xe::GOP::probe(xe::DisplayRead::from(io),gop) ||
             !gop.linear(aperture->getLength())) return failed();
         modes.boot=gop;
+        modes.bootColor=io.read(xe::Modeset::color);
+        if (modes.bootColor==~0u) return failed();
+        uint8_t blocks[256];
+        xe::AuxBacklight aux(io);
+        xe::PanelEDID parsed;
+        if (aux.edid(blocks)==xe::AuxBacklight::Ok && blocks[126]==1 &&
+            aux.edid(blocks+128,1)==xe::AuxBacklight::Ok && parsed.parse(blocks,sizeof(blocks)))
+            setProperty("IODisplayEDID",blocks,sizeof(blocks));
         diag.base=gop.surface;
         diag.width=Mode::width;
         diag.height=Mode::height;
@@ -149,11 +172,15 @@ public:
         unsigned level=0;
         if (xe::AuxBacklight(io).slider(level,false)==xe::AuxBacklight::Ok) {
             diag.brightness=level;
+            publishBrightness();
             setProperty(kIODisplayHasBacklightKey,true);
         } else removeProperty(kIODisplayHasBacklightKey);
         pipe = new xe::Transaction(io, this, [](void *ctx, uint64_t fence) {
             static_cast<XeFramebuffer *>(ctx)->signalTransactionComplete(fence);
         });
+        auto edid=panelData();
+        diag.edidBlocks=edid ? edid->getLength()/128 : 0;
+        if (edid) edid->release();
         control = new XeFBClientControl;
         if (pipe && control && control->init() && IOFramebuffer::start(p)) {
             control->timing(diag.mode);
@@ -265,6 +292,10 @@ public:
                 Scanout target{fb->diag.mode,fb->diag.depth};
                 if (!fb->latched(target) && fb->modes.change(fb->registers,fb->modes.startup(),
                     target,[] { IOSleep(1); })!=xe::Modeset::Applied) return false;
+                if (fb->modes.matches(fb->registers,target)) {
+                    fb->pipe->releaseScanout();
+                    fb->diag.tileBase=0;
+                }
                 if (fb->diag.brightness!=~0u && !fb->adjust(fb->diag.brightness)) return false;
             }
             if (fb->opened && step==Power::Dark) fb->handleEvent(kIOFBNotifyDidPowerOff);
@@ -278,6 +309,7 @@ public:
         diag.mark(value==Power::Sleep ? D::Sleep:D::Resume);
         if (!ok) diag.fail();
         else diag.active=value==Power::On;
+        if (!ok || !diag.active) { stream={}; diag.streamConfigured=false; }
         if (control) control->connected(ok && diag.active);
         report();
         return ok ? kIOReturnSuccess : kIOReturnNotReady;
@@ -285,7 +317,8 @@ public:
     OSData *panelData() {
         auto provider=getProvider();
         if (!XE_ALLOW_LIVE_HW_START || !provider) return nullptr;
-        auto property=provider->copyProperty("IODisplayEDID");
+        auto property=copyProperty("IODisplayEDID");
+        if (!property) property=provider->copyProperty("IODisplayEDID");
         auto data=OSDynamicCast(OSData,property);
         if (property && !data) property->release();
         xe::PanelEDID mode;
@@ -294,6 +327,22 @@ public:
             return nullptr;
         }
         return data;
+    }
+    xe::Control::Result streamQuery(unsigned selector,const void *input,unsigned long bytes,
+                                    void *out,unsigned long *size) {
+        if (!lock) return xe::Control::Offline;
+        Guard guard(lock);
+        if (!ready || !pipe || !pipe->power.running() || !diag.active || !control ||
+            !latched({diag.mode,diag.depth})) return xe::Control::Offline;
+        auto result=stream.query(selector,input,bytes,out,size,[&](unsigned block,uint8_t *data) {
+            IOByteCount length=128;
+            return getDDCBlock(0,block+1,kIODDCBlockTypeEDID,0,data,&length)==kIOReturnSuccess;
+        });
+        diag.streamConfigured=stream.configured;
+        diag.lastSelector=selector;
+        diag.streamResult=result;
+        report();
+        return result;
     }
     bool hasDDCConnect(IOIndex index) override {
         if (index) return false;
@@ -343,13 +392,20 @@ public:
         if (!pipe->idle() || complete) return kIOReturnBusy;
         using M=xe::Modeset;
         auto start=nowNS();
+        unsigned pinned=pipe->scanout();
         bool same=diag.mode==next.id && diag.depth==next.depth;
-        auto result=same && latched(next) ? M::Unchanged :
+        auto result=same && modes.matches(registers,next,pinned) ? M::Unchanged :
             pipe->activity() && modes.boot.present(bar.gsm()) ?
-            modes.change(registers,{diag.mode,diag.depth},next,[] { IOSleep(1); }) : M::Unsafe;
+            modes.change(registers,{diag.mode,diag.depth},next,[] { IOSleep(1); },pinned) : M::Unsafe;
         diag.elapsed=nowNS()-start;
         bool ok=result==M::Applied || result==M::Unchanged;
         diag.error=ok ? 0 : unsigned(result);
+        if (result==M::Applied || result==M::Readback || result==M::Late || result==M::Lost) {
+            stream={};
+            diag.streamConfigured=false;
+            if (result!=M::Lost && (result!=M::Applied || !next.depth)) pipe->releaseScanout();
+            diag.tileBase=pipe->scanout();
+        }
         if (result==M::Applied) ++diag.changes;
         if (ok) record(next);
         if (ok || result==M::Readback || result==M::Late) control->connected(true);
@@ -438,7 +494,13 @@ public:
     }
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn setAttributeForConnection(IOIndex index,IOSelect attr,uintptr_t value) override {
-        if (!index && attr=='bklt') return setAttribute(attr,value);
+        if (index) return kIOReturnBadArgument;
+        if (attr=='bklt') return setAttribute(attr,value);
+        // AppleBacklight commits each slider step synchronously via bklt.
+        if (attr==kConnectionFlushParameters && lock) {
+            Guard guard(lock);
+            if (pipe && diag.brightness!=~0u && pipe->power.running()) return kIOReturnSuccess;
+        }
         return IOFramebuffer::setAttributeForConnection(index,attr,value);
     }
     IOReturn getAttributeForConnection(IOIndex index,IOSelect attr,uintptr_t *value) override {
@@ -557,13 +619,13 @@ public:
     }
 };
 static_assert(sizeof(IOFramebuffer) == 0x1d0);
-static_assert(sizeof(XeFramebuffer) == sizeof(IOFramebuffer) + 184 + sizeof(xe::FrameDiag) + sizeof(xe::Modeset) + 8);
+static_assert(sizeof(XeFramebuffer) == 0x350);
 OSDefineMetaClassAndStructors(XeFramebuffer, IOFramebuffer)
 
 bool XeFramebuffer::submitTransaction(uint64_t fence, uint32_t ggtt, uint64_t guard,
                                       Completion callback, void *ctx, bool dpt) {
     Guard held(lock);
-    if (diag.mode!=1 || diag.depth!=1 || !pipe || !pipe->power.running() || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard, dpt)) return false;
+    if (!diag.active || diag.depth!=1 || !pipe || !pipe->power.running() || !callback || complete || !pipe->submitTransaction(fence, ggtt, guard, dpt)) return false;
     complete = callback;
     completionContext = ctx;
     return true;
@@ -602,7 +664,10 @@ xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool e
     auto changes=source.connections();
     auto previous = source.count();
     auto result = source.handle(registers, *pipe, master, ns, expired);
+    if (result==xe::Panel::Result::Latched) diag.tileBase=pipe->scanout();
     if (changes!=source.connections()) {
+        stream={};
+        diag.streamConfigured=false;
         control->connected(diag.active && latched({diag.mode,diag.depth}));
         hpd.deliver();
     }
@@ -611,6 +676,21 @@ xe::Panel::Result XeFramebuffer::displayIRQ(uint32_t master, uint64_t ns, bool e
     return result;
 }
 
+IOReturn XeFBClientControl::vendor_doDeviceAttribute(unsigned int selector, unsigned long *input, unsigned long bytes,
+                                                     unsigned long *out, unsigned long *size, IOExternalMethodArguments *) {
+    xe::Control::Result result;
+    if (selector==0x988 || selector==0x989) {
+        auto fb=OSDynamicCast(XeFramebuffer,getProvider());
+        if (!fb || !state.available()) return kIOReturnNotReady;
+        result=fb->streamQuery(selector,input,bytes,out,size);
+    } else result=state.query(selector,bytes,out,size,input);
+    switch (result) {
+        case xe::Control::Success: return kIOReturnSuccess;
+        case xe::Control::Invalid: return kIOReturnBadArgument;
+        case xe::Control::Offline: return kIOReturnNotReady;
+        default: return kIOReturnUnsupported;
+    }
+}
 bool XeFBClientControl::start(IOService *p) {
     if (!XE_ALLOW_LIVE_HW_START) return false;
     auto fb = OSDynamicCast(XeFramebuffer, p);

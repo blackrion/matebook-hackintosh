@@ -67,18 +67,18 @@ static void firmware() {
 static void flips() {
     Sim s;
     auto &r = s.regs;
-    r = {{0x60000,(2999u<<16)|2879},{0x6000c,(1999u<<16)|1919},{0x70008,0xc0000000},
+    r = {{0x60000,(3249u<<16)|2879},{0x6000c,(2047u<<16)|1919},{0x70008,0xc0000000},
          {0x60400,0x8a100006},{0x60410,0x41},{0x70030,0x01000020},{0x70180,0x84000008},
          {0x7019c,0x100000},{0x701ac,0x100000},{0x70040,~0u}};
     Panel p(s.io());
-    auto arm = [&] { return p.arm(0x200000,11520,false,720000); };
+    auto arm = [&] { return p.arm(0x200000,11520,false,798720); };
     for (auto reg : {0x60800,0x60900,0x43208,0x44408,0x70030,0x60400,0x60410,0x70008}) {
         auto old = r[reg];
         r[reg] = 0x80000000;
         assert(!arm());
         r[reg] = old;
     }
-    assert(!p.arm(1,11520,false,720000) && !p.arm(4096,11521,false,720000));
+    assert(!p.arm(1,11520,false,798720) && !p.arm(4096,11521,false,798720));
     assert(!p.arm(4096,11520,false,360000) && s.writes.empty());
     assert(arm() && !arm() && s.writes.back() == 0x7019c);
     assert(r[0x70180] == 0x82101408 && r[0x70188] == 90 && r[0x70190] == ((1919u<<16)|2879));
@@ -89,13 +89,13 @@ static void flips() {
     r[0x701ac] = 0x200000;
     assert(p.vblank(false) == R::Latched && p.vblank(false) == R::Idle);
     r[0x7026c]=1u<<19;
-    assert(!p.arm(0x300000,32768,true,720000));
+    assert(!p.arm(0x300000,32768,true,798720));
     r[0x7026c]=0;
-    assert(p.arm(0x300000,32768,true,720000) && r[0x70188] == 128);
+    assert(p.arm(0x300000,32768,true,798720) && r[0x70188] == 128);
     assert(p.vblank(true) == R::Restoring && r[0x7019c] == 0x200000 && r[0x70188] == 90);
     ++r[0x70040];
     assert(p.vblank(false) == R::Restored);
-    assert(p.arm(0x300000,11520,false,720000));
+    assert(p.arm(0x300000,11520,false,798720));
     r[0x44408] = 1u<<31;
     assert(p.vblank(false) == R::Restoring && p.vblank(true) == R::Fault && !arm());
 }
