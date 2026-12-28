@@ -164,10 +164,11 @@ public:
         diag.mark(D::GOPProbe);
         report();
         auto &gop=modes.boot;
-        if (!backing(aperture).adopt(io,gop,diag.firstPte,[&](bool checkingPages) {
+        diag.gopReject=backing(aperture).adopt(io,gop,diag.firstPte,[&](bool checkingPages) {
             if (checkingPages) diag.mark(D::GGTT);
             report();
-        })) return failed();
+        });
+        if (diag.gopReject!=xe::GOPMemory::Reject::None) return failed();
         modes.bootColor=io.read(xe::Modeset::color);
         if (modes.bootColor==~0u) return failed();
         uint8_t blocks[256];
@@ -471,7 +472,7 @@ public:
         if (!xe::GOP::probe(*static_cast<const xe::DisplayRead *>(d),shared) ||
             !xe::GOP::probe(xe::DisplayRead::from(registers),local) ||
             !shared.startup() || shared.surface!=modes.boot.surface || shared.link()!=modes.boot.link() ||
-            __builtin_memcmp(&shared,&local,sizeof(local)) || !bootPresent() ||
+            !shared.sameScanout(local) || !bootPresent() ||
             !connectDisplay(*static_cast<Family *>(b))) return kIOReturnNotReady;
         setProperty("XeGOPProbeV1",&shared,sizeof(shared));
         *static_cast<DisplayLink *>(c) = {this,

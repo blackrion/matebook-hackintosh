@@ -72,10 +72,10 @@ void GuCBoot::unpin(Block b, uint32_t a) {
     blocks[s]={};
 }
 bool GuCBoot::prepare(uint64_t pml4) {
-    if (original.stride) {
+    if (original.strideBlocks()) {
         GOP current{};
         if (!GOP::probe(DisplayRead::from(io),current) ||
-            __builtin_memcmp(&current,&original,sizeof(current)) ||
+            !current.sameScanout(original) ||
             !backing.present(original,originalPte,io)) return false;
     }
     uint32_t render=0,compute=0,copy=0;
@@ -141,7 +141,7 @@ bool GuCBoot::protect(const GOP &g, GOPMemory mapping, uint64_t entry) {
     return true;
 }
 bool GuCBoot::handBack() {
-    if (!original.stride) return true;
+    if (!original.strideBlocks()) return true;
     auto target=io.read(0x7019c), live=io.read(0x701ac);
     if (target==original.surface && live==target)
         return !leased || dynamic.handBack(target,live);
@@ -153,7 +153,7 @@ bool GuCBoot::handBack() {
     if (!ours || !known || !backing.present(original,originalPte,io) ||
         io.read(0x60000)!=original.h || io.read(0x6000c)!=original.v ||
         io.read(0x70008)!=original.conf || io.read(0x60400)!=original.ddi) return false;
-    io.write(0x70188,original.stride);
+    io.write(0x70188,original.strideBlocks());
     io.write(0x70190,original.size);
     io.write(0x7018c,original.pos);
     io.write(0x701a4,original.offset);

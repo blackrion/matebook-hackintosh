@@ -86,7 +86,7 @@ bool Panel::idle(const IdleWindow &w) {
 }
 
 void Panel::program(State s) {
-    io.write(stride, s.stride);
+    io.write(stride, s.stride & GOP::strideMask);
     io.write(size, s.size);
     io.write(pos, s.pos);
     io.write(offset, s.offset);

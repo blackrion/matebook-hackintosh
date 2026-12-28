@@ -11,7 +11,9 @@ ROOT = Path("/Volumes/XeTier3 - Data/Users/Shared/tier3-diag")
 UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 # Diagnostic::Step and the two snapshot contracts in XeGraphics/hw/Diag.hpp.
 STEPS = "Unknown Start PCI GOPProbe GGTT Force GuC IRQ FamilyStart Online Sleep Resume Stop".split()
-GOP_FIELDS = "gop_conf gop_ddi gop_ctl gop_misc gop_h gop_v gop_surf gop_live gop_stride gop_size gop_pos gop_offset gop_dpa gop_stride_raw".split()
+GOP_FIELDS = "gop_conf gop_ddi gop_ctl gop_misc gop_h gop_v gop_surf gop_live gop_stride gop_size gop_pos gop_offset gop_dpa gop_stride_raw gop_reject_reason".split()
+GOP_REJECTIONS = {1: "probe_unstable/bad", 2: "linear", 3: "fixedRefresh",
+                  4: "present_pte/limit", 5: "live_drift"}
 FIELDS = {
     "XeGraphics": """step failure pci_command pci_pmcsr_before pci_pmcsr sleep_d3hot_count
         wake_d0_count pm_error compositor_faults compositor_recoveries compositor_rebuilds
@@ -115,6 +117,9 @@ def snapshot(directory, expected):
             issues.append(f"{driver} {where} {reason}，" + ACTIONS.get(where, "检查内核日志"))
     g = drivers["XeGraphics"]["fields"]
     f = drivers["XeFramebuffer"]["fields"]
+    reject = f.get("gop_reject_reason")
+    if reject:
+        issues.append(f"XeFramebuffer GOP 拒绝 {reject} ({GOP_REJECTIONS.get(reject, '未知')})")
     pm = g.get("pci_pmcsr", 0xffff)
     d0 = None if pm == 0xffff else (pm & 3) == 0
     address = bar0(pci)

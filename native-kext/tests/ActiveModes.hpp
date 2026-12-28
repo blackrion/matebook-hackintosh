@@ -25,7 +25,7 @@ struct PanelSim : Sim {
         regs[M::vt]=regs[M::blank]=(2047u<<16)|1919;
         regs[M::sync]=M::pulse;
         regs[M::ctl]=0x84000000;
-        regs[M::stride]=180;
+        regs[M::stride]=0x3a7400b4;
         regs[M::surf]=regs[0x701ac]=0x400000;
     }
     static void tick() {
@@ -64,7 +64,7 @@ static void run() {
     hw.regs[0x60420]=1u<<31;
     assert(change(boot,fast)==M::Unsafe && hw.writes.empty());
     hw.regs[0x60420]=0;
-    assert(change(boot,fast)==M::Applied && hw.regs[M::ctl]==0x82100000);
+    assert(change(boot,fast)==M::Applied && hw.regs[M::ctl]==0x82100000 && hw.regs[M::stride]==180);
     assert(change(fast,slow)==M::Applied && hw.regs[M::vt]==((4095u<<16)|1919));
     assert(change(slow,low)==M::Applied && change(low,slow)==M::Applied);
     assert(change(slow,fast)==M::Applied && hw.writes.size()==30);
@@ -79,7 +79,7 @@ static void run() {
     auto flip=[&] {
         hw.regs[M::surf]=hw.regs[0x701ac]=tile;
         hw.regs[M::ctl]=0x82100000|M::tile4;
-        hw.regs[M::stride]=90;
+        hw.regs[M::stride]=0x3a74005a;
         hw.regs[M::color]=1u<<13;
     };
     flip();

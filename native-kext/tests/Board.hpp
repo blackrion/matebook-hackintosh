@@ -180,22 +180,23 @@ struct Board : Sim {
         auto &g=firmware;
         auto entry=memory.first(g);
         auto range=[&] { return memory.range(&aperture,mmio(),g,entry,1); };
-        auto reject=[&] {
+        using Reject=GOPMemory::Reject;
+        auto reject=[&](Reject reason) {
             GOP bad{};
             Takeover t;
             uint64_t first=0;
             bool sampled=false;
-            assert(!memory.adopt(mmio(),bad,first,[&](bool pages) {
+            assert(memory.adopt(mmio(),bad,first,[&](bool pages) {
                 if (!pages) sampled=true;
                 assert(bad.surface==regs[0x7019c] && bad.ctl==regs[0x70180] && first==memory.first(bad));
-            }) && sampled);
+            })==reason && sampled);
             assert(!range() && (!GOP::probe(DisplayRead::from(mmio()),bad) || !t.choose(bad,memory,mmio())));
         };
         auto p=gsm.data()+g.surface/page;
         for (auto index:{0,2700,5399}) {
             for (auto bit:{1ull,2ull,4096ull,1ull<<52}) {
                 p[index]^=bit;
-                reject();
+                reject(Reject::Mapping);
                 p[index]^=bit;
             }
         }
@@ -203,36 +204,67 @@ struct Board : Sim {
             auto saved=entry;
             entry=dpa|3;
             for (unsigned i=0;i<5400;++i) p[i]=entry+i*page;
-            reject();
+            reject(Reject::Mapping);
             entry=saved;
         }
         for (unsigned i=0;i<5400;++i) p[i]=entry+i*page;
         for (auto r:{0x7019c,0x701ac,0x70188,0x60000,0x6000c,0x70190,0x7018c,0x701a4}) {
             regs[r]^=1;
-            reject();
+            reject(r==0x7019c || r==0x701ac ? Reject::Probe : Reject::Linear);
             regs[r]^=1;
         }
         for (auto bits:{5u<<10,1u<<9,1u<<20,1u<<24}) {
             regs[0x70180]^=bits;
-            reject();
+            reject(Reject::Linear);
             regs[0x70180]^=bits;
         }
         regs[0x70030]^=0x20;
-        reject();
+        reject(Reject::Linear);
         regs[0x70030]^=0x20;
         regs[0x38880c]=0x800000+pixelBytes-64;
         regs[0x388810]=0x40;
-        reject();
+        reject(Reject::Mapping);
         regs[0x38880c]+=64;
         assert(range());
         regs[0x38880c]=regs[0x388810]=0;
-        regs[0x60434]--;
-        assert(!memory.adopt(mmio(),g,entry,[](bool){}) && !Takeover{}.choose(g,memory,mmio()));
-        regs[0x60434]++;
+        for (auto value:{0x3a740000u,~0u}) {
+            regs[0x70188]=value;
+            reject(Reject::Probe);
+        }
+        regs[0x70188]=g.stride;
+        // Synthetic high bits exercise the field boundaries, not Boot #2 readings.
+        for (auto reg:{0x60434,0x60424,0x60438}) {
+            unsigned width=reg==0x60434 ? 16 : 20;
+            regs[reg]|=1u<<width;
+            assert(GOP::fixedRefresh(mmio()));
+            regs[reg]|=1u<<(width-1);
+            assert(memory.adopt(mmio(),g,entry,[](bool){})==Reject::FixedRefresh &&
+                   !Takeover{}.choose(g,memory,mmio()));
+            regs[reg]=2047;
+        }
+        for (auto reg:{0x60420,0x60434,0x60424,0x60438,0x60a70}) {
+            auto saved=regs[reg];
+            regs[reg]=~0u;
+            assert(!GOP::fixedRefresh(mmio()));
+            regs[reg]=saved;
+        }
+        for (auto reg:{0x7019c,0x701ac}) {
+            assert(memory.adopt(mmio(),g,entry,[&](bool pages) {
+                if (pages) regs[reg]^=4096;
+            })==Reject::Drift);
+            regs[reg]^=4096;
+        }
+        assert(memory.limit(mmio())==64ull<<20);
+        regs[0x108040]|=0xa5000000;
+        regs[0x1082c0]|=0x5a000000;
+        assert(memory.limit(mmio())==64ull<<20);
+        regs[0x108040]&=0xffff;
+        regs[0x1082c0]&=0xffff;
         unsigned reports=0;
         assert(memory.adopt(mmio(),g,entry,[&](bool pages) {
             assert(reports++==unsigned(pages) && g.surface==0xfea00000 && entry==0x800003);
-        }) && reports==2);
+        })==Reject::None && reports==2);
+        assert(g.stride==0x3a7400b4 && g.strideBlocks()==180);
         assert(g.linear() && g.link()==8 && !g.native() && memory.present(g,entry,mmio()));
         assert(range()==&aperture && aperture.address==0x4000800000ull && aperture.bytes==5400*4096);
         struct Nub {
@@ -244,7 +276,9 @@ struct Board : Sim {
         } nub;
         assert(DisplayMatch::publish(&nub,8) && nub.matched);
         GOP sibling{};
-        assert(GOP::probe(DisplayRead::from(mmio()),sibling) && !memcmp(&sibling,&g,sizeof(g)));
+        regs[0x70188]=180;
+        assert(GOP::probe(DisplayRead::from(mmio()),sibling) && sibling.sameScanout(g));
+        regs[0x70188]=g.stride;
     }
     using Scenario=void (*)(Board &,Graphics &,XeHardwareOwner &);
     void run(const char *path=nullptr,Scenario scenario=nullptr) {
@@ -277,11 +311,19 @@ struct Board : Sim {
         regs[0x108040]=0x2c0;
         regs[0x1082c0]=3<<7;
         if (huawei) {
+            // XeTier3 Boot #2, 85539A73. Only these twelve registers were captured.
+            regs[0x70008]=0xc0000000;
+            regs[0x60000]=0x0cb10b3f;
+            regs[0x6000c]=0x07ff077f;
+            regs[0x70190]=0x077f0b3f;
+            regs[0x7018c]=regs[0x701a4]=0;
+            regs[0x70188]=0x3a7400b4;
             regs[0x7019c]=regs[0x701ac]=0xfea00000;
             regs[0x70180]=0x84000008;
             regs[0x60400]=0x8a000006;
-            regs[0x60410]=0x21;
             regs[0x70030]=0x01000000;
+            // Model MSA, fixed RR and the contiguous stolen mapping below.
+            regs[0x60410]=0x21;
             regs[0x60420]=1u<<31;
             regs[0x60424]=regs[0x60434]=regs[0x60438]=2047;
         }

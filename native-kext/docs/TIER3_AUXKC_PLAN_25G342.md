@@ -88,7 +88,7 @@ B7 普通用户副本 501:0 被拒，create 返回 31、输出 0 字节，inspec
 第 4093 帧覆盖模拟 GuC 回复环 32768 dword 回绕。第 6000 帧后在亮度渐变第二步请求休眠，
 读回 NACK 后回滚到 2048/4095，串行执行熄屏和休眠，拒绝旧帧唤醒，待新帧锁存后恢复背光。
 
-binding 测试逐键核对 XeGraphicsDiag 28 项与 XeFramebufferDiag 50 项正常及失败快照。
+binding 测试逐键核对 XeGraphicsDiag 28 项与 XeFramebufferDiag 51 项正常及失败快照。
 属于主机序列化与故障注入证据，尚无内核 IORegistry 发布、实屏无黑帧或真机睡醒证据。
 
 ## D3hot 与首帧验收
@@ -172,7 +172,7 @@ binding 测试逐键核对 XeGraphicsDiag 28 项与 XeFramebufferDiag 50 项正�
 - [ ] 检查 XeFramebuffer → AGDC → XeFramebufferReady → XeGraphics → XeConnectDisplayV2。
   使用 `ioreg -lw0 -r -c XeGraphics` 和 `ioreg -lw0 -r -c XeFramebuffer` 保存快照。
   XeGraphicsDiag 28 项检查 step/failure、PCI D0、双 GT、GuC、GGTT、IRQ 和 wake_count。
-  XeFramebufferDiag 50 项检查 step/failure、graphics_bound、GOP 地址/尺寸/步幅、EDID、
+  XeFramebufferDiag 51 项检查 step/failure、graphics_bound、GOP 地址/尺寸/步幅和拒绝原因、EDID、
   pipe_active、vbl_enabled、mode_error、AGDC、link_bpc、rgb444。失败或缺键不签收。
 - [ ] 检查 2880×1920、120 Hz、10-bit 链路和扫描面，实测色阶、亮度分档及恢复读数。
   记录 50×120 帧前后 XeCounters，要求零新增漏翻、迟到、未处理色彩、轮询回退及 IRQ 丢失。

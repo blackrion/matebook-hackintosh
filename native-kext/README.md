@@ -343,8 +343,27 @@ Forcewake 首次超时仅在请求撤销并确认 ACK 清零后重试一次。
   首次双采样即保留第一组 12 个寄存器和首项 PTE 解出的候选偏移 `gop_dpa`。
   `gop_stride_raw` 为寄存器原值，`gop_stride` 为线性行距字节数。阶段 3 或 4
   失败时仍可查看这些值。候选偏移不能证明整个映射有效。
+  `gop_reject_reason` 记录 GOP 接管失败的首个检查点，0 表示未报告拒绝。
+  1 为双采样不稳定或寄存器无效，2 为线性布局、时序或链路不符，3 为固定刷新检查失败，
+  4 为页表属性、连续性或 BAR2 可用范围不符，5 为验页后 SURF 或 LIVE 变化。
 - 审查包通过 `kmutil libraries --boot-path` 分别报告 BootKC 和 SystemKC 解析量。
   仿真覆盖两种服务到达顺序，不能证明真实 IOKit 匹配、固件状态或首次引导显示正常。
+
+### XeTier3 Boot #2 寄存器核查
+
+[离线夹具](tests/Board.hpp) 回放 `85539A73` 的 12 个原始寄存器。按
+[平面寄存器定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/display/skl_universal_plane_regs.h)，
+`PLANE_STRIDE=0x3a7400b4` 的低 12 位为 180，线性步幅为 11520 字节。采样、双驱动比对、
+Tile4 读回和交还只使用该字段，拒绝全一读数和零步幅。SIZE、POS、OFFSET 各含两个 16 位值。
+旧驱动接管时屏蔽 SURF/LIVE 低 12 位。原生路径仍要求页对齐且二者一致，
+避免忽略 SURF 的异步更新或解密控制位。启动颜色寄存器为 `0x701cc`，保留固件值以便交还。
+
+[固定刷新字段](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/display/intel_vrr_regs.h)
+按 VMIN 16 位、VMAX 和 FLIPLINE 各 20 位核对。CTL[31] 开启时三者必须为 2047，
+同时拒绝 TRANS_PUSH（`0x60a70`）全一读数。TRANS_VRR_STATUS 位于 `0x6042c`。
+Boot #2 未提供这些寄存器以及 GGC、WOPCM、PSMI 或整段 PTE 的读数。
+夹具使用模拟固定刷新和 5400 个连续 PTE，覆盖显示就绪发布、加速器启动、翻页和交还。
+IOKit 家族启动、硬件接管和 WindowServer 仍待实机验证。
 
 ### 接管范围
 

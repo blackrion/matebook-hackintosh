@@ -19,6 +19,16 @@ public:
 };
 struct GOP {
     uint32_t conf, ddi, ctl, surface, stride, live, size, pos, offset, h, v, misc;
+    // PLANE_STRIDE[11:0] is the pitch. Preserve the raw first read for diagnostics.
+    static constexpr uint32_t strideMask=0xfffu;
+    uint32_t strideBlocks() const { return stride & strideMask; }
+    bool sameScanout(GOP other) const {
+        if (stride==~0u || other.stride==~0u) return false;
+        GOP a=*this;
+        a.stride=strideBlocks();
+        other.stride=other.strideBlocks();
+        return !__builtin_memcmp(&a,&other,sizeof(a));
+    }
     static GOP sample(DisplayRead r) {
         return {r.read(0x70008),r.read(0x60400),r.read(0x70180),r.read(0x7019c),
                 r.read(0x70188),r.read(0x701ac),r.read(0x70190),r.read(0x7018c),
@@ -28,10 +38,10 @@ struct GOP {
         out=sample(r); // Preserve the first raw sample even on unstable or dead MMIO.
         const auto &a=out;
         auto b=sample(r);
-        if (__builtin_memcmp(&a,&b,sizeof(a)) || a.conf == ~0u ||
+        if (!a.sameScanout(b) || a.conf == ~0u ||
             (a.conf & 0xc0000000) != 0xc0000000 || a.ddi == ~0u || !(a.ddi >> 31) ||
             a.ctl == ~0u || !(a.ctl >> 31) || (a.surface & 4095) || a.surface != a.live ||
-            !a.stride || a.stride > 4095 || a.size == ~0u || a.h == ~0u || a.v == ~0u)
+            !a.strideBlocks() || a.size == ~0u || a.h == ~0u || a.v == ~0u)
             return false;
         return true;
     }
@@ -49,8 +59,14 @@ struct GOP {
     static bool fixedRefresh(const XeMMIO &io) {
         auto ctl=io.read(0x60420);
         constexpr unsigned last=PanelMode::vTotal-1;
-        return ctl!=~0u && (!(ctl>>31) || (io.read(0x60434)==last && io.read(0x60424)==last &&
-               io.read(0x60438)==last && io.read(0x60a70)!=~0u));
+        // i915 intel_vrr_regs.h: VMIN[15:0], VMAX and FLIPLINE[19:0].
+        // 0x60a70 is TRANS_PUSH, not TRANS_VRR_STATUS (0x6042c).
+        auto fixed=[&](unsigned reg,unsigned mask) {
+            auto raw=io.read(reg);
+            return raw!=~0u && (raw&mask)==last;
+        };
+        return ctl!=~0u && (!(ctl>>31) || (fixed(0x60434,0xffff) && fixed(0x60424,0xfffff) &&
+               fixed(0x60438,0xfffff) && io.read(0x60a70)!=~0u));
     }
     bool native(Scanout mode={1,1}) const {
         using M = PanelMode;
@@ -62,7 +78,7 @@ struct GOP {
     static constexpr uint64_t bytes=uint64_t(PanelMode::width)*4*PanelMode::height;
     bool linear(unsigned id=1) const {
         return (native({id,0}) || native({id,1})) && !(ctl & ((7u<<10)|(1u<<9))) &&
-               stride==PanelMode::width*4/64 && surface==live && !(surface&4095) &&
+               strideBlocks()==PanelMode::width*4/64 && surface==live && !(surface&4095) &&
                uint64_t(surface)+bytes<=(1ull<<32);
     }
     bool startup() const { return linear(); }
@@ -92,9 +108,10 @@ struct GOPMemory {
         unsigned wopcm=code<=3 ? 1u<<code : code==5 || code==6 ? 1u<<(code-1) : 0;
         if (!wopcm || mb<=wopcm) return 0;
         uint64_t end=start+(uint64_t(mb-wopcm)<<20);
+        if (end>UINT64_MAX-bar) return 0;
         psmi&=~63ull;
         if (psmi>=bar+start && psmi-bar<end) end=psmi-bar;
-        return end<=length ? end : 0;
+        return end>start && end<=length ? end : 0;
     }
     bool present(const GOP &g, uint64_t entry, const XeMMIO &io) const {
         if (!gsm || (uintptr_t(gsm)&7) || (g.surface&4095) ||
@@ -106,14 +123,20 @@ struct GOPMemory {
             if (gsm[(g.surface+off)>>12]!=entry+off) return false;
         return true;
     }
+    // Stable wire values for XeFramebufferDiag.gop_reject_reason.
+    enum class Reject : uint32_t { None=0, Probe=1, Linear=2, FixedRefresh=3, Mapping=4, Drift=5 };
     template<class Report>
-    bool adopt(const XeMMIO &io, GOP &g, uint64_t &entry, Report report) const {
+    Reject adopt(const XeMMIO &io, GOP &g, uint64_t &entry, Report report) const {
         bool stable=GOP::probe(DisplayRead::from(io),g);
         entry=first(g);
         report(false);
-        if (!stable || !g.linear() || !GOP::fixedRefresh(io)) return false;
+        if (!stable) return Reject::Probe;
+        if (!g.linear()) return Reject::Linear;
+        if (!GOP::fixedRefresh(io)) return Reject::FixedRefresh;
         report(true);
-        return present(g,entry,io) && io.read(0x7019c)==g.surface && io.read(0x701ac)==g.live;
+        if (!present(g,entry,io)) return Reject::Mapping;
+        if (io.read(0x7019c)!=g.surface || io.read(0x701ac)!=g.live) return Reject::Drift;
+        return Reject::None;
     }
     template<class Memory>
     Memory *range(Memory *mem, const XeMMIO &io, const GOP &boot, uint64_t entry, unsigned id) const {

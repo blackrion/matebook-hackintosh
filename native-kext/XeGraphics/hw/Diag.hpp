@@ -75,9 +75,11 @@ struct FrameDiag : Diagnostic {
     uint32_t mode=0,depth=0,format=0,refresh=0;
     uint64_t firstPte=0;
     uint32_t bpc=0;
+    GOPMemory::Reject gopReject=GOPMemory::Reject::None;
     template<class Emit> void fields(Emit emit) const {
         emit("step",step); emit("failure",failure); emit("graphics_bound",bound);
         emit("bpc",bpc);
+        emit("gop_reject_reason",uint32_t(gopReject));
         emit("mode_id",mode); emit("depth_index",depth); emit("pixel_format",format);
         emit("refresh_hz",refresh);
         emit("tile4_base",tileBase); emit("edid_blocks",edidBlocks);
@@ -99,7 +101,7 @@ struct FrameSnapshot : FrameDiag {
         emit("gop_base_hi",0); emit("gop_base_lo",raw.surface);
         emit("gop_width",raw.size ? (raw.size&65535)+1 : 0);
         emit("gop_height",raw.size ? (raw.size>>16)+1 : 0);
-        emit("gop_stride",uint64_t(raw.stride&4095)*64);
+        emit("gop_stride",uint64_t(raw.strideBlocks())*64);
         emit("gop_conf",raw.conf); emit("gop_ddi",raw.ddi); emit("gop_ctl",raw.ctl);
         emit("gop_misc",raw.misc); emit("gop_h",raw.h); emit("gop_v",raw.v);
         emit("gop_surf",raw.surface); emit("gop_live",raw.live); emit("gop_stride_raw",raw.stride);

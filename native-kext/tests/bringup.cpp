@@ -129,10 +129,11 @@ int main(int argc,char **argv) {
     Board huawei;
     huawei.huawei=true;
     huawei.run(argc>1?argv[1]:nullptr,[](Board &board,Graphics &gpu,XeHardwareOwner &owner) {
+        assert(gpu.ready() && board.firmware.stride==0x3a7400b4);
         assert(board.execute(gpu,*owner.space,1)==1);
         assert(board.regs[0x60420]==1u<<31 && board.regs[0x60400]==0x8a000006);
     });
-    puts("Huawei GOP8 simulation: 5400 pages at 0xfea00000 -> 0x4000800000, fixed RR, BGRA8 Tile4 latch + handback");
+    puts("Huawei Boot #2 GOP8 simulation: stride 0x3a7400b4 -> 180, 5400 pages at 0xfea00000 -> 0x4000800000, fixed RR, BGRA8 Tile4 latch + handback");
     b.run(argc>1?argv[1]:nullptr);
     puts("7D55 simulated GOP/GT0+GT1/SLPC/IRQ/GGTT/ADS/DMA/CCS0+RCS0/CT/stamp/Tile4 DPT latch/stop, 30 reboots of GuC, 29 startup/stop faults + IRQ timeout, 0 live blocks");
 }

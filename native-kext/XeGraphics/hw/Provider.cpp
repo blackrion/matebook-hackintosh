@@ -88,7 +88,7 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     diag.mark(Diagnostic::GOPProbe);
     GOP check{};
     if (!GOP::probe(DisplayRead::from(hw.io),check) ||
-        __builtin_memcmp(&check,&snapshot,sizeof(check))) { delete p; return false; }
+        !check.sameScanout(snapshot)) { delete p; return false; }
     diag.mark(Diagnostic::GGTT);
     if (!memory.present(check,layout.entry,hw.io)) { diag.ggtt=false; delete p; return false; }
     diag.mark(Diagnostic::PCI);

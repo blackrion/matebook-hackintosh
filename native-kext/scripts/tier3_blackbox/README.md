@@ -26,5 +26,7 @@ python3 -B native-kext/scripts/parse_tier3_diag.py --preflight B14.json --json
 中文结论以最后可用快照为准，最后阶段只表示最后一次发布的位置。
 XeFramebufferDiag 的 `gop_stride_raw` 为 PLANE_STRIDE 原值，线性模式下
 `gop_stride` 为字节数。首组寄存器和候选 `gop_dpa` 也在失败时保留。
-阶段 3 检查快照、时序、格式和固定刷新，阶段 4 检查整段 PTE 与 BAR2 窗口。
+`gop_reject_reason` 为 0 表示未报告接管拒绝。阶段 3 的 1、2、3 分别对应探测无效或不稳定、
+线性扫描条件不符、固定刷新检查失败。阶段 4 的 4、5 分别对应 PTE 或 BAR2 范围无效、
+验页后 SURF 或 LIVE 变化。缺少此字段的旧快照仍可显示原始值。
 崩溃报告按文件修改时间筛选，需核对报告中的时间和启动标识。无启动时间时列出全部候选。

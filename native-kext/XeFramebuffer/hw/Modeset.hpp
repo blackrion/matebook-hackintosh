@@ -11,9 +11,9 @@ struct Modeset {
     unsigned bootColor=0;
     static constexpr unsigned tile4=5u<<10, layout=7u<<10, color=0x701cc;
     static bool tiled(const GOP &g, unsigned pinned) {
-        return pinned && g.surface==pinned && g.stride==PanelMode::width*4/128 &&
+        return pinned && g.surface==pinned && g.strideBlocks()==PanelMode::width*4/128 &&
             (g.ctl&(layout|(1u<<9)))==tile4 &&
-            uint64_t(pinned)+uint64_t(g.stride)*128*PanelMode::height<=(1ull<<32);
+            uint64_t(pinned)+uint64_t(g.strideBlocks())*128*PanelMode::height<=(1ull<<32);
     }
     static constexpr unsigned frame=0x70040, line=0x70000, vt=0x6000c,
         blank=0x60010, sync=0x60014, ctl=0x70180, stride=0x70188, surf=0x7019c;
@@ -24,7 +24,7 @@ struct Modeset {
         GOP g{};
         return GOP::probe(DisplayRead::from(io),g) && g.native(mode) && g.link()==boot.link() &&
             (pinned ? ((mode.depth || boot.link()==8) && tiled(g,pinned) && io.read(color)==(1u<<13)) :
-             (g.surface==boot.surface && g.stride==boot.stride)) &&
+             (g.surface==boot.surface && g.strideBlocks()==boot.strideBlocks())) &&
             !((g.ctl^boot.ctl)&~(formatMask|(pinned?layout:0))) && io.read(blank)==g.v && io.read(sync)==pulse;
     }
     static bool safe(const XeMMIO &io) {
@@ -49,7 +49,7 @@ struct Modeset {
         io.write(sync,pulse);
         io.write(vt,total);
         if (restoreColor) io.write(color,bootColor);
-        io.write(stride,pinned ? PanelMode::width*4/128 : boot.stride);
+        io.write(stride,pinned ? PanelMode::width*4/128 : boot.strideBlocks());
         io.write(ctl,(boot.ctl&~formatMask)|mode.plane()|(pinned?tile4:0));
         io.write(surf,pinned ? pinned : boot.surface); // arm plane last
         (void)io.read(surf); // posting read, SURFLIVE may still refer to the old frame

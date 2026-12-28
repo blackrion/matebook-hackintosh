@@ -91,6 +91,7 @@ static void flips() {
     r[0x7026c]=1u<<19;
     assert(!p.arm(0x300000,32768,true,798720));
     r[0x7026c]=0;
+    r[0x70188]|=0x3a740000;
     assert(p.arm(0x300000,32768,true,798720) && r[0x70188] == 128);
     assert(p.vblank(true) == R::Restoring && r[0x7019c] == 0x200000 && r[0x70188] == 90);
     ++r[0x70040];

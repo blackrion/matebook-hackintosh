@@ -352,7 +352,7 @@ int main() {
     assert(std::string(fb.name)=="XeFramebufferDiag");
     fb.mark(xe::Diagnostic::Online);
     fb.bound=fb.vbl=fb.active=fb.streamConfigured=true;
-    fb.raw={0xc0000000,0x8a100006,0x82100008,0x100000,180,0x100000,
+    fb.raw={0xc0000000,0x8a100006,0x82100008,0x100000,0x3a7400b4,0x100000,
             (1919u<<16)|2879,0,0,(3249u<<16)|2879,(2047u<<16)|1919,0x20};
     fb.firstPte=0x800003;
     fb.bpc=10;
@@ -370,7 +370,7 @@ int main() {
     Snapshot expected{
         {"step",9},{"failure",0},{"graphics_bound",1},{"gop_base_hi",0},
         {"gop_base_lo",0x100000},{"gop_width",2880},{"gop_height",1920},{"gop_stride",11520},
-        {"gop_stride_raw",180},{"gop_dpa",0x800000},{"gop_conf",0xc0000000},{"gop_ddi",0x8a100006},
+        {"gop_reject_reason",0},{"gop_stride_raw",0x3a7400b4},{"gop_dpa",0x800000},{"gop_conf",0xc0000000},{"gop_ddi",0x8a100006},
         {"gop_ctl",0x82100008},{"gop_misc",0x20},{"gop_h",(3249u<<16)|2879},{"gop_v",(2047u<<16)|1919},
         {"gop_surf",0x100000},{"gop_live",0x100000},{"gop_size",(1919u<<16)|2879},{"gop_pos",0},{"gop_offset",0},
         {"bpc",10},{"mode_id",2},{"depth_index",1},{"pixel_format",0x52473130},
@@ -396,7 +396,7 @@ int main() {
     expected.at("mode_error")=5;
     expected.at("agdc_result")=7;
     assert(fields==expected);
-    puts("Diagnostic serializers: 28/28 graphics + 50/50 framebuffer, online and failure");
+    puts("Diagnostic serializers: 28/28 graphics + 51/51 framebuffer, online and failure");
     assert(xe::validBAR(0x1000000,4096,1<<24,false));
     assert(!xe::validBAR(0x1000000,0,1<<24,false));
     assert(!xe::validBAR(0x1000000,4096,1<<23,false));

@@ -67,7 +67,7 @@ public:
     // Exclusive conversion after the boot scanout has been handed back.
     // The owner has drained all static users before calling this method.
     DptPool *leaseSurfaces() {
-        if (unsafe || leased || !active || surfaces!=DptPool::capacity || !original.stride ||
+        if (unsafe || leased || !active || surfaces!=DptPool::capacity || !original.strideBlocks() ||
             !handBack() || !dynamic.attach(blocks[DPT].cpu,unsigned(blocks[DPT].length),
                                           window.address(DPT))) return nullptr;
         leased=true;

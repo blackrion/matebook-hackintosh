@@ -73,7 +73,7 @@ class Blackbox(unittest.TestCase):
         for sample in result["samples"].values():
             self.assertTrue(sample["pci_d0"])
             self.assertEqual(sample["bar0"], "0x4018000000")
-            for d, count in ((G, 28), (F, 50)):
+            for d, count in ((G, 28), (F, 51)):
                 driver = sample["drivers"][d]
                 self.assertTrue(driver["uuid_match"])
                 self.assertEqual(len(driver["fields"]), count)
@@ -97,13 +97,18 @@ class Blackbox(unittest.TestCase):
     def test_raw_gop_on_rejection(self):
         registers = dict(gop_conf=0xc0000000, gop_ddi=0x8a000006, gop_ctl=0x84000008,
                          gop_misc=0x01000000, gop_h=(3249 << 16) | 2879, gop_v=(2047 << 16) | 1919,
-                         gop_surf=0xfea00000, gop_live=0xfea00000, gop_stride_raw=180,
+                         gop_surf=0xfea00000, gop_live=0xfea00000, gop_stride_raw=0x3a7400b4,
                          gop_size=(1919 << 16) | 2879, gop_pos=0, gop_offset=0,
                          gop_dpa=0x800000, gop_stride=11520)
         (self.last / "XeFramebuffer.txt").unlink()
-        for step in (3, 4):
+        for code, label in enumerate(("probe_unstable/bad", "linear", "fixedRefresh",
+                                      "present_pte/limit", "live_drift"), 1):
+            step = 3 if code <= 3 else 4
+            registers["gop_reject_reason"] = code
             (self.last / "GFX0.txt").write_text(self.render(F, step=step, failure=step, **registers))
-            sample = self.report()["samples"]["t45s"]["drivers"][F]
+            result = self.report()
+            self.assertIn(f"GOP 拒绝 {code} ({label})", result["summary"])
+            sample = result["samples"]["t45s"]["drivers"][F]
             self.assertEqual(sample["failure"], "GOPProbe" if step == 3 else "GGTT")
             self.assertEqual(sample["source"], "GFX0")
             line = self.run_cli().splitlines()[-1]
@@ -134,7 +139,7 @@ class Blackbox(unittest.TestCase):
         (self.last / "log.status").write_text("124")
         result = self.report()
         self.assertIn("XeGraphics UUID 不匹配", result["summary"])
-        self.assertIn("缺 50 项", result["summary"])
+        self.assertIn("缺 51 项", result["summary"])
         self.assertEqual(result["samples"]["t45s"]["probe_errors"]["log"], "124")
 
     def test_recovered(self):
