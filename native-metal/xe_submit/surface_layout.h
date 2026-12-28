@@ -22,7 +22,7 @@ enum {
 #endif
     TEX_SIDE = NM_TEXTURE_SIDE, UPPER_TEX = TEX + TEX_SIDE * TEX_SIDE * 4,
 #if defined(NM_GENERIC)
-    RT = 0xe0000,
+    RT = 0x1e0000,
 #elif defined(NM_VOLUME)
     RT = TEX + 8*TEX_SIDE*TEX_SIDE*4,
 #elif defined(NM_TEX_ARRAY)

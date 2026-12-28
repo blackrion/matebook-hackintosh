@@ -25,7 +25,7 @@ typedef struct {
 typedef struct {
     nm_stage_layout stages[3];
     nm_vertex_layout attributes[16];
-    unsigned attribute_mask, varying_count, linear_mask, colors;
+    unsigned attribute_mask, varying_count, linear_mask, flat_mask, colors;
     unsigned simd, local[3], slm, max_threads;
     bool compute, depth, stencil, early_fragment_tests, uses_discard;
 } nm_pipeline_reflection;

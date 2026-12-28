@@ -49,6 +49,7 @@ typedef struct {
     IOSurfaceRef input;
     IOSurfaceRef overlay;
     bool tiled_second;
+    bool (*verify_four)(unsigned, const uint32_t *, const float *);
 } scene;
 
 // A scene can submit several draws between the outer script snapshots.
@@ -91,12 +92,13 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     uint32_t bo = 0;
     uint8_t *mem = NULL;
     bool bound = false;
-    unsigned imported = 0, targets = copy ? 3 : test->verify_mrt ? 2 : 1;
+    unsigned imported = 0, targets = test->verify_four ? 4 : copy ? 3 : test->verify_mrt ? 2 : 1;
     // The IOSurface occupies the entire RT range. No shadow GEM backing.
     const unsigned bo_size = textured && (!tiled || test->uniforms || test->input) ? RT : BYTES;
-    IOSurfaceRef io[3] = {0};
-    void *pixels[3] = {0};
-    if ((copy && (bo_size != RT || compute || tiled || test->verify_mrt)) ||
+    IOSurfaceRef io[4] = {0};
+    void *pixels[4] = {0};
+    if ((test->verify_four && (copy || compute || bo_size != RT || test->input || test->overlay)) ||
+        (copy && (bo_size != RT || compute || tiled || test->verify_mrt)) ||
         (test->verify_stencil && (bo_size != RT || RT < Z_OFFSET + SIDE * SIDE)) ||
         (test->verify_mrt && (bo_size != RT || compute || tiled || RT < Z_OFFSET + RT_BYTES))) {
         IOServiceClose(g_conn);
@@ -213,9 +215,10 @@ static int submit(const uint8_t *image, bool textured, bool tiled, const scene *
     for (unsigned j = copy ? 1 : 0; j < targets; j++) {
         if (io[j] && IOSurfaceLock(io[j], kIOSurfaceLockReadOnly, NULL)) { status = 1; goto done; }
         cpu_clflush_range(pixels[j], RT_BYTES);
-        if (!copy && j) cpu_clflush_range(mem + Z_OFFSET, RT_BYTES);
+        if (!copy && (j || test->verify_four)) cpu_clflush_range(mem + Z_OFFSET, RT_BYTES);
         if ((io[j] && pixels[j] != IOSurfaceGetBaseAddress(io[j])) ||
-            !(!copy && j ? test->verify_mrt(pixels[j], (const float *)(mem + Z_OFFSET)) :
+            !(test->verify_four ? test->verify_four(j,pixels[j],(const float *)(mem+Z_OFFSET)) :
+              !copy && j ? test->verify_mrt(pixels[j], (const float *)(mem + Z_OFFSET)) :
                   test->verify(pixels[j], textured, copy ? j == 1 : tiled))) status = 1;
         if (io[j] && IOSurfaceUnlock(io[j], kIOSurfaceLockReadOnly, NULL)) status = 1;
     }

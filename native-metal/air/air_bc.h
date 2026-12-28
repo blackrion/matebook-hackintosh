@@ -53,7 +53,7 @@ typedef struct {
     bool indirect_buffer;
     uint32_t buffer_size, buffer_align, field_count;
     struct { uint32_t offset, size, id; bool pointer; } fields[4];
-    bool linear;
+    bool linear, flat;
     unsigned dimension;
     bool write_only, sampled;
     bool writable;          // air.read_write or air.write

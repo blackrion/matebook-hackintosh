@@ -278,7 +278,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             nir_variable *in = nir_variable_create(b->shader, nir_var_shader_in,
                 glsl_vec_type(width), arg->semantic);
             in->data.location = vs ? VERT_ATTRIB_GENERIC0 + arg->buffer_index : VARYING_SLOT_VAR0 + varying++;
-            if (!vs) in->data.interpolation = arg->linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
+            if (!vs) in->data.interpolation = arg->flat ? INTERP_MODE_FLAT : arg->linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
             if (m->types[elem].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if (vs && (arg->kind == NM_ARG_VERTEX_ID || arg->kind == NM_ARG_INSTANCE_ID)) {
@@ -315,7 +315,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             nir_variable *in = nir_variable_create(b->shader, nir_var_shader_in,
                                                     glsl_vec_type(t->bits), arg->semantic);
             in->data.location = VARYING_SLOT_VAR0 + slot;
-            in->data.interpolation = arg->linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
+            in->data.interpolation = arg->flat ? INTERP_MODE_FLAT : arg->linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
             v[id] = nir_load_var(b, in);
             if (m->types[t->elem_type].kind == NM_TY_HALF) v[id] = nir_f2f16(b,v[id]);
         } else if ((!vs || m->pointer_table) && (standalone || m->pointer_table || !arg->buffer_index || (program->dual_texture && arg->kind == NM_ARG_TEXTURE && arg->buffer_index == 1)) && t->kind == NM_TY_PTR && (!arg->writable || standalone)) {
@@ -1440,14 +1440,14 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                     strstr(name,"v4i16") ? nir_u2u16(b,read) : read;
                 continue;
             }
-            bool array2 = !vs && (!strcmp(name,"air.sample_texture_2d_array.v4f32") ||
+            bool array2 = (!vs || m->pointer_table) && (!strcmp(name,"air.sample_texture_2d_array.v4f32") ||
                                  !strcmp(name,"air.sample_texture_2d_array.v4f16") ||
                                  !strcmp(name,"air.sample_texture_2d_array.s.v4i32") ||
                                  !strcmp(name,"air.sample_texture_2d_array.u.v4i16") ||
                                  !strcmp(name,"air.sample_texture_2d_array.u.v4i32"));
             bool array = standalone && !strcmp(name,"air.sample_texture_1d_array.v4f32");
             bool one = array || (standalone && !strcmp(name,"air.sample_texture_1d.v4f32"));
-            bool three = !vs && (!strcmp(name,"air.sample_texture_3d.v4f16") ||
+            bool three = (!vs || m->pointer_table) && (!strcmp(name,"air.sample_texture_3d.v4f16") ||
                                          !strcmp(name,"air.sample_texture_3d.v4f32"));
             if (!one && !three && !array2 && !(cs && (!strcmp(name,"air.sample_texture_2d.s.v4i16") || !strcmp(name,"air.sample_texture_2d.u.v4i32") || !strcmp(name,"air.sample_texture_2d.s.v4i32"))) && strcmp(name,"air.sample_texture_2d.v4f32") && strcmp(name,"air.sample_texture_2d.v4f16")) {
                 res = math_call(b,name,op->count,a,r,z);

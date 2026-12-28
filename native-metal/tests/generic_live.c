@@ -4,7 +4,7 @@
 #include "../xe_submit/surface_submit.h"
 #include "../air/direct.h"
 
-enum fixture { VECTOR, FUSE, BLENDED, DEPTH, SKY, QUARTZ };
+enum fixture { VECTOR, FUSE, BLENDED, DEPTH, SKY, QUARTZ, WIDE, EIGHT, REDUCE, MIXED, MAX_SLM };
 static enum fixture test;
 static uint32_t background(bool tiled) { (void)tiled; return test==BLENDED ? 0 : SENTINEL; }
 
@@ -15,6 +15,9 @@ static bool verify(const uint32_t *pixels, bool surface, bool tiled) {
         unsigned x=i%256,y=i/256;
         uint32_t want=0;
         switch (test) {
+        case WIDE: case EIGHT: case MAX_SLM: return false;
+        case MIXED: want=0xff000000|((1+x/64)<<16)|((1+y/64)<<8)|(1+x/128); break;
+        case REDUCE: want=i<4096 ? 64*(i+7)+2016 : SENTINEL; break;
         case VECTOR:
             want=SENTINEL;
             if (i<4096) {
@@ -29,7 +32,7 @@ static bool verify(const uint32_t *pixels, bool surface, bool tiled) {
         }
         if (pixels[i]!=want && bad++<3) fprintf(stderr,"%u,%u got %08x expected %08x\n",x,y,pixels[i],want);
     }
-    printf("case %u %u/65536 exact%s\n",test,65536-bad,test==VECTOR && !bad ? " 4096/4096 max_err=0 + guards" : "");
+    printf("case %u %u/65536 exact%s\n",test,65536-bad,(test==VECTOR || test==REDUCE) && !bad ? " 4096/4096 max_err=0 + guards" : "");
     return !bad;
 }
 
@@ -46,6 +49,8 @@ static bool verify_second(const uint32_t *pixels, const float *z) {
 static nm_image image(unsigned offset, nm_format format, bool tile) {
     return (nm_image){{BASE+offset,RT_BYTES},256,256,1024,format,tile,0};
 }
+
+#include "generic_v2.h"
 
 static void inputs(uint8_t *mem, nm_bindings *b, nm_vertex_layout *attrs) {
     nm_resources *v=b->stages,*f=v+1,*k=v+2;
@@ -134,10 +139,11 @@ static int run(const char *path, const char *first, const char *second, bool off
     nm_pipeline p={0};
     nm_vertex_layout attrs[16]={0};
     nm_bindings b={0};
+    nm_va vm={0};
     char err[512]={0};
     int result=1;
     nm_status status=NM_INVALID;
-    const char *tag=test<SKY ? getenv("NM_TEST_TAG") : "";
+    const char *tag=test!=SKY && test!=QUARTZ ? getenv("NM_TEST_TAG") : "";
     if (!tag) tag="";
     printf("fixture %u %s%s\n",test,tag,first);
     if (!ok || !mem || !direct(data,len,&lib)) goto done;
@@ -148,9 +154,11 @@ static int run(const char *path, const char *first, const char *second, bool off
         const nm_metallib_fn_t *fn=nm_metallib_find(&lib,entry);
         if (!fn) goto done;
         index[i]=fn-lib.functions;
-        if (test==VECTOR && !nm_air_bc_decode(fn->bitcode,fn->bitcode_size,fn->name,m+i,err,sizeof(err))) goto done;
+        if ((test==VECTOR || test>=WIDE) && !nm_air_bc_decode(fn->bitcode,fn->bitcode_size,fn->name,m+i,err,sizeof(err))) goto done;
     }
-    inputs(mem,&b,attrs);
+    if (!prepare_vm(&b,&vm)) goto done;
+    if (test>=WIDE) prepare_v2(mem,&b);
+    else inputs(mem,&b,attrs);
     if (test==VECTOR) {
         if (!m->arg_count) goto done;
         if (nm_link_library(&p,data,len,SIZE_MAX,SIZE_MAX,NULL,false,false,32)!=NM_SLOT) goto done;
@@ -160,10 +168,49 @@ static int run(const char *path, const char *first, const char *second, bool off
         if (nm_link(&p,m,NULL,NULL,false,false,32)!=NM_SLOT) goto done;
         m->args[0].buffer_index=save;
     }
-    status=nm_link_library(&p,data,len,index[0],index[1],attrs,test==DEPTH,false,32);
+    bool wide=test==WIDE || test==EIGHT;
+    nm_func_const_t fc={3,NM_FC_U32,{7}};
+    nm_specialization spec={&fc,1};
+    if (test==REDUCE || test==MAX_SLM) {
+        if (nm_link_at(&p,m,NULL,NULL,false,false,64,&vm)!=NM_MISSING) goto done;
+        m->specialization=&spec;
+    }
+    if (test==WIDE && !full_panel(m,mem)) goto done;
+    if (wide) {
+        nm_air_module_t bad=m[1];
+        bad.color_count=5;
+        if (nm_link(&p,m,&bad,NULL,true,true,0)!=NM_UNSUPPORTED) goto done;
+        bad=m[0];bad.varying_count=17;
+        if (nm_link(&p,&bad,m+1,NULL,true,true,0)!=NM_UNSUPPORTED) goto done;
+    }
+    if (test>=WIDE) status=nm_link_at(&p,m,second ? m+1 : NULL,NULL,wide,wide,64,&vm);
+    else status=nm_link_library(&p,data,len,index[0],index[1],attrs,test==DEPTH,false,32);
     if (status) goto done;
     size_t bytes=0;
     const nm_pipeline_reflection *r=&p.reflection;
+    if (second) {
+        printf("FS %u bytes SIMD %u/%u/%u active=%u flat=%x\n",p.graphics.fs.base.program_size,
+            p.graphics.fs.dispatch_8,p.graphics.fs.dispatch_16,p.graphics.fs.dispatch_32,
+            p.graphics.fs.num_varying_inputs,p.graphics.fs.flat_inputs);
+    }
+    if (wide && (r->colors!=4 || !r->flat_mask || !p.graphics.fs.flat_inputs ||
+        p.graphics.fs.num_varying_inputs!=(test==WIDE ? 6 : 8))) goto done;
+    if (wide) {
+        nm_bindings bad=b;
+        bad.indirect=(nm_range){BASE+0x6000,20};
+        if (nm_encode(&p,&bad,mem,RT,&bytes)!=NM_UNSUPPORTED || bytes) goto done;
+        bad=b;bad.indices.bytes=4;
+        if (nm_encode(&p,&bad,mem,RT,&bytes)!=NM_RANGE || bytes) goto done;
+        bad=b;bad.stages[0].samplers[1]=NM_UNBOUND;
+        if (nm_encode(&p,&bad,mem,RT,&bytes)!=NM_MISSING || bytes) goto done;
+    }
+    if (test==REDUCE || test==MAX_SLM) {
+        printf("SLM %u bytes, barrier %d\n",r->slm,p.cs.uses_barrier);
+        if (r->slm!=(test==REDUCE ? 8192u : 32768u) || !p.cs.uses_barrier) goto done;
+        nm_bindings bad=b;
+        bad.indirect.bytes=8;
+        if (nm_encode(&p,&bad,mem,RT,&bytes)!=NM_RANGE || bytes) goto done;
+    }
     if (test==VECTOR) {
         const nm_buffer_info *layout=r->stages[2].buffers;
         if (layout[2].access!=NM_READ || layout[13].access!=NM_RW ||
@@ -195,9 +242,11 @@ static int run(const char *path, const char *first, const char *second, bool off
     if (status || !bytes || bytes>VS_OFFSET) goto done;
     scene sc={.background=background,.verify=verify,.draws=1,
               .verify_mrt=test==DEPTH ? verify_second : NULL,.tiled_second=test==DEPTH};
+    if (wide) sc.verify_four=verify_four;
     result=offline ? 0 : submit(mem,true,false,&sc,!second);
 done:
     if (result) fprintf(stderr,"fixture %u failed status=%d %s\n",test,status,err);
+    nm_va_destroy(&vm);
     nm_pipeline_free(&p);
     for (unsigned i=0;i<2;i++) nm_air_module_dispose(m+i);
     nm_metallib_dispose(&lib);
@@ -213,8 +262,14 @@ int main(int argc,char **argv) {
     char error[128];
     if (nm_air_bc_decode((const uint8_t *)"bad!",4,"",&broken,error,sizeof(error))) return 1;
     const char *entries[][2]={{"weighted",NULL},{"channels",NULL},{"project","overlay"},
-        {"planes","split"},{"SimpleColorVertex","SimpleColorFragment"},{"read_surf_vert","read_surf_frag"}};
-    for (test=VECTOR;test<=QUARTZ;test++)
+        {"planes","split"},{"SimpleColorVertex","SimpleColorFragment"},{"read_surf_vert","read_surf_frag"},
+        {"fetch","shade"},{"fetch8","shade8"},{"reduce",NULL},{"cover","mixed"},{"reduce32",NULL}};
+    enum fixture last=QUARTZ;
+#ifdef NM_GENERIC_V2
+    last=offline ? MAX_SLM : MIXED;
+#endif
+    if (!allocator_test()) return 1;
+    for (test=VECTOR;test<=last;test++)
         if (run(argv[test==SKY ? 2 : test==QUARTZ ? 3 : 4],entries[test][0],entries[test][1],offline)) return 1;
     return !audit_passed(audit_loaded_images());
 }

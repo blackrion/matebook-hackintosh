@@ -1211,8 +1211,10 @@ arguments: ;
                 } else if (md_is_str(d, tok, "air.fragment_input")) {
                     arg.kind = NM_ARG_VARYING;
                     if (j + 3 >= an->ref_count ||
-                        !semantic(d, d->md_refs[an->ref_start+j+1], arg.semantic) ||
-                        !md_is_str(d, d->md_refs[an->ref_start+j+2], "air.center") ||
+                        !semantic(d, d->md_refs[an->ref_start+j+1], arg.semantic)) return false;
+                    arg.flat = md_is_str(d,d->md_refs[an->ref_start+j+2],"air.flat");
+                    if (arg.flat) continue;
+                    if (!md_is_str(d, d->md_refs[an->ref_start+j+2], "air.center") ||
                         (!md_is_str(d,d->md_refs[an->ref_start+j+3],"air.perspective") &&
                          !md_is_str(d,d->md_refs[an->ref_start+j+3],"air.no_perspective"))) return false;
                     arg.linear = md_is_str(d,d->md_refs[an->ref_start+j+3],"air.no_perspective");

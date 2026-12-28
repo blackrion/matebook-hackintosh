@@ -623,7 +623,7 @@ export NM_EXPECT_DISPATCH_FAULTS=0x22
 
 [顶点测试](tests/vbuf_scissor.metal) 使用步长 32 字节的交错数据，偏移 0 和 16 处分别为 float2 和 float4。编译器将属性降为 NIR 顶点输入，提交前检查 BRW 输入掩码、URB 读长和 vertex_id 禁用状态。gen125 的 VERTEX_BUFFERS 和 VERTEX_ELEMENTS 提供属性。超大三角形覆盖整个 256×256 目标，RASTER 开启硬件裁剪，SCISSOR_RECT 的闭区间为 X 37–212、Y 29–196。CPU 直接从像素坐标构造预期颜色。
 
-[归约内核](tests/slm_reduce.metal) 依次以 32、16、8、4、2、1 为步长，每轮全部线程在分支前同步。BRW 报告 4 个 SIMD16 线程、256 字节静态 SLM。INTERFACE_DESCRIPTOR_DATA 使用 Encodes1K，首选分配编码 9（16 KiB），BarrierEnable 开启，NumberOfBarriers 为 1。此提交器只接受最多 1 KiB SLM。ISA 缓存 ABI 升至 2，保存共享字节数、首选分配编码和屏障标记，专测验证内存和磁盘回读。
+[归约内核](tests/slm_reduce.metal) 依次以 32、16、8、4、2、1 为步长，每轮全部线程在分支前同步。BRW 报告 4 个 SIMD16 线程、256 字节静态 SLM。INTERFACE_DESCRIPTOR_DATA 使用 Encodes1K，首选分配编码 9（16 KiB），BarrierEnable 开启，NumberOfBarriers 为 1。此处测试只覆盖 1 KiB SLM 分配粒度。ISA 缓存 ABI 升至 2，保存共享字节数、首选分配编码和屏障标记，专测验证内存和磁盘回读。
 
 QuartzCore 从系统框架 Resources/default.metallib 的直接 AIR64 切片读取 downsample_blur_vert_lph 和 single_pass_blur_3_lph。仅将解码后的纹理槽 3 绑定到唯一的采样表项，保留系统字节码。使用归一化坐标、四个半像素偏移和边缘钳制，输入含双色棋盘及 X/Y 渐变。CPU 在整数域用两个方向的 [1, 2, 1] 权重计算 3×3 卷积，独立核对 BGRA 四通道。结果限于该参数组合和独立进程离屏提交，未验证系统合成器接入。
 
@@ -918,7 +918,7 @@ bash native-metal/scripts/regress_stage1_fast.sh
 
 ## Phase B2-Prep · 反射驱动的 CCS0 与 RCS0
 
-从仓库根目录运行 `./native-metal/scripts/build_stage1_generic_encoder.sh`。加
+从仓库根目录运行 `./native-metal/scripts/build_stage1_generic_v2.sh`，包含原 generic_encoder 用例。加
 `--offline` 只做构建、依赖审计、ASan + UBSan 和 leaks 检查。默认模式还会检查
 PCI 身份，使用现有 IntelXe UserClient 和私有 VM 提交，每次 fence 超时 2 秒。
 脚本在编译编码器之后随机改名本地 Metal 入口，再用 Xcode 生成 metallib。
@@ -926,9 +926,10 @@ PCI 身份，使用现有 IntelXe UserClient 和私有 VM 提交，每次 fence 
 
 ### 调用契约
 
-[generic_encoder.h](xe_submit/generic_encoder.h) 提供两个链接入口。
+[generic_encoder.h](xe_submit/generic_encoder.h) 提供库序号和已解码模块两种链接方式。
 `nm_link_library` 接受库字节和函数序号，fragment 序号为 `SIZE_MAX` 表示计算。
-`nm_link` 接受已解码模块。顶点流的 buffer、offset、stride、浮点分量数以及深度和模板开关由管线创建者传入。
+`nm_link` 接受已解码模块，函数常量通过模块的 `specialization` 传入。
+`nm_link_at` 用指定 VM 基址编译指针表，另两个入口沿用原型 BASE。顶点流的 buffer、offset、stride、浮点分量数以及深度和模板开关由管线创建者传入。
 链接时借用输入，成功后由 `nm_pipeline_free` 释放程序。编译与编码都不查入口白名单或库哈希。
 
 [反射结构](compiler/reflection.h) 按 AIR stage 保存独立资源表。每阶段支持 31 个缓冲、
@@ -939,10 +940,13 @@ AIR 提供访问方式、对齐、常量大小或设备指针元素大小。CS �
 early fragment tests 和 BRW 的 kill 标志。
 
 `nm_encode` 只生成命令。调用者提供零初始化的绑定描述、可写 arena 和已链接的管线。
-原型使用 [surface_layout.h](xe_submit/surface_layout.h) 的 `NM_GENERIC` 布局，基址为
-`0xfe0000`，arena 至少 `0xe0000` 字节，前 `0x6000` 字节保留，之后放输入和深度数据。
-输出从基址加 `0xe0000` 开始，由调用者映射 IOSurface，每张占 256 KiB。
-第二张输出在 1 MiB 边界上。仅在返回 `NM_OK` 且批长度非零时提交。
+绑定中的 `vm` 必填。用 `nm_va_init` 设置页对齐基址和长度，前 `0x6000` 字节保留给
+命令、ISA、状态、fence 和指针表。`nm_va_alloc` 按至少 4 KiB 的二次幂对齐分配区间，
+在已分配区间之间寻找首个可用空隙。调用者负责 GEM / IOSurface 映射和同步，最后一次
+fence 完成后按原区间 `nm_va_free`，最后用 `nm_va_destroy` 释放分配表。
+实测夹具将 GEM 数据和各 IOSurface 分开登记。离线另测基址 4 GiB、四张
+2880×1920 BGRA8、D32 和 S8，包含重叠附件、释放后绑定、耗尽与空隙复用负例。
+仅在返回 `NM_OK` 且批长度非零时提交。
 编码器检查声明范围、对齐、ISL 布局、顶点读取范围和必选绑定。
 设备指针的元素大小无法证明任意动态下标安全，调用者仍须保证资源实际驻留、数组长度和着色器访问范围。
 
@@ -956,9 +960,30 @@ early fragment tests 和 BRW 的 kill 标志。
 | RCS0，先近后远两个三角形、early tests、D32 LESS | BGRA8、Tile4 RGB10A2、Tile4 深度各 65536/65536 |
 | RCS0，SkyLight SimpleColor 与 QuartzCore read_surf | 两个系统管线各 65536/65536 |
 
-这组验证覆盖单采样、单 mip、二维纹理和两个颜色附件。数组、3D、Cube、VS 纹理、
-三至四附件和独立 S8 比较只具备描述或编码路径，本组未做真机签收。
-当前只接受连续颜色槽、FP32 顶点格式、最多两个活动 varying、SIMD16 像素着色器、
-每个图形阶段最多 4 KiB ISA、计算最多 8 KiB ISA、X×1×1 工作组和最多 1 KiB SLM。
-暂不支持 scratch、间接参数缓冲、同一纹理读写、内嵌采样器和深度模板同时启用。
-本轮没有修改系统 Metal 插件，已有按场景组织的原型仍用于回归。
+### B2 Gen2 验证与故障记录
+
+BRW 的活动输入数决定 SBE 读取长度和有效分量，flat 掩码与重心插值模式来自 FS。
+PS 按 BRW 实际生成的 SIMD8/16/32 组合选择 KSP、ISA 偏移和 GRF 起始寄存器。
+计算按 BRW 共享字节数编码 SLM，限制为 32 KiB。8 KiB 和 32 KiB 都用真实 AIR
+编译并离线编码，只有前者做了真机归约。
+
+下表记录开发期间同一轮 7D55 实测。测试只在调用侧按名字选入口，编码器不读取入口名或 SHA。
+
+| 路径 | 逐点读回 |
+|---|---|
+| RCS0，6 / 8 个活动 varying，smooth + flat，VS 显式 LOD 采样，U16 / U32 直接索引，双实例，D32 LESS + S8 EQUAL | 两组各四张独立 BGRA8 IOSurface 和 D32 均 65536/65536。S8 预填匹配值，未测拒绝分支 |
+| CCS0，间接派发，函数常量，8 KiB SLM，64 线程和 barrier | 4096/4096，最大误差 0，61440 个哨兵不变 |
+| RCS0，非索引间接绘制，2DArray + 3D + Cube 混合采样 | 65536/65536，Cube 覆盖 ±X 面 |
+| SkyLight SimpleColor、QuartzCore read_surf | 各 65536/65536 |
+
+**整轮安全门禁未通过。** 额外的 U32 索引间接双实例试验出现覆盖不全。
+后续诊断与快速回归交叠，期间 `dispatch_faults` 从 `0x0` 变成 `0x2`，
+stall、hang、missed_irq 均未增加。无法从这些计数单独归因。快速回归在
+`archive_ci_chain` 中止，停止后续 GPU 提交。最终代码拒绝索引与间接参数组合，
+移除了试验命令，收紧 VM 和绑定检查。最终版本只做了离线验证，尚待干净启动后串行复测。
+
+当前支持单采样、单 mip、连续颜色槽、FP32 顶点格式和连续的 VUE 输入。
+每个图形阶段 ISA 上限 4 KiB，计算 8 KiB，工作组 X×1×1。
+间接参数需由调用者保证范围，并提供匹配的 `groups` 或 `vertices`，base instance 为零。
+索引内容和间接参数在 GPU 内存中，编码器仅验证声明区间。暂不支持 scratch、
+同一纹理读写、内嵌采样器、顶点属性与系统 ID 同时输入。未修改系统 Metal 插件，未做白果对照。

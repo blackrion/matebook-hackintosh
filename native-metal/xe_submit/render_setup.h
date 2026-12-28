@@ -8,25 +8,25 @@
     dw += GFX125_##cmd##_length; \
 } while (0)
 
-static inline uint32_t *render_setup(uint32_t *dw, const nm_render_program *p, bool upper) {
+static inline uint32_t *render_setup_at(uint32_t *dw, const nm_render_program *p, bool upper, uint64_t base) {
     const unsigned mocs = 2;
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .RenderTargetCacheFlushEnable = true,
          .DepthCacheFlushEnable = true, .DCFlushEnable = true);
     EMIT(PIPELINE_SELECT, .PipelineSelection = _3D, .MaskBits = 3);
 #ifdef NM_OLED
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true,
-         .PostSyncOperation = WriteTimestamp, .Address = BASE + SYNC + 16);
+         .PostSyncOperation = WriteTimestamp, .Address = base + SYNC + 16);
 #endif
     EMIT(STATE_BASE_ADDRESS,
          .GeneralStateBaseAddressModifyEnable = true, .GeneralStateMOCS = mocs,
          .StatelessDataPortAccessMOCS = 10, .L1CacheControl = L1CC_WB,
          .SurfaceStateBaseAddressModifyEnable = true, .SurfaceStateMOCS = mocs,
-         .SurfaceStateBaseAddress = BASE + STATE,
+         .SurfaceStateBaseAddress = base + STATE,
          .DynamicStateBaseAddressModifyEnable = true, .DynamicStateMOCS = mocs,
-         .DynamicStateBaseAddress = BASE + STATE,
+         .DynamicStateBaseAddress = base + STATE,
          .IndirectObjectBaseAddressModifyEnable = true, .IndirectObjectMOCS = mocs,
          .InstructionBaseAddressModifyEnable = true, .InstructionMOCS = mocs,
-         .InstructionBaseAddress = BASE + VS_OFFSET,
+         .InstructionBaseAddress = base + VS_OFFSET,
          .GeneralStateBufferSizeModifyEnable = true, .GeneralStateBufferSize = 0xfffff,
          .DynamicStateBufferSizeModifyEnable = true, .DynamicStateBufferSize = 1,
          .IndirectObjectBufferSizeModifyEnable = true, .IndirectObjectBufferSize = 1,
@@ -35,7 +35,7 @@ static inline uint32_t *render_setup(uint32_t *dw, const nm_render_program *p, b
     EMIT(PIPE_CONTROL, .CommandStreamerStallEnable = true, .StateCacheInvalidationEnable = true,
          .InstructionCacheInvalidateEnable = true, .TextureCacheInvalidationEnable = true);
     EMIT(3DSTATE_BINDING_TABLE_POOL_ALLOC, .MOCS = mocs,
-         .BindingTablePoolBaseAddress = BASE + STATE, .BindingTablePoolBufferSize = 1);
+         .BindingTablePoolBaseAddress = base + STATE, .BindingTablePoolBufferSize = 1);
     EMIT(3DSTATE_MESH_CONTROL);
     EMIT(3DSTATE_TASK_CONTROL);
     for (unsigned i = 0; i < 4; i++) {
@@ -69,4 +69,8 @@ static inline uint32_t *render_setup(uint32_t *dw, const nm_render_program *p, b
     EMIT(3DSTATE_BLEND_STATE_POINTERS, .BlendStatePointerValid = true, .BlendStatePointer = BLEND);
     EMIT(3DSTATE_BINDING_TABLE_POINTERS_PS, .PointertoPSBindingTable = TABLE);
     return dw;
+}
+
+static inline uint32_t *render_setup(uint32_t *dw, const nm_render_program *p, bool upper) {
+    return render_setup_at(dw,p,upper,BASE);
 }

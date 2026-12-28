@@ -2,6 +2,7 @@
 #pragma once
 #include "../compiler/air_to_intel.h"
 #include "indirect.h"
+#include "intel/common/intel_compute_slm.h"
 
 enum { NM_CS_TABLE = 64 };
 
@@ -15,8 +16,7 @@ static size_t emit_compute_layout(uint32_t *dw,
                                  uint32_t num_groups_x,
                                  uint32_t num_groups_y,
                                  uint64_t state_va, uint32_t groups_z, uint64_t indirect_va, unsigned entries, unsigned samplers) {
-    // Only the 1 KiB SLM allocation has been validated for this walker.
-    if (bin->shared_bytes > 1024) return 0;
+    if (bin->shared_bytes > 32768) return 0;
     uint32_t *start = dw;
 
     // 1. PIPELINE_SELECT -> GPGPU
@@ -138,7 +138,7 @@ static size_t emit_compute_layout(uint32_t *dw,
                     .BindingTableEntryCount = state_va ? entries : 0,
                     .BindingTablePointer = state_va ? NM_CS_TABLE : 0,
                     .NumberofThreadsinGPGPUThreadGroup = bin->threads_per_tg,
-                    .SharedLocalMemorySize = bin->shared_bytes ? Encodes1K : Encodes0K,
+                    .SharedLocalMemorySize = intel_compute_slm_encode_size(12, bin->shared_bytes),
                     .PreferredSLMAllocationSize = bin->preferred_slm,
                     .BarrierEnable = bin->uses_barrier,
                     .NumberOfBarriers = bin->uses_barrier ? BARRIER_SIZE_B1 : BARRIER_SIZE_NONE,

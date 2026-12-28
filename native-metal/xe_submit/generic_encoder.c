@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define NM_GENERIC
+#define GFX_VERx10 125
 #include "generic_encoder.h"
 #include "compute_batch.h"
 #include "render_setup.h"
@@ -8,10 +9,59 @@
 enum { POINTERS = 0x5000, FIRST_DATA = 0x6000, STATES = 1024, CLIP_RECT = 768,
        VS_STATES = 2304, VS_SAMPLERS = 3584, VS_TABLE = 3840 };
 
-static nm_status reflect(nm_pipeline_reflection *r, nm_air_module_t *m,
+nm_status nm_va_init(nm_va *vm, uint64_t base, uint64_t bytes) {
+    if (!vm || !base || ((base|bytes)&4095) || bytes<FIRST_DATA ||
+        base>=(1ull<<47) || bytes>(1ull<<47)-base) return NM_RANGE;
+    *vm=(nm_va){.base=base,.end=base+bytes};
+    return NM_OK;
+}
+
+void nm_va_destroy(nm_va *vm) {
+    if (vm) { free(vm->live); *vm=(nm_va){0}; }
+}
+
+nm_status nm_va_alloc(nm_va *vm, uint64_t bytes, uint64_t alignment, nm_range *out) {
+    if (!vm || !vm->base || !out || !bytes || bytes>UINT64_MAX-4095 ||
+        alignment<4096 || alignment>(1ull<<47) || (alignment&(alignment-1))) return NM_RANGE;
+    bytes=(bytes+4095)&~4095ull;
+    uint64_t next=vm->base+FIRST_DATA;
+    for (size_t i=0;i<=vm->count;i++) {
+        uint64_t limit=i==vm->count ? vm->end : vm->live[i].va;
+        uint64_t va=(next+alignment-1)&~(alignment-1);
+        if (va<=limit && bytes<=limit-va) {
+            if (vm->count==vm->capacity) {
+                if (vm->capacity>SIZE_MAX/2/sizeof(nm_range)) return NM_RANGE;
+                size_t cap=vm->capacity ? vm->capacity*2 : 16;
+                nm_range *live=realloc(vm->live,cap*sizeof(*live));
+                if (!live) return NM_RANGE;
+                vm->live=live;
+                vm->capacity=cap;
+            }
+            memmove(vm->live+i+1,vm->live+i,(vm->count-i)*sizeof(nm_range));
+            vm->count++;
+            *out=vm->live[i]=(nm_range){va,bytes};
+            return NM_OK;
+        }
+        if (i<vm->count) next=limit+vm->live[i].bytes;
+    }
+    return NM_RANGE;
+}
+
+nm_status nm_va_free(nm_va *vm, nm_range range) {
+    if (!vm) return NM_INVALID;
+    for (size_t i=0;i<vm->count;i++) {
+        if (vm->live[i].va!=range.va || vm->live[i].bytes!=range.bytes) continue;
+        vm->count--;
+        memmove(vm->live+i,vm->live+i+1,(vm->count-i)*sizeof(nm_range));
+        return NM_OK;
+    }
+    return NM_RANGE;
+}
+
+static nm_status reflect(uint64_t base, nm_pipeline_reflection *r, nm_air_module_t *m,
                          const nm_vertex_layout *attrs) {
     nm_stage_layout *l = r->stages + m->stage;
-    l->pointer_table = m->pointer_table = BASE + POINTERS + 256*m->stage;
+    l->pointer_table = m->pointer_table = base + POINTERS + 256*m->stage;
     l->table_count = m->texture_base = r->compute ? 1 : r->colors;
     if (!m->types || !m->inst_count || !m->insts || (m->arg_count && !m->args)) return NM_INVALID;
     for (unsigned i=0;i<m->arg_count;i++) {
@@ -51,6 +101,7 @@ static nm_status reflect(nm_pipeline_reflection *r, nm_air_module_t *m,
             break;
         case NM_ARG_VARYING:
             if (r->varying_count>=16) return NM_SLOT;
+            if (a->flat) r->flat_mask |= 1u<<r->varying_count;
             if (a->linear) r->linear_mask |= 1u<<r->varying_count;
             r->varying_count++;
             break;
@@ -71,17 +122,26 @@ void nm_pipeline_free(nm_pipeline *p) {
 
 nm_status nm_link(nm_pipeline *out, const nm_air_module_t *first, const nm_air_module_t *fs,
                   const nm_vertex_layout *attrs, bool depth, bool stencil, unsigned local_x) {
-    if (!out || !first || first->stage!=(fs ? NM_AIR_STAGE_VERTEX : NM_AIR_STAGE_KERNEL) ||
+    return nm_link_at(out,first,fs,attrs,depth,stencil,local_x,NULL);
+}
+
+nm_status nm_link_at(nm_pipeline *out, const nm_air_module_t *first, const nm_air_module_t *fs,
+                     const nm_vertex_layout *attrs, bool depth, bool stencil, unsigned local_x,
+                     const nm_va *vm) {
+    if ((vm && !vm->base) || !out || !first || first->stage!=(fs ? NM_AIR_STAGE_VERTEX : NM_AIR_STAGE_KERNEL) ||
         (fs && fs->stage!=NM_AIR_STAGE_FRAGMENT)) return NM_INVALID;
     *out=(nm_pipeline){0};
+    out->base=vm ? vm->base : BASE;
     nm_pipeline_reflection *r=&out->reflection;
     r->compute=!fs;
     r->depth=depth;
     r->stencil=stencil;
     r->colors=fs ? fs->color_count : 0;
-    if (r->colors>4 || (!fs && (depth || stencil)) || (depth && stencil)) return NM_UNSUPPORTED;
+    if ((first->constant_count && !first->specialization) ||
+        (fs && fs->constant_count && !fs->specialization)) return NM_MISSING;
+    if (r->colors>4 || (!fs && (depth || stencil)) || first->varying_count>16) return NM_UNSUPPORTED;
     nm_air_module_t a=*first;
-    nm_status status=reflect(r,&a,attrs);
+    nm_status status=reflect(out->base,r,&a,attrs);
     if (status) return status;
     if (!fs) {
         r->max_threads=a.max_work_group_size && a.max_work_group_size<1024 ? a.max_work_group_size : 1024;
@@ -96,10 +156,13 @@ nm_status nm_link(nm_pipeline *out, const nm_air_module_t *first, const nm_air_m
         memcpy(r->local,out->cs.local_size,sizeof(r->local));
     } else {
         nm_air_module_t b=*fs;
-        status=reflect(r,&b,NULL);
+        status=reflect(out->base,r,&b,NULL);
         if (status) return status;
         nm_render_program *g=&out->graphics;
-        if (!nm_compile_render_options(&a,&b,r->attribute_mask!=0,false,false,g)) return NM_COMPILE;
+        if (!nm_compile_render_options(&a,&b,r->attribute_mask!=0,false,false,g)) {
+            fprintf(stderr,"graphics: %s\n",g->error);
+            return NM_COMPILE;
+        }
         r->uses_discard=g->fs.uses_kill;
         r->early_fragment_tests=g->fs.early_fragment_tests;
     }
@@ -131,20 +194,21 @@ done:
     return status;
 }
 
-// This backend owns one contiguous private VM arena plus the bound RT pages.
-static nm_status check(nm_range b, uint64_t end, uint64_t need, unsigned align) {
+static nm_status check(nm_range b, const nm_va *vm, uint64_t need, unsigned align) {
     if (!b.va) return NM_MISSING;
-    if (b.va<BASE+FIRST_DATA || b.va>=end || !b.bytes || b.bytes>end-b.va ||
-        b.bytes<need || (align && b.va%align)) return NM_RANGE;
-    return NM_OK;
+    if (!b.bytes || b.bytes<need || (align && b.va%align)) return NM_RANGE;
+    for (size_t i=0;i<vm->count && vm->live[i].va<=b.va;i++) {
+        nm_range a=vm->live[i];
+        if (b.va-a.va<a.bytes && b.bytes<=a.bytes-(b.va-a.va)) return NM_OK;
+    }
+    return NM_RANGE;
 }
 
 static nm_status image_state(struct isl_device *dev, uint8_t *state, const nm_image *im,
-                             unsigned slot, unsigned usage, uint64_t end,
+                             unsigned slot, unsigned usage, const nm_va *vm,
                              unsigned dimension, bool cube_sample, bool vertex) {
-    nm_status s=check(im->memory,end,1,4);
+    nm_status s=check(im->memory,vm,1,4);
     if (s) return s;
-    if (im->memory.va<BASE+RT && im->memory.bytes>BASE+RT-im->memory.va) return NM_RANGE;
     if (slot>=20 || im->width<1 || im->width>16384 || im->height<1 || im->height>16384 ||
         im->pitch<4*im->width || im->pitch>131072 || im->pitch%4 ||
         (unsigned)im->format>NM_RGB10A2) return NM_LAYOUT;
@@ -172,13 +236,13 @@ static nm_status image_state(struct isl_device *dev, uint8_t *state, const nm_im
 }
 
 static nm_status bind_stage(struct isl_device *dev, uint8_t *mem, const nm_stage_layout *l,
-                            const nm_resources *b, unsigned stage, uint64_t end) {
+                            const nm_resources *b, unsigned stage, const nm_va *vm) {
     uint8_t *state=mem+STATE;
-    if (l->pointer_table!=BASE+POINTERS+256*stage || l->table_count>20 || l->sampler_count>16)
+    if (l->pointer_table!=vm->base+POINTERS+256*stage || l->table_count>20 || l->sampler_count>16)
         return NM_LAYOUT;
     for (unsigned i=0;i<31;i++) if (l->buffers[i].access) {
         nm_range buf=b->buffers[i];
-        nm_status s=check(buf,buf.va<BASE+RT ? BASE+RT : end,l->buffers[i].size,l->buffers[i].alignment);
+        nm_status s=check(buf,vm,l->buffers[i].size,l->buffers[i].alignment);
         if (s) return s;
         memcpy(mem+POINTERS+256*stage+8*i,&b->buffers[i].va,8);
     }
@@ -187,7 +251,7 @@ static nm_status bind_stage(struct isl_device *dev, uint8_t *mem, const nm_stage
         if (t->access) {
             if (t->access==NM_RW) return NM_UNSUPPORTED;
             nm_status s=image_state(dev,state,b->textures+i,t->bti,
-                t->access==NM_READ ? ISL_SURF_USAGE_TEXTURE_BIT : ISL_SURF_USAGE_STORAGE_BIT,end,
+                t->access==NM_READ ? ISL_SURF_USAGE_TEXTURE_BIT : ISL_SURF_USAGE_STORAGE_BIT,vm,
                 t->dimension,t->dimension==NM_CUBE && t->sampled,stage==0);
             if (s) return s;
         }
@@ -209,6 +273,10 @@ static bool rect_ok(nm_rect v, unsigned w, unsigned h) {
     return v.width && v.height && v.x<w && v.y<h && v.width<=w-v.x && v.height<=h-v.y;
 }
 
+static bool overlap(nm_range a,nm_range b) {
+    return a.va>=b.va ? a.va-b.va<b.bytes : b.va-a.va<a.bytes;
+}
+
 static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bindings *b,
                         struct isl_device *device, size_t *bytes) {
     const nm_render_program *p=&pipeline->graphics;
@@ -217,20 +285,24 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
     const unsigned mocs=2;
     uint8_t *state=mem+STATE;
     unsigned w=b->color_attachments[0].width,h=b->color_attachments[0].height;
-    if (!p->validated || !p->vs_code || !p->fs_code || !p->fs.dispatch_16 ||
+    if (!p->validated || !p->vs_code || !p->fs_code || !(p->fs.dispatch_8 || p->fs.dispatch_16 || p->fs.dispatch_32) ||
         p->vs.base.base.total_scratch || p->fs.base.total_scratch ||
         p->vs.base.base.program_size>4096 || p->fs.base.program_size>4096 ||
-        p->fs.prog_offset_16>=p->fs.base.program_size || p->fs.prog_offset_16%64 ||
-        p->fs.num_varying_inputs>2 || p->vs.uses_instanceid ||
-        (p->vs.uses_vertexid && r->attribute_mask) || !r->colors || r->colors>4)
+        p->fs.num_varying_inputs>16 || r->varying_count>16 ||
+        ((p->vs.uses_vertexid || p->vs.uses_instanceid) && r->attribute_mask) || !r->colors || r->colors>4)
         return NM_UNSUPPORTED;
     for (unsigned i=0;i<p->fs.num_varying_inputs;i++)
         if (p->vs.base.vue_map.varying_to_slot[VARYING_SLOT_VAR0+i]!=(int)i+2 ||
             p->fs.urb_setup[VARYING_SLOT_VAR0+i]!=(int)i) return NM_LAYOUT;
     for (unsigned i=0;i<r->colors;i++) {
         const nm_image *im=b->color_attachments+i;
+        if (!im->memory.va) return NM_MISSING;
+        for (unsigned j=0;j<i;j++)
+            if (overlap(im->memory,b->color_attachments[j].memory)) return NM_LAYOUT;
+        if ((r->depth && overlap(im->memory,b->depth)) ||
+            (r->stencil && overlap(im->memory,b->stencil))) return NM_LAYOUT;
         nm_status s=image_state(device,state,im,i,ISL_SURF_USAGE_RENDER_TARGET_BIT,
-                                BASE+RT+r->colors*RT_BYTES,NM_2D,false,false);
+                                b->vm,NM_2D,false,false);
         if (s) return s;
         if (im->width!=w || im->height!=h) return NM_LAYOUT;
         GFX125_BLEND_STATE_ENTRY_pack(NULL,state+BLEND+4+8*i,&(struct GFX125_BLEND_STATE_ENTRY){
@@ -254,7 +326,7 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
         .ScissorRectangleXMax=c.x+c.width-1,.ScissorRectangleYMax=c.y+c.height-1});
     memcpy(mem+VS_OFFSET,p->vs_code,p->vs.base.base.program_size);
     memcpy(mem+FS_OFFSET,p->fs_code,p->fs.base.program_size);
-    uint32_t *dw=render_setup((uint32_t *)mem,p,false);
+    uint32_t *dw=render_setup_at((uint32_t *)mem,p,false,pipeline->base);
     const nm_stage_layout *vs=r->stages;
     if (vs->table_count>r->colors) EMIT(3DSTATE_BINDING_TABLE_POINTERS_VS,.PointertoVSBindingTable=VS_TABLE);
     if (vs->sampler_count) EMIT(3DSTATE_SAMPLER_STATE_POINTERS_VS,.PointertoVSSamplerState=VS_SAMPLERS);
@@ -264,47 +336,31 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
     EMIT(3DSTATE_SAMPLE_PATTERN,._1xSample0XOffset=.5f,._1xSample0YOffset=.5f);
     EMIT(3DSTATE_MULTISAMPLE);
     EMIT(3DSTATE_SAMPLE_MASK,.SampleMask=1);
-    if (r->stencil) {
-        nm_status err=check(b->stencil,BASE+RT,SIDE*SIDE,4096);
-        if (err) return err;
-        if (w!=SIDE || h!=SIDE) return NM_LAYOUT;
-        struct isl_device dev=*device;
-        struct isl_surf s;
-        if (RT < Z_OFFSET + SIDE * SIDE ||
-            !isl_surf_init_s(&dev,&s,&(struct isl_surf_init_info){
-                .dim=ISL_SURF_DIM_2D, .format=ISL_FORMAT_R8_UINT, .width=SIDE, .height=SIDE,
-                .depth=1, .levels=1, .array_len=1, .samples=1,
-                .usage=ISL_SURF_USAGE_STENCIL_BIT, .tiling_flags=ISL_TILING_4_BIT}) ||
-            s.tiling != ISL_TILING_4 || s.row_pitch_B != SIDE || s.size_B != SIDE * SIDE ||
-            (b->stencil.va) % s.alignment_B ||
-            dev.ds.size != 4 * (GFX125_3DSTATE_DEPTH_BUFFER_length + GFX125_3DSTATE_STENCIL_BUFFER_length +
-                GFX125_3DSTATE_HIER_DEPTH_BUFFER_length + GFX125_3DSTATE_CLEAR_PARAMS_length)) return NM_LAYOUT;
-        struct isl_view view = {.format=s.format,.usage=ISL_SURF_USAGE_STENCIL_BIT,.levels=1,.array_len=1};
-        isl_emit_depth_stencil_hiz(&dev,dw,.stencil_surf=&s,.view=&view,
-            .stencil_address=b->stencil.va,.mocs=mocs);
-        dw += dev.ds.size/4;
-        EMIT(3DSTATE_WM_DEPTH_STENCIL,.StencilTestEnable=true,.StencilTestFunction=COMPAREFUNCTION_EQUAL,
-             .StencilReferenceValue=b->stencil_reference,.StencilTestMask=255);
-    } else if (r->depth) {
-        nm_status s=check(b->depth,BASE+RT,RT_BYTES,4096);
-        if (s) return s;
-        if (w!=SIDE || h!=SIDE) return NM_LAYOUT;
-        struct isl_device dev=*device;
-        struct isl_surf z;
-        if (!isl_surf_init_s(&dev, &z, &(struct isl_surf_init_info){.dim = ISL_SURF_DIM_2D, .format = ISL_FORMAT_R32_FLOAT,
-                .width = SIDE, .height = SIDE, .depth = 1, .levels = 1, .array_len = 1,
-                .samples = 1, .usage = ISL_SURF_USAGE_DEPTH_BIT, .tiling_flags = ISL_TILING_4_BIT}) ||
-            z.tiling != ISL_TILING_4 || z.row_pitch_B != SIDE * 4 || z.size_B != RT_BYTES ||
-            b->depth.va % z.alignment_B ||
-            dev.ds.size != 4 * (GFX125_3DSTATE_DEPTH_BUFFER_length + GFX125_3DSTATE_STENCIL_BUFFER_length +
-                GFX125_3DSTATE_HIER_DEPTH_BUFFER_length + GFX125_3DSTATE_CLEAR_PARAMS_length)) return NM_LAYOUT;
-        struct isl_view view = {.format = z.format, .usage = ISL_SURF_USAGE_DEPTH_BIT,
-                                .levels = 1, .array_len = 1};
-        isl_emit_depth_stencil_hiz(&dev, dw, .depth_surf = &z, .view = &view,
-            .depth_address = b->depth.va, .mocs = mocs, .depth_clear_value = 1.0f);
-        dw += dev.ds.size / 4;
-        EMIT(3DSTATE_WM_DEPTH_STENCIL, .DepthTestEnable = true, .DepthBufferWriteEnable = true,
-             .DepthTestFunction = COMPAREFUNCTION_LESS);
+    if (r->depth || r->stencil) {
+        if (r->depth && r->stencil && overlap(b->depth,b->stencil)) return NM_LAYOUT;
+        struct isl_surf planes[2];
+        const nm_range ranges[]={b->depth,b->stencil};
+        const unsigned usage[]={ISL_SURF_USAGE_DEPTH_BIT,ISL_SURF_USAGE_STENCIL_BIT};
+        for (unsigned i=0;i<2;i++) {
+            if (!(i ? r->stencil : r->depth)) continue;
+            struct isl_surf *s=planes+i;
+            if (!isl_surf_init_s(device,s,&(struct isl_surf_init_info){
+                .dim=ISL_SURF_DIM_2D,.format=i ? ISL_FORMAT_R8_UINT : ISL_FORMAT_R32_FLOAT,
+                .width=w,.height=h,.depth=1,.levels=1,.array_len=1,.samples=1,
+                .usage=usage[i],.tiling_flags=ISL_TILING_4_BIT})) return NM_LAYOUT;
+            nm_status err=check(ranges[i],b->vm,s->size_B,s->alignment_B);
+            if (err) return err;
+        }
+        unsigned first=r->depth ? 0 : 1;
+        struct isl_view view={.format=planes[first].format,.usage=usage[first],.levels=1,.array_len=1};
+        isl_emit_depth_stencil_hiz(device,dw,.depth_surf=r->depth ? planes : NULL,
+            .stencil_surf=r->stencil ? planes+1 : NULL,.view=&view,
+            .depth_address=b->depth.va,.stencil_address=b->stencil.va,.mocs=mocs,.depth_clear_value=1);
+        dw+=device->ds.size/4;
+        EMIT(3DSTATE_WM_DEPTH_STENCIL,.DepthTestEnable=r->depth,.DepthBufferWriteEnable=r->depth,
+             .DepthTestFunction=COMPAREFUNCTION_LESS,.StencilTestEnable=r->stencil,
+             .StencilTestFunction=COMPAREFUNCTION_EQUAL,.StencilReferenceValue=b->stencil_reference,
+             .StencilTestMask=255);
     } else {
         EMIT(3DSTATE_DEPTH_BUFFER, .SurfaceType = SURFTYPE_NULL, .SurfaceFormat = D32_FLOAT,
              .TiledMode = TILE4, .MOCS = mocs);
@@ -327,8 +383,9 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
             nm_vertex_layout a=r->attributes[i];
             if (a.buffer>=31 || a.components<1 || a.components>4) return NM_SLOT;
             nm_range buf=b->stages[0].buffers[a.buffer];
-            nm_status s=check(buf,BASE+RT,(uint64_t)(b->vertices-1)*a.stride+a.offset+4*a.components,4);
+            nm_status s=check(buf,b->vm,(uint64_t)(b->vertices-1)*a.stride+a.offset+4*a.components,4);
             if (s) return s;
+            if (buf.bytes>UINT32_MAX) return NM_RANGE;
             GFX125_VERTEX_BUFFER_STATE_pack(NULL,dw,&(struct GFX125_VERTEX_BUFFER_STATE){
                 .VertexBufferIndex=index++,.BufferPitch=a.stride,.AddressModifyEnable=true,
                 .MOCS=mocs,.BufferStartingAddress=buf.va,.BufferSize=buf.bytes});
@@ -363,7 +420,7 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
         dw += GFX125_VERTEX_ELEMENT_STATE_length;
         EMIT(3DSTATE_VF_INSTANCING);
         EMIT(3DSTATE_VF_SGVS, .VertexIDEnable = true, .VertexIDComponentNumber = COMP_2,
-             .InstanceIDEnable = false);
+             .InstanceIDEnable = p->vs.uses_instanceid, .InstanceIDComponentNumber = COMP_3);
     }
     EMIT(3DSTATE_VF_SGVS_2);
     const unsigned culls[]={CULLMODE_NONE,CULLMODE_FRONT,CULLMODE_BACK};
@@ -385,18 +442,37 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
     EMIT(3DSTATE_RASTER, .CullMode = culls[b->cull], .APIMode = DX101, .DXMultisampleRasterizationEnable = false,
          .ForceMultisampling = false, .ScissorRectangleEnable = true,
          .ViewportZNearClipTestEnable = true, .ViewportZFarClipTestEnable = true);
-    EMIT(3DSTATE_SBE, .NumberofSFOutputAttributes = p->fs.num_varying_inputs,
-         .AttributeActiveComponentFormat = {ACTIVE_COMPONENT_XYZW, ACTIVE_COMPONENT_XYZW},
-         .ForceVertexURBEntryReadLength = true, .VertexURBEntryReadLength = 1,
-         .ForceVertexURBEntryReadOffset = true, .VertexURBEntryReadOffset = 1, .ConstantInterpolationEnable = p->fs.flat_inputs);
+    unsigned n=p->fs.num_varying_inputs;
+    struct GFX125_3DSTATE_SBE sbe={GFX125_3DSTATE_SBE_header,
+        .NumberofSFOutputAttributes=n,.ForceVertexURBEntryReadLength=true,
+        .VertexURBEntryReadLength=n ? (n+1)/2 : 1,.ForceVertexURBEntryReadOffset=true,
+        .VertexURBEntryReadOffset=1,.ConstantInterpolationEnable=p->fs.flat_inputs};
+    for (unsigned i=0;i<n;i++) sbe.AttributeActiveComponentFormat[i]=ACTIVE_COMPONENT_XYZW;
+    GFX125_3DSTATE_SBE_pack(NULL,dw,&sbe);
+    dw+=GFX125_3DSTATE_SBE_length;
     EMIT(3DSTATE_WM, .EarlyDepthStencilControl=r->early_fragment_tests ? EDSC_PREPS : EDSC_NORMAL,
          .BarycentricInterpolationMode = p->fs.barycentric_interp_modes,
          .ForceThreadDispatchEnable = ForceON);
-    EMIT(3DSTATE_PS, .KernelStartPointer0 = FS_OFFSET - VS_OFFSET + p->fs.prog_offset_16,
-         ._16PixelDispatchEnable = true, .BindingTableEntryCount = fs->table_count,
-         .SamplerCount = (fs->sampler_count+3)/4,
-         .VectorMaskEnable = p->fs.uses_vmask, .MaximumNumberofThreadsPerPSD = p->ps_threads - 1,
-         .DispatchGRFStartRegisterForConstantSetupData0 = p->fs.dispatch_grf_start_reg_16);
+    struct GFX125_3DSTATE_PS ps={GFX125_3DSTATE_PS_header,
+        ._8PixelDispatchEnable=p->fs.dispatch_8,._16PixelDispatchEnable=p->fs.dispatch_16,
+        ._32PixelDispatchEnable=p->fs.dispatch_32,.BindingTableEntryCount=fs->table_count,
+        .SamplerCount=(fs->sampler_count+3)/4,.VectorMaskEnable=p->fs.uses_vmask,
+        .MaximumNumberofThreadsPerPSD=p->ps_threads-1};
+    unsigned ksp[3]={0},grf[3]={0};
+    for (unsigned i=0;i<3;i++) if (brw_wm_state_has_ksp(ps,i)) {
+        unsigned off=brw_fs_prog_data_prog_offset(&p->fs,ps,i);
+        if (off>=p->fs.base.program_size || off%64) return NM_LAYOUT;
+        ksp[i]=FS_OFFSET-VS_OFFSET+off;
+        grf[i]=brw_fs_prog_data_dispatch_grf_start_reg(&p->fs,ps,i);
+    }
+    ps.KernelStartPointer0=ksp[0];
+    ps.KernelStartPointer1=ksp[1];
+    ps.KernelStartPointer2=ksp[2];
+    ps.DispatchGRFStartRegisterForConstantSetupData0=grf[0];
+    ps.DispatchGRFStartRegisterForConstantSetupData1=grf[1];
+    ps.DispatchGRFStartRegisterForConstantSetupData2=grf[2];
+    GFX125_3DSTATE_PS_pack(NULL,dw,&ps);
+    dw+=GFX125_3DSTATE_PS_length;
     EMIT(3DSTATE_PS_EXTRA, .PixelShaderValid = true, .AttributeEnable = p->fs.num_varying_inputs != 0,
          .PixelShaderUsesSourceDepth = p->fs.uses_src_depth,
          .PixelShaderUsesSourceW = p->fs.uses_src_w,
@@ -407,11 +483,33 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
          .DestinationBlendFactor = BLENDFACTOR_INV_SRC_ALPHA,
          .SourceAlphaBlendFactor = BLENDFACTOR_SRC_ALPHA,
          .DestinationAlphaBlendFactor = BLENDFACTOR_INV_SRC_ALPHA);
-    EMIT(3DPRIMITIVE,.PrimitiveTopologyType=b->strip ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
-         .VertexCountPerInstance=b->vertices,.InstanceCount=1);
+    if ((unsigned)b->index_type>NM_U32) return NM_INVALID;
+    bool indexed=b->index_type!=NM_DIRECT;
+    if (indexed) {
+        unsigned width=b->index_type==NM_U16 ? 2 : 4;
+        nm_status err=check(b->indices,b->vm,(uint64_t)b->vertices*width,width);
+        if (err) return err;
+        EMIT(3DSTATE_INDEX_BUFFER,.MOCS=mocs,.IndexFormat=width==2 ? INDEX_WORD : INDEX_DWORD,
+             .BufferStartingAddress=b->indices.va,.BufferSize=b->vertices*width);
+    }
+    if (b->indirect.va) {
+        // Indexed indirect failed coverage on 7D55. Never submit this combination.
+        if (indexed) return NM_UNSUPPORTED;
+        nm_status err=check(b->indirect,b->vm,16,4);
+        if (err) return err;
+        const unsigned regs[]={0x2434,0x2438,0x2430,0x243c};
+        for (unsigned i=0;i<4;i++) load_cs_register(&dw,regs[i],b->indirect.va+4*i);
+        load_cs_register(&dw,0x2440,pipeline->base+SYNC+64); // zero base vertex
+        EMIT(3DPRIMITIVE,.PrimitiveTopologyType=b->strip ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
+             .IndirectParameterEnable=true);
+    } else {
+        EMIT(3DPRIMITIVE,.PrimitiveTopologyType=b->strip ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
+             .VertexAccessType=indexed ? RANDOM : SEQUENTIAL,
+             .VertexCountPerInstance=b->vertices,.InstanceCount=b->instances ? b->instances : 1);
+    }
     EMIT(PIPE_CONTROL,.CommandStreamerStallEnable=true,.RenderTargetCacheFlushEnable=true,
          .DepthCacheFlushEnable=r->depth || r->stencil,.TileCacheFlushEnable=true,.DCFlushEnable=true,
-         .PostSyncOperation=WriteImmediateData,.Address=BASE+SYNC+8,.ImmediateData=POST);
+         .PostSyncOperation=WriteImmediateData,.Address=pipeline->base+SYNC+8,.ImmediateData=POST);
     EMIT(MI_BATCH_BUFFER_END);
     *bytes=(uint8_t *)dw-mem;
     return NM_OK;
@@ -421,7 +519,8 @@ nm_status nm_encode(const nm_pipeline *p, const nm_bindings *b, void *arena, siz
                     size_t *bytes) {
     if (!bytes) return NM_INVALID;
     *bytes=0;
-    if (!p || !b || !arena || (uintptr_t)arena%8 || capacity<RT) return NM_INVALID;
+    if (!p || !b || !arena || (uintptr_t)arena%8 || capacity<FIRST_DATA ||
+        !b->vm || !b->vm->base || p->base!=b->vm->base) return NM_INVALID;
     uint8_t *mem=arena;
     memset(mem,0,FIRST_DATA);
     const nm_pipeline_reflection *r=&p->reflection;
@@ -431,7 +530,7 @@ nm_status nm_encode(const nm_pipeline *p, const nm_bindings *b, void *arena, siz
     struct isl_device dev={0};
     isl_device_init(&dev,&info);
     for (unsigned i=r->compute ? 2 : 0;i<(r->compute ? 3u : 2u);i++) {
-        nm_status s=bind_stage(&dev,mem,r->stages+i,b->stages+i,i,BASE+RT+RT_BYTES);
+        nm_status s=bind_stage(&dev,mem,r->stages+i,b->stages+i,i,b->vm);
         if (s) return s;
     }
     if (!r->compute) {
@@ -442,7 +541,11 @@ nm_status nm_encode(const nm_pipeline *p, const nm_bindings *b, void *arena, siz
     const nm_intel_cs_binary_t *cs=&p->cs;
     if (!cs->validated || !cs->binary || cs->scratch_bytes || cs->push_size ||
         cs->binary_size>STATE-VS_OFFSET || cs->prog_offset>=cs->binary_size ||
-        cs->prog_offset%64 || cs->shared_bytes>1024) return NM_UNSUPPORTED;
+        cs->prog_offset%64 || cs->shared_bytes>32768) return NM_UNSUPPORTED;
+    if (b->indirect.va) {
+        nm_status err=check(b->indirect,b->vm,12,4);
+        if (err) return err;
+    }
     uint64_t invocations=cs->local_size[0];
     for (unsigned i=0;i<3;i++) {
         if (!b->groups[i] || b->groups[i]>65535) return NM_RANGE;
@@ -456,7 +559,7 @@ nm_status nm_encode(const nm_pipeline *p, const nm_bindings *b, void *arena, siz
     }
     memcpy(mem+VS_OFFSET,cs->binary,cs->binary_size);
     const nm_stage_layout *l=r->stages+2;
-    *bytes=emit_compute_layout(arena,cs,BASE+VS_OFFSET,0,0,0,BASE+SYNC+8,
-        b->groups[0],b->groups[1],BASE+STATE,b->groups[2],0,l->table_count,l->sampler_count);
+    *bytes=emit_compute_layout(arena,cs,p->base+VS_OFFSET,0,0,0,p->base+SYNC+8,
+        b->groups[0],b->groups[1],p->base+STATE,b->groups[2],b->indirect.va,l->table_count,l->sampler_count);
     return *bytes ? NM_OK : NM_LAYOUT;
 }
