@@ -16,9 +16,13 @@ class XeDisplayPipe final : public IOAccelDisplayPipe {
     OSDeclareDefaultStructors(XeDisplayPipe)
     IOFramebuffer *fb = nullptr;
     xe::Pipe state{};
+    IOAccelResource2 *resources[3]{};
     void detachResource() {
         if (state.transaction) ops.cancel(ops.ctx, fb, this);
-        if (state.resource) ops.destroy(ops.ctx, fb, static_cast<IOAccelResource2 *>(state.resource));
+        for (auto &r:resources) if (r) {
+            ops.destroy(ops.ctx,fb,r);
+            r=nullptr;
+        }
         state = {};
     }
     static void done(void *ctx, uint64_t fence) {
@@ -57,13 +61,20 @@ bool XeDisplayPipe::init(IOGraphicsAccelerator2 *gpu, IOAccelDisplayMachine *mac
     return false;
 }
 IOAccelSysMemory *XeDisplayPipe::initFramebufferResource(unsigned index, IOAccelResource2 *r) {
-    if (!fb || index || !state.bind(r)) return nullptr;
-    auto memory = ops.framebuffer(ops.ctx, fb, r);
-    if (!memory) state = {};
+    if (!fb || !r || index>=3 || resources[index]) return nullptr;
+    for (auto entry:resources) if (entry==r) return nullptr;
+    auto memory=ops.framebuffer(ops.ctx,fb,r);
+    if (memory) resources[index]=r;
     return memory;
 }
 void XeDisplayPipe::destroyFramebufferResource(unsigned index, IOAccelResource2 *r) {
-    if (!index && r && state.resource == r) detachResource();
+    if (index>=3 || !r || resources[index]!=r) return;
+    if (state.resource==r) {
+        if (state.transaction) ops.cancel(ops.ctx,fb,this);
+        state={};
+    }
+    ops.destroy(ops.ctx,fb,r);
+    resources[index]=nullptr;
 }
 bool XeDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *t) {
     return t && state.completed == t;
@@ -75,9 +86,13 @@ IOReturn XeDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *t) {
 }
 IOReturn XeDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *t) {
     xe::Flip flip{};
-    if (!t || !state.resource || state.transaction ||
-        !ops.decode(ops.ctx, t, state.resource, flip)) return kIOReturnBadArgument;
-    if (!ops.scanout || !(flip.ggtt=ops.scanout(ops.hardware))) return kIOReturnNotReady;
+    if (!t || state.transaction) return kIOReturnBadArgument;
+    state.resource=nullptr;
+    for (auto r:resources) if (r && ops.decode(ops.ctx,t,r,flip)) {
+        state.resource=r;
+        break;
+    }
+    if (!state.resource || !flip.ggtt) return kIOReturnNotReady;
     flip.dpt=true;
     // Both Family2 completion paths pass the embedded event, never a
     // pointer decoded from a client submission (4cba2, 4d43d).

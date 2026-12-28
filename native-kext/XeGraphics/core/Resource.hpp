@@ -4,7 +4,7 @@
 #include "Scheduler.hpp"
 
 namespace xe {
-// Family2 serializes these calls. One context, one mapping, nested prepare.
+// Family2 serializes these calls. Each slot owns one mapping and supports nested prepare.
 // A submit holds an independent reference until the GPU stamp or GT reset.
 struct Pages {
     void *descriptor;

@@ -45,7 +45,7 @@ bool GuCTransport::send(const uint32_t *msg, unsigned n) {
 }
 
 bool GuCTransport::registerLRC(uint16_t id, uint32_t ggtt, unsigned engine) {
-    if (phase != idle || !ggtt || (ggtt & 4095) || (engine != 0 && engine != 4)) return false;
+    if (phase != idle || !ggtt || (ggtt & 4095) || (engine != 0 && engine != 4 && engine != 3)) return false;
     uint32_t reg[12] = {0x20004502, 1, id, engine, 1, 0, 0, 0, 0, 0, ggtt | 0x119, 0};
     if (!send(reg, 12)) return false;
     context = id;

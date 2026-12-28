@@ -22,6 +22,7 @@ struct Board : Sim {
     ReservationOwner provider;
     GuCBoot &boot=provider.boot;
     unsigned maps=0, barFault=0;
+    bool hangCompute=false;
     Block allocs[12]{};
     unsigned calls=0,live=0,fail=0;
     bool power=false;
@@ -90,10 +91,10 @@ struct Board : Sim {
             if (media && fault==mediaReply) out[0]^=1u<<16;
             ct.rx.tail+=2;
         } else if (*msg==0x20004502) {
-            assert(msg[2]==1 || msg[2]==2);
-            bool compute=msg[2]==2;
-            assert(msg[3]==(compute?4:0));
-            assert(msg[10]==((w.address(compute?Compute:Render)+ringBytes)|0x119));
+            assert(msg[2]>=1 && msg[2]<=3);
+            assert(msg[3]==(msg[2]==3 ? 3 : msg[2]==2 ? 4 : 0));
+            auto base=w.address(msg[2]==1 ? Render:Compute)+(msg[2]==3 ? copyOffset:0);
+            assert(msg[10]==((base+ringBytes)|0x119));
         } else if (*msg==0x20001001) {
             if (fault!=enable) {
                 auto out=ct.g2h+ct.rx.tail;
@@ -101,14 +102,16 @@ struct Board : Sim {
                 ct.rx.tail+=4;
             }
         } else {
-            assert(*msg==0x20001000 && (id==1 || id==2));
-            if (id==2) { ct.tx.head=ct.tx.tail; return; }
-            auto ring=static_cast<uint32_t *>(allocs[1].cpu);
+            assert(*msg==0x20001000 && id>=1 && id<=3);
+            if (id==2 && hangCompute) { ct.tx.head=ct.tx.tail; return; }
+            auto ring=static_cast<uint32_t *>(allocs[id==1 ? 1:2].cpu);
+            if (id==3) ring+=copyOffset/4;
             unsigned tail=ring[(ringBytes+page)/4+7];
             assert(tail<ringBytes && !(tail%32));
             ring+=((tail+ringBytes-32)%ringBytes)/4;
-            assert(ring[1]==0x10400002 && ring[2]==w.address(StampPage)+64 && ring[5]==0x01000000);
-            static_cast<uint32_t *>(boot.stamps().cpu)[16]=ring[4];
+            unsigned offset=id==1 ? 64 : id==2 ? 256 : 320;
+            assert(ring[1]==0x10400002 && ring[2]==w.address(StampPage)+offset && ring[5]==0x01000000);
+            static_cast<uint32_t *>(boot.stamps().cpu)[offset/4]=ring[4];
         }
         ct.tx.head=ct.tx.tail;
     }
@@ -184,7 +187,10 @@ struct Board : Sim {
         if (barFault==4) w.gsm[42]=1;
         bool ok=provider.XeReserveMTL7D55V1(bars,allocator(),0x7d558086,6,w.base,w.bytes,pixels,
                     path?data.data():reinterpret_cast<uint8_t *>(css),path?unsigned(data.size()):sizeof(css)) &&
-                provider.XeAcquireMTL7D55V1(8,image) && boot.protect(g) && owner.acquire(allocator(),image);
+                provider.XeAcquireMTL7D55V1(8,image) &&
+                boot.addSurface({this,nullptr,0x202000000ull,pixelBytes}) &&
+                boot.addSurface({this,nullptr,0x204000000ull,pixelBytes}) &&
+                boot.protect(g) && owner.acquire(allocator(),image);
         if (barFault==4) { assert(w.gsm[42]==1); w.gsm[42]=0; }
         if (ok) {
             Graphics gpu(mmio());

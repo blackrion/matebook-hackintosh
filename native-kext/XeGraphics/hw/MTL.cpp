@@ -42,13 +42,14 @@ bool tile4(Block table, Block pixels, unsigned pitch) {
 // xe_probe.cpp setOffsets, lrc.h xeLrcRoot, xe_regs.h. PPHWSP precedes the register image.
 bool lrc(Block b, uint32_t ring, uint64_t root, unsigned engine,
          uint32_t head, uint32_t tail, uint32_t &descriptor) {
-    if (!b.cpu || (uintptr_t(b.cpu)&3) || b.length<ringBytes+contextBytes ||
-        !ring || (ring&4095) || uint64_t(ring)+ringBytes+contextBytes>(1ull<<32) ||
-        !pte(root,0) || (engine!=0 && engine!=4) || head>=ringBytes || tail>=ringBytes ||
+    unsigned bytes=engine==3 ? copyBytes : ringBytes+contextBytes;
+    if (!b.cpu || (uintptr_t(b.cpu)&3) || b.length<bytes ||
+        !ring || (ring&4095) || uint64_t(ring)+bytes>(1ull<<32) ||
+        !pte(root,0) || (engine!=0 && engine!=4 && engine!=3) || head>=ringBytes || tail>=ringBytes ||
         (head&3) || (tail&7)) return false;
-    __builtin_memset(b.cpu,0,ringBytes+contextBytes);
+    __builtin_memset(b.cpu,0,bytes);
     auto regs = static_cast<uint32_t *>(b.cpu)+(ringBytes+page)/4;
-    auto list = engine ? xp_dg2_xcs_offsets : xp_mtl_rcs_offsets;
+    auto list = engine==3 ? xp_gen12_xcs_offsets : engine ? xp_dg2_xcs_offsets : xp_mtl_rcs_offsets;
     unsigned i=0;
     while (*list) {
         unsigned op=*list++;
@@ -58,7 +59,7 @@ bool lrc(Block b, uint32_t ring, uint64_t root, unsigned engine,
         while (n--) {
             unsigned reg=0, v;
             do { v=*list++; reg=(reg<<7)|(v&127); } while (v&128);
-            regs[i]=(engine?0x1a000:0x2000)+4*reg;
+            regs[i]=(engine==3?0x22000:engine?0x1a000:0x2000)+4*reg;
             i+=2;
         }
     }
@@ -83,11 +84,12 @@ bool ads(Block b, uint32_t addr, unsigned priv, uint32_t golden) {
     a.policy.valid=1;
     a.policy.maxWork=15;
     __builtin_memset(a.info.map,32,sizeof(a.info.map));
-    for (unsigned c=0; c<=4; c+=4) {
+    for (unsigned c=0; c<=4; ++c) {
+        if (c==1 || c==2) continue;
         a.info.map[c][0]=0;
         a.info.masks[c]=1;
         a.header.golden[c]=golden;
-        a.header.engineSize[c]=contextBytes-page-96*4;
+        a.header.engineSize[c]=(c==3 ? 2*page : contextBytes)-page-96*4;
     }
     a.header.policies=addr+__builtin_offsetof(AdsBlob,policy);
     a.header.system=addr+__builtin_offsetof(AdsBlob,info);
@@ -104,7 +106,7 @@ bool reset(XeMMIO io) {
 bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t hwsp, bool media) {
     Partition p{};
     auto size=io.read(0xc050), base=io.read(0xc340);
-    if (!addr || !hwsp || ((addr|hwsp)&4095) || hwsp>0xffffe000 ||
+    if (!addr || !hwsp || ((addr|hwsp)&4095) || hwsp>0xffffd000 ||
         !partition(upload,0,size,base,p)) return false;
     if (!(size&1)) {
         io.write(0xc050,p.size);
@@ -112,8 +114,8 @@ bool parameters(XeMMIO io, unsigned upload, uint32_t addr, uint8_t rev, uint32_t
         io.write(0xc340,p.base);
         if ((io.read(0xc340)&0xffffc001)!=(p.base|1)) return false;
     }
-    if (!media) for (unsigned i=0;i<2;++i) {
-        unsigned engine=i?0x1a000:0x2000;
+    if (!media) for (unsigned i=0;i<3;++i) {
+        unsigned engine=i==2?0x22000:i?0x1a000:0x2000;
         io.write(engine+0x98,~0u);
         io.write(engine+0x80,hwsp+i*page);
         io.write(engine+0x29c,0x80008);

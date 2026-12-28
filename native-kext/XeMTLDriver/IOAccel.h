@@ -48,3 +48,4 @@ kern_return_t xeExchange(const XePacket *);
 #include "Segment.h"
 kern_return_t xeEncodeSegment(uint32_t, XeSegment *);
 kern_return_t xeEncodeSubmit(const XeChannel *, const XeSegment *, XeSubmitArgs *);
+kern_return_t xeEncodeBatch(const XeChannel *, const uint32_t *, unsigned, XeSubmitArgs *);

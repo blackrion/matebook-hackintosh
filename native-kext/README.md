@@ -1,6 +1,38 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
-## Phase B2 · 7D55 双 Kext 接管与中断
+## Phase B3 · AIR 反射、批提交与连续换面
+
+[库加载器](XeMTLDriver/XeMTLDevice.m) 为直接 AIR64 切片建立索引，在调用
+`newFunctionWithName:` 时解码选中函数。函数名用于查找与缓存身份，管线按 AIR 参数、
+阶段、附件和顶点描述符选择。已有专用布局仍承担归档、MSAA、视频等功能。
+其余支持的布局经 `nm_link` 反射，[编码器](XeMTLDriver/ReflectedBindings.inc)
+按阶段保存资源，在等待事件后复制只读输入，按命令 BO 与 USERPTR 实际范围建立
+Gen2 的 `nm_va`，再调用 `nm_encode`。输出 IOSurface 直接导入。当前通用路径限制为
+32×1×1 计算组、单写目标或 256×256 的至多两个颜色附件，不能据此推断任意 Metal 程序可用。
+
+[反射测试](tests/Reflected.inc) 每轮随机改名六个 MSL 入口，并从系统直接读取
+SkyLight 和 QuartzCore 原版库。测试用标准 Metal API 建立管线和提交，使用
+IOSurface、缓冲区及测试专用的私有 D32 回读校验。门禁要求实际经过两次 CCS0、
+四次 RCS0 通用编码，每次 fence 上限 2 秒。
+
+[联合仿真](tests/Continuous.hpp) 在同一地址空间映射三块 5400 页扫描面和 13 个离散缓冲，
+每次校验 16 个资源句柄，拒绝重复、未知或截断的列表。三块 DPT 轮换 120 帧后睡醒再锁存一帧。
+RCS0、CCS0、BCS0 的硬件令牌与三路 Family2 事件戳分开，测试主动模拟事件写入。
+第 30 帧注入 CCS0 超时，验证隔离、过期完成拒绝、无辜任务重放与其他引擎进度。
+这只覆盖虚拟硬件上的核心逻辑，尚未在真实 Family2 验证事件生成、跨引擎屏障和恢复。
+
+### 2026-12-28 真机回归
+
+现役 IntelXe 8086:7D55 上 37 个已有阶段与新增 reflected 阶段全部通过。
+随机前缀 `xe_26440_8345_`。三缓冲加常量计算 4096/4096，最大误差 0，尾部哨兵未变。
+双纹理融合、双顶点流加双 UBO 和双纹理混合裁剪各 65536/65536。
+双 MRT 的 BGRA8、Tile4 RGB10A2、D32 各 65536/65536。
+SkyLight SimpleColor 和 QuartzCore read_surf 各 65536/65536。
+反射阶段 leaks 为 0，bundle 禁用动态依赖为 0。38 个阶段结束时均与提交前相同，
+`stall:0/2 hang:0/1 missed_irq=0 dispatch_faults=0x20`。粘滞位不能排除同位重触发。
+双 Kext 仅在仿真中通过 ASan + UBSan、TSan 和 leaks，未加载或引导。
+
+## 7D55 双 Kext 接管与中断
 
 **两个预检包都禁止引导。** 默认 START=0 的两个 start 仍直接返回 false。
 START=1 的 [Provider](XeGraphics/hw/Provider.cpp) 在仓内建立启动和电源资源，
@@ -32,7 +64,7 @@ START=1 的 [Provider](XeGraphics/hw/Provider.cpp) 在仓内建立启动和电�
    回交时恢复线性 GOP 并等待 LIVE，失败保留映射。尚未签收无闪屏或连续换面。
 4. Family2 继续负责 Type 5 / 6 / 8 分派与共享内存。依据 25G342 的 Resource2::map
    和 SysMemory::withMemoryDescriptor，核对本驱动创建的完整描述符，逐页用
-   IODMACommand 的设备地址建立 PPGTT。单客户端、单资源、单条时间戳命令经
+   IODMACommand 的设备地址建立 PPGTT。单客户端、最多 32 个资源、单条时间戳命令经
    SubmitArgs 校验、Scheduler 普通优先级、GuC CT、RCS stamp 和 IRQ 退休。
    超时依靠一次性工作循环定时器及 Recovery 隔离，复位未确认时禁止提前释放。
    仍需核实真实任务 VA、Family2 独立事件戳、跨队列关联、扫描面生产者和复位重放。
@@ -53,17 +85,19 @@ START=1 的 [Provider](XeGraphics/hw/Provider.cpp) 在仓内建立启动和电�
 未执行内核 IOKit 匹配、Family2 私有方法或真实固件。PCI / DMA / MSI 接口另有
 [替身测试](tests/binding.cpp)。ASan + UBSan、TSan 和系统 leaks 分开运行。
 
-现役 IntelXe 上 XeMTLDriver 37 段回归中，首次 stress 触发时间戳越界。
+历史 Phase B2 现役 IntelXe 上 XeMTLDriver 37 段回归中，首次 stress 触发时间戳越界。
 [XeTransport](XeMTLDriver/XeTransport.c) 在预测结束时间越界时，使用 Fence 后的
 独立时钟样本反算起止，保留原始 CPU 区间与 GPU tick 差值。复测 37 段通过，
-本次开机 stall、hang、missed_irq、dispatch_faults 增量均为 0。仓库单测 7/7。
+当时开机 stall、hang、missed_irq、dispatch_faults 增量均为 0。仓库单测 7/7。
 旧驱动的这些结果不能签收新驱动或整机 120 Hz。
 
 从仓库根目录运行以下命令。构建默认查找当前或主工作树的本地固件，
 可显式设置 XE_GUC_CSS。固件与生成的数组均不入库。最后两步仅刷新 /tmp 预检包。
 
 ```sh
-XE_METAL_LIVE=1 bash native-kext/scripts/verify_abi_and_build.sh
+./hacktion counters
+# 仅当本次开机已核实 dispatch_faults 为 0x20 时使用以下基线
+NM_EXPECT_DISPATCH_FAULTS=0x20 XE_METAL_LIVE=1 bash native-kext/scripts/verify_abi_and_build.sh
 bash native-kext/scripts/stage_usb_package.sh
 XE_STAGE_ALLOW_START=1 bash native-kext/scripts/stage_usb_package.sh
 ```
@@ -74,8 +108,11 @@ XE_STAGE_ALLOW_START=1 bash native-kext/scripts/stage_usb_package.sh
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。需要匹配的系统、
 KDK、Xcode 命令行工具和 Python 3。产物位于本目录的 `build/`。严禁部署本阶段产物。
 
-还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal`（含 Stage 1.2r，基线 74de590）及
-配套的 `/tmp/mesa-brw-src` 和 `/tmp/mesa-brw-build`。构建读取 Meson 配置和
+还需要 Xcode Metal 工具链、同一工作区只读的 `../native-metal` Gen2。
+优先读取完整的 `/tmp/mesa-brw-{src,build}`，其次读取 `/tmp/native-metal-proto` 下按
+Mesa 提交与补丁摘要匹配的 release 或 validate 产物。缺失时在本工作树的
+`build/` 内独立提取 Mesa f01e9b0、应用仓库补丁并用 Meson 和 Ninja 构建。
+可用 MESA_REPO 指向本地 Git 对象库，以 JOBS 限制并行度。构建读取 Meson 配置和
 NIR 的编译宏，检查 LLVM、SPIR-V Tools 已关闭，Vulkan 和 Gallium 驱动列表为空。
 只链接独立静态库。门禁对 bundle 动态库使用白名单，并检查已链接的编译入口和禁用符号。
 默认离线，构建只读使用 IntelXe 的 xe_drm.h 原型 UAPI，不需要管理员权限或已加载的 Xe 服务。

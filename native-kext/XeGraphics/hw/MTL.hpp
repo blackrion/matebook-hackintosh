@@ -6,8 +6,12 @@ namespace xe::mtl {
 // Offsets relative to that reservation, never absolute GPU addresses.
 enum Slot : unsigned { CSS, CT, ADS, Render, Compute, DPT, StampPage, MediaADS, MediaCT, PowerPages, Count };
 constexpr unsigned page = 4096, contextBytes = 14*page, ringBytes = 4*page;
+// BCS0 uses a two-page context behind the CCS0 allocation in the
+// reserved 128 KiB slot. The two ring heads and tails are independent.
+constexpr unsigned copyOffset=ringBytes+contextBytes, copyBytes=ringBytes+2*page;
 constexpr unsigned dptBytes = 128*60*8, pixelBytes = 90*60*page;
-constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1550000, 0x1551000, 0x2551000, 0x2573000, 0x2577000};
+constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2593000, 0x2597000};
+static_assert(copyOffset+copyBytes<=offset[DPT]-offset[Compute]);
 struct Window {
     volatile uint64_t *gsm;
     uint32_t base, bytes;

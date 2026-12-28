@@ -270,6 +270,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 #include "Wave19.inc"
 #include "Wave20.inc"
 #include "Wave21.inc"
+#include "Reflected.inc"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -280,7 +281,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         char *service = argc == 4 ? argv[3] : NULL;
-        NSArray *stages=@[@"nv12",@"p010",@"column",@"visible",@"graph",@"async",@"offline",@"archive-build",@"archive-check",@"archive",@"ci-chain",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
+        NSArray *stages=@[@"reflected",@"nv12",@"p010",@"column",@"visible",@"graph",@"async",@"offline",@"archive-build",@"archive-check",@"archive",@"ci-chain",@"volume",@"cube",@"arguments",@"sdf",@"constants",@"array",@"indirect",@"heap",@"msaa",@"glass",@"simd16",@"simd32",@"compute",@"tex_blend",@"ubo",@"render",@"tile4",
                            @"hdr",@"atomic",@"quartz",@"ci",@"stress",@"relay",@"mrt",@"slm",@"storage",@"sky"];
         CHECK((argc==3 || service) && [stages containsObject:@(argv[2])]);
         BOOL live = strcmp(argv[2],"offline") && strcmp(argv[2],"archive-build") && strcmp(argv[2],"archive-check");
@@ -289,6 +290,12 @@ int main(int argc, char **argv) {
         id<MTLDevice> d = [(Class<XeDeviceFactory>)bundle.principalClass xeDeviceWithLiveTransport:live];
         CHECK(d);
         id<MTLCommandQueue> q = [d newCommandQueue];
+        if (!strcmp(argv[2],"reflected")) {
+            CHECK(getenv("XE_REFLECT_TAG"));
+            for (unsigned n=0;n<6;n++) @autoreleasepool {
+                CHECK(!reflectedCase(d,q,n,@(getenv("XE_REFLECT_TAG"))));
+            }
+        }
         if (!strcmp(argv[2],"column")) CHECK(!columnTest(d,q));
         if (!strcmp(argv[2],"nv12") || !strcmp(argv[2],"p010"))
             for (int tile=0;tile<2;tile++) CHECK(!videoTest(d,q,!strcmp(argv[2],"p010"),tile));

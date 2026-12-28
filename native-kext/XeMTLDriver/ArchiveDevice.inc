@@ -12,7 +12,7 @@
     if (linked.count) {
         XeMTLFunction *entry=(id)desc.computeFunction;
         if (options || desc.binaryArchives.count || linked.count!=2 ||
-            ![entry isMemberOfClass:XeMTLFunction.class] || ![entry.name isEqual:@"dispatch_visible"] ||
+            ![entry isMemberOfClass:XeMTLFunction.class] || !argAt(&entry->_air,3,NM_ARG_FUNCTION_TABLE,3) ||
             entry.functionType!=MTLFunctionTypeKernel) return archiveMiss(error);
         for (XeMTLFunction *fn in linked)
             if (![fn isMemberOfClass:XeMTLFunction.class] || fn.functionType!=MTLFunctionTypeVisible)
@@ -25,7 +25,7 @@
     }
     NSData *record=lookupArchive(desc.binaryArchives,computeKey((id)desc.computeFunction),self);
     if (record) {
-        id state=loadCompute(record,[desc.computeFunction.name isEqual:@"specialize"]);
+        id state=loadCompute(record,constantABI(&((XeMTLFunction *)desc.computeFunction)->_air));
         return state ?: archiveMiss(error);
     }
     if (options & MTLPipelineOptionFailOnBinaryArchiveMiss) return archiveMiss(error);

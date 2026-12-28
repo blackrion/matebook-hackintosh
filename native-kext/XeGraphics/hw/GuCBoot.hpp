@@ -11,7 +11,8 @@ class GuCBoot {
     XeMMIO io{};
     Allocator memory{};
     Block blocks[Count]{};
-    uint32_t priv=0, upload=0, tail=0;
+    unsigned surfaces=0;
+    uint32_t priv=0, upload=0, tails[3]{};
     uint64_t root=0;
     uint8_t revision=0;
     bool active=false, unsafe=false;
@@ -44,8 +45,14 @@ public:
         return stop();
     }
     bool quarantined() const { return unsafe; }
-    uint32_t scanout() const { return active && !unsafe ? window.address(DPT) : 0; }
+    bool addSurface(Block pixels);
+    uint32_t scanout(unsigned index=0) const {
+        return active && !unsafe && index<surfaces ? window.address(DPT)+index*65536 : 0;
+    }
     Block stamps() const { return blocks[StampPage]; }
-    uint64_t stage(uint64_t pml4, uint64_t token);
+    uint64_t stage(uint64_t pml4,uint64_t token,Recovery::Engine engine=Recovery::RCS0);
+    static constexpr unsigned tokenOffset(Recovery::Engine e) {
+        return e==Recovery::RCS0 ? 64 : 256+64*(unsigned(e)-1);
+    }
 };
 }

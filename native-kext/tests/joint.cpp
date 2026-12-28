@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "Board.hpp"
+#include "Continuous.hpp"
 #include "AuxSim.hpp"
 #include "../XeGraphics/core/Recovery.hpp"
 #include "../XeGraphics/core/SurfaceSessions.hpp"
@@ -54,20 +54,28 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
     memcpy(edid+54,timing,sizeof(timing));
     for (unsigned i=0;i<127;i++) edid[127]-=edid[i];
     SurfaceSessions<std::mutex> surfaces;
-    const auto id=board.boot.scanout();
-    assert(id && gpu.ready());
-    auto producer=surfaces.importSurface(id), ws=surfaces.importSurface(id);
-    assert(producer && ws && producer!=ws && surfaces.refs(id)==2);
+    Continuous display(board,gpu,as);
+    uint64_t writers[3],readers[3];
+    for (unsigned i=0;i<3;i++) {
+        auto id=board.boot.scanout(i);
+        writers[i]=surfaces.importSurface(id);
+        readers[i]=surfaces.importSurface(id);
+        assert(id && writers[i] && readers[i] && surfaces.refs(id)==2);
+    }
     R recovery;
-    auto bad=recovery.open(), good=recovery.open();
+    auto bad=recovery.open(), good=recovery.open(), copy=recovery.open();
     auto guilty=recovery.submit(R::CCS0,bad), replay=recovery.submit(R::CCS0,good);
     auto stale=recovery.head(R::CCS0);
     Scheduler scheduler(admission);
     XeKernelCommand cmd{2,sizeof(cmd),0};
     Scheduler::Job job{};
     assert(scheduler.submitJob(Scheduler::Background,{guilty,2},&cmd,sizeof(cmd)));
+    board.hangCompute=true;
+    assert(board.boot.stage(as.root(),guilty,R::CCS0));
     assert(scheduler.next(job) && job.remaining==1 && gpu.compute.schedule(job.token,30*PanelMode::frameNs));
-    for (unsigned i=1;i<=120;i++) {
+    for (unsigned i=1;i<=121;i++) {
+        unsigned slot=(i-1)%3;
+        auto producer=writers[slot],ws=readers[slot];
         uint64_t now=i*PanelMode::frameNs;
         if (i==5) external.hpd(ExternalPipe::DP,true,now);
         if (i==12) assert(external.settle(now,edid,sizeof(edid),true));
@@ -84,8 +92,11 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
             assert(recovery.acknowledge(R::CCS0,R::Rebinding,ccs.state()==GuCTransport::ready));
             auto ticket=recovery.head(R::CCS0);
             assert(ticket.fence==replay && ticket.epoch!=stale.epoch);
-            assert(ccs.schedule(replay,now+2000) && !ccs.retire(guilty) && ccs.retire(replay));
+            board.hangCompute=false;
+            assert(!display.words[64] && board.boot.stage(as.root(),replay,R::CCS0));
+            assert(ccs.schedule(replay,now+2000) && !ccs.retire(guilty) && ccs.retire(display.words[64]));
             assert(recovery.retire(R::CCS0,ticket));
+            display.signal(1);
         }
         if (i==65) {
             auto epoch=external.epoch();
@@ -94,21 +105,29 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
             assert(!external.complete(epoch,i) && !external.resources());
         }
         if (i==72) assert(external.settle(now,nullptr,0,false));
-        if (i==90) {
+        if (i==121) {
+            assert(as.close(gpu) && as.tables()==1);
             assert(power.setPowerState(P::Blank,link) && screen.dark && !internal.pending());
             assert(power.setPowerState(P::Sleep,link) && gpu.sleep() && !board.boot.scanout());
             assert(!gpu.ready() && as.renew() && gpu.resume(owner.boot,as.root()));
             assert(gpu.guc.receive() && gpu.activate() && gpu.compute.state()==GuCTransport::ready);
             assert(!as.complete(gpu,i-1) && !power.setPowerState(P::On,link) && screen.dark);
-        } else if (i>1) assert(as.renew());
+            display.bind();
+            display.vbl.rebase();
+        }
+        auto transfer=recovery.submit(R::BCS0,copy);
+        assert(transfer && recovery.head(R::BCS0).fence==transfer);
+        assert(board.boot.stage(as.root(),transfer,R::BCS0) && gpu.copy.schedule(transfer,now+1000));
         auto fence=recovery.submit(R::RCS0,good);
         assert(scheduler.submitJob(Scheduler::High,{fence,1},&cmd,sizeof(cmd)));
         assert(scheduler.next(job) && job.token==fence && !job.remaining);
         if (i==1) assert(scheduler.next(job) && job.token==guilty && !job.remaining);
         auto write=surfaces.submit(producer,true);
         assert(write && !surfaces.submit(ws,false));
-        board.regs[0x70040]=0;
-        auto stamp=board.execute(gpu,as,i);
+        auto stamp=display.frame(i);
+        assert(display.words[80]==transfer && gpu.copy.retire(display.words[80]));
+        assert(recovery.retire(R::BCS0,recovery.head(R::BCS0)));
+        display.signal(2);
         assert(recovery.head(R::RCS0).fence==fence && recovery.retire(R::RCS0,recovery.head(R::RCS0)));
         assert(surfaces.retire(producer,write));
         auto read=surfaces.submit(ws,false);
@@ -123,11 +142,14 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         screen.latched=internal.vblank(i,now);
         reader.join();
         assert(screen.latched==i && surfaces.retire(ws,read));
-        if (i==90) assert(power.setPowerState(P::On,link) && power.running() && !screen.dark);
+        if (i==121) assert(power.setPowerState(P::On,link) && power.running() && !screen.dark);
     }
     assert(!internal.pending() && !external.resources() && external.status()==ExternalPipe::Detached);
     assert(!scheduler.next(job) && admission.snapshot().value[Admission::preemptions]==1);
-    assert(surfaces.close(producer,6) && surfaces.close(ws,8) && !surfaces.refs(id));
+    for (unsigned i=0;i<3;i++)
+        assert(surfaces.close(writers[i],6) && surfaces.close(readers[i],8) && !surfaces.refs(board.boot.scanout(i)));
+    assert(display.sequence[0]==121 && display.sequence[1]==1 && display.sequence[2]==121);
+    assert(as.close(gpu) && recovery.close(copy));
     assert(recovery.close(bad) && recovery.close(good) && as.tables()==1);
 }
 
@@ -140,7 +162,7 @@ int main(int argc,char **argv) {
         unsigned expect=i==Counters::hang || i==Counters::reset || i==Counters::banned_clients ? 1 :
                         i==Counters::rc6_transitions || i==Counters::mc6_transitions ? 2 : 0;
         assert(xe.value[i]==expect);
-        assert(fb.value[i]==(i==FbCounters::intervals ? 119u : i==FbCounters::bpc10_active ? 120u : 0u));
+        assert(fb.value[i]==(i==FbCounters::intervals ? 120u : i==FbCounters::bpc10_active ? 121u : 0u));
     }
-    puts("Joint 7D55: 120 frames, HPD, CCS timeout/replay, RCS continuous, AUX wake, 18 counters clean");
+    puts("Joint 7D55: 120 triple-buffer frames + 1 wake, 16 resources, HPD, CCS timeout/replay, RCS IRQ + BCS CT stamp, AUX wake, 18 counters clean");
 }

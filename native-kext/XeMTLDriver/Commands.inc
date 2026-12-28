@@ -171,11 +171,41 @@
 }
 @end
 
-@interface XeEncoder : NSObject
+#include "ReflectedBindings.inc"
+@interface XeEncoder : NSObject {
+@protected
+    XeReflectedBindings *_bound;
+}
 @property (weak) XeMTLCommandBuffer *cb;
 - (BOOL)canEncode;
 @end
 @implementation XeEncoder
+- (void)bindBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o slot:(NSUInteger)i stage:(unsigned)s {
+    if (![self canEncode] || i>=31 || ![b isMemberOfClass:XeMTLBuffer.class] || o%4 || o>=b.length) {
+        self.cb.invalid=YES; return;
+    }
+    _bound->buffers[s][i]=(id)b;
+    _bound->constants[s][i]=nil;
+    _bound->offsets[s][i]=o;
+}
+- (void)bindBytes:(const void *)bytes length:(NSUInteger)n slot:(NSUInteger)i stage:(unsigned)s {
+    if (!_bound || ![self canEncode] || i>=31 || !bytes || !n || n>4096) {
+        self.cb.invalid=YES; return;
+    }
+    _bound->buffers[s][i]=nil;
+    _bound->constants[s][i]=[NSData dataWithBytes:bytes length:n];
+    _bound->offsets[s][i]=0;
+}
+- (void)bindTexture:(id<MTLTexture>)t slot:(NSUInteger)i stage:(unsigned)s {
+    if (!_bound || ![self canEncode] || i>=16 || ![t isMemberOfClass:XeMTLTexture.class])
+        self.cb.invalid=YES;
+    else _bound->textures[s][i]=(id)t;
+}
+- (void)bindSampler:(id<MTLSamplerState>)v slot:(NSUInteger)i stage:(unsigned)s {
+    if (!_bound || ![self canEncode] || i>=16 || ![v isMemberOfClass:XeMTLSamplerState.class])
+        self.cb.invalid=YES;
+    else _bound->samplers[s][i]=(id)v;
+}
 - (BOOL)canEncode {
     if (!_cb || !_cb.active || _cb.operation || _cb.result) {
         _cb.invalid = YES;
@@ -212,7 +242,14 @@
     else
         _slm = n;
 }
+- (void)setBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {
+    [self bindBytes:bytes length:n slot:i stage:2];
+}
+- (void)setSamplerState:(id<MTLSamplerState>)v atIndex:(NSUInteger)i {
+    [self bindSampler:v slot:i stage:2];
+}
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+    if (_bound) return [self bindTexture:t slot:i stage:2];
     if (![self canEncode] || i || ![t isMemberOfClass:XeMTLTexture.class] ||
         !(t.usage & MTLTextureUsageShaderWrite) || t.pixelFormat != MTLPixelFormatBGRA8Unorm)
         self.cb.invalid = YES;
@@ -221,11 +258,15 @@
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)p {
     if ([self canEncode] && [p isMemberOfClass:XeMTLComputePipelineState.class])
+        {
         _state = (XeMTLComputePipelineState *)p;
+        _bound = _state->_generic ? [XeReflectedBindings new] : nil;
+    }
     else
         self.cb.invalid = YES;
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+    if (_bound) return [self bindBuffer:b offset:o slot:i stage:2];
     if (![self canEncode] || i >= 3 || ![b isMemberOfClass:XeMTLBuffer.class] || o % 4 || o >= b.length) {
         self.cb.invalid = YES;
         return;
@@ -247,6 +288,19 @@
     [self dispatchThreadgroups:MTLSizeMake(4,128,4) threadsPerThreadgroup:t];
 }
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
+    if (_bound) {
+        if (![self canEncode] || _slm || _indirect || _table || t.width!=32 || t.height!=1 || t.depth!=1 ||
+            !g.width || !g.height || !g.depth || g.width>65535 || g.height>65535 || g.depth>65535) {
+            self.cb.invalid=YES; return;
+        }
+        _bound->bindings.groups[0]=(unsigned)g.width;
+        _bound->bindings.groups[1]=(unsigned)g.height;
+        _bound->bindings.groups[2]=(unsigned)g.depth;
+        self.cb.operation=^BOOL(const XeTransport *tr) {
+            return [self->_bound execute:self->_state->_generic transport:tr];
+        };
+        return;
+    }
     if (_table || (_state && _state->_entry)) {
         if (![self canEncode] || !_state || _table.pipeline!=_state || _storage || _slm || _indirect) {
             self.cb.invalid=YES;
@@ -442,7 +496,7 @@
          (![b.texture isMemberOfClass:XeMTLTexture.class] ||
           ![z.texture isMemberOfClass:XeMTLTexture.class] ||
           a.texture.pixelFormat != MTLPixelFormatBGRA8Unorm ||
-          !b.texture.iosurface || b.resolveTexture || b.texture.pixelFormat != a.texture.pixelFormat || b.texture.iosurface == a.texture.iosurface ||
+          !b.texture.iosurface || b.resolveTexture || (b.texture.pixelFormat != a.texture.pixelFormat && b.texture.pixelFormat!=MTLPixelFormatRGB10A2Unorm) || b.texture.iosurface == a.texture.iosurface ||
           b.texture.usage != MTLTextureUsageRenderTarget || b.loadAction != MTLLoadActionLoad ||
           b.storeAction != MTLStoreActionStore || b.level || b.slice || b.depthPlane ||
           z.texture.pixelFormat != MTLPixelFormatDepth32Float || z.loadAction != MTLLoadActionClear ||

@@ -7,8 +7,9 @@
 #include "Takeover.hpp"
 namespace xe {
 struct Provider {
-    Block pixels{};
-    IOAccelResource2 *displayResource=nullptr;
+    Block pixels[3]{};
+    IOAccelResource2 *displayResource[3]{};
+    unsigned target=3;
     IOFramebuffer *fb=nullptr;
     IOGraphicsAccelerator2 *gpu=nullptr;
     IORangeAllocator *ranges[2]{};
@@ -21,7 +22,7 @@ struct Provider {
     ~Provider() {
         owner.release();
         for (auto r:ranges) if (r) r->release();
-        delete static_cast<DMAStorage *>(pixels.ref);
+        for (auto &b:pixels) delete static_cast<DMAStorage *>(b.ref);
     }
 };
 #pragma clang diagnostic push
@@ -48,9 +49,11 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     p->memory.provider=pci;
     p->fb=out.display.fb;
     p->gpu=OSDynamicCast(IOGraphicsAccelerator2,client);
-    p->pixels=DMAStorage::allocate(mtl::pixelBytes);
-    if (!p->gpu || !p->pixels.ref) { delete p; return false; }
-    __builtin_memset(p->pixels.cpu,0,mtl::pixelBytes);
+    for (auto &b:p->pixels) {
+        b=DMAStorage::allocate(mtl::pixelBytes);
+        if (!p->gpu || !b.ref) { delete p; return false; }
+        __builtin_memset(b.cpu,0,mtl::pixelBytes);
+    }
     for (unsigned i=0;i<2;++i) {
         auto r=IORangeAllocator::withRange(0,4096,16,IORangeAllocator::kLocking);
         if (!r) { delete p; return false; }
@@ -71,8 +74,9 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         return static_cast<PCIBinding *>(ctx)->bar2->getLength();
     },[](void *) { /* PCIBinding outlives ReservationOwner. */ }};
     if (!p->owner.XeReserveMTL7D55V1(bars,p->memory.allocator(),pci->configRead32(kIOPCIConfigVendorID),
-            command,layout.window.base,layout.window.bytes,p->pixels,css,sizeof(css)) ||
+            command,layout.window.base,layout.window.bytes,p->pixels[0],css,sizeof(css)) ||
         !p->owner.XeAcquireMTL7D55V1(pci->configRead8(8),out.image) ||
+        !p->owner.boot.addSurface(p->pixels[1]) || !p->owner.boot.addSurface(p->pixels[2]) ||
         !p->owner.boot.protect(snapshot) || !p->owner.boot.power(out.power)) { delete p; return false; }
     auto &family=out.family;
     family.ctx=p;
@@ -82,8 +86,10 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         auto &p=Provider::get(b);
         auto deadline=p.owner.boot.stage(root,token);
         // A timestamp for an unrelated compute buffer never authorizes a flip.
-        auto pixels=static_cast<DMAStorage *>(p.pixels.ref)->buffer;
-        __atomic_store_n(&p.staged,deadline && backing==pixels?token:0,__ATOMIC_RELEASE);
+        unsigned i=0;
+        while (i<3 && static_cast<DMAStorage *>(p.pixels[i].ref)->buffer!=backing) ++i;
+        __atomic_store_n(&p.target,i,__ATOMIC_RELEASE);
+        __atomic_store_n(&p.staged,deadline && i<3 ? token:0,__ATOMIC_RELEASE);
         return deadline;
     };
     // 25G342 Resource2::map publishes the selected IOAccelMemory at +0x70.
@@ -107,22 +113,29 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     };
     family.framebuffer=[](void *ctx,IOFramebuffer *fb,IOAccelResource2 *r)->IOAccelSysMemory * {
         auto &p=Provider::get(ctx);
-        if (!r || fb!=p.fb || p.displayResource) return nullptr;
-        auto buffer=static_cast<DMAStorage *>(p.pixels.ref)->buffer;
+        if (!r || fb!=p.fb) return nullptr;
+        unsigned i=0;
+        while (i<3 && p.displayResource[i]) ++i;
+        if (i==3) return nullptr;
+        auto buffer=static_cast<DMAStorage *>(p.pixels[i].ref)->buffer;
         auto sys=IOAccelSysMemory::withMemoryDescriptor(p.gpu,r,buffer);
-        if (sys) p.displayResource=r;
+        if (sys) p.displayResource[i]=r;
         return sys;
     };
     family.destroy=[](void *ctx,IOFramebuffer *fb,IOAccelResource2 *r){
         auto &p=Provider::get(ctx);
-        if (p.fb==fb && p.displayResource==r) p.displayResource=nullptr;
+        if (p.fb==fb) for (auto &item:p.displayResource) if (item==r) item=nullptr;
     };
     family.mode=[](void *ctx,bool on){ __atomic_store_n(&Provider::get(ctx).enabled,on,__ATOMIC_RELEASE); };
     family.decode=[](void *ctx,IOAccelDisplayPipeTransaction2 *t,void *r,Flip &f){
         auto &p=Provider::get(ctx);
-        if (!t || !r || p.displayResource!=r || !__atomic_load_n(&p.enabled,__ATOMIC_ACQUIRE)) return false;
+        if (!t || !r || !__atomic_load_n(&p.enabled,__ATOMIC_ACQUIRE)) return false;
         f.fence=__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE);
-        return f.fence && f.fence>__atomic_load_n(&p.retired,__ATOMIC_ACQUIRE);
+        auto i=__atomic_load_n(&p.target,__ATOMIC_ACQUIRE);
+        if (i>=3 || p.displayResource[i]!=r) return false;
+        f.ggtt=p.owner.boot.scanout(i);
+        return f.ggtt && f.fence && f.fence>__atomic_load_n(&p.retired,__ATOMIC_ACQUIRE) &&
+               f.fence==__atomic_load_n(&p.staged,__ATOMIC_ACQUIRE);
     };
     out.ranges[0]=p->ranges[0];
     out.ranges[1]=p->ranges[1];

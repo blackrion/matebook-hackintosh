@@ -73,7 +73,30 @@ static kern_return_t notify(mach_port_t port, uint32_t sel, mach_port_t wake, ui
     return step('T');
 }
 
+static void batches(void) {
+    XeBatchBlock block={0};
+    XeKernelCommand cmd={0};
+    XeChannel ch={.memory={(uintptr_t)&cmd,sizeof(cmd),5},.second={(uintptr_t)&block,sizeof(block),6}};
+    XeSubmitArgs args;
+    XeBatch copy;
+    uint32_t ids[XeMaxResources];
+    for (unsigned i=0;i<XeMaxResources;i++) ids[i]=100+i;
+    for (unsigned i=1;i<=XeMaxResources;i++) {
+        assert(!xeEncodeBatch(&ch,ids,i,&args));
+        assert(xeSnapshotBatch(&args,sizeof(args),5,6,&cmd,sizeof(cmd),&block,sizeof(block),&copy));
+        assert(copy.count==i && !memcmp(ids,copy.ids,i*sizeof(*ids)));
+    }
+    assert(xeEncodeBatch(&ch,ids,33,&args)==kIOReturnBadArgument);
+    ids[15]=ids[0];
+    assert(xeEncodeBatch(&ch,ids,16,&args)==kIOReturnBadArgument && block.resources==32);
+    ch.second.bytes--;
+    assert(xeEncodeBatch(&ch,ids,32,&args)==kIOReturnBadArgument);
+    block.group[5].opaque[61]=1;
+    assert(!xeSnapshotBatch(&args,sizeof(args),5,6,&cmd,sizeof(cmd),&block,sizeof(block),&copy));
+}
+
 int main(void) {
+    batches();
     XeIO io = {openPort, method, closePort, NULL};
     XeIdentity id;
     XePacket p = {&input,4,&output,4,NULL,decode,waitDone,50,NULL};

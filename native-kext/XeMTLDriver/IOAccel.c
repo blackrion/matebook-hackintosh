@@ -112,14 +112,29 @@ kern_return_t xeEncodeSegment(uint32_t handle, XeSegment *segment) {
 _Static_assert(sizeof(XeSegmentBlock) == 128 && offsetof(XeSegmentBlock, list) == 16, "block");
 kern_return_t xeEncodeSubmit(const XeChannel *channel, const XeSegment *s, XeSubmitArgs *out) {
     if (!channel || !out || !xeParseSegment(s, sizeof(*s))) return kIOReturnBadArgument;
-    XeShmem a = channel->memory, b = channel->second;
-    XeSubmitArgs args = {0, 1, {a.id, b.id, {0,0}}};
-    if (!xeValidSubmit(&args, sizeof(args), a.id, b.id) || !a.address || !b.address ||
-        a.address == b.address || a.bytes < sizeof(s->command) || b.bytes < sizeof(XeSegmentBlock))
+    return xeEncodeBatch(channel,s->list.ids,1,out);
+}
+
+_Static_assert(sizeof(XeResourceGroup)==88 && offsetof(XeBatchBlock,group)==40,"Family2 resource groups");
+kern_return_t xeEncodeBatch(const XeChannel *channel,const uint32_t *handles,unsigned count,XeSubmitArgs *out) {
+    if (!channel || !handles || !out || !count || count>XeMaxResources) return kIOReturnBadArgument;
+    XeShmem a=channel->memory,b=channel->second;
+    XeSubmitArgs args={0,1,{a.id,b.id,{0,0}}};
+    XeKernelCommand cmd={2,sizeof(cmd),0};
+    XeBatchBlock block={.count=1,.end=sizeof(cmd),.resources=count,.groups=(count+5)/6};
+    size_t length=offsetof(XeBatchBlock,group)+block.groups*sizeof(XeResourceGroup);
+    if (!a.address || !b.address || a.bytes<sizeof(cmd) || b.bytes<length ||
+        a.address>UINTPTR_MAX-sizeof(cmd) || b.address>UINTPTR_MAX-length ||
+        (a.address<b.address+length && b.address<a.address+sizeof(cmd))) return kIOReturnBadArgument;
+    for (unsigned i=0;i<count;i++) {
+        XeResourceGroup *group=block.group+i/6;
+        group->ids[group->used++]=handles[i];
+    }
+    XeBatch checked;
+    if (!xeSnapshotBatch(&args,sizeof(args),a.id,b.id,&cmd,sizeof(cmd),&block,length,&checked))
         return kIOReturnBadArgument;
-    XeSegmentBlock block = {.count=1, .list=s->list};
-    __builtin_memcpy((void *)(uintptr_t)a.address, &s->command, sizeof(s->command));
-    __builtin_memcpy((void *)(uintptr_t)b.address, &block, sizeof(block));
-    *out = args;
+    __builtin_memcpy((void *)(uintptr_t)a.address,&cmd,sizeof(cmd));
+    __builtin_memcpy((void *)(uintptr_t)b.address,&block,length);
+    *out=args;
     return KERN_SUCCESS;
 }

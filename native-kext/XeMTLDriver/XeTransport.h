@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "IOAccel.h"
+#include "xe_submit/generic_encoder.h"
 #include "compiler/air_to_intel.h"
 #include "compiler/air_render.h"
 
@@ -48,7 +49,9 @@ typedef struct {
     size_t length, offset;
 } XeBinding;
 
+enum { XeBase=0xfe0000, XeData=0x6000, XeDepth=0x20000, XeRT=0xe0000, XePlane=256*256*4 };
 typedef struct {
+    bool (*generic)(const nm_pipeline *, const nm_bindings *, const void *, const XeBinding *, unsigned, void *);
     bool (*blit)(XeBinding, XeBinding, unsigned rows, bool srcTile, bool dstTile);
     bool (*available)(void);
     bool (*convert)(const nm_intel_cs_binary_t *, XeBinding, XeBinding, unsigned pitch);

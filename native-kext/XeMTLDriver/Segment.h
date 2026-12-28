@@ -76,3 +76,53 @@ static inline int xeSnapshotSubmit(const void *args, size_t bytes, uint32_t a, u
     __builtin_memcpy(&out->command, first, sizeof(out->command));
     return xeParseSegment(out, sizeof(*out)) != 0;
 }
+
+// The two shmem objects remain a single SubmitItem. The second page
+// carries one list header followed by ceil(resources/6) groups.
+enum { XeMaxResources=32, XeMaxGroups=(XeMaxResources+5)/6 };
+typedef struct {
+    uint32_t ids[6];
+    uint8_t opaque[62];
+    uint16_t used;
+} XeResourceGroup;
+typedef struct {
+    uint64_t tag;
+    uint32_t count, block;
+    uint64_t listTag;
+    uint32_t begin, end, resources, groups;
+    XeResourceGroup group[XeMaxGroups];
+} XeBatchBlock;
+typedef struct {
+    XeKernelCommand command;
+    uint32_t count, ids[XeMaxResources];
+} XeBatch;
+static inline int xeSnapshotBatch(const void *args,size_t bytes,uint32_t a,uint32_t b,
+                                  const void *first,size_t n,const void *second,size_t m,
+                                  XeBatch *out) {
+    if (!a || !b || !xeValidSubmit(args,bytes,a,b) || !first || !second || !out ||
+        n<sizeof(XeKernelCommand) || m<sizeof(XeSegmentBlock)) return 0;
+    XeBatchBlock block={};
+    __builtin_memcpy(&block,second,m<sizeof(block) ? m : sizeof(block));
+    if (block.tag || block.count!=1 || block.block || block.listTag || block.begin ||
+        block.end!=sizeof(XeKernelCommand) || !block.resources || block.resources>XeMaxResources ||
+        block.groups!=(block.resources+5)/6 ||
+        m<offsetof(XeBatchBlock,group)+block.groups*sizeof(XeResourceGroup)) return 0;
+    XeBatch batch={};
+    __builtin_memcpy(&batch.command,first,sizeof(batch.command));
+    if (batch.command.opcode!=2 || batch.command.bytes!=sizeof(batch.command) || batch.command.timestamp) return 0;
+    for (unsigned i=0;i<block.groups;i++) {
+        const XeResourceGroup *g=block.group+i;
+        unsigned remaining=block.resources-batch.count;
+        if (g->used!=(remaining>6 ? 6 : remaining)) return 0;
+        for (unsigned j=0;j<sizeof(g->opaque);j++) if (g->opaque[j]) return 0;
+        for (unsigned j=0;j<6;j++) {
+            uint32_t id=g->ids[j];
+            if (j>=g->used) { if (id) return 0; continue; }
+            if (!id) return 0;
+            for (unsigned k=0;k<batch.count;k++) if (batch.ids[k]==id) return 0;
+            batch.ids[batch.count++]=id;
+        }
+    }
+    *out=batch;
+    return 1;
+}

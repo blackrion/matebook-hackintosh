@@ -98,13 +98,11 @@ static BOOL argumentLayout(const nm_air_module_t *m) {
 @implementation XeMTLFunction {
 @public
     nm_air_module_t _air;
-    BOOL _system;
-    uint8_t _video;
     NSData *_bitcode, *_key, *_values;
     nm_specialization _spec;
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)i {
-    return !i && [self.name isEqual:@"arg_scale"] && argumentLayout(&_air) ? makeEncoder() : nil;
+    return !i && argumentLayout(&_air) ? makeEncoder() : nil;
 }
 - (void)dealloc { nm_air_module_dispose(&_air); }
 - (NSString *)name { return @(_air.kernel_name); }
@@ -133,10 +131,26 @@ static NSData *digest(NSData *data) {
 #include "Constants.inc"
 @implementation XeMTLLibrary {
 @public
-    NSDictionary<NSString *, id<MTLFunction>> *_entries;
+    NSDictionary<NSString *, NSNumber *> *_entries;
+    dispatch_data_t _image;
+    nm_metallib_t _lib;
+}
+- (void)dealloc {
+    nm_metallib_dispose(&_lib);
 }
 - (NSArray<NSString *> *)functionNames { return _entries.allKeys; }
-- (id<MTLFunction>)newFunctionWithName:(NSString *)name { return name ? _entries[name] : nil; }
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name {
+    NSNumber *index=name ? _entries[name] : nil;
+    if (!index) return nil;
+    const nm_metallib_fn_t *f=_lib.functions+index.unsignedIntegerValue;
+    XeMTLFunction *fn=[XeMTLFunction new];
+    char msg[512]={0};
+    fn->_bitcode=[NSData dataWithBytes:f->bitcode length:f->bitcode_size];
+    if (!nm_air_bc_decode(fn->_bitcode.bytes,fn->_bitcode.length,f->name,&fn->_air,msg,sizeof(msg)) ||
+        fn->_air.stage!=f->stage) return nil;
+    fn->_key=digest(fn->_bitcode);
+    return (id)fn;
+}
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values
                                 error:(NSError **)error {
     XeMTLFunction *fn = specialize((id)[self newFunctionWithName:name],values);
@@ -156,6 +170,7 @@ static NSData *digest(NSData *data) {
     NSUInteger _width;
     uint8_t _layers;
     BOOL _lu, _arguments, _array, _atomic, _ciBuffer, _ci, _mps;
+    nm_pipeline *_generic;
     nm_intel_cs_binary_t *_kernel;
     XeMTLFunction *_entry;
     NSArray *_targets;
@@ -177,6 +192,7 @@ static NSData *digest(NSData *data) {
     return [self newVisibleFunctionTableWithDescriptor:d];
 }
 - (void)dealloc {
+    if (_generic) { nm_pipeline_free(_generic); free(_generic); }
     if (_kernel) { nm_intel_cs_binary_dispose(_kernel); free(_kernel); }
 }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
@@ -208,6 +224,9 @@ static XeMTLComputePipelineState *linkVisible(XeMTLFunction *entry, XeMTLFunctio
 @public
     NSData *_vertex, *_fragment;
     NSUInteger _fsWidth;
+    nm_pipeline *_generic;
+    BOOL _blend;
+    MTLPixelFormat _secondFormat;
     nm_render_program *_program, *_resolve;
     MTLPixelFormat _format;
     NSData *_storage, *_archiveKey;
@@ -217,6 +236,7 @@ static XeMTLComputePipelineState *linkVisible(XeMTLFunction *entry, XeMTLFunctio
     BOOL _graph, _analytic, _array, _uniforms, _sky, _mrt, _stencil, _maskWrite, _hdr, _quartz;
 }
 - (void)dealloc {
+    if (_generic) { nm_pipeline_free(_generic); free(_generic); }
     if (_resolve) { nm_render_dispose(_resolve); free(_resolve); }
     free(_dev);
     if (_program) { nm_render_dispose(_program); free(_program); }
@@ -233,11 +253,11 @@ static XeMTLComputePipelineState *linkVisible(XeMTLFunction *entry, XeMTLFunctio
 
 // Xcode emits contiguous, 16-byte padded Darwin wrappers. Verify the
 // metallib HASH over each complete wrapper before decoding borrowed AIR.
-static BOOL validSlices(const uint8_t *bytes, size_t length, const nm_metallib_t *lib, BOOL apple) {
+static BOOL validSlices(const uint8_t *bytes, size_t length, const nm_metallib_t *lib) {
     uint64_t offset, size;
     memcpy(&offset, bytes + 72, 8);
     memcpy(&size, bytes + 80, 8);
-    if (offset > length || size > length - offset || (!apple && size != length - offset)) return NO;
+    if (offset > length || size > length - offset) return NO;
     for (size_t i = 0; i < lib->function_count; ++i) {
         const nm_metallib_fn_t *fn = &lib->functions[i];
         if (size < 20 || fn->bitcode != bytes + offset + 20 || fn->bitcode_size > size - 20)
@@ -259,9 +279,11 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     return nil;
 }
 
+#include "Layout.inc"
 #include "Archive.inc"
 #include "Commands.inc"
 
+#include "ReflectedPipeline.inc"
 @implementation XeMTLDevice
 #include "ArchiveDevice.inc"
 #include "Async.inc"
@@ -310,63 +332,27 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         memcpy(&offset, (const char *)bytes + 24, 8);
     }
     NSMutableDictionary *entries = [NSMutableDictionary dictionary];
-    // 25G342 SkyLight carries an additional NAME/debug section after AIR.
-    // Admit only the exact system image here. Still verify all 31 slice hashes.
-    static const uint8_t skyHash[] = {
-        0x82,0xc3,0x92,0x11,0xaa,0xf9,0x13,0x62,0x3f,0x4c,0xb0,0x53,0x7f,0x55,0x07,0x80,
-        0xfe,0x96,0x3b,0x34,0xc1,0xc0,0x5b,0x77,0x9b,0x9f,0xff,0x17,0xd2,0x23,0x8f,0x61};
-    unsigned char hash[32];
-    BOOL apple = mapped && length==557392 && CC_SHA256(bytes,(CC_LONG)length,hash) &&
-                 !memcmp(hash,skyHash,sizeof(hash));
-    // Only the pinned 25G342 system images may use the direct AIR reader.
-    BOOL quartz = length == 160153248, ci = length == 388588;
-    BOOL mps = length == 27828596;
-    BOOL matrix = length == 3715112;
-    unsigned video = 0;
-    if (mapped && length <= UINT32_MAX) {
-        static const char *const hashes[] = {
-#include "yuv_hashes.inc"
-        };
-        char hex[65];
-        CC_SHA256(bytes,(CC_LONG)length,hash);
-        for (unsigned i=0;i<32;i++) snprintf(hex+2*i,3,"%02x",hash[i]);
-        for (unsigned i=0;i<2;i++) if (!strcmp(hex,hashes[i])) video=i+1;
-        matrix = matrix && !strcmp(hex,"fe7a0926935550242c73aa54686e4ab632d3cbca549365839803b1a880433dfc");
-        quartz = quartz && !strcmp(hex,"923c8abd7fb5c8c4c875736175933e3237a9831ab1bba9b9b6d8c07e32e93d37");
-        mps = mps && !strcmp(hex,"6b1262d2f465b27faec866cf3ff57cf04aa8efef544154cfcd09f9b3dffbbdc2");
-        ci = ci && !strcmp(hex,"6c3f4e298a40cf0c842a90a6047c7ddb5098fde06ff57483a40cf21454dc9132");
-    }
-    BOOL ok = (quartz || ci || mps || matrix) ? direct(bytes,length,&lib) : mapped && declared == length && nm_metallib_parse(bytes, length, &lib, msg, sizeof(msg));
-    if (ok && !quartz && !ci && !mps && !matrix) {
+    BOOL fat=mapped && length>=8 && be32(bytes)==0xcafebabe;
+    BOOL ok=fat ? direct(bytes,length,&lib) :
+        mapped && length>=88 && declared==length && offset<=length-4 &&
+        nm_metallib_parse(bytes,length,&lib,msg,sizeof(msg));
+    if (ok && !fat) {
         uint32_t count;
-        memcpy(&count, (const char *)bytes + offset, 4);
-        ok = count == lib.function_count && validSlices(bytes, length, &lib, apple);
+        memcpy(&count,(const char *)bytes+offset,4);
+        ok=count==lib.function_count && validSlices(bytes,length,&lib);
     }
-    for (size_t i = 0; ok && i < lib.function_count; ++i) {
-        const nm_metallib_fn_t *f = &lib.functions[i];
-        NSString *name = @(f->name);
-        if (apple && ![name isEqual:@"SimpleVertex"] && ![name isEqual:@"SimpleTextureFragment"]) continue;
-        if (quartz && ![name isEqual:@"read_surf_vert"] && ![name isEqual:@"read_surf_frag"] &&
-            ![name isEqual:@"glass_background_no_bleed_lph"] && ![name isEqual:@"glass_background_sdf_lph"]) continue;
-        if (matrix && ![name isEqual:@"MPSMatrixLUColumnScale"]) continue;
-        if (mps && ![name isEqual:@"batchNormSimpleBufferCopy"] && ![name isEqual:@"batchNormSimpleBufferFillFloat"]) continue;
-        if (ci && ![name isEqual:@"convert_rgb8_to_rgba8_texture"] && ![name isEqual:@"convert_rgb8_to_rgba8_buffer"]) continue;
-        XeMTLFunction *fn = [XeMTLFunction new];
-        if (fn) fn->_system = quartz || ci || mps || matrix;
-        ok = name.length && !entries[name] && (f->stage <= NM_AIR_STAGE_KERNEL || f->stage == NM_AIR_STAGE_UNKNOWN) && fn &&
-             nm_air_bc_decode(f->bitcode, f->bitcode_size, f->name, &fn->_air, msg, sizeof(msg)) &&
-             fn->_air.stage == f->stage;
-        if (ok) {
-            fn->_video = video;
-            fn->_bitcode = [NSData dataWithBytes:f->bitcode length:f->bitcode_size];
-            fn->_key = digest(fn->_bitcode);
-            entries[name] = fn;
-        }
+    // Index the direct AIR slice only. Unrelated framework entries may use
+    // instructions unsupported by this compiler. Decode on function lookup.
+    for (size_t i=0;ok && i<lib.function_count;i++) {
+        NSString *name=[NSString stringWithUTF8String:lib.functions[i].name];
+        ok=name.length && !entries[name];
+        if (ok) entries[name]=@(i);
     }
-    nm_metallib_dispose(&lib);
+    if (!ok) nm_metallib_dispose(&lib);
     if (!ok) return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure,
                          *msg ? ([NSString stringWithUTF8String:msg] ?: @"Invalid AIR") : @"Invalid metallib entry");
     XeMTLLibrary *library = [XeMTLLibrary new];
+    library->_image=mapped; library->_lib=lib;
     library->_entries = [entries copy];
     return library;
 }
@@ -380,14 +366,33 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Expected Xe kernel");
     nm_metallib_fn_t input = {.stage=NM_AIR_STAGE_KERNEL, .name=kernel->_air.kernel_name,
         .bitcode=kernel->_bitcode.bytes, .bitcode_size=kernel->_bitcode.length};
-    unsigned layers=[fn.name isEqual:@"cube_write"] ? 6 : [fn.name isEqual:@"volume_write"] ? 8 : 0;
-    BOOL array=layers || [fn.name isEqual:@"array_write"];
-    BOOL arguments=[fn.name isEqual:@"arg_scale"] && argumentLayout(&kernel->_air);
-    BOOL fc=[fn.name isEqual:@"specialize"] && kernel->_air.specialization;
-    BOOL storage=array || [fn.name isEqual:@"write_2d"], reduce=[fn.name isEqual:@"slm_reduce"];
-    BOOL ci=kernel->_system && [fn.name isEqual:@"convert_rgb8_to_rgba8_texture"];
-    BOOL ciBuffer=kernel->_system && [fn.name isEqual:@"convert_rgb8_to_rgba8_buffer"];
-    BOOL atomic=[fn.name isEqual:@"atomic_hist"];
+    const nm_air_module_t *m=&kernel->_air;
+    BOOL storage=m->arg_count==2 && argAt(m,0,NM_ARG_TEXTURE,0) && m->args[0].writable &&
+        argAt(m,1,NM_ARG_THREAD_POSITION_IN_GRID,0);
+    unsigned dimension=storage ? m->args[0].dimension : NM_UNKNOWN;
+    unsigned layers=dimension==NM_CUBE ? 6 : dimension==NM_3D ? 8 : 0;
+    BOOL array=layers || dimension==NM_ARRAY;
+    BOOL arguments=argumentLayout(m), fc=constantABI(m);
+    BOOL sparse=bufferAt(m,0,0,4,NO) && bufferAt(m,1,2,4,YES);
+    BOOL reduce=sparse && m->arg_count==4 && argAt(m,2,NM_ARG_THREAD_POSITION_IN_THREADGROUP,0) &&
+        argAt(m,3,NM_ARG_THREADGROUP_POSITION_IN_GRID,0);
+    BOOL atomic=sparse && m->arg_count==3 && argAt(m,2,NM_ARG_THREAD_POSITION_IN_GRID,0);
+    BOOL grid=m->arg_count==4 && argAt(m,3,NM_ARG_THREAD_POSITION_IN_GRID,0);
+    BOOL convert=grid && bufferAt(m,0,0,12,NO) && bufferAt(m,1,1,16,YES);
+    BOOL ci=convert && argAt(m,2,NM_ARG_TEXTURE,0) && m->args[2].writable;
+    BOOL ciBuffer=convert && bufferAt(m,2,2,16,YES);
+    BOOL inPlace=grid && bufferAt(m,0,0,4,YES) && bufferAt(m,1,1,4,NO);
+    BOOL lu=inPlace && bufferAt(m,2,2,12,NO), mps=inPlace && bufferAt(m,2,2,2,NO);
+    BOOL fixed=arguments || fc || reduce || storage || ci || ciBuffer || atomic || lu || mps || vectorABI(m);
+    if (!fixed) {
+        XeMTLComputePipelineState *state=[XeMTLComputePipelineState new];
+        nm_pipeline *p=state->_generic=calloc(1,sizeof(*p));
+        if (!p || nm_link(p,&kernel->_air,NULL,NULL,false,false,32)!=NM_OK)
+            return fail(error,MTLLibraryErrorDomain,MTLLibraryErrorCompileFailure,@"Unsupported reflected compute pipeline");
+        state->_width=p->reflection.simd;
+        state->_code=[NSData dataWithBytes:p->cs.binary length:p->cs.binary_size];
+        return state;
+    }
     unsigned width=(storage || ci || ciBuffer || fc)?32:64;
     nm_isa_source source;
     if (!(computeCache ? nm_isa_get_specialized(kernel->_air.specialization,computeCache,&input,width,&bin,&source,msg,sizeof(msg)) :
@@ -402,10 +407,8 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_atomic = atomic;
     state->_array = array; state->_layers=layers; state->_arguments=arguments;
     state->_ci = ci; state->_ciBuffer = ciBuffer;
-    state->_lu = kernel->_system && [fn.name isEqual:@"MPSMatrixLUColumnScale"];
-    state->_mps = kernel->_system && ([fn.name isEqual:@"batchNormSimpleBufferCopy"] || [fn.name isEqual:@"batchNormSimpleBufferFillFloat"]);
-    if ((arguments || fc || [fn.name isEqual:@"simdgroup_ops"] || [fn.name isEqual:@"vec_add"] || reduce || storage || ci || ciBuffer || atomic || state->_mps || state->_lu) &&
-        (reduce ? bin.shared_bytes==256 && bin.uses_barrier && bin.threads_per_tg>=2 :
+    state->_lu=lu; state->_mps=mps;
+    if ((reduce ? bin.shared_bytes==256 && bin.uses_barrier && bin.threads_per_tg>=2 :
                   !bin.shared_bytes && !bin.uses_barrier) && bin.num_buffers==(storage?0u:ci?2u:(fc || arguments)?1u:3u) && (state->_kernel = malloc(sizeof(bin))))
         *state->_kernel = bin;
     else nm_intel_cs_binary_dispose(&bin);
@@ -423,32 +426,50 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
         return fail(error, MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, @"Expected vertex + fragment");
     MTLRenderPipelineColorAttachmentDescriptor *a = desc.colorAttachments[0];
     BOOL blend = a.blendingEnabled;
-    unsigned video=vs->_video;
-    if (video!=fs->_video || (video && (blend || ![vs.name isEqual:@"yuv_vs"] ||
-        ![fs.name isEqual:@"yuv_fs"] || (a.pixelFormat!=MTLPixelFormatBGRA8Unorm &&
-        a.pixelFormat!=MTLPixelFormatRGB10A2Unorm)))) return nil;
-    BOOL hdr=[vs.name isEqual:@"hdr_vs"] && [fs.name isEqual:@"hdr_fs"];
-    BOOL quartz=vs->_system && fs->_system && [vs.name isEqual:@"read_surf_vert"] && [fs.name isEqual:@"read_surf_frag"];
+    const nm_air_module_t *v=&vs->_air,*f=&fs->_air;
+    BOOL attributes=NO;
+    for (unsigned i=0;i<16;i++) attributes|=desc.vertexDescriptor.attributes[i].format!=MTLVertexFormatInvalid;
+    BOOL vertexID=v->arg_count==1 && argAt(v,0,NM_ARG_VERTEX_ID,0);
+    BOOL position=argAt(f,0,NM_ARG_POSITION,0);
+    BOOL pair=vertexID && position && v->varying_count==2 && argAt(f,3,NM_ARG_TEXTURE,0) &&
+        argAt(f,4,NM_ARG_SAMPLER,0) && f->arg_count==5;
+    BOOL uniforms=v->arg_count==2 && bufferAt(v,1,0,32,NO) && f->arg_count==6 &&
+        bufferAt(f,5,1,16,NO) && argAt(f,3,NM_ARG_TEXTURE,0);
+    BOOL triangle=vertexID && !v->varying_count && position && f->arg_count==1;
+    BOOL video=vertexID && position && f->arg_count==4 && argAt(f,1,NM_ARG_TEXTURE,0) &&
+        argAt(f,2,NM_ARG_TEXTURE,1) && argAt(f,3,NM_ARG_SAMPLER,0);
+    BOOL sample=vertexID && position && f->arg_count==3 && argAt(f,1,NM_ARG_TEXTURE,0) &&
+        argAt(f,2,NM_ARG_SAMPLER,0);
+    unsigned dimension=sample ? f->args[1].dimension : NM_UNKNOWN;
+    BOOL hdr=sample && a.pixelFormat==MTLPixelFormatRGBA16Float;
+    BOOL quartz=vertexID && position && blend && f->arg_count==3 &&
+        bufferAt(f,1,0,4,NO) && argAt(f,2,NM_ARG_TEXTURE,0);
+    unsigned layers=dimension==NM_CUBE ? 6 : dimension==NM_3D ? 8 : 0;
+    BOOL array=layers || dimension==NM_ARRAY;
+    BOOL edge=vertexID && !f->arg_count && !desc.stencilAttachmentPixelFormat;
+    BOOL analytic=argAt(f,3,NM_ARG_TEXTURE,3) && bufferAt(f,4,1,272,NO);
+    BOOL glass=analytic || (argAt(f,3,NM_ARG_TEXTURE,3) && argAt(f,4,NM_ARG_TEXTURE,4) && bufferAt(f,5,1,224,NO));
+    BOOL sky=argAt(v,0,NM_ARG_ATTRIBUTE,0) && bufferAt(v,2,1,64,NO) &&
+        f->arg_count==4 && argAt(f,2,NM_ARG_TEXTURE,0) && argAt(f,3,NM_ARG_SAMPLER,0);
+    BOOL stencil=desc.stencilAttachmentPixelFormat==MTLPixelFormatStencil8;
+    BOOL mrt=f->color_count==2 && argAt(v,1,NM_ARG_INSTANCE_ID,0);
+    if (attributes || !(pair || uniforms || triangle || video || hdr || quartz || array ||
+                        edge || glass || sky || stencil || mrt)) {
+        if (strict || desc.binaryArchives.count) return archiveMiss(error);
+        return reflectedRender(desc,vs,fs,error);
+    }
+    if (video && (blend || (a.pixelFormat!=MTLPixelFormatBGRA8Unorm &&
+        a.pixelFormat!=MTLPixelFormatRGB10A2Unorm))) return nil;
     if ((hdr != (a.pixelFormat==MTLPixelFormatRGBA16Float)) || (hdr && blend) ||
-        (quartz && (!blend || a.pixelFormat!=MTLPixelFormatBGRA8Unorm))) return nil;
-    unsigned layers=[vs.name isEqual:@"quad_vs"] ?
-        ([fs.name isEqual:@"cube_fs"] ? 6 : [fs.name isEqual:@"volume_fs"] ? 8 : 0) : 0;
-    BOOL array = layers || ([vs.name isEqual:@"array_vs"] && [fs.name isEqual:@"array_fs"]);
+        (quartz && a.pixelFormat!=MTLPixelFormatBGRA8Unorm)) return nil;
     if (array && ((!layers && !fs->_air.specialization) || blend || a.pixelFormat!=MTLPixelFormatBGRA8Unorm)) return nil;
-    BOOL edge = [vs.name isEqual:@"edge_vs"] && [fs.name isEqual:@"edge_fs"];
-    BOOL analytic=fs->_system && [vs.name isEqual:@"sdf_vs"] && [fs.name isEqual:@"glass_background_sdf_lph"];
-    BOOL glass = analytic || (fs->_system && [vs.name isEqual:@"glass_vs"] &&
-                 [fs.name isEqual:@"glass_background_no_bleed_lph"]);
     if (desc.rasterSampleCount != (edge ? 4u : 1u) ||
         ((edge || glass) && (blend || a.pixelFormat != MTLPixelFormatBGRA8Unorm ||
          a.writeMask != MTLColorWriteMaskAll || vs->_air.arg_count != 1 ||
          vs->_air.args[0].kind != NM_ARG_VERTEX_ID || fs->_air.color_count != 1 ||
          (edge && fs->_air.arg_count)))) return nil;
-    BOOL sky=[vs.name isEqual:@"SimpleVertex"] && [fs.name isEqual:@"SimpleTextureFragment"];
-    BOOL stencil=[vs.name isEqual:@"mask_vs"] && [fs.name isEqual:@"mask_fs"];
     if (stencil && (blend || a.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
         (a.writeMask!=MTLColorWriteMaskNone && a.writeMask!=MTLColorWriteMaskAll))) return nil;
-    BOOL mrt=[vs.name isEqual:@"primitives_vs"] && [fs.name isEqual:@"primitives_fs"];
     MTLRenderPipelineColorAttachmentDescriptor *b=desc.colorAttachments[1];
     if (desc.depthAttachmentPixelFormat!=(mrt?MTLPixelFormatDepth32Float:MTLPixelFormatInvalid) ||
         desc.stencilAttachmentPixelFormat != (stencil ? MTLPixelFormatStencil8 : MTLPixelFormatInvalid) || b.pixelFormat!=(mrt?MTLPixelFormatBGRA8Unorm:MTLPixelFormatInvalid) ||
@@ -514,7 +535,6 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     }
     if ((!disk && !nm_compile_render_options(&vs->_air,&fragment,false,edge,glass || video,&p)) ||
         p.multisample != edge || p.dual_texture != (glass || video) ||
-        (glass && p.fs.base.program_size != (analytic?64912u:30400u)) ||
         p.dev->pci_device_id != 0x7d55 || p.dev->platform != INTEL_PLATFORM_MTL_H ||
         p.vs.base.dispatch_mode != INTEL_DISPATCH_MODE_SIMD8 || !p.fs.dispatch_16) {
         nm_render_dispose(&p);
@@ -537,14 +557,13 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     state->_fragment = [NSData dataWithBytes:p.fs_code length:p.fs.base.program_size];
     state->_fsWidth = 16;
     state->_format = a.pixelFormat;
-    state->_uniforms = [vs.name isEqual:@"composite_vs"] && [fs.name isEqual:@"composite_fs"];
+    state->_uniforms=uniforms;
     state->_stencil=stencil; state->_maskWrite=stencil && !a.writeMask;
     state->_layers=layers; state->_analytic=analytic;
     state->_array=array; state->_hdr=hdr; state->_quartz=quartz; state->_sky=sky; state->_mrt=mrt;
     state->_video=video;
-    state->_graph=[vs.name isEqual:@"graph_vs"] && [fs.name isEqual:@"graph_fs"];
-    BOOL textured = quartz || sky || state->_uniforms || ([vs.name isEqual:@"tex_vs"] && [fs.name isEqual:@"tex_fs"]);
-    BOOL triangle = [vs.name isEqual:@"tri_vs"] && [fs.name isEqual:@"tri_fs"];
+    state->_graph=pair && a.pixelFormat==MTLPixelFormatRGB10A2Unorm;
+    BOOL textured = quartz || sky || state->_uniforms || pair;
     if (((video && p.sampled) || (state->_graph && blend && p.sampled && a.pixelFormat==MTLPixelFormatRGB10A2Unorm) || (array && p.sampled) || (glass && p.sampled) || (edge && !p.sampled) || (hdr && p.sampled) || ((triangle || mrt || stencil) && !blend && !p.sampled) || (textured && blend && p.sampled &&
           a.pixelFormat == MTLPixelFormatBGRA8Unorm)) &&
         (stencil || a.writeMask == MTLColorWriteMaskAll) && (state->_program = malloc(sizeof(p)))) *state->_program = p;

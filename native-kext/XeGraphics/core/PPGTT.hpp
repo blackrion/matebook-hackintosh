@@ -8,7 +8,7 @@ namespace xe {
 class PPGTT {
 public:
     static constexpr uint64_t limit = 1ULL << 48;
-    static constexpr unsigned page = 4096, large = 65536, capacity = 32;
+    static constexpr unsigned page = 4096, large = 65536, capacity = 64;
     explicit PPGTT(uint64_t rootPA);
     bool map(uint64_t va, uint64_t pa, unsigned bytes);
     bool unmap(uint64_t va, unsigned bytes);

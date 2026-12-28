@@ -42,8 +42,16 @@ static uint64_t address(unsigned i, bool mrt, unsigned target) { return BASE + t
 
 typedef struct { unsigned rows; bool srcTile, dstTile; } XeCopy;
 
+typedef struct {
+    const nm_pipeline *pipeline;
+    const nm_bindings *resources;
+    const void *arena;
+    void *depth;
+    unsigned count;
+} GenericJob;
+
 static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, unsigned groups,
-                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect, unsigned pitch, bool lu) {
+                   const nm_render_program *render, bool tiled, const XeDraw *draw, const XeCopy *copy, unsigned layers, const void *indirect, unsigned pitch, bool lu, const GenericJob *job) {
     bool array=cs && !cs->num_buffers && (groups==4 || layers);
     bool arguments=cs && cs->num_buffers==1 && cs->local_size[0]==64;
     bool video=draw && draw->video;
@@ -57,6 +65,8 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     unsigned syncOffset = graph ? XeGraphOffset+SYNC : glass ? XeGlassSync : SYNC;
     unsigned target = (array || sampleArray) ? TEX : glass ? XeGlassTarget : resolve ? XeMSAATarget : draw && draw->hdr ? XeHDRTarget : draw && draw->quartz ? XeQuartzTarget : RT;
     unsigned imported = 0, count = video || copy || mrt || ci || sampleArray || graph ? 2 : 1;
+    bool computeEngine = job ? job->pipeline->reflection.compute : cs!=NULL;
+    if (job) { target=XeRT; count=job->count; mrt=count==2; }
     // Reduction and histogram both bind slots 0 and 2, with no dummy slot 1.
     uint32_t columnParams[3];
     if (lu) {
@@ -72,7 +82,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     struct drm_xe_vm_create vm = {0};
     struct drm_xe_engine_class_instance engine = {
         .engine_class = copy ? DRM_XE_ENGINE_CLASS_COPY :
-                        cs ? DRM_XE_ENGINE_CLASS_COMPUTE : DRM_XE_ENGINE_CLASS_RENDER};
+                        computeEngine ? DRM_XE_ENGINE_CLASS_COMPUTE : DRM_XE_ENGINE_CLASS_RENDER};
     struct drm_xe_exec_queue_create q = {.width = 1, .num_placements = 1, .instances = (uintptr_t)&engine};
     pthread_mutex_lock(&lock);
     if (!connectGPU()) goto unlock;
@@ -84,7 +94,15 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
     mapped = true;
     memset(mem, 0, target);
     size_t bytes;
-    if (copy) bytes = encodeCopy(mem, copy->rows, copy->srcTile, copy->dstTile);
+    if (job) {
+        memcpy(mem, job->arena, target);
+        nm_status result=nm_encode(job->pipeline,job->resources,mem,target,&bytes);
+        if (result!=NM_OK) {
+            fprintf(stderr,"nm_encode failed (%d)\n",result);
+            goto done;
+        }
+        printf("nm_encode %s bytes=%zu\n",computeEngine ? "CCS0" : "RCS0",bytes);
+    } else if (copy) bytes = encodeCopy(mem, copy->rows, copy->srcTile, copy->dstTile);
     else if (cs) {
         memcpy(mem + VS_OFFSET, cs->binary, cs->binary_size);
         if (layers) {
@@ -142,7 +160,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
                 resolve ? xeMSAA(mem, render, false) : draw->hdr ? xeHDR(mem, render, draw->texture) :
                 draw->quartz ? xeQuartz(mem, render, draw->texture) : encodeDraw(mem, render, tiled, draw);
     }
-    if (!instrument(mem,bytes,syncOffset,cs!=NULL)) goto done;
+    if (!instrument(mem,bytes,syncOffset,computeEngine)) goto done;
     cpu_clflush_range(mem, target);
     uint64_t va[3];
     for (unsigned i=0;i<count;++i)
@@ -186,7 +204,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
             memcpy(mem + VS_OFFSET, resolve->vs_code, resolve->vs.base.base.program_size);
             memcpy(mem + FS_OFFSET, resolve->fs_code, resolve->fs.base.program_size);
             bytes = xeMSAA(mem, resolve, true);
-            if (!instrument(mem,bytes,syncOffset,cs!=NULL)) goto done;
+            if (!instrument(mem,bytes,syncOffset,computeEngine)) goto done;
             cpu_clflush_range(mem, SYNC + 4096);
             wait.value = ++uf.timeline_value;
             wait.timeout = 2000000000ll;
@@ -233,7 +251,7 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
             currentTimes->kernelEnd=submitted;
             currentTimes->gpuEnd=last;
         }
-        printf("8086:7D55 %s PAT3 user_fence=%llx postsync=%llx\n", copy ? "BCS0" : cs ? "CCS0" : "RCS0", sync[0], sync[1]);
+        printf("8086:7D55 %s PAT3 user_fence=%llx postsync=%llx\n", copy ? "BCS0" : computeEngine ? "CCS0" : "RCS0", sync[0], sync[1]);
         if (sync[0] != uf.timeline_value || sync[1] != POST) goto done;
     }
     ok = true;
@@ -243,9 +261,9 @@ static bool submit(const nm_intel_cs_binary_t *cs, const XeBinding *bindings, un
         cpu_clflush_range(mem + Z_OFFSET, SIDE*SIDE);
         memcpy(draw->stencil, mem + Z_OFFSET, SIDE*SIDE);
     }
-    if (ok && mrt) {
+    if (ok && (job ? job->depth!=NULL : mrt)) {
         cpu_clflush_range(mem + Z_OFFSET, RT_BYTES);
-        memcpy(draw->depth, mem + Z_OFFSET, RT_BYTES);
+        memcpy(job ? job->depth : draw->depth, mem + Z_OFFSET, RT_BYTES);
     }
 done:
     if (q.exec_queue_id) {
@@ -277,7 +295,7 @@ static bool convert(const nm_intel_cs_binary_t *c, XeBinding dst, XeBinding src,
         c->prog_offset>=c->binary_size || c->local_size[0]!=32 ||
         c->local_size[1]!=1 || c->local_size[2]!=1) return false;
     XeBinding pair[]={dst,src};
-    return submit(c,pair,2,NULL,false,NULL,NULL,0,NULL,pitch,false);
+    return submit(c,pair,2,NULL,false,NULL,NULL,0,NULL,pitch,false,NULL);
 }
 
 static bool dispatchCompute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups, unsigned layers, const void *indirect, bool lu) {
@@ -288,7 +306,7 @@ static bool dispatchCompute(const nm_intel_cs_binary_t *c, const XeBinding b[3],
         (c->num_buffers ? (!c->uses_inline_data || (!ci && c->num_buffers != 3 && c->num_buffers != 1)) : (groups != 8 && groups != 4 && !(groups==2 && (layers==6 || layers==8)))) || c->push_size ||
         c->local_size[0] != (c->num_buffers == 3 || (c->num_buffers==1 && groups==64) ? 64u : 32u) || c->local_size[1] != 1 || c->local_size[2] != 1)
         return false;
-    return submit(c, b, groups, NULL, false, NULL, NULL, layers, indirect,0,lu);
+    return submit(c, b, groups, NULL, false, NULL, NULL, layers, indirect,0,lu,NULL);
 }
 
 static bool compute(const nm_intel_cs_binary_t *c, const XeBinding b[3], unsigned groups, unsigned layers, const void *indirect) {
@@ -323,7 +341,7 @@ static bool render(const nm_render_program *p, void *pixels, bool tiled, const X
         return false;
     XeBinding target[] = {{pixels, d->hdr ? 2*RT_BYTES : RT_BYTES, 0},
                           {(d->video || d->array || d->producer) ? (void *)d->texture : d->second, d->video ? d->videoBytes : d->layers ? 131072u : RT_BYTES, 0}};
-    return submit(NULL, target, 0, p, tiled, d, NULL,0,NULL,0,false);
+    return submit(NULL, target, 0, p, tiled, d, NULL,0,NULL,0,false,NULL);
 }
 
 static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
@@ -331,12 +349,18 @@ static bool blit(XeBinding a, XeBinding b, unsigned rows, bool src, bool dst) {
         a.length<rows*1024 || b.length<rows*1024 || a.pages==b.pages) return false;
     XeBinding pair[] = {a,b};
     XeCopy layout = {rows,src,dst};
-    return submit(NULL,pair,0,NULL,false,NULL,&layout,0,NULL,0,false);
+    return submit(NULL,pair,0,NULL,false,NULL,&layout,0,NULL,0,false,NULL);
 }
 
 static bool offline(void) { return false; }
 const XeTransport XeOffline = {.available = offline};
-const XeTransport XePrototype = {.available = available, .blit = blit, .convert = convert, .compute = compute, .column = column, .render = render};
+static bool generic(const nm_pipeline *p,const nm_bindings *b,const void *arena,
+                    const XeBinding *out,unsigned count,void *depth) {
+    if (!p || !b || !arena || !out || !count || count>2) return false;
+    GenericJob job={p,b,arena,depth,count};
+    return submit(NULL,out,0,NULL,false,NULL,NULL,0,NULL,0,false,&job);
+}
+const XeTransport XePrototype = {.generic=generic, .available = available, .blit = blit, .convert = convert, .compute = compute, .column = column, .render = render};
 
 static bool standardAvailable(void) {
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGraphics"));

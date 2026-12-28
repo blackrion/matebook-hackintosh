@@ -22,6 +22,7 @@ struct Boot {
     bool (*prepare)(void *, uint64_t root) = nullptr;
     bool (*safeToFree)(void *) = nullptr;
     GuCPhysCT **primary=nullptr;
+    uint32_t copyGGTT=0;
 };
 // Supplied by the trusted PCI owner. Pages and CT callbacks live until
 // the boot lease is dropped. Media GuC is outside the GT0 CT namespace.
@@ -53,7 +54,7 @@ class Graphics {
     uint64_t nextToken = 1;
     friend class AddressSpace;
 public:
-    GuCTransport guc, compute;
+    GuCTransport guc, compute, copy;
     explicit Graphics(XeMMIO m) : io(m), wake(m) {}
     bool attachPower(const PowerLease &);
     bool activate();
@@ -80,11 +81,16 @@ class AddressSpace {
     PPGTT pt;
     Session session;
     Scheduler scheduler{admission};
-    uint64_t va = 0, handle = 0, pending = 0, token = 0;
-    uint32_t size = 0;
+    struct Mapping { uint64_t va, handle; uint32_t size; } mappings[32]{};
+    uint64_t pending = 0, token = 0;
+    Mapping *find(uint64_t id) {
+        for (auto &m:mappings) if (m.handle==id) return &m;
+        return nullptr;
+    }
     bool notification = false;
     unsigned shmem = 0;
-    bool unbind();
+    bool schedule(Graphics &,uint32_t,uint64_t);
+    bool unbind(Mapping &);
 public:
     explicit AddressSpace(uint64_t root) : pt(root) {}
     bool open(unsigned type) { return pt.tables() && session.open(type); }
@@ -95,14 +101,14 @@ public:
     bool notify();
     bool destroyShmem();
     bool submitPages(Graphics &, const void *, unsigned, SubmissionPage commands,
-                     SubmissionPage segments, uint64_t deadline);
+                     SubmissionPage segments, uint64_t deadline, void *ctx=nullptr, Stage stage=nullptr);
     bool submit(Graphics &, const void *, unsigned, uint64_t deadline);
     bool dispatch(Graphics &,uint32_t,const void *,uintptr_t,void *,Stage);
     bool timeout(Graphics &,uint64_t token);
     bool submitPrepared(Graphics &, uint32_t id, void *, Stage);
     bool complete(Graphics &, uint64_t fence);
     bool close(Graphics &);
-    bool renew() { return !pending && !handle && !size && pt.tables()==1 && session.renew(); }
+    bool renew() { return !pending && pt.tables()==1 && session.renew(); }
     uint64_t root() const { return pt.root(); }
     unsigned tables() const { return pt.tables(); }
     uint64_t entry(uint64_t address) const { return pt.entry(address); }

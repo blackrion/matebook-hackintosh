@@ -8,7 +8,7 @@ namespace xe {
 // Tickets survive replay, GuC completions must match the new context epoch.
 class Recovery {
 public:
-    enum Engine { RCS0, CCS0, Engines };
+    enum Engine { RCS0, CCS0, BCS0, Engines };
     enum Phase { Ready, Quiescing, Resetting, Rebinding };
     struct Ticket { uint64_t fence, epoch; };
 private:

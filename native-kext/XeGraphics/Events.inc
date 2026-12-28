@@ -6,7 +6,7 @@ class vendevtBarrierRec;
 
 class XeEventMachine final : public IOAccelEventMachineFast2 {
     OSDeclareDefaultStructors(XeEventMachine)
-    xe::Stamp sequence;
+    xe::StampBank sequence;
 public:
     IOBufferMemoryDescriptor *page = nullptr;
     using IOAccelEventMachineFast2::init;
@@ -20,8 +20,10 @@ public:
     void retire() {
         if (!ready()) return;
         auto word = static_cast<unsigned *>(page->getBytesNoCopy());
-        auto value = __atomic_load_n(word, __ATOMIC_ACQUIRE);
-        if (sequence.advance(value)) signalStamp(0, value);
+        for (unsigned i=0;i<sequence.size();i++) {
+            auto value=__atomic_load_n(word+xe::StampBank::offset(i)/4,__ATOMIC_ACQUIRE);
+            if (sequence.advance(i,value)) signalStamp(int(i),value);
+        }
     }
     void free() override {
         sequence.stop();
@@ -31,15 +33,14 @@ public:
 };
 OSDefineMetaClassAndStructors(XeEventMachine, IOAccelEventMachineFast2)
 bool XeEventMachine::init(IOGraphicsAccelerator2 *g, unsigned timeout, int count) {
-    if (!g || !page || count != 1 || !IOAccelEventMachineFast2::init(g, timeout, count)) return false;
+    if (!g || !page || count<1 || unsigned(count)>xe::StampBank::limit || !IOAccelEventMachineFast2::init(g, timeout, count)) return false;
     auto word = static_cast<unsigned *>(page->getBytesNoCopy());
     setStampBaseAddress(word);
-    sequence.start(__atomic_load_n(word, __ATOMIC_ACQUIRE));
-    return true;
+    return sequence.start(word,unsigned(count));
 }
-unsigned XeEventMachine::getStampOffset(int i) { return unsigned(i) << 6; }
+unsigned XeEventMachine::getStampOffset(int i) { return unsigned(i)<xe::StampBank::limit ? xe::StampBank::offset(unsigned(i)) : ~0u; }
 void XeEventMachine::writeStamp(int i, vendevtCommandRec *out, unsigned value) {
-    if (!out || i) return;
+    if (!out || unsigned(i)>=sequence.size()) return;
     const unsigned command[] = {getStampOffset(i), value};
     __builtin_memcpy(out, command, sizeof(command));
 }

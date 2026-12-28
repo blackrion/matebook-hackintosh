@@ -41,7 +41,6 @@ static XeMTLFunction *specialize(XeMTLFunction *base, MTLFunctionConstantValues 
     fn->_values = [data copy];
     fn->_spec = (nm_specialization){fn->_values.bytes,items.count};
     fn->_bitcode = base->_bitcode;
-    fn->_system = base->_system;
     char msg[512]={};
     if (!nm_valid_specialization(&fn->_spec) ||
         !nm_air_bc_decode(fn->_bitcode.bytes,fn->_bitcode.length,base->_air.kernel_name,&fn->_air,msg,sizeof(msg)))

@@ -294,16 +294,16 @@ def main():
             private.setdefault(child, {})[off] = label
     for name, tables in {
         "XeGraphics": [
-            (family, acc, "XeGraphics", 0xaf8, 0x1030),
-            (family, fast, "XeEventMachine", 0x300, 0xd40),
+            (family, acc, "XeGraphics", 0xaf8, 0x1040),
+            (family, fast, "XeEventMachine", 0x300, 0xd50),
             (family, task, "XeTask", 0x1a0, 0x258),
             (family, "IOAccelDisplayMachine", "XeDisplayMachine", 0x8e8, 0x1d0),
-            (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3b8),
+            (family, "IOAccelDisplayPipe", "XeDisplayPipe", 0x998, 0x3d0),
             (family, "IOAccelSysMemory", "XeSysMemory", 0x218, 0x198),
             (family, "IOAccelMemoryMap", "XeMemoryMap", 0x1d0, 0x120),
             (family, resource, "XeAccelResource", 0x280, 0x198),
             (family, "IOAccelDevice2", "XeAccelDevice", 0x9b0, 0x188),
-            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0x248),
+            (family, "IOAccelSharedUserClient2", "XeAccelSharedUserClient", 0x9a8, 0xde8),
             (family, "IOAccelCommandQueue", "XeAccelCommandQueue", 0xa90, 0x6a8)],
         "XeFramebuffer": [
             (control, agdc, "XeFBClientControl", 0x8a8, 0x118),

@@ -86,18 +86,21 @@ bool Graphics::start(const Boot &b) {
     if (uploadGuC(io, b.css, b.bytes, b.firmwareGGTT) &&
         (!b.ct || (quiesce && physical.enable(io, b.ct, b.ctGGTT))) &&
         (!b.computeGGTT || (b.ct && b.computeGGTT != b.lrcGGTT))) {
-        // Serialize the two enable ACKs before handing RX to the IRQ workloop.
-        if (b.computeGGTT) {
-            compute.attach(physical);
-            if (!compute.registerLRC(2,b.computeGGTT,4) || !compute.enable(1000000)) {
-                stop();
-                return false;
-            }
-            for (unsigned i=0; i<10000 && compute.state()==GuCTransport::enabling; ++i) {
-                if (compute.receive()) break;
+        // One physical CT. Consume each MODE_DONE before enabling the next context.
+        auto enable=[&](GuCTransport &transport,uint16_t id,uint32_t address,unsigned engine) {
+            transport.attach(physical);
+            if (!transport.registerLRC(id,address,engine) || !transport.enable(1000000)) return false;
+            for (unsigned i=0;i<10000 && transport.state()==GuCTransport::enabling;i++) {
+                if (transport.receive()) return true;
                 io.delayUS(10);
             }
-            if (compute.state()!=GuCTransport::ready) { stop(); return false; }
+            return false;
+        };
+        if ((b.computeGGTT && !enable(compute,2,b.computeGGTT,4)) ||
+            (b.copyGGTT && (!b.ct || b.copyGGTT==b.lrcGGTT || b.copyGGTT==b.computeGGTT ||
+                            !enable(copy,3,b.copyGGTT,3)))) {
+            stop();
+            return false;
         }
         if (guc.registerLRC(1, b.lrcGGTT, 0) && guc.enable(1000000)) return true;
     }
@@ -109,6 +112,7 @@ bool Graphics::stop() {
     if (!awake) return !safe || safe(context);
     bool ok = !lease.onOrdinal || park();
     if (quiesce) quiesce(context);
+    copy.reset();
     compute.reset();
     guc.reset();
     awake = false;
@@ -119,21 +123,25 @@ bool Graphics::stop() {
 
 bool AddressSpace::bind(uint64_t address, uint64_t backing, uint32_t bytes, uint32_t &id) {
     id = 0;
-    if (handle || !address || !backing || !bytes || bytes % PPGTT::page ||
+    auto m=find(0);
+    if (pending || !m || !address || !backing || !bytes || bytes % PPGTT::page ||
         address % PPGTT::large || backing % PPGTT::large ||
         bytes > 32u*1024*1024 || address > PPGTT::limit-bytes ||
         backing > PPGTT::limit-bytes) return false;
+    auto &va=m->va;
+    auto &size=m->size;
+    auto &handle=m->handle;
     va = address;
     while (size < bytes) {
         unsigned chunk = bytes-size >= PPGTT::large ? PPGTT::large : PPGTT::page;
         if (!pt.map(va+size, backing+size, chunk)) {
-            unbind();
+            unbind(*m);
             return false;
         }
         size += chunk;
     }
     if (!session.externalMethod(6, 0, 0, handle)) {
-        unbind();
+        unbind(*m);
         return false;
     }
     id = uint32_t(handle);
@@ -143,20 +151,27 @@ bool AddressSpace::bind(uint64_t address, uint64_t backing, uint32_t bytes, uint
 bool AddressSpace::importPages(uint64_t address, uint32_t bytes, void *d,
                                uint64_t (*page)(void *, unsigned), uint32_t &id) {
     id = 0;
-    if (handle || !d || !page || !address || !bytes || bytes > 32u*1024*1024 ||
+    auto m=find(0);
+    if (pending || !m || !d || !page || !address || !bytes || bytes > 32u*1024*1024 ||
         (address|bytes) % PPGTT::page || address > PPGTT::limit-bytes) return false;
+    auto &va=m->va;
+    auto &size=m->size;
+    auto &handle=m->handle;
     va = address;
     while (size < bytes) {
         auto pa = page(d, size);
-        if (!pa || !pt.map(va+size, pa, PPGTT::page)) { unbind(); return false; }
+        if (!pa || !pt.map(va+size, pa, PPGTT::page)) { unbind(*m); return false; }
         size += PPGTT::page;
     }
-    if (!session.externalMethod(6, 0, 0, handle)) { unbind(); return false; }
+    if (!session.externalMethod(6, 0, 0, handle)) { unbind(*m); return false; }
     id = uint32_t(handle);
     return true;
 }
 
-bool AddressSpace::unbind() {
+bool AddressSpace::unbind(Mapping &m) {
+    auto &va=m.va;
+    auto &size=m.size;
+    auto &handle=m.handle;
     while (size) {
         unsigned chunk = (pt.entry(va+size-PPGTT::page) & (1u<<8)) ? PPGTT::large : PPGTT::page;
         if (!pt.unmap(va+size-chunk, chunk)) return false;
@@ -168,7 +183,8 @@ bool AddressSpace::unbind() {
 
 bool AddressSpace::remove(uint32_t id) {
     uint64_t ignored;
-    return !pending && handle == id && session.externalMethod(6, 1, id, ignored) && unbind();
+    auto m=find(id);
+    return !pending && id && m && session.externalMethod(6, 1, id, ignored) && unbind(*m);
 }
 
 bool AddressSpace::createShmem(uint32_t bytes) {
@@ -192,21 +208,31 @@ bool AddressSpace::notify() {
 // The caller resolves both IDs in the submitting task, never in another
 // client's namespace. Snapshot once before consulting any resource handle.
 bool AddressSpace::submitPages(Graphics &device, const void *args, unsigned bytes, SubmissionPage a,
-                               SubmissionPage b, uint64_t deadline) {
-    XeSegment segment;
+                               SubmissionPage b, uint64_t deadline,void *ctx,Stage stage) {
+    XeBatch batch;
     if (a.bytes>4096 || b.bytes>4096 || bytes>sizeof(XeSubmitArgs)) return admission.reject(Admission::oversized);
     if (!a.data || !b.data || a.bytes<sizeof(XeKernelCommand) || b.bytes<sizeof(XeSegmentBlock))
         return admission.reject(Admission::bounds);
-    if (!xeSnapshotSubmit(args, bytes, a.id, b.id, a.data, a.bytes, b.data, b.bytes, &segment))
+    if (!xeSnapshotBatch(args,bytes,a.id,b.id,a.data,a.bytes,b.data,b.bytes,&batch))
         return admission.reject(Admission::malformed);
-    return submit(device, &segment, sizeof(segment), deadline);
+    for (unsigned i=0;i<batch.count;i++)
+        if (!find(batch.ids[i])) return admission.reject(Admission::malformed);
+    if (!notification || shmem!=2) return false;
+    if (stage) return dispatch(device,batch.ids[0],&batch.command,sizeof(batch.command),ctx,stage);
+    return schedule(device,batch.ids[0],deadline);
 }
 
 bool AddressSpace::submit(Graphics &device, const void *data, unsigned bytes, uint64_t deadline) {
     if (pending) return admission.reject(Admission::excess);
     if (bytes>sizeof(XeSegment)) return admission.reject(Admission::oversized);
     if (!data || bytes<sizeof(XeSegment)) return admission.reject(Admission::bounds);
-    if (!handle || xeParseSegment(data, bytes)!=handle) return admission.reject(Admission::malformed);
+    uint32_t handle=xeParseSegment(data,bytes);
+    if (!handle || !find(handle)) return admission.reject(Admission::malformed);
+    return schedule(device,handle,deadline);
+}
+
+bool AddressSpace::schedule(Graphics &device,uint32_t handle,uint64_t deadline) {
+    if (pending) return admission.reject(Admission::excess);
     if (!device.ready() || !device.nextToken || !notification || shmem != 2 || !deadline ||
         !session.externalMethod(8, 1, handle, pending)) return false;
     token = device.nextToken++;
@@ -238,7 +264,7 @@ bool AddressSpace::timeout(Graphics &gpu,uint64_t expected) {
 
 bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stage stage) {
     if (pending) return admission.reject(Admission::excess);
-    if (!stage || !device.ready() || !device.nextToken || !id || id != handle ||
+    if (!stage || !device.ready() || !device.nextToken || !id || !find(id) ||
         (!session.isOpen(8) && !session.open(8)) ||
         !session.externalMethod(8, 1, id, pending)) return false;
     token = device.nextToken++;
@@ -280,6 +306,7 @@ bool AddressSpace::close(Graphics &device) {
     pending = 0;
     shmem = 0;
     notification = false;
-    return unbind();
+    for (auto &m:mappings) if (m.handle && !unbind(m)) return false;
+    return true;
 }
 }

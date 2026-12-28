@@ -45,9 +45,10 @@ static void boundaries() {
 }
 static void poolExhaustion() {
     PPGTT pt(0);
-    for (unsigned i = 0; i < 10; ++i) assert(pt.map(uint64_t(i) << 39, 0, 4096));
-    assert(!pt.map(10ULL << 39, 0, 4096) && pt.tables() == 31 && !pt.entry(10ULL << 39, 3));
-    assert(pt.unmap(0, 4096) && pt.map(10ULL << 39, 0, 4096));
+    constexpr uint64_t branches=(PPGTT::capacity-1)/3;
+    for (unsigned i = 0; i < branches; ++i) assert(pt.map(uint64_t(i) << 39, 0, 4096));
+    assert(!pt.map(branches << 39, 0, 4096) && pt.tables() == 1+3*branches && !pt.entry(branches << 39, 3));
+    assert(pt.unmap(0, 4096) && pt.map(branches << 39, 0, 4096));
 }
 static void routes() {
     assert(route(5, 0) == Method::Config && route(5, 24) == Method::Hardware);

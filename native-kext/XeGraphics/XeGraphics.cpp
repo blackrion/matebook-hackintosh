@@ -47,9 +47,15 @@ OSDefineMetaClassAndStructors(XeAccelDevice, IOAccelDevice2)
 
 class XeAccelSharedUserClient final : public IOAccelSharedUserClient2 {
     OSDeclareDefaultStructors(XeAccelSharedUserClient)
-    xe::Resource mapping;
-    IOMemoryDescriptor *backing=nullptr;
-    IODMACommand *dma=nullptr;
+    struct Slot {
+        xe::Resource mapping;
+        IOMemoryDescriptor *backing=nullptr;
+        IODMACommand *dma=nullptr;
+    } slots[32];
+    Slot *find(IOAccelResource2 *r) {
+        for (auto &s:slots) if (s.mapping.handle(r)) return &s;
+        return nullptr;
+    }
     IOAccelShared2 *shared = nullptr;
 public:
     IORecursiveLock *gate = nullptr;
@@ -59,7 +65,8 @@ public:
     XeAccelSharedUserClient **slot = nullptr;
     XE_EXTERNAL(IOAccelSharedUserClient2, 6)
     bool mapped(IOAccelMemoryMap *map, uint64_t address) const {
-        auto r = mapping.prepared(address);
+        void *r=nullptr;
+        for (auto &s:slots) if ((r=s.mapping.prepared(address))) break;
         if (!r) return false;
         IOAccelMemoryMap *current = nullptr;
         __builtin_memcpy(&current, static_cast<const uint8_t *>(r)+0x40, sizeof(current));
@@ -67,14 +74,23 @@ public:
     }
     bool owns(IOAccelShared2 *key) const { return shared && shared == key; }
     bool prepare(IOAccelShared2 *, IOAccelResource2 *);
-    void complete(IOAccelResource2 *r) { mapping.complete(r); }
-    bool submit(IOAccelResource2 *r, const void *a, const void *b) {
-        return mapping.submit(*gpu,r,a,b,this,[](void *p,uint64_t root,uint64_t token) {
-            auto &c=*static_cast<XeAccelSharedUserClient *>(p);
+    void complete(IOAccelResource2 *r) { if (auto s=find(r)) s->mapping.complete(r); }
+    bool submit(IOAccelResource2 **items,unsigned count,const void *a,const void *b) {
+        if (!count || count>32) return false;
+        for (unsigned i=0;i<count;i++) {
+            if (!items[i] || !find(items[i])) return false;
+            for (unsigned j=0;j<i;j++) if (items[j]==items[i]) return false;
+        }
+        // The primary is the only possible scanout producer. All slots in
+        // this address space remain pinned until the common IRQ retires.
+        auto &first=*find(items[0]);
+        struct StageContext { Family &ops; IOMemoryDescriptor *backing; } ctx{ops,first.backing};
+        return first.mapping.submit(*gpu,items[0],a,b,&ctx,[](void *p,uint64_t root,uint64_t token) {
+            auto &c=*static_cast<StageContext *>(p);
             return c.ops.stage(c.ops.hardware,c.backing,root,token);
         });
     }
-    void reap() { mapping.reap(); }
+    void reap() { for (auto &s:slots) s.mapping.reap(); }
     bool start(IOService *p) override {
         if (!XE_ALLOW_LIVE_HW_START || !gate || !slot || !space || !gpu ||
             !IOAccelSharedUserClient2::start(p)) return false;
@@ -89,7 +105,7 @@ public:
         xe::Locked guard(gate);
         if (slot && *slot == this) {
             *slot = nullptr;
-            mapping.close(*space, *gpu);
+            for (auto &s:slots) if (!s.mapping.close(*space,*gpu)) break;
         }
         shared = nullptr;
         slot = nullptr;
@@ -514,13 +530,16 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
     if (!owns(k) || !ops.resolve(ops.ctx, k, r, range) || !range.bytes ||
         (range.surface && range.descriptor)) return false;
     auto d = range.surface ? range.surface->getMemoryDescriptor() : range.descriptor;
-    if (!d || (dma && d!=backing)) return false;
-    if (!dma) backing=d;
+    if (!d) return false;
+    Slot *entry=find(r);
+    if (!entry) for (auto &s:slots) if (!s.dma) { entry=&s; break; }
+    if (!entry || (entry->dma && entry->backing!=d)) return false;
+    entry->backing=d;
     // IOMemoryDescriptor physical segments need not equal device addresses.
     // Keep one DMA command pinned through the last outstanding GPU reference.
-    return mapping.prepare(*space,r,range.va,range.bytes,{this,
+    return entry->mapping.prepare(*space,r,range.va,range.bytes,{entry,
         [](void *ptr,unsigned bytes) {
-            auto &c=*static_cast<XeAccelSharedUserClient *>(ptr);
+            auto &c=*static_cast<Slot *>(ptr);
             if (c.dma || c.backing->getLength()!=bytes) return false;
             auto cmd=IODMACommand::withSpecification(kIODMACommandOutputHost64,46,4096,
                                                       IODMACommand::kMapped,bytes,4096);
@@ -529,7 +548,7 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
             c.dma=cmd;
             return true;
         },[](void *ptr,unsigned offset)->uint64_t {
-            auto &c=*static_cast<XeAccelSharedUserClient *>(ptr);
+            auto &c=*static_cast<Slot *>(ptr);
             UInt64 pos=offset;
             UInt32 count=1;
             IODMACommand::Segment64 seg{};
@@ -538,7 +557,7 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
                 seg.fIOVMAddr>=(1ull<<46) || (seg.fIOVMAddr&4095)) return 0;
             return seg.fIOVMAddr;
         },[](void *ptr) {
-            auto &c=*static_cast<XeAccelSharedUserClient *>(ptr);
+            auto &c=*static_cast<Slot *>(ptr);
             c.dma->clearMemoryDescriptor();
             c.dma->release();
             c.dma=nullptr;
@@ -550,13 +569,14 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
 void XeAccelCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *list,
         const IOAccelKernelCommand *a, const IOAccelKernelCommand *b) {
     if (!XE_ALLOW_LIVE_HW_START) return;
-    if (list && canSubmitCommandBuffer() && queueField<uint32_t>(list, 0xc) == 1) {
+    unsigned count=list ? queueField<uint32_t>(list,0xc) : 0;
+    if (count && count<=32 && canSubmitCommandBuffer()) {
         auto items = queueField<IOAccelResource2 **>(list, 0x10);
         auto r = items ? OSDynamicCast(XeAccelResource, *items) : nullptr;
         if (r && r->graphics && r->depth) {
             xe::Locked guard(r->graphics->gate());
             auto c = r->graphics->owner(r->key);
-            if (c && r->graphics->accepting() && c->submit(r, a, b)) {
+            if (c && r->graphics->accepting() && c->submit(items,count,a,b)) {
                 r->graphics->watchSubmission();
                 return;
             }

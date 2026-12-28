@@ -30,10 +30,10 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
 cat >>"$tmp/REVIEW.txt" <<'LIST'
-Phase B2 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
+Phase B3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
 [x] 包检查核对 START 隔离、KDK 符号和虚表。仅隔离版内嵌已核对 SHA-256 的 70.53.0 CSS。
 [x] 接管代码已移除两项外部 Lease 请求。仿真验证启动 GOP 保护、双 GT Forcewake、SLPC、
-    CT、单资源时间戳提交、RCS 退休、Pipe A 锁存、Pipe B 和 HPD 分发、交还和复位隔离。
+    CT、16 资源时间戳批提交、三路事件戳、120 帧三缓冲锁存、HPD、CCS 隔离与重放。
 [ ] 仿真没有加载 Kext。确认真实 PCI 独占、启动服务顺序、GT1 固件认证和供电档位。
 [ ] 验证 Family2 描述符、任务 VA、事件戳及目标表面身份。当前没有通用渲染命令提交。
     GT1 仅电源 CT，异步媒体事件未签收。故障队列停止后尚无真机无辜队列重放验收。

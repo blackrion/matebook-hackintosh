@@ -9,7 +9,7 @@
 
 static NSData *computeKey(XeMTLFunction *f) {
     if (![f isMemberOfClass:XeMTLFunction.class] || f.functionType!=MTLFunctionTypeKernel ||
-        !([f.name isEqual:@"vec_add"] || ([f.name isEqual:@"specialize"] && f->_air.specialization))) return nil;
+        !(vectorABI(&f->_air) || constantABI(&f->_air))) return nil;
     NSArray *identity=@[@"compute",@(NM_ISA_ABI),f.name,f->_key,
                         NSProcessInfo.processInfo.environment[@"INTEL_SIMD_DEBUG"] ?: @""];
     return digest([NSPropertyListSerialization dataWithPropertyList:identity
