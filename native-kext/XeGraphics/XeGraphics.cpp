@@ -98,7 +98,7 @@ public:
         xe::Locked guard(gate);
         // SharedUserClient2::new_resource 2ba42, 2bca8.
         __builtin_memcpy(&shared, reinterpret_cast<const uint8_t *>(this)+0x100, sizeof(shared));
-        if (!*slot && shared && gpu->ready() && space->renew() && space->open(5) && space->open(6)) { *slot = this; return true; }
+        if (!*slot && shared && gpu->connect(xe::Recovery::Application) && space->renew() && space->open(5) && space->open(6)) { *slot = this; return true; }
         IOAccelSharedUserClient2::stop(p);
         return false;
     }
@@ -165,7 +165,16 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
     xe::Device device;
     using D=xe::Diagnostic;
     xe::GraphicsDiag diag{};
-    void report() { D::publish(diag,this,getProvider()); }
+    void report() {
+        xe::GraphicsSnapshot snapshot{diag};
+        if (engine) {
+            auto stats=engine->recoveryStats();
+            snapshot.faults=stats.faults;
+            snapshot.recovered=stats.recovered;
+            snapshot.rebuilt=stats.rebuilt;
+        }
+        D::publish(snapshot,this,getProvider());
+    }
     bool failed() { diag.fail(); report(); return false; }
     void displayStatus(bool bound,bool vbl) {
         if (platform && platform->display.status)
@@ -183,6 +192,18 @@ public:
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
         return ns;
     }
+    void recoverQueue() {
+        auto &owner=device.owner;
+        platform->routes.disable(owner.io);
+        auto token=platform->watched;
+        platform->watched=0;
+        if (!owner.space->timeout(*engine,token) || !owner.space->restart(*engine,owner.boot) ||
+            !platform->routes.enable(owner.io)) {
+            engine->stop();
+            diag.fail();
+        } else if (client) client->reap();
+        report();
+    }
     bool watchQueue() {
         auto timer=IOTimerEventSource::timerEventSource(this,[](OSObject *obj,IOTimerEventSource *) {
             auto g=static_cast<XeGraphics *>(obj);
@@ -190,9 +211,7 @@ public:
             auto p=g->platform;
             if (!p || !p->watched || !g->engine || now()<p->deadline) return;
             if (g->engine->guc.runningToken()!=p->watched) return;
-            p->routes.disable(g->device.owner.io);
-            g->device.owner.space->timeout(*g->engine,p->watched);
-            p->watched=0;
+            g->recoverQueue();
         });
         if (!timer) return false;
         if (device.source.loop->addEventSource(timer)!=kIOReturnSuccess) { timer->release(); return false; }
@@ -204,8 +223,7 @@ public:
         platform->watched=engine->guc.runningToken();
         platform->deadline=now()+1000000000ull;
         if (platform->timer->setTimeoutMS(1000)!=kIOReturnSuccess) {
-            platform->routes.disable(device.owner.io);
-            device.owner.space->timeout(*engine,platform->watched);
+            recoverQueue();
         }
     }
     void disconnect() {
@@ -353,7 +371,19 @@ public:
             xe::Locked guard(device.gate);
             if (!XE_ALLOW_LIVE_HW_START || !engine || !engine->ready()) return kIOReturnNotReady;
         }
-        return IOGraphicsAccelerator2::newUserClient(task, security, type, outClient);
+        auto result=IOGraphicsAccelerator2::newUserClient(task, security, type, outClient);
+        if (result==kIOReturnSuccess && type==6 && *outClient) {
+            // Signed WindowServer profile observed on 25G342. Never trust
+            // a PID, executable name or a priority supplied by a segment.
+            auto value=IOUserClient::copyClientEntitlement(task,"com.apple.private.iomfb.set-block-client-profile");
+            auto profile=OSDynamicCast(OSString,value);
+            bool compositor=profile && profile->isEqualTo("windowserver");
+            if (value) value->release();
+            xe::Locked guard(device.gate);
+            if (compositor && client && client==*outClient && engine)
+                engine->connect(xe::Recovery::Compositor);
+        }
+        return result;
     }
     UInt32 tmpTotalVRAM();
     UInt64 totalTextureMemory();

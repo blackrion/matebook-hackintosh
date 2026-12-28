@@ -58,7 +58,13 @@ def verify_collections(bundle, binary):
         sys.exit(f"{binary.name} invalid 25G342 provider set or early boot declaration")
     rows = ["collection\tprovider\tversion\tsymbol"]
     rows.extend("\t".join((*resolved[key], key)) for key in sorted(resolved))
-    (stage / (binary.name + ".imports.tsv")).write_text("\n".join(rows) + "\n")
+    path = stage / (binary.name + ".imports.tsv")
+    table = "\n".join(rows) + "\n"
+    if sys.argv[4:] == ["--read-only"]:
+        if path.read_text() != table:
+            sys.exit(f"{binary.name} stale import manifest")
+    else:
+        path.write_text(table)
     early = sum(v[0] == "BootKC" for v in resolved.values())
     print(f"{binary.name} BootKC={early} SystemKC={len(imports)-early} total={len(imports)} "
           "BootKC-only=NO")
@@ -114,7 +120,7 @@ for name, providers in {
         if any(field.encode() + b"\0" not in image for field in fields.split()):
             sys.exit("Missing XeCounters dictionary fields in " + name)
         if mode:
-            diag = ("pci_command pci_pmcsr_before pci_pmcsr gmd_id fw_gt0_ok fw_gt1_ok "
+            diag = ("compositor_faults compositor_recoveries compositor_rebuilds pci_command pci_pmcsr_before pci_pmcsr gmd_id fw_gt0_ok fw_gt1_ok "
                     "guc_stage ggtt_ok irq_mode wake_count" if name == "XeGraphics" else
                     "graphics_bound gop_base_hi gop_base_lo gop_width gop_height gop_stride "
                     "bpc mode_id depth_index pixel_format refresh_hz vbl_enabled pipe_active "

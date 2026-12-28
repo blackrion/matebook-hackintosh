@@ -33,7 +33,7 @@ bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
 echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
 cat >>"$tmp/REVIEW.txt" <<'LIST'
-Phase B8 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
+Phase B9 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动，START=1 为隔离实验。
 [x] 两个 Kext 均依赖 SystemKC，逐符号见 *.imports.tsv。禁止按 BootKC-only 注入。
 [x] 包检查核对 START 隔离、KDK 符号和虚表。仅隔离版内嵌已核对 SHA-256 的 70.53.0 CSS。
 [x] 接管代码已移除两项外部 Lease 请求。仿真验证启动 GOP 保护、双 GT Forcewake、SLPC、
@@ -48,6 +48,9 @@ Phase B8 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动�
     XeGOPProbeV1 仅证明寄存器读数一致。实测 EDO142 像素时钟、线性 aperture、VBlank 和 GOP 无闪屏。
     非目标格式、平铺或越界不能作为线性 CPU 映射。实测 XeFramebufferReady 发布后的 PCI 重匹配。
 [ ] 在独立 XeGraphics 复测 420v/x420 双平面、MPSMatrixLUColumnScale、GPU 时间戳及异常输入回收。
+[x] 离线联合测试覆盖 32 次第三方拥塞超时、3 次合成器超时、取消与陈旧票据。
+[ ] 核实 type 6 签名权限和 XeGraphicsDiag 的 compositor_faults/recoveries/rebuilds。
+    单硬件上下文仍需全 GT 停止确认，禁止将仿真视为真机并发上下文抢占。
 [ ] 验证共享 CT 下 CCS0 超时隔离、RCS0 翻页连续性和唤醒首帧。联合生命周期仅离线模拟。
 [ ] 独立 XeGraphics 复测可见函数表、RCS0 双 Pass GPU fence 与异步编译。现役 IntelXe 仅验证原型提交。
 [ ] 核对 XeQueueCounters 五项及可信优先级来源。时间片抢占仅离线仿真，未接入 GuC。

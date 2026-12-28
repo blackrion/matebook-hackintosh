@@ -76,7 +76,7 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         assert(id && writers[i] && readers[i] && surfaces.refs(id)==2);
     }
     R recovery;
-    auto bad=recovery.open(), good=recovery.open(), copy=recovery.open();
+    auto bad=recovery.open(), good=recovery.open(R::Compositor), copy=recovery.open();
     auto guilty=recovery.submit(R::CCS0,bad), replay=recovery.submit(R::CCS0,good);
     auto stale=recovery.head(R::CCS0);
     Scheduler scheduler(admission);
@@ -166,7 +166,44 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         auto transfer=recovery.submit(R::BCS0,copy);
         assert(transfer && recovery.head(R::BCS0).fence==transfer);
         assert(board.boot.stage(as.root(),transfer,R::BCS0) && gpu.copy.schedule(transfer,now+1000));
+        // Inject real CT expiry in the software model. Keep the normal
+        // display ticket on the same recovery queue as the attacker.
+        auto expire=[&](R::Engine lane,uint64_t owner) {
+            GuCTransport ct;
+            uint32_t ack[]={0x90001002,7,1};
+            assert(ct.registerLRC(7,0x1000,4) && ct.enable(20));
+            assert(ct.g2h.put(ack,3,0,false)==CTB::ok && ct.receive());
+            auto old=recovery.head(lane);
+            assert(ct.schedule(old.fence,40) && recovery.timeout(lane,ct,40));
+            assert(!recovery.submit(lane,owner) && !recovery.close(owner));
+            assert(recovery.acknowledge(lane,R::Quiescing,true));
+            assert(recovery.acknowledge(lane,R::Resetting,true));
+            assert(!recovery.acknowledge(lane,R::Rebinding,false));
+            assert(!recovery.submit(lane,owner));
+            assert(ct.registerLRC(8,0x2000,4) && ct.enable(60));
+            ack[1]=8;
+            assert(ct.g2h.put(ack,3,0,false)==CTB::ok && ct.receive());
+            assert(recovery.acknowledge(lane,R::Rebinding,ct.state()==GuCTransport::ready));
+            assert(!recovery.retire(lane,old));
+        };
+        if (i==80) for (unsigned j=0;j<3;j++) {
+            assert(recovery.submit(R::RCS0,good));
+            expire(R::RCS0,good);
+        }
+        bool attack=i>=40 && i<72;
+        auto lane=i%2 ? R::RCS0 : R::CCS0;
+        uint64_t attacker=0;
+        if (attack) {
+            attacker=recovery.open();
+            for (unsigned n=0;n<31;n++) assert(recovery.submit(lane,attacker));
+            assert(!recovery.submit(lane,attacker));
+        }
         auto fence=recovery.submit(R::RCS0,good);
+        if (attack) {
+            expire(lane,attacker);
+            assert(!recovery.submit(R::BCS0,attacker) && recovery.close(attacker));
+            assert(recovery.head(R::RCS0).fence==fence);
+        }
         assert(scheduler.submitJob(Scheduler::High,{fence,1},&cmd,sizeof(cmd)));
         assert(scheduler.next(job) && job.token==fence && !job.remaining);
         if (i==1) assert(scheduler.next(job) && job.token==guilty && !job.remaining);
@@ -201,6 +238,7 @@ static void scenario(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
     for (unsigned i=0;i<3;i++)
         assert(surfaces.close(writers[i],6) && surfaces.close(readers[i],8) && !surfaces.refs(board.boot.scanout(i)));
     assert(display.sequence[0]==6001 && display.sequence[1]==1 && display.sequence[2]==6001);
+    assert(recovery.stats.faults==3 && recovery.stats.recovered==3 && recovery.stats.rebuilt==1);
     assert(as.close(gpu) && recovery.close(copy));
     assert(recovery.close(bad) && recovery.close(good) && as.tables()==1);
 }
@@ -212,7 +250,7 @@ int main(int argc,char **argv) {
     auto xe=graphicsCounters.snapshot();
     auto fb=fbCounters.snapshot();
     for (unsigned i=0;i<9;i++) {
-        unsigned expect=i==Counters::hang || i==Counters::reset || i==Counters::banned_clients ? 1 :
+        unsigned expect=i==Counters::hang || i==Counters::reset ? 36 : i==Counters::banned_clients ? 33 :
                         i==Counters::rc6_transitions || i==Counters::mc6_transitions ? 2 : 0;
         assert(xe.value[i]==expect);
         assert(fb.value[i]==(i==FbCounters::intervals ? 6000u : i==FbCounters::bpc10_active ? 6001u : 0u));
@@ -221,5 +259,5 @@ int main(int argc,char **argv) {
     auto after=fbCounters.snapshot();
     for (unsigned i=0;i<9;i++)
         assert(after.value[i]==fb.value[i]+unsigned(i==FbCounters::bpc10_active));
-    puts("Joint 7D55: 50 x 120 triple-buffer frames, Tile4/linear 120/60 Hz + 1 wake, 16 resources, HPD, CCS timeout/replay, RCS IRQ + BCS CT stamp, AUX wake, 18 counters clean");
+    puts("Joint 7D55: 32 flood/TDR, 3 compositor recoveries, 1 rebuild, 50 x 120 triple-buffer frames, Tile4/linear 120/60 Hz + 1 wake, 16 resources, HPD, CCS timeout/replay, RCS IRQ + BCS CT stamp, AUX wake, 18 counters clean");
 }

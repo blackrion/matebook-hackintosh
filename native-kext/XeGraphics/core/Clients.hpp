@@ -41,6 +41,7 @@ public:
     explicit XeAccelCommandQueue(XeAccelSharedUserClient &owner) : shared(owner) {}
     uint64_t submit(uint64_t handle);
     bool complete(uint64_t fence);
+    bool cancel(uint64_t fence);
     uint64_t timeline() const { return completed; }
     void close();
 };
@@ -68,6 +69,7 @@ public:
     bool isOpen(unsigned type) const { return !closed && phase >= type; }
     bool externalMethod(unsigned type, unsigned selector, uint64_t input, uint64_t &output);
     bool complete(uint64_t fence) { return queue.complete(fence); }
+    bool cancel(uint64_t fence) { return queue.cancel(fence); }
     void close();
 };
 }

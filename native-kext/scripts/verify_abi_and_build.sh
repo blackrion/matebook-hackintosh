@@ -40,6 +40,7 @@ kernel_flags=( "${flags[@]}" -std=c++17 -mkernel -fapple-kext -fno-exceptions -f
         -DKERNEL -nostdinc -isystem "$sdk/System/Library/Frameworks/Kernel.framework/Headers" \
         -isystem "$("$cc" -print-resource-dir)/include" -Iabi/25G342)
 python3 -B tests/va_contract.py
+python3 -B tests/test_preflight.py
 va=$(python3 -B scripts/va_contract.py)
 for mode in 0 1; do
     # The platform gate requires the disabled x86_64 leaf to be xor/ret.

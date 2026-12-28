@@ -1,5 +1,34 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## Phase B9 · 合成器故障隔离与只读预检
+
+每个新共享连接先按普通客户端处理。仅在 Family2 返回同一 type 6 对象、且
+任务签名权限 `com.apple.private.iomfb.set-block-client-profile` 为 `windowserver`
+时提升优先级。此值来自 25G342 的 WindowServer 签名，尚未验证真机连接匹配。
+普通连接超时后禁止该连接继续提交。合成器丢弃故障批次，等待停止、复位和
+重绑定确认，连续第三次故障重建逻辑上下文。成功退休会清零连续故障次数。
+`XeGraphicsDiag` 发布 `compositor_faults`、`compositor_recoveries` 和
+`compositor_rebuilds`，后者是恢复次数的子集。
+
+联合测试在第一段 120 Hz 三缓冲翻页中注入 RCS0/CCS0 拥塞与超时。
+硬件适配器仍只接纳一个共享地址空间、一个在途批次。超时路径需要双 GT 停止确认，
+再重建 CT 和 LRC。任一步失败即停止，不能用软件模型证明物理屏幕零丢帧。
+Metal 取消与隔离为队列所有者内部接口，分别映射到 NotPermitted 和 AccessRevoked。
+事件超时返回 Timeout。仅返回布尔值的传输失败保持 Internal。
+
+在 `native-kext` 下运行以下命令。打包只生成离线副本，最后一条预检仅读取主机和审查包。
+
+```sh
+for mode in 0 1; do
+    XE_REVIEW_DIR="$PWD/build" XE_STAGE_ALLOW_START="$mode" bash scripts/stage_usb_package.sh || exit 1
+done
+python3 -B scripts/preflight_tier3_volume.py --stage build/review-1 --min-gib 80
+```
+
+80 GiB 是规划阈值。退出码 0 仅表示离线核验通过。JSON 列出根容器空间、签名、
+SHA-256、重新解析的 KC 导入、待核对的 AuxKC UUID 和 VA 状态。签名为临时签名。
+`boot_ready` 保持 false。安装与一分钟回滚清单只供审查，未执行也未计时。
+
 ## 离线构建
 
 在仓库根目录运行 `native-kext/scripts/verify_abi_and_build.sh`。默认执行完整离线门禁，

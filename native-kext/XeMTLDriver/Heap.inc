@@ -35,12 +35,16 @@
     @synchronized(self) {
         // A suballocation shares a VM object with its neighbours. Never
         // change the object's purgeability on behalf of just one child.
-        if (_mapping && s>=MTLPurgeableStateKeepCurrent && s<=MTLPurgeableStateEmpty) {
+        if (s<MTLPurgeableStateKeepCurrent || s>MTLPurgeableStateEmpty)
+            return MTLPurgeableStateKeepCurrent;
+        if (_mapping) {
             int state=s==MTLPurgeableStateKeepCurrent ? 0 : (int)s-MTLPurgeableStateNonVolatile;
             vm_purgable_t cmd=s==MTLPurgeableStateKeepCurrent ? VM_PURGABLE_GET_STATE : VM_PURGABLE_SET_STATE;
             if (mach_vm_purgable_control(mach_task_self(),_mapping,cmd,&state)!=KERN_SUCCESS)
                 return MTLPurgeableStateKeepCurrent;
-            return (MTLPurgeableState)((state&VM_PURGABLE_STATE_MASK)+MTLPurgeableStateNonVolatile);
+            state &= VM_PURGABLE_STATE_MASK;
+            if (state==VM_PURGABLE_DENY) return MTLPurgeableStateKeepCurrent;
+            return (MTLPurgeableState)(state+MTLPurgeableStateNonVolatile);
         }
         MTLPurgeableState old=_residency;
         if (s==MTLPurgeableStateKeepCurrent) return old;

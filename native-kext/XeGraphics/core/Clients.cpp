@@ -73,9 +73,13 @@ uint64_t XeAccelCommandQueue::submit(uint64_t handle) {
     return next++;
 }
 bool XeAccelCommandQueue::complete(uint64_t fence) {
+    if (!cancel(fence)) return false;
+    completed = fence;
+    return true;
+}
+bool XeAccelCommandQueue::cancel(uint64_t fence) {
     if (!count || ring[head].fence != fence) return false;
     shared.release(ring[head].handle);
-    completed = fence;
     head = (head + 1) % 8;
     --count;
     return true;

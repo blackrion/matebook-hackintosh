@@ -254,7 +254,7 @@ int main() {
     stuck.pm=0x8103;
     stuck.stuck=true;
     elapsed=0;
-    xe::GraphicsDiag diag;
+    xe::GraphicsSnapshot diag;
     IOService client;
     xe::PCIBinding binding;
     diag.mark(xe::Diagnostic::PCI);
@@ -269,6 +269,7 @@ int main() {
     const Snapshot failedPCI{
         {"step",2},{"failure",2},{"pci_command",0xffff},{"pci_pmcsr_before",0x8103},
         {"pci_pmcsr",0x8103},{"gmd_id",0},{"fw_gt0_ok",0},{"fw_gt1_ok",0},
+        {"compositor_faults",0},{"compositor_recoveries",0},{"compositor_rebuilds",0},
         {"guc_stage",0},{"ggtt_ok",0},{"irq_mode",0},{"wake_count",0}};
     assert(fields==failedPCI);
     // Serializer contract. Use distinct nonzero values for the populated fields.
@@ -280,10 +281,12 @@ int main() {
     diag.guc=3;
     diag.irq=2;
     diag.wakes=5;
+    diag.faults=6; diag.recovered=4; diag.rebuilt=1;
     diag.fields(capture);
     const Snapshot online{
         {"step",9},{"failure",0},{"pci_command",7},{"pci_pmcsr_before",0x8103},
         {"pci_pmcsr",0x8100},{"gmd_id",0x12345678},{"fw_gt0_ok",1},{"fw_gt1_ok",1},
+        {"compositor_faults",6},{"compositor_recoveries",4},{"compositor_rebuilds",1},
         {"guc_stage",3},{"ggtt_ok",1},{"irq_mode",2},{"wake_count",5}};
     assert(fields==online);
     fields.clear();
@@ -330,7 +333,7 @@ int main() {
     expected.at("mode_error")=5;
     expected.at("agdc_result")=7;
     assert(fields==expected);
-    puts("Diagnostic serializers: 12/12 graphics + 27/27 framebuffer, online and failure");
+    puts("Diagnostic serializers: 15/15 graphics + 27/27 framebuffer, online and failure");
     assert(xe::validBAR(0x1000000,4096,1<<24,false));
     assert(!xe::validBAR(0x1000000,0,1<<24,false));
     assert(!xe::validBAR(0x1000000,4096,1<<23,false));

@@ -239,7 +239,7 @@ bool AddressSpace::schedule(Graphics &device,uint32_t handle,uint64_t deadline) 
     if (device.beginJob() && device.guc.schedule(token, deadline)) return true;
     graphicsCounters.add(Counters::dispatch_faults);
     device.endJob();
-    session.complete(pending);
+    session.cancel(pending);
     pending = 0;
     return false;
 }
@@ -247,7 +247,7 @@ bool AddressSpace::schedule(Graphics &device,uint32_t handle,uint64_t deadline) 
 bool AddressSpace::dispatch(Graphics &gpu,uint32_t id,const void *cmd,uintptr_t bytes,void *ctx,Stage stage) {
     Scheduler::Job job{};
     if (pending) return admission.reject(Admission::excess);
-    return scheduler.submitJob(Scheduler::Normal,{gpu.nextToken,1},cmd,bytes) &&
+    return scheduler.submitJob(gpu.role==Recovery::Compositor ? Scheduler::High : Scheduler::Normal,{gpu.nextToken,1},cmd,bytes) &&
            scheduler.next(job) && !job.remaining && job.token==gpu.nextToken &&
            submitPrepared(gpu,id,ctx,stage);
 }
@@ -262,6 +262,27 @@ bool AddressSpace::timeout(Graphics &gpu,uint64_t expected) {
            gpu.recovery.acknowledge(Recovery::RCS0,Recovery::Resetting,true);
 }
 
+// Only after timeout() confirms DMA stop. Rebuild the pinned LRC and CT
+// once, never replay the failed batch or synthesize its completion stamp.
+bool AddressSpace::restart(Graphics &gpu,const Boot &boot) {
+    if (!pending || gpu.active() || !boot.prepare ||
+        !gpu.recovery.awaitingRebind(Recovery::RCS0,gpu.client) || !session.cancel(pending)) return false;
+    pending=0;
+    if (!boot.prepare(boot.context,root())) return false;
+    if (!gpu.start(boot)) {
+        if (boot.quiesce) boot.quiesce(boot.context);
+        return false;
+    }
+    for (unsigned i=0;i<10000 && gpu.guc.state()==GuCTransport::enabling;i++) {
+        if (gpu.guc.receive()) break;
+        gpu.io.delayUS(10);
+    }
+    if (gpu.activate() && gpu.recovery.acknowledge(Recovery::RCS0,Recovery::Rebinding,true))
+        return true;
+    gpu.stop();
+    return false;
+}
+
 bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stage stage) {
     if (pending) return admission.reject(Admission::excess);
     if (!stage || !device.ready() || !device.nextToken || !id || !find(id) ||
@@ -269,7 +290,7 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
         !session.externalMethod(8, 1, id, pending)) return false;
     token = device.nextToken++;
     if (!device.recovery.track(Recovery::RCS0,device.client,token)) {
-        session.complete(pending);
+        session.cancel(pending);
         pending=0;
         return false;
     }
@@ -280,7 +301,7 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
     // A staged LRC tail must not be consumed after its pages are unpinned.
     if (deadline) device.stop();
     else device.endJob();
-    session.complete(pending);
+    session.cancel(pending);
     pending = 0;
     return false;
 }

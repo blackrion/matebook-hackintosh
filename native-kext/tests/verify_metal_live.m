@@ -270,6 +270,7 @@ static int render(id<MTLDevice> d, id<MTLCommandQueue> q, BOOL live, BOOL tiled,
 #include "Wave19.inc"
 #include "Wave20.inc"
 #include "Wave21.inc"
+#include "Isolation.inc"
 #include "Reflected.inc"
 
 // Isolate deliberate misuse from the normal Metal lifecycle. The prototype
@@ -324,6 +325,7 @@ int main(int argc, char **argv) {
         id<MTLCommandQueue> q = [d newCommandQueue];
         CHECK(q);
         if (!strcmp(argv[2],"reject")) return rejectionTests(q);
+        if (!strcmp(argv[2],"offline")) CHECK(!isolationTest(d));
         if (!strcmp(argv[2],"reflected")) {
             CHECK(getenv("XE_REFLECT_TAG"));
             for (unsigned n=0;n<6;n++) @autoreleasepool {

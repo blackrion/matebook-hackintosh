@@ -38,13 +38,23 @@ struct alignas(8) GraphicsDiag : Diagnostic {
     PCIState pci{};
     uint32_t gmd=0, guc=0, irq=0, wakes=0;
     bool fw[2]{}, ggtt=false;
+    template<class Emit> void fields(Emit emit) const;
+};
+// Stack snapshot keeps the accelerator's audited class size unchanged.
+struct GraphicsSnapshot : GraphicsDiag {
+    uint64_t faults=0, recovered=0, rebuilt=0;
     template<class Emit> void fields(Emit emit) const {
         emit("step",step); emit("failure",failure); emit("pci_command",pci.command);
         emit("pci_pmcsr_before",pci.before); emit("pci_pmcsr",pci.pmcsr);
+        emit("compositor_faults",faults); emit("compositor_recoveries",recovered);
+        emit("compositor_rebuilds",rebuilt);
         emit("gmd_id",gmd); emit("fw_gt0_ok",fw[0]); emit("fw_gt1_ok",fw[1]);
         emit("guc_stage",guc); emit("ggtt_ok",ggtt); emit("irq_mode",irq); emit("wake_count",wakes);
     }
 };
+template<class Emit> void GraphicsDiag::fields(Emit emit) const {
+    GraphicsSnapshot{*this}.fields(emit);
+}
 struct FrameDiag : Diagnostic {
     static constexpr auto name="XeFramebufferDiag";
     bool bound=false, vbl=false, active=false;

@@ -83,9 +83,11 @@ static void fences() {
     for (unsigned i = 2; i <= 9; ++i) assert(q.complete(i) && q.timeline() == i);
     assert(!s.refs(id));
     id = s.allocate();
-    assert(q.submit(id) == 10);
+    assert(q.submit(id)==10 && !q.cancel(9) && q.cancel(10));
+    assert(q.timeline()==9 && !q.complete(10) && s.refs(id)==1);
+    assert(q.submit(id)==11);
     q.close();
-    assert(q.timeline() == 9 && !q.complete(10) && !q.submit(id) && s.refs(id) == 1);
+    assert(q.timeline() == 9 && !q.complete(11) && !q.submit(id) && s.refs(id) == 1);
 }
 static void session() {
     Session s;

@@ -37,7 +37,8 @@ struct PowerLease {
 };
 class Graphics {
     Recovery recovery;
-    uint64_t client=recovery.open();
+    uint64_t client;
+    Recovery::Role role;
     PowerLease lease{};
     PowerMgmt power[2];
     bool online = false, sleeping = false, boosted = false, bootWake = false;
@@ -55,7 +56,16 @@ class Graphics {
     friend class AddressSpace;
 public:
     GuCTransport guc, compute, copy;
-    explicit Graphics(XeMMIO m) : io(m), wake(m) {}
+    explicit Graphics(XeMMIO m,Recovery::Role r=Recovery::Application)
+        : client(recovery.open(r)), role(r), io(m), wake(m) {}
+    // Called exactly once for each newly admitted Family2 shared owner.
+    bool connect(Recovery::Role r) {
+        if (!ready() || !recovery.close(client)) return false;
+        role=r;
+        client=recovery.open(r);
+        return client!=0;
+    }
+    Recovery::Stats recoveryStats() const { return recovery.stats; }
     bool attachPower(const PowerLease &);
     bool activate();
     bool sleep();
@@ -105,6 +115,7 @@ public:
     bool submit(Graphics &, const void *, unsigned, uint64_t deadline);
     bool dispatch(Graphics &,uint32_t,const void *,uintptr_t,void *,Stage);
     bool timeout(Graphics &,uint64_t token);
+    bool restart(Graphics &,const Boot &);
     bool submitPrepared(Graphics &, uint32_t id, void *, Stage);
     bool complete(Graphics &, uint64_t fence);
     bool close(Graphics &);

@@ -16,6 +16,7 @@ static atomic_uint_fast64_t nextCommand = 1;
 @interface XeMTLCommandQueue : NSObject
 @property XePrototypeDevice *owner;
 @property dispatch_queue_t worker;
+@property BOOL revoked;
 @end
 @interface XeFence : NSObject
 @property id<MTLDevice> device;
@@ -39,6 +40,8 @@ static atomic_uint_fast64_t nextCommand = 1;
 @property BOOL active, invalid;
 @property (copy) BOOL (^operation)(const XeTransport *);
 @property MTLCommandBufferStatus result;
+@property NSError *failure;
+@property BOOL cancelled;
 @property XeTimes timing;
 @end
 #include "Heap.inc"
@@ -174,6 +177,7 @@ static atomic_uint_fast64_t nextCommand = 1;
 @end
 
 @implementation XeMTLCommandQueue
+- (void)xeRevoke { self.revoked=YES; }
 + (void)initialize {
     if (self != XeMTLCommandQueue.class) return;
     // xctrace's stock Logging template has an empty Dynamic Subsystems list.
@@ -239,16 +243,20 @@ static atomic_uint_fast64_t nextCommand = 1;
     else _bound->samplers[s][i]=(id)v;
 }
 - (BOOL)canEncode {
-    if (!_cb || !_cb.active || _cb.operation || _cb.result) {
+    if (!_cb || !_cb.active || _cb.operation || _cb.result || _cb.invalid || _cb.cancelled) {
         _cb.invalid = YES;
         return NO;
     }
     return YES;
 }
 - (void)endEncoding {
-    if (!_cb.operation) _cb.invalid = YES;
-    _cb.active = NO;
-    _cb = nil;
+    XeMTLCommandBuffer *cb=_cb;
+    @synchronized(cb) {
+        if (!_cb || cb.result) return;
+        if (!cb.operation) cb.invalid=YES;
+        cb.active=NO;
+        _cb=nil;
+    }
 }
 @end
 
@@ -487,12 +495,15 @@ static atomic_uint_fast64_t nextCommand = 1;
     return nil;
 }
 - (BOOL)begin {
-    if (_result || _active || _operation || _invalid) {
-        _invalid = YES;
-        return NO;
+    @synchronized(self) {
+        if (_result || _cancelled || _queue.revoked) return NO;
+        if (_active || _operation || _invalid) {
+            _invalid=YES;
+            return NO;
+        }
+        _active=YES;
+        return YES;
     }
-    _active = YES;
-    return YES;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     if (![self begin]) return nil;
@@ -577,6 +588,18 @@ static atomic_uint_fast64_t nextCommand = 1;
     _event = (XeSharedEvent *)event;
     _signal = value;
 }
+// Internal queue-owner hooks. Metal has no public cancellation selector
+// or cancellation code. Never interrupt a scheduled DMA operation.
+- (void)xeCancel {
+    @synchronized(self) {
+        if (_result<=MTLCommandBufferStatusCommitted) _cancelled=YES;
+    }
+}
+- (void)failCommand:(MTLCommandBufferError)code reason:(NSString *)reason {
+    _failure=[NSError errorWithDomain:MTLCommandBufferErrorDomain code:code
+                             userInfo:@{NSLocalizedDescriptionKey:reason}];
+    _result=MTLCommandBufferStatusError;
+}
 - (void)commit {
     @synchronized(self) {
         // Offline objects do not pass through Apple's debug queue proxy.
@@ -588,22 +611,37 @@ static atomic_uint_fast64_t nextCommand = 1;
         BOOL (^operation)(const XeTransport *) = _operation;
         _operation = nil;
         BOOL valid = !_producer && _queue.owner.transport && !_active && !_invalid && operation;
-        _result = valid ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusError;
+        _producer=nil;
+        _fence=nil;
+        if (_queue.revoked) [self failCommand:MTLCommandBufferErrorAccessRevoked reason:@"Queue isolated"];
+        else if (_cancelled) [self failCommand:MTLCommandBufferErrorNotPermitted reason:@"Submission cancelled"];
+        else if (!valid) [self failCommand:MTLCommandBufferErrorInvalidResource reason:@"Invalid command encoding"];
+        else _result=MTLCommandBufferStatusCommitted;
         if (_traceID)
             os_signpost_interval_begin(commandLog, _traceID, "CommandBuffer", "cb=%{public}llu", _traceID);
         dispatch_group_async(_completion, _queue.worker, ^{
-            BOOL ok = valid && (!self.dependency ||
+            BOOL ok = !self.failure && (!self.dependency ||
                 [self.dependency waitUntilSignaledValue:self.threshold timeoutMS:5000]);
             XeTimes times={0};
+            @synchronized(self) {
+                if (!self.failure) {
+                    if (self.queue.revoked) [self failCommand:MTLCommandBufferErrorAccessRevoked reason:@"Queue isolated"];
+                    else if (self.cancelled) [self failCommand:MTLCommandBufferErrorNotPermitted reason:@"Submission cancelled"];
+                    else if (!ok) [self failCommand:MTLCommandBufferErrorTimeout reason:@"Shared event timeout"];
+                    else self.result=MTLCommandBufferStatusScheduled;
+                }
+                ok=!self.failure;
+                self.dependency=nil;
+            }
             if (ok) {
-                @synchronized(self) { self.result=MTLCommandBufferStatusScheduled; }
                 xeMeasure(&times);
                 ok=operation(self.queue.owner.transport);
                 xeMeasure(NULL);
             }
             @synchronized(self) {
                 if (ok) self.timing=times;
-                self.result = ok ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError;
+                if (ok) self.result=MTLCommandBufferStatusCompleted;
+                else if (!self.failure) [self failCommand:MTLCommandBufferErrorInternal reason:@"Transport failed"];
                 if (ok) self.event.signaledValue = self.signal;
             }
             if (self->_traceID)
@@ -636,10 +674,7 @@ static atomic_uint_fast64_t nextCommand = 1;
     }
 }
 - (NSError *)error {
-    return self.status == MTLCommandBufferStatusError ? [NSError errorWithDomain:MTLCommandBufferErrorDomain
-                                                                            code:MTLCommandBufferErrorInternal
-                                                                        userInfo:nil]
-                                                      : nil;
+    @synchronized(self) { return _failure; }
 }
 @end
 

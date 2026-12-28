@@ -73,6 +73,28 @@ int main(int argc,char **argv) {
     for (auto f:{Board::wake,Board::gt,Board::size,Board::base,Board::dma,
                  Board::ready,Board::klv,Board::enable,Board::mediaWake,Board::mediaDMA,Board::mediaReply}) { Board s; s.fault=f; s.run(); }
     for (unsigned i=1;i<=2;++i) { Board s; s.shutdownFault=i; s.run(); }
+    Board isolated;
+    isolated.run(nullptr,[](Board &board,Graphics &gpu,XeHardwareOwner &owner) {
+        auto &as=*owner.space;
+        uint32_t handle=0;
+        assert(as.open(5) && as.open(6) && as.bind(0x400000,0x800000,65536,handle));
+        XeKernelCommand cmd{2,sizeof(cmd),0};
+        auto submit=[&] {
+            return as.dispatch(gpu,handle,&cmd,sizeof(cmd),&board.boot,[](void *p,uint64_t root,uint64_t token){
+                return static_cast<GuCBoot *>(p)->stage(root,token);
+            });
+        };
+        assert(submit() && as.timeout(gpu,1) && as.restart(gpu,owner.boot));
+        assert(!submit() && gpu.connect(Recovery::Compositor));
+        for (unsigned i=0;i<3;i++) {
+            assert(submit());
+            auto token=gpu.guc.runningToken();
+            assert(as.timeout(gpu,token) && as.restart(gpu,owner.boot) && !as.complete(gpu,token));
+        }
+        auto stats=gpu.recoveryStats();
+        assert(stats.faults==3 && stats.recovered==3 && stats.rebuilt==1);
+        assert(submit() && as.complete(gpu,gpu.guc.runningToken()) && as.close(gpu));
+    });
     Board lost;
     lost.run(nullptr,[](Board &board,Graphics &gpu,XeHardwareOwner &owner) {
         auto &as=*owner.space;
