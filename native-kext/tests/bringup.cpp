@@ -196,6 +196,7 @@ int main(int argc,char **argv) {
     Board flips; flips.run(nullptr,isolatedFlips);
     Board multiBoard; multiBoard.run(nullptr,multi);
     Board genericBoard; genericBoard.run(nullptr,genericExec);
+    if (getenv("XE_METAL_REPLAY")) { Board metal; metal.run(nullptr,replayMetal); }
     Sim transient;
     auto io=transient.io();
     io.store=[](void *p,uint32_t reg,uint32_t value) {

@@ -8,6 +8,7 @@
 #include "../../../native-metal/air/air_bc.h"
 
 @protocol XeOfflineInit
+- (instancetype)initWithAcceleratorPort:(unsigned int)port;
 + (instancetype)deviceWithAcceleratorPort:(unsigned int)port;
 @end
 
@@ -146,6 +147,61 @@ int main(int argc, const char **argv) {
         // Syntactically valid send right. The offline factory must refuse
         // allocation before attempting any transport or superclass init.
         CHECK([(Class<XeOfflineInit>)xe deviceWithAcceleratorPort:mach_task_self()] == nil);
+        CHECK(setenv("XE_MTL_LIVE","01",1)==0 && [xe alloc]==nil);
+        CHECK(setenv("XE_MTL_LIVE","1",1)==0);
+        id<XeOfflineInit> raw=[xe alloc];
+        CHECK(raw && ![raw initWithAcceleratorPort:MACH_PORT_NULL]);
+        CHECK(![(id<XeOfflineInit>)[xe alloc] initWithAcceleratorPort:MACH_PORT_DEAD]);
+        CHECK(![(Class<XeOfflineInit>)xe deviceWithAcceleratorPort:mach_task_self()]);
+        CHECK(unsetenv("XE_MTL_LIVE")==0 && ![xe alloc]);
+        CHECK(dlsym(io,"IOAccelResourceListAddResource") && dlsym(io,"IOAccelResourceGetGPUVirtualAddress"));
+        // Exercise the actual DSC list code without opening a user client.
+        // Equal low bytes share an 88-byte group, duplicate flags are ORed.
+        uint64_t list[128]={},groups[128]={};
+        void (*initList)(void *,void *,size_t,uint64_t,unsigned,void *,void *)=dlsym(io,"IOAccelResourceListInit");
+        unsigned (*add)(void *,const void *,unsigned)=dlsym(io,"IOAccelResourceListAddResource");
+        CHECK(initList && add);
+        initList(list,groups,sizeof(groups),1ull<<30,0,NULL,NULL);
+        uint64_t record[]={0,4096,13};
+        CHECK(add(list,record,0)==0 && add(list,record,1)==0);
+        record[2]=269;
+        CHECK(add(list,record,0)==1 && groups[0]==(13ull|(269ull<<32)) && groups[3]==4096);
+        CHECK((groups[9]&0xffff)==1 && (groups[10]>>48)==2);
+        Class res=NSClassFromString(@"MTLIOAccelResource");
+        Ivar info=class_getInstanceVariable(res,"_res");
+        CHECK(info && ivar_getOffset(info)==32);
+        NSDictionary *native=@{@"CommandQueue":@"CommandQueue",@"CommandBuffer":@"CommandBuffer",
+            @"Buffer":@"Buffer",@"Texture":@"Texture",@"BlitEncoder":@"BlitCommandEncoder",
+            @"ComputeEncoder":@"ComputeCommandEncoder",@"RenderEncoder":@"RenderCommandEncoder"};
+        for (NSString *name in native) {
+            Class child=NSClassFromString([@"XeMTLNative" stringByAppendingString:name]);
+            Class parent=NSClassFromString([@"MTLIOAccel" stringByAppendingString:native[name]]);
+            Protocol *api=NSProtocolFromString([@"MTL" stringByAppendingString:native[name]]);
+            CHECK(child && parent && api && class_getSuperclass(child)==parent && [NSBundle bundleForClass:child]==bundle);
+            CHECK(class_conformsToProtocol(child,api));
+            unsigned count=0,checked=0;
+            Method *methods=class_copyMethodList(child,&count);
+            for (unsigned i=0;i<count;i++) {
+                SEL sel=method_getName(methods[i]);
+                const char *expected=protocol_getMethodDescription(api,sel,YES,YES).types;
+                Method inherited=class_getInstanceMethod(parent,sel);
+                if (!expected && inherited) expected=method_getTypeEncoding(inherited);
+                if (!expected) continue;
+                CHECK(!strcmp(expected,method_getTypeEncoding(methods[i])));
+                checked++;
+            }
+            free(methods);
+            CHECK(checked);
+            printf("%s %u DSC/protocol encodings verified\n",class_getName(child),checked);
+        }
+        NSDictionary *privateTypes=@{@"resourceID":@"I16@0:8",@"gpuAddress":@"Q16@0:8",@"beginSegment:":@"v24@0:8^v16",
+            @"getCurrentKernelCommandBufferPointer:end:":@"v32@0:8^^v16^^v24",@"setCurrentKernelCommandBufferPointer:":@"v24@0:8^v16",
+            @"endCurrentSegment":@"v16@0:8",@"initWithQueue:retainedReferences:":@"@28@0:8@16c24"};
+        for (NSString *name in privateTypes) {
+            SEL sel=NSSelectorFromString(name);
+            Method method=class_getInstanceMethod(res,sel) ?: class_getInstanceMethod(NSClassFromString(@"MTLIOAccelCommandBuffer"),sel);
+            CHECK(method && !strcmp(method_getTypeEncoding(method),[privateTypes[name] UTF8String]));
+        }
         NSDictionary *chains = @{
             @"MTLCommandQueue": @[@"MTLIOAccelCommandQueue", @712, @"_MTLCommandQueue", @"_MTLObjectWithLabel"],
             @"MTLCommandBuffer": @[@"MTLIOAccelCommandBuffer", @768, @"_MTLCommandBuffer", @"_MTLObjectWithLabel"],

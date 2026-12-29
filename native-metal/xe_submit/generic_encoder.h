@@ -6,7 +6,7 @@
 
 typedef enum { NM_OK, NM_INVALID, NM_SLOT, NM_MISSING, NM_RANGE, NM_UNSUPPORTED,
                NM_COMPILE, NM_LAYOUT } nm_status;
-typedef struct { uint64_t va, bytes; } nm_range;
+#include "image_binding.h"
 // Sorted live allocations. Map the returned ranges in the same private VM.
 // Release only after the last GPU fence. The control pages precede all resources.
 typedef struct {
@@ -19,16 +19,6 @@ nm_status nm_va_alloc(nm_va *, uint64_t bytes, uint64_t alignment, nm_range *);
 nm_status nm_va_free(nm_va *, nm_range);
 void nm_va_destroy(nm_va *);
 
-typedef enum { NM_BGRA8, NM_RGBA8, NM_RGB10A2, NM_BGRA8_SRGB, NM_RG11B10F,
-               NM_RGBA16F, NM_R32F, NM_RG32F, NM_R8, NM_RG8, NM_R16, NM_RG16 } nm_format;
-typedef struct {
-    nm_range memory;
-    unsigned width, height, pitch;
-    nm_format format;
-    bool tile4;
-    unsigned layers; // depth or array length, zero for 2D
-    bool msaa4; // Tile64 ARRAY, mutually exclusive with tile4
-} nm_image;
 typedef struct {
     enum nm_address { NM_CLAMP, NM_REPEAT, NM_MIRROR_REPEAT, NM_BORDER } x,y,z;
     enum { NM_NEVER, NM_LESS, NM_EQUAL, NM_LEQUAL, NM_GREATER, NM_NOT_EQUAL,

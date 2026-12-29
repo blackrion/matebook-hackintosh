@@ -22,6 +22,7 @@ static BOOL reflectedBlend(MTLRenderPipelineColorAttachmentDescriptor *a,nm_blen
            reflectedFactor(a.destinationRGBBlendFactor,&out->dst);
 }
 
+static id xeVertexLayout(MTLRenderPipelineDescriptor *,nm_vertex_layout [16]);
 static id reflectedRender(MTLRenderPipelineDescriptor *d,XeMTLFunction *vs,
                           XeMTLFunction *fs,NSError **error) {
     BOOL depth=d.depthAttachmentPixelFormat==MTLPixelFormatDepth32Float;
@@ -39,8 +40,17 @@ static id reflectedRender(MTLRenderPipelineDescriptor *d,XeMTLFunction *vs,
             a.writeMask!=MTLColorWriteMaskAll || !reflectedBlend(a,&state->_targets[i])) return nil;
         state->_formats[i]=a.pixelFormat;
     }
-    for (unsigned i=16;i<31;i++) if (d.vertexDescriptor.attributes[i].format) return nil;
     nm_vertex_layout attrs[16]={0};
+    if (!xeVertexLayout(d,attrs)) return nil;
+    nm_pipeline *p=state->_generic=calloc(1,sizeof(*p));
+    if (!p || nm_link(p,&vs->_air,&fs->_air,attrs,depth,false,32)!=NM_OK)
+        return fail(error,MTLLibraryErrorDomain,MTLLibraryErrorCompileFailure,@"Unsupported reflected render pipeline");
+    state->_format=state->_formats[0];
+    return state;
+}
+
+static id xeVertexLayout(MTLRenderPipelineDescriptor *d,nm_vertex_layout attrs[16]) {
+    for (unsigned i=16;i<31;i++) if (d.vertexDescriptor.attributes[i].format) return nil;
     for (unsigned i=0;i<16;i++) {
         MTLVertexAttributeDescriptor *attr=d.vertexDescriptor.attributes[i];
         if (!attr.format) continue;
@@ -61,9 +71,5 @@ static id reflectedRender(MTLRenderPipelineDescriptor *d,XeMTLFunction *vs,
         }
         attrs[i]=v;
     }
-    nm_pipeline *p=state->_generic=calloc(1,sizeof(*p));
-    if (!p || nm_link(p,&vs->_air,&fs->_air,attrs,depth,false,32)!=NM_OK)
-        return fail(error,MTLLibraryErrorDomain,MTLLibraryErrorCompileFailure,@"Unsupported reflected render pipeline");
-    state->_format=state->_formats[0];
-    return state;
+    return d;
 }

@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: MIT
 #import "Offline.h"
+#import <objc/runtime.h>
+
+static char xeDeviceKey;
+static id xeOwned(id object,id device) {
+    if (object && device) objc_setAssociatedObject(object,&xeDeviceKey,device,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return object;
+}
 #import <IOSurface/IOSurface.h>
 #include "XeTransport.h"
 #include "Surface.h"
@@ -10,7 +17,7 @@
 // the real superclass chain and method encodings in the running DSC.
 @interface _MTLDevice : NSObject
 @end
-@interface MTLIOAccelDevice : _MTLDevice
+@interface MTLIOAccelDevice : _MTLDevice <MTLDevice>
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (NSString *)name;
 - (uint64_t)registryID;
@@ -18,7 +25,7 @@
 - (id<MTLFence>)newFence;
 @end
 
-@interface XeMTLDevice : MTLIOAccelDevice <XeCompiler, XeDeviceFactory>
+@interface XeMTLDevice : MTLIOAccelDevice <MTLDevice, XeCompiler, XeDeviceFactory>
 + (instancetype)deviceWithAcceleratorPort:(io_service_t)port;
 + (id<MTLRenderPipelineState>)render:(MTLRenderPipelineDescriptor *)desc device:(id)device strict:(BOOL)strict error:(NSError **)error;
 @end
@@ -102,6 +109,7 @@ static BOOL argumentLayout(const nm_air_module_t *m) {
     NSData *_bitcode, *_key, *_values;
     nm_specialization _spec;
 }
+- (id<MTLDevice>)device { return objc_getAssociatedObject(self,&xeDeviceKey); }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)i {
     if (i || !argumentLayout(&_air))
         [NSException raise:NSInvalidArgumentException
@@ -142,6 +150,7 @@ static NSData *digest(NSData *data) {
 - (void)dealloc {
     nm_metallib_dispose(&_lib);
 }
+- (id<MTLDevice>)device { return objc_getAssociatedObject(self,&xeDeviceKey); }
 - (NSArray<NSString *> *)functionNames { return _entries.allKeys; }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
     NSNumber *index=name ? _entries[name] : nil;
@@ -153,7 +162,7 @@ static NSData *digest(NSData *data) {
     if (!nm_air_bc_decode(fn->_bitcode.bytes,fn->_bitcode.length,f->name,&fn->_air,msg,sizeof(msg)) ||
         fn->_air.stage!=f->stage) return nil;
     fn->_key=digest(fn->_bitcode);
-    return (id)fn;
+    return xeOwned(fn,self.device);
 }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values
                                 error:(NSError **)error {
@@ -199,6 +208,7 @@ static NSData *digest(NSData *data) {
     if (_generic) { nm_pipeline_free(_generic); free(_generic); }
     if (_kernel) { nm_intel_cs_binary_dispose(_kernel); free(_kernel); }
 }
+- (id<MTLDevice>)device { return objc_getAssociatedObject(self,&xeDeviceKey); }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _kernel ? _kernel->shared_bytes : 0; }
 - (NSUInteger)threadExecutionWidth { return _width; }
@@ -245,6 +255,7 @@ static XeMTLComputePipelineState *linkVisible(XeMTLFunction *entry, XeMTLFunctio
     free(_dev);
     if (_program) { nm_render_dispose(_program); free(_program); }
 }
+- (id<MTLDevice>)device { return objc_getAssociatedObject(self,&xeDeviceKey); }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 0; }
 - (NSData *)xeCode:(MTLFunctionType)s {
     return s == MTLFunctionTypeVertex ? _vertex : s == MTLFunctionTypeFragment ? _fragment : nil;
@@ -285,9 +296,15 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
 
 #include "Layout.inc"
 #include "Archive.inc"
+static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *);
 #include "Commands.inc"
 
 #include "ReflectedPipeline.inc"
+#include "LiveResources.inc"
+#include "LivePackets.inc"
+#include "LiveCommands.inc"
+#include "LiveEncoders.inc"
+#include "LiveSubmit.inc"
 @implementation XeMTLDevice
 #include "ArchiveDevice.inc"
 #include "Async.inc"
@@ -298,30 +315,8 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     device.transport = transport;
     return (id)device;
 }
-// _MTLDevice dealloc assumes initialized dispatch objects. Never allocate
-// an uninitialized device on the offline path, even via +new or +alloc.
-+ (instancetype)allocWithZone:(NSZone *)zone { return nil; }
-+ (instancetype)deviceWithAcceleratorPort:(io_service_t)port {
-    if (!MACH_PORT_VALID(port)) return nil;
-    // +allocWithZone: keeps even valid ports offline.
-    return [[self alloc] initWithAcceleratorPort:port];
-}
-- (instancetype)initWithAcceleratorPort:(io_service_t)port {
-    return [super initWithAcceleratorPort:port];
-}
-- (NSString *)name { return @"Intel Xe-LPG (offline compiler)"; }
-- (uint64_t)registryID { return [super registryID]; }
-- (id<MTLCommandQueue>)newCommandQueue { return nil; }
+#include "LiveDevice.inc"
 #include "Fence.inc"
-- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
-    return [XeMTLDevice xeNewLibraryWithData:data error:error];
-}
-- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)error {
-    return [XeMTLDevice xeNewComputePipelineStateWithFunction:fn error:error];
-}
-- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error {
-    return [XeMTLDevice render:desc device:self strict:NO error:error];
-}
 
 + (id<MTLLibrary>)xeNewLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
     const void *bytes = NULL;

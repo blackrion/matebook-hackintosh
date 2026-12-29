@@ -83,6 +83,13 @@ objects+=(build/XeTransport.o build/IOAccel.o build/Native.o)
     -framework IOKit -framework CoreFoundation -o build/xe_m1_live_probe
 codesign --force --sign - build/xe_m1_live_probe
 codesign --verify --strict build/xe_m1_live_probe
+"$cc" "${flags[@]}" -fobjc-arc -Ibuild tests/xe_metal_live_probe.m \
+    -framework Metal -framework Foundation -framework IOSurface -o build/xe_metal_live_probe
+codesign --force --sign - build/xe_metal_live_probe
+codesign --verify --strict build/xe_metal_live_probe
+status=0
+XE_MTL_LIVE=0 build/xe_metal_live_probe --stage all || status=$?
+[[ $status == 77 ]]
 bundle="$PWD/build/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
 mkdir -p "$(dirname "$bin")"
@@ -99,7 +106,10 @@ if [[ $mode_host == full ]]; then
     source scripts/check_gen4.sh
     export XE_REFLECTED_FIXTURES=1
 fi
-XE_BATCH_FIXTURES=1 host_tests "$mode_host"
+"$cc" "${flags[@]}" -fobjc-arc -UNDEBUG tests/metal_replay.m \
+    -framework Metal -framework Foundation -o build/metal_replay
+build/metal_replay "$bundle" build/metal.exec
+XE_METAL_REPLAY="$PWD/build/metal.exec" XE_BATCH_FIXTURES=1 host_tests "$mode_host"
 "${compile_c[@]}" "${flags[@]}" -fobjc-arc -c abi/25G342/verify_metal.m -o build/verify_metal.o
 "$cc" "${flags[@]}" -fobjc-arc build/verify_metal.o \
     -framework Foundation -framework Metal -o build/verify_metal

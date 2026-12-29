@@ -3,6 +3,38 @@
 #include <thread>
 #include <mutex>
 #include "../XeGraphics/core/FamilyList.hpp"
+static void replayMetal(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
+    FILE *f=fopen(getenv("XE_METAL_REPLAY"),"rb");
+    auto &as=*owner.clientSpace(1);
+    assert(f && as.open(5) && as.open(6));
+    uint32_t ids[12]={};
+    for (unsigned i=1;i<12;i++) {
+        assert(as.bind(0x123410000000ull+i*0x100000,0x20000000+i*0x100000,262144,ids[i]));
+    }
+    unsigned engines=0;
+    for (unsigned i=1;i<=7;i++) {
+        XeBatchExec cmd{};
+        uint32_t words[1024]={};
+        assert(fread(&cmd,sizeof(cmd),1,f)==1 && cmd.batchResourceID>0 && cmd.batchResourceID<12 &&
+               !cmd.batchOffset && cmd.batchBytes<=sizeof(words) && fread(words,cmd.batchBytes,1,f)==1);
+        auto inspect=[](void *ptr,unsigned offset,unsigned bytes,uint32_t &end) {
+            if (offset || bytes>4096 || bytes<4 || bytes%4) return false;
+            end=static_cast<uint32_t *>(ptr)[bytes/4-1];
+            return true;
+        };
+        as.familyStamp=i;
+        assert(as.dispatchExec(gpu,cmd,ids[cmd.batchResourceID],words,inspect));
+        auto &slot=gpu.clients->slots[as.lane];
+        auto ring=static_cast<uint32_t *>(board.allocs[11].cpu)+page/2+as.lane*Contexts::stride/4;
+        auto start=ring+((slot.tail+ringBytes-(cmd.engine==XeMICopy ? 96:128))%ringBytes)/4;
+        uint64_t address=0x123410000000ull+cmd.batchResourceID*0x100000;
+        assert(start[0]==0x18800101 && start[1]==uint32_t(address) && start[2]==address>>32);
+        assert(as.complete(gpu,slot.last));
+        engines|=1u<<cmd.engine;
+    }
+    assert(engines==7 && fgetc(f)==EOF && !ferror(f) && !fclose(f) && as.close(gpu));
+    puts("XeMTLNative -> XeBatchExec -> AddressSpace + Contexts: 7/7 BBS and completions passed");
+}
 static void genericExec(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
     auto &a=*owner.clientSpace(1),&b=*owner.clientSpace(2);
     auto &bank=*gpu.clients;

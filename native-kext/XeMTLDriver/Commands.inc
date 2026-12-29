@@ -55,11 +55,14 @@ static atomic_uint_fast64_t nextCommand = 1;
 @property (weak) XeMTLBuffer *argSource, *argDestination;
 @property NSUInteger argOffset;
 @end
-@interface XeMTLSamplerState : NSObject
+@interface XeMTLSamplerState : NSObject <MTLSamplerState>
+@property(nonatomic,strong) id<MTLDevice> device;
+@property(nonatomic,strong) NSString *label;
 @property BOOL linearMip, linear, reflectedOnly;
 @property nm_sampler descriptor;
 @end
 @implementation XeMTLSamplerState
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){}; }
 @end
 // 25G342 render-pass attachments require this implementation protocol.
 // Its directly declared selector has encoding @24@0:8Q16 in the DSC.
@@ -727,6 +730,9 @@ static BOOL addressMode(MTLSamplerAddressMode m,enum nm_address *out) {
     return YES;
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
+    return xeMakeSampler(d);
+}
+static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *d) {
     nm_sampler desc={0};
     BOOL linear=d.minFilter==MTLSamplerMinMagFilterLinear;
     BOOL mip=d.mipFilter==MTLSamplerMipFilterLinear;
@@ -747,6 +753,7 @@ static BOOL addressMode(MTLSamplerAddressMode m,enum nm_address *out) {
     if (mip && extended) return nil;
     XeMTLSamplerState *s=[XeMTLSamplerState new];
     s.descriptor=desc;
+    s.label=d.label;
     s.linear=linear;
     s.linearMip=mip;
     s.reflectedOnly=extended || (linear && !mip);
