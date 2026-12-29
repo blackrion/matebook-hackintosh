@@ -195,6 +195,7 @@ int main(int argc,char **argv) {
     Board sharedBoard; sharedBoard.run(nullptr,handoff);
     Board flips; flips.run(nullptr,isolatedFlips);
     Board multiBoard; multiBoard.run(nullptr,multi);
+    Board genericBoard; genericBoard.run(nullptr,genericExec);
     Sim transient;
     auto io=transient.io();
     io.store=[](void *p,uint32_t reg,uint32_t value) {

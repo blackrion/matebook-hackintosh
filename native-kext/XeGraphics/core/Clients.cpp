@@ -29,11 +29,15 @@ Method route(unsigned type, unsigned selector) {
 }
 
 uint64_t XeAccelSharedUserClient::allocate() {
-    if (next) for (auto &s : slots) if (!s.refs) {
+    if (!next || next>UINT32_MAX) return 0;
+    for (auto &s : slots) if (!s.refs) {
         s = {next++, 1, true};
         return s.id;
     }
-    return 0;
+    auto s=slots.grow();
+    if (!s) return 0;
+    *s={next++,1,true};
+    return s->id;
 }
 unsigned XeAccelSharedUserClient::refs(uint64_t id) const {
     for (auto &s : slots) if (s.id == id) return s.refs;
@@ -63,7 +67,7 @@ bool XeAccelSharedUserClient::release(uint64_t id) {
 }
 void XeAccelSharedUserClient::close() {
     next = 0;
-    for (auto &s : slots) s = {};
+    slots.clear();
 }
 
 uint64_t XeAccelCommandQueue::submit(uint64_t handle) {
@@ -128,6 +132,13 @@ bool xe::implemented(unsigned type, unsigned selector) {
         case Method::Config: case Method::Name:
         case Method::NewResource: case Method::DeleteResource:
         case Method::CreateShmem: case Method::DestroyShmem:
+        case Method::EventMachine: case Method::Stereo: case Method::GlobalID:
+        case Method::TraceFilter: case Method::DeviceInfo: case Method::Group:
+        case Method::APIProperty: case Method::Caps:
+        case Method::PageOff: case Method::Purgeable: case Method::SurfaceInfo:
+        case Method::ResourceInfo: case Method::SharedInfo: case Method::DirtyRing:
+        case Method::DirtyCommands: case Method::FenceMemory: case Method::DestroyEvent:
+        case Method::BulkPurgeable: case Method::Priority: case Method::QoS: case Method::QueueInfo:
         case Method::Notify: case Method::Submit: return true;
         default: return false;
     }
@@ -135,9 +146,28 @@ bool xe::implemented(unsigned type, unsigned selector) {
 
 // KDK 25G342: Device 6fbb0, Shared 77cb0/780a0, Queue 7c770.
 // Keep device-specific variable-length contents in their owning adapter.
-bool xe::accepts(Method method, unsigned scalars, unsigned input, unsigned output, bool async) {
+bool xe::accepts(Method method, unsigned scalars, unsigned input, unsigned output, bool async,unsigned results) {
     if (async != (method == Method::Notify)) return false;
+    if (method==Method::SurfaceInfo) return scalars==1 && !input && !output && results==5;
+    if (method==Method::Purgeable) return scalars==2 && !input && !output && results==1;
+    if (results) return false;
     switch (method) {
+        case Method::EventMachine: return !scalars && !input && output==600;
+        case Method::Stereo: return scalars==2 && !input && !output;
+        case Method::GlobalID: case Method::TraceFilter: return !scalars && !input && output==8;
+        case Method::DeviceInfo: case Method::DirtyRing: return !scalars && !input && output==24;
+        case Method::APIProperty: return !scalars && input==16;
+        case Method::Caps: return true; // Intel extension, parent decides availability.
+        case Method::PageOff: return !scalars && input==8 && !output;
+        case Method::ResourceInfo: return scalars==1 && !input && output;
+        case Method::Group: case Method::SharedInfo: return !scalars && !input && output==16;
+        case Method::DirtyCommands: return !scalars && !input && !output;
+        case Method::FenceMemory: return !scalars && input==8 && output==8;
+        case Method::DestroyEvent: return scalars==1 && !input && !output;
+        case Method::BulkPurgeable: return !scalars && input && output;
+        case Method::Priority: return !scalars && input==12 && !output;
+        case Method::QoS: return !scalars && input==4 && !output;
+        case Method::QueueInfo: return !scalars && input==1028 && output==8;
         case Method::Config: case Method::Name:
             return !scalars && !input && output == 64;
         case Method::NewResource:

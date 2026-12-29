@@ -30,6 +30,7 @@ struct Board : Sim {
     unsigned stalledID=0, lostAck=0;
     std::vector<unsigned> registrations, deregistrations;
     Block allocs[12]{};
+    std::vector<Block> tables;
     unsigned calls=0,live=0,fail=0;
     bool power=false;
     unsigned shutdownFault=0, upload=136;
@@ -150,7 +151,7 @@ struct Board : Sim {
             auto packet=ring+((tail+ringBytes-32)%ringBytes)/4;
             auto stamps=static_cast<uint32_t *>(boot.stamps().cpu);
             if (boot.clients.slots[i].family) {
-                assert(packet[0]==0x10400002 && packet[1]==w.address(StampPage) && packet[4]==0x01000000);
+                assert(packet[0]==0x10400002 && packet[1]==w.address(StampPage)+Contexts::stamp(i)+4 && packet[4]==0x01000000);
                 auto lane=ring+((tail+ringBytes-64)%ringBytes)/4;
                 bool copy=boot.clients.slots[i].kind==Contexts::Copy;
                 assert(lane[copy]==(copy ? 0x13004002u:0x10400002u));
@@ -163,7 +164,7 @@ struct Board : Sim {
                                time[2]==w.address(StampPage)+Contexts::stamp(i)+16 && !time[3]);
                         stamps[Contexts::stamp(i)/4+4]=42;
                     }
-                    stamps[0]=packet[3];
+                    stamps[Contexts::stamp(i)/4+1]=packet[3];
                 }
             } else {
                 assert(packet[2]==w.address(StampPage)+Contexts::stamp(i) && packet[5]==0x01000000);
@@ -196,6 +197,14 @@ struct Board : Sim {
             auto &s=*static_cast<Board *>(p); io=s.mmio(); return s.power;
         },[](void *){},[](void *p,unsigned n,CacheMode cache)->Block {
             auto &s=*static_cast<Board *>(p);
+            if (s.calls==12) {
+                assert(n==page && cache==CacheMode::Default);
+                void *cpu=nullptr;
+                assert(!posix_memalign(&cpu,page,n));
+                s.tables.push_back({cpu,cpu,0x180000000000ull+s.tables.size()*2*page,n});
+                ++s.live;
+                return s.tables.back();
+            }
             unsigned i=s.calls++;
             assert(i<12);
             constexpr unsigned slots[]={8,0,1,2,3,4,9,10,11,5,6,7};
@@ -207,7 +216,9 @@ struct Board : Sim {
             ++s.live;
             return s.allocs[slots[i]]={cpu,cpu,0x123400000000ull+(slots[i])*0x2000000,n};
         },[](void *p,Block b){
-            auto &s=*static_cast<Board *>(p); assert(s.live); --s.live; free(b.ref);
+            auto &s=*static_cast<Board *>(p); assert(s.live);
+            if (b.pa>=0x180000000000ull) s.tables[(b.pa-0x180000000000ull)/(2*page)]={};
+            --s.live; free(b.ref);
         },[](void *p,Block b,uint32_t a){ return static_cast<Board *>(p)->boot.pin(b,a); },
           [](void *p,Block b,uint32_t a){ static_cast<Board *>(p)->boot.unpin(b,a); }};
     }

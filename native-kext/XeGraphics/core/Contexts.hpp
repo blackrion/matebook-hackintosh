@@ -7,10 +7,18 @@ namespace xe {
 // until stamp retirement or DISABLE_DONE followed by DEREGISTER_DONE.
 class Contexts {
 public:
-    static constexpr unsigned capacity=6, first=4, stride=18*4096;
+    static constexpr unsigned capacity=32, first=4, stride=18*4096;
     enum Kind { Display, Render, Compute, Copy };
     enum State { Free, Parked, Ready, Running, Quarantined, Banned };
+    // At most six 32-byte packets per Family2 job, including first use.
+    // Reserve ample headroom for wrap and hardware ring prefetch.
+    static constexpr unsigned depth=32;
+    struct Job { uint32_t token, event; uint64_t deadline; bool timestamp; };
     struct Slot {
+        Job fifo[depth]{};
+        unsigned head=0,count=0;
+        Job &front() { return fifo[head]; }
+        const Job &front() const { return fifo[head]; }
         uint64_t owner=0, root=0, bells=0, submissions=0, resets=0;
         uint32_t tail=0, last=0;
         const void *access[XeMaxResources]{};
@@ -51,6 +59,13 @@ private:
     uint8_t *arena=nullptr, *tokens=nullptr;
     uint32_t base=0, pageVA=0;
     uint16_t sequence=0;
+    // The device exposes one Family2 channel. GPU writes are lane-local.
+    // Only a contiguous prefix of completed jobs may advance that channel.
+    struct Event { uint32_t stamp=0; bool done=false; };
+    static constexpr unsigned window=capacity*depth;
+    Event events[window]{};
+    unsigned firstEvent=0,eventCount=0;
+    void finish(uint32_t event,bool cancel);
     bool start(unsigned);
     bool send(unsigned,const uint32_t *,unsigned);
     bool ack(unsigned,unsigned);

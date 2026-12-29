@@ -8,6 +8,7 @@
 struct Memory {
     Sim &sim;
     unsigned fail = 0, live = 0;
+    uint64_t nextTable=0x100000000ull;
     bool mapped = false, pinned = false, ctPinned = false;
     xe::Allocator allocator() {
         return {this, [](void *ctx, xe::XeMMIO &io) {
@@ -26,11 +27,15 @@ struct Memory {
             void *p = nullptr;
             assert(!posix_memalign(&p, 4096, size));
             ++m.live;
+            if (m.pinned && size==4096) {
+                m.nextTable+=8192;
+                return {p,p,m.nextTable,size};
+            }
             return {p, m.fail == fault+1 ? nullptr : p,
                     m.fail == fault+2 ? 1u : m.live*0x100000, size-(m.fail == fault+3)};
         }, [](void *ctx, xe::Block b) {
             auto &m = *static_cast<Memory *>(ctx);
-            assert(m.live && !m.pinned);
+            assert(m.live && (!m.pinned || (b.pa>=0x100000000ull && b.length==4096)));
             free(b.ref);
             --m.live;
         }, [](void *ctx, xe::Block b, uint32_t addr) {

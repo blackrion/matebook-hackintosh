@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <stdint.h>
+#include "SlotTable.hpp"
 
 namespace xe {
 enum class Method {
@@ -13,13 +14,13 @@ enum class Method {
 };
 Method route(unsigned type, unsigned selector);
 bool implemented(unsigned type, unsigned selector);
-bool accepts(Method, unsigned scalars, unsigned input, unsigned output, bool async);
+bool accepts(Method, unsigned scalars, unsigned input, unsigned output, bool async,unsigned results=0);
 
 // One serialized owner per process. Monotonic handles never alias recycled slots.
 class XeAccelSharedUserClient {
     friend class Session;
     struct Resource { uint64_t id; unsigned refs; bool owned; };
-    Resource slots[32]{};
+    SlotTable<Resource> slots;
     uint64_t next = 1;
 public:
     uint64_t allocate();

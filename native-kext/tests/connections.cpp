@@ -144,6 +144,12 @@ static void resources() {
     Resource res;
     Import p;
     constexpr auto va = PPGTT::limit-32*4096;
+    assert(validBackingSize(0,0,512ull<<20,512ull<<20));
+    assert(validBackingSize(0,4097,8192,8192) && validBackingSize(0,4097,0,8192));
+    assert(validBackingSize(0x82,0,0,64ull<<20));
+    assert(!validBackingSize(0x82,0,0,(512ull<<20)+4096));
+    assert(!validBackingSize(0,0,0,4096) && !validBackingSize(0,0,8192,4096));
+    assert(!validBackingSize(0,0,4096,8192) && !validBackingSize(0,0,17,17));
     for (int fault = -2; fault < 32; ++fault) {
         if (fault == -1) continue;
         p.fail = fault;

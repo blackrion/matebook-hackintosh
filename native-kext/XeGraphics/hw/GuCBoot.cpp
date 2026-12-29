@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "GuCBoot.hpp"
 #include "../core/Cache.h"
+#ifdef KERNEL
+inline void *operator new(size_t,void *p) noexcept { return p; }
+#else
+#include <new>
+#endif
 namespace xe::mtl {
 bool GuCBoot::reserve(Slot s, unsigned bytes) {
     auto &b=blocks[s];
@@ -219,7 +224,9 @@ bool GuCBoot::release() {
         if (b.ref) memory.drop(memory.ctx,b);
         b={};
     }
-    clients={};
+    // Reconstruct in place. A temporary Contexts exceeds the kernel stack.
+    clients.~Contexts();
+    new (&clients) Contexts;
     memory={};
     window={};
     original={};

@@ -164,7 +164,7 @@ bool AddressSpace::bind(uint64_t address, uint64_t backing, uint32_t bytes, uint
     auto m=find(0);
     if (pending || !m || !address || !backing || !bytes || bytes % PPGTT::page ||
         address % PPGTT::large || backing % PPGTT::large ||
-        bytes > 32u*1024*1024 || address > PPGTT::limit-bytes ||
+        bytes > maxBytes || address > PPGTT::limit-bytes ||
         backing > PPGTT::limit-bytes || overlaps(backing,bytes,false)) return false;
     auto &va=m->va;
     auto &size=m->size;
@@ -195,7 +195,7 @@ bool AddressSpace::mapPages(uint64_t address,uint32_t bytes,void *d,
                             uint64_t (*page)(void *,unsigned),uint32_t &id,profile::Program kind) {
     id = 0;
     auto m=find(0);
-    if (pending || !m || !d || !page || !address || !bytes || bytes > 32u*1024*1024 ||
+    if (pending || !m || !d || !page || !address || !bytes || bytes > maxBytes ||
         (address|bytes) % PPGTT::page || address > PPGTT::limit-bytes) return false;
     auto &va=m->va;
     auto &size=m->size;
@@ -251,7 +251,7 @@ bool AddressSpace::unbind(Mapping &m) {
 bool AddressSpace::remove(uint32_t id) {
     uint64_t ignored;
     auto m=find(id);
-    return !pending && id && m && session.externalMethod(6, 1, id, ignored) && unbind(*m);
+    return !pending && !outstanding && !quarantined() && id && m && session.externalMethod(6, 1, id, ignored) && unbind(*m);
 }
 
 bool AddressSpace::createShmem(uint32_t bytes) {
@@ -320,12 +320,9 @@ bool AddressSpace::dispatch(Graphics &gpu,uint32_t id,const void *cmd,uintptr_t 
 }
 
 bool AddressSpace::timeout(Graphics &gpu,uint64_t expected) {
-    if (lane>=0) {
-        if (!pending || expected!=token || !gpu.clients->revoke(unsigned(lane),root(),true) ||
-            !session.cancel(pending)) return false;
-        pt.unstage();
-        pending=0;
-        return gpu.endJob();
+    if (dedicated) {
+        int i=locate(expected);
+        return i>=0 && revoke(gpu,unsigned(i),true);
     }
     if (!pending || expected!=token || !gpu.recovery.timeout(Recovery::RCS0,gpu.guc,UINT64_MAX))
         return false;
@@ -360,9 +357,22 @@ bool AddressSpace::submitPrepared(Graphics &device, uint32_t id, void *ctx, Stag
     return publish(device,id,ctx,stage,nullptr);
 }
 
+bool AddressSpace::dispatchExec(Graphics &gpu,const XeBatchExec &cmd,uint32_t id,
+                                void *backing,Inspect inspect) {
+    auto m=id ? find(id):nullptr;
+    uint32_t end=0;
+    if (!dedicated || !familyStamp || !m || m->program!=profile::Data || !backing || !inspect ||
+        !xeBatchRange(&cmd,m->va,m->size) || !inspect(backing,cmd.batchOffset,cmd.batchBytes,end) ||
+        end!=XeMIEnd) return admission.reject(Admission::malformed);
+    Batch batch;
+    batch.packet.engine=cmd.engine;
+    batch.execVA=m->va+cmd.batchOffset;
+    return publish(gpu,id,nullptr,nullptr,&batch);
+}
+
 bool AddressSpace::dispatchBatch(Graphics &gpu,const Resident *list,unsigned count,const void *data,
                                  uintptr_t bytes,void *ctx,Stage stage) {
-    if (!dedicated || !list || !count || count>XeMaxResources || pending || !gpu.clients)
+    if (!dedicated || !list || !count || count>XeMaxResources || inFlight() || !gpu.clients)
         return admission.reject(Admission::bounds);
     Mapping *ranges[XeMaxResources];
     for (unsigned i=0;i<count;++i) {
@@ -393,40 +403,47 @@ bool AddressSpace::dispatchBatch(Graphics &gpu,const Resident *list,unsigned cou
     batch.access[0]=batch.primary;
     if (familyStamp && !pt.stage(batch.packet.words,batch.length+1)) return admission.reject(Admission::bounds);
     if (publish(gpu,list[0].id,ctx,stage,&batch)) return true;
-    pt.unstage();
+    if (!quarantined()) pt.unstage();
     return false;
 }
 
 bool AddressSpace::publish(Graphics &device,uint32_t id,void *ctx,Stage stage,const Batch *batch) {
     if (pending) return admission.reject(Admission::excess);
-    if (!stage || !device.ready() || !device.nextToken || !id || !find(id) ||
-        (!session.isOpen(8) && !session.open(8)) ||
-        !session.externalMethod(8, 1, id, pending)) return false;
-    token = device.nextToken++;
+    if ((!stage && !(batch && batch->execVA)) || !device.ready() || !device.nextToken ||
+        !id || !find(id) || (!session.isOpen(8) && !session.open(8))) return false;
     if (dedicated) {
-        if (device.clients && device.beginJob()) {
-            auto &bank=*device.clients;
-            auto kind=display ? Contexts::Display :
-                batch && batch->packet.engine==XeMICompute ? Contexts::Compute :
-                batch && batch->packet.engine==XeMICopy ? Contexts::Copy : Contexts::Render;
-            bool eligible=true;
-            if (lane>=0 && bank.slots[lane].kind!=kind) {
-                eligible=bank.slots[lane].state==Contexts::Ready && bank.available(unsigned(lane)) &&
-                         bank.revoke(unsigned(lane),root(),false);
-                if (eligible) lane=-1;
+        if (!device.clients || (bank && bank!=device.clients) || !device.beginJob()) return false;
+        bank=device.clients;
+        auto kind=batch && batch->packet.engine==XeMICompute ? Contexts::Compute :
+            batch && batch->packet.engine==XeMICopy ? Contexts::Copy :
+            display ? Contexts::Display : Contexts::Render;
+        pt.publish();
+        auto &selected=lanes[kind];
+        if (selected<0) {
+            selected=bank->open(root(),kind,root());
+            if (selected<0) {
+                // A failed register/enable can still leave this root in GuC.
+                // Retain the association so close cannot free it before reset.
+                for (unsigned i=0;i<Contexts::capacity;++i) {
+                    auto &s=bank->slots[i];
+                    if (s.owner==root() && s.kind==kind && s.state==Contexts::Quarantined) selected=int(i);
+                }
+                device.endJob();
+                return false;
             }
-            pt.publish();
-            if (lane<0) lane=bank.open(root(),kind,root());
-            if (eligible && lane>=0 && bank.submit(unsigned(lane),root(),token,batch,familyStamp)) {
-                if (display) stage(ctx,pt.root(),token);
-                return true;
-            }
-            device.endJob();
         }
-        session.cancel(pending);
-        pending=0;
+        uint64_t ticket=device.nextToken++;
+        if (selected>=0 && bank->submit(unsigned(selected),root(),ticket,batch,familyStamp)) {
+            lane=selected;
+            ++outstanding;
+            if (display && stage && !familyStamp) stage(ctx,pt.root(),ticket);
+            return true;
+        }
+        device.endJob();
         return false;
     }
+    if (!session.externalMethod(8,1,id,pending)) return false;
+    token=device.nextToken++;
     if (!device.recovery.track(Recovery::RCS0,device.client,token)) {
         session.cancel(pending);
         pending=0;
@@ -444,12 +461,23 @@ bool AddressSpace::publish(Graphics &device,uint32_t id,void *ctx,Stage stage,co
     return false;
 }
 
+int AddressSpace::locate(uint64_t fence) const {
+    for (auto i:lanes) if (i>=0 && bank->slots[i].count && bank->slots[i].front().token==fence) return i;
+    return -1;
+}
+bool AddressSpace::revoke(Graphics &device,unsigned i,bool fault) {
+    unsigned count=bank->slots[i].count;
+    if (device.clients!=bank || !bank->revoke(i,root(),fault)) return false;
+    outstanding-=count;
+    while (count--) device.endJob();
+    if (!outstanding && !quarantined()) pt.unstage();
+    return true;
+}
 bool AddressSpace::complete(Graphics &device, uint64_t fence) {
-    if (lane>=0) {
-        if (!pending || fence!=token || !device.clients->retire(unsigned(lane),root(),token) ||
-            !session.complete(pending)) return false;
-        pt.unstage();
-        pending=0;
+    if (dedicated) {
+        int i=locate(fence);
+        if (i<0 || device.clients!=bank || !bank->retire(unsigned(i),root(),fence)) return false;
+        if (!--outstanding && !quarantined()) pt.unstage();
         return device.endJob();
     }
     if (!pending || fence != token || !device.guc.retire(fence) || !session.complete(pending))
@@ -461,13 +489,12 @@ bool AddressSpace::complete(Graphics &device, uint64_t fence) {
 }
 
 bool AddressSpace::close(Graphics &device) {
-    if (lane>=0) {
-        if (!device.clients->revoke(unsigned(lane),root(),false)) return false;
-        lane=-1;
-        pt.unstage();
-        if (pending) device.endJob();
-        pending=0;
+    for (auto &i:lanes) if (i>=0) {
+        if (!revoke(device,unsigned(i),false)) return false;
+        i=-1;
     }
+    bank=nullptr;
+    lane=-1;
     if (pending) {
         if (device.quiesce) {
             if (!device.stop()) return false;
@@ -480,6 +507,7 @@ bool AddressSpace::close(Graphics &device) {
     shmem = 0;
     notification = false;
     for (auto &m:mappings) if (m.handle && !unbind(m)) return false;
+    mappings.clear();
     return true;
 }
 }

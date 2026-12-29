@@ -1,68 +1,111 @@
 // SPDX-License-Identifier: MIT
 #include "PPGTT.hpp"
 #include "Cache.h"
-
+#ifdef KERNEL
+#include <IOKit/IOLib.h>
+#endif
 namespace xe {
-bool PPGTT::valid(uint64_t address, unsigned bytes) {
-    return (bytes == page || bytes == large) && !(address & (bytes - 1)) && address <= limit - bytes;
+bool PPGTT::valid(uint64_t address,unsigned bytes) {
+    return (bytes==page || bytes==large) && !(address&(bytes-1)) && address<=limit-bytes;
 }
-
-PPGTT::PPGTT(uint64_t rootPA) : base(rootPA) {
-    static_assert(__builtin_offsetof(PPGTT,pool)==0 && __builtin_offsetof(PPGTT,commands)==capacity*page);
-    static_assert(capacity<=64);
-    if (valid(base, page) && base <= limit - sizeof(pool)-page) {
-        allocated[0] = true;
-        used = 1;
+PPGTT::PPGTT(uint64_t pa,PageSource pages) : source(pages),base(pa) {
+    static_assert(__builtin_offsetof(PPGTT,rootPage)==0 && __builtin_offsetof(PPGTT,commands)==page);
+    if (!valid(pa,page) || pa>limit-2*page || bool(source.allocate)!=bool(source.drop)) return;
+    top.page={rootPage.slot,pa,nullptr};
+    next=pa+2*page;
+    xeFlushLines(rootPage.slot,page);
+    used=1;
+}
+PPGTT::~PPGTT() { release(&top); }
+PPGTT::Node *PPGTT::create(bool branch) {
+    auto node=new Node;
+    if (!node) return nullptr;
+    if (branch) {
+        node->children=new Node *[512];
+        if (!node->children) { delete node; return nullptr; }
+        __builtin_memset(node->children,0,512*sizeof(Node *));
+    }
+    TablePage p{};
+    if (source.allocate) p=source.allocate(source.ctx);
+#ifndef KERNEL
+    else if (next<limit) { p={new uint64_t[512],next,nullptr}; next+=page; }
+#endif
+    if (!p.cpu || !p.pa || !valid(p.pa,page)) {
+        if (source.drop && (p.cpu || p.ref)) source.drop(source.ctx,p);
+        delete[] node->children;
+        delete node;
+        return nullptr;
+    }
+    node->page=p;
+    __builtin_memset(p.cpu,0,page);
+    xeFlushLines(p.cpu,page);
+    ++used;
+    return node;
+}
+void PPGTT::release(Node *node) {
+    if (node->children) {
+        for (unsigned i=0;i<512;++i) if (node->children[i]) release(node->children[i]);
+        delete[] node->children;
+    }
+    if (node==&top) return;
+    if (source.drop) source.drop(source.ctx,node->page);
+#ifndef KERNEL
+    else delete[] node->page.cpu;
+#endif
+    delete node;
+    --used;
+}
+uint64_t PPGTT::entry(uint64_t va,unsigned level) const {
+    if (!used || va>=limit || level>3) return 0;
+    auto node=&top;
+    for (unsigned l=3;l>level;--l) {
+        if (!node->children || !(node=node->children[index(va,l)])) return 0;
+    }
+    return node->page.cpu[index(va,level)];
+}
+void PPGTT::prune(Node **path,unsigned l,uint64_t va) {
+    for (;l<3 && !path[l]->count;++l) {
+        auto parent=path[l+1];
+        auto i=index(va,l+1);
+        parent->children[i]=nullptr;
+        --parent->count;
+        parent->page.cpu[i]=0;
+        xeFlushLines(parent->page.cpu+i,8);
+        xeFlushFence();
+        release(path[l]);
     }
 }
-
-uint64_t PPGTT::entry(uint64_t va, unsigned level) const {
-    if (!used || va >= limit || level > 3) return 0;
-    unsigned table = 0;
-    for (unsigned l = 3; ; --l) {
-        uint64_t e = pool[table].slot[index(va, l)];
-        if (!e || l == level) return e;
-        table = child(e);
+bool PPGTT::map(uint64_t va,uint64_t pa,unsigned bytes) {
+    if (!used || !valid(va,bytes) || !valid(pa,bytes)) return false;
+    if (!top.children) {
+        top.children=new Node *[512];
+        if (!top.children) return false;
+        __builtin_memset(top.children,0,512*sizeof(Node *));
     }
-}
-
-bool PPGTT::map(uint64_t va, uint64_t pa, unsigned bytes) {
-    if (!used || !valid(va, bytes) || !valid(pa, bytes)) return false;
-    unsigned table = 0;
-    for (unsigned l = 3; l; --l) {
-        auto &e = pool[table].slot[index(va, l)];
-        if (!e) {
-            // Once a branch is absent all levels below it will be new.
-            if (capacity - used < l) return false;
-            unsigned free = 1;
-            while (allocated[free]) ++free;
-            allocated[free] = true;
-            ++used;
-            dirty|=(1ull<<table)|(1ull<<free);
-            e = (base + free * page) | flags;
+    Node *path[4]={nullptr,nullptr,nullptr,&top};
+    for (unsigned l=3;l;--l) {
+        auto node=path[l];
+        auto i=index(va,l);
+        auto &child=node->children[i];
+        if (!child) {
+            child=create(l>1);
+            if (!child) { prune(path,l,va); return false; }
+            ++node->count;
+            node->page.cpu[i]=child->page.pa|flags;
+            xeFlushLines(node->page.cpu+i,8);
         }
-        table = child(e);
+        path[l-1]=child;
     }
-    auto *leaves = &pool[table].slot[index(va, 0)];
-    for (unsigned i = 0; i < bytes / page; ++i)
-        if (leaves[i]) return false;
-    dirty|=1ull<<table;
-    for (unsigned i = 0; i < bytes / page; ++i)
-        leaves[i] = (pa + i * page) | flags | (bytes == large ? ps64 : 0);
+    auto leaves=path[0]->page.cpu+index(va,0);
+    for (unsigned i=0;i<bytes/page;++i) if (leaves[i]) return false;
+    for (unsigned i=0;i<bytes/page;++i) leaves[i]=(pa+i*page)|flags|(bytes==large ? ps64:0);
+    path[0]->count+=bytes/page;
+    xeFlushLines(leaves,bytes/page*8);
     return true;
 }
-
-// A VM cannot change while in flight. Flush each modified table once,
-// before GuC registration/scheduling and the ring's TLB invalidation.
-void PPGTT::publish() {
-    while (dirty) {
-        xeFlushLines(&pool[__builtin_ctzll(dirty)],page);
-        dirty&=dirty-1;
-    }
-    xeFlushFence();
-}
+void PPGTT::publish() { xeFlushFence(); }
 bool PPGTT::stage(const uint32_t *words,unsigned count) {
-    if (staged || !count || count>page/4 || !map(batchVA,base+sizeof(pool),page)) return false;
+    if (staged || !count || count>page/4 || !map(batchVA,base+page,page)) return false;
     protectProgram(batchVA,page);
     __builtin_memset(&commands,0,page);
     __builtin_memcpy(&commands,words,count*4);
@@ -70,40 +113,28 @@ bool PPGTT::stage(const uint32_t *words,unsigned count) {
     staged=true;
     return true;
 }
-void PPGTT::unstage() {
-    if (staged && unmap(batchVA,page)) staged=false;
-}
-
-// Only for newly imported 4 KiB leaves before the first publication.
+void PPGTT::unstage() { if (staged && unmap(batchVA,page)) staged=false; }
 void PPGTT::protectProgram(uint64_t va,unsigned bytes) {
     for (unsigned i=0;i<bytes;i+=page) {
-        unsigned table=0;
-        for (unsigned level=3;level;--level)
-            table=child(pool[table].slot[index(va+i,level)]);
-        pool[table].slot[index(va+i,0)]&=~2ull;
+        auto node=&top;
+        for (unsigned l=3;l;--l) node=node->children[index(va+i,l)];
+        auto p=node->page.cpu+index(va+i,0);
+        *p&=~2ull;
+        xeFlushLines(p,8);
     }
 }
-
-bool PPGTT::unmap(uint64_t va, unsigned bytes) {
-    if (!used || !valid(va, bytes)) return false;
-    unsigned path[4] = {};
-    for (unsigned l = 3; l; --l) {
-        auto e = pool[path[l]].slot[index(va, l)];
-        if (!e) return false;
-        path[l - 1] = child(e);
-    }
-    auto *leaves = &pool[path[0]].slot[index(va, 0)];
-    for (unsigned i = 0; i < bytes / page; ++i)
-        if (!leaves[i] || bool(leaves[i] & ps64) != (bytes == large)) return false;
-    dirty|=1ull<<path[0];
-    for (unsigned i = 0; i < bytes / page; ++i) leaves[i] = 0;
-    for (unsigned l = 0; l < 3; ++l) {
-        for (auto e : pool[path[l]].slot) if (e) return true;
-        allocated[path[l]] = false;
-        --used;
-        dirty|=1ull<<path[l+1];
-        pool[path[l + 1]].slot[index(va, l + 1)] = 0;
-    }
+bool PPGTT::unmap(uint64_t va,unsigned bytes) {
+    if (!used || !valid(va,bytes) || !top.children) return false;
+    Node *path[4]={nullptr,nullptr,nullptr,&top};
+    for (unsigned l=3;l;--l) if (!(path[l-1]=path[l]->children[index(va,l)])) return false;
+    auto leaves=path[0]->page.cpu+index(va,0);
+    for (unsigned i=0;i<bytes/page;++i)
+        if (!leaves[i] || bool(leaves[i]&ps64)!=(bytes==large)) return false;
+    __builtin_memset(leaves,0,bytes/page*8);
+    path[0]->count-=bytes/page;
+    xeFlushLines(leaves,bytes/page*8);
+    prune(path,0,va);
+    xeFlushFence();
     return true;
 }
 }

@@ -4,6 +4,17 @@
 #include "Scheduler.hpp"
 
 namespace xe {
+// 25G342 newResourceWithClientBuffer (21bf3/21bfa) and WithOptions
+// (2206e/22075) keep separate sizes. The selected SysMemory descriptor
+// covers whole pages. A type 0x82 child inherits the cache's allocation
+// (26d31/26dee), checked against the authorized IOSurface in prepare().
+inline bool validBackingSize(unsigned type,uint64_t primary,uint64_t system,uint64_t bytes) {
+    if (!bytes || bytes>AddressSpace::maxBytes || (bytes&4095)) return false;
+    if (type==0x82) return true;
+    auto declared=system ? system:primary;
+    return declared && declared<=bytes && bytes-declared<PPGTT::page;
+}
+
 // Family2 serializes these calls. Each slot owns one mapping and supports nested prepare.
 // A submit holds an independent reference until the GPU stamp or GT reset.
 struct Pages {
@@ -22,10 +33,11 @@ class Resource {
     unsigned length = 0, proof = 0;
     void *descriptor = nullptr;
 public:
+    bool matches(void *key) const { return object && key==object; }
     unsigned profileMask() const { return proof; }
     bool prepare(AddressSpace &as, void *key, uint64_t va, unsigned bytes, Pages pages,
                  profile::Program kind=profile::Data,unsigned mask=0) {
-        if (!key || (object && (!depth || key != object || space != &as ||
+        if (!key || (object && ((!depth && !as.dedicated) || key != object || space != &as ||
             address != va || length != bytes || pages.descriptor != descriptor)) || depth == ~0u) return false;
         if (!object) {
             if (!pages.pin || !pages.page || !pages.drop || !pages.descriptor ||

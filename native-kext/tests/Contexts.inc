@@ -2,12 +2,86 @@
 #include "Continuous.hpp"
 #include <thread>
 #include <mutex>
+#include "../XeGraphics/core/FamilyList.hpp"
+static void genericExec(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
+    auto &a=*owner.clientSpace(1),&b=*owner.clientSpace(2);
+    auto &bank=*gpu.clients;
+    auto stamps=static_cast<uint32_t *>(board.boot.stamps().cpu);
+    constexpr uint64_t va=0xabcd10000000ull;
+    uint32_t id=0,second=0;
+    assert(a.open(5) && a.open(6) && b.open(5) && b.open(6));
+    assert(a.bind(va,0x20000000,65536,id) && b.bind(va,0x30000000,65536,second));
+    for (unsigned i=1;i<300;++i) {
+        uint32_t extra=0;
+        assert(a.bind(va+i*65536,0x20000000+i*65536,65536,extra) && extra!=id);
+    }
+    int local,foreign;
+    int *prepared[]={&local};
+    auto lookup=[&](unsigned key,void **out){ *out=key==7 ? &local:&foreign; return key!=0; };
+    assert(preparedBatch(7,prepared,1,lookup)==0 && preparedBatch(8,prepared,1,lookup)==1);
+    uint32_t words[]={0,0,0x12345678,XeMIEnd};
+    auto inspect=[](void *p,unsigned offset,unsigned bytes,uint32_t &end) {
+        if (offset+bytes>16) return false;
+        end=static_cast<uint32_t *>(p)[(offset+bytes)/4-1];
+        return true;
+    };
+    XeBatchExec cmd{XeBatchExecOpcode,24,XeMIRender,7,8,8};
+    a.familyStamp=1;
+    auto reject=[&](XeBatchExec bad,uint32_t handle) {
+        assert(!a.dispatchExec(gpu,bad,handle,words,inspect) && !a.inFlight());
+    };
+    reject(cmd,99999);
+    auto bad=cmd; bad.batchOffset=4; reject(bad,id);
+    bad=cmd; bad.engine=3; reject(bad,id);
+    bad=cmd; bad.batchOffset=UINT32_MAX-7; reject(bad,id);
+    bad=cmd; bad.batchBytes=4; reject(bad,id);
+    bad.batchBytes=0; reject(bad,id);
+    bad.batchBytes=6; reject(bad,id);
+    bad=cmd; bad.bytes=20; reject(bad,id);
+    assert(board.registrations.empty());
+    auto submit=[&](AddressSpace &as,unsigned engine,unsigned event) {
+        cmd.engine=engine;
+        as.familyStamp=event;
+        assert(as.dispatchExec(gpu,cmd,&as==&a ? id:second,words,inspect));
+        auto &s=bank.slots[as.lane];
+        auto ring=static_cast<uint32_t *>(board.allocs[11].cpu)+page/2+as.lane*Contexts::stride/4;
+        auto start=ring+((s.tail+ringBytes-(engine==XeMICopy ? 96:128))%ringBytes)/4;
+        assert(start[0]==0x18800101 && start[1]==uint32_t(va+8) && start[2]==va>>32);
+        assert(!as.entry(PPGTT::batchVA));
+        return s.last;
+    };
+    auto r1=submit(a,XeMIRender,1); int render=a.lane;
+    auto c=submit(a,XeMICompute,2); int compute=a.lane;
+    auto copy=submit(a,XeMICopy,3);
+    auto r2=submit(a,XeMIRender,4);
+    auto other=submit(b,XeMICompute,5);
+    assert(a.lane==render && bank.slots[render].count==2 && board.registrations.size()==4);
+    assert(!a.remove(id) && !a.complete(gpu,r2) && !a.complete(gpu,other));
+    assert(b.complete(gpu,other) && a.complete(gpu,copy) && !stamps[0]);
+    assert(a.complete(gpu,r1) && stamps[0]==1 && !a.complete(gpu,r1));
+    assert(a.complete(gpu,c) && stamps[0]==3 && a.complete(gpu,r2) && stamps[0]==5);
+    board.stalledID=Contexts::first+compute;
+    auto first=submit(a,XeMICompute,6),last=submit(a,XeMICompute,7);
+    auto healthy=submit(a,XeMICopy,8);
+    assert(a.timeout(gpu,first) && !a.complete(gpu,last) && bank.slots[compute].state==Contexts::Banned);
+    assert(a.complete(gpu,healthy) && stamps[0]==8 && gpu.ready() && !a.inFlight());
+    uint32_t queued[Contexts::depth];
+    for (unsigned n=0;n<Contexts::depth;++n) queued[n]=submit(a,XeMIRender,9+n);
+    a.familyStamp=9+Contexts::depth;
+    assert(!a.dispatchExec(gpu,cmd,id,words,inspect));
+    for (auto t:queued) assert(a.complete(gpu,t));
+    assert(stamps[0]==8+Contexts::depth && !a.inFlight());
+    submit(a,XeMICopy,9+Contexts::depth);
+    submit(a,XeMIRender,10+Contexts::depth);
+    assert(a.close(gpu) && b.close(gpu) && a.tables()==1 && b.tables()==1 && !bank.busy());
+    puts("XeBatchExec V1: 300 resources, 48-bit BBS on RCS/CCS/BCS, coalesced IRQ, ordered events and isolated TDR passed");
+}
 static void multi(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
     auto &bank=*gpu.clients;
     auto root=[&](unsigned i){ return owner.clientSpace(i)->root(); };
     for (unsigned i=1;i<Contexts::capacity;++i)
         assert(bank.open(i,i%2 ? Contexts::Render:Contexts::Compute,root(i))==int(i));
-    assert(bank.open(9,Contexts::Render,root(0))<0);
+    assert(bank.open(99,Contexts::Render,root(0))<0);
     assert(bank.open(7,Contexts::Display,root(0))==0);
     assert(bank.open(8,Contexts::Display,root(0))<0 && bank.refused==2);
     assert(!bank.submit(0,1,1));
@@ -39,7 +113,9 @@ static void multi(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
     assert(bank.slots[1].resets==1 && gpu.sleep());
     board.registrations.clear();
     assert(gpu.resume(owner.boot,owner.space->root()) && gpu.guc.receive() && gpu.activate());
-    assert((board.registrations==std::vector<unsigned>{4,6,7,8,9}) && bank.restored==5);
+    std::vector<unsigned> expected{Contexts::first};
+    for (unsigned i=2;i<Contexts::capacity;++i) expected.push_back(Contexts::first+i);
+    assert(board.registrations==expected && bank.restored==Contexts::capacity-1);
     assert(!bank.submit(0,7,2048) && bank.submit(0,7,2049) && bank.retire(0,7,2049));
     board.lostAck=Contexts::first+2;
     assert(bank.submit(2,2,2049) && !bank.revoke(2,2,true) && !bank.revoke(2,2,false));
@@ -58,7 +134,7 @@ static void multi(Board &board,Graphics &gpu,XeHardwareOwner &owner) {
     assert(bank.slots[2].state==Contexts::Quarantined);
     assert(bank.submit(0,7,2051) && bank.revoke(0,7,true));
     assert(!bank.retire(0,7,2051) && bank.submit(0,7,2052) && bank.retire(0,7,2052));
-    puts("6 GuC slots, 6144 concurrent stamps, 12 ring wraps, isolated TDR, 5 ordered rebinds, lost ACK quarantined");
+    puts("32 GuC slots, 6144 concurrent stamps, 12 ring wraps, isolated TDR, 31 ordered rebinds, lost ACK quarantined");
 }
 
 static void isolatedFlips(Board &board,Graphics &gpu,XeHardwareOwner &owner) {

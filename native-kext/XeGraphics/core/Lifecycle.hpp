@@ -97,7 +97,8 @@ public:
     bool ready() const { return awake && (!lease.onOrdinal || online) && guc.state() == GuCTransport::ready; }
 };
 
-// One pending buffer per independent address space.
+// The bootstrap self-test has a single pending buffer. Family2 owns
+// independent GuC lanes in the same per-client address space.
 // Physical backing and completion events belong to the device adapter.
 struct SubmissionPage {
     uint32_t id;
@@ -112,11 +113,21 @@ class AddressSpace {
     PPGTT pt;
     Session session;
     Scheduler scheduler{admission};
-    struct Mapping { uint64_t va, handle; uint32_t size; profile::Program program; } mappings[32]{};
+    struct Mapping { uint64_t va, handle; uint32_t size; profile::Program program; };
+    SlotTable<Mapping> mappings;
     uint64_t pending = 0, token = 0;
+    int lanes[4]={-1,-1,-1,-1};
+    Contexts *bank=nullptr;
+    unsigned outstanding=0;
+    bool quarantined() const {
+        if (bank) for (auto i:lanes) if (i>=0 && bank->slots[i].state==Contexts::Quarantined) return true;
+        return false;
+    }
+    int locate(uint64_t) const;
+    bool revoke(Graphics &,unsigned,bool);
     Mapping *find(uint64_t id) {
         for (auto &m:mappings) if (m.handle==id) return &m;
-        return nullptr;
+        return id ? nullptr:mappings.grow();
     }
     bool notification = false;
     unsigned shmem = 0;
@@ -129,10 +140,25 @@ public:
     void *ownerTask=nullptr; // retained by the Family2 shared client
     int lane=-1;
     bool display=false, dedicated=false;
-    uint64_t watchdogNS=0;
     uint32_t familyStamp=0; // next Family2 stamp, only while publishing
-    uint64_t inFlight() const { return pending ? token:0; }
-    explicit AddressSpace(uint64_t root,bool isolated=false) : pt(root),dedicated(isolated) {}
+    uint64_t inFlight() const {
+        if (!dedicated) return pending ? token:0;
+        uint64_t oldest=0;
+        for (auto i:lanes) if (i>=0 && bank->slots[i].count) {
+            auto t=bank->slots[i].front().token;
+            if (!oldest || t<oldest) oldest=t;
+        }
+        return oldest;
+    }
+    template<class F> void eachLane(F visit) {
+        for (auto i:lanes) if (i>=0) visit(unsigned(i),bank->slots[i]);
+    }
+    void arm(uint64_t deadline) {
+        auto &s=bank->slots[lane];
+        s.fifo[(s.head+s.count-1)%Contexts::depth].deadline=deadline;
+    }
+    static constexpr unsigned maxBytes=512u*1024*1024;
+    explicit AddressSpace(uint64_t root,bool isolated=false,PageSource pages=PageSource()) : pt(root,pages),dedicated(isolated) {}
     // Mixed access control makes AddressSpace non-standard-layout in C++17.
     bool dmaLayout() const { return static_cast<const void *>(&pt)==this && pt.root(); }
     bool open(unsigned type) { return pt.tables() && session.open(type); }
@@ -150,6 +176,8 @@ public:
                      SubmissionPage segments, uint64_t deadline, void *ctx=nullptr, Stage stage=nullptr);
     bool submit(Graphics &, const void *, unsigned, uint64_t deadline);
     struct Resident { uint32_t id; const void *descriptor; unsigned proof=0; };
+    using Inspect=bool (*)(void *,unsigned offset,unsigned length,uint32_t &last);
+    bool dispatchExec(Graphics &,const XeBatchExec &,uint32_t id,void *backing,Inspect);
     bool dispatchBatch(Graphics &,const Resident *,unsigned,const void *,uintptr_t,void *,Stage);
     bool dispatch(Graphics &,uint32_t,const void *,uintptr_t,void *,Stage);
     bool timeout(Graphics &,uint64_t token);
@@ -157,7 +185,7 @@ public:
     bool submitPrepared(Graphics &, uint32_t id, void *, Stage);
     bool complete(Graphics &, uint64_t fence);
     bool close(Graphics &);
-    bool renew() { return !pending && pt.tables()==1 && session.renew(); }
+    bool renew() { return !pending && !outstanding && pt.tables()==1 && session.renew(); }
     uint64_t root() const { return pt.root(); }
     unsigned tables() const { return pt.tables(); }
     uint64_t entry(uint64_t address) const { return pt.entry(address); }

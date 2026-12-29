@@ -1,5 +1,24 @@
 # Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
 
+## XeBatchExec v1 · 25G342 通用批提交（离线）
+
+Step 3 的用户态编码器应包含 [`Segment.h`](XeMTLDriver/Segment.h)。在第一块 shmem 的 `[begin,end)` 内按 4 字节对齐连续写入 `IOAccelKernelCommand`。`XeBatchExec` 为 6 个小端 `uint32_t`，无指针和填充。
+
+| 字节偏移 | 字段 | 值 |
+| --- | --- | --- |
+| 0 | opcode | `0x58454201`，低字节为版本 1 |
+| 4 | bytes | 24 |
+| 8 | engine | 0 RCS0、1 CCS0、2 BCS0 |
+| 12 | batchResourceID | 当前 Shared 的 Family2 NewResource ID，必须列入本段 prepared list |
+| 16 | batchOffset | 资源内字节偏移，8 字节对齐 |
+| 20 | batchBytes | 至少 4 字节，4 的倍数，包含末尾 `0x05000000` |
+
+Queue Submit 使用 Family2 的 8 字节头加 `count` 个 24 字节项，回调 cookie 由父类处理。用户态负责批内指令、依赖同步和提交后不再改写批内存。内核验证范围和末尾，刷新缓存并发出 PPGTT BBS。它不会冻结用户批或逐条验证 GPU 指令。旧 `XeInlineMI` 探针继续使用私有快照和原有校验。
+
+每个客户端按需扩展至 4096 个资源，每个描述符最多 512 MiB。32 个 GuC 槽中第 0 槽保留给显示。每槽最多 32 个 Family2 在途任务。GPU 在各槽分别写入 token 和事件戳，IRQ 只向 Family2 发布有序完成的前缀。VM 有任务在途时暂缓回收映射。未收到注销确认的上下文保留到 GT 停止。单槽超时撤销该槽全部待处理任务。
+
+只读核对了 KDK Family2 的 `0x6fbb0`、`0x77cb0`、`0x7c770`，以及 Metal 的设备初始化、资源、缓冲、纹理和批量提交入口。Device 11 `Caps` 是 ICL 扩展，转交父类并保留其错误码。`MetalPluginName=XeMTLDriver` 和 `MetalPluginClassName=XeMTLDevice` 不变。真实插件发现、资源映射、GPU 权限隔离、跨进程同步、错误回调及桌面运行仍需隔离实机验收。
+
 ## XeTier3 Boot #8 显示事务队列
 
 WindowServer 的 12/12 个主线程样本均在等 Family2 四槽队列。Boot #9 候选将提交与
@@ -1388,7 +1407,7 @@ SHA-256 并打印。目标 PCI ID 为 7D55，渲染路径另核对 Mesa 平台 M
   和本仓 7D55 页表编码，未直接核对 BSpec 45101 原文。未分配硬件页或刷新 TLB。
 - [UserClient](XeGraphics/core/Clients.cpp) 按[实证同步表](../docs/native-bringup/stage1-desktop-air-and-ioaccel.md)
   路由。默认构建的三个 0x850 槽对开放请求返回 NotReady，其他请求返回 Unsupported。
-  主机 Session 使用归一化参数模拟 5 → 6 → 8，最多 32 个资源和 8 个在途命令。
+  主机 Session 使用归一化参数模拟 5 → 6 → 8，资源表按需扩展至 4096 项，独立引导测试队列保留 8 个在途命令。
   逻辑删除阻止新提交，在途引用保留至 FIFO fence 完成。关闭取消未完成命令并清空资源。
   未推定私有请求结构、异步消息和 trap 的 ABI。
 - [DisplayPipe](XeFramebuffer/core/Display.cpp) 使用本机 EDO142 的 startup-timing，

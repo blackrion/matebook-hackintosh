@@ -250,7 +250,7 @@ int main() {
     assert(!accepts(route(6, 7), 1, 0, 8, false));
     assert(!accepts(route(8, 0), 0, 0, 0, false));
     assert(!accepts(route(8, 1), 0, 128, 8, false));
-    assert(!implemented(6, 3) && !implemented(8, 2));
+    assert(!implemented(6, 3) && implemented(8, 2));
     sim.regs = {{0xc050,65537},{0xc340,16385},{0x60000,(3249u<<16)|2879},
         {0x6000c,(2047u<<16)|1919},{0x70008,0xc0000000},{0x60400,0x8a100006},
         {0x60410,0x41},{0x70030,0x01000020},{0x70180,0x84000008},

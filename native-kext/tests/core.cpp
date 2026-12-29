@@ -2,6 +2,8 @@
 #include "../XeGraphics/core/PPGTT.hpp"
 #include "../XeGraphics/core/Clients.hpp"
 #include "../XeFramebuffer/core/Display.hpp"
+#include "../XeGraphics/core/FamilyList.hpp"
+#include "../XeMTLDriver/Surface.h"
 #include <cassert>
 #include <cstdio>
 
@@ -12,8 +14,8 @@ static void fourLevels() {
     PPGTT pt(0x100000);
     constexpr uint64_t va = (1ULL << 39) | (2ULL << 30) | (3ULL << 21) | (4ULL << 12);
     assert(pt.map(va, 0x200000, 4096));
-    assert(pt.tables() == 4 && pt.entry(va, 3) == 0x10101b);
-    assert(pt.entry(va, 2) == 0x10201b && pt.entry(va, 1) == 0x10301b);
+    assert(pt.tables() == 4 && pt.entry(va, 3) == 0x10201b);
+    assert(pt.entry(va, 2) == 0x10301b && pt.entry(va, 1) == 0x10401b);
     assert(pt.entry(va) == 0x20001b && pt.entry(va + 4096) == 0);
     assert(!pt.map(va, 0x300000, 4096) && pt.entry(va) == 0x20001b);
     assert(pt.map(va + 4096, 0x400000, 4096));
@@ -44,13 +46,63 @@ static void boundaries() {
     assert(!PPGTT(endVA - 4096).map(0, 0, 4096));
 }
 static void poolExhaustion() {
-    PPGTT pt(0);
-    constexpr uint64_t branches=(PPGTT::capacity-1)/3;
-    for (unsigned i = 0; i < branches; ++i) assert(pt.map(uint64_t(i) << 39, 0, 4096));
-    assert(!pt.map(branches << 39, 0, 4096) && pt.tables() == 1+3*branches && !pt.entry(branches << 39, 3));
-    assert(pt.unmap(0, 4096) && pt.map(branches << 39, 0, 4096));
+    struct Alloc { unsigned live=0,limit=2; uint64_t next=0x100000000; } alloc;
+    PageSource source{&alloc,[](void *ctx)->TablePage {
+        auto &a=*static_cast<Alloc *>(ctx);
+        if (a.live==a.limit) return {};
+        ++a.live;
+        a.next+=0x13000;
+        return {new uint64_t[512],a.next,nullptr};
+    },[](void *ctx,TablePage p) { --static_cast<Alloc *>(ctx)->live; delete[] p.cpu; }};
+    {
+        PPGTT pt(0x4000,source);
+        assert(!pt.map(0,0,4096) && !alloc.live && pt.tables()==1 && !pt.entry(0,3));
+        alloc.limit=4096;
+        constexpr uint64_t size=3ull<<30,base=endVA-size;
+        for (uint64_t i=0;i<size;i+=65536) assert(pt.map(base+i,i,65536));
+        assert(pt.tables()>1500 && pt.root()==0x4000 && pt.entry(endVA-4096)==size-4096+0x11b);
+        for (uint64_t i=0;i<size;i+=65536) assert(pt.unmap(base+i,65536));
+        assert(pt.tables()==1 && !alloc.live && pt.map(base,0,4096));
+    }
+    assert(!alloc.live);
 }
 static void routes() {
+    struct Entry { unsigned type,selector,scalars,input,output,results; };
+    const Entry matrix[]={
+        {5,0,0,0,64,0},{5,1,0,0,64,0},{5,2,0,0,600,0},{5,4,2,0,0,0},
+        {5,5,0,0,8,0},{5,6,0,0,8,0},{5,7,0,0,24,0},{5,9,0,16,48,0},{5,11,0,0,32,0},
+        {6,0,0,128,128,0},{6,1,1,0,0,0},{6,2,0,8,0,0},{6,4,2,0,0,1},{6,5,1,0,0,5},
+        {6,6,1,0,48,0},{6,7,1,0,16,0},{6,8,1,0,0,0},{6,9,0,0,16,0},{6,10,0,0,24,0},
+        {6,11,0,0,0,0},{6,12,0,8,8,0},{6,14,1,0,0,0},{6,17,0,96,96,0},
+        {8,0,0,0,0,0},{8,1,0,56,0,0},{8,2,0,12,0,0},{8,4,0,4,0,0},{8,5,0,1028,8,0}};
+    for (auto e:matrix) {
+        assert(implemented(e.type,e.selector));
+        assert(accepts(route(e.type,e.selector),e.scalars,e.input,e.output,e.type==8 && !e.selector,e.results));
+    }
+    struct { uint32_t reserved,count; XeSubmitItem items[2]; } args{0,2,{{1,2,{0x100000010,0x100000030}},{3,4,{3,4}}}};
+    assert(xeSubmitFrame(&args,sizeof(args)) && !xeSubmitFrame(nullptr,sizeof(args)));
+    args.count=UINT32_MAX;
+    assert(!xeSubmitFrame(&args,sizeof(args)) && !xeSubmitFrame(&args,sizeof(args)-1));
+    struct { XeKernelCommand time; XeBatchExec exec; } stream{{2,16,0},{XeBatchExecOpcode,24,1,7,8,4}};
+    int item=0;
+    int *big[400]{};
+    big[392]=&item;
+    assert(firstPrepared(big,400)==392);
+    big[399]=&item;
+    assert(firstPrepared(big,400)==400);
+    unsigned seen=0;
+    auto walk=[&]{ return walkCommands(reinterpret_cast<uint8_t *>(&stream),sizeof(stream),
+        [&](const void *,unsigned,unsigned){ ++seen; return true; }); };
+    assert(walk() && seen==2);
+    stream.exec.bytes=0; assert(!walk());
+    stream.exec.bytes=UINT32_MAX; assert(!walk());
+    for (unsigned format=XeRGBA8;format<=Xe2C08;++format) {
+        unsigned n=format==XeRGBA16F ? 8:format==XeRGBA8 ? 4:format==XeL008 ? 1:2;
+        XeSurfaceLayout layout{format,1,0,4096,4096,4096ull*4096*n,{{4096,4096,n,4096*n,0},{}}};
+        assert(xeValidSurface(&layout));
+        layout.plane[0].element=3;
+        assert(!xeValidSurface(&layout));
+    }
     assert(route(5, 0) == Method::Config && route(5, 24) == Method::Hardware);
     assert(route(6, 0) == Method::NewResource && route(6, 12) == Method::FenceMemory);
     assert(route(6, 264) == Method::Preferences && route(6, 260) == Method::Unknown);
@@ -66,7 +118,7 @@ static void resources() {
     assert(s.release(id) && !s.refs(id) && !s.release(id));
     auto next = s.allocate();
     assert(next && next != id);
-    for (int i = 1; i < 32; ++i) assert(s.allocate());
+    for (int i = 1; i < 4096; ++i) assert(s.allocate());
     assert(!s.allocate());
     s.close();
     assert(!s.refs(next) && !s.allocate());

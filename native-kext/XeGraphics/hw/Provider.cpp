@@ -158,8 +158,8 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         auto bytes=reinterpret_cast<const uint8_t *>(r);
         IOAccelMemoryMap *map=nullptr;
         __builtin_memcpy(&map,bytes+0x40,sizeof(map));
-        // Type 0 explicit VA must already have a mapping (Family2 2c115).
-        if (!map && !bytes[0x14]) return fail("explicit-map");
+        // Explicit VAs already have a map. Let Family2 lazily assign one
+        // for SysMemory or a client buffer that has no explicit VA.
         if (!map && r->map()) __builtin_memcpy(&map,bytes+0x40,sizeof(map));
         IOAccelMemory *memory=nullptr;
         __builtin_memcpy(&memory,bytes+0x70,sizeof(memory));
@@ -173,11 +173,11 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
         if (!bytes[0x14] && owner!=memory) return fail("owner");
         IOMemoryDescriptor *d=nullptr;
         __builtin_memcpy(&d,reinterpret_cast<const uint8_t *>(memory)+0xd0,sizeof(d));
-        uint64_t n=0;
-        __builtin_memcpy(&n,bytes+0xc8,sizeof(n));
         if (!d) return fail("descriptor");
-        if (!n || n>32*1024*1024 || (n&4095)) return fail("size");
-        if (d->getLength()!=n) return fail("length");
+        uint64_t primary=0,system=0,n=d->getLength();
+        __builtin_memcpy(&primary,bytes+0xc8,sizeof(primary));
+        __builtin_memcpy(&system,bytes+0xd0,sizeof(system));
+        if (!validBackingSize(bytes[0x14],primary,system,n)) return fail("size");
         range={nullptr,d,map->getGPUVirtualAddress(),unsigned(n)};
         return range.va!=0 || fail("va");
     };

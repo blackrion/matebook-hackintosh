@@ -43,11 +43,23 @@ bool XeHardwareOwner::acquire(Allocator a, Boot image) {
             (fw.pa+bytes <= pool.pa || pool.pa+poolBytes <= fw.pa)) {
             __builtin_memset(fw.cpu, 0, bytes);
             __builtin_memcpy(fw.cpu, image.css, image.bytes);
-            space = new(pool.cpu) AddressSpace(pool.pa);
+            PageSource pages{&ops,[](void *p) -> TablePage {
+                auto &allocator=*static_cast<Allocator *>(p);
+                auto block=allocator.alloc(allocator.ctx,PPGTT::page,CacheMode::Default);
+                if (!valid(block,PPGTT::page)) {
+                    if (block.ref) allocator.drop(allocator.ctx,block);
+                    return {};
+                }
+                return {static_cast<uint64_t *>(block.cpu),block.pa,block.ref};
+            },[](void *p,TablePage page) {
+                auto &allocator=*static_cast<Allocator *>(p);
+                allocator.drop(allocator.ctx,{page.ref,page.cpu,page.pa,PPGTT::page});
+            }};
+            space = new(pool.cpu) AddressSpace(pool.pa,false,pages);
             boot=image;
             bool layout=space->dmaLayout();
             if (image.clients) for (unsigned i=0;i<Contexts::capacity;i++) {
-                auto client=new(clientSpace(i)) AddressSpace(pool.pa+(i+1)*spaceBytes,true);
+                auto client=new(clientSpace(i)) AddressSpace(pool.pa+(i+1)*spaceBytes,true,pages);
                 layout=client->dmaLayout() && layout;
             }
             boot.css = static_cast<const uint8_t *>(fw.cpu);

@@ -84,7 +84,7 @@ struct Range {
         return new Range;
     }
     void release() { if (!--refs) delete this; }
-    void deallocate(unsigned start,unsigned bytes) { base=start; length=bytes; }
+    void deallocate(uint64_t start,uint64_t bytes) { base=start; length=bytes; }
     uint64_t getFreeCount() const {
         auto n=length;
         for (auto s:used) n-=s.bytes;
@@ -237,13 +237,14 @@ struct Driver {
             auto base=reinterpret_cast<const uint8_t *>(&space);
             uint64_t pa=space.root();
             for (int level=3;level>=0;--level) {
-                assert(pa>=space.root() && pa-space.root()<64*page);
-                auto table=reinterpret_cast<const uint64_t *>(base+(pa-space.root()));
+                auto table=level==3 ? reinterpret_cast<const uint64_t *>(base):nullptr;
+                if (level<3) for (auto &p:board.tables) if (p.pa==pa) table=static_cast<const uint64_t *>(p.cpu);
+                assert(table);
                 auto entry=table[(uint64_t(ring[17])>>(12+9*level))&511];
                 assert((entry&4095)==(level ? 0x1b:0x19));
                 pa=entry&~4095ull;
             }
-            assert(pa==space.root()+64*page);
+            assert(pa==space.root()+page);
             auto commands=reinterpret_cast<const uint32_t *>(base+(pa-space.root()));
             unsigned bytes=block->end-16;
             assert(!memcmp(commands,pages[0]+16,bytes) && commands[bytes/4-1]==XeMIEnd);
@@ -287,7 +288,7 @@ struct Driver {
             auto d=static_cast<Driver *>(p);
             auto &slot=d->gpu.clients->slots[d->space.lane];
             assert(mask==Contexts::irqMask(slot.kind));
-            auto &stamp=d->stamps()[0];
+            auto &stamp=d->stamps()[Contexts::stamp(d->space.lane)/4+1];
             assert(stamp==slot.family);
             --stamp;
             assert(!d->space.complete(d->gpu,d->space.inFlight()));

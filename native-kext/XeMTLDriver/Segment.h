@@ -47,6 +47,14 @@ typedef struct {
     uint32_t reserved, count;
     XeSubmitItem item;
 } XeSubmitArgs;
+// Live 25G342 submit framing. The parent owns all block cookies and shmem IDs.
+static inline int xeSubmitFrame(const void *ptr,size_t bytes) {
+    uint32_t count;
+    if (!ptr || bytes<sizeof(XeSubmitArgs) || bytes>UINT32_MAX) return 0;
+    __builtin_memcpy(&count,(const uint8_t *)ptr+4,4);
+    return (bytes-8)%sizeof(XeSubmitItem)==0 && count==(bytes-8)/sizeof(XeSubmitItem);
+}
+// Single-item M1 fixture only.
 static inline int xeValidSubmit(const void *ptr, size_t len, uint32_t a, uint32_t b) {
     XeSubmitArgs args;
     if (!ptr || len != sizeof(args)) return 0;
@@ -137,3 +145,18 @@ typedef struct {
     uint32_t opcode, bytes, engine, reserved;
     uint32_t words[XeMaxWords];
 } XeInlineBatch;
+
+// V1, little endian. IDs are Family2 NewResource IDs in this segment's
+// shared namespace. Offset and length are bytes, including the final BBE.
+enum { XeBatchExecOpcode=0x58454201 };
+typedef struct {
+    uint32_t opcode, bytes, engine, batchResourceID, batchOffset, batchBytes;
+} XeBatchExec;
+typedef struct { uint32_t opcode, bytes; } XeCommandHeader;
+static inline int xeBatchRange(const XeBatchExec *cmd,uint64_t va,uint64_t size) {
+    return cmd && cmd->opcode==XeBatchExecOpcode && cmd->bytes==sizeof(*cmd) &&
+        cmd->engine<=XeMICopy && cmd->batchResourceID && !(cmd->batchOffset&7) &&
+        cmd->batchBytes>=4 && !(cmd->batchBytes&3) && cmd->batchOffset<=size &&
+        cmd->batchBytes<=size-cmd->batchOffset && va && !(va&7) &&
+        va<(1ull<<48) && size<=(1ull<<48)-va;
+}

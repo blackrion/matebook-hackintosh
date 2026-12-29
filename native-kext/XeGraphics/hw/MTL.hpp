@@ -12,6 +12,7 @@ constexpr unsigned copyOffset=ringBytes+contextBytes, copyBytes=ringBytes+2*page
 constexpr unsigned dptBytes = 128*60*8, pixelBytes = 90*60*page;
 constexpr unsigned linearBase=(0x2597000+Contexts::capacity*Contexts::stride+65535)&~65535u;
 constexpr unsigned offset[] = {0, 0x400000, 0x500000, 0x1500000, 0x1520000, 0x1540000, 0x1570000, 0x1571000, 0x2571000, 0x2595000, linearBase, linearBase+pixelBytes};
+static_assert(offset[Count]<=64u*1024*1024);
 // Wa_22016122933: the 13.00 media GuC shares uncached ADS, CT and SLPC
 // pages. Append its 8 KiB SLPC page to CT, keeping GT0 clients at +0x2597000.
 constexpr bool uncached(Slot s) { return s==MediaADS || s==MediaCT || s==Linear; }

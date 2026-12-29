@@ -41,16 +41,14 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
         auto invoke=[&]() -> IOReturn { \
         if (!xe::implemented(type, selector)) return kIOReturnUnsupported; \
         if (!XE_ALLOW_LIVE_HW_START || isInactive()) return kIOReturnNotReady; \
-        if (type == 8 && selector == 1 && (!args || args->structureInputDescriptor || \
-            !xeValidSubmit(args->structureInput, args->structureInputSize, 0, 0))) { \
-            xe::admission.add(args && args->structureInputSize>sizeof(XeSubmitArgs) ? \
-                xe::Admission::oversized : xe::Admission::malformed); \
-            return kIOReturnBadArgument; \
-        } \
-        if (!args || args->scalarOutputCount || !xe::accepts(xe::route(type, selector), \
-            args->scalarInputCount, args->structureInputDescriptor ? 1 : args->structureInputSize, \
-            args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize, \
-            args->asyncWakePort != nullptr)) return kIOReturnBadArgument; \
+        if (!args) return kIOReturnBadArgument; \
+        auto in=args->structureInputDescriptor ? args->structureInputDescriptor->getLength():args->structureInputSize; \
+        auto out=args->structureOutputDescriptor ? args->structureOutputDescriptorSize:args->structureOutputSize; \
+        if (in>UINT32_MAX || out>UINT32_MAX || (in && !args->structureInputDescriptor && !args->structureInput) || \
+            !xe::accepts(xe::route(type,selector),args->scalarInputCount,unsigned(in),unsigned(out), \
+                         args->asyncWakePort!=nullptr,args->scalarOutputCount)) return kIOReturnBadArgument; \
+        if (type==8 && selector==1 && (in<sizeof(XeSubmitArgs) || (in-8)%sizeof(XeSubmitItem) || \
+            (!args->structureInputDescriptor && !xeSubmitFrame(args->structureInput,in)))) return kIOReturnBadArgument; \
         if (type==5 && selector==1) XE_FIRST("XeGFX: device get_name\n"); \
         return parent::externalMethod(selector, args, dispatch, target, ref); \
         }; \
@@ -69,6 +67,9 @@ public:
 };
 OSDefineMetaClassAndStructors(XeAccelDevice, IOAccelDevice2)
 
+// 25G342 0x33b74 uses this same borrowed lookup for every segment ID.
+extern "C" bool xeLookupResource(IOAccelShared2 *,unsigned,void **)
+    __asm__("__ZN14IOAccelShared214lookupResourceEjPPv");
 class XeAccelSharedUserClient final : public IOAccelSharedUserClient2 {
     OSDeclareDefaultStructors(XeAccelSharedUserClient)
     struct Slot {
@@ -76,9 +77,10 @@ class XeAccelSharedUserClient final : public IOAccelSharedUserClient2 {
         OSObject *surface=nullptr;
         IODMACommand *dma=nullptr;
         const IOMemoryDescriptor *backing() const { return dma ? dma->getMemoryDescriptor():nullptr; }
-    } slots[32];
+    };
+    xe::SlotTable<Slot> slots;
     Slot *find(IOAccelResource2 *r) {
-        for (auto &s:slots) if (s.mapping.handle(r)) return &s;
+        for (auto &s:slots) if (s.mapping.matches(r)) return &s;
         return nullptr;
     }
     IOAccelShared2 *shared = nullptr;
@@ -102,8 +104,35 @@ public:
     bool prepare(IOAccelShared2 *, IOAccelResource2 *);
     void complete(IOAccelResource2 *r) { if (auto s=find(r)) s->mapping.complete(r); }
     uint64_t stage(Slot &,uint64_t,uint64_t);
+    bool execute(const XeBatchExec &cmd,IOAccelResource2 *const *items,unsigned count) {
+        auto index=xe::preparedBatch(cmd.batchResourceID,items,count,[this](unsigned id,void **out) {
+            return shared && xeLookupResource(shared,id,out);
+        });
+        if (index<count) {
+            auto object=items[index];
+            auto s=find(object);
+            if (!s || !s->dma || s->mapping.profileMask()) return false;
+            return space->dispatchExec(*gpu,cmd,s->mapping.handle(object),s,
+                [](void *p,unsigned offset,unsigned bytes,uint32_t &end) {
+                    auto d=const_cast<IOMemoryDescriptor *>(static_cast<Slot *>(p)->backing());
+                    if (!d || uint64_t(offset)+bytes>d->getLength()) return false;
+                    auto mapping=d->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapReadOnly,offset,bytes);
+                    if (!mapping) return false;
+                    auto ptr=reinterpret_cast<const uint8_t *>(mapping->getVirtualAddress());
+                    bool ok=ptr && mapping->getLength()>=bytes;
+                    if (ok) {
+                        __builtin_memcpy(&end,ptr+bytes-4,4);
+                        xeFlushLines(ptr,bytes);
+                        xeFlushFence();
+                    }
+                    mapping->release();
+                    return ok;
+                });
+        }
+        return false;
+    }
     bool submit(IOAccelResource2 **items,unsigned count,const void *a,const void *b) {
-        if (!count || count>32) return false;
+        if (!count || count>XeMaxResources) return false;
         for (unsigned i=0;i<count;i++) {
             if (!items[i] || !find(items[i])) return false;
             for (unsigned j=0;j<i;j++) if (items[j]==items[i]) return false;
@@ -168,6 +197,8 @@ public:
                 XE_FIRST("XeGFX: client DMA quarantined until reset\n");
                 return;
             }
+            if (!space->close(*gpu)) return;
+            slots.clear();
             *slot=nullptr;
             if (space->ownerTask) {
                 task_deallocate(static_cast<task_t>(space->ownerTask));
@@ -238,7 +269,7 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
     void report() {
         xe::GraphicsSnapshot snapshot{diag};
         if (platform) snapshot.pm=platform->pm;
-        if (engine) {
+        if (engine && platform) {
             auto stats=platform->compositor;
             snapshot.faults=stats.faults;
             snapshot.recovered=stats.recovered;
@@ -343,17 +374,20 @@ public:
         uint64_t next=0;
         for (auto c:device.clients) if (c && c->space->inFlight()) {
             auto &as=*c->space;
-            if (!as.watchdogNS) continue; // already quarantined, no second teardown
-            if (failedTimer || t>=as.watchdogNS) {
-                as.watchdogNS=0;
-                ++platform->timeouts;
-                if (as.display) ++platform->compositor.faults;
-                if (as.timeout(*engine,as.inFlight())) {
-                    if (as.display) { ++platform->compositor.recovered; ++platform->compositor.rebuilt; }
-                    c->reap();
-                } else diag.fail();
-                report();
-            } else if (!next || as.watchdogNS<next) next=as.watchdogNS;
+            as.eachLane([&](unsigned,xe::Contexts::Slot &s) {
+                if (!s.count || !s.front().deadline) return;
+                if (failedTimer || t>=s.front().deadline || s.faulted) {
+                    s.front().deadline=0;
+                    ++platform->timeouts;
+                    bool display=s.kind==xe::Contexts::Display;
+                    if (display) ++platform->compositor.faults;
+                    if (as.timeout(*engine,s.front().token)) {
+                        if (display) { ++platform->compositor.recovered; ++platform->compositor.rebuilt; }
+                        if (!as.inFlight()) c->reap();
+                    } else diag.fail();
+                    report();
+                } else if (!next || s.front().deadline<next) next=s.front().deadline;
+            });
         }
         if (next && platform->timer->setTimeoutMS(unsigned((next-t+999999)/1000000))!=kIOReturnSuccess)
             watchSubmission(true);
@@ -361,9 +395,13 @@ public:
     bool watchQueue() {
         auto timer=IOTimerEventSource::timerEventSource(this,[](OSObject *obj,IOTimerEventSource *) {
             auto g=static_cast<XeGraphics *>(obj);
+            Retirement batch{g};
             xe::Locked guard(g->gate());
             auto p=g->platform;
-            if (p && p->timer && g->engine) g->watchSubmission();
+            if (p && p->timer && g->engine) {
+                g->watchSubmission();
+                if (g->machine) g->machine->retire(batch.stamps);
+            }
         });
         if (!timer) return false;
         if (device.source.loop->addEventSource(timer)!=kIOReturnSuccess) { timer->release(); return false; }
@@ -709,24 +747,27 @@ bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events ev
         auto &batch=*static_cast<Retirement *>(ctx);
         auto g=batch.graphics;
         for (auto c:g->device.clients) if (c) {
-            auto token=c->space->inFlight();
-            int lane=c->space->lane;
-            if (!token || unsigned(lane)>=xe::Contexts::capacity || !g->engine->clients) continue;
-            auto &slot=g->engine->clients->slots[lane];
-            auto event=slot.family;
-            if (mask && !(mask&xe::Contexts::irqMask(slot.kind))) continue;
-            if (!c->space->complete(*g->engine,token)) continue;
-            if (mask && event) {
-                m1Counters.add(unsigned(slot.kind));
-                XE_FIRST_KIND(slot.kind,"XeGFX: user IRQ retired lane=%d kind=%u token=%u stamp=%u\n",
-                              lane,unsigned(slot.kind),unsigned(token),event);
-            }
-            c->reap();
-            if (c->space->display) {
-                g->device.events.retired(ctx,token);
-                g->device.events.wake(g->device.events.ctx,token);
-            } else if (g->machine) g->machine->retire(batch.stamps);
+            c->space->eachLane([&](unsigned lane,xe::Contexts::Slot &slot) {
+                if (mask && !(mask&xe::Contexts::irqMask(slot.kind))) return;
+                while (slot.count) {
+                    auto token=slot.front().token;
+                    auto event=slot.front().event;
+                    if (!c->space->complete(*g->engine,token)) break;
+                    if (mask && event) {
+                        m1Counters.add(unsigned(slot.kind));
+                        XE_FIRST_KIND(slot.kind,"XeGFX: user IRQ retired lane=%u kind=%u token=%u stamp=%u\n",
+                                      lane,unsigned(slot.kind),token,event);
+                    }
+                    if (!c->space->inFlight()) c->reap();
+                    if (c->space->display && !event) {
+                        g->device.events.retired(ctx,token);
+                        g->device.events.wake(g->device.events.ctx,token);
+                    }
+                }
+            });
         }
+        g->watchSubmission();
+        if (g->machine) g->machine->retire(batch.stamps);
     };
     ops = family;
     return true;
@@ -872,12 +913,17 @@ public:
             // XeMTL opaque four-byte tiles. Geometry does not grant scanout.
             case 0: layout.format=XeRGB10A2; layout.tile4=1; break;
             case 0x42475241: layout.format=XeBGRA8; break; // BGRA
+            case 0x52474241: layout.format=XeRGBA8; break; // RGBA
+            case 0x52476841: layout.format=XeRGBA16F; break; // RGhA
+            case 0x52313646: case 0x4c303068: layout.format=XeR16F; break; // R16F / L00h
+            case 0x4c303038: layout.format=XeL008; break;
+            case 0x32433038: layout.format=Xe2C08; break;
             case 0x6c313072: layout.format=XeRGB10A2; break; // l10r
             case 0x34323076: layout.format=XeNV12; break; // 420v
             case 0x78343230: layout.format=XeP010; break; // x420
             default: return false;
         }
-        if (layout.format>=XeNV12) {
+        if (layout.format==XeNV12 || layout.format==XeP010) {
             if (layout.planes!=2) return false;
             for (unsigned i=0;i<2;++i)
                 layout.plane[i]={getPlaneWidth(i),getPlaneHeight(i),getPlaneBytesPerElement(i),
@@ -1097,7 +1143,7 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
     if (!owns(k) || find(r)) return fail("owner-changed");
     Slot *entry=nullptr;
     for (auto &s:slots) if (!s.dma) { entry=&s; break; }
-    if (!entry) return fail("slots");
+    if (!entry && !(entry=slots.grow())) return fail("slots");
     entry->dma=pending.dma;
     pending.dma=nullptr;
     bool prepared=entry->mapping.prepare(*space,r,range.va,range.bytes,{entry,
@@ -1139,10 +1185,10 @@ IOAccelSegmentResourceList *XeAccelCommandQueue::parseSegmentList(IOAccelShared2
 void XeAccelCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *list,
         const IOAccelKernelCommand *a, const IOAccelKernelCommand *b) {
     if (!XE_ALLOW_LIVE_HW_START) return;
-    IOAccelResource2 *items[XeMaxResources]{};
-    unsigned count=list ? xe::unpackFamilyList(queueField<IOAccelResource2 **>(list,0x10),
-                                                 queueField<uint32_t>(list,0xc),items):0;
-    auto r=count ? OSDynamicCast(XeAccelResource,items[0]):nullptr;
+    auto items=list ? queueField<IOAccelResource2 **>(list,0x10):nullptr;
+    auto count=list ? queueField<uint32_t>(list,0xc):0;
+    auto first=xe::firstPrepared(items,count);
+    auto r=first<count ? OSDynamicCast(XeAccelResource,items[first]):nullptr;
     bool canSubmit=canSubmitCommandBuffer();
     {
         xe::Locked guard(r && r->graphics ? r->graphics->gate():nullptr);
@@ -1151,36 +1197,49 @@ void XeAccelCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceLis
         bool sharedMatch=r && r->key && r->key==queueField<IOAccelShared2 *>(this,0x5b8);
         XE_FIRST("XeGFX: segment enter count=%u canSubmit=%u depth=%u ownerTask=%u shared=%u\n",
                  count,unsigned(canSubmit),r ? r->depth:0,unsigned(ownerMatch),unsigned(sharedMatch));
-        if (canSubmit && r && r->graphics && r->depth) {
-            bool first=c && c->space->lane<0;
-            auto timeline=r->graphics->timeline();
-            bool user=c && !c->space->display;
-            unsigned stamp=user && timeline ? timeline->getStamp(0)+1:0;
-            if (c) c->space->familyStamp=stamp;
-            bool submitted=c && r->graphics->accepting() && (!user || stamp) &&
-                ownerMatch && sharedMatch && c->submit(items,count,a,b);
-            if (c) c->space->familyStamp=0;
-            if (submitted && user) {
-                // 45394/45426/4544b: Family2 copies this queue event to
-                // BlockFence+0x68 after process_command_buffer returns.
-                m1Counters.add(0);
-                timeline->incrementStamp(0);
-                timeline->setEventStamp(0,reinterpret_cast<IOAccelEvent *>(reinterpret_cast<uint8_t *>(this)+0x5c8));
-                timeline->logCommandSubmission(0);
-            }
-            if (submitted) XE_FIRST_KIND(c->gpu->clients->slots[c->space->lane].kind,
-                "XeGFX: segment count=%u bytes=%u engine=%u submitted=%u lane=%d\n",count,
-                unsigned(uintptr_t(b)-uintptr_t(a)),unsigned(c->gpu->clients->slots[c->space->lane].kind),
-                unsigned(submitted),c->space->lane);
-            else XE_FIRST("XeGFX: segment rejected count=%u bytes=%u lane=%d\n",count,
-                unsigned(uintptr_t(b)-uintptr_t(a)),c ? c->space->lane:-1);
-            if (first || (c && !submitted && c->space->lane>=0 && !c->space->inFlight()))
-                r->graphics->contextChanged();
-            if (submitted) {
-                c->space->watchdogNS=XeGraphics::now()+1000000000ull;
-                r->graphics->watchSubmission();
-                return;
-            }
+        if (canSubmit && r && r->graphics && r->depth && ownerMatch && sharedMatch &&
+            r->graphics->accepting() && a && uintptr_t(b)>uintptr_t(a)) {
+            auto cursor=reinterpret_cast<const uint8_t *>(a);
+            auto remaining=uintptr_t(b)-uintptr_t(a);
+            bool ok=xe::walkCommands(cursor,remaining,[&](const void *data,unsigned bytes,unsigned opcode) {
+                int previous=c->space->lane;
+                auto timeline=r->graphics->timeline();
+                bool user=!c->space->display || opcode==XeBatchExecOpcode;
+                unsigned stamp=user && timeline ? timeline->getStamp(0)+1:0;
+                if (user && !stamp) return false;
+                c->space->familyStamp=stamp;
+                bool submitted=false;
+                if (opcode==XeBatchExecOpcode) {
+                    XeBatchExec cmd;
+                    __builtin_memcpy(&cmd,data,sizeof(cmd));
+                    submitted=c->execute(cmd,items,count);
+                } else {
+                    IOAccelResource2 *compact[XeMaxResources]={r};
+                    unsigned n=opcode==2 ? 1:xe::unpackFamilyList(items,count,compact);
+                    submitted=n && c->submit(compact,n,data,static_cast<const uint8_t *>(data)+bytes);
+                }
+                c->space->familyStamp=0;
+                if (!submitted) {
+                    XE_FIRST("XeGFX: segment rejected capacity=%u bytes=%u lane=%d\n",count,bytes,c->space->lane);
+                    return false;
+                }
+                if (user) {
+                    // 45394/45426/4544b: Family2 copies this queue event to
+                    // BlockFence+0x68 after process_command_buffer returns.
+                    m1Counters.add(0);
+                    timeline->incrementStamp(0);
+                    timeline->setEventStamp(0,reinterpret_cast<IOAccelEvent *>(reinterpret_cast<uint8_t *>(this)+0x5c8));
+                    timeline->logCommandSubmission(0);
+                }
+                auto kind=c->gpu->clients->slots[c->space->lane].kind;
+                XE_FIRST_KIND(kind,"XeGFX: segment capacity=%u bytes=%u engine=%u submitted=1 lane=%d\n",
+                              count,bytes,unsigned(kind),c->space->lane);
+                if (previous!=c->space->lane) r->graphics->contextChanged();
+                c->space->arm(XeGraphics::now()+1000000000ull);
+                return true;
+            });
+            r->graphics->watchSubmission();
+            if (ok) return;
         }
     }
     // Family2 45c88 reports a failed resource prepare through this field.

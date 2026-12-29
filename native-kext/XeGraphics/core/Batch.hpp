@@ -10,6 +10,7 @@ class Batch {
     friend class Contexts;
     XeInlineBatch packet{};
     unsigned length=0;
+    uint64_t execVA=0; // V1 user PPGTT batch, independent of the M1 snapshot
     const void *primary=nullptr;
     const void *access[XeMaxResources]{};
     bool writes=false;

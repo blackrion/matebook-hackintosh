@@ -435,6 +435,7 @@ int main() {
         {"context_capacity",0},{"contexts_active",0},{"compositor_guc_id",0},{"contexts_quarantined",0},
         {"contexts_banned",0},{"contexts_restored",0},{"contexts_refused",0},{"context_submissions",0},
         {"context_doorbells",0},{"context_timeouts",0},
+        {"fault_action",0},{"fault_extra",0},{"fault_reg",0},{"fault_ipehr",0},{"fault_va",0},
         {"irq_reg",0},{"irq_value",0},{"ggtt_base",0},{"ggtt_valid_present",0},{"ggtt_invalid_high",0},
         {"wopcm_size",0},{"wopcm_offset",0},{"guc_status",0},
         {"media_wopcm_size",0},{"media_wopcm_offset",0},{"media_guc_status",0},
@@ -452,7 +453,8 @@ int main() {
     diag.guc=3;
     diag.irq=2; diag.route={0x190008,0x80000000};
     diag.wakes=5;
-    diag.capacity=6; diag.active=3; diag.displayID=4; diag.quarantined=1; diag.banned=2;
+    diag.faultAction=0x90006000; diag.faultExtra=1; diag.faultReg=2; diag.faultIpehr=3; diag.faultVA=0xabcd00001000;
+    diag.capacity=32; diag.active=3; diag.displayID=4; diag.quarantined=1; diag.banned=2;
     diag.restored=5; diag.rejected=7; diag.submissions=8000; diag.bells=9000; diag.timeouts=9;
     diag.faults=6; diag.recovered=4; diag.rebuilt=1;
     diag.fields(capture);
@@ -461,9 +463,10 @@ int main() {
         {"pci_pmcsr",0x8100},{"gmd_id",0x12345678},{"fw_gt0_ok",1},{"fw_gt1_ok",1},
         {"sleep_d3hot_count",0},{"wake_d0_count",0},{"pm_error",0},
         {"compositor_faults",6},{"compositor_recoveries",4},{"compositor_rebuilds",1},
-        {"context_capacity",6},{"contexts_active",3},{"compositor_guc_id",4},{"contexts_quarantined",1},
+        {"context_capacity",32},{"contexts_active",3},{"compositor_guc_id",4},{"contexts_quarantined",1},
         {"contexts_banned",2},{"contexts_restored",5},{"contexts_refused",7},{"context_submissions",8000},
         {"context_doorbells",9000},{"context_timeouts",9},
+        {"fault_action",0x90006000},{"fault_extra",1},{"fault_reg",2},{"fault_ipehr",3},{"fault_va",0xabcd00001000},
         {"irq_reg",0x190008},{"irq_value",0x80000000},
         {"ggtt_base",0x400000},{"ggtt_valid_present",0},{"ggtt_invalid_high",9211},
         {"wopcm_size",0x7f3001},{"wopcm_offset",0x4001},{"guc_status",0xf000},
