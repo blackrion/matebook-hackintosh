@@ -35,6 +35,8 @@ static nm_range packInput(NSMutableData *arena,NSUInteger *cursor,const void *sr
         float *z=(float *)((uint8_t *)arena.mutableBytes+XeDepth);
         for (unsigned i=0;i<XePlane/4;i++) z[i]=1;
         bindings.depth=(nm_range){XeBase+XeDepth,XePlane};
+        bindings.depth_test=bindings.depth_write=true;
+        bindings.depth_compare=NM_LESS;
         cursor=XeDepth+XePlane;
     }
     for (unsigned s=r->compute ? 2:0;s<(r->compute ? 3u:2u);s++) {

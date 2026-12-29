@@ -60,6 +60,8 @@ static void prepare_v2(uint8_t *mem,nm_bindings *b) {
             ((float *)(mem+Z_OFFSET))[i]=1;
         }
         b->depth=(nm_range){BASE+Z_OFFSET,RT_BYTES};
+        b->depth_test=b->depth_write=true;
+        b->depth_compare=NM_LESS;
         b->stencil=(nm_range){BASE+0x120000,65536};
         b->stencil_reference=37;
         memset(mem+0x120000,37,65536);

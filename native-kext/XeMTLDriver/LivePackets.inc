@@ -66,7 +66,9 @@ static uint64_t xeClearColor(nm_format fmt,MTLClearColor c) {
             x=fmax(0,fmin(1,x));
             if (fmt==NM_BGRA8_SRGB && i<3) x=x<=.0031308 ? 12.92*x : 1.055*pow(x,1/2.4)-.055;
             if (fmt==NM_RGB10A2) color|=(uint64_t)lrint(x*(i==3 ? 3:1023))<<(10*i);
-            else {
+            else if (fmt==NM_R16 || fmt==NM_RG16) {
+                if (i<(fmt==NM_R16 ? 1u:2u)) color|=(uint64_t)lrint(x*65535)<<(16*i);
+            } else {
                 unsigned channel=((fmt==NM_BGRA8 || fmt==NM_BGRA8_SRGB) && i<3) ? 2-i:i;
                 color|=(uint64_t)lrint(x*255)<<(8*channel);
             }

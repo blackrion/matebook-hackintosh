@@ -22,6 +22,7 @@ static BOOL reflectedBlend(MTLRenderPipelineColorAttachmentDescriptor *a,nm_blen
            reflectedFactor(a.destinationRGBBlendFactor,&out->dst);
 }
 
+#ifdef XE_PROTOTYPE_TESTS
 static id xeVertexLayout(MTLRenderPipelineDescriptor *,nm_vertex_layout [16]);
 static id reflectedRender(MTLRenderPipelineDescriptor *d,XeMTLFunction *vs,
                           XeMTLFunction *fs,NSError **error) {
@@ -48,6 +49,7 @@ static id reflectedRender(MTLRenderPipelineDescriptor *d,XeMTLFunction *vs,
     state->_format=state->_formats[0];
     return state;
 }
+#endif
 
 static id xeVertexLayout(MTLRenderPipelineDescriptor *d,nm_vertex_layout attrs[16]) {
     for (unsigned i=16;i<31;i++) if (d.vertexDescriptor.attributes[i].format) return nil;

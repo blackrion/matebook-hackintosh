@@ -4,6 +4,8 @@
 @end
 @interface MTLIOAccelCommandBuffer (XeCreate)
 - (instancetype)initWithQueue:(id)q retainedReferences:(BOOL)retain;
+// 25G342 exposes the option setter on _MTLCommandBuffer after initialization.
+- (void)setErrorOptions:(MTLCommandBufferErrorOption)options;
 - (void)getCurrentKernelCommandBufferPointer:(void **)p end:(void **)end;
 - (void)growKernelCommandBuffer:(NSUInteger)n;
 - (void)setCurrentKernelCommandBufferPointer:(void *)p;
@@ -21,23 +23,65 @@
 @interface MTLIOAccelComputeCommandEncoder : MTLIOAccelCommandEncoder <MTLComputeCommandEncoder> @end
 @interface MTLIOAccelBlitCommandEncoder : MTLIOAccelCommandEncoder <MTLBlitCommandEncoder> @end
 
-// AIR is retained because absolute pointer tables must be relinked whenever
-// a dispatch gets a different arena. Never patch a cached instruction stream.
+// The PSO owns the primary immutable shader. Only an unseen local size needs
+// another compile. All dispatches relocate into their own arena.
+typedef struct XeLocalVariant {
+    nm_pipeline pipeline;
+    struct XeLocalVariant *next;
+} XeLocalVariant;
+static BOOL xeSameShape(const nm_pipeline *p, MTLSize shape) {
+    return p->cs.local_size[0]==shape.width && p->cs.local_size[1]==shape.height &&
+           p->cs.local_size[2]==shape.depth;
+}
 @interface XeLiveProgram : NSObject {
+    XeLocalVariant *_variants[XeMaxThreadsPerGroup+1];
 @public
     nm_vertex_layout attributes[16];
-    nm_blend blend[4];
-    MTLPixelFormat formats[4];
+    nm_blend blend[XeColorTargets];
+    MTLPixelFormat formats[XeColorTargets];
 }
 @property(nonatomic,strong) XeMTLFunction *first,*fragment;
 @property(nonatomic,strong) id<MTLDevice> device;
-@property(nonatomic,strong) XeMTLNativeBuffer *initial;
+@property(atomic) NSUInteger compilationCount;
 @property(nonatomic) BOOL depth,stencil;
 @end
 @implementation XeLiveProgram
-- (nm_status)link:(nm_pipeline *)pipeline arena:(XeMTLNativeBuffer *)arena local:(unsigned)local {
-    nm_va vm={.base=arena.gpuAddress};
-    return nm_link_at(pipeline,&_first->_air,_fragment ? &_fragment->_air:NULL,attributes,_depth,_stencil,local,&vm);
+- (nm_status)link:(nm_pipeline *)pipeline threads:(MTLSize)shape partial:(BOOL)partial {
+    self.compilationCount++;
+    nm_air_module_t entry=_first->_air;
+    entry.guard_grid=partial;
+    entry.workgroup_height=(uint16_t)shape.height;
+    entry.workgroup_depth=(uint16_t)shape.depth;
+    unsigned total=(unsigned)(shape.width*shape.height*shape.depth);
+    return nm_link_relocatable(pipeline,&entry,_fragment ? &_fragment->_air:NULL,attributes,_depth,_stencil,total);
+}
+- (const nm_pipeline *)variantForThreads:(MTLSize)shape primary:(const nm_pipeline *)primary partial:(BOOL)partial {
+    if (!shape.width || !shape.height || !shape.depth || shape.width>XeMaxThreadsPerGroup ||
+        shape.height>XeMaxThreadsPerGroup || shape.depth>XeMaxThreadsPerGroup) return NULL;
+    NSUInteger total=shape.width*shape.height*shape.depth;
+    if (total>XeMaxThreadsPerGroup || total>primary->reflection.max_threads) return NULL;
+    if (partial && (primary->cs.uses_barrier || primary->cs.shared_bytes)) return NULL;
+    if (!partial && xeSameShape(primary,shape)) return primary;
+    // A 64x1 group and an 8x8 group require different local ID generation.
+    @synchronized (self) {
+        for (XeLocalVariant *v=_variants[total];v;v=v->next)
+            if (v->pipeline.guard_grid==partial && xeSameShape(&v->pipeline,shape)) return &v->pipeline;
+        XeLocalVariant *v=calloc(1,sizeof(*v));
+        if (!v) return NULL;
+        if ([self link:&v->pipeline threads:shape partial:partial]!=NM_OK || !xeSameShape(&v->pipeline,shape)) {
+            nm_pipeline_free(&v->pipeline); free(v); return NULL;
+        }
+        v->next=_variants[total];
+        _variants[total]=v;
+        return &v->pipeline;
+    }
+}
+- (void)dealloc {
+    for (unsigned i=1;i<=XeMaxThreadsPerGroup;i++) while (_variants[i]) {
+        XeLocalVariant *v=_variants[i];
+        _variants[i]=v->next;
+        nm_pipeline_free(&v->pipeline); free(v);
+    }
 }
 @end
 static char xeProgramKey;
@@ -52,7 +96,7 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
         program.depth=d.depthAttachmentPixelFormat==MTLPixelFormatDepth32Float;
         program.stencil=d.stencilAttachmentPixelFormat==MTLPixelFormatStencil8;
         unsigned count=program.fragment->_air.color_count;
-        if (d.rasterSampleCount!=1 || !count || count>4 || !xeVertexLayout(d,program->attributes) ||
+        if (d.rasterSampleCount!=XeSampleCount || !count || count>XeColorTargets || !xeVertexLayout(d,program->attributes) ||
             (d.depthAttachmentPixelFormat && !program.depth) || (d.stencilAttachmentPixelFormat && !program.stencil)) return nil;
         for (unsigned i=0;i<count;i++) {
             MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
@@ -61,9 +105,10 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
             program->formats[i]=a.pixelFormat;
         }
     }
-    program.initial=(id)[dev newBufferWithLength:XeArenaSize options:0];
+    unsigned limit=program.first->_air.max_work_group_size;
+    unsigned local=limit && limit<XeMaxThreadsPerGroup ? limit : XeMaxThreadsPerGroup;
     nm_pipeline *linked=calloc(1,sizeof(*linked));
-    if (!linked || !program.initial || [program link:linked arena:program.initial local:64]!=NM_OK) {
+    if (!linked || [program link:linked threads:MTLSizeMake(local,1,1) partial:NO]!=NM_OK) {
         if (linked) { nm_pipeline_free(linked); free(linked); }
         return fail(error,MTLLibraryErrorDomain,MTLLibraryErrorCompileFailure,@"Xe-LPG AIR link failed");
     }
@@ -84,6 +129,7 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
 
 @interface XeMTLNativeCommandBuffer : MTLIOAccelCommandBuffer <MTLCommandBuffer>
 - (XeMTLNativeBuffer *)dependencyForEngine:(unsigned)engine;
+- (void)keepDriverBuffer:(id<MTLBuffer>)buffer;
 - (void)submitArena:(XeMTLNativeBuffer *)arena exec:(XeBatchExec)cmd reads:(NSArray *)reads writes:(NSArray *)writes;
 @end
 @interface XeMTLNativeCommandQueue : MTLIOAccelCommandQueue <MTLCommandQueue> @end
@@ -91,24 +137,69 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
 - (id<MTLCommandBuffer>)commandBuffer { return [[XeMTLNativeCommandBuffer alloc] initWithQueue:self retainedReferences:YES]; }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [[XeMTLNativeCommandBuffer alloc] initWithQueue:self retainedReferences:NO]; }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {
-    return [[XeMTLNativeCommandBuffer alloc] initWithQueue:self retainedReferences:d.retainedReferences];
+    if (!d) return nil;
+    XeMTLNativeCommandBuffer *cb=[[XeMTLNativeCommandBuffer alloc] initWithQueue:self retainedReferences:d.retainedReferences];
+    [cb setErrorOptions:d.errorOptions];
+    return cb;
 }
 @end
 
+// Each encoder holds only its current bindings. Keep stable slot order in the
+// Family2 list and reject vanished weak bindings before encoding a stale VA.
+@interface XeLiveSlots : NSObject
+- (instancetype)initWithRetainedReferences:(BOOL)retain;
+- (void)bind:(id)resource at:(NSUInteger)slot;
+- (void)addObject:(id)resource;
+- (void)removeAllObjects;
+- (NSArray *)snapshot;
+@end
+@implementation XeLiveSlots {
+    NSPointerArray *_slots;
+    NSMutableIndexSet *_occupied;
+}
+- (instancetype)initWithRetainedReferences:(BOOL)retain {
+    if ((self=[super init])) {
+        _slots=retain ? [NSPointerArray strongObjectsPointerArray]:[NSPointerArray weakObjectsPointerArray];
+        _occupied=[NSMutableIndexSet indexSet];
+    }
+    return self;
+}
+- (void)bind:(id)resource at:(NSUInteger)slot {
+    if (_slots.count<=slot) {
+        if (!resource) return;
+        _slots.count=slot+1;
+    }
+    [_slots replacePointerAtIndex:slot withPointer:(__bridge void *)resource];
+    if (resource) [_occupied addIndex:slot]; else [_occupied removeIndex:slot];
+}
+- (void)addObject:(id)resource { [self bind:resource at:_slots.count]; }
+- (void)removeAllObjects { _slots.count=0; [_occupied removeAllIndexes]; }
+- (NSArray *)snapshot {
+    NSArray *objects=_slots.allObjects;
+    xeRequire(objects.count==_occupied.count);
+    return objects;
+}
+@end
+
+enum { XeAttachmentSlots=6, XeStageBuffers=31, XeIndexSlot=2*XeTextureSlots };
 @interface XeLivePass : NSObject {
 @public
     nm_bindings bindings;
 }
 @property(nonatomic,weak) XeMTLNativeCommandBuffer *cb;
-@property(nonatomic,strong) NSMutableArray *reads,*writes;
+@property(nonatomic,strong) XeLiveSlots *reads,*writes;
+@property(nonatomic,readonly) NSArray *currentReads,*currentWrites;
 @property(nonatomic,strong) id pipeline;
 @property(nonatomic,strong) XeLiveProgram *program;
 @end
 @implementation XeLivePass
-- (instancetype)init {
-    if ((self=[super init])) { _reads=[NSMutableArray array]; _writes=[NSMutableArray array]; }
-    return self;
+- (void)setCb:(XeMTLNativeCommandBuffer *)cb {
+    _cb=cb;
+    _reads=[[XeLiveSlots alloc] initWithRetainedReferences:cb.retainedReferences];
+    _writes=[[XeLiveSlots alloc] initWithRetainedReferences:cb.retainedReferences];
 }
+- (NSArray *)currentReads { return [_reads snapshot]; }
+- (NSArray *)currentWrites { return [_writes snapshot]; }
 - (void)setPipeline:(id)p {
     _program=objc_getAssociatedObject(p,&xeProgramKey);
     xeRequire(_program && _program.device==_cb.device);
@@ -116,11 +207,12 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
 }
 - (void)submit:(XeMTLNativeBuffer *)arena bytes:(size_t)n engine:(unsigned)engine {
     XeMTLNativeBuffer *dependency=[_cb dependencyForEngine:engine];
-    if (dependency) [_reads addObject:dependency];
+    NSArray *reads=self.currentReads;
+    if (dependency) reads=[reads arrayByAddingObject:dependency];
     n=xeFinishBatch(arena.contents,n,engine,arena.gpuAddress,dependency.gpuAddress);
     XeBatchExec exec={XeBatchExecOpcode,sizeof(exec),engine,arena.resourceID,0,(uint32_t)n};
     xeRequire(xeBatchRange(&exec,arena.gpuAddress,arena.length));
-    [_cb submitArena:arena exec:exec reads:_reads writes:_writes];
+    [_cb submitArena:arena exec:exec reads:reads writes:self.currentWrites];
 }
 - (void)blit:(nm_image)dst to:(MTLOrigin)to from:(nm_image)src origin:(MTLOrigin)from size:(MTLSize)size bpp:(unsigned)bpp color:(uint64_t)color {
     XeMTLNativeBuffer *arena=(id)[_cb.device newBufferWithLength:XeArenaSize options:0];
@@ -130,20 +222,23 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
     [_reads removeAllObjects]; [_writes removeAllObjects];
 }
 - (void)buffer:(id<MTLBuffer>)b offset:(NSUInteger)o slot:(NSUInteger)i stage:(unsigned)s {
-    xeRequire(i<31 && (!b || (o<b.length && b.device==_cb.device)));
+    xeRequire(i<XeStageBuffers && (!b || (o<b.length && b.device==_cb.device)));
     bindings.stages[s].buffers[i]=b ? (nm_range){b.gpuAddress+o,b.length-o}:(nm_range){0};
-    if (b) [_writes addObject:b]; // Conservative for A64 pointer aliases.
+    // Conservative for A64 pointer aliases. Draw attachments precede shader resources.
+    [_writes bind:b at:XeAttachmentSlots+s*XeStageBuffers+i];
 }
 - (void)bytes:(const void *)bytes length:(NSUInteger)n slot:(NSUInteger)i stage:(unsigned)s {
     xeRequire(bytes && n && n<=4096);
     id<MTLBuffer> b=[_cb.device newBufferWithBytes:bytes length:n options:0];
     xeRequire(b!=nil);
+    if (!_cb.retainedReferences) [_cb keepDriverBuffer:b];
     [self buffer:b offset:0 slot:i stage:s];
 }
 - (void)texture:(XeMTLNativeTexture *)t slot:(NSUInteger)i stage:(unsigned)s {
-    xeRequire(i<16 && (!t || t.device==_cb.device));
+    xeRequire(i<XeTextureSlots && (!t || t.device==_cb.device));
     bindings.stages[s].textures[i]=t ? t.image:(nm_image){0};
-    if (t) [(s==2 ? _writes:_reads) addObject:t];
+    if (s==2) [_writes bind:t at:XeAttachmentSlots+3*XeStageBuffers+i];
+    else [_reads bind:t at:s*XeTextureSlots+i];
 }
 - (void)sampler:(XeMTLSamplerState *)sampler slot:(NSUInteger)i stage:(unsigned)s {
     xeRequire(i<16 && !sampler.linearMip);
@@ -151,25 +246,19 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
     bindings.stages[s].sampler_state[i]=sampler.descriptor;
 }
 - (void)encode:(unsigned)local slm:(unsigned)slm {
+    [self encodeThreads:MTLSizeMake(local,1,1) slm:slm];
+}
+- (void)encodeThreads:(MTLSize)threads slm:(unsigned)slm {
     xeRequire(_program!=nil);
-    XeMTLNativeBuffer *arena=nil;
-    @synchronized (_program) {
-        if (local==64) { arena=_program.initial; _program.initial=nil; }
-    }
-    nm_pipeline tmp={};
-    nm_pipeline *p=NULL;
     BOOL render=_program.fragment!=nil;
-    if (arena) {
-        if (render) p=((XeMTLRenderPipelineState *)_pipeline)->_generic;
-        else p=((XeMTLComputePipelineState *)_pipeline)->_generic;
-    } else {
-        arena=(id)[_cb.device newBufferWithLength:XeArenaSize options:0];
-        if (!arena || [_program link:&tmp arena:arena local:local]!=NM_OK) {
-            nm_pipeline_free(&tmp); xeRequire(NO); return;
-        }
-        p=&tmp;
-    }
-    NSArray *all=[_reads arrayByAddingObjectsFromArray:_writes];
+    const nm_pipeline *p=render ? ((XeMTLRenderPipelineState *)_pipeline)->_generic :
+        [_program variantForThreads:threads primary:((XeMTLComputePipelineState *)_pipeline)->_generic
+                            partial:bindings.grid_threads[0]!=0];
+    xeRequire(p!=NULL);
+    XeMTLNativeBuffer *arena=(id)[_cb.device newBufferWithLength:XeArenaSize options:0];
+    nm_pipeline dispatch;
+    xeRequire(arena.contents && nm_rebase_dispatch(&dispatch,p,arena.gpuAddress)==NM_OK);
+    NSArray *all=[self.currentReads arrayByAddingObjectsFromArray:self.currentWrites];
     NSMutableData *ranges=[NSMutableData dataWithLength:all.count*sizeof(nm_range)];
     nm_va vm={.base=arena.gpuAddress,.end=1ull<<48,.live=ranges.mutableBytes,.capacity=all.count};
     for (id r in all) {
@@ -181,11 +270,9 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
     }
     bindings.vm=&vm;
     size_t n=0;
-    nm_pipeline dispatch=*p;
     dispatch.cs.shared_bytes+=slm;
     nm_status result=nm_encode(&dispatch,&bindings,arena.contents,arena.length,&n);
     bindings.vm=NULL;
-    nm_pipeline_free(&tmp);
     if (result) [NSException raise:NSInvalidArgumentException format:@"nm_encode failed (%u)",result];
     [self submit:arena bytes:n engine:render ? XeMIRender:XeMICompute];
 }

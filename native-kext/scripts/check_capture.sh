@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bundle="$PWD/build/XeMTLDriver.bundle"
+bundle="$PWD/build/prototype/XeMTLDriver.bundle"
 codesign --verify --strict "$bundle"
 tmp=$(mktemp -d "$PWD/build/capture.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT

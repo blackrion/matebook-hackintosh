@@ -2,11 +2,12 @@
 @interface MTLIOAccelCommandBuffer (XeComplete)
 - (void)didCompleteWithStartTime:(uint64_t)start endTime:(uint64_t)end error:(NSError *)error;
 @end
-static void xeSync(NSSet *resources) {
+static void xeSync(NSHashTable *resources) {
     for (MTLIOAccelResource *r in resources) {
         if ([r isKindOfClass:XeMTLNativeBuffer.class]) {
             XeMTLNativeBuffer *b=(id)r;
-            if (b.contents) xeFlushLines(b.contents,(unsigned)b.length);
+            void *base=b.storageMode==MTLStorageModePrivate ? b.virtualAddress:b.contents;
+            if (base) xeFlushLines(base,(unsigned)b.length);
         } else {
             XeMTLNativeTexture *t=(id)r;
             if (t.xeBytes) xeFlushLines(t.xeBytes,(unsigned)t.image.memory.bytes);
@@ -14,12 +15,18 @@ static void xeSync(NSSet *resources) {
     }
     xeFlushFence();
 }
-// The shadow list preserves references across all segments. Family2 owns
-// the actual shmem, block cookies, scheduling and completion notifications.
+// Family2 owns scheduling and notifications. Track the union across segments
+// for cache maintenance, respecting the application's retention policy. The
+// application cannot retain driver-generated batches or setBytes storage.
 @implementation XeMTLNativeCommandBuffer {
-    NSMutableSet *_held,*_written;
+    NSHashTable *_held,*_written;
+    NSMutableArray *_driverBuffers;
     XeMTLNativeBuffer *_previous;
     unsigned _engine;
+}
+- (void)keepDriverBuffer:(id<MTLBuffer>)buffer {
+    if (!_driverBuffers) _driverBuffers=[NSMutableArray array];
+    [_driverBuffers addObject:buffer];
 }
 - (XeMTLNativeBuffer *)dependencyForEngine:(unsigned)engine { return _engine!=engine ? _previous:nil; }
 - (XeLivePass *)xePass {
@@ -44,7 +51,10 @@ static void xeSync(NSSet *resources) {
     return e;
 }
 - (void)submitArena:(XeMTLNativeBuffer *)arena exec:(XeBatchExec)cmd reads:(NSArray *)reads writes:(NSArray *)writes {
-    if (!_held) { _held=[NSMutableSet set]; _written=[NSMutableSet set]; }
+    if (!_held) {
+        _held=[NSHashTable hashTableWithOptions:self.retainedReferences ? NSPointerFunctionsStrongMemory:NSPointerFunctionsWeakMemory];
+        _written=[NSHashTable weakObjectsHashTable];
+    }
     NSMutableOrderedSet *list=[NSMutableOrderedSet orderedSetWithObject:arena];
     [list addObjectsFromArray:reads]; [list addObjectsFromArray:writes];
     for (MTLIOAccelResource *r in list) {
@@ -72,6 +82,7 @@ static void xeSync(NSSet *resources) {
     memcpy(ptr,&cmd,sizeof(cmd));
     [self setCurrentKernelCommandBufferPointer:(uint8_t *)ptr+sizeof(cmd)];
     [self endCurrentSegment];
+    if (!self.retainedReferences) [self keepDriverBuffer:arena];
     _previous=arena;
     _engine=cmd.engine;
 }
@@ -79,6 +90,6 @@ static void xeSync(NSSet *resources) {
 - (void)didCompleteWithStartTime:(uint64_t)start endTime:(uint64_t)end error:(NSError *)error {
     xeSync(_written);
     [super didCompleteWithStartTime:start endTime:end error:error];
-    _previous=nil; _written=nil; _held=nil;
+    _previous=nil; _written=nil; _held=nil; _driverBuffers=nil;
 }
 @end

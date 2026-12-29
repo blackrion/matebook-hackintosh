@@ -4,19 +4,21 @@
 
 默认情况下 `XeMTLDevice +allocWithZone:` 返回 `nil`。只有进程变量 `XE_MTL_LIVE` 严格等于 `1`，或 `/Library/Preferences/org.hacktion.xemtl.enable` 可读，才允许分配。全局开关会影响 WindowServer，仍须保持关闭。旧的 `XE_METAL_LIVE` 属于原型测试脚本，不控制此设备。设备初始化前检查 Mach 端口和 `XeGraphics` 服务身份。下文历史阶段的禁用描述仅对应当时的快照。
 
-隔离环境的 [xe_metal_live_probe](tests/xe_metal_live_probe.m) 内嵌构建时生成的 `vec_add` 和 `tri_render`。通过系统插件发现后才可逐项运行 `XE_MTL_LIVE=1 ./xe_metal_live_probe --stage device`，再依次选择 `blit`、`compute`、`render`、`iosurface`。每次都重新验证默认设备名称、registry ID 和 UMA。保存同次运行的日志、IORegistry、返回值及故障计数，失败或超时即停。`all` 只在各项独立通过后运行。脚本不会部署插件或创建全局标志。
+隔离环境的 [xe_metal_live_probe](tests/xe_metal_live_probe.m) 内嵌构建时生成的 `vec_add` 和 `tri_render`。通过系统插件发现后才可逐项运行 `XE_MTL_LIVE=1 ./xe_metal_live_probe --stage device`，再依次选择 `blit`、`compute`、`render`、`iosurface`。每次都用默认设备的 registry ID 核对 `XeGraphics` 服务和 UMA。`--default-device` 独立检查普通进程冷启动，拒绝环境变量和全局标志。默认发现尚未开放，不能用显式启用模式替代这项验收。计算探针在同一队列连续提交上传、计算、回读三个命令缓冲区，中途没有 CPU 等待。检查 Private 资源、回调次数、错误、10 秒回调超时和尾组未写区域。保存同次运行的日志、IORegistry、返回值及故障计数，失败或超时即停。`all` 只在各项独立通过后运行。脚本不会部署插件或创建全局标志。
 
 ### 本机 25G342 x86_64 私有 ABI
 
 - `MTLIOAccelBuffer` 的 `initWithDevice:pointer:length:options:sysMemSize:vidMemSize:args:argsSize:deallocator:` 和 `MTLIOAccelTexture` 的普通、IOSurface 初始化器自行填充 `IOAccelNewResourceArgs`。公共部分大小 `0x68`，以字节偏移列出。`+00/+04` 是两项 u32，`+08` 是四项 u16，`+10/+18` 是显存和系统内存的行跨度（Buffer 是整段字节数，普通 Texture 是每行字节数，分配总长另存 `+50/+58`），`+20` 是四项 u8，`+24` 为 u32，`+28/+30/+38` 为三个 u64（后两项为指定 GPU VA 及长度）。`+40` 是 40 字节联合体。Buffer 存两指针、两长度和尾字段，IOSurface 子资源为 `type=0x82`，从 `+40` 开始依次写 ID、plane、field、零。所有偏移均为十六进制。无需 ICL 厂商尾部。
 - `MTLIOAccelResource` 从 `clientSharedRO+0x100` 取得 32 位 ID。`resourceID`、`gpuAddress`、`resourceRef` 分别读 `_res+0x30/+0x48/+0x70`。ICL 向 `unsigned IOAccelResourceListAddResource(list, info, unsigned flags)` 传入 `_res+0x20` 处的内嵌描述符，`info+16` 是 ID。用真实 DSC 的 `IOAccelResourceListInit/AddResource` 离线验证重复登记时合并标志、同桶链表及 88 字节组布局。读用 0，写用 1，可能写入的 A64 绑定保守登记为写。
-- 两个初始 shmem 均按 ICL 取 `0x20000`。检查剩余空间，必要时增长，再把当前指针传给 `beginSegment:`，登记资源，写入 24 字节命令并更新指针，调用 `endCurrentSegment`。提交前刷新 CPU 缓存，完成回调在父类发布完成前刷新写集。每次编码独占一块 `0x7000` 字节资源。前 `0x6000` 字节供 `nm_link_at` 和 `nm_encode` 使用，跨引擎时由后继批等待前驱 `+0x6000` 的 GPU 写入。绘制前的清屏走 BCS0，Load 保留附件。
+- 两个初始 shmem 均按 ICL 取 `0x20000`。检查剩余空间，必要时增长，再把当前指针传给 `beginSegment:`，登记资源，写入 24 字节命令并更新指针，调用 `endCurrentSegment`。提交前刷新 CPU 缓存，完成回调在父类发布完成前刷新写集。每次编码独占一块 `0x7000` 字节资源。前 `0x6000` 字节供 `nm_rebase_dispatch` 和 `nm_encode` 使用，跨引擎时由后继批等待前驱 `+0x6000` 的 GPU 写入。绘制前的清屏走 BCS0，Load 保留附件。
 
 ### 已覆盖范围与待验收项
 
 [离线回放](tests/metal_replay.m) 加载签名 bundle，用内存分配器和提交接收器代替真实连接。三种编码器生成复制、填充、两次计算、清屏、直接及索引绘制，检查包头、地址、末尾、跨引擎等待及实际 `XeBatchExec`。内核仿真检查 BBS 与完成事件，不解释 ISA 或验证 GPU 像素。实机尚需验证 Family2 分配和回收、命令队列通知、跨队列依赖、缓存可见性、GPU 故障处理与全部探针读回。
 
-当前仅支持单层单采样 2D、普通线性 IOSurface 的首平面、私有纹理 Tile4、整组一维本地尺寸（最多 64）、整数视口、三角形与三角带、零 vertexStart、D32 Less 写入和 S8 Equal 测试。暂未覆盖非整组调度、任意动态线程组指针、MSAA、间接资源 ID、完整深度模板状态和异步 PSO。未对全套 Mac2 功能做符合性验收。`_MTLDevice newLibraryWithSource:options:error:` 经 `compilerTask:` 进入系统编译路径，未确认会回调 `newLibraryWithData:error:`。当前只验收预编译 metallib 的 AIR 路径。禁止凭离线结果启用桌面。
+构建将 `build/XeMTLDriver.bundle` 与 `build/prototype/XeMTLDriver.bundle` 分开。前者只进入原生回放和隔离审查包。后者编入 `XE_PROTOTYPE_TESTS`，仅用于历史基准和原型对照。正式插件的同步、异步及描述符入口共用同一工厂。PSO 按线程组三维尺寸及尾组掩码缓存变体，提交时重定位独立的 ISA 副本。旧归档不能恢复此类状态，要求严格命中或请求未实现的反射选项时返回错误。
+
+当前能力为单层单采样 2D、线性 IOSurface（含 NV12/P010 分平面布局）、私有纹理 Tile4、每组最多 64 线程、整数视口、三角形与三角带、直接绘制的非零 `vertexStart`、独立的 D32 比较和深度写入、S8 Equal。独立计算线程可使用带网格边界检查的尾组。依赖共享内存、屏障或特定局部线程几何的非整组调度仍受限。未覆盖 MSAA、间接资源 ID 和完整模板状态，不声明 Mac2 能力。`_MTLDevice newLibraryWithSource:options:error:` 经 `compilerTask:` 进入系统编译路径，未确认会回调 `newLibraryWithData:error:`。当前只验收预编译 metallib 的 AIR 路径。禁止凭离线结果启用桌面。
 
 ## XeBatchExec v1 · 25G342 通用批提交（离线）
 

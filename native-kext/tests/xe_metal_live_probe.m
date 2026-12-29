@@ -1,16 +1,47 @@
 // SPDX-License-Identifier: MIT
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
+#import <IOKit/IOKitLib.h>
+#include <unistd.h>
 #include <time.h>
 #include "../build/m1_air.inc"
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)/1e6; }
-static BOOL finish(id<MTLCommandBuffer> cb) {
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.status==MTLCommandBufferStatusCompleted && !cb.error) return YES;
-    fprintf(stderr,"command buffer failed: %s\n",cb.error.description.UTF8String ?: "missing completion");
-    return NO;
+static BOOL finishAll(NSArray<id<MTLCommandBuffer>> *commands) {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    NSCountedSet *finished=[NSCountedSet set];
+    for (id<MTLCommandBuffer> cb in commands) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> result) {
+            @synchronized(finished) { [finished addObject:result]; }
+            dispatch_semaphore_signal(done);
+        }];
+    }
+    dispatch_time_t deadline=dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC);
+    for (id<MTLCommandBuffer> cb in commands) [cb commit];
+    for (NSUInteger i=0;i<commands.count;i++) {
+        if (dispatch_semaphore_wait(done,deadline)) {
+            fprintf(stderr,"Metal completion timeout\n"); return NO;
+        }
+    }
+    @synchronized(finished) {
+        for (id<MTLCommandBuffer> cb in commands) {
+            if ([finished countForObject:cb]!=1 || cb.status!=MTLCommandBufferStatusCompleted || cb.error) {
+                fprintf(stderr,"command buffer callbacks=%lu status=%lu error=%s\n",(unsigned long)[finished countForObject:cb],
+                    (unsigned long)cb.status,cb.error.description.UTF8String ?: "none");
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+static BOOL finish(id<MTLCommandBuffer> cb) { return finishAll(@[cb]); }
+static BOOL isTarget(id<MTLDevice> d) {
+    if (!d.registryID || !d.hasUnifiedMemory) return NO;
+    io_service_t service=IOServiceGetMatchingService(kIOMainPortDefault,IORegistryEntryIDMatching(d.registryID));
+    if (!service) return NO;
+    BOOL match=IOObjectConformsTo(service,"XeGraphics");
+    IOObjectRelease(service);
+    return match;
 }
 static id<MTLLibrary> library(id<MTLDevice> dev,const unsigned char *bytes,size_t size) {
     dispatch_data_t data=dispatch_data_create(bytes,size,NULL,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
@@ -26,7 +57,10 @@ static BOOL blit(id<MTLDevice> dev,id<MTLCommandBuffer> cb) {
     for (size_t i=0;i<size;i++) ((uint8_t *)a.contents)[i]=(uint8_t)(i*71^(i>>8)^(i>>16));
     memset(b.contents,0xa5,size);
     id<MTLBlitCommandEncoder> e=cb.blitCommandEncoder;
-    [e copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:size];
+    id<MTLBuffer> gpu=[dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+    if (!gpu || gpu.contents || gpu.storageMode!=MTLStorageModePrivate) return NO;
+    [e copyFromBuffer:a sourceOffset:0 toBuffer:gpu destinationOffset:0 size:size];
+    [e copyFromBuffer:gpu sourceOffset:0 toBuffer:b destinationOffset:0 size:size];
     [e endEncoding];
     if (!e || !finish(cb)) return NO;
     for (size_t i=0;i<size;i++) if (((uint8_t *)b.contents)[i]!=(uint8_t)(i*71^(i>>8)^(i>>16))) return NO;
@@ -45,12 +79,42 @@ static BOOL compute(id<MTLDevice> dev,id<MTLCommandBuffer> cb) {
         if (!v) return NO;
         for (unsigned i=0;i<4096;i++) v[i]=j==0 ? i*.5f : j==1 ? i+3.f : -1.f;
     }
+    // Submit BCS -> CCS -> BCS on one queue with no intervening CPU wait.
+    MTLCommandBufferDescriptor *desc=[MTLCommandBufferDescriptor new];
+    desc.retainedReferences=NO;
+    desc.errorOptions=MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    id<MTLCommandBuffer> upload=[cb.commandQueue commandBufferWithDescriptor:desc];
+    id<MTLCommandBuffer> download=cb.commandQueue.commandBuffer;
+    if (!upload || !download || upload.retainedReferences || upload.errorOptions!=desc.errorOptions) return NO;
+    const NSUInteger size=4096*sizeof(float);
+    id<MTLBuffer> src=[dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> dst=[dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+    if (!src || !dst || src.contents || dst.contents) return NO;
+    // Keep the upload's application resources alive through its callback.
+    __attribute__((objc_precise_lifetime)) NSArray *owners=@[buffers[0],src];
+    (void)owners;
+    id<MTLBlitCommandEncoder> put=upload.blitCommandEncoder;
+    if (!put) return NO;
+    [put copyFromBuffer:buffers[0] sourceOffset:0 toBuffer:src destinationOffset:0 size:size];
+    [put endEncoding];
     id<MTLComputeCommandEncoder> e=cb.computeCommandEncoder;
     [e setComputePipelineState:p];
-    for (unsigned j=0;j<3;j++) [e setBuffer:buffers[j] offset:0 atIndex:j];
+    [e setBuffer:src offset:0 atIndex:0];
+    [e setBuffer:buffers[1] offset:0 atIndex:1];
+    [e setBuffer:dst offset:0 atIndex:2];
     [e dispatchThreads:MTLSizeMake(4096,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    id<MTLBuffer> tail=[dev newBufferWithLength:128*sizeof(float) options:0];
+    if (!tail.contents) return NO;
+    for (unsigned i=0;i<128;i++) ((float *)tail.contents)[i]=-1.f;
+    [e setBuffer:tail offset:0 atIndex:2];
+    [e dispatchThreads:MTLSizeMake(65,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
     [e endEncoding];
-    if (!e || !finish(cb)) return NO;
+    id<MTLBlitCommandEncoder> get=download.blitCommandEncoder;
+    if (!get || !e) return NO;
+    [get copyFromBuffer:dst sourceOffset:0 toBuffer:buffers[2] destinationOffset:0 size:size];
+    [get endEncoding];
+    if (!finishAll(@[upload,cb,download])) return NO;
+    for (unsigned i=0;i<128;i++) if (((float *)tail.contents)[i]!=(i<65 ? i*1.5f+3.f : -1.f)) return NO;
     const float *out=buffers[2].contents;
     for (unsigned i=0;i<4096;i++) if (out[i]!=i*1.5f+3.f) return NO;
     return YES;
@@ -105,12 +169,16 @@ int main(int argc,const char **argv) {
     @autoreleasepool {
         const char *stages[]={"device","blit","compute","render","iosurface","all"};
         unsigned selected=5;
-        if (argc!=1) {
+        BOOL ordinary=argc==2 && !strcmp(argv[1],"--default-device");
+        if (ordinary && (getenv("XE_MTL_LIVE") || !access("/Library/Preferences/org.hacktion.xemtl.enable",F_OK))) {
+            puts("stage=device status=FAIL reason=override_present"); return 77;
+        }
+        if (!ordinary && argc!=1) {
             if (argc!=3 || strcmp(argv[1],"--stage")) return 64;
             for (selected=0;selected<6 && strcmp(argv[2],stages[selected]);selected++) {}
             if (selected==6) return 64;
         }
-        if (!getenv("XE_MTL_LIVE") || strcmp(getenv("XE_MTL_LIVE"),"1")) {
+        if (!ordinary && (!getenv("XE_MTL_LIVE") || strcmp(getenv("XE_MTL_LIVE"),"1"))) {
             puts("stage=device 0.000ms status=FAIL reason=opt_in_required"); return 77;
         }
         id<MTLDevice> dev=nil;
@@ -121,7 +189,7 @@ int main(int argc,const char **argv) {
             @try {
                 if (!i) {
                     dev=MTLCreateSystemDefaultDevice();
-                    ok=[dev.name isEqualToString:@"Intel Xe-LPG (8086:7D55)"] && dev.registryID && dev.hasUnifiedMemory;
+                    ok=isTarget(dev);
                 } else {
                     id<MTLCommandQueue> q=dev.newCommandQueue;
                     id<MTLCommandBuffer> cb=q.commandBuffer;

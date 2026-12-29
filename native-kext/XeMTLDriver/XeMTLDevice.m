@@ -25,9 +25,15 @@ static id xeOwned(id object,id device) {
 - (id<MTLFence>)newFence;
 @end
 
+#ifdef XE_PROTOTYPE_TESTS
 @interface XeMTLDevice : MTLIOAccelDevice <MTLDevice, XeCompiler, XeDeviceFactory>
 + (instancetype)deviceWithAcceleratorPort:(io_service_t)port;
 + (id<MTLRenderPipelineState>)render:(MTLRenderPipelineDescriptor *)desc device:(id)device strict:(BOOL)strict error:(NSError **)error;
+#else
+@interface XeMTLDevice : MTLIOAccelDevice <MTLDevice>
++ (instancetype)deviceWithAcceleratorPort:(io_service_t)port;
++ (id<MTLLibrary>)xeNewLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
+#endif
 @end
 
 // XeABI classes are DSC layout probes only. Their private destructors require
@@ -91,6 +97,7 @@ XE_METAL_CLASS(_MTLRenderPipelineState, _MTLAllocation, MTLRenderPipelineState, 
                                         swizzle:(MTLTextureSwizzleChannels)swizzle { return nil; }
 @end
 
+#ifdef XE_PROTOTYPE_TESTS
 static id<MTLArgumentEncoder> makeEncoder(void);
 static BOOL argumentLayout(const nm_air_module_t *m) {
     if (m->arg_count!=2 || m->args[1].kind!=NM_ARG_THREAD_POSITION_IN_GRID) return NO;
@@ -103,6 +110,7 @@ static BOOL argumentLayout(const nm_air_module_t *m) {
             a->fields[i].pointer!=(i<2) || a->fields[i].size!=(i<2 ? 8u : 4u)) return NO;
     return YES;
 }
+#endif
 @implementation XeMTLFunction {
 @public
     nm_air_module_t _air;
@@ -111,10 +119,14 @@ static BOOL argumentLayout(const nm_air_module_t *m) {
 }
 - (id<MTLDevice>)device { return objc_getAssociatedObject(self,&xeDeviceKey); }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)i {
+#ifdef XE_PROTOTYPE_TESTS
     if (i || !argumentLayout(&_air))
         [NSException raise:NSInvalidArgumentException
                     format:@"No supported argument buffer at index %lu", (unsigned long)i];
     return makeEncoder();
+#else
+    return nil;
+#endif
 }
 - (void)dealloc { nm_air_module_dispose(&_air); }
 - (NSString *)name { return @(_air.kernel_name); }
@@ -169,11 +181,13 @@ static NSData *digest(NSData *data) {
     XeMTLFunction *fn = specialize((id)[self newFunctionWithName:name],values);
     if (!fn && error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain
         code:MTLLibraryErrorCompileFailure userInfo:nil];
-    return fn;
+    return xeOwned(fn,self.device);
 }
 @end
 
+#ifdef XE_PROTOTYPE_TESTS
 #include "Cache.inc"
+#endif
 #include "air/direct.h"
 
 #include "Visible.inc"
@@ -209,14 +223,17 @@ static NSData *digest(NSData *data) {
     if (_kernel) { nm_intel_cs_binary_dispose(_kernel); free(_kernel); }
 }
 - (id<MTLDevice>)device { return objc_getAssociatedObject(self,&xeDeviceKey); }
-- (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
-- (NSUInteger)staticThreadgroupMemoryLength { return _kernel ? _kernel->shared_bytes : 0; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup {
+    return _generic && self.device ? MIN(_generic->reflection.max_threads,self.device.maxThreadsPerThreadgroup.width) : 64;
+}
+- (NSUInteger)staticThreadgroupMemoryLength { return _generic ? _generic->reflection.slm : _kernel ? _kernel->shared_bytes : 0; }
 - (NSUInteger)threadExecutionWidth { return _width; }
 - (NSData *)xeCode:(MTLFunctionType)s { return s == MTLFunctionTypeKernel ? _code : nil; }
 - (NSUInteger)xeWidth:(MTLFunctionType)s { return s == MTLFunctionTypeKernel ? _width : 0; }
 - (NSData *)xeHash:(MTLFunctionType)s { return digest([self xeCode:s]); }
 @end
 
+#ifdef XE_PROTOTYPE_TESTS
 // Link before accepting the pipeline. A table permutation gets a separate
 // binary so neither the entry-only cache nor another encoder can alias it.
 static XeMTLComputePipelineState *linkVisible(XeMTLFunction *entry, XeMTLFunction *a, XeMTLFunction *b) {
@@ -234,6 +251,7 @@ static XeMTLComputePipelineState *linkVisible(XeMTLFunction *entry, XeMTLFunctio
     return state;
 }
 
+#endif
 @implementation XeMTLRenderPipelineState {
 @public
     NSData *_vertex, *_fragment;
@@ -294,10 +312,12 @@ static id fail(NSError **error, NSString *domain, NSInteger code, NSString *mess
     return nil;
 }
 
+#include "Sampler.inc"
+#ifdef XE_PROTOTYPE_TESTS
 #include "Layout.inc"
 #include "Archive.inc"
-static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *);
 #include "Commands.inc"
+#endif
 
 #include "ReflectedPipeline.inc"
 #include "LiveResources.inc"
@@ -306,8 +326,8 @@ static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *);
 #include "LiveEncoders.inc"
 #include "LiveSubmit.inc"
 @implementation XeMTLDevice
-#include "ArchiveDevice.inc"
-#include "Async.inc"
+#include "LivePipelineAPI.inc"
+#ifdef XE_PROTOTYPE_TESTS
 + (id<MTLDevice>)xeDeviceWithLiveTransport:(BOOL)live {
     const XeTransport *transport = live ? &XePrototype : &XeOffline;
     if (live && !transport->available()) return nil;
@@ -315,8 +335,9 @@ static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *);
     device.transport = transport;
     return (id)device;
 }
-#include "LiveDevice.inc"
 #include "Fence.inc"
+#endif
+#include "LiveDevice.inc"
 
 + (id<MTLLibrary>)xeNewLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
     const void *bytes = NULL;
@@ -356,6 +377,7 @@ static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *);
     return library;
 }
 
+#ifdef XE_PROTOTYPE_TESTS
 + (id<MTLComputePipelineState>)xeNewComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)error {
     nm_intel_cs_binary_t bin = {0};
     char msg[512] = "Expected Xe kernel";
@@ -571,4 +593,5 @@ static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *);
     if (!record) [pipelines setObject:state forKey:identity];
     return state;
 }
+#endif
 @end

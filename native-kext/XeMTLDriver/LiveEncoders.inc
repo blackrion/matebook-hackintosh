@@ -65,22 +65,33 @@ static nm_image xeLinear(id<MTLBuffer> b,NSUInteger offset,NSUInteger row,MTLSiz
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { [_pass texture:(id)t slot:i stage:2]; }
 - (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { [_pass sampler:(id)s slot:i stage:2]; }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
-    xeRequire(i<31 && n<=32768 && n%16==0); _slm[i]=(unsigned)n;
+    xeRequire(i<31 && n<=XeMaxThreadgroupMemory && n%16==0); _slm[i]=(unsigned)n;
 }
-- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
-    xeRequire(!_pass.program.fragment && t.width && t.width<=64 && t.height==1 && t.depth==1 &&
-        g.width<=65535 && g.height<=65535 && g.depth<=65535);
+- (void)encodeGroups:(MTLSize)g threads:(MTLSize)t partialGrid:(MTLSize)grid {
+    xeRequire(!_pass.program.fragment && t.width && t.height && t.depth &&
+        t.width<=XeMaxThreadsPerGroup && t.height<=XeMaxThreadsPerGroup && t.depth<=XeMaxThreadsPerGroup &&
+        t.width*t.height*t.depth<=XeMaxThreadsPerGroup && g.width<=65535 && g.height<=65535 && g.depth<=65535);
+    if (!g.width || !g.height || !g.depth) return;
     unsigned total=0;
     for (unsigned i=0;i<31;i++) total+=_slm[i];
-    xeRequire(total<=32768);
+    xeRequire(total<=XeMaxThreadgroupMemory && !(grid.width && total));
+    _pass->bindings.grid_threads[0]=(uint32_t)grid.width;
+    _pass->bindings.grid_threads[1]=(uint32_t)grid.height;
+    _pass->bindings.grid_threads[2]=(uint32_t)grid.depth;
     _pass->bindings.groups[0]=(unsigned)g.width;
     _pass->bindings.groups[1]=(unsigned)g.height;
     _pass->bindings.groups[2]=(unsigned)g.depth;
-    [_pass encode:(unsigned)t.width slm:total];
+    [_pass encodeThreads:t slm:total];
+}
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
+    [self encodeGroups:g threads:t partialGrid:(MTLSize){}];
 }
 - (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
-    xeRequire(t.width && !(g.width%t.width));
-    [self dispatchThreadgroups:MTLSizeMake(g.width/t.width,g.height,g.depth) threadsPerThreadgroup:t];
+    xeRequire(t.width && t.height && t.depth);
+    if (!g.width || !g.height || !g.depth) return;
+    BOOL partial=g.width%t.width || g.height%t.height || g.depth%t.depth;
+    MTLSize groups=MTLSizeMake(1+(g.width-1)/t.width,1+(g.height-1)/t.height,1+(g.depth-1)/t.depth);
+    [self encodeGroups:groups threads:t partialGrid:partial ? g:(MTLSize){}];
 }
 @end
 
@@ -97,29 +108,38 @@ static nm_image xeLinear(id<MTLBuffer> b,NSUInteger offset,NSUInteger row,MTLSiz
 - (void)attachments:(MTLRenderPassDescriptor *)d;
 @end
 @implementation XeMTLNativeRenderEncoder {
-    MTLPixelFormat _formats[4];
+    MTLPixelFormat _formats[XeColorTargets];
     MTLDepthStencilDescriptor *_depth;
 }
 - (void)attachments:(MTLRenderPassDescriptor *)d {
     nm_bindings *b=&_pass->bindings;
-    for (unsigned i=0;i<6;i++) {
-        MTLRenderPassAttachmentDescriptor *a=i<4 ? (id)d.colorAttachments[i]:i==4 ? (id)d.depthAttachment:d.stencilAttachment;
+    for (unsigned i=XeColorTargets;i<8;i++) xeRequire(!d.colorAttachments[i].texture);
+    for (unsigned i=0;i<XeColorTargets+2;i++) {
+        MTLRenderPassAttachmentDescriptor *a=i<XeColorTargets ? (id)d.colorAttachments[i]:i==XeColorTargets ? (id)d.depthAttachment:d.stencilAttachment;
         XeMTLNativeTexture *t=(id)a.texture;
         if (!t) continue;
         xeRequire(!a.level && !a.slice && !a.depthPlane && !a.resolveTexture);
         nm_image im=t.image;
         if (i==0) b->viewport=b->scissor=(nm_rect){0,0,im.width,im.height};
-        if (i<4) { b->color_attachments[i]=im; _formats[i]=t.pixelFormat; }
-        else if (i==4) b->depth=im.memory;
-        else b->stencil=im.memory;
+        if (i<XeColorTargets) { b->color_attachments[i]=im; _formats[i]=t.pixelFormat; }
+        else {
+            xeRequire(im.width==b->color_attachments[0].width && im.height==b->color_attachments[0].height);
+            if (i==XeColorTargets) {
+                xeRequire(t.pixelFormat==MTLPixelFormatDepth32Float);
+                b->depth=im.memory;
+            } else {
+                xeRequire(t.pixelFormat==MTLPixelFormatStencil8);
+                b->stencil=im.memory;
+            }
+        }
         if (a.loadAction==MTLLoadActionClear) {
-            uint64_t value=i<4 ? xeClearColor(im.format,d.colorAttachments[i].clearColor):
-                i==4 ? xeClearColor(NM_R32F,MTLClearColorMake(d.depthAttachment.clearDepth,0,0,0)):d.stencilAttachment.clearStencil;
+            uint64_t value=i<XeColorTargets ? xeClearColor(im.format,d.colorAttachments[i].clearColor):
+                i==XeColorTargets ? xeClearColor(NM_R32F,MTLClearColorMake(d.depthAttachment.clearDepth,0,0,0)):d.stencilAttachment.clearStencil;
             [_pass.writes addObject:t];
             [_pass blit:im to:(MTLOrigin){} from:(nm_image){} origin:(MTLOrigin){} size:MTLSizeMake(im.width,im.height,1) bpp:t.pixelBytes color:value];
         }
     }
-    for (unsigned i=0;i<4;i++) if (d.colorAttachments[i].texture) [_pass.writes addObject:d.colorAttachments[i].texture];
+    for (unsigned i=0;i<XeColorTargets;i++) if (d.colorAttachments[i].texture) [_pass.writes addObject:d.colorAttachments[i].texture];
     if (d.depthAttachment.texture) [_pass.writes addObject:d.depthAttachment.texture];
     if (d.stencilAttachment.texture) [_pass.writes addObject:d.stencilAttachment.texture];
 }
@@ -153,14 +173,22 @@ static nm_image xeLinear(id<MTLBuffer> b,NSUInteger offset,NSUInteger row,MTLSiz
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { [_pass sampler:(id)s slot:i stage:1]; }
 - (void)draw:(MTLPrimitiveType)type count:(NSUInteger)n instances:(NSUInteger)instances {
     xeRequire((type==MTLPrimitiveTypeTriangle || type==MTLPrimitiveTypeTriangleStrip) && n<=65536 && instances && instances<=UINT32_MAX);
-    xeRequire(_pass.program.depth==_depth.depthWriteEnabled && _pass.program.stencil==(_depth.frontFaceStencil!=nil));
+    nm_bindings *b=&_pass->bindings;
+    xeRequire(_pass.program.depth==!!b->depth.va && _pass.program.stencil==!!b->stencil.va &&
+              _pass.program.stencil==(_depth.frontFaceStencil.stencilCompareFunction==MTLCompareFunctionEqual));
+    b->depth_compare=_depth ? (nm_compare)_depth.depthCompareFunction : NM_ALWAYS;
+    b->depth_write=_depth.depthWriteEnabled;
+    b->depth_test=b->depth_write || b->depth_compare!=NM_ALWAYS;
+    xeRequire(!b->depth_test || _pass.program.depth);
     _pass->bindings.strip=type==MTLPrimitiveTypeTriangleStrip;
     _pass->bindings.vertices=(unsigned)n;
     _pass->bindings.instances=(unsigned)instances;
     [_pass encode:64 slm:0];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)start vertexCount:(NSUInteger)n instanceCount:(NSUInteger)instances {
-    xeRequire(start==0);
+    xeRequire(start<=UINT32_MAX);
+    _pass->bindings.first_vertex=(uint32_t)start;
+    [_pass.reads bind:nil at:XeIndexSlot];
     _pass->bindings.index_type=NM_DIRECT;
     [self draw:t count:n instances:instances];
 }
@@ -170,7 +198,8 @@ static nm_image xeLinear(id<MTLBuffer> b,NSUInteger offset,NSUInteger row,MTLSiz
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)type indexBuffer:(id<MTLBuffer>)b
     indexBufferOffset:(NSUInteger)o instanceCount:(NSUInteger)instances {
     xeRequire(b && o<b.length && type<=MTLIndexTypeUInt32);
-    [_pass.reads addObject:b];
+    [_pass.reads bind:b at:XeIndexSlot];
+    _pass->bindings.first_vertex=0;
     _pass->bindings.indices=(nm_range){b.gpuAddress+o,b.length-o};
     _pass->bindings.index_type=type==MTLIndexTypeUInt16 ? NM_U16:NM_U32;
     [self draw:t count:n instances:instances];
