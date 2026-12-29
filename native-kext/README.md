@@ -1,8 +1,12 @@
-# Stage 1.3t · Tahoe 25G342 x86_64 Metal 提交与双 Kext 离线验证
+# XeGraphics、XeFramebuffer 与 XeMTLDriver · 7D55 / Tahoe 25G342
+
+按[整机路线图](../docs/native-macos-roadmap.md)分工，`XeGraphics` 负责 Family2 资源与任务隔离、GuC 提交、硬件完成和恢复，`XeFramebuffer` 负责显示事务与锁存。M2A 通用提交已合入 `44185205`，目前只有离线证据。M2B 在 [XeMTLDriver](XeMTLDriver/) 接入[用户态编译与编码](../native-metal/README.md)，用普通进程验证系统默认设备、队列、GPU 完成回调和像素回读。
+
+[隔离启动记录](docs/TIER3_COLD_BOOT_25G342.md)中，Boot #13 的 M1 探针在首次 DMA 绑定时 panic。Boot #14 记录的是离线候选，尚需实机逐项验证握手、MI、拷贝、计算与渲染。下文的 Boot 编号和旧阶段只记录各自版本的证据。
 
 ## XeBatchExec v1 · 25G342 通用批提交（离线）
 
-Step 3 的用户态编码器应包含 [`Segment.h`](XeMTLDriver/Segment.h)。在第一块 shmem 的 `[begin,end)` 内按 4 字节对齐连续写入 `IOAccelKernelCommand`。`XeBatchExec` 为 6 个小端 `uint32_t`，无指针和填充。
+M2B 的用户态编码器应包含 [`Segment.h`](XeMTLDriver/Segment.h)。在第一块 shmem 的 `[begin,end)` 内按 4 字节对齐连续写入 `IOAccelKernelCommand`。`XeBatchExec` 为 6 个小端 `uint32_t`，无指针和填充。
 
 | 字节偏移 | 字段 | 值 |
 | --- | --- | --- |
@@ -25,7 +29,7 @@ WindowServer 的 12/12 个主线程样本均在等 Family2 四槽队列。Boot #
 执行分开，无 GPU fence 的显示更新在真实 Pipe A VBlank 退休。内部线性扫描只开放
 已准备的全屏 BGRA8 主面。双端须配套使用 XeConnectDisplayV4。
 [反汇编、离线回放与实机待验项](docs/TIER3_COLD_BOOT_25G342.md)。
-尚无 Boot #9 桌面像素或持续刷新证据。
+Boot #9（`34f2dde9`）已进入桌面，双 GT GuC 上线且显示事务正常退休。用户 GPU 命令完成、像素正确性和持续 120 Hz 刷新仍需分别验证。
 
 ## XeTier3 Boot #7 首次打开显示服务
 

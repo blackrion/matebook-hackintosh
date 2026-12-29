@@ -1,6 +1,6 @@
 # MateBook 14 Native
 
-面向华为 MateBook 14 2024 FLMH-XX-PCB 的 Tahoe 26 板级源码与评测。整机目标与实机验收见[原生化路线图](../docs/native-macos-roadmap.md)。下表记录已有配置，硬件拓扑与功能覆盖按实际启动会话核实。**模板不可直接引导**。本仓不附 OEM 表、标识、固件、EFI、驱动二进制或安装程序。
+面向华为 MateBook 14 2024 FLMH-XX-PCB 的 Tahoe 26 板级源码与评测。整机目标与实机验收见[原生化路线图](../docs/native-macos-roadmap.md)。下表记录板级历史配置。LP-E 隔离、16 线程和 IntelXeFB 仅作对照。新驱动见[原生图形](../native-kext/README.md)，完整 14 核 18 线程拓扑、功耗和睡醒由[平台审计](../native-platform/README.md)按实际启动会话核实。**模板不可直接引导**。本仓不附 OEM 表、标识、固件、EFI、驱动二进制或安装程序。
 
 | 硬件 | 路径和测量 |
 | --- | --- |

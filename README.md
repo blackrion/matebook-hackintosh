@@ -1,14 +1,17 @@
 # MateBook Hackintosh — MateBook 14 (Meteor Lake) Whole-System Native macOS Monorepo
 
 **目标机型**：HUAWEI MateBook 14 2024（`FLMH-XX-PCB`）  
-**核心硬件**：Intel Core Ultra 5 125H（4P/8T + 8E 混合架构，32 GB LPDDR5X UMA）· Intel Arc Xe-LPG（`8086:7D55`，7 Xe-cores，Graphics `12.70` / Media `13.00` / Display `14.00`）· 内屏 `EDO142` `2880×1920 @ 120 Hz` 10-bit Retina OLED（原生 eDP DPCD 背光）· Intel AX201 Wi-Fi 6 / BT · Realtek ALC256 + ACE 1.5 · INTC1083 GPIO 精准触控板 · WD SN740 NVMe  
+**核心硬件**：Intel Core Ultra 5 125H（4P + 8E + 2 LP-E，14 核 18 线程为硬件规格，系统实际在线拓扑另验，32 GB LPDDR5X UMA）· Intel Arc Xe-LPG（`8086:7D55`，7 Xe-cores，Graphics `12.70` / Media `13.00` / Display `14.00`）· 内屏 `EDO142` `2880×1920 @ 120 Hz` 10-bit Retina OLED（原生 eDP DPCD 背光）· Intel AX201 Wi-Fi 6 / BT · Realtek ALC256 + ACE 1.5 · INTC1083 GPIO 精准触控板 · WD SN740 NVMe
+
 **系统基线**：macOS 26.7.3 Tahoe（`25G342`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，本机配齐同版 `KDK_26.7.3_25G342.kdk`）
 
 ---
 
 ## 1. 工程哲学与纯原生重构定调
 
-**架构目标、纯原生重构定调、25G342 实测边界与退出条件统一见[整机 macOS 原生化路线图](docs/native-macos-roadmap.md)。** 本仓唯一目标为 MateBook 14 2024（`8086:7D55`），**不再兼容 BMG 独显、Vulkan/Mesa ANV 主路径、SPIR-V 转译、`NVRM`/`NMXAccel`/`NMXAGDC` 桥接或 `FFmpeg` 媒体包装**；下文记录当前运行中的遗留基线与统一测试入口。
+**开发从[整机 macOS 原生化路线图](docs/native-macos-roadmap.md)开始。** 以 Apple Intel ICL 的系统接口为基线，薄内核承担资源隔离、提交、同步与故障恢复。用户态实现 Metal 对象、编译和命令编码，`AIR → NIR → Intel BRW → Xe-LPG ISA` 直出。新代码只面向 `8086:7D55`。
+
+2026-12-29 主线快照 `44185205` 已合入 [M2A 通用提交](native-kext/README.md)，证据限于离线。M2B 优先打通普通进程默认 Metal 设备、真实队列、硬件完成和像素回读。媒体自动发现、输入、电源与整机验证并行。后续阶段、参考项目和退出条件统一维护在路线图。
 
 目标是普通 macOS 应用无需特殊启动步骤即可长期稳定使用。先用系统框架复现用户动作，再把结果与本机 SDK、KDK、硬件资料和运行中的驱动计数相互核对。见[整机审计](matebook14-native/docs/native-audit-20261227.md)、[开发工作流](docs/agents/WORKFLOW.md)和[协作说明](docs/agents/ORCHESTRATION.md)。
 
@@ -23,25 +26,36 @@ matebook-hackintosh/
 ├── hacktion                         # 统一只读状态、120 Hz 六层门禁、EDID/色彩审计、离线验证与基准 CLI
 ├── fastbuild                        # APFS st_dev-st_ino flock 并发互斥保护的 clang-cache 快速构建包装器
 ├── scripts/                         # 本地研发辅助脚本（如 install-hooks.sh 安装 <2s pre-push 护栏）
-├── intelxe-mtl/                     # [核心模块 1] Intel Xe-LPG 7D55 图形/显示/媒体模块（旧 ANV/NMX 栈已冻结，待纯原生双 Kext + MTLIOAccelDevice 替代）
-└── matebook14-native/               # [核心模块 2] 零包袱净树整机平台、FLMHPlatform 1.0、全源码 ACPI 与 120 Hz 评测套件
+├── native-kext/                     # XeGraphics、XeFramebuffer、XeMTLDriver 插件与 25G342 ABI
+├── native-metal/                    # AIR 编译、Intel 指令生成和命令编码
+├── native-media/                    # VideoToolbox 系统发现与 VCS/VECS 后端
+├── native-input/                    # 键盘、I2C 触控板与系统 HID 接入
+├── native-platform/                 # 平台适配、拓扑、电源、I/O 和分级启动验证
+├── matebook14-native/               # 源码 ACPI、FLMHPlatform、整机探针和验收工具
+└── intelxe-mtl/                     # 冻结的旧栈、硬件对照和历史回归工具
 ```
 
-### 对标 `Snapdragon-Hackintosh` 与淘汰旧架构的核心进化对照
+### 如何识别本次启动的驱动
 
-| 关键维度 | 旧仓历史做法（已退役） | `Snapdragon-Hackintosh` 参考 | 本仓演进与原生目标（`intelxe-mtl` + `matebook14-native`） |
-|---|---|---|---|
-| **零拷贝直扫与背光** | FreeBSD `i915`/`XeGfx` 胶水 + `selfsnap` 拷贝 + 遗留 `SSDT-PNLF` | Adreno UBWC 4.0 直绑 DPU | Display 14 原生 **Tile4 + DPT 直扫 + 原子水位线**；`IntelXeFB` 经 eDP DPCD `0x340/0x354` 发布原生亮度，**剔除 `PNLF`**；向含 AGDC 的原生 `IOFramebuffer` 收敛 |
-| **GPU 交互升频策略** | 被动等 VBlank 迟到 2 次才升频，400 ms 空闲租约中途塌陷 | `X1EGpuDcvsPolicy` 120 ms 续期 + 50 ms 唤醒 | **`XeMtlSwapLease`**：提交阶段前移 45 ms 唤醒 + 每次翻页续租 120 ms，静止即释放（仅服务 7D55 原生路径） |
-| **硬件级逐帧观测** | 仅靠应用层回调 FPS，无法区分合成慢、等待慢与翻页丢拍 | `X1EFrameTrace` `hw_frame` `dhw==1` | **`IntelXeFrameTrace`**（256 槽无锁 seqlock 环）分离 $R_{\text{scan}}$ / $R_{\text{flip}}$ 与 `present`/`other` 等待峰值，联动 `nmxaccel_present_window` |
-| **板级代码与仓库纯度** | 5,700+ 行元脚本 + 487 KB 二进制 `DSDT.aml` 入库 | 零固件入库，纯源码驱动与独立 `perf-suite/` | **`matebook14-native` 零二进制入库净树**（`verify.py` 拦截 `.aml/.bin/.efi/\0`）；`FLMHPlatform 1.0.0` 全宿主单测 + 0-stale SMC 原子快照 + 硬件 C-state 直读 |
-| **120 Hz 与像素门禁** | 宽松帧率区间、无像素确定性回归 | 90 Hz 毛玻璃拖窗 + M1 Max golden `21/21` | **120 Hz (`8.333 ms`) `native_window_drag`** + **自包含 `21/21` Metal/CoreImage/CARenderer 像素契约** + **EDID/ICC v4.3 色彩核验** |
+先核对已加载的 Kext UUID、IORegistry 服务和进程实际映射。看到 `IntelXeFB`、`NMXAccel` 或 `NVMTLDriver` 时，对应结果归入[旧栈对照](intelxe-mtl/README.md)。评估新栈要分别确认 `XeGraphics`、`XeFramebuffer`、`XeMTLDriver` 接管，以及普通进程和 WindowServer 各自的提交与完成。每轮启动的证据见[冷启动记录](native-kext/docs/TIER3_COLD_BOOT_25G342.md)。
 
 ---
 
 ## 2. 常用统一命令（`./hacktion`）
 
 状态查询只读，离线验证和探针运行可创建临时目录，均不隐式修改 `/Library`、EFI、NVRAM 或电源策略。
+
+**新原生模块的离线入口**
+
+```bash
+./hacktion native --fast          # 源码检查与小型宿主测试
+./hacktion native --gate          # 编译数据库、AST、改动模块与受影响的静态分析
+./hacktion native --all-tests     # 并行运行仓库单元测试
+```
+
+**当前启动与历史回归工具**
+
+`gate --fast` 也会执行本机探针。仅需离线检查时用 `./hacktion gate --offline`。下列实测结果均归于本次实际加载的驱动。
 
 - `hacktion bench` 在 `.devtools/bench-bin` 缓存编译后的探针。
 - `hacktion build` 默认输出到 `.devtools/build`，并行构建请用 `--output` 或 `FASTBUILD_AUTO_OUT=1` 隔离；`fastbuild` 共享 `.devtools/cas` 并在 `.devtools/.locks` 维护并发锁。
@@ -61,11 +75,11 @@ matebook-hackintosh/
 ./hacktion gate --live             # 在可见桌面测 AppKit、Metal、WebKit 和 AVFoundation
 ./hacktion gate --mode signoff
 
-# 3. 增量/全量宿主单测与跨模块离线验证
+# 3. 旧栈与 FLMHPlatform 宿主回归（范围见 ./hacktion test --list）及仓库综合检查
 ./hacktion test --changed         # 依据改动选择宿主测试，空选择不算执行成功
 ./hacktion test --all --asan      # 全量宿主 C/C++/ObjC 单测（ASAN + UBSan）
 ./hacktion test --all --include-live  # 另跑当前机器的显存导入、10 位链路与硬编交付期限
-./hacktion check                  # 跨双主线模块离线验证（ACPI/ocvalidate/FLMHPlatform/核心 IntelXe+NMX+NVMTL 单测/零二进制检查）
+./hacktion check                  # 仓库离线验证、文档检查和宿主测试，不能据此签收新驱动
 
 # 4. 日用路径。默认完整负载，需要冒烟时显式传 --quick
 ./hacktion bench pixel            # 自包含 21 项 Metal + CoreImage + CARenderer 像素回归
@@ -75,7 +89,7 @@ matebook-hackintosh/
 ./hacktion bench export           # 各用两种 AVFoundation 追加接口导出 H.264、HEVC 并回读
 ./hacktion bench webkit --gui     # 非持久 WKWebView 本地像素回读
 ./hacktion bench memory           # CPU LPDDR5X 带宽 + Metal vec4 UMA 带宽 & 9-tap 毛玻璃吞吐
-./hacktion bench scheduler        # 4P/8T + 8E 落核驻留率与 UI IPC 唤醒 P99
+./hacktion bench scheduler        # 既有 4P/8T + 8E 观测口径与 UI IPC 唤醒 P99，LP-E 需另验
 ./hacktion bench audio            # CoreAudio 实时回调抖动与零 overload 校验
 ./hacktion bench audio --seconds 600   # 长测，受默认输出设备回调频率和采样容量限制
 ./hacktion bench lan --interfaces en0 en1 --mbps 60 --seconds 30  # 仅本机两个同网段接口，双向分开
@@ -83,13 +97,21 @@ matebook-hackintosh/
 ./hacktion bench startup --gui    # Metal 冷启动首帧探针
 ./hacktion trace --capture --scene material --summary  # 可切换 text、scroll、plain 或 desktop
 
-# 5. 端云双引擎构建、热注入与 CI 产物拉取
+```
+
+可选的仓库检查钩子由 `./scripts/install-hooks.sh` 安装。
+
+<details>
+<summary>旧栈复现命令（不参与新驱动验收）</summary>
+
+```bash
 ./hacktion build --only all --output /tmp/xe-build
 ./hacktion run --plugin auto -- <cmd>   # 进程级 DYLD 热注入验证 NVMTLDriver.bundle（0 sudo / 0 重启）
 ./hacktion bootstrap --from-github      # 从 toolchain-cache 拉取预编译翻译器与 SDK
 ./hacktion pull-ci --pr <PR_NUM>        # 下载并 SHA-256 校验云端 CI 构建产物
-./scripts/install-hooks.sh              # 可选：安装 <2s 本地 pre-push 护栏
 ```
+
+</details>
 
 ### 专项评测与真值工具索引
 

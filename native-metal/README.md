@@ -1,8 +1,10 @@
-# Intel Xe-LPG 独立进程计算与离屏渲染验证
+# Intel Xe-LPG 用户态编译、命令编码与离屏验证
 
 SPDX-License-Identifier: MIT
 
-Stage 1.1 在 MateBook 14 2024 的 Meteor Lake UMA 核显上验证一个一维 FP32 向量加法内核。目标为 `8086:7D55`、gfx 12.70、macOS 26.7.3 Tahoe（25G342）。[整机路线图](../docs/native-macos-roadmap.md)中的系统 Metal 插件与标准 IOAccelerator 接入仍待完成。
+面向 MateBook 14 2024 的 `8086:7D55` UMA、gfx 12.70、macOS 26.7.3（25G342）。本目录负责 AIR → NIR → Intel BRW → Xe-LPG ISA、资源布局和批命令编码。按[整机路线图](../docs/native-macos-roadmap.md)，M2B 由 [XeMTLDriver](../native-kext/XeMTLDriver/) 复用这些组件，经 [Family2 通用提交](../native-kext/README.md)驱动 XeGraphics。
+
+Stage 1.1 的 FP32 向量加法和下文经旧 IntelXe UAPI 执行的独立样例只用于对照。系统插件验收需由普通应用直接创建设备和队列，核对实际加载的插件、GPU 完成通知及回读结果。
 
 ## 离线内循环与三层差分
 

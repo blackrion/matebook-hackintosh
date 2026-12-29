@@ -103,7 +103,8 @@ def host_tests(out, db, fast, compile_one, module, compiler):
         if name != "keyboard":
             files.extend(p for p in db if p.parts[:2] == ("native-input", "core"))
         test(name, files, ["CoreFoundation", "IOKit"] if name == "mt2" else [])
-    test("binding", ["native-kext/tests/binding.cpp"])
+    test("binding", ["native-kext/tests/binding.cpp", "native-kext/XeGraphics/hw/MTL.cpp",
+                     "native-kext/XeGraphics/hw/Hardware.cpp"])
     test("ioaccel", ["native-kext/tests/ioaccel.c", "native-kext/XeMTLDriver/IOAccel.c"], ["IOKit"])
     groups = ["test", "test_vecs vecs", "test_dpb dpb", "test_c1 xe_lpm", "test_hcp hevc_hcp",
               "test_encode encode_pak", "test_encode_session encode_session encode_pak", "test_avp_vebox av1_avp vebox",

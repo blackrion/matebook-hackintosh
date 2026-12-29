@@ -1,7 +1,7 @@
-# intelxe-mtl — Meteor Lake (`8086:7D55`) 原生 macOS 图形与媒体模块
+# intelxe-mtl — Meteor Lake (`8086:7D55`) 旧图形与媒体栈（冻结）
 
 > [!IMPORTANT]
-> **架构定调（2026-12-27，放弃旧兼容）**：本目录唯一目标为 HUAWEI MateBook 14 2024（Core Ultra 5 125H / Intel Xe-LPG `8086:7D55` UMA / 120 Hz OLED / macOS 26.7.3 Tahoe）。
+> **新开发请转到 [native-kext](../native-kext/)（双 Kext、XeMTLDriver）、[native-metal](../native-metal/)（编译与编码）和 [native-media](../native-media/)（原生媒体）。** 本目录仅供 MateBook 14 2024 历史复现、旧桌面对照与硬件资料查证。
 > - **现存旧栈已冻结**：目录中源自上游 Arc B580 的 **Vulkan / Mesa ANV（`mesa/`）**、**AIR→SPIR-V 转译器（`nullmoth/translator/`）**、**`NVMTLDriver`（`nullmoth/plugin/`）**、**`NVRM`/`NMXAccel`/`NMXAGDC` 桥接** 与 **FFmpeg 媒体包装（`videotoolbox/ffmpeg/`）** 均属**待整批替换的遗留栈**，不再添加新特性，也不再维护 BMG 独显或独立 Vulkan 兼容性。
 > - **唯一演进主线**：见根仓库[整机 macOS 原生化路线图](../docs/native-macos-roadmap.md)——直接构建 Apple 同构双 Kext（`IOGraphicsAccelerator2` + 含 AGDC 的 `IOFramebuffer`）、原生 `MTLIOAccelDevice`（`AIR Bitcode → NIR → Intel Xe-LPG ISA`）与原生自动发现 VideoToolbox 媒体直驱。
 

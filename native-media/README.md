@@ -1,8 +1,12 @@
-# C8 能力声明与显示顺序
+# Xe-LPM+ 原生媒体与 VideoToolbox 验证
+
+按[整机路线图](../docs/native-macos-roadmap.md)，与 Metal 并行核实 [25G342 系统发现路径](abi/25G342/Discovery.md)。从无 Metal 预热、无手动注册的普通冷进程分别创建解码和编码会话，记录系统选中的驱动、VCS 完成以及像素或码流回读。涉及色彩转换时单独验证 VECS 和 IOSurface 交接。下文的工厂探针与离线组包均不能证明系统已选用硬件。
+
+## C8 能力声明与显示顺序
 
 普通工厂的 `private_data` 可按 [xe_presentation](avd_driver/presentation.h) 只读访问。
 `caps` 列出项目目标，`query` 精确匹配整条声明和非零偶数尺寸，最大 4096×2160，覆盖 2880×1920。
-解码支持 H.264 High L5.2、HEVC Main/Main10 L5.1 和 AV1 Main 8/10-bit L5.1。
+解码声明 H.264 High L5.2、HEVC Main/Main10 L5.1 和 AV1 Main 8/10-bit L5.1。
 编码声明 H.264 High、HEVC Main 的 NV12 及 Main10 的 P010。VECS 声明 Tile4 NV12 → BGRA8、
 P010 → RGB10A2，各含 BT.709 和 BT.2020。零字段表示不适用或未声明，不作通配。
 未验证的 Apple 能力布局仍只返回全零前缀，创建硬件驱动返回 4。

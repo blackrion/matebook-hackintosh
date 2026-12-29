@@ -1,16 +1,26 @@
 # 全仓跨层契约与大文件速查地图 (`CODE_MAP`)
 
-> [!IMPORTANT]
-> **仅作旧栈定位参考（已冻结）**：本页记录当前存量的遗留调用链，**不代表新架构要求**。本仓已全面切入 MateBook 14 2024（`8086:7D55`）纯原生 macOS 重构（详见[整机 macOS 原生化路线图](../native-macos-roadmap.md)）：**不再兼容 BMG 独显、Vulkan/ANV、SPIR-V 转译、`NVRM`/`NMXAccel`/`NMXAGDC` 桥接与 FFmpeg 媒体包装**。严禁以本页旧链路为理由继续在旧栈叠加新特性或做兼容妥协。
+## 7D55 原生开发入口
 
-本文件供 Agent 在 `<5s` 内定位存量跨进程/跨内核链路与超巨型单文件边界。本文件的所有仓库相对路径由 `matebook14-native/tests/test_references.py` 自动校验存在性。
+架构、阶段、参考项目与验收边界统一见[整机原生化路线图](../native-macos-roadmap.md)。下表按问题定位代码。入口存在只说明有对应实现或原型，实机进度查同一启动会话的证据。
+
+| 问题 | 从哪里查 | 核对什么 |
+|---|---|---|
+| 系统能否发现设备、创建队列 | [XeMTLDevice.m](../../native-kext/XeMTLDriver/XeMTLDevice.m) → [XeGraphics.cpp](../../native-kext/XeGraphics/XeGraphics.cpp) | `MTLIOAccelDevice` 对象与 Family2 客户端的创建、失败返回和销毁 |
+| 着色器与命令生成 | [AIR 解析](../../native-metal/air/air_bc.c) → [原生编译与编码](../../native-metal/README.md) → [Segment.h](../../native-kext/XeMTLDriver/Segment.h) | AIR → NIR → Intel BRW → Xe-LPG ISA。批指令、布局和依赖由用户态生成 |
+| 提交、错误与回收 | [XeBatchExec](../../native-kext/README.md) → [Lifecycle.cpp](../../native-kext/XeGraphics/core/Lifecycle.cpp) → [Contexts.cpp](../../native-kext/XeGraphics/core/Contexts.cpp) | 按任务跟踪资源归属、PPGTT、GuC 队列、IRQ 完成与超时。离线批回放不证明隔离和 GPU 执行 |
+| 共享表面和显示 | [Transaction.cpp](../../native-kext/XeFramebuffer/core/Transaction.cpp) 与 [DptPool.hpp](../../native-kext/XeFramebuffer/core/DptPool.hpp) | 分别确认生产者完成、跨进程授权、显示锁存、VBlank 退休和旧表面回收 |
+| 视频 | [媒体入口](../../native-media/README.md) 与 [AVD 工厂](../../native-media/avd_driver/factory.c) | 普通进程冷启动，分别确认系统选用、引擎完成和输出内容 |
+| 输入与平台 | [I2C 控制器](../../native-input/hw/MeteorLake.hpp)、[平台验收](../../native-platform/README.md)、[电源与调度](../../native-platform/docs/NATIVE_POWER_SCHED_25G342.md) | 区分设备枚举、实际事件、线程落核和睡醒复测。板级 ACPI 和评测工具见下文 E |
+
+命令与验证层级见[研发工作流](WORKFLOW.md)。第 2 节 A–D 的 `intelxe-mtl/` 调用链仅供解读旧日志和对照旧桌面，不向其中回填原生功能。
 
 ## 1. 存量遗留编译单元（Legacy Unity Build）与检索铁律
 
 1. **遗留 `NVMTLDriver` 是单编译单元（已冻结，待原生 `MTLIOAccelDevice` 替代）**：
    - 唯一主入口是 [`intelxe-mtl/nullmoth/plugin/NVMTLDevice.m`](../../intelxe-mtl/nullmoth/plugin/NVMTLDevice.m)，末尾依次 `#import` 了 `NVMTLDevice_contract.m`、`NVMTLObjects.m`（其内部又 `#import "NVMTLEventSync.m"`）、`NVMTLSparse.m`、`NVMTLForward.m`、`NVMTLLibraryLoad.m`、`NVMTLTile.m`、`NVMTLGL.m`、`NVMTLGLVBlank.m`、`NVMTLFreeWakeup.m`、`NVMTLEmbedded.m`、`NVMTLMetal4.m` 及 `#include "nvmtl_vk.c"`。
-   - **推论**：Tree-sitter（`codebase-memory`）对被包含的 `.m` 子文件会出现 `parse_partial` / `parse_unusable`。查 `.m` 符号、ivar（如 `_air`、`_wsCaptureWait`）或日志关键字时，**必须配合 `rg -n` 或根级 `compile_commands.json`（`./hacktion refs compdb --all --write`）**。
-2. **七大核心巨型文件（占核心 C/ObjC/C++ 近 80%，严禁整文件盲翻）**：
+   - 对照历史实现时，`.m` 子文件可能只在主编译单元内解析完整。用 Gortex 查询调用关系，必要时按字面量定位 `#import`、ivar 或日志并核对包含关系。
+2. **旧栈七个大文件，按符号定位**
    - [`intelxe-mtl/kernel/IntelXe/xe_core.cpp`](../../intelxe-mtl/kernel/IntelXe/xe_core.cpp)：GuC 固件加载、PPGTT/GGTT 页表绑定、TLB 失效、命令提交、GT 中断与 `gucPoll` 兜底。
    - [`intelxe-mtl/nullmoth/plugin/nvmtl_vk.c`](../../intelxe-mtl/nullmoth/plugin/nvmtl_vk.c)：Metal → Vulkan（Mesa ANV）命令录制、RenderPass 依赖、Pipeline Cache（`seed.nvpc`）、IOSurface 导入与显存预算。
    - [`intelxe-mtl/nullmoth/plugin/NVMTLObjects.m`](../../intelxe-mtl/nullmoth/plugin/NVMTLObjects.m)：`MTLBuffer`/`MTLTexture`/`MTLFunction`/`MTLLibrary`/`MTLRenderCommandEncoder`/`MTLComputeCommandEncoder` 主实现。
@@ -19,7 +29,7 @@
    - [`intelxe-mtl/kernel/IntelXe/IntelXe.cpp`](../../intelxe-mtl/kernel/IntelXe/IntelXe.cpp)：PCI 生命周期、Forcewake 分域引用（GT/Media）、SLPC 频点与 `debug.intelxe.*` sysctl。
    - [`intelxe-mtl/nullmoth/plugin/NVMTLLibraryLoad.m`](../../intelxe-mtl/nullmoth/plugin/NVMTLLibraryLoad.m)：`.metallib` 索引、`NVMTLLazyAirs`、AIR → LLVM IR → Rust translator（`SPIR-V` + reflection JSON）及多级缓存。
 
-## 2. 五条跨层核心数据流（按跳定位）
+## 2. 旧桌面数据流与板级工具索引
 
 ### A. 120 Hz 零拷贝合成、翻页与 VBlank 退休链
 1. **生产者提交与抓屏分流**：[`intelxe-mtl/nullmoth/plugin/NVMTLEventSync.m`](../../intelxe-mtl/nullmoth/plugin/NVMTLEventSync.m)（`nvmtlSubmitWithEvents` → `nvmtl_fold_surface_out` / `nvmtl_ws_pin_stream`；分段探针见 [`intelxe-mtl/nullmoth/plugin/nvmtl_prodtime.h`](../../intelxe-mtl/nullmoth/plugin/nvmtl_prodtime.h)）。
@@ -44,11 +54,8 @@
 - **源码 ACPI 与 OpenCore 组合器**：[`matebook14-native/board/flmh-2024/acpi/build_acpi.py`](../../matebook14-native/board/flmh-2024/acpi/build_acpi.py)、[`matebook14-native/board/flmh-2024/opencore/gen_efi_config.py`](../../matebook14-native/board/flmh-2024/opencore/gen_efi_config.py)。
 - **HWP / C-State / VirtualSMC 传感器**：[`matebook14-native/drivers/FLMHPlatform/FLMHPlatform.cpp`](../../matebook14-native/drivers/FLMHPlatform/FLMHPlatform.cpp)（启动 20s `applyProfile`、EPP `48/128`、MSR `pc2–10`/`cc6–7`）、[`matebook14-native/drivers/FLMHPlatform/FLMHSmcSensors.cpp`](../../matebook14-native/drivers/FLMHPlatform/FLMHSmcSensors.cpp)（MCHBAR RAPL 毫瓦功耗、温度、双风扇）。
 
-## 3. 高频单命令真值入口
+## 3. 运行态与工具来源
 
-| 目标 | 命令（仓库根目录） | 对应实现 |
-|---|---|---|
-| `<0.2s` 底层硬件真计数器与差分 | `./hacktion counters [--save / --diff]` | [`matebook14-native/tools/hacktion_lib/counters.py`](../../matebook14-native/tools/hacktion_lib/counters.py) |
-| `<0.3s` 驱动 UUID 漂移与全栈状态 | `./hacktion status` | [`matebook14-native/tools/hacktion_lib/status.py`](../../matebook14-native/tools/hacktion_lib/status.py) |
-| 生成全仓 Kext + Plugin `compile_commands.json` | `./hacktion refs compdb --all --write` | [`matebook14-native/tools/references.py`](../../matebook14-native/tools/references.py) |
-| `<1s` 增量宿主单测 / 进程级零重启热注入 | `./hacktion test --changed` / `./hacktion run --plugin <bundle> -- <cmd>` | [`matebook14-native/tools/hacktion_lib/plugin_run.py`](../../matebook14-native/tools/hacktion_lib/plugin_run.py) |
+- [`./hacktion counters`](../../matebook14-native/tools/hacktion_lib/counters.py) 与 [`./hacktion status`](../../matebook14-native/tools/hacktion_lib/status.py) 描述当前启动会话。对照候选包 UUID 和进程映射，旧桌面计数器单独归档。
+- [`./hacktion refs`](../../matebook14-native/tools/references.py) 定位 SDK、KDK 和编译数据库。原生离线检查从 `./hacktion native --help` 选择。
+- [旧插件运行器](../../matebook14-native/tools/hacktion_lib/plugin_run.py) 通过注入 `NVMTLDriver` 做历史对照，不能验收系统默认 Metal 插件。

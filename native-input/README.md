@@ -1,6 +1,6 @@
 # FLMHTouchpad + FLMHKeyboard · Phase A3
 
-MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。离线原型，无 Voodoo 链接依赖。**原始 PTP 自动接管未成立**。现役设备依靠转换层，不能据此卸载现有驱动。
+MIT，限 MateBook 14 2024、Tahoe 25G342 x86_64。候选驱动无 Voodoo 链接依赖。[隔离启动记录](../native-platform/docs/NATIVE_POWER_SCHED_25G342.md)已有双输入加载和 Tier 1 只读检查通过的证据。**原始 PTP 自动接管未成立**。沿用转换层的会话仍须保留其依赖。按[整机路线图](../docs/native-macos-roadmap.md)核对 LPSS I2C / `PNP0C50` 到系统 HID 驱动的实际绑定，并实测手势、松键和睡醒恢复。
 
 [LPSS / GPIO 映射与证据分层](hw/Mapping.md) 记录 BAR0、Community、组内位、所有权门禁与公开规格来源。默认 `FLMH_INPUT_ALLOW_START=0` 直接拒绝启动。START=1 仅供机主审查后在独立 U 盘实验。
 

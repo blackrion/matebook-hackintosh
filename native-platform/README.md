@@ -1,4 +1,6 @@
-# FLMH 整机审计与 Phase D6 隔离实验 · Stage 3h / 4f / 5d / 6d
+# FLMH 整机审计与分档隔离实验
+
+[整机路线图](../docs/native-macos-roadmap.md)规定的平台工作与图形、媒体并行。Tier 表示实验包覆盖范围，D6 和 Stage 3h / 4f / 5d / 6d 是本模块历史编号。核对每次启动的构建和实际绑定后，再比较调度、音频、输入、网络、存储及睡醒表现。16 线程是既有样本，需用固件表、APIC 和 CPUID 核实 125H 的 14 核 18 线程拓扑及 LP-E 状态。
 
 在仓库根运行 `native-platform/acceptance/verify_six_pillars_live.py` 查看六项静默快照，加 `--json` 读取详细观测、采集异常和待验证范围。只读默认 CoreAudio 端点，不启流。CPU 用现有 16 线程 mach_absolute_time 抽样检查当前唤醒窗口。Wi-Fi 速率来自 CoreWLAN。媒体审查仅验证最新临时包，另列注册表公布状态。ok 表示本轮观测符合检查条件，check 包含退化或缺失。退出码表示快照程序是否成功运行，未作白果签收。
 
