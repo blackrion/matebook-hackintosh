@@ -7,14 +7,18 @@ int main() {
     setbuf(stdout,nullptr);
     classification();
     holdAndClock();
-    gestureMatrix();
-    for (unsigned step:{8,36,64}) {
-        float x=filteredStroke(step,0,1,step==36);
-        float y=filteredStroke(step,1,1,false);
-        assert(y/x>0.97f && y/x<1.03f);
-        float scroll=filteredStroke(step,1,2,false);
-        assert(scroll/y>0.97f && scroll/y<1.03f);
-
+    if (plugin()) {
+        gestureMatrix();
+        for (unsigned step:{8,36,64}) {
+            float x=filteredStroke(step,0,1,step==36);
+            float y=filteredStroke(step,1,1,false);
+            assert(y/x>0.97f && y/x<1.03f);
+            float scroll=filteredStroke(step,1,2,false);
+            assert(scroll/y>0.97f && scroll/y<1.03f);
+        }
+    } else {
+        std::fputs("::warning::SKIP mt2 plug-in predicates, gestures and filtering: "
+                   "25G342 KDK MultitouchHID.plugin missing. MT2 parser and wire tests still run.\n",stderr);
     }
     palms();
     typingStress();

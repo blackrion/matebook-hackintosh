@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Parser.hpp"
+#include <cerrno>
+#include <sys/stat.h>
 
 // 25G342 x86_64 only. Leaf predicates operate on the two inline MTContacts
 // and resting flag. No manager, device, callback or IOHIDEvent is created.
 static uint8_t *plugin() {
-    void *lib=dlopen("/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk/System/Library/Extensions/"
-                     "AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin/"
-                     "Contents/MacOS/MultitouchHID",RTLD_LOCAL|RTLD_NOW);
-    assert(lib);
+    static constexpr char path[]="/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk/System/Library/Extensions/"
+                                 "AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin/"
+                                 "Contents/MacOS/MultitouchHID";
+    // Only the missing KDK plug-in is optional. Loader errors and ABI mismatches must fail.
+    static void *lib=dlopen(path,RTLD_LOCAL|RTLD_NOW);
+    if (!lib) {
+        struct stat info{};
+        if (stat(path,&info)<0 && errno==ENOENT) return nullptr;
+        std::fprintf(stderr,"MultitouchHID load failed: %s\n",dlerror());
+        assert(lib);
+    }
     const uint8_t uuid[]={0x55,0x83,0x54,0xfc,0xab,0xad,0x33,0x5c,
                           0xa0,0x92,0xb3,0x3e,0x98,0x5f,0x12,0x01};
     return imageBase(dlsym(lib,"_ZNK12MTParserPath15isFingerContactEv"),0xd518,uuid);
@@ -25,12 +34,6 @@ static void classification() {
     auto *mt=framework(), *hid=plugin();
     using Predicate=bool (*)(const void *);
     auto active=reinterpret_cast<Predicate>(mt+0x13184);
-    auto finger=reinterpret_cast<Predicate>(hid+0xd518);
-    auto eligible=reinterpret_cast<Predicate>(hid+0xd494);
-    auto unidentified=reinterpret_cast<Predicate>(hid+0xd606);
-    auto click=reinterpret_cast<Predicate>(hid+0xd68a);
-    auto palm=reinterpret_cast<Predicate>(hid+0xd548);
-    auto thumb=reinterpret_cast<Predicate>(hid+0xd4f8);
     Capture log;
     Mt2Encoder encoder({&log,Capture::emit});
     MtAdapter adapter(encoder.sink());
@@ -70,6 +73,13 @@ static void classification() {
             float size;
             memcpy(&size,contact+0x30,4);
             assert(size==(stage!=5 && variant!=-1 ? 1.f : 0.f));
+            if (!hid) continue;
+            auto finger=reinterpret_cast<Predicate>(hid+0xd518);
+            auto eligible=reinterpret_cast<Predicate>(hid+0xd494);
+            auto unidentified=reinterpret_cast<Predicate>(hid+0xd606);
+            auto click=reinterpret_cast<Predicate>(hid+0xd68a);
+            auto palm=reinterpret_cast<Predicate>(hid+0xd548);
+            auto thumb=reinterpret_cast<Predicate>(hid+0xd4f8);
             const bool valid=identity>=1 && identity<=5;
             assert(finger(path)==valid && eligible(path)==valid);
             assert(unidentified(path)==!identity && palm(path)==(identity>=6));
@@ -91,7 +101,7 @@ static void classification() {
             assert(!finger(path) && eligible(path)==valid);
         }
     }
-    std::puts("PASS 25G342 MultitouchHID identities 0..11, stages 3..5, resting, click source, translation");
+    if (hid) std::puts("PASS 25G342 MultitouchHID identities 0..11, stages 3..5, resting, click source, translation");
 }
 
 // Exercise the actual screen filter before translation. Inputs outside the

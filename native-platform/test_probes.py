@@ -22,7 +22,8 @@ class ProbeTests(unittest.TestCase):
             subprocess.run(["/usr/bin/clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
                             Path(__file__).parent/"audio/audio_bench.c", "-framework", "CoreAudio",
                             "-framework", "CoreFoundation", "-o", binary], check=True, timeout=30)
-            symbols = subprocess.check_output(["/usr/bin/nm", "-u", binary], text=True, timeout=5)
+            # Allow the same cold toolchain startup time as clang on hosted macOS runners.
+            symbols = subprocess.check_output(["/usr/bin/nm", "-u", binary], text=True, timeout=30)
             allowed = {"_AudioConvertHostTimeToNanos", "_AudioDeviceGetCurrentTime",
                        "_AudioGetCurrentHostTime", "_AudioObjectAddPropertyListener",
                        "_AudioObjectGetPropertyData", "_AudioObjectGetPropertyDataSize",

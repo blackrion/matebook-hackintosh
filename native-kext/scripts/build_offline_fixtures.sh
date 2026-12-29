@@ -6,7 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/build_common.sh
 flags=(-arch x86_64 -Wall -Wextra -Werror -O2)
-source scripts/compiler.sh
+# Corpus tests require Mesa's assertion-enabled ABI, including inside BRW.
+NM_VALIDATE=1 source scripts/compiler.sh
 "$cc" "${flags[@]}" -std=c11 "${includes[@]}" -UNDEBUG -Ibuild tests/pipeline_relocation.c \
     "${objects[@]}" "${libs[@]}" -o build/pipeline_relocation
 build/pipeline_relocation

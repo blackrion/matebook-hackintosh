@@ -19,9 +19,16 @@ mesa_ready() {
        -f "$b/meson-info/intro-buildoptions.json" && -f "$b/src/intel/genxml/gen125_pack.h" ]] || return 1
     for file in "${targets[@]}"; do [[ -s "$b/$file" ]] || return 1; done
 }
+build_type=release
+build_dir=build-release
 s=/tmp/mesa-brw-src
 b=/tmp/mesa-brw-build
-if ! mesa_ready; then
+if [[ ${NM_VALIDATE:-0} == 1 ]]; then
+    build_type=debugoptimized
+    build_dir=build-validate
+    s="/tmp/native-metal-proto/$key/src"
+    b="/tmp/native-metal-proto/$key/$build_dir"
+elif ! mesa_ready; then
     s="/tmp/native-metal-proto/$key/src"
     for kind in release validate; do
         b="/tmp/native-metal-proto/$key/build-$kind"
@@ -31,7 +38,7 @@ fi
 if ! mesa_ready; then
     base="$PWD/build/$key"
     s="$base/src"
-    b="$base/build-release"
+    b="$base/$build_dir"
     cache="$HOME/.cache/hacktion-mesa-anv"
     if [[ -x "$cache/venv/bin/meson" ]]; then export PATH="$cache/venv/bin:$PATH"; fi
     if [[ ! -d "$s" ]]; then
@@ -50,7 +57,7 @@ if ! mesa_ready; then
         mv "$tmp" "$s"
     fi
     if [[ ! -f "$b/build.ninja" ]]; then
-        meson setup "$b" "$s" -Dcpp_args=-Wno-c99-designator --buildtype=release -Dplatforms= -Dvulkan-drivers= \
+        meson setup "$b" "$s" -Dcpp_args=-Wno-c99-designator --buildtype="$build_type" -Dplatforms= -Dvulkan-drivers= \
         -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dintel-elk=false \
         -Dintel-rt=disabled -Dllvm=disabled -Dglx=disabled -Degl=disabled \
         -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dshared-glapi=disabled \
@@ -60,7 +67,7 @@ if ! mesa_ready; then
     ninja -C "$b" -j "$jobs_limit" src/intel/genxml/gen125_pack.h "${targets[@]}"
 fi
 echo "Mesa BRW: $b"
-python3 - "$b" > build/mesa.rsp <<'PY'
+python3 - "$b" "${NM_VALIDATE:-0}" > build/mesa.rsp <<'PY'
 import json, shlex, sys
 opts = {item["name"]: item["value"] for item in
         json.load(open(sys.argv[1] + '/meson-info/intro-buildoptions.json'))}
@@ -70,7 +77,10 @@ for name, expected in {"llvm": "disabled", "spirv-tools": "disabled",
         sys.exit(f"Unexpected Mesa option {name}={opts.get(name)}")
 db = json.load(open(sys.argv[1] + '/compile_commands.json'))
 cmd = next(e['command'] for e in db if e['file'].endswith('/nir_builder.c'))
-print(shlex.join([a for a in shlex.split(cmd) if a.startswith('-D')]))
+defines = [a for a in shlex.split(cmd) if a.startswith('-D')]
+if sys.argv[2] == '1' and any(a.split('=')[0] == '-DNDEBUG' for a in defines):
+    sys.exit('Mesa validation build must enable assertions')
+print(shlex.join(defines))
 PY
 includes=(-I../native-metal @build/mesa.rsp -isystem "$s/include")
 for dir in src src/compiler src/compiler/nir src/intel src/intel/compiler src/intel/compiler/gen src/intel/compiler/brw src/intel/genxml; do

@@ -40,7 +40,7 @@ static void stress() {
     Capture log;
     Mt2Encoder encoder({&log,Capture::emit});
     MtAdapter adapter(encoder.sink());
-    log.checkContact=checkFinger;
+    if (plugin()) log.checkContact=checkFinger;
     uint8_t labels[16]{};
     unsigned seed=0x7863;
     auto random=[&] { seed=1664525u*seed+1013904223u; return seed; };
@@ -125,7 +125,8 @@ static void stress() {
         assert(!decode(r,b,size) && r.scan==before.scan && r.active==before.active &&
                r.count==before.count && r.click==before.click && log.frames==k+1);
     }
-    std::printf("PASS Apple MT2 + ID2 12000/12000 frames, %u paths passed MultitouchHID isFingerContact, 12000 malformed rejected\n",paths);
+    std::printf("PASS Apple MT2 + ID2 12000/12000 frames, %u paths%s, 12000 malformed rejected\n",
+                paths,log.checkContact ? " passed MultitouchHID isFingerContact" : "");
 }
 
 #include "../keyboard/Set1.hpp"
