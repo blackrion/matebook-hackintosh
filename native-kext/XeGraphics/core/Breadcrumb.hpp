@@ -14,3 +14,8 @@ struct FirstTouch {
     static xe::FirstTouch firstTouch; \
     if (XE_ALLOW_LIVE_HW_START && firstTouch.take()) IOLog(__VA_ARGS__); \
 } while (0)
+#define XE_FIRST_KIND(kind, ...) do { \
+    static xe::FirstTouch firstTouch[4]; \
+    unsigned _xeKind=unsigned(kind); \
+    if (XE_ALLOW_LIVE_HW_START && _xeKind<4 && firstTouch[_xeKind].take()) IOLog(__VA_ARGS__); \
+} while (0)

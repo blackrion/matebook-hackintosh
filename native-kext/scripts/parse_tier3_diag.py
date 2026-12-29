@@ -21,6 +21,7 @@ FIELDS = {
         wake_d0_count pm_error compositor_faults compositor_recoveries compositor_rebuilds
         context_capacity contexts_active compositor_guc_id contexts_quarantined contexts_banned
         contexts_restored contexts_refused context_submissions context_doorbells context_timeouts
+        fault_action fault_extra fault_reg fault_ipehr fault_va
         gmd_id fw_gt0_ok fw_gt1_ok guc_stage ggtt_ok irq_mode wake_count""".split(),
     "XeFramebuffer": GOP_FIELDS + """step failure graphics_bound gop_base_hi gop_base_lo gop_width gop_height
         bpc mode_id depth_index pixel_format refresh_hz tile4_base edid_blocks

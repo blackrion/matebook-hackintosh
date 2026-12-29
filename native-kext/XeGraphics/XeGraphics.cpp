@@ -5,6 +5,7 @@
 #include <kern/task_ref.h>
 #include "Gate.hpp"
 #include "core/Breadcrumb.hpp"
+#include "core/Cache.h"
 #include "core/TaskRanges.hpp"
 #include "core/AccelConfig.hpp"
 #include "core/FamilyList.hpp"
@@ -248,6 +249,11 @@ class XeGraphics final : public IOGraphicsAccelerator2 {
                 snapshot.capacity=C::capacity;
                 snapshot.restored=bank->restored;
                 snapshot.rejected=bank->refused;
+                snapshot.faultAction=bank->lastFault.action;
+                snapshot.faultExtra=bank->lastFault.extra;
+                snapshot.faultReg=bank->lastFault.reg;
+                snapshot.faultIpehr=bank->lastFault.ipehr;
+                snapshot.faultVA=bank->lastFault.va;
                 for (auto &s:bank->slots) {
                     if (s.state==C::Ready || s.state==C::Running) {
                         ++snapshot.active;
@@ -712,7 +718,8 @@ bool XeGraphics::prepareBoot(const xe::Boot &image, Family family, xe::Events ev
             if (!c->space->complete(*g->engine,token)) continue;
             if (mask && event) {
                 m1Counters.add(unsigned(slot.kind));
-                XE_FIRST("XeGFX: user IRQ retired lane=%d token=%u stamp=%u\n",lane,unsigned(token),event);
+                XE_FIRST_KIND(slot.kind,"XeGFX: user IRQ retired lane=%d kind=%u token=%u stamp=%u\n",
+                              lane,unsigned(slot.kind),unsigned(token),event);
             }
             c->reap();
             if (c->space->display) {
@@ -1076,7 +1083,11 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
         auto dst=copy->getBytesNoCopy();
         if (xe::WiredDMA::snapshot(pending.source,dst,range.bytes))
             proof=xe::sealed::verify(range.va,dst,range.bytes);
-        if (proof.mask) pending.dma=xe::WiredDMA::bind(copy,range.bytes);
+        if (proof.mask) {
+            xeFlushLines(dst,range.bytes);
+            xeFlushFence();
+            pending.dma=xe::WiredDMA::bind(copy,range.bytes);
+        }
         copy->release();
         if (!proof.mask) return fail("sealed-proof");
     } else pending.dma=xe::WiredDMA::bind(pending.source,range.bytes);
@@ -1094,13 +1105,7 @@ bool XeAccelSharedUserClient::prepare(IOAccelShared2 *k, IOAccelResource2 *r) {
             return static_cast<Slot *>(ptr)->backing()->getLength()==bytes;
         },[](void *ptr,unsigned offset)->uint64_t {
             auto &c=*static_cast<Slot *>(ptr);
-            UInt64 pos=offset;
-            UInt32 count=1;
-            IODMACommand::Segment64 seg{};
-            if (c.dma->gen64IOVMSegments(&pos,&seg,&count)!=kIOReturnSuccess ||
-                count!=1 || pos!=offset+4096 || seg.fLength!=4096 ||
-                seg.fIOVMAddr>=(1ull<<46) || (seg.fIOVMAddr&4095)) return 0;
-            return seg.fIOVMAddr;
+            return xe::WiredDMA::page(c.dma,offset);
         },[](void *ptr) {
             auto &c=*static_cast<Slot *>(ptr);
             xe::WiredDMA::drop(c.dma);
@@ -1163,9 +1168,12 @@ void XeAccelCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceLis
                 timeline->setEventStamp(0,reinterpret_cast<IOAccelEvent *>(reinterpret_cast<uint8_t *>(this)+0x5c8));
                 timeline->logCommandSubmission(0);
             }
-            XE_FIRST("XeGFX: segment count=%u bytes=%u engine=%u submitted=%u lane=%d\n",count,
-                unsigned(uintptr_t(b)-uintptr_t(a)),submitted ? unsigned(c->gpu->clients->slots[c->space->lane].kind):~0u,
-                unsigned(submitted),c ? c->space->lane:-1);
+            if (submitted) XE_FIRST_KIND(c->gpu->clients->slots[c->space->lane].kind,
+                "XeGFX: segment count=%u bytes=%u engine=%u submitted=%u lane=%d\n",count,
+                unsigned(uintptr_t(b)-uintptr_t(a)),unsigned(c->gpu->clients->slots[c->space->lane].kind),
+                unsigned(submitted),c->space->lane);
+            else XE_FIRST("XeGFX: segment rejected count=%u bytes=%u lane=%d\n",count,
+                unsigned(uintptr_t(b)-uintptr_t(a)),c ? c->space->lane:-1);
             if (first || (c && !submitted && c->space->lane>=0 && !c->space->inFlight()))
                 r->graphics->contextChanged();
             if (submitted) {

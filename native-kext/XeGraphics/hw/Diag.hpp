@@ -66,6 +66,8 @@ struct GraphicsSnapshot : GraphicsDiag {
     uint64_t faults=0, recovered=0, rebuilt=0;
     uint64_t capacity=0, active=0, displayID=0, quarantined=0, banned=0;
     uint64_t restored=0, rejected=0, submissions=0, bells=0, timeouts=0;
+    uint32_t faultAction=0, faultExtra=0, faultReg=0, faultIpehr=0;
+    uint64_t faultVA=0;
     template<class Emit> void fields(Emit emit) const {
         emit("step",step); emit("failure",failure); emit("pci_command",pci.command);
         emit("pci_pmcsr_before",pci.before); emit("pci_pmcsr",pci.pmcsr);
@@ -77,6 +79,8 @@ struct GraphicsSnapshot : GraphicsDiag {
         emit("contexts_banned",banned); emit("contexts_restored",restored);
         emit("contexts_refused",rejected); emit("context_submissions",submissions);
         emit("context_doorbells",bells); emit("context_timeouts",timeouts);
+        emit("fault_action",faultAction); emit("fault_extra",faultExtra);
+        emit("fault_reg",faultReg); emit("fault_ipehr",faultIpehr); emit("fault_va",faultVA);
         emit("gmd_id",gmd); emit("fw_gt0_ok",fw[0]); emit("fw_gt1_ok",fw[1]);
         emit("irq_reg",route.reg); emit("irq_value",route.value);
         emit("ggtt_base",ggttBase); emit("ggtt_valid_present",validPresent); emit("ggtt_invalid_high",invalidHigh);

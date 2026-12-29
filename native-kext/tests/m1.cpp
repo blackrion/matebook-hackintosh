@@ -39,6 +39,15 @@ struct IOMemoryDescriptor {
 struct IODMACommand {
     enum { kMapped };
     IOMemoryDescriptor *memory=nullptr;
+    struct Segment64 { UInt64 fIOVMAddr, fLength; };
+    UInt64 base=0, cursor=0;
+    int gen64IOVMSegments(UInt64 *offset,Segment64 *segment,UInt32 *count) {
+        assert(memory && memory->wires && *count==1 && *offset==cursor);
+        *segment={base+2*cursor,4096};
+        cursor+=4096;
+        *offset=cursor;
+        return 0;
+    }
     static IODMACommand *withSpecification(unsigned,unsigned,unsigned segment,int,unsigned,unsigned) {
         assert(segment==4096);
         return new IODMACommand;
@@ -113,7 +122,8 @@ struct Allocation {
                 },[](void *ctx,unsigned off) {
                     auto &b=*static_cast<Allocation *>(ctx);
                     assert(b.pinned && b.pinned->memory->wires);
-                    return b.dma+off;
+                    b.pinned->base=b.dma;
+                    return WiredDMA::page(b.pinned,off);
                 },[](void *ctx) {
                     auto &b=*static_cast<Allocation *>(ctx);
                     WiredDMA::drop(b.pinned);
@@ -195,8 +205,11 @@ struct Driver {
             assert(b.pinned && b.resource.prepared(va)==&b);
             assert(b.pinned->memory==(proof.mask ? &b.copy:&b.user));
             assert(b.pinned->memory->wires==1 && (!proof.mask || b.user.balanced()));
-            assert((space.entry(va)&3)==(proof.mask ? 1u:3u));
+            assert(b.pinned->cursor==b.arg.size);
+            for (unsigned off=0;off<b.arg.size;off+=4096)
+                assert(space.entry(va+off)==((b.dma+2*off)|(proof.mask ? 0x19u:0x1bu)));
             if (proof.mask) {
+                b.pinned->cursor=0;
                 uint32_t alias=0;
                 assert(!space.importPages(0x9000000,page,&b,b.pages().page,alias));
             }
@@ -210,17 +223,38 @@ struct Driver {
         auto &slot=gpu.clients->slots[space.lane];
         assert(slot.kind==(stage==XeComputeStage ? Contexts::Compute:stage==XeCopyStage ? Contexts::Copy:Contexts::Render));
         auto ring=static_cast<uint32_t *>(board.allocs[11].cpu)+page/2+space.lane*Contexts::stride/4;
-        assert(ring[0]==0x02800101 && slot.family);
+        assert(ring[0]==0x04000001 && ring[8]==0x02800101 && slot.family);
+        if (slot.kind==Contexts::Render) assert(ring[1]==0x11000001 && ring[2]==0x7004 && ring[3]==0x08000800);
+        else assert(!ring[1]);
+        if (stage==XeCopyStage) assert(ring[9]==0x13044002 && (ring[10]&7)==4 && ring[13]==0x02800100);
+        else assert(ring[10]==(stage==XeComputeStage ? 0x20344c0cu:0x20344c1cu));
         if (stage!=XeTimestamp) {
-            assert(!memcmp(ring+8,pages[0]+16,block->end-20));
+            assert(ring[16]==0x18800101 && ring[17]==0xfe0000 && !ring[18]);
+            // Walk the DMA bytes from PDP0 without using PPGTT::entry.
+            auto regs=ring+(ringBytes+page)/4;
+            auto root=(uint64_t(regs[0x31])<<32)|regs[0x33];
+            assert(root==(space.root()|0x1b));
+            auto base=reinterpret_cast<const uint8_t *>(&space);
+            uint64_t pa=space.root();
+            for (int level=3;level>=0;--level) {
+                assert(pa>=space.root() && pa-space.root()<64*page);
+                auto table=reinterpret_cast<const uint64_t *>(base+(pa-space.root()));
+                auto entry=table[(uint64_t(ring[17])>>(12+9*level))&511];
+                assert((entry&4095)==(level ? 0x1b:0x19));
+                pa=entry&~4095ull;
+            }
+            assert(pa==space.root()+64*page);
+            auto commands=reinterpret_cast<const uint32_t *>(base+(pa-space.root()));
+            unsigned bytes=block->end-16;
+            assert(!memcmp(commands,pages[0]+16,bytes) && commands[bytes/4-1]==XeMIEnd);
             memset(pages[0],0,block->end);
-            assert(ring[8]);
-        }
+            assert(commands[0] && commands[bytes/4-1]==XeMIEnd);
+        } else assert(!space.entry(0xfe0000));
         for (unsigned i=0;i<created;++i) assert(buffers[i].resource.complete(buffers+i) && buffers[i].pinned);
         return true;
     }
     void retire() {
-        assert(!wakes && space.complete(gpu,space.inFlight()));
+        assert(!wakes && space.complete(gpu,space.inFlight()) && !space.entry(0xfe0000));
         assert(bank.advance(0,stamps()[0]) && !bank.advance(0,stamps()[0]));
         for (unsigned i=0;i<created;++i) {
             buffers[i].resource.reap();

@@ -507,7 +507,22 @@ struct Board : Sim {
     }
     uint64_t execute(Graphics &gpu, AddressSpace &as, unsigned expected) {
         auto &a=*static_cast<AdsBlob *>(allocs[0].cpu);
-        assert(a.header.priv==w.address(ADS)+0x6000 && a.header.policies==w.address(ADS)+4572);
+        assert(a.header.state[0][0].count==10 && a.header.state[3][0].count==5 && a.header.state[4][0].count==5);
+        assert(a.header.priv==w.address(ADS)+0x7000 && a.header.policies==w.address(ADS)+4572);
+        assert(a.header.golden[0]==a.header.golden[3]+2*page && a.header.golden[4]==a.header.golden[0]+14*page);
+        assert(a.header.golden[4]+14*page==w.address(ADS)+allocs[0].length-3*page);
+        for (unsigned c:{0u,3u,4u}) {
+            auto list=a.header.state[c][0];
+            assert(list.address==w.address(ADS)+0x6000+(c==0?0:c==3?160:240));
+            auto r=static_cast<uint32_t *>(allocs[0].cpu)+(list.address-w.address(ADS))/4;
+            unsigned base=c==0 ? 0x2000:c==3 ? 0x22000:0x1a000;
+            unsigned offsets[]={0xc4,0x98,0x29c,0x80,0xa8};
+            for (unsigned k=0;k<5;++k,r+=4)
+                assert(r[0]==base+offsets[k] && !r[1] && r[2]==(k==0 || k==2) && !r[3]);
+            if (!c) assert(r[0]==0x14800 && r[2]==1 && r[4]==0xe49c && r[8]==0xe5f0 && r[12]==0xe4f4 && r[16]==0xe18c);
+            assert(a.header.engineSize[c]==(c==3 ? 1:13)*page-384);
+            assert(!static_cast<AdsBlob *>(allocs[9].cpu)->header.state[c][0].count);
+        }
         assert(a.header.wa[2]==8 && !a.header.wa[1]);
         auto wa=static_cast<uint32_t *>(allocs[0].cpu)+(a.header.wa[0]-w.address(ADS))/4;
         assert(wa[0]==0x90020000 && wa[1]==0x900b0000);

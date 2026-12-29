@@ -8,6 +8,7 @@ namespace xe {
 class PPGTT {
 public:
     static constexpr uint64_t limit = 1ULL << 48;
+    static constexpr uint32_t batchVA=0xfe0000;
     static constexpr unsigned page = 4096, large = 65536, capacity = 64;
     explicit PPGTT(uint64_t rootPA);
     bool map(uint64_t va, uint64_t pa, unsigned bytes);
@@ -25,6 +26,13 @@ private:
     struct Table { uint64_t slot[512]; };
     static_assert(sizeof(Table) == page);
     Table pool[capacity]{};
+    // Contiguous DMA pool, one kernel-owned, GPU read-only batch per VM.
+    Table commands{};
+    bool staged=false;
+    uint64_t dirty=1;
+    bool stage(const uint32_t *,unsigned);
+    void unstage();
+    void publish();
     bool allocated[capacity]{};
     unsigned used = 0;
     uint64_t base;

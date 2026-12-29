@@ -323,6 +323,7 @@ bool AddressSpace::timeout(Graphics &gpu,uint64_t expected) {
     if (lane>=0) {
         if (!pending || expected!=token || !gpu.clients->revoke(unsigned(lane),root(),true) ||
             !session.cancel(pending)) return false;
+        pt.unstage();
         pending=0;
         return gpu.endJob();
     }
@@ -390,7 +391,10 @@ bool AddressSpace::dispatchBatch(Graphics &gpu,const Resident *list,unsigned cou
     }) || (proof!=~0u && !sealed::matches(proof,batch.packet)) ||
         (display && batch.packet.engine!=XeMIRender)) return admission.reject(Admission::malformed);
     batch.access[0]=batch.primary;
-    return publish(gpu,list[0].id,ctx,stage,&batch);
+    if (familyStamp && !pt.stage(batch.packet.words,batch.length+1)) return admission.reject(Admission::bounds);
+    if (publish(gpu,list[0].id,ctx,stage,&batch)) return true;
+    pt.unstage();
+    return false;
 }
 
 bool AddressSpace::publish(Graphics &device,uint32_t id,void *ctx,Stage stage,const Batch *batch) {
@@ -411,6 +415,7 @@ bool AddressSpace::publish(Graphics &device,uint32_t id,void *ctx,Stage stage,co
                          bank.revoke(unsigned(lane),root(),false);
                 if (eligible) lane=-1;
             }
+            pt.publish();
             if (lane<0) lane=bank.open(root(),kind,root());
             if (eligible && lane>=0 && bank.submit(unsigned(lane),root(),token,batch,familyStamp)) {
                 if (display) stage(ctx,pt.root(),token);
@@ -443,6 +448,7 @@ bool AddressSpace::complete(Graphics &device, uint64_t fence) {
     if (lane>=0) {
         if (!pending || fence!=token || !device.clients->retire(unsigned(lane),root(),token) ||
             !session.complete(pending)) return false;
+        pt.unstage();
         pending=0;
         return device.endJob();
     }
@@ -458,6 +464,7 @@ bool AddressSpace::close(Graphics &device) {
     if (lane>=0) {
         if (!device.clients->revoke(unsigned(lane),root(),false)) return false;
         lane=-1;
+        pt.unstage();
         if (pending) device.endJob();
         pending=0;
     }

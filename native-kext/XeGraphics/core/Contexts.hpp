@@ -16,7 +16,7 @@ public:
         const void *access[XeMaxResources]{};
         unsigned waitingOn=capacity;
         uint32_t family=0;
-        bool primaryWrite=false, faulted=false, timestamp=false;
+        bool primaryWrite=false, faulted=false, timestamp=false, prologue=true;
         const void *surface=nullptr; // borrowed from the pinned Family2 resource
         Kind kind=Render;
         State state=Free;
@@ -26,6 +26,10 @@ public:
     }
     Slot slots[capacity]{};
     unsigned refused=0, restored=0;
+    struct FaultInfo {
+        uint32_t action=0, extra=0, reg=0, ipehr=0;
+        uint64_t va=0;
+    } lastFault{};
     static constexpr unsigned stamp(unsigned i) { return 512+64*i; }
     void bind(XeMMIO,void *,uint32_t,void *,uint32_t);
     bool resume(GuCPhysCT &);

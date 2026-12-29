@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "GuCBoot.hpp"
+#include "../core/Cache.h"
 namespace xe::mtl {
 bool GuCBoot::reserve(Slot s, unsigned bytes) {
     auto &b=blocks[s];
@@ -32,7 +33,8 @@ bool GuCBoot::acquire(XeMMIO mmio, Allocator allocator, Window w, Block pixels,
         !allocator.alloc || !allocator.drop || bytes>offset[CT] ||
         !parseFirmware(css,bytes,false,fw) || fw.version!=0x463500) return false;
     __builtin_memcpy(&priv,css+120,4);
-    unsigned size=privateOffset+((priv+4095)&~4095u)+contextBytes+3*page;
+    if (priv>offset[Render]-offset[ADS]) return false;
+    unsigned size=privateOffset+((priv+4095)&~4095u)+goldenBytes+3*page;
     if (size>offset[Render]-offset[ADS]) return false;
     io=mmio;
     powerWake.bind(io);
@@ -46,8 +48,8 @@ bool GuCBoot::acquire(XeMMIO mmio, Allocator allocator, Window w, Block pixels,
         !reserve(StampPage,page) || !reserve(MediaADS,size) ||
         !reserve(MediaCT,sizeof(CTMemory)+2*page) ||
         !reserve(PowerPages,2*page+Contexts::capacity*Contexts::stride) || !addSurface(pixels) ||
-        !ads(blocks[MediaADS],w.address(MediaADS),priv,w.address(MediaADS)+size-contextBytes-3*page) ||
-        !ads(blocks[ADS],w.address(ADS),priv,w.address(ADS)+size-contextBytes-3*page)) {
+        !ads(blocks[MediaADS],w.address(MediaADS),priv,w.address(MediaADS)+size-goldenBytes-3*page) ||
+        !ads(blocks[ADS],w.address(ADS),priv,w.address(ADS)+size-goldenBytes-3*page)) {
         release();
         return false;
     }
@@ -107,6 +109,15 @@ bool GuCBoot::prepare(uint64_t pml4) {
     if (diag) { diag->fw[0]=true; diag->guc=1; }
     checkpoint(Diagnostic::GuC);
     bool ok=reset(io);
+    if (ok) {
+        uint32_t geometry=io.read(0x913c), computeMask=io.read(0x9144);
+        ok=geometry!=~0u && computeMask!=~0u;
+        if (ok) {
+            adsRegsets(blocks[ADS],window.address(ADS),geometry|computeMask);
+            xeFlushLines(blocks[ADS].cpu,privateOffset);
+            xeFlushFence();
+        }
+    }
     unsigned i=CSS;
     while (ok && i<Count) {
         ok=window.change(Slot(i),blocks[i],true);

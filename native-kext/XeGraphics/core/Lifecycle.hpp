@@ -133,6 +133,8 @@ public:
     uint32_t familyStamp=0; // next Family2 stamp, only while publishing
     uint64_t inFlight() const { return pending ? token:0; }
     explicit AddressSpace(uint64_t root,bool isolated=false) : pt(root),dedicated(isolated) {}
+    // Mixed access control makes AddressSpace non-standard-layout in C++17.
+    bool dmaLayout() const { return static_cast<const void *>(&pt)==this && pt.root(); }
     bool open(unsigned type) { return pt.tables() && session.open(type); }
     bool bind(uint64_t address, uint64_t backing, uint32_t bytes, uint32_t &id);
     bool importPages(uint64_t address, uint32_t bytes, void *, uint64_t (*)(void *, unsigned), uint32_t &);

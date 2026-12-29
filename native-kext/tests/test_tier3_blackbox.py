@@ -76,7 +76,7 @@ class Blackbox(unittest.TestCase):
         for sample in result["samples"].values():
             self.assertTrue(sample["pci_d0"])
             self.assertEqual(sample["bar0"], "0x4018000000")
-            for d, count in ((G, 39), (F, 54)):
+            for d, count in ((G, 44), (F, 54)):
                 driver = sample["drivers"][d]
                 self.assertTrue(driver["uuid_match"])
                 self.assertEqual(len(driver["fields"]), count)

@@ -45,11 +45,13 @@ bool XeHardwareOwner::acquire(Allocator a, Boot image) {
             __builtin_memcpy(fw.cpu, image.css, image.bytes);
             space = new(pool.cpu) AddressSpace(pool.pa);
             boot=image;
-            if (image.clients) for (unsigned i=0;i<Contexts::capacity;i++)
-                new(clientSpace(i)) AddressSpace(pool.pa+(i+1)*spaceBytes,true);
-
+            bool layout=space->dmaLayout();
+            if (image.clients) for (unsigned i=0;i<Contexts::capacity;i++) {
+                auto client=new(clientSpace(i)) AddressSpace(pool.pa+(i+1)*spaceBytes,true);
+                layout=client->dmaLayout() && layout;
+            }
             boot.css = static_cast<const uint8_t *>(fw.cpu);
-            if (space->tables() && a.pin(a.ctx, fw, image.firmwareGGTT)) {
+            if (layout && a.pin(a.ctx, fw, image.firmwareGGTT)) {
                 pinned = true;
                 if (!image.ctGGTT) return true;
                 ct = a.alloc(a.ctx, sizeof(CTMemory),CacheMode::Default);

@@ -84,10 +84,39 @@ bool lrc(Block b, uint32_t ring, uint64_t root, unsigned engine,
     descriptor=(ring+ringBytes)|0x119;
     return true;
 }
+// IntelXe::adsRegsets, GT0 only. Called on a validated ADS under GT/render
+// forcewake after reset. The first RC engine owns the shared MCR entries.
+void adsRegsets(Block b,uint32_t addr,uint32_t dssMask) {
+    auto &header=static_cast<AdsBlob *>(b.cpu)->header;
+    auto regs=reinterpret_cast<GuCRegister *>(static_cast<uint8_t *>(b.cpu)+regsetOffset);
+    unsigned dss=dssMask ? unsigned(__builtin_ctz(dssMask)):0;
+    uint32_t steer=2u | (dss/4)<<12 | (dss%4)<<20;
+    unsigned n=0;
+    auto engine=[&](unsigned cls,uint32_t base) {
+        auto &list=header.state[cls][0];
+        list.address=addr+regsetOffset+n*sizeof(GuCRegister);
+        unsigned start=n;
+        regs[n++]={base+0xc4,0,1,0};
+        regs[n++]={base+0x98,0,0,0};
+        regs[n++]={base+0x29c,0,1,0};
+        regs[n++]={base+0x80,0,0,0};
+        regs[n++]={base+0xa8,0,0,0};
+        if (!cls) {
+            regs[n++]={0x14800,0,1,0};
+            constexpr uint32_t wa[]={0xe49c,0xe5f0,0xe4f4,0xe18c};
+            for (auto reg:wa) regs[n++]={reg,0,steer|1u,0};
+        }
+        list.count=uint16_t(n-start);
+    };
+    engine(0,0x2000);
+    engine(3,0x22000);
+    engine(4,0x1a000);
+}
 bool ads(Block b, uint32_t addr, unsigned priv, uint32_t golden) {
     if (!b.cpu || (uintptr_t(b.cpu)&3) || !addr || !golden || ((addr|golden)&4095) ||
         b.length<privateOffset+uint64_t(priv) || uint64_t(addr)+privateOffset+priv>UINT32_MAX ||
-        uint64_t(golden)+contextBytes>(1ull<<32)) return false;
+        golden<uint64_t(addr)+privateOffset+priv || uint64_t(golden)+goldenBytes>(1ull<<32) ||
+        uint64_t(golden)+goldenBytes>uint64_t(addr)+b.length) return false;
     __builtin_memset(b.cpu,0,b.length);
     auto &a=*static_cast<AdsBlob *>(b.cpu);
     a.policy.promote=500000;
@@ -98,7 +127,7 @@ bool ads(Block b, uint32_t addr, unsigned priv, uint32_t golden) {
         if (c==1 || c==2) continue;
         a.info.map[c][0]=0;
         a.info.masks[c]=1;
-        a.header.golden[c]=golden;
+        a.header.golden[c]=golden+(c==3 ? 0:2*page+(c==4 ? contextBytes:0));
         a.header.engineSize[c]=(c==3 ? 2*page : contextBytes)-page-96*4;
     }
     a.header.policies=addr+__builtin_offsetof(AdsBlob,policy);
@@ -107,7 +136,7 @@ bool ads(Block b, uint32_t addr, unsigned priv, uint32_t golden) {
     // xe_m4.h xeGucWa: MTL GT0 and media 13.00 use the same two KLVs.
     constexpr unsigned waOffset=(sizeof(AdsBlob)+63)&~63u;
     constexpr uint32_t wa[]={0x90020000,0x900b0000};
-    static_assert(waOffset+sizeof(wa)<=privateOffset);
+    static_assert(waOffset+sizeof(wa)<=regsetOffset);
     __builtin_memcpy(static_cast<uint8_t *>(b.cpu)+waOffset,wa,sizeof(wa));
     a.header.wa[0]=addr+waOffset;
     a.header.wa[2]=sizeof(wa);

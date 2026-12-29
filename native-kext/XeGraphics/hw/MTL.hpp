@@ -49,7 +49,11 @@ struct AdsBlob {
     uint8_t usage[16][32][32], um[128];
 };
 static_assert(sizeof(guc_ads)==4572 && sizeof(guc_policies)==96 && sizeof(guc_gt_system_info)==640);
-constexpr unsigned privateOffset = (sizeof(AdsBlob)+4095)&~4095u;
+constexpr unsigned regsetOffset=(sizeof(AdsBlob)+page-1)&~(page-1), privateOffset=regsetOffset+page;
+constexpr unsigned goldenBytes=2*page+2*contextBytes;
+struct GuCRegister { uint32_t offset, value, flags, mask; };
+static_assert(sizeof(GuCRegister)==16 && 20*sizeof(GuCRegister)<=page);
+void adsRegsets(Block,uint32_t address,uint32_t dssMask);
 bool ads(Block, uint32_t address, unsigned privateBytes, uint32_t golden);
 bool reset(XeMMIO);
 bool parameters(XeMMIO, unsigned upload, uint32_t ads, uint8_t revision, uint32_t hwsp, bool media=false);

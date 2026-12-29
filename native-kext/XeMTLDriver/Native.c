@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Native.h"
+#include "../XeGraphics/core/Cache.h"
 #include <IOKit/OSMessageNotification.h>
 #include <string.h>
 #include <mach/mach.h>
@@ -194,13 +195,19 @@ kern_return_t xeNativeTransaction(const XeNativeIO *native,io_service_t service,
         trace.step="submit";
         submit.item.opaque[0]=XeScheduled;
         submit.item.opaque[1]=XeCompleted;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (unsigned j=0;j<count;++j) xeFlushLines(p[j],bytes[j]);
+        xeFlushFence();
         kr=io->call(port[2],1,NULL,0,&submit,sizeof(submit),NULL,NULL,NULL,NULL);
     }
     if (!kr) { trace.step="wait"; kr=native->wait(wake,2000); }
     if (!kr) {
         trace.step="check";
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (stage!=XeTimestamp) {
+            unsigned dst=stage==XeCopyStage ? 2:stage==XeComputeStage ? 3:1;
+            xeFlushLines(p[0],64);
+            xeFlushLines(p[dst],bytes[dst]);
+            xeFlushFence();
+        }
         kr=check(stage,p,out);
     }
 done:

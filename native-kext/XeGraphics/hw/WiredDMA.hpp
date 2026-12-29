@@ -22,6 +22,15 @@ struct WiredDMA {
         cmd->release();
         return nullptr;
     }
+    static uint64_t page(IODMACommand *cmd,unsigned offset) {
+        UInt64 pos=offset;
+        UInt32 count=1;
+        IODMACommand::Segment64 seg{};
+        if (!cmd || (offset&4095) || cmd->gen64IOVMSegments(&pos,&seg,&count)!=kIOReturnSuccess ||
+            count!=1 || pos!=UInt64(offset)+4096 || seg.fLength!=4096 ||
+            seg.fIOVMAddr>=(1ull<<46) || (seg.fIOVMAddr&4095)) return 0;
+        return seg.fIOVMAddr;
+    }
     static void drop(IODMACommand *&cmd) {
         if (!cmd) return;
         // bind only accepts mutable descriptors. getMemoryDescriptor exposes
