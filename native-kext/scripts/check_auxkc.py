@@ -129,7 +129,7 @@ with tempfile.TemporaryDirectory(prefix="xe-auxkc-", dir="/tmp") as temp:
             os.chown(path, 0, 0)
     run("shasum", "-a", "256", "-c", "SHA256SUMS", cwd=copy)
     bundles = [copy / (n+".kext") for n in ("XeFramebuffer","XeGraphics")]
-    for bundle in [*bundles, copy / "XeMTLDriver.bundle", copy / "xe_m1_live_probe"]:
+    for bundle in [*bundles, copy / "XeMTLDriver.bundle", copy / "xe_m1_live_probe", copy / "xe_metal_live_probe"]:
         run("codesign", "--verify", "--strict", bundle)
     run(sys.executable, "-B", "scripts/check_package.py", KDK, copy, str(int(opt.isolated)))
     run("shasum", "-a", "256", "-c", "SHA256SUMS", cwd=copy, stdout=subprocess.DEVNULL)

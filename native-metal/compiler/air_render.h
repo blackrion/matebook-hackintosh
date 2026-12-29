@@ -4,6 +4,15 @@
 #include "intel/compiler/brw/brw_compiler.h"
 #include "intel/common/intel_l3_config.h"
 
+// Driver-owned IDs follow the range reserved by this BRW version.
+enum { NM_TABLE_LOW = BRW_SHADER_RELOC_LAST_EMBEDDED_SAMPLER_HANDLE + 1,
+       NM_TABLE_HIGH };
+struct nm_table_relocs {
+    struct intel_shader_reloc *entries;
+    unsigned count;
+};
+bool nm_copy_table_relocs(struct nm_table_relocs *dst, const struct brw_stage_prog_data *stage);
+
 typedef struct {
     void *ctx;
     const struct intel_device_info *dev;

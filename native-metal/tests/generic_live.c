@@ -91,6 +91,8 @@ static void inputs(uint8_t *mem, nm_bindings *b, nm_vertex_layout *attrs) {
         b->vertices=6;b->strip=false;
         b->color_attachments[1]=image(RT+RT_BYTES,NM_RGB10A2,true);
         b->depth=(nm_range){BASE+Z_OFFSET,RT_BYTES};
+        b->depth_test=b->depth_write=true;
+        b->depth_compare=NM_LESS;
         for (unsigned i=0;i<65536;i++) ((float *)(mem+Z_OFFSET))[i]=1;
     } else {
         bool sky=test==SKY;
@@ -126,6 +128,61 @@ static void inputs(uint8_t *mem, nm_bindings *b, nm_vertex_layout *attrs) {
     }
 }
 
+// Inspect the encoded Gen12.5 WM state. The attachment and PSO remain fixed
+// while each draw independently selects its depth comparison and write mask.
+static bool verify_depth_packets(const nm_pipeline *p, nm_bindings b, uint8_t *mem) {
+    const uint32_t *dw=(const uint32_t *)mem;
+    for (unsigned variant=0;variant<=16;variant++) {
+        b.depth_test=variant<16;
+        b.depth_write=variant&1;
+        b.depth_compare=(nm_compare)((variant>>1)&7);
+        size_t bytes=0;
+        if (nm_encode(p,&b,mem,RT,&bytes)!=NM_OK || bytes>VS_OFFSET) return false;
+        // Metal NEVER..ALWAYS map to 1..7,0 in bits [7:5].
+        unsigned compare=((unsigned)b.depth_compare+1)&7;
+        unsigned want=b.depth_test ? (compare<<5)|2u|b.depth_write : 0;
+        unsigned matches=0;
+        for (size_t i=0;i+3<bytes/4;i++) if (dw[i]==0x784e0002u) {
+            if ((dw[i+1]&0xe3u)!=want) return false;
+            matches++;
+        }
+        if (matches!=1) return false;
+    }
+    puts("D32 WM compare/write and disabled state: 17/17");
+    return true;
+}
+
+static bool verify_group_packets(const nm_air_module_t *entry, nm_bindings b, uint8_t *mem) {
+    static const unsigned shapes[][3]={{8,8,1},{4,4,4},{1,8,8}};
+    for (unsigned v=0;v<sizeof(shapes)/sizeof(*shapes);v++) {
+        const unsigned *shape=shapes[v];
+        nm_air_module_t kernel=*entry;
+        kernel.workgroup_height=shape[1];
+        kernel.workgroup_depth=shape[2];
+        nm_pipeline p={0};
+        size_t bytes=0;
+        bool ok=nm_link_at(&p,&kernel,NULL,NULL,false,false,64,b.vm)==NM_OK;
+        for (unsigned i=0;i<3;i++) {
+            b.groups[i]=i+2;
+            ok=ok && p.reflection.local[i]==shape[i] && p.cs.local_size[i]==shape[i];
+        }
+        ok=ok && nm_encode(&p,&b,mem,RT,&bytes)==NM_OK && bytes<=VS_OFFSET;
+        const uint32_t *dw=(const uint32_t *)mem;
+        unsigned matches=0;
+        for (size_t i=0;ok && i+9<bytes/4;i++) if ((dw[i]>>16)==0x7208u) {
+            for (unsigned axis=0;axis<3;axis++) {
+                unsigned local=((dw[i+6]>>(10*axis))&1023)+1;
+                ok=ok && local==shape[axis] && dw[i+7+axis]==b.groups[axis];
+            }
+            matches++;
+        }
+        nm_pipeline_free(&p);
+        if (!ok || matches!=1) return false;
+    }
+    puts("Compute XYZ threadgroup shapes and walkers: 3/3");
+    return true;
+}
+
 static int run(const char *path, const char *first, const char *second, bool offline) {
     size_t len;
     uint8_t *data = nm_read_file(path, SIZE_MAX, &len);
@@ -151,7 +208,7 @@ static int run(const char *path, const char *first, const char *second, bool off
         const nm_metallib_fn_t *fn=nm_metallib_find(&lib,entry);
         if (!fn) goto done;
         index[i]=fn-lib.functions;
-        if ((test==VECTOR || test>=WIDE) && !nm_air_bc_decode(fn->bitcode,fn->bitcode_size,fn->name,m+i,err,sizeof(err))) goto done;
+        if ((test==VECTOR || test==FUSE || test>=WIDE) && !nm_air_bc_decode(fn->bitcode,fn->bitcode_size,fn->name,m+i,err,sizeof(err))) goto done;
     }
     if (!prepare_vm(&b,&vm)) goto done;
     if (test>=WIDE) prepare_v2(mem,&b);
@@ -165,6 +222,7 @@ static int run(const char *path, const char *first, const char *second, bool off
         if (nm_link(&p,m,NULL,NULL,false,false,32)!=NM_SLOT) goto done;
         m->args[0].buffer_index=save;
     }
+    if ((test==VECTOR || test==FUSE) && !verify_group_packets(m,b,mem)) goto done;
     bool wide=test==WIDE || test==EIGHT;
     nm_func_const_t fc={3,NM_FC_U32,{7}};
     nm_specialization spec={&fc,1};
@@ -228,6 +286,14 @@ static int run(const char *path, const char *first, const char *second, bool off
     if (test==FUSE && (r->stages[2].textures[12].access!=NM_WRITE ||
         r->stages[2].textures[12].bti!=13 || r->stages[2].table_count!=14)) goto done;
     if (test==DEPTH && (!r->early_fragment_tests || !r->depth || r->colors!=2)) goto done;
+    if (r->depth && !verify_depth_packets(&p,b,mem)) goto done;
+    if (test==BLENDED) {
+        nm_bindings past=b;
+        past.first_vertex=1;
+        if (nm_encode(&p,&past,mem,RT,&bytes)!=NM_RANGE || bytes) goto done;
+        past.first_vertex=UINT32_MAX;
+        if (nm_encode(&p,&past,mem,RT,&bytes)!=NM_RANGE || bytes) goto done;
+    }
     if (test==BLENDED && (r->attribute_mask!=3 || r->stages[1].sampler_mask!=2 ||
         r->stages[1].textures[5].bti!=6 || !r->stages[1].textures[5].sampled)) goto done;
     if (test==VECTOR || test==FUSE || test==BLENDED) {

@@ -44,6 +44,10 @@ python3 -B tests/test_preflight.py
 python3 -B tests/test_tier3_blackbox.py
 va=$(python3 -B scripts/va_contract.py)
 source scripts/compiler.sh
+# Keep scene-specific objects and the M1 transport out of the installed bundle.
+live_objects=("${objects[@]}")
+"$cc" "${flags[@]}" -std=c11 "${includes[@]}" -UNDEBUG tests/pipeline_relocation.c "${live_objects[@]}" "${libs[@]}" -o build/pipeline_relocation
+build/pipeline_relocation
 xxd -i < build/msaa4x.metallib > build/resolve.inc
 spawn "${compile_c[@]}" "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
     -c XeMTLDriver/XeTransport.c -o build/XeTransport.o
@@ -55,6 +59,7 @@ for layout in HDR Quartz MSAA GLASS VOLUME GRAPH; do
     objects+=("build/$layout.o")
 done
 spawn "${compile_c[@]}" "${flags[@]}" -fobjc-arc "${includes[@]}" -Ibuild -c XeMTLDriver/XeMTLDevice.m -o build/XeMTLDevice.o
+spawn "${compile_c[@]}" "${flags[@]}" -fobjc-arc "${includes[@]}" -Ibuild -DXE_PROTOTYPE_TESTS -c XeMTLDriver/XeMTLDevice.m -o build/PrototypeDevice.o
 drain
 source scripts/encode_batches.sh
 python3 -B scripts/sealed_profiles.py
@@ -83,23 +88,42 @@ objects+=(build/XeTransport.o build/IOAccel.o build/Native.o)
     -framework IOKit -framework CoreFoundation -o build/xe_m1_live_probe
 codesign --force --sign - build/xe_m1_live_probe
 codesign --verify --strict build/xe_m1_live_probe
-bundle="$PWD/build/XeMTLDriver.bundle"
+"$cc" "${flags[@]}" -fobjc-arc -Ibuild tests/xe_metal_live_probe.m \
+    -framework Metal -framework Foundation -framework IOSurface -framework IOKit -o build/xe_metal_live_probe
+codesign --force --sign - build/xe_metal_live_probe
+codesign --verify --strict build/xe_metal_live_probe
+status=0
+XE_MTL_LIVE=0 build/xe_metal_live_probe --stage all || status=$?
+[[ $status == 77 ]]
+build_metal_bundle() {
+    local destination=$1 bin="$1/Contents/MacOS/XeMTLDriver"
+    shift
+    mkdir -p "$(dirname "$bin")"
+    cp XeMTLDriver/Info.plist "$destination/Contents/"
+    "$cc" "${flags[@]}" -fobjc-arc -bundle "$@" "${libs[@]}" -Wl,-dead_strip \
+        -framework Metal -framework Foundation -framework IOSurface -framework IOKit -o "$bin"
+    codesign --force --sign - "$destination"
+    codesign --verify --strict "$destination"
+    source scripts/check_metal.sh
+}
+live_bundle="$PWD/build/XeMTLDriver.bundle"
+bundle="$PWD/build/prototype/XeMTLDriver.bundle"
 bin="$bundle/Contents/MacOS/XeMTLDriver"
-mkdir -p "$(dirname "$bin")"
-cp XeMTLDriver/Info.plist "$bundle/Contents/"
-"$cc" "${flags[@]}" -fobjc-arc -bundle build/XeMTLDevice.o "${objects[@]}" "${libs[@]}" -Wl,-dead_strip \
-    -framework Metal -framework Foundation -framework IOSurface -framework IOKit -o "$bin"
-codesign --force --sign - "$bundle"
-codesign -dv "$bundle"
-codesign --verify --strict "$bundle"
-source scripts/check_metal.sh
+build_metal_bundle "$bundle" build/PrototypeDevice.o "${objects[@]}"
+build_metal_bundle "$live_bundle" build/XeMTLDevice.o "${live_objects[@]}"
 "$cc" "${flags[@]}" -std=c11 tests/m1_compile.c -o build/m1_compile
 build/m1_compile "$bin"
 if [[ $mode_host == full ]]; then
     source scripts/check_gen4.sh
     export XE_REFLECTED_FIXTURES=1
 fi
-XE_BATCH_FIXTURES=1 host_tests "$mode_host"
+"$cc" "${flags[@]}" -fobjc-arc -UNDEBUG tests/metal_replay.m \
+    -framework Metal -framework Foundation -o build/metal_replay
+build/metal_replay "$live_bundle" build/metal.exec
+"$cc" "${flags[@]}" -fobjc-arc -UNDEBUG tests/metal_resources.m \
+    -framework Metal -framework Foundation -framework IOSurface -o build/metal_resources
+build/metal_resources "$live_bundle"
+XE_METAL_REPLAY="$PWD/build/metal.exec" XE_BATCH_FIXTURES=1 host_tests "$mode_host"
 "${compile_c[@]}" "${flags[@]}" -fobjc-arc -c abi/25G342/verify_metal.m -o build/verify_metal.o
 "$cc" "${flags[@]}" -fobjc-arc build/verify_metal.o \
     -framework Foundation -framework Metal -o build/verify_metal
@@ -151,6 +175,10 @@ if grep -E 'Compute ISA source=|Render ISA source=(disk|compiled)' build/archive
 test -z "$(ls -A "$XE_ISA_CACHE_DIR/strict")"
 
 source scripts/check_validation.sh
+# Exercise the actual package as well as the separate prototype fixtures.
+validate_metal native-replay build/metal_replay "$live_bundle" build/validation-metal.exec
+cmp build/metal.exec build/validation-metal.exec
+validate_metal native-resources build/metal_resources "$live_bundle"
 if [[ $mode_host == full ]]; then
     for stage_mode in 0 1; do
         XE_STAGE_ALLOW_START=$stage_mode XE_REVIEW_DIR="$job_dir" bash scripts/stage_usb_package.sh

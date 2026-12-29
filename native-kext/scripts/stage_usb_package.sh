@@ -27,8 +27,10 @@ for item in XeGraphics.kext XeFramebuffer.kext XeMTLDriver.bundle; do
     fi
     codesign -v --strict "$tmp/$item"
 done
-cp build/xe_m1_live_probe "$tmp/"
-codesign --verify --strict "$tmp/xe_m1_live_probe"
+for probe in xe_m1_live_probe xe_metal_live_probe; do
+    cp "build/$probe" "$tmp/"
+    codesign --verify --strict "$tmp/$probe"
+done
 python3 -B scripts/check_package.py "$K" "$tmp" "$mode"
 python3 -B abi/25G342/verify.py "$K" "$build" "$tmp"
 bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
@@ -49,6 +51,8 @@ Phase M1 Tier 3 仅供离线审查。禁止引导。START=0 两端拒绝启动�
 [ ] 记录 XeGFX / XeFB IRQ 2/16/120、VBL、任意首次 type、背光、get_name 和显示事务入口与返回。
 [ ] 核对 irq_reg、irq_value、irq_mode、graphics_bound、vbl_enabled 与 brightness_1024，实测滑块与帧节奏。
 [x] 离线模拟 8-bpc 高 GGTT，5400 页映射至 BAR2 + 0x800000，检查 BGRA8 翻页和交还。
+[ ] 隔离机逐项 XE_MTL_LIVE=1 ./xe_metal_live_probe --stage device / blit / compute / render / iosurface。
+    每项核对驱动身份、日志和故障计数，失败即停。禁止启用全局标志或据此签收 WindowServer。
 [ ] Boot #10 仅手动运行 xe_m1_live_probe，依次 handshake / mi / copy / compute / render。
     先核对隔离驱动与插件身份，任一级错误或超时即停止。系统设备分配门禁仍关闭。
 [x] 两个 Kext 均依赖 SystemKC，逐符号见 *.imports.tsv。禁止按 BootKC-only 注入。

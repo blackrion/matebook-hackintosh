@@ -142,6 +142,12 @@ bool nm_compile_air_to_intel_cs(const nm_air_module_t *mod,
         return false;
     }
 
+    if (!nm_copy_table_relocs(mod->table_relocs,&prog_data.base)) {
+        ralloc_free(mem_ctx);
+        glsl_type_singleton_decref();
+        if (err && err_cap) snprintf(err, err_cap, "unsupported table relocation");
+        return false;
+    }
     struct intel_cs_dispatch_info disp = brw_cs_get_dispatch_info(&devinfo, &prog_data, NULL);
 
     out->binary = (uint8_t *)malloc(prog_data.base.program_size);

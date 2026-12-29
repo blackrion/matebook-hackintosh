@@ -23,7 +23,7 @@ for src in "${compiler_sources[@]}"; do
         "${includes[@]}" -c "../native-metal/$src.c" -o "$obj"
     checked_objects+=("$obj")
 done
-spawn "${compile_c[@]}" "${flags[@]}" "${includes[@]}" "${san[@]}" -fobjc-arc -Ibuild -c XeMTLDriver/XeMTLDevice.m -o build/checked/XeMTLDevice.o
+spawn "${compile_c[@]}" "${flags[@]}" "${includes[@]}" "${san[@]}" -fobjc-arc -DXE_PROTOTYPE_TESTS -Ibuild -c XeMTLDriver/XeMTLDevice.m -o build/checked/XeMTLDevice.o
 drain
 "$cc" "${test_flags[@]}" "${san[@]}" -bundle build/checked/XeMTLDevice.o \
     "${checked_objects[@]}" "${objects[@]:${#compiler_sources[@]}}" "${libs[@]}" -Wl,-dead_strip \

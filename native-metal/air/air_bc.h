@@ -149,7 +149,12 @@ typedef struct nm_air_module {
     nm_air_stage_t stage;
     uint64_t pointer_table; // optional linked GPU buffer-address table
     unsigned texture_base, max_work_group_size;
+    // Dispatch specialization of a borrowed module. Zero defaults to 1D.
+    // Width is inferred from the total thread count and these two extents.
+    uint16_t workgroup_height, workgroup_depth;
+    bool guard_grid; // partial threadgroups, exact bounds in the dispatch table
     bool early_fragment_tests;
+    struct nm_table_relocs *table_relocs; // optional output borrowed during compilation
     char kernel_name[128];
     nm_bc_type_t *types;
     uint32_t type_count;

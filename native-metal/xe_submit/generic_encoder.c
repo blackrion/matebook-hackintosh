@@ -131,6 +131,7 @@ static nm_status reflect(uint64_t base, nm_pipeline_reflection *r, nm_air_module
 
 void nm_pipeline_free(nm_pipeline *p) {
     if (!p) return;
+    for (unsigned i=0;i<3;i++) free(p->table_relocs[i].entries);
     nm_intel_cs_binary_dispose(&p->cs);
     nm_render_dispose(&p->graphics);
     *p=(nm_pipeline){0};
@@ -150,6 +151,7 @@ static nm_status link_pipeline(nm_pipeline *out, const nm_air_module_t *first, c
     out->base=vm ? vm->base : BASE;
     nm_pipeline_reflection *r=&out->reflection;
     r->compute=!fs;
+    out->guard_grid=!fs && first->guard_grid;
     r->depth=depth;
     r->stencil=stencil;
     r->colors=fs ? fs->color_count : 0;
@@ -189,6 +191,45 @@ nm_status nm_link_at(nm_pipeline *out, const nm_air_module_t *first, const nm_ai
                      const nm_vertex_layout *attrs, bool depth, bool stencil, unsigned local_x,
                      const nm_va *vm) {
     return link_pipeline(out,first,fs,attrs,depth,stencil,local_x,vm,false);
+}
+
+nm_status nm_link_relocatable(nm_pipeline *out, const nm_air_module_t *first, const nm_air_module_t *fs,
+                              const nm_vertex_layout *attrs, bool depth, bool stencil, unsigned local_x) {
+    if (!out || !first) return NM_INVALID;
+    // Only the temporary AIR copies borrow the output. Concurrent compiles of
+    // other widths and descriptors can safely share the original functions.
+    nm_air_module_t a=*first,b;
+    a.table_relocs=&out->table_relocs[fs ? NM_AIR_STAGE_VERTEX : NM_AIR_STAGE_KERNEL];
+    if (fs) {
+        b=*fs;
+        b.table_relocs=&out->table_relocs[NM_AIR_STAGE_FRAGMENT];
+    }
+    nm_status err=nm_link(out,&a,fs ? &b : NULL,attrs,depth,stencil,local_x);
+    if (!err) out->relocatable=true;
+    return err;
+}
+
+nm_status nm_rebase_dispatch(nm_pipeline *dispatch, const nm_pipeline *owner, uint64_t base) {
+    if (!owner || !owner->relocatable || !dispatch || dispatch==owner) return NM_INVALID;
+    if (!base || (base&4095) || base>(1ull<<48)-FIRST_DATA) return NM_RANGE;
+    *dispatch=*owner;
+    dispatch->base=base;
+    for (unsigned i=0;i<3;i++)
+        if (dispatch->reflection.stages[i].pointer_table)
+            dispatch->reflection.stages[i].pointer_table=base+POINTERS+256*i;
+    return NM_OK;
+}
+
+static void relocate_table(const struct intel_device_info *info, const nm_pipeline *p,
+                           unsigned stage, void *copy) {
+    const struct nm_table_relocs *r=p->table_relocs+stage;
+    if (!r->count) return;
+    uint64_t table=p->reflection.stages[stage].pointer_table;
+    struct intel_shader_reloc_value values[]={{NM_TABLE_LOW,(uint32_t)table},
+                                              {NM_TABLE_HIGH,(uint32_t)(table>>32)}};
+    const struct brw_stage_prog_data data={.num_relocs=r->count,.relocs=r->entries};
+    const struct brw_isa_info isa={.devinfo=info};
+    brw_write_shader_relocs(&isa,copy,&data,values,2);
 }
 
 nm_status nm_link_msaa4(nm_pipeline *out, const nm_air_module_t *vs, const nm_air_module_t *fs,
@@ -374,7 +415,8 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
     }
     nm_rect v=b->viewport,c=b->scissor;
     if (!rect_ok(v,w,h) || !rect_ok(c,w,h) || (unsigned)b->cull>NM_BACK ||
-        b->vertices<3 || b->vertices>65536) return NM_RANGE;
+        b->vertices<3 || b->vertices>65536 || b->first_vertex>UINT32_MAX-(b->vertices-1)) return NM_RANGE;
+    if (b->first_vertex && (b->index_type!=NM_DIRECT || b->indirect.va)) return NM_INVALID;
     GFX125_SF_CLIP_VIEWPORT_pack(NULL,state+VIEW,&(struct GFX125_SF_CLIP_VIEWPORT){
         .ViewportMatrixElementm00=v.width*.5f,.ViewportMatrixElementm11=v.height*-.5f,
         .ViewportMatrixElementm22=1,.ViewportMatrixElementm30=v.x+v.width*.5f,
@@ -387,6 +429,8 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
         .ScissorRectangleXMax=c.x+c.width-1,.ScissorRectangleYMax=c.y+c.height-1});
     memcpy(mem+VS_OFFSET,p->vs_code,p->vs.base.base.program_size);
     memcpy(mem+FS_OFFSET,p->fs_code,p->fs.base.program_size);
+    relocate_table(p->dev,pipeline,NM_AIR_STAGE_VERTEX,mem+VS_OFFSET);
+    relocate_table(p->dev,pipeline,NM_AIR_STAGE_FRAGMENT,mem+FS_OFFSET);
     unsigned pages=1;
     for (unsigned stage=0;stage<2;stage++) {
         for (unsigned i=0;i<r->stages[stage].sampler_count;i++) {
@@ -412,6 +456,8 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
     }
     EMIT(3DSTATE_MULTISAMPLE,.NumberofMultisamples=p->multisample ? 2 : 0);
     EMIT(3DSTATE_SAMPLE_MASK,.SampleMask=p->multisample ? 15 : 1);
+    if ((b->depth_test && (!r->depth || (unsigned)b->depth_compare>NM_ALWAYS)) ||
+        (b->depth_write && !b->depth_test)) return NM_INVALID;
     if (r->depth || r->stencil) {
         if (r->depth && r->stencil && overlap(b->depth,b->stencil)) return NM_LAYOUT;
         struct isl_surf planes[2];
@@ -433,8 +479,13 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
             .stencil_surf=r->stencil ? planes+1 : NULL,.view=&view,
             .depth_address=b->depth.va,.stencil_address=b->stencil.va,.mocs=mocs,.depth_clear_value=1);
         dw+=device->ds.size/4;
-        EMIT(3DSTATE_WM_DEPTH_STENCIL,.DepthTestEnable=r->depth,.DepthBufferWriteEnable=r->depth,
-             .DepthTestFunction=COMPAREFUNCTION_LESS,.StencilTestEnable=r->stencil,
+        // ISL enables the bound surface. WM controls compare and writes independently.
+        static const unsigned compare[]={COMPAREFUNCTION_NEVER,COMPAREFUNCTION_LESS,
+            COMPAREFUNCTION_EQUAL,COMPAREFUNCTION_LEQUAL,COMPAREFUNCTION_GREATER,
+            COMPAREFUNCTION_NOTEQUAL,COMPAREFUNCTION_GEQUAL,COMPAREFUNCTION_ALWAYS};
+        EMIT(3DSTATE_WM_DEPTH_STENCIL,.DepthTestEnable=b->depth_test,.DepthBufferWriteEnable=b->depth_write,
+             .DepthTestFunction=b->depth_test ? compare[b->depth_compare] : COMPAREFUNCTION_ALWAYS,
+             .StencilTestEnable=r->stencil,
              .StencilTestFunction=COMPAREFUNCTION_EQUAL,.StencilReferenceValue=b->stencil_reference,
              .StencilTestMask=255);
     } else {
@@ -459,7 +510,7 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
             nm_vertex_layout a=r->attributes[i];
             if (a.buffer>=31 || a.components<1 || a.components>4) return NM_SLOT;
             nm_range buf=b->stages[0].buffers[a.buffer];
-            nm_status s=check(buf,b->vm,(uint64_t)(b->vertices-1)*a.stride+a.offset+attribute_size(a),a.format==NM_HALF ? 2 : a.format==NM_UNORM8 ? 1 : 4);
+            nm_status s=check(buf,b->vm,((uint64_t)b->first_vertex+b->vertices-1)*a.stride+a.offset+attribute_size(a),a.format==NM_HALF ? 2 : a.format==NM_UNORM8 ? 1 : 4);
             if (s) return s;
             if (buf.bytes>UINT32_MAX) return NM_RANGE;
             GFX125_VERTEX_BUFFER_STATE_pack(NULL,dw,&(struct GFX125_VERTEX_BUFFER_STATE){
@@ -588,9 +639,11 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
         EMIT(3DPRIMITIVE,.PrimitiveTopologyType=b->strip ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
              .VertexAccessType=indexed ? RANDOM : SEQUENTIAL,.IndirectParameterEnable=true);
     } else {
-        EMIT(3DPRIMITIVE,.PrimitiveTopologyType=b->strip ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
-             .VertexAccessType=indexed ? RANDOM : SEQUENTIAL,
-             .VertexCountPerInstance=b->vertices,.InstanceCount=b->instances ? b->instances : 1);
+        GFX125_3DPRIMITIVE_pack(NULL,dw,&(struct GFX125_3DPRIMITIVE){GFX125_3DPRIMITIVE_header,
+            .PrimitiveTopologyType=b->strip ? _3DPRIM_TRISTRIP : _3DPRIM_TRILIST,
+            .VertexAccessType=indexed ? RANDOM : SEQUENTIAL,.StartVertexLocation=b->first_vertex,
+            .VertexCountPerInstance=b->vertices,.InstanceCount=b->instances ? b->instances : 1});
+        dw+=GFX125_3DPRIMITIVE_length;
     }
     EMIT(PIPE_CONTROL,.CommandStreamerStallEnable=true,.RenderTargetCacheFlushEnable=true,
          .DepthCacheFlushEnable=r->depth || r->stencil,.TileCacheFlushEnable=true,.DCFlushEnable=true,
@@ -635,18 +688,25 @@ nm_status nm_encode(const nm_pipeline *p, const nm_bindings *b, void *arena, siz
         nm_status err=check(b->indirect,b->vm,12,4);
         if (err) return err;
     }
-    uint64_t invocations=cs->local_size[0];
+    uint64_t invocations=1;
     for (unsigned i=0;i<3;i++) {
-        if (!b->groups[i] || b->groups[i]>65535) return NM_RANGE;
-        invocations*=b->groups[i];
+        if (!b->groups[i] || b->groups[i]>65535 || !cs->local_size[i] || cs->local_size[i]>1024) return NM_RANGE;
+        invocations*=b->groups[i]*cs->local_size[i];
+        if (invocations>UINT32_MAX) return NM_RANGE;
     }
-    if (invocations>UINT32_MAX) return NM_RANGE;
     uint32_t *grid=(uint32_t *)(mem+POINTERS+3*256);
     for (unsigned i=0;i<3;i++) {
         grid[i]=b->groups[i];
-        grid[4+i]=b->groups[i]*cs->local_size[i];
+        uint32_t extent=b->groups[i]*cs->local_size[i];
+        if (p->guard_grid) {
+            if (b->indirect.va || cs->uses_barrier || cs->shared_bytes) return NM_UNSUPPORTED;
+            if (b->grid_threads[i]>extent || b->grid_threads[i]<=extent-cs->local_size[i]) return NM_RANGE;
+            extent=b->grid_threads[i];
+        } else if (b->grid_threads[i]) return NM_INVALID;
+        grid[4+i]=extent;
     }
     memcpy(mem+VS_OFFSET,cs->binary,cs->binary_size);
+    relocate_table(&info,p,NM_AIR_STAGE_KERNEL,mem+VS_OFFSET);
     const nm_stage_layout *l=r->stages+2;
     *bytes=emit_compute_layout(arena,cs,p->base+VS_OFFSET,0,0,0,p->base+SYNC+8,
         b->groups[0],b->groups[1],p->base+STATE,b->groups[2],b->indirect.va,l->table_count,l->sampler_count);

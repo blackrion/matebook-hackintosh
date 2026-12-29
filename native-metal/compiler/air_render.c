@@ -13,6 +13,39 @@
 #include "air_matrix.h"
 #include "func_const.h"
 
+// BRW records the instruction offsets. A fresh arena only needs its two
+// address words written into its own copy of the program at encode time.
+static nir_def *table_address(nir_builder *b, const nm_air_module_t *m, unsigned offset) {
+    if (!m->table_relocs) return nir_imm_int64(b,m->pointer_table+offset);
+    nir_def *lo=nir_load_reloc_const_intel(b,NM_TABLE_LOW,0);
+    nir_def *hi=nir_load_reloc_const_intel(b,NM_TABLE_HIGH,0);
+    return nir_iadd_imm(b,nir_pack_64_2x32_split(b,lo,hi),offset);
+}
+
+static nir_def *grid_extent(nir_builder *b, const nm_air_module_t *m) {
+    nir_def *address=m->pointer_table ? table_address(b,m,272) : nir_imm_int64(b,NM_BUFFER_VA(31)+4112);
+    return nir_load_global(b,3,32,address,.align_mul=4);
+}
+
+// Keep BRW's metadata independent of the compiler allocation context. Only
+// these two relocation IDs have a value supplied by the Metal encoder.
+bool nm_copy_table_relocs(struct nm_table_relocs *dst, const struct brw_stage_prog_data *stage) {
+    if (!dst || !stage->num_relocs) return true;
+    if (!stage->relocs || dst->entries) return false;
+    for (unsigned i=0; i<stage->num_relocs; i++) {
+        const struct intel_shader_reloc *r=stage->relocs+i;
+        if ((r->id!=NM_TABLE_LOW && r->id!=NM_TABLE_HIGH) ||
+            r->type!=INTEL_SHADER_RELOC_TYPE_MOV_IMM || (r->offset&7) ||
+            r->offset>stage->program_size || stage->program_size-r->offset<16) return false;
+    }
+    size_t bytes=sizeof(*dst->entries)*stage->num_relocs;
+    dst->entries=malloc(bytes);
+    if (!dst->entries) return false;
+    memcpy(dst->entries,stage->relocs,bytes);
+    dst->count=stage->num_relocs;
+    return true;
+}
+
 typedef struct aggregate {
     nir_def *field[17], **nested[17];
     unsigned texture[17], sampler[17];
@@ -356,7 +389,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
                 if (slot >= 31) return NULL;
                 if (slot >= state->buffers) state->buffers = slot+1;
                 v[id] = m->pointer_table ? nir_load_global(b,1,64,
-                    nir_imm_int64(b,m->pointer_table+8*slot),.align_mul=8) : slot < 4 ? nir_load_inline_data_intel(b,1,64,nir_imm_int(b,8*slot),.base=0) :
+                    table_address(b,m,8*slot),.align_mul=8) : slot < 4 ? nir_load_inline_data_intel(b,1,64,nir_imm_int(b,8*slot),.base=0) :
                                    nir_imm_int64(b,NM_BUFFER_VA(slot));
             }
         } else if (cs && arg->kind != NM_ARG_TEXTURE && arg->kind != NM_ARG_SAMPLER) {
@@ -370,8 +403,8 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
             case NM_ARG_LID: value = nir_load_local_invocation_index(b); break;
             case NM_ARG_SIZE: value = nir_load_workgroup_size(b); break;
             case NM_ARG_SIMD_WIDTH: value = nir_load_subgroup_size(b); break;
-            case NM_ARG_THREADS_GRID: value = nir_load_global(b,3,32,nir_imm_int64(b,m->pointer_table ? m->pointer_table+272 : NM_BUFFER_VA(31)+4112),.align_mul=4); break;
-            case NM_ARG_GRID: value = nir_load_global(b,3,32,nir_imm_int64(b,m->pointer_table ? m->pointer_table+256 : NM_BUFFER_VA(31)+4096),.align_mul=4); break;
+            case NM_ARG_THREADS_GRID: value = grid_extent(b,m); break;
+            case NM_ARG_GRID: value = nir_load_global(b,3,32,m->pointer_table ? table_address(b,m,256) : nir_imm_int64(b,NM_BUFFER_VA(31)+4096),.align_mul=4); break;
             case NM_ARG_SGID: value = nir_load_subgroup_id(b); break;
             case NM_ARG_SGCOUNT: value = nir_load_num_subgroups(b); break;
             case NM_ARG_LANE: value = nir_load_subgroup_invocation(b); break;
@@ -399,7 +432,7 @@ static nir_def *lower(nir_builder *b, const nm_air_module_t *root, const nm_air_
         } else if (arg->kind == NM_ARG_BUFFER && (standalone || !arg->writable) && t->kind == NM_TY_PTR &&
             (t->addr_space == 1 || t->addr_space == 2) && arg->buffer_index < ((standalone || m->pointer_table) ? 31u : 8u)) {
             v[id] = m->pointer_table ? nir_load_global(b,1,64,
-                nir_imm_int64(b,m->pointer_table+8*arg->buffer_index),.align_mul=8) :
+                table_address(b,m,8*arg->buffer_index),.align_mul=8) :
                 nir_imm_int64(b, program->dual_texture ? NM_DUAL_BUFFER_VA(arg->buffer_index) : NM_BUFFER_VA(arg->buffer_index));
         } else if (!standalone && !program->vertex_fetch && vs && arg->kind == NM_ARG_ATTRIBUTE) {
             // Pull float attributes from two 16-byte slots per vertex in buffer 0.
@@ -2241,8 +2274,38 @@ nir_shader *nm_lower_cs(const nm_air_module_t *m, const struct brw_compiler *com
     // Fold literal-only ALU chains as they are built, before structurization
     // and the first full traversal of a potentially large compute CFG.
     b.constant_fold_alu = true;
-    b.shader->info.workgroup_size[0] = size;
-    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+    unsigned height=m->workgroup_height ? m->workgroup_height : 1;
+    unsigned depth=m->workgroup_depth ? m->workgroup_depth : 1;
+    unsigned yz=height*depth;
+    if (!size || size>1024 || size%yz || (m->max_work_group_size && size>m->max_work_group_size)) {
+        if (err && cap) snprintf(err,cap,"invalid threadgroup shape");
+        return NULL;
+    }
+    b.shader->info.workgroup_size[0] = size/yz;
+    b.shader->info.workgroup_size[1] = height;
+    b.shader->info.workgroup_size[2] = depth;
+    if (m->guard_grid) {
+        if (!m->pointer_table) return NULL;
+        // Guard the whole AIR body before any application memory access.
+        for (unsigned i=0;i<m->arg_count;i++) {
+            switch (m->args[i].kind) {
+            case NM_ARG_SIZE: case NM_ARG_LID: case NM_ARG_SGID: case NM_ARG_SGCOUNT:
+            case NM_ARG_LANE: case NM_ARG_QUAD_ID: case NM_ARG_QUAD_LANE:
+                if (err && cap) snprintf(err,cap,"partial group needs local execution geometry");
+                return NULL;
+            default: break;
+            }
+        }
+        nir_def *extent=grid_extent(&b,m);
+        nir_def *inside=nir_ult(&b,nir_load_global_invocation_id(&b,32),extent);
+        nir_def *active=nir_iand(&b,nir_channel(&b,inside,0),
+            nir_iand(&b,nir_channel(&b,inside,1),nir_channel(&b,inside,2)));
+        nir_block *body=append_block(&b), *outside=append_block(&b);
+        nir_goto_if(&b,body,active,outside);
+        b.cursor=nir_after_block(outside);
+        nir_jump(&b,nir_jump_return);
+        b.cursor=nir_after_block(body);
+    }
     inline_state state = {.remaining=m->strided_callbacks ? 400000 : 100000};
     state.global_sampler = rzalloc_array(ctx,unsigned,m->first_param_val_id);
     nm_render_program p = {.ctx=ctx};
@@ -2366,6 +2429,7 @@ static const unsigned *compile_stage(const struct brw_compiler *compiler,
     const unsigned *code = brw_compile(compiler, &params);
     dump_end(&params);
     dump_eu(p->dev, code, params.prog_data);
+    if (code && !nm_copy_table_relocs(m->table_relocs,params.prog_data)) return NULL;
     if (!code) fprintf(stderr, "%s: %s\n", m->kernel_name, params.error_str ? params.error_str : "compile failed");
     return code;
 }
