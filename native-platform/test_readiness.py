@@ -163,12 +163,27 @@ class Staging(unittest.TestCase):
             stack.metadata("XeGraphics.kext", info, set(), set())
             with self.assertRaisesRegex(ValueError, "SystemKC"):
                 stack.metadata("XeGraphics.kext", dict(info, OSBundleRequired="Root"), set(), set())
-            discovery = info["IOKitPersonalities"]["XeGraphics"]["XeAppleGVAProbe"]["DiscoveryTypes"]
+            match = info["IOKitPersonalities"]["XeGraphics"]
+            for key, value in (("IOProbeScore", 80000), ("IOPCIClassMatch", "0x00000000&0x00000000"),
+                               ("MetalPluginClassName", "MTLIOAccelDevice"), ("MetalPluginName", "OtherDriver")):
+                with self.subTest(key=key), patch.dict(match, {key: value}), self.assertRaisesRegex(ValueError, "match"):
+                    stack.metadata("XeGraphics.kext", info, set(), set())
+            discovery = match["XeAppleGVAProbe"]["DiscoveryTypes"]
             with patch.dict(discovery, IOVARendererID="OSString"), self.assertRaisesRegex(ValueError, "match"):
                 stack.metadata("XeGraphics.kext", info, set(), set())
             info["IOKitPersonalities"]["XeGraphics"].pop("IOPropertyMatch")
             with self.assertRaisesRegex(ValueError, "match"):
                 stack.metadata("XeGraphics.kext", info, set(), set())
+
+    def test_metal_principal_class(self):
+        import plistlib
+        path = Path(__file__).resolve().parents[1]/"native-kext/XeMTLDriver/Info.plist"
+        info = plistlib.loads(path.read_bytes())
+        stack.metadata("XeMTLDriver.bundle", info, set(), set())
+        del info["NSPrincipalClass"]
+        for invalid in (info, dict(info, NSPrincipalClass="MTLIOAccelDevice")):
+            with self.assertRaisesRegex(ValueError, "principal class"):
+                stack.metadata("XeMTLDriver.bundle", invalid, set(), set())
 
     def test_identity_legacy_and_matching(self):
         info = dict(CFBundleIdentifier="org.hacktion.XeVADriver", CFBundleExecutable="XeVADriver",
@@ -184,12 +199,14 @@ class Staging(unittest.TestCase):
 
     @patch.object(stack, "libraries", return_value={"com.apple.kpi.bsd": "25.6.0"})
     def test_collision_and_version(self, _libraries):
-        ident = "org.hacktion.XeFramebuffer"
-        match = dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7d558086",
-                     CFBundleIdentifier=ident, IOClass="XeFramebuffer", IOMatchCategory="IOFramebuffer")
-        info = dict(CFBundleIdentifier=ident, CFBundleExecutable="XeFramebuffer",
-                    CFBundlePackageType="KEXT", IOKitPersonalities={"XeFramebuffer": match},
-                    OSBundleLibraries={"com.apple.kpi.bsd": "25.6.0"})
+        import plistlib
+        path = Path(__file__).resolve().parents[1]/"native-kext/XeFramebuffer/Info.plist"
+        info = plistlib.loads(path.read_bytes())
+        info["OSBundleLibraries"] = _libraries.return_value.copy()
+        match = info["IOKitPersonalities"]["XeFramebuffer"]
+        for key, value in (("IOProbeScore", 1000), ("IOPCIClassMatch", "0x00000000&0x00000000")):
+            with self.subTest(key=key), patch.dict(match, {key: value}), self.assertRaisesRegex(ValueError, "match"):
+                stack.metadata("XeFramebuffer.kext", info, set(), set())
         for category in (None, "IOAccelerator"):
             wrong = dict(match)
             if category is None:

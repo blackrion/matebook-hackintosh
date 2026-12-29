@@ -28,6 +28,10 @@ LIMITS = {"platform": "未验证逐核 HWP、供电通知及睡醒，保留 EC�
           "input": "要求 LPSS 禁用，禁止部署，已内建 i8042 和 MT2 0x44 输出，未验证触控及键盘传输",
           "media": "临时路径未获信任，未验证系统发现、硬件解码"}
 IMPORT_MAPS = ("XeGraphics.imports.tsv", "XeFramebuffer.imports.tsv")
+GRAPHICS_PROBES = ("xe_m1_live_probe", "xe_metal_live_probe")
+GRAPHICS_TOOLS = ("parse_tier3_diag.py", "tier3_blackbox/README.md", "tier3_blackbox/collect_boot_diag.sh",
+                  "tier3_blackbox/org.hacktion.tier3diag.plist")
+MTL_DEVICE_CLASS = "XeMTLDevice"
 MEDIA = "Discovery.md discovery.txt build.log signature.txt exports.txt deps.txt imports.txt offline.txt factory.txt contract.txt vecs.bin vecs.txt pipeline.txt encode.bin encode.txt".split()
 KPI = ["System.kext/PlugIns/"+n for n in ("BSDKernel", "Mach", "IOKit", "Libkern")]
 GRAPHICS = [provider for provider in KPI if not provider.endswith("/BSDKernel")] + ["IOGraphicsFamily", "IOPCIFamily"]
@@ -86,7 +90,7 @@ def manifest(root, group):
     if group == "media":
         expected.update(MEDIA)
     elif group == "kext":
-        expected.update(IMPORT_MAPS)
+        expected.update(IMPORT_MAPS, GRAPHICS_PROBES, GRAPHICS_TOOLS)
     for item in PACKAGES[group]:
         expected.update(item+"/Contents/"+p for p in
                         ("Info.plist", "MacOS/"+Path(item).stem, "_CodeSignature/CodeResources"))
@@ -152,11 +156,15 @@ def metadata(item, info, ids, matches):
         expected[name] = dict(IOProviderClass="IOPCIDevice", IOPCIPrimaryMatch="0x7d558086")
     if name in ("XeGraphics", "XeFramebuffer"):
         require("OSBundleRequired" not in info, "SystemKC dependency precludes early boot "+name)
+        expected[name]["IOPCIClassMatch"] = "0x03000000&0xff000000"
     if name == "XeFramebuffer":
-        expected[name]["IOMatchCategory"] = "IOFramebuffer"
+        expected[name].update(IOMatchCategory="IOFramebuffer", IOProbeScore=80000)
+    if name == "XeMTLDriver":
+        require(info.get("NSPrincipalClass") == MTL_DEVICE_CLASS, "unexpected Metal principal class "+name)
     if name == "XeGraphics":
         expected[name].update(IOPropertyMatch=dict(XeFramebufferReady=True),
-                              IOMatchCategory="IOAccelerator", MetalPluginName="XeMTLDriver",
+                              IOMatchCategory="IOAccelerator", IOProbeScore=1000,
+                              MetalPluginName="XeMTLDriver", MetalPluginClassName=MTL_DEVICE_CLASS,
                               XeAppleGVAProbe=dict(CandidateRendererID=0x01080001,
                                                    DiscoveryTypes=dict(IODVDBundleName="OSString",
                                                                        IOVARendererID="OSNumber"),
@@ -264,6 +272,13 @@ def inspect(root, group, ids, matches, evidence=None):
         deps = command("otool", "-L", binary).splitlines()[1:]
         require(not (item.endswith(".kext") and deps), "dynamic kext dependency")
         require(not LEGACY.search("\n".join(deps)+"\n"+command("nm", binary)), "legacy linkage "+item)
+    if group == "kext":
+        scripts = Path(__file__).resolve().parents[2]/"native-kext/scripts"
+        for name in GRAPHICS_TOOLS:
+            require((root/name).read_bytes() == (scripts/name).read_bytes(), "stale diagnostic tool "+name)
+        for name in GRAPHICS_PROBES:
+            command("codesign", "--verify", "--strict", root/name)
+            require(command("lipo", "-archs", root/name) == "x86_64", "wrong architecture "+name)
     if evidence is not None:
         evidence.update(manifest_sha256=digest, signatures_verified=True)
     if group == "media" and not SOURCE_ONLY:

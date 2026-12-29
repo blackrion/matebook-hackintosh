@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from usb_manifest import stage_tier3_usb as stage
-from usb_manifest.verify_stack_bundle import MEDIA, manifest
+from usb_manifest.verify_stack_bundle import GRAPHICS_PROBES, GRAPHICS_TOOLS, MEDIA, manifest
 
 tier1, tier2 = stage.tier1, stage.tier2
 
@@ -23,7 +23,8 @@ def fixture(folder, group, header):
     folder.mkdir(parents=True)
     (folder/"REVIEW.txt").write_text(header+"\n")
     if group == "kext":
-        for name in stage.IMPORT_MAPS:
+        for name in (*stage.IMPORT_MAPS, *GRAPHICS_PROBES, *GRAPHICS_TOOLS):
+            (folder/name).parent.mkdir(parents=True, exist_ok=True)
             (folder/name).write_text("fixture")
     if group == "media":
         for name in MEDIA:
@@ -77,6 +78,25 @@ class Stage(unittest.TestCase):
             mock = patch.object(obj, key, value)
             mock.start()
             self.addCleanup(mock.stop)
+
+    def test_graphics_probes_and_diagnostics_are_required_and_hashed(self):
+        manifest(self.graphics, "kext")
+        for name in ("xe_m1_live_probe", "xe_metal_live_probe", "parse_tier3_diag.py",
+                     "tier3_blackbox/README.md", "tier3_blackbox/collect_boot_diag.sh",
+                     "tier3_blackbox/org.hacktion.tier3diag.plist"):
+            path = self.graphics/name
+            original = path.read_bytes()
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                manifest(self.graphics, "kext")
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing package files"):
+                manifest(self.graphics, "kext")
+            path.write_bytes(original)
+        (self.graphics/"tier3_blackbox/extra.sh").write_bytes(b"extra")
+        seal(self.graphics)
+        with self.assertRaisesRegex(ValueError, "unexpected or unsafe file"):
+            manifest(self.graphics, "kext")
 
     def test_media_factory_evidence_is_required_and_hashed(self):
         manifest(self.media, "media")
