@@ -44,7 +44,7 @@ typedef struct {
     uint64_t opaque[2];
 } XeSubmitItem;
 typedef struct {
-    uint32_t reserved, count;
+    uint32_t options, count;
     XeSubmitItem item;
 } XeSubmitArgs;
 // Live 25G342 submit framing. The parent owns all block cookies and shmem IDs.
@@ -59,7 +59,7 @@ static inline int xeValidSubmit(const void *ptr, size_t len, uint32_t a, uint32_
     XeSubmitArgs args;
     if (!ptr || len != sizeof(args)) return 0;
     __builtin_memcpy(&args, ptr, sizeof(args));
-    return !args.reserved && args.count == 1 && args.item.first && args.item.second &&
+    return !args.options && args.count == 1 && args.item.first && args.item.second &&
         args.item.first != args.item.second && ((!args.item.opaque[0] && !args.item.opaque[1]) ||
         (args.item.opaque[0]==XeScheduled && args.item.opaque[1]==XeCompleted)) &&
         (!a || a == args.item.first) && (!b || b == args.item.second);

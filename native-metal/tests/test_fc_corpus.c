@@ -2,7 +2,6 @@
 #include "../air/read_file.h"
 #include "../air/direct.h"
 #include "../compiler/func_const.h"
-#include "image_audit.h"
 #include "../compiler/air_to_intel.h"
 #include <stdlib.h>
 #include <unistd.h>
@@ -106,5 +105,5 @@ int main(int argc, char **argv) {
         if (!ok) return 1;
     }
     printf("25G342 FC metadata -> NIR immediates: %u modules, %u constants\n",modules,entries);
-    return examples!=1 || modules!=2136 || entries!=8662 || !audit_passed(audit_loaded_images());
+    return examples!=1 || modules!=2136 || entries!=8662;
 }

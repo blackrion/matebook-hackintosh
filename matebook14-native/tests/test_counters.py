@@ -97,6 +97,26 @@ class CountersTest(unittest.TestCase):
         self.assertIn("vbl_miss=2/9 (22.22%, nophase=30.0%) unchecked=1", text)
         self.assertIn("steady_phase_miss=1/8 (12.5%)", text)
 
+    def test_window_skew_preserves_counts_and_suppresses_only_invalid_rates(self):
+        def snapshot(due, miss):
+            return parse_counters({"kern.bootsessionuuid": "same",
+                "debug.nmxaccel_vbl_due": str(due), "debug.nmxaccel_vbl_miss": str(miss),
+                "debug.nmxaccel_vbl_nophase": "0", "debug.nmxaccel_vbl_unknown": "0",
+                "debug.nmxaccel_present_deadline":
+                    f"steady pending={due} ready=0 phase_miss={miss} nophase_miss=0"})
+        for count in (0, 1825, 100000):
+            before, after = snapshot(2000, 1200), snapshot(2000+count, 1201+count)
+            delta = diff_counters(before, after)
+            row = delta["display_120hz"]
+            self.assertEqual((row["vbl_miss"], row["vbl_checked"]), (count+1, count))
+            self.assertCountEqual(row["counter_window_skew"],
+                                  ["vbl_miss_pct", "steady_phase_miss_pct", "steady_miss_pct"])
+            self.assertTrue(all(row[k] is None for k in row["counter_window_skew"]))
+            self.assertIn(f"vbl_miss={count+1}/{count} (n/a", format_compact(after, delta))
+        exact = diff_counters(snapshot(2000, 1200), snapshot(2001, 1201))["display_120hz"]
+        self.assertEqual(exact["vbl_miss_pct"], 100)
+        self.assertNotIn("counter_window_skew", exact)
+
     def test_zero_due_and_bucket_reset(self):
         raw = {"debug.nmxaccel_vbl_due": "0", "debug.nmxaccel_vbl_nophase": "4",
                "debug.nmxaccel_vbl_miss": "1"}

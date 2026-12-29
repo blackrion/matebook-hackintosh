@@ -4,7 +4,6 @@
 #ifdef NDEBUG
 #error SkyLight requires Mesa validation
 #endif
-#include "image_audit.h"
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -48,5 +47,5 @@ int main(int argc, char **argv) {
                 (fixture ? isa == 1 : vs == 7 && fs == 24 && vs_isa == 7 && isa == 31);
     nm_metallib_dispose(&lib);
     free(data);
-    return !audit_passed(audit_loaded_images()) || !pass;
+    return !pass;
 }

@@ -8,7 +8,7 @@ rule:
     - kind: type_identifier
     - kind: field_identifier
     - kind: namespace_identifier  # Cpp only
-  regex: '^(NMXAccel|NVRM|anv_|vkCreate|vkCmd|avcodec_|avformat_)'
+  regex: '^(NMXAccel|NVRM|anv_|vkCreate|vkCmd|avcodec_|avformat_|drm_xe_|DRM_IOCTL_XE_|DRM_XE_|XePrototypeDevice)'
 ---
 id: kernel-wrmsr-LANG
 language: LANG

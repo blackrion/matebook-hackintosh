@@ -25,13 +25,6 @@ typedef struct {
     unsigned checked, expected;
 } XeResult;
 typedef struct {
-    unsigned version;
-    int (*compile)(enum XeStage,XeWork *);
-    kern_return_t (*run)(io_service_t,enum XeStage,const XeWork *,XeResult *);
-} XeNativeAPI;
-const XeNativeAPI *xeNativeAccel(void);
-// Separate diagnostics keep the v1 result and function table ABI intact.
-typedef struct {
     unsigned index;
     mach_msg_id_t messageID;
     mach_msg_size_t messageSize, headerSize;

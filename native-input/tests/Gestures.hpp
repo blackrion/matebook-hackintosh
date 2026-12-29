@@ -219,7 +219,8 @@ struct Replay {
         }
         auto f=wire;
         if (r.omitTail) f.bytes[1]=r.sequence; // contiguous Boot #6 sequence
-        assert(f.bytes[1]==r.sequence++);
+        assert(f.bytes[1]==r.sequence);
+        ++r.sequence;
         process(r.dev,f.bytes,f.size);
         return true;
     }

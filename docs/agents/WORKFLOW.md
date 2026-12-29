@@ -11,13 +11,33 @@
 | 修改 `native-*` 后 | `./hacktion native --changed` | 相对 HEAD 的改动。提交后没有命中模块时，按模块选择明确的验证用例 |
 | 快速离线检查 | `./hacktion native --fast` | 源码检查、小型宿主测试 |
 | 原生门禁 | `./hacktion native --gate` | 编译数据库、AST、改动模块和受影响的 Clang 静态分析 |
-| 扩大回归 | `./hacktion native --all-tests` 或 `./hacktion check` | 按输出记录实际覆盖的仓库单测、文档或宿主验证 |
+| 完整原生检查 | `./hacktion native` | 五模块编译、宿主测试和 Clang 静态分析。匹配 25G342 系统与 KDK 时再查链接 ABI |
+| Python 单测 | `./hacktion native --all-tests` | 按模块隔离板级、平台、Kext 与工具链单测，核对发现和实跑 ID，列明跳过项 |
+| 仓库回归 | `./hacktion check` | 板级验证和旧栈宿主测试。独立于原生检查 |
 
 独立进程验证 Metal ABI、编译、批回放和媒体工厂，无需 `sudo`、`kmutil` 或重启。只有在隔离启动并核对目标双 Kext、插件与硬件后，才验证普通应用自动发现、GPU 完成与像素、WindowServer 合成、睡醒恢复。媒体冷启动单独验收，不预热 Metal。宿主测试与 CI 均不能替代实机结果。
 
 `./hacktion test --changed` 按其宿主测试清单选例。`./hacktion build` 和 `./hacktion run` 对应旧栈构建和插件注入。历史 P0 日志及旧实现仅供只读对照。不得把旧命令的成功当作原生门禁通过。
 
-按需用 Gortex 查调用图、`qmd` 查板级资料、`ghidra-cli` 或 `ipsw` 对照 `KDK_26.7.3_25G342.kdk`。避免反复全仓重建或无差别重建 AuxKC。
+按需用 `ipsw class-dump` / `ipsw dyld` 解析本机 `25G342` 共享缓存（`Metal`、`AppleIntelICLGraphicsMTLDriver`、`AppleGVA`、`VideoToolbox`），用 `llvm-objdump` / `nm` / `ghidra-cli` 对照 `KDK_26.7.3_25G342.kdk`，用 Mesa `brw` 与 `gen125.xml` 批解码器核验 GPU 指令包，用 `qmd` 查板级资料，仓内直接用 `rg`、`ast-grep` 与 Clang `compile_commands.json` 定位。避免反复全仓重建或无差别重建 AuxKC。
+
+### 原生编译环境和增量验证
+
+使用 Python 3.10+、Xcode Metal Toolchain、`ast-grep`、`iasl` 和 `pkg-config`。快速检查无需安装 BRW。下例使用 `uv` 创建本地隔离环境。已有环境可跳过第一行，也可用 Python 的 `venv` 和 `pip` 安装同一份依赖。
+
+```sh
+uv venv --python python3 .devtools/prebuilt/native-compiler
+uv pip sync --python .devtools/prebuilt/native-compiler/bin/python native-metal/scripts/requirements.txt
+./hacktion native
+./hacktion refs compdb --write
+./hacktion native --gate --json
+```
+
+- [BRW 构建工具](../../native-metal/scripts/mesa_brw.py)按提交和补丁摘要选择静态库。`MESA_REPO` 可指定已有的 Mesa Git 对象库。未指定且本机无该提交时，首次构建会获取固定提交。发布和验证模式分开，后者拒绝 `NDEBUG`。Ninja 只在本工作树补建缺失产物。
+- `refs compdb --write` 将板级和原生编译命令合并写入根目录。`--all` 另加旧驱动，标准输出或显式导出到 `/tmp` 只含所选参考条目。两种写入入口共享目录锁，保留独立的临时文件。`--gate` 会拒绝过期数据库。
+- `./hacktion native --profile` 测当前工作树。`HACKTION_NO_CCACHE=1 ./hacktion native` 可独立复核。Clang 分析只接受无诊断的完整 plist，发现问题时重跑文本模式保留定位信息。
+- `native-kext/build` 的写入互斥，使用现有输入的验证可并行读。`NM_STAGE_DIR` 可隔离原生 Metal 探针的输出目录。
+- 可选源码缓存位于 `.devtools/prebuilt/`，不入库。`battery/vsmc.tar.gz` 对应 [VirtualSMC 锁定值](../../matebook14-native/drivers/integrations/dependencies.lock.json)。媒体参考使用 [media-driver 8d86c52](https://github.com/intel/media-driver/tree/8d86c52ce485cf134c6a6da919743273d1e34cdb) 和 [gmmlib 9bb7b2c](https://github.com/intel/gmmlib/tree/9bb7b2c24ce5b1fce3c92c6f8de7e8cf8d8ae9a1)，目录名分别为 `media-driver-8d86c52`、`gmmlib-9bb7b2c`。也可指定 `BATTERY_SDK`、`INTEL_MEDIA_SRC` 和 `INTEL_GMM_SRC`。缺少源码时以实际 `SKIP` 为准。
 
 ## 2. `fastbuild` 共享缓存与构建输出隔离
 

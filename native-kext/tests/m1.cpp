@@ -382,7 +382,8 @@ static kern_return_t method(mach_port_t port,uint32_t sel,const uint64_t *in,uin
         assert(*in==10+d.created && d.opened==2);
         --d.created;
     } else if (sel==7) {
-        assert(d.linked && d.created && !d.notified && d.shmem<2 && *in==4096 && n==1 && *bytes==16);
+        if (!in || n!=1 || !out || !bytes || *bytes!=sizeof(XeShmem)) return kIOReturnBadArgument;
+        assert(d.linked && d.created && !d.notified && d.shmem<2 && *in==4096);
         *static_cast<XeShmem *>(out)={uintptr_t(d.pages[d.shmem]),4096,51+d.shmem};
         ++d.shmem;
     } else {

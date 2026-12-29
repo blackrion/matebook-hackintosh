@@ -19,7 +19,7 @@
 
 1. **遗留 `NVMTLDriver` 是单编译单元（已冻结，待原生 `MTLIOAccelDevice` 替代）**：
    - 唯一主入口是 [`intelxe-mtl/nullmoth/plugin/NVMTLDevice.m`](../../intelxe-mtl/nullmoth/plugin/NVMTLDevice.m)，末尾依次 `#import` 了 `NVMTLDevice_contract.m`、`NVMTLObjects.m`（其内部又 `#import "NVMTLEventSync.m"`）、`NVMTLSparse.m`、`NVMTLForward.m`、`NVMTLLibraryLoad.m`、`NVMTLTile.m`、`NVMTLGL.m`、`NVMTLGLVBlank.m`、`NVMTLFreeWakeup.m`、`NVMTLEmbedded.m`、`NVMTLMetal4.m` 及 `#include "nvmtl_vk.c"`。
-   - 对照历史实现时，`.m` 子文件可能只在主编译单元内解析完整。用 Gortex 查询调用关系，必要时按字面量定位 `#import`、ivar 或日志并核对包含关系。
+   - 对照历史实现或 `.inc` 单编译单元时，子文件在主编译单元内展开。直接用 `rg` / `ast-grep` 定位 `#import` / `#include`、ivar 或符号，并通过 `compile_commands.json` 由真实 Clang 前端核对类型与调用关系。
 2. **旧栈七个大文件，按符号定位**
    - [`intelxe-mtl/kernel/IntelXe/xe_core.cpp`](../../intelxe-mtl/kernel/IntelXe/xe_core.cpp)：GuC 固件加载、PPGTT/GGTT 页表绑定、TLB 失效、命令提交、GT 中断与 `gucPoll` 兜底。
    - [`intelxe-mtl/nullmoth/plugin/nvmtl_vk.c`](../../intelxe-mtl/nullmoth/plugin/nvmtl_vk.c)：Metal → Vulkan（Mesa ANV）命令录制、RenderPass 依赖、Pipeline Cache（`seed.nvpc`）、IOSurface 导入与显存预算。

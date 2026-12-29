@@ -59,6 +59,8 @@ typedef struct {
     bool independent_blend;
     nm_blend targets[4];
     enum { NM_NO_CULL, NM_FRONT, NM_BACK } cull;
+    bool ccw_front, wireframe, depth_clamp;
+    float depth_bias, depth_slope, depth_bias_clamp;
     // Attachment formats belong to the PSO. Depth operations vary per draw.
     bool depth_test, depth_write;
     nm_compare depth_compare;

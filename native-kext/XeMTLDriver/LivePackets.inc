@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Use the compiler's pinned Gen12.5 XML packer, with plain PPGTT addresses.
-#define __gen_user_data void
-#define __gen_address_type uint64_t
-#define __gen_combine_address(data,loc,addr,delta) ((addr)+(delta))
-#include "intel/genxml/gen125_pack.h"
+#include "xe_submit/gen125.h"
 #define XE_EMIT(cmd,...) do { GFX125_##cmd##_pack(NULL,dw,&(struct GFX125_##cmd){GFX125_##cmd##_header, __VA_ARGS__}); dw+=GFX125_##cmd##_length; } while (0)
 // First 24 KiB are owned by nm_encode (including its post-sync writes).
 // Keep an independent GPU dependency word outside that range for engine switches.

@@ -44,12 +44,8 @@ int32_t AVD_CreateAVDAccelerator(avd_table **out, const avd_input *in, avd_info 
     *out = NULL;
     if (!info) return 5;
     memset(info, 0, sizeof *info);
-    // Only the ordinary zero-reserved discovery input has been qualified.
-    // Service array extent and port ownership are unknown. Never read or retain it.
-    const avd_input zero = {0};
-    if (!in || !in->services || !in->mask ||
-        memcmp(in->reserved0, zero.reserved0, sizeof in->reserved0) ||
-        memcmp(in->reserved14, zero.reserved14, sizeof in->reserved14)) return 5;
+    // Service array extent and port ownership are unknown.
+    if (!in || !in->services || !in->mask) return 5;
     instance *s = calloc(1, sizeof *s);
     if (!s) return 7;
     s->presentation = xe_avd_presentation;

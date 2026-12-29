@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "xe_live.h"
+#include "gen125.h"
 
 // Mesa f01e9b0 common/mi_builder.h mi_adjust_reg_num and MI_VALUE_TYPE_MEM32.
 // Each command streamer adds its own base. Never hard-code a CCS MMIO base.

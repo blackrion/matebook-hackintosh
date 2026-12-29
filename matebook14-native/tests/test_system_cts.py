@@ -266,6 +266,29 @@ class SystemCTS(unittest.TestCase):
             v_fail = cts.collect(lambda: cts.video(quick=True))
         self.assertEqual(v_fail["evidence_mode"], "failed")
 
+    def test_direct_video_is_independent_of_metal_and_encoder_success(self):
+        import plistlib
+        exe = Path("/tmp/vt_roundtrip")
+        vector = b"".join(b"\0\0\1" + bytes([n]) for n in (7, 8, 6, 5, 1))
+        cold = dict(bootstrap="direct", status="observed", metal_init_ms=0, metal_device=None, hardware_decode=True)
+        good = dict(cold, frames=24, encode_fps=50, decode_fps=60, first_frame_ms=1,
+                    startup_to_first_frame_ms=2, hardware_encode=True)
+        decoded = dict(cold, frames=1)
+        for encoder, decoder, expected in (
+                (good, decoded, "observed_auto"),
+                (dict(good, osstatus=-12908), decoded, "failed"),
+                (good, dict(decoded, osstatus=-12906), "failed"),
+                (good, dict(decoded, metal_init_ms=2), "failed"),
+                (good, dict(decoded, status="unverified"), "unverified")):
+            results = [subprocess.CompletedProcess([], 0, json.dumps(row)) for row in (encoder, decoder)]
+            with patch.object(cts, "build", return_value=exe), patch.object(Path, "read_bytes", return_value=vector), \
+                 patch.object(cts.subprocess, "run", side_effect=results) as run:
+                report = cts.video_direct()
+            self.assertEqual(report["evidence_mode"], expected)
+            self.assertFalse(report["signoff"])
+            self.assertEqual([c.args[0] for c in run.call_args_list], [[exe, "--json"], [exe, "--decode-only"]])
+            self.assertEqual(set(plistlib.loads(run.call_args.kwargs["input"])), {"sps", "pps", "frame"})
+
     def test_per_capability_invalid_observed_auto_fails(self):
         mutations = [
             ("camera", lambda s: s["peripherals"]["camera"].update(frames_captured=0)),

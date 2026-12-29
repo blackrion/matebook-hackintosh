@@ -1,35 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Read-only MTL table and optional Xe_LPM+ field checks. Never opens a device."""
+"""Read-only Optional Xe_LPM+ field checks. Never opens a device."""
 from pathlib import Path
 import re
 import sys
-
-kernel = Path(__file__).resolve().parents[2] / "intelxe-mtl/kernel/IntelXe"
-source = (kernel / "xe_m1a.h").read_text()
-
-
-def table(name):
-    body = re.search(rf"\b{name}\[\]\s*=\s*\{{([^}}]+)\}}", source)
-    if not body:
-        sys.exit(f"Missing {name}")
-    return [int(word, 0) for word in body[1].split(",") if word.strip()]
-
-
-# Linux xe_mocs.c mtl_mocs_desc, expanded by index, including unused -> 1.
-global_words = table("xeMtlGlobal")
-packed = table("xeMtlL3")
-if len(global_words) != 16 or len(packed) != 8:
-    sys.exit("Unexpected MTL table size")
-for i, control in enumerate(global_words):
-    l3 = (packed[i // 2] >> (16 * (i % 2))) & 0xffff
-    expected = 0 if i == 0 else 0x104 if i == 14 else 0x10c if i in (3, 5, 7, 9) else 0x100
-    if i in (0, 1, 10, 11, 12, 13, 14):
-        expected_l3 = 0xb0  # lookup + WB
-    else:
-        expected_l3 = 0x10 | (0x80 if i < 6 else 0) | (0x40 if i in (4, 5, 8, 9, 15) else 0)
-    if (control, l3) != (expected, expected_l3):
-        sys.exit(f"MTL MOCS[{i}] mismatch GLOBAL={control:#x} L3={l3:#x}")
-print("MTL source table PASS 16/16, cached=1 UC/NoLKUP/GO:Mem=9 (no MMIO readback)")
 
 if len(sys.argv) > 3:
     sys.exit("usage: gt1_truth.py [media-driver [gmmlib]]")
@@ -72,7 +45,7 @@ if len(sys.argv) >= 2:
     print("Xe_LPM+ field positions PASS 25/25, cache bases 4/4")
 if len(sys.argv) == 3:
     from avc_policy import check
-    check(sys.argv[1], sys.argv[2], global_words, packed)
+    check(sys.argv[1], sys.argv[2])
 else:
-    print("Stage 2f policy source checks SKIPPED (need media-driver and gmmlib)")
+    print("AVC policy source checks SKIPPED (need media-driver and gmmlib)")
 print("Level B BLOCKED: DW51 hardware interpretation unverified (raw legacy index vs packed MOCS)")

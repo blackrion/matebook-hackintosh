@@ -164,7 +164,7 @@ def video_evidence(row):
     return "observed_auto", "hardware H.264 round trips observed in both launch orders"
 
 
-def _decoder_control(exe):
+def _decoder_control(exe, *, direct_only=False):
     """No encoder, demuxer or device lookup before the direct decoder call."""
     vector = TOOLS.parents[1] / "intelxe-mtl/videotoolbox/tests/h264/apple-vt.264"
     units = [n for n in re.split(b"\x00\x00\x00?\x01", vector.read_bytes()) if n]
@@ -173,7 +173,10 @@ def _decoder_control(exe):
     packet = plistlib.dumps(dict(sps=units[0], pps=units[1],
                                  frame=len(units[3]).to_bytes(4, "big") + units[3]), fmt=plistlib.FMT_BINARY)
     results = {}
-    for order, flags in (("direct", []), ("metal-first", ["--metal-first"])):
+    orders = [("direct", [])]
+    if not direct_only:
+        orders.append(("metal-first", ["--metal-first"]))
+    for order, flags in orders:
         p = subprocess.run([exe, *flags, "--decode-only"], input=packet, capture_output=True, timeout=20)
         raw = json.loads(p.stdout)
         if not isinstance(raw, dict) or raw.get("bootstrap") != order or p.returncode:
@@ -182,23 +185,47 @@ def _decoder_control(exe):
     return results
 
 
+def _measure_vt(exe, metal_first):
+    try:
+        rc, sample = _run_vt(exe, metal_first=metal_first)
+        return dict(sample, rc=rc)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        return dict(status="unverified", reason=str(exc))
+    except (OSError, ValueError) as exc:
+        return dict(status="failed", reason=str(exc))
+
+
+def video_direct():
+    """Run a hardware round trip and a decoder-only control in separate cold processes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = build("video", tmp)
+        sample = _measure_vt(exe, False)
+        decoder = collect(lambda: _decoder_control(exe, direct_only=True)["direct"])
+    mode, reason = _video_path(sample, "direct")
+    if decoder.get("osstatus") or decoder.get("status") == "failed":
+        decode_mode = "failed"
+    elif decoder.get("evidence_mode") == "unverified" or decoder.get("status") == "unverified":
+        decode_mode = "unverified"
+    elif (decoder.get("status") == "observed" and decoder.get("hardware_decode") is True
+          and type(decoder.get("frames")) is int and decoder["frames"] == 1
+          and decoder.get("metal_device") is None and decoder.get("metal_init_ms") == 0):
+        decode_mode = "observed_auto"
+    else:
+        decode_mode = "failed"
+    priority = ("failed", "unverified", "observed_auto")
+    return _collector("video_direct", "vt_roundtrip", min(mode, decode_mode, key=priority.index),
+                      roundtrip=sample, roundtrip_reason=reason, decoder_only=decoder,
+                      decoder_mode=decode_mode, signoff=False)
+
+
 def video(quick=False):
     with tempfile.TemporaryDirectory() as tmp:
         exe = build("video", tmp)
 
-        def measure(metal_first):
-            try:
-                rc, sample = _run_vt(exe, metal_first=metal_first)
-                return dict(sample, rc=rc)
-            except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-                return dict(status="unverified", reason=str(exc))
-            except (OSError, ValueError) as exc:
-                return dict(status="failed", reason=str(exc))
-
         # Keep the previous top-level Metal metrics for consumers. Run direct first
         # so the probe cannot prime any shared service before ordinary application use.
-        direct = None if quick else measure(False)
-        row = _collector("video", "vt_roundtrip --metal-first", "unverified", **measure(True))
+        direct = None if quick else _measure_vt(exe, False)
+        row = _collector("video", "vt_roundtrip --metal-first", "unverified", **_measure_vt(exe, True))
         if direct is not None:
             row["direct"] = direct
             if direct.get("osstatus") == -12908:
@@ -748,8 +775,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--fast", action="store_true", help="Skip compute and video workloads for a device snapshot")
+    parser.add_argument("--video-direct", action="store_true", help="cold H.264 round trip and independent decode, without Metal startup")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
+    if args.video_direct:
+        if args.quick or args.fast:
+            parser.error("--video-direct cannot be combined with --quick or --fast")
+        result = collect(video_direct)
+        print(json.dumps(dict(video_direct=result), indent=None if args.json else 2))
+        sys.exit({"observed_auto": 0, "failed": 1, "unverified": 2}[result["evidence_mode"]])
     print(json.dumps(dict(system_cts=system_cts(args.quick or args.fast,
                                                 include_compute=not args.fast,
                                                 include_video=not args.fast)),

@@ -42,7 +42,7 @@ jobs:
           FILES=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')
           echo "Changed files:"
           echo "$FILES"
-          if printf '%s\n' "$FILES" | grep -Eq '^(native-(platform|input|media|kext|metal)/|scripts/|hacktion$|matebook14-native/|intelxe-mtl/(firmware|kernel/IntelXe/uapi)/|\.github/(actions|workflows)/)'; then
+          if printf '%s\n' "$FILES" | grep -Eq '^(native-(platform|input|media|kext|metal)/|scripts/|hacktion$|matebook14-native/|intelxe-mtl/firmware/|\.github/(actions|workflows)/)'; then
             echo "native=true" >> "$GITHUB_OUTPUT"
           else
             echo "native=false" >> "$GITHUB_OUTPUT"

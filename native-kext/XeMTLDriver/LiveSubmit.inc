@@ -3,14 +3,16 @@
 - (void)didCompleteWithStartTime:(uint64_t)start endTime:(uint64_t)end error:(NSError *)error;
 @end
 static void xeSync(NSHashTable *resources) {
+    XeFlushSpan flush=xeUserFlusher();
     for (MTLIOAccelResource *r in resources) {
         if ([r isKindOfClass:XeMTLNativeBuffer.class]) {
             XeMTLNativeBuffer *b=(id)r;
             void *base=b.storageMode==MTLStorageModePrivate ? b.virtualAddress:b.contents;
-            if (base) xeFlushLines(base,(unsigned)b.length);
+            if (base) flush(base,(unsigned)b.length);
         } else {
             XeMTLNativeTexture *t=(id)r;
-            if (t.xeBytes) xeFlushLines(t.xeBytes,(unsigned)t.image.memory.bytes);
+            void *base=t.xeBytes;
+            if (base) flush(base,(unsigned)t.image.memory.bytes);
         }
     }
     xeFlushFence();
@@ -50,6 +52,10 @@ static void xeSync(NSHashTable *resources) {
     [e attachments:d];
     return e;
 }
+- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    (void)d; return nil;
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (void)submitArena:(XeMTLNativeBuffer *)arena exec:(XeBatchExec)cmd reads:(NSArray *)reads writes:(NSArray *)writes {
     if (!_held) {
         _held=[NSHashTable hashTableWithOptions:self.retainedReferences ? NSPointerFunctionsStrongMemory:NSPointerFunctionsWeakMemory];

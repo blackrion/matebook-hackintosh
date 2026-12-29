@@ -2,20 +2,24 @@
 # SPDX-License-Identifier: MIT
 """Generate the checkout-local clang database. Never run staging or live scripts."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT/"native-metal/scripts"))
+from mesa_brw import mesa
+
 DB = Path(os.getenv("HACKTION_NATIVE_CDB", ROOT / "compile_commands.json"))
 MODULES = ("native-input", "native-platform", "native-kext", "native-metal", "native-media")
 CPP = (".cpp", ".cc", ".cxx", ".C")
-UAPI = "intelxe-mtl/kernel/IntelXe/uapi"
-M1_AIR_TESTS = {"pipeline_relocation.c", "metal_replay.m", "xe_metal_live_probe.m"}
+M1_AIR_TESTS = {"pipeline_relocation.c", "m1_compile.c", "metal_replay.m", "xe_metal_live_probe.m", "xe_m1_live_probe.c"}
 CACHE = Path(tempfile.gettempdir()) / ("hacktion-cdb-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:16])
 
 
@@ -23,19 +27,23 @@ def output(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
+def source_files(root, suffixes):
+    """Prune generated trees before descending, including local Mesa builds."""
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                if not entry.name.startswith((".", "build")):
+                    yield from source_files(entry.path, suffixes)
+            elif entry.name.endswith(suffixes) and entry.is_file():
+                yield Path(entry.path)
+
+
 def sources():
     for module in MODULES:
-        files = sorted(p.relative_to(ROOT) for p in (ROOT/module).rglob("*")
-                       if p.suffix in (*CPP, ".c", ".m", ".mm") and p.is_file()
-                       and not any(d.startswith((".", "build")) for d in p.relative_to(ROOT).parts[:-1]))
+        files = sorted(p.relative_to(ROOT) for p in source_files(ROOT/module, (*CPP, ".c", ".m", ".mm")))
         if not files:
             raise SystemExit(f"no translation units in {module}")
         yield from files
-
-
-def protocol_c(p):
-    return p.suffix == ".c" and p.parts[:2] in (
-        ("native-media", "vdbox"), ("native-platform", "scheduler"))
 
 
 def kernel(p):
@@ -50,72 +58,75 @@ def system(*dirs):
     return [arg for d in dirs for arg in ("-isystem", str(d))]
 
 
-def mesa():
-    # Mirror stage1_common.sh and compiler.sh, including Meson's ABI defines.
-    patch = ROOT/"native-metal/patches/mesa-f01e9b0.diff"
-    key = "mesa-f01e9b07a91f7e7ab730edfbb383b083f146067b-" + hashlib.sha256(patch.read_bytes()).hexdigest()[:12]
-    candidates = [(Path("/tmp/mesa-brw-src"), Path("/tmp/mesa-brw-build"))]
-    for base in (Path("/tmp/native-metal-proto")/key, ROOT/"native-kext/build"/key):
-        candidates.extend((base/"src", base/k) for k in ("build-release", "build-validate"))
-    for src, build in candidates:
-        db = build/"compile_commands.json"
-        if db.exists() and (src/"include").is_dir() and (build/"src/intel/genxml/gen125_pack.h").exists():
-            cmd = next(e["command"] for e in json.loads(db.read_text()) if e["file"].endswith("/nir_builder.c"))
-            flags = [a for a in shlex.split(cmd) if a.startswith("-D")]
-            flags += system(src/"include")
-            for d in "src src/compiler src/compiler/nir src/intel src/intel/compiler src/intel/compiler/gen src/intel/compiler/brw src/intel/genxml".split():
-                flags += system(build/d, src/d)
-            return src, flags
-    return candidates[0][0], []
+def publish(path, data):
+    """Keep unchanged inputs stable and never expose a partially written file."""
+    if path.is_file() and path.read_bytes() == data:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+    os.replace(f.name, path)
 
 
-def prepare(common, src, modules):
+def guc_header(common, check):
+    relative = Path("intelxe-mtl/firmware/mtl_guc_70.bin")
+    if "XE_GUC_CSS" in os.environ:
+        firmware = Path(os.environ["XE_GUC_CSS"])
+        if not firmware.is_file():
+            raise SystemExit(f"missing XE_GUC_CSS: {firmware}")
+    else:
+        firmware = ROOT/relative if (ROOT/relative).is_file() else common/relative
+        if not firmware.is_file():
+            return None
+    data = firmware.read_bytes()
+    manifest = (ROOT/relative.parent/"probe-guc.sha256").read_text()
+    expected, = [line.split()[0] for line in manifest.splitlines() if "i915/mtl_guc_70.bin" in line]
+    if len(data) != 320320 or hashlib.sha256(data).hexdigest() != expected:
+        raise SystemExit("invalid GuC CSS")
+    header = CACHE/"mtl_css.inc"
+    content = b"\n".join((",".join(map(str, data[i:i+32])) + ",").encode() for i in range(0, len(data), 32))
+    if check:
+        if not header.is_file() or header.read_bytes() != content:
+            raise SystemExit("stale GuC header: run scripts/gen_native_cdb.py")
+    else:
+        CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        publish(header, content)
+    return header
+
+
+def prepare(src, modules):
     """Materialize real generated headers outside read-only module trees."""
     CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    firmware = Path(os.getenv("XE_GUC_CSS", ROOT/"intelxe-mtl/firmware/mtl_guc_70.bin"))
-    if not firmware.exists() and "XE_GUC_CSS" not in os.environ:
-        firmware = common/"intelxe-mtl/firmware/mtl_guc_70.bin"
-    if "native-kext" in modules and firmware.exists():
-        data = firmware.read_bytes()
-        manifest = (ROOT/"intelxe-mtl/firmware/probe-guc.sha256").read_text()
-        expected, = [l.split()[0] for l in manifest.splitlines() if "i915/mtl_guc_70.bin" in l]
-        if len(data) != 320320 or hashlib.sha256(data).hexdigest() != expected:
-            raise SystemExit("invalid GuC CSS")
-        (CACHE/"XeGraphics/hw").mkdir(parents=True, exist_ok=True)
-        (CACHE/"build").mkdir(exist_ok=True)
-        (CACHE/"build/mtl_css.inc").write_text("\n".join(",".join(map(str, data[i:i+32])) + "," for i in range(0,len(data),32)))
     if "native-media" in modules:
-        (CACHE/"mos_utilities.h").touch()
+        publish(CACHE/"mos_utilities.h", b"")
     xml = src/"src/intel/genxml"
     if "native-media" in modules and (xml/"gen_pack_header.py").exists():
         for name, extra in (("gen125_pack.h", []), ("pack.h", ["--include-symbols", "MFX_PIPE_BUF_ADDR_STATE,MEMORYADDRESSATTRIBUTES,HEVC_ARBITRATION_PRIORITY"])):
             data = subprocess.check_output(["python3", "-B", xml/"gen_pack_header.py", "--engines", "video", "--pack", *extra, xml/"gen125.xml"])
-            (CACHE/name).write_bytes(data)
+            publish(CACHE/name, data)
     if "native-kext" not in modules:
         return
     if subprocess.run(["xcrun", "-sdk", "macosx", "metal", "--version"], capture_output=True).returncode == 0:
         def metallib(name):
             source = ROOT/"native-metal/tests"/(name+".metal")
-            air, lib = CACHE/(name+".air"), CACHE/(name+".metallib")
-            subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", source, "-o", air], check=True)
-            subprocess.run(["xcrun", "-sdk", "macosx", "metallib", air, "-o", lib], check=True)
-            return subprocess.check_output(["xxd", "-i"], input=lib.read_bytes())
+            with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+                air, lib = Path(tmp)/"shader.air", Path(tmp)/"shader.metallib"
+                subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", source, "-o", air], check=True)
+                subprocess.run(["xcrun", "-sdk", "macosx", "metallib", air, "-o", lib], check=True)
+                return subprocess.check_output(["xxd", "-i"], input=lib.read_bytes())
 
-        (CACHE/"resolve.inc").write_bytes(metallib("msaa4x"))
-        # Mirror native-kext/scripts/compiler.sh without staging a bundle or requiring a KDK.
-        (CACHE/"m1_air.inc").write_bytes(
+        publish(CACHE/"m1_air.inc",
             b"static const unsigned char m1_vector[]={\n" + metallib("vec_add") +
             b"};\nstatic const unsigned char m1_triangle[]={\n" + metallib("tri_render") + b"};\n")
 
 
-def flags(p, sdk, resource, src, includes):
+def flags(p, sdk, resource, src, includes, *, guc=None):
     module, folder = p.parts[:2]
     args = ["-arch", "x86_64", "-Wall", "-Wextra", "-Werror", "-O2"]
     if p.suffix in (*CPP, ".mm"):
         args += ["-std=c++17"]
     if p.suffix in (".m", ".mm"):
         args += ["-fobjc-arc"]
-    elif p.suffix == ".c" and p.name not in ("handshake.c", "va_factory.c"):
+    elif p.suffix == ".c" and p.name != "va_factory.c":
         args += ["-std=c11"]
     if module == "native-platform" and folder == "flmh-trim":
         args += ["-DFLMH_NATIVE_ALLOW_START=1"]
@@ -127,29 +138,23 @@ def flags(p, sdk, resource, src, includes):
         if module == "native-input":
             args += ["-DFLMH_INPUT_ALLOW_START=1", "-DFLMH_KBD_ALLOW_START=1"]
         if module == "native-kext":
-            enabled = int((CACHE/"build/mtl_css.inc").exists() or (ROOT/module/"build/mtl_css.inc").exists())
+            enabled = int(guc is not None)
             args += [f"-DXE_ALLOW_LIVE_HW_START={enabled}"]
             if p.stem == folder:
                 args += ["-mno-omit-leaf-frame-pointer", "-DXE_VA_VERIFIED=0"] if enabled else ["-momit-leaf-frame-pointer"]
             if enabled and p.name == "Provider.cpp":
-                args += ["-I" + str(CACHE/"XeGraphics/hw")]
+                args += ["-I" + str(guc.parent)]
         return args
     args += ["-isysroot", str(sdk)]
     if module == "native-kext":
         if p.suffix in CPP and p.stem not in ("binding", "scheduler", "surfaces", "dual"):
             args += ["-DXE_ALLOW_LIVE_HW_START=1"]
-        if p.stem in ("XeTransport", "encode_batches", "Quad", "XeMTLDevice", "handshake", "gen4", "pipeline_relocation"):
+        if p.stem in ("encode_batches", "XeMTLDevice", "pipeline_relocation", "m1_compile", "xe_m1_live_probe", "xe_batch_decode"):
             args += ["-Inative-metal", *includes]
         if p.name in M1_AIR_TESTS:
             args += ["-I" + str(CACHE), "-UNDEBUG"]
-        if p.stem in ("XeTransport", "encode_batches", "Quad"):
-            args += system(UAPI)
-        if p.stem == "Quad":
-            args += ["-DNM_HDR"]
-        if p.stem == "XeMTLDevice":
-            args += ["-Inative-kext/build", "-I" + str(CACHE)]
     if module == "native-metal" and folder != "air":
-        args += [*includes, *system(UAPI)]
+        args += includes
     if module == "native-platform" and folder == "scheduler":
         args += ["-pthread"]
     if module == "native-platform" and p.stem == "display_metal":
@@ -158,14 +163,11 @@ def flags(p, sdk, resource, src, includes):
         if p.stem in ("mesa_dw51", "intel_dw51"):
             args = ["-arch", "x86_64", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     "-std=c11" if p.suffix == ".c" else "-std=c++17", "-isysroot", str(sdk)]
-        if folder in ("avd_driver", "xe_media"):
-            args += ["-I" + UAPI]
         if folder == "avd_driver":
             args += ["-g", "-Imatebook14-native/tools/native-bringup/gva-abi"]
-        if p.stem == "c2":
-            args += ["-DXE_C2_BIND_ONLY"]
         if p.stem.startswith("intel_"):
-            base = Path(os.getenv("INTEL_MEDIA_SRC", CACHE))/"media_softlet/agnostic"
+            default = ROOT/".devtools/prebuilt/media-driver-8d86c52"
+            base = Path(os.getenv("INTEL_MEDIA_SRC", default))/"media_softlet/agnostic"
             hw = base/"Xe_M_plus/Xe_LPM_plus/hw"
             args += ["-I" + str(CACHE), *system(base/"common/hw", base/"common/shared/classtrace", hw/"vdbox")]
             if p.stem == "intel_c1":
@@ -187,19 +189,16 @@ def missing_dependency(p, args):
             return "Mesa video genxml"
     if p.name in M1_AIR_TESTS and not (CACHE/"m1_air.inc").is_file():
         return "Metal toolchain (m1_air.inc)"
-    if p.name == "XeMTLDevice.m" and not any((d/"resolve.inc").exists() for d in (CACHE, ROOT/"native-kext/build")):
-        return "Metal toolchain (resolve.inc)"
     if (p.parent.name == "xe_submit" or p.stem in (
-            "XeTransport", "encode_batches", "Quad", "XeMTLDevice", "gen4", "handshake", "pipeline_relocation",
+            "encode_batches", "XeMTLDevice", "pipeline_relocation", "m1_compile", "xe_m1_live_probe", "xe_batch_decode",
             "air_render", "air_to_intel",
-            "dump_3layer", "generic_live", "generic_v3", "generic_v4", "test_fc_corpus", "test_quartzcore_corpus",
-            "test_skylight_corpus", "test_helper_live")) and not any(a.endswith("/src/intel/genxml") for a in args):
+            "dump_3layer", "test_generic", "generic_v3", "generic_v4", "test_fc_corpus", "test_quartzcore_corpus",
+            "test_skylight_corpus")) and not any(a.endswith("/src/intel/genxml") for a in args):
         return "Mesa BRW/NIR headers"
     return None
 
 
-def generate(check=False, fast=False, modules=MODULES):
-    common = Path(output("git", "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+def existing_references(common):
     old = DB if DB.exists() else common/DB.name
     entries = []
     if old.exists():
@@ -213,25 +212,46 @@ def generate(check=False, fast=False, modules=MODULES):
             file = (ROOT/e["directory"]/e["file"]).resolve()
             if file.is_file() and not any(file.is_relative_to(ROOT/m) for m in MODULES):
                 entries.append(e)
-    sdk = Path(output("xcrun", "--show-sdk-path"))
+    return entries
+
+
+def macos_sdk():
+    return Path(output("xcrun", "--show-sdk-path"))
+
+
+def compile_command(p, sdk, resource=None, src=None, includes=(), *, guc=None):
+    cc = "clang++" if p.suffix in (*CPP, ".mm") else "clang"
+    return [cc, *flags(p, sdk, resource, src, includes, guc=guc), "-c", str(p)]
+
+
+def generate(check=False, modules=MODULES, *, references=None):
+    common = Path(output("git", "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+    sdk = macos_sdk()
     resource = Path(output("xcrun", "clang", "-print-resource-dir"))
     src, includes = mesa()
     src = Path(os.getenv("MESA_SRC", src))
-    if not check and not fast:
-        prepare(common, src, modules)
-    for p in sources():
-        cc = "clang++" if p.suffix in (*CPP, ".mm") else "clang"
-        args = flags(p, sdk, resource, src, includes)
-        entries.append(dict(directory=str(ROOT), file=str(p), arguments=[cc, *args, "-c", str(p)]))
-    data = json.dumps(entries, indent=2) + "\n"
-    if check:
-        if not DB.exists() or DB.read_text() != data:
-            raise SystemExit("stale compile_commands.json: run scripts/gen_native_cdb.py")
-    elif not DB.exists() or DB.read_text() != data:
-        with tempfile.NamedTemporaryFile("w", dir=DB.parent, delete=False) as f:
-            f.write(data)
-        os.replace(f.name, DB)
-    print(f"{len(entries)} compile commands ({sum(1 for _ in sources())} native)")
+    guc = guc_header(common, check)
+    if not check:
+        prepare(src, modules)
+    native = [dict(directory=str(ROOT), file=str(p),
+                   arguments=compile_command(p, sdk, resource, src, includes, guc=guc)) for p in sources()]
+
+    # Serialize only the read/merge/replace step, across both workspace writers.
+    # An explicit refs --write always targets the workspace, even in a CI environment.
+    db = DB if references is None else ROOT/"compile_commands.json"
+    lock = os.open(ROOT, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH if check else fcntl.LOCK_EX)
+        entries = (existing_references(common) if references is None else references) + native
+        data = (json.dumps(entries, indent=2) + "\n").encode()
+        if check:
+            if not db.is_file() or db.read_bytes() != data:
+                raise SystemExit("stale compile_commands.json: run scripts/gen_native_cdb.py")
+        else:
+            publish(db, data)
+    finally:
+        os.close(lock)
+    print(f"{len(entries)} compile commands ({len(native)} native)")
     return entries
 
 

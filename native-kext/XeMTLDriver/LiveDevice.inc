@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
+// Compile-time Mach-O protocol conformance is declared in MetalSPI.h and
+// uniquified by libobjc against Metal.framework without runtime patching.
 + (instancetype)allocWithZone:(NSZone *)zone {
-    return xeLiveEnabled() ? [super allocWithZone:zone]:nil;
+    if (!xeLiveEnabled()) return nil;
+    Protocol *spi=objc_getProtocol("MTLDeviceSPI");
+    return spi && class_conformsToProtocol(self,spi) ? [super allocWithZone:zone]:nil;
 }
 + (instancetype)deviceWithAcceleratorPort:(io_service_t)port {
     if (!MACH_PORT_VALID(port)) return nil;
@@ -34,6 +38,46 @@
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set { (void)set; return NO; }
 #pragma clang diagnostic pop
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n==XeSampleCount; }
+- (BOOL)supportsSampleCount:(NSUInteger)n { return [self supportsTextureSampleCount:n]; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+// No private feature profile or optional arithmetic modes have passed validation.
+- (NSUInteger)featureProfile { return 0; }
+- (NSUInteger)halfFPConfig { return 0; }
+- (NSUInteger)singleFPConfig { return 0; }
+- (NSUInteger)doubleFPConfig { return 0; }
+- (BOOL)metalAssertionsEnabled {
+    return [objc_getAssociatedObject(self,@selector(metalAssertionsEnabled)) boolValue];
+}
+- (void)setMetalAssertionsEnabled:(BOOL)enabled {
+    objc_setAssociatedObject(self,@selector(metalAssertionsEnabled),@(enabled),OBJC_ASSOCIATION_RETAIN);
+}
+
+// The current resource path uses direct allocations. Do not manufacture heap,
+// sparse, indirect or function-table objects for unsupported requests.
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)n options:(MTLResourceOptions)options {
+    (void)n; (void)options; return (MTLSizeAndAlign){0,1};
+}
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    (void)descriptor; return (MTLSizeAndAlign){0,1};
+}
+- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor { (void)descriptor; return nil; }
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
+    (void)format; return 0;
+}
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)n {
+    (void)type; (void)format; (void)n; return MTLSizeMake(0,0,0);
+}
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)n sparsePageSize:(MTLSparsePageSize)size {
+    (void)size; return [self sparseTileSizeWithTextureType:type pixelFormat:format sampleCount:n];
+}
+- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d maxCount:(NSUInteger)n options:(MTLResourceOptions)o {
+    (void)d; (void)n; (void)o; return nil;
+}
+- (id)newIndirectComputeCommandEncoderWithBuffer:(id)buffer { (void)buffer; return nil; }
+- (id)newIndirectRenderCommandEncoderWithBuffer:(id)buffer { (void)buffer; return nil; }
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)d {
+    (void)d; return nil;
+}
 - (uint32_t)initialKernelCommandShmemSize { return 0x20000; }
 - (uint32_t)initialSegmentListShmemSize { return 0x20000; }
 - (Class)bufferClass { return XeMTLNativeBuffer.class; }
@@ -84,10 +128,8 @@
     return s ? xeTexture(self,d,s,p):nil;
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
-    if (d.mipFilter!=MTLSamplerMipFilterNotMipmapped) return nil;
-    XeMTLSamplerState *s=(id)xeMakeSampler(d);
-    s.device=(id)self;
-    return s;
+    if (!d || d.mipFilter!=MTLSamplerMipFilterNotMipmapped) return nil;
+    return xeMakeSamplerOnDevice((id)self,d);
 }
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d {
     if (!d || d.depthCompareFunction>MTLCompareFunctionAlways) return nil;
@@ -100,10 +142,7 @@
             (equal && (f.readMask&255)!=255) || f.stencilFailureOperation ||
             f.depthFailureOperation || f.depthStencilPassOperation) return nil;
     }
-    XeLiveDepth *state=[XeLiveDepth new];
-    state.device=(id)self;
-    state.descriptor=d;
-    return state;
+    return [[XeLiveDepth alloc] initWithXeDevice:(id)self descriptor:d];
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
     return xeOwned([XeMTLDevice xeNewLibraryWithData:data error:error],self);

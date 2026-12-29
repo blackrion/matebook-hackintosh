@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "M1Compiler.inc"
 
 static const char *names[]={"handshake","mi","copy","compute","render"};
 static const char *keys[]={"failure","contexts_active","contexts_quarantined","contexts_banned",
@@ -42,20 +43,13 @@ static int runStage(io_service_t service,enum XeStage stage) {
     for (unsigned i=0;i<Scheduled;++i) if (i!=1 && i!=4 && i!=5 && before.values[i]) {
         fprintf(stderr,"Unsafe baseline %s=%lld\n",keys[i],before.values[i]); return 1;
     }
-    kern_return_t kr;
-    const XeNativeTrace *(*lastTrace)(void)=xeNativeLastTrace;
     if (stage>=XeComputeStage) {
-        void *module=dlopen("/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver",RTLD_NOW|RTLD_LOCAL);
-        if (!module) { fprintf(stderr,"%s\n",dlerror()); return 1; }
-        const XeNativeAPI *(*factory)(void)=dlsym(module,"xeNativeAccel");
-        const XeNativeAPI *api=factory ? factory():NULL;
-        lastTrace=dlsym(module,"xeNativeLastTraceV2");
-        if (!lastTrace || !api || api->version!=1 || !api->compile(stage,&work)) {
-            fputs("Xe native AIR compilation failed\n",stderr); return 1;
-        }
-        kr=api->run(service,stage,&work,&out);
-    } else kr=xeNativeRun(service,stage,NULL,&out);
-    const XeNativeTrace *t=lastTrace();
+        if (!loadCompiler("/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver") ||
+            !compileM1(stage,&work)) return 1;
+        printf("compiled %s dwords=%u\n",names[stage],work.count);
+    }
+    kern_return_t kr=xeNativeRun(service,stage,stage>=XeComputeStage ? &work:NULL,&out);
+    const XeNativeTrace *t=xeNativeLastTraceV2();
     printf("stage=%s %.3fms opened=%u queried=%u name=%.64s kr=0x%x ",names[stage],
            (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1e6,out.identity.opened,out.identity.queried,
            out.identity.name,kr);
@@ -95,6 +89,7 @@ static void timeout(int sig) {
     _exit(124);
 }
 int main(int argc,char **argv) {
+    if (argc==3 && !strcmp(argv[1],"--verify-bundle")) return verifyCompiler(argv[2]);
     if (argc!=2 || strncmp(argv[1],"--stage=",8)) return 64;
     const char *arg=argv[1]+8;
     unsigned stage=0;

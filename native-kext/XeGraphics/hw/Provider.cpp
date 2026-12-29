@@ -47,7 +47,7 @@ bool XeAcquireMTL7D55V1(IOService *service, IOService *client, Platform &out) {
     auto p=new Provider;
     if (!p) return false;
     static const uint8_t css[]={
-#include "../../build/mtl_css.inc"
+#include <mtl_css.inc>
     };
     static_assert(sizeof(css)==320320);
     p->owner.boot.diag=out.diag;

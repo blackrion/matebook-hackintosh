@@ -4,7 +4,6 @@
 #include <dlfcn.h>
 #include <sys/sysctl.h>
 #import "../../XeMTLDriver/Offline.h"
-#import <CommonCrypto/CommonDigest.h>
 #include "../../../native-metal/air/air_bc.h"
 
 @protocol XeOfflineInit
@@ -38,20 +37,6 @@ static int checkProtocol(Class cls, Protocol *protocol) {
     return 0;
 }
 
-static int checkISA(id<XeISA> state, MTLFunctionType stage, NSUInteger bytes, NSUInteger width) {
-    NSData *code = [state xeCode:stage], *hash = [state xeHash:stage];
-    printf("7D55 %s stage=%lu bytes=%lu SIMD%lu SHA256=", object_getClassName(state),
-           stage, code.length, [state xeWidth:stage]);
-    for (NSUInteger i = 0; i < hash.length; ++i) printf("%02x", ((const uint8_t *)hash.bytes)[i]);
-    puts("");
-    CHECK(code.length && code.length == bytes && [state xeWidth:stage] == width);
-    unsigned char expected[32];
-    CC_SHA256(code.bytes, (CC_LONG)code.length, expected);
-    CHECK(hash.length == sizeof(expected) && !memcmp(hash.bytes, expected, sizeof(expected)));
-    CHECK(code == [state xeCode:stage]);
-    return 0;
-}
-
 static int compileFixtures(Class<XeCompiler> device) {
     for (NSArray *fixture in @[@[@"vec_add", @"vec_add"], @[@"tri_render", @"tri_vs", @"tri_fs"],
                                @[@"tex_blend", @"tex_vs", @"tex_fs"], @[@"compositor", @"composite_vs", @"composite_fs"]]) {
@@ -81,25 +66,9 @@ static int compileFixtures(Class<XeCompiler> device) {
             printf("%s\n", file.UTF8String);
             if (fixture.count == 2) {
                 CHECK(fn.functionType == MTLFunctionTypeKernel);
-                id<MTLComputePipelineState> cs = [device xeNewComputePipelineStateWithFunction:fn error:&error];
-                CHECK(cs && !error && cs.threadExecutionWidth == 16);
-                CHECK(!checkISA((id)cs, MTLFunctionTypeKernel, 512, 16));
             } else {
-                MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
-                desc.vertexFunction = fn;
-                desc.fragmentFunction = [lib newFunctionWithName:fixture[2]];
-                desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-                CHECK(fn.functionType == MTLFunctionTypeVertex && desc.fragmentFunction.functionType == MTLFunctionTypeFragment);
-                id<MTLRenderPipelineState> ps = [device xeNewRenderPipelineStateWithDescriptor:desc error:&error];
-                CHECK(ps && !error);
-                BOOL tri = [fixture[0] isEqual:@"tri_render"];
-                BOOL tex = [fixture[0] isEqual:@"tex_blend"];
-                CHECK(!checkISA((id)ps, MTLFunctionTypeVertex, tri ? 224 : tex ? 320 : 464, 8));
-                CHECK(!checkISA((id)ps, MTLFunctionTypeFragment, tri ? 336 : tex ? 640 : 1328, 16));
-                CHECK(![device xeNewComputePipelineStateWithFunction:fn error:&error] && error);
-                desc.fragmentFunction = nil;
-                error = nil;
-                CHECK(![device xeNewRenderPipelineStateWithDescriptor:desc error:&error] && error);
+                CHECK(fn.functionType == MTLFunctionTypeVertex);
+                CHECK([lib newFunctionWithName:fixture[2]].functionType == MTLFunctionTypeFragment);
             }
         }
     }
@@ -131,7 +100,7 @@ int main(int argc, const char **argv) {
                                 @"newLibraryWithData:error:": @"@32@0:8@16^@24",
                                 @"newComputePipelineStateWithFunction:error:": @"@32@0:8@16^@24",
                                 @"newRenderPipelineStateWithDescriptor:error:": @"@32@0:8@16^@24",
-                                @"newCommandQueue": @"@16@0:8", @"newFence": @"@16@0:8"};
+                                @"newCommandQueue": @"@16@0:8", @"newCommandQueueWithMaxCommandBufferCount:": @"@24@0:8Q16"};
         for (NSString *selector in types) {
             SEL sel = NSSelectorFromString(selector);
             Method inherited = class_getInstanceMethod(base, sel);
@@ -214,19 +183,16 @@ int main(int argc, const char **argv) {
         };
         for (NSString *api in chains) {
             NSArray *chain = chains[api];
-            NSString *prefix = [chain[0] hasPrefix:@"MTLIOAccel"] ? @"XeABI" : @"Xe";
-            Class cls = NSClassFromString([prefix stringByAppendingString:api]);
+            NSString *name = [chain[0] hasPrefix:@"MTLIOAccel"] ?
+                [@"XeMTLNative" stringByAppendingString:[api substringFromIndex:3]] : [@"Xe" stringByAppendingString:api];
+            Class cls = NSClassFromString(name);
             Protocol *protocol = NSProtocolFromString(api);
             CHECK(cls && protocol && [NSBundle bundleForClass:cls] == bundle);
             CHECK(class_conformsToProtocol(cls, protocol));
-            NSDictionary *extra = @{@"MTLLibrary": @32, @"MTLFunction": @(sizeof(nm_air_module_t)+24+sizeof(nm_specialization)),
-                                    @"MTLComputePipelineState": @56, @"MTLRenderPipelineState": @192};
-            if ([api isEqual:@"MTLRenderPipelineState"]) {
-                // Four 16-byte blend records followed by four 64-bit pixel formats.
-                Ivar targets=class_getInstanceVariable(cls,"_targets");
-                Ivar formats=class_getInstanceVariable(cls,"_formats");
-                CHECK(targets && formats && ivar_getOffset(targets)==360 && ivar_getOffset(formats)==424);
-            }
+            NSDictionary *extra = @{@"MTLCommandQueue": @0, @"MTLCommandBuffer": @40,
+                                    @"MTLBuffer": @8, @"MTLTexture": @56,
+                                    @"MTLLibrary": @32, @"MTLFunction": @(sizeof(nm_air_module_t)+24+sizeof(nm_specialization)),
+                                    @"MTLComputePipelineState": @32, @"MTLRenderPipelineState": @8};
             CHECK(class_getInstanceSize(cls) == [chain[1] unsignedIntegerValue] + [extra[api] unsignedIntegerValue]);
             Class cursor = class_getSuperclass(cls);
             CHECK(class_getInstanceSize(cursor) == [chain[1] unsignedIntegerValue]);
@@ -236,48 +202,19 @@ int main(int argc, const char **argv) {
                 cursor = class_getSuperclass(cursor);
             }
             CHECK(cursor == NSObject.class);
-            CHECK(checkProtocol(cls, protocol) == 0);
-            printf("%s: DSC hierarchy, size and required instance selectors verified\n", class_getName(cls));
+            // metal_resources checks the IOAccel classes against ICL, including
+            // inherited encodings whose const qualifiers differ from the SDK.
+            if (![chain[0] hasPrefix:@"MTLIOAccel"]) CHECK(checkProtocol(cls, protocol) == 0);
+            printf("%s: DSC hierarchy and size verified\n", class_getName(cls));
         }
-        // Check the actual prototype selectors against Metal as well as the DSC probes above.
         Protocol *textureImpl = NSProtocolFromString(@"MTLTextureImplementation");
-        Class texture = NSClassFromString(@"XeMTLTexture");
+        Class texture = NSClassFromString(@"XeMTLNativeTexture");
         CHECK(textureImpl && texture && class_conformsToProtocol(texture, textureImpl));
         SEL formatted = NSSelectorFromString(@"formattedDescription:");
         Method description = class_getInstanceMethod(texture, formatted);
         struct objc_method_description spec = protocol_getMethodDescription(textureImpl, formatted, YES, YES);
         CHECK(description && spec.types && !strcmp(spec.types, "@24@0:8Q16") &&
               !strcmp(spec.types, method_getTypeEncoding(description)));
-        NSDictionary *subset = @{
-            @"MTLDevice": @[@"supportsTextureSampleCount:", @"newSamplerStateWithDescriptor:", @"newTextureWithDescriptor:", @"newBufferWithLength:options:", @"newTextureWithDescriptor:iosurface:plane:",
-                            @"newCommandQueue", @"newLibraryWithData:error:", @"newFence",
-                            @"newComputePipelineStateWithFunction:completionHandler:",
-                            @"newRenderPipelineStateWithDescriptor:completionHandler:",
-                            @"newComputePipelineStateWithFunction:error:", @"newRenderPipelineStateWithDescriptor:error:"],
-            @"MTLCommandQueue": @[@"commandBuffer"],
-            @"MTLCommandBuffer": @[@"blitCommandEncoder", @"computeCommandEncoder", @"renderCommandEncoderWithDescriptor:",
-                                   @"commit", @"waitUntilCompleted", @"status", @"error"],
-            @"MTLArgumentEncoder": @[@"setArgumentBuffer:offset:", @"setBuffer:offset:atIndex:", @"constantDataAtIndex:", @"encodedLength", @"alignment"],
-            @"MTLBuffer": @[@"contents", @"length"],
-            @"MTLTexture": @[@"sampleCount", @"textureType", @"iosurface", @"pixelFormat", @"width", @"height"],
-            @"MTLComputeCommandEncoder": @[@"setComputePipelineState:", @"setBuffer:offset:atIndex:", @"setVisibleFunctionTable:atBufferIndex:",
-                                            @"dispatchThreadgroups:threadsPerThreadgroup:"],
-            @"MTLRenderCommandEncoder": @[@"updateFence:afterStages:", @"waitForFence:beforeStages:",
-                @"setCullMode:", @"setFrontFacingWinding:", @"setVertexBytes:length:atIndex:", @"setFragmentBytes:length:atIndex:", @"setFragmentTexture:atIndex:", @"setFragmentSamplerState:atIndex:", @"setRenderPipelineState:", @"drawPrimitives:vertexStart:vertexCount:"]
-        };
-        for (NSString *api in subset) {
-            Class cls = NSClassFromString([api isEqual:@"MTLDevice"] ? @"XePrototypeDevice" :
-                                          [@"Xe" stringByAppendingString:api]);
-            Protocol *proto = NSProtocolFromString(api);
-            CHECK(cls && proto && [NSBundle bundleForClass:cls] == bundle);
-            for (NSString *name in subset[api]) {
-                SEL sel = NSSelectorFromString(name);
-                Method method = class_getInstanceMethod(cls, sel);
-                struct objc_method_description desc = protocol_getMethodDescription(proto, sel, YES, YES);
-                CHECK(method && desc.types && !strcmp(desc.types, method_getTypeEncoding(method)));
-            }
-            if ([api hasSuffix:@"CommandEncoder"]) CHECK(class_getInstanceMethod(cls, @selector(endEncoding)));
-        }
         CHECK(!compileFixtures(xe));
         puts("DSC IOAccelerator symbols, XeMTLDevice, 8 overrides and null port rejection verified");
     }

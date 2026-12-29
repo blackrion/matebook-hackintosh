@@ -14,8 +14,8 @@
 
 ## 2. 证据来源和参考边界
 
-1. 系统契约先查本机 [25G342 KDK](file:///Library/Developer/KDKs/KDK_26.7.3_25G342.kdk)、Metal.framework 与 ICL 插件。用 `ghidra-headless`、`ghidra-cli` 或 `ipsw macho` 定位单函数和引用。Apple IOGraphics、IOKitUser、XNU、IOHIDFamily 用于核对职责，私有 ABI 逐版本复核。
-2. 硬件先查本地 `qmd` 或 Notion「Hackintosh Research Lab｜黑苹果研究实验室」。Linux Xe 参考 GuC、页表和电源，ThinkBook 125H 对照同 PCI 设备的初始化与翻页。仓内定位优先用 Gortex MCP 查符号和调用链。
+1. **系统契约全表对账（严禁盲猜或撞错后单点打补丁）**：内核虚表与 C++ 布局先查本机 [25G342 KDK](file:///Library/Developer/KDKs/KDK_26.7.3_25G342.kdk)（`llvm-objdump`、`nm`、`otool`、`ghidra-cli`）；用户态私有类、协议（`MTL*SPI`）与方法签名必须用 `ipsw class-dump` / `ipsw dyld` 直接解析本机共享缓存 `/System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64h` 中的 `Metal`、`AppleIntelICLGraphicsMTLDriver`、`AppleGVA`、`VideoToolbox`，在编译期声明协议并由离线门禁自动全表对账，禁止使用 `+load` `class_addProtocol` 等运行时贴标签补丁。Apple IOGraphics、IOKitUser、XNU、IOHIDFamily 用于核对职责，私有 ABI 逐版本复核。
+2. **硬件反汇编、仓内检索与文档纪律**：GPU 着色器 ISA 与硬件批命令通过 Mesa `brw` 反汇编及官方 `gen125.xml` 批解码器（`libintel_decoder`，仅编入宿主离线校验工具，不进上机驱动）精确核验；硬件规范查本地 `qmd` 与 Linux Xe 源码，ThinkBook 125H 对照同 PCI 设备的初始化与翻页。仓内检索与语义检查直接使用 `rg`、`ast-grep` 与基于 `compile_commands.json` 的真实 Clang 前端。模块 `README.md` 仅维护当前有效架构、ABI 真值与命令，禁止追加单次启动流水账或构建工具微基准。
 3. 按[参考项目表](docs/native-macos-roadmap.md#可参考的开源实现)查阅源码。NativeXe 看插件和跨进程表面，PhxNativeMetal 看 UMA 和缓存，RX4Darwin 看桌面与 AVD，UniXNU 看 AIR 前端，Snapintosh 看完成通知。核对来源与许可，其他项目和机型的结果不得替代本机验收。
 
 ## 3. 整机验收与验证入口

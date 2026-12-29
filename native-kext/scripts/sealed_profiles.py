@@ -2,6 +2,9 @@
 """Build kernel constants only from byte-for-byte reviewed 25G342 images."""
 from hashlib import sha256
 from pathlib import Path
+import os
+import sys
+import tempfile
 
 approved = {
     "vector.state": "aec8aa4cf81eb8efe590c27933a431037ee7ae5544d3df501bca7e12887360d5",
@@ -21,4 +24,13 @@ for i, (name, digest) in enumerate(approved.items()):
     out.append(f"static constexpr unsigned char image{i}[] = {{")
     out.extend(",".join(map(str, data[j:j+32])) + "," for j in range(0, len(data), 32))
     out.append("};")
-Path("build/sealed.inc").write_text("\n".join(out) + "\n")
+header = Path("build/sealed.inc")
+content = ("\n".join(out) + "\n").encode()
+if sys.argv[1:] not in ([], ["--check"]):
+    raise SystemExit("usage: sealed_profiles.py [--check]")
+if not header.is_file() or header.read_bytes() != content:
+    if sys.argv[1:]:
+        raise SystemExit("stale sealed.inc: rebuild with native-kext/scripts/build_offline_fixtures.sh")
+    with tempfile.NamedTemporaryFile(dir=header.parent, delete=False) as stream:
+        stream.write(content)
+    os.replace(stream.name, header)

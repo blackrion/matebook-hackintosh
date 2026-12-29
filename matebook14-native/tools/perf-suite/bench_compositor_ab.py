@@ -126,12 +126,7 @@ def system_stats(samples):
     if not a.get("kern.bootsessionuuid") or a["kern.bootsessionuuid"] != b.get("kern.bootsessionuuid"):
         raise ValueError("cannot compare counters across unknown or different boots")
     delta = diff_counters(parse_counters(a), parse_counters(b))
-    # A due and the matching miss can straddle a sample boundary. Preserve
-    # both counts, suppress impossible percentages and use joined rows above.
-    timing = delta["display_120hz"]
-    invalid = [k for k, v in timing.items() if k.endswith("_pct") and v is not None and not 0 <= v <= 100]
-    for key in invalid:
-        timing[key] = None
+    invalid = delta["display_120hz"].get("counter_window_skew", [])
     initial, final = boost(a), boost(b)
     changes = {k: final[k]-initial[k] if k in initial and k in final and final[k] >= initial[k] else None
                for k in BOOST_COUNTERS}

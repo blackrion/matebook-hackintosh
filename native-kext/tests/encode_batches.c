@@ -1,10 +1,38 @@
 // SPDX-License-Identifier: MIT
-// Exercise the transport's actual packers before optional MMIO timing instrumentation.
-// No device discovery, queue creation or GPU submission.
-#define XE_ENCODER_FIXTURES
-#include "../XeMTLDriver/XeTransport.c"
+// Offline M1 packet and state images for the sealed profiles and host tests.
+#include "xe_submit/generic_encoder.h"
+#define NM_TWO_LAYERS
+#include "xe_submit/render_batch.h"
+#include "xe_submit/compute_batch.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+enum { XeBase=0xfe0000, XeData=0x6000, XeDepth=0x20000, XeRT=0xe0000, XePlane=256*256*4 };
+static uint64_t address(unsigned index) { return BASE + RT + (index << 24); }
+
+#define EMIT(cmd, ...) do { struct GFX125_##cmd packet = { GFX125_##cmd##_header, __VA_ARGS__ }; \
+    GFX125_##cmd##_pack(NULL,dw,&packet); dw += GFX125_##cmd##_length; } while (0)
+static size_t encodeCopy(uint8_t *mem, unsigned rows, bool src, bool dst) {
+    uint32_t *dw = (uint32_t *)mem;
+    // Gen12.5 MTL UC MOCS index 9 starts one bit above the packer's field.
+    EMIT(XY_BLOCK_COPY_BLT, .ColorDepth=XY_BPP_32_BIT,.DestinationX2=SIDE,.DestinationY2=rows,
+         .SourceBaseAddress=address(0),.DestinationBaseAddress=address(1),
+         .SourceTargetMemory=XY_MEM_SYSTEM,.DestinationTargetMemory=XY_MEM_SYSTEM,
+         .SourceMOCS=9<<1,.DestinationMOCS=9<<1,
+         .SourcePitch=(src ? SIDE : SIDE*4)-1,.DestinationPitch=(dst ? SIDE : SIDE*4)-1,
+         .SourceTiling=src ? XY_TILE_4 : XY_TILE_LINEAR,.DestinationTiling=dst ? XY_TILE_4 : XY_TILE_LINEAR,
+         .SourceSurfaceType=XY_SURFTYPE_2D,.DestinationSurfaceType=XY_SURFTYPE_2D,
+         .SourceSurfaceWidth=SIDE-1,.SourceSurfaceHeight=rows-1,
+         .DestinationSurfaceWidth=SIDE-1,.DestinationSurfaceHeight=rows-1,
+         .SourceHorizontalAlign=HALIGN_128,.DestinationHorizontalAlign=HALIGN_128,
+         .SourceVerticalAlign=VALIGN_4,.DestinationVerticalAlign=VALIGN_4);
+    EMIT(MI_FLUSH_DW,.PostSyncOperation=WriteImmediateData,.DestinationAddressType=DAT_PPGTT,
+         .Address=BASE+SYNC+8,.ImmediateData=POST);
+    EMIT(MI_BATCH_BUFFER_END);
+#undef EMIT
+    return (uint8_t *)dw-mem;
+}
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -93,14 +121,13 @@ int main(void) {
     char err[256]={0};
     CHECK(nm_compile_render(&v,&p,&r) && r.validated && !r.sampled);
     CHECK(nm_compile_air_to_intel_cs(&k,32,&cs,err,sizeof(err)) && cs.validated);
-    XeDraw draw={.width=SIDE,.height=SIDE};
     CHECK(r.vs.base.base.program_size<=4096 && r.fs.base.program_size<=4096 && cs.binary_size<=4096);
     memcpy(image+VS_OFFSET,r.vs_code,r.vs.base.base.program_size);
     memcpy(image+FS_OFFSET,r.fs_code,r.fs.base.program_size);
-    save("build/triangle.dw",encodeDraw(image,&r,false,&draw),"build/triangle.state",3*4096);
+    save("build/triangle.dw",build_batch(image,&r,false,LOCAL,NULL,NULL),"build/triangle.state",3*4096);
     memcpy(image+VS_OFFSET,cs.binary,cs.binary_size);
     save("build/vector.dw",emit_compute_batch((uint32_t *)image,&cs,BASE+VS_OFFSET,
-        address(0,false,RT),address(1,false,RT),address(2,false,RT),BASE+SYNC+8,128,1,0),"build/vector.state",4096);
+        address(0),address(1),address(2),BASE+SYNC+8,128,1,0),"build/vector.state",4096);
     save("build/copy.dw",encodeCopy(image,SIDE,false,true),NULL,0);
     save("build/linear.dw",encodeCopy(image,32,true,false),NULL,0);
     save("build/tiled.dw",encodeCopy(image,128,true,true),NULL,0);

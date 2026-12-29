@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+# Mesa BRW generation only. Keep these tools outside the macOS runtime.
+Mako==1.4.3
+MarkupSafe==3.0.4
+meson==1.11.2
+ninja==1.13.2
+packaging==26.4
+ply==3.11
+PyYAML==6.0.5

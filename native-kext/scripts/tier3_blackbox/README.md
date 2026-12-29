@@ -3,7 +3,11 @@
 此目录仅提供模板。LaunchDaemon 以 root 运行一次，脚本位置由 plist 的
 `ProgramArguments` 指定。脚本及父目录须由 root 控制。模板未安装，也没有安装命令。
 采集目录为实验系统的 `/Users/Shared/tier3-diag`，首次创建为 root:admin 0750。
-已有目录权限不符、符号链接或同一启动 UUID 重复执行时会拒绝写入。
+黑匣子和 M1 探针可复用同一启动 UUID 目录，已有目录必须由 root:admin 持有且权限为 0750。拒绝符号链接。每个采样子目录只创建一次，不覆盖历史输出。
+
+完成四轮开机取样后，黑匣子每 3 秒检查一次控制台是否已有普通用户，最多 40 轮。若无人登录就退出，M1 和 Metal 探针无需登录。若检测到稳定登录，在同一启动 UUID 的 `desktop/` 下记录一次 2 秒的 WindowServer 调用栈，每 10 毫秒取样，并在前后记录 CPU 时间、XeGraphics 和 XeFramebuffer 计数。优先看 `sample.status` 和 `WindowServer.sample.txt`，权限拒绝或超时应保留错误，不能用旧启动的 CPU 数字填补。
+
+`m1_probe/05_render.out` 的回读通过只能说明直接渲染命令完成。另查 `06_mtl_device.out` 和后续 Metal 各阶段。登录页能显示、显示模式为 120 Hz、单一测试进程能发现设备，都不能证明 WindowServer 已在硬件上合成桌面。
 
 创建启动 UUID 目录后立即采集 t0s 并 sync。t0s 指守护进程首轮采集时间。首轮启动 3 秒后独立采集 t3s，只抓两个服务、GFX0、dmesg 和 kmutil，避免等待首轮慢探针。前两轮 dmesg 落盘后各自立即 sync。随后按 kern.boottime 计算第 15 秒和第 45 秒。启动过晚时立即补采，
 每轮的 captured.txt 记录实际 Unix 时间。每个探针独立写入 .txt、.err、.status，

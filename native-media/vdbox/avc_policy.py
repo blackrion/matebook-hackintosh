@@ -9,7 +9,7 @@ def require(condition, message):
         raise SystemExit("AVC policy mismatch: " + message)
 
 
-def check(media, gmm, global_words, packed):
+def check(media, gmm):
     lib = Path(gmm) / "Source/GmmLib"
     policy = lib / "CachePolicy/GmmXe_LPGCachePolicy"
     header = policy.with_suffix(".h").read_text()
@@ -37,9 +37,6 @@ def check(media, gmm, global_words, packed):
         key = (lookup, go, "L3_UC", "L4_WB" if l4 else "L4_UC")
         index = min((i for i in table if table[i] == key), default=None)
         require(index == expected, f"{name} index {index}")
-        local = (packed[index // 2] >> (16 * (index % 2))) & 0xffff
-        require(local == (0x10 | go << 6 | lookup << 7) and
-                global_words[index] == (0x100 if l4 else 0x10c), name + " GT1")
         indices[name] = index
 
     src = Path(media) / "media_softlet"

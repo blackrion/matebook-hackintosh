@@ -48,7 +48,7 @@ C2 条件下 0x12 变为 9。Mesa 当前零参考路径用索引 1 左移得到 
 则为表项 9。两份命令描述都未独立定义目标 Index，也没有同配置最终命令捕获。
 PAT3 绑定无法回答此问题，DW3、DW18 的最终资源补丁也待确认。
 
-按 [C3 环境变量](../README.md#phase-c3--7d55-avc-的-dw51-打包复核) 运行
+按[离线校验说明](../README.md)准备 Mesa、media-driver 与 gmmlib 后运行
 `native-media/scripts/verify_c3.sh`。先检查源字段位置、继承和 Gen11 尾部，
-再在 ASan/UBSan 下逐个比较打包器输入 1–127。整批构造与 VT 参考另由
-`verify_stage2l.sh --offline` 复核。全部为软件证据。
+再在 ASan/UBSan 下逐个比较打包器输入 1–127。整批构造由
+`build_stage2_media.sh --offline` 复核。全部为软件证据。

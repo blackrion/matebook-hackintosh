@@ -5,7 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 source native-platform/scripts/native_build.sh
 export PYTHONDONTWRITEBYTECODE=1
-mesa=${MESA_SRC:-/tmp/mesa-brw-src}
+source native-media/scripts/offline_sources.sh
+mesa=$MESA_SRC
 gen=$mesa/src/intel/genxml
 python3 native-media/vdbox/pipe_layout.py "${INTEL_MEDIA_SRC:?set INTEL_MEDIA_SRC}" "$gen"
 agnostic=${INTEL_MEDIA_SRC:?set INTEL_MEDIA_SRC}/media_softlet/agnostic

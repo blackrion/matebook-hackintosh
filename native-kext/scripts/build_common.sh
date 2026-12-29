@@ -20,6 +20,9 @@ jobs_limit=${JOBS:-$cpus}
 if (( jobs_limit > cpus )); then jobs_limit=$cpus; fi
 if (( jobs_limit > 8 )); then jobs_limit=8; fi
 mkdir -p build
+# Bash 3.2 keeps this open across the build and any outstanding writers.
+exec 9<build
+python3 -B -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 job_dir=$(mktemp -d "$PWD/build/jobs.XXXXXXXX")
 pids=()
 drain() {

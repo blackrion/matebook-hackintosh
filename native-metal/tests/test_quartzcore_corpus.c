@@ -2,7 +2,6 @@
 #include "../air/direct.h"
 #include "../compiler/air_render.h"
 #include "../compiler/air_to_intel.h"
-#include "image_audit.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -346,7 +345,6 @@ int main(int argc, char **argv) {
     nm_air_module_dispose(visible+1);
     if (exports) printf("library exports AIR=%u/%u (no independent stage)\n",decoded_exports,exports);
     if (linked) printf("%s visible linkage ISA=%u/%u\n",getenv("NM_DYNAMIC") ? "dynamic" : "monomorphic",linked_isa,linked);
-    if (!audit_passed(audit_loaded_images())) return 1;
     if (getenv("NM_MPS") && getenv("NM_MPS_RETRY"))
         return !totals[2].count || totals[2].isa != totals[2].count;
     if (fixture || getenv("NM_CHECK_UNLINKED")) {

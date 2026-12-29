@@ -74,6 +74,10 @@ static void multitouch() {
     MtAdapter mt(log.sink());
     Gxtp7863Report r{};
     uint64_t t=0;
+    auto update=[&](bool expected=true) {
+        const bool accepted=mt.update(r,++t);
+        assert(accepted==expected);
+    };
     for (unsigned n=1; n<=5; ++n) {
         auto b=packet(n);
         assert(r.decode(b.data()+2,30));
@@ -81,7 +85,7 @@ static void multitouch() {
         r.contacts[0].x=921;
         r.contacts[0].y=544;
         r.click=true;
-        assert(mt.update(r,++t));
+        update();
         auto f=log.frames.back();
         assert(f.count==n && f.touch && f.button && f.scan==65535);
         for (unsigned i=0; i<=n+1; ++i) {
@@ -100,30 +104,33 @@ static void multitouch() {
             r.contacts[j].x=1842;
             r.contacts[j].y=1088;
         }
-        assert(mt.update(r,++t));
+        update();
         f=log.frames.back();
         assert(f.x==32768 && f.y==32768 && f.changes==4);
         for (unsigned j=0; j<n; ++j) assert(f.children[j].changes==4);
         r.scan=65534;
-        assert(!mt.update(r,++t));
+        update(false);
         r.scan=1;
         r.click=false;
         r.contacts[0].confident=false;
-        assert(mt.update(r,++t));
+        update();
         f=log.frames.back();
         assert(!f.button && !f.children[n-1].touch && f.children[n-1].index==1);
         assert(mt.release());
     }
     auto tap=packet(1);
-    assert(r.decode(tap.data()+2,30) && mt.update(r,++t));
+    assert(r.decode(tap.data()+2,30));
+    update();
     tap[3]=1;
-    assert(r.decode(tap.data()+2,30) && mt.update(r,++t));
+    assert(r.decode(tap.data()+2,30));
+    update();
     assert(!log.frames.back().touch && log.frames.back().children[0].changes==3);
     auto five=packet(5);
     assert(r.decode(five.data()+2,30));
-    assert(mt.update(r,++t));
+    update();
     for (auto &c:r.contacts) c.id+=10;
-    assert(mt.update(r,++t) && log.frames.back().count==10);
+    update();
+    assert(log.frames.back().count==10);
     r.contacts[0].id=16;
     assert(!mt.update(r,t+1));
     assert(mt.expire(t+2499999) && log.frames.back().touch);

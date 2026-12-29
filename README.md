@@ -48,10 +48,14 @@ matebook-hackintosh/
 **新原生模块的离线入口**
 
 ```bash
-./hacktion native --fast          # 源码检查与小型宿主测试
+./hacktion native --fast          # 源码检查和宿主测试，不改编译数据库
+./hacktion native                 # 五模块编译、宿主回放、匹配 KDK 的 ABI 和严格静态分析
 ./hacktion native --gate          # 编译数据库、AST、改动模块与受影响的静态分析
-./hacktion native --all-tests     # 并行运行仓库单元测试
+./hacktion native --all-tests     # 板级、平台、Kext 和工具链 Python 单测
+./hacktion native --profile       # 快速检查、改动验证和编译缓存统计
 ```
+
+首次配置和复验方法见[开发工作流](docs/agents/WORKFLOW.md)。
 
 **当前启动与历史回归工具**
 
@@ -65,7 +69,8 @@ matebook-hackintosh/
 ./hacktion counters               # 当前启动的计数、实际队列深度、保护状态（支持 --json / --save / --diff）
 ./hacktion field --duration 30 --strict  # 当前窗口，失败返回 1，证据不全或干扰返回 2
 ./hacktion field --soak-minutes 60 --interval 60 --duration 55 --strict --out /tmp/hacktion-field.jsonl
-./hacktion status
+./hacktion status                 # graphics_identity 区分驱动加载和窗口服务映射
+./hacktion cts --video-direct     # 两个独立进程验证 H.264 硬件往返和单独解码，不预热 Metal
 ./hacktion drift                  # 只读检查遗留服务、显示与 kext 版本漂移
 ./hacktion edid                   # 核验 eDP 10-bit/色彩链路与 ICC 匹配（支持 --generate-icc）
 

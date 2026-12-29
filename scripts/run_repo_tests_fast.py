@@ -15,6 +15,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+SUITES = ("matebook14-native/tests", "native-platform", "native-kext/tests", "scripts")
 
 
 def cases(suite):
@@ -43,39 +44,48 @@ def worker(module, output):
     counts = dict(passed=result.passed, total=result.testsRun, skipped=len(result.skipped),
                   failed=len(result.failures), errors=len(result.errors),
                   xfail=len(result.expectedFailures), xpass=len(result.unexpectedSuccesses))
-    output.write_text(json.dumps([ids, counts]))
+    output.write_text(json.dumps([ids, counts, [(test.id(), reason) for test, reason in result.skipped]]))
     return int(not result.wasSuccessful())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1))
-    parser.add_argument("-s", "--start-directory", type=Path, default=ROOT/"matebook14-native/tests")
+    parser.add_argument("-s", "--start-directory", type=Path, help="restrict discovery to one test directory")
     parser.add_argument("--worker", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
-    directory = args.start_directory.resolve()
     if args.worker:
-        sys.path.insert(0, str(directory))
+        sys.path.insert(0, str(args.start_directory.resolve()))
         return worker(args.worker[0], Path(args.worker[1]))
     start = time.monotonic()
     modules = defaultdict(list)
-    loader = unittest.TestLoader()
-    for test in cases(loader.discover(str(directory))):
-        modules[type(test).__module__].append(test.id())
-    if loader.errors or not modules:
-        print(*loader.errors or ["No tests discovered"], file=sys.stderr)
-        return 1
+    directories = [args.start_directory.resolve()] if args.start_directory else [ROOT/s for s in SUITES]
+    for directory in directories:
+        loader = unittest.TestLoader()
+        suite = loader.discover(str(directory))
+        if loader.errors or not suite.countTestCases():
+            print(*loader.errors or [f"No tests discovered in {directory}"], file=sys.stderr)
+            return 1
+        if not args.start_directory:
+            print(f"{directory.relative_to(ROOT)}: {suite.countTestCases()} tests", flush=True)
+        for test in cases(suite):
+            modules[directory, type(test).__module__].append(test.id())
+    if not args.start_directory:
+        from gen_native_cdb import DB, generate
+        if not DB.exists():
+            generate()
 
     def run(module):
+        directory, name = module
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)/"result.json"
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
             for key in ("HACKTION_PROBE_CACHE", "HACKTION_TEST_CACHE", "CLANG_MODULE_CACHE_PATH"):
                 env.setdefault(key, str(Path(tmp)/key))
             proc = subprocess.run([sys.executable, "-B", __file__, "-s", str(directory),
-                                   "--worker", module, str(output)], capture_output=True,
+                                   "--worker", name, str(output)], capture_output=True,
                                   text=True, errors="replace", env=env)
             return proc, output.read_text() if output.is_file() else ""
 
@@ -85,7 +95,9 @@ def main():
     with ThreadPoolExecutor(args.jobs) as pool:
         for module, (proc, payload) in zip(order, pool.map(run, order)):
             try:
-                ids, counts = json.loads(payload)
+                ids, counts, skipped = json.loads(payload)
+                for name, reason in skipped:
+                    print(f"SKIP {name}: {reason}")
                 totals.update(counts)
                 mismatch = ids != modules[module] or counts["total"] != len(ids)
             except (ValueError, IndexError, KeyError, TypeError):

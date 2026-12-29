@@ -4,7 +4,7 @@
 #include <unistd.h>
 #include "Segment.h"
 #include "LiveSurface.h"
-#include "../XeGraphics/core/Cache.h"
+#include "TextureTransfer.h"
 
 // 25G342 x86_64. Apple fills this in the buffer/texture initializers. Do not
 // append ICL vendor data or synthesize a GPU address for IOAccelResourceCreate.
@@ -45,6 +45,8 @@ typedef void (^XeFreeBytes)(void *,NSUInteger);
     vidMemSize:(NSUInteger)vid vidMemRowBytes:(NSUInteger)stride args:(XeNewResource *)a argsSize:(unsigned)size;
 - (instancetype)initWithDevice:(id)d descriptor:(MTLTextureDescriptor *)td iosurface:(IOSurfaceRef)s plane:(unsigned)p
     field:(unsigned)f args:(XeNewResource *)a argsSize:(unsigned)size;
+- (instancetype)initWithTexture:(id)t pixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
+    levels:(NSRange)l slices:(NSRange)s swizzle:(MTLTextureSwizzleChannels)sw;
 @end
 static void xeRequire(BOOL ok) {
     if (!ok) [NSException raise:NSInvalidArgumentException format:@"Invalid or unsupported Xe-LPG Metal command"];
@@ -77,13 +79,19 @@ static BOOL xeUsable(MTLIOAccelResource *r) {
     return r && r.resourceRef && r.resourceID && r.gpuAddress && r.gpuAddress<(1ull<<48) &&
         xeResolveABI() && xeInfo(r)->rid==r.resourceID;
 }
-@interface XeMTLNativeBuffer : MTLIOAccelBuffer <MTLBuffer>
+@interface XeMTLNativeBuffer : MTLIOAccelBuffer <MTLBuffer, MTLBufferSPI>
 @property(nonatomic,strong) id surfaceOwner;
 @end
 @implementation XeMTLNativeBuffer
 - (void *)contents {
     if (self.storageMode==MTLStorageModePrivate) return NULL;
     return _surfaceOwner ? IOSurfaceGetBaseAddress((__bridge IOSurfaceRef)_surfaceOwner) : [super contents];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row {
+    (void)d; (void)offset; (void)row; return nil;
+}
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row {
+    (void)d; (void)offset; (void)row; return nil;
 }
 @end
 
@@ -111,15 +119,42 @@ static BOOL xeFits(nm_image im,MTLOrigin o,MTLSize s) {
     return !o.z && s.depth==1 && s.width && s.height && o.x<im.width && o.y<im.height &&
         s.width<=im.width-o.x && s.height<=im.height-o.y;
 }
-@interface XeMTLNativeTexture : MTLIOAccelTexture <MTLTexture>
+@interface XeMTLNativeTexture : MTLIOAccelTexture <MTLTexture, MTLTextureSPI, MTLTextureImplementation>
 @property(nonatomic) nm_image image;
 @property(nonatomic) unsigned pixelBytes;
 @end
 @implementation XeMTLNativeTexture
 - (void *)xeBytes {
+    if (self.parentTexture && [self.parentTexture isKindOfClass:XeMTLNativeTexture.class])
+        return [(XeMTLNativeTexture *)self.parentTexture xeBytes];
     IOSurfaceRef s=self.iosurface;
     if (!s) return self.virtualAddress;
     return IOSurfaceGetPlaneCount(s) ? IOSurfaceGetBaseAddressOfPlane(s,self.iosurfacePlane):IOSurfaceGetBaseAddress(s);
+}
+- (NSUInteger)sparseSurfaceDefaultValue { return 0; }
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type
+    levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)sw {
+    nm_format fmt=NM_BGRA8;
+    if (type!=MTLTextureType2D || levels.location!=0 || levels.length!=1 || slices.location!=0 || slices.length!=1 ||
+        sw.red!=MTLTextureSwizzleRed || sw.green!=MTLTextureSwizzleGreen || sw.blue!=MTLTextureSwizzleBlue ||
+        sw.alpha!=MTLTextureSwizzleAlpha || xePixel(format,&fmt)!=_pixelBytes) return nil;
+    XeMTLNativeTexture *view=[[XeMTLNativeTexture alloc] initWithTexture:self pixelFormat:format
+        textureType:type levels:levels slices:slices swizzle:sw];
+    if (!xeUsable(view)) return nil;
+    nm_image im=_image;
+    im.format=fmt;
+    view.image=im;
+    view.pixelBytes=_pixelBytes;
+    return view;
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type
+    levels:(NSRange)levels slices:(NSRange)slices {
+    return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices
+        swizzle:MTLTextureSwizzleChannelsDefault];
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+    return [self newTextureViewWithPixelFormat:format textureType:self.textureType
+        levels:NSMakeRange(0,1) slices:NSMakeRange(0,1) swizzle:MTLTextureSwizzleChannelsDefault];
 }
 - (void)transfer:(void *)ptr stride:(NSUInteger)stride region:(MTLRegion)r write:(BOOL)write {
     xeRequire(self.storageMode!=MTLStorageModePrivate && ptr && xeFits(_image,r.origin,r.size) &&
@@ -130,19 +165,10 @@ static BOOL xeFits(nm_image im,MTLOrigin o,MTLSize s) {
     @try {
         uint8_t *base=self.xeBytes;
         xeRequire(base!=NULL);
-        if (!write) { xeFlushLines(base,(unsigned)_image.memory.bytes); xeFlushFence(); }
-        for (unsigned row=0;row<r.size.height;row++) {
-            unsigned y=(unsigned)r.origin.y+row;
-            for (unsigned col=0;col<r.size.width;col++) {
-                unsigned x=((unsigned)r.origin.x+col)*_pixelBytes;
-                size_t offset=y*_image.pitch+x;
-                if (_image.tile4) offset=((y/32)*(_image.pitch/128)+x/128)*4096+
-                    ((y%32)/8*2+x%128/64)*512+((y%8)/4*4+x%64/16)*64+y%4*16+x%16;
-                uint8_t *user=(uint8_t *)ptr+row*stride+col*_pixelBytes;
-                if (write) memcpy(base+offset,user,_pixelBytes); else memcpy(user,base+offset,_pixelBytes);
-            }
-        }
-        if (write) { xeFlushLines(base,(unsigned)_image.memory.bytes); xeFlushFence(); }
+        XeTextureRegion region={.xBytes=(unsigned)r.origin.x*_pixelBytes, .y=(unsigned)r.origin.y,
+            .widthBytes=(unsigned)r.size.width*_pixelBytes, .rows=(unsigned)r.size.height,
+            .pitch=_image.pitch, .tile4=_image.tile4};
+        xeTransferRegion(base,region,ptr,stride,write);
     } @finally { if (s) IOSurfaceUnlock(s,flags,NULL); }
 }
 - (void)getBytes:(void *)p bytesPerRow:(NSUInteger)b fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)l {

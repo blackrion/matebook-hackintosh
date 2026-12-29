@@ -68,9 +68,6 @@ static void parallel(void *(*run)(void *)) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    int (*trusted)(const char *) = dlsym(RTLD_DEFAULT, "gpu_bundle_is_path_trusted");
-    assert(trusted && !trusted(argv[1]));
-    printf("gpu_bundle_is_path_trusted=0 %s\n", argv[1]);
     void *h = dlopen(argv[1], RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST);
     assert(h);
     create = dlsym(h, "AVD_CreateAVDAccelerator");
@@ -90,13 +87,9 @@ int main(int argc, char **argv) {
     input.mask = 0;
     assert(create(&a, &input, &info) == 5 && !a);
     input.mask = 1;
-    // The private fixture's opt-in must not select a transport in this image.
-    memcpy(input.reserved0, "VAEX", 4);
-    assert(create(&a, &input, &info) == 5 && !a && !info.capabilities);
-    memset(input.reserved0, 0, sizeof input.reserved0);
+    // Opaque framework fields must not affect ordinary discovery.
+    input.reserved0[0] = 1;
     input.reserved14[sizeof input.reserved14 - 1] = 1;
-    assert(create(&a, &input, &info) == 5 && !a);
-    input.reserved14[sizeof input.reserved14 - 1] = 0;
     assert(!create(&shared, &input, &info));
     test_presentation(shared->private_data);
     parallel(worker);

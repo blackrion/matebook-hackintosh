@@ -99,7 +99,7 @@ runs:
         xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
         python3 -m venv "$RUNNER_TEMP/native-compiler"
         source "$RUNNER_TEMP/native-compiler/bin/activate"
-        python -m pip install meson==1.11.2 ninja Mako==1.4.3 packaging ply==3.11 PyYAML
+        python -m pip install -r native-metal/scripts/requirements.txt
         echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
 
     - name: Cache native BRW compiler
@@ -107,7 +107,7 @@ runs:
       uses: actions/cache@v6
       with:
         path: native-kext/build/mesa-*
-        key: native-brw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native-metal/patches/mesa-f01e9b0.diff', 'native-kext/scripts/compiler.sh', '.github/actions/setup-sdks/action.yml') }}
+        key: native-brw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native-metal/patches/mesa-f01e9b0.diff', 'native-metal/scripts/mesa_brw.py', 'native-metal/scripts/requirements.txt', 'native-kext/scripts/compiler.sh', '.github/actions/setup-sdks/action.yml') }}
 
     - name: Generate and verify native Metal fixtures before analysis
       if: inputs.native-fixtures == 'true'

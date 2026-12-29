@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: MIT
-#include <CoreAudio/CoreAudio.h>
+#include "HAL.h"
 #include <CoreAudio/HostTime.h>
 #include <math.h>
-#include <stdatomic.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <time.h>
-
-typedef AudioObjectPropertyAddress Address;
-#define GLOBAL kAudioObjectPropertyScopeGlobal
 
 typedef struct {
     atomic_uint events;
@@ -18,12 +13,6 @@ typedef struct {
     unsigned samples;
     int running;
 } Observation;
-
-static int get(AudioObjectID id, UInt32 key, UInt32 scope, void *out, UInt32 bytes) {
-    Address a = {key, scope, kAudioObjectPropertyElementMain};
-    UInt32 size = bytes;
-    return !AudioObjectGetPropertyData(id, &a, 0, NULL, &size, out) && size == bytes;
-}
 
 static void frames(AudioObjectID id, UInt32 key, UInt32 scope) {
     UInt32 value;
@@ -97,14 +86,6 @@ static void name_json(AudioDeviceID id) {
     CFRelease(name);
 }
 
-static OSStatus overload(AudioObjectID id, UInt32 n, const Address *a, void *context) {
-    (void)id;
-    for (UInt32 i = 0; i < n; i++)
-        if (a[i].mSelector == kAudioDeviceProcessorOverload)
-            atomic_fetch_add_explicit((atomic_uint *)context, 1, memory_order_relaxed);
-    return noErr;
-}
-
 static void sample(AudioDeviceID id, Observation *o) {
     UInt32 active;
     UInt32 flags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid;
@@ -163,17 +144,16 @@ static void report(AudioDeviceID id, Observation *o) {
 }
 
 int main(void) {
-    Address list = {kAudioHardwarePropertyDevices, GLOBAL, kAudioObjectPropertyElementMain};
     Address event = {kAudioDeviceProcessorOverload, GLOBAL, kAudioObjectPropertyElementMain};
-    UInt32 size;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &list, 0, NULL, &size))
-        return 1;
-    AudioDeviceID *ids = malloc(size);
-    size_t n = size / sizeof *ids;
+    AudioDeviceID *ids;
+    size_t n;
+    if (!copyAudioDevices(&ids, &n)) return 1;
     // Callback storage survives listener removal until process exit.
-    Observation *obs = calloc(n, sizeof *obs);
-    if (n && (!ids || !obs || !get(kAudioObjectSystemObject, list.mSelector, GLOBAL, ids, size)))
+    Observation *obs = n ? calloc(n, sizeof *obs) : NULL;
+    if (n && !obs) {
+        free(ids);
         return 1;
+    }
     for (size_t i = 0; i < n; i++) {
         atomic_init(&obs[i].events, 0);
         obs[i].listener = AudioObjectAddPropertyListener(ids[i], &event, overload, &obs[i].events);

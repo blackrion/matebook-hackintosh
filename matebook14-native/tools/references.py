@@ -237,7 +237,7 @@ def main():
     cdb.add_argument("--all", action="store_true", dest="include_drivers",
                      help="include intelxe-mtl kexts and NVMTLDriver unity TU")
     cdb.add_argument("--write", nargs="?", const=str(ROOT.parent / "compile_commands.json"),
-                     help="atomically write compile_commands.json (default: workspace root)")
+                     help="write board entries to a file, or include native-* when writing the workspace database")
     find = commands.add_parser("find", help="case-sensitive literal search")
     find.add_argument("text")
     find.add_argument("--all", action="store_true", help="also search intelxe-mtl/ sources")
@@ -257,9 +257,14 @@ def main():
         payload = json.dumps(rows, indent=2) + "\n"
         if args.write:
             out_path = Path(args.write).expanduser().resolve()
-            allowed_root = (ROOT.parent / "compile_commands.json").resolve()
+            allowed_root = ROOT.parent / "compile_commands.json"
+            if out_path == allowed_root:
+                sys.path.insert(0, str(ROOT.parent / "scripts"))
+                from gen_native_cdb import generate
+                generate(references=rows)
+                return 0
             tmp_root = Path("/tmp").resolve()
-            if out_path != allowed_root and tmp_root not in out_path.parents and (ROOT.parent / ".devtools").resolve() not in out_path.parents:
+            if tmp_root not in out_path.parents and (ROOT.parent / ".devtools").resolve() not in out_path.parents:
                 parser.error("--write must target workspace compile_commands.json, .devtools/*, or /tmp/*")
             out_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")

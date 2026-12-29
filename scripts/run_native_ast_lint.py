@@ -10,7 +10,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from gen_native_cdb import MODULES, ROOT, kernel
+from gen_native_cdb import MODULES, ROOT, kernel, source_files
 
 RULES = Path(__file__).with_name("native_ast_rules.yml")
 SUFFIXES = (".c", ".cpp", ".h", ".hpp")
@@ -21,12 +21,10 @@ def targets(paths):
     for path in paths:
         if not path.exists():
             raise FileNotFoundError(path)
-        for p in path.rglob("*") if path.is_dir() else [path]:
-            if p.suffix not in SUFFIXES or p.is_symlink() or not p.is_file():
-                continue
-            if any(d.startswith((".", "build")) for d in p.relative_to(path).parts[:-1]):
-                continue
-            files.add(p.absolute())
+        if path.is_dir():
+            files.update(p.absolute() for p in source_files(path, SUFFIXES) if not p.is_symlink())
+        elif path.suffix in SUFFIXES and not path.is_symlink() and path.is_file():
+            files.add(path.absolute())
     return sorted(files)
 
 

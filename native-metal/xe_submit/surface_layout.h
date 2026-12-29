@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "intel/isl/isl.h"
-#include "xe_live.h"
+#include "gen125.h"
 
 #ifndef NM_TEXTURE_SIDE
 #define NM_TEXTURE_SIDE 128

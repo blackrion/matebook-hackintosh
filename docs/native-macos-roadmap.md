@@ -15,8 +15,10 @@
 | 12 月 29 日的日用启动 | `ioreg` 为 `NMXAccel` 和 `NVMTLDriver`，Finder 映射旧插件与 `libvulkan_intel`。系统报告 12 核 16 线程、睡眠禁用 | 这次启动只能用于旧栈对照。不得将其 10-bit、翻页、故障或功耗计数归给新栈 |
 | [XeTier3 冷启动](../native-kext/docs/TIER3_COLD_BOOT_25G342.md) | Boot #9 有桌面、双 GT GuC 与显示事务退休记录。Boot #13 探针握手后在首次 DMA 绑定时 panic | 分别核实显示交接、GPU 命令完成和桌面持续合成。`5609b812`、`9fe652e9` 属 Boot #14 修复候选，仍缺相应实机结论 |
 | [M2A 内核](../native-kext/README.md) | `44185205` 已入 main，提供动态 PPGTT、分引擎队列与 `XeBatchExec` v1。每客户端最多 4096 个资源，32 个 GuC 槽中槽 0 留给显示 | 容量是离线设计上限。实际并发、跨进程隔离、错误回调和硬件恢复未签收 |
-| [M2B 插件](../native-kext/XeMTLDriver/XeMTLDevice.m) | `286f0026` 已合入 `f75d4ca7` 和修复 `e4a5084c`。原生插件与测试原型分包。离线验证覆盖资源生命周期、流水线复用和 7 组 `XeBatchExec` 回放。插件默认关闭 | [进程探针](../native-kext/tests/xe_metal_live_probe.m) 逐项记录显式启用结果。另用 `--default-device` 在无开关的新进程验证系统发现，核实 Family2 硬件完成、像素回读及无旧后端调用 |
+| [M2B 插件](../native-kext/XeMTLDriver/XeMTLDevice.m) | 仅构建单一 `MTLIOAccel*` 生产插件，编译期对齐 25G342 DSC `AppleIntelICLGraphicsMTLDriver` 12 类协议与必选方法，离线覆盖 7 组 `XeBatchExec` 及 `gen125.xml` 批解码。插件默认关闭 | [进程探针](../native-kext/tests/xe_metal_live_probe.m) 逐项记录显式启用结果。另用 `--default-device` 在无开关的新进程验证系统发现，核实 Family2 硬件完成、像素回读及无旧后端调用 |
 | [媒体工厂](../native-media/avd_driver/factory.c)与[整机记录](../native-platform/docs/NATIVE_POWER_SCHED_25G342.md) | 普通 AVD 工厂仍无可用能力表。Boot #6 的原生双输入有 Tier 1 只读记录 | 媒体发现与硬件输出分测。输入须实测手势、松键、睡醒，其他启动单独核对 |
+
+`./hacktion status --json` 的 `graphics_identity` 只标明本次启动观察到的组件。即使返回 `native_mapped`，仍须完成普通应用、GPU 和显示验收。
 
 ## 1. 系统分工
 

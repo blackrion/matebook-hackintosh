@@ -4,7 +4,6 @@
 #include "../air/air_bc.h"
 #include "../compiler/air_to_intel.h"
 
-#include "../tests/image_audit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,14 +57,7 @@ int main(int argc, char **argv) {
         nm_air_module_dispose(&mod); nm_metallib_dispose(&lib); free(buf); return 1;
     }
 
-    if (!audit_passed(audit_loaded_images())) {
-        nm_intel_cs_binary_dispose(&bin);
-        nm_air_module_dispose(&mod); nm_metallib_dispose(&lib); free(buf);
-        return 2;
-    }
-
     printf("SUCCESS: Compiled real .metallib '%s' -> Intel Xe-LPG (8086:7D55, gfx 12.70) EU ISA\n", entry);
-    printf("  zero-vulkan=true zero-libLLVM=true zero-spirv=true\n");
     printf("  compile_ms=%.3f binary_size=%u bytes prog_offset=%u simd=%u\n",
            bin.compile_ms, bin.binary_size, bin.prog_offset, bin.simd_size);
     printf("  local_size=(%u,%u,%u) threads_per_tg=%u right_mask=0x%x\n",

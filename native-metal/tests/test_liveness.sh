@@ -7,6 +7,7 @@ NM_VALIDATE=1
 NM_STAGE_DIR=$(mktemp -d /tmp/native-metal-liveness.XXXXXX)
 trap 'rm -rf "$NM_STAGE_DIR"' EXIT
 source "$(dirname "$0")/../scripts/stage1_common.sh"
+b=$(PYTHONPATH=native-metal/scripts python3 -B -c 'from mesa_brw import locate; print(locate(True))')
 python3 - "$b" "$out" <<'PY'
 import json
 from pathlib import Path

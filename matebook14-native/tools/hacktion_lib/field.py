@@ -28,7 +28,7 @@ for p in (str(TOOLS), str(TOOLS / "perf-suite")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from hacktion_lib.counters import collect_counters, diff_counters
+from hacktion_lib.counters import _format_timing, collect_counters, diff_counters
 from hacktion_lib.paths import _guard_output_path, _resolve_caller_path
 import idle_powermetrics as pm
 
@@ -235,9 +235,12 @@ def evaluate_sample(sample: dict[str, Any]) -> dict[str, Any]:
     for k in ("scan_n", "flip_n"):
         if not _counter(dd.get(k)) or not dd[k]:
             gaps.append(f"missing/reset/empty {k}")
+    if dd.get("counter_window_skew"):
+        gaps.append("display counters span different windows")
     total, miss = _checked_deadlines(dd), dd.get("vbl_miss")
     if total is None:
-        gaps.append("missing/reset/empty desktop deadline counters")
+        if "vbl_miss_pct" not in (dd.get("counter_window_skew") or ()):
+            gaps.append("missing/reset/empty desktop deadline counters")
     elif same_boot and same_pipe:
         if miss * 100 >= total * 2:
             blockers.append(f"desktop vbl_miss {100 * miss / total:.2f}% ({miss}/{total})")
@@ -343,7 +346,7 @@ def format_sample(sample: dict[str, Any]) -> str:
         f"  Diagnostics : boot(panic={sb.get('panic','?')} stall={sb.get('shutdown_stall','?')} hang={sb.get('hang_spin','?')} wscpu={sb.get('ws_cpu','?')} ws_ips={sb.get('ws_ips','?')})"
         f" | 24h(stall={d24.get('shutdown_stall',0)} hang={d24.get('hang_spin',0)} wscpu={d24.get('ws_cpu',0)})"
         f" | 7d(stall={d7.get('shutdown_stall',0)} hang={d7.get('hang_spin',0)} wscpu={d7.get('ws_cpu',0)})",
-        f"  Desktop Δ   : vbl_miss={dd.get('vbl_miss')}/{dd.get('vbl_checked')} ({dd.get('vbl_miss_pct')}%) unchecked={dd.get('vbl_unknown')} steady_miss={dd.get('steady_miss_pct')}%"
+        f"  Desktop Δ   : {_format_timing(dd)}"
         f" depth_mode={after['display_120hz'].get('depth')} effective={after['display_120hz'].get('effective_depth')} gpu_fallback=+{dg.get('fallback_wakeups')} missed_irq=+{dg.get('missed_irq')} WS_RSS={sample['windowserver_rss_mb']}MB",
         f"  Power/Therm : pkg={p.get('p_pkg_mw')}mW temp={p.get('pkg_temp_c')}C fan={p.get('fan0_rpm')}/{p.get('fan1_rpm')}rpm"
         f" pc3-10_advanced={_deep_activity(sample)} psr={c.get('psr_enabled')}(rdy={c.get('psr2_ready')}) fbc={c.get('fbc')}"

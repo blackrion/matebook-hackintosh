@@ -3,6 +3,7 @@
 set -euo pipefail
 NM_VALIDATE=1
 source "$(dirname "$0")/stage1_common.sh"
+b=$(PYTHONPATH=native-metal/scripts python3 -B -c 'from mesa_brw import locate; print(locate(True))')
 p=$(mktemp -d "$out/profile.XXXXXX")
 trap 'rm -rf "$p"' EXIT
 python3 native-metal/scripts/profile_mps.py "$b" "$p"

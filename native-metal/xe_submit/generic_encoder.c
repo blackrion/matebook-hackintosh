@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define NM_GENERIC
 #define GFX_VERx10 125
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "generic_encoder.h"
 #include "compute_batch.h"
 #include "render_setup.h"
@@ -569,10 +573,19 @@ static nm_status render(uint8_t *mem, const nm_pipeline *pipeline, const nm_bind
          .APIMode = APIMODE_D3D, .MinimumPointWidth = 1, .MaximumPointWidth = 1);
     EMIT(3DSTATE_SF, .ViewportTransformEnable = true, .DerefBlockSize = p->urb.deref_block_size,
          .LineWidth = 1, .PointWidth = 1);
+    bool has_bias = b->depth_bias != 0.0f || b->depth_slope != 0.0f || b->depth_bias_clamp != 0.0f;
+    unsigned fill = b->wireframe ? FILL_MODE_WIREFRAME : FILL_MODE_SOLID;
     // Enabling ForceMultisampling here loses partial coverage on 7D55.
-    EMIT(3DSTATE_RASTER, .CullMode = culls[b->cull], .APIMode = DX101, .DXMultisampleRasterizationEnable = p->multisample,
+    EMIT(3DSTATE_RASTER, .CullMode = culls[b->cull], .FrontWinding = b->ccw_front ? CounterClockwise : Clockwise,
+         .FrontFaceFillMode = fill, .BackFaceFillMode = fill,
+         .GlobalDepthOffsetEnableSolid = has_bias && !b->wireframe,
+         .GlobalDepthOffsetEnableWireframe = has_bias && b->wireframe,
+         .GlobalDepthOffsetConstant = b->depth_bias,
+         .GlobalDepthOffsetScale = b->depth_slope,
+         .GlobalDepthOffsetClamp = b->depth_bias_clamp,
+         .APIMode = DX101, .DXMultisampleRasterizationEnable = p->multisample,
          .ForceMultisampling = false, .ScissorRectangleEnable = true,
-         .ViewportZNearClipTestEnable = true, .ViewportZFarClipTestEnable = true);
+         .ViewportZNearClipTestEnable = !b->depth_clamp, .ViewportZFarClipTestEnable = !b->depth_clamp);
     unsigned n=p->fs.num_varying_inputs;
     struct GFX125_3DSTATE_SBE sbe={GFX125_3DSTATE_SBE_header,
         .NumberofSFOutputAttributes=n,.ForceVertexURBEntryReadLength=true,

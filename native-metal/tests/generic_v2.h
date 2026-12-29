@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-static bool verify_four(unsigned rt,const uint32_t *pixels,const float *z) {
-    unsigned bad=0;
-    for (unsigned i=0;i<65536;i++) {
-        unsigned x=i%256,y=i/256;
-        const uint32_t colors[]={0xff204080,0xff80ff20,
-            0xff000000u | ((x>=128)<<16) * 255u | (((x&127)>=64)<<8)*255u | (y>=128)*255u,
-            0xff40ff80};
-        if ((pixels[i]!=colors[rt] || z[tile4_index(x,y)]!=.25f) && bad++<3)
-            fprintf(stderr,"RT%u (%u,%u) %08x want %08x depth %f\n",rt,x,y,pixels[i],colors[rt],z[tile4_index(x,y)]);
-    }
-    printf("RT%u and D32 %u/65536 exact\n",rt,65536-bad);
-    return !bad;
-}
-
 static bool allocator_test(void) {
     nm_va vm={0};
     nm_range a[64],hole;

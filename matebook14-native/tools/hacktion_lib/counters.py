@@ -76,28 +76,32 @@ _DEPTH_COUNTERS = ("promotions", "demotions", "grants", "reuse_waits", "reuse_ti
 
 def _display_rates(row: dict[str, Any]) -> dict[str, Any]:
     """Use the same denominators for cumulative and interval samples."""
-    def pct(count, total):
-        if type(count) is int and type(total) is int and total > 0:
-            return round(count * 100.0 / total, 2)
-        return None
-
     pending, ready, phase, other = (row["steady_" + k] for k in _STEADY_FIELDS)
     # native_mac_gate counts all steady presents. Readiness is independent of phase.
     total = pending + ready if type(pending) is int and type(ready) is int else None
     misses = phase + other if type(phase) is int and type(other) is int else None
     due, nophase = row.get("vbl_due"), row.get("vbl_nophase")
     checked = due + nophase if type(due) is int and type(nophase) is int else None
-    return {
-        # vbl_unknown has no deadline. It contributes to coverage, never to
-        # the denominator for success or failure.
-        "vbl_checked": checked,
-        "vbl_miss_pct": pct(row["vbl_miss"], checked),
-        "vbl_nophase_pct": pct(row["vbl_nophase"], row["vbl_total"]),
-        "steady_total": total,
-        "steady_phase_known": None,  # No per-group phase coverage counter.
-        "steady_phase_miss_pct": pct(phase, total),
-        "steady_miss_pct": pct(misses, total),
+    # A due and its completion can straddle a window. Keep raw counts and
+    # flag inconsistent pairs before rounding, even when they round to 100%.
+    pairs = {
+        "vbl_miss_pct": (row["vbl_miss"], checked),  # Unknown deadlines are not checked.
+        "vbl_nophase_pct": (row["vbl_nophase"], row["vbl_total"]),
+        "steady_phase_miss_pct": (phase, total),
+        "steady_miss_pct": (misses, total),
     }
+    rates = dict(vbl_checked=checked, steady_total=total, steady_phase_known=None)
+    skew = []
+    for key, (count, base) in pairs.items():
+        rates[key] = None
+        if type(count) is int and type(base) is int:
+            if not 0 <= count <= base:
+                skew.append(key)
+            elif base:
+                rates[key] = round(count * 100.0 / base, 2)
+    if skew:
+        rates["counter_window_skew"] = skew
+    return rates
 
 
 def parse_counters(
@@ -422,10 +426,11 @@ def collect_counters() -> dict[str, Any]:
 
 def _format_timing(row: dict[str, Any]) -> str:
     def percent(key):
-        return f"{row[key]}%" if row.get(key) is not None else "n/a"
+        value = row.get(key)
+        return f"{value}%" if type(value) in (float, int) and 0 <= value <= 100 else "n/a"
 
     total = row.get("vbl_checked")
-    text = f"vbl_miss={row['vbl_miss']}/{total if total is not None else 'n/a'} ({percent('vbl_miss_pct')}"
+    text = f"vbl_miss={row.get('vbl_miss', 'n/a')}/{total if total is not None else 'n/a'} ({percent('vbl_miss_pct')}"
     if row.get("vbl_nophase") is not None:
         text += f", nophase={percent('vbl_nophase_pct')}"
     text += ")"
@@ -434,6 +439,8 @@ def _format_timing(row: dict[str, Any]) -> str:
     if row.get("steady_total") is not None and row.get("steady_phase_miss") is not None:
         text += (f" steady_phase_miss={row['steady_phase_miss']}/{row['steady_total']}"
                  f" ({percent('steady_phase_miss_pct')}) steady_miss={percent('steady_miss_pct')}")
+    if row.get("counter_window_skew"):
+        text += " counter_window_skew=" + ",".join(row["counter_window_skew"])
     return text
 
 

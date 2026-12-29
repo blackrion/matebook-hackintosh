@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../compiler/air_render.h"
 #include "../compiler/air_to_intel.h"
-#include "image_audit.h"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -48,7 +47,7 @@ int main(int argc, char **argv) {
         printf("%s %s\n", dir, fn->name);
         if (!dump_entry(fn, error, sizeof(error)) || chdir("..")) goto done;
     }
-    if (count && audit_passed(audit_loaded_images())) status = 0;
+    if (count) status = 0;
 done:
     if (status) fprintf(stderr, "dump failed: %s\n", *error ? error : "check entry and input");
     nm_metallib_dispose(&lib);

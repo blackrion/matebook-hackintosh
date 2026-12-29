@@ -55,6 +55,35 @@ class StatusTelemetry(unittest.TestCase):
                 self.assertTrue(name.startswith("vnode-mismatch" if expected else "verified-vnode"))
                 self.assertEqual(run.call_args.args[0][:2], ["/usr/bin/sudo", "-n"])
 
+    def test_stack_identity_requires_both_kexts_and_matching_windowserver_image(self):
+        uid = "11223344-5566-7788-99AA-BBCCDDEEFF00"
+        def identity(*names, image="unverified (mapping not found)", drift=False):
+            def mapped(paths):
+                return {p: (image, drift) if p.name == "XeMTLDriver" else ("disk-missing", False) for p in paths}
+            with patch.object(status, "_loaded_kexts_fast", return_value=dict.fromkeys(names, ("1", uid))), \
+                 patch.object(status, "_disk_uuid", return_value=uid), patch.object(status, "_windowserver_images", mapped):
+                report = status.graphics_identity(status._collect_driver_uuids())
+            self.assertFalse(report["signoff"])
+            return report["state"]
+        pair = ("XeGraphics", "XeFramebuffer")
+        self.assertEqual(identity(), "installed_only")
+        self.assertEqual(identity("IntelXe"), "legacy")
+        self.assertEqual(identity(*pair), "native_partial")
+        self.assertEqual(identity(*pair, image="unverified (lsof restricted without root)"), "native_partial")
+        self.assertEqual(identity(*pair, image="vnode-mismatch", drift=True), "native_partial")
+        self.assertEqual(identity(*pair, image="verified-vnode (1:1)"), "native_mapped")
+        self.assertEqual(identity(*pair, "NMXAccel", image="verified-vnode (1:1)"), "mixed")
+        self.assertEqual(status.graphics_identity([])["state"], "unverified")
+
+    def test_framebuffer_source_and_legacy_fallback(self):
+        import plistlib
+        xml = plistlib.dumps([{"IOFBCurrentPixelCount": 100}]).decode()
+        with patch.object(status, "_capture", return_value=(0, xml)) as capture:
+            self.assertEqual(status._fb_ioreg_props()["service"], "XeFramebuffer")
+            self.assertEqual(capture.call_count, 1)
+        with patch.object(status, "_capture", side_effect=[(1, ""), (0, xml)]):
+            self.assertEqual(status._fb_ioreg_props()["service"], "IntelXeFramebuffer")
+
     def test_one_batch_preserves_multiline_and_raw_zero(self):
         raw = "\n".join(f"{k}: {v}" for k, v in sample().items())
         with patch.object(status, "_capture", return_value=(0, raw)) as capture:

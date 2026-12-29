@@ -265,6 +265,56 @@ class Blackbox(unittest.TestCase):
         self.assertLess(lines.index("sleep3"), lines.index("t3s dmesg"))
         self.assertLess(lines.index("t3s dmesg"), lines.index("t0s log"))
 
+    def test_probe_created_parent(self):
+        result = subprocess.run(["bash", "-c", r'''
+            source "$1"
+            root=$2; uuid=$3; boot=1000
+            bounded() {
+                case $1 in
+                    mkdir) command mkdir "$2" 2>/dev/null ;;
+                    stat) echo "$owner" ;;
+                    date) echo 1050 ;;
+                    sleep) : ;;
+                    *) return 9 ;;
+                esac
+            }
+            collect() { echo "$1"; }
+            owner=501:admin:750
+            if schedule; then exit 2; fi
+            owner=0:admin:750
+            schedule
+        ''', "test", TOOLS / "collect_boot_diag.sh", self.root, self.boot.name], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), ['0', '3', '15', '45'])
+
+    def test_desktop_capture(self):
+        for logged_in in (False, True):
+            out = self.boot / 'desktop'
+            subprocess.run(["bash", "-c", r'''
+                source "$1"
+                root=$2; uuid=$3; console_uid=$4
+                bounded() {
+                    case $1 in
+                        stat) echo "$console_uid" ;;
+                        sleep|sync) : ;;
+                        mkdir) command mkdir "$2" ;;
+                        pgrep) echo 198 ;;
+                        sample) echo "$*"; return 124 ;;
+                        ps|ioreg) echo "$*" ;;
+                        *) return 9 ;;
+                    esac
+                }
+                desktop
+            ''', "test", TOOLS / "collect_boot_diag.sh", self.root, self.boot.name,
+                '501' if logged_in else '0'], check=True, timeout=5)
+            if not logged_in:
+                self.assertFalse(out.exists())
+                continue
+            self.assertEqual((out/'sample.status').read_text().strip(), '124')
+            for phase in ('before','after'):
+                for probe in ('cpu','XeGraphics','XeFramebuffer'):
+                    self.assertEqual((out/f'{phase}_{probe}.status').read_text().strip(), '0')
+
     def test_panic_before_daemon(self):
         self.boot.rename(self.root / "incomplete")
         (self.reports / "early.panic").touch()

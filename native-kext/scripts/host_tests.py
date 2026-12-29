@@ -31,7 +31,7 @@ def obj(src, opts):
 
 
 def test(name, sources, opts, suffix, args=(), leak=None, io=False):
-    c = name == "ioaccel"
+    c = name in ("ioaccel", "texture_transfer")
     if name=="m1":
         sources=[*sources,"XeMTLDriver/Native.c","XeMTLDriver/IOAccel.c"]
     paths = [obj("tests/"+name+(".c" if c else ".cpp"), opts)]
@@ -51,6 +51,7 @@ if mode in ("full", "fast"):
         args = firmware if suite == "bringup" else panel if suite in ("display", "aux") else []
         test(suite, core, live + asan + ["-fno-omit-frame-pointer"], "tests", args, io=True)
     test("ioaccel", [], asan, "tests", io=True)
+    test("texture_transfer", [], asan, "tests")
 if mode in ("full","fast","m1"):
     test("m1", core, live + asan + ["-fno-omit-frame-pointer"], "tests")
 if mode == "full":

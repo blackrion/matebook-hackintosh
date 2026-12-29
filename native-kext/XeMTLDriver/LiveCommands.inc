@@ -13,14 +13,14 @@
 - (void *)ioAccelResourceList;
 - (void)endCurrentSegment;
 @end
-@interface _MTLCommandEncoder : _MTLObjectWithLabel @end
-@interface MTLIOAccelCommandEncoder : _MTLCommandEncoder
+@interface _MTLCommandEncoder : _MTLObjectWithLabel <MTLCommandEncoder, MTLCommandEncoderSPI> @end
+@interface MTLIOAccelCommandEncoder : _MTLCommandEncoder <MTLCommandEncoder, MTLCommandEncoderSPI>
 - (instancetype)initWithCommandBuffer:(id)cb;
 @end
-@interface MTLIOAccelRenderCommandEncoder : MTLIOAccelCommandEncoder <MTLRenderCommandEncoder>
+@interface MTLIOAccelRenderCommandEncoder : MTLIOAccelCommandEncoder <MTLRenderCommandEncoder, MTLRenderCommandEncoderSPI>
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(MTLRenderPassDescriptor *)d;
 @end
-@interface MTLIOAccelComputeCommandEncoder : MTLIOAccelCommandEncoder <MTLComputeCommandEncoder> @end
+@interface MTLIOAccelComputeCommandEncoder : MTLIOAccelCommandEncoder <MTLComputeCommandEncoder, MTLComputeCommandEncoderSPI> @end
 @interface MTLIOAccelBlitCommandEncoder : MTLIOAccelCommandEncoder <MTLBlitCommandEncoder> @end
 
 // The PSO owns the primary immutable shader. Only an unseen local size needs
@@ -127,12 +127,12 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
     return xeOwned(state,dev);
 }
 
-@interface XeMTLNativeCommandBuffer : MTLIOAccelCommandBuffer <MTLCommandBuffer>
+@interface XeMTLNativeCommandBuffer : MTLIOAccelCommandBuffer <MTLCommandBuffer, MTLCommandBufferSPI>
 - (XeMTLNativeBuffer *)dependencyForEngine:(unsigned)engine;
 - (void)keepDriverBuffer:(id<MTLBuffer>)buffer;
 - (void)submitArena:(XeMTLNativeBuffer *)arena exec:(XeBatchExec)cmd reads:(NSArray *)reads writes:(NSArray *)writes;
 @end
-@interface XeMTLNativeCommandQueue : MTLIOAccelCommandQueue <MTLCommandQueue> @end
+@interface XeMTLNativeCommandQueue : MTLIOAccelCommandQueue <MTLCommandQueue, MTLCommandQueueSPI> @end
 @implementation XeMTLNativeCommandQueue
 - (id<MTLCommandBuffer>)commandBuffer { return [[XeMTLNativeCommandBuffer alloc] initWithQueue:self retainedReferences:YES]; }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [[XeMTLNativeCommandBuffer alloc] initWithQueue:self retainedReferences:NO]; }
@@ -156,33 +156,51 @@ static id xeLivePipeline(id<MTLDevice> dev,id fn,MTLRenderPipelineDescriptor *d,
 @implementation XeLiveSlots {
     NSPointerArray *_slots;
     NSMutableIndexSet *_occupied;
+    NSArray *_snapshot;
+    BOOL _retained;
 }
 - (instancetype)initWithRetainedReferences:(BOOL)retain {
     if ((self=[super init])) {
+        _retained=retain;
         _slots=retain ? [NSPointerArray strongObjectsPointerArray]:[NSPointerArray weakObjectsPointerArray];
         _occupied=[NSMutableIndexSet indexSet];
     }
     return self;
 }
 - (void)bind:(id)resource at:(NSUInteger)slot {
-    if (_slots.count<=slot) {
-        if (!resource) return;
-        _slots.count=slot+1;
+    // Keep the pointer array dense even when only high shader slots are bound.
+    BOOL bound=[_occupied containsIndex:slot];
+    if (!bound && !resource) return;
+    NSUInteger index=[_occupied countOfIndexesInRange:NSMakeRange(0,slot)];
+    void *pointer=(__bridge void *)resource;
+    if (!resource) {
+        [_slots removePointerAtIndex:index];
+        [_occupied removeIndex:slot];
+    } else if (!bound) {
+        [_slots insertPointer:pointer atIndex:index];
+        [_occupied addIndex:slot];
+    } else {
+        if ([_slots pointerAtIndex:index]==pointer) return;
+        [_slots replacePointerAtIndex:index withPointer:pointer];
     }
-    [_slots replacePointerAtIndex:slot withPointer:(__bridge void *)resource];
-    if (resource) [_occupied addIndex:slot]; else [_occupied removeIndex:slot];
+    _snapshot=nil;
 }
-- (void)addObject:(id)resource { [self bind:resource at:_slots.count]; }
-- (void)removeAllObjects { _slots.count=0; [_occupied removeAllIndexes]; }
+- (void)addObject:(id)resource { [self bind:resource at:_occupied.count ? _occupied.lastIndex+1 : 0]; }
+- (void)removeAllObjects { _snapshot=nil; _slots.count=0; [_occupied removeAllIndexes]; }
 - (NSArray *)snapshot {
+    if (_snapshot) return _snapshot;
+    if (!_occupied.count) return @[];
     NSArray *objects=_slots.allObjects;
     xeRequire(objects.count==_occupied.count);
+    // Caching an unretained binding would extend the application's resource lifetime.
+    if (_retained) _snapshot=objects;
     return objects;
 }
 @end
 
 enum { XeAttachmentSlots=6, XeStageBuffers=31, XeIndexSlot=2*XeTextureSlots };
 @interface XeLivePass : NSObject {
+    NSPointerArray *_stageBuffers[3];
 @public
     nm_bindings bindings;
 }
@@ -195,8 +213,13 @@ enum { XeAttachmentSlots=6, XeStageBuffers=31, XeIndexSlot=2*XeTextureSlots };
 @implementation XeLivePass
 - (void)setCb:(XeMTLNativeCommandBuffer *)cb {
     _cb=cb;
-    _reads=[[XeLiveSlots alloc] initWithRetainedReferences:cb.retainedReferences];
-    _writes=[[XeLiveSlots alloc] initWithRetainedReferences:cb.retainedReferences];
+    BOOL ret=cb.retainedReferences;
+    _reads=[[XeLiveSlots alloc] initWithRetainedReferences:ret];
+    _writes=[[XeLiveSlots alloc] initWithRetainedReferences:ret];
+    for (unsigned s=0;s<3;s++) {
+        _stageBuffers[s]=ret ? [NSPointerArray strongObjectsPointerArray]:[NSPointerArray weakObjectsPointerArray];
+        _stageBuffers[s].count=XeStageBuffers;
+    }
 }
 - (NSArray *)currentReads { return [_reads snapshot]; }
 - (NSArray *)currentWrites { return [_writes snapshot]; }
@@ -222,10 +245,17 @@ enum { XeAttachmentSlots=6, XeStageBuffers=31, XeIndexSlot=2*XeTextureSlots };
     [_reads removeAllObjects]; [_writes removeAllObjects];
 }
 - (void)buffer:(id<MTLBuffer>)b offset:(NSUInteger)o slot:(NSUInteger)i stage:(unsigned)s {
-    xeRequire(i<XeStageBuffers && (!b || (o<b.length && b.device==_cb.device)));
+    xeRequire(s<3 && i<XeStageBuffers && (!b || (o<b.length && b.device==_cb.device)));
+    [_stageBuffers[s] replacePointerAtIndex:i withPointer:(__bridge void *)b];
     bindings.stages[s].buffers[i]=b ? (nm_range){b.gpuAddress+o,b.length-o}:(nm_range){0};
     // Conservative for A64 pointer aliases. Draw attachments precede shader resources.
     [_writes bind:b at:XeAttachmentSlots+s*XeStageBuffers+i];
+}
+- (void)bufferOffset:(NSUInteger)o slot:(NSUInteger)i stage:(unsigned)s {
+    xeRequire(s<3 && i<XeStageBuffers);
+    id<MTLBuffer> b=(__bridge id)[_stageBuffers[s] pointerAtIndex:i];
+    xeRequire(b && o<b.length);
+    bindings.stages[s].buffers[i]=(nm_range){b.gpuAddress+o,b.length-o};
 }
 - (void)bytes:(const void *)bytes length:(NSUInteger)n slot:(NSUInteger)i stage:(unsigned)s {
     xeRequire(bytes && n && n<=4096);
@@ -258,10 +288,14 @@ enum { XeAttachmentSlots=6, XeStageBuffers=31, XeIndexSlot=2*XeTextureSlots };
     XeMTLNativeBuffer *arena=(id)[_cb.device newBufferWithLength:XeArenaSize options:0];
     nm_pipeline dispatch;
     xeRequire(arena.contents && nm_rebase_dispatch(&dispatch,p,arena.gpuAddress)==NM_OK);
-    NSArray *all=[self.currentReads arrayByAddingObjectsFromArray:self.currentWrites];
-    NSMutableData *ranges=[NSMutableData dataWithLength:all.count*sizeof(nm_range)];
-    nm_va vm={.base=arena.gpuAddress,.end=1ull<<48,.live=ranges.mutableBytes,.capacity=all.count};
-    for (id r in all) {
+    NSArray *reads=self.currentReads, *writes=self.currentWrites;
+    NSUInteger readCount=reads.count, count=readCount+writes.count;
+    // Stage buffers, compute textures, attachments, render textures and the index slot.
+    nm_range ranges[3*XeStageBuffers+XeTextureSlots+XeAttachmentSlots+XeIndexSlot+1];
+    xeRequire(count<=sizeof(ranges)/sizeof(*ranges));
+    nm_va vm={.base=arena.gpuAddress,.end=1ull<<48,.live=ranges,.capacity=count};
+    for (NSUInteger i=0; i<count; ++i) {
+        id r=i<readCount ? reads[i] : writes[i-readCount];
         nm_range range=[r respondsToSelector:@selector(image)] ? [(XeMTLNativeTexture *)r image].memory :
             (nm_range){[(id<MTLBuffer>)r gpuAddress],[(id<MTLBuffer>)r length]};
         size_t j=vm.count++;

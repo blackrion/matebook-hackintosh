@@ -32,13 +32,20 @@ PYTHON = [sys.executable, "-B", "-Werror"]
 
 
 def source(group, root):
+    license_name = source_metadata(group, root)
+    for name in SCRIPTS[group]:
+        script = root / ("native-" + group) / "scripts" / name
+        subprocess.run(["/bin/bash", "-n", script], check=True, timeout=5)
+    return license_name
+
+
+def source_metadata(group, root):
     folder = root / ("native-" + group)
     readme = (folder/"README.md").read_text()
     require(readme.strip(), "empty README")
     for name in SCRIPTS[group]:
         script = folder/"scripts"/name
         require("SPDX-License-Identifier: MIT" in script.read_text(), "missing MIT tag " + name)
-        subprocess.run(["/bin/bash", "-n", script], check=True, timeout=5)
     license_path = folder/"LICENSE"
     license_text = " ".join(license_path.read_text().split())
     reference = " ".join((HERE/"LICENSE").read_text().splitlines()[4:]).split()

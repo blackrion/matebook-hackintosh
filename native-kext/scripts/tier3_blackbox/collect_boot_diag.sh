@@ -73,12 +73,43 @@ main() {
     [[ ! -L $root && $(bounded stat -f '%u:%Sg:%Lp' "$root") == 0:admin:750 ]] || return 1
     # Darwin inherits the parent directory's group. Allow offline admin reads.
     umask 027
-    schedule
+    schedule || return 1
+    desktop
+}
+
+# The probe daemon can finish before the user session even exists. Sample a
+# single logged-in compositor for two seconds, without changing display policy.
+desktop() {
+    local out=$root/$uuid/desktop owner pid phase i
+    for ((i=0; i<40; ++i)); do
+        owner=$(bounded stat -f %u /dev/console) || return 1
+        if [[ $owner =~ ^[0-9]+$ ]] && ((owner >= 501)); then break; fi
+        bounded sleep 3 || return 1
+    done
+    ((i < 40)) || return 0
+    bounded sleep 3 || return 1
+    [[ $(bounded stat -f %u /dev/console) == "$owner" ]] || return 0
+    pid=$(bounded pgrep -x WindowServer) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    bounded mkdir "$out" || return 1
+    printf '%s\n' "$uuid" >"$out/bootsessionuuid.txt"
+    for phase in before after; do
+        capture "${phase}_cpu" ps -p "$pid" -o pid=,etime=,time=,%cpu=,rss=
+        capture "${phase}_XeGraphics" ioreg -lw0 -r -c XeGraphics
+        capture "${phase}_XeFramebuffer" ioreg -lw0 -r -c XeFramebuffer
+        if [[ $phase == before ]]; then
+            capture sample sample "$pid" 2 10 -file "$out/WindowServer.sample.txt"
+        fi
+    done
+    bounded sync
 }
 
 schedule() {
     local now delay target
-    bounded mkdir "$root/$uuid" || return 1
+    # M1 and the blackbox share the boot UUID. Each owns its own subdirectories.
+    if ! bounded mkdir "$root/$uuid" 2>/dev/null; then
+        [[ -d $root/$uuid && ! -L $root/$uuid && $(bounded stat -f '%u:%Sg:%Lp' "$root/$uuid") == 0:admin:750 ]] || return 1
+    fi
     # Isolate each round's wait. A stalled t0s probe has a 5 s budget,
     # longer than the entire interval we are trying to observe.
     ( collect 0; exit "$?" ) &

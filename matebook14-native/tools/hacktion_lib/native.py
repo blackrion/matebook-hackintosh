@@ -3,6 +3,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+import fcntl
 import json
 import os
 import plistlib
@@ -11,11 +12,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT/"scripts"))
-from gen_native_cdb import MODULES, generate, kernel, missing_dependency, protocol_c
+from gen_native_cdb import MODULES, compile_command, generate, kernel, macos_sdk, missing_dependency, source_files
 
 KDK = Path("/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk")
 PY = [sys.executable, "-B"]
@@ -37,9 +39,15 @@ def affected_modules(paths):
         parts = Path(path).parts
         if not parts:
             continue
-        if path == "native-platform/scripts/native_build.sh":
+        if path in ("native-platform/scripts/native_build.sh", "matebook14-native/tools/references.py"):
             return set(MODULES)
-        if path.startswith("native-metal/") and path.endswith((".h", ".hpp", ".inc", ".metal")):
+        if path.startswith("native-metal/patches/") or path in ("native-metal/scripts/mesa_brw.py",
+                                                                "native-metal/scripts/requirements.txt"):
+            selected.update(("native-kext", "native-media"))
+        if path.startswith("native-metal/") and (
+                path.endswith((".h", ".hpp", ".inc", ".metal")) or
+                path.startswith(("native-metal/air/", "native-metal/compiler/")) or
+                path == "native-metal/xe_submit/generic_encoder.c"):
             selected.add("native-kext")
         if parts[0] in MODULES:
             selected.add(parts[0])
@@ -48,8 +56,6 @@ def affected_modules(paths):
             return set(MODULES)
         elif path.startswith("intelxe-mtl/firmware/"):
             selected.add("native-kext")
-        elif path.startswith("intelxe-mtl/kernel/IntelXe/uapi/"):
-            selected.update(("native-media", "native-metal", "native-kext"))
         elif path.startswith("matebook14-native/tools/native-bringup/gva-abi/"):
             selected.update(("native-media", "native-kext"))
     return selected
@@ -67,35 +73,37 @@ def changed_modules():
 
 
 def check_sources(modules):
-    for mod in modules:
-        for p in (ROOT/mod).rglob("*"):
-            if any(part.startswith((".", "build")) for part in p.relative_to(ROOT).parts[:-1]):
-                continue
-            if p.suffix == ".py":
-                compile(p.read_bytes(), str(p), "exec")
-            elif p.suffix == ".sh":
-                run("bash", "-n", p)
-    run(*PY, "-c", "from scripts.verify_native_all import source, HERE\n"
-        f"for group in {[m[7:] for m in modules]}: source(group, HERE.parent)", cwd=ROOT/"native-platform")
+    def syntax(path):
+        if path.suffix == ".py":
+            compile(path.read_bytes(), str(path), "exec")
+        else:
+            subprocess.run(["/bin/bash", "-n", path], check=True, timeout=5)
+
+    # The platform verifier also checks its required scripts. Check each once here.
+    paths = (p for mod in modules for p in source_files(ROOT/mod, (".py", ".sh")))
+    with ThreadPoolExecutor(4) as pool:
+        results = pool.map(syntax, paths)
+        run(*PY, "-c", "from scripts.verify_native_all import source_metadata, HERE\n"
+            f"for group in {[m[7:] for m in modules]}: source_metadata(group, HERE.parent)", cwd=ROOT/"native-platform")
+        list(results)  # Propagate syntax errors from workers.
 
 
-def host_tests(out, db, fast, compile_one, module, compiler):
-    objects = {}
-
+def host_tests(out, db, fast, submit, module):
     def host(p):
+        if not kernel(p):
+            return submit(p)
         flags = ["-arch", "x86_64", "-Wall", "-Wextra", "-Werror", "-O2", "-std=c++17"]
         if p.parts[0] == "native-kext":
             flags.append("-DXE_ALLOW_LIVE_HW_START=1")
-        return compile_one(p, ["clang++", *flags, "-c", str(p)] if kernel(p) else db[p], "host")
+        return submit(p, ["clang++", *flags, "-c", str(p)], "host")
 
     def test(name, files, frameworks=(), params=()):
         paths = list(map(Path, files))
         if paths[0].parts[0] != module:
             return
-        pending = [p for p in paths if p not in objects]
-        objects.update(zip(pending, compiler.map(host, pending)))
+        objects = [host(p) for p in paths]
         exe = out/name
-        run("clang++", "-arch", "x86_64", *(objects[p] for p in paths),
+        run("clang++", "-arch", "x86_64", *(job.result() for job in objects),
             *(a for f in frameworks for a in ("-framework", f)), "-o", exe)
         run(exe, *params, cwd=out, quiet=True)
         print("PASS", name, flush=True)
@@ -109,13 +117,14 @@ def host_tests(out, db, fast, compile_one, module, compiler):
     test("binding", ["native-kext/tests/binding.cpp", "native-kext/XeGraphics/hw/MTL.cpp",
                      "native-kext/XeGraphics/hw/Hardware.cpp"])
     test("ioaccel", ["native-kext/tests/ioaccel.c", "native-kext/XeMTLDriver/IOAccel.c"], ["IOKit"])
+    test("texture_transfer", ["native-kext/tests/texture_transfer.c"])
     groups = ["test", "test_vecs vecs", "test_dpb dpb", "test_c1 xe_lpm", "test_hcp hevc_hcp",
               "test_encode encode_pak", "test_encode_session encode_session encode_pak", "test_avp_vebox av1_avp vebox",
               "test_pipeline xe_lpm hevc_hcp av1_avp vecs encode_session encode_pak"]
     for group in groups[:1] if fast else groups:
         test(group.split()[0], ["native-media/vdbox/"+n+".c" for n in group.split()])
     if module == "native-metal" and fast:
-        host(Path("native-metal/air/metallib.c"))
+        host(Path("native-metal/air/metallib.c")).result()
         print("PASS native-metal AIR compile")
         return
     if fast:
@@ -231,6 +240,7 @@ def gate(args):
     with redirect_stdout(sys.stderr if args.json else sys.stdout):
         passed = (check("cdb", lambda: run(*PY, "scripts/gen_native_cdb.py", "--check")) and
                   check("ast", lambda: run(*PY, "scripts/run_native_ast_lint.py", "--strict")) and
+                  check("anti_drift", lambda: run(*PY, "scripts/check_anti_drift.py")) and
                   check("changed", changed))
         if passed:
             if analyzed:
@@ -284,20 +294,37 @@ def run_native(args):
         print("Changed:", *sorted(modules), flush=True)
     if not args.codeql:
         run(*PY, "scripts/run_native_ast_lint.py", "--strict")
+        run(*PY, "scripts/check_anti_drift.py")
     verify_modules(args, modules)
 
 
 def verify_modules(args, modules, analyze=True):
-    cache = None if args.codeql else shutil.which("ccache")
+    if args.fast or "native-kext" not in modules:
+        return build_modules(args, modules, analyze)
+    XE_BUILD.mkdir(exist_ok=True)
+    lock = os.open(XE_BUILD, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        if not all((XE_BUILD/name).is_file() for name in ("sealed.inc", "m1_air.inc", *XE_BATCHES)):
+            # The generator owns the exclusive lock. Do not wait for it as a reader.
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            run("bash", "native-kext/scripts/build_offline_fixtures.sh")
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        run(*PY, "scripts/sealed_profiles.py", "--check", cwd=XE_BUILD.parent)
+        return build_modules(args, modules, analyze)
+    finally:
+        os.close(lock)
+
+
+def build_modules(args, modules, analyze):
+    cache = None if args.codeql or os.getenv("HACKTION_NO_CCACHE") == "1" else shutil.which("ccache")
     print("native compiler cache:", cache or "disabled", flush=True)
-    if not args.fast and "native-kext" in modules and not all(
-            (XE_BUILD/name).is_file() for name in ("sealed.inc", "m1_air.inc", *XE_BATCHES)):
-        run("bash", "native-kext/scripts/build_offline_fixtures.sh")
-    db = {Path(e["file"]): e["arguments"] for e in generate(fast=args.fast, modules=modules)
-          if Path(e["file"]).parts[0] in modules}
+    # Smoke tests need only the SDK. No clangd database, firmware or BRW discovery.
+    sdk = macos_sdk() if args.fast else None
+    db = {} if args.fast else {Path(e["file"]): e["arguments"] for e in generate(modules=modules)
+                              if Path(e["file"]).parts[0] in modules}
     if args.changed:
         generate(check=True)
-    eligible = {p.parts[0] for p in db if kernel(p) or protocol_c(p) or p.suffix in (".m", ".mm")}
     with tempfile.TemporaryDirectory(prefix="hacktion-native-") as tmp:
         out = Path(tmp)
 
@@ -306,8 +333,22 @@ def verify_modules(args, modules, analyze=True):
             run(*([cache] if cache else []), *command, "-o", obj)
             return obj
 
+        # Share one future per command for this invocation. Host versions of kernel
+        # sources carry different flags and must never reuse a Kext object.
+        submitted = {}
+        lock = Lock()
+
+        def submit(p, command=None, kind="unit"):
+            if command is None:
+                command = compile_command(p, sdk) if args.fast else db[p]
+            with lock:
+                key = tuple(command)
+                if key not in submitted:
+                    submitted[key] = compiler.submit(compile_one, p, command, kind)
+                return submitted[key]
+
         def platform_tests():
-            run(*PY, "-m", "unittest", "discover", "-s", "native-platform")
+            run(*PY, "scripts/run_repo_tests_fast.py", "-s", "native-platform", "-j", "4")
             run(*PY, "native-platform/acpi/verify_minimal_set.py", quiet=True)
 
         def compile_module(module):
@@ -325,7 +366,7 @@ def verify_modules(args, modules, analyze=True):
                 print(f"::warning::SKIP {count} units requiring {reason}", flush=True)
             if module == "native-kext" and "-DXE_ALLOW_LIVE_HW_START=0" in db[Path("native-kext/XeGraphics/XeGraphics.cpp")]:
                 print("::warning::GuC CSS unavailable, checking disabled Xe startup configuration")
-            pending = [compiler.submit(compile_one, p, db[p]) for p in units]
+            pending = [submit(p) for p in units]
             objects = {p: job.result() for p, job in zip(units, pending)}
             print(f"Compiled {len(objects)} {module} units", flush=True)
             if linked and module in abi_checks:
@@ -340,12 +381,12 @@ def verify_modules(args, modules, analyze=True):
             jobs = []
             if not args.codeql:
                 jobs.append(pool.submit(check_sources, modules))
-                jobs.extend(pool.submit(host_tests, out, db, args.fast, compile_one, m, compiler) for m in modules)
+                jobs.extend(pool.submit(host_tests, out, db, args.fast, submit, m) for m in modules)
                 if not args.fast:
                     if "native-platform" in modules:
                         jobs.append(pool.submit(platform_tests))
-                    if analyze and eligible:
-                        jobs.append(pool.submit(analyze_modules, eligible))
+                    if analyze and modules:
+                        jobs.append(pool.submit(analyze_modules, modules))
                     if linked and modules.intersection(("native-kext", "native-media")):
                         for module in ("native-kext", "native-media", "matebook14-native"):
                             (out/module).mkdir()

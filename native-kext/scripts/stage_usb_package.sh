@@ -35,6 +35,8 @@ python3 -B scripts/check_package.py "$K" "$tmp" "$mode"
 python3 -B abi/25G342/verify.py "$K" "$build" "$tmp"
 bin="$tmp/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"
 source scripts/check_metal.sh
+"$tmp/xe_m1_live_probe" --verify-bundle "$bin"
+XE_MTL_LIVE=0 build/metal_resources "$tmp/XeMTLDriver.bundle"
 echo "25G342 x86_64 · MateBook 14 2024 · 8086:7D55 · START=$mode" >"$tmp/REVIEW.txt"
 mkdir "$tmp/tier3_blackbox"
 cp scripts/tier3_blackbox/{README.md,collect_boot_diag.sh,org.hacktion.tier3diag.plist} "$tmp/tier3_blackbox/"

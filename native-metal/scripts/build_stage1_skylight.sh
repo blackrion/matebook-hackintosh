@@ -11,13 +11,3 @@ audit_stage1 "$out/corpus" corpus-
 xcrun -sdk macosx metal -c native-metal/tests/air_math.metal -o "$out/math.air"
 xcrun -sdk macosx metallib "$out/math.air" -o "$out/math.metallib"
 "$out/corpus" "$out/math.metallib" --fixture
-xcrun -sdk macosx metal -c native-metal/tests/compositor.metal -o "$out/compositor.air"
-xcrun -sdk macosx metallib "$out/compositor.air" -o "$out/compositor.metallib"
-stage_build "${flags[@]}" "${includes[@]}" native-metal/xe_submit/compositor_live.c "${objs[@]}" "${libs[@]}" \
-    -framework IOKit -framework IOSurface -framework CoreFoundation -o "$out/compositor_live"
-"$out/compositor_live" "$out/compositor.metallib" --offline
-if [[ ${1:-} == --offline ]]; then
-    audit_stage1 "$out/compositor_live" compositor-
-    exit 0
-fi
-run_stage1 "$out/compositor_live" "$out/compositor.metallib" compositor-

@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: MIT
-@interface XeMTLSamplerState : NSObject <MTLSamplerState>
-@property(nonatomic,strong) id<MTLDevice> device;
-@property(nonatomic,strong) NSString *label;
+@interface XeMTLSamplerState : _MTLSamplerState <MTLSamplerState, MTLSamplerStateSPI>
+@property(nonatomic,strong) id<MTLDevice> mockDevice;
+@property(nonatomic,copy) NSString *mockLabel;
 @property BOOL linearMip, linear, reflectedOnly;
 @property nm_sampler descriptor;
+- (instancetype)initWithXeDevice:(id<MTLDevice>)dev descriptor:(MTLSamplerDescriptor *)d;
+- (void)setDevice:(id<MTLDevice>)d;
+- (void)setLabel:(NSString *)l;
 @end
 @implementation XeMTLSamplerState
-- (MTLResourceID)gpuResourceID { return (MTLResourceID){}; }
+- (instancetype)initWithXeDevice:(id<MTLDevice>)dev descriptor:(MTLSamplerDescriptor *)d {
+    Class base=objc_getClass("_MTLDevice");
+    if (dev && base && [dev isKindOfClass:base]) return [super initWithDevice:dev samplerDescriptor:d];
+    if ((self=[super init])) { _mockDevice=dev; _mockLabel=[d.label copy]; }
+    return self;
+}
+- (id<MTLDevice>)device { return _mockDevice ?: [super device]; }
+- (NSString *)label { return _mockLabel ?: [super label]; }
+- (void)setDevice:(id<MTLDevice>)d { _mockDevice=d; }
+- (void)setLabel:(NSString *)l { _mockLabel=[l copy]; }
 @end
 static BOOL addressMode(MTLSamplerAddressMode m,enum nm_address *out) {
     switch (m) {
@@ -18,7 +30,7 @@ static BOOL addressMode(MTLSamplerAddressMode m,enum nm_address *out) {
     }
     return YES;
 }
-static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *d) {
+static id<MTLSamplerState> xeMakeSamplerOnDevice(id<MTLDevice> dev,MTLSamplerDescriptor *d) {
     nm_sampler desc={0};
     BOOL linear=d.minFilter==MTLSamplerMinMagFilterLinear;
     BOOL mip=d.mipFilter==MTLSamplerMipFilterLinear;
@@ -37,9 +49,9 @@ static id<MTLSamplerState> xeMakeSampler(MTLSamplerDescriptor *d) {
     }
     BOOL extended=desc.x || desc.y || desc.z || desc.compare;
     if (mip && extended) return nil;
-    XeMTLSamplerState *s=[XeMTLSamplerState new];
+    XeMTLSamplerState *s=[[XeMTLSamplerState alloc] initWithXeDevice:dev descriptor:d];
+    if (!s) return nil;
     s.descriptor=desc;
-    s.label=d.label;
     s.linear=linear;
     s.linearMip=mip;
     s.reflectedOnly=extended || (linear && !mip);

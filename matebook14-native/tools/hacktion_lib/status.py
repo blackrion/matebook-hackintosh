@@ -44,6 +44,9 @@ SAFE_BOOTARG_KV_RES: dict[str, re.Pattern[str]] = {
 _STATUS_SYSCTL_KEYS: tuple[str, ...] = (
     "machdep.cpu.brand_string",
     "hw.memsize",
+    "hw.physicalcpu",
+    "hw.logicalcpu",
+    "hw.activecpu",
     "kern.sched",
     "hw.nperflevels",
     "hw.perflevel0.logicalcpu",
@@ -188,7 +191,9 @@ def _disk_uuid(binary: Path) -> str:
     return m.group(0).upper() if m else "unknown"
 
 
+_NATIVE_KEXTS = ("XeGraphics", "XeFramebuffer", "FLMHPlatformNative", "FLMHTouchpad", "FLMHKeyboard")
 _TRACKED_KEXT_BUNDLES = (
+    *("org.hacktion." + name for name in _NATIVE_KEXTS),
     "io.github.yusufklncc.IntelXe",
     "io.github.yusufklncc.IntelXeFB",
     "com.nullmoth.NMXAccel",
@@ -291,6 +296,8 @@ def _vnode_state(path: Path, mapped_nodes: set[str]) -> tuple[str, bool]:
         st = path.stat()
         disk_node = f"{st.st_dev}:{st.st_ino}"
     except FileNotFoundError:
+        if mapped_nodes:
+            return "vnode-mismatch (mapped image missing on disk)", True
         return "disk-missing", False
     except OSError:
         return "disk-unreadable", False
@@ -303,11 +310,11 @@ def _vnode_state(path: Path, mapped_nodes: set[str]) -> tuple[str, bool]:
 
 def _collect_driver_uuids() -> list[dict[str, Any]]:
     disk_targets = {
-        "IntelXeFB": Path("/Library/Extensions/IntelXeFB.kext/Contents/MacOS/IntelXeFB"),
-        "NMXAccel": Path("/Library/Extensions/NMXAccel.kext/Contents/MacOS/NMXAccel"),
-        "NMXAGDC": Path("/Library/Extensions/NMXAGDC.kext/Contents/MacOS/NMXAGDC"),
+        name: Path(f"/Library/Extensions/{name}.kext/Contents/MacOS/{name}")
+        for name in (*_NATIVE_KEXTS, "IntelXeFB", "NMXAccel", "NMXAGDC")
     }
     user_images = {
+        "XeMTLDriver.bundle": Path("/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver"),
         "NVMTLDriver.bundle": Path("/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"),
         "libvulkan_intel.dylib": Path("/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"),
     }
@@ -318,34 +325,37 @@ def _collect_driver_uuids() -> list[dict[str, Any]]:
         fut_uuids = {name: pool.submit(_disk_uuid, path) for name, path in {**disk_targets, **user_images}.items()}
 
         loaded_map = fut_fast.result()
+        queried = loaded_map is not None
         if loaded_map is None:
-            _, km = _capture(["kmutil", "showloaded"], timeout=10)
+            rc, km = _capture(["kmutil", "showloaded"], timeout=10)
+            queried = False
             loaded_map = {}
-            for line in km.splitlines():
+            for line in km.splitlines() if rc == 0 else ():
                 m = re.search(r"([A-Za-z0-9_.-]+)\s+\(([^)]+)\)\s+(" + UUID_RE.pattern + r")", line)
                 if m:
+                    queried = True
                     bundle_id, ver, uid = m.group(1), m.group(2), m.group(3).upper()
-                    loaded_map[bundle_id.split(".")[-1]] = (ver, uid)
+                    if bundle_id in _TRACKED_KEXT_BUNDLES:
+                        loaded_map[bundle_id.split(".")[-1]] = (ver, uid)
 
         images = fut_ws.result()
         disk_uuids = {name: fut.result() for name, fut in fut_uuids.items()}
 
     platform_name = "FLMHPlatform" if "FLMHPlatform" in loaded_map else "FLMHHybridPM"
     targets = [
+        *((name, binary, "/Library/Extensions") for name, binary in disk_targets.items()),
         ("IntelXe", None, "OC_ESP (boot KC)"),
-        ("IntelXeFB", disk_targets["IntelXeFB"], "/Library/Extensions"),
-        ("NMXAccel", disk_targets["NMXAccel"], "/Library/Extensions"),
-        ("NMXAGDC", disk_targets["NMXAGDC"], "/Library/Extensions"),
         (platform_name, None, "OC_ESP (boot KC)"),
         ("IntelHybridCores", None, "OC_ESP (boot KC)"),
     ]
     rows: list[dict[str, Any]] = []
     for name, disk_path, location in targets:
-        ver, l_uid = loaded_map.get(name, ("not-loaded", "not-loaded"))
+        absent = "not-loaded" if queried else "unverified"
+        ver, l_uid = loaded_map.get(name, (absent, absent))
         d_uid = disk_uuids[name] if disk_path else "efi-managed"
         drift = (
             disk_path is not None
-            and l_uid not in ("not-loaded", "unknown")
+            and name in loaded_map and l_uid != "unknown"
             and d_uid not in ("missing", "unreadable", "unknown")
             and l_uid != d_uid
         )
@@ -353,6 +363,7 @@ def _collect_driver_uuids() -> list[dict[str, Any]]:
             "component": name,
             "location": location,
             "loaded_version": ver,
+            "loaded": name in loaded_map if queried else None,
             "loaded_uuid": l_uid,
             "disk_uuid": d_uid,
             "drift": drift,
@@ -363,22 +374,50 @@ def _collect_driver_uuids() -> list[dict[str, Any]]:
         rows.append({
             "component": name, "location": "/Library/GPUBundles", "process": "WindowServer",
             "loaded_version": "userspace", "loaded_uuid": ws_state, "disk_uuid": disk_uuids[name],
+            "loaded": (True if ws_drift or ws_state.startswith("verified-vnode") else
+                       False if ws_state in ("disk-missing", "unverified (mapping not found)") else None),
             "drift": ws_drift,
         })
     return rows
 
 
+def graphics_identity(drivers):
+    """Describe only observed Kext and WindowServer image identities."""
+    native = {"XeGraphics", "XeFramebuffer", "XeMTLDriver.bundle"}
+    legacy = {"IntelXe", "IntelXeFB", "NMXAccel", "NMXAGDC", "NVMTLDriver.bundle", "libvulkan_intel.dylib"}
+    rows = {d["component"]: d for d in drivers if d["component"] in native | legacy}
+    active = {name for name, row in rows.items() if row.get("loaded") is True}
+    unknown = {name for name in native | legacy if rows.get(name, {}).get("loaded") is None}
+    installed = {name for name in native if UUID_RE.fullmatch(rows.get(name, {}).get("disk_uuid", ""))}
+    if active & native and active & legacy:
+        state = "mixed"
+    elif active & legacy:
+        state = "legacy"
+    elif active & native:
+        complete = (native <= active and not unknown and "XeMTLDriver.bundle" in installed
+                    and not any(rows[name]["drift"] for name in native)
+                    and all(UUID_RE.fullmatch(rows[name]["loaded_uuid"]) for name in ("XeGraphics", "XeFramebuffer")))
+        state = "native_mapped" if complete else "native_partial"
+    else:
+        state = "installed_only" if installed and not unknown else "unverified"
+    return dict(state=state, active=sorted(active), unverified=sorted(unknown),
+                native_on_disk=sorted(installed), signoff=False)
+
+
 def _fb_ioreg_props() -> dict[str, Any]:
-    rc, out = _capture(["ioreg", "-a", "-r", "-c", "IntelXeFramebuffer", "-d", "1"], timeout=8)
-    if rc != 0 or not out.startswith("<?xml"):
+    for service in ("XeFramebuffer", "IntelXeFramebuffer"):
+        rc, out = _capture(["ioreg", "-a", "-r", "-c", service, "-d", "1"], timeout=8)
+        if rc or not out.startswith("<?xml"):
+            continue
+        try:
+            items = plistlib.loads(out.encode("utf-8"))
+        except Exception:
+            continue
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            node = items[0]
+            break
+    else:
         return {}
-    try:
-        items = plistlib.loads(out.encode("utf-8"))
-    except Exception:
-        return {}
-    if not items or not isinstance(items, list):
-        return {}
-    node = items[0]
     keys = (
         "IntelXeFBTile4Scanout",
         "IntelXeFBScanoutVersion",
@@ -388,7 +427,7 @@ def _fb_ioreg_props() -> dict[str, Any]:
         "IOFBCurrentPixelClock",
         "IOFBCurrentPixelCount",
     )
-    return {k: node.get(k) for k in keys if k in node}
+    return {"service": service, **{k: node[k] for k in keys if k in node}}
 
 
 def _daemon_cpu() -> dict[str, float]:
@@ -472,6 +511,8 @@ def collect_status() -> dict[str, Any]:
             "cpu": sc.get("machdep.cpu.brand_string", ""),
             "mem_gb": round(int(sc.get("hw.memsize") or "0") / (1024 ** 3), 1),
             "sched": sc.get("kern.sched", ""),
+            **{kind: int(sc[key]) if sc.get(key, "").isdigit() else None
+               for kind, key in (("physical", "hw.physicalcpu"), ("logical", "hw.logicalcpu"), ("active", "hw.activecpu"))},
             "nperflevels": int(sc.get("hw.nperflevels") or "0"),
             "perf0_logical": int(sc.get("hw.perflevel0.logicalcpu") or "0"),
             "perf1_logical": int(sc.get("hw.perflevel1.logicalcpu") or "0"),
@@ -479,6 +520,7 @@ def collect_status() -> dict[str, Any]:
         },
         "repos": repos,
         "drivers": drivers,
+        "graphics_identity": graphics_identity(drivers),
         "graphics_120hz": {
             "refresh_hz": refresh_hz,
             "fb_props": fb_props,
@@ -514,6 +556,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"Scheduler  : kern.sched={os_info['sched']} | hw.nperflevels={os_info['nperflevels']} "
         f"(P-logical={os_info['perf0_logical']}, E-logical={os_info['perf1_logical']})"
     )
+    print(f"CPU topology: {os_info['physical']} cores, {os_info['logical']} threads, {os_info['active']} active (125H target 14/18)")
+    identity = data["graphics_identity"]
+    print(f"Graphics   : {identity['state']} | observed={', '.join(identity['active']) or 'none'} | identity only")
     ba = os_info["bootargs_policy"]
     print(f"Boot Flags : {' '.join(ba['architectural_flags'])} | amfi_relaxed={ba['amfi_relaxed']}")
 
@@ -541,7 +586,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     g = data["graphics_120hz"]
     print("\n--- 120 Hz Display, FrameTrace, Zero-Copy (E1/E2) & GPU Pacing ---")
-    print(f"  Refresh / Tile4 FB : {g['refresh_hz']} Hz | IntelXeFBTile4Scanout={g['fb_props'].get('IntelXeFBTile4Scanout')}")
+    print(f"  Framebuffer        : {g['fb_props'].get('service', 'unverified')} | {g['refresh_hz']} Hz")
+    print(f"  Legacy counters    : IntelXeFBTile4Scanout={g['fb_props'].get('IntelXeFBTile4Scanout')}")
     print(f"  FrameTrace (R_flip): {g['fb_frame_trace']}")
     print(f"  Wave E1 surfvram   : mode={g['surfvram']} | {g['surfvram_stats']}")
     print(f"  Wave E2 DPT stats  : {g['fb_tile4_stats']}")

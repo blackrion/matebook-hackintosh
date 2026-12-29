@@ -16,23 +16,3 @@ audit_stage1 "$dir/fc_corpus" fc-corpus-
 "$dir/fc_corpus" /System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib \
     /System/Library/Frameworks/{CoreImage,QuartzCore}.framework/Resources/default.metallib \
     /System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/*.framework/Resources/default.metallib
-for name in func_const tex_array; do
-    xcrun -sdk macosx metal -Wall -Wextra -Werror -c "native-metal/tests/$name.metal" -o "$dir/$name.air"
-    xcrun -sdk macosx metallib "$dir/$name.air" -o "$dir/$name.metallib"
-    args=()
-    sources=("native-metal/xe_submit/${name}_live.c")
-    if [[ $name == func_const ]]; then
-        args+=("$dir")
-    else
-        sources+=(native-metal/xe_submit/indirect_live.c)
-    fi
-    stage_build "${flags[@]}" "${includes[@]}" \
-        "${sources[@]}" "${objs[@]}" "${libs[@]}" \
-        -framework IOKit -framework IOSurface -framework CoreFoundation -o "$dir/$name"
-    if [[ ${1:-} == --offline ]]; then
-        audit_stage1 "$dir/$name" "$name-"
-        "$dir/$name" --offline ${args[@]+"${args[@]}"} "$dir/$name.metallib"
-    else
-        run_stage1 "$dir/$name" "$dir/$name.metallib" "$name-" ${args[@]+"${args[@]}"}
-    fi
-done
