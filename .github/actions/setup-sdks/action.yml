@@ -10,6 +10,10 @@ inputs:
     description: Fail if the selected macOS SDK lacks Metal 4 headers (MTL4CommandQueue.h)
     required: false
     default: "false"
+  native-fixtures:
+    description: Compile and verify offline 7D55 batch fixtures for native checks
+    required: false
+    default: "false"
   kernel-sdks:
     description: Restore/fetch MacKernelSDK, Lilu DEBUG SDK, and VirtualSMC SDK
     required: false
@@ -86,6 +90,29 @@ runs:
             exit 1
           }
         fi
+
+    - name: Prepare native Metal and BRW build tools
+      if: inputs.native-fixtures == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+        python3 -m venv "$RUNNER_TEMP/native-compiler"
+        source "$RUNNER_TEMP/native-compiler/bin/activate"
+        python -m pip install meson==1.11.2 ninja Mako==1.4.3 packaging ply==3.11 PyYAML
+        echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+
+    - name: Cache native BRW compiler
+      if: inputs.native-fixtures == 'true'
+      uses: actions/cache@v6
+      with:
+        path: native-kext/build/mesa-*
+        key: native-brw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native-metal/patches/mesa-f01e9b0.diff', 'native-kext/scripts/compiler.sh', '.github/actions/setup-sdks/action.yml') }}
+
+    - name: Generate and verify native Metal fixtures before analysis
+      if: inputs.native-fixtures == 'true'
+      shell: bash
+      run: bash native-kext/scripts/build_offline_fixtures.sh
 
     - name: Cache kernel SDKs (MacKernelSDK, Lilu, VirtualSMC)
       if: inputs.kernel-sdks == 'true'

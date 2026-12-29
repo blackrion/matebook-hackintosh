@@ -120,13 +120,11 @@ static BOOL argumentLayout(const nm_air_module_t *m) {
 - (id<MTLDevice>)device { return objc_getAssociatedObject(self,&xeDeviceKey); }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)i {
 #ifdef XE_PROTOTYPE_TESTS
-    if (i || !argumentLayout(&_air))
-        [NSException raise:NSInvalidArgumentException
-                    format:@"No supported argument buffer at index %lu", (unsigned long)i];
-    return makeEncoder();
-#else
-    return nil;
+    if (!i && argumentLayout(&_air)) return makeEncoder();
 #endif
+    // Live pipeline reflection rejects indirect buffers. MTLFunction requires a nonnull encoder.
+    NSString *reason=[NSString stringWithFormat:@"No supported argument buffer at index %lu", (unsigned long)i];
+    @throw [NSException exceptionWithName:NSInvalidArgumentException reason:reason userInfo:nil];
 }
 - (void)dealloc { nm_air_module_dispose(&_air); }
 - (NSString *)name { return @(_air.kernel_name); }

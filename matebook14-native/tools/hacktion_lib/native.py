@@ -19,6 +19,9 @@ from gen_native_cdb import MODULES, generate, kernel, missing_dependency, protoc
 
 KDK = Path("/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk")
 PY = [sys.executable, "-B"]
+XE_BUILD = ROOT/"native-kext/build"
+XE_BATCHES = ("triangle.dw", "vector.dw", "triangle.state", "vector.state", "copy.dw",
+              "linear.dw", "tiled.dw", "plain.dw", *(f"reflected{i}.bin" for i in range(7, 11)))
 
 
 def run(*cmd, cwd=ROOT, quiet=False):
@@ -121,10 +124,17 @@ def host_tests(out, db, fast, compile_one, module, compiler):
         metal_tests(out, test)
     if module != "native-kext":
         return
+    # M1 reads build/*.dw and *.state relative to the disposable test directory.
+    (out/"build").mkdir(exist_ok=True)
+    for name in XE_BATCHES:
+        shutil.copyfile(XE_BUILD/name, out/"build"/name)
     core = [p for p in db if p.parts[0] == "native-kext" and kernel(p) and p.parent.name in ("core", "hw")]
     for p in db:
         if p.parts[:2] == ("native-kext", "tests") and p.suffix == ".cpp" and p.stem != "binding":
-            test(p.stem, [p, *core, "native-kext/XeMTLDriver/IOAccel.c"], ["IOKit"])
+            files = [p, *core, "native-kext/XeMTLDriver/IOAccel.c"]
+            if p.stem == "m1":
+                files.append("native-kext/XeMTLDriver/Native.c")
+            test(p.stem, files, ["IOKit"])
 
 
 def metal_tests(out, test):
@@ -139,7 +149,7 @@ def metal_tests(out, test):
 
 def input_abi(out, db, objects):
     # The upstream input verifier uses a relative build/ path. Isolate it.
-    (out/"build").mkdir()
+    (out/"build").mkdir(exist_ok=True)
     for name, folder in (("FLMHTouchpad", "kext"), ("FLMHKeyboard", "keyboard")):
         binary = out/(name+".kext")/"Contents/MacOS"/name
         binary.parent.mkdir(parents=True)
@@ -178,6 +188,8 @@ def xe_abi(out, db, objects):
     enabled = "-DXE_ALLOW_LIVE_HW_START=1" in db[Path("native-kext/XeGraphics/XeGraphics.cpp")]
     build = Path("isolated" if enabled else "build")
     (xe/build).mkdir(exist_ok=True)
+    # The ABI verifier cross-checks XeGraphics' MetalPluginClassName against the bundle.
+    (xe/"XeMTLDriver").symlink_to(ROOT/"native-kext/XeMTLDriver")
     for name in ("XeGraphics", "XeFramebuffer"):
         (xe/name).symlink_to(ROOT/"native-kext"/name)
         p = Path("native-kext")/name/(name+".cpp")
@@ -278,6 +290,9 @@ def run_native(args):
 def verify_modules(args, modules, analyze=True):
     cache = None if args.codeql else shutil.which("ccache")
     print("native compiler cache:", cache or "disabled", flush=True)
+    if not args.fast and "native-kext" in modules and not all(
+            (XE_BUILD/name).is_file() for name in ("sealed.inc", "m1_air.inc", *XE_BATCHES)):
+        run("bash", "native-kext/scripts/build_offline_fixtures.sh")
     db = {Path(e["file"]): e["arguments"] for e in generate(fast=args.fast, modules=modules)
           if Path(e["file"]).parts[0] in modules}
     if args.changed:

@@ -60,6 +60,7 @@ jobs:
         with:
           kernel-sdks: "true"
           firmware: "true"
+          native-fixtures: "true"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4

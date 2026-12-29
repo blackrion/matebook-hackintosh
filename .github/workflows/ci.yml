@@ -67,6 +67,7 @@ jobs:
       - uses: ./.github/actions/setup-sdks
         with:
           firmware: "true"
+          native-fixtures: "true"
       - name: Prepare ACPI compiler and native AST lint
         run: |
           set -euo pipefail
