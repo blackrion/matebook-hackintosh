@@ -2,7 +2,11 @@
 
 - **目标**：简述本次 PR 解决的根因或新增的原生能力。
 - **涉及模块**：
-  - [ ] `intelxe-mtl/`（7D55 原生双 Kext / `MTLIOAccelDevice` / 原生媒体引擎，或遗留栈 P0 止血）
+  - [ ] `native-kext/`（`XeGraphics`、`XeFramebuffer`、`XeMTLDriver` 与 Family2 契约）
+  - [ ] `native-metal/`（AIR 编译、Xe-LPG 指令生成与命令编码）
+  - [ ] `native-media/`（VideoToolbox 发现与媒体引擎）
+  - [ ] `native-input/` 或 `native-platform/`（输入、拓扑、电源与分级启动）
+  - [ ] `intelxe-mtl/`（旧栈对照或紧急修复）
   - [ ] `matebook14-native/`（ACPI / `FLMHPlatform` / 120 Hz 评测与门禁工具）
   - [ ] 根目录 CLI / CI / 协作规范（`hacktion` / `fastbuild` / `.github/` / `AGENTS.md` / `docs/agents/`）
 
@@ -13,9 +17,10 @@
 
 ## 证据分层签收（严格区分，禁止以推测替代测量）
 
-- [ ] **离线结果**：本地 `./hacktion test --changed`（或目标单测）/ `verify.py` 通过（附关键命令与结果）
-- [ ] **云端 CI 矩阵**：GitHub Actions `verify-and-host-asan` 与构建矩阵全绿（如触及对应路径）
-- [ ] **本机实测**：已在 MateBook 14 2024（`8086:7D55`）实机复测通过（如未实测，明确写明原因）
+- [ ] **离线结果** 贴出 `./hacktion native` 或针对性测试结果，列出跳过项和缺失依赖。
+- [ ] **云端 CI** 记录 `native-offline`、`verify-and-host-asan`、构建矩阵和 CodeQL 实际触发的检查及结果。SDK 编译与匹配 25G342 的 KDK 验证分开记录。
+- [ ] **本机实测** 记录 7D55 启动环境、实际加载的驱动及测试结果。未实测时标注缺口。
+- [ ] **涉及 Metal 时** 分开记录离线回放、显式启用的进程探针和普通进程 `--default-device` 结果。记录队列完成、错误、像素回读及驱动身份。
 - [ ] **原生白果对照**：已对齐原生白果参考指标，或明确标明当前缺口：`_无 / 缺口说明_`
 
 ## 原生架构纯净度确认

@@ -4,7 +4,7 @@
 #import <IOKit/IOKitLib.h>
 #include <unistd.h>
 #include <time.h>
-#include "../build/m1_air.inc"
+#include "m1_air.inc"
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)/1e6; }
 static BOOL finishAll(NSArray<id<MTLCommandBuffer>> *commands) {

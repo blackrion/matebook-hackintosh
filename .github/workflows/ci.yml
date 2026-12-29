@@ -67,8 +67,14 @@ jobs:
       - uses: ./.github/actions/setup-sdks
         with:
           firmware: "true"
-      - name: Prepare ACPI compiler
-        run: command -v iasl || brew install acpica
+      - name: Prepare ACPI compiler and native AST lint
+        run: |
+          set -euo pipefail
+          command -v iasl || brew install acpica
+          npm install --prefix "$RUNNER_TEMP/native-tools" --no-audit --no-fund --no-package-lock @ast-grep/cli@0.51.4
+          tools="$RUNNER_TEMP/native-tools/node_modules/.bin"
+          "$tools/ast-grep" --version
+          echo "$tools" >> "$GITHUB_PATH"
       - name: Host tests, Python, SDK compilation and Clang Static Analyzer
         run: |
           set -euo pipefail

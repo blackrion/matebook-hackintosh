@@ -3,7 +3,7 @@
 // instructions written to different arenas. No GPU or driver installation.
 #include "xe_submit/generic_encoder.h"
 #include "air/metallib.h"
-#include "../build/m1_air.inc"
+#include "m1_air.inc"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

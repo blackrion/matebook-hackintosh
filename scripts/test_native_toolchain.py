@@ -215,6 +215,26 @@ class NativeCommands(unittest.TestCase):
         self.assertIn("-Inative-metal", flags)
         self.assertEqual(flags, self.commands["native-kext/XeMTLDriver/XeTransport.c"][:-2])
 
+    def test_metal_air_fixtures(self):
+        from unittest.mock import patch
+        import gen_native_cdb as cdb
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cdb, "CACHE", Path(tmp)):
+            header = Path(tmp)/"m1_air.inc"
+            for name in ("pipeline_relocation.c", "metal_replay.m", "xe_metal_live_probe.m"):
+                p = Path("native-kext/tests")/name
+                args = self.commands[str(p)]
+                self.assertIn("-I" + tmp, cdb.flags(p, Path("/sdk"), None, None, []))
+                self.assertIn("m1_air.inc", cdb.missing_dependency(p, args))
+                header.touch()
+                if p.suffix == ".c":
+                    self.assertIn("-Inative-metal", args)
+                    self.assertIn("Mesa", cdb.missing_dependency(p, []))
+                    self.assertIsNone(cdb.missing_dependency(p, ["/mesa/src/intel/genxml"]))
+                else:
+                    self.assertIsNone(cdb.missing_dependency(p, args))
+                header.unlink()
+            self.assertIsNone(cdb.missing_dependency(Path("native-kext/tests/metal_resources.m"), []))
+
     def test_offline_probes(self):
         for name in ("native-media/vdbox/encode_session.c", "native-media/vdbox/test_encode_session.c",
                      "native-platform/scheduler/qos_placement.c"):

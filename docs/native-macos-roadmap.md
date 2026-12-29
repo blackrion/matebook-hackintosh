@@ -8,14 +8,14 @@
 
 ## 当前进度与下一步
 
-**优先 M2B。** 在 `44185205` 的 Family2 通用提交上接入系统默认 Metal 设备。并行验证媒体发现、平台拓扑、输入和电源。先用普通进程打通一次计算和一次离屏渲染，再扩大桌面负载。
+**优先验证 M2B。** 在隔离环境先核对 `XeGraphics` 和 `XeMTLDriver` 的加载身份，逐项验证队列、计算、离屏渲染和 IOSurface。普通进程默认设备通过后再扩大桌面负载。媒体发现、平台拓扑、输入和电源并行验证。
 
 | 证据范围 | 已有事实 | 仍须验证 |
 | --- | --- | --- |
 | 12 月 29 日的日用启动 | `ioreg` 为 `NMXAccel` 和 `NVMTLDriver`，Finder 映射旧插件与 `libvulkan_intel`。系统报告 12 核 16 线程、睡眠禁用 | 这次启动只能用于旧栈对照。不得将其 10-bit、翻页、故障或功耗计数归给新栈 |
 | [XeTier3 冷启动](../native-kext/docs/TIER3_COLD_BOOT_25G342.md) | Boot #9 有桌面、双 GT GuC 与显示事务退休记录。Boot #13 探针握手后在首次 DMA 绑定时 panic | 分别核实显示交接、GPU 命令完成和桌面持续合成。`5609b812`、`9fe652e9` 属 Boot #14 修复候选，仍缺相应实机结论 |
 | [M2A 内核](../native-kext/README.md) | `44185205` 已入 main，提供动态 PPGTT、分引擎队列与 `XeBatchExec` v1。每客户端最多 4096 个资源，32 个 GuC 槽中槽 0 留给显示 | 容量是离线设计上限。实际并发、跨进程隔离、错误回调和硬件恢复未签收 |
-| [M2B 插件](../native-kext/XeMTLDriver/XeMTLDevice.m) | `main@44185205` 的标准设备和队列入口仍返回 `nil`。独立分支 `feat/native-metal-xegraphics-live` 的 `f75d4ca7` 已接入显式启用的 XeBatchExec 编码与离线回放，全局 Metal 发现默认关闭 | 新进程自动发现 `XeMTLDriver`，通过 Family2 完成计算和渲染，核实没有加载或调用旧后端 |
+| [M2B 插件](../native-kext/XeMTLDriver/XeMTLDevice.m) | `286f0026` 已合入 `f75d4ca7` 和修复 `e4a5084c`。原生插件与测试原型分包。离线验证覆盖资源生命周期、流水线复用和 7 组 `XeBatchExec` 回放。插件默认关闭 | [进程探针](../native-kext/tests/xe_metal_live_probe.m) 逐项记录显式启用结果。另用 `--default-device` 在无开关的新进程验证系统发现，核实 Family2 硬件完成、像素回读及无旧后端调用 |
 | [媒体工厂](../native-media/avd_driver/factory.c)与[整机记录](../native-platform/docs/NATIVE_POWER_SCHED_25G342.md) | 普通 AVD 工厂仍无可用能力表。Boot #6 的原生双输入有 Tier 1 只读记录 | 媒体发现与硬件输出分测。输入须实测手势、松键、睡醒，其他启动单独核对 |
 
 ## 1. 系统分工

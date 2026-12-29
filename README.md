@@ -11,7 +11,7 @@
 
 **开发从[整机 macOS 原生化路线图](docs/native-macos-roadmap.md)开始。** 以 Apple Intel ICL 的系统接口为基线，薄内核承担资源隔离、提交、同步与故障恢复。用户态实现 Metal 对象、编译和命令编码，`AIR → NIR → Intel BRW → Xe-LPG ISA` 直出。新代码只面向 `8086:7D55`。
 
-2026-12-29 主线快照 `44185205` 已合入 [M2A 通用提交](native-kext/README.md)，证据限于离线。M2B 优先打通普通进程默认 Metal 设备、真实队列、硬件完成和像素回读。媒体自动发现、输入、电源与整机验证并行。后续阶段、参考项目和退出条件统一维护在路线图。
+2026-12-29，`main` 已合入 M2A 通用提交和 [M2B 原生 Metal 插件](native-kext/README.md)（`286f0026`）。现有证据覆盖离线 ABI、资源和命令回放。插件默认关闭，普通进程发现设备、GPU 队列完成与像素回读仍待隔离实机验证。媒体自动发现、输入、电源与整机验证并行。后续阶段、参考项目和退出条件统一维护在路线图。
 
 目标是普通 macOS 应用无需特殊启动步骤即可长期稳定使用。先用系统框架复现用户动作，再把结果与本机 SDK、KDK、硬件资料和运行中的驱动计数相互核对。见[整机审计](matebook14-native/docs/native-audit-20261227.md)、[开发工作流](docs/agents/WORKFLOW.md)和[协作说明](docs/agents/ORCHESTRATION.md)。
 

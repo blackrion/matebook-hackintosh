@@ -46,7 +46,7 @@ va=$(python3 -B scripts/va_contract.py)
 source scripts/compiler.sh
 # Keep scene-specific objects and the M1 transport out of the installed bundle.
 live_objects=("${objects[@]}")
-"$cc" "${flags[@]}" -std=c11 "${includes[@]}" -UNDEBUG tests/pipeline_relocation.c "${live_objects[@]}" "${libs[@]}" -o build/pipeline_relocation
+"$cc" "${flags[@]}" -std=c11 "${includes[@]}" -UNDEBUG -Ibuild tests/pipeline_relocation.c "${live_objects[@]}" "${libs[@]}" -o build/pipeline_relocation
 build/pipeline_relocation
 xxd -i < build/msaa4x.metallib > build/resolve.inc
 spawn "${compile_c[@]}" "${flags[@]}" -std=c11 "${includes[@]}" -isystem ../intelxe-mtl/kernel/IntelXe/uapi \
@@ -117,7 +117,7 @@ if [[ $mode_host == full ]]; then
     source scripts/check_gen4.sh
     export XE_REFLECTED_FIXTURES=1
 fi
-"$cc" "${flags[@]}" -fobjc-arc -UNDEBUG tests/metal_replay.m \
+"$cc" "${flags[@]}" -fobjc-arc -UNDEBUG -Ibuild tests/metal_replay.m \
     -framework Metal -framework Foundation -o build/metal_replay
 build/metal_replay "$live_bundle" build/metal.exec
 "$cc" "${flags[@]}" -fobjc-arc -UNDEBUG tests/metal_resources.m \

@@ -15,6 +15,7 @@ DB = Path(os.getenv("HACKTION_NATIVE_CDB", ROOT / "compile_commands.json"))
 MODULES = ("native-input", "native-platform", "native-kext", "native-metal", "native-media")
 CPP = (".cpp", ".cc", ".cxx", ".C")
 UAPI = "intelxe-mtl/kernel/IntelXe/uapi"
+M1_AIR_TESTS = {"pipeline_relocation.c", "metal_replay.m", "xe_metal_live_probe.m"}
 CACHE = Path(tempfile.gettempdir()) / ("hacktion-cdb-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:16])
 
 
@@ -93,9 +94,18 @@ def prepare(common, src, modules):
     if "native-kext" not in modules:
         return
     if subprocess.run(["xcrun", "-sdk", "macosx", "metal", "--version"], capture_output=True).returncode == 0:
-        subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", ROOT/"native-metal/tests/msaa4x.metal", "-o", CACHE/"resolve.air"], check=True)
-        subprocess.run(["xcrun", "-sdk", "macosx", "metallib", CACHE/"resolve.air", "-o", CACHE/"resolve.metallib"], check=True)
-        (CACHE/"resolve.inc").write_bytes(subprocess.check_output(["xxd", "-i"], input=(CACHE/"resolve.metallib").read_bytes()))
+        def metallib(name):
+            source = ROOT/"native-metal/tests"/(name+".metal")
+            air, lib = CACHE/(name+".air"), CACHE/(name+".metallib")
+            subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", source, "-o", air], check=True)
+            subprocess.run(["xcrun", "-sdk", "macosx", "metallib", air, "-o", lib], check=True)
+            return subprocess.check_output(["xxd", "-i"], input=lib.read_bytes())
+
+        (CACHE/"resolve.inc").write_bytes(metallib("msaa4x"))
+        # Mirror native-kext/scripts/compiler.sh without staging a bundle or requiring a KDK.
+        (CACHE/"m1_air.inc").write_bytes(
+            b"static const unsigned char m1_vector[]={\n" + metallib("vec_add") +
+            b"};\nstatic const unsigned char m1_triangle[]={\n" + metallib("tri_render") + b"};\n")
 
 
 def flags(p, sdk, resource, src, includes):
@@ -128,8 +138,10 @@ def flags(p, sdk, resource, src, includes):
     if module == "native-kext":
         if p.suffix in CPP and p.stem not in ("binding", "scheduler", "surfaces", "dual"):
             args += ["-DXE_ALLOW_LIVE_HW_START=1"]
-        if p.stem in ("XeTransport", "encode_batches", "Quad", "XeMTLDevice", "handshake", "gen4"):
+        if p.stem in ("XeTransport", "encode_batches", "Quad", "XeMTLDevice", "handshake", "gen4", "pipeline_relocation"):
             args += ["-Inative-metal", *includes]
+        if p.name in M1_AIR_TESTS:
+            args += ["-I" + str(CACHE), "-UNDEBUG"]
         if p.stem in ("XeTransport", "encode_batches", "Quad"):
             args += system(UAPI)
         if p.stem == "Quad":
@@ -173,10 +185,13 @@ def missing_dependency(p, args):
     if p.name in ("reference.c", "mesa_dw51.c") and p.parent.name == "vdbox":
         if not (CACHE/("pack.h" if p.stem == "mesa_dw51" else "gen125_pack.h")).exists():
             return "Mesa video genxml"
+    if p.name in M1_AIR_TESTS and not (CACHE/"m1_air.inc").is_file():
+        return "Metal toolchain (m1_air.inc)"
     if p.name == "XeMTLDevice.m" and not any((d/"resolve.inc").exists() for d in (CACHE, ROOT/"native-kext/build")):
         return "Metal toolchain (resolve.inc)"
     if (p.parent.name == "xe_submit" or p.stem in (
-            "XeTransport", "encode_batches", "Quad", "XeMTLDevice", "gen4", "handshake", "air_render", "air_to_intel",
+            "XeTransport", "encode_batches", "Quad", "XeMTLDevice", "gen4", "handshake", "pipeline_relocation",
+            "air_render", "air_to_intel",
             "dump_3layer", "generic_live", "generic_v3", "generic_v4", "test_fc_corpus", "test_quartzcore_corpus",
             "test_skylight_corpus", "test_helper_live")) and not any(a.endswith("/src/intel/genxml") for a in args):
         return "Mesa BRW/NIR headers"

@@ -5,7 +5,7 @@
 #import <objc/runtime.h>
 #include "../XeMTLDriver/Segment.h"
 #include "../../native-metal/xe_submit/image_binding.h"
-#include "../build/m1_air.inc"
+#include "m1_air.inc"
 #include <assert.h>
 
 @interface ReplayBuffer : NSObject
